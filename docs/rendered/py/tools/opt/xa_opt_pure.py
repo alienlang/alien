@@ -283,7 +283,7 @@ def xao_declared_type_kind(ty):
     elif al_truthy(xao_num_type_p(base)):
         return sym("num")
     else:
-        return None
+        return xao_t15_decl_kind(base, None, None)
 
 # Resolve a declared annotation to the fail-closed kind it forces, following `(type ...)` aliases (0-parameter and
 # generic, substituting the arguments at the use site) and unwrapping Wave-T12 refinements, with the usual cycle
@@ -295,6 +295,8 @@ def xao_decl_kind_resolve(ty, subst, aliases, visiting, depth: int):
     if al_truthy(xao_exact_int_type_p(base)):
         return sym("exact-int")
     elif al_truthy(xao_num_type_p(base)):
+        return sym("num")
+    elif (not (xao_t15_decl_kind(base, subst, aliases) is None)):
         return sym("num")
     elif (depth >= 24):
         return None
@@ -1589,10 +1591,20 @@ def xao_reserved_type_alias_name_p(s: str) -> bool:
         lambda: al_or(
             xao_builtin_type_ctor_p(s),
             lambda: (
-                al_equal(s, "_") or
-                (
-                    al_equal(s, "data") or
-                    (al_equal(s, "module") or (al_equal(s, "import") or al_equal(s, "type")))
+                True
+                if al_equal(s, "_")
+                else (
+                    True
+                    if al_equal(s, "data")
+                    else (
+                        True
+                        if al_equal(s, "module")
+                        else (
+                            True
+                            if al_equal(s, "import")
+                            else (True if al_equal(s, "type") else (True if al_equal(s, "record") else xao_t15_space_name_p(s)))
+                        )
+                    )
                 )
             )
         )
@@ -1688,6 +1700,8 @@ def xao_type_expr_sym_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
         (al_len(s) > 0) and
         (not al_truthy(xao_str_has_slash(s))) and
         (not al_equal(s, "_")) and
+        (not al_equal(s, "record")) and
+        (not al_truthy(xao_t15_space_name_p(s))) and
         (not al_equal(s, "data")) and
         (not al_equal(s, "module")) and
         (not al_equal(s, "import")) and
@@ -1717,6 +1731,12 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
             return xao_type_expr_loop_eff_ctx(rem, tpset, epset, allow_user, aliases)
         else:
             return None
+    elif al_truthy(xao_t15_rec_head_p(hd)):
+        fts = xao_t15_rec_app_fields(expr, intarg, tpset)
+        if al_eq(fts, sym("bad")):
+            return None
+        else:
+            return xao_type_expr_loop_eff_ctx(xao_push_targs_ctx_al(reverse(fts), sym("field"), subst, visiting, depth, cur_al, rem), tpset, epset, allow_user, aliases)
     elif (al_truthy(xao_refine_type_pos_p(intarg)) and
         al_truthy(xao_builtin_type_ctor_p(s)) and
         al_truthy(xao_refine_type_form_p(expr, cur_al, visiting)) and
@@ -1846,6 +1866,7 @@ def xao_type_expr_app_step(expr, intarg, subst, visiting, depth, cur_al, rem, tp
         (al_len(s) > 0) and
         (not al_truthy(xao_str_has_slash(s))) and
         (not al_num_eq(al_at(s, 0), 33)) and
+        (not al_truthy(xao_t15_space_name_p(s))) and
         (not al_truthy(xao_builtin_type_name_p(s))) and
         (not al_equal(s, "_")) and
         (not al_equal(s, "data")) and
@@ -2200,10 +2221,11 @@ def xao_collect_in_file_mod_tdecls_loop(forms, base_aliases, mod_tdecls):
         else:
             return xao_collect_in_file_mod_tdecls_loop(tail(forms), base_aliases, mod_tdecls)
 
-# Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`.
+# Collect and validate all `(type ...)`, `(struct ...)`, `(defstruct ...)`, `(data ...)`, and module-exported declarations over `base-aliases` and `mod-tdecls`,
+# with every Wave-T15 associated type name registered first so projections taint.
 # local
 def xao_collect_and_validate_aliases_with(forms, base_aliases, mod_tdecls):
-    base_al = ({} if (base_aliases is None) else base_aliases)
+    base_al = xao_t15_reg_assoc(forms, "", ({} if (base_aliases is None) else base_aliases))
     mt0 = ({} if (mod_tdecls is None) else mod_tdecls)
     mr = xao_collect_in_file_mod_tdecls_loop(forms, base_al, mt0)
     if (head(mr) is None):
@@ -2538,7 +2560,8 @@ def xao_split_ret_refinement_with_ctx(rawret, tpset, epset, val_env):
                 al_equal(ts, "struct") or
                 al_equal(ts, "?") or
                 al_equal(ts, "tuple") or
-                al_equal(ts, "or")):
+                al_equal(ts, "or") or
+                al_truthy(xao_t15_rec_head_p(t0))):
                 return cons(rawret, None)
             elif (al_equal(ts, "list") or
                 al_equal(ts, "vec") or

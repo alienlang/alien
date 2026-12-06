@@ -745,20 +745,26 @@ xar_kt_render_compound_type(Ty, Kw, Env, Stbl, Tpset, EffTp) ->
         end
     end.
 
-%% Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12 refinements and singletons.
+%% Translate any Alien gradual type expression into Kotlin type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
 % -spec xar_kt_render_type_tp(any(), any(), any(), any(), any()) -> string().
 xar_kt_render_type_tp(Ty0, Kw, Env, Stbl, Tpset) ->
     Ty = xar_canon_or_nil_ty(Ty0),
     EffTp = xar_eff_tpset(Tpset, Stbl),
-    case al_truthy(xar_t12_sym_lit_p(Ty)) of
-        true -> ("String" ++ xar_sk_sym_cmt([xar_t12_sym_lit_name(Ty)]));
-        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
-            true -> (xar_kt_render_type_tp(xar_t12_refine_base(Ty), Kw, Env, Stbl, Tpset) ++ " /* " ++ xar_sk_sanitize_blk_cmt(xar_t12_refine_note(Ty)) ++ " */");
-            false -> case is_atom(Ty) of
-                true -> xar_kt_render_atom_type(Ty, Kw, Env, Stbl, EffTp);
-                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-                    true -> xar_kt_render_compound_type(Ty, Kw, Env, Stbl, Tpset, EffTp);
-                    false -> "Any?"
+    case al_truthy(xar_t15_record_p(Ty)) of
+        true -> xar_t15_render_record(Ty, "kotlin", Kw, Env, Stbl, EffTp);
+        false -> case al_truthy(xar_t15_projection_trait(Ty, Stbl)) of
+            true -> xar_t15_kt_render_projection(Ty, Kw, Env, Stbl, EffTp);
+            false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
+                true -> ("String" ++ xar_sk_sym_cmt([xar_t12_sym_lit_name(Ty)]));
+                false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+                    true -> (xar_kt_render_type_tp(xar_t12_refine_base(Ty), Kw, Env, Stbl, Tpset) ++ " /* " ++ xar_sk_sanitize_blk_cmt(xar_t12_refine_note(Ty)) ++ " */");
+                    false -> case is_atom(Ty) of
+                        true -> xar_kt_render_atom_type(Ty, Kw, Env, Stbl, EffTp);
+                        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                            true -> xar_kt_render_compound_type(Ty, Kw, Env, Stbl, Tpset, EffTp);
+                            false -> "Any?"
+                        end
+                    end
                 end
             end
         end
@@ -912,33 +918,44 @@ xar_kt_bool_expr_p(Expr, Env, Stbl) ->
             false -> case ((is_list(Expr) andalso Expr =/= []) andalso is_atom(al_car(Expr))) of
                 true -> Hn = al_str(al_car(Expr)),
                 Args = al_cdr(Expr),
-                case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
-                    true -> case (is_list(Args) andalso Args =/= []) of
+                case ((Hn =:= "__xar_t15_call") andalso (is_list(Args) andalso Args =/= [])) of
+                    true -> Rt = al_nth(5, al_car(Args)),
+                    case is_atom(Rt) of
                         true ->
-                            xar_kt_bool_expr_p(xar_list_last(Args), Env, Stbl);
+                            xar_str_eq2(string:lowercase(al_str(Rt)), "bool", "boolean");
                         false -> nil
                     end;
-                    false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
-                        (is_list(Args) andalso Args =/= []) andalso
-                        al_pairp(al_cdr(Args))) of
-                        true -> xar_kt_bool_expr_p(xar_list_last(al_cdr(Args)), Env, Stbl);
-                        false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
-                            (is_list(Args) andalso Args =/= []) andalso
-                            al_pairp(al_cdr(Args)) andalso
-                            al_pairp(al_cdr(al_cdr(Args)))) of
-                            true -> xar_kt_bool_expr_p(xar_list_last(al_cdr(al_cdr(Args))), Env, Stbl);
-                            false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 3)) of
-                                true -> case al_truthy(xar_kt_bool_expr_p(al_car(al_cdr(Args)), Env, Stbl)) of
-                                    true ->
-                                        xar_kt_bool_expr_p(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
-                                    false -> nil
-                                end;
-                                false -> case ((xar_proper_list_len(Args) =:= 1) andalso
-                                    (not al_null(xar_kt_prescan_lookup("__kt_preds", Hn, Env, Stbl)))) of
-                                    true -> true;
-                                    false -> case (not al_null(xar_kt_prescan_lookup("__kt_bfns", Hn, Env, Stbl))) of
-                                        true -> true;
-                                        false -> nil
+                    false -> case (al_truthy(xar_str_eq2(Hn, "has", "map-has")) andalso (xar_proper_list_len(Args) =:= 2)) of
+                        true -> true;
+                        false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
+                            true -> case (is_list(Args) andalso Args =/= []) of
+                                true ->
+                                    xar_kt_bool_expr_p(xar_list_last(Args), Env, Stbl);
+                                false -> nil
+                            end;
+                            false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args))) of
+                                true -> xar_kt_bool_expr_p(xar_list_last(al_cdr(Args)), Env, Stbl);
+                                false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    al_pairp(al_cdr(Args)) andalso
+                                    al_pairp(al_cdr(al_cdr(Args)))) of
+                                    true -> xar_kt_bool_expr_p(xar_list_last(al_cdr(al_cdr(Args))), Env, Stbl);
+                                    false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 3)) of
+                                        true -> case al_truthy(xar_kt_bool_expr_p(al_car(al_cdr(Args)), Env, Stbl)) of
+                                            true ->
+                                                xar_kt_bool_expr_p(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
+                                            false -> nil
+                                        end;
+                                        false -> case ((xar_proper_list_len(Args) =:= 1) andalso
+                                            (not al_null(xar_kt_prescan_lookup("__kt_preds", Hn, Env, Stbl)))) of
+                                            true -> true;
+                                            false -> case (not al_null(xar_kt_prescan_lookup("__kt_bfns", Hn, Env, Stbl))) of
+                                                true -> true;
+                                                false -> nil
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -983,6 +1000,7 @@ xar_kt_str_builtin_p(Hn) ->
         (Hn =:= "int->str") orelse
         (Hn =:= "f64->str") orelse
         (Hn =:= "sym->str") orelse
+        (Hn =:= "number-to-string") orelse
         (Hn =:= "string-join") orelse
         (Hn =:= "bytes-concat") orelse
         (Hn =:= "string-trim") orelse
@@ -1010,37 +1028,50 @@ xar_kt_str_expr_p(Expr, Env, Stbl) ->
             false -> case ((is_list(Expr) andalso Expr =/= []) andalso is_atom(al_car(Expr))) of
                 true -> Hn = al_str(al_car(Expr)),
                 Args = al_cdr(Expr),
-                case (al_null(maps:get(Hn, xar_env_rmap(Env), nil)) andalso al_truthy(xar_kt_str_builtin_p(Hn))) of
-                    true -> true;
-                    false -> case ((Hn =:= "quote") andalso (is_list(Args) andalso Args =/= [])) of
-                        true -> (is_list(al_car(Args)) orelse is_atom(al_car(Args)));
-                        false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
-                            true -> case (is_list(Args) andalso Args =/= []) of
-                                true ->
-                                    xar_kt_str_expr_p(xar_list_last(Args), Env, Stbl);
-                                false -> nil
-                            end;
-                            false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
-                                (is_list(Args) andalso Args =/= []) andalso
-                                al_pairp(al_cdr(Args))) of
-                                true -> xar_kt_str_expr_p(xar_list_last(al_cdr(Args)), Env, Stbl);
-                                false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
-                                    (is_list(Args) andalso Args =/= []) andalso
-                                    al_pairp(al_cdr(Args)) andalso
-                                    al_pairp(al_cdr(al_cdr(Args)))) of
-                                    true -> xar_kt_str_expr_p(xar_list_last(al_cdr(al_cdr(Args))), Env, Stbl);
-                                    false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 3)) of
-                                        true -> case al_truthy(xar_kt_str_expr_p(al_car(al_cdr(Args)), Env, Stbl)) of
-                                            true ->
-                                                xar_kt_str_expr_p(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
-                                            false -> nil
-                                        end;
-                                        false -> case ((xar_proper_list_len(Args) =:= 1) andalso
-                                            (not al_null(xar_kt_prescan_lookup("__kt_saccs", Hn, Env, Stbl)))) of
-                                            true -> true;
-                                            false -> case (not al_null(xar_kt_prescan_lookup("__kt_sfns", Hn, Env, Stbl))) of
-                                                true -> true;
-                                                false -> nil
+                case ((Hn =:= "__xar_t15_call") andalso (is_list(Args) andalso Args =/= [])) of
+                    true -> xar_kt_alien_str_ty_p(al_nth(5, al_car(Args)));
+                    false -> case (((Hn =:= "get") orelse (Hn =:= "map-get") orelse (Hn =:= "get-or") orelse (Hn =:= "map-get-or")) andalso
+                        (is_list(Args) andalso Args =/= []) andalso
+                        al_pairp(al_cdr(Args))) of
+                        true -> Fld = xar_t15_sk_record_field_for(al_car(Args), al_car(al_cdr(Args)), Env, Stbl),
+                        case (not (Fld =:= nil orelse Fld =:= [])) of
+                            true ->
+                                xar_kt_alien_str_ty_p(xar_t15_record_field_type(Fld));
+                            false -> nil
+                        end;
+                        false -> case (al_null(maps:get(Hn, xar_env_rmap(Env), nil)) andalso al_truthy(xar_kt_str_builtin_p(Hn))) of
+                            true -> true;
+                            false -> case ((Hn =:= "quote") andalso (is_list(Args) andalso Args =/= [])) of
+                                true -> (is_list(al_car(Args)) orelse is_atom(al_car(Args)));
+                                false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
+                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                        true ->
+                                            xar_kt_str_expr_p(xar_list_last(Args), Env, Stbl);
+                                        false -> nil
+                                    end;
+                                    false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                        (is_list(Args) andalso Args =/= []) andalso
+                                        al_pairp(al_cdr(Args))) of
+                                        true -> xar_kt_str_expr_p(xar_list_last(al_cdr(Args)), Env, Stbl);
+                                        false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
+                                            (is_list(Args) andalso Args =/= []) andalso
+                                            al_pairp(al_cdr(Args)) andalso
+                                            al_pairp(al_cdr(al_cdr(Args)))) of
+                                            true -> xar_kt_str_expr_p(xar_list_last(al_cdr(al_cdr(Args))), Env, Stbl);
+                                            false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 3)) of
+                                                true -> case al_truthy(xar_kt_str_expr_p(al_car(al_cdr(Args)), Env, Stbl)) of
+                                                    true ->
+                                                        xar_kt_str_expr_p(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
+                                                    false -> nil
+                                                end;
+                                                false -> case ((xar_proper_list_len(Args) =:= 1) andalso
+                                                    (not al_null(xar_kt_prescan_lookup("__kt_saccs", Hn, Env, Stbl)))) of
+                                                    true -> true;
+                                                    false -> case (not al_null(xar_kt_prescan_lookup("__kt_sfns", Hn, Env, Stbl))) of
+                                                        true -> true;
+                                                        false -> nil
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -1566,62 +1597,89 @@ xar_kt_render_std_builtin(Hn, Args, N, Env, Stbl) ->
                             false -> string_join(xar_kt_render_infix_args(Args, Env, Stbl, nil), " + ")
                         end
                     end;
-                    false -> case (al_truthy(xar_str_eq2(Hn, "str", "int->str")) andalso (N =:= 1)) of
+                    false -> case (((Hn =:= "str") orelse (Hn =:= "int->str") orelse (Hn =:= "number-to-string")) andalso
+                        (N =:= 1)) of
                         true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".toString()");
-                        false -> case ((Hn =:= "int") andalso (N =:= 1)) of
+                        false -> case ((Hn =:= "string-to-number") andalso (N =:= 1)) of
                             true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".toLong()");
-                            false -> case ((Hn =:= "f64") andalso (N =:= 1)) of
-                                true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".toDouble()");
-                                false -> case ((Hn =:= "cons") andalso (N =:= 2)) of
-                                    true -> ("Pair(" ++ xar_kt_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
-                                    false -> case ((Hn =:= "car") andalso (N =:= 1)) of
-                                        true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".first");
-                                        false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
-                                            true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".second");
-                                            false -> case (((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) andalso (N =:= 0)) of
-                                                true -> "emptyList()";
-                                                false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) of
-                                                    true -> xar_fmt_delim("listOf(", ")", xar_kt_render_expr_list(Args, Env, Stbl, nil), "    ", nil, 96);
-                                                    false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
-                                                        true -> "emptyMap()";
-                                                        false -> case (Hn =:= "map") of
-                                                            true -> xar_kt_render_map_expr(Args, Env, Stbl);
-                                                            false -> case (((Hn =:= "vec-ref") orelse
-                                                                    (Hn =:= "at") orelse
-                                                                    (Hn =:= "i64-vec-ref") orelse
-                                                                    (Hn =:= "f64-vec-ref") orelse
-                                                                    (Hn =:= "i32-vec-ref") orelse
-                                                                    (Hn =:= "f32-vec-ref") orelse
-                                                                    (Hn =:= "u8-vec-ref")) andalso
-                                                                (N =:= 2)) of
-                                                                true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_kt_render_idx_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "]");
-                                                                false -> case (((Hn =:= "map-get") orelse (Hn =:= "get")) andalso (N =:= 2)) of
-                                                                    true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "]");
-                                                                    false -> case (((Hn =:= "map-get-or") orelse (Hn =:= "get-or")) andalso (N =:= 3)) of
-                                                                        true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".getOrDefault(" ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ", " ++ xar_kt_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl) ++ ")");
-                                                                        false -> case ((Hn =:= "string-length") andalso (N =:= 1)) of
-                                                                            true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".length");
-                                                                            false -> case ((Hn =:= "len") andalso (N =:= 1)) of
-                                                                                true -> A0 = al_car(Args),
-                                                                                (xar_kt_wrap_recv(xar_kt_render_expr(A0, Env, Stbl)) ++ case al_truthy(xar_kt_str_expr_p(A0, Env, Stbl)) of
+                            false -> case ((Hn =:= "int") andalso (N =:= 1)) of
+                                true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".toLong()");
+                                false -> case ((Hn =:= "f64") andalso (N =:= 1)) of
+                                    true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".toDouble()");
+                                    false -> case ((Hn =:= "cons") andalso (N =:= 2)) of
+                                        true -> ("Pair(" ++ xar_kt_render_expr(al_car(Args), Env, Stbl) ++ ", " ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
+                                        false -> case ((Hn =:= "car") andalso (N =:= 1)) of
+                                            true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".first");
+                                            false -> case ((Hn =:= "cdr") andalso (N =:= 1)) of
+                                                true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".second");
+                                                false -> case (((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) andalso (N =:= 0)) of
+                                                    true -> "emptyList()";
+                                                    false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "__xa_vec_lit")) of
+                                                        true -> xar_fmt_delim("listOf(", ")", xar_kt_render_expr_list(Args, Env, Stbl, nil), "    ", nil, 96);
+                                                        false -> case ((Hn =:= "make-map") andalso (N =:= 0)) of
+                                                            true -> "emptyMap()";
+                                                            false -> case (Hn =:= "map") of
+                                                                true -> xar_kt_render_map_expr(Args, Env, Stbl);
+                                                                false -> case (((Hn =:= "vec-ref") orelse
+                                                                        (Hn =:= "at") orelse
+                                                                        (Hn =:= "i64-vec-ref") orelse
+                                                                        (Hn =:= "f64-vec-ref") orelse
+                                                                        (Hn =:= "i32-vec-ref") orelse
+                                                                        (Hn =:= "f32-vec-ref") orelse
+                                                                        (Hn =:= "u8-vec-ref")) andalso
+                                                                    (N =:= 2)) of
+                                                                    true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_kt_render_idx_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "]");
+                                                                    false -> case (((Hn =:= "map-get") orelse (Hn =:= "get")) andalso (N =:= 2)) of
+                                                                        true -> case xar_t15_kt_record_get(al_car(Args), al_car(al_cdr(Args)), Env, Stbl) of
+                                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                            _ ->
+                                                                                (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ "[" ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ "]")
+                                                                        end;
+                                                                        false -> case (((Hn =:= "map-get-or") orelse (Hn =:= "get-or")) andalso (N =:= 3)) of
+                                                                            true -> case xar_t15_kt_record_get_or(
+                                                                                al_car(Args),
+                                                                                al_car(al_cdr(Args)),
+                                                                                al_car(al_cdr(al_cdr(Args))),
+                                                                                Env,
+                                                                                Stbl
+                                                                            ) of
+                                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                                _ ->
+                                                                                    (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".getOrDefault(" ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ", " ++ xar_kt_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl) ++ ")")
+                                                                            end;
+                                                                            false -> case (al_truthy(xar_str_eq2(Hn, "has", "map-has")) andalso (N =:= 2)) of
+                                                                                true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".containsKey(" ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
+                                                                                false -> case (al_truthy(xar_str_eq2(Hn, "put", "map-put")) andalso (N =:= 3)) of
+                                                                                    true -> ("(" ++ xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ " + (" ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ " to " ++ xar_kt_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl) ++ "))");
+                                                                                    false -> case (al_truthy(xar_str_eq2(Hn, "del", "map-del")) andalso (N =:= 2)) of
+                                                                                        true -> ("(" ++ xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ " - " ++ xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl) ++ ")");
+                                                                                        false -> case ((Hn =:= "string-length") andalso (N =:= 1)) of
+                                                                                            true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".length");
+                                                                                            false -> case ((Hn =:= "len") andalso (N =:= 1)) of
+                                                                                                true -> A0 = al_car(Args),
+                                                                                                (xar_kt_wrap_recv(xar_kt_render_expr(A0, Env, Stbl)) ++ case al_truthy(xar_kt_str_expr_p(A0, Env, Stbl)) of
     true -> ".length";
     false -> ".size"
 end);
-                                                                                false -> case (((Hn =:= "vec-len") orelse
-                                                                                        (Hn =:= "map-len") orelse
-                                                                                        (Hn =:= "length") orelse
-                                                                                        (Hn =:= "i64-vec-len") orelse
-                                                                                        (Hn =:= "f64-vec-len") orelse
-                                                                                        (Hn =:= "i32-vec-len") orelse
-                                                                                        (Hn =:= "f32-vec-len") orelse
-                                                                                        (Hn =:= "u8-vec-len")) andalso
-                                                                                    (N =:= 1)) of
-                                                                                    true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".size");
-                                                                                    false -> case ((Hn =:= "print") andalso (N =:= 1)) of
-                                                                                        true -> ("println(" ++ xar_kt_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                                                                                        false -> case ((Hn =:= "print") andalso (N > 1)) of
-                                                                                            true -> ("println(listOf(" ++ string_join(xar_kt_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ").joinToString(\" \"))");
-                                                                                            false -> nil
+                                                                                                false -> case (((Hn =:= "vec-len") orelse
+                                                                                                        (Hn =:= "map-len") orelse
+                                                                                                        (Hn =:= "length") orelse
+                                                                                                        (Hn =:= "i64-vec-len") orelse
+                                                                                                        (Hn =:= "f64-vec-len") orelse
+                                                                                                        (Hn =:= "i32-vec-len") orelse
+                                                                                                        (Hn =:= "f32-vec-len") orelse
+                                                                                                        (Hn =:= "u8-vec-len")) andalso
+                                                                                                    (N =:= 1)) of
+                                                                                                    true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".size");
+                                                                                                    false -> case ((Hn =:= "print") andalso (N =:= 1)) of
+                                                                                                        true -> ("println(" ++ xar_kt_render_expr(al_car(Args), Env, Stbl) ++ ")");
+                                                                                                        false -> case ((Hn =:= "print") andalso (N > 1)) of
+                                                                                                            true -> ("println(listOf(" ++ string_join(xar_kt_render_expr_list(Args, Env, Stbl, nil), ", ") ++ ").joinToString(\" \"))");
+                                                                                                            false -> nil
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -1653,32 +1711,36 @@ xar_kt_render_builtin_expr(Expr, Env, Stbl) ->
     Args = al_cdr(Expr),
     Hn = al_str(Hd),
     N = xar_proper_list_len(Args),
-    case ((not al_truthy(xar_go_special_head_p(Hn))) andalso
-        (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
-        true -> xar_fmt_delim(
-            (xar_kt_env_lookup(Hn, Env, Stbl) ++ "("),
-            ")",
-            xar_kt_render_expr_list(Args, Env, Stbl, nil),
-            "    ",
-            nil,
-            96
-        );
-        false -> case (Hn =:= "quote") of
-            true -> case (is_list(Args) andalso Args =/= []) of
-                true -> xar_kt_render_quote(al_car(Args));
-                false -> "null"
-            end;
-            false -> case (Hn =:= "quasiquote") of
-                true -> case (is_list(Args) andalso Args =/= []) of
-                    true -> xar_kt_render_qq(al_car(Args), Env, Stbl, 1);
-                    false -> "null"
-                end;
-                false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
-                    true -> xar_kt_render_expr(al_car(Args), Env, Stbl);
-                    false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
-                        true -> ("alUnquoteSplice(" ++ xar_kt_render_expr(al_car(Args), Env, Stbl) ++ ")");
-                        false -> case (Hn =:= "catch-return") of
-                            true -> ("alCatchReturn {\n" ++ xar_kt_render_stmts(
+    case (Hn =:= "__xar_t15_call") of
+        true -> xar_t15_kt_render_call(Args, Env, Stbl);
+        false -> case (Hn =:= "__xar_t15_generic") of
+            true -> xar_t15_kt_render_generic_call(Args, Env, Stbl);
+            false -> case ((not al_truthy(xar_go_special_head_p(Hn))) andalso
+                (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
+                true -> xar_fmt_delim(
+                    (xar_kt_env_lookup(Hn, Env, Stbl) ++ "("),
+                    ")",
+                    xar_kt_render_expr_list(Args, Env, Stbl, nil),
+                    "    ",
+                    nil,
+                    96
+                );
+                false -> case (Hn =:= "quote") of
+                    true -> case (is_list(Args) andalso Args =/= []) of
+                        true -> xar_kt_render_quote(al_car(Args));
+                        false -> "null"
+                    end;
+                    false -> case (Hn =:= "quasiquote") of
+                        true -> case (is_list(Args) andalso Args =/= []) of
+                            true -> xar_kt_render_qq(al_car(Args), Env, Stbl, 1);
+                            false -> "null"
+                        end;
+                        false -> case ((Hn =:= "unquote") andalso (N =:= 1)) of
+                            true -> xar_kt_render_expr(al_car(Args), Env, Stbl);
+                            false -> case ((Hn =:= "unquote-splicing") andalso (N =:= 1)) of
+                                true -> ("alUnquoteSplice(" ++ xar_kt_render_expr(al_car(Args), Env, Stbl) ++ ")");
+                                false -> case (Hn =:= "catch-return") of
+                                    true -> ("alCatchReturn {\n" ++ xar_kt_render_stmts(
     case (Args =:= nil orelse Args =:= []) of
         true -> [nil];
         false -> Args
@@ -1689,71 +1751,73 @@ xar_kt_render_builtin_expr(Expr, Env, Stbl) ->
     Stbl,
     nil
 ) ++ "}");
-                            false -> case (Hn =:= "return-val") of
-                                true -> ("alReturnVal(" ++ case (Args =:= nil orelse Args =:= []) of
+                                    false -> case (Hn =:= "return-val") of
+                                        true -> ("alReturnVal(" ++ case (Args =:= nil orelse Args =:= []) of
     true -> "null";
     false -> xar_kt_render_expr(al_car(Args), Env, Stbl)
 end ++ ")");
-                                false -> case (Hn =:= "->>") of
-                                    true -> xar_kt_render_expr(xar_desugar_thread(Args, Env), Env, Stbl);
-                                    false -> case al_truthy(xar_kt_infix_op(Hn)) of
-                                        true -> xar_kt_render_infix(Hn, Args, Env, Stbl);
-                                        false -> case ((Hn =:= "if") andalso (N >= 2)) of
-                                            true -> C = xar_kt_strip_outer_parens(xar_kt_render_cond(al_car(Args), Env, Stbl)),
-                                            Th = xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl),
-                                            El = case (N >= 3) of
-                                                true -> xar_kt_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
-                                                false -> "null"
-                                            end,
-                                            case (al_truthy(xar_str_contains_p(C, "\n")) orelse
-                                                al_truthy(xar_str_contains_p(Th, "\n")) orelse
-                                                al_truthy(xar_str_contains_p(El, "\n"))) of
-                                                true -> xar_kt_render_iife(Expr, Env, Stbl);
-                                                false -> ("if (" ++ C ++ ") " ++ Th ++ " else " ++ El)
-                                            end;
-                                            false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
-                                                true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ "(" ++ string_join(xar_kt_render_expr_list(al_cdr(Args), Env, Stbl, nil), ", ") ++ ")");
-                                                false -> case (Hn =:= "values") of
-                                                    true -> xar_kt_render_values_expr(xar_kt_render_expr_list(Args, Env, Stbl, nil));
-                                                    false -> case (Hn =:= "lambda") of
-                                                        true -> case (is_list(Args) andalso Args =/= []) of
-                                                            true -> xar_kt_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
-                                                            false -> xar_kt_render_lambda_expr(nil, nil, Env, Stbl)
-                                                        end;
-                                                        false -> case (Hn =:= "error") of
-                                                            true -> Vals = xar_kt_render_expr_list(Args, Env, Stbl, nil),
-                                                            ("error(" ++ al_list_head_or(Vals, "\"error\"") ++ ")");
-                                                            false -> case ((Hn =:= "let") orelse
-                                                                (Hn =:= "par-let") orelse
-                                                                (Hn =:= "let*") orelse
-                                                                (Hn =:= "mv-let") orelse
-                                                                (Hn =:= "bind") orelse
-                                                                (Hn =:= "progn") orelse
-                                                                (Hn =:= "with-arena") orelse
-                                                                (Hn =:= "cond") orelse
-                                                                (Hn =:= "case") orelse
-                                                                (Hn =:= "match") orelse
-                                                                (Hn =:= "recv-match") orelse
-                                                                (Hn =:= "setq") orelse
-                                                                (Hn =:= "while")) of
-                                                                true -> xar_kt_render_iife(Expr, Env, Stbl);
-                                                                false -> Std = xar_kt_render_std_builtin(Hn, Args, N, Env, Stbl),
-                                                                case (not (Std =:= nil orelse Std =:= [])) of
-                                                                    true -> Std;
-                                                                    false ->
-                                                                        Sa = xar_kt_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
-                                                                        case (not (Sa =:= nil orelse Sa =:= [])) of
-                                                                            true -> Sa;
+                                        false -> case (Hn =:= "->>") of
+                                            true -> xar_kt_render_expr(xar_desugar_thread(Args, Env), Env, Stbl);
+                                            false -> case al_truthy(xar_kt_infix_op(Hn)) of
+                                                true -> xar_kt_render_infix(Hn, Args, Env, Stbl);
+                                                false -> case ((Hn =:= "if") andalso (N >= 2)) of
+                                                    true -> C = xar_kt_strip_outer_parens(xar_kt_render_cond(al_car(Args), Env, Stbl)),
+                                                    Th = xar_kt_render_expr(al_car(al_cdr(Args)), Env, Stbl),
+                                                    El = case (N >= 3) of
+                                                        true -> xar_kt_render_expr(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
+                                                        false -> "null"
+                                                    end,
+                                                    case (al_truthy(xar_str_contains_p(C, "\n")) orelse
+                                                        al_truthy(xar_str_contains_p(Th, "\n")) orelse
+                                                        al_truthy(xar_str_contains_p(El, "\n"))) of
+                                                        true -> xar_kt_render_iife(Expr, Env, Stbl);
+                                                        false -> ("if (" ++ C ++ ") " ++ Th ++ " else " ++ El)
+                                                    end;
+                                                    false -> case ((Hn =:= "funcall") andalso (N >= 1)) of
+                                                        true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ "(" ++ string_join(xar_kt_render_expr_list(al_cdr(Args), Env, Stbl, nil), ", ") ++ ")");
+                                                        false -> case (Hn =:= "values") of
+                                                            true -> xar_kt_render_values_expr(xar_kt_render_expr_list(Args, Env, Stbl, nil));
+                                                            false -> case (Hn =:= "lambda") of
+                                                                true -> case (is_list(Args) andalso Args =/= []) of
+                                                                    true -> xar_kt_render_lambda_expr(al_car(Args), al_cdr(Args), Env, Stbl);
+                                                                    false -> xar_kt_render_lambda_expr(nil, nil, Env, Stbl)
+                                                                end;
+                                                                false -> case (Hn =:= "error") of
+                                                                    true -> Vals = xar_kt_render_expr_list(Args, Env, Stbl, nil),
+                                                                    ("error(" ++ al_list_head_or(Vals, "\"error\"") ++ ")");
+                                                                    false -> case ((Hn =:= "let") orelse
+                                                                        (Hn =:= "par-let") orelse
+                                                                        (Hn =:= "let*") orelse
+                                                                        (Hn =:= "mv-let") orelse
+                                                                        (Hn =:= "bind") orelse
+                                                                        (Hn =:= "progn") orelse
+                                                                        (Hn =:= "with-arena") orelse
+                                                                        (Hn =:= "cond") orelse
+                                                                        (Hn =:= "case") orelse
+                                                                        (Hn =:= "match") orelse
+                                                                        (Hn =:= "recv-match") orelse
+                                                                        (Hn =:= "setq") orelse
+                                                                        (Hn =:= "while")) of
+                                                                        true -> xar_kt_render_iife(Expr, Env, Stbl);
+                                                                        false -> Std = xar_kt_render_std_builtin(Hn, Args, N, Env, Stbl),
+                                                                        case (not (Std =:= nil orelse Std =:= [])) of
+                                                                            true -> Std;
                                                                             false ->
-                                                                                xar_fmt_delim(
-                                                                                    (xar_kt_env_lookup(Hn, Env, Stbl) ++ "("),
-                                                                                    ")",
-                                                                                    xar_kt_render_expr_list(Args, Env, Stbl, nil),
-                                                                                    "    ",
-                                                                                    nil,
-                                                                                    96
-                                                                                )
+                                                                                Sa = xar_kt_try_struct_or_adt_call(Hn, Args, N, Env, Stbl),
+                                                                                case (not (Sa =:= nil orelse Sa =:= [])) of
+                                                                                    true -> Sa;
+                                                                                    false ->
+                                                                                        xar_fmt_delim(
+                                                                                            (xar_kt_env_lookup(Hn, Env, Stbl) ++ "("),
+                                                                                            ")",
+                                                                                            xar_kt_render_expr_list(Args, Env, Stbl, nil),
+                                                                                            "    ",
+                                                                                            nil,
+                                                                                            96
+                                                                                        )
+                                                                                end
                                                                         end
+                                                                    end
                                                                 end
                                                             end
                                                         end

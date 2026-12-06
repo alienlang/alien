@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -621,6 +621,23 @@ export function xaMacTopCountNew(acc: unknown, prev: unknown, cnt: unknown, lim:
   }
 }
 
+/**
+ * Scopes `stbl` with `__fn_tparams` when a `__xa_mod_top` form wraps a generic `def`/`defun`, so `let` binder
+ * validation inside module-scoped generics sees the function's type parameters.
+ */
+export function xaMacModTopStbl(inner: unknown, stbl: unknown): unknown {
+  if ((pairp(inner) &&
+    symbolp(head(inner)) &&
+    pairp(tail(inner)) &&
+    pairp(nth(1n, inner)) &&
+    al_truthy(xaStrIn(stringDowncase(al_str(head(inner))), "def", "def-", "defun", "defun-local")))) {
+    const hi = xaParseFnHdr(nth(1n, inner), "Function error");
+    return xaAvlPut("__fn_tparams", xaStrListToAvl(nth(2n, hi), null), stbl);
+  } else {
+    return stbl;
+  }
+}
+
 /** Check the size of newly emitted forms before expanding the next top-level form. */
 export function xaMacTopNext(forms: unknown, stbl: unknown, gid: unknown, acc: unknown, prev: unknown, lim: unknown, cnt: unknown): unknown {
   const n = ((lim === null) ? cnt : xaMacTopCountNew(acc, prev, cnt, lim));
@@ -653,7 +670,7 @@ export function xaMacExpandTopCounted(forms: unknown, stbl: unknown, gid: unknow
         if ((xaMacHasMatchLoop([inner]) === null)) {
           return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
         } else {
-          const rw = xaMacRwEval(inner, null, stbl, gid);
+          const rw = xaMacRwEval(inner, null, xaMacModTopStbl(inner, stbl), gid);
           return xaMacTopNext(rem, stbl, tail(rw), cons([sym("__xa_mod_top"), nth(1n, f), head(rw)], acc), acc, lim, cnt);
         }
       } else if ((al_equal(hn, "defun") ||

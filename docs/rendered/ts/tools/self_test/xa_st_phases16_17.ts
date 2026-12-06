@@ -945,8 +945,8 @@ export function xatCheckP15e(cliBin: unknown, comp: unknown, td: unknown): unkno
 /** @caps (!io !fs !exec !actors) */
 export function xatRunPhase16(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
   return xatBindErr(
     e15a(gcA),
     xatCheckP15a(comp, td),
@@ -2550,7 +2550,7 @@ export function xatCheckP17ResultIoHygiene(cliBin: unknown, comp: unknown, libd:
  */
 /** @caps (!fs !exec) */
 export function xatCheckP17NeonLib(cfg: unknown, cliBin: unknown, comp: unknown, td: unknown): unknown {
-  const dir = cfg.get("dir");
+  const dir = (cfg.get("dir") ?? null);
   const libd = (al_equal(dir, "src") ? "lib" : xatPathJoin(dir, "../lib"));
   const lok = xatPutFile(
     td,
@@ -3028,9 +3028,9 @@ export function xatCheckP16e(cliBin: unknown, comp: unknown, td: unknown): unkno
 /** @caps (!io !fs !exec) */
 export function xatRunPhase17(cfg: unknown, td: unknown): unknown {
   const t0 = sysTimeNs();
-  const comp = cfg.get("compiler");
-  const cliBin = cfg.get("cli");
-  const linkerBin = cfg.get("linker");
+  const comp = (cfg.get("compiler") ?? null);
+  const cliBin = (cfg.get("cli") ?? null);
+  const linkerBin = (cfg.get("linker") ?? null);
   return al_or(
     xatFirstErr(
       [

@@ -110,12 +110,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -124,6 +148,28 @@ func alPut(m any, k, v any) any {
 		return out
 	}
 	return m
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
@@ -206,7 +252,7 @@ func xavDefaultPath(dir any, name string) string {
 // !caps: !exec
 func xavFillDefaults(cfg XaiCfgMap) XaiCfgMap {
 	if (alGet(cfg, "compiler") == nil) {
-		return alPut(cfg, "compiler", xavDefaultPath(xavSelfDir(), "alien-compiler"))
+		return alNarrow[XaiCfgMap](alPut(cfg, "compiler", xavDefaultPath(xavSelfDir(), "alien-compiler")))
 	} else {
 		return cfg
 	}
@@ -248,7 +294,7 @@ func xavParsePosIntLoop(s string, i int64, n int64, acc int64) any {
 // Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
 func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail any } {
 	if (args == nil) {
-		return alCons(true, cfg)
+		return struct{ Head bool; Tail any }{Head: true, Tail: cfg}
 	} else {
 		a := alHead(args)
 		rem := alTail(args)
@@ -262,7 +308,7 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			return xavParseArgsLoop(rem, alPut(cfg, "strict-unpriv", true))
 		} else if alEqual(a, "--arch") {
 			if ((rem == nil) || (!(alEqual(alHead(rem), "x86-64") || alEqual(alHead(rem), "aarch64")))) {
-				return alCons(nil, "invalid --arch value (expected x86-64 or aarch64)")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "invalid --arch value (expected x86-64 or aarch64)"}
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "arch", alHead(rem)))
 			}
@@ -272,31 +318,31 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			return xavParseArgsLoop(rem, alPut(cfg, "self-test", true))
 		} else if alEqual(a, "--jobs") {
 			if (rem == nil) {
-				return alCons(nil, "missing value for --jobs")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --jobs"}
 			} else {
 				sv := alHead(rem)
 				jv := func() any { if (alLen(sv) == 0) { return nil }; return xavParsePosIntLoop(sv, 0, alLen(sv), 0) }()
 				if ((jv == nil) || (jv < 1) || (jv > 16)) {
-					return alCons(nil, alCat("invalid --jobs value (expected 1..16): ", sv))
+					return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("invalid --jobs value (expected 1..16): ", sv)}
 				} else {
 					return xavParseArgsLoop(alTail(rem), alPut(cfg, "jobs", jv))
 				}
 			}
 		} else if alEqual(a, "--file") {
 			if (rem == nil) {
-				return alCons(nil, "missing value for --file")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --file"}
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "file", alHead(rem)))
 			}
 		} else if alEqual(a, "--air-file") {
 			if (rem == nil) {
-				return alCons(nil, "missing value for --air-file")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --air-file"}
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "air-file", alHead(rem)))
 			}
 		} else if alEqual(a, "--ct-check") {
 			if (rem == nil) {
-				return alCons(nil, "missing value for --ct-check")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --ct-check"}
 			} else {
 				return xavParseArgsLoop(
 					alTail(rem),
@@ -305,7 +351,7 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			}
 		} else if alEqual(a, "--ct-declassify") {
 			if (rem == nil) {
-				return alCons(nil, "missing value for --ct-declassify")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --ct-declassify"}
 			} else {
 				return xavParseArgsLoop(
 					alTail(rem),
@@ -315,18 +361,18 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 		} else if alEqual(a, "--ct-level") {
 			if ((rem == nil) ||
 				(!(alEqual(alHead(rem), "a") || alEqual(alHead(rem), "b") || alEqual(alHead(rem), "both")))) {
-				return alCons(nil, "invalid --ct-level value (expected a, b or both)")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "invalid --ct-level value (expected a, b or both)"}
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "ct-level", alHead(rem)))
 			}
 		} else if alEqual(a, "--compiler") {
 			if (rem == nil) {
-				return alCons(nil, "missing value for --compiler")
+				return struct{ Head bool; Tail any }{Head: nil, Tail: "missing value for --compiler"}
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "compiler", alHead(rem)))
 			}
 		} else {
-			return alCons(nil, alCat("unknown argument: ", a))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("unknown argument: ", a)}
 		}
 	}
 }

@@ -289,34 +289,37 @@ xar_ts_ext_fwd_decls(Mlows, Tkey, Stbl, Kw, Acc) ->
 %% Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 %% TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 xar_render_trait_env(F, Env, Stbl, Lang) ->
-    {values, Traw, Tyvar} = xar_trait_hdr(F),
-    Kw = xar_env_kw(Env),
-    Cm = xar_env_curmod(Env),
-    Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
-    Tname = xar_trait_pascal_in(Traw, Env, Stbl, Kw, Lang),
-    Ms = xar_trait_methods(F),
-    Note = xar_sanitize_comment(xar_trait_note(Tname), true),
-    Sups = xar_map_list(xar_trait_super_raws(F), fun(R) -> xar_trait_pascal_in(R, Env, Stbl, Kw, Lang) end),
-    {values, StblTp0, Tv} = xar_trait_tp_stbl(Tyvar, Lang, Kw, Stbl),
-    StblTp = al_put(case (StblTp0 =:= nil orelse StblTp0 =:= []) of
+    case al_truthy(xar_t15_trait_p(F)) of
+        true -> xar_t15_pjtr_trait(F, Env, Stbl, Lang);
+        false ->
+            {values, Traw, Tyvar} = xar_trait_hdr(F),
+            Kw = xar_env_kw(Env),
+            Cm = xar_env_curmod(Env),
+            Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
+            Tname = xar_trait_pascal_in(Traw, Env, Stbl, Kw, Lang),
+            Ms = xar_trait_methods(F),
+            Note = xar_sanitize_comment(xar_trait_note(Tname), true),
+            Sups = xar_map_list(xar_trait_super_raws(F), fun(R) -> xar_trait_pascal_in(R, Env, Stbl, Kw, Lang) end),
+            {values, StblTp0, Tv} = xar_trait_tp_stbl(Tyvar, Lang, Kw, Stbl),
+            StblTp = al_put(case (StblTp0 =:= nil orelse StblTp0 =:= []) of
     true -> #{};
     false -> StblTp0
 end, "__cur_trait_form", F),
-    Body = xar_pjtr_m_trait_methods(Ms, Tyvar, Env, StblTp, Lang, Kw, nil),
-    SupApp = fun(S) -> case (Tv =:= "") of
-            true -> S;
-            false ->
-                (S ++ case (Lang =:= "py") of
+            Body = xar_pjtr_m_trait_methods(Ms, Tyvar, Env, StblTp, Lang, Kw, nil),
+            SupApp = fun(S) -> case (Tv =:= "") of
+                    true -> S;
+                    false ->
+                        (S ++ case (Lang =:= "py") of
     true -> "[";
     false -> "<"
 end ++ Tv ++ case (Lang =:= "py") of
     true -> "]";
     false -> ">"
 end)
-        end end,
-    Dcomp = xar_trait_defaults_companion(F, Tname, Env, Stbl, Lang, Kw),
-    case (Lang =:= "py") of
-        true -> ("# " ++ Note ++ "\n" ++ "class " ++ Tname ++ case (Tv =:= "") of
+                end end,
+            Dcomp = xar_trait_defaults_companion(F, Tname, Env, Stbl, Lang, Kw),
+            case (Lang =:= "py") of
+                true -> ("# " ++ Note ++ "\n" ++ "class " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("[" ++ Tv ++ "]")
 end ++ "(" ++ case (Sups =:= nil orelse Sups =:= []) of
@@ -326,8 +329,8 @@ end ++ "Protocol):\n" ++ case (al_len(Body) =:= 0) of
     true -> "    pass\n";
     false -> Body
 end ++ "\n");
-        false -> case (Lang =:= "js") of
-            true -> ("/**\n * " ++ Note ++ "\n" ++ case (Tv =:= "") of
+                false -> case (Lang =:= "js") of
+                    true -> ("/**\n * " ++ Note ++ "\n" ++ case (Tv =:= "") of
     true -> "";
     false -> (" * @template " ++ Tv ++ "\n")
 end ++ " * @typedef {Object} " ++ Tname ++ "\n" ++ bytes_concat(
@@ -336,19 +339,19 @@ end ++ " * @typedef {Object} " ++ Tname ++ "\n" ++ bytes_concat(
         fun(S_1) -> (" * @see " ++ S_1 ++ " supertrait: every " ++ Tname ++ " impl also implements " ++ SupApp(S_1) ++ "\n") end
     )
 ) ++ Body ++ " */\n\n" ++ Dcomp);
-            false -> case (Lang =:= "ts") of
-                true -> Recs = xar_trait_impl_recs(Tkey, Stbl),
-                Lmod = case (Recs =:= nil orelse Recs =:= []) of
-                    true -> nil;
-                    false -> xar_impl_rec_mod(xar_list_last(Recs))
-                end,
-                ExtDecls = case ((not (Cm =:= nil orelse Cm =:= [])) andalso
-                    (not (Lmod =:= nil orelse Lmod =:= [])) andalso
-                    (not (Lmod =:= Cm))) of
-                    true -> xar_ts_ext_fwd_decls(xar_trait_method_lows(F, xar_trait_impls(Tkey, Stbl)), Tkey, Stbl, Kw, nil);
-                    false -> ""
-                end,
-                ("/** " ++ Note ++ " */\n" ++ "export interface " ++ Tname ++ case (Tv =:= "") of
+                    false -> case (Lang =:= "ts") of
+                        true -> Recs = xar_trait_impl_recs(Tkey, Stbl),
+                        Lmod = case (Recs =:= nil orelse Recs =:= []) of
+                            true -> nil;
+                            false -> xar_impl_rec_mod(xar_list_last(Recs))
+                        end,
+                        ExtDecls = case ((not (Cm =:= nil orelse Cm =:= [])) andalso
+                            (not (Lmod =:= nil orelse Lmod =:= [])) andalso
+                            (not (Lmod =:= Cm))) of
+                            true -> xar_ts_ext_fwd_decls(xar_trait_method_lows(F, xar_trait_impls(Tkey, Stbl)), Tkey, Stbl, Kw, nil);
+                            false -> ""
+                        end,
+                        ("/** " ++ Note ++ " */\n" ++ "export interface " ++ Tname ++ case (Tv =:= "") of
     true -> "";
     false -> ("<" ++ Tv ++ " = unknown>")
 end ++ case (Sups =:= nil orelse Sups =:= []) of
@@ -358,18 +361,19 @@ end ++ " {\n" ++ Body ++ "}\n\n" ++ Dcomp ++ case (al_len(ExtDecls) =:= 0) of
     true -> "";
     false -> (ExtDecls ++ "\n")
 end);
-                false -> Recs_1 = xar_trait_impl_recs(Tkey, Stbl),
-                Fwd = case ((not (Recs_1 =:= nil orelse Recs_1 =:= [])) andalso
-                    (not al_truthy(xar_trait_has_impl_in_mod_p(Cm, Recs_1)))) of
-                    true -> xar_rust_trait_forwarders(Tkey, Env, Stbl);
-                    false -> ""
-                end,
-                ("// " ++ Note ++ "\n" ++ "pub trait " ++ Tname ++ case (Sups =:= nil orelse Sups =:= []) of
+                        false -> Recs_1 = xar_trait_impl_recs(Tkey, Stbl),
+                        Fwd = case ((not (Recs_1 =:= nil orelse Recs_1 =:= [])) andalso
+                            (not al_truthy(xar_trait_has_impl_in_mod_p(Cm, Recs_1)))) of
+                            true -> xar_rust_trait_forwarders(Tkey, Env, Stbl);
+                            false -> ""
+                        end,
+                        ("// " ++ Note ++ "\n" ++ "pub trait " ++ Tname ++ case (Sups =:= nil orelse Sups =:= []) of
     true -> "";
     false -> (": " ++ string_join(Sups, " + "))
 end ++ " {\n" ++ Body ++ "}\n\n" ++ Fwd)
+                    end
+                end
             end
-        end
     end.
 
 %% Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
@@ -1733,84 +1737,88 @@ xar_trim_trailing_blank(S) ->
 %% `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 %% constrained generic classes, factories or `impl<...>` blocks.
 xar_render_impl_env(F, Env, Stbl, Lang) ->
-    {values, Traw, Ty} = xar_impl_hdr(F),
-    Kw = xar_env_kw(Env),
-    Cm = xar_env_curmod(Env),
-    Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
-    Tmod = xar_key_mod(Tkey),
-    HasTrait = (not al_null(xar_trait_form_of(Tkey, Stbl))),
-    Tname = xar_trait_pascal_in(Traw, Env, Stbl, Kw, Lang),
-    Label = xar_impl_label_in(Tkey, Tname, Ty, Env, Stbl, Kw, Lang),
-    Ds = xar_impl_members(F),
-    Renamed = xar_impl_renamed_members_in(F, Tkey, Cm),
-    Nms = xar_impl_member_names_in(F, Tkey, Env, Lang, Kw),
-    Tbl = xar_impl_member_table(Ds, Nms, Lang, Kw, nil),
-    Note = xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), true),
-    Recs = xar_trait_impl_recs(Tkey, Stbl),
-    IsLast = xar_impl_is_last_rec_p(F, Cm, Recs),
-    RsEmitFwd = case al_truthy(HasTrait) of
-        true -> case (Cm =:= Tmod) of true -> xar_impl_is_last_in_mod_p(F, Cm, Tmod, Recs); false -> nil end;
-        false -> IsLast
-    end,
-    Fwd = case (Lang =:= "rust") of
-        true -> case al_truthy(RsEmitFwd) of
-            true -> xar_rust_trait_forwarders(Tkey, Env, Stbl);
-            false -> ""
-        end;
-        false -> case (not al_truthy(IsLast)) of
-            true -> "";
-            false -> xar_render_trait_forwarders(Tkey, Env, Stbl, Lang)
-        end
-    end,
-    {values, Tvars, Bounds, StblIp} = xar_impl_tparams(F, Stbl, Lang, Kw),
-    Tystr = xar_render_type_in(Ty, Lang, Kw, Env, xar_stbl_rust_dyn(StblIp, Lang)),
-    Cnote = case (Tvars =:= nil orelse Tvars =:= []) of
-        true -> "";
-        false -> (" requires " ++ xar_bounds_note_in(Tvars, Bounds, Env, Stbl, Kw, Lang, nil))
-    end,
-    case (Lang =:= "py") of
-        true -> Bodies = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
-        (Bodies ++ "# " ++ Note ++ Cnote ++ "\nclass " ++ Label ++ xar_py_tgen(Tvars, Bounds, Env, Stbl, Kw, nil) ++ ":\n" ++ case (Tbl =:= nil orelse Tbl =:= []) of
+    case al_truthy(xar_t15_impl_p(F, Env, Stbl)) of
+        true -> xar_t15_pjtr_impl(F, Env, Stbl, Lang);
+        false ->
+            {values, Traw, Ty} = xar_impl_hdr(F),
+            Kw = xar_env_kw(Env),
+            Cm = xar_env_curmod(Env),
+            Tkey = xar_resolve_trait_key_env(Traw, Env, Stbl),
+            Tmod = xar_key_mod(Tkey),
+            HasTrait = (not al_null(xar_trait_form_of(Tkey, Stbl))),
+            Tname = xar_trait_pascal_in(Traw, Env, Stbl, Kw, Lang),
+            Label = xar_impl_label_in(Tkey, Tname, Ty, Env, Stbl, Kw, Lang),
+            Ds = xar_impl_members(F),
+            Renamed = xar_impl_renamed_members_in(F, Tkey, Cm),
+            Nms = xar_impl_member_names_in(F, Tkey, Env, Lang, Kw),
+            Tbl = xar_impl_member_table(Ds, Nms, Lang, Kw, nil),
+            Note = xar_sanitize_comment(("Alien impl (" ++ Tname ++ " " ++ xar_ty_expr_label(Ty) ++ ")"), true),
+            Recs = xar_trait_impl_recs(Tkey, Stbl),
+            IsLast = xar_impl_is_last_rec_p(F, Cm, Recs),
+            RsEmitFwd = case al_truthy(HasTrait) of
+                true -> case (Cm =:= Tmod) of true -> xar_impl_is_last_in_mod_p(F, Cm, Tmod, Recs); false -> nil end;
+                false -> IsLast
+            end,
+            Fwd = case (Lang =:= "rust") of
+                true -> case al_truthy(RsEmitFwd) of
+                    true -> xar_rust_trait_forwarders(Tkey, Env, Stbl);
+                    false -> ""
+                end;
+                false -> case (not al_truthy(IsLast)) of
+                    true -> "";
+                    false -> xar_render_trait_forwarders(Tkey, Env, Stbl, Lang)
+                end
+            end,
+            {values, Tvars, Bounds, StblIp} = xar_impl_tparams(F, Stbl, Lang, Kw),
+            Tystr = xar_render_type_in(Ty, Lang, Kw, Env, xar_stbl_rust_dyn(StblIp, Lang)),
+            Cnote = case (Tvars =:= nil orelse Tvars =:= []) of
+                true -> "";
+                false -> (" requires " ++ xar_bounds_note_in(Tvars, Bounds, Env, Stbl, Kw, Lang, nil))
+            end,
+            case (Lang =:= "py") of
+                true -> Bodies = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
+                (Bodies ++ "# " ++ Note ++ Cnote ++ "\nclass " ++ Label ++ xar_py_tgen(Tvars, Bounds, Env, Stbl, Kw, nil) ++ ":\n" ++ case (Tbl =:= nil orelse Tbl =:= []) of
     true -> "    pass\n";
     false -> xar_impl_py_binds(Tbl, nil)
 end ++ "\n" ++ Fwd);
-        false -> case (Lang =:= "js") of
-            true -> Bodies_1 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
-            (Bodies_1 ++ "/** " ++ Note ++ Cnote ++ case (Tvars =:= nil orelse Tvars =:= []) of
+                false -> case (Lang =:= "js") of
+                    true -> Bodies_1 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
+                    (Bodies_1 ++ "/** " ++ Note ++ Cnote ++ case (Tvars =:= nil orelse Tvars =:= []) of
     true -> "";
     false -> (" @template " ++ string_join(Tvars, ", "))
 end ++ " @type {" ++ Tname ++ "<" ++ Tystr ++ ">} */\n" ++ "const " ++ Label ++ " = Object.freeze({" ++ case (Tbl =:= nil orelse Tbl =:= []) of
     true -> "";
     false -> (" " ++ xar_impl_obj_entries(Tbl, nil) ++ " ")
 end ++ "});\n\n" ++ Fwd);
-            false -> case ((Lang =:= "ts") andalso (not (Tvars =:= nil orelse Tvars =:= []))) of
-                true -> Bodies_2 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
-                Ents = xar_ts_impl_entries(F, Ty, Tbl, xar_impl_tpset_of(Tvars, F), Env, Stbl, Kw),
-                (Bodies_2 ++ "/** " ++ Note ++ " */\n" ++ "const " ++ Label ++ " = " ++ xar_br_tgen(Tvars, Bounds, Env, Stbl, Kw, "ts", nil) ++ "()" ++ case al_truthy(HasTrait) of
+                    false -> case ((Lang =:= "ts") andalso (not (Tvars =:= nil orelse Tvars =:= []))) of
+                        true -> Bodies_2 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
+                        Ents = xar_ts_impl_entries(F, Ty, Tbl, xar_impl_tpset_of(Tvars, F), Env, Stbl, Kw),
+                        (Bodies_2 ++ "/** " ++ Note ++ " */\n" ++ "const " ++ Label ++ " = " ++ xar_br_tgen(Tvars, Bounds, Env, Stbl, Kw, "ts", nil) ++ "()" ++ case al_truthy(HasTrait) of
     true -> (": " ++ Tname ++ "<" ++ Tystr ++ ">");
     false -> ""
 end ++ " => ({" ++ case (al_len(Ents) =:= 0) of
     true -> "";
     false -> (" " ++ Ents ++ " ")
 end ++ "});\n\n" ++ Fwd);
-                false -> case (Lang =:= "ts") of
-                    true -> Bodies_3 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
-                    Tann = case al_truthy(HasTrait) of
-                        true -> (": " ++ Tname ++ "<" ++ Tystr ++ ">");
-                        false -> ""
-                    end,
-                    Ents_1 = xar_ts_impl_entries(F, Ty, Tbl, #{}, Env, Stbl, Kw),
-                    (Bodies_3 ++ "/** " ++ Note ++ " */\n" ++ "const " ++ Label ++ Tann ++ " = {" ++ case (al_len(Ents_1) =:= 0) of
+                        false -> case (Lang =:= "ts") of
+                            true -> Bodies_3 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
+                            Tann = case al_truthy(HasTrait) of
+                                true -> (": " ++ Tname ++ "<" ++ Tystr ++ ">");
+                                false -> ""
+                            end,
+                            Ents_1 = xar_ts_impl_entries(F, Ty, Tbl, #{}, Env, Stbl, Kw),
+                            (Bodies_3 ++ "/** " ++ Note ++ " */\n" ++ "const " ++ Label ++ Tann ++ " = {" ++ case (al_len(Ents_1) =:= 0) of
     true -> "";
     false -> (" " ++ Ents_1 ++ " ")
 end ++ "};\n\n" ++ Fwd);
-                    false -> case al_truthy(HasTrait) of
-                        true -> ("// " ++ Note ++ "\nimpl" ++ xar_br_tgen(Tvars, Bounds, Env, Stbl, Kw, "rust", nil) ++ " " ++ Tname ++ " for " ++ Tystr ++ " {\n" ++ xar_trim_trailing_blank(xar_render_impl_rust_items_of(F, Env, Stbl)) ++ "}\n\n" ++ Fwd);
-                        false -> ("// " ++ Note ++ " (trait " ++ Tname ++ " not declared in this unit)\n" ++ xar_render_impl_bodies(Renamed, Env, Stbl, "rust", nil) ++ Fwd)
+                            false -> case al_truthy(HasTrait) of
+                                true -> ("// " ++ Note ++ "\nimpl" ++ xar_br_tgen(Tvars, Bounds, Env, Stbl, Kw, "rust", nil) ++ " " ++ Tname ++ " for " ++ Tystr ++ " {\n" ++ xar_trim_trailing_blank(xar_render_impl_rust_items_of(F, Env, Stbl)) ++ "}\n\n" ++ Fwd);
+                                false -> ("// " ++ Note ++ " (trait " ++ Tname ++ " not declared in this unit)\n" ++ xar_render_impl_bodies(Renamed, Env, Stbl, "rust", nil) ++ Fwd)
+                            end
+                        end
                     end
                 end
             end
-        end
     end.
 
 %% Emit `this.field = field;` constructor assignments for a frozen JS struct class.
@@ -3609,7 +3617,27 @@ xar_render_top_loop_env_seen(Forms, Stbl, Lang, Annotate, Env, Docmap, DocPfx, I
 %% Render a sequence of top-level forms while threading `(import ...)` scope updates and optional
 %% `--annotate` comments.
 xar_render_top_loop_env(Forms, Stbl, Lang, Annotate, Env, Docmap, DocPfx, Idx, Acc) ->
-    xar_render_top_loop_env_seen(Forms, Stbl, Lang, Annotate, Env, Docmap, DocPfx, Idx, #{}, Acc).
+    case ((Lang =:= "ts") andalso al_null(xar_env_curmod(Env))) of
+        true -> Stbl2 = xar_t15_pjtr_seed_ts_stbl(Forms, Stbl),
+        Body = xar_render_top_loop_env_seen(Forms, Stbl2, Lang, Annotate, Env, Docmap, DocPfx, Idx, #{}, Acc),
+        Accs = xar_t15_pjtr_ts_accessors(Forms, Env, Stbl2),
+        (Body ++ Accs);
+        false -> case ((Lang =:= "rust") andalso al_null(xar_env_curmod(Env))) of
+            true -> xar_render_top_loop_env_seen(
+                Forms,
+                xar_t15_pjtr_seed_rust_stbl(Forms, Stbl),
+                Lang,
+                Annotate,
+                Env,
+                Docmap,
+                DocPfx,
+                Idx,
+                #{},
+                Acc
+            );
+            false -> xar_render_top_loop_env_seen(Forms, Stbl, Lang, Annotate, Env, Docmap, DocPfx, Idx, #{}, Acc)
+        end
+    end.
 
 %% Alien semantics helpers
 

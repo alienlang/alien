@@ -1154,7 +1154,7 @@ export function xanT9cSuperAdd(trlc: unknown, traits: unknown, acc: unknown, fue
   } else if ((!traits.has(trlc))) {
     return cons(trlc, acc);
   } else {
-    return xanT9cSuperList(xanT9cTrecSupers(traits.get(trlc)), traits, cons(trlc, acc), al_wrap((fuel - 1n)));
+    return xanT9cSuperList(xanT9cTrecSupers((traits.get(trlc) ?? null)), traits, cons(trlc, acc), al_wrap((fuel - 1n)));
   }
 }
 
@@ -1194,7 +1194,7 @@ export function xanT9cCheckSuperImpls(trkeys: unknown, traits: unknown, impltype
   if ((trkeys === null)) {
     return cons(true, null);
   } else {
-    const sups = xanT9cTrecSupers(traits.get(head(trkeys)));
+    const sups = xanT9cTrecSupers((traits.get(head(trkeys)) ?? null));
     if ((sups === null)) {
       return xanT9cCheckSuperImpls(tail(trkeys), traits, impltypes, implset);
     } else {
@@ -1468,7 +1468,7 @@ export function xanT9cAddImpl(f: unknown, traits: unknown, implset: unknown, imp
   } else {
     const trlc = xanT9cLc(head(hdr));
     const tylc = xanT9cTyKey(nth(1n, hdr));
-    const trec = traits.get(trlc);
+    const trec = (traits.get(trlc) ?? null);
     return xanLetOk(
       (pr(xanT9cParseImplDefs(ds, trec, trlc, tylc, head(hdr), new Map(), implmeth)))(
         _c(xanT9cCheckComplete(al_at(trec, 2n), head(pr), trlc, tylc)),
@@ -1582,7 +1582,7 @@ export function xanT9cParsePimpl(f: unknown, traits: unknown): unknown {
           return xanErrCat("Every type parameter must occur in the implemented type in impl of ", al_str(head(hdr)));
         } else {
           return xanLetOk(
-            (pr(xanT9cParseImplDefs(ds, traits.get(xanT9cLc(head(hdr))), xanT9cLc(head(hdr)), xanT9cTyKey(tmpl), head(hdr), new Map(), new Map())))(_c(xanT9cCheckComplete(al_at(traits.get(xanT9cLc(head(hdr))), 2n), head(pr), xanT9cLc(head(hdr)), xanT9cTyKey(tmpl)))),
+            (pr(xanT9cParseImplDefs(ds, (traits.get(xanT9cLc(head(hdr))) ?? null), xanT9cLc(head(hdr)), xanT9cTyKey(tmpl), head(hdr), new Map(), new Map())))(_c(xanT9cCheckComplete(al_at((traits.get(xanT9cLc(head(hdr))) ?? null), 2n), head(pr), xanT9cLc(head(hdr)), xanT9cTyKey(tmpl)))),
             cons(true, [xanT9cLc(head(hdr)), tvs, al_at(hv, 1n), tmpl, ds, head(hdr)])
           );
         }
@@ -1628,7 +1628,7 @@ export function xanT9cBmCompleteP(tvs: unknown, bm: unknown): unknown {
 export function xanT9cBoundsOkP(tvs: unknown, trs: unknown, bm: unknown, implset: unknown): unknown {
   if (((tvs === null) || (trs === null))) {
     return true;
-  } else if ((!(al_truthy(xanT9cHasAllImpls(head(trs), xanT9cTyKey(bm.get(xanT9cLc(head(tvs)))), implset))))) {
+  } else if ((!(al_truthy(xanT9cHasAllImpls(head(trs), xanT9cTyKey((bm.get(xanT9cLc(head(tvs))) ?? null)), implset))))) {
     return null;
   } else {
     return xanT9cBoundsOkP(tail(tvs), tail(trs), bm, implset);
@@ -2160,7 +2160,7 @@ export function xanT9cEmitGeninsts(pairs: unknown, gt: unknown, acc: unknown): u
   } else {
     const trlc = head(head(pairs));
     const tylc = tail(head(pairs));
-    const trec = xanT9cGtTraits(gt).get(trlc);
+    const trec = (xanT9cGtTraits(gt).get(trlc) ?? null);
     return xanLetOk(
       (ds(xanT9cEmitImpl(al_at(trec, 2n), trlc, tylc, xanT9cGtImplmeth(gt), gt, null)))(),
       xanT9cEmitGeninsts(tail(pairs), gt, xanRevAppend(ds, acc))
@@ -2608,7 +2608,7 @@ export function xanT9cFtypeofCall(e: unknown, env: unknown, gt: unknown): unknow
   const hd = head(e);
   const hlc = xanT9cLc(head(e));
   if (xanT9cGtMmap(gt).has(hlc)) {
-    const trec = xanT9cGtTraits(gt).get(xanT9cGtMmap(gt).get(hlc));
+    const trec = (xanT9cGtTraits(gt).get((xanT9cGtMmap(gt).get(hlc) ?? null)) ?? null);
     const mrec = xanT9cFindMethod(al_at(trec, 2n), hlc);
     if ((mrec === null)) {
       return null;
@@ -2620,7 +2620,7 @@ export function xanT9cFtypeofCall(e: unknown, env: unknown, gt: unknown): unknow
       return xanT9cTypeof(head(tail(e)), env, gt);
     }
   } else if (xanT9cGtGmap(gt).has(hlc)) {
-    const g = xanT9cGtGmap(gt).get(hlc);
+    const g = (xanT9cGtGmap(gt).get(hlc) ?? null);
     const sol = xanT9cSolve(g, tail(e), env, gt);
     if ((head(sol) === null)) {
       return null;
@@ -2633,9 +2633,9 @@ export function xanT9cFtypeofCall(e: unknown, env: unknown, gt: unknown): unknow
       }
     }
   } else if (xanT9cGtSmap(gt).has(hlc)) {
-    return xanT9cSigRet(xanT9cGtSmap(gt).get(hlc), tail(e), env, gt);
+    return xanT9cSigRet((xanT9cGtSmap(gt).get(hlc) ?? null), tail(e), env, gt);
   } else if (xanT9cGtRmap(gt).has(hlc)) {
-    return xanT9cGtRmap(gt).get(hlc);
+    return (xanT9cGtRmap(gt).get(hlc) ?? null);
   } else if (al_truthy(xanT9cBoolOpP(hlc))) {
     return sym("bool");
   } else if (al_truthy(xanT9cIntOpP(hlc))) {
@@ -2725,7 +2725,7 @@ export function xanT9cUnifyTy(pty: unknown, aty: unknown, tvs: unknown, bm: unkn
     return cons(true, bm);
   } else if ((symbolp(pty) && (!(pty === null)) && al_truthy(xanT9cMemberLcP(pty, tvs)))) {
     const lc = xanT9cLc(pty);
-    if ((bm.has(lc) && (!(al_equal(xanT9cTyKey(bm.get(lc)), xanT9cTyKey(aty)))))) {
+    if ((bm.has(lc) && (!(al_equal(xanT9cTyKey((bm.get(lc) ?? null)), xanT9cTyKey(aty)))))) {
       return cons(null, "Inconsistent type arguments at a parameter position");
     } else if (bm.has(lc)) {
       return cons(true, bm);
@@ -2803,7 +2803,7 @@ export function xanT9cSolveLoop(ps: unknown, args: unknown, env: unknown, gt: un
       const aty = xanT9cTypeof(head(args), env, gt);
       if ((aty === null)) {
         return xanErrCat("Cannot infer the concrete type of an argument to constrained generic ", gname);
-      } else if ((bm.has(tvlc) && (!(al_equal(xanT9cTyKey(bm.get(tvlc)), xanT9cTyKey(aty)))))) {
+      } else if ((bm.has(tvlc) && (!(al_equal(xanT9cTyKey((bm.get(tvlc) ?? null)), xanT9cTyKey(aty)))))) {
         return xanErrCat("Inconsistent type arguments for constrained generic ", gname);
       } else {
         return xanT9cSolveLoop(tail(ps), tail(args), env, gt, tvs, mapPut(bm, tvlc, aty), gname);
@@ -2838,10 +2838,10 @@ export function xanT9cOrderSol(tvs: unknown, trs: unknown, bm: unknown, gt: unkn
     return cons(true, reverse(acc));
   } else if ((!bm.has(xanT9cLc(head(tvs))))) {
     return xanErrCat("Unresolved type parameter in call to constrained generic ", gname);
-  } else if ((!(al_truthy(xanT9cHasAllImpls(head(trs), xanT9cTyKey(bm.get(xanT9cLc(head(tvs)))), xanT9cGtImplset(gt)))))) {
+  } else if ((!(al_truthy(xanT9cHasAllImpls(head(trs), xanT9cTyKey((bm.get(xanT9cLc(head(tvs))) ?? null)), xanT9cGtImplset(gt)))))) {
     return xanErrCat("Missing impl for the type argument of constrained generic ", gname);
   } else {
-    return xanT9cOrderSol(tail(tvs), tail(trs), bm, gt, gname, cons(bm.get(xanT9cLc(head(tvs))), acc));
+    return xanT9cOrderSol(tail(tvs), tail(trs), bm, gt, gname, cons((bm.get(xanT9cLc(head(tvs))) ?? null), acc));
   }
 }
 
@@ -3237,7 +3237,7 @@ export function xanT9cTvsOf(e: unknown, tvenv: unknown, gt: unknown): unknown {
       al_truthy(xanProperListP(head(tail(e)))))) {
       return xanT9cTvsOf(xanT9cLastExpr(tail(tail(e))), xanT9cDropParams(head(tail(e)), tvenv), gt);
     } else if (xanT9cGtMmap(gt).has(hlc)) {
-      const trec = xanT9cGtTraits(gt).get(xanT9cGtMmap(gt).get(hlc));
+      const trec = (xanT9cGtTraits(gt).get((xanT9cGtMmap(gt).get(hlc) ?? null)) ?? null);
       const mrec = xanT9cFindMethod(al_at(trec, 2n), hlc);
       if (((!(mrec === null)) && (xanT9cTyTvs(al_at(mrec, 2n), [al_at(trec, 1n)], null) === null))) {
         return null;
@@ -3245,7 +3245,7 @@ export function xanT9cTvsOf(e: unknown, tvenv: unknown, gt: unknown): unknown {
         return xanT9cTvsItems(tail(e), tvenv, gt, null);
       }
     } else if (xanT9cGtGmap(gt).has(hlc)) {
-      const g = xanT9cGtGmap(gt).get(hlc);
+      const g = (xanT9cGtGmap(gt).get(hlc) ?? null);
       const gr = xanT9cGret(g, xanT9cGtMts(gt));
       const rtvs = xanT9cTyTvs(gr, al_at(g, 2n), null);
       if ((gr === null)) {
@@ -3256,7 +3256,7 @@ export function xanT9cTvsOf(e: unknown, tvenv: unknown, gt: unknown): unknown {
         return xanT9cTvsGenRet(al_at(g, 5n), tail(e), rtvs, tvenv, gt, null);
       }
     } else if (xanT9cGtSmap(gt).has(hlc)) {
-      const sig = xanT9cGtSmap(gt).get(hlc);
+      const sig = (xanT9cGtSmap(gt).get(hlc) ?? null);
       const rtvs = xanT9cTyTvs(al_at(sig, 2n), al_at(sig, 0n), null);
       if ((rtvs === null)) {
         return null;
@@ -3496,8 +3496,8 @@ export function xanT9cRwMatch(e: unknown, env: unknown, tvenv: unknown, cmap: un
 export function xanT9cRwTraitCall(e: unknown, env: unknown, tvenv: unknown, cmap: unknown, gt: unknown, ctx: unknown): unknown {
   const m = head(e);
   const mlc = xanT9cLc(head(e));
-  const trlc = xanT9cGtMmap(gt).get(mlc);
-  const trec = xanT9cGtTraits(gt).get(trlc);
+  const trlc = (xanT9cGtMmap(gt).get(mlc) ?? null);
+  const trec = (xanT9cGtTraits(gt).get(trlc) ?? null);
   const mrec = xanT9cFindMethod(al_at(trec, 2n), mlc);
   const args = tail(e);
   if ((!(xanProperListLen(args) === xanProperListLen(al_at(mrec, 1n))))) {
@@ -3550,7 +3550,7 @@ export function xanT9cCheckRecvArgs(ps: unknown, args: unknown, tvlc: unknown, r
  * after checking that any caller type variable passed in satisfies the callee's trait bounds.
  */
 export function xanT9cRwGenericCall(e: unknown, env: unknown, tvenv: unknown, cmap: unknown, gt: unknown, ctx: unknown): unknown {
-  const g = xanT9cGtGmap(gt).get(xanT9cLc(head(e)));
+  const g = (xanT9cGtGmap(gt).get(xanT9cLc(head(e))) ?? null);
   return xanLetOk(
     (sol(xanT9cSolve(g, tail(e), env, gt)))(
       _ck(xanT9cCheckGenArgs(al_at(g, 5n), tail(e), g, tvenv, cmap, gt, ctx)),
@@ -3676,7 +3676,7 @@ export function xanT9cEmitImpl(ms: unknown, trlc: unknown, tylc: unknown, implme
   if ((ms === null)) {
     return cons(true, reverse(acc));
   } else {
-    const r = implmeth.get(xanT9cMethKey(trlc, tylc, xanT9cLc(al_at(head(ms), 0n))));
+    const r = (implmeth.get(xanT9cMethKey(trlc, tylc, xanT9cLc(al_at(head(ms), 0n)))) ?? null);
     const nm = al_at(r, 5n);
     const env = xanT9cParamEnv(al_at(r, 1n), new Map(), xanT9cGtMts(gt));
     const ctx = ("impl method " + al_str(nm));
@@ -3796,7 +3796,7 @@ export function xanT9cEmitLoop(forms: unknown, gt: unknown, acc: unknown): unkno
     } else if (al_eq(head(f), sym("impl"))) {
       const trlc = xanT9cLc(head(head(tail(f))));
       const tylc = xanT9cTyKey(nth(1n, head(tail(f))));
-      const trec = xanT9cGtTraits(gt).get(trlc);
+      const trec = (xanT9cGtTraits(gt).get(trlc) ?? null);
       return xanLetOk(
         (ds(xanT9cEmitImpl(al_at(trec, 2n), trlc, tylc, xanT9cGtImplmeth(gt), gt, null)))(),
         xanT9cEmitLoop(tail(forms), gt, xanRevAppend(ds, acc))
@@ -3804,9 +3804,9 @@ export function xanT9cEmitLoop(forms: unknown, gt: unknown, acc: unknown): unkno
     } else if ((al_truthy(xanDefHeadP(head(f))) &&
       (xanProperListLen(f) >= 4n) &&
       al_truthy(xanT9cConstrainedHdrP(head(tail(f)))))) {
-      const g = xanT9cGtGmap(gt).get(xanT9cLc(xanT9cHdrName(head(tail(f)))));
+      const g = (xanT9cGtGmap(gt).get(xanT9cLc(xanT9cHdrName(head(tail(f))))) ?? null);
       return xanLetOk(
-        (is(xanT9cEmitInsts(g, xanT9cGtImap(gt).get(xanT9cLc(al_at(g, 1n))), gt, null)))(),
+        (is(xanT9cEmitInsts(g, (xanT9cGtImap(gt).get(xanT9cLc(al_at(g, 1n))) ?? null), gt, null)))(),
         xanT9cEmitLoop(tail(forms), gt, xanRevAppend(is, acc))
       );
     } else if ((al_truthy(xanDefHeadP(head(f))) &&
@@ -3824,7 +3824,7 @@ export function xanT9cRmapDefs(keys: unknown, defret: unknown, rmap: unknown): u
   if ((keys === null)) {
     return rmap;
   } else {
-    const v = defret.get(head(keys));
+    const v = (defret.get(head(keys)) ?? null);
     return xanT9cRmapDefs(tail(keys), defret, mapPut(rmap, head(keys), (al_truthy(xanT9cTypeExprP(v)) ? v : null)));
   }
 }
@@ -3834,7 +3834,7 @@ export function xanT9cRmapImpls(keys: unknown, implmeth: unknown, rmap: unknown)
   if ((keys === null)) {
     return rmap;
   } else {
-    const r = implmeth.get(head(keys));
+    const r = (implmeth.get(head(keys)) ?? null);
     return xanT9cRmapImpls(tail(keys), implmeth, mapPut(rmap, xanT9cLc(al_at(r, 5n)), (al_truthy(xanT9cTypeExprP(al_at(r, 2n))) ? al_at(r, 2n) : null)));
   }
 }
@@ -3854,7 +3854,7 @@ export function xanT9cBuildImap(gkeys: unknown, gmap: unknown, impltypes: unknow
   if ((gkeys === null)) {
     return cons(true, cons(imap, rmap));
   } else {
-    const g = gmap.get(head(gkeys));
+    const g = (gmap.get(head(gkeys)) ?? null);
     return xanLetOk(
       (_c(xanT9cCheckConstraints(al_at(g, 3n), impltypes, al_at(g, 1n))))(),
       (
@@ -4003,7 +4003,7 @@ export function xanT9cRmapSops(keys: unknown, sops: unknown, rmap: unknown): unk
   } else {
     return xanT9cRmapSops(tail(keys), sops, (
       (al_map_get_or(rmap, head(keys), null) === null)
-        ? mapPut(rmap, head(keys), sops.get(head(keys)))
+        ? mapPut(rmap, head(keys), (sops.get(head(keys)) ?? null))
         : rmap
     ));
   }
@@ -4022,7 +4022,8 @@ export function xanPrepareForms(rawForms0: unknown): unknown {
     ))(
       flat(xanFlattenModules(nforms)),
       threaded(xanExpandThreadForms(flat)),
-      forms(xanT9cDesugar(threaded)),
+      t15f(xanT15Desugar(threaded)),
+      forms(xanT9cDesugar(t15f)),
       tav(xanCollectTypeArities(forms, new Map(), new Map(), null, new Map())),
       rr(xanT12CollectRefines(al_at(tav, 2n), al_at(tav, 0n), al_at(tav, 1n), new Map())),
       rawmap(xanT12InheritRefines(al_at(tav, 2n), xanT12MaxRefDepth(), tail(rr), head(rr))),

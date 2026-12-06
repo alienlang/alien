@@ -517,7 +517,9 @@ pub fn xa_ret_or_type_args_loop(stk: Val, ctx: Val) -> Val {
                 "!f64-vec",
                 "!f32-vec",
                 "!i32-vec",
-                "!u8-vec"
+                "!u8-vec",
+                "record",
+                "!record"
             )))) {
             xa_ret_or_type_args_loop(rem, ctx)
         } else {
@@ -570,7 +572,13 @@ pub fn xa_split_ret_refinement_tp(rawret: Val, stbl: Val, isstypes: Val, tpset: 
             cons(rawret, None)
         } else if symbolp(t0) {
             let ts = string_downcase(t0.to_string());
-            if ((ts == "values") || (ts == "fn") || (ts == "struct") || (ts == "?") || (ts == "tuple")) {
+            if ((ts == "values") ||
+                (ts == "fn") ||
+                (ts == "struct") ||
+                (ts == "?") ||
+                (ts == "tuple") ||
+                (ts == "record") ||
+                (ts == "!record")) {
                 cons(rawret, None)
             } else {
                 let td = xa_lookup_tdecl_info(ts, stbl, isstypes);
@@ -1616,7 +1624,7 @@ pub fn xa_chk_user_type_name(nm: Val, pfx: Val) -> Val {
     if ((nm.len() == 0) || (al_at(nm, 0) == 33) || al_truthy(&(xa_builtin_type_name_p(nm)))) {
         panic!("{}", concat(pfx, concat(": cannot redefine builtin type ", nm)));
     } else {
-        true
+        xa_rec_chk_decl_name(nm)
     }
 }
 

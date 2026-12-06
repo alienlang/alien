@@ -778,11 +778,15 @@ fn xar_sw_render_compound_type(ty: Val, kw: Val, env: Val, stbl: Val, tpset: Val
     }
 }
 
-/// Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12 refinements and singletons.
+/// Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
 pub fn xar_sw_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val) -> String {
     let ty = xar_canon_or_nil_ty(ty0);
     let eff_tp = xar_eff_tpset(tpset, stbl);
-    if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+    if al_truthy(&(xar_t15_record_p(ty))) {
+        xar_t15_render_record(ty, "swift", kw, env, stbl, eff_tp)
+    } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
+        xar_t15_sw_render_projection(ty, kw, env, stbl, eff_tp)
+    } else if al_truthy(&(xar_t12_sym_lit_p(ty))) {
         concat("String", xar_sk_sym_cmt(vec![xar_t12_sym_lit_name(ty)]))
     } else if al_truthy(&(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env)))) {
         concat(xar_sw_render_type_tp(xar_t12_refine_base(ty), kw, env, stbl, tpset), " /* ", xar_sk_sanitize_blk_cmt(xar_t12_refine_note(ty)), " */")
@@ -928,7 +932,16 @@ pub fn xar_sw_bool_expr_p(expr: Val, env: Val, stbl: Val) -> bool {
     } else if (pairp(expr) && symbolp(head(expr))) {
         let hn = head(expr).to_string();
         let args = tail(expr);
-        if ((hn == "progn") || (hn == "with-arena")) {
+        if ((hn == "__xar_t15_call") && pairp(args)) {
+            let rt = nth(5, head(args));
+            if symbolp(rt) {
+                xar_str_eq2(string_downcase(rt.to_string()), "bool", "boolean")
+            } else {
+                None
+            }
+        } else if (al_truthy(&(xar_str_eq2(hn, "has", "map-has"))) && (xar_proper_list_len(args) == 2)) {
+            true
+        } else if ((hn == "progn") || (hn == "with-arena")) {
             (if pairp(args) { xar_sw_bool_expr_p(xar_list_last(args), env, stbl) } else { None })
         } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) && pairp(args) && pairp(tail(args))) {
             xar_sw_bool_expr_p(xar_list_last(tail(args)), env, stbl)
@@ -1109,14 +1122,15 @@ fn xar_sw_render_infix(hn: String, args: Val, env: Val, stbl: Val) -> String {
     }
 }
 
-/// Pair alternating key/value expressions into Swift `k: v` dictionary literal entries.
+/// Pair alternating key/value expressions into Swift `k: v` dictionary literal entries, boxing `nil` for `[AnyHashable: Any]`.
 // local
 fn xar_sw_map_pairs(vals: Val, acc: Val) -> Val {
     if vals.is_none() {
         reverse(acc)
     } else {
         let k = head(vals);
-        let v = al_list_head_or(tail(vals), "nil");
+        let v0 = al_list_head_or(tail(vals), "nil");
+        let v = (if (v0 == "nil") { "Optional<Any>.none as Any" } else { v0 });
         let rem = (if pairp(tail(vals)) { tail(tail(vals)) } else { None });
         xar_sw_map_pairs(rem, cons(concat(k, ": ", v), acc))
     }
@@ -1405,8 +1419,10 @@ fn xar_sw_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
         } else {
             string_join(vals, " + ")
         }
-    } else if (al_truthy(&(xar_str_eq2(hn, "str", "int->str"))) && (n == 1)) {
+    } else if (((hn == "str") || (hn == "int->str") || (hn == "number-to-string")) && (n == 1)) {
         concat("String(", xar_sw_render_expr(head(args), env, stbl), ")")
+    } else if ((hn == "string-to-number") && (n == 1)) {
+        concat("(Int64(", xar_sw_render_expr(head(args), env, stbl), ") ?? 0)")
     } else if ((hn == "int") && (n == 1)) {
         concat("Int64(", xar_sw_render_expr(head(args), env, stbl), ")")
     } else if ((hn == "f64") && (n == 1)) {
@@ -1435,9 +1451,23 @@ fn xar_sw_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
         (n == 2)) {
         concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), "[", xar_sw_render_expr(head(tail(args)), env, stbl), "]")
     } else if (((hn == "map-get") || (hn == "get")) && (n == 2)) {
-        concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), "[", xar_sw_render_expr(head(tail(args)), env, stbl), "]")
+        al_or(
+            xar_t15_sw_record_get(head(args), head(tail(args)), env, stbl),
+            || concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), "[", xar_sw_render_expr(head(tail(args)), env, stbl), "]")
+        )
     } else if (((hn == "map-get-or") || (hn == "get-or")) && (n == 3)) {
-        concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), "[", xar_sw_render_expr(head(tail(args)), env, stbl), ", default: ", xar_sw_render_expr(head(tail(tail(args))), env, stbl), "]")
+        al_or(
+            xar_t15_sw_record_get_or(head(args), head(tail(args)), head(tail(tail(args))), env, stbl),
+            || concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), "[", xar_sw_render_expr(head(tail(args)), env, stbl), ", default: ", xar_sw_render_expr(head(tail(tail(args))), env, stbl), "]")
+        )
+    } else if (al_truthy(&(xar_str_eq2(hn, "has", "map-has"))) && (n == 2)) {
+        concat("(", xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), ".index(forKey: ", xar_sw_render_expr(head(tail(args)), env, stbl), ") != nil)")
+    } else if (al_truthy(&(xar_str_eq2(hn, "put", "map-put"))) && (n == 3)) {
+        let v0 = xar_sw_render_expr(head(tail(tail(args))), env, stbl);
+        let v = (if (v0 == "nil") { "Optional<Any>.none as Any" } else { v0 });
+        concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), ".merging([", xar_sw_render_expr(head(tail(args)), env, stbl), ": ", v, "]) { _, new in new }")
+    } else if (al_truthy(&(xar_str_eq2(hn, "del", "map-del"))) && (n == 2)) {
+        concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), ".filter { $0.key != ", xar_sw_render_expr(head(tail(args)), env, stbl), " }")
     } else if (((hn == "string-length") ||
             (hn == "vec-len") ||
             (hn == "map-len") ||
@@ -1449,7 +1479,7 @@ fn xar_sw_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
             (hn == "u8-vec-len") ||
             (hn == "len")) &&
         (n == 1)) {
-        concat(xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), ".count")
+        concat("Int64(", xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)), ".count)")
     } else if ((hn == "print") && (n >= 1)) {
         concat("print(", string_join(xar_sw_render_expr_list(args, env, stbl, None), ", "), ")")
     } else {
@@ -1464,7 +1494,11 @@ fn xar_sw_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> String {
     let args = tail(expr);
     let hn = hd.to_string();
     let n = xar_proper_list_len(args);
-    if ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
+    if (hn == "__xar_t15_call") {
+        xar_t15_sw_render_call(args, env, stbl)
+    } else if (hn == "__xar_t15_generic") {
+        xar_t15_sw_render_generic_call(args, env, stbl)
+    } else if ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
         xar_fmt_delim(
             concat(xar_sw_env_lookup(hn, env, stbl), "("),
             ")",

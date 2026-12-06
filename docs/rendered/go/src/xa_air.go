@@ -105,12 +105,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -120,9 +144,11 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -410,7 +436,7 @@ func xaAirProperListP(xs any) bool {
 // Normalizes a non-empty symbol or string into an AIR identifier string (downcasing strings).
 func xaAirIdentStr(x any) any {
 	if symbolp(x) {
-		s := symbolToString(x)
+		s := alStr(x)
 		if (alLen(s) > 0) {
 			return s
 		} else {
@@ -3955,12 +3981,12 @@ func xaAirLIdentBkey(kind any, payload any) any {
 		if alTruthy(xaAirLSmallSexpP(payload, nil, 128)) {
 			return alCat("QV:", xaStdFormatSexp(payload))
 		} else {
-			return alCat("QVL:", numberToString(alLen(payload)))
+			return alCat("QVL:", alStr(alLen(payload)))
 		}
 	} else if alTruthy(xaAirLSmallSexpP(payload, nil, 128)) {
 		return alCat("QP:", xaStdFormatSexp(payload))
 	} else if symbolp(alHead(payload)) {
-		return alCat("QPL:S:", symbolToString(alHead(payload)))
+		return alCat("QPL:S:", alStr(alHead(payload)))
 	} else {
 		return "QPL:"
 	}
@@ -3977,7 +4003,7 @@ func xaAirLIdentData(pfx any, kind any, src any, payload any, st any) any {
 		return alCons(hit, st)
 	} else {
 		did := xaAirLStDataid(st)
-		lbl := alCat(pfx, numberToString(did))
+		lbl := alCat(pfx, alStr(did))
 		ntbl := alPut(tbl, bkey, alCons(alCons(src, lbl), ents))
 		ndata := alCons([]any{lbl, kind, payload}, xaAirLStDatarev(st))
 		st1 := xaAirLStSetData(st, ntbl, ndata, alWrap((did + 1)))

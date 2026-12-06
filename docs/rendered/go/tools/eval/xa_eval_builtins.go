@@ -140,13 +140,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -166,10 +190,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alApply(fn any, args any) any { _ = args; return fn }
@@ -184,6 +210,28 @@ func alCatchReturn(fn func() any) (res any) {
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Alien `int` is an exact integer; this Go view spells it as 64-bit AlInt: int arithmetic is checked and
 // panics past the int64 range, and an integer literal beyond it is a compile error.
@@ -667,25 +715,25 @@ func xaeMapHasEq(m any, k any, plain bool) bool {
 // Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
 func xaeHostMapPutEq(m map[any]any, k any, v any, plain bool) map[any]any {
 	if (alTruthy(plain) || (!(pairp(k) || vecp(k) || mapp(k)))) {
-		return alPut(m, k, v)
+		return alNarrow[map[any]any](alPut(m, k, v))
 	} else if alHas(m, k) {
-		return alPut(m, k, v)
+		return alNarrow[map[any]any](alPut(m, k, v))
 	} else if alTruthy(xaeRawStructP(k)) {
 		iv := xaeRawStructInner(k)
 		if alHas(m, iv) {
-			return alPut(alDel(m, iv), k, v)
+			return alNarrow[map[any]any](alPut(alDel(m, iv), k, v))
 		} else {
-			return alPut(m, k, v)
+			return alNarrow[map[any]any](alPut(m, k, v))
 		}
 	} else if (vecp(k) || pairp(k) || mapp(k)) {
 		found := xaeMapFindEqKey(m, k, mapKeys(m))
 		if alTruthy(found) {
-			return alPut(alDel(m, alTail(found)), k, v)
+			return alNarrow[map[any]any](alPut(alDel(m, alTail(found)), k, v))
 		} else {
-			return alPut(m, k, v)
+			return alNarrow[map[any]any](alPut(m, k, v))
 		}
 	} else {
-		return alPut(m, k, v)
+		return alNarrow[map[any]any](alPut(m, k, v))
 	}
 }
 
@@ -717,20 +765,20 @@ func xaeMapPutEq(m any, k any, v any, plain bool) any {
 // Removes any key structurally equal to non-NaN key k from host map m.
 func xaeHostMapDelEq(m map[any]any, k any, plain bool) map[any]any {
 	if (alTruthy(plain) || (!(pairp(k) || vecp(k) || mapp(k)))) {
-		return alDel(m, k)
+		return alNarrow[map[any]any](alDel(m, k))
 	} else if alHas(m, k) {
-		return alDel(m, k)
+		return alNarrow[map[any]any](alDel(m, k))
 	} else if alTruthy(xaeRawStructP(k)) {
 		iv := xaeRawStructInner(k)
 		if alHas(m, iv) {
-			return alDel(m, iv)
+			return alNarrow[map[any]any](alDel(m, iv))
 		} else {
 			return m
 		}
 	} else if (vecp(k) || pairp(k) || mapp(k)) {
 		found := xaeMapFindEqKey(m, k, mapKeys(m))
 		if alTruthy(found) {
-			return alDel(m, alTail(found))
+			return alNarrow[map[any]any](alDel(m, alTail(found)))
 		} else {
 			return m
 		}
@@ -935,7 +983,7 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64, probe bool, plain bool) 
 // local
 func xaeEqualMode(a any, b any, plain bool) bool {
 	if (pairp(a) || vecp(a) || mapp(a) || pairp(b) || vecp(b) || mapp(b)) {
-		r, _ok, _cnt := xaeEqualLoop([]any{alCons(0, alCons(a, b))}, nil, 0, nil, plain)
+		r, _, _ := xaeEqualLoop([]any{alCons(0, alCons(a, b))}, nil, 0, nil, plain)
 		return alEq(r, true)
 	} else {
 		return alEqual(a, b)
@@ -1751,7 +1799,7 @@ func xaeUnwrapRawGo(v any, memo map[any]any) (any, any) {
 
 // Recursively unwraps raw-struct wrappers to their inner boxed vectors for canonical sort comparison only.
 func xaeUnwrapRawDeep(v any) any {
-	res, _m := xaeUnwrapRawGo(v, xaeEqtNew())
+	res, _ := xaeUnwrapRawGo(v, xaeEqtNew())
 	return res
 }
 
@@ -2301,7 +2349,7 @@ func xaeModAddDataVarDefs(vname string, fspecs any, defmap XaeStrSet) XaeStrSet 
 // improper variant list or field list is left to the expanded `data` validator, matching the compiler).
 func xaeModAddDataVars(tname string, vars any, defmap XaeStrSet, adtset map[string]AlSym) struct{ Head XaeStrSet; Tail map[string]AlSym } {
 	if (!pairp(vars)) {
-		return alCons(defmap, adtset)
+		return struct{ Head XaeStrSet; Tail map[string]AlSym }{Head: defmap, Tail: adtset}
 	} else {
 		v := alHead(vars)
 		vsym := func() any {
@@ -2689,7 +2737,7 @@ func xaeModScanBody(fieldTypes any, modExptyps any, body any, mname any, exps an
 						alCons(xaeModTraitDeclName(f, mname), xaeModTraitMethodNames(alTail(alTail(f)), mname, nil)),
 						defmap,
 					),
-					typmap,
+					xaeT15ModAddTraitAssocs(f, typmap),
 					adtset,
 				)
 			} else if alEqual(hn, "impl") {
@@ -3074,7 +3122,7 @@ func xaeModBindUnqualKeys(keys XaeStrList, tname string, curmod any, localdefs X
 		if ((!(curmod == nil)) && alHas(localdefs, k)) {
 			return xaeRaise(alCat("Module error: ambiguous import of ", k, " conflicts with local definition in ", curmod))
 		} else {
-			prev := alGet(unqual, k)
+			prev := unqual[k]
 			nq := alCat(tname, "/", k)
 			if ((curmod == nil) && alHas(localdefs, k)) {
 				if alHas(macset, k) {
@@ -3143,7 +3191,7 @@ func xaeModProcessImport(impform any, curmod any, localdefs any, unqual any, ali
 
 // Checks whether a symbol is both exported and declared as a struct/data type by a given module.
 func xaeModIsExportedTypeP(tmod string, nm string, modmap map[string][]any) bool {
-	mrec := alGet(modmap, tmod)
+	mrec := modmap[tmod]
 	if (mrec == nil) {
 		return nil
 	} else {
@@ -3278,6 +3326,8 @@ func xaeModRwType(texpr any, tpset any, env any) any {
 		}
 	} else if alTruthy(xaeT12QuoteTypeP(texpr)) {
 		return texpr
+	} else if alTruthy(xaeT15RecordFormP(texpr)) {
+		return xaeT15ModRwRecord(texpr, tpset, env)
 	} else if (alTruthy(xaeT12RefineShapeP(texpr)) &&
 		alTruthy(xaeT12ModRefineBaseP(alHead(texpr), tpset, env))) {
 		return alCons(xaeModRwType(alHead(texpr), tpset, env), alTail(texpr))

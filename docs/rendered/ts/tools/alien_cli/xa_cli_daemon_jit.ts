@@ -96,7 +96,7 @@ export function xacDoAssemble(dir: string, opts: XacOpts, emitOk: boolean, t0: b
         if (al_truthy(emitOk)) {
           const t1 = sysTimeNs();
           const ms = xacFormatMs((t1 - t0));
-          if (al_truthy(opts.get("json"))) {
+          if (al_truthy((opts.get("json") ?? null))) {
             print(
               bytesConcat(
                 [
@@ -123,7 +123,7 @@ export function xacDoAssemble(dir: string, opts: XacOpts, emitOk: boolean, t0: b
 /** Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory. */
 /** @caps (!fs-ro !exec !try) */
 export function xacResolveDaemonDir(opts: XacOpts, createP: boolean): XacResult<string> {
-  const d = opts.get("daemon-dir");
+  const d = (opts.get("daemon-dir") ?? null);
   const xdg = ((d === null) ? xacGetenv("XDG_RUNTIME_DIR") : null);
   const xdgNe = (al_bool((!(xdg === null))) && al_bool((al_len(xdg) > 0n)));
   if (((!(d === null)) && ((al_len(d) === 0n) || al_truthy(xacHasBadPathCtrlP(d))))) {
@@ -187,7 +187,7 @@ export function xacCheckDaemonSock(ddir: string, sock: string): string {
 // local
 /** @caps (!fs-ro !exec !try) */
 function xacDaemonClientDir(opts: XacOpts, uid: string): XacResult<string> {
-  const explicit = opts.get("daemon-dir");
+  const explicit = (opts.get("daemon-dir") ?? null);
   const xdg = (al_truthy(explicit) ? null : xacGetenv("XDG_RUNTIME_DIR"));
   const runtime = ((al_truthy(xdg) && (al_len(xdg) > 0n)) ? xdg : null);
   const raw = (
@@ -315,24 +315,24 @@ export function xacDoDaemon(opts: XacOpts, selfDir: string, t0: bigint): bigint 
     e(xacErrOpts(opts, "compile-daemon", e, 1n, t0)),
     (compiler(xacResolveCompiler(opts, selfDir)))(),
     (() => {
-      const dinPath = opts.get("daemon-input");
+      const dinPath = (opts.get("daemon-input") ?? null);
       if (((!(dinPath === null)) && (!al_truthy(xacRegularFileP(dinPath))))) {
         return xacErrOpts(opts, "compile-daemon", ("daemon input file not found: " + dinPath), 1n, t0);
       } else {
         const inStr = ((dinPath === null) ? "" : readFile(dinPath));
         const r0 = ["--compile-daemon", compiler];
-        const r1 = xacPushOptFlag(r0, "--gc-stats", opts.get("gc-stats"));
-        const gcszS = opts.get("gc-size");
+        const r1 = xacPushOptFlag(r0, "--gc-stats", (opts.get("gc-stats") ?? null));
+        const gcszS = (opts.get("gc-size") ?? null);
         const r2 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r1, "--gc-size", gcszS) : r1);
-        const r3 = xacPushOptFlag(r2, "--no-typecheck", opts.get("no-typecheck"));
-        const r4 = xacPushOptFlag(r3, "--strict-types", opts.get("strict-types"));
+        const r3 = xacPushOptFlag(r2, "--no-typecheck", (opts.get("no-typecheck") ?? null));
+        const r4 = xacPushOptFlag(r3, "--strict-types", (opts.get("strict-types") ?? null));
         const cmd = reverse(r4);
         const ex = sysExec(cmd, inStr);
         const rc = nth(0n, ex);
         const out = nth(1n, ex);
         const err = nth(2n, ex);
         const nrc = xacNormRc(rc);
-        if (al_truthy(opts.get("json"))) {
+        if (al_truthy((opts.get("json") ?? null))) {
           if ((rc === 0n)) {
             print(
               bytesConcat(
@@ -515,7 +515,7 @@ export function xacWaitDaemonLoop(ddir: string, sock: string, fingerprint: strin
 /** @caps !io */
 export function xacEmitDaemonStartOk(opts: XacOpts, pidVal: string, sock: string, ddir: string, t0: bigint): bigint {
   const ms = xacFormatMs((sysTimeNs() - t0));
-  if (al_truthy(opts.get("json"))) {
+  if (al_truthy((opts.get("json") ?? null))) {
     print(
       bytesConcat(
         [
@@ -731,7 +731,7 @@ export function xacDoDaemonStop(opts: XacOpts, t0: bigint): bigint {
       if ((head(res) === null)) {
         return xacErrOpts(opts, "daemon-stop", tail(res), 1n, t0);
       } else {
-        if (al_truthy(opts.get("json"))) {
+        if (al_truthy((opts.get("json") ?? null))) {
           print(bytesConcat(["{\"ok\":true,\"stage\":\"daemon-stop\",\"dir\":", xacJsonStr(ddir), ",\"ms\":", ms, "}"]));
         } else {
           print(("Daemon stopped (dir=" + ddir + ") in " + ms + " ms"));
@@ -756,7 +756,7 @@ export function xacDoDaemonStatus(opts: XacOpts, t0: bigint): bigint {
       } else {
         const r = (al_equal(sockSt, "ok") ? xacUxRpcControl(sock, "(ping)") : cons(null, "missing"));
         const running = (al_truthy(head(r)) ? al_equal(tail(r), "PONG") : null);
-        if (al_truthy(opts.get("json"))) {
+        if (al_truthy((opts.get("json") ?? null))) {
           print(
             bytesConcat(
               [
@@ -831,10 +831,10 @@ export function xacDoSetupGitDiff(opts: XacOpts, selfDir: string, t0: bigint): b
     (renderBin0(xacResolveRenderBin(opts, selfDir)))(),
     (() => {
       const renderBin = xacRealpath(renderBin0);
-      const lang = opts.get("setup-git-diff");
+      const lang = (opts.get("setup-git-diff") ?? null);
       const textconv = (xacShQuote(renderBin) + " --lang " + xacShQuote(lang) + " --file");
       const attrLine = "*.aln diff=alien";
-      const dry = al_bool((!(opts.get("dry-run") === null)));
+      const dry = al_bool((!((opts.get("dry-run") ?? null) === null)));
       if (((renderBin === null) || (!al_truthy(xacAbsPathP(renderBin))))) {
         return xacErrOpts(
           opts,
@@ -861,7 +861,7 @@ export function xacDoSetupGitDiff(opts: XacOpts, selfDir: string, t0: bigint): b
         );
       } else if (al_truthy(dry)) {
         const ms = xacFormatMs((sysTimeNs() - t0));
-        if (al_truthy(opts.get("json"))) {
+        if (al_truthy((opts.get("json") ?? null))) {
           print(
             bytesConcat(
               [
@@ -908,7 +908,7 @@ export function xacDoSetupGitDiff(opts: XacOpts, selfDir: string, t0: bigint): b
             );
           } else {
             const ms = xacFormatMs((sysTimeNs() - t0));
-            if (al_truthy(opts.get("json"))) {
+            if (al_truthy((opts.get("json") ?? null))) {
               print(
                 bytesConcat(
                   [
@@ -939,9 +939,9 @@ export function xacDoSetupGitDiff(opts: XacOpts, selfDir: string, t0: bigint): b
 
 /** Reject --caps and --check-contracts when invoked in a mode that does not enforce them. */
 export function xacUnsupportedSecFlagsErr(opts: XacOpts, mode: string): unknown {
-  if ((!(opts.get("caps") === null))) {
+  if ((!((opts.get("caps") ?? null) === null))) {
     return (mode + " does not support --caps");
-  } else if (al_truthy(opts.get("check-contracts"))) {
+  } else if (al_truthy((opts.get("check-contracts") ?? null))) {
     return (mode + " does not support --check-contracts");
   } else {
     return null;
@@ -956,17 +956,17 @@ export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown 
   const secErr = xacUnsupportedSecFlagsErr(opts, mode);
   if ((!(secErr === null))) {
     return secErr;
-  } else if (al_truthy(opts.get("no-typecheck"))) {
+  } else if (al_truthy((opts.get("no-typecheck") ?? null))) {
     return (mode + " does not support --no-typecheck");
-  } else if (al_truthy(opts.get("strict-types"))) {
+  } else if (al_truthy((opts.get("strict-types") ?? null))) {
     return (mode + " does not support --strict-types");
-  } else if (al_truthy(opts.get("o2"))) {
+  } else if (al_truthy((opts.get("o2") ?? null))) {
     return (mode + " does not support -O2");
-  } else if (al_truthy(opts.get("shake"))) {
+  } else if (al_truthy((opts.get("shake") ?? null))) {
     return (mode + " does not support --shake");
-  } else if (al_truthy(opts.get("profile"))) {
+  } else if (al_truthy((opts.get("profile") ?? null))) {
     return (mode + " does not support --profile / --profile-json");
-  } else if ((!(opts.get("trace") === null))) {
+  } else if ((!((opts.get("trace") ?? null) === null))) {
     return (mode + " does not support --trace");
   } else {
     return null;
@@ -1065,8 +1065,14 @@ export function xacHostMacosArm64P(): boolean {
 // local
 function xacSourceBuildP(opts: XacOpts): boolean {
   return (
-    (al_bool((!(opts.get("file") === null))) || al_bool((!(opts.get("manifest") === null)))) &&
-    (al_bool((opts.get("help") === null)) && al_bool((xacActiveNonCompileFlag(opts) === null)))
+    (
+      al_bool((!((opts.get("file") ?? null) === null))) ||
+      al_bool((!((opts.get("manifest") ?? null) === null)))
+    ) &&
+    (
+      al_bool(((opts.get("help") ?? null) === null)) &&
+      al_bool((xacActiveNonCompileFlag(opts) === null))
+    )
   );
 }
 
@@ -1078,17 +1084,17 @@ function xacSourceBuildP(opts: XacOpts): boolean {
  */
 /** @caps (!fs-ro !exec !try) */
 export function xacHostDarwinOpts(opts: XacOpts): XacOpts {
-  const tgt = opts.get("target");
+  const tgt = (opts.get("target") ?? null);
   if (((!al_truthy(xacSourceBuildP(opts))) ||
     (!((tgt === null) || al_equal(tgt, "aarch64-apple-darwin"))) ||
     (!al_truthy(xacHostMacosArm64P())))) {
     return opts;
   } else {
     const o1 = ((tgt === null) ? mapPut(opts, "target", "aarch64-apple-darwin") : opts);
-    if (al_truthy(o1.get("lib"))) {
+    if (al_truthy((o1.get("lib") ?? null))) {
       return o1;
-    } else if (((!(o1.get("bin") === null)) && (xacOutputModeCount(o1) === 1n))) {
-      return mapPut(mapDel(o1, "bin"), "link-exe", o1.get("bin"));
+    } else if (((!((o1.get("bin") ?? null) === null)) && (xacOutputModeCount(o1) === 1n))) {
+      return mapPut(mapDel(o1, "bin"), "link-exe", (o1.get("bin") ?? null));
     } else if ((xacOutputModeCount(o1) === 0n)) {
       return mapPut(o1, "darwin-tmp-link", true);
     } else {
@@ -1359,7 +1365,7 @@ export function xacJitInspectBin(path: string): [bigint, unknown] {
  */
 /** @caps (!fs-ro !exec !try) */
 export function xacJitResolveCompFor(opts: XacOpts, selfDir: string, altName: unknown): XacResult<string> {
-  if (((opts.get("compiler") === null) && stringp(altName))) {
+  if ((((opts.get("compiler") ?? null) === null) && stringp(altName))) {
     const sib = xacProbeExec(xacJoinAll(xacRealSelfDir(selfDir), [altName]));
     const hit = (
       (sib === null)
@@ -1415,13 +1421,13 @@ export function xacJitResolveRunner(opts: XacOpts, selfDir: string): XacResult<u
       } else {
         const comp = tail(cr);
         const info = xacJitInspectBin(comp);
-        if (al_eq(tail(info), sym("a64-air-jit"))) {
+        if (al_eq(info[1], sym("a64-air-jit"))) {
           if ((qbin === null)) {
             return cons(true, cons(null, comp));
           } else {
             return cons(true, cons([qbin], xacJitAbsComp(comp)));
           }
-        } else if ((head(info) === 183n)) {
+        } else if ((info[0] === 183n)) {
           return cons(
             null,
             ("--jit-aln --target aarch64-linux requires a JIT-capable AArch64 AIR compiler binary (missing A64 AIR JIT ELF note in: " + comp + ")")
@@ -1508,13 +1514,13 @@ export function xacSjitRunDriver(opts: XacOpts, execPfx: XacStrlist, compiler: s
         )
       );
       const r0b = (al_truthy(hasLfarg) ? xacPushOptKv(r0, "--aln-file-arg", lfargSnap) : r0);
-      const r1 = xacPushOptFlag(r0b, "--raw", opts.get("raw"));
-      const r2 = xacPushOptFlag(r1, "--format-program", opts.get("format-program"));
-      const r3 = xacPushOptFlag(r2, "--gc-stats", opts.get("gc-stats"));
-      const gcszS = opts.get("gc-size");
+      const r1 = xacPushOptFlag(r0b, "--raw", (opts.get("raw") ?? null));
+      const r2 = xacPushOptFlag(r1, "--format-program", (opts.get("format-program") ?? null));
+      const r3 = xacPushOptFlag(r2, "--gc-stats", (opts.get("gc-stats") ?? null));
+      const gcszS = (opts.get("gc-size") ?? null);
       const r4 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r3, "--gc-size", gcszS) : r3);
-      const r5 = xacPushOptFlag(r4, "--no-typecheck", opts.get("no-typecheck"));
-      const r6 = xacPushOptFlag(r5, "--strict-types", opts.get("strict-types"));
+      const r5 = xacPushOptFlag(r4, "--no-typecheck", (opts.get("no-typecheck") ?? null));
+      const r6 = xacPushOptFlag(r5, "--strict-types", (opts.get("strict-types") ?? null));
       const cmd = reverse(r6);
       const ex = sysExec(cmd, "");
       const _rm = xacRmTempDir(tmpDir);
@@ -1523,7 +1529,7 @@ export function xacSjitRunDriver(opts: XacOpts, execPfx: XacStrlist, compiler: s
       const err = nth(2n, ex);
       const nrc = xacNormRc(rc);
       const modeS = (al_truthy(safeJit) ? "safe-jit" : "sandbox");
-      if (al_truthy(opts.get("json"))) {
+      if (al_truthy((opts.get("json") ?? null))) {
         if ((rc === 0n)) {
           print(
             bytesConcat(
@@ -1564,11 +1570,11 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
   const maxSteps = al_map_get_or(opts, "max-steps", "1000000");
   const timeoutMs = al_map_get_or(opts, "timeout-ms", "5000");
   const fnName = al_map_get_or(opts, "run", "main");
-  const jitPath = opts.get("jit-aln");
-  const argsRaw = opts.get("args");
-  const farg = opts.get("file-arg");
-  const lfarg = opts.get("aln-file-arg");
-  if (al_truthy(opts.get("check-contracts"))) {
+  const jitPath = (opts.get("jit-aln") ?? null);
+  const argsRaw = (opts.get("args") ?? null);
+  const farg = (opts.get("file-arg") ?? null);
+  const lfarg = (opts.get("aln-file-arg") ?? null);
+  if (al_truthy((opts.get("check-contracts") ?? null))) {
     return xacErrOpts(opts, "jit", "--jit-aln --sandbox/--safe-jit does not support --check-contracts", 1n, t0);
   } else if ((al_truthy(safeJit) && (!(al_equal(capsStr, "none"))))) {
     return xacErrOpts(opts, "jit", "--safe-jit requires --caps none (fail closed)", 1n, t0);
@@ -1629,16 +1635,16 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
  */
 /** @caps (!io !fs !exec !try) */
 export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
-  const safeJit = al_bool((!(opts.get("safe-jit") === null)));
-  const sandbox = al_bool((!(opts.get("sandbox") === null)));
+  const safeJit = al_bool((!((opts.get("safe-jit") ?? null) === null)));
+  const sandbox = al_bool((!((opts.get("sandbox") ?? null) === null)));
   const a64 = xacA64TargetP(opts);
-  if ((!(opts.get("bench") === null))) {
+  if ((!((opts.get("bench") ?? null) === null))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --bench", 1n, t0);
-  } else if (al_truthy(opts.get("profile"))) {
+  } else if (al_truthy((opts.get("profile") ?? null))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --profile / --profile-json", 1n, t0);
-  } else if ((!(opts.get("trace") === null))) {
+  } else if ((!((opts.get("trace") ?? null) === null))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --trace", 1n, t0);
-  } else if (al_truthy(opts.get("format-program"))) {
+  } else if (al_truthy((opts.get("format-program") ?? null))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --format-program", 1n, t0);
   } else if ((al_truthy(a64) && al_truthy(safeJit) && (!al_truthy(xacJitHostA64P())))) {
     return xacErrOpts(
@@ -1655,7 +1661,7 @@ export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
     if ((!(secErr === null))) {
       return xacErrOpts(opts, "jit", secErr, 1n, t0);
     } else {
-      const jitPath = opts.get("jit-aln");
+      const jitPath = (opts.get("jit-aln") ?? null);
       if ((!al_truthy(xacRegularFileP(jitPath)))) {
         return xacErrOpts(opts, "jit", ("JIT input file not found: " + jitPath), 1n, t0);
       } else {
@@ -1673,10 +1679,10 @@ export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
               const mpair = (al_eq(head(mac), sym("expanded")) ? tail(mac) : null);
               const workPath = (al_truthy(mpair) ? tail(mpair) : bundledPath);
               const compiler = tail(runner);
-              const runFn = opts.get("run");
+              const runFn = (opts.get("run") ?? null);
               const base0 = append(
                 head(runner),
-                (al_truthy(opts.get("no-typecheck")) ? [compiler, "--no-typecheck", "--jit-aln", workPath] : (al_truthy(opts.get("strict-types")) ? [compiler, "--strict-types", "--jit-aln", workPath] : [compiler, "--jit-aln", workPath]))
+                (al_truthy((opts.get("no-typecheck") ?? null)) ? [compiler, "--no-typecheck", "--jit-aln", workPath] : (al_truthy((opts.get("strict-types") ?? null)) ? [compiler, "--strict-types", "--jit-aln", workPath] : [compiler, "--jit-aln", workPath]))
               );
               const base1 = ((runFn === null) ? base0 : append(base0, ["--call", runFn]));
               const cmd = xacAppendRunFlags(base1, opts);
@@ -1687,7 +1693,7 @@ export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
               const nrc = xacNormRc(rc);
               xacCleanupMac(mpair);
               xacCleanupBundle(bpair);
-              if (al_truthy(opts.get("json"))) {
+              if (al_truthy((opts.get("json") ?? null))) {
                 if ((rc === 0n)) {
                   print(
                     bytesConcat(

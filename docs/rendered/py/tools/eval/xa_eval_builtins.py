@@ -1953,7 +1953,7 @@ def xae_mod_scan_body(field_types, mod_exptyps, body, mname, exps, defmap, typma
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif al_equal(hn, "trait"):
-                return xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, xae_mod_add_trait_defs(cons(xae_mod_trait_decl_name(f, mname), xae_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), typmap, adtset)
+                return xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, xae_mod_add_trait_defs(cons(xae_mod_trait_decl_name(f, mname), xae_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), xae_t15_mod_add_trait_assocs(f, typmap), adtset)
             elif al_equal(hn, "impl"):
                 return xae_mod_scan_body(field_types, mod_exptyps, tail(body), mname, exps, defmap, typmap, adtset)
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
@@ -2383,6 +2383,8 @@ def xae_mod_rw_type(texpr, tpset, env):
             return xae_mod_rw_sym(texpr, tpset, True, env)
     elif al_truthy(xae_t12_quote_type_p(texpr)):
         return texpr
+    elif al_truthy(xae_t15_record_form_p(texpr)):
+        return xae_t15_mod_rw_record(texpr, tpset, env)
     elif (al_truthy(xae_t12_refine_shape_p(texpr)) and
         al_truthy(xae_t12_mod_refine_base_p(head(texpr), tpset, env))):
         return cons(xae_mod_rw_type(head(texpr), tpset, env), tail(texpr))

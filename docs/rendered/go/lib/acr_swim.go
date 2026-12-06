@@ -112,7 +112,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -122,16 +122,40 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_swim
 
@@ -597,7 +621,7 @@ func collectMembersLoop(ks []string, m map[string]SwimMember, acc []SwimMember) 
 	if (ks == nil) {
 		return acc
 	} else {
-		return collectMembersLoop(alTail(ks), m, alCons(alGet(m, alHead(ks)), acc))
+		return collectMembersLoop(alTail(ks), m, alCons(m[alHead(ks)], acc))
 	}
 }
 
@@ -607,7 +631,7 @@ func collectAliveIdsLoop(ks []string, m map[string]SwimMember, acc []string) []s
 	if (ks == nil) {
 		return acc
 	} else {
-		mb := alGet(m, alHead(ks))
+		mb := m[alHead(ks)]
 		return collectAliveIdsLoop(
 			alTail(ks),
 			m,
@@ -622,7 +646,7 @@ func buildRumorsLoop(ks []string, m map[string]SwimMember, acc []SwimRumor) []Sw
 	if (ks == nil) {
 		return acc
 	} else {
-		mb := alGet(m, alHead(ks))
+		mb := m[alHead(ks)]
 		return buildRumorsLoop(
 			alTail(ks),
 			m,
@@ -650,7 +674,7 @@ func encodeCrdtsLoop(ks []string, cm map[string]crdt.Crdtval, acc map[string]str
 		return acc
 	} else {
 		k := alHead(ks)
-		return encodeCrdtsLoop(alTail(ks), cm, alPut(acc, k, crdt.crdtEncode(alGet(cm, k))))
+		return encodeCrdtsLoop(alTail(ks), cm, alPut(acc, k, crdt.crdtEncode(cm[k])))
 	}
 }
 
@@ -668,11 +692,11 @@ func mergeCrdtWireLoop(ks []string, wire map[string]string, cm map[string]crdt.C
 		return cm
 	} else {
 		k := alHead(ks)
-		dec := crdt.crdtDecode(alGet(wire, k))
+		dec := crdt.crdtDecode(wire[k])
 		if (dec == nil) {
 			return mergeCrdtWireLoop(alTail(ks), wire, cm)
 		} else {
-			nv := func() any { if alHas(cm, k) { return crdt.crdtMerge(alGet(cm, k), dec) }; return dec }()
+			nv := func() any { if alHas(cm, k) { return crdt.crdtMerge(cm[k], dec) }; return dec }()
 			return mergeCrdtWireLoop(alTail(ks), wire, alPut(cm, k, nv))
 		}
 	}
@@ -696,7 +720,7 @@ func collectPeersLoop(ks []string, m map[string]SwimMember, skip1 string, skip2 
 		return acc
 	} else {
 		k := alHead(ks)
-		mb := alGet(m, k)
+		mb := m[k]
 		st := swimmemberStatus(mb)
 		ok := alAnd(
 			(!(alEqual(k, skip1))),
@@ -751,7 +775,7 @@ func removeNthMember(xs []SwimMember, idx int64, acc []SwimMember) []SwimMember 
 func pickKMembers(pool []SwimMember, k int64, rng int64, acc []SwimMember) struct{ Head []SwimMember; Tail int64 } {
 	plen := alLen(pool)
 	if ((k <= 0) || (plen == 0)) {
-		return alCons(acc, rng)
+		return struct{ Head []SwimMember; Tail int64 }{Head: acc, Tail: rng}
 	} else {
 		r1 := nextRng(rng)
 		idx := alMod(alWrap(alDiv(r1, 65536)), plen)
@@ -896,10 +920,10 @@ func markSuspect(st SwimState, targetId string, now int64) SwimState {
 // local
 func promoteSuspectsLoop(ks []string, m map[string]SwimMember, myId string, now int64, susTmoNs int64, promoted []SwimRumor) struct{ Head map[string]SwimMember; Tail []SwimRumor } {
 	if (ks == nil) {
-		return alCons(m, promoted)
+		return struct{ Head map[string]SwimMember; Tail []SwimRumor }{Head: m, Tail: promoted}
 	} else {
 		k := alHead(ks)
-		mb := alGet(m, k)
+		mb := m[k]
 		if ((!(alEqual(k, myId))) &&
 			alEq(swimmemberStatus(mb), alSym("suspect")) &&
 			(alWrap((now - swimmemberSinceNs(mb))) >= susTmoNs)) {
@@ -936,7 +960,7 @@ func dropExpiredDead(ks []string, m map[string]SwimMember, myId string, now int6
 		return m
 	} else {
 		k := alHead(ks)
-		mb := alGet(m, k)
+		mb := m[k]
 		return dropExpiredDead(
 			alTail(ks),
 			func() any {
@@ -959,9 +983,9 @@ func dropExpiredDead(ks []string, m map[string]SwimMember, myId string, now int6
 // local
 func oldestDeadLoop(ks []string, m map[string]SwimMember, cnt int64, bestId string, bestNs int64) struct{ Head int64; Tail string } {
 	if (ks == nil) {
-		return alCons(cnt, bestId)
+		return struct{ Head int64; Tail string }{Head: cnt, Tail: bestId}
 	} else {
-		mb := alGet(m, alHead(ks))
+		mb := m[alHead(ks)]
 		if alEq(swimmemberStatus(mb), alSym("dead")) {
 			if ((cnt == 0) || (swimmemberSinceNs(mb) < bestNs)) {
 				return oldestDeadLoop(alTail(ks), m, alWrap((cnt + 1)), alHead(ks), swimmemberSinceNs(mb))
@@ -1300,9 +1324,9 @@ func revAppendRelays(xs []SwimRelay, tail []SwimRelay) []SwimRelay {
 // local
 func takeRelay(rs []SwimRelay, seq int64, targetId string, targetPid SwimPid, requester SwimPid, acc []SwimRelay) struct{ Head bool; Tail []SwimRelay } {
 	if (rs == nil) {
-		return alCons(nil, acc)
+		return struct{ Head bool; Tail []SwimRelay }{Head: nil, Tail: acc}
 	} else if alTruthy(relayMatches(alHead(rs), seq, targetId, targetPid, requester)) {
-		return alCons(true, revAppendRelays(acc, alTail(rs)))
+		return struct{ Head bool; Tail []SwimRelay }{Head: true, Tail: revAppendRelays(acc, alTail(rs))}
 	} else {
 		return takeRelay(alTail(rs), seq, targetId, targetPid, requester, alCons(alHead(rs), acc))
 	}
@@ -1458,7 +1482,7 @@ func swimStateMembers(st SwimState) []SwimMember {
 func swimStateMember(st SwimState, id string) *SwimMember {
 	m := swimstateMembers(st)
 	if alHas(m, id) {
-		return alGet(m, id)
+		return alNarrow[*SwimMember](alGet(m, id))
 	} else {
 		panic("non-exhaustive")
 	}

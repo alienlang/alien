@@ -173,7 +173,7 @@ export function xaDwoCodeLabels(syms: unknown, m: unknown): unknown {
       (((al_at(s, 1n) & 15n) === 2n) &&
         (al_at(s, 3n) === 1n) &&
         al_truthy(xaDwFnLabelP(al_at(s, 0n))))
-        ? mapPut(m, al_at(s, 4n), cons(al_at(s, 0n), m.get(al_at(s, 4n))))
+        ? mapPut(m, al_at(s, 4n), cons(al_at(s, 0n), (m.get(al_at(s, 4n)) ?? null)))
         : m
     ));
   }
@@ -383,7 +383,7 @@ export function xaDwoZeroLoop(s: unknown, offs: unknown, m: unknown, pos: unknow
     return xaDwJoin(reverse(cons(al_sub(s, pos, al_len(s)), acc)));
   } else {
     const o = head(offs);
-    return xaDwoZeroLoop(s, tail(offs), m, al_wrap((o + m.get(o))), cons(xaDwZeros(m.get(o)), cons(al_sub(s, pos, o), acc)));
+    return xaDwoZeroLoop(s, tail(offs), m, al_wrap((o + (m.get(o) ?? null))), cons(xaDwZeros((m.get(o) ?? null)), cons(al_sub(s, pos, o), acc)));
   }
 }
 
@@ -464,7 +464,7 @@ export function xaDwoNewName(s: unknown, recs: unknown): unknown {
   if ((((al_at(s, 1n) & 15n) === 2n) &&
     ((al_at(s, 1n) >> 4n) === 0n) &&
     al_truthy(xaDwPrefixP(al_at(s, 0n), "xfn")))) {
-    const f = recs.get(al_at(s, 4n));
+    const f = (recs.get(al_at(s, 4n)) ?? null);
     if ((al_truthy(f) && al_truthy(al_at(f, 3n)))) {
       return al_at(f, 2n);
     } else {
@@ -702,9 +702,15 @@ export function xaDwarfObjCliOpt(a: unknown, rest: unknown, opts: unknown): unkn
   } else if (al_equal(a, "--debug-comp-dir")) {
     return xaObjCliParse(tail(rest), mapPut(opts, "debug-comp-dir", head(rest)));
   } else if (al_equal(a, "--debug-src")) {
-    return xaObjCliParse(tail(rest), mapPut(opts, "debug-src", cons(head(rest), opts.get("debug-src"))));
+    return xaObjCliParse(
+      tail(rest),
+      mapPut(opts, "debug-src", cons(head(rest), (opts.get("debug-src") ?? null)))
+    );
   } else if (al_equal(a, "--debug-rt")) {
-    return xaObjCliParse(tail(rest), mapPut(opts, "debug-rt", cons(head(rest), opts.get("debug-rt"))));
+    return xaObjCliParse(
+      tail(rest),
+      mapPut(opts, "debug-rt", cons(head(rest), (opts.get("debug-rt") ?? null)))
+    );
   } else if (al_equal(a, "--debug-rt-root")) {
     return xaObjCliParse(tail(rest), mapPut(opts, "debug-rt-root", head(rest)));
   } else if (al_equal(a, "--debug-map")) {
@@ -716,7 +722,7 @@ export function xaDwarfObjCliOpt(a: unknown, rest: unknown, opts: unknown): unkn
         tail(rest),
         mapPut(opts, "debug-map", cons(
           cons(al_sub(head(rest), 0n, eqp), al_sub(head(rest), al_wrap((eqp + 1n)), al_len(head(rest)))),
-          opts.get("debug-map")
+          (opts.get("debug-map") ?? null)
         ))
       );
     }
@@ -731,17 +737,18 @@ export function xaDwarfObjCliOpt(a: unknown, rest: unknown, opts: unknown): unkn
  */
 /** @caps (!fs !try) */
 export function xaDwarfObjCliPost(opts: unknown, outObj: unknown): unknown {
-  if ((opts.get("debug-comp-dir") === null)) {
+  if (((opts.get("debug-comp-dir") ?? null) === null)) {
     return 0n;
-  } else if ((!(al_equal(opts.get("target"), "x86-64-linux") || al_equal(opts.get("target"), "aarch64-linux")))) {
-    throw new Error(("-g: debug info is not supported for --target " + al_str(opts.get("target")) + " yet"));
+  } else if ((!(al_equal((opts.get("target") ?? null), "x86-64-linux") ||
+    al_equal((opts.get("target") ?? null), "aarch64-linux")))) {
+    throw new Error(("-g: debug info is not supported for --target " + al_str((opts.get("target") ?? null)) + " yet"));
   } else {
     const obj = xaDwarfObjAdd(readFile(outObj), [
-      opts.get("debug-comp-dir"),
-      reverse(opts.get("debug-src")),
-      reverse(opts.get("debug-rt")),
-      reverse(opts.get("debug-map")),
-      opts.get("debug-rt-root")
+      (opts.get("debug-comp-dir") ?? null),
+      reverse((opts.get("debug-src") ?? null)),
+      reverse((opts.get("debug-rt") ?? null)),
+      reverse((opts.get("debug-map") ?? null)),
+      (opts.get("debug-rt-root") ?? null)
     ]);
     writeFile(outObj, obj);
     return 0n;

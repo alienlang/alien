@@ -3226,7 +3226,7 @@ xa_acr_st_fill_forms(I, N, Acc) ->
             xa_acr_st_fill_forms(
                 al_wrap((I + 1)),
                 N,
-                al_cons([def, al_sym(("st-fill-" ++ number_to_string(I))), [x], ['fx+', x, I]], Acc)
+                al_cons([def, al_sym(("st-fill-" ++ al_str(I))), [x], ['fx+', x, I]], Acc)
             )
     end.
 

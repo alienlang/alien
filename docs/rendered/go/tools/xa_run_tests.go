@@ -118,7 +118,51 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alInt(x any) int64 {
+	switch v := x.(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
+	default:
+		return 0
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -126,7 +170,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alIsVec(x any) bool { _, ok := x.([]any); return ok }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -136,10 +180,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
@@ -365,7 +411,7 @@ func xrtDetectRepoRoot(envRepo *string, curDir string, selfExe string, envScript
 	dSp := func() any { if ((!(envScript == nil)) && (alLen(envScript) > 0)) { return sh.dirname(envScript) }; return "" }()
 	d1 := func() any { if (alLen(selfExe) > 0) { return sh.dirname(selfExe) }; return "" }()
 	if ((!(envRepo == nil)) && (alLen(envRepo) > 0) && alTruthy(xrtRepoRootP(envRepo))) {
-		return envRepo
+		return *envRepo
 	} else if alTruthy(xrtRepoRootP(curDir)) {
 		return curDir
 	} else {
@@ -592,7 +638,7 @@ func xrtValidateJobs(raw any) any {
 		} else if (nl == 0) {
 			return cli.err(alCat("ERROR: invalid jobs value '", raw, "' (expected positive integer >= 1)"))
 		} else {
-			v := stringToNumber(norm)
+			v := alInt(norm)
 			if (v < 1) {
 				return cli.err(alCat("ERROR: invalid jobs value '", raw, "' (expected positive integer >= 1)"))
 			} else {
@@ -617,7 +663,7 @@ func xrtValidateGcOpt(flag any, raw any) any {
 		} else if (alLen(norm) > 10) {
 			return cli.err(alCat("ERROR: invalid value '", raw, "' for '", flag, "' (expected integer 0..4294967296)"))
 		} else {
-			v := stringToNumber(norm)
+			v := alInt(norm)
 			if (v > 4294967296) {
 				return cli.err(alCat("ERROR: invalid value '", raw, "' for '", flag, "' (expected integer 0..4294967296)"))
 			} else {
@@ -657,7 +703,7 @@ func xrtParseCpuRangeList(parts XrtStrList, prevHi int64, acc []struct{ Head int
 			return nil
 		} else if (dash < 0) {
 			if alTruthy(s.digitsP(seg)) {
-				v := stringToNumber(seg)
+				v := alInt(seg)
 				if ((v >= 0) && (v <= 65536) && (v > prevHi)) {
 					return xrtParseCpuRangeList(alTail(parts), v, alCons(alCons(v, v), acc))
 				} else {
@@ -670,8 +716,8 @@ func xrtParseCpuRangeList(parts XrtStrList, prevHi int64, acc []struct{ Head int
 			loS := alSub(seg, 0, dash)
 			hiS := alSub(seg, alWrap((dash + 1)), alLen(seg))
 			if ((alLen(loS) > 0) && (alLen(hiS) > 0) && alTruthy(s.digitsP(loS)) && alTruthy(s.digitsP(hiS))) {
-				lo := stringToNumber(loS)
-				hi := stringToNumber(hiS)
+				lo := alInt(loS)
+				hi := alInt(hiS)
 				if ((lo >= 0) && (hi >= lo) && (hi <= 65536) && (lo > prevHi)) {
 					return xrtParseCpuRangeList(alTail(parts), hi, alCons(alCons(lo, hi), acc))
 				} else {
@@ -1134,16 +1180,16 @@ func xrtSummary(st XrtState) struct{ Head int64; Tail XrtState } {
 	if (!(fails == nil)) {
 		st3 := xrtEmitLine(st2, "FAILED steps:")
 		st4 := xrtEmitFails(st3, fails)
-		return alCons(1, st4)
+		return struct{ Head int64; Tail XrtState }{Head: 1, Tail: st4}
 	} else if (nsteps > 0) {
 		st3 := xrtEmitLine(
 			st2,
 			alCat("PASSED-WITH-SKIPS: all executed steps passed, but ", alStr(nskips), " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"),
 		)
-		return alCons(0, st3)
+		return struct{ Head int64; Tail XrtState }{Head: 0, Tail: st3}
 	} else {
 		st3 := xrtEmitLine(st2, "all steps passed (0 checks skipped)")
-		return alCons(0, st3)
+		return struct{ Head int64; Tail XrtState }{Head: 0, Tail: st3}
 	}
 }
 
@@ -1801,6 +1847,8 @@ func xrtCompilerModules() any {
 		"src/xa_comp_traits.aln",
 		"src/xa_comp_traits_mono.aln",
 		"src/xa_comp_traits_prepass.aln",
+		"src/xa_comp_traits_mp.aln",
+		"src/xa_comp_traits_at.aln",
 		"src/xa_comp_types.aln",
 		"src/xa_comp_types_unify.aln",
 		"src/xa_comp_types_join.aln",
@@ -1817,6 +1865,8 @@ func xrtCompilerModules() any {
 		"src/xa_comp_sym.aln",
 		"src/xa_comp_vecn.aln",
 		"src/xa_comp_refine.aln",
+		"src/xa_comp_rec.aln",
+		"src/xa_comp_rec_ty.aln",
 		"src/xa_comp_mod.aln",
 		"src/xa_comp_mod_xao.aln",
 		"src/xa_comp_mod_iface.aln",

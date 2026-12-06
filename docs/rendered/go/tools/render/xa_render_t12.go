@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 43 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -75,11 +75,46 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -89,7 +124,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alValues(xs ...any) []any { return xs }
 
 // Recognize a singleton symbol literal in type position (the reader delivers `'ok` as `(quote ok)`),
@@ -287,7 +322,7 @@ func xarT12SigForms(form any) any {
 // still to walk, so `(f64-vec N)` never files `N` as an ordinary type use.
 // local
 func xarT12SplitLenSlot(f any) any {
-	_isb, hn := xarStripBang(stringDowncase(alStr(alHead(f))))
+	_, hn := xarStripBang(stringDowncase(alStr(alHead(f))))
 	args := alTail(f)
 	if (alTruthy(xarPrimVecHeadP(hn)) && pairp(args) && (alTail(args) == nil) && symbolp(alHead(args))) {
 		return alValues(alHead(args), nil)
@@ -661,6 +696,67 @@ func xarT12PrescanFlags(forms any, stbl any) any {
 		return alPut(s1, "__has_refine", true)
 	} else {
 		return s1
+	}
+}
+
+// True when any field in `fields` has a different lowercase key than `klow` that sanitizes to the same `kstem`.
+func xarT15KstemCollP(fields any, klow string, kstem string, kw any) bool {
+	if (!pairp(fields)) {
+		return nil
+	} else if alTruthy(func() any {
+		k2 := alStr(alHead(alHead(fields)))
+		return ((!(alEqual(stringDowncase(k2), klow))) &&
+			alEqual(xarPascalIdent(alSub(k2, 1, alLen(k2)), kw), kstem))
+	}()) {
+		return true
+	} else {
+		return xarT15KstemCollP(alTail(fields), klow, kstem, kw)
+	}
+}
+
+// Bind `match` pattern variables into `st`, using ADT variant field types when known and shadowing outer bindings.
+func xarT15MatchPatSt(pat any, st any) any {
+	if (symbolp(pat) && (!(pat == nil)) && (!(alEq(pat, true)))) {
+		low := stringDowncase(alStr(pat))
+		if (alEqual(low, "_") || alEqual(low, "else")) {
+			return st
+		} else {
+			return xarT15Var(st, pat, nil)
+		}
+	} else if (pairp(pat) && symbolp(alHead(pat)) && (!(alHead(pat) == nil))) {
+		sig := xarT15Find(alGet(st, "registry"), "sig/", alHead(pat), alGet(st, "scope"), alGet(st, "imports"))
+		return xarT15MatchPatFields(
+			alTail(pat),
+			func() any { if alTruthy(sig) { return alHead(alTail(sig)) }; return nil }(),
+			st,
+		)
+	} else {
+		return st
+	}
+}
+
+// Bind constructor pattern field variables to their variant field types (or nil when untyped/nested).
+// local
+func xarT15MatchPatFields(ps any, ftys any, st any) any {
+	if (!pairp(ps)) {
+		return st
+	} else {
+		p := alHead(ps)
+		ft := func() any { if pairp(ftys) { return alHead(ftys) }; return nil }()
+		return xarT15MatchPatFields(
+			alTail(ps),
+			func() any { if pairp(ftys) { return alTail(ftys) }; return nil }(),
+			func() any {
+				if (symbolp(p) &&
+					(!(p == nil)) &&
+					(!(alEq(p, true))) &&
+					(!(alEqual(stringDowncase(alStr(p)), "_")))) {
+					return xarT15Var(st, p, ft)
+				} else {
+					return xarT15MatchPatSt(p, st)
+				}
+			}(),
+		)
 	}
 }
 

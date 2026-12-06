@@ -111,12 +111,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -136,15 +160,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Render termination `(decreases ...)` measures as indented `% decreases:` comments inside Erlang function bodies.
 func xarErlRenderDecreases(decs any, env any, stbl any, acc any) any {
 	if (decs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
-		es, _u := xarErlExpr(alHead(decs), env, stbl, nil, 0)
+		es, _ := xarErlExpr(alHead(decs), env, stbl, nil, 0)
 		return xarErlRenderDecreases(
 			alTail(decs),
 			env,
@@ -179,11 +225,11 @@ func xarErlHasAnyTypeP(ptypes any) any {
 
 // Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
 func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, doc any, annotate any) any {
-	_fnSym, rawFn, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
+	_, rawFn, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
 	tparamsAll, evars := xarPartitionTparams(tparams0)
 	lenvs := xarT12LenTparams(form, tparamsAll)
 	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
-	params := alHead(alTail(alTail(form)))
+	params := xarAppendFast(xarT15ErlWhereParams(alHead(alTail(form))), alHead(alTail(alTail(form))))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarErlEnvKw(env0)
 	cm := xarErlEnvCurmod(env0)
@@ -216,7 +262,7 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 	specCmt := func() any { if (alTruthy(hasRet) || alTruthy(xarErlHasAnyTypeP(ptypes))) { return alCat("% -spec ", fnName, "(", xarErlFmtSpecParams(ptypes, nil), ") -> ", func() any { if alTruthy(hasRet) { return retTy }; return "any()" }(), ".\n") }; return "" }()
 	bounds := xarTparamBounds(tparams, xarHdrConstraints(alHead(alTail(form))), nil)
 	benv := []any{map[any]any{}, map[any]any{}, kw, cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)}
-	reqCmt := func() any {
+	reqCmt := alCat(func() any {
 		if alTruthy(xarAnyBoundsP(bounds)) {
 			return alCat("% requires: ", xarSanitizeComment(
 				xarBoundsNoteIn(xarPascalTparams(tparams, kw, nil), bounds, benv, stbl, kw, "py", nil),
@@ -225,7 +271,7 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 		} else {
 			return ""
 		}
-	}()
+	}(), xarT15ErlWhereComment(alHead(alTail(form)), env1, stblTp))
 	locCmt := func() any {
 		if alTruthy(isMacro) {
 			return "% @macro\n"
@@ -251,7 +297,7 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 	env2 := xarErlEnvWithUsed(env1, u1)
 	reqPfx := func() any { if (reqLines == nil) { return "" }; return alCat(stringJoin(reqLines, ",\n"), ",\n") }()
 	if (ens == nil) {
-		bstr, _u2 := xarErlRenderBody(body, env2, stblTp, true, 1)
+		bstr, _ := xarErlRenderBody(body, env2, stblTp, true, 1)
 		return alCat(ann, doc, locCmt, capCmt, uniqCmt, reqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", bstr, ".\n\n")
 	} else {
 		rvar, env3 := xarErlFreshTmp("Result", env2)
@@ -266,7 +312,7 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 			xarErlEnvFuns(env3),
 			xarErlEnvVars(env3),
 		)
-		ensLines, _u3 := xarErlRenderAsserts(ens, "ensures", ensEnv, stblTp, nil)
+		ensLines, _ := xarErlRenderAsserts(ens, "ensures", ensEnv, stblTp, nil)
 		return alCat(ann, doc, locCmt, capCmt, uniqCmt, reqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", rvar, " = ", bstr, ",\n", stringJoin(ensLines, ",\n"), ",\n", "    ", rvar, ".\n\n")
 	}
 }
@@ -278,7 +324,7 @@ func xarErlStructFieldPairs(fields any, kw any, acc any) any {
 	if (fields == nil) {
 		return reverse(acc)
 	} else {
-		fsym, _ht, _ty := xarSplitTypedItem(alHead(fields))
+		fsym, _, _ := xarSplitTypedItem(alHead(fields))
 		raw := alStr(fsym)
 		return xarErlStructFieldPairs(alTail(fields), kw, alCons(alCons(raw, xarErlAtomIdent(raw, kw)), acc))
 	}
@@ -345,8 +391,8 @@ func xarErlStructFieldHelpers(rname any, sraw any, curmod any, fentries any, kw 
 // Render `(struct ...)` / `(defstruct ...)` as an Erlang `-record(...)` declaration plus non-colliding
 // `make_*`, `*_p`, getter, and updater helpers (giving a field named `p` priority over `s_p/1` as in Alien).
 func xarErlRenderStruct(form any, env any, stbl any, doc any, annotate any) (any, any, any) {
-	_ssym, snameRaw, tparams0 := xarSplitTypeHdr(alHead(alTail(form)))
-	tparams, _evs := xarPartitionTparams(tparams0)
+	_, snameRaw, tparams0 := xarSplitTypeHdr(alHead(alTail(form)))
+	tparams, _ := xarPartitionTparams(tparams0)
 	kw := xarErlEnvKw(env)
 	cm := xarErlEnvCurmod(env)
 	rname := xarErlFlatFnName(snameRaw, cm, kw, stbl)
@@ -398,7 +444,7 @@ func xarErlDataFieldTypes(fields any, env any, stbl any, tpset any, acc any) any
 	if (fields == nil) {
 		return reverse(acc)
 	} else {
-		_fsym, hasTy, ty := xarSplitTypedItem(alHead(fields))
+		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		return xarErlDataFieldTypes(
 			alTail(fields),
 			env,
@@ -435,8 +481,8 @@ func xarErlTparamsVars(tps any, acc any) any {
 
 // Render an algebraic `(data ...)` type as a `%% -type name(Params) :: {tag, ...} | ...` tagged-tuple specification comment.
 func xarErlRenderData(form any, env any, stbl any, doc any, annotate any) any {
-	_tsym, tnameRaw, tparams0 := xarSplitTypeHdr(alHead(alTail(form)))
-	tparams, _evs := xarPartitionTparams(tparams0)
+	_, tnameRaw, tparams0 := xarSplitTypeHdr(alHead(alTail(form)))
+	tparams, _ := xarPartitionTparams(tparams0)
 	kw := xarErlEnvKw(env)
 	cm := xarErlEnvCurmod(env)
 	tatom := xarErlFlatFnName(tnameRaw, cm, kw, stbl)
@@ -568,11 +614,13 @@ func xarErlTvarUsedListP(tp any, xs any) any {
 
 // Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed.
 func xarErlTvarUsedP(tp any, ty any) any {
-	if symbolp(ty) {
-		_isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+	if alTruthy(xarT15RecordP(ty)) {
+		return xarT15ErlRecordTvarUsedP(tp, ty)
+	} else if symbolp(ty) {
+		_, nm := xarStripBang(stringDowncase(alStr(ty)))
 		return alEqual(nm, tp)
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
-		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		_, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		args := alTail(ty)
 		if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec") || alEqual(hn, "?")) {
 			return alAnd(pairp(args), func() any { return xarErlTvarUsedP(tp, alHead(args)) })
@@ -657,7 +705,11 @@ func xarErlTypeSafeListP(xs any, env any, stbl any, tpset any, safeSet any) any 
 
 // Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases.
 func xarErlTypeSafeP(ty any, env any, stbl any, tpset any, safeSet any) any {
-	if symbolp(ty) {
+	if alTruthy(xarT15RecordP(ty)) {
+		return xarT15ErlRecordSafeP(ty, env, stbl, tpset, safeSet)
+	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
+		return true
+	} else if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
 		if ((!(tpset == nil)) && alHas(tpset, nm)) {
@@ -786,8 +838,8 @@ func xarErlCollectTypeAliasesLoop(forms any, env any, stbl any, posPfx any, idx 
 			} else if (alEqual(hn, "type") &&
 				(flen >= 3) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_tsym, traw, tparams0 := xarSplitTypeHdr(alHead(alTail(f)))
-				tparams, _evs := xarPartitionTparams(tparams0)
+				_, traw, tparams0 := xarSplitTypeHdr(alHead(alTail(f)))
+				tparams, _ := xarPartitionTparams(tparams0)
 				kw := xarErlEnvKw(env)
 				cm := xarErlEnvCurmod(env)
 				tatom := xarErlFlatFnName(traw, cm, kw, stbl)
@@ -874,8 +926,8 @@ func xarErlFinalizeSafeTypes(entries any, safeSet any, safePos any, expAcc any) 
 
 // Render a `(type Alias Target)` or `(type (Alias tp1 ...) Target)` form as a real Erlang `-type` attribute when `erlc`-safe, or a `%% -type` comment otherwise.
 func xarErlRenderTypeAlias(form any, env any, stbl any, doc any, annotate any, posKey any) any {
-	_tsym, tnameRaw, tparams0 := xarSplitTypeHdr(alHead(alTail(form)))
-	tparams, _evs := xarPartitionTparams(tparams0)
+	_, tnameRaw, tparams0 := xarSplitTypeHdr(alHead(alTail(form)))
+	tparams, _ := xarPartitionTparams(tparams0)
 	targetTy := alHead(alTail(alTail(form)))
 	kw := xarErlEnvKw(env)
 	cm := xarErlEnvCurmod(env)
@@ -1053,7 +1105,7 @@ func xarErlRenderFormsLoop(forms any, env any, stbl any, docs any, docPfx any, p
 				vfn := xarErlFlatFnName(raw, cm, kw, stbl)
 				init := func() any { if (flen >= 3) { return alHead(alTail(alTail(f))) }; return nil }()
 				ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
-				istr, _u := xarErlExpr(init, env, stbl, true, 1)
+				istr, _ := xarErlExpr(init, env, stbl, true, 1)
 				code := alCat(ann, vfn, "() ->\n    ", istr, ".\n\n")
 				return xarErlRenderFormsLoop(
 					rem,
@@ -1401,7 +1453,7 @@ func xarErlTraitPtys(params any, env any, stbl any, tpset any, acc XarStrlist) s
 	if (!pairp(params)) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
-		_ps, hasTy, ty := xarSplitTypedItem(alHead(params))
+		_, hasTy, ty := xarSplitTypedItem(alHead(params))
 		return xarErlTraitPtys(
 			alTail(params),
 			env,
@@ -1432,16 +1484,20 @@ func xarErlTraitCallbacks(ms any, env any, stbl any, kw any, tpset any, acc XarS
 // Render a Wave-T9C trait in Erlang: a commented callback block with supertrait and default notes,
 // since the dispatch itself is resolved before any Erlang code exists.
 func xarErlRenderTrait(f any, env any, stbl any, doc any, annotate any) any {
-	traw, tyvar := xarTraitHdr(f)
-	kw := xarErlEnvKw(env)
-	cm := xarErlEnvCurmod(env)
-	tkey := xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
-	tbase := alMapGetOr(stbl, alCat("__trait_pascal_", tkey), xarKeyBase(tkey))
-	tname := func() any { if ((!(cm == nil)) && (!(alTruthy(xarErlIsSingleModP(cm, stbl))))) { return alCat(xarErlModAtom(cm, kw), "__", tbase) }; return tbase }()
-	tpset := func() any { if alEqual(tyvar, "") { return nil }; return xarTparamStrsToSet([]any{tyvar}, map[any]any{}) }()
-	stblTp := xarStblWithTpset(stbl, tpset)
-	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
-	return alCat(doc, ann, "% ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", xarErlTraitSupersNote(f, tname, stbl), xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, nil), xarErlTraitDefaultsNote(f, kw, stbl), "\n")
+	if alTruthy(xarT15TraitP(f)) {
+		return xarT15ErlRenderTrait(f, env, stbl, doc, annotate)
+	} else {
+		traw, tyvar := xarTraitHdr(f)
+		kw := xarErlEnvKw(env)
+		cm := xarErlEnvCurmod(env)
+		tkey := xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
+		tbase := alMapGetOr(stbl, alCat("__trait_pascal_", tkey), xarKeyBase(tkey))
+		tname := func() any { if ((!(cm == nil)) && (!(alTruthy(xarErlIsSingleModP(cm, stbl))))) { return alCat(xarErlModAtom(cm, kw), "__", tbase) }; return tbase }()
+		tpset := func() any { if alEqual(tyvar, "") { return nil }; return xarTparamStrsToSet([]any{tyvar}, map[any]any{}) }()
+		stblTp := xarStblWithTpset(stbl, tpset)
+		ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
+		return alCat(doc, ann, "% ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", xarErlTraitSupersNote(f, tname, stbl), xarErlTraitCallbacks(xarTraitMethods(f), env, stblTp, kw, tpset, nil), xarErlTraitDefaultsNote(f, kw, stbl), "\n")
+	}
 }
 
 // Comment recording a trait's supertraits: every impl of the trait also implements each of them.
@@ -1466,7 +1522,7 @@ func xarErlTraitDefaultsNote(f any, kw any, stbl any) string {
 	if (ds == nil) {
 		return ""
 	} else {
-		traw, _tv := xarTraitHdr(f)
+		traw, _ := xarTraitHdr(f)
 		tlow := stringDowncase(traw)
 		arity := func(d any) any {
 			return alStr(xarProperListLen(xarStripRestMarker(alHead(alTail(alTail(d))), nil)))
@@ -1632,7 +1688,7 @@ func xarErlSplitGuarded(recs any, vn string, env any, stbl any, accG any, accU a
 	} else {
 		rec := alHead(recs)
 		ienv := xarErlEnvWithMod(env, xarImplRecMod(rec), xarImplRecAl(rec), xarImplRecUq(rec))
-		_tr, ty := xarImplHdr(xarImplRecForm(rec))
+		_, ty := xarImplHdr(xarImplRecForm(rec))
 		if (alLen(xarErlTypeGuard(ty, vn, ienv, stbl)) == 0) {
 			return xarErlSplitGuarded(alTail(recs), vn, env, stbl, accG, alCons(rec, accU))
 		} else {
@@ -1648,7 +1704,7 @@ func xarErlOrderImpls(recs any, vn string, env any, stbl any) any {
 	g2 := xarNumImplsLast(
 		g,
 		func(r any) any {
-			_tr, ty := xarImplHdr(xarImplRecForm(r))
+			_, ty := xarImplHdr(xarImplRecForm(r))
 			return xarTyHeadLabel(ty)
 		},
 	)
@@ -1664,7 +1720,7 @@ func xarErlParamVars(params any, acc XarStrlist) XarStrlist {
 	if (!pairp(params)) {
 		return reverse(acc)
 	} else {
-		psym, _ht, _ty := xarSplitTypedItem(alHead(params))
+		psym, _, _ := xarSplitTypedItem(alHead(params))
 		return xarErlParamVars(alTail(params), alCons(xarErlVarBase(alStr(psym)), acc))
 	}
 }
@@ -1679,7 +1735,7 @@ func xarErlDispatchClauses(nm string, tkey string, mlow string, recs any, vars X
 		f := xarImplRecForm(rec)
 		imod := xarImplRecMod(rec)
 		ienv := xarErlEnvWithMod(env, imod, xarImplRecAl(rec), xarImplRecUq(rec))
-		_traw, ty := xarImplHdr(f)
+		_, ty := xarImplHdr(f)
 		last := (alTail(recs) == nil)
 		g := func() any { if alTruthy(last) { return "" }; return xarErlTypeGuard(ty, vn, ienv, stbl) }()
 		call := alCat(xarErlFlatFnName(alCat(xarImplBaseRawIn(tkey, imod, ty), "-", mlow), imod, kw, stbl), "(", stringJoin(vars, ", "), ")")
@@ -1718,7 +1774,7 @@ func xarErlTraitDispatchers(mlows any, tkey string, recs any, env any, stbl any,
 							return alEqual(stringDowncase(xarImplMemberName(m)), mlow)
 						},
 					))
-					params, _hr, _rt := xarDefSigParts(d)
+					params, _, _ := xarDefSigParts(d)
 					vars := xarErlParamVars(params, nil)
 					didx := xarTraitDispatchIdx(mlow, xarTraitFormOf(tkey, stbl))
 					vn := func() any { if ((didx < 0) || (didx >= xarProperListLen(vars))) { return "" }; return nth(didx, vars) }()
@@ -1771,41 +1827,45 @@ func xarErlRenderImplDefs(ds any, env any, stbl any, annotate any, acc XarStrlis
 // inherited defaults), which `--annotate` must not present as user source.
 func xarErlStubDefP(d any, stbl any) bool {
 	nm := stringDowncase(xarImplMemberName(d))
-	return alMapGetOr(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), alCat("__stub_def_", nm), nil)
+	return alNarrow[bool](alMapGetOr(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), alCat("__stub_def_", nm), nil))
 }
 
 // Render a Wave-T9C impl in Erlang: the per-impl functions in their own module plus, at the trait's
 // last impl, the monomorphic forwarders under the trait's declaring module.
 func xarErlRenderImpl(f any, env any, stbl any, doc any, annotate any) any {
-	traw, ty := xarImplHdr(f)
-	cm := xarErlEnvCurmod(env)
-	kw := xarErlEnvKw(env)
-	tkey := xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
-	tmod := xarKeyMod(tkey)
-	tbase := alMapGetOr(stbl, alCat("__trait_pascal_", tkey), xarKeyBase(tkey))
-	tname := func() any { if ((!(tmod == nil)) && (!(alTruthy(xarErlIsSingleModP(tmod, stbl))))) { return alCat(xarErlModAtom(tmod, kw), "__", tbase) }; return tbase }()
-	recs := xarTraitImplRecs(tkey, stbl)
-	impls := xarTraitImpls(tkey, stbl)
-	isLast := xarImplIsLastRecP(f, cm, recs)
-	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
-	mems := xarImplRenamedMembersIn(f, tkey, cm)
-	fwds := func() any { if alTruthy(isLast) { return xarTraitForwarderDefs(tkey, stbl) }; return nil }()
-	fwdEnv := xarErlEnvWithMod(env, tmod, xarErlEnvAliases(env), xarErlEnvUnqual(env))
-	disp := func() any {
-		if alTruthy(isLast) {
-			return xarErlTraitDispatchers(
-				xarTraitMethodLows(xarTraitFormOf(tkey, stbl), impls),
-				tkey,
-				recs,
-				env,
-				stbl,
-				nil,
-			)
-		} else {
-			return ""
-		}
-	}()
-	return alCat(doc, ann, "% ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", xarErlRenderImplDefs(mems, env, stbl, annotate, nil), xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, nil), disp)
+	if alTruthy(xarT15ImplP(f, env, stbl)) {
+		return xarT15ErlRenderImpl(f, env, stbl, doc, annotate)
+	} else {
+		traw, ty := xarImplHdr(f)
+		cm := xarErlEnvCurmod(env)
+		kw := xarErlEnvKw(env)
+		tkey := xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
+		tmod := xarKeyMod(tkey)
+		tbase := alMapGetOr(stbl, alCat("__trait_pascal_", tkey), xarKeyBase(tkey))
+		tname := func() any { if ((!(tmod == nil)) && (!(alTruthy(xarErlIsSingleModP(tmod, stbl))))) { return alCat(xarErlModAtom(tmod, kw), "__", tbase) }; return tbase }()
+		recs := xarTraitImplRecs(tkey, stbl)
+		impls := xarTraitImpls(tkey, stbl)
+		isLast := xarImplIsLastRecP(f, cm, recs)
+		ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
+		mems := xarImplRenamedMembersIn(f, tkey, cm)
+		fwds := func() any { if alTruthy(isLast) { return xarTraitForwarderDefs(tkey, stbl) }; return nil }()
+		fwdEnv := xarErlEnvWithMod(env, tmod, xarErlEnvAliases(env), xarErlEnvUnqual(env))
+		disp := func() any {
+			if alTruthy(isLast) {
+				return xarErlTraitDispatchers(
+					xarTraitMethodLows(xarTraitFormOf(tkey, stbl), impls),
+					tkey,
+					recs,
+					env,
+					stbl,
+					nil,
+				)
+			} else {
+				return ""
+			}
+		}()
+		return alCat(doc, ann, "% ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", xarErlRenderImplDefs(mems, env, stbl, annotate, nil), xarErlRenderImplDefs(fwds, fwdEnv, stbl, annotate, nil), disp)
+	}
 }
 
 // Full Erlang rendering pipeline combining the Wave-T11 preparation, prescan, injective mangling,
@@ -1856,7 +1916,7 @@ func xarRenderErlProgramDocs(forms0 any, annotate any, cases any, docs any) (any
 			if (topExprs == nil) {
 				return ""
 			} else {
-				tb, _u := xarErlRenderBody(topExprs, env0, stbl2, true, 1)
+				tb, _ := xarErlRenderBody(topExprs, env0, stbl2, true, 1)
 				return alCat("al_toplevel() ->\n    ", tb, ".\n\n")
 			}
 		}()

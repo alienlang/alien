@@ -429,6 +429,8 @@ def xar_compact_top_form_ctx_b(f, top_bound, stbl, mod_ctx):
             return cons(nhd, cons(fname, cons(params2, rest2)))
         elif al_truthy(xar_trait_form_p(f)):
             return f
+        elif al_truthy(xar_t15_assoc_p(f)):
+            return f
         elif (al_truthy(xar_impl_form_p(f)) and al_truthy(xar_impl_param_p(f))):
             return cons(
                 head(f),
@@ -859,6 +861,10 @@ def xar_fmt_compact_node(node, col):
                 elif ((al_equal(hn, "trait") and al_truthy(xar_trait_form_p(node))) or
                     (al_equal(hn, "impl") and al_truthy(xar_impl_form_p(node)))):
                     return xar_fmt_compact_trait_impl(node, col)
+                elif al_truthy(xar_t15_record_p(node)):
+                    bcol = al_wrap((col + 2))
+                    sep = ("\n" + xar_spaces_loop(bcol, None))
+                    return ("(" + hn + xar_t15_compact_record_items(tail(node), bcol, sep, None) + ")")
                 elif (al_truthy(xar_str_eq2(hn, "fn", "function")) and
                     ((al_num_eq(len_2, 3) and (head(tail(node)) is None)) or
                         (al_num_eq(len_2, 4) and
@@ -1380,7 +1386,7 @@ def xar_cs_handle_atom(src, i, end, n, topfns, stk, pending, span_start, out):
             elif (al_eq(fk, sym("expr")) and al_num_eq(fidx, 0)):
                 hn = xar_cs_decode_sym(src, i, end)
                 is_bar = xar_cs_bar_tok_p(src, i, end)
-                if al_truthy(xar_pjtr_m_str_in(hn, "quote", "export", "import")):
+                if al_truthy(xar_pjtr_m_str_in(hn, "quote", "export", "import", ":type")):
                     return (cons([fk, 1, 1, fbound, fextra, None, 0], rem), span_start, out)
                 elif al_equal(hn, "quasiquote"):
                     return (cons([sym("qq"), 1, 0, fbound, fextra, None, 1], rem), span_start, out)

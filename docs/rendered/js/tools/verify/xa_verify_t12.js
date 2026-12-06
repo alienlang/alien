@@ -579,7 +579,7 @@ function xanT12NarrowSymEqLoop(v, nm, polarity, ests, acc) {
     if ((!env.has(v))) {
       return xanT12NarrowSymEqLoop(v, nm, polarity, tail(ests), cons(es, acc));
     } else {
-      const bk = env.get(v);
+      const bk = (env.get(v) ?? null);
       const nk = xanT12NarrowSymKind(tail(bk), nm, polarity);
       return xanT12NarrowSymEqLoop(v, nm, polarity, tail(ests), cons(cons(mapPut(env, v, cons(head(bk), nk)), st), acc));
     }
@@ -900,7 +900,7 @@ function xanT12CallDescrs(ptypes, args, nv, tpSet, denv, acc) {
     const v = xanT12TylenVar(head(ptypes), tpSet);
     const d = (
       (symbolp(head(args)) && (!(denv === null)) && denv.has(head(args)))
-        ? denv.get(head(args))
+        ? (denv.get(head(args)) ?? null)
         : null
     );
     return xanT12CallDescrs(tail(ptypes), tail(args), nv, tpSet, denv, (((!(v === null)) && al_eq(v, nv) && (!(d === null))) ? cons(d, acc) : acc));
@@ -1015,7 +1015,7 @@ function xanT12LetDenv(bnds, denv, acc) {
         symbolp(xanT12LastOf(b)) &&
         (!(denv === null)) &&
         denv.has(xanT12LastOf(b)))
-        ? mapPut(acc, head(b), denv.get(xanT12LastOf(b)))
+        ? mapPut(acc, head(b), (denv.get(xanT12LastOf(b)) ?? null))
         : acc
     ));
   }
@@ -1023,7 +1023,7 @@ function xanT12LetDenv(bnds, denv, acc) {
 
 /** Check one call form against the callee's length variables. */
 function xanT12CheckOneCall(hd, args, fnmap, denv) {
-  const d = fnmap.get(hd);
+  const d = (fnmap.get(hd) ?? null);
   const tps = al_at(d, 10n);
   if ((tps === null)) {
     return cons(true, null);
@@ -1277,7 +1277,7 @@ function xanT12CollectRefines(anames, tmap, amap, rawmap) {
     return cons(true, cons(rawmap, amap));
   } else {
     const an = head(anames);
-    const arec = amap.get(an);
+    const arec = (amap.get(an) ?? null);
     const tps = al_at(arec, 0n);
     const tgt = al_at(arec, 1n);
     if ((!(al_truthy(xanT12RefineShapeP(tgt, tmap))))) {
@@ -1302,7 +1302,7 @@ function xanT12InheritOne(anames, amap, rawmap, changed) {
     return cons(changed, rawmap);
   } else {
     const an = head(anames);
-    const arec = amap.get(an);
+    const arec = (amap.get(an) ?? null);
     const tgt = ((arec === null) ? null : al_at(arec, 1n));
     if ((rawmap.has(an) ||
       (arec === null) ||
@@ -1414,7 +1414,7 @@ function xanT12RefClose(an, rawmap, visiting, memo, depth) {
   } else if ((!rawmap.has(an))) {
     return cons(true, memo);
   } else {
-    const rec = rawmap.get(an);
+    const rec = (rawmap.get(an) ?? null);
     const binder = al_at(rec, 0n);
     const preds = al_at(rec, 1n);
     const base = al_at(rec, 2n);
@@ -1424,7 +1424,7 @@ function xanT12RefClose(an, rawmap, visiting, memo, depth) {
       return xanLetOk(
         (m1(xanT12RefClose(base, rawmap, mapPut(visiting, an, true), memo, al_wrap((depth + 1n)))))(),
         (() => {
-          const brec = m1.get(base);
+          const brec = (m1.get(base) ?? null);
           if ((brec === null)) {
             return cons(true, mapPut(m1, an, [binder, preds]));
           } else {
@@ -1454,8 +1454,8 @@ function xanT12AttachRefines(anames, rawmap, normAmap, memo) {
       return xanLetOk(
         (m1(xanT12RefClose(an, rawmap, new Map(), memo, 0n)))(),
         (() => {
-          const rec = m1.get(an);
-          const narec = normAmap.get(an);
+          const rec = (m1.get(an) ?? null);
+          const narec = (normAmap.get(an) ?? null);
           if (((rec === null) || (narec === null))) {
             return xanT12AttachRefines(tail(anames), rawmap, normAmap, m1);
           } else {
@@ -1470,7 +1470,7 @@ function xanT12AttachRefines(anames, rawmap, normAmap, memo) {
 /** The refinement a raw type expression carries, or nil: today exactly a bare reference to a refined alias. */
 function xanT12TypeRefine(ty, normAmap) {
   if ((symbolp(ty) && (!(normAmap === null)) && normAmap.has(ty))) {
-    const rec = normAmap.get(ty);
+    const rec = (normAmap.get(ty) ?? null);
     if ((al_len(rec) >= 3n)) {
       return al_at(rec, 2n);
     } else {
@@ -1620,7 +1620,7 @@ function xanT12ExpandDataArg(arg, normAmap, tpSet) {
   if ((ref === null)) {
     return xanExpandType(arg, normAmap, tpSet);
   } else {
-    const base = al_at(normAmap.get(arg), 1n);
+    const base = al_at((normAmap.get(arg) ?? null), 1n);
     return cons(true, cons(sym("__xan_ref"), cons(base, cons(al_at(ref, 0n), al_at(ref, 1n)))));
   }
 }
@@ -1727,7 +1727,7 @@ function xanT12StructValuedP(a, env, smap, dmap) {
     symbolp(a)
       ? (
         (!(env === null))
-          ? (env.has(a) ? xanT12KindHasInvP(tail(env.get(a)), smap, dmap) : null)
+          ? (env.has(a) ? xanT12KindHasInvP(tail((env.get(a) ?? null)), smap, dmap) : null)
           : null
       )
       : null
@@ -1777,9 +1777,9 @@ function xanT12ResolveFieldType(fty, tmap, normAmap, tpSet, ctx) {
     const ref = xanT12TypeRefineIn(fty, normAmap, tpSet);
     const oref = xanT12OptTypeRefineIn(fty, normAmap, tpSet);
     if ((!(ref === null))) {
-      return xanT12MkRefinedField(al_at(normAmap.get(fty), 1n), al_at(ref, 0n), al_at(ref, 1n), tmap, normAmap, tpSet, ctx);
+      return xanT12MkRefinedField(al_at((normAmap.get(fty) ?? null), 1n), al_at(ref, 0n), al_at(ref, 1n), tmap, normAmap, tpSet, ctx);
     } else if ((!(oref === null))) {
-      return xanT12MkRefinedField([sym("?"), al_at(normAmap.get(head(tail(fty))), 1n)], al_at(oref, 0n), xanT12OptWrapFacts(al_at(oref, 1n), al_at(oref, 0n)), tmap, normAmap, tpSet, ctx);
+      return xanT12MkRefinedField([sym("?"), al_at((normAmap.get(head(tail(fty))) ?? null), 1n)], al_at(oref, 0n), xanT12OptWrapFacts(al_at(oref, 1n), al_at(oref, 0n)), tmap, normAmap, tpSet, ctx);
     } else if (al_truthy(xanT12RefineShapeP(fty, tmap))) {
       if ((!(xanT12TypeRefineIn(head(fty), normAmap, tpSet) === null))) {
         return cons(
@@ -1908,7 +1908,7 @@ function xanT12FieldRef(fty, tpBind) {
   if ((!(own === null))) {
     return own;
   } else if ((symbolp(fty) && (!(tpBind === null)) && tpBind.has(fty))) {
-    const k = tpBind.get(fty);
+    const k = (tpBind.get(fty) ?? null);
     if (al_truthy(xanT12RefKP(k))) {
       return xanT12RefKRef(k);
     } else if (al_truthy(xanT12SymsetKP(k))) {
@@ -2127,10 +2127,10 @@ function xanT12KindHasInvP(k, smap, dmap) {
   if ((!pairp(kk))) {
     return null;
   } else if ((al_eq(head(kk), sym("struct")) && (!(smap === null)) && smap.has(head(tail(kk))))) {
-    return xanT12FspecsRefinedP(al_at(smap.get(head(tail(kk))), 1n));
+    return xanT12FspecsRefinedP(al_at((smap.get(head(tail(kk))) ?? null), 1n));
   } else if ((al_eq(head(kk), sym("data")) && (!(dmap === null)) && dmap.has(head(tail(kk))))) {
     return al_or(
-      xanT12VariantsRefinedP(al_at(dmap.get(head(tail(kk))), 1n)),
+      xanT12VariantsRefinedP(al_at((dmap.get(head(tail(kk))) ?? null), 1n)),
       () => xanT12ArgsHaveInvP(tail(tail(kk)))
     );
   } else {
@@ -2186,7 +2186,7 @@ function xanT12SmapCollectInvAdts(snames, smap, dmap, acc) {
   if ((snames === null)) {
     return acc;
   } else {
-    const srec = smap.get(head(snames));
+    const srec = (smap.get(head(snames)) ?? null);
     return xanT12SmapCollectInvAdts(tail(snames), smap, dmap, ((srec === null) ? acc : xanT12FspecsCollectInvAdts(al_at(srec, 1n), dmap, acc)));
   }
 }
@@ -2205,7 +2205,7 @@ function xanT12DmapCollectInvAdts(dnames, dmap, acc) {
   if ((dnames === null)) {
     return acc;
   } else {
-    const drec = dmap.get(head(dnames));
+    const drec = (dmap.get(head(dnames)) ?? null);
     return xanT12DmapCollectInvAdts(tail(dnames), dmap, ((drec === null) ? acc : xanT12VarsCollectInvAdts(al_at(drec, 1n), dmap, acc)));
   }
 }
@@ -2236,7 +2236,7 @@ function xanT12DefunsCollectInvAdts(defuns, dmap, acc) {
 /** Does a call head construct or functionally update a value whose type carries a declared or instantiated invariant? */
 function xanT12InvCtorP(hd, sopmap, vmap, invAdts) {
   if (((!(sopmap === null)) && sopmap.has(hd))) {
-    const d = sopmap.get(hd);
+    const d = (sopmap.get(hd) ?? null);
     return (
       (al_eq(al_at(d, 0n), sym("make")) || al_eq(al_at(d, 0n), sym("with")))
         ? al_or(
@@ -2246,7 +2246,7 @@ function xanT12InvCtorP(hd, sopmap, vmap, invAdts) {
         : null
     );
   } else if (((!(vmap === null)) && vmap.has(hd))) {
-    const vrec = vmap.get(hd);
+    const vrec = (vmap.get(hd) ?? null);
     return al_or(
       xanT12FspecsRefinedP(al_at(vrec, 2n)),
       () => (al_bool((!(invAdts === null))) && al_bool(invAdts.has(al_at(vrec, 0n))))
@@ -2273,7 +2273,7 @@ function xanT12CollectInvFnsLoop(names, tsigs, invSet, acc) {
     return acc;
   } else {
     const nm = head(names);
-    const sig = tsigs.get(nm);
+    const sig = (tsigs.get(nm) ?? null);
     const hasInv = (
       (!(sig === null))
         ? ((!(al_at(sig, 3n) === null)) ? true : xanT12ParamsHaveInvP(al_at(sig, 1n), invSet))
@@ -2528,7 +2528,7 @@ function xanT12CheckAliasRefines(anames, amap, rawmap) {
     return cons(true, null);
   } else {
     const an = head(anames);
-    const arec = amap.get(an);
+    const arec = (amap.get(an) ?? null);
     const tgt = ((arec === null) ? null : al_at(arec, 1n));
     if ((rawmap.has(an) || (arec === null) || (!(al_truthy(xanT12RawRefLoop([tgt], rawmap)))))) {
       return xanT12CheckAliasRefines(tail(anames), amap, rawmap);
@@ -2609,7 +2609,7 @@ function xanT14InvRound(names, smap, dmap, set_2, changed) {
     return cons(changed, set_2);
   } else {
     const nm = head(names);
-    const ftys = (((!(smap === null)) && smap.has(nm)) ? xanT14FspecFtys(al_at(smap.get(nm), 1n), null) : (((!(dmap === null)) && dmap.has(nm)) ? xanT14VariantFtys(al_at(dmap.get(nm), 1n), null) : null));
+    const ftys = (((!(smap === null)) && smap.has(nm)) ? xanT14FspecFtys(al_at((smap.get(nm) ?? null), 1n), null) : (((!(dmap === null)) && dmap.has(nm)) ? xanT14VariantFtys(al_at((dmap.get(nm) ?? null), 1n), null) : null));
     if ((set_2.has(nm) || (!(al_truthy(xanT14TyInvP(ftys, set_2)))))) {
       return xanT14InvRound(tail(names), smap, dmap, set_2, changed);
     } else {

@@ -237,7 +237,7 @@ function xaAirOptFmapEmpty() {
 /** Looks up the proven fact list recorded for an SSA value name in a fact-map. */
 /** @param {readonly unknown[]} fm @param {string} vn @returns {readonly unknown[]} */
 function xaAirOptFmapGet(fm, vn) {
-  return (al_vec_ref(fm, 0n)).get(vn);
+  return ((al_vec_ref(fm, 0n)).get(vn) ?? null);
 }
 
 /** Stores a non-empty fact list in a fact-map while maintaining deterministic key order. */
@@ -311,8 +311,8 @@ function xaAirOptFmapInterLoop(keys, m1, m2, acc) {
     return acc;
   } else {
     const vn = head(keys);
-    const fl1 = m1.get(vn);
-    const fl2 = m2.get(vn);
+    const fl1 = (m1.get(vn) ?? null);
+    const fl2 = (m2.get(vn) ?? null);
     if (((fl1 === null) || (fl2 === null))) {
       return xaAirOptFmapInterLoop(tail(keys), m1, m2, acc);
     } else {
@@ -349,8 +349,8 @@ function xaAirOptFmapInterDelta(k1s, k2m, seen, m1, m2, acc) {
       return xaAirOptFmapInterDelta(tail(k1s), k2m, seen, m1, m2, acc);
     } else {
       const nseen = mapPut(seen, vn, true);
-      const fl1 = m1.get(vn);
-      const fl2 = m2.get(vn);
+      const fl1 = (m1.get(vn) ?? null);
+      const fl2 = (m2.get(vn) ?? null);
       if (((fl1 === null) || (fl2 === null))) {
         return xaAirOptFmapInterDelta(tail(k1s), k2m, nseen, m1, m2, acc);
       } else {
@@ -543,7 +543,7 @@ function xaAirOptSubstResolve(opnd, subst, steps) {
   if (((steps >= 64n) || (!pairp(opnd)) || (!(al_eq(head(opnd), sym("var")))))) {
     return opnd;
   } else {
-    const rep = subst.get(nth(1n, opnd));
+    const rep = (subst.get(nth(1n, opnd)) ?? null);
     if ((rep === null)) {
       return opnd;
     } else {
@@ -1022,10 +1022,10 @@ function xaAirOptBlkSuccsArgs(args, blkidx, acc, seen, cnt) {
   } else {
     const a = head(args);
     const tag = (pairp(a) ? head(a) : null);
-    const bid = (al_eq(tag, sym("blk-ref")) ? blkidx.get(nth(1n, a)) : (al_eq(tag, sym("sw-arm")) ? (() => {
+    const bid = (al_eq(tag, sym("blk-ref")) ? (blkidx.get(nth(1n, a)) ?? null) : (al_eq(tag, sym("sw-arm")) ? (() => {
       const bref = nth(2n, a);
       if ((pairp(bref) && al_eq(head(bref), sym("blk-ref")))) {
-        return blkidx.get(nth(1n, bref));
+        return (blkidx.get(nth(1n, bref)) ?? null);
       } else {
         return null;
       }
@@ -1137,7 +1137,7 @@ function xaAirOptBlkSuccs2(args, blkidx, s1, s2) {
     const a = head(args);
     const tag = (pairp(a) ? head(a) : null);
     if (al_eq(tag, sym("blk-ref"))) {
-      const bid = blkidx.get(nth(1n, a));
+      const bid = (blkidx.get(nth(1n, a)) ?? null);
       if ((bid === null)) {
         return xaAirOptBlkSuccs2(tail(args), blkidx, s1, s2);
       } else if ((s1 === null)) {
@@ -1255,7 +1255,7 @@ function xaAirOptRnGet(rn, b) {
       return null;
     }
   } else {
-    return rn.get(b);
+    return (rn.get(b) ?? null);
   }
 }
 
@@ -1296,7 +1296,7 @@ function xaAirOptSuccsAt(succs, s, blocks, blkidx, scanInstsP) {
   } else if (vecp(succs)) {
     return al_vec_ref(succs, s);
   } else {
-    return succs.get(s);
+    return (succs.get(s) ?? null);
   }
 }
 
@@ -1396,7 +1396,7 @@ function xaAirOptBlksCfgRpo(blocks, blkidx) {
   const cfg = xaAirVBuildCfgLoop(blocks, 0n, nb, blkidx, new Map(), new Map(), new Map(), new Map(), new Map());
   const succsM = nth(1n, cfg);
   const predsM = nth(2n, cfg);
-  const s0 = succsM.get(0n);
+  const s0 = (succsM.get(0n) ?? null);
   const rpo = xaAirVDfsRpoLoop([cons(0n, s0)], mapPut(new Map(), 0n, true), null, succsM);
   const rpoNum = xaAirOptBuildRpoNum(rpo, 0n, new Map());
   const idom = xaAirVComputeIdomLoop(rpo, predsM, mapPut(new Map(), 0n, 0n), rpoNum);
@@ -1462,7 +1462,7 @@ function xaAirOptRemapRpo(rpo, idMap, acc) {
     const nid = al_vec_ref(idMap, head(rpo));
     return xaAirOptRemapRpo(tail(rpo), idMap, ((nid < 0n) ? acc : cons(nid, acc)));
   } else {
-    const nid = idMap.get(head(rpo));
+    const nid = (idMap.get(head(rpo)) ?? null);
     return xaAirOptRemapRpo(tail(rpo), idMap, ((nid === null) ? acc : cons(nid, acc)));
   }
 }
@@ -1749,7 +1749,7 @@ function xaAirOptCountUsesOps(wl, usesM) {
       const tag = head(op);
       if (al_eq(tag, sym("var"))) {
         const v = head(tail(op));
-        const c0 = usesM.get(v);
+        const c0 = (usesM.get(v) ?? null);
         return xaAirOptCountUsesOps(rem, mapPut(usesM, v, ((c0 === null) ? 1n : al_wrap((c0 + 1n)))));
       } else if (al_eq(tag, sym("blk-ref"))) {
         const args = nth(2n, op);
@@ -1776,7 +1776,7 @@ function xaAirOptIncVarsUses(vars, usesM) {
     return usesM;
   } else {
     const v = head(vars);
-    const c0 = usesM.get(v);
+    const c0 = (usesM.get(v) ?? null);
     const c = ((c0 === null) ? 1n : al_wrap((c0 + 1n)));
     return xaAirOptIncVarsUses(tail(vars), mapPut(usesM, v, c));
   }
@@ -1792,7 +1792,7 @@ function xaAirOptDecVarsUses(vars, usesM) {
     return usesM;
   } else {
     const v = head(vars);
-    const c = usesM.get(v);
+    const c = (usesM.get(v) ?? null);
     if ((c === null)) {
       return xaAirOptDecVarsUses(tail(vars), usesM);
     } else {
@@ -1848,7 +1848,7 @@ function xaAirOptDecUsesOps(wl, usesM) {
       const tag = head(op);
       if (al_eq(tag, sym("var"))) {
         const v = head(tail(op));
-        const c = usesM.get(v);
+        const c = (usesM.get(v) ?? null);
         if ((c === null)) {
           return xaAirOptDecUsesOps(rem, usesM);
         } else {

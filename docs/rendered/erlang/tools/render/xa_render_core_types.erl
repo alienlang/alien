@@ -518,7 +518,7 @@ xar_num_impls_last(Xs, LabelOf) ->
 xar_t11_prepare(Forms, Lang) ->
     Norms = xar_user_norms(Forms),
     {values, Ui, Un} = xar_num_type_uses(Forms),
-    Out = xar_t11_num_pass(xar_t11_desugar(Forms, Lang), Lang),
+    Out = xar_t15_prepare(xar_t11_num_pass(xar_t11_desugar(Forms, Lang), Lang), Lang),
     {values, Out, al_put(al_put(al_put(al_put(#{}, "norms", Norms), "ui", Ui), "un", Un), "helpers", xar_t11_helper_uses(Out, #{}))}.
 
 %% Set of checked-helper stems (`int_add`, `num_from`, ...) called anywhere in the prepared forms,
@@ -1216,140 +1216,143 @@ xar_is_type_expr_list_ctx_p(Xs, Stbl, Tpset, ModCtx) ->
 %% Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 %% compound, or user type).
 xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
-    case al_truthy(xar_t12_sym_lit_p(Ty)) of
+    case (al_truthy(xar_t15_record_p(Ty)) orelse al_truthy(xar_t15_projection_trait(Ty, Stbl))) of
         true -> true;
-        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, ModCtx)) of
+        false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
             true -> true;
-            false -> case is_atom(Ty) of
-                true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
-                case al_truthy(Isb) of
-                    true ->
-                        case xar_known_prim_type_p(Nm) of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                            _ ->
-                                case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
-                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                    _ ->
-                                        xar_all_tparams_has_p(Nm, Stbl)
-                                end
-                        end;
-                    false ->
-                        case xar_known_prim_type_p(Nm) of
-                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                            _ ->
-                                case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
-                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                    _ ->
-                                        case xar_all_tparams_has_p(Nm, Stbl) of
-                                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                            _ ->
-                                                xar_has_zero_type_in_ctx_p(Nm, Stbl, ModCtx)
-                                        end
-                                end
-                        end
-                end;
-                false -> case ((is_list(Ty) andalso Ty =/= []) andalso
-                    al_truthy(xar_proper_list_p(Ty)) andalso
-                    is_atom(al_car(Ty)) andalso
-                    (not al_null(al_car(Ty))) andalso
-                    (not (al_car(Ty) =:= true))) of
-                    true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
-                    Args = al_cdr(Ty),
-                    N = xar_proper_list_len(Args),
-                    case (al_truthy(Isb_1) andalso (Hn =:= "vec")) of
-                        true -> case ((N =:= 1) orelse
-                            ((N =:= 2) andalso
-                                ((xar_vec_tail_len(Args) >= 0) orelse
-                                    al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
-                            true ->
-                                xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
-                            false -> nil
-                        end;
-                        false -> case (al_truthy(Isb_1) andalso (Hn =:= "map")) of
-                            true -> case (N =:= 2) of
+            false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, ModCtx)) of
+                true -> true;
+                false -> case is_atom(Ty) of
+                    true -> {values, Isb, Nm} = xar_strip_bang(string:lowercase(al_str(Ty))),
+                    case al_truthy(Isb) of
+                        true ->
+                            case xar_known_prim_type_p(Nm) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            xar_all_tparams_has_p(Nm, Stbl)
+                                    end
+                            end;
+                        false ->
+                            case xar_known_prim_type_p(Nm) of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case ((not (Tpset =:= nil orelse Tpset =:= [])) andalso maps:is_key(Nm, Tpset)) of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case xar_all_tparams_has_p(Nm, Stbl) of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    xar_has_zero_type_in_ctx_p(Nm, Stbl, ModCtx)
+                                            end
+                                    end
+                            end
+                    end;
+                    false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+                        al_truthy(xar_proper_list_p(Ty)) andalso
+                        is_atom(al_car(Ty)) andalso
+                        (not al_null(al_car(Ty))) andalso
+                        (not (al_car(Ty) =:= true))) of
+                        true -> {values, Isb_1, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
+                        Args = al_cdr(Ty),
+                        N = xar_proper_list_len(Args),
+                        case (al_truthy(Isb_1) andalso (Hn =:= "vec")) of
+                            true -> case ((N =:= 1) orelse
+                                ((N =:= 2) andalso
+                                    ((xar_vec_tail_len(Args) >= 0) orelse
+                                        al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
                                 true ->
-                                    xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                    xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                 false -> nil
                             end;
-                            false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
-                                true -> case (N =:= 1) of
+                            false -> case (al_truthy(Isb_1) andalso (Hn =:= "map")) of
+                                true -> case (N =:= 2) of
                                     true ->
-                                        case (xar_prim_vec_len(Args) >= 0) of
-                                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                            _ ->
-                                                xar_t12_len_var_p(al_car(Args), Stbl, Tpset)
-                                        end;
+                                        xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
                                     false -> nil
                                 end;
-                                false -> case al_truthy(Isb_1) of
-                                    true -> nil;
-                                    false -> case ((Hn =:= "vec") orelse (Hn =:= "pvec")) of
-                                        true -> case ((N =:= 1) orelse
-                                            ((N =:= 2) andalso
-                                                ((xar_vec_tail_len(Args) >= 0) orelse
-                                                    al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
-                                            true ->
-                                                xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
-                                            false -> nil
-                                        end;
-                                        false -> case ((Hn =:= "list") orelse (Hn =:= "?") orelse (Hn =:= "future")) of
-                                            true -> case (N =:= 1) of
+                                false -> case al_truthy(xar_prim_vec_head_p(Hn)) of
+                                    true -> case (N =:= 1) of
+                                        true ->
+                                            case (xar_prim_vec_len(Args) >= 0) of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    xar_t12_len_var_p(al_car(Args), Stbl, Tpset)
+                                            end;
+                                        false -> nil
+                                    end;
+                                    false -> case al_truthy(Isb_1) of
+                                        true -> nil;
+                                        false -> case ((Hn =:= "vec") orelse (Hn =:= "pvec")) of
+                                            true -> case ((N =:= 1) orelse
+                                                ((N =:= 2) andalso
+                                                    ((xar_vec_tail_len(Args) >= 0) orelse
+                                                        al_truthy(xar_t12_len_var_p(al_car(al_cdr(Args)), Stbl, Tpset))))) of
                                                 true ->
                                                     xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                                 false -> nil
                                             end;
-                                            false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
-                                                true -> case (N =:= 2) of
+                                            false -> case ((Hn =:= "list") orelse (Hn =:= "?") orelse (Hn =:= "future")) of
+                                                true -> case (N =:= 1) of
                                                     true ->
-                                                        xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                                        xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                                     false -> nil
                                                 end;
-                                                false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
-                                                    true -> xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
-                                                    false -> case (Hn =:= "struct") of
-                                                        true -> case (N =:= 1) of
-                                                            true ->
-                                                                xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
-                                                            false -> nil
-                                                        end;
-                                                        false -> case (Hn =:= "or") of
-                                                            true -> case (N >= 2) of
+                                                false -> case al_truthy(xar_str_eq2(Hn, "map", "pair")) of
+                                                    true -> case (N =:= 2) of
+                                                        true ->
+                                                            xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                                        false -> nil
+                                                    end;
+                                                    false -> case al_truthy(xar_str_eq2(Hn, "values", "tuple")) of
+                                                        true -> xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                                        false -> case (Hn =:= "struct") of
+                                                            true -> case (N =:= 1) of
                                                                 true ->
-                                                                    xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
+                                                                    xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                                                 false -> nil
                                                             end;
-                                                            false -> case (Hn =:= "pid") of
-                                                                true -> case (N =:= 1) of
+                                                            false -> case (Hn =:= "or") of
+                                                                true -> case (N >= 2) of
                                                                     true ->
-                                                                        xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
+                                                                        xar_is_type_expr_list_ctx_p(Args, Stbl, Tpset, ModCtx);
                                                                     false -> nil
                                                                 end;
-                                                                false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
-                                                                    true -> case ((N =:= 2) orelse
-                                                                        ((N =:= 3) andalso al_truthy(xar_eff_spec_valid_p(al_car(al_cdr(al_cdr(Args))))))) of
+                                                                false -> case (Hn =:= "pid") of
+                                                                    true -> case (N =:= 1) of
                                                                         true ->
-                                                                            case al_truthy(xar_proper_list_p(al_car(Args))) of
-                                                                                true ->
-                                                                                    case al_truthy(xar_is_type_expr_list_ctx_p(al_car(Args), Stbl, Tpset, ModCtx)) of
-                                                                                        true ->
-                                                                                            xar_is_type_expr_ctx_p(al_car(al_cdr(Args)), Stbl, Tpset, ModCtx);
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
+                                                                            xar_is_type_expr_ctx_p(al_car(Args), Stbl, Tpset, ModCtx);
                                                                         false -> nil
                                                                     end;
-                                                                    false -> Lowhd = string:lowercase(al_str(al_car(Ty))),
-                                                                    Tps = xar_resolve_type_tparams(Lowhd, Stbl, ModCtx),
-                                                                    Vargs = xar_strip_eff_type_args(Args, Lowhd, Stbl, ModCtx),
-                                                                    case (not (Tps =:= nil orelse Tps =:= [])) of
-                                                                        true ->
-                                                                            case (xar_proper_list_len(Vargs) =:= xar_proper_list_len(xar_value_tparams(Tps))) of
-                                                                                true ->
-                                                                                    xar_is_type_expr_list_ctx_p(Vargs, Stbl, Tpset, ModCtx);
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
+                                                                    false -> case al_truthy(xar_str_eq2(Hn, "fn", "function")) of
+                                                                        true -> case ((N =:= 2) orelse
+                                                                            ((N =:= 3) andalso al_truthy(xar_eff_spec_valid_p(al_car(al_cdr(al_cdr(Args))))))) of
+                                                                            true ->
+                                                                                case al_truthy(xar_proper_list_p(al_car(Args))) of
+                                                                                    true ->
+                                                                                        case al_truthy(xar_is_type_expr_list_ctx_p(al_car(Args), Stbl, Tpset, ModCtx)) of
+                                                                                            true ->
+                                                                                                xar_is_type_expr_ctx_p(al_car(al_cdr(Args)), Stbl, Tpset, ModCtx);
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                        false -> Lowhd = string:lowercase(al_str(al_car(Ty))),
+                                                                        Tps = xar_resolve_type_tparams(Lowhd, Stbl, ModCtx),
+                                                                        Vargs = xar_strip_eff_type_args(Args, Lowhd, Stbl, ModCtx),
+                                                                        case (not (Tps =:= nil orelse Tps =:= [])) of
+                                                                            true ->
+                                                                                case (xar_proper_list_len(Vargs) =:= xar_proper_list_len(xar_value_tparams(Tps))) of
+                                                                                    true ->
+                                                                                        xar_is_type_expr_list_ctx_p(Vargs, Stbl, Tpset, ModCtx);
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -1361,9 +1364,9 @@ xar_is_type_expr_ctx_p(Ty, Stbl, Tpset, ModCtx) ->
                                     end
                                 end
                             end
-                        end
-                    end;
-                    false -> nil
+                        end;
+                        false -> nil
+                    end
                 end
             end
         end
@@ -1981,19 +1984,25 @@ xar_render_type_application(Ty, Lang, Kw, Env, Stbl) ->
 %% Normalize Alien type syntax and select the shared target's atomic or applied type renderer.
 xar_render_type_in(Ty0, Lang, Kw, Env, Stbl) ->
     Ty = xar_canon_or_nil_ty(Ty0),
-    case al_truthy(xar_t12_sym_lit_p(Ty)) of
-        true -> xar_t12_sym_union_str([xar_t12_sym_lit_name(Ty)], Lang);
-        false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
-            true -> xar_t12_refine_decorate(
-                xar_render_type_in(xar_t12_refine_base(Ty), Lang, Kw, Env, Stbl),
-                xar_t12_refine_note(Ty),
-                Lang
-            );
-            false -> case is_atom(Ty) of
-                true -> xar_render_type_symbol(Ty, Lang, Kw, Env, Stbl);
-                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-                    true -> xar_render_type_application(Ty, Lang, Kw, Env, Stbl);
-                    false -> xar_render_type_in(any, Lang, Kw, Env, Stbl)
+    case al_truthy(xar_t15_record_p(Ty)) of
+        true -> xar_t15_render_record(Ty, Lang, Kw, Env, Stbl, nil);
+        false -> case al_truthy(xar_t15_projection_trait(Ty, Stbl)) of
+            true -> xar_t15_render_projection(Ty, Lang, Kw, Env, Stbl);
+            false -> case al_truthy(xar_t12_sym_lit_p(Ty)) of
+                true -> xar_t12_sym_union_str([xar_t12_sym_lit_name(Ty)], Lang);
+                false -> case al_truthy(xar_t12_refine_p(Ty, Stbl, xar_env_to_mod_ctx(Env))) of
+                    true -> xar_t12_refine_decorate(
+                        xar_render_type_in(xar_t12_refine_base(Ty), Lang, Kw, Env, Stbl),
+                        xar_t12_refine_note(Ty),
+                        Lang
+                    );
+                    false -> case is_atom(Ty) of
+                        true -> xar_render_type_symbol(Ty, Lang, Kw, Env, Stbl);
+                        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
+                            true -> xar_render_type_application(Ty, Lang, Kw, Env, Stbl);
+                            false -> xar_render_type_in(any, Lang, Kw, Env, Stbl)
+                        end
+                    end
                 end
             end
         end
@@ -3671,7 +3680,13 @@ xar_prescan_trait(F, Stbl, Cases, ModPfx) ->
         true -> S0;
         false -> al_put(S0, "__synth_defs", xar_rev_set_add(Syn, al_map_get_or(S0, "__synth_defs", #{})))
     end,
-    xar_prescan_trait_methods(Tkey, ModPfx, xar_trait_methods(F), S1, nil).
+    xar_prescan_trait_methods(
+        Tkey,
+        ModPfx,
+        xar_trait_methods(F),
+        xar_t15_register_projections(F, Tkey, S1),
+        nil
+    ).
 
 %% Add every string of a list to a set map, the shape `__synth_defs` keeps its names in.
 % local
@@ -4297,7 +4312,7 @@ xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, Mod
                                                         Nsp_1,
                                                         Npm_1,
                                                         Nio_1,
-                                                        Stbl,
+                                                        xar_t15_register_record_return(F, Rty, Stbl),
                                                         Cases,
                                                         ModCtx,
                                                         ModPfx

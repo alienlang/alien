@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -130,7 +154,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Builds a list of `n` `0` (`any`) gradual-type tags.
 func xaTypMkZeros(n any, acc any) any {
@@ -1157,6 +1181,10 @@ func xaTypEvalCall(hn0 any, args any, env any, kstk any, state any) any {
 			return xaTypEval(alHead(args), env, alCons([]any{6, nth(1, args)}, kstk), state)
 		} else if (alEqual(hn, "put") && alEqual(argc, 3)) {
 			return xaTypEval(alHead(args), env, alCons([]any{7, args, env}, kstk), state)
+		} else if (alTruthy(xaStrIn(hn, "get", "map-get")) &&
+			alEqual(argc, 2) &&
+			alTruthy(xaRecKwLitP(nth(1, args)))) {
+			return xaTypEval(alHead(args), env, alCons([]any{15, alStr(nth(1, nth(1, args)))}, kstk), state)
 		} else if (alEqual(hn, "int") && alEqual(argc, 1)) {
 			return xaTypEval(alHead(args), env, alCons([]any{8}, kstk), state)
 		} else if (alEqual(argc, 2) &&
@@ -1571,6 +1599,8 @@ func xaTypCont(val any, kstk any, state any) any {
 			}
 		} else if alEqual(kind, 14) {
 			return xaTypCont(xaTypAnnWiden(nth(1, fr), val), rem, state)
+		} else if alEqual(kind, 15) {
+			return xaTypCont(xaRecMonoGet(val, nth(1, fr)), rem, state)
 		} else {
 			return xaTypCont(0, rem, state)
 		}
@@ -2695,9 +2725,21 @@ func xaGtypNormBase(t0 any) any {
 			}
 		} else if alTruthy(xaTypIsTupP(t0)) {
 			return "vec"
+		} else if alTruthy(xaTypRecCodeP(t0)) {
+			return xaGtrecFromCode(t0)
 		} else if alTruthy(xaTypIsOptP(t0)) {
 			in := xaTypOptInner(t0)
-			return xaGtypMkOpt(func() any { if alEqual(in, 1) { return "i64" }; return in }())
+			return xaGtypMkOpt(
+				func() any {
+					if alEqual(in, 1) {
+						return "i64"
+					} else if alTruthy(xaTypRecCodeP(in)) {
+						return xaGtrecFromCode(in)
+					} else {
+						return in
+					}
+				}(),
+			)
 		} else {
 			return t0
 		}
@@ -3228,6 +3270,8 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 		} else {
 			return xaGtypRawCont(xaGtypMkVn(vk, xaVecnPackedElem(vk), vn), tmap, st0, kstk)
 		}
+	} else if alTruthy(xaRecTypeP(rawt)) {
+		return xaGtrecRawStart(rawt, tmap, st0, kstk)
 	} else if alTruthy(xaTypeIsUniqueP(rawt)) {
 		ubase := xaTypeUniqueBase(rawt)
 		if (pairp(rawt) && pairp(alTail(rawt))) {
@@ -3382,6 +3426,8 @@ func xaGtypRawCont(val any, tmap any, st0 any, kstk any) any {
 			}
 		} else if alEqual(kind, 10) {
 			return xaGtypRawCont(xaGtypMkVn(nth(1, fr), val, nth(2, fr)), tmap, st0, rem)
+		} else if alEqual(kind, 11) {
+			return xaGtrecRawCont(val, tmap, st0, fr, rem)
 		} else {
 			return xaGtypRawCont(xaGtypMkOpt(val), tmap, st0, rem)
 		}
@@ -3709,7 +3755,7 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 				} else if (!(lits == nil)) {
 					return xaGtypResolveCont([]any{nth(1, fr), nth(2, fr), rargs, lits}, subst, rem, n)
 				} else {
-					return xaGtypResolveCont([]any{nth(1, fr), nth(2, fr), rargs}, subst, rem, n)
+					return xaGtypResolveCont(xaGtrecResolvedFix([]any{nth(1, fr), nth(2, fr), rargs}), subst, rem, n)
 				}
 			} else {
 				return xaGtypResolveEv(
@@ -3842,6 +3888,8 @@ func xaGtypFmtEvalN(tp any, subst any, kstk any, n any) any {
 			return xaGtypFmtEvalN(alHead(ms), subst, alCons([]any{0, "or", "", alTail(ms)}, kstk), n1)
 		} else if (pairp(d) && alEqual(alHead(d), "?")) {
 			return xaGtypFmtEvalN(nth(1, d), subst, alCons([]any{5}, kstk), n1)
+		} else if alTruthy(xaGtrecTermP(d)) {
+			return xaGtypFmtContN(xaGtrecFmt(d, subst), subst, kstk, n1)
 		} else if (pairp(d) &&
 			alEqual(alHead(d), "g") &&
 			alEqual(nth(1, d), "vec") &&

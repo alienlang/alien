@@ -119,19 +119,53 @@ func alInt(x any) int64 {
 	switch v := x.(type) {
 	case int64:
 		return v
+	case int:
+		return int64(v)
 	case float64:
 		return int64(v)
+	case string:
+		var n int64
+		neg := false
+		i := 0
+		if i < len(v) && v[i] == '-' { neg = true; i++ }
+		for ; i < len(v) && v[i] >= '0' && v[i] <= '9'; i++ { n = n*10 + int64(v[i]-'0') }
+		if neg { return -n }
+		return n
 	default:
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -141,10 +175,15 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // Discovered pure test-assertion macros (via alien-fmt --discover-macros)
 // Invoke a compiled binary's `--call` entrypoint and assert exact trimmed stdout.
@@ -751,7 +790,7 @@ func xatCheckObjdumpGas(bin any, label any) any {
 	if alEqual(od, "") {
 		return xatSkip("objdump", alCat(label, " objdump -d"), bin)
 	} else {
-		ok, out, err := xatExecCheck([]any{od, "-d", bin}, "", alCat(label, " objdump -d"))
+		ok, out, _ := xatExecCheck([]any{od, "-d", bin}, "", alCat(label, " objdump -d"))
 		v := xatObjdumpVerdict(out, alCat(label, " -d"))
 		if (ok == nil) {
 			return out
@@ -784,7 +823,7 @@ func xatCheckObjdumpElfRun(od any, bin any, label any) any {
 	} else {
 		pFilesz := bytesU64At(raw, 96)
 		stopArg := alCat("--stop-address=", alStr(pFilesz))
-		ok, out, err := xatExecCheck(
+		ok, out, _ := xatExecCheck(
 	[]any{
 		od,
 		"-D",
@@ -815,7 +854,7 @@ func xatCheckObjdumpElfRun(od any, bin any, label any) any {
 // Invoke the native Alien compiler to compile a `.aln` source file into a standalone ELF64 binary.
 // !caps: !exec
 func xatCompileElf(comp any, entry any, srcPath any, outBin any, label any) any {
-	ok, out, err := xatExecCheck(
+	ok, out, _ := xatExecCheck(
 	[]any{comp, "--call", entry, "--aln-file-arg", srcPath, "--out-elf", outBin},
 	"",
 	label,
@@ -1041,7 +1080,7 @@ func xatDmCompileEx(dm any, comp any, lp any, bp any, o2 any) (any, any, any) {
 // Compile `lp` to ELF `bp` through the daemon when available (falling back to cold compile) and return `(values ok message)`.
 // !caps: (!fs !net !exec)
 func xatDmCompile(dm any, comp any, lp any, bp any, o2 any) (any, any) {
-	ok, msg, _h := xatDmCompileEx(dm, comp, lp, bp, o2)
+	ok, msg, _ := xatDmCompileEx(dm, comp, lp, bp, o2)
 	return ok, msg
 }
 
@@ -1059,7 +1098,7 @@ func xatDmCompileElf(dm any, comp any, lp any, bp any, o2 any, label any) any {
 // Assert that compiling `lp` fails with all expected error substrings, re-verifying against a cold compile if daemon error formatting stripped a prefix.
 // !caps: (!fs !net !exec)
 func xatDmExpectFailTokens(dm any, comp any, lp any, bp any, o2 any, toks any, label any) any {
-	ok, comb, _h := xatDmCompileEx(dm, comp, lp, bp, o2)
+	ok, comb, _ := xatDmCompileEx(dm, comp, lp, bp, o2)
 	if alTruthy(ok) {
 		return alCat(label, " expected non-zero rc, got 0 (out=", xatTrunc(comb, 180), ")")
 	} else {
@@ -1244,6 +1283,8 @@ func xatCompilerModules() any {
 		"xa_comp_traits",
 		"xa_comp_traits_mono",
 		"xa_comp_traits_prepass",
+		"xa_comp_traits_mp",
+		"xa_comp_traits_at",
 		"xa_comp_types",
 		"xa_comp_types_unify",
 		"xa_comp_types_join",
@@ -1260,6 +1301,8 @@ func xatCompilerModules() any {
 		"xa_comp_sym",
 		"xa_comp_vecn",
 		"xa_comp_refine",
+		"xa_comp_rec",
+		"xa_comp_rec_ty",
 		"xa_comp_mod",
 		"xa_comp_mod_xao",
 		"xa_comp_mod_iface",
@@ -2089,7 +2132,7 @@ func xatAddTraitMethodsLoop(sigs any, arities any, names any) (any, any) {
 			}
 		}()
 		if ((!(nm == nil)) && symbolp(nm) && (!(ps == nil))) {
-			ar, _var := xatParamsFixedArity(ps, 0)
+			ar, _ := xatParamsFixedArity(ps, 0)
 			return xatAddTraitMethodsLoop(alTail(sigs), alPut(arities, alStr(nm), ar), alCons(alStr(nm), names))
 		} else {
 			return xatAddTraitMethodsLoop(alTail(sigs), arities, names)
@@ -3376,7 +3419,7 @@ func xatFirstMissing(xs []string, ys map[string]bool) *string {
 	if (xs == nil) {
 		return nil
 	} else if (!(alHas(ys, alHead(xs)))) {
-		return alHead(xs)
+		return alSliceHeadOpt(xs)
 	} else {
 		return xatFirstMissing(alTail(xs), ys)
 	}
@@ -3458,14 +3501,14 @@ func xatMissingAny(xs any, names any) any {
 // Collect a selfcheck fixture's def names (arity table discarded) for namespace and duplicate-name audits.
 // local
 func xatScNames(forms any) any {
-	_ar, names := xatCollectAritiesLoop(forms, map[any]any{}, nil, map[any]any{})
+	_, names := xatCollectAritiesLoop(forms, map[any]any{}, nil, map[any]any{})
 	return names
 }
 
 // Statically audit a selfcheck fixture against its own arity table and return the issue list.
 // local
 func xatScAudit(forms any) any {
-	ar, _names := xatCollectAritiesLoop(forms, map[any]any{}, nil, map[any]any{})
+	ar, _ := xatCollectAritiesLoop(forms, map[any]any{}, nil, map[any]any{})
 	return xatStaticAudit(forms, ar)
 }
 
@@ -3522,7 +3565,7 @@ func xatPhase0Wave12Selfcheck() any {
 		nil,
 	)
 	toolScan := xatScanFileDefuns("(def (xa-coll a) ((x a)) -> a x)\n", "t.aln", map[any]any{})
-	okErr, _ar, okNames, okTnames := xatScPositive("positive", okSrc)
+	okErr, _, okNames, okTnames := xatScPositive("positive", okSrc)
 	okDup := xatFindDupNamesLoop(okNames, map[any]any{}, nil)
 	okTdup := xatFindDupNamesLoop(okTnames, map[any]any{}, nil)
 	if alTruthy(okErr) {

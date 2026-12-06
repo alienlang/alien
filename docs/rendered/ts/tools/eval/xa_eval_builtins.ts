@@ -2,6 +2,9 @@
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -509,7 +512,7 @@ function xaeHasNanP(v: unknown): boolean {
 export function xaeHostMapValsHaveNanP(m: ReadonlyMap<unknown, unknown>, ks: readonly unknown[]): boolean {
   if ((ks === null)) {
     return null;
-  } else if (al_truthy(xaeHasNanP(m.get(head(ks))))) {
+  } else if (al_truthy(xaeHasNanP((m.get(head(ks)) ?? null)))) {
     return true;
   } else {
     return xaeHostMapValsHaveNanP(m, tail(ks));
@@ -533,7 +536,7 @@ export function xaeHostMapGetEq(m: ReadonlyMap<unknown, unknown>, k: unknown, de
   } else if ((vecp(k) || pairp(k) || mapp(k))) {
     const found = xaeMapFindEqKey(m, k, mapKeys(m));
     if (al_truthy(found)) {
-      return m.get(tail(found));
+      return (m.get(tail(found)) ?? null);
     } else {
       return default_;
     }
@@ -696,7 +699,7 @@ export function xaeEqualMapEntries(ma: ReadonlyMap<unknown, unknown>, mb: Readon
     if ((hit === null)) {
       return [null, okSelf, okCnt];
     } else {
-      const [r, ok2, cnt2] = xaeEqualLoop([cons(nd, cons(ma.get(k), head(hit)))], okSelf, okCnt, true, plain);
+      const [r, ok2, cnt2] = xaeEqualLoop([cons(nd, cons((ma.get(k) ?? null), head(hit)))], okSelf, okCnt, true, plain);
       if ((r === null)) {
         return [null, ok2, cnt2];
       } else if (al_eq(r, true)) {
@@ -1509,7 +1512,7 @@ export function xaeUnwrapRawMap(m: ReadonlyMap<unknown, unknown>, ks: readonly u
   } else {
     const k = head(ks);
     const [uk, m1] = xaeUnwrapRawGo(k, memo);
-    const [uv, m2] = xaeUnwrapRawGo(m.get(k), m1);
+    const [uv, m2] = xaeUnwrapRawGo((m.get(k) ?? null), m1);
     return xaeUnwrapRawMap(m, tail(ks), mapPut(acc, uk, uv), m2);
   }
 }
@@ -2216,7 +2219,7 @@ export function xaeModFilterExpTypes(ks: unknown, typmap: unknown, expset: unkno
   } else {
     const k = head(ks);
     if (expset.has(k)) {
-      return xaeModFilterExpTypes(tail(ks), typmap, expset, mapPut(acc, k, typmap.get(k)));
+      return xaeModFilterExpTypes(tail(ks), typmap, expset, mapPut(acc, k, (typmap.get(k) ?? null)));
     } else {
       return xaeModFilterExpTypes(tail(ks), typmap, expset, acc);
     }
@@ -2289,7 +2292,7 @@ export function xaeModPutImpTypes(ks: unknown, exptyps: unknown, hasonly: unknow
     if ((al_truthy(hasonly) && (!onlyset.has(k)))) {
       return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, acc);
     } else {
-      return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, mapPut(acc, k, exptyps.get(k)));
+      return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, mapPut(acc, k, (exptyps.get(k) ?? null)));
     }
   }
 }
@@ -2305,7 +2308,7 @@ export function xaeModScanImpTypes(impform: unknown, modExptyps: unknown, fieldT
       const hasas = al_at(opts, 0n);
       const hasonly = al_at(opts, 1n);
       const onlyset = al_at(opts, 2n);
-      const exptyps = modExptyps.get(tname);
+      const exptyps = (modExptyps.get(tname) ?? null);
       if (al_truthy(hasas)) {
         return fieldTypes;
       } else {
@@ -2389,7 +2392,7 @@ export function xaeModScanBody(fieldTypes: unknown, modExptyps: unknown, body: u
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if (al_equal(hn, "trait")) {
-        return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, xaeModAddTraitDefs(cons(xaeModTraitDeclName(f, mname), xaeModTraitMethodNames(tail(tail(f)), mname, null)), defmap), typmap, adtset);
+        return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, xaeModAddTraitDefs(cons(xaeModTraitDeclName(f, mname), xaeModTraitMethodNames(tail(tail(f)), mname, null)), defmap), xaeT15ModAddTraitAssocs(f, typmap), adtset);
       } else if (al_equal(hn, "impl")) {
         return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, defmap, typmap, adtset);
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
@@ -2425,7 +2428,7 @@ export function xaeModScanBody(fieldTypes: unknown, modExptyps: unknown, body: u
           );
           const d0 = mapPut(mapPut(defmap, tname, true), (tname + "-p"), true);
           const res = xaeModAddDataVars(tname, tail(tail(f)), d0, adtset);
-          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, head(res), mapPut(typmap, tname, ntparams), tail(res));
+          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, res[0], mapPut(typmap, tname, ntparams), res[1]);
         }
       } else {
         return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, defmap, typmap, adtset);
@@ -2507,7 +2510,7 @@ export function xaeModAddTraitExports(exps: XaeStrList, tmap: unknown, acc: XaeS
     return reverse(acc);
   } else {
     const e = head(exps);
-    const ms = tmap.get(e);
+    const ms = (tmap.get(e) ?? null);
     return xaeModAddTraitExports(tail(exps), tmap, ((ms === null) ? cons(e, acc) : xaeRevOnto(reverse(ms), cons(e, acc))));
   }
 }
@@ -2632,7 +2635,7 @@ export function xaeModCollectLoop(outerTypes: unknown, modExptyps: unknown, form
               : true
           );
           const res = xaeModAddDataVars(tname, tail(tail(f)), topdefs, topadt);
-          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, head(res), mapPut(toptypes, tname, ntparams), tail(res));
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, res[0], mapPut(toptypes, tname, ntparams), res[1]);
         }
       } else {
         return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, topdefs, toptypes, topadt);
@@ -2705,7 +2708,7 @@ export function xaeModBindUnqualKeys(keys: XaeStrList, tname: string, curmod: un
     if (((!(curmod === null)) && localdefs.has(k))) {
       return xaeRaise(("Module error: ambiguous import of " + k + " conflicts with local definition in " + curmod));
     } else {
-      const prev = unqual.get(k);
+      const prev = (unqual.get(k) ?? null);
       const nq = (tname + "/" + k);
       if (((curmod === null) && localdefs.has(k))) {
         if (macset.has(k)) {
@@ -2736,7 +2739,7 @@ export function xaeModProcessImport(impform: unknown, curmod: unknown, localdefs
     } else if (((!(curmod === null)) && al_equal(tname, curmod))) {
       return xaeRaise(("Module error: module cannot import itself: " + curmod));
     } else {
-      const mrec = modmap.get(tname);
+      const mrec = (modmap.get(tname) ?? null);
       if ((mrec === null)) {
         return xaeRaise(("Module error: unknown module " + tname));
       } else {
@@ -2748,7 +2751,7 @@ export function xaeModProcessImport(impform: unknown, curmod: unknown, localdefs
         const allowed = (al_truthy(hasonly) ? onlyset : expmap);
         const qallowed = ((alias === null) ? expmap : allowed);
         const apfx = ((alias === null) ? tname : alias);
-        const aprev = aliases.get(apfx);
+        const aprev = (aliases.get(apfx) ?? null);
         if (((!(aprev === null)) && (!(al_equal(al_at(aprev, 0n), tname))))) {
           return xaeRaise(("Module error: duplicate import alias " + apfx));
         } else {
@@ -2767,7 +2770,7 @@ export function xaeModProcessImport(impform: unknown, curmod: unknown, localdefs
 
 /** Checks whether a symbol is both exported and declared as a struct/data type by a given module. */
 export function xaeModIsExportedTypeP(tmod: string, nm: string, modmap: ReadonlyMap<string, readonly unknown[]>): boolean {
-  const mrec = modmap.get(tmod);
+  const mrec = (modmap.get(tmod) ?? null);
   if ((mrec === null)) {
     return null;
   } else {
@@ -2780,18 +2783,21 @@ export function xaeModIsAdtCtorP(nm: unknown, unqual: unknown, env: unknown): un
   const curmod = al_at(env, 0n);
   const adtset = al_at(env, 3n);
   const modmap = al_at(env, 6n);
-  if (((!(curmod === null)) && al_eq(adtset.get(nm), sym("nullary")))) {
+  if (((!(curmod === null)) && al_eq((adtset.get(nm) ?? null), sym("nullary")))) {
     return true;
   } else {
-    const uhit = unqual.get(nm);
+    const uhit = (unqual.get(nm) ?? null);
     if ((uhit === null)) {
       return null;
     } else {
-      const mrec = modmap.get(head(uhit));
+      const mrec = (modmap.get(head(uhit)) ?? null);
       if ((mrec === null)) {
         return null;
       } else {
-        return (al_bool((al_at(mrec, 0n)).has(nm)) && al_eq((al_at(mrec, 3n)).get(nm), sym("nullary")));
+        return (
+          al_bool((al_at(mrec, 0n)).has(nm)) &&
+          al_eq(((al_at(mrec, 3n)).get(nm) ?? null), sym("nullary"))
+        );
       }
     }
   }
@@ -2819,9 +2825,9 @@ export function xaeModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
         if (((al_len(pfx) === 0n) || (al_len(mem) === 0n))) {
           return xaeRaise(("Module error: invalid qualified symbol " + nm));
         } else {
-          const ahit = aliases.get(pfx);
+          const ahit = (aliases.get(pfx) ?? null);
           if ((ahit === null)) {
-            const mrec = modmap.get(pfx);
+            const mrec = (modmap.get(pfx) ?? null);
             if ((mrec === null)) {
               return xaeRaise(("Module error: undefined alias " + pfx + " in " + nm));
             } else if ((!(al_at(mrec, 0n)).has(mem))) {
@@ -2844,7 +2850,7 @@ export function xaeModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
         if (((!(curmod === null)) && typmap.has(nm))) {
           return stringToSymbol((curmod + "/" + nm));
         } else {
-          const uhit = unqual.get(nm);
+          const uhit = (unqual.get(nm) ?? null);
           if (((!(uhit === null)) && al_truthy(xaeModIsExportedTypeP(head(uhit), nm, modmap)))) {
             return stringToSymbol(tail(uhit));
           } else {
@@ -2854,7 +2860,7 @@ export function xaeModRwSym(s: unknown, lex: unknown, istype: unknown, env: unkn
       } else if (((!(curmod === null)) && defmap.has(nm))) {
         return stringToSymbol((curmod + "/" + nm));
       } else {
-        const uhit = unqual.get(nm);
+        const uhit = (unqual.get(nm) ?? null);
         if ((!(uhit === null))) {
           return stringToSymbol(tail(uhit));
         } else {
@@ -2904,6 +2910,8 @@ export function xaeModRwType(texpr: unknown, tpset: unknown, env: unknown): unkn
     }
   } else if (al_truthy(xaeT12QuoteTypeP(texpr))) {
     return texpr;
+  } else if (al_truthy(xaeT15RecordFormP(texpr))) {
+    return xaeT15ModRwRecord(texpr, tpset, env);
   } else if ((al_truthy(xaeT12RefineShapeP(texpr)) &&
     al_truthy(xaeT12ModRefineBaseP(head(texpr), tpset, env)))) {
     return cons(xaeModRwType(head(texpr), tpset, env), tail(texpr));

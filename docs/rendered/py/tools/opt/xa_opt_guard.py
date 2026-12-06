@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 42 fns, 0 structs | 9 effectful]
+# [Alien pure view (python) | 40 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -53,6 +53,7 @@ def xao_print_help():
     print("  --iters <N>                     Max e-graph saturation iterations (default: 4)")
     print("  --node-cap <N>                  Max e-nodes per expression (default: 250)")
     print("  --stats                         Print OPT stats line")
+    print("  --equiv-orig                    Output will be checked by alien-verify --equiv-orig: defer laws it does not model (literal map get)")
     print("  --list-builtin-laws             List built-in rewrite law names (one per line)")
     print("  --list-builtin-law-definitions  List exact built-in law definitions")
     print("  --self-test                     Run built-in verification & parity test suite")
@@ -143,6 +144,8 @@ def xao_parse_args_loop(args: XaoStrList, opts: XaoOptsMap) -> tuple[bool, Any]:
             return xao_take_uint(a, rest, opts, "node-cap")
         elif al_equal(a, "--stats"):
             return xao_parse_args_loop(rest, map_put(opts, "stats", True))
+        elif al_equal(a, "--equiv-orig"):
+            return xao_parse_args_loop(rest, map_put(opts, "equiv-orig", True))
         elif al_equal(a, "--list-builtin-laws"):
             return xao_parse_args_loop(rest, map_put(opts, "list-builtin-laws", True))
         elif al_equal(a, "--list-builtin-law-definitions"):
@@ -404,56 +407,18 @@ def xao_opt_module_form_p(f) -> bool:
         )
     )
 
-# Wave-T9C trait declaration shape `(trait (TraitName tyvar) member-spec ...)`: recognized only so the form is kept
-# verbatim and its method names shadow same-named builtins; anything else is an ordinary opaque top-level form.
+# Trait declaration shape `(trait (TraitName tyvar ...) member-spec ...)` (Wave-T9C, and the Wave-T15 N-ary and
+# associated-type forms): recognized only so the form is kept verbatim and its method names shadow same-named
+# builtins. Any other `trait` form makes the guarded entry keep the whole program verbatim.
 def xao_opt_trait_form_p(f) -> bool:
-    return (
-        (
-            (
-                (
-                    (
-                        xao_trait_name_p(head(tail(head(tail(f)))))
-                        if al_truthy(xao_trait_name_p(head(head(tail(f)))))
-                        else None
-                    )
-                    if al_truthy(xao_list_len_eq(head(tail(f)), 2))
-                    else None
-                )
-                if (xao_proper_list_len(f) >= 2)
-                else None
-            )
-            if al_eq(head(f), sym("trait"))
-            else None
-        )
-        if pairp(f)
-        else None
-    )
+    return xao_t15_trait_form_p(f)
 
-# Wave-T9C impl shape `(impl (TraitName Type) def ...)` the optimizer recurses into (shared by the optimizer,
-# defun counting, the protect pass and the restore pass); the implemented type may be any type name, builtins
-# included, or a container application such as `(list i64)`, which Wave-T11 alien-verify also accepts.
+# Concrete impl shape `(impl (TraitName T1 ... Tn) member ...)` the optimizer recurses into (shared by the optimizer,
+# defun counting, the protect pass and the restore pass); each implemented type may be any type name, builtins
+# included, or a container application such as `(list i64)`. The Wave-T15 shared rule keeps it apart from the
+# parameterized shape.
 def xao_opt_impl_form_p(f) -> bool:
-    return (
-        (
-            (
-                (
-                    (
-                        xao_impl_type_expr_ok_p(head(tail(head(tail(f)))))
-                        if al_truthy(xao_trait_name_p(head(head(tail(f)))))
-                        else None
-                    )
-                    if al_truthy(xao_list_len_eq(head(tail(f)), 2))
-                    else None
-                )
-                if (xao_proper_list_len(f) >= 2)
-                else None
-            )
-            if al_eq(head(f), sym("impl"))
-            else None
-        )
-        if pairp(f)
-        else None
-    )
+    return xao_t15_cimpl_form_p(f)
 
 # Recognize an implemented type in an impl header: a plain type name or a container application such as
 # `(list i64)` or `(pair a b)`, never an empty or non-symbol-headed form.
@@ -471,63 +436,11 @@ def xao_impl_type_expr_ok_p(ty) -> bool:
         )
     )
 
-# Validate a Traits v2 parameterized impl constraint list: a non-empty proper list of `(tyvar Trait ...)` binders
-# with distinct tyvars, exactly the binder shape a constrained generic header accepts.
-# local
-def xao_param_impl_constraints_loop(cs, seen: XaoStrSet, n: int) -> bool:
-    if (cs is None):
-        return al_bool((n > 0))
-    elif (not pairp(cs)):
-        return None
-    elif (not al_truthy(xao_fn_hdr_constraint_p(head(cs)))):
-        return None
-    else:
-        low = string_downcase(str(head(head(cs))))
-        if (low in seen):
-            return None
-        else:
-            return xao_param_impl_constraints_loop(tail(cs), map_put(seen, low, True), al_wrap((n + 1)))
-
-# Validate a parameterized impl head `(TraitName TypeExpr)`, where the implemented type may be a plain name or a
-# type application such as `(list a)` or `(pair a b)`.
-# local
-def xao_param_impl_head_ok_p(h) -> bool:
-    return (
-        (
-            (xao_impl_type_expr_ok_p(head(tail(h))) if al_truthy(xao_trait_name_p(head(h))) else None)
-            if al_truthy(xao_list_len_eq(h, 2))
-            else None
-        )
-        if pairp(h)
-        else None
-    )
-
-# Traits v2 parameterized impl shape `(impl ((a Trait ...) ...) (TraitName TypeExpr) def ...)`: the constraint list
-# binds tyvars with trait bounds before the applied head type. Recognized so its members optimize like a plain
-# impl's while the constraint list and head type are reprinted verbatim; never overlaps the plain impl shape, whose
-# header is always a 2-element `(Trait Type)` list.
+# Parameterized impl shape `(impl (a (b Trait ...) ...) (TraitName P1 ... Pn) member ...)`: the variable list (bare
+# or trait-bounded) precedes the applied head. Recognized so its members optimize like a plain impl's while the
+# variable list and head are reprinted verbatim; the Wave-T15 shared rule keeps it apart from the concrete shape.
 def xao_opt_param_impl_form_p(f) -> bool:
-    return (
-        (
-            (
-                (
-                    (
-                        xao_param_impl_head_ok_p(nth(2, f))
-                        if al_truthy(xao_param_impl_constraints_loop(head(tail(f)), {}, 0))
-                        else None
-                    )
-                    if (not al_truthy(xao_opt_impl_form_p(f)))
-                    else None
-                )
-                if (xao_proper_list_len(f) >= 3)
-                else None
-            )
-            if al_eq(head(f), sym("impl"))
-            else None
-        )
-        if pairp(f)
-        else None
-    )
+    return xao_t15_pimpl_form_p(f)
 
 # Member forms of a recognized impl block: a parameterized impl carries its constraint list and applied head type
 # before the members, a plain Wave-T9C impl only its `(Trait Type)` header.
@@ -727,7 +640,7 @@ def xao_mg_scan_toplevel(forms: list[Any], strict: bool, m: XaoSymSet) -> tuple[
             al_eq(head(f), sym("impl")) and
             (not (head(f) in m)) and
             al_truthy(xao_proper_list_p(f))):
-            r = xao_mg_scan_toplevel(xao_impl_member_forms(f), strict, m)
+            r = xao_mg_scan_toplevel(xao_t15_drop_assoc_bindings(xao_impl_member_forms(f)), strict, m)
             return xao_mg_scan_toplevel(tail(forms), head(r), tail(r))
         elif (symbolp(head(f)) and al_truthy(xao_mg_decl_head_p(head(f))) and (not (head(f) in m))):
             return xao_mg_scan_toplevel(tail(forms), (

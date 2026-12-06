@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -746,13 +748,13 @@ pub fn xar_cpp_fn_name_for(raw: Val, _curmod: Val, kw: Val) -> Val {
 
 /// Resolve a type or ADT variant name to its C++20 PascalCase identifier, qualifying cross-namespace inline modules with `::`.
 pub fn xar_cpp_lookup_pascal(raw: Val, env: Val, stbl: Val, kw: Val) -> Val {
-    let cm = xar_env_curmod(env);
+    let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
     let (tmod, mem) = xar_resolve_mod_sym(raw, true, env, stbl);
     if (!tmod.is_none()) {
         let qlow = concat(tmod, "/", string_downcase(mem));
         let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
         let mbase = xar_cpp_fix_head((if hit.is_none() { xar_pascal_loop(mem, 0, mem.len(), true, None) } else { hit }), kw);
-        if ((!cm.is_none()) && (cm == tmod)) {
+        if ((cm == tmod) && (!al_truthy(&(stbl.get("__cpp_erasure"))))) {
             mbase
         } else {
             concat(xar_cpp_fmt_mod_path(tmod, kw), "::", mbase)
@@ -930,9 +932,80 @@ pub fn xar_cpp_disambig_tparams(tps: Val, kw: Val, env: Val, stbl: Val, extra_na
     }
 }
 
+/// Resolve explicitly qualified projection owners through module import aliases.
+// local
+fn xar_cpp_projection_owner(ty: Val, env: Val, stbl: Val) -> Val {
+    if (al_truthy(&(stbl)) && pairp(ty) && symbolp(head(ty))) {
+        let raw = string_downcase(head(ty).to_string());
+        let home = xar_key_mod(raw);
+        if al_truthy(&(home)) {
+            let aliases = (if al_truthy(&(env)) { xar_env_aliases(env) } else { None });
+            stbl.get(concat("__t15_assoc_", (if al_truthy(&(aliases)) { al_map_get_or(aliases, home, home) } else { home }), "/", xar_key_base(raw)))
+        } else {
+            xar_t15_projection_trait(ty, stbl)
+        }
+    } else {
+        None
+    }
+}
+
+/// Spell a projection as a member of its owning trait specialization.
+// local
+fn xar_cpp_render_projection(ty: Val, owner: Val, kw: Val, env: Val, stbl: Val, tpset: Val) -> String {
+    let tname = xar_cpp_trait_name_in(owner.to_string(), env, stbl, kw);
+    let aname = xar_cpp_pascal_ident(xar_key_base(head(ty).to_string()), kw);
+    let targs = xar_strip_blk_cmts_list(xar_cpp_render_type_list(tail(ty), kw, env, stbl, tpset, None), None);
+    concat("typename ", tname, "<", string_join(targs, ", "), ">::", aname)
+}
+
+/// Compare specialization arguments after resolving source aliases in the impl's scope.
+pub fn xar_cpp_erased_t15_impl_key(rec: Val, owner: String, st: Val) -> String {
+    let f = xar_impl_rec_form(rec);
+    let kw = xar_cpp_kw_map();
+    let env = xar_impl_rec_env(rec, vec![HashMap::new(), HashMap::new(), kw]);
+    let inner = map_put(map_put(map_put(st, "scope", al_or(xar_impl_rec_mod(rec), || "")), "imports", xar_env_to_mod_ctx(env)), "match-impl", true);
+    let stbl = map_put(map_put(st.get("renderer-stbl"), "__cpp_erasure", true), "__t11_int_name", "int64_t");
+    let vars = xar_t15_binding_set(xar_impl_cons(f));
+    let types = xar_map_list(
+        xar_t15_impl_types(f),
+        (|ty| {
+            xar_t15_resolve_type(ty, inner, 0)
+        })
+    );
+    concat(owner, "/", string_join(
+        xar_strip_blk_cmts_list(xar_cpp_render_type_list(types, kw, env, stbl, vars, None), None),
+        ","
+    ))
+}
+
+/// Compare unjoined constructor names to distinguish a label clash from shared generic heads.
+// local
+fn xar_cpp_t15_label_heads(types: Val) -> Val {
+    xar_map_list(
+        types,
+        (|ty| {
+            string_downcase((if pairp(ty) { head(ty) } else { ty }).to_string())
+        })
+    )
+}
+
+/// Reject different impl labels that collapse to the same shared witness name.
+pub fn xar_cpp_check_t15_labels(f: Val, owner: String, st: Val, seen: Val) -> Val {
+    let types = xar_t15_impl_types(f);
+    let key = concat("witness/", owner, "/", xar_t15_witness_raw(owner, types));
+    let old = seen.get(key);
+    if (al_truthy(&(old)) &&
+        (!(xar_cpp_t15_label_heads(types) == xar_cpp_t15_label_heads(xar_t15_impl_types(old))))) {
+        xar_t15_erasure_error(f, old, owner, st)
+    } else {
+        map_put(seen, key, f)
+    }
+}
+
 /// Translate an Alien gradual type into idiomatic C++20 type syntax (`int64_t`, `double`, `std::vector`, `std::optional`, `AlBox`, etc.).
 pub fn xar_cpp_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val) -> Val {
     let ty = xar_canon_or_nil_ty(ty0);
+    let owner = xar_cpp_projection_owner(ty, env, stbl);
     let eff_tp = xar_eff_tpset(tpset, stbl);
     let box_set = (if stbl.is_none() { None } else { stbl.get("__cpp_box_types") });
     if al_truthy(&(xar_t12_sym_lit_p(ty))) {
@@ -943,6 +1016,10 @@ pub fn xar_cpp_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val
             xar_t12_refine_note(ty),
             "cpp"
         )
+    } else if al_truthy(&(xar_t15_record_p(ty))) {
+        xar_t15_render_record(ty, "cpp", kw, env, stbl, eff_tp)
+    } else if al_truthy(&(owner)) {
+        xar_cpp_render_projection(ty, owner, kw, env, stbl, eff_tp)
     } else if symbolp(ty) {
         let (isb, nm) = xar_strip_bang(string_downcase(ty.to_string()));
         let raw_sym = if al_truthy(&(isb)) {
@@ -1503,39 +1580,43 @@ pub fn xar_cpp_impl_protos(ds: Val, env: Val, stbl: Val, acc: XarStrlist) -> Str
 /// Render a Wave-T9C trait as a C++20 concept conjoined with its `:super` concepts: the impls provide
 /// plain overloads, so the concept states exactly the call expressions a conforming type must support.
 pub fn xar_cpp_render_trait_env(f: Val, env: Val, stbl: Val) -> Val {
-    let (traw, tyvar) = xar_trait_hdr(f);
-    let kw = xar_env_kw(env);
-    let cm = xar_env_curmod(env);
-    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
-    let cname = xar_cpp_trait_name_in(traw, env, stbl, kw);
-    let tvlow = (if (tyvar == "") { "a" } else { tyvar });
-    let tv = xar_pascal_ident(tvlow, kw);
-    let tpset = map_put(HashMap::new(), tvlow, tv);
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
-    let ms = xar_trait_methods(f);
-    let protos = xar_cpp_trait_impl_protos(xar_trait_impl_recs(tkey, stbl), tkey, cm, env, stbl, None);
-    let ps = xar_cpp_concept_params(ms, env, stbl_tp, kw, tpset, HashMap::new(), None);
-    let reqs = xar_cpp_concept_reqs(ms, tkey, env, stbl_tp, kw, tpset, None);
-    let sups = xar_map_list(
-        xar_trait_super_raws(f),
-        (|r| {
-            concat(xar_cpp_trait_name_in(r, env, stbl, kw), "<", tv, ">")
+    if al_truthy(&(xar_t15_trait_p(f))) {
+        xar_t15_cpp_render_trait(f, env, stbl)
+    } else {
+        let (traw, tyvar) = xar_trait_hdr(f);
+        let kw = xar_env_kw(env);
+        let cm = xar_env_curmod(env);
+        let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+        let cname = xar_cpp_trait_name_in(traw, env, stbl, kw);
+        let tvlow = (if (tyvar == "") { "a" } else { tyvar });
+        let tv = xar_pascal_ident(tvlow, kw);
+        let tpset = map_put(HashMap::new(), tvlow, tv);
+        let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+        let ms = xar_trait_methods(f);
+        let protos = xar_cpp_trait_impl_protos(xar_trait_impl_recs(tkey, stbl), tkey, cm, env, stbl, None);
+        let ps = xar_cpp_concept_params(ms, env, stbl_tp, kw, tpset, HashMap::new(), None);
+        let reqs = xar_cpp_concept_reqs(ms, tkey, env, stbl_tp, kw, tpset, None);
+        let sups = xar_map_list(
+            xar_trait_super_raws(f),
+            (|r| {
+                concat(xar_cpp_trait_name_in(r, env, stbl, kw), "<", tv, ">")
+            })
+        );
+        let sup_pfx = if sups.is_none() {
+            ""
+        } else {
+            concat(string_join(sups, " && "), (if (reqs.len() == 0) { "" } else { " && " }))
+        };
+        concat((if (protos.len() == 0) { "" } else { concat(protos, "\n") }), "// ", xar_cpp_sanitize_comment(xar_trait_note(cname), None), "\n", if sups.is_none() {
+            ""
+        } else {
+            concat("// Supertraits: every ", cname, " type also satisfies ", string_join(sups, ", "), ".\n")
+        }, "template <typename ", tv, ">\n", (if ((reqs.len() == 0) && sups.is_none()) { concat("concept ", cname, " = true;\n\n") } else { (if (reqs.len() == 0) { concat("concept ", cname, " = ", sup_pfx, ";\n\n") } else { concat("concept ", cname, " = ", sup_pfx, "requires", (if (ps.len() == 0) { "" } else { concat("(", ps, ")") }), " {\n", reqs, "};\n\n") }) }), if xar_trait_defaults(f).is_none() {
+            ""
+        } else {
+            concat("// Default methods ", string_join(xar_trait_default_lows(f), ", "), ": an impl omitting one forwards to its shared constrained template.\n\n")
         })
-    );
-    let sup_pfx = if sups.is_none() {
-        ""
-    } else {
-        concat(string_join(sups, " && "), (if (reqs.len() == 0) { "" } else { " && " }))
-    };
-    concat((if (protos.len() == 0) { "" } else { concat(protos, "\n") }), "// ", xar_cpp_sanitize_comment(xar_trait_note(cname), None), "\n", if sups.is_none() {
-        ""
-    } else {
-        concat("// Supertraits: every ", cname, " type also satisfies ", string_join(sups, ", "), ".\n")
-    }, "template <typename ", tv, ">\n", (if ((reqs.len() == 0) && sups.is_none()) { concat("concept ", cname, " = true;\n\n") } else { (if (reqs.len() == 0) { concat("concept ", cname, " = ", sup_pfx, ";\n\n") } else { concat("concept ", cname, " = ", sup_pfx, "requires", (if (ps.len() == 0) { "" } else { concat("(", ps, ")") }), " {\n", reqs, "};\n\n") }) }), if xar_trait_defaults(f).is_none() {
-        ""
-    } else {
-        concat("// Default methods ", string_join(xar_trait_default_lows(f), ", "), ": an impl omitting one forwards to its shared constrained template.\n\n")
-    })
+    }
 }
 
 /// Spell a parameterized impl's constraints as `Eq<A> && Show<B>` for its requires note.
@@ -1568,28 +1649,32 @@ pub fn xar_cpp_cons_note(cs: Val, stbl: Val, kw: Val) -> String {
 /// Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 /// top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
 pub fn xar_cpp_render_impl_env(f: Val, env: Val, stbl: Val) -> Val {
-    let (traw, ty) = xar_impl_hdr(f);
-    let kw = xar_env_kw(env);
-    let cm = xar_env_curmod(env);
-    let tkey = xar_resolve_trait_key_env(traw, env, stbl);
-    let tmod = xar_key_mod(tkey);
-    let cname = xar_cpp_trait_name_in(traw, env, stbl, kw);
-    let wraps = if (xar_trait_form_of(tkey, stbl)).is_none() {
-        xar_cpp_impl_bool_wraps(f, xar_impl_members(f), tkey, env, stbl, None)
+    if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
+        xar_t15_cpp_render_impl(f, env, stbl)
     } else {
-        ""
-    };
-    let defs = xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tkey, env, stbl), env, stbl, None);
-    let body = concat("// ", xar_cpp_sanitize_comment(concat("Alien impl (", cname, " ", xar_ty_expr_label(ty), ")"), None), "\n", if al_truthy(&(xar_impl_param_p(f))) {
-        concat("// requires: ", xar_cpp_sanitize_comment(xar_cpp_cons_note(xar_impl_cons(f), stbl, kw), None), " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
-    } else {
-        ""
-    }, defs, wraps);
-    if (cm.is_none() && (!tmod.is_none())) {
-        let ns = xar_cpp_fmt_mod_path(tmod, kw);
-        concat("namespace ", ns, " {\n\n", body, "}  // namespace ", ns, "\n\n")
-    } else {
-        body
+        let (traw, ty) = xar_impl_hdr(f);
+        let kw = xar_env_kw(env);
+        let cm = xar_env_curmod(env);
+        let tkey = xar_resolve_trait_key_env(traw, env, stbl);
+        let tmod = xar_key_mod(tkey);
+        let cname = xar_cpp_trait_name_in(traw, env, stbl, kw);
+        let wraps = if (xar_trait_form_of(tkey, stbl)).is_none() {
+            xar_cpp_impl_bool_wraps(f, xar_impl_members(f), tkey, env, stbl, None)
+        } else {
+            ""
+        };
+        let defs = xar_cpp_render_impl_defs(xar_cpp_impl_members_named(f, tkey, env, stbl), env, stbl, None);
+        let body = concat("// ", xar_cpp_sanitize_comment(concat("Alien impl (", cname, " ", xar_ty_expr_label(ty), ")"), None), "\n", if al_truthy(&(xar_impl_param_p(f))) {
+            concat("// requires: ", xar_cpp_sanitize_comment(xar_cpp_cons_note(xar_impl_cons(f), stbl, kw), None), " (checked by Alien; these overloads are declared unconstrained above the concept so it can see them)\n")
+        } else {
+            ""
+        }, defs, wraps);
+        if (cm.is_none() && (!tmod.is_none())) {
+            let ns = xar_cpp_fmt_mod_path(tmod, kw);
+            concat("namespace ", ns, " {\n\n", body, "}  // namespace ", ns, "\n\n")
+        } else {
+            body
+        }
     }
 }
 
@@ -2488,6 +2573,11 @@ pub fn xar_cpp_render_call_args(xs: Val, ptys: Val, callee_tpset: Val, env: Val,
         } else {
             None
         };
+        let str_to_tparam = if stringp(a) {
+            (if (!et0.is_none()) { xar_cpp_ty_mentions_tpset_p(et0, callee_tpset) } else { None })
+        } else {
+            None
+        };
         let et = if ((!et0.is_none()) &&
                 (!al_truthy(&(et_is_tup))) &&
                 al_truthy(&(xar_cpp_ty_mentions_tpset_p(et0, callee_tpset)))) {
@@ -2496,7 +2586,7 @@ pub fn xar_cpp_render_call_args(xs: Val, ptys: Val, callee_tpset: Val, env: Val,
             et0
         };
         let et_str = (if et.is_none() { None } else { xar_cpp_render_type(et, xar_env_kw(env), ty_env, stbl) });
-        let s = (if stringp(nil_generic) { nil_generic } else { (if (stringp(et_str) && (et_str.len() > 0)) { xar_cpp_render_typed_expr(a, et_str, env, stbl) } else { xar_cpp_render_expr(a, env, stbl) }) });
+        let s = (if stringp(nil_generic) { nil_generic } else { (if al_truthy(&(str_to_tparam)) { concat("std::string(", xar_cpp_escape_str(a), ")") } else { (if (stringp(et_str) && (et_str.len() > 0)) { xar_cpp_render_typed_expr(a, et_str, env, stbl) } else { xar_cpp_render_expr(a, env, stbl) }) }) });
         xar_cpp_render_call_args(tail(xs), rem_pt, callee_tpset, env, ty_env, stbl, cons(s, acc))
     } else {
         reverse(cons(xar_cpp_render_expr(xs, env, stbl), acc))
@@ -2911,6 +3001,30 @@ pub fn xar_cpp_render_typed_expr(expr: Val, rty: Val, env: Val, stbl: Val) -> Va
         xar_env_rmap(env).get(expr.to_string()).is_none() &&
         al_truthy(&(xar_adt_zero_field_in_p(expr, env, stbl)))) {
         xar_cpp_render_adt_lit_ty(expr.to_string(), None, env, stbl, rty_res)
+    } else if (stringp(rty_res) &&
+        (rty_res.len() > 0) &&
+        pairp(expr) &&
+        symbolp(head(expr)) &&
+        (!(xar_t15_cpp_generic_targs(head(expr).to_string(), rty_res, env, stbl)).is_none())) {
+        let hn = head(expr).to_string();
+        let targs = xar_t15_cpp_generic_targs(hn, rty_res, env, stbl);
+        let fn_ = xar_cpp_env_lookup(hn, env, stbl);
+        let vals = xar_cpp_render_expr_list(tail(expr), env, stbl, None);
+        xar_fmt_delim(concat(fn_, targs, "("), ")", vals, "  ", None, 88)
+    } else if (stringp(rty_res) &&
+        (rty_res.len() > 0) &&
+        pairp(expr) &&
+        symbolp(head(expr)) &&
+        al_truthy(&({
+            let hn = head(expr).to_string();
+            let rc = xar_strip_blk_cmts(rty_res);
+            if al_truthy(&(al_or(xar_str_eq2(hn, "get", "map-get"), || xar_str_eq2(hn, "get-or", "map-get-or")))) {
+                ((!(rc == "AlVal")) && ((!(rc == "auto")) && (!(rc == "void"))))
+            } else {
+                None
+            }
+        }))) {
+        concat("al_narrow<", xar_strip_blk_cmts(rty_res), ">(", xar_cpp_render_expr(expr, env, stbl), ")")
     } else if (symbolp(expr) && stringp(rty_res) && (rty_res.len() > 0) && (!stbl.is_none())) {
         let v = xar_cpp_render_expr(expr, env, stbl);
         let lt0 = xar_cpp_binding_ty(v, stbl);
@@ -3478,6 +3592,7 @@ pub fn xar_cpp_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
         hn,
         n,
         xar_cpp_m_call(args, env, stbl),
+        (hn == "__xar_t15_call")(xar_t15_cpp_render_call(args, env, stbl)),
         ((!al_truthy(&(xar_cpp_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_cpp_render_user_call(hn, args, env, stbl)),
         (hn == "quote")((if pairp(args) { xar_cpp_render_quote(head(args)) } else { "nullptr" })),
         (hn == "quasiquote")(

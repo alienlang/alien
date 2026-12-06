@@ -108,12 +108,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -123,10 +147,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 
@@ -3640,7 +3666,7 @@ func xaBeA64AstSvExprLoop(stk any, fnSigs any, fnLblMap any, deps any) any {
 		} else if (!symbolp(alHead(e))) {
 			return alCons(nil, nil)
 		} else {
-			hn0 := symbolToString(alHead(e))
+			hn0 := alStr(alHead(e))
 			isAli := xaBiAliasP(hn0)
 			hn := func() any { if alTruthy(isAli) { return xaBiName(hn0) }; return hn0 }()
 			args := alTail(e)
@@ -3725,7 +3751,7 @@ func xaBeA64AstSvExprLoop(stk any, fnSigs any, fnLblMap any, deps any) any {
 				if (pairp(args) &&
 					symbolp(alHead(args)) &&
 					alTruthy(func() any {
-						an0 := symbolToString(alHead(args))
+						an0 := alStr(alHead(args))
 						aAli := xaBiAliasP(an0)
 						an := func() any { if alTruthy(aAli) { return xaBiName(an0) }; return an0 }()
 						return alAnd(

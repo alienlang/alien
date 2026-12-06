@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1017,8 +1019,9 @@ fn xal_prelude_axiom_audits(s_pre: String, body: String, use_pre: Val) -> String
     }
 }
 
-/// Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
-pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws: Val, def_map: Val, tenv: Val, use_pre: Val) -> Val {
+/// Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import;
+/// `rec-preds` is the Lean text of the Wave-T15 record shape predicates, emitted after the type declarations.
+pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws: Val, def_map: Val, tenv: Val, use_pre: Val, rec_preds: Val) -> Val {
     let cg = xal_build_callgraph_loop(defuns, def_map, HashMap::new());
     let cyc = xal_find_cycles(defuns, cg);
     let (nf, mut_) = xal_fuel_closures(cg, cyc);
@@ -1066,7 +1069,7 @@ pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws
                 } else {
                     let s_rec_t = concat(al_at(mut_t_res, 1), al_at(wrap_t_res, 1));
                     let s_laws = xal_emit_laws_loop(laws, nf, def_map, cg, tenv, None);
-                    let body = bytes_concat(vec![s_types, s_nonf, s_mut, s_wrap, s_rec_t, s_laws]);
+                    let body = bytes_concat(vec![s_types, rec_preds, s_nonf, s_mut, s_wrap, s_rec_t, s_laws]);
                     let out = bytes_concat(vec![s_pre, body, xal_prelude_axiom_audits(s_pre, body, use_pre), "end ", mod_name, "\n"]);
                     let dcnt = xal_proper_list_len(defuns);
                     let lcnt = xal_count_lines(out);
@@ -1079,7 +1082,7 @@ pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws
 
 /// Runs call-graph/SCC/fuel analysis and emits the standalone Lean 4 namespace with inline prelude.
 pub fn xal_translate_emit(mod_name: Val, defuns: Val, tdecls_ord: Val, laws: Val, def_map: Val, tenv: Val) -> Val {
-    xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, None)
+    xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, None, "")
 }
 
 /// Test for a possible normalizer target before rebuilding ordinary programs. Dotted and quoted data can
@@ -1267,7 +1270,8 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
             ),
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
-            tforms(xal_t9c_desugar(mforms)),
+            t15(xal_t15_desugar(mforms)),
+            tforms(xal_t9c_desugar(head(t15))),
             forms1(xal_expand_thread_forms(tforms)),
             forms((if roots.is_none() { cons(true, forms1) } else { xal_roots_prune(forms1, roots) })),
             pinfo(xal_verify_purity_and_parse(forms))
@@ -1294,7 +1298,7 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
                 if head(t14).is_none() {
                     (None, tail(t14), 0, 0)
                 } else {
-                    let r = xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre);
+                    let r = xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, tail(t15));
                     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
                 }
             }
@@ -1954,11 +1958,7 @@ fn xal_t9c_precheck_trait_body(xs: Val) -> XalRespair {
         (!head(head(xs)).is_none())) {
         let m = head(xs);
         let h = string_downcase(head(m).to_string());
-        let nm = if ((h == "def") || (h == "defun")) {
-            (if pairp(head(tail(m))) { head(head(tail(m))) } else { head(tail(m)) })
-        } else {
-            head(m)
-        };
+        let nm = (if ((h == "def") || (h == "defun")) { (if pairp(head(tail(m))) { head(head(tail(m))) } else { head(tail(m)) }) } else { (if (h == ":type") { head(tail(m)) } else { head(m) }) });
         if al_truthy(&(xal_t9c_slash_sym_p(nm))) {
             cons(None, concat("Trait error: invalid trait method name ", nm.to_string()))
         } else {

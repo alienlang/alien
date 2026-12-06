@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1925,26 +1927,29 @@ pub fn xaf_is_builtin_type_name_p(s: Val) -> Val {
                                                                                                                     (
                                                                                                                         (s == "map") ||
                                                                                                                         (
-                                                                                                                            (s == "pid") ||
+                                                                                                                            (s == "record") ||
                                                                                                                             (
-                                                                                                                                (s == "pair") ||
+                                                                                                                                (s == "pid") ||
                                                                                                                                 (
-                                                                                                                                    (s == "list") ||
+                                                                                                                                    (s == "pair") ||
                                                                                                                                     (
-                                                                                                                                        (s == "?") ||
+                                                                                                                                        (s == "list") ||
                                                                                                                                         (
-                                                                                                                                            (s == "or") ||
+                                                                                                                                            (s == "?") ||
                                                                                                                                             (
-                                                                                                                                                (s == "tuple") ||
+                                                                                                                                                (s == "or") ||
                                                                                                                                                 (
-                                                                                                                                                    (s == "future") ||
+                                                                                                                                                    (s == "tuple") ||
                                                                                                                                                     (
-                                                                                                                                                        (s == "fn") ||
+                                                                                                                                                        (s == "future") ||
                                                                                                                                                         (
-                                                                                                                                                            (s == "function") ||
+                                                                                                                                                            (s == "fn") ||
                                                                                                                                                             (
-                                                                                                                                                                (s == "values") ||
-                                                                                                                                                                ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                                (s == "function") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (s == "values") ||
+                                                                                                                                                                    ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )
@@ -2094,24 +2099,30 @@ pub fn xaf_is_type_ctor_head_p(s: Val) -> Val {
                         (
                             (s == "map") ||
                             (
-                                (s == "pair") ||
+                                (s == "record") ||
                                 (
-                                    (s == "tuple") ||
+                                    (s == "!record") ||
                                     (
-                                        (s == "future") ||
+                                        (s == "pair") ||
                                         (
-                                            (s == "fn") ||
+                                            (s == "tuple") ||
                                             (
-                                                (s == "function") ||
+                                                (s == "future") ||
                                                 (
-                                                    (s == "values") ||
+                                                    (s == "fn") ||
                                                     (
-                                                        (s == "pid") ||
+                                                        (s == "function") ||
                                                         (
-                                                            (s == "chan") ||
+                                                            (s == "values") ||
                                                             (
-                                                                (s == "f64-vec") ||
-                                                                ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                                                                (s == "pid") ||
+                                                                (
+                                                                    (s == "chan") ||
+                                                                    (
+                                                                        (s == "f64-vec") ||
+                                                                        ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )

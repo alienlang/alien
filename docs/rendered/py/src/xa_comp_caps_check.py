@@ -727,14 +727,16 @@ def xa_uq_ro_2arg_p(hn):
         "__xa_raw_i64_ref"
     )
 
-# Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
-# to their `!T` base type.
+# Maps fresh-allocating container constructors (`vec`, `make-map`, non-empty `map` literals,
+# `*-vec-make`/`from-list`/`add`/`scale`) to their `!T` base type.
 def xa_uq_fresh_prod_type(hn, argc):
     if (al_equal(argc, 1) and al_equal(hn, "strbuf-new")):
         return "strbuf"
     elif al_truthy(xa_str_in(hn, "vec", "__xa_par_vec")):
         return "vec"
-    elif (al_truthy(xa_str_in(hn, "make-map", "map")) and al_equal(argc, 0)):
+    elif (al_equal(hn, "make-map") and al_equal(argc, 0)):
+        return "map"
+    elif (al_equal(hn, "map") and al_equal((argc % 2), 0)):
         return "map"
     elif ((al_equal(argc, 2) and al_truthy(xa_str_in(hn, "i64-vec-make", "ffi-read-i64-vec"))) or
         (al_equal(argc, 1) and al_equal(hn, "i64-vec-from-list"))):

@@ -332,7 +332,7 @@ export namespace acr_h2_hpack {
       return bytesConcat(reverse(acc));
     } else {
       const p = head(pairs);
-      const chunk = (u16Be(head(p)) + u32Be(tail(p)));
+      const chunk = (u16Be(p[0]) + u32Be(p[1]));
       return encodeSettingsLoop(tail(pairs), cons(chunk, acc));
     }
   }
@@ -1001,9 +1001,9 @@ export namespace acr_h2_hpack {
       return cons(entries, sz);
     } else {
       const dropped = dropLastEntry(entries, null);
-      const rest = head(dropped);
-      const lastE = tail(dropped);
-      const esz = hpackEntrySize(head(lastE), tail(lastE));
+      const rest = dropped[0];
+      const lastE = dropped[1];
+      const esz = hpackEntrySize(lastE[0], lastE[1]);
       return hpackEvict(rest, al_wrap((sz - esz)), targetMax);
     }
   }
@@ -1012,8 +1012,8 @@ export namespace acr_h2_hpack {
   export function acrH2HpackSetMaxSize(ctx: HpackCtx, newMax: bigint): HpackCtx {
     const ev = hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), newMax);
     return makeHpackctx(
-      head(ev),
-      tail(ev),
+      ev[0],
+      ev[1],
       newMax,
       hpackctxProtoMaxSize(ctx),
       hpackctxHuff(ctx),
@@ -1031,15 +1031,7 @@ export namespace acr_h2_hpack {
     const effMax = fxMin(oldMax, protoMax);
     const ev = hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), effMax);
     const pend = ((effMax === oldMax) ? hpackctxPendingUpd(ctx) : effMax);
-    return makeHpackctx(
-      head(ev),
-      tail(ev),
-      effMax,
-      protoMax,
-      hpackctxHuff(ctx),
-      pend,
-      hpackctxStaticNames(ctx)
-    );
+    return makeHpackctx(ev[0], ev[1], effMax, protoMax, hpackctxHuff(ctx), pend, hpackctxStaticNames(ctx));
   }
 
   /** Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4. */
@@ -1054,8 +1046,8 @@ export namespace acr_h2_hpack {
     } else {
       const ev = hpackEvict(hpackctxEntries(ctx), hpackctxSize(ctx), al_wrap((msz - esz)));
       return makeHpackctx(
-        cons(cons(name, val), head(ev)),
-        al_wrap((tail(ev) + esz)),
+        cons(cons(name, val), ev[0]),
+        al_wrap((ev[1] + esz)),
         msz,
         pmsz,
         ht,
@@ -1113,8 +1105,8 @@ export namespace acr_h2_hpack {
       return cons(nameIdx, null);
     } else {
       const e = head(xs);
-      if (al_equal(head(e), name)) {
-        if (al_equal(tail(e), val)) {
+      if (al_equal(e[0], name)) {
+        if (al_equal(e[1], val)) {
           return cons(idx, true);
         } else {
           return hpackFindDynamic(tail(xs), name, val, al_wrap((idx + 1n)), ((nameIdx === 0n) ? idx : nameIdx));
@@ -1155,11 +1147,11 @@ export namespace acr_h2_hpack {
       return cons(bytesConcat(reverse(acc)), ctx);
     } else {
       const h = head(hdrs);
-      const name = head(h);
-      const val = tail(h);
+      const name = h[0];
+      const val = h[1];
       const found = hpackFind(ctx, name, val);
-      const idx = head(found);
-      const exact = tail(found);
+      const idx = found[0];
+      const exact = found[1];
       const ht = hpackctxHuff(ctx);
       if (al_truthy(exact)) {
         const wire = acrH2HpackIntEncode(idx, 128n, 7n);

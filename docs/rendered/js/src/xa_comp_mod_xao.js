@@ -402,7 +402,7 @@ function xaXaoFmtUniqExports(names, utbl, acc) {
 /** Insertion-sort helper placing a `(key . val)` pair in lexicographical key order. */
 /** @template V @param {[string, V]} p @param {XaCompStrAlist<V>} xs @param {XaCompStrAlist<V>} revpfx @returns {XaCompStrAlist<V>} */
 function xaXaoInsPairLoop(p, xs, revpfx) {
-  if (((xs === null) || (xaStrCmp(head(p), head(head(xs))) <= 0n))) {
+  if (((xs === null) || (xaStrCmp(p[0], head(head(xs))) <= 0n))) {
     return xaRevPrepend(revpfx, cons(p, xs));
   } else {
     return xaXaoInsPairLoop(p, tail(xs), cons(head(xs), revpfx));
@@ -498,7 +498,7 @@ function xaXaoCollectCheckedCapsMap(ks, globs, mp) {
       const cmask = ((vhit === null) ? 0n : tail(vhit));
       if ((numberp(cmask) && (cmask > 0n))) {
         const nm = al_sub(k, 5n, al_len(k));
-        const prev = mp.get(nm);
+        const prev = (mp.get(nm) ?? null);
         const nv = ((prev === null) ? cmask : (prev | cmask));
         return xaXaoCollectCheckedCapsMap(tail(ks), globs, mapPut(mp, nm, nv));
       } else {
@@ -509,7 +509,7 @@ function xaXaoCollectCheckedCapsMap(ks, globs, mp) {
       const cmask = ((vhit === null) ? 0n : tail(vhit));
       if ((numberp(cmask) && (cmask > 0n))) {
         const nm = al_sub(k, 7n, al_len(k));
-        const prev = mp.get(nm);
+        const prev = (mp.get(nm) ?? null);
         const nv = (65536n | ((prev === null) ? cmask : (prev | cmask)));
         return xaXaoCollectCheckedCapsMap(tail(ks), globs, mapPut(mp, nm, nv));
       } else {
@@ -527,7 +527,7 @@ function xaXaoMapToPairs(ks, mp, acc) {
     return acc;
   } else {
     const k = head(ks);
-    return xaXaoMapToPairs(tail(ks), mp, cons(cons(k, mp.get(k)), acc));
+    return xaXaoMapToPairs(tail(ks), mp, cons(cons(k, (mp.get(k) ?? null)), acc));
   }
 }
 
@@ -600,7 +600,7 @@ function xaXaoFormat(objid, initsym, tres, gres, mres, cres, expnames, mod, user
   const __th_1 = a13d;
   const __th_2 = xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1);
   const __th_3 = xaXaoFmtUniqChecked(mod, __th_2);
-  const __th_4 = xaXaoFmtCapExports(pubs, mod, __th_3);
+  const __th_4 = xaTrmpFmtCapGid(pubs, mod, objid, __th_3);
   const __th_5 = xaXaoFmtCapChecked(mod, __th_4);
   const __th_6 = xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
   const __th_7 = xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6);
@@ -977,11 +977,11 @@ function xaXao6InternRelsLoop(rels, locMap, smap, srev, cnt, out) {
     const r = head(rels);
     const off = head(r);
     const sym_2 = tail(r);
-    const lv = locMap.get(sym_2);
+    const lv = (locMap.get(sym_2) ?? null);
     if (al_truthy(lv)) {
       return xaXao6InternRelsLoop(tail(rels), locMap, smap, srev, cnt, cons(cons(off, lv), out));
     } else {
-      const sv = smap.get(sym_2);
+      const sv = (smap.get(sym_2) ?? null);
       if (al_truthy(sv)) {
         return xaXao6InternRelsLoop(tail(rels), locMap, smap, srev, cnt, cons(cons(off, sv), out));
       } else {
@@ -1064,13 +1064,13 @@ function xaXao6PackExportsLoop(names, mod, locMap, xcloMap, acc) {
     const clo = xaCloLblOf(fid, fn, mod);
     const cstr = xaObjSym("xen_", fid, mod);
     const a0 = cons(fn, cons(bytesU32(al_len(fn)), acc));
-    const xoff = xcloMap.get(clo);
+    const xoff = (xcloMap.get(clo) ?? null);
     const a1 = (
       al_truthy(xoff)
         ? cons(bytesU32(xoff), a0)
         : cons(clo, cons(bytesU32(al_len(clo)), cons(bytesU32(4294967295n), a0)))
     );
-    const lv = locMap.get(cstr);
+    const lv = (locMap.get(cstr) ?? null);
     if ((al_truthy(lv) && (((lv >> 29n) & 3n) === 3n))) {
       const coff = (lv & 536870911n);
       return xaXao6PackExportsLoop(tail(names), mod, locMap, xcloMap, cons(bytesU32(ar), cons(bytesU32(coff), a1)));
@@ -1091,7 +1091,7 @@ function xaXao6PackU64MapLoop(keys, mp, acc) {
     }
   } else {
     const k = head(keys);
-    return xaXao6PackU64MapLoop(tail(keys), mp, cons(bytesU64(mp.get(k)), cons(k, cons(bytesU32(al_len(k)), acc))));
+    return xaXao6PackU64MapLoop(tail(keys), mp, cons(bytesU64((mp.get(k) ?? null)), cons(k, cons(bytesU32(al_len(k)), acc))));
   }
 }
 
@@ -1200,7 +1200,7 @@ function xaXao7BuildCdataMap(defs, mp) {
 
 /** Pack one `BTBL` symbol field as a direct `.cdata` offset when local (rejecting out-of-bounds local defs), else as an external symbol name. */
 function xaXao7PackBtblField(sym_2, cmap, clen, need, acc) {
-  const off = cmap.get(sym_2);
+  const off = (cmap.get(sym_2) ?? null);
   if ((!(off === null))) {
     if (((off >= 0n) && (al_wrap((off + need)) <= clen))) {
       return cons(bytesU32(off), acc);
@@ -1302,7 +1302,7 @@ function xaXao7Format(objid, initsym, isRt, tres, gres, mres, cres, expnames, mo
   const pubs = xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null);
   const ueBin = xaXao6PackU64Map(xaXao6CollectUexp(pubs, xaCmodUtbl(mod), new Map()));
   const ucBin = xaXao6PackU64Map(xaXao6CollectUchk(mod));
-  const ceBin = xaXao6PackU64Map(xaXao6CollectCexp(pubs, mod, new Map()));
+  const ceBin = xaXao6PackU64Map(xaTrmpCexpGid(pubs, mod, objid));
   const ccBin = xaXao6PackU64Map(xaXao6CollectCchk(mod));
   const effEsc = xaXao6GlobFlagP(mod, " ?xe ");
   const pureInd = xaXao6GlobFlagP(mod, " ?xi ");
@@ -1957,10 +1957,13 @@ function xaXaoChkIfitems(xs) {
                                 () => al_or(
                                   (al_equal(mh, "__xa_mod_meta") ? xaModValidMetaP(m) : null),
                                   () => al_or(
-                                    (al_truthy(xaStrIn(mh, "__xa_trait_meta", "__xa_impl_meta")) ? xaTrValidMetaP(m) : null),
+                                    (al_truthy(xaTrmpTraitMetaHeadP(mh)) ? xaTrValidMetaP(m) : null),
                                     () => al_or(
                                       (al_equal(mh, "__xa_tgen_meta") ? xaTgxValidMetaP(m) : null),
-                                      () => (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null)
+                                      () => al_or(
+                                        (al_equal(mh, "__xa_tgen_none") ? xaTgxValidNoneP(m) : null),
+                                        () => (al_equal(mh, "__xa_xif_feat") && al_equal(tail(m), ["t15"]))
+                                      )
                                     )
                                   )
                                 )
@@ -2090,7 +2093,7 @@ function xaXaoFormatA64(objid, initsym, tres, gres, mres, cres, expnames, mod, u
   const __th_1 = a13d;
   const __th_2 = xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1);
   const __th_3 = xaXaoFmtUniqChecked(mod, __th_2);
-  const __th_4 = xaXaoFmtCapExports(pubs, mod, __th_3);
+  const __th_4 = xaTrmpFmtCapGid(pubs, mod, objid, __th_3);
   const __th_5 = xaXaoFmtCapChecked(mod, __th_4);
   const __th_6 = xaXaoFmtGlobFlag(mod, " ?xe ", "EFF_ESCAPE 1\n", __th_5);
   const __th_7 = xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_6);

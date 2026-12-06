@@ -117,12 +117,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -142,11 +166,35 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
+}
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
 }
 
 // Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
@@ -215,14 +263,14 @@ func xacDefmacroByte(pos int64) int64 {
 // Scan a '|...|' escaped symbol to check whether its unescaped spelling is 'defmacro'.
 func xacScanBarDefmacro(s string, idx int64, n int64, pos int64, ok bool) struct{ Head bool; Tail int64 } {
 	if (idx >= n) {
-		return alCons(nil, n)
+		return struct{ Head bool; Tail int64 }{Head: nil, Tail: n}
 	} else {
 		cc := alAt(s, idx)
 		if (cc == 124) {
-			return alCons(alAnd(ok, func() any { return (pos == 8) }), alWrap((idx + 1)))
+			return struct{ Head bool; Tail int64 }{Head: alAnd(ok, func() any { return (pos == 8) }), Tail: alWrap((idx + 1))}
 		} else if (cc == 92) {
 			if (alWrap((idx + 1)) >= n) {
-				return alCons(nil, n)
+				return struct{ Head bool; Tail int64 }{Head: nil, Tail: n}
 			} else {
 				uc := xacBarUnescChar(alAt(s, alWrap((idx + 1))))
 				nok := alAnd(ok, func() any { return ((pos < 8) && (xacAsciiTolower(uc) == xacDefmacroByte(pos))) })
@@ -1968,7 +2016,7 @@ func xacFormatBadModArg(arg any) string {
 
 // Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating seen imports.
 func xacCheckImportForm(form struct{ Head any; Tail any }, curMod any, seenImps XacStrset, impsRev XacStrlist) XacResult[any] {
-	if (!pairp(alTail(form))) {
+	if (!pairp(form.Tail)) {
 		return alCons(nil, "Security error: invalid module name: ")
 	} else {
 		arg := alHead(alTail(form))
@@ -2554,7 +2602,7 @@ func xacMacBindOne(p any, lex XacStrset) XacStrset {
 		if alEqual(sn, "&rest") {
 			return lex
 		} else {
-			return alPut(lex, sn, true)
+			return alNarrow[XacStrset](alPut(lex, sn, true))
 		}
 	} else {
 		return lex
@@ -2758,7 +2806,7 @@ func xacMacScanLetBnds(bnds any, lex XacStrset, blex XacStrset, isSt bool, stk [
 // local
 func xacMacScanParamMeta(ps any, lex XacStrset, stk []any, out XacStrlist) struct{ Head []any; Tail XacStrlist } {
 	if (!pairp(ps)) {
-		return alCons(stk, out)
+		return struct{ Head []any; Tail XacStrlist }{Head: stk, Tail: out}
 	} else {
 		p := alHead(ps)
 		if (pairp(p) && pairp(alTail(p))) {
@@ -2908,7 +2956,7 @@ func xacMacAddSymList(xs any, acc XacStrset) XacStrset {
 // local
 func xacMacModDefSet(body any, defs XacStrset, typs XacStrset) struct{ Head XacStrset; Tail XacStrset } {
 	if (!pairp(body)) {
-		return alCons(defs, typs)
+		return struct{ Head XacStrset; Tail XacStrset }{Head: defs, Tail: typs}
 	} else {
 		f := alHead(body)
 		if ((!pairp(f)) || (!symbolp(alHead(f))) || (!pairp(alTail(f)))) {
@@ -3092,7 +3140,7 @@ func xacMacIndexTarget(body any, depExps map[string]XacStrset, macs []any, mset 
 					} else if (!(alTail(uo) == nil)) {
 						return xacMacAddSymList(alTail(uo), defs)
 					} else if (alTruthy(dn) && alHas(depExps, dn)) {
-						return xacMacUnionSet(mapKeys(alGet(depExps, dn)), defs)
+						return xacMacUnionSet(mapKeys(depExps[dn]), defs)
 					} else {
 						return defs
 					}
@@ -3185,7 +3233,7 @@ func xacMacFilterLocalRefs(allS XacStrlist, vmap map[string]any, tmap map[string
 		if (alHas(tmap, nm) ||
 			(alHas(vmap, nm) &&
 				alTruthy(func() any {
-					hf := alGet(vmap, nm)
+					hf := vmap[nm]
 					return (pairp(hf) && symbolp(alHead(hf)) && alEqual(stringDowncase(alStr(alHead(hf))), "data"))
 				}()))) {
 			return xacMacFilterLocalRefs(alTail(allS), vmap, tmap, alCons(nm, acc))
@@ -3334,8 +3382,8 @@ func xacMacReachConflictLoop(todo XacStrlist, macs []any, mset XacStrset, mDefs 
 			}
 		} else {
 			s1 := alPut(seen, nm, true)
-			t1 := func() any { if alHas(vmap, nm) { return append(xacMacHelperSyms(alGet(vmap, nm), vmap, tmap, multiWave), rem) }; return rem }()
-			t2 := func() any { if alHas(tmap, nm) { return append(xacMacHelperSyms(alGet(tmap, nm), vmap, tmap, multiWave), t1) }; return t1 }()
+			t1 := func() any { if alHas(vmap, nm) { return append(xacMacHelperSyms(vmap[nm], vmap, tmap, multiWave), rem) }; return rem }()
+			t2 := func() any { if alHas(tmap, nm) { return append(xacMacHelperSyms(tmap[nm], vmap, tmap, multiWave), t1) }; return t1 }()
 			return xacMacReachConflictLoop(t2, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, s1)
 		}
 	}
@@ -3520,7 +3568,7 @@ func xacMacroDepsLoop(pending []any, cleanDeps map[string]any, conflictDeps XacS
 		} else if alHas(conflictDeps, item) {
 			return alCons(alSym("conflict"), nil)
 		} else if alHas(cleanDeps, item) {
-			dep := alGet(cleanDeps, item)
+			dep := cleanDeps[item]
 			return xacMacroDepsLoop(
 				append(alAt(dep, 1), alCons(alAt(dep, 0), rest)),
 				cleanDeps,

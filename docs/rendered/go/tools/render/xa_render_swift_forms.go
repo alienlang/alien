@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -135,7 +159,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -145,7 +169,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alValues(xs ...any) []any { return xs }
@@ -203,9 +227,9 @@ func xarSwEmitLetLine(nm string, rstr string, tyS any, isMut bool, isU bool, pad
 
 // Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Swift names.
 // local
-func xarSwLetPrepLoop(bnds any, body any, outerEnv any, env any, stbl any, acc any) (any, any) {
+func xarSwLetPrepLoop(bnds any, body any, outerEnv any, env any, stbl any, acc any) (any, any, any) {
 	if (bnds == nil) {
-		return reverse(acc), env
+		return reverse(acc), env, stbl
 	} else {
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
@@ -216,12 +240,13 @@ func xarSwLetPrepLoop(bnds any, body any, outerEnv any, env any, stbl any, acc a
 		tyS := func() any { if alTruthy(hasTy) { return xarSwRenderType(ty, xarEnvKw(env), outerEnv, stbl) }; return nil }()
 		isMut := xarSkSymMutP(sym, body, "__sw_muts", stbl)
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
+		stbl2 := xarT15SkBindVarTy(stbl, sym, hasTy, ty, rhs)
 		return xarSwLetPrepLoop(
 			alTail(bnds),
 			body,
 			outerEnv,
 			env2,
-			stbl,
+			stbl2,
 			alCons([]any{nm, rstr, tyS, isMut, isU}, acc),
 		)
 	}
@@ -241,9 +266,9 @@ func xarSwEmitLetBnds(pbnds any, lvl int64, acc any) string {
 
 // Emit sequential `let*` bindings in Swift, extending scope after each binding.
 // local
-func xarSwLetstarEmitLoop(bnds any, body any, lvl int64, env any, stbl any, acc any) (any, any) {
+func xarSwLetstarEmitLoop(bnds any, body any, lvl int64, env any, stbl any, acc any) (any, any, any) {
 	if (bnds == nil) {
-		return env, bytesConcat(reverse(acc))
+		return env, stbl, bytesConcat(reverse(acc))
 	} else {
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
@@ -253,9 +278,10 @@ func xarSwLetstarEmitLoop(bnds any, body any, lvl int64, env any, stbl any, acc 
 		tyS := func() any { if alTruthy(hasTy) { return xarSwRenderType(ty, xarEnvKw(env), env, stbl) }; return nil }()
 		isMut := xarSkSymMutP(sym, alCons(alTail(bnds), body), "__sw_muts", stbl)
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
+		stbl2 := xarT15SkBindVarTy(stbl, sym, hasTy, ty, rhs)
 		nm, env2 := xarSwEnvAllocWild(sym, env)
 		line := xarSwEmitLetLine(nm, rstr, tyS, isMut, isU, xarSwIndent(lvl))
-		return xarSwLetstarEmitLoop(alTail(bnds), body, lvl, env2, stbl, alCons(line, acc))
+		return xarSwLetstarEmitLoop(alTail(bnds), body, lvl, env2, stbl2, alCons(line, acc))
 	}
 }
 
@@ -265,7 +291,7 @@ func xarSwMvletAnyMutP(vars any, body any, stbl any) bool {
 	if (vars == nil) {
 		return nil
 	} else {
-		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
+		sym, _, _ := xarSplitLetLhs(alHead(vars))
 		if alTruthy(xarSkSymMutP(sym, body, "__sw_muts", stbl)) {
 			return true
 		} else {
@@ -280,7 +306,7 @@ func xarSwMvletBindLoop(vars any, env any, acc any) (any, any) {
 	if (vars == nil) {
 		return reverse(acc), env
 	} else {
-		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
+		sym, _, _ := xarSplitLetLhs(alHead(vars))
 		nm, env2 := xarSwEnvAllocWild(sym, env)
 		return xarSwMvletBindLoop(alTail(vars), env2, alCons(nm, acc))
 	}
@@ -468,7 +494,7 @@ func xarSwSwitchClausesP(clauses any, env any, stbl any) bool {
 		if (!pairp(cl)) {
 			return xarSwSwitchClausesP(alTail(clauses), env, stbl)
 		} else {
-			pat, _hg, _g, _b := xarSplitMatchClause(cl)
+			pat, _, _, _ := xarSplitMatchClause(cl)
 			if alTruthy(xarSwSwitchPatP(pat, env, stbl, true)) {
 				return xarSwSwitchClausesP(alTail(clauses), env, stbl)
 			} else {
@@ -511,7 +537,7 @@ func xarSwCollectPatAdt(pat any, env any, stbl any, ownerKey any, seen any) any 
 			if (!(alEqual(ok2, alAt(vinfo, 4)))) {
 				return alValues(ownerKey, seen)
 			} else {
-				_tm, mem := xarResolveModSym(vraw, nil, env, stbl)
+				_, mem := xarResolveModSym(vraw, nil, env, stbl)
 				bare := func() any { if (mem == nil) { return vraw }; return mem }()
 				return alValues(ok2, alPut(seen, stringDowncase(bare), true))
 			}
@@ -540,7 +566,7 @@ func xarSwCollectAdtCovered(clauses any, env any, stbl any, ownerKey any, seen a
 		if (!pairp(cl)) {
 			return xarSwCollectAdtCovered(alTail(clauses), env, stbl, ownerKey, seen)
 		} else {
-			pat, hasG, _g, _b := xarSplitMatchClause(cl)
+			pat, hasG, _, _ := xarSplitMatchClause(cl)
 			if alTruthy(hasG) {
 				return xarSwCollectAdtCovered(alTail(clauses), env, stbl, ownerKey, seen)
 			} else {
@@ -1322,10 +1348,10 @@ func xarSwRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarSwRenderStmts(body, mode, lvl, env, stbl, acc)
 				} else {
-					pbnds, env2 := xarSwLetPrepLoop(bnds, body, env, env, stbl, nil)
+					pbnds, env2, stbl2 := xarSwLetPrepLoop(bnds, body, env, env, stbl, nil)
 					cmt := func() any { if alEqual(hn, "par-let") { return alCat(xarSwIndent(lvl), "// par-let\n") }; return "" }()
 					bstr := alCat(cmt, xarSwEmitLetBnds(pbnds, lvl, nil))
-					return xarSwRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
+					return xarSwRenderStmts(body, mode, lvl, env2, stbl2, alCons(bstr, acc))
 				}
 			}
 		} else if alEqual(hn, "let*") {
@@ -1337,8 +1363,8 @@ func xarSwRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarSwRenderStmts(body, mode, lvl, env, stbl, acc)
 				} else {
-					env2, bstr := xarSwLetstarEmitLoop(bnds, body, lvl, env, stbl, nil)
-					return xarSwRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
+					env2, stbl2, bstr := xarSwLetstarEmitLoop(bnds, body, lvl, env, stbl, nil)
+					return xarSwRenderStmts(body, mode, lvl, env2, stbl2, alCons(bstr, acc))
 				}
 			}
 		} else if alTruthy(xarStrEq2(hn, "mv-let", "bind")) {
@@ -1530,7 +1556,7 @@ func xarSwRecordBoolParams(pnames any, ptypes any, stbl any) any {
 // Render a `def`/`def-`/`defun`/`defmacro` form as an idiomatic Swift `func` or `private func` (or `static func` in a module).
 // local
 func xarSwRenderDefunEnv(form any, kindTag string, lvl int64, inMod bool, env0 any, stbl any) string {
-	_fnSym, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
+	_, fnRaw, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
 	tparamsAll, evars := xarPartitionTparams(tparams0)
 	lenvs := xarT12LenTparams(form, tparamsAll)
 	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
@@ -1541,8 +1567,11 @@ func xarSwRenderDefunEnv(form any, kindTag string, lvl int64, inMod bool, env0 a
 	fnName := xarSwSanitizeIdent(fnRaw, kw)
 	modCtx := xarEnvToModCtx(env0)
 	tvars, tpset0 := xarDisambigTparams(tparams, kw, true)
-	tpset := xarT12TpsetWithLens(tpset0, lenvs)
-	tdecl := func() any { if (tvars == nil) { return "" }; return alCat("<", stringJoin(tvars, ", "), ">") }()
+	tpsetOwn := xarT12TpsetWithLens(tpset0, lenvs)
+	tpset := xarT15SkMergeTpset(
+		func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__cur_tpset") }(),
+		tpsetOwn,
+	)
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 	vis := func() any {
@@ -1559,11 +1588,13 @@ func xarSwRenderDefunEnv(form any, kindTag string, lvl int64, inMod bool, env0 a
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
 		return alCat(pad, vis, "let ", fnName, " = ", xarSwRenderExpr(params, env0, stbl), "\n\n")
 	} else {
+		tvarsAll, wparams, wstr, stblW := xarT15SwPrepWhere(xarT15Where(alHead(alTail(form))), tvars, params, tpset, env0, stblTp)
 		hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEv(rest, evset)
-		retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
-		pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarSwBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
-		stblM := alPut(alPut(stblTp, "__sw_lbools", map[any]any{}), "__sw_muts", xarSkCollectMuts(body, map[any]any{}))
-		stblFn := xarSwRecordBoolParams(pnames, ptypes, stblM)
+		retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblW, tpset, modCtx) }; return alValues(nil, nil, nil) }()
+		pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarSwBindParams(params, alEqual(kindTag, "macro"), env0, stblW)
+		tdecl := func() any { if (tvarsAll == nil) { return "" }; return alCat("<", stringJoin(tvarsAll, ", "), ">") }()
+		stblM := alPut(alPut(stblW, "__sw_lbools", map[any]any{}), "__sw_muts", xarSkCollectMuts(body, map[any]any{}))
+		stblFn := xarStblWithParamTys(xarSwRecordBoolParams(pnames, ptypes, stblM), params)
 		reqs := xarAppendFast(paramReqs, reqs0)
 		ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
 		retAnn := func() any { if alTruthy(hasRet) { return xarSwRenderTypeTp(retTyExpr, kw, env1, stblFn, tpset) }; return "Any?" }()
@@ -1581,8 +1612,9 @@ func xarSwRenderDefunEnv(form any, kindTag string, lvl int64, inMod bool, env0 a
 		cCmt := func() any { if (capS == nil) { return "" }; return alCat(pad, "// !caps: ", xarSanitizeComment(capS, nil), "\n") }()
 		uAll := func() any { if (alTruthy(hasRet) && alTruthy(xarTyIsUniqueP(retTyExpr))) { return xarAppendFast(uniqPs, []any{alCat("-> ", alStr(retTyExpr))}) }; return uniqPs }()
 		uCmt := func() any { if (uAll == nil) { return "" }; return alCat(pad, "// !unique: ", xarSanitizeComment(stringJoin(uAll, ", "), nil), "\n") }()
+		pstr := xarT15SkJoinParams(wparams, xarSwFmtFnParams(pnames, ptypes, hasRest, nil))
 		blvl := alWrap((lvl + 1))
-		return alCat(mCmt, cCmt, uCmt, pad, vis, "func ", fnName, tdecl, "(", xarSwFmtFnParams(pnames, ptypes, hasRest, nil), ") -> ", retAnn, " {\n", xarSwRenderContractCmts(decs, "decreases", blvl, env1, stblFn, nil), xarSwRenderPreconds(reqs, "requires", blvl, env1, stblFn, nil), xarSwRenderFnBody(body, retMode, retAnn, blvl, ens, env1, stblFn), pad, "}\n\n")
+		return alCat(mCmt, cCmt, uCmt, pad, vis, "func ", fnName, tdecl, "(", pstr, ") -> ", retAnn, wstr, " {\n", xarSwRenderContractCmts(decs, "decreases", blvl, env1, stblFn, nil), xarSwRenderPreconds(reqs, "requires", blvl, env1, stblFn, nil), xarSwRenderFnBody(body, retMode, retAnn, blvl, ens, env1, stblFn), pad, "}\n\n")
 	}
 }
 
@@ -1610,7 +1642,7 @@ func xarSwStructFieldLines(fields any, lvl int64, env any, stbl any, kw any, tps
 // Render `(struct ...)` / `(defstruct ...)` as a clean Swift `struct` declaration.
 // local
 func xarSwRenderStructEnv(form any, lvl int64, env any, stbl any) string {
-	_ssym, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	pad := xarSwIndent(lvl)
 	cname := xarSwLookupPascal(snameRaw, env, stbl, kw)
@@ -1634,7 +1666,7 @@ func xarSwRenderStructEnv(form any, lvl int64, env any, stbl any) string {
 // local
 func xarSwTyMentionsP(ty any, tlow string) bool {
 	if symbolp(ty) {
-		_b, nm := xarStripBang(stringDowncase(alStr(ty)))
+		_, nm := xarStripBang(stringDowncase(alStr(ty)))
 		return alEqual(nm, tlow)
 	} else if pairp(ty) {
 		return (alTruthy(xarSwTyMentionsP(alHead(ty), tlow)) || alTruthy(xarSwTyMentionsP(alTail(ty), tlow)))
@@ -1664,7 +1696,7 @@ func xarSwEnumCaseTypes(fields any, env any, stbl any, kw any, tpset any, acc an
 	if (fields == nil) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
-		_fs, hasTy, ty := xarSplitTypedItem(alHead(fields))
+		_, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		return xarSwEnumCaseTypes(
 			alTail(fields),
 			env,
@@ -1695,7 +1727,7 @@ func xarSwRenderDataCases(variants any, lvl int64, env any, stbl any, kw any, tp
 // Render `(data ...)` as an idiomatic Swift `enum` (or `indirect enum` when self-recursive).
 // local
 func xarSwRenderDataEnv(form any, lvl int64, env any, stbl any) string {
-	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	pad := xarSwIndent(lvl)
 	tname := xarSwLookupPascal(tnameRaw, env, stbl, kw)
@@ -1710,7 +1742,7 @@ func xarSwRenderDataEnv(form any, lvl int64, env any, stbl any) string {
 // Render `(type Alias Target)` as a Swift `typealias`.
 // local
 func xarSwRenderTypeAliasEnv(form any, lvl int64, env any, stbl any) string {
-	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	_, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	pad := xarSwIndent(lvl)
 	cname := xarSwLookupPascal(tnameRaw, env, stbl, kw)
@@ -1728,7 +1760,7 @@ func xarSwTraitMethods(ms any, lvl int64, env any, stbl any, kw any, tpset any, 
 		return bytesConcat(reverse(acc))
 	} else {
 		mraw, params, hasRet, ret := xarTraitMethodParts(alHead(ms))
-		pn, pt, _hr, _pr, _uq, _e2 := xarSwBindParams(params, nil, env, stbl)
+		pn, pt, _, _, _, _ := xarSwBindParams(params, nil, env, stbl)
 		rty := func() any { if alTruthy(hasRet) { return xarSwRenderTypeTp(ret, kw, env, stbl, tpset) }; return "Any" }()
 		return xarSwTraitMethods(
 			alTail(ms),
@@ -1742,26 +1774,34 @@ func xarSwTraitMethods(ms any, lvl int64, env any, stbl any, kw any, tpset any, 
 	}
 }
 
-// Render a `(trait ...)` declaration as a Swift `protocol`.
+// Render a `(trait ...)` declaration as a Swift `protocol` (dispatching Wave-T15 traits to witness protocols).
 // local
 func xarSwRenderTraitEnv(f any, lvl int64, env any, stbl any) string {
-	traw, tyvar := xarTraitHdr(f)
-	kw := xarEnvKw(env)
-	pad := xarSwIndent(lvl)
-	tname := xarSwLookupPascal(traw, env, stbl, kw)
-	tpset := func() any { if alEqual(tyvar, "") { return nil }; return alPut(map[any]any{}, tyvar, "Self") }()
-	stblTp := xarStblWithTpset(stbl, tpset)
-	return alCat(pad, "protocol ", tname, " {\n", xarSwTraitMethods(xarTraitMethods(f), alWrap((lvl + 1)), env, stblTp, kw, tpset, nil), pad, "}\n\n")
+	if alTruthy(xarT15TraitP(f)) {
+		return xarT15SwRenderTrait(f, lvl, env, stbl)
+	} else {
+		traw, tyvar := xarTraitHdr(f)
+		kw := xarEnvKw(env)
+		pad := xarSwIndent(lvl)
+		tname := xarSwLookupPascal(traw, env, stbl, kw)
+		tpset := func() any { if alEqual(tyvar, "") { return nil }; return alPut(map[any]any{}, tyvar, "Self") }()
+		stblTp := xarStblWithTpset(stbl, tpset)
+		return alCat(pad, "protocol ", tname, " {\n", xarSwTraitMethods(xarTraitMethods(f), alWrap((lvl + 1)), env, stblTp, kw, tpset, nil), pad, "}\n\n")
+	}
 }
 
-// Render an `(impl ...)` block in Swift as a commented group of functions implementing the trait.
+// Render an `(impl ...)` block in Swift (dispatching Wave-T15 impls to concrete `enum` or generic `struct` witnesses).
 // local
 func xarSwRenderImplEnv(f any, lvl int64, inMod bool, env any, stbl any) string {
-	traw, ty := xarImplHdr(f)
-	pad := xarSwIndent(lvl)
-	hdr := alCat(pad, "// impl (", xarSanitizeComment(alCat(traw, " ", xarTyExprLabel(ty)), nil), ")\n")
-	ds := xarImplMembers(f)
-	return alCat(hdr, xarSwRenderImplBodies(ds, lvl, inMod, env, stbl, nil))
+	if alTruthy(xarT15ImplP(f, env, stbl)) {
+		return xarT15SwRenderImpl(f, lvl, env, stbl)
+	} else {
+		traw, ty := xarImplHdr(f)
+		pad := xarSwIndent(lvl)
+		hdr := alCat(pad, "// impl (", xarSanitizeComment(alCat(traw, " ", xarTyExprLabel(ty)), nil), ")\n")
+		ds := xarImplMembers(f)
+		return alCat(hdr, xarSwRenderImplBodies(ds, lvl, inMod, env, stbl, nil))
+	}
 }
 
 // Render each method of an `(impl ...)` block as a Swift function.
@@ -1963,7 +2003,7 @@ func xarSwCollectFieldNames(fields any, kw any, acc any) any {
 	if (!pairp(fields)) {
 		return reverse(acc)
 	} else {
-		fsym, _ht, _ty := xarSplitTypedItem(alHead(fields))
+		fsym, _, _ := xarSplitTypedItem(alHead(fields))
 		return xarSwCollectFieldNames(alTail(fields), kw, alCons(xarSwMemberIdent(alStr(fsym), kw), acc))
 	}
 }
@@ -1974,7 +2014,7 @@ func xarSwPrescanStructFields(modPfx any, slow string, sname string, allFnms any
 	if (!pairp(fields)) {
 		return stbl
 	} else {
-		fsym, _ht, _ty := xarSplitTypedItem(alHead(fields))
+		fsym, _, _ := xarSplitTypedItem(alHead(fields))
 		flow := stringDowncase(alStr(fsym))
 		fnm := xarSwMemberIdent(alStr(fsym), kw)
 		akey := func() any { if (modPfx == nil) { return alCat(slow, "-", flow) }; return alCat(modPfx, "/", slow, "-", flow) }()
@@ -2024,8 +2064,8 @@ func xarSwPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 					alEqual(hn, "def-") ||
 					alEqual(hn, "defun-local")) &&
 				alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
-				hasRet, rawRet, _hc, _cs, _rq, _en, _dc, _bd := xarSplitDefunPartsEv(alTail(alTail(alTail(f))), nil)
+				_, fraw, _ := xarSplitFnHdr(alHead(alTail(f)))
+				hasRet, rawRet, _, _, _, _, _, _ := xarSplitDefunPartsEv(alTail(alTail(alTail(f))), nil)
 				isB := alAnd(
 					hasRet,
 					func() any {
@@ -2039,11 +2079,12 @@ func xarSwPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 				)
 				fkey := func() any { if (modPfx == nil) { return stringDowncase(fraw) }; return alCat(modPfx, "/", stringDowncase(fraw)) }()
 				s1 := func() any { if alTruthy(isB) { return xarSwPutIn(stbl, "__sw_bfns", fkey, true) }; return stbl }()
-				return xarSwPrescanExtras(rem, modPfx, kw, s1)
+				s2 := func() any { if alTruthy(hasRet) { return alPut(s1, alCat("__t15_ret_", fkey), rawRet) }; return s1 }()
+				return xarSwPrescanExtras(rem, modPfx, kw, s2)
 			} else if (alTruthy(xarStrEq2(hn, "struct", "defstruct")) &&
 				(flen >= 2) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_ssym, sraw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, sraw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 				slow := stringDowncase(sraw)
 				menv := xarEnvWithMod(xarSwEnvEmpty(stbl), modPfx, map[any]any{}, map[any]any{})
 				sname := xarSwLookupPascal(sraw, menv, stbl, kw)
@@ -2060,7 +2101,7 @@ func xarSwPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 			} else if (alEqual(hn, "data") &&
 				(flen >= 3) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
-				_tsym, traw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				_, traw, _ := xarSplitTypeHdr(alHead(alTail(f)))
 				menv := xarEnvWithMod(xarSwEnvEmpty(stbl), modPfx, map[any]any{}, map[any]any{})
 				tname := xarSwLookupPascal(traw, menv, stbl, kw)
 				tlow := stringDowncase(traw)

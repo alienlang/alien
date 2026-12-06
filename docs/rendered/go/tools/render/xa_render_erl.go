@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -135,7 +159,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -155,7 +179,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alValues(xs ...any) []any { return xs }
 
 // Erlang reserved keywords (OTP 27+, including maybe/else)
@@ -703,7 +727,7 @@ func xarErlCollectAllUdefs(stk any, acc any) any {
 				alEq(alHead(f), alSym("defun-local"))) &&
 			pairp(alTail(f)) &&
 			alTruthy(xarFnHdrP(alHead(alTail(f))))) {
-			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			_, fraw, _ := xarSplitFnHdr(alHead(alTail(f)))
 			return xarErlCollectAllUdefs(rest, alPut(acc, fraw, true))
 		} else if ((alEq(alHead(f), alSym("defmacro")) || alEq(alHead(f), alSym("defvar"))) &&
 			pairp(alTail(f)) &&
@@ -1123,9 +1147,9 @@ func xarErlRenderTypeList(tys any, env any, stbl any, tpset any, acc any) any {
 // Resolve a user type reference in Erlang across module-qualified, module-local, and imported scopes,
 // returning `(values rendered-name is-remote)`.
 func xarErlResolveTypeAtom(raw any, env any, stbl any) (any, any) {
-	kw := xarErlEnvKw(env)
+	kw := func() any { if (env == nil) { return map[any]any{} }; return xarErlEnvKw(env) }()
 	low := stringDowncase(raw)
-	cm := xarErlEnvCurmod(env)
+	cm := func() any { if (env == nil) { return nil }; return xarErlEnvCurmod(env) }()
 	if ((!(cm == nil)) && alTruthy(xarModHasTypeP(cm, low, stbl))) {
 		return xarErlFlatFnName(raw, cm, kw, stbl), nil
 	} else {
@@ -1175,10 +1199,15 @@ func xarErlTvarName(tp any) any {
 func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 	ty := xarCanonOrNilTy(ty0)
 	effTp := xarEffTpset(tpset, stbl)
+	kw := func() any { if (env == nil) { return map[any]any{} }; return xarErlEnvKw(env) }()
 	if alTruthy(xarT12SymLitP(ty)) {
-		return xarT12SymUnionErl([]any{xarT12SymLitName(ty)}, xarErlEnvKw(env), nil)
+		return xarT12SymUnionErl([]any{xarT12SymLitName(ty)}, kw, nil)
 	} else if alTruthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) {
 		return xarErlRenderType(xarT12RefineBase(ty), env, stbl, tpset)
+	} else if alTruthy(xarT15RecordP(ty)) {
+		return xarT15RenderRecord(ty, "erl", kw, env, stbl, effTp)
+	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
+		return "term()"
 	} else if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
@@ -1215,7 +1244,7 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 		} else if alEqual(nm, "future") {
 			return "any()"
 		} else {
-			tatom, _rem := xarErlResolveTypeAtom(rawSym, env, stbl)
+			tatom, _ := xarErlResolveTypeAtom(rawSym, env, stbl)
 			return alCat(tatom, "()")
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
@@ -1269,7 +1298,7 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 		} else if alEqual(hn, "or") {
 			sn := xarT12SymUnionNames(xarFlattenOrArgs(args))
 			if (!(sn == nil)) {
-				return xarT12SymUnionErl(sn, xarErlEnvKw(env), nil)
+				return xarT12SymUnionErl(sn, kw, nil)
 			} else {
 				ts := xarDedupStrs(xarErlRenderTypeList(xarFlattenOrArgs(args), env, stbl, effTp, nil))
 				if (ts == nil) {
@@ -1281,7 +1310,7 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 		} else if alEqual(hn, "pid") {
 			return "pid()"
 		} else {
-			tatom, _rem := xarErlResolveTypeAtom(rawHd, env, stbl)
+			tatom, _ := xarErlResolveTypeAtom(rawHd, env, stbl)
 			ts := xarErlRenderTypeList(args, env, stbl, effTp, nil)
 			return alCat(tatom, "(", stringJoin(ts, ", "), ")")
 		}
@@ -1331,10 +1360,10 @@ func xarErlCollectFunsLoop(forms any, curmod any, modCtx any, kw any, stbl any, 
 				seen2 := xarErlAddSeenList(e1, expSeen)
 				return xarErlCollectFunsLoop(rem, curmod, modCtx, kw, stbl, f1, v1, exps2, seen2)
 			} else if alTruthy(xarImplFormP(f)) {
-				traw, _ty := xarImplHdr(f)
+				traw, _ := xarImplHdr(f)
 				tkey := xarResolveTraitKeyCtx(traw, modCtx, stbl)
 				tmod := xarKeyMod(tkey)
-				mems, fwds := xarImplExpansionPartsIn(f, tkey, curmod, stbl)
+				mems, fwds := func() any { if alTruthy(xarT15ImplP(f, nil, stbl)) { return xarT15ErlCollectImplFuns(f, tkey, curmod, kw, stbl) }; return xarImplExpansionPartsIn(f, tkey, curmod, stbl) }()
 				f1, v1, e1 := xarErlCollectFunsLoop(mems, curmod, modCtx, kw, stbl, funs, vars, nil, expSeen)
 				exps1 := xarRevAppend(e1, exps)
 				seen1 := xarErlAddSeenList(e1, expSeen)
@@ -1361,12 +1390,14 @@ func xarErlCollectFunsLoop(forms any, curmod any, modCtx any, kw any, stbl any, 
 							alEqual(hn, "defun-local")) &&
 						alTruthy(xarFnHdrP(alHead(alTail(f))))) ||
 					(alEqual(hn, "defmacro") && symbolp(alHead(alTail(f)))))) {
-				_fsym, raw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				_, raw, _ := xarSplitFnHdr(alHead(alTail(f)))
 				low := stringDowncase(raw)
 				isMac := alEqual(hn, "defmacro")
 				plist := alHead(alTail(alTail(f)))
-				arity := xarErlCountParamsLoop(plist, isMac, 0)
-				fixK := xarFnFixedArity(plist, isMac, 0)
+				dar := func() any { if alTruthy(isMac) { return 0 }; return xarT15ErlWhereArity(alHead(alTail(f))) }()
+				arity := alWrap((dar + xarErlCountParamsLoop(plist, isMac, 0)))
+				fixK0 := xarFnFixedArity(plist, isMac, 0)
+				fixK := func() any { if (fixK0 >= 0) { return alWrap((dar + fixK0)) }; return fixK0 }()
 				ename := xarErlFlatFnName(raw, curmod, kw, stbl)
 				key := func() any { if (curmod == nil) { return low }; return alCat(curmod, "/", low) }()
 				eaKey := alCat(ename, "/", alStr(arity))
@@ -2144,7 +2175,7 @@ func xarErlRenderPat(pat any, env any, stbl any, isAdt any, pvars any) any {
 		} else if alEqual(nm, "t") {
 			return alValues(func() any { if alTruthy(isAdt) { return "_" }; return "true" }(), env, pvars)
 		} else if alTruthy(xarAdtZeroFieldInP(pat, env, stbl)) {
-			_ak, _bk, vmem, _tm := xarResolveAdtVar(nm, env, stbl)
+			_, _, vmem, _ := xarResolveAdtVar(nm, env, stbl)
 			return alValues(alCat("{", xarErlAdtTag(vmem, kw), "}"), env, pvars)
 		} else if (!(alGet(pvars, nm) == nil)) {
 			return alValues(alGet(pvars, nm), env, pvars)
@@ -2176,7 +2207,7 @@ func xarErlRenderPat(pat any, env any, stbl any, isAdt any, pvars any) any {
 			els, env1, pv1 := xarErlPatList(args, env, stbl, isAdt, pvars, nil)
 			return alValues(alCat("{al_vec, [", stringJoin(els, ", "), "]}"), env1, pv1)
 		} else if alTruthy(xarAdtCtorHeadP(hn, env, stbl)) {
-			_ak, _bk, vmem, _tm := xarResolveAdtVar(hn, env, stbl)
+			_, _, vmem, _ := xarResolveAdtVar(hn, env, stbl)
 			els, env1, pv1 := xarErlPatList(args, env, stbl, isAdt, pvars, nil)
 			tag := xarErlAdtTag(vmem, kw)
 			if (els == nil) {
@@ -2327,7 +2358,7 @@ func xarErlLetPrep(bnds any, outerEnv any, bindEnv any, stbl any, lvl any, acc a
 		rhs := func() any { if (pairp(b) && pairp(alTail(b))) { return alHead(alTail(b)) }; return nil }()
 		rstr, u1 := xarErlExpr(rhs, xarErlEnvWithUsed(outerEnv, xarErlEnvUsed(bindEnv)), stbl, nil, lvl)
 		benv1 := xarErlEnvWithUsed(bindEnv, u1)
-		sym, _ht, _ty := xarSplitLetLhs(lhs)
+		sym, _, _ := xarSplitLetLhs(lhs)
 		nm, benv2 := xarErlAllocVar(sym, benv1)
 		return xarErlLetPrep(alTail(bnds), outerEnv, benv2, stbl, lvl, alCons(alCat(nm, " = ", rstr), acc))
 	}
@@ -2363,7 +2394,7 @@ func xarErlLetstarLoop(bnds any, env any, stbl any, lvl any, acc any) (any, any)
 		rhs := func() any { if (pairp(b) && pairp(alTail(b))) { return alHead(alTail(b)) }; return nil }()
 		rstr, u1 := xarErlExpr(rhs, env, stbl, nil, lvl)
 		env1 := xarErlEnvWithUsed(env, u1)
-		sym, _ht, _ty := xarSplitLetLhs(lhs)
+		sym, _, _ := xarSplitLetLhs(lhs)
 		nm, env2 := xarErlAllocVar(sym, env1)
 		return xarErlLetstarLoop(alTail(bnds), env2, stbl, lvl, alCons(alCat(nm, " = ", rstr), acc))
 	}
@@ -2393,7 +2424,7 @@ func xarErlBindVarsLoop(vars any, env any, acc any) (any, any) {
 	if (vars == nil) {
 		return reverse(acc), env
 	} else {
-		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
+		sym, _, _ := xarSplitLetLhs(alHead(vars))
 		nm, env1 := xarErlAllocVar(sym, env)
 		return xarErlBindVarsLoop(alTail(vars), env1, alCons(nm, acc))
 	}
@@ -2642,7 +2673,7 @@ func xarErlRenderMatchAlts(alts any, hasG any, guard any, body any, remClauses a
 	} else {
 		pat := alHead(alts)
 		cpad := xarIndent(alWrap((lvl + 1)))
-		pstr, env1, _pv := xarErlRenderPat(pat, env, stbl, isAdt, map[any]any{})
+		pstr, env1, _ := xarErlRenderPat(pat, env, stbl, isAdt, map[any]any{})
 		if (!alTruthy(hasG)) {
 			bstr, u2 := xarErlRenderBody(body, env1, stbl, true, alWrap((lvl + 1)))
 			return xarErlRenderMatchAlts(
@@ -2755,7 +2786,7 @@ func xarErlFindWildClause(clauses any, env any, stbl any, isAdt any) any {
 	} else {
 		cl := alHead(clauses)
 		if pairp(cl) {
-			pat, hasG, _g, rawBody := xarSplitMatchClause(cl)
+			pat, hasG, _, rawBody := xarSplitMatchClause(cl)
 			if ((!alTruthy(hasG)) && alTruthy(xarErlPatIsWildP(pat, env, stbl, isAdt))) {
 				if (rawBody == nil) {
 					return []any{nil}
@@ -2778,7 +2809,7 @@ func xarErlRenderRecvAlts(alts any, hasG any, guard any, body any, wildBody any,
 	} else {
 		pat := alHead(alts)
 		cpad := xarIndent(alWrap((lvl + 1)))
-		pstr, env1, _pv := xarErlRenderPat(pat, env, stbl, isAdt, map[any]any{})
+		pstr, env1, _ := xarErlRenderPat(pat, env, stbl, isAdt, map[any]any{})
 		if (!alTruthy(hasG)) {
 			bstr, u2 := xarErlRenderBody(body, env1, stbl, true, alWrap((lvl + 1)))
 			return xarErlRenderRecvAlts(
@@ -2944,7 +2975,7 @@ func xarErlExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 		} else if alEqual(raw, "t") {
 			return alValues("true", u)
 		} else if alTruthy(xarAdtZeroFieldInP(expr, env, stbl)) {
-			_ak, _bk, vmem, _tm := xarResolveAdtVar(raw, env, stbl)
+			_, _, vmem, _ := xarResolveAdtVar(raw, env, stbl)
 			return alValues(alCat("{", xarErlAdtTag(vmem, kw), "}"), u)
 		} else if (!(xarErlLookupVarDef(raw, env) == nil)) {
 			return alValues(alCat(xarErlLookupVarDef(raw, env), "()"), u)
@@ -3008,8 +3039,8 @@ func xarErlRenderControlCall(hn string, args any, n int64, env any, stbl any, lv
 			func() any {
 				params := func() any { if pairp(args) { return alHead(args) }; return nil }()
 				rest := func() any { if (pairp(args) && pairp(alTail(args))) { return alTail(args) }; return []any{nil} }()
-				_hasRet, _retTy, body := xarSplitDefunBody(rest)
-				pnames, _pt, _pr, _pu, env1 := xarErlBindParamsEx(params, nil, env, stbl, nil, nil, nil, nil)
+				_, _, body := xarSplitDefunBody(rest)
+				pnames, _, _, _, env1 := xarErlBindParamsEx(params, nil, env, stbl, nil, nil, nil, nil)
 				bstr, u1 := xarErlRenderBody(body, env1, stbl, true, alWrap((lvl + 1)))
 				return alValues(alCat("fun(", stringJoin(pnames, ", "), ") -> ", bstr, " end"), u1)
 			}(),
@@ -3328,8 +3359,8 @@ func xarErlRenderCollectionCall(hn string, args any, n int64, env any, stbl any,
 				}
 			}(),
 		),
-		"al_str"(1, "str"),
-		"al_int"(1, "int"),
+		"al_str"(1, "str", "number-to-string", "symbol-to-string"),
+		"al_int"(1, "int", "string-to-number"),
 		(alEqual(hn, "f64") && (n == 1))(
 			func() any {
 				a0Ast := alHead(args)
@@ -3394,7 +3425,7 @@ func xarErlRenderCollectionCall(hn string, args any, n int64, env any, stbl any,
 		"al_vec_sum"(1, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
 		(xarAdtCtorHeadP(hn, env, stbl))(
 			func() any {
-				_ak, _bk, vmem, _tm := xarResolveAdtVar(hn, env, stbl)
+				_, _, vmem, _ := xarResolveAdtVar(hn, env, stbl)
 				avals, u1 := xarErlExprList(args, env, stbl, nil)
 				tag := xarErlAdtTag(vmem, kw)
 				if (avals == nil) {
@@ -3429,6 +3460,8 @@ func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 		hn,
 		n,
 		xarErlMCall(args, env, stbl),
+		(alEqual(hn, "__xar_t15_call"))(xarT15ErlRenderCall(args, env, stbl, lvl)),
+		(alEqual(hn, "__xar_t15_generic"))(xarT15ErlRenderGeneric(args, env, stbl, lvl)),
 		((!alTruthy(xarSpecialHeadP(hn))) && (!(lhit == nil)))(
 			func() any {
 				avals0, u1 := xarErlExprList(args, env, stbl, nil)

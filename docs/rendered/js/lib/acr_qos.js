@@ -1052,7 +1052,7 @@ function acr_qos__qosBusyIdForP(ws, busy, id, owner) {
   if ((ws === null)) {
     return null;
   } else if (al_truthy((() => {
-    const tsk = busy.get(head(ws));
+    const tsk = (busy.get(head(ws)) ?? null);
     return (al_bool((acr_qos__qostaskId(tsk) === id)) && al_equal(acr_qos__qostaskReplyTo(tsk), owner));
   })())) {
     return true;
@@ -1116,8 +1116,8 @@ function acr_qos__qosRemovePid(ws, w, acc) {
 /** @template A, R @param {AcrQos__QosSt<A, R>} st @param {Pid<AcrQos__QosWorkerCmd<A, R>>} w @param {bigint} id @param {R} v @param {bigint} wait @param {bigint} run @caps (!actors !try) @returns {[boolean, AcrQos__QosSt<A, R>]} */
 function acr_qos__qosComplete(st, w, id, v, wait, run) {
   const busy = acr_qos__qosstBusy(st);
-  if ((busy.has(w) && (acr_qos__qostaskId(busy.get(w)) === id))) {
-    const tk = busy.get(w);
+  if ((busy.has(w) && (acr_qos__qostaskId((busy.get(w) ?? null)) === id))) {
+    const tk = (busy.get(w) ?? null);
     const abd = acr_qos__qosstAbandoned(st);
     const lane = acr_qos__qostaskLane(tk);
     if (abd.has(id)) {
@@ -1143,7 +1143,7 @@ function acr_qos__qosComplete(st, w, id, v, wait, run) {
 function acr_qos__qosFailBusy(st, w) {
   const busy = acr_qos__qosstBusy(st);
   if (busy.has(w)) {
-    const tk = busy.get(w);
+    const tk = (busy.get(w) ?? null);
     const id = acr_qos__qostaskId(tk);
     const abd = acr_qos__qosstAbandoned(st);
     if (abd.has(id)) {
@@ -1406,7 +1406,7 @@ function acr_qos__qosSchedLoop(me, workerFn, st) {
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("exit")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
     const dead = head(tail(__xar_msg));
     if ((al_truthy(pidp(dead)) && acr_qos__qosstClasses(st).has(dead))) {
-      const cls = acr_qos__qosstClasses(st).get(dead);
+      const cls = (acr_qos__qosstClasses(st).get(dead) ?? null);
       const st1 = acr_qos__qosForgetWorker(acr_qos__qosFailBusy(st, dead), dead);
       return acr_qos__qosSchedLoop(me, workerFn, acr_qos__qosAddWorkers(st1, me, workerFn, cls, 1n));
     } else {

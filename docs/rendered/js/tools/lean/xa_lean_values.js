@@ -42,6 +42,10 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
@@ -190,8 +194,8 @@ function xalAvalPatConds(pat, sv, vmap, smap, acc) {
   } else if (symbolp(pat)) {
     if (al_eq(pat, sym("_"))) {
       return acc;
-    } else if (((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null))) {
-      const vi = vmap.get(pat);
+    } else if (((!(vmap === null)) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))) {
+      const vi = (vmap.get(pat) ?? null);
       const tag = xalDataTag(al_at(vi, 0n), al_at(vi, 1n));
       const c0 = ("(some (aTruth (aVecP " + sv + ")))");
       const c1 = ("(some (decide (aVecLen " + sv + " = AVal.int 1)))");
@@ -229,7 +233,7 @@ function xalAvalPatConds(pat, sv, vmap, smap, acc) {
       );
       return xalAvalPatVecConds(args, sv, 0n, vmap, smap, acc1);
     } else if (((!(vmap === null)) && vmap.has(hd))) {
-      const vi = vmap.get(hd);
+      const vi = (vmap.get(hd) ?? null);
       const k = xalProperListLen(al_at(vi, 2n));
       if ((!(xalProperListLen(args) === k))) {
         return cons("(some false)", acc);
@@ -241,7 +245,7 @@ function xalAvalPatConds(pat, sv, vmap, smap, acc) {
         return xalAvalPatVecConds(args, sv, 1n, vmap, smap, cons(c2, cons(c1, cons(c0, acc))));
       }
     } else if (((!(smap === null)) && smap.has(hd))) {
-      const sr = smap.get(hd);
+      const sr = (smap.get(hd) ?? null);
       const k = xalProperListLen(al_at(sr, 1n));
       if ((!(xalProperListLen(args) === k))) {
         return cons("(some false)", acc);
@@ -277,7 +281,7 @@ function xalAvalPatBinds(pat, sv, vmap, smap, bnds, bvs) {
     return cons(bnds, bvs);
   } else if (symbolp(pat)) {
     if ((al_eq(pat, sym("_")) ||
-      ((!(vmap === null)) && vmap.has(pat) && (al_at(vmap.get(pat), 2n) === null)))) {
+      ((!(vmap === null)) && vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null)))) {
       return cons(bnds, bvs);
     } else {
       return cons(cons(cons(xalLeanVar(pat), sv), bnds), cons(pat, bvs));
@@ -811,9 +815,9 @@ function xalAvalTypePredFn(ty, tenv) {
     } else {
       const s = xalUnbangTypeStr(ty);
       if (((al_equal(s, "num") || al_equal(s, "number")) && (!(smap === null)) && smap.has(ty))) {
-        return xalStructGuardPred(ty, smap.get(ty));
+        return xalStructGuardPred(ty, (smap.get(ty) ?? null));
       } else if (((al_equal(s, "num") || al_equal(s, "number")) && (!(dmap === null)) && dmap.has(ty))) {
-        const disjs = xalAvalDataTagPreds(ty, al_at(dmap.get(ty), 1n), null);
+        const disjs = xalAvalDataTagPreds(ty, al_at((dmap.get(ty) ?? null), 1n), null);
         if ((disjs === null)) {
           return "(fun _ => false)";
         } else {
@@ -821,6 +825,8 @@ function xalAvalTypePredFn(ty, tenv) {
         }
       } else if ((al_equal(s, "i64") || al_equal(s, "fixnum"))) {
         return "aIn61";
+      } else if (al_truthy(xalT15RecSymOkP(s))) {
+        return ("aIsRec_" + al_sub(s, 10n, al_len(s)));
       } else if ((al_equal(s, "int") || al_equal(s, "integer"))) {
         return "aIsInt";
       } else if ((al_equal(s, "num") || al_equal(s, "number"))) {
@@ -858,9 +864,9 @@ function xalAvalTypePredFn(ty, tenv) {
       } else if (al_equal(s, "strbuf")) {
         return "aIsStrbuf";
       } else if (((!(smap === null)) && smap.has(ty))) {
-        return xalStructGuardPred(ty, smap.get(ty));
+        return xalStructGuardPred(ty, (smap.get(ty) ?? null));
       } else if (((!(dmap === null)) && dmap.has(ty))) {
-        const disjs = xalAvalDataTagPreds(ty, al_at(dmap.get(ty), 1n), null);
+        const disjs = xalAvalDataTagPreds(ty, al_at((dmap.get(ty) ?? null), 1n), null);
         if ((disjs === null)) {
           return "(fun _ => false)";
         } else {
@@ -941,9 +947,9 @@ function xalAvalTypePredFn(ty, tenv) {
         return null;
       }
     } else if (((!(smap === null)) && smap.has(hd))) {
-      return xalStructGuardPred(hd, smap.get(hd));
+      return xalStructGuardPred(hd, (smap.get(hd) ?? null));
     } else if (((!(dmap === null)) && dmap.has(hd))) {
-      const disjs = xalAvalDataTagPreds(hd, al_at(dmap.get(hd), 1n), null);
+      const disjs = xalAvalDataTagPreds(hd, al_at((dmap.get(hd) ?? null), 1n), null);
       if ((disjs === null)) {
         return "(fun _ => false)";
       } else {
@@ -1794,11 +1800,11 @@ function xalEmitExprCall(hd, args, nf, intVars, tenv, bvars) {
       al_bool((!(vmap === null))) &&
       (
         al_bool(vmap.has(hd)) &&
-        al_bool((xalProperListLen(args) === xalProperListLen(al_at(vmap.get(hd), 2n))))
+        al_bool((xalProperListLen(args) === xalProperListLen(al_at((vmap.get(hd) ?? null), 2n))))
       )
     );
   })())) {
-    const vi = xalTenvVmap(tenv).get(hd);
+    const vi = (xalTenvVmap(tenv).get(hd) ?? null);
     const tag = xalDataTag(al_at(vi, 0n), al_at(vi, 1n));
     const es = xalEmitExprList(args, nf, intVars, tenv, bvars, null);
     const tenvV = xalTenvWithTparams(tenv, al_at(vi, 4n));
@@ -1833,7 +1839,7 @@ function xalEmitExpr(expr, nf, intVars, tenv, bvars) {
       return xalLeanVar(expr);
     } else {
       const vmap = xalTenvVmap(tenv);
-      if (((!(vmap === null)) && vmap.has(expr) && (al_at(vmap.get(expr), 2n) === null))) {
+      if (((!(vmap === null)) && vmap.has(expr) && (al_at((vmap.get(expr) ?? null), 2n) === null))) {
         return "(aUnmodelled \"nullary-ctor-fn\" AVal.nil)";
       } else {
         return xalLeanIdent(expr);
@@ -2275,7 +2281,7 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
     }
   } else if (symbolp(ty)) {
     if (((!(tpEnv === null)) && tpEnv.has(ty))) {
-      return tpEnv.get(ty);
+      return (tpEnv.get(ty) ?? null);
     } else {
       const sk = xalScalarKind(ty);
       if ((!(sk === null))) {
@@ -2294,12 +2300,12 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
           return sym("u8vec");
         } else if (al_equal(s, "list")) {
           return [sym("list"), sym("aval")];
-        } else if (((!(dmap === null)) && dmap.has(ty) && (xalDarecAllParams(dmap.get(ty)) === null))) {
+        } else if (((!(dmap === null)) && dmap.has(ty) && (xalDarecAllParams((dmap.get(ty) ?? null)) === null))) {
           return [sym("data"), ty, null];
         } else if (((!(smap === null)) &&
           smap.has(ty) &&
-          al_truthy(al_at(smap.get(ty), 3n)) &&
-          (xalSrecAllParams(smap.get(ty)) === null))) {
+          al_truthy(al_at((smap.get(ty) ?? null), 3n)) &&
+          (xalSrecAllParams((smap.get(ty) ?? null)) === null))) {
           return [sym("struct"), ty, null];
         } else {
           if (al_truthy(allowAval)) {
@@ -2368,7 +2374,7 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
         return null;
       }
     } else if (((!(dmap === null)) && dmap.has(hd))) {
-      const allPs = xalDarecAllParams(dmap.get(hd));
+      const allPs = xalDarecAllParams((dmap.get(hd) ?? null));
       if (((!(allPs === null)) &&
         (tlen === xalProperListLen(allPs)) &&
         al_truthy(xalEffArgsPureP(targs, allPs)))) {
@@ -2380,8 +2386,8 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
       } else {
         return null;
       }
-    } else if (((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)))) {
-      const allPs = xalSrecAllParams(smap.get(hd));
+    } else if (((!(smap === null)) && smap.has(hd) && al_truthy(al_at((smap.get(hd) ?? null), 3n)))) {
+      const allPs = xalSrecAllParams((smap.get(hd) ?? null));
       if (((!(allPs === null)) &&
         (tlen === xalProperListLen(allPs)) &&
         al_truthy(xalEffArgsPureP(targs, allPs)))) {
@@ -2611,9 +2617,9 @@ function xalTypeToLeanInner(ty, tpset, smap, dmap, topP) {
         } else {
           return "(List AVal)";
         }
-      } else if (((!(smap === null)) && smap.has(ty) && (xalSrecAllParams(smap.get(ty)) === null))) {
+      } else if (((!(smap === null)) && smap.has(ty) && (xalSrecAllParams((smap.get(ty) ?? null)) === null))) {
         return xalLeanTypeIdent(ty);
-      } else if (((!(dmap === null)) && dmap.has(ty) && (xalDarecAllParams(dmap.get(ty)) === null))) {
+      } else if (((!(dmap === null)) && dmap.has(ty) && (xalDarecAllParams((dmap.get(ty) ?? null)) === null))) {
         return xalLeanTypeIdent(ty);
       } else {
         return "AVal";
@@ -2655,9 +2661,9 @@ function xalTypeToLeanInner(ty, tpset, smap, dmap, topP) {
       return "AVal";
     } else if (((!(dmap === null)) &&
       dmap.has(hd) &&
-      (tlen === xalProperListLen(xalDarecAllParams(dmap.get(hd)))))) {
+      (tlen === xalProperListLen(xalDarecAllParams((dmap.get(hd) ?? null)))))) {
       const base = xalLeanTypeIdent(hd);
-      const vtargs = xalFilterTypeArgs(targs, xalDarecAllParams(dmap.get(hd)), null);
+      const vtargs = xalFilterTypeArgs(targs, xalDarecAllParams((dmap.get(hd) ?? null)), null);
       const astrs = xalTypeToLeanArgs(vtargs, tpset, smap, dmap, null);
       if ((astrs === null)) {
         return base;
@@ -2671,10 +2677,10 @@ function xalTypeToLeanInner(ty, tpset, smap, dmap, topP) {
       }
     } else if (((!(smap === null)) &&
       smap.has(hd) &&
-      al_truthy(al_at(smap.get(hd), 3n)) &&
-      (tlen === xalProperListLen(xalSrecAllParams(smap.get(hd)))))) {
+      al_truthy(al_at((smap.get(hd) ?? null), 3n)) &&
+      (tlen === xalProperListLen(xalSrecAllParams((smap.get(hd) ?? null)))))) {
       const base = xalLeanTypeIdent(hd);
-      const vtargs = xalFilterTypeArgs(targs, xalSrecAllParams(smap.get(hd)), null);
+      const vtargs = xalFilterTypeArgs(targs, xalSrecAllParams((smap.get(hd) ?? null)), null);
       const astrs = xalTypeToLeanArgs(vtargs, tpset, smap, dmap, null);
       if ((astrs === null)) {
         return base;
@@ -2719,11 +2725,11 @@ function xalTypeDecidableEqMemo(ty, tpset, smap, dmap, depth, memo) {
         return [null, memo];
       } else if (((!(smap === null)) &&
         smap.has(ty) &&
-        al_truthy(al_at(smap.get(ty), 3n)) &&
-        (xalSrecAllParams(smap.get(ty)) === null))) {
-        return xalDeclDecidableEqMemo(sym("struct"), smap.get(ty), smap, dmap, al_wrap((depth - 1n)), memo);
-      } else if (((!(dmap === null)) && dmap.has(ty) && (xalDarecAllParams(dmap.get(ty)) === null))) {
-        return xalDeclDecidableEqMemo(sym("data"), dmap.get(ty), smap, dmap, al_wrap((depth - 1n)), memo);
+        al_truthy(al_at((smap.get(ty) ?? null), 3n)) &&
+        (xalSrecAllParams((smap.get(ty) ?? null)) === null))) {
+        return xalDeclDecidableEqMemo(sym("struct"), (smap.get(ty) ?? null), smap, dmap, al_wrap((depth - 1n)), memo);
+      } else if (((!(dmap === null)) && dmap.has(ty) && (xalDarecAllParams((dmap.get(ty) ?? null)) === null))) {
+        return xalDeclDecidableEqMemo(sym("data"), (dmap.get(ty) ?? null), smap, dmap, al_wrap((depth - 1n)), memo);
       } else {
         return [true, memo];
       }
@@ -2751,10 +2757,10 @@ function xalTypeDecidableEqMemo(ty, tpset, smap, dmap, depth, memo) {
       return [true, memo];
     } else if (((!(smap === null)) &&
       smap.has(hd) &&
-      al_truthy(al_at(smap.get(hd), 3n)) &&
-      (tlen === xalProperListLen(xalSrecAllParams(smap.get(hd)))))) {
-      const vtargs = xalFilterTypeArgs(targs, xalSrecAllParams(smap.get(hd)), null);
-      const [ok, next] = xalDeclDecidableEqMemo(sym("struct"), smap.get(hd), smap, dmap, al_wrap((depth - 1n)), memo);
+      al_truthy(al_at((smap.get(hd) ?? null), 3n)) &&
+      (tlen === xalProperListLen(xalSrecAllParams((smap.get(hd) ?? null)))))) {
+      const vtargs = xalFilterTypeArgs(targs, xalSrecAllParams((smap.get(hd) ?? null)), null);
+      const [ok, next] = xalDeclDecidableEqMemo(sym("struct"), (smap.get(hd) ?? null), smap, dmap, al_wrap((depth - 1n)), memo);
       if (al_truthy(ok)) {
         return xalAllDecidableEqMemo(vtargs, tpset, smap, dmap, al_wrap((depth - 1n)), next);
       } else {
@@ -2762,9 +2768,9 @@ function xalTypeDecidableEqMemo(ty, tpset, smap, dmap, depth, memo) {
       }
     } else if (((!(dmap === null)) &&
       dmap.has(hd) &&
-      (tlen === xalProperListLen(xalDarecAllParams(dmap.get(hd)))))) {
-      const vtargs = xalFilterTypeArgs(targs, xalDarecAllParams(dmap.get(hd)), null);
-      const [ok, next] = xalDeclDecidableEqMemo(sym("data"), dmap.get(hd), smap, dmap, al_wrap((depth - 1n)), memo);
+      (tlen === xalProperListLen(xalDarecAllParams((dmap.get(hd) ?? null)))))) {
+      const vtargs = xalFilterTypeArgs(targs, xalDarecAllParams((dmap.get(hd) ?? null)), null);
+      const [ok, next] = xalDeclDecidableEqMemo(sym("data"), (dmap.get(hd) ?? null), smap, dmap, al_wrap((depth - 1n)), memo);
       if (al_truthy(ok)) {
         return xalAllDecidableEqMemo(vtargs, tpset, smap, dmap, al_wrap((depth - 1n)), next);
       } else {
@@ -2784,7 +2790,7 @@ function xalTypeDecidableEqMemo(ty, tpset, smap, dmap, depth, memo) {
  */
 function xalDeclDecidableEqMemo(tag, rec, smap, dmap, depth, memo) {
   const key = [tag, al_at(rec, 0n), depth];
-  const hit = memo.get(key);
+  const hit = (memo.get(key) ?? null);
   if ((hit === null)) {
     const [ok, next] = (
   al_eq(tag, sym("struct"))
@@ -2843,10 +2849,10 @@ function xalTyexprHasBoolP(ty, smap, dmap, depth) {
     const s = xalUnbangTypeStr(ty);
     if (al_equal(s, "bool")) {
       return true;
-    } else if (((!(smap === null)) && smap.has(ty) && al_truthy(al_at(smap.get(ty), 3n)))) {
-      return xalTyexprListHasBoolP(al_at(smap.get(ty), 2n), smap, dmap, al_wrap((depth - 1n)));
+    } else if (((!(smap === null)) && smap.has(ty) && al_truthy(al_at((smap.get(ty) ?? null), 3n)))) {
+      return xalTyexprListHasBoolP(al_at((smap.get(ty) ?? null), 2n), smap, dmap, al_wrap((depth - 1n)));
     } else if (((!(dmap === null)) && dmap.has(ty))) {
-      return xalVariantsHaveBoolP(al_at(dmap.get(ty), 1n), smap, dmap, al_wrap((depth - 1n)));
+      return xalVariantsHaveBoolP(al_at((dmap.get(ty) ?? null), 1n), smap, dmap, al_wrap((depth - 1n)));
     } else {
       return null;
     }
@@ -2904,9 +2910,9 @@ function xalKindDecidableEqP(k, smap, dmap) {
     const targs = xalKindTargs(k);
     if (((!(smap === null)) && smap.has(sn))) {
       return (
-        (!(al_truthy(xalTyexprListHasBoolP(al_at(smap.get(sn), 2n), smap, dmap, 16n))))
+        (!(al_truthy(xalTyexprListHasBoolP(al_at((smap.get(sn) ?? null), 2n), smap, dmap, 16n))))
           ? (
-            al_truthy(xalAllDecidableEqPWith(al_at(smap.get(sn), 2n), al_at(smap.get(sn), 4n), smap, dmap, 16n))
+            al_truthy(xalAllDecidableEqPWith(al_at((smap.get(sn) ?? null), 2n), al_at((smap.get(sn) ?? null), 4n), smap, dmap, 16n))
               ? xalKindListDecidableEqP(targs, smap, dmap)
               : null
           )
@@ -2920,9 +2926,9 @@ function xalKindDecidableEqP(k, smap, dmap) {
     const targs = xalKindTargs(k);
     if (((!(dmap === null)) && dmap.has(tn))) {
       return (
-        (!(al_truthy(xalVariantsHaveBoolP(al_at(dmap.get(tn), 1n), smap, dmap, 16n))))
+        (!(al_truthy(xalVariantsHaveBoolP(al_at((dmap.get(tn) ?? null), 1n), smap, dmap, 16n))))
           ? (
-            al_truthy(xalDataDecidableEqPWith(al_at(dmap.get(tn), 1n), al_at(dmap.get(tn), 2n), smap, dmap, 16n))
+            al_truthy(xalDataDecidableEqPWith(al_at((dmap.get(tn) ?? null), 1n), al_at((dmap.get(tn) ?? null), 2n), smap, dmap, 16n))
               ? xalKindListDecidableEqP(targs, smap, dmap)
               : null
           )
@@ -3298,7 +3304,7 @@ function xalVtGetMapK(vt, k) {
 
 /** Fetches a keyed association list (e.g. `<`/`<=` length relations) from the `vt` refinement environment. */
 function xalVtGetListK(vt, k) {
-  return vt.get(k);
+  return (vt.get(k) ?? null);
 }
 
 /** Tests whether a variable is statically known to be non-negative in `vt`. */
@@ -3410,7 +3416,7 @@ function xalVtGetVlenMin(vt, vsym) {
   if ((!symbolp(vsym))) {
     return 0n;
   } else {
-    const v = (xalVtGetMapK(vt, 6n)).get(vsym);
+    const v = ((xalVtGetMapK(vt, 6n)).get(vsym) ?? null);
     if ((v === null)) {
       return 0n;
     } else {
@@ -3422,7 +3428,7 @@ function xalVtGetVlenMin(vt, vsym) {
 /** Tightens the known minimum length of a vector symbol monotonically in `vt`. */
 function xalVtMarkVlenMin(vt, vsym, k) {
   const m = xalVtGetMapK(vt, 6n);
-  const cur = m.get(vsym);
+  const cur = (m.get(vsym) ?? null);
   const best = (((!(cur === null)) && (cur >= k)) ? cur : k);
   return mapPut(vt, 6n, mapPut(m, vsym, best));
 }
@@ -3432,7 +3438,7 @@ function xalVtGetVlenExact(vt, vsym) {
   if ((!symbolp(vsym))) {
     return null;
   } else {
-    return (xalVtGetMapK(vt, 11n)).get(vsym);
+    return ((xalVtGetMapK(vt, 11n)).get(vsym) ?? null);
   }
 }
 
@@ -3476,7 +3482,7 @@ function xalVtGetVlenSym(vt, vsym) {
   if ((!symbolp(vsym))) {
     return null;
   } else {
-    return (xalVtGetMapK(vt, 13n)).get(vsym);
+    return ((xalVtGetMapK(vt, 13n)).get(vsym) ?? null);
   }
 }
 
@@ -3486,7 +3492,7 @@ function xalVtLinkVlenSymLoop(keys, m, vsym, lsym, vt) {
     return vt;
   } else {
     const k = head(keys);
-    const vt1 = (((!(al_eq(k, vsym))) && al_eq(m.get(k), lsym)) ? xalVtMarkEqVlen(vt, vsym, k) : vt);
+    const vt1 = (((!(al_eq(k, vsym))) && al_eq((m.get(k) ?? null), lsym)) ? xalVtMarkEqVlen(vt, vsym, k) : vt);
     return xalVtLinkVlenSymLoop(tail(keys), m, vsym, lsym, vt1);
   }
 }
@@ -3508,7 +3514,7 @@ function xalVtGetIbound(vt, sym_2) {
   if ((!symbolp(sym_2))) {
     return cons(null, null);
   } else {
-    const b = (xalVtGetMapK(vt, 9n)).get(sym_2);
+    const b = ((xalVtGetMapK(vt, 9n)).get(sym_2) ?? null);
     const lo0 = ((b === null) ? null : head(b));
     const hi0 = ((b === null) ? null : tail(b));
     const lo1 = (((lo0 === null) && al_truthy(xalVtIsNonnegP(vt, sym_2))) ? 0n : lo0);
@@ -3543,7 +3549,7 @@ function xalMapDropVlenSymVal(keys, m, sym_2, acc) {
     return acc;
   } else {
     const k = head(keys);
-    const v = m.get(k);
+    const v = (m.get(k) ?? null);
     if ((al_eq(k, sym_2) || al_eq(v, sym_2))) {
       return xalMapDropVlenSymVal(tail(keys), m, sym_2, acc);
     } else {
@@ -3879,7 +3885,7 @@ function xalVecKnownLenRange(vexpr, vt) {
         const ex = ((!(tail(ra) === null)) ? tail(ra) : tail(rb));
         return cons(ml, ex);
       } else if ((symbolp(hd) && (xalVtGetMapK(vt, 14n)).has(hd))) {
-        const ent = (xalVtGetMapK(vt, 14n)).get(hd);
+        const ent = ((xalVtGetMapK(vt, 14n)).get(hd) ?? null);
         const fnLen = head(ent);
         const pvlens = tail(ent);
         if (((!(fnLen === null)) && al_truthy(xalCallVlensOkP(tail(vexpr), pvlens, vt, null)))) {

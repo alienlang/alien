@@ -1426,6 +1426,8 @@ def xa_air_l_retguard_fact(rg0):
             return ["kind", "vec"]
         elif al_eq(head(rg0), sym("tvec")):
             return ["kind", nth(1, rg0)]
+        elif al_truthy(xa_air_l_gk_rec_p(rg0)):
+            return ["kind", "map"]
         elif al_eq(head(rg0), sym("raw-f64-struct")):
             return ["kind", "raw-f64-struct"]
         elif al_eq(head(rg0), sym("raw-i64-struct")):

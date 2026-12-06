@@ -761,23 +761,27 @@ def xae_apply_desc_d(desc, arg_vals, genv, d: int):
             return xae_raise(("Type error: trait method " + m + " expects " + str(ar) + " arguments"))
         else:
             smap = xae_genv_structs(genv)
-            sv = nth(self, arg_vals)
-            rty = xae_trait_disp_key(tr, m, self, arg_vals, smap)
-            ty = (xae_trait_val_tyname(sv, smap) if (rty is None) else rty)
-            impl = (None if (rty is None) else xae_lookup_impl(tr, ty, smap))
-            if (impl is None):
-                return xae_raise(("Type error: type " + ty + " does not implement trait " + tr + " (calling trait method " + m + ")"))
+            trec = xae_lookup_trait(tr, smap)
+            if ((not (trec is None)) and al_truthy(xae_t15_mp_trait_p(trec))):
+                return xae_t15_disp_mp(trec, tr, m, arg_vals, smap, genv, d)
             else:
-                fn = (
-                    None
-                    if (impl.get(string_to_symbol(m)) is None)
-                    else xae_genv_bindings(genv).get(xae_impl_fn_sym(tr, ty, m))
-                )
-                if (not al_truthy(functionp(fn))):
-                    return xae_raise(("Type error: impl of trait " + tr + " for type " + ty + " defines no method " + m))
+                sv = nth(self, arg_vals)
+                rty = xae_trait_disp_key(tr, m, self, arg_vals, smap)
+                ty = (xae_trait_val_tyname(sv, smap) if (rty is None) else rty)
+                impl = (None if (rty is None) else xae_lookup_impl(tr, ty, smap))
+                if (impl is None):
+                    return xae_raise(("Type error: type " + ty + " does not implement trait " + tr + " (calling trait method " + m + ")"))
                 else:
-                    _at = xae_trait_chk_arg_tys(tr, m, ty, arg_vals, smap)
-                    return xae_apply_tail_d(fn, arg_vals, genv, d)
+                    fn = (
+                        None
+                        if (impl.get(string_to_symbol(m)) is None)
+                        else xae_genv_bindings(genv).get(xae_impl_fn_sym(tr, ty, m))
+                    )
+                    if (not al_truthy(functionp(fn))):
+                        return xae_raise(("Type error: impl of trait " + tr + " for type " + ty + " defines no method " + m))
+                    else:
+                        _at = xae_trait_chk_arg_tys(tr, m, ty, arg_vals, smap)
+                        return xae_apply_tail_d(fn, arg_vals, genv, d)
     else:
         return xae_raise("Not callable")
 
@@ -1352,36 +1356,39 @@ def xae_known_type_sym_p(sym_2):
                                                                                                     (
                                                                                                         al_equal(s, "map") or
                                                                                                         (
-                                                                                                            al_equal(s, "pid") or
+                                                                                                            al_equal(s, "record") or
                                                                                                             (
-                                                                                                                al_equal(s, "any") or
+                                                                                                                al_equal(s, "pid") or
                                                                                                                 (
-                                                                                                                    al_equal(s, "t") or
+                                                                                                                    al_equal(s, "any") or
                                                                                                                     (
-                                                                                                                        al_equal(s, "nil") or
+                                                                                                                        al_equal(s, "t") or
                                                                                                                         (
-                                                                                                                            al_equal(s, "_") or
+                                                                                                                            al_equal(s, "nil") or
                                                                                                                             (
-                                                                                                                                al_equal(s, "list") or
+                                                                                                                                al_equal(s, "_") or
                                                                                                                                 (
-                                                                                                                                    al_equal(s, "pair") or
+                                                                                                                                    al_equal(s, "list") or
                                                                                                                                     (
-                                                                                                                                        al_equal(s, "fn") or
+                                                                                                                                        al_equal(s, "pair") or
                                                                                                                                         (
-                                                                                                                                            al_equal(s, "function") or
+                                                                                                                                            al_equal(s, "fn") or
                                                                                                                                             (
-                                                                                                                                                al_equal(s, "values") or
+                                                                                                                                                al_equal(s, "function") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(s, "future") or
+                                                                                                                                                    al_equal(s, "values") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(s, "tuple") or
+                                                                                                                                                        al_equal(s, "future") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(s, "?") or
+                                                                                                                                                            al_equal(s, "tuple") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(s, "struct") or
+                                                                                                                                                                al_equal(s, "?") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(s, "data") or
-                                                                                                                                                                    (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                                    al_equal(s, "struct") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(s, "data") or
+                                                                                                                                                                        (al_equal(s, "type") or (al_equal(s, "module") or al_equal(s, "import")))
+                                                                                                                                                                    )
                                                                                                                                                                 )
                                                                                                                                                             )
                                                                                                                                                         )
@@ -1544,12 +1551,15 @@ def xae_type_fbip_base_p(s):
         (
             al_equal(s, "map") or
             (
-                al_equal(s, "strbuf") or
+                al_equal(s, "record") or
                 (
-                    al_equal(s, "i64-vec") or
+                    al_equal(s, "strbuf") or
                     (
-                        al_equal(s, "f64-vec") or
-                        (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                        al_equal(s, "i64-vec") or
+                        (
+                            al_equal(s, "f64-vec") or
+                            (al_equal(s, "f32-vec") or (al_equal(s, "i32-vec") or al_equal(s, "u8-vec")))
+                        )
                     )
                 )
             )
@@ -2033,7 +2043,9 @@ def xae_parse_tparams_loop(ps, nstr, seen, acc):
         else:
             raw = str(p)
             low = string_downcase(raw)
-            if (al_num_eq(al_len(raw), 0) or (string_find(raw, "/", 0) >= 0)):
+            if al_truthy(xae_t15_kw_sym_p(low)):
+                return xae_raise(("Type error: keyword " + low + " is not a type parameter"))
+            elif (al_num_eq(al_len(raw), 0) or (string_find(raw, "/", 0) >= 0)):
                 return xae_raise(("Type error: invalid type parameter " + raw + " in " + nstr))
             elif al_num_eq(al_at(raw, 0), 33):
                 base = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
@@ -2091,11 +2103,11 @@ def xae_parse_tcon_entry(p, nstr: str, seen):
         else:
             return (low, xae_parse_tcon_traits(tail(p), nstr, low, {}, None))
 
-# Validates generic type parameters, `(a Trait ...)` trait constraints, and !-prefixed effect parameters in a
-# def/defun header, returning (values tparams eparams constraints).
+# Validates generic type parameters, `(a Trait ...)` trait constraints, `:where` constraints, and `!`-prefixed effect
+# parameters in a def/defun header, returning (values tparams eparams constraints where-constraints).
 def xae_parse_fn_tparams_loop(ps, nstr, seen, tpacc, epacc, cacc):
     if (ps is None):
-        return (reverse(tpacc), reverse(epacc), reverse(cacc))
+        return (reverse(tpacc), reverse(epacc), reverse(cacc), None)
     else:
         p = head(ps)
         if pairp(p):
@@ -2106,7 +2118,12 @@ def xae_parse_fn_tparams_loop(ps, nstr, seen, tpacc, epacc, cacc):
         else:
             raw = str(p)
             low = string_downcase(raw)
-            if (al_num_eq(al_len(raw), 0) or (string_find(raw, "/", 0) >= 0)):
+            if al_equal(low, ":where"):
+                wc = xae_t15_parse_where_tail(tail(ps), nstr, seen)
+                return (reverse(tpacc), reverse(epacc), reverse(cacc), wc)
+            elif al_truthy(xae_t15_kw_sym_p(low)):
+                return xae_raise(("Type error: keyword " + low + " is not a type parameter"))
+            elif (al_num_eq(al_len(raw), 0) or (string_find(raw, "/", 0) >= 0)):
                 return xae_raise(("Type error: invalid type parameter " + raw + " in " + nstr))
             elif al_num_eq(al_at(raw, 0), 33):
                 base = (al_sub(low, 1, al_len(low)) if (al_len(low) > 1) else "")
@@ -2130,12 +2147,16 @@ def xae_parse_fn_tparams_loop(ps, nstr, seen, tpacc, epacc, cacc):
 # Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams).
 def xae_parse_type_hdr(hdr, errpfx):
     if (symbolp(hdr) and (not (hdr is None))):
-        return [string_downcase(str(hdr)), 0, None]
+        raw = str(hdr)
+        _chk = xae_t15_chk_decl_type_name(raw, errpfx)
+        return [string_downcase(raw), 0, None]
     elif (pairp(hdr) and
         (xae_proper_list_len_loop(hdr, 0) >= 0) and
         symbolp(head(hdr)) and
         (not (head(hdr) is None))):
-        nstr = string_downcase(str(head(hdr)))
+        raw = str(head(hdr))
+        _chk = xae_t15_chk_decl_type_name(raw, errpfx)
+        nstr = string_downcase(raw)
         if (not pairp(tail(hdr))):
             return xae_raise(("Type error: generic " + nstr + " expects at least 1 type parameter"))
         else:
@@ -2153,11 +2174,11 @@ def xae_def_hdr_name(hdr):
     else:
         return None
 
-# Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ...)) into
-# #(name-sym tparams tpset eparams effset constraints).
+# Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ... [:where ...])) into
+# #(name-sym tparams tpset eparams effset constraints where-constraints).
 def xae_parse_fn_hdr(hdr):
     if (symbolp(hdr) and (not (hdr is None))):
-        return [hdr, None, {}, None, {}, None]
+        return [hdr, None, {}, None, {}, None, None]
     elif pairp(hdr):
         if (xae_proper_list_len_loop(hdr, 0) < 0):
             return xae_raise("Type error: malformed generic function header")
@@ -2167,8 +2188,10 @@ def xae_parse_fn_hdr(hdr):
             return xae_raise(("Type error: generic " + string_downcase(str(head(hdr))) + " expects at least 1 type parameter"))
         else:
             nstr = string_downcase(str(head(hdr)))
-            tps, eps, cns = xae_parse_fn_tparams_loop(tail(hdr), nstr, {}, None, None, None)
-            return [head(hdr), tps, xae_tparam_set(tps, {}), eps, xae_tparam_set(eps, {}), cns]
+            tps, eps, cns, wcons = xae_parse_fn_tparams_loop(tail(hdr), nstr, {}, None, None, None)
+            tpset = xae_tparam_set(tps, {})
+            cns2 = xae_t15_merge_unary_wcons(wcons, tpset, cns)
+            return [head(hdr), tps, tpset, eps, xae_tparam_set(eps, {}), cns2, wcons]
     else:
         return xae_raise("defun requires name, params, and body")
 

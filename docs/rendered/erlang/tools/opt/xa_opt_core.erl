@@ -401,18 +401,21 @@ xao_fn_hdr_params_valid_loop(Xs, Seen) ->
                     Low = string:lowercase(al_str(P)),
                     case (al_len(Low) =:= 0) of
                         true -> nil;
-                        false -> case al_truthy(xao_str_has_slash(Low)) of
+                        false -> case (al_at(Low, 0) =:= 58) of
                             true -> nil;
-                            false -> case maps:is_key(Low, Seen) of
+                            false -> case al_truthy(xao_str_has_slash(Low)) of
                                 true -> nil;
-                                false -> case (al_at(Low, 0) =:= 33) of
-                                    true -> case ((not al_truthy(Cstr)) andalso al_truthy(xao_eparam_sym_p(P))) of
-                                        true -> xao_fn_hdr_params_valid_loop(al_cdr(Xs), al_put(Seen, Low, true));
-                                        false -> nil
-                                    end;
-                                    false -> case al_truthy(xao_reserved_type_alias_name_p(Low)) of
-                                        true -> nil;
-                                        false -> xao_fn_hdr_params_valid_loop(al_cdr(Xs), al_put(Seen, Low, true))
+                                false -> case maps:is_key(Low, Seen) of
+                                    true -> nil;
+                                    false -> case (al_at(Low, 0) =:= 33) of
+                                        true -> case ((not al_truthy(Cstr)) andalso al_truthy(xao_eparam_sym_p(P))) of
+                                            true -> xao_fn_hdr_params_valid_loop(al_cdr(Xs), al_put(Seen, Low, true));
+                                            false -> nil
+                                        end;
+                                        false -> case al_truthy(xao_reserved_type_alias_name_p(Low)) of
+                                            true -> nil;
+                                            false -> xao_fn_hdr_params_valid_loop(al_cdr(Xs), al_put(Seen, Low, true))
+                                        end
                                     end
                                 end
                             end
@@ -442,7 +445,7 @@ xao_fn_hdr_filter_params_loop(Xs, WantEff, Acc) ->
     end.
 
 %% Validate a def/def-/defun/defun-local header: a non-empty symbol or (name p1 ...) of unique type, constrained
-%% `(tyvar TraitName)`, and effect params.
+%% `(tyvar TraitName)`, and effect params, optionally followed by a non-empty Wave-T15 `:where` constraint tail.
 xao_fn_hdr_valid_p(Hdr) ->
     case (al_truthy(xao_non_nil_sym_p(Hdr)) andalso (al_len(al_str(Hdr)) > 0)) of
         true -> true;
@@ -451,7 +454,9 @@ xao_fn_hdr_valid_p(Hdr) ->
             al_truthy(xao_non_nil_sym_p(al_car(Hdr))) andalso
             (al_len(al_str(al_car(Hdr))) > 0) andalso
             al_pairp(al_cdr(Hdr)) andalso
-            al_truthy(xao_fn_hdr_params_valid_loop(al_cdr(Hdr), #{}))) of
+            al_pairp(xao_t15_hdr_pre(al_cdr(Hdr))) andalso
+            al_truthy(xao_fn_hdr_params_valid_loop(xao_t15_hdr_pre(al_cdr(Hdr)), #{})) andalso
+            al_truthy(xao_t15_hdr_where_ok_p(al_cdr(Hdr)))) of
             true -> true;
             false -> nil
         end
@@ -472,14 +477,14 @@ xao_fn_hdr_name(Hdr) ->
 %% parameterized function header, or nil.
 xao_fn_hdr_tparams(Hdr) ->
     case ((is_list(Hdr) andalso Hdr =/= []) andalso al_truthy(xao_fn_hdr_valid_p(Hdr))) of
-        true -> xao_fn_hdr_filter_params_loop(al_cdr(Hdr), nil, nil);
+        true -> xao_fn_hdr_filter_params_loop(xao_t15_hdr_pre(al_cdr(Hdr)), nil, nil);
         false -> nil
     end.
 
 %% Extract !e effect parameters from a parameterized function header, or nil.
 xao_fn_hdr_eparams(Hdr) ->
     case ((is_list(Hdr) andalso Hdr =/= []) andalso al_truthy(xao_fn_hdr_valid_p(Hdr))) of
-        true -> xao_fn_hdr_filter_params_loop(al_cdr(Hdr), true, nil);
+        true -> xao_fn_hdr_filter_params_loop(xao_t15_hdr_pre(al_cdr(Hdr)), true, nil);
         false -> nil
     end.
 

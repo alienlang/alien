@@ -1237,7 +1237,7 @@ export function xaDwcRecordEdge(pending: unknown, ev: unknown, fnlen: unknown, p
     return cons(pending, null);
   } else {
     const st = ((xaDwcPkKind(tail(ev)) === 18n) ? (al_truthy(a64) ? xaDwcStEntryA64() : xaDwcStEntry()) : out);
-    const old = pending.get(tg);
+    const old = (pending.get(tg) ?? null);
     const nw = ((old === null) ? st : xaDwcMerge(old, st));
     if (((!(old === null)) && (old === nw))) {
       return cons(pending, null);
@@ -1383,7 +1383,7 @@ export function xaDwcSweep(pts: unknown, evs: unknown, all: unknown, pending: un
     return [ops, pending, changed];
   } else {
     const p = head(pts);
-    const in0 = xaDwcJoinIn(cur, pending.get(p));
+    const in0 = xaDwcJoinIn(cur, (pending.get(p) ?? null));
     const in_ = ((in0 < 0n) ? xaDwcStWeak(body) : in0);
     const rule = xaDwcRule(in_);
     const moved = al_bool((!(rule === prev)));

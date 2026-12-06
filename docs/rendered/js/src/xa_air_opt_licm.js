@@ -266,7 +266,7 @@ function xaAirOptLicmTagP(items, key) {
 
 /** Fact list of an SSA value from the value table, or nil. */
 function xaAirOptLicmFactsOf(vn, valtbl) {
-  const e = ((valtbl === null) ? null : valtbl.get(vn));
+  const e = ((valtbl === null) ? null : (valtbl.get(vn) ?? null));
   if (pairp(e)) {
     return nth(2n, e);
   } else {
@@ -276,7 +276,7 @@ function xaAirOptLicmFactsOf(vn, valtbl) {
 
 /** Type of an SSA value from the value table, or nil. */
 function xaAirOptLicmTypeOf(vn, valtbl) {
-  const e = ((valtbl === null) ? null : valtbl.get(vn));
+  const e = ((valtbl === null) ? null : (valtbl.get(vn) ?? null));
   if (pairp(e)) {
     return nth(1n, e);
   } else {
@@ -377,7 +377,7 @@ function xaAirOptLicmBeSuccs(ss, b, idom, hm) {
     return hm;
   } else if (al_truthy(xaAirVDomP(head(ss), b, idom))) {
     const h = head(ss);
-    return xaAirOptLicmBeSuccs(tail(ss), b, idom, mapPut(hm, h, cons(b, hm.get(h))));
+    return xaAirOptLicmBeSuccs(tail(ss), b, idom, mapPut(hm, h, cons(b, (hm.get(h) ?? null))));
   } else {
     return xaAirOptLicmBeSuccs(tail(ss), b, idom, hm);
   }
@@ -423,7 +423,7 @@ function xaAirOptLicmBodyWl(wl, body, predsM, rn) {
     return xaAirOptLicmBodyWl(tail(wl), body, predsM, rn);
   } else {
     const b = head(wl);
-    return xaAirOptLicmBodyWl(xaAirOptLicmPushPreds(predsM.get(b), rn, tail(wl)), mapPut(body, b, true), predsM, rn);
+    return xaAirOptLicmBodyWl(xaAirOptLicmPushPreds((predsM.get(b) ?? null), rn, tail(wl)), mapPut(body, b, true), predsM, rn);
   }
 }
 
@@ -484,7 +484,7 @@ function xaAirOptLicmSummary(bids, bm, blocks, sum_2) {
     return sum_2;
   } else {
     const b = head(bids);
-    const insts = bm.get(b);
+    const insts = (bm.get(b) ?? null);
     const term = xaAirBlkTerm(al_vec_ref(blocks, b));
     const tinfo = ((term === null) ? null : xaAirOpInfo(xaAirOptLicmOpstr(xaAirTermOp(term))));
     const tbar = (al_bool((tinfo === null)) || al_bool((!(nth(4n, tinfo) === 0n))));
@@ -601,7 +601,7 @@ function xaAirOptLicmParamHasP(params, vn) {
  * parameter list or instruction found there in the original blocks really defines `vn`; nil otherwise.
  */
 function xaAirOptLicmSite(vn, valtbl, blocks) {
-  const e = ((valtbl === null) ? null : valtbl.get(vn));
+  const e = ((valtbl === null) ? null : (valtbl.get(vn) ?? null));
   if ((!(pairp(e) &&
     numberp(nth(3n, e)) &&
     numberp(nth(4n, e)) &&
@@ -633,7 +633,7 @@ function xaAirOptLicmSite(vn, valtbl, blocks) {
 /** Defining block of `vn`: the preheader it was hoisted into, else its validated site, else nil (loop variant). */
 function xaAirOptLicmDblk(vn, cx) {
   if ((al_vec_ref(cx, 1n)).has(vn)) {
-    return (al_vec_ref(cx, 1n)).get(vn);
+    return ((al_vec_ref(cx, 1n)).get(vn) ?? null);
   } else {
     const site = xaAirOptLicmSite(vn, al_vec_ref(cx, 3n), al_vec_ref(cx, 4n));
     if ((site === null)) {
@@ -669,7 +669,7 @@ function xaAirOptLicmMapOpnd(a, cx, sel) {
     const vn = nth(1n, a);
     const ps = al_vec_ref(cx, 2n);
     if (ps.has(vn)) {
-      return ps.get(vn);
+      return (ps.get(vn) ?? null);
     } else if (sel.has(vn)) {
       return a;
     } else if (al_truthy(xaAirOptLicmOutsideP(vn, cx))) {
@@ -877,7 +877,7 @@ function xaAirOptLicmSelBlks(bids, hdr, bm, blocks, cx, st) {
     return st;
   } else {
     const b = head(bids);
-    const insts = bm.get(b);
+    const insts = (bm.get(b) ?? null);
     const cold = xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, b)), "cold");
     return xaAirOptLicmSelBlks(tail(bids), hdr, bm, blocks, cx, xaAirOptLicmSelInsts(insts, 0n, al_len(insts), cx, st, al_bool((b === hdr)), cold));
   }
@@ -966,7 +966,7 @@ function xaAirOptLicmDropBlks(bids, bm, hs) {
   if ((bids === null)) {
     return bm;
   } else {
-    const insts = bm.get(head(bids));
+    const insts = (bm.get(head(bids)) ?? null);
     return xaAirOptLicmDropBlks(tail(bids), mapPut(bm, head(bids), xaAirOptLicmDropInsts(insts, 0n, al_len(insts), hs, null, null)), hs);
   }
 }
@@ -992,15 +992,15 @@ function xaAirOptLicmVecAppend(v, i, n, tail_2, acc) {
 
 /** Loop analysis for header `h`: `(bids pre ps sp mem bar)` with pre = preheader id, 'entry or nil (not transformable). */
 function xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl) {
-  const body = xaAirOptLicmBodyWl(hm.get(h), mapPut(new Map(), h, true), predsM, rn);
+  const body = xaAirOptLicmBodyWl((hm.get(h) ?? null), mapPut(new Map(), h, true), predsM, rn);
   const bids = xaAirOptLicmBodyOrder(rpo, body, null);
-  const outs = xaAirOptLicmOutsidePreds(predsM.get(h), body, null);
+  const outs = xaAirOptLicmOutsidePreds((predsM.get(h) ?? null), body, null);
   const entryP = al_bool((h === 0n));
   const pre = (al_truthy(entryP) ? ((outs === null) ? sym("entry") : null) : ((pairp(outs) && (tail(outs) === null)) ? head(outs) : null));
   const sum_2 = xaAirOptLicmSummary(bids, bm, blocks, [null, null, null]);
   const hblk = al_vec_ref(blocks, h);
   const hname = xaAirBlkName(hblk);
-  const latchArgs = xaAirOptLicmEdgeArgs(hm.get(h), blocks, hname, null);
+  const latchArgs = xaAirOptLicmEdgeArgs((hm.get(h) ?? null), blocks, hname, null);
   const preArgs = (numberp(pre) ? xaAirOptLicmEdgeArgs([pre], blocks, hname, null) : null);
   const ps = (
     ((pre === null) || al_truthy(nth(2n, sum_2)))
@@ -1041,7 +1041,7 @@ function xaAirOptLicmOne(h, hm, predsM, rn, rpo, blocks, blkidx, valtbl, gs) {
       if (al_eq(pre, sym("entry"))) {
         return [bm1, dm, kept, cnt];
       } else {
-        const pv = bm1.get(pre);
+        const pv = (bm1.get(pre) ?? null);
         return [
           mapPut(bm1, pre, xaAirOptLicmVecAppend(pv, 0n, al_len(pv), kept, null)),
           xaAirOptLicmMoveDefs(kept, pre, dm),
@@ -1079,7 +1079,7 @@ function xaAirOptLicmBlksFromBm(blocks, b, nb, bm, acc) {
     return reverse(acc);
   } else {
     const blk = al_vec_ref(blocks, b);
-    const insts = bm.get(b);
+    const insts = (bm.get(b) ?? null);
     const nblk = (
       al_eq(insts, xaAirBlkInsts(blk))
         ? blk

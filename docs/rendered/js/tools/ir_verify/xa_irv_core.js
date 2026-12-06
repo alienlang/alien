@@ -705,7 +705,7 @@ function xavMapUnionKeys(ks, src, dst) {
     return dst;
   } else {
     const key = head(ks);
-    return xavMapUnionKeys(tail(ks), src, (dst.has(key) ? dst : mapPut(dst, key, src.get(key))));
+    return xavMapUnionKeys(tail(ks), src, (dst.has(key) ? dst : mapPut(dst, key, (src.get(key) ?? null))));
   }
 }
 
@@ -821,7 +821,7 @@ function xavRsGet(rs, off) {
         if ((al_len(ov) === 0n)) {
           return null;
         } else {
-          return ov.get(off);
+          return (ov.get(off) ?? null);
         }
       }
     } else if (numberp(rs)) {
@@ -835,7 +835,7 @@ function xavRsGet(rs, off) {
         if ((al_len(ov) === 0n)) {
           return null;
         } else {
-          return ov.get(off);
+          return (ov.get(off) ?? null);
         }
       }
     } else {
@@ -843,7 +843,7 @@ function xavRsGet(rs, off) {
       if ((al_len(ov) === 0n)) {
         return null;
       } else {
-        return ov.get(off);
+        return (ov.get(off) ?? null);
       }
     }
   } else if (numberp(rs)) {
@@ -853,7 +853,7 @@ function xavRsGet(rs, off) {
     if ((al_len(ov) === 0n)) {
       return null;
     } else {
-      return ov.get(off);
+      return (ov.get(off) ?? null);
     }
   }
 }
@@ -916,7 +916,7 @@ function xavRsPut(rs, off, val) {
         ? xavRsSetLane(w1a, al_wrap(((al_wrap((-16n - off)) >> 3n) - 19n)), 0n)
         : w1a
     );
-    const oldv = ((al_len(ov) === 0n) ? null : ov.get(off));
+    const oldv = ((al_len(ov) === 0n) ? null : (ov.get(off) ?? null));
     if (((w0 === w0a) && (w1 === w1a) && al_eq(oldv, val))) {
       return rs;
     } else {
@@ -1011,8 +1011,8 @@ function xavRslotsMergeLeft(ks, a, b) {
     return a;
   } else {
     const k = head(ks);
-    const old = a.get(k);
-    const v = xavRslotsMergeVal(old, b.get(k));
+    const old = (a.get(k) ?? null);
+    const v = xavRslotsMergeVal(old, (b.get(k) ?? null));
     return xavRslotsMergeLeft(tail(ks), (al_eq(v, old) ? a : ((v === null) ? mapDel(a, k) : mapPut(a, k, v))), b);
   }
 }
@@ -1024,7 +1024,7 @@ function xavRslotsMergeRight(ks, origA, acc, b) {
     return acc;
   } else {
     const k = head(ks);
-    const v = (origA.has(k) ? null : xavRslotsMergeVal(null, b.get(k)));
+    const v = (origA.has(k) ? null : xavRslotsMergeVal(null, (b.get(k) ?? null)));
     return xavRslotsMergeRight(tail(ks), origA, ((v === null) ? acc : mapPut(acc, k, v)), b);
   }
 }
@@ -1037,7 +1037,7 @@ function xavRslotsOvEqLoop(ks, a, b) {
     return true;
   } else if (al_truthy((() => {
     const k = head(ks);
-    return (al_bool(b.has(k)) && al_eq(a.get(k), b.get(k)));
+    return (al_bool(b.has(k)) && al_eq((a.get(k) ?? null), (b.get(k) ?? null)));
   })())) {
     return xavRslotsOvEqLoop(tail(ks), a, b);
   } else {
@@ -2064,7 +2064,7 @@ function xavCallClobberMasks(lbl, rtTbls, fnMvMin) {
   } else if (xmmPres.has(lbl)) {
     return [4038n, 1n, 0n, 0n];
   } else if (xmmPart.has(lbl)) {
-    return [4038n, 1n, xmmPart.get(lbl), 0n];
+    return [4038n, 1n, (xmmPart.get(lbl) ?? null), 0n];
   } else {
     return [4038n, 1n, 65535n, 0n];
   }
@@ -2716,7 +2716,7 @@ function xavCollectJtblSuccsLoop(llist, armPfx, defLbl, l2b, acc) {
   } else {
     const lbl = head(llist);
     if ((stringp(lbl) && (al_truthy(xavStrStartsWithP(lbl, armPfx)) || al_equal(lbl, defLbl)))) {
-      const b = l2b.get(xavLblKey(lbl));
+      const b = (l2b.get(xavLblKey(lbl)) ?? null);
       return xavCollectJtblSuccsLoop(tail(llist), armPfx, defLbl, l2b, cons(b, acc));
     } else {
       return xavCollectJtblSuccsLoop(tail(llist), armPfx, defLbl, l2b, acc);
@@ -2752,7 +2752,7 @@ function xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName) {
   if (((op === 7n) || (op === 8n))) {
     const k = xavLblKey(xavI1(ins));
     if (l2b.has(k)) {
-      return [[l2b.get(k)], null, null];
+      return [[(l2b.get(k) ?? null)], null, null];
     } else {
       return [null, null, null];
     }
@@ -2762,7 +2762,7 @@ function xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName) {
     } else {
       const k = xavLblKey(xavI2(ins));
       if (l2b.has(k)) {
-        return [cons(l2b.get(k), fall), null, null];
+        return [cons((l2b.get(k) ?? null), fall), null, null];
       } else {
         return [fall, null, null];
       }

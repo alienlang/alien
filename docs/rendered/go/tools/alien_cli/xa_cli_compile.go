@@ -115,12 +115,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -140,9 +164,11 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 
@@ -3110,15 +3136,15 @@ func xacLeanSkipStr(s string, i int64, n int64) int64 {
 // Scan inside an interpolated Lean 4 s!"..." string until closing quote or an embedded '{' expression.
 func xacLeanSkipInterpStr(s string, i int64, n int64) struct{ Head bool; Tail int64 } {
 	if (i >= n) {
-		return alCons(nil, n)
+		return struct{ Head bool; Tail int64 }{Head: nil, Tail: n}
 	} else {
 		c := alAt(s, i)
 		if (c == 34) {
-			return alCons(nil, alWrap((i + 1)))
+			return struct{ Head bool; Tail int64 }{Head: nil, Tail: alWrap((i + 1))}
 		} else if (c == 92) {
 			return xacLeanSkipInterpStr(s, alWrap((i + 2)), n)
 		} else if (c == 123) {
-			return alCons(true, alWrap((i + 1)))
+			return struct{ Head bool; Tail int64 }{Head: true, Tail: alWrap((i + 1))}
 		} else {
 			return xacLeanSkipInterpStr(s, alWrap((i + 1)), n)
 		}
@@ -3130,7 +3156,7 @@ func xacLeanCountHashes(s string, i int64, n int64, cnt int64) struct{ Head int6
 	if ((i < n) && (alAt(s, i) == 35)) {
 		return xacLeanCountHashes(s, alWrap((i + 1)), n, alWrap((cnt + 1)))
 	} else {
-		return alCons(cnt, i)
+		return struct{ Head int64; Tail int64 }{Head: cnt, Tail: i}
 	}
 }
 

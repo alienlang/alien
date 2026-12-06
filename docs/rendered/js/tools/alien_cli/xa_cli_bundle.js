@@ -243,7 +243,7 @@ function xacMayHaveDefmacroP(s) {
 /** @param {XacOpts} opts @caps (!fs-ro !exec !try) @returns {boolean} */
 function xacMacroCacheEnabledP(opts) {
   return (
-    al_bool((!al_truthy(opts.get("no-macro-cache")))) &&
+    al_bool((!(al_truthy((opts.get("no-macro-cache") ?? null))))) &&
     (
       al_bool((!(al_equal(xacGetenv("ALIEN_NO_MACRO_CACHE"), "1")))) &&
       (
@@ -1063,7 +1063,7 @@ function xacFindBadOptKey(ks, opts, allowedP) {
     return null;
   } else {
     const k = head(ks);
-    if (((!(opts.get(k) === null)) && (!al_truthy(allowedP(k))))) {
+    if (((!((opts.get(k) ?? null) === null)) && (!al_truthy(allowedP(k))))) {
       return k;
     } else {
       return xacFindBadOptKey(tail(ks), opts, allowedP);
@@ -1142,7 +1142,7 @@ function xacValidateExpandOut(opts, outP, compiler) {
 /** Handle --expand-macros: bundle imports, run xa-expand-program-source in the compiler, and emit to stdout or --out. */
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacDoExpandMacros(opts, selfDir, t0) {
-  const fileP = opts.get("file");
+  const fileP = (opts.get("file") ?? null);
   const confErr = xacExpandMacrosConflictErr(opts);
   if ((!(confErr === null))) {
     return xacErrOpts(opts, "expand-macros", confErr, 1n, t0);
@@ -1166,7 +1166,7 @@ function xacDoExpandMacros(opts, selfDir, t0) {
         ),
         (compiler(xacBundleCompiler(opts, selfDir, bpair)))(),
         (() => {
-          const outP = opts.get("lean-out");
+          const outP = (opts.get("lean-out") ?? null);
           const oerr = xacValidateExpandOut(opts, outP, compiler);
           if ((!(oerr === null))) {
             xacCleanupBundle(bpair);
@@ -1186,7 +1186,7 @@ function xacDoExpandMacros(opts, selfDir, t0) {
             const nrc = xacNormRc(rc);
             xacCleanupBundle(bpair);
             if ((!(rc === 0n))) {
-              if (al_truthy(opts.get("json"))) {
+              if (al_truthy((opts.get("json") ?? null))) {
                 return xacEmitJsonErr("expand-macros", xacPickErrMsg(out, err, "macro expansion failed"), nrc, t0);
               } else {
                 xacForwardIo(out, err);
@@ -1211,7 +1211,7 @@ function xacDoExpandMacros(opts, selfDir, t0) {
                   1n,
                   t0
                 );
-              } else if (al_truthy(opts.get("json"))) {
+              } else if (al_truthy((opts.get("json") ?? null))) {
                 print(
                   bytesConcat(
                     [
@@ -1296,18 +1296,18 @@ function xacEmitAirBadKey(ks, opts) {
 /** Reject mutually exclusive or unsupported flag combinations with --emit-air / --emit-air-l. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacEmitAirConflictErr(opts) {
-  if ((al_truthy(opts.get("emit-air")) && al_truthy(opts.get("emit-air-l")))) {
+  if ((al_truthy((opts.get("emit-air") ?? null)) && al_truthy((opts.get("emit-air-l") ?? null)))) {
     return "--emit-air and --emit-air-l are mutually exclusive";
-  } else if ((!(opts.get("manifest") === null))) {
+  } else if ((!((opts.get("manifest") ?? null) === null))) {
     return "--emit-air/--emit-air-l does not support --aln-manifest (use --file <path>)";
-  } else if (al_truthy(xacHasBadCtrlP(opts.get("caps")))) {
+  } else if (al_truthy(xacHasBadCtrlP((opts.get("caps") ?? null)))) {
     return "unsafe control character in --caps";
   } else {
     const badk = xacEmitAirBadKey(mapKeys(opts), opts);
     if ((badk === null)) {
       return null;
     } else {
-      return ((al_truthy(opts.get("emit-air-l")) ? "--emit-air-l" : "--emit-air") + " cannot be combined with " + xacFlagForKey(opts, badk));
+      return ((al_truthy((opts.get("emit-air-l") ?? null)) ? "--emit-air-l" : "--emit-air") + " cannot be combined with " + xacFlagForKey(opts, badk));
     }
   }
 }
@@ -1316,15 +1316,15 @@ function xacEmitAirConflictErr(opts) {
 /** @param {XacOpts} opts @returns {string} */
 function xacEmitAirArgsStr(opts) {
   const capsStr = al_map_get_or(opts, "caps", "all");
-  return ("(" + xacLispStr(capsStr) + " " + (al_truthy(opts.get("shake")) ? "t " : "nil ") + (al_truthy(opts.get("o2")) ? "t)" : "nil)"));
+  return ("(" + xacLispStr(capsStr) + " " + (al_truthy((opts.get("shake") ?? null)) ? "t " : "nil ") + (al_truthy((opts.get("o2") ?? null)) ? "t)" : "nil)"));
 }
 
 /** Handle --emit-air and --emit-air-l: bundle imports, invoke the compiler's AIR text emitter, and write stdout or --out. */
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacDoEmitAir(opts, selfDir, t0) {
-  const isL = opts.get("emit-air-l");
+  const isL = (opts.get("emit-air-l") ?? null);
   const stage = (al_truthy(isL) ? "emit-air-l" : "emit-air");
-  const fileP = opts.get("file");
+  const fileP = (opts.get("file") ?? null);
   const confErr = xacEmitAirConflictErr(opts);
   if ((!(confErr === null))) {
     return xacErrOpts(opts, stage, confErr, 1n, t0);
@@ -1348,7 +1348,7 @@ function xacDoEmitAir(opts, selfDir, t0) {
         ),
         (compiler(xacBundleCompiler(opts, selfDir, bpair)))(),
         (() => {
-          const outP = opts.get("lean-out");
+          const outP = (opts.get("lean-out") ?? null);
           const oerr = xacValidateExpandOut(opts, outP, compiler);
           if ((!(oerr === null))) {
             xacCleanupBundle(bpair);
@@ -1356,7 +1356,7 @@ function xacDoEmitAir(opts, selfDir, t0) {
           } else {
             const entry = (al_truthy(isL) ? "xa-emit-air-l-text" : "xa-emit-air-text");
             const cmd0 = [compiler, "--call", entry, "--aln-file-arg", workPath, "--args", xacEmitAirArgsStr(opts), "--raw"];
-            const cmd = (al_truthy(opts.get("strict-types")) ? append(cmd0, ["--strict-types"]) : cmd0);
+            const cmd = (al_truthy((opts.get("strict-types") ?? null)) ? append(cmd0, ["--strict-types"]) : cmd0);
             const ex = sysExec(cmd, "");
             const rc = nth(0n, ex);
             const out = nth(1n, ex);
@@ -1364,7 +1364,7 @@ function xacDoEmitAir(opts, selfDir, t0) {
             const nrc = xacNormRc(rc);
             xacCleanupBundle(bpair);
             if ((!(rc === 0n))) {
-              if (al_truthy(opts.get("json"))) {
+              if (al_truthy((opts.get("json") ?? null))) {
                 return xacEmitJsonErr(stage, xacPickErrMsg(out, err, "AIR emission failed"), nrc, t0);
               } else {
                 xacForwardIo(out, err);
@@ -1389,7 +1389,7 @@ function xacDoEmitAir(opts, selfDir, t0) {
                   1n,
                   t0
                 );
-              } else if (al_truthy(opts.get("json"))) {
+              } else if (al_truthy((opts.get("json") ?? null))) {
                 print(
                   bytesConcat(
                     [
@@ -1867,7 +1867,7 @@ function xacPathSymlinkHit(path) {
 /** Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory. */
 /** @param {XacOpts} opts @caps (!fs-ro !try) @returns {unknown} */
 function xacValidateLibDir(opts) {
-  const ld = opts.get("lib-dir");
+  const ld = (opts.get("lib-dir") ?? null);
   if ((ld === null)) {
     return null;
   } else if (((al_len(ld) === 0n) || al_truthy(xacHasBadPathCtrlP(ld)))) {
@@ -1989,7 +1989,7 @@ function xacFormatBadModArg(arg) {
 /** Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating seen imports. */
 /** @param {[unknown, unknown]} form @param {unknown} curMod @param {XacStrset} seenImps @param {XacStrlist} impsRev @returns {XacResult<unknown>} */
 function xacCheckImportForm(form, curMod, seenImps, impsRev) {
-  if ((!pairp(tail(form)))) {
+  if ((!pairp(form[1]))) {
     return cons(null, "Security error: invalid module name: ");
   } else {
     const arg = head(tail(form));
@@ -2249,16 +2249,16 @@ function xacResolveEntryDepsInfo(opts, entryPath, libOk) {
             return cons(sym("direct"), cons(entryPath, src));
           } else {
             const entryDir = xacDirname(entryPath);
-            const libDir = opts.get("lib-dir");
+            const libDir = (opts.get("lib-dir") ?? null);
             const initSt = xacPushVisitFrames(reverse(extImps), 1n, null);
             return xacLetOkWith(
               e(cons(sym("err"), e)),
               (mods(xacResolveDfsLoop(initSt, new Map(), null, new Map(), 0n, null, entryDir, libDir)))(),
               (() => {
                 const pairs = xacDepSourcePairs(mods, null);
-                if ((al_truthy(xacModuleOutputAliasP(opts.get("bin"), pairs)) ||
-                  (al_truthy(opts.get("expand-macros")) &&
-                    al_truthy(xacModuleOutputAliasP(opts.get("lean-out"), pairs))))) {
+                if ((al_truthy(xacModuleOutputAliasP((opts.get("bin") ?? null), pairs)) ||
+                  (al_truthy((opts.get("expand-macros") ?? null)) &&
+                    al_truthy(xacModuleOutputAliasP((opts.get("lean-out") ?? null), pairs))))) {
                   return cons(sym("err"), "output aliases an imported source");
                 } else {
                   return cons(sym("mods"), append(mods, [[cons(entryPath, src), null, null, null]]));
@@ -3108,7 +3108,7 @@ function xacMacIndexTarget(body, depExps, macs, mset, defs, vmap, tmap) {
       } else if (al_equal(hn, "import")) {
         const dn = (symbolp(head(tail(f))) ? stringDowncase(al_str(head(tail(f)))) : null);
         const uo = (al_truthy(dn) ? xacMacUnqualImpOpts(tail(tail(f)), null) : null);
-        const defs1 = ((uo === null) ? defs : ((!(tail(uo) === null)) ? xacMacAddSymList(tail(uo), defs) : ((al_truthy(dn) && depExps.has(dn)) ? xacMacUnionSet(mapKeys(depExps.get(dn)), defs) : defs)));
+        const defs1 = ((uo === null) ? defs : ((!(tail(uo) === null)) ? xacMacAddSymList(tail(uo), defs) : ((al_truthy(dn) && depExps.has(dn)) ? xacMacUnionSet(mapKeys((depExps.get(dn) ?? null)), defs) : defs)));
         return xacMacIndexTarget(tail(body), depExps, macs, mset, defs1, vmap, tmap);
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
@@ -3163,7 +3163,7 @@ function xacMacFilterLocalRefs(allS, vmap, tmap, acc) {
     if ((tmap.has(nm) ||
       (vmap.has(nm) &&
         al_truthy((() => {
-          const hf = vmap.get(nm);
+          const hf = (vmap.get(nm) ?? null);
           return (pairp(hf) && (symbolp(head(hf)) && al_equal(stringDowncase(al_str(head(hf))), "data")));
         })())))) {
       return xacMacFilterLocalRefs(tail(allS), vmap, tmap, cons(nm, acc));
@@ -3304,8 +3304,16 @@ function xacMacReachConflictLoop(todo, macs, mset, mDefs, vmap, tmap, ambAll, mu
       }
     } else {
       const s1 = mapPut(seen, nm, true);
-      const t1 = (vmap.has(nm) ? append(xacMacHelperSyms(vmap.get(nm), vmap, tmap, multiWave), rem) : rem);
-      const t2 = (tmap.has(nm) ? append(xacMacHelperSyms(tmap.get(nm), vmap, tmap, multiWave), t1) : t1);
+      const t1 = (
+        vmap.has(nm)
+          ? append(xacMacHelperSyms((vmap.get(nm) ?? null), vmap, tmap, multiWave), rem)
+          : rem
+      );
+      const t2 = (
+        tmap.has(nm)
+          ? append(xacMacHelperSyms((tmap.get(nm) ?? null), vmap, tmap, multiWave), t1)
+          : t1
+      );
       return xacMacReachConflictLoop(t2, macs, mset, mDefs, vmap, tmap, ambAll, multiWave, s1);
     }
   }
@@ -3498,7 +3506,7 @@ function xacMacroDepsLoop(pending, cleanDeps, conflictDeps, seen, acc) {
     } else if (conflictDeps.has(item)) {
       return cons(sym("conflict"), null);
     } else if (cleanDeps.has(item)) {
-      const dep = cleanDeps.get(item);
+      const dep = (cleanDeps.get(item) ?? null);
       return xacMacroDepsLoop(append(al_at(dep, 1n), cons(al_at(dep, 0n), rest)), cleanDeps, conflictDeps, mapPut(seen, item, true), acc);
     } else {
       return cons(sym("miss"), null);

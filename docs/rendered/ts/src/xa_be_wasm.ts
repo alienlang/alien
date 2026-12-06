@@ -274,7 +274,7 @@ export function xaBeWasmMput(k: unknown, v: unknown, m: unknown): unknown {
 
 /** Fetch a string-keyed entry from a persistent map context, or nil. */
 export function xaBeWasmMg(m: unknown, k: unknown): unknown {
-  return m.get(k);
+  return (m.get(k) ?? null);
 }
 
 /** Prepend every element of a forward list onto a reversed accumulator. */
@@ -449,7 +449,7 @@ export function xaBeWasmResolveBody(rev: unknown, amap: unknown, out: unknown): 
     const x = head(rev);
     if ((pairp(x) && (al_eq(head(x), sym("a64")) || al_eq(head(x), sym("a32"))))) {
       const lbl = nth(1n, x);
-      const a = amap.get(lbl);
+      const a = (amap.get(lbl) ?? null);
       const _ = (
         (a === null)
           ? (() => { throw new Error(("xa-be-wasm: unresolved data label " + al_str(lbl))); })()
@@ -955,7 +955,7 @@ export function xaBeWasmTermSuccs(tm: unknown): unknown {
 
 /** Return the AIR type string of a value name from the function value table (defaults to "val"). */
 export function xaBeWasmVty(name: unknown, valtbl: unknown): unknown {
-  const e = ((valtbl === null) ? null : valtbl.get(name));
+  const e = ((valtbl === null) ? null : (valtbl.get(name) ?? null));
   if ((e === null)) {
     return "val";
   } else {
@@ -987,7 +987,7 @@ export function xaBeWasmSafepointP(ins: unknown, ng: unknown): unknown {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   if (((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) &&
-    (!(ng.get(xaAirVCalleeName(args)) === null)))) {
+    (!((ng.get(xaAirVCalleeName(args)) ?? null) === null)))) {
     return null;
   } else if ((al_equal(op, "call") ||
     al_equal(op, "call.u") ||
@@ -1037,7 +1037,7 @@ export function xaBeWasmGcCall(nm: unknown, rtP: unknown, known: unknown, gc: un
     return cons(true, cs);
   } else if ((al_truthy(rtP) && al_truthy(xaBeWasmRtNogcP(nm)))) {
     return cons(gc, cs);
-  } else if ((!(known.get(nm) === null))) {
+  } else if ((!((known.get(nm) ?? null) === null))) {
     return cons(gc, cons(nm, cs));
   } else {
     return cons(true, cs);
@@ -1100,7 +1100,7 @@ export function xaBeWasmGcSummaries(fns: unknown, known: unknown, seeds: unknown
 
 /** List stored under key k of map m (nil when absent). */
 export function xaBeWasmMgList(m: unknown, k: unknown): unknown {
-  const v = m.get(k);
+  const v = (m.get(k) ?? null);
   if ((v === null)) {
     return null;
   } else {
@@ -1121,7 +1121,7 @@ export function xaBeWasmGcAddCallers(cs: unknown, nm: unknown, rev: unknown): un
 export function xaBeWasmGcClose(work: unknown, rev: unknown, gcs: unknown): unknown {
   if ((work === null)) {
     return gcs;
-  } else if ((!(gcs.get(head(work)) === null))) {
+  } else if ((!((gcs.get(head(work)) ?? null) === null))) {
     return xaBeWasmGcClose(tail(work), rev, gcs);
   } else {
     return xaBeWasmGcClose(xaAppendFast(xaBeWasmMgList(rev, head(work)), tail(work)), rev, mapPut(gcs, head(work), true));
@@ -1132,7 +1132,7 @@ export function xaBeWasmGcClose(work: unknown, rev: unknown, gcs: unknown): unkn
 export function xaBeWasmGcComplement(fns: unknown, gcs: unknown, m: unknown): unknown {
   if ((fns === null)) {
     return m;
-  } else if ((!(gcs.get(xaAirFnName(head(fns))) === null))) {
+  } else if ((!((gcs.get(xaAirFnName(head(fns))) ?? null) === null))) {
     return xaBeWasmGcComplement(tail(fns), gcs, m);
   } else {
     return xaBeWasmGcComplement(tail(fns), gcs, mapPut(m, xaAirFnName(head(fns)), true));
@@ -1234,7 +1234,7 @@ export function xaBeWasmBlkGenkill(blk: unknown, valtbl: unknown): unknown {
 export function xaBeWasmGenAdd(uses: unknown, kill: unknown, gen: unknown): unknown {
   if ((uses === null)) {
     return gen;
-  } else if ((!(kill.get(head(uses)) === null))) {
+  } else if ((!((kill.get(head(uses)) ?? null) === null))) {
     return xaBeWasmGenAdd(tail(uses), kill, gen);
   } else {
     return xaBeWasmGenAdd(tail(uses), kill, mapPut(gen, head(uses), true));
@@ -1287,7 +1287,7 @@ export function xaBeWasmNamesToIdx(names: unknown, bidx: unknown, acc: unknown):
   if ((names === null)) {
     return reverse(acc);
   } else {
-    const i = bidx.get(head(names));
+    const i = (bidx.get(head(names)) ?? null);
     if ((i === null)) {
       throw new Error(("xa-be-wasm: unknown block target " + al_str(head(names))));
     } else {
@@ -1298,7 +1298,7 @@ export function xaBeWasmNamesToIdx(names: unknown, bidx: unknown, acc: unknown):
 
 /** Fetch the live-in set of block i (empty map when not yet computed). */
 export function xaBeWasmSetOf(livein: unknown, i: unknown): unknown {
-  const s = livein.get(i);
+  const s = (livein.get(i) ?? null);
   if ((s === null)) {
     return new Map();
   } else {
@@ -1320,7 +1320,7 @@ export function xaBeWasmLiveSweep(infos: unknown, livein: unknown, i: unknown, c
   if ((i < 0n)) {
     return cons(changed, livein);
   } else {
-    const inf = infos.get(i);
+    const inf = (infos.get(i) ?? null);
     const out = xaBeWasmLiveOut(nth(0n, inf), livein, new Map());
     const in_ = xaBeWasmSetUnion(nth(1n, inf), xaBeWasmSetDelList(mapKeys(nth(2n, inf)), out));
     const old = xaBeWasmSetOf(livein, i);
@@ -1371,7 +1371,7 @@ export function xaBeWasmAcrossAll(blks: unknown, infos: unknown, livein: unknown
     return acc;
   } else {
     const b = xaAirVBlkAt(blks, i);
-    const inf = infos.get(i);
+    const inf = (infos.get(i) ?? null);
     const out = xaBeWasmLiveOut(nth(0n, inf), livein, new Map());
     const tm = xaAirBlkTerm(b);
     const tuses = (
@@ -1390,7 +1390,7 @@ export function xaBeWasmAssignSlots(keys: unknown, across: unknown, m: unknown, 
   if ((keys === null)) {
     return cons(m, k);
   } else {
-    const r = xaBeWasmAssignNames(across.get(head(keys)), m, k);
+    const r = xaBeWasmAssignNames((across.get(head(keys)) ?? null), m, k);
     return xaBeWasmAssignSlots(tail(keys), across, head(r), tail(r));
   }
 }
@@ -1399,7 +1399,7 @@ export function xaBeWasmAssignSlots(keys: unknown, across: unknown, m: unknown, 
 export function xaBeWasmAssignNames(names: unknown, m: unknown, k: unknown): unknown {
   if ((names === null)) {
     return cons(m, k);
-  } else if ((!(m.get(head(names)) === null))) {
+  } else if ((!((m.get(head(names)) ?? null) === null))) {
     return xaBeWasmAssignNames(tail(names), m, k);
   } else {
     return xaBeWasmAssignNames(tail(names), mapPut(m, head(names), k), al_wrap((k + 1n)));
@@ -1719,11 +1719,11 @@ export function xaBeWasmLoadCloIndex(clo: unknown, fx_2: unknown, mc: unknown, a
 /** Dispatch apply's vector through a counted, non-moving copy of its argument values. */
 export function xaBeWasmCallVectorBody(mc: unknown): unknown {
   const fx_2 = xaBeWasmGenFx(2n, 1030n);
-  const vec_2 = fx_2.get("ti");
-  const argc = fx_2.get("ti2");
+  const vec_2 = (fx_2.get("ti") ?? null);
+  const argc = (fx_2.get("ti2") ?? null);
   return [
     xaBeWasmGenLocals(),
-    xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(4n), op(82n), trapIf("rt_err_notfn", mc), lget(1n), i64(7n), op(131n), i64(5n), op(82n), trapIf("rt_err_not_vec", mc), lget(1n), i64(5n), op(125n), xaBeWasmChkAddr(16n, fx_2, mc), ltee(vec_2), mem(41n, 3n, 0n), i64(248n), op(131n), i64(104n), op(82n), trapIf("rt_err_not_vec", mc), lget(vec_2), mem(41n, 3n, 8n), ltee(fx_2.get("tb")), i64(1030n), op(86n), trapIf("rt_prim_oob", mc), lget(fx_2.get("tb")), op(167n), lset(argc), lget(vec_2), op(173n), i64(4080n), op(125n), lget(fx_2.get("tb")), i64(3n), op(134n), op(124n), gget(xaBeWasmGMemlim()), op(86n), xaBeWasmOobBr(), xaBeWasmPro(fx_2, mc), lget(fx_2.get("tsb")), lget(vec_2), i32(16n), op(106n), lget(argc), i32(3n), op(116n), mcopy(), lget(0n), lget(fx_2.get("tsb")), lget(argc), xaBeWasmLoadCloIndex(0n, fx_2, mc), icall(xaBeWasmCloType()), xaBeWasmEpi(fx_2))
+    xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(4n), op(82n), trapIf("rt_err_notfn", mc), lget(1n), i64(7n), op(131n), i64(5n), op(82n), trapIf("rt_err_not_vec", mc), lget(1n), i64(5n), op(125n), xaBeWasmChkAddr(16n, fx_2, mc), ltee(vec_2), mem(41n, 3n, 0n), i64(248n), op(131n), i64(104n), op(82n), trapIf("rt_err_not_vec", mc), lget(vec_2), mem(41n, 3n, 8n), ltee((fx_2.get("tb") ?? null)), i64(1030n), op(86n), trapIf("rt_prim_oob", mc), lget((fx_2.get("tb") ?? null)), op(167n), lset(argc), lget(vec_2), op(173n), i64(4080n), op(125n), lget((fx_2.get("tb") ?? null)), i64(3n), op(134n), op(124n), gget(xaBeWasmGMemlim()), op(86n), xaBeWasmOobBr(), xaBeWasmPro(fx_2, mc), lget((fx_2.get("tsb") ?? null)), lget(vec_2), i32(16n), op(106n), lget(argc), i32(3n), op(116n), mcopy(), lget(0n), lget((fx_2.get("tsb") ?? null)), lget(argc), xaBeWasmLoadCloIndex(0n, fx_2, mc), icall(xaBeWasmCloType()), xaBeWasmEpi(fx_2))
   ];
 }
 
@@ -1754,7 +1754,7 @@ export function xaBeWasmSyncLims(nbs: unknown, acc: unknown): unknown {
 
 /** Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev). */
 export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
-  const wasi = mc.get("wasi");
+  const wasi = (mc.get("wasi") ?? null);
   const scr = xaBeWasmScratch();
   return xaBeWasmStrCase(nm, "rt_gc_entry"([null, xaObjWasmCall(xaBeWasmFidx("rt_gc_run", mc), null)]), "rt_call_clo"(
     [
@@ -1786,7 +1786,7 @@ export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
     )
   ), "rt_wasm_host_exit"(
     (
-      (al_truthy(wasi) && (!al_truthy(mc.get("lib-p"))))
+      (al_truthy(wasi) && (!(al_truthy((mc.get("lib-p") ?? null)))))
         ? [null, xaBeWasmAsm(null, lget(0n), op(167n), callFn("wasi_proc_exit", mc), unreach())]
         : [null, xaBeWasmAsm(null, i32((scr + 8n)), lget(0n), mem(55n, 3n, 0n), throw_(xaBeWasmExitTag()))]
     )
@@ -1900,7 +1900,7 @@ export function xaBeWasmResetStateBody(mc: unknown): unknown {
 /** Root a variadic tail handoff before calling code that can allocate or enter another closure. */
 export function xaBeWasmThunkVar(info: unknown, rvt: unknown, mc: unknown, acc: unknown): unknown {
   const fx_2 = xaBeWasmGenFx(3n, 1024n);
-  return xaBeWasmAsm(acc, lget(1n), xaBeWasmAddr32("rt_wasm_tail_argv", 0n), op(70n), if_(((rvt === null) ? 64n : rvt)), xaBeWasmPro(fx_2, mc), lget(fx_2.get("tsb")), lget(1n), lget(2n), i32(3n), op(116n), mcopy(), lget(2n), op(173n), lget(fx_2.get("tsb")), op(173n), call(nth(0n, info)), xaBeWasmEpi(fx_2), else_(), lget(2n), op(173n), lget(1n), op(173n), call(nth(0n, info)), end());
+  return xaBeWasmAsm(acc, lget(1n), xaBeWasmAddr32("rt_wasm_tail_argv", 0n), op(70n), if_(((rvt === null) ? 64n : rvt)), xaBeWasmPro(fx_2, mc), lget((fx_2.get("tsb") ?? null)), lget(1n), lget(2n), i32(3n), op(116n), mcopy(), lget(2n), op(173n), lget((fx_2.get("tsb") ?? null)), op(173n), call(nth(0n, info)), xaBeWasmEpi(fx_2), else_(), lget(2n), op(173n), lget(1n), op(173n), call(nth(0n, info)), end());
 }
 
 /** Build the closure-entry thunk (env i64, argv i32, argc i32) -> i64 for callable `nm`. */
@@ -2263,7 +2263,7 @@ export function xaBeWasmGenLocals(): unknown {
 
 /** Push frame slot k's value. */
 export function xaBeWasmSlotGet(k: unknown, fx_2: unknown, acc: unknown): unknown {
-  return xaObjWasmMem(41n, 3n, al_wrap((8n * k)), xaObjWasmLocalGet(fx_2.get("tsb"), acc));
+  return xaObjWasmMem(41n, 3n, al_wrap((8n * k)), xaObjWasmLocalGet((fx_2.get("tsb") ?? null), acc));
 }
 
 /** Store the i64 produced by `push-rev` (a reversed fragment) into frame slot k. */
@@ -2272,7 +2272,7 @@ export function xaBeWasmSlotPut(k: unknown, pushRev: unknown, fx_2: unknown, acc
     55n,
     3n,
     al_wrap((8n * k)),
-    xaBeWasmAccAppend(pushRev, xaObjWasmLocalGet(fx_2.get("tsb"), acc))
+    xaBeWasmAccAppend(pushRev, xaObjWasmLocalGet((fx_2.get("tsb") ?? null), acc))
   );
 }
 
@@ -2284,10 +2284,10 @@ export function xaBeWasmQIntern(qv: unknown, mc: unknown): unknown {
     if (al_equal(stringDowncase(al_str(qv)), "t")) {
       return mc;
     } else {
-      return mapPut(mc, "cmod", tail(xaCmodInternSym(stringDowncase(al_str(qv)), mc.get("cmod"))));
+      return mapPut(mc, "cmod", tail(xaCmodInternSym(stringDowncase(al_str(qv)), (mc.get("cmod") ?? null))));
     }
   } else if ((numberp(qv) && (!f64p(qv)) && (!al_truthy(xaBeA64FixnumFits(qv))))) {
-    return mapPut(mc, "cmod", tail(xaCmodInternBig(numberToString(qv), mc.get("cmod"))));
+    return mapPut(mc, "cmod", tail(xaCmodInternBig(numberToString(qv), (mc.get("cmod") ?? null))));
   } else if (pairp(qv)) {
     return xaBeWasmQInternList(qv, mc);
   } else {
@@ -2377,18 +2377,18 @@ export function xaBeWasmQWork(tasks: unknown, fx_2: unknown, mc: unknown, acc: u
       const call = (() => {
         const __th_1 = null;
         const __th_2 = xaObjWasmI64Const(qv, __th_1);
-        const __th_3 = xaObjWasmLocalGet(fx_2.get("tsb"), __th_2);
+        const __th_3 = xaObjWasmLocalGet((fx_2.get("tsb") ?? null), __th_2);
         const __th_4 = xaObjWasmI32Const(al_wrap((8n * al_wrap((d + 1n)))), __th_3);
         const __th_5 = xaObjWasmOp(106n, __th_4);
         const __th_6 = xaObjWasmOp(173n, __th_5);
         return xaObjWasmCall(xaBeWasmFidx("rt_b_vec", mc), __th_6);
       })();
       return xaBeWasmQWork(rest, fx_2, mc, xaBeWasmSlotPut(d, call, fx_2, acc));
-    } else if ((d >= fx_2.get("N"))) {
+    } else if ((d >= (fx_2.get("N") ?? null))) {
       throw new Error("unsupported on wasm32: quoted literal exceeds startup shadow slots");
     } else if ((pairp(qv) && al_eq(head(qv), sym("__xa_vec_lit")))) {
       const n = xaListLen(tail(qv));
-      if ((al_wrap((d + n)) >= fx_2.get("N"))) {
+      if ((al_wrap((d + n)) >= (fx_2.get("N") ?? null))) {
         throw new Error("unsupported on wasm32: quoted vector exceeds startup shadow slots");
       } else {
         return xaBeWasmQWork(xaBeWasmQVector(reverse(tail(qv)), al_wrap((d + n)), cons([sym("vec"), d, n], rest)), fx_2, mc, acc);
@@ -2416,7 +2416,7 @@ export function xaBeWasmInitSyms(symord: unknown, mc: unknown, acc: unknown): un
     return acc;
   } else {
     const ent = head(symord);
-    const cm = mc.get("cmod");
+    const cm = (mc.get("cmod") ?? null);
     const slbl = xaObjSym("xsym_", head(ent), cm);
     const nlbl = xaObjSym("xsymn_", head(ent), cm);
     return xaBeWasmInitSyms(tail(symord), mc, (() => {
@@ -2436,7 +2436,7 @@ export function xaBeWasmInitBigs(bigord: unknown, mc: unknown, acc: unknown): un
     return acc;
   } else {
     const ent = head(bigord);
-    const cm = mc.get("cmod");
+    const cm = (mc.get("cmod") ?? null);
     const blbl = xaObjSym("xbig_", head(ent), cm);
     const nlbl = xaObjSym("xbign_", head(ent), cm);
     return xaBeWasmInitBigs(tail(bigord), mc, (() => {
@@ -2457,7 +2457,7 @@ export function xaBeWasmInitQuotes(quos: unknown, fx_2: unknown, mc: unknown, ac
   } else {
     const ent = head(quos);
     const r = xaBeWasmQbuild(tail(ent), 0n, fx_2, mc, acc);
-    const lbl = xaObjSym("xq_", head(ent), tail(r).get("cmod"));
+    const lbl = xaObjSym("xq_", head(ent), (tail(r).get("cmod") ?? null));
     const a1 = (() => {
       const __th_1 = head(r);
       const __th_2 = xaBeWasmAddr32(lbl, 0n, __th_1);
@@ -2470,8 +2470,8 @@ export function xaBeWasmInitQuotes(quos: unknown, fx_2: unknown, mc: unknown, ac
 
 /** Generate xa_init_program: symbols, BigInts, quotes, then top-level forms. Returns (record . mc). */
 export function xaBeWasmGenInitProgram(topFn: unknown, mc0: unknown): unknown {
-  const mc = xaBeWasmQInternAll(xaCmodXcmquos(mc0.get("cmod")), mc0);
-  const cm = mc.get("cmod");
+  const mc = xaBeWasmQInternAll(xaCmodXcmquos((mc0.get("cmod") ?? null)), mc0);
+  const cm = (mc.get("cmod") ?? null);
   const fx_2 = xaBeWasmGenFx(0n, 256n);
   const a0 = xaBeWasmPro(fx_2, mc, null);
   const a1 = xaBeWasmInitSyms(reverse(xaCmodXcmsymord(cm)), mc, a0);
@@ -2479,7 +2479,7 @@ export function xaBeWasmGenInitProgram(topFn: unknown, mc0: unknown): unknown {
   const r3 = xaBeWasmInitQuotes(reverse(xaCmodXcmquos(cm)), fx_2, mc, a2);
   const mc3 = tail(r3);
   const hasTop = (
-    al_bool((!(xaCmodXcmtops(mc3.get("cmod")) === null))) &&
+    al_bool((!(xaCmodXcmtops((mc3.get("cmod") ?? null)) === null))) &&
     al_bool((!(xaBeWasmFnInfo(topFn, mc3) === null)))
   );
   const a4 = (
@@ -2546,7 +2546,7 @@ export function xaBeWasmStateLocals(): unknown {
  */
 export function xaBeWasmGenMain(entry: unknown, mc: unknown): unknown {
   const scr = xaBeWasmScratch();
-  const wasi = mc.get("wasi");
+  const wasi = (mc.get("wasi") ?? null);
   const sv = (al_truthy(wasi) ? 2n : 1n);
   const einfo = ((entry === null) ? null : xaBeWasmFnInfo(entry, mc));
   const _ = (
@@ -2797,7 +2797,7 @@ export function xaBeWasmDataPass2(ins: unknown, pos: unknown, amap: unknown, mc:
         const sr = xaBeWasmThunkSlot(fnm, mc);
         return xaBeWasmDataPass2(tail(ins), al_wrap((pos + 8n)), amap, tail(sr), xaObjWasmLe(head(sr), 8n, acc));
       } else {
-        const a = amap.get(lbl);
+        const a = (amap.get(lbl) ?? null);
         if ((a === null)) {
           throw new Error(("xa-be-wasm: unresolved data label " + al_str(lbl)));
         } else {
@@ -2905,7 +2905,7 @@ export function xaBeWasmRegAir(fns: unknown, idx: unknown, mc: unknown): unknown
       xaAirFnRets(f),
       al_bool((!(xaAirVHasAttrP(xaAirFnAttrs(f), "var-results") === null)))
     ];
-    return xaBeWasmRegAir(tail(fns), al_wrap((idx + 1n)), mapPut(mc, "fns", mapPut(mc.get("fns"), xaAirFnName(f), rec)));
+    return xaBeWasmRegAir(tail(fns), al_wrap((idx + 1n)), mapPut(mc, "fns", mapPut((mc.get("fns") ?? null), xaAirFnName(f), rec)));
   }
 }
 
@@ -2924,7 +2924,7 @@ export function xaBeWasmRegNamed(specs: unknown, idx: unknown, mc: unknown): unk
     return cons(mc, idx);
   } else {
     const s = head(specs);
-    return xaBeWasmRegNamed(tail(specs), al_wrap((idx + 1n)), mapPut(mc, "fns", mapPut(mc.get("fns"), nth(0n, s), [idx, nth(1n, s), nth(2n, s), null])));
+    return xaBeWasmRegNamed(tail(specs), al_wrap((idx + 1n)), mapPut(mc, "fns", mapPut((mc.get("fns") ?? null), nth(0n, s), [idx, nth(1n, s), nth(2n, s), null])));
   }
 }
 
@@ -2932,7 +2932,7 @@ export function xaBeWasmRegNamed(specs: unknown, idx: unknown, mc: unknown): unk
 export function xaBeWasmDropOverridden(fns: unknown, names: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
-  } else if ((!(names.get(xaAirFnName(head(fns))) === null))) {
+  } else if ((!((names.get(xaAirFnName(head(fns))) ?? null) === null))) {
     return xaBeWasmDropOverridden(tail(fns), names, acc);
   } else {
     return xaBeWasmDropOverridden(tail(fns), names, cons(head(fns), acc));
@@ -2944,7 +2944,7 @@ export function xaBeWasmLblMap(flm: unknown, ks: unknown, m: unknown): unknown {
   if ((ks === null)) {
     return m;
   } else {
-    const h = flm.get(head(ks));
+    const h = (flm.get(head(ks)) ?? null);
     return xaBeWasmLblMap(flm, tail(ks), ((h === null) ? m : mapPut(m, nth(0n, h), head(ks))));
   }
 }
@@ -2954,7 +2954,7 @@ export function xaBeWasmRtLblMap(rlm: unknown, ks: unknown, m: unknown): unknown
   if ((ks === null)) {
     return m;
   } else {
-    const l = rlm.get(head(ks));
+    const l = (rlm.get(head(ks)) ?? null);
     return xaBeWasmRtLblMap(rlm, tail(ks), (stringp(l) ? mapPut(m, l, head(ks)) : m));
   }
 }
@@ -2970,7 +2970,7 @@ export function xaBeWasmExtImports(exts: unknown, idx: unknown, ents: unknown, m
     const rt = xaFfiExtRet(d);
     const rvt = (al_equal(al_str(rt), "void") ? null : xaBeWasmFfiVt(rt));
     const signed = (al_equal(al_str(rt), "i32") || al_equal(al_str(rt), "int"));
-    if ((!(m.get(sym_2) === null))) {
+    if ((!((m.get(sym_2) ?? null) === null))) {
       return xaBeWasmExtImports(tail(exts), idx, ents, m);
     } else {
       return xaBeWasmExtImports(tail(exts), al_wrap((idx + 1n)), cons(["env", sym_2, pvts, ((rvt === null) ? null : [rvt])], ents), mapPut(m, sym_2, [idx, pvts, rvt, signed]));
@@ -2981,18 +2981,18 @@ export function xaBeWasmExtImports(exts: unknown, idx: unknown, ents: unknown, m
 /** Intern a function type (params . results) returning (typeidx . mc). */
 export function xaBeWasmTypeIdx(pv: unknown, rv: unknown, mc: unknown): unknown {
   const key = formatSexp(cons(pv, rv));
-  const hit = mc.get("types").get(key);
+  const hit = ((mc.get("types") ?? null).get(key) ?? null);
   if ((!(hit === null))) {
     return cons(hit, mc);
   } else {
-    const k = mc.get("ntypes");
+    const k = (mc.get("ntypes") ?? null);
     return cons(
       k,
       (() => {
         const __th_1 = mc;
-        const __th_2 = xaBeWasmMput("types", mapPut(mc.get("types"), key, k), __th_1);
+        const __th_2 = xaBeWasmMput("types", mapPut((mc.get("types") ?? null), key, k), __th_1);
         const __th_3 = xaBeWasmMput("ntypes", al_wrap((k + 1n)), __th_2);
-        return xaBeWasmMput("typelist", cons([pv, rv], mc.get("typelist")), __th_3);
+        return xaBeWasmMput("typelist", cons([pv, rv], (mc.get("typelist") ?? null)), __th_3);
       })()
     );
   }
@@ -3023,7 +3023,7 @@ export function xaBeWasmFinishFuncs(recs: unknown, amap: unknown, mc: unknown, a
 export function xaBeWasmKeepNames(names: unknown, i: unknown, remap: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
-  } else if ((remap.get(i) === null)) {
+  } else if (((remap.get(i) ?? null) === null)) {
     return xaBeWasmKeepNames(tail(names), al_wrap((i + 1n)), remap, acc);
   } else {
     return xaBeWasmKeepNames(tail(names), al_wrap((i + 1n)), remap, cons(head(names), acc));
@@ -3035,7 +3035,7 @@ export function xaBeWasmRemapExports(es: unknown, remap: unknown, acc: unknown):
   if ((es === null)) {
     return reverse(acc);
   } else if ((nth(1n, head(es)) === 0n)) {
-    return xaBeWasmRemapExports(tail(es), remap, cons([nth(0n, head(es)), 0n, remap.get(nth(2n, head(es)))], acc));
+    return xaBeWasmRemapExports(tail(es), remap, cons([nth(0n, head(es)), 0n, (remap.get(nth(2n, head(es))) ?? null)], acc));
   } else {
     return xaBeWasmRemapExports(tail(es), remap, cons(head(es), acc));
   }
@@ -3046,7 +3046,7 @@ export function xaBeWasmRemapIdxs(xs: unknown, remap: unknown, acc: unknown): un
   if ((xs === null)) {
     return reverse(acc);
   } else {
-    return xaBeWasmRemapIdxs(tail(xs), remap, cons(remap.get(head(xs)), acc));
+    return xaBeWasmRemapIdxs(tail(xs), remap, cons((remap.get(head(xs)) ?? null), acc));
   }
 }
 
@@ -3304,7 +3304,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
       ? true
       : (() => { throw new Error(("xa-be-wasm: " + (al_str(xaListLen(helpers)) + " host helper exports, but helpers-n reserves " + al_str(helpersN)))); })()
   );
-  const cm3 = mc3.get("cmod");
+  const cm3 = (mc3.get("cmod") ?? null);
   const udata = xaBeWasmUserData(cm3);
   const rtdata = xaNormInsts(xaBeWasmRtData(bcloRefs1));
   const dataAll = xaAppendFast(rtdata, xaAppendFast(udata, xaBeWasmOwnData()));
@@ -3324,7 +3324,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const p2 = xaBeWasmDataPass2(dataAll, base, amap, mc3, null);
   const mc4 = tail(p2);
   const segs = xaBeWasmSegments(reverse(head(p2)), base);
-  const thunks = xaBeWasmThunkRecs(mc4.get("thunk-ord"), mc4, null);
+  const thunks = xaBeWasmThunkRecs((mc4.get("thunk-ord") ?? null), mc4, null);
   const allRecs = xaAppendFast(
     reverse(head(cu)),
     xaAppendFast(
@@ -3344,7 +3344,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const mc6 = tail(impR);
   const imagePages = al_div(mmapBase, 65536n);
   const initPages = ((imagePages > 128n) ? imagePages : 128n);
-  const nthunk = mc6.get("nthunk");
+  const nthunk = (mc6.get("nthunk") ?? null);
   const genNames = xaBeWasmRecNames(xaAppendFast(gens, helpers), null);
   const exports0 = cons(["memory", 2n, 0n], xaBeWasmExportsFor(genNames, al_wrap((genBase + 2n)), null));
   const tslots = xaBeWasmIotaFrom(thunkBase, nthunk, null);
@@ -3352,7 +3352,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const remap = tail(shk);
   const exports = xaBeWasmRemapExports(exports0, remap, null);
   const spec = [
-    cons(sym("types"), reverse(mc6.get("typelist"))),
+    cons(sym("types"), reverse((mc6.get("typelist") ?? null))),
     cons(sym("imports"), head(impR)),
     cons(sym("funcs"), head(shk)),
     cons(sym("table"), [al_wrap((nthunk + 1n)), al_wrap((nthunk + 1n))]),
@@ -3538,9 +3538,9 @@ export function xaBeWasmOptFixtureFn(fn: unknown, typeI: unknown, expectLabels: 
   const fx_2 = xaBeWasmMkFx(fn, null, null, null, mc);
   const r = xaBeWasmEmitBody(fn, fx_2, mc);
   const pv = xaBeWasmParamVts(xaAirFnParams(fn), null);
-  const pp = xaObjWasmPpBody(reverse(head(r)), xaListLen(pv), reverse(fx_2.get("ltypes")), [126n], 0n);
-  if ((al_eq(fx_2.get("nlabels"), expectLabels) &&
-    al_equal(fx_2.get("dispatch-depths"), expectDispatch))) {
+  const pp = xaObjWasmPpBody(reverse(head(r)), xaListLen(pv), reverse((fx_2.get("ltypes") ?? null)), [126n], 0n);
+  if ((al_eq((fx_2.get("nlabels") ?? null), expectLabels) &&
+    al_equal((fx_2.get("dispatch-depths") ?? null), expectDispatch))) {
     return [typeI, nth(2n, pp), xaObjWasmPpFix(nth(0n, pp), new Map(), nth(3n, pp), null)];
   } else {
     throw new Error(("wasm cfg fixture: incorrect label plan for " + xaAirFnName(fn)));

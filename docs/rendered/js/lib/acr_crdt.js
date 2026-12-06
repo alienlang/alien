@@ -501,7 +501,7 @@ function acr_crdt__orsetAdd(s, replica, elem) {
 function acr_crdt__orsetRemove(s, elem) {
   const adds = acr_crdt__orsetAdds(s);
   if (adds.has(elem)) {
-    const edots = adds.get(elem);
+    const edots = (adds.get(elem) ?? null);
     const newTombs = acr_crdt__unionBoolMaps(acr_crdt__orsetTombstones(s), edots);
     return acr_crdt__makeOrset(adds, newTombs, acr_crdt__orsetClocks(s));
   } else {
@@ -527,7 +527,7 @@ function acr_crdt__anyLiveDot(ds, tombs) {
 function acr_crdt__orsetContains(s, elem) {
   const adds = acr_crdt__orsetAdds(s);
   if (adds.has(elem)) {
-    return acr_crdt__anyLiveDot(mapKeys(adds.get(elem)), acr_crdt__orsetTombstones(s));
+    return acr_crdt__anyLiveDot(mapKeys((adds.get(elem) ?? null)), acr_crdt__orsetTombstones(s));
   } else {
     return null;
   }
@@ -541,7 +541,7 @@ function acr_crdt__collectLiveElems(ks, adds, tombs, acc) {
     return acc;
   } else {
     const e = head(ks);
-    const edots = adds.get(e);
+    const edots = (adds.get(e) ?? null);
     return acr_crdt__collectLiveElems(tail(ks), adds, tombs, (al_truthy(acr_crdt__anyLiveDot(mapKeys(edots), tombs)) ? cons(e, acc) : acc));
   }
 }
@@ -561,10 +561,10 @@ function acr_crdt__mergeAddsKeys(ks, src, dst) {
     return dst;
   } else {
     const k = head(ks);
-    const sdots = src.get(k);
+    const sdots = (src.get(k) ?? null);
     const ndots = (
       dst.has(k)
-        ? acr_crdt__unionBoolMaps(dst.get(k), sdots)
+        ? acr_crdt__unionBoolMaps((dst.get(k) ?? null), sdots)
         : acr_crdt__unionBoolMaps(sdots, new Map())
     );
     return acr_crdt__mergeAddsKeys(tail(ks), src, mapPut(dst, k, ndots));
@@ -1118,7 +1118,7 @@ function acr_crdt__encOrsetAddsLoop(ks, adds, acc) {
     return acc;
   } else {
     const k = head(ks);
-    return acr_crdt__encOrsetAddsLoop(tail(ks), adds, cons(acr_crdt__encBoolMap(adds.get(k)), cons(acr_crdt__encStr(k), acc)));
+    return acr_crdt__encOrsetAddsLoop(tail(ks), adds, cons(acr_crdt__encBoolMap((adds.get(k) ?? null)), cons(acr_crdt__encStr(k), acc)));
   }
 }
 
@@ -1201,7 +1201,7 @@ function acr_crdt__checkElemDots(ks, adds, clocks, seen) {
   if ((ks === null)) {
     return seen;
   } else {
-    const r = acr_crdt__checkDots(mapKeys(adds.get(head(ks))), clocks, seen);
+    const r = acr_crdt__checkDots(mapKeys((adds.get(head(ks)) ?? null)), clocks, seen);
     if ((r === null)) {
       return null;
     } else {

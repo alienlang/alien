@@ -123,7 +123,7 @@ function xaBeA64RtBcloDataLoop(refs, bcloTbl, seen, acc) {
     if (seen.has(clbl)) {
       return xaBeA64RtBcloDataLoop(tail(refs), bcloTbl, seen, acc);
     } else {
-      const info = bcloTbl.get(clbl);
+      const info = (bcloTbl.get(clbl) ?? null);
       if ((info === null)) {
         return xaBeA64RtBcloDataLoop(tail(refs), bcloTbl, mapPut(seen, clbl, true), acc);
       } else {

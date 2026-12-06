@@ -2868,7 +2868,7 @@ function xaoStN07CliLibDir(laws, tmpDir, lib1, lib2) {
   const cliOk = (
     al_truthy(head(cliRes))
       ? (
-        al_equal(reverse(tail(cliRes).get("lib-dirs")), [lib1, lib2]) &&
+        al_equal(reverse((tail(cliRes).get("lib-dirs") ?? null)), [lib1, lib2]) &&
         (
           al_bool((xaoValidateLibDirs([lib1, lib2]) === null)) &&
           (

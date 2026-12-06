@@ -1881,7 +1881,7 @@ export function xaBeA64SavePlanMap(plan: unknown, m: unknown): unknown {
 /** Look up RA cold-safepoint save entries `((reg save-loc rk) ...)` for linear position `ipos`, or nil. */
 export function xaBeA64CspSaves(ctx: unknown, ipos: unknown): unknown {
   if ((al_len(ctx) > 10n)) {
-    return (al_at(ctx, 10n)).get(ipos);
+    return ((al_at(ctx, 10n)).get(ipos) ?? null);
   } else {
     return null;
   }
@@ -2372,7 +2372,7 @@ export function xaBeA64EmitCloNew(dstXloc: unknown, args: unknown, fnLblMap: unk
     }
   } else {
     const flbl = xaBeA64FnLbl(fname, fnLblMap);
-    const fh = ((fnLblMap === null) ? null : fnLblMap.get(fname));
+    const fh = ((fnLblMap === null) ? null : (fnLblMap.get(fname) ?? null));
     const arity = ((fh === null) ? 0n : nth(2n, fh));
     const cloOff = xaBeA64StageSlotOff(fr, 0n);
     const st1 = xaBeA64StageArgsLoop(envs, 1n, xaBeA64FrStageStart(fr), locMap, vmap, fr, dataMap, st);

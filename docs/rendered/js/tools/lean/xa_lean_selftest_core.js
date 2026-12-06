@@ -161,7 +161,7 @@ function xalStPoolLoop(remJobs, pending, alive, resMap, active, live) {
         return xalStPoolLoop(remJobs, pending, alive, resMap, active, live);
       } else {
         const reason = nth(2n, msg);
-        const jkey = active.get(wpid);
+        const jkey = (active.get(wpid) ?? null);
         const nlive = mapDel(live, wpid);
         const nalive = al_wrap((alive - 1n));
         if ((jkey === null)) {
@@ -2143,7 +2143,10 @@ function xalStCallgraphCycles() {
                 al_bool((!mut.has(sym("wrapper")))) &&
                 (
                   al_bool((!nf.has(sym("leaf")))) &&
-                  (al_eq(nf.get(sym("first")), sym("mutual")) && al_eq(mut.get(sym("self")), sym("self")))
+                  (
+                    al_eq((nf.get(sym("first")) ?? null), sym("mutual")) &&
+                    al_eq((mut.get(sym("self")) ?? null), sym("self"))
+                  )
                 )
               )
             )
@@ -2161,26 +2164,26 @@ function xalStCallgraphCycles() {
           (
             al_bool((al_len(forward) === 3n)) &&
             (
-              al_eq(forward.get(sym("first")), sym("mutual")) &&
+              al_eq((forward.get(sym("first")) ?? null), sym("mutual")) &&
               (
-                al_eq(forward.get(sym("second")), sym("mutual")) &&
+                al_eq((forward.get(sym("second")) ?? null), sym("mutual")) &&
                 (
-                  al_eq(forward.get(sym("self")), sym("self")) &&
+                  al_eq((forward.get(sym("self")) ?? null), sym("self")) &&
                   (
-                    al_bool((forward.get(sym("wrapper")) === null)) &&
+                    al_bool(((forward.get(sym("wrapper")) ?? null) === null)) &&
                     (
-                      al_bool((forward.get(sym("leaf")) === null)) &&
+                      al_bool(((forward.get(sym("leaf")) ?? null) === null)) &&
                       (
                         al_bool((al_len(backward) === 3n)) &&
                         (
-                          al_eq(backward.get(sym("first")), sym("mutual")) &&
+                          al_eq((backward.get(sym("first")) ?? null), sym("mutual")) &&
                           (
-                            al_eq(backward.get(sym("second")), sym("mutual")) &&
+                            al_eq((backward.get(sym("second")) ?? null), sym("mutual")) &&
                             (
-                              al_eq(backward.get(sym("self")), sym("self")) &&
+                              al_eq((backward.get(sym("self")) ?? null), sym("self")) &&
                               (
-                                al_bool((backward.get(sym("wrapper")) === null)) &&
-                                al_bool((backward.get(sym("leaf")) === null))
+                                al_bool(((backward.get(sym("wrapper")) ?? null) === null)) &&
+                                al_bool(((backward.get(sym("leaf")) ?? null) === null))
                               )
                             )
                           )

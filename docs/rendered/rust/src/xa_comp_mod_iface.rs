@@ -1,5 +1,7 @@
 // [Alien pure view (rust) | 164 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -478,7 +480,7 @@ pub fn xa_trm_hdr_tp(p: Val) -> Val {
 
 /// Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
 pub fn xa_trm_hdr_bare_tail(ps: Val, acc: Val) -> Val {
-    if pairp(ps).is_none() {
+    if (pairp(ps).is_none() || al_truthy(&(xa_trmp_kw_p(head(ps))))) {
         reverse(acc)
     } else {
         xa_trm_hdr_bare_tail(tail(ps), cons(xa_trm_hdr_tp(head(ps)), acc))
@@ -514,7 +516,7 @@ pub fn xa_trm_impl_form_p(f: Val) -> Val {
 /// whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
 /// itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
 pub fn xa_trm_impl_constrained_p(f: Val) -> Val {
-    (pairp(f) && (pairp(tail(f)) && (pairp(nth(1, f)) && pairp(head(nth(1, f))))))
+    (if pairp(f) { xa_trmp_pimpl_form_p(f) } else { None })
 }
 
 /// The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
@@ -573,8 +575,7 @@ pub fn xa_trm_trait_super_names(ms: Val, acc: Val) -> Val {
         acc
     } else if al_truthy(&(xa_trm_super_kw_p(head(ms)))) {
         let sp = (if pairp(tail(ms)) { nth(1, ms) } else { None });
-        let sn = (if (symbolp(sp) && (!sp.is_none())) { sp } else { (if (pairp(sp) && symbolp(head(sp)) && (!head(sp).is_none())) { head(sp) } else { None }) });
-        xa_trm_trait_super_names((if pairp(tail(ms)) { tail(tail(ms)) } else { None }), (if sn.is_none() { acc } else { cons(string_downcase(sn.to_string()), acc) }))
+        xa_trm_trait_super_names((if pairp(tail(ms)) { tail(tail(ms)) } else { None }), xa_trmp_super_spec_names(sp, acc))
     } else {
         xa_trm_trait_super_names(tail(ms), acc)
     }
@@ -596,6 +597,12 @@ pub fn xa_trm_trait_member_name(m: Val) -> Val {
         }
     } else if head(m).is_none() {
         None
+    } else if al_truthy(&(xa_trmp_assoc_entry_p(m))) {
+        if (pairp(tail(m)) && symbolp(nth(1, m))) {
+            nth(1, m)
+        } else {
+            None
+        }
     } else if (al_truthy(&(xa_tr_trait_def_head_p(string_downcase(head(m).to_string())))) && pairp(tail(m))) {
         let h = nth(1, m);
         if (symbolp(h) && (!h.is_none())) {
@@ -688,21 +695,17 @@ pub fn xa_trm_lower_impls(forms: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let f = head(forms);
-        xa_trm_lower_impls(tail(forms), if al_truthy(&(xa_trm_impl_form_p(f))) {
-            {
-                let hd = xa_trm_impl_head(f);
-                if hd.is_none() {
+        xa_trm_lower_impls(tail(forms), (if xa_trm_impl_form_p(f).is_none() { acc } else { (if al_truthy(&(xa_trmp_iface_mp_impl_p(f))) { xa_rev_prepend(xa_trmp_iface_lower_impl(f), acc) } else { {
+            let hd = xa_trm_impl_head(f);
+            if hd.is_none() {
+                acc
+            } else {
+                xa_rev_prepend(
+                    xa_trm_lower_impl_methods(xa_trm_impl_method_forms(f), head(hd), tail(hd), None),
                     acc
-                } else {
-                    xa_rev_prepend(
-                        xa_trm_lower_impl_methods(xa_trm_impl_method_forms(f), head(hd), tail(hd), None),
-                        acc
-                    )
-                }
+                )
             }
-        } else {
-            acc
-        })
+        } }) }))
     }
 }
 
@@ -740,7 +743,7 @@ pub fn xa_trm_form_triggers(forms: Val, acc: Val) -> Val {
             xa_trm_form_triggers(tail(forms), xa_trm_trait_method_names(tail(tail(f)), acc2))
         } else if al_truthy(&(xa_trm_impl_form_p(f))) {
             let hd = xa_trm_impl_head(f);
-            xa_trm_form_triggers(tail(forms), (if hd.is_none() { acc } else { cons(head(hd), cons(tail(hd), acc)) }))
+            xa_trm_form_triggers(tail(forms), xa_trmp_iface_impl_trigs(f, (if hd.is_none() { acc } else { cons(head(hd), cons(tail(hd), acc)) })))
         } else {
             xa_trm_form_triggers(tail(forms), acc)
         }
@@ -908,7 +911,9 @@ pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
                 (string_downcase(t0.to_string()) == "?") ||
                 (string_downcase(t0.to_string()) == "or") ||
                 (string_downcase(t0.to_string()) == "tuple") ||
-                (string_downcase(t0.to_string()) == "future"))) {
+                (string_downcase(t0.to_string()) == "future") ||
+                (string_downcase(t0.to_string()) == "record") ||
+                (string_downcase(t0.to_string()) == "!record"))) {
             rawret
         } else if al_truthy(&(xa_xif_union_type_arg_p(p0, ment_res))) {
             rawret
@@ -934,7 +939,7 @@ pub fn xa_xif_union_type_arg_p(p0: Val, ment_res: Val) -> Val {
 /// Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
 /// vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
 pub fn xa_xif_hdr_tpset(ps: Val, acc: Val) -> Val {
-    if pairp(ps).is_none() {
+    if (pairp(ps).is_none() || al_truthy(&(xa_trmp_kw_p(head(ps))))) {
         acc
     } else {
         let p = xa_trm_hdr_tp(head(ps));
@@ -1106,7 +1111,11 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
     let params = nth(2, f);
     let sig = xa_split_defun_sig(tail(tail(tail(f))));
     let hasret = head(sig);
-    let rawret = (if al_truthy(&(hasret)) { xa_xif_strip_ret_ref(nth(1, sig), fntpset) } else { None });
+    let rawret = if al_truthy(&(hasret)) {
+        xa_rec_sort_raw(xa_xif_strip_ret_ref(nth(1, sig), fntpset))
+    } else {
+        None
+    };
     let hascap = nth(2, sig);
     let rawcap = nth(3, sig);
     let mv_cnt = (if al_truthy(&(hasret)) { 1 } else { xa_xif_body_mv_count(nth(4, sig)) });
@@ -1115,7 +1124,7 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
         al_truthy(&(hasret)) ||
         al_truthy(&(xa_xif_params_typed_p(params))) ||
         (xa_rest_marker_idx(params, 0) >= 0)) {
-        let sp = xa_xif_strip_params(params, None);
+        let sp = xa_rec_sort_raw_params(xa_xif_strip_params(params, None), None);
         let pts = xa_xif_param_raw_types(sp, None);
         let rawtypes = (if al_truthy(&(hasret)) { cons(rawret, pts) } else { pts });
         let keep_cap = if al_truthy(&(hascap)) {
@@ -1434,7 +1443,7 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
     let gpub_set = tail(gpub);
     let gpub_keys = (if privmap.is_none() { None } else { xa_avl_keys_stk(vec![gpub_set], None) });
     let udefs0 = xa_xif_pick(mforms, vec!["def", "defun"], None);
-    let impl_defs0 = xa_xif_pick(xa_trm_lower_impls(mforms, None), vec!["def", "defun"], None);
+    let impl_defs0 = xa_xif_pick(xa_trmp_iface_add_inherited(mforms, xa_trm_lower_impls(mforms, None)), vec!["def", "defun"], None);
     let impl_defs = if privmap.is_none() {
         impl_defs0
     } else {
@@ -1455,15 +1464,21 @@ pub fn xa_xao_iface_core(forms0: Val, ifm: Val, pins: Val, partial: Val, xme_p: 
         sig_types,
         None
     );
+    let trmetas = xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None);
+    let metas0 = xa_append_fast(mod_metas, xa_append_fast(pub_metas, xa_append_fast(trmetas, tgen)));
+    let feat = if (al_truthy(&(xa_trmp_has_meta2_p(trmetas))) ||
+            al_truthy(&(xa_rec_forms_use_p(vec![udefs, gdefs, metas0])))) {
+        vec![vec![sym("__xa_xif_feat"), "t15"]]
+    } else {
+        None
+    };
     let metas = xa_append_fast(
         mod_metas,
-        xa_append_fast(
-            pub_metas,
-            xa_append_fast(xa_xif_pub_trait_metas(xa_tr_metas(mforms), privmap, sig_types, None), tgen)
-        )
+        xa_append_fast(pub_metas, xa_append_fast(xa_append_fast(feat, trmetas), tgen))
     );
-    let r1 = xa_xif_sig_lines(reverse(udefs), stypes, None, None, None);
-    let r2 = xa_xif_sig_lines(reverse(gdefs), stypes, true, tail(r1), head(r1));
+    let atset = xa_trat_iface_names(xa_append_fast(mforms, ifm), None);
+    let r1 = xa_xif_sig_lines(reverse(xa_trat_iface_strip(udefs, atset, None)), stypes, None, None, None);
+    let r2 = xa_xif_sig_lines(reverse(xa_trat_iface_strip(gdefs, atset, None)), stypes, true, tail(r1), head(r1));
     let trigs0 = xa_tgx_trigger_names(
         tgen,
         xa_trm_form_triggers(mforms, xa_xif_def_triggers(gdefs, xa_xif_meta_triggers(pub_metas, None)))

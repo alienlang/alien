@@ -114,7 +114,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -138,7 +162,7 @@ func xafCollectCmtsLoop(s string, i int64, n int64, acc XafStrlist) XafStrlist {
 			nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
 			return xafCollectCmtsLoop(s, nxt, n, alCons(txt, acc))
 		} else if ((c == 34) || (c == 124)) {
-			ok, end, ls := xafSkipLitLoop(s, alWrap((p + 1)), n, c, 0)
+			ok, end, _ := xafSkipLitLoop(s, alWrap((p + 1)), n, c, 0)
 			if alTruthy(ok) {
 				return xafCollectCmtsLoop(s, end, n, acc)
 			} else {
@@ -181,7 +205,7 @@ func xafStCase(name string, src string, expected string, flags []any) bool {
 		print(alCat("[FAIL] ", name, ": comment mismatch"))
 		return nil
 	} else {
-		ok2, chg2, out2 := xafFormatSource(out, flags)
+		ok2, _, out2 := xafFormatSource(out, flags)
 		if ((ok2 == nil) || (!(alEqual(out2, out)))) {
 			print(alCat("[FAIL] ", name, ": not idempotent\n", out2))
 			return nil
@@ -203,7 +227,7 @@ func xafStCmtOk(name string, src string, flags []any) bool {
 		print(alCat("[FAIL] ", name, ": comment mismatch\n  got:\n", out))
 		return nil
 	} else {
-		ok2, chg2, out2 := xafFormatSource(out, flags)
+		ok2, _, out2 := xafFormatSource(out, flags)
 		if ((ok2 == nil) || (!(alEqual(out2, out)))) {
 			print(alCat("[FAIL] ", name, ": not idempotent\n  out1:\n", out, "\n  out2:\n", out2))
 			return nil
@@ -217,7 +241,7 @@ func xafStCmtOk(name string, src string, flags []any) bool {
 // Self-test assertion verifying that malformed source is cleanly rejected by the parser.
 // !caps: !io
 func xafStParseErr(name string, src string, flags []any) bool {
-	ok, chg, out := xafFormatSource(src, flags)
+	ok, _, _ := xafFormatSource(src, flags)
 	if (ok == nil) {
 		print(alCat("  [PASS] ", name))
 		return true
@@ -452,7 +476,7 @@ func xafStDiscRoundtrip(name any, src any, dcfg any, expMatches any, expArity an
 				print(alCat("[FAIL] ", name, ": comment drift during fold"))
 				return nil
 			} else {
-				fok2, fchg2, fout2 := xafFormatSource(fout, allFold)
+				fok2, _, fout2 := xafFormatSource(fout, allFold)
 				if ((fok2 == nil) || (!(alEqual(fout2, fout)))) {
 					print(alCat("[FAIL] ", name, ": fold not idempotent"))
 					return nil
@@ -576,7 +600,7 @@ func xafRunDiscoverSelfTests() any {
 			pairs := []any{alCons("a.aln", s1), alCons("b.aln", s2)}
 			dcfgC := []any{true, "my-mac-", 1, 1, nil}
 			ok1, out1, top1 := xafDiscoverSources(pairs, dcfgC)
-			ok2, out2, top2 := xafDiscoverSources(pairs, dcfgC)
+			ok2, out2, _ := xafDiscoverSources(pairs, dcfgC)
 			if (alTruthy(ok1) &&
 				alTruthy(ok2) &&
 				alEqual(out1, out2) &&
@@ -633,7 +657,7 @@ func xafRunAuditRegressionTests() any {
 			sT2 := "(defmacro m (x) `(list ,x :k#))\n(def main () (list 1 :k#))\n"
 			sD := "(def f (a b c d)\n  (list\n    (list (+ a 2) ':tag# 0)\n    (list (+ b 2) ':tag# 0)\n    (list (+ c 2) ':tag# 0)\n    (list (+ d 2) ':tag# 0)))\n"
 			ok1 := xafStUnchanged("audit-c3-t2-trailing-hash-blocked", sT2, allFold)
-			dok, dout, dtop := xafDiscoverSources([]any{alCons("c3.aln", sD)}, dcfgLow)
+			dok, dout, _ := xafDiscoverSources([]any{alCons("c3.aln", sD)}, dcfgLow)
 			if (alTruthy(ok1) && alTruthy(dok) && (stringFind(dout, ":tag#", 0) < 0)) {
 				print("  [PASS] audit-c3-discover-trailing-hash-blocked")
 				return true
@@ -652,7 +676,7 @@ func xafRunAuditRegressionTests() any {
 			sT2 := "(defmacro m (x) `(lambda (+) (list ,x ,x 0 0)))\n(def f (a) (lambda (+) (list (+ a) (+ a) 0 0)))\n"
 			sD := "(def f (a b c d)\n  (list\n    (lambda (+) (list (+ a) (+ a) 0 0))\n    (lambda (+) (list (+ b) (+ b) 0 0))\n    (lambda (+) (list (+ c) (+ c) 0 0))\n    (lambda (+) (list (+ d) (+ d) 0 0))))\n"
 			ok1 := xafStUnchanged("audit-h5-t2-nested-shadowed-purity", sT2, allFold)
-			dok, dout, dtop := xafDiscoverSources([]any{alCons("h5.aln", sD)}, dcfgLow)
+			dok, dout, _ := xafDiscoverSources([]any{alCons("h5.aln", sD)}, dcfgLow)
 			if (alTruthy(ok1) && alTruthy(dok) && (stringFind(dout, "(list ,p0 ,p0 0 0)", 0) < 0)) {
 				print("  [PASS] audit-h5-discover-nested-shadowed-purity")
 				return true
@@ -663,7 +687,7 @@ func xafRunAuditRegressionTests() any {
 		}(),
 		func() any {
 			sCol := "(def auto-mac-1 (x) (+ x 99))\n(def f (a b c d)\n  (list\n    (if (null a) 0 (+ (len a) 1))\n    (if (null b) 0 (+ (len b) 1))\n    (if (null c) 0 (+ (len c) 1))\n    (if (null d) 0 (+ (len d) 1))))\n"
-			dok, dout, dtop := xafDiscoverSources([]any{alCons("h6.aln", sCol)}, []any{true, "auto-mac-", 10, 1, nil})
+			dok, dout, _ := xafDiscoverSources([]any{alCons("h6.aln", sCol)}, []any{true, "auto-mac-", 10, 1, nil})
 			if (alTruthy(dok) &&
 				(stringFind(dout, "(defmacro auto-mac-2 (p0)", 0) >= 0) &&
 				(stringFind(dout, "(defmacro auto-mac-1 ", 0) < 0)) {
@@ -680,7 +704,7 @@ func xafRunAuditRegressionTests() any {
 			allFold,
 		),
 		func() any {
-			okb, vb := xafDiscParseNonnegInt("999999999999999999999999999")
+			okb, _ := xafDiscParseNonnegInt("999999999999999999999999999")
 			if (okb == nil) {
 				print("  [PASS] audit-m8-bigint-cli-rejected")
 				return true
@@ -719,7 +743,7 @@ func xafRunAuditRegressionTests() any {
 		),
 		func() any {
 			sJ := "(defmacro inc1 (a) `(+ ,a 1))\n(def f (x)\n  (let* ((a (g x))\n         (a (+ a 1)))\n    (h a)))\n"
-			ok1, c1, o1 := xafFormatSource(sJ, allFold)
+			ok1, _, o1 := xafFormatSource(sJ, allFold)
 			ok2, c2, o2 := xafFormatSource(o1, allFold)
 			if (alTruthy(ok1) &&
 				alTruthy(ok2) &&
@@ -755,8 +779,8 @@ func xafRunAuditRegressionTests() any {
 		func() any {
 			sUp := "(def f1 (a) (+ (+ a 10) (+ __XA_FOO 20)))\n(def f2 (b) (+ (+ b 10) (+ __XA_BAR 20)))\n(def f3 (c) (+ (+ c 10) (+ __XA_BAZ 20)))\n(def f4 (d) (+ (+ d 10) (+ __XA_QUX 20)))\n"
 			sBar := "(def f1 (a) (+ (+ a 10) (+ |\\_\\_xa_foo| 20)))\n(def f2 (b) (+ (+ b 10) (+ |\\_\\_xa_bar| 20)))\n(def f3 (c) (+ (+ c 10) (+ |\\_\\_xa_baz| 20)))\n(def f4 (d) (+ (+ d 10) (+ |\\_\\_xa_qux| 20)))\n"
-			ok1, _o1, t1 := xafDiscoverSources([]any{alCons("up.aln", sUp)}, dcfgLow)
-			ok2, _o2, t2 := xafDiscoverSources([]any{alCons("bar.aln", sBar)}, dcfgLow)
+			ok1, _, t1 := xafDiscoverSources([]any{alCons("up.aln", sUp)}, dcfgLow)
+			ok2, _, t2 := xafDiscoverSources([]any{alCons("bar.aln", sBar)}, dcfgLow)
 			if (alTruthy(ok1) && alTruthy(ok2) && (t1 == nil) && (t2 == nil)) {
 				print("  [PASS] audit-r4-h1-upper-bar-internal-sym-discover-blocked")
 				return true
@@ -1139,7 +1163,7 @@ func xafRunN08N09SelfTests() any {
 			),
 			func() any {
 				return func() any {
-					ok, its, _tr := xafParseCst("\"foo\" |\"foo\"| |\"FOO\"| 123 |123| nil |nil| x |x|")
+					ok, its, _ := xafParseCst("\"foo\" |\"foo\"| |\"FOO\"| 123 |123| nil |nil| x |x|")
 					a0 := xafItemNode(nth(0, its))
 					a1 := xafItemNode(nth(1, its))
 					a2 := xafItemNode(nth(2, its))
@@ -1551,9 +1575,9 @@ func xafStT9cLayout() any {
 			all,
 		),
 		func() any {
-			okf1, chgf1, outf1 := xafFormatSource(sMessyImpl, all)
-			okf2, chgf2, outf2 := xafFormatSource(outf1, all)
-			okf3, chgf3, outf3 := xafFormatSource(outf2, all)
+			okf1, _, outf1 := xafFormatSource(sMessyImpl, all)
+			okf2, _, outf2 := xafFormatSource(outf1, all)
+			okf3, _, outf3 := xafFormatSource(outf2, all)
 			if (alTruthy(okf1) &&
 				alTruthy(okf2) &&
 				alTruthy(okf3) &&
@@ -1704,7 +1728,7 @@ func xafStT9cMembersW10() any {
 			all,
 		),
 		func() any {
-			_ok, items, _tr := xafParseCst("(a b . c)")
+			_, items, _ := xafParseCst("(a b . c)")
 			dotNd := xafDiscStripSpans(xafItemNode(alHead(items)))
 			emitted := xafEmitNode("", dotNd, 0)
 			ok := alEqual(emitted, "(a b . c)")
@@ -1858,8 +1882,8 @@ func xafStT11Headers() any {
 			sHdrFold := alCat("(defmacro super-eq (a) `(Eq (list ,a)))\n", "(defmacro ord-list (a) `(Ord (list ,a)))\n", "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n", "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n", "(trait (Ord a) :super (Eq (list a))\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n", "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def mirror (f)\n", "  (list (f (Eq (list a))) (f (Ord (list a))) (f (Ord (pair a b)))))\n")
 			sHdrFoldOut := alCat("(defmacro super-eq (a) `(Eq (list ,a)))\n", "(defmacro ord-list (a) `(Ord (list ,a)))\n", "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n", "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n", "(trait (Ord a) :super (Eq (list a))\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def bump ((x i64)) -> i64\n", "    (inc1 x)))\n", "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n", "    (inc1 (len xs))))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def mirror (f)\n", "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n")
 			sHdrDiscOut := alCat("(defmacro super-eq (a) `(Eq (list ,a)))\n", "(defmacro ord-list (a) `(Ord (list ,a)))\n", "(defmacro ord-pair (a b) `(Ord (pair ,a ,b)))\n", "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n", "(trait (Ord a) :super (Eq (list a))\n", "  (cmp ((x a) (y a)) -> i64)\n", "  (def bump ((x i64)) -> i64 (+ (* x 2) 1)))\n", "(trait (RichOrd a) :super ((Eq (list a)) (Show a))\n", "  (rcmp ((x a) (y a)) -> i64))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64 (+ (* (len xs) 2) 1)))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64 0))\n", "(def mirror (f)\n", "  (list (f (super-eq a)) (f (ord-list a)) (f (ord-pair a b))))\n")
-			ok1, _c1, out1 := xafFormatSource(sHdrFold, allFold)
-			ok2, _c2, out2 := xafFormatSource(sHdrFold, foldDisc)
+			ok1, _, out1 := xafFormatSource(sHdrFold, allFold)
+			ok2, _, out2 := xafFormatSource(sHdrFold, foldDisc)
 			if (alTruthy(ok1) && alEqual(out1, sHdrFoldOut) && alTruthy(ok2) && alEqual(out2, sHdrDiscOut)) {
 				print("  [PASS] t11-no-false-fold-macros-and-discovered-new-headers")
 				return true
@@ -1890,10 +1914,10 @@ func xafStT11Idempotence() any {
 	sIdempAll := alCat("(type Qty num)\n", "(type IntPair (tuple int num))\n", "(struct (Box a) (val a) (cnt int) (wt num))\n", "(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n", "(trait (Ord a) :super (Eq a)\n", "  (cmp ((x a) (y a)) -> (or int (or str bool)))\n", "  (def lt ((x a) (y a)) -> bool\n", "    (let ((c (cmp x y)))\n", "      (let ((r (fx< c 0)))\n", "        r))))\n", "(trait (RichOrd a) :super ((Eq a) (Show a))\n", "  (rcmp ((x a) (y a)) -> int)\n", "  (def rtag ((x a) (y a)) -> int\n", "    (if (fx< (rcmp x y) 0) -1 (if (fx> (rcmp x y) 0) 1 0))))\n", "(impl ((a Ord)) (Ord (list a))\n", "  (def cmp ((xs (list a)) (ys (list a))) -> i64\n", "    (let ((n (len xs)))\n", "      (let ((m (len ys)))\n", "        (fx- n m)))))\n", "(impl ((a Ord) (b Ord)) (Ord (pair a b))\n", "  (def cmp ((p1 (pair a b)) (p2 (pair a b))) -> i64\n", "    (let ((a1 (step1 p1)))\n", "      (let ((a2 (step2 a1)))\n", "        (step3 a2)))))\n", "(impl ((a Ord)) (Ord (Box a))\n", "  (def cmp ((x (Box a)) (y (Box a))) -> i64\n", "    (let ((vx (Box-val x)))\n", "      (let ((vy (Box-val y)))\n", "        (cmp vx vy)))))\n", "(def parse-num ((s str) (k num)) -> int\n", "  (let ((n (int s)))\n", "    (let ((m (+ n k)))\n", "      (int m))))\n")
 	return xafAllPass(
 		func() any {
-			ok1, _c1, out1 := xafFormatSource(sIdempAll, all)
+			ok1, _, out1 := xafFormatSource(sIdempAll, all)
 			ok2, chg2, out2 := xafFormatSource(out1, all)
 			ok3, chg3, out3 := xafFormatSource(out2, all)
-			okf1, _cf1, outf1 := xafFormatSource(sIdempAll, allFold)
+			okf1, _, outf1 := xafFormatSource(sIdempAll, allFold)
 			okf2, chgf2, outf2 := xafFormatSource(outf1, allFold)
 			if (alTruthy(ok1) &&
 				alTruthy(ok2) &&
@@ -1923,7 +1947,7 @@ func xafStT11Idempotence() any {
 			bigSrc := alCat(pad, sIdempAll)
 			ok1, chg1, out1 := xafFormatSource(bigSrc, all)
 			ok2, chg2, out2 := xafFormatSource(out1, all)
-			okSm, _cs, outSm := xafFormatSource(sIdempAll, all)
+			okSm, _, outSm := xafFormatSource(sIdempAll, all)
 			if (alTruthy(ok1) &&
 				alTruthy(chg1) &&
 				alTruthy(ok2) &&
@@ -2579,7 +2603,7 @@ func xafStT12FoldDiscoverStream() any {
 			bigSrc := alCat(pad, sCombined)
 			ok1, chg1, out1 := xafFormatSource(bigSrc, all)
 			ok2, chg2, out2 := xafFormatSource(out1, all)
-			okSm, _cs, outSm := xafFormatSource(sCombined, all)
+			okSm, _, outSm := xafFormatSource(sCombined, all)
 			if (alTruthy(ok1) &&
 				alTruthy(chg1) &&
 				alTruthy(ok2) &&
@@ -2657,9 +2681,10 @@ func xafRunSelfTest() any {
 		xafRunWaveT9cSelfTests(),
 		xafRunWaveT11SelfTests(),
 		xafRunWaveT12SelfTests(),
+		xafRunWaveT15SelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 259/259 cases passed")
+		print("[PASS] alien-fmt self-test: 271/271 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

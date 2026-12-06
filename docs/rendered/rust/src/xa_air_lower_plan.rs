@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1807,6 +1809,8 @@ pub fn xa_air_l_retguard_fact(rg0: Val) -> Val {
             vec!["kind", "vec"]
         } else if al_eq(head(rg0), sym("tvec")) {
             vec!["kind", nth(1, rg0)]
+        } else if al_truthy(&(xa_air_l_gk_rec_p(rg0))) {
+            vec!["kind", "map"]
         } else if al_eq(head(rg0), sym("raw-f64-struct")) {
             vec!["kind", "raw-f64-struct"]
         } else if al_eq(head(rg0), sym("raw-i64-struct")) {

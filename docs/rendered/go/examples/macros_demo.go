@@ -139,10 +139,10 @@ func applyScore(f func(int64) int64, n int64) int64 {
 func parsePositive(n int64) struct{ Head AlSym; Tail ParseOut } {
 	if (n > 0) {
 		var v ParseOut = n
-		return alCons(alSym("ok"), v)
+		return struct{ Head AlSym; Tail ParseOut }{Head: alSym("ok"), Tail: v}
 	} else {
 		var v ParseOut = "non-positive"
-		return alCons(alSym("err"), v)
+		return struct{ Head AlSym; Tail ParseOut }{Head: alSym("err"), Tail: v}
 	}
 }
 

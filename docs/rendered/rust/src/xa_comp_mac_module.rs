@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -221,8 +223,39 @@ pub fn xa_mod_rw_hdr_tcons(ps: Val, env: Val, acc: Val) -> Val {
         reverse(acc)
     } else if (!pairp(ps)) {
         xa_rev_prepend(acc, ps)
+    } else if al_truthy(&(xa_trmp_kw_p(head(ps)))) {
+        xa_rev_prepend(
+            acc,
+            cons(
+                head(ps),
+                xa_mod_rw_where_cons(tail(ps), xa_mod_pimpl_tp_set(reverse(acc), xa_nth_safe(11, env)), env, None)
+            )
+        )
     } else {
         xa_mod_rw_hdr_tcons(tail(ps), env, cons(xa_mod_rw_hdr_tcon(head(ps), env), acc))
+    }
+}
+
+/// Resolves the Wave-T15 `:where` constraints of a generic header in the module's scope: each trait name, and
+/// the associated type names and types of their arguments, with the header's own type parameters `tpset` kept.
+pub fn xa_mod_rw_where_cons(cs: Val, tpset: Val, env: Val, acc: Val) -> Val {
+    if pairp(cs).is_none() {
+        reverse(acc)
+    } else {
+        let c = head(cs);
+        xa_mod_rw_where_cons(tail(cs), tpset, env, cons(
+            (if al_truthy(&(xa_trmp_eq_con_p(c))) { cons(head(c), xa_mod_rw_type_all(tail(c), tpset, env, None)) } else { (if (pairp(c) && al_truthy(&(xa_proper_list_p(c))) && symbolp(head(c)) && (!head(c).is_none())) { cons(xa_mod_rw_sym(head(c), None, None, env), xa_mod_rw_type_all(tail(c), tpset, env, None)) } else { c }) }),
+            acc
+        ))
+    }
+}
+
+/// Qualifies every type of a list in the module's scope.
+pub fn xa_mod_rw_type_all(ts: Val, tpset: Val, env: Val, acc: Val) -> Val {
+    if pairp(ts).is_none() {
+        reverse(acc)
+    } else {
+        xa_mod_rw_type_all(tail(ts), tpset, env, cons(xa_mod_rw_type(head(ts), tpset, env), acc))
     }
 }
 
@@ -502,6 +535,8 @@ pub fn xa_mod_rw_trait_methods(ms: Val, curmod: Val, tpset: Val, env: Val, tdisp
         reverse(acc)
     } else if (al_truthy(&(xa_tr_super_kw_p(head(ms)))) && pairp(tail(ms))) {
         xa_mod_rw_trait_methods(tail(tail(ms)), curmod, tpset, env, tdisp, cons(xa_mod_rw_super_spec(nth(1, ms), env), cons(head(ms), acc)))
+    } else if al_truthy(&(xa_trmp_assoc_entry_p(head(ms)))) {
+        xa_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xa_mod_rw_assoc_decl(head(ms), curmod, env, tdisp), acc))
     } else {
         xa_mod_rw_trait_methods(tail(ms), curmod, tpset, env, tdisp, cons(xa_mod_rw_trait_method(head(ms), curmod, tpset, env, tdisp), acc))
     }
@@ -569,7 +604,7 @@ pub fn xa_mod_rw_impl_method(d: Val, curmod: Val, env: Val, tdisp: Val) -> Val {
     if (if pairp(d) {
         if symbolp(head(d)) {
             if al_truthy(&(xa_proper_list_p(d))) {
-                if al_truthy(&(xa_str_in(string_downcase(head(d).to_string()), "def", "defun"))) {
+                if al_truthy(&(xa_str_in(string_downcase(head(d).to_string()), "def", "defun", "def-", "defun-local"))) {
                     (pairp(tail(d)) && (symbolp(nth(1, d)) && ((!(nth(1, d)).is_none()) && pairp(tail(tail(d))))))
                 } else {
                     None
@@ -604,7 +639,50 @@ pub fn xa_mod_rw_impl_methods(ds: Val, curmod: Val, env: Val, tdisp: Val, acc: V
     if pairp(ds).is_none() {
         reverse(acc)
     } else {
-        xa_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(xa_mod_rw_impl_method(head(ds), curmod, env, tdisp), acc))
+        xa_mod_rw_impl_methods(tail(ds), curmod, env, tdisp, cons(
+            if al_truthy(&(xa_trmp_assoc_entry_p(head(ds)))) {
+                xa_mod_rw_assoc_bind(head(ds), env)
+            } else {
+                xa_mod_rw_impl_method(head(ds), curmod, env, tdisp)
+            },
+            acc
+        ))
+    }
+}
+
+/// Qualifies a trait's `(:type Name Bound ...)` entry inside a module: the name becomes the member `m/Name` (the
+/// spelling the module's type scope resolves `Name` to) and each bound resolves as a trait.
+pub fn xa_mod_rw_assoc_decl(e: Val, curmod: Val, env: Val, tdisp: Val) -> Val {
+    if (al_truthy(&(xa_proper_list_p(e))) &&
+        pairp(tail(e)) &&
+        symbolp(nth(1, e)) &&
+        (!(nth(1, e)).is_none())) {
+        cons(
+            head(e),
+            cons(
+                xa_mod_rw_method_name(nth(1, e), curmod, tdisp),
+                xa_mod_rw_hdr_tnames(tail(tail(e)), env, None)
+            )
+        )
+    } else {
+        e
+    }
+}
+
+/// Qualifies an impl's `(:type Name T)` binding: the name resolves as a type-scope member, `T` as a type (the
+/// impl's own type parameters are already in the environment's type-parameter scope).
+pub fn xa_mod_rw_assoc_bind(e: Val, env: Val) -> Val {
+    if (al_truthy(&(xa_proper_list_p(e))) &&
+        (xa_list_len(e) == 3) &&
+        symbolp(nth(1, e)) &&
+        (!(nth(1, e)).is_none())) {
+        vec![
+            head(e),
+            xa_mod_rw_sym(nth(1, e), xa_nth_safe(11, env), true, env),
+            xa_mod_rw_type(nth(2, e), xa_nth_safe(11, env), env)
+        ]
+    } else {
+        e
     }
 }
 
@@ -630,17 +708,16 @@ pub fn xa_mod_rw_cimpl_form(f: Val, env: Val) -> Val {
             pairp(hdr) &&
             al_truthy(&(xa_proper_list_p(hdr))) &&
             symbolp(head(hdr)) &&
-            pairp(tail(hdr)) &&
-            tail(tail(hdr)).is_none()) {
+            pairp(tail(hdr))) {
         true
     } else {
         panic!("{}", "Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
     };
     let tdisp = string_downcase(head(hdr).to_string());
     let ntr = xa_mod_rw_sym(head(hdr), None, None, env);
-    let nty = xa_mod_rw_type(nth(1, hdr), None, env);
+    let ntys = xa_mod_rw_type_all(tail(hdr), None, env, None);
     let nds = xa_mod_rw_impl_methods(tail(tail(f)), curmod, env, tdisp, None);
-    cons(head(f), cons(vec![ntr, nty], nds))
+    cons(head(f), cons(cons(ntr, ntys), nds))
 }
 
 /// Qualifies a parameterized `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` declaration, the
@@ -656,8 +733,7 @@ pub fn xa_mod_rw_pimpl_form(f: Val, env: Val) -> Val {
             al_truthy(&(xa_proper_list_p(tpsraw))) &&
             al_truthy(&(xa_proper_list_p(hdr))) &&
             symbolp(head(hdr)) &&
-            pairp(tail(hdr)) &&
-            tail(tail(hdr)).is_none()) {
+            pairp(tail(hdr))) {
         true
     } else {
         panic!("{}", "Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")
@@ -667,9 +743,9 @@ pub fn xa_mod_rw_pimpl_form(f: Val, env: Val) -> Val {
     let tdisp = string_downcase(head(hdr).to_string());
     let ntps = xa_mod_rw_pimpl_tps(tpsraw, env, None);
     let ntr = xa_mod_rw_sym(head(hdr), None, None, env);
-    let nty = xa_mod_rw_type(nth(1, hdr), tpset, env1);
+    let ntys = xa_mod_rw_type_all(tail(hdr), tpset, env1, None);
     let nds = xa_mod_rw_impl_methods(tail(tail(tail(f))), curmod, env1, tdisp, None);
-    cons(head(f), cons(ntps, cons(vec![ntr, nty], nds)))
+    cons(head(f), cons(ntps, cons(cons(ntr, ntys), nds)))
 }
 
 /// Collects the type-parameter names a parameterized impl declares, the bare `a` and the constrained
@@ -2492,6 +2568,8 @@ pub fn xa_ta_collect_aliases(forms: Val, sdmap: Val, tamap: Val, order: Val) -> 
                 let _effok = xa_validate_tdecl_effs(vec![tgt], xa_hdr_effparams_only(tps, None));
                 if ((tname.len() == 0) || (al_at(tname, 0) == 33)) {
                     panic!("{}", concat("Type error: invalid type alias name ", tname));
+                } else if (al_at(tname, 0) == 32) {
+                    xa_rec_chk_decl_name(tname)
                 } else if al_truthy(&(xa_builtin_type_name_p(tname))) {
                     panic!("{}", concat("Type error: cannot redefine builtin type ", tname));
                 } else if (!(xa_sb_has_p(tname, tamap)).is_none()) {
@@ -3363,9 +3441,9 @@ pub fn xa_expand_macros_pre_b(forms00: Val, nodelim: Val) -> Val {
     let forms0 = xa_ref_desugar(forms00);
     let _pre = xa_mod_chk_privs_pre(forms0);
     let need = xa_tr_needs_p(forms0);
-    let pa = (if al_truthy(&(need)) { xa_tr_pass_a(forms0, None) } else { None });
+    let pa = (if al_truthy(&(need)) { xa_tr_pass_a(forms0, xa_trat_refined_seed(forms00)) } else { None });
     let forms = xa_expand_type_aliases_lim((if al_truthy(&(need)) { head(pa) } else { forms0 }), None, nodelim);
-    let stbl0 = xa_mac_collect_structs(forms, None);
+    let stbl0 = xa_trat_mac_assoc_map(pa, xa_mac_collect_structs(forms, None));
     let stbl = (if (nodelim > 0) { xa_avl_put("__sbx_nodelim", nodelim, stbl0) } else { stbl0 });
     let res0 = xa_mac_expand_top_loop(forms, stbl, cons(1, cons(sym("lazy"), forms)), None);
     vec![res0, pa, stbl]

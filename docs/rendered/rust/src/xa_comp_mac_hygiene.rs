@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -183,7 +185,7 @@ pub fn xa_mod_trait_method_names(ms: Val, mname: Val, acc: Val) -> Val {
     } else {
         let m = head(ms);
         let _pv = xa_tr_chk_trait_entry(m, concat("in module ", mname));
-        let mh = (if al_truthy(&(xa_mod_trait_def_entry_p(m))) { nth(1, m) } else { (if pairp(m) { head(m) } else { None }) });
+        let mh = (if al_truthy(&(xa_mod_trait_def_entry_p(m))) { nth(1, m) } else { (if al_truthy(&(xa_trmp_assoc_entry_p(m))) { xa_nth_safe(1, m) } else { (if pairp(m) { head(m) } else { None }) }) });
         xa_mod_trait_method_names(tail(ms), mname, if (symbolp(mh) && (!mh.is_none())) {
             cons(xa_mod_check_no_slash_sym(mh, concat("trait method in module ", mname)), acc)
         } else {
@@ -600,7 +602,7 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                     xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, true, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
                 }
             } else if (hn == "trait") {
-                xa_mod_scan_body(tail(body), mname, exps, xa_mod_add_trait_defs(cons(xa_mod_trait_decl_name(f, mname), xa_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), typmap, adtset, field_decls, mod_exptyps)
+                xa_mod_scan_body(tail(body), mname, exps, xa_mod_add_trait_defs(cons(xa_mod_trait_decl_name(f, mname), xa_mod_trait_method_names(tail(tail(f)), mname, None)), defmap), xa_trat_mod_assoc_types(f, typmap), adtset, field_decls, mod_exptyps)
             } else {
                 xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
             }

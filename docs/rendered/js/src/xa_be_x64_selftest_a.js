@@ -587,7 +587,7 @@ function xaBeX64JitSelftest(cmod0) {
                           ? (
                             al_truthy((() => {
                               const seed = xaBeX64JitSeedTbl([cons("xfn_f", 1n), cons("rt_alloc", 4200000n)], lcl, null);
-                              return (al_equal(seed.get("rt_alloc"), 4200000n) && al_bool((!seed.has("xfn_f"))));
+                              return (al_equal((seed.get("rt_alloc") ?? null), 4200000n) && al_bool((!seed.has("xfn_f"))));
                             })())
                               ? (
                                 al_truthy((() => {

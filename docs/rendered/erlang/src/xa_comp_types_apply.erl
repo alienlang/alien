@@ -1052,14 +1052,35 @@ xa_gtyp_apply_call_val(Hn, ArgsOrig, ArgVals0, Env, State, Dyn) ->
                         St0 = al_at(State, 3),
                         Isinf = al_at(State, 6),
                         Ghit = xa_gtyp_raw_signature(Hn, State),
-                        case (al_truthy(xa_gtyp_std_poly_p(Hn)) andalso
-                            (al_null(al_at(State, 13)) orelse al_null(xa_sb_get_val((" ?user_std:" ++ Hn), St0))) andalso
-                            al_truthy(xa_gtyp_rawsig_untyped_p(Ghit))) of
+                        case al_truthy(xa_gtrec_op_site_p(
+                            Hn,
+                            Argc,
+                            ArgsOrig,
+                            ArgVals,
+                            case al_truthy(xa_gtyp_std_poly_p(Hn)) of
+                                true ->
+                                    ((not al_null(al_at(State, 13))) andalso
+                                        (not al_null(xa_sb_get_val((" ?user_std:" ++ Hn), St0))));
+                                false ->
+                                    case Ghit of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            xa_sb_has_p(Hn, Funs)
+                                    end
+                            end,
+                            al_car(Dyn)
+                        )) of
                             true -> _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
-                            xa_gtyp_eval_std_poly(Hn, Argc, ArgsOrig, ArgVals, State, Dyn);
-                            false -> case (al_truthy(Ghit) orelse al_truthy(xa_sb_has_p(Hn, Funs))) of
-                                true -> xa_gtyp_apcv_user(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Ghit, Curfn, Ft2, St0, Isinf);
-                                false -> xa_gtyp_apcv_bi(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc)
+                            xa_gtrec_op(Hn, ArgsOrig, ArgVals, State, Dyn);
+                            false -> case (al_truthy(xa_gtyp_std_poly_p(Hn)) andalso
+                                (al_null(al_at(State, 13)) orelse al_null(xa_sb_get_val((" ?user_std:" ++ Hn), St0))) andalso
+                                al_truthy(xa_gtyp_rawsig_untyped_p(Ghit))) of
+                                true -> _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
+                                xa_gtyp_eval_std_poly(Hn, Argc, ArgsOrig, ArgVals, State, Dyn);
+                                false -> case (al_truthy(Ghit) orelse al_truthy(xa_sb_has_p(Hn, Funs))) of
+                                    true -> xa_gtyp_apcv_user(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Ghit, Curfn, Ft2, St0, Isinf);
+                                    false -> xa_gtyp_apcv_bi(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc)
+                                end
                             end
                         end
                 end
@@ -2083,6 +2104,7 @@ xa_gtyp_eval_uniq(Args, Env, Kstk, State, Dyn) ->
                         false -> case ((not (Declt =:= nil orelse Declt =:= [])) andalso
                             (is_list(Rhs) andalso Rhs =/= []) andalso
                             is_atom(al_car(Rhs)) andalso
+                            al_null(xa_gtrec_top_rec_p(Declt, al_car(Dyn))) andalso
                             (al_truthy(xa_str_in(al_str(al_car(Rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) orelse
                                 ((al_str(al_car(Rhs)) =:= "lambda") andalso
                                     al_truthy(begin

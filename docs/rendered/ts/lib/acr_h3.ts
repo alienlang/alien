@@ -441,7 +441,7 @@ export namespace acr_h3 {
     if ((fs === null)) {
       return bytesConcat(reverse(acc));
     } else {
-      return encFields(ns, vs, tail(fs), cons(encField(ns, vs, head(head(fs)), tail(head(fs))), acc));
+      return encFields(ns, vs, tail(fs), cons(encField(ns, vs, head(fs)[0], head(fs)[1]), acc));
     }
   }
 
@@ -558,8 +558,8 @@ export namespace acr_h3 {
   export function h3HeaderGet(fs: readonly [string, string][], name: string): string {
     if ((fs === null)) {
       return "";
-    } else if (al_equal(head(head(fs)), name)) {
-      return tail(head(fs));
+    } else if (al_equal(head(fs)[0], name)) {
+      return head(fs)[1];
     } else {
       return h3HeaderGet(tail(fs), name);
     }
@@ -592,7 +592,7 @@ export namespace acr_h3 {
     if ((ps === null)) {
       return bytesConcat(reverse(acc));
     } else {
-      return encSettings(tail(ps), cons((vlq(head(head(ps))) + vlq(tail(head(ps)))), acc));
+      return encSettings(tail(ps), cons((vlq(head(ps)[0]) + vlq(head(ps)[1])), acc));
     }
   }
 
@@ -635,7 +635,7 @@ export namespace acr_h3 {
   /** Wire encoding: type varint, length varint, payload. */
   export function h3EncodeFrame(f: H3Frame): string {
     const p = frameParts(f);
-    return (vlq(head(p)) + vlq(al_len(tail(p))) + tail(p));
+    return (vlq(p[0]) + vlq(al_len(p[1])) + p[1]);
   }
 
   /** Concatenated wire encoding of several frames. */
@@ -894,7 +894,7 @@ export namespace acr_h3 {
     if ((hs === null)) {
       return reverse(acc);
     } else {
-      return lowerHeaders(tail(hs), cons(cons(lowerLoop(head(head(hs)), 0n, null), tail(head(hs))), acc));
+      return lowerHeaders(tail(hs), cons(cons(lowerLoop(head(hs)[0], 0n, null), head(hs)[1]), acc));
     }
   }
 
@@ -1094,9 +1094,9 @@ export namespace acr_h3 {
     if ((fs === null)) {
       return true;
     } else {
-      const n = head(head(fs));
+      const n = head(fs)[0];
       const pseudo = pseudoP(n);
-      if (((!al_truthy(nameOk(n))) || al_truthy(hasCtl(tail(head(fs)))))) {
+      if (((!al_truthy(nameOk(n))) || al_truthy(hasCtl(head(fs)[1])))) {
         return null;
       } else if ((al_truthy(pseudo) && al_truthy(seenRegular))) {
         return null;
@@ -1142,8 +1142,8 @@ export namespace acr_h3 {
     if ((fs === null)) {
       return true;
     } else {
-      const n = head(head(fs));
-      if (al_truthy(connSpecific(n, tail(head(fs))))) {
+      const n = head(fs)[0];
+      if (al_truthy(connSpecific(n, head(fs)[1]))) {
         return null;
       } else if (al_truthy(pseudoP(n))) {
         if (((member(n, allowed) === null) || (!(member(n, seen) === null)))) {
@@ -1163,7 +1163,7 @@ export namespace acr_h3 {
     if ((fs === null)) {
       return acc;
     } else {
-      return countField(tail(fs), name, (al_equal(head(head(fs)), name) ? al_wrap((acc + 1n)) : acc));
+      return countField(tail(fs), name, (al_equal(head(fs)[0], name) ? al_wrap((acc + 1n)) : acc));
     }
   }
 
@@ -1281,7 +1281,7 @@ export namespace acr_h3 {
     if ((fs === null)) {
       return reverse(acc);
     } else {
-      return regularFields(tail(fs), (al_truthy(pseudoP(head(head(fs)))) ? acc : cons(head(fs), acc)));
+      return regularFields(tail(fs), (al_truthy(pseudoP(head(fs)[0])) ? acc : cons(head(fs), acc)));
     }
   }
 
@@ -1509,12 +1509,12 @@ export namespace acr_h3 {
     if ((hs === null)) {
       return reverse(acc);
     } else {
-      const n = head(head(hs));
+      const n = head(hs)[0];
       return userHeaders(tail(hs), (
         (al_truthy(pseudoP(n)) ||
           al_equal(n, "content-length") ||
           al_equal(n, "te") ||
-          al_truthy(connSpecific(n, tail(head(hs)))))
+          al_truthy(connSpecific(n, head(hs)[1])))
           ? acc
           : cons(head(hs), acc)
       ));
@@ -2088,7 +2088,11 @@ export namespace acr_h3 {
   function budgetDrop(b: H3Budget, p: Pid<H3Ack>): H3Budget {
     const charged = h3budgetCharged(b);
     if (charged.has(p)) {
-      return makeH3budget(h3budgetCap(b), al_wrap((h3budgetHeld(b) - charged.get(p))), mapDel(charged, p));
+      return makeH3budget(
+        h3budgetCap(b),
+        al_wrap((h3budgetHeld(b) - (charged.get(p) ?? null))),
+        mapDel(charged, p)
+      );
     } else {
       return b;
     }
@@ -2129,9 +2133,9 @@ export namespace acr_h3 {
           const n = __xar_m.n;
           const r = budgetStep(bud, reply, n);
           if ((n > 0n)) {
-            send(reply, H3Ok(rtag, head(r)));
+            send(reply, H3Ok(rtag, r[0]));
           }
-          return connDrain(c, active, deadline, tail(r));
+          return connDrain(c, active, deadline, r[1]);
         }
         return null;
       }
@@ -2198,15 +2202,15 @@ export namespace acr_h3 {
         const n = __xar_m.n;
         const r = budgetStep(bud, reply, n);
         if ((n > 0n)) {
-          send(reply, H3Ok(rtag, head(r)));
+          send(reply, H3Ok(rtag, r[0]));
         }
-        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, tail(r));
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, r[1]);
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const p = head(tail(__xar_m));
         const reason = head(tail(tail(__xar_m)));
         if ((active.has(p) && (!(al_eq(reason, sym("normal")))))) {
-          q.quicStreamReset(c, active.get(p), 258n);
+          q.quicStreamReset(c, (active.get(p) ?? null), 258n);
         }
         return serverConn(c, handler, ctlSid, tag, untrack(active, p), maxBidi, claimed, budgetDrop(bud, p));
       }

@@ -141,13 +141,37 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsVec(x any) bool { _, ok := x.([]any); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -167,14 +191,38 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecv() any { return nil }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Check whether a byte is Lisp whitespace recognized by the signature scanner (matches parse-lisp).
 func xalIsLispWs(c int64) bool {
@@ -298,9 +346,9 @@ func xalCapTokMask(tok string) int64 {
 // Store a positive uniqueness/capability bitmask for name, deleting any stale zero entry.
 func xalPutNonzeroMask(mp XalIntmap, nm string, mask int64) XalIntmap {
 	if (mask > 0) {
-		return alPut(mp, nm, mask)
+		return alNarrow[XalIntmap](alPut(mp, nm, mask))
 	} else if alHas(mp, nm) {
-		return alDel(mp, nm)
+		return alNarrow[XalIntmap](alDel(mp, nm))
 	} else {
 		return mp
 	}
@@ -407,7 +455,7 @@ func xalRecFormDef(kind int64, name string, pc int64, umask int64, cmask int64, 
 // Append a length-prefixed token to the structural declaration fingerprint stream for cache invalidation.
 func xalPushDeclTok(mst []any, tok string) []any {
 	acc := alAt(mst, 6)
-	return alPut(mst, 6, alCons(tok, alCons(bytesU32(alLen(tok)), acc)))
+	return alNarrow[[]any](alPut(mst, 6, alCons(tok, alCons(bytesU32(alLen(tok)), acc))))
 }
 
 // Append sorted '<pfx><name>:<mask>' tokens into the declaration hash stream so mask changes invalidate caches.
@@ -1655,7 +1703,7 @@ func xalPackImportsLoop(keys XalStrlist, selfMods XalStrset, acc XalStrlist) str
 // 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 // Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 func xalSigScannerVer() string {
-	return "xsg8-scan-v5"
+	return "xsg8-scan-v7"
 }
 
 // Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
@@ -1927,9 +1975,9 @@ func xalDupScanFiles(paths XalStrlist, seen map[string]struct{ Head string; Tail
 func xalDupParse(src string) struct{ Head bool; Tail []any } {
 	r := tryParseLisp(src)
 	if alEq(alAt(r, 0), alSym("ok")) {
-		return alCons(true, alAt(r, 1))
+		return struct{ Head bool; Tail []any }{Head: true, Tail: alAt(r, 1)}
 	} else {
-		return alCons(nil, nil)
+		return struct{ Head bool; Tail []any }{Head: nil, Tail: nil}
 	}
 }
 
@@ -2666,7 +2714,7 @@ func xalA64ScanObjs(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, symVa XalIntma
 			textVas := xalA64TextVasLoop(rs, 0, alLen(rs), symVa, nil)
 			objOff := alGet(toffsMap, idx)
 			venStart := alWrap((objOff + alLen(alAt(obj, 3))))
-			vm2, vlRev, _nv2 := xalA64ScanObjRels(
+			vm2, vlRev, _ := xalA64ScanObjRels(
 	tr,
 	0,
 	rlen,
@@ -3131,8 +3179,8 @@ func xalCollectBtblBin(bin string, pos int64, n int64, cinfo XalIntpair, hasExt 
 				return xalCollectBtblBin(bin, alWrap((pos + 8)), n, cinfo, hasExt, alWrap((nBt + 1)), nch, zero)
 			}
 		} else {
-			_clo, p1 := xalReadBtblVaOrSym(bin, pos, cva, clen, 16)
-			_name, p2 := xalReadBtblVaOrSym(bin, p1, cva, clen, 1)
+			_, p1 := xalReadBtblVaOrSym(bin, pos, cva, clen, 16)
+			_, p2 := xalReadBtblVaOrSym(bin, p1, cva, clen, 1)
 			return xalCollectBtblBin(bin, p2, n, cinfo, true, alWrap((nBt + 1)), nil, zero)
 		}
 	}
@@ -3350,7 +3398,7 @@ func xalReresolveMissedObjs(missIobjs []XalIdxobjpair, symVa XalIntmap, vasMap X
 		pair := alHead(missIobjs)
 		idx := alHead(pair)
 		rbin := alAt(alTail(pair), 13)
-		vbin, mm2, mr2, _hm := xalResolveObj(rbin, symVa, mm, mr)
+		vbin, mm2, mr2, _ := xalResolveObj(rbin, symVa, mm, mr)
 		return xalReresolveMissedObjs(alTail(missIobjs), symVa, alPut(vasMap, idx, vbin), mm2, mr2)
 	}
 }
@@ -4196,16 +4244,16 @@ func xalEmitTextsPatched(iobjs []XalIdxobjpair, toffsMap XalIdxintmap, curOff in
 		pad := alWrap((objOff - curOff))
 		c0 := func() any { if (pad > 0) { return alCons(func() any { if alTruthy(isA64) { return xalA64Nops(pad) }; return xalNops(pad) }(), chunks) }; return chunks }()
 		basek := alWrap(alShl(idx, 3))
-		s0 := alGet(pmap, alWrap((basek + 1)))
+		s0 := pmap[alWrap((basek + 1))]
 		tlen := alLen(alAt(obj, 3))
 		c1 := func() any {
 			if alTruthy(s0) {
-				s1 := alGet(pmap, alWrap((basek + 2)))
-				s2 := alGet(pmap, alWrap((basek + 3)))
-				s3 := alGet(pmap, alWrap((basek + 4)))
+				s1 := pmap[alWrap((basek + 2))]
+				s2 := pmap[alWrap((basek + 3))]
+				s3 := pmap[alWrap((basek + 4))]
 				return alCons(s3, alCons(s2, alCons(s1, alCons(s0, c0))))
 			} else {
-				pr := alGet(pmap, basek)
+				pr := pmap[basek]
 				tb := func() any { if alTruthy(pr) { return alHead(pr) }; return alAt(obj, 3) }()
 				if (tlen > 0) {
 					return alCons(tb, c0)
@@ -4309,8 +4357,8 @@ func xalEmitCdatasPatched(iobjs []XalIdxobjpair, curDlen int64, pmap map[int64]a
 		idx := alHead(pair)
 		obj := alTail(pair)
 		basek := alWrap(alShl(idx, 3))
-		cOnly := alGet(pmap, alWrap((basek + 5)))
-		pr := func() any { if alTruthy(cOnly) { return nil }; return alGet(pmap, basek) }()
+		cOnly := pmap[alWrap((basek + 5))]
+		pr := func() any { if alTruthy(cOnly) { return nil }; return pmap[basek] }()
 		cb := func() any {
 			if alTruthy(cOnly) {
 				return cOnly
@@ -4680,12 +4728,12 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 				sv4b(alPut(alPut(symVa4, "xa_mut_globals_end", mutEndVa), "xa_user_globals_end", mutEndVa)),
 				bindOk(d4(symVa5, cvaMap, err5), xalP1Cdata(nonrtIobjs, d3a, datavaddr, sv4b, cvaMap1)),
 				func() any {
-					nBtbl, hasBtExt, fastBtBytes := xalCollectBtblFast(iobjs, cvaMap, toffsMap, isA64, objVlists)
+					_, _, _ = xalCollectBtblFast(iobjs, cvaMap, toffsMap, isA64, objVlists)
 					return nil
 				}(),
 				hasBtbl((nBtbl > 0)),
 				func() any {
-					nExps, dups, hasExt, fastExpBytes := xalCollectExpsFast(iobjs, cvaMap, hasBtbl)
+					_, _, _, _ = xalCollectExpsFast(iobjs, cvaMap, hasBtbl)
 					return nil
 				}(),
 				d4a(alWrap((d4 + xalAlignPad(d4, 8)))),
@@ -4702,33 +4750,33 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 				startVa(alGet(symVa0, "_start")),
 				failWhen((startVa == nil), "Missing entry symbol '_start'"),
 				func() any {
-					vasMap0, mm1, mr1, missIobjs := xalResolveAllObjs(iobjs, symVa0)
+					_, _, _, _ = xalResolveAllObjs(iobjs, symVa0)
 					return nil
 				}(),
 				func() any {
-					mm1e0, mr1e0 := func() any { if alTruthy(hasExt) { return xalCollectExtExpAll(iobjs, cvaMap, symVa0, mm1, mr1) }; return alValues(mm1, mr1) }()
+					_, _ = func() any { if alTruthy(hasExt) { return xalCollectExtExpAll(iobjs, cvaMap, symVa0, mm1, mr1) }; return alValues(mm1, mr1) }()
 					return nil
 				}(),
 				func() any {
-					mm1e, mr1e := func() any { if alTruthy(hasBtExt) { return xalCollectExtBtblAll(iobjs, cvaMap, symVa0, mm1e0, mr1e0) }; return alValues(mm1e0, mr1e0) }()
+					_, _ = func() any { if alTruthy(hasBtExt) { return xalCollectExtBtblAll(iobjs, cvaMap, symVa0, mm1e0, mr1e0) }; return alValues(mm1e0, mr1e0) }()
 					return nil
 				}(),
 				needLazy(alAnd((!(mr1e == nil)), func() any { return xalHasXcloSym(mr1e) })),
 				symVa(func() any { if alTruthy(needLazy) { return xalResolveLazyXclo(iobjs, cvaMap, mm1e, symVa0) }; return symVa0 }()),
 				func() any {
-					vasMap, mm2, mr2 := func() any { if alTruthy(needLazy) { return xalReresolveMissedObjs(missIobjs, symVa, vasMap0, map[any]any{}, nil) }; return alValues(vasMap0, mm1, mr1) }()
+					_, _, _ = func() any { if alTruthy(needLazy) { return xalReresolveMissedObjs(missIobjs, symVa, vasMap0, map[any]any{}, nil) }; return alValues(vasMap0, mm1, mr1) }()
 					return nil
 				}(),
 				func() any {
-					mm3, mr3 := xalCheckSymList(initSyms, symVa, mm2, mr2)
+					_, _ = xalCheckSymList(initSyms, symVa, mm2, mr2)
 					return nil
 				}(),
 				func() any {
-					pubExpBytes, mm4a, mr4a := func() any { if alTruthy(fastExpBytes) { return alValues(fastExpBytes, mm3, mr3) }; return xalBuildExpsSlow(iobjs, []any{cvaMap, dups, hasBtbl}, symVa, mm3, mr3) }()
+					_, _, _ = func() any { if alTruthy(fastExpBytes) { return alValues(fastExpBytes, mm3, mr3) }; return xalBuildExpsSlow(iobjs, []any{cvaMap, dups, hasBtbl}, symVa, mm3, mr3) }()
 					return nil
 				}(),
 				func() any {
-					btBytes, _mm4, mr4 := func() any {
+					_, _, _ = func() any {
 					if (!alTruthy(hasBtbl)) {
 						return alValues("", mm4a, mr4a)
 					} else if alTruthy(fastBtBytes) {
@@ -4833,7 +4881,7 @@ func xalLinkEmitElf64(st []any) any {
 			phd(xalPackPhdrAlign(6, dataoff, datavaddr, datasz, dmemsz, palign)),
 			ch0([]any{phd, pht, ehdr}),
 			func() any {
-				toff1, ch1 := xalEmitTextsPatched(iobjs, toffsMap, 176, pmap, isA64, objVlists, ch0)
+				_, _ = xalEmitTextsPatched(iobjs, toffsMap, 176, pmap, isA64, objVlists, ch0)
 				return nil
 			}(),
 			ipad(alWrap((initOff - toff1))),
@@ -4844,31 +4892,31 @@ func xalLinkEmitElf64(st []any) any {
 				func() any { if alTruthy(isA64) { return xalEmitInitCallsA64(initSyms, alWrap((initOff + 16)), symVa, initVmap, veneerThresh, ch3) }; return xalEmitInitCalls(initSyms, alWrap((initOff + 8)), symVa, ch3) }(),
 			),
 			func() any {
-				toff2, ch4 := func() any { if (alTruthy(isA64) && alTruthy(initVlist)) { return xalEmitA64Veneers(initVlist, toff2a, ch4a) }; return alValues(toff2a, ch4a) }()
+				_, _ = func() any { if (alTruthy(isA64) && alTruthy(initVlist)) { return xalEmitA64Veneers(initVlist, toff2a, ch4a) }; return alValues(toff2a, ch4a) }()
 				return nil
 			}(),
 			ppad(alWrap((dataoff - toff2))),
 			ch5(func() any { if (ppad > 0) { return alCons(xalZeros(ppad), ch4) }; return ch4 }()),
 			func() any {
-				dl1, ch6 := xalEmitCdatasPatched(rtIobjs, 0, pmap, ch5)
+				_, _ = xalEmitCdatasPatched(rtIobjs, 0, pmap, ch5)
 				return nil
 			}(),
 			gp0(xalAlignPad(dl1, 8)),
 			ch6a(func() any { if (gp0 > 0) { return alCons(xalZeros(gp0), ch6) }; return ch6 }()),
 			func() any {
-				dl2, ch7 := xalEmitGmdatas(iobjs, 4, 8, alWrap((dl1 + gp0)), ch6a)
+				_, _ = xalEmitGmdatas(iobjs, 4, 8, alWrap((dl1 + gp0)), ch6a)
 				return nil
 			}(),
 			mp0(xalAlignPad(dl2, 8)),
 			ch7a(func() any { if (mp0 > 0) { return alCons(xalZeros(mp0), ch7) }; return ch7 }()),
 			func() any {
-				dl3, ch8 := xalEmitGmdatas(iobjs, 5, 9, alWrap((dl2 + mp0)), ch7a)
+				_, _ = xalEmitGmdatas(iobjs, 5, 9, alWrap((dl2 + mp0)), ch7a)
 				return nil
 			}(),
 			np0(xalAlignPad(dl3, 8)),
 			ch8a(func() any { if (np0 > 0) { return alCons(xalZeros(np0), ch8) }; return ch8 }()),
 			func() any {
-				dl4, ch9 := xalEmitCdatasPatched(nonrtIobjs, alWrap((dl3 + np0)), pmap, ch8a)
+				_, _ = xalEmitCdatasPatched(nonrtIobjs, alWrap((dl3 + np0)), pmap, ch8a)
 				return nil
 			}(),
 			ep0(xalAlignPad(dl4, 8)),

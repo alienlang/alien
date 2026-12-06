@@ -180,116 +180,119 @@ xa_air_l_cmod_prim_guard_expr(VarSym, Pt) ->
 xa_air_l_cmod_struct_guard_nonopt(VarSym, Pt, Cmod) ->
     case (not is_list(Pt)) of
         true -> nil;
-        false -> case al_truthy(xa_sym_lit_p(Pt)) of
-            true -> xa_sym_guard_ast(VarSym, xa_sym_lit_name(Pt));
-            false -> case (not al_null(xa_air_l_vn_spec(Pt))) of
-                true -> Sp = xa_air_l_vn_spec(Pt),
-                case (al_car(Sp) =:= "vec") of
-                    true -> xa_vecn_guard_and_len(['__xa_plain_vec_p', VarSym], ['__xa_b_vec-len', VarSym], al_cdr(Sp));
-                    false ->
-                        xa_vecn_guard_and_len(
-                            xa_air_l_cmod_prim_guard_expr(VarSym, al_car(Sp)),
-                            ['__xa_b_len', VarSym],
-                            al_cdr(Sp)
-                        )
-                end;
-                false -> case ((al_len(Pt) >= 5) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
-                    true -> N = xa_air_l_parse_uint(al_sub(Pt, 4, al_len(Pt))),
-                    case (N =:= nil orelse N =:= []) of
-                        true -> nil;
-                        false -> ['and', ['__xa_plain_vec_p', VarSym], ['__xa_b_fx=', ['__xa_b_vec-len', VarSym], N]]
+        false -> case al_truthy(xa_typ_rec_code_p(Pt)) of
+            true -> xa_rec_pred_call(VarSym, Pt, Cmod);
+            false -> case al_truthy(xa_sym_lit_p(Pt)) of
+                true -> xa_sym_guard_ast(VarSym, xa_sym_lit_name(Pt));
+                false -> case (not al_null(xa_air_l_vn_spec(Pt))) of
+                    true -> Sp = xa_air_l_vn_spec(Pt),
+                    case (al_car(Sp) =:= "vec") of
+                        true -> xa_vecn_guard_and_len(['__xa_plain_vec_p', VarSym], ['__xa_b_vec-len', VarSym], al_cdr(Sp));
+                        false ->
+                            xa_vecn_guard_and_len(
+                                xa_air_l_cmod_prim_guard_expr(VarSym, al_car(Sp)),
+                                ['__xa_b_len', VarSym],
+                                al_cdr(Sp)
+                            )
                     end;
-                    false -> case (Pt =:= "pvec") of
-                        true -> [
-                            'and',
-                            ['__xa_plain_vec_p', VarSym],
-                            ['__xa_b_fx=', ['__xa_b_vec-len', VarSym], 5],
-                            ['__xa_b_eq', ['__xa_b_vec-ref', VarSym, 0], [quote, '__pvec']],
-                            [
-                                'let',
+                    false -> case ((al_len(Pt) >= 5) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
+                        true -> N = xa_air_l_parse_uint(al_sub(Pt, 4, al_len(Pt))),
+                        case (N =:= nil orelse N =:= []) of
+                            true -> nil;
+                            false -> ['and', ['__xa_plain_vec_p', VarSym], ['__xa_b_fx=', ['__xa_b_vec-len', VarSym], N]]
+                        end;
+                        false -> case (Pt =:= "pvec") of
+                            true -> [
+                                'and',
+                                ['__xa_plain_vec_p', VarSym],
+                                ['__xa_b_fx=', ['__xa_b_vec-len', VarSym], 5],
+                                ['__xa_b_eq', ['__xa_b_vec-ref', VarSym, 0], [quote, '__pvec']],
                                 [
-                                    ['__air_pcnt', ['__xa_b_vec-ref', VarSym, 1]],
-                                    ['__air_pshf', ['__xa_b_vec-ref', VarSym, 2]],
-                                    ['__air_proot', ['__xa_b_vec-ref', VarSym, 3]],
-                                    ['__air_ptail', ['__xa_b_vec-ref', VarSym, 4]]
-                                ],
-                                [
-                                    'and',
-                                    ['__xa_b_numberp', '__air_pcnt'],
-                                    ['__xa_b_>=', '__air_pcnt', 0],
-                                    ['__xa_b_<=', '__air_pcnt', 1152921504606846975],
-                                    ['__xa_b_numberp', '__air_pshf'],
-                                    ['__xa_b_>=', '__air_pshf', 5],
-                                    ['__xa_b_<=', '__air_pshf', 60],
+                                    'let',
                                     [
-                                        'if',
-                                        ['__xa_b_fx=', '__air_pshf', 60],
-                                        true,
-                                        ['__xa_b_fx=', ['__xa_b_fxand', ['__xa_b_fxshr', 37191016277640224, '__air_pshf'], 1], 1]
+                                        ['__air_pcnt', ['__xa_b_vec-ref', VarSym, 1]],
+                                        ['__air_pshf', ['__xa_b_vec-ref', VarSym, 2]],
+                                        ['__air_proot', ['__xa_b_vec-ref', VarSym, 3]],
+                                        ['__air_ptail', ['__xa_b_vec-ref', VarSym, 4]]
                                     ],
-                                    ['__xa_b_vecp', '__air_ptail'],
-                                    ['__xa_b_fx=', ['__xa_b_vec-len', '__air_ptail'], 32],
                                     [
-                                        'or',
-                                        ['__xa_b_null', '__air_proot'],
-                                        ['and', ['__xa_b_vecp', '__air_proot'], ['__xa_b_fx=', ['__xa_b_vec-len', '__air_proot'], 32]]
+                                        'and',
+                                        ['__xa_b_numberp', '__air_pcnt'],
+                                        ['__xa_b_>=', '__air_pcnt', 0],
+                                        ['__xa_b_<=', '__air_pcnt', 1152921504606846975],
+                                        ['__xa_b_numberp', '__air_pshf'],
+                                        ['__xa_b_>=', '__air_pshf', 5],
+                                        ['__xa_b_<=', '__air_pshf', 60],
+                                        [
+                                            'if',
+                                            ['__xa_b_fx=', '__air_pshf', 60],
+                                            true,
+                                            ['__xa_b_fx=', ['__xa_b_fxand', ['__xa_b_fxshr', 37191016277640224, '__air_pshf'], 1], 1]
+                                        ],
+                                        ['__xa_b_vecp', '__air_ptail'],
+                                        ['__xa_b_fx=', ['__xa_b_vec-len', '__air_ptail'], 32],
+                                        [
+                                            'or',
+                                            ['__xa_b_null', '__air_proot'],
+                                            ['and', ['__xa_b_vecp', '__air_proot'], ['__xa_b_fx=', ['__xa_b_vec-len', '__air_proot'], 32]]
+                                        ]
                                     ]
                                 ]
-                            ]
-                        ];
-                        false -> Nf = xa_typ_struct_nf(Pt, Cmod),
-                        case is_number(Nf) of
-                            true -> Tsym = al_sym(xa_air_l_cmod_tag_sym_name(Pt)),
-                            case (al_truthy(xa_typ_struct_all_f64_p(Pt, Cmod)) andalso (Nf >= 1)) of
-                                true -> ['__xa_raw_f64_struct_p', VarSym, Nf, [quote, Tsym]];
-                                false -> case (al_truthy(xa_typ_struct_all_i64_p(Pt, Cmod)) andalso (Nf >= 1)) of
-                                    true -> ['__xa_raw_i64_struct_p', VarSym, Nf, [quote, Tsym]];
-                                    false -> [
-                                        'and',
-                                        ['__xa_plain_vec_p', VarSym],
-                                        ['__xa_b_fx=', ['__xa_b_vec-len', VarSym], (Nf + 1)],
-                                        ['__xa_b_eq', ['__xa_b_vec-ref', VarSym, 0], [quote, Tsym]]
-                                    ]
-                                end
-                            end;
-                            false -> case ((not al_null(xa_typ_data_rec(Pt, Cmod))) orelse
-                                ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:"))) of
-                                true -> Dpt = case ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:")) of
-                                    true -> ("data:" ++ al_sub(Pt, 4, al_len(Pt)));
-                                    false -> Pt
-                                end,
-                                Drec = xa_typ_data_rec(Dpt, Cmod),
-                                case (Drec =:= nil orelse Drec =:= []) of
-                                    true -> nil;
-                                    false ->
-                                        Base = al_car(Drec),
-                                        Nvars = xa_list_len(al_nth(1, Drec)),
-                                        [
+                            ];
+                            false -> Nf = xa_typ_struct_nf(Pt, Cmod),
+                            case is_number(Nf) of
+                                true -> Tsym = al_sym(xa_air_l_cmod_tag_sym_name(Pt)),
+                                case (al_truthy(xa_typ_struct_all_f64_p(Pt, Cmod)) andalso (Nf >= 1)) of
+                                    true -> ['__xa_raw_f64_struct_p', VarSym, Nf, [quote, Tsym]];
+                                    false -> case (al_truthy(xa_typ_struct_all_i64_p(Pt, Cmod)) andalso (Nf >= 1)) of
+                                        true -> ['__xa_raw_i64_struct_p', VarSym, Nf, [quote, Tsym]];
+                                        false -> [
                                             'and',
                                             ['__xa_plain_vec_p', VarSym],
-                                            ['__xa_b_fx>=', ['__xa_b_vec-len', VarSym], 1],
+                                            ['__xa_b_fx=', ['__xa_b_vec-len', VarSym], (Nf + 1)],
+                                            ['__xa_b_eq', ['__xa_b_vec-ref', VarSym, 0], [quote, Tsym]]
+                                        ]
+                                    end
+                                end;
+                                false -> case ((not al_null(xa_typ_data_rec(Pt, Cmod))) orelse
+                                    ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:"))) of
+                                    true -> Dpt = case ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:")) of
+                                        true -> ("data:" ++ al_sub(Pt, 4, al_len(Pt)));
+                                        false -> Pt
+                                    end,
+                                    Drec = xa_typ_data_rec(Dpt, Cmod),
+                                    case (Drec =:= nil orelse Drec =:= []) of
+                                        true -> nil;
+                                        false ->
+                                            Base = al_car(Drec),
+                                            Nvars = xa_list_len(al_nth(1, Drec)),
                                             [
-                                                'let',
-                                                [['__air_tag', ['__xa_b_vec-ref', VarSym, 0]]],
+                                                'and',
+                                                ['__xa_plain_vec_p', VarSym],
+                                                ['__xa_b_fx>=', ['__xa_b_vec-len', VarSym], 1],
                                                 [
-                                                    'or',
+                                                    'let',
+                                                    [['__air_tag', ['__xa_b_vec-ref', VarSym, 0]]],
                                                     [
-                                                        'and',
-                                                        ['__xa_fixp', '__air_tag'],
-                                                        ['__xa_b_fx>=', '__air_tag', Base],
-                                                        ['__xa_b_fx<', '__air_tag', (Base + Nvars)]
-                                                    ],
-                                                    [
-                                                        'and',
-                                                        ['__xa_b_numberp', '__air_tag'],
-                                                        ['__xa_b_>=', '__air_tag', Base],
-                                                        ['__xa_b_<', '__air_tag', (Base + Nvars)]
+                                                        'or',
+                                                        [
+                                                            'and',
+                                                            ['__xa_fixp', '__air_tag'],
+                                                            ['__xa_b_fx>=', '__air_tag', Base],
+                                                            ['__xa_b_fx<', '__air_tag', (Base + Nvars)]
+                                                        ],
+                                                        [
+                                                            'and',
+                                                            ['__xa_b_numberp', '__air_tag'],
+                                                            ['__xa_b_>=', '__air_tag', Base],
+                                                            ['__xa_b_<', '__air_tag', (Base + Nvars)]
+                                                        ]
                                                     ]
                                                 ]
                                             ]
-                                        ]
-                                end;
-                                false -> nil
+                                    end;
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -522,6 +525,10 @@ xa_air_l_cmod_guard_reserved_names() ->
         "__xa_b_i32-vecp",
         "__xa_b_u8-vecp",
         "__xa_b_len",
+        "__xa_b_map-has",
+        "__xa_b_map-get",
+        "__xa_b_map-len",
+        "__xa_b_fx+",
         "__xa_b_error",
         "and",
         "or",
@@ -530,6 +537,7 @@ xa_air_l_cmod_guard_reserved_names() ->
         "quote",
         "__air_ret",
         "__air_tag",
+        "__air_rv",
         "__air_pcnt",
         "__air_pshf",
         "__air_proot",
@@ -607,6 +615,7 @@ xa_air_l_cmod_type_sym_name(Tc, Allowbig) ->
                         true -> nil;
                         false -> case is_list(Tc) of
                             true -> case (((al_len(Tc) >= 7) andalso (al_sub(Tc, 0, 7) =:= "struct:")) orelse
+                                al_truthy(xa_typ_rec_code_p(Tc)) orelse
                                 ((al_len(Tc) >= 4) andalso (al_sub(Tc, 0, 4) =:= "adt:")) orelse
                                 ((al_len(Tc) >= 5) andalso (al_sub(Tc, 0, 4) =:= "tup:")) orelse
                                 ((al_len(Tc) >= 5) andalso (al_sub(Tc, 0, 4) =:= "opt:"))) of
@@ -691,47 +700,50 @@ xa_air_l_cmod_struct_ret_guard_nonopt(Pt, Cmod) ->
         true -> nil;
         false -> case al_truthy(xa_sym_lit_p(Pt)) of
             true -> [symlit, xa_sym_lit_name(Pt)];
-            false -> case (Pt =:= "pvec") of
-                true -> [pvec];
-                false -> case (Pt =:= "future") of
-                    true -> "future";
-                    false -> case (not al_null(xa_air_l_vn_spec(Pt))) of
-                        true -> Sp = xa_air_l_vn_spec(Pt),
-                        case (al_car(Sp) =:= "vec") of
-                            true -> [tup, al_cdr(Sp)];
-                            false -> case al_null(al_cdr(Sp)) of
-                                true -> xa_air_l_cmod_guard_kind_str(al_car(Sp));
-                                false -> [tvec, al_car(Sp), al_cdr(Sp)]
-                            end
-                        end;
-                        false -> case ((al_len(Pt) >= 5) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
-                            true -> N = xa_air_l_parse_uint(al_sub(Pt, 4, al_len(Pt))),
-                            case (N =:= nil orelse N =:= []) of
-                                true -> nil;
-                                false -> [tup, N]
+            false -> case al_truthy(xa_typ_rec_code_p(Pt)) of
+                true -> [rec, xa_rec_code_canon(Pt), xa_rec_pred_name(Pt, Cmod)];
+                false -> case (Pt =:= "pvec") of
+                    true -> [pvec];
+                    false -> case (Pt =:= "future") of
+                        true -> "future";
+                        false -> case (not al_null(xa_air_l_vn_spec(Pt))) of
+                            true -> Sp = xa_air_l_vn_spec(Pt),
+                            case (al_car(Sp) =:= "vec") of
+                                true -> [tup, al_cdr(Sp)];
+                                false -> case al_null(al_cdr(Sp)) of
+                                    true -> xa_air_l_cmod_guard_kind_str(al_car(Sp));
+                                    false -> [tvec, al_car(Sp), al_cdr(Sp)]
+                                end
                             end;
-                            false -> Nf = xa_typ_struct_nf(Pt, Cmod),
-                            case is_number(Nf) of
-                                true -> Tsym = xa_air_l_cmod_tag_sym_name(Pt),
-                                case (al_truthy(xa_typ_struct_all_f64_p(Pt, Cmod)) andalso (Nf >= 1)) of
-                                    true -> ['raw-f64-struct', Nf, Tsym];
-                                    false -> case (al_truthy(xa_typ_struct_all_i64_p(Pt, Cmod)) andalso (Nf >= 1)) of
-                                        true -> ['raw-i64-struct', Nf, Tsym];
-                                        false -> [struct, Nf, Tsym]
-                                    end
+                            false -> case ((al_len(Pt) >= 5) andalso (al_sub(Pt, 0, 4) =:= "tup:")) of
+                                true -> N = xa_air_l_parse_uint(al_sub(Pt, 4, al_len(Pt))),
+                                case (N =:= nil orelse N =:= []) of
+                                    true -> nil;
+                                    false -> [tup, N]
                                 end;
-                                false -> case ((not al_null(xa_typ_data_rec(Pt, Cmod))) orelse
-                                    ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:"))) of
-                                    true -> Dpt = case ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:")) of
-                                        true -> ("data:" ++ al_sub(Pt, 4, al_len(Pt)));
-                                        false -> Pt
-                                    end,
-                                    Drec = xa_typ_data_rec(Dpt, Cmod),
-                                    case (Drec =:= nil orelse Drec =:= []) of
-                                        true -> nil;
-                                        false -> [adt, al_car(Drec), xa_list_len(al_nth(1, Drec))]
+                                false -> Nf = xa_typ_struct_nf(Pt, Cmod),
+                                case is_number(Nf) of
+                                    true -> Tsym = xa_air_l_cmod_tag_sym_name(Pt),
+                                    case (al_truthy(xa_typ_struct_all_f64_p(Pt, Cmod)) andalso (Nf >= 1)) of
+                                        true -> ['raw-f64-struct', Nf, Tsym];
+                                        false -> case (al_truthy(xa_typ_struct_all_i64_p(Pt, Cmod)) andalso (Nf >= 1)) of
+                                            true -> ['raw-i64-struct', Nf, Tsym];
+                                            false -> [struct, Nf, Tsym]
+                                        end
                                     end;
-                                    false -> nil
+                                    false -> case ((not al_null(xa_typ_data_rec(Pt, Cmod))) orelse
+                                        ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:"))) of
+                                        true -> Dpt = case ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:")) of
+                                            true -> ("data:" ++ al_sub(Pt, 4, al_len(Pt)));
+                                            false -> Pt
+                                        end,
+                                        Drec = xa_typ_data_rec(Dpt, Cmod),
+                                        case (Drec =:= nil orelse Drec =:= []) of
+                                            true -> nil;
+                                            false -> [adt, al_car(Drec), xa_list_len(al_nth(1, Drec))]
+                                        end;
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -818,18 +830,24 @@ xa_air_l_cmod_guard_ret_type(Fname, Rtype, Cmod) ->
         true -> Rtype;
         false -> case al_truthy(xa_sym_lit_p(Rtype)) of
             true -> "sym";
-            false -> case (al_truthy(xa_air_l_ty_or_p(Rtype)) orelse
-                al_truthy(xa_air_l_ty_opt_p(Rtype)) orelse
-                (is_list(Rtype) andalso (al_len(Rtype) >= 5) andalso (al_sub(Rtype, 0, 4) =:= "opt:"))) of
-                true -> Fl = xa_air_l_ty_flatten(Rtype),
-                case (not al_truthy(xa_sym_all_lit_p(al_cdr(Fl)))) of
-                    true -> Rtype;
-                    false -> case al_truthy(al_car(Fl)) of
-                        true -> "opt:sym";
-                        false -> "sym"
+            false -> case al_truthy(xa_typ_rec_code_p(Rtype)) of
+                true -> "map";
+                false -> case (is_list(Rtype) andalso (al_len(Rtype) >= 8) andalso (al_sub(Rtype, 0, 8) =:= "opt:rec:")) of
+                    true -> "opt:map";
+                    false -> case (al_truthy(xa_air_l_ty_or_p(Rtype)) orelse
+                        al_truthy(xa_air_l_ty_opt_p(Rtype)) orelse
+                        (is_list(Rtype) andalso (al_len(Rtype) >= 5) andalso (al_sub(Rtype, 0, 4) =:= "opt:"))) of
+                        true -> Fl = xa_air_l_ty_flatten(Rtype),
+                        case (not al_truthy(xa_sym_all_lit_p(al_cdr(Fl)))) of
+                            true -> Rtype;
+                            false -> case al_truthy(al_car(Fl)) of
+                                true -> "opt:sym";
+                                false -> "sym"
+                            end
+                        end;
+                        false -> Rtype
                     end
-                end;
-                false -> Rtype
+                end
             end
         end
     end.
@@ -1040,7 +1058,7 @@ xa_air_l_cmod_uniq_params_loop(Params, Puniqs, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Pn = case is_atom(al_car(Params)) of
-                true -> symbol_to_string(al_car(Params));
+                true -> al_str(al_car(Params));
                 false -> al_car(Params)
             end,
             xa_air_l_cmod_uniq_params_loop(
@@ -1081,7 +1099,7 @@ xa_air_l_cmod_raw_struct_params(Params, Ptypes, Cmod, Acc) ->
         false ->
             D = xa_air_l_cmod_struct_ret_guard(al_car(Ptypes), Cmod),
             Pn = case is_atom(al_car(Params)) of
-                true -> symbol_to_string(al_car(Params));
+                true -> al_str(al_car(Params));
                 false -> al_car(Params)
             end,
             xa_air_l_cmod_raw_struct_params(
@@ -1752,7 +1770,7 @@ xa_air_l_cw_raw_ctor_kind(F64P, Args, Argc) ->
                 false -> 'raw-i64-struct'
             end,
             al_wrap((Argc - 1)),
-            symbol_to_string(Tg)
+            al_str(Tg)
         ];
         false -> case al_truthy(F64P) of
             true -> "raw-f64-struct";
@@ -1775,7 +1793,7 @@ xa_air_l_cw_vec_lit_kind(Args, Argc) ->
             al_truthy(xa_air_l_sym_eq(al_car(A0), "quote")) andalso
             is_atom(al_nth(1, A0)) andalso
             (not al_null(al_nth(1, A0)))) of
-            true -> [s, struct, al_wrap((Argc - 1)), symbol_to_string(al_nth(1, A0))];
+            true -> [s, struct, al_wrap((Argc - 1)), al_str(al_nth(1, A0))];
             false -> case (is_number(A0) andalso (not is_float(A0)) andalso al_truthy(xa_air_l_fixnum_fits(A0))) of
                 true -> [r, A0, A0, Argc];
                 false -> [s, tup, Argc]
@@ -1794,9 +1812,12 @@ xa_air_l_cw_ret_kind(Nm, Ctx) ->
 xa_air_l_cw_ret_desc_kind(D) ->
     case al_truthy(xa_air_l_gk_symlit_p(D)) of
         true -> "symbol";
-        false -> case (al_truthy(xa_air_l_gk_or_p(D)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(D)))) of
-            true -> "symbol";
-            false -> xa_air_l_cw_desc_kind(D)
+        false -> case al_truthy(xa_air_l_gk_rec_p(D)) of
+            true -> "map";
+            false -> case (al_truthy(xa_air_l_gk_or_p(D)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(D)))) of
+                true -> "symbol";
+                false -> xa_air_l_cw_desc_kind(D)
+            end
         end
     end.
 
@@ -1991,9 +2012,9 @@ xa_air_l_cw_bind_unknown(Ps, Env, Ctx) ->
         false ->
             P = al_car(Ps),
             Nm = case is_atom(P) of
-                true -> symbol_to_string(P);
+                true -> al_str(P);
                 false -> case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P))) of
-                    true -> symbol_to_string(al_car(P));
+                    true -> al_str(al_car(P));
                     false -> nil
                 end
             end,
@@ -2013,7 +2034,7 @@ xa_air_l_cw_bind_mv(Vars, P, Env, Ctx) ->
         false ->
             V = al_car(Vars),
             Nm = case is_atom(V) of
-                true -> symbol_to_string(V);
+                true -> al_str(V);
                 false -> nil
             end,
             K = case (P =:= bot) of
@@ -2057,7 +2078,7 @@ xa_air_l_cw_forget(Names, Vm) ->
 %% Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 %% Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 xa_air_l_cw_sym_kind(E, Env, Ctx) ->
-    Nm = symbol_to_string(E),
+    Nm = al_str(E),
     Alias = xa_bi_alias_p(Nm),
     Vk = case al_truthy(Alias) of
         true -> nil;
@@ -2144,7 +2165,7 @@ xa_air_l_cw_bi_head(Hd, Env, Ctx) ->
     case ((Hd =:= nil orelse Hd =:= []) orelse (not is_atom(Hd))) of
         true -> nil;
         false ->
-            Hn = symbol_to_string(Hd),
+            Hn = al_str(Hd),
             case al_truthy(xa_bi_alias_p(Hn)) of
                 true -> xa_bi_name(Hn);
                 false -> case (al_truthy(xa_sb_has_p(Hn, al_car(Env))) orelse al_truthy(xa_sb_has_p(Hn, al_at(Ctx, 1)))) of
@@ -2157,7 +2178,7 @@ xa_air_l_cw_bi_head(Hd, Env, Ctx) ->
 %% Narrow variable `x` to kind `k` in a branch scope, keeping an already more precise kind and leaving reassigned
 %% (`__xa_setq`) or unbound names alone.
 xa_air_l_cw_narrow(X, K, Env) ->
-    Nm = symbol_to_string(X),
+    Nm = al_str(X),
     Vm = al_car(Env),
     Sq = al_cdr(Env),
     case ((not al_truthy(xa_sb_has_p(Nm, Vm))) orelse
@@ -2194,7 +2215,7 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
             false -> 'raw-i64-struct'
         end,
         al_nth(2, Tst),
-        symbol_to_string(xa_air_l_unwrap_tag_sym(al_nth(3, Tst)))
+        al_str(xa_air_l_unwrap_tag_sym(al_nth(3, Tst)))
     ],
     Env
 ), Env);
@@ -2211,14 +2232,14 @@ xa_air_l_cw_refine_atom(Tst, Env, Ctx) ->
                 (not (Tst =:= nil orelse Tst =:= [])) andalso
                 (not (Tst =:= true)) andalso
                 al_truthy(begin
-                    Vk = xa_sb_get_val(symbol_to_string(Tst), al_car(Env)),
+                    Vk = xa_sb_get_val(al_str(Tst), al_car(Env)),
                     case (Vk =:= "list") of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
                             xa_air_l_cw_opt_p(Vk)
                     end
                 end)) of
-                true -> Vk_1 = xa_sb_get_val(symbol_to_string(Tst), al_car(Env)),
+                true -> Vk_1 = xa_sb_get_val(al_str(Tst), al_car(Env)),
                 case (Vk_1 =:= "list") of
                     true -> al_cons(xa_air_l_cw_narrow(Tst, "pair", Env), xa_air_l_cw_narrow(Tst, "nil", Env));
                     false -> al_cons(xa_air_l_cw_narrow(Tst, al_cdr(Vk_1), Env), xa_air_l_cw_narrow(Tst, "nil", Env))
@@ -2456,7 +2477,7 @@ xa_air_l_cw_thread(Steps, Env, Ks, Vs, Ctx) ->
                                 Ctx
                             );
                         false ->
-                            Hn = symbol_to_string(Hd),
+                            Hn = al_str(Hd),
                             case al_truthy(xa_bi_alias_p(Hn)) of
                                 true -> xa_air_l_cw_run(
                                     xa_air_l_cw_push_args(Eargs, Env, al_cons([bit, xa_bi_name(Hn), Argc], K1)),
@@ -2546,7 +2567,7 @@ xa_air_l_cw_ev_form(E, Argc, Env, Ks, Vs, Ctx) ->
             Hd = al_car(E),
             Args = al_cdr(E),
             Hn = case is_atom(Hd) of
-                true -> symbol_to_string(Hd);
+                true -> al_str(Hd);
                 false -> ""
             end,
             C0 = case (al_len(Hn) > 0) of
@@ -2787,7 +2808,7 @@ xa_air_l_cw_ev(E, Env, Ks, Vs, Ctx) ->
     case (E =:= nil orelse E =:= []) of
         true -> xa_air_l_cw_run(Ks, al_cons("nil", Vs), Ctx);
         false -> case is_atom(E) of
-            true -> Nm = symbol_to_string(E),
+            true -> Nm = al_str(E),
             Vk = case al_truthy(xa_bi_alias_p(Nm)) of
                 true -> nil;
                 false -> xa_sb_get_val(Nm, al_car(Env))
@@ -3554,7 +3575,7 @@ xa_air_l_cw_export_set(Names, Acc) ->
         false -> case is_list(al_car(Names)) of
             true -> xa_air_l_cw_export_set(al_cdr(Names), xa_sb_put(al_car(Names), true, Acc));
             false -> case (is_atom(al_car(Names)) andalso (not al_null(al_car(Names)))) of
-                true -> xa_air_l_cw_export_set(al_cdr(Names), xa_sb_put(symbol_to_string(al_car(Names)), true, Acc));
+                true -> xa_air_l_cw_export_set(al_cdr(Names), xa_sb_put(al_str(al_car(Names)), true, Acc));
                 false -> xa_air_l_cw_export_set(al_cdr(Names), Acc)
             end
         end
@@ -3880,7 +3901,7 @@ xa_air_l_rcc_body_bad_p(Stk) ->
             Hd = al_car(E),
             case (is_atom(Hd) andalso
                 al_truthy(begin
-                    Hn = symbol_to_string(Hd),
+                    Hn = al_str(Hd),
                     ((Hn =:= "catch-return") orelse
                         (Hn =:= "return-val") orelse
                         (Hn =:= "with-arena") orelse
@@ -3930,7 +3951,7 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
                 true -> xa_air_l_rcc_tails(Rem, FnSigs, Acc);
                 false -> case (not is_atom(al_car(E))) of
                     true -> xa_air_l_rcc_tails(Rem, FnSigs, Acc);
-                    false -> Hn = symbol_to_string(al_car(E)),
+                    false -> Hn = al_str(al_car(E)),
                     Args = al_cdr(E),
                     case (Hn =:= "if") of
                         true -> xa_air_l_rcc_tails(
@@ -3988,9 +4009,8 @@ xa_air_l_rcc_tails(Stk, FnSigs, Acc) ->
                                         xa_air_l_rcc_tails(
                                             Rem,
                                             FnSigs,
-                                            case ((not (Lh =:= nil orelse Lh =:= [])) andalso
-                                                al_truthy(xa_sb_has_p(symbol_to_string(Lh), FnSigs))) of
-                                                true -> xa_sb_put(symbol_to_string(Lh), true, Acc);
+                                            case ((not (Lh =:= nil orelse Lh =:= [])) andalso al_truthy(xa_sb_has_p(al_str(Lh), FnSigs))) of
+                                                true -> xa_sb_put(al_str(Lh), true, Acc);
                                                 false -> Acc
                                             end
                                         );
@@ -4016,7 +4036,7 @@ xa_air_l_rcc_lambdas(Stk, Acc) ->
             false -> E = al_car(Stk),
             xa_air_l_rcc_lambdas(
                 xa_air_l_rcc_push_items(E, al_cdr(Stk)),
-                case (is_atom(al_car(E)) andalso (symbol_to_string(al_car(E)) =:= "lambda")) of
+                case (is_atom(al_car(E)) andalso (al_str(al_car(E)) =:= "lambda")) of
                     true -> al_cons(E, Acc);
                     false -> Acc
                 end
@@ -4240,7 +4260,7 @@ xa_air_l_rcc_seed(Defs, Ctx, Pm, Rset) ->
 %% Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
 xa_air_l_rcc_head(E) ->
     case ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E))) of
-        true -> xa_bi_name(symbol_to_string(al_car(E)));
+        true -> xa_bi_name(al_str(al_car(E)));
         false -> nil
     end.
 
@@ -4270,7 +4290,7 @@ xa_air_l_rcc_known_f64_p(E, Fpar, FnSigs) ->
     case is_float(E) of
         true -> true;
         false -> case is_atom(E) of
-            true -> xa_sb_has_p(symbol_to_string(E), Fpar);
+            true -> xa_sb_has_p(al_str(E), Fpar);
             false -> Hn = xa_air_l_rcc_head(E),
             case (Hn =:= nil orelse Hn =:= []) of
                 true -> nil;
@@ -4337,7 +4357,7 @@ xa_air_l_rcc_known_f64_tails_p(Stk, Fpar, FnSigs) ->
         false ->
             E = al_car(Stk),
             Hn0 = case ((is_list(E) andalso E =/= []) andalso is_atom(al_car(E))) of
-                true -> symbol_to_string(al_car(E));
+                true -> al_str(al_car(E));
                 false -> ""
             end,
             case ((Hn0 =:= "if") andalso
@@ -4369,8 +4389,7 @@ xa_air_l_rcc_cond_tails(Cls, Stk) ->
             true -> al_cons(nil, Stk);
             false -> case (al_null(al_cdr(Cls)) andalso
                 is_atom(al_car(al_car(Cls))) andalso
-                ((symbol_to_string(al_car(al_car(Cls))) =:= "t") orelse
-                    (symbol_to_string(al_car(al_car(Cls))) =:= "else"))) of
+                ((al_str(al_car(al_car(Cls))) =:= "t") orelse (al_str(al_car(al_car(Cls))) =:= "else"))) of
                 true -> xa_air_l_rcc_push_last(al_cdr(al_car(Cls)), Stk);
                 false -> xa_air_l_rcc_cond_tails(al_cdr(Cls), xa_air_l_rcc_push_last(al_cdr(al_car(Cls)), Stk))
             end
@@ -4434,7 +4453,7 @@ xa_air_l_rcc_uses_ok_p(Stk, P, Rraw, Fpar, Pm, FnSigs) ->
             Tl = al_cdr(It),
             Rem = al_cdr(Stk),
             case is_atom(E) of
-                true -> case ((symbol_to_string(E) =:= P) andalso
+                true -> case ((al_str(E) =:= P) andalso
                     (not (Tl =:= f64)) andalso
                     (not (al_truthy(Rraw) andalso (Tl =:= tail)))) of
                     true -> nil;
@@ -4444,7 +4463,7 @@ xa_air_l_rcc_uses_ok_p(Stk, P, Rraw, Fpar, Pm, FnSigs) ->
                     true -> xa_air_l_rcc_uses_ok_p(Rem, P, Rraw, Fpar, Pm, FnSigs);
                     false -> case (not is_atom(al_car(E))) of
                         true -> xa_air_l_rcc_uses_ok_p(xa_air_l_rcc_push_none(E, Rem), P, Rraw, Fpar, Pm, FnSigs);
-                        false -> Hn0 = symbol_to_string(al_car(E)),
+                        false -> Hn0 = al_str(al_car(E)),
                         Hn = xa_bi_name(Hn0),
                         Args = al_cdr(E),
                         Cls = xa_air_l_rcc_f64_op_class(Hn, FnSigs),
@@ -4874,7 +4893,7 @@ xa_air_l_sacc_body_slot(Params, Body, FnSigs) ->
                 (not is_float(al_nth(2, E))) andalso
                 al_truthy(xa_air_l_fixnum_fits(al_nth(2, E)))) of
                 true ->
-                    Hn = symbol_to_string(al_car(E)),
+                    Hn = al_str(al_car(E)),
                     case (((Hn =:= "vec-ref") andalso (not al_truthy(xa_sb_has_p(Hn, FnSigs)))) orelse
                         (al_truthy(xa_bi_alias_p(Hn)) andalso (xa_bi_name(Hn) =:= "vec-ref"))) of
                         true -> al_nth(2, E);
@@ -5114,7 +5133,7 @@ xa_air_l_bce_params(Ps, Ge0s, Lenks, Groups, Acc) ->
                 false -> F1
             end,
             F3 = case is_number(Gi) of
-                true -> al_cons(["len-class", ("c" ++ number_to_string(Gi))], F2);
+                true -> al_cons(["len-class", ("c" ++ al_str(Gi))], F2);
                 false -> F2
             end,
             xa_air_l_bce_params(
@@ -5132,7 +5151,7 @@ xa_air_l_bce_params(Ps, Ge0s, Lenks, Groups, Acc) ->
 %% Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 %% and resolve return arities.
 xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
-    Cmod = xa_rstl_lower_cmod(Cmod0),
+    Cmod = xa_rec_cmod_add_preds(xa_rstl_lower_cmod(Cmod0)),
     Tfn = case (TopFn =:= nil orelse TopFn =:= []) of
         true -> "xa_main";
         false -> case (is_list(TopFn) andalso (al_len(TopFn) > 0)) of

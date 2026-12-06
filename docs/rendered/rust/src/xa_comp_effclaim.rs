@@ -1,4 +1,6 @@
 // [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -29,6 +31,8 @@ pub fn xa_gtyp_eff_claim_neg_p(t0: Val, subst: Val) -> Val {
 pub fn xa_gtyp_any_claim_push(a: Val, b: Val, rem: Val) -> Val {
     if (pairp(a).is_none() || pairp(b).is_none()) {
         rem
+    } else if (al_truthy(&(xa_gtrec_term_p(a))) && al_truthy(&(xa_gtrec_term_p(b)))) {
+        xa_gtrec_claim_pairs(a, b, rem)
     } else if ((head(a) == "fn") && (head(b) == "fn") && (xa_list_len(nth(1, a)) == xa_list_len(nth(1, b)))) {
         cons(cons(nth(2, a), nth(2, b)), xa_gtyp_push_pairs(nth(1, a), nth(1, b), rem))
     } else if (((head(a) == "g") || (head(a) == "m")) &&

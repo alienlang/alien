@@ -104,12 +104,36 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
 // its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
@@ -1059,7 +1083,17 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 			st0 := alVecRef(state, 3)
 			isinf := alVecRef(state, 6)
 			ghit := xaGtypRawSignature(hn, state)
-			if (alTruthy(xaGtypStdPolyP(hn)) &&
+			if alTruthy(xaGtrecOpSiteP(
+				hn,
+				argc,
+				args_orig,
+				arg_vals,
+				func() any { if alTruthy(xaGtypStdPolyP(hn)) { return ((!(alVecRef(state, 13) == nil)) && (!(xaSbGetVal(alCat(" ?user_std:", hn), st0) == nil))) }; return alOr(ghit, func() any { return xaSbHasP(hn, funs) }) }(),
+				alHead(dyn),
+			)) {
+				_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
+				return xaGtrecOp(hn, args_orig, arg_vals, state, dyn)
+			} else if (alTruthy(xaGtypStdPolyP(hn)) &&
 				((alVecRef(state, 13) == nil) || (xaSbGetVal(alCat(" ?user_std:", hn), st0) == nil)) &&
 				alTruthy(xaGtypRawsigUntypedP(ghit))) {
 				_sl := xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
@@ -2002,6 +2036,7 @@ func xaGtypEvalUniq(args any, env any, kstk any, state any, dyn any) any {
 		} else if ((!(declt == nil)) &&
 			pairp(rhs) &&
 			symbolp(alHead(rhs)) &&
+			(xaGtrecTopRecP(declt, alHead(dyn)) == nil) &&
 			(alTruthy(xaStrIn(alStr(alHead(rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) ||
 				(alEqual(alStr(alHead(rhs)), "lambda") &&
 					alTruthy(func() any {

@@ -499,48 +499,68 @@ def xar_okstr(ok, err):
     else:
         return "nil"
 
-# Run dependency preflight for optional `python3`/`node`/`gofmt`/`erlc`/`rustc`/`g++`/`go` tools, print availability, and cache resolved paths in `td` for parallel workers.
+# Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 # !caps: (!io !fs !exec)
 def xar_preflight_td(td):
-    print("--- dependency preflight (python3/node/gofmt/erlc/rustc/g++/go are optional; checks needing them [SKIP] when missing) ---")
+    print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
     py = xar_which("python3")
     nd = xar_which("node")
+    tsc = xar_which("tsc")
     gf = xar_which("gofmt")
     el = xar_which("erlc")
+    erl = xar_which("erl")
     rs = xar_which("rustc")
     gp = xar_which("g++")
     go = xar_which("go")
+    sw = xar_which("swiftc")
+    kt = xar_which("kotlinc")
     xar_write_tool_cache(td, "go", go)
     xar_write_tool_cache(td, "python3", py)
     xar_write_tool_cache(td, "node", nd)
+    xar_write_tool_cache(td, "tsc", tsc)
     xar_write_tool_cache(td, "gofmt", gf)
     xar_write_tool_cache(td, "erlc", el)
+    xar_write_tool_cache(td, "erl", erl)
     xar_write_tool_cache(td, "rustc", rs)
     xar_write_tool_cache(td, "g++", gp)
+    xar_write_tool_cache(td, "swiftc", sw)
+    xar_write_tool_cache(td, "kotlinc", kt)
     print(("  python3: " + ("MISSING" if al_equal(py, "") else py)))
     print(("  node: " + ("MISSING" if al_equal(nd, "") else nd)))
+    print(("  tsc: " + ("MISSING" if al_equal(tsc, "") else tsc)))
     print(("  gofmt: " + ("MISSING" if al_equal(gf, "") else gf)))
     print(("  erlc: " + ("MISSING" if al_equal(el, "") else el)))
+    print(("  erl: " + ("MISSING" if al_equal(erl, "") else erl)))
     print(("  rustc: " + ("MISSING" if al_equal(rs, "") else rs)))
     print(("  g++: " + ("MISSING" if al_equal(gp, "") else gp)))
     print(("  go: " + ("MISSING" if al_equal(go, "") else go)))
+    print(("  swiftc: " + ("MISSING" if al_equal(sw, "") else sw)))
+    print(("  kotlinc: " + ("MISSING" if al_equal(kt, "") else kt)))
     return print("--- end preflight ---")
 
 # Print the startup dependency preflight banner reporting whether optional host validator tools
 # were found.
 # !caps: (!io !fs-ro !exec)
 def xar_preflight():
-    print("--- dependency preflight (python3/node/gofmt/erlc/g++ are optional; checks needing them [SKIP] when missing) ---")
+    print("--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/g++/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
     py = xar_which("python3")
     nd = xar_which("node")
+    tsc = xar_which("tsc")
     gf = xar_which("gofmt")
     el = xar_which("erlc")
+    erl = xar_which("erl")
     gp = xar_which("g++")
+    sw = xar_which("swiftc")
+    kt = xar_which("kotlinc")
     print(("  python3: " + ("MISSING" if al_equal(py, "") else py)))
     print(("  node: " + ("MISSING" if al_equal(nd, "") else nd)))
+    print(("  tsc: " + ("MISSING" if al_equal(tsc, "") else tsc)))
     print(("  gofmt: " + ("MISSING" if al_equal(gf, "") else gf)))
     print(("  erlc: " + ("MISSING" if al_equal(el, "") else el)))
+    print(("  erl: " + ("MISSING" if al_equal(erl, "") else erl)))
     print(("  g++: " + ("MISSING" if al_equal(gp, "") else gp)))
+    print(("  swiftc: " + ("MISSING" if al_equal(sw, "") else sw)))
+    print(("  kotlinc: " + ("MISSING" if al_equal(kt, "") else kt)))
     return print("--- end preflight ---")
 
 # Syntax-check a rendered Python file via `python3 -c 'import ast...'`, returning `(values t
@@ -3070,8 +3090,8 @@ def xar_st_compact_shadow_kept_p(src: str) -> bool:
 
 # Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
 # container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
-# and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
-# !caps: (!io !fs !exec)
+# compact shadow protection across 7 targets, and the Wave-T15 renderer self-test suite.
+# !caps: (!io !fs !exec !try)
 def xar_st_containers_and_helpers(td):
     src = ("(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n" + "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n" + "  (let* (((u (!vec i64)) v)\n" + "         (a (map-get-or m \"a\" 99))\n" + "         (b (get-or m \"nilk\" 99))\n" + "         (c (map-get-or m \"missing\" 7))\n" + "         (d (vec-get-or u -1 -1))\n" + "         (e (vec-get-or u 9 -5))\n" + "         (f (pvec-get-or p 0 -2))\n" + "         (g (pvec-get-or p -9 -3))\n" + "         (h (list-head-or xs 11))\n" + "         (k (list-head-or nil 13)))\n" + "    (list a b c d e f g h k)))\n" + "(def parse-demo ((s str)) (try-parse-lisp s))\n" + "(def run-demo ()\n" + "  (lookup (map \"a\" 1 \"nilk\" nil) #(10 20) #(30 40) '(5 6)))\n")
     pres = xar_parse_lisp(src)
@@ -3117,11 +3137,14 @@ def xar_st_containers_and_helpers(td):
                                                                                                                                                     lambda cmp_ok:
                                                                                                                                                         (
                                                                                                                                                             lambda ok:
-                                                                                                                                                                xar_st_report("containers-and-helpers", ok, (
-                                                                                                                                                                    "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
-                                                                                                                                                                    if al_truthy(ok)
-                                                                                                                                                                    else ("py=" + str(py_ok) + ":" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js=" + str(js_ok) + ":" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)) + " ts=" + str(ts_ok) + " rs=" + str(rs_ok) + " go=" + str(go_ok) + ":" + go_fmt_err + " erl=" + str(erl_ok) + ":" + erlc_err + " cmp=" + str(cmp_ok) + " sh=" + str(sh_ok))
-                                                                                                                                                                ))
+                                                                                                                                                                (
+                                                                                                                                                                    lambda ok_orig:
+                                                                                                                                                                        (lambda ok_t15: (ok_t15 if al_truthy(ok_orig) else None))(xar_t15_test_run(td))
+                                                                                                                                                                )(xar_st_report("containers-and-helpers", ok, (
+                                                                                                                                                                        "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
+                                                                                                                                                                        if al_truthy(ok)
+                                                                                                                                                                        else ("py=" + str(py_ok) + ":" + xar_trim(head(tail(pr))) + " " + xar_trim(nth(2, pr)) + " js=" + str(js_ok) + ":" + xar_trim(head(tail(jr))) + " " + xar_trim(nth(2, jr)) + " ts=" + str(ts_ok) + " rs=" + str(rs_ok) + " go=" + str(go_ok) + ":" + go_fmt_err + " erl=" + str(erl_ok) + ":" + erlc_err + " cmp=" + str(cmp_ok) + " sh=" + str(sh_ok))
+                                                                                                                                                                    )))
                                                                                                                                                         )((
                                                                                                                                                                 (
                                                                                                                                                                     (

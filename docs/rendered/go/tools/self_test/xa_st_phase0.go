@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 108 fns, 0 structs | 11 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -116,12 +116,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -141,7 +165,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alApply(fn any, args any) any { _ = args; return fn }
 func alValues(xs ...any) []any { return xs }
 
@@ -153,7 +177,7 @@ func xatPhase0T7Selfcheck() any {
 	bcap := xatStaticAudit(xaStdParseLisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n"), map[any]any{})
 	buniq := xatStaticAudit(xaStdParseLisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n"), map[any]any{})
 	bemp := xatStaticAudit(xaStdParseLisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n"), map[any]any{})
-	okErr, _ar, _names, _tnames := xatScPositive("t7 positive", okSrc)
+	okErr, _, _, _ := xatScPositive("t7 positive", okSrc)
 	if alTruthy(okErr) {
 		return okErr
 	} else if alTruthy(xatMissingAny(btr, []any{"xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2"})) {
@@ -195,7 +219,7 @@ func xatPhase0T9aSelfcheck() any {
 	okSrc := alCat("(type xa-t9a-u (or i64 str))\n", "(type xa-t9a-ou (? (or i64 str)))\n", "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n", "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n", "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n", "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n", "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n", "    (fx+ (xa-t9a-rest n)\n", "         (fx+ (xa-t9a-rest n n n)\n", "              (fx+ (xa-t9a-rest-bare n n)\n", "                   (fx+ (funcall f n n n)\n", "                        (len (list (xa-t9a-pick n)\n", "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n")
 	badIss := xatScAudit(xaStdParseLisp(alCat("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n", "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n")))
 	baIss := xatScAudit(xaStdParseLisp(alCat("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n", "(def xa-t9a-f1 ((a i64)) -> i64 a)\n", "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n", "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n", "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n", "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n")))
-	okErr, okAr, _names, _tnames := xatScPositive("t9a positive", okSrc)
+	okErr, okAr, _, _ := xatScPositive("t9a positive", okSrc)
 	if alTruthy(okErr) {
 		return okErr
 	} else if (!(alMapGetOr(okAr, "xa-t9a-rest", -1) == 1)) {
@@ -234,7 +258,7 @@ func xatPhase0T9bSelfcheck() any {
 		xaStdParseLisp(alCat("(struct (xa-s-t9b-bad !io) (x i64))\n", "(type (xa-t9b-bad-u !vec) i64)\n", "(struct (xa-s-t9b-dup !e !e) (x i64))\n")),
 		nil,
 	)
-	okErr, okAr, _names, okTnames := xatScPositive("t9b positive", okSrc)
+	okErr, okAr, _, okTnames := xatScPositive("t9b positive", okSrc)
 	if alTruthy(okErr) {
 		return okErr
 	} else if (member("xa-s-t9b", okTnames) == nil) {
@@ -675,7 +699,7 @@ func xatSlDefHeadP(h any) any {
 // local
 func xatSlDefName(s any, i any, n any) any {
 	j := xatSlWs(s, i, n)
-	nm, _e := xatSlToken(
+	nm, _ := xatSlToken(
 	s,
 	func() any { if ((j < n) && (alAt(s, j) == 40)) { return alWrap((j + 1)) }; return j }(),
 	n,
@@ -683,22 +707,102 @@ func xatSlDefName(s any, i any, n any) any {
 	return nm
 }
 
-// Parse an `impl` header `(Trait Type)` at i into `(values trait type end)` (trait nil when malformed); a compound
-// type keeps its raw source text so distinct instantiations never share a scope.
+// Parse an `impl` header at i into `(values trait types end)` (trait nil when malformed): the concrete
+// `(Trait T1 ... Tn)` or, for a parameterized `(impl (vars ...) (Trait P1 ... Pn) ...)`, the trait application after
+// the variable list (the shared Wave-T15 rule: the second element is a list headed by a symbol that is no
+// definition keyword and no keyword). Each target keeps its raw source text, the tuple space-joined, so distinct
+// instantiations never share a scope and a single-target key reads exactly as before.
 // local
 func xatSlImplHdr(s any, i any, n any) (any, any, any) {
 	j := xatSlWs(s, i, n)
 	if ((j >= n) || (!(alAt(s, j) == 40))) {
 		return nil, nil, j
 	} else {
-		tr, te := xatSlToken(s, alWrap((j + 1)), n)
-		k := xatSlWs(s, te, n)
-		ke := func() any { if (tr == nil) { return -1 }; return xatSlSkipDatum(s, k, n) }()
-		cl := func() any { if (ke < 0) { return n }; return xatSlWs(s, ke, n) }()
-		if ((cl >= n) || (!(alAt(s, cl) == 41))) {
-			return nil, nil, j
+		xe := xatSlSkipDatum(s, j, n)
+		k := func() any { if (xe < 0) { return n }; return xatSlWs(s, xe, n) }()
+		if alTruthy(xatSlPimplYP(s, k, n)) {
+			return xatSlHdrList(s, k, n)
 		} else {
-			return tr, alSub(s, k, ke), alWrap((cl + 1))
+			return xatSlHdrList(s, j, n)
+		}
+	}
+}
+
+// Report whether the datum at k is a list headed by a symbol that is no definition keyword (by base name) and no
+// keyword: the trait application of a parameterized impl.
+// local
+func xatSlPimplYP(s any, k any, n any) any {
+	return alAnd(
+		(k < n),
+		func() any {
+			return alAnd(
+				(alAt(s, k) == 40),
+				func() any {
+					return func() any {
+						h, _ := xatSlToken(s, alWrap((k + 1)), n)
+						return ((!(h == nil)) &&
+							(alLen(h) > 0) &&
+							(!(alAt(h, 0) == 58)) &&
+							(!alTruthy(xatSlDefHeadP(stringDowncase(xatSlBaseName(h))))))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Base name of a possibly module-qualified symbol text: everything after its last `/`.
+// local
+func xatSlBaseName(h any) any {
+	sl := xatSlLastSlash(h, 0, -1)
+	if (sl < 0) {
+		return h
+	} else {
+		return alSub(h, alWrap((sl + 1)), alLen(h))
+	}
+}
+
+// Index of the last `/` of a string, or -1.
+// local
+func xatSlLastSlash(h any, i any, best any) any {
+	if (i >= alLen(h)) {
+		return best
+	} else if (alAt(h, i) == 47) {
+		return xatSlLastSlash(h, alWrap((i + 1)), i)
+	} else {
+		return xatSlLastSlash(h, alWrap((i + 1)), best)
+	}
+}
+
+// Read the trait application list at j as `(values trait "T1 ... Tn" end)`, trait nil when malformed or empty.
+// local
+func xatSlHdrList(s any, j any, n any) (any, any, any) {
+	tr, te := xatSlToken(s, alWrap((j + 1)), n)
+	if (tr == nil) {
+		return nil, nil, j
+	} else {
+		return xatSlHdrTys(s, te, n, tr, nil, j)
+	}
+}
+
+// Collect the raw target texts of a trait application up to its `)`.
+// local
+func xatSlHdrTys(s any, i any, n any, tr any, acc any, j0 any) any {
+	k := xatSlWs(s, i, n)
+	if (k >= n) {
+		return alValues(nil, nil, j0)
+	} else if (alAt(s, k) == 41) {
+		if (acc == nil) {
+			return alValues(nil, nil, j0)
+		} else {
+			return alValues(tr, stringJoin(reverse(acc), " "), alWrap((k + 1)))
+		}
+	} else {
+		ke := xatSlSkipDatum(s, k, n)
+		if (ke < 0) {
+			return alValues(nil, nil, j0)
+		} else {
+			return xatSlHdrTys(s, ke, n, tr, alCons(alSub(s, k, ke), acc), j0)
 		}
 	}
 }
@@ -2144,6 +2248,30 @@ func xatSlSelfcheckScan() any {
 				rt0,
 				[]any{alCons("src/a.aln", alCat("(impl (Show i64)\n", big, ")\n"))},
 				"(impl \"Show\" \"i64\") \"xa-big\": 155 LOC",
+			),
+			xatSlExpect(
+				"impl-nary-long",
+				rt0,
+				[]any{alCons("src/a.aln", alCat("(impl (Convert i64 str)\n", big, ")\n"))},
+				"(impl \"Convert\" \"i64 str\") \"xa-big\": 155 LOC",
+			),
+			xatSlExpect(
+				"impl-param-151",
+				rt0,
+				[]any{alCons("src/a.aln", alCat("(impl ((a Show) b) (Convert (pair a b) str)\n", xatSlFakeFn("def", "xa-p", 151), ")\n"))},
+				"(impl \"Convert\" \"(pair a b) str\") \"xa-p\": 151 LOC",
+			),
+			xatSlExpect(
+				"impl-param-150-ok",
+				rt0,
+				[]any{alCons("src/a.aln", alCat("(impl (a) (Seq (list a))\n  (:type Elem a)\n", xatSlFakeFn("def", "xa-p", 150), ")\n"))},
+				nil,
+			),
+			xatSlExpect(
+				"impl-defminus-151",
+				rt0,
+				[]any{alCons("src/a.aln", alCat("(impl (T i64)\n", xatSlFakeFn("def-", "xa-q", 151), ")\n"))},
+				"(impl \"T\" \"i64\") \"xa-q\": 151 LOC",
 			),
 			xatSlExpect(
 				"mod-impl-long",

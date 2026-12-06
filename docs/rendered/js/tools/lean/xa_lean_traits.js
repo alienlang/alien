@@ -64,7 +64,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 function xalT9cCheckPlainArgs(hn, atys, ctx) {
   const caller = al_at(ctx, 5n);
   if ((al_at(ctx, 8n)).has(hn)) {
-    return xalT9cCheckPsig(hn, (al_at(ctx, 8n)).get(hn), atys, caller);
+    return xalT9cCheckPsig(hn, ((al_at(ctx, 8n)).get(hn) ?? null), atys, caller);
   } else if (al_truthy(xalT9cOperandOpP(hn))) {
     if (al_truthy(xalT9cSomeCallerTvP(atys, caller))) {
       return cons(
@@ -532,8 +532,8 @@ function xalT9cFindReceiverTy(tps, atys, tvlow, cur, hn) {
 // local
 /** @param {unknown} e @param {string} hn @param {ReadonlyMap<string, unknown>} env @param {readonly unknown[]} ctx @returns {XalRespair} */
 function xalT9cRwTraitCall(e, hn, env, ctx) {
-  const tlow = (al_at(ctx, 0n)).get(hn);
-  const trec = (al_at(ctx, 1n)).get(tlow);
+  const tlow = ((al_at(ctx, 0n)).get(hn) ?? null);
+  const trec = ((al_at(ctx, 1n)).get(tlow) ?? null);
   const tm = xalT9cFindMethod(al_at(trec, 2n), hn);
   const nargs = xalProperListLen(tail(e));
   const want = xalProperListLen(al_at(tm, 1n));
@@ -552,7 +552,7 @@ function xalT9cRwTraitCall(e, hn, env, ctx) {
         const rsub = mapPut(new Map(), stringDowncase(al_str(al_at(trec, 1n))), xalT9cTyExpr(rty));
         const rt = xalT9cTyOf(xalT9cSubst(al_at(tm, 2n), rsub), al_at(ctx, 5n), al_at(ctx, 7n));
         if ((stringp(rty) && (al_at(ctx, 5n)).has(rty))) {
-          if ((!(al_truthy(xalT9cStrMemP(tlow, (al_at(ctx, 5n)).get(rty)))))) {
+          if ((!(al_truthy(xalT9cStrMemP(tlow, ((al_at(ctx, 5n)).get(rty) ?? null)))))) {
             return cons(
               null,
               ("Trait error: unconstrained trait method call " + hn + ": type variable " + rty + " is not constrained by trait " + tlow)
@@ -783,7 +783,7 @@ function xalT9cMatchPat(pat, cty, tvs, sol) {
     const k = stringDowncase(al_str(pat));
     if ((!sol.has(k))) {
       return cons(true, mapPut(sol, k, cty));
-    } else if (al_equal(xalT9cTyKey(sol.get(k)), xalT9cTyKey(cty))) {
+    } else if (al_equal(xalT9cTyKey((sol.get(k) ?? null)), xalT9cTyKey(cty))) {
       return cons(true, sol);
     } else {
       return cons(null, null);
@@ -960,7 +960,7 @@ function xalT9cPimplSub(keys, sol, acc) {
   if ((keys === null)) {
     return acc;
   } else {
-    return xalT9cPimplSub(tail(keys), sol, mapPut(acc, head(keys), xalT9cTyExpr(sol.get(head(keys)))));
+    return xalT9cPimplSub(tail(keys), sol, mapPut(acc, head(keys), xalT9cTyExpr((sol.get(head(keys)) ?? null))));
   }
 }
 
@@ -988,7 +988,7 @@ function xalT9cElemImplsOkP(bs, sol, impls) {
     return cons(true, null);
   } else {
     const tv = head(head(bs));
-    const ty = xalT9cTyKey(sol.get(tv));
+    const ty = xalT9cTyKey((sol.get(tv) ?? null));
     if ((head(xalT9cCheckElemBounds(tail(head(bs)), ty, impls, "")) === null)) {
       return cons(null, null);
     } else {
@@ -1176,7 +1176,7 @@ function xalT9cCheckPimplConcrete(cs, p, tvs) {
 function xalT9cValidatePimpl(p, rest, all, cs, traits) {
   const tlow = al_at(p, 0n);
   const tvs = xalT9cPimplTvs(al_at(p, 1n), new Map());
-  const trec = traits.get(tlow);
+  const trec = (traits.get(tlow) ?? null);
   const pkey = xalT9cTyKeyPat(al_at(p, 2n));
   return xalLetOk(
     (_o(xalT9cCheckPimplOverlap(rest, p, tvs)))(
@@ -1427,7 +1427,7 @@ function xalT9cSolve(ps, tys, tvset, callerTvs, mts, sol) {
           null,
           ("Trait error: cannot infer a concrete type for type variable " + low + " at a constrained generic call")
         );
-      } else if ((sol.has(low) && (!(al_equal(sol.get(low), aty))))) {
+      } else if ((sol.has(low) && (!(al_equal((sol.get(low) ?? null), aty))))) {
         return cons(
           null,
           ("Trait error: inconsistent bindings for type variable " + low + " at a constrained generic call")
@@ -1483,7 +1483,7 @@ function xalT9cUnifyTy(pty, aty, tvset, sol) {
         null,
         ("Trait error: type variable " + low + " is bound to a compound type at a constrained generic call")
       );
-    } else if ((sol.has(low) && (!(al_equal(sol.get(low), aty))))) {
+    } else if ((sol.has(low) && (!(al_equal((sol.get(low) ?? null), aty))))) {
       return cons(
         null,
         ("Trait error: inconsistent bindings for type variable " + low + " at a constrained generic call")
@@ -1579,7 +1579,7 @@ function xalT9cCheckSol(cs, sol, callerTvs, impls, hn) {
     if ((ty === null)) {
       return cons(null, ("Trait error: unsolved type variable " + tv + " calling " + hn));
     } else if (callerTvs.has(ty)) {
-      if ((!(al_truthy(xalT9cBoundsSubsetP(trList, callerTvs.get(ty)))))) {
+      if ((!(al_truthy(xalT9cBoundsSubsetP(trList, (callerTvs.get(ty) ?? null)))))) {
         return cons(
           null,
           ("Trait error: unconstrained call to generic " + hn + ": type variable " + ty + " does not satisfy all required trait bounds")
@@ -1599,7 +1599,7 @@ function xalT9cCheckSol(cs, sol, callerTvs, impls, hn) {
 // local
 /** @param {unknown} e @param {string} hn @param {ReadonlyMap<string, unknown>} env @param {readonly unknown[]} ctx @returns {XalRespair} */
 function xalT9cCheckGenCall(e, hn, env, ctx) {
-  const g = (al_at(ctx, 3n)).get(hn);
+  const g = ((al_at(ctx, 3n)).get(hn) ?? null);
   const nargs = xalProperListLen(tail(e));
   const want = xalProperListLen(al_at(g, 4n));
   if ((!(nargs === want))) {
@@ -1626,7 +1626,7 @@ function xalT9cCheckGenCall(e, hn, env, ctx) {
                 ? head(rawRt)
                 : rawRt
             );
-            const rt = ((symbolp(rtBase) && (!(rtBase === null)) && sol.has(stringDowncase(al_str(rtBase)))) ? sol.get(stringDowncase(al_str(rtBase))) : xalT9cTyOf(
+            const rt = ((symbolp(rtBase) && (!(rtBase === null)) && sol.has(stringDowncase(al_str(rtBase)))) ? (sol.get(stringDowncase(al_str(rtBase))) ?? null) : xalT9cTyOf(
               xalT9cSubst(rtBase, xalT9cSolSub(al_at(g, 2n), sol, new Map())),
               al_at(ctx, 5n),
               al_at(ctx, 7n)
@@ -1647,7 +1647,7 @@ function xalT9cSolSub(cs, sol, acc) {
     return acc;
   } else {
     const tv = stringDowncase(al_str(head(head(cs))));
-    return xalT9cSolSub(tail(cs), sol, (sol.has(tv) ? mapPut(acc, tv, stringToSymbol(sol.get(tv))) : acc));
+    return xalT9cSolSub(tail(cs), sol, (sol.has(tv) ? mapPut(acc, tv, stringToSymbol((sol.get(tv) ?? null))) : acc));
   }
 }
 
@@ -1655,7 +1655,7 @@ function xalT9cSolSub(cs, sol, acc) {
 // local
 /** @param {unknown} e @param {string} hn @param {ReadonlyMap<string, unknown>} env @param {readonly unknown[]} ctx @returns {XalRespair} */
 function xalT9cRwGenCall(e, hn, env, ctx) {
-  const g = (al_at(ctx, 3n)).get(hn);
+  const g = ((al_at(ctx, 3n)).get(hn) ?? null);
   const nargs = xalProperListLen(tail(e));
   const want = xalProperListLen(al_at(g, 4n));
   if ((!(nargs === want))) {

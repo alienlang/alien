@@ -519,6 +519,8 @@ function xarCompactTopFormCtxB(f, topBound, stbl, modCtx) {
       return cons(nhd, cons(fname, cons(params2, rest2)));
     } else if (al_truthy(xarTraitFormP(f))) {
       return f;
+    } else if (al_truthy(xarT15AssocP(f))) {
+      return f;
     } else if ((al_truthy(xarImplFormP(f)) && al_truthy(xarImplParamP(f)))) {
       return cons(
         head(f),
@@ -1030,6 +1032,10 @@ function xarFmtCompactNode(node, col) {
         } else if (((al_equal(hn, "trait") && al_truthy(xarTraitFormP(node))) ||
           (al_equal(hn, "impl") && al_truthy(xarImplFormP(node))))) {
           return xarFmtCompactTraitImpl(node, col);
+        } else if (al_truthy(xarT15RecordP(node))) {
+          const bcol = al_wrap((col + 2n));
+          const sep = ("\n" + xarSpacesLoop(bcol, null));
+          return ("(" + hn + xarT15CompactRecordItems(tail(node), bcol, sep, null) + ")");
         } else if ((al_truthy(xarStrEq2(hn, "fn", "function")) &&
           (((len_2 === 3n) && (head(tail(node)) === null)) ||
             ((len_2 === 4n) &&
@@ -1134,7 +1140,7 @@ function xarRenderCompact(forms, _path, opts) {
   const df = al_at(stats, 0n);
   const st = al_at(stats, 1n);
   const ef = al_at(stats, 2n);
-  const annotate = ((opts === null) ? null : opts.get("annotate"));
+  const annotate = ((opts === null) ? null : (opts.get("annotate") ?? null));
   const cforms = xarCompactFormsCtx(forms, al_at(stats, 7n), new Map(), null);
   const out = xarFmtCompactTopLoop(forms, cforms, annotate, null);
   const lines = xarCountLines(out);
@@ -1640,7 +1646,7 @@ function xarCsHandleAtom(src, i, end, n, topfns, stk, pending, spanStart, out) {
       } else if ((al_eq(fk, sym("expr")) && (fidx === 0n))) {
         const hn = xarCsDecodeSym(src, i, end);
         const isBar = xarCsBarTokP(src, i, end);
-        if (al_truthy(xarPjtrMStrIn(hn, "quote", "export", "import"))) {
+        if (al_truthy(xarPjtrMStrIn(hn, "quote", "export", "import", ":type"))) {
           return [cons([fk, 1n, 1n, fbound, fextra, null, 0n], rem), spanStart, out];
         } else if (al_equal(hn, "quasiquote")) {
           return [cons([sym("qq"), 1n, 0n, fbound, fextra, null, 1n], rem), spanStart, out];
@@ -1808,7 +1814,7 @@ function xarCompactSrcRewrite(src, forms) {
  * inside a temporary arena, honoring `--annotate`.
  */
 function xarRenderCompactSrc(src, forms, opts) {
-  const annotate = ((!(opts === null)) ? opts.get("annotate") : null);
+  const annotate = ((!(opts === null)) ? (opts.get("annotate") ?? null) : null);
   const r = (() => {
     const stats = xarPrescan(forms);
     const out = xarCompactSrcRewriteOpts(src, forms, annotate);

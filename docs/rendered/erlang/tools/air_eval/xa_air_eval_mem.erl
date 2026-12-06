@@ -462,7 +462,7 @@ xaire_vec_elem_p(Ty) ->
 % -spec xaire_parse_type(any()) -> xaae_parse_res().
 xaire_parse_type(Form) ->
     case is_atom(Form) of
-        true -> S = symbol_to_string(Form),
+        true -> S = al_str(Form),
         case al_truthy(xaire_scalar_type_p(S)) of
             true -> xaire_ok(S);
             false -> xaire_err(("invalid type " ++ S))
@@ -506,7 +506,7 @@ xaire_fact_valid_str_p(S) ->
 % -spec xaire_parse_fact(any()) -> xaae_parse_res().
 xaire_parse_fact(Form) ->
     case is_atom(Form) of
-        true -> S = symbol_to_string(Form),
+        true -> S = al_str(Form),
         case al_truthy(xaire_fact_valid_str_p(S)) of
             true -> xaire_ok(S);
             false -> xaire_err(("invalid fact " ++ S))
@@ -716,7 +716,7 @@ xaire_parse_f_operand(V) ->
             true -> xaire_ok(['imm-f', al_f64(V)]);
             false -> case (is_atom(V) orelse is_list(V)) of
                 true -> S = case is_atom(V) of
-                    true -> symbol_to_string(V);
+                    true -> al_str(V);
                     false -> V
                 end,
                 Fv = xaire_parse_f64_str(S),
@@ -737,7 +737,7 @@ xaire_parse_simple_op(Form) ->
         false -> case (Form =:= true) of
             true -> xaire_ok(['imm-t']);
             false -> case is_atom(Form) of
-                true -> S = symbol_to_string(Form),
+                true -> S = al_str(Form),
                 case (al_len(S) > 0) of
                     true -> xaire_ok([var, S]);
                     false -> xaire_err("empty var name")
@@ -760,7 +760,7 @@ xaire_parse_simple_op(Form) ->
                                             false -> case ((Hd =:= "sym") andalso (N == 2)) of
                                                 true -> V = al_nth(1, Form),
                                                 case is_atom(V) of
-                                                    true -> xaire_ok(['imm-sym', symbol_to_string(V)]);
+                                                    true -> xaire_ok(['imm-sym', al_str(V)]);
                                                     false -> case is_list(V) of
                                                         true -> xaire_ok(['imm-sym', string:lowercase(V)]);
                                                         false -> xaire_err("invalid (sym ...)")
@@ -936,7 +936,7 @@ xaire_parse_type_arg0(A0) ->
 % -spec xaire_parse_sym_arg0(any()) -> xaae_parse_res().
 xaire_parse_sym_arg0(A0) ->
     case (is_atom(A0) andalso (not (A0 =:= true))) of
-        true -> S = symbol_to_string(A0),
+        true -> S = al_str(A0),
         case (al_len(S) > 0) of
             true -> xaire_ok(['imm-sym', S]);
             false -> xaire_err("empty sym arg0")
@@ -990,7 +990,7 @@ xaire_parse_sw_key(K) ->
             false -> case is_number(K) of
                 true -> xaire_ok(['k-int', K]);
                 false -> case is_atom(K) of
-                    true -> xaire_ok(['k-sym', symbol_to_string(K)]);
+                    true -> xaire_ok(['k-sym', al_str(K)]);
                     false -> case is_list(K) of
                         true -> xaire_ok(['k-str', K]);
                         false -> case ((is_list(K) andalso K =/= []) andalso
@@ -1347,7 +1347,7 @@ xaire_parse_op_args(Op, RawArgs) ->
                                                                 (xaire_ident_str(al_car(A0)) =:= "sym")))) of
                                                         true -> xaire_parse_sym0_rest(A0, Rest);
                                                         false -> case ((Op =:= "l.fence") andalso (N == 1) andalso is_atom(A0)) of
-                                                            true -> xaire_ok([['imm-sym', symbol_to_string(A0)]]);
+                                                            true -> xaire_ok([['imm-sym', al_str(A0)]]);
                                                             false -> case ((Op =:= "h.struct.new") orelse ((Op =:= "h.struct.get") andalso (N == 3))) of
                                                                 true -> K0 = xaire_ident_str(A0),
                                                                 case (is_list(K0) andalso (not al_null(xaire_kind_info(K0)))) of
@@ -4004,7 +4004,7 @@ xaire_href_opaque_sexp(Addr, Hk, Mem) ->
     case (Hk == 168) of
         true -> Mlen = xaire_unwrap_int(xaire_mem_load(Mem, (Addr + 8), "i64")),
         case (is_number(Mlen) andalso (Mlen >= 0)) of
-            true -> ("#<map:" ++ (number_to_string(Mlen) ++ ">"));
+            true -> ("#<map:" ++ (al_str(Mlen) ++ ">"));
             false -> "#<obj>"
         end;
         false -> case ((Hk == 136) orelse (Hk == 56) orelse (Hk == 88) orelse (Hk == 184) orelse (Hk == 248)) of
@@ -4023,7 +4023,7 @@ xaire_href_opaque_sexp(Addr, Hk, Mem) ->
                 end
             end,
             case (is_number(Vlen) andalso (Vlen >= 0)) of
-                true -> (Pfx ++ (number_to_string(Vlen) ++ ">"));
+                true -> (Pfx ++ (al_str(Vlen) ++ ">"));
                 false -> "#<obj>"
             end;
             false -> case (Hk == 176) of
@@ -4035,7 +4035,7 @@ xaire_href_opaque_sexp(Addr, Hk, Mem) ->
                             U = xaire_uwrap(Pv, 64),
                             Hi = al_div(U, 4294967296),
                             Lo = al_mod(U, 4294967296),
-                            ("#<pid:" ++ (number_to_string(Hi) ++ ("." ++ (number_to_string(Lo) ++ ">"))));
+                            ("#<pid:" ++ (al_str(Hi) ++ ("." ++ (al_str(Lo) ++ ">"))));
                         false -> "#<obj>"
                     end;
                     false -> "#<obj>"
@@ -4430,7 +4430,7 @@ xaire_apply_raw_subs(Text, Subs) ->
 xaire_subst_raw_loop(Mode, V, Stk, Pfx, Idx, Subs) ->
     case (Mode =:= enter) of
         true -> case ((is_list(V) andalso V =/= []) andalso (al_car(V) =:= fun xaire_fmt_raw_tag/1)) of
-            true -> Tok = (Pfx ++ (number_to_string(Idx) ++ "z")),
+            true -> Tok = (Pfx ++ (al_str(Idx) ++ "z")),
             xaire_subst_raw_loop(
                 ret,
                 al_sym(Tok),
@@ -4546,7 +4546,7 @@ xaire_rt_text_op(Rname, Vals, Dgen, Agen, Mem, Astk) ->
                         true -> {values, nil, V};
                         false -> case (Rname =:= "rt_b_number_to_string") of
                             true -> case is_number(V) of
-                                true -> {values, true, [xaire_wrap_arena(number_to_string(V), Astk)]};
+                                true -> {values, true, [xaire_wrap_arena(al_str(V), Astk)]};
                                 false -> {values, nil, [trap, "type", "Expected integer\n"]}
                             end;
                             false -> case (Rname =:= "rt_b_symbol_to_string") of
@@ -4555,7 +4555,7 @@ xaire_rt_text_op(Rname, Vals, Dgen, Agen, Mem, Astk) ->
                                         {values, true, [
     case (V =:= nil orelse V =:= []) of
         true -> "nil";
-        false -> symbol_to_string(V)
+        false -> al_str(V)
     end
 ]};
                                     false -> {values, nil, [trap, "type", "Runtime type error\n"]}

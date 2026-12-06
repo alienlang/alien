@@ -115,7 +115,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -213,6 +237,9 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		} else {
 			return xaGtypJoinCont(nil, kstk, dyn, n1, strictP)
 		}
+	} else if (alTruthy(xaGtrecTermP(d1)) || alTruthy(xaGtrecTermP(d2))) {
+		jr := xaGtrecJoin(d1, d2, dyn, strictP)
+		return xaGtypJoinCont(alHead(jr), kstk, alTail(jr), n1, strictP)
 	} else if (pairp(d1) && alEqual(alHead(d1), "eff") && pairp(d2) && alEqual(alHead(d2), "eff")) {
 		if alEqual(xaGtypFmtEff(d1), xaGtypFmtEff(d2)) {
 			return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
@@ -1118,6 +1145,7 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 						(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pvec")))) ||
 				(alEqual(bn, "mapp") &&
 					(alEqual(inner, "map") ||
+						alTruthy(xaGtrecTermP(inner)) ||
 						(pairp(inner) &&
 							(alEqual(alHead(inner), "g") || alEqual(alHead(inner), "m")) &&
 							alEqual(nth(1, inner), "map")))) ||
@@ -1247,6 +1275,7 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 		}
 	} else if alEqual(bn, "mapp") {
 		if (alEqual(inner, "map") ||
+			alTruthy(xaGtrecTermP(inner)) ||
 			(pairp(inner) &&
 				(alEqual(alHead(inner), "g") || alEqual(alHead(inner), "m")) &&
 				alEqual(nth(1, inner), "map"))) {
@@ -1609,6 +1638,22 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 							}
 						}
 					}
+				} else if (alTruthy(truth) &&
+					alTruthy(xaStrIn(bn, "has", "map-has")) &&
+					alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) &&
+					pairp(args) &&
+					pairp(alTail(args)) &&
+					(alTail(alTail(args)) == nil) &&
+					symbolp(alHead(args)) &&
+					(!(alHead(args) == nil)) &&
+					alTruthy(xaRecKwLitP(nth(1, args))) &&
+					(xaSbHasP(alStr(alHead(args)), mset) == nil)) {
+					return xaGtypNarrowEnvLoop(
+						rem,
+						xaGtrecNarrowHasEnv(alStr(alHead(args)), alStr(nth(1, nth(1, args))), env, dyn),
+						state,
+						dyn,
+					)
 				} else if (alTruthy(xaStrIn(bn, "eq", "equal")) &&
 					alTruthy(xaGtypUnshadowedBiP(rhn, env, state)) &&
 					pairp(args) &&
@@ -1807,6 +1852,7 @@ func xaGtypChkArgPairsRaise(hn any, args any, exps any, state any, dyn any) any 
 					(!(alTruthy(xaGtypEffSubP(xaGtypFnEff(da), xaGtypFnEff(dk)))))) {
 					panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": function effect ", alCat(xaGtypFmtEff(xaGtypFnEff(da)), alCat(" exceeds expected ", xaGtypFmtEff(xaGtypFnEff(dk))))))))
 				} else {
+					_w := xaGtrecRaiseWhy(state, ta, tk, alHead(dyn))
 					panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected ", alCat(xaGtypFmtEval(tk, alHead(dyn), nil), alCat(", got ", alCat(xaGtypFmtEval(ta, alHead(dyn), nil), xaVecnArgLenNote(da, dk, alHead(dyn)))))))))))
 				}
 			}

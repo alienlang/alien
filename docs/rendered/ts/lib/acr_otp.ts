@@ -407,7 +407,7 @@ export namespace acr_otp {
     if ((ks === null)) {
       return acc;
     } else {
-      return dsupPidsOf(tail(ks), ch, cons(ch.get(head(ks)), acc));
+      return dsupPidsOf(tail(ks), ch, cons((ch.get(head(ks)) ?? null), acc));
     }
   }
 
@@ -427,7 +427,7 @@ export namespace acr_otp {
       return reverse(acc);
     } else {
       const k = head(ks);
-      return dsupChildrenList(tail(ks), ch, cons(cons(k, ch.get(k)), acc));
+      return dsupChildrenList(tail(ks), ch, cons(cons(k, (ch.get(k) ?? null)), acc));
     }
   }
 
@@ -436,7 +436,7 @@ export namespace acr_otp {
   function dsupFindIdByPid<M>(ks: readonly string[], ch: ReadonlyMap<string, Pid<M>>, deadPid: Pid<M>): string | null {
     if ((ks === null)) {
       return null;
-    } else if (al_equal(ch.get(head(ks)), deadPid)) {
+    } else if (al_equal((ch.get(head(ks)) ?? null), deadPid)) {
       return head(ks);
     } else {
       return dsupFindIdByPid(tail(ks), ch, deadPid);
@@ -490,7 +490,7 @@ export namespace acr_otp {
         send(from, DynSupTermed(ref, null));
         return dsupLoop(body, st);
       } else {
-        const cpid = children.get(cid);
+        const cpid = (children.get(cid) ?? null);
         const dead = dsupKillAll(mapPut(new Map(), cid, cpid), 5000n);
         send(from, DynSupTermed(ref, dead));
         return dsupLoop(body, dsupWith(st, mapDel(children, cid), (al_truthy(dead) ? zombies : mapPut(zombies, cid, cpid))));
@@ -827,8 +827,8 @@ export namespace acr_otp {
   /** @caps (!io !actors) */
   function tpAssign<A, R>(st: TpState<A, R>, w: Pid<TpWorkerCmd<A, R>>): TpState<A, R> {
     const popped = tpPopLive(st);
-    const task = head(popped);
-    const st1 = tail(popped);
+    const task = popped[0];
+    const st1 = popped[1];
     if ((task === null)) {
       return updTpstate(st1, _idle(cons(w, tpstateIdle(st1))));
     } else {
@@ -856,7 +856,7 @@ export namespace acr_otp {
     if ((ks === null)) {
       return true;
     } else {
-      const inf = busy.get(head(ks));
+      const inf = (busy.get(head(ks)) ?? null);
       send(tpinflightCaller(inf), TpError(tpinflightRef(inf)));
       return tpFailBusy(tail(ks), busy);
     }
@@ -894,8 +894,8 @@ export namespace acr_otp {
       const result = __xar_msg.val;
       const workerPid = __xar_msg.worker;
       if ((busy.has(workerPid) &&
-        (tpinflightRef(busy.get(workerPid)) === ref) &&
-        al_equal(tpinflightCaller(busy.get(workerPid)), caller))) {
+        (tpinflightRef((busy.get(workerPid) ?? null)) === ref) &&
+        al_equal(tpinflightCaller((busy.get(workerPid) ?? null)), caller))) {
         send(caller, TpResult(ref, result));
         return tpPoolLoop(poolSelf, workerFn, tpAssign(updTpstate(st, _busy(mapDel(busy, workerPid))), workerPid));
       } else {
@@ -908,7 +908,7 @@ export namespace acr_otp {
         const busy1 = (
           busy.has(deadW)
             ? (() => {
-              const inf = busy.get(deadW);
+              const inf = (busy.get(deadW) ?? null);
               send(tpinflightCaller(inf), TpError(tpinflightRef(inf)));
               return mapDel(busy, deadW);
             })()
@@ -1022,7 +1022,7 @@ export namespace acr_otp {
       return topics;
     } else {
       const k = head(ks);
-      const subs = topics.get(k);
+      const subs = (topics.get(k) ?? null);
       const subs1 = (subs.has(dead) ? mapDel(subs, dead) : subs);
       const topics1 = ((al_len(subs1) === 0n) ? mapDel(topics, k) : mapPut(topics, k, subs1));
       return psEvictFromAll(topics1, tail(ks), dead);
@@ -1034,7 +1034,7 @@ export namespace acr_otp {
   function psSubscribedP<P>(topics: ReadonlyMap<string, ReadonlyMap<P, boolean>>, ks: readonly string[], who: P): boolean {
     if ((ks === null)) {
       return null;
-    } else if (topics.get(head(ks)).has(who)) {
+    } else if ((topics.get(head(ks)) ?? null).has(who)) {
       return true;
     } else {
       return psSubscribedP(topics, tail(ks), who);
@@ -1078,9 +1078,9 @@ export namespace acr_otp {
   /** @caps !actors */
   function psPrune<Q>(topics: ReadonlyMap<string, ReadonlyMap<Pid<PubSubSubMsg<Q>>, boolean>>, monitored: ReadonlyMap<Pid<PubSubSubMsg<Q>>, bigint>, who: Pid<PubSubSubMsg<Q>>): ReadonlyMap<Pid<PubSubSubMsg<Q>>, bigint> {
     if ((monitored.has(who) &&
-      (monitored.get(who) > 0n) &&
+      ((monitored.get(who) ?? null) > 0n) &&
       (!(al_truthy(psSubscribedP(topics, mapKeys(topics), who)))))) {
-      otpDemonitor(monitored.get(who));
+      otpDemonitor((monitored.get(who) ?? null));
       return mapDel(monitored, who);
     } else {
       return monitored;
@@ -1144,7 +1144,7 @@ export namespace acr_otp {
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "PsSubscribe")) {
       const topic = __xar_msg.topic;
       const subscriber = __xar_msg.sub;
-      const subs = (topics.has(topic) ? topics.get(topic) : new Map());
+      const subs = (topics.has(topic) ? (topics.get(topic) ?? null) : new Map());
       const subs1 = mapPut(subs, subscriber, true);
       const topics1 = mapPut(topics, topic, subs1);
       const monitored1 = (
@@ -1161,7 +1161,7 @@ export namespace acr_otp {
       const topic = __xar_msg.topic;
       const subscriber = __xar_msg.sub;
       if (topics.has(topic)) {
-        const subs = topics.get(topic);
+        const subs = (topics.get(topic) ?? null);
         const subs1 = (subs.has(subscriber) ? mapDel(subs, subscriber) : subs);
         const topics1 = ((al_len(subs1) === 0n) ? mapDel(topics, topic) : mapPut(topics, topic, subs1));
         return psLoop(topics1, psPrune(topics1, monitored, subscriber));
@@ -1173,7 +1173,7 @@ export namespace acr_otp {
       const topic = __xar_msg.topic;
       const payload = __xar_msg.payload;
       if (topics.has(topic)) {
-        const subs = topics.get(topic);
+        const subs = (topics.get(topic) ?? null);
         psFanout(mapKeys(subs), topic, payload);
         return psLoop(topics, monitored);
       } else {
@@ -1191,7 +1191,9 @@ export namespace acr_otp {
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym(":down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (isPair(tail(tail(tail(__xar_msg)))) && true && (tail(tail(tail(tail(__xar_msg)))) === null)))))) {
       const mr = head(tail(__xar_msg));
       const deadPid = head(tail(tail(__xar_msg)));
-      if ((al_truthy(pidp(deadPid)) && monitored.has(deadPid) && al_equal(monitored.get(deadPid), mr))) {
+      if ((al_truthy(pidp(deadPid)) &&
+        monitored.has(deadPid) &&
+        al_equal((monitored.get(deadPid) ?? null), mr))) {
         return psLoop(psEvictFromAll(topics, mapKeys(topics), deadPid), mapDel(monitored, deadPid));
       } else {
         return psLoop(topics, monitored);

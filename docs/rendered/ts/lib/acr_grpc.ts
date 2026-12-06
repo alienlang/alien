@@ -914,7 +914,7 @@ export namespace acr_grpc {
     if ((!ss.has(sid))) {
       return st;
     } else {
-      const s = ss.get(sid);
+      const s = (ss.get(sid) ?? null);
       const w = gsstreamWatcher(s);
       if ((w === null)) {
         null;
@@ -1039,7 +1039,7 @@ export namespace acr_grpc {
     if ((!ss.has(sid))) {
       return st;
     } else {
-      const s = ss.get(sid);
+      const s = (ss.get(sid) ?? null);
       const w = gsstreamWaiter(s);
       const s1 = (
         ((!(w === null)) && (gsstreamOutBytes(s) < gsEmitBound()))
@@ -1071,7 +1071,7 @@ export namespace acr_grpc {
       if ((!ss.has(sid))) {
         return gsDrainPass(st, tail(sids), progressed);
       } else {
-        const r = gsSendOne(st, sid, ss.get(sid));
+        const r = gsSendOne(st, sid, (ss.get(sid) ?? null));
         const st1 = gsStreamTail(gspassSt(r), sid);
         return gsDrainPass(st1, tail(sids), (al_truthy(progressed) ? progressed : gspassProgressed(r)));
       }
@@ -1114,7 +1114,7 @@ export namespace acr_grpc {
     if (((ks === null) || (gsconnConnSendWin(st) <= 0n))) {
       return null;
     } else if (al_truthy((() => {
-      const s = gsconnStreams(st).get(head(ks));
+      const s = (gsconnStreams(st).get(head(ks)) ?? null);
       return (al_bool((!(gsstreamOut(s) === null))) && al_bool((gsstreamSendWin(s) > 0n)));
     })())) {
       return true;
@@ -1158,8 +1158,8 @@ export namespace acr_grpc {
     const ss = gsconnStreams(st);
     const waiter = cons(replyTo, token);
     if (((!ss.has(sid)) ||
-      al_truthy(gsstreamFinished(ss.get(sid))) ||
-      (!(gsstreamWaiter(ss.get(sid)) === null)))) {
+      al_truthy(gsstreamFinished((ss.get(sid) ?? null))) ||
+      (!(gsstreamWaiter((ss.get(sid) ?? null)) === null)))) {
       gsAck(waiter, null);
       return st;
     } else if ((al_len(data) > grpcserveroptsMaxSend(gsconnOpts(st)))) {
@@ -1172,8 +1172,8 @@ export namespace acr_grpc {
         return gsOnFinish(st, sid, 8n, "response message exceeds gRPC framing limit", "", null, new Map());
       }
       if (false) {
-        const st1 = gsQueueMsg(st, sid, ss.get(sid), wire);
-        const s1 = gsconnStreams(st1).get(sid);
+        const st1 = gsQueueMsg(st, sid, (ss.get(sid) ?? null), wire);
+        const s1 = (gsconnStreams(st1).get(sid) ?? null);
         const st2 = gsPut(st1, sid, gsstreamWithWaiter(s1, waiter));
         return gsDrain(st2);
       }
@@ -1189,7 +1189,7 @@ export namespace acr_grpc {
   /** @caps (!actors !e) */
   function gsOnFinish(st: GsConn, sid: bigint, status: bigint, message: string, payload: string, unary: boolean, md: ReadonlyMap<string, string>): GsConn {
     const ss = gsconnStreams(st);
-    if (((!ss.has(sid)) || al_truthy(gsstreamFinished(ss.get(sid))))) {
+    if (((!ss.has(sid)) || al_truthy(gsstreamFinished((ss.get(sid) ?? null))))) {
       return st;
     } else {
       const tooBig = (
@@ -1214,8 +1214,8 @@ export namespace acr_grpc {
       const status1 = ((al_truthy(tooBig) || (framed === null)) ? 8n : status);
       const message1 = (al_truthy(tooBig) ? "response exceeds max send message size" : ((framed === null) ? "response exceeds gRPC framing limit" : message));
       const wire = ((framed === null) ? "" : framed);
-      const st1 = gsBump(((al_len(wire) > 0n) ? gsQueueMsg(st, sid, ss.get(sid), wire) : st));
-      const s1 = gsconnStreams(st1).get(sid);
+      const st1 = gsBump(((al_len(wire) > 0n) ? gsQueueMsg(st, sid, (ss.get(sid) ?? null), wire) : st));
+      const s1 = (gsconnStreams(st1).get(sid) ?? null);
       if (((!al_truthy(gsstreamRespStarted(s1))) && (gsstreamOut(s1) === null))) {
         return gsDrop(gsTrailersOnly(st1, sid, status1, message1, md), sid);
       } else {
@@ -1319,9 +1319,9 @@ export namespace acr_grpc {
   /** @caps (!io !actors !e) */
   function gsRunHandler(coord: Pid<GsMsg>, sid: bigint, routes: GrpcRoutesOf, path: string, req: string, md: ReadonlyMap<string, string>): boolean {
     if (grpcroutesofUnary(routes).has(path)) {
-      return gsRunUnary(coord, sid, grpcunarymF(grpcroutesofUnary(routes).get(path)), req, md);
+      return gsRunUnary(coord, sid, grpcunarymF((grpcroutesofUnary(routes).get(path) ?? null)), req, md);
     } else {
-      return gsRunStream(coord, sid, grpcstreammF(grpcroutesofStream(routes).get(path)), req, md);
+      return gsRunStream(coord, sid, grpcstreammF((grpcroutesofStream(routes).get(path) ?? null)), req, md);
     }
   }
 
@@ -1590,7 +1590,7 @@ export namespace acr_grpc {
   /** @caps !e */
   function gsDeadline(st: GsConn, hdrs: ReadonlyMap<string, string>, atNs: bigint): bigint {
     const cap = grpcserveroptsMaxHandlerMs(gsconnOpts(st));
-    const tmo = (hdrs.has("grpc-timeout") ? grpcParseTimeout(hdrs.get("grpc-timeout")) : -1n);
+    const tmo = (hdrs.has("grpc-timeout") ? grpcParseTimeout((hdrs.get("grpc-timeout") ?? null)) : -1n);
     const eff0 = ((tmo < 0n) ? ((cap > 0n) ? cap : -1n) : ((cap > 0n) ? gc.imin(cap, tmo) : tmo));
     const eff = ((eff0 > 1000000000n) ? 1000000000n : eff0);
     if ((eff < 0n)) {
@@ -1680,7 +1680,7 @@ export namespace acr_grpc {
     const enc = al_map_get_or(hs, "grpc-encoding", "identity");
     if ((!(al_equal(gc.gsreqhdrsErr(r), "")))) {
       return gsPush(st, h2.acrH2FrameRstStream(sid, 1n));
-    } else if ((!(al_equal(ps.get(":method"), "POST")))) {
+    } else if ((!(al_equal((ps.get(":method") ?? null), "POST")))) {
       return gsRejectHttp(st, sid, es, 405n);
     } else if ((!(al_truthy(gc.grpcContentTypeP(al_map_get_or(hs, "content-type", "")))))) {
       return gsRejectHttp(st, sid, es, 415n);
@@ -1736,7 +1736,7 @@ export namespace acr_grpc {
       const st1 = gsconnWithDec(st, dec1);
       const ss = gsconnStreams(st1);
       if (ss.has(sid)) {
-        const s = ss.get(sid);
+        const s = (ss.get(sid) ?? null);
         if (al_truthy(gsstreamRemoteClosed(s))) {
           return gsReset(st1, sid, 5n);
         } else if ((!al_truthy(es))) {
@@ -1869,12 +1869,12 @@ export namespace acr_grpc {
         return gsFatal(st0, 1n, "DATA on idle stream");
       } else if ((!ss.has(sid))) {
         return st0;
-      } else if (al_truthy(gsstreamRemoteClosed(ss.get(sid)))) {
+      } else if (al_truthy(gsstreamRemoteClosed((ss.get(sid) ?? null)))) {
         return gsReset(st0, sid, 5n);
-      } else if ((al_wrap((gsstreamRecvWin(ss.get(sid)) - n)) < 0n)) {
+      } else if ((al_wrap((gsstreamRecvWin((ss.get(sid) ?? null)) - n)) < 0n)) {
         return gsReset(st0, sid, 3n);
       } else {
-        const s = ss.get(sid);
+        const s = (ss.get(sid) ?? null);
         const data = gc.stripData(flags, payload);
         const total = al_wrap((gsstreamRecvBytes(s) + al_len(data)));
         if ((total > al_wrap((grpcserveroptsMaxRecv(gsconnOpts(st0)) + 5n)))) {
@@ -1919,7 +1919,7 @@ export namespace acr_grpc {
     if ((ks === null)) {
       return cons(ss, over);
     } else {
-      const s = ss.get(head(ks));
+      const s = (ss.get(head(ks)) ?? null);
       const nw = al_wrap((gsstreamSendWin(s) + delta));
       return gsAdjustWins(mapPut(ss, head(ks), gsstreamWithSendWin(s, nw)), tail(ks), delta, (al_truthy(over) ? over : al_bool((nw > 2147483647n))));
     }
@@ -1946,10 +1946,10 @@ export namespace acr_grpc {
           const delta = al_wrap((v - gsconnPeerInitWin(st)));
           const ss = gsconnStreams(st);
           const adj = gsAdjustWins(ss, mapKeys(ss), delta, null);
-          if (al_truthy(tail(adj))) {
+          if (al_truthy(adj[1])) {
             return makeGsset(3n, st);
           } else {
-            return gsSettingsLoop(gsconnWithPeerInitWin(gsconnWithStreams(st, head(adj)), v), p, next);
+            return gsSettingsLoop(gsconnWithPeerInitWin(gsconnWithStreams(st, adj[0]), v), p, next);
           }
         }
       } else if ((id === 5n)) {
@@ -1993,11 +1993,11 @@ export namespace acr_grpc {
         return gsDrain(gsconnWithConnSendWin(st, nw));
       }
     } else if (ss.has(sid)) {
-      const nw = al_wrap((gsstreamSendWin(ss.get(sid)) + inc));
+      const nw = al_wrap((gsstreamSendWin((ss.get(sid) ?? null)) + inc));
       if ((nw > 2147483647n)) {
         return gsReset(st, sid, 3n);
       } else {
-        return gsDrain(gsPut(st, sid, gsstreamWithSendWin(ss.get(sid), nw)));
+        return gsDrain(gsPut(st, sid, gsstreamWithSendWin((ss.get(sid) ?? null), nw)));
       }
     } else if (al_truthy(gsIdleSidP(st, sid))) {
       return gsFatal(st, 1n, "WINDOW_UPDATE on idle stream");
@@ -2188,7 +2188,7 @@ export namespace acr_grpc {
       return st;
     } else {
       const sid = head(keys);
-      const s = gsconnStreams(st).get(sid);
+      const s = (gsconnStreams(st).get(sid) ?? null);
       return gsExpireDue((al_truthy(gsExpiredP(s, now)) ? gsExpire(st, sid, s) : (al_truthy(gsStalledP(s, now, gsIdleNs(st))) ? gsReject(st, sid, null, 1n, "request idle timeout") : st)), tail(keys), now);
     }
   }
@@ -2206,7 +2206,7 @@ export namespace acr_grpc {
     if ((keys === null)) {
       return until;
     } else {
-      const s = streams.get(head(keys));
+      const s = (streams.get(head(keys)) ?? null);
       const d = gsstreamDeadline(s);
       const u1 = ((d > 0n) ? gc.imin(until, d) : until);
       const u2 = (al_truthy(gsAwaitingP(s)) ? gc.imin(u1, al_wrap((gsstreamRxAt(s) + idleNs))) : u1);
@@ -2220,7 +2220,7 @@ export namespace acr_grpc {
     if ((keys === null)) {
       return null;
     } else if (al_truthy((() => {
-      const s = streams.get(head(keys));
+      const s = (streams.get(head(keys)) ?? null);
       return (al_bool((!(gsstreamWatcher(s) === null))) && al_bool((!al_truthy(gsstreamFinished(s)))));
     })())) {
       return true;
@@ -2256,7 +2256,7 @@ export namespace acr_grpc {
     if ((!gsconnWatchers(st).has(w))) {
       return st;
     } else {
-      const sid = gsconnWatchers(st).get(w);
+      const sid = (gsconnWatchers(st).get(w) ?? null);
       const st1 = gsconnWithIdle(
         gsconnWithWatchers(st, mapDel(gsconnWatchers(st), w)),
         gsWithout(gsconnIdle(st), w, null)
@@ -2499,7 +2499,7 @@ export namespace acr_grpc {
     if ((!conns.has(p))) {
       return conns;
     } else {
-      const tr = conns.get(p);
+      const tr = (conns.get(p) ?? null);
       if (al_eq(reason, sym("normal"))) {
         null;
       } else {
@@ -2664,7 +2664,7 @@ export namespace acr_grpc {
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const a = head(tail(__xar_m));
         if (hs.has(a)) {
-          net.acrTcpClose(hs.get(a));
+          net.acrTcpClose((hs.get(a) ?? null));
         }
         return gsHsReap(mapDel(hs, a));
       }
@@ -2679,7 +2679,7 @@ export namespace acr_grpc {
     if ((ks === null)) {
       return true;
     } else {
-      net.acrTcpClose(hs.get(head(ks)));
+      net.acrTcpClose((hs.get(head(ks)) ?? null));
       return gsHsCancel(hs, tail(ks));
     }
   }

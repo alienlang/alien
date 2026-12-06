@@ -931,7 +931,7 @@ function xaireCallRtMap(rname: string, vals: XaaeAnyList, st: XaaeState): unknow
                 ? xaireTrap("type", "rt_map_get_str_range expects map")
                 : xaireOkStar(
                   (rinfo(xaireCheckStrRange(nth(1n, vals), nth(2n, vals), nth(3n, vals), dgen, rname)))(),
-                  [true, [xaireMkvVal(dm.get(al_sub((nth(0n, rinfo)), nth(1n, rinfo), nth(2n, rinfo))))]]
+                  [true, [xaireMkvVal((dm.get(al_sub((nth(0n, rinfo)), nth(1n, rinfo), nth(2n, rinfo))) ?? null))]]
                 )
             )
           )
@@ -2241,8 +2241,8 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.load.sc":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const mty = head(mr);
-        const rem = tail(mr);
+        const mty = mr[0];
+        const rem = mr[1];
         if ((xaireListLen(rem) < 2n)) {
           return xaireTrap("arity", (op + " expects base and off"));
         } else {
@@ -2276,8 +2276,8 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.store.wb":
       {
         const mr = xaireExtractMtyAndRest(args, (al_equal(op, "l.store.wb") ? "val" : null));
-        const mty0 = head(mr);
-        const rem = tail(mr);
+        const mty0 = mr[0];
+        const rem = mr[1];
         if ((xaireListLen(rem) < 3n)) {
           return xaireTrap("arity", (op + " expects base, off, val"));
         } else {
@@ -2297,8 +2297,8 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.loadx":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const mty = head(mr);
-        const rem = tail(mr);
+        const mty = mr[0];
+        const rem = mr[1];
         if ((xaireListLen(rem) < 2n)) {
           return xaireTrap("arity", "l.loadx expects base and idx");
         } else {
@@ -2329,8 +2329,8 @@ export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.storex":
       {
         const mr = xaireExtractMtyAndRest(args, null);
-        const mty0 = head(mr);
-        const rem = tail(mr);
+        const mty0 = mr[0];
+        const rem = mr[1];
         if ((xaireListLen(rem) < 3n)) {
           return xaireTrap("arity", "l.storex expects base, idx, val");
         } else {
@@ -2376,8 +2376,8 @@ function xaireEvalLMemAtomic(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.cas":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const mty = head(mr);
-        const rem = tail(mr);
+        const mty = mr[0];
+        const rem = mr[1];
         if ((xaireListLen(rem) < 4n)) {
           return xaireTrap("arity", "l.cas expects base, off, old, new");
         } else {
@@ -2401,8 +2401,8 @@ function xaireEvalLMemAtomic(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.xadd":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const mty = head(mr);
-        const rem = tail(mr);
+        const mty = mr[0];
+        const rem = mr[1];
         if ((xaireListLen(rem) < 3n)) {
           return xaireTrap("arity", (op + " expects base, off, val"));
         } else {
@@ -2464,8 +2464,8 @@ function xaireEvalLMemAtomic(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.tc.load":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const mty = head(mr);
-        const rem = tail(mr);
+        const mty = mr[0];
+        const rem = mr[1];
         const nrem = xaireListLen(rem);
         const sname = ((pairp(rem) && pairp(head(rem))) ? nth(1n, head(rem)) : "");
         const sinfo = xaireTcSlotInfo(sname);
@@ -2481,7 +2481,7 @@ function xaireEvalLMemAtomic(inst: XaaeAnyList, st: XaaeState): unknown {
               (pairp(ivals) && ((idx < 0n) || (idx >= qw)))
                 ? xaireTrap("bounds", ("l.tc.load index out of bounds for " + sname))
                 : (() => {
-                  const rawV = tc.get((nth(0n, sinfo) + (idx * 8n)));
+                  const rawV = (tc.get((nth(0n, sinfo) + (idx * 8n))) ?? null);
                   const res = ((!(rawV === null)) ? rawV : (al_truthy(nth(1n, sinfo)) ? null : (al_equal(mty, "val") ? null : (al_equal(mty, "ptr") ? xaireMkPtr(0n) : (al_equal(mty, "f64") ? xaireMkF64(f64_2(0n)) : xaireMkI64(0n))))));
                   return xaireFinish1(st, dsts, res, facts);
                 })()
@@ -2492,7 +2492,7 @@ function xaireEvalLMemAtomic(inst: XaaeAnyList, st: XaaeState): unknown {
       case "l.tc.store":
       {
         const mr = xaireExtractMtyAndRest(args, null);
-        const rem = tail(mr);
+        const rem = mr[1];
         const sname = ((pairp(rem) && pairp(head(rem))) ? nth(1n, head(rem)) : "");
         const sinfo = xaireTcSlotInfo(sname);
         const qw = xaireTcSlotQwords(sname);
@@ -2559,8 +2559,8 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
       case "v.load":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const vty = head(mr);
-        const rem = tail(mr);
+        const vty = mr[0];
+        const rem = mr[1];
         if (((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (xaireListLen(rem) < 2n))) {
           return xaireTrap("type", "v.load invalid vector type or args");
         } else {
@@ -2575,7 +2575,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
       case "v.store":
       {
         const mr = xaireExtractMtyAndRest(args, null);
-        const rem = tail(mr);
+        const rem = mr[1];
         if ((xaireListLen(rem) < 3n)) {
           return xaireTrap("arity", "v.store expects base, off, vec");
         } else {
@@ -2612,8 +2612,8 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
       case "v.broadcast":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const vty = head(mr);
-        const rem = tail(mr);
+        const vty = mr[0];
+        const rem = mr[1];
         if (((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (xaireListLen(rem) < 1n))) {
           return xaireTrap("type", "v.broadcast invalid vector type or args");
         } else {
@@ -2771,8 +2771,8 @@ function xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): unknown {
       case "v.widen":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const vty = head(mr);
-        const rem = tail(mr);
+        const vty = mr[0];
+        const rem = mr[1];
         if (((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (!(xaireListLen(rem) === 1n)))) {
           return xaireTrap("type", "v.widen invalid vector type or args");
         } else {
@@ -2797,8 +2797,8 @@ function xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): unknown {
       case "v.extract":
       {
         const mr = xaireExtractMtyAndRest(args, d0ty);
-        const rty = head(mr);
-        const rem = tail(mr);
+        const rty = mr[0];
+        const rem = mr[1];
         const kOp = ((pairp(rem) && pairp(tail(rem))) ? nth(1n, rem) : null);
         const k = ((pairp(kOp) && al_eq(head(kOp), sym("imm-i"))) ? nth(1n, kOp) : -1n);
         if (((rty === null) || (k < 0n) || (!(xaireListLen(rem) === 2n)))) {

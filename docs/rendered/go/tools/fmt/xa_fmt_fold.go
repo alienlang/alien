@@ -119,7 +119,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -139,8 +139,30 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // Exact match with lib/macros.aln valid-binder-p on lowercased symbol name.
 func xafValidMacroBinderP(low any) any {
@@ -815,9 +837,9 @@ func xafTparamName(pn any) any {
 	}
 }
 
-// Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
+// Collect value type parameter names from a header list, stopping at `:where` and skipping `!`-prefixed effect variables.
 func xafBindTparamsMap(pitems any, bmap any) any {
-	if (pitems == nil) {
+	if ((pitems == nil) || alEqual(xafSymLow(xafItemNode(alHead(pitems))), ":where")) {
 		return bmap
 	} else {
 		nm := xafTparamName(xafItemNode(alHead(pitems)))
@@ -1172,7 +1194,7 @@ func xafT1PutIfAllowed(t1Map XafStrmap, cname string, pfx string, onlymap any, h
 		(alTruthy(hasOnly) && (alGet(onlymap, cname) == nil))) {
 		return t1Map
 	} else {
-		return alPut(t1Map, cname, alCat(pfx, cname))
+		return alNarrow[XafStrmap](alPut(t1Map, cname, alCat(pfx, cname)))
 	}
 }
 
@@ -1910,29 +1932,7 @@ func xafSplitTraitImplHdr(hn string, args [][]any) (any, any) {
 			return []any{a0, alHead(rest), alHead(alTail(rest))}, alTail(alTail(rest))
 		} else if (alEqual(hn, "impl") &&
 			pairp(rest) &&
-			alTruthy(xafImplConsShapeP(xafItemNode(a0))) &&
-			alTruthy(func() any {
-				a1Nd := xafItemNode(alHead(rest))
-				return alAnd(
-					alEq(alAt(a1Nd, 0), alSym("list")),
-					func() any {
-						return alAnd(
-							pairp(alAt(a1Nd, 1)),
-							func() any {
-								return alAnd(
-									pairp(alTail(alAt(a1Nd, 1))),
-									func() any {
-										return func() any {
-											h1 := xafSymLow(xafItemNode(alHead(alAt(a1Nd, 1))))
-											return ((!(h1 == nil)) && (!alTruthy(xafDefunHeadP(h1))))
-										}()
-									},
-								)
-							},
-						)
-					},
-				)
-			}())) {
+			alTruthy(xafT15PimplHdrP(xafItemNode(a0), xafItemNode(alHead(rest))))) {
 			return []any{a0, alHead(rest)}, alTail(rest)
 		} else {
 			return []any{a0}, rest
@@ -1940,8 +1940,8 @@ func xafSplitTraitImplHdr(hn string, args [][]any) (any, any) {
 	}
 }
 
-// Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, or the
-// defined name of a `def`/`def-`/`defun`/`defun-local` member (plain or parameterized header).
+// Name bound by one `trait` or `impl` member: the head of a bodyless method declaration, an associated
+// type `(:type Name ...)`, or the defined name of a `def`/`def-`/`defun`/`defun-local` member.
 // local
 func xafTraitImplMemberName(nd any) any {
 	if (!(alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1)))) {
@@ -1951,6 +1951,8 @@ func xafTraitImplMemberName(nd any) any {
 		hn := xafSymLow(xafItemNode(alHead(xs)))
 		if (hn == nil) {
 			return nil
+		} else if alEqual(hn, ":type") {
+			return xafT15AssocMemberName(nd)
 		} else if alTruthy(xafDefunHeadP(hn)) {
 			if pairp(alTail(xs)) {
 				return xafTypeHdrName(xafItemNode(alHead(alTail(xs))))
@@ -1979,7 +1981,7 @@ func xafCollectTraitImplDefs(items any, acc any) any {
 			if (alEqual(hn, "module") && pairp(alTail(xs))) {
 				return xafCollectTraitImplDefs(alTail(items), xafCollectTraitImplDefs(alTail(alTail(xs)), acc))
 			} else if (alTruthy(xafTraitImplHeadP(hn)) && pairp(alTail(xs))) {
-				_hdr, members := xafSplitTraitImplHdr(hn, alTail(xs))
+				_, members := xafSplitTraitImplHdr(hn, alTail(xs))
 				return xafCollectTraitImplDefs(alTail(items), xafCollectMemberNames(members, acc))
 			} else {
 				return xafCollectTraitImplDefs(alTail(items), acc)
@@ -2345,7 +2347,7 @@ func xafTryFoldLetT1(nd any, bound any, flags any) (any, any) {
 						rchg, rhs2 := xafXformNode(xafItemNode(rhsIt), bound, flags)
 						bi2 := func() any { if alTruthy(rchg) { return xafItemWithNode(bi, xafMkListNode([]any{lhsIt, xafItemWithNode(rhsIt, rhs2)}, alAt(bndNd, 2))) }; return bi }()
 						if alTruthy(xafPrognUnwrapOkP(thnNd, thnIt, nb, fctx)) {
-							pchg, pbody2 := xafXformItems(alTail(alAt(thnNd, 1)), nb, flags)
+							_, pbody2 := xafXformItems(alTail(alAt(thnNd, 1)), nb, flags)
 							lead := xafAppend(bodyLead, xafStripBlankTriv(xafItemTriv(thnIt), nil))
 							bIts := func() any { if (lead == nil) { return pbody2 }; return alCons(xafPrependTrivToItem(lead, alHead(pbody2)), alTail(pbody2)) }()
 							res := xafMkListNode(alCons(xafMkSymItem(tgt), alCons(bi2, bIts)), alAt(nd, 2))
@@ -3425,6 +3427,8 @@ func xafXformTypeNode(nd any, bound any, flags any) (any, any) {
 				} else {
 					return nil, nd
 				}
+			} else if alTruthy(xafT15RecordHeadP(hn)) {
+				return xafT15XformRecordType(nd, items, bound, flags, src)
 			} else if ((alEqual(hn, "fn") || alEqual(hn, "function")) && pairp(alTail(items))) {
 				return xafXformFnType(nd, items, bound, flags)
 			} else if alEqual(hn, "quote") {
@@ -3543,6 +3547,8 @@ func xafTypeHasWrapP(nd any, tmap any) any {
 				alTruthy(xafItemsHaveSingletonTypeP(alTail(items)))) {
 				return true
 			} else if alTruthy(xafIsRefinementTypeP(nd, tmap)) {
+				return true
+			} else if alTruthy(xafT15RecordHeadP(hn)) {
 				return true
 			} else {
 				return xafAnyP(
@@ -4218,7 +4224,9 @@ func xafXformTraitMembers(items any, isTrait any, bound any, flags any, acc any,
 				)
 			},
 		)
-		if alTruthy(defp) {
+		if alTruthy(xafT15AssocEntryP(nd)) {
+			return xafXformTraitMembers(alTail(items), isTrait, bound, flags, alCons(it, acc), anyChg)
+		} else if alTruthy(defp) {
 			chg, nd2 := xafXformNode(nd, bound, flags)
 			it2 := func() any { if alTruthy(chg) { return xafItemWithNode(it, nd2) }; return it }()
 			return xafXformTraitMembers(
@@ -4267,7 +4275,14 @@ func xafXformTraitImplForm(nd any, hn any, items any, bound any, flags any) any 
 			return bound
 		}
 	}()
-	chg, ms := xafXformTraitMembers(members, alEqual(hn, "trait"), b0, flags, nil, nil)
+	chg, ms := xafXformTraitMembers(
+	members,
+	alEqual(hn, "trait"),
+	b0,
+	func() any { if alTruthy(xafT15NoFoldTraitImplP(hn, hdr, members)) { return xafT15FlagsNoFold(flags) }; return flags }(),
+	nil,
+	nil,
+)
 	return xafRetListIf(chg, alCons(alHead(items), xafAppend(hdr, ms)), alAt(nd, 2), nd)
 }
 
@@ -4375,14 +4390,20 @@ func xafXformDefunForm(nd any, items any, bound any, flags any) any {
 		}
 	}()
 	b2 := xafBindParamSpec(pNd, b1)
+	wchg, hdrNd2 := xafT15XformWhereHdr(hdrNd, bound)
 	pchg, pNd2 := xafXformTypedBindersNode(pNd, b1, flags)
 	hdr, rest1 := xafSkipDefunHeader(alTail(alTail(alTail(items))))
 	hchg, hdr2 := xafXformRetHdr(hdr, b1, flags)
 	ctrs, body := xafSkipDefunContracts(rest1, nil)
 	bchg, body2 := xafXformItems(body, b2, flags)
 	return xafRetListIf(
-		alOr(pchg, func() any { return alOr(hchg, func() any { return bchg }) }),
-		alCons(alHead(items), alCons(alHead(alTail(items)), alCons(func() any { if alTruthy(pchg) { return xafItemWithNode(pIt, pNd2) }; return pIt }(), xafAppend(xafTagT12RetHdr(hdr2, alGet(b1, "__xaf_types__")), xafAppend(ctrs, body2))))),
+		alOr(
+			wchg,
+			func() any {
+				return alOr(pchg, func() any { return alOr(hchg, func() any { return bchg }) })
+			},
+		),
+		alCons(alHead(items), alCons(func() any { if alTruthy(wchg) { return xafItemWithNode(alHead(alTail(items)), hdrNd2) }; return alHead(alTail(items)) }(), alCons(func() any { if alTruthy(pchg) { return xafItemWithNode(pIt, pNd2) }; return pIt }(), xafAppend(xafTagT12RetHdr(hdr2, alGet(b1, "__xaf_types__")), xafAppend(ctrs, body2))))),
 		alAt(nd, 2),
 		nd,
 	)

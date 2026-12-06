@@ -514,7 +514,11 @@ pub fn xa_mod_trait_forms(forms: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let hn = xa_mpm_head(head(forms));
-        xa_mod_trait_forms(tail(forms), (if ((hn == "trait") || (hn == "__xa_trait_meta")) { cons(head(forms), acc) } else { acc }))
+        xa_mod_trait_forms(tail(forms), if al_truthy(&(xa_str_in(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2"))) {
+            cons(head(forms), acc)
+        } else {
+            acc
+        })
     }
 }
 

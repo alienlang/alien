@@ -805,7 +805,24 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals0, env, state, dyn):
             st0 = state[3]
             isinf = state[6]
             ghit = xa_gtyp_raw_signature(hn, state)
-            if (al_truthy(xa_gtyp_std_poly_p(hn)) and
+            if al_truthy(xa_gtrec_op_site_p(
+                hn,
+                argc,
+                args_orig,
+                arg_vals,
+                (
+                    (
+                        al_bool((not (state[13] is None))) and
+                        al_bool((not (xa_sb_get_val((" ?user_std:" + hn), st0) is None)))
+                    )
+                    if al_truthy(xa_gtyp_std_poly_p(hn))
+                    else (ghit if al_truthy(ghit) else xa_sb_has_p(hn, funs))
+                ),
+                head(dyn)
+            )):
+                _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
+                return xa_gtrec_op(hn, args_orig, arg_vals, state, dyn)
+            elif (al_truthy(xa_gtyp_std_poly_p(hn)) and
                 ((state[13] is None) or (xa_sb_get_val((" ?user_std:" + hn), st0) is None)) and
                 al_truthy(xa_gtyp_rawsig_untyped_p(ghit))):
                 _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
@@ -1592,6 +1609,7 @@ def xa_gtyp_eval_uniq(args, env, kstk, state, dyn):
         elif ((not (declt is None)) and
             pairp(rhs) and
             symbolp(head(rhs)) and
+            (xa_gtrec_top_rec_p(declt, head(dyn)) is None) and
             (al_truthy(xa_str_in(str(head(rhs)), "if", "cond", "case", "progn", "let", "let*", "mv-let")) or
                 (al_equal(str(head(rhs)), "lambda") and
                     al_truthy((lambda u: (pairp(u) and al_equal(head(u), "fn")))(xa_gtyp_unwrap_opt(declt, head(dyn))))) or

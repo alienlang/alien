@@ -59,7 +59,7 @@ function xarTyIsUniqueP(ty) {
     return (al_bool((al_len(s) > 1n)) && al_bool((al_at(s, 0n) === 33n)));
   } else if ((pairp(ty) && symbolp(head(ty)))) {
     const [isb, hn] = xarStripBang(stringDowncase(al_str(head(ty))));
-    return (al_truthy(isb) ? xarStrEq2(hn, "vec", "map") : null);
+    return (al_truthy(isb) ? al_or(xarStrEq2(hn, "vec", "map"), () => al_equal(hn, "record")) : null);
   } else {
     return null;
   }
@@ -188,16 +188,7 @@ function xarFnHdrP(hdr) {
                 symbolp(head(hdr))
                   ? (
                     (!(head(hdr) === null))
-                      ? (
-                        (!(al_eq(head(hdr), true)))
-                          ? xarAllP(
-                            tail(hdr),
-                            ((x) => {
-                              return (symbolp(x) ? true : xarTparamConstrainedP(x));
-                            })
-                          )
-                          : null
-                      )
+                      ? ((!(al_eq(head(hdr), true))) ? xarT15FnHdrTailP(tail(hdr)) : null)
                       : null
                   )
                   : null
@@ -227,7 +218,7 @@ function xarHdrConstraintsLoop(xs, acc) {
 /** Constraint map of a `def` header (empty when the declaration constrains nothing). */
 function xarHdrConstraints(hdr) {
   if ((pairp(hdr) && symbolp(head(hdr)))) {
-    return xarHdrConstraintsLoop(tail(hdr), new Map());
+    return xarHdrConstraintsLoop(xarT15HeaderParams(hdr), new Map());
   } else {
     return new Map();
   }
@@ -260,7 +251,7 @@ function xarAnyBoundsP(bounds) {
 /** Split a function header (symbol or `(name tp1 ...)`) into `(values fn-sym raw-name tparams)`. */
 function xarSplitFnHdr(hdr) {
   if ((pairp(hdr) && symbolp(head(hdr)))) {
-    return [head(hdr), al_str(head(hdr)), xarTparamStrs(tail(hdr), null)];
+    return [head(hdr), al_str(head(hdr)), xarTparamStrs(xarT15HeaderParams(hdr), null)];
   } else {
     return [hdr, (symbolp(hdr) ? al_str(hdr) : ""), null];
   }
@@ -346,7 +337,7 @@ function xarCurBoundTvsIn(raw, env, stbl) {
   if ((stbl === null)) {
     return null;
   } else {
-    const bm = stbl.get("__cur_bounds");
+    const bm = (stbl.get("__cur_bounds") ?? null);
     if ((bm === null)) {
       return null;
     } else {
@@ -354,7 +345,7 @@ function xarCurBoundTvsIn(raw, env, stbl) {
       if ((tl === null)) {
         return null;
       } else {
-        return bm.get(tl);
+        return (bm.get(tl) ?? null);
       }
     }
   }
@@ -472,16 +463,20 @@ function xarInferArgTy(arg, stbl) {
   } else if (al_eq(arg, true)) {
     return sym("bool");
   } else if ((symbolp(arg) && (!(arg === null)))) {
-    const vt = stbl.get("__cur_var_tys");
+    const vt = (stbl.get("__cur_var_tys") ?? null);
     if ((vt === null)) {
       return null;
     } else {
-      return vt.get(stringDowncase(al_str(arg)));
+      return (vt.get(stringDowncase(al_str(arg))) ?? null);
     }
   } else if ((pairp(arg) && symbolp(head(arg)))) {
     const hn = stringDowncase(al_str(head(arg)));
     const args = tail(arg);
-    if (((al_equal(hn, "at") ||
+    if (al_equal(hn, "__xar_t15_call")) {
+      return nth(5n, head(tail(arg)));
+    } else if ((al_equal(hn, "cdr") && pairp(args))) {
+      return xarT15PairItemType(head(args), 1n, stbl);
+    } else if (((al_equal(hn, "at") ||
         al_equal(hn, "vec-ref") ||
         al_equal(hn, "pvec-ref") ||
         al_equal(hn, "vec-get-or") ||
@@ -492,7 +487,10 @@ function xarInferArgTy(arg, stbl) {
       const cty = xarInferArgTy(head(args), stbl);
       if ((pairp(cty) && symbolp(head(cty)) && pairp(tail(cty)))) {
         const [_isb, chn] = xarStripBang(stringDowncase(al_str(head(cty))));
-        if ((al_equal(chn, "vec") || al_equal(chn, "pvec") || al_equal(chn, "list"))) {
+        if (((al_equal(hn, "car") && al_equal(chn, "pair")) ||
+          al_equal(chn, "vec") ||
+          al_equal(chn, "pvec") ||
+          al_equal(chn, "list"))) {
           return head(tail(cty));
         } else {
           return null;
@@ -745,7 +743,7 @@ function xarStblPatTys(stbl, pat, env, lang) {
   if ((al_equal(lang, "rust") &&
     (!(stbl === null)) &&
     (stbl.has("__cur_bounds") || stbl.has("__has_traits")))) {
-    const hint = stbl.get("__cur_match_scrut_ty");
+    const hint = (stbl.get("__cur_match_scrut_ty") ?? null);
     const __th_1 = al_map_get_or(stbl, "__cur_var_tys", new Map());
     const __th_2 = xarStblPatTysLoop(pat, hint, env, stbl, __th_1);
     const __th_3 = mapPut(stbl, "__cur_var_tys", __th_2);
@@ -796,7 +794,7 @@ function xarTraitDispatchIdxs(mlow, tf) {
 function xarTyMatchBoundTv(aty, tpset, tvs) {
   if ((symbolp(aty) && (!(tpset === null)))) {
     const [_isb, nm] = xarStripBang(stringDowncase(al_str(aty)));
-    const tv = tpset.get(nm);
+    const tv = (tpset.get(nm) ?? null);
     if ((stringp(tv) && al_truthy(xarStrInListP(tv, tvs)))) {
       return tv;
     } else {
@@ -984,7 +982,7 @@ function xarCurEvset(stbl) {
   if ((stbl === null)) {
     return null;
   } else {
-    return stbl.get("__cur_evset");
+    return (stbl.get("__cur_evset") ?? null);
   }
 }
 
@@ -995,7 +993,7 @@ function xarEffTpset(tpset, stbl) {
   } else if ((stbl === null)) {
     return null;
   } else {
-    return stbl.get("__cur_tpset");
+    return (stbl.get("__cur_tpset") ?? null);
   }
 }
 
@@ -1250,7 +1248,7 @@ function xarTraitItemsLoop(xs, acc) {
     return xarTraitItemsLoop((pairp(tail(xs)) ? tail(tail(xs)) : null), acc);
   } else if (al_truthy(xarTraitDefaultDefP(head(xs)))) {
     return xarTraitItemsLoop(tail(xs), cons(xarDefaultAsDecl(head(xs)), acc));
-  } else if (al_truthy(xarT11MarkerP(head(xs)))) {
+  } else if ((al_truthy(xarT11MarkerP(head(xs))) || al_truthy(xarT15AssocP(head(xs))))) {
     return xarTraitItemsLoop(tail(xs), acc);
   } else if (al_truthy(xarTraitBodylessDefP(head(xs)))) {
     return xarTraitItemsLoop(tail(xs), cons(xarDefaultAsDecl(head(xs)), acc));
@@ -1414,25 +1412,9 @@ function xarImplFormP(f) {
                       ? (
                         al_truthy(xarProperListP(head(tail(f))))
                           ? (
-                            symbolp(head(head(tail(f))))
-                              ? pairp(tail(head(tail(f))))
-                              : (
-                                al_truthy(xarImplConsShapeP(head(tail(f))))
-                                  ? (
-                                    pairp(tail(tail(f)))
-                                      ? (
-                                        pairp(head(tail(tail(f))))
-                                          ? (
-                                            al_truthy(xarProperListP(head(tail(tail(f)))))
-                                              ? (symbolp(head(head(tail(tail(f))))) && pairp(tail(head(tail(tail(f))))))
-                                              : null
-                                          )
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
-                              )
+                            al_truthy(xarT15ParamImplP(f))
+                              ? (al_truthy(xarImplConsShapeP(head(tail(f)))) ? pairp(tail(nth(2n, f))) : null)
+                              : (symbolp(head(head(tail(f)))) && pairp(tail(head(tail(f)))))
                           )
                           : null
                       )
@@ -1459,22 +1441,9 @@ function xarImplConsShapeP(x) {
             x,
             ((c) => {
               return (
-                pairp(c)
-                  ? (
-                    symbolp(head(c))
-                      ? (
-                        al_truthy(xarProperListP(c))
-                          ? xarAllP(
-                            tail(c),
-                            ((s) => {
-                              return symbolp(s);
-                            })
-                          )
-                          : null
-                      )
-                      : null
-                  )
-                  : null
+                (symbolp(c) && (!al_truthy(xarT15KeywordP(c))))
+                  ? true
+                  : (pairp(c) ? (symbolp(head(c)) ? xarAllSymsP(tail(c)) : null) : null)
               );
             })
           )
@@ -1487,7 +1456,7 @@ function xarImplConsShapeP(x) {
 /** True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`. */
 /** @returns {boolean} */
 function xarImplParamP(f) {
-  return pairp(head(head(tail(f))));
+  return xarT15ParamImplP(f);
 }
 
 /** Header `(Trait Type)` of an impl, skipping the constraint list of a parameterized impl. */
@@ -1502,11 +1471,7 @@ function xarImplHdrForm(f) {
 
 /** Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one. */
 function xarImplCons(f) {
-  if (al_truthy(xarImplParamP(f))) {
-    return head(tail(f));
-  } else {
-    return null;
-  }
+  return xarT15ImplParams(f);
 }
 
 /** Split an impl header into `(values trait-raw type-expr)`. */
@@ -1877,7 +1842,7 @@ function xarImplExpansionPartsIn(f, tkey, implMod, stbl) {
   const mems = xarImplRenamedMembersIn(f, tkey, implMod);
   const recs = xarTraitImplRecs(tkey, stbl);
   const fwds = (
-    al_truthy(xarImplIsLastRecP(f, implMod, recs))
+    ((!(al_truthy(xarT15ImplP(f, null, stbl)))) && al_truthy(xarImplIsLastRecP(f, implMod, recs)))
       ? xarAppendFast(xarTraitForwarderDefs(tkey, stbl), xarTraitDispatchDefs(tkey, stbl))
       : null
   );
@@ -1904,7 +1869,7 @@ function xarExpandImplFormsCtx(forms, modCtx, stbl, acc) {
       return xarExpandImplFormsCtx(tail(forms), xarModCtxApplyImport(modCtx, f, stbl), stbl, cons(f, acc));
     } else if (al_truthy(xarImplFormP(f))) {
       const [traw, _ty] = xarImplHdr(f);
-      const cm = ((modCtx === null) ? null : modCtx.get("__curmod"));
+      const cm = ((modCtx === null) ? null : (modCtx.get("__curmod") ?? null));
       const tkey = ((stbl === null) ? stringDowncase(traw) : xarResolveTraitKeyCtx(traw, modCtx, stbl));
       return xarExpandImplFormsCtx(tail(forms), modCtx, stbl, xarRevAppend(xarImplRenamedMembersIn(f, tkey, cm), acc));
     } else {
@@ -2326,7 +2291,7 @@ function xarSynthDefP(f, stbl) {
                     stbl.has("__synth_defs")
                       ? (() => {
                         const h = head(tail(f));
-                        return al_bool(stbl.get("__synth_defs").has(stringDowncase(al_str((pairp(h) ? head(h) : h)))));
+                        return al_bool((stbl.get("__synth_defs") ?? null).has(stringDowncase(al_str((pairp(h) ? head(h) : h)))));
                       })()
                       : null
                   )
@@ -2564,7 +2529,9 @@ function xarT11MarkTraits(forms, taken, scope, homes, tbl, claims, acc) {
     return [reverse(acc), tbl, claims];
   } else {
     const f = head(forms);
-    if ((al_truthy(xarTraitFormP(f)) && (!(xarTraitDefaults(f) === null)))) {
+    if ((al_truthy(xarTraitFormP(f)) &&
+      (!al_truthy(xarT15TraitP(f))) &&
+      (!(xarTraitDefaults(f) === null)))) {
       const [traw, _tv] = xarTraitHdr(f);
       const tkey = xarT11DeclKey(traw, scope);
       const [nf, claims2] = xarT11NameDefaults(f, taken, claims, scope, tkey, homes);
@@ -2584,7 +2551,9 @@ function xarT11MarkTraits(forms, taken, scope, homes, tbl, claims, acc) {
 function xarT11DfltKeys(forms, scope, acc) {
   if ((!pairp(forms))) {
     return acc;
-  } else if ((al_truthy(xarTraitFormP(head(forms))) && (!(xarTraitDefaults(head(forms)) === null)))) {
+  } else if ((al_truthy(xarTraitFormP(head(forms))) &&
+    (!al_truthy(xarT15TraitP(head(forms)))) &&
+    (!(xarTraitDefaults(head(forms)) === null)))) {
     return xarT11DfltKeys(tail(forms), scope, (() => {
       const [traw, _tv] = xarTraitHdr(head(forms));
       return mapPut(acc, xarT11DeclKey(traw, scope), true);
@@ -2605,7 +2574,7 @@ function xarT11DfltKeys(forms, scope, acc) {
 function xarT11FillImpl(f, tbl, scope) {
   const [traw, ty] = xarImplHdr(f);
   const tkey = xarT11ResolveKey(traw, scope, tbl);
-  const tf = ((tkey === null) ? null : tbl.get(tkey));
+  const tf = ((tkey === null) ? null : (tbl.get(tkey) ?? null));
   if ((tf === null)) {
     return f;
   } else {
@@ -2674,7 +2643,7 @@ function xarT11ScopeDefaultFns(tlows, tbl, lang, acc) {
   if ((tlows === null)) {
     return reverse(acc);
   } else {
-    const tf = tbl.get(head(tlows));
+    const tf = (tbl.get(head(tlows)) ?? null);
     return xarT11ScopeDefaultFns(tail(tlows), tbl, lang, xarRevAppend(
       xarMapList(
         xarFilter(

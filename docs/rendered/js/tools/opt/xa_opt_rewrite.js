@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -227,7 +227,7 @@ function xaoVecTagCreatedP(expr, cand) {
 function xaoSomeKeyGrewP(ks, mc, me) {
   if ((ks === null)) {
     return null;
-  } else if ((mc.get(head(ks)) > al_map_get_or(me, head(ks), 0n))) {
+  } else if (((mc.get(head(ks)) ?? null) > al_map_get_or(me, head(ks), 0n))) {
     return true;
   } else {
     return xaoSomeKeyGrewP(tail(ks), mc, me);
@@ -261,7 +261,7 @@ function xaoCost10Member(nids, raw, red, best) {
     if ((((best >= 0n) && (nid >= best)) || red.has(nid))) {
       return xaoCost10Member(tail(nids), raw, red, best);
     } else {
-      const enode = xaoNdEnode(raw.get(nid));
+      const enode = xaoNdEnode((raw.get(nid) ?? null));
       return xaoCost10Member(tail(nids), raw, red, (
         (al_eq(head(enode), sym("leaf")) ||
           ((head(tail(tail(enode))) === null) &&
@@ -278,7 +278,7 @@ function xaoCost10Member(nids, raw, red, best) {
 /** @param {bigint} rootNid @param {readonly unknown[]} eg @param {XaoShadowSet} shadow @returns {[bigint, readonly unknown[]]} */
 function xaoExtractRoot(rootNid, eg, impureFns, shadow) {
   const cid = xaoFind(rootNid, xaoEgUf(eg));
-  const best = xaoCost10Member(xaoEgClasses(eg).get(cid), xaoEgRaw(eg), xaoEgReduced(eg), -1n);
+  const best = xaoCost10Member((xaoEgClasses(eg).get(cid) ?? null), xaoEgRaw(eg), xaoEgReduced(eg), -1n);
   if ((best >= 0n)) {
     return [best, eg];
   } else {
@@ -330,7 +330,7 @@ function xaoEgraphOptimizeSingleKCtx(expr, laws, maxIters, nodeCap, impureFns, s
           return null;
         } else {
           const [bestNid, eg3] = xaoExtractRoot(rootNid, eg2, impureFns, shadow);
-          const nd = xaoEgRaw(eg3).get(bestNid);
+          const nd = (xaoEgRaw(eg3).get(bestNid) ?? null);
           if ((nd === null)) {
             return null;
           } else {
@@ -1407,7 +1407,7 @@ function xaoTaintsPrefixAll(ks, sub, mpfx, acc) {
     return acc;
   } else {
     const s = head(ks);
-    return xaoTaintsPrefixAll(tail(ks), sub, mpfx, xaoTaintsPutSym(acc, stringToSymbol((mpfx + "/" + stringDowncase(al_str(s)))), sub.get(s)));
+    return xaoTaintsPrefixAll(tail(ks), sub, mpfx, xaoTaintsPutSym(acc, stringToSymbol((mpfx + "/" + stringDowncase(al_str(s)))), (sub.get(s) ?? null)));
   }
 }
 
@@ -1514,7 +1514,7 @@ function xaoTaintsMerge(ks, src, dst) {
   if ((ks === null)) {
     return dst;
   } else {
-    return xaoTaintsMerge(tail(ks), src, mapPut(dst, head(ks), src.get(head(ks))));
+    return xaoTaintsMerge(tail(ks), src, mapPut(dst, head(ks), (src.get(head(ks)) ?? null)));
   }
 }
 
@@ -1555,6 +1555,12 @@ function xaoCollectTopShadow(forms, acc) {
       const hd = head(f);
       if ((al_truthy(xaoDefunHeadP(hd)) && al_truthy(xaoFnHdrValidP(head(tail(f)))))) {
         return xaoCollectTopShadow(tail(forms), xaoPutSymBoth(acc, xaoFnHdrName(head(tail(f)))));
+      } else if ((al_truthy(xaoDefunHeadP(hd)) &&
+        pairp(head(tail(f))) &&
+        al_truthy(xaoNonNilSymP(head(head(tail(f))))))) {
+        return xaoCollectTopShadow(tail(forms), xaoPutSymBoth(acc, head(head(tail(f)))));
+      } else if ((al_truthy(xaoDefunHeadP(hd)) && al_truthy(xaoNonNilSymP(head(tail(f)))))) {
+        return xaoCollectTopShadow(tail(forms), xaoPutSymBoth(acc, head(tail(f))));
       } else if ((al_eq(hd, sym("defvar")) && symbolp(head(tail(f))))) {
         return xaoCollectTopShadow(tail(forms), xaoPutSymBoth(acc, head(tail(f))));
       } else if ((al_eq(hd, sym("defstruct")) || al_eq(hd, sym("struct")))) {
@@ -1644,7 +1650,7 @@ function xaoShadowMergePreserveLoop(ks, src, dst) {
     return dst;
   } else {
     const k = head(ks);
-    const v = src.get(k);
+    const v = (src.get(k) ?? null);
     const ndst = (al_eq(v, true) ? mapPut(dst, k, true) : (al_eq(al_map_get_or(dst, k, null), true) ? dst : mapPut(dst, k, sym("type"))));
     return xaoShadowMergePreserveLoop(tail(ks), src, ndst);
   }
@@ -1662,7 +1668,7 @@ function xaoShadowMergeLoop(ks, src, dst) {
   if ((ks === null)) {
     return dst;
   } else {
-    return xaoShadowMergeLoop(tail(ks), src, mapPut(dst, head(ks), src.get(head(ks))));
+    return xaoShadowMergeLoop(tail(ks), src, mapPut(dst, head(ks), (src.get(head(ks)) ?? null)));
   }
 }
 
@@ -2047,9 +2053,9 @@ function xaoApplyImportShadow(impForm, modExps, shadow) {
     } else if ((!(alias === null))) {
       return shadow;
     } else if (al_truthy(hasOnly)) {
-      return xaoAppendOnlySyms(onlyList, modExps.get(mname), shadow);
+      return xaoAppendOnlySyms(onlyList, (modExps.get(mname) ?? null), shadow);
     } else {
-      const emap = modExps.get(mname);
+      const emap = (modExps.get(mname) ?? null);
       if ((emap === null)) {
         return shadow;
       } else {
@@ -2265,14 +2271,23 @@ function xaoOptOneDefunFormA(f, laws, maxIters, nodeCap, impureFns, topShadow, r
       const setqVars = xaoCollectSetqVarsList(body, null);
       const hasSetq = al_bool((!(setqVars === null)));
       const piv = (al_truthy(hasSetq) ? xaoIntvarsDelMutSyms(setqVars, piv0) : piv0);
-      const [obody0, ok, chg0, bodyCerts0] = (() => {
-  const rootK = xaoDefRootClass(fhdr, prefix, body);
+      const lg = (
+        ((!al_truthy(hasSetq)) && al_truthy(xaoT15LitgetOnP(requireLeanCert, bmap)))
+          ? xaoT15LitgetBody(body, psh, piv, impureFns)
+          : cons(body, 0n)
+      );
+      const lgChg = ((tail(lg) > 0n) ? xaoLitgetVerifyList(body, head(lg), psh, piv, impureFns) : null);
+      const body1 = (al_truthy(lgChg) ? head(lg) : body);
+      const [obody00, ok, chg00, bodyCerts0] = (() => {
+  const rootK = xaoDefRootClass(fhdr, prefix, body1);
   if ((rootK === null)) {
-    return xaoOptExprList(body, laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, tctx, null, null, true, null);
+    return xaoOptExprList(body1, laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, tctx, null, null, true, null);
   } else {
-    return xaoOptRootBody(head(body), laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, tctx, rootK);
+    return xaoOptRootBody(head(body1), laws, maxIters, nodeCap, impureFns, psh, piv, hasSetq, tctx, rootK);
   }
 })();
+      const chg0 = (al_truthy(chg00) ? chg00 : lgChg);
+      const obody0 = (al_truthy(chg00) ? obody00 : body1);
       const obody = (al_truthy(chg0) ? xaoDefBodyKeepHeader(prefix, body, obody0) : obody0);
       const chg = (al_truthy(chg0) ? (al_eq(obody, obody0) || al_bool((!(al_equal(obody, body))))) : null);
       const bodyCerts = (al_eq(obody, obody0) ? bodyCerts0 : (al_eq(obody, body) ? null : cons(null, tail(bodyCerts0))));
@@ -2626,10 +2641,20 @@ function xaoOptProgramLoop(forms, laws, maxIters, nodeCap, impureFns, topShadow,
   }
 }
 
-/** Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table. */
+/**
+ * Optimize a whole program under an initial `top-shadow`, `mod-exps`, and pre-resolved external `mod-tdecls` table.
+ * Wave-T15: `litget` enables the literal-get law (callers pass nil under `--equiv-orig`; it never runs under
+ * `require-lean-cert` either way).
+ */
 // local
 /** @param {readonly unknown[]} forms @param {bigint} maxIters @param {bigint} nodeCap @param {boolean} requireLeanCert @param {XaoShadowSet} topShadow @param {XaoModExports} modExps */
 function xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, modExps, modTdecls) {
+  return xaoOptimizeProgramCertWithShadowExTl(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, modExps, modTdecls, al_bool((!al_truthy(requireLeanCert))));
+}
+
+/** Optimize a whole program under an initial `top-shadow`, `mod-exps`, external `mod-tdecls` and the literal-get switch. */
+/** @param {readonly unknown[]} forms @param {bigint} maxIters @param {bigint} nodeCap @param {boolean} requireLeanCert @param {XaoShadowSet} topShadow @param {XaoModExports} modExps @param {boolean} litget */
+function xaoOptimizeProgramCertWithShadowExTl(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, modExps, modTdecls, litget) {
   const origNodes = xaoProgAstSize(forms);
   const ar = xaoCollectAndValidateAliasesWith(forms, new Map(), ((modTdecls === null) ? new Map() : modTdecls));
   if ((al_at(ar, 0n) === null)) {
@@ -2638,7 +2663,12 @@ function xaoOptimizeProgramCertWithShadowExT(forms, laws, maxIters, nodeCap, req
     const aliases = xaoPackTdecls(al_at(ar, 1n), al_at(ar, 2n), xaoCollectTaintDeclsAl(forms, new Map(), al_at(ar, 1n)));
     const impureFns = xaoFindImpureDefunsWith(forms, aliases);
     const lawIdx = xaoEnsureLawIndex(laws);
-    const bmap = xaoBuiltinLawNamesMap();
+    const bmap0 = xaoBuiltinLawNamesMap();
+    const bmap = (
+      (al_truthy(litget) && (!al_truthy(requireLeanCert)))
+        ? mapPut(bmap0, xaoT15LitgetFlag(), true)
+        : bmap0
+    );
     const [oforms, cnts, crecs] = xaoOptProgramLoopExA(forms, lawIdx, maxIters, nodeCap, impureFns, topShadow, modExps, requireLeanCert, bmap, true, aliases);
     const rcnt = al_at(cnts, 1n);
     const optNodes = ((rcnt === 0n) ? origNodes : xaoProgAstSize(oforms));

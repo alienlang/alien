@@ -52,12 +52,36 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alValues(xs ...any) []any { return xs }
 
 // Run the JIT sandbox capability-integrity, compile-cost, stack-budget, and warm-daemon survival security suite.
@@ -888,11 +912,11 @@ func xatParityBins(comp any, lp any, bp1 any, bp2 any, entryFn any, expOut any, 
 		if (!(eBin == nil)) {
 			return eBin, 0
 		} else {
-			ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", entryFn}, "", alCat(label, " -O1 run"))
+			ok1, out1, _ := xatExecCheck([]any{bp1, "--call", entryFn}, "", alCat(label, " -O1 run"))
 			if (ok1 == nil) {
 				return out1, 0
 			} else {
-				ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", entryFn}, "", alCat(label, " -O2 run"))
+				ok2, out2, _ := xatExecCheck([]any{bp2, "--call", entryFn}, "", alCat(label, " -O2 run"))
 				if (ok2 == nil) {
 					return out2, 0
 				} else {
@@ -903,7 +927,7 @@ func xatParityBins(comp any, lp any, bp1 any, bp2 any, entryFn any, expOut any, 
 					} else if (!(alEqual(s1, s2))) {
 						return alCat(label, " -O1 vs -O2 parity mismatch:\n  O1=", s1, "\n  O2=", s2), 0
 					} else {
-						ok1g, out1g, err1g := xatExecCheck(
+						ok1g, out1g, _ := xatExecCheck(
 	[]any{bp1, "--gc-size", "65536", "--call", entryFn},
 	"",
 	alCat(label, " -O1 GC64K"),
@@ -1499,11 +1523,11 @@ func xatFindMiniAlien(cfg any) any {
 // Run compiled `mini_alien` `parse-audit` on valid and errored fixtures and verify expected issue counts.
 // !caps: !exec
 func xatP14dMiniAuditRun(bin any, okLp any, errLp any, label any) (any, any) {
-	ok1, out1, err1 := xatExecCheck([]any{bin, "parse-audit", okLp}, "", alCat(label, " ok"))
+	ok1, out1, _ := xatExecCheck([]any{bin, "parse-audit", okLp}, "", alCat(label, " ok"))
 	if (ok1 == nil) {
 		return out1, ""
 	} else {
-		ok2, out2, err2 := xatExecCheck([]any{bin, "parse-audit", errLp}, "", alCat(label, " err"))
+		ok2, out2, _ := xatExecCheck([]any{bin, "parse-audit", errLp}, "", alCat(label, " err"))
 		if (ok2 == nil) {
 			return out2, ""
 		} else {
@@ -1773,7 +1797,7 @@ func xatCheckP14dR2(comp any, td any) (any, any) {
 	if (!(e == nil)) {
 		return e, 0
 	} else {
-		et, _gct := xatP14CheckParity(
+		et, _ := xatP14CheckParity(
 	comp,
 	td,
 	"p14d_r3_typ",
@@ -1786,7 +1810,7 @@ func xatCheckP14dR2(comp any, td any) (any, any) {
 		if (!(et == nil)) {
 			return et, 0
 		} else {
-			ef, _gcf := xatP14CheckParity(
+			ef, _ := xatP14CheckParity(
 	comp,
 	td,
 	"p14d_r3_fx",
@@ -1799,7 +1823,7 @@ func xatCheckP14dR2(comp any, td any) (any, any) {
 			if (!(ef == nil)) {
 				return ef, 0
 			} else {
-				eo, _gco := xatP14CheckParity(
+				eo, _ := xatP14CheckParity(
 	comp,
 	td,
 	"p14d_r4_o2",
@@ -1812,7 +1836,7 @@ func xatCheckP14dR2(comp any, td any) (any, any) {
 				if (!(eo == nil)) {
 					return eo, 0
 				} else {
-					es, _gcs := xatP14CheckParity(
+					es, _ := xatP14CheckParity(
 	comp,
 	td,
 	"p14d_r5_s23",
@@ -1827,11 +1851,11 @@ func xatCheckP14dR2(comp any, td any) (any, any) {
 					} else {
 						bp1 := xatPathJoin(td, "p14d_r2_o1_elf")
 						bp2 := xatPathJoin(td, "p14d_r2_o2_elf")
-						ok1, out1, err1 := xatExecCheck([]any{bp1, "--call", "p14d-r2-oob-msg"}, "", "Phase14D-r2 oob -O1")
+						ok1, out1, _ := xatExecCheck([]any{bp1, "--call", "p14d-r2-oob-msg"}, "", "Phase14D-r2 oob -O1")
 						if (ok1 == nil) {
 							return out1, 0
 						} else {
-							ok2, out2, err2 := xatExecCheck([]any{bp2, "--call", "p14d-r2-oob-msg"}, "", "Phase14D-r2 oob -O2")
+							ok2, out2, _ := xatExecCheck([]any{bp2, "--call", "p14d-r2-oob-msg"}, "", "Phase14D-r2 oob -O2")
 							if (ok2 == nil) {
 								return out2, 0
 							} else {
@@ -1842,7 +1866,7 @@ func xatCheckP14dR2(comp any, td any) (any, any) {
 								} else if (!(alEqual(m1, m2))) {
 									return alCat("Phase14D-r2 oob -O1 != -O2: ", m1, " vs ", m2), 0
 								} else {
-									ok1g, out1g, err1g := xatExecCheck(
+									ok1g, out1g, _ := xatExecCheck(
 	[]any{bp1, "--gc-size", "65536", "--call", "p14d-r2-oob-msg"},
 	"",
 	"Phase14D-r2 oob -O1 GC64K",
@@ -1850,7 +1874,7 @@ func xatCheckP14dR2(comp any, td any) (any, any) {
 									if ((ok1g == nil) || (!(alEqual(xatTrim(out1g), m1)))) {
 										return alCat("Phase14D-r2 oob -O1 GC64K mismatch: ", out1g), 0
 									} else {
-										ok2g, out2g, err2g := xatExecCheck(
+										ok2g, out2g, _ := xatExecCheck(
 	[]any{bp2, "--gc-size", "65536", "--call", "p14d-r2-oob-msg"},
 	"",
 	"Phase14D-r2 oob -O2 GC64K",

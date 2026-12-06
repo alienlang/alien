@@ -904,8 +904,9 @@ def xal_prelude_axiom_audits(s_pre: str, body: str, use_pre) -> str:
         else:
             return ("-- Axiom audits of the inlined prelude theorems\n" + string_join(xal_axiom_audit_lines(rnames, None), "") + "\n")
 
-# Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
-def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, use_pre):
+# Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import;
+# `rec-preds` is the Lean text of the Wave-T15 record shape predicates, emitted after the type declarations.
+def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, use_pre, rec_preds):
     cg = xal_build_callgraph_loop(defuns, def_map, {})
     cyc = xal_find_cycles(defuns, cg)
     nf, mut = xal_fuel_closures(cg, cyc)
@@ -949,7 +950,7 @@ def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, u
                 else:
                     s_rec_t = (al_at(mut_t_res, 1) + al_at(wrap_t_res, 1))
                     s_laws = xal_emit_laws_loop(laws, nf, def_map, cg, tenv, None)
-                    body = bytes_concat([s_types, s_nonf, s_mut, s_wrap, s_rec_t, s_laws])
+                    body = bytes_concat([s_types, rec_preds, s_nonf, s_mut, s_wrap, s_rec_t, s_laws])
                     out = bytes_concat([s_pre, body, xal_prelude_axiom_audits(s_pre, body, use_pre), "end ", mod_name, "\n"])
                     dcnt = xal_proper_list_len(defuns)
                     lcnt = xal_count_lines(out)
@@ -957,7 +958,7 @@ def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, u
 
 # Runs call-graph/SCC/fuel analysis and emits the standalone Lean 4 namespace with inline prelude.
 def xal_translate_emit(mod_name, defuns, tdecls_ord, laws, def_map, tenv):
-    return xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, None)
+    return xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, None, "")
 
 # Test for a possible normalizer target before rebuilding ordinary programs. Dotted and quoted data can
 # trigger the slow path, but no match/recv-match head that the rewriter could visit is missed.
@@ -1116,7 +1117,8 @@ def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
             ),
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
-            tforms(xal_t9c_desugar(mforms)),
+            t15(xal_t15_desugar(mforms)),
+            tforms(xal_t9c_desugar(head(t15))),
             forms1(xal_expand_thread_forms(tforms)),
             forms((cons(True, forms1) if (roots is None) else xal_roots_prune(forms1, roots))),
             pinfo(xal_verify_purity_and_parse(forms))
@@ -1138,7 +1140,7 @@ def xal_translate_program_roots(forms0, mod_name, use_pre, roots):
                                                 else (
                                                     lambda r:
                                                         (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
-                                                )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre))
+                                                )(xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, tail(t15)))
                                             )
                                     )(xal_t14_check_unextracted(parsed, top_other, defuns, tenv, xal_t12_ctor_ref_names(forms)))
                                 )
@@ -1736,11 +1738,7 @@ def xal_t9c_precheck_trait_body(xs: Any) -> XalRespair:
         (not (head(head(xs)) is None))):
         m = head(xs)
         h = string_downcase(str(head(m)))
-        nm = (
-            (head(head(tail(m))) if pairp(head(tail(m))) else head(tail(m)))
-            if (al_equal(h, "def") or al_equal(h, "defun"))
-            else head(m)
-        )
+        nm = ((head(head(tail(m))) if pairp(head(tail(m))) else head(tail(m))) if (al_equal(h, "def") or al_equal(h, "defun")) else (head(tail(m)) if al_equal(h, ":type") else head(m)))
         if al_truthy(xal_t9c_slash_sym_p(nm)):
             return cons(None, ("Trait error: invalid trait method name " + str(nm)))
         else:

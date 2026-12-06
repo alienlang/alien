@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 188 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 190 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -130,13 +130,37 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -156,10 +180,12 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alQuasiquote(x any) any { return x }
@@ -704,16 +730,19 @@ func xaoLawUncheckedNote(law any) any {
 	}
 }
 
-// Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
+// Parse custom law forms, rejecting built-in name collisions, reserved space-led names (the Wave-T15 literal-get
+// sentinel) and laws failing the differential sanity check.
 func xaoParseLawFormsLoop(forms []any, bmap XaoSymSet, acc [][]any) struct{ Head bool; Tail any } {
 	if (forms == nil) {
-		return alCons(true, reverse(acc))
+		return struct{ Head bool; Tail any }{Head: true, Tail: reverse(acc)}
 	} else {
 		return xaoLetOk(
 			law(xaoParseLawForm(alHead(forms)))(),
 			func() any {
 				lname := xaoLawName(law)
-				if (alEq(lname, alSym("const-fold")) || alHas(bmap, lname)) {
+				if (alEq(lname, alSym("const-fold")) ||
+					alHas(bmap, lname) ||
+					alTruthy(xaoT15SpaceNameP(alStr(lname)))) {
 					return alCons(nil, alCat("custom law name collides with built-in law: ", alStr(lname)))
 				} else {
 					bad := xaoLawSanity(law)
@@ -732,7 +761,7 @@ func xaoParseLawFormsLoop(forms []any, bmap XaoSymSet, acc [][]any) struct{ Head
 func xaoParseLawForms(forms []any) struct{ Head bool; Tail any } {
 	bad := xaoImproperCode(forms)
 	if (!(bad == nil)) {
-		return alCons(nil, alCat("invalid law form (improper/dotted list not allowed): ", formatSexp(bad)))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("invalid law form (improper/dotted list not allowed): ", formatSexp(bad))}
 	} else {
 		return xaoParseLawFormsLoop(forms, xaoBuiltinLawNamesMap(), nil)
 	}
@@ -742,7 +771,7 @@ func xaoParseLawForms(forms []any) struct{ Head bool; Tail any } {
 // !caps: (!fs-ro !try)
 func xaoLoadLawsFile(path string) struct{ Head bool; Tail any } {
 	if (!alTruthy(xaoRegularFileP(path))) {
-		return alCons(nil, alCat("laws file not found: ", path))
+		return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("laws file not found: ", path)}
 	} else {
 		rd := xaTry(
 			func() any {
@@ -750,11 +779,11 @@ func xaoLoadLawsFile(path string) struct{ Head bool; Tail any } {
 			},
 		)
 		if (!(alEq(alAt(rd, 0), alSym("ok")))) {
-			return alCons(nil, alCat("cannot read file: ", path))
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("cannot read file: ", path)}
 		} else {
 			pres := xaoParseLisp(alAt(rd, 1))
 			if (alHead(pres) == nil) {
-				return alCons(nil, alCat("failed to parse laws file ", path, ": ", alTail(pres)))
+				return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("failed to parse laws file ", path, ": ", alTail(pres))}
 			} else {
 				return xaoParseLawForms(alTail(pres))
 			}
@@ -1929,7 +1958,7 @@ func xaoResolveTypeHead(ty any, al any, visiting any, depth int64) any {
 // Return true if `ty` resolves through refinements and `(type ...)` aliases to the fixnum type `i64`/`fixnum`.
 // local
 func xaoTypeIsI64P(ty any, al any) bool {
-	rty, _ral := xaoResolveTypeHead(ty, al, map[any]any{}, 0)
+	rty, _ := xaoResolveTypeHead(ty, al, map[any]any{}, 0)
 	return xaoI64TypeP(rty)
 }
 
@@ -2451,7 +2480,7 @@ func xaoTaintPushMatchClauses(clauses any, scrut any, scrutK any, recv bool, sha
 			s2 := func() any { if pairp(alTail(a0)) { return alCons(alCons(alHead(alTail(a0)), iv0), s1) }; return s1 }()
 			return xaoTaintPushMatchClauses(alTail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, s2)
 		} else {
-			pat, hasG, guard, body, _wkw := xaoSplitMatchClause(cl)
+			pat, hasG, guard, body, _ := xaoSplitMatchClause(cl)
 			civ := xaoMatchClauseIv(pat, scrut, scrutK, shadow, iv0, tctx)
 			civ1 := func() any { if alTruthy(hasG) { return xaoIntvarsDelMutSyms(xaoCollectSetqVars(guard, nil), civ) }; return civ }()
 			s1 := xaoTaintPushList(body, civ1, stk)
@@ -2519,7 +2548,7 @@ func xaoExprHasKindCtxLoop(stk []any, shadow any, tctx any, numOnly bool) bool {
 				body := alTail(alTail(e))
 				muts := xaoCollectSetqVarsList(body, xaoBindsRhsSetqSyms(bnds, nil))
 				iv0 := xaoIntvarsDelMutSyms(muts, iv)
-				_bsh, biv0 := xaoLetUpdateEnvsCtx(bnds, shadow, iv0, shadow, iv0, tctx)
+				_, biv0 := xaoLetUpdateEnvsCtx(bnds, shadow, iv0, shadow, iv0, tctx)
 				biv := xaoIntvarsDelMutSyms(muts, biv0)
 				s1 := xaoTaintPushList(body, biv, rem)
 				s2 := xaoTaintPushBindRhses(bnds, iv0, s1)
@@ -2741,7 +2770,7 @@ func xaoPushNiMatch(clauses any, scrut any, sh any, iv any, scrutK any, tctx any
 		if (!(pairp(cl) && alTruthy(xaoProperListP(cl)) && pairp(alTail(cl)))) {
 			return alCons(nil, nil)
 		} else {
-			pat, _hg, _g, body, _wkw := xaoSplitMatchClause(cl)
+			pat, _, _, body, _ := xaoSplitMatchClause(cl)
 			if (body == nil) {
 				return alCons(nil, nil)
 			} else {
@@ -4016,5 +4045,49 @@ func xaoVerifyRewriteWith(origExpr any, optExpr any, proofSteps any, laws any, i
 // Independently verify an equational proof certificate under default empty environments.
 func xaoVerifyRewrite(origExpr any, optExpr any, proofSteps any, laws any) any {
 	return xaoVerifyRewriteCtx(origExpr, optExpr, proofSteps, laws, nil, map[any]any{}, map[any]any{})
+}
+
+// Independently re-check a literal-get rewrite of one expression (`o` rewritten to `n`) by a parallel walk: equal
+// subtrees pass, a node the law fires on must map to the rewrite of its selected value, opaque forms must be
+// untouched, and every other node must keep its head and arity with each subform re-checked under the binders it
+// sees. Any mismatch rejects the whole rewrite of the def.
+func xaoLitgetVerify(o any, n any, shadow any, intVars any, impureFns any) bool {
+	if alEqual(o, n) {
+		return true
+	} else if (!(pairp(o) && alTruthy(xaoProperListP(o)))) {
+		return nil
+	} else if alTruthy(xaoT15LgOpaqueHeadP(alHead(o))) {
+		return nil
+	} else {
+		v := func() any { if symbolp(alHead(o)) { return xaoT15LitgetStep(o, shadow, intVars, impureFns) }; return alSym("none") }()
+		if (!(alEq(v, alSym("none")))) {
+			return xaoLitgetVerify(v, n, shadow, intVars, impureFns)
+		} else {
+			return (pairp(n) &&
+				alTruthy(xaoProperListP(n)) &&
+				alEqual(alHead(o), alHead(n)) &&
+				(xaoProperListLen(o) == xaoProperListLen(n)) &&
+				alTruthy(xaoLitgetVerifyList(
+					alTail(o),
+					alTail(n),
+					xaoT15FormShadow(o, shadow),
+					xaoT15FormIv(o, intVars),
+					impureFns,
+				)))
+		}
+	}
+}
+
+// Pairwise xao-litget-verify over two equal-length lists of forms.
+func xaoLitgetVerifyList(os any, ns any, shadow any, intVars any, impureFns any) bool {
+	if ((os == nil) && (ns == nil)) {
+		return true
+	} else if (!(pairp(os) && pairp(ns))) {
+		return nil
+	} else if alTruthy(xaoLitgetVerify(alHead(os), alHead(ns), shadow, intVars, impureFns)) {
+		return xaoLitgetVerifyList(alTail(os), alTail(ns), shadow, intVars, impureFns)
+	} else {
+		return nil
+	}
 }
 

@@ -534,7 +534,7 @@ function xaeModImportBinds(body, modmap, uses, mname, acc) {
         ? stringDowncase(al_str(head(tail(f))))
         : null
     );
-    const mrec = ((tname === null) ? null : modmap.get(tname));
+    const mrec = ((tname === null) ? null : (modmap.get(tname) ?? null));
     const opts = (
       (mrec === null)
         ? null
@@ -567,7 +567,7 @@ function xaeModScopeBindsAll(forms, modmap, acc) {
         ? stringDowncase(al_str(head(tail(f))))
         : null
     );
-    const mrec = ((mname === null) ? null : modmap.get(mname));
+    const mrec = ((mname === null) ? null : (modmap.get(mname) ?? null));
     const body = ((mrec === null) ? null : tail(tail(f)));
     const uses = ((mrec === null) ? new Map() : xaeModBodyUses(body, new Map()));
     return xaeModScopeBindsAll(tail(forms), modmap, (
@@ -628,7 +628,7 @@ function xaeModChkScopeBinds(forms, binds) {
     if ((hit === null)) {
       return true;
     } else {
-      return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with " + binds.get(head(hit))));
+      return xaeRaise(("Trait error: method " + head(hit) + " of trait " + tail(hit) + " collides with " + (binds.get(head(hit)) ?? null)));
     }
   }
 }
@@ -639,7 +639,7 @@ function xaeModChkScopeBinds(forms, binds) {
  */
 /** @param {string} low @param {XaeStrMap} privmap @returns {unknown} */
 function xaeModPrivHit(low, privmap) {
-  const pmod = privmap.get(low);
+  const pmod = (privmap.get(low) ?? null);
   if ((!(pmod === null))) {
     return cons(low, pmod);
   } else {
@@ -724,7 +724,7 @@ function xaeTraitChkUnqualNames(forms, unqual) {
         ? stringDowncase(al_str(head(head(tail(f)))))
         : null
     );
-    const hit = ((tn === null) ? null : unqual.get(tn));
+    const hit = ((tn === null) ? null : (unqual.get(tn) ?? null));
     if ((hit === null)) {
       return xaeTraitChkUnqualNames(tail(forms), unqual);
     } else {

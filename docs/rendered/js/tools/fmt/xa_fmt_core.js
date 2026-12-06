@@ -958,7 +958,7 @@ function xafHasKwArgP(items) {
 // local
 /** @param {string} name @param {ReadonlyMap<unknown, unknown>} bound @returns {boolean} */
 function xafHasMacP(name, bound) {
-  const ms = bound.get("__xaf_mac_set__");
+  const ms = (bound.get("__xaf_mac_set__") ?? null);
   return (al_bool((!(ms === null))) && al_bool(ms.has(name)));
 }
 
@@ -966,7 +966,7 @@ function xafHasMacP(name, bound) {
 // local
 /** @param {ReadonlyMap<unknown, unknown>} bmap @param {string} name @returns {ReadonlyMap<unknown, unknown>} */
 function xafPutMac(bmap, name) {
-  const ms = bmap.get("__xaf_mac_set__");
+  const ms = (bmap.get("__xaf_mac_set__") ?? null);
   return mapPut(bmap, "__xaf_mac_set__", mapPut(((ms === null) ? new Map() : ms), name, true));
 }
 
@@ -974,7 +974,7 @@ function xafPutMac(bmap, name) {
 // local
 /** @param {ReadonlyMap<unknown, unknown>} bmap @param {string} name @returns {ReadonlyMap<unknown, unknown>} */
 function xafPutLdef(bmap, name) {
-  const ls = bmap.get("__xaf_ldef_set__");
+  const ls = (bmap.get("__xaf_ldef_set__") ?? null);
   return mapPut(bmap, "__xaf_ldef_set__", mapPut(((ls === null) ? new Map() : ls), name, true));
 }
 
@@ -996,7 +996,7 @@ function xafIsUserMacP(hn, bound) {
               bound.has("__xaf_ext_imp__")
                 ? (
                   al_truthy((() => {
-                    const ls = bound.get("__xaf_ldef_set__");
+                    const ls = (bound.get("__xaf_ldef_set__") ?? null);
                     return (al_bool((ls === null)) || al_bool((!ls.has(hn))));
                   })())
                     ? (al_bool((!al_truthy(xafThreadBadHeadP(hn)))) && al_bool((!al_truthy(xafIsCoreFnP(hn)))))
@@ -1382,7 +1382,7 @@ function xafMergeMapKeys(ks, src, dst) {
     return dst;
   } else {
     const k = head(ks);
-    return xafMergeMapKeys(tail(ks), src, mapPut(dst, k, src.get(k)));
+    return xafMergeMapKeys(tail(ks), src, mapPut(dst, k, (src.get(k) ?? null)));
   }
 }
 
@@ -1395,7 +1395,7 @@ function xafBindImpTypesLoop(exps, mt, pfx, alias, onlymap, hasOnly, tmap) {
     if ((!mt.has(tn))) {
       return xafBindImpTypesLoop(tail(exps), mt, pfx, alias, onlymap, hasOnly, tmap);
     } else {
-      const ent = mt.get(tn);
+      const ent = (mt.get(tn) ?? null);
       const inOnly = (al_bool((!al_truthy(hasOnly))) || al_bool(onlymap.has(tn)));
       const t1 = (((alias === null) || al_truthy(inOnly)) ? mapPut(tmap, (pfx + "/" + tn), ent) : tmap);
       const t2 = (((alias === null) && al_truthy(inOnly)) ? mapPut(t1, tn, ent) : t1);
@@ -1424,7 +1424,7 @@ function xafApplyTypeImports(items, rawMtypes, mexports, tmap) {
           } else {
             const pfx = ((alias === null) ? modn : alias);
             const exps = al_map_get_or(mexports, modn, null);
-            const mt = rawMtypes.get(modn);
+            const mt = (rawMtypes.get(modn) ?? null);
             return xafApplyTypeImports(tail(items), rawMtypes, mexports, xafBindImpTypesLoop(exps, mt, pfx, alias, onlymap, hasOnly, tmap));
           }
         }
@@ -2036,30 +2036,33 @@ function xafIsBuiltinTypeNameP(s) {
                                                           (
                                                             al_equal(s, "map") ||
                                                             (
-                                                              al_equal(s, "pid") ||
+                                                              al_equal(s, "record") ||
                                                               (
-                                                                al_equal(s, "pair") ||
+                                                                al_equal(s, "pid") ||
                                                                 (
-                                                                  al_equal(s, "list") ||
+                                                                  al_equal(s, "pair") ||
                                                                   (
-                                                                    al_equal(s, "?") ||
+                                                                    al_equal(s, "list") ||
                                                                     (
-                                                                      al_equal(s, "or") ||
+                                                                      al_equal(s, "?") ||
                                                                       (
-                                                                        al_equal(s, "tuple") ||
+                                                                        al_equal(s, "or") ||
                                                                         (
-                                                                          al_equal(s, "future") ||
+                                                                          al_equal(s, "tuple") ||
                                                                           (
-                                                                            al_equal(s, "fn") ||
+                                                                            al_equal(s, "future") ||
                                                                             (
-                                                                              al_equal(s, "function") ||
+                                                                              al_equal(s, "fn") ||
                                                                               (
-                                                                                al_equal(s, "values") ||
+                                                                                al_equal(s, "function") ||
                                                                                 (
-                                                                                  al_equal(s, "struct") ||
+                                                                                  al_equal(s, "values") ||
                                                                                   (
-                                                                                    al_equal(s, "data") ||
-                                                                                    (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                    al_equal(s, "struct") ||
+                                                                                    (
+                                                                                      al_equal(s, "data") ||
+                                                                                      (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                                    )
                                                                                   )
                                                                                 )
                                                                               )
@@ -2221,26 +2224,32 @@ function xafIsTypeCtorHeadP(s) {
             (
               al_equal(s, "map") ||
               (
-                al_equal(s, "pair") ||
+                al_equal(s, "record") ||
                 (
-                  al_equal(s, "tuple") ||
+                  al_equal(s, "!record") ||
                   (
-                    al_equal(s, "future") ||
+                    al_equal(s, "pair") ||
                     (
-                      al_equal(s, "fn") ||
+                      al_equal(s, "tuple") ||
                       (
-                        al_equal(s, "function") ||
+                        al_equal(s, "future") ||
                         (
-                          al_equal(s, "values") ||
+                          al_equal(s, "fn") ||
                           (
-                            al_equal(s, "pid") ||
+                            al_equal(s, "function") ||
                             (
-                              al_equal(s, "chan") ||
+                              al_equal(s, "values") ||
                               (
-                                al_equal(s, "f64-vec") ||
+                                al_equal(s, "pid") ||
                                 (
-                                  al_equal(s, "i64-vec") ||
-                                  (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+                                  al_equal(s, "chan") ||
+                                  (
+                                    al_equal(s, "f64-vec") ||
+                                    (
+                                      al_equal(s, "i64-vec") ||
+                                      (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
+                                    )
+                                  )
                                 )
                               )
                             )
@@ -2291,7 +2300,7 @@ function xafIsRefinementBaseSymP(s, tmap) {
                       ? (
                         ((!(tmap === null)) && tmap.has(s))
                           ? (() => {
-                            const ent = tmap.get(s);
+                            const ent = (tmap.get(s) ?? null);
                             if (al_eq(ent, sym("nominal"))) {
                               return true;
                             } else if (al_eq(ent, sym("nominal-param"))) {
@@ -2430,7 +2439,7 @@ function xafTypeAliasArgTopP(ebody, etps, ntmap) {
         al_equal(hs, "or") ||
         (
           al_bool((!al_truthy(xafIsBuiltinTypeNameP(hs)))) &&
-          al_bool((!((!(ntmap === null)) && al_truthy(xafNominalEntryP(ntmap.get(hs))))))
+          al_bool((!((!(ntmap === null)) && al_truthy(xafNominalEntryP((ntmap.get(hs) ?? null))))))
         )
       );
     }
@@ -2474,7 +2483,7 @@ function xafNodeHasBangTypeLoop(stk, allTmaps, hasExtImp, evars, seen) {
       } else if (((!(tps === null)) && tps.has(s))) {
         return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen);
       } else if (((!(tmap === null)) && tmap.has(s))) {
-        const ent = tmap.get(s);
+        const ent = (tmap.get(s) ?? null);
         if ((al_truthy(xafNominalEntryP(ent)) || (al_len(al_at(ent, 0n)) > 0n))) {
           return xafNodeHasBangTypeLoop(rem, allTmaps, hasExtImp, evars, seen);
         } else {
@@ -2513,7 +2522,7 @@ function xafNodeHasBangTypeLoop(stk, allTmaps, hasExtImp, evars, seen) {
           } else if (al_truthy(xafIsRefinementTypeP(nd, tmap))) {
             return xafNodeHasBangTypeLoop(cons([hdNd, tmap, tps, topP], rem), allTmaps, hasExtImp, evars, seen);
           } else if (((!((!(tps === null)) && tps.has(hs))) && (!(tmap === null)) && tmap.has(hs))) {
-            const ent = tmap.get(hs);
+            const ent = (tmap.get(hs) ?? null);
             if (al_truthy(xafNominalEntryP(ent))) {
               return xafNodeHasBangTypeLoop(xafPushTypeItems(args, tmap, tps, null, rem), allTmaps, hasExtImp, evars, seen);
             } else {
@@ -2590,10 +2599,10 @@ function xafLhsIsUniqP(lhsNd, bmap) {
           ? (
             pairp(tail(al_at(lhsNd, 1n)))
               ? (() => {
-                const tmap = ((bmap === null) ? null : bmap.get("__xaf_types__"));
-                const allTmaps = ((bmap === null) ? null : bmap.get("__xaf_mtypes__"));
-                const fnTps = ((bmap === null) ? null : bmap.get("__xaf_fn_tparams__"));
-                const evars = ((bmap === null) ? null : bmap.get("__xaf_evars__"));
+                const tmap = ((bmap === null) ? null : (bmap.get("__xaf_types__") ?? null));
+                const allTmaps = ((bmap === null) ? null : (bmap.get("__xaf_mtypes__") ?? null));
+                const fnTps = ((bmap === null) ? null : (bmap.get("__xaf_fn_tparams__") ?? null));
+                const evars = ((bmap === null) ? null : (bmap.get("__xaf_evars__") ?? null));
                 const hasExt = (al_bool((!(bmap === null))) && al_bool(bmap.has("__xaf_ext_imp__")));
                 return xafNodeHasBangTypeLoop([[xafItemNode(head(tail(al_at(lhsNd, 1n)))), tmap, fnTps, true]], allTmaps, hasExt, evars, new Map());
               })()
@@ -2852,7 +2861,7 @@ function xafThreadSuffixLoop(rbitems, curVar, curStepItems, absorbed, allowUnwra
 function xafPeelLeafSafeSym(nd, bound) {
   if (al_truthy(xafIsSymNode(nd))) {
     const s = al_at(nd, 2n);
-    if (al_eq(bound.get(s), sym("uniq"))) {
+    if (al_eq((bound.get(s) ?? null), sym("uniq"))) {
       return null;
     } else {
       return s;
@@ -2920,7 +2929,7 @@ function xafMaybePeelInit(initIt, steps, bound, allowNested) {
         const okSym = (
           al_truthy(xafIsSymNode(lastNd))
             ? (
-              al_bool((!(al_eq(bound.get(al_at(lastNd, 2n)), sym("uniq"))))) &&
+              al_bool((!(al_eq((bound.get(al_at(lastNd, 2n)) ?? null), sym("uniq"))))) &&
               (
                 al_bool((!(al_truthy(xafItemsMentionSym(mid, al_at(lastNd, 2n)))))) &&
                 al_bool((!(al_truthy(xafItemsHaveUserMacCallP(mid, bound)))))
@@ -3006,7 +3015,7 @@ function xafTryThreadLetstar(hdIt, bndsIt, bodyIt, trail, bound) {
   } else {
     const bndsNd = xafItemNode(bndsIt);
     const bitems = al_at(bndsNd, 1n);
-    const allowUnwrap = al_bool((bound.get("__xaf_uq_file__") === null));
+    const allowUnwrap = al_bool(((bound.get("__xaf_uq_file__") ?? null) === null));
     if (((bitems === null) || (tail(bitems) === null))) {
       return [null, null];
     } else {

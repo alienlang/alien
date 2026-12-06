@@ -193,27 +193,37 @@ function xaCliMain() {
     return xaireUsageErr(tail(pres));
   } else {
     const cfg = tail(pres);
-    if (al_truthy(cfg.get("help"))) {
+    if (al_truthy((cfg.get("help") ?? null))) {
       return xairePrintHelp();
-    } else if (al_truthy(cfg.get("self-test"))) {
+    } else if (al_truthy((cfg.get("self-test") ?? null))) {
       return xaireReportSelfTests(xaireRunAllSelfTests(), 0n, 0n);
-    } else if (((cfg.get("file") === null) && (cfg.get("eval") === null))) {
+    } else if ((((cfg.get("file") ?? null) === null) && ((cfg.get("eval") ?? null) === null))) {
       return xaireUsageErr("must specify --self-test, --file <path>, or --eval '<air-module>'");
-    } else if (((!(cfg.get("file") === null)) && (!(cfg.get("eval") === null)))) {
+    } else if (((!((cfg.get("file") ?? null) === null)) && (!((cfg.get("eval") ?? null) === null)))) {
       return xaireUsageErr("cannot specify both --file and --eval");
     } else {
-      const srcRes = ((!(cfg.get("eval") === null)) ? xaireOk(cfg.get("eval")) : xaireReadCliFile(cfg.get("file")));
+      const srcRes = (
+        (!((cfg.get("eval") ?? null) === null))
+          ? xaireOk((cfg.get("eval") ?? null))
+          : xaireReadCliFile((cfg.get("file") ?? null))
+      );
       if (al_truthy(xaireErrP(srcRes))) {
         printErr(("alien-air-eval: error: " + tail(srcRes)));
         return 1n;
       } else {
-        const ar = xaireParseCliArgsStr(cfg.get("args"));
+        const ar = xaireParseCliArgsStr((cfg.get("args") ?? null));
         if (al_truthy(xaireErrP(ar))) {
           return xaireUsageErr(tail(ar));
         } else {
-          const res = xaireRunSrc(tail(srcRes), cfg.get("call"), tail(ar), cfg.get("fuel"), cfg.get("check-facts"));
+          const res = xaireRunSrc(
+            tail(srcRes),
+            (cfg.get("call") ?? null),
+            tail(ar),
+            (cfg.get("fuel") ?? null),
+            (cfg.get("check-facts") ?? null)
+          );
           const out = xaireResOkStr(res);
-          const expTrap = cfg.get("expect-trap");
+          const expTrap = (cfg.get("expect-trap") ?? null);
           print(out);
           if (al_eq(head(res), sym("done"))) {
             if ((expTrap === null)) {

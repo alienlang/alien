@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -531,11 +531,64 @@ def xa_tr_builtin_ty(hn, tys):
     else:
         return None
 
-# Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read
-# or a builtin. A plain generic's open return type (an ADT accessor's `a`) is instantiated from the argument
-# types at this call site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on
-# it. `args` carries the call's own arguments, the only place a literal slot index can be read from.
-def xa_tr_call_ty(hn0, tys, args, ctx):
+# Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
+def xa_tr_rec_ty(ty, tps, ctx):
+    if (ty is None):
+        return None
+    elif al_truthy(xa_rec_type_p(ty)):
+        return ty
+    elif (xa_avl_get(" ?ta", ctx) is None):
+        return None
+    else:
+        tvs = (None if (tps is None) else xa_avl_keys_stk([tps], None))
+        et = xa_tr_exp_ty(ty, tvs, ctx)
+        if al_truthy(xa_rec_type_p(et)):
+            return et
+        else:
+            return None
+
+# Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
+def xa_tr_rec_key(arg, kt):
+    if (pairp(arg) and
+        symbolp(head(arg)) and
+        al_equal(string_downcase(str(head(arg))), "quote") and
+        pairp(tail(arg))):
+        return xa_rec_kw_name(nth(1, arg))
+    elif (pairp(kt) and
+        symbolp(head(kt)) and
+        al_equal(string_downcase(str(head(kt))), "quote") and
+        pairp(tail(kt))):
+        return xa_rec_kw_name(nth(1, kt))
+    else:
+        return None
+
+# Field type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` / `(map-get-or r k d)`
+# (`is-or` t) when `r` has a record type (including record aliases) and `k` is a literal or singleton keyword.
+def xa_tr_rec_read_ty(is_or, tys, args, tps, ctx):
+    rty = (xa_tr_rec_ty(head(tys), tps, ctx) if pairp(tys) else None)
+    k = (None if (rty is None) else xa_tr_rec_key(xa_nth_safe(1, args), xa_nth_safe(1, tys)))
+    f = (None if (k is None) else xa_rec_field_of(xa_rec_p_fields(xa_rec_parse(rty)), k))
+    if (f is None):
+        return None
+    else:
+        ft = xa_trat_fix_ty(nth(2, f), tps, ctx)
+        req = nth(1, f)
+        opt = (
+            al_bool((req is None)) and
+            (al_bool((is_or is None)) or al_bool((xa_nth_safe(2, args) is None)))
+        )
+        if (al_truthy(opt) and
+            ((pairp(ft) and (symbolp(head(ft)) and al_equal(string_downcase(str(head(ft))), "?"))) is None)):
+            return [sym("?"), ft]
+        else:
+            return ft
+
+# Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read,
+# a structural record field read or a builtin. A plain generic's open return type (an ADT accessor's `a`) is
+# instantiated from the argument types at this call site, so reading a field of a `(Box i64)` yields `i64` and a
+# trait method can dispatch on it. `args` carries the call's own arguments, the only place a literal slot index
+# or record key can be read from.
+def xa_tr_call_ty(hn0, tys, args, tps, ctx):
     hn = xa_bi_name(hn0)
     fh = xa_avl_get(("f:" + hn0), ctx)
     mk = xa_avl_get(("mk:" + hn0), ctx)
@@ -559,6 +612,10 @@ def xa_tr_call_ty(hn0, tys, args, ctx):
         return xa_tr_cdr_ty(head(tys))
     elif (al_truthy(xa_tr_elem_read_head_p(hn)) and pairp(tys)):
         return xa_tr_elem_read_ty(head(tys), args)
+    elif (al_truthy(xa_str_in(hn, "get", "map-get")) and al_equal(xa_list_len(args), 2)):
+        return xa_tr_rec_read_ty(None, tys, args, tps, ctx)
+    elif (al_truthy(xa_str_in(hn, "get-or", "map-get-or")) and al_equal(xa_list_len(args), 3)):
+        return xa_tr_rec_read_ty(True, tys, args, tps, ctx)
     else:
         return xa_tr_builtin_ty(hn, tys)
 
@@ -582,10 +639,19 @@ def xa_tr_unify(pat, ty, tpset, tyenv):
             return xa_avl_put(s, ty, tyenv)
         else:
             return tyenv
+    elif (al_truthy(xa_rec_type_p(pat)) and al_truthy(xa_rec_type_p(ty))):
+        return xa_tr_unify_pairs(xa_trmp_rec_pairs(pat, ty, None), tpset, tyenv)
     elif (pairp(pat) and pairp(ty)):
         return xa_tr_unify_l(tail(pat), tail(ty), tpset, xa_tr_unify1(head(pat), head(ty), tpset, tyenv))
     else:
         return tyenv
+
+# Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
+def xa_tr_unify_pairs(prs, tpset, tyenv):
+    if (prs is None):
+        return tyenv
+    else:
+        return xa_tr_unify_pairs(tail(prs), tpset, xa_tr_unify1(head(head(prs)), tail(head(prs)), tpset, tyenv))
 
 # Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
 def xa_tr_unify1(pat, ty, tpset, tyenv):
@@ -779,7 +845,7 @@ def xa_tr_subst_params(ps, tyenv, acc):
         p = head(ps)
         return xa_tr_subst_params(tail(ps), tyenv, cons(
             (
-                cons(head(p), cons(xa_tr_subst_env(nth(1, p), tyenv), tail(tail(p))))
+                cons(head(p), cons(xa_trat_subst_sub(nth(1, p), tyenv), tail(tail(p))))
                 if (pairp(p) and pairp(tail(p)))
                 else p
             ),
@@ -842,11 +908,11 @@ def xa_tr_subst_binder(v, sub):
     if ((sub is None) or (pairp(v) is None)):
         return v
     elif pairp(tail(v)):
-        return cons(head(v), cons(xa_tr_subst_env(nth(1, v), sub), tail(tail(v))))
+        return cons(head(v), cons(xa_trat_subst_sub(nth(1, v), sub), tail(tail(v))))
     elif (tail(v) is None):
         return v
     else:
-        return cons(head(v), xa_tr_subst_env(tail(v), sub))
+        return cons(head(v), xa_trat_subst_sub(tail(v), sub))
 
 # Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution.
 def xa_tr_subst_plist(ps, sub):
@@ -860,7 +926,7 @@ def xa_tr_rw_args(xs, env, tps, ctx, st, acc, tacc):
     if (pairp(xs) is None):
         return [reverse(acc), reverse(tacc), st]
     else:
-        r = xa_tr_rw_expr(head(xs), env, tps, ctx, st)
+        r = xa_tr_rw_expr(head(xs), env, xa_trmp_want_clear(tps), ctx, st)
         return xa_tr_rw_args(tail(xs), env, tps, ctx, nth(2, r), cons(nth(0, r), acc), cons(nth(1, r), tacc))
 
 # Rewrites a body form list, returning `(forms type-of-last state)`.
@@ -868,7 +934,7 @@ def xa_tr_rw_body(xs, env, tps, ctx, st, acc):
     if (pairp(xs) is None):
         return [reverse(acc), None, st]
     else:
-        r = xa_tr_rw_expr(head(xs), env, tps, ctx, st)
+        r = xa_tr_rw_expr(head(xs), env, (xa_trmp_want_clear(tps) if pairp(tail(xs)) else tps), ctx, st)
         if pairp(tail(xs)):
             return xa_tr_rw_body(tail(xs), env, tps, ctx, nth(2, r), cons(nth(0, r), acc))
         else:
@@ -885,7 +951,7 @@ def xa_tr_rw_bnds(bnds, ienv, benv, seq, tps, ctx, st, acc):
         init = (nth(1, b) if (pairp(b) and pairp(tail(b))) else None)
         nm = (xa_tr_chk_local(string_downcase(str(v))) if symbolp(v) else (xa_tr_chk_local(string_downcase(str(head(v)))) if (pairp(v) and symbolp(head(v))) else None))
         dty = (None if (pairp(v) is None) else (nth(1, v) if pairp(tail(v)) else (None if (tail(v) is None) else tail(v))))
-        r = xa_tr_rw_expr(init, ienv, tps, ctx, st)
+        r = xa_tr_rw_expr(init, ienv, xa_trmp_want_put(tps, dty), ctx, st)
         ity = (xa_tr_adt_field_ty(init, ienv, ctx) if (nth(1, r) is None) else nth(1, r))
         ty = (ity if (dty is None) else dty)
         benv2 = (benv if (nm is None) else xa_avl_put(nm, ty, benv))
@@ -1018,6 +1084,13 @@ def xa_tr_impl_hit(tlow, dty, hn, ctx):
 # among that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`). A structured
 # receiver with no impl of its own shape goes to the parameterized impl of its constructor.
 def xa_tr_rw_method(hn, args, tys, tps, ctx, st):
+    if al_truthy(xa_trmp_mp_trec_p(xa_trmp_trec(tail(xa_avl_get(("m:" + hn), ctx)), ctx))):
+        return xa_trmp_rw_method(hn, args, tys, tps, ctx, st)
+    else:
+        return xa_tr_rw_method_1(hn, args, tys, tps, ctx, st)
+
+# The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
+def xa_tr_rw_method_1(hn, args, tys, tps, ctx, st):
     tlow = tail(xa_avl_get(("m:" + hn), ctx))
     trec = tail(xa_avl_get(("t:" + tlow), ctx))
     tdisp = nth(0, trec)
@@ -1154,27 +1227,7 @@ def xa_tr_chk_entail(cps, tys, tps, ctx, fname):
 # template's abstract check copy the call goes to the callee's own check copy instead, once the bounds of the
 # template's type variables are shown to cover the callee's constraints; no instance is queued from there.
 def xa_tr_rw_generic(hn, args, tys, tps, ctx, st):
-    g = tail(xa_avl_get(("g:" + hn), ctx))
-    ps = nth(2, g)
-    cps = nth(8, g)
-    tpset = nth(9, g)
-    _ar = (
-        True
-        if al_equal(xa_list_len(args), xa_list_len(ps))
-        else raise_err(("Type error: constrained generic " + (hn + (" expects " + (str(xa_list_len(ps)) + " arguments")))))
-    )
-    tyenv = xa_tr_unify_params(ps, tys, tpset, None)
-    tyargs = xa_tr_cp_types(cps, tyenv, hn, None)
-    rty = (xa_tr_inst_ty(nth(4, g), tyenv, tpset) if al_truthy(nth(3, g)) else None)
-    if al_truthy(xa_tr_abs_p(tps)):
-        _en = xa_tr_chk_entail(cps, tyargs, tps, ctx, hn)
-        return [cons(string_to_symbol(xa_tr_chk_name(hn)), args), rty, st]
-    else:
-        idents = xa_tr_cp_idents(tyargs, cps, hn, None)
-        _im = xa_tr_chk_impls(cps, tyargs, ctx)
-        spec = xa_tr_spec_name(hn, xa_tr_cp_comps(tyargs, cps, hn, None))
-        st1 = xa_tr_enqueue(hn, spec, idents, tyargs, None, None, st)
-        return [cons(string_to_symbol(spec), args), rty, st1]
+    return xa_trmp_rw_generic(hn, args, tys, tps, ctx, st)
 
 # Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
 def xa_tr_ty_open_p(ty, tpset):
@@ -1201,11 +1254,11 @@ def xa_tr_ty_open_loop(stk, tpset):
 
 # Rewrites one call form, resolving trait methods and constrained generics by their argument types.
 def xa_tr_rw_call(hn, e, env, tps, ctx, st):
-    r = xa_tr_rw_args(tail(e), env, tps, ctx, st, None, None)
+    r = xa_trmp_rw_call_args(hn, tail(e), env, tps, ctx, st)
     if al_truthy(xa_tr_env_has_p(hn, env)):
         return [cons(head(e), nth(0, r)), None, nth(2, r)]
     elif al_truthy(xa_sb_has_p(("f:" + hn), ctx)):
-        return [cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), ctx), nth(2, r)]
+        return [cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)]
     elif al_truthy(xa_sb_has_p(("m:" + hn), ctx)):
         return xa_tr_rw_method(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
     elif al_truthy(xa_sb_has_p(("g:" + hn), ctx)):
@@ -1213,7 +1266,7 @@ def xa_tr_rw_call(hn, e, env, tps, ctx, st):
     elif (string_find(hn, "__xat__chk", 0) >= 0):
         raise RuntimeError(("Trait error: forbidden internal compiler name " + (hn + ": a template check copy is never callable")))
     else:
-        return [cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), ctx), nth(2, r)]
+        return [cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)]
 
 # Rewrites a `lambda`, binding its parameters before walking the body. Inside a specialization the parameter and
 # return annotations are instantiated at the concrete types.
@@ -1221,9 +1274,9 @@ def xa_tr_rw_lambda(hd, args, env, tps, ctx, st):
     lh = xa_parse_lambda_hdr(args)
     sub = xa_tr_sub_of(tps)
     lps = xa_tr_subst_plist(nth(0, lh), sub)
-    lret = (nth(3, lh) if (sub is None) else xa_tr_subst_env(nth(3, lh), sub))
+    lret = (nth(3, lh) if (sub is None) else xa_trat_subst_sub(nth(3, lh), sub))
     benv = xa_tr_params_env(lps, env)
-    r = xa_tr_rw_body(nth(4, lh), benv, tps, ctx, st, None)
+    r = xa_tr_rw_body(nth(4, lh), benv, xa_trmp_want_put(tps, (lret if al_truthy(nth(2, lh)) else None)), ctx, st, None)
     pfx = ([hd, lps, sym("->"), lret] if al_truthy(nth(2, lh)) else [hd, lps])
     return [xa_append_fast(pfx, nth(0, r)), None, nth(2, r)]
 
@@ -1234,7 +1287,7 @@ def xa_tr_rw_bind(hd, args, e, env, tps, ctx, st):
         return [e, None, st]
     else:
         bnds = xa_tr_subst_plist(head(args), xa_tr_sub_of(tps))
-        rp = xa_tr_rw_expr(nth(1, args), env, tps, ctx, st)
+        rp = xa_tr_rw_expr(nth(1, args), env, xa_trmp_want_put(tps, xa_trmp_values_want(bnds)), ctx, st)
         benv = (
             xa_tr_params_env(bnds, env)
             if al_truthy(xa_proper_list_p(bnds))
@@ -1243,19 +1296,38 @@ def xa_tr_rw_bind(hd, args, e, env, tps, ctx, st):
         r = xa_tr_rw_body(tail(tail(args)), benv, tps, ctx, nth(2, rp), None)
         return [cons(hd, cons(bnds, cons(nth(0, rp), nth(0, r)))), nth(1, r), nth(2, r)]
 
-# Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization.
+# Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
+# associated-type projection it carries, and failing closed if an unresolved projection remains.
 def xa_tr_rw_uniq(hd, args, env, tps, ctx, st):
-    r = xa_tr_rw_args(args, env, tps, ctx, st, None, None)
     q0 = xa_nth_safe(2, args)
     qq = (pairp(q0) and (symbolp(head(q0)) and (al_equal(str(head(q0)), "quote") and pairp(tail(q0)))))
     sub = xa_tr_sub_of(tps)
-    q = ([sym("quote"), xa_tr_subst_env(nth(1, q0), sub)] if (al_truthy(qq) and al_truthy(sub)) else q0)
-    ra = nth(0, r)
-    na = (
-        cons(head(ra), cons(nth(1, ra), cons(q, tail(tail(tail(ra))))))
-        if (al_truthy(qq) and al_truthy(sub))
-        else ra
+    qt = (
+        (xa_trat_subst_sub(nth(1, q0), sub) if al_truthy(sub) else xa_trat_fix_ty(nth(1, q0), tps, ctx))
+        if al_truthy(qq)
+        else None
     )
+    _up = (
+        raise_err(("Type error: cannot resolve associated type projection " + format_sexp(qt)))
+        if (al_truthy(qq) and al_truthy(xa_trat_has_proj_p(qt, ctx)))
+        else True
+    )
+    r = xa_trmp_rw_args_w(
+        args,
+        [None, (xa_trat_fix_ty(qt, tps, ctx) if al_truthy(qq) else None)],
+        None,
+        None,
+        env,
+        xa_trmp_want_clear(tps),
+        ctx,
+        st,
+        None,
+        None
+    )
+    chg = ((sub if al_truthy(sub) else xa_trat_has_proj_p(nth(1, q0), ctx)) if al_truthy(qq) else None)
+    q = ([sym("quote"), qt] if al_truthy(chg) else q0)
+    ra = nth(0, r)
+    na = (cons(head(ra), cons(nth(1, ra), cons(q, tail(tail(tail(ra)))))) if al_truthy(chg) else ra)
     return [cons(hd, na), (nth(1, q) if al_truthy(qq) else xa_nth_safe(1, nth(1, r))), nth(2, r)]
 
 # Rewrites one compound form, dispatching the binding forms before ordinary calls.
@@ -1264,7 +1336,7 @@ def xa_tr_rw_form(hd, hn, args, e, env, tps, ctx, st):
         return [e, (xa_tr_quote_ty(args) if al_equal(hn, "quote") else sym("vec")), st]
     elif al_truthy(xa_str_in(hn, "let", "let*", "par-let")):
         seq = al_equal(hn, "let*")
-        rb = xa_tr_rw_bnds(head(args), env, env, seq, tps, ctx, st, None)
+        rb = xa_tr_rw_bnds(head(args), env, env, seq, xa_trmp_want_clear(tps), ctx, st, None)
         r = xa_tr_rw_body(tail(args), nth(1, rb), tps, ctx, nth(2, rb), None)
         return [cons(hd, cons(nth(0, rb), nth(0, r))), nth(1, r), nth(2, r)]
     elif al_equal(hn, "lambda"):
@@ -1272,7 +1344,7 @@ def xa_tr_rw_form(hd, hn, args, e, env, tps, ctx, st):
     elif al_truthy(xa_str_in(hn, "mv-let", "bind")):
         return xa_tr_rw_bind(hd, args, e, env, tps, ctx, st)
     elif al_equal(hn, "if"):
-        r = xa_tr_rw_args(args, env, tps, ctx, st, None, None)
+        r = xa_trmp_rw_if_args(args, env, tps, ctx, st)
         return [
             cons(hd, nth(0, r)),
             (
@@ -1286,11 +1358,11 @@ def xa_tr_rw_form(hd, hn, args, e, env, tps, ctx, st):
         r = xa_tr_rw_cls(args, env, tps, ctx, st, None, None, True)
         return [cons(hd, nth(0, r)), nth(1, r), nth(2, r)]
     elif al_equal(hn, "case"):
-        rk = xa_tr_rw_expr(head(args), env, tps, ctx, st)
+        rk = xa_tr_rw_expr(head(args), env, xa_trmp_want_clear(tps), ctx, st)
         r = xa_tr_rw_case_cls(tail(args), xa_tr_case_tag_var(head(args)), env, tps, ctx, nth(2, rk), None)
         return [cons(hd, cons(nth(0, rk), nth(0, r))), None, nth(1, r)]
     elif al_equal(hn, "match"):
-        rk = xa_tr_rw_expr(head(args), env, tps, ctx, st)
+        rk = xa_tr_rw_expr(head(args), env, xa_trmp_want_clear(tps), ctx, st)
         r = xa_tr_rw_match_cls(tail(args), env, tps, ctx, nth(2, rk), None)
         return [cons(hd, cons(nth(0, rk), nth(0, r))), None, nth(1, r)]
     elif al_equal(hn, "recv-match"):
@@ -1352,7 +1424,7 @@ def xa_tr_cnames(xs, fname, nm, acc):
 
 # Collects the trait-constrained type parameters of one `def` header in declaration order.
 def xa_tr_hdr_cparams(ps, fname, acc):
-    if (pairp(ps) is None):
+    if ((pairp(ps) is None) or al_truthy(xa_trmp_kw_p(head(ps)))):
         return reverse(acc)
     elif pairp(head(ps)):
         return xa_tr_hdr_cparams(tail(ps), fname, cons(
@@ -1428,14 +1500,20 @@ def xa_tr_add_sig(f, ctx):
     cps0 = (xa_tr_hdr_cparams(tail(hdr), fname, None) if pairp(hdr) else None)
     sig = xa_split_defun_sig(tail(tail(tail(f))))
     ret = (nth(1, sig) if al_truthy(nth(0, sig)) else None)
-    if ((cps0 is None) and (xa_tr_bimpl_name_p(fname) is None)):
+    _c = xa_tr_chk_cparams(cps0, fname, ctx)
+    gc = (
+        [cps0, None, None]
+        if al_truthy(xa_tr_bimpl_name_p(fname))
+        else xa_trmp_generic_cons(hdr, fname, alltp, cps0, nth(2, f), ret, ctx)
+    )
+    cps1 = head(gc)
+    if ((cps1 is None) and (xa_tr_bimpl_name_p(fname) is None)):
         return xa_avl_put(
             ("f:" + fname),
             [nth(2, f), (None if al_truthy(xa_tr_ty_open_p(ret, tpset)) else ret), tpset, ret],
             ctx
         )
     else:
-        _c = xa_tr_chk_cparams(cps0, fname, ctx)
         return xa_avl_put(
             ("g:" + fname),
             [
@@ -1447,10 +1525,12 @@ def xa_tr_add_sig(f, ctx):
                 nth(2, sig),
                 nth(3, sig),
                 nth(4, sig),
-                xa_tr_cps_with_supers(cps0, ctx, None),
+                xa_tr_cps_with_supers(cps1, ctx, None),
                 tpset,
                 alltp,
-                eps
+                eps,
+                nth(1, gc),
+                nth(2, gc)
             ],
             ctx
         )
@@ -1506,7 +1586,9 @@ def xa_tr_macro_hit(forms, mset):
     elif (pairp(head(forms)) and symbolp(head(head(forms))) and pairp(tail(head(forms)))):
         f = head(forms)
         hn = string_downcase(str(head(f)))
-        hit = (xa_tr_macro_hit_ms(tail(tail(f)), string_downcase(str(head(nth(1, f)))), mset, None) if (al_equal(hn, "trait") and pairp(nth(1, f)) and symbolp(head(nth(1, f)))) else (xa_tr_macro_hit_ms(nth(4, f), nth(1, f), mset, True) if (al_equal(hn, "__xa_trait_meta") and pairp(tail(tail(tail(tail(f))))) and stringp(nth(1, f))) else None))
+        hit = (xa_tr_macro_hit_ms(tail(tail(f)), string_downcase(str(head(nth(1, f)))), mset, None) if (al_equal(hn, "trait") and pairp(nth(1, f)) and symbolp(head(nth(1, f)))) else (xa_tr_macro_hit_ms(xa_append_fast(nth(4, f), xa_nth_safe(6, f)), nth(1, f), mset, True) if (al_truthy(xa_str_in(hn, "__xa_trait_meta", "__xa_trait_meta2")) and
+            pairp(tail(tail(tail(tail(f))))) and
+            stringp(nth(1, f))) else None))
         if (hit is None):
             return xa_tr_macro_hit(tail(forms), mset)
         else:
@@ -1520,7 +1602,10 @@ def xa_tr_macro_hit_ms(ms, tlow, mset, meta):
         return None
     else:
         m = head(ms)
-        nm = (string_downcase(head(m)) if (al_truthy(meta) and pairp(m) and stringp(head(m))) else (string_downcase(str(head(m))) if ((meta is None) and pairp(m) and symbolp(head(m)) and (not (head(m) is None))) else None))
+        nm = (string_downcase(head(m)) if (al_truthy(meta) and pairp(m) and stringp(head(m))) else (string_downcase(str(nth(1, m))) if ((meta is None) and
+            al_truthy(xa_trmp_assoc_entry_p(m)) and
+            pairp(tail(m)) and
+            symbolp(nth(1, m))) else (string_downcase(str(head(m))) if ((meta is None) and pairp(m) and symbolp(head(m)) and (not (head(m) is None))) else None)))
         if (al_truthy(nm) and al_truthy(xa_sb_has_p(nm, mset))):
             return cons(nm, tlow)
         else:
@@ -1637,7 +1722,7 @@ def xa_tr_rw_sig_body(ps, body, env, rty, rpred, tps, ctx, st):
         else xa_tr_rw_expr(rpred, renv, tps, ctx, nth(1, pr))
     )
     cr = xa_tr_rw_ctrs(body, env, renv, tps, ctx, nth(2, rr), None)
-    br = xa_tr_rw_body(nth(1, cr), env, tps, ctx, nth(2, cr), None)
+    br = xa_tr_rw_body(nth(1, cr), env, xa_trmp_want_put(tps, xa_trat_fix_ty(rty, tps, ctx)), ctx, nth(2, cr), None)
     return [nth(0, pr), nth(0, rr), xa_append_fast(nth(0, cr), nth(0, br)), nth(2, br)]
 
 # Rewrites one ordinary definition under its parameter environment: inline refinements, contracts and body.
@@ -1645,7 +1730,7 @@ def xa_tr_rw_def(f, hi, ctx, st):
     ps = nth(2, f)
     sig = xa_split_defun_sig(tail(tail(tail(f))))
     spl = (xa_tr_split_ret(nth(1, sig)) if al_truthy(nth(0, sig)) else cons(None, None))
-    r = xa_tr_rw_sig_body(ps, nth(4, sig), xa_tr_params_env(ps, None), head(spl), tail(spl), xa_str_list_to_avl(nth(2, hi), None), ctx, st)
+    r = xa_tr_rw_sig_body(ps, nth(4, sig), xa_tr_params_env(ps, None), head(spl), tail(spl), xa_trmp_def_tps(nth(0, hi), xa_str_list_to_avl(nth(2, hi), None), ctx), ctx, st)
     ret = (nth(1, sig) if (tail(spl) is None) else [head(spl), nth(1, r)])
     tail_2 = (cons(nth(3, sig), nth(2, r)) if al_truthy(nth(2, sig)) else nth(2, r))
     full = (cons(sym("->"), cons(ret, tail_2)) if al_truthy(nth(0, sig)) else tail_2)
@@ -1663,14 +1748,14 @@ def xa_tr_make_spec(it, ctx, st):
     g = tail(xa_avl_get(("g:" + fnlow), ctx))
     cps = nth(8, g)
     benv = xa_nth_safe(4, it)
-    tyenv = (xa_tr_bind_cps(cps, nth(2, it), None) if (benv is None) else benv)
+    tyenv = xa_trmp_spec_env((xa_tr_bind_cps(cps, nth(2, it), None) if (benv is None) else benv), ctx)
     rest = (xa_tr_free_tps(nth(10, g), cps, None) if (benv is None) else None)
     hps = xa_append_fast(xa_tr_syms(rest, None), xa_tr_eff_syms(nth(11, g), None))
     nps = xa_tr_subst_params(nth(2, g), tyenv, None)
     nhdr = (string_to_symbol(nth(1, it)) if (hps is None) else cons(string_to_symbol(nth(1, it)), hps))
     spl = (xa_tr_split_ret(nth(4, g)) if al_truthy(nth(3, g)) else cons(None, None))
-    rty = xa_tr_subst_env(head(spl), tyenv)
-    r = xa_tr_rw_sig_body(nps, nth(7, g), xa_tr_params_env(nps, None), rty, tail(spl), xa_avl_put(" ?sub", tyenv, xa_str_list_to_avl(rest, None)), ctx, [nth(0, st), nth(1, st), nth(3, it)])
+    rty = xa_trat_subst_sub(head(spl), tyenv)
+    r = xa_tr_rw_sig_body(nps, nth(7, g), xa_tr_params_env(nps, None), rty, tail(spl), xa_trmp_spec_tps(fnlow, g, tyenv, xa_str_list_to_avl(rest, None), ctx), ctx, [nth(0, st), nth(1, st), nth(3, it)])
     ret = (rty if (tail(spl) is None) else [rty, nth(1, r)])
     tail_2 = (cons(nth(6, g), nth(2, r)) if al_truthy(nth(5, g)) else nth(2, r))
     full = (cons(sym("->"), cons(ret, tail_2)) if al_truthy(nth(3, g)) else tail_2)
@@ -1709,12 +1794,15 @@ def xa_tr_abs_tps(alltp, cps, acc):
 def xa_tr_make_chk(fnlow, ctx, st):
     g = tail(xa_avl_get(("g:" + fnlow), ctx))
     alltp = nth(10, g)
-    tps = xa_avl_put(" ?abs", True, xa_tr_abs_tps(alltp, nth(8, g), None))
-    hps = xa_append_fast(xa_tr_syms(alltp, None), xa_tr_eff_syms(nth(11, g), None))
+    ab = xa_trmp_chk_tps(fnlow, g, xa_avl_put(" ?abs", True, xa_tr_abs_tps(alltp, nth(8, g), None)), ctx)
+    tps = head(ab)
+    hps = xa_append_fast(xa_tr_syms(alltp, None), xa_append_fast(tail(ab), xa_tr_eff_syms(nth(11, g), None)))
     nhdr = cons(string_to_symbol(xa_tr_chk_name(fnlow)), hps)
-    spl = (xa_tr_split_ret(nth(4, g)) if al_truthy(nth(3, g)) else cons(None, None))
-    r = xa_tr_rw_sig_body(nth(2, g), nth(7, g), xa_tr_params_env(nth(2, g), None), head(spl), tail(spl), tps, ctx, st)
-    ret = (nth(4, g) if (tail(spl) is None) else [head(spl), nth(1, r)])
+    ps = xa_trmp_fix_params(nth(2, g), tps, ctx, None)
+    ret0 = xa_trat_fix_ty(nth(4, g), tps, ctx)
+    spl = (xa_tr_split_ret(ret0) if al_truthy(nth(3, g)) else cons(None, None))
+    r = xa_tr_rw_sig_body(ps, nth(7, g), xa_tr_params_env(ps, None), head(spl), tail(spl), tps, ctx, st)
+    ret = (ret0 if (tail(spl) is None) else [head(spl), nth(1, r)])
     tail_2 = (cons(nth(6, g), nth(2, r)) if al_truthy(nth(5, g)) else nth(2, r))
     full = (cons(sym("->"), cons(ret, tail_2)) if al_truthy(nth(3, g)) else tail_2)
     return [cons(sym("defun-local"), cons(nhdr, cons(nth(0, r), full))), nth(3, r)]
@@ -1909,6 +1997,7 @@ def xa_tr_pass_b(forms, ctx0):
 def xa_tr_pass_b_x(forms, extra, ctx0):
     ctx = xa_tr_collect_sigs((forms if (extra is None) else xa_append_fast(forms, extra)), xa_tr_collect_dmetas(forms, ctx0))
     _col = xa_tr_chk_collisions(xa_avl_keys_stk([ctx], None), ctx)
+    _atc = xa_trat_chk_def_collisions(xa_avl_keys_stk([ctx], None), ctx)
     r = xa_tr_rw_top(forms, ctx, [None, None, 0], None)
     d = xa_tr_drain(nth(1, r), ctx, None)
     seen = nth(0, tail(d))
@@ -2088,12 +2177,16 @@ def xa_expand_seeded_pre_b(forms0, ifm, force_2):
         if al_truthy(force_2)
         else al_or(xa_tr_needs_p(forms0), lambda: xa_tr_ifm_needs_p(ifm))
     )
-    pa = (xa_tr_pass_a(forms0, xa_tr_seed_ctx(ifm, None)) if al_truthy(need) else None)
+    pa = (
+        xa_tr_pass_a(forms0, xa_trat_refined_seed_into(forms0, xa_tr_seed_ctx(ifm, None)))
+        if al_truthy(need)
+        else None
+    )
     forms = xa_expand_type_aliases_if((head(pa) if al_truthy(need) else forms0), ifm)
     seed = xa_mac_seed_metas(ifm, None, None)
     alltp = (lambda h: (None if (h is None) else tail(h)))(xa_avl_get("__all_tparams", seed))
     st1 = xa_mac_collect_hdrs(forms, seed, alltp)
-    stbl = xa_mac_collect_bodies(forms, st1)
+    stbl = xa_trat_mac_assoc_map(pa, xa_mac_collect_bodies(forms, st1))
     return cons(xa_mac_expand_top_loop(forms, stbl, cons(1, xa_mac_used_names(forms, None)), None), pa)
 
 # Reserved stdlib names: a program may define xa-std-* only when it carries the

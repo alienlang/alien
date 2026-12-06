@@ -433,7 +433,7 @@ function xafDiscAlphaNode(nd, rmap, usedOrig, gcnt) {
   const k = al_at(nd, 0n);
   if (al_eq(k, sym("atom"))) {
     if ((al_truthy(xafIsSymNode(nd)) && rmap.has(al_at(nd, 2n)))) {
-      const gs = rmap.get(al_at(nd, 2n));
+      const gs = (rmap.get(al_at(nd, 2n)) ?? null);
       return [[sym("atom"), gs, gs, -1n, -1n, -1n, true], usedOrig, gcnt];
     } else {
       return [[sym("atom"), al_at(nd, 1n), al_at(nd, 2n), -1n, -1n, -1n, al_at(nd, 6n)], usedOrig, gcnt];
@@ -721,7 +721,7 @@ function xafDiscSkipFormP(hn, bound) {
                                                                                                 al_equal(hn, "defun-local")
                                                                                                   ? true
                                                                                                   : al_or(
-                                                                                                    (al_truthy(xafTraitImplHeadP(hn)) ? al_bool((bound.get(hn) === null)) : null),
+                                                                                                    (al_truthy(xafTraitImplHeadP(hn)) ? al_bool(((bound.get(hn) ?? null) === null)) : null),
                                                                                                     () => al_or(xafIsUserMacP(hn, bound), () => xafIsT1ActiveHeadP(hn, bound))
                                                                                                   )
                                                                                               )
@@ -831,7 +831,7 @@ function xafDiscFinalizeSites(rawSites, outMap, acc) {
   } else {
     const s = head(rawSites);
     const inId = al_at(s, 1n);
-    const outId = outMap.get(inId);
+    const outId = (outMap.get(inId) ?? null);
     return xafDiscFinalizeSites(tail(rawSites), outMap, cons(
       [
         al_at(s, 0n),
@@ -1192,7 +1192,7 @@ function xafDiscAddBucket(bmap, bkeys, key, inst) {
   if ((key === null)) {
     return [bmap, bkeys];
   } else if (bmap.has(key)) {
-    return [mapPut(bmap, key, cons(inst, bmap.get(key))), bkeys];
+    return [mapPut(bmap, key, cons(inst, (bmap.get(key) ?? null))), bkeys];
   } else {
     return [mapPut(bmap, key, [inst]), cons(key, bkeys)];
   }
@@ -1211,7 +1211,7 @@ function xafDiscFinalizeSiteIdx(ks, siteIdx) {
     return siteIdx;
   } else {
     const k = head(ks);
-    const rs = siteIdx.get(k);
+    const rs = (siteIdx.get(k) ?? null);
     const fs = reverse(rs);
     return xafDiscFinalizeSiteIdx(tail(ks), mapPut(siteIdx, k, cons(xafListLen(fs), fs)));
   }
@@ -1863,7 +1863,7 @@ function xafDiscExtractMatchCls(tcls, ncls, gsMap, curB, hmap) {
 function xafDiscExtractHoles(tnd, nd, gsMap, curB, hmap) {
   if (al_truthy(xafDiscIsHoleP(tnd))) {
     const next = mapPut(hmap, al_at(tnd, 1n), cons(nd, curB));
-    const captures = hmap.get(sym("captures"));
+    const captures = (hmap.get(sym("captures")) ?? null);
     return [true, (
       al_truthy(xafMentionsAny(nd, gsMap))
         ? mapPut(next, sym("captures"), xafDiscNoteCaptures(mapKeys(gsMap), nd, captures))
@@ -1935,8 +1935,8 @@ function xafDiscUpdatePurity(i, hcnt, hmap, fctx, pmap) {
   if ((i >= hcnt)) {
     return pmap;
   } else {
-    const prev = pmap.get(i);
-    const ent = hmap.get(i);
+    const prev = (pmap.get(i) ?? null);
+    const ent = (hmap.get(i) ?? null);
     const keep = (al_truthy(prev) ? xafExprPureP(head(ent), tail(ent), fctx) : null);
     return xafDiscUpdatePurity(al_wrap((i + 1n)), hcnt, hmap, fctx, mapPut(pmap, i, keep));
   }
@@ -1958,8 +1958,12 @@ function xafDiscInitPairsInner(i, j, hcnt, hmap, pmap, acc) {
     return acc;
   } else {
     const ok = (
-      al_truthy(pmap.get(i))
-        ? (al_truthy(pmap.get(j)) ? xafDiscExactEq(head(hmap.get(i)), head(hmap.get(j))) : null)
+      al_truthy((pmap.get(i) ?? null))
+        ? (
+          al_truthy((pmap.get(j) ?? null))
+            ? xafDiscExactEq(head((hmap.get(i) ?? null)), head((hmap.get(j) ?? null)))
+            : null
+        )
         : null
     );
     return xafDiscInitPairsInner(i, al_wrap((j + 1n)), hcnt, hmap, pmap, (al_truthy(ok) ? cons(cons(i, j), acc) : acc));
@@ -1984,8 +1988,12 @@ function xafDiscFilterPairs(pairs, hmap, pmap, acc) {
     const h1 = head(pr);
     const h2 = tail(pr);
     const keep = (
-      al_truthy(pmap.get(h1))
-        ? (al_truthy(pmap.get(h2)) ? xafDiscExactEq(head(hmap.get(h1)), head(hmap.get(h2))) : null)
+      al_truthy((pmap.get(h1) ?? null))
+        ? (
+          al_truthy((pmap.get(h2) ?? null))
+            ? xafDiscExactEq(head((hmap.get(h1) ?? null)), head((hmap.get(h2) ?? null)))
+            : null
+        )
         : null
     );
     return xafDiscFilterPairs(tail(pairs), hmap, pmap, (al_truthy(keep) ? cons(pr, acc) : acc));
@@ -2002,7 +2010,8 @@ function xafDiscCheckBucketLoop(tnd, insts, hcnt, firstP, pmap, pairs, captures,
     const bound = al_at(inst, 1n);
     const fctx = al_at(inst, 2n);
     const [ok, hmap] = xafDiscExtractHoles(tnd, nd, new Map(), bound, mapPut(new Map(), sym("captures"), captures));
-    if (((ok === null) || ((!al_truthy(scopedP)) && (!(mapKeys(hmap.get(sym("captures"))) === null))))) {
+    if (((ok === null) ||
+      ((!al_truthy(scopedP)) && (!(mapKeys((hmap.get(sym("captures")) ?? null)) === null))))) {
       return [null, null, null];
     } else {
       const pmap2 = xafDiscUpdatePurity(0n, hcnt, hmap, fctx, pmap);
@@ -2011,7 +2020,7 @@ function xafDiscCheckBucketLoop(tnd, insts, hcnt, firstP, pmap, pairs, captures,
           ? xafDiscInitPairsOuter(0n, hcnt, hmap, pmap2, null)
           : xafDiscFilterPairs(pairs, hmap, pmap2, null)
       );
-      return xafDiscCheckBucketLoop(tnd, tail(insts), hcnt, null, pmap2, pairs2, hmap.get(sym("captures")), scopedP);
+      return xafDiscCheckBucketLoop(tnd, tail(insts), hcnt, null, pmap2, pairs2, (hmap.get(sym("captures")) ?? null), scopedP);
     }
   }
 }
@@ -2038,7 +2047,7 @@ function xafDiscAssignParamsLoop(h, hcnt, pairs, hToP, pcnt, paramsRev) {
   } else {
     const par = xafDiscFindMergeParent(h, pairs);
     if ((par >= 0n)) {
-      return xafDiscAssignParamsLoop(al_wrap((h + 1n)), hcnt, pairs, mapPut(hToP, h, hToP.get(par)), pcnt, paramsRev);
+      return xafDiscAssignParamsLoop(al_wrap((h + 1n)), hcnt, pairs, mapPut(hToP, h, (hToP.get(par) ?? null)), pcnt, paramsRev);
     } else if ((pcnt >= 6n)) {
       return [null, null, null];
     } else {
@@ -2079,9 +2088,9 @@ function xafDiscFillHolesItems(items, hToP, lifted, acc) {
 /** Substitute LGG holes and captured scoped binders with `,pN` / `,bN` unquotes to form a macro template. */
 function xafDiscFillHoles(nd, hToP, lifted) {
   if (al_truthy(xafDiscIsHoleP(nd))) {
-    return xafDiscUnquoteParam(hToP.get(al_at(nd, 1n)));
+    return xafDiscUnquoteParam((hToP.get(al_at(nd, 1n)) ?? null));
   } else if ((al_truthy(xafIsGsNodeP(nd)) && lifted.has(al_at(nd, 2n)))) {
-    return xafDiscUnquoteParam(lifted.get(al_at(nd, 2n)));
+    return xafDiscUnquoteParam((lifted.get(al_at(nd, 2n)) ?? null));
   } else if ((al_eq(al_at(nd, 0n), sym("list")) && (!(al_equal(xafListHeadLow(nd), "quote"))))) {
     return xafMkListNode(xafDiscFillHolesItems(al_at(nd, 1n), hToP, lifted, null), null);
   } else {
@@ -2150,7 +2159,7 @@ function xafDiscRenumGs(nd, ren, gcnt) {
     return [nd, gcnt];
   } else if (al_eq(al_at(nd, 0n), sym("atom"))) {
     if ((al_truthy(xafIsGsNodeP(nd)) && ren.has(al_at(nd, 2n)))) {
-      const ngs = ren.get(al_at(nd, 2n));
+      const ngs = (ren.get(al_at(nd, 2n)) ?? null);
       return [[sym("atom"), ngs, ngs, -1n, -1n, -1n, true], gcnt];
     } else {
       return [nd, gcnt];
@@ -2443,7 +2452,7 @@ function xafDiscCountMatches(params, tmpl, siteIdx, minNeed) {
   const tits = al_at(tmpl, 1n);
   const f1 = (pairp(tail(tits)) ? xafDiscChildFlt(xafItemNode(head(tail(tits)))) : null);
   const subk = xafDiscTmplSubkey(hak, f1);
-  const ent = siteIdx.get(((subk === null) ? hak : subk));
+  const ent = (siteIdx.get(((subk === null) ? hak : subk)) ?? null);
   if (((ent === null) || (head(ent) < minNeed) || al_truthy(xafHasInternalSymLoop([tmpl])))) {
     return [0n, 0n];
   } else {
@@ -2566,7 +2575,7 @@ function xafDiscEvalBuckets(bkeys, bmap, siteIdx, minGain, scopedP, seen, cands)
   if ((bkeys === null)) {
     return cands;
   } else {
-    const rinsts = bmap.get(head(bkeys));
+    const rinsts = (bmap.get(head(bkeys)) ?? null);
     if (((rinsts === null) || (tail(rinsts) === null) || (tail(tail(rinsts)) === null))) {
       return xafDiscEvalBuckets(tail(bkeys), bmap, siteIdx, minGain, scopedP, seen, cands);
     } else {

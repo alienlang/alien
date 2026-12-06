@@ -428,7 +428,7 @@ function acr_swim__collectMembersLoop(ks, m, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    return acr_swim__collectMembersLoop(tail(ks), m, cons(m.get(head(ks)), acc));
+    return acr_swim__collectMembersLoop(tail(ks), m, cons((m.get(head(ks)) ?? null), acc));
   }
 }
 
@@ -439,7 +439,7 @@ function acr_swim__collectAliveIdsLoop(ks, m, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    const mb = m.get(head(ks));
+    const mb = (m.get(head(ks)) ?? null);
     return acr_swim__collectAliveIdsLoop(tail(ks), m, (
       al_eq(acr_swim__swimmemberStatus(mb), sym("alive"))
         ? cons(acr_swim__swimmemberId(mb), acc)
@@ -455,7 +455,7 @@ function acr_swim__buildRumorsLoop(ks, m, acc) {
   if ((ks === null)) {
     return acc;
   } else {
-    const mb = m.get(head(ks));
+    const mb = (m.get(head(ks)) ?? null);
     return acr_swim__buildRumorsLoop(tail(ks), m, cons(
       acr_swim__makeSwimrumor(
         acr_swim__swimmemberId(mb),
@@ -484,7 +484,7 @@ function acr_swim__encodeCrdtsLoop(ks, cm, acc) {
     return acc;
   } else {
     const k = head(ks);
-    return acr_swim__encodeCrdtsLoop(tail(ks), cm, mapPut(acc, k, crdt.crdtEncode(cm.get(k))));
+    return acr_swim__encodeCrdtsLoop(tail(ks), cm, mapPut(acc, k, crdt.crdtEncode((cm.get(k) ?? null))));
   }
 }
 
@@ -504,11 +504,11 @@ function acr_swim__mergeCrdtWireLoop(ks, wire, cm) {
     return cm;
   } else {
     const k = head(ks);
-    const dec = crdt.crdtDecode(wire.get(k));
+    const dec = crdt.crdtDecode((wire.get(k) ?? null));
     if ((dec === null)) {
       return acr_swim__mergeCrdtWireLoop(tail(ks), wire, cm);
     } else {
-      const nv = (cm.has(k) ? crdt.crdtMerge(cm.get(k), dec) : dec);
+      const nv = (cm.has(k) ? crdt.crdtMerge((cm.get(k) ?? null), dec) : dec);
       return acr_swim__mergeCrdtWireLoop(tail(ks), wire, mapPut(cm, k, nv));
     }
   }
@@ -534,7 +534,7 @@ function acr_swim__collectPeersLoop(ks, m, skip1, skip2, onlyAlive, acc) {
     return acc;
   } else {
     const k = head(ks);
-    const mb = m.get(k);
+    const mb = (m.get(k) ?? null);
     const st = acr_swim__swimmemberStatus(mb);
     const ok = (
       (!(al_equal(k, skip1)))
@@ -671,7 +671,7 @@ function acr_swim__applyKnownRumor(st, r, rst, rinc, now) {
         return acr_swim__withMembers(st, mapPut(members, rid, acr_swim__makeSwimmember(rid, rpid, rst, rinc, since)));
       }
     } else {
-      const cur = members.get(rid);
+      const cur = (members.get(rid) ?? null);
       const curInc = acr_swim__swimmemberIncarnation(cur);
       const wins = (
         al_bool((rinc > curInc)) ||
@@ -708,7 +708,7 @@ function acr_swim__markSuspect(st, targetId, now) {
   if ((!members.has(targetId))) {
     return st;
   } else {
-    const cur = members.get(targetId);
+    const cur = (members.get(targetId) ?? null);
     if ((!(al_eq(acr_swim__swimmemberStatus(cur), sym("alive"))))) {
       return st;
     } else {
@@ -730,7 +730,7 @@ function acr_swim__promoteSuspectsLoop(ks, m, myId, now, susTmoNs, promoted) {
     return cons(m, promoted);
   } else {
     const k = head(ks);
-    const mb = m.get(k);
+    const mb = (m.get(k) ?? null);
     if (((!(al_equal(k, myId))) &&
       al_eq(acr_swim__swimmemberStatus(mb), sym("suspect")) &&
       (al_wrap((now - acr_swim__swimmemberSinceNs(mb))) >= susTmoNs))) {
@@ -779,7 +779,7 @@ function acr_swim__dropExpiredDead(ks, m, myId, now, retentionNs) {
     return m;
   } else {
     const k = head(ks);
-    const mb = m.get(k);
+    const mb = (m.get(k) ?? null);
     return acr_swim__dropExpiredDead(tail(ks), (
       ((!(al_equal(k, myId))) &&
         al_eq(acr_swim__swimmemberStatus(mb), sym("dead")) &&
@@ -797,7 +797,7 @@ function acr_swim__oldestDeadLoop(ks, m, cnt, bestId, bestNs) {
   if ((ks === null)) {
     return cons(cnt, bestId);
   } else {
-    const mb = m.get(head(ks));
+    const mb = (m.get(head(ks)) ?? null);
     if (al_eq(acr_swim__swimmemberStatus(mb), sym("dead"))) {
       if (((cnt === 0n) || (acr_swim__swimmemberSinceNs(mb) < bestNs))) {
         return acr_swim__oldestDeadLoop(tail(ks), m, al_wrap((cnt + 1n)), head(ks), acr_swim__swimmemberSinceNs(mb));
@@ -995,7 +995,7 @@ function acr_swim__maybeStartProbe(st, now) {
       return acr_swim__withProbeRound(st, pr, acr_swim__swimstateNextSeq(st), nextP, acr_swim__swimstateRng(st));
     } else {
       const tid = acr_swim__rrPick(peers, acr_swim__swimstateProbeCursor(st), "", null, acr_swim__swimmemberId(head(peers)));
-      const tpid = acr_swim__swimmemberNodePid(members.get(tid));
+      const tpid = acr_swim__swimmemberNodePid((members.get(tid) ?? null));
       const seq = acr_swim__swimstateNextSeq(st);
       const rumors = acr_swim__stateRumors(st);
       const wire = acr_swim__stateCrdtWire(st);
@@ -1284,7 +1284,7 @@ function acr_swim__swimStateMembers(st) {
 function acr_swim__swimStateMember(st, id) {
   const m = acr_swim__swimstateMembers(st);
   if (m.has(id)) {
-    return m.get(id);
+    return (m.get(id) ?? null);
   } else {
     return null;
   }
@@ -1433,14 +1433,14 @@ function acr_swim__swimLoop(st) {
       const val = __xar_m.val;
       const replyTo = __xar_m.replyTo;
       const cm = acr_swim__swimstateCrdts(st0);
-      if ((cm.has(key) && (!(al_truthy(crdt.crdtSameVariant(cm.get(key), val)))))) {
+      if ((cm.has(key) && (!(al_truthy(crdt.crdtSameVariant((cm.get(key) ?? null), val)))))) {
         send(
           replyTo,
           AcrSwim__SwimRejected(acr_swim__swimstateMe(st0), "incompatible CRDT variant for key")
         );
         return acr_swim__swimLoop(st0);
       } else {
-        const nv = (cm.has(key) ? crdt.crdtMerge(cm.get(key), val) : val);
+        const nv = (cm.has(key) ? crdt.crdtMerge((cm.get(key) ?? null), val) : val);
         const st1 = acr_swim__withCrdts(st0, mapPut(cm, key, nv));
         const rng2 = acr_swim__gossipToPeers(st1, acr_swim__stateRumors(st1), acr_swim__stateCrdtWire(st1), acr_swim__swimconfigGossipFanout(acr_swim__swimstateCfg(st1)));
         send(replyTo, AcrSwim__SwimOk(acr_swim__swimstateMe(st1)));
@@ -1451,7 +1451,7 @@ function acr_swim__swimLoop(st) {
       const key = __xar_m.key;
       const replyTo = __xar_m.replyTo;
       const cm = acr_swim__swimstateCrdts(st0);
-      const v = (cm.has(key) ? cm.get(key) : null);
+      const v = (cm.has(key) ? (cm.get(key) ?? null) : null);
       send(replyTo, AcrSwim__SwimStateAns(acr_swim__swimstateMe(st0), v));
       return acr_swim__swimLoop(st0);
     }
@@ -1461,7 +1461,7 @@ function acr_swim__swimLoop(st) {
       const replyTo = __xar_m.replyTo;
       const m = acr_swim__swimstateMembers(st0);
       if (m.has(targetId)) {
-        const tpid = acr_swim__swimmemberNodePid(m.get(targetId));
+        const tpid = acr_swim__swimmemberNodePid((m.get(targetId) ?? null));
         const rumor = acr_swim__makeSwimrumor(targetId, tpid, sym("suspect"), inc);
         const st1 = acr_swim__applyRumor(st0, rumor, sysTimeNs());
         const allPeers = acr_swim__collectPeersLoop(mapKeys(acr_swim__swimstateMembers(st1)), acr_swim__swimstateMembers(st1), acr_swim__swimstateId(st1), "", null, null);

@@ -487,8 +487,8 @@ function xaoStCollectCerts(pids, results, n) {
       al_eq(head(msg), sym("down")) &&
       pids.has(nth(1n, msg)) &&
       (!(al_eq(nth(2n, msg), sym("normal")))) &&
-      (!(results.has(pids.get(nth(1n, msg))))))) {
-      return xaoStCollectCerts(pids, mapPut(results, pids.get(nth(1n, msg)), [-1n, "", "kernel check worker crashed"]), al_wrap((n - 1n)));
+      (!(results.has((pids.get(nth(1n, msg)) ?? null)))))) {
+      return xaoStCollectCerts(pids, mapPut(results, (pids.get(nth(1n, msg)) ?? null), [-1n, "", "kernel check worker crashed"]), al_wrap((n - 1n)));
     } else {
       return xaoStCollectCerts(pids, results, n);
     }
@@ -3720,7 +3720,7 @@ function xaoStTestT9c(laws, tmpDir) {
       [
         sym("impl"),
         [sym("ord"), sym("i64"), sym("extra")],
-        [sym("def"), sym("c3"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("fx+"), sym("x"), 0n]]
+        [sym("def"), sym("c3"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")]
       ],
       [
         sym("impl"),
@@ -5783,6 +5783,7 @@ function xaoRunSelfTestIn(tmpDir) {
       return al_bool((badVer === null));
     })(),
     xaoStTestT12(laws, tmpDir),
+    xaoStTestT15(laws),
     xaoStFinishLeanChain(chain, certs)
   );
   const ms = xaoFormatMs((sysTimeNs() - t0));

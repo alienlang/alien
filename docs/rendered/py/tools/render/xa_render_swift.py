@@ -677,11 +677,15 @@ def xar_sw_render_compound_type(ty, kw, env, stbl, tpset, eff_tp) -> str:
         else:
             return (cname + "<" + string_join(ts, ", ") + ">")
 
-# Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12 refinements and singletons.
+# Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
 def xar_sw_render_type_tp(ty0, kw, env, stbl, tpset) -> str:
     ty = xar_canon_or_nil_ty(ty0)
     eff_tp = xar_eff_tpset(tpset, stbl)
-    if al_truthy(xar_t12_sym_lit_p(ty)):
+    if al_truthy(xar_t15_record_p(ty)):
+        return xar_t15_render_record(ty, "swift", kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t15_projection_trait(ty, stbl)):
+        return xar_t15_sw_render_projection(ty, kw, env, stbl, eff_tp)
+    elif al_truthy(xar_t12_sym_lit_p(ty)):
         return ("String" + xar_sk_sym_cmt([xar_t12_sym_lit_name(ty)]))
     elif al_truthy(xar_t12_refine_p(ty, stbl, xar_env_to_mod_ctx(env))):
         return (xar_sw_render_type_tp(xar_t12_refine_base(ty), kw, env, stbl, tpset) + " /* " + xar_sk_sanitize_blk_cmt(xar_t12_refine_note(ty)) + " */")
@@ -806,7 +810,12 @@ def xar_sw_bool_expr_p(expr, env, stbl) -> bool:
     elif (pairp(expr) and symbolp(head(expr))):
         hn = str(head(expr))
         args = tail(expr)
-        if (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
+        if (al_equal(hn, "__xar_t15_call") and pairp(args)):
+            rt = nth(5, head(args))
+            return (xar_str_eq2(string_downcase(str(rt)), "bool", "boolean") if symbolp(rt) else None)
+        elif (al_truthy(xar_str_eq2(hn, "has", "map-has")) and al_num_eq(xar_proper_list_len(args), 2)):
+            return True
+        elif (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
             return (xar_sw_bool_expr_p(xar_list_last(args), env, stbl) if pairp(args) else None)
         elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and
             pairp(args) and
@@ -976,14 +985,15 @@ def xar_sw_render_infix(hn: str, args, env, stbl) -> str:
         vals = xar_sw_render_infix_args(args, env, stbl, None)
         return string_join(vals, (" " + op + " "))
 
-# Pair alternating key/value expressions into Swift `k: v` dictionary literal entries.
+# Pair alternating key/value expressions into Swift `k: v` dictionary literal entries, boxing `nil` for `[AnyHashable: Any]`.
 # local
 def xar_sw_map_pairs(vals, acc):
     if (vals is None):
         return reverse(acc)
     else:
         k = head(vals)
-        v = al_list_head_or(tail(vals), "nil")
+        v0 = al_list_head_or(tail(vals), "nil")
+        v = ("Optional<Any>.none as Any" if al_equal(v0, "nil") else v0)
         rem = (tail(tail(vals)) if pairp(tail(vals)) else None)
         return xar_sw_map_pairs(rem, cons((k + ": " + v), acc))
 
@@ -1231,8 +1241,11 @@ def xar_sw_render_std_builtin(hn: str, args, n: int, env, stbl):
             return head(vals)
         else:
             return string_join(vals, " + ")
-    elif (al_truthy(xar_str_eq2(hn, "str", "int->str")) and al_num_eq(n, 1)):
+    elif ((al_equal(hn, "str") or al_equal(hn, "int->str") or al_equal(hn, "number-to-string")) and
+        al_num_eq(n, 1)):
         return ("String(" + xar_sw_render_expr(head(args), env, stbl) + ")")
+    elif (al_equal(hn, "string-to-number") and al_num_eq(n, 1)):
+        return ("(Int64(" + xar_sw_render_expr(head(args), env, stbl) + ") ?? 0)")
     elif (al_equal(hn, "int") and al_num_eq(n, 1)):
         return ("Int64(" + xar_sw_render_expr(head(args), env, stbl) + ")")
     elif (al_equal(hn, "f64") and al_num_eq(n, 1)):
@@ -1261,9 +1274,23 @@ def xar_sw_render_std_builtin(hn: str, args, n: int, env, stbl):
         al_num_eq(n, 2)):
         return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + "[" + xar_sw_render_expr(head(tail(args)), env, stbl) + "]")
     elif ((al_equal(hn, "map-get") or al_equal(hn, "get")) and al_num_eq(n, 2)):
-        return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + "[" + xar_sw_render_expr(head(tail(args)), env, stbl) + "]")
+        return al_or(
+            xar_t15_sw_record_get(head(args), head(tail(args)), env, stbl),
+            lambda: (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + "[" + xar_sw_render_expr(head(tail(args)), env, stbl) + "]")
+        )
     elif ((al_equal(hn, "map-get-or") or al_equal(hn, "get-or")) and al_num_eq(n, 3)):
-        return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + "[" + xar_sw_render_expr(head(tail(args)), env, stbl) + ", default: " + xar_sw_render_expr(head(tail(tail(args))), env, stbl) + "]")
+        return al_or(
+            xar_t15_sw_record_get_or(head(args), head(tail(args)), head(tail(tail(args))), env, stbl),
+            lambda: (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + "[" + xar_sw_render_expr(head(tail(args)), env, stbl) + ", default: " + xar_sw_render_expr(head(tail(tail(args))), env, stbl) + "]")
+        )
+    elif (al_truthy(xar_str_eq2(hn, "has", "map-has")) and al_num_eq(n, 2)):
+        return ("(" + xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + ".index(forKey: " + xar_sw_render_expr(head(tail(args)), env, stbl) + ") != nil)")
+    elif (al_truthy(xar_str_eq2(hn, "put", "map-put")) and al_num_eq(n, 3)):
+        v0 = xar_sw_render_expr(head(tail(tail(args))), env, stbl)
+        v = ("Optional<Any>.none as Any" if al_equal(v0, "nil") else v0)
+        return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + ".merging([" + xar_sw_render_expr(head(tail(args)), env, stbl) + ": " + v + "]) { _, new in new }")
+    elif (al_truthy(xar_str_eq2(hn, "del", "map-del")) and al_num_eq(n, 2)):
+        return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + ".filter { $0.key != " + xar_sw_render_expr(head(tail(args)), env, stbl) + " }")
     elif ((al_equal(hn, "string-length") or
             al_equal(hn, "vec-len") or
             al_equal(hn, "map-len") or
@@ -1275,7 +1302,7 @@ def xar_sw_render_std_builtin(hn: str, args, n: int, env, stbl):
             al_equal(hn, "u8-vec-len") or
             al_equal(hn, "len")) and
         al_num_eq(n, 1)):
-        return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + ".count")
+        return ("Int64(" + xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + ".count)")
     elif (al_equal(hn, "print") and (n >= 1)):
         return ("print(" + string_join(xar_sw_render_expr_list(args, env, stbl, None), ", ") + ")")
     else:
@@ -1288,7 +1315,11 @@ def xar_sw_render_builtin_expr(expr, env, stbl) -> str:
     args = tail(expr)
     hn = str(hd)
     n = xar_proper_list_len(args)
-    if ((not al_truthy(xar_go_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
+    if al_equal(hn, "__xar_t15_call"):
+        return xar_t15_sw_render_call(args, env, stbl)
+    elif al_equal(hn, "__xar_t15_generic"):
+        return xar_t15_sw_render_generic_call(args, env, stbl)
+    elif ((not al_truthy(xar_go_special_head_p(hn))) and (not (xar_env_rmap(env).get(hn) is None))):
         return xar_fmt_delim(
             (xar_sw_env_lookup(hn, env, stbl) + "("),
             ")",

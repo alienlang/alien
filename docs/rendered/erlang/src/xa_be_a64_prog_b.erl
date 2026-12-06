@@ -281,7 +281,7 @@ xa_be_a64_init_qval(Qv, NextSlot, MaxSlot, Cmod, Acc) ->
                 true -> case al_truthy(xa_be_a64_fixnum_fits(Qv)) of
                     true -> [MaxSlot, Cmod, xa_be_a64_emit_imm64_onto(0, (Qv * 8), Acc)];
                     false ->
-                        Pr = xa_cmod_intern_big(number_to_string(Qv), Cmod),
+                        Pr = xa_cmod_intern_big(al_str(Qv), Cmod),
                         Cm1_1 = al_cdr(Pr),
                         Lbl_1 = xa_obj_sym("xbig_", al_car(Pr), Cm1_1),
                         [MaxSlot, Cm1_1, al_cons(['adr-ldr-x', 0, Lbl_1], Acc)]
@@ -1082,6 +1082,7 @@ xa_be_a64_build_elf_from_cmod(Cmod0, Prof) ->
             case al_truthy(xa_air_err_p(Sr)) of
                 true -> error(al_cdr(Sr));
                 false ->
+                    FnLblMapp = xa_air_add_scan_def_lbls(Sr, FnLblMap0),
                     FnSigs = al_nth(0, al_cdr(Sr)),
                     DSp = xa_air_split_top_defs(al_nth(1, al_cdr(Sr)), TopFn, nil, nil),
                     Defs = al_car(DSp),
@@ -1099,7 +1100,7 @@ xa_be_a64_build_elf_from_cmod(Cmod0, Prof) ->
                     ),
                     Cmodw = xa_be_a64_cmod_chunk_init(Cmodp, 0),
                     Id0 = xa_cmod_xcmid(Cmodp),
-                    SvM = xa_be_a64_compute_ast_sv_lbls(Defs, FnSigs, FnLblMap0),
+                    SvM = xa_be_a64_compute_ast_sv_lbls(Defs, FnSigs, FnLblMapp),
                     Tasks = xa_be_a64_split_fused_chunks_loop(
                         Defs,
                         0,
@@ -1109,7 +1110,7 @@ xa_be_a64_build_elf_from_cmod(Cmod0, Prof) ->
                         Id0,
                         Cmodw,
                         FnSigs,
-                        FnLblMap0,
+                        FnLblMapp,
                         TopFn,
                         Prof,
                         SvM,
@@ -1127,7 +1128,7 @@ xa_be_a64_build_elf_from_cmod(Cmod0, Prof) ->
                                     TopDefs,
                                     Cmodw,
                                     FnSigs,
-                                    FnLblMap0,
+                                    FnLblMapp,
                                     TopFn,
                                     Prof,
                                     SvM
@@ -1176,7 +1177,7 @@ xa_be_a64_build_elf_from_cmod(Cmod0, Prof) ->
                         BcloRefs0,
                         RtPr,
                         TopFn,
-                        FnLblMap0
+                        FnLblMapp
                     )
             end;
         false ->

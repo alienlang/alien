@@ -28,7 +28,7 @@ xa_air_l_eval_call(Expr, Env, InTail, WantMv, Kstk, St) ->
                         false -> xa_air_l_eval_args(al_cons(Hd, Args), Env, 'call-clo', [InTail, WantMv], Kstk, St)
                     end;
                 false ->
-                    Hn = symbol_to_string(Hd),
+                    Hn = al_str(Hd),
                     Argc = xa_list_len(Args),
                     FnSigs = xa_air_l_st_fnsigs(St),
                     C0 = case (al_len(Hn) > 0) of
@@ -103,7 +103,7 @@ xa_air_l_eval_call_literal(Expr, Hd, Hn, Argc, C0, Args, Env, FnSigs, InTail, Wa
                                 true -> case (not ((Argc =:= 2) andalso is_atom(al_car(Args)))) of
                                     true -> xa_air_l_cont([err, "air-lower: __xa_setq requires var and expr"], Kstk, St);
                                     false ->
-                                        Nm = symbol_to_string(al_car(Args)),
+                                        Nm = al_str(al_car(Args)),
                                         Vh = xa_sb_get_val(Nm, Env),
                                         case (not ((is_list(Vh) andalso Vh =/= []) andalso (al_car(Vh) =:= mut))) of
                                             true -> xa_air_l_cont([err, ("air-lower: __xa_setq on non-mutable or unbound var " ++ Nm)], Kstk, St);
@@ -546,14 +546,14 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                             (not al_null(al_car(Args))) andalso
                             (not (al_car(Args) =:= true)) andalso
                             al_truthy(begin
-                                Fnm = symbol_to_string(al_car(Args)),
+                                Fnm = al_str(al_car(Args)),
                                 Sig = case (al_truthy(xa_bi_alias_p(Fnm)) orelse al_truthy(xa_sb_has_p(Fnm, Env))) of
                                     true -> nil;
                                     false -> xa_sb_get_val(Fnm, FnSigs)
                                 end,
                                 ((not (Sig =:= nil orelse Sig =:= [])) andalso (xa_list_len(al_cdr(Args)) =:= al_nth(0, Sig)))
                             end)) of
-                            true -> Fnm_1 = symbol_to_string(al_car(Args)),
+                            true -> Fnm_1 = al_str(al_car(Args)),
                             Sig_1 = xa_sb_get_val(Fnm_1, FnSigs),
                             xa_air_l_eval_args(
                                 al_cdr(Args),
@@ -660,7 +660,7 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                                                 true -> al_wrap((Kn_1 + Idx_1));
                                                                 false -> Idx_1
                                                             end,
-                                                            Vn = xa_sb_get_val(symbol_to_string(al_car(Args)), Env),
+                                                            Vn = xa_sb_get_val(al_str(al_car(Args)), Env),
                                                             R_2 = xa_air_l_emit1(
                                                                 "tv",
                                                                 "val",
@@ -745,7 +745,7 @@ xa_air_l_fbip_var_p(KindIdx, ArgExpr, Env, St) ->
             case (Fm =:= nil orelse Fm =:= []) of
                 true -> nil;
                 false ->
-                    Vh = xa_sb_get_val(symbol_to_string(ArgExpr), Env),
+                    Vh = xa_sb_get_val(al_str(ArgExpr), Env),
                     case is_list(Vh) of true -> xa_sb_has_p(Vh, Fm); false -> nil end
             end
     end.
@@ -854,7 +854,7 @@ xa_air_l_uniq_sym_base(E, Env, St) ->
         (E =:= true)) of
         true -> nil;
         false ->
-            Nm = symbol_to_string(E),
+            Nm = al_str(E),
             Vh = xa_sb_get_val(Nm, Env),
             Ent = case is_list(Vh) of
                 true -> xa_sb_get_val(xa_air_l_uniq_key(Nm, Vh), Um);
@@ -965,7 +965,7 @@ xa_air_l_uniq_expr_base(E, Env, St) ->
             is_atom(al_car(E)) andalso
             al_truthy(xa_air_proper_list_p(E)))) of
             true -> nil;
-            false -> Hn = symbol_to_string(al_car(E)),
+            false -> Hn = al_str(al_car(E)),
             Args = al_cdr(E),
             Argc = xa_list_len(Args),
             case (Hn =:= "__xa_uniq") of
@@ -1013,7 +1013,7 @@ xa_air_l_apply_vec_p(Bn, Args, Env, St) ->
                                     case (not al_null(al_car(Args))) of
                                         true ->
                                             begin
-                                                Fnm = symbol_to_string(al_car(Args)),
+                                                Fnm = al_str(al_car(Args)),
                                                 ((Fnm =:= "__xa_b_vec") orelse
                                                     ((Fnm =:= "vec") andalso
                                                         (not al_truthy(xa_sb_has_p(Fnm, Env))) andalso
@@ -1184,7 +1184,7 @@ xa_air_l_cmod_fbip_pnames_loop(Fname, Pnames, Cmod, RAcc, MAcc) ->
 %% Desugar of a tail (apply f p1..pk L) with runtime list L. f/p/L are evaluated once, in order.
 %% Synthesize a numbered temporary symbol (`pfx + i`) used in tail `apply` desugaring.
 xa_air_l_ap_sym(Pfx, I) ->
-    al_sym((Pfx ++ number_to_string(I))).
+    al_sym((Pfx ++ al_str(I))).
 
 %% Generate a list of `n` numbered temporary parameter symbols for tail `apply` prefix arguments.
 xa_air_l_ap_names(Pfx, I, N, Acc) ->
@@ -1294,7 +1294,7 @@ xa_air_l_apply_spread_p(Args, Env, FnSigs) ->
                                         case al_truthy(xa_air_proper_list_p(L)) of
                                             true ->
                                                 (is_atom(al_car(L)) andalso
-                                                    (symbol_to_string(al_car(L)) =:= "list") andalso
+                                                    (al_str(al_car(L)) =:= "list") andalso
                                                     al_null(xa_sb_has_p("list", Env)) andalso
                                                     al_null(xa_sb_has_p("list", FnSigs)) andalso
                                                     (al_wrap((xa_list_len(Args) + xa_list_len(al_cdr(L)))) =< 1031));
@@ -1378,7 +1378,7 @@ xa_air_l_eval(Expr, Env, InTail, WantMv, Kstk, St) ->
                             true -> R_5 = xa_air_l_emit_vec_data(Expr, St),
                             xa_air_l_return([ok, al_car(R_5)], InTail, WantMv, Kstk, al_cdr(R_5));
                             false -> case is_atom(Expr) of
-                                true -> Nm = symbol_to_string(Expr),
+                                true -> Nm = al_str(Expr),
                                 IsAlias = xa_bi_alias_p(Nm),
                                 Bnm = case al_truthy(IsAlias) of
                                     true -> xa_bi_name(Nm);

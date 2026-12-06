@@ -729,7 +729,7 @@ export function xanVcNarrowRootVid(vid: unknown, terms: unknown): unknown {
   if ((!terms.has(vid))) {
     return vid;
   } else {
-    const d = terms.get(vid);
+    const d = (terms.get(vid) ?? null);
     if ((al_eq(al_at(d, 0n), sym("app")) &&
       (al_eq(al_at(d, 1n), sym("opt-unwrap")) ||
         (pairp(al_at(d, 1n)) && al_eq(head(al_at(d, 1n)), sym("union-narrow")))) &&
@@ -752,7 +752,7 @@ export function xanVcNarrowVarPredInEsts(sym_2: unknown, op: unknown, polarity: 
     if ((!env1.has(sym_2))) {
       return xanVcNarrowVarPredInEsts(sym_2, op, polarity, tail(ests), cons(es, acc));
     } else {
-      const bk = env1.get(sym_2);
+      const bk = (env1.get(sym_2) ?? null);
       const vid = head(bk);
       const k = tail(bk);
       const wasUtd = xanUtdP(k);
@@ -810,7 +810,7 @@ export function xanVcNarrowFixnumInEsts(sym_2: unknown, polarity: unknown, ests:
     if (((!al_truthy(polarity)) || (!env1.has(sym_2)))) {
       return xanVcNarrowFixnumInEsts(sym_2, polarity, tail(ests), cons(es, acc));
     } else {
-      const bk = env1.get(sym_2);
+      const bk = (env1.get(sym_2) ?? null);
       const vid = head(bk);
       const k = tail(bk);
       const newK = xanFixnumpTrueKind(k);
@@ -1035,7 +1035,7 @@ export function xanVcBindFromProdBrs(names: unknown, bks: unknown, pbrs: unknown
     const pid = al_at(b, 0n);
     const pk = al_at(b, 1n);
     const st = al_at(b, 2n);
-    const pd = (al_at(st, 1n)).get(pid);
+    const pd = ((al_at(st, 1n)).get(pid) ?? null);
     const pv = ((al_eq(al_at(pd, 0n), sym("app")) &&
       al_eq(al_at(pd, 1n), sym("values")) &&
       al_truthy(xanValuesKindP(pk))) ? [al_at(pd, 2n), tail(pk), st] : (al_truthy(xanValuesKindP(pk)) ? xanVcProjectValSlots(pid, tail(pk), 0n, st, null, null) : [[pid], [pk], st]));
@@ -1146,7 +1146,7 @@ export function xanVcCheckRetValue(rid: unknown, rk: unknown, retK: unknown, gua
   } else if ((!(al_truthy(xanKindGuardCompatP(effRk, effRet, null))))) {
     return cons(null, ("Return type mismatch in " + nm + ": expected " + al_str(retK) + ", got " + al_str(rk)));
   } else if ((al_truthy(xanValuesKindP(effRet)) && al_truthy(xanValuesKindP(effRk)))) {
-    const rd = (al_at(st, 1n)).get(rid);
+    const rd = ((al_at(st, 1n)).get(rid) ?? null);
     if ((al_eq(al_at(rd, 0n), sym("app")) && al_eq(al_at(rd, 1n), sym("values")))) {
       return xanVcCheckValuesRetRanges(al_at(rd, 2n), tail(effRk), tail(effRet), guardedRetP, st, nm);
     } else if (((guardedRetP === null) && al_truthy(xanAnyUtdP(tail(effRk))))) {
@@ -1408,9 +1408,9 @@ export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknow
     return xanVcEvalVecLitTyped(st, xanVecToList(expr), expK);
   } else if (symbolp(expr)) {
     if (env.has(expr)) {
-      const bk = env.get(expr);
+      const bk = (env.get(expr) ?? null);
       return cons(true, [[head(bk), tail(bk), st]]);
-    } else if ((xanGeVmap(genv).has(expr) && (al_at(xanGeVmap(genv).get(expr), 2n) === null))) {
+    } else if ((xanGeVmap(genv).has(expr) && (al_at((xanGeVmap(genv).get(expr) ?? null), 2n) === null))) {
       return cons(
         null,
         ("Nullary ADT constructor '" + al_str(expr) + "' must be called as (" + al_str(expr) + ") in expression position")
@@ -1681,14 +1681,14 @@ export function xanVcEvalAppB(hd: unknown, args: unknown, alen: unknown, expr: u
       xanVcEvalAdtCtor(hd, ar, genv, expK, null)
     );
   } else if (xanGeSopmap(genv).has(hd)) {
-    const sinfo = xanGeSopmap(genv).get(hd);
+    const sinfo = (xanGeSopmap(genv).get(hd) ?? null);
     const eks = xanVcExpectedStructArgKs(sinfo, genv, expK);
     return xanLetOk(
       (ar(xanVcEvalArgsTyped(args, eks, env, st, genv)))(),
       xanVcEvalStructOp(sinfo, ar, genv, expK, null)
     );
   } else if (xanGeTsigs(genv).has(hd)) {
-    const sig = xanGeTsigs(genv).get(hd);
+    const sig = (xanGeTsigs(genv).get(hd) ?? null);
     const pkinds = ((al_at(sig, 8n) === null) ? al_at(sig, 1n) : null);
     return xanLetOk(
       (ar(xanVcEvalArgsTyped(args, pkinds, env, st, genv)))(),
@@ -2105,10 +2105,10 @@ export function xanVcEvalAdtCtor(cname: unknown, brs: unknown, genv: unknown, ex
     const aids = al_at(b, 0n);
     const aks = al_at(b, 1n);
     const st = al_at(b, 2n);
-    const vrec = xanGeVmap(genv).get(cname);
+    const vrec = (xanGeVmap(genv).get(cname) ?? null);
     const dname = al_at(vrec, 0n);
     const fspecs = al_at(vrec, 2n);
-    const drec = xanGeDmap(genv).get(dname);
+    const drec = (xanGeDmap(genv).get(dname) ?? null);
     const tps = al_at(drec, 0n);
     if (al_truthy(xanTypeMentionsFutureP(dname, xanGeSmap(genv), xanGeDmap(genv), new Map()))) {
       return cons(
@@ -2232,7 +2232,7 @@ export function xanBuildSopmap(snames: unknown, smap: unknown, m: unknown): unkn
   } else {
     const sn = head(snames);
     const sstr = stringDowncase(al_str(sn));
-    const srec = smap.get(sn);
+    const srec = (smap.get(sn) ?? null);
     const __th_1 = m;
     const __th_2 = xanPutSymList(xanStructMakeSyms(sn), [sym("make"), sn, srec], __th_1);
     const __th_3 = xanBuildSopmapFields(sn, sstr, srec, al_at(srec, 1n), 0n, __th_2);
@@ -2412,7 +2412,7 @@ export function xanVcEvalStructOp(sinfo: unknown, brs: unknown, genv: unknown, e
                     ? xanStAssumeRange(s1e, gid, intLo, intHi)
                     : s1e
                 );
-                const sd = (al_at(s1b, 1n)).get(sid);
+                const sd = ((al_at(s1b, 1n)).get(sid) ?? null);
                 const s2 = (
                   (al_eq(al_at(sd, 0n), sym("app")) &&
                     pairp(al_at(sd, 1n)) &&
@@ -2603,7 +2603,7 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
     const aids = al_at(b, 0n);
     const aks = al_at(b, 1n);
     const st0 = al_at(b, 2n);
-    const sig = xanGeTsigs(genv).get(fname);
+    const sig = (xanGeTsigs(genv).get(fname) ?? null);
     const pnames = al_at(sig, 0n);
     const formalRetK = al_at(sig, 2n);
     const reqs = al_at(sig, 3n);
@@ -2620,7 +2620,7 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
         const gCall = (
           xanGeFnmap(genv).has(fname)
             ? (() => {
-              const dc = xanGeFnmap(genv).get(fname);
+              const dc = (xanGeFnmap(genv).get(fname) ?? null);
               const otctx = xanGeTctx(genv);
               const ntctx = [
                 al_at(otctx, 0n),
@@ -2724,7 +2724,7 @@ export function xanVcEvalFnCall(fname: unknown, brs: unknown, genv: unknown, exp
                     })()
                   );
                 } else if (((!al_truthy(isRec)) && (xanGeIdepth(genv) < 4n) && xanGeFnmap(genv).has(fname))) {
-                  const d = xanGeFnmap(genv).get(fname);
+                  const d = (xanGeFnmap(genv).get(fname) ?? null);
                   const genvIn = xanGeWithInline(gCall, al_wrap((xanGeIdepth(genv) + 1n)), xanGeTctx(gCall));
                   return xanLetOk(
                     (ir(xanVcEvalProgn(al_at(d, 9n), cenv, st1, genvIn, retK)))(gr(xanVcGuardRetBrs(ir, retK, retGuarded, null))),
@@ -3470,7 +3470,7 @@ export function xanUntypedSafetyExpr(expr: unknown, bvars: unknown, env: unknown
         );
       }
     } else if (tsigs.has(hd)) {
-      const sig = tsigs.get(hd);
+      const sig = (tsigs.get(hd) ?? null);
       if (((al_at(sig, 0n) === null) &&
         (al_at(sig, 3n) === null) &&
         (al_at(sig, 8n) === null) &&
@@ -3809,7 +3809,7 @@ export function xanUntypedSafetyOps(hd: unknown, args: unknown, alen: unknown, e
   } else if (al_truthy(xanIsTypedVecOpP(hd))) {
     return xanUsFail(ctx, ("unverified typed vector op " + al_str(hd)));
   } else if ((fnmap.has(hd) && (!tsigs.has(hd)) && (!sopmap.has(hd)) && (!vmap.has(hd)))) {
-    const fd = fnmap.get(hd);
+    const fd = (fnmap.get(hd) ?? null);
     const wantN = xanProperListLen(al_at(fd, 1n));
     if (al_truthy(al_at(fd, 12n))) {
       return xanUsFail(ctx, ("cannot call variadic &rest function " + al_str(hd)));
@@ -3983,7 +3983,7 @@ export function xanTryBuildTsigCore(d: unknown, smap: unknown, dmap: unknown, re
         ("Verification error in " + al_str(nm) + ": cannot verify contract or partially-typed/unmodeled signature")
       );
     } else {
-      const kind = recursion.get(nm);
+      const kind = (recursion.get(nm) ?? null);
       return cons(
         true,
         [
@@ -4124,19 +4124,19 @@ export function xanVerifyAllDefuns(defuns: unknown, smap: unknown, dmap: unknown
       return xanVerifyAllDefuns(tail(defuns), smap, dmap, vmap, fnmap, tsigs, cg, sopmap, recursion, tmap, normAmap, specs, vcs, certs);
     } else if (tsigs.has(nm)) {
       return xanLetOk(
-        (res(xanVcVerifyTypedDefun(d, tsigs.get(nm), smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, normAmap)))(),
+        (res(xanVcVerifyTypedDefun(d, (tsigs.get(nm) ?? null), smap, dmap, vmap, fnmap, tsigs, cg, sopmap, tmap, normAmap)))(),
         xanVerifyAllDefuns(tail(defuns), smap, dmap, vmap, fnmap, tsigs, cg, sopmap, recursion, tmap, normAmap, (al_truthy(al_at(res, 0n)) ? al_wrap((specs + 1n)) : specs), al_wrap((vcs + al_at(res, 1n))), al_wrap((certs + al_at(res, 2n))))
       );
     } else {
-      const known = recursion.get(nm);
-      const outgoing = ((known === null) ? cg.get(nm) : null);
+      const known = (recursion.get(nm) ?? null);
+      const outgoing = ((known === null) ? (cg.get(nm) ?? null) : null);
       const directSelf = member(nm, outgoing);
       const next = (
         ((outgoing === null) || al_truthy(directSelf))
           ? recursion
           : xanCgScanRoot(nm, outgoing, cg, recursion)
       );
-      const kind = ((known === null) ? next.get(nm) : known);
+      const kind = ((known === null) ? (next.get(nm) ?? null) : known);
       if ((al_truthy(directSelf) || al_eq(kind, sym("self")) || al_eq(kind, sym("mutual")))) {
         return cons(
           null,

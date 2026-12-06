@@ -116,7 +116,13 @@ fn xar_kt_let_prep_loop(bnds: Val, body: Val, outer_env: Val, env: Val, stbl: Va
         } else {
             None
         };
-        let stbl2 = (if al_truthy(&(is_str)) { xar_kt_put_in(stbl, "__kt_lstrs", nm, true) } else { stbl });
+        let stbl2 = xar_t15_sk_bind_var_ty(
+            (if al_truthy(&(is_str)) { xar_kt_put_in(stbl, "__kt_lstrs", nm, true) } else { stbl }),
+            sym_2,
+            has_ty,
+            ty,
+            rhs
+        );
         xar_kt_let_prep_loop(tail(bnds), body, outer_env, env2, stbl2, cons(vec![nm, rstr, ty_s, is_mut, is_u], acc))
     }
 }
@@ -153,7 +159,13 @@ fn xar_kt_letstar_emit_loop(bnds: Val, body: Val, lvl: i64, env: Val, stbl: Val,
         } else {
             None
         };
-        let stbl2 = (if al_truthy(&(is_str)) { xar_kt_put_in(stbl, "__kt_lstrs", nm, true) } else { stbl });
+        let stbl2 = xar_t15_sk_bind_var_ty(
+            (if al_truthy(&(is_str)) { xar_kt_put_in(stbl, "__kt_lstrs", nm, true) } else { stbl }),
+            sym_2,
+            has_ty,
+            ty,
+            rhs
+        );
         let line = xar_kt_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_kt_indent(lvl));
         xar_kt_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc))
     }
@@ -1107,7 +1119,16 @@ fn xar_kt_render_one_stmt(cur: Val, mode: String, lvl: i64, env: Val, stbl: Val,
                 bytes_concat(reverse(cons(concat(pad, "while (", cstr, ") {\n", bstr, pad, "}\n", tail_2), acc)))
             }
         } else {
-            bytes_concat(reverse(cons(xar_kt_emit_ret_str(xar_kt_render_expr(cur, env, stbl), mode, lvl), acc)))
+            let es0 = xar_kt_render_expr(cur, env, stbl);
+            let es = if (((mode == "ret-typed") || (mode == "expr-typed")) &&
+                    (!stbl.is_none()) &&
+                    al_truthy(&(stbl.get("__kt_ret_long"))) &&
+                    al_truthy(&(xar_t15_kt_len_call_p(cur)))) {
+                concat(es0, ".toLong()")
+            } else {
+                es0
+            };
+            bytes_concat(reverse(cons(xar_kt_emit_ret_str(es, mode, lvl), acc)))
         }
     }
 }
@@ -1276,30 +1297,33 @@ fn xar_kt_render_defun_env(form: Val, kind_tag: String, lvl: i64, env0: Val, stb
     let fn_name = xar_kt_sanitize_ident(fn_raw, kw);
     let mod_ctx = xar_env_to_mod_ctx(env0);
     let (tvars, tpset0) = xar_disambig_tparams(tparams, kw, true);
-    let tpset = xar_t12_tpset_with_lens(tpset0, lenvs);
-    let tdecl = (if tvars.is_none() { "" } else { concat("<", string_join(tvars, ", "), "> ") });
+    let tpset_own = xar_t12_tpset_with_lens(tpset0, lenvs);
+    let tpset = xar_t15_sk_merge_tpset((if stbl.is_none() { None } else { stbl.get("__cur_tpset") }), tpset_own);
     let evset = (if evars.is_none() { None } else { xar_tparam_strs_to_set(evars, HashMap::new()) });
     let stbl_tp = xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset);
-    let vis = (if (kind_tag == "local") { "private " } else { "" });
+    let vis = (if (kind_tag == "local") { "private " } else { (if (kind_tag == "override") { "override " } else { "" }) });
     if (!(params.is_none() || pairp(params) || symbolp(params))) {
         concat(pad, vis, "val ", fn_name, " = ", xar_kt_render_expr(params, env0, stbl), "\n\n")
     } else {
+        let (tvars_all, wparams, stbl_w) = xar_t15_kt_prep_where(xar_t15_where(head(tail(form))), tvars, params, tpset, env0, stbl_tp);
         let (has_ret, raw_ret, has_cap, cap_spec, reqs0, ens0, decs, body) = xar_split_defun_parts_ev(rest, evset);
         let (ret_ty_expr, has_rpred, rpred) = if al_truthy(&(has_ret)) {
-    xar_split_ret_refinement_tp(raw_ret, stbl_tp, tpset, mod_ctx)
+    xar_split_ret_refinement_tp(raw_ret, stbl_w, tpset, mod_ctx)
 } else {
     (None, None, None)
 };
-        let (pnames, ptypes, has_rest, param_reqs, uniq_ps, env1) = xar_kt_bind_params(params, (kind_tag == "macro"), env0, stbl_tp);
-        let stbl_m = map_put(map_put(map_put(stbl_tp, "__kt_lbools", HashMap::new()), "__kt_lstrs", HashMap::new()), "__kt_muts", xar_sk_collect_muts(body, HashMap::new()));
-        let stbl_fn = xar_kt_record_param_types(pnames, ptypes, stbl_m);
+        let (pnames, ptypes, has_rest, param_reqs, uniq_ps, env1) = xar_kt_bind_params(params, (kind_tag == "macro"), env0, stbl_w);
+        let tdecl = (if tvars_all.is_none() { "" } else { concat("<", string_join(tvars_all, ", "), "> ") });
+        let stbl_m = map_put(map_put(map_put(stbl_w, "__kt_lbools", HashMap::new()), "__kt_lstrs", HashMap::new()), "__kt_muts", xar_sk_collect_muts(body, HashMap::new()));
+        let stbl_fn0 = xar_stbl_with_param_tys(xar_kt_record_param_types(pnames, ptypes, stbl_m), params);
         let reqs = xar_append_fast(param_reqs, reqs0);
         let ens = (if al_truthy(&(has_rpred)) { cons(rpred, ens0) } else { ens0 });
         let ret_ann = if al_truthy(&(has_ret)) {
-            xar_kt_render_type_tp(ret_ty_expr, kw, env1, stbl_fn, tpset)
+            xar_kt_render_type_tp(ret_ty_expr, kw, env1, stbl_fn0, tpset)
         } else {
             "Any?"
         };
+        let stbl_fn = (if (ret_ann == "Long") { map_put(stbl_fn0, "__kt_ret_long", true) } else { stbl_fn0 });
         let ret_mode = (if (ret_ann == "Any?") { "ret" } else { "ret-typed" });
         let cap_s = (if al_truthy(&(has_cap)) { xar_fmt_cap_spec(cap_spec) } else { (if (!evars.is_none()) { string_join(evars, " ") } else { None }) });
         let m_cmt = (if (kind_tag == "macro") { concat(pad, "// macro\n") } else { "" });
@@ -1318,8 +1342,9 @@ fn xar_kt_render_defun_env(form: Val, kind_tag: String, lvl: i64, env0: Val, stb
         } else {
             concat(pad, "// !unique: ", xar_sanitize_comment(string_join(u_all, ", "), None), "\n")
         };
+        let pstr = xar_t15_sk_join_params(wparams, xar_kt_fmt_fn_params(pnames, ptypes, has_rest, None));
         let blvl = al_wrap((lvl + 1));
-        concat(m_cmt, c_cmt, u_cmt, pad, vis, "fun ", tdecl, fn_name, "(", xar_kt_fmt_fn_params(pnames, ptypes, has_rest, None), "): ", ret_ann, " {\n", xar_kt_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None), xar_kt_render_contracts(reqs, "require", "requires", blvl, env1, stbl_fn, None), xar_kt_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn), pad, "}\n\n")
+        concat(m_cmt, c_cmt, u_cmt, pad, vis, "fun ", tdecl, fn_name, "(", pstr, "): ", ret_ann, " {\n", xar_kt_render_contract_cmts(decs, "decreases", blvl, env1, stbl_fn, None), xar_kt_render_contracts(reqs, "require", "requires", blvl, env1, stbl_fn, None), xar_kt_render_fn_body(body, ret_mode, ret_ann, blvl, ens, env1, stbl_fn), pad, "}\n\n")
     }
 }
 
@@ -1512,26 +1537,34 @@ fn xar_kt_trait_methods(ms: Val, lvl: i64, env: Val, stbl: Val, kw: Val, tpset: 
     }
 }
 
-/// Render a `(trait ...)` declaration as a Kotlin `interface`.
+/// Render a `(trait ...)` declaration as a Kotlin `interface` (dispatching Wave-T15 traits to multi-param/assoc interfaces).
 // local
 fn xar_kt_render_trait_env(f: Val, lvl: i64, env: Val, stbl: Val) -> String {
-    let (traw, tyvar) = xar_trait_hdr(f);
-    let kw = xar_env_kw(env);
-    let pad = xar_kt_indent(lvl);
-    let tname = xar_kt_lookup_pascal(traw, env, stbl, kw);
-    let tv = (if (tyvar == "") { "" } else { xar_kt_pascal_ident(tyvar, kw) });
-    let tpset = (if (tyvar == "") { None } else { map_put(HashMap::new(), tyvar, tv) });
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
-    concat(pad, "interface ", tname, (if (tv == "") { "" } else { concat("<", tv, ">") }), " {\n", xar_kt_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None), pad, "}\n\n")
+    if al_truthy(&(xar_t15_trait_p(f))) {
+        xar_t15_kt_render_trait(f, lvl, env, stbl)
+    } else {
+        let (traw, tyvar) = xar_trait_hdr(f);
+        let kw = xar_env_kw(env);
+        let pad = xar_kt_indent(lvl);
+        let tname = xar_kt_lookup_pascal(traw, env, stbl, kw);
+        let tv = (if (tyvar == "") { "" } else { xar_kt_pascal_ident(tyvar, kw) });
+        let tpset = (if (tyvar == "") { None } else { map_put(HashMap::new(), tyvar, tv) });
+        let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+        concat(pad, "interface ", tname, (if (tv == "") { "" } else { concat("<", tv, ">") }), " {\n", xar_kt_trait_methods(xar_trait_methods(f), al_wrap((lvl + 1)), env, stbl_tp, kw, tpset, None), pad, "}\n\n")
+    }
 }
 
-/// Render an `(impl ...)` block in Kotlin as a commented group of functions implementing the trait.
+/// Render an `(impl ...)` block in Kotlin (dispatching Wave-T15 impls to witness `object` or generic `class` declarations).
 // local
 fn xar_kt_render_impl_env(f: Val, lvl: i64, env: Val, stbl: Val) -> String {
-    let (traw, ty) = xar_impl_hdr(f);
-    let pad = xar_kt_indent(lvl);
-    let hdr = concat(pad, "// impl (", xar_sanitize_comment(concat(traw, " ", xar_ty_expr_label(ty)), None), ")\n");
-    concat(hdr, xar_kt_render_impl_bodies(xar_impl_members(f), lvl, env, stbl, None))
+    if al_truthy(&(xar_t15_impl_p(f, env, stbl))) {
+        xar_t15_kt_render_impl(f, lvl, env, stbl)
+    } else {
+        let (traw, ty) = xar_impl_hdr(f);
+        let pad = xar_kt_indent(lvl);
+        let hdr = concat(pad, "// impl (", xar_sanitize_comment(concat(traw, " ", xar_ty_expr_label(ty)), None), ")\n");
+        concat(hdr, xar_kt_render_impl_bodies(xar_impl_members(f), lvl, env, stbl, None))
+    }
 }
 
 /// Render each method of an `(impl ...)` block as a Kotlin `fun`.
@@ -1867,7 +1900,8 @@ fn xar_kt_prescan_extras(forms: Val, mod_pfx: Val, kw: Val, stbl: Val) -> Val {
                 };
                 let s1 = (if al_truthy(&(is_b)) { xar_kt_put_in(stbl, "__kt_bfns", fkey, true) } else { stbl });
                 let s2 = (if al_truthy(&(is_s)) { xar_kt_put_in(s1, "__kt_sfns", fkey, true) } else { s1 });
-                xar_kt_prescan_extras(rem, mod_pfx, kw, s2)
+                let s3 = (if al_truthy(&(has_ret)) { map_put(s2, concat("__t15_ret_", fkey), raw_ret) } else { s2 });
+                xar_kt_prescan_extras(rem, mod_pfx, kw, s3)
             } else if (al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) &&
                 (flen >= 2) &&
                 (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {

@@ -116,12 +116,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -162,7 +186,7 @@ func xaDwsPlen(xs any, n any) any {
 // mostly do not.
 func xaDwsKey(form any) any {
 	return []any{
-		func() any { if symbolp(alHead(form)) { return symbolToString(alHead(form)) }; return "" }(),
+		func() any { if symbolp(alHead(form)) { return alStr(alHead(form)) }; return "" }(),
 		xaDwsPlen(form, 0),
 		xaDwsSig(alTail(form), 4, nil),
 	}
@@ -179,7 +203,7 @@ func xaDwsSig(xs any, k any, acc any) any {
 			alWrap((k - 1)),
 			alCons(func() any {
 				if symbolp(x) {
-					return alCat(symbolToString(x), " ")
+					return alCat(alStr(x), " ")
 				} else if numberp(x) {
 					return alCat(alStr(x), " ")
 				} else if pairp(x) {
@@ -272,7 +296,7 @@ func xaDwsLineAt(s any, from any, to any, line any) any {
 // Lowercased name of a symbol, or nil.
 func xaDwsSymName(x any) any {
 	if symbolp(x) {
-		return stringDowncase(symbolToString(x))
+		return stringDowncase(alStr(x))
 	} else {
 		return nil
 	}
@@ -846,7 +870,7 @@ func xaDwsX64LabelLoop(xs any, dm any, fl any, cur any, k any, acc any) any {
 					fl,
 					src,
 					alWrap((k + 1)),
-					alCons(ins, alCons([]any{0, xaDwJoin([]any{"xdbg_", fl, "_", numberToString(k), "_", numberToString(src)})}, acc)),
+					alCons(ins, alCons([]any{0, xaDwJoin([]any{"xdbg_", fl, "_", alStr(k), "_", alStr(src)})}, acc)),
 				)
 			}
 		}

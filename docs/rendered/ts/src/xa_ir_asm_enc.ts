@@ -765,7 +765,7 @@ export function xaLblGetVal(lbl: unknown, tbl: unknown): unknown {
   } else if (pairp(tbl)) {
     return xaAlistGetVal(lbl, tbl);
   } else {
-    return tbl.get(lbl);
+    return (tbl.get(lbl) ?? null);
   }
 }
 
@@ -3645,7 +3645,7 @@ export function xaStreamResolveRelsRev(rrels: unknown, last: unknown, cvbase: un
     const fwdIdx = al_wrap((last - head(rent)));
     const el = tail(rent);
     const lbl = head(el);
-    const dst = tbl.get(lbl);
+    const dst = (tbl.get(lbl) ?? null);
     if ((dst === null)) {
       throw new Error(("Unknown x86 label: " + xaGasLbl(lbl)));
     } else {
@@ -4173,7 +4173,7 @@ function xaObjX64EncMovdquXrip(ins: unknown, pos: unknown, sz: unknown, textM: u
   const mrm = xaModrm(0n, xaRegLo(x), 5n);
   const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
   const localP = (al_eq(skind, sym("text")) && al_bool((!stringp(lbl))));
-  const disp = (al_truthy(localP) ? al_wrap((textM.get(lbl) - al_wrap((pos + sz)))) : 0n);
+  const disp = (al_truthy(localP) ? al_wrap(((textM.get(lbl) ?? null) - al_wrap((pos + sz)))) : 0n);
   const pfx = ((hi === 1n) ? xaPk5(243n, 68n, 15n, 111n, mrm) : xaPk4(243n, 15n, 111n, mrm));
   const nb = cons(xaPkU32(disp), cons(pfx, bytesAcc));
   const nr = (
@@ -4208,7 +4208,7 @@ export function xaObjX64Pass2Code(insts: unknown, pos: unknown, textM: unknown, 
       {
         const lbl = nth(1n, ins);
         if (textM.has(lbl)) {
-          return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncRel5Dst(((op === 9n) ? 232n : 233n), lbl, textM.get(lbl), pos, bytesAcc), relsAcc);
+          return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncRel5Dst(((op === 9n) ? 232n : 233n), lbl, (textM.get(lbl) ?? null), pos, bytesAcc), relsAcc);
         } else if (extM.has(lbl)) {
           return xaObjX64Pass2Code(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, cons(xaPk1U32(((op === 9n) ? 232n : 233n), 0n), bytesAcc), cons([al_wrap((pos + 1n)), sym("x64-plt32"), sym("ext"), lbl, 0n, al_wrap((pos + 5n))], relsAcc));
         } else {
@@ -4220,7 +4220,7 @@ export function xaObjX64Pass2Code(insts: unknown, pos: unknown, textM: unknown, 
       case 8n:
       {
         const lbl = ((op === 8n) ? nth(1n, ins) : nth(2n, ins));
-        const dst = textM.get(lbl);
+        const dst = (textM.get(lbl) ?? null);
         if ((dst === null)) {
           throw new Error(("xa-emit-x64-obj-bundle: undefined intra-text branch target: " + lbl));
         } else {
@@ -4267,7 +4267,7 @@ export function xaObjX64Pass2Code(insts: unknown, pos: unknown, textM: unknown, 
         })();
         const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
         const localP = (al_eq(skind, sym("text")) && al_bool((!stringp(lbl))));
-        const disp = (al_truthy(localP) ? al_wrap((textM.get(lbl) - al_wrap((pos + 7n)))) : 0n);
+        const disp = (al_truthy(localP) ? al_wrap(((textM.get(lbl) ?? null) - al_wrap((pos + 7n)))) : 0n);
         const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), disp), bytesAcc);
         const nr = (
           al_truthy(localP)
@@ -4383,7 +4383,7 @@ export function xaObjX64ResolveGlobals(gdefs: unknown, symM: unknown, acc: unkno
     if (pairp(g)) {
       return xaObjX64ResolveGlobals(tail(gdefs), symM, cons(g, acc));
     } else {
-      const hit = symM.get(g);
+      const hit = (symM.get(g) ?? null);
       if ((hit === null)) {
         throw new Error(("xa-emit-x64-obj-bundle: exported global symbol not defined: " + al_str(g)));
       } else {
@@ -4410,7 +4410,7 @@ export function xaObjX64ApplySymNames(syms: unknown, nameM: unknown, acc: unknow
     return reverse(acc);
   } else {
     const s = head(syms);
-    const hit = ((nameM === null) ? null : nameM.get(nth(0n, s)));
+    const hit = ((nameM === null) ? null : (nameM.get(nth(0n, s)) ?? null));
     return xaObjX64ApplySymNames(tail(syms), nameM, cons((stringp(hit) ? [nth(0n, s), nth(1n, s), nth(2n, s), nth(3n, s), nth(4n, s), hit] : s), acc));
   }
 }
@@ -4601,7 +4601,7 @@ export function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unkno
       {
         const lbl = nth(1n, ins);
         if (textM.has(lbl)) {
-          return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncRel5Dst(((op === 9n) ? 232n : 233n), lbl, textM.get(lbl), pos, bytesAcc), relsAcc, tcR15P, win64P);
+          return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, xaEncRel5Dst(((op === 9n) ? 232n : 233n), lbl, (textM.get(lbl) ?? null), pos, bytesAcc), relsAcc, tcR15P, win64P);
         } else if (extM.has(lbl)) {
           return xaObjX64Pass2CodeOpts(tail(insts), al_wrap((pos + sz)), textM, dataM, bssM, extM, cons(xaPk1U32(((op === 9n) ? 232n : 233n), 0n), bytesAcc), cons([al_wrap((pos + 1n)), sym("x64-plt32"), sym("ext"), lbl, 0n, al_wrap((pos + 5n))], relsAcc), tcR15P, win64P);
         } else {
@@ -4613,7 +4613,7 @@ export function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unkno
       case 8n:
       {
         const lbl = ((op === 8n) ? nth(1n, ins) : nth(2n, ins));
-        const dst = textM.get(lbl);
+        const dst = (textM.get(lbl) ?? null);
         if ((dst === null)) {
           throw new Error(("xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: " + lbl));
         } else {
@@ -4660,7 +4660,7 @@ export function xaObjX64Pass2CodeOpts(insts: unknown, pos: unknown, textM: unkno
         })();
         const skind = xaObjX64ClassifyLbl(lbl, textM, dataM, bssM, extM);
         const localP = (al_eq(skind, sym("text")) && al_bool((!stringp(lbl))));
-        const disp = (al_truthy(localP) ? al_wrap((textM.get(lbl) - al_wrap((pos + 7n)))) : 0n);
+        const disp = (al_truthy(localP) ? al_wrap(((textM.get(lbl) ?? null) - al_wrap((pos + 7n)))) : 0n);
         const nb = cons(xaPk3U32(xaRexW1(xaRegHi(r), 0n), opc, xaModrm(0n, xaRegLo(r), 5n), disp), bytesAcc);
         const nr = (
           al_truthy(localP)

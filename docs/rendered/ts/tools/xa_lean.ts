@@ -348,9 +348,9 @@ export function xaCliMain(): unknown {
       }
     } else {
       const opts = tail(pres);
-      if (al_truthy(opts.get("help"))) {
+      if (al_truthy((opts.get("help") ?? null))) {
         return xalPrintHelp();
-      } else if (al_truthy(opts.get("self-test"))) {
+      } else if (al_truthy((opts.get("self-test") ?? null))) {
         return xalRunSelfTest(opts);
       } else {
         return xalRunExtractFile(opts);

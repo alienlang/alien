@@ -19,22 +19,25 @@ xa_gtyp_eff_claim_neg_p(T0, Subst) ->
 xa_gtyp_any_claim_push(A, B, Rem) ->
     case (al_null((is_list(A) andalso A =/= [])) orelse al_null((is_list(B) andalso B =/= []))) of
         true -> Rem;
-        false -> case ((al_car(A) =:= "fn") andalso
-            (al_car(B) =:= "fn") andalso
-            (xa_list_len(al_nth(1, A)) =:= xa_list_len(al_nth(1, B)))) of
-            true -> al_cons(al_cons(al_nth(2, A), al_nth(2, B)), xa_gtyp_push_pairs(al_nth(1, A), al_nth(1, B), Rem));
-            false -> case (((al_car(A) =:= "g") orelse (al_car(A) =:= "m")) andalso
-                ((al_car(B) =:= "g") orelse (al_car(B) =:= "m")) andalso
-                (al_nth(1, A) =:= al_nth(1, B)) andalso
-                (xa_list_len(al_nth(2, A)) =:= xa_list_len(al_nth(2, B)))) of
-                true -> xa_gtyp_push_pairs(al_nth(2, A), al_nth(2, B), Rem);
-                false -> case ((al_car(A) =:= "?") andalso (al_car(B) =:= "?")) of
-                    true -> al_cons(al_cons(al_nth(1, A), al_nth(1, B)), Rem);
-                    false -> case ((al_car(A) =:= "vn") andalso (al_car(B) =:= "vn")) of
-                        true -> al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem);
-                        false -> case ((al_car(A) =:= "u") andalso (al_car(B) =:= "u")) of
-                            true -> [al_cons(al_nth(1, A), al_nth(1, B)) | al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem)];
-                            false -> Rem
+        false -> case (al_truthy(xa_gtrec_term_p(A)) andalso al_truthy(xa_gtrec_term_p(B))) of
+            true -> xa_gtrec_claim_pairs(A, B, Rem);
+            false -> case ((al_car(A) =:= "fn") andalso
+                (al_car(B) =:= "fn") andalso
+                (xa_list_len(al_nth(1, A)) =:= xa_list_len(al_nth(1, B)))) of
+                true -> al_cons(al_cons(al_nth(2, A), al_nth(2, B)), xa_gtyp_push_pairs(al_nth(1, A), al_nth(1, B), Rem));
+                false -> case (((al_car(A) =:= "g") orelse (al_car(A) =:= "m")) andalso
+                    ((al_car(B) =:= "g") orelse (al_car(B) =:= "m")) andalso
+                    (al_nth(1, A) =:= al_nth(1, B)) andalso
+                    (xa_list_len(al_nth(2, A)) =:= xa_list_len(al_nth(2, B)))) of
+                    true -> xa_gtyp_push_pairs(al_nth(2, A), al_nth(2, B), Rem);
+                    false -> case ((al_car(A) =:= "?") andalso (al_car(B) =:= "?")) of
+                        true -> al_cons(al_cons(al_nth(1, A), al_nth(1, B)), Rem);
+                        false -> case ((al_car(A) =:= "vn") andalso (al_car(B) =:= "vn")) of
+                            true -> al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem);
+                            false -> case ((al_car(A) =:= "u") andalso (al_car(B) =:= "u")) of
+                                true -> [al_cons(al_nth(1, A), al_nth(1, B)) | al_cons(al_cons(al_nth(2, A), al_nth(2, B)), Rem)];
+                                false -> Rem
+                            end
                         end
                     end
                 end

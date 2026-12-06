@@ -509,10 +509,10 @@ export namespace acr_qos {
   function qosQRemoveFor<A, R>(q: QosQueue<A, R>, id: bigint, owner: Pid<QosReply<R>> | null): [QosTask<A, R> | null, QosQueue<A, R>] {
     const all = append(qosqueueFront(q), reverse(qosqueueBack(q)));
     const hit = qosTakeIdFor(all, id, owner, null);
-    if ((head(hit) === null)) {
+    if ((hit[0] === null)) {
       return cons(null, q);
     } else {
-      return cons(head(hit), makeQosqueue(tail(hit), null, al_wrap((qosqueueN(q) - 1n))));
+      return cons(hit[0], makeQosqueue(hit[1], null, al_wrap((qosqueueN(q) - 1n))));
     }
   }
 
@@ -746,7 +746,7 @@ export namespace acr_qos {
     const st = qosStNorm(st0);
     const now = sysTimeNs();
     const pick = (al_eq(cls, sym(":any")) ? qosPickLane(st, now) : cons(cls, sym(":strict")));
-    const lane0 = head(pick);
+    const lane0 = pick[0];
     if ((lane0 === null)) {
       return qosParkIdle(st, w, cls);
     } else {
@@ -758,7 +758,7 @@ export namespace acr_qos {
       } else {
         const st1 = qosStSetQueue(st, lane, qosQPop(q));
         const others = (al_eq(lane, sym(":high")) ? al_wrap((qosqueueN(qosstNm(st1)) + qosqueueN(qosstLo(st1)))) : (al_eq(lane, sym(":normal")) ? qosqueueN(qosstLo(st1)) : 0n));
-        const reason = tail(pick);
+        const reason = pick[1];
         const streak = ((!(al_eq(cls, sym(":any")))) ? qosstStreak(st1) : ((al_eq(reason, sym(":strict")) && (others > 0n)) ? al_wrap((qosstStreak(st1) + 1n)) : 0n));
         const ctr0 = qosstCtr(st1);
         const ctr = (al_eq(reason, sym(":aged")) ? qosBump(ctr0, "aged", 1n) : (al_eq(reason, sym(":burst")) ? qosBump(ctr0, "burst", 1n) : ctr0));
@@ -891,7 +891,7 @@ export namespace acr_qos {
     const from = qostaskReplyTo(task);
     const st = qosStSetIds(qosStBump(st0, ("submitted." + qosLaneKey(lane))), id, qosstAbandoned(st0));
     const hit = qosFindIdle(st, lane);
-    const cls = head(hit);
+    const cls = hit[0];
     if (((cls === null) && (qosqueueN(qosStQueue(st, lane)) >= qosstCap(st)))) {
       qosSend(from, QosSubmitted(ref, id, null));
       qosSendFailed(task);
@@ -901,7 +901,7 @@ export namespace acr_qos {
       return qosStSetQueue(st, lane, qosQPush(qosStQueue(st, lane), task));
     } else {
       qosSend(from, QosSubmitted(ref, id, true));
-      const ws = tail(hit);
+      const ws = hit[1];
       const st2 = qosStSetWorkers(st, mapPut(qosstIdle(st), cls, tail(ws)), qosstBusy(st), qosstClasses(st));
       return qosDispatch(st2, head(ws), task, sysTimeNs());
     }
@@ -911,16 +911,16 @@ export namespace acr_qos {
   // local
   function qosRemoveAnyFor<A, R>(st: QosSt<A, R>, id: bigint, owner: Pid<QosReply<R>> | null): [QosTask<A, R> | null, QosSt<A, R>] {
     const h = qosQRemoveFor(qosstHi(st), id, owner);
-    if ((!(head(h) === null))) {
-      return cons(head(h), qosStSetQueue(st, sym(":high"), tail(h)));
+    if ((!(h[0] === null))) {
+      return cons(h[0], qosStSetQueue(st, sym(":high"), h[1]));
     } else {
       const n = qosQRemoveFor(qosstNm(st), id, owner);
-      if ((!(head(n) === null))) {
-        return cons(head(n), qosStSetQueue(st, sym(":normal"), tail(n)));
+      if ((!(n[0] === null))) {
+        return cons(n[0], qosStSetQueue(st, sym(":normal"), n[1]));
       } else {
         const l = qosQRemoveFor(qosstLo(st), id, owner);
-        if ((!(head(l) === null))) {
-          return cons(head(l), qosStSetQueue(st, sym(":low"), tail(l)));
+        if ((!(l[0] === null))) {
+          return cons(l[0], qosStSetQueue(st, sym(":low"), l[1]));
         } else {
           return cons(null, st);
         }
@@ -936,7 +936,7 @@ export namespace acr_qos {
   // local
   function qosReprio<A, R>(st: QosSt<A, R>, id: bigint, lane: string, from: Pid<QosReply<R>>): [string, QosSt<A, R>] {
     const rm = qosRemoveAnyFor(st, id, from);
-    const found = head(rm);
+    const found = rm[0];
     if ((found === null)) {
       return cons(sym(":missing"), st);
     } else if (al_eq(qostaskLane(found), lane)) {
@@ -944,7 +944,7 @@ export namespace acr_qos {
     } else if ((qosqueueN(qosStQueue(st, lane)) >= qosstCap(st))) {
       return cons(sym(":capped"), qosStBump(st, "reprio_rejected"));
     } else {
-      const st1 = qosStBump(tail(rm), "reprioritized");
+      const st1 = qosStBump(rm[1], "reprioritized");
       const moved = makeQostask(
         qostaskId(found),
         lane,
@@ -962,7 +962,7 @@ export namespace acr_qos {
     if ((ws === null)) {
       return null;
     } else if (al_truthy((() => {
-      const tsk = busy.get(head(ws));
+      const tsk = (busy.get(head(ws)) ?? null);
       return (al_bool((qostaskId(tsk) === id)) && al_equal(qostaskReplyTo(tsk), owner));
     })())) {
       return true;
@@ -1023,8 +1023,8 @@ export namespace acr_qos {
   /** @caps (!actors !try) */
   function qosComplete<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>, id: bigint, v: R, wait: bigint, run: bigint): [boolean, QosSt<A, R>] {
     const busy = qosstBusy(st);
-    if ((busy.has(w) && (qostaskId(busy.get(w)) === id))) {
-      const tk = busy.get(w);
+    if ((busy.has(w) && (qostaskId((busy.get(w) ?? null)) === id))) {
+      const tk = (busy.get(w) ?? null);
       const abd = qosstAbandoned(st);
       const lane = qostaskLane(tk);
       if (abd.has(id)) {
@@ -1050,7 +1050,7 @@ export namespace acr_qos {
   function qosFailBusy<A, R>(st: QosSt<A, R>, w: Pid<QosWorkerCmd<A, R>>): QosSt<A, R> {
     const busy = qosstBusy(st);
     if (busy.has(w)) {
-      const tk = busy.get(w);
+      const tk = (busy.get(w) ?? null);
       const id = qostaskId(tk);
       const abd = qosstAbandoned(st);
       if (abd.has(id)) {
@@ -1104,9 +1104,9 @@ export namespace acr_qos {
   /** @caps (!actors !try) */
   function qosOnCancel<A, R>(st: QosSt<A, R>, ref: bigint, id: bigint, from: Pid<QosReply<R>>): QosSt<A, R> {
     const rm = qosRemoveAnyFor(st, id, from);
-    if ((!(head(rm) === null))) {
+    if ((!(rm[0] === null))) {
       qosSend(from, QosCancelAck(ref, sym(":removed")));
-      return qosStBump(tail(rm), "canceled");
+      return qosStBump(rm[1], "canceled");
     } else if (al_truthy(qosBusyIdForP(mapKeys(qosstBusy(st)), qosstBusy(st), id, from))) {
       qosSend(from, QosCancelAck(ref, sym(":abandoned")));
       return qosStSetIds(st, qosstSeq(st), mapPut(qosstAbandoned(st), id, true));
@@ -1177,7 +1177,7 @@ export namespace acr_qos {
     if ((xs === null)) {
       return true;
     } else {
-      qosSend(tail(head(xs)), QosStopAck(head(head(xs)), clean));
+      qosSend(head(xs)[1], QosStopAck(head(xs)[0], clean));
       return qosAckStoppers(tail(xs), clean);
     }
   }
@@ -1260,11 +1260,7 @@ export namespace acr_qos {
       const wait = __xar_msg.waitNs;
       const run = __xar_msg.runNs;
       const c = qosComplete(st, w, id, v, wait, run);
-      return qosSchedLoop(me, workerFn, (
-        al_truthy(head(c))
-          ? qosAssign(tail(c), w, al_map_get_or(qosstClasses(st), w, sym(":any")))
-          : tail(c)
-      ));
+      return qosSchedLoop(me, workerFn, (al_truthy(c[0]) ? qosAssign(c[1], w, al_map_get_or(qosstClasses(st), w, sym(":any"))) : c[1]));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosSetPrio")) {
       const ref = __xar_msg.ref;
@@ -1272,9 +1268,9 @@ export namespace acr_qos {
       const lane = __xar_msg.lane;
       const from = __xar_msg.replyTo;
       const rp = qosReprio(st, id, qosLaneNorm(lane), from);
-      const out = head(rp);
+      const out = rp[0];
       qosSend(from, QosPrioAck(ref, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
-      return qosSchedLoop(me, workerFn, (al_eq(out, sym(":moved")) ? qosPump(tail(rp)) : tail(rp)));
+      return qosSchedLoop(me, workerFn, (al_eq(out, sym(":moved")) ? qosPump(rp[1]) : rp[1]));
     }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "QosCancel")) {
       const ref = __xar_msg.ref;
@@ -1306,7 +1302,7 @@ export namespace acr_qos {
     if ((isPair(__xar_msg) && (head(__xar_msg) === sym("exit")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
       const dead = head(tail(__xar_msg));
       if ((al_truthy(pidp(dead)) && qosstClasses(st).has(dead))) {
-        const cls = qosstClasses(st).get(dead);
+        const cls = (qosstClasses(st).get(dead) ?? null);
         const st1 = qosForgetWorker(qosFailBusy(st, dead), dead);
         return qosSchedLoop(me, workerFn, qosAddWorkers(st1, me, workerFn, cls, 1n));
       } else {
@@ -1563,10 +1559,10 @@ export namespace acr_qos {
       return null;
     } else {
       const w = qosAwaitLoop(sched, id, 25n, qosDeadline(timeoutMs));
-      const rep: QosReply<R> | null = tail(w);
+      const rep: QosReply<R> | null = w[1];
       if ((!(rep === null))) {
         return qosReplyVal(rep);
-      } else if (al_eq(head(w), sym(":dead"))) {
+      } else if (al_eq(w[0], sym(":dead"))) {
         return null;
       } else {
         return qosCallAbandon(sched, id);
@@ -2340,10 +2336,10 @@ export namespace acr_qos {
       return qosCsTerm(qosCsFlow(st1, null, ctr), c, true, qoschanstClosed(st1));
     } else {
       const pr = qosPrune(qosCsParked(st), who, 0n, null);
-      if ((head(pr) === 0n)) {
+      if ((pr[0] === 0n)) {
         return st;
       } else {
-        return qosCsBump(qosCsPark(st, tail(pr), null, al_wrap((qoschanstNpark(st) - head(pr)))), "pruned", head(pr));
+        return qosCsBump(qosCsPark(st, pr[1], null, al_wrap((qoschanstNpark(st) - pr[0]))), "pruned", pr[0]);
       }
     }
   }
@@ -2390,10 +2386,10 @@ export namespace acr_qos {
       const ref = __xar_msg.ref;
       const from = __xar_msg.replyTo;
       const hit = qosUnpark(qosCsParked(st), ref, from, null);
-      qosSend(from, QosRCancelAck(ref, head(hit)));
-      if (al_truthy(head(hit))) {
+      qosSend(from, QosRCancelAck(ref, hit[0]));
+      if (al_truthy(hit[0])) {
         qosSend(qoschanstWatcher(st), QosUnwatch(from));
-        return qosChanNext(qosCsBump(qosCsPark(st, tail(hit), null, al_wrap((qoschanstNpark(st) - 1n))), "timeouts", 1n));
+        return qosChanNext(qosCsBump(qosCsPark(st, hit[1], null, al_wrap((qoschanstNpark(st) - 1n))), "timeouts", 1n));
       } else {
         return qosChanNext(st);
       }
@@ -2671,8 +2667,8 @@ export namespace acr_qos {
   /** @caps (!io !actors) */
   function qosSendSettle<V>(ch: Pid<QosChanCmd<V>>, ref: bigint, got: QosSendResult | null, acked: boolean): QosSendResult {
     const w = qosCwWait(ch, ref, 25n, -1n);
-    const rep = tail(w);
-    if (((!(al_eq(head(w), sym(":ok")))) || (rep === null))) {
+    const rep = w[1];
+    if (((!(al_eq(w[0], sym(":ok")))) || (rep === null))) {
       if ((got === null)) {
         return QosClosed();
       } else {
@@ -2710,8 +2706,8 @@ export namespace acr_qos {
   /** @caps (!io !actors) */
   function qosRecvSettle<V>(ch: Pid<QosChanCmd<V>>, ref: bigint, got: QosRecvResult<V> | null, acked: boolean): QosRecvResult<V> {
     const w = qosCwWait(ch, ref, 25n, -1n);
-    const rep = tail(w);
-    if (((!(al_eq(head(w), sym(":ok")))) || (rep === null))) {
+    const rep = w[1];
+    if (((!(al_eq(w[0], sym(":ok")))) || (rep === null))) {
       if ((got === null)) {
         return QosRecvClosed();
       } else {
@@ -2782,11 +2778,11 @@ export namespace acr_qos {
     const ref = qosFreshRef();
     send(ch, QosPut(ref, x, true, me));
     const w = qosCwWait(ch, ref, 25n, qosDeadline(timeoutMs));
-    if (al_eq(head(w), sym(":timeout"))) {
+    if (al_eq(w[0], sym(":timeout"))) {
       send(ch, QosPutCancel(ref, me));
       return qosSendSettle(ch, ref, null, null);
     } else {
-      return qosSentOf(tail(w));
+      return qosSentOf(w[1]);
     }
   }
 
@@ -2801,11 +2797,11 @@ export namespace acr_qos {
     const ref = qosFreshRef();
     send(ch, QosTake(ref, al_bool((!(timeoutMs === 0n))), me));
     const w = qosCwWait(ch, ref, 25n, ((timeoutMs > 0n) ? qosDeadline(timeoutMs) : -1n));
-    if (al_eq(head(w), sym(":timeout"))) {
+    if (al_eq(w[0], sym(":timeout"))) {
       send(ch, QosTakeCancel(ref, me));
       return qosRecvSettle(ch, ref, null, null);
     } else {
-      return qosItemOf(tail(w));
+      return qosItemOf(w[1]);
     }
   }
 

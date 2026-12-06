@@ -117,11 +117,36 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -131,7 +156,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // One-byte string.
 func xaDwU8(v any) any {
@@ -816,7 +841,7 @@ func xaDwLamOwners(lbls any, m any) any {
 
 // Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
 func xaDwLamKey(pfx any, idx any) any {
-	return alCat(pfx, numberToString(idx))
+	return alCat(pfx, alStr(idx))
 }
 
 // Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
@@ -840,7 +865,7 @@ func xaDwUserName(lbl any, fidn any, lamo any) any {
 		if (idx == nil) {
 			return nil
 		} else {
-			return alCat(func() any { if (owner == nil) { return "lambda" }; return owner }(), alCat(".lambda", numberToString(idx)))
+			return alCat(func() any { if (owner == nil) { return "lambda" }; return owner }(), alCat(".lambda", alStr(idx)))
 		}
 	} else if alTruthy(xaDwPrefixP(lbl, "xfn_")) {
 		fid := xaDwDigits(lbl, 4)

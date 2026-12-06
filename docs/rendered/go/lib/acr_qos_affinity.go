@@ -113,11 +113,57 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_qos_affinity
 
@@ -207,12 +253,12 @@ func qosCpuNum(s string, i int64, n int64, acc int64, any_2 bool) struct{ Head i
 	if ((i < n) && (alAt(s, i) >= 48) && (alAt(s, i) <= 57)) {
 		v := alWrap((alWrap((acc * 10)) + alWrap((alAt(s, i) - 48))))
 		if (v > qosCpuIdMax()) {
-			return alCons(-1, i)
+			return struct{ Head int64; Tail int64 }{Head: -1, Tail: i}
 		} else {
 			return qosCpuNum(s, alWrap((i + 1)), n, v, true)
 		}
 	} else {
-		return alCons(func() any { if alTruthy(any_2) { return acc }; return -1 }(), i)
+		return struct{ Head int64; Tail int64 }{Head: func() any { if alTruthy(any_2) { return acc }; return -1 }(), Tail: i}
 	}
 }
 
@@ -275,7 +321,7 @@ func qosMerge(a []int64, b []int64, acc []int64) []int64 {
 // local
 func qosSplit(xs []int64, a []int64, b []int64) struct{ Head []int64; Tail []int64 } {
 	if (xs == nil) {
-		return alCons(a, b)
+		return struct{ Head []int64; Tail []int64 }{Head: a, Tail: b}
 	} else {
 		return qosSplit(alTail(xs), alCons(alHead(xs), b), a)
 	}
@@ -413,7 +459,7 @@ func qosReadProc(path string) *string {
 		},
 	)
 	if (vecp(r) && alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1))) {
-		return alAt(r, 1)
+		return alNarrow[*string](alAt(r, 1))
 	} else {
 		panic("non-exhaustive")
 	}

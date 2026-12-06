@@ -226,6 +226,8 @@ export function xaAirLCmodPrimGuardExpr(varSym: unknown, pt: unknown): unknown {
 export function xaAirLCmodStructGuardNonopt(varSym: unknown, pt: unknown, cmod: unknown): unknown {
   if ((!stringp(pt))) {
     return null;
+  } else if (al_truthy(xaTypRecCodeP(pt))) {
+    return xaRecPredCall(varSym, pt, cmod);
   } else if (al_truthy(xaSymLitP(pt))) {
     return xaSymGuardAst(varSym, xaSymLitName(pt));
   } else if ((!(xaAirLVnSpec(pt) === null))) {
@@ -589,6 +591,10 @@ export function xaAirLCmodGuardReservedNames(): XaAirLStrList {
     "__xa_b_i32-vecp",
     "__xa_b_u8-vecp",
     "__xa_b_len",
+    "__xa_b_map-has",
+    "__xa_b_map-get",
+    "__xa_b_map-len",
+    "__xa_b_fx+",
     "__xa_b_error",
     "and",
     "or",
@@ -597,6 +603,7 @@ export function xaAirLCmodGuardReservedNames(): XaAirLStrList {
     "quote",
     "__air_ret",
     "__air_tag",
+    "__air_rv",
     "__air_pcnt",
     "__air_pshf",
     "__air_proot",
@@ -675,6 +682,7 @@ export function xaAirLCmodTypeSymName(tc: unknown, allowbig: unknown): unknown {
     return null;
   } else if (stringp(tc)) {
     if ((((al_len(tc) >= 7n) && al_equal(al_sub(tc, 0n, 7n), "struct:")) ||
+      al_truthy(xaTypRecCodeP(tc)) ||
       ((al_len(tc) >= 4n) && al_equal(al_sub(tc, 0n, 4n), "adt:")) ||
       ((al_len(tc) >= 5n) && al_equal(al_sub(tc, 0n, 4n), "tup:")) ||
       ((al_len(tc) >= 5n) && al_equal(al_sub(tc, 0n, 4n), "opt:")))) {
@@ -748,6 +756,8 @@ export function xaAirLCmodStructRetGuardNonopt(pt: unknown, cmod: unknown): unkn
     return null;
   } else if (al_truthy(xaSymLitP(pt))) {
     return [sym("symlit"), xaSymLitName(pt)];
+  } else if (al_truthy(xaTypRecCodeP(pt))) {
+    return [sym("rec"), xaRecCodeCanon(pt), xaRecPredName(pt, cmod)];
   } else if (al_equal(pt, "pvec")) {
     return [sym("pvec")];
   } else if (al_equal(pt, "future")) {
@@ -874,6 +884,10 @@ export function xaAirLCmodGuardRetType(fname: unknown, rtype: unknown, cmod: unk
     return rtype;
   } else if (al_truthy(xaSymLitP(rtype))) {
     return "sym";
+  } else if (al_truthy(xaTypRecCodeP(rtype))) {
+    return "map";
+  } else if ((stringp(rtype) && (al_len(rtype) >= 8n) && al_equal(al_sub(rtype, 0n, 8n), "opt:rec:"))) {
+    return "opt:map";
   } else if ((al_truthy(xaAirLTyOrP(rtype)) ||
     al_truthy(xaAirLTyOptP(rtype)) ||
     (stringp(rtype) && (al_len(rtype) >= 5n) && al_equal(al_sub(rtype, 0n, 4n), "opt:")))) {
@@ -926,7 +940,7 @@ export function xaAirLCmodBuildDef(fname: unknown, frec: unknown, cmod: unknown,
         ? body3r
         : (() => {
           const rp = xaAirLCmodRevParamTypes(useParams, ptypes, null, null);
-          return xaAirLCmodWrapParamGuardsRev(head(rp), tail(rp), body3r, cmod);
+          return xaAirLCmodWrapParamGuardsRev(rp[0], rp[1], body3r, cmod);
         })()
     );
     const body = xaAirLStripContracts(body4);
@@ -1124,8 +1138,8 @@ export function xaAirLCmodParseOpts(opts: unknown): unknown {
   } else if (al_eq(opts, true)) {
     return ["module", true, null];
   } else if (mapp(opts)) {
-    const mn = opts.get("mod-name");
-    return [(stringp(mn) ? mn : "module"), opts.get("pure-clo"), opts.get("ext-sigs")];
+    const mn = (opts.get("mod-name") ?? null);
+    return [(stringp(mn) ? mn : "module"), (opts.get("pure-clo") ?? null), (opts.get("ext-sigs") ?? null)];
   } else if (pairp(opts)) {
     if (symbolp(head(opts))) {
       return xaAirLCmodParsePlist(opts, "module", null, null);
@@ -1669,6 +1683,8 @@ export function xaAirLCwRetKind(nm: unknown, ctx: unknown): unknown {
 export function xaAirLCwRetDescKind(d: unknown): unknown {
   if (al_truthy(xaAirLGkSymlitP(d))) {
     return "symbol";
+  } else if (al_truthy(xaAirLGkRecP(d))) {
+    return "map";
   } else if ((al_truthy(xaAirLGkOrP(d)) && al_truthy(xaAirLCwAllSymlitP(tail(d))))) {
     return "symbol";
   } else {
@@ -3250,7 +3266,7 @@ export function xaAirLCwDroppedKst(rnames: unknown, cg: unknown, proofs: unknown
  */
 export function xaAirLCwRewrapBody(sgi: unknown, drops: unknown, cmod: unknown): unknown {
   const rp = xaAirLCmodRevParamTypes(nth(1n, sgi), xaVecnCwDropTypes(nth(2n, sgi), drops, null), null, null);
-  return xaAirLStripContracts(xaAirLCmodWrapParamGuardsRev(head(rp), tail(rp), nth(0n, sgi), cmod));
+  return xaAirLStripContracts(xaAirLCmodWrapParamGuardsRev(rp[0], rp[1], nth(0n, sgi), cmod));
 }
 
 /** True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`. */
@@ -4422,7 +4438,7 @@ export function xaAirLBceParams(ps: unknown, ge0s: unknown, lenks: unknown, grou
  * and resolve return arities.
  */
 export function xaAirLScanCmod(cmod0: unknown, topFn: unknown, extSigs: unknown): unknown {
-  const cmod = xaRstlLowerCmod(cmod0);
+  const cmod = xaRecCmodAddPreds(xaRstlLowerCmod(cmod0));
   const tfn = ((topFn === null) ? "xa_main" : ((stringp(topFn) && (al_len(topFn) > 0n)) ? topFn : (() => {
     const ts = xaAirIdentStr(topFn);
     if (stringp(ts)) {

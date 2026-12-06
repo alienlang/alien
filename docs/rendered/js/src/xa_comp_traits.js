@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 242 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 246 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -345,10 +345,36 @@ function xaTrTyShow(ty) {
 
 /**
  * Case-insensitive structural key of a type expression, the comparison used by every signature check. A
- * `(struct X)` reference left by alias expansion keys as `x`, the type it names.
+ * `(struct X)` reference left by alias expansion keys as `x`, the type it names, and every structural record keys
+ * in its canonical field order, so two spellings of one record type share one key.
  */
 function xaTrTyKey(ty) {
-  return stringDowncase(xaTrTyShow(xaTrUnstruct(ty, null)));
+  return stringDowncase(xaTrTyShow(xaTrUnstruct(xaTrRecCanon(ty), null)));
+}
+
+/**
+ * Canonical spelling of a type expression: every `(record ...)` inside it with its fields sorted by key label
+ * (`&open`, its row variable and `!record` kept, via Feature B's `xa-rec-sort-raw`); the identity when none.
+ */
+function xaTrRecCanon(ty) {
+  if (al_truthy(xaTrHasRecP([ty]))) {
+    return xaRecSortRaw(ty);
+  } else {
+    return ty;
+  }
+}
+
+/** Explicit-stack test for a `record` / `!record` head anywhere inside a type expression. */
+function xaTrHasRecP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else if ((pairp(head(stk)) === null)) {
+    return xaTrHasRecP(tail(stk));
+  } else if (al_truthy(xaRecTypeP(head(stk)))) {
+    return true;
+  } else {
+    return xaTrHasRecP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))));
+  }
 }
 
 /**
@@ -402,12 +428,20 @@ function xaTrTyIdent(ty) {
  * `(pair i64 str)` reads `pair_i64_str`. A `_` separator is the one byte a component may contain that a
  * z-encoded name may not, so two types of different nesting could in principle share a component;
  * `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
- * which keeps one generated helper from silently answering two targets. nil for a non-type shape.
+ * which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
+ * and the empty closed record `(record)` reads `record`. nil for a non-type shape.
  */
 function xaTrTyComp(ty) {
+  return xaTrTyComp1(xaTrRecCanon(ty));
+}
+
+/** Worker of `xa-tr-ty-comp` over an already canonical type expression. */
+function xaTrTyComp1(ty) {
   const nm = xaTrTyname(ty);
   if ((!(nm === null))) {
     return xaTrZenc(nm);
+  } else if ((al_truthy(xaRecTypeP(ty)) && (tail(ty) === null))) {
+    return xaTrZenc(stringDowncase(al_str(head(ty))));
   } else if ((pairp(ty) &&
     al_truthy(xaProperListP(ty)) &&
     symbolp(head(ty)) &&
@@ -426,7 +460,7 @@ function xaTrTyCompArgs(xs, acc) {
   } else if (((pairp(xs) === null) || (acc === null))) {
     return null;
   } else {
-    return xaTrTyCompArgs(tail(xs), xaTrTyCompJoin(acc, xaTrTyComp(head(xs))));
+    return xaTrTyCompArgs(tail(xs), xaTrTyCompJoin(acc, xaTrTyComp1(head(xs))));
   }
 }
 
@@ -519,7 +553,17 @@ function xaTrExpSeeded(ks, ctx) {
         ? ctx
         : (() => {
           const rec = tail(hit);
-          return xaAvlPut(k, [nth(0n, rec), nth(1n, rec), xaTrExpRecs(nth(2n, rec), nth(1n, rec), ctx, null)], ctx);
+          return xaAvlPut(
+            k,
+            cons(
+              nth(0n, rec),
+              cons(
+                nth(1n, rec),
+                cons(xaTrExpRecs(nth(2n, rec), xaTrmpTrecTps(rec), ctx, null), tail(tail(tail(rec))))
+              )
+            ),
+            ctx
+          );
         })()
     ));
   }
@@ -561,16 +605,18 @@ function xaTrExpRecs(recs, tp, ctx, acc) {
     return reverse(acc);
   } else {
     const r = head(recs);
+    const tvs = (pairp(tp) ? tp : [tp]);
     return xaTrExpRecs(tail(recs), tp, ctx, cons(
       [
         nth(0n, r),
         nth(1n, r),
-        xaTrExpParams(nth(2n, r), [tp], ctx, null),
-        xaTrExpTy(nth(3n, r), [tp], ctx),
+        xaTrExpParams(nth(2n, r), tvs, ctx, null),
+        xaTrExpTy(nth(3n, r), tvs, ctx),
         nth(4n, r),
         nth(5n, r),
         xaNthSafe(6n, r),
-        xaNthSafe(7n, r)
+        xaNthSafe(7n, r),
+        xaNthSafe(8n, r)
       ],
       acc
     ));
@@ -618,7 +664,9 @@ function xaTrHasBangP(x) {
 
 /** Substitutes one type-parameter name with a concrete type inside a declared type expression. */
 function xaTrSubstTp(ty, tp, tysym) {
-  if ((ty === null)) {
+  if ((tp === null)) {
+    return xaTrmpSubstMode(ty, tysym);
+  } else if ((ty === null)) {
     return ty;
   } else if (symbolp(ty)) {
     if (al_equal(stringDowncase(al_str(ty)), tp)) {
@@ -881,7 +929,7 @@ function xaTrParseMethod(m, tdisp, tp) {
   const params = xaTrParseParams(ps, mdisp, tdisp, null, null);
   const idx = xaTrDispIdx(params, tp, 0n);
   const _idx = (
-    (idx < 0n)
+    (al_truthy(tp) && (idx < 0n))
       ? (() => { throw new Error(("Trait error: method " + (mdisp + (" of trait " + (tdisp + (" must take a parameter of type " + tp)))))); })()
       : true
   );
@@ -1011,7 +1059,11 @@ function xaTrParseMethods(ms, tdisp, tp, ctx, seen, acc) {
         ? (() => { throw new Error(("Trait error: duplicate method " + (nth(1n, rec) + (" in trait " + tdisp)))); })()
         : true
     );
-    const hit = xaAvlGet(("m:" + mlow), ctx);
+    const hit = (
+      al_truthy(xaSbHasP(("at:" + mlow), ctx))
+        ? xaAvlGet(("at:" + mlow), ctx)
+        : xaAvlGet(("m:" + mlow), ctx)
+    );
     const _col = (
       (hit === null)
         ? true
@@ -1181,6 +1233,15 @@ function xaTrTraitDisp(tlow, ctx) {
 
 /** Validates one `(trait (Name a) [:super ...] (method ...) ...)` declaration into the shared trait table. */
 function xaTrAddTrait(f, ctx) {
+  if (al_truthy(xaTrmpTraitFormP(f))) {
+    return xaTrmpAddTrait(f, ctx);
+  } else {
+    return xaTrAddTrait1(f, ctx);
+  }
+}
+
+/** The Wave-T11 single-parameter path of `xa-tr-add-trait`. */
+function xaTrAddTrait1(f, ctx) {
   const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
   const _sh = (
     (al_truthy(xaProperListP(f)) &&
@@ -1192,6 +1253,7 @@ function xaTrAddTrait(f, ctx) {
   );
   const disp = al_str(head(hdr));
   const low = stringDowncase(disp);
+  const _sp = xaRecChkDeclName(disp);
   const tps = tail(hdr);
   const _np = (
     (pairp(tps) && (tail(tps) === null) && symbolp(head(tps)))
@@ -1211,7 +1273,9 @@ function xaTrAddTrait(f, ctx) {
       : true
   );
   const _nmok = (
-    (al_truthy(xaBuiltinTypeNameP(xaTrBaseName(low))) || (xaTrQualNameOkP(low) === null))
+    (al_truthy(xaBuiltinTypeNameP(xaTrBaseName(low))) ||
+      (xaTrQualNameOkP(low) === null) ||
+      al_truthy(xaDeclNameBadP(head(hdr))))
       ? (() => { throw new Error(("Trait error: invalid trait name " + disp)); })()
       : true
   );
@@ -1258,7 +1322,11 @@ function xaTrAddVariants(tlow, vars, tvs, ctx) {
     const v = head(vars);
     const vlow = (symbolp(v) ? stringDowncase(al_str(v)) : ((pairp(v) && symbolp(head(v))) ? stringDowncase(al_str(head(v))) : null));
     const ctx1 = ((vlow === null) ? ctx : xaAvlPut(("var:" + vlow), tlow, ctx));
-    const ctx2 = ((al_truthy(vlow) && pairp(v)) ? xaTrAddFields(vlow, tail(v), tvs, ctx1) : ctx1);
+    const ctx2 = (
+      (al_truthy(vlow) && pairp(v))
+        ? xaTrmpNoteFields(("vf:" + vlow), tlow, tvs, tail(v), xaTrAddFields(vlow, tail(v), tvs, ctx1))
+        : ctx1
+    );
     return xaTrAddVariants(tlow, tail(vars), tvs, ctx2);
   }
 }
@@ -1290,7 +1358,13 @@ function xaTrCollectTypes(forms, ctx) {
         const tvs = xaTrHdrTvs((pairp(nth(1n, f)) ? tail(nth(1n, f)) : null), null);
         const c1 = xaAvlPut(("ty:" + low), disp, ctx);
         const c2 = xaAvlPut(("tyn:" + low), xaListLen(tvs), xaAvlPut(("mk:make-" + low), low, c1));
-        return xaTrCollectTypes(tail(forms), xaTrAddFields(low, tail(tail(f)), tvs, c2));
+        return xaTrCollectTypes(tail(forms), xaTrmpNoteFields(
+          ("mkf:make-" + low),
+          low,
+          tvs,
+          tail(tail(f)),
+          xaTrAddFields(low, tail(tail(f)), tvs, c2)
+        ));
       } else if ((al_truthy(disp) && al_equal(hn, "data"))) {
         const low = stringDowncase(disp);
         const tvs = xaTrHdrTvs((pairp(nth(1n, f)) ? tail(nth(1n, f)) : null), null);
@@ -1302,6 +1376,8 @@ function xaTrCollectTypes(forms, ctx) {
       } else if ((al_equal(hn, "__xa_data_meta") && stringp(nth(1n, f)))) {
         const low = stringDowncase(nth(1n, f));
         return xaTrCollectTypes(tail(forms), xaAvlPut(("ty:" + low), low, ctx));
+      } else if ((al_truthy(disp) && al_equal(hn, "type"))) {
+        return xaTrCollectTypes(tail(forms), xaTratNoteAlias(f, disp, ctx));
       } else {
         return xaTrCollectTypes(tail(forms), ctx);
       }
@@ -1404,7 +1480,7 @@ function xaTrLowerMethod(d, trec, tlow, tdisp, tycomp, tydisp, tysym, hps, seen,
     (pairp(d) &&
       symbolp(head(d)) &&
       al_truthy(xaProperListP(d)) &&
-      al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun")) &&
+      al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun", "def-", "defun-local")) &&
       pairp(tail(d)) &&
       symbolp(nth(1n, d)) &&
       pairp(tail(tail(d))))
@@ -1833,25 +1909,7 @@ function xaTrLowerImpl(f, ctx) {
  * first the type-parameter list, where a concrete impl already holds a method definition.
  */
 function xaTrPimplFormP(f) {
-  return (
-    pairp(tail(f)) &&
-    (
-      pairp(tail(tail(f))) &&
-      (
-        pairp(nth(1n, f)) &&
-        (
-          pairp(nth(2n, f)) &&
-          (
-            symbolp(head(nth(2n, f))) &&
-            (
-              al_bool((!(head(nth(2n, f)) === null))) &&
-              al_bool((xaStrIn(stringDowncase(al_str(head(nth(2n, f)))), "def", "defun") === null))
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaTrmpPimplFormP(f);
 }
 
 /**
@@ -2237,7 +2295,13 @@ function xaTrIfmNeedsP(ifm) {
     const f = head(ifm);
     if ((pairp(f) &&
       symbolp(head(f)) &&
-      al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "__xa_trait_meta", "__xa_impl_meta")))) {
+      al_truthy(xaStrIn(
+        stringDowncase(al_str(head(f))),
+        "__xa_trait_meta",
+        "__xa_impl_meta",
+        "__xa_trait_meta2",
+        "__xa_impl_meta2"
+      )))) {
       return true;
     } else {
       return xaTrIfmNeedsP(tail(ifm));
@@ -2264,7 +2328,7 @@ function xaTrImplOwnerLoop(xs) {
   } else if ((pairp(head(xs)) &&
     symbolp(head(head(xs))) &&
     (!(head(head(xs)) === null)) &&
-    al_truthy(xaStrIn(stringDowncase(al_str(head(head(xs)))), "def", "defun")) &&
+    al_truthy(xaStrIn(stringDowncase(al_str(head(head(xs)))), "def", "defun", "def-", "defun-local")) &&
     pairp(tail(head(xs))) &&
     symbolp(nth(1n, head(xs))) &&
     (!(nth(1n, head(xs)) === null)))) {
@@ -2318,7 +2382,8 @@ function xaTrLowerLoop(forms, ctx, acc) {
       if (al_equal(hn, "trait")) {
         return xaTrLowerLoop(tail(forms), ctx, acc);
       } else if (al_equal(hn, "impl")) {
-        const r = (al_truthy(xaTrPimplFormP(f)) ? xaTrLowerPimpl(f, ctx) : xaTrLowerImpl(f, ctx));
+        const _rt = xaTrmpChkRecTargets(f, ctx);
+        const r = (al_truthy(xaTrmpImplFormP(f, ctx)) ? xaTrmpLowerImpl(f, ctx) : (al_truthy(xaTrPimplFormP(f)) ? xaTrLowerPimpl(f, ctx) : xaTrLowerImpl(f, ctx)));
         const own = xaTrImplOwner(f);
         const ctx1 = ((own === null) ? tail(r) : xaTrNoteOwners(head(r), own, tail(r)));
         return xaTrLowerLoop(tail(forms), ctx1, xaAppendFast(reverse(head(r)), acc));
@@ -2463,6 +2528,7 @@ function xaTrPassA(forms, seedctx) {
   const ctx0 = xaTrAliasEnv(forms, seedctx);
   const r = xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), null);
   const _sup = xaTrChkSupers(xaTrImplNotes(tail(r)), tail(r));
+  const _msup = xaTrmpChkSupers(xaTrmpNotes(tail(r)), tail(r));
   return r;
 }
 
@@ -2555,7 +2621,7 @@ function xaTrImplMetaMethods(ds, tlow, tylow, bp, acc) {
         symbolp(head(d)) &&
         pairp(tail(d)) &&
         symbolp(nth(1n, d)) &&
-        al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun")))
+        al_truthy(xaStrIn(stringDowncase(al_str(head(d))), "def", "defun", "def-", "defun-local")))
         ? xaTrBaseName(stringDowncase(al_str(nth(1n, d))))
         : null
     );
@@ -2585,9 +2651,9 @@ function xaTrMetasLoop(forms, ctx, acc) {
       const hdr = nth(1n, f);
       const hok = (pairp(hdr) && symbolp(head(hdr)));
       if ((al_equal(hn, "trait") && al_truthy(hok))) {
-        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrTraitMeta(stringDowncase(al_str(head(hdr))), ctx), acc));
+        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrmpTraitMetaAny(stringDowncase(al_str(head(hdr))), ctx), acc));
       } else if (al_equal(hn, "impl")) {
-        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrImplAnyMeta(f, hdr), acc));
+        return xaTrMetasLoop(tail(forms), ctx, xaTrConsMeta(xaTrmpImplMetaAny(f, hdr, ctx), acc));
       } else {
         return xaTrMetasLoop(tail(forms), ctx, acc);
       }
@@ -2617,7 +2683,7 @@ function xaTrMetas(forms) {
   if ((xaTrDeclP(forms) === null)) {
     return null;
   } else {
-    return xaTrMetasLoop(forms, xaTrCollectTraits(forms, xaTrAliasEnv(forms, null)), null);
+    return xaTrMetasLoop(forms, xaTrCollectTraits(forms, xaAvlPut(" ?iface", true, xaTrAliasEnv(forms, null))), null);
   }
 }
 
@@ -2693,7 +2759,11 @@ function xaTrSeedImpl(f, ctx) {
   if (((trhit === null) || al_equal(xaListLen(f), 5n))) {
     return ctx;
   } else {
-    return xaTrRegImplMethods(nth(2n, tail(trhit)), nth(1n, f), nth(2n, f), xaTrZenc(nth(2n, f)), xaAvlPut(("i:" + (nth(1n, f) + ("|" + nth(2n, f)))), nth(2n, f), ctx));
+    return xaTrmpSeedNoteOld(
+      f,
+      tail(trhit),
+      xaTrRegImplMethods(nth(2n, tail(trhit)), nth(1n, f), nth(2n, f), xaTrZenc(nth(2n, f)), xaAvlPut(("i:" + (nth(1n, f) + ("|" + nth(2n, f)))), nth(2n, f), ctx))
+    );
   }
 }
 
@@ -2817,7 +2887,9 @@ function xaTrValidImplMethodsP(ms) {
  */
 function xaTrValidMetaP(m) {
   const h = stringDowncase(al_str(head(m)));
-  if (al_equal(h, "__xa_trait_meta")) {
+  if (al_truthy(xaStrIn(h, "__xa_trait_meta2", "__xa_impl_meta2", "__xa_xif_feat"))) {
+    return xaTrmpValidMetaP(m);
+  } else if (al_equal(h, "__xa_trait_meta")) {
     return (
       al_truthy(xaProperListP(m))
         ? (
@@ -2903,7 +2975,7 @@ function xaTrValidMetaP(m) {
  * interface forms themselves so `xa-tr-alias-env` can read the type aliases they export.
  */
 function xaTrSeedCtx(forms, ctx) {
-  return xaTrSeedLoop(forms, xaAvlPut(" ?ifm", forms, ctx));
+  return xaTrSeedLoop(xaTrmpImplsLast(forms, null, null), xaAvlPut(" ?ifm", forms, ctx));
 }
 
 /**
@@ -2935,6 +3007,10 @@ function xaTrSeedLoop(forms, ctx) {
         return xaTrSeedLoop(tail(forms), xaTrSeedTrait(f, ctx));
       } else if (al_equal(hn, "__xa_impl_meta")) {
         return xaTrSeedLoop(tail(forms), xaTrSeedImpl(f, ctx));
+      } else if (al_equal(hn, "__xa_trait_meta2")) {
+        return xaTrSeedLoop(tail(forms), xaTrmpSeedTrait2(f, ctx));
+      } else if (al_equal(hn, "__xa_impl_meta2")) {
+        return xaTrSeedLoop(tail(forms), xaTrmpSeedImpl2(f, ctx));
       } else if ((al_equal(hn, "__xa_struct_meta") && stringp(nth(1n, f)))) {
         const low = stringDowncase(nth(1n, f));
         return xaTrSeedLoop(tail(forms), xaAvlPut(("mk:make-" + low), low, xaAvlPut(("ty:" + low), low, ctx)));
@@ -3731,6 +3807,8 @@ function xaTgxAllSymsP(xs) {
 function xaTgxValidTpsP(xs) {
   if ((xs === null)) {
     return true;
+  } else if ((pairp(xs) && al_truthy(xaTrmpKwP(head(xs))))) {
+    return xaTrmpTgxWhereP(head(xs), tail(xs));
   } else if ((pairp(xs) && al_truthy(xaTgxValidTpP(head(xs))))) {
     return xaTgxValidTpsP(tail(xs));
   } else {
@@ -4072,20 +4150,22 @@ function xaTgxChkStubsLoop(defs, used, ctx, acc) {
     const hit = (((nm === null) || (xaTgxTmplP(head(defs)) === null)) ? null : xaAvlGet(("g:" + nm), ctx));
     return xaTgxChkStubsLoop(tail(defs), used, ctx, (
       (al_truthy(hit) && al_truthy(xaSbHasP(xaTrChkName(nm), used)))
-        ? cons(xaTgxChkStub(nm, tail(hit)), acc)
+        ? cons(xaTgxChkStub(nm, tail(hit), ctx), acc)
         : acc
     ));
   }
 }
 
 /** The check-copy stub of one imported template from its Pass B signature record `g`. */
-function xaTgxChkStub(nm, g) {
-  const hps = xaAppendFast(xaTrSyms(nth(10n, g), null), xaTrEffSyms(nth(11n, g), null));
+function xaTgxChkStub(nm, g, ctx) {
+  const ab = xaTrmpChkTps(nm, g, xaAvlPut(" ?abs", true, xaTrAbsTps(nth(10n, g), nth(8n, g), null)), ctx);
+  const hps = xaAppendFast(xaTrSyms(nth(10n, g), null), xaAppendFast(tail(ab), xaTrEffSyms(nth(11n, g), null)));
   const nhdr = cons(stringToSymbol(xaTrChkName(nm)), hps);
   const body = [[sym("error"), "unreachable: cross-unit template check stub"]];
   const tail_2 = (al_truthy(nth(5n, g)) ? cons(nth(6n, g), body) : body);
-  const full = (al_truthy(nth(3n, g)) ? cons(sym("->"), cons(head(xaTrSplitRet(nth(4n, g))), tail_2)) : tail_2);
-  return cons(sym("defun-local"), cons(nhdr, cons(nth(2n, g), full)));
+  const ret = xaTratFixTy(nth(4n, g), head(ab), ctx);
+  const full = (al_truthy(nth(3n, g)) ? cons(sym("->"), cons(head(xaTrSplitRet(ret)), tail_2)) : tail_2);
+  return cons(sym("defun-local"), cons(nhdr, cons(xaTrmpFixParams(nth(2n, g), head(ab), ctx, null), full)));
 }
 
 /**

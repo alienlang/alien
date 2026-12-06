@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 228 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -833,7 +833,7 @@ export function xaAirLFreshBlk(pfx: unknown, st: unknown): unknown {
 /** Deduplicate a constant payload into module data, returning an existing label on hit or allocating a new entry. */
 export function xaAirLInternData(pfx: unknown, kind: unknown, key: unknown, payload: unknown, st: unknown): unknown {
   const tbl = xaAirLStDatatbl(st);
-  const lbl0 = tbl.get(key);
+  const lbl0 = (tbl.get(key) ?? null);
   if ((!(lbl0 === null))) {
     return cons(lbl0, st);
   } else {
@@ -3827,6 +3827,8 @@ export function xaAirLEmitOneRetguardNonopt(v: unknown, gk0: unknown, st: unknow
     return xaAirLEmitTvecRetguard(v, nth(1n, gk), nth(2n, gk), null, null, st);
   } else if (al_truthy(xaAirLGkSymlitP(gk))) {
     return xaAirLEmitSymlitRetguard(v, nth(1n, gk), null, null, st);
+  } else if (al_truthy(xaAirLGkRecP(gk))) {
+    return xaAirLEmitRecRetguard(v, nth(2n, gk), null, null, st);
   } else {
     return cons(v, st);
   }
@@ -3853,6 +3855,37 @@ export function xaAirLEmitSymlitRetguard(v: unknown, nm: unknown, bok0: unknown,
   const sr = xaAirLEmitSym(nm, tail(trr));
   const ck = xaAirLEmit1("ylk", "b1", "h.eq", [[sym("var"), v], [sym("var"), head(sr)]], tail(sr));
   const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(ck), bok, btr), tail(ck));
+  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+  return cons(v, __th_2);
+}
+
+/**
+ * True for a Wave-T15 record guard descriptor `(rec "<canon>" "<predicate>")`. Equality of two descriptors compares
+ * the full canonical shape, so a self or same-record tail call stays a direct tail call.
+ */
+export function xaAirLGkRecP(gk: unknown): unknown {
+  return (
+    pairp(gk) &&
+    (
+      al_eq(head(gk), sym("rec")) &&
+      (pairp(tail(gk)) && (stringp(nth(1n, gk)) && (pairp(tail(tail(gk))) && stringp(nth(2n, gk)))))
+    )
+  );
+}
+
+/**
+ * Emit a record guard: one call to the unit's pure predicate `pname`, which tests `mapp`, the declared keys and
+ * field values and closed-record exactness; a nil answer fails. `bok0`/`bfail` are nil for a standalone trapping
+ * guard and name the chain's blocks inside a `(or ...)` / `(opt ...)` guard.
+ */
+export function xaAirLEmitRecRetguard(v: unknown, pname: unknown, bok0: unknown, bfail: unknown, st: unknown): unknown {
+  const okr = xaAirLGuardOkBlk("rcok_", bok0, st);
+  const trr = xaAirLGuardFailBlk("rctr_", bfail, tail(okr));
+  const bok = head(okr);
+  const btr = head(trr);
+  const cr = xaAirLEmit1("rcc", "val", "call", [[sym("imm-sym"), pname], [sym("var"), v]], tail(trr));
+  const nr = xaAirLEmit1("rcn", "b1", "h.null?", [[sym("var"), head(cr)]], tail(cr));
+  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(nr), btr, bok), tail(nr));
   const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
   return cons(v, __th_2);
 }
@@ -3913,8 +3946,11 @@ export function xaAirLGkHeadP(h: unknown): unknown {
               (
                 al_eq(h, sym("symlit")) ||
                 (
-                  al_eq(h, sym("struct")) ||
-                  (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+                  al_eq(h, sym("rec")) ||
+                  (
+                    al_eq(h, sym("struct")) ||
+                    (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+                  )
                 )
               )
             )
@@ -4003,6 +4039,8 @@ export function xaAirLEmitGuardTestBr(v: unknown, gk0: unknown, bok: unknown, bf
     return xaAirLEmitTvecRetguard(v, nth(1n, gk), nth(2n, gk), bok, bfail, st);
   } else if (al_truthy(xaAirLGkSymlitP(gk))) {
     return xaAirLEmitSymlitRetguard(v, nth(1n, gk), bok, bfail, st);
+  } else if (al_truthy(xaAirLGkRecP(gk))) {
+    return xaAirLEmitRecRetguard(v, nth(2n, gk), bok, bfail, st);
   } else {
     return xaAirLEmitGuardJump(v, bok, st);
   }

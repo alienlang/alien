@@ -120,7 +120,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -140,13 +140,37 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
-func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
 
 // module acr_h2_conn
 
@@ -649,7 +673,7 @@ func hdrJoinSep(k string) string {
 // Record one regular field value, newest first, so repeated fields are joined once (linear time).
 // local
 func hdrFragAdd(frags map[string][]string, k string, v string) map[string][]string {
-	return alPut(frags, k, alCons(v, func() any { if alHas(frags, k) { return alGet(frags, k) }; return nil }()))
+	return alNarrow[map[string][]string](alPut(frags, k, alCons(v, func() any { if alHas(frags, k) { return frags[k] }; return nil }())))
 }
 
 // Join each field's collected values once with its separator into the regular header map.
@@ -659,11 +683,7 @@ func hdrJoinFrags(frags map[string][]string, keys []string, hdrs map[string]stri
 		return hdrs
 	} else {
 		k := alHead(keys)
-		return hdrJoinFrags(
-			frags,
-			alTail(keys),
-			alPut(hdrs, k, stringJoin(reverse(alGet(frags, k)), hdrJoinSep(k))),
-		)
+		return hdrJoinFrags(frags, alTail(keys), alPut(hdrs, k, stringJoin(reverse(frags[k]), hdrJoinSep(k))))
 	}
 }
 
@@ -839,7 +859,7 @@ func mapToHeaderPairs(m map[string]string, keys []string, acc []struct{ Head str
 	} else {
 		k := alHead(keys)
 		kl := stringDowncase(k)
-		v := alGet(m, k)
+		v := m[k]
 		if ((!alTruthy(hdrNameOk(kl))) ||
 			(alAt(kl, 0) == 58) ||
 			alTruthy(connSpecificHdrP(kl)) ||
@@ -877,7 +897,7 @@ func adjustStreamWins(swins map[int64]int64, ks []int64, delta int64) map[int64]
 		return swins
 	} else {
 		sid := alHead(ks)
-		return adjustStreamWins(alPut(swins, sid, alWrap((alGet(swins, sid) + delta))), alTail(ks), delta)
+		return adjustStreamWins(alPut(swins, sid, alWrap((swins[sid] + delta))), alTail(ks), delta)
 	}
 }
 
@@ -885,7 +905,7 @@ func adjustStreamWins(swins map[int64]int64, ks []int64, delta int64) map[int64]
 func streamWinsOverflowP(swins map[int64]int64, ks []int64) bool {
 	if (ks == nil) {
 		return nil
-	} else if (alGet(swins, alHead(ks)) > 2147483647) {
+	} else if (swins[alHead(ks)] > 2147483647) {
 		return true
 	} else {
 		return streamWinsOverflowP(swins, alTail(ks))
@@ -1007,7 +1027,7 @@ func headerBlockTooBig(chunks []string) bool {
 
 // Set bit in the active-stream bit set for sid.
 func activeSet(act map[int64]int64, sid int64, bit int64) map[int64]int64 {
-	return alPut(act, sid, (alMapGetOr(act, sid, 0) | bit))
+	return alNarrow[map[int64]int64](alPut(act, sid, (alMapGetOr(act, sid, 0) | bit)))
 }
 
 // Clear bit for sid, dropping the entry once neither the stream nor its handler is live.
@@ -1015,11 +1035,11 @@ func activeClear(act map[int64]int64, sid int64, bit int64) map[int64]int64 {
 	if (!(alHas(act, sid))) {
 		return act
 	} else {
-		nv := (alGet(act, sid) & alWrap((3 - bit)))
+		nv := (act[sid] & alWrap((3 - bit)))
 		if (nv == 0) {
-			return alDel(act, sid)
+			return alNarrow[map[int64]int64](alDel(act, sid))
 		} else {
-			return alPut(act, sid, nv)
+			return alNarrow[map[int64]int64](alPut(act, sid, nv))
 		}
 	}
 }
