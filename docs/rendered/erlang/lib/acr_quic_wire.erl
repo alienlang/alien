@@ -617,11 +617,16 @@ new_stream(Sid, TxMax, RxMax) ->
 seed_bytes(Seed, Label) ->
     hmac_sha256(Seed, Label).
 
-%% 32-byte seed from three kernel CSPRNG UUIDs.
+%% Fresh 32-byte connection seed straight from the OS CSPRNG (runtime PAL getrandom / arc4random_buf /
+%% BCryptGenRandom); sys-random-bytes raises instead of returning short or predictable output.
 % !caps: !fs-ro
 % -spec random_seed() -> string().
 random_seed() ->
-    sha256((read_file("/proc/sys/kernel/random/uuid") ++ read_file("/proc/sys/kernel/random/uuid") ++ read_file("/proc/sys/kernel/random/uuid"))).
+    R = sys_random_bytes(32),
+    case (al_len(R) =:= 32) of
+        true -> R;
+        false -> error("acr_quic: OS CSPRNG returned short output")
+    end.
 
 %% Sum the in-flight bytes of sent packets.
 % -spec sent_bytes(list(qsent(F)), integer()) -> integer().

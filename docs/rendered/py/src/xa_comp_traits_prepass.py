@@ -1791,6 +1791,8 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-alloc-buf") or
                 al_equal(nm, "ffi-free-buf") or
                 al_equal(nm, "ffi-read-u8") or
+                al_equal(nm, "ffi-secret-alloc") or
+                al_equal(nm, "ffi-zeroize!") or
                 al_equal(nm, "ffi-write-u8") or
                 al_equal(nm, "ffi-memcpy") or
                 al_equal(nm, "ffi-copy-at") or

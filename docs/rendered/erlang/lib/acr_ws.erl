@@ -200,7 +200,7 @@ acr_ws_base64_encode(Data) ->
 acr_ws_accept_key(ClientKey) ->
     acr_ws_wire:acr_ws_accept_key(ClientKey).
 
-%% Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+%% Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
 % !caps: !fs-ro
 % -spec acr_ws_rand_bytes(integer()) -> string().
 acr_ws_rand_bytes(N) ->

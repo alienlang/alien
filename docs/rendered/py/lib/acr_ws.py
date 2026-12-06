@@ -302,7 +302,7 @@ def acr_ws__acr_ws_base64_encode(data: str) -> str:
 def acr_ws__acr_ws_accept_key(client_key: str) -> str:
     return wire.acr_ws_accept_key(client_key)
 
-# Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+# Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
 # !caps: !fs-ro
 def acr_ws__acr_ws_rand_bytes(n: int) -> str:
     return wire.acr_ws_rand_bytes(n)

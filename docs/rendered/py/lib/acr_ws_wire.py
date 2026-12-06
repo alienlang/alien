@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 60 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 59 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -274,32 +274,17 @@ def acr_ws_wire__bytes_ct_eq(a: str, b: str) -> bool:
     else:
         return acr_ws_wire__bytes_ct_eq_loop(a, b, 0, na, 0)
 
-# Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error).
+# Accumulate rem OS CSPRNG bytes in chunks of at most 256 (the sys-random-bytes limit); fails closed on error.
 # local
 # !caps: !fs-ro
-def acr_ws_wire__kernel_random_uuid() -> str:
-    u = read_file("/proc/sys/kernel/random/uuid")
-    if al_num_eq(al_len(u), 37):
-        return u
-    else:
-        raise RuntimeError("acr_ws: could not read kernel CSPRNG UUID")
-
-# Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs.
-# local
-# !caps: !fs-ro
-def acr_ws_wire__rand_bytes_loop(rem: int, ctr: int, acc: list[str]) -> str:
+def acr_ws_wire__rand_bytes_loop(rem: int, acc: list[str]) -> str:
     if (rem <= 0):
         return bytes_concat(reverse(acc))
     else:
-        u0 = acr_ws_wire__kernel_random_uuid()
-        u1 = (acr_ws_wire__kernel_random_uuid() if (rem > 16) else "")
-        blk = sha256((u0 + ":" + u1 + ":" + str(ctr)))
-        if (rem <= 32):
-            return bytes_concat(reverse(cons(al_sub(blk, 0, rem), acc)))
-        else:
-            return acr_ws_wire__rand_bytes_loop(al_wrap((rem - 32)), al_wrap((ctr + 1)), cons(blk, acc))
+        k = (256 if (rem > 256) else rem)
+        return acr_ws_wire__rand_bytes_loop(al_wrap((rem - k)), cons(sys_random_bytes(k), acc))
 
-# Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+# Generate n cryptographic random bytes from the OS CSPRNG (0 <= n <= 1048576).
 # !caps: !fs-ro
 def acr_ws_wire__acr_ws_rand_bytes(n: int) -> str:
     if (n <= 0):
@@ -307,7 +292,7 @@ def acr_ws_wire__acr_ws_rand_bytes(n: int) -> str:
     elif (n > 1048576):
         raise RuntimeError("acr_ws: acr-ws-rand-bytes n exceeds maximum")
     else:
-        return acr_ws_wire__rand_bytes_loop(n, 0, None)
+        return acr_ws_wire__rand_bytes_loop(n, None)
 
 # Return t if byte b is HTTP optional whitespace (SP or HTAB).
 # local
