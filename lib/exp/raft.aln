@@ -1156,7 +1156,13 @@
         ((match (raftmeta-role m) ((RoleLeader) t) (_ nil))
          (step-leader-tick n))
         ((not (rl/raft-peers-contains (raftmeta-peers m) (raftmeta-id m)))
-         (values n nil nil nil))
+         ;; A non-member never campaigns, but its clock must still age (capped at its timeout): a frozen clock
+         ;; keeps a dead leader's lease alive forever, so a lagging new member would refuse every Pre-Vote.
+         (let ((tm (raftnode-timers n)))
+           (if (fx>= (rafttimers-election-elapsed tm) (rafttimers-election-timeout tm))
+             (values n nil nil nil)
+             (values (raftnode-with-timers n (rafttimers-with-election-elapsed tm (fx+ (rafttimers-election-elapsed tm) 1)))
+                     nil nil nil))))
         (t
          (let* ((tm (raftnode-timers n))
                 (el (fx+ (rafttimers-election-elapsed tm) 1)))
