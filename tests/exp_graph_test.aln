@@ -244,8 +244,32 @@
          (check (and (fx= 1 (at (g/flow-value f) 0)) (equal (g/flow-source-side f) '(0))
                      (fx= last (i64-vec-sum (g/flow-edge-flows f)))) "deep blocking flow"))))
 
+;; Sums endpoints of any i64-element sequence via Wave-T15 associated type projection.
+(def- (seq-ends-sum c :where (g/Seq c) (= (g/Elem c) i64)) ((xs c)) -> i64
+  (let ((n (g/seq-len xs)))
+    (if (fx= n 0) 0 (fx+ (g/seq-at xs 0) (g/seq-at xs (fx- n 1))))))
+
+;; Reads element 1 of any sequence, returning its projected Elem type.
+(def- (seq-second c :where (g/Seq c)) ((xs c)) -> (g/Elem c)
+  (g/seq-at xs 1))
+
+;; Exercises exp.graph/Seq and Elem across vec, pvec, list, and str.
+(def- seq-trait-test () -> bool
+  (let* (((v (vec i64)) (vec 10 20 30))
+         ((vs (vec str)) (vec "a" "b" "c"))
+         ((pv (pvec i64)) (pvec-push (pvec-push (pvec-push (pvec-empty) 4) 5) 6))
+         ((ls (list i64)) (list 7 8 9))
+         ((empty-l (list i64)) nil))
+    (and (check (and (fx= (g/seq-len v) 3) (fx= (seq-ends-sum v) 40) (fx= (seq-second v) 20)) "Seq vec i64")
+         (check (equal (seq-second vs) "b") "Seq vec str projection")
+         (check (and (fx= (g/seq-len pv) 3) (fx= (seq-ends-sum pv) 10) (fx= (seq-second pv) 5)) "Seq pvec i64")
+         (check (and (fx= (g/seq-len ls) 3) (fx= (seq-ends-sum ls) 16) (fx= (seq-second ls) 8)
+                     (fx= (seq-ends-sum empty-l) 0)) "Seq list i64")
+         (check (and (fx= (g/seq-len "ABC") 3) (fx= (seq-ends-sum "ABC") 132) (fx= (seq-second "ABC") 66))
+                "Seq str"))))
+
 ;; Test gates check this marker only after every certificate and rejection has passed.
 (def main () -> str
   (if (and (empty-and-single) (paths-test) (negative-test) (topology-test) (scc-test) (mst-test)
-           (matching-exhaustive 0) (flow-test) (invalid-test) (scale 10000))
+           (matching-exhaustive 0) (flow-test) (invalid-test) (seq-trait-test) (scale 10000))
     "ALL_TESTS_PASSED" "FAILED"))

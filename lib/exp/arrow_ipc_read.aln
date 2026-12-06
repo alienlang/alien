@@ -362,7 +362,7 @@
     (let* ((fs (m/schema-fields sc)) (tot (totals fs 0 0 0)))
       (if (not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
         (r/Err "arrow: record batch node or buffer count does not match the schema")
-        (ok-let ((want (selection sel 0 (apply vec (falses (len fs) nil))))) (load-top (make-body s start size h lim) fs want ds c 0 (map))))))
+        (ok-let ((want (selection sel 0 (vec-make (len fs) nil)))) (load-top (make-body s start size h lim) fs want ds c 0 (map))))))
 
   ;; Loads the selected columns of a record batch, taking compressed buffers from pre (decompressed ahead of time
   ;; and already charged) or decompressing them inline. Returns the batch and the updated materialized bytes.
@@ -376,9 +376,6 @@
     -> (r/Result (list (pair i64 Job)) str)
     (if (fx< (m/rbheader-codec h) 0) (r/Ok nil)
       (ok-let ((got (walk-batch s start size h sc sel (map) lim (start-cur 0 (map) t)))) (r/Ok (reverse (cur-jobs (cdr got)))))))
-
-  ;; A list of n false flags.
-  (def- falses ((n i64) (acc (list bool))) -> (list bool) (if (fx<= n 0) acc (falses (fx- n 1) (cons nil acc))))
 
   ;; Collects the dictionary-encoded fields of a schema (at any depth) by dictionary id.
   (def dict-fields ((fs (vec m/Field)) (i i64) (acc (map int m/Field))) -> (map int m/Field)

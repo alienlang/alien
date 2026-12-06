@@ -825,12 +825,6 @@
       (apply vec (reverse acc))
       (make-lane-ids-loop (fx+ i 1) n tot (cons (if (fx< i n) i -1) acc))))
 
-  ;; Build a vector of n copies of empty-seg for initial segment table storage.
-  (def- make-seg-vec-loop ((n i64) (fill i32-vec) (acc (list i32-vec))) -> (vec i32-vec)
-    (if (fx<= n 0)
-      (apply vec acc)
-      (make-seg-vec-loop (fx- n 1) fill (cons fill acc))))
-
   ;; Rebuild the immutable segment table in one pass rather than copying it once per lane.
   (def- install-slice-segs ((segs (vec i32-vec)) (slice-out (vec i32-vec)) (slice i64) (i i64)
                             (acc (list i32-vec))) -> (vec i32-vec)
@@ -890,7 +884,7 @@
   ;; Execute multi-lane (or > 128 MiB segmented) Argon2 over 4*p segment vectors with pmap-vec parallelism.
   (def- argon2-run-multi ((h0 str) (q i64) (sl i64) (lanes i64) (m-prime i64) (passes i64) (y i64) (tag-len i64)) -> str
     (let* ((empty-seg (i32-vec-make 0 0))
-           (init-segs (make-seg-vec-loop (fxshl lanes 2) empty-seg nil))
+           (init-segs (vec-make (fxshl lanes 2) empty-seg))
            (lane-ids (make-lane-ids-loop 0 lanes (if (fx< lanes 4) 4 lanes) nil))
            (final-segs (run-multi-passes init-segs lane-ids h0 0 sl q lanes m-prime passes y))
            (c-blk (xor-all-lanes (i32-vec-make 256 0) final-segs 0 lanes (fxshl (fx- sl 1) 8)))
