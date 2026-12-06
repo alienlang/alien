@@ -2778,7 +2778,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/quant/alien_arm.aln",
     "bench/quant/run.aln",
     "bench/html5/alien_arm.aln",
-    "bench/html5/run.aln"
+    "bench/html5/run.aln",
+    "bench/jsonschema/run.aln",
+    "bench/jsonschema/alien_arm.aln",
+    "bench/jsonschema/fixtures.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -3013,7 +3016,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_quant_regress_test.aln",
     "tests/exp_html5_test.aln",
     "tests/exp_html5_hostile_test.aln",
-    "tests/exp_html5_regress_test.aln"
+    "tests/exp_html5_regress_test.aln",
+    "tests/exp_jsonschema_test.aln",
+    "tests/exp_jsonschema_hostile_test.aln",
+    "tests/exp_jsonschema_regress_test.aln"
   ];
   return append(
     srcFs,
@@ -3173,7 +3179,10 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-spice-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spice"]), envS, wd, null),
     xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
     xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null),
-    xrtCmdJob("exp-html5-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["html5"]), envS, wd, null)
+    xrtCmdJob("exp-html5-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["html5"]), envS, wd, null),
+    xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null),
+    xrtCmdJob("exp-quant-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quant"]), envS, wd, null),
+    xrtCmdJob("exp-jsonschema-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["jsonschema"]), envS, wd, null)
   ];
 }
 
