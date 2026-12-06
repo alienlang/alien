@@ -4,8 +4,9 @@
   (export font-sans arm-color text-primary text-secondary text-muted border-color grid-color
           panel-bg card-bg badge-bg badge-border badge-text u-mdot u-ndash u-mdash u-neq
           utf8-char-len xesc f64-finite-p f64-abs f64-le f64-ge f64-max f64-min f64-ceil
-          int->finite-f64 round-even-int fmt-f64-dec round-even-f64 nice-axis-max
-          fmt-tick lmap lfilter-map keep-some md-row fmt-pct-vs-list list-last list-init
+          int->finite-f64 int->finite-f64-opt fmt-int-compact round-even-int fmt-f64-dec
+          round-even-f64 nice-axis-max nice-axis-max-opt fmt-tick lmap lfilter-map keep-some
+          md-row fmt-pct-vs-list list-last list-init
           list-min-f64 list-max-f64 sort-by join-oxford valid-nonneg-float valid-pos-float
           valid-nonneg-int pos-f64-p pos-int-p jget-raw jget-bool-tri fmt-ms fmt-bytes-si
           fmt-count-short fmt-k-exact fmt-ratio fmt-pct-better fmt-pair-ms ascii-digit-p
@@ -15,8 +16,9 @@
           get-workload-out compute-static-hazards extract-lean-ver-short contains-whole-word
           fmt0 fmt1 fmt2 fmt1c fmt2c push-lines conc-safe-str get-conc-meta-str get-conc-ver
           get-conc-param-int get-conc-result get-conc-float get-conc-nonneg-int
-          conc-checksums-verified-count conc-checksums-verified-p conc-fmt-ns conc-fmt-us
-          conc-fmt-rps conc-beats-p conc-min-pos conc-max-pos conc-near-p get-ml-meta-str
+          conc-checksums-verified-count conc-checksums-verified-p conc-fmt-sci conc-fmt-ns
+          conc-fmt-us conc-fmt-rps conc-beats-p conc-min-pos conc-max-pos conc-near-p
+          get-ml-meta-str
           get-ml-meta-int-opt get-ml-train-f64 get-ml-train-int bytes-to-mib get-ml-inf-mode
           get-ml-inf-f64 get-ml-inf-int get-ml-inf-trials ml-zero-leaks-p ml-exact-parity-p
           ml-fmt-ms-num ml-fmt-ms ml-fmt-mib ml-fmt-kib ml-fmt-x ml-fmt-x2 ml-fmt-tps
@@ -245,12 +247,29 @@
       (error "f64-decompose-pos: expected positive finite f64")
       (f64-decomp-loop x 0)))
 
+  ;; Converts an exact integer to a finite f64, returning nil if magnitude overflows IEEE-754 range.
+  (def int->finite-f64-opt (n)
+    (if (numberp n)
+      (let ((fv (f64 n)))
+        (if (f64-finite-p fv) fv nil))
+      nil))
+
   ;; Converts an exact integer to a finite f64, raising an error if magnitude overflows IEEE-754 range.
   (def int->finite-f64 (n)
-    (let ((fv (f64 n)))
-      (if (f64-finite-p fv)
+    (let ((fv (int->finite-f64-opt n)))
+      (if (not (null fv))
         fv
         (error "int too large to convert to float"))))
+
+  ;; Formats a non-negative integer with commas, or compact scientific notation when it overflows IEEE-754 f64.
+  (def fmt-int-compact (n)
+    (if (not (null (int->finite-f64-opt n)))
+      (s/fmt-commas n)
+      (let* ((ds (str n))
+             (nd (len ds)))
+        (if (fx>= nd 2)
+          (cat (sub ds 0 1) "." (sub ds 1 2) "e" (str (fx- nd 1)))
+          ds))))
 
   ;; Exact dyadic-rational IEEE ties-to-even rounding of ax * 10^decimals for arbitrary finite positive f64.
   (def- f64-scaled-round-even-pos-exact (ax decimals)
@@ -358,22 +377,21 @@
           (reverse acc2)
           (nice-ticks-loop nxt limit step (fx+ iters 1) acc2)))))
 
-  ;; Computes human-friendly axis maximum and tick values matching Python nice_axis_max, failing cleanly on extreme ranges.
-  (def nice-axis-max (max-val target-ticks)
+  ;; Computes human-friendly (axis-max . ticks) for max-val, returning nil instead of throwing on range overflow/underflow.
+  (def nice-axis-max-opt (max-val target-ticks)
     (cond
-      ((not (f64-finite-p max-val))
-       (error "nice-axis-max: non-finite max_val"))
+      ((not (f64-finite-p max-val)) nil)
       ((f64-le max-val 0.0)
        (cons 100.0 (list 0.0 25.0 50.0 75.0 100.0)))
       (t
        (let* ((denom (if (fx> (fx- target-ticks 1) 1) (fx- target-ticks 1) 1))
               (raw-step (f64/ max-val (f64 denom))))
          (if (or (not (f64-finite-p raw-step)) (not (f64> raw-step 0.0)))
-           (error "nice-axis-max: axis step underflow/overflow")
+           nil
            (let* ((exp (f64-floor-log10 raw-step))
                   (p10 (f64-pow10 exp)))
              (if (or (not (f64-finite-p p10)) (not (f64> p10 0.0)))
-               (error "nice-axis-max: axis scale underflow/overflow")
+               nil
                (let* ((frac (f64/ raw-step p10))
                       (nice-frac (cond
                                    ((f64-le frac 1.0) 1.0)
@@ -388,8 +406,15 @@
                          (not (f64> step 0.0))
                          (not (f64-finite-p axis-max))
                          (not (f64-finite-p limit)))
-                   (error "nice-axis-max: axis range overflow")
+                   nil
                    (cons axis-max (nice-ticks-loop 0.0 limit step 0 nil)))))))))))
+
+  ;; Computes human-friendly axis maximum and tick values matching Python nice_axis_max, failing cleanly on extreme ranges.
+  (def nice-axis-max (max-val target-ticks)
+    (let ((res (nice-axis-max-opt max-val target-ticks)))
+      (if (not (null res))
+        res
+        (error "nice-axis-max: non-finite or out-of-range max_val"))))
 
   ;; Formats an axis tick as comma-grouped integer when nearly integral, else 1 decimal with commas.
   (def fmt-tick (val)
@@ -1149,12 +1174,13 @@
     (> (conc-checksums-verified-count conc) 0))
 
   ;; Formats an extreme positive float in compact scientific notation, renormalizing a mantissa that rounds to 10.0 (9.96e9 -> "1.0e10").
-  (def- conc-fmt-sci (v unit)
+  (def conc-fmt-sci (v unit)
     (let* ((e (f64-floor-log10 v))
-           (ms (fmt1 (f64/ v (f64-pow10 e)))))
-      (if (equal ms "10.0")
-        (cat "1.0e" (str (+ e 1)) " " unit)
-        (cat ms "e" (str e) " " unit))))
+           (ms (fmt1 (f64/ v (f64-pow10 e))))
+           (num (if (equal ms "10.0") (cat "1.0e" (str (+ e 1))) (cat ms "e" (str e)))))
+      (cond
+        ((or (fx= (len unit) 0) (equal unit "x")) (cat num unit))
+        (t (cat num " " unit)))))
 
   ;; Formats a nanosecond latency (1 decimal, comma integer once that rounds to 1,000, scientific once the integer rounds to 1e9).
   (def conc-fmt-ns (v)
