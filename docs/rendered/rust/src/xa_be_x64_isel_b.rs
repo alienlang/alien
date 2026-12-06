@@ -256,7 +256,8 @@ fn xa_be_x64_vcmppd_q64(dst: Val, src1: Val, src2: Val, imm: Val) -> Val {
     (lo | al_wrap((hi << 32)))
 }
 
-/// Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
+/// Float/SIMD binary op helper on XMM (dst = op-a op op-b; preserves operand order for NaN payload parity;
+/// `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore).
 pub fn xa_be_x64_emit_xmm_binop_ex(xx_op: Val, dst_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val, ety: Val, f32_cvt_p: Val, simd16_p: Val) -> Val {
     let dx = xa_be_x64_op_xmm_id(dst_xloc);
     let b_var_p = al_eq(xa_air_v_op_tag(op_b), sym("var"));
@@ -283,15 +284,7 @@ pub fn xa_be_x64_emit_xmm_binop_ex(xx_op: Val, dst_xloc: Val, op_a: Val, op_b: V
         xa_be_x64_pick_xmm_temp((if (bx >= 0) { vec![bx] } else { None }))
     };
     let st0 = (if (dx < 0) { xa_be_x64_emit_xmm_tmp_save_op(fr, st_op, tmp0, r_d, st) } else { st });
-    if ((bx >= 0) &&
-        (bx == r_d) &&
-        (ax >= 0) &&
-        (!(ax == bx)) &&
-        (!al_truthy(&(f32_cvt_p))) &&
-        (!al_truthy(&(simd16_p))) &&
-        ((xx_op == 86) || (xx_op == 88) || (xx_op == 118) || (xx_op == 119))) {
-        xa_be_x64_emit(vec![xx_op, r_d, ax], st0)
-    } else if (al_truthy(&(f32_cvt_p)) ||
+    if (al_truthy(&(f32_cvt_p)) ||
         al_truthy(&(imm_b_f32)) ||
         ((bx >= 0) && (bx == r_d) && (!(a_xloc == b_xloc)))) {
         let t1 = xa_be_x64_pick_xmm_temp(vec![r_d, (if (ax >= 0) { ax } else { -1 }), (if (bx >= 0) { bx } else { -1 })]);

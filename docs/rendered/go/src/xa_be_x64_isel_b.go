@@ -356,7 +356,8 @@ func xaBeX64VcmppdQ64(dst any, src1 any, src2 any, imm any) any {
 	return (lo | alWrap(alShl(hi, 32)))
 }
 
-// Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
+// Float/SIMD binary op helper on XMM (dst = op-a op op-b; preserves operand order for NaN payload parity;
+// `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore).
 func xaBeX64EmitXmmBinopEx(xxOp any, dstXloc any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any, ety any, f32CvtP any, simd16P any) any {
 	dx := xaBeX64OpXmmId(dstXloc)
 	bVarP := alEq(xaAirVOpTag(opB), alSym("var"))
@@ -371,15 +372,7 @@ func xaBeX64EmitXmmBinopEx(xxOp any, dstXloc any, opA any, opB any, locMap any, 
 	immBF32 := (alEqual(ety, "f32") && (!alTruthy(bVarP)))
 	rD := func() any { if (dx >= 0) { return dx }; return xaBeX64PickXmmTemp(func() any { if (bx >= 0) { return []any{bx} }; return nil }()) }()
 	st0 := func() any { if (dx < 0) { return xaBeX64EmitXmmTmpSaveOp(fr, stOp, tmp0, rD, st) }; return st }()
-	if ((bx >= 0) &&
-		(bx == rD) &&
-		(ax >= 0) &&
-		(!(ax == bx)) &&
-		(!alTruthy(f32CvtP)) &&
-		(!alTruthy(simd16P)) &&
-		((xxOp == 86) || (xxOp == 88) || (xxOp == 118) || (xxOp == 119))) {
-		return xaBeX64Emit([]any{xxOp, rD, ax}, st0)
-	} else if (alTruthy(f32CvtP) ||
+	if (alTruthy(f32CvtP) ||
 		alTruthy(immBF32) ||
 		((bx >= 0) && (bx == rD) && (!(alEqual(aXloc, bXloc))))) {
 		t1 := xaBeX64PickXmmTemp(

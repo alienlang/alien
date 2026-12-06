@@ -254,7 +254,8 @@ xa_be_x64_vcmppd_q64(Dst, Src1, Src2, Imm) ->
     Hi = (B2 bor (al_wrap((194 bsl 8)) bor (al_wrap((Modrm bsl 16)) bor al_wrap((Imm bsl 24))))),
     (Lo bor al_wrap((Hi bsl 32))).
 
-%% Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore)
+%% Float/SIMD binary op helper on XMM (dst = op-a op op-b; preserves operand order for NaN payload parity;
+%% `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore).
 xa_be_x64_emit_xmm_binop_ex(XxOp, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, St, Ety, F32CvtP, Simd16P) ->
     Dx = xa_be_x64_op_xmm_id(DstXloc),
     BVarP = (xa_air_v_op_tag(OpB) =:= var),
@@ -299,70 +300,61 @@ xa_be_x64_emit_xmm_binop_ex(XxOp, DstXloc, OpA, OpB, LocMap, Vmap, Fr, DataMap, 
         true -> xa_be_x64_emit_xmm_tmp_save_op(Fr, StOp, Tmp0, RD, St);
         false -> St
     end,
-    case ((Bx >= 0) andalso
-        (Bx =:= RD) andalso
-        (Ax >= 0) andalso
-        (not (Ax =:= Bx)) andalso
-        (not al_truthy(F32CvtP)) andalso
-        (not al_truthy(Simd16P)) andalso
-        ((XxOp =:= 86) orelse (XxOp =:= 88) orelse (XxOp =:= 118) orelse (XxOp =:= 119))) of
-        true -> xa_be_x64_emit([XxOp, RD, Ax], St0);
-        false -> case (al_truthy(F32CvtP) orelse
-            al_truthy(ImmBF32) orelse
-            ((Bx >= 0) andalso (Bx =:= RD) andalso (not (AXloc =:= BXloc)))) of
-            true -> T1 = xa_be_x64_pick_xmm_temp(
-                [
-                    RD,
-                    case (Ax >= 0) of
-                        true -> Ax;
-                        false -> -1
-                    end,
-                    case (Bx >= 0) of
-                        true -> Bx;
-                        false -> -1
-                    end
-                ]
-            ),
-            S1 = begin
-                _Th1 = St0,
-                _Th2 = xa_be_x64_emit_xmm_tmp_save_op(Fr, StOp, Tmp1, T1, _Th1),
-                _Th3 = xa_be_x64_load_op_xmm_typed(OpB, Ety, T1, LocMap, Vmap, Fr, DataMap, _Th2),
-                xa_be_x64_load_op_xmm_typed(OpA, Ety, RD, LocMap, Vmap, Fr, DataMap, _Th3)
-            end,
-            S2 = case al_truthy(F32CvtP) of
-                true ->
-                    _Th1_1 = S1,
-                    _Th2_1 = xa_be_x64_emit([116, RD, RD], _Th1_1),
-                    _Th3_1 = xa_be_x64_emit([116, T1, T1], _Th2_1),
-                    _Th4 = xa_be_x64_emit([XxOp, RD, T1], _Th3_1),
-                    xa_be_x64_emit([117, RD, RD], _Th4);
-                false -> xa_be_x64_emit([XxOp, RD, T1], S1)
-            end,
-            S3 = begin
-                _Th1_2 = S2,
-                _Th2_2 = xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, T1, Tmp1, _Th1_2),
-                xa_be_x64_store_xmm(DstXloc, RD, Fr, _Th2_2)
-            end,
-            case (Dx < 0) of
-                true -> xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, RD, Tmp0, S3);
-                false -> S3
-            end;
-            false -> St1 = xa_be_x64_load_op_xmm_typed(OpA, Ety, RD, LocMap, Vmap, Fr, DataMap, St0),
-            St2 = case (Bx >= 0) of
-                true -> xa_be_x64_emit([XxOp, RD, Bx], St1);
-                false ->
-                    T1_1 = xa_be_x64_pick_xmm_temp([RD]),
-                    _Th1_3 = St1,
-                    _Th2_3 = xa_be_x64_emit_xmm_tmp_save_op(Fr, StOp, Tmp1, T1_1, _Th1_3),
-                    _Th3_2 = xa_be_x64_load_op_xmm_typed(OpB, Ety, T1_1, LocMap, Vmap, Fr, DataMap, _Th2_3),
-                    _Th4_1 = xa_be_x64_emit([XxOp, RD, T1_1], _Th3_2),
-                    xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, T1_1, Tmp1, _Th4_1)
-            end,
-            St3 = xa_be_x64_store_xmm(DstXloc, RD, Fr, St2),
-            case (Dx < 0) of
-                true -> xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, RD, Tmp0, St3);
-                false -> St3
-            end
+    case (al_truthy(F32CvtP) orelse
+        al_truthy(ImmBF32) orelse
+        ((Bx >= 0) andalso (Bx =:= RD) andalso (not (AXloc =:= BXloc)))) of
+        true -> T1 = xa_be_x64_pick_xmm_temp(
+            [
+                RD,
+                case (Ax >= 0) of
+                    true -> Ax;
+                    false -> -1
+                end,
+                case (Bx >= 0) of
+                    true -> Bx;
+                    false -> -1
+                end
+            ]
+        ),
+        S1 = begin
+            _Th1 = St0,
+            _Th2 = xa_be_x64_emit_xmm_tmp_save_op(Fr, StOp, Tmp1, T1, _Th1),
+            _Th3 = xa_be_x64_load_op_xmm_typed(OpB, Ety, T1, LocMap, Vmap, Fr, DataMap, _Th2),
+            xa_be_x64_load_op_xmm_typed(OpA, Ety, RD, LocMap, Vmap, Fr, DataMap, _Th3)
+        end,
+        S2 = case al_truthy(F32CvtP) of
+            true ->
+                _Th1_1 = S1,
+                _Th2_1 = xa_be_x64_emit([116, RD, RD], _Th1_1),
+                _Th3_1 = xa_be_x64_emit([116, T1, T1], _Th2_1),
+                _Th4 = xa_be_x64_emit([XxOp, RD, T1], _Th3_1),
+                xa_be_x64_emit([117, RD, RD], _Th4);
+            false -> xa_be_x64_emit([XxOp, RD, T1], S1)
+        end,
+        S3 = begin
+            _Th1_2 = S2,
+            _Th2_2 = xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, T1, Tmp1, _Th1_2),
+            xa_be_x64_store_xmm(DstXloc, RD, Fr, _Th2_2)
+        end,
+        case (Dx < 0) of
+            true -> xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, RD, Tmp0, S3);
+            false -> S3
+        end;
+        false -> St1 = xa_be_x64_load_op_xmm_typed(OpA, Ety, RD, LocMap, Vmap, Fr, DataMap, St0),
+        St2 = case (Bx >= 0) of
+            true -> xa_be_x64_emit([XxOp, RD, Bx], St1);
+            false ->
+                T1_1 = xa_be_x64_pick_xmm_temp([RD]),
+                _Th1_3 = St1,
+                _Th2_3 = xa_be_x64_emit_xmm_tmp_save_op(Fr, StOp, Tmp1, T1_1, _Th1_3),
+                _Th3_2 = xa_be_x64_load_op_xmm_typed(OpB, Ety, T1_1, LocMap, Vmap, Fr, DataMap, _Th2_3),
+                _Th4_1 = xa_be_x64_emit([XxOp, RD, T1_1], _Th3_2),
+                xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, T1_1, Tmp1, _Th4_1)
+        end,
+        St3 = xa_be_x64_store_xmm(DstXloc, RD, Fr, St2),
+        case (Dx < 0) of
+            true -> xa_be_x64_emit_xmm_tmp_rest_op(Fr, LdOp, RD, Tmp0, St3);
+            false -> St3
         end
     end.
 

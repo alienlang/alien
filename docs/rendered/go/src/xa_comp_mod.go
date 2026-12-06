@@ -384,12 +384,27 @@ func xaCliStrictTypesP() any {
 	}
 }
 
-// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), and slot 9 (`mt-opts`).
+// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
 func xaCflagsWithTc(cflags any, noTc any, strictTc any) any {
 	pend := xaNthSafe(7, cflags)
 	mt := xaNthSafe(9, cflags)
+	acr := xaNthSafe(10, cflags)
 	if ((noTc == nil) && (strictTc == nil)) {
 		return cflags
+	} else if (!(acr == nil)) {
+		return []any{
+			xaNthSafe(0, cflags),
+			xaNthSafe(1, cflags),
+			xaNthSafe(2, cflags),
+			xaNthSafe(3, cflags),
+			xaNthSafe(4, cflags),
+			xaNthSafe(5, cflags),
+			(!(noTc == nil)),
+			pend,
+			(!(strictTc == nil)),
+			mt,
+			acr,
+		}
 	} else if (!(mt == nil)) {
 		return []any{
 			xaNthSafe(0, cflags),
@@ -514,22 +529,39 @@ func xaCmodSdkVer(mod any) any {
 	}
 }
 
-// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8.
+// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
 func xaCflagsWithMt(cflags any, mtOpts any) any {
 	if (mtOpts == nil) {
 		return cflags
 	} else {
-		return []any{
-			xaNthSafe(0, cflags),
-			xaNthSafe(1, cflags),
-			xaNthSafe(2, cflags),
-			xaNthSafe(3, cflags),
-			xaNthSafe(4, cflags),
-			xaNthSafe(5, cflags),
-			xaNthSafe(6, cflags),
-			xaNthSafe(7, cflags),
-			xaNthSafe(8, cflags),
-			mtOpts,
+		acr := xaNthSafe(10, cflags)
+		if (!(acr == nil)) {
+			return []any{
+				xaNthSafe(0, cflags),
+				xaNthSafe(1, cflags),
+				xaNthSafe(2, cflags),
+				xaNthSafe(3, cflags),
+				xaNthSafe(4, cflags),
+				xaNthSafe(5, cflags),
+				xaNthSafe(6, cflags),
+				xaNthSafe(7, cflags),
+				xaNthSafe(8, cflags),
+				mtOpts,
+				acr,
+			}
+		} else {
+			return []any{
+				xaNthSafe(0, cflags),
+				xaNthSafe(1, cflags),
+				xaNthSafe(2, cflags),
+				xaNthSafe(3, cflags),
+				xaNthSafe(4, cflags),
+				xaNthSafe(5, cflags),
+				xaNthSafe(6, cflags),
+				xaNthSafe(7, cflags),
+				xaNthSafe(8, cflags),
+				mtOpts,
+			}
 		}
 	}
 }

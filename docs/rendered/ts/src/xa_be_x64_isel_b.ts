@@ -290,7 +290,10 @@ function xaBeX64VcmppdQ64(dst: unknown, src1: unknown, src2: unknown, imm: unkno
   return (lo | al_wrap((hi << 32n)));
 }
 
-/** Float/SIMD binary op helper on XMM (dst = a op b; `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore) */
+/**
+ * Float/SIMD binary op helper on XMM (dst = op-a op op-b; preserves operand order for NaN payload parity;
+ * `f32-cvt-p` promotes f32->f64->op->f32; `simd16-p` uses 128b save/restore).
+ */
 export function xaBeX64EmitXmmBinopEx(xxOp: unknown, dstXloc: unknown, opA: unknown, opB: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown, ety: unknown, f32CvtP: unknown, simd16P: unknown): unknown {
   const dx = xaBeX64OpXmmId(dstXloc);
   const bVarP = al_eq(xaAirVOpTag(opB), sym("var"));
@@ -309,15 +312,7 @@ export function xaBeX64EmitXmmBinopEx(xxOp: unknown, dstXloc: unknown, opA: unkn
   const immBF32 = (al_equal(ety, "f32") && al_bool((!al_truthy(bVarP))));
   const rD = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(((bx >= 0n) ? [bx] : null)));
   const st0 = ((dx < 0n) ? xaBeX64EmitXmmTmpSaveOp(fr, stOp, tmp0, rD, st) : st);
-  if (((bx >= 0n) &&
-    (bx === rD) &&
-    (ax >= 0n) &&
-    (!(ax === bx)) &&
-    (!al_truthy(f32CvtP)) &&
-    (!al_truthy(simd16P)) &&
-    ((xxOp === 86n) || (xxOp === 88n) || (xxOp === 118n) || (xxOp === 119n)))) {
-    return xaBeX64Emit([xxOp, rD, ax], st0);
-  } else if ((al_truthy(f32CvtP) ||
+  if ((al_truthy(f32CvtP) ||
     al_truthy(immBF32) ||
     ((bx >= 0n) && (bx === rD) && (!(al_equal(aXloc, bXloc)))))) {
     const t1 = xaBeX64PickXmmTemp([rD, ((ax >= 0n) ? ax : -1n), ((bx >= 0n) ? bx : -1n)]);
