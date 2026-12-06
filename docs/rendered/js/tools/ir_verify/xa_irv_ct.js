@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 100 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 104 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -476,14 +476,63 @@ function xcbStore(c, st, b, ix, disp, w, v, idx) {
   } else if ((!(so === null))) {
     return [xctViol(c1, (xcbWhere(c, idx) + ": indexed stack store (unmodeled, fail closed)")), st];
   } else {
-    return [xctRgWriteLoop(
+    const ids = xctBaseIds(base);
+    const unk = xavListAnyP(
+      ((id) => {
+        return al_equal(id, "unk");
+      }),
+      ids
+    );
+    const c2 = xctRgWriteLoop(
       c1,
-      xctBaseIds(base),
+      ids,
       xctOrelW(xctObjrel(base, disp, al_bool((ix >= 0n)), xcbIdxNnP(st, ix)), w),
       xctStoreTaint(c1, v),
       ((w === 8n) ? xctFx(v) : null)
-    ), st];
+    );
+    if (al_truthy(unk)) {
+      return xcbUnkStore(c2, st, v);
+    } else {
+      return [c2, st];
+    }
   }
+}
+
+/**
+ * A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
+ * any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
+ * "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+ */
+/** @param {XaiCfgMap} c */
+function xcbUnkStore(c, st, v) {
+  const s = xctStoreTaint(c, v);
+  const d = xctMk(
+    s,
+    0n,
+    0n,
+    null,
+    null,
+    (((!(xctRs(v) === null)) || (!(xctSo(v) === null))) ? xctUnkRs() : null),
+    null
+  );
+  const st2 = xcbTaintSlots(st, d);
+  const c2 = (
+    (al_truthy(s) && (!al_truthy(c.get("unkst"))))
+      ? mapPut(mapPut(c, "unkst", true), "sver", al_wrap((al_map_get_or(c, "sver", 0n) + 1n)))
+      : c
+  );
+  return [c2, st2];
+}
+
+/** Join d into every tracked stack slot of st. */
+function xcbTaintSlots(st, d) {
+  return xavListFold(
+    ((acc, a) => {
+      return xcbSetSlot(acc, a, xctJoin(xcbSlot(acc, a), d));
+    }),
+    st,
+    mapKeys(al_at(st, 2n))
+  );
 }
 
 /**
@@ -524,6 +573,19 @@ function xcbIdxDisp(ins) {
 /** @param {bigint} idx @returns {string} */
 function xcbFresh(idx) {
   return ("v" + al_str(idx));
+}
+
+/**
+ * Exact stack offset of a stack pointer a plus immediate k (any sign or magnitude), which the 16-bit known-bits
+ * domain alone cannot track; r is returned unchanged when a is not a stack pointer.
+ */
+/** @param {bigint} k */
+function xcbSoImm(r, a, k) {
+  if ((xctSo(a) === null)) {
+    return r;
+  } else {
+    return xctWithRs(r, xctRs(a), al_wrap((xctSo(a) + k)));
+  }
 }
 
 /** Register-register / register-immediate ALU op result and flags source: (values av src). */
@@ -567,7 +629,8 @@ function xcbStepAlu(c, st, ins, idx) {
   if ((al_truthy(same) && ((op === 27n) || (op === 24n)))) {
     return [c, xcbSetFlags(xcbSetVn(st, d, xctConst(0n), xcbFresh(idx)), null, ["eq"]), 0n, null];
   } else {
-    const [r, src] = xcbAlu(op, a, b);
+    const [r0, src] = xcbAlu(op, a, b);
+    const r = ((op === 11n) ? xcbSoImm(r0, a, nth(2n, ins)) : ((op === 12n) ? xcbSoImm(r0, a, al_wrap((0n - nth(2n, ins)))) : r0));
     const st2 = xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), al_or(xctS(a), () => xctS(b)), src);
     return [c, st2, 0n, null];
   }
@@ -699,7 +762,8 @@ function xcbStepMov(c, st, ins, idx) {
         : null
     ), null), 0n, null];
   } else if ((op === 14n)) {
-    return [c, xcbSetVn(st, nth(1n, ins), xctAddsub(xcbReg(st, nth(2n, ins)), xctConst(nth(3n, ins)), null), xcbFresh(idx)), 0n, null];
+    const a = xcbReg(st, nth(2n, ins));
+    return [c, xcbSetVn(st, nth(1n, ins), xcbSoImm(xctAddsub(a, xctConst(nth(3n, ins)), null), a, nth(3n, ins)), xcbFresh(idx)), 0n, null];
   } else if ((op === 148n)) {
     const ixv0 = xctShlK(xcbReg(st, nth(3n, ins)), nth(4n, ins));
     const ixv = (al_truthy(xcbIdxNnP(st, nth(3n, ins))) ? xctWithNn(ixv0) : ixv0);
@@ -1158,7 +1222,20 @@ function xcbUserCall(c, st, lbl, entryOff, tailP, idx) {
   } else {
     const back = xcbRebase(al_at(ex, 0n), entryOff, (al_truthy(tailP) ? null : xcbSp(st)));
     const regs = (al_truthy(tailP) ? back : mapPut(back, 4n, xcbReg(st, 4n)));
-    return [c2, [regs, [true, null, null], al_at(st, 2n), new Map()]];
+    return [c2, xcbAfterCall(c2, [regs, [true, null, null], al_at(st, 2n), new Map()])];
+  }
+}
+
+/**
+ * Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
+ * slot may have been overwritten with secret data.
+ */
+/** @param {XaiCfgMap} c */
+function xcbAfterCall(c, st) {
+  if (al_truthy(c.get("unkst"))) {
+    return xcbTaintSlots(st, xctSec());
+  } else {
+    return st;
   }
 }
 
@@ -1497,9 +1574,7 @@ function xcbStep(c, st, ins, idx) {
     [7n, 8n, 21n, 59n, 60n]
   ))) {
     return xcbStepJmp(c, st, ins, idx);
-  } else if ((op === 75n)) {
-    return [c, st, 3n, null];
-  } else if ((op === 105n)) {
+  } else if (((op === 75n) || (op === 105n))) {
     return [c, st, 0n, null];
   } else if (al_truthy(xcbSimdOpP(op))) {
     return xcbStepSimd(c, st, ins, idx);
