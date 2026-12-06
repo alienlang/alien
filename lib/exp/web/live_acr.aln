@@ -20,7 +20,10 @@
     DbCommitBatch make-dbcommitbatch dbcommitbatch-shard dbcommitbatch-tx dbcommitbatch-prev-tx dbcommitbatch-rows
     CdcEvent CdcBatch CdcGap
     CdcCmd
-    cdc-broker-start cdc-subscribe cdc-ack-credits cdc-ack-resync cdc-publish-commit cdc-watermark-sweep cdc-stop)
+    cdc-broker-start cdc-subscribe cdc-ack-credits cdc-ack-resync cdc-publish-commit cdc-watermark-sweep cdc-stop
+    CdcShardedBroker cdcshardedbroker-nshards cdcshardedbroker-shards
+    cdc-broker-start-sharded cdc-sharded-subscribe cdc-sharded-ack-credits cdc-sharded-ack-resync
+    cdc-sharded-publish-commit cdc-sharded-watermark-sweep cdc-sharded-stop)
 
   (import result :as res)
   (import acr_net :as net)
@@ -379,10 +382,10 @@
 
   ;; Fan one commit out over dense slots [s, n) of shard column k, then reap dead slots and resume the loop.
   (def- fanout ((s i64) (k i64) (b DbCommitBatch) (ev CdcEvent) (ix CdcIx) (st !i64-vec)
-                (spids (!map i64 (pid CdcEvent)))) -> bool (!actors !try)
+                (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
     (if (fx>= s (cdcix-n ix))
       (cdc-reap 0 ix st spids)
-      (let ((p (get spids s)))
+      (let ((p (pvec-ref spids s)))
         (if (null p)
           (fanout (fx+ s 1) k b ev ix st spids)
           (fanout (fx+ s 1) k b ev ix (fan-slot s k b ev (cdcix-cap ix) st p) spids)))))
@@ -402,21 +405,21 @@
         (t (mark-dead st (fx+ (fx+ 1 cap) s))))))
 
   ;; Sweep dense slots [s, n) of shard column k, then reap dead slots and resume the loop.
-  (def- sweep ((s i64) (k i64) (sh i64) (head-tx i64) (ix CdcIx) (st !i64-vec) (spids (!map i64 (pid CdcEvent))))
+  (def- sweep ((s i64) (k i64) (sh i64) (head-tx i64) (ix CdcIx) (st !i64-vec) (spids (pvec (? (pid CdcEvent)))))
     -> bool (!actors !try)
     (if (fx>= s (cdcix-n ix))
       (cdc-reap 0 ix st spids)
-      (let ((p (get spids s)))
+      (let ((p (pvec-ref spids s)))
         (if (null p)
           (sweep (fx+ s 1) k sh head-tx ix st spids)
           (sweep (fx+ s 1) k sh head-tx ix (sweep-slot s k sh head-tx (cdcix-cap ix) st p) spids)))))
 
   ;; Mark every slot subscribed by the exited PID dead (matching spid directly), then reap and resume.
-  (def- mark-down ((s i64) (from (pid sym)) (ix CdcIx) (st !i64-vec) (spids (!map i64 (pid CdcEvent))))
+  (def- mark-down ((s i64) (from (pid sym)) (ix CdcIx) (st !i64-vec) (spids (pvec (? (pid CdcEvent)))))
     -> bool (!actors !try)
     (cond
       ((fx>= s (cdcix-n ix)) (cdc-reap 0 ix st spids))
-      ((equal (get spids s) from)
+      ((equal (pvec-ref spids s) from)
        (mark-down (fx+ s 1) from ix (mark-dead st (fx+ (fx+ 1 (cdcix-cap ix)) s)) spids))
       (t (mark-down (fx+ s 1) from ix st spids))))
 
@@ -428,7 +431,7 @@
         (xls-forget (cdr ks) sid (if (fx= (len m) 0) (del xls (car ks)) (put xls (car ks) m))))))
 
   ;; Swap-remove dead slots from s upward (the last slot fills each hole and is rechecked), then resume the loop.
-  (def- cdc-reap ((s i64) (ix CdcIx) (st !i64-vec) (spids (!map i64 (pid CdcEvent)))) -> bool (!actors !try)
+  (def- cdc-reap ((s i64) (ix CdcIx) (st !i64-vec) (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
     (let ((n (cdcix-n ix))
           (cap (cdcix-cap ix)))
       (cond
@@ -438,11 +441,11 @@
          (let* ((last (fx- n 1))
                 (sid-s (i64-vec-ref st (fx+ 1 s)))
                 (sid-l (i64-vec-ref st (fx+ 1 last)))
-                (moved (get spids last))
+                (moved (pvec-ref spids last))
                 ((s1 !i64-vec) (st-move st cap (fx+ 2 (fx* 4 (cdcix-nk ix))) 0 last s))
                 ((s2 !i64-vec) (i64-vec-set s1 0 (fx- (i64-vec-ref s1 0) 1)))
-                ((p0 (!map i64 (pid CdcEvent))) (del spids last))
-                ((p1 (!map i64 (pid CdcEvent))) (if (or (fx= s last) (null moved)) p0 (put p0 s moved)))
+                (p0 (pvec-set spids last nil))
+                (p1 (if (fx= s last) p0 (pvec-set p0 s moved)))
                 (idx0 (del (cdcix-idx ix) sid-s))
                 (idx1 (if (fx= s last) idx0 (put idx0 sid-l s)))
                 (xls (cdcix-xls ix))
@@ -459,7 +462,7 @@
 
   ;; Open a zeroed column for shard sh (seeded from xls) and continue with a publish (b) or sweep (head-tx).
   (def- cdc-open-col ((sh i64) (b (? DbCommitBatch)) (head-tx i64) (ix CdcIx) (st !i64-vec)
-                      (spids (!map i64 (pid CdcEvent)))) -> bool (!actors !try)
+                      (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
     (let* ((n (cdcix-n ix))
            (cap (cdcix-cap ix))
            (k (cdcix-nk ix))
@@ -472,8 +475,8 @@
         (fanout 0 k b (CdcBatch b) ix1 s2 spids))))
 
   ;; Register a new subscriber in dense slot n (growing capacity by doubling up to 1024) and resume the loop.
-  (def- cdc-add ((sid i64) (spid (pid CdcEvent)) (cr0 i64) (ix CdcIx) (st !i64-vec) (spids (!map i64 (pid CdcEvent))))
-    -> bool (!actors !try)
+  (def- cdc-add ((sid i64) (spid (pid CdcEvent)) (cr0 i64) (ix CdcIx) (st !i64-vec)
+                 (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
     (let ((n (cdcix-n ix))
           (cap (cdcix-cap ix))
           (nk (cdcix-nk ix)))
@@ -483,13 +486,13 @@
           (cdc-add sid spid cr0 (make-cdcix (cdcix-idx ix) (cdcix-shs ix) (cdcix-xls ix) n cap1 nk) s1 spids))
         (let* (((s1 !i64-vec) (i64-vec-set st (fx+ 1 n) sid))
                ((s2 !i64-vec) (i64-vec-set s1 (fx+ (fx+ 1 cap) n) cr0))
-               ((p1 (!map i64 (pid CdcEvent))) (put spids n spid)))
+               (p1 (if (fx< n (pvec-len spids)) (pvec-set spids n spid) (pvec-push spids spid))))
           (cdc-loop (make-cdcix (put (cdcix-idx ix) sid n) (cdcix-shs ix) (cdcix-xls ix) (fx+ n 1) cap nk) s2 p1)))))
 
   ;; Caller-authenticated snapshot resync ack: fast-forwards last-sent, clears the gap once snap-tx reaches the
   ;; target, and immediately re-advertises CdcGap(sh, ls1, gt) for a stale snapshot (stale/duplicate ack safe).
   (def- cdc-resync ((slot i64) (p (pid CdcEvent)) (sid i64) (sh i64) (snap-tx i64) (ix CdcIx) (st !i64-vec)
-                    (spids (!map i64 (pid CdcEvent)))) -> bool (!actors !try)
+                    (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
     (let ((k (get-or (cdcix-shs ix) sh -1))
           (cap (cdcix-cap ix)))
       (if (fx< k 0)
@@ -520,7 +523,7 @@
     (cond ((fx< c 0) 0) ((fx> c 1024) 1024) (t c)))
 
   ;; CdcBroker actor loop enforcing subscriber cap, overflow-safe credits, stall isolation, and non-sticking resync.
-  (def- cdc-loop ((ix CdcIx) (st !i64-vec) (spids (!map i64 (pid CdcEvent)))) -> bool (!actors !try)
+  (def- cdc-loop ((ix CdcIx) (st !i64-vec) (spids (pvec (? (pid CdcEvent))))) -> bool (!actors !try)
     (recv-match
       ((CdcPublish b)
        (let ((k (get-or (cdcix-shs ix) (dbcommitbatch-shard b) -1)))
@@ -529,7 +532,7 @@
            (fanout 0 k b (CdcBatch b) ix st spids))))
       ((CdcAckCredits sid caller add-c)
        (let* ((slot (get-or (cdcix-idx ix) sid -1))
-              (p (get spids slot)))
+              (p (if (fx< slot 0) nil (pvec-ref spids slot))))
          ;; Caller-authenticated: acks from any PID other than the subscribed spid are ignored.
          (if (or (null p) (not (equal p caller)))
            (cdc-loop ix st spids)
@@ -538,7 +541,7 @@
              (cdc-loop ix (i64-vec-set st i-cr (if (fx> nc0 1024) 1024 nc0)) spids)))))
       ((CdcAckResync sid caller sh snap-tx)
        (let* ((slot (get-or (cdcix-idx ix) sid -1))
-              (p (get spids slot)))
+              (p (if (fx< slot 0) nil (pvec-ref spids slot))))
          (if (or (null p) (not (equal p caller)))
            (cdc-loop ix st spids)
            (cdc-resync slot p sid sh snap-tx ix st spids))))
@@ -563,7 +566,7 @@
   ;; Initial broker state: empty 16-slot table with no shard columns.
   (def- cdc-init () -> bool (!actors !try)
     (let* (((st !i64-vec) (i64-vec-make (st-size 16 0) 0))
-           ((sp (!map i64 (pid CdcEvent))) (map)))
+           ((sp (pvec (? (pid CdcEvent)))) (pvec-empty)))
       (cdc-loop (make-cdcix (map) (map) (map) 0 16 0) st sp)))
 
   ;; Start the CdcBroker actor.
@@ -604,4 +607,83 @@
   ;; Stop the CdcBroker cleanly.
   (def cdc-stop ((brk (pid CdcCmd))) -> bool !actors
     (send brk (CdcStop))
-    t))
+    t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Sharded CDC Broker (Parallel Multi-Worker Fanout Across K Relay Shards)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sharded CDC broker handle partitioning subscribers across nshards independent CdcBroker relay actors.
+  (struct CdcShardedBroker
+    (nshards i64)
+    (shards (pvec (pid CdcCmd))))
+
+  ;; Deterministic non-negative shard index for subscriber sid across k shards.
+  (def- shard-index ((sid i64) (k i64)) -> i64
+    (let ((m (fxmod sid k)))
+      (if (fx< m 0) (fx+ m k) m)))
+
+  ;; Spawn relay shard actors into dst[0..k) so publishes fan out in parallel across scheduler workers.
+  (def- spawn-shards-loop ((i i64) (k i64) (dst (pvec (pid CdcCmd)))) -> (pvec (pid CdcCmd)) (!actors !try)
+    (if (fx>= i k)
+      dst
+      (spawn-shards-loop (fx+ i 1) k (pvec-push dst (cdc-broker-start)))))
+
+  ;; Start a sharded CDC broker with nshards relay actors (clamped to [1, 64]).
+  (def cdc-broker-start-sharded ((nshards i64)) -> CdcShardedBroker (!actors !try)
+    (let* ((k (cond ((fx< nshards 1) 1) ((fx> nshards 64) 64) (t nshards)))
+           ((empty (pvec (pid CdcCmd))) (pvec-empty))
+           (vs (spawn-shards-loop 0 k empty)))
+      (make-cdcshardedbroker k vs)))
+
+  ;; Subscribe spid under unique sid on its assigned relay shard (preserves exact CdcBroker invariants).
+  (def cdc-sharded-subscribe ((sb CdcShardedBroker) (sid i64) (spid (pid CdcEvent)) (init-credits i64))
+    -> bool (!io !actors)
+    (let ((brk (pvec-ref (cdcshardedbroker-shards sb) (shard-index sid (cdcshardedbroker-nshards sb)))))
+      (cdc-subscribe brk sid spid init-credits)))
+
+  ;; Replenish bounded item credits for subscriber sid on its assigned relay shard (caller-authenticated).
+  (def cdc-sharded-ack-credits ((sb CdcShardedBroker) (sid i64) (add-c i64)) -> bool !actors
+    (let ((brk (pvec-ref (cdcshardedbroker-shards sb) (shard-index sid (cdcshardedbroker-nshards sb)))))
+      (cdc-ack-credits brk sid add-c)))
+
+  ;; Acknowledge snapshot resync at snap-tx for subscriber sid on its assigned relay shard (caller-authenticated).
+  (def cdc-sharded-ack-resync ((sb CdcShardedBroker) (sid i64) (shard i64) (snap-tx i64)) -> bool !actors
+    (let ((brk (pvec-ref (cdcshardedbroker-shards sb) (shard-index sid (cdcshardedbroker-nshards sb)))))
+      (cdc-ack-resync brk sid shard snap-tx)))
+
+  ;; Send one CdcPublish message to each relay shard i..k so all shards fan out in parallel.
+  (def- sharded-pub-loop ((shards (pvec (pid CdcCmd))) (i i64) (k i64) (b DbCommitBatch)) -> bool !actors
+    (if (fx>= i k)
+      t
+      (progn
+        (send (pvec-ref shards i) (CdcPublish b))
+        (sharded-pub-loop shards (fx+ i 1) k b))))
+
+  ;; Publish one commit-atomic DbCommitBatch across all relay shards in parallel.
+  (def cdc-sharded-publish-commit ((sb CdcShardedBroker) (b DbCommitBatch)) -> bool !actors
+    (sharded-pub-loop (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb) b))
+
+  ;; Broadcast a watermark sweep to every relay shard i..k.
+  (def- sharded-sweep-loop ((shards (pvec (pid CdcCmd))) (i i64) (k i64) (sh i64) (head-tx i64)) -> bool !actors
+    (if (fx>= i k)
+      t
+      (progn
+        (send (pvec-ref shards i) (CdcSweep sh head-tx))
+        (sharded-sweep-loop shards (fx+ i 1) k sh head-tx))))
+
+  ;; Run an authoritative ShardHeadTx watermark sweep across all relay shards.
+  (def cdc-sharded-watermark-sweep ((sb CdcShardedBroker) (shard i64) (head-tx i64)) -> bool !actors
+    (sharded-sweep-loop (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb) shard head-tx))
+
+  ;; Stop every relay shard actor i..k cleanly.
+  (def- sharded-stop-loop ((shards (pvec (pid CdcCmd))) (i i64) (k i64)) -> bool !actors
+    (if (fx>= i k)
+      t
+      (progn
+        (send (pvec-ref shards i) (CdcStop))
+        (sharded-stop-loop shards (fx+ i 1) k))))
+
+  ;; Stop all relay shards of a sharded CDC broker cleanly.
+  (def cdc-sharded-stop ((sb CdcShardedBroker)) -> bool !actors
+    (sharded-stop-loop (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb))))
