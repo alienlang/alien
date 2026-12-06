@@ -1212,7 +1212,28 @@ xa_builtin_info_fd(Name) ->
                                                 true -> [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"];
                                                 false -> case (Name =:= "fd-flock") of
                                                     true -> [2, "rt_b_fd_flock", "rt_clo_fd_flock"];
-                                                    false -> nil
+                                                    false -> case (Name =:= "fd-mmap-ro") of
+                                                        true -> [3, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"];
+                                                        false -> case (Name =:= "fd-munmap") of
+                                                            true -> [1, "rt_b_fd_munmap", "rt_clo_fd_munmap"];
+                                                            false -> case (Name =:= "fd-mmap-len") of
+                                                                true -> [1, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"];
+                                                                false -> case (Name =:= "fd-mmap-read-u8") of
+                                                                    true -> [3, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"];
+                                                                    false -> case (Name =:= "fd-mmap-read-i64") of
+                                                                        true -> [2, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"];
+                                                                        false -> case (Name =:= "fd-mmap-read-i64-vec") of
+                                                                            true -> [3, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"];
+                                                                            false -> case (Name =:= "fd-mmap-read-f64-vec") of
+                                                                                true -> [3, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"];
+                                                                                false -> nil
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -1689,7 +1710,16 @@ xa_builtin_info_u(Name) ->
                                 true -> [3, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"];
                                 false -> case (Name =:= "unix-close") of
                                     true -> [1, "rt_b_unix_close", "rt_clo_unix_close"];
-                                    false -> xa_builtin_info_u8(Name)
+                                    false -> case (Name =:= "uring-probe") of
+                                        true -> [0, "rt_b_uring_probe", "rt_clo_uring_probe"];
+                                        false -> case (Name =:= "uring-batch-pwrite-sync") of
+                                            true -> [4, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"];
+                                            false -> case (Name =:= "uring-batch-pread-u8") of
+                                                true -> [3, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"];
+                                                false -> xa_builtin_info_u8(Name)
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
