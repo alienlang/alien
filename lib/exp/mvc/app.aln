@@ -1015,6 +1015,7 @@
                                (fx> (mvcstreamcfg-max-per-principal s) (mvcstreamcfg-max-global s)))) "mvc: invalid stream limits")
         ((and (not (null j)) (or (equal (mvcjobscfg-queue j) "") (fx<= (mvcjobscfg-workers j) 0)
                                (fx> (mvcjobscfg-workers j) 64) (fx< (mvcjobscfg-lease-ms j) 60)
+                               (fx> (mvcjobscfg-lease-ms j) 1099511627776)
                                (fx< (mvcjobscfg-poll-ms j) 5))) "mvc: invalid job pool settings")
         (t nil))))
 
