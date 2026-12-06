@@ -119,6 +119,24 @@ AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
     return am_rt_mk_str(ctx, utf8, byte_len, err);
 }
 
+/* Reserves an AOT module's interned literal pool before its init runs (the generated fn_init wrapper calls it,
+ * so am_app_register_aot sees the verdict) with am_vm_load_slot's verdicts, in its order, for a VM string table
+ * of the same literals: more than cfg.bc_max_strs literals is AM_ERR_VERIFY, then an arena footprint
+ * str_arena_bytes (the sum of 8 + align8(len) over the literals, as am_arena_alloc_obj charges each one) past
+ * cfg.code_str_arena_bytes is AM_ERR_OOM, instead of an AM_ERR_OOM trap in whichever later turn first interns a
+ * literal past either budget. The byte total is 64-bit because 65,536 literals of 65,535 B need 4,295,491,584 B,
+ * past UINT32_MAX; it is only compared, never summed here. A context without an app accepts any pool. */
+int am_rt_const_str_reserve(AmExecCtx *ctx, uint32_t str_count, uint64_t str_arena_bytes) {
+    if (ctx == NULL || ctx->app == NULL) return AM_OK;
+    int err = AM_OK;
+    if (str_count > ctx->app->cfg.bc_max_strs) {
+        (void)rt_err(ctx, &err, AM_ERR_VERIFY);
+    } else if (str_arena_bytes > (uint64_t)ctx->app->cfg.code_str_arena_bytes) {
+        (void)rt_err(ctx, &err, AM_ERR_OOM);
+    }
+    return err;
+}
+
 AmVal am_rt_str_cat(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
     const uint8_t *pa, *pb;
     uint32_t la, lb;
