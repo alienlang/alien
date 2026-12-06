@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1292,6 +1292,10 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     argc = xa_list_len(args)
                     if (al_equal(bhn, "error") or al_equal(bhn, "__xa_contract_fail")):
                         return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-err")], kstk), state)
+                    elif (al_equal(argc, 2) and al_equal(bhn, "vec-make")):
+                        return xa_uq_eval_fn_args([head(args)], 0, None, None, env, dead, uid, cons([sym("vmk-init"), nth(1, args), env], kstk), state)
+                    elif al_truthy(xa_uq_apply_vec_p(bhn, args, env, state)):
+                        return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-fresh"), "vec"], kstk), state)
                     elif ((al_equal(argc, 1) and al_truthy(xa_uq_ro_1arg_p(bhn))) or
                         (al_equal(argc, 2) and al_truthy(xa_uq_ro_2arg_p(bhn))) or
                         (al_equal(argc, 3) and
@@ -1320,6 +1324,106 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                                     else True
                                 )
                                 return xa_uq_eval_fn_args(args, 0, None, None, env, dead, uid, cons([sym("ret-shared")], kstk), state)
+
+# `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
+# function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
+# spread list's elements are shared values (a list never holds a live `!T` handle), so the result is a fresh `!vec`.
+def xa_uq_apply_vec_p(bhn, args, env, state):
+    return (
+        (
+            (
+                (
+                    (
+                        lambda fnm:
+                            (
+                                al_equal(fnm, "__xa_b_vec") or
+                                (
+                                    al_equal(fnm, "vec") and
+                                    (
+                                        al_bool((xa_sb_has_p(fnm, xa_uq_env_vars(env)) is None)) and
+                                        (
+                                            al_bool((xa_sb_get_val(fnm, nth(0, state)) is None)) and
+                                            al_bool((xa_sb_has_p(fnm, nth(2, state)) is None))
+                                        )
+                                    )
+                                )
+                            )
+                    )(str(head(args)))
+                    if symbolp(head(args))
+                    else None
+                )
+                if pairp(tail(args))
+                else None
+            )
+            if pairp(args)
+            else None
+        )
+        if al_equal(bhn, "apply")
+        else None
+    )
+
+# True when `e` is a direct call of a builtin fresh constructor (`vec`, `vec-make`, `(apply vec ...)`, `make-map`,
+# `*-vec-make` ...) no local or user function shadows: a plain-typed fresh value nobody else names, which a
+# vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
+def xa_uq_plain_fresh_call_p(e, env, state):
+    return (
+        (
+            (
+                (
+                    lambda hn:
+                        (
+                            lambda bhn:
+                                (
+                                    lambda args:
+                                        (
+                                            lambda argc:
+                                                (
+                                                    (
+                                                        True
+                                                        if (not (xa_uq_fresh_prod_type(bhn, argc) is None))
+                                                        else (
+                                                            True
+                                                            if (al_equal(argc, 2) and al_equal(bhn, "vec-make"))
+                                                            else xa_uq_apply_vec_p(bhn, args, env, state)
+                                                        )
+                                                    )
+                                                    if al_truthy(al_or(
+                                                        xa_bi_alias_p(hn),
+                                                        lambda: (
+                                                            al_bool((xa_sb_has_p(hn, xa_uq_env_vars(env)) is None)) and
+                                                            al_bool((xa_sb_get_val(hn, nth(0, state)) is None))
+                                                        )
+                                                    ))
+                                                    else None
+                                                )
+                                        )(xa_list_len(args))
+                                )(tail(e))
+                        )(xa_bi_name(hn))
+                )(str(head(e)))
+                if (not (head(e) is None))
+                else None
+            )
+            if symbolp(head(e))
+            else None
+        )
+        if pairp(e)
+        else None
+    )
+
+# `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
+# unique variable, an update of one or a `-> !T` call), since every one of the n slots would alias that unique
+# handle, and return a fresh `!vec` (`vmk-chk`). A direct builtin fresh-constructor fill stays allowed.
+def xa_uq_cont_vmk(kind, fr, val, dead, uid, rem, state):
+    if al_eq(kind, sym("vmk-init")):
+        c = xa_uq_consume_any(val, nth(2, fr), dead, nth(3, state))
+        plain = xa_uq_plain_fresh_call_p(nth(1, fr), nth(2, fr), state)
+        return xa_uq_eval(nth(1, fr), None, nth(2, fr), tail(c), uid, cons([sym("vmk-chk"), nth(2, fr), plain], rem), state)
+    elif (pairp(val) and
+        (al_eq(head(val), sym("uvar")) or (al_eq(head(val), sym("ufresh")) and (nth(2, fr) is None)))):
+        raise RuntimeError(("Uniqueness error: vec-make cannot replicate unique value !" + (str(nth(1, val)) + " into every slot")))
+    else:
+        c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state))
+        return xa_uq_cont([sym("ufresh"), "vec"], tail(c), uid, rem, state)
 
 # Evaluates in-place container updaters (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`),
 # consuming the target and propagating `'ufresh`.
@@ -1592,6 +1696,8 @@ def xa_uq_cont4(kind, fr, val, dead, uid, rem, state):
             else None
         )
         return xa_uq_eval_fn_args(rest, 0, None, None, env, tail(c), uid, cons([sym("upd-cmpd-done"), resbase], rem), state)
+    elif (al_eq(kind, sym("vmk-init")) or al_eq(kind, sym("vmk-chk"))):
+        return xa_uq_cont_vmk(kind, fr, val, dead, uid, rem, state)
     else:
         resbase = nth(1, fr)
         return xa_uq_cont((sym("shared") if (resbase is None) else [sym("ufresh"), resbase]), dead, uid, rem, state)

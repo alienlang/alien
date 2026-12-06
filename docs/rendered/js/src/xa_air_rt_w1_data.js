@@ -9639,12 +9639,13 @@ function xaAirRtW1dRoutines() {
   const __th_1 = xaAirRtW1dHelperRoutines();
   const __th_2 = xaAppendFast(xaAirRtW1dMapRoutines(), __th_1);
   const __th_3 = xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2);
-  const __th_4 = xaAppendFast(xaAirRtW1dPvecRoutines(), __th_3);
-  const __th_5 = xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_4);
-  const __th_6 = xaAppendFast(xaAirRtW1dBytesRoutines(), __th_5);
-  const __th_7 = xaAppendFast(xaAirRtW1dBeam(), __th_6);
-  const __th_8 = xaAppendFast(xaAirRtW1dRng(), __th_7);
-  const __th_9 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_8);
-  return xaAppendFast(xaAirRtW1dPolyRoutines(), __th_9);
+  const __th_4 = xaAppendFast(xaAirRtW1dVecMakeRoutines(), __th_3);
+  const __th_5 = xaAppendFast(xaAirRtW1dPvecRoutines(), __th_4);
+  const __th_6 = xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_5);
+  const __th_7 = xaAppendFast(xaAirRtW1dBytesRoutines(), __th_6);
+  const __th_8 = xaAppendFast(xaAirRtW1dBeam(), __th_7);
+  const __th_9 = xaAppendFast(xaAirRtW1dRng(), __th_8);
+  const __th_10 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_9);
+  return xaAppendFast(xaAirRtW1dPolyRoutines(), __th_10);
 }
 

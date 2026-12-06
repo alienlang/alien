@@ -1272,22 +1272,24 @@
          ((equal hn "at") (cat "al_at(" v0 ", " i ")"))
          (lit-ok (cat (xar-wrap-recv v0) "[" i "]"))
          (t (cat "al_vec_ref(" v0 ", " i ")")))))
-    ((and (xar-pjtr-m-str-in hn "i64-vec-make" "f32-vec-make" "i32-vec-make" "u8-vec-make")
+    ((and (xar-pjtr-m-str-in hn "vec-make" "i64-vec-make" "f64-vec-make" "f32-vec-make" "i32-vec-make" "u8-vec-make")
           (fx= n 2))
      (let ((cnt (xar-render-expr (car args) env stbl lang))
            (fill (xar-render-expr (cadr args) env stbl lang))
            (js-ctor (xar-pjtr-m-str-case hn
+                      ("f64-vec-make" "Float64Array")
                       ("f32-vec-make" "Float32Array")
                       ("i32-vec-make" "Int32Array")
                       ("u8-vec-make" "Uint8Array")
                       (else nil))))
+       ;; An f64-vec-make fill converts like the runtime (an integer becomes a float; a JS BigInt goes via Number).
        (xar-lang-case lang
-         (cat "([" fill "] * " (xar-wrap-recv cnt) ")")
+         (cat "([" (if (equal hn "f64-vec-make") (cat "float(" fill ")") fill) "] * " (xar-wrap-recv cnt) ")")
          (if (null js-ctor)
            (cat "new Array(al_idx(" cnt ")).fill(" fill ")")
            (cat "new " js-ctor "(al_idx(" cnt ")).fill("
-                (if (xar-str-eq2 hn "u8-vec-make" "i32-vec-make") (cat "Number(" fill ")") fill) ")"))
-         (cat "vec![" fill "; (" cnt ") as usize]"))))
+                (if (xar-pjtr-m-str-in hn "u8-vec-make" "i32-vec-make" "f64-vec-make") (cat "Number(" fill ")") fill) ")"))
+         (cat "vec![" (if (equal hn "f64-vec-make") (cat "(" fill ") as f64") fill) "; (" cnt ") as usize]"))))
     ((and (xar-pjtr-m-str-in hn "i64-vec-from-list" "f64-vec-from-list" "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list")
           (fx= n 1))
      (let ((xs (xar-render-expr (car args) env stbl lang))

@@ -137,15 +137,22 @@
             (if (equal k want) v (form-field-scan body (fx+ end 1) n want)))
           (form-field-scan body (fx+ end 1) n want)))))
 
+  ;; True iff ct is exactly the application/x-www-form-urlencoded media type, optionally followed by OWS or parameters;
+  ;; a longer subtype such as application/x-www-form-urlencodedX is a different media type and is not scanned.
+  (def- form-urlencoded-ct-p ((ct str)) -> bool
+    (let ((n (len ct)))
+      (and (fx>= n 33)
+           (equal (wt/ascii-lower (sub ct 0 33)) "application/x-www-form-urlencoded")
+           (or (fx= n 33)
+               (let ((b (byte ct 33))) (or (fx= b 59) (fx= b 32) (fx= b 9)))))))
+
   ;; Extract CSRF token from the configured header, falling back to csrf_token in form-urlencoded bodies.
   (def- csrf-extract-req-token ((req wt/WebReq) (hdr-name str)) -> (? str)
     (let ((h (wt/req-header-get req hdr-name)))
       (if (not (null h))
         h
         (let ((ct (wt/req-header-get req "content-type")))
-          (if (and (not (null ct))
-                   (fx>= (len ct) 33)
-                   (equal (wt/ascii-lower (sub ct 0 33)) "application/x-www-form-urlencoded"))
+          (if (and (not (null ct)) (form-urlencoded-ct-p ct))
             (match (wt/webreq-body req)
               ((wt/ReqBytes body) (form-field-scan body 0 (len body) "csrf_token"))
               (_ nil))
@@ -289,7 +296,17 @@
           (let ((nxt (fx+ cur-m (fx* elapsed-ms refill-per-sec))))
             (if (fx> nxt cap-m) cap-m nxt))))))
 
+  ;; Elapsed milliseconds from prev-ms to now-ms: 0 on a backwards clock, saturating at the i64 maximum instead of
+  ;; silently wrapping (and starving the bucket) when extreme timestamps would overflow the 61-bit subtraction.
+  (def- elapsed-ms-sat ((prev-ms i64) (now-ms i64)) -> i64
+    (cond
+      ((fx<= now-ms prev-ms) 0)
+      ((and (fx< prev-ms 0) (fx> now-ms (fx+ prev-ms 1152921504606846975))) 1152921504606846975)
+      (t (fx- now-ms prev-ms))))
+
   ;; Pure functional token-bucket transition returning allowed flag, updated limiter, retry-after-ms, and remaining tokens.
+  ;; A cost above capacity is clamped to capacity + 1 before any milli-token multiplication, so an oversized cost is
+  ;; always denied with a sane retry-after instead of a silently wrapped 61-bit product.
   (def rate-limiter-check ((rl RateLimiter) (key str) (now-ms i64) (cost i64)) -> RateLimitRes
     (let* ((cfg (ratelimiter-cfg rl))
            (cap (ratelimitcfg-capacity cfg))
@@ -305,10 +322,10 @@
                     cap-m
                     (refill-tokens-milli
                       (ratebucket-tokens-milli existing)
-                      (fx- now-ms prev-ms)
+                      (elapsed-ms-sat prev-ms now-ms)
                       refill
                       cap-m)))
-           (cost-eff (if (fx< cost 0) 0 cost))
+           (cost-eff (cond ((fx< cost 0) 0) ((fx> cost cap) (fx+ cap 1)) (t cost)))
            (cost-m (if (fx> cost-eff cap) (fx+ cap-m 1) (fx* cost-eff 1000)))
            (admitted (if (null existing)
                        (fifo-admit buckets (ratelimiter-evict-front rl) (ratelimiter-evict-rear rl) max-keys key)

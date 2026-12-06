@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; T14-6: a container element `(list (or 'get 'post))` keeps declared union provenance and catches typo arms
+;; under a catch-all.
+(def f ((xs (list (or 'get 'post)))) -> i64
+  (if (pairp xs) (case (car xs) ((get) 1) ((geet) 2) (t 0)) 0))
+(def main () -> i64 (f (list 'get)))

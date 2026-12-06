@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 22 structs | 79 effectful]
+// [Alien pure view (ts) | 129 fns, 23 structs | 79 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1393,21 +1393,44 @@ export namespace acr_reload {
     return modActorLoop(spec);
   }
 
+  /** Startup handshake from a newly spawned module actor after trap-exit is armed. */
+  export type ModActorReady<S, Q, R, K, X> = { tag: "ModReadyAck"; who: ModActorPid<S, Q, R, K, X> };
+  export function ModReadyAck<S, Q, R, K, X>(who: ModActorPid<S, Q, R, K, X>): ModActorReady<S, Q, R, K, X> { return { tag: "ModReadyAck", who }; }
+
   /**
    * Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
    * servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
    * dispatcher (and with it every other server on the version) down; the exit notices are discarded.
+   * Waits for ModReadyAck so no server can link and kill the dispatcher before trap-exit is armed.
    */
   // local
   /** @caps (!io !actors !try !e) */
   function spawnModActor<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>): ModActorPid<S, Q, R, K, X> {
-    return spawn(
+    const caller: Pid<ModActorReady<S, Q, R, K, X>> = self();
+    const mp = spawn(
       (() => {
         sup.trapExit(true);
+        {
+          const me: ModActorPid<S, Q, R, K, X> = self();
+          send(caller, ModReadyAck(me));
+        }
         return modActorLoop(spec);
       }),
       null
     );
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return mp;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "ModReadyAck")) {
+        const who = __xar_m.who;
+        if (al_equal(who, mp)) {
+          return mp;
+        }
+      }
+      return null;
+    }
   }
 
   /** Synchronous request protocol for the versioned code registry GenServer. */
