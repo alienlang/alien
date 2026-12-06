@@ -1,0 +1,187 @@
+;;; examples/mobile/alienpic.aln -- Pure Alien-Mobile 10,000-photo sharing feed.
+;;; Showcases virtualized 10,000-row scrolling across 6 alien locations,
+;;; live pinch-to-zoom, pan, double-tap heart burst animation, and state-
+;;; preserving live hot reload under --strict-types --caps none.
+
+(struct State (likes i64) (liked i64) (zoom i64) (pan-x i64) (pan-y i64) (heart-a i64))
+
+;; Initialize AlienPic hero post state (1284 likes, 1.0x zoom, zero pan/heart).
+(def init () -> State
+  (make-State 1284 0 100 0 0 0))
+
+;; Handle like/heart-burst tap (handler 1) and pinch/pan/animation ticks (handler 2).
+(def update ((s State) (ev Event))
+  (let* ((hid (ev-handler-id ev))
+         (a0 (ev-arg0 ev))
+         (a1 (ev-arg1 ev))
+         (a2 (ev-arg2 ev))
+         (a4 (ev-arg4 ev)))
+    (cons
+      (cond
+        ((= hid 1)
+         (make-State (+ (State-likes s) 1) 1 (State-zoom s)
+                     (State-pan-x s) (State-pan-y s) (if (> a0 0) a0 255)))
+        ((= hid 2)
+         (make-State (State-likes s) (State-liked s) a0 (- a1 500) a2 a4))
+        (t s))
+      nil)))
+
+;; Map each virtualized row index to one of 6 alien explorer handles and worlds.
+(def author-for ((idx i64)) -> str
+  (let ((m (% idx 6)))
+    (cond
+      ((= m 0) "@zorp.orbital  Europa Lagoon")
+      ((= m 1) "@xen.rover    Mars Crimson Arch")
+      ((= m 2) "@nova.cyber   Kepler Bazaar")
+      ((= m 3) "@lux.botanist Pandora Forest")
+      ((= m 4) "@krix.pilot   Titan Citadel")
+      (t "@vix.diver    Gliese Reef"))))
+
+;; Pick a deterministic RGBA avatar accent color for row index idx.
+(def avatar-col ((idx i64)) -> i64
+  (let ((m (% idx 6)))
+    (cond
+      ((= m 0) 227838207)
+      ((= m 1) -363328257)
+      ((= m 2) -618170369)
+      ((= m 3) -601479425)
+      ((= m 4) 42256383)
+      (t 2084236799))))
+
+;; Format zoom percentage (e.g. 240) as a compact scale label ("2.4x").
+(def fmt-zoom ((z i64)) -> str
+  (str-cat (int->str (/ z 100))
+           (str-cat "." (str-cat (int->str (/ (% z 100) 10)) "x"))))
+
+;; Build the root navigation bar and virtualized 10,000-photo LazyList shell.
+(def view ((s State))
+  (let* ((nav-bg 1330046463)
+         (brand-title "AlienPic  v1")
+         (z (State-zoom s))
+         (badge-txt (if (> z 100) (str-cat "ZOOM " (fmt-zoom z)) "10K FEED"))
+         (root-st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255))
+         (nav-st (make-style -1 896 0 536870911 0 536870911 160 224 160 224 160 0 1 -1 1 3 255))
+         (pill-st (make-style -1 480 0 536870911 0 536870911 80 192 80 192 0 0 1 -1 1 1 255))
+         (list-st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 3 0 255)))
+    (v-node 1 1
+      (vec (make-prop 1 -235537921) (make-prop 12 1))
+      (vec (make-bind 2 1) (make-bind 3 2))
+      (vec
+        (v-node 2 2
+          (vec (make-prop 1 nav-bg) (make-prop 12 1))
+          (vec (make-bind 2 1) (make-bind 3 2))
+          (vec
+            (v-node 4 3
+              (vec (make-prop 2 -1) (make-prop 3 320) (make-prop 4 700)
+                   (make-prop 100 brand-title))
+              nil nil (default-style) nil)
+            (v-node 1 4
+              (vec (make-prop 1 253176575) (make-prop 5 160))
+              nil
+              (vec
+                (v-node 4 5
+                  (vec (make-prop 2 -1) (make-prop 3 208) (make-prop 4 700)
+                       (make-prop 100 badge-txt))
+                  nil nil (default-style) nil))
+              pill-st nil))
+          nav-st nil)
+        (v-lazy-list 20 list-st 42 10000 5440 1 4 0 0 10))
+      root-st nil)))
+
+;; Build the clipped photo viewport with GPU transform metadata and overlay pills.
+(def render-photo-box ((idx i64) (z-val i64) (x-val i64) (y-val i64) (h-val i64))
+  (let* ((xf-str (str-cat "xf:" (str-cat (int->str z-val)
+                   (str-cat "," (str-cat (int->str x-val)
+                     (str-cat "," (int->str y-val)))))))
+         (pic-st (make-style -1 3680 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
+         (img-st (make-style -1 3680 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 3 0 3))
+         (zbdg-st (make-style 2080 480 0 536870911 0 536870911 80 160 80 160 0 0 1 -1 1 1 255))
+         (hbdg-st (make-style 2400 720 0 536870911 0 536870911 112 224 112 224 0 0 1 -1 1 1 255)))
+    (v-node 3 (+ 100004 (* idx 10))
+      (vec (make-prop 1 253176575) (make-prop 12 1))
+      nil
+      (vec
+        (v-node 7 (+ 100005 (* idx 10))
+          (vec (make-prop 12 1)
+               (make-prop 102 (str-cat "photo_" (int->str (% idx 6))))
+               (make-prop 105 xf-str))
+          nil nil img-st nil)
+        (v-node 1 (+ 100006 (* idx 10))
+          (vec (make-prop 1 253176524) (make-prop 5 240)
+               (make-prop 8 (if (and (> z-val 100) (= h-val 0)) 235 0)))
+          nil
+          (vec
+            (v-node 4 (+ 100007 (* idx 10))
+              (vec (make-prop 2 -1) (make-prop 3 224) (make-prop 4 700)
+                   (make-prop 100 (str-cat "PINCH " (fmt-zoom z-val))))
+              nil nil (default-style) nil))
+          zbdg-st nil)
+        (v-node 1 (+ 100008 (* idx 10))
+          (vec (make-prop 1 -518174465) (make-prop 5 360)
+               (make-prop 8 h-val))
+          nil
+          (vec
+            (v-node 4 (+ 100009 (* idx 10))
+              (vec (make-prop 2 -1) (make-prop 3 288) (make-prop 4 700)
+                   (make-prop 100 "LIKED! +1"))
+              nil nil (default-style) nil))
+          hbdg-st nil))
+      pic-st nil)))
+
+;; Render one virtualized AlienPic feed card (header, clipped photo, action footer).
+(def render-row ((s State) (list-id i64) (idx i64))
+  (let* ((is-hero (= idx 13))
+         (z-val (if is-hero (State-zoom s) 100))
+         (x-val (if is-hero (State-pan-x s) 0))
+         (y-val (if is-hero (State-pan-y s) 0))
+         (h-val (if is-hero (State-heart-a s) 0))
+         (is-liked (if is-hero (= (State-liked s) 1) (= (% idx 5) 0)))
+         (post-likes (if is-hero (State-likes s) (+ 420 (* (% idx 19) 37))))
+         (card-st (make-style -1 5248 0 536870911 0 536870911 0 0 128 0 0 0 1 -1 3 0 255))
+         (hdr-st (make-style -1 704 0 536870911 0 536870911 112 224 112 224 160 0 1 -1 1 0 255))
+         (ava-st (make-style 448 448 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
+         (ftr-st (make-style -1 736 0 536870911 0 536870911 112 224 112 224 192 0 1 -1 1 0 255))
+         (btn-st (make-style 2160 512 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
+         (grow-st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 0 0 255)))
+    (v-node 1 idx
+      (vec (make-prop 1 -1) (make-prop 12 1))
+      nil
+      (vec
+        (v-node 2 (+ 100000 (* idx 10))
+          (vec (make-prop 1 -1))
+          nil
+          (vec
+            (v-node 1 (+ 100001 (* idx 10))
+              (vec (make-prop 1 (avatar-col idx)) (make-prop 5 224))
+              nil nil ava-st nil)
+            (v-node 4 (+ 100002 (* idx 10))
+              (vec (make-prop 2 253176575) (make-prop 3 224) (make-prop 4 700)
+                   (make-prop 100 (author-for idx)))
+              nil nil grow-st nil)
+            (v-node 4 (+ 100003 (* idx 10))
+              (vec (make-prop 2 1685359615) (make-prop 3 192) (make-prop 4 600)
+                   (make-prop 100 (str-cat "#" (int->str idx))))
+              nil nil (default-style) nil))
+          hdr-st nil)
+        (render-photo-box idx z-val x-val y-val h-val)
+        (v-node 2 (+ 200000 (* idx 10))
+          (vec (make-prop 1 -1))
+          nil
+          (vec
+            (v-node 5 (+ 200001 (* idx 10))
+              (vec (make-prop 1 (if is-liked -518174465 -488050433))
+                   (make-prop 2 (if is-liked -1 253176575))
+                   (make-prop 3 224) (make-prop 4 700) (make-prop 5 160)
+                   (make-prop 100 (str-cat (if is-liked "Liked " "Like ") (int->str post-likes))))
+              (vec (make-bind 2 1))
+              nil btn-st nil)
+            (v-node 4 (+ 200002 (* idx 10))
+              (vec (make-prop 2 1685359615) (make-prop 3 208) (make-prop 4 500)
+                   (make-prop 100 (str-cat (int->str (+ 18 (% idx 31))) " comments")))
+              nil nil grow-st nil)
+            (v-node 4 (+ 200003 (* idx 10))
+              (vec (make-prop 2 1330046463) (make-prop 3 208) (make-prop 4 700)
+                   (make-prop 100 (fmt-zoom z-val)))
+              nil nil (default-style) nil))
+          ftr-st nil))
+      card-st nil)))

@@ -1,0 +1,590 @@
+;;; lib/exp/web/html.aln -- Closed HtmlNode ADT, strict HTML5 context-automaton serializer & fast !strbuf SSR
+;;; 100% pure (--caps none --strict-types). Enforces closed HTML-only tag/attr allowlists, void and RCDATA
+;;; rules, aw-* and DOM-property clobbering guards on both id and name, hardened URL validation (rejecting
+;;; controls, backslashes, and protocol-relative //), strict RFC 8259 HJsonScript escaping, and manifest-only
+;;; HScriptBootstrap nonce injection.
+
+(module exp.web.html
+  (export
+    HtmlAttr AAttr AUrl AData AAria ABool
+    HtmlNode HText HElem HFrag HJsonScript HScriptBootstrap
+    SafeHtml safehtml-bytes
+    ScriptManifest make-scriptmanifest scriptmanifest-entries
+    html-tag-allowed-p html-void-tag-p html-rcdata-tag-p html-attr-allowed-p html-url-attr-p
+    html-bool-attr-p html-safe-suffix-p html-reserved-dom-id-p html-sanitize-user-id
+    html-safe-url html-nonce-valid-p
+    strbuf-push-html-text! strbuf-push-html-attr! strbuf-push-safe-url!
+    html-escape-text html-escape-attr html-escape-json-script
+    html-render-with html-render html-render-safe-with html-render-safe html-render-table-page-safe
+    h-text h-el h-frag h-json-script h-bootstrap
+    html-patch-attr-ok-p)
+
+  (import result :as res)
+  (import exp.json :as json)
+
+  ;; Opaque sealed HTML document minted ONLY by the closed HtmlNode/auto-escaped renderers in this module.
+  ;; make-safehtml is intentionally unexported so no external module can forge active HTML bytes.
+  (struct SafeHtml
+    (bytes str))
+
+  ;; Local ASCII lowercase helper (keeps exp.web.html dependency-free from exp.web.types).
+  (def- html-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (html-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+  (def- html-ascii-lower ((s str)) -> str
+    (html-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Closed HtmlNode & HtmlAttr ADTs + Static Script Manifest
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed HTML attribute variants enforcing strict context classification at serialization time.
+  (data HtmlAttr
+    (AAttr (name sym) (val str))
+    (AUrl  (name sym) (url str))
+    (AData (suffix str) (val str))
+    (AAria (suffix str) (val str))
+    (ABool (name sym) (on bool)))
+
+  ;; Closed immutable HTML AST: no unescaped raw-HTML constructor exists in this module.
+  (data HtmlNode
+    (HText (text str))
+    (HElem (tag sym) (attrs (list HtmlAttr)) (kids (list HtmlNode)))
+    (HFrag (kids (list HtmlNode)))
+    (HJsonScript (id str) (json-str str))
+    (HScriptBootstrap (asset-id sym)))
+
+  ;; Closed operator manifest mapping approved static script asset symbols to local single-slash URLs.
+  (struct ScriptManifest
+    (entries (map sym str)))
+
+  ;; Convenience node constructors.
+  (def h-text ((s str)) -> HtmlNode (HText s))
+  (def h-el ((tag sym) (attrs (list HtmlAttr)) (kids (list HtmlNode))) -> HtmlNode (HElem tag attrs kids))
+  (def h-frag ((kids (list HtmlNode))) -> HtmlNode (HFrag kids))
+  (def h-json-script ((id str) (json-str str)) -> HtmlNode (HJsonScript id json-str))
+  (def h-bootstrap ((asset-id sym)) -> HtmlNode (HScriptBootstrap asset-id))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Closed HTML-Only Tag, Void, RCDATA, Attribute & DOM-Clobbering Guards
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff tag is in the closed HTML-only allowlist (excludes script, style, iframe, object, embed, base, svg, math).
+  (def html-tag-allowed-p ((tag sym)) -> bool
+    (case tag
+      ((html head body title meta link header footer nav main section article aside
+        div span p h1 h2 h3 h4 h5 h6 ul ol li dl dt dd
+        table thead tbody tfoot tr th td form fieldset legend label input button
+        select option textarea a img pre code strong em small time
+        blockquote figure figcaption br hr) t)
+      (else nil)))
+
+  ;; True iff tag is an HTML void element that MUST serialize without children or closing tag.
+  (def html-void-tag-p ((tag sym)) -> bool
+    (case tag
+      ((meta link input img br hr) t)
+      (else nil)))
+
+  ;; True iff tag is an RCDATA element (<title>, <textarea>) whose children MUST be escaped plain text only.
+  (def html-rcdata-tag-p ((tag sym)) -> bool
+    (case tag
+      ((title textarea) t)
+      (else nil)))
+
+  ;; True iff non-URL attribute name is in the closed allowlist (forbids on*, style, srcdoc, srcset, http-equiv, xmlns*).
+  (def html-attr-allowed-p ((name sym)) -> bool
+    (case name
+      ((class id role title alt type name value placeholder colspan rowspan scope
+        target rel method autocomplete for min max step maxlength rows cols
+        width height loading charset content lang) t)
+      (else nil)))
+
+  ;; True iff attr is a URL-bearing attribute routed exclusively through html-safe-url.
+  (def html-url-attr-p ((name sym)) -> bool
+    (case name
+      ((href src action formaction cite poster) t)
+      (else nil)))
+
+  ;; True iff attr is an allowlisted HTML boolean attribute.
+  (def html-bool-attr-p ((name sym)) -> bool
+    (case name
+      ((disabled checked selected readonly required multiple autofocus open) t)
+      (else nil)))
+
+  ;; Verify every byte in s[i..n) is lowercase [a-z0-9-] for data-*/aria-* suffixes.
+  (def- suffix-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 45))
+          (suffix-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff suffix is valid for data-<suffix> or aria-<suffix> (1..64 lowercase [a-z0-9-]).
+  (def html-safe-suffix-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 64) (suffix-loop s 0 n))))
+
+  ;; Strip C0/DEL control bytes before ID/name clobber checks so control stripping cannot synthesize reserved names.
+  (def- strip-ctl-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (or (fx<= b 31) (fx= b 127))
+          (strip-ctl-loop s (fx+ i 1) n sb)
+          (strip-ctl-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+  ;; True iff normalized id/name collides with the reserved aw-* server prefix or DOM clobbering globals.
+  (def html-reserved-dom-id-p ((s str)) -> bool
+    (let* ((clean (strip-ctl-loop s 0 (len s) (strbuf-new (len s))))
+           (lo (html-ascii-lower clean)))
+      (or (and (fx>= (len lo) 3) (string-eq-at lo 0 "aw-"))
+          (equal lo "location") (equal lo "document") (equal lo "window")
+          (equal lo "cookie") (equal lo "domain") (equal lo "forms")
+          (equal lo "scripts") (equal lo "body") (equal lo "head")
+          (equal lo "top") (equal lo "parent") (equal lo "self")
+          (equal lo "getelementbyid") (equal lo "addeventlistener")
+          (equal lo "queryselector") (equal lo "createelement"))))
+
+  ;; Unambiguously namespace user-controlled id/name values with "u-" after control stripping (universal DOM-clobber defense).
+  (def html-sanitize-user-id ((s str)) -> str
+    (let ((clean (strip-ctl-loop s 0 (len s) (strbuf-new (len s)))))
+      (cat "u-" clean)))
+
+  ;; Verify HJsonScript reserved ID syntax: ^aw-[a-z0-9_-]{1,60}$.
+  (def- json-id-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 45) (fx= b 95))
+          (json-id-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff id matches the strict reserved HJsonScript id pattern ^aw-[a-z0-9_-]{1,60}$.
+  (def- valid-json-script-id-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx>= n 4) (fx<= n 63) (string-eq-at id 0 "aw-") (json-id-loop id 3 n))))
+
+  ;; Verify CSP nonce bytes belong strictly to base64/base64url alphabet (16..128 bytes).
+  (def- nonce-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 43) (fx= b 47) (fx= b 95) (fx= b 61) (fx= b 45))
+          (nonce-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff nonce is a safe CSP script nonce (16..128 base64/base64url chars).
+  (def html-nonce-valid-p ((nonce str)) -> bool
+    (let ((n (len nonce)))
+      (and (fx>= n 16) (fx<= n 128) (nonce-loop nonce 0 n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Hardened URL Validation (Neutralizing WHATWG Control-Stripping & // Bypass)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff s contains any C0/DEL control byte (0x00..0x1F, 0x7F) or backslash '\' (92).
+  (def- url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx<= b 31) (fx= b 127) (fx= b 92))
+          t
+          (url-has-bad-byte-p s (fx+ i 1) n)))))
+
+  ;; Zero-allocation case-insensitive ASCII prefix match on s[0..pn).
+  (def- starts-ci-loop ((s str) (pfx str) (i i64) (pn i64)) -> bool
+    (if (fx>= i pn)
+      t
+      (let* ((b (byte s i))
+             (lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (if (fx= lo (byte pfx i))
+          (starts-ci-loop s pfx (fx+ i 1) pn)
+          nil))))
+
+  ;; True iff s starts with lowercase ASCII prefix pfx case-insensitively (zero allocations).
+  (def- starts-ci-p ((s str) (pfx str)) -> bool
+    (let ((pn (len pfx)))
+      (and (fx>= (len s) pn) (starts-ci-loop s pfx 0 pn))))
+
+  ;; True iff s is a local-only single-slash path ("/..." with second byte neither '/' nor '\').
+  (def- local-single-slash-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (fx= (byte s 0) 47)
+           (or (fx= n 1) (and (not (fx= (byte s 1) 47)) (not (fx= (byte s 1) 92)))))))
+
+  ;; Validate URL against strict allowlist; checks https:// and / first (common case), rejects controls, \, and //.
+  (def html-safe-url ((u str)) -> str
+    (let ((n (len u)))
+      (cond
+        ((fx= n 0) "#blocked-url")
+        ((url-has-bad-byte-p u 0 n) "#blocked-url")
+        ((and (fx>= n 2) (fx= (byte u 0) 47) (fx= (byte u 1) 47)) "#blocked-url")
+        ((or (starts-ci-p u "https://")
+             (local-single-slash-p u)
+             (starts-ci-p u "http://")
+             (starts-ci-p u "mailto:")
+             (and (fx>= n 2) (string-eq-at u 0 "./"))
+             (and (fx>= n 3) (string-eq-at u 0 "../"))
+             (fx= (byte u 0) 35)
+             (fx= (byte u 0) 63))
+         u)
+        (t "#blocked-url"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. High-Speed Single-Buffer !strbuf Escapers (Single-Comparison Fast Path)
+  ;; ---------------------------------------------------------------------------
+
+  ;; 4-byte unrolled HTML text escaper into !strbuf.
+  ;; All 5 HTML special bytes ('"'=34, '&'=38, '''=39, '<'=60, '>'=62) are <= 62, so 4 bytes > 62 skip in 1 step!
+  (def- push-escaped-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n)
+       (if (fx< run-start n) (strbuf-push-slice! sb s run-start n) sb))
+      ((and (fx<= (fx+ i 4) n)
+            (fx> (byte s i) 62)
+            (fx> (byte s (fx+ i 1)) 62)
+            (fx> (byte s (fx+ i 2)) 62)
+            (fx> (byte s (fx+ i 3)) 62))
+       (push-escaped-loop s (fx+ i 4) n run-start sb))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx> b 62) (push-escaped-loop s (fx+ i 1) n run-start sb))
+           ((fx= b 38)
+            (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+              (push-escaped-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "&amp;"))))
+           ((fx= b 60)
+            (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+              (push-escaped-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "&lt;"))))
+           ((fx= b 62)
+            (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+              (push-escaped-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "&gt;"))))
+           ((fx= b 34)
+            (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+              (push-escaped-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "&quot;"))))
+           ((fx= b 39)
+            (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+              (push-escaped-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "&#x27;"))))
+           (t (push-escaped-loop s (fx+ i 1) n run-start sb)))))))
+
+  ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations.
+  (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
+    (push-escaped-loop s 0 (len s) 0 sb))
+
+  ;; Stream double-quoted HTML attribute value (stripping C0/DEL controls and escaping &, <, >, ", ') into !strbuf.
+  (def- push-attr-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if (fx< run-start n) (strbuf-push-slice! sb s run-start n) sb)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx> b 62) (not (fx= b 127)))
+           (push-attr-loop s (fx+ i 1) n run-start sb))
+          ((or (fx<= b 31) (fx= b 127))
+           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+             (push-attr-loop s (fx+ i 1) n (fx+ i 1) sb1)))
+          ((or (fx= b 38) (fx= b 60) (fx= b 62) (fx= b 34) (fx= b 39))
+           (let* (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb))
+                  (ent (case b (38 "&amp;") (60 "&lt;") (62 "&gt;") (34 "&quot;") (else "&#x27;"))))
+             (push-attr-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 ent))))
+          (t (push-attr-loop s (fx+ i 1) n run-start sb))))))
+
+  ;; Stream an escaped HTML attribute value into !strbuf.
+  (def strbuf-push-html-attr! ((sb !strbuf) (s str)) -> !strbuf
+    (push-attr-loop s 0 (len s) 0 sb))
+
+  ;; 4-byte unrolled URL byte classifier (0=clean no-escape, 1=valid needs-escape, -1=blocked control/backslash).
+  (def- url-scan-class ((u str) (i i64) (n i64) (need-esc bool)) -> i64
+    (cond
+      ((fx>= i n) (if need-esc 1 0))
+      ((and (fx<= (fx+ i 4) n)
+            (let ((b0 (byte u i)) (b1 (byte u (fx+ i 1))) (b2 (byte u (fx+ i 2))) (b3 (byte u (fx+ i 3))))
+              (and (fx> b0 62) (fx< b0 92) (fx> b1 62) (fx< b1 92)
+                   (fx> b2 62) (fx< b2 92) (fx> b3 62) (fx< b3 92))))
+       (url-scan-class u (fx+ i 4) n need-esc))
+      (t
+       (let ((b (byte u i)))
+         (cond
+           ((and (fx> b 62) (not (fx= b 92)) (not (fx= b 127)))
+            (url-scan-class u (fx+ i 1) n need-esc))
+           ((or (fx<= b 31) (fx= b 127) (fx= b 92)) -1)
+           ((or (fx= b 38) (fx= b 60) (fx= b 62) (fx= b 34) (fx= b 39))
+            (url-scan-class u (fx+ i 1) n t))
+           (t (url-scan-class u (fx+ i 1) n need-esc)))))))
+
+  ;; Fast check for standard safe URL schemes using literal string-eq-at before case-insensitive fallback.
+  (def- url-scheme-ok-p ((u str) (n i64)) -> bool
+    (or (string-eq-at u 0 "https://")
+        (local-single-slash-p u)
+        (string-eq-at u 0 "http://")
+        (starts-ci-p u "https://")
+        (starts-ci-p u "http://")
+        (starts-ci-p u "mailto:")
+        (and (fx>= n 2) (string-eq-at u 0 "./"))
+        (and (fx>= n 3) (string-eq-at u 0 "../"))
+        (fx= (byte u 0) 35)
+        (fx= (byte u 0) 63)))
+
+  ;; Single-pass validated URL emitter using SIMD bytes-find-json-special pre-check + bulk copy on clean URLs.
+  (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf
+    (let ((n (len u)))
+      (if (or (fx= n 0)
+              (and (fx>= n 2) (fx= (byte u 0) 47) (fx= (byte u 1) 47))
+              (not (url-scheme-ok-p u n)))
+        (strbuf-push-str! sb "#blocked-url")
+        (let ((js (bytes-find-json-special u 0 n)))
+          (if (and (fx< js n)
+                   (let ((jb (byte u js))) (or (fx<= jb 31) (fx= jb 92))))
+            (strbuf-push-str! sb "#blocked-url")
+            (let ((cls (url-scan-class u 0 n nil)))
+              (cond
+                ((fx= cls 0) (strbuf-push-str! sb u))
+                ((fx= cls 1) (push-attr-loop u 0 n 0 sb))
+                (t (strbuf-push-str! sb "#blocked-url")))))))))
+
+  ;; Escape text for HTML text context.
+  (def html-escape-text ((s str)) -> str
+    (strbuf-to-str (strbuf-push-html-text! (strbuf-new (len s)) s)))
+
+  ;; Escape text for double-quoted HTML attribute context.
+  (def html-escape-attr ((s str)) -> str
+    (strbuf-to-str (strbuf-push-html-attr! (strbuf-new (len s)) s)))
+
+  ;; Escape <, >, &, U+2028, and U+2029 inside an already-validated JSON string for <script type="application/json">.
+  (def- push-json-script-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if (fx< run-start n) (strbuf-push-slice! sb s run-start n) sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 60)
+           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u003c"))))
+          ((fx= b 62)
+           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u003e"))))
+          ((fx= b 38)
+           (let (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb)))
+             (push-json-script-loop s (fx+ i 1) n (fx+ i 1) (strbuf-push-str! sb1 "\\u0026"))))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
+                (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
+           (let* (((sb1 !strbuf) (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb))
+                  (esc (if (fx= (byte s (fx+ i 2)) 168) "\\u2028" "\\u2029")))
+             (push-json-script-loop s (fx+ i 3) n (fx+ i 3) (strbuf-push-str! sb1 esc))))
+          (t (push-json-script-loop s (fx+ i 1) n run-start sb))))))
+
+  ;; Validate strict RFC 8259 JSON and escape <, >, &, U+2028, U+2029 for script-data safety.
+  (def html-escape-json-script ((json-str str)) -> (res/Result str str)
+    (let ((dec (json/json-parse json-str)))
+      (if (not (car dec))
+        (res/Err "html: HJsonScript payload is not valid RFC 8259 JSON")
+        (res/Ok (strbuf-to-str (push-json-script-loop json-str 0 (len json-str) 0 (strbuf-new (len json-str))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Trusted HtmlNode Serializer & Safe Response Sink
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a tag-specific attribute constraint allows emitting attr on tag (restricts <meta> and <link>).
+  (def- tag-attr-ok-p ((tag sym) (attr sym) (val str)) -> bool
+    (cond
+      ((eq tag 'meta)
+       (or (eq attr 'charset)
+           (and (eq attr 'name) (equal (html-ascii-lower val) "viewport"))
+           (eq attr 'content)))
+      ((eq tag 'link)
+       (or (and (eq attr 'rel) (equal (html-ascii-lower val) "stylesheet"))
+           (and (eq attr 'href) (local-single-slash-p val) (not (url-has-bad-byte-p val 0 (len val))))))
+      (t t)))
+
+  ;; Emit one validated HtmlAttr onto tag into !strbuf (failing closed by dropping disallowed attributes).
+  (def- render-attr! ((tag sym) (a HtmlAttr) (sb !strbuf)) -> !strbuf
+    (match a
+      ((AAttr nm raw-val)
+       (if (and (html-attr-allowed-p nm) (tag-attr-ok-p tag nm raw-val))
+         (let* ((nm-s (string-downcase (str nm)))
+                (val (if (and (or (eq nm 'id) (eq nm 'name)) (not (and (eq tag 'meta) (eq nm 'name))))
+                       (html-sanitize-user-id raw-val)
+                       raw-val))
+                ((sb1 !strbuf) (strbuf-push-byte! sb 32))
+                ((sb2 !strbuf) (strbuf-push-str! sb1 nm-s))
+                ((sb3 !strbuf) (strbuf-push-str! sb2 "=\""))
+                ((sb4 !strbuf) (strbuf-push-html-attr! sb3 val)))
+           (strbuf-push-byte! sb4 34))
+         sb))
+      ((AUrl nm raw-u)
+       (if (and (html-url-attr-p nm) (tag-attr-ok-p tag nm raw-u))
+         (let* ((nm-s (string-downcase (str nm)))
+                ((sb1 !strbuf) (strbuf-push-byte! sb 32))
+                ((sb2 !strbuf) (strbuf-push-str! sb1 nm-s))
+                ((sb3 !strbuf) (strbuf-push-str! sb2 "=\""))
+                ((sb4 !strbuf) (strbuf-push-safe-url! sb3 raw-u)))
+           (strbuf-push-byte! sb4 34))
+         sb))
+      ((AData suf val)
+       (if (html-safe-suffix-p suf)
+         (let* (((sb1 !strbuf) (strbuf-push-str! sb " data-"))
+                ((sb2 !strbuf) (strbuf-push-str! sb1 suf))
+                ((sb3 !strbuf) (strbuf-push-str! sb2 "=\""))
+                ((sb4 !strbuf) (strbuf-push-html-attr! sb3 val)))
+           (strbuf-push-byte! sb4 34))
+         sb))
+      ((AAria suf val)
+       (if (html-safe-suffix-p suf)
+         (let* (((sb1 !strbuf) (strbuf-push-str! sb " aria-"))
+                ((sb2 !strbuf) (strbuf-push-str! sb1 suf))
+                ((sb3 !strbuf) (strbuf-push-str! sb2 "=\""))
+                ((sb4 !strbuf) (strbuf-push-html-attr! sb3 val)))
+           (strbuf-push-byte! sb4 34))
+         sb))
+      ((ABool nm on)
+       (if (and on (html-bool-attr-p nm))
+         (let (((sb1 !strbuf) (strbuf-push-byte! sb 32)))
+           (strbuf-push-str! sb1 (string-downcase (str nm))))
+         sb))))
+
+  ;; Emit all attributes of an element into !strbuf.
+  (def- render-attrs! ((tag sym) (as (list HtmlAttr)) (sb !strbuf)) -> !strbuf
+    (if (null as)
+      sb
+      (render-attrs! tag (cdr as) (render-attr! tag (car as) sb))))
+
+  ;; Emit only escaped text children inside RCDATA elements (<title>, <textarea>).
+  (def- render-rcdata-kids! ((kids (list HtmlNode)) (sb !strbuf)) -> !strbuf
+    (if (null kids)
+      sb
+      (match (car kids)
+        ((HText t0) (render-rcdata-kids! (cdr kids) (strbuf-push-html-text! sb t0)))
+        ((HFrag ks) (render-rcdata-kids! (cdr kids) (render-rcdata-kids! ks sb)))
+        (_ (render-rcdata-kids! (cdr kids) sb)))))
+
+  ;; Render a list of child HtmlNodes under depth bound into !strbuf.
+  (def- render-kids! ((kids (list HtmlNode)) (mf ScriptManifest) (nonce str) (depth i64) (sb !strbuf)) -> !strbuf
+    (if (or (null kids) (fx<= depth 0))
+      sb
+      (render-kids! (cdr kids) mf nonce depth (render-node! (car kids) mf nonce depth sb))))
+
+  ;; Render one closed HtmlNode into !strbuf enforcing every tag, void, RCDATA, JSON, and manifest rule.
+  (def- render-node! ((node HtmlNode) (mf ScriptManifest) (nonce str) (depth i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= depth 0)
+      sb
+      (match node
+        ((HText s) (strbuf-push-html-text! sb s))
+        ((HFrag ks) (render-kids! ks mf nonce (fx- depth 1) sb))
+        ((HElem tag attrs kids)
+         (if (not (html-tag-allowed-p tag))
+           sb
+           (let* ((ts (string-downcase (str tag)))
+                  ((sb1 !strbuf) (strbuf-push-byte! sb 60))
+                  ((sb2 !strbuf) (strbuf-push-str! sb1 ts))
+                  ((sb3 !strbuf) (render-attrs! tag attrs sb2))
+                  ((sb4 !strbuf) (strbuf-push-byte! sb3 62)))
+             (cond
+               ((html-void-tag-p tag) sb4)
+               ((html-rcdata-tag-p tag)
+                (let* (((sb5 !strbuf) (render-rcdata-kids! kids sb4))
+                       ((sb6 !strbuf) (strbuf-push-str! sb5 "</"))
+                       ((sb7 !strbuf) (strbuf-push-str! sb6 ts)))
+                  (strbuf-push-byte! sb7 62)))
+               (t
+                (let* (((sb5 !strbuf) (render-kids! kids mf nonce (fx- depth 1) sb4))
+                       ((sb6 !strbuf) (strbuf-push-str! sb5 "</"))
+                       ((sb7 !strbuf) (strbuf-push-str! sb6 ts)))
+                  (strbuf-push-byte! sb7 62)))))))
+        ((HJsonScript id js)
+         (if (not (valid-json-script-id-p id))
+           sb
+           (match (html-escape-json-script js)
+             ((res/Err _) sb)
+             ((res/Ok safe-js)
+              (let* (((sb1 !strbuf) (strbuf-push-str! sb "<script type=\"application/json\" id=\""))
+                     ((sb2 !strbuf) (strbuf-push-str! sb1 id))
+                     ((sb3 !strbuf) (strbuf-push-str! sb2 "\">"))
+                     ((sb4 !strbuf) (strbuf-push-str! sb3 safe-js)))
+                (strbuf-push-str! sb4 "</script>"))))))
+        ((HScriptBootstrap aid)
+         (let ((src (get (scriptmanifest-entries mf) aid)))
+           (if (and (not (null src))
+                    (local-single-slash-p src)
+                    (not (url-has-bad-byte-p src 0 (len src)))
+                    (html-nonce-valid-p nonce))
+             (let* (((sb1 !strbuf) (strbuf-push-str! sb "<script src=\""))
+                    ((sb2 !strbuf) (strbuf-push-html-attr! sb1 src))
+                    ((sb3 !strbuf) (strbuf-push-str! sb2 "\" nonce=\""))
+                    ((sb4 !strbuf) (strbuf-push-str! sb3 nonce)))
+               (strbuf-push-str! sb4 "\" defer></script>"))
+             sb))))))
+
+  ;; Render node with explicit script manifest and CSP nonce into a single UTF-8 HTML string (max depth 128).
+  (def html-render-with ((node HtmlNode) (mf ScriptManifest) (nonce str)) -> str
+    (strbuf-to-str (render-node! node mf nonce 128 (strbuf-new 256))))
+
+  ;; Render node with an empty script manifest and empty nonce (for pure HTML fragments/pages without scripts).
+  (def html-render ((node HtmlNode)) -> str
+    (html-render-with node (make-scriptmanifest (map)) ""))
+
+  ;; Render closed HtmlNode with manifest & CSP nonce into an unforgeable SafeHtml document.
+  (def html-render-safe-with ((node HtmlNode) (mf ScriptManifest) (nonce str)) -> SafeHtml
+    (make-safehtml (html-render-with node mf nonce)))
+
+  ;; Render closed HtmlNode with empty manifest into an unforgeable SafeHtml document.
+  (def html-render-safe ((node HtmlNode)) -> SafeHtml
+    (make-safehtml (html-render node)))
+
+  ;; Streaming auto-escaped table row helper emitting strictly escaped text cells and validated link URLs into !strbuf.
+  (def- table-rows-safe-loop ((i i64) (count i64) (base i64)
+                              (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
+                              (link-text str) (sb !strbuf)) -> !strbuf
+    (if (fx>= i count)
+      sb
+      (let* ((uid (fx+ base i))
+             ((sb1 !strbuf) (strbuf-push-str! sb "<tr><td>"))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (str uid)))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 "</td><td>"))
+             ((sb4 !strbuf) (strbuf-push-html-text! sb3 (funcall name-fn uid)))
+             ((sb5 !strbuf) (strbuf-push-str! sb4 "</td><td><a href=\""))
+             ((sb6 !strbuf) (strbuf-push-safe-url! sb5 (funcall url-fn uid)))
+             ((sb7 !strbuf) (strbuf-push-str! sb6 "\">"))
+             ((sb8 !strbuf) (strbuf-push-html-text! sb7 link-text))
+             ((sb9 !strbuf) (strbuf-push-str! sb8 "</a></td></tr>")))
+        (table-rows-safe-loop (fx+ i 1) count base name-fn url-fn link-text sb9))))
+
+  ;; Render an auto-escaped HTML5 table document directly into an unforgeable SafeHtml (zero intermediate DOM nodes).
+  (def html-render-table-page-safe ((title str) (base i64) (count i64)
+                                    (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
+                                    (link-text str)) -> SafeHtml
+    (let* (((sb0 !strbuf) (strbuf-new (fx+ 256 (fx* count 144))))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "<!doctype html><html><head><title>"))
+           ((sb2 !strbuf) (strbuf-push-html-text! sb1 title))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "</title></head><body><table><tbody>"))
+           ((sb4 !strbuf) (table-rows-safe-loop 0 count base name-fn url-fn link-text sb3))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 "</tbody></table></body></html>")))
+      (make-safehtml (strbuf-to-str sb5))))
+
+  ;; Validate a dynamic DOM patch SetAttr operation using the exact same tag, URL, and "u-" ID prefix rules as SSR.
+  (def html-patch-attr-ok-p ((tag sym) (attr str) (val str)) -> bool
+    (let ((lo (html-ascii-lower attr)))
+      (cond
+        ((not (html-tag-allowed-p tag)) nil)
+        ((and (fx>= (len lo) 5) (string-eq-at lo 0 "data-")) (html-safe-suffix-p (sub lo 5 (len lo))))
+        ((and (fx>= (len lo) 5) (string-eq-at lo 0 "aria-")) (html-safe-suffix-p (sub lo 5 (len lo))))
+        ((or (equal lo "id") (equal lo "name"))
+         (and (not (eq tag 'meta))
+              (fx>= (len val) 3)
+              (string-eq-at val 0 "u-")
+              (not (url-has-bad-byte-p val 0 (len val)))))
+        ((or (equal lo "href") (equal lo "src") (equal lo "action") (equal lo "formaction")
+             (equal lo "cite") (equal lo "poster"))
+         (and (tag-attr-ok-p tag (sym lo) val) (not (equal (html-safe-url val) "#blocked-url"))))
+        (t
+         (let ((asym (sym lo)))
+           (and (or (html-attr-allowed-p asym) (html-bool-attr-p asym))
+                (tag-attr-ok-p tag asym val))))))))

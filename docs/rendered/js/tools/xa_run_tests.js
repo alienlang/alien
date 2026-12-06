@@ -1678,6 +1678,9 @@ function xrtCompilerModules() {
     "src/xa_air_rt_w1_data_bytes.aln",
     "src/xa_air_rt_w1_data_poly.aln",
     "src/xa_air_rt_w1_sys.aln",
+    "src/xa_air_rt_w1_sys_gc.aln",
+    "src/xa_air_rt_w1_sys_gc_b.aln",
+    "src/xa_air_rt_w1_sys_io.aln",
     "src/xa_air_rt_w1_fd.aln",
     "src/xa_air_rt_w2_sb.aln",
     "src/xa_air_rt_w2_sb_iso.aln",
@@ -2677,6 +2680,8 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_prop_cli_test.aln",
     "tests/exp_regex_test.aln",
     "tests/exp_regex_redos_test.aln",
+    "tests/exp_regex_diff_test.aln",
+    "tests/exp_regex_perf_time.aln",
     "tests/exp_deflate_test.aln",
     "tests/exp_deflate_bomb_time.aln",
     "tests/exp_crypto_test.aln",
@@ -2732,7 +2737,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_sketch_test.aln",
     "tests/exp_sketch_scale_test.aln",
     "tests/exp_mime_test.aln",
-    "tests/exp_mime_scale_test.aln"
+    "tests/exp_mime_scale_test.aln",
+    "tests/exp_cron_test.aln",
+    "tests/exp_cron_scale_test.aln"
   ];
   return append(
     srcFs,
@@ -2829,7 +2836,8 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-graphql-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graphql"]), envS, wd, null),
     xrtCmdJob("exp-asn1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), envS, wd, null),
     xrtCmdJob("exp-sketch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), envS, wd, null),
-    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null)
+    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null),
+    xrtCmdJob("exp-cron-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cron"]), envS, wd, null)
   ];
 }
 
