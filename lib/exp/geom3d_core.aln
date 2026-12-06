@@ -1,0 +1,182 @@
+;;; Shared policy, vector arithmetic and closed half-edge topology for exp.geom3d.
+(module exp.geom3d_core
+  (import result :as r)
+  (import exp.mesh_core :as mesh)
+  (export Geom3dLimits make-geom3dlimits geom3d-limits geom3d-default-limits geom3dlimits-max-vertices geom3dlimits-max-tris
+          geom3dlimits-max-voxels geom3dlimits-max-work limits? vcap tcap gcap workcap
+          Point3 make-point3 point3-x point3-y point3-z point+ point- point* dot cross norm norm2 finite-point? coord? same-point?
+          point-at put-point put-tri xyz-mesh finite? fle fge absf minf maxf points-fit? mesh-layout?
+          Topology topology topology-with topology-twins topology-first topology-degrees next-edge prev-edge edge-key)
+
+  ;; Limits are checked at operation boundaries, including limits constructed directly.
+  (struct Geom3dLimits (max-vertices int) (max-tris int) (max-voxels int) (max-work int))
+
+  ;; Validate one strictly positive limit before any fixnum arithmetic.
+  (def- cap? ((x int) (hi i64)) -> bool
+    (and (fixnump x) (fx> x 0) (fx<= x hi)))
+
+  ;; Packed XYZ and face buffers contain three lanes per item.
+  (def limits? ((l Geom3dLimits)) -> bool
+    (and (cap? (geom3dlimits-max-vertices l) 11184810) (cap? (geom3dlimits-max-tris l) 11184810)
+         (cap? (geom3dlimits-max-voxels l) 33554432) (cap? (geom3dlimits-max-work l) 33554432)))
+
+  ;; Build a checked limits policy without narrowing wide integers.
+  (def geom3d-limits ((v int) (f int) (voxels int) (work int)) -> (r/Result Geom3dLimits str)
+    (let ((l (make-geom3dlimits v f voxels work)))
+      (if (limits? l) (r/Ok l) (r/Err "geom3d: invalid limits"))))
+
+  ;; Defaults leave room for moderate dense grids and a bounded hull certificate.
+  (def geom3d-default-limits () -> Geom3dLimits
+    (make-geom3dlimits 1048576 2097152 4194304 33554432))
+
+  ;; Internal limits have already been validated, but never narrow a BigInt.
+  (def- narrow ((n int)) -> i64 (if (fixnump n) (fx+ n 0) 0))
+  ;; Checked vertex cap in packed arithmetic.
+  (def vcap ((l Geom3dLimits)) -> i64 (narrow (geom3dlimits-max-vertices l)))
+  ;; Checked triangle cap in packed arithmetic.
+  (def tcap ((l Geom3dLimits)) -> i64 (narrow (geom3dlimits-max-tris l)))
+  ;; Checked voxel cap in packed arithmetic.
+  (def gcap ((l Geom3dLimits)) -> i64 (narrow (geom3dlimits-max-voxels l)))
+  ;; Checked algorithm work cap.
+  (def workcap ((l Geom3dLimits)) -> i64 (narrow (geom3dlimits-max-work l)))
+
+  ;; Cartesian point or displacement.
+  (struct Point3 (x f64) (y f64) (z f64))
+
+  ;; Omit NaN and infinities without doing a numeric conversion.
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Ordered comparison rejects NaN on either side.
+  (def fle ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Reverse ordered comparison rejects NaN on either side.
+  (def fge ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+  ;; Absolute value, including either signed zero.
+  (def absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Minimum of two finite values.
+  (def minf ((x f64) (y f64)) -> f64 (if (f64< x y) x y))
+  ;; Maximum of two finite values.
+  (def maxf ((x f64) (y f64)) -> f64 (if (f64> x y) x y))
+  ;; Reject non-finite public point inputs.
+  (def finite-point? ((p Point3)) -> bool
+    (and (finite? (point3-x p)) (finite? (point3-y p)) (finite? (point3-z p))))
+  ;; Reserve arithmetic headroom for degree-five mass integrals and squared normals.
+  (def coord? ((p Point3)) -> bool
+    (and (fle (absf (point3-x p)) 1.0e50) (fle (absf (point3-y p)) 1.0e50) (fle (absf (point3-z p)) 1.0e50)))
+  ;; Component equality, with the two zeros equivalent.
+  (def same-point? ((a Point3) (b Point3)) -> bool
+    (and (f64= (point3-x a) (point3-x b)) (f64= (point3-y a) (point3-y b)) (f64= (point3-z a) (point3-z b))))
+  ;; Compose displacements.
+  (def point+ ((a Point3) (b Point3)) -> Point3
+    (make-point3 (f64+ (point3-x a) (point3-x b)) (f64+ (point3-y a) (point3-y b)) (f64+ (point3-z a) (point3-z b))))
+  ;; Displacement from b to a.
+  (def point- ((a Point3) (b Point3)) -> Point3
+    (make-point3 (f64- (point3-x a) (point3-x b)) (f64- (point3-y a) (point3-y b)) (f64- (point3-z a) (point3-z b))))
+  ;; Apply a scalar to a displacement.
+  (def point* ((a Point3) (s f64)) -> Point3
+    (make-point3 (f64* (point3-x a) s) (f64* (point3-y a) s) (f64* (point3-z a) s)))
+  ;; Scalar product used by projections and signed integrals.
+  (def dot ((a Point3) (b Point3)) -> f64
+    (f64+ (f64+ (f64* (point3-x a) (point3-x b)) (f64* (point3-y a) (point3-y b))) (f64* (point3-z a) (point3-z b))))
+  ;; Right-hand cross product for outward triangle normals.
+  (def cross ((a Point3) (b Point3)) -> Point3
+    (let ((ax (point3-x a)) (ay (point3-y a)) (az (point3-z a))
+          (bx (point3-x b)) (by (point3-y b)) (bz (point3-z b)))
+      (make-point3 (f64- (f64* ay bz) (f64* az by)) (f64- (f64* az bx) (f64* ax bz)) (f64- (f64* ax by) (f64* ay bx)))))
+  ;; Squared length where magnitudes are known to be safe.
+  (def norm2 ((a Point3)) -> f64 (dot a a))
+  ;; Scaled length avoids squaring the largest or smallest coordinates directly.
+  (def norm ((a Point3)) -> f64
+    (let* ((x (point3-x a)) (y (point3-y a)) (z (point3-z a))
+           (m (maxf (absf x) (maxf (absf y) (absf z)))))
+      (if (f64= m 0.0) 0.0
+        (let ((u (f64/ x m)) (v (f64/ y m)) (w (f64/ z m)))
+          (f64* m (f64sqrt (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))))))
+
+  ;; Read an XYZ triplet with an already validated local index.
+  (def point-at ((p f64-vec) (i i64)) -> Point3
+    (let ((j (fx* 3 i)))
+      (make-point3 (f64-vec-ref p j) (f64-vec-ref p (fx+ j 1)) (f64-vec-ref p (fx+ j 2)))))
+  ;; Insert an XYZ triplet in a checked buffer.
+  (def put-point ((p !f64-vec) (i i64) (v Point3)) -> !f64-vec
+    (let ((j (fx* i 3)))
+      (f64-vec-set (f64-vec-set (f64-vec-set p j (point3-x v)) (fx+ j 1) (point3-y v)) (fx+ j 2) (point3-z v))))
+  ;; Insert a face in a checked packed triangle buffer.
+  (def put-tri ((f !i32-vec) (j i64) (a i64) (b i64) (c i64)) -> !i32-vec
+    (i32-vec-set (i32-vec-set (i32-vec-set f j a) (fx+ j 1) b) (fx+ j 2) c))
+  ;; Wrap generated geometry without normals, UVs or material data.
+  (def xyz-mesh ((p f64-vec) (f i32-vec)) -> mesh/Mesh
+    (mesh/make-mesh p (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) f (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+  ;; Check shape and budget before scanning the point lanes.
+  (def points-fit? ((p f64-vec) (lim Geom3dLimits)) -> bool
+    (and (limits? lim) (fx= (fxmod (len p) 3) 0) (fx<= (len p) (fx* 3 (vcap lim))) (mesh/f64-vec-all-finite? p)))
+  ;; Check working coordinate range for every vertex.
+  (def- coords? ((p f64-vec) (i i64) (nv i64)) -> bool
+    (or (fx= i nv) (and (coord? (point-at p i)) (coords? p (fx+ i 1) nv))))
+  ;; Geometry processors require nonempty in-range packed positions and face counts.
+  (def mesh-layout? ((m mesh/Mesh) (l Geom3dLimits)) -> bool
+    (let ((p (mesh/mesh-positions m)) (f (mesh/mesh-tris m)))
+      (and (points-fit? p l) (fx>= (len p) 9) (fx>= (len f) 3) (fx= (fxmod (len f) 3) 0)
+           (fx<= (len f) (fx* 3 (tcap l))) (coords? p 0 (fx/ (len p) 3)))))
+
+  ;; A directed half-edge is its source's lane in the triangle buffer.
+  (struct Topology (twins i32-vec) (first i32-vec) (degrees i32-vec))
+
+  ;; Next directed half-edge around the same triangle.
+  (def next-edge ((h i64)) -> i64
+    (if (fx= (fxmod h 3) 2) (fx- h 2) (fx+ h 1)))
+  ;; Previous directed half-edge around the same triangle.
+  (def prev-edge ((h i64)) -> i64
+    (if (fx= (fxmod h 3) 0) (fx+ h 2) (fx- h 1)))
+  ;; A collision-free ordered pair of checked vertex indices.
+  (def edge-key ((u i64) (v i64)) -> i64 (fx+ (fxshl u 24) v))
+  ;; Check triangle indices and geometric area before walking incident edges.
+  (def- faces? ((p f64-vec) (f i32-vec) (j i64) (n i64) (good (fn (Point3 Point3 Point3) bool))) -> bool
+    (if (fx= j (len f)) t
+      (let ((a (i32-vec-ref f j)) (b (i32-vec-ref f (fx+ j 1))) (c (i32-vec-ref f (fx+ j 2))))
+        (and (fx>= a 0) (fx>= b 0) (fx>= c 0) (fx< a n) (fx< b n) (fx< c n)
+             (not (or (fx= a b) (fx= b c) (fx= a c)))
+             (funcall good (point-at p a) (point-at p b) (point-at p c))
+             (faces? p f (fx+ j 3) n good)))))
+  ;; Build an index of directed edges, rejecting duplicate directions even across distinct faces.
+  (def- build-index ((f i32-vec) (h i64) (idx (map i64 i64))) -> (? (map i64 i64))
+    (if (fx= h (len f)) idx
+      (let ((k (edge-key (i32-vec-ref f h) (i32-vec-ref f (next-edge h)))))
+        (if (has idx k) nil (build-index f (fx+ h 1) (put idx k h))))))
+  ;; Check that one rotation orbit covers the full link of a vertex.
+  (def- fan? ((tw i32-vec) (a i64) (h i64) (left i64)) -> bool
+    (let ((next (next-edge (i32-vec-ref tw h))))
+      (cond ((fx= next a) (fx= left 1))
+            ((fx<= left 1) nil)
+            (t (fan? tw a next (fx- left 1))))))
+  ;; Catch disconnected vertex links and unused vertices, even when every edge is twinned.
+  (def- fans? ((tw i32-vec) (first i32-vec) (deg i32-vec) (v i64)) -> bool
+    (if (fx= v (len first)) t
+      (let ((a (i32-vec-ref first v)) (k (i32-vec-ref deg v)))
+        (and (fx>= k 3) (fan? tw a a k) (fans? tw first deg (fx+ v 1))))))
+  ;; Resolve every twin and accumulate a representative and degree for every vertex.
+  (def- fill-topo ((f i32-vec) (idx (map i64 i64)) (h i64) (tw !i32-vec) (first !i32-vec) (deg !i32-vec)) -> (r/Result Topology str)
+    (if (fx= h (len f))
+      (let ((top (make-topology tw first deg)))
+        (if (fans? (topology-twins top) (topology-first top) (topology-degrees top) 0)
+          (r/Ok top) (r/Err "geom3d: disconnected vertex link or unused vertex")))
+      (let* ((u (i32-vec-ref f h)) (v (i32-vec-ref f (next-edge h))) (other (map-get-or idx (edge-key v u) -1)))
+        (if (fx< other 0) (r/Err "geom3d: open or inconsistently oriented edge")
+          (fill-topo f idx (fx+ h 1) (i32-vec-set tw h other) (i32-vec-set first u h)
+                     (i32-vec-set deg u (fx+ 1 (i32-vec-ref deg u))))))))
+  ;; Validate an oriented closed combinatorial 2-manifold (not a self-intersection test).
+  (def topology-with ((m mesh/Mesh) (lim Geom3dLimits) (good (fn (Point3 Point3 Point3) bool))) -> (r/Result Topology str)
+    (if (not (mesh-layout? m lim)) (r/Err "geom3d: invalid mesh layout, coordinate, or limits")
+      (let* ((p (mesh/mesh-positions m)) (f (mesh/mesh-tris m)) (n (fx/ (len p) 3)))
+        (cond
+          ((fx> (len f) (workcap lim)) (r/Err "geom3d: topology work limit") )
+          ((not (faces? p f 0 n good)) (r/Err "geom3d: invalid or degenerate triangle"))
+          (t (let ((idx (build-index f 0 (map))))
+               (if (null idx) (r/Err "geom3d: repeated directed edge")
+                 (fill-topo f idx 0 (i32-vec-make (len f) -1) (i32-vec-make n -1) (i32-vec-make n 0)))))))))
+
+  ;; Geometry processing needs a representable nonzero floating-point normal on every face.
+  (def- face-normal? ((a Point3) (b Point3) (c Point3)) -> bool
+    (f64> (norm (cross (point- b a) (point- c a))) 0.0))
+  ;; Default closed topology for algorithms that consume binary64 face normals.
+  (def topology ((m mesh/Mesh) (lim Geom3dLimits)) -> (r/Result Topology str)
+    (topology-with m lim face-normal?))
+)
