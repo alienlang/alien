@@ -12,20 +12,25 @@ For SHA-256 run the native binary both with `ALIEN_NO_SHA_NI` unset and with `AL
 
 ## Native timing
 
-Use a quiet Linux host, an idle physical core (including its SMT sibling), and a bounded process with sufficient memory to avoid collections. Record the compiler and binary SHA-256, build flags, host CPU/microcode, CPU affinity, runtime heap settings and logs. For example, after building a native binary as above and preflighting `taskset`, `sha256sum` and `grep`:
+Use a quiet Linux host and an idle physical core (including its SMT sibling). The nursery may collect even with a large `--gc-size`: the runtime starts with a smaller allocation window. Instead, timing mode uses scoped arenas for fixture setup, warmup, trial bookkeeping and per-call scratch. The timer starts after entering the call's arena and stops before checking the result and leaving the arena. Warmup exercises the linked code and the scratch space before timing. Arenas can still fall back to GC, so check the runtime's actual counters, not the configured heap size.
+
+Bound the process with a memory cgroup, not `ulimit -v` or `ulimit -d`: finite address-space or data limits disable the runtime's arena growth reservation. Record the compiler and binary SHA-256, build flags, host CPU/microcode, CPU affinity, runtime heap settings and logs. For example, after building a native binary as above and preflighting `systemd-run`, `timeout`, `taskset`, `sha256sum` and `grep`:
 
 ```sh
 # Set bin and cpu before running. Use a fresh log for each build.
 # Do not substitute a QEMU invocation here.
 set -eu
 sha256sum build/alien-compiler "$bin"
-taskset -c "$cpu" "$bin" --gc-size 2684354560 --gc-thresh 2684354560 \
-  --gc-stats -- --timing > timing.log 2>&1
-grep -q '^GC_COLLECTIONS=0 ' timing.log || { echo 'INCONCLUSIVE: missing or nonzero GC count'; exit 1; }
+systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 \
+  timeout 180 taskset -c "$cpu" "$bin" --gc-size 67108864 --gc-stats -- --timing \
+  > timing.log 2>&1 || { echo 'INCONCLUSIVE: timing process did not finish normally'; exit 1; }
+grep -Eq '^GC_COLLECTIONS=0 .* MINOR=0 MAJOR=0 ' timing.log || {
+  echo 'INCONCLUSIVE: missing GC telemetry or a collection occurred'; exit 1;
+}
 grep -q '^NO SIGNAL in sampled trials' timing.log
 ```
 
-The measuring executable prints verdicts and exits normally so GC telemetry is available even for failed or inconclusive trials. The log checks above are the gate; the executable's exit code alone is not a timing verdict.
+The runtime counters cover the entire process, including setup and every timed call. A collection anywhere invalidates the run rather than guessing which samples it affected. The measuring executable prints verdicts and exits normally so GC telemetry is available even for failed or inconclusive trials. The log checks above are the gate; the executable's exit code alone is not a timing verdict.
 
 Each of three predetermined trials collects 400 samples per class with randomized order within each pair. Every gated row must have `|t| < 4.5` for uncropped means, means below the pooled 90th-percentile cutoff, and tail-membership rates. The raw `4.5 * SE / mean` noise screen must be at most 5%; this is a coarse resolution screen, not a bound on undetectable leaks. The intentional early-exit control must exceed 20 on the cropped statistic in every trial. Keep failed and inconclusive runs; do not retry until one passes.
 

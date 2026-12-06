@@ -277,7 +277,7 @@
                        "83bb3f290d2872a25ce1248bd60a1fabdcdc143ef2a1f4ae8b69574b695f72be"))))
     (check "RSA PKCS#1 v1.5 valid" (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig0))
     (check "RSA PKCS#1 v1.5 no separator" (not (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig1)))
-    (check "RSA PKCS#1 v1.5 short padding" (not (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig2)))
+    (check "RSA PKCS#1 v1.5 short padding and trailing garbage" (not (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig2)))
     (check "RSA PKCS#1 v1.5 trailing garbage" (not (tls/rsa-pkcs1-sha256-verify n 65537 "sample" sig3)))))
 
 ;; Report success only after all suites execute.
