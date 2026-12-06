@@ -522,14 +522,14 @@ int main(int argc, char **argv) {
             rb2 = "SAME PHOTO #13 ZOOMED 2.4X & LIKED 1285";
         } else if (t < acts12_dur + nat_tot_s) {
             build_t = t - acts12_dur;
-            banner = "ACT 3/3: 1-LINE THEME EDIT SAVED!  - INDIGO V1  ->  + EMERALD V2 (LIVE)";
+            banner = "ACT 3/3: 1-LINE THEME EDIT SAVED!  - NATIVE LIGHT  ->  + NATIVE DARK (LIVE)";
             bpill = "EDIT SAVED!"; bcol = 0x059669;
             snprintf(lpill, sizeof(lpill), "LIVE %.1f MS", alien_ms);
             lcol = 0x059669; lbd = 0x10B981;
             snprintf(rpill, sizeof(rpill), "WAIT %.2f S", build_t);
             rcol = 0xB45309; rbd = 0xF59E0B;
             snprintf(lb1_buf, sizeof(lb1_buf), "HOT-RELOADED IN %.1f MS (2.4X ZOOM & LIKES KEPT!)", alien_ms);
-            snprintf(lb2_buf, sizeof(lb2_buf), "STILL AT MARS ARCH #13, 2.4X ZOOM & LIKED 1285 | 5.0 KB");
+            snprintf(lb2_buf, sizeof(lb2_buf), "STILL AT MARS ARCH #13, 2.4X ZOOM & LIKED 1285 | 10 KB");
             lb1 = lb1_buf; lb2 = lb2_buf;
             rb1 = "REBUILDING + REINSTALLING FULL NATIVE APP...";
             rb2 = "APP KILLED ON INSTALL (ZOOM & SCROLL STATE WIPED)";
@@ -546,7 +546,7 @@ int main(int argc, char **argv) {
             snprintf(rpill, sizeof(rpill), "%.2f S", nat_tot_s);
             rcol = 0xB91C1C; rbd = 0xEF4444;
             snprintf(lb1_buf, sizeof(lb1_buf), "HOT-RELOADED IN %.1f MS (2.4X ZOOM & LIKES KEPT!)", alien_ms);
-            snprintf(lb2_buf, sizeof(lb2_buf), "STILL AT MARS ARCH #13, 2.4X ZOOM & LIKED 1285 | 5.0 KB");
+            snprintf(lb2_buf, sizeof(lb2_buf), "STILL AT MARS ARCH #13, 2.4X ZOOM & LIKED 1285 | 10 KB");
             lb1 = lb1_buf; lb2 = lb2_buf;
             snprintf(rb1_buf, sizeof(rb1_buf), "COLD RESTARTED AT %.2f S (%.0fX SLOWER!)", nat_tot_s, ratio);
             snprintf(rb2_buf, sizeof(rb2_buf), "STATE WIPED: RESET BACK TO EUROPA #0, 1.0X ZOOM");
