@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 174 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -181,6 +182,23 @@ function xaBeWasmGAct() {
 /** Global index of the innermost suspended host import record ($imp_rec, i64 shadow-stack address, 0 = none). */
 function xaBeWasmGImpRec() {
   return 20n;
+}
+
+/** Per-width limit globals ($memlim4k - nb for nb = 1, 2, 4, 8, 16) of the inline bounds check, or nil for other widths. */
+function xaBeWasmGLim(nb) {
+  if ((nb === 1n)) {
+    return 21n;
+  } else if ((nb === 2n)) {
+    return 22n;
+  } else if ((nb === 4n)) {
+    return 23n;
+  } else if ((nb === 8n)) {
+    return 24n;
+  } else if ((nb === 16n)) {
+    return 25n;
+  } else {
+    return null;
+  }
 }
 
 /**
@@ -420,13 +438,16 @@ function xaBeWasmAddr32(lbl, addend, acc) {
   return cons([sym("a32"), lbl, addend], acc);
 }
 
-/** Expand a reversed body accumulator with address placeholders into a forward byte list using `amap`. */
+/**
+ * Expand a reversed body accumulator with address placeholders into a forward byte list using `amap`; other
+ * placeholders (the `(tbr)` trap branches) pass through to the post-pass of xa-obj-wasm-pp-body.
+ */
 function xaBeWasmResolveBody(rev, amap, out) {
   if ((rev === null)) {
     return out;
   } else {
     const x = head(rev);
-    if (pairp(x)) {
+    if ((pairp(x) && (al_eq(head(x), sym("a64")) || al_eq(head(x), sym("a32"))))) {
       const lbl = nth(1n, x);
       const a = amap.get(lbl);
       const _ = (
@@ -958,11 +979,17 @@ function xaBeWasmRtNogcP(nm) {
   );
 }
 
-/** Classify whether an instruction is a GC safepoint (may allocate or move objects). */
-function xaBeWasmSafepointP(ins) {
+/**
+ * Classify whether an instruction is a GC safepoint (may allocate or move objects). A direct call to a function in
+ * the no-collection set ng (xa-be-wasm-nogc-set) is not a safepoint.
+ */
+function xaBeWasmSafepointP(ins, ng) {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
-  if ((al_equal(op, "call") ||
+  if (((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) &&
+    (!(ng.get(xaAirVCalleeName(args)) === null)))) {
+    return null;
+  } else if ((al_equal(op, "call") ||
     al_equal(op, "call.u") ||
     al_equal(op, "call.clo") ||
     al_equal(op, "h.mv.call") ||
@@ -980,6 +1007,147 @@ function xaBeWasmSafepointP(ins) {
   } else {
     return null;
   }
+}
+
+/**
+ * Collection summary of one AIR function for xa-be-wasm-nogc-set: (gc-p . callees). gc-p is set by any safepoint
+ * that is not a direct call to a function in known; callees lists the known functions it calls or tail-calls.
+ */
+function xaBeWasmGcScanFn(f, known) {
+  const blks = xaAirFnBlocks(f);
+  return xaBeWasmGcScanBlks(blks, 0n, xaAirVNblks(blks), known, null, null);
+}
+
+/** Scan blocks i..n-1 (instructions and terminators) for xa-be-wasm-gc-scan-fn. */
+function xaBeWasmGcScanBlks(blks, i, n, known, gc, cs) {
+  if ((i >= n)) {
+    return cons(gc, cs);
+  } else {
+    const b = xaAirVBlkAt(blks, i);
+    const insts = xaAirBlkInsts(b);
+    const r = xaBeWasmGcScanInsts(insts, 0n, xaAirVNinsts(insts), known, gc, cs);
+    const tr = xaBeWasmGcScanTerm(xaAirBlkTerm(b), known, head(r), tail(r));
+    return xaBeWasmGcScanBlks(blks, al_wrap((i + 1n)), n, known, head(tr), tail(tr));
+  }
+}
+
+/** Classify one direct call of nm (rt-p for call.rt / tailcall.rt): (gc-p . callees) after it. */
+function xaBeWasmGcCall(nm, rtP, known, gc, cs) {
+  if ((!stringp(nm))) {
+    return cons(true, cs);
+  } else if ((al_truthy(rtP) && al_truthy(xaBeWasmRtNogcP(nm)))) {
+    return cons(gc, cs);
+  } else if ((!(known.get(nm) === null))) {
+    return cons(gc, cons(nm, cs));
+  } else {
+    return cons(true, cs);
+  }
+}
+
+/** Scan instructions i..n-1 of a block for xa-be-wasm-gc-scan-fn. */
+function xaBeWasmGcScanInsts(insts, i, n, known, gc, cs) {
+  if ((i >= n)) {
+    return cons(gc, cs);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const r = ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) ? xaBeWasmGcCall(xaAirVCalleeName(xaAirInstArgs(ins)), al_equal(op, "call.rt"), known, gc, cs) : (al_truthy(xaBeWasmSafepointP(ins, new Map())) ? cons(true, cs) : cons(gc, cs)));
+    return xaBeWasmGcScanInsts(insts, al_wrap((i + 1n)), n, known, head(r), tail(r));
+  }
+}
+
+/**
+ * Classify a terminator: direct tail calls are call edges (a return guard may collect), closure tail calls collect;
+ * returns, branches and traps (which never resume a wasm caller frame) do not.
+ */
+function xaBeWasmGcScanTerm(tm, known, gc, cs) {
+  const op = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+  if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u") || al_equal(op, "tailcall.rt"))) {
+    const r = xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), al_equal(op, "tailcall.rt"), known, gc, cs);
+    return cons(al_or(head(r), () => al_bool((!(xaBeWasmRetguard(xaAirTermAttrs(tm)) === null)))), tail(r));
+  } else if ((al_equal(op, "br") ||
+    al_equal(op, "br.cond") ||
+    al_equal(op, "switch") ||
+    al_equal(op, "trap") ||
+    al_equal(op, "unreachable"))) {
+    return cons(gc, cs);
+  } else if ((al_equal(op, "ret") || al_equal(op, "ret.u"))) {
+    return cons((al_truthy(gc) ? gc : al_bool((!(xaBeWasmRetguard(xaAirTermAttrs(tm)) === null)))), cs);
+  } else {
+    return cons(true, cs);
+  }
+}
+
+/** Name -> t map of the given AIR functions. */
+function xaBeWasmFnNameSet(fns, m) {
+  if ((fns === null)) {
+    return m;
+  } else {
+    return xaBeWasmFnNameSet(tail(fns), mapPut(m, xaAirFnName(head(fns)), true));
+  }
+}
+
+/** Scan every function: (seed-gc-names . callee->callers map). */
+function xaBeWasmGcSummaries(fns, known, seeds, rev) {
+  if ((fns === null)) {
+    return cons(seeds, rev);
+  } else {
+    const nm = xaAirFnName(head(fns));
+    const r = xaBeWasmGcScanFn(head(fns), known);
+    return xaBeWasmGcSummaries(tail(fns), known, (al_truthy(head(r)) ? cons(nm, seeds) : seeds), xaBeWasmGcAddCallers(tail(r), nm, rev));
+  }
+}
+
+/** List stored under key k of map m (nil when absent). */
+function xaBeWasmMgList(m, k) {
+  const v = m.get(k);
+  if ((v === null)) {
+    return null;
+  } else {
+    return v;
+  }
+}
+
+/** Record nm as a caller of each callee in cs. */
+function xaBeWasmGcAddCallers(cs, nm, rev) {
+  if ((cs === null)) {
+    return rev;
+  } else {
+    return xaBeWasmGcAddCallers(tail(cs), nm, mapPut(rev, head(cs), cons(nm, xaBeWasmMgList(rev, head(cs)))));
+  }
+}
+
+/** Mark the worklist names and, transitively, all their callers as able to collect. */
+function xaBeWasmGcClose(work, rev, gcs) {
+  if ((work === null)) {
+    return gcs;
+  } else if ((!(gcs.get(head(work)) === null))) {
+    return xaBeWasmGcClose(tail(work), rev, gcs);
+  } else {
+    return xaBeWasmGcClose(xaAppendFast(xaBeWasmMgList(rev, head(work)), tail(work)), rev, mapPut(gcs, head(work), true));
+  }
+}
+
+/** Known functions outside the collecting set. */
+function xaBeWasmGcComplement(fns, gcs, m) {
+  if ((fns === null)) {
+    return m;
+  } else if ((!(gcs.get(xaAirFnName(head(fns))) === null))) {
+    return xaBeWasmGcComplement(tail(fns), gcs, m);
+  } else {
+    return xaBeWasmGcComplement(tail(fns), gcs, mapPut(m, xaAirFnName(head(fns)), true));
+  }
+}
+
+/**
+ * Inter-procedural no-collection set (name -> t) over all AIR functions of the module: a function is in it when no
+ * path that returns to its caller can reach a safepoint (allocation, arena exit, closure or host call, or a call to
+ * a function outside the set). Calls to such functions need no shadow-stack spill and reload around them.
+ */
+function xaBeWasmNogcSet(fns) {
+  const known = xaBeWasmFnNameSet(fns, new Map());
+  const sm = xaBeWasmGcSummaries(fns, known, null, new Map());
+  return xaBeWasmGcComplement(fns, xaBeWasmGcClose(head(sm), tail(sm), new Map()), new Map());
 }
 
 /** Val operands that must survive (be reloaded after) a safepoint because the op consumes them after allocating. */
@@ -1176,7 +1344,7 @@ function xaBeWasmLiveFix(infos, livein, n) {
 }
 
 /** Backward walk over one block recording, for each safepoint instruction, the val names live across it. */
-function xaBeWasmAcrossBlk(insts, i, live, valtbl, bi, acc) {
+function xaBeWasmAcrossBlk(insts, i, live, valtbl, bi, ng, acc) {
   if ((i < 0n)) {
     return acc;
   } else {
@@ -1184,7 +1352,7 @@ function xaBeWasmAcrossBlk(insts, i, live, valtbl, bi, acc) {
     const dn = xaBeWasmDstNames(xaAirInstDsts(ins), null);
     const after = xaBeWasmSetDelList(dn, live);
     const acc1 = (
-      al_truthy(xaBeWasmSafepointP(ins))
+      al_truthy(xaBeWasmSafepointP(ins, ng))
         ? (() => {
           const xs = xaBeWasmSetAddList(xaBeWasmPostUses(ins, valtbl), after);
           return mapPut(acc, al_wrap((al_wrap((bi * 100000n)) + i)), mapKeys(xs));
@@ -1193,12 +1361,12 @@ function xaBeWasmAcrossBlk(insts, i, live, valtbl, bi, acc) {
     );
     const uses = xaBeWasmFilterVals(xaBeWasmOpsVars(xaAirInstArgs(ins), null), valtbl, null);
     const before = xaBeWasmSetAddList(uses, after);
-    return xaBeWasmAcrossBlk(insts, al_wrap((i - 1n)), before, valtbl, bi, acc1);
+    return xaBeWasmAcrossBlk(insts, al_wrap((i - 1n)), before, valtbl, bi, ng, acc1);
   }
 }
 
 /** Compute the across map (key bi*100000+ii -> val names) over all blocks. */
-function xaBeWasmAcrossAll(blks, infos, livein, i, n, valtbl, acc) {
+function xaBeWasmAcrossAll(blks, infos, livein, i, n, valtbl, ng, acc) {
   if ((i >= n)) {
     return acc;
   } else {
@@ -1213,7 +1381,7 @@ function xaBeWasmAcrossAll(blks, infos, livein, i, n, valtbl, acc) {
     );
     const live = xaBeWasmSetAddList(tuses, out);
     const insts = xaAirBlkInsts(b);
-    return xaBeWasmAcrossAll(blks, infos, livein, al_wrap((i + 1n)), n, valtbl, xaBeWasmAcrossBlk(insts, al_wrap((xaAirVNinsts(insts) - 1n)), live, valtbl, i, acc));
+    return xaBeWasmAcrossAll(blks, infos, livein, al_wrap((i + 1n)), n, valtbl, ng, xaBeWasmAcrossBlk(insts, al_wrap((xaAirVNinsts(insts) - 1n)), live, valtbl, i, ng, acc));
   }
 }
 
@@ -1555,7 +1723,7 @@ function xaBeWasmCallVectorBody(mc) {
   const argc = fx_2.get("ti2");
   return [
     xaBeWasmGenLocals(),
-    xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(4n), op(82n), trapIf("rt_err_notfn", mc), lget(1n), i64(7n), op(131n), i64(5n), op(82n), trapIf("rt_err_not_vec", mc), lget(1n), i64(5n), op(125n), xaBeWasmChkAddr(16n, fx_2, mc), ltee(vec_2), mem(41n, 3n, 0n), i64(248n), op(131n), i64(104n), op(82n), trapIf("rt_err_not_vec", mc), lget(vec_2), mem(41n, 3n, 8n), ltee(fx_2.get("tb")), i64(1030n), op(86n), trapIf("rt_prim_oob", mc), lget(fx_2.get("tb")), op(167n), lset(argc), lget(vec_2), op(173n), i64(4080n), op(125n), lget(fx_2.get("tb")), i64(3n), op(134n), op(124n), gget(xaBeWasmGMemlim()), op(86n), trapIf("rt_wasm_oob_trap", mc), xaBeWasmPro(fx_2, mc), lget(fx_2.get("tsb")), lget(vec_2), i32(16n), op(106n), lget(argc), i32(3n), op(116n), mcopy(), lget(0n), lget(fx_2.get("tsb")), lget(argc), xaBeWasmLoadCloIndex(0n, fx_2, mc), icall(xaBeWasmCloType()), xaBeWasmEpi(fx_2))
+    xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(4n), op(82n), trapIf("rt_err_notfn", mc), lget(1n), i64(7n), op(131n), i64(5n), op(82n), trapIf("rt_err_not_vec", mc), lget(1n), i64(5n), op(125n), xaBeWasmChkAddr(16n, fx_2, mc), ltee(vec_2), mem(41n, 3n, 0n), i64(248n), op(131n), i64(104n), op(82n), trapIf("rt_err_not_vec", mc), lget(vec_2), mem(41n, 3n, 8n), ltee(fx_2.get("tb")), i64(1030n), op(86n), trapIf("rt_prim_oob", mc), lget(fx_2.get("tb")), op(167n), lset(argc), lget(vec_2), op(173n), i64(4080n), op(125n), lget(fx_2.get("tb")), i64(3n), op(134n), op(124n), gget(xaBeWasmGMemlim()), op(86n), xaBeWasmOobBr(), xaBeWasmPro(fx_2, mc), lget(fx_2.get("tsb")), lget(vec_2), i32(16n), op(106n), lget(argc), i32(3n), op(116n), mcopy(), lget(0n), lget(fx_2.get("tsb")), lget(argc), xaBeWasmLoadCloIndex(0n, fx_2, mc), icall(xaBeWasmCloType()), xaBeWasmEpi(fx_2))
   ];
 }
 
@@ -1567,9 +1735,21 @@ function xaBeWasmWasiFdIo(scr, wasiFn, mc, pre) {
   ];
 }
 
-/** Refresh the checked-access memory limit global from the current page count (top of stack: i64 pages). */
+/**
+ * Refresh the checked-access memory limit global and its per-width limits from the current page count (top of
+ * stack: i64 pages).
+ */
 function xaBeWasmSyncMemlim(acc) {
-  return xaBeWasmAsm(acc, i64(16n), op(134n), i64(4096n), op(125n), gset(xaBeWasmGMemlim()));
+  return xaBeWasmSyncLims([1n, 2n, 4n, 8n, 16n], xaBeWasmAsm(acc, i64(16n), op(134n), i64(4096n), op(125n), gset(xaBeWasmGMemlim())));
+}
+
+/** Set each per-width limit global of widths nbs to $memlim4k - nb. */
+function xaBeWasmSyncLims(nbs, acc) {
+  if ((nbs === null)) {
+    return acc;
+  } else {
+    return xaBeWasmSyncLims(tail(nbs), xaBeWasmAsm(acc, gget(xaBeWasmGMemlim()), i64(head(nbs)), op(125n), gset(xaBeWasmGLim(head(nbs)))));
+  }
 }
 
 /** Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev). */
@@ -2810,15 +2990,66 @@ function xaBeWasmTypeIdx(pv, rv, mc) {
   }
 }
 
-/** Turn compiled records (name pv rv locals body-rev) into encoder funcs with resolved bodies and type indices. */
+/**
+ * Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
+ * resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
+ */
 function xaBeWasmFinishFuncs(recs, amap, mc, acc, names) {
   if ((recs === null)) {
     return [reverse(acc), mc, reverse(names)];
   } else {
     const r = head(recs);
     const tr = xaBeWasmTypeIdx(nth(1n, r), nth(2n, r), mc);
-    const body = xaBeWasmResolveBody(nth(4n, r), amap, null);
-    return xaBeWasmFinishFuncs(tail(recs), amap, tail(tr), cons([head(tr), nth(3n, r), body], acc), cons(nth(0n, r), names));
+    const pp = xaObjWasmPpBody(
+      xaBeWasmResolveBody(nth(4n, r), amap, null),
+      xaObjWasmLen(nth(1n, r)),
+      nth(3n, r),
+      nth(2n, r),
+      xaBeWasmFidx("rt_wasm_oob_trap", mc)
+    );
+    return xaBeWasmFinishFuncs(tail(recs), amap, tail(tr), cons([head(tr), nth(2n, pp), nth(0n, pp), nth(1n, pp), nth(3n, pp)], acc), cons(nth(0n, r), names));
+  }
+}
+
+/** Keep the names of the functions that survive xa-obj-wasm-pp-shake (those with an entry in remap). */
+function xaBeWasmKeepNames(names, i, remap, acc) {
+  if ((names === null)) {
+    return reverse(acc);
+  } else if ((remap.get(i) === null)) {
+    return xaBeWasmKeepNames(tail(names), al_wrap((i + 1n)), remap, acc);
+  } else {
+    return xaBeWasmKeepNames(tail(names), al_wrap((i + 1n)), remap, cons(head(names), acc));
+  }
+}
+
+/** Renumber function export entries (name kind index) through remap. */
+function xaBeWasmRemapExports(es, remap, acc) {
+  if ((es === null)) {
+    return reverse(acc);
+  } else if ((nth(1n, head(es)) === 0n)) {
+    return xaBeWasmRemapExports(tail(es), remap, cons([nth(0n, head(es)), 0n, remap.get(nth(2n, head(es)))], acc));
+  } else {
+    return xaBeWasmRemapExports(tail(es), remap, cons(head(es), acc));
+  }
+}
+
+/** Renumber a list of function indices through remap. */
+function xaBeWasmRemapIdxs(xs, remap, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeWasmRemapIdxs(tail(xs), remap, cons(remap.get(head(xs)), acc));
+  }
+}
+
+/** Function indices of the function exports (name kind index). */
+function xaBeWasmExportFidxs(es, acc) {
+  if ((es === null)) {
+    return acc;
+  } else if ((nth(1n, head(es)) === 0n)) {
+    return xaBeWasmExportFidxs(tail(es), cons(nth(2n, head(es)), acc));
+  } else {
+    return xaBeWasmExportFidxs(tail(es), acc);
   }
 }
 
@@ -2906,6 +3137,20 @@ function xaBeWasmRtData(bcloRefs) {
   return xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), xaAirM4bRtDataPal());
 }
 
+/** WASI preview1 function imports (module field params results) of a wasm32-wasi module, none for wasm32-web. */
+function xaBeWasmWasiImports(wasi) {
+  if (al_truthy(wasi)) {
+    return [
+      ["wasi_snapshot_preview1", "fd_write", [127n, 127n, 127n, 127n], [127n]],
+      ["wasi_snapshot_preview1", "fd_read", [127n, 127n, 127n, 127n], [127n]],
+      ["wasi_snapshot_preview1", "clock_time_get", [127n, 126n, 127n], [127n]],
+      ["wasi_snapshot_preview1", "proc_exit", [127n], null]
+    ];
+  } else {
+    return null;
+  }
+}
+
 /** Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list. */
 function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes) {
   const check = xaAirVerifyModOpts(lmod, true);
@@ -2973,16 +3218,7 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
   const ovr = xaBeWasmOverrideNames();
   const ufns = xaAirModFuncs(lmod);
   const rfns = xaBeWasmDropOverridden(xaAirModFuncs(rtMod), ovr, null);
-  const wasiImps = (
-    al_truthy(wasi)
-      ? [
-        ["wasi_snapshot_preview1", "fd_write", [127n, 127n, 127n, 127n], [127n]],
-        ["wasi_snapshot_preview1", "fd_read", [127n, 127n, 127n, 127n], [127n]],
-        ["wasi_snapshot_preview1", "clock_time_get", [127n, 126n, 127n], [127n]],
-        ["wasi_snapshot_preview1", "proc_exit", [127n], null]
-      ]
-      : null
-  );
+  const wasiImps = xaBeWasmWasiImports(wasi);
   const nwi = xaListLen(wasiImps);
   const ei = xaBeWasmExtImports(exts, nwi, null, new Map());
   const imports = xaAppendFast(wasiImps, nth(0n, ei));
@@ -3013,7 +3249,8 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
       ], 0n, mc0))
       : mc0
   );
-  const r1 = xaBeWasmRegAir(ufns, nimp, mc0b);
+  const mc0c = mapPut(mc0b, "nogc", xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns))));
+  const r1 = xaBeWasmRegAir(ufns, nimp, mc0c);
   const r2 = xaBeWasmRegAir(rfns, tail(r1), head(r1));
   const r3 = xaBeWasmRegAir(ownFns, tail(r2), head(r2));
   const stubSpecs = xaBeWasmStubSpecs();
@@ -3096,20 +3333,27 @@ function xaBeWasmCompileMod(cmod, lmod, topFn, fnLblMap, dataMap, libP, libPfx, 
   const initPages = ((imagePages > 128n) ? imagePages : 128n);
   const nthunk = mc6.get("nthunk");
   const genNames = xaBeWasmRecNames(xaAppendFast(gens, helpers), null);
-  const exports = cons(["memory", 2n, 0n], xaBeWasmExportsFor(genNames, al_wrap((genBase + 2n)), null));
+  const exports0 = cons(["memory", 2n, 0n], xaBeWasmExportsFor(genNames, al_wrap((genBase + 2n)), null));
+  const tslots = xaBeWasmIotaFrom(thunkBase, nthunk, null);
+  const shk = xaObjWasmPpShake(nth(0n, fin), nimp, xaAppendFast(tslots, xaBeWasmExportFidxs(exports0, null)));
+  const remap = tail(shk);
+  const exports = xaBeWasmRemapExports(exports0, remap, null);
   const spec = [
     cons(sym("types"), reverse(mc6.get("typelist"))),
     cons(sym("imports"), head(impR)),
-    cons(sym("funcs"), nth(0n, fin)),
+    cons(sym("funcs"), head(shk)),
     cons(sym("table"), [al_wrap((nthunk + 1n)), al_wrap((nthunk + 1n))]),
     cons(sym("memory"), [initPages, xaBeWasmMaxPages()]),
     cons(sym("tags"), [xaBeWasmVoidType(), xaBeWasmVoidType()]),
     cons(sym("globals"), xaBeWasmGlobals(((initPages * 65536n) - 4096n), ffiBase, ffiLimit)),
     cons(sym("exports"), exports),
     cons(sym("start"), null),
-    cons(sym("elems"), ((nthunk === 0n) ? null : [[1n, xaBeWasmIotaFrom(thunkBase, nthunk, null)]])),
+    cons(sym("elems"), ((nthunk === 0n) ? null : [[1n, xaBeWasmRemapIdxs(tslots, remap, null)]])),
     cons(sym("datas"), segs),
-    cons(sym("names"), xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin)))
+    cons(
+      sym("names"),
+      xaBeWasmKeepNames(xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin)), 0n, remap, null)
+    )
   ];
   if ((initPages >= xaBeWasmMaxPages())) {
     throw new Error("xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling");
@@ -3172,7 +3416,12 @@ function xaBeWasmGlobals(memlim, ffiBase, ffiLimit) {
     [127n, true, z32],
     [126n, true, z64],
     [127n, true, z32],
-    [126n, true, z64]
+    [126n, true, z64],
+    [126n, true, reverse(xaObjWasmI64Const((memlim - 1n), null))],
+    [126n, true, reverse(xaObjWasmI64Const((memlim - 2n), null))],
+    [126n, true, reverse(xaObjWasmI64Const((memlim - 4n), null))],
+    [126n, true, reverse(xaObjWasmI64Const((memlim - 8n), null))],
+    [126n, true, reverse(xaObjWasmI64Const((memlim - 16n), null))]
   ];
 }
 

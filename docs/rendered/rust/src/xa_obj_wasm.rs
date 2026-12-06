@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 84 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -616,6 +616,560 @@ pub fn xa_obj_wasm_enc_tags(ts: Val, acc: Val) -> Val {
         acc
     } else {
         xa_obj_wasm_enc_tags(tail(ts), xa_obj_wasm_uleb(head(ts), cons(0, acc)))
+    }
+}
+
+/// Immediate shape of an opcode: 0 none, 1 one LEB, 2 two LEBs, 3 one raw byte, 4 and 8 raw bytes, 9 br_table,
+/// 10 the 0xFC prefix, 11 the 0xFD prefix, -1 unknown.
+pub fn xa_obj_wasm_pp_shape(op: Val) -> Val {
+    if ((op <= 1) || (op == 5) || (op == 11) || (op == 15) || (op == 25) || (op == 26) || (op == 27)) {
+        0
+    } else if (((op >= 2) && (op <= 4)) || (op == 6)) {
+        1
+    } else if (((op >= 7) && (op <= 9)) || (op == 12) || (op == 13) || (op == 16) || (op == 18)) {
+        1
+    } else if (op == 14) {
+        9
+    } else if ((op == 17) || (op == 19)) {
+        2
+    } else if ((op >= 32) && (op <= 38)) {
+        1
+    } else if ((op >= 40) && (op <= 62)) {
+        2
+    } else if ((op == 63) || (op == 64)) {
+        3
+    } else if ((op == 65) || (op == 66)) {
+        1
+    } else if (op == 67) {
+        4
+    } else if (op == 68) {
+        8
+    } else if ((op >= 69) && (op <= 196)) {
+        0
+    } else if (op == 208) {
+        3
+    } else if (op == 209) {
+        0
+    } else if (op == 210) {
+        1
+    } else if (op == 252) {
+        10
+    } else if (op == 253) {
+        11
+    } else {
+        -1
+    }
+}
+
+/// Read one unsigned LEB128 from a forward byte list, returning (value . rest).
+pub fn xa_obj_wasm_pp_uleb(xs: Val, v: Val, sh: Val) -> Val {
+    let b = head(xs);
+    if ((b & 128) == 0) {
+        cons((v + (b * sh)), tail(xs))
+    } else {
+        xa_obj_wasm_pp_uleb(tail(xs), (v + ((b & 127) * sh)), (sh * 128))
+    }
+}
+
+/// Copy one LEB128 (signed or unsigned) from xs onto the reversed accumulator, returning (rest . acc).
+pub fn xa_obj_wasm_pp_copy_leb(xs: Val, acc: Val) -> Val {
+    if ((head(xs) & 128) == 0) {
+        cons(tail(xs), cons(head(xs), acc))
+    } else {
+        xa_obj_wasm_pp_copy_leb(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Copy n raw bytes from xs onto the reversed accumulator, returning (rest . acc).
+pub fn xa_obj_wasm_pp_copy_n(xs: Val, n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        cons(xs, acc)
+    } else {
+        xa_obj_wasm_pp_copy_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Copy k LEB128 values from xs onto the reversed accumulator, returning (rest . acc).
+pub fn xa_obj_wasm_pp_copy_lebs(xs: Val, k: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        cons(xs, acc)
+    } else {
+        let r = xa_obj_wasm_pp_copy_leb(xs, acc);
+        xa_obj_wasm_pp_copy_lebs(head(r), al_wrap((k - 1)), tail(r))
+    }
+}
+
+/// Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction.
+pub fn xa_obj_wasm_pp_copy_prefixed(op: Val, xs: Val, acc: Val) -> Val {
+    let sv = xa_obj_wasm_pp_uleb(xs, 0, 1);
+    let sub = head(sv);
+    let r = xa_obj_wasm_pp_copy_leb(xs, acc);
+    if ((op == 252) && (sub <= 7)) {
+        r
+    } else if ((op == 252) && (sub == 8)) {
+        let r2 = xa_obj_wasm_pp_copy_leb(head(r), tail(r));
+        xa_obj_wasm_pp_copy_n(head(r2), 1, tail(r2))
+    } else if ((op == 252) && (sub == 9)) {
+        xa_obj_wasm_pp_copy_leb(head(r), tail(r))
+    } else if ((op == 252) && (sub == 10)) {
+        xa_obj_wasm_pp_copy_n(head(r), 2, tail(r))
+    } else if ((op == 252) && (sub == 11)) {
+        xa_obj_wasm_pp_copy_n(head(r), 1, tail(r))
+    } else if ((op == 253) && (sub <= 11)) {
+        xa_obj_wasm_pp_copy_lebs(head(r), 2, tail(r))
+    } else {
+        panic!("{}", concat("xa-obj-wasm: undecodable prefixed opcode ", op.to_string(), " ", sub.to_string()));
+    }
+}
+
+/// Copy the immediates of opcode op (already consumed) from xs onto acc by its shape, returning (rest . acc).
+pub fn xa_obj_wasm_pp_copy_imm(op: Val, xs: Val, acc: Val) -> Val {
+    let sh = xa_obj_wasm_pp_shape(op);
+    if (sh == 0) {
+        cons(xs, acc)
+    } else if (sh == 1) {
+        xa_obj_wasm_pp_copy_leb(xs, acc)
+    } else if (sh == 2) {
+        xa_obj_wasm_pp_copy_lebs(xs, 2, acc)
+    } else if (sh == 3) {
+        xa_obj_wasm_pp_copy_n(xs, 1, acc)
+    } else if ((sh == 4) || (sh == 8)) {
+        xa_obj_wasm_pp_copy_n(xs, sh, acc)
+    } else if (sh == 9) {
+        xa_obj_wasm_pp_copy_lebs(xs, al_wrap((head(xa_obj_wasm_pp_uleb(xs, 0, 1)) + 2)), acc)
+    } else if (sh >= 10) {
+        xa_obj_wasm_pp_copy_prefixed(op, xs, acc)
+    } else {
+        panic!("{}", concat("xa-obj-wasm: undecodable opcode ", op.to_string()));
+    }
+}
+
+/// Increment the integer count of key k in map m.
+pub fn xa_obj_wasm_pp_inc(m: Val, k: Val) -> Val {
+    let c = m.get(k);
+    map_put(m, k, (if c.is_none() { 1 } else { al_wrap((c + 1)) }))
+}
+
+/// Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body.
+pub fn xa_obj_wasm_pp_scan(xs: Val, gets: Val, ntbr: Val, last: Val) -> Val {
+    if xs.is_none() {
+        vec![gets, ntbr, last]
+    } else if pairp(head(xs)) {
+        if al_eq(head(head(xs)), sym("tbr")) {
+            xa_obj_wasm_pp_scan(tail(xs), gets, al_wrap((ntbr + 1)), -1)
+        } else {
+            panic!("{}", concat("xa-obj-wasm: unexpected body placeholder ", head(xs).to_string()));
+        }
+    } else if (head(xs) == 32) {
+        let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        xa_obj_wasm_pp_scan(tail(r), xa_obj_wasm_pp_inc(gets, head(r)), ntbr, 32)
+    } else {
+        xa_obj_wasm_pp_scan(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), gets, ntbr, head(xs))
+    }
+}
+
+/// Emit a pending `local.set` (pend >= 0) onto the reversed accumulator.
+pub fn xa_obj_wasm_pp_flush(pend: Val, acc: Val) -> Val {
+    if (pend < 0) {
+        acc
+    } else {
+        xa_obj_wasm_pp_lop(33, pend, acc)
+    }
+}
+
+/// Push a local.get/set/tee (op 32/33/34) of local v as a (loc op v) placeholder, renumbered by xa-obj-wasm-pp-fix.
+pub fn xa_obj_wasm_pp_lop(op: Val, v: Val, acc: Val) -> Val {
+    cons(vec![sym("loc"), op, v], acc)
+}
+
+/// Shift a branch label that leaves the body (label >= depth d) past the w wrapper blocks.
+pub fn xa_obj_wasm_pp_lbl(v: Val, d: Val, w: Val) -> Val {
+    if (v >= d) {
+        al_wrap((v + w))
+    } else {
+        v
+    }
+}
+
+/// Copy br_table's k remaining labels, shifted by xa-obj-wasm-pp-lbl, returning (rest . acc).
+pub fn xa_obj_wasm_pp_brt(xs: Val, k: Val, d: Val, w: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        cons(xs, acc)
+    } else {
+        let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
+        xa_obj_wasm_pp_brt(tail(r), al_wrap((k - 1)), d, w, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), acc))
+    }
+}
+
+/// Inverse of an integer comparison opcode (i32 and i64 eq/ne/lt/gt/le/ge, signed and unsigned), or -1.
+pub fn xa_obj_wasm_pp_inv_cmp(op: Val) -> Val {
+    if ((op == 70) || (op == 81)) {
+        al_wrap((op + 1))
+    } else if ((op == 71) || (op == 82)) {
+        al_wrap((op - 1))
+    } else if (((op >= 72) && (op <= 75)) || ((op >= 83) && (op <= 86))) {
+        xa_obj_wasm_pp_inv_cmp_lo(op)
+    } else if (((op >= 76) && (op <= 79)) || ((op >= 87) && (op <= 90))) {
+        xa_obj_wasm_pp_inv_cmp_hi(op)
+    } else {
+        -1
+    }
+}
+
+/// lt_s lt_u gt_s gt_u -> ge_s ge_u le_s le_u (i32 72..75 -> 78 79 76 77, i64 83..86 -> 89 90 87 88).
+pub fn xa_obj_wasm_pp_inv_cmp_lo(op: Val) -> Val {
+    let k = (if (op < 80) { al_wrap((op - 72)) } else { al_wrap((op - 83)) });
+    let base = (if (op < 80) { 76 } else { 87 });
+    al_wrap((base + (if (k == 0) { 2 } else { (if (k == 1) { 3 } else { (if (k == 2) { 0 } else { 1 }) }) })))
+}
+
+/// le_s le_u ge_s ge_u -> gt_s gt_u lt_s lt_u (i32 76..79 -> 74 75 72 73, i64 87..90 -> 85 86 83 84).
+pub fn xa_obj_wasm_pp_inv_cmp_hi(op: Val) -> Val {
+    let k = (if (op < 80) { al_wrap((op - 76)) } else { al_wrap((op - 87)) });
+    let base = (if (op < 80) { 72 } else { 83 });
+    al_wrap((base + (if (k == 0) { 2 } else { (if (k == 1) { 3 } else { (if (k == 2) { 0 } else { 1 }) }) })))
+}
+
+/// Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
+/// pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
+/// cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
+pub fn xa_obj_wasm_pp_rw(xs: Val, gets: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(xa_obj_wasm_pp_flush(pend, acc), cs)
+    } else if pairp(head(xs)) {
+        xa_obj_wasm_pp_rw(tail(xs), gets, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
+    } else {
+        let op = head(xs);
+        if ((op == 32) || (op == 33)) {
+            let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+            let v = head(r);
+            if (op == 33) {
+                xa_obj_wasm_pp_rw(tail(r), gets, d, w, v, (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, xa_obj_wasm_pp_flush(pend, acc))
+            } else if (!(v == pend)) {
+                xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
+            } else if (gets.get(v) == 1) {
+                xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, lc, cs, acc)
+            } else {
+                xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
+            }
+        } else if (op == 34) {
+            let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+            xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
+        } else if ((op == 69) && al_truthy(&(lc)) && (pend < 0)) {
+            xa_obj_wasm_pp_rw(tail(xs), gets, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+        } else {
+            xa_obj_wasm_pp_rw_op(op, tail(xs), gets, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+        }
+    }
+}
+
+/// Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
+pub fn xa_obj_wasm_pp_rw_op(op: Val, xs: Val, gets: Val, d: Val, w: Val, cs: Val, acc: Val) -> Val {
+    if ((op == 12) || (op == 13)) {
+        let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
+        xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
+    } else if (op == 14) {
+        let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
+        let b = xa_obj_wasm_pp_brt(tail(r), al_wrap((head(r) + 1)), d, w, xa_obj_wasm_uleb(head(r), cons(op, acc)));
+        xa_obj_wasm_pp_rw(head(b), gets, d, w, -1, None, cs, tail(b))
+    } else if ((op == 16) || (op == 18) || (op == 210)) {
+        let r = xa_obj_wasm_pp_uleb(xs, 0, 1);
+        xa_obj_wasm_pp_rw(tail(r), gets, d, w, -1, None, cons(head(r), cs), cons(vec![sym("call"), op, head(r)], acc))
+    } else {
+        let r = xa_obj_wasm_pp_copy_imm(op, xs, cons(op, acc));
+        let d2 = (if (((op >= 2) && (op <= 4)) || (op == 6)) { al_wrap((d + 1)) } else { (if (op == 11) { al_wrap((d - 1)) } else { d }) });
+        xa_obj_wasm_pp_rw(head(r), gets, d2, w, -1, (xa_obj_wasm_pp_inv_cmp(op) >= 0), cs, tail(r))
+    }
+}
+
+/// Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
+pub fn xa_obj_wasm_pp_noreturn_p(op: Val) -> Val {
+    (
+        (op == 0) ||
+        (
+            (op == 8) ||
+            ((op == 9) || ((op == 12) || ((op == 14) || ((op == 15) || ((op == 18) || (op == 19))))))
+        )
+    )
+}
+
+/// Post-process one forward body of a function with np parameters, declared locals (valtypes of indices np, np+1,
+/// ...), result valtypes rv and trap function index trap-fn. Returns (list body-rev call-targets locals local-remap):
+/// unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
+/// reachable gets an inner result block plus `return` inside the trap block.
+pub fn xa_obj_wasm_pp_body(body: Val, np: Val, locals: Val, rv: Val, trap_fn: Val) -> Val {
+    let r = xa_obj_wasm_pp_body_rw(body, rv, trap_fn);
+    let lr = xa_obj_wasm_pp_relocal(head(r), np, locals);
+    vec![head(r), tail(r), head(lr), tail(lr)]
+}
+
+/// Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
+pub fn xa_obj_wasm_pp_body_rw(body: Val, rv: Val, trap_fn: Val) -> Val {
+    let sc = xa_obj_wasm_pp_scan(body, HashMap::new(), 0, -1);
+    let ntbr = nth(1, sc);
+    let w = (if (ntbr == 0) { 0 } else { (if al_truthy(&(xa_obj_wasm_pp_noreturn_p(nth(2, sc)))) { 1 } else { 2 }) });
+    let mv_chk = if ((w == 2) && (!rv.is_none()) && (!tail(rv).is_none())) {
+        panic!("{}", "wasm-pp: multi-value return unsupported in trap wrapper")
+    } else {
+        true
+    };
+    let pre = (if (w == 0) { None } else { (if (w == 1) { xa_obj_wasm_block(64, None) } else { xa_obj_wasm_block((if rv.is_none() { 64 } else { head(rv) }), xa_obj_wasm_block(64, None)) }) });
+    let r = xa_obj_wasm_pp_rw(body, nth(0, sc), 0, w, -1, None, None, pre);
+    if (w == 0) {
+        r
+    } else {
+        let tail_2 = if (w == 2) {
+            xa_obj_wasm_end(xa_obj_wasm_return(xa_obj_wasm_end(head(r))))
+        } else {
+            xa_obj_wasm_end(head(r))
+        };
+        cons(xa_obj_wasm_unreachable(cons(vec![sym("call"), 16, trap_fn], tail_2)), cons(trap_fn, tail(r)))
+    }
+}
+
+/// Use counts of the (loc op v) placeholders of a reversed body.
+pub fn xa_obj_wasm_pp_lcount(rev: Val, m: Val) -> Val {
+    if rev.is_none() {
+        m
+    } else if (pairp(head(rev)) && al_eq(head(head(rev)), sym("loc"))) {
+        xa_obj_wasm_pp_lcount(tail(rev), xa_obj_wasm_pp_inc(m, nth(2, head(rev))))
+    } else {
+        xa_obj_wasm_pp_lcount(tail(rev), m)
+    }
+}
+
+/// Sort entries (negated-count index valtype) of the used declared locals from index i.
+pub fn xa_obj_wasm_pp_lents(ls: Val, i: Val, cnt: Val, acc: Val) -> Val {
+    if ls.is_none() {
+        reverse(acc)
+    } else {
+        let c = cnt.get(i);
+        xa_obj_wasm_pp_lents(tail(ls), al_wrap((i + 1)), cnt, (if c.is_none() { acc } else { cons(vec![al_wrap((0 - c)), i, head(ls)], acc) }))
+    }
+}
+
+/// Re-key entries (k index valtype) by valtype for grouping same-typed locals into one declaration run.
+pub fn xa_obj_wasm_pp_bytype(es: Val, acc: Val) -> Val {
+    if es.is_none() {
+        reverse(acc)
+    } else {
+        xa_obj_wasm_pp_bytype(tail(es), cons(cons(nth(2, head(es)), head(es)), acc))
+    }
+}
+
+/// Split a list after its first n elements: (prefix . rest).
+pub fn xa_obj_wasm_pp_split(xs: Val, n: Val, acc: Val) -> Val {
+    if (xs.is_none() || (n <= 0)) {
+        cons(reverse(acc), xs)
+    } else {
+        xa_obj_wasm_pp_split(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Assign indices from next to (type . (k index valtype)) entries: (locals-rev . remap).
+pub fn xa_obj_wasm_pp_lassign(es: Val, next: Val, lacc: Val, m: Val) -> Val {
+    if es.is_none() {
+        cons(lacc, m)
+    } else {
+        let e = tail(head(es));
+        xa_obj_wasm_pp_lassign(tail(es), al_wrap((next + 1)), cons(nth(2, e), lacc), map_put(m, nth(1, e), next))
+    }
+}
+
+/// New local declarations and old -> new local index map: used locals only, the (128 - np) most used first (each
+/// group sorted by valtype so declarations stay a few runs), parameters unchanged.
+pub fn xa_obj_wasm_pp_relocal(rev: Val, np: Val, locals: Val) -> Val {
+    let es = xa_air_ra_sort_car(xa_obj_wasm_pp_lents(locals, np, xa_obj_wasm_pp_lcount(rev, HashMap::new()), None));
+    let sp = xa_obj_wasm_pp_split(es, al_wrap((128 - np)), None);
+    let hot = xa_air_ra_sort_car(xa_obj_wasm_pp_bytype(head(sp), None));
+    let cold = xa_air_ra_sort_car(xa_obj_wasm_pp_bytype(tail(sp), None));
+    let a1 = xa_obj_wasm_pp_lassign(hot, np, None, HashMap::new());
+    let a2 = xa_obj_wasm_pp_lassign(cold, al_wrap((np + xa_obj_wasm_len(hot))), head(a1), tail(a1));
+    cons(reverse(head(a2)), tail(a2))
+}
+
+/// Turn a post-processed reversed body into forward bytes, renumbering (call op idx) placeholders through remap and
+/// (loc op idx) placeholders through the local map lmap (indices it does not hold, the parameters, stay).
+pub fn xa_obj_wasm_pp_fix(rev: Val, remap: Val, lmap: Val, out: Val) -> Val {
+    if rev.is_none() {
+        out
+    } else if pairp(head(rev)) {
+        let x = head(rev);
+        let v = nth(2, x);
+        let n = if al_eq(head(x), sym("loc")) {
+            {
+                let l = lmap.get(v);
+                if l.is_none() {
+                    v
+                } else {
+                    l
+                }
+            }
+        } else {
+            remap.get(v)
+        };
+        xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(nth(1, x), xa_obj_wasm_pp_revcat(xa_obj_wasm_uleb(n, None), out)))
+    } else {
+        xa_obj_wasm_pp_fix(tail(rev), remap, lmap, cons(head(rev), out))
+    }
+}
+
+/// Prepend the reverse of xs onto acc.
+pub fn xa_obj_wasm_pp_revcat(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_obj_wasm_pp_revcat(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Map function index -> call targets of post-processed funcs (typeidx locals body-rev targets) starting at nimp.
+pub fn xa_obj_wasm_pp_callmap(fs: Val, i: Val, m: Val) -> Val {
+    if fs.is_none() {
+        m
+    } else {
+        xa_obj_wasm_pp_callmap(tail(fs), al_wrap((i + 1)), map_put(m, i, nth(3, head(fs))))
+    }
+}
+
+/// Mark every function index reachable from the worklist through the call map.
+pub fn xa_obj_wasm_pp_reach(work: Val, cm: Val, seen: Val) -> Val {
+    if work.is_none() {
+        seen
+    } else if (!seen.get(head(work)).is_none()) {
+        xa_obj_wasm_pp_reach(tail(work), cm, seen)
+    } else {
+        xa_obj_wasm_pp_reach(xa_append_fast(cm.get(head(work)), tail(work)), cm, map_put(seen, head(work), true))
+    }
+}
+
+/// Identity index map for the nimp imported functions.
+pub fn xa_obj_wasm_pp_imp_map(i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        xa_obj_wasm_pp_imp_map(al_wrap((i + 1)), n, map_put(m, i, i))
+    }
+}
+
+/// Assign consecutive new indices (from next) to the reachable functions, returning the old -> new map.
+pub fn xa_obj_wasm_pp_renum(fs: Val, i: Val, next: Val, seen: Val, m: Val) -> Val {
+    if fs.is_none() {
+        m
+    } else if seen.get(i).is_none() {
+        xa_obj_wasm_pp_renum(tail(fs), al_wrap((i + 1)), next, seen, m)
+    } else {
+        xa_obj_wasm_pp_renum(tail(fs), al_wrap((i + 1)), al_wrap((next + 1)), seen, map_put(m, i, next))
+    }
+}
+
+/// Final encoder funcs (typeidx locals body) of the reachable functions (typeidx locals body-rev targets local-map),
+/// in index order.
+pub fn xa_obj_wasm_pp_keep(fs: Val, i: Val, seen: Val, remap: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else if seen.get(i).is_none() {
+        xa_obj_wasm_pp_keep(tail(fs), al_wrap((i + 1)), seen, remap, acc)
+    } else {
+        let f = head(fs);
+        xa_obj_wasm_pp_keep(tail(fs), al_wrap((i + 1)), seen, remap, cons(vec![nth(0, f), nth(1, f), xa_obj_wasm_pp_fix(nth(2, f), remap, nth(4, f), None)], acc))
+    }
+}
+
+/// Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
+/// (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+pub fn xa_obj_wasm_pp_shake(fs: Val, nimp: Val, roots: Val) -> Val {
+    let seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, HashMap::new()), HashMap::new());
+    let remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new()));
+    cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, None), remap)
+}
+
+/// Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
+pub fn xa_obj_wasm_pp_run(body: Val, rv: Val) -> Val {
+    let r = xa_obj_wasm_pp_body(body, 64, None, rv, 7);
+    xa_obj_wasm_pp_fix(nth(0, r), xa_obj_wasm_pp_imp_map(0, 16, HashMap::new()), nth(3, r), None)
+}
+
+/// Post-processed (typeidx locals body-rev targets local-map) record of a parameterless body for the shake cases.
+pub fn xa_obj_wasm_pp_rec(body: Val) -> Val {
+    let r = xa_obj_wasm_pp_body(body, 0, None, None, 0);
+    vec![0, None, nth(0, r), nth(1, r), nth(3, r)]
+}
+
+/// Name of each failing post-pass case among (name got want) triples.
+pub fn xa_obj_wasm_pp_check(cases: Val, acc: Val) -> Val {
+    if cases.is_none() {
+        reverse(acc)
+    } else if (nth(1, head(cases)) == nth(2, head(cases))) {
+        xa_obj_wasm_pp_check(tail(cases), acc)
+    } else {
+        xa_obj_wasm_pp_check(tail(cases), cons(nth(0, head(cases)), acc))
+    }
+}
+
+/// Post-pass regression cases: tee/elision, immediates that look like local ops, compare inversion, trap branch
+/// depths with label shifting (one and two wrapper blocks) and dead-function shaking with call renumbering.
+pub fn xa_obj_wasm_pp_selftest() -> Val {
+    let tbr = vec![sym("tbr")];
+    let sh = xa_obj_wasm_pp_shake(vec![
+        xa_obj_wasm_pp_rec(vec![16, 3]),
+        xa_obj_wasm_pp_rec(vec![16, 1]),
+        xa_obj_wasm_pp_rec(vec![16, 0])
+    ], 1, vec![1]);
+    let rl = xa_obj_wasm_pp_body(vec![32, 3, 32, 3, 124, 32, 2, 26, 34, 0, 26], 1, vec![126, 127, 126, 126], None, 0);
+    xa_obj_wasm_pp_check(vec![
+        vec![
+            "tee-and-elide",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 32, 1, 32, 1, 124, 33, 2, 32, 2, 26], None),
+            vec![32, 0, 34, 1, 32, 1, 124, 26]
+        ],
+        vec![
+            "immediates",
+            xa_obj_wasm_pp_run(vec![66, 33, 32, 33, 33, 33, 32, 5, 65, 161, 33, 26], None),
+            vec![66, 33, 32, 33, 33, 33, 32, 5, 65, 161, 33, 26]
+        ],
+        vec![
+            "cmp-invert",
+            xa_obj_wasm_pp_run(vec![32, 0, 32, 1, 81, 33, 2, 32, 2, 69, 13, 0], None),
+            vec![32, 0, 32, 1, 82, 13, 0]
+        ],
+        vec![
+            "cmp-keep",
+            xa_obj_wasm_pp_run(vec![32, 0, 32, 1, 81, 33, 2, 32, 2, 69, 32, 2, 26], None),
+            vec![32, 0, 32, 1, 81, 34, 2, 69, 32, 2, 26]
+        ],
+        vec![
+            "trap-depth",
+            xa_obj_wasm_pp_run(vec![2, 64, 65, 1, tbr, 12, 1, 65, 0, 14, 1, 0, 1, 11, 0], None),
+            vec![2, 64, 2, 64, 65, 1, 13, 1, 12, 2, 65, 0, 14, 1, 0, 2, 11, 0, 11, 16, 7, 0]
+        ],
+        vec![
+            "trap-result",
+            xa_obj_wasm_pp_run(vec![65, 1, tbr, 66, 5], vec![126]),
+            vec![2, 64, 2, 126, 65, 1, 13, 1, 66, 5, 11, 15, 11, 16, 7, 0]
+        ],
+        vec!["shake-funcs", xa_list_len(head(sh)), 2],
+        vec!["shake-calls", nth(2, head(head(sh))), vec![16, 2]],
+        vec!["shake-import", nth(2, nth(1, head(sh))), vec![16, 0]],
+        vec!["shake-dead", tail(sh).get(2), None],
+        vec!["relocal-decls", nth(2, rl), vec![126, 127]],
+        vec![
+            "relocal-body",
+            xa_obj_wasm_pp_fix(nth(0, rl), HashMap::new(), nth(3, rl), None),
+            vec![32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26]
+        ]
+    ], None)
+}
+
+/// CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
+// !caps: !io
+pub fn xa_obj_wasm_pp_selftest_cli() -> Val {
+    let bad = xa_obj_wasm_pp_selftest();
+    if bad.is_none() {
+        print("[PASS] wasm body post-pass self-test (12 cases)");
+        0
+    } else {
+        panic!("{}", concat("wasm body post-pass self-test failed: ", format_sexp(bad)));
     }
 }
 
