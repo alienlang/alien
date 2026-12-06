@@ -865,10 +865,13 @@
     (accept-loop (connarg-fd arg) (connarg-cfg arg) (connarg-shard arg)))
 
   ;; Start the loopback-only PG v3.0 wire server (rejects any non-127.0.0.1 bind host fail-closed).
+  ;; The port must lie in [0, 65535]: acr-tcp-listen-opt binds 0.0.0.0:|port| for a negative port.
   (def pg-srv-start ((cfg PgSrvConfig) (shard sh/DbShard)) -> (res/Result PgServerHandle str) (!actors !io)
     (cond
       ((not (equal (pgsrvconfig-host cfg) "127.0.0.1"))
        (res/Err "M0 security boundary: PG wire listener restricted strictly to 127.0.0.1 loopback"))
+      ((or (fx< (pgsrvconfig-port cfg) 0) (fx> (pgsrvconfig-port cfg) 65535))
+       (res/Err "PG wire listener port must be in [0, 65535] (a negative port would bind 0.0.0.0)"))
       ((and (not (pgsrvconfig-trust-loopback cfg)) (fx= (len (pgsrvconfig-password cfg)) 0))
        (res/Err "non-trust loopback PG server requires non-empty password"))
       (t
