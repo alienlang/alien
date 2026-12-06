@@ -9,6 +9,7 @@
 
 (import result :as r)
 (import exp.sparse :as sp)
+(import exp.sparse_core :as sc)
 (import exp.ode :as ode)
 (import exp.interp :as ip)
 (import exp.ml.math_pure :as m)
@@ -545,10 +546,38 @@
     (assert-err (ip/spline-integrate (ok (ip/pchip x y) "p") 0.0 (f64/ 1.0 0.0)) "infinite integral bound")
     (assert-true (not (f64= (ip/spline-eval (ok (ip/pchip x y) "p2") (f64/ 0.0 0.0)) 0.0)) "NaN query gives NaN")))
 
+;; Verifies Wave-T14-2 length-indexed vec-dot-n, vec-axpy-n, and vec-norm2-n kernels in exp.sparse_core.
+(def- test-sparse-vecn () -> bool
+  (let* ((a (f64-vec-from-list (list 3.0 4.0 0.0)))
+         (b (f64-vec-from-list (list 2.0 -1.0 7.0)))
+         (e0 (f64-vec-make 0 0.0))
+         (ax (sc/vec-axpy-n -2.0 a b))
+         (ax0 (sc/vec-axpy-n 0.0 a b))
+         (v1k (f64-vec-make 1001 0.314159))
+         (hi (f64-vec-from-list (list 3.0e200 4.0e200)))
+         (lo (f64-vec-from-list (list 3.0e-200 4.0e-200)))
+         (nv (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0))))
+         (nhi (sc/vec-norm2-n hi))
+         (nlo (sc/vec-norm2-n lo)))
+    (assert-true (f64= (sc/vec-dot-n a b) 2.0) "sparse vec-dot-n")
+    (assert-true (f64= (sc/vec-dot-n e0 e0) 0.0) "sparse vec-dot-n empty")
+    (assert-true (equal ax (f64-vec-from-list (list -4.0 -9.0 7.0))) "sparse vec-axpy-n")
+    (assert-true (equal ax0 b) "sparse vec-axpy-n alpha=0")
+    (assert-true (fx= (f64-vec-len (sc/vec-axpy-n 1.0 e0 e0)) 0) "sparse vec-axpy-n empty")
+    (assert-true (f64= (sc/vec-norm2-n a) (sc/vec-norm2 a)) "sparse vec-norm2-n parity")
+    (assert-true (f64= (sc/vec-norm2-n v1k) (sc/vec-norm2 v1k)) "sparse vec-norm2-n 1001-lane exact parity")
+    (assert-true (f64= (sc/vec-norm2-n e0) 0.0) "sparse vec-norm2-n empty")
+    (assert-true (sc/finite-p nhi) "sparse vec-norm2-n 1e200 finite")
+    (close nhi 5.0e200 1.0e-14 "sparse vec-norm2-n 1e200")
+    (assert-true (sc/finite-p nlo) "sparse vec-norm2-n 1e-200 finite")
+    (close nlo 5.0e-200 1.0e-14 "sparse vec-norm2-n 1e-200")
+    (assert-true (not (f64= (sc/vec-norm2-n nv) (sc/vec-norm2-n nv))) "sparse vec-norm2-n NaN")))
+
 ;; Runs every exp.sparse / exp.ode / exp.interp test and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
     (test-sparse-build)
+    (test-sparse-vecn)
     (test-sparse-ops)
     (test-sparse-hostile)
     (test-solvers)

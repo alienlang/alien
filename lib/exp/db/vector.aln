@@ -38,9 +38,9 @@
   ;; Return the smaller of two i64 values.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
-  ;; Fresh zeroed n-lane f64-vec built with bulk copies (no per-lane list).
+  ;; Fresh zeroed n-lane f64-vec built natively via f64-vec-make.
   (def- f64-zeros ((n i64)) -> !f64-vec
-    (f64-vec-scale (bytes-to-f64-vec (bytes-from-tvec (i64-vec-make n 0) 0 n) 0 n) 1.0))
+    (f64-vec-make n 0.0))
 
   ;; Set lanes i..n-1 of a unique f64-vec to x.
   (def- f64-fill ((d !f64-vec) (i i64) (n i64) (x f64)) -> !f64-vec
@@ -907,30 +907,15 @@
     (let* ((mc (metric-code metric))
            (vs (metric-prep-all mc data))
            (nc (imax 1 (imin nlist (len vs))))
-           (cents (if (fx= (len vs) 0) (apply vec (f32-pad-list nc (f32-vec-make dim 0.0) nil))
+           (cents (if (fx= (len vs) 0) (vec-make nc (f32-vec-make dim 0.0))
                     (km-lloyd mc vs (km-init mc vs nc) nc n-iter)))
-           (empty-v (apply vec (f32-pad-list nc (f32-vec-make 0 0.0) nil)))
+           (empty-v (vec-make nc (f32-vec-make 0 0.0)))
            (lo (sq-range vs dim 0 t))
            (hi (sq-range vs dim 0 nil)))
       (make-ivfsq8index metric dim nc mc (metric-ns mc) (metric-ds mc) 0
-        cents (metric-norms mc cents (len cents)) (slab-of mc cents dim (row-width dim) (len cents)) empty-v (apply vec (fv-pad nc nil)) (apply vec (iv-pad nc nil))
-        (apply vec (uv-pad nc nil)) lo (sq-steps lo hi 0 (f32-vec-make dim 0.0)))))
-
-  ;; n copies of the padding vector.
-  (def- f32-pad-list ((n i64) (pad f32-vec) (acc (list f32-vec))) -> (list f32-vec)
-    (if (fx<= n 0) acc (f32-pad-list (fx- n 1) pad (cons pad acc))))
-
-  ;; nc empty norm lanes.
-  (def- fv-pad ((n i64) (acc (list f64-vec))) -> (list f64-vec)
-    (if (fx<= n 0) acc (fv-pad (fx- n 1) (cons (f64-vec-from-list nil) acc))))
-
-  ;; nc empty id lanes.
-  (def- iv-pad ((n i64) (acc (list i64-vec))) -> (list i64-vec)
-    (if (fx<= n 0) acc (iv-pad (fx- n 1) (cons (i64-vec-make 0 0) acc))))
-
-  ;; nc empty code lists.
-  (def- uv-pad ((n i64) (acc (list (vec u8-vec)))) -> (list (vec u8-vec))
-    (if (fx<= n 0) acc (uv-pad (fx- n 1) (cons (vec) acc))))
+        cents (metric-norms mc cents (len cents)) (slab-of mc cents dim (row-width dim) (len cents)) empty-v
+        (vec-make nc (f64-vec-make 0 0.0)) (vec-make nc (i64-vec-make 0 0))
+        (vec-make nc (vec)) lo (sq-steps lo hi 0 (f32-vec-make dim 0.0)))))
 
   ;; Per-dimension minimum (lo = t) or maximum (lo = nil) over all vectors.
   (def- sq-range ((vs (vec f32-vec)) (dim i64) (i i64) (lo bool)) -> f32-vec
@@ -1014,7 +999,7 @@
   (def- km-lloyd ((mc i64) (vs (vec f32-vec)) (cs (vec f32-vec)) (nc i64) (iters i64)) -> (vec f32-vec)
     (if (fx<= iters 0) cs
       (let* ((cn (metric-norms mc cs (len cs)))
-             (sums (km-accum mc vs cs cn 0 (apply vec (f32-pad-list nc (f32-vec-make (f32-vec-len (vec-ref cs 0)) 0.0) nil))
+             (sums (km-accum mc vs cs cn 0 (vec-make nc (f32-vec-make (f32-vec-len (vec-ref cs 0)) 0.0))
                      (i64-vec-make nc 0))))
         (km-lloyd mc vs (km-means mc cs (car sums) (cdr sums) 0 nil) nc (fx- iters 1)))))
 
@@ -1081,7 +1066,7 @@
            (mc (ivfsq8index-mc t0))
            (vs (metric-prep-all mc data))
            (nc (ivfsq8index-nlist t0))
-           (groups (ivf-group mc t0 vs (fx- (len vs) 1) (apply vec (il-pad nc nil)))))
+           (groups (ivf-group mc t0 vs (fx- (len vs) 1) (vec-make nc nil))))
       (make-ivfsq8index metric dim nc mc (ivfsq8index-ns t0) (ivfsq8index-ds t0) (len vs)
         (ivfsq8index-cents t0) (ivfsq8index-cnorms t0) (ivfsq8index-cflat t0)
         (apply vec (grp-map-v mc vs dim groups 0 nil))
@@ -1089,10 +1074,6 @@
         (apply vec (grp-map-i ids groups 0 nil))
         (apply vec (grp-map-c t0 vs groups 0 nil))
         (ivfsq8index-sq-lo t0) (ivfsq8index-sq-step t0))))
-
-  ;; nc empty member lists.
-  (def- il-pad ((n i64) (acc (list (list i64)))) -> (list (list i64))
-    (if (fx<= n 0) acc (il-pad (fx- n 1) (cons nil acc))))
 
   ;; Prepend slots i..0 to their nearest list (so every list ends up in ascending slot order).
   (def- ivf-group ((mc i64) (ix IvfSq8Index) (vs (vec f32-vec)) (i i64) (g (vec (list i64))))

@@ -3,7 +3,7 @@
   (import exp.stats_num :as num)
   (import exp.ml.num :as ieee)
   (import exp.ml.math_pure :as math)
-  (export mm mt symmetrize combine eye-minus chol chol-ok? symmetric? right-solve logdet dot finite-vec?)
+  (export mm mt symmetrize combine combine-n eye-minus chol chol-ok? symmetric? right-solve logdet dot dot-n finite-vec?)
 
   ;; Keeps the finite predicate close to the kernels used in each filter iteration.
   (def finite-vec? ((a f64-vec)) -> bool (num/finite-vector? a))
@@ -16,6 +16,16 @@
 
   ;; Computes the scalar product of two equal-length vectors already checked by the caller.
   (def dot ((a f64-vec) (b f64-vec)) -> f64 (mul-dot a b 0 0 (f64-vec-len a) 1 0.0))
+
+  ;; Accumulates the scalar product over equal-length vectors so -O2 elides inner-loop bounds checks.
+  (def- dot-n-loop ((a f64-vec) (b f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx< i (f64-vec-len a))
+      (dot-n-loop a b (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i))))
+      acc))
+
+  ;; Computes the scalar product of two statically equal-length vectors.
+  (def (dot-n N) ((a (f64-vec N)) (b (f64-vec N))) -> f64
+    (dot-n-loop a b 0 0.0))
 
   ;; Iterates row-major cells, avoiding matrix operands or intermediate transpose allocations.
   (def- mul-loop ((a f64-vec) (b f64-vec) (inner i64) (cols i64) (trans? bool) (r i64) (c i64)
@@ -43,6 +53,12 @@
   ;; Returns immutable a+b or a-b without exposing or mutating either operand.
   (def combine ((a f64-vec) (b f64-vec) (subtract bool)) -> f64-vec
     (add-loop a b subtract 0 (f64-vec-make (f64-vec-len a) 0.0)))
+
+  ;; Returns immutable a+b or a-b over statically equal-length vectors, preserving length N with O(1) stack.
+  (def (combine-n N) ((a (f64-vec N)) (b (f64-vec N)) (subtract bool)) -> (f64-vec N)
+    (if subtract
+      (f64-vec-add a (f64-vec-scale b -1.0))
+      (f64-vec-add a b)))
 
   ;; Builds I minus the supplied square matrix for the Joseph update.
   (def- eye-loop ((a f64-vec) (n i64) (i i64) (diag i64) (out !f64-vec)) -> f64-vec

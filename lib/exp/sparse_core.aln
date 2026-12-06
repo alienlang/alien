@@ -13,7 +13,7 @@
           csrmatrix-indptr csrmatrix-indices csrmatrix-data
           CscMatrix cscmatrix-p make-cscmatrix cscmatrix-nrows cscmatrix-ncols
           cscmatrix-indptr cscmatrix-indices cscmatrix-data
-          finite-p vec-finite-p vec-norm2 f64-absv
+          finite-p vec-finite-p vec-norm2 vec-dot-n vec-axpy-n vec-norm2-n f64-absv
           csr-nnz csr-check csr-validate csr-from-coo csr-from-dense csr-to-dense
           csr-identity csr-poisson-2d csr-get csr-diagonal
           csr-transpose csr-to-csc csc-to-csr
@@ -95,6 +95,18 @@
           (if (or (f64= mx 0.0) (not (finite-p mx)))
             mx
             (f64* mx (f64sqrt (scaled-sq v mx 0 0.0))))))))
+
+  ;; Computes the SIMD dot product of two statically equal-length f64 vectors.
+  (def (vec-dot-n N) ((a (f64-vec N)) (b (f64-vec N))) -> f64
+    (f64-vec-dot a b))
+
+  ;; Computes alpha * x + y over statically equal-length f64 vectors, preserving length N with O(1) stack.
+  (def (vec-axpy-n N) ((alpha f64) (x (f64-vec N)) (y (f64-vec N))) -> (f64-vec N)
+    (f64-vec-add (f64-vec-scale x alpha) y))
+
+  ;; Overflow- and underflow-safe Euclidean norm over a length-indexed f64 vector, bit-identical to vec-norm2.
+  (def (vec-norm2-n N) ((v (f64-vec N))) -> f64
+    (vec-norm2 v))
 
   ;; Stored entry count of a matrix (the length of its data lanes).
   (def csr-nnz ((a CsrMatrix)) -> i64

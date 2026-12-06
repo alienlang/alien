@@ -663,6 +663,27 @@
     ((flag) nil)
     ((str int pos-int f64 multi-str) t)))
 
+;; Generic helper exercising exp.str/Convert via a Wave-T15 :where constraint.
+(def- (convert-to-str a :where (s/Convert a str)) ((x a)) -> str
+  (s/convert x))
+
+;; Verifies Wave-T15 exp.str/Convert impls for i64, int (BigInt), f64, and sym.
+(def- test-wave-t16-convert ()
+  (let* (((bi int) 123456789012345678901234567890)
+         ((si str) (s/convert -42))
+         ((sb str) (s/convert bi))
+         ((sf str) (s/convert 3.25))
+         ((ss str) (s/convert 'alien))
+         (_1 (assert-eq "convert-i64" si "-42"))
+         (_2 (assert-eq "convert-int" sb "123456789012345678901234567890"))
+         (_3 (assert-eq "convert-f64" sf "3.25"))
+         (_4 (assert-eq "convert-sym" ss "alien"))
+         (_5 (assert-eq "convert-where-i64" (convert-to-str 7) "7"))
+         (_6 (assert-eq "convert-where-int" (convert-to-str bi) "123456789012345678901234567890"))
+         (_7 (assert-eq "convert-where-f64" (convert-to-str -0.5) "-0.5"))
+         (_8 (assert-eq "convert-where-sym" (convert-to-str 'ok) "ok")))
+    't16-convert-ok))
+
 ;; Entry point running all pure module tests under --caps none and returning a summary list.
 (def main ()
   (let* ((t-ok (cli/result-tag (cli/ok 42)))
@@ -680,4 +701,5 @@
           (test-cli)
           (test-wave1-sjson)
           (test-wave1-str)
+          (test-wave-t16-convert)
           (test-wave1-cli))))
