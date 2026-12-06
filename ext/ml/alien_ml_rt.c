@@ -139,29 +139,7 @@ static bool rt_read_fd_exact(int fd, void *buf, size_t len) {
     return true;
 }
 
-static bool rt_cuda_download_to_fd(RtState *st, CUdeviceptr dev_ptr, size_t nbytes, int bfd) {
-    if (nbytes == 0) return true;
-    size_t chunk_sz = nbytes < RT_IO_CHUNK_BYTES ? nbytes : RT_IO_CHUNK_BYTES;
-    uint8_t *tmp = (uint8_t *)malloc(chunk_sz);
-    if (!tmp) return false;
-    size_t off = 0;
-    bool ok = true;
-    while (off < nbytes) {
-        size_t take = nbytes - off;
-        if (take > chunk_sz) take = chunk_sz;
-        if (st->cu.cuMemcpyDtoH_v2(tmp, dev_ptr + (CUdeviceptr)off, take) != CUDA_SUCCESS) {
-            ok = false;
-            break;
-        }
-        if (!rt_write_file_all(bfd, tmp, take)) {
-            ok = false;
-            break;
-        }
-        off += take;
-    }
-    free(tmp);
-    return ok;
-}
+static void rt_bulk_cleanup(RtState *st);
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -915,6 +893,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     /* CR1-W4 end */
     rt_dyn_emb_release_all();
     rt_kernels_cleanup(st);
+    rt_bulk_cleanup(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
@@ -1035,6 +1014,8 @@ static void send_ok_raw(int fd, uint64_t req_id, const char *payload) {
     }
 }
 
+/* File-backed downloads and other helpers may report a generic CUDA error after a failed
+ * join. Promote it here, so the request that poisoned the session already reports that state. */
 static void send_err(int fd, uint64_t req_id, int op_idx, const char *code, const char *msg) {
     char buf[1024];
     bool cap_aborted = g_wire_st && rt_cgraph_abort_capture(g_wire_st);
@@ -3420,6 +3401,8 @@ static bool rt_ext_verb_uses_mmap(RtState *st, const char *verb, char **toks, in
     return false;
 }
 
+#include "rt_bulk_io.h"
+
 /* -------------------------------------------------------------------------
  * V1 ASCII-Line Protocol Dispatcher
  * ------------------------------------------------------------------------- */
@@ -3453,6 +3436,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
 
     if ((verb[0] == 'P' || verb[0] == 'A') && pq_dispatch(st, fd, req_id, verb, rest)) return true;
+    if ((verb[0] == 'U' || verb[0] == 'D') && rt_bulk_dispatch(st, fd, req_id, verb, rest)) return true;
 
     /* Fast dispatch for highest-frequency verbs before generic split_ws. */
     switch (verb[0]) {
@@ -4054,11 +4038,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale handle");
             return true;
         }
-        if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
-            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize before download failed");
-            return true;
-        }
         if (s->nbytes <= 512u) {
+            if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+                send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize before download failed");
+                return true;
+            }
             static const char HEX[] = "0123456789abcdef";
             uint8_t tmp[512];
             const uint8_t *src = (const uint8_t *)s->host_ptr;
@@ -4179,28 +4163,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         bool cuda_err = false;
         if (len > 0) {
             if (s->is_cuda) {
-                size_t chunk_sz = len < RT_IO_CHUNK_BYTES ? len : RT_IO_CHUNK_BYTES;
-                uint8_t *tmp = (uint8_t *)malloc(chunk_sz);
-                if (!tmp) {
-                    uok = false;
-                } else {
-                    size_t off = 0;
-                    while (off < len) {
-                        size_t take = len - off;
-                        if (take > chunk_sz) take = chunk_sz;
-                        if (!rt_read_fd_exact(ufd, tmp, take)) {
-                            uok = false;
-                            break;
-                        }
-                        if (rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr + (CUdeviceptr)off, tmp, take) != CUDA_SUCCESS) {
-                            uok = false;
-                            cuda_err = true;
-                            break;
-                        }
-                        off += take;
-                    }
-                    free(tmp);
-                }
+                uok = rt_cuda_upload_from_fd(st, s->dev_ptr, len, ufd, &cuda_err);
             } else {
                 uok = rt_read_fd_exact(ufd, s->host_ptr, len);
             }
@@ -4229,10 +4192,6 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale handle");
             return true;
         }
-        if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
-            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "cuStreamSynchronize before download failed");
-            return true;
-        }
         char errbuf[256];
         RtBlob *b = rt_blob_alloc(st, s->nbytes, errbuf, sizeof(errbuf));
         if (!b) {
@@ -4247,14 +4206,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         bool wok = true;
         bool sigbus = false;
-        if (s->nbytes > 0) {
-            if (s->is_cuda) {
-                wok = rt_cuda_download_to_fd(st, s->dev_ptr, s->nbytes, bfd);
-            } else if (s->is_mmap) {
-                wok = rt_write_mmap_to_fd(bfd, s->host_ptr, s->nbytes, &sigbus);
-            } else {
-                wok = rt_write_file_all(bfd, s->host_ptr, s->nbytes);
-            }
+        if (s->is_cuda) {
+            wok = rt_cuda_download_to_fd(st, s->dev_ptr, s->nbytes, bfd);
+        } else if (s->nbytes > 0) {
+            if (s->is_mmap) wok = rt_write_mmap_to_fd(bfd, s->host_ptr, s->nbytes, &sigbus);
+            else wok = rt_write_file_all(bfd, s->host_ptr, s->nbytes);
         }
         close(bfd);
         if (!wok) {
