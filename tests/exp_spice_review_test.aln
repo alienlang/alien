@@ -57,6 +57,47 @@
                (and (near (f64-vec-ref (dc/spiceop-solution bias) 1) want-dc 1e-13)
                  (near (f64-vec-ref x 1) want-tran 1e-13) (near (f64-vec-ref x 2) want-tran 1e-13)))))))))))
 
+;; Ensures ill-conditioned linear circuits run Newton correction passes in both DC and transient.
+(def- linear-refinement () -> bool
+  (let ((l (nl/spice-default-limits))
+        (d1 "V1 a 0 100\nR1 a b 1m\nR2 b c 1m\nR3 c 0 1k\n")
+        (d2 "V1 a 0 6250\nR2 b a 10m\nR1 a 0 481k\n"))
+    (match (nl/spice-parse-netlist d1 l)
+      ((r/Err _) nil)
+      ((r/Ok c1)
+       (and (dc-point d1 2 99.9999000002 1e-9 1e-6)
+            (dc-point d2 2 6250.0 1e-9 1e-6)
+            (match (tr/spice-transient c1 l 1e-3 1e-3 'be 1 nil)
+              ((r/Err _) nil)
+              ((r/Ok xs) (and (fx= (len xs) 2)
+                              (near (f64-vec-ref (dc/spiceop-solution (tr/spicesample-op (at xs 1))) 2)
+                                    99.9999000002 1e-9)))))))))
+
+;; Rejects mismatched circuit/layout pairs passed to spice-step-with-layout without raising (including same-size circuits).
+(def- layout-mismatch () -> bool
+  (let ((l (nl/spice-default-limits)))
+    (match (nl/spice-parse-netlist "V1 a 0 5\nR1 a 0 1k\n" l)
+      ((r/Err _) nil)
+      ((r/Ok ca)
+       (match (nl/spice-parse-netlist "V1 a 0 5\nR1 a 0 1k\nR2 a 0 2k\n" l)
+         ((r/Err _) nil)
+         ((r/Ok cb)
+          (match (nl/spice-parse-netlist "V1 a 0 5\nR1 a b 1k\nC1 b 0 1u\n" l)
+            ((r/Err _) nil)
+            ((r/Ok cc)
+             (match (nl/spice-layout ca l nil)
+               ((r/Err _) nil)
+               ((r/Ok la)
+                (match (nl/spice-layout cc l nil)
+                  ((r/Err _) nil)
+                  ((r/Ok lc)
+                   (let ((sa (dc/make-spicestep 1e-3 1e-3 'be (f64-vec-make 3 0.0) (f64-vec-make 2 0.0)))
+                         (sb (dc/make-spicestep 1e-3 1e-3 'be (f64-vec-make 3 0.0) (f64-vec-make 3 0.0)))
+                         (sc (dc/make-spicestep 1e-3 1e-3 'be (f64-vec-make 4 0.0) (f64-vec-make 3 0.0))))
+                     (and (match (dc/spice-step-with-layout cb la sb) ((r/Err _) t) ((r/Ok _) nil))
+                          (match (dc/spice-step-with-layout cc la sc) ((r/Err _) t) ((r/Ok _) nil))
+                          (match (dc/spice-step-with-layout ca lc sa) ((r/Err _) t) ((r/Ok _) nil))))))))))))))))
+
 ;; Prints individual results so the old build demonstrates that each regression catches its bug.
 (def- show ((xs (list (pair str bool))) (out str) (ok bool)) -> str
   (if (null xs) (cat out (if ok "SPICE_REVIEW_OK" "SPICE_REVIEW_FAILED"))
@@ -79,4 +120,6 @@
     (cons "singular-ac-two-thirds" (singular "1.5" "0.3" "0.6" t))
     (cons "wave-phase" (wave "SIN(0 1 100 0 0 90)" 0.0 1.0))
     (cons "wave-explicit-dc" (wave "DC 5 SIN(0 1 100)" 5.0 0.0))
-    (cons "wave-zero-delay" (wave "DC 7 PULSE(3 4 0 0 0 1 2)" 7.0 3.0))) "" t))
+    (cons "wave-zero-delay" (wave "DC 7 PULSE(3 4 0 0 0 1 2)" 7.0 3.0))
+    (cons "linear-refinement" (linear-refinement))
+    (cons "layout-mismatch" (layout-mismatch))) "" t))

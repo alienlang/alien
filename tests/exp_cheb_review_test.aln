@@ -154,7 +154,51 @@
          (approximation-check b cos20 0 1.0e-14)
          (approximation-check d sin10 0 1.0e-14))))
 
+;; High-degree smooth callback with a triple root at x = 0.9.
+(def- triple-osc ((x f64)) -> f64
+  (let ((d (f64- x 0.9))) (f64* (f64* (f64* d d) d) (f64+ 2.0 (m/sin (f64* 20.0 x))))))
+
+;; High-degree smooth callback with a quartic global minimum -1 at x = 0.
+(def- quartic-osc ((x f64)) -> f64
+  (let ((x2 (f64* x x))) (f64- (f64* (f64* x2 x2) (f64+ 2.0 (m/sin (f64* 20.0 x)))) 1.0)))
+
+;; Checks whether any reported root lies within tol of target.
+(def- has-root-near ((xs (list f64)) (target f64) (tol f64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((let ((d (f64- (car xs) target))) (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)) t)
+    (t (has-root-near (cdr xs) target tol))))
+
+;; Verifies shifted high-degree triple roots across [-0.92, 0.88] are never dropped by the FFT pre-screen.
+(def- check-triples ((i i64) (l c/ChebLimits)) -> bool
+  (if (fx>= i 15) t
+    (let* ((r0 (f64+ -0.92 (f64* 0.128 (f64 i))))
+           (f (lambda ((x f64)) -> f64
+                (let ((d (f64- x r0))) (f64* (f64* (f64* d d) d) (f64+ 2.0 (m/sin (f64* 20.0 x)))))))
+           (p (ok (c/cheb-from-fn f -1.0 1.0 7.105427357601002e-15 l)))
+           (xs (ok (o/cheb-roots p l))))
+      (and (or (has-root-near xs r0 1.0e-4) (error (cat "missed triple root at " (str r0))))
+           (check-triples (fx+ i 1) l)))))
+
+;; Ensures FFT root pre-screening preserves multiple roots, quartic extrema, and never silently drops roots.
+(def fft-multiple-roots () -> bool
+  (let* ((l (c/cheb-default-limits))
+         (p1 (ok (c/cheb-from-fn triple-osc -1.0 1.0 7.105427357601002e-15 l)))
+         (r1 (ok (o/cheb-roots p1 l)))
+         (p2 (ok (c/cheb-from-fn quartic-osc -1.0 1.0 7.105427357601002e-15 l)))
+         (m2 (ok (o/cheb-min p2 l)))
+         (c3 (f64-vec-set (f64-vec-set (f64-vec-make 1001 0.0) 0 0.99999999) 1000 1.0))
+         (p3 (ok (c/cheb-new c3 -1.0 1.0)))
+         (ok3 (match (o/cheb-roots p3 l)
+                ((r/Err _) t)
+                ((r/Ok xs) (fx= (len xs) 1000)))))
+    (and (or (has-root-near r1 0.9 1.0e-4) (error "missed triple root at 0.9"))
+         (check-triples 0 l)
+         (near "quartic-osc min x" (car m2) 0.0 1.0e-3)
+         (near "quartic-osc min y" (cdr m2) -1.0 1.0e-12)
+         (or ok3 (error "T_1000 + 0.99999999 silently dropped a root")))))
+
 ;; One pure entry point exercises all cases during cross-target verification.
 (def main () -> str
-  (if (and (steep) (thin) (clustered) (touching) (quartics) (local) (resolution))
+  (if (and (steep) (thin) (clustered) (touching) (quartics) (local) (resolution) (fft-multiple-roots))
     "CHEB_REVIEW_OK" (error "cheb review regression")))

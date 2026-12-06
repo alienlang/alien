@@ -6,7 +6,7 @@
   (import exp.ml.num :as num)
   (export SpiceOp make-spiceop spiceop-solution spiceop-max-kcl spiceop-max-residual spice-dc-op spice-dc-sweep
     SpiceAC spiceac-hz spiceac-real spiceac-imag spiceac-db spiceac-phase spice-ac-sweep
-    SpiceStep make-spicestep spice-step spice-transient-bias spice-cap-conductance)
+    SpiceStep make-spicestep spice-step spice-step-with-layout spice-transient-bias spice-cap-conductance)
 
   ;; Solution order is nodes (including ground) followed by device-order branch currents.
   (struct SpiceOp (solution f64-vec) (max-kcl f64) (max-residual f64))
@@ -23,11 +23,35 @@
   ;; A real solve shares its layout and external conditions across Newton trials.
   (struct RealSystem (c nl/SpiceCircuit) (layout nl/SpiceLayout) (step (? SpiceStep)) (drive Drive) (wave-bias bool))
 
+  ;; Body-only inline scalar and MNA stamp macros (zero call overhead in diode/bridge stamping, zero cross-module boxing).
+  (defmacro fabs-v (x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64+ ,x 0.0)))
+  ;; Inline IEEE-754 finiteness test keeping parameter occurrences in direct f64 builtin context.
+  (defmacro fin-v (x) `(f64= (f64- ,x ,x) 0.0))
+  ;; Inline ordered f64 <= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fle-v (a b) `(or (f64< ,a ,b) (f64= ,a ,b)))
+  ;; Inline ordered f64 >= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fge-v (a b) `(or (f64> ,a ,b) (f64= ,a ,b)))
+  ;; Inline 1e-11 relative residual tolerance term keeping x in direct f64 context.
+  (defmacro rel-v (x) `(f64* 1e-11 (fabs-v ,x)))
+  ;; Inline differential node voltage v(p) - v(n) avoiding function call overhead.
+  (defmacro volt-m (x p n) `(f64- (f64-vec-ref ,x ,p) (f64-vec-ref ,x ,n)))
+  ;; Inline augmented-matrix accumulation into unique flat MNA vector.
+  (defmacro add-m (m w row col x)
+    `(let* (((am-m !f64-vec) ,m) (am-k (fx+ (fx* ,row (fx+ ,w 1)) ,col)))
+       (f64-vec-set am-m am-k (f64+ (f64-vec-ref am-m am-k) ,x))))
+  ;; Inline guarded Jacobian stamp skipping ground rows/columns and residual-only passes.
+  (defmacro jac-m (m w row col x)
+    `(let (((jm-m !f64-vec) ,m) (jm-w ,w) (jm-r ,row) (jm-c ,col) (jm-x ,x))
+       (if (or (fx= jm-w 0) (fx= jm-r 0) (fx= jm-c 0) (f64= jm-x 0.0)) jm-m
+         (add-m jm-m jm-w jm-r jm-c jm-x))))
+  ;; Inline differential column Jacobian stamp for controlling voltage pairs.
+  (defmacro jdiff-m (m w row p n x)
+    `(let (((jd-m !f64-vec) ,m) (jd-w ,w) (jd-r ,row) (jd-p ,p) (jd-n ,n) (jd-x ,x))
+       (if (fx= jd-p jd-n) jd-m
+         (jac-m (jac-m jd-m jd-w jd-r jd-p jd-x) jd-w jd-r jd-n (f64- 0.0 jd-x)))))
+
   ;; A validated fixnum is narrowed before indexing. -1 is the out-of-range sentinel.
   (def- lane ((x int)) -> i64 (if (fixnump x) x -1))
-
-  ;; Returns the negation used in signed KCL and branch equations.
-  (def- neg ((x f64)) -> f64 (f64- 0.0 x))
 
   ;; Reads one voltage difference from the real solution.
   (def- voltage ((x f64-vec) (p i64) (n i64)) -> f64
@@ -38,62 +62,52 @@
     (let ((k (fx+ (fx* row (fx+ w 1)) col)))
       (f64-vec-set m k (f64+ (f64-vec-ref m k) x))))
 
-  ;; Writes a Jacobian coefficient unless this is a residual-only pass or a ground column/row.
-  (def- jac ((m !f64-vec) (w i64) (row i64) (col i64) (x f64)) -> !f64-vec
-    (if (or (fx= w 0) (fx= row 0) (fx= col 0) (f64= x 0.0)) m (add m w row col x)))
-
-  ;; Accumulates relative tolerance before summing terms, so even a large finite term cannot overflow the scale.
-  (def- rel-term ((x f64)) -> f64 (f64* 1e-11 (num/f64-abs x)))
-
   ;; Keeps ground KCL and independent per-row term scales in the residual-only pass.
   (def- rhs-scaled ((m !f64-vec) (w i64) (row i64) (x f64) (scale f64)) -> !f64-vec
     (cond ((fx= w 0)
-           (let ((s (fx+ row (fx/ (f64-vec-len m) 2))))
-             (add (add m 0 row 0 x) 0 s 0 scale)))
+           (let* ((s (fx+ row (fxshr (f64-vec-len m) 1)))
+                  (v0 (f64+ (f64-vec-ref m row) x)) (v1 (f64+ (f64-vec-ref m s) scale)))
+             (f64-vec-set (f64-vec-set m row v0) s v1)))
       ((fx= row 0) m)
-      (t (add m w row w x))))
+      (t (add-m m w row w x))))
 
   ;; An uncancelled RHS contribution sets both the residual and its own magnitude scale.
   (def- rhs ((m !f64-vec) (w i64) (row i64) (x f64)) -> !f64-vec
-    (rhs-scaled m w row x (if (fx= w 0) (rel-term x) 0.0)))
+    (rhs-scaled m w row x (if (fx= w 0) (rel-v x) 0.0)))
 
   ;; A constraint written as a difference retains the magnitudes of both sides for convergence checks.
   (def- rhs-difference ((m !f64-vec) (w i64) (row i64) (a f64) (b f64)) -> !f64-vec
-    (rhs-scaled m w row (f64- a b) (if (fx= w 0) (f64+ (rel-term a) (rel-term b)) 0.0)))
-
-  ;; A Jacobian row sees equal and opposite coefficients for a controlling voltage difference.
-  (def- jdiff ((m !f64-vec) (w i64) (row i64) (p i64) (n i64) (x f64)) -> !f64-vec
-    (if (fx= p n) m (jac (jac m w row p x) w row n (neg x))))
+    (rhs-scaled m w row (f64- a b) (if (fx= w 0) (f64+ (rel-v a) (rel-v b)) 0.0)))
 
   ;; A two-terminal device contributes current leaving p and entering n, and its differential slope.
   (def- current ((m !f64-vec) (w i64) (p i64) (n i64) (cp i64) (cn i64) (i f64) (g f64)) -> !f64-vec
     (if (fx= p n) m
-      (let (((a !f64-vec) (rhs (rhs m w p (neg i)) w n i)))
-        (jdiff (jdiff a w p cp cn g) w n cp cn (neg g)))))
+      (let (((a !f64-vec) (rhs (rhs m w p (f64- 0.0 i)) w n i)))
+        (jdiff-m (jdiff-m a w p cp cn g) w n cp cn (f64- 0.0 g)))))
 
   ;; A branch-current unknown contributes to terminal KCL independently of its defining equation.
   (def- branch-current ((m !f64-vec) (w i64) (p i64) (n i64) (b i64) (i f64)) -> !f64-vec
-    (if (fx= p n) m (jac (jac (rhs (rhs m w p (neg i)) w n i) w p b 1.0) w n b -1.0)))
+    (if (fx= p n) m (jac-m (jac-m (rhs (rhs m w p (f64- 0.0 i)) w n i) w p b 1.0) w n b -1.0)))
 
   ;; V and L share a branch equation v(p,n) - impedance*i = target; E adds a control voltage.
   (def- branch-row ((m !f64-vec) (w i64) (p i64) (n i64) (b i64) (z f64) (target f64) (actual f64)) -> !f64-vec
-    (jdiff (jac (rhs-difference m w b target actual) w b b (neg z)) w b p n 1.0))
+    (jdiff-m (jac-m (rhs-difference m w b target actual) w b b (f64- 0.0 z)) w b p n 1.0))
 
   ;; Evaluates Is*expm1(v/nVt) and its derivative, with a cancellation-free expansion near zero.
   (def- shockley ((a f64-vec) (v f64)) -> (values f64 f64)
     (let* ((is (f64-vec-ref a 0)) (nv (f64* (f64-vec-ref a 1) (f64-vec-ref a 2)))
            (z (f64/ v nv)) (e (math/exp z))
-           (i (if (f64< (num/f64-abs z) 1e-5)
+           (i (if (f64< (fabs-v z) 1e-5)
                 (f64* (f64* is z) (f64+ 1.0 (f64* z (f64+ 0.5 (f64/ z 6.0)))))
                 (f64* is (f64- e 1.0)))))
       (values i (f64/ (f64* is e) nv))))
 
   ;; A diode has a branch unknown even when Rs=0; its junction voltage is Vterminal - Rs*I.
   (def- diode ((m !f64-vec) (w i64) (a f64-vec) (x f64-vec) (p i64) (n i64) (b i64)) -> !f64-vec
-    (let* ((i (f64-vec-ref x b)) (rs (f64-vec-ref a 3)) (v (f64- (voltage x p n) (f64* i rs))))
+    (let* ((i (f64-vec-ref x b)) (rs (f64-vec-ref a 3)) (v (f64- (volt-m x p n) (f64* i rs))))
       (bind (ii g) (shockley a v)
         (let (((x0 !f64-vec) (branch-current m w p n b i)))
-          (jac (jdiff (rhs-difference x0 w b ii i) w b p n (neg g)) w b b (f64+ 1.0 (f64* rs g)))))))
+          (jac-m (jdiff-m (rhs-difference x0 w b ii i) w b p n (f64- 0.0 g)) w b b (f64+ 1.0 (f64* rs g)))))))
 
   ;; Computes level-1 current and analytic gm/gds with channel-length modulation in both on regions.
   (def- channel ((a f64-vec) (pol f64) (vgs f64) (vds f64)) -> (values f64 f64 f64)
@@ -126,7 +140,7 @@
 
   ;; Stamps the BE/trapezoidal capacitor companion with prior voltage and current history.
   (def- capacitor ((m !f64-vec) (w i64) (step SpiceStep) (x f64-vec) (val f64) (p i64) (n i64) (i i64)) -> !f64-vec
-    (let* ((trap (eq (spicestep-method step) 'trap)) (g (spice-cap-conductance val (spicestep-dt step) trap))
+    (let* ((trap (eq (spicestep-method step) 'trap)) (g (f64/ (f64* (if trap 2.0 1.0) val) (spicestep-dt step)))
            (old-i (if trap (f64-vec-ref (spicestep-capacitors step) i) 0.0))
            (dv (f64- (voltage x p n) (voltage (spicestep-previous step) p n))))
       (current m w p n p n (f64- (f64* g dv) old-i) g)))
@@ -136,17 +150,17 @@
     (let* ((i (f64-vec-ref x b)) (v (voltage x p n)) ((a !f64-vec) (branch-current m w p n b i)))
       (if (and step (f64> val 0.0))
         (let* ((trap (eq (spicestep-method step) 'trap)) (old (spicestep-previous step))
-               (z (spice-cap-conductance val (spicestep-dt step) trap))
+               (z (f64/ (f64* (if trap 2.0 1.0) val) (spicestep-dt step)))
                (di (f64- i (f64-vec-ref old b))) (pv (if trap (voltage old p n) 0.0)))
           (branch-row a w p n b z (f64* z di) (f64+ v pv)))
         (branch-row a w p n b 0.0 0.0 v))))
 
   ;; Normalizes a high-gain VCVS constraint without changing its electrical solution.
   (def- vcvs ((m !f64-vec) (w i64) (x f64-vec) (p i64) (n i64) (cp i64) (cn i64) (b i64) (gain f64)) -> !f64-vec
-    (let* ((scale (if (f64> (num/f64-abs gain) 1.0) (num/f64-abs gain) 1.0))
+    (let* ((ag (fabs-v gain)) (scale (if (f64> ag 1.0) ag 1.0))
            (iv (f64/ 1.0 scale)) (g (f64/ gain scale))
-           (target (f64* g (voltage x cp cn))) (actual (f64* iv (voltage x p n))))
-      (jdiff (jdiff (rhs-difference (branch-current m w p n b (f64-vec-ref x b)) w b target actual) w b p n iv) w b cp cn (neg g))))
+           (target (f64* g (volt-m x cp cn))) (actual (f64* iv (volt-m x p n))))
+      (jdiff-m (jdiff-m (rhs-difference (branch-current m w p n b (f64-vec-ref x b)) w b target actual) w b p n iv) w b cp cn (f64- 0.0 g))))
 
   ;; Dispatches real MNA stamps. The same equations are evaluated without a Jacobian for residual checks.
   (def- stamp ((m !f64-vec) (w i64) (sys RealSystem) (x f64-vec) (d nl/SpiceDevice) (i i64) (b i64)) -> !f64-vec
@@ -154,14 +168,14 @@
            (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
            (cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d))) (step (realsystem-step sys)))
       (case k
-        ((r) (let ((g (f64/ 1.0 v))) (current m w p n p n (f64* g (voltage x p n)) g)))
+        ((r) (let ((g (f64/ 1.0 v))) (current m w p n p n (f64* g (volt-m x p n)) g)))
         ((c) (if (and step (f64> v 0.0)) (capacitor m w step x v p n i) m))
         ((l) (inductor m w step x v p n b))
         ((d) (diode m w a x p n b))
         ((i) (current m w p n 0 0 (excitation sys d i) 0.0))
-        ((g) (current m w p n cp cn (f64* v (voltage x cp cn)) v))
+        ((g) (current m w p n cp cn (f64* v (volt-m x cp cn)) v))
         ((v) (branch-row (branch-current m w p n b (f64-vec-ref x b)) w p n b 0.0
-               (excitation sys d i) (voltage x p n)))
+               (excitation sys d i) (volt-m x p n)))
         ((e) (vcvs m w x p n cp cn b v))
         ((nmos) (mos m w a x p n cp 1.0))
         ((pmos) (mos m w a x p n cp -1.0))
@@ -176,7 +190,7 @@
   (def- shunts ((m !f64-vec) (w i64) (x f64-vec) (g f64) (i i64) (nodes i64)) -> !f64-vec
     (if (or (f64= g 0.0) (fx>= i nodes)) m
       (let ((i0 (f64* g (f64-vec-ref x i))))
-        (shunts (jac (rhs (rhs m w i (neg i0)) w 0 i0) w i i g) w x g (fx+ i 1) nodes))))
+        (shunts (jac-m (rhs (rhs m w i (f64- 0.0 i0)) w 0 i0) w i i g) w x g (fx+ i 1) nodes))))
 
   ;; Builds one augmented Newton system or one residual vector, sharing the same stamps.
   (def- equations ((sys RealSystem) (x f64-vec) (g f64) (jacobian bool)) -> !f64-vec
@@ -186,11 +200,11 @@
            ((m !f64-vec) (stamp-all base w sys x (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
       (shunts m w x g 1 (len (nl/spicecircuit-names c)))))
 
-  ;; Returns the largest absolute lane on the requested prefix; NaN/Inf become rejection sentinels.
+  ;; Returns the largest absolute lane on [0..n) without cross-module boxing; NaN/Inf become +inf sentinels.
   (def- norm ((a f64-vec) (i i64) (n i64) (mx f64)) -> f64
     (if (fx>= i n) mx
-      (let ((v (num/f64-abs (f64-vec-ref a i))))
-        (if (nl/spice-finite? v) (norm a (fx+ i 1) n (if (f64> v mx) v mx)) (f64/ 1.0 0.0)))))
+      (let* ((x (f64-vec-ref a i)) (v (fabs-v x)))
+        (if (fin-v v) (norm a (fx+ i 1) n (if (f64> v mx) v mx)) (f64/ 1.0 0.0)))))
 
   ;; Exchanges the original scales alongside a pivot row swap.
   (def- swap-scales ((scales !f64-vec) (a i64) (b i64)) -> !f64-vec
@@ -198,82 +212,200 @@
       (let ((x (f64-vec-ref scales a)) (y (f64-vec-ref scales b)))
         (f64-vec-set (f64-vec-set scales a y) b x))))
 
-  ;; Rejects pivots that are only elimination roundoff relative to the original row.
-  (def- pivot ((a !f64-vec) (cols !i64-vec) (scales !f64-vec) (s i64) (k i64) (i i64) (best i64) (mag f64))
+  ;; Compact sparse-envelope metadata packed into one !i32-vec meta of length 3*n + 8:
+  ;;   [0 .. n]         = cols (active pivot matrix offsets y = row_k + c for c in k+1..n)
+  ;;   [n+1 .. 2*n]     = rhi  (max nonzero column index < n in row r, or -1 if none)
+  ;;   [2*n+1 .. 3*n]   = chi  (max nonzero row index < n in col c, or -1 if none)
+  ;;   [3*n+2 .. 3*n+7] = spill-free loop control: [s, k, row-k, rk-hi, row-end, last-i]
+  ;; Preserves exact partial-pivoting order and exact non-FMA floating-point rounding while keeping elim-row 6-GPR 2x-unrolled.
+
+  ;; Swaps active row suffix [k..hi] plus RHS column n between rows k and best in place.
+  (def- swap-band ((a !f64-vec) (p i64) (q i64) (p-end i64) (rk-rhs i64) (rb-rhs i64)) -> !f64-vec
+    (cond
+      ((fx= p q) a)
+      ((fx> p p-end)
+       (let ((u (f64-vec-ref a rk-rhs)) (v (f64-vec-ref a rb-rhs)))
+         (f64-vec-set (f64-vec-set a rk-rhs v) rb-rhs u)))
+      (t
+       (let ((u (f64-vec-ref a p)) (v (f64-vec-ref a q)))
+         (swap-band (f64-vec-set (f64-vec-set a p v) q u) (fx+ p 1) (fx+ q 1) p-end rk-rhs rb-rhs)))))
+
+  ;; Raises chi[c] to at least best for every column c in [c..end] that moved down from pivot row k to row best.
+  (def- bump-chi-range ((meta !i32-vec) (chi-off i64) (c i64) (end i64) (best i64)) -> !i32-vec
+    (if (fx> c end) meta
+      (let* ((idx (fx+ chi-off c)) (cur (i32-vec-ref meta idx)))
+        (bump-chi-range (if (fx< cur best) (i32-vec-set meta idx best) meta) chi-off (fx+ c 1) end best))))
+
+  ;; Raises chi[c] to at least last-i ONCE per pivot column k (outside elim-row) for every non-RHS active column y-row-k.
+  (def- bump-chi-after ((meta !i32-vec) (chi-off i64) (row-k i64) (n i64) (j i64) (count i64) (last-i i64)) -> !i32-vec
+    (if (fx>= j count) meta
+      (let ((c (fx- (i32-vec-ref meta j) row-k)))
+        (if (fx>= c n)
+          (bump-chi-after meta chi-off row-k n (fx+ j 1) count last-i)
+          (let* ((idx (fx+ chi-off c)) (cur (i32-vec-ref meta idx)))
+            (bump-chi-after (if (fx< cur last-i) (i32-vec-set meta idx last-i) meta)
+                            chi-off row-k n (fx+ j 1) count last-i))))))
+
+  ;; Partial pivot search bounded strictly to rows k..chi[k] (zero scanning of trailing zero rows).
+  ;; sk-end packs (s << 30) | (k << 15) | row-end; ib packs (i << 16) | (best + 1).
+  (def- pivot ((a !f64-vec) (meta !i32-vec) (scales !f64-vec) (p i64) (sk-end i64) (ib i64) (mag f64))
       -> (r/Result f64-vec str)
-    (if (fx>= i (fx- s 1))
-      (if (or (fx< best 0) (num/f64-le mag (f64* 1e-13 (f64-vec-ref scales best))))
-        (r/Err "spice: singular or ill-conditioned MNA matrix")
-        (let* ((base (fx* k s)) ((m !f64-vec) (swap a base (fx* best s) k s)))
-          (active-columns m cols (swap-scales scales k best) s k base (fx+ k 1) 0)))
-      (let ((v (num/f64-abs (f64-vec-ref a (fx+ (fx* i s) k)))))
-        (cond ((not (nl/spice-finite? v)) (r/Err "spice: non-finite MNA matrix"))
-          ((f64> v mag) (pivot a cols scales s k (fx+ i 1) i v))
-          (t (pivot a cols scales s k (fx+ i 1) best mag))))))
+    (let ((i (fxshr ib 16)) (row-end (fxand sk-end 32767)))
+      (if (fx> i row-end)
+        (let ((best (fx- (fxand ib 65535) 1)))
+          (if (or (fx< best 0) (fle-v mag (f64* 1e-13 (f64-vec-ref scales best))))
+            (r/Err "spice: singular or ill-conditioned MNA matrix")
+            (let* ((s (fxshr sk-end 30)) (k (fxand (fxshr sk-end 15) 32767)) (n (fx- s 1))
+                   (rhi-off (fx+ n 1)) (chi-off (fx+ (fxshl n 1) 1))
+                   (rk-hi (i32-vec-ref meta (fx+ rhi-off k)))
+                   (rb-hi (i32-vec-ref meta (fx+ rhi-off best)))
+                   (swap-hi (if (fx> rk-hi rb-hi) rk-hi rb-hi))
+                   (base (fx* k s)) (bbase (fx* best s))
+                   ((m !f64-vec) (if (fx= k best) a
+                                   (swap-band a (fx+ base k) (fx+ bbase k) (fx+ base swap-hi) (fx+ base n) (fx+ bbase n))))
+                   ((sc1 !f64-vec) (swap-scales scales k best))
+                   ((meta1 !i32-vec)
+                    (if (fx= k best) meta
+                      (let (((ms !i32-vec) (i32-vec-set (i32-vec-set meta (fx+ rhi-off k) rb-hi) (fx+ rhi-off best) rk-hi)))
+                        (if (fx> n 16) (bump-chi-range ms chi-off (fx+ k 1) rk-hi best) ms))))
+                   (col-end (if (fx> rb-hi k) rb-hi k)))
+              (active-columns m meta1 sc1 (fx+ base (fx+ k 1)) (fx+ base col-end) (fxor (fxshl s 16) k) 0))))
+        (let* ((s (fxshr sk-end 30)) (val (f64-vec-ref a p)) (v (fabs-v val)))
+          (cond ((not (fin-v v)) (r/Err "spice: non-finite MNA matrix"))
+            ((f64> v mag) (pivot a meta scales (fx+ p s) sk-end (fxor (fxshl (fx+ i 1) 16) (fx+ i 1)) v))
+            (t (pivot a meta scales (fx+ p s) sk-end (fx+ ib 65536) mag)))))))
 
-  ;; Only the active row suffix is exchanged; earlier columns are already eliminated.
-  (def- swap ((a !f64-vec) (x i64) (y i64) (j i64) (end i64)) -> !f64-vec
-    (if (or (fx= x y) (fx>= j end)) a
-      (let* ((p (fx+ x j)) (q (fx+ y j)) (u (f64-vec-ref a p)) (v (f64-vec-ref a q)))
-        (swap (f64-vec-set (f64-vec-set a p v) q u) x y (fx+ j 1) end))))
-
-  ;; Collects active columns once per pivot so mesh and ladder fill never requires zero multiply-adds.
-  (def- active-columns ((a !f64-vec) (cols !i64-vec) (scales !f64-vec) (s i64) (k i64) (base i64) (j i64) (count i64))
+  ;; Collects nonzero pivot matrix offsets y = row_k + c strictly inside k+1..rhi[k] plus RHS column n.
+  (def- active-columns ((a !f64-vec) (meta !i32-vec) (scales !f64-vec) (p i64) (end-p i64) (sk i64) (count i64))
       -> (r/Result f64-vec str)
-    (if (fx>= j s)
-      (let ((p (f64-vec-ref a (fx+ base k))))
-        (eliminate a cols scales s k (fx+ k 1) count p))
-      (let ((v (f64-vec-ref a (fx+ base j))))
-        (cond ((not (nl/spice-finite? v)) (r/Err "spice: non-finite MNA row"))
-          ((f64= v 0.0) (active-columns a cols scales s k base (fx+ j 1) count))
-          (t (active-columns a (i64-vec-set cols count j) scales s k base (fx+ j 1) (fx+ count 1)))))))
+    (if (fx> p end-p)
+      (let* ((s (fxshr sk 16)) (k (fxand sk 65535)) (n (fx- s 1))
+             (row-k (fx* k s)) (rhs-p (fx+ row-k n)) (rhs-v (f64-vec-ref a rhs-p)))
+        (if (not (fin-v rhs-v)) (r/Err "spice: non-finite MNA row")
+          (let* ((has-rhs (not (f64= rhs-v 0.0)))
+                 ((meta1 !i32-vec) (if has-rhs (i32-vec-set meta count rhs-p) meta))
+                 (cnt1 (if has-rhs (fx+ count 1) count))
+                 (piv (f64-vec-ref a (fx+ row-k k)))
+                 (chi-k (i32-vec-ref meta1 (fx+ (fx+ (fxshl n 1) 1) k)))
+                 (rk-hi (i32-vec-ref meta1 (fx+ (fx+ n 1) k)))
+                 (row-end (if (fx> chi-k k) chi-k k))
+                 (ctl (fx+ (fx* 3 n) 2))
+                 ((meta2 !i32-vec)
+                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set meta1 ctl s)
+                    (fx+ ctl 1) k) (fx+ ctl 2) row-k) (fx+ ctl 3) rk-hi) (fx+ ctl 4) row-end) (fx+ ctl 5) k)))
+            (if (fx= cnt1 0)
+              (factor a meta2 scales n (fx+ k 1))
+              (eliminate a meta2 scales (fx+ (fx+ row-k s) k)
+                         (fxor (fxshl s 30) (fxor (fxshl row-end 15) (fx+ k 1))) cnt1 piv)))))
+      (let ((v (f64-vec-ref a p)))
+        (cond ((not (fin-v v)) (r/Err "spice: non-finite MNA row"))
+          ((f64= v 0.0) (active-columns a meta scales (fx+ p 1) end-p sk count))
+          (t (active-columns a (i32-vec-set meta count p) scales (fx+ p 1) end-p sk (fx+ count 1)))))))
 
-  ;; Combines a row with the pivot only at nonzero pivot entries, using separate multiply and subtract roundings.
-  (def- eliminate-row ((a !f64-vec) (cols !i64-vec) (scales !f64-vec) (s i64) (k i64) (i i64) (j i64) (count i64) (p f64) (f f64))
+  ;; Pure 6-GPR + 2-XMM 4x-unrolled sparse-column Schur elimination using pre-offset y = row_k + c and delta = row_i - row_k.
+  ;; Zero bit-unpacking, zero stack reloads, zero meta writes inside the hot loop, exact non-FMA rounding.
+  (def- elim-row ((a !f64-vec) (meta !i32-vec) (scales !f64-vec) (delta i64) (j i64) (count i64) (p f64) (f f64))
       -> (r/Result f64-vec str)
-    (if (fx>= j count) (eliminate a cols scales s k (fx+ i 1) count p)
-      (let* ((c (i64-vec-ref cols j)) (x (fx+ (fx* i s) c)) (y (fx+ (fx* k s) c))
-             (v (f64- (f64-vec-ref a x) (f64* f (f64-vec-ref a y)))))
-        (eliminate-row (f64-vec-set a x v) cols scales s k i (fx+ j 1) count p f))))
+    (cond
+      ((fx<= (fx+ j 4) count)
+       (let* ((y0 (i32-vec-ref meta j)) (y1 (i32-vec-ref meta (fx+ j 1)))
+              (y2 (i32-vec-ref meta (fx+ j 2))) (y3 (i32-vec-ref meta (fx+ j 3)))
+              (x0 (fx+ y0 delta)) (x1 (fx+ y1 delta)) (x2 (fx+ y2 delta)) (x3 (fx+ y3 delta))
+              (v0 (f64- (f64-vec-ref a x0) (f64* f (f64-vec-ref a y0))))
+              (v1 (f64- (f64-vec-ref a x1) (f64* f (f64-vec-ref a y1))))
+              (v2 (f64- (f64-vec-ref a x2) (f64* f (f64-vec-ref a y2))))
+              (v3 (f64- (f64-vec-ref a x3) (f64* f (f64-vec-ref a y3)))))
+         (elim-row (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a x0 v0) x1 v1) x2 v2) x3 v3)
+                   meta scales delta (fx+ j 4) count p f)))
+      ((fx< j count)
+       (let* ((y0 (i32-vec-ref meta j)) (x0 (fx+ y0 delta))
+              (v0 (f64- (f64-vec-ref a x0) (f64* f (f64-vec-ref a y0)))))
+         (elim-row (f64-vec-set a x0 v0) meta scales delta (fx+ j 1) count p f)))
+      (t
+       (let* ((ctl (fx- (i32-vec-len meta) 6))
+              (s (i32-vec-ref meta ctl)) (k (i32-vec-ref meta (fx+ ctl 1)))
+              (row-k (i32-vec-ref meta (fx+ ctl 2))) (row-end (i32-vec-ref meta (fx+ ctl 4)))
+              (i (i32-vec-ref meta (fx+ ctl 5))))
+         (eliminate a meta scales (fx+ (fx+ (fx+ row-k delta) s) k)
+                    (fxor (fxshl s 30) (fxor (fxshl row-end 15) (fx+ i 1))) count p)))))
 
-  ;; Skips rows with zero multipliers and then advances to the next column pivot.
-  (def- eliminate ((a !f64-vec) (cols !i64-vec) (scales !f64-vec) (s i64) (k i64) (i i64) (count i64) (p f64)) -> (r/Result f64-vec str)
-    (if (fx>= i (fx- s 1)) (factor a cols scales (fx- s 1) (fx+ k 1))
-      (let ((f (f64-vec-ref a (fx+ (fx* i s) k))))
-        (if (f64= f 0.0) (eliminate a cols scales s k (fx+ i 1) count p)
-          (eliminate-row a cols scales s k i 0 count p (f64/ f p))))))
+  ;; Zero-memory-load fast-skipping outer row loop over k+1..chi[k] (6 GPRs + 1 XMM, stepped pik += s).
+  ;; srei packs (s << 30) | (row-end << 15) | i; meta control block is read ONLY when multiplier f != 0 or loop ends.
+  (def- eliminate ((a !f64-vec) (meta !i32-vec) (scales !f64-vec) (pik i64) (srei i64) (count i64) (p f64))
+      -> (r/Result f64-vec str)
+    (let ((i (fxand srei 32767)) (row-end (fxand (fxshr srei 15) 32767)))
+      (if (fx> i row-end)
+        (let* ((s (fxshr srei 30)) (n (fx- s 1)) (ctl (fx+ (fx* 3 n) 2))
+               (k (i32-vec-ref meta (fx+ ctl 1))) (row-k (i32-vec-ref meta (fx+ ctl 2)))
+               (last-i (i32-vec-ref meta (fx+ ctl 5)))
+               ((meta1 !i32-vec) (if (and (fx> n 16) (fx> last-i k))
+                                   (bump-chi-after meta (fx+ (fxshl n 1) 1) row-k n 0 count last-i)
+                                   meta)))
+          (factor a meta1 scales n (fx+ k 1)))
+        (let ((f (f64-vec-ref a pik)))
+          (if (f64= f 0.0)
+            (eliminate a meta scales (fx+ pik (fxshr srei 30)) (fx+ srei 1) count p)
+            (let* ((s (fxshr srei 30)) (n (fx- s 1)) (ctl (fx+ (fx* 3 n) 2))
+                   (k (i32-vec-ref meta (fx+ ctl 1))) (row-k (i32-vec-ref meta (fx+ ctl 2)))
+                   (rk-hi (i32-vec-ref meta (fx+ ctl 3)))
+                   (rhi-idx (fx+ s i)) (cur-rhi (i32-vec-ref meta rhi-idx))
+                   ((meta1 !i32-vec) (i32-vec-set meta (fx+ ctl 5) i))
+                   ((meta2 !i32-vec) (if (fx< cur-rhi rk-hi) (i32-vec-set meta1 rhi-idx rk-hi) meta1)))
+              (elim-row a meta2 scales (fx- (fx- pik k) row-k) 0 count p (f64/ f p))))))))
 
-  ;; Accumulates the upper triangular row and writes its result to the owned state vector.
-  (def- reduce-row ((a f64-vec) (x !f64-vec) (base i64) (i i64) (j i64) (n i64) (v f64)) -> (r/Result f64-vec str)
-    (if (fx>= j n)
-      (let ((z (f64/ v (f64-vec-ref a (fx+ base i)))))
-        (if (nl/spice-finite? z) (backsolve a (f64-vec-set x i z) n (fx- i 1))
+  ;; Accumulates the upper triangular row strictly across i+1..rhi[i], skipping exact zeros.
+  (def- reduce-row ((a f64-vec) (meta i32-vec) (x !f64-vec) (p i64) (i i64) (j i64) (j-end i64) (n i64) (v f64))
+      -> (r/Result f64-vec str)
+    (if (fx> j j-end)
+      (let* ((diag-idx (fx+ (fx* i (fx+ n 1)) i)) (z (f64/ v (f64-vec-ref a diag-idx))))
+        (if (fin-v z) (backsolve a meta (f64-vec-set x i z) n (fx- i 1))
           (r/Err "spice: non-finite MNA solution")))
-      (let ((next (f64- v (f64* (f64-vec-ref a (fx+ base j)) (f64-vec-ref x j)))))
-        (reduce-row a x base i (fx+ j 1) n next))))
+      (let ((coef (f64-vec-ref a p)))
+        (if (f64= coef 0.0)
+          (reduce-row a meta x (fx+ p 1) i (fx+ j 1) j-end n v)
+          (let ((xj (f64-vec-ref x j)))
+            (reduce-row a meta x (fx+ p 1) i (fx+ j 1) j-end n (f64- v (f64* coef xj))))))))
 
-  ;; Visits solved components from last row to first.
-  (def- backsolve ((a f64-vec) (x !f64-vec) (n i64) (i i64)) -> (r/Result f64-vec str)
+  ;; Visits solved components from last row to first using row envelopes rhi[i].
+  (def- backsolve ((a f64-vec) (meta i32-vec) (x !f64-vec) (n i64) (i i64)) -> (r/Result f64-vec str)
     (if (fx< i 0) (r/Ok x)
-      (let ((base (fx* i (fx+ n 1))))
-        (reduce-row a x base i (fx+ i 1) n (f64-vec-ref a (fx+ base n))))))
+      (let* ((base (fx* i (fx+ n 1))) (rhi-i (i32-vec-ref meta (fx+ (fx+ n 1) i))))
+        (reduce-row a meta x (fx+ base (fx+ i 1)) i (fx+ i 1) rhi-i n (f64-vec-ref a (fx+ base n))))))
 
-  ;; Zero pivots are errors even with zero RHS, so a singular system cannot pass the residual test.
-  (def- factor ((a !f64-vec) (cols !i64-vec) (scales !f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
-    (if (fx>= k n) (backsolve a (f64-vec-make n 0.0) n (fx- n 1))
-      (pivot a cols scales (fx+ n 1) k k -1 0.0)))
+  ;; Zero pivots are errors even with zero RHS; dispatches bounded pivot scan over k..chi[k].
+  (def- factor ((a !f64-vec) (meta !i32-vec) (scales !f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
+    (if (fx>= k n) (backsolve a meta (f64-vec-make n 0.0) n (fx- n 1))
+      (let* ((s (fx+ n 1)) (chi-k (i32-vec-ref meta (fx+ (fx+ (fxshl n 1) 1) k)))
+             (row-end (if (fx> chi-k k) chi-k k)))
+        (pivot a meta scales (fx+ (fx* k s) k)
+               (fxor (fxshl s 30) (fxor (fxshl k 15) row-end))
+               (fxshl k 16) 0.0))))
 
-  ;; Scans original coefficient rows before elimination; the RHS never affects a pivot threshold.
-  (def- row-scales ((a !f64-vec) (scales !f64-vec) (n i64) (row i64) (j i64) (mx f64)) -> (r/Result f64-vec str)
-    (cond ((fx>= row n) (factor a (i64-vec-make n 0) scales n 0))
-      ((fx>= j n) (row-scales a (f64-vec-set scales row mx) n (fx+ row 1) 0 0.0))
-      (t (let ((v (num/f64-abs (f64-vec-ref a (fx+ (fx* row (fx+ n 1)) j)))))
-           (if (nl/spice-finite? v) (row-scales a scales n row (fx+ j 1) (if (f64> v mx) v mx))
-             (r/Err "spice: non-finite MNA matrix"))))))
+  ;; Scans original coefficient rows once to compute row scales AND exact sparse envelopes rhi[row] & chi[col].
+  ;; Fast path skips zero cells with 4x unrolling so updating rhi/chi only runs on the ~2% nonzero entries.
+  (def- row-scales ((a !f64-vec) (meta !i32-vec) (scales !f64-vec) (n i64) (row i64) (j i64) (p i64) (rhi i64) (mx f64))
+      -> (r/Result f64-vec str)
+    (cond
+      ((fx>= row n) (factor a meta scales n 0))
+      ((and (fx<= (fx+ j 4) n)
+            (f64= (f64-vec-ref a p) 0.0) (f64= (f64-vec-ref a (fx+ p 1)) 0.0)
+            (f64= (f64-vec-ref a (fx+ p 2)) 0.0) (f64= (f64-vec-ref a (fx+ p 3)) 0.0))
+       (row-scales a meta scales n row (fx+ j 4) (fx+ p 4) rhi mx))
+      ((fx< j n)
+       (let ((a0 (f64-vec-ref a p)))
+         (if (f64= a0 0.0)
+           (row-scales a meta scales n row (fx+ j 1) (fx+ p 1) rhi mx)
+           (let ((v0 (fabs-v a0)))
+             (if (fin-v v0)
+               (row-scales a (if (fx> n 16) (i32-vec-set meta (fx+ (fx+ (fxshl n 1) 1) j) row) meta)
+                           scales n row (fx+ j 1) (fx+ p 1) j (if (f64> v0 mx) v0 mx))
+               (r/Err "spice: non-finite MNA matrix"))))))
+      (t (row-scales a (i32-vec-set meta (fx+ (fx+ n 1) row) rhi) (f64-vec-set scales row mx)
+                     n (fx+ row 1) 0 (fx+ p 1) -1 0.0))))
 
-  ;; Starts partial pivoting with the initial scale of each equation.
+  ;; Starts partial pivoting with initial row scales and compact sparse envelope tables (tiny n <= 16 skips chi maintenance).
   (def- solve ((a !f64-vec) (n i64)) -> (r/Result f64-vec str)
-    (row-scales a (f64-vec-make n 0.0) n 0 0 0.0))
+    (row-scales a (i32-vec-make (fx+ (fx* 3 n) 8) (if (fx<= n 16) (fx- n 1) -1)) (f64-vec-make n 0.0) n 0 0 0 -1 0.0))
 
   ;; Converts a forward-junction PNJ limiting proposal into a global Newton step length.
   (def- pnj-factor ((a f64-vec) (v0 f64) (dv f64)) -> f64
@@ -304,51 +436,61 @@
   ;; Compares each residual against its own absolute and relative tolerance, including ground KCL.
   (def- merit ((rr f64-vec) (n i64) (i i64) (worst f64)) -> f64
     (if (fx>= i n) worst
-      (let* ((v (num/f64-abs (f64-vec-ref rr i))) (tol (f64+ 5e-13 (f64-vec-ref rr (fx+ n i))))
+      (let* ((r0 (f64-vec-ref rr i)) (v (fabs-v r0)) (tol (f64+ 5e-13 (f64-vec-ref rr (fx+ n i))))
              (q (f64/ v tol)))
-        (if (and (nl/spice-finite? tol) (nl/spice-finite? q))
+        (if (and (fin-v tol) (fin-v q))
           (merit rr n (fx+ i 1) (if (f64> q worst) q worst))
           (f64/ 1.0 0.0)))))
 
-  ;; Backtracks on normalized true residuals, retaining absolute values for the operating-point certificate.
+  ;; Bundles accepted operating point, normalized merit, and solution infinity-norm from backtrack.
+  (struct BackRes (op SpiceOp) (q f64) (vn f64))
+
+  ;; Backtracks on normalized true residuals, computing starting merit lazily only when q > 1.0 (for both linear & nonlinear).
   (def- backtrack ((sys RealSystem) (x f64-vec) (dx f64-vec) (g f64) (old f64) (a f64) (tries i64))
-      -> (r/Result (pair SpiceOp f64) str)
+      -> (r/Result BackRes str)
     (if (fx<= tries 0) (r/Err "spice: Newton backtracking failed")
       (let* ((n (f64-vec-len x)) (v (advance x dx a (f64-vec-make n 0.0) 1 n)) (rr (equations sys v g nil))
-             (q (merit rr n 0 0.0)) (nodes (len (nl/spicecircuit-names (realsystem-c sys)))))
-        (if (and (nl/spice-finite? (norm v 0 n 0.0)) (or (num/f64-le q 1.0) (f64< q old)))
-          (r/Ok (cons (make-spiceop v (norm rr 0 nodes 0.0) (norm rr 0 n 0.0)) q))
+             (q (merit rr n 0 0.0)) (nodes (len (nl/spicecircuit-names (realsystem-c sys))))
+             (vn (norm v 0 n 0.0)))
+        (if (fin-v vn)
+          (if (fle-v q 1.0)
+            (let* ((mk (norm rr 0 nodes 0.0)) (mr (norm rr nodes n mk)))
+              (r/Ok (make-backres (make-spiceop v mk mr) q vn)))
+            (let ((old1 (if (fge-v old 0.0) old (merit (equations sys x g nil) n 0 0.0))))
+              (if (f64< q old1)
+                (let* ((mk (norm rr 0 nodes 0.0)) (mr (norm rr nodes n mk)))
+                  (r/Ok (make-backres (make-spiceop v mk mr) q vn)))
+                (backtrack sys x dx g old1 (f64* a 0.5) (fx- tries 1)))))
           (backtrack sys x dx g old (f64* a 0.5) (fx- tries 1))))))
 
-  ;; Bounded damped Newton using both residual and correction tolerances for nonlinear convergence.
-  (def- newton ((sys RealSystem) (x f64-vec) (g f64) (iter i64)) -> (r/Result SpiceOp str)
+  ;; Bounded damped Newton reusing backtrack's merit and solution norm across iterations (including linear refinement passes).
+  (def- newton ((sys RealSystem) (x f64-vec) (g f64) (iter i64) (cached-old f64)) -> (r/Result SpiceOp str)
     (let* ((layout (realsystem-layout sys)) (n (lane (nl/spicelayout-size layout))) (nlp (nl/spicelayout-nonlinear layout)))
       (if (fx<= iter 0) (r/Err "spice: Newton iteration limit")
         (match (solve (equations sys x g t) n)
           ((r/Err e) (r/Err e))
           ((r/Ok dx)
-           (let* ((rr (equations sys x g nil)) (old (merit rr n 0 0.0))
-                  (a (if nlp (limit-step (nl/spicecircuit-devices (realsystem-c sys))
-                               (nl/spicelayout-branches layout) x dx 0 1.0) 1.0)))
-             (match (backtrack sys x dx g old a (if nlp 24 1))
+           (let ((a (if nlp (limit-step (nl/spicecircuit-devices (realsystem-c sys))
+                              (nl/spicelayout-branches layout) x dx 0 1.0) 1.0)))
+             (match (backtrack sys x dx g cached-old a (if nlp 24 1))
                ((r/Err e) (r/Err e))
                ((r/Ok checked)
-                (let* ((op (car checked)) (next (spiceop-solution op))
-                       (tol (f64+ 1e-12 (f64* 1e-9 (norm next 0 n 0.0)))))
-                  (if (and (num/f64-le (cdr checked) 1.0)
-                        (or (not nlp) (num/f64-le (norm dx 0 n 0.0) tol)))
-                    (r/Ok op) (newton sys next g (fx- iter 1))))))))))))
+                (let* ((op (backres-op checked)) (q (backres-q checked))
+                       (tol (f64+ 1e-12 (f64* 1e-9 (backres-vn checked)))))
+                  (if (and (fle-v q 1.0)
+                        (or (not nlp) (fle-v (norm dx 0 n 0.0) tol)))
+                    (r/Ok op) (newton sys (spiceop-solution op) g (fx- iter 1) q)))))))))))
 
   ;; Gmin steps from millisiemens to zero, gating the result on an unmodified MNA solve.
   (def- gmin-steps ((sys RealSystem) (x f64-vec) (g f64) (left i64)) -> (r/Result SpiceOp str)
-    (if (fx<= left 0) (newton sys x 0.0 80)
-      (match (newton sys x g 80)
+    (if (fx<= left 0) (newton sys x 0.0 80 -1.0)
+      (match (newton sys x g 80 -1.0)
         ((r/Err e) (r/Err e))
         ((r/Ok op) (gmin-steps sys (spiceop-solution op) (f64* g 0.1) (fx- left 1))))))
 
   ;; Linear circuits cannot benefit from Gmin; nonlinear circuits get one bounded continuation attempt.
   (def- real-solve ((sys RealSystem) (x f64-vec)) -> (r/Result SpiceOp str)
-    (match (newton sys x 0.0 80)
+    (match (newton sys x 0.0 80 -1.0)
       ((r/Ok op) (r/Ok op))
       ((r/Err e) (if (nl/spicelayout-nonlinear (realsystem-layout sys)) (gmin-steps sys x 1e-3 10) (r/Err e)))))
 
@@ -398,7 +540,7 @@
       -> (r/Result (vec SpiceOp) str)
     (let ((a (nl/spicecircuit-devices c)))
       (cond ((not (and (sweep-count-ok count limits) (fixnump source) (>= source 0) (< source (len a))
-                    (nl/spice-finite? start) (nl/spice-finite? stop))) (r/Err "spice: bad DC sweep bounds"))
+                    (fin-v start) (fin-v stop))) (r/Err "spice: bad DC sweep bounds"))
         ((not (case (nl/spicedevice-kind (at a (lane source))) ((v i) t) (else nil))) (r/Err "spice: not an independent source"))
         (t (match (dc-layout c limits)
              ((r/Err e) (r/Err e))
@@ -408,38 +550,75 @@
                   (let ((x (f64-vec-make s 0.0)))
                     (dc-loop c l (lane source) start stop 0 n x (vec-make n (make-spiceop x 0.0 0.0))))))))))))
 
+  ;; Verifies a caller-supplied SpiceLayout matches circuit c's exact branch map, matrix size, and nonlinearity flag.
+  (def- layout-match-loop ((ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64) (j i64) (nl-seen bool)
+                           (want-size i64) (want-nl bool)) -> bool
+    (if (fx>= i (len ds))
+      (and (fx= j want-size) (eq nl-seen want-nl))
+      (let* ((k (nl/spicedevice-kind (at ds i)))
+             (br (case k ((v e l d) t) (else nil)))
+             (bi (i64-vec-ref bs i))
+             (is-nl (or nl-seen (case k ((d nmos pmos) t) (else nil)))))
+        (and (if br (fx= bi j) (fx= bi -1))
+             (layout-match-loop ds bs (fx+ i 1) (if br (fx+ j 1) j) is-nl want-size want-nl)))))
+
+  ;; Checks that layout l is structurally valid for circuit c and fits packed matrix bounds before solving.
+  (def- layout-valid-for? ((c nl/SpiceCircuit) (l nl/SpiceLayout)) -> bool
+    (let* ((ds (nl/spicecircuit-devices c)) (bs (nl/spicelayout-branches l))
+           (nodes (len (nl/spicecircuit-names c))) (sz-raw (nl/spicelayout-size l)))
+      (and (fixnump sz-raw) (fx>= nodes 1) (fx= (i64-vec-len bs) (len ds))
+           (let ((sz (fx+ sz-raw 0)))
+             (and (fx>= sz nodes) (fx<= sz (fx/ 33554432 (fx+ sz 1)))
+                  (layout-match-loop ds bs 0 nodes nil sz (nl/spicelayout-nonlinear l)))))))
+
+  ;; Solves one transient companion step using a validated precomputed layout, rejecting mismatched layouts cleanly.
+  (def spice-step-with-layout ((c nl/SpiceCircuit) (l nl/SpiceLayout) (step SpiceStep)) -> (r/Result SpiceOp str)
+    (let* ((x (spicestep-previous step))
+           (h (spicestep-capacitors step))
+           (tm (spicestep-time step))
+           (dt (spicestep-dt step))
+           (nx (norm x 0 (f64-vec-len x) 0.0))
+           (nh (norm h 0 (f64-vec-len h) 0.0)))
+      (cond
+        ((not (and (fin-v tm) (fge-v tm 0.0) (fin-v dt) (f64> dt 0.0)
+                (case (spicestep-method step) ((be trap) t) (else nil))
+                (fx= (f64-vec-len h) (len (nl/spicecircuit-devices c)))))
+         (r/Err "spice: invalid transient step"))
+        ((not (layout-valid-for? c l))
+         (r/Err "spice: layout does not match circuit"))
+        ((and (fx= (f64-vec-len x) (lane (nl/spicelayout-size l))) (f64= (f64-vec-ref x 0) 0.0)
+           (fin-v nx) (fin-v nh))
+         (real-solve (make-realsystem c l step (make-drive -1 0.0) nil) x))
+        (t (r/Err "spice: invalid transient history")))))
+
   ;; Checks externally supplied history before building any real companion system.
   (def spice-step ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (step SpiceStep)) -> (r/Result SpiceOp str)
-    (let ((x (spicestep-previous step)) (h (spicestep-capacitors step)) (tm (spicestep-time step)) (dt (spicestep-dt step)))
-      (if (not (and (nl/spice-finite? tm) (num/f64-ge tm 0.0) (nl/spice-finite? dt) (f64> dt 0.0)
+    (let ((tm (spicestep-time step)) (dt (spicestep-dt step)) (h (spicestep-capacitors step)))
+      (if (not (and (fin-v tm) (fge-v tm 0.0) (fin-v dt) (f64> dt 0.0)
                  (case (spicestep-method step) ((be trap) t) (else nil))
                  (fx= (f64-vec-len h) (len (nl/spicecircuit-devices c))))) (r/Err "spice: invalid transient step")
         (match (nl/spice-layout c limits nil)
           ((r/Err e) (r/Err e))
-          ((r/Ok l)
-           (if (and (fx= (f64-vec-len x) (lane (nl/spicelayout-size l))) (f64= (f64-vec-ref x 0) 0.0)
-                 (nl/spice-finite? (norm x 0 (f64-vec-len x) 0.0)) (nl/spice-finite? (norm h 0 (f64-vec-len h) 0.0)))
-             (real-solve (make-realsystem c l step (make-drive -1 0.0) nil) x)
-             (r/Err "spice: invalid transient history")))))))
+          ((r/Ok l) (spice-step-with-layout c l step))))))
 
   ;; Adds one complex coefficient in interleaved real MNA form [a -b; b a].
   (def- ac-coeff ((m !f64-vec) (w i64) (r0 i64) (c0 i64) (xr f64) (xi f64)) -> !f64-vec
     (if (or (fx= r0 0) (fx= c0 0)) m
-      (let* ((r (fx* r0 2)) (c (fx* c0 2)) (r1 (fx+ r 1)) (c1 (fx+ c 1))
+      (let* ((r (fxshl r0 1)) (c (fxshl c0 1)) (r1 (fx+ r 1)) (c1 (fx+ c 1))
              ((mr !f64-vec) (if (f64= xr 0.0) m (add (add m w r c xr) w r1 c1 xr))))
-        (if (f64= xi 0.0) mr (add (add mr w r c1 (neg xi)) w r1 c xi)))))
+        (if (f64= xi 0.0) mr (add (add mr w r c1 (f64- 0.0 xi)) w r1 c xi)))))
 
   ;; Writes both components of an independent source into the RHS, never the ground equations.
   (def- ac-rhs ((m !f64-vec) (w i64) (r i64) (xr f64) (xi f64)) -> !f64-vec
-    (if (fx= r 0) m (add (add m w (fx* r 2) w xr) w (fx+ (fx* r 2) 1) w xi)))
+    (if (fx= r 0) m (add (add m w (fxshl r 1) w xr) w (fx+ (fxshl r 1) 1) w xi)))
 
   ;; Differential columns are shared by passive and controlled devices.
   (def- ac-diff ((m !f64-vec) (w i64) (row i64) (p i64) (n i64) (xr f64) (xi f64)) -> !f64-vec
-    (if (fx= p n) m (ac-coeff (ac-coeff m w row p xr xi) w row n (neg xr) (neg xi))))
+    (if (fx= p n) m (ac-coeff (ac-coeff m w row p xr xi) w row n (f64- 0.0 xr) (f64- 0.0 xi))))
 
   ;; Differential rows distribute equal and opposite current at both endpoints.
   (def- ac-current ((m !f64-vec) (w i64) (p i64) (n i64) (cp i64) (cn i64) (xr f64) (xi f64)) -> !f64-vec
-    (if (fx= p n) m (ac-diff (ac-diff m w p cp cn xr xi) w n cp cn (neg xr) (neg xi))))
+    (if (fx= p n) m (ac-diff (ac-diff m w p cp cn xr xi) w n cp cn (f64- 0.0 xr) (f64- 0.0 xi))))
 
   ;; Couples a voltage-defined branch to the KCL rows and its voltage constraint.
   (def- ac-branch ((m !f64-vec) (w i64) (p i64) (n i64) (b i64)) -> !f64-vec
@@ -448,20 +627,20 @@
   ;; Converts the AC magnitude and phase to rectangular form after checking the phase range.
   (def- ac-source ((m !f64-vec) (w i64) (a f64-vec) (p i64) (n i64) (b i64)) -> !f64-vec
     (let* ((mag (f64-vec-ref a 1)) (deg (f64-vec-ref a 2))
-           (phase (f64* 0.017453292519943295 (if (f64< (num/f64-abs deg) 1e15)
+           (phase (f64* 0.017453292519943295 (if (f64< (fabs-v deg) 1e15)
                      (f64- deg (f64* 360.0 (num/f64-trunc (f64/ deg 360.0)))) (f64/ 0.0 0.0))))
            (xr (f64* mag (math/cos phase))) (xi (f64* mag (math/sin phase))))
       (cond ((f64= mag 0.0) m)
         ((fx>= b 0) (ac-rhs (ac-branch m w p n b) w b xr xi))
         ((fx= p n) m)
-        (t (ac-rhs (ac-rhs m w p (neg xr) (neg xi)) w n xr xi)))))
+        (t (ac-rhs (ac-rhs m w p (f64- 0.0 xr) (f64- 0.0 xi)) w n xr xi)))))
 
   ;; Linearizes the diode about the actual junction bias, retaining its series resistance.
   (def- ac-diode ((m !f64-vec) (w i64) (a f64-vec) (x f64-vec) (p i64) (n i64) (b i64)) -> !f64-vec
     (let* ((rs (f64-vec-ref a 3)) (v (f64- (voltage x p n) (f64* rs (f64-vec-ref x b)))))
       (bind (_ gd) (shockley a v)
         (let (((y !f64-vec) (ac-coeff (ac-coeff m w p b 1.0 0.0) w n b -1.0 0.0)))
-          (ac-coeff (ac-diff y w b p n (neg gd) 0.0) w b b (f64+ 1.0 (f64* rs gd)) 0.0)))))
+          (ac-coeff (ac-diff y w b p n (f64- 0.0 gd) 0.0) w b b (f64+ 1.0 (f64* rs gd)) 0.0)))))
 
   ;; Linearizes the channel using the exact same region and orientation as the DC computation.
   (def- ac-mos ((m !f64-vec) (w i64) (a f64-vec) (x f64-vec) (p i64) (n i64) (g i64) (pol f64)) -> !f64-vec
@@ -476,8 +655,8 @@
       (case (nl/spicedevice-kind d)
         ((r) (ac-current m w p n p n (f64/ 1.0 v) 0.0))
         ((c) (ac-current m w p n p n 0.0 (f64* omega v)))
-        ((l) (ac-coeff (ac-branch m w p n b) w b b 0.0 (neg (f64* omega v))))
-        ((e) (ac-diff (ac-branch m w p n b) w b cp cn (neg v) 0.0))
+        ((l) (ac-coeff (ac-branch m w p n b) w b b 0.0 (f64- 0.0 (f64* omega v))))
+        ((e) (ac-diff (ac-branch m w p n b) w b cp cn (f64- 0.0 v) 0.0))
         ((g) (ac-current m w p n cp cn v 0.0))
         ((v) (if (f64= (f64-vec-ref a 1) 0.0) (ac-branch m w p n b) (ac-source m w a p n b)))
         ((i) (ac-source m w a p n -1))
@@ -490,6 +669,96 @@
   (def- ac-stamps ((m !f64-vec) (w i64) (x f64-vec) (omega f64) (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> !f64-vec
     (if (fx>= i (len ds)) m
       (ac-stamps (ac-stamp m w x omega (at ds i) (i64-vec-ref bs i)) w x omega ds bs (fx+ i 1))))
+
+  ;; Body-only inline residual+scale accumulation for AC verification (eliminates 250k+ inner calls in 1,000-pt sweeps).
+  (defmacro ac-res-add-m (rr w row term)
+    `(let* (((ar-m !f64-vec) ,rr) (ar-r ,row) (ar-sr (fx+ ,w ar-r)) (ar-t ,term)
+            (ar-v0 (f64+ (f64-vec-ref ar-m ar-r) ar-t))
+            (ar-v1 (f64+ (f64-vec-ref ar-m ar-sr) (rel-v ar-t))))
+       (f64-vec-set (f64-vec-set ar-m ar-r ar-v0) ar-sr ar-v1)))
+
+  ;; Evaluates one complex MNA coefficient's contribution to A*z into compact 2*w residual vector rr.
+  (def- ac-res-coeff ((rr !f64-vec) (z f64-vec) (w i64) (r0 i64) (c0 i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (or (fx= r0 0) (fx= c0 0)) rr
+      (let* ((r (fxshl r0 1)) (c (fxshl c0 1)) (r1 (fx+ r 1))
+             (zr (f64-vec-ref z c)) (zi (f64-vec-ref z (fx+ c 1)))
+             ((rr1 !f64-vec) (if (f64= xr 0.0) rr (ac-res-add-m (ac-res-add-m rr w r (f64* xr zr)) w r1 (f64* xr zi)))))
+        (if (f64= xi 0.0) rr1 (ac-res-add-m (ac-res-add-m rr1 w r (f64* (f64- 0.0 xi) zi)) w r1 (f64* xi zr))))))
+
+  ;; Subtracts complex RHS phasor (xr, xi) from residual rows (2*r0, 2*r0+1) with magnitude scale.
+  (def- ac-res-rhs ((rr !f64-vec) (w i64) (r0 i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (fx= r0 0) rr
+      (let ((r (fxshl r0 1)))
+        (ac-res-add-m (ac-res-add-m rr w r (f64- 0.0 xr)) w (fx+ r 1) (f64- 0.0 xi)))))
+
+  ;; Evaluates differential column contribution into residual vector rr.
+  (def- ac-res-diff ((rr !f64-vec) (z f64-vec) (w i64) (row i64) (p i64) (n i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (fx= p n) rr
+      (ac-res-coeff (ac-res-coeff rr z w row p xr xi) z w row n (f64- 0.0 xr) (f64- 0.0 xi))))
+
+  ;; Evaluates differential current contribution into residual vector rr.
+  (def- ac-res-curr ((rr !f64-vec) (z f64-vec) (w i64) (p i64) (n i64) (cp i64) (cn i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (fx= p n) rr
+      (ac-res-diff (ac-res-diff rr z w p cp cn xr xi) z w n cp cn (f64- 0.0 xr) (f64- 0.0 xi))))
+
+  ;; Evaluates voltage-branch residual terms into rr.
+  (def- ac-res-branch ((rr !f64-vec) (z f64-vec) (w i64) (p i64) (n i64) (b i64)) -> !f64-vec
+    (ac-res-diff (ac-res-coeff (ac-res-coeff rr z w p b 1.0 0.0) z w n b -1.0 0.0) z w b p n 1.0 0.0))
+
+  ;; Evaluates AC source residual terms into rr.
+  (def- ac-res-source ((rr !f64-vec) (z f64-vec) (w i64) (a f64-vec) (p i64) (n i64) (b i64)) -> !f64-vec
+    (let* ((mag (f64-vec-ref a 1)) (deg (f64-vec-ref a 2))
+           (phase (f64* 0.017453292519943295 (if (f64< (fabs-v deg) 1e15)
+                     (f64- deg (f64* 360.0 (num/f64-trunc (f64/ deg 360.0)))) (f64/ 0.0 0.0))))
+           (xr (f64* mag (math/cos phase))) (xi (f64* mag (math/sin phase))))
+      (cond ((f64= mag 0.0) rr)
+        ((fx>= b 0) (ac-res-rhs (ac-res-branch rr z w p n b) w b xr xi))
+        ((fx= p n) rr)
+        (t (ac-res-rhs (ac-res-rhs rr w p (f64- 0.0 xr) (f64- 0.0 xi)) w n xr xi)))))
+
+  ;; Evaluates one device's exact A*z - b residual directly (O(devices) instead of O(w^2) dense matrix copy + scan).
+  (def- ac-res-device ((rr !f64-vec) (z f64-vec) (w i64) (x f64-vec) (omega f64) (d nl/SpiceDevice) (b i64)) -> !f64-vec
+    (let* ((a (nl/spicedevice-params d)) (v (f64-vec-ref a 0)) (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+           (cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d))))
+      (case (nl/spicedevice-kind d)
+        ((r) (ac-res-curr rr z w p n p n (f64/ 1.0 v) 0.0))
+        ((c) (ac-res-curr rr z w p n p n 0.0 (f64* omega v)))
+        ((l) (ac-res-coeff (ac-res-branch rr z w p n b) z w b b 0.0 (f64- 0.0 (f64* omega v))))
+        ((e) (ac-res-diff (ac-res-branch rr z w p n b) z w b cp cn (f64- 0.0 v) 0.0))
+        ((g) (ac-res-curr rr z w p n cp cn v 0.0))
+        ((v) (if (f64= (f64-vec-ref a 1) 0.0) (ac-res-branch rr z w p n b) (ac-res-source rr z w a p n b)))
+        ((i) (ac-res-source rr z w a p n -1))
+        ((d) (let* ((rs (f64-vec-ref a 3)) (vj (f64- (voltage x p n) (f64* rs (f64-vec-ref x b)))))
+               (bind (_ gd) (shockley a vj)
+                 (let (((y !f64-vec) (ac-res-coeff (ac-res-coeff rr z w p b 1.0 0.0) z w n b -1.0 0.0)))
+                   (ac-res-coeff (ac-res-diff y z w b p n (f64- 0.0 gd) 0.0) z w b b (f64+ 1.0 (f64* rs gd)) 0.0)))))
+        ((nmos) (let* ((rev (f64< (voltage x p n) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+                  (bind (_ gm gd) (channel a 1.0 (voltage x cp ss) (voltage x dd ss))
+                    (ac-res-curr (ac-res-curr rr z w dd ss dd ss gd 0.0) z w dd ss cp ss gm 0.0))))
+        ((pmos) (let* ((rev (f64< (f64- 0.0 (voltage x p n)) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+                  (bind (_ gm gd) (channel a -1.0 (voltage x cp ss) (voltage x dd ss))
+                    (ac-res-curr (ac-res-curr rr z w dd ss dd ss gd 0.0) z w dd ss cp ss gm 0.0))))
+        (else rr))))
+
+  ;; Accumulates A*z - b over all devices into rr[0..w-1] and scales into rr[w..2w-1].
+  (def- ac-res-all ((rr !f64-vec) (z f64-vec) (w i64) (x f64-vec) (omega f64)
+                    (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (len ds)) rr
+      (ac-res-all (ac-res-device rr z w x omega (at ds i) (i64-vec-ref bs i)) z w x omega ds bs (fx+ i 1))))
+
+  ;; Verifies every complex AC residual row against its 5e-13 + scale tolerance.
+  (def- ac-res-ok? ((rr f64-vec) (w i64) (row i64)) -> bool
+    (or (fx>= row w)
+      (let ((s (f64-vec-ref rr row)) (sc (f64-vec-ref rr (fx+ w row))))
+        (and (fin-v s) (fin-v sc) (fle-v (fabs-v s) (f64+ 5e-13 sc)) (ac-res-ok? rr w (fx+ row 1))))))
+
+  ;; Checks all AC equations directly against the device stamps without copying the dense MNA matrix.
+  (def- ac-verify ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (z f64-vec) (omega f64) (w i64)) -> bool
+    (let* ((z0 (f64-vec-ref z 0)) (z1 (f64-vec-ref z 1))
+           ((rr0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make (fxshl w 1) 0.0) 0 z0)
+                             1 z1) w (rel-v z0)) (fx+ w 1) (rel-v z1)))
+           (rr (ac-res-all rr0 z w x omega (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
+      (ac-res-ok? rr w 0)))
 
   ;; Taylor polynomial at |x| <= sqrt(2)-1; the first discarded term is below one f64 ulp on this interval.
   (def- atan-poly ((xx f64) (i i64) (acc f64)) -> f64
@@ -505,51 +774,72 @@
   ;; Computes atan2 in degrees; phase of a zero transfer is reported as zero by convention.
   (def- phase-deg ((x f64) (y f64)) -> f64
     (if (and (f64= x 0.0) (f64= y 0.0)) 0.0
-      (let* ((a (num/f64-abs x)) (b (num/f64-abs y))
+      (let* ((a (fabs-v x)) (b (fabs-v y))
              (p (if (f64> b a) (f64- 1.5707963267948966 (atan-unit (f64/ a b))) (atan-unit (f64/ b a))))
              (q (if (f64< x 0.0) (f64- 3.141592653589793 p) p)))
-        (f64* 57.29577951308232 (if (f64< y 0.0) (neg q) q)))))
+        (f64* 57.29577951308232 (if (f64< y 0.0) (f64- 0.0 q) q)))))
 
   ;; Uses a scaled norm in log space; even a subnormal probe is measured without squaring it directly.
   (def- decibels ((x f64) (y f64)) -> f64
-    (let* ((a (num/f64-abs x)) (b (num/f64-abs y)) (hi (if (f64> a b) a b)) (lo (if (f64> a b) b a)))
+    (let* ((a (fabs-v x)) (b (fabs-v y)) (hi (if (f64> a b) a b)) (lo (if (f64> a b) b a)))
       (if (f64= hi 0.0) (f64/ -1.0 0.0)
         (let ((q (f64/ lo hi)))
           (f64* 8.685889638065037 (f64+ (math/log hi) (f64* 0.5 (math/log (f64+ 1.0 (f64* q q))))))))))
 
-  ;; Checks the real and imaginary MNA rows against the original, unfactored coefficients and source phasors.
-  (def- ac-residual-row ((a f64-vec) (z f64-vec) (w i64) (row i64) (j i64) (sum f64) (scale f64)) -> bool
-    (if (fx>= j w)
-      (and (nl/spice-finite? sum) (nl/spice-finite? scale) (num/f64-le (num/f64-abs sum) (f64+ 5e-13 scale))
-        (ac-residual a z w (fx+ row 1)))
-      (let ((coef (f64-vec-ref a (fx+ (fx* row (fx+ w 1)) j))))
-        (if (f64= coef 0.0) (ac-residual-row a z w row (fx+ j 1) sum scale)
-          (let ((term (f64* coef (f64-vec-ref z j))))
-            (ac-residual-row a z w row (fx+ j 1) (f64+ sum term) (f64+ scale (rel-term term))))))))
+  ;; Pre-stamps all frequency-independent AC terms (R, E, G, V, I, D, MOS, L branch coupling, ground) once per sweep.
+  (def- ac-stamp-static ((m !f64-vec) (w i64) (x f64-vec) (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (len ds)) m
+      (let* ((d (at ds i)) (b (i64-vec-ref bs i)) (k (nl/spicedevice-kind d))
+             (a (nl/spicedevice-params d)) (v (f64-vec-ref a 0))
+             (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+             (cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d)))
+             ((m1 !f64-vec)
+              (case k
+                ((r) (ac-current m w p n p n (f64/ 1.0 v) 0.0))
+                ((l) (ac-branch m w p n b))
+                ((e) (ac-diff (ac-branch m w p n b) w b cp cn (f64- 0.0 v) 0.0))
+                ((g) (ac-current m w p n cp cn v 0.0))
+                ((v) (if (f64= (f64-vec-ref a 1) 0.0) (ac-branch m w p n b) (ac-source m w a p n b)))
+                ((i) (ac-source m w a p n -1))
+                ((d) (ac-diode m w a x p n b))
+                ((nmos) (ac-mos m w a x p n cp 1.0))
+                ((pmos) (ac-mos m w a x p n cp -1.0))
+                (else m))))
+        (ac-stamp-static m1 w x ds bs (fx+ i 1)))))
 
-  ;; Includes voltage-source rows, not just the probed node or the circuit's current balances.
-  (def- ac-residual ((a f64-vec) (z f64-vec) (w i64) (row i64)) -> bool
-    (if (fx>= row w) t
-      (let ((b (f64-vec-ref a (fx+ (fx* row (fx+ w 1)) w))))
-        (ac-residual-row a z w row 0 (neg b) (rel-term b)))))
+  ;; Stamps only frequency-dependent reactive terms (j*omega*C and -j*omega*L) on top of a cloned static base matrix.
+  (def- ac-stamp-reactive ((m !f64-vec) (w i64) (omega f64) (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (len ds)) m
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d)))
+        (case k
+          ((c) (let ((v (f64-vec-ref (nl/spicedevice-params d) 0)))
+                 (ac-stamp-reactive (ac-current m w (lane (nl/spicedevice-p d)) (lane (nl/spicedevice-n d))
+                                                (lane (nl/spicedevice-p d)) (lane (nl/spicedevice-n d)) 0.0 (f64* omega v))
+                                    w omega ds bs (fx+ i 1))))
+          ((l) (let ((v (f64-vec-ref (nl/spicedevice-params d) 0)) (b (i64-vec-ref bs i)))
+                 (ac-stamp-reactive (ac-coeff m w b b 0.0 (f64- 0.0 (f64* omega v)))
+                                    w omega ds bs (fx+ i 1))))
+          (else (ac-stamp-reactive m w omega ds bs (fx+ i 1)))))))
 
-  ;; Retains one coefficient matrix while partial pivoting uses a separate, owned work copy.
-  (def- ac-equations ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (omega f64) (w i64)) -> f64-vec
+  ;; Builds the static base AC matrix once per sweep so each frequency copies it in one SIMD call and stamps only C/L.
+  (def- ac-base-matrix ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (w i64)) -> f64-vec
     (let* ((s (fx+ w 1))
            ((m !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fx* w s) 0.0) 0 1.0) (fx+ s 1) 1.0)))
-      (ac-stamps m w x omega (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
+      (ac-stamp-static m w x (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
 
-  ;; Solves and verifies a complex system before measuring its differential phasor.
-  (def- ac-point ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (hz f64) (p i64) (n i64)) -> (r/Result SpiceAC str)
-    (let* ((w (fx* 2 (lane (nl/spicelayout-size l)))) (omega (f64* 6.283185307179586 hz)))
-      (if (not (and (nl/spice-finite? omega) (f64> omega 0.0))) (r/Err "spice: unusable angular frequency")
-        (let ((a (ac-equations c l x omega w)))
-          (match (solve (f64-vec-scale a 1.0) w)
+  ;; Solves and verifies a complex system reusing pre-stamped static AC matrix base-m.
+  (def- ac-point ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (base-m f64-vec) (hz f64) (p i64) (n i64))
+      -> (r/Result SpiceAC str)
+    (let* ((w (fxshl (lane (nl/spicelayout-size l)) 1)) (omega (f64* 6.283185307179586 hz)))
+      (if (not (and (fin-v omega) (f64> omega 0.0))) (r/Err "spice: unusable angular frequency")
+        (let (((a !f64-vec) (ac-stamp-reactive (f64-vec-scale base-m 1.0) w omega
+                              (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
+          (match (solve a w)
             ((r/Err e) (r/Err e))
             ((r/Ok z)
-             (if (not (ac-residual a z w 0)) (r/Err "spice: AC residual exceeds tolerance")
-               (let* ((px (fx* p 2)) (nx (fx* n 2)) (re (voltage z px nx)) (im (voltage z (fx+ px 1) (fx+ nx 1))))
-                 (if (and (nl/spice-finite? re) (nl/spice-finite? im))
+             (if (not (ac-verify c l x z omega w)) (r/Err "spice: AC residual exceeds tolerance")
+               (let* ((px (fxshl p 1)) (nx (fxshl n 1)) (re (voltage z px nx)) (im (voltage z (fx+ px 1) (fx+ nx 1))))
+                 (if (and (fin-v re) (fin-v im))
                    (r/Ok (make-spiceac hz re im (decibels re im) (phase-deg re im)))
                    (r/Err "spice: non-finite differential AC voltage"))))))))))
 
@@ -562,13 +852,13 @@
       ((sweep-logarithmic s) (math/exp (lerp (sweep-log-start s) (sweep-log-stop s) i n)))
       (t (lerp (sweep-start s) (sweep-stop s) i n))))
 
-  ;; Reuses the DC linearization point for every frequency in the sweep.
-  (def- ac-loop ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (s Sweep) (p i64) (n i64)
+  ;; Reuses the DC linearization point and static AC base matrix for every frequency in the sweep.
+  (def- ac-loop ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (base-m f64-vec) (s Sweep) (p i64) (n i64)
                  (i i64) (count i64) (out (!vec SpiceAC))) -> (r/Result (vec SpiceAC) str)
     (if (fx>= i count) (r/Ok out)
-      (match (ac-point c l x (frequency s i count) p n)
+      (match (ac-point c l x base-m (frequency s i count) p n)
         ((r/Err e) (r/Err e))
-        ((r/Ok point) (ac-loop c l x s p n (fx+ i 1) count (put out i point))))))
+        ((r/Ok point) (ac-loop c l x base-m s p n (fx+ i 1) count (put out i point))))))
 
   ;; Only nonlinear AC needs a DC reference; linear capacitor-only networks can still have a valid AC solution.
   (def- ac-bias ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (l nl/SpiceLayout)) -> (r/Result f64-vec str)
@@ -581,8 +871,8 @@
                       (logarithmic bool) (p int) (n int)) -> (r/Result (vec SpiceAC) str)
     (let ((nodes (len (nl/spicecircuit-names c))))
       (cond
-        ((not (and (sweep-count-ok count limits) (nl/spice-finite? start) (nl/spice-finite? stop)
-                (f64> start 0.0) (num/f64-ge stop start) (fixnump p) (fixnump n) (>= p 0) (>= n 0) (< p nodes) (< n nodes)))
+        ((not (and (sweep-count-ok count limits) (fin-v start) (fin-v stop)
+                (f64> start 0.0) (fge-v stop start) (fixnump p) (fixnump n) (>= p 0) (>= n 0) (< p nodes) (< n nodes)))
          (r/Err "spice: bad AC sweep bounds or probe"))
         ((> count (fx/ (lane (nl/spicelimits-cells limits)) 5))
          (r/Err "spice: AC sweep storage exceeds limit"))
@@ -593,5 +883,6 @@
             (match (ac-bias c limits l)
               ((r/Err e) (r/Err e))
               ((r/Ok x)
-               (ac-loop c l x (make-sweep start stop (math/log start) (math/log stop) logarithmic)
-                 (lane p) (lane n) 0 (lane count) (vec-make (lane count) (make-spiceac 0.0 0.0 0.0 0.0 0.0))))))))))))
+               (let ((base-m (ac-base-matrix c l x (fxshl (lane (nl/spicelayout-size l)) 1))))
+                 (ac-loop c l x base-m (make-sweep start stop (math/log start) (math/log stop) logarithmic)
+                   (lane p) (lane n) 0 (lane count) (vec-make (lane count) (make-spiceac 0.0 0.0 0.0 0.0 0.0)))))))))))))

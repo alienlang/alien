@@ -27,6 +27,13 @@
   ;; Branch indices align with device order; -1 means no extra equation.
   (struct SpiceLayout (branches i64-vec) (size int) (nonlinear bool))
 
+  ;; Body-only inline scalar macros avoiding cross-module boxing in netlist validation and waveform evaluation.
+  (defmacro fin-v (x) `(f64= (f64- ,x ,x) 0.0))
+  ;; Inline ordered f64 >= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fge-v (a b) `(or (f64> ,a ,b) (f64= ,a ,b)))
+  ;; Inline ordered f64 <= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fle-v (a b) `(or (f64< ,a ,b) (f64= ,a ,b)))
+
   ;; Defaults bound dense elimination as well as per-simulation output.
   (def spice-default-limits () -> SpiceLimits
     (make-spicelimits 512 8192 1048576 100000 1048576))
@@ -54,7 +61,7 @@
   ;; Parameters have a fixed small arity, so this check never scans an unbounded vector.
   (def- finite-params ((a f64-vec) (i i64)) -> bool
     (or (fx>= i (f64-vec-len a))
-      (and (spice-finite? (f64-vec-ref a i)) (finite-params a (fx+ i 1)))))
+      (let ((v (f64-vec-ref a i))) (and (fin-v v) (finite-params a (fx+ i 1))))))
 
   ;; ASCII case folding keeps SPICE names independent of locale.
   (def- lower ((x str)) -> str
@@ -94,12 +101,12 @@
 
   ;; Constrains the supported SIN and PULSE forms without restricting output polarity.
   (def- source-ok ((a f64-vec)) -> bool
-    (and (num/f64-ge (f64-vec-ref a 1) 0.0)
+    (and (fge-v (f64-vec-ref a 1) 0.0)
       (case (f64-vec-len a)
-        ((9) (and (num/f64-ge (f64-vec-ref a 5) 0.0) (num/f64-ge (f64-vec-ref a 6) 0.0)
-               (num/f64-ge (f64-vec-ref a 7) 0.0)))
-        ((10) (and (num/f64-ge (f64-vec-ref a 5) 0.0) (num/f64-ge (f64-vec-ref a 6) 0.0)
-                (num/f64-ge (f64-vec-ref a 7) 0.0) (num/f64-ge (f64-vec-ref a 8) 0.0)
+        ((9) (and (fge-v (f64-vec-ref a 5) 0.0) (fge-v (f64-vec-ref a 6) 0.0)
+               (fge-v (f64-vec-ref a 7) 0.0)))
+        ((10) (and (fge-v (f64-vec-ref a 5) 0.0) (fge-v (f64-vec-ref a 6) 0.0)
+                (fge-v (f64-vec-ref a 7) 0.0) (fge-v (f64-vec-ref a 8) 0.0)
                 (f64> (f64-vec-ref a 9) 0.0)))
         (else t))))
 
@@ -111,39 +118,53 @@
         (arity-ok k (f64-vec-len a)) (finite-params a 0)
         (case k
           ((r) (f64> (f64-vec-ref a 0) 0.0))
-          ((c) (num/f64-ge (f64-vec-ref a 0) 0.0))
-          ((l) (and (num/f64-ge (f64-vec-ref a 0) 0.0) (not (fx= (lane (spicedevice-p d)) (lane (spicedevice-n d))))))
+          ((c) (fge-v (f64-vec-ref a 0) 0.0))
+          ((l) (and (fge-v (f64-vec-ref a 0) 0.0) (not (fx= (lane (spicedevice-p d)) (lane (spicedevice-n d))))))
           ((e) (not (fx= (lane (spicedevice-p d)) (lane (spicedevice-n d)))))
           ((v i) (source-ok a))
           ((d) (and (f64> (f64-vec-ref a 0) 0.0) (f64> (f64-vec-ref a 1) 0.0)
-                 (f64> (f64-vec-ref a 2) 0.0) (num/f64-ge (f64-vec-ref a 3) 0.0)
+                 (f64> (f64-vec-ref a 2) 0.0) (fge-v (f64-vec-ref a 3) 0.0)
                  (let ((nv (f64* (f64-vec-ref a 1) (f64-vec-ref a 2))))
-                   (and (spice-finite? nv) (f64> nv 0.0)))))
+                   (and (fin-v nv) (f64> nv 0.0)))))
           ((nmos pmos) (and (fx= (lane (spicedevice-cn d)) (lane (spicedevice-n d)))
-                         (f64> (f64-vec-ref a 1) 0.0) (num/f64-ge (f64-vec-ref a 2) 0.0)
+                         (f64> (f64-vec-ref a 1) 0.0) (fge-v (f64-vec-ref a 2) 0.0)
                          (f64> (f64-vec-ref a 3) 0.0) (f64> (f64-vec-ref a 4) 0.0)))
           (else t)))))
 
-  ;; Union-find uses negative component sizes, keeping traversal logarithmic without path writes.
-  (def- root ((u (map i64 i64)) (i i64)) -> i64
-    (let ((p (get-or u i -1))) (if (fx< p 0) i (root u p))))
+  ;; Flat-array union-find: finds root of p then q while borrowing unique u, uniting in place (sets u[flag-idx]=1 on cycle if flag-idx>=0).
+  (def- uf-find-p ((u !i32-vec) (p i64) (q i64) (flag-idx i64)) -> !i32-vec
+    (let ((pp (i32-vec-ref u p)))
+      (if (fx< pp 0) (uf-find-q u p q flag-idx) (uf-find-p u pp q flag-idx))))
 
-  ;; Attaches smaller components to larger ones; equal-root calls are no-ops.
-  (def- unite ((u (map i64 i64)) (p i64) (n i64)) -> (map i64 i64)
-    (let* ((x (root u p)) (y (root u n)) (a (get-or u x -1)) (b (get-or u y -1)))
-      (cond ((fx= x y) u)
-        ((fx<= a b) (put (put u x (fx+ a b)) y x))
-        (t (put (put u y (fx+ a b)) x y)))))
+  ;; Second half of flat union-find: walks q to its root and attaches smaller tree to larger in place.
+  (def- uf-find-q ((u !i32-vec) (rx i64) (q i64) (flag-idx i64)) -> !i32-vec
+    (let ((qq (i32-vec-ref u q)))
+      (cond
+        ((fx>= qq 0) (uf-find-q u rx qq flag-idx))
+        ((fx= rx q) (if (fx>= flag-idx 0) (i32-vec-set u flag-idx 1) u))
+        (t
+         (let ((a (i32-vec-ref u rx)) (b (i32-vec-ref u q)))
+           (if (fx<= a b)
+             (i32-vec-set (i32-vec-set u rx (fx+ a b)) q rx)
+             (i32-vec-set (i32-vec-set u q (fx+ a b)) rx q)))))))
 
-  ;; A disconnected pair of nodes cannot acquire an absolute reference from an MNA solve.
-  (def- grounded ((u (map i64 i64)) (i i64) (n i64) (g i64)) -> bool
-    (or (fx>= i n) (and (fx= (root u i) g) (grounded u (fx+ i 1) n g))))
+  ;; Walks i to its root in an immutable union-find array (used only at the final groundedness check).
+  (def- uf-root ((u i32-vec) (i i64)) -> i64
+    (let ((p (i32-vec-ref u i))) (if (fx< p 0) i (uf-root u p))))
+
+  ;; Checks all nodes 1..n-1 share ground's union-find component.
+  (def- uf-grounded ((u i32-vec) (i i64) (n i64) (g i64)) -> bool
+    (or (fx>= i n) (and (fx= (uf-root u i) g) (uf-grounded u (fx+ i 1) n g))))
+
+  ;; Finishes connectivity check after consuming unique u.
+  (def- check-grounded ((u i32-vec) (nn i64) (msg str)) -> (r/Result bool str)
+    (if (uf-grounded u 1 nn (uf-root u 0)) (r/Ok t) (r/Err msg)))
 
   ;; Physical output pairs determine structural connectivity; MOS gates and control inputs do not conduct.
-  (def- check-parts ((a (vec SpiceDevice)) (i i64) (nn i64) (u (map i64 i64)) (v (map i64 i64))
+  (def- check-parts ((a (vec SpiceDevice)) (i i64) (nn i64) (u !i32-vec) (v !i32-vec)
                     (seen (map str bool))) -> (r/Result bool str)
     (if (fx>= i (len a))
-      (if (grounded u 1 nn (root u 0)) (r/Ok t) (r/Err "spice: disconnected node"))
+      (check-grounded u nn "spice: disconnected node")
       (let* ((d (at a i)) (name (spicedevice-name d)) (k (spicedevice-kind d)))
         (cond
           ((or (fx= (len name) 0) (fx> (len name) 128) (not (part-ok d nn)))
@@ -151,10 +172,13 @@
           (t
            (let* ((key (lower name)) (p (lane (spicedevice-p d))) (n (lane (spicedevice-n d)))
                   (ideal (case k ((v e) t) ((l) (f64= (f64-vec-ref (spicedevice-params d) 0) 0.0)) (else nil))))
-             (cond
-               ((has seen key) (r/Err "spice: duplicate device name"))
-               ((and ideal (fx= (root v p) (root v n))) (r/Err "spice: ideal voltage-source loop"))
-               (t (check-parts a (fx+ i 1) nn (unite u p n) (if ideal (unite v p n) v) (put seen key t))))))))))
+             (if (has seen key) (r/Err "spice: duplicate device name")
+               (let (((u1 !i32-vec) (uf-find-p u p n -1)))
+                 (if ideal
+                   (let (((v1 !i32-vec) (uf-find-p v p n nn)))
+                     (if (fx= (i32-vec-ref v1 nn) 1) (r/Err "spice: ideal voltage-source loop")
+                       (check-parts a (fx+ i 1) nn u1 v1 (put seen key t))))
+                   (check-parts a (fx+ i 1) nn u1 v (put seen key t)))))))))))
 
   ;; Validates a programmatic circuit using dense indices into names, with ground at index zero.
   (def spice-build ((names (vec str)) (devices (vec SpiceDevice)) (limits SpiceLimits)) -> (r/Result SpiceCircuit str)
@@ -165,28 +189,32 @@
          (r/Err "spice: circuit exceeds limits"))
         ((or (not (check-names names 0 (map))) (not (equal (canonical (at names 0)) "0")))
          (r/Err "spice: missing ground or invalid node names"))
-        (t (match (check-parts devices 0 n (map) (map) (map))
+        (t (match (check-parts devices 0 n (i32-vec-make n -1) (i32-vec-set (i32-vec-make (fx+ n 1) -1) n 0) (map))
              ((r/Err e) (r/Err e))
              ((r/Ok _) (r/Ok (make-spicecircuit names devices))))))))
 
-  ;; Detects DC translational nullspaces and ideal branch loops without relying on roundoff in LU.
-  (def- dc-topology ((a (vec SpiceDevice)) (i i64) (n i64) (u (map i64 i64)) (v (map i64 i64))) -> (r/Result bool str)
+  ;; Detects DC translational nullspaces and ideal branch loops using flat union-find arrays (zero HAMT allocs).
+  (def- dc-topology ((a (vec SpiceDevice)) (i i64) (n i64) (u !i32-vec) (v !i32-vec)) -> (r/Result bool str)
     (if (fx>= i (len a))
-      (if (grounded u 1 n (root u 0)) (r/Ok t) (r/Err "spice: floating DC nodes"))
+      (check-grounded u n "spice: floating DC nodes")
       (let* ((d (at a i)) (k (spicedevice-kind d)) (p (lane (spicedevice-p d))) (m (lane (spicedevice-n d)))
              (cp (lane (spicedevice-cp d))) (cn (lane (spicedevice-cn d)))
              (ideal (case k ((v e l) t) (else nil)))
-             (out (case k ((r v e l d nmos pmos) (unite u p m)) (else u)))
-             (in (case k
-                   ((e g) (if (or (fx= p m) (f64= (f64-vec-ref (spicedevice-params d) 0) 0.0)) out (unite out cp cn)))
-                   ((nmos pmos) (unite out cp m))
-                   (else out))))
-        (if (and ideal (fx= (root v p) (root v m))) (r/Err "spice: DC ideal voltage-source/inductor loop")
-          (dc-topology a (fx+ i 1) n in (if ideal (unite v p m) v))))))
+             ((out !i32-vec) (case k ((r v e l d nmos pmos) (uf-find-p u p m -1)) (else u)))
+             ((in !i32-vec) (case k
+                              ((e g) (if (or (fx= p m) (f64= (f64-vec-ref (spicedevice-params d) 0) 0.0)) out (uf-find-p out cp cn -1)))
+                              ((nmos pmos) (uf-find-p out cp m -1))
+                              (else out))))
+        (if ideal
+          (let (((v1 !i32-vec) (uf-find-p v p m n)))
+            (if (fx= (i32-vec-ref v1 n) 1) (r/Err "spice: DC ideal voltage-source/inductor loop")
+              (dc-topology a (fx+ i 1) n in v1)))
+          (dc-topology a (fx+ i 1) n in v)))))
 
   ;; Validates conditions specific to ideal DC, where capacitor currents vanish and inductors are shorts.
   (def spice-check-dc-topology ((c SpiceCircuit)) -> (r/Result bool str)
-    (dc-topology (spicecircuit-devices c) 0 (len (spicecircuit-names c)) (map) (map)))
+    (let ((n (len (spicecircuit-names c))))
+      (dc-topology (spicecircuit-devices c) 0 n (i32-vec-make n -1) (i32-vec-set (i32-vec-make (fx+ n 1) -1) n 0))))
 
   ;; Classifies the netlist components that allocate an MNA branch row.
   (def- branch-p ((k sym)) -> bool (case k ((v e l d) t) (else nil)))
@@ -215,7 +243,7 @@
 
   ;; Uses truncation toward zero only inside the fixnum range; returns NaN for unsafe phase reduction.
   (def- cycle ((x f64)) -> f64
-    (if (and (spice-finite? x) (num/f64-ge x 0.0) (f64< x 1.0e15))
+    (if (and (fin-v x) (fge-v x 0.0) (f64< x 1.0e15))
       (f64- x (f64 (f64->int x))) (f64/ 0.0 0.0)))
 
   ;; Periodic pulse with explicitly defined zero rise/fall and pre-delay values.
@@ -223,10 +251,10 @@
     (let* ((lo (f64-vec-ref a 3)) (hi (f64-vec-ref a 4)) (delay (f64-vec-ref a 5))
            (rise (f64-vec-ref a 6)) (fall (f64-vec-ref a 7)) (width (f64-vec-ref a 8))
            (per (f64-vec-ref a 9)) (age (f64- tm delay)))
-      (if (num/f64-le age 0.0) lo
+      (if (fle-v age 0.0) lo
         (let* ((x (if (f64< age per) age (f64* per (cycle (f64/ age per)))))
                (w (f64- x rise)) (z (f64- w width)))
-          (cond ((not (spice-finite? x)) x)
+          (cond ((not (fin-v x)) x)
             ((f64< x rise) (f64+ lo (f64* (f64- hi lo) (f64/ x rise))))
             ((f64< w width) hi)
             ((f64< z fall) (f64+ hi (f64* (f64- lo hi) (f64/ z fall))))
@@ -491,5 +519,4 @@
       (match (read-cards text 0 t (lane (spicelimits-devices limits)) (map) nil)
         ((r/Err e) (r/Err e))
         ((r/Ok cards) (build-cards (cards-parts cards) (cards-models cards)
-                        (make-nodes (put (map) "0" 0) (list "0") 1 nil) nil limits)))))
-)
+                        (make-nodes (put (map) "0" 0) (list "0") 1 nil) nil limits))))))
