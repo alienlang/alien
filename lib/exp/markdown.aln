@@ -413,14 +413,15 @@
               (t (vec i (lv-list->buf acc cnt)))))))))
 
   ;; Indentation from which a lazy run inside a list item stops (the line is item content again): content-col while
-  ;; the item's own paragraph state is tracked (st 1), else never, as the item's nested structure is not tracked.
+  ;; the item's own paragraph is tracked open (st 1 or 0), else never, as the item's nested structure is not tracked.
   (def- lazy-col ((st i64) (content-col i64)) -> i64
-    (if (fx= st 1) content-col 1073741824))
+    (if (fx>= st 0) content-col 1073741824))
 
   ;; Collects body lines of one list item into reversed acc/cnt without pvec overhead; st is the para-state of the
-  ;; item content so far. Returns (values next-line rev-lvs cnt trailing-blank-before-next end-blanks).
+  ;; item content so far and rem the nesting levels left from it. Returns (values next-line rev-lvs cnt
+  ;; trailing-blank-before-next end-blanks).
   (def- collect-list-item ((lines LineBuf) (i i64) (end i64) (content-col i64) (acc (list LineView))
-                           (cnt i64) (empty-first bool) (st i64) (in-fch i64) (in-flen i64))
+                           (cnt i64) (empty-first bool) (st i64) (in-fch i64) (in-flen i64) (rem i64))
     -> (values i64 (list LineView) i64 bool i64)
     (if (fx>= i end)
       (values i acc cnt nil 0)
@@ -428,7 +429,7 @@
         (cond
           ((lv-lazy-chunk-p lv)
            (if (and (st-open? st) (fx= in-fch 0))
-             (collect-list-item lines (fx+ i 1) end content-col (cons lv acc) (fx+ cnt 1) nil st 0 0)
+             (collect-list-item lines (fx+ i 1) end content-col (cons lv acc) (fx+ cnt 1) nil st 0 0 rem)
              (values i acc cnt nil 0)))
           ((lv-blank-p lv)
            (let ((k (skip-blank-lines lines i end)))
@@ -441,7 +442,7 @@
                   (bind (next-ind _np _nc) (if (lv-lazy-chunk-p next-lv) (values 0 0 0) (lv-indent-info next-lv))
                     (if (fx>= next-ind content-col)
                       (collect-list-item lines k end content-col (push-blank-lvs acc (fx- k i))
-                                         (fx+ cnt (fx- k i)) nil (st-closed st) in-fch in-flen)
+                                         (fx+ cnt (fx- k i)) nil (st-closed st) in-fch in-flen rem)
                       (values k acc cnt t (fx- k i)))))))))
           (t
            (bind (ind _p _c) (lv-indent-info lv)
@@ -452,13 +453,13 @@
                        (closed (and in-fence (fence-close-p stripped in-fch in-flen)))
                        (fo (if in-fence nil (try-fence-open stripped))))
                   (collect-list-item lines (fx+ i 1) end content-col (cons stripped acc) (fx+ cnt 1) nil
-                                     (if (or in-fence (not (null fo))) (st-closed st) (para-state stripped 64 st))
+                                     (if (or in-fence (not (null fo))) (st-closed st) (para-state stripped rem st))
                                      (cond (closed 0) (in-fence in-fch) ((null fo) 0) (t (at fo 0)))
-                                     (cond (closed 0) (in-fence in-flen) ((null fo) 0) (t (at fo 1))))))
+                                     (cond (closed 0) (in-fence in-flen) ((null fo) 0) (t (at fo 1))) rem)))
                ((and (st-open? st) (fx= in-fch 0) (not (lazy-stop-p lines i end (lazy-col st content-col) (not (fx= st 1)))))
                 (let ((lr (collect-lazy-run lines i end (lazy-col st content-col) (not (fx= st 1)) (strbuf-new 64) t
                                            (hard-max-output-bytes))))
-                  (collect-list-item lines (at lr 0) end content-col (cons (at lr 1) acc) (fx+ cnt 1) nil st 0 0)))
+                  (collect-list-item lines (at lr 0) end content-col (cons (at lr 1) acc) (fx+ cnt 1) nil st 0 0 rem)))
                (t (values i acc cnt nil 0)))))))))
 
   ;; Extracts a leading GFM task checkbox ([ ] / [x] / [X]) from a list item's first paragraph, if present.
@@ -553,27 +554,29 @@
                  (fo (if empty-first nil (try-fence-open first-lv)))
                  (init-fch (if (not (null fo)) (at fo 0) 0))
                  (init-flen (if (not (null fo)) (at fo 1) 0))
-                 ;; The exact para-state of the first line matters only when the next line is item content or could be
-                 ;; lazy; otherwise (EOF, blank, bullet/list marker) the item ends or reaches a blank line, so -3 stands in.
+                 ;; The exact para-state of the first line matters only when the next line is blank, item content or
+                 ;; could be lazy; otherwise (EOF, bullet/list marker) the item ends, so -3 stands in. rem counts the
+                 ;; nesting levels left from the item content (at depth) down to max-depth.
+                 (rem (fx+ (fx- max-depth depth) 1))
                  (need-st (and (not empty-first) (null fo) (fx< (fx+ i 1) end)
                                (let ((nlv (lb-at lines (fx+ i 1))))
                                  (if (lv-lazy-chunk-p nlv)
                                    t
                                    (bind (nind np _nc) (lv-indent-info nlv)
                                      (let ((ns (lineview-s nlv)) (ne (lineview-end nlv)))
-                                       (and (fx< np ne)
-                                            (or (fx>= nind ccol)
-                                                (and (let ((nb (byte ns np)))
-                                                       (not (and (fx<= nind 3)
-                                                                 (or (fx= nb 45) (fx= nb 42) (fx= nb 43))
-                                                                 (or (fx= (fx+ np 1) ne) (hws-p (byte ns (fx+ np 1)))))))
-                                                     (not (lazy-stop-p lines (fx+ i 1) end ccol nil)))))))))))
+                                       (or (fx>= np ne)
+                                           (fx>= nind ccol)
+                                           (and (let ((nb (byte ns np)))
+                                                  (not (and (fx<= nind 3)
+                                                            (or (fx= nb 45) (fx= nb 42) (fx= nb 43))
+                                                            (or (fx= (fx+ np 1) ne) (hws-p (byte ns (fx+ np 1)))))))
+                                                (not (lazy-stop-p lines (fx+ i 1) end ccol nil))))))))))
                  (init-st (cond ((or empty-first (not (null fo))) -1)
                                 ((not need-st) -3)
                                 ((empty-task-p first-lv) -2)
-                                (t (para-state first-lv (fx- max-depth depth) -1)))))
+                                (t (para-state first-lv rem -1)))))
             (bind (next-i rev-lvs lcnt trail-blank-raw end-blanks)
-                  (collect-list-item lines (fx+ i 1) end ccol (list first-lv) 1 empty-first init-st init-fch init-flen)
+                  (collect-list-item lines (fx+ i 1) end ccol (list first-lv) 1 empty-first init-st init-fch init-flen rem)
               (let ((fast-blks (if (fx= lcnt 1) (parse-single-item-lv first-lv) nil)))
                 (if (not (null fast-blks))
                   (let* ((task-res (extract-task-checkbox fast-blks))
@@ -663,20 +666,28 @@
   (def- add-ref-def ((refs RefMap) (rdef (tuple i64 str str str))) -> RefMap
     (let ((lbl (at rdef 1))) (if (has refs lbl) refs (put refs lbl (cons (md-sanitize-url (at rdef 2)) (at rdef 3))))))
 
-  ;; Continues after link reference definitions, which began a paragraph: a next non-blank line indented 4+ columns is
-  ;; paragraph continuation (another definition or paragraph text), never an indented code block.
+  ;; Continues after link reference definitions, which began a paragraph: a next non-blank line indented 4+ columns
+  ;; (another definition or paragraph text) or a list marker that cannot interrupt a paragraph (an empty item, an
+  ;; ordered start other than 1) is paragraph continuation, never an indented code block or a list; a lazy line may
+  ;; be one more definition when it holds the whole definition.
   (def- after-ref-defs ((lines LineBuf) (i i64) (end i64) (depth i64) (max-depth i64) (refs RefMap) (tcells i64)
                         (acc (list RawBlock)) (s2 i64)) -> (tuple (list RawBlock) RefMap i64 bool bool)
-    (if (or (fx>= i end) (lv-lazy-chunk-p (lb-at lines i)))
+    (if (fx>= i end)
       (parse-blocks-range lines i end depth max-depth refs tcells acc s2 nil)
-      (let ((lv (lb-at lines i)))
-        (bind (ind p _c) (lv-indent-info lv)
-          (if (or (fx<= ind 3) (fx>= p (lineview-end lv)))
-            (parse-blocks-range lines i end depth max-depth refs tcells acc s2 nil)
-            (let ((rdef (try-parse-ref-def lines i end t)))
-              (if (null rdef)
-                (parse-table-or-para lines i end depth max-depth refs tcells acc s2 (lineview-s lv) p (lineview-end lv))
-                (after-ref-defs lines (at rdef 0) end depth max-depth (add-ref-def refs rdef) tcells acc s2))))))))
+      (let* ((lv (lb-at lines i)) (lazy (lv-lazy-chunk-p lv)))
+        (bind (ind p _c) (if lazy (values 4 0 0) (lv-indent-info lv))
+          (let* ((e (lineview-end lv))
+                 (lm (if (fx<= ind 3) (try-list-marker lv) nil))
+                 (cont (if (fx<= ind 3)
+                         (and (not (null lm)) (or (listmarker-empty-first lm)
+                                                  (and (listmarker-ordered lm) (not (fx= (listmarker-start lm) 1)))))
+                         (fx< p e)))
+                 (rd (if (and cont (fx> ind 3)) (try-parse-ref-def lines i end t) nil))
+                 (rdef (if (and lazy (not (null rd)) (not (fx= (at rd 0) (fx+ i 1)))) nil rd)))
+            (cond
+              ((or (not cont) (and lazy (null rdef))) (parse-blocks-range lines i end depth max-depth refs tcells acc s2 nil))
+              ((null rdef) (parse-table-or-para lines i end depth max-depth refs tcells acc s2 (lineview-s lv) p e))
+              (t (after-ref-defs lines (at rdef 0) end depth max-depth (add-ref-def refs rdef) tcells acc s2))))))))
 
   ;; Main Pass-1 block parser over lines[i..end) using single lv-indent-info + 1-byte dispatch per line;
   ;; sep: 0=no child yet, 1=child seen, 2=blank between children; tail: last child ended in an unclosed fence.
