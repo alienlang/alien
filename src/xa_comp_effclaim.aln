@@ -1,0 +1,93 @@
+;;; xa_comp_effclaim.aln -- Effect-claim polarity predicates of the gradual-cast guards
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;;; ============================================================================
+;;; Effect-Claim Polarity (shared by src/xa_comp_types.aln's unification, join, argument and erasure guards)
+;;;
+;;; An effect claim is read in one of two directions. A POSITIVE claim (`xa-gtyp-eff-claim-p`) promises the
+;;; holder a value with a definite effect contract, so an unknown value may not be cast INTO the type. A
+;;; NEGATIVE claim obliges the holder to SUPPLY such a value, so the type may not escape into gradual `any`
+;;; or a bare `fn`, where nothing checks the obligation. An invariant or contravariant container position
+;;; reads its argument both ways, which is what these predicates give the guards.
+;;; ============================================================================
+
+;; True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks.
+(def xa-gtyp-eff-claim-neg-p (t0 subst)
+  (and (not (null t0)) (not (equal t0 "__err__"))
+    (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0)))
+
+;; Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
+(def xa-gtyp-any-claim-push (a b rem)
+  (cond
+    ((or (null (pairp a)) (null (pairp b))) rem)
+    ((and (equal (car a) "fn") (equal (car b) "fn") (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))) (cons (cons (nth 2 a) (nth 2 b)) (xa-gtyp-push-pairs (nth 1 a) (nth 1 b) rem)))
+    ((and (or (equal (car a) "g") (equal (car a) "m")) (or (equal (car b) "g") (equal (car b) "m"))
+       (equal (nth 1 a) (nth 1 b)) (equal (xa-list-len (nth 2 a)) (xa-list-len (nth 2 b)))) (xa-gtyp-push-pairs (nth 2 a) (nth 2 b) rem))
+    ((and (equal (car a) "?") (equal (car b) "?")) (cons (cons (nth 1 a) (nth 1 b)) rem))
+    ((and (equal (car a) "vn") (equal (car b) "vn")) (cons (cons (nth 2 a) (nth 2 b)) rem))
+    ((and (equal (car a) "u") (equal (car b) "u")) (cons (cons (nth 1 a) (nth 1 b)) (cons (cons (nth 2 a) (nth 2 b)) rem)))
+    (t rem)))
+
+;; True when some `(actual . expected)` pair in `stk` puts a gradual `any` against a claiming type ANYWHERE inside the two terms: `(Sink !e (list any))` versus `(Sink !e (list HO))` hides it one level below the top.
+(def xa-gtyp-any-claim-pair-bad-p (stk subst n)
+  (if (null stk)
+    nil
+    (let* ((pr (car stk))
+           (a (xa-gtyp-deref (car pr) subst))
+           (b (xa-gtyp-deref (cdr pr) subst))
+           (rem (cdr stk))
+           (effp (or (and (pairp a) (equal (car a) "eff")) (and (pairp b) (equal (car b) "eff")))))
+      (cond
+        ((> n (* 4 (xa-gtyp-size-lim))) t)
+        (effp (xa-gtyp-any-claim-pair-bad-p rem subst (+ n 1)))
+        ((and (null a) (xa-gtyp-eff-cast-bad-at-p 'strict b subst)) t)
+        ((and (null b) (xa-gtyp-eff-cast-bad-at-p 'strict a subst)) t)
+        ((or (null a) (null b)) (xa-gtyp-any-claim-pair-bad-p rem subst (+ n 1)))
+        (t (xa-gtyp-any-claim-pair-bad-p (xa-gtyp-any-claim-push a b rem) subst (+ n 1)))))))
+
+;; `xa-gtyp-eff-cast-bad-p` for a type-argument position of variance `m`: an invariant or contravariant position reads both polarities, every other keeps the positive one; the bottom-slot half is unchanged.
+(def xa-gtyp-eff-cast-bad-at-p (m t2 subst)
+  (and (not (null t2)) (not (equal t2 "__err__"))
+    (or (xa-gtyp-eff-claim-p (list t2) subst 0)
+        (and (or (eq m 'strict) (eq m 'contra)) (xa-gtyp-eff-claim-neg-p t2 subst))
+        (xa-gtyp-bot-pos-loop (xa-gtyp-claim-push-pol (list t2) t nil) subst 0 nil))))
+
+;; True when an invariant or contravariant argument position of two same-head generic applications pairs a gradual `any` with a claiming type, which let `(Sink !e any)` forge a `(Sink !e HO)`; a nominal `("eff" ...)` argument is exempt, as in `xa-gtyp-push-g-args`.
+(def xa-gtyp-claim-any-args-bad-p (name mode as bs subst idx)
+  (if (or (null as) (null bs))
+    nil
+    (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
+           (a (xa-gtyp-deref (car as) subst))
+           (b (xa-gtyp-deref (car bs) subst))
+           (effp (or (and (pairp a) (equal (car a) "eff")) (and (pairp b) (equal (car b) "eff")))))
+      (if (and (or (eq m 'strict) (eq m 'contra) (eq m 'inv))
+               (null effp)
+               (xa-gtyp-any-claim-pair-bad-p (list (cons a b)) subst 0))
+        t
+        (xa-gtyp-claim-any-args-bad-p name mode (cdr as) (cdr bs) subst (+ idx 1))))))
+
+;; Per-position variance check of two same-head generic applications plus the guard above (the direct unification and its deferred re-check both apply them).
+(def xa-gtyp-inv-args-claim-ok-p (name mode as bs subst)
+  (and (xa-gtyp-inv-args-ok-p name mode as bs subst 0)
+       (null (xa-gtyp-claim-any-args-bad-p name mode as bs subst 0))))
+
+;; Pushes a `map` field's type arguments onto the variance worklist: the key is invariant for type parameters (`'invt` keeps a nested effect parameter covariant, Wave-T11 Feature 2), the value keeps the enclosing polarity.
+(def xa-gtyp-tvar-push-map (args pol rem)
+  (let ((r1 (if (pairp args) (cons (cons (car args) 'invt) rem) rem)))
+    (if (and (pairp args) (pairp (cdr args))) (cons (cons (car (cdr args)) pol) r1) r1)))
+
+;; True when `a` makes a definite effect claim in either polarity.
+(def xa-gtyp-eff-claim-either-p (a subst)
+  (or (xa-gtyp-eff-claim-p (list a) subst 0) (xa-gtyp-eff-claim-neg-p a subst)))
+
+;; True when one call argument needs no unification: an expected `any` takes any actual that owes no effect obligation, and an unknown actual meets any expected type that claims nothing.
+(def xa-gtyp-arg-skip-p (ta tk dyn)
+  (or (and (null tk) (null (xa-gtyp-eff-claim-neg-p ta (car dyn))))
+      (and (null ta) (null (xa-gtyp-eff-cast-bad-p tk (xa-gtyp-absorb-unk-deep tk (car dyn)))))))
+
+;; Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
+(def xa-gtyp-join-any-claim (d1 d2 subst)
+  (cond
+    ((and (null d1) (xa-gtyp-eff-claim-neg-p d2 subst)) d2)
+    ((and (null d2) (xa-gtyp-eff-claim-neg-p d1 subst)) d1)
+    (t nil)))
