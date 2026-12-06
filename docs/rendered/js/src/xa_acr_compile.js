@@ -1449,6 +1449,32 @@ function xaAcrLibFreeRoutines() {
           [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840n]
         ],
         [
+          sym("let"),
+          [[sym("ub"), sym("i64"), [sym("sym-addr"), "acr_udp_batch_cache"]], [sym("us"), sym("i64"), 0n]],
+          [
+            sym("while"),
+            [sym("<"), sym("us"), 4n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("up"),
+                  sym("i64"),
+                  [
+                    sym("xchg"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("+"), sym("ub"), [sym("shl"), sym("us"), 3n]]],
+                    0n,
+                    0n
+                  ]
+                ]
+              ],
+              [sym("if"), [sym("!="), sym("up"), 0n], [sym("call-void"), "rt_pal_munmap_raw", sym("up"), 65536n]]
+            ],
+            [sym("set!"), sym("us"), [sym("+"), sym("us"), 1n]]
+          ]
+        ],
+        [
           sym("if"),
           [sym("!="), sym("tbl"), 0n],
           [

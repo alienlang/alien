@@ -125,7 +125,10 @@
         (quad-data 0)
         ;; Lazily reserved 64 KiB TCP receive scratch regions, one per worker (src/xa_acr_reactor_tcp.aln).
         (label "acr_tcp_rbufs")
-        (quad-data 0))
+        (quad-data 0)
+        ;; Lock-free 4-slot cache of 64 KiB recvmmsg slabs (src/xa_acr_reactor_net.aln).
+        (label "acr_udp_batch_cache")
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0))
       (xa-rt-data-bclo "rt_acr_clo_unix_listen" "rt_acr_unix_listen" 1)
       (xa-rt-data-bclo "rt_acr_clo_unix_connect" "rt_acr_unix_connect" 1)
       (xa-rt-data-bclo "rt_acr_clo_unix_accept" "rt_acr_unix_accept" 1)
@@ -146,7 +149,7 @@
     "acr_tcp_fd_lock" "acr_tcp_fd_locks" "acr_tcp_fd_tbl" "acr_node_listen_claimed"
     "acr_ctrl_inited" "acr_ctrl_init_lock" "acr_ctrl_q_lock"
     "acr_ctrl_q_head" "acr_ctrl_q_tail" "acr_ctrl_q_futex" "acr_ctrl_q_len"
-    "acr_ctrl_fl_lock" "acr_ctrl_fl_head" "acr_tcp_rbufs"
+    "acr_ctrl_fl_lock" "acr_ctrl_fl_head" "acr_tcp_rbufs" "acr_udp_batch_cache"
     "rt_acr_clo_unix_listen" "rt_acr_clo_unix_connect" "rt_acr_clo_unix_accept"
     "rt_acr_clo_unix_read_line" "rt_acr_clo_unix_read_line_bounded"
     "rt_acr_clo_unix_write" "rt_acr_clo_unix_write_bounded" "rt_acr_clo_unix_close"
@@ -248,6 +251,16 @@
       (mov-rr 10 1)
       (mov-ri 0 441)
       (syscall)
+      (ret)
+      (label "rt_acr_sys_recvmmsg")
+      (mov-rr 10 1)
+      (mov-ri 0 299)
+      (syscall)
+      (ret)
+      (label "rt_acr_sys_sendmmsg")
+      (mov-rr 10 1)
+      (mov-ri 0 307)
+      (syscall)
       (ret))))
 
 ;; Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/sendmsg syscalls.
@@ -302,6 +315,14 @@
     (list 'ret)
     (list 'lbl "rt_acr_sys_epoll_pwait2")
     (list 'movz 8 441 0)
+    (list 'svc 0)
+    (list 'ret)
+    (list 'lbl "rt_acr_sys_recvmmsg")
+    (list 'movz 8 243 0)
+    (list 'svc 0)
+    (list 'ret)
+    (list 'lbl "rt_acr_sys_sendmmsg")
+    (list 'movz 8 269 0)
     (list 'svc 0)
     (list 'ret)))
 
@@ -365,7 +386,9 @@
     (list "rt_acr_sys_io_uring_setup" (list "i64" "i64") (list "i64"))
     (list "rt_acr_sys_io_uring_enter" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_sys_io_uring_register" (list "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_epoll_pwait2" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))))
+    (list "rt_acr_sys_epoll_pwait2" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_recvmmsg" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_sendmmsg" (list "i64" "i64" "i64" "i64") (list "i64"))))
 
 ;;; ============================================================================
 ;;; 4. Trusted Alien-S v2 Reactor Core Routines
@@ -666,6 +689,16 @@
     (routine "rt_acr_sys_io_uring_register" ((rfd i64) (op i64) (arg i64) (nargs i64)) -> (i64)
       (attrs noguard)
       (ret -38))
+
+    ;; recvmmsg: -ENOSYS on Apple (rt_acr_udp_recv_batch falls back to a non-blocking recvfrom loop).
+    (routine "rt_acr_sys_recvmmsg" ((fd i64) (mvec i64) (vlen i64) (fl i64) (tmo i64)) -> (i64)
+      (attrs noguard)
+      (ret -38))
+
+    ;; sendmmsg: -ENOSYS on Apple (rt_acr_udp_send_batch falls back to a non-blocking sendto loop).
+    (routine "rt_acr_sys_sendmmsg" ((fd i64) (mvec i64) (vlen i64) (fl i64)) -> (i64)
+      (attrs noguard)
+      (ret -38))
     ))
 
 ;; Return Alien-S v2 routines that replace the Linux epoll/eventfd/socket ASM stubs on Apple targets.
@@ -692,7 +725,9 @@
     (list "rt_acr_sys_splice" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_sys_io_uring_setup" (list "i64" "i64") (list "i64"))
     (list "rt_acr_sys_io_uring_enter" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
-    (list "rt_acr_sys_io_uring_register" (list "i64" "i64" "i64" "i64") (list "i64"))))
+    (list "rt_acr_sys_io_uring_register" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_recvmmsg" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_sys_sendmmsg" (list "i64" "i64" "i64" "i64") (list "i64"))))
 
 ;; Return the Apple-only reactor forms (kqueue shims) for target descriptor td, or nil for non-Apple targets.
 (def xa-acr-reactor-apple-forms-for (td)
@@ -876,6 +911,8 @@
     (list "rt_acr_udp_bind" (list "val" "val") (list "val"))
     (list "rt_acr_udp_send_to" (list "val" "val" "val" "val" "val") (list "val"))
     (list "rt_acr_udp_recv_from" (list "val" "val" "val") (list "val"))
+    (list "rt_acr_udp_recv_batch" (list "val" "val" "val" "val") (list "val"))
+    (list "rt_acr_udp_send_batch" (list "val" "val" "val" "val" "val") (list "val"))
     (list "rt_acr_udp_close" (list "val") (list "val"))
     (list "rt_acr_node_backoff" (list "i64") nil)
     (list "rt_acr_node_lock_peer" (list "i64" "i64") (list "i64"))

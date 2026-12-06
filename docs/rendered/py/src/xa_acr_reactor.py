@@ -191,6 +191,11 @@ def xa_acr_reactor_data_ir():
                 label("acr_ctrl_fl_head"),
                 quad_data(0),
                 label("acr_tcp_rbufs"),
+                quad_data(0),
+                label("acr_udp_batch_cache"),
+                quad_data(0),
+                quad_data(0),
+                quad_data(0),
                 quad_data(0)
             ))
     )
@@ -221,6 +226,7 @@ def xa_acr_reactor_data_labels():
         "acr_ctrl_fl_lock",
         "acr_ctrl_fl_head",
         "acr_tcp_rbufs",
+        "acr_udp_batch_cache",
         "rt_acr_clo_unix_listen",
         "rt_acr_clo_unix_connect",
         "rt_acr_clo_unix_accept",
@@ -338,6 +344,16 @@ def xa_acr_reactor_x64_asm_ir():
             mov_rr(10, 1),
             mov_ri(0, 441),
             syscall(),
+            ret(),
+            label("rt_acr_sys_recvmmsg"),
+            mov_rr(10, 1),
+            mov_ri(0, 299),
+            syscall(),
+            ret(),
+            label("rt_acr_sys_sendmmsg"),
+            mov_rr(10, 1),
+            mov_ri(0, 307),
+            syscall(),
             ret()
         )
     )
@@ -394,6 +410,14 @@ def xa_acr_reactor_a64_asm_ir():
         [sym("ret")],
         [sym("lbl"), "rt_acr_sys_epoll_pwait2"],
         [sym("movz"), 8, 441, 0],
+        [sym("svc"), 0],
+        [sym("ret")],
+        [sym("lbl"), "rt_acr_sys_recvmmsg"],
+        [sym("movz"), 8, 243, 0],
+        [sym("svc"), 0],
+        [sym("ret")],
+        [sym("lbl"), "rt_acr_sys_sendmmsg"],
+        [sym("movz"), 8, 269, 0],
         [sym("svc"), 0],
         [sym("ret")]
     ]
@@ -472,7 +496,9 @@ def xa_acr_reactor_asm_roots():
         ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
         ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]]
+        ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
     ]
 
 # Return static AIR (data ...) forms for reactor empty string, localhost, and fatal error message.
@@ -1093,6 +1119,35 @@ def xa_acr_reactor_apple_sys_routines():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [sym("ret"), -38]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_sys_recvmmsg",
+            [
+                [sym("fd"), sym("i64")],
+                [sym("mvec"), sym("i64")],
+                [sym("vlen"), sym("i64")],
+                [sym("fl"), sym("i64")],
+                [sym("tmo"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), -38]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_sys_sendmmsg",
+            [
+                [sym("fd"), sym("i64")],
+                [sym("mvec"), sym("i64")],
+                [sym("vlen"), sym("i64")],
+                [sym("fl"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), -38]
         ]
     ]
 
@@ -1119,7 +1174,9 @@ def xa_acr_reactor_apple_expected_sigs():
         ["rt_acr_sys_splice", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
         ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]]
+        ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
     ]
 
 # Return the Apple-only reactor forms (kqueue shims) for target descriptor td, or nil for non-Apple targets.
@@ -1310,6 +1367,8 @@ def xa_acr_reactor_net_sigs():
         ["rt_acr_udp_bind", ["val", "val"], ["val"]],
         ["rt_acr_udp_send_to", ["val", "val", "val", "val", "val"], ["val"]],
         ["rt_acr_udp_recv_from", ["val", "val", "val"], ["val"]],
+        ["rt_acr_udp_recv_batch", ["val", "val", "val", "val"], ["val"]],
+        ["rt_acr_udp_send_batch", ["val", "val", "val", "val", "val"], ["val"]],
         ["rt_acr_udp_close", ["val"], ["val"]],
         ["rt_acr_node_backoff", ["i64"], None],
         ["rt_acr_node_lock_peer", ["i64", "i64"], ["i64"]],

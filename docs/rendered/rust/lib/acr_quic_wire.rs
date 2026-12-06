@@ -1,4 +1,98 @@
-// [Alien pure view (rust) | 119 fns, 9 structs | 2 effectful]
+// [Alien pure view (rust) | 143 fns, 13 structs | 2 effectful]
+// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
+// panics past the i128 range, and an integer literal outside it is a compile error.
+pub type AlienInt = i128;
+pub fn al_int_add(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_add(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_sub(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_sub(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_mul(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_mul(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,
+// as Alien raises a type error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlienNum {
+    Int(AlienInt),
+    F64(f64),
+}
+impl From<i32> for AlienNum {
+    fn from(x: i32) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i64> for AlienNum {
+    fn from(x: i64) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i128> for AlienNum {
+    fn from(x: i128) -> Self {
+        AlienNum::Int(x)
+    }
+}
+impl From<f64> for AlienNum {
+    fn from(x: f64) -> Self {
+        AlienNum::F64(x)
+    }
+}
+impl PartialOrd for AlienNum {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        match (self, o) {
+            (AlienNum::Int(a), AlienNum::Int(b)) => a.partial_cmp(b),
+            (AlienNum::F64(a), AlienNum::F64(b)) => a.partial_cmp(b),
+            _ => panic!("Alien num comparison: cannot mix int and f64"),
+        }
+    }
+}
+impl std::fmt::Display for AlienNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AlienNum::Int(v) => write!(f, "{}", v),
+            AlienNum::F64(v) => write!(f, "{:?}", v),
+        }
+    }
+}
+pub fn al_num_from<T: Into<AlienNum>>(x: T) -> AlienNum {
+    x.into()
+}
+pub fn al_num_arith(a: AlienNum, b: AlienNum, op: char) -> AlienNum {
+    match (a, b) {
+        (AlienNum::Int(x), AlienNum::Int(y)) => AlienNum::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),
+        (AlienNum::F64(x), AlienNum::F64(y)) => AlienNum::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),
+        _ => panic!("Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)"),
+    }
+}
+pub fn al_num_add(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '+')
+}
+impl std::ops::Add for AlienNum {
+    type Output = AlienNum;
+    fn add(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '+')
+    }
+}
+pub fn al_num_sub(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '-')
+}
+impl std::ops::Sub for AlienNum {
+    type Output = AlienNum;
+    fn sub(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '-')
+    }
+}
+pub fn al_num_mul(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '*')
+}
+impl std::ops::Mul for AlienNum {
+    type Output = AlienNum;
+    fn mul(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '*')
+    }
+}
+
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +110,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic_wire {
-    // export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-buf, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-buf, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-srtt, qcong-pto-count, qcong-probes, qcong-with-bif, qcong-with-pto-count, qcong-with-probes, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag
+    // export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, pad-short-1200, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-buf, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-buf, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-recovery, qcong-srtt, qcong-rttvar, qcong-latest, qcong-pto-count, qcong-probes, qcong-w-max, qcong-w-last-max, qcong-epoch-start, qcong-origin-point, qcong-k-ms, qcong-w-est, qcong-min-rtt, qcong-curr-rtt-min, qcong-rtt-samples, qcong-css-rounds, qcong-with-cwnd, qcong-with-ssthresh, qcong-with-bif, qcong-with-recovery, qcong-with-srtt, qcong-with-rttvar, qcong-with-latest, qcong-with-pto-count, qcong-with-probes, qcong-with-w-max, qcong-with-w-last-max, qcong-with-epoch-start, qcong-with-origin-point, qcong-with-k-ms, qcong-with-w-est, qcong-with-min-rtt, qcong-with-curr-rtt-min, qcong-with-rtt-samples, qcong-with-css-rounds, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-peer-acl, qflow-peer-no-mig, qflow-local-no-mig, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qflow-with-peer-acl, qflow-with-peer-no-mig, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-cipher, qhs-cipher-pref, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, qhs-with-cipher, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag, vlq-len, vlq-decode-min, pn-encode-len, pn-decode, pn-window-add, pn-window-dup, hdrraw, hdrraw-long, hdrraw-ptype, hdrraw-dcid, hdrraw-scid, hdrraw-token, hdrraw-pnoff, hdrraw-end, parse-hdr-raw, map-keys-for, list-drop-eq, map-del-keys, map-put-val, dec-ack-raw, dec-stream-raw, dec-close-raw, dec-new-cid-raw, stream-totals-map, window-end, encode-tp-raw, streamrxres, streamrxres-err, streamrxres-msg, streamrxres-st, streamrxres-fl, stream-rx-step, streamresetres, streamresetres-err, streamresetres-msg, streamresetres-st, streamresetres-fl, streamresetres-credit, stream-reset-step, flow-credit-streams, flow-open-stream, creditres, creditres-st, creditres-fl, creditres-smax, creditres-cmax, flow-consume-credit
 
     use acr_tls as tls;
 
@@ -398,6 +492,11 @@ pub mod acr_quic_wire {
         }
     }
 
+    /// Pad a 1-RTT short-header payload so the protected datagram reaches at least 1200 bytes (RFC 9000 Section 8.2.1).
+    pub fn pad_short_1200(payload: String, dcid_len: i64, pn: i64, largest_acked: i64) -> String {
+        pad_min(payload, imax(0, al_wrap((al_wrap((1183 - dcid_len)) - pn_encode_len(pn, largest_acked)))))
+    }
+
     /// True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18).
     pub fn reserved_set(long: bool, b0: i64) -> bool {
         (!((b0 & (if al_truthy(&(long)) { 12 } else { 24 })) == 0))
@@ -457,7 +556,7 @@ pub mod acr_quic_wire {
         QStream { id, tx_buf, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered }
     }
 
-    /// RFC 9002 congestion and RTT state (nanoseconds).
+    /// RFC 9002 / RFC 9438 CUBIC congestion, HyStart++ and RTT state (nanoseconds).
     pub struct QCong {
         pub cwnd: i64,
         pub ssthresh: i64,
@@ -468,13 +567,23 @@ pub mod acr_quic_wire {
         pub latest: i64,
         pub pto_count: i64,
         pub probes: i64,
+        pub w_max: i64,
+        pub w_last_max: i64,
+        pub epoch_start: i64,
+        pub origin_point: i64,
+        pub k_ms: i64,
+        pub w_est: i64,
+        pub min_rtt: i64,
+        pub curr_rtt_min: i64,
+        pub rtt_samples: i64,
+        pub css_rounds: i64,
     }
 
-    pub fn make_qcong(cwnd: i64, ssthresh: i64, bif: i64, recovery: i64, srtt: i64, rttvar: i64, latest: i64, pto_count: i64, probes: i64) -> QCong {
-        QCong { cwnd, ssthresh, bif, recovery, srtt, rttvar, latest, pto_count, probes }
+    pub fn make_qcong(cwnd: i64, ssthresh: i64, bif: i64, recovery: i64, srtt: i64, rttvar: i64, latest: i64, pto_count: i64, probes: i64, w_max: i64, w_last_max: i64, epoch_start: i64, origin_point: i64, k_ms: i64, w_est: i64, min_rtt: i64, curr_rtt_min: i64, rtt_samples: i64, css_rounds: i64) -> QCong {
+        QCong { cwnd, ssthresh, bif, recovery, srtt, rttvar, latest, pto_count, probes, w_max, w_last_max, epoch_start, origin_point, k_ms, w_est, min_rtt, curr_rtt_min, rtt_samples, css_rounds }
     }
 
-    /// Connection flow control and stream accounting.
+    /// Connection flow control, stream accounting and migration transport parameter flags.
     pub struct QFlow {
         pub peer_max_data: i64,
         pub tx_data: i64,
@@ -494,10 +603,13 @@ pub mod acr_quic_wire {
         pub our_max_uni: i64,
         pub peer_bidi_closed: i64,
         pub peer_uni_closed: i64,
+        pub peer_acl: i64,
+        pub peer_no_mig: bool,
+        pub local_no_mig: bool,
     }
 
-    pub fn make_qflow(peer_max_data: i64, tx_data: i64, rx_max_data: i64, rx_data: i64, rx_read: i64, peer_sd_bl: i64, peer_sd_br: i64, peer_sd_uni: i64, peer_max_bidi: i64, peer_max_uni: i64, next_bidi: i64, next_uni: i64, peer_bidi_count: i64, peer_uni_count: i64, our_max_bidi: i64, our_max_uni: i64, peer_bidi_closed: i64, peer_uni_closed: i64) -> QFlow {
-        QFlow { peer_max_data, tx_data, rx_max_data, rx_data, rx_read, peer_sd_bl, peer_sd_br, peer_sd_uni, peer_max_bidi, peer_max_uni, next_bidi, next_uni, peer_bidi_count, peer_uni_count, our_max_bidi, our_max_uni, peer_bidi_closed, peer_uni_closed }
+    pub fn make_qflow(peer_max_data: i64, tx_data: i64, rx_max_data: i64, rx_data: i64, rx_read: i64, peer_sd_bl: i64, peer_sd_br: i64, peer_sd_uni: i64, peer_max_bidi: i64, peer_max_uni: i64, next_bidi: i64, next_uni: i64, peer_bidi_count: i64, peer_uni_count: i64, our_max_bidi: i64, our_max_uni: i64, peer_bidi_closed: i64, peer_uni_closed: i64, peer_acl: i64, peer_no_mig: bool, local_no_mig: bool) -> QFlow {
+        QFlow { peer_max_data, tx_data, rx_max_data, rx_data, rx_read, peer_sd_bl, peer_sd_br, peer_sd_uni, peer_max_bidi, peer_max_uni, next_bidi, next_uni, peer_bidi_count, peer_uni_count, our_max_bidi, our_max_uni, peer_bidi_closed, peer_uni_closed, peer_acl, peer_no_mig, local_no_mig }
     }
 
     /// Packet counters.
@@ -514,7 +626,7 @@ pub mod acr_quic_wire {
         QCnt { sent, recv, lost, retx, dropped, app_elic }
     }
 
-    /// Handshake secrets and progress (client steps 0..5, server steps 10..12).
+    /// Handshake secrets, progress (client steps 0..5, server steps 10..12) and negotiated TLS 1.3 cipher.
     pub struct QHs {
         pub priv_: String,
         pub pub_: String,
@@ -525,10 +637,12 @@ pub mod acr_quic_wire {
         pub s_hs: String,
         pub peer_key: String,
         pub step: i64,
+        pub cipher: i64,
+        pub cipher_pref: i64,
     }
 
-    pub fn make_qhs(priv_: String, pub_: String, random: String, transcript: String, hs_secret: String, c_hs: String, s_hs: String, peer_key: String, step: i64) -> QHs {
-        QHs { priv_, pub_, random, transcript, hs_secret, c_hs, s_hs, peer_key, step }
+    pub fn make_qhs(priv_: String, pub_: String, random: String, transcript: String, hs_secret: String, c_hs: String, s_hs: String, peer_key: String, step: i64, cipher: i64, cipher_pref: i64) -> QHs {
+        QHs { priv_, pub_, random, transcript, hs_secret, c_hs, s_hs, peer_key, step, cipher, cipher_pref }
     }
 
     /// Fresh stream with the given send and receive limits.
@@ -1099,15 +1213,21 @@ pub mod acr_quic_wire {
             (!al_truthy(&(role_ok)))) {
             None
         } else {
-            qflow_with_peer_max_uni(
-                qflow_with_peer_max_bidi(
-                    qflow_with_peer_sd_uni(
-                        qflow_with_peer_sd_br(qflow_with_peer_sd_bl(qflow_with_peer_max_data(fl, md), bl), br),
-                        uni
+            qflow_with_peer_no_mig(
+                qflow_with_peer_acl(
+                    qflow_with_peer_max_uni(
+                        qflow_with_peer_max_bidi(
+                            qflow_with_peer_sd_uni(
+                                qflow_with_peer_sd_br(qflow_with_peer_sd_bl(qflow_with_peer_max_data(fl, md), bl), br),
+                                uni
+                            ),
+                            mb
+                        ),
+                        mu
                     ),
-                    mb
+                    acl
                 ),
-                mu
+                m.contains_key(12)
             )
         }
     }
@@ -1602,6 +1722,538 @@ pub mod acr_quic_wire {
     // !caps: !io
     pub fn call_tag() -> i64 {
         sys_time_ns()
+    }
+
+    /// Minimal encoded size of v in bytes (1, 2, 4 or 8).
+    pub fn vlq_len(v: i64) -> i64 {
+        if (v < 64) {
+            1
+        } else if (v < 16384) {
+            2
+        } else if (v < 1073741824) {
+            4
+        } else {
+            8
+        }
+    }
+
+    /// Decode a minimally encoded varint at off as (value . next-offset), or nil.
+    pub fn vlq_decode_min(s: String, off: i64) -> Option<(i64, i64)> {
+        if (al_truthy(&(vlq_ok(s, off, s.len()))) && (vlq_size_at(s, off) == vlq_len(vlq_at(s, off)))) {
+            cons(vlq_at(s, off), al_wrap((off + vlq_size_at(s, off))))
+        } else {
+            None
+        }
+    }
+
+    /// Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.
+    pub fn pn_encode_len(pn: i64, largest_acked: i64) -> i64 {
+        let num = (if (largest_acked < 0) { al_wrap((pn + 1)) } else { al_wrap((pn - largest_acked)) });
+        if (num < 128) {
+            1
+        } else if (num < 32768) {
+            2
+        } else if (num < 8388608) {
+            3
+        } else {
+            4
+        }
+    }
+
+    /// Recover a full packet number from its truncated nbits encoding (RFC 9000 Appendix A.3).
+    pub fn pn_decode(largest: i64, truncated: i64, nbits: i64) -> i64 {
+        let expected = (if (largest < 0) { 0 } else { (if (largest >= vlq_ceiling()) { vlq_ceiling() } else { al_wrap((largest + 1)) }) });
+        let win = al_wrap((1 << (imax(1, imin(32, nbits)) & 63)));
+        let hwin = (win >> 1);
+        let mask = al_wrap((win - 1));
+        let cand = (al_wrap((expected - (expected & mask))) | truncated);
+        if ((cand <= al_wrap((expected - hwin))) && (cand < al_wrap((vlq_ceiling() - win)))) {
+            al_wrap((cand + win))
+        } else if ((al_wrap((cand - hwin)) > expected) && (cand >= win)) {
+            al_wrap((cand - win))
+        } else {
+            cand
+        }
+    }
+
+    /// Record pn in the received ranges (keeping the 32 most recent) and raise the replay floor past evicted ranges.
+    pub fn pn_window_add(rs: Vec<(i64, i64)>, floor: i64, pn: i64) -> (Vec<(i64, i64)>, i64) {
+        let all = ranges_add_loop(rs, pn, None);
+        let gone = drop_ranges(all, 32);
+        cons(
+            take_ranges(all, 32, None),
+            (if gone.is_none() { floor } else { imax(floor, al_wrap((head(head(gone)) + 1))) })
+        )
+    }
+
+    /// True when pn was already received or lies below the replay floor.
+    pub fn pn_window_dup(rs: Vec<(i64, i64)>, floor: i64, pn: i64) -> bool {
+        (if (pn < floor) { true } else { ranges_has(rs, pn) })
+    }
+
+    /// Parsed raw QUIC header fields before wrapping in QHdr.
+    pub struct HdrRaw {
+        pub long: bool,
+        pub ptype: i64,
+        pub dcid: String,
+        pub scid: String,
+        pub token: String,
+        pub pnoff: i64,
+        pub end: i64,
+    }
+
+    pub fn make_hdrraw(long: bool, ptype: i64, dcid: String, scid: String, token: String, pnoff: i64, end: i64) -> HdrRaw {
+        HdrRaw { long, ptype, dcid, scid, token, pnoff, end }
+    }
+
+    /// Parse the invariant and version 1 header fields of the first packet in s.
+    pub fn parse_hdr_raw(s: String, short_dcid_len: i64) -> Option<HdrRaw> {
+        let n = s.len();
+        if (n < 1) {
+            None
+        } else if ((al_at(s, 0) & 64) == 0) {
+            None
+        } else if ((al_at(s, 0) & 128) == 0) {
+            if ((short_dcid_len < 0) || (short_dcid_len > 20) || (n < al_wrap((1 + short_dcid_len)))) {
+                None
+            } else {
+                make_hdrraw(
+                    None,
+                    3,
+                    (&s[1..al_wrap((1 + short_dcid_len))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    "",
+                    "",
+                    al_wrap((1 + short_dcid_len)),
+                    n
+                )
+            }
+        } else if ((n < 7) || (!(rd32(s, 1) == 1))) {
+            None
+        } else {
+            let ptype = ((al_at(s, 0) >> 4) & 3);
+            let dl = al_at(s, 5);
+            let p1 = al_wrap((6 + dl));
+            if ((dl > 20) || (p1 >= n) || (ptype == 3)) {
+                None
+            } else {
+                let sl = al_at(s, p1);
+                let p2 = al_wrap((al_wrap((p1 + 1)) + sl));
+                if ((sl > 20) || (p2 > n)) {
+                    None
+                } else {
+                    let tk = (if (ptype == 0) { dec_lenbytes(s, p2, n) } else { cons("", p2) });
+                    if (tk.is_none() || (!(al_truthy(&(vlq_ok(s, tail(tk), n)))))) {
+                        None
+                    } else {
+                        let plen = vlq_at(s, tail(tk));
+                        let pnoff = al_wrap((tail(tk) + vlq_size_at(s, tail(tk))));
+                        if ((plen < 0) || (plen > al_wrap((n - pnoff)))) {
+                            None
+                        } else {
+                            make_hdrraw(
+                                true,
+                                ptype,
+                                (&s[6..p1] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                (&s[al_wrap((p1 + 1))..p2] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                head(tk),
+                                pnoff,
+                                al_wrap((pnoff + plen))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keys of map m whose value equals target.
+    pub fn map_keys_for<V>(m: HashMap<String, V>, ks: Vec<String>, target: V, acc: Vec<String>) -> Vec<String> {
+        if ks.is_none() {
+            acc
+        } else if (m.get(head(ks)) == target) {
+            map_keys_for(m, tail(ks), target, cons(head(ks), acc))
+        } else {
+            map_keys_for(m, tail(ks), target, acc)
+        }
+    }
+
+    /// Remove all entries equal to target from xs, preserving order.
+    pub fn list_drop_eq<V>(xs: Vec<V>, target: V, acc: Vec<V>) -> Vec<V> {
+        if xs.is_none() {
+            reverse(acc)
+        } else if (head(xs) == target) {
+            list_drop_eq(tail(xs), target, acc)
+        } else {
+            list_drop_eq(tail(xs), target, cons(head(xs), acc))
+        }
+    }
+
+    /// Delete every key in ks from map m.
+    pub fn map_del_keys<V>(m: HashMap<String, V>, ks: Vec<String>) -> HashMap<String, V> {
+        if ks.is_none() {
+            m
+        } else {
+            map_del_keys((if m.contains_key(head(ks)) { map_del(m, head(ks)) } else { m }), tail(ks))
+        }
+    }
+
+    /// Associate every key in ks with val in map m.
+    pub fn map_put_val<V>(m: HashMap<String, V>, ks: Vec<String>, val: V) -> HashMap<String, V> {
+        if ks.is_none() {
+            m
+        } else {
+            map_put_val(map_put(m, head(ks), val), tail(ks), val)
+        }
+    }
+
+    /// Decode an ACK frame body into ((delay . ranges) . next-offset), or nil.
+    pub fn dec_ack_raw(s: String, p: i64, end: i64, ecn: bool) -> Option<((i64, Vec<(i64, i64)>), i64)> {
+        let r = vlqs(s, p, end, 4, None);
+        if r.is_none() {
+            None
+        } else {
+            let vs = head(r);
+            let largest = nth(0, vs);
+            let delay = nth(1, vs);
+            let cnt = nth(2, vs);
+            let first = nth(3, vs);
+            if ((first > largest) || (cnt > 256)) {
+                None
+            } else {
+                let rr = dec_ack_ranges(s, tail(r), end, cnt, al_wrap((largest - first)), None);
+                if rr.is_none() {
+                    None
+                } else {
+                    let after = (if al_truthy(&(ecn)) { vlqs(s, tail(rr), end, 3, None) } else { cons(None, tail(rr)) });
+                    if after.is_none() {
+                        None
+                    } else {
+                        cons(cons(delay, cons(cons(largest, al_wrap((largest - first))), head(rr))), tail(after))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
+    pub fn dec_stream_raw(s: String, p: i64, end: i64, ft: i64) -> Option<(((i64, i64), (String, bool)), i64)> {
+        if (!(al_truthy(&(vlq_ok(s, p, end))))) {
+            None
+        } else {
+            let sid = vlq_at(s, p);
+            let p1 = al_wrap((p + vlq_size_at(s, p)));
+            let has_off = ((ft & 4) == 4);
+            let has_len = ((ft & 2) == 2);
+            if (al_truthy(&(has_off)) && (!(al_truthy(&(vlq_ok(s, p1, end)))))) {
+                None
+            } else {
+                let off = (if al_truthy(&(has_off)) { vlq_at(s, p1) } else { 0 });
+                let p2 = (if al_truthy(&(has_off)) { al_wrap((p1 + vlq_size_at(s, p1))) } else { p1 });
+                if (al_truthy(&(has_len)) && (!(al_truthy(&(vlq_ok(s, p2, end)))))) {
+                    None
+                } else {
+                    let n = (if al_truthy(&(has_len)) { vlq_at(s, p2) } else { al_wrap((end - p2)) });
+                    let p3 = (if al_truthy(&(has_len)) { al_wrap((p2 + vlq_size_at(s, p2))) } else { p2 });
+                    if ((n < 0) || (n > al_wrap((end - p3))) || (off > al_wrap((vlq_ceiling() - n)))) {
+                        None
+                    } else {
+                        cons(
+                            cons(
+                                cons(sid, off),
+                                cons(
+                                    (&s[p3..al_wrap((p3 + n))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                                    ((ft & 1) == 1)
+                                )
+                            ),
+                            al_wrap((p3 + n))
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
+    pub fn dec_close_raw(s: String, p: i64, end: i64, app: bool) -> Option<(((i64, i64), String), i64)> {
+        let r = vlqs(s, p, end, (if al_truthy(&(app)) { 1 } else { 2 }), None);
+        if r.is_none() {
+            None
+        } else {
+            let rs = dec_lenbytes(s, tail(r), end);
+            if rs.is_none() {
+                None
+            } else {
+                cons(
+                    cons(cons(nth(0, head(r)), (if al_truthy(&(app)) { 0 } else { nth(1, head(r)) })), head(rs)),
+                    tail(rs)
+                )
+            }
+        }
+    }
+
+    /// Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
+    /// Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
+    pub fn dec_new_cid_raw(s: String, p: i64, end: i64) -> Option<((i64, i64), ((String, String), i64))> {
+        let r = vlqs(s, p, end, 2, None);
+        if (r.is_none() || (tail(r) >= end)) {
+            None
+        } else {
+            let seq = nth(0, head(r));
+            let ret = nth(1, head(r));
+            let q = tail(r);
+            let cl = al_at(s, q);
+            let c0 = al_wrap((q + 1));
+            let c1 = al_wrap((c0 + cl));
+            let nxt = al_wrap((c1 + 16));
+            if ((seq < 1) || (ret < 0) || (ret > seq) || (cl < 1) || (cl > 20) || (nxt > end)) {
+                None
+            } else {
+                cons(
+                    cons(seq, ret),
+                    cons(
+                        cons(
+                            (&s[c0..c1] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                            (&s[c1..nxt] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        ),
+                        nxt
+                    )
+                )
+            }
+        }
+    }
+
+    /// Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+    pub fn stream_totals_map(m: HashMap<i64, QStream>, ks: Vec<i64>, b: i64, n: i64, off: i64) -> Vec<i64> {
+        if ks.is_none() {
+            vec![b, n, off]
+        } else {
+            let st = m.get(head(ks));
+            let ch = qstream_rx_chunks(st);
+            stream_totals_map(m, tail(ks), al_wrap((b + ck_bytes(ch))), al_wrap((n + ck_count(ch))), al_wrap((off + qstream_rx_off(st))))
+        }
+    }
+
+    /// Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+    pub fn window_end(consumed: i64, w: i64) -> i64 {
+        if (w > al_wrap((vlq_ceiling() - consumed))) {
+            vlq_ceiling()
+        } else {
+            al_wrap((consumed + w))
+        }
+    }
+
+    /// Encode standard RFC 9000 Section 18 transport parameters (active_connection_id_limit = 4, optional 0x0c).
+    pub fn encode_tp_raw(client: bool, odcid: String, scid: String, idle_ms: i64, max_data: i64, msd: i64, ms: i64, no_mig: bool) -> String {
+        concat((if al_truthy(&(client)) { "" } else { tp_bytes(0, odcid) }), tp_int(1, idle_ms), tp_int(3, 1452), tp_int(4, max_data), tp_int(5, msd), tp_int(6, msd), tp_int(7, msd), tp_int(8, ms), tp_int(9, ms), tp_int(10, 3), tp_int(11, 25), (if al_truthy(&(no_mig)) { tp_bytes(12, "") } else { "" }), tp_int(14, 4), tp_bytes(15, scid))
+    }
+
+    /// Result of validating and reassembling one STREAM frame against a stream and flow state (err < 0 = ok).
+    pub struct StreamRxRes {
+        pub err: i64,
+        pub msg: String,
+        pub st: QStream,
+        pub fl: QFlow,
+    }
+
+    pub fn make_streamrxres(err: i64, msg: String, st: QStream, fl: QFlow) -> StreamRxRes {
+        StreamRxRes { err, msg, st, fl }
+    }
+
+    /// Apply one STREAM frame to an existing stream with flow-control, final-size and reassembly checks.
+    pub fn stream_rx_step(st: QStream, fl: QFlow, off: i64, d: String, fin: bool) -> StreamRxRes {
+        let sid = qstream_id(st);
+        let rxfin = qstream_rx_fin(st);
+        let high = qstream_rx_high(st);
+        let end = if ((off < 0) || (off > al_wrap((qstream_rx_max(st) - d.len())))) {
+            -1
+        } else {
+            al_wrap((off + d.len()))
+        };
+        if (off < 0) {
+            make_streamrxres(7, "negative STREAM offset", st, fl)
+        } else if ((qstream_rx_reset(st) >= 0) && (off > al_wrap((rxfin - d.len())))) {
+            make_streamrxres(6, "data beyond reset final size", st, fl)
+        } else if ((qstream_rx_reset(st) >= 0) && al_truthy(&(fin)) && (!(al_wrap((off + d.len())) == rxfin))) {
+            make_streamrxres(6, "final size changed after reset", st, fl)
+        } else if (qstream_rx_reset(st) >= 0) {
+            make_streamrxres(-1, "", st, fl)
+        } else if (end < 0) {
+            make_streamrxres(3, "stream flow control exceeded", st, fl)
+        } else if ((rxfin >= 0) && (end > rxfin)) {
+            make_streamrxres(6, "data beyond final size", st, fl)
+        } else if (al_truthy(&(fin)) && (rxfin >= 0) && (!(end == rxfin))) {
+            make_streamrxres(6, "final size changed", st, fl)
+        } else if (al_truthy(&(fin)) && (end < high)) {
+            make_streamrxres(6, "final size below received data", st, fl)
+        } else {
+            let delta = imax(0, al_wrap((end - high)));
+            if (delta > al_wrap((qflow_rx_max_data(fl) - qflow_rx_data(fl)))) {
+                make_streamrxres(3, "connection flow control exceeded", st, fl)
+            } else {
+                let ins = reasm_insert(qstream_rx_chunks(st), qstream_rx_off(st), off, d, stream_chunk_cap());
+                if (!al_truthy(&(rxins_ok(ins)))) {
+                    make_streamrxres(10, "too many out-of-order stream fragments", st, fl)
+                } else {
+                    let new = rxins_data(ins);
+                    let st2 = make_qstream(
+                        sid,
+                        qstream_tx_buf(st),
+                        qstream_tx_off(st),
+                        qstream_tx_fin(st),
+                        qstream_tx_fin_sent(st),
+                        qstream_tx_max(st),
+                        qstream_tx_reset(st),
+                        rxins_chunks(ins),
+                        rxins_off(ins),
+                        rev_onto(new, qstream_rx_ready(st)),
+                        al_wrap((qstream_rx_ready_len(st) + chunks_len(new, 0))),
+                        (if al_truthy(&(fin)) { end } else { rxfin }),
+                        imax(high, end),
+                        qstream_rx_max(st),
+                        qstream_rx_read(st),
+                        -1,
+                        qstream_fin_delivered(st)
+                    );
+                    make_streamrxres(-1, "", st2, qflow_with_rx_data(fl, al_wrap((qflow_rx_data(fl) + delta))))
+                }
+            }
+        }
+    }
+
+    /// Result of validating a peer RESET_STREAM against an existing stream (err < 0 = ok, credit = bytes to return).
+    pub struct StreamResetRes {
+        pub err: i64,
+        pub msg: String,
+        pub st: QStream,
+        pub fl: QFlow,
+        pub credit: i64,
+    }
+
+    pub fn make_streamresetres(err: i64, msg: String, st: QStream, fl: QFlow, credit: i64) -> StreamResetRes {
+        StreamResetRes { err, msg, st, fl, credit }
+    }
+
+    /// Validate and apply a peer RESET_STREAM to an existing stream, returning updated state and credit delta.
+    pub fn stream_reset_step(st: QStream, fl: QFlow, code: i64, final_: i64) -> StreamResetRes {
+        let delta = imax(0, al_wrap((final_ - qstream_rx_high(st))));
+        if (qstream_rx_reset(st) >= 0) {
+            if (final_ == qstream_rx_fin(st)) {
+                make_streamresetres(-1, "", st, fl, -1)
+            } else {
+                make_streamresetres(6, "reset final size changed", st, fl, 0)
+            }
+        } else if (final_ < qstream_rx_high(st)) {
+            make_streamresetres(6, "reset final size below received data", st, fl, 0)
+        } else if ((qstream_rx_fin(st) >= 0) && (!(final_ == qstream_rx_fin(st)))) {
+            make_streamresetres(6, "reset final size changed", st, fl, 0)
+        } else if (final_ > qstream_rx_max(st)) {
+            make_streamresetres(3, "reset final size exceeds stream flow control", st, fl, 0)
+        } else if (delta > al_wrap((qflow_rx_max_data(fl) - qflow_rx_data(fl)))) {
+            make_streamresetres(3, "reset final size exceeds connection flow control", st, fl, 0)
+        } else {
+            let st2 = qstream_with_rx_chunks(
+                qstream_with_rx_ready_len(
+                    qstream_with_rx_ready(qstream_with_rx_fin(qstream_with_rx_reset(st, code), final_), None),
+                    0
+                ),
+                acr_quic_wire::ChunkTree::CkTip
+            );
+            make_streamresetres(
+                -1,
+                "",
+                st2,
+                qflow_with_rx_data(fl, al_wrap((qflow_rx_data(fl) + delta))),
+                imax(0, al_wrap((final_ - qstream_rx_read(st))))
+            )
+        }
+    }
+
+    /// Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+    pub fn flow_credit_streams(fl: QFlow, w: i64, uni: bool) -> (QFlow, i64) {
+        let closed = al_wrap((1 + (if al_truthy(&(uni)) { qflow_peer_uni_closed(fl) } else { qflow_peer_bidi_closed(fl) })));
+        let lim = (if al_truthy(&(uni)) { qflow_our_max_uni(fl) } else { qflow_our_max_bidi(fl) });
+        let fl1 = if al_truthy(&(uni)) {
+            qflow_with_peer_uni_closed(fl, closed)
+        } else {
+            qflow_with_peer_bidi_closed(fl, closed)
+        };
+        if (al_wrap((lim - closed)) >= imax(1, al_wrap(al_div(w, 2)))) {
+            cons(fl1, 0)
+        } else {
+            let nl = al_wrap((closed + w));
+            cons(
+                if al_truthy(&(uni)) {
+                    qflow_with_our_max_uni(fl1, nl)
+                } else {
+                    qflow_with_our_max_bidi(fl1, nl)
+                },
+                nl
+            )
+        }
+    }
+
+    /// Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+    pub fn flow_open_stream(fl: QFlow, client: bool, bidi: bool, rx_max: i64) -> Option<(QFlow, QStream)> {
+        let n = (if al_truthy(&(bidi)) { qflow_next_bidi(fl) } else { qflow_next_uni(fl) });
+        let lim = (if al_truthy(&(bidi)) { qflow_peer_max_bidi(fl) } else { qflow_peer_max_uni(fl) });
+        let sid = al_wrap((al_wrap((n * 4)) + al_wrap(((if al_truthy(&(client)) { 0 } else { 1 }) + (if al_truthy(&(bidi)) { 0 } else { 2 })))));
+        if (n >= lim) {
+            None
+        } else {
+            cons(
+                if al_truthy(&(bidi)) {
+                    qflow_with_next_bidi(fl, al_wrap((n + 1)))
+                } else {
+                    qflow_with_next_uni(fl, al_wrap((n + 1)))
+                },
+                new_stream(sid, (if al_truthy(&(bidi)) { qflow_peer_sd_br(fl) } else { qflow_peer_sd_uni(fl) }), (if al_truthy(&(bidi)) { rx_max } else { 0 }))
+            )
+        }
+    }
+
+    /// Result of advancing stream and connection receive windows after consuming n bytes (0 = no update).
+    pub struct CreditRes {
+        pub st: QStream,
+        pub fl: QFlow,
+        pub smax: i64,
+        pub cmax: i64,
+    }
+
+    pub fn make_creditres(st: QStream, fl: QFlow, smax: i64, cmax: i64) -> CreditRes {
+        CreditRes { st, fl, smax, cmax }
+    }
+
+    /// Advance stream and connection receive windows after consuming n bytes, returning updated state and new limits.
+    pub fn flow_consume_credit(st: QStream, fl: QFlow, w: i64, cw: i64, n: i64) -> CreditRes {
+        let read = al_wrap((qstream_rx_read(st) + n));
+        let smax = window_end(read, w);
+        let bump = (
+            (qstream_rx_fin(st) < 0) &&
+            (
+                (al_wrap((qstream_rx_max(st) - read)) < imax(1, al_wrap(al_div(w, 2)))) &&
+                (smax > qstream_rx_max(st))
+            )
+        );
+        let st2 = qstream_with_rx_max(
+            qstream_with_rx_read(st, read),
+            (if al_truthy(&(bump)) { smax } else { qstream_rx_max(st) })
+        );
+        let tot = al_wrap((qflow_rx_read(fl) + n));
+        let cmax = window_end(tot, cw);
+        let cbump = (
+            (al_wrap((qflow_rx_max_data(fl) - tot)) < imax(1, al_wrap(al_div(cw, 2)))) &&
+            (cmax > qflow_rx_max_data(fl))
+        );
+        let fl2 = qflow_with_rx_max_data(
+            qflow_with_rx_read(fl, tot),
+            (if al_truthy(&(cbump)) { cmax } else { qflow_rx_max_data(fl) })
+        );
+        make_creditres(
+            st2,
+            fl2,
+            (if al_truthy(&(bump)) { smax } else { 0 }),
+            (if al_truthy(&(cbump)) { cmax } else { 0 })
+        )
     }
 
 }

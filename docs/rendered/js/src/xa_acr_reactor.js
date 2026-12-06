@@ -158,6 +158,11 @@ function xaAcrReactorDataIr() {
         label("acr_ctrl_fl_head"),
         quadData(0n),
         label("acr_tcp_rbufs"),
+        quadData(0n),
+        label("acr_udp_batch_cache"),
+        quadData(0n),
+        quadData(0n),
+        quadData(0n),
         quadData(0n)
       );
       const __th_2 = xaRtDataBclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1n, __th_1);
@@ -200,6 +205,7 @@ function xaAcrReactorDataLabels() {
     "acr_ctrl_fl_lock",
     "acr_ctrl_fl_head",
     "acr_tcp_rbufs",
+    "acr_udp_batch_cache",
     "rt_acr_clo_unix_listen",
     "rt_acr_clo_unix_connect",
     "rt_acr_clo_unix_accept",
@@ -329,6 +335,16 @@ function xaAcrReactorX64AsmIr() {
       movRr(10n, 1n),
       movRi(0n, 441n),
       syscall(),
+      ret(),
+      label("rt_acr_sys_recvmmsg"),
+      movRr(10n, 1n),
+      movRi(0n, 299n),
+      syscall(),
+      ret(),
+      label("rt_acr_sys_sendmmsg"),
+      movRr(10n, 1n),
+      movRi(0n, 307n),
+      syscall(),
       ret()
     )
   );
@@ -388,6 +404,14 @@ function xaAcrReactorA64AsmIr() {
     [sym("ret")],
     [sym("lbl"), "rt_acr_sys_epoll_pwait2"],
     [sym("movz"), 8n, 441n, 0n],
+    [sym("svc"), 0n],
+    [sym("ret")],
+    [sym("lbl"), "rt_acr_sys_recvmmsg"],
+    [sym("movz"), 8n, 243n, 0n],
+    [sym("svc"), 0n],
+    [sym("ret")],
+    [sym("lbl"), "rt_acr_sys_sendmmsg"],
+    [sym("movz"), 8n, 269n, 0n],
     [sym("svc"), 0n],
     [sym("ret")]
   ];
@@ -479,7 +503,9 @@ function xaAcrReactorAsmRoots() {
     ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
     ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]]
+    ["rt_acr_sys_epoll_pwait2", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
   ];
 }
 
@@ -1129,6 +1155,35 @@ function xaAcrReactorAppleSysRoutines() {
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_sys_recvmmsg",
+      [
+        [sym("fd"), sym("i64")],
+        [sym("mvec"), sym("i64")],
+        [sym("vlen"), sym("i64")],
+        [sym("fl"), sym("i64")],
+        [sym("tmo"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_sys_sendmmsg",
+      [
+        [sym("fd"), sym("i64")],
+        [sym("mvec"), sym("i64")],
+        [sym("vlen"), sym("i64")],
+        [sym("fl"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), -38n]
     ]
   ];
 }
@@ -1157,7 +1212,9 @@ function xaAcrReactorAppleExpectedSigs() {
     ["rt_acr_sys_splice", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
     ["rt_acr_sys_io_uring_setup", ["i64", "i64"], ["i64"]],
     ["rt_acr_sys_io_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]]
+    ["rt_acr_sys_io_uring_register", ["i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_sys_recvmmsg", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_sys_sendmmsg", ["i64", "i64", "i64", "i64"], ["i64"]]
   ];
 }
 
@@ -1355,6 +1412,8 @@ function xaAcrReactorNetSigs() {
     ["rt_acr_udp_bind", ["val", "val"], ["val"]],
     ["rt_acr_udp_send_to", ["val", "val", "val", "val", "val"], ["val"]],
     ["rt_acr_udp_recv_from", ["val", "val", "val"], ["val"]],
+    ["rt_acr_udp_recv_batch", ["val", "val", "val", "val"], ["val"]],
+    ["rt_acr_udp_send_batch", ["val", "val", "val", "val", "val"], ["val"]],
     ["rt_acr_udp_close", ["val"], ["val"]],
     ["rt_acr_node_backoff", ["i64"], null],
     ["rt_acr_node_lock_peer", ["i64", "i64"], ["i64"]],

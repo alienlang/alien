@@ -8,7 +8,7 @@
   (export
     b1 be32 rd24 rd32 be-int zeros xor-bytes ct-eq imin imax hex-loop unhex hexc vlq-ceiling vlq-encode vlq
     vlq-size-at vlq-ok vlq-at vlq-decode vlqs pn-bytes enc-ack max-stream-count zero-run stream-count-at
-    dec-ack-ranges dec-lenbytes pn-nonce hp-mask pad-min reserved-set QSent make-qsent qsent-pn qsent-time
+    dec-ack-ranges dec-lenbytes pn-nonce hp-mask pad-min pad-short-1200 reserved-set QSent make-qsent qsent-pn qsent-time
     qsent-size qsent-frames ChunkTree CkTip SentTree SnTip QStream make-qstream qstream-id qstream-tx-buf
     qstream-tx-off qstream-tx-fin qstream-tx-fin-sent qstream-tx-max qstream-tx-reset qstream-rx-chunks
     qstream-rx-off qstream-rx-ready qstream-rx-ready-len qstream-rx-fin qstream-rx-high qstream-rx-max
@@ -16,25 +16,41 @@
     qstream-with-tx-fin qstream-with-tx-fin-sent qstream-with-tx-max qstream-with-tx-reset
     qstream-with-rx-chunks qstream-with-rx-ready qstream-with-rx-ready-len qstream-with-rx-fin
     qstream-with-rx-max qstream-with-rx-read qstream-with-rx-reset qstream-with-fin-delivered QCong
-    make-qcong qcong-cwnd qcong-ssthresh qcong-bif qcong-srtt qcong-pto-count qcong-probes qcong-with-bif
-    qcong-with-pto-count qcong-with-probes QFlow make-qflow qflow-peer-max-data qflow-tx-data
+    make-qcong qcong-cwnd qcong-ssthresh qcong-bif qcong-recovery qcong-srtt qcong-rttvar qcong-latest
+    qcong-pto-count qcong-probes qcong-w-max qcong-w-last-max qcong-epoch-start qcong-origin-point
+    qcong-k-ms qcong-w-est qcong-min-rtt qcong-curr-rtt-min qcong-rtt-samples qcong-css-rounds
+    qcong-with-cwnd qcong-with-ssthresh qcong-with-bif qcong-with-recovery qcong-with-srtt
+    qcong-with-rttvar qcong-with-latest qcong-with-pto-count qcong-with-probes
+    qcong-with-w-max qcong-with-w-last-max qcong-with-epoch-start qcong-with-origin-point
+    qcong-with-k-ms qcong-with-w-est qcong-with-min-rtt qcong-with-curr-rtt-min
+    qcong-with-rtt-samples qcong-with-css-rounds QFlow make-qflow qflow-peer-max-data qflow-tx-data
     qflow-rx-max-data qflow-rx-data qflow-rx-read qflow-peer-sd-bl qflow-peer-sd-br qflow-peer-sd-uni
     qflow-peer-max-bidi qflow-peer-max-uni qflow-next-bidi qflow-next-uni qflow-peer-bidi-count
     qflow-peer-uni-count qflow-our-max-bidi qflow-our-max-uni qflow-peer-bidi-closed qflow-peer-uni-closed
+    qflow-peer-acl qflow-peer-no-mig qflow-local-no-mig
     qflow-with-peer-max-data qflow-with-tx-data qflow-with-rx-max-data qflow-with-rx-data qflow-with-rx-read
     qflow-with-peer-max-bidi qflow-with-peer-max-uni qflow-with-next-bidi qflow-with-next-uni
     qflow-with-peer-bidi-count qflow-with-peer-uni-count qflow-with-our-max-bidi qflow-with-our-max-uni
-    qflow-with-peer-bidi-closed qflow-with-peer-uni-closed QCnt make-qcnt qcnt-sent qcnt-recv qcnt-lost
+    qflow-with-peer-bidi-closed qflow-with-peer-uni-closed qflow-with-peer-acl qflow-with-peer-no-mig QCnt make-qcnt qcnt-sent qcnt-recv qcnt-lost
     qcnt-retx qcnt-dropped qcnt-app-elic qcnt-with-sent qcnt-with-recv qcnt-with-lost qcnt-with-retx
     qcnt-with-dropped qcnt-with-app-elic QHs make-qhs qhs-priv qhs-pub qhs-random qhs-transcript
-    qhs-hs-secret qhs-c-hs qhs-s-hs qhs-peer-key qhs-step qhs-with-transcript qhs-with-hs-secret
-    qhs-with-c-hs qhs-with-s-hs qhs-with-peer-key qhs-with-step new-stream seed-bytes random-seed sent-bytes
+    qhs-hs-secret qhs-c-hs qhs-s-hs qhs-peer-key qhs-step qhs-cipher qhs-cipher-pref
+    qhs-with-transcript qhs-with-hs-secret qhs-with-c-hs qhs-with-s-hs qhs-with-peer-key
+    qhs-with-step qhs-with-cipher new-stream seed-bytes random-seed sent-bytes
     take-ranges ranges-add-loop drop-ranges ranges-has RxIns rxins-chunks rxins-off rxins-data rxins-ok
     stream-chunk-cap crypto-chunk-cap ck-count ck-bytes reasm-insert chunks-len rev-onto tp-int tp-bytes
     decode-tp peer-tp-flow hs-wrap hs-secrets ap-secrets finished-mac cv-content alpn-bytes sn-count sn-tmax
     sn-put sn-get sn-min sn-drop-min sn-del sn-range-desc sn-all loss-delay pto-period rtt-update cc-on-ack
     cc-on-loss acked-packets lost-packets loss-deadline-loop dl-min uni-sid stream-sendable drop-sid
-    max-path-resps pn-sum max-pkt deadline-after max-server-conns dgram-dcid call-tag)
+    max-path-resps pn-sum max-pkt deadline-after max-server-conns dgram-dcid call-tag
+    vlq-len vlq-decode-min pn-encode-len pn-decode pn-window-add pn-window-dup
+    HdrRaw hdrraw-long hdrraw-ptype hdrraw-dcid hdrraw-scid hdrraw-token hdrraw-pnoff hdrraw-end
+    parse-hdr-raw map-keys-for list-drop-eq map-del-keys map-put-val
+    dec-ack-raw dec-stream-raw dec-close-raw dec-new-cid-raw stream-totals-map window-end encode-tp-raw
+    StreamRxRes streamrxres-err streamrxres-msg streamrxres-st streamrxres-fl stream-rx-step
+    StreamResetRes streamresetres-err streamresetres-msg streamresetres-st streamresetres-fl streamresetres-credit
+    stream-reset-step flow-credit-streams flow-open-stream
+    CreditRes creditres-st creditres-fl creditres-smax creditres-cmax flow-consume-credit)
   (import acr_tls :as tls)
 
   ;; ==========================================================================
@@ -255,6 +271,10 @@
   (def pad-min ((payload str) (n i64)) -> str
     (if (fx>= (len payload) n) payload (cat payload (zeros (fx- n (len payload))))))
 
+  ;; Pad a 1-RTT short-header payload so the protected datagram reaches at least 1200 bytes (RFC 9000 Section 8.2.1).
+  (def pad-short-1200 ((payload str) (dcid-len i64) (pn i64) (largest-acked i64)) -> str
+    (pad-min payload (imax 0 (fx- (fx- 1183 dcid-len) (pn-encode-len pn largest-acked)))))
+
   ;; True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18).
   (def reserved-set ((long bool) (b0 i64)) -> bool (not (fx= (fxand b0 (if long 12 24)) 0)))
 
@@ -284,25 +304,28 @@
     (rx-chunks ChunkTree) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
     (rx-high i64) (rx-max i64) (rx-read i64) (rx-reset i64) (fin-delivered bool))
 
-  ;; RFC 9002 congestion and RTT state (nanoseconds).
+  ;; RFC 9002 / RFC 9438 CUBIC congestion, HyStart++ and RTT state (nanoseconds).
   (struct QCong
     (cwnd i64) (ssthresh i64) (bif i64) (recovery i64) (srtt i64) (rttvar i64) (latest i64)
-    (pto-count i64) (probes i64))
+    (pto-count i64) (probes i64)
+    (w-max i64) (w-last-max i64) (epoch-start i64) (origin-point i64) (k-ms i64) (w-est i64)
+    (min-rtt i64) (curr-rtt-min i64) (rtt-samples i64) (css-rounds i64))
 
-  ;; Connection flow control and stream accounting.
+  ;; Connection flow control, stream accounting and migration transport parameter flags.
   (struct QFlow
     (peer-max-data i64) (tx-data i64) (rx-max-data i64) (rx-data i64) (rx-read i64)
     (peer-sd-bl i64) (peer-sd-br i64) (peer-sd-uni i64) (peer-max-bidi i64) (peer-max-uni i64)
     (next-bidi i64) (next-uni i64) (peer-bidi-count i64) (peer-uni-count i64)
-    (our-max-bidi i64) (our-max-uni i64) (peer-bidi-closed i64) (peer-uni-closed i64))
+    (our-max-bidi i64) (our-max-uni i64) (peer-bidi-closed i64) (peer-uni-closed i64)
+    (peer-acl i64) (peer-no-mig bool) (local-no-mig bool))
 
   ;; Packet counters.
   (struct QCnt (sent i64) (recv i64) (lost i64) (retx i64) (dropped i64) (app-elic i64))
 
-  ;; Handshake secrets and progress (client steps 0..5, server steps 10..12).
+  ;; Handshake secrets, progress (client steps 0..5, server steps 10..12) and negotiated TLS 1.3 cipher.
   (struct QHs
     (priv str) (pub str) (random str) (transcript str) (hs-secret str) (c-hs str) (s-hs str)
-    (peer-key str) (step i64))
+    (peer-key str) (step i64) (cipher i64) (cipher-pref i64))
 
   ;; Fresh stream with the given send and receive limits.
   (def new-stream ((sid i64) (tx-max i64) (rx-max i64)) -> QStream
@@ -583,9 +606,13 @@
                     (fx< mb 0) (fx< mu 0)
                     (fx< ade 0) (fx> ade 20) (fx< mad 0) (fx>= mad 16384) (fx< acl 2))))
       (if (or bad (not cid-ok) (not odcid-ok) (not role-ok)) nil
-        (qflow-with-peer-max-uni (qflow-with-peer-max-bidi (qflow-with-peer-sd-uni
-                                   (qflow-with-peer-sd-br (qflow-with-peer-sd-bl (qflow-with-peer-max-data fl md) bl) br)
-                                   uni) mb) mu))))
+        (qflow-with-peer-no-mig
+          (qflow-with-peer-acl
+            (qflow-with-peer-max-uni (qflow-with-peer-max-bidi (qflow-with-peer-sd-uni
+                                       (qflow-with-peer-sd-br (qflow-with-peer-sd-bl (qflow-with-peer-max-data fl md) bl) br)
+                                       uni) mb) mu)
+            acl)
+          (has m 12)))))
 
   ;; Frame one handshake message as type, 24-bit length and body.
   (def hs-wrap ((mt i64) (body str)) -> str (cat (b1 mt) (be24 (len body)) body))
@@ -844,4 +871,262 @@
       (t (sub d 6 (fx+ 6 (byte d 5))))))
 
   ;; Unique tag for correlating one call with its reply.
-  (def call-tag () -> i64 !io (sys-time-ns)))
+  (def call-tag () -> i64 !io (sys-time-ns))
+
+  ;; Minimal encoded size of v in bytes (1, 2, 4 or 8).
+  (def vlq-len ((v i64)) -> i64
+    (cond ((fx< v 64) 1) ((fx< v 16384) 2) ((fx< v 1073741824) 4) (t 8)))
+
+  ;; Decode a minimally encoded varint at off as (value . next-offset), or nil.
+  (def vlq-decode-min ((s str) (off i64)) -> (? (pair i64 i64))
+    (if (and (vlq-ok s off (len s)) (fx= (vlq-size-at s off) (vlq-len (vlq-at s off))))
+      (cons (vlq-at s off) (fx+ off (vlq-size-at s off)))
+      nil))
+
+  ;; Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.
+  (def pn-encode-len ((pn i64) (largest-acked i64)) -> i64
+    (let ((num (if (fx< largest-acked 0) (fx+ pn 1) (fx- pn largest-acked))))
+      (cond ((fx< num 128) 1) ((fx< num 32768) 2) ((fx< num 8388608) 3) (t 4))))
+
+  ;; Recover a full packet number from its truncated nbits encoding (RFC 9000 Appendix A.3).
+  (def pn-decode ((largest i64) (truncated i64) (nbits i64)) -> i64
+    (let* ((expected (cond ((fx< largest 0) 0) ((fx>= largest (vlq-ceiling)) (vlq-ceiling)) (t (fx+ largest 1))))
+           (win (fxshl 1 (imax 1 (imin 32 nbits))))
+           (hwin (fxshr win 1))
+           (mask (fx- win 1))
+           (cand (fxor (fx- expected (fxand expected mask)) truncated)))
+      (cond
+        ((and (fx<= cand (fx- expected hwin)) (fx< cand (fx- (vlq-ceiling) win))) (fx+ cand win))
+        ((and (fx> (fx- cand hwin) expected) (fx>= cand win)) (fx- cand win))
+        (t cand))))
+
+  ;; Record pn in the received ranges (keeping the 32 most recent) and raise the replay floor past evicted ranges.
+  (def pn-window-add ((rs (list (pair i64 i64))) (floor i64) (pn i64)) -> (pair (list (pair i64 i64)) i64)
+    (let* ((all (ranges-add-loop rs pn nil))
+           (gone (drop-ranges all 32)))
+      (cons (take-ranges all 32 nil) (if (null gone) floor (imax floor (fx+ (car (car gone)) 1))))))
+
+  ;; True when pn was already received or lies below the replay floor.
+  (def pn-window-dup ((rs (list (pair i64 i64))) (floor i64) (pn i64)) -> bool
+    (or (fx< pn floor) (ranges-has rs pn)))
+
+  ;; Parsed raw QUIC header fields before wrapping in QHdr.
+  (struct HdrRaw (long bool) (ptype i64) (dcid str) (scid str) (token str) (pnoff i64) (end i64))
+
+  ;; Parse the invariant and version 1 header fields of the first packet in s.
+  (def parse-hdr-raw ((s str) (short-dcid-len i64)) -> (? HdrRaw)
+    (let ((n (len s)))
+      (cond
+        ((fx< n 1) nil)
+        ((fx= (fxand (byte s 0) 64) 0) nil)
+        ((fx= (fxand (byte s 0) 128) 0)
+         (if (or (fx< short-dcid-len 0) (fx> short-dcid-len 20) (fx< n (fx+ 1 short-dcid-len))) nil
+           (make-hdrraw nil 3 (sub s 1 (fx+ 1 short-dcid-len)) "" "" (fx+ 1 short-dcid-len) n)))
+        ((or (fx< n 7) (not (fx= (rd32 s 1) 1))) nil)
+        (t
+         (let* ((ptype (fxand (fxshr (byte s 0) 4) 3))
+                (dl (byte s 5))
+                (p1 (fx+ 6 dl)))
+           (if (or (fx> dl 20) (fx>= p1 n) (fx= ptype 3)) nil
+             (let* ((sl (byte s p1))
+                    (p2 (fx+ (fx+ p1 1) sl)))
+               (if (or (fx> sl 20) (fx> p2 n)) nil
+                 (let ((tk (if (fx= ptype 0) (dec-lenbytes s p2 n) (cons "" p2))))
+                   (if (or (null tk) (not (vlq-ok s (cdr tk) n))) nil
+                     (let* ((plen (vlq-at s (cdr tk)))
+                            (pnoff (fx+ (cdr tk) (vlq-size-at s (cdr tk)))))
+                       (if (or (fx< plen 0) (fx> plen (fx- n pnoff))) nil
+                         (make-hdrraw t ptype (sub s 6 p1) (sub s (fx+ p1 1) p2) (car tk) pnoff
+                                      (fx+ pnoff plen))))))))))))))
+
+  ;; Keys of map m whose value equals target.
+  (def (map-keys-for v) ((m (map str v)) (ks (list str)) (target v) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((equal (get m (car ks)) target) (map-keys-for m (cdr ks) target (cons (car ks) acc)))
+      (t (map-keys-for m (cdr ks) target acc))))
+
+  ;; Remove all entries equal to target from xs, preserving order.
+  (def (list-drop-eq v) ((xs (list v)) (target v) (acc (list v))) -> (list v)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) target) (list-drop-eq (cdr xs) target acc))
+      (t (list-drop-eq (cdr xs) target (cons (car xs) acc)))))
+
+  ;; Delete every key in ks from map m.
+  (def (map-del-keys v) ((m (map str v)) (ks (list str))) -> (map str v)
+    (if (null ks) m (map-del-keys (if (has m (car ks)) (del m (car ks)) m) (cdr ks))))
+
+  ;; Associate every key in ks with val in map m.
+  (def (map-put-val v) ((m (map str v)) (ks (list str)) (val v)) -> (map str v)
+    (if (null ks) m (map-put-val (put m (car ks) val) (cdr ks) val)))
+
+  ;; Decode an ACK frame body into ((delay . ranges) . next-offset), or nil.
+  (def dec-ack-raw ((s str) (p i64) (end i64) (ecn bool)) -> (? (pair (pair i64 (list (pair i64 i64))) i64))
+    (let ((r (vlqs s p end 4 nil)))
+      (if (null r) nil
+        (let* ((vs (car r))
+               (largest (nth 0 vs))
+               (delay (nth 1 vs))
+               (cnt (nth 2 vs))
+               (first (nth 3 vs)))
+          (if (or (fx> first largest) (fx> cnt 256)) nil
+            (let ((rr (dec-ack-ranges s (cdr r) end cnt (fx- largest first) nil)))
+              (if (null rr) nil
+                (let ((after (if ecn (vlqs s (cdr rr) end 3 nil) (cons nil (cdr rr)))))
+                  (if (null after) nil
+                    (cons (cons delay (cons (cons largest (fx- largest first)) (car rr))) (cdr after)))))))))))
+
+  ;; Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
+  (def dec-stream-raw ((s str) (p i64) (end i64) (ft i64))
+    -> (? (pair (pair (pair i64 i64) (pair str bool)) i64))
+    (if (not (vlq-ok s p end)) nil
+      (let* ((sid (vlq-at s p))
+             (p1 (fx+ p (vlq-size-at s p)))
+             (has-off (fx= (fxand ft 4) 4))
+             (has-len (fx= (fxand ft 2) 2)))
+        (if (and has-off (not (vlq-ok s p1 end))) nil
+          (let* ((off (if has-off (vlq-at s p1) 0))
+                 (p2 (if has-off (fx+ p1 (vlq-size-at s p1)) p1)))
+            (if (and has-len (not (vlq-ok s p2 end))) nil
+              (let* ((n (if has-len (vlq-at s p2) (fx- end p2)))
+                     (p3 (if has-len (fx+ p2 (vlq-size-at s p2)) p2)))
+                (if (or (fx< n 0) (fx> n (fx- end p3)) (fx> off (fx- (vlq-ceiling) n))) nil
+                  (cons (cons (cons sid off) (cons (sub s p3 (fx+ p3 n)) (fx= (fxand ft 1) 1))) (fx+ p3 n))))))))))
+
+  ;; Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
+  (def dec-close-raw ((s str) (p i64) (end i64) (app bool)) -> (? (pair (pair (pair i64 i64) str) i64))
+    (let ((r (vlqs s p end (if app 1 2) nil)))
+      (if (null r) nil
+        (let ((rs (dec-lenbytes s (cdr r) end)))
+          (if (null rs) nil
+            (cons (cons (cons (nth 0 (car r)) (if app 0 (nth 1 (car r)))) (car rs)) (cdr rs)))))))
+
+  ;; Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
+  ;; Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
+  (def dec-new-cid-raw ((s str) (p i64) (end i64))
+    -> (? (pair (pair i64 i64) (pair (pair str str) i64)))
+    (let ((r (vlqs s p end 2 nil)))
+      (if (or (null r) (fx>= (cdr r) end)) nil
+        (let* ((seq (nth 0 (car r)))
+               (ret (nth 1 (car r)))
+               (q (cdr r))
+               (cl (byte s q))
+               (c0 (fx+ q 1))
+               (c1 (fx+ c0 cl))
+               (nxt (fx+ c1 16)))
+          (if (or (fx< seq 1) (fx< ret 0) (fx> ret seq) (fx< cl 1) (fx> cl 20) (fx> nxt end)) nil
+            (cons (cons seq ret) (cons (cons (sub s c0 c1) (sub s c1 nxt)) nxt)))))))
+
+  ;; Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+  (def stream-totals-map ((m (map i64 QStream)) (ks (list i64)) (b i64) (n i64) (off i64)) -> (list i64)
+    (if (null ks) (list b n off)
+      (let* ((st (get m (car ks)))
+             (ch (qstream-rx-chunks st)))
+        (stream-totals-map m (cdr ks) (fx+ b (ck-bytes ch)) (fx+ n (ck-count ch)) (fx+ off (qstream-rx-off st))))))
+
+  ;; Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+  (def window-end ((consumed i64) (w i64)) -> i64
+    (if (fx> w (fx- (vlq-ceiling) consumed)) (vlq-ceiling) (fx+ consumed w)))
+
+  ;; Encode standard RFC 9000 Section 18 transport parameters (active_connection_id_limit = 4, optional 0x0c).
+  (def encode-tp-raw ((client bool) (odcid str) (scid str) (idle-ms i64) (max-data i64) (msd i64) (ms i64)
+                      (no-mig bool)) -> str
+    (cat (if client "" (tp-bytes 0 odcid))
+         (tp-int 1 idle-ms) (tp-int 3 1452)
+         (tp-int 4 max-data) (tp-int 5 msd) (tp-int 6 msd) (tp-int 7 msd)
+         (tp-int 8 ms) (tp-int 9 ms) (tp-int 10 3) (tp-int 11 25)
+         (if no-mig (tp-bytes 12 "") "")
+         (tp-int 14 4) (tp-bytes 15 scid)))
+
+  ;; Result of validating and reassembling one STREAM frame against a stream and flow state (err < 0 = ok).
+  (struct StreamRxRes (err i64) (msg str) (st QStream) (fl QFlow))
+
+  ;; Apply one STREAM frame to an existing stream with flow-control, final-size and reassembly checks.
+  (def stream-rx-step ((st QStream) (fl QFlow) (off i64) (d str) (fin bool)) -> StreamRxRes
+    (let* ((sid (qstream-id st))
+           (rxfin (qstream-rx-fin st))
+           (high (qstream-rx-high st))
+           (end (if (or (fx< off 0) (fx> off (fx- (qstream-rx-max st) (len d)))) -1 (fx+ off (len d)))))
+      (cond
+        ((fx< off 0) (make-streamrxres 7 "negative STREAM offset" st fl))
+        ((and (fx>= (qstream-rx-reset st) 0) (fx> off (fx- rxfin (len d))))
+         (make-streamrxres 6 "data beyond reset final size" st fl))
+        ((and (fx>= (qstream-rx-reset st) 0) fin (not (fx= (fx+ off (len d)) rxfin)))
+         (make-streamrxres 6 "final size changed after reset" st fl))
+        ((fx>= (qstream-rx-reset st) 0) (make-streamrxres -1 "" st fl))
+        ((fx< end 0) (make-streamrxres 3 "stream flow control exceeded" st fl))
+        ((and (fx>= rxfin 0) (fx> end rxfin)) (make-streamrxres 6 "data beyond final size" st fl))
+        ((and fin (fx>= rxfin 0) (not (fx= end rxfin))) (make-streamrxres 6 "final size changed" st fl))
+        ((and fin (fx< end high)) (make-streamrxres 6 "final size below received data" st fl))
+        (t
+         (let ((delta (imax 0 (fx- end high))))
+           (if (fx> delta (fx- (qflow-rx-max-data fl) (qflow-rx-data fl)))
+             (make-streamrxres 3 "connection flow control exceeded" st fl)
+             (let ((ins (reasm-insert (qstream-rx-chunks st) (qstream-rx-off st) off d (stream-chunk-cap))))
+               (if (not (rxins-ok ins)) (make-streamrxres 10 "too many out-of-order stream fragments" st fl)
+                 (let* ((new (rxins-data ins))
+                        (st2 (make-qstream sid (qstream-tx-buf st) (qstream-tx-off st) (qstream-tx-fin st)
+                                           (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
+                                           (rxins-chunks ins) (rxins-off ins) (rev-onto new (qstream-rx-ready st))
+                                           (fx+ (qstream-rx-ready-len st) (chunks-len new 0)) (if fin end rxfin)
+                                           (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
+                                           (qstream-fin-delivered st))))
+                   (make-streamrxres -1 "" st2 (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))))))))))))
+
+  ;; Result of validating a peer RESET_STREAM against an existing stream (err < 0 = ok, credit = bytes to return).
+  (struct StreamResetRes (err i64) (msg str) (st QStream) (fl QFlow) (credit i64))
+
+  ;; Validate and apply a peer RESET_STREAM to an existing stream, returning updated state and credit delta.
+  (def stream-reset-step ((st QStream) (fl QFlow) (code i64) (final i64)) -> StreamResetRes
+    (let ((delta (imax 0 (fx- final (qstream-rx-high st)))))
+      (cond
+        ((fx>= (qstream-rx-reset st) 0)
+         (if (fx= final (qstream-rx-fin st)) (make-streamresetres -1 "" st fl -1)
+           (make-streamresetres 6 "reset final size changed" st fl 0)))
+        ((fx< final (qstream-rx-high st)) (make-streamresetres 6 "reset final size below received data" st fl 0))
+        ((and (fx>= (qstream-rx-fin st) 0) (not (fx= final (qstream-rx-fin st))))
+         (make-streamresetres 6 "reset final size changed" st fl 0))
+        ((fx> final (qstream-rx-max st)) (make-streamresetres 3 "reset final size exceeds stream flow control" st fl 0))
+        ((fx> delta (fx- (qflow-rx-max-data fl) (qflow-rx-data fl)))
+         (make-streamresetres 3 "reset final size exceeds connection flow control" st fl 0))
+        (t
+         (let ((st2 (qstream-with-rx-chunks (qstream-with-rx-ready-len (qstream-with-rx-ready (qstream-with-rx-fin
+                                                                                               (qstream-with-rx-reset st code) final) nil) 0)
+                      (CkTip))))
+           (make-streamresetres -1 "" st2 (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))
+             (imax 0 (fx- final (qstream-rx-read st)))))))))
+
+  ;; Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+  (def flow-credit-streams ((fl QFlow) (w i64) (uni bool)) -> (pair QFlow i64)
+    (let* ((closed (fx+ 1 (if uni (qflow-peer-uni-closed fl) (qflow-peer-bidi-closed fl))))
+           (lim (if uni (qflow-our-max-uni fl) (qflow-our-max-bidi fl)))
+           (fl1 (if uni (qflow-with-peer-uni-closed fl closed) (qflow-with-peer-bidi-closed fl closed))))
+      (if (fx>= (fx- lim closed) (imax 1 (fx/ w 2))) (cons fl1 0)
+        (let ((nl (fx+ closed w)))
+          (cons (if uni (qflow-with-our-max-uni fl1 nl) (qflow-with-our-max-bidi fl1 nl)) nl)))))
+
+  ;; Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+  (def flow-open-stream ((fl QFlow) (client bool) (bidi bool) (rx-max i64)) -> (? (pair QFlow QStream))
+    (let* ((n (if bidi (qflow-next-bidi fl) (qflow-next-uni fl)))
+           (lim (if bidi (qflow-peer-max-bidi fl) (qflow-peer-max-uni fl)))
+           (sid (fx+ (fx* n 4) (fx+ (if client 0 1) (if bidi 0 2)))))
+      (if (fx>= n lim) nil
+        (cons (if bidi (qflow-with-next-bidi fl (fx+ n 1)) (qflow-with-next-uni fl (fx+ n 1)))
+              (new-stream sid (if bidi (qflow-peer-sd-br fl) (qflow-peer-sd-uni fl)) (if bidi rx-max 0))))))
+
+  ;; Result of advancing stream and connection receive windows after consuming n bytes (0 = no update).
+  (struct CreditRes (st QStream) (fl QFlow) (smax i64) (cmax i64))
+
+  ;; Advance stream and connection receive windows after consuming n bytes, returning updated state and new limits.
+  (def flow-consume-credit ((st QStream) (fl QFlow) (w i64) (cw i64) (n i64)) -> CreditRes
+    (let* ((read (fx+ (qstream-rx-read st) n))
+           (smax (window-end read w))
+           (bump (and (fx< (qstream-rx-fin st) 0) (fx< (fx- (qstream-rx-max st) read) (imax 1 (fx/ w 2)))
+                      (fx> smax (qstream-rx-max st))))
+           (st2 (qstream-with-rx-max (qstream-with-rx-read st read) (if bump smax (qstream-rx-max st))))
+           (tot (fx+ (qflow-rx-read fl) n))
+           (cmax (window-end tot cw))
+           (cbump (and (fx< (fx- (qflow-rx-max-data fl) tot) (imax 1 (fx/ cw 2))) (fx> cmax (qflow-rx-max-data fl))))
+           (fl2 (qflow-with-rx-max-data (qflow-with-rx-read fl tot) (if cbump cmax (qflow-rx-max-data fl)))))
+      (make-creditres st2 fl2 (if bump smax 0) (if cbump cmax 0)))))
