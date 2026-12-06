@@ -2735,7 +2735,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/dsp/run.aln",
     "bench/dsp/alien_arm.aln",
     "bench/prob/alien_arm.aln",
-    "bench/prob/run.aln"
+    "bench/prob/run.aln",
+    "bench/spice/alien_arm.aln",
+    "bench/spice/run.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2959,7 +2961,10 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_dsp_hostile_test.aln",
     "tests/exp_dsp_oracle_test.aln",
     "tests/exp_prob_test.aln",
-    "tests/exp_prob_edge_test.aln"
+    "tests/exp_prob_edge_test.aln",
+    "tests/exp_spice_test.aln",
+    "tests/exp_spice_edge_test.aln",
+    "tests/exp_spice_review_test.aln"
   ];
   return append(
     srcFs,
@@ -3115,6 +3120,7 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-pathfind-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), envS, wd, null),
     xrtCmdJob("exp-cas-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cas"]), envS, wd, null),
     xrtCmdJob("exp-dsp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["dsp"]), envS, wd, null),
+    xrtCmdJob("exp-spice-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["spice"]), envS, wd, null),
     xrtCmdJob("exp-prob-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prob"]), envS, wd, null)
   ];
 }
