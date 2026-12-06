@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 HIGH-3): the same nested spec inside a trait method parameter's spec predicate, which alien-eval's
+;; walk skipped and every build rejects.
+(trait (C a) (m ((x a) (y (i64 q (= (let (((b (list (i64 r (> r 0)))) (list q))) q) q)))) -> i64))
+(impl (C i64) (def m ((x i64) (y i64)) -> i64 y))
+(def main () -> i64 (m 1 5))

@@ -982,7 +982,7 @@
                    " may not name a parameter result (result names the return value in contracts)")))))))
                  t))
          (_p (xa-tr-chk-params ips (nth 2 mrec) tp tysym mdisp tdisp tydisp 0 ctx))
-         (_cc (xa-tr-chk-ctr-capture (xa-nth-safe 6 mrec) (nth 2 mrec) ips mdisp tdisp tydisp))
+         (_cc (xa-tr-chk-ctr-capture (xa-nth-safe 6 mrec) (nth 2 mrec) ips mdisp tdisp tydisp (xa-tr-ref-tn ctx)))
          (want (xa-tr-subst-tp (nth 3 mrec) tp tysym))
          (_rt (if (equal (xa-tr-ty-key (xa-tr-exp-ty rawret nil ctx)) (xa-tr-ty-key want))
                 t
@@ -1022,12 +1022,14 @@
 ;; like any other free name they read. The clauses run inside the impl method, where that parameter shadows the name: a
 ;; trait method refined with `Even`, or written `(requires (even-p y))` or `(requires (funcall even-p y))`, reached an
 ;; impl parameter `even-p` instead, waiving the contract or trapping "Not callable" on valid data. A trait parameter's
-;; name is exempt, since the carried clause rebinds it to the impl argument in its slot (`xa-tr-ctr-binds`).
-(def xa-tr-chk-ctr-capture (cs tps ips mdisp tdisp tydisp)
+;; name is exempt, since the carried clause rebinds it to the impl argument in its slot (`xa-tr-ctr-binds`). `tn` holds
+;; the unit's ADT variants (`xa-tr-ref-tn`), so a nullary variant `F1` in a carried `match` arm is a constructor, not a
+;; pattern variable that hid the arm's `(F1)` call from the check.
+(def xa-tr-chk-ctr-capture (cs tps ips mdisp tdisp tydisp tn)
   (let* ((tset (xa-tr-pname-set tps nil))
          (iset (xa-ref-fv-add-names ips nil))
-         (hit (xa-tr-ctr-capture-hit cs tset iset nil))
-         (vhit (if (null hit) (xa-tr-ctr-capture-hit cs tset iset t) nil)))
+         (hit (xa-tr-ctr-capture-hit cs tset iset nil tn))
+         (vhit (if (null hit) (xa-tr-ctr-capture-hit cs tset iset t tn) nil)))
     (if (and (null hit) (null vhit))
       t
       (error (cat "Impl error: a contract of method " (cat mdisp (cat " of trait " (cat tdisp (cat " carried onto its impl for "
@@ -1040,22 +1042,27 @@
 
 ;; First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
 ;; that an impl parameter of `iset` binds and no trait parameter of `tset` does, or nil.
-(def xa-tr-ctr-capture-hit (cs tset iset refs)
+(def xa-tr-ctr-capture-hit (cs tset iset refs tn)
   (cond
     ((null (pairp cs)) nil)
     ((and (pairp (car cs)) (symbolp (car (car cs))) (xa-str-in (string-downcase (str (car (car cs)))) "requires" "ensures"))
-     (let ((hit (xa-tr-capture-preds (cdr (car cs)) tset iset refs)))
-       (if (null hit) (xa-tr-ctr-capture-hit (cdr cs) tset iset refs) hit)))
-    (t (xa-tr-ctr-capture-hit (cdr cs) tset iset refs))))
+     (let ((hit (xa-tr-capture-preds (cdr (car cs)) tset iset refs tn)))
+       (if (null hit) (xa-tr-ctr-capture-hit (cdr cs) tset iset refs tn) hit)))
+    (t (xa-tr-ctr-capture-hit (cdr cs) tset iset refs tn))))
 
 ;; `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`) or,
 ;; with `refs`, for every free name, a function passed by value included (`xa-ref-free-refs`).
-(def xa-tr-capture-preds (ps tset iset refs)
+(def xa-tr-capture-preds (ps tset iset refs tn)
   (if (null (pairp ps))
     nil
-    (let* ((ns (if refs (xa-ref-free-refs (car ps) nil) (xa-ref-hy-heads (car ps) nil)))
+    (let* ((ns (if refs (xa-ref-free-refs (car ps) tn) (xa-ref-hy-heads (car ps) tn)))
            (hit (xa-tr-capture-key (xa-avl-keys-stk (list ns) nil) tset iset)))
-      (if (null hit) (xa-tr-capture-preds (cdr ps) tset iset refs) hit))))
+      (if (null hit) (xa-tr-capture-preds (cdr ps) tset iset refs tn) hit))))
+
+;; The unit's ADT variant names under `__data_var:`, the key the refinement scans read (`xa-ref-collect-vars`), as Pass
+;; A records them under `" ?rtn"`, or nil.
+(def xa-tr-ref-tn (ctx)
+  (let ((h (xa-avl-get " ?rtn" ctx))) (if (null h) nil (cdr h))))
 
 ;; First key of `ks` that `iset` binds and `tset` does not, or nil.
 (def xa-tr-capture-key (ks tset iset)
@@ -1680,10 +1687,12 @@
     (let ((_c (xa-tr-chk-super-list (xa-tr-all-supers (nth 0 (car notes)) ctx) (car notes) ctx)))
       (xa-tr-chk-supers (cdr notes) ctx))))
 
-;; Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed.
+;; Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed. The unit's ADT
+;; variants ride in the context for the carried-contract capture check (`xa-tr-ref-tn`).
 (def xa-tr-pass-a (forms seedctx)
   (let* ((_rsv (xa-tr-chk-reserved forms))
-         (ctx0 (xa-tr-alias-env forms seedctx))
+         (ctx00 (xa-tr-alias-env forms seedctx))
+         (ctx0 (xa-avl-put " ?rtn" (xa-ref-collect-vars forms nil) ctx00))
          (r (xa-tr-lower-loop forms (xa-tr-collect-traits forms (xa-tr-collect-types forms ctx0)) nil))
          (_sup (xa-tr-chk-supers (xa-tr-impl-notes (cdr r)) (cdr r)))
          (_msup (xa-trmp-chk-supers (xa-trmp-notes (cdr r)) (cdr r))))

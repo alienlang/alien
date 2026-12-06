@@ -1106,8 +1106,8 @@
           ((and (symbolp t0) (not (null t0)))
            (let ((ts (string-downcase (str t0))))
              (cond
-               ((or (equal ts "values") (equal ts "fn") (equal ts "function") (equal ts "struct")
-                    (equal ts "?") (equal ts "tuple"))
+               ((or (equal ts "values") (equal ts "?")) (xae-mod-rw-type-lex rawret tpset env (put lex "result" t)))
+               ((or (equal ts "fn") (equal ts "function") (equal ts "struct") (equal ts "tuple"))
                 (xae-mod-rw-type rawret tpset env))
                ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec")
                     (equal ts "map") (equal ts "!map") (equal ts "pair") (equal ts "future"))
