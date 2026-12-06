@@ -1,0 +1,3476 @@
+% [Alien pure view (erlang) | 130 fns, 0 structs | 0 effectful]
+-module(alien_mod).
+-export([xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_decl_own/1, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/5, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2]).
+
+%% ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
+%% whose result reaches a macro result) can become part of an expansion ----
+%% fl is t when the value of the expression may reach the macro result (the default for anything the analysis does
+%% not positively know to be consumed as data). The only constructs that stop the flow are listed in
+%% xae-mfl-consume-p (comparisons, predicates, arithmetic, string builders), conditions of if/cond, case keys and
+%% the key/probe arguments of lookups (assoc/member/map-get/get). acc collects the nodes (pairs) that are
+%% templates and, as strings, the names of variables and functions that were seen in a flowing position (fv, the
+%% set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
+%% Identifies data-consuming primitives (comparisons, predicates, math, string builders) that halt template flow.
+xae_mfl_consume_p(Hn) ->
+    ((Hn =:= "equal") orelse
+        (Hn =:= "eq") orelse
+        (Hn =:= "null") orelse
+        (Hn =:= "not") orelse
+        (Hn =:= "pairp") orelse
+        (Hn =:= "symbolp") orelse
+        (Hn =:= "numberp") orelse
+        (Hn =:= "stringp") orelse
+        (Hn =:= "atom") orelse
+        (Hn =:= "length") orelse
+        (Hn =:= "len") orelse
+        (Hn =:= "has") orelse
+        (Hn =:= "map-has") orelse
+        (Hn =:= "str") orelse
+        (Hn =:= "cat") orelse
+        (Hn =:= "format-sexp") orelse
+        (Hn =:= "error") orelse
+        (Hn =:= "=") orelse
+        (Hn =:= "<") orelse
+        (Hn =:= ">") orelse
+        (Hn =:= "<=") orelse
+        (Hn =:= ">=") orelse
+        (Hn =:= "+") orelse
+        (Hn =:= "-") orelse
+        (Hn =:= "*") orelse
+        (Hn =:= "/") orelse
+        (Hn =:= "mod") orelse
+        (Hn =:= "fx=") orelse
+        (Hn =:= "fx<") orelse
+        (Hn =:= "fx>") orelse
+        (Hn =:= "fx<=") orelse
+        (Hn =:= "fx>=") orelse
+        (Hn =:= "fx+") orelse
+        (Hn =:= "fx-")).
+
+%% results are (parts of) their arguments: the arguments flow when the call's value does
+xae_mfl_derive_p(Hn) ->
+    ((Hn =:= "car") orelse
+        (Hn =:= "cdr") orelse
+        (Hn =:= "cadr") orelse
+        (Hn =:= "cddr") orelse
+        (Hn =:= "caar") orelse
+        (Hn =:= "nth") orelse
+        (Hn =:= "first") orelse
+        (Hn =:= "second") orelse
+        (Hn =:= "third") orelse
+        (Hn =:= "rest") orelse
+        (Hn =:= "last")).
+
+%% Recognizes lookup primitives (assoc, member, map-get, get) whose quoted probe keys are data, not templates.
+xae_mfl_lookup_p(Hn) ->
+    ((Hn =:= "assoc") orelse (Hn =:= "member") orelse (Hn =:= "map-get") orelse (Hn =:= "get")).
+
+%% Pointer-identity membership test used to recognize flow-tagged AST template nodes without structural equality.
+% -spec xae_mfl_memq(A, list(A)) -> boolean().
+xae_mfl_memq(X, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (X =:= al_car(Xs)) of
+            true -> true;
+            false -> xae_mfl_memq(X, al_cdr(Xs))
+        end
+    end.
+
+%% Checks whether a symbol's lowercase name is in the set of flowing variable/helper names.
+xae_mfl_name_in_p(V, Fv) ->
+    (is_atom(V) andalso
+        (not (V =:= nil orelse V =:= [])) andalso
+        (not al_null(maps:get(string:lowercase(al_str(V)), Fv, nil)))).
+
+%% Checks whether any variable in a bind/mv-let target list (bare or typed pair) is in the flowing-names set.
+xae_mfl_names_in_p(Vs, Fv) ->
+    case al_null((is_list(Vs) andalso Vs =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xae_mfl_name_in_p(
+            case al_pairp(al_car(Vs)) of
+                true -> al_car(al_car(Vs));
+                false -> al_car(Vs)
+            end,
+            Fv
+        )) of
+            true -> true;
+            false -> xae_mfl_names_in_p(al_cdr(Vs), Fv)
+        end
+    end.
+
+%% Recognizes (quote ...) AST nodes during macro template flow analysis.
+xae_mfl_quote_form_p(X) ->
+    ((is_list(X) andalso X =/= []) andalso
+        is_atom(al_car(X)) andalso
+        (string:lowercase(al_str(al_car(X))) =:= "quote") andalso
+        al_pairp(al_cdr(X))).
+
+%% Recognizes quoted def/defun/def-/defun-local/defmacro keywords so emitted definition names stay use-site local.
+xae_mfl_definer_quote_p(X) ->
+    case al_truthy(xae_mfl_quote_form_p(X)) of
+        true ->
+            case is_atom(al_nth(1, X)) of
+                true ->
+                    begin
+                        S = string:lowercase(al_str(al_nth(1, X))),
+                        ((S =:= "def") orelse
+                            (S =:= "defun") orelse
+                            (S =:= "def-") orelse
+                            (S =:= "defun-local") orelse
+                            (S =:= "defmacro"))
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Mutual-recursion helper dispatching sub-expression flow analysis to xae-mfl-expr.
+xae_mfl_sub(E, Fl, Fv, Acc) ->
+    xae_mfl_expr(E, Fl, Fv, Acc).
+
+%% Runs flow analysis across every expression in a list with a uniform flowing flag.
+xae_mfl_list(Xs, Fl, Fv, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xae_mfl_list(al_cdr(Xs), Fl, Fv, xae_mfl_sub(al_car(Xs), Fl, Fv, Acc));
+        false -> Acc
+    end.
+
+%% lookup arguments: quoted probes are only compared, the other arguments (the table) flow with the call
+%% a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
+%% plain probe, so it is not a template and the helpers building it keep their run-time values
+%% Recognizes non-quote call expressions when detecting computed lookup tables probed by quoted keys.
+xae_mfl_call_form_p(X) ->
+    ((is_list(X) andalso X =/= []) andalso
+        is_atom(al_car(X)) andalso
+        (not al_truthy(xae_mfl_quote_form_p(X)))).
+
+%% Checks whether any argument to a lookup call is a quoted probe literal.
+xae_mfl_any_quote_p(Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xae_mfl_quote_form_p(al_car(Xs))) of
+            true -> true;
+            false -> xae_mfl_any_quote_p(al_cdr(Xs))
+        end
+    end.
+
+%% Analyzes lookup arguments so quoted probes and computed tables probed by quoted keys do not flow as templates.
+xae_mfl_lookup_args_in(Xs, Fl, Qp, Fv, Acc) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true ->
+            xae_mfl_lookup_args_in(
+                al_cdr(Xs),
+                Fl,
+                Qp,
+                Fv,
+                xae_mfl_sub(
+                    al_car(Xs),
+                    case al_truthy(Fl) of
+                        true ->
+                            ((not al_truthy(xae_mfl_quote_form_p(al_car(Xs)))) andalso
+                                (not (al_truthy(Qp) andalso al_truthy(xae_mfl_call_form_p(al_car(Xs))))));
+                        false -> nil
+                    end,
+                    Fv,
+                    Acc
+                )
+            );
+        false -> Acc
+    end.
+
+%% Entry wrapper analyzing assoc/member/map-get/get arguments for data-vs-template flow.
+xae_mfl_lookup_args(Xs, Fl, Fv, Acc) ->
+    xae_mfl_lookup_args_in(Xs, Fl, xae_mfl_any_quote_p(Xs), Fv, Acc).
+
+%% (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
+xae_mfl_list_args(Xs, Fv, Acc) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        al_truthy(xae_mfl_definer_quote_p(al_car(Xs))) andalso
+        al_pairp(al_cdr(Xs))) of
+        true ->
+            xae_mfl_list(
+                al_cdr(al_cdr(Xs)),
+                true,
+                Fv,
+                xae_mfl_sub(al_nth(1, Xs), (not al_truthy(xae_mfl_quote_form_p(al_nth(1, Xs)))), Fv, Acc)
+            );
+        false -> xae_mfl_list(Xs, true, Fv, Acc)
+    end.
+
+%% Pushes elements of a quasiquoted vector onto the macro-hygiene flow worklist at the same nesting depth.
+xae_mfl_push_vec(V, I, Depth, Stk) ->
+    case (I < 0) of
+        true -> Stk;
+        false -> xae_mfl_push_vec(V, al_wrap((I - 1)), Depth, al_cons(al_cons(al_at(V, I), Depth), Stk))
+    end.
+
+%% Iterative quasiquote walker that propagates flow into depth-0 unquote holes except under quoted holes ',x.
+xae_mfl_qq_loop(Stk, Fl, Fv, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false ->
+            Top = al_car(Stk),
+            Q = al_car(Top),
+            Depth = al_cdr(Top),
+            Rem = al_cdr(Stk),
+            case (is_tuple(Q) andalso element(1, Q) =:= al_vec) of
+                true -> xae_mfl_qq_loop(xae_mfl_push_vec(Q, al_wrap((al_len(Q) - 1)), Depth, Rem), Fl, Fv, Acc);
+                false -> case al_null((is_list(Q) andalso Q =/= [])) of
+                    true -> xae_mfl_qq_loop(Rem, Fl, Fv, Acc);
+                    false -> Hd = al_car(Q),
+                    Tl = al_cdr(Q),
+                    case (is_atom(Hd) andalso
+                        ((string:lowercase(al_str(Hd)) =:= "unquote") orelse
+                            (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso
+                        (is_list(Tl) andalso Tl =/= []) andalso
+                        al_null(al_cdr(Tl))) of
+                        true -> case (Depth =:= 0) of
+                            true -> xae_mfl_qq_loop(Rem, Fl, Fv, xae_mfl_sub(al_car(Tl), Fl, Fv, Acc));
+                            false -> xae_mfl_qq_loop(al_cons(al_cons(al_car(Tl), (Depth - 1)), Rem), Fl, Fv, Acc)
+                        end;
+                        false -> case (is_atom(Hd) andalso
+                            (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
+                            (is_list(Tl) andalso Tl =/= []) andalso
+                            al_null(al_cdr(Tl))) of
+                            true -> xae_mfl_qq_loop(al_cons(al_cons(al_car(Tl), (Depth + 1)), Rem), Fl, Fv, Acc);
+                            false -> case (is_atom(Hd) andalso
+                                (string:lowercase(al_str(Hd)) =:= "quote") andalso
+                                (Depth =:= 0) andalso
+                                (is_list(Tl) andalso Tl =/= []) andalso
+                                al_null(al_cdr(Tl)) andalso
+                                al_truthy(xae_mtp_hole_p(al_car(Tl)))) of
+                                true -> xae_mfl_qq_loop(Rem, Fl, Fv, xae_mfl_sub(al_nth(1, al_car(Tl)), nil, Fv, Acc));
+                                false -> xae_mfl_qq_loop([al_cons(Hd, Depth) | al_cons(al_cons(Tl, Depth), Rem)], Fl, Fv, Acc)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Analyzes cond clauses treating tests as non-flowing conditions and trailing bodies as flowing with the cond.
+xae_mfl_clauses(Cls, Fl, Fv, Acc) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> Acc;
+        false ->
+            Cl = al_car(Cls),
+            xae_mfl_clauses(
+                al_cdr(Cls),
+                Fl,
+                Fv,
+                case al_null((is_list(Cl) andalso Cl =/= [])) of
+                    true -> Acc;
+                    false -> case al_null(al_pairp(al_cdr(Cl))) of
+                        true -> xae_mfl_sub(al_car(Cl), Fl, Fv, Acc);
+                        false -> xae_mfl_list(al_cdr(Cl), Fl, Fv, xae_mfl_sub(al_car(Cl), nil, Fv, Acc))
+                    end
+                end
+            )
+    end.
+
+%% Analyzes case/match/recv-match arm bodies while ignoring pattern/key heads.
+xae_mfl_body_clauses(Cls, Fl, Fv, Acc) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> Acc;
+        false ->
+            Cl = al_car(Cls),
+            xae_mfl_body_clauses(
+                al_cdr(Cls),
+                Fl,
+                Fv,
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xae_mfl_list(al_cdr(Cl), Fl, Fv, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Propagates flow to a let binding's initializer only if the bound variable itself is in the flowing-names set.
+xae_mfl_let_bnds(Bnds, Fv, Acc) ->
+    case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+        true -> Acc;
+        false ->
+            B = al_car(Bnds),
+            xae_mfl_let_bnds(
+                al_cdr(Bnds),
+                Fv,
+                case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                    true ->
+                        xae_mfl_sub(
+                            al_nth(1, B),
+                            xae_mfl_name_in_p(
+                                case al_pairp(al_car(B)) of
+                                    true -> al_car(al_car(B));
+                                    false -> al_car(B)
+                                end,
+                                Fv
+                            ),
+                            Fv,
+                            Acc
+                        );
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Records flowing call nodes/callee names and routes argument flow according to consume/derive/lookup/list rules.
+xae_mfl_call(E, Hd, Hn, Tl, Fl, Fv, Acc) ->
+    Acc1 = case (al_truthy(Fl) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+        true -> [E | al_cons(Hn, Acc)];
+        false -> Acc
+    end,
+    case al_truthy(xae_mfl_consume_p(Hn)) of
+        true -> xae_mfl_list(Tl, nil, Fv, Acc1);
+        false -> case al_truthy(xae_mfl_derive_p(Hn)) of
+            true -> xae_mfl_list(Tl, Fl, Fv, Acc1);
+            false -> case al_truthy(xae_mfl_lookup_p(Hn)) of
+                true -> xae_mfl_lookup_args(Tl, Fl, Fv, Acc1);
+                false -> case ((Hn =:= "map-get-or") orelse (Hn =:= "get-or")) of
+                    true -> case ((is_list(Tl) andalso Tl =/= []) andalso al_pairp(al_cdr(Tl))) of
+                        true ->
+                            Acc2 = xae_mfl_lookup_args([al_car(Tl), al_car(al_cdr(Tl))], Fl, Fv, Acc1),
+                            xae_mfl_list(al_cdr(al_cdr(Tl)), Fl, Fv, Acc2);
+                        false -> xae_mfl_list(Tl, Fl, Fv, Acc1)
+                    end;
+                    false -> case (Hn =:= "list") of
+                        true -> xae_mfl_list_args(Tl, Fv, Acc1);
+                        false -> xae_mfl_list(Tl, true, Fv, Acc1)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Core flow-analysis visitor collecting quasiquote/quoted-symbol template nodes and flowing variable/helper names.
+xae_mfl_expr(E, Fl, Fv, Acc) ->
+    case is_atom(E) of
+        true -> case (al_truthy(Fl) andalso (not (E =:= nil orelse E =:= []))) of
+            true -> al_cons(string:lowercase(al_str(E)), Acc);
+            false -> Acc
+        end;
+        false -> case al_null((is_list(E) andalso E =/= [])) of
+            true -> Acc;
+            false -> Hd = al_car(E),
+            Tl = al_cdr(E),
+            case al_null(is_atom(Hd)) of
+                true -> xae_mfl_list(E, true, Fv, Acc);
+                false ->
+                    Hn = string:lowercase(al_str(Hd)),
+                    case (Hn =:= "__xa_vec_lit") of
+                        true -> Acc;
+                        false -> case (Hn =:= "quote") of
+                            true -> case (al_truthy(Fl) andalso
+                                (is_list(Tl) andalso Tl =/= []) andalso
+                                is_atom(al_car(Tl)) andalso
+                                (not al_null(al_car(Tl)))) of
+                                true -> al_cons(E, Acc);
+                                false -> Acc
+                            end;
+                            false -> case (Hn =:= "quasiquote") of
+                                true -> case ((is_list(Tl) andalso Tl =/= []) andalso al_null(al_cdr(Tl))) of
+                                    true ->
+                                        xae_mfl_qq_loop(
+                                            [al_cons(al_car(Tl), 0)],
+                                            Fl,
+                                            Fv,
+                                            case al_truthy(Fl) of
+                                                true -> al_cons(E, Acc);
+                                                false -> Acc
+                                            end
+                                        );
+                                    false -> Acc
+                                end;
+                                false -> case (Hn =:= "if") of
+                                    true -> case (is_list(Tl) andalso Tl =/= []) of
+                                        true -> xae_mfl_list(al_cdr(Tl), Fl, Fv, xae_mfl_sub(al_car(Tl), nil, Fv, Acc));
+                                        false -> Acc
+                                    end;
+                                    false -> case (Hn =:= "cond") of
+                                        true -> xae_mfl_clauses(Tl, Fl, Fv, Acc);
+                                        false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
+                                            true -> case (is_list(Tl) andalso Tl =/= []) of
+                                                true -> xae_mfl_list(al_cdr(Tl), Fl, Fv, xae_mfl_let_bnds(al_car(Tl), Fv, Acc));
+                                                false -> Acc
+                                            end;
+                                            false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                                                true -> case ((is_list(Tl) andalso Tl =/= []) andalso al_pairp(al_cdr(Tl))) of
+                                                    true ->
+                                                        xae_mfl_list(
+                                                            al_cdr(al_cdr(Tl)),
+                                                            Fl,
+                                                            Fv,
+                                                            xae_mfl_sub(al_nth(1, Tl), xae_mfl_names_in_p(al_car(Tl), Fv), Fv, Acc)
+                                                        );
+                                                    false -> Acc
+                                                end;
+                                                false -> case (Hn =:= "lambda") of
+                                                    true -> case (is_list(Tl) andalso Tl =/= []) of
+                                                        true ->
+                                                            After = al_cdr(Tl),
+                                                            Body = case ((is_list(After) andalso After =/= []) andalso
+                                                                is_atom(al_car(After)) andalso
+                                                                (string:lowercase(al_str(al_car(After))) =:= "->") andalso
+                                                                al_pairp(al_cdr(After))) of
+                                                                true -> al_cdr(al_cdr(After));
+                                                                false -> After
+                                                            end,
+                                                            xae_mfl_list(Body, Fl, Fv, Acc);
+                                                        false -> Acc
+                                                    end;
+                                                    false -> case (Hn =:= "case") of
+                                                        true -> case (is_list(Tl) andalso Tl =/= []) of
+                                                            true -> xae_mfl_body_clauses(al_cdr(Tl), Fl, Fv, xae_mfl_sub(al_car(Tl), nil, Fv, Acc));
+                                                            false -> Acc
+                                                        end;
+                                                        false -> case (Hn =:= "match") of
+                                                            true -> case (is_list(Tl) andalso Tl =/= []) of
+                                                                true -> xae_mfl_body_clauses(al_cdr(Tl), Fl, Fv, xae_mfl_sub(al_car(Tl), true, Fv, Acc));
+                                                                false -> Acc
+                                                            end;
+                                                            false -> case (Hn =:= "recv-match") of
+                                                                true -> xae_mfl_body_clauses(Tl, Fl, Fv, Acc);
+                                                                false -> case ((Hn =:= "and") orelse
+                                                                    (Hn =:= "or") orelse
+                                                                    (Hn =:= "progn") orelse
+                                                                    (Hn =:= "values") orelse
+                                                                    (Hn =:= "catch-return") orelse
+                                                                    (Hn =:= "return-val") orelse
+                                                                    (Hn =:= "with-arena") orelse
+                                                                    (Hn =:= "future") orelse
+                                                                    (Hn =:= "->>")) of
+                                                                    true -> xae_mfl_list(Tl, Fl, Fv, Acc);
+                                                                    false -> xae_mfl_call(E, Hd, Hn, Tl, Fl, Fv, Acc)
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+        end
+    end.
+
+%% Analyzes a function/macro body so only the final tail expression flows into its return value.
+xae_mfl_body_loop(Xs, Fv, Acc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> Acc;
+        false -> case al_null(al_pairp(al_cdr(Xs))) of
+            true -> xae_mfl_sub(al_car(Xs), true, Fv, Acc);
+            false -> xae_mfl_body_loop(al_cdr(Xs), Fv, xae_mfl_sub(al_car(Xs), nil, Fv, Acc))
+        end
+    end.
+
+%% body forms of a (def name params [-> ret] [!caps] body...) form
+xae_mfl_def_body(F) ->
+    After = al_cdr(al_cdr(al_cdr(F))),
+    Hasret = ((is_list(After) andalso After =/= []) andalso
+        is_atom(al_car(After)) andalso
+        (string:lowercase(al_str(al_car(After))) =:= "->")),
+    After1 = case al_truthy(Hasret) of
+        true -> al_cdr(al_cdr(After));
+        false -> After
+    end,
+    Hascap = case (is_list(After1) andalso After1 =/= []) of
+        true ->
+            case al_pairp(al_cdr(After1)) of
+                true ->
+                    case xae_sym_bang_p(al_car(After1)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_pairp(al_car(After1)) of
+                                true ->
+                                    xae_sym_bang_p(al_car(al_car(After1)));
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Hascap) of
+        true -> al_cdr(After1);
+        false -> After1
+    end.
+
+%% the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
+%% helper functions only when some flowing position names them (name in fv)
+xae_mfl_specs(Forms, Acc) ->
+    case al_null((is_list(Forms) andalso Forms =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            xae_mfl_specs(
+                al_cdr(Forms),
+                case ((is_list(F) andalso F =/= []) andalso
+                    is_atom(al_car(F)) andalso
+                    al_pairp(al_cdr(F)) andalso
+                    al_pairp(al_cdr(al_cdr(F)))) of
+                    true ->
+                        Hn = string:lowercase(al_str(al_car(F))),
+                        case ((Hn =:= "defmacro") andalso is_atom(al_nth(1, F))) of
+                            true -> al_cons([true, "", al_cdr(al_cdr(al_cdr(F)))], Acc);
+                            false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                                (not al_null(xae_def_hdr_name(al_nth(1, F))))) of
+                                true -> al_cons([nil, string:lowercase(al_str(xae_def_hdr_name(al_nth(1, F)))), xae_mfl_def_body(F)], Acc);
+                                false -> Acc
+                            end
+                        end;
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Checks whether a module defines at least one defmacro so hygiene flow analysis can be skipped otherwise.
+xae_mfl_has_macro_p(Specs) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> nil;
+        false -> case al_truthy(al_car(al_car(Specs))) of
+            true -> true;
+            false -> xae_mfl_has_macro_p(al_cdr(Specs))
+        end
+    end.
+
+%% Runs one flow-analysis pass over all module macros and any helper functions currently marked flowing.
+xae_mfl_pass(Specs, Fv, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> Acc;
+        false ->
+            Sp = al_car(Specs),
+            xae_mfl_pass(
+                al_cdr(Specs),
+                Fv,
+                case (al_truthy(al_nth(0, Sp)) orelse (not al_null(maps:get(al_nth(1, Sp), Fv, nil)))) of
+                    true -> xae_mfl_body_loop(al_nth(2, Sp), Fv, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Adds newly discovered flowing variable and helper names into the fixpoint set fv.
+xae_mfl_grow(Acc, Fv) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Fv;
+        false -> case (is_list(al_car(Acc)) andalso al_null(maps:get(al_car(Acc), Fv, nil))) of
+            true -> xae_mfl_grow(al_cdr(Acc), al_put(Fv, al_car(Acc), true));
+            false -> xae_mfl_grow(al_cdr(Acc), Fv)
+        end
+    end.
+
+%% Filters collected flow-analysis entries down to the pair AST nodes representing hygienic templates.
+xae_mfl_nodes(Acc, Out) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Out;
+        false -> case al_pairp(al_car(Acc)) of
+            true -> xae_mfl_nodes(al_cdr(Acc), al_cons(al_car(Acc), Out));
+            false -> xae_mfl_nodes(al_cdr(Acc), Out)
+        end
+    end.
+
+%% Iterates flow-analysis passes until the flowing-names set reaches a fixpoint, returning (fv . template-nodes).
+xae_mfl_fix(Specs, Fv) ->
+    Acc = xae_mfl_pass(Specs, Fv, nil),
+    Nf = xae_mfl_grow(Acc, Fv),
+    case (Nf =:= Fv) of
+        true -> al_cons(Fv, xae_mfl_nodes(Acc, nil));
+        false -> xae_mfl_fix(Specs, Nf)
+    end.
+
+%% (flowing-names . template-nodes) of a module body (list of forms)
+xae_mfl_module(Forms) ->
+    Specs = xae_mfl_specs(Forms, nil),
+    case al_truthy(xae_mfl_has_macro_p(Specs)) of
+        true -> xae_mfl_fix(Specs, #{});
+        false -> [#{}]
+    end.
+
+%% ---- scope-aware template walker ----
+%% Recognizes unary (unquote ...) and (unquote-splicing ...) holes inside a quasiquote template.
+xae_mtp_hole_p(X) ->
+    case (is_list(X) andalso X =/= []) of
+        true ->
+            case is_atom(al_car(X)) of
+                true ->
+                    case al_pairp(al_cdr(X)) of
+                        true ->
+                            case al_null(al_cdr(al_cdr(X))) of
+                                true ->
+                                    begin
+                                        Hn = string:lowercase(al_str(al_car(X))),
+                                        ((Hn =:= "unquote") orelse (Hn =:= "unquote-splicing"))
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Rewrites the expression inside an unquote/unquote-splicing hole using the macro's own lexical scope.
+xae_mtp_hole(X, Mlex, Env) ->
+    [al_car(X), xae_mod_rw_expr(al_nth(1, X), Mlex, Env)].
+
+%% template data / unsupported shapes: nothing is renamed, only unquote holes are processed
+xae_mtp_opaque(F, Mlex, Env) ->
+    xae_mod_rw_qq(F, 0, Mlex, Env).
+
+%% Qualifies a free template symbol in the defining module, leaving unknown-prefix slash symbols untouched.
+xae_mtp_sym(S, Sc, Env) ->
+    Nm = string:lowercase(al_str(S)),
+    Sl = xae_mod_last_slash(Nm, 0, -1),
+    case ((Sl >= 0) andalso ((Sl =< 0) orelse al_null(maps:get(al_sub(Nm, 0, Sl), al_at(Env, 5), nil)))) of
+        true -> S;
+        false -> xae_mod_rw_sym(S, Sc, nil, Env)
+    end.
+
+%% Records a template-introduced binder (skipping &rest and unquote holes) into the template lexical scope.
+xae_mtp_bind(X, Sc) ->
+    S = case ((is_list(X) andalso X =/= []) andalso al_null(xae_mtp_hole_p(X))) of
+        true -> al_car(X);
+        false -> X
+    end,
+    case (is_atom(S) andalso
+        (not (S =:= nil orelse S =:= [])) andalso
+        (not (string:lowercase(al_str(S)) =:= "&rest"))) of
+        true -> al_put(Sc, string:lowercase(al_str(S)), true);
+        false -> Sc
+    end.
+
+%% Reverses accumulated template elements onto a possibly dotted tail without losing improper-list shape.
+xae_mtp_rev_onto(Acc, Tail) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Tail;
+        false -> xae_mtp_rev_onto(al_cdr(Acc), al_cons(al_car(Acc), Tail))
+    end.
+
+%% Mutual-recursion helper dispatching template sub-form rewriting to xae-mtp-expr.
+xae_mtp_sub(F, Sc, Mlex, Env) ->
+    xae_mtp_expr(F, Sc, Mlex, Env).
+
+%% Rewrites a sequence of template expressions while preserving dotted tails and tail unquote holes.
+xae_mtp_list_loop(Xs, Sc, Mlex, Env, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
+            true -> xae_mtp_rev_onto(Acc, Xs);
+            false -> case al_truthy(xae_mtp_hole_p(Xs)) of
+                true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Xs, Mlex, Env));
+                false -> xae_mtp_list_loop(al_cdr(Xs), Sc, Mlex, Env, al_cons(xae_mtp_sub(al_car(Xs), Sc, Mlex, Env), Acc))
+            end
+        end
+    end.
+
+%% Rewrites a list of template sub-expressions under the current template and macro lexical scopes.
+xae_mtp_list(Xs, Sc, Mlex, Env) ->
+    xae_mtp_list_loop(Xs, Sc, Mlex, Env, nil).
+
+%% names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
+%% typed pairs (name type [default]) and unquote holes
+xae_mtp_params_ok(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xae_mtp_hole_p(Ps)) of
+                true -> true;
+                false -> P = al_car(Ps),
+                case (is_atom(P) orelse
+                    al_truthy(xae_mtp_hole_p(P)) orelse
+                    ((is_list(P) andalso P =/= []) andalso
+                        is_atom(al_car(P)) andalso
+                        al_pairp(al_cdr(P)) andalso
+                        al_truthy(xae_proper_list_p(P)) andalso
+                        (xae_proper_list_len_loop(P, 0) =< 3))) of
+                    true -> xae_mtp_params_ok(al_cdr(Ps));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Maps xae-mtp-rw-type across compound type arguments inside a hygienic macro template.
+xae_mtp_rw_type_list(Xs, Mlex, Env, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xae_mtp_rw_type_list(al_cdr(Xs), Mlex, Env, al_cons(xae_mtp_rw_type(al_car(Xs), Mlex, Env), Acc))
+    end.
+
+%% Rewrites a type expression inside a macro template, honoring unquote holes, active generic tparams, and fn effect clauses.
+xae_mtp_rw_type(Texpr, Mlex, Env) ->
+    case (Texpr =:= nil orelse Texpr =:= []) of
+        true -> nil;
+        false -> case al_truthy(xae_mtp_hole_p(Texpr)) of
+            true -> xae_mtp_hole(Texpr, Mlex, Env);
+            false -> case is_atom(Texpr) of
+                true -> xae_mod_rw_type(Texpr, xae_mod_env_tpset(Env), Env);
+                false -> case al_truthy(xae_t12_quote_type_p(Texpr)) of
+                    true -> xae_mtp_opaque(Texpr, Mlex, Env);
+                    false -> case (al_truthy(xae_t12_refine_shape_p(Texpr)) andalso
+                        al_truthy(xae_t12_mod_refine_base_p(al_car(Texpr), xae_mod_env_tpset(Env), Env))) of
+                        true -> al_cons(xae_mtp_rw_type(al_car(Texpr), Mlex, Env), xae_mtp_opaque(al_cdr(Texpr), Mlex, Env));
+                        false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso al_truthy(xae_proper_list_p(Texpr))) of
+                            true -> Hd = al_car(Texpr),
+                            Args = al_cdr(Texpr),
+                            case (is_atom(Hd) andalso
+                                (not (Hd =:= nil orelse Hd =:= [])) andalso
+                                al_truthy(begin
+                                    Hs = string:lowercase(al_str(Hd)),
+                                    ((Hs =:= "fn") orelse (Hs =:= "function"))
+                                end) andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args)) andalso
+                                (al_null(al_cdr(al_cdr(Args))) orelse al_null(al_cdr(al_cdr(al_cdr(Args)))))) of
+                                true ->
+                                    Ps = al_car(Args),
+                                    Rps = case al_truthy(xae_mtp_hole_p(Ps)) of
+                                        true -> xae_mtp_hole(Ps, Mlex, Env);
+                                        false -> case ((is_list(Ps) andalso Ps =/= []) andalso al_truthy(xae_proper_list_p(Ps))) of
+                                            true -> xae_mtp_rw_type_list(Ps, Mlex, Env, nil);
+                                            false -> xae_mtp_rw_type(Ps, Mlex, Env)
+                                        end
+                                    end,
+                                    Rret = xae_mtp_rw_type(al_car(al_cdr(Args)), Mlex, Env),
+                                    case al_null(al_cdr(al_cdr(Args))) of
+                                        true -> [Hd, Rps, Rret];
+                                        false -> [Hd, Rps, Rret, xae_mtp_opaque(al_nth(2, Args), Mlex, Env)]
+                                    end;
+                                false -> xae_mtp_rw_type_list(Texpr, Mlex, Env, nil)
+                            end;
+                            false -> xae_mtp_opaque(Texpr, Mlex, Env)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Checks that every type parameter entry in a template generic def header is a non-nil symbol or unquote hole.
+xae_mtp_hdr_tps_ok(Tps) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Tps) andalso Tps =/= [])) of
+            true -> nil;
+            false -> case ((is_atom(al_car(Tps)) andalso (not al_null(al_car(Tps)))) orelse
+                al_truthy(xae_mtp_hole_p(al_car(Tps)))) of
+                true -> xae_mtp_hdr_tps_ok(al_cdr(Tps));
+                false -> nil
+            end
+        end
+    end.
+
+%% Checks whether a template def header is a valid plain name, unquote hole, or generic (name tp1 ...) list.
+xae_mtp_hdr_ok(Hdr) ->
+    case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= []))) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xae_mtp_hole_p(Hdr) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (is_list(Hdr) andalso Hdr =/= []) of
+                        true ->
+                            case al_truthy(xae_proper_list_p(Hdr)) of
+                                true ->
+                                    case al_pairp(al_cdr(Hdr)) of
+                                        true ->
+                                            case ((is_atom(al_car(Hdr)) andalso (not al_null(al_car(Hdr)))) orelse
+                                                al_truthy(xae_mtp_hole_p(al_car(Hdr)))) of
+                                                true ->
+                                                    xae_mtp_hdr_tps_ok(al_cdr(Hdr));
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Collects literal value type-parameter names (skipping ! effect params) from a template generic def header into a tpset map.
+% -spec xae_mtp_hdr_tpset(any(), xae_str_set()) -> xae_str_set().
+xae_mtp_hdr_tpset(Tps, Acc) ->
+    case al_null((is_list(Tps) andalso Tps =/= [])) of
+        true -> Acc;
+        false -> case (is_atom(al_car(Tps)) andalso
+            (not al_null(al_car(Tps))) andalso
+            (not al_truthy(xae_sym_bang_p(al_car(Tps))))) of
+            true -> xae_mtp_hdr_tpset(al_cdr(Tps), al_put(Acc, string:lowercase(al_str(al_car(Tps))), true));
+            false -> xae_mtp_hdr_tpset(al_cdr(Tps), Acc)
+        end
+    end.
+
+%% Rewrites unquote holes inside a generic template def header while leaving literal name and tparams intact.
+xae_mtp_rw_hdr_list(Xs, Mlex, Env, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            X = al_car(Xs),
+            xae_mtp_rw_hdr_list(
+                al_cdr(Xs),
+                Mlex,
+                Env,
+                al_cons(case al_truthy(xae_mtp_hole_p(X)) of
+                    true -> xae_mtp_hole(X, Mlex, Env);
+                    false -> X
+                end, Acc)
+            )
+    end.
+
+%% Rewrites a plain or generic template def header, processing only unquote holes.
+xae_mtp_rw_hdr(Hdr, Mlex, Env) ->
+    case al_truthy(xae_mtp_hole_p(Hdr)) of
+        true -> xae_mtp_hole(Hdr, Mlex, Env);
+        false -> case (is_list(Hdr) andalso Hdr =/= []) of
+            true -> xae_mtp_rw_hdr_list(Hdr, Mlex, Env, nil);
+            false -> Hdr
+        end
+    end.
+
+%% Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope.
+xae_mtp_rw_ret(Rawret, Sc, Mlex, Env) ->
+    case al_truthy(xae_mtp_hole_p(Rawret)) of
+        true -> xae_mtp_hole(Rawret, Mlex, Env);
+        false ->
+            Typs = xae_mod_all_types_map(Env),
+            Aliases = al_at(Env, 5),
+            Modmap = al_at(Env, 6),
+            Tpset = xae_mod_env_tpset(Env),
+            case ((is_list(Rawret) andalso Rawret =/= []) andalso (xae_proper_list_len_loop(Rawret, 0) =:= 2)) of
+                true ->
+                    T0 = al_car(Rawret),
+                    P0 = al_car(al_cdr(Rawret)),
+                    ResTp = maps:is_key("result", Tpset),
+                    ResTy = begin
+                        Ar = xae_mod_lookup_type_arity("result", Typs, Aliases, Modmap),
+                        ((not (Ar =:= nil orelse Ar =:= [])) andalso (Ar =:= 0))
+                    end,
+                    T0NonAtomic = case is_atom(T0) of
+                        true ->
+                            case (not (T0 =:= nil orelse T0 =:= [])) of
+                                true ->
+                                    begin
+                                        Ts = string:lowercase(al_str(T0)),
+                                        ((Ts =:= "values") orelse
+                                            (Ts =:= "fn") orelse
+                                            (Ts =:= "function") orelse
+                                            (Ts =:= "struct") orelse
+                                            (Ts =:= "?") orelse
+                                            (Ts =:= "tuple"))
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    HasRes = case (not al_truthy(ResTp)) of true -> xae_ret_mentions_result_p(P0); false -> nil end,
+                    case al_truthy(xae_mtp_hole_p(P0)) of
+                        true -> xae_mtp_rw_type(Rawret, Mlex, Env);
+                        false -> case ((not al_truthy(ResTp)) andalso
+                            (not al_truthy(ResTy)) andalso
+                            (not al_truthy(T0NonAtomic)) andalso
+                            (P0 =:= result)) of
+                            true -> [xae_mtp_rw_type(T0, Mlex, Env), xae_mtp_sub(P0, Sc, Mlex, Env)];
+                            false -> case (not (is_list(P0) andalso P0 =/= [])) of
+                                true -> xae_mtp_rw_type(Rawret, Mlex, Env);
+                                false -> case (is_atom(T0) andalso (not (T0 =:= nil orelse T0 =:= []))) of
+                                    true -> Ts_1 = string:lowercase(al_str(T0)),
+                                    case ((Ts_1 =:= "values") orelse
+                                        (Ts_1 =:= "fn") orelse
+                                        (Ts_1 =:= "function") orelse
+                                        (Ts_1 =:= "struct") orelse
+                                        (Ts_1 =:= "?") orelse
+                                        (Ts_1 =:= "tuple")) of
+                                        true -> xae_mtp_rw_type(Rawret, Mlex, Env);
+                                        false -> case ((Ts_1 =:= "list") orelse
+                                            (Ts_1 =:= "vec") orelse
+                                            (Ts_1 =:= "pvec") orelse
+                                            (Ts_1 =:= "!vec") orelse
+                                            (Ts_1 =:= "map") orelse
+                                            (Ts_1 =:= "!map") orelse
+                                            (Ts_1 =:= "pair") orelse
+                                            (Ts_1 =:= "future")) of
+                                            true -> case (al_truthy(HasRes) orelse al_truthy(xae_ret_pred_head_p(P0))) of
+                                                true -> [xae_mtp_rw_type(T0, Mlex, Env), xae_mtp_sub(P0, Sc, Mlex, Env)];
+                                                false -> xae_mtp_rw_type(Rawret, Mlex, Env)
+                                            end;
+                                            false -> Ar_1 = xae_mod_lookup_type_arity(Ts_1, Typs, Aliases, Modmap),
+                                            case ((not (Ar_1 =:= nil orelse Ar_1 =:= [])) andalso (Ar_1 > 0)) of
+                                                true -> case ((Ar_1 =:= 1) andalso
+                                                    (not al_truthy(HasRes)) andalso
+                                                    al_truthy(xae_mod_type_expr_p(P0, Typs, Aliases, Modmap, Tpset))) of
+                                                    true -> xae_mtp_rw_type(Rawret, Mlex, Env);
+                                                    false -> case al_truthy(HasRes) of
+                                                        true -> [xae_mtp_rw_type(T0, Mlex, Env), xae_mtp_sub(P0, Sc, Mlex, Env)];
+                                                        false -> xae_mtp_rw_type(Rawret, Mlex, Env)
+                                                    end
+                                                end;
+                                                false -> case al_truthy(xae_mod_type_expr_p(Rawret, Typs, Aliases, Modmap, Tpset)) of
+                                                    true -> xae_mtp_rw_type(Rawret, Mlex, Env);
+                                                    false -> [xae_mtp_rw_type(T0, Mlex, Env), xae_mtp_sub(P0, Sc, Mlex, Env)]
+                                                end
+                                            end
+                                        end
+                                    end;
+                                    false -> [xae_mtp_rw_type(T0, Mlex, Env), xae_mtp_sub(P0, Sc, Mlex, Env)]
+                                end
+                            end
+                        end
+                    end;
+                false -> xae_mtp_rw_type(Rawret, Mlex, Env)
+            end
+    end.
+
+%% Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
+xae_mtp_params_scope(Ps, Sc) ->
+    case (al_null((is_list(Ps) andalso Ps =/= [])) orelse al_truthy(xae_mtp_hole_p(Ps))) of
+        true -> Sc;
+        false -> xae_mtp_params_scope(al_cdr(Ps), xae_mtp_bind(al_car(Ps), Sc))
+    end.
+
+%% Rewrites template parameter types, in-scope refinements, and unquote holes.
+xae_mtp_params_loop(Ps, Sc, Mlex, Env, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> xae_mtp_rev_onto(Acc, Ps);
+            false -> case al_truthy(xae_mtp_hole_p(Ps)) of
+                true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Ps, Mlex, Env));
+                false -> P = al_car(Ps),
+                xae_mtp_params_loop(
+                    al_cdr(Ps),
+                    Sc,
+                    Mlex,
+                    Env,
+                    al_cons(case al_truthy(xae_mtp_hole_p(P)) of
+                        true -> xae_mtp_hole(P, Mlex, Env);
+                        false -> case (is_list(P) andalso P =/= []) of
+                            true -> case al_pairp(al_cdr(al_cdr(P))) of
+                                true -> [al_car(P), xae_mtp_rw_type(al_nth(1, P), Mlex, Env), xae_mtp_sub(al_nth(2, P), Sc, Mlex, Env)];
+                                false -> [al_car(P), xae_mtp_rw_type(al_nth(1, P), Mlex, Env)]
+                            end;
+                            false -> P
+                        end
+                    end, Acc)
+                )
+            end
+        end
+    end.
+
+%% Returns rewritten template parameters and their scope for the surrounding body and contracts.
+xae_mtp_params(Ps, Sc, Mlex, Env) ->
+    Psc = xae_mtp_params_scope(Ps, Sc),
+    al_cons(xae_mtp_params_loop(Ps, Psc, Mlex, Env, nil), Psc).
+
+%% Scope-aware template rewriter for (lambda params [-> RetType] body...), falling back to opaque on non-standard shapes.
+xae_mtp_lambda(F, Sc, Mlex, Env) ->
+    case (al_pairp(al_cdr(F)) andalso al_truthy(xae_mtp_params_ok(al_nth(1, F)))) of
+        true ->
+            Pr = xae_mtp_params(al_nth(1, F), Sc, Mlex, Env),
+            After = al_cdr(al_cdr(F)),
+            Hasret = ((is_list(After) andalso After =/= []) andalso
+                is_atom(al_car(After)) andalso
+                (string:lowercase(al_str(al_car(After))) =:= "->") andalso
+                al_pairp(al_cdr(After)) andalso
+                al_pairp(al_cdr(al_cdr(After)))),
+            case al_truthy(Hasret) of
+                true -> [al_car(F) | [al_car(Pr) | [al_car(After) | al_cons(xae_mtp_rw_type(al_car(al_cdr(After)), Mlex, Env), xae_mtp_list(al_cdr(al_cdr(After)), al_cdr(Pr), Mlex, Env))]]];
+                false -> [al_car(F) | al_cons(al_car(Pr), xae_mtp_list(After, al_cdr(Pr), Mlex, Env))]
+            end;
+        false -> xae_mtp_opaque(F, Mlex, Env)
+    end.
+
+%% Rewrites leading requires/ensures/decreases clauses of a template def body, scoping result only inside ensures.
+xae_mtp_contracts_body(Xs, Sc, Mlex, Env, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
+            true -> xae_mtp_rev_onto(Acc, Xs);
+            false -> case al_truthy(xae_mtp_hole_p(Xs)) of
+                true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Xs, Mlex, Env));
+                false -> F = al_car(Xs),
+                case al_truthy(xae_mtp_hole_p(F)) of
+                    true -> xae_mtp_contracts_body(al_cdr(Xs), Sc, Mlex, Env, al_cons(xae_mtp_hole(F, Mlex, Env), Acc));
+                    false -> case ((not al_null(al_cdr(Xs))) andalso (is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+                        true -> Hn = string:lowercase(al_str(al_car(F))),
+                        case (Hn =:= "ensures") of
+                            true -> xae_mtp_contracts_body(
+                                al_cdr(Xs),
+                                Sc,
+                                Mlex,
+                                Env,
+                                al_cons(al_cons(al_car(F), xae_mtp_list(al_cdr(F), al_put(Sc, "result", true), Mlex, Env)), Acc)
+                            );
+                            false -> case ((Hn =:= "requires") orelse (Hn =:= "decreases")) of
+                                true -> xae_mtp_contracts_body(
+                                    al_cdr(Xs),
+                                    Sc,
+                                    Mlex,
+                                    Env,
+                                    al_cons(al_cons(al_car(F), xae_mtp_list(al_cdr(F), Sc, Mlex, Env)), Acc)
+                                );
+                                false -> xae_mtp_list_loop(Xs, Sc, Mlex, Env, Acc)
+                            end
+                        end;
+                        false -> xae_mtp_list_loop(Xs, Sc, Mlex, Env, Acc)
+                    end
+                end
+            end
+        end
+    end.
+
+%% (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope contracts/body (`result` only in return refinements and `ensures`).
+xae_mtp_def(F, Sc, Mlex, Env) ->
+    Hdr = case al_pairp(al_cdr(F)) of
+        true -> al_nth(1, F);
+        false -> nil
+    end,
+    After = case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+        true -> al_cdr(al_cdr(al_cdr(F)));
+        false -> nil
+    end,
+    Isdm = (string:lowercase(al_str(al_car(F))) =:= "defmacro"),
+    case (al_pairp(al_cdr(F)) andalso
+        al_pairp(al_cdr(al_cdr(F))) andalso
+        al_truthy(xae_mtp_hdr_ok(Hdr)) andalso
+        (is_atom(Hdr) orelse al_truthy(xae_mtp_hole_p(Hdr)) orelse (not al_truthy(Isdm))) andalso
+        al_truthy(xae_mtp_params_ok(al_nth(2, F)))) of
+        true ->
+            Hasret = ((not al_truthy(Isdm)) andalso
+                (is_list(After) andalso After =/= []) andalso
+                is_atom(al_car(After)) andalso
+                (string:lowercase(al_str(al_car(After))) =:= "->")),
+            Retok = ((not al_truthy(Hasret)) orelse
+                (al_pairp(al_cdr(After)) andalso al_pairp(al_cdr(al_cdr(After))))),
+            case (not al_truthy(Retok)) of
+                true -> xae_mtp_opaque(F, Mlex, Env);
+                false ->
+                    Tpset = case ((is_list(Hdr) andalso Hdr =/= []) andalso (not al_truthy(xae_mtp_hole_p(Hdr)))) of
+                        true -> xae_mtp_hdr_tpset(al_cdr(Hdr), #{});
+                        false -> #{}
+                    end,
+                    Env1 = xae_mod_env_with_tpset(Env, Tpset),
+                    Pr = xae_mtp_params(al_nth(2, F), Sc, Mlex, Env1),
+                    Bsc = al_cdr(Pr),
+                    Nhdr = xae_mtp_rw_hdr(Hdr, Mlex, Env),
+                    Nret = case al_truthy(Hasret) of
+                        true -> xae_mtp_rw_ret(al_car(al_cdr(After)), al_put(Bsc, "result", true), Mlex, Env1);
+                        false -> nil
+                    end,
+                    After1 = case al_truthy(Hasret) of
+                        true -> al_cdr(al_cdr(After));
+                        false -> After
+                    end,
+                    Hascap = case (not al_truthy(Isdm)) of
+                        true ->
+                            case (is_list(After1) andalso After1 =/= []) of
+                                true ->
+                                    case al_pairp(al_cdr(After1)) of
+                                        true ->
+                                            case xae_sym_bang_p(al_car(After1)) of
+                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                _ ->
+                                                    case al_pairp(al_car(After1)) of
+                                                        true ->
+                                                            xae_sym_bang_p(al_car(al_car(After1)));
+                                                        false -> nil
+                                                    end
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    Rem = case al_truthy(Hascap) of
+                        true -> al_cdr(After1);
+                        false -> After1
+                    end,
+                    Nbody = case al_truthy(Isdm) of
+                        true -> xae_mtp_list(Rem, Bsc, Mlex, Env1);
+                        false -> xae_mtp_contracts_body(Rem, Bsc, Mlex, Env1, nil)
+                    end,
+                    Wcap = case al_truthy(Hascap) of
+                        true -> al_cons(al_car(After1), Nbody);
+                        false -> Nbody
+                    end,
+                    Nrest = case al_truthy(Hasret) of
+                        true -> [al_car(After) | al_cons(Nret, Wcap)];
+                        false -> Wcap
+                    end,
+                    [al_car(F) | [Nhdr | al_cons(al_car(Pr), Nrest)]]
+            end;
+        false -> xae_mtp_opaque(F, Mlex, Env)
+    end.
+
+%% Validates that a template let/let* binding list has standard symbol, hole, or (lhs init) entries.
+xae_mtp_bnds_ok(Bnds) ->
+    case (Bnds =:= nil orelse Bnds =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+            true -> nil;
+            false -> B = al_car(Bnds),
+            case ((is_atom(B) andalso (not (B =:= nil orelse B =:= []))) orelse
+                al_truthy(xae_mtp_hole_p(B)) orelse
+                ((is_list(B) andalso B =/= []) andalso
+                    al_truthy(xae_proper_list_p(B)) andalso
+                    al_pairp(al_cdr(B)) andalso
+                    al_null(al_cdr(al_cdr(B))) andalso
+                    (is_atom(al_car(B)) orelse
+                        al_truthy(xae_mtp_hole_p(al_car(B))) orelse
+                        (al_pairp(al_car(B)) andalso
+                            is_atom(al_car(al_car(B))) andalso
+                            al_pairp(al_cdr(al_car(B))) andalso
+                            al_null(al_cdr(al_cdr(al_car(B)))))))) of
+                true -> xae_mtp_bnds_ok(al_cdr(Bnds));
+                false -> nil
+            end
+        end
+    end.
+
+%% rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body)
+xae_mtp_bnds_loop(Bnds, Sc, Isstar, Nsc, Mlex, Env, Acc) ->
+    case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+        true -> al_cons(lists:reverse(Acc), Nsc);
+        false -> B = al_car(Bnds),
+        case al_truthy(xae_mtp_hole_p(B)) of
+            true -> xae_mtp_bnds_loop(
+                al_cdr(Bnds),
+                Sc,
+                Isstar,
+                Nsc,
+                Mlex,
+                Env,
+                al_cons(xae_mtp_hole(B, Mlex, Env), Acc)
+            );
+            false -> case (is_list(B) andalso B =/= []) of
+                true -> Lhs = al_car(B),
+                Init = xae_mtp_sub(
+                    al_nth(1, B),
+                    case al_truthy(Isstar) of
+                        true -> Nsc;
+                        false -> Sc
+                    end,
+                    Mlex,
+                    Env
+                ),
+                Nlhs = case al_truthy(xae_mtp_hole_p(Lhs)) of
+                    true -> xae_mtp_hole(Lhs, Mlex, Env);
+                    false -> case (is_list(Lhs) andalso Lhs =/= []) of
+                        true -> [al_car(Lhs), xae_mtp_rw_type(al_nth(1, Lhs), Mlex, Env)];
+                        false -> Lhs
+                    end
+                end,
+                xae_mtp_bnds_loop(
+                    al_cdr(Bnds),
+                    Sc,
+                    Isstar,
+                    xae_mtp_bind(Lhs, Nsc),
+                    Mlex,
+                    Env,
+                    al_cons([Nlhs, Init], Acc)
+                );
+                false -> xae_mtp_bnds_loop(al_cdr(Bnds), Sc, Isstar, xae_mtp_bind(B, Nsc), Mlex, Env, al_cons(B, Acc))
+            end
+        end
+    end.
+
+%% Scope-aware template rewriter for let/let*/par-let, propagating sequential vs parallel binder scopes.
+xae_mtp_let(F, Sc, Mlex, Env) ->
+    Bnds = al_nth(1, F),
+    case al_null(al_pairp(al_cdr(F))) of
+        true -> xae_mtp_opaque(F, Mlex, Env);
+        false -> case al_truthy(xae_mtp_hole_p(Bnds)) of
+            true -> [al_car(F) | al_cons(xae_mtp_hole(Bnds, Mlex, Env), xae_mtp_list(al_cdr(al_cdr(F)), Sc, Mlex, Env))];
+            false -> case al_truthy(xae_mtp_bnds_ok(Bnds)) of
+                true -> Isstar = (string:lowercase(al_str(al_car(F))) =:= "let*"),
+                Br = xae_mtp_bnds_loop(Bnds, Sc, Isstar, Sc, Mlex, Env, nil),
+                [al_car(F) | al_cons(al_car(Br), xae_mtp_list(al_cdr(al_cdr(F)), al_cdr(Br), Mlex, Env))];
+                false -> xae_mtp_opaque(F, Mlex, Env)
+            end
+        end
+    end.
+
+%% Scope-aware template rewriter for (bind/mv-let vars producer body...), scoping vars only over body.
+xae_mtp_bind_form(F, Sc, Mlex, Env) ->
+    case (al_pairp(al_cdr(F)) andalso
+        al_pairp(al_cdr(al_cdr(F))) andalso
+        al_truthy(xae_mtp_params_ok(al_nth(1, F)))) of
+        true ->
+            Pr = xae_mtp_params(al_nth(1, F), Sc, Mlex, Env),
+            [al_car(F) | [al_car(Pr) | al_cons(xae_mtp_sub(al_nth(2, F), Sc, Mlex, Env), xae_mtp_list(al_cdr(al_cdr(al_cdr(F))), al_cdr(Pr), Mlex, Env))]];
+        false -> xae_mtp_opaque(F, Mlex, Env)
+    end.
+
+%% Rewrites template cond clauses while preserving unquote holes and dotted tails.
+xae_mtp_cond_cls(Cls, Sc, Mlex, Env, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
+            true -> xae_mtp_rev_onto(Acc, Cls);
+            false -> case al_truthy(xae_mtp_hole_p(Cls)) of
+                true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Cls, Mlex, Env));
+                false -> Cl = al_car(Cls),
+                xae_mtp_cond_cls(
+                    al_cdr(Cls),
+                    Sc,
+                    Mlex,
+                    Env,
+                    al_cons(case al_truthy(xae_mtp_hole_p(Cl)) of
+                        true -> xae_mtp_hole(Cl, Mlex, Env);
+                        false -> xae_mtp_list(Cl, Sc, Mlex, Env)
+                    end, Acc)
+                )
+            end
+        end
+    end.
+
+%% Rewrites template case clauses keeping datum keys opaque (holes only) and rewriting arm bodies.
+xae_mtp_case_cls(Cls, Sc, Mlex, Env, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
+            true -> xae_mtp_rev_onto(Acc, Cls);
+            false -> case al_truthy(xae_mtp_hole_p(Cls)) of
+                true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Cls, Mlex, Env));
+                false -> Cl = al_car(Cls),
+                xae_mtp_case_cls(
+                    al_cdr(Cls),
+                    Sc,
+                    Mlex,
+                    Env,
+                    al_cons(case al_truthy(xae_mtp_hole_p(Cl)) of
+                        true -> xae_mtp_hole(Cl, Mlex, Env);
+                        false -> case (is_list(Cl) andalso Cl =/= []) of
+                            true -> al_cons(xae_mtp_opaque(al_car(Cl), Mlex, Env), xae_mtp_list(al_cdr(Cl), Sc, Mlex, Env));
+                            false -> Cl
+                        end
+                    end, Acc)
+                )
+            end
+        end
+    end.
+
+%% Iteratively detects whether a match pattern contains any unquote/unquote-splicing hole.
+xae_mtp_pat_has_hole(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case al_truthy(xae_mtp_hole_p(al_car(Stk))) of
+            true -> true;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xae_mtp_pat_has_hole([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))]);
+                false -> xae_mtp_pat_has_hole(al_cdr(Stk))
+            end
+        end
+    end.
+
+%% variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
+xae_mtp_pat_syms(Stk, Sc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Sc;
+        false -> case is_atom(al_car(Stk)) of
+            true -> S = string:lowercase(al_str(al_car(Stk))),
+            case (al_null(al_car(Stk)) orelse (S =:= "_") orelse (S =:= "t")) of
+                true -> xae_mtp_pat_syms(al_cdr(Stk), Sc);
+                false -> xae_mtp_pat_syms(al_cdr(Stk), al_put(Sc, S, true))
+            end;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> P = al_car(Stk),
+                case (is_atom(al_car(P)) andalso
+                    ((string:lowercase(al_str(al_car(P))) =:= "quote") orelse
+                        (string:lowercase(al_str(al_car(P))) =:= "__xa_vec_lit"))) of
+                    true -> xae_mtp_pat_syms(al_cdr(Stk), Sc);
+                    false ->
+                        xae_mtp_pat_syms(
+                            [case is_atom(al_car(P)) of
+                                true -> al_cdr(P);
+                                false -> al_car(P)
+                            end | al_cons(case is_atom(al_car(P)) of
+                                true -> nil;
+                                false -> al_cdr(P)
+                            end, al_cdr(Stk))],
+                            Sc
+                        )
+                end;
+                false -> xae_mtp_pat_syms(al_cdr(Stk), Sc)
+            end
+        end
+    end.
+
+%% Rewrites template match/recv-match clauses (including :after and hole-carrying patterns) with per-arm scopes.
+xae_mtp_match_cls(Cls, Isrecv, Sc, Mlex, Env, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
+            true -> xae_mtp_rev_onto(Acc, Cls);
+            false -> case al_truthy(xae_mtp_hole_p(Cls)) of
+                true -> xae_mtp_rev_onto(Acc, xae_mtp_hole(Cls, Mlex, Env));
+                false -> Cl = al_car(Cls),
+                xae_mtp_match_cls(
+                    al_cdr(Cls),
+                    Isrecv,
+                    Sc,
+                    Mlex,
+                    Env,
+                    al_cons(case al_truthy(xae_mtp_hole_p(Cl)) of
+                        true -> xae_mtp_hole(Cl, Mlex, Env);
+                        false -> case al_null((is_list(Cl) andalso Cl =/= [])) of
+                            true -> Cl;
+                            false -> case (al_truthy(Isrecv) andalso
+                                al_pairp(al_car(Cl)) andalso
+                                is_atom(al_car(al_car(Cl))) andalso
+                                (string:lowercase(al_str(al_car(al_car(Cl)))) =:= ":after") andalso
+                                al_pairp(al_cdr(al_car(Cl)))) of
+                                true -> al_cons([al_car(al_car(Cl)), xae_mtp_sub(al_nth(1, al_car(Cl)), Sc, Mlex, Env)], xae_mtp_list(al_cdr(Cl), Sc, Mlex, Env));
+                                false -> case al_truthy(xae_mtp_pat_has_hole([al_car(Cl)])) of
+                                    true -> al_cons(xae_mtp_opaque(al_car(Cl), Mlex, Env), xae_mtp_list(al_cdr(Cl), xae_mtp_pat_syms([al_car(Cl)], Sc), Mlex, Env));
+                                    false -> Pr = xae_mod_pat_eval(al_car(Cl), nil, Env, Sc),
+                                    al_cons(al_car(Pr), xae_mtp_list(al_cdr(Cl), al_cdr(Pr), Mlex, Env))
+                                end
+                            end
+                        end
+                    end, Acc)
+                )
+            end
+        end
+    end.
+
+%% Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable __xa_b_* aliases.
+xae_mtp_call_head(S, Sc, Env) ->
+    R = xae_mtp_sym(S, Sc, Env),
+    case (is_atom(R) andalso (R =:= S) andalso (not (S =:= nil orelse S =:= []))) of
+        true ->
+            Nm = string:lowercase(al_str(S)),
+            case (al_null(maps:is_key(Nm, Sc)) andalso al_truthy(xae_mtp_shielded_bi_p(Nm))) of
+                true -> al_sym(("__xa_b_" ++ Nm));
+                false -> R
+            end;
+        false -> R
+    end.
+
+%% Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
+xae_mtp_expr(F, Sc, Mlex, Env) ->
+    case (is_tuple(F) andalso element(1, F) =:= al_vec) of
+        true -> xae_mtp_opaque(F, Mlex, Env);
+        false -> case al_null((is_list(F) andalso F =/= [])) of
+            true -> case (is_atom(F) andalso (not (F =:= nil orelse F =:= []))) of
+                true -> xae_mtp_sym(F, Sc, Env);
+                false -> F
+            end;
+            false -> case al_truthy(xae_mtp_hole_p(F)) of
+                true -> xae_mtp_hole(F, Mlex, Env);
+                false -> case al_null(xae_proper_list_p(F)) of
+                    true -> xae_mtp_opaque(F, Mlex, Env);
+                    false -> case al_null(is_atom(al_car(F))) of
+                        true -> xae_mtp_list(F, Sc, Mlex, Env);
+                        false -> Hn = string:lowercase(al_str(al_car(F))),
+                        case ((Hn =:= "quote") orelse
+                            (Hn =:= "__xa_vec_lit") orelse
+                            (Hn =:= "quasiquote") orelse
+                            (Hn =:= "unquote") orelse
+                            (Hn =:= "unquote-splicing") orelse
+                            (Hn =:= "struct") orelse
+                            (Hn =:= "defstruct") orelse
+                            (Hn =:= "data") orelse
+                            (Hn =:= "type") orelse
+                            (Hn =:= "module") orelse
+                            (Hn =:= "import") orelse
+                            (Hn =:= "export")) of
+                            true -> xae_mtp_opaque(F, Mlex, Env);
+                            false -> case ((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) of
+                                true -> xae_mtp_let(F, Sc, Mlex, Env);
+                                false -> case (Hn =:= "lambda") of
+                                    true -> xae_mtp_lambda(F, Sc, Mlex, Env);
+                                    false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
+                                        true -> xae_mtp_bind_form(F, Sc, Mlex, Env);
+                                        false -> case ((Hn =:= "def") orelse
+                                            (Hn =:= "defun") orelse
+                                            (Hn =:= "def-") orelse
+                                            (Hn =:= "defun-local") orelse
+                                            (Hn =:= "defmacro")) of
+                                            true -> xae_mtp_def(F, Sc, Mlex, Env);
+                                            false -> case (Hn =:= "cond") of
+                                                true -> al_cons(al_car(F), xae_mtp_cond_cls(al_cdr(F), Sc, Mlex, Env, nil));
+                                                false -> case (Hn =:= "case") of
+                                                    true -> case al_pairp(al_cdr(F)) of
+                                                        true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_case_cls(al_cdr(al_cdr(F)), Sc, Mlex, Env, nil))];
+                                                        false -> F
+                                                    end;
+                                                    false -> case (Hn =:= "match") of
+                                                        true -> case al_pairp(al_cdr(F)) of
+                                                            true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_match_cls(al_cdr(al_cdr(F)), nil, Sc, Mlex, Env, nil))];
+                                                            false -> F
+                                                        end;
+                                                        false -> case (Hn =:= "recv-match") of
+                                                            true -> al_cons(al_car(F), xae_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, nil));
+                                                            false -> case ((Hn =:= "if") orelse
+                                                                (Hn =:= "and") orelse
+                                                                (Hn =:= "or") orelse
+                                                                (Hn =:= "progn") orelse
+                                                                (Hn =:= "__xa_while") orelse
+                                                                (Hn =:= "catch-return") orelse
+                                                                (Hn =:= "return-val") orelse
+                                                                (Hn =:= "values") orelse
+                                                                (Hn =:= "with-arena") orelse
+                                                                (Hn =:= "future") orelse
+                                                                (Hn =:= "->>")) of
+                                                                true -> al_cons(al_car(F), xae_mtp_list(al_cdr(F), Sc, Mlex, Env));
+                                                                false -> al_cons(xae_mtp_call_head(al_car(F), Sc, Env), xae_mtp_list(al_cdr(F), Sc, Mlex, Env))
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
+xae_mtp_def_names(Stk, Sc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Sc;
+        false -> case al_null(al_pairp(al_car(Stk))) of
+            true -> xae_mtp_def_names(al_cdr(Stk), Sc);
+            false -> X = al_car(Stk),
+            Hd = al_car(X),
+            Hn = case is_atom(Hd) of
+                true -> string:lowercase(al_str(Hd));
+                false -> ""
+            end,
+            Dnm = case (((Hn =:= "def") orelse
+                    (Hn =:= "defun") orelse
+                    (Hn =:= "def-") orelse
+                    (Hn =:= "defun-local") orelse
+                    (Hn =:= "defmacro")) andalso
+                al_pairp(al_cdr(X))) of
+                true -> xae_def_hdr_name(al_nth(1, X));
+                false -> nil
+            end,
+            Sc2 = case (not (Dnm =:= nil orelse Dnm =:= [])) of
+                true -> al_put(Sc, string:lowercase(al_str(Dnm)), true);
+                false -> Sc
+            end,
+            xae_mtp_def_names([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))], Sc2)
+        end
+    end.
+
+%% Entry point for hygienic module template rewriting, pre-seeding scope with use-site def names in the template.
+xae_mod_tpl_root(Form, Mlex, Env) ->
+    xae_mtp_expr(Form, xae_mtp_def_names([Form], #{}), Mlex, Env).
+
+%% Rewrites expressions inside unquote holes within a quasiquoted vector literal.
+xae_mod_rw_qq_vec(V, I, N, Depth, Lex, Env, Acc) ->
+    case (I >= N) of
+        true -> al_apply(vec, lists:reverse(Acc));
+        false ->
+            xae_mod_rw_qq_vec(
+                V,
+                al_wrap((I + 1)),
+                N,
+                Depth,
+                Lex,
+                Env,
+                al_cons(xae_mod_rw_qq(al_at(V, I), Depth, Lex, Env), Acc)
+            )
+    end.
+
+%% Non-template quasiquote rewriter that leaves template data untouched and rewrites only depth-0 unquote holes.
+xae_mod_rw_qq(Form, Depth, Lex, Env) ->
+    case (is_tuple(Form) andalso element(1, Form) =:= al_vec) of
+        true -> xae_mod_rw_qq_vec(Form, 0, al_len(Form), Depth, Lex, Env, nil);
+        false -> case (not (is_list(Form) andalso Form =/= [])) of
+            true -> Form;
+            false -> Hd = al_car(Form),
+            Tl = al_cdr(Form),
+            case (is_atom(Hd) andalso
+                ((string:lowercase(al_str(Hd)) =:= "unquote") orelse
+                    (string:lowercase(al_str(Hd)) =:= "unquote-splicing")) andalso
+                (is_list(Tl) andalso Tl =/= []) andalso
+                al_null(al_cdr(Tl))) of
+                true -> case (Depth =:= 0) of
+                    true -> [Hd, xae_mod_rw_expr(al_car(Tl), Lex, Env)];
+                    false -> [Hd, xae_mod_rw_qq(al_car(Tl), al_wrap((Depth - 1)), Lex, Env)]
+                end;
+                false -> case (is_atom(Hd) andalso
+                    (string:lowercase(al_str(Hd)) =:= "quasiquote") andalso
+                    (is_list(Tl) andalso Tl =/= []) andalso
+                    al_null(al_cdr(Tl))) of
+                    true -> [Hd, xae_mod_rw_qq(al_car(Tl), al_wrap((Depth + 1)), Lex, Env)];
+                    false -> al_cons(xae_mod_rw_qq(Hd, Depth, Lex, Env), xae_mod_rw_qq(Tl, Depth, Lex, Env))
+                end
+            end
+        end
+    end.
+
+%% macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
+%% macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
+xae_mod_rw_csym(S, Lex, Env, Callp) ->
+    R = xae_mod_rw_sym(S, Lex, nil, Env),
+    case (al_truthy(Callp) andalso
+        (al_len(Env) > 10) andalso
+        (not al_null(al_at(Env, 7))) andalso
+        (not al_null(al_at(Env, 0))) andalso
+        is_atom(S) andalso
+        (not (S =:= nil orelse S =:= []))) of
+        true ->
+            Nm = string:lowercase(al_str(S)),
+            case ((not maps:is_key(Nm, Lex)) andalso
+                maps:is_key(Nm, al_at(Env, 10)) andalso
+                (string:lowercase(al_str(R)) =:= (al_at(Env, 0) ++ "/" ++ Nm))) of
+                true -> al_sym((al_at(Env, 0) ++ "/__xa_mh_" ++ Nm));
+                false -> R
+            end;
+        false -> R
+    end.
+
+%% A let-shaped datum is rewritten as a binding form only if every entry is (lhs rhs).
+xae_mod_bnds_pair_list_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> B = al_car(Xs),
+            case (is_list(B) andalso B =/= []) of
+                true ->
+                    case al_pairp(al_cdr(B)) of
+                        true ->
+                            case al_null(al_cdr(al_cdr(B))) of
+                                true ->
+                                    xae_mod_bnds_pair_list_p(al_cdr(Xs));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Clause walkers require a proper list of nonempty proper clauses, not raw macro data.
+xae_mod_all_proper_pairs_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case (al_pairp(al_car(Xs)) andalso al_truthy(xae_proper_list_p(al_car(Xs)))) of
+                true -> xae_mod_all_proper_pairs_p(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% Rewrites module expressions without applying special-form walkers to opaque macro arguments.
+xae_mod_rw_expr(Expr, Lex, Env) ->
+    case (not (is_list(Expr) andalso Expr =/= [])) of
+        true -> case is_atom(Expr) of
+            true -> xae_mod_rw_csym(Expr, Lex, Env, true);
+            false -> Expr
+        end;
+        false -> case (not al_truthy(xae_proper_list_p(al_cdr(Expr)))) of
+            true -> Expr;
+            false -> Hd = al_car(Expr),
+            Args = al_cdr(Expr),
+            case (not is_atom(Hd)) of
+                true -> xae_mod_rw_exprs(Expr, Lex, Env);
+                false ->
+                    Hn = string:lowercase(al_str(Hd)),
+                    case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                        true -> case ((Hn =:= "quote") andalso
+                            (al_len(Env) > 7) andalso
+                            (not al_null(al_at(Env, 7))) andalso
+                            (is_list(Args) andalso Args =/= []) andalso
+                            al_truthy(xae_mfl_memq(Expr, al_at(Env, 8)))) of
+                            true -> [Hd, xae_mtp_sym(al_car(Args), #{}, Env)];
+                            false -> Expr
+                        end;
+                        false -> case (Hn =:= "quasiquote") of
+                            true -> case (not ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args)))) of
+                                true -> xae_raise("Malformed quasiquote: expects 1 argument");
+                                false ->
+                                    [
+                                        Hd,
+                                        case ((al_len(Env) > 7) andalso
+                                            (not al_null(al_at(Env, 7))) andalso
+                                            al_truthy(xae_mfl_memq(Expr, al_at(Env, 8)))) of
+                                            true -> xae_mod_tpl_root(al_car(Args), Lex, Env);
+                                            false -> xae_mod_rw_qq(al_car(Args), 0, Lex, Env)
+                                        end
+                                    ]
+                            end;
+                            false -> case (Hn =:= "module") of
+                                true -> xae_raise("Module error: module must be at top level");
+                                false -> case (Hn =:= "import") of
+                                    true -> xae_raise("Module error: import must be at top level");
+                                    false -> case (((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) andalso
+                                        (is_list(Args) andalso Args =/= []) andalso
+                                        al_truthy(xae_mod_bnds_pair_list_p(al_car(Args)))) of
+                                        true -> Br = xae_mod_rw_let_bnds(al_car(Args), Lex, Lex, (Hn =:= "let*"), Env, nil),
+                                        Rbnds = al_car(Br),
+                                        Blex = al_cdr(Br),
+                                        [Hd | al_cons(Rbnds, xae_mod_rw_exprs(al_cdr(Args), Blex, Env))];
+                                        false -> case (((Hn =:= "mv-let") orelse (Hn =:= "bind")) andalso
+                                            (is_list(Args) andalso Args =/= []) andalso
+                                            al_pairp(al_cdr(Args)) andalso
+                                            al_truthy(xae_proper_list_p(al_car(Args)))) of
+                                            true -> Pr = xae_mod_rw_params(al_car(Args), Lex, Env),
+                                            Nbnds = al_car(Pr),
+                                            Nlex = al_cdr(Pr),
+                                            [Hd | [Nbnds | al_cons(xae_mod_rw_expr(al_car(al_cdr(Args)), Lex, Env), xae_mod_rw_exprs(al_cdr(al_cdr(Args)), Nlex, Env))]];
+                                            false -> case ((Hn =:= "lambda") andalso
+                                                (is_list(Args) andalso Args =/= []) andalso
+                                                al_truthy(xae_proper_list_p(al_car(Args)))) of
+                                                true -> Pr_1 = xae_mod_rw_params(al_car(Args), Lex, Env),
+                                                Nparams = al_car(Pr_1),
+                                                Nlex_1 = al_cdr(Pr_1),
+                                                After = al_cdr(Args),
+                                                Hasret = ((is_list(After) andalso After =/= []) andalso
+                                                    is_atom(al_car(After)) andalso
+                                                    (string:lowercase(al_str(al_car(After))) =:= "->") andalso
+                                                    al_pairp(al_cdr(After))),
+                                                case al_truthy(Hasret) of
+                                                    true ->
+                                                        Nret = xae_mod_rw_type(al_car(al_cdr(After)), xae_mod_env_tpset(Env), Env),
+                                                        [Hd | [Nparams | [al_car(After) | al_cons(Nret, xae_mod_rw_exprs(al_cdr(al_cdr(After)), Nlex_1, Env))]]];
+                                                    false -> [Hd | al_cons(Nparams, xae_mod_rw_exprs(After, Nlex_1, Env))]
+                                                end;
+                                                false -> case ((Hn =:= "case") andalso
+                                                    (is_list(Args) andalso Args =/= []) andalso
+                                                    al_truthy(xae_mod_all_proper_pairs_p(al_cdr(Args)))) of
+                                                    true -> [Hd | al_cons(xae_mod_rw_expr(al_car(Args), Lex, Env), xae_mod_rw_case_cls(al_cdr(Args), Lex, Env, nil))];
+                                                    false -> case ((Hn =:= "cond") andalso al_truthy(xae_mod_all_proper_pairs_p(Args))) of
+                                                        true -> al_cons(Hd, xae_mod_rw_cond_cls(Args, Lex, Env, nil));
+                                                        false -> case ((Hn =:= "match") andalso
+                                                            (is_list(Args) andalso Args =/= []) andalso
+                                                            al_truthy(xae_mod_all_proper_pairs_p(al_cdr(Args)))) of
+                                                            true -> [Hd | al_cons(xae_mod_rw_expr(al_car(Args), Lex, Env), xae_mod_rw_match_cls(al_cdr(Args), nil, Lex, Env, nil))];
+                                                            false -> case ((Hn =:= "recv-match") andalso al_truthy(xae_mod_all_proper_pairs_p(Args))) of
+                                                                true -> al_cons(Hd, xae_mod_rw_match_cls(Args, true, Lex, Env, nil));
+                                                                false -> case ((Hn =:= "if") orelse
+                                                                    (Hn =:= "and") orelse
+                                                                    (Hn =:= "or") orelse
+                                                                    (Hn =:= "progn") orelse
+                                                                    (Hn =:= "catch-return") orelse
+                                                                    (Hn =:= "return-val") orelse
+                                                                    (Hn =:= "values") orelse
+                                                                    (Hn =:= "with-arena") orelse
+                                                                    (Hn =:= "future") orelse
+                                                                    (Hn =:= "->>") orelse
+                                                                    (Hn =:= "let") orelse
+                                                                    (Hn =:= "let*") orelse
+                                                                    (Hn =:= "par-let") orelse
+                                                                    (Hn =:= "mv-let") orelse
+                                                                    (Hn =:= "bind") orelse
+                                                                    (Hn =:= "lambda") orelse
+                                                                    (Hn =:= "case") orelse
+                                                                    (Hn =:= "cond") orelse
+                                                                    (Hn =:= "match") orelse
+                                                                    (Hn =:= "recv-match")) of
+                                                                    true -> al_cons(Hd, xae_mod_rw_exprs(Args, Lex, Env));
+                                                                    false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar") orelse (Hn =:= "while")) of
+                                                                        true -> xae_raise(("Pure error: Alien is strictly pure; " ++ Hn ++ " is not supported"));
+                                                                        false -> Nhd = xae_mod_rw_csym(Hd, Lex, Env, xae_mfl_memq(Expr, al_at(Env, 8))),
+                                                                        al_cons(Nhd, xae_mod_rw_exprs(Args, Lex, Env))
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+            end
+        end
+    end.
+
+%% Tail-recursively applies xae-mod-rw-expr across a list of expressions.
+xae_mod_rw_exprs_loop(Xs, Lex, Env, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xae_mod_rw_exprs_loop(al_cdr(Xs), Lex, Env, al_cons(xae_mod_rw_expr(al_car(Xs), Lex, Env), Acc))
+    end.
+
+%% Rewrites a list of module expressions under the current lexical shadowing map.
+xae_mod_rw_exprs(Xs, Lex, Env) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> xae_mod_rw_exprs_loop(Xs, Lex, Env, nil)
+    end.
+
+%% Merges local module type arities with exported types brought in via unqualified imports.
+% -spec xae_mod_all_types_map(list()) -> xae_str_int_map().
+xae_mod_all_types_map(Env) ->
+    Typmap = al_at(Env, 2),
+    Unqual = al_at(Env, 4),
+    Modmap = al_at(Env, 6),
+    xae_mod_collect_typs_unqual(maps:keys(Unqual), Unqual, Modmap, Typmap).
+
+%% Populates a type-arity map with every unqualified-imported symbol that names an exported struct or data type.
+% -spec xae_mod_collect_typs_unqual(xae_str_list(), #{string() => xae_str_pair()}, #{string() => list()}, xae_str_int_map()) -> xae_str_int_map().
+xae_mod_collect_typs_unqual(Ks, Unqual, Modmap, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            Tmod = al_car(maps:get(K, Unqual, nil)),
+            case al_truthy(xae_mod_is_exported_type_p(Tmod, K, Modmap)) of
+                true ->
+                    Mrec = maps:get(Tmod, Modmap, nil),
+                    Ar0 = case (Mrec =:= nil orelse Mrec =:= []) of
+                        true -> 0;
+                        false -> maps:get(K, al_at(Mrec, 2), nil)
+                    end,
+                    Ar = case is_number(Ar0) of
+                        true -> Ar0;
+                        false -> 0
+                    end,
+                    xae_mod_collect_typs_unqual(al_cdr(Ks), Unqual, Modmap, al_put(Acc, K, Ar));
+                false -> xae_mod_collect_typs_unqual(al_cdr(Ks), Unqual, Modmap, Acc)
+            end
+    end.
+
+%% Resolves the generic parameter arity of a local or alias/module-qualified type name.
+xae_mod_lookup_type_arity(Hs, Typs, Aliases, Modmap) ->
+    Sl = xae_mod_last_slash(Hs, 0, -1),
+    case ((Sl > 0) andalso (al_wrap((Sl + 1)) < al_len(Hs))) of
+        true ->
+            Pfx = al_sub(Hs, 0, Sl),
+            Mem = al_sub(Hs, al_wrap((Sl + 1)), al_len(Hs)),
+            Ah = case (Aliases =:= nil orelse Aliases =:= []) of
+                true -> nil;
+                false -> maps:get(Pfx, Aliases, nil)
+            end,
+            Tm = case (Ah =:= nil orelse Ah =:= []) of
+                true -> Pfx;
+                false -> al_at(Ah, 0)
+            end,
+            Mrec = case (Modmap =:= nil orelse Modmap =:= []) of
+                true -> nil;
+                false -> maps:get(Tm, Modmap, nil)
+            end,
+            case (Mrec =:= nil orelse Mrec =:= []) of
+                true -> nil;
+                false -> maps:get(Mem, al_at(Mrec, 2), nil)
+            end;
+        false -> maps:get(Hs, Typs, nil)
+    end.
+
+%% Checks that every argument in a module-level compound type expression is a valid type expression.
+xae_mod_type_expr_list_p(Xs, Typs, Aliases, Modmap, Tpset) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso
+            al_truthy(xae_mod_type_expr_p(al_car(Xs), Typs, Aliases, Modmap, Tpset))) of
+            true -> xae_mod_type_expr_list_p(al_cdr(Xs), Typs, Aliases, Modmap, Tpset);
+            false -> nil
+        end
+    end.
+
+%% Module-pass predicate distinguishing valid type expressions from return-type refinement pairs (T pred).
+xae_mod_type_expr_p(Expr, Typs, Aliases, Modmap, Tpset) ->
+    case is_atom(Expr) of
+        true -> Ls = xae_unbang_type_str(Expr),
+        case xae_atomic_type_sym_p(Expr) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                case case al_truthy(xae_sym_bang_p(Expr)) of true -> xae_type_fbip_base_p(Ls); false -> nil end of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        case maps:is_key(string:lowercase(al_str(Expr)), Tpset) of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                begin
+                                    Ar = xae_mod_lookup_type_arity(Ls, Typs, Aliases, Modmap),
+                                    ((not (Ar =:= nil orelse Ar =:= [])) andalso (Ar =:= 0))
+                                end
+                        end
+                end
+        end;
+        false -> case al_truthy(xae_t12_quote_type_p(Expr)) of
+            true -> (not al_null(xae_t12_singleton_name(Expr)));
+            false -> case (al_truthy(xae_t12_refine_shape_p(Expr)) andalso
+                al_truthy(xae_t12_mod_refine_base_arity_p(al_car(Expr), Typs, Aliases, Modmap, Tpset))) of
+                true -> true;
+                false -> case ((is_list(Expr) andalso Expr =/= []) andalso
+                    (xae_proper_list_len_loop(Expr, 0) >= 0) andalso
+                    is_atom(al_car(Expr)) andalso
+                    (not al_null(al_car(Expr))) andalso
+                    (not (al_car(Expr) =:= true))) of
+                    true -> Hd = al_car(Expr),
+                    Args = al_cdr(Expr),
+                    RawS = string:lowercase(al_str(Hd)),
+                    IsBang = xae_sym_bang_p(Hd),
+                    S = xae_unbang_type_str(Hd),
+                    N = xae_proper_list_len_loop(Args, 0),
+                    case (al_truthy(IsBang) andalso (S =:= "vec")) of
+                        true -> case (N =:= 1) of
+                            true ->
+                                xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
+                            false -> nil
+                        end;
+                        false -> case (al_truthy(IsBang) andalso (S =:= "map")) of
+                            true -> case (N =:= 2) of
+                                true ->
+                                    xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                false -> nil
+                            end;
+                            false -> case al_truthy(IsBang) of
+                                true -> nil;
+                                false -> case ((S =:= "list") orelse
+                                    (S =:= "vec") orelse
+                                    (S =:= "pvec") orelse
+                                    (S =:= "?") orelse
+                                    (S =:= "future")) of
+                                    true -> case (N =:= 1) of
+                                        true ->
+                                            xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
+                                        false -> nil
+                                    end;
+                                    false -> case ((S =:= "map") orelse (S =:= "pair")) of
+                                        true -> case (N =:= 2) of
+                                            true ->
+                                                xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                            false -> nil
+                                        end;
+                                        false -> case ((S =:= "values") orelse (S =:= "tuple")) of
+                                            true -> case (N >= 1) of
+                                                true ->
+                                                    xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                false -> nil
+                                            end;
+                                            false -> case (S =:= "struct") of
+                                                true -> case (N =:= 1) of
+                                                    true ->
+                                                        xae_mod_type_expr_p(al_car(Args), Typs, Aliases, Modmap, Tpset);
+                                                    false -> nil
+                                                end;
+                                                false -> case ((S =:= "fn") orelse (S =:= "function")) of
+                                                    true -> case ((N =:= 2) orelse ((N =:= 3) andalso al_truthy(xae_fn_eff_shape_p(al_nth(2, Args))))) of
+                                                        true ->
+                                                            case (xae_proper_list_len_loop(al_car(Args), 0) >= 0) of
+                                                                true ->
+                                                                    case al_truthy(xae_mod_type_expr_list_p(al_car(Args), Typs, Aliases, Modmap, Tpset)) of
+                                                                        true ->
+                                                                            xae_mod_type_expr_p(al_car(al_cdr(Args)), Typs, Aliases, Modmap, Tpset);
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                    false -> Ar_1 = xae_mod_lookup_type_arity(RawS, Typs, Aliases, Modmap),
+                                                    case (not (Ar_1 =:= nil orelse Ar_1 =:= [])) of
+                                                        true ->
+                                                            case (Ar_1 > 0) of
+                                                                true ->
+                                                                    case (N =:= Ar_1) of
+                                                                        true ->
+                                                                            xae_mod_type_expr_list_p(Args, Typs, Aliases, Modmap, Tpset);
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Rewrites a function's -> return type and optional refinement predicate (binding result in scope).
+xae_mod_rw_ret_sig(Rawret, Lex, Env) ->
+    Typs = xae_mod_all_types_map(Env),
+    Aliases = al_at(Env, 5),
+    Modmap = al_at(Env, 6),
+    Tpset = xae_mod_env_tpset(Env),
+    case ((is_list(Rawret) andalso Rawret =/= []) andalso (xae_proper_list_len_loop(Rawret, 0) =:= 2)) of
+        true ->
+            T0 = al_car(Rawret),
+            P0 = al_car(al_cdr(Rawret)),
+            ResTp = maps:is_key("result", Tpset),
+            ResTy = begin
+                Ar = xae_mod_lookup_type_arity("result", Typs, Aliases, Modmap),
+                ((not (Ar =:= nil orelse Ar =:= [])) andalso (Ar =:= 0))
+            end,
+            T0NonAtomic = case is_atom(T0) of
+                true ->
+                    case (not (T0 =:= nil orelse T0 =:= [])) of
+                        true ->
+                            begin
+                                Ts = string:lowercase(al_str(T0)),
+                                ((Ts =:= "values") orelse
+                                    (Ts =:= "fn") orelse
+                                    (Ts =:= "function") orelse
+                                    (Ts =:= "struct") orelse
+                                    (Ts =:= "?") orelse
+                                    (Ts =:= "tuple"))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            HasRes = case (not al_truthy(ResTp)) of true -> xae_ret_mentions_result_p(P0); false -> nil end,
+            case ((not al_truthy(ResTp)) andalso
+                (not al_truthy(ResTy)) andalso
+                (not al_truthy(T0NonAtomic)) andalso
+                (P0 =:= result)) of
+                true -> [xae_mod_rw_type(T0, Tpset, Env), xae_mod_rw_expr(P0, al_put(Lex, "result", true), Env)];
+                false -> case (not (is_list(P0) andalso P0 =/= [])) of
+                    true -> xae_mod_rw_type(Rawret, Tpset, Env);
+                    false -> case (is_atom(T0) andalso (not (T0 =:= nil orelse T0 =:= []))) of
+                        true -> Ts_1 = string:lowercase(al_str(T0)),
+                        case ((Ts_1 =:= "values") orelse
+                            (Ts_1 =:= "fn") orelse
+                            (Ts_1 =:= "function") orelse
+                            (Ts_1 =:= "struct") orelse
+                            (Ts_1 =:= "?") orelse
+                            (Ts_1 =:= "tuple")) of
+                            true -> xae_mod_rw_type(Rawret, Tpset, Env);
+                            false -> case ((Ts_1 =:= "list") orelse
+                                (Ts_1 =:= "vec") orelse
+                                (Ts_1 =:= "pvec") orelse
+                                (Ts_1 =:= "!vec") orelse
+                                (Ts_1 =:= "map") orelse
+                                (Ts_1 =:= "!map") orelse
+                                (Ts_1 =:= "pair") orelse
+                                (Ts_1 =:= "future")) of
+                                true -> case (al_truthy(HasRes) orelse al_truthy(xae_ret_pred_head_p(P0))) of
+                                    true -> [xae_mod_rw_type(T0, Tpset, Env), xae_mod_rw_expr(P0, al_put(Lex, "result", true), Env)];
+                                    false -> xae_mod_rw_type(Rawret, Tpset, Env)
+                                end;
+                                false -> Ar_1 = xae_mod_lookup_type_arity(Ts_1, Typs, Aliases, Modmap),
+                                case ((not (Ar_1 =:= nil orelse Ar_1 =:= [])) andalso (Ar_1 > 0)) of
+                                    true -> case ((Ar_1 =:= 1) andalso
+                                        (not al_truthy(HasRes)) andalso
+                                        al_truthy(xae_mod_type_expr_p(P0, Typs, Aliases, Modmap, Tpset))) of
+                                        true -> xae_mod_rw_type(Rawret, Tpset, Env);
+                                        false -> case al_truthy(HasRes) of
+                                            true -> [xae_mod_rw_type(T0, Tpset, Env), xae_mod_rw_expr(P0, al_put(Lex, "result", true), Env)];
+                                            false -> xae_mod_rw_type(Rawret, Tpset, Env)
+                                        end
+                                    end;
+                                    false -> case al_truthy(xae_mod_type_expr_p(Rawret, Typs, Aliases, Modmap, Tpset)) of
+                                        true -> xae_mod_rw_type(Rawret, Tpset, Env);
+                                        false -> [xae_mod_rw_type(T0, Tpset, Env), xae_mod_rw_expr(P0, al_put(Lex, "result", true), Env)]
+                                    end
+                                end
+                            end
+                        end;
+                        false -> [xae_mod_rw_type(T0, Tpset, Env), xae_mod_rw_expr(P0, al_put(Lex, "result", true), Env)]
+                    end
+                end
+            end;
+        false -> xae_mod_rw_type(Rawret, Tpset, Env)
+    end.
+
+%% Rewrites leading requires/decreases/ensures contract clauses (binding result in ensures) followed by body forms.
+xae_mod_rw_contracts_body(Xs, Lex, Env, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Xs),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (Hn =:= "ensures") of
+                        true -> xae_mod_rw_contracts_body(
+                            al_cdr(Xs),
+                            Lex,
+                            Env,
+                            al_cons(al_cons(al_car(F), xae_mod_rw_exprs(al_cdr(F), al_put(Lex, "result", true), Env)), Acc)
+                        );
+                        false -> case ((Hn =:= "requires") orelse (Hn =:= "decreases")) of
+                            true -> xae_mod_rw_contracts_body(
+                                al_cdr(Xs),
+                                Lex,
+                                Env,
+                                al_cons(al_cons(al_car(F), xae_mod_rw_exprs(al_cdr(F), Lex, Env)), Acc)
+                            );
+                            false -> (lists:reverse(Acc) ++ xae_mod_rw_exprs(Xs, Lex, Env))
+                        end
+                    end;
+                false -> (lists:reverse(Acc) ++ xae_mod_rw_exprs(Xs, Lex, Env))
+            end
+    end.
+
+%% the same environment in macro-time mode: templates are qualified and flowing helpers are called through their copies
+xae_mod_env_mt(Env) ->
+    al_vec([
+        al_at(Env, 0),
+        al_at(Env, 1),
+        al_at(Env, 2),
+        al_at(Env, 3),
+        al_at(Env, 4),
+        al_at(Env, 5),
+        al_at(Env, 6),
+        true,
+        al_at(Env, 8),
+        al_at(Env, 9),
+        al_at(Env, 10),
+        xae_mod_env_tpset(Env)
+    ]).
+
+%% names of the module's function definitions that some flowing position names (they get a macro-time copy)
+xae_mfl_copyset(Forms, Fv, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            xae_mfl_copyset(
+                al_cdr(Forms),
+                Fv,
+                begin
+                    Dnm = case ((is_list(F) andalso F =/= []) andalso
+                        is_atom(al_car(F)) andalso
+                        al_pairp(al_cdr(F)) andalso
+                        al_pairp(al_cdr(al_cdr(F))) andalso
+                        al_truthy(begin
+                            Hn = string:lowercase(al_str(al_car(F))),
+                            ((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local"))
+                        end)) of
+                        true -> xae_def_hdr_name(al_car(al_cdr(F)));
+                        false -> nil
+                    end,
+                    case ((not (Dnm =:= nil orelse Dnm =:= [])) andalso maps:is_key(string:lowercase(al_str(Dnm)), Fv)) of
+                        true -> al_put(Acc, string:lowercase(al_str(Dnm)), true);
+                        false -> Acc
+                    end
+                end
+            )
+    end.
+
+%% Rewrites a def/defun/def-/defun-local definition, qualifying its name, params, return sig, contracts, and body.
+xae_mod_rw_def_form(F, Env) ->
+    Curmod = al_at(Env, 0),
+    Hdr = al_car(al_cdr(F)),
+    Hinfo = xae_parse_fn_hdr(Hdr),
+    Fnm = al_at(Hinfo, 0),
+    Tpset = al_at(Hinfo, 2),
+    Nfnm = case (Curmod =:= nil orelse Curmod =:= []) of
+        true -> Fnm;
+        false -> al_sym((Curmod ++ "/" ++ string:lowercase(al_str(Fnm))))
+    end,
+    Nhdr = case (is_list(Hdr) andalso Hdr =/= []) of
+        true -> al_cons(Nfnm, al_cdr(xae_mod_rw_def_hdr_cons(Hdr, Env)));
+        false -> Nfnm
+    end,
+    Env1 = xae_mod_env_with_tpset(Env, Tpset),
+    Pr = xae_mod_rw_params(al_nth(2, F), #{}, Env1),
+    Nparams = al_car(Pr),
+    Lex0 = al_cdr(Pr),
+    After = al_cdr(al_cdr(al_cdr(F))),
+    Hasret = ((is_list(After) andalso After =/= []) andalso
+        is_atom(al_car(After)) andalso
+        (string:lowercase(al_str(al_car(After))) =:= "->")),
+    Nret = case al_truthy(Hasret) of
+        true -> xae_mod_rw_ret_sig(al_car(al_cdr(After)), Lex0, Env1);
+        false -> nil
+    end,
+    After1 = case al_truthy(Hasret) of
+        true -> al_cdr(al_cdr(After));
+        false -> After
+    end,
+    Hascap = case (is_list(After1) andalso After1 =/= []) of
+        true ->
+            case al_pairp(al_cdr(After1)) of
+                true ->
+                    case xae_sym_bang_p(al_car(After1)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_pairp(al_car(After1)) of
+                                true ->
+                                    xae_sym_bang_p(al_car(al_car(After1)));
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Rawcap = case al_truthy(Hascap) of
+        true -> al_car(After1);
+        false -> nil
+    end,
+    Rem = case al_truthy(Hascap) of
+        true -> al_cdr(After1);
+        false -> After1
+    end,
+    Nbody = xae_mod_rw_contracts_body(Rem, Lex0, Env1, nil),
+    Withcap = case al_truthy(Hascap) of
+        true -> al_cons(Rawcap, Nbody);
+        false -> Nbody
+    end,
+    Nrest = case al_truthy(Hasret) of
+        true -> ['->' | al_cons(Nret, Withcap)];
+        false -> Withcap
+    end,
+    [al_car(F) | [Nhdr | al_cons(Nparams, Nrest)]].
+
+%% Rewrites field type annotations inside a module struct or ADT variant declaration, keeping extra spec elements and an
+%% improper tail verbatim so the expanded declaration is still rejected exactly as it would be at top level.
+xae_mod_rw_struct_fields(Fields, Tpset, Env, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
+            true -> xae_rev_onto(Acc, Fields);
+            false -> Sp = al_car(Fields),
+            case ((is_list(Sp) andalso Sp =/= []) andalso al_pairp(al_cdr(Sp))) of
+                true ->
+                    xae_mod_rw_struct_fields(
+                        al_cdr(Fields),
+                        Tpset,
+                        Env,
+                        al_cons([al_car(Sp) | al_cons(xae_mod_rw_type(al_car(al_cdr(Sp)), Tpset, Env), al_cdr(al_cdr(Sp)))], Acc)
+                    );
+                false -> xae_mod_rw_struct_fields(al_cdr(Fields), Tpset, Env, al_cons(Sp, Acc))
+            end
+        end
+    end.
+
+%% Prepends the reversed accumulator onto tail (restoring source order before an improper tail).
+xae_rev_onto(Acc, Tail) ->
+    case (is_list(Acc) andalso Acc =/= []) of
+        true -> xae_rev_onto(al_cdr(Acc), al_cons(al_car(Acc), Tail));
+        false -> Tail
+    end.
+
+%% Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+%% malformed variants and an improper variant tail verbatim for the expanded `data` validator.
+xae_mod_rw_data_vars(Vars, Curmod, Tpset, Env, Acc) ->
+    case (Vars =:= nil orelse Vars =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (not (is_list(Vars) andalso Vars =/= [])) of
+            true -> xae_rev_onto(Acc, Vars);
+            false -> V = al_car(Vars),
+            case is_atom(V) of
+                true -> Vn = string:lowercase(al_str(V)),
+                Nv = case (Curmod =:= nil orelse Curmod =:= []) of
+                    true -> V;
+                    false -> al_sym((Curmod ++ "/" ++ Vn))
+                end,
+                xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(Nv, Acc));
+                false -> case (is_list(V) andalso V =/= []) of
+                    true -> Vn_1 = string:lowercase(al_str(al_car(V))),
+                    Nv_1 = case (Curmod =:= nil orelse Curmod =:= []) of
+                        true -> al_car(V);
+                        false -> al_sym((Curmod ++ "/" ++ Vn_1))
+                    end,
+                    Rfs = xae_mod_rw_struct_fields(al_cdr(V), Tpset, Env, nil),
+                    xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(al_cons(Nv_1, Rfs), Acc));
+                    false -> xae_mod_rw_data_vars(al_cdr(Vars), Curmod, Tpset, Env, al_cons(V, Acc))
+                end
+            end
+        end
+    end.
+
+%% Qualifies a bare or generic struct/data header type name with the enclosing module prefix.
+xae_mod_rw_top_hdr(Hdr, Curmod) ->
+    case (Curmod =:= nil orelse Curmod =:= []) of
+        true -> Hdr;
+        false -> case is_atom(Hdr) of
+            true -> al_sym((Curmod ++ "/" ++ string:lowercase(al_str(Hdr))));
+            false -> al_cons(al_sym((Curmod ++ "/" ++ string:lowercase(al_str(al_car(Hdr))))), al_cdr(Hdr))
+        end
+    end.
+
+%% the macro-time copy of a flowing helper definition: same source, qualified templates, copy-calling, fresh name
+xae_mod_rw_def_copy(F, Env) ->
+    Curmod = al_at(Env, 0),
+    Hdr = al_car(al_cdr(F)),
+    Fnm = xae_def_hdr_name(Hdr),
+    Lowfn = case (Fnm =:= nil orelse Fnm =:= []) of
+        true -> "";
+        false -> string:lowercase(al_str(Fnm))
+    end,
+    case ((not (Curmod =:= nil orelse Curmod =:= [])) andalso
+        (not (Fnm =:= nil orelse Fnm =:= [])) andalso
+        (al_len(Env) > 10) andalso
+        maps:is_key(Lowfn, al_at(Env, 10))) of
+        true ->
+            Mhsym = al_sym(("__xa_mh_" ++ Lowfn)),
+            Mhhdr = case (is_list(Hdr) andalso Hdr =/= []) of
+                true -> al_cons(Mhsym, al_cdr(Hdr));
+                false -> Mhsym
+            end,
+            Cf = xae_mod_rw_def_form([al_car(F) | al_cons(Mhhdr, al_cdr(al_cdr(F)))], xae_mod_env_mt(Env)),
+            al_cons('defun-local', al_cdr(Cf));
+        false -> nil
+    end.
+
+%% Qualifies a trait binder or a method of the named trait under the declaring module.
+%% Rejects a source slash rather than letting a binder claim another module's name.
+% local
+% -spec xae_mod_qualify_trait_binder(atom(), any(), any()) -> atom().
+xae_mod_qualify_trait_binder(S, Curmod, Tdisp) ->
+    Nm = string:lowercase(al_str(S)),
+    case (string_find(Nm, "/", 0) >= 0) of
+        true -> xae_raise(
+            case (Tdisp =:= nil orelse Tdisp =:= []) of
+                true -> ("Trait error: invalid trait name " ++ Nm);
+                false -> ("Trait error: invalid method name " ++ Nm ++ " in trait " ++ Tdisp)
+            end
+        );
+        false -> case (Curmod =:= nil orelse Curmod =:= []) of
+            true -> al_sym(Nm);
+            false -> al_sym((Curmod ++ "/" ++ Nm))
+        end
+    end.
+
+%% Qualifies the `requires` / `ensures` / `decreases` clauses of a trait method signature (no body follows them,
+%% so unlike a function's contracts every remaining clause is one).
+xae_mod_rw_trait_ctrs(Cs, Lex, Env, Acc) ->
+    case (not (is_list(Cs) andalso Cs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            C = al_car(Cs),
+            case ((is_list(C) andalso C =/= []) andalso
+                is_atom(al_car(C)) andalso
+                al_truthy(xae_proper_list_p(C))) of
+                true ->
+                    Elex = case (string:lowercase(al_str(al_car(C))) =:= "ensures") of
+                        true -> al_put(Lex, "result", true);
+                        false -> Lex
+                    end,
+                    xae_mod_rw_trait_ctrs(
+                        al_cdr(Cs),
+                        Lex,
+                        Env,
+                        al_cons(al_cons(al_car(C), xae_mod_rw_exprs(al_cdr(C), Elex, Env)), Acc)
+                    );
+                false -> xae_mod_rw_trait_ctrs(al_cdr(Cs), Lex, Env, al_cons(C, Acc))
+            end
+    end.
+
+%% Qualifies the `-> R [!eff] [contracts ...]` tail of one trait method signature, leaving a malformed tail for
+%% the trait validator to report.
+xae_mod_rw_trait_msig(Rest, Lex, Tpset, Env) ->
+    case (not ((is_list(Rest) andalso Rest =/= []) andalso
+        is_atom(al_car(Rest)) andalso
+        (not al_null(al_car(Rest))) andalso
+        (string:lowercase(al_str(al_car(Rest))) =:= "->") andalso
+        al_pairp(al_cdr(Rest)))) of
+        true -> Rest;
+        false ->
+            Nret = xae_mod_rw_type(al_car(al_cdr(Rest)), Tpset, Env),
+            Tail = al_cdr(al_cdr(Rest)),
+            Has = case (is_list(Tail) andalso Tail =/= []) of
+                true ->
+                    xae_trait_cap_form_p(al_car(Tail));
+                false -> nil
+            end,
+            Ctrs = xae_mod_rw_trait_ctrs(
+                case al_truthy(Has) of
+                    true -> al_cdr(Tail);
+                    false -> Tail
+                end,
+                Lex,
+                Env,
+                nil
+            ),
+            Wcap = case al_truthy(Has) of
+                true -> al_cons(al_car(Tail), Ctrs);
+                false -> Ctrs
+            end,
+            [al_car(Rest) | al_cons(Nret, Wcap)]
+    end.
+
+%% Qualifies one `(m ((x a) ...) -> R ...)` trait method declaration: its name becomes a member of the enclosing
+%% module and every type and contract expression is resolved in the module's scope. A default `(def m ...)` method
+%% is qualified like an impl method, with the trait's type parameter kept unqualified.
+% -spec xae_mod_rw_trait_method(any(), any(), any(), any(), string()) -> any().
+xae_mod_rw_trait_method(M, Curmod, Tpset, Env, Tdisp) ->
+    case ((is_list(M) andalso M =/= []) andalso al_truthy(xae_impl_def_head_p(al_car(M)))) of
+        true -> xae_mod_rw_impl_method(M, Curmod, xae_mod_env_with_tpset(Env, Tpset), Tdisp);
+        false -> case (not ((is_list(M) andalso M =/= []) andalso
+            is_atom(al_car(M)) andalso
+            (not al_null(al_car(M))) andalso
+            al_truthy(xae_proper_list_p(M)) andalso
+            al_pairp(al_cdr(M)))) of
+            true -> M;
+            false -> Nm = xae_mod_qualify_trait_binder(al_car(M), Curmod, Tdisp),
+            Env1 = xae_mod_env_with_tpset(Env, Tpset),
+            Pr = xae_mod_rw_params(al_car(al_cdr(M)), #{}, Env1),
+            Nsig = xae_mod_rw_trait_msig(al_cdr(al_cdr(M)), al_cdr(Pr), Tpset, Env1),
+            [Nm | al_cons(al_car(Pr), Nsig)]
+        end
+    end.
+
+%% Resolves the trait names of a `:super` spec (one `(Eq a)` entry or a list of them) in the module's scope.
+xae_mod_rw_super_spec(Spec, Env) ->
+    case ((is_list(Spec) andalso Spec =/= []) andalso
+        is_atom(al_car(Spec)) andalso
+        (not al_null(al_car(Spec)))) of
+        true -> al_cons(xae_mod_rw_sym(al_car(Spec), #{}, nil, Env), al_cdr(Spec));
+        false -> case ((is_list(Spec) andalso Spec =/= []) andalso al_truthy(xae_proper_list_p(Spec))) of
+            true -> xae_mod_rw_super_list(Spec, Env, nil);
+            false -> Spec
+        end
+    end.
+
+%% Resolves each entry of a supertrait list.
+xae_mod_rw_super_list(Es, Env, Acc) ->
+    case (not (is_list(Es) andalso Es =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_mod_rw_super_list(
+                al_cdr(Es),
+                Env,
+                al_cons(case (al_pairp(al_car(Es)) andalso
+                    is_atom(al_car(al_car(Es))) andalso
+                    (not al_null(al_car(al_car(Es))))) of
+                    true -> al_cons(xae_mod_rw_sym(al_car(al_car(Es)), #{}, nil, Env), al_cdr(al_car(Es)));
+                    false -> al_car(Es)
+                end, Acc)
+            )
+    end.
+
+%% Qualifies every method declaration of one trait.
+% -spec xae_mod_rw_trait_methods(any(), any(), any(), any(), string(), any()) -> any().
+xae_mod_rw_trait_methods(Ms, Curmod, Tpset, Env, Tdisp, Acc) ->
+    case (not (is_list(Ms) andalso Ms =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_mod_rw_trait_methods(
+                al_cdr(Ms),
+                Curmod,
+                Tpset,
+                Env,
+                Tdisp,
+                al_cons(xae_mod_rw_trait_method(al_car(Ms), Curmod, Tpset, Env, Tdisp), Acc)
+            )
+    end.
+
+%% Qualifies a `(trait (Name a) ...)` declaration written inside `(module m ...)`: the trait becomes `m/Name`
+%% and each method `m/<method>`, the names an importer of `m` reaches them by, so a trait is exported, kept
+%% private and aliased exactly as a struct or a function of the same module is.
+xae_mod_rw_trait_form(F, Env) ->
+    Curmod = al_at(Env, 0),
+    Hdr = case al_pairp(al_cdr(F)) of
+        true -> al_car(al_cdr(F));
+        false -> nil
+    end,
+    case (not (al_truthy(xae_proper_list_p(F)) andalso
+        (is_list(Hdr) andalso Hdr =/= []) andalso
+        al_truthy(xae_proper_list_p(Hdr)) andalso
+        is_atom(al_car(Hdr)) andalso
+        (not al_null(al_car(Hdr))))) of
+        true -> xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)");
+        false ->
+            Tdisp = string:lowercase(al_str(al_car(Hdr))),
+            Nname = xae_mod_qualify_trait_binder(al_car(Hdr), Curmod, nil),
+            Tpset = xae_mod_tp_set(al_cdr(Hdr), #{}),
+            Body = al_cdr(al_cdr(F)),
+            Sup = case (is_list(Body) andalso Body =/= []) of
+                true ->
+                    case al_truthy(xae_super_kw_p(al_car(Body))) of true -> al_pairp(al_cdr(Body)); false -> nil end;
+                false -> nil
+            end,
+            Nsup = case al_truthy(Sup) of
+                true -> [al_car(Body), xae_mod_rw_super_spec(al_car(al_cdr(Body)), Env)];
+                false -> nil
+            end,
+            Nms = xae_mod_rw_trait_methods(
+                case al_truthy(Sup) of
+                    true -> al_cdr(al_cdr(Body));
+                    false -> Body
+                end,
+                Curmod,
+                Tpset,
+                Env,
+                Tdisp,
+                nil
+            ),
+            [al_car(F) | al_cons(al_cons(Nname, al_cdr(Hdr)), (Nsup ++ Nms))]
+    end.
+
+%% Collects the type-parameter names of a `(Name a)` trait header, so the trait's own type parameter stays
+%% unqualified in every method signature.
+% -spec xae_mod_tp_set(any(), xae_str_set()) -> xae_str_set().
+xae_mod_tp_set(Ps, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Acc;
+        false ->
+            xae_mod_tp_set(
+                al_cdr(Ps),
+                case (is_atom(al_car(Ps)) andalso (not al_null(al_car(Ps)))) of
+                    true -> al_put(Acc, string:lowercase(al_str(al_car(Ps))), true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Qualifies one `(def method ((x T) ...) -> R body)` of an impl block: the method name is qualified by the
+%% module writing the impl, and its signature, contracts and body are resolved in that module's scope.
+% -spec xae_mod_rw_impl_method(any(), any(), any(), string()) -> any().
+xae_mod_rw_impl_method(D, Curmod, Env, Tdisp) ->
+    case (not ((is_list(D) andalso D =/= []) andalso
+        is_atom(al_car(D)) andalso
+        al_truthy(xae_proper_list_p(D)) andalso
+        al_truthy(xae_impl_def_head_p(al_car(D))) andalso
+        al_pairp(al_cdr(D)) andalso
+        is_atom(al_car(al_cdr(D))) andalso
+        (not al_null(al_car(al_cdr(D)))) andalso
+        al_pairp(al_cdr(al_cdr(D))))) of
+        true -> D;
+        false ->
+            Nm = xae_mod_qualify_trait_binder(al_car(al_cdr(D)), Curmod, Tdisp),
+            Pr = xae_mod_rw_params(al_nth(2, D), #{}, Env),
+            Lex = al_cdr(Pr),
+            After = al_cdr(al_cdr(al_cdr(D))),
+            Hasret = ((is_list(After) andalso After =/= []) andalso
+                is_atom(al_car(After)) andalso
+                (not al_null(al_car(After))) andalso
+                (string:lowercase(al_str(al_car(After))) =:= "->")),
+            Nret = case al_truthy(Hasret) of
+                true -> xae_mod_rw_ret_sig(al_car(al_cdr(After)), Lex, Env);
+                false -> nil
+            end,
+            After1 = case al_truthy(Hasret) of
+                true -> al_cdr(al_cdr(After));
+                false -> After
+            end,
+            Hascap = case (is_list(After1) andalso After1 =/= []) of
+                true ->
+                    case al_pairp(al_cdr(After1)) of true -> xae_trait_cap_form_p(al_car(After1)); false -> nil end;
+                false -> nil
+            end,
+            Rawcap = case al_truthy(Hascap) of
+                true -> al_car(After1);
+                false -> nil
+            end,
+            Rem = case al_truthy(Hascap) of
+                true -> al_cdr(After1);
+                false -> After1
+            end,
+            Nbody = xae_mod_rw_contracts_body(Rem, Lex, Env, nil),
+            Withcap = case al_truthy(Hascap) of
+                true -> al_cons(Rawcap, Nbody);
+                false -> Nbody
+            end,
+            Nrest = case al_truthy(Hasret) of
+                true -> ['->' | al_cons(Nret, Withcap)];
+                false -> Withcap
+            end,
+            [al_car(D) | [Nm | al_cons(al_car(Pr), Nrest)]]
+    end.
+
+%% Qualifies every method of one impl block.
+% -spec xae_mod_rw_impl_methods(any(), any(), any(), string(), any()) -> any().
+xae_mod_rw_impl_methods(Ds, Curmod, Env, Tdisp, Acc) ->
+    case (not (is_list(Ds) andalso Ds =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xae_mod_rw_impl_methods(
+                al_cdr(Ds),
+                Curmod,
+                Env,
+                Tdisp,
+                al_cons(xae_mod_rw_impl_method(al_car(Ds), Curmod, Env, Tdisp), Acc)
+            )
+    end.
+
+%% Qualifies an `(impl (Trait Type) ...)` declaration: the trait name resolves through the module's own
+%% declarations and imports to the one canonical identity `m/Trait` (rejecting a trait module `m` keeps
+%% private), and the target type through the same type scope every signature uses, so one `(trait, type)` pair
+%% names one impl across the whole program wherever either side was declared.
+xae_mod_rw_impl_form(F, Env) ->
+    case al_truthy(xae_impl_par_form_p(al_cdr(F))) of
+        true -> xae_mod_rw_impl_par_form(F, Env);
+        false -> xae_mod_rw_impl_plain_form(F, Env)
+    end.
+
+%% Type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
+% -spec xae_mod_cs_tp_set(any(), xae_str_set()) -> xae_str_set().
+xae_mod_cs_tp_set(Cs, Acc) ->
+    case (not (is_list(Cs) andalso Cs =/= [])) of
+        true -> Acc;
+        false ->
+            xae_mod_cs_tp_set(
+                al_cdr(Cs),
+                case (is_atom(al_car(Cs)) andalso (not al_null(al_car(Cs)))) of
+                    true -> al_put(Acc, string:lowercase(al_str(al_car(Cs))), true);
+                    false -> case (al_pairp(al_car(Cs)) andalso
+                        is_atom(al_car(al_car(Cs))) andalso
+                        (not al_null(al_car(al_car(Cs))))) of
+                        true -> al_put(Acc, string:lowercase(al_str(al_car(al_car(Cs)))), true);
+                        false -> Acc
+                    end
+                end
+            )
+    end.
+
+%% Qualifies a parameterized `(impl ((a Ord) ...) (Trait (Ctor a ...)) defs ...)`: constraint and trait names resolve
+%% in the module's scope, the target and method signatures keep the impl's type parameters unqualified.
+xae_mod_rw_impl_par_form(F, Env) ->
+    Curmod = al_at(Env, 0),
+    Cs = al_car(al_cdr(F)),
+    H = al_nth(2, F),
+    Tdisp = string:lowercase(al_str(al_car(H))),
+    Tpset = xae_mod_cs_tp_set(Cs, #{}),
+    Env1 = xae_mod_env_with_tpset(Env, Tpset),
+    Ncs = xae_mod_rw_hdr_tcons(Cs, Env, nil),
+    Ntr = xae_mod_rw_sym(al_car(H), #{}, nil, Env),
+    Nty = xae_mod_rw_type(al_car(al_cdr(H)), Tpset, Env1),
+    Nds = xae_mod_rw_impl_methods(al_cdr(al_cdr(al_cdr(F))), Curmod, Env1, Tdisp, nil),
+    [al_car(F) | [Ncs | al_cons([Ntr, Nty], Nds)]].
+
+%% Qualifies a plain `(impl (Trait Type) defs ...)` (see xae-mod-rw-impl-form).
+xae_mod_rw_impl_plain_form(F, Env) ->
+    Curmod = al_at(Env, 0),
+    Hdr = case al_pairp(al_cdr(F)) of
+        true -> al_car(al_cdr(F));
+        false -> nil
+    end,
+    case (not (al_truthy(xae_proper_list_p(F)) andalso
+        (is_list(Hdr) andalso Hdr =/= []) andalso
+        (xae_proper_list_len_loop(Hdr, 0) =:= 2) andalso
+        is_atom(al_car(Hdr)) andalso
+        (not al_null(al_car(Hdr))))) of
+        true -> xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)");
+        false ->
+            Tdisp = string:lowercase(al_str(al_car(Hdr))),
+            Ntr = xae_mod_rw_sym(al_car(Hdr), #{}, nil, Env),
+            Nty = xae_mod_rw_type(al_car(al_cdr(Hdr)), #{}, Env),
+            Nds = xae_mod_rw_impl_methods(al_cdr(al_cdr(F)), Curmod, Env, Tdisp, nil),
+            [al_car(F) | al_cons([Ntr, Nty], Nds)]
+    end.
+
+%% Resolves the trait names of one `(a Ord ...)` constrained type parameter of a def header in the module's
+%% scope, so a generic constrained by a module trait names the one canonical trait `m/Ord`.
+xae_mod_rw_hdr_tnames(Ts, Env, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (not (is_list(Ts) andalso Ts =/= [])) of
+            true -> xae_rev_onto(Acc, Ts);
+            false -> xae_mod_rw_hdr_tnames(
+                al_cdr(Ts),
+                Env,
+                al_cons(case (is_atom(al_car(Ts)) andalso (not al_null(al_car(Ts)))) of
+                    true -> xae_mod_rw_sym(al_car(Ts), #{}, nil, Env);
+                    false -> al_car(Ts)
+                end, Acc)
+            )
+        end
+    end.
+
+%% Resolves the trait constraints of one header type parameter, leaving a plain or malformed one untouched.
+xae_mod_rw_hdr_tcon(P, Env) ->
+    case ((is_list(P) andalso P =/= []) andalso
+        al_truthy(xae_proper_list_p(P)) andalso
+        is_atom(al_car(P)) andalso
+        (not al_null(al_car(P))) andalso
+        al_pairp(al_cdr(P))) of
+        true -> al_cons(al_car(P), xae_mod_rw_hdr_tnames(al_cdr(P), Env, nil));
+        false -> P
+    end.
+
+%% Resolves every trait constraint of a `(f (a Ord) !e)` generic header; a plain `f` header has none.
+xae_mod_rw_hdr_tcons(Ps, Env, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (not (is_list(Ps) andalso Ps =/= [])) of
+            true -> xae_rev_onto(Acc, Ps);
+            false -> xae_mod_rw_hdr_tcons(al_cdr(Ps), Env, al_cons(xae_mod_rw_hdr_tcon(al_car(Ps), Env), Acc))
+        end
+    end.
+
+%% Resolves the trait constraints of a definition header before it is qualified.
+xae_mod_rw_def_hdr_cons(Hdr, Env) ->
+    case ((is_list(Hdr) andalso Hdr =/= []) andalso
+        al_truthy(xae_proper_list_p(Hdr)) andalso
+        is_atom(al_car(Hdr)) andalso
+        (not al_null(al_car(Hdr)))) of
+        true -> al_cons(al_car(Hdr), xae_mod_rw_hdr_tcons(al_cdr(Hdr), Env, nil));
+        false -> Hdr
+    end.
+
+%% Flattens modules and imports into top-level qualified forms, returning `(rewritten-forms . top-unqual)` so trait
+%% checks can reject unqualified top-level imports colliding with trait methods (including macro-generated traits).
+xae_mod_rw_top_list_u(OuterTypes, Forms, Env, Stk, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true ->
+            case (Stk =:= nil orelse Stk =:= []) of
+                true -> al_cons(lists:reverse(Acc), al_at(Env, 4));
+                false ->
+                    Top = al_car(Stk),
+                    xae_mod_rw_top_list_u(OuterTypes, al_cdr(Top), al_car(Top), al_cdr(Stk), Acc)
+            end;
+        false ->
+            F = al_car(Forms),
+            Curmod = al_at(Env, 0),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (Hn =:= "module") of
+                        true -> Mname = string:lowercase(al_str(al_car(al_cdr(F)))),
+                        Mrec = maps:get(Mname, al_at(Env, 6), nil),
+                        Mfl = xae_mfl_module(al_cdr(al_cdr(F))),
+                        Menv = al_vec([
+                            Mname,
+                            al_at(Mrec, 1),
+                            al_at(Mrec, 2),
+                            al_at(Mrec, 3),
+                            #{},
+                            #{},
+                            al_at(Env, 6),
+                            nil,
+                            al_cdr(Mfl),
+                            al_car(Mfl),
+                            case (al_len(al_car(Mfl)) =:= 0) of
+                                true -> #{};
+                                false -> xae_mfl_copyset(al_cdr(al_cdr(F)), al_car(Mfl), #{})
+                            end
+                        ]),
+                        xae_mod_rw_top_list_u(
+                            OuterTypes,
+                            al_cdr(al_cdr(F)),
+                            Menv,
+                            al_cons(al_cons(Env, al_cdr(Forms)), Stk),
+                            Acc
+                        );
+                        false -> case (Hn =:= "import") of
+                            true -> Res = xae_mod_process_import(F, Curmod, al_at(Env, 1), al_at(Env, 4), al_at(Env, 5), al_at(Env, 6)),
+                            Nenv = al_vec([
+                                Curmod,
+                                al_at(Env, 1),
+                                al_at(Env, 2),
+                                al_at(Env, 3),
+                                al_car(Res),
+                                al_cdr(Res),
+                                al_at(Env, 6),
+                                nil,
+                                al_at(Env, 8),
+                                al_at(Env, 9),
+                                al_at(Env, 10)
+                            ]),
+                            xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Nenv, Stk, Acc);
+                            false -> case (Hn =:= "export") of
+                                true -> case (Curmod =:= nil orelse Curmod =:= []) of
+                                    true -> xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Env, Stk, al_cons(F, Acc));
+                                    false -> xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Env, Stk, Acc)
+                                end;
+                                false -> case ((Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun") orelse (Hn =:= "defun-local")) of
+                                    true -> Cp = xae_mod_rw_def_copy(F, Env),
+                                    xae_mod_rw_top_list_u(
+                                        OuterTypes,
+                                        al_cdr(Forms),
+                                        Env,
+                                        Stk,
+                                        case (Cp =:= nil orelse Cp =:= []) of
+                                            true -> al_cons(xae_mod_rw_def_form(F, Env), Acc);
+                                            false -> [Cp | al_cons(xae_mod_rw_def_form(F, Env), Acc)]
+                                        end
+                                    );
+                                    false -> case (Hn =:= "defmacro") of
+                                        true -> case ((not al_truthy(xae_proper_list_p(F))) orelse
+                                            (xae_proper_list_len_loop(F, 0) < 4) orelse
+                                            (not is_atom(al_car(al_cdr(F))))) of
+                                            true -> xae_raise("Malformed defmacro");
+                                            false ->
+                                                Fnm = al_car(al_cdr(F)),
+                                                Nfnm = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                    true -> Fnm;
+                                                    false -> al_sym((Curmod ++ "/" ++ string:lowercase(al_str(Fnm))))
+                                                end,
+                                                Ps = al_nth(2, F),
+                                                Mlex = xae_mac_bind_ps(Ps, #{}),
+                                                Menv2 = case ((Curmod =:= nil orelse Curmod =:= []) andalso
+                                                    (al_len(al_at(Env, 4)) =:= 0) andalso
+                                                    (al_len(al_at(Env, 5)) =:= 0)) of
+                                                    true -> Env;
+                                                    false -> xae_mod_env_mt(Env)
+                                                end,
+                                                Nbody = xae_mod_rw_exprs(al_cdr(al_cdr(al_cdr(F))), Mlex, Menv2),
+                                                xae_mod_rw_top_list_u(
+                                                    OuterTypes,
+                                                    al_cdr(Forms),
+                                                    Env,
+                                                    Stk,
+                                                    al_cons([defmacro | [Nfnm | al_cons(Ps, Nbody)]], Acc)
+                                                )
+                                        end;
+                                        false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+                                            true -> Hinfo = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
+                                            _Pchk = case al_truthy(xae_proper_list_p(F)) of
+                                                true -> true;
+                                                false -> xae_raise("Struct error: malformed struct form")
+                                            end,
+                                            Tpset = xae_tparam_set(al_at(Hinfo, 2), #{}),
+                                            Typs = map_merge(OuterTypes, xae_mod_all_types_map(Env)),
+                                            Fields = xae_mod_raw_struct_fields(al_cdr(al_cdr(F)), Tpset, Typs),
+                                            Qname = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                true -> al_at(Hinfo, 0);
+                                                false -> (Curmod ++ "/" ++ al_at(Hinfo, 0))
+                                            end,
+                                            _Fchk = xae_validate_fields(Fields, "Struct error", Qname, #{}),
+                                            Nhdr = xae_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
+                                            Nfs = xae_mod_rw_struct_fields(Fields, Tpset, Env, nil),
+                                            xae_mod_rw_top_list_u(
+                                                OuterTypes,
+                                                al_cdr(Forms),
+                                                Env,
+                                                Stk,
+                                                al_cons([al_car(F) | al_cons(Nhdr, Nfs)], Acc)
+                                            );
+                                            false -> case (Hn =:= "data") of
+                                                true -> Hinfo_1 = xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"),
+                                                Tpset_1 = xae_tparam_set(al_at(Hinfo_1, 2), #{}),
+                                                Nhdr_1 = xae_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
+                                                Nvs = xae_mod_rw_data_vars(al_cdr(al_cdr(F)), Curmod, Tpset_1, Env, nil),
+                                                xae_mod_rw_top_list_u(
+                                                    OuterTypes,
+                                                    al_cdr(Forms),
+                                                    Env,
+                                                    Stk,
+                                                    al_cons([data | al_cons(Nhdr_1, Nvs)], Acc)
+                                                );
+                                                false -> case (Hn =:= "type") of
+                                                    true -> case (not (xae_proper_list_len_loop(F, 0) =:= 3)) of
+                                                        true -> xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))");
+                                                        false ->
+                                                            Hinfo_2 = xae_parse_type_alias_hdr(al_car(al_cdr(F))),
+                                                            Tpset_2 = xae_tparam_set(al_at(Hinfo_2, 2), #{}),
+                                                            Nhdr_2 = xae_mod_rw_top_hdr(al_car(al_cdr(F)), Curmod),
+                                                            Nrhs = xae_mod_rw_type(al_nth(2, F), Tpset_2, Env),
+                                                            xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Env, Stk, al_cons([type, Nhdr_2, Nrhs], Acc))
+                                                    end;
+                                                    false -> case (Hn =:= "defvar") of
+                                                        true -> xae_raise("Pure error: Alien is strictly pure; defvar is not supported");
+                                                        false -> case (Hn =:= "trait") of
+                                                            true -> Rw = xae_mod_rw_trait_form(F, Env),
+                                                            Outf = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                                true -> Rw;
+                                                                false -> ['__xa_mod_top', Curmod, Rw]
+                                                            end,
+                                                            xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Env, Stk, al_cons(Outf, Acc));
+                                                            false -> case (Hn =:= "impl") of
+                                                                true -> Rw_1 = xae_mod_rw_impl_form(F, Env),
+                                                                Outf_1 = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                                    true -> Rw_1;
+                                                                    false -> ['__xa_mod_top', Curmod, Rw_1]
+                                                                end,
+                                                                xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Env, Stk, al_cons(Outf_1, Acc));
+                                                                false -> Rw_2 = xae_mod_rw_expr(F, #{}, Env),
+                                                                Outf_2 = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                                    true -> Rw_2;
+                                                                    false -> ['__xa_mod_top', Curmod, Rw_2]
+                                                                end,
+                                                                xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Env, Stk, al_cons(Outf_2, Acc))
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                false ->
+                    Rw_3 = xae_mod_rw_expr(F, #{}, Env),
+                    Outf_3 = case (Curmod =:= nil orelse Curmod =:= []) of
+                        true -> Rw_3;
+                        false -> ['__xa_mod_top', Curmod, Rw_3]
+                    end,
+                    xae_mod_rw_top_list_u(OuterTypes, al_cdr(Forms), Env, Stk, al_cons(Outf_3, Acc))
+            end
+    end.
+
+%% Increments an authorization count for one legitimate module-flattened qualified declaration.
+% -spec xae_mod_ac_inc(string(), xae_str_int_map()) -> xae_str_int_map().
+xae_mod_ac_inc(K, Acc) ->
+    al_put(Acc, K, al_wrap((al_map_get_or(Acc, K, 0) + 1))).
+
+%% Consumes one authorization count for a qualified declaration, returning `(ok . updated-counts)`.
+% -spec xae_mod_ac_consume(string(), xae_str_int_map()) -> any().
+xae_mod_ac_consume(K, Acc) ->
+    N = al_map_get_or(Acc, K, 0),
+    case (N > 0) of
+        true -> al_cons(true, al_put(Acc, K, al_wrap((N - 1))));
+        false -> al_cons(nil, Acc)
+    end.
+
+%% Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
+%% so post-macro enforcement blocks forged `/` declarations.
+% -spec xae_mod_build_authcounts(list(any()), xae_str_int_map()) -> xae_str_int_map().
+xae_mod_build_authcounts(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                        (not al_truthy(xae_mh_copy_form_p(F))) andalso
+                        (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                        true -> Low = string:lowercase(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
+                        xae_mod_build_authcounts(
+                            al_cdr(Forms),
+                            case (string_find(Low, "/", 0) >= 0) of
+                                true -> xae_mod_ac_inc(("fn:" ++ Low), Acc);
+                                false -> Acc
+                            end
+                        );
+                        false -> case ((Hn =:= "defmacro") andalso
+                            is_atom(al_car(al_cdr(F))) andalso
+                            (not al_null(al_car(al_cdr(F))))) of
+                            true -> Low_1 = string:lowercase(al_str(al_car(al_cdr(F)))),
+                            xae_mod_build_authcounts(
+                                al_cdr(Forms),
+                                case (string_find(Low_1, "/", 0) >= 0) of
+                                    true -> xae_mod_ac_inc(("mac:" ++ Low_1), Acc);
+                                    false -> Acc
+                                end
+                            );
+                            false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "type")) andalso
+                                (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                                true -> Low_2 = string:lowercase(al_str(xae_def_hdr_name(al_car(al_cdr(F))))),
+                                xae_mod_build_authcounts(
+                                    al_cdr(Forms),
+                                    case (string_find(Low_2, "/", 0) >= 0) of
+                                        true -> xae_mod_ac_inc(("typ:" ++ Low_2), Acc);
+                                        false -> Acc
+                                    end
+                                );
+                                false -> xae_mod_build_authcounts(al_cdr(Forms), Acc)
+                            end
+                        end
+                    end;
+                false -> xae_mod_build_authcounts(al_cdr(Forms), Acc)
+            end
+    end.
+
+%% Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions).
+% -spec xae_mod_chk_mtop_inner_def(any()) -> boolean().
+xae_mod_chk_mtop_inner_def(Inner) ->
+    case ((is_list(Inner) andalso Inner =/= []) andalso
+        is_atom(al_car(Inner)) andalso
+        al_pairp(al_cdr(Inner))) of
+        true ->
+            Hn = string:lowercase(al_str(al_car(Inner))),
+            case ((Hn =:= "def") orelse
+                (Hn =:= "defun") orelse
+                (Hn =:= "def-") orelse
+                (Hn =:= "defun-local") orelse
+                (Hn =:= "defmacro") orelse
+                (Hn =:= "struct") orelse
+                (Hn =:= "defstruct") orelse
+                (Hn =:= "data") orelse
+                (Hn =:= "type")) of
+                true -> Nm0 = xae_def_hdr_name(al_car(al_cdr(Inner))),
+                case ((not (Nm0 =:= nil orelse Nm0 =:= [])) andalso
+                    (string_find(string:lowercase(al_str(Nm0)), "/", 0) >= 0)) of
+                    true -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Nm0)));
+                    false -> true
+                end;
+                false -> true
+            end;
+        false -> true
+    end.
+
+%% Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
+%% qualified: a trait declares itself under its module, and an impl defines its methods under the module that
+%% wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+xae_mod_decl_own(F) ->
+    Hn = string:lowercase(al_str(al_car(F))),
+    case (Hn =:= "trait") of
+        true ->
+            Hdr = case al_pairp(al_cdr(F)) of
+                true -> al_car(al_cdr(F));
+                false -> nil
+            end,
+            case ((is_list(Hdr) andalso Hdr =/= []) andalso
+                is_atom(al_car(Hdr)) andalso
+                (not al_null(al_car(Hdr)))) of
+                true -> xae_name_mod(string:lowercase(al_str(al_car(Hdr))));
+                false -> nil
+            end;
+        false ->
+            D = case (al_truthy(xae_impl_par_form_p(al_cdr(F))) andalso al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
+                true -> al_nth(3, F);
+                false -> case (al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                    true -> al_nth(2, F);
+                    false -> nil
+                end
+            end,
+            case ((is_list(D) andalso D =/= []) andalso
+                al_pairp(al_cdr(D)) andalso
+                is_atom(al_car(al_cdr(D))) andalso
+                (not al_null(al_car(al_cdr(D))))) of
+                true -> xae_name_mod(string:lowercase(al_str(al_car(al_cdr(D)))));
+                false -> nil
+            end
+    end.
+
+%% Records all non-exported module definitions as qualified private keys mapped to their owning module.
+% -spec xae_mod_add_privs_for(string(), xae_str_list(), xae_str_set(), xae_str_map()) -> xae_str_map().
+xae_mod_add_privs_for(Mname, Ks, Expmap, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            D = al_car(Ks),
+            case maps:is_key(D, Expmap) of
+                true -> xae_mod_add_privs_for(Mname, al_cdr(Ks), Expmap, Acc);
+                false -> xae_mod_add_privs_for(Mname, al_cdr(Ks), Expmap, al_put(Acc, (Mname ++ "/" ++ D), Mname))
+            end
+    end.
+
+%% Builds the global map of private qualified module symbols used to enforce encapsulation after macro expansion.
+% -spec xae_mod_build_privmap_loop(xae_str_list(), #{string() => list()}, xae_str_map()) -> xae_str_map().
+xae_mod_build_privmap_loop(Mns, Modmap, Acc) ->
+    case (Mns =:= nil orelse Mns =:= []) of
+        true -> Acc;
+        false ->
+            Mn = al_car(Mns),
+            Mrec = maps:get(Mn, Modmap, nil),
+            Expmap = al_at(Mrec, 0),
+            Defmap = al_at(Mrec, 1),
+            xae_mod_build_privmap_loop(
+                al_cdr(Mns),
+                Modmap,
+                xae_mod_add_privs_for(Mn, maps:keys(Defmap), Expmap, Acc)
+            )
+    end.
+
+%% Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
+%% Impl helpers and specializations are checked as the names they are as private as (`xae-mod-priv-hit`).
+% -spec xae_mod_chk_priv_stk(list(any()), xae_str_map(), any()) -> boolean().
+xae_mod_chk_priv_stk(Stk, Privmap, Ownmod) ->
+    case ((al_len(Privmap) =:= 0) orelse (Stk =:= nil orelse Stk =:= [])) of
+        true -> true;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case is_atom(X) of
+                true -> Hit = xae_mod_priv_hit(string:lowercase(al_str(X)), Privmap),
+                case ((not (Hit =:= nil orelse Hit =:= [])) andalso
+                    ((Ownmod =:= nil orelse Ownmod =:= []) orelse (not (al_cdr(Hit) =:= Ownmod)))) of
+                    true ->
+                        Low = al_car(Hit),
+                        Sl = xae_mod_last_slash(Low, 0, -1),
+                        Mem = case (Sl < 0) of
+                            true -> Low;
+                            false -> al_sub(Low, al_wrap((Sl + 1)), al_len(Low))
+                        end,
+                        xae_raise(("Module error: symbol " ++ Mem ++ " is not exported by module " ++ al_cdr(Hit)));
+                    false -> xae_mod_chk_priv_stk(Rem, Privmap, Ownmod)
+                end;
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xae_mod_chk_priv_stk([al_car(X) | al_cons(al_cdr(X), Rem)], Privmap, Ownmod);
+                    false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                        true -> xae_mod_chk_priv_stk(xae_push_vec_work(X, al_wrap((al_len(X) - 1)), Rem), Privmap, Ownmod);
+                        false -> xae_mod_chk_priv_stk(Rem, Privmap, Ownmod)
+                    end
+                end
+            end
+    end.
+
+%% Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers.
+% -spec xae_mod_enforce_privs_loop(list(any()), xae_str_map(), boolean(), xae_str_int_map(), list(any())) -> list(any()).
+xae_mod_enforce_privs_loop(Forms, Privmap, Hasauth, Authcounts, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case ((Hn =:= "__xa_mod_top") andalso
+                        al_pairp(al_cdr(F)) andalso
+                        al_pairp(al_cdr(al_cdr(F))) andalso
+                        al_null(al_cdr(al_cdr(al_cdr(F))))) of
+                        true -> Own = al_car(al_cdr(F)),
+                        Inn = al_nth(2, F),
+                        _Ns = xae_mod_chk_mtop_inner_def(Inn),
+                        _Ok = xae_mod_chk_priv_stk([Inn], Privmap, Own),
+                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(Inn, Acc));
+                        false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
+                            al_pairp(al_cdr(F)) andalso
+                            (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                            true -> Fn0 = xae_def_hdr_name(al_car(al_cdr(F))),
+                            Lowfn = string:lowercase(al_str(Fn0)),
+                            Hassl = (string_find(Lowfn, "/", 0) >= 0),
+                            Cr = case (al_truthy(Hassl) andalso al_truthy(Hasauth)) of
+                                true -> xae_mod_ac_consume(("fn:" ++ Lowfn), Authcounts);
+                                false -> al_cons(true, Authcounts)
+                            end,
+                            _Auth = case al_truthy(al_car(Cr)) of
+                                true -> true;
+                                false -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Fn0)))
+                            end,
+                            Own_1 = case al_truthy(Hassl) of
+                                true -> xae_mod_priv_of_fn(Lowfn);
+                                false -> nil
+                            end,
+                            Chk = case al_pairp(al_car(al_cdr(F))) of
+                                true -> al_cons(al_cdr(al_car(al_cdr(F))), al_cdr(al_cdr(F)));
+                                false -> al_cdr(al_cdr(F))
+                            end,
+                            _Ok_1 = xae_mod_chk_priv_stk([Chk], Privmap, Own_1),
+                            xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr), al_cons(F, Acc));
+                            false -> case ((Hn =:= "defmacro") andalso
+                                al_pairp(al_cdr(F)) andalso
+                                is_atom(al_car(al_cdr(F))) andalso
+                                (not al_null(al_car(al_cdr(F))))) of
+                                true -> Fn0_1 = al_car(al_cdr(F)),
+                                Lowfn_1 = string:lowercase(al_str(Fn0_1)),
+                                Hassl_1 = (string_find(Lowfn_1, "/", 0) >= 0),
+                                Cr_1 = case (al_truthy(Hassl_1) andalso al_truthy(Hasauth)) of
+                                    true -> xae_mod_ac_consume(("mac:" ++ Lowfn_1), Authcounts);
+                                    false -> al_cons(true, Authcounts)
+                                end,
+                                _Auth_1 = case al_truthy(al_car(Cr_1)) of
+                                    true -> true;
+                                    false -> xae_raise(("Module error: identifier cannot contain '/': " ++ al_str(Fn0_1)))
+                                end,
+                                Own_2 = case al_truthy(Hassl_1) of
+                                    true -> xae_mod_priv_of_fn(Lowfn_1);
+                                    false -> nil
+                                end,
+                                _Ok_2 = xae_mod_chk_priv_stk([al_cdr(al_cdr(F))], Privmap, Own_2),
+                                xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_1), al_cons(F, Acc));
+                                false -> case (((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data") orelse (Hn =:= "type")) andalso
+                                    al_pairp(al_cdr(F)) andalso
+                                    (not al_null(xae_def_hdr_name(al_car(al_cdr(F)))))) of
+                                    true -> Tn0 = xae_def_hdr_name(al_car(al_cdr(F))),
+                                    Lowt = string:lowercase(al_str(Tn0)),
+                                    Hassl_2 = (string_find(Lowt, "/", 0) >= 0),
+                                    Cr_2 = case (al_truthy(Hassl_2) andalso al_truthy(Hasauth)) of
+                                        true -> xae_mod_ac_consume(("typ:" ++ Lowt), Authcounts);
+                                        false -> al_cons(true, Authcounts)
+                                    end,
+                                    _Auth_2 = case al_truthy(al_car(Cr_2)) of
+                                        true -> true;
+                                        false -> xae_raise(("Module error: identifier cannot contain '/': " ++ Lowt))
+                                    end,
+                                    Own_3 = case al_truthy(Hassl_2) of
+                                        true -> xae_mod_priv_of_fn(Lowt);
+                                        false -> nil
+                                    end,
+                                    _Ok_3 = xae_mod_chk_priv_stk([al_cdr(al_cdr(F))], Privmap, Own_3),
+                                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, al_cdr(Cr_2), al_cons(F, Acc));
+                                    false -> case (Hn =:= "export") of
+                                        true -> _Ok_4 = xae_mod_chk_export_priv(al_cdr(F), Privmap),
+                                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc));
+                                        false -> _Ok_5 = xae_mod_chk_priv_stk([F], Privmap, nil),
+                                        xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc))
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                false ->
+                    _Ok_6 = xae_mod_chk_priv_stk([F], Privmap, nil),
+                    xae_mod_enforce_privs_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, al_cons(F, Acc))
+            end
+    end.
+
+%% Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
+xae_mod_imp_only_set(Syms, Acc) ->
+    case (Syms =:= nil orelse Syms =:= []) of
+        true -> al_cons(true, Acc);
+        false -> case ((is_list(Syms) andalso Syms =/= []) andalso
+            is_atom(al_car(Syms)) andalso
+            (not al_null(al_car(Syms)))) of
+            true -> xae_mod_imp_only_set(al_cdr(Syms), al_put(Acc, string:lowercase(al_str(al_car(Syms))), true));
+            false -> nil
+        end
+    end.
+
+%% Parses top-level import options to detect unqualified imports (:as absent) and any :only filter without raising.
+xae_mod_imp_unqual_opts(Opts, Hasonly, Onlyset) ->
+    case (Opts =:= nil orelse Opts =:= []) of
+        true -> al_vec([true, Hasonly, Onlyset]);
+        false -> case (not is_atom(al_car(Opts))) of
+            true -> nil;
+            false -> Ks = string:lowercase(al_str(al_car(Opts))),
+            case (Ks =:= ":as") of
+                true -> nil;
+                false -> case (Ks =:= ":only") of
+                    true -> case (al_truthy(Hasonly) orelse
+                        (not al_pairp(al_cdr(Opts))) orelse
+                        (not al_truthy(xae_proper_list_p(al_car(al_cdr(Opts)))))) of
+                        true -> nil;
+                        false ->
+                            Os = xae_mod_imp_only_set(al_car(al_cdr(Opts)), #{}),
+                            case (Os =:= nil orelse Os =:= []) of
+                                true -> nil;
+                                false -> xae_mod_imp_unqual_opts(al_cdr(al_cdr(Opts)), true, al_cdr(Os))
+                            end
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Adds unqualified-imported exported type arities from one module into the top-level type map for struct parsing.
+xae_mod_imp_add_types(Ks, Expmap, Typmap, Hasonly, Onlyset, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            case (maps:is_key(K, Expmap) andalso
+                ((Hasonly =:= nil orelse Hasonly =:= []) orelse maps:is_key(K, Onlyset))) of
+                true ->
+                    Ar0 = maps:get(K, Typmap, nil),
+                    Ar = case is_number(Ar0) of
+                        true -> Ar0;
+                        false -> 0
+                    end,
+                    xae_mod_imp_add_types(al_cdr(Ks), Expmap, Typmap, Hasonly, Onlyset, al_put(Acc, K, Ar));
+                false -> xae_mod_imp_add_types(al_cdr(Ks), Expmap, Typmap, Hasonly, Onlyset, Acc)
+            end
+    end.
+
+%% Extends top-level type arities with exported types brought into scope by an unqualified top-level (import ...).
+xae_mod_imp_types_step(Impform, Modmap, Typs) ->
+    case ((not al_truthy(xae_proper_list_p(Impform))) orelse
+        (not al_pairp(al_cdr(Impform))) orelse
+        (not is_atom(al_car(al_cdr(Impform))))) of
+        true -> Typs;
+        false ->
+            Mrec = maps:get(string:lowercase(al_str(al_car(al_cdr(Impform)))), Modmap, nil),
+            case (Mrec =:= nil orelse Mrec =:= []) of
+                true -> Typs;
+                false ->
+                    Opts = xae_mod_imp_unqual_opts(al_cdr(al_cdr(Impform)), nil, #{}),
+                    case (Opts =:= nil orelse Opts =:= []) of
+                        true -> Typs;
+                        false ->
+                            Typmap = al_at(Mrec, 2),
+                            xae_mod_imp_add_types(
+                                maps:keys(Typmap),
+                                al_at(Mrec, 0),
+                                Typmap,
+                                al_at(Opts, 1),
+                                al_at(Opts, 2),
+                                Typs
+                            )
+                    end
+            end
+    end.
+
+%% Adds the names a top-level struct/data/type/trait declaration defines (type or trait name, constructor, predicate,
+%% accessors, updaters) to the top-level definition set, tracking unqualified imported types in source order so
+%% single-field structs referencing imported types parse accurately before collision checks.
+xae_mod_top_decl_defs(Forms, Modmap, Toptypes, Defs) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Defs;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (Hn =:= "import") of
+                        true -> xae_mod_top_decl_defs(al_cdr(Forms), Modmap, xae_mod_imp_types_step(F, Modmap, Toptypes), Defs);
+                        false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+                            true -> Hinfo = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
+                            Sname = al_at(Hinfo, 0),
+                            D0 = al_put(al_put(al_put(Defs, Sname, true), ("make-" ++ Sname), true), (Sname ++ "-p"), true),
+                            D1 = case al_truthy(xae_proper_list_p(F)) of
+                                true ->
+                                    Fields = xae_mod_raw_struct_fields(al_cdr(al_cdr(F)), xae_tparam_set(al_at(Hinfo, 2), #{}), Toptypes),
+                                    case al_truthy(xae_proper_list_p(Fields)) of
+                                        true -> xae_mod_add_struct_defs(Sname, Fields, D0);
+                                        false -> D0
+                                    end;
+                                false -> D0
+                            end,
+                            xae_mod_top_decl_defs(al_cdr(Forms), Modmap, Toptypes, D1);
+                            false -> case (Hn =:= "data") of
+                                true -> Tname = al_at(xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"), 0),
+                                xae_mod_top_decl_defs(
+                                    al_cdr(Forms),
+                                    Modmap,
+                                    Toptypes,
+                                    al_put(al_put(Defs, Tname, true), (Tname ++ "-p"), true)
+                                );
+                                false -> case (Hn =:= "type") of
+                                    true -> Aname = al_at(xae_parse_type_alias_hdr(al_car(al_cdr(F))), 0),
+                                    xae_mod_top_decl_defs(al_cdr(Forms), Modmap, Toptypes, al_put(Defs, Aname, true));
+                                    false -> case ((Hn =:= "trait") andalso
+                                        al_pairp(al_car(al_cdr(F))) andalso
+                                        is_atom(al_car(al_car(al_cdr(F)))) andalso
+                                        (not al_null(al_car(al_car(al_cdr(F)))))) of
+                                        true -> xae_mod_top_decl_defs(
+                                            al_cdr(Forms),
+                                            Modmap,
+                                            Toptypes,
+                                            al_put(Defs, string:lowercase(al_str(al_car(al_car(al_cdr(F))))), true)
+                                        );
+                                        false -> xae_mod_top_decl_defs(al_cdr(Forms), Modmap, Toptypes, Defs)
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                false -> xae_mod_top_decl_defs(al_cdr(Forms), Modmap, Toptypes, Defs)
+            end
+    end.
+
+%% Runs module collection, rewriting, and privacy/auth map construction, returning
+%% `#(rewritten-forms privmap top-unqual authcounts modmap)`.
+xae_expand_modules_with_privs_u(Forms) ->
+    OuterTypes = xae_mod_prescan_types(Forms, #{}),
+    ModExptyps = xae_mod_prescan_mod_exptyps(Forms, #{}),
+    Col = xae_mod_collect_loop(OuterTypes, ModExptyps, Forms, #{}, #{}, #{}, #{}),
+    Modmap = al_at(Col, 0),
+    Privmap = xae_mod_build_privmap_loop(maps:keys(Modmap), Modmap, #{}),
+    Topdefs = xae_mod_top_decl_defs(Forms, Modmap, al_at(Col, 2), al_at(Col, 1)),
+    Topmfl = case (al_len(Modmap) =:= 0) of
+        true -> [#{}];
+        false -> xae_mfl_module(Forms)
+    end,
+    Env0 = al_vec([
+        nil,
+        Topdefs,
+        al_at(Col, 2),
+        al_at(Col, 3),
+        #{},
+        #{},
+        Modmap,
+        nil,
+        al_cdr(Topmfl),
+        al_car(Topmfl),
+        #{}
+    ]),
+    Rwp = xae_mod_rw_top_list_u(OuterTypes, Forms, Env0, nil, nil),
+    Authcounts = case (al_len(Modmap) =:= 0) of
+        true -> #{};
+        false -> xae_mod_build_authcounts(al_car(Rwp), #{})
+    end,
+    al_vec([al_car(Rwp), Privmap, al_cdr(Rwp), Authcounts, Modmap]).
+
+%% Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
+xae_prescan_collect_loop(Forms, Smap, SdSeen, AlSeen, AlNames) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> al_cons(Smap, lists:reverse(AlNames));
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
+                        true -> xae_prescan_collect_loop((al_cdr(F) ++ al_cdr(Forms)), Smap, SdSeen, AlSeen, AlNames);
+                        false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct") orelse (Hn =:= "data")) of
+                            true -> Hdr = al_car(al_cdr(F)),
+                            case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= []))) of
+                                true -> Nm = string:lowercase(al_str(Hdr)),
+                                case maps:is_key(Nm, AlSeen) of
+                                    true -> xae_raise(("Type error: duplicate type definition " ++ Nm));
+                                    false ->
+                                        xae_prescan_collect_loop(
+                                            al_cdr(Forms),
+                                            al_put(Smap, al_sym(("__typ_decl:" ++ Nm)), 0),
+                                            al_put(SdSeen, Nm, true),
+                                            AlSeen,
+                                            AlNames
+                                        )
+                                end;
+                                false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso
+                                    is_atom(al_car(Hdr)) andalso
+                                    (not al_null(al_car(Hdr))) andalso
+                                    (xae_proper_list_len_loop(al_cdr(Hdr), 0) > 0)) of
+                                    true -> Nm_1 = string:lowercase(al_str(al_car(Hdr))),
+                                    Ar = xae_proper_list_len_loop(al_cdr(Hdr), 0),
+                                    Tps = xae_collect_sym_strs(al_cdr(Hdr), nil),
+                                    case maps:is_key(Nm_1, AlSeen) of
+                                        true -> xae_raise(("Type error: duplicate type definition " ++ Nm_1));
+                                        false ->
+                                            xae_prescan_collect_loop(
+                                                al_cdr(Forms),
+                                                xae_smap_add_all_tparams(
+                                                    al_put(al_put(Smap, al_sym(("__typ_decl:" ++ Nm_1)), Ar), al_sym(("__typ_params:" ++ Nm_1)), lists:reverse(Tps)),
+                                                    Tps
+                                                ),
+                                                al_put(SdSeen, Nm_1, true),
+                                                AlSeen,
+                                                AlNames
+                                            )
+                                    end;
+                                    false -> xae_prescan_collect_loop(al_cdr(Forms), Smap, SdSeen, AlSeen, AlNames)
+                                end
+                            end;
+                            false -> case (Hn =:= "type") of
+                                true -> case (not (xae_proper_list_len_loop(F, 0) =:= 3)) of
+                                    true -> xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))");
+                                    false ->
+                                        Hinfo = xae_parse_type_alias_hdr(al_car(al_cdr(F))),
+                                        Nm_2 = al_at(Hinfo, 0),
+                                        Ar_1 = al_at(Hinfo, 1),
+                                        Tps_1 = al_at(Hinfo, 2),
+                                        Rhs = al_nth(2, F),
+                                        case maps:is_key(Nm_2, AlSeen) of
+                                            true -> xae_raise(("Type error: duplicate type alias " ++ Nm_2));
+                                            false -> case maps:is_key(Nm_2, SdSeen) of
+                                                true -> xae_raise(("Type error: duplicate type definition " ++ Nm_2));
+                                                false -> Sm1 = al_put(al_put(al_put(Smap, al_sym(("__typ_decl:" ++ Nm_2)), Ar_1), al_sym(("__typ_params:" ++ Nm_2)), Tps_1), al_sym(("__typ_alias:" ++ Nm_2)), al_vec([Tps_1, Rhs])),
+                                                xae_prescan_collect_loop(
+                                                    al_cdr(Forms),
+                                                    Sm1,
+                                                    SdSeen,
+                                                    al_put(AlSeen, Nm_2, true),
+                                                    al_cons(Nm_2, AlNames)
+                                                )
+                                            end
+                                        end
+                                end;
+                                false -> xae_prescan_collect_loop(al_cdr(Forms), Smap, SdSeen, AlSeen, AlNames)
+                            end
+                        end
+                    end;
+                false -> xae_prescan_collect_loop(al_cdr(Forms), Smap, SdSeen, AlSeen, AlNames)
+            end
+    end.
+
+%% Pass 2 of type prescanning: validates every collected type alias RHS for boundness, arities, and expanded validity.
+xae_prescan_validate_aliases(AlNames, Smap) ->
+    case (AlNames =:= nil orelse AlNames =:= []) of
+        true -> true;
+        false ->
+            Arec = xae_lookup_alias(al_car(AlNames), Smap),
+            case (not (Arec =:= nil orelse Arec =:= [])) of
+                true ->
+                    xae_validate_and_expand_ret_type(
+                        al_at(Arec, 1),
+                        Smap,
+                        xae_tparam_set(al_at(Arec, 0), #{}),
+                        xae_tparam_set(al_at(Arec, 0), #{})
+                    );
+                false -> true
+            end,
+            xae_prescan_validate_aliases(al_cdr(AlNames), Smap)
+    end.
+
+%% Lenient type prescan for intermediate macro-expansion waves where macro-emitted types may not yet be expanded.
+xae_prescan_type_decls_soft(Forms, Smap) ->
+    Res = try
+        al_cons('xae-ok-sentinel', al_car(xae_prescan_collect_loop(Forms, Smap, #{}, #{}, nil)))
+    catch
+        throw:{al_return, AlRv_1} -> AlRv_1
+    end,
+    case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= 'xae-ok-sentinel')) of
+        true -> al_cdr(Res);
+        false -> Smap
+    end.
+
+%% Pre-populates struct, data, and type alias declarations into smap and verifies alias acyclicity and well-formedness.
+xae_prescan_type_decls_loop(Forms, Smap) ->
+    Res = xae_prescan_collect_loop(Forms, Smap, #{}, #{}, nil),
+    Sm1 = al_car(Res),
+    AlNames = al_cdr(Res),
+    case (not (AlNames =:= nil orelse AlNames =:= [])) of
+        true ->
+            xae_alias_check_all(AlNames, #{}, Sm1),
+            xae_prescan_validate_aliases(AlNames, Sm1);
+        false -> true
+    end,
+    Sm1.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

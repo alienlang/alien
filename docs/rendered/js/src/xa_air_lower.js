@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3689,9 +3689,36 @@ function xaAirLEmitOneRetguardNonopt(v, gk0, st) {
     return xaAirLEmitTupRetguard(v, nth(1n, gk), null, null, st);
   } else if (al_truthy(xaAirLGkTvecP(gk))) {
     return xaAirLEmitTvecRetguard(v, nth(1n, gk), nth(2n, gk), null, null, st);
+  } else if (al_truthy(xaAirLGkSymlitP(gk))) {
+    return xaAirLEmitSymlitRetguard(v, nth(1n, gk), null, null, st);
   } else {
     return cons(v, st);
   }
+}
+
+/**
+ * True for a Wave-T12 singleton symbol guard descriptor `(symlit "<name>")`. Carrying it as a first-class return
+ * guard (not a body-wrapping `let`) keeps self and same-guard tail calls in tail position.
+ */
+function xaAirLGkSymlitP(gk) {
+  return (pairp(gk) && (al_eq(head(gk), sym("symlit")) && (pairp(tail(gk)) && stringp(nth(1n, gk)))));
+}
+
+/**
+ * Emit a singleton symbol guard: `v` must be `eq` to the interned symbol `nm`, so a wrong symbol and every
+ * non-symbol fail. `bok0`/`bfail` are nil for a standalone trapping guard and name the chain's blocks when this
+ * is one member of a `(or ...)` union guard.
+ */
+function xaAirLEmitSymlitRetguard(v, nm, bok0, bfail, st) {
+  const okr = xaAirLGuardOkBlk("ylok_", bok0, st);
+  const trr = xaAirLGuardFailBlk("yltr_", bfail, tail(okr));
+  const bok = head(okr);
+  const btr = head(trr);
+  const sr = xaAirLEmitSym(nm, tail(trr));
+  const ck = xaAirLEmit1("ylk", "b1", "h.eq", [[sym("var"), v], [sym("var"), head(sr)]], tail(sr));
+  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(ck), bok, btr), tail(ck));
+  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+  return cons(v, __th_2);
 }
 
 /** True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member. */
@@ -3748,8 +3775,11 @@ function xaAirLGkHeadP(h) {
             (
               al_eq(h, sym("tvec")) ||
               (
-                al_eq(h, sym("struct")) ||
-                (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+                al_eq(h, sym("symlit")) ||
+                (
+                  al_eq(h, sym("struct")) ||
+                  (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+                )
               )
             )
           )
@@ -3835,6 +3865,8 @@ function xaAirLEmitGuardTestBr(v, gk0, bok, bfail, st) {
     return xaAirLEmitTupRetguard(v, nth(1n, gk), bok, bfail, st);
   } else if (al_eq(head(gk), sym("tvec"))) {
     return xaAirLEmitTvecRetguard(v, nth(1n, gk), nth(2n, gk), bok, bfail, st);
+  } else if (al_truthy(xaAirLGkSymlitP(gk))) {
+    return xaAirLEmitSymlitRetguard(v, nth(1n, gk), bok, bfail, st);
   } else {
     return xaAirLEmitGuardJump(v, bok, st);
   }

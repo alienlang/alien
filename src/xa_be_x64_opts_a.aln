@@ -737,13 +737,139 @@
                nil)))))
       (t nil))))
 
+;; Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
+(def- xa-be-x64-lv-straight-rw-mask (ins)
+  (case (car ins)
+    ((1 2 14 22 23 24 25 26 27 28 37 38 56 69 77 78 135 139 143 163)
+     (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
+    ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 80 84 93 96 98 107 115 122 128 132 137 138 141 142 151)
+     (fxshl 1 (nth 1 ins)))
+    ((71 79 81 92 95 97 106 111 114 121 126 127 134 140 171)
+     (fxshl 1 (nth 2 ins)))
+    ((3 39 136 144)
+     (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 3 ins))))
+    ((40 41 42 43 44 45 120 148)
+     (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+    ((76 145)
+     (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
+    ((150) 0)
+    (else -1)))
+
+;; True when `(145 w r r)` is followed within `steps` straight-line instructions not touching `r` by an equal-or-narrower
+;; store of `r` (not using `r` as base or index) after which `r` is dead in `ls`.
+(def- xa-be-x64-lv-dead-sext-p (w r xs ls steps)
+  (if (null xs)
+    nil
+    (let* ((x (car xs))
+           (lx (car ls))
+           (xop (car x))
+           (rbit (fxshl 1 r)))
+      (cond
+        ((and (or (fx= xop 39)
+                  (and (fx= xop 144) (fx>= w 16))
+                  (and (fx= xop 136) (fx>= w 32)))
+              (fx= (nth 3 x) r) (not (fx= (nth 1 x) r)))
+         (fx= (fxand lx rbit) 0))
+        ((and (or (fx= xop 41)
+                  (and (fx= xop 43) (fx>= w 32)))
+              (fx= (nth 3 x) r) (not (fx= (nth 1 x) r)) (not (fx= (nth 2 x) r)))
+         (fx= (fxand lx rbit) 0))
+        ((fx<= steps 0) nil)
+        (t
+         (let ((rw (xa-be-x64-lv-straight-rw-mask x)))
+           (if (and (fx>= rw 0) (fx= (fxand rw rbit) 0))
+             (xa-be-x64-lv-dead-sext-p w r (cdr xs) (cdr ls) (fx- steps 1))
+             nil)))))))
+
+;; Return the GPR tested against zero by `(28 r r)` or `(10 r 0)`, or -1 otherwise.
+(def- xa-be-x64-lv-nz-test-reg (ins)
+  (let ((op (car ins)))
+    (cond
+      ((and (fx= op 28) (fx= (nth 1 ins) (nth 2 ins))) (nth 1 ins))
+      ((and (fx= op 10) (numberp (nth 2 ins)) (fx= (nth 2 ins) 0)) (nth 1 ins))
+      (t -1))))
+
+;; True when `(xs, ls)` begins with `mov $imm, r11; bsf/bsr dst, src; cmove dst, r11` with `src/dst != r11` and `r11` dead after `cmove`.
+(def- xa-be-x64-lv-ctz-guard-match-p (src xs ls)
+  (if (and (fx>= src 0) (not (fx= src 11)) (pairp xs) (pairp (cdr xs)) (pairp (cdr (cdr xs))))
+    (let ((x0 (nth 0 xs)) (x1 (nth 1 xs)) (x2 (nth 2 xs)) (l2 (nth 2 ls)))
+      (and (fx= (car x0) 4) (fx= (nth 1 x0) 11)
+           (or (fx= (car x1) 78) (fx= (car x1) 139))
+           (fx= (nth 2 x1) src)
+           (let ((dst (nth 1 x1)))
+             (and (not (fx= dst 11))
+                  (fx= (car x2) 76) (equal (nth 1 x2) "e")
+                  (fx= (nth 2 x2) dst) (fx= (nth 3 x2) 11)
+                  (fx= (fxand l2 2048) 0)))))
+    nil))
+
+;; Drop redundant `mov $imm, r11; ...; cmove dst, r11` around `bsf`/`bsr` immediately after `test/cmp src, 0; je lbl`.
+(def- xa-be-x64-lv-rw-nz-ctz (ins rem o0 o0-op out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+  (let ((src (xa-be-x64-lv-nz-test-reg ins)))
+    (if (and (fx>= src 0)
+             (or (fx= o0-op 5) (fx= o0-op 6))
+             (equal (nth 1 o0) "e")
+             (xa-be-x64-lv-ctz-guard-match-p src (cdr out) (cdr out-lives)))
+      (let* ((o2 (nth 2 out))
+             (l3 (nth 3 out-lives))
+             (tail-o (cdr (cdr (cdr (cdr out)))))
+             (tail-l (cdr (cdr (cdr (cdr out-lives)))))
+             (l0-new (xa-be-x64-lv-step o2 l3 lbl-to-bid live-in-m call-arity-m ret-mask))
+             (l-ins (xa-be-x64-lv-step o0 l0-new lbl-to-bid live-in-m call-arity-m ret-mask))
+             (nlive (xa-be-x64-lv-step ins l-ins lbl-to-bid live-in-m call-arity-m ret-mask)))
+        (list rem nlive (cons ins (cons o0 (cons o2 tail-o)))
+          (cons l-ins (cons l0-new (cons l3 tail-l)))))
+      nil)))
+
+;; Finalize a rewritten block, stripping a leading `mov $imm, r11; ...; cmove dst, r11` when `nz-r` is proven non-zero on entry.
+(def- xa-be-x64-lv-finish-blk (nz-r out out-lives)
+  (if (xa-be-x64-lv-ctz-guard-match-p nz-r out out-lives)
+    (cons (nth 1 out) (cdr (cdr (cdr out))))
+    out))
+
+;; Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
+(def- xa-be-x64-lv-nz-lbl-merge (m lbl r)
+  (let ((cur (get m lbl)))
+    (cond
+      ((null cur) (put m lbl r))
+      ((fx= cur r) m)
+      (t (put m lbl -1)))))
+
+;; Scan one block's reversed instructions for `test/cmp r, 0; jne lbl` provenance, poisoning all other label uses;
+;; returns `nil` if an indirect `jmp-r` (op 60) is present.
+(def- xa-be-x64-lv-nz-scan-rev (xs m)
+  (if (null xs)
+    m
+    (let* ((ins (car xs))
+           (op (car ins))
+           (rest (cdr xs)))
+      (case op
+        (60 nil)
+        ((5 6)
+         (let ((r (if (and (equal (nth 1 ins) "ne") (pairp rest))
+                    (xa-be-x64-lv-nz-test-reg (car rest))
+                    -1)))
+           (xa-be-x64-lv-nz-scan-rev rest (xa-be-x64-lv-nz-lbl-merge m (nth 2 ins) r))))
+        ((7 8 9 17 47)
+         (xa-be-x64-lv-nz-scan-rev rest (put m (nth 1 ins) -1)))
+        ((15 16 180)
+         (xa-be-x64-lv-nz-scan-rev rest (put m (nth 2 ins) -1)))
+        (else (xa-be-x64-lv-nz-scan-rev rest m))))))
+
+;; Build a map from local labels to a GPR guaranteed non-zero on every incoming edge, or `nil` if indirect jumps exist.
+(def- xa-be-x64-lv-nz-lbls (blks i nb m)
+  (if (fx>= i nb)
+    m
+    (let ((m1 (xa-be-x64-lv-nz-scan-rev (vec-ref (vec-ref blks i) 2) m)))
+      (if (null m1) nil (xa-be-x64-lv-nz-lbls blks (fx+ i 1) nb m1)))))
+
 ;; Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 ;; live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
 ;; `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
 ;; promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
-(def xa-be-x64-lv-rewrite-blk (rev-insts live out out-lives lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min)
+(def xa-be-x64-lv-rewrite-blk (rev-insts live out out-lives lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)
   (if (null rev-insts)
-    out
+    (xa-be-x64-lv-finish-blk nz-r out out-lives)
     (let* ((ins0 (car rev-insts))
            (rem (cdr rev-insts))
            (op0-in (car ins0))
@@ -770,16 +896,16 @@
                   (t ins0)))
            (op (car ins)))
       (cond
-        ;; Rule 1: Drop dead pure GPR definition (including in-place movsbq right before a byte store whose value dies).
+        ;; Rule 1: Drop dead pure GPR definition (including in-place movs{b,w,l}q before an equal/narrower store whose value dies).
         ((or (xa-be-x64-lv-dead-def-p ins live)
-             (and (fx= op 145) (fx= (nth 1 ins) 8) (fx= (nth 2 ins) (nth 3 ins))
-                  (pairp out) (fx= (car (car out)) 39)
-                  (fx= (nth 3 (car out)) (nth 2 ins)) (not (fx= (nth 1 (car out)) (nth 2 ins)))
-                  (fx= (fxand (car out-lives) (fxshl 1 (nth 2 ins))) 0)))
-         (xa-be-x64-lv-rewrite-blk rem live out out-lives lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min))
+             (and (fx= op 145) (fx= (nth 2 ins) (nth 3 ins))
+                  (let ((w (nth 1 ins)))
+                    (and (or (fx= w 8) (fx= w 16) (fx= w 32))
+                         (xa-be-x64-lv-dead-sext-p w (nth 2 ins) out out-lives 8)))))
+         (xa-be-x64-lv-rewrite-blk rem live out out-lives lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r))
         ((null out)
          (let ((nlive (xa-be-x64-lv-step ins live lbl-to-bid live-in-m call-arity-m ret-mask)))
-           (xa-be-x64-lv-rewrite-blk rem nlive (cons ins out) (cons live out-lives) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min)))
+           (xa-be-x64-lv-rewrite-blk rem nlive (cons ins out) (cons live out-lives) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)))
         (t
          (let* ((o0 (car out))
                 (o0-op (car o0))
@@ -806,9 +932,11 @@
                     (all-rev (let ((w0 (xa-append-fast pre-rev (list o0-rw))))
                                (if (eq ins-rw 'drop) w0 (xa-append-fast w0 (list ins-rw)))))
                     (res (xa-be-x64-lv-prepend-rewritten all-rev l-ld tail-o tail-l lbl-to-bid live-in-m call-arity-m ret-mask)))
-               (xa-be-x64-lv-rewrite-blk rem (nth 0 res) (nth 1 res) (nth 2 res) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min))
+               (xa-be-x64-lv-rewrite-blk rem (nth 0 res) (nth 1 res) (nth 2 res) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r))
              (let ((op-hit
                      (case op
+                       ((10 28)
+                        (xa-be-x64-lv-rw-nz-ctz ins rem o0 o0-op out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
                        (140
                         (xa-be-x64-lv-rw-setcc ins rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
                        ((38 40)
@@ -868,24 +996,24 @@
                        (else nil))))
                (if (not (null op-hit))
                  (xa-be-x64-lv-rewrite-blk (nth 0 op-hit) (nth 1 op-hit) (nth 2 op-hit) (nth 3 op-hit)
-                   lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min)
+                   lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)
                  (let ((mv1 (if (fx= o0-op 1)
                               (xa-be-x64-lv-try-mov-next ins op rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
                               nil)))
                    (if (not (null mv1))
                      (xa-be-x64-lv-rewrite-blk (nth 0 mv1) (nth 1 mv1) (nth 2 mv1) (nth 3 mv1)
-                       lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min)
+                       lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)
                      (let ((mv2 (if (and (pairp (cdr out)) (fx= (car (nth 1 out)) 1))
                                   (xa-be-x64-lv-try-mov-next2 ins op o0 (nth 1 out) (nth 1 out-lives) out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
                                   nil)))
                        (if (not (null mv2))
                          (xa-be-x64-lv-rewrite-blk rem (nth 0 mv2) (nth 1 mv2) (nth 2 mv2)
-                           lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min)
+                           lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)
                          (let ((nlive (if (and (fx= op 140) (fx= o0-op 141) (fx= (nth 1 o0) (nth 2 ins)))
                                         (fxor (fxand l0 (fxxor 131071 (fxshl 1 (nth 2 ins)))) 65536)
                                         (xa-be-x64-lv-step ins live lbl-to-bid live-in-m call-arity-m ret-mask))))
                            (xa-be-x64-lv-rewrite-blk rem nlive (cons ins out) (cons live out-lives)
-                             lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min)))))))))))))))
+                             lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)))))))))))))))
 
 ;; Setcc-after-movzx-rb peephole: when the current `setcc r` is followed by a `movzx r, r` and a test/jcc on r,
 ;; collapse the sequence into a direct `jcc` (and propagate through a subsequent `cmov r, ..` when the pattern fits).
@@ -1032,17 +1160,25 @@
 
 ;; Rewrite from the last block to the first, prepending each rewritten body once.
 ;; Keep the accumulated suffix out of the block rewriter so its local folds cannot cross labels.
-(def- xa-be-x64-lv-emit-blks (blks i nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min acc)
+(def- xa-be-x64-lv-emit-blks (blks i nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m acc)
   (if (fx< i 0)
     acc
     (let* ((blk (vec-ref blks i))
            (next (fx+ i 1))
            (ft-raw (if (and (vec-ref blk 3) (fx< next nb)) (xa-be-x64-lv-get live-in-m next) nil))
            (live-out (if (null ft-raw) 0 ft-raw))
+           (lbls (vec-ref blk 1))
+           (nz-r (if (and (not (null nz-m)) (fx> i 0)
+                          (not (vec-ref (vec-ref blks (fx- i 1)) 3))
+                          (pairp lbls) (null (cdr lbls))
+                          (xa-be-x64-peep-local-lbl-p (nth 1 (car lbls))))
+                   (let ((v (get nz-m (nth 1 (car lbls)))))
+                     (if (null v) -1 v))
+                   -1))
            (rw-insts (xa-be-x64-lv-rewrite-blk (vec-ref blk 2) live-out nil nil
-                       lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min)))
-      (xa-be-x64-lv-emit-blks blks (fx- i 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min
-        (xa-append-fast (vec-ref blk 1) (xa-append-fast rw-insts acc))))))
+                       lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r)))
+      (xa-be-x64-lv-emit-blks blks (fx- i 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m
+        (xa-append-fast lbls (xa-append-fast rw-insts acc))))))
 
 ;; Exact 17-bit (16 GPR + RFLAGS) backward liveness and dead-def/copy-retarget optimization over one function's IR,
 ;; stripping unreferenced local labels inline (preserving `cold-first`), fast-pathing single-block leaf functions,
@@ -1063,18 +1199,19 @@
                 (lop (if (pairp rev0) (car (car rev0)) -1))
                 (self-jmp (and (or (fx= lop 7) (fx= lop 8)) (has lbl-to-bid (nth 1 (car rev0))))))
            (if (not self-jmp)
-             (let ((rw0 (xa-be-x64-lv-rewrite-blk rev0 0 nil nil lbl-to-bid nil call-arity-m ret-mask safe-slot-min)))
+             (let ((rw0 (xa-be-x64-lv-rewrite-blk rev0 0 nil nil lbl-to-bid nil call-arity-m ret-mask safe-slot-min -1)))
                (xa-append-fast (vec-ref b0 1) rw0))
              (let* ((blks (xa-be-x64-lv-prep-blks blks-raw lbl-to-bid call-arity-m ret-mask nil))
                     (live-in-m (xa-be-x64-lv-solve blks 1)))
-               (if (null live-in-m) ir-list (xa-be-x64-lv-emit-blks blks 0 1 lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nil))))))
+               (if (null live-in-m) ir-list (xa-be-x64-lv-emit-blks blks 0 1 lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nil nil))))))
         (t
          (let* ((blks (xa-be-x64-lv-prep-blks blks-raw lbl-to-bid call-arity-m ret-mask nil))
                 (nb (vec-len blks))
                 (live-in-m (xa-be-x64-lv-solve blks nb)))
            (if (null live-in-m)
              ir-list
-             (xa-be-x64-lv-emit-blks blks (fx- nb 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nil))))))))
+             (let ((nz-m (if (fx> nb 1) (xa-be-x64-lv-nz-lbls blks 0 nb (map)) nil)))
+               (xa-be-x64-lv-emit-blks blks (fx- nb 1) nb lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-m nil)))))))))
 
 ;; Backwards-compatible 4-argument liveness pass entry point (spill-cache promotion disabled).
 (def xa-be-x64-liveness-opt-ex (ir-list ref-m cold-first call-arity-m)
