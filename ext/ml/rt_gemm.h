@@ -768,6 +768,8 @@ typedef struct {
     float *c;
     int64_t m, n, k;
     int64_t kc;
+    RtWpEpiFn epi;
+    const void *epi_ctx;
 } RtWpF32Gemm;
 
 /* One worker's share: a contiguous panel range, K blocked in 2048-step chunks (measured best on
@@ -790,6 +792,7 @@ static void rt_wp_f32_task(void *ctx, int tid, int nt) {
                 rt_wp_f32_ukrs[r1 - r0](g->a + r0 * g->k + k0, g->k, wp, g->c + r0 * g->n + c0, g->n,
                                        kc, k0 == 0, m0, m1);
             }
+            if (g->epi && k0 + kc >= g->k) g->epi(g->epi_ctx, g->m, c0, c0 + nc);
         }
     }
 }
@@ -804,19 +807,27 @@ static inline int rt_wp_threads(RtState *st, int64_t m, int64_t n, int64_t k) {
     return rt_wp_decode_cap(np < nt ? (int)np : nt, m, 4.0 * (double)n * (double)k);
 }
 
-/* C[M, N] = A[M, K] @ W^T over an f32 pack. */
-static void rt_wp_f32_gemm(RtState *st, const float *a, const float *wp, float *c,
-                           int64_t m, int64_t n, int64_t k) {
-    RtWpF32Gemm g = { a, wp, c, m, n, k, m <= 12 ? k : 2048 };
+/* C[M, N] = A[M, K] @ W^T over an f32 pack, then epi (when set) on each finished column block. */
+static void rt_wp_f32_gemm_epi(RtState *st, const float *a, const float *wp, float *c,
+                               int64_t m, int64_t n, int64_t k, RtWpEpiFn epi, const void *epi_ctx) {
+    RtWpF32Gemm g = { a, wp, c, m, n, k, m <= 12 ? k : 2048, epi, epi_ctx };
     int nt = rt_wp_threads(st, m, n, k);
     if (nt > 1) rt_pool_run(&st->pool, nt, rt_wp_f32_task, &g);
     else rt_wp_f32_task(&g, 0, 1);
+}
+
+/* C[M, N] = A[M, K] @ W^T over an f32 pack. */
+static void rt_wp_f32_gemm(RtState *st, const float *a, const float *wp, float *c,
+                           int64_t m, int64_t n, int64_t k) {
+    rt_wp_f32_gemm_epi(st, a, wp, c, m, n, k, NULL, NULL);
 }
 #endif
 
 /* Builds an f32 pack of the [n, k] weight src into dst (rt_wpack_f32_bytes bytes). */
 static bool rt_wpack_build_f32(RtState *st, const float *src, uint8_t *dst, int64_t n, int64_t k) {
 #if defined(__AVX512F__)
+    int64_t bytes = 0;
+    if (rt_wpack_f32_bytes(n, k, &bytes)) rt_wp_hugepage_hint(dst, (size_t)bytes);
     RtWPackF32Job j = { src, dst, n, k };
     int nt = rt_gemm2_threads(st);
     if (nt > 1) rt_pool_run(&st->pool, nt, rt_wpack_f32_task, &j);

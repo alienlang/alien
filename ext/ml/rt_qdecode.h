@@ -368,6 +368,14 @@ static void rt_qd_panel_avx2(RtQdFmt f, const int8_t *qa, const float *da, const
         y1 = _mm512_dpbusd_epi32(y1, _mm512_and_si512(_mm512_srli_epi32(v1_, 4), m4), ah_);          \
     } while (0)
 
+/* Software prefetch of the M = 1 Q8_0 matvec: each 1 KiB panel-pair block (16 cache lines per 8 VNNI ops)
+ * prefetches the block two ahead into L1 and the block eight ahead into L2. The far stream runs past 4 KiB
+ * page boundaries, where the hardware streamer stops, so page walks start early; measured on contended
+ * Genoa it lifted Q8_0 decode from 75 to 103 GB/s on 4 KiB pages and kept the edge on huge pages. Q4_0
+ * (8 lines per block) already streams at bandwidth without it. */
+#define RT_QD_Q8_PF_BYTES 2048
+#define RT_QD_Q8_PF_FAR_BYTES 8192
+
 /* M = 1 matvec of a panel pair: outputs rows [16p, 16p + 32) of one activation row. */
 static void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da, const int32_t *corr,
                              const uint8_t *w0, const uint16_t *s0, int64_t nb, float *out32) {
@@ -382,6 +390,12 @@ static void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da, const
         __m512i x0 = _mm512_set1_epi32(corr[b]), x1 = x0;
         __m512i y0 = _mm512_setzero_si512(), y1 = y0;
         if (f == RT_QD_Q8_0) {
+            /* Integer address math: the last blocks prefetch past the pack, never via an out-of-range pointer. */
+            const uintptr_t pf = (uintptr_t)wb0 + RT_QD_Q8_PF_BYTES, pf2 = (uintptr_t)wb0 + RT_QD_Q8_PF_FAR_BYTES;
+            _Pragma("GCC unroll 16") for (int i = 0; i < 16; ++i) {
+                _mm_prefetch((const char *)(pf + 64u * (unsigned)i), _MM_HINT_T0);
+                _mm_prefetch((const char *)(pf2 + 64u * (unsigned)i), _MM_HINT_T1);
+            }
             RT_QD_VNNI_Q8_GROUP(0);
             RT_QD_VNNI_Q8_GROUP(2);
             RT_QD_VNNI_Q8_GROUP(4);
@@ -818,6 +832,7 @@ static bool rt_qd_op_pack(RtState *st, bool weights, const char *fmt_s, const Rt
     task.nb = nb;
     task.heads = heads;
     task.np = np;
+    rt_wp_hugepage_hint(st->slots[slot].host_ptr, (size_t)out_n * (weights ? 1u : 2u));
     task.w = weights ? (uint8_t *)st->slots[slot].host_ptr : NULL;
     task.s = weights ? NULL : (uint16_t *)st->slots[slot].host_ptr;
     atomic_init(&task.bad, false);
