@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; R94 M2, inline refinements: the compiler reads `(struct pos (x i64 (>= x 0)))` as the single field `x` refined by
+;; `(>= x 0)`, but the guard took the old-syntax fields `x`, `i64` and `>=` and rejected the generated `pos-i64` and
+;; `pos->=`. It now accepts the refinement tail as the reader does (`xa-ref-field-tail-ok-p`). alien-eval does not take
+;; inline-refined struct fields, so this case is compiler-only.
+(struct pos (x i64 (>= x 0)))
+
+(module mk
+  (export m)
+  (defmacro m () '(progn (def- pos-i64 (x) (+ x 1)) (def- pos->= (x) (+ x 2)))))
+(module ma (export ga) (import mk) (m) (def ga () (list (pos-i64 10) (pos->= 10))))
+
+(import ma)
+(def main () (list (pos-x (make-pos 5)) (ga)))
