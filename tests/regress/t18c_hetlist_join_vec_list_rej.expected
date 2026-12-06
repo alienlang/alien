@@ -1,1 +1,1 @@
-COMPILE-ERROR: vec-ref cannot type an element of vec (heterogeneous)
+COMPILE-ERROR: cadr cannot type an element of list (heterogeneous)

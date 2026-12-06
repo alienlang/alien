@@ -24,7 +24,7 @@
   (def econ-default-limits () -> EconLimits (make-econlimits 16777216 128 2000))
 
   ;; Restore a static type only after a caller checks the underlying representation.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Validate untrusted shape, iteration count and policy together before allocating.
   (def (econ-fits? a) ((rows int) (cols int) (steps int) (lim a)) -> bool

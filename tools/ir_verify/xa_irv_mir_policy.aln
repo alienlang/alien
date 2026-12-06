@@ -436,7 +436,7 @@
   (cond
     ((fx>= lo hi) nil)
     ((let ((v (xav-rs-get rslots lo)))
-       (and (not (null v)) (not (eq v 'nfx)) (not (eq v 'fx))))
+       (and (not (null v)) (not (eq v 'nfx)) (not (eq v 'nfx-nil)) (not (eq v 'fx))))
      t)
     (t (xav-amir-staged-slots-bad-p rslots (fx+ lo 8) hi))))
 
@@ -1075,12 +1075,12 @@
               (let ((roff (fx+ (fx+ be (xav-i2 ins)) 8)))
                 (and (fx= (fxand roff 7) 0) (fx<= roff -16)))))))
 
-;; Advance the packed slot-13 word `cd` (xav-amir-mk-st: dead GPR mask, multi-value publication word, sticky
-;; `'clob`-spill bit) across one non-call instruction, returning `cd` itself when nothing changed (the common case).
+;; Advance the call-clobber fields of packed slot-13 word `cd` (bits 0..15 dead GPR mask, 16..19 multi-value publication
+;; word, bit 20 sticky `'clob`-spill marker) across one non-call instruction while preserving R2-03 bits 21..55 untouched.
 (def xav-amir-clob-dead-step ((ins list) prev-ins (rsp i64) (framed bool) (rslots xai-rslots-map) (fpm xai-fp-map)
                               (cd i64) (ubnds xai-int-int-map) (um i64) (rmask i64) (wmask i64)) -> i64
   (let ((op (car ins)))
-    (if (and (fx= cd 0) (not (or (fx= op 71) (fx= op 150))))
+    (if (and (fx= (fxand cd 2097151) 0) (not (or (fx= op 71) (fx= op 150))))
       cd
       (let* ((c0 (xav-cd-dead cd))
              (spill (not (fx= (fxand cd 1048576) 0)))
@@ -1094,7 +1094,7 @@
              (sp1 (if (or spill (and (not (fx= c0 0)) (xav-amir-clob-spill-p ins c0 rsp framed fpm))) 1048576 0)))
         (if (and (fx= c1 c0) (fx= mv1 mv0) (fx= sp1 (fxand cd 1048576)))
           cd
-          (xav-cd-pack c1 mv1 sp1))))))
+          (xav-cd-pack c1 mv1 (fxor sp1 (fxand cd 144115188073758720))))))))
 
 ;; True when some 8-byte frame slot from `slot` (8-aligned) below the rbp-relative end `hi` is a `'clob` spill.
 (def- xav-amir-clob-slots-p ((rslots xai-rslots-map) (slot i64) (hi i64)) -> bool

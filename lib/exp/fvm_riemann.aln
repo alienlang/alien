@@ -23,7 +23,7 @@
   (struct FvmFlux (mass f64) (momentum f64) (energy f64))
 
   ;; Erase the static type only after callers verify the physical representation.
-  (def- (cast a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (cast a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Narrow a checked value without coercing a forged noninteger field.
   (def- (bounded a) ((x a)) -> i64

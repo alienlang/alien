@@ -198,7 +198,7 @@
          (sp/poly-valid? ok-corner))))
 
 ;; Type-erasing helper used exclusively to construct adversarial forged structs in M1 tests.
-(def- (erase-type a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+(def- (erase-type a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
 ;; M1 regression: forged cyclic R-Tree, OOB [0,100) R-Tree, wrong-type structs, and non-structs -> 0 hangs, 0 raises.
 (def- test-m1 ((lim sp/SpatialLimits)) -> bool
