@@ -33,6 +33,8 @@
 (import exp.dw.codec_parquet)
 (import exp.dw.ml_bridge)
 (import exp.dw.db_bridge)
+(import exp.dw.lakehouse)
+(import exp.dw.dist_exec)
 (import exp.dw.db_cdc_actor)
 (import exp.dw.verify_dw)
 
@@ -1155,7 +1157,30 @@
                    ((result/Ok v) (and (fx= (vec-ref v 0) 2) (f64= (vec-ref v 1) 195.0))))))
     (check "m2b-codecs-ann-udf" (and af-ok af-lz4-ok as-ok pq-ok ann-ok udf-ok))))
 
-;; Run all M1a+M1b+M1c+M2a+M2b verification suites and exit 0 iff every suite passes.
+;; ---------------------------------------------------------------------------
+;; Suite 13: M3 Distributed Lakehouse S3 SigV4 / UTC / Chaos DST verification
+;; ---------------------------------------------------------------------------
+(def- test-m3-lakehouse-and-dst () -> i64 !io
+  (let* ((cfg (exp.dw.lakehouse/make-dws3config "127.0.0.1" 9000 "aliendw-lake" "us-east-1" "AKIAALIEN001"
+                "super-secret-s3-key-2026" 1700000000 0))
+         (auth1 (exp.dw.lakehouse/dw-s3-sigv4-auth cfg "GET" "/aliendw-lake/t/v_0.alndwc" "20231114T221320Z"
+                  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+         (auth2 (exp.dw.lakehouse/dw-s3-sigv4-auth cfg "GET" "/aliendw-lake/t/v_0.alndwc" "20231114T221320Z"
+                  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+         (dvals (exp.dw.schema/dw-pvec-from-list (list -100 200 -300 400 500 600 700 800)))
+         (ok (and (exp.dw.lakehouse/dw-s3-valid-key-p "sales/snapshots/v_0_abc123.alndwc")
+                  (not (exp.dw.lakehouse/dw-s3-valid-key-p "../escape"))
+                  (not (exp.dw.lakehouse/dw-s3-valid-key-p "bad\r\nkey"))
+                  (equal (exp.dw.lakehouse/dw-s3-epoch-to-amz-date 1700000000) "20231114T221320Z")
+                  (exp.dw.lakehouse/dw-s3-valid-amz-date-p "20231114T221320Z")
+                  (not (exp.dw.lakehouse/dw-s3-valid-amz-date-p "20261205TXXXXXXZ"))
+                  (not (exp.dw.lakehouse/dw-s3-valid-amz-date-p "20261205T250000Z"))
+                  (equal auth1 auth2)
+                  (fx> (len auth1) 64)
+                  (exp.dw.dist_exec/dw-dist-chaos-dst-verify dvals 2800 1 50))))
+    (check "m3-lakehouse-sigv4-utc-dst" ok)))
+
+;; Run all M1a+M1b+M1c+M2a+M2b+M3 verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -1169,6 +1194,7 @@
          (p10 (test-m1c-runtime-and-lz4))
          (p11 (test-m2a-multiwriter-vacuum-stream-htap))
          (p12 (test-m2b-codecs-ann-udf))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 p12)))))))))))))
-    (print "ALIEN-DW M1a+M1b+M1c+M2a+M2b TEST SUITE:" tot "/ 12 PASS")
-    (if (fx= tot 12) 0 1)))
+         (p13 (test-m3-lakehouse-and-dst))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 (fx+ p11 (fx+ p12 p13))))))))))))))
+    (print "ALIEN-DW M1a+M1b+M1c+M2a+M2b+M3 TEST SUITE:" tot "/ 13 PASS")
+    (if (fx= tot 13) 0 1)))
