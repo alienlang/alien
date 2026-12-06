@@ -516,7 +516,7 @@
       (if (null sh) (fail c 306 "bad ServerHello")
         (let* ((cipher (car sh))
                (shared (tls/x25519-scalarmult (qhs-priv hs) (cdr sh))))
-          (if (equal shared (zeros 32)) (fail c 303 "degenerate X25519 share")
+          (if (ct-eq shared (zeros 32)) (fail c 303 "degenerate X25519 share")
             (let* ((tr (cat (qhs-transcript hs) raw))
                    (sec (hs-secrets shared (sha256 tr)))
                    (hs2 (qhs-with-cipher
@@ -582,7 +582,7 @@
                (shared (tls/x25519-scalarmult (qhs-priv hs) (qc/tlschparsed-peer-pub ch))))
           (cond
             ((null tpm) (fail c 8 "malformed transport parameters"))
-            ((equal shared (zeros 32)) (fail c 303 "degenerate X25519 share"))
+            ((ct-eq shared (zeros 32)) (fail c 303 "degenerate X25519 share"))
             (t (srv-flight (apply-peer-tp c tpm) hs shared ch raw)))))))
 
   ;; Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,

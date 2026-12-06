@@ -1566,7 +1566,7 @@ func cliOnSh(c QConn, body string, raw string) QConn {
 	} else {
 		cipher := alHead(sh)
 		shared := tls.x25519Scalarmult(qhsPriv(hs), alTail(sh))
-		if alEqual(shared, zeros(32)) {
+		if alTruthy(ctEq(shared, zeros(32))) {
 			return fail(c, 303, "degenerate X25519 share")
 		} else {
 			tr := alCat(qhsTranscript(hs), raw)
@@ -1685,7 +1685,7 @@ func srvOnCh(c QConn, body string, raw string) QConn {
 		shared := tls.x25519Scalarmult(qhsPriv(hs), qc.tlschparsedPeerPub(ch))
 		if (tpm == nil) {
 			return fail(c, 8, "malformed transport parameters")
-		} else if alEqual(shared, zeros(32)) {
+		} else if alTruthy(ctEq(shared, zeros(32))) {
 			return fail(c, 303, "degenerate X25519 share")
 		} else {
 			return srvFlight(applyPeerTp(c, tpm), hs, shared, ch, raw)

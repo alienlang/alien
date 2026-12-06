@@ -1072,7 +1072,7 @@ pub mod acr_quic {
         } else {
             let cipher = head(sh);
             let shared = tls::x25519_scalarmult(qhs_priv(hs), tail(sh));
-            if (shared == zeros(32)) {
+            if al_truthy(&(ct_eq(shared, zeros(32)))) {
                 fail(c, 303, "degenerate X25519 share")
             } else {
                 let tr = concat(qhs_transcript(hs), raw);
@@ -1181,7 +1181,7 @@ pub mod acr_quic {
             let shared = tls::x25519_scalarmult(qhs_priv(hs), qc::tlschparsed_peer_pub(ch));
             if tpm.is_none() {
                 fail(c, 8, "malformed transport parameters")
-            } else if (shared == zeros(32)) {
+            } else if al_truthy(&(ct_eq(shared, zeros(32)))) {
                 fail(c, 303, "degenerate X25519 share")
             } else {
                 srv_flight(apply_peer_tp(c, tpm), hs, shared, ch, raw)

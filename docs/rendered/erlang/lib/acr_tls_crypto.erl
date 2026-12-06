@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 81 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 75 fns, 2 structs | 0 effectful]
 -module(acr_tls_crypto).
 -export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_impl/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, ed_identity/0, ed_table_store/3, ed_table_entry/3, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 
@@ -783,88 +783,23 @@ ecdsa_p256_verify_impl(PublicKey, Msg, Signature) ->
             end
     end.
 
-%% The NIST P-256 base point G in Jacobian form.
-% local
-% -spec p256_generator() -> p256point().
-p256_generator() ->
-    make_p256point(
-        "48439561293906451759052585252797914202762949526041747995844080717082404635286",
-        "36134250956749795798585127919587881956611106672985015071877198253568414405109",
-        "1"
-    ).
-
-%% Montgomery ladder over the 33-byte big-endian scalar kb from bit i down to 0, keeping r1 = r0 + G.
-%% Each step performs exactly one add and one double whatever the bit, so the step sequence is fixed.
-% local
-% -spec p256_ladder(string(), integer(), p256point(), p256point()) -> p256point().
-p256_ladder(Kb, I, R0, R1) ->
-    case (I < 0) of
-        true -> R0;
-        false ->
-            Bit = ((al_at(Kb, al_wrap((32 - (I bsr 3)))) bsr ((I band 7) band 63)) band 1),
-            Sum = p256_add(R0, R1),
-            Dbl = p256_double(
-                case (Bit =:= 1) of
-                    true -> R1;
-                    false -> R0
-                end
-            ),
-            case (Bit =:= 1) of
-                true -> p256_ladder(Kb, al_wrap((I - 1)), Sum, Dbl);
-                false -> p256_ladder(Kb, al_wrap((I - 1)), Dbl, Sum)
-            end
-    end.
-
-%% Multiply G by a secret scalar 1 <= k < n given as 32 bytes. k + n (or k + 2n) lies in [2^256, 2^257) and is
-%% congruent to k, so every signature runs 257 ladder steps whatever the leading zero bits of k (n is the order).
-% local
-% -spec p256_mul_base_secret(string()) -> p256point().
-p256_mul_base_secret(Kb) ->
-    Pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369,
-    K1 = (al_int(be_to_decimal_loop(Kb, 0, "0")) + Pn),
-    K2 = case (K1 < 115792089237316195423570985008687907853269984665640564039457584007913129639936) of
-        true -> (K1 + Pn);
-        false -> K1
-    end,
-    p256_ladder(
-        int_string_to_be_loop(al_str(K2), 33, nil),
-        255,
-        p256_generator(),
-        p256_double(p256_generator())
-    ).
-
-%% Encode a non-infinity Jacobian point as an uncompressed 65-byte SEC1 point (p is the field prime).
-% local
-% -spec p256_encode_affine(p256point()) -> string().
-p256_encode_affine(P) ->
-    Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
-    Zi = al_int(mod_pow_loop(al_str(al_mod(al_int(p256point_z(P)), Pp)), al_str((Pp - 2)), al_str(Pp), "1")),
-    Zi2 = al_mod((Zi * Zi), Pp),
-    Zi3 = al_mod((Zi2 * Zi), Pp),
-    (bytes_byte(4) ++ int_string_to_be_loop(al_str(al_mod((al_int(p256point_x(P)) * Zi2), Pp)), 32, nil) ++ int_string_to_be_loop(al_str(al_mod((al_int(p256point_y(P)) * Zi3), Pp)), 32, nil)).
-
-%% A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n.
+%% A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
+%% radix-2^52 limbs by exp.x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
 % -spec p256_scalar_ok(string()) -> boolean().
 p256_scalar_ok(D) ->
-    case (al_len(D) =:= 32) of
-        true ->
-            begin
-                V = al_int(be_to_decimal_loop(D, 0, "0")),
-                ((V > 0) andalso
-                    (V < 115792089210356248762697446949407573529996955224135760342422259061068512044369))
-            end;
-        false -> nil
-    end.
+    exp_x509_crypto:p256_scalar_ok_p(D).
 
-%% Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range.
+%% Derive the uncompressed SEC1 public point d*G for a 32-byte P-256 private key, or nil if d is out of range,
+%% with the constant-time fixed-window Montgomery ladder of exp.x509_crypto.
 % -spec ecdsa_p256_public_key_impl(string()) -> string() | nil.
 ecdsa_p256_public_key_impl(PrivateKey) ->
-    case (not al_truthy(p256_scalar_ok(PrivateKey))) of
-        true -> nil;
-        false -> p256_encode_affine(p256_mul_base_secret(PrivateKey))
+    case exp_x509_crypto:p256_public_key(PrivateKey) of
+        _ -> pub;
+        _ -> nil;
+        _ -> nil
     end.
 
-%% Minimal positive DER INTEGER for a 32-byte unsigned big-endian value (zero bytes stripped from i).
+%% Minimal positive DER INTEGER for a 32-byte unsigned big-endian public value (zero bytes stripped from i).
 % local
 % -spec der_uint32_bytes(string(), integer()) -> string().
 der_uint32_bytes(V, I) ->
@@ -876,60 +811,14 @@ der_uint32_bytes(V, I) ->
         end
     end.
 
-%% One ECDSA attempt with nonce bytes kb (1 <= k < n): DER ECDSA-Sig-Value, or nil if r or s is zero.
-% local
-% -spec ecdsa_p256_sign_with(string(), string(), string()) -> string() | nil.
-ecdsa_p256_sign_with(DBytes, ZBytes, Kb) ->
-    Pn = 115792089210356248762697446949407573529996955224135760342422259061068512044369,
-    D = al_int(be_to_decimal_loop(DBytes, 0, "0")),
-    Z = al_int(be_to_decimal_loop(ZBytes, 0, "0")),
-    K = al_int(be_to_decimal_loop(Kb, 0, "0")),
-    R = al_mod(al_int(p256_affine_x(p256_mul_base_secret(Kb))), Pn),
-    S = al_mod((al_int(mod_pow_loop(al_str(al_mod(K, Pn)), al_str((Pn - 2)), al_str(Pn), "1")) * (Z + (R * D))), Pn),
-    case ((R == 0) orelse (S == 0)) of
-        true -> nil;
-        false -> der_seq((der_uint32_bytes(int_string_to_be_loop(al_str(R), 32, nil), 0) ++ der_uint32_bytes(int_string_to_be_loop(al_str(S), 32, nil), 0)))
-    end.
-
-%% RFC 6979 3.2 step h for qlen = hlen = 256: T = V = HMAC_K(V); sign when 1 <= T < n and r, s are
-%% nonzero, else K = HMAC_K(V || 0x00), V = HMAC_K(V) and retry (bounded; failure is astronomically rare).
-% local
-% -spec ecdsa_rfc6979_loop(string(), string(), string(), string(), integer()) -> string() | nil.
-ecdsa_rfc6979_loop(D, Z, Kk, V0, Tries) ->
-    case (Tries =< 0) of
-        true -> nil;
-        false ->
-            V = hmac_sha256(Kk, V0),
-            Sig = case al_truthy(p256_scalar_ok(V)) of
-                true -> ecdsa_p256_sign_with(D, Z, V);
-                false -> nil
-            end,
-            case (not (Sig =:= nil orelse Sig =:= [])) of
-                true -> Sig;
-                false ->
-                    Kk2 = hmac_sha256(Kk, (V ++ bytes_byte(0))),
-                    ecdsa_rfc6979_loop(D, Z, Kk2, hmac_sha256(Kk2, V), al_wrap((Tries - 1)))
-            end
-    end.
-
-%% Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key
-%% outside 1 <= d < n. The hash is reduced mod n (bits2octets) before seeding HMAC-DRBG.
+%% Deterministic ECDSA-P256-SHA256 (RFC 6979) returning a DER signature, or nil for a private key outside
+%% 1 <= d < n. The secret scalars d, k, k^-1 and s stay in exp.x509_crypto fixed-limb Montgomery arithmetic.
 % -spec ecdsa_p256_sign_impl(string(), string()) -> string() | nil.
 ecdsa_p256_sign_impl(PrivateKey, Msg) ->
-    case (not al_truthy(p256_scalar_ok(PrivateKey))) of
-        true -> nil;
-        false ->
-            H1 = int_string_to_be_loop(
-                al_str(al_mod(al_int(be_to_decimal_loop(sha256(Msg), 0, "0")), 115792089210356248762697446949407573529996955224135760342422259061068512044369)),
-                32,
-                nil
-            ),
-            One = bytes_u64(72340172838076673),
-            V0 = (One ++ One ++ One ++ One),
-            K1 = hmac_sha256(zero_bytes(32), (V0 ++ bytes_byte(0) ++ PrivateKey ++ H1)),
-            V1 = hmac_sha256(K1, V0),
-            K2 = hmac_sha256(K1, (V1 ++ bytes_byte(1) ++ PrivateKey ++ H1)),
-            ecdsa_rfc6979_loop(PrivateKey, H1, K2, hmac_sha256(K2, V1), 64)
+    case exp_x509_crypto:p256_sign(PrivateKey, Msg) of
+        _ -> der_seq((der_uint32_bytes(al_car(rs), 0) ++ der_uint32_bytes(al_cdr(rs), 0)));
+        _ -> nil;
+        _ -> nil
     end.
 
 %% Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
