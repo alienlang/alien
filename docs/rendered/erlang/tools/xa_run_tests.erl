@@ -2718,7 +2718,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/verify/verif_targets.aln",
         "bench/verify/opt_law_obligations.aln",
         "bench/verify/audit_verif.aln",
-        "bench/verify/run_verify.aln"
+        "bench/verify/run_verify.aln",
+        "bench/pdf/pdf_report.aln",
+        "bench/pdf/run_pdf_bench.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2848,7 +2850,11 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_arrow_ipc_hostile_test.aln",
         "tests/exp_arrow_ipc_oracle_test.aln",
         "tests/exp_arrow_ipc_scale_test.aln",
-        "tests/exp_arrow_ipc_regress_test.aln"
+        "tests/exp_arrow_ipc_regress_test.aln",
+        "tests/exp_pdf_test.aln",
+        "tests/exp_pdf_hostile_test.aln",
+        "tests/exp_pdf_oracle_test.aln",
+        "tests/exp_pdf_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3442,6 +3448,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-arrow-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["arrow"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-pdf-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["pdf"]),
             EnvS,
             Wd,
             nil
