@@ -651,13 +651,33 @@
                            (s/contains norm-usage "(default: 5.0)"))))
     'wave1-cli-ok))
 
+;; Dispatches a closed cli/CliTag via Wave-T12 exhaustive bare-key case (no catch-all arm).
+(def- describe-cli-tag ((tag cli/CliTag)) -> str
+  (case tag
+    ((ok) "OK")
+    ((err) "ERR")))
+
+;; Dispatches a closed cli/OptKind via Wave-T12 exhaustive bare-key case (no catch-all arm).
+(def- opt-kind-takes-value-p ((k cli/OptKind)) -> bool
+  (case k
+    ((flag) nil)
+    ((str int pos-int f64 multi-str) t)))
+
 ;; Entry point running all pure module tests under --caps none and returning a summary list.
 (def main ()
-  (list 'exp-script-pure-ok
-        (test-str-basic)
-        (test-str-fmt-sort-hex)
-        (test-sjson)
-        (test-cli)
-        (test-wave1-sjson)
-        (test-wave1-str)
-        (test-wave1-cli)))
+  (let* ((t-ok (cli/result-tag (cli/ok 42)))
+         (t-err (cli/result-tag (cli/err "boom")))
+         (t-nil (cli/result-tag "not-a-result"))
+         (_t1 (assert-eq "t12 cli tag ok" (if (null t-ok) "NONE" (describe-cli-tag t-ok)) "OK"))
+         (_t2 (assert-eq "t12 cli tag err" (if (null t-err) "NONE" (describe-cli-tag t-err)) "ERR"))
+         (_t3 (assert-eq "t12 cli tag malformed" t-nil nil))
+         (_t4 (assert-eq "t12 opt kind flag" (opt-kind-takes-value-p 'flag) nil))
+         (_t5 (assert-eq "t12 opt kind pos-int" (opt-kind-takes-value-p 'pos-int) t)))
+    (list 'exp-script-pure-ok
+          (test-str-basic)
+          (test-str-fmt-sort-hex)
+          (test-sjson)
+          (test-cli)
+          (test-wave1-sjson)
+          (test-wave1-str)
+          (test-wave1-cli))))
