@@ -593,3 +593,305 @@
     (let ((p (car ps)))
       (xa-trat-strip-params (cdr ps) atset
         (cons (if (and (pairp p) (pairp (cdr p)) (xa-trat-iface-proj-p (list (nth 1 p)) atset)) (car p) p) acc)))))
+
+;;; ==== Wave-T15 interface records: validation, interface lowering and generated-body identity ====
+;;; (Kept beside the associated-type code so `xa_comp_traits_mp.aln` stays within its 2,000-line budget; these
+;;; functions serve both halves of Feature A.)
+
+;;; ---- validating meta2 records -------------------------------------------------------------
+
+;; Tests whether a list is a proper list of non-empty strings.
+(def xa-trmp-strs-p (xs)
+  (cond
+    ((null xs) t)
+    ((null (pairp xs)) nil)
+    ((xa-tr-meta-str-p (car xs)) (xa-trmp-strs-p (cdr xs)))
+    (t nil)))
+
+;; Validates the method tuples of a meta2 trait record.
+(def xa-trmp-valid-methods2-p (ms)
+  (cond
+    ((null ms) t)
+    ((null (pairp ms)) nil)
+    ((and (pairp (car ms)) (xa-proper-list-p (car ms)) (equal (xa-list-len (car ms)) 5)
+       (xa-tr-meta-str-p (nth 0 (car ms))) (xa-tr-valid-params-p (nth 1 (car ms))) (not (null (nth 2 (car ms))))
+       (xa-tr-valid-effs-p (nth 3 (car ms))) (xa-tr-valid-ctrs-p (nth 4 (car ms))))
+     (xa-trmp-valid-methods2-p (cdr ms)))
+    (t nil)))
+
+;; Validates the `(("<super>" idx ...) ...)` slot against the trait's arity.
+(def xa-trmp-valid-smaps-p (sm n)
+  (cond
+    ((null sm) t)
+    ((null (pairp sm)) nil)
+    ((and (pairp (car sm)) (xa-proper-list-p (car sm)) (xa-tr-meta-str-p (car (car sm))) (pairp (cdr (car sm)))
+       (xa-trmp-idxs-p (cdr (car sm)) n))
+     (xa-trmp-valid-smaps-p (cdr sm) n))
+    (t nil)))
+
+;; Tests whether every element is a fixnum index below `n`.
+(def xa-trmp-idxs-p (xs n)
+  (cond
+    ((null xs) t)
+    ((and (numberp (car xs)) (null (f64p (car xs))) (>= (car xs) 0) (< (car xs) n)) (xa-trmp-idxs-p (cdr xs) n))
+    (t nil)))
+
+;; Validates the associated type slot `(("<assoc>" ("<bound>" ...)) ...)`.
+(def xa-trmp-valid-assocs-p (as)
+  (cond
+    ((null as) t)
+    ((null (pairp as)) nil)
+    ((and (pairp (car as)) (xa-proper-list-p (car as)) (equal (xa-list-len (car as)) 2) (xa-tr-meta-str-p (car (car as)))
+       (xa-trmp-strs-p (nth 1 (car as))))
+     (xa-trmp-valid-assocs-p (cdr as)))
+    (t nil)))
+
+;; Validates a `__xa_trait_meta2` record (mirrored by `xal-xif-valid-meta2-p` in the linker).
+(def xa-trmp-valid-trait2-p (m)
+  (and (xa-proper-list-p m) (equal (xa-list-len m) 8) (xa-trmp-meta-name-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m))
+    (pairp (nth 3 m)) (xa-trmp-strs-p (nth 3 m)) (xa-trmp-fresh-p (xa-trmp-lows-of (nth 3 m) nil) nil)
+    (pairp (nth 4 m)) (xa-trmp-valid-methods2-p (nth 4 m))
+    (xa-trmp-valid-smaps-p (nth 5 m) (xa-list-len (nth 3 m))) (null (xa-trmp-self-super-p (nth 5 m) (nth 1 m)))
+    (xa-trmp-valid-assocs-p (nth 6 m)) (xa-trmp-strs-p (nth 7 m))))
+
+;; A published template header's `:where` tail: the keyword is `:where` and at least one constraint follows,
+;; each a proper list `(Trait T ...)` or `(= (Assoc T ...) T)` of type expressions (symbols and proper lists).
+(def xa-trmp-tgx-where-p (kw cs)
+  (and (equal (string-downcase (str kw)) ":where") (pairp cs) (xa-trmp-tgx-cons-p cs)))
+
+;; Each constraint of a published `:where` tail.
+(def xa-trmp-tgx-cons-p (cs)
+  (cond
+    ((null cs) t)
+    ((and (pairp cs) (pairp (car cs)) (xa-proper-list-p (car cs)) (symbolp (car (car cs))) (not (null (car (car cs))))
+       (pairp (cdr (car cs))) (xa-trmp-tgx-tyx-p (list (cdr (car cs)))))
+     (xa-trmp-tgx-cons-p (cdr cs)))
+    (t nil)))
+
+;; Explicit-stack test that a list of type expressions holds only non-nil symbols and proper lists.
+(def xa-trmp-tgx-tyx-p (stk)
+  (cond
+    ((null stk) t)
+    ((null (car stk)) (xa-trmp-tgx-tyx-p (cdr stk)))
+    ((symbolp (car stk)) (xa-trmp-tgx-tyx-p (cdr stk)))
+    ((and (pairp (car stk)) (xa-proper-list-p (car stk))) (xa-trmp-tgx-tyx-p (xa-append-fast (car stk) (cdr stk))))
+    (t nil)))
+
+;; A published trait name: a non-empty string that is neither space-led (reserved) nor a keyword.
+(def xa-trmp-meta-name-p (s)
+  (and (xa-tr-meta-str-p s) (null (equal (at s 0) 32)) (null (equal (at s 0) 58))))
+
+;; Lowercase copies of a list of strings.
+(def xa-trmp-lows-of (xs acc)
+  (if (null (pairp xs)) (reverse acc) (xa-trmp-lows-of (cdr xs) (cons (string-downcase (car xs)) acc))))
+
+;; Tests whether a supertrait slot names the trait itself.
+(def xa-trmp-self-super-p (sm tlow)
+  (cond
+    ((null (pairp sm)) nil)
+    ((equal (string-downcase (car (car sm))) (string-downcase tlow)) t)
+    (t (xa-trmp-self-super-p (cdr sm) tlow))))
+
+;; Tests whether every declared impl variable occurs in the published patterns.
+(def xa-trmp-ivars-used-p (ivs pats)
+  (cond
+    ((null ivs) t)
+    ((xa-trmp-ty-mentions-p (list pats) (car ivs)) (xa-trmp-ivars-used-p (cdr ivs) pats))
+    (t nil)))
+
+;; Validates one published pattern against the impl's variable names (each variable at most once overall).
+(def xa-trmp-valid-pats-p (ps ivs seen anchored)
+  (cond
+    ((null ps) (or anchored (null ivs)))
+    ((null (pairp ps)) nil)
+    ((xa-tr-meta-str-p (car ps)) (xa-trmp-valid-pats-p (cdr ps) ivs seen t))
+    ((and (symbolp (car ps)) (not (null (car ps))))
+     (let ((v (string-downcase (str (car ps)))))
+       (and (xa-str-in-list-p v ivs) (null (xa-sb-has-p v seen)) (xa-trmp-valid-pats-p (cdr ps) ivs (xa-avl-put v t seen) anchored))))
+    ((and (pairp (car ps)) (xa-proper-list-p (car ps)) (symbolp (car (car ps))) (pairp (cdr (car ps))))
+     (let ((vs (xa-tr-lows (cdr (car ps)) nil)))
+       (and (equal (xa-list-len vs) (xa-list-len (cdr (car ps)))) (xa-trmp-all-in-p vs ivs) (xa-trmp-fresh-p vs seen)
+         (xa-trmp-valid-pats-p (cdr ps) ivs (xa-str-list-to-avl vs seen) t))))
+    (t nil)))
+
+;; Tests whether no name of a list is in `seen` and none repeats.
+(def xa-trmp-fresh-p (vs seen)
+  (cond
+    ((null vs) t)
+    ((xa-sb-has-p (car vs) seen) nil)
+    (t (xa-trmp-fresh-p (cdr vs) (xa-avl-put (car vs) t seen)))))
+
+;; Validates a `__xa_impl_meta2` record: arity-free patterns that are linear and anchored, method pairs,
+;; variable constraint lists and binding pairs.
+(def xa-trmp-valid-impl2-p (m)
+  (and (xa-proper-list-p m) (equal (xa-list-len m) 6) (xa-trmp-meta-name-p (nth 1 m)) (pairp (nth 2 m))
+    (xa-proper-list-p (nth 2 m)) (xa-proper-list-p (nth 4 m)) (xa-trmp-valid-ivars-p (nth 4 m))
+    (xa-trmp-valid-pats-p (nth 2 m) (xa-trmp-ivar-names (nth 4 m) nil) nil nil)
+    (xa-trmp-ivars-used-p (xa-trmp-ivar-names (nth 4 m) nil) (nth 2 m))
+    (xa-proper-list-p (nth 3 m)) (xa-tr-valid-impl-methods-p (nth 3 m))
+    (xa-trmp-valid-binds-p (nth 5 m))))
+
+;; Validates `(("<var>" "<trait>" ...) ...)`.
+(def xa-trmp-valid-ivars-p (es)
+  (cond
+    ((null es) t)
+    ((and (pairp (car es)) (xa-trmp-strs-p (car es))) (xa-trmp-valid-ivars-p (cdr es)))
+    (t nil)))
+
+;; Variable names of a validated variable list.
+(def xa-trmp-ivar-names (es acc)
+  (if (null es) (reverse acc) (xa-trmp-ivar-names (cdr es) (cons (string-downcase (car (car es))) acc))))
+
+;; Validates `(("<assoc>" <type>) ...)`.
+(def xa-trmp-valid-binds-p (bs)
+  (cond
+    ((null bs) t)
+    ((null (pairp bs)) nil)
+    ((and (pairp (car bs)) (xa-proper-list-p (car bs)) (equal (xa-list-len (car bs)) 2) (xa-tr-meta-str-p (car (car bs)))
+       (not (null (nth 1 (car bs)))))
+     (xa-trmp-valid-binds-p (cdr bs)))
+    (t nil)))
+
+;; Tests whether an interface record is a well-formed meta2 record or the Wave-T15 feature marker.
+(def xa-trmp-valid-meta-p (m)
+  (let ((h (string-downcase (str (car m)))))
+    (cond
+      ((equal h "__xa_trait_meta2") (xa-trmp-valid-trait2-p m))
+      ((equal h "__xa_impl_meta2") (xa-trmp-valid-impl2-p m))
+      ((equal h "__xa_xif_feat") (and (xa-proper-list-p m) (equal (xa-list-len m) 2) (equal (nth 1 m) "t15")))
+      (t nil))))
+
+;; Orders interface records so every trait record (and every other declaration) is seeded before any impl
+;; record, whichever unit's records came first: an impl is registered against its trait's record.
+(def xa-trmp-impls-last (forms pre post)
+  (cond
+    ((null forms) (xa-append-fast (reverse pre) (reverse post)))
+    ((and (pairp (car forms)) (symbolp (car (car forms)))
+       (xa-str-in (string-downcase (str (car (car forms)))) "__xa_impl_meta" "__xa_impl_meta2"))
+     (xa-trmp-impls-last (cdr forms) pre (cons (car forms) post)))
+    (t (xa-trmp-impls-last (cdr forms) (cons (car forms) pre) post))))
+
+;;; ---- interface lowering of Wave-T15 impls (`xa-trm-lower-impls`) -----------------------------
+
+;; Tests whether an impl form is lowered for the interface the Wave-T15 way: several target positions or an
+;; associated type binding (a single-position impl without one keeps the Wave-T11 path byte for byte).
+(def xa-trmp-iface-mp-impl-p (f)
+  (let ((h (xa-trmp-impl-hdr f)))
+    (and (pairp h) (pairp (cdr h))
+      (or (pairp (cdr (cdr h))) (xa-trmp-has-assoc-p (if (xa-trmp-pimpl-form-p f) (cdr (cdr (cdr f))) (cdr (cdr f))))))))
+
+;; Interface lowering of a Wave-T15 impl: a concrete impl's methods become `def`s of their shared-contract helper
+;; names (the `S` stubs siblings link against); a parameterized impl publishes no callable helper.
+(def xa-trmp-iface-lower-impl (f)
+  (let* ((h (xa-trmp-impl-hdr f))
+         (tlow (if (symbolp (car h)) (string-downcase (str (car h))) nil))
+         (comp (if (null tlow) nil (xa-trmp-tuple-comp (cdr h) nil))))
+    (if (or (null comp) (xa-trmp-pimpl-form-p f))
+      nil
+      (xa-trmp-iface-lower-ms (cdr (cdr f)) tlow comp nil))))
+
+;; Rewrites each method definition of a concrete Wave-T15 impl to its helper name, skipping `(:type ...)` entries.
+(def xa-trmp-iface-lower-ms (ds tlow comp acc)
+  (if (null (pairp ds))
+    (reverse acc)
+    (let* ((d (car ds))
+           (nm (if (and (pairp d) (symbolp (car d)) (xa-proper-list-p d) (pairp (cdr d)) (pairp (cdr (cdr d)))
+                     (xa-trm-def-head-p (string-downcase (str (car d)))))
+                 (xa-def-hdr-name (nth 1 d))
+                 nil)))
+      (xa-trmp-iface-lower-ms (cdr ds) tlow comp
+        (if (null nm)
+          acc
+          (cons (cons (car d) (cons (sym (xa-tr-impl-name-c tlow comp (xa-tr-base-name (string-downcase (str nm)))))
+                  (cdr (cdr d))))
+            acc))))))
+
+;; Interface triggers of an impl's other target positions (the Wave-T11 path names only the first).
+(def xa-trmp-iface-impl-trigs (f acc)
+  (let ((h (xa-trmp-impl-hdr f)))
+    (if (and (pairp h) (pairp (cdr h))) (xa-trmp-trig-heads (cdr (cdr h)) acc) acc)))
+
+;; Lowercase head names of a list of target types.
+(def xa-trmp-trig-heads (tys acc)
+  (if (null (pairp tys))
+    acc
+    (let ((hd (xa-tr-ty-head (car tys))))
+      (xa-trmp-trig-heads (cdr tys) (if (null hd) acc (cons hd acc))))))
+
+;;; ---- generated-body identity (Section 3.6) ------------------------------------------------------
+
+;; 28-bit FNV-1a style hash of a string's bytes from `h`, kept in fixnum range on every target.
+(def xa-trmp-fnv (s i n h)
+  (if (>= i n)
+    h
+    (xa-trmp-fnv s (+ i 1) n (mod (* (fxxor h (at s i)) 16777619) 268435399))))
+
+;; Generated-body identity of one compiled function: two independent hashes of its normalized definition record,
+;; combined into one 56-bit value (never zero).
+(def xa-trmp-gen-ident (txt)
+  (let ((n (len txt)))
+    (fxxor (* (xa-trmp-fnv txt 0 n 2166136261) 268435456) (xa-trmp-fnv txt 0 n 84696351))))
+
+;; `CAP_EXPORT __xat_gid:<fn> <identity>` object lines for every compiler-generated (`__xat_`) function of a unit:
+;; the generated-body identity the linker requires to agree before it folds two units' definitions of one
+;; generated symbol (carried in the CAP_EXPORT table under a name no function can take).
+(def xa-trmp-fmt-gen-idents (names funs sigs objid acc)
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (low (string-downcase nm))
+           (hit (if (>= (string-find low "__xat_" 0) 0) (xa-sb-get nm funs) nil)))
+      (xa-trmp-fmt-gen-idents (cdr names) funs sigs objid
+        (if (null hit)
+          acc
+          (cons (xa-cat5 "CAP_EXPORT " (xa-xao-esc (cat "__xat_gid:" low)) " " (str (xa-trmp-gid-of nm hit sigs objid)) "\n")
+            acc))))))
+
+;; Identity of one generated function: its arity, parameters and body, then its declared parameter and return
+;; types (the instance signature, which drives its runtime guards), with the unit's own prefix removed.
+(def xa-trmp-gid-of (nm hit sigs objid)
+  (let* ((sh (if (null sigs) nil (xa-sb-get nm sigs)))
+         (txt (cat (format-sexp (xa-trmp-fn-body-rec hit)) (cat " |sig " (if (null sh) "-" (format-sexp (cdr sh)))))))
+    (fxor 1 (xa-trmp-gen-ident (xa-trmp-unprefix txt objid 0 "")))))
+
+;; True for the head of a trait-system interface record a sibling interface may carry (Wave-T11 and Wave-T15).
+(def xa-trmp-trait-meta-head-p (mh)
+  (xa-str-in mh "__xa_trait_meta" "__xa_impl_meta" "__xa_trait_meta2" "__xa_impl_meta2" "__xa_xif_feat"))
+
+;; XAO1 CAP_EXPORT lines of a unit's public functions followed by its generated-body identities.
+(def xa-trmp-fmt-cap-gid (pubs mod objid acc)
+  (xa-trmp-fmt-gen-idents (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) (xa-trmp-gid-sigs mod) objid
+    (xa-xao-fmt-cap-exports pubs mod acc)))
+
+;; Function signature table of a unit (`xa-cmod-typtbl`), whose parameter and return types join each identity.
+(def xa-trmp-gid-sigs (mod)
+  (let ((tt (xa-cmod-typtbl mod))) (if (pairp tt) (car tt) nil)))
+
+;; XAO7 CAP_EXPORT map of a unit: its public functions' capability masks plus its generated-body identities.
+(def xa-trmp-cexp-gid (pubs mod objid)
+  (xa-trmp-gen-ident-put (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) (xa-trmp-gid-sigs mod) objid
+    (xa-xao6-collect-cexp pubs mod (map))))
+
+;; Puts the generated-body identity of every compiler-generated (`__xat_`) function of a unit into an XAO7
+;; CAP_EXPORT map under `__xat_gid:<fn>` (the binary-object twin of `xa-trmp-fmt-gen-idents`).
+(def xa-trmp-gen-ident-put (names funs sigs objid mp)
+  (if (null names)
+    mp
+    (let* ((nm (car names))
+           (low (string-downcase nm))
+           (hit (if (>= (string-find low "__xat_" 0) 0) (xa-sb-get nm funs) nil)))
+      (xa-trmp-gen-ident-put (cdr names) funs sigs objid
+        (if (null hit) mp (put mp (cat "__xat_gid:" low) (xa-trmp-gid-of nm hit sigs objid)))))))
+
+;; The part of a compiled function record that describes the function itself: its arity, parameters and body,
+;; without the unit-local function index that leads the record.
+(def xa-trmp-fn-body-rec (hit)
+  (let ((r (cdr hit))) (if (pairp r) (cdr r) r)))
+
+;; The definition text with every occurrence of the unit's own object id (the prefix of its unit-local symbols)
+;; removed, so the identity of one generated body is the same in every unit that generates it.
+(def xa-trmp-unprefix (s pfx i acc)
+  (let ((j (if (equal (len pfx) 0) -1 (string-find s pfx i))))
+    (if (< j 0)
+      (cat acc (sub s i (len s)))
+      (xa-trmp-unprefix s pfx (+ j (len pfx)) (cat acc (sub s i j))))))
