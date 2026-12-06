@@ -3152,6 +3152,7 @@ function xaAirRtW1dKeccakBuiltins(): unknown {
               sym("o"),
               sym("r")
             ],
+            [sym("memset"), sym("st"), [sym("trunc"), sym("i8"), 0n], 200n],
             [sym("ret"), sym("out")]
           ]
         ]

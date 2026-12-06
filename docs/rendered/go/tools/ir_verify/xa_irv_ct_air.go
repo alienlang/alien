@@ -1210,8 +1210,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 
 // CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
 // public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
-// input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
-// bit 60, so the content stays in fixnum range.
+// input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+// raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
 func xctRtNtt(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
 	a0 := xctArg(args, 0)
 	c1 := xctNeedPub(
@@ -1226,11 +1226,13 @@ func xctRtNtt(c XaiCfgMap, name string, args []any, site string, where string) (
 		alCat("polynomial count passed to ", name),
 		where,
 	)
-	s, _ := xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
+	ms, _ := xctRgReadLoop(c2, xctBaseIds(a0), 8, nil, true)
+	s, fx := xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
+	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret vector length passed to ", name)) }; return c2 }()
 	if alEqual(name, "rt_fbip_i64_vec_ntt") {
-		return xctRgWriteLoop(c2, xctBaseIds(a0), 16, s, true), a0
+		return xctRgWriteLoop(c3, xctBaseIds(a0), 16, s, fx), a0
 	} else {
-		return xctRgPut(c2, site, nil, s, true, "i64vec"), xctPtrAv(site, "i64vec")
+		return xctRgPut(c3, site, nil, s, fx, "i64vec"), xctPtrAv(site, "i64vec")
 	}
 }
 
