@@ -3,8 +3,8 @@
 ;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [section] (default: all; see --help)
 ;;;   m0..m12  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
-;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
-;;;   m13     CPU static-plan, scale benchmark, and PyTorch checkpoint import suites
+;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu, + GPU plan perf physical gate)
+;;;   m13     CPU static-plan, scale benchmark, PyTorch/FX import, FFI, and GPU plan perf CPU / mock CUDA gates
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -1546,6 +1546,24 @@
     (run-marker-check repo "ML benchmark CLI" (list "build/alien-run" "tests/ml/run_bench_test.aln") nil
       "ML_BENCH_CLI_ALL_PASSED" checked)))
 
+;; Runs tests/ml/m13_gpu_plan_perf_test.aln in each mode under env (name . value) gating pairs: the m13
+;; section runs its CPU + mock CUDA gates (ALIEN_ML_SKIP_GPU), the cuda section its physical GPU gate alone
+;; (ALIEN_ML_M13_GPU_ONLY + ALIEN_ML_REQUIRE_GPU).
+(def- run-gpu-plan-perf ((repo-dir str) (alien str) (gate (list any)) (modes (list any)) (tally (list i64)))
+  -> (list i64) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (env (if (eq m 'o1gc)
+                  (append gate (list (cons "ALIEN_ML_GC_STRESS" "1") (cons "ALIEN_ML_SKIP_LATENCY_ASSERT" "1")))
+                  gate))
+           (argv (append (cons alien (mode-flags m))
+                         (list "--lib-dir" "lib" "--file" "tests/ml/m13_gpu_plan_perf_test.aln" "--run" "xa-cli-main"))))
+      (run-gpu-plan-perf repo-dir alien gate (cdr modes)
+                         (run-marker-check repo-dir (cat "m13_gpu_plan_perf_test " (mode-label m)) argv env
+                                           "M13_GPU_PLAN_PERF_PASSED" tally)))))
+
+;; Runs M13 on its own or after the existing all-suite dispatch, without coupling it to M12.
 ;; Runs M13 on its own or after the existing all-suite dispatch, without coupling it to M12. The two
 ;; in-process runtime suites compile and link lib/exp/ml/runtime_ffi.aln drivers with --link-exe under the
 ;; current compiler (each checks the default and -O1 --gc-size 65536 builds itself), so a type-checker
@@ -1568,7 +1586,8 @@
           "[PASS] m13_ffi_inproc_rt_test")
         (run-marker-check repo-dir "m13_bug_swarm_opus_rev2_r67_test (in-process lifecycle, runtime_ffi --link-exe driver)"
           (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln") nil
-          "[PASS] m13_bug_swarm_opus_rev2_r67_test"))
+          "[PASS] m13_bug_swarm_opus_rev2_r67_test")
+        (run-gpu-plan-perf repo-dir alien (list (cons "ALIEN_ML_SKIP_GPU" "1")) (ml-modes)))
       tally)))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
@@ -1593,9 +1612,11 @@
   (cond
     ((equal section "cuda")
      (let ((tally (run-cuda repo-dir alien tmp-dir (tally-init))))
-       (run-marker-check repo-dir "cuda adversarial numerics and graph replay"
-         (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/gpu_numerics_fuzz_test.aln" "--run" "xa-cli-main")
-         nil "GPU_NUMERICS_FUZZ_PASSED" tally)))
+       (->> (run-marker-check repo-dir "cuda adversarial numerics and graph replay"
+              (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/gpu_numerics_fuzz_test.aln" "--run" "xa-cli-main")
+              nil "GPU_NUMERICS_FUZZ_PASSED" tally)
+         (run-gpu-plan-perf repo-dir alien
+           (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1")) (list 'o1)))))
     ((equal section "m8_llama")
      (run-modes-entry repo-dir alien "m8_llama_test" "tests/ml/m8_llama_test.aln"
        nil "xa-cli-main" "M8_LLAMA_ALL_PASSED" (ml-modes) (tally-init)))
