@@ -1,0 +1,281 @@
+;;; Pure stationary covariance kernels and analytical log-parameter derivatives.
+(module exp.gp_kernel
+  (import result :as r)
+  ;; Inclusive comparisons reject unordered floating-point operands.
+  (def- le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Reuses the ordered inclusive comparison with reversed operands.
+  (def- ge ((a f64) (b f64)) -> bool (le b a))
+
+  (import exp.ml.math_pure :as math)
+  (export GpLimits make-gplimits gplimits-max-rows gplimits-max-dim gplimits-max-elements
+          gplimits-max-params gplimits-max-steps gp-limits-default gp-limits-valid? gp-size-ok? gp-data-ok?
+          gp-finite? gp-finite-vector? gp-log-valid?
+          GpKernel gpkernel-dim gpkernel-count gp-kernel gp-kernel-logs gp-kernel-with-logs
+          gp-kernel-add gp-kernel-product gp-gram gp-gram-deriv gp-kernel-diagonal)
+
+  ;; Caller-controlled budgets; validated without narrowing wide integers.
+  (struct GpLimits (max-rows int) (max-dim int) (max-elements int) (max-params int) (max-steps int))
+
+  ;; Bounded default workspace; increase rows or cells explicitly for larger problems.
+  (def gp-limits-default () -> GpLimits (make-gplimits 8192 64 4194304 256 128))
+
+  ;; Checks the runtime vector ceiling and separate algorithmic ceilings.
+  (def gp-limits-valid? ((lim GpLimits)) -> bool
+    (let ((n (gplimits-max-rows lim)) (d (gplimits-max-dim lim)) (e (gplimits-max-elements lim))
+          (p (gplimits-max-params lim)) (s (gplimits-max-steps lim)))
+      (and (fixnump n) (fixnump d) (fixnump e) (fixnump p) (fixnump s)
+           (fx> n 0) (fx<= n 33554432) (fx> d 0) (fx<= d 1024) (fx> e 0) (fx<= e 33554432)
+           (fx> p 0) (fx<= p 1026) (fx> s 0) (fx<= s 256))))
+
+  ;; Narrows only validated internal dimensions, without a raising coercion.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Proves a positive rectangular workspace fits before multiplying or allocating.
+  (def gp-size-ok? ((lim GpLimits) (n int) (m int)) -> bool
+    (and (fixnump n) (fixnump m) (gp-limits-valid? lim)
+         (fx> n 0) (fx<= n (narrow (gplimits-max-rows lim))) (fx> m 0)
+         (fx<= m (fx/ (narrow (gplimits-max-elements lim)) n))))
+
+  ;; Detects nonfinite doubles without requiring bit conversions.
+  (def gp-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Checks scalar lanes when a vector reduction would overflow on finite inputs.
+  (def- finite-loop ((x f64-vec) (i i64)) -> bool
+    (if (fx= i (f64-vec-len x)) t
+      (and (gp-finite? (f64-vec-ref x i)) (finite-loop x (fx+ i 1)))))
+
+  ;; Rejects any NaN or infinity, including when opposite infinities cancel.
+  (def gp-finite-vector? ((x f64-vec)) -> bool
+    (or (gp-finite? (f64-vec-sum x)) (finite-loop x 0)))
+
+  ;; Caps coordinates so distances, phases and squared distances stay representable.
+  (def- coordinates-ok? ((x f64-vec) (i i64)) -> bool
+    (if (fx= i (f64-vec-len x)) t
+      (let ((v (f64-vec-ref x i)))
+        (and (ge v -1.0e40) (le v 1.0e40) (coordinates-ok? x (fx+ i 1))))))
+
+  ;; Validates a row-major feature buffer before any indexed access.
+  (def gp-data-ok? ((lim GpLimits) (n int) (d int) (x f64-vec)) -> bool
+    (and (gp-size-ok? lim n d) (fx<= (narrow d) (narrow (gplimits-max-dim lim)))
+         (fx= (f64-vec-len x) (fx* (narrow n) (narrow d))) (coordinates-ok? x 0)))
+
+  ;; Controls parameter and product dynamic range; positivity follows from exponentiation.
+  (def gp-log-valid? ((p f64)) -> bool (and (ge p -24.0) (le p 24.0)))
+
+  ;; Evaluates log(1+x) for finite x >= 0 with a rounding correction near zero.
+  (def- gp-log1p ((x f64)) -> f64
+    (let ((u (f64+ 1.0 x)))
+      (if (f64= u 1.0) x (f64* (math/log u) (f64/ x (f64- u 1.0))))))
+
+  ;; Opaque expression; bounded depth allows the two recursive composition branches.
+  (data GpExpr
+    (GpLeaf (kind i64) (logs f64-vec) (values f64-vec) (scales i64))
+    (GpBranch (mul bool) (left GpExpr) (right GpExpr) (split i64)))
+
+  ;; Validated stationary kernel. The raw constructor and expression access are private.
+  (struct GpKernel (dim int) (count int) (nodes int) (expr GpExpr))
+
+  ;; Maps the public kernel names onto compact dispatch codes.
+  (def- kernel-code ((kind sym)) -> i64
+    (cond ((eq kind 'rbf) 0) ((eq kind 'matern12) 1) ((eq kind 'matern32) 2)
+      ((eq kind 'matern52) 3) ((eq kind 'rq) 4) ((eq kind 'periodic) 5) (t -1)))
+
+  ;; Validates the entire log vector before exponentiation or allocation.
+  (def- logs-ok? ((v f64-vec) (i i64)) -> bool
+    (if (fx= i (f64-vec-len v)) t
+      (and (gp-log-valid? (f64-vec-ref v i)) (logs-ok? v (fx+ i 1)))))
+
+  ;; Caches variance, inverse lengthscales, and the physical shape or inverse period.
+  (def- decode ((kind i64) (v f64-vec) (q i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len v)) out
+      (let* ((p (f64-vec-ref v i)) (inv (or (and (fx> i 0) (fx<= i q)) (fx= kind 5)))
+             (x (math/exp (if (and inv (fx> i 0)) (f64- 0.0 p) p))))
+        (decode kind v q (fx+ i 1) (f64-vec-set out i x)))))
+
+  ;; Builds a leaf from validated log variance, log lengthscales, then optional log shape/period.
+  (def gp-kernel ((lim GpLimits) (kind sym) (d int) (ard? bool) (logs f64-vec)) -> (r/Result GpKernel str)
+    (let* ((k (kernel-code kind)) (p (f64-vec-len logs)))
+      (if (not (and (gp-limits-valid? lim) (fixnump d) (fx> d 0) (fx<= (narrow d) (narrow (gplimits-max-dim lim)))
+                    (fx>= k 0) (gp-size-ok? lim 1 p) (fx<= p (narrow (gplimits-max-params lim)))))
+        (r/Err "gp: invalid kernel kind, dimension or budget")
+        (let ((q (if ard? (fx+ d 0) 1)))
+          (if (and (fx= p (fx+ q (if (fx>= k 4) 2 1))) (logs-ok? logs 0))
+            (r/Ok (make-gpkernel d p 1 (GpLeaf k logs (decode k logs q 0 (f64-vec-make p 0.0)) q)))
+            (r/Err "gp: wrong log-parameter count or parameter outside [-24,24]"))))))
+
+  ;; Combines same-dimensional kernels while capping recursive work and parameter count.
+  (def- compose ((lim GpLimits) (a GpKernel) (b GpKernel) (mul bool)) -> (r/Result GpKernel str)
+    (let ((p (fx+ (narrow (gpkernel-count a)) (narrow (gpkernel-count b))))
+          (n (fx+ 1 (fx+ (narrow (gpkernel-nodes a)) (narrow (gpkernel-nodes b))))))
+      (if (and (gp-limits-valid? lim) (fx= (narrow (gpkernel-dim a)) (narrow (gpkernel-dim b)))
+               (fx<= (narrow (gpkernel-dim a)) (narrow (gplimits-max-dim lim))) (fx<= n 15) (gp-size-ok? lim 1 p) (fx<= p (narrow (gplimits-max-params lim))))
+        (r/Ok (make-gpkernel (narrow (gpkernel-dim a)) p n
+                (GpBranch mul (gpkernel-expr a) (gpkernel-expr b) (narrow (gpkernel-count a)))))
+        (r/Err "gp: composite dimensions or kernel budget exceeded"))))
+
+  ;; Adds two covariance functions, preserving their separate parameter blocks.
+  (def gp-kernel-add ((lim GpLimits) (a GpKernel) (b GpKernel)) -> (r/Result GpKernel str) (compose lim a b nil))
+
+  ;; Multiplies two covariance functions, preserving their separate parameter blocks.
+  (def gp-kernel-product ((lim GpLimits) (a GpKernel) (b GpKernel)) -> (r/Result GpKernel str) (compose lim a b t))
+
+  ;; Copies a validated slice into a fresh affine vector owned by the caller.
+  (def- copy ((src f64-vec) (si i64) (dst !f64-vec) (di i64) (end i64)) -> !f64-vec
+    (if (fx= di end) dst
+      (copy src (fx+ si 1) (f64-vec-set dst di (f64-vec-ref src si)) (fx+ di 1) end)))
+
+  ;; Flattens leaves in depth-first order without intermediate concatenations.
+  (def- collect-logs ((e GpExpr) (off i64) (out !f64-vec)) -> !f64-vec
+    (match e
+      ((GpLeaf _ logs _ _) (copy logs 0 out off (fx+ off (f64-vec-len logs))))
+      ((GpBranch _ a b split) (collect-logs b (fx+ off split) (collect-logs a off out)))))
+
+  ;; Returns the immutable optimization parameters in leaf order.
+  (def gp-kernel-logs ((k GpKernel)) -> f64-vec
+    (collect-logs (gpkernel-expr k) 0 (f64-vec-make (narrow (gpkernel-count k)) 0.0)))
+
+  ;; Refreshes physical parameters but keeps the expression topology unchanged.
+  (def- replace-logs ((e GpExpr) (logs f64-vec) (off i64)) -> GpExpr
+    (match e
+      ((GpLeaf kind old _ q)
+       (let* ((n (f64-vec-len old)) (v (copy logs off (f64-vec-make n 0.0) 0 n)))
+         (GpLeaf kind v (decode kind v q 0 (f64-vec-make n 0.0)) q)))
+      ((GpBranch mul a b split) (GpBranch mul (replace-logs a logs off) (replace-logs b logs (fx+ off split)) split))))
+
+  ;; Replaces log parameters atomically; rejects invalid trial steps before creating workspaces.
+  (def gp-kernel-with-logs ((k GpKernel) (logs f64-vec)) -> (r/Result GpKernel str)
+    (if (and (fx= (f64-vec-len logs) (narrow (gpkernel-count k))) (logs-ok? logs 0))
+      (r/Ok (make-gpkernel (narrow (gpkernel-dim k)) (narrow (gpkernel-count k)) (narrow (gpkernel-nodes k)) (replace-logs (gpkernel-expr k) logs 0)))
+      (r/Err "gp: wrong log-parameter count or parameter outside [-24,24]")))
+
+  ;; Reduces distances, or a selected ARD lane, keeping temporary doubles unboxed.
+  (def- distance ((x f64-vec) (y f64-vec) (ix i64) (iy i64) (d i64) (v f64-vec) (q i64)
+                   (phase f64) (i i64) (acc f64)) -> f64
+    (if (fx>= i d) acc
+      (let* ((h (f64- (f64-vec-ref x (fx+ ix i)) (f64-vec-ref y (fx+ iy i))))
+             (s (f64-vec-ref v (if (fx= q 1) 1 (fx+ i 1))))
+             (u (f64* s (if (f64= phase 0.0) h (math/sin (f64* h phase))))))
+        (distance x y ix iy d v q phase (fx+ i 1) (f64+ acc (f64* u u))))))
+
+  ;; Accumulates the derivative of periodic distance with respect to log period.
+  (def- periodic-slope ((x f64-vec) (y f64-vec) (ix i64) (iy i64) (d i64) (v f64-vec) (q i64)
+                         (phase f64) (i i64) (acc f64)) -> f64
+    (if (fx= i d) acc
+      (let* ((a (f64* phase (f64- (f64-vec-ref x (fx+ ix i)) (f64-vec-ref y (fx+ iy i)))))
+             (s (f64-vec-ref v (if (fx= q 1) 1 (fx+ i 1))))
+             (term (f64* (f64* a s) (f64* (math/sin a) (f64* s (math/cos a))))))
+        (periodic-slope x y ix iy d v q phase (fx+ i 1) (f64+ acc term)))))
+
+  ;; Avoids cancellation in dK/dlog(shape) by factoring its double zero at u=0.
+  (def- rq-shape-gradient ((k f64) (shape f64) (u f64) (den f64) (lg f64)) -> f64
+    (if (f64< u 0.001)
+      (let* ((p (f64- 0.8 (f64* u 0.8333333333333334)))
+             (q (f64- 0.75 (f64* u p)))
+             (r (f64- 0.6666666666666666 (f64* u q)))
+             (c (f64- 0.5 (f64* u r))))
+        (f64* (f64* (f64* k shape) u) (f64* (f64- 0.0 c) u)))
+      (f64* k (f64* shape (f64- (f64/ u den) lg)))))
+
+  ;; Evaluates radial values and lengthscale derivatives from squared distances.
+  (def- radial ((kind i64) (v f64-vec) (q i64) (s f64) (w f64) (param i64)) -> f64
+    (let ((a (f64-vec-ref v 0))
+          (value? (fx<= param 0)))
+      (cond
+        ((fx= kind 0)
+         (let ((k (f64* a (math/exp (f64* -0.5 s))))) (if value? k (f64* k w))))
+        ((fx= kind 1)
+         (let* ((u (f64sqrt s))
+                (k (f64* a (math/exp (f64- 0.0 u)))))
+           (cond
+             (value? k)
+             ((f64= u 0.0) 0.0)
+             (t (f64* k (f64/ w u))))))
+        ((fx= kind 2)
+         (let* ((u (f64sqrt (f64* 3.0 s))) (k (f64* a (math/exp (f64- 0.0 u)))))
+           (if value? (f64* k (f64+ 1.0 u)) (f64* k (f64* 3.0 w)))))
+        ((fx= kind 3)
+         (let* ((u (f64sqrt (f64* 5.0 s))) (h (f64+ 1.0 u)) (k (f64* a (math/exp (f64- 0.0 u)))))
+           (if value? (f64* k (f64+ h (f64* 1.6666666666666667 s)))
+             (f64* k (f64* h (f64* 1.6666666666666667 w))))))
+        ((fx= kind 4)
+         (let* ((shape (f64-vec-ref v (fx+ q 1))) (u (f64/ (f64* 0.5 s) shape)) (l (gp-log1p u))
+                (k (f64* a (math/exp (f64* (f64- 0.0 shape) l)))) (den (f64+ 1.0 u)))
+           (cond (value? k) ((fx> param q) (rq-shape-gradient k shape u den l))
+             (t (f64* k (f64/ w den))))))
+        (t (let ((k (f64* a (math/exp (f64* -2.0 s))))) (if value? k (f64* k (f64* 4.0 w))))))))
+
+  ;; Evaluates one leaf; parameter -1 means value, 0 is the log-variance derivative.
+  (def- leaf-value ((kind i64) (v f64-vec) (q i64) (x f64-vec) (y f64-vec)
+                      (ix i64) (iy i64) (d i64) (param i64)) -> f64
+    (let* ((phase (if (fx= kind 5) (f64* 3.141592653589793 (f64-vec-ref v (fx+ q 1))) 0.0))
+           (s (distance x y ix iy d v q phase 0 0.0))
+           (w (cond ((fx<= param 0) 0.0)
+                ((and (fx= kind 5) (fx> param q)) (periodic-slope x y ix iy d v q phase 0 0.0))
+                ((fx> param q) 0.0) ((fx= q 1) s)
+                (t (distance x y ix iy param v q phase (fx- param 1) 0.0)))))
+      (radial kind v q s w param)))
+
+  ;; Uses linearity and the product rule, following only the selected derivative block.
+  (def- expr-value ((e GpExpr) (x f64-vec) (y f64-vec) (ix i64) (iy i64) (d i64) (param i64)) -> f64
+    (match e
+      ((GpLeaf kind _ v q) (leaf-value kind v q x y ix iy d param))
+      ((GpBranch mul a b split)
+       (cond
+         ((fx< param 0)
+          (let ((u (expr-value a x y ix iy d -1)) (v (expr-value b x y ix iy d -1)))
+            (if mul (f64* u v) (f64+ u v))))
+         ((fx< param split)
+          (let ((u (expr-value a x y ix iy d param)))
+            (if mul (f64* u (expr-value b x y ix iy d -1)) u)))
+         (t (let ((v (expr-value b x y ix iy d (fx- param split))))
+              (if mul (f64* (expr-value a x y ix iy d -1) v) v)))))))
+
+  ;; Visits each rectangular output cell, advancing flat row offsets without division.
+  (def- gram-loop ((e GpExpr) (x f64-vec) (y f64-vec) (d i64) (param i64) (ix i64) (iy i64)
+                     (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let* ((v (expr-value e x y ix iy d param)) (next (fx+ iy d)) (end? (fx= next (f64-vec-len y))))
+        (gram-loop e x y d param (if end? (fx+ ix d) ix) (if end? 0 next) (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Evaluates only the lower triangle for an auto-covariance or its symmetric derivative.
+  (def- gram-self ((e GpExpr) (x f64-vec) (n i64) (d i64) (param i64) (i i64) (j i64)
+                     (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx> j i) (gram-self e x n d param (fx+ i 1) 0 out))
+      (t (let* ((v (expr-value e x x (fx* i d) (fx* j d) d param))
+                ((w !f64-vec) (f64-vec-set out (fx+ (fx* i n) j) v)))
+           (if (fx= i j) (gram-self e x n d param i (fx+ j 1) w)
+             (gram-self e x n d param i (fx+ j 1) (f64-vec-set w (fx+ (fx* j n) i) v)))))))
+
+  ;; Checks input shapes, workspace and output finiteness for either Gram operation.
+  (def- gram ((lim GpLimits) (k GpKernel) (n int) (x f64-vec) (m int) (y f64-vec) (p i64)) -> (r/Result f64-vec str)
+    (let ((d (narrow (gpkernel-dim k))))
+      (if (and (gp-size-ok? lim n m) (fx<= (narrow m) (narrow (gplimits-max-rows lim))) (fx<= (narrow (gpkernel-count k)) (narrow (gplimits-max-params lim)))
+               (gp-data-ok? lim n d x) (gp-data-ok? lim m d y))
+        (let* ((nn (narrow n)) (mm (narrow m)) (e (gpkernel-expr k))
+               (out (if (and (fx= nn mm) (equal x y))
+                      (gram-self e x nn d p 0 0 (f64-vec-make (fx* nn mm) 0.0))
+                      (gram-loop e x y d p 0 0 0 (f64-vec-make (fx* nn mm) 0.0)))))
+          (if (gp-finite-vector? out) (r/Ok out) (r/Err "gp: nonfinite covariance")))
+        (r/Err "gp: invalid Gram shape, coordinates or limit"))))
+
+  ;; Returns K(X,Y) in row-major order, with exactly n*m entries.
+  (def gp-gram ((lim GpLimits) (k GpKernel) (n int) (x f64-vec) (m int) (y f64-vec)) -> (r/Result f64-vec str)
+    (gram lim k n x m y -1))
+
+  ;; Returns dK(X,Y)/dlog(theta_p) with the same layout as gp-gram.
+  (def gp-gram-deriv ((lim GpLimits) (k GpKernel) (n int) (x f64-vec) (m int) (y f64-vec) (p int)) -> (r/Result f64-vec str)
+    (if (and (fixnump p) (fx>= p 0) (fx< p (narrow (gpkernel-count k))))
+      (gram lim k n x m y (fx+ p 0))
+      (r/Err "gp: invalid derivative index")))
+
+  ;; Evaluates the stationary diagonal from variance parameters alone.
+  (def- diagonal ((e GpExpr)) -> f64
+    (match e
+      ((GpLeaf _ _ v _) (f64-vec-ref v 0))
+      ((GpBranch mul a b _) (let ((x (diagonal a)) (y (diagonal b))) (if mul (f64* x y) (f64+ x y))))))
+
+  ;; Returns k(x,x) without building a square covariance matrix.
+  (def gp-kernel-diagonal ((k GpKernel)) -> f64 (diagonal (gpkernel-expr k))))

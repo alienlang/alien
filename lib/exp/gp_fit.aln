@@ -1,0 +1,415 @@
+;;; Pure exact Gaussian process regression, LML optimization and sparse variational regression.
+(module exp.gp_fit
+  (import result :as r)
+  ;; Inclusive comparisons reject unordered floating-point operands.
+  (def- le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Reuses the ordered inclusive comparison with reversed operands.
+  (def- ge ((a f64) (b f64)) -> bool (le b a))
+
+  (import exp.gp_kernel :as k)
+  (import exp.ml.math_pure :as math)
+  (export GpModel gpmodel-kernel gpmodel-x gpmodel-y gpmodel-noise gpmodel-jitter gpmodel-lml
+          GpPrediction gpprediction-mean gpprediction-variance gpprediction-covariance
+          GpFitResult gpfitresult-model gpfitresult-trace gpfitresult-gradient gpfitresult-status GpVfe gpvfe-elbo
+          gp-fit gp-predict gp-lml-grad gp-optimize-lml gp-vfe-fit gp-vfe-predict)
+
+  ;; Exact fit; only checked fits can introduce an instance.
+  (struct GpModel (kernel k/GpKernel) (x f64-vec) (y f64-vec) (noise f64) (jitter f64)
+    (l f64-vec) (alpha f64-vec) (lml f64))
+
+  ;; Latent predictions; covariance is empty when not requested.
+  (struct GpPrediction (mean f64-vec) (variance f64-vec) (covariance f64-vec))
+
+  ;; Final exact fit and monotone LML trace, including the initial fit.
+  (struct GpFitResult (model GpModel) (trace f64-vec) (gradient f64-vec) (status sym))
+
+  ;; Titsias fit stored in whitened inducing coordinates.
+  (struct GpVfe (kernel k/GpKernel) (z f64-vec) (lu f64-vec) (lb f64-vec) (w f64-vec) (elbo f64))
+
+  ;; Narrows a dimension only through the checked fixnum path.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Checks each component separately, so a negative noise cannot cancel positive jitter.
+  (def- nugget-ok? ((noise f64) (jitter f64)) -> bool
+    (and (ge noise 0.0) (ge jitter 0.0) (k/gp-finite? (f64+ noise jitter))))
+
+  ;; Fused traversal but separate multiply and add for deterministic reductions.
+  (def- dot ((x f64-vec) (y f64-vec) (i i64) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx= i end) acc
+      (dot x y (fx+ i 1) (fx+ j 1) end (f64+ acc (f64* (f64-vec-ref x i) (f64-vec-ref y j))))))
+
+  ;; Computes the triangle one dot lane at a time so the affine factor is never aliased.
+  (def- chol-loop ((a f64-vec) (n i64) (shift f64) (i i64) (j i64) (q i64) (acc f64) (l !f64-vec)) -> f64-vec
+    (if (fx= i n) l
+      (let ((ri (fx* i n)) (rj (fx* j n)))
+        (if (fx< q j)
+          (let ((v (f64* (f64-vec-ref l (fx+ ri q)) (f64-vec-ref l (fx+ rj q)))))
+            (chol-loop a n shift i j (fx+ q 1) (f64+ acc v) l))
+          (let* ((idx (fx+ ri j)) (diag? (fx= i j))
+                 (v (f64-vec-ref a idx)) (p (if diag? (f64+ v shift) v)) (s (f64- p acc)))
+            (if diag?
+              (if (and (f64> s (f64* 4.440892098500626e-16 p)) (k/gp-finite? s))
+                (chol-loop a n shift (fx+ i 1) 0 0 0.0 (f64-vec-set l idx (f64sqrt s)))
+                (f64-vec-make 0 0.0))
+              (chol-loop a n shift i (fx+ j 1) 0 0.0
+                (f64-vec-set l idx (f64/ s (f64-vec-ref l (fx+ rj j)))))))))))
+
+  ;; Factors A + shift*I, rejecting pivots indistinguishable from zero at diagonal scale.
+  (def- chol ((a f64-vec) (n i64) (shift f64)) -> f64-vec
+    (chol-loop a n shift 0 0 0 0.0 (f64-vec-make (f64-vec-len a) 0.0)))
+
+  ;; Solves L*x=b for a packed RHS row into an existing affine destination row.
+  (def- forward-step ((l f64-vec) (n i64) (b f64-vec) (bo i64) (out !f64-vec) (oo i64)
+                        (i i64) (j i64) (s f64)) -> !f64-vec
+    (if (fx= i n) out
+      (let ((ri (fx* i n)))
+        (if (fx< j i)
+          (let ((v (f64* (f64-vec-ref l (fx+ ri j)) (f64-vec-ref out (fx+ oo j)))))
+            (forward-step l n b bo out oo i (fx+ j 1) (f64+ s v)))
+          (let ((x (f64/ (f64- (f64-vec-ref b (fx+ bo i)) s) (f64-vec-ref l (fx+ ri i)))))
+            (forward-step l n b bo (f64-vec-set out (fx+ oo i) x) oo (fx+ i 1) 0 0.0))))))
+
+  ;; Starts an increasing triangular solve with an empty prefix.
+  (def- forward ((l f64-vec) (n i64) (b f64-vec) (bo i64) (out !f64-vec) (oo i64) (i i64)) -> !f64-vec
+    (forward-step l n b bo out oo i 0 0.0))
+
+  ;; Solves L^T*x=b in the unique buffer holding the forward solution.
+  (def- backward-step ((l f64-vec) (n i64) (x !f64-vec) (i i64) (j i64) (s f64)) -> !f64-vec
+    (cond
+      ((fx< i 0) x)
+      ((fx< j n)
+       (let ((v (f64* (f64-vec-ref l (fx+ (fx* j n) i)) (f64-vec-ref x j))))
+         (backward-step l n x i (fx+ j 1) (f64+ s v))))
+      (t
+       (let ((v (f64/ (f64- (f64-vec-ref x i) s) (f64-vec-ref l (fx+ (fx* i n) i)))))
+         (backward-step l n (f64-vec-set x i v) (fx- i 1) i 0.0)))))
+
+  ;; Starts a decreasing triangular solve with an empty suffix.
+  (def- backward ((l f64-vec) (n i64) (x !f64-vec) (i i64)) -> !f64-vec
+    (backward-step l n x i (fx+ i 1) 0.0))
+
+  ;; Traverses diagonal pivots to compute half the log determinant.
+  (def- log-diag ((l f64-vec) (n i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i (f64-vec-len l)) acc
+      (log-diag l n (fx+ i (fx+ n 1)) (f64+ acc (math/log (f64-vec-ref l i))))))
+
+  ;; Computes the exact zero-mean model with specified observation variance and jitter.
+  (def gp-fit ((lim k/GpLimits) (kernel k/GpKernel) (n int) (x f64-vec) (y f64-vec)
+               (noise f64) (jitter f64)) -> (r/Result GpModel str)
+    (if (not (and (fixnump n) (fx= n (f64-vec-len y)) (nugget-ok? noise jitter)
+                  (k/gp-data-ok? lim n (k/gpkernel-dim kernel) x) (k/gp-size-ok? lim n n) (k/gp-finite-vector? y)))
+      (r/Err "gp: invalid training data, noise, jitter or workspace")
+      (match (k/gp-gram lim kernel n x n x)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a)
+         (let* ((m (narrow n)) (l (chol a m (f64+ noise jitter))))
+           (if (fx= (f64-vec-len l) 0) (r/Err "gp: training covariance is not positive definite")
+             (let* ((alpha (backward l m (forward l m y 0 (f64-vec-make m 0.0) 0 0) (fx- m 1)))
+                    (q (dot y alpha 0 0 m 0.0))
+                    (lml (f64- (f64* -0.5 q) (f64+ (log-diag l m 0 0.0) (f64* (f64 m) 0.9189385332046727)))))
+               (if (and (k/gp-finite? lml) (k/gp-finite-vector? alpha))
+                 (r/Ok (make-gpmodel kernel x y noise jitter l alpha lml)) (r/Err "gp: nonfinite exact fit")))))))))
+
+  ;; Applies the forward operator to each independently packed cross-covariance row.
+  (def- forward-rows ((l f64-vec) (n i64) (b f64-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx= i (f64-vec-len b)) out
+      (forward-rows l n b (forward l n b i out i 0) (fx+ i n))))
+
+  ;; Computes posterior means as one dot per cross-covariance row.
+  (def- means ((a f64-vec) (w f64-vec) (n i64) (i i64) (off i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (means a w n (fx+ i 1) (fx+ off n) (f64-vec-set out i (dot a w off 0 (fx+ off n) 0.0)))))
+
+  ;; Clips finite roundoff on variances, but preserves NaN/Inf for the outer rejection.
+  (def- nonnegative ((v f64)) -> f64 (if (and (f64< v 0.0) (k/gp-finite? v)) 0.0 v))
+
+  ;; Computes prior minus projected diagonal, plus the variational correction when present.
+  (def- variances ((diag f64) (a f64-vec) (b f64-vec) (n i64) (i i64) (off i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let* ((up (fx+ off n)) (p (f64- diag (dot a a off off up 0.0)))
+             (v (f64+ p (if (fx= (f64-vec-len b) 0) 0.0 (dot b b off off up 0.0)))))
+        (variances diag a b n (fx+ i 1) up (f64-vec-set out i (nonnegative v))))))
+
+  ;; Retains a symmetric latent posterior covariance and its clipped marginal diagonals.
+  (def- covariances ((a f64-vec) (v f64-vec) (l f64-vec) (n i64) (m i64) (i i64) (j i64)
+                      (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i m) out)
+      ((fx= i j)
+       (covariances a v l n m (fx+ i 1) 0 (f64-vec-set out (fx* i (fx+ m 1)) (f64-vec-ref v i))))
+      (t
+       (let* ((ij (fx+ (fx* i m) j)) (ji (fx+ (fx* j m) i)) (off (fx* i n))
+              (u (f64- (f64-vec-ref a ij) (dot l l off (fx* j n) (fx+ off n) 0.0))))
+         (covariances a v l n m i (fx+ j 1) (f64-vec-set (f64-vec-set out ij u) ji u))))))
+
+  ;; Produces latent posterior mean, variance, and optional full covariance for new rows.
+  (def gp-predict ((lim k/GpLimits) (model GpModel) (m int) (x f64-vec) (full? bool)) -> (r/Result GpPrediction str)
+    (let* ((kernel (gpmodel-kernel model)) (n (f64-vec-len (gpmodel-y model))) (mm (narrow m)))
+      (if (and full? (not (k/gp-size-ok? lim m m))) (r/Err "gp: posterior covariance workspace exceeded")
+        (match (k/gp-gram lim kernel m x n (gpmodel-x model))
+          ((r/Err e) (r/Err e))
+          ((r/Ok a)
+           (let* ((empty (f64-vec-make 0 0.0)) (l (forward-rows (gpmodel-l model) n a (f64-vec-make (f64-vec-len a) 0.0) 0))
+                  (mu (means a (gpmodel-alpha model) n 0 0 (f64-vec-make mm 0.0)))
+                  (v (variances (k/gp-kernel-diagonal kernel) l empty n 0 0 (f64-vec-make mm 0.0))))
+             (cond
+               ((not (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v))) (r/Err "gp: nonfinite posterior"))
+               ((not full?) (r/Ok (make-gpprediction mu v empty)))
+               (t (match (k/gp-gram lim kernel m x m x)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok prior)
+                     (let ((c (covariances prior v l n mm 0 0 (f64-vec-make (fx* mm mm) 0.0))))
+                       (if (k/gp-finite-vector? c) (r/Ok (make-gpprediction mu v c))
+                         (r/Err "gp: nonfinite posterior covariance")))))))))))))
+
+  ;; Writes one row of W = alpha*alpha^T - C^-1 using the matching inverse column.
+  (def- weight-row ((alpha f64-vec) (inv f64-vec) (i i64) (j i64) (off i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j (f64-vec-len alpha)) out
+      (let ((w (f64- (f64* (f64-vec-ref alpha i) (f64-vec-ref alpha j)) (f64-vec-ref inv j))))
+        (weight-row alpha inv i (fx+ j 1) off (f64-vec-set out (fx+ off j) w)))))
+
+  ;; Obtains each inverse column through the two Cholesky solves, never through cofactors.
+  (def- weight-rows ((l f64-vec) (alpha f64-vec) (unit f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((b (f64-vec-set unit i 1.0))
+             (col (backward l n (forward l n b 0 (f64-vec-make n 0.0) 0 i) (fx- n 1))))
+        (weight-rows l alpha unit n (fx+ i 1) (weight-row alpha col i 0 (fx* i n) out)))))
+
+  ;; Sums diagonal weights for dC/dlog(noise variance) = noise variance * I.
+  (def- weight-diag ((w f64-vec) (n i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i (f64-vec-len w)) acc
+      (weight-diag w n (fx+ i (fx+ n 1)) (f64+ acc (f64-vec-ref w i)))))
+
+  ;; Contracts each exact derivative with W; the final slot is log observation variance.
+  (def- gradient ((lim k/GpLimits) (model GpModel) (n i64) (w f64-vec) (i i64) (p i64)
+                   (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i p)
+      (let ((g (f64-vec-set out i (if (f64= (gpmodel-noise model) 0.0) 0.0
+                 (f64* (f64* 0.5 (gpmodel-noise model)) (weight-diag w n 0 0.0))))))
+        (if (k/gp-finite-vector? g) (r/Ok g) (r/Err "gp: nonfinite LML gradient")))
+      (let ((x (gpmodel-x model)))
+        (match (k/gp-gram-deriv lim (gpmodel-kernel model) n x n x i)
+          ((r/Err e) (r/Err e))
+          ((r/Ok d) (gradient lim model n w (fx+ i 1) p
+                      (f64-vec-set out i (f64* 0.5 (dot d w 0 0 (f64-vec-len w) 0.0)))))))))
+
+  ;; Computes the exact analytical log marginal likelihood gradient for a fit.
+  (def gp-lml-grad ((lim k/GpLimits) (model GpModel)) -> (r/Result f64-vec str)
+    (let* ((n (f64-vec-len (gpmodel-y model))) (p (narrow (k/gpkernel-count (gpmodel-kernel model)))))
+      (if (not (and (k/gp-size-ok? lim n n) (k/gp-size-ok? lim 1 (fx+ p 1)) (fx<= p (narrow (k/gplimits-max-params lim)))
+                    (k/gp-data-ok? lim n (k/gpkernel-dim (gpmodel-kernel model)) (gpmodel-x model))))
+        (r/Err "gp: LML gradient workspace exceeded")
+        (let ((w (weight-rows (gpmodel-l model) (gpmodel-alpha model) (f64-vec-make n 0.0) n 0
+                   (f64-vec-make (fx* n n) 0.0))))
+          (gradient lim model n w 0 p (f64-vec-make (fx+ p 1) 0.0))))))
+
+  ;; Updates each column of the observation-major features' transpose in row-major order.
+  (def- transpose-loop ((a f64-vec) (n i64) (m i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= j m) (transpose-loop a n m (fx+ i 1) 0 out))
+      (t
+       (transpose-loop a n m i (fx+ j 1)
+         (f64-vec-set out (fx+ (fx* j n) i) (f64-vec-ref a (fx+ (fx* i m) j)))))))
+
+  ;; Forms B = I + Phi*Phi^T / noise, with contiguous reductions over observations.
+  (def- b-matrix ((ft f64-vec) (n i64) (m i64) (noise f64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i m) out) ((fx> j i) (b-matrix ft n m noise (fx+ i 1) 0 out))
+      (t (let* ((off (fx* i n)) (p (f64/ (dot ft ft off (fx* j n) (fx+ off n) 0.0) noise))
+                (v (if (fx= i j) (f64+ 1.0 p) p)))
+           (b-matrix ft n m noise i (fx+ j 1) (f64-vec-set out (fx+ (fx* i m) j) v))))))
+
+  ;; Computes Phi*y/noise as the whitened right hand side of the variational fit.
+  (def- b-rhs ((ft f64-vec) (y f64-vec) (n i64) (noise f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (let* ((off (fx* i n)) (v (f64/ (dot ft y off 0 (fx+ off n) 0.0) noise)))
+        (b-rhs ft y n noise (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Accumulates residual sum of squares and the diagonal trace correction in one traversal.
+  (def- vfe-loss ((f f64-vec) (w f64-vec) (y f64-vec) (diag f64) (m i64) (i i64) (off i64) (acc f64)) -> f64
+    (if (fx= i (f64-vec-len y)) acc
+      (let* ((up (fx+ off m)) (err (f64- (f64-vec-ref y i) (dot f w off 0 up 0.0)))
+             (trace (nonnegative (f64- diag (dot f f off off up 0.0)))))
+        (vfe-loss f w y diag m (fx+ i 1) up (f64+ acc (f64+ (f64* err err) trace))))))
+
+  ;; Solves for the variational mean and evaluates the ELBO without subtracting two large quadratic forms.
+  (def- vfe-factor ((kernel k/GpKernel) (z f64-vec) (lu f64-vec) (cross f64-vec) (y f64-vec)
+                     (n i64) (m i64) (noise f64)) -> (r/Result GpVfe str)
+    (let* ((cells (fx* n m)) (f (forward-rows lu m cross (f64-vec-make cells 0.0) 0))
+           (ft (transpose-loop f n m 0 0 (f64-vec-make cells 0.0)))
+           (lb (chol (b-matrix ft n m noise 0 0 (f64-vec-make (fx* m m) 0.0)) m 0.0)))
+      (if (fx= (f64-vec-len lb) 0) (r/Err "gp: nonpositive variational pivot")
+        (let* ((b (b-rhs ft y n noise 0 (f64-vec-make m 0.0)))
+               (w (backward lb m (forward lb m b 0 (f64-vec-make m 0.0) 0 0) (fx- m 1)))
+               (loss (vfe-loss f w y (k/gp-kernel-diagonal kernel) m 0 0 0.0))
+               (quad (f64+ (f64/ loss noise) (dot w w 0 0 m 0.0)))
+               (norm (f64* (f64 n) (f64+ 0.9189385332046727 (f64* 0.5 (math/log noise)))))
+               (elbo (f64- (f64* -0.5 quad) (f64+ norm (log-diag lb m 0 0.0)))))
+          (if (and (k/gp-finite? elbo) (k/gp-finite-vector? w))
+            (r/Ok (make-gpvfe kernel z lu lb w elbo)) (r/Err "gp: nonfinite variational fit"))))))
+
+  ;; Fits using O(N*M^2) arithmetic and O(N*M + M^2) space, never constructing K(X,X).
+  (def gp-vfe-fit ((lim k/GpLimits) (kernel k/GpKernel) (n int) (x f64-vec) (y f64-vec)
+                   (m int) (z f64-vec) (noise f64) (jitter f64)) -> (r/Result GpVfe str)
+    (let ((nn (narrow n)) (mm (narrow m)) (s (f64+ noise jitter)))
+      (if (not (and (fixnump n) (fixnump m) (fx= nn (f64-vec-len y)) (fx<= mm nn)
+                    (nugget-ok? noise jitter) (f64> s 0.0) (k/gp-size-ok? lim n m) (k/gp-size-ok? lim m m)
+                    (k/gp-data-ok? lim n (k/gpkernel-dim kernel) x) (k/gp-data-ok? lim m (k/gpkernel-dim kernel) z)
+                    (k/gp-finite-vector? y)))
+        (r/Err "gp: invalid inducing data, training data, variance or workspace")
+        (match (k/gp-gram lim kernel m z m z)
+          ((r/Err e) (r/Err e))
+          ((r/Ok kz)
+           (let ((lu (chol kz mm 0.0)))
+             (if (fx= (f64-vec-len lu) 0) (r/Err "gp: inducing covariance is not positive definite")
+               (match (k/gp-gram lim kernel n x m z)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok c) (vfe-factor kernel z lu c y nn mm s))))))))))
+
+  ;; Computes sparse latent predictions in O(M^2) per query and returns no dense query covariance.
+  (def gp-vfe-predict ((lim k/GpLimits) (model GpVfe) (n int) (x f64-vec)) -> (r/Result GpPrediction str)
+    (let* ((kernel (gpvfe-kernel model)) (w (gpvfe-w model)) (m (f64-vec-len w)) (nn (narrow n)))
+      (match (k/gp-gram lim kernel n x m (gpvfe-z model))
+        ((r/Err e) (r/Err e))
+        ((r/Ok a)
+         (let* ((cells (f64-vec-len a)) (f (forward-rows (gpvfe-lu model) m a (f64-vec-make cells 0.0) 0))
+                (b (forward-rows (gpvfe-lb model) m f (f64-vec-make cells 0.0) 0))
+                (mu (means f w m 0 0 (f64-vec-make nn 0.0)))
+                (v (variances (k/gp-kernel-diagonal kernel) f b m 0 0 (f64-vec-make nn 0.0))))
+           (if (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v))
+             (r/Ok (make-gpprediction mu v (f64-vec-make 0 0.0))) (r/Err "gp: nonfinite sparse prediction")))))))
+
+  ;; Trial point, coordinate vector, and exact LML gradient, kept in sync at every accepted step.
+  (struct GpTrial (model GpModel) (x f64-vec) (g f64-vec))
+
+  ;; Stores positive-curvature pairs, newest first, for inverse-Hessian multiplication.
+  (struct GpPair (s f64-vec) (y f64-vec) (rho f64) (scale f64))
+
+  ;; Copies kernel parameters and appends log observation variance in a checked buffer.
+  (def- parameters ((src f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len src)) out
+      (parameters src (fx+ i 1) (f64-vec-set out i (f64-vec-ref src i)))))
+
+  ;; Copies only the kernel parameters from an optimization coordinate vector.
+  (def- kernel-parameters ((x f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (kernel-parameters x (fx+ i 1) (f64-vec-set out i (f64-vec-ref x i)))))
+
+  ;; Fits and differentiates a candidate, returning Err for inadmissible proposals.
+  (def- trial-fit ((lim k/GpLimits) (base GpModel) (x f64-vec)) -> (r/Result GpTrial str)
+    (let* ((p (fx- (f64-vec-len x) 1)) (log-noise (f64-vec-ref x p)))
+      (if (not (k/gp-log-valid? log-noise)) (r/Err "gp: log noise outside tuning range")
+        (match (k/gp-kernel-with-logs (gpmodel-kernel base) (kernel-parameters x 0 (f64-vec-make p 0.0)))
+          ((r/Err e) (r/Err e))
+          ((r/Ok ker)
+           (match (gp-fit lim ker (f64-vec-len (gpmodel-y base)) (gpmodel-x base) (gpmodel-y base)
+                    (math/exp log-noise) (gpmodel-jitter base))
+             ((r/Err e) (r/Err e))
+             ((r/Ok model)
+              (match (gp-lml-grad lim model)
+                ((r/Err e) (r/Err e)) ((r/Ok g) (r/Ok (make-gptrial model x g)))))))))))
+
+  ;; Applies both L-BFGS passes around scalar initial inverse-Hessian scaling.
+  (def- two-loop ((hs (list GpPair)) (q f64-vec) (scale f64)) -> f64-vec
+    (if (null hs) (f64-vec-scale q scale)
+      (let* ((h (car hs)) (s (gppair-s h)) (y (gppair-y h)) (p (f64-vec-len q))
+             (a (f64* (gppair-rho h) (dot s q 0 0 p 0.0)))
+             (z (two-loop (cdr hs) (f64-vec-axpy (f64- 0.0 a) y q) scale))
+             (b (f64* (gppair-rho h) (dot y z 0 0 p 0.0))))
+        (f64-vec-axpy (f64- a b) s z))))
+
+  ;; Keeps history short even when the optimizer takes every available step.
+  (def- trim-history ((xs (list GpPair)) (n i64)) -> (list GpPair)
+    (if (or (fx= n 0) (null xs)) nil (cons (car xs) (trim-history (cdr xs) (fx- n 1)))))
+
+  ;; Keeps the highest strictly improved feasible Armijo evaluation as a fallback.
+  (def- keep-armijo ((best (r/Option GpTrial)) (q GpTrial) (value f64) (previous f64)) -> (r/Option GpTrial)
+    (if (not (f64> value previous)) best
+      (match best
+        ((r/None) (r/Some q))
+        ((r/Some b) (if (f64> value (gpmodel-lml (gptrial-model b))) (r/Some q) best)))))
+
+  ;; Prefers strong Wolfe, but a box wall or exhausted bracket must not discard an Armijo gain.
+  (def- line-search ((lim k/GpLimits) (old GpTrial) (dir f64-vec) (slope f64) (lo f64) (hi f64)
+                      (step f64) (budget i64) (best (r/Option GpTrial))) -> (r/Option GpTrial)
+    (if (or (fx= budget 0) (f64= step lo) (f64= step hi))
+      best
+      (let* ((model (gptrial-model old))
+             (prev (gpmodel-lml model))
+             (cx (f64-vec-axpy step dir (gptrial-x old)))
+             (left (fx- budget 1)))
+        (match (trial-fit lim model cx)
+          ((r/Err _) (line-search lim old dir slope lo step (f64* 0.5 (f64+ lo step)) left best))
+          ((r/Ok q)
+            (let* ((v (gpmodel-lml (gptrial-model q)))
+                   (d (dot dir (gptrial-g q) 0 0 (f64-vec-len dir) 0.0))
+                   (target (f64+ prev (f64* 0.0001 (f64* step slope))))
+                   (bound (f64* 0.9 slope)))
+              (cond
+                ((or (not (k/gp-finite? d)) (f64< v target) (f64< v prev))
+                 (line-search lim old dir slope lo step (f64* 0.5 (f64+ lo step)) left best))
+                ((and (ge d (f64- 0.0 bound)) (le d bound)) (r/Some q))
+                (t
+                 (let ((accepted (keep-armijo best q v prev)))
+                   (if (f64< d 0.0)
+                     (line-search lim old dir slope lo step (f64* 0.5 (f64+ lo step)) left accepted)
+                     (line-search lim old dir slope step hi
+                       (if (f64< hi 0.0) (f64* 2.0 step) (f64* 0.5 (f64+ step hi))) left accepted)))))))))))
+
+  ;; Bounds the first steepest-ascent move independently of the scale of the training responses.
+  (def- gradient-scale ((g f64-vec) (i i64) (peak f64)) -> f64
+    (if (fx= i (f64-vec-len g)) peak
+      (let* ((v (f64-vec-ref g i)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (gradient-scale g (fx+ i 1) (if (f64> a peak) a peak)))))
+
+  ;; Leaves already small gradients alone and limits larger directions to one log unit per coordinate.
+  (def- steepest ((g f64-vec)) -> f64-vec
+    (let ((scale (gradient-scale g 0 1.0)))
+      (if (f64= scale 1.0) g (f64-vec-scale g (f64/ 1.0 scale)))))
+
+  ;; Copies accepted LML values in chronological order into the exact-length result.
+  (def- trace-vector ((rev (list f64)) (i i64) (out !f64-vec)) -> f64-vec
+    (if (null rev) out (trace-vector (cdr rev) (fx- i 1) (f64-vec-set out i (car rev)))))
+
+  ;; Packages the best accepted fit even at an iteration or line search limit.
+  (def- tune-result ((q GpTrial) (rev (list f64)) (i i64) (status sym)) -> GpFitResult
+    (make-gpfitresult (gptrial-model q) (trace-vector rev i (f64-vec-make (fx+ i 1) 0.0)) (gptrial-g q) status))
+
+  ;; Iterates safeguarded L-BFGS ascent, using steepest ascent if curvature becomes unusable.
+  (def- tune ((lim k/GpLimits) (q GpTrial) (hs (list GpPair)) (rev (list f64)) (i i64) (left i64)
+              (tol f64)) -> GpFitResult
+    (let* ((g (gptrial-g q)) (p (f64-vec-len g)) (gg (dot g g 0 0 p 0.0)))
+      (cond
+        ((le (f64sqrt gg) tol) (tune-result q rev i 'converged))
+        ((fx= left 0) (tune-result q rev i 'budget))
+        (t (let* ((hdir (if (null hs) (steepest g) (two-loop hs g (gppair-scale (car hs)))))
+                  (slope (dot hdir g 0 0 p 0.0)) (good? (and (f64> slope 0.0) (k/gp-finite? slope)))
+                  (dir (if good? hdir (steepest g))) (d (if good? slope (dot dir g 0 0 p 0.0))))
+             (if (not (and (k/gp-finite? d) (f64> d 0.0))) (tune-result q rev i 'stalled)
+               (match (line-search lim q dir d 0.0 -1.0 1.0 28 (r/None))
+                 ((r/None) (if (null hs) (tune-result q rev i 'stalled) (tune lim q nil rev i left tol)))
+                 ((r/Some next)
+                  (let* ((s (f64-vec-axpy -1.0 (gptrial-x q) (gptrial-x next)))
+                         (y (f64-vec-axpy -1.0 (gptrial-g next) g))
+                         (sy (dot s y 0 0 p 0.0)) (yy (dot y y 0 0 p 0.0))
+                         (rho (f64/ 1.0 sy)) (scale (f64/ sy yy))
+                         (hist (if (and (f64> sy 0.0) (f64> yy 0.0) (f64> scale 0.0)
+                                        (k/gp-finite? rho) (k/gp-finite? scale))
+                                 (cons (make-gppair s y rho scale) (trim-history hs 5)) hs)))
+                    (tune lim next hist (cons (gpmodel-lml (gptrial-model next)) rev) (fx+ i 1) (fx- left 1) tol))))))))))
+
+  ;; Tunes log kernel parameters and positive log noise variance with strictly safeguarded LML ascent.
+  (def gp-optimize-lml ((lim k/GpLimits) (initial GpModel) (steps int) (tol f64)) -> (r/Result GpFitResult str)
+    (let* ((p (narrow (k/gpkernel-count (gpmodel-kernel initial)))) (noise (gpmodel-noise initial)))
+      (if (not (and (k/gp-limits-valid? lim) (fixnump steps) (fx> steps 0)
+                    (fx<= steps (narrow (k/gplimits-max-steps lim))) (k/gp-size-ok? lim 1 (fx+ (narrow steps) 1))
+                    (k/gp-size-ok? lim 1 (fx+ p 1)) (f64> tol 0.0) (k/gp-finite? tol) (f64> noise 0.0)
+                    (k/gp-log-valid? (math/log noise))))
+        (r/Err "gp: invalid LML tuning budget, tolerance or initial noise")
+        (match (gp-lml-grad lim initial)
+          ((r/Err e) (r/Err e))
+          ((r/Ok g)
+           (let* ((x (parameters (k/gp-kernel-logs (gpmodel-kernel initial)) 0
+                       (f64-vec-make (fx+ p 1) (math/log noise)))) (q (make-gptrial initial x g)))
+             (r/Ok (tune lim q nil (list (gpmodel-lml initial)) 0 (narrow steps) tol)))))))))

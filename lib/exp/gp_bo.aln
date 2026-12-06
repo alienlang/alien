@@ -1,0 +1,356 @@
+;;; Pure Gaussian acquisition functions and deterministic ask-tell Bayesian optimization.
+(module exp.gp_bo
+  (import result :as r)
+  (import exp.gp_kernel :as k)
+  (import exp.gp_fit :as gp)
+  (import exp.ml.math_pure :as math)
+  (export gp-ei gp-log-ei gp-pi gp-ucb
+          GpBoOptions make-gpbooptions gpbooptions-starts gpbooptions-sweeps gp-bo-options-default
+          GpMinimum gpminimum-point gpminimum-value gpminimum-evaluations
+          gp-bo-suggest gp-bo-tell gp-bo-suggest-batch gp-bo-minimize)
+
+  ;; Bounds deterministic acquisition searches independently of the expensive objective budget.
+  (struct GpBoOptions (starts int) (sweeps int))
+
+  ;; Best actual objective observation, not the minimum of a surrogate.
+  (struct GpMinimum (point f64-vec) (value f64) (evaluations int))
+
+  ;; Screens 40 Halton starts and refines four local search basins.
+  (def gp-bo-options-default () -> GpBoOptions (make-gpbooptions 40 20))
+
+  ;; Narrows only in the fixnum branch to keep invalid budgets non-raising.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Returns an exact sentinel when the improvement is identically zero.
+  (def- negative-infinity () -> f64 (f64/ -1.0 0.0))
+
+  ;; Rejects nonfinite inputs and negative standard deviations.
+  (def- acquisition-ok? ((mu f64) (sd f64) (level f64)) -> bool
+    (and (k/gp-finite? mu) (k/gp-finite? sd) (k/gp-finite? level) (not (f64< sd 0.0))))
+
+  ;; Normalizes the improvement, scaling the operands first only if subtraction overflowed.
+  (def- z-score ((mu f64) (sd f64) (best f64)) -> f64
+    (let ((d (f64- mu best)))
+      (if (k/gp-finite? d) (f64/ d sd) (f64- (f64/ mu sd) (f64/ best sd)))))
+
+  ;; Backward evaluation of Laplace's continued fraction, with numerator j at level j.
+  (def- mills ((x f64) (j i64) (v f64)) -> f64
+    (if (fx= j 0) v (mills x (fx- j 1) (f64/ (f64 j) (f64+ x v)))))
+
+  ;; Stable log density, multiplying by one-half before the potentially large square.
+  (def- log-pdf ((x f64)) -> f64 (f64- (f64* (f64* -0.5 x) x) 0.9189385332046727))
+
+  ;; Evaluates the central CDF without a tail approximation at the origin.
+  (def- central-cdf ((z f64)) -> f64
+    (f64* 0.5 (f64+ 1.0 (math/erf (f64* z 0.7071067811865475244)))))
+
+  ;; Computes log(mu-best) on the positive branch, even when the difference overflows.
+  (def- log-margin ((mu f64) (best f64)) -> f64
+    (let ((d (f64- mu best)))
+      (if (k/gp-finite? d) (math/log d)
+        (f64+ 0.6931471805599453 (math/log (f64- (f64* 0.5 mu) (f64* 0.5 best)))))))
+
+  ;; Uses 1 - x*R(x) = a/(x+a), with R(x)=1/(x+a), eliminating deep-tail cancellation.
+  (def- log-ei-core ((mu f64) (sd f64) (best f64)) -> f64
+    (if (f64= sd 0.0)
+      (if (f64> mu best) (log-margin mu best) (negative-infinity))
+      (let ((z (z-score mu sd best)))
+        (cond
+          ((f64> z 8.0) (log-margin mu best))
+          ((f64< z -3.0)
+           (let* ((x (f64- 0.0 z)) (lp (log-pdf x)))
+             (if (not (k/gp-finite? lp)) (negative-infinity)
+               (let ((a (mills x 48 0.0)))
+                 (f64+ (f64+ (math/log sd) lp) (f64- (math/log a) (math/log (f64+ x a))))))))
+          (t (let ((h (f64+ (math/exp (log-pdf z)) (f64* z (central-cdf z)))))
+               (f64+ (math/log sd) (math/log h))))))))
+
+  ;; Computes log expected improvement for maximization; -Inf means zero or below log range.
+  (def gp-log-ei ((mu f64) (sd f64) (best f64)) -> (r/Result f64 str)
+    (if (acquisition-ok? mu sd best) (r/Ok (log-ei-core mu sd best))
+      (r/Err "gp: invalid Log-EI arguments")))
+
+  ;; Computes expected improvement, returning zero if the correctly scaled tail underflows.
+  (def gp-ei ((mu f64) (sd f64) (best f64)) -> (r/Result f64 str)
+    (if (not (acquisition-ok? mu sd best)) (r/Err "gp: invalid EI arguments")
+      (let ((v (if (f64= sd 0.0) (if (f64> mu best) (f64- mu best) 0.0) (math/exp (log-ei-core mu sd best)))))
+        (if (k/gp-finite? v) (r/Ok v) (r/Err "gp: EI outside finite range")))))
+
+  ;; Evaluates the positive-axis Gaussian tail without subtracting nearly equal values.
+  (def- normal-tail ((x f64)) -> f64
+    (f64/ (math/exp (log-pdf x)) (f64+ x (mills x 48 0.0))))
+
+  ;; Uses the Mills ratio in both tails and erf in the central region.
+  (def- pi-core ((z f64)) -> f64
+    (cond ((f64< z -3.0) (normal-tail (f64- 0.0 z)))
+      ((f64> z 3.0) (f64- 1.0 (normal-tail z)))
+      (t (central-cdf z))))
+
+  ;; Computes the probability of strict improvement for maximization.
+  (def gp-pi ((mu f64) (sd f64) (best f64)) -> (r/Result f64 str)
+    (if (not (acquisition-ok? mu sd best)) (r/Err "gp: invalid PI arguments")
+      (r/Ok (if (f64= sd 0.0) (if (f64> mu best) 1.0 0.0) (pi-core (z-score mu sd best))))))
+
+  ;; Computes the upper confidence bound mu + kappa*sigma.
+  (def gp-ucb ((mu f64) (sd f64) (kappa f64)) -> (r/Result f64 str)
+    (if (not (and (acquisition-ok? mu sd kappa) (not (f64< kappa 0.0)))) (r/Err "gp: invalid UCB arguments")
+      (let* ((p (f64* kappa sd))
+             (v (if (k/gp-finite? p) (f64+ mu p)
+                  (f64* 2.0 (f64+ (f64* 0.5 mu) (f64* (f64* 0.5 kappa) sd))))))
+        (if (k/gp-finite? v) (r/Ok v) (r/Err "gp: UCB outside finite range")))))
+
+  ;; Stores the model and validated box shared by every acquisition evaluation.
+  (struct GpSearch (lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64) (bases i64-vec))
+
+  ;; Caches the score of a feasible candidate so the local search never reevaluates its incumbent.
+  (struct GpCandidate (x f64-vec) (score f64))
+
+  ;; Checks all box intervals, accepting only finite, strictly increasing, safely representable bounds.
+  (def- bounds-ok? ((lo f64-vec) (hi f64-vec) (j i64)) -> bool
+    (if (fx= j (f64-vec-len lo)) t
+      (and (f64< (f64-vec-ref lo j) (f64-vec-ref hi j)) (bounds-ok? lo hi (fx+ j 1)))))
+
+  ;; Validates all public budgets and the feature-space box before allocating any search workspace.
+  (def- search-ok? ((lim k/GpLimits) (opt GpBoOptions) (lo f64-vec) (hi f64-vec)) -> bool
+    (let ((d (f64-vec-len lo)) (starts (narrow (gpbooptions-starts opt))) (sweeps (narrow (gpbooptions-sweeps opt))))
+      (and (k/gp-data-ok? lim 1 d lo) (k/gp-data-ok? lim 1 d hi) (fx<= d 64)
+           (fx> starts 0) (fx<= starts 128) (fx> sweeps 0) (fx<= sweeps 48) (bounds-ok? lo hi 0))))
+
+  ;; Tests candidate Halton bases with small, bounded trial divisors.
+  (def- prime? ((p i64) (d i64)) -> bool
+    (or (fx> (fx* d d) p) (and (not (fx= (fxmod p d) 0)) (prime? p (fx+ d 1)))))
+
+  ;; Generates one distinct prime radix per dimension.
+  (def- prime-bases ((d i64) (j i64) (p i64) (out !i64-vec)) -> i64-vec
+    (cond
+      ((fx= j d) out)
+      ((prime? p 2) (prime-bases d (fx+ j 1) (fx+ p 1) (i64-vec-set out j p)))
+      (t (prime-bases d j (fx+ p 1) out))))
+
+  ;; Computes the radical inverse used for deterministic dispersed starting points.
+  (def- halton ((i i64) (p i64) (w f64) (acc f64)) -> f64
+    (if (fx= i 0) acc (halton (fx/ i p) p (f64/ w (f64 p)) (f64+ acc (f64* w (f64 (fxmod i p)))))))
+
+  ;; Holds exact endpoints even when the rounded interval width loses the small bound.
+  (def- box-value ((lo f64) (hi f64) (u f64)) -> f64
+    (cond ((not (f64> u 0.0)) lo) ((not (f64< u 1.0)) hi)
+      (t (let ((q (f64+ lo (f64* u (f64- hi lo)))))
+           (cond ((f64< q lo) lo) ((f64> q hi) hi) (t q))))))
+
+  ;; Maps the Halton point into its box, respecting both bounds.
+  (def- start-point ((bases i64-vec) (lo f64-vec) (hi f64-vec) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (f64-vec-len out)) out
+      (let* ((p (i64-vec-ref bases j)) (u (halton i p (f64/ 1.0 (f64 p)) 0.0))
+             (l (f64-vec-ref lo j)) (v (box-value l (f64-vec-ref hi j) u)))
+        (start-point bases lo hi i (fx+ j 1) (f64-vec-set out j v)))))
+
+  ;; Rejects exact repeats of previous observations even if model noise leaves a variance there.
+  (def- same-row? ((x f64-vec) (data f64-vec) (base i64) (j i64)) -> bool
+    (or (fx= j (f64-vec-len x))
+        (and (f64= (f64-vec-ref x j) (f64-vec-ref data (fx+ base j))) (same-row? x data base (fx+ j 1)))))
+
+  ;; Scans previous observations without constructing their individual row vectors.
+  (def- repeated? ((x f64-vec) (data f64-vec) (i i64)) -> bool
+    (and (fx< i (f64-vec-len data))
+         (or (same-row? x data i 0) (repeated? x data (fx+ i (f64-vec-len x))))))
+
+  ;; Scores Log-EI for minimization, reflecting the mean and incumbent.
+  (def- score ((s GpSearch) (x f64-vec)) -> f64
+    (let ((model (gpsearch-model s)))
+      (if (repeated? x (gp/gpmodel-x model) 0) (negative-infinity)
+        (match (gp/gp-predict (gpsearch-lim s) model 1 x nil)
+          ((r/Err _) (negative-infinity))
+          ((r/Ok p) (log-ei-core (f64- 0.0 (f64-vec-ref (gp/gpprediction-mean p) 0))
+                     (f64sqrt (f64-vec-ref (gp/gpprediction-variance p) 0)) (f64- 0.0 (gpsearch-best s))))))))
+
+  ;; Keeps the better candidate and breaks ties deterministically by retaining the earlier one.
+  (def- improve ((s GpSearch) (old GpCandidate) (x f64-vec)) -> GpCandidate
+    (let ((v (score s x))) (if (f64> v (gpcandidate-score old)) (make-gpcandidate x v) old)))
+
+  ;; Scores the starting points assigned to one local-search group.
+  (def- screen ((s GpSearch) (i i64) (end i64) (old GpCandidate)) -> GpCandidate
+    (if (fx= i end) old
+      (let* ((lo (gpsearch-lo s)) (x (start-point (gpsearch-bases s) lo (gpsearch-hi s) i 0
+                                      (f64-vec-make (f64-vec-len lo) 0.0))))
+        (screen s (fx+ i 1) end (improve s old x)))))
+
+  ;; Projects a single coordinate into the feasible interval before scoring it.
+  (def- try-move ((s GpSearch) (p GpCandidate) (base f64-vec) (j i64) (delta f64)) -> GpCandidate
+    (let* ((l (f64-vec-ref (gpsearch-lo s) j)) (h (f64-vec-ref (gpsearch-hi s) j)) (x (f64-vec-ref base j))
+           (z (f64+ x (f64* delta (f64- h l))))
+           (v (cond ((f64< z l) l) ((f64> z h) h) (t z))))
+      (if (f64= v x) p (improve s p (f64-vec-set base j v)))))
+
+  ;; Performs a projected coordinate sweep, keeping the best move on each axis.
+  (def- sweep ((s GpSearch) (p GpCandidate) (step f64) (j i64)) -> GpCandidate
+    (if (fx= j (f64-vec-len (gpsearch-lo s))) p
+      (let* ((x (gpcandidate-x p)) (a (try-move s p x j step)) (b (try-move s a x j (f64- 0.0 step))))
+        (sweep s b step (fx+ j 1)))))
+
+  ;; Halves the box-relative radius on an unsuccessful sweep, with a hard evaluation bound.
+  (def- refine ((s GpSearch) (p GpCandidate) (step f64) (left i64)) -> GpCandidate
+    (if (or (fx= left 0) (f64< step 1.0e-8)) p
+      (let* ((q (sweep s p step 0)) (same? (f64= (gpcandidate-score p) (gpcandidate-score q))))
+        (refine s q (if same? (f64* 0.5 step) step) (fx- left 1)))))
+
+  ;; Retains the best from up to four independently seeded, bounded local searches.
+  (def- groups ((s GpSearch) (i i64) (end i64) (width i64) (sweeps i64) (best GpCandidate)) -> GpCandidate
+    (if (fx= i end) best
+      (let* ((j (fx+ i width)) (stop (if (fx< j end) j end))
+             (seed (make-gpcandidate (gpsearch-lo s) (negative-infinity)))
+             (p (refine s (screen s i stop seed) 0.125 sweeps)))
+        (groups s stop end width sweeps (if (f64> (gpcandidate-score p) (gpcandidate-score best)) p best)))))
+
+  ;; Runs an acquisition search with prevalidated dimensions, bounds and incumbent.
+  (def- suggest ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64)
+                   (opt GpBoOptions) (bases i64-vec)) -> (r/Result f64-vec str)
+    (let* ((n (f64-vec-len (gp/gpmodel-y model))) (i (fx+ 1 (fx* 17 n))) (starts (narrow (gpbooptions-starts opt)))
+           (s (make-gpsearch lim model lo hi best bases))
+           (p (groups s i (fx+ i starts) (fx/ (fx+ starts 3) 4) (narrow (gpbooptions-sweeps opt))
+                (make-gpcandidate lo (negative-infinity)))))
+      (if (k/gp-finite? (gpcandidate-score p)) (r/Ok (gpcandidate-x p)) (r/Err "gp: no usable acquisition candidate"))))
+
+  ;; Returns one feasible Log-EI suggestion for a minimization problem (the ask half of ask-tell).
+  (def gp-bo-suggest ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64)
+                        (opt GpBoOptions)) -> (r/Result f64-vec str)
+    (let ((d (f64-vec-len lo)))
+      (if (not (and (search-ok? lim opt lo hi) (fx= d (narrow (k/gpkernel-dim (gp/gpmodel-kernel model)))) (k/gp-finite? best)))
+        (r/Err "gp: invalid BO bounds, budget or incumbent")
+        (suggest lim model lo hi best opt (prime-bases d 0 2 (i64-vec-make d 0))))))
+
+  ;; Places a flat buffer at a checked destination offset without mutating its source.
+  (def- copy ((src f64-vec) (i i64) (off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx= i (f64-vec-len src)) dst
+      (copy src (fx+ i 1) off (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)))))
+
+  ;; Appends a vector to immutable history after the total size was checked at entry.
+  (def- append-vector ((a f64-vec) (b f64-vec)) -> f64-vec
+    (let ((n (f64-vec-len a))) (copy b 0 n (copy a 0 0 (f64-vec-make (fx+ n (f64-vec-len b)) 0.0)))))
+
+  ;; Appends one target observation without an intermediate one-element allocation.
+  (def- append-value ((a f64-vec) (v f64)) -> f64-vec
+    (let ((n (f64-vec-len a))) (f64-vec-set (copy a 0 0 (f64-vec-make (fx+ n 1) 0.0)) n v)))
+
+  ;; Appends a real observation and returns a new exact fit without mutating the previous state.
+  (def gp-bo-tell ((lim k/GpLimits) (model gp/GpModel) (x f64-vec) (v f64)) -> (r/Result gp/GpModel str)
+    (let* ((ker (gp/gpmodel-kernel model)) (d (k/gpkernel-dim ker)) (y (gp/gpmodel-y model))
+           (n (fx+ (f64-vec-len y) 1)))
+      (if (not (and (k/gp-data-ok? lim 1 d x) (k/gp-finite? v) (k/gp-size-ok? lim n n)
+                    (k/gp-size-ok? lim n d) (fx<= (narrow (k/gpkernel-count ker)) (narrow (k/gplimits-max-params lim)))))
+        (r/Err "gp: invalid observation or workspace")
+        (gp/gp-fit lim ker n (append-vector (gp/gpmodel-x model) x) (append-value y v)
+          (gp/gpmodel-noise model) (gp/gpmodel-jitter model)))))
+
+  ;; Conditions on each posterior mean as a fantasy observation before choosing the next point.
+  (def- batch-loop ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64) (opt GpBoOptions)
+                     (bases i64-vec) (left i64) (off i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (match (suggest lim model lo hi best opt bases)
+      ((r/Err e) (r/Err e))
+      ((r/Ok x)
+       (if (fx= left 1) (r/Ok (copy x 0 off out))
+         (match (gp/gp-predict lim model 1 x nil)
+           ((r/Err e) (r/Err e))
+           ((r/Ok p)
+            (match (gp-bo-tell lim model x (f64-vec-ref (gp/gpprediction-mean p) 0))
+              ((r/Err e) (r/Err e))
+              ((r/Ok m) (batch-loop lim m lo hi best opt bases (fx- left 1) (fx+ off (f64-vec-len lo))
+                          (copy x 0 off out))))))))))
+
+
+  ;; Suggests a flat batch of distinct points using Kriging Believer conditioning.
+  (def gp-bo-suggest-batch ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64)
+                              (opt GpBoOptions) (count int)) -> (r/Result f64-vec str)
+    (let* ((d (f64-vec-len lo)) (q (narrow count)) (n (fx+ (f64-vec-len (gp/gpmodel-y model)) q)))
+      (if (not (and (search-ok? lim opt lo hi) (fx= d (narrow (k/gpkernel-dim (gp/gpmodel-kernel model))))
+                    (k/gp-finite? best) (fx> q 0) (fx<= q (narrow (k/gplimits-max-steps lim)))
+                    (k/gp-size-ok? lim q d) (k/gp-size-ok? lim n n) (k/gp-size-ok? lim n d)))
+        (r/Err "gp: invalid BO batch bounds, budget or incumbent")
+        (batch-loop lim model lo hi best opt (prime-bases d 0 2 (i64-vec-make d 0)) q 0 (f64-vec-make (fx* q d) 0.0)))))
+
+  ;; Normalizes observed values for a fixed-scale surrogate while retaining the actual incumbent.
+  (def- moments ((y f64-vec) (center f64) (i i64) (sum f64)) -> f64
+    (if (fx= i (f64-vec-len y)) (f64sqrt (f64/ sum (f64 i)))
+      (let ((e (f64- (f64-vec-ref y i) center))) (moments y center (fx+ i 1) (f64+ sum (f64* e e))))))
+
+  ;; Standardizes one observation per lane without relying on backend reduction order.
+  (def- standardize ((y f64-vec) (center f64) (scale f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len y)) out
+      (standardize y center scale (fx+ i 1) (f64-vec-set out i (f64/ (f64- (f64-vec-ref y i) center) scale)))))
+
+  ;; Computes a deterministic mean in increasing observation order.
+  (def- sum-y ((y f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx= i (f64-vec-len y)) acc (sum-y y (fx+ i 1) (f64+ acc (f64-vec-ref y i)))))
+
+  ;; Maps unit-box coordinates back to the caller's box for objective evaluation.
+  (def- unscale ((x f64-vec) (lo f64-vec) (hi f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (let ((v (box-value (f64-vec-ref lo i) (f64-vec-ref hi i) (f64-vec-ref x i))))
+        (unscale x lo hi (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Contains invariant data for the pure objective loop and unit-cube surrogate.
+  (struct GpRun (lim k/GpLimits) (kernel k/GpKernel) (lo f64-vec) (hi f64-vec) (opt GpBoOptions)
+    (ul f64-vec) (uh f64-vec) (bases i64-vec) (objective (fn (f64-vec) f64)))
+
+  ;; Finds the first best training row for deterministic trust-region centering.
+  (def- best-index ((y f64-vec) (i i64) (best i64)) -> i64
+    (if (fx= i (f64-vec-len y)) best
+      (best-index y (fx+ i 1) (if (f64< (f64-vec-ref y i) (f64-vec-ref y best)) i best))))
+
+  ;; Clips a trust box to the unit cube, preserving its original feasible domain.
+  (def- trust-bound ((x f64-vec) (off i64) (j i64) (delta f64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (f64-vec-len out)) out
+      (let* ((q (f64+ (f64-vec-ref x (fx+ off j)) delta))
+             (v (cond ((f64< q 0.0) 0.0) ((f64> q 1.0) 1.0) (t q))))
+        (trust-bound x off (fx+ j 1) delta (f64-vec-set out j v)))))
+
+  ;; Alternates global exploration with increasingly local Log-EI searches after the initial sampling phase.
+  (def- choose-region ((s GpRun) (model gp/GpModel) (x f64-vec) (y f64-vec) (best f64)) -> (r/Result f64-vec str)
+    (let* ((lo (gprun-ul s)) (hi (gprun-uh s)) (n (f64-vec-len y)) (d (f64-vec-len lo))
+           (lim (gprun-lim s)) (opt (gprun-opt s)) (bs (gprun-bases s)) (switch (fx+ 11 (fx* 2 d))))
+      (if (or (fx< n switch) (fx= (fxmod n 3) 0)) (suggest lim model lo hi best opt bs)
+        (let* ((off (fx* d (best-index y 1 0)))
+               (radius (f64/ 0.15 (f64+ 1.0 (f64* 0.25 (f64 (fx- n switch))))))
+               (a (trust-bound x off 0 (f64- 0.0 radius) (f64-vec-make d 0.0)))
+               (b (trust-bound x off 0 radius (f64-vec-make d 0.0))))
+          (match (suggest lim model a b best opt bs)
+            ((r/Ok p) (r/Ok p)) ((r/Err _) (suggest lim model lo hi best opt bs)))))))
+
+  ;; Chooses a dispersed initial design, then fits a standardized GP for the next ask.
+  (def- next-point ((s GpRun) (data f64-vec) (y f64-vec) (best f64)) -> (r/Result f64-vec str)
+    (let* ((lo (gprun-ul s)) (hi (gprun-uh s)) (d (f64-vec-len lo)) (n (f64-vec-len y)) (lim (gprun-lim s)))
+      (if (fx< n (fx+ 3 (fx* 2 d)))
+        (r/Ok (start-point (gprun-bases s) lo hi (fx+ n 1) 0 (f64-vec-make d 0.0)))
+        (let* ((center (f64/ (sum-y y 0 0.0) (f64 n))) (stdev (moments y center 0 0.0))
+               (scale (if (f64= stdev 0.0) 1.0 stdev))
+               (z (standardize y center scale 0 (f64-vec-make n 0.0))))
+          (match (gp/gp-fit lim (gprun-kernel s) n data z 1.0e-10 1.0e-12)
+            ((r/Err e) (r/Err e))
+            ((r/Ok model) (choose-region s model data y (f64/ (f64- best center) scale))))))))
+
+  ;; Executes exactly one objective evaluation per budget unit, never using its value as an index.
+  (def- minimize-loop ((s GpRun) (data f64-vec) (y f64-vec) (best GpMinimum) (left i64)) -> (r/Result GpMinimum str)
+    (if (fx= left 0) (r/Ok best)
+      (match (next-point s data y (gpminimum-value best))
+        ((r/Err e) (r/Err e))
+        ((r/Ok x)
+         (let* ((u (unscale x (gprun-lo s) (gprun-hi s) 0 (f64-vec-make (f64-vec-len x) 0.0)))
+                (obj (gprun-objective s)) (v (obj u)) (n (fx+ (f64-vec-len y) 1)))
+           (if (not (and (k/gp-finite? v) (not (f64< v -1.0e100)) (not (f64> v 1.0e100))))
+             (r/Err "gp: nonfinite or out-of-range objective value")
+             (let ((b (if (or (fx= n 1) (f64< v (gpminimum-value best))) (make-gpminimum u v n)
+                        (make-gpminimum (gpminimum-point best) (gpminimum-value best) n))))
+               (minimize-loop s (append-vector data x) (append-value y v) b (fx- left 1)))))))))
+
+  ;; Minimizes a total pure objective, using a normalized box, Halton design and Matérn-5/2 Log-EI.
+  (def gp-bo-minimize ((lim k/GpLimits) (objective (fn (f64-vec) f64)) (lo f64-vec) (hi f64-vec)
+                          (steps int) (opt GpBoOptions)) -> (r/Result GpMinimum str)
+    (let ((d (f64-vec-len lo)) (n (narrow steps)))
+      (if (not (and (search-ok? lim opt lo hi) (fx> n 0) (fx<= n (narrow (k/gplimits-max-steps lim)))
+                    (k/gp-size-ok? lim n n) (k/gp-size-ok? lim n d) (k/gp-size-ok? lim 1 2)))
+        (r/Err "gp: invalid BO box or evaluation budget")
+        (match (k/gp-kernel lim 'matern52 d nil (f64-vec-from-list (list 0.0 -0.6931471805599453)))
+          ((r/Err e) (r/Err e))
+          ((r/Ok ker)
+           (let* ((u (f64-vec-make d 0.0)) (v (f64-vec-make d 1.0)) (empty (f64-vec-make 0 0.0))
+                  (b (prime-bases d 0 2 (i64-vec-make d 0))) (s (make-gprun lim ker lo hi opt u v b objective)))
+             (minimize-loop s empty empty (make-gpminimum u 0.0 0) n))))))))

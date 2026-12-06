@@ -1,0 +1,88 @@
+;;; Regression coverage for GP tuning and a cancellation-sensitive kernel derivative.
+(import result :as r)
+(import exp.gp_kernel :as k)
+(import exp.gp_fit :as g)
+(import exp.ml.math_pure :as m)
+
+;; Uses the same evenly spaced training design for each response-scale reproducer.
+(def- design ((n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (design n (fx+ i 1) (f64-vec-set out i (f64+ -1.0 (f64* 2.0 (f64/ (f64 i) (f64 (fx- n 1)))))))))
+
+;; Produces the high- and low-response-scale datasets without depending on a random seed.
+(def- targets ((x f64-vec) (scale f64) (alternating? bool) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len x)) out
+    (let* ((z (f64-vec-ref x i)) (e (if alternating? (if (fx= (fxand i 1) 0) 0.1 -0.1)
+                                   (f64* 0.1 (m/cos (f64* 7.0 z)))))
+           (v (f64* scale (f64+ (m/sin (f64* 3.0 z)) e))))
+      (targets x scale alternating? (fx+ i 1) (f64-vec-set out i v)))))
+
+;; Tests every accepted state for finite, monotone improvement.
+(def- monotone? ((t0 f64-vec) (i i64)) -> bool
+  (or (fx= i (f64-vec-len t0))
+      (and (k/gp-finite? (f64-vec-ref t0 i))
+           (not (f64< (f64-vec-ref t0 i) (f64-vec-ref t0 (fx- i 1))))
+           (monotone? t0 (fx+ i 1)))))
+
+;; Returns the measured LML gain, or a negative sentinel if fitting or trace validation fails.
+(def- gain ((x f64-vec) (y f64-vec) (log-variance f64) (noise f64) (steps i64)) -> f64
+  (let* ((lim (k/gp-limits-default)) (n (f64-vec-len y)))
+    (match (k/gp-kernel lim 'rbf 1 nil (f64-vec-from-list (list log-variance 0.0)))
+      ((r/Err _) -1.0)
+      ((r/Ok ker)
+       (match (g/gp-fit lim ker n x y noise 0.0)
+         ((r/Err _) -1.0)
+         ((r/Ok fit)
+          (match (g/gp-optimize-lml lim fit steps 1.0e-8)
+            ((r/Err _) -1.0)
+            ((r/Ok tuned)
+             (let ((a (g/gpfitresult-trace tuned)))
+               (if (monotone? a 1) (f64- (g/gpmodel-lml (g/gpfitresult-model tuned)) (g/gpmodel-lml fit)) -1.0))))))))))
+
+;; Exercises progress from a huge initial gradient, also with small valid initial noise.
+(def main-h1 () -> str
+  (let* ((x (design 12 0 (f64-vec-make 12 0.0))) (y (targets x 1.0e5 nil 0 (f64-vec-make 12 0.0)))
+         (a (gain x y 0.0 0.05 22)) (b (gain x y 0.0 1.0e-10 22)))
+    (cat (if (and (f64> a 1.0e9) (f64> b 1.0e9)) "H1_OK" "H1_FAIL") " gains=" (str a) "," (str b))))
+
+;; Checks both low-scale datasets and a wall-limited first probe with no possible strong Wolfe step.
+(def main-h2 () -> str
+  (let* ((x (design 20 0 (f64-vec-make 20 0.0))) (y (targets x 1.0e-6 t 0 (f64-vec-make 20 0.0)))
+         (z (design 12 0 (f64-vec-make 12 0.0))) (w (targets z 1.0e-6 nil 0 (f64-vec-make 12 0.0)))
+         (a (gain x y 0.0 0.05 20)) (b (gain z w 0.0 0.05 20)) (zero (f64-vec-make 1 0.0))
+         (wall (gain zero zero -20.0 (m/exp -23.99) 1)))
+    (cat (if (and (f64> a 100.0) (f64> b 85.0) (f64> wall 0.05)) "H2_OK" "H2_FAIL")
+      " gains=" (str a) "," (str b) "," (str wall))))
+
+;; Returns absolute relative error in a Gram log-shape derivative against a Decimal oracle.
+(def- rq-error ((log-shape f64) (x f64) (reference f64)) -> f64
+  (let ((lim (k/gp-limits-default)))
+    (match (k/gp-kernel lim 'rq 1 nil (f64-vec-from-list (list 0.0 0.0 log-shape)))
+      ((r/Err _) 1.0e99)
+      ((r/Ok ker)
+       (match (k/gp-gram-deriv lim ker 1 (f64-vec-make 1 0.0) 1 (f64-vec-make 1 x) 2)
+         ((r/Err _) 1.0e99)
+         ((r/Ok a) (let ((d (f64/ (f64- (f64-vec-ref a 0) reference) reference))) (if (f64< d 0.0) (f64- 0.0 d) d))))))))
+
+;; Reduces measured errors without coalescing an erroneous nonfinite value to zero.
+(def- max-error ((errors (list f64)) (acc f64)) -> f64
+  (if (null errors) acc
+    (let ((e (car errors)))
+      (cond ((not (k/gp-finite? e)) 1.0e99)
+        ((f64> e acc) (max-error (cdr errors) e))
+        (t (max-error (cdr errors) acc))))))
+
+;; Pins 100-digit Decimal references, including the upper end of the series interval.
+(def main-m3 () -> str
+  (let ((e (max-error (list (rq-error 13.815510557964274 0.00011 -1.83012498892773e-23)
+                            (rq-error 13.815510557964274 0.175 -1.1545481897780011e-10)
+                            (rq-error 24.0 0.00011 -6.908968066049528e-28)
+                            (rq-error 24.0 0.175 -4.358574842739074e-15)
+                            (rq-error 0.0 0.0447 -4.978840353100495e-7)) 0.0)))
+    (cat (if (f64< e 4.0e-15) "M3_OK" "M3_FAIL") " max_relative_error=" (str e))))
+
+;; Reports an exact, portable transcript after all three reproducer assertions pass.
+(def main () -> str
+  (let ((a (main-h1)) (b (main-h2)) (c (main-m3)))
+    (if (and (string-eq-at a 0 "H1_OK") (string-eq-at b 0 "H2_OK") (string-eq-at c 0 "M3_OK"))
+      "GP_BO_REVIEW_OK H1 H2 M3 ALL_TESTS_PASSED" (cat a " | " b " | " c))))
