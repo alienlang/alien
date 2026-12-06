@@ -52,6 +52,10 @@
        "(def fail () -> i64 (error \"wasm-test-trap\"))\n"
        "(def trap-in-arena () -> i64 (with-arena (let ((x (cons 1 2))) (error \"boom-in-arena\") (car x))))\n"
        "(def alloc-after ((n i64)) -> i64 (car (cons (+ n 1) (cons n nil))))\n"
+       "(def- nogc-sum ((xs any) (acc i64)) -> i64 (if (null xs) acc (nogc-sum (cdr xs) (+ acc (car xs)))))\n"
+       "(def nogc-mix ((n i64)) -> i64\n"
+       "  (let* ((a (list n (+ n 1) (+ n 2))) (s (nogc-sum a 0)) (b (cons s a)) (c (cons (nogc-sum b 0) b)))\n"
+       "    (+ (car c) (nogc-sum (cdr c) 0) (len c))))\n"
        "(def reenter-cstr ((s str)) -> i64 !ffi (host-reenter s))\n"
        "(def trap-big-cstr ((n i64)) -> i64 !ffi\n"
        "  (let* ((a (cat \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"))\n"
@@ -65,6 +69,7 @@
        "(export-c \"fails\" fail () -> i64)\n"
        "(export-c \"trap_in_arena\" trap-in-arena () -> i64)\n"
        "(export-c \"alloc_after\" alloc-after ((n i64)) -> i64)\n"
+       "(export-c \"nogc_mix\" nogc-mix ((n i64)) -> i64)\n"
        "(export-c \"reenter_cstr\" reenter-cstr ((s c-str)) -> i64)\n"
        "(export-c \"trap_big_cstr\" trap-big-cstr ((n i64)) -> i64)\n"))
 
@@ -154,6 +159,7 @@
   (cat "(extern-c host-reenter \"host_reenter\" ((n i64)) -> i64)\n"
        "(extern-c host-reenter-str \"host_reenter_str\" ((s c-str) (n i64)) -> i64)\n"
        "(def read-i64 ((p any)) -> any !ffi (ffi-read-i64 p 0))\n"
+       "(def read-i64-off ((p any)) -> any !ffi (ffi-read-i64 p 24))\n"
        "(def arena-read-i64 ((p any)) -> any !ffi (with-arena (ffi-read-i64 p 0)))\n"
        "(def write-i64 ((p any) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p 0 v) 0))\n"
        "(def mk-loop ((n i64) (acc any)) -> any (if (<= n 0) acc (mk-loop (- n 1) (cons n acc))))\n"
@@ -166,6 +172,7 @@
        "(def reenter ((n i64)) -> i64 !ffi (with-arena (let ((xs (list n n))) (+ (len xs) (host-reenter n)))))\n"
        "(def reenter-str ((n i64)) -> i64 !ffi (with-arena (+ 1 (host-reenter-str \"" (w3-repeat "b" 2048 "") "\" n))))\n"
        "(export-c \"c_read_i64\" read-i64 ((p c-ptr)) -> i64)\n"
+       "(export-c \"c_read_i64_off\" read-i64-off ((p c-ptr)) -> i64)\n"
        "(export-c \"c_arena_read_i64\" arena-read-i64 ((p c-ptr)) -> i64)\n"
        "(export-c \"c_write_i64\" write-i64 ((p c-ptr) (v i64)) -> i64)\n"
        "(export-c \"c_mk_list\" mk-list ((n i64)) -> i64)\n"
@@ -199,6 +206,12 @@
        "    }\n"
        "    assert.equal(e.c_write_i64(memLen() - 8, 77n), 0n); assert.equal(lastErr(), '');\n"
        "    assert.equal(e.c_read_i64(memLen() - 8), 77n); assert.equal(lastErr(), '');\n"
+       "    assert.equal(e.c_read_i64_off(memLen() - 32), 77n); assert.equal(lastErr(), '');\n"
+       "    for (const p of [memLen() - 31, memLen() - 25, 8, 4096 - 25]) {\n"
+       "      assert.equal(e.c_read_i64_off(p), 0n, 'offset read at ' + p);\n"
+       "      assert(lastErr().includes('Memory access out of bounds'), lastErr());\n"
+       "    }\n"
+       "    e.c_read_i64_off(4096 - 24); assert.equal(lastErr(), '');\n"
        "    hostMode = 'read-oob';\n"
        "    for (let i = 0; i < 4000; i++) { assert.equal(e.c_reenter(5n), 2n); assert.equal(e.c_mk_list(10n), 10n); }\n"
        "    assert.equal(u64(AD), 0n);\n"
@@ -415,6 +428,7 @@
        "  const gcBefore = e.alien_wasm_gc_stress_count();\n"
        "  assert.equal(e.alloc_after(41n), 42n);\n"
        "  assert(e.alien_wasm_gc_stress_count() > gcBefore);\n"
+       "  for (let i=0n; i<200n; i++) assert.equal(e.nogc_mix(i), 12n*i+17n);\n"
        "  assert.equal(e.nbytes(p,q),5n); assert(e.alien_wasm_gc_stress_count()>0n);\n"
        "} else {\n"
        "  if (wasiMode) {\n"
@@ -549,6 +563,7 @@
     (write-file unsupported-try "(def xa-cli-main () !try (xa-try (lambda () (error \"no wasm try\"))) 0)")
     (write-file js (w3-js))
     (w3-ok "encoder build" (sys-exec (list "./build/alien-compiler" "--call" "xa-obj-wasm-selftest-cli" "--" (cat dir "/encoder.wasm")) ""))
+    (print (w3-ok "post-pass self-test" (sys-exec (list "./build/alien-compiler" "--call" "xa-obj-wasm-pp-selftest-cli") "")))
     (w3-ok "native O1 build" (sys-exec (list "./build/alien" "--file" src "-O1" "--out-elf" native1) ""))
     (w3-ok "native O2 build" (sys-exec (list "./build/alien" "--file" src "-O2" "--out-elf" native2) ""))
     (let ((want (w3-ok "native O1 run" (sys-exec (list native1) ""))))
