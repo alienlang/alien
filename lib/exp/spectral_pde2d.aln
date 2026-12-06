@@ -1,0 +1,199 @@
+;;; Rectangular periodic Fourier collocation for vorticity and phase-field equations.
+;;; Row-major fields: x varies fastest; both directions are independently radix-2.
+
+(module exp.spectral_pde2d
+  (export spde-ns2d-run spde-ns2d-velocity spde-ch2d-run spde-ac2d-run
+          spde-ns2d-energy-enstrophy spde-ch2d-free-energy)
+  (import exp.fft :as fft)
+  (import exp.spectral_etd :as e)
+  (import result :as r)
+
+  ;; Preserve the error payload when the enclosing success type differs from the operation's.
+  (defmacro ok-let (bindings body)
+    (let ((go (lambda (self xs)
+                (if (null xs) body
+                  (list 'match (nth 1 (car xs))
+                    (list (list 'r/Err 'spde-error) (list 'r/Err 'spde-error))
+                    (list (list 'r/Ok (car (car xs))) (self self (cdr xs))))))))
+      (go go bindings)))
+
+  (type Cv fft/ComplexVec)
+  (type Limit e/SpectralPdeLimits)
+
+  ;; Narrow only dimensions and step counts already accepted by the limit predicates.
+  (def- fixed ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Cache representable physical geometry after checking integer budgets.
+  (struct Grid (nx i64) (ny i64) (n i64) (sx f64) (sy f64) (lx f64) (ly f64))
+
+  ;; Construct the geometry only when its complete Fourier Laplacian is representable.
+  (def- geometry ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (lim Limit)) -> (r/Result Grid str)
+    (if (not (and (e/spde-shape? nx ny lim) (fixnump ny) (fx>= ny 4) (e/spde-period? lx) (e/spde-period? ly)))
+      (r/Err "spectral PDE: invalid rectangular grid or domain")
+      (let* ((w (fixed nx)) (h (fixed ny)) (n (fx* w h))
+             (sx (f64/ 6.283185307179586 lx)) (sy (f64/ 6.283185307179586 ly))
+             (kx (f64* sx (f64 (fx/ w 2)))) (ky (f64* sy (f64 (fx/ h 2)))))
+        (if (and (fx= n (len u)) (e/spde-finite-vector? u)
+                 (f64> (f64* sx sx) 0.0) (f64> (f64* sy sy) 0.0)
+                 (e/spde-finite? (f64+ (f64* kx kx) (f64* ky ky))))
+          (r/Ok (make-grid w h n sx sy lx ly))
+          (r/Err "spectral PDE: field length, non-finite field, or unrepresentable wavenumber")))))
+
+  ;; Translate a natural FFT index to a signed wavenumber without changing Nyquist k^2.
+  (def- wave ((i i64) (n i64) (s f64)) -> f64
+    (f64* s (f64 (if (fx< i (fx/ n 2)) i (fx- i n)))))
+
+  ;; Strict 2/3 (quadratic) or 1/2 (cubic) cutoff, with no aliases at equality.
+  (def- keep? ((i i64) (n i64) (degree i64)) -> bool
+    (fx< (fx* (fx+ degree 1) (if (fx< i (fx/ n 2)) i (fx- n i))) n))
+
+  ;; Wave stores both first derivatives and the nonnegative Laplacian symbol for the Poisson solve.
+  (struct Wave (kx f64-vec) (ky f64-vec) (k2 f64-vec) (mask f64-vec))
+
+  ;; Construct the wave diagonals and choose zero for an unpaired Nyquist first derivative.
+  (def- waves-loop ((g Grid) (degree i64) (j i64) (x !f64-vec) (y !f64-vec) (z !f64-vec) (mask !f64-vec)) -> Wave
+    (if (fx= j (grid-n g)) (make-wave x y z mask)
+      (let* ((nx (grid-nx g)) (ny (grid-ny g)) (ix (fxmod j nx)) (iy (fx/ j nx))
+             (kx (wave ix nx (grid-sx g))) (ky (wave iy ny (grid-sy g)))
+             (k2 (f64+ (f64* kx kx) (f64* ky ky)))
+             (m (if (and (keep? ix nx degree) (keep? iy ny degree)) 1.0 0.0)))
+        (waves-loop g degree (fx+ j 1)
+          (put x j (if (fx= ix (fx/ nx 2)) 0.0 kx)) (put y j (if (fx= iy (fx/ ny 2)) 0.0 ky))
+          (put z j k2) (put mask j m)))))
+
+  ;; Allocate independent diagonals only after the field and geometry have passed validation.
+  (def- waves ((g Grid) (degree i64)) -> Wave
+    (let ((n (grid-n g)))
+      (waves-loop g degree 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+
+  ;; Convert to the FFT module's rectangular shape at the transform boundary.
+  (def- transform ((g Grid) (v Cv) (inverse? bool)) -> (r/Result Cv str)
+    (ok-let ((m (fft/complex-matrix-new (grid-ny g) (grid-nx g) (fft/complexvec-re v) (fft/complexvec-im v)))
+             (s (if inverse? (fft/ifft2 m) (fft/fft2 m))))
+      (fft/complex-vec-new (fft/complexmatrix-re s) (fft/complexmatrix-im s))))
+
+  ;; Prepare the real initial field without assuming any Hermitian layout in memory.
+  (def- forward-real ((g Grid) (u f64-vec)) -> (r/Result Cv str)
+    (ok-let ((v (fft/complex-vec-from-real u))) (transform g v nil)))
+
+  ;; Apply a real Fourier multiplier with checked output lanes.
+  (def- times-real ((v Cv) (w f64-vec)) -> (r/Result Cv str)
+    (fft/complex-vec-new (f64-vec-mul (fft/complexvec-re v) w) (f64-vec-mul (fft/complexvec-im v) w)))
+
+  ;; Pack two Hermitian derivative spectra so the real and imaginary IFFT outputs are Dx and Dy.
+  (def- gradients ((g Grid) (v Cv) (x f64-vec) (y f64-vec)) -> (r/Result Cv str)
+    (let* ((a (fft/complexvec-re v)) (b (fft/complexvec-im v))
+           (re (f64-vec-scale (f64-vec-add (f64-vec-mul b x) (f64-vec-mul a y)) -1.0))
+           (im (f64-vec-add (f64-vec-mul a x) (f64-vec-scale (f64-vec-mul b y) -1.0))))
+      (ok-let ((w (fft/complex-vec-new re im))) (transform g w t))))
+
+  ;; Cache the exact Poisson multipliers and keep the zero mode velocity at zero.
+  (def- poisson-axis ((k f64-vec) (k2 f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (poisson-axis k k2 (fx+ i 1) n (put out i (f64/ (at k i) (at k2 i))))))
+
+  ;; Compute the vorticity Jacobian with two inverse transforms and one forward transform.
+  (def- ns-rhs ((g Grid) (w Wave) (px f64-vec) (py f64-vec) (omega Cv)) -> (r/Result Cv str)
+    (ok-let ((dw (gradients g omega (wave-kx w) (wave-ky w))) (dp (gradients g omega px py))
+             (j (forward-real g
+                  (f64-vec-add (f64-vec-mul (fft/complexvec-re dp) (fft/complexvec-im dw))
+                    (f64-vec-scale (f64-vec-mul (fft/complexvec-im dp) (fft/complexvec-re dw)) -1.0)))))
+      (times-real j (wave-mask w))))
+
+  ;; Set the advection DC multiplier to zero exactly, rather than trusting discrete cancellations.
+  (def- ns-mask ((w Wave) (n i64)) -> f64-vec
+    (let ((m (wave-mask w)))
+      (f64-vec-add m (put (f64-vec-make n 0.0) 0 -1.0))))
+
+  ;; Integrate projected vorticity with the same ETD stages used by the 1D equations.
+  (def- integrate2 ((u f64-vec) (g Grid) (w Wave) (symbol f64-vec) (dt f64) (steps int) (lim Limit)
+                    (rhs (fn (Cv) (r/Result Cv str)))) -> (r/Result f64-vec str)
+    (ok-let ((start (forward-real g u)) (v (times-real start (wave-mask w)))
+             (end (e/spde-etd-integrate v symbol (f64-vec-make (grid-n g) 0.0) dt steps lim rhs))
+             (out (transform g end t)))
+      (r/Ok (fft/complexvec-re out))))
+
+  ;; Solve unforced vorticity dynamics on a doubly periodic rectangle, preserving its mean.
+  (def spde-ns2d-run ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (nu f64) (dt f64) (steps int) (lim Limit)) -> (r/Result f64-vec str)
+    (if (not (and (e/spde-steps? steps lim) (e/spde-positive? dt) (e/spde-finite? nu) (not (f64< nu 0.0))))
+      (r/Err "spectral PDE: invalid viscosity, time step, or work budget")
+      (ok-let ((g (geometry u nx ny lx ly lim)))
+        (if (fx= (fixed steps) 0) (r/Ok u)
+          (let* ((w (waves g 2)) (n (grid-n g)) (k2 (wave-k2 w)) (m (ns-mask w n))
+                 (x (poisson-axis (wave-kx w) k2 1 n (f64-vec-make n 0.0)))
+                 (y (poisson-axis (wave-ky w) k2 1 n (f64-vec-make n 0.0)))
+                 (adv (make-wave (wave-kx w) (wave-ky w) k2 m)))
+            (integrate2 u g w (f64-vec-scale (f64-vec-mul k2 (wave-mask w)) (f64- 0.0 nu)) dt steps lim
+              (lambda ((v Cv)) -> (r/Result Cv str) (ns-rhs g adv x y v))))))))
+
+  ;; Convert vorticity to the two sampled velocity components (psi_y, -psi_x).
+  (def spde-ns2d-velocity ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (lim Limit)) -> (r/Result (pair f64-vec f64-vec) str)
+    (ok-let ((g (geometry u nx ny lx ly lim)) (v (forward-real g u)))
+      (let* ((w (waves g 2)) (n (grid-n g)) (k2 (wave-k2 w))
+             (x (poisson-axis (wave-kx w) k2 1 n (f64-vec-make n 0.0)))
+             (y (poisson-axis (wave-ky w) k2 1 n (f64-vec-make n 0.0))))
+        (ok-let ((dp (gradients g v x y)))
+          (r/Ok (cons (fft/complexvec-im dp) (f64-vec-scale (fft/complexvec-re dp) -1.0)))))))
+
+  ;; Do not evaluate the linear symbol at discarded modes: even an unrepresentable dead mode has zero amplitude.
+  (def- phase-symbol ((k2 f64-vec) (mask f64-vec) (eps f64) (ch? bool) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((l (if (f64= (at mask i) 0.0) 0.0
+                 (let* ((a (at k2 i)) (s (f64* eps (f64sqrt a))) (b (f64- 1.0 (f64* s s))))
+                   (if ch? (f64* a b) b)))))
+        (phase-symbol k2 mask eps ch? (fx+ i 1) n (put out i l)))))
+
+  ;; The cubic reaction is projected before differentiation; CH's zero mode is exactly frozen.
+  (def- phase-rhs ((g Grid) (mult f64-vec) (v Cv)) -> (r/Result Cv str)
+    (ok-let ((u (transform g v t))
+             (z (let ((a (fft/complexvec-re u))) (forward-real g (f64-vec-mul a (f64-vec-mul a a))))))
+      (times-real z mult)))
+
+  ;; Share the validated cubic pseudospectral path between conserved and nonconserved evolution.
+  (def- phase-run ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (eps f64) (dt f64) (steps int) (lim Limit) (ch? bool)) -> (r/Result f64-vec str)
+    (if (not (and (e/spde-steps? steps lim) (e/spde-positive? dt) (e/spde-positive? eps)))
+      (r/Err "spectral PDE: invalid interface width, time step, or work budget")
+      (ok-let ((g (geometry u nx ny lx ly lim)))
+        (if (fx= (fixed steps) 0) (r/Ok u)
+          (let* ((w (waves g 3)) (n (grid-n g)) (k2 (wave-k2 w)) (mask (wave-mask w))
+                 (symbol (phase-symbol k2 mask eps ch? 0 n (f64-vec-make n 0.0)))
+                 (mult (f64-vec-scale (if ch? (f64-vec-mul k2 mask) mask) -1.0)))
+            (integrate2 u g w symbol dt steps lim (lambda ((v Cv)) -> (r/Result Cv str) (phase-rhs g mult v))))))))
+
+  ;; Integrate mass-conserving Cahn-Hilliard with an exact fourth-order linear factor.
+  (def spde-ch2d-run ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (eps f64) (dt f64) (steps int) (lim Limit)) -> (r/Result f64-vec str)
+    (phase-run u nx ny lx ly eps dt steps lim t))
+
+  ;; Integrate Allen-Cahn reaction-diffusion with the same projected cubic term.
+  (def spde-ac2d-run ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (eps f64) (dt f64) (steps int) (lim Limit)) -> (r/Result f64-vec str)
+    (phase-run u nx ny lx ly eps dt steps lim nil))
+
+  ;; The trapezoidal sum is the exact integral of products within the resolved Fourier basis.
+  (def- cell-area ((g Grid)) -> f64
+    (f64* (f64/ (grid-lx g) (f64 (grid-nx g))) (f64/ (grid-ly g) (f64 (grid-ny g)))))
+
+  ;; Return integrated kinetic energy and enstrophy, in that order, including any DC enstrophy.
+  (def spde-ns2d-energy-enstrophy ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (lim Limit)) -> (r/Result (pair f64 f64) str)
+    (ok-let ((vel (spde-ns2d-velocity u nx ny lx ly lim)))
+      (let* ((factor (f64* 0.5 (f64* (f64/ lx (f64 (fixed nx))) (f64/ ly (f64 (fixed ny))))))
+             (a (car vel)) (b (cdr vel))
+             (energy (f64* factor (f64+ (f64-vec-dot a a) (f64-vec-dot b b))))
+             (enstrophy (f64* factor (f64-vec-dot u u))))
+        (if (and (e/spde-finite? energy) (e/spde-finite? enstrophy)) (r/Ok (cons energy enstrophy))
+          (r/Err "spectral PDE: energy or enstrophy overflow")))))
+
+  ;; Parseval gradient square, normalized before squaring the Fourier amplitudes.
+  (def- grad-square ((v Cv) (k2 f64-vec) (scale f64) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let* ((a (f64* scale (at (fft/complexvec-re v) i))) (b (f64* scale (at (fft/complexvec-im v) i))))
+        (grad-square v k2 scale (fx+ i 1) n (f64+ sum (f64* (at k2 i) (f64+ (f64* a a) (f64* b b))))))))
+
+  ;; Return the Ginzburg-Landau free energy with a Parseval gradient and periodic trapezoidal potential.
+  (def spde-ch2d-free-energy ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (eps f64) (lim Limit)) -> (r/Result f64 str)
+    (if (not (e/spde-positive? eps)) (r/Err "spectral PDE: invalid interface width")
+      (ok-let ((g (geometry u nx ny lx ly lim)) (v (forward-real g u)))
+        (let* ((n (grid-n g)) (d (f64-vec-add (f64-vec-mul u u) (f64-vec-make n -1.0)))
+               (a (cell-area g)) (potential (f64* (f64* a 0.25) (f64-vec-dot d d)))
+               (grad (grad-square v (wave-k2 (waves g 3)) (f64/ eps (f64 n)) 0 n 0.0))
+               (energy (f64+ potential (f64* (f64* 0.5 (f64* a (f64 n))) grad))))
+          (if (e/spde-finite? energy) (r/Ok energy) (r/Err "spectral PDE: free energy overflow")))))))
