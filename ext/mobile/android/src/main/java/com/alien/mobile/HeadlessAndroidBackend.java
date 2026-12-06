@@ -3,8 +3,10 @@ package com.alien.mobile;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -79,6 +81,17 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         public boolean committedChecked;
         public int restoreCount;
 
+        /* Wave 3 IMAGE post-commit request tracking & accessibility state */
+        public long imageRequestGen;
+        public AlienImageLruCache.Key committedImageKey;
+        public AlienImageLruCache.Key pendingImageKey;
+        public boolean imageDirty;
+        public String displayedImageSource = "";
+        public int imageFit;
+        public int imageAspectQ4;
+        public boolean refreshing;
+        public int navTransition;
+
         HeadlessNode(long id, int kind) {
             this.id = id;
             this.kind = kind;
@@ -107,6 +120,21 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     private TextSubmitListener textSubmitListener;
     private ToggleListener toggleListener;
     private DismissModalListener dismissModalListener;
+    private LongPressListener longPressListener;
+    private SwipeListener swipeListener;
+    private RefreshListener refreshListener;
+
+    /* Wave 3 headless state: bounded image cache, policy, transitions & focus announcements */
+    private int profile = AmProtocol.PROFILE_LEGACY_V1;
+    private int imageDisplayScaleQ4 = AmProtocol.AM_SCALE_Q4_MIN;
+    private long imagePolicyGen = 1L;
+    private final Set<String> imageAllowedHosts = new HashSet<String>();
+    private final Set<String> imageAllowedPaths = new HashSet<String>();
+    private AlienImageLruCache imageCache = new AlienImageLruCache();
+    private long imageJobsAdmittedCount = 0L;
+    private AlienNavTransition.TransitionPlan lastTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+    private long pendingFocusRootId = 0L;
+    private final List<Long> committedFocusAnnouncements = new ArrayList<Long>();
 
     /* Test fault-injection & reentrancy hooks */
     private int failAfterMutations = -1;
@@ -141,6 +169,111 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override
     public void setDismissModalListener(DismissModalListener listener) {
         this.dismissModalListener = listener;
+    }
+
+    @Override
+    public void setLongPressListener(LongPressListener listener) {
+        this.longPressListener = listener;
+    }
+
+    @Override
+    public void setSwipeListener(SwipeListener listener) {
+        this.swipeListener = listener;
+    }
+
+    @Override
+    public void setRefreshListener(RefreshListener listener) {
+        this.refreshListener = listener;
+    }
+
+    @Override
+    public void setProfile(int profile) {
+        this.profile = profile;
+    }
+
+    public int getProfile() {
+        return profile;
+    }
+
+    public AlienImageLruCache getImageCache() {
+        return imageCache;
+    }
+
+    public long getImageJobsAdmittedCount() {
+        return imageJobsAdmittedCount;
+    }
+
+    public AlienNavTransition.TransitionPlan getLastTransitionPlan() {
+        return lastTransitionPlan;
+    }
+
+    public List<Long> getCommittedFocusAnnouncements() {
+        return Collections.unmodifiableList(committedFocusAnnouncements);
+    }
+
+    /** Configure immutable HTTPS allowlist for Wave 3 headless image tests (bumps policy generation). */
+    public void configureImageHttpsAllowlist(Set<String> hosts, Set<String> exactPaths, int scaleQ4) {
+        imageAllowedHosts.clear();
+        imageAllowedPaths.clear();
+        if (hosts != null) imageAllowedHosts.addAll(hosts);
+        if (exactPaths != null) imageAllowedPaths.addAll(exactPaths);
+        imageDisplayScaleQ4 = AlienInsetsTracker.clampScaleQ4(scaleQ4);
+        imagePolicyGen++;
+        imageCache.purgeIncompatiblePolicy(imagePolicyGen);
+    }
+
+    public boolean isImageSourceAllowed(String canonicalSource) {
+        if (canonicalSource == null || canonicalSource.isEmpty()) return false;
+        if (canonicalSource.startsWith(AlienImageUriValidator.BUNDLE_SCHEME)) {
+            return AlienImageUriValidator.parseBundleUri(canonicalSource) != null;
+        }
+        String[] hp = AlienImageUriValidator.parseHttpsImage(canonicalSource);
+        if (hp == null) return false;
+        return imageAllowedHosts.contains(hp[0])
+            && (imageAllowedPaths.isEmpty() || imageAllowedPaths.contains(hp[1]));
+    }
+
+    /** Resolve Wave 3 accessibility semantics for a mounted headless node. */
+    public AlienAccessibility.Semantics getResolvedAccessibility(long nodeId) {
+        HeadlessNode n = nodes.get(nodeId);
+        if (n == null) return null;
+        Integer en = n.intProps.get(AmProtocol.PROP_ENABLED);
+        boolean enabled = (en == null || en.intValue() != 0);
+        Integer tr = n.intProps.get(AmProtocol.PROP_A11Y_TRAITS);
+        int traits = (tr != null) ? tr.intValue() : 0;
+        String label = n.strProps.get(AmProtocol.PROP_A11Y_LABEL);
+        String role = n.strProps.get(AmProtocol.PROP_A11Y_ROLE);
+        return AlienAccessibility.resolve(n.kind, label, role, traits, enabled);
+    }
+
+    /** True if this node or any ancestor carries the A11Y_TRAIT_HIDDEN bit. */
+    public boolean isHiddenInAccessibilitySubtree(long nodeId) {
+        long cur = nodeId;
+        int depth = 0;
+        while (cur != 0L && depth <= AmProtocol.AM_MAX_TREE_DEPTH) {
+            HeadlessNode n = nodes.get(cur);
+            if (n == null) return true;
+            Integer tr = n.intProps.get(AmProtocol.PROP_A11Y_TRAITS);
+            if (tr != null && (tr.intValue() & AlienAccessibility.A11Y_TRAIT_HIDDEN) != 0) {
+                return true;
+            }
+            cur = n.parentId;
+            depth++;
+        }
+        return false;
+    }
+
+    /** True if this node is an accessibility stop in the current mounted tree. */
+    public boolean isNodeAccessibilityStop(long nodeId) {
+        if (isHiddenInAccessibilitySubtree(nodeId)) return false;
+        HeadlessNode n = nodes.get(nodeId);
+        if (n == null) return false;
+        AlienAccessibility.Semantics sem = getResolvedAccessibility(nodeId);
+        Long tap = n.eventHandlers.get(AmProtocol.EV_TAP);
+        Long tog = n.eventHandlers.get(AmProtocol.EV_TOGGLE);
+        return AlienAccessibility.isAccessibilityStop(n.kind, sem,
+            tap != null && tap.longValue() != 0L,
+            tog != null && tog.longValue() != 0L);
     }
 
     /** Inject a one-shot RuntimeException after N backend mutation calls. */
@@ -309,6 +442,70 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         return true;
     }
 
+    public boolean simulateLongPress(long nodeId) {
+        HeadlessNode n = nodes.get(nodeId);
+        if (n == null || longPressListener == null) return false;
+        Long h = n.eventHandlers.get(AmProtocol.EV_LONG_PRESS);
+        Long ep = n.eventEpochs.get(AmProtocol.EV_LONG_PRESS);
+        if (h == null || h.longValue() == 0L) return false;
+        longPressListener.onLongPress(n.id, h.longValue(), ep != null ? ep.longValue() : 1L);
+        return true;
+    }
+
+    public boolean simulateSwipe(long nodeId, int direction, int dxQ4, int dyQ4, int elapsedMs) {
+        HeadlessNode n = nodes.get(nodeId);
+        if (n == null || swipeListener == null) return false;
+        Long h = n.eventHandlers.get(AmProtocol.EV_SWIPE);
+        Long ep = n.eventEpochs.get(AmProtocol.EV_SWIPE);
+        if (h == null || h.longValue() == 0L) return false;
+        swipeListener.onSwipe(n.id, h.longValue(), direction, dxQ4, dyQ4, elapsedMs,
+            ep != null ? ep.longValue() : 1L);
+        return true;
+    }
+
+    public boolean simulateRefresh(long nodeId, int pullQ4) {
+        HeadlessNode n = nodes.get(nodeId);
+        if (n == null || refreshListener == null) return false;
+        Long h = n.eventHandlers.get(AmProtocol.EV_REFRESH);
+        Long ep = n.eventEpochs.get(AmProtocol.EV_REFRESH);
+        if (h == null || h.longValue() == 0L) return false;
+        refreshListener.onRefresh(n.id, h.longValue(), pullQ4, ep != null ? ep.longValue() : 1L);
+        return true;
+    }
+
+    /** Run synthetic touch samples through AlienGestureClassifier and dispatch the winning gesture. */
+    public AlienGestureClassifier.Result simulateGesture(long nodeId,
+                                                         AlienGestureClassifier.Sample[] samples,
+                                                         AlienGestureClassifier.NativeScrollAxis scrollAxis,
+                                                         boolean refreshOutstanding) {
+        HeadlessNode n = nodes.get(nodeId);
+        if (n == null) return AlienGestureClassifier.Result.NONE;
+        Integer en = n.intProps.get(AmProtocol.PROP_ENABLED);
+        boolean enabled = (en == null || en.intValue() != 0);
+        AlienGestureClassifier.Binding lp = makeGestureBinding(n, AmProtocol.EV_LONG_PRESS, enabled);
+        AlienGestureClassifier.Binding sw = makeGestureBinding(n, AmProtocol.EV_SWIPE, enabled);
+        AlienGestureClassifier.Binding rf = makeGestureBinding(n, AmProtocol.EV_REFRESH, enabled);
+        AlienGestureClassifier.Result r = AlienGestureClassifier.classify(
+            samples, lp, sw, rf, scrollAxis, n.committedScrollYQ4, refreshOutstanding || n.refreshing);
+        if (r.kind == AlienGestureClassifier.Kind.LONG_PRESS && longPressListener != null) {
+            longPressListener.onLongPress(n.id, lp.handlerId, lp.viewEpoch);
+        } else if (r.kind == AlienGestureClassifier.Kind.SWIPE && swipeListener != null) {
+            swipeListener.onSwipe(n.id, sw.handlerId, r.direction, (int) r.arg0, (int) r.arg2,
+                (int) r.elapsedMs, sw.viewEpoch);
+        } else if (r.kind == AlienGestureClassifier.Kind.REFRESH && refreshListener != null) {
+            refreshListener.onRefresh(n.id, rf.handlerId, (int) r.arg0, rf.viewEpoch);
+        }
+        return r;
+    }
+
+    private static AlienGestureClassifier.Binding makeGestureBinding(HeadlessNode n, int evKind, boolean enabled) {
+        Long h = n.eventHandlers.get(evKind);
+        if (h == null || h.longValue() == 0L) return null;
+        Long ep = n.eventEpochs.get(evKind);
+        return new AlienGestureClassifier.Binding(n.id, h.longValue(),
+            ep != null ? ep.longValue() : 1L, n.scrollBindIncarnation, enabled, true);
+    }
+
     /* ===================================================================== */
     /* AlienViewBackend Implementation                                       */
     /* ===================================================================== */
@@ -316,9 +513,123 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override
     public void clearAll() {
         mutationCount++;
+        for (HeadlessNode n : nodes.values()) {
+            cancelAndUnpinNodeImage(n);
+        }
+        if (profile == AmProtocol.PROFILE_WAVE3_V1) {
+            imageCache.tearDown();
+            imageCache = new AlienImageLruCache();
+        }
         nodes.clear();
         rootId = 0L;
         presentStack.clear();
+        lastTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+        pendingFocusRootId = 0L;
+    }
+
+    private void cancelAndUnpinNodeImage(HeadlessNode n) {
+        if (n == null || n.kind != AmProtocol.VIEW_IMAGE) return;
+        if (n.committedImageKey != null) {
+            imageCache.cancelInFlight(n.committedImageKey);
+            imageCache.releaseInFlight(n.committedImageKey, false, null);
+            imageCache.unpin(n.committedImageKey);
+            n.committedImageKey = null;
+        }
+        n.pendingImageKey = null;
+        n.imageDirty = false;
+        n.displayedImageSource = "";
+    }
+
+    private String resolveNodeCanonicalImageSource(HeadlessNode n) {
+        String uri = n.strProps.get(AmProtocol.PROP_IMAGE_URI);
+        if (uri != null && !uri.isEmpty()) {
+            return AlienImageUriValidator.canonicalImageCacheKey(uri);
+        }
+        String aid = n.strProps.get(AmProtocol.PROP_ASSET_ID);
+        if (aid != null && !aid.isEmpty()) {
+            return AlienImageUriValidator.canonicalBundleAssetKey(aid);
+        }
+        return null;
+    }
+
+    private void stageNodeImageCandidate(HeadlessNode n) {
+        if (profile != AmProtocol.PROFILE_WAVE3_V1 || n == null || n.kind != AmProtocol.VIEW_IMAGE) {
+            return;
+        }
+        String src = resolveNodeCanonicalImageSource(n);
+        int longSide = AlienImageLruCache.targetLongSide(n.wQ4, n.hQ4, imageDisplayScaleQ4);
+        AlienImageLruCache.Key nextKey = (src != null && longSide > 0)
+            ? new AlienImageLruCache.Key(src, longSide, imagePolicyGen) : null;
+        if (nextKey == null ? n.committedImageKey != null : !nextKey.equals(n.committedImageKey)) {
+            /* Pass 2 prepares candidate descriptor and stops displaying old source without starting I/O. */
+            n.displayedImageSource = "";
+            n.pendingImageKey = nextKey;
+            n.imageDirty = true;
+        }
+    }
+
+    @Override
+    public void onCandidateAborted() {
+        for (HeadlessNode n : nodes.values()) {
+            n.pendingImageKey = null;
+            n.imageDirty = false;
+        }
+        pendingFocusRootId = 0L;
+    }
+
+    @Override
+    public void onCommitPublished(long codeEpoch, long viewEpoch, long frameSeq) {
+        if (pendingFocusRootId != 0L) {
+            committedFocusAnnouncements.add(Long.valueOf(pendingFocusRootId));
+            pendingFocusRootId = 0L;
+        }
+        if (profile != AmProtocol.PROFILE_WAVE3_V1) return;
+        for (HeadlessNode n : nodes.values()) {
+            if (n.kind != AmProtocol.VIEW_IMAGE || !n.imageDirty) continue;
+            n.imageDirty = false;
+            AlienImageLruCache.Key oldKey = n.committedImageKey;
+            AlienImageLruCache.Key newKey = n.pendingImageKey;
+            n.pendingImageKey = null;
+            if (oldKey != null) {
+                imageCache.cancelInFlight(oldKey);
+                imageCache.releaseInFlight(oldKey, false, null);
+                imageCache.unpin(oldKey);
+            }
+            n.committedImageKey = newKey;
+            if (newKey == null || !isImageSourceAllowed(newKey.canonicalSource)) {
+                n.displayedImageSource = "";
+                continue;
+            }
+            n.imageRequestGen = imageCache.nextRequestGeneration();
+            AlienImageLruCache.Entry cached = imageCache.getCached(newKey);
+            if (cached != null) {
+                imageCache.pin(newKey);
+                n.displayedImageSource = newKey.canonicalSource;
+            } else {
+                long estBytes = AlienImageLruCache.rgba8Bytes(newKey.targetLongSide, newKey.targetLongSide);
+                if (estBytes > 0L && estBytes <= AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES) {
+                    if (imageCache.reserveInFlight(newKey, estBytes, 0, n.imageRequestGen)) {
+                        imageJobsAdmittedCount++;
+                    } else {
+                        imageCache.enqueueWaiting(newKey, n.imageRequestGen);
+                    }
+                }
+            }
+        }
+    }
+
+    /** Complete a headless in-flight image decode (for deterministic post-commit tests). */
+    public boolean completeHeadlessImageJob(long nodeId, AlienImageLruCache.Key key,
+                                            long expectedRequestGen, boolean success) {
+        HeadlessNode n = nodes.get(nodeId);
+        boolean committed = imageCache.releaseInFlight(key, success, success ? key.canonicalSource : null);
+        if (committed && n != null && key.equals(n.committedImageKey)
+                && n.imageRequestGen == expectedRequestGen) {
+            imageCache.pin(key);
+            n.displayedImageSource = key.canonicalSource;
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -360,6 +671,19 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     }
 
     @Override
+    public void presentStackWithTransition(PresentationEntry[] entries,
+                                           AlienNavTransition.TransitionPlan transition) {
+        presentStackEntries(entries);
+        this.lastTransitionPlan = (transition != null)
+            ? transition : AlienNavTransition.TransitionPlan.SNAP_NONE;
+        if (entries != null && entries.length > 0) {
+            pendingFocusRootId = entries[entries.length - 1].rootNodeId;
+        } else {
+            pendingFocusRootId = rootId;
+        }
+    }
+
+    @Override
     public void removeChild(long parentId, long childId) {
         recordMutation();
         HeadlessNode p = nodes.get(parentId);
@@ -375,7 +699,8 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override
     public void destroyView(long nodeId) {
         recordMutation();
-        nodes.remove(nodeId);
+        HeadlessNode dead = nodes.remove(nodeId);
+        cancelAndUnpinNodeImage(dead);
     }
 
     @Override
@@ -432,6 +757,14 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
                 n.intProps.put(propId, value);
                 if (n.kind == AmProtocol.VIEW_TOGGLE && propId == AmProtocol.PROP_CHECKED) {
                     n.committedChecked = (value != 0);
+                } else if (propId == AmProtocol.PROP_IMAGE_FIT) {
+                    n.imageFit = value;
+                } else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) {
+                    n.imageAspectQ4 = value;
+                } else if (propId == AmProtocol.PROP_REFRESHING) {
+                    n.refreshing = (value != 0);
+                } else if (propId == AmProtocol.PROP_NAV_TRANSITION) {
+                    n.navTransition = value;
                 }
             }
         }
@@ -450,6 +783,11 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
                 flushPendingTextPair(n);
             } else {
                 n.strProps.put(propId, text);
+                if (propId == AmProtocol.PROP_IMAGE_URI
+                        || propId == AmProtocol.PROP_ASSET_ID
+                        || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) {
+                    stageNodeImageCandidate(n);
+                }
             }
         }
     }
@@ -461,6 +799,15 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         if (n != null) {
             n.intProps.remove(propId);
             n.strProps.remove(propId);
+            if (propId == AmProtocol.PROP_REFRESHING) n.refreshing = false;
+            else if (propId == AmProtocol.PROP_NAV_TRANSITION) n.navTransition = 0;
+            else if (propId == AmProtocol.PROP_IMAGE_FIT) n.imageFit = 0;
+            else if (propId == AmProtocol.PROP_IMAGE_ASPECT_Q4) n.imageAspectQ4 = 0;
+            else if (propId == AmProtocol.PROP_IMAGE_URI
+                    || propId == AmProtocol.PROP_ASSET_ID
+                    || propId == AmProtocol.PROP_IMAGE_PLACEHOLDER) {
+                stageNodeImageCandidate(n);
+            }
         }
     }
 
@@ -497,6 +844,9 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             n.setFrameCalls++;
             if (n.kind == AmProtocol.VIEW_LAZY_LIST && n.listWindow != null) {
                 n.surfaceWidthQ4 = wQ4;
+            }
+            if (n.kind == AmProtocol.VIEW_IMAGE) {
+                stageNodeImageCandidate(n);
             }
         }
     }
