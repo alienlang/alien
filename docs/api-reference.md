@@ -428,14 +428,14 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2657) | `(f32-vec-dot-batch q fl dim stride ids off cnt out)` | `pure` | `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`. |
-| [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2685) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
-| [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2710) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
-| [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2602) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
-| [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2617) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
-| [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2634) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
-| [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2648) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending key order (all when `m >= k`); ends the search. |
-| [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2753) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
-| [`f32-vec-rng-select`](../src/xa_air_rt_w1_data.aln#L2872) | `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)` | `pure` | Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it. |
+| [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2686) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
+| [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2712) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
+| [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2606) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
+| [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2621) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
+| [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2638) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
+| [`f64-beam-sort`](../src/xa_air_rt_w1_data.aln#L2652) | `(f64-beam-sort s b m)` | `pure` | Put the `m` best results first in ascending key order (all when `m >= k`); ends the search. |
+| [`f32-beam-step`](../src/xa_air_rt_w1_data.aln#L2757) | `(f32-beam-step s b q fl stride ids off cnt skip sl)` | `pure` | One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over). |
+| [`f32-vec-rng-select`](../src/xa_air_rt_w1_data.aln#L2876) | `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)` | `pure` | Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it. |
 
 ### Packed 8-Wide AVX2 `i32-vec` (`9`)
 
@@ -518,9 +518,9 @@ Upstream xxHash (v0.8) XXH32 and XXH64 of bytes `start` to `end - 1` of a string
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2826) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
-| [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2831) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
-| [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2836) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
+| [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2828) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
+| [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2833) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
+| [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2838) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
 
 ### String Builder Integer Appends (`4`)
 

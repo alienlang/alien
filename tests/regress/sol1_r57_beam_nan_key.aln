@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R57: f64-beam-merge admitted every key while its result heap was not full, NaN included. NaN compares false both
+;; ways, so a NaN on top of the max-heap blocked every later admission (an exact top-2 over keys NaN 5 1 3 kept NaN
+;; and 5) and a NaN anywhere broke the heap orders (the candidate min-heap popped it first). A NaN key now ranks as
+;; +inf: the top-2 holds keys 1 and 3 (payloads 2 and 3), and the admitted candidates pop by key: 2 (payload 2), then
+;; 4 (payload 1), then the NaN one (payload 0; key 6 was never admitted past the two best).
+
+;; A 24-lane f64-vec with keys at lanes 0..3 and a beam block (k results, c candidates) at lane 8.
+(def- with-keys ((a f64) (b f64) (c f64) (d f64) (k i64) (cc i64)) -> f64-vec
+  (f64-beam-reset (f64-vec-from-list (list a b c d 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                  8 k cc))
+
+;; Payload of the best candidate after n pops of the beam at lane 8 (k = 2: candidates start at lane 16).
+(def- top-after ((s f64-vec) (n i64)) -> f64
+  (if (= n 0) (f64-vec-ref s 17) (top-after (f64-beam-pop s 8) (- n 1))))
+
+(def main ()
+  (let* ((nan (f64/ 0.0 0.0))
+         (r (f64-beam-sort (f64-beam-merge (with-keys nan 5.0 1.0 3.0 2 0) 0 (i32-vec-make 0 0) 0 4 8 (u8-vec-make 0 0)) 8 2))
+         (c (f64-beam-merge (with-keys nan 4.0 2.0 6.0 2 4) 0 (i32-vec-make 0 0) 0 4 8 (u8-vec-make 0 0))))
+    (list (list (f64-vec-ref r 12) (f64-vec-ref r 13) (f64-vec-ref r 14) (f64-vec-ref r 15))
+          (list (top-after c 0) (top-after c 1) (top-after c 2) (top-after c 3)))))

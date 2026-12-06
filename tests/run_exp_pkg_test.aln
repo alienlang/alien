@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|vector] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -149,7 +149,13 @@
 ;;;         (tests/exp_audio_regress_test.aln, every mode and AArch64), the float WAV heap bound
 ;;;         (tests/exp_audio_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB) and the bit-exact libFLAC/libsndfile
 ;;;         oracle (tests/exp_audio_oracle_test.aln: corpus generated once with the flac CLI and Python soundfile, then
-;;;         checked in every mode and on AArch64; [SKIP] without both tools).
+;;;         checked in every mode and on AArch64; [SKIP] without both tools), plus the R57 sync-scan limit regression
+;;;         (tests/exp_audio_r57_regress_test.aln, every mode and AArch64) and its heap bound
+;;;         (tests/exp_audio_r57_mem_test.aln: 2M minimal frames rejected at the sample limit, PEAK_LIVE <= 96 MiB).
+;;;   vector   exp.db.vector: the pure suite (tests/db/vector_test.aln, --caps none) and the SIMD builtin trap checks
+;;;         (tests/db/vector_oob_test.aln) in every mode, and the R57 regressions (tests/exp_vector_r57_regress_test.aln:
+;;;         IVF-SQ8 NaN / range / k bounds, NaN keys in flat and HNSW search, lossless AVEC codec) in every mode and
+;;;         AArch64 -O2 under qemu-aarch64.
 ;;;   tsdb     exp.tsdb Gorilla time-series store: zero-caps strict compile checks of every lib/exp/tsdb*.aln module,
 ;;;         the bit-exact codec and engine-model suite (--strict-types --caps none, golden digests pinning every mode)
 ;;;         and the review regression suite (--caps io,try) in every mode and AArch64 -O2 under qemu-aarch64, the
@@ -2380,7 +2386,24 @@
     (run-caps-a64 repo-dir alien tmp-dir "exp_audio_regress" "tests/exp_audio_regress_test.aln" "io,try")
     (run-peak-live-modes repo-dir alien "exp_audio 6M-sample float WAV decode PEAK_LIVE <= 128 MiB" "tests/exp_audio_mem_test.aln"
       (list "--strict-types" "--caps" "none") "AUDIO_MEM_OK" 134217728 (list 'o1 'o2 'o2gc))
+    (run-modes repo-dir alien "exp_audio_r57 FLAC sync scan stops at the decoder limits" "tests/exp_audio_r57_regress_test.aln"
+      (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_audio_r57" "tests/exp_audio_r57_regress_test.aln" "io,try")
+    (run-peak-live-modes repo-dir alien "exp_audio_r57 2M-frame FLAC rejected at the limit, PEAK_LIVE <= 96 MiB"
+      "tests/exp_audio_r57_mem_test.aln" (list "--strict-types" "--caps" "none") "AUDIO_R57_MEM_OK" 100663296 (list 'o1 'o2 'o2gc))
     (run-audio-oracle repo-dir alien tmp-dir)))
+
+;; Section vector: the exp.db.vector pure suite and builtin trap checks in every mode, and the R57 regressions in every
+;; mode and on AArch64.
+(def run-vector ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-modes-call repo-dir alien "exp.db.vector suite --strict-types --caps none" "tests/db/vector_test.aln"
+      (list "--strict-types" "--caps" "none") "suite" nil "VECTOR_SUITE_OK" (all-modes))
+    (run-modes repo-dir alien "exp.db.vector SIMD builtin trap checks" "tests/db/vector_oob_test.aln"
+      (list "--strict-types" "--caps" "io,try") "All vector builtin OOB checks PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_vector_r57 regressions" "tests/exp_vector_r57_regress_test.aln"
+      (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_vector_r57" "tests/exp_vector_r57_regress_test.aln" "io,try")))
 
 ;; Checks that one exp.search / exp.bm25 / exp.hnsw module compiles with --caps none --strict-types -O2.
 (def- search-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -2587,8 +2610,9 @@
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
          (t63 (if (or all-p (equal section "tsdb")) (run-tsdb repo-dir alien tmp-dir t62) t62))
          (t64 (if (or all-p (equal section "search")) (run-search repo-dir alien tmp-dir t63) t63))
-         (t65 (if (or all-p (equal section "geo")) (run-geo repo-dir alien tmp-dir t64) t64)))
-    (if (or all-p (equal section "xlsx")) (run-xlsx repo-dir alien tmp-dir t65) t65)))
+         (t65 (if (or all-p (equal section "geo")) (run-geo repo-dir alien tmp-dir t64) t64))
+         (t66 (if (or all-p (equal section "xlsx")) (run-xlsx repo-dir alien tmp-dir t65) t65)))
+    (if (or all-p (equal section "vector")) (run-vector repo-dir alien tmp-dir t66) t66)))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
 (def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -2709,7 +2733,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "vector"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -2781,7 +2805,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|vector] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

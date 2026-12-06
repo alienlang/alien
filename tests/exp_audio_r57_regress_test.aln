@@ -1,0 +1,92 @@
+;;; tests/exp_audio_r57_regress_test.aln -- R57 regression for exp.flac: the decoder's sync scan stops at the limits
+;;; The FLAC sync scan used to build a frame record for every frame of the input and only then compared the frames'
+;;; sample count with the AudioLimits, so a stream of minimal frames grew the record list with the input (4M frames in
+;;; 54 MB peaked at 520 MB live before "sample count exceeds limit"; tests/exp_audio_r57_mem_test.aln bounds that).
+;;; A stream that exceeds the limits now fails with the limit error before the scan reaches a damaged frame past the
+;;; limit, which the old full scan reported instead (each check below fails on 6580ecc36).
+;;; Run: alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/exp_audio_r57_regress_test.aln --run main
+
+(import result :as res)
+(import exp.flac_crc :as fc)
+(import exp.audio_pcm :as pcm)
+(import exp.audio :as audio)
+
+;; Big-endian n-byte encoding of v.
+(def- be ((v i64) (n i64)) -> str
+  (be-loop v n (strbuf-new n)))
+
+;; Appends the k low bytes of v, most significant first.
+(def- be-loop ((v i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (be-loop v (fx- k 1) (strbuf-push-byte! sb (fxand (fxshr v (fx* 8 (fx- k 1))) 255)))))
+
+;; The continuation byte of n holding bits [6k, 6k + 6).
+(def- cont ((n i64) (k i64)) -> str
+  (bytes-byte (fxor 128 (fxand (fxshr n (fx* 6 k)) 63))))
+
+;; RFC 9639 coded (UTF-8 style) frame number n, up to 2^21 - 1.
+(def- coded ((n i64)) -> str
+  (cond ((fx< n 128) (bytes-byte n))
+        ((fx< n 2048) (cat (bytes-byte (fxor 192 (fxshr n 6))) (cont n 0)))
+        ((fx< n 65536) (cat (bytes-byte (fxor 224 (fxshr n 12))) (cont n 1) (cont n 0)))
+        (t (cat (bytes-byte (fxor 240 (fxshr n 18))) (cont n 2) (cont n 1) (cont n 0)))))
+
+;; Frame i of a fixed 192-sample-block stream (rate and depth from STREAMINFO) with one CONSTANT 8-bit subframe;
+;; bad flips the low bit of its CRC-16.
+(def- frame ((i i64) (t8 i64-vec) (tb i64-vec) (bad bool)) -> str
+  (let* ((h0 (cat (bytes-byte 255) (bytes-byte 248) (bytes-byte 16) (bytes-byte 0) (coded i)))
+         (f (cat h0 (bytes-byte (fc/crc8-with t8 h0 0 (len h0))) (bytes-byte 0) (bytes-byte 0))))
+    (cat f (be (fxxor (fc/crc16 tb f 0 (len f)) (if bad 1 0)) 2))))
+
+;; fLaC and a last STREAMINFO block: 192-sample blocks, 44.1 kHz mono 8-bit, total samples and MD5 unknown.
+(def- stream-head () -> str
+  (cat "fLaC" (bytes-byte 128) (be 34 3) (be 192 2) (be 192 2) (be 0 3) (be 0 3) (be (fxor (fxshl 44100 44) (fxshl 7 36)) 8)
+       (be 0 8) (be 0 8)))
+
+;; Appends frames i..n-1 (frame bad-at damaged).
+(def- frames-loop ((i i64) (n i64) (bad-at i64) (t8 i64-vec) (tb i64-vec) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (frames-loop (fx+ i 1) n bad-at t8 tb (strbuf-push-str! sb (frame i t8 tb (fx= i bad-at))))))
+
+;; A stream of n frames whose frame bad-at (-1 for none) has a bad CRC-16.
+(def stream ((n i64) (bad-at i64)) -> str
+  (frames-loop 0 n bad-at (fc/crc8-table) (fc/crc16-table) (strbuf-push-str! (strbuf-new (fx+ 64 (fx* 13 n))) (stream-head))))
+
+;; Decoder limits for one channel allowing max-samples samples.
+(def- lim ((max-samples i64)) -> pcm/AudioLimits
+  (pcm/make-audiolimits 1 1073741824 max-samples 65535))
+
+;; "" when r decodes to frames samples per channel, else a description.
+(def- want-ok ((r (res/Result pcm/Pcm str)) (frames i64)) -> str
+  (match r
+    ((res/Ok p) (if (fx= (pcm/pcm-frames p) frames) "" (cat "decoded " (str (pcm/pcm-frames p)) " frames")))
+    ((res/Err e) (cat "unexpected error: " e))))
+
+;; "" when r fails with a limit error exactly when limit-p, else a description.
+(def- want-err ((r (res/Result pcm/Pcm str)) (limit-p bool)) -> str
+  (match r
+    ((res/Ok _) "decoded a damaged or oversized stream")
+    ((res/Err e) (if (eq (fx>= (string-find e "exceeds limit" 0) 0) limit-p) "" (cat "wrong error: " e)))))
+
+;; The first non-empty description, else "".
+(def- first-fail ((xs (list str))) -> str
+  (cond ((null xs) "") ((equal (car xs) "") (first-fail (cdr xs))) (t (car xs))))
+
+;; Every check: the generator makes valid streams, the exact limit decodes, one sample less is a limit error, a
+;; damaged frame past the limit is never reached, and inside the limits the damage is still reported.
+(def- checks () -> str
+  (let ((s20 (stream 20 -1)) (s400 (stream 400 300)))
+    (first-fail
+      (list (want-ok (audio/audio-decode (stream 64 -1)) 12288)
+            (want-ok (audio/audio-decode-limits s20 (lim 3840)) 3840)
+            (want-err (audio/audio-decode-limits s20 (lim 3839)) t)
+            (want-err (audio/audio-decode-limits s400 (lim 3840)) t)
+            (want-err (audio/audio-decode-limits s400 (lim 192000)) nil)
+            (want-err (audio/audio-decode s400) nil)
+            (want-err (audio/audio-decode-limits (stream 400 -1) (lim 76799)) t)
+            (want-ok (audio/audio-decode-limits (stream 400 -1) (lim 76800)) 76800)))))
+
+;; Runs every check under xa-try.
+(def main () -> str (!io !try)
+  (let* ((r (xa-try checks)) (v (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (str (at r 1))))))
+    (print (if (equal v "") "[ok] r57 sync scan bounded by the decoder limits" (cat "[FAIL] r57: " v)))
+    (if (equal v "") "ALL_TESTS_PASSED" (cat "FAIL " v))))

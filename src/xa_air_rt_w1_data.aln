@@ -2399,9 +2399,11 @@
         (if (or (< rn 0) (> rn k)) (set! rn k))
         (if (<= k 0) (set! i cnt))
         (while (< i cnt)
-          (let ((key f64 (loadx f64 (i64->ptr kp) i 8 0)))
-            (if (or (< rn k) (f< key (load f64 rp 0)))
-              (let* ((p i64 (if (== ip 0) (+ io i) (sext i64 (loadx i32 (i64->ptr ip) i 4 0))))
+          (let ((kr f64 (loadx f64 (i64->ptr kp) i 8 0)))
+            (if (or (< rn k) (f< kr (load f64 rp 0)))
+              ;; NaN passes only while the heap fills; it ranks as +inf, as it would break both heap orders.
+              (let* ((key f64 (if (f== kr kr) kr (bits->f64 9218868437227405312)))
+                     (p i64 (if (== ip 0) (+ io i) (sext i64 (loadx i32 (i64->ptr ip) i 4 0))))
                      (pf f64 (i64->f64 p)))
                 (if (< cn ccap)
                   (let ((j i64 cn)
@@ -2457,12 +2459,14 @@
 ;; Beam-block argument checks and in-place runners.
 (def- xa-air-rt-w1d-beam-run ()
   '(
-    ;; Fresh copy of the f64-vec s (the copying builtins update the copy).
+    ;; Fresh copy of the f64-vec s (the copying builtins update the copy). Header bit 2 marks a transfer slab
+    ;; (rt_w2p_xf_leaf_snapshot), never a heap object, so the copy clears it like the other packed-vector setters.
     (routine "rt_w1d_f64v_copy" ((s val)) -> (val)
       (let* ((n i64 (load i64 (i64->ptr (val->i64 s)) 3))
              (totb i64 (+ 16 (shl n 3)))
              (p i64 (call "rt_alloc" totb)))
         (memcpy (i64->ptr p) (i64->ptr (- (val->i64 s) 5)) totb)
+        (store i64 (i64->ptr p) 0 (and (load i64 (i64->ptr p) 0) -5))
         (ret (i64->val (or p 5)))))
 
     ;; 1 when s is an f64-vec that may be updated in place (mutable memory, not the Tier-1 sandbox).
@@ -2876,6 +2880,7 @@
              (p i64 (call "rt_alloc" totb))
              (c i64 (or p 5)))
         (memcpy (i64->ptr p) (i64->ptr (- (val->i64 g) 5)) totb)
+        (store i64 (i64->ptr p) 0 (and (load i64 (i64->ptr p) 0) -5))
         (if (== (call "rt_w1d_rng_run" c (sar (val->i64 ob_v) 3) (sar (val->i64 mt_v) 3) (val->i64 s) (sar (val->i64 b_v) 3)
                   (load f64 (i64->ptr (val->i64 qadd)) 3) (val->i64 fl) (sar (val->i64 dim_v) 3) (sar (val->i64 rs_v) 3)
                   (sar (val->i64 mc_v) 3)) 0)
