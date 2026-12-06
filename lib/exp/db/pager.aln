@@ -1619,30 +1619,30 @@
             (scan-chunk s pid0 (fx+ i 1) k (if (fx> l mx) l mx) (fx+ rows n)))
           (scan-chunk s pid0 (fx+ i 1) k mx rows)))))
 
-  ;; Scan data pages pid .. np-1 of pager.db 64 pages per read for (highest page LSN . leaf row total), or nil when a
-  ;; read fails or comes up short below the fp pages the file was reported to hold (pages past them were never written).
-  (def- scan-pages ((fd i64) (pid i64) (np i64) (fp i64) (mx i64) (rows i64)) -> (? (pair i64 i64)) (!fs-ro !try)
-    (if (fx>= pid np)
+  ;; Scan data pages pid .. fp-1 of pager.db 64 pages per read for (highest page LSN . leaf row total), or nil when a
+  ;; read fails or comes up short (fp is the page count of the just-flushed file, so all of those pages are there).
+  (def- scan-pages ((fd i64) (pid i64) (fp i64) (mx i64) (rows i64)) -> (? (pair i64 i64)) (!fs-ro !try)
+    (if (fx>= pid fp)
       (cons mx rows)
-      (let* ((k (if (fx< (fx- np pid) 64) (fx- np pid) 64))
-             (want (if (fx< (fx- fp pid) k) (fx- fp pid) k))
+      (let* ((k (if (fx< (fx- fp pid) 64) (fx- fp pid) 64))
              (r0 (pread-or-nil fd (fx* k 4096) (fx* pid 4096)))
              (s (if (null r0) "" r0)))
-        (if (or (null r0) (fx< (len s) (fx* want 4096)))
+        (if (not (fx= (len s) (fx* k 4096)))
           nil
-          (let ((r (scan-chunk s pid 0 (fxshr (len s) 12) mx rows)))
-            (scan-pages fd (fx+ pid k) np fp (car r) (cdr r)))))))
+          (let ((r (scan-chunk s pid 0 k mx rows)))
+            (scan-pages fd (fx+ pid k) fp (car r) (cdr r)))))))
 
   ;; Rows reachable on disk from page pid: descend leftmost children to the first leaf, then sum the key counts along
-  ;; the right-sibling chain, so unreachable pages (left by a bulk load cut short) are never counted. -1 when a page
-  ;; on the way is unreadable or malformed, or after np steps (a crafted cycle); -2 when an OS read fails.
+  ;; the right-sibling chain, so unreachable pages (left by a bulk load cut short) are never counted. np is the page
+  ;; count of the just-flushed file: -1 when a page on the way lies past it or is malformed, or after np steps (a
+  ;; crafted cycle); -2 when a read fails or comes up short.
   (def- chain-rows ((fd i64) (pid i64) (np i64) (steps i64) (rows i64)) -> i64 (!fs-ro !try)
     (if (or (fx>= steps np) (fx< pid 2) (fx>= pid np))
       -1
       (let* ((r (pread-or-nil fd 4096 (fx* pid 4096)))
              (s (if (null r) "" r)))
         (if (not (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))
-          (if (null r) -2 -1)
+          (if (fx< (len s) 4096) -2 -1)
           (let ((ty (bytes-u32-at s 4))
                 (next (if (fx= (bytes-u32-at s 4) 1) (bytes-i64-at s 40) (bytes-i64-at s 48))))
             (cond
@@ -1652,28 +1652,33 @@
               ((fx= next 0) (fx+ rows (bytes-i64-at s 24)))
               (t (chain-rows fd next np (fx+ steps 1) (fx+ rows (bytes-i64-at s 24))))))))))
 
-  ;; After recovering from the older meta slot because the other one is unreadable (a torn or rotted meta write), the
-  ;; checkpointed data file may hold pages newer than that meta: raise the LSN counter above every page LSN (so later
-  ;; records are never skipped as already applied), recount the rows along the leaf chain reachable from the root
-  ;; (the leaf page total only when that chain is unreadable), keep the page count at least the file's (dbsz bytes,
-  ;; the size open-sized queried, so no second statx can fail here), and checkpoint again. A failed read is PG-ERR-IO.
-  (def- fallback-fix ((st !i64-vec) (dbsz i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((dbfd (rd st (hx dbfd)))
-           (fp (fxshr dbsz 12))
-           (np (if (fx> fp (rd st (hx npages))) fp (rd st (hx npages))))
-           (r (scan-pages dbfd 2 np fp -1 0))
-           (cr (if (null r) -2 (chain-rows dbfd (rd st (hx root)) np 0 0))))
-      (if (or (null r) (fx= cr -2))
-        (set-err st (PG-ERR-IO))
-        (let ((rows (if (fx>= cr 0) cr (cdr r)))
-              (lsn (if (fx> (car r) (rd st (hx lsn))) (car r) (rd st (hx lsn)))))
-          (pager-checkpoint (wr (wr (wr (wr (wr st (hx lsn) lsn) (hx flsn) lsn) (hx rows) rows) (hx npages) np)
-                                (hx mfall) 0))))))
+  ;; After recovering past an unreadable meta slot (a torn or rotted meta write), the data file may hold pages newer
+  ;; than the meta used. The replayed pages are written and synced first, with no meta write and no WAL truncation, so
+  ;; a failure here (PG-ERR-IO) leaves the invalid slot and the whole WAL for the next open to replay and repair again.
+  ;; Then, over the fp pages the flushed file holds (its size queried now): raise the LSN counter above every page LSN
+  ;; (so later records are never skipped as already applied), recount the rows along the leaf chain reachable from the
+  ;; root (the leaf page total only when that chain is unreadable) and keep the page count at least fp, for the
+  ;; caller's one checkpoint to write.
+  (def- fallback-fix ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (flush-dirty st 0 nil nil 0))
+           (dbfd (rd s1 (hx dbfd)))
+           (sz (if (and (not (errp s1)) (fx= (fd-fdatasync dbfd) 0)) (fd-size dbfd) -1))
+           (fp (fxshr sz 12))
+           (r (if (fx< sz 0) nil (scan-pages dbfd 2 fp -1 0)))
+           (cr (if (null r) -2 (chain-rows dbfd (rd s1 (hx root)) fp 0 0))))
+      (cond
+        ((errp s1) s1)
+        ((or (null r) (fx= cr -2)) (set-err s1 (PG-ERR-IO)))
+        (t
+         (let ((np (if (fx> fp (rd s1 (hx npages))) fp (rd s1 (hx npages))))
+               (rows (if (fx>= cr 0) cr (cdr r)))
+               (lsn (if (fx> (car r) (rd s1 (hx lsn))) (car r) (rd s1 (hx lsn)))))
+           (wr (wr (wr (wr (wr s1 (hx lsn) lsn) (hx flsn) lsn) (hx rows) rows) (hx npages) np) (hx mfall) 0))))))
 
   ;; Recover an existing database whose files hold dbsz and wsz bytes (the sizes open-sized queried): load the meta
-  ;; page, replay the WAL, then checkpoint the recovered state (and repair the counters when the older meta slot had
-  ;; to be used). A negative size (a failed statx) is PG-ERR-IO before any replay, never an empty WAL that the
-  ;; checkpoint would then truncate along with every uncheckpointed commit.
+  ;; page, replay the WAL, repair the counters when a meta slot was unreadable, then checkpoint the recovered state
+  ;; once. A negative size (a failed statx) is PG-ERR-IO before any replay, never an empty WAL that the checkpoint
+  ;; would then truncate along with every uncheckpointed commit.
   (def- recover ((st !i64-vec) (wsz i64) (dbsz i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* (((s1 !i64-vec) (meta-load st)))
       (cond
@@ -1682,9 +1687,8 @@
         (t
          (let* (((s2 !i64-vec) (replay-blocks (wr s1 (hx recov) 1) 0 wsz))
                 ((s3 !i64-vec) (drop-blank (wr s2 (hx recov) 0) 0))
-                (lsn (rd s3 (hx lsn)))
-                ((s4 !i64-vec) (pager-checkpoint (wr s3 (hx flsn) lsn))))
-           (if (and (fx= (rd s4 (hx mfall)) 1) (not (errp s4))) (fallback-fix s4 dbsz) s4))))))
+                ((s4 !i64-vec) (wr s3 (hx flsn) (rd s3 (hx lsn)))))
+           (pager-checkpoint (if (and (fx= (rd s4 (hx mfall)) 1) (not (errp s4))) (fallback-fix s4) s4)))))))
 
   ;; Format a fresh database: an empty root leaf at page 2, then a checkpoint writes it and both meta slots.
   (def- format-new ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
