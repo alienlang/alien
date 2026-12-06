@@ -1,0 +1,80 @@
+;;; Pure fail-closed fuzz and hostile-input regressions, run unchanged with a 64 KiB nursery.
+(import exp.delaunay_pred :as p)
+(import exp.delaunay_tri :as d)
+(import exp.delaunay_voronoi :as v)
+(import result :as r)
+
+;; Four fixed vertices admit both diagonal constraints and their crossing.
+(def- square () -> f64-vec (f64-vec-from-list (list 0.0 0.0 1.0 0.0 1.0 1.0 0.0 1.0)))
+;; A simple closed domain for angle and area validation.
+(def- shell () -> (vec d/Segment)
+  (vec (d/make-segment 0 1) (d/make-segment 1 2) (d/make-segment 2 3) (d/make-segment 3 0)))
+;; Include Alien's first out-of-fixnum positive, signed/unsigned 64-bit boundaries and a larger BigInt.
+(def- wide ((i i64)) -> int
+  (case (fxand i 3)
+    ((0) 1152921504606846976) ((1) 4611686018427387904) ((2) -9223372036854775808)
+    (else 1329227995784915872903807060280344576)))
+;; Vary NaN, infinities and payload signs without relying on source literal canonicalization.
+(def- nonfinite ((i i64)) -> f64
+  (case (fxand i 3)
+    ((0) (bits->f64 9218868437227405312)) ((1) (bits->f64 18442240474082181120))
+    ((2) (bits->f64 9221120237041090626)) (else (bits->f64 18444492273895866369))))
+;; Poison one interleaved coordinate while keeping the shape otherwise valid.
+(def- poisoned ((i i64)) -> f64-vec
+  (f64-vec-from-list (list 0.0 0.0 (nonfinite i) 0.0 1.0 1.0 0.0 1.0)))
+;; Keep the test constant-space, but exercise varying policy fields, bound endpoints, signs and payloads.
+(def- rejected? ((trial i64) (rnd i64) (c f64-vec) (e f64-vec) (box v/Box) (s (vec d/Segment)) (l d/DelaunayLimits)) -> bool
+  (let ((k (fxmod trial 25)) (w (wide rnd)))
+    (case k
+      ((0) (r/err-p (d/delaunay-limits w 10 10 100)))
+      ((1) (r/err-p (d/delaunay-limits 10 w 10 100)))
+      ((2) (r/err-p (d/delaunay-limits 10 10 w 100)))
+      ((3) (r/err-p (d/delaunay-limits 10 10 10 w)))
+      ((4) (r/err-p (d/delaunay-triangulate c (d/make-delaunaylimits w 20 10 800))))
+      ((5) (r/err-p (d/delaunay-cdt c (vec (d/make-segment w 1)) e nil l)))
+      ((6) (r/err-p (d/delaunay-cdt c (vec (d/make-segment 0 w)) e nil l)))
+      ((7) (r/err-p (v/voronoi-lloyd c box w l)))
+      ((8) (r/err-p (d/delaunay-triangulate (poisoned rnd) l)))
+      ((9) (r/err-p (v/voronoi-clipped (poisoned rnd) box l)))
+      ((10) (r/err-p (p/orient2d (p/make-point2 (nonfinite rnd) 0.0) (p/make-point2 0.0 1.0) (p/make-point2 1.0 0.0))))
+      ((11) (r/err-p (d/delaunay-triangulate (f64-vec-make (fx+ 6 (fx* 2 (fxand rnd 15))) 0.0) l)))
+      ((12) (r/err-p (d/delaunay-triangulate (f64-vec-from-list (list 0.0 0.0 1.0 1.0 2.0 2.0 3.0 3.0)) l)))
+      ((13) (r/err-p (d/delaunay-cdt c (vec (d/make-segment 0 2) (d/make-segment 1 3)) e nil l)))
+      ((14) (r/err-p (d/delaunay-cdt c (vec (d/make-segment 1 2) (d/make-segment 2 1)) e nil l)))
+      ((15) (r/err-p (d/delaunay-cdt c (vec (d/make-segment 0 (fx+ 4 (fxand rnd 255)))) e nil l)))
+      ((16) (r/err-p (d/delaunay-cdt c (vec (d/make-segment 0 1)) (f64-vec-from-list (list 0.0 0.0)) nil l)))
+      ((17) (r/err-p (d/delaunay-ruppert c s e t (f64 (fx+ 34 (fxand rnd 31))) 0.1 l)))
+      ((18) (r/err-p (d/delaunay-ruppert c s e t (f64 (fx- 0 (fxand rnd 31))) 0.1 l)))
+      ((19) (r/err-p (d/delaunay-ruppert c s e t 20.0 (f64 (fx- 0 (fxand rnd 31))) l)))
+      ((20) (r/err-p (d/delaunay-ruppert c s e t 20.0 (nonfinite rnd) l)))
+      ((21) (r/err-p (v/voronoi-clipped c (v/make-box 1.0 0.0 (f64 (fx- 1 (fxand rnd 7))) 1.0) l)))
+      ((22) (r/err-p (d/delaunay-triangulate c (d/make-delaunaylimits 3 20 10 500))))
+      ((23) (r/err-p (d/delaunay-limits 10 10 33554433 500)))
+      (else (r/err-p (d/delaunay-cdt c s (f64-vec-make 1 0.0) nil l))))))
+;; Every tested malformed call must return Err. A raise or hang cannot reach the success marker.
+(def- trials ((i i64) (seed i64) (c f64-vec) (e f64-vec) (b v/Box) (s (vec d/Segment)) (l d/DelaunayLimits)) -> i64
+  (if (fx= i 50000) i
+    (let ((z (fxand (fx+ (fx* 1664525 seed) 1013904223) 4294967295)))
+      (if (rejected? i z c e b s l) (trials (fx+ i 1) z c e b s l) (fx- -1 i)))))
+;; Forge structurally typed certificates with out-of-range, self-face and duplicate boundary incidences.
+(def- forged? ((c f64-vec) (l d/DelaunayLimits)) -> bool
+  (let ((f (i32-vec-from-list (list 0 1 2 0 2 3))) (t0 (i32-vec-from-list (list 0 1 2 3))) (b (u8-vec-make 6 0)))
+    (and (r/err-p (d/delaunay-verify (d/make-delaunay c f (i32-vec-make 6 2147483647) t0 b) l))
+         (r/err-p (d/delaunay-verify (d/make-delaunay c (i32-vec-make 6 -1) (i32-vec-make 6 -1) t0 b) l))
+         (r/err-p (d/delaunay-verify (d/make-delaunay c f (i32-vec-from-list (list -1 -1 3 2 -1 -1)) t0 (u8-vec-make 6 255)) l)))))
+;; A T-junction is normalized into two barrier pieces while a proper crossing at the same site is rejected.
+(def- t-junction? ((l d/DelaunayLimits)) -> bool
+  (let* ((c (f64-vec-from-list (list 0.0 0.0 2.0 0.0 2.0 2.0 0.0 2.0 1.0 1.0))) (e (f64-vec-make 0 0.0))
+         (ok (d/delaunay-cdt c (vec (d/make-segment 0 2) (d/make-segment 4 1)) e nil l)))
+    (and (r/ok-p ok) (r/err-p (d/delaunay-cdt c (vec (d/make-segment 0 2) (d/make-segment 1 3)) e nil l))
+         (r/err-p (d/delaunay-cdt c (vec (d/make-segment 0 2) (d/make-segment 4 2)) e nil l)))))
+;; Cross-module budget input is also a checked wide integer, never a narrowed fixnum.
+(def- wide-budgets? ((c f64-vec) (l d/DelaunayLimits) (i i64)) -> bool
+  (if (fx= i 4) t
+    (and (r/err-p (d/delaunay-triangulate-budgeted c l (wide i))) (wide-budgets? c l (fx+ i 1)))))
+;; One marker for both resource modes; every case must finish normally from pure code.
+(def main () -> str
+  (let* ((l (d/delaunay-default-limits)) (c (square)) (e (f64-vec-make 0 0.0)) (b (v/make-box 0.0 0.0 1.0 1.0))
+         (n (trials 0 92753 c e b (shell) l)))
+    (if (and (fx= n 50000) (forged? c l) (t-junction? l) (wide-budgets? c l 0)) "DELAUNAY_EDGE_OK TRIALS=50000 ALL_TESTS_PASSED"
+      (cat "DELAUNAY_EDGE_FAILED trial-count=" (str n)))))
