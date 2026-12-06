@@ -291,7 +291,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-web test-acr test-acr-a64 verify-acr verify-mvc verify-ml crypto-extract verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-web test-acr test-acr-a64 verify-acr verify-mvc verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -858,22 +858,21 @@ crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # gate, an exact full-module import allowlist, a fresh re-extraction of every extracted bridge module (any stale or
 # hand-edited byte fails), dependencies built into an isolated LEAN_PATH, then `lean -DwarningAsError=true` with
 # every public theorem axiom-audited. FAILS, exit 1, if lean is missing.
-verify-crypto: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in Field25519Proofs Field25519Extracted Field25519ExtractedProof; do \
-		[ -f "bench/verify/crypto/$$req.lean" ] || { echo "ERROR: missing bench/verify/crypto/$$req.lean" >&2; exit 1; }; \
-	done; \
-	for f in bench/verify/crypto/*.lean; do \
-		echo "[verify-crypto] $$f"; \
-		./bench/verify/run_verify.aln --verify-acr-file "$$f" || { echo "ERROR: proof gate rejected $$f" >&2; exit 1; }; \
-	done; \
-	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	sed 's/2251799813685247/2251799813685246/' bench/verify/crypto/Field25519Extracted.lean > "$$tmp/Field25519Extracted.lean"; \
-	if ./bench/verify/run_verify.aln --verify-acr-file "$$tmp/Field25519Extracted.lean" >"$$tmp/out" 2>&1; then \
-		echo "ERROR: a hand-edited Field25519Extracted.lean passed the provenance check" >&2; exit 1; fi; \
-	grep -q "stale or hand-edited" "$$tmp/out" || { cat "$$tmp/out" >&2; exit 1; }; \
-	echo "[verify-crypto] hand-edited extracted module rejected by the provenance check"
+verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --lean-only
+
+# Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
+#   1. All 10 bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
+#      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA extraction check (FAILS without lean).
+#   2. `tests/run_exp_pkg_test.aln crypto` (12 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
+#      SLH-DSA/HPKE, Wycheproof/ACVP, SHA-256 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
+#   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf).
+#   4. dudect positive control (`ct_dudect_harness.aln`).
+#   5. All 4 OpenSSL 3.5+ differential fuzzers (`tests/crypto/*openssl*.py`, PYTHON3 default /usr/bin/python3).
+#   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`).
+# Set VERIFY_CRYPTO_STRICT=1 to fail on any [SKIP].
+verify-crypto: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln
 
 # Run the opt-in ACR AArch64 compilation & QEMU verification suite
 # QEMU_AARCH64=<path> overrides the qemu-aarch64 lookup (default: /usr/bin, /bin, /usr/local/bin, then PATH).
@@ -948,7 +947,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-verify: all verify-acr verify-ml verify-crypto verify-mvc
+verify: all verify-acr verify-ml verify-crypto-lean verify-crypto verify-mvc
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
 	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi
