@@ -79,6 +79,18 @@ ITEMS_ROWS = [
 ]
 
 
+METRICS_ROWS = [
+    (1, "m_a", 10),
+    (2, "m_b", -5),
+    (3, "m_c", 0),
+    (4, "m_d", None),
+    (5, "m_e", 100),
+    (6, "m_f", 42),
+    (7, "m_g", -100),
+    (8, None, 25),
+]
+
+
 def seed_sqlite() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     cur = conn.cursor()
@@ -91,9 +103,25 @@ def seed_sqlite() -> sqlite3.Connection:
     cur.execute(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, order_id INTEGER, sku TEXT, price INTEGER, tag TEXT)"
     )
+    cur.execute(
+        "CREATE TABLE metrics (id INTEGER PRIMARY KEY, label TEXT, val INTEGER)"
+    )
     cur.executemany("INSERT INTO users VALUES (?, ?, ?, ?, ?)", USERS_ROWS)
     cur.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", ORDERS_ROWS)
     cur.executemany("INSERT INTO items VALUES (?, ?, ?, ?, ?)", ITEMS_ROWS)
+    cur.executemany("INSERT INTO metrics VALUES (?, ?, ?)", METRICS_ROWS)
+    cur.execute("ALTER TABLE metrics ADD COLUMN bonus INTEGER DEFAULT 10")
+    cur.execute("ALTER TABLE metrics ADD COLUMN note TEXT DEFAULT 'std'")
+    cur.execute("ALTER TABLE metrics DROP COLUMN label")
+    cur.execute(
+        "CREATE VIEW paid_orders AS SELECT id, user_id, amount, qty FROM orders WHERE status = 'paid'"
+    )
+    cur.execute(
+        "CREATE VIEW user_summary AS SELECT id, name, dept, COALESCE(age, 0) AS eff_age, tier FROM users"
+    )
+    cur.execute(
+        "CREATE VIEW high_paid AS SELECT id, user_id, amount FROM paid_orders WHERE amount >= 100"
+    )
     conn.commit()
     return conn
 
@@ -172,8 +200,8 @@ def main() -> int:
     print(f"Running AlienDB vs SQLite3 ({sqlite3.sqlite_version}) differential oracle...")
     stdout = run_aliendb_dump(repo_root)
     queries = parse_dump(stdout)
-    if len(queries) < 600:
-        print(f"[FAIL] expected >= 600 queries from dump_oracle, got {len(queries)}")
+    if len(queries) < 1000:
+        print(f"[FAIL] expected >= 1000 queries from dump_oracle, got {len(queries)}")
         return 1
 
     conn = seed_sqlite()
