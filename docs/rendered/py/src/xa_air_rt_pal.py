@@ -5693,6 +5693,22 @@ def xa_air_rt_pal_compat_process():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [sym("ret"), -38]
+        ],
+        [
+            sym("routine"),
+            "rt_pal_sys_enosys6",
+            [
+                [sym("a0"), sym("i64")],
+                [sym("a1"), sym("i64")],
+                [sym("a2"), sym("i64")],
+                [sym("a3"), sym("i64")],
+                [sym("a4"), sym("i64")],
+                [sym("a5"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), -38]
         ]
     ]
 

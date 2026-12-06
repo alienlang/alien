@@ -1269,6 +1269,20 @@ export function xaBuiltinInfoFd(name: unknown): unknown {
     return [1n, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"];
   } else if (al_equal(name, "fd-flock")) {
     return [2n, "rt_b_fd_flock", "rt_clo_fd_flock"];
+  } else if (al_equal(name, "fd-mmap-ro")) {
+    return [3n, "rt_b_fd_mmap_ro", "rt_clo_fd_mmap_ro"];
+  } else if (al_equal(name, "fd-munmap")) {
+    return [1n, "rt_b_fd_munmap", "rt_clo_fd_munmap"];
+  } else if (al_equal(name, "fd-mmap-len")) {
+    return [1n, "rt_b_fd_mmap_len", "rt_clo_fd_mmap_len"];
+  } else if (al_equal(name, "fd-mmap-read-u8")) {
+    return [3n, "rt_b_fd_mmap_read_u8", "rt_clo_fd_mmap_read_u8"];
+  } else if (al_equal(name, "fd-mmap-read-i64")) {
+    return [2n, "rt_b_fd_mmap_read_i64", "rt_clo_fd_mmap_read_i64"];
+  } else if (al_equal(name, "fd-mmap-read-i64-vec")) {
+    return [3n, "rt_b_fd_mmap_read_i64_vec", "rt_clo_fd_mmap_read_i64_vec"];
+  } else if (al_equal(name, "fd-mmap-read-f64-vec")) {
+    return [3n, "rt_b_fd_mmap_read_f64_vec", "rt_clo_fd_mmap_read_f64_vec"];
   } else {
     return null;
   }
@@ -1675,6 +1689,12 @@ export function xaBuiltinInfoU(name: unknown): unknown {
     return [3n, "rt_b_unix_write_bounded", "rt_clo_unix_write_bounded"];
   } else if (al_equal(name, "unix-close")) {
     return [1n, "rt_b_unix_close", "rt_clo_unix_close"];
+  } else if (al_equal(name, "uring-probe")) {
+    return [0n, "rt_b_uring_probe", "rt_clo_uring_probe"];
+  } else if (al_equal(name, "uring-batch-pwrite-sync")) {
+    return [4n, "rt_b_uring_batch_pwrite_sync", "rt_clo_uring_batch_pwrite_sync"];
+  } else if (al_equal(name, "uring-batch-pread-u8")) {
+    return [3n, "rt_b_uring_batch_pread_u8", "rt_clo_uring_batch_pread_u8"];
   } else {
     return xaBuiltinInfoU8(name);
   }

@@ -1172,6 +1172,7 @@ func xatCompilerModules() any {
 		"xa_air_rt_w1_sys_gc_b",
 		"xa_air_rt_w1_sys_io",
 		"xa_air_rt_w1_fd",
+		"xa_air_rt_w1_uring",
 		"xa_air_rt_w2_sb",
 		"xa_air_rt_w2_sb_iso",
 		"xa_air_rt_w2_par",

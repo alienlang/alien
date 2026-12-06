@@ -3032,6 +3032,20 @@ function xaAirLRtBuiltinLo(hn) {
     return [1n, 1n, "rt_b_fd_fsync_dir", "fs-rw"];
   } else if (al_equal(hn, "fd-flock")) {
     return [2n, 2n, "rt_b_fd_flock", "fs-rw"];
+  } else if (al_equal(hn, "fd-mmap-ro")) {
+    return [3n, 3n, "rt_b_fd_mmap_ro", "fs-ro"];
+  } else if (al_equal(hn, "fd-munmap")) {
+    return [1n, 1n, "rt_b_fd_munmap", "fs-ro"];
+  } else if (al_equal(hn, "fd-mmap-len")) {
+    return [1n, 1n, "rt_b_fd_mmap_len", "fs-ro"];
+  } else if (al_equal(hn, "fd-mmap-read-u8")) {
+    return [3n, 3n, "rt_b_fd_mmap_read_u8", "fs-ro"];
+  } else if (al_equal(hn, "fd-mmap-read-i64")) {
+    return [2n, 2n, "rt_b_fd_mmap_read_i64", "fs-ro"];
+  } else if (al_equal(hn, "fd-mmap-read-i64-vec")) {
+    return [3n, 3n, "rt_b_fd_mmap_read_i64_vec", "fs-ro"];
+  } else if (al_equal(hn, "fd-mmap-read-f64-vec")) {
+    return [3n, 3n, "rt_b_fd_mmap_read_f64_vec", "fs-ro"];
   } else if (al_equal(hn, "__xa_b_f64")) {
     return [1n, 1n, "rt_b_f64", null];
   } else if (al_equal(hn, "__xa_slice_chk")) {
@@ -3148,6 +3162,12 @@ function xaAirLRtBuiltinHi(hn) {
     return [1n, 1n, "rt_b_write_stdout", "io"];
   } else if (al_equal(hn, "xa-try")) {
     return [1n, 1n, "rt_b_xa_try", "try"];
+  } else if (al_equal(hn, "uring-probe")) {
+    return [0n, 0n, "rt_b_uring_probe", "fs-ro"];
+  } else if (al_equal(hn, "uring-batch-pwrite-sync")) {
+    return [4n, 4n, "rt_b_uring_batch_pwrite_sync", "fs-rw"];
+  } else if (al_equal(hn, "uring-batch-pread-u8")) {
+    return [3n, 3n, "rt_b_uring_batch_pread_u8", "fs-ro"];
   } else {
     return null;
   }
