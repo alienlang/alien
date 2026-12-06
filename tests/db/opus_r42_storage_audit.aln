@@ -149,8 +149,8 @@
          (_r (sh/chmod "700" probe)))
     (or (not ok) (= rc 0))))
 
-;; Case 3 child (run under strace): Tier 1 creates, checkpoints, reopens and commits; Tier 2 refuses to create, and
-;; refuses to open the Tier 2 database the parent made before the trace, which Tier 1 still opens.
+;; Case 3 child (run under strace): Tier 1 creates, commits via exec-txn and put-row-fast, checkpoints,
+;; reopens and commits; Tier 2 refuses to create and to open the parent's Tier 2 database, which Tier 1 opens.
 (def- r42-enosys-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
   (let* ((_ (sys-mkdir dir))
          (t1 (cat dir "/t1"))
@@ -159,11 +159,13 @@
                 ((res/Ok d0)
                  (let* ((r1 (r42-put d0 1 t))
                         (r2 (r42-put (r42-out-db r1) 2 nil))
-                        (ep (stor/diskdb-epoch (r42-out-db r2)))
-                        (_ (stor/disk-db-close (r42-out-db r2))))
-                   (and (r42-chk "enosys: Tier 1 commits" (and (r42-acked-p r1) (r42-acked-p r2)))
-                        (r42-chk (cat "enosys: Tier 1 checkpoints, epoch " (str ep)) (= ep 3))
-                        (r42-reopen-check t1 (stor/DurableWalBuffered) "enosys" (list (cons 1 t) (cons 2 t))))))))
+                        (r3 (stor/disk-db-put-row-fast (r42-out-db r2) 1 (r42-row 3)))
+                        (ep (stor/diskdb-epoch (r42-out-db r3)))
+                        (_ (stor/disk-db-close (r42-out-db r3))))
+                   (and (r42-chk "enosys: Tier 1 commits" (and (r42-acked-p r1) (r42-acked-p r2) (r42-acked-p r3)))
+                        (r42-chk (cat "enosys: Tier 1 checkpoints, epoch " (str ep)) (= ep 4))
+                        (r42-reopen-check t1 (stor/DurableWalBuffered) "enosys"
+                                          (list (cons 1 t) (cons 2 t) (cons 3 t))))))))
          (ok2 (match (stor/disk-db-create (cat dir "/t2") "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
                 ((res/Ok d) (let ((_ (stor/disk-db-close d))) (r42-chk "enosys: Tier 2 create must fail closed" nil)))
                 ((res/Err _) t)))
@@ -180,7 +182,7 @@
          (self (car (sys-argv)))
          (inj (list "-f" "-o" "/dev/null" "-e" "inject=flock,fsync,fdatasync,pread64,pwrite64,ftruncate:error=ENOSYS"))
          (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
-                  (car (sys-exec (list strace "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" "/bin/true") ""))
+                  (car (sys-exec (list strace "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" self "--enosys-probe") ""))
                   1)))
     (if (not (= probe 0))
       (progn (print "[SKIP] opus_r42_storage_audit case 3: strace not found or cannot trace") t)
@@ -249,18 +251,21 @@
 ;; Runs every case in a private scratch directory (or the case 3 child) and returns the process exit code.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((args (cdr (sys-argv))))
-    (if (and (not (null args)) (equal (car args) "--enosys-child") (not (null (cdr args))))
-      (r42-enosys-child (car (cdr args)))
-      (let ((ok (sh/with-temp-dir "alien_r42_stor"
-                  (lambda ((root str)) -> bool
-                    (let* ((c1 (r42-lock-race root))
-                           (priv (r42-privileged-p root))
-                           (c2 (if priv
-                                 (progn (print "[SKIP] opus_r42_storage_audit case 2: permission bits are not enforced") t)
-                                 (let* ((a (r42-ckpt-explicit root)) (b (r42-ckpt-auto root))) (and a b))))
-                           (c3 (r42-enosys root))
-                           (c4 (r42-big-batch root)))
-                      (and c1 c2 c3 c4))))))
-        (if ok
-          (progn (print "[PASS] opus_r42_storage_audit: LOCK exclusion, checkpoint fencing, Tier 1 ENOSYS, 72 MB batch") 0)
-          (progn (print "[FAIL] opus_r42_storage_audit") 1))))))
+    (cond
+      ((and (not (null args)) (equal (car args) "--enosys-probe")) 0)
+      ((and (not (null args)) (equal (car args) "--enosys-child") (not (null (cdr args))))
+       (r42-enosys-child (car (cdr args))))
+      (t
+       (let ((ok (sh/with-temp-dir "alien_r42_stor"
+                   (lambda ((root str)) -> bool
+                     (let* ((c1 (r42-lock-race root))
+                            (priv (r42-privileged-p root))
+                            (c2 (if priv
+                                  (progn (print "[SKIP] opus_r42_storage_audit case 2: permission bits are not enforced") t)
+                                  (let* ((a (r42-ckpt-explicit root)) (b (r42-ckpt-auto root))) (and a b))))
+                            (c3 (r42-enosys root))
+                            (c4 (r42-big-batch root)))
+                       (and c1 c2 c3 c4))))))
+         (if ok
+           (progn (print "[PASS] opus_r42_storage_audit: LOCK exclusion, checkpoint fencing, Tier 1 ENOSYS, 72 MB batch") 0)
+           (progn (print "[FAIL] opus_r42_storage_audit") 1)))))))
