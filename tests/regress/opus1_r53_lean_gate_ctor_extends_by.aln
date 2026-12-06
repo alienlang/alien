@@ -585,7 +585,8 @@
 
 ;; Controls that must stay accepted (exit 0), each live under Lean 4.36.0: modifier-led constructors (`| private a`,
 ;; `| private protected end`, `| public b`), file-local parents (anonymous, applied, renamed and from an enclosing
-;; namespace), and tactic blocks before the next entry (a `simp` first line, a one-line `:= by rfl`).
+;; namespace), and tactic blocks before the next entry (a parenthesized structure default whose block opens with
+;; `simp`, since a bare field-list tactic block fails closed after opus1-rev-r55, and a helper's one-line `:= by rfl`).
 (def control-fixtures ()
   (list
     (cons "ctl_ctor_mods"
@@ -623,8 +624,8 @@
     (cons "ctl_struct_simp"
           (cat "structure P where\n"
                "  a : Nat\n"
-               "  h : a = a := by\n"
-               "    simp\n"
+               "  h : a = a := (by\n"
+               "    simp)\n"
                "  b : Nat\n"
                "theorem ok : ({ a := 1, b := 2 } : P).b = 2 := rfl\n"
                "#print axioms ok\n"))
