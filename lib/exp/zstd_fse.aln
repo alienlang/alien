@@ -1,6 +1,6 @@
 ;;; Zstandard bit readers and finite-state entropy tables (RFC 8878, Section 4.1).
 (module exp.zstd_fse
-  (export Fse make-fse fse-log fse-tab no-fse read-fse rle-fse default-fse
+  (export Fse make-fse fse-log fse-tab no-fse read-fse rle-fse default-fse read-coded-fse decorate-entry
           bits-at reverse-end fse-symbol fse-width fse-base)
   (import exp.compress_bytes :as b)
 
@@ -48,11 +48,12 @@
            (half (fxshl 1 k)) (short (fx- (fx- (fx* half 2) 2) left))
            (p (fx+ bit k)) (stop (fxshl end 3)))
       (if (fx> p stop) (values -2 p)
-        (let ((v (bits-at s end bit k)))
+        (let* ((wide (fx< p stop))
+               (word (bits-at s end bit (if wide (fx+ k 1) k)))
+               (v (fxand word (fx- half 1))))
           (cond ((fx< v short) (values (fx- v 1) p))
-                ((fx>= p stop) (values -2 p))
-                (t (let ((x (fx+ v (fx* half (bits-at s end p 1)))))
-                     (values (fx- (if (fx>= x half) (fx- x short) x) 1) (fx+ p 1)))))))))
+                ((not wide) (values -2 p))
+                (t (values (fx- (if (fx>= word half) (fx- word short) word) 1) (fx+ p 1))))))))
 
   ;; Finishes exactly at the probability sum, rejecting truncated or singleton distributions.
   (def- normalized ((s str) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64)
@@ -98,30 +99,53 @@
       (let ((n (i64-vec-ref counts i)))
         (start-cursors counts (fx+ i 1) (i64-vec-set out i (if (fx< n 0) 1 n))))))
 
+  ;; The RFC literal length code entries hold (baseline * 32 + extra-bit count).
+  (def- literal-code ((x i64)) -> i64
+    (if (fx< x 16) (fxshl x 5)
+      (at #(513 577 641 705 770 898 1027 1283 1540 2054 4103 8200 16393 32778 65547 131084 262157 524302 1048591 2097168)
+          (fx- x 16))))
+
+  ;; The RFC match length code entries use the same packed representation.
+  (def- match-code ((x i64)) -> i64
+    (if (fx< x 32) (fxshl (fx+ x 3) 5)
+      (at #(1121 1185 1249 1313 1378 1506 1635 1891 2148 2660 3173 4199 8296 16489 32874 65643 131180 262253
+            524398 1048687 2097264) (fx- x 32))))
+
+  ;; Length tables carry the decoded baseline and extra width above the transition.
+  (def decorate-entry ((entry i64) (sym i64) (kind i64)) -> i64
+    (cond ((fx= kind 0) (fxor entry (fxshl (literal-code sym) 21)))
+          ((fx= kind 2) (fxor entry (fxshl (match-code sym) 21)))
+          (t entry)))
+
   ;; Converts symbol slots into state transitions in increasing state order.
-  (def- transitions ((tab !i64-vec) (pos i64) (size i64) (lg i64) (next !i64-vec)) -> i64-vec
+  (def- transitions ((tab !i64-vec) (pos i64) (size i64) (lg i64) (next !i64-vec) (kind i64)) -> i64-vec
     (if (fx= pos size) tab
       (let* ((sym (i64-vec-ref tab pos)) (n (i64-vec-ref next sym))
              (width (fx- (fx+ lg 1) (b/bit-length n))) (base (fx- (fxshl n width) size))
              (packed (fxor sym (fxor (fxshl width 8) (fxshl base 12)))))
-        (transitions (i64-vec-set tab pos packed) (fx+ pos 1) size lg (i64-vec-set next sym (fx+ n 1))))))
+        (transitions (i64-vec-set tab pos (decorate-entry packed sym kind)) (fx+ pos 1) size lg
+          (i64-vec-set next sym (fx+ n 1)) kind))))
 
   ;; Constructs a decode table from an already checked distribution.
-  (def- build ((counts i64-vec) (lg i64)) -> Fse
+  (def- build ((counts i64-vec) (lg i64) (kind i64)) -> Fse
     (let* ((size (fxshl 1 lg)) (mask (fx- size 1)) (stride (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3))
            (top (reserved-top counts 0 mask))
            ((tab !i64-vec) (rare counts 0 mask (i64-vec-make size 0)))
            ((slots !i64-vec) (spread counts 0 (i64-vec-ref counts 0) 0 stride mask top tab)))
-      (make-fse lg (transitions slots 0 size lg (start-cursors counts 0 (i64-vec-make (i64-vec-len counts) 0))))))
+      (make-fse lg (transitions slots 0 size lg (start-cursors counts 0 (i64-vec-make (i64-vec-len counts) 0)) kind))))
 
-  ;; Reads a custom normalized table, with an invalid table / next position -1 on corruption.
-  (def read-fse ((s str) (p i64) (end i64) (symbols i64) (max-log i64)) -> (values Fse i64)
+  ;; Builds a custom table with optional sequence codes in one pass over the spread slots.
+  (def read-coded-fse ((s str) (p i64) (end i64) (symbols i64) (max-log i64) (kind i64)) -> (values Fse i64)
     (if (fx>= p end) (values (no-fse) -1)
       (let ((lg (fx+ 5 (fxand (byte s p) 15))))
         (if (fx> lg max-log) (values (no-fse) -1)
           (bind ((next i64) (counts i64-vec))
             (normalized s end (fx+ (fxshl p 3) 4) (fxshl 1 lg) 0 symbols 0 (i64-vec-make symbols 0))
-            (if (fx< next 0) (values (no-fse) -1) (values (build counts lg) next)))))))
+            (if (fx< next 0) (values (no-fse) -1) (values (build counts lg kind) next)))))))
+
+  ;; Huffman weight decoding uses plain symbol and transition fields.
+  (def read-fse ((s str) (p i64) (end i64) (symbols i64) (max-log i64)) -> (values Fse i64)
+    (read-coded-fse s p end symbols max-log -1))
 
   ;; Treats a constant symbol as a one-state FSE table with a zero-bit transition.
   (def rle-fse ((sym i64)) -> Fse (make-fse 0 (i64-vec-make 1 sym)))
