@@ -28,16 +28,13 @@
     (cond
       ((and (fx= hi 0) (fx< lo 128)) (strbuf-push-byte! sb lo))
       ((and (fx= hi 0) (fx< lo 16384))
-       (strbuf-push-byte! (strbuf-push-byte! sb (fxor (fxand lo 127) 128)) (fxshr lo 7)))
+       (strbuf-push-u16! sb (fxor 128 (fxor (fxand lo 127) (fxshl (fxshr lo 7) 8)))))
       (t (put-varint (strbuf-push-byte! sb (fxor (fxand lo 127) 128))
                      (fxshr hi 7) (fxor (fxshr lo 7) (fxshl (fxand hi 127) 25))))))
 
   ;; Appends the 4 little-endian bytes of a 32-bit value.
   (def- put-u32 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
-                                                                (fxand (fxshr v 8) 255))
-                                          (fxand (fxshr v 16) 255))
-                       (fxand (fxshr v 24) 255)))
+    (strbuf-push-u32! sb v))
 
   ;; Reads the common one- and two-byte varints without entering the general loop.
   ;; Returns (values hi lo next): next -1 if truncated, -2 if malformed or past 2^64.

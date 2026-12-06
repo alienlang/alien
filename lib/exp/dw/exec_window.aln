@@ -501,14 +501,15 @@
                       (if (not (fx= b4 0)) (fx+ 32 (u8-vec-ref lut b4)) 41)))))))))))
 
   ;; Zero-copy range loop updating L1-resident `u8-vec` HLL registers for keys[i..hi).
-  ;; Uses 2-round unsigned-masked 55-bit SplitMix avalanche + inlined 99.6% 1-cycle LUT fast path.
+  ;; Uses a full 61-bit bijective SplitMix finalizer (avoids high-bit truncation & low-bit collapse) + 256B LUT fast path.
   (def- hll-fast-loop ((keys i64-vec) (i i64) (hi i64) (p i64) (sh-top i64) (mask i64) (hmask i64)
                        (seed i64) (lut u8-vec) (regs !u8-vec)) -> u8-vec
     (if (fx>= i hi)
       regs
-      (let* ((x0 (fxand (fx* (fx+ (i64-vec-ref keys i) seed) 11400714819323199) hmask))
-             (x1 (fxxor x0 (fxshr x0 27)))
-             (h (fxand (fx* x1 26544357613141593) hmask))
+      (let* ((z0 (fx+ (fx+ (i64-vec-ref keys i) seed) 713576298739424705))
+             (z1 (fx* (fxxor z0 (fxand (fxshr z0 30) 2147483647)) 569049704352757941))
+             (z2 (fx* (fxxor z1 (fxand (fxshr z1 27) 17179869183)) 415805975177315693))
+             (h (fxand (fxxor z2 (fxand (fxshr z2 31) 1073741823)) hmask))
              (idx (fxand h mask))
              (b0 (fxshr h sh-top))
              (rho (if (not (fx= b0 0)) (u8-vec-ref lut b0) (rho40-fast (fxshr h p) lut))))
@@ -770,93 +771,134 @@
           (find-smallest-rel rels (fx+ i 1) n (dwcborel-id r) e)
           (find-smallest-rel rels (fx+ i 1) n best-id best-est)))))
 
-  ;; Find relation by ID inside `rels`.
-  (def- find-rel-by-id ((rels (pvec DwCboRel)) (id i64) (i i64) (n i64)) -> (? DwCboRel)
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (dwcborel-id (pvec-ref rels i)) id) (pvec-ref rels i))
-      (t (find-rel-by-id rels id (fx+ i 1) n))))
+  ;; Multiply two effective cardinalities by fanout without spurious intermediate overflow; returns -1.0 on overflow.
+  (def- cbo-mul-est ((a f64) (b f64) (fo f64)) -> f64
+    (let ((p (cond
+               ((not (f64< fo 1.0)) (f64* (f64* a b) fo))
+               ((not (f64< a b)) (f64* (f64* a fo) b))
+               (t (f64* a (f64* b fo))))))
+      (cond
+        ((not (f64= (f64- p p) 0.0)) -1.0)
+        ((f64< p 1.0) 1.0)
+        (t p))))
 
-  ;; Scan edges for best unjoined relation adjacent to `joined`, minimizing estimated output rows.
-  (def- pick-best-edge ((rels (pvec DwCboRel)) (edges (pvec DwCboEdge)) (joined (map i64 bool))
-                        (cur-est f64) (i i64) (n i64) (best-id i64) (best-out f64) (best-rel-est f64))
-                       -> (tuple i64 f64 f64)
+  ;; Combine all edges connecting unjoined `cand` to `joined`: returns (anchor-id . est-rows), anchor=-1 if none, est=-1.0 on overflow.
+  (def- cbo-cand-score ((edges (pvec DwCboEdge)) (joined (map i64 bool)) (cand i64) (cur-est f64) (re f64)
+                        (i i64) (n i64) (anchor i64) (best-fo f64) (est f64)) -> (pair i64 f64)
     (if (fx>= i n)
-      (vec best-id best-out best-rel-est)
+      (cons anchor
+        (cond
+          ((or (fx< anchor 0) (f64< est 0.0)) est)
+          ((f64< est 1.0) 1.0)
+          (t est)))
       (let* ((ed (pvec-ref edges i))
              (l (dwcboedge-left ed))
              (r (dwcboedge-right ed))
-             (hl (has joined l))
-             (hr (has joined r))
-             (cand (cond ((and hl (not hr)) r) ((and hr (not hl)) l) (t -1))))
-        (if (fx< cand 0)
-          (pick-best-edge rels edges joined cur-est (fx+ i 1) n best-id best-out best-rel-est)
-          (let ((cr (find-rel-by-id rels cand 0 (pvec-len rels))))
-            (if (null cr)
-              (pick-best-edge rels edges joined cur-est (fx+ i 1) n best-id best-out best-rel-est)
-              (let* ((re (rel-est-rows cr))
-                     (out-e (f64* (f64* cur-est re) (dwcboedge-fanout ed)))
-                     (out-c (if (f64< out-e 1.0) 1.0 out-e)))
-                (if (or (fx< best-id 0) (f64< out-c best-out))
-                  (pick-best-edge rels edges joined cur-est (fx+ i 1) n cand out-c re)
-                  (pick-best-edge rels edges joined cur-est (fx+ i 1) n best-id best-out best-rel-est)))))))))
+             (conn (cond
+                     ((and (fx= r cand) (has joined l)) l)
+                     ((and (fx= l cand) (has joined r)) r)
+                     (t -1))))
+        (if (fx< conn 0)
+          (cbo-cand-score edges joined cand cur-est re (fx+ i 1) n anchor best-fo est)
+          (let* ((fo (dwcboedge-fanout ed))
+                 (nest (cond
+                         ((fx< anchor 0) (cbo-mul-est cur-est re fo))
+                         ((f64< est 0.0) -1.0)
+                         (t (let ((p (f64* est fo))) (if (not (f64= (f64- p p) 0.0)) -1.0 p)))))
+                 (nanch (if (or (fx< anchor 0) (f64< fo best-fo)) conn anchor))
+                 (nbfo (if (or (fx< anchor 0) (f64< fo best-fo)) fo best-fo)))
+            (cbo-cand-score edges joined cand cur-est re (fx+ i 1) n nanch nbfo nest))))))
 
-  ;; Validate CBO relations (unique non-negative IDs, rows >= 0, finite sel in (0.0, 1.0]).
-  (def- cbo-valid-rels-p ((rels (pvec DwCboRel)) (i i64) (n i64) (seen (map i64 bool))) -> bool
+  ;; Scan unjoined relations for the connected candidate minimizing estimated output rows (tracks real anchor-id and overflow).
+  (def- pick-best-rel ((rels (pvec DwCboRel)) (edges (pvec DwCboEdge)) (joined (map i64 bool))
+                       (cur-est f64) (i i64) (n i64) (best-id i64) (best-anc i64)
+                       (best-out f64) (best-rel-est f64) (saw-ovf bool))
+                      -> (tuple i64 i64 f64 f64 bool)
     (if (fx>= i n)
-      t
+      (vec best-id best-anc best-out best-rel-est saw-ovf)
+      (let* ((r (pvec-ref rels i))
+             (cid (dwcborel-id r)))
+        (if (has joined cid)
+          (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est saw-ovf)
+          (let* ((re (rel-est-rows r))
+                 (sc (cbo-cand-score edges joined cid cur-est re 0 (pvec-len edges) -1 1e308 0.0))
+                 (anc (car sc))
+                 (out-c (cdr sc)))
+            (cond
+              ((fx< anc 0)
+               (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est saw-ovf))
+              ((f64< out-c 0.0)
+               (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est t))
+              ((or (fx< best-id 0) (f64< out-c best-out))
+               (pick-best-rel rels edges joined cur-est (fx+ i 1) n cid anc out-c re saw-ovf))
+              (t
+               (pick-best-rel rels edges joined cur-est (fx+ i 1) n best-id best-anc best-out best-rel-est saw-ovf))))))))
+
+  ;; Validate CBO relations (unique non-negative IDs, rows >= 0, finite sel in (0.0, 1.0]), returning ID map or nil.
+  (def- cbo-collect-rel-ids ((rels (pvec DwCboRel)) (i i64) (n i64) (seen (map i64 bool))) -> (? (map i64 bool))
+    (if (fx>= i n)
+      seen
       (let* ((r (pvec-ref rels i))
              (id (dwcborel-id r))
              (sel (dwcborel-sel r)))
         (if (or (fx< id 0) (has seen id) (fx< (dwcborel-rows r) 0) (not (f64= (f64- sel sel) 0.0))
                 (not (f64> sel 0.0)) (f64> sel 1.0))
           nil
-          (cbo-valid-rels-p rels (fx+ i 1) n (put seen id t))))))
+          (cbo-collect-rel-ids rels (fx+ i 1) n (put seen id t))))))
 
-  ;; Validate CBO join edges (finite positive fanout, non-self edge).
-  (def- cbo-valid-edges-p ((edges (pvec DwCboEdge)) (i i64) (n i64)) -> bool
+  ;; Validate CBO join edges (known endpoints in `seen`, non-self edge, finite positive fanout).
+  (def- cbo-valid-edges-p ((edges (pvec DwCboEdge)) (i i64) (n i64) (seen (map i64 bool))) -> bool
     (if (fx>= i n)
       t
       (let* ((ed (pvec-ref edges i))
+             (l (dwcboedge-left ed))
+             (r (dwcboedge-right ed))
              (fo (dwcboedge-fanout ed)))
-        (if (or (fx= (dwcboedge-left ed) (dwcboedge-right ed))
+        (if (or (fx= l r) (not (has seen l)) (not (has seen r))
                 (not (f64= (f64- fo fo) 0.0)) (not (f64> fo 0.0)))
           nil
-          (cbo-valid-edges-p edges (fx+ i 1) n)))))
+          (cbo-valid-edges-p edges (fx+ i 1) n seen)))))
 
-  ;; Iteratively grow the optimal left-deep join plan; fails closed with Err on disconnected graphs!
+  ;; Iteratively grow the optimal left-deep join plan; fails closed on disconnected graphs or cardinality overflow.
   (def- cbo-grow-loop ((rels (pvec DwCboRel)) (edges (pvec DwCboEdge)) (joined (map i64 bool))
-                       (cur-id i64) (cur-est f64) (rem i64) (acc (pvec DwCboStep)))
+                       (cur-est f64) (rem i64) (acc (pvec DwCboStep)))
                       -> (res/Result (pvec DwCboStep) s/DwErr)
     (if (fx<= rem 0)
       (res/Ok acc)
-      (let* ((pick (pick-best-edge rels edges joined cur-est 0 (pvec-len edges) -1 1e308 0.0))
+      (let* ((pick (pick-best-rel rels edges joined cur-est 0 (pvec-len rels) -1 -1 1e308 0.0 nil))
              (nid (vec-ref pick 0))
-             (nout (vec-ref pick 1))
-             (nest (vec-ref pick 2)))
-        (if (fx< nid 0)
-          (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: disconnected join graph or unknown relation ID"))
-          ;; Always build hash table on smaller side; push Bloom semi-join when build * 4 < probe!
-          (let* ((build-cur (not (f64> cur-est nest)))
-                 (bid (if build-cur cur-id nid))
-                 (pid (if build-cur nid cur-id))
-                 (b-est (if build-cur cur-est nest))
-                 (p-est (if build-cur nest cur-est))
-                 (push-bf (f64< (f64* b-est 4.0) p-est))
-                 (step (make-dwcbostep bid pid nout push-bf)))
-            (cbo-grow-loop rels edges (put joined nid t) nid nout (fx- rem 1) (pvec-push acc step)))))))
+             (anc (vec-ref pick 1))
+             (nout (vec-ref pick 2))
+             (nest (vec-ref pick 3))
+             (ovf (vec-ref pick 4)))
+        (cond
+          ((and (fx< nid 0) ovf)
+           (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: estimated join cardinality overflow")))
+          ((fx< nid 0)
+           (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: disconnected join graph or unknown relation ID")))
+          (t
+           ;; Always build hash table on smaller side; push Bloom semi-join when build < probe * 0.25 (overflow-safe).
+           (let* ((build-cur (not (f64> cur-est nest)))
+                  (bid (if build-cur anc nid))
+                  (pid (if build-cur nid anc))
+                  (b-est (if build-cur cur-est nest))
+                  (p-est (if build-cur nest cur-est))
+                  (push-bf (f64< b-est (f64* p-est 0.25)))
+                  (step (make-dwcbostep bid pid nout push-bf)))
+             (cbo-grow-loop rels edges (put joined nid t) nout (fx- rem 1) (pvec-push acc step))))))))
 
   ;; Plan optimal multi-way join order with automatic build-side selection and Bloom semi-join pushdown!
   (def dw-cbo-plan-joins ((rels (pvec DwCboRel)) (edges (pvec DwCboEdge))) -> (res/Result (pvec DwCboStep) s/DwErr)
-    (let ((n (pvec-len rels)))
+    (let* ((n (pvec-len rels))
+           (seen (cbo-collect-rel-ids rels 0 n (make-map))))
       (cond
-        ((not (cbo-valid-rels-p rels 0 n (make-map)))
+        ((null seen)
          (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: invalid or duplicate relation metadata")))
-        ((not (cbo-valid-edges-p edges 0 (pvec-len edges)))
-         (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: invalid join edge metadata")))
+        ((not (cbo-valid-edges-p edges 0 (pvec-len edges) seen))
+         (res/Err (s/DwErrInvalidArg "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID")))
         ((fx<= n 1) (res/Ok (pvec-empty)))
         (t
          (let* ((seed (find-smallest-rel rels 0 n -1 1e308))
                 (sid (car seed))
                 (sest (cdr seed)))
-           (cbo-grow-loop rels edges (put (make-map) sid t) sid sest (fx- n 1) (pvec-empty))))))))
+           (cbo-grow-loop rels edges (put (make-map) sid t) sest (fx- n 1) (pvec-empty))))))))

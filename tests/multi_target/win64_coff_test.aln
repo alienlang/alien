@@ -1036,7 +1036,7 @@
                 (and (not (fx= (nth 0 bnofp) 0)) (w4-contains-p (nth 2 bnofp) "prologue longer than 255 bytes")))))
     (if (not (and (w4-tool-exists-p (w4-readobj)) (w4-tool-exists-p (w4-objdump))))
       (w4-skip st5 "win64 SEH: big counted frames keep verified .pdata/.xdata" "llvm-readobj+objdump")
-      (w4-big-frame-objs st5 dir (list 27 28 29 30 31 130)))))
+      (w4-big-frame-objs st5 dir (list 28 29 30 31 32 130)))))
 
 ;; Text of function fname in objdump output dis, up to the next function header ("" when absent).
 (def w4-fn-text ((dis str) (fname str)) -> str

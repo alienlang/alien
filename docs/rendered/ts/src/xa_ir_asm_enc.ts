@@ -4825,8 +4825,8 @@ export function xaObjX64UnwChkTailPushes(fn: unknown, insts: unknown): unknown {
 }
 
 /**
- * True for an instruction the rsp-only (nofp) prologue collector would describe: a push, sub rsp by a multiple of 8,
- * mov rbp, rsp, lea rbp, [rsp+d] or an aligned xmm save to [rsp+d].
+ * True for an instruction the rsp-only (nofp) prologue collector would describe (or a Win64 stack probe preceding
+ * sub rsp): a push, probe (op 182), sub rsp by a multiple of 8, mov rbp, rsp, lea rbp, [rsp+d] or aligned xmm save.
  */
 export function xaObjX64UnwPrologOpP(ins: unknown): unknown {
   const op = head(ins);
@@ -4835,20 +4835,23 @@ export function xaObjX64UnwPrologOpP(ins: unknown): unknown {
     (
       al_bool((op === 20n)) ||
       (
-        (al_bool((op === 1n)) && (al_bool((nth(1n, ins) === 5n)) && al_bool((nth(2n, ins) === 4n)))) ||
+        al_bool((op === 182n)) ||
         (
+          (al_bool((op === 1n)) && (al_bool((nth(1n, ins) === 5n)) && al_bool((nth(2n, ins) === 4n)))) ||
           (
-            al_bool((op === 12n)) &&
             (
-              al_bool((nth(1n, ins) === 4n)) &&
-              (al_bool((nth(2n, ins) > 0n)) && al_bool(((nth(2n, ins) & 7n) === 0n)))
-            )
-          ) ||
-          (
-            (al_bool((op === 14n)) && (al_bool((nth(1n, ins) === 5n)) && al_bool((nth(2n, ins) === 4n)))) ||
+              al_bool((op === 12n)) &&
+              (
+                al_bool((nth(1n, ins) === 4n)) &&
+                (al_bool((nth(2n, ins) > 0n)) && al_bool(((nth(2n, ins) & 7n) === 0n)))
+              )
+            ) ||
             (
-              (al_bool((op === 151n)) || al_bool((op === 98n))) &&
-              (al_bool((nth(1n, ins) === 4n)) && al_bool((nth(3n, ins) >= 6n)))
+              (al_bool((op === 14n)) && (al_bool((nth(1n, ins) === 5n)) && al_bool((nth(2n, ins) === 4n)))) ||
+              (
+                (al_bool((op === 151n)) || al_bool((op === 98n))) &&
+                (al_bool((nth(1n, ins) === 4n)) && al_bool((nth(3n, ins) >= 6n)))
+              )
             )
           )
         )

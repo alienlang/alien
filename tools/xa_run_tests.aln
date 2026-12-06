@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/xa_run_tests.aln -- Standalone Zero-Libc Native Alien Test, Examples & Verify Runner
 ;;; Pure Alien test runner with OS-thread parallel waves and zero-fork checks.
-;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]
+;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]
 ;;; Or compile standalone: build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 
 (import exp.str :as s)
@@ -280,12 +280,14 @@
 (def xrt-cli-specs ()
   (list (list "jobs" 'str "-j" nil "Max parallel jobs (1..9999; default auto 1..8)")
         (list "gc-size" 'str nil nil "Runtime GC nursery size in bytes (ELF _start flag)")
-        (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")))
+        (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")
+        (list "fast" 'flag nil nil "Run the default AlienWeb suite (web only)")
+        (list "full" 'flag nil nil "Include long fuzz and DST suites (web only)")))
 
 ;; Format the concise usage string plus exp.cli option details.
 (def xrt-usage-text (prog)
   (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
-    (cat "usage: " p " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n"
+    (cat "usage: " p " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n"
          (cli/format-usage p "Native Alien test, examples, and verification runner." (xrt-cli-specs)))))
 
 ;; Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -451,10 +453,11 @@
     ((< n 1) 1)
     (t n)))
 
-;; Test whether cmd is one of the seven supported subcommands.
+;; Recognize a supported subcommand before probing the toolchain.
 (def xrt-valid-cmd-p (cmd)
   (or (equal cmd "deps")
       (equal cmd "test")
+      (equal cmd "web")
       (equal cmd "examples")
       (equal cmd "verify")
       (equal cmd "all")
@@ -1751,6 +1754,7 @@
                          "bench/search/bm25_alien.aln"
                          "bench/search/hnsw_alien.aln"
                          "bench/raster/scene.aln" "bench/raster/run.aln"
+                         "bench/physics2d/scene.aln" "bench/physics2d/run.aln"
                          "bench/gif_webp/run.aln"
                          "bench/gif_webp/alien_arm.aln"
                          "bench/raft/run.aln" "bench/raft/driver.aln"
@@ -1758,7 +1762,8 @@
                          "bench/crypto_proto/run.aln"
                          "bench/rope_crdt/workload.aln" "bench/rope_crdt/run.aln"
                          "bench/h2_ws/run.aln" "bench/h2_ws/driver.aln" "bench/h2_ws/fixtures.aln"
-                         "bench/peg/fixtures.aln" "bench/peg/peg_alien.aln" "bench/peg/run.aln"))
+                         "bench/peg/fixtures.aln" "bench/peg/peg_alien.aln" "bench/peg/run.aln"
+                         "bench/scicomp/run.aln" "bench/scicomp/bench_scicomp.aln"))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
@@ -1820,6 +1825,7 @@
                         "tests/exp_xlsx_test.aln" "tests/exp_xlsx_regress_test.aln"
                         "tests/exp_xlsx_hostile_test.aln" "tests/exp_xlsx_oracle_test.aln"
                         "tests/exp_raster_test.aln" "tests/exp_raster_hostile_test.aln"
+                        "tests/exp_physics2d_test.aln" "tests/exp_physics2d_edge_test.aln" "tests/exp_physics2d_review_test.aln"
                         "tests/exp_x509_test.aln" "tests/exp_x509_hostile_test.aln" "tests/exp_x509_oracle_test.aln"
                         "tests/exp_x509_regress_test.aln"
                         "tests/exp_gif_webp_test.aln" "tests/exp_gif_webp_hostile_test.aln"
@@ -1828,7 +1834,9 @@
                         "tests/exp_rope_crdt_test.aln" "tests/exp_rope_crdt_hostile_test.aln" "tests/exp_rope_crdt_oracle_test.aln"
                         "tests/exp_rope_crdt_regress_test.aln"
                         "tests/exp_h2_ws_test.aln" "tests/exp_h2_ws_hostile_test.aln" "tests/exp_h2_ws_regress_test.aln"
-                        "tests/exp_peg_test.aln" "tests/exp_peg_hostile_test.aln")))
+                        "tests/exp_peg_test.aln" "tests/exp_peg_hostile_test.aln"
+                        "tests/exp_scicomp_test.aln" "tests/exp_scicomp_oracle_test.aln" "tests/exp_scicomp_fuzz_test.aln"
+                        "tests/exp_scicomp_regress_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -2023,10 +2031,12 @@
     (xrt-cmd-job "exp-bpe-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "bpe")) env-s wd nil)
     (xrt-cmd-job "exp-audio-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "audio")) env-s wd nil)
     (xrt-cmd-job "exp-tsdb-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "tsdb")) env-s wd nil)
+    (xrt-cmd-job "exp-timeseries-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "timeseries")) env-s wd nil)
     (xrt-cmd-job "exp-search-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "search")) env-s wd nil)
     (xrt-cmd-job "exp-geo-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geo")) env-s wd nil)
     (xrt-cmd-job "exp-xlsx-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "xlsx")) env-s wd nil)
     (xrt-cmd-job "exp-raster-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raster")) env-s wd nil)
+    (xrt-cmd-job "exp-physics2d-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "physics2d")) env-s wd nil)
     (xrt-cmd-job "exp-x509-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "x509")) env-s wd nil)
     (xrt-cmd-job "exp-gif-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "gif")) env-s wd nil)
     (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
@@ -2034,7 +2044,8 @@
     (xrt-cmd-job "exp-cryptoproto-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cryptoproto")) env-s wd nil)
     (xrt-cmd-job "exp-ropecrdt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ropecrdt")) env-s wd nil)
     (xrt-cmd-job "exp-http2-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "http2")) env-s wd nil)
-    (xrt-cmd-job "exp-peg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "peg")) env-s wd nil)))
+    (xrt-cmd-job "exp-peg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "peg")) env-s wd nil)
+    (xrt-cmd-job "exp-scicomp-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "scicomp")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
@@ -2254,6 +2265,22 @@
       drc
       (let ((st (xrt-do-test-body (xrt-new-state nil) cfg jobs "" "")))
         (car (xrt-summary st))))))
+
+;; Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
+(def- xrt-cmd-web (cfg jobs opts) (!io !fs-ro !exec)
+  (let* ((repo (get cfg "repo"))
+         (runner (sh/path-join repo "build/alien-run"))
+         (script "tests/web/run_web_tests.aln")
+         (args (append (list "--lib-dir" "lib" script "--jobs" (str (xrt-cap16 jobs)))
+                       (if (get opts "fast") (list "--fast") nil)
+                       (if (get opts "full") (list "--full") nil))))
+    (if (not (and (sh/file-p runner) (sh/exec-p runner)))
+      (progn (print-err "[FAIL] web: build/alien-run not found or not executable") 1)
+      (let ((r (xrt-exec-in-repo repo (get cfg "need-cd")
+                 (list (cons "PATH" (get cfg "script-path"))) (cons runner args))))
+        (xrt-write-stdout (at r 1))
+        (xrt-write-stderr (at r 2))
+        (at r 0)))))
 
 ;; Run the `examples` command: deps preflight, all examples (parallel when jobs > 1), and summary.
 (def xrt-cmd-examples (cfg jobs) (!io !fs !exec !actors !try)
@@ -2677,6 +2704,9 @@
                                  2)
                                (let ((jobs (cdr jobs-res)))
                                  (cond
+                                   ((equal cmd "web") (xrt-cmd-web cfg jobs opts))
+                                   ((or (get opts "fast") (get opts "full"))
+                                    (progn (print-err "ERROR: --fast and --full are only supported by web") 2))
                                    ((equal cmd "deps") (xrt-run-deps (get cfg "repo") (get cfg "aug-path")))
                                    ((equal cmd "summary-selftest") (xrt-cmd-summary-selftest cfg))
                                    ((equal cmd "test") (xrt-cmd-test cfg jobs))

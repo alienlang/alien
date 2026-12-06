@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -341,22 +341,58 @@ def xa_be_x64_ffi_nogc_p(nm):
             (
                 al_equal(nm, "rt_ffi_span_eq") or
                 (
-                    al_equal(nm, "rt_ffi_copy_at") or
+                    al_equal(nm, "rt_ffi_memeq") or
                     (
-                        al_equal(nm, "rt_ffi_memcpy") or
+                        al_equal(nm, "rt_ffi_copy_at") or
                         (
-                            al_equal(nm, "rt_ffi_memset") or
+                            al_equal(nm, "rt_ffi_memcpy") or
                             (
-                                al_equal(nm, "rt_ffi_read_u8") or
+                                al_equal(nm, "rt_ffi_memset") or
                                 (
-                                    al_equal(nm, "rt_ffi_write_u8") or
+                                    al_equal(nm, "rt_ffi_read_u8") or
                                     (
-                                        al_equal(nm, "rt_ffi_write_i64") or
+                                        al_equal(nm, "rt_ffi_write_u8") or
                                         (
-                                            al_equal(nm, "rt_ffi_write_f64") or
+                                            al_equal(nm, "rt_ffi_read_i64_fx") or
                                             (
-                                                al_equal(nm, "rt_ffi_scan_copy_json_str") or
-                                                (al_equal(nm, "rt_ffi_parse_i64_to") or al_equal(nm, "rt_ffi_parse_f64_to"))
+                                                al_equal(nm, "rt_ffi_read_i32") or
+                                                (
+                                                    al_equal(nm, "rt_ffi_read_u32") or
+                                                    (
+                                                        al_equal(nm, "rt_ffi_write_i32") or
+                                                        (
+                                                            al_equal(nm, "rt_ffi_write_i64") or
+                                                            (
+                                                                al_equal(nm, "rt_ffi_write_f64") or
+                                                                (
+                                                                    al_equal(nm, "rt_ffi_scan_copy_json_str") or
+                                                                    (
+                                                                        al_equal(nm, "rt_ffi_parse_i64_to") or
+                                                                        (
+                                                                            al_equal(nm, "rt_ffi_parse_f64_to") or
+                                                                            (
+                                                                                al_equal(nm, "rt_ffi_read_leb128_to") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_ffi_read_zigzag_to") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_ffi_read_zigzag_array") or
+                                                                                        (
+                                                                                            al_equal(nm, "rt_ffi_write_leb128") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_ffi_write_zigzag") or
+                                                                                                (al_equal(nm, "rt_ffi_write_zigzag_from") or al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
                                             )
                                         )
                                     )
@@ -2508,6 +2544,46 @@ def xa_be_x64_xmm_save_ins(fr, base, disp, xreg):
 def xa_be_x64_xmm_rest_ins(fr, xreg, base, disp):
     return [(97 if al_truthy(xa_be_x64_fr_has_simd(fr)) else 95), xreg, base, disp]
 
+# True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
+# assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
+def xa_be_x64_xmm_free_p(fr, x):
+    return (al_bool(al_num_eq(x, 15)) and (al_bool((al_len(fr) > 27)) and al_bool((not (fr[27] is None)))))
+
+# Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
+def xa_be_x64_emit_xmm_tmp_save(fr, base, disp, x, st):
+    if al_truthy(xa_be_x64_xmm_free_p(fr, x)):
+        return st
+    else:
+        return xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, base, disp, x), st)
+
+# Restore XMM temporary `x` from `[base + disp]` after a lowering clobbered it, unless it is the free FP scratch.
+def xa_be_x64_emit_xmm_tmp_rest(fr, x, base, disp, st):
+    if al_truthy(xa_be_x64_xmm_free_p(fr, x)):
+        return st
+    else:
+        return xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, x, base, disp), st)
+
+# Save XMM temporary `x` with explicit store opcode `op` (96 movsd, 98 movupd) unless it is the free FP scratch.
+def xa_be_x64_emit_xmm_tmp_save_op(fr, op, disp, x, st):
+    if al_truthy(xa_be_x64_xmm_free_p(fr, x)):
+        return st
+    else:
+        return xa_be_x64_emit([op, 5, disp, x], st)
+
+# Restore XMM temporary `x` with explicit load opcode `op` (95 movsd, 97 movupd) unless it is the free FP scratch.
+def xa_be_x64_emit_xmm_tmp_rest_op(fr, op, x, disp, st):
+    if al_truthy(xa_be_x64_xmm_free_p(fr, x)):
+        return st
+    else:
+        return xa_be_x64_emit([op, x, 5, disp], st)
+
+# Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+def xa_be_x64_fr_with_scratch(fr, target):
+    if (al_len(fr) > 27):
+        return fr
+    else:
+        return xa_air_list_to_vec(append(xa_be_x64_vec_to_list(fr), [xa_air_ra_tgt_is_reserved_p(target, "xmm15")]))
+
 # Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 def xa_be_x64_store_xmm(xloc, xreg, fr, st):
     tag = head(xloc)
@@ -3453,7 +3529,9 @@ def xa_be_x64_mir_insts_loop(insts, i, n, vmap, vrep_m, target, all_caller_clobs
         return xa_be_x64_mir_insts_loop(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, cons(xa_be_x64_mir_inst(xa_air_v_inst_at(insts, i), vmap, vrep_m, target, all_caller_clobs), acc))
 
 # Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
-# Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
+# Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
+# cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
+# unlock needs an uncounted frame, which a cold safepoint's save plan would count).
 # local
 def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, acc, fmask, clo_rev):
     if (i >= n):
@@ -3463,7 +3541,8 @@ def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs,
         op0 = xa_air_inst_op(ins)
         op = (op0 if stringp(op0) else str(op0))
         c0 = (al_at(op, 0) if (al_len(op) > 0) else 0)
-        mi = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns)
+        mi0 = xa_be_x64_mir_inst_op(ins, op, c0, vmap, vrep_m, target, all_caller_clobs, nogc_fns)
+        mi = (xa_be_x64_mir_cold_call(op, mi0) if al_num_eq((fmask & 5120), 1024) else mi0)
         extra = (512 if (al_num_eq(c0, 104) and al_equal(op, "h.case")) else (1024 if (al_num_eq(c0, 99) and
             al_num_eq((fmask & 3072), 0) and
             (al_equal(op, "call.rt") or al_equal(op, "call") or al_equal(op, "call.u")) and
@@ -3474,6 +3553,46 @@ def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs,
             else clo_rev
         )
         return xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, nogc_fns, cons(mi, acc), (fmask | (xa_air_ra_minst_flags(mi) | extra)), clo1)
+
+# True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
+# cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
+# the arena scrub plan does not cover the save slots.
+def xa_be_x64_cold_csp_ok_p(blocks, i, n):
+    if (i >= n):
+        return True
+    elif al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(blocks, i)), "handler")):
+        return None
+    elif al_truthy(xa_be_x64_insts_open_region_p(xa_air_blk_insts(xa_air_v_blk_at(blocks, i)), 0, xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blocks, i))))):
+        return None
+    else:
+        return xa_be_x64_cold_csp_ok_p(blocks, al_wrap((i + 1)), n)
+
+# True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`.
+def xa_be_x64_insts_open_region_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy((
+        lambda op:
+            (al_equal(op, "h.catch.enter") or al_equal(op, "h.arena.enter"))
+    )(str(xa_air_inst_op(xa_air_v_inst_at(insts, i))))):
+        return True
+    else:
+        return xa_be_x64_insts_open_region_p(insts, al_wrap((i + 1)), n)
+
+# A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
+# live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
+# around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
+def xa_be_x64_mir_cold_call(op, mi):
+    fl = xa_air_ra_minst_flags(mi)
+    if ((not al_num_eq((fl & 2), 0)) and
+        al_num_eq((fl & 256), 0) and
+        (al_equal(op, "call.rt") or
+            al_equal(op, "call") or
+            al_equal(op, "call.u") or
+            al_equal(op, "call.clo"))):
+        return xa_air_ra_mk_minst(mi[0], mi[1], mi[2], None, (fl | 256))
+    else:
+        return mi
 
 # Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
 # layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
@@ -3508,7 +3627,7 @@ def xa_be_x64_noreturn_rt_p(nm):
 # Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 # Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 # local
-def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, clo_rev, blk_acc, sp_p, catch_p):
+def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, clo_rev, blk_acc, sp_p, catch_p, csp_off):
     if (i >= n):
         clo_vids = reverse(clo_rev)
         blks = xa_air_list_to_vec(reverse(blk_acc))
@@ -3527,7 +3646,7 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         battrs = xa_air_blk_attrs(blk)
         insts = xa_air_blk_insts(blk)
         ni = xa_air_v_ninsts(insts)
-        cold_seed = (1024 if (pairp(battrs) and al_truthy(xa_air_v_has_attr_p(battrs, "cold"))) else (2048 if al_num_eq(i, 0) else 0))
+        cold_seed = (csp_off | (1024 if (pairp(battrs) and al_truthy(xa_air_v_has_attr_p(battrs, "cold"))) else (2048 if al_num_eq(i, 0) else 0)))
         handler_p = (xa_air_v_has_attr_p(battrs, "handler") if pairp(battrs) else None)
         params = al_vec_ref(bpvids, i)
         mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, nogc_fns, None, cold_seed, clo_rev)
@@ -3602,7 +3721,7 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
                 norm_succs
             )
         )
-        return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch))
+        return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch), csp_off)
 
 # Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 # vreg list needed to drive register allocation.
@@ -3631,7 +3750,13 @@ def xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns):
         )
     )
     mir_vrep_m = (vrep_m if al_truthy(xa_be_x64_vregs_has_fp_p(vregs, 0, al_len(vregs))) else None)
-    bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None)
+    csp_off = (
+        0
+        if (al_truthy(xa_air_ra_tgt_is_pinned_p(target, "r12")) and
+            al_truthy(xa_be_x64_cold_csp_ok_p(blocks, 0, nblks)))
+        else 4096
+    )
+    bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None, csp_off)
     return [
         xa_air_ra_mk_mfn(
             xa_air_fn_name(air_fn),

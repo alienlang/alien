@@ -968,7 +968,11 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-read-str") orelse
                 (S =:= "ffi-read-cstr") orelse
                 (S =:= "ffi-read-i64") orelse
+                (S =:= "ffi-read-i64-fx") orelse
                 (S =:= "ffi-write-i64") orelse
+                (S =:= "ffi-read-i32") orelse
+                (S =:= "ffi-read-u32") orelse
+                (S =:= "ffi-write-i32") orelse
                 (S =:= "ffi-read-f64") orelse
                 (S =:= "ffi-write-f64") orelse
                 (S =:= "ffi-read-u8") orelse
@@ -978,10 +982,18 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-find-json-special") orelse
                 (S =:= "ffi-skip-json-ws") orelse
                 (S =:= "ffi-span-eq") orelse
+                (S =:= "ffi-memeq") orelse
                 (S =:= "ffi-copy-at") orelse
                 (S =:= "ffi-scan-copy-json-str") orelse
                 (S =:= "ffi-parse-i64-to") orelse
                 (S =:= "ffi-parse-f64-to") orelse
+                (S =:= "ffi-read-leb128-to") orelse
+                (S =:= "ffi-read-zigzag-to") orelse
+                (S =:= "ffi-read-zigzag-array") orelse
+                (S =:= "ffi-write-leb128") orelse
+                (S =:= "ffi-write-zigzag") orelse
+                (S =:= "ffi-write-zigzag-from") orelse
+                (S =:= "ffi-write-zigzag-array") orelse
                 (S =:= "ffi-read-f64-vec") orelse
                 (S =:= "ffi-read-f64-vec-into!") orelse
                 (S =:= "ffi-write-f64-vec") orelse

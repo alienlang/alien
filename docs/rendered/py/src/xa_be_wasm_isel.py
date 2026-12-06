@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -351,22 +351,58 @@ def xa_be_wasm_mem_width(ty):
 # Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes (its width plus any
 # static memarg offset). An address below 4 KiB, or one whose last byte lies past memory, raises the recoverable
 # memory-fault error (rt_wasm_oob_trap leaves through the exit tag) instead of an uncatchable wasm trap, so export-c
-# wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb);
-# $memlim4k is always far above nb, so the right side cannot wrap.
+# wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb),
+# read from a per-width limit global for the common widths; $memlim4k is always far above nb, so the right side
+# cannot wrap. A failing test branches to the function's shared trap block (xa-be-wasm-oob-br).
 def xa_be_wasm_chk_addr(nb, fx, mc, acc):
     ta = fx.get("ta")
+    lim = xa_be_wasm_g_lim(nb)
     __th_1 = acc
     __th_2 = xa_obj_wasm_local_tee(ta, __th_1)
     __th_3 = xa_obj_wasm_i64_const(4096, __th_2)
     __th_4 = xa_obj_wasm_op(125, __th_3)
-    __th_5 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_4)
-    __th_6 = xa_be_wasm_chk_span(nb, __th_5)
-    __th_7 = xa_obj_wasm_if(64, __th_6)
-    __th_8 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_7)
-    __th_9 = xa_obj_wasm_unreachable(__th_8)
-    __th_10 = xa_obj_wasm_end(__th_9)
-    __th_11 = xa_obj_wasm_local_get(ta, __th_10)
-    return xa_obj_wasm_op(167, __th_11)
+    __th_5 = xa_be_wasm_chk_limit(nb, lim, __th_4)
+    __th_6 = xa_be_wasm_oob_br(__th_5)
+    __th_7 = xa_obj_wasm_local_get(ta, __th_6)
+    return xa_obj_wasm_op(167, __th_7)
+
+# Biased form of xa-be-wasm-chk-addr: the i64 on the stack is already addr - 4096, and the checked i32 it leaves
+# is that biased value, so the access adds 4096 back through its memarg offset (xa-be-wasm-moff).
+def xa_be_wasm_chk_addr_b(nb, fx, mc, acc):
+    ta = fx.get("ta")
+    __th_1 = acc
+    __th_2 = xa_obj_wasm_local_tee(ta, __th_1)
+    __th_3 = xa_be_wasm_chk_limit(nb, xa_be_wasm_g_lim(nb), __th_2)
+    __th_4 = xa_be_wasm_oob_br(__th_3)
+    __th_5 = xa_obj_wasm_local_get(ta, __th_4)
+    return xa_obj_wasm_op(167, __th_5)
+
+# Does a load or store with offset operand off use the biased address form? Only a nonzero immediate offset folds
+# the -4096 bias into its own constant for free; the access then carries memarg offset 4096.
+def xa_be_wasm_bias_p(off):
+    return (
+        al_eq(xa_air_v_op_tag(off), sym("imm-i")) and
+        al_bool((not al_num_eq(xa_air_v_op_arg1(off), 0)))
+    )
+
+# Memarg offset of a load or store addressed by xa-be-wasm-addr-b / xa-be-wasm-addrx-b with offset operand off.
+def xa_be_wasm_moff(off):
+    if al_truthy(xa_be_wasm_bias_p(off)):
+        return 4096
+    else:
+        return 0
+
+# Compare addr - 4096 (on the stack) against the nb-byte access limit, from global lim when present.
+def xa_be_wasm_chk_limit(nb, lim, acc):
+    if (lim is None):
+        return xa_be_wasm_chk_span(nb, xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), acc))
+    else:
+        return xa_obj_wasm_op(86, xa_obj_wasm_global_get(lim, acc))
+
+# Branch to the function's shared memory-fault trap block (rt_wasm_oob_trap) when the i32 on the stack is nonzero:
+# a `(tbr)` placeholder that xa-obj-wasm-pp-body turns into `br_if` once the body's nesting depth is known.
+def xa_be_wasm_oob_br(acc):
+    return cons([sym("tbr")], acc)
 
 # Finish the bounds compare of xa-be-wasm-chk-addr ($memlim4k is on the stack above addr - 4096): a one-byte access
 # traps on (addr - 4096) >=u $memlim4k, a wider one on (addr - 4096) >u ($memlim4k - nb).
@@ -390,10 +426,7 @@ def xa_be_wasm_chk_range(n, fx, mc, acc):
     __th_6 = xa_obj_wasm_op(124, __th_5)
     __th_7 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_6)
     __th_8 = xa_obj_wasm_op(86, __th_7)
-    __th_9 = xa_obj_wasm_if(64, __th_8)
-    __th_10 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_9)
-    __th_11 = xa_obj_wasm_unreachable(__th_10)
-    return xa_obj_wasm_end(__th_11)
+    return xa_be_wasm_oob_br(__th_8)
 
 # Push the i32 address base + off (both operands, off typically immediate), checked for an nb-byte access.
 def xa_be_wasm_addr(base, off, nb, fx, mc, acc):
@@ -408,6 +441,35 @@ def xa_be_wasm_addr(base, off, nb, fx, mc, acc):
     )
     return cons(xa_be_wasm_chk_addr(nb, fx, tail(r1), head(r1)), tail(r1))
 
+# Load/store addressing: like xa-be-wasm-addr, but a nonzero immediate offset k is pushed as k - 4096 and checked
+# biased (xa-be-wasm-chk-addr-b), saving the separate bias subtraction; pair with memarg offset xa-be-wasm-moff.
+def xa_be_wasm_addr_b(base, off, nb, fx, mc, acc):
+    if al_truthy(xa_be_wasm_bias_p(off)):
+        r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc)
+        return cons(
+            xa_be_wasm_chk_addr_b(nb, fx, tail(r0), cons(124, xa_obj_wasm_i64_const((xa_air_v_op_arg1(off) - 4096), head(r0)))),
+            tail(r0)
+        )
+    else:
+        return xa_be_wasm_addr(base, off, nb, fx, mc, acc)
+
+# Indexed form of xa-be-wasm-addr-b: base + idx*scale + off (a zero immediate offset adds nothing).
+def xa_be_wasm_addrx_b(base, idx, scale, off, nb, fx, mc, acc):
+    r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc)
+    r1 = xa_be_wasm_op(idx, 126, None, fx, tail(r0), head(r0))
+    r2 = xa_be_wasm_op(scale, 126, None, fx, tail(r1), head(r1))
+    a2 = cons(124, cons(126, head(r2)))
+    if al_truthy(xa_be_wasm_bias_p(off)):
+        return cons(
+            xa_be_wasm_chk_addr_b(nb, fx, tail(r2), cons(124, xa_obj_wasm_i64_const((xa_air_v_op_arg1(off) - 4096), a2))),
+            tail(r2)
+        )
+    elif al_eq(xa_air_v_op_tag(off), sym("imm-i")):
+        return cons(xa_be_wasm_chk_addr(nb, fx, tail(r2), a2), tail(r2))
+    else:
+        r3 = xa_be_wasm_op(off, 126, None, fx, tail(r2), a2)
+        return cons(xa_be_wasm_chk_addr(nb, fx, tail(r3), cons(124, head(r3))), tail(r3))
+
 # Push the i32 address base + idx*scale + off, checked for an nb-byte access.
 def xa_be_wasm_addrx(base, idx, scale, off, nb, fx, mc, acc):
     r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc)
@@ -419,44 +481,52 @@ def xa_be_wasm_addrx(base, idx, scale, off, nb, fx, mc, acc):
 
 # Emit a typed load from the i32 address on the stack, leaving the value in its natural valtype.
 def xa_be_wasm_load_ty(ty, acc):
+    return xa_be_wasm_load_ty_o(ty, 0, acc)
+
+# xa-be-wasm-load-ty with static memarg offset mo.
+def xa_be_wasm_load_ty_o(ty, mo, acc):
     if al_equal(ty, "f64"):
-        return xa_obj_wasm_mem(43, 3, 0, acc)
+        return xa_obj_wasm_mem(43, 3, mo, acc)
     elif al_equal(ty, "f32"):
-        return xa_obj_wasm_mem(42, 2, 0, acc)
+        return xa_obj_wasm_mem(42, 2, mo, acc)
     elif al_equal(ty, "i32"):
-        return xa_obj_wasm_mem(52, 2, 0, acc)
+        return xa_obj_wasm_mem(52, 2, mo, acc)
     elif al_equal(ty, "i16"):
-        return xa_obj_wasm_mem(50, 1, 0, acc)
+        return xa_obj_wasm_mem(50, 1, mo, acc)
     elif al_equal(ty, "i8"):
-        return xa_obj_wasm_mem(48, 0, 0, acc)
+        return xa_obj_wasm_mem(48, 0, mo, acc)
     elif al_equal(ty, "b1"):
         __th_1 = acc
-        __th_2 = xa_obj_wasm_mem(45, 0, 0, __th_1)
+        __th_2 = xa_obj_wasm_mem(45, 0, mo, __th_1)
         __th_3 = xa_obj_wasm_i32_const(0, __th_2)
         return xa_obj_wasm_op(71, __th_3)
     elif al_equal(ty, "vec"):
-        return xa_obj_wasm_uleb(0, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(0, cons(253, acc))))
+        return xa_obj_wasm_uleb(mo, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(0, cons(253, acc))))
     else:
-        return xa_obj_wasm_mem(41, 3, 0, acc)
+        return xa_obj_wasm_mem(41, 3, mo, acc)
 
 # Emit a typed store of (i32 address, value) on the stack.
 def xa_be_wasm_store_ty(ty, acc):
+    return xa_be_wasm_store_ty_o(ty, 0, acc)
+
+# xa-be-wasm-store-ty with static memarg offset mo.
+def xa_be_wasm_store_ty_o(ty, mo, acc):
     if al_equal(ty, "f64"):
-        return xa_obj_wasm_mem(57, 3, 0, acc)
+        return xa_obj_wasm_mem(57, 3, mo, acc)
     elif al_equal(ty, "f32"):
-        return xa_obj_wasm_mem(56, 2, 0, acc)
+        return xa_obj_wasm_mem(56, 2, mo, acc)
     elif al_equal(ty, "i32"):
-        return xa_obj_wasm_mem(62, 2, 0, acc)
+        return xa_obj_wasm_mem(62, 2, mo, acc)
     elif al_equal(ty, "i16"):
-        return xa_obj_wasm_mem(61, 1, 0, acc)
+        return xa_obj_wasm_mem(61, 1, mo, acc)
     elif al_equal(ty, "i8"):
-        return xa_obj_wasm_mem(60, 0, 0, acc)
+        return xa_obj_wasm_mem(60, 0, mo, acc)
     elif al_equal(ty, "b1"):
-        return xa_obj_wasm_mem(58, 0, 0, acc)
+        return xa_obj_wasm_mem(58, 0, mo, acc)
     elif al_equal(ty, "vec"):
-        return xa_obj_wasm_uleb(0, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(11, cons(253, acc))))
+        return xa_obj_wasm_uleb(mo, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(11, cons(253, acc))))
     else:
-        return xa_obj_wasm_mem(55, 3, 0, acc)
+        return xa_obj_wasm_mem(55, 3, mo, acc)
 
 # Valtype produced by xa-be-wasm-load-ty for an AIR memory type.
 def xa_be_wasm_mem_vt(ty):
@@ -711,7 +781,7 @@ def xa_be_wasm_emit_call_core(nm, cargs, fx, mc, acc):
 def xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc):
     args = xa_air_inst_args(ins)
     nm = xa_air_v_callee_name(args)
-    sp = xa_be_wasm_safepoint_p(ins)
+    sp = xa_be_wasm_safepoint_p(ins, mc.get("nogc"))
     xs = (xa_be_wasm_across(bi, ii, fx) if al_truthy(sp) else None)
     a0 = xa_be_wasm_spill(xs, fx, acc)
     cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, a0)
@@ -1261,9 +1331,10 @@ def xa_be_wasm_emit_load(ins, fx, mc, acc):
     rest = (args if (ty is None) else tail(args))
     d = head(xa_air_inst_dsts(ins))
     mty = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) if (ty is None) else ty)
-    r = xa_be_wasm_addr(nth(0, rest), (nth(1, rest) if pairp(tail(rest)) else [sym("imm-i"), 0]), xa_be_wasm_mem_width(mty), fx, mc, acc)
+    off = (nth(1, rest) if pairp(tail(rest)) else [sym("imm-i"), 0])
+    r = xa_be_wasm_addr_b(nth(0, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc)
     return cons(
-        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
+        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))),
         tail(r)
     )
 
@@ -1274,9 +1345,9 @@ def xa_be_wasm_emit_store(ins, fx, mc, acc):
     rest = (args if (ty is None) else tail(args))
     vop = nth(2, rest)
     mty = (xa_be_wasm_opty(vop, fx) if (ty is None) else ty)
-    r0 = xa_be_wasm_addr(nth(0, rest), nth(1, rest), xa_be_wasm_mem_width(mty), fx, mc, acc)
+    r0 = xa_be_wasm_addr_b(nth(0, rest), nth(1, rest), xa_be_wasm_mem_width(mty), fx, mc, acc)
     r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
-    return cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
+    return cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(nth(1, rest)), head(r1)), tail(r1))
 
 # Lower l.loadx: (type T) base idx scale off.
 def xa_be_wasm_emit_loadx(ins, fx, mc, acc):
@@ -1286,9 +1357,9 @@ def xa_be_wasm_emit_loadx(ins, fx, mc, acc):
     d = head(xa_air_inst_dsts(ins))
     mty = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) if (ty is None) else ty)
     off = (nth(3, rest) if (xa_list_len(rest) >= 4) else [sym("imm-i"), 0])
-    r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+    r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc)
     return cons(
-        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
+        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))),
         tail(r)
     )
 
@@ -1301,9 +1372,9 @@ def xa_be_wasm_emit_storex(ins, fx, mc, acc):
     vop = nth(al_wrap((n - 1)), rest)
     off = (nth(3, rest) if (n >= 5) else [sym("imm-i"), 0])
     mty = (xa_be_wasm_opty(vop, fx) if (ty is None) else ty)
-    r0 = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+    r0 = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc)
     r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0))
-    return cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
+    return cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(off), head(r1)), tail(r1))
 
 # Lower l.store.wb obj off v: plain store followed by the rt_rem_slot generational/arena barrier.
 def xa_be_wasm_emit_store_wb(ins, fx, mc, acc):
@@ -1379,7 +1450,7 @@ def xa_be_wasm_emit_mem_bulk(ins, copy_p, fx, mc, acc):
         lget(tc),
         gget(xa_be_wasm_g_memlim()),
         op(86),
-        trap_if("rt_wasm_oob_trap", mc)
+        xa_be_wasm_oob_br()
     )
     r1 = xa_be_wasm_op(nth(0, args), 126, None, fx, tail(r0), a0)
     a1 = xa_be_wasm_chk_range(tc, fx, tail(r1), xa_be_wasm_chk_addr(1, fx, tail(r1), head(r1)))
@@ -2344,6 +2415,20 @@ def xa_be_wasm_edge_pop(rparams, fx, acc):
     else:
         return xa_be_wasm_edge_pop(tail(rparams), fx, xa_obj_wasm_local_set(xa_be_wasm_loc(head(rparams), fx), acc))
 
+# Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+def xa_be_wasm_brif_p(bref, bi, fx):
+    return (
+        al_bool((xa_air_v_op_arg2(bref) is None)) and
+        al_bool((fx.get("bidx").get(xa_air_v_op_arg1(bref)) > bi))
+    )
+
+# Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+def xa_be_wasm_brif(bref, bi, d, fx, acc):
+    return xa_obj_wasm_br_if(
+        al_wrap((al_wrap((al_wrap((fx.get("bidx").get(xa_air_v_op_arg1(bref)) - bi)) - 1)) + d)),
+        acc
+    )
+
 # Is a block ref a no-argument fallthrough to the next block?
 def xa_be_wasm_fall_p(bref, bi, fx):
     return (
@@ -2488,7 +2573,15 @@ def xa_be_wasm_lower_term(tm, bi, d, fx, mc, acc):
         r0 = xa_be_wasm_op(nth(0, args), 127, None, fx, mc, acc)
         bt = nth(1, args)
         bf = nth(2, args)
-        if (al_num_eq(d, 0) and al_truthy(xa_be_wasm_fall_p(bf, bi, fx))):
+        if (al_num_eq(d, 0) and
+            al_truthy(xa_be_wasm_fall_p(bt, bi, fx)) and
+            al_truthy(xa_be_wasm_brif_p(bf, bi, fx))):
+            return cons(xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))), tail(r0))
+        elif al_truthy(xa_be_wasm_brif_p(bt, bi, fx)):
+            return xa_be_wasm_edge(bf, bi, d, fx, tail(r0), xa_be_wasm_brif(bt, bi, d, fx, head(r0)))
+        elif al_truthy(xa_be_wasm_brif_p(bf, bi, fx)):
+            return xa_be_wasm_edge(bt, bi, d, fx, tail(r0), xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))))
+        elif (al_num_eq(d, 0) and al_truthy(xa_be_wasm_fall_p(bf, bi, fx))):
             r1 = xa_be_wasm_edge(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
             return cons(xa_obj_wasm_end(head(r1)), tail(r1))
         elif (al_num_eq(d, 0) and al_truthy(xa_be_wasm_fall_p(bt, bi, fx))):
@@ -2925,7 +3018,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     cfg = xa_be_wasm_cfg_info(blks, valtbl)
     infos = nth(2, cfg)
     livein = xa_be_wasm_live_fix(infos, {}, nb)
-    across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, valtbl, {})
+    across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, valtbl, mc.get("nogc"), {})
     sl = xa_be_wasm_assign_slots(map_keys(across), across, {}, 0)
     k = tail(sl)
     scan = xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, {}, None, None)

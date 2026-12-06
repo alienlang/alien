@@ -1006,13 +1006,14 @@ pub fn xa_air_ra_tgt_reg_class(tgt: Vec<Val>, r: Val) -> Symbol {
     }
 }
 
-/// Shared x86-64 target descriptor builder parameterized by root, volatile-FP, and pinned register sets.
+/// Shared x86-64 target descriptor builder parameterized by root, volatile-FP, pinned and reserved register sets.
 // local
-fn xa_air_ra_mk_target_x64(roots: Val, fps: Val, pinned: Val) -> Val {
-    xa_air_ra_mk_target("x86-64", roots, None, vec!["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], fps, None, pinned, vec!["r11"], 8, vec!["rdi", "rsi", "rdx", "rcx", "r8", "r9"], vec!["rax", "rdx", "rcx", "r8"])
+fn xa_air_ra_mk_target_x64(roots: Val, fps: Val, pinned: Val, reserved: Val) -> Val {
+    xa_air_ra_mk_target("x86-64", roots, None, vec!["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], fps, None, pinned, reserved, 8, vec!["rdi", "rsi", "rdx", "rcx", "r8", "r9"], vec!["rax", "rdx", "rcx", "r8"])
 }
 
-/// Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11`).
+/// Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11` and
+/// the scalar FP scratch `xmm15`, which every SysV caller-saved lowering temporary may clobber without a save).
 pub fn xa_air_ra_target_x64() -> Val {
     xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r15"], vec![
         "xmm0",
@@ -1029,12 +1030,12 @@ pub fn xa_air_ra_target_x64() -> Val {
         "xmm11",
         "xmm12",
         "xmm13",
-        "xmm14",
-        "xmm15"
-    ], vec!["r12", "r13", "rbp", "rsp"])
+        "xmm14"
+    ], vec!["r12", "r13", "rbp", "rsp"], vec!["r11", "xmm15"])
 }
 
-/// Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`).
+/// Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, reserved
+/// `r11` and the FP scratch `xmm15`).
 pub fn xa_air_ra_target_x64_r15() -> Val {
     xa_air_ra_mk_target_x64(vec!["rbx", "r14"], vec![
         "xmm0",
@@ -1051,17 +1052,18 @@ pub fn xa_air_ra_target_x64_r15() -> Val {
         "xmm11",
         "xmm12",
         "xmm13",
-        "xmm14",
-        "xmm15"
-    ], vec!["r12", "r13", "r15", "rbp", "rsp"])
+        "xmm14"
+    ], vec!["r12", "r13", "r15", "rbp", "rsp"], vec!["r11", "xmm15"])
 }
 
-/// Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only).
+/// Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only;
+/// `xmm15` is callee-saved there, so lowering temporaries keep saving it).
 pub fn xa_air_ra_target_win64() -> Val {
-    xa_air_ra_mk_target_x64(vec!["rbx", "r14"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], vec!["r12", "r13", "r15", "rbp", "rsp"])
+    xa_air_ra_mk_target_x64(vec!["rbx", "r14"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], vec!["r12", "r13", "r15", "rbp", "rsp"], vec!["r11"])
 }
 
-/// Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`).
+/// Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`;
+/// reserved `r11` and the FP scratch `xmm15`, as in `xa-air-ra-target-x64`).
 pub fn xa_air_ra_target_x64_nhr() -> Val {
     xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r15", "r12", "r13"], vec![
         "xmm0",
@@ -1078,12 +1080,12 @@ pub fn xa_air_ra_target_x64_nhr() -> Val {
         "xmm11",
         "xmm12",
         "xmm13",
-        "xmm14",
-        "xmm15"
-    ], vec!["rbp", "rsp"])
+        "xmm14"
+    ], vec!["rbp", "rsp"], vec!["r11", "xmm15"])
 }
 
-/// Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`).
+/// Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, reserved `r11`
+/// and the FP scratch `xmm15`).
 pub fn xa_air_ra_target_x64_r15_nhr() -> Val {
     xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r12", "r13"], vec![
         "xmm0",
@@ -1100,14 +1102,14 @@ pub fn xa_air_ra_target_x64_r15_nhr() -> Val {
         "xmm11",
         "xmm12",
         "xmm13",
-        "xmm14",
-        "xmm15"
-    ], vec!["r15", "rbp", "rsp"])
+        "xmm14"
+    ], vec!["r15", "rbp", "rsp"], vec!["r11", "xmm15"])
 }
 
-/// Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`).
+/// Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`;
+/// `xmm15` stays callee-saved, as in `xa-air-ra-target-win64`).
 pub fn xa_air_ra_target_win64_nhr() -> Val {
-    xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r12", "r13"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], vec!["r15", "rbp", "rsp"])
+    xa_air_ra_mk_target_x64(vec!["rbx", "r14", "r12", "r13"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], vec!["r15", "rbp", "rsp"], vec!["r11"])
 }
 
 /// Map an x86-64 RA target descriptor to its matching no-heap-regs twin (unlocking `r12`/`r13`), or unchanged if already unlocked/non-x64.

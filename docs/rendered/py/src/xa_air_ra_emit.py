@@ -1219,7 +1219,10 @@ def xa_air_ra_chk_precise_insts(minsts, i, blk_start, live, occ, loc_map, vrep_m
             al_bool((not al_truthy(tcall_p))) and
             (al_bool((not al_truthy(csp_p))) and al_bool((not al_num_eq((fl & 1), 0))))
         )
-        call_p = (al_bool((not al_truthy(tcall_p))) and al_bool((not al_num_eq((fl & 2), 0))))
+        call_p = (
+            al_bool((not al_truthy(tcall_p))) and
+            (al_bool((not al_truthy(csp_p))) and al_bool((not al_num_eq((fl & 2), 0))))
+        )
         clobs0 = mi[3]
         clobs = (all_caller if (al_truthy(call_p) or (al_truthy(sp_p) and (clobs0 is None))) else clobs0)
         defs = mi[2]

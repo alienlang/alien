@@ -1,0 +1,1002 @@
+;;; tests/db/w8_bugswarm_c4_test.aln -- Wave 8 Track 5 Bug Swarm Cycle 4 regression & fuzz suite
+;;; Covers vector_acr (forged chunk / shard / micro-batch replies), vector_quant (edge shapes, NaN/Inf, AVQ1 fuzz),
+;;; vector_sql (literal fuzz, LIMIT, injection, empty/all-deleted tables, non-finite DbBytes), tier25 (ACOL, ACZ4,
+;;; ADLT fuzz with fd/mmap leak checks, delta monotonicity, batch-read bounds, compactor epochs), tier25_auto,
+;;; dw_bridge, graph, acr_2pc (tx-id reuse, misaligned shards, unappliable mutations, idempotent duplicates),
+;;; acr_cdc_durable, plus scratch-built --acr (elastic, graph_acr) and native embed_c / embed_reactive drivers, a read-only
+;;; audit probe of pager / pg_w7_dispatch, and AArch64 cross-compile sanity of the embedding libraries.
+;;;
+;;; Run: build/alien --lib-dir lib --file tests/db/w8_bugswarm_c4_test.aln --run main -O2 --caps all
+;;; (also passes with --acr; every disk test runs in an exception-safe mktemp -d scratch directory).
+
+(import result :as res)
+(import exp.sh :as sh)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.vector :as vec)
+(import exp.db.vector_acr :as va)
+(import exp.db.vector_quant :as vq)
+(import exp.db.vector_sql :as vs)
+(import exp.db.tier25 :as t25)
+(import exp.db.tier25_auto :as ta)
+(import exp.db.dw_bridge :as br)
+(import exp.dw.schema :as dws)
+(import exp.db.graph :as gr)
+(import exp.db.acr_2pc :as tpc)
+(import exp.db.acr_cdc_durable :as cdc)
+(import exp.db.pager :as pg)
+(import exp.db.pg_w7_dispatch :as pgd)
+
+;; ---------------------------------------------------------------------------
+;; 0. Assertion, PRNG, mutation & scratch helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert cond-val is true, aborting with label on failure.
+(def- assert! ((cond-val bool) (label str)) -> bool !io
+  (if cond-val t (error (cat "FAIL: " label))))
+
+;; Deterministic 31-bit fixnum-safe LCG PRNG step.
+(def- prng-next ((seed i64)) -> i64
+  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; True when thunk raises a runtime error (a trap a fail-closed decoder must never produce).
+(def- (traps !e) ((th (fn () bool !e))) -> bool (!try !e)
+  (eq (at (xa-try th) 0) 'err))
+
+;; Keep all test disk writes inside an exception-safe scratch directory.
+(def- (in-storage-scratch !e) ((label str) (body (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (match (res/from-try (xa-try (lambda () -> bool (sh/with-temp-dir "w8-c4-bugswarm" body))))
+    ((res/Ok ok) ok)
+    ((res/Err msg) (error (cat "FAIL [" label "]: " msg)))))
+
+;; s with byte p replaced by b (p clamped into range; s unchanged when empty).
+(def- set-byte ((s str) (p i64) (b i64)) -> str
+  (if (fx= (len s) 0) s
+    (let ((q (fxmod p (len s))))
+      (cat (sub s 0 q) (bytes-byte (fxand b 255)) (sub s (fx+ q 1) (len s))))))
+
+;; s with the 8 bytes at off replaced by the little-endian encoding of non-negative v (unchanged when out of range).
+(def- set-u64 ((s str) (off i64) (v i64)) -> str
+  (if (or (fx< off 0) (fx> (fx+ off 8) (len s))) s (cat (sub s 0 off) (bytes-u64 v) (sub s (fx+ off 8) (len s)))))
+
+;; Deterministic mutation number seed of s: byte flip, truncation, 8-byte field forge in the header, byte insertion
+;; or duplication of a tail slice (header offsets come from hdr-len).
+(def- mutate ((s str) (seed i64) (hdr-len i64)) -> str
+  (let* ((r1 (prng-next seed))
+         (r2 (prng-next r1))
+         (n (imax 1 (len s)))
+         (op (fxmod r1 5)))
+    (cond
+      ((fx= op 0) (set-byte s r2 (fx+ 1 (fxmod r1 255))))
+      ((fx= op 1) (sub s 0 (fxmod r2 n)))
+      ((fx= op 2) (set-u64 s (fx* 4 (fxmod r2 (imax 1 (fx/ hdr-len 4))))
+                     (vec-ref (vec 0 1 255 65536 2147483647 1099511627775 1152921504606846975) (fxmod r1 7))))
+      ((fx= op 3) (let ((p (fxmod r2 n))) (cat (sub s 0 (imin p (len s))) (bytes-byte (fxmod r1 256)) (sub s (imin p (len s)) (len s)))))
+      (t (cat s (sub s (fxmod r2 n) (len s)))))))
+
+;; Larger of two i64 values.
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Smaller of two i64 values.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Fill lanes i..dim-1 of v with deterministic values in [-1, 1); returns (vector . next seed).
+(def- gv-loop ((dim i64) (i i64) (seed i64) (v !f32-vec)) -> (pair f32-vec i64)
+  (if (fx>= i dim) (cons v seed)
+    (let ((ns (prng-next seed)))
+      (gv-loop dim (fx+ i 1) ns (f32-vec-set v i (f64- (f64/ (f64 (fxand ns 1048575)) 524288.0) 1.0))))))
+
+;; n deterministic dim-lane vectors from seed.
+(def- gen-vecs ((n i64) (dim i64) (seed i64) (acc (list f32-vec))) -> (vec f32-vec)
+  (if (fx<= n 0) (apply vec (reverse acc))
+    (let ((p (gv-loop dim 0 seed (f32-vec-make dim 0.0))))
+      (gen-vecs (fx- n 1) dim (cdr p) (cons (car p) acc)))))
+
+;; Number of open file descriptors of this process (/proc/self/fd entries), or -1 when unavailable.
+(def- fd-count () -> i64 (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir "/proc/self/fd"))))
+    ((res/Ok xs) (len xs))
+    ((res/Err _) -1)))
+
+;; Write bytes to path (create/truncate), returning t on a complete write.
+(def- put-file ((path str) (bs str)) -> bool !fs
+  (let ((fd (fd-open path 86 420)))
+    (if (fx< fd 0) nil
+      (let* ((w (fd-pwrite fd bs 0)) (c (fd-close fd))) (and (fx= w (len bs)) (fx= c 0))))))
+
+;; Unwrap an Ok DbSnap or abort with the DbErr message.
+(def- ok-snap ((r (res/Result st/DbSnap dbt/DbErr))) -> st/DbSnap
+  (match r ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. vector_acr: forged chunk, shard and micro-batch replies; empty and all-deleted indexes
+;; ---------------------------------------------------------------------------
+
+;; Index ix with both large slabs stripped (the shell a swap init carries).
+(def- shell-of ((ix vec/HnswIndex)) -> vec/HnswIndex
+  (vec/hnsw-with-slabs ix (f32-vec-make 0 0.0) (i32-vec-make 0 0)))
+
+;; Wait for one VecSlabOk reply of the coordinator.
+(def- await-slab-ok () -> bool !actors
+  (recv-match ((va/VecSlabOk ok) ok)))
+
+;; Regression VA1/VA2: a forged chunk count, out-of-range, short, negative or duplicate chunks must neither complete a
+;; swap early nor corrupt the slab; the swap only completes once every exact chunk arrived.
+(def- test-va-forged-swap () -> bool (!io !actors)
+  (let* ((a (vec/hnsw-build-batch (vec/VecDistL2) 8 8 32 (gen-vecs 60 8 11 nil)))
+         (b (vec/hnsw-build-batch (vec/VecDistL2) 8 8 32 (gen-vecs 90 8 77 nil)))
+         (qs (gen-vecs 12 8 5 nil))
+         (ref-a (vec/hnsw-search-batch a qs 5 32))
+         (ref-b (vec/hnsw-search-batch b qs 5 32))
+         (p (va/vec-acr-slab-start a 2))
+         (pid (va/vecslabpool-pid p))
+         (me (self))
+         (fl (vec/hnsw-flat b))
+         (gr (vec/hnsw-graph b))
+         (flen (f32-vec-len fl))
+         (glen (i32-vec-len gr))
+         (_ (assert! (equal ref-a (va/vec-acr-slab-search p qs 5 32)) "VA1: initial slab parity"))
+         (_ (send pid (va/VecSlabSwapInit me (shell-of b) flen glen 0)))
+         (_ (assert! (not (await-slab-ok)) "VA1: forged chunk total rejected"))
+         (_ (assert! (equal ref-a (va/vec-acr-slab-search p qs 5 32)) "VA1: old snapshot still served"))
+         (_ (send pid (va/VecSlabSwapInit me (shell-of b) flen glen 2)))
+         (_ (send pid (va/VecSlabSwapChunk me 5 fl)))
+         (_ (send pid (va/VecSlabSwapChunk me -1 fl)))
+         (_ (send pid (va/VecSlabSwapChunk me 0 (f32-vec-make (fx- flen 1) 0.0))))
+         (_ (send pid (va/VecSlabSwapGraphChunk me 3 gr)))
+         (_ (send pid (va/VecSlabSwapGraphChunk me 0 (i32-vec-make 1 0))))
+         (_ (send pid (va/VecSlabSwapChunk me 0 fl)))
+         (_ (send pid (va/VecSlabSwapChunk me 0 (f32-vec-make flen 9.0))))
+         (_ (send pid (va/VecSlabSwapGraphChunk me 0 gr)))
+         (_ (assert! (await-slab-ok) "VA2: exact chunks complete the swap"))
+         (_ (assert! (equal ref-b (va/vec-acr-slab-search p qs 5 32)) "VA2: swapped slab bit-exact (no forged lanes)"))
+         (_ (assert! (fx= (va/vec-acr-slab-count p) 90) "VA2: swapped count")))
+    (va/vec-acr-slab-stop p)))
+
+;; Regression VA3: forged builder replies (out-of-range shard, wrong dimension, wrong size) already queued in the
+;; caller's mailbox must not trap or replace a real shard of hnsw-build-parallel.
+(def- test-va-forged-build () -> bool (!io !actors !try)
+  (let* ((data (gen-vecs 64 8 21 nil))
+         (qs (gen-vecs 6 8 99 nil))
+         (ref (va/hnsw-shards-search-batch (va/hnsw-build-parallel (vec/VecDistL2) 8 8 32 data 4) qs 4 32))
+         (junk (vec/hnsw-build-batch (vec/VecDistL2) 3 8 32 (gen-vecs 16 3 1 nil)))
+         (wrong-n (vec/hnsw-build-batch (vec/VecDistL2) 8 8 32 (gen-vecs 3 8 1 nil)))
+         (me (self))
+         (_ (send me (va/VecRepIndex 99 junk)))
+         (_ (send me (va/VecRepIndex -2 junk)))
+         (_ (send me (va/VecRepIndex 0 junk)))
+         (_ (send me (va/VecRepIndex 1 wrong-n)))
+         (sh (va/hnsw-build-parallel (vec/VecDistL2) 8 8 32 data 4)))
+    (and (assert! (equal ref (va/hnsw-shards-search-batch sh qs 4 32)) "VA3: forged shard replies dropped, parity kept")
+         (assert! (traps (lambda () -> bool (fx= (va/hnswshards-n (va/hnsw-build-parallel (vec/VecDistL2) 8 8 32 (apply vec (list (f32-vec-make 8 1.0) (f32-vec-make 3 1.0))) 2)) 2)))
+                  "VA3: wrong-length build vector raises in the caller (was a builder crash and a hung collector)"))))
+
+;; Regression VA4: forged micro-batch / shard replies with out-of-range tags, worker slots or sizes must not trap the
+;; replicated and shard pool collectors or perturb their results.
+(def- test-va-forged-replies () -> bool (!io !actors)
+  (let* ((data (gen-vecs 80 8 33 nil))
+         (ix (vec/hnsw-build-batch (vec/VecDistL2) 8 8 32 data))
+         (qs (gen-vecs 20 8 7 nil))
+         (ref (vec/hnsw-search-batch ix qs 4 32))
+         (p (va/vec-acr-pool-start ix 3))
+         (me (self))
+         (_ (send me (va/VecRepIds 999 0 (i64-vec-make 4 7))))
+         (_ (send me (va/VecRepIds 0 -3 (i64-vec-make 4 7))))
+         (_ (send me (va/VecRepIds 1 0 (i64-vec-make 999 7))))
+         (_ (assert! (equal ref (va/vec-acr-pool-search p qs 4 32)) "VA4: replicated pool parity under forged replies"))
+         (_ (va/vec-acr-pool-stop p))
+         (sh (va/hnsw-build-parallel (vec/VecDistL2) 8 8 32 data 3))
+         (sref (va/hnsw-shards-search-batch sh qs 4 32))
+         (sp (va/vec-acr-shard-pool-start sh))
+         (_ (send me (va/VecRepDist 77 (i64-vec-make 80 1) (f64-vec-make 80 0.0))))
+         (_ (send me (va/VecRepDist -1 (i64-vec-make 80 1) (f64-vec-make 80 0.0))))
+         (_ (send me (va/VecRepDist 0 (i64-vec-make 5 1) (f64-vec-make 5 0.0))))
+         (_ (assert! (equal sref (va/vec-acr-shard-pool-search sp qs 4 32)) "VA4: shard pool parity under forged replies")))
+    (va/vec-acr-pool-stop sp)))
+
+;; True when every lane of ids is -1.
+(def- all-neg ((ids i64-vec) (i i64)) -> bool
+  (or (fx>= i (i64-vec-len ids)) (and (fx= (i64-vec-ref ids i) -1) (all-neg ids (fx+ i 1)))))
+
+;; Index ix with slots i..n-1 tombstoned.
+(def- del-all ((ix vec/HnswIndex) (i i64) (n i64)) -> vec/HnswIndex
+  (if (fx>= i n) ix (del-all (vec/hnsw-delete ix i) (fx+ i 1) n)))
+
+;; Edge VA5: empty index, k = 0, empty query batch, all-deleted index and out-of-range tombstones on every search path.
+(def- test-va-edges () -> bool (!io !actors)
+  (let* ((e (vec/hnsw-new (vec/VecDistCosine) 4 8 32))
+         (qs (gen-vecs 5 4 3 nil))
+         (full (vec/hnsw-build-batch (vec/VecDistCosine) 4 8 32 (gen-vecs 9 4 4 nil)))
+         (dead (del-all full 0 9))
+         (p (va/vec-acr-pool-start e 2))
+         (sp (va/vec-shared-pool-start dead 4))
+         (cp (va/vec-acr-slab-start dead 2))
+         (_ (assert! (all-neg (va/vec-acr-pool-search p qs 3 16) 0) "VA5: empty replicated pool -> all -1"))
+         (_ (assert! (fx= (i64-vec-len (va/vec-acr-pool-search p qs 0 16)) 0) "VA5: k = 0 -> empty"))
+         (_ (assert! (fx= (i64-vec-len (va/vec-acr-pool-search p (vec) 3 16)) 0) "VA5: no queries -> empty"))
+         (_ (assert! (all-neg (va/vec-acr-pool-search sp qs 3 16) 0) "VA5: all-deleted shared pool -> all -1"))
+         (_ (assert! (all-neg (va/vec-acr-slab-search cp qs 3 16) 0) "VA5: all-deleted slab -> all -1"))
+         (_ (assert! (fx= (va/vec-acr-slab-count cp) 0) "VA5: all-deleted live count 0"))
+         (_ (assert! (va/vec-acr-slab-delete cp 999) "VA5: out-of-range slab tombstone acked"))
+         (_ (assert! (fx= (vec/hnsw-count (vec/hnsw-delete (vec/hnsw-delete full -1) 9)) 9) "VA5: OOB tombstones ignored"))
+         (_ (assert! (fx= (i64-vec-len (va/vec-acr-slab-search cp qs -1 16)) 0) "VA5: k < 0 rejected"))
+         (sh (va/hnsw-build-parallel (vec/VecDistCosine) 4 8 32 (vec) 5))
+         (_ (assert! (all-neg (va/hnsw-shards-search-batch sh qs 2 16) 0) "VA5: empty sharded build"))
+         (_ (va/vec-acr-pool-stop p)))
+    (va/vec-acr-slab-stop cp)))
+
+;; ---------------------------------------------------------------------------
+;; 2. vector_quant: edge shapes, non-finite inputs and 360-case AVQ1 decoder fuzz
+;; ---------------------------------------------------------------------------
+
+;; Rows of n copies of vector v.
+(def- copies ((v f32-vec) (n i64) (acc (list f32-vec))) -> (vec f32-vec)
+  (if (fx<= n 0) (apply vec acc) (copies v (fx- n 1) (cons v acc))))
+
+;; Edge VQ1: n = 0 / 1 / < nlist, dim 1 / 7, k = 0 / k > n, wrong-length, NaN and Inf queries and malformed build
+;; vectors never trap, and malformed queries answer nothing (fail closed) on BQ1 and PQ8, single and batch.
+(def- test-vq-edges () -> bool !io
+  (let* ((nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         (none (i64-vec-make 0 0))
+         (b0 (vq/bq1-build (vec/VecDistL2) 7 none (vec) 4 2 3))
+         (b1 (vq/bq1-build (vec/VecDistL2) 1 none (gen-vecs 1 1 3 nil) 4 2 3))
+         (b3 (vq/bq1-build (vec/VecDistCosine) 7 none (gen-vecs 3 7 5 nil) 8 8 3))
+         (p0 (vq/pq8-build (vec/VecDistL2) 7 3 none (vec) 2 2))
+         (p4 (vq/pq8-build (vec/VecDistIP) 7 3 none (gen-vecs 4 7 9 nil) 2 2))
+         (q7 (f32-vec-make 7 0.5))
+         (bad (apply vec (list (f32-vec-make 3 1.0) (f32-vec-make 7 inf) (f32-vec-make 7 1.0))))
+         (bb (vq/bq1-build (vec/VecDistL2) 7 none bad 1 1 3))
+         (pb (vq/pq8-build (vec/VecDistL2) 7 3 none bad 2 2)))
+    (and (assert! (null (vq/bq1-search b0 q7 3)) "VQ1: bq1 n = 0")
+         (assert! (fx= (length (vq/bq1-search b1 (f32-vec-make 1 1.0) 3)) 1) "VQ1: bq1 n = 1, dim 1, k > n")
+         (assert! (fx= (length (vq/bq1-search b3 q7 5)) 3) "VQ1: bq1 n < nlist, dim 7")
+         (assert! (null (vq/bq1-search b3 q7 0)) "VQ1: bq1 k = 0")
+         (assert! (null (vq/bq1-search b3 (f32-vec-make 3 1.0) 2)) "VQ1: bq1 short query fails closed (was OOB trap)")
+         (assert! (null (vq/bq1-search b3 (f32-vec-make 30 1.0) 2)) "VQ1: bq1 long query fails closed")
+         (assert! (null (vq/bq1-search b3 (f32-vec-make 7 nan) 2)) "VQ1: bq1 NaN query")
+         (assert! (all-neg (vq/bq1-search-batch b3 (copies (f32-vec-make 2 1.0) 3 nil) 2) 0) "VQ1: bq1 batch short queries")
+         (assert! (all-neg (vq/bq1-search-raw-batch b3 (copies (f32-vec-make 7 inf) 2 nil) 2) 0) "VQ1: bq1 raw Inf queries")
+         (assert! (fx= (length (vq/bq1-search bb q7 3)) 3) "VQ1: bq1 malformed build vectors fitted, all found")
+         (assert! (null (vq/pq8-search p0 q7 3)) "VQ1: pq8 n = 0")
+         (assert! (fx= (length (vq/pq8-search p4 q7 30)) 4) "VQ1: pq8 dim 7 m 3 k > n")
+         (assert! (null (vq/pq8-search p4 (f32-vec-make 2 1.0) 3)) "VQ1: pq8 short query fails closed")
+         (assert! (null (vq/pq8-search p4 (f32-vec-make 7 nan) 3)) "VQ1: pq8 NaN query")
+         (assert! (all-neg (vq/pq8-search-batch p4 (copies (f32-vec-make 20 1.0) 2 nil) 3) 0) "VQ1: pq8 batch long queries")
+         (assert! (fx= (i64-vec-len (vq/pq8-search-batch p4 (copies q7 2 nil) 0)) 0) "VQ1: pq8 batch k = 0")
+         (assert! (fx= (length (vq/pq8-search pb q7 3)) 3) "VQ1: pq8 malformed build vectors fitted, all found"))))
+
+;; Re-seal an AVQ1 body (all but the trailing 4 CRC bytes of a mutated blob, or the whole blob when sealed is nil).
+(def- avq1-reseal ((s str)) -> str
+  (if (fx< (len s) 4) s (let ((b (sub s 0 (fx- (len s) 4)))) (cat b (dbt/enc-u32 (bytes-crc32c b 0 (len b)))))))
+
+;; Decode one mutated AVQ1 blob as kind 1 (BQ1) or 2 (PQ8) and search any accepted index; returns 1 when accepted,
+;; 0 when rejected (a trap propagates to the caller's xa-try).
+(def- avq1-try ((m str) (kind i64) (q f32-vec)) -> i64
+  (if (fx= kind 1)
+    (match (vq/bq1-decode m)
+      ((res/Ok ix) (let* ((_ (vq/bq1-search ix q 4)) (_ (vq/bq1-search-batch ix (copies q 2 nil) 3))) 1))
+      ((res/Err _) 0))
+    (match (vq/pq8-decode m)
+      ((res/Ok ix) (let* ((_ (vq/pq8-search ix q 4)) (_ (vq/pq8-search-batch ix (copies q 2 nil) 3))) 1))
+      ((res/Err _) 0))))
+
+;; Fuzz cases i..n-1 over blob (half re-sealed so the header/section validators, not the CRC, must reject them);
+;; returns (traps . accepted).
+(def- avq1-fuzz ((blob str) (kind i64) (q f32-vec) (i i64) (n i64) (seed i64) (tr i64) (acc i64)) -> (pair i64 i64) !try
+  (if (fx>= i n) (cons tr acc)
+    (let* ((m0 (mutate blob seed 60))
+           (m (if (fx= (fxand i 1) 0) (avq1-reseal m0) m0))
+           (r (xa-try (lambda () -> i64 (avq1-try m kind q))))
+           (bad (eq (at r 0) 'err)))
+      (avq1-fuzz blob kind q (fx+ i 1) n (prng-next (fx+ seed i)) (if bad (fx+ tr 1) tr) (if bad acc (fx+ acc (at r 1)))))))
+
+;; Fuzz VQ2: 360 deterministic mutated / truncated / header-forged / overflow AVQ1 payloads (BQ1 and PQ8, half
+;; re-sealed with a valid CRC) decode fail-closed with zero traps; re-sealing an intact blob is the identity.
+(def- test-vq-avq1-fuzz () -> bool (!io !try)
+  (let* ((data (gen-vecs 40 7 17 nil))
+         (q (f32-vec-make 7 0.25))
+         (bblob (vq/bq1-encode (vq/bq1-build (vec/VecDistL2) 7 (i64-vec-make 0 0) data 4 2 3)))
+         (pblob (vq/pq8-encode (vq/pq8-build (vec/VecDistCosine) 7 3 (i64-vec-make 0 0) data 2 2)))
+         (_ (assert! (equal (avq1-reseal bblob) bblob) "VQ2: reseal identity"))
+         (fb (avq1-fuzz bblob 1 q 0 180 4242 0 0))
+         (fp (avq1-fuzz pblob 2 q 0 180 9191 0 0))
+         (_ (print (cat "  [INFO] AVQ1 fuzz: 360 cases, accepted " (str (fx+ (cdr fb) (cdr fp))) "\n"))))
+    (assert! (fx= (fx+ (car fb) (car fp)) 0) "VQ2: AVQ1 decode/search never traps")))
+
+;; ---------------------------------------------------------------------------
+;; 3. vector_sql: literal fuzz, LIMIT, injection, empty / all-deleted tables, non-finite DbBytes
+;; ---------------------------------------------------------------------------
+
+;; True when s is rejected as a pgvector literal.
+(def- lit-bad ((s str)) -> bool (match (vs/vec-sql-parse-vector s) ((res/Err _) t) ((res/Ok _) nil)))
+
+;; True when an accepted literal is non-empty and every lane is finite.
+(def- lit-sane ((s str)) -> bool
+  (match (vs/vec-sql-parse-vector s)
+    ((res/Err _) t)
+    ((res/Ok v) (and (fx> (f32-vec-len v) 0) (let ((d (f32-vec-dot v v))) (f64= (f64- d d) 0.0))))))
+
+;; Fuzz cases i..n-1 of mutated literals; returns the number of insane accepts or traps.
+(def- lit-fuzz ((base str) (i i64) (n i64) (seed i64) (bad i64)) -> i64 !try
+  (if (fx>= i n) bad
+    (let* ((m (mutate base seed 8))
+           (r (xa-try (lambda () -> bool (lit-sane m)))))
+      (lit-fuzz base (fx+ i 1) n (prng-next (fx+ seed i))
+        (if (and (eq (at r 0) 'ok) (at r 1)) bad (fx+ bad 1))))))
+
+;; Items table (id, cat, emb) for vector SQL tests with rows (pk . emb DbVal).
+(def- vsql-snap ((rows (list (pair i64 dbt/DbVal)))) -> st/DbSnap
+  (let* ((sc (dbt/make-tableschema 1 "items" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "cat" 'i64 t "")
+                     (dbt/make-coldef "emb" 'str t ""))
+               nil 'local))
+         (s0 (ok-snap (st/db-create-table (st/db-empty-snap "w8-c4-vsql") sc))))
+    (vsql-put s0 rows)))
+
+;; Insert (pk . emb) rows into the items table.
+(def- vsql-put ((s st/DbSnap) (rows (list (pair i64 dbt/DbVal)))) -> st/DbSnap
+  (if (null rows) s
+    (let ((p (car rows)))
+      (vsql-put (ok-snap (st/db-snap-put s 1 (dbt/make-dbrow (car p) (vec (dbt/DbInt (car p)) (dbt/DbInt (fxmod (car p) 3)) (cdr p)))))
+        (cdr rows)))))
+
+;; Snap with pks i..n-1 deleted from the items table.
+(def- vsql-del ((s st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n) s (vsql-del (ok-snap (st/db-snap-del s 1 i)) (fx+ i 1) n)))
+
+;; Primary keys of a vector query result (nil plus a -1 marker on error).
+(def- res-pks ((r (res/Result (list vs/VecResult) str))) -> (list i64)
+  (match r ((res/Ok xs) (map-pks xs)) ((res/Err _) (list -1))))
+
+;; Primary keys of result rows.
+(def- map-pks ((xs (list vs/VecResult))) -> (list i64)
+  (if (null xs) nil (cons (vs/vecresult-pk (car xs)) (map-pks (cdr xs)))))
+
+;; Text rows pk i..n-1 holding vector [i, i+1].
+(def- text-rows ((i i64) (n i64) (acc (list (pair i64 dbt/DbVal)))) -> (list (pair i64 dbt/DbVal))
+  (if (fx>= i n) (reverse acc)
+    (text-rows (fx+ i 1) n (cons (cons i (dbt/DbText (cat "[" (str i) "," (str (fx+ i 1)) "]"))) acc))))
+
+;; Regression / fuzz VS1: literal edge cases and 300 mutations, LIMIT bounds, WHERE injection, empty and all-deleted
+;; tables with HNSW / BQ1 indexes, non-finite DbBytes rows (now malformed, never ranked) and a hand-built binding
+;; whose slot map is shorter than its index (skipped, not trapped).
+(def- test-vsql () -> bool (!io !try)
+  (let* ((_ (assert! (and (lit-bad "'[]'") (lit-bad "[NaN]") (lit-bad "[Inf]") (lit-bad "[1e999]") (lit-bad "[-1e39]")
+                          (lit-bad "[1,]") (lit-bad "[,1]") (lit-bad "[1 2]") (lit-bad "[1]x") (lit-bad "")
+                          (lit-bad "'[1]") (lit-bad "[1e]") (lit-bad "[--1]") (lit-bad "[.]"))
+                     "VS1: malformed literals rejected"))
+         (_ (assert! (not (lit-bad " '[ 1 , -2.5e-3 ,3e+2 ]' ")) "VS1: spaced literal accepted"))
+         (_ (assert! (fx= (lit-fuzz "[0.5, -1.25e2, 3]" 0 300 31337 0) 0) "VS1: 300 literal mutations sane, no traps"))
+         (s0 (vsql-snap nil))
+         (q "SELECT id FROM items ORDER BY emb <-> '[1, 2]' LIMIT 3")
+         (_ (assert! (null (res-pks (vs/vec-sql-query s0 nil q))) "VS1: empty table, no index"))
+         (eb (match (vs/vec-sql-create-index s0 "CREATE INDEX ON items USING hnsw (emb)") ((res/Ok b) (list b)) ((res/Err e) (error e))))
+         (_ (assert! (null (res-pks (vs/vec-sql-query s0 eb "SELECT id FROM items ORDER BY emb <-> '[1]' LIMIT 3")))
+                     "VS1: empty table HNSW index (dim 1) answers nothing"))
+         (s1 (vsql-snap (text-rows 0 20 nil)))
+         (hb (match (vs/vec-sql-create-index s1 "CREATE INDEX ON items USING hnsw (emb) WITH (m = 4)") ((res/Ok b) (list b)) ((res/Err e) (error e))))
+         (bq (match (vs/vec-sql-create-index s1 "CREATE INDEX ON items USING bq1 (emb)") ((res/Ok b) (list b)) ((res/Err e) (error e))))
+         (exact (res-pks (vs/vec-sql-query s1 nil q)))
+         (_ (assert! (equal exact (list 1 0 2)) "VS1: exact scan order (ties by pk)"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb q)) exact) "VS1: HNSW parity"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 bq q)) exact) "VS1: BQ1 parity"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT -1")) (list -1)) "VS1: negative LIMIT"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 100001")) (list -1)) "VS1: huge LIMIT"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 99999999999999999999")) (list -1)) "VS1: overflow LIMIT"))
+         (_ (assert! (null (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 0"))) "VS1: LIMIT 0"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items WHERE cat = '1'' OR 1=1 --' ORDER BY emb <-> '[1,2]' LIMIT 3")) nil) "VS1: quoted injection is a literal"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items WHERE cat = 1 OR 1 = 1 ORDER BY emb <-> '[1,2]' LIMIT 3")) (list -1)) "VS1: OR injection rejected"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items WHERE cat = 1; DROP TABLE items ORDER BY emb <-> '[1,2]' LIMIT 3")) (list -1)) "VS1: stacked statement rejected"))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s1 hb "SELECT id FROM items ORDER BY emb <-> '[1,2,3]' LIMIT 3")) nil) "VS1: mismatched dim -> no rows"))
+         (dead (vsql-del s1 0 20))
+         (_ (assert! (null (res-pks (vs/vec-sql-query dead hb q))) "VS1: all-deleted table with stale HNSW binding"))
+         (_ (assert! (null (res-pks (vs/vec-sql-query dead bq q))) "VS1: all-deleted table with stale BQ1 binding"))
+         (nanv (f32-vec-make 2 (f64/ 0.0 0.0)))
+         (s2 (vsql-put s1 (list (cons 100 (dbt/DbBytes (bytes-from-tvec nanv 0 2)))
+                                (cons 101 (dbt/DbBytes (bytes-from-tvec (f32-vec-make 2 (f64/ 1.0 0.0)) 0 2))))))
+         (_ (assert! (equal (res-pks (vs/vec-sql-query s2 nil "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 30")) (res-pks (vs/vec-sql-query s1 nil "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 30")))
+                     "VS1: NaN/Inf DbBytes rows read as malformed, never ranked"))
+         (b0 (car hb))
+         (forged (vs/make-vecbinding (vs/vecbinding-spec b0) (vs/vecbinding-col b0) (vs/vecbinding-dim b0) (vs/vecbinding-index b0) (i64-vec-make 2 0))))
+    (assert! (not (traps (lambda () -> bool (equal (res-pks (vs/vec-sql-query s1 (list forged) q)) exact))))
+             "VS1: short slot map binding never traps")))
+
+;; ---------------------------------------------------------------------------
+;; 4. tier25: ACOL / ACZ4 / ADLT decoder fuzz with fd and mmap leak checks, delta monotonicity, batch-read bounds
+;; ---------------------------------------------------------------------------
+
+;; Two-column (id, v) integer table 1 with rows pk i..n-1 holding v = pk * mul.
+(def- int-snap ((uuid str) (n i64) (mul i64)) -> st/DbSnap
+  (let* ((sc (dbt/make-tableschema 1 "kv" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil ""))
+               nil 'local)))
+    (int-rows (ok-snap (st/db-create-table (st/db-empty-snap uuid) sc)) 0 n mul)))
+
+;; Insert rows pk i..n-1 (v = pk * mul) into table 1.
+(def- int-rows ((s st/DbSnap) (i i64) (n i64) (mul i64)) -> st/DbSnap
+  (if (fx>= i n) s
+    (int-rows (ok-snap (st/db-snap-put s 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fx* i mul)))))) (fx+ i 1) n mul)))
+
+;; Number of lines of /proc/self/maps (mapping count), or -1 when unavailable.
+(def- map-count () -> i64 (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> str (read-file "/proc/self/maps"))))
+    ((res/Ok s) (count-nl s 0 0))
+    ((res/Err _) -1)))
+
+;; Number of newline bytes in s from offset i.
+(def- count-nl ((s str) (i i64) (n i64)) -> i64
+  (let ((k (bytes-find-byte s i 10))) (if (fx< k 0) n (count-nl s (fx+ k 1) (fx+ n 1)))))
+
+;; Open, read and close one mutated ACOL file; 1 when accepted, 0 when rejected.
+(def- acol-try ((path str)) -> i64 (!fs !fs-ro !try)
+  (match (t25/tier25-open-cold-segment path)
+    ((res/Err _) 0)
+    ((res/Ok h)
+     (let* ((_ (t25/tier25-cold-sum-i64 h 0))
+            (_ (t25/tier25-cold-range-sum-i64 h 1 -5 50))
+            (_ (t25/tier25-cold-read-i64-slice h 1 0 (imin 3 (t25/coldseghandle-nrows h))))
+            (_ (t25/tier25-cold-read-f64-slice h 0 0 1))
+            (_ (t25/tier25-close-cold-segment h)))
+       1))))
+
+;; ACOL fuzz cases i..n-1 written under dir (odd cases re-sealed with a valid CRC32C); returns (traps . accepted).
+(def- acol-fuzz ((dir str) (blob str) (i i64) (n i64) (seed i64) (tr i64) (acc i64)) -> (pair i64 i64) (!fs !fs-ro !try)
+  (if (fx>= i n) (cons tr acc)
+    (let* ((m0 (mutate blob seed 72))
+           (m (if (and (fx= (fxand i 1) 1) (fx>= (len m0) 4))
+                (let ((b (sub m0 0 (fx- (len m0) 4)))) (cat b (dbt/enc-u32 (dbt/crc32c b))))
+                m0))
+           (path (cat dir "/fz.acol"))
+           (_ (put-file path m))
+           (r (xa-try (lambda () -> i64 (acol-try path))))
+           (bad (eq (at r 0) 'err)))
+      (acol-fuzz dir blob (fx+ i 1) n (prng-next (fx+ seed i)) (if bad (fx+ tr 1) tr) (if bad acc (fx+ acc (at r 1)))))))
+
+;; Re-seal an ACZ4 frame: header CRC32C over bytes [0, 28) plus the payload, stored at offset 28.
+(def- acz4-reseal ((m str)) -> str
+  (if (fx< (len m) 32) m
+    (cat (sub m 0 28) (dbt/enc-u32 (dbt/crc32c (cat (sub m 0 28) (sub m 32 (len m))))) (sub m 32 (len m)))))
+
+;; Re-seal an ADLT frame: trailing CRC32C over everything before it.
+(def- adlt-reseal ((m str)) -> str
+  (if (fx< (len m) 4) m (let ((b (sub m 0 (fx- (len m) 4)))) (cat b (dbt/enc-u32 (dbt/crc32c b))))))
+
+;; Pure frame fuzz cases i..n-1: kind 1 ACZ4, kind 2 ADLT (odd cases re-sealed); returns (traps . accepted).
+(def- frame-fuzz ((blob str) (kind i64) (base st/DbSnap) (i i64) (n i64) (seed i64) (tr i64) (acc i64)) -> (pair i64 i64) !try
+  (if (fx>= i n) (cons tr acc)
+    (let* ((m0 (mutate blob seed (if (fx= kind 1) 32 92)))
+           (m (if (fx= (fxand i 1) 1) (if (fx= kind 1) (acz4-reseal m0) (adlt-reseal m0)) m0))
+           (r (xa-try (lambda () -> i64
+                (if (fx= kind 1)
+                  (match (t25/tier25-decode-ckpt-lz4 m 1048576) ((res/Ok _) 1) ((res/Err _) 0))
+                  (match (t25/tier25-decode-delta m)
+                    ((res/Ok d) (let ((_ (t25/tier25-apply-delta base d))) 1))
+                    ((res/Err _) 0))))))
+           (bad (eq (at r 0) 'err)))
+      (frame-fuzz blob kind base (fx+ i 1) n (prng-next (fx+ seed i)) (if bad (fx+ tr 1) tr) (if bad acc (fx+ acc (at r 1)))))))
+
+;; Fuzz T1: 300 ACOL files (raw and re-sealed mutations) open fail-closed with zero traps, zero leaked fds and zero
+;; leaked mappings; the intact segment still opens and sums exactly.
+(def- test-t25-acol-fuzz ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((snap (int-snap "w8c4-acol-000001" 40 3))
+         (path (cat dir "/seg.acol"))
+         (_ (assert! (match (t25/tier25-write-cold-segment path 1 snap) ((res/Ok _) t) (_ nil)) "T1: write ACOL"))
+         (blob (read-file path))
+         (fd0 (fd-count))
+         (mp0 (map-count))
+         (fz (acol-fuzz dir blob 0 300 777 0 0))
+         (fd1 (fd-count))
+         (mp1 (map-count))
+         (_ (print (cat "  [INFO] ACOL fuzz: 300 cases, accepted " (str (cdr fz)) ", fds " (str fd0) "->" (str fd1)
+                        ", maps " (str mp0) "->" (str mp1) "\n")))
+         (_ (assert! (fx= (car fz) 0) "T1: ACOL open/read never traps"))
+         (_ (assert! (fx= fd0 fd1) "T1: zero fd leaks"))
+         (_ (assert! (fx<= mp1 (fx+ mp0 2)) "T1: zero mmap leaks")))
+    (match (t25/tier25-open-cold-segment path)
+      ((res/Ok h) (let* ((s (t25/tier25-cold-sum-i64 h 1)) (_ (t25/tier25-close-cold-segment h)))
+                    (assert! (match s ((res/Ok v) (fx= v 2340)) (_ nil)) "T1: intact sum")))
+      ((res/Err e) (error (dbt/db-err-msg e))))))
+
+;; Fuzz T2 + regressions: 300 ACZ4 and 300 ADLT mutations (half re-sealed) decode fail-closed with zero traps; an
+;; ADLT whose target epoch/tx precedes its base is rejected; batch reads with negative or over-cap lengths are refused
+;; before any allocation; a compactor snapshot at a non-increasing epoch fails just that request.
+(def- test-t25-frames ((dir str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((s1 (int-snap "w8c4-frame-00001" 30 2))
+         (s2r (int-rows (ok-snap (st/db-snap-del s1 1 3)) 30 45 5))
+         (s2 (st/make-dbsnap (st/dbsnap-db-uuid s2r) (fx+ (st/dbsnap-tx-id s2r) 5) (fx+ (st/dbsnap-lsn s2r) 5)
+               (st/dbsnap-tables s2r) (st/dbsnap-name-to-id s2r)))
+         (acz (match (t25/tier25-encode-ckpt-lz4 s1) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert! (equal (acz4-reseal acz) acz) "T2: ACZ4 reseal identity"))
+         (dl (match (t25/tier25-encode-delta (t25/tier25-diff-snap-epochs s1 s2 1 2) t) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (fa (frame-fuzz acz 1 s1 0 300 1212 0 0))
+         (fd (frame-fuzz dl 2 s1 0 300 3434 0 0))
+         (_ (print (cat "  [INFO] ACZ4/ADLT fuzz: 600 cases, accepted " (str (fx+ (cdr fa) (cdr fd))) "\n")))
+         (_ (assert! (fx= (fx+ (car fa) (car fd)) 0) "T2: ACZ4/ADLT decode never traps"))
+         (back (match (t25/tier25-encode-delta (t25/tier25-diff-snap-epochs s1 s2 5 4) nil) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert! (match (t25/tier25-decode-delta back) ((res/Err _) t) (_ nil)) "T2: ADLT target epoch < base rejected"))
+         (rev (match (t25/tier25-encode-delta (t25/tier25-diff-snap-epochs s2 s1 1 2) nil) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert! (match (t25/tier25-decode-delta rev) ((res/Err _) t) (_ nil)) "T2: ADLT target tx/lsn < base rejected"))
+         (path (cat dir "/pages.bin"))
+         (_ (put-file path (bytes-from-tvec (i64-vec-make 64 7) 0 64)))
+         (_ (assert! (match (t25/tier25-cold-batch-read-pages path (vec 0) (vec -1)) ((res/Err _) t) (_ nil)) "T2: negative page length"))
+         (_ (assert! (match (t25/tier25-cold-batch-read-pages path (vec -8) (vec 8)) ((res/Err _) t) (_ nil)) "T2: negative page offset"))
+         (_ (assert! (match (t25/tier25-cold-batch-read-pages path (vec 0) (vec 1099511627776)) ((res/Err _) t) (_ nil)) "T2: 1 TiB page refused"))
+         (_ (assert! (match (t25/tier25-cold-batch-read-pages path (vec 0 0) (vec 67108864 8)) ((res/Err _) t) (_ nil)) "T2: batch total over cap"))
+         (_ (assert! (match (t25/tier25-cold-batch-read-pages path (vec 0 8) (vec 8 8)) ((res/Ok ps) (fx= (len ps) 2)) (_ nil)) "T2: sane batch read"))
+         (cp (t25/tier25-compactor-start dir))
+         (_ (assert! (match (t25/tier25-compactor-submit-snap-sync cp 3 s1 10000) ((res/Ok _) t) (_ nil)) "T2: compactor epoch 3"))
+         (_ (assert! (match (t25/tier25-compactor-submit-snap-sync cp 3 s2 10000) ((res/Err _) t) (_ nil)) "T2: repeated epoch refused"))
+         (_ (assert! (match (t25/tier25-compactor-submit-snap-sync cp 2 s2 10000) ((res/Err _) t) (_ nil)) "T2: older epoch refused"))
+         (_ (assert! (match (t25/tier25-compactor-submit-snap-sync cp 4 s2 10000) ((res/Ok _) t) (_ nil)) "T2: next epoch accepted"))
+         (stp (t25/tier25-compactor-stop cp 10000)))
+    (assert! (match stp ((res/Ok s) (fx= (t25/compactorstatus-compactions-done s) 2)) (_ nil)) "T2: compactor counted 2")))
+
+;; ---------------------------------------------------------------------------
+;; 5. tier25_auto: configuration, spill, cold-key immutability, arity, reopen and range extremes
+;; ---------------------------------------------------------------------------
+
+;; Unwrap a Tier25Write, aborting (after closing) on error.
+(def- wrote ((w ta/Tier25Write)) -> ta/Tier25Db (!fs !fs-ro !try)
+  (match w ((ta/Tier25Ok d) d) ((ta/Tier25Err d e) (let ((_ (ta/tier25-db-close d))) (error (dbt/db-err-msg e))))))
+
+;; Rows pk i..n-1 (v = pk) for the Tier 2.5 table.
+(def- t25-rows ((i i64) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx>= i n) (reverse acc) (t25-rows (fx+ i 1) n (cons (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt i))) acc))))
+
+;; Edge TA1: zero threshold / short uuid rejected, empty batch no-op, spill past threshold, updating a cold-spilled key
+;; refused, wrong arity refused, range queries at the 61-bit extremes, reopen preserves hot and cold rows.
+(def- test-tier25-auto ((dir0 str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (cat dir0 "/t25a"))
+         (sc (dbt/make-tableschema 1 "kv" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil ""))
+               nil 'local))
+         (_ (assert! (match (ta/tier25-db-create dir "w8c4-tier25a-001" 0 4) ((res/Err _) t) (_ nil)) "TA1: threshold 0"))
+         (_ (assert! (match (ta/tier25-db-create dir "short" 4 4) ((res/Err _) t) (_ nil)) "TA1: bad uuid"))
+         (d0 (match (ta/tier25-db-create dir "w8c4-tier25a-001" 4 2) ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (d1 (wrote (ta/tier25-db-create-table d0 sc)))
+         (d2 (wrote (ta/tier25-db-exec-batch d1 1 nil)))
+         (d3 (wrote (ta/tier25-db-exec-batch d2 1 (t25-rows 1 7 nil))))
+         (_ (assert! (fx= (len (ta/tier25db-cold d3)) 1) "TA1: spilled past threshold"))
+         (d4 (match (ta/tier25-db-put d3 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 99))))
+               ((ta/Tier25Err d (dbt/DbErrConflict _)) d)
+               ((ta/Tier25Err d e) (let ((_ (ta/tier25-db-close d))) (error (cat "TA1: wrong error " (dbt/db-err-msg e)))))
+               ((ta/Tier25Ok d) (let ((_ (ta/tier25-db-close d))) (error "TA1: cold key update accepted")))))
+         (d5 (match (ta/tier25-db-put d4 1 (dbt/make-dbrow 50 (vec (dbt/DbInt 50))))
+               ((ta/Tier25Err d _) d)
+               ((ta/Tier25Ok d) (let ((_ (ta/tier25-db-close d))) (error "TA1: short row accepted")))))
+         (d6 (wrote (ta/tier25-db-put d5 1 (dbt/make-dbrow 40 (vec (dbt/DbInt 40) (dbt/DbInt (dbt/DB-I61-MAX)))))))
+         (sm (ta/tier25-db-range-sum d6 1 1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
+         (_ (assert! (match sm ((res/Ok a) (= (ta/rangeagg-sum a) (+ 21 (dbt/DB-I61-MAX)))) (_ nil)) "TA1: exact sum past 61 bits"))
+         (_ (assert! (match (ta/tier25-db-range-count d6 1 1 10 5) ((res/Ok a) (fx= (ta/rangeagg-count a) 0)) (_ nil)) "TA1: lo > hi"))
+         (_ (assert! (match (ta/tier25-db-range-count d6 1 9 0 5) ((res/Err _) t) (_ nil)) "TA1: column out of schema"))
+         (_ (assert! (match (ta/tier25-db-range-count d6 7 1 0 5) ((res/Err _) t) (_ nil)) "TA1: unknown table"))
+         (_ (ta/tier25-db-close d6))
+         (r (match (ta/tier25-db-open dir 4 2) ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (c (ta/tier25-db-range-count r 1 0 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX))))
+    (and (assert! (match c ((res/Ok a) (fx= (ta/rangeagg-count a) 7)) (_ nil)) "TA1: reopen keeps hot + cold rows")
+         (ta/tier25-db-close r))))
+
+;; ---------------------------------------------------------------------------
+;; 6. dw_bridge: empty export, NULLs, 61-bit extremes, overflow and schema / column mismatch
+;; ---------------------------------------------------------------------------
+
+;; Nullable (id, g, v) table with the given rows.
+(def- dw-snap ((rows (list (vec dbt/DbVal)))) -> st/DbSnap
+  (let* ((sc (dbt/make-tableschema 1 "t" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "g" 'i64 t "") (dbt/make-coldef "v" 'i64 t ""))
+               nil 'local)))
+    (dw-put (ok-snap (st/db-create-table (st/db-empty-snap "w8c4-dw") sc)) rows)))
+
+;; Insert value vectors (pk in slot 0) into table 1.
+(def- dw-put ((s st/DbSnap) (rows (list (vec dbt/DbVal)))) -> st/DbSnap
+  (if (null rows) s
+    (let ((r (car rows)))
+      (dw-put (ok-snap (st/db-snap-put s 1 (dbt/make-dbrow (match (vec-ref r 0) ((dbt/DbInt k) k) (_ 0)) r))) (cdr rows)))))
+
+;; Edge DW1: an empty table exports and aggregates to nothing; NULL keys/values and 61-bit extremes round-trip; a SUM
+;; past 61 bits reports overflow (never a wrapped value); unknown tables and columns fail closed.
+(def- test-dw-bridge () -> bool !io
+  (let* ((mx (dbt/DB-I61-MAX))
+         (mn (dbt/DB-I61-MIN))
+         (v0 (match (br/htap-open (dw-snap nil) 1) ((res/Ok v) v) ((res/Err e) (error (dws/dw-err-msg e)))))
+         (_ (assert! (match (br/htap-query-sum-by-group v0 1 2) ((res/Ok xs) (null xs)) (_ nil)) "DW1: empty group sum"))
+         (_ (assert! (match (br/htap-query-count-where v0 0 mn mx) ((res/Ok n) (fx= n 0)) (_ nil)) "DW1: empty count"))
+         (_ (assert! (match (br/htap-open (dw-snap nil) 9) ((res/Err _) t) (_ nil)) "DW1: unknown table"))
+         (s1 (dw-snap (list (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbInt mx)) (vec (dbt/DbInt 2) (dbt/DbInt 0) (dbt/DbInt mx))
+                            (vec (dbt/DbInt mn) (dbt/DbNull) (dbt/DbInt mn)) (vec (dbt/DbInt mx) (dbt/DbInt -5) (dbt/DbNull)))))
+         (v1 (match (br/htap-open s1 1) ((res/Ok v) v) ((res/Err e) (error (dws/dw-err-msg e))))))
+    (and (assert! (match (br/htap-query-sum-by-group v1 1 2) ((res/Err _) t) (_ nil)) "DW1: 61-bit SUM overflow reported")
+         (assert! (match (br/htap-query-count-where v1 0 mn mx) ((res/Ok n) (fx= n 4)) (_ nil)) "DW1: extremes counted")
+         (assert! (match (br/htap-query-count-where v1 0 mn mn) ((res/Ok n) (fx= n 1)) (_ nil)) "DW1: MIN key")
+         (assert! (match (br/htap-query-count-where v1 7 mn mx) ((res/Err _) t) (_ nil)) "DW1: bad filter column")
+         (assert! (match (br/htap-query-sum-by-group v1 -1 2) ((res/Err _) t) (_ nil)) "DW1: bad group column"))))
+
+;; ---------------------------------------------------------------------------
+;; 7. graph: self-loops, pagination bounds, nonexistent deletes, inverse re-registration and extremes
+;; ---------------------------------------------------------------------------
+
+;; Edge G1: self-loops count once with a self-inverse, pagination with offset >= count / limit <= 0, deleting a
+;; missing edge never drives the count below zero, re-registered inverses keep involution, 61-bit extreme ids/times.
+(def- test-graph () -> bool !io
+  (let* ((mx (dbt/DB-I61-MAX))
+         (mn (dbt/DB-I61-MIN))
+         (g0 (gr/graph-register-inverse (gr/graph-register-inverse (gr/graph-empty) 'friend 'friend) 'likes 'liked-by))
+         (g1 (gr/graph-edge-add g0 7 'friend 7 10 "self"))
+         (_ (assert! (fx= (gr/graph-edge-count g1 7 'friend) 1) "G1: self-inverse self-loop counted once"))
+         (g2 (gr/graph-edge-add g1 7 'likes 7 11 "self"))
+         (_ (assert! (and (fx= (gr/graph-edge-count g2 7 'likes) 1) (fx= (gr/graph-edge-count g2 7 'liked-by) 1)) "G1: self-loop with distinct inverse"))
+         (g3 (gr/graph-edge-del (gr/graph-edge-del (gr/graph-edge-del g2 7 'friend 7) 7 'friend 7) 8 'friend 9))
+         (_ (assert! (and (fx= (gr/graph-edge-count g3 7 'friend) 0) (fx= (gr/graph-edge-count g3 8 'friend) 0)
+                          (fx= (gr/graph-edge-count g3 9 'friend) 0)) "G1: missing deletes keep counts >= 0"))
+         (g4 (gr/graph-edge-add (gr/graph-edge-add (gr/graph-edge-add g3 1 'likes 2 5 "a") 1 'likes 3 5 "b") 1 'likes 2 9 "a2"))
+         (_ (assert! (fx= (gr/graph-edge-count g4 1 'likes) 2) "G1: overwrite keeps count"))
+         (_ (assert! (fx= (gr/graph-edge-count g4 2 'liked-by) 1) "G1: inverse overwrite keeps one inverse"))
+         (_ (assert! (equal (map-id2 (gr/graph-edge-range g4 1 'likes 0 10)) (list 2 3)) "G1: time-desc order after overwrite"))
+         (_ (assert! (null (gr/graph-edge-range g4 1 'likes 2 10)) "G1: offset == count"))
+         (_ (assert! (null (gr/graph-edge-range g4 1 'likes mx 10)) "G1: offset huge"))
+         (_ (assert! (null (gr/graph-edge-range g4 1 'likes 0 0)) "G1: limit 0"))
+         (_ (assert! (null (gr/graph-edge-range g4 1 'likes 0 -4)) "G1: negative limit"))
+         (_ (assert! (equal (map-id2 (gr/graph-edge-range g4 1 'likes -9 1)) (list 2)) "G1: negative offset clamps to 0"))
+         (g5 (gr/graph-register-inverse g4 'likes 'fan-of))
+         (_ (assert! (and (equal (gr/graph-inverse-of g5 'fan-of) 'likes) (null (gr/graph-inverse-of g5 'liked-by))) "G1: re-registration involution"))
+         (g6 (gr/graph-edge-add (gr/graph-edge-add g5 mx 'likes mn mn "lo") mx 'likes mx mx "hi")))
+    (and (assert! (equal (map-id2 (gr/graph-edge-range g6 mx 'likes 0 mx)) (list mx mn)) "G1: extreme times ordered")
+         (assert! (fx= (length (gr/graph-edge-time-range g6 mx 'likes mx mn mx)) 2) "G1: extreme time range")
+         (assert! (null (gr/graph-edge-time-range g6 mx 'likes mn mx 5)) "G1: inverted time range"))))
+
+;; id2 of each edge, in order.
+(def- map-id2 ((es (list gr/GraphEdge))) -> (list i64)
+  (if (null es) nil (cons (gr/graphedge-id2 (car es)) (map-id2 (cdr es)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. acr_2pc: tx-id reuse, misaligned shards, unappliable mutations and duplicate Prepare / Commit / Abort
+;; ---------------------------------------------------------------------------
+
+;; Await the next participant reply (nil after 10 s).
+(def- part-reply () -> (? tpc/TwoPcPartReply) !actors
+  (recv-match
+    ((tpc/PartVoteYes) (tpc/PartVoteYes))
+    ((tpc/PartVoteNo r) (tpc/PartVoteNo r))
+    ((tpc/PartAck) (tpc/PartAck))
+    ((tpc/PartBalance v) (tpc/PartBalance v))
+    ((tpc/PartErr m) (tpc/PartErr m))
+    ((:after 10000) nil)))
+
+;; Send cmd to participant actor p and await its reply.
+(def- part-call ((p (pid tpc/TwoPcPartCmd)) (cmd tpc/TwoPcPartCmd)) -> (? tpc/TwoPcPartReply) !actors
+  (let ((_ (send p cmd))) (part-reply)))
+
+;; True when reply r is the given tag ('yes 'no 'ack 'err).
+(def- reply-is ((r (? tpc/TwoPcPartReply)) (tag sym)) -> bool
+  (match r
+    ((tpc/PartVoteYes) (eq tag 'yes))
+    ((tpc/PartVoteNo _) (eq tag 'no))
+    ((tpc/PartAck) (eq tag 'ack))
+    ((tpc/PartErr _) (eq tag 'err))
+    (_ nil)))
+
+;; Regression TP1/TP2: the coordinator refuses a reused tx-id, misaligned shard / mutation lists and repeated ports
+;; before logging anything; a participant votes NO on a mutation it could never apply (unknown table) instead of a
+;; YES that would wedge COMMIT; duplicate Prepare / Commit / Abort are idempotent and abort-after-commit is refused.
+(def- test-2pc ((dir str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((cs0 (tpc/coord-open (cat dir "/coord")))
+         (cs1 (match (tpc/coord-log-entry cs0 (tpc/LogPrepareStart 7 (list 1))) ((res/Ok c) c) ((res/Err e) (error e))))
+         (n1 (len (tpc/coordstate-entries cs1)))
+         (m1 (list (tpc/make-twopcmut 1 5 50 -1)))
+         (r1 (tpc/coord-run-2pc cs1 7 (list 1) (list m1)))
+         (_ (assert! (and (not (cdr r1)) (fx= (len (tpc/coordstate-entries (car r1))) n1)) "TP1: reused tx-id refused unlogged"))
+         (r2 (tpc/coord-run-2pc cs1 8 (list 1 2) (list m1)))
+         (_ (assert! (and (not (cdr r2)) (fx= (len (tpc/coordstate-entries (car r2))) n1)) "TP1: misaligned shards refused"))
+         (r3 (tpc/coord-run-2pc cs1 9 (list 3 3) (list m1 m1)))
+         (_ (assert! (and (not (cdr r3)) (fx= (len (tpc/coordstate-entries (car r3))) n1)) "TP1: repeated port refused"))
+         (_ (tpc/coord-close cs1))
+         (ps (tpc/part-open (cat dir "/part")))
+         (_ (assert! (not (null ps)) "TP2: participant opens"))
+         (p (spawn tpc/part-actor-entry (list ps)))
+         (me (self))
+         (_ (assert! (reply-is (part-call p (tpc/PartPrepare 1 (list (tpc/make-twopcmut 99 5 1 -1)) me)) 'no) "TP2: unknown table votes NO"))
+         (good (list (tpc/make-twopcmut 1 5 70 -1)))
+         (_ (assert! (reply-is (part-call p (tpc/PartPrepare 2 good me)) 'yes) "TP2: prepare"))
+         (_ (assert! (reply-is (part-call p (tpc/PartPrepare 2 good me)) 'yes) "TP2: duplicate prepare idempotent"))
+         (_ (assert! (reply-is (part-call p (tpc/PartPrepare 3 good me)) 'no) "TP2: conflicting intent votes NO"))
+         (_ (assert! (reply-is (part-call p (tpc/PartCommit 2 me)) 'ack) "TP2: commit"))
+         (_ (assert! (reply-is (part-call p (tpc/PartCommit 2 me)) 'ack) "TP2: duplicate commit idempotent"))
+         (_ (assert! (reply-is (part-call p (tpc/PartAbort 2 me)) 'err) "TP2: abort after commit refused"))
+         (_ (assert! (reply-is (part-call p (tpc/PartAbort 4 me)) 'ack) "TP2: presumed abort of unknown tx"))
+         (_ (assert! (reply-is (part-call p (tpc/PartAbort 4 me)) 'ack) "TP2: duplicate abort idempotent"))
+         (_ (assert! (reply-is (part-call p (tpc/PartPrepare 4 good me)) 'no) "TP2: prepare after abort refused"))
+         (_ (assert! (reply-is (part-call p (tpc/PartCommit 77 me)) 'err) "TP2: commit of unprepared tx refused"))
+         (bal (part-call p (tpc/PartGetBalance 5 me)))
+         (_ (assert! (match bal ((tpc/PartBalance v) (fx= v 70)) (_ nil)) "TP2: committed value applied once")))
+    (reply-is (part-call p (tpc/PartStop me)) 'ack)))
+
+;; ---------------------------------------------------------------------------
+;; 9. acr_cdc_durable: resume at LSN 0, LSN past tip, torn / corrupt tails, duplicate acks, LISTEN / NOTIFY edges
+;; ---------------------------------------------------------------------------
+
+;; Unwrap a CDC Result or abort with its message.
+(def- (cdc-ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error (cat "CDC: " e)))))
+
+;; LSN of an optional event (-1 for nil).
+(def- ev-lsn ((e (? cdc/CdcEvent))) -> i64 (if (null e) -1 (cdc/cdcevent-lsn e)))
+
+;; True when r is an Err.
+(def- (is-err a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err _) t) (_ nil)))
+
+;; Edge CD1: a fresh consumer resumes at LSN 1, acks past the tip or skipping LSNs fail, duplicate acks are idempotent,
+;; a torn tail frame is truncated on reopen while a corrupted complete frame fails closed; LISTEN refuses empty or
+;; oversized channels, accepts special characters, and a batch with an empty channel is rejected atomically.
+(def- test-cdc ((dir0 str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((dir (cat dir0 "/cdc"))
+         (_ (sys-mkdir dir))
+         (s (cdc-ok (cdc/cdc-open dir)))
+         (_ (assert! (null (cdc-ok (cdc/cdc-next s "fresh"))) "CD1: empty journal -> nil"))
+         (_ (cdc-ok (cdc/cdc-append-committed s 1 0 1 'put 10 "a")))
+         (_ (cdc-ok (cdc/cdc-append-committed s 2 0 1 'delete 10 "")))
+         (_ (assert! (cdc-ok (cdc/cdc-append-committed s 2 0 1 'delete 10 "")) "CD1: exact retry idempotent"))
+         (_ (assert! (is-err (cdc/cdc-append-committed s 2 0 1 'put 10 "x")) "CD1: conflicting LSN reuse"))
+         (_ (assert! (is-err (cdc/cdc-append-committed s 9 0 1 'put 10 "x")) "CD1: LSN gap"))
+         (_ (assert! (is-err (cdc/cdc-append-committed s 3 0 1 'upsert 10 "x")) "CD1: unknown op"))
+         (e1 (cdc-ok (cdc/cdc-next s "c")))
+         (_ (assert! (fx= (ev-lsn e1) 1) "CD1: resume at LSN 0 delivers LSN 1"))
+         (_ (assert! (is-err (cdc/cdc-ack s "c" 3)) "CD1: ack past tip"))
+         (_ (assert! (is-err (cdc/cdc-ack s "c" 2)) "CD1: ack skipping an LSN"))
+         (_ (assert! (is-err (cdc/cdc-ack s "" 1)) "CD1: empty subscriber"))
+         (_ (assert! (cdc-ok (cdc/cdc-ack s "c" 1)) "CD1: ack 1"))
+         (_ (assert! (cdc-ok (cdc/cdc-ack s "c" 1)) "CD1: duplicate ack idempotent"))
+         (_ (assert! (fx= (ev-lsn (cdc-ok (cdc/cdc-next s "c"))) 2) "CD1: next after ack"))
+         (_ (cdc-ok (cdc/cdc-close s)))
+         (wal (cat dir "/cdc-wal-0"))
+         (good (read-file wal))
+         (_ (put-file wal (cat good "CDC1" (bytes-u32 40))))
+         (s2 (cdc-ok (cdc/cdc-open dir)))
+         (_ (assert! (fx= (ev-lsn (cdc-ok (cdc/cdc-next s2 "c"))) 2) "CD1: torn tail truncated, cursor kept"))
+         (_ (cdc-ok (cdc/cdc-close s2)))
+         (_ (assert! (fx= (len (read-file wal)) (len good)) "CD1: torn tail removed on disk"))
+         (_ (put-file wal (set-byte good 20 (fxxor (byte good 20) 1))))
+         (_ (assert! (is-err (cdc/cdc-open dir)) "CD1: corrupt complete frame fails closed"))
+         (b (cdc-ok (cdc/notify-start 4)))
+         (_ (assert! (is-err (cdc/notify-listen b "w" "")) "CD1: empty channel"))
+         (_ (assert! (is-err (cdc/notify-listen b "w" (bytes-from-tvec (u8-vec-make 256 120) 0 256))) "CD1: oversized channel"))
+         (_ (assert! (cdc-ok (cdc/notify-listen b "w" "or'ders; DROP\n\"x\"")) "CD1: special characters are opaque"))
+         (_ (assert! (is-err (cdc/notify-finish b t (list (cons "or'ders; DROP\n\"x\"" "1") (cons "" "2")))) "CD1: batch with empty channel rejected"))
+         (_ (assert! (null (cdc-ok (cdc/notify-next b "w"))) "CD1: rejected batch delivered nothing"))
+         (_ (assert! (cdc-ok (cdc/notify-finish b t (list (cons "or'ders; DROP\n\"x\"" "1")))) "CD1: valid notify"))
+         (n (cdc-ok (cdc/notify-next b "w"))))
+    (and (assert! (and (not (null n)) (equal (cdr n) "1")) "CD1: notification delivered")
+         (cdc-ok (cdc/notify-stop b)))))
+
+;; ---------------------------------------------------------------------------
+;; 10. Scratch-built drivers: --acr elastic + graph_acr edges, embed_c + embed_reactive native --link-exe probe
+;; ---------------------------------------------------------------------------
+
+;; Source of the --acr driver exercising acr_elastic argument edges and graph_acr self-loops / pagination.
+(def- acr-driver-src () -> str
+  (cat
+    "(import result :as res)\n(import acr_raft :as raft)\n(import exp.db.acr_elastic :as el)\n"
+    "(import exp.db.graph_acr :as ga)\n"
+    "(def- assert! ((c bool) (msg str)) -> bool !io (if c t (error (cat \"FAIL: \" msg))))\n"
+    "(def- (err? a) ((r (res/Result a str))) -> bool (match r ((res/Err _) t) (_ nil)))\n"
+    "(def- (ok? a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) (_ nil)))\n"
+    "(def- test-elastic () -> bool (!actors !io)\n"
+    "  (let* ((g1 (raft/raft-cluster-start 3)) (g2 (raft/raft-cluster-start 3))\n"
+    "         (_ (assert! (err? (el/elastic-start 10 10 g1)) \"EL1: empty range\"))\n"
+    "         (cl (match (el/elastic-start 0 100 g1) ((res/Ok c) c) ((res/Err e) (error e))))\n"
+    "         (_ (assert! (ok? (el/elastic-put cl 1 50)) \"EL1: put\"))\n"
+    "         (_ (assert! (ok? (el/elastic-put cl 2 0)) \"EL1: put zero\"))\n"
+    "         (_ (assert! (err? (el/elastic-put cl 3 -1)) \"EL1: negative balance\"))\n"
+    "         (_ (assert! (err? (el/elastic-put cl 100 1)) \"EL1: key == hi outside range\"))\n"
+    "         (_ (assert! (err? (el/elastic-put cl -1 1)) \"EL1: key below lo\"))\n"
+    "         (_ (assert! (err? (el/elastic-transfer cl 1 1 5)) \"EL1: self transfer\"))\n"
+    "         (_ (assert! (err? (el/elastic-transfer cl 1 2 0)) \"EL1: zero amount\"))\n"
+    "         (_ (assert! (err? (el/elastic-transfer cl 1 2 -5)) \"EL1: negative amount\"))\n"
+    "         (_ (assert! (err? (el/elastic-transfer cl 1 2 51)) \"EL1: overdraft\"))\n"
+    "         (_ (assert! (err? (el/elastic-transfer cl 1 77 1)) \"EL1: missing destination\"))\n"
+    "         (_ (assert! (ok? (el/elastic-transfer cl 1 2 50)) \"EL1: full transfer\"))\n"
+    "         (_ (assert! (match (el/elastic-read-many cl (list 1 2 3) 1 0) ((res/Ok xs) (equal xs (list 0 50 nil))) (_ nil)) \"EL1: conservation\"))\n"
+    "         (_ (assert! (match (el/elastic-read-many cl nil 1 0) ((res/Ok xs) (null xs)) (_ nil)) \"EL1: empty key set\"))\n"
+    "         (_ (assert! (err? (el/elastic-read-many cl (list 1) -1 0)) \"EL1: negative follower\"))\n"
+    "         (_ (assert! (err? (el/elastic-read-many cl (list 1) 0 60001)) \"EL1: lag budget cap\"))\n"
+    "         (_ (assert! (err? (el/elastic-split-shard cl 50 g1)) \"EL1: split onto a published group\"))\n"
+    "         (_ (assert! (err? (el/elastic-split-shard cl 0 g2)) \"EL1: split at lo\"))\n"
+    "         (_ (assert! (err? (el/elastic-split-shard cl 500 g2)) \"EL1: split outside range\"))\n"
+    "         (_ (assert! (ok? (el/elastic-stop cl)) \"EL1: stop\"))\n"
+    "         (_ (raft/raft-cluster-stop g1)) (_ (raft/raft-cluster-stop g2))) t))\n"
+    "(def- test-graph-acr () -> bool (!actors !io)\n"
+    "  (let* ((cl (ga/graph-cluster-start 0 0 0))\n"
+    "         (_ (ga/graph-cluster-register-inverse cl 'friend 'friend))\n"
+    "         (_ (assert! (ga/graph-cluster-edge-add cl 0 5 'friend 5 1 \"self\") \"GA1: self-loop add\"))\n"
+    "         (_ (assert! (ga/graph-cluster-edge-add cl -7 -4 'friend 9 2 \"x\") \"GA1: negative id and follower index\"))\n"
+    "         (_ (assert! (fx= (ga/graph-cluster-edge-count cl 0 5 'friend) 1) \"GA1: self-loop counted once\"))\n"
+    "         (_ (assert! (fx= (ga/graph-cluster-edge-count cl 3 9 'friend) 1) \"GA1: inverse of negative id\"))\n"
+    "         (_ (assert! (ga/graph-cluster-edge-del cl 0 1 'friend 2) \"GA1: missing delete acked\"))\n"
+    "         (_ (assert! (fx= (ga/graph-cluster-edge-count cl 0 1 'friend) 0) \"GA1: count stays 0\"))\n"
+    "         (_ (assert! (null (ga/graph-cluster-edge-range cl 0 5 'friend 1 10)) \"GA1: offset == count\"))\n"
+    "         (_ (assert! (null (ga/graph-cluster-edge-range cl 0 5 'friend 0 -1)) \"GA1: negative limit\")))\n"
+    "    (ga/graph-cluster-stop cl)))\n"
+    "(def main () -> i64 (!actors !io)\n  (test-elastic)\n  (test-graph-acr)\n  0)\n"))
+
+;; Source of the native embedding probe (export-c modules need --link-exe): embed_c size guards and 61-bit transfer
+;; extremes, then embed_reactive NULL handle, out-of-range table / subscription ids, int64 extremes, 128-bit sums,
+;; capacity, slot reuse and an exhausted subscription directory.
+(def- reactive-driver-src () -> str
+  (cat
+    "(import exp.db.embed_reactive :as react)\n(import exp.db.embed_c :as ec)\n"
+    "(def- embed-c-ok () -> bool\n"
+    "  (let ((mx 1152921504606846975))\n"
+    "    (and (fx= (ec/alndb-bench-pk-500k 0 10) 0) (fx= (ec/alndb-bench-pk-500k -1 10) 0)\n"
+    "         (fx= (ec/alndb-bench-pk-500k 33554433 10) 0) (fx= (ec/alndb-bench-pk-500k 10 0) 0)\n"
+    "         (fx= (ec/alndb-bench-idx-50k 10 -5) 0) (fx= (ec/alndb-bench-graph-200k 0 0) 0)\n"
+    "         (fx= (ec/alndb-query-sum-ge mx 0) 0) (fx= (ec/alndb-bench-agg-ge 10 0 0) 0)\n"
+    "         (fx= (ec/alndb-wal-crc32c 0) 0) (fx= (ec/alndb-wal-crc32c -9) 0) (fx> (ec/alndb-wal-crc32c 9) 0)\n"
+    "         (fx= (ec/alndb-validate-transfer mx 0 mx) 1) (fx= (ec/alndb-validate-transfer mx 1 mx) 0)\n"
+    "         (fx= (ec/alndb-validate-transfer 5 0 -1) 0) (fx= (ec/alndb-validate-transfer 5 -1 1) 0)\n"
+    "         (fx= (ec/alndb-validate-transfer -1152921504606846976 0 0) 0) (fx> (ec/alndb-bench-pk-500k 1 3) 0))))\n"
+    "(def- assert! ((c bool) (msg str)) -> bool !io (if c t (error (cat \"FAIL: \" msg))))\n"
+    "(def- fill ((h int) (i i64) (n i64)) -> i64 !ffi (if (fx>= i n) 0 (let ((_ (react/react-put-i64 h 3 i i))) (fill h (fx+ i 1) n))))\n"
+    "(def- subs ((h int) (i i64) (n i64) (last i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) last (subs h (fx+ i 1) n (react/react-subscribe-table h 1 1 i 0))))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let* ((_ (assert! (embed-c-ok) \"embed_c guards and extremes\"))\n"
+    "         (h (react/react-open)) (imax 9223372036854775807) (imin -9223372036854775808))\n"
+    "    (assert! (and (fx= (react/react-subscribe-table 0 0 1 1 1) -1) (fx= (react/react-unsubscribe 0 1) -1)\n"
+    "                  (fx= (react/react-poll-dirty 0 1) -1) (fx= (react/react-version 0 1) -1)\n"
+    "                  (= (react/react-result-i64 0 1) 0) (fx= (react/react-result-aux 0 1) 0)) \"null handle\")\n"
+    "    (assert! (and (fx= (react/react-put-i64 h 32 1 1) -1) (fx= (react/react-put-i64 h -1 1 1) -1)\n"
+    "                  (fx= (react/react-del h 99 1) -1) (fx= (react/react-subscribe-table h 32 1 1 1) -1)\n"
+    "                  (fx= (react/react-subscribe-table h 0 4 1 1) -1) (fx= (react/react-subscribe-table h 0 0 1 1) -1)\n"
+    "                  (fx= (react/react-subscribe-table h 0 2 5 4) -1)) \"bad table/kind/range\")\n"
+    "    (assert! (and (fx= (react/react-version h 0) -1) (fx= (react/react-version h 65) -1) (fx= (react/react-version h 1) -1)\n"
+    "                  (fx= (react/react-poll-dirty h 64) -1) (fx= (react/react-unsubscribe h 2) -1)) \"bad sub ids\")\n"
+    "    (assert! (and (fx= (react/react-put-i64 h 0 (+ imax 1) 1) -1) (fx= (react/react-put-i64 h 0 1 (- imin 1)) -1)) \"beyond int64\")\n"
+    "    (let ((s (react/react-subscribe-table h 0 3 imin imax)))\n"
+    "      (react/react-put-i64 h 0 imin imax) (react/react-put-i64 h 0 imax imax) (react/react-put-i64 h 0 0 imin)\n"
+    "      (assert! (fx= (react/react-poll-dirty h s) 1) \"dirty\")\n"
+    "      (assert! (and (= (react/react-result-i64 h s) (- imax 1)) (fx= (react/react-result-aux h s) 0)) \"128-bit sum imax*2+imin\")\n"
+    "      (assert! (fx= (react/react-put-i64 h 0 imin imax) 0) \"identical write no-op\")\n"
+    "      (assert! (fx= (react/react-poll-dirty h s) 0) \"no change after no-op\")\n"
+    "      (assert! (fx= (react/react-del h 0 12345) 0) \"delete missing\")\n"
+    "      (assert! (fx= (react/react-unsubscribe h s) 1) \"unsub\")\n"
+    "      (assert! (fx= (react/react-unsubscribe h s) -1) \"double unsub\"))\n"
+    "    (fill h 0 256)\n"
+    "    (assert! (fx= (react/react-put-i64 h 3 999 1) -2) \"table capacity\")\n"
+    "    (assert! (fx= (react/react-put-i64 h 3 255 7) 1) \"update at capacity\")\n"
+    "    (assert! (fx= (subs h 0 64 0) 64) \"64 subscriptions\")\n"
+    "    (assert! (fx= (react/react-subscribe-table h 1 1 0 0) -2) \"directory full\")\n"
+    "    (assert! (fx= (react/react-unsubscribe h 17) 1) \"free slot 17\")\n"
+    "    (assert! (fx= (react/react-subscribe-table h 1 1 0 0) 17) \"lowest slot reused\")\n"
+    "    (react/react-close h)\n"
+    "    (react/react-close 0)\n"
+    "    (print \"W8C4_REACT_OK\")\n"
+    "    0))\n"))
+
+;; Compile and run the --acr elastic / graph_acr edge driver in a scratch directory.
+(def- test-acr-driver ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat dir "/acr_drv.aln"))
+         (_ (assert! (sh/write-atomic src (acr-driver-src) nil) "write acr_drv.aln"))
+         (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" src "--run" "main" "-O2" "--caps" "all" "--acr") "")))
+    (assert! (fx= (at r 0) 0) (cat "acr_drv failed: " (at r 1) (at r 2)))))
+
+;; Compile (--link-exe) and run the embed_reactive native probe in a scratch directory.
+(def- test-reactive-driver ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat dir "/react_drv.aln"))
+         (bin (cat dir "/react_drv"))
+         (_ (assert! (sh/write-atomic src (reactive-driver-src) nil) "write react_drv.aln"))
+         (r1 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" src "--link-exe" bin "-O2" "--caps" "io,ffi") ""))
+         (_ (assert! (fx= (at r1 0) 0) (cat "compile react_drv failed: " (at r1 2))))
+         (r2 (sh/exec-cmd (list bin) "")))
+    (assert! (and (fx= (at r2 0) 0) (fx>= (string-find (at r2 1) "W8C4_REACT_OK" 0) 0)) (cat "run react_drv failed: " (at r2 2)))))
+
+;; AArch64 X1: embed_c and embed_reactive build as --lib objects for aarch64-linux and aarch64-apple-darwin.
+(def- test-aarch64-libs ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (aarch64-loop dir (list (cons "aarch64-linux" "lib/exp/db/embed_c.aln") (cons "aarch64-linux" "lib/exp/db/embed_reactive.aln")
+                          (cons "aarch64-apple-darwin" "lib/exp/db/embed_c.aln") (cons "aarch64-apple-darwin" "lib/exp/db/embed_reactive.aln"))
+    0))
+
+;; Build each (target . source) pair as a --lib object, asserting a clean non-empty object file.
+(def- aarch64-loop ((dir str) (xs (list (pair str str))) (i i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null xs) t
+    (let* ((obj (cat dir "/x" (str i) ".o"))
+           (r (sh/exec-cmd (list "build/alien" "-O2" "--target" (car (car xs)) "--lib" "--lib-dir" "lib"
+                                 "--file" (cdr (car xs)) "--out-obj" obj) ""))
+           (_ (assert! (and (fx= (at r 0) 0) (sh/file-p obj)) (cat "X1: " (car (car xs)) " " (cdr (car xs)) ": " (at r 2))))
+           (_ (print (cat "  [PASS] X1 " (car (car xs)) " --lib " (cdr (car xs)) "\n"))))
+      (aarch64-loop dir (cdr xs) (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 11. Read-only audit probe of pager.aln (W8-1) and pg_w7_dispatch.aln (W8-2): findings are reported, not failed
+;; ---------------------------------------------------------------------------
+
+;; Pager extremes: 61-bit MIN / MAX keys round-trip, an inverted or negative-limit scan returns nothing; reports
+;; (AUDIT-FINDING) when the scan value sum wraps the 61-bit fixnum range instead of failing closed.
+(def- audit-pager ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((mx (dbt/DB-I61-MAX))
+         (mn (dbt/DB-I61-MIN))
+         ((s0 !i64-vec) (pg/pager-open (cat dir "/pg") 64 0))
+         ((s1 !i64-vec) (pg/pager-put (pg/pager-put (pg/pager-put (pg/pager-put s0 1 (fx- mx 1)) 2 (fx- mx 1)) mn 5) mx -7))
+         ((s2 !i64-vec) (pg/pager-get s1 mn))
+         (gmin (i64-vec-ref s2 (pg/pager-ix-val)))
+         ((s3 !i64-vec) (pg/pager-scan-range s2 5 1 10))
+         (inv (i64-vec-ref s3 (pg/pager-ix-scan-n)))
+         ((s4 !i64-vec) (pg/pager-scan-range s3 mn mx -3))
+         (neg (i64-vec-ref s4 (pg/pager-ix-scan-n)))
+         ((s5 !i64-vec) (pg/pager-scan-range s4 mn mx 100))
+         (n (i64-vec-ref s5 (pg/pager-ix-scan-n)))
+         (sum (i64-vec-ref s5 (pg/pager-ix-val)))
+         (err (pg/pager-close s5))
+         (_ (assert! (and (fx= gmin 5) (fx= inv 0) (fx= neg 0) (fx= n 4) (fx= err 0)) "AU1: pager extremes")))
+    (if (fx= sum -6)
+      (let ((_ (print "  [AUDIT-FINDING] pager.aln (W8-1): pager-scan-range sums values with unchecked fx+; (2^60-2)*2+5-7 wraps to -6 instead of failing closed\n"))) t)
+      t)))
+
+;; Placeholder coordinator mailbox for a W7 session whose SELECTs never contact the hub.
+(def- idle-hub () -> bool !actors
+  (recv-match ((:after 60000) t)))
+
+;; Fuzz cases i..n-1 of mutated SQL through the W7 dispatcher entry points; returns the count of traps.
+(def- w7-fuzz ((snap st/DbSnap) (s pgd/W7Sess) (base (vec str)) (i i64) (n i64) (seed i64) (tr i64)) -> i64 (!io !try)
+  (if (fx>= i n) tr
+    (let* ((m (mutate (vec-ref base (fxmod i (len base))) seed 16))
+           (r (xa-try (lambda () -> bool
+                (let* ((_ (pgd/w7-query snap s m nil nil))
+                       (_ (pgd/w7-write-kind m))
+                       (_ (pgd/w7-iso-code m))
+                       (_ (pgd/w7-strip-casts m)))
+                  t))))
+           (bad (eq (at r 0) 'err))
+           (_ (if (and bad (fx< tr 3)) (print (cat "  [AUDIT-FINDING] pg_w7_dispatch.aln (W8-2): trap on mutated SQL "
+                                                   (str (bytes-from-tvec (u8-vec-copy-str (u8-vec-make (len m) 0) 0 m) 0 (imin 80 (len m))))
+                                                   " -> " (str (at r 1)) "\n")) nil)))
+      (w7-fuzz snap s base (fx+ i 1) n (prng-next (fx+ seed i)) (if bad (fx+ tr 1) tr)))))
+
+;; Audit probe of the W7 dispatcher: 240 mutated pgvector / window / JSONB / EXPLAIN SELECTs over a small table must
+;; return a result or a SQL error; traps are reported as findings for W8-2.
+(def- audit-w7 () -> bool (!io !try !actors)
+  (let* ((s1 (vsql-snap (text-rows 0 12 nil)))
+         (hub (spawn idle-hub nil))
+         (sess (pgd/w7-sess-new hub))
+         (base (vec "SELECT id FROM items ORDER BY emb <-> '[1,2]' LIMIT 3"
+                    "SELECT id, emb <=> '[0.5, 1]' AS d FROM items WHERE cat = 1 ORDER BY emb <=> '[0.5, 1]' LIMIT 2"
+                    "SELECT id, row_number() OVER (PARTITION BY cat ORDER BY id) FROM items"
+                    "EXPLAIN SELECT id FROM items WHERE id > 3"
+                    "SELECT id FROM items WHERE id IN (SELECT id FROM items WHERE cat = 2)"
+                    "SELECT '{\"a\": [1, 2]}'::jsonb -> 'a'"))
+         (tr (w7-fuzz s1 sess base 0 240 2468 0)))
+    (if (fx= tr 0) t
+      (let ((_ (print (cat "  [AUDIT-FINDING] pg_w7_dispatch.aln (W8-2): " (str tr) " of 240 mutated statements trapped\n")))) t))))
+
+;; ---------------------------------------------------------------------------
+;; 12. Main
+;; ---------------------------------------------------------------------------
+
+;; Run one named section, printing its PASS line.
+(def- section ((name str) (ok bool)) -> bool !io
+  (let* ((_ (assert! ok name))
+         (_ (print (cat "[PASS] " name "\n"))))
+    t))
+
+;; Run every Cycle 4 regression, fuzz, driver and audit section; any failure raises (nonzero exit).
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_ (print "=== W8 Bug Swarm Cycle 4 ===\n"))
+         (_ (section "vector_acr forged swap chunks" (test-va-forged-swap)))
+         (_ (section "vector_acr forged shard replies" (test-va-forged-build)))
+         (_ (section "vector_acr forged micro-batch replies" (test-va-forged-replies)))
+         (_ (section "vector_acr empty / k=0 / all-deleted" (test-va-edges)))
+         (_ (section "vector_quant edge shapes and NaN/Inf" (test-vq-edges)))
+         (_ (section "vector_quant AVQ1 360-case fuzz" (test-vq-avq1-fuzz)))
+         (_ (section "vector_sql literals / LIMIT / injection / empty" (test-vsql)))
+         (_ (section "tier25 ACOL fuzz + leak checks" (in-storage-scratch "acol" (lambda ((d str)) -> bool (test-t25-acol-fuzz d)))))
+         (_ (section "tier25 ACZ4/ADLT fuzz + bounds + compactor" (in-storage-scratch "frames" (lambda ((d str)) -> bool (test-t25-frames d)))))
+         (_ (section "tier25_auto edges" (in-storage-scratch "t25auto" (lambda ((d str)) -> bool (test-tier25-auto d)))))
+         (_ (section "dw_bridge edges" (test-dw-bridge)))
+         (_ (section "graph edges" (test-graph)))
+         (_ (section "acr_2pc tx-id / shards / idempotency" (in-storage-scratch "2pc" (lambda ((d str)) -> bool (test-2pc d)))))
+         (_ (section "acr_cdc_durable edges" (in-storage-scratch "cdc" (lambda ((d str)) -> bool (test-cdc d)))))
+         (_ (section "acr elastic + graph_acr driver" (in-storage-scratch "acr" (lambda ((d str)) -> bool (test-acr-driver d)))))
+         (_ (section "embed_c + embed_reactive native driver" (in-storage-scratch "react" (lambda ((d str)) -> bool (test-reactive-driver d)))))
+         (_ (section "AArch64 --lib cross-compiles" (in-storage-scratch "a64" (lambda ((d str)) -> bool (test-aarch64-libs d)))))
+         (_ (section "audit pager (read-only)" (in-storage-scratch "pager" (lambda ((d str)) -> bool (audit-pager d)))))
+         (_ (section "audit pg_w7_dispatch (read-only)" (audit-w7)))
+         (_ (print "ALL W8 BUG SWARM CYCLE 4 TESTS PASSED\n")))
+    0))

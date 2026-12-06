@@ -249,20 +249,24 @@
            (t (bind (cp size) (scalar s i n b)
                 (if (char? cp) (plain-end-raw-step s (fx+ i size) lim n) -1))))))))
 
-  ;; SWAR 4-byte scanner for XML element text: stops on '<', '&', CR, ']]>' (-2), invalid char (-1), or end.
+  ;; Broadcasts a byte over the seven lanes of a word that always fits an Alien fixnum.
+  (defmacro swar7 (b)
+    (* b 282578800148737))
+
+  ;; Scans seven text bytes at once; the scalar path checks markup, entities, CDATA close, and XML characters.
   (def- plain-end-text ((s str) (i i64) (n i64)) -> i64
-    (if (fx<= (fx+ i 4) n)
-      (let* ((w (bytes-u32-at s i))
-             (mc (fxor (fx- w (swar4 32)) w))
-             (x1 (fxxor w (swar4 38))) (h1 (fxand (fx- x1 (swar4 1)) (fxxor x1 -1)))
-             (x2 (fxxor w (swar4 60))) (h2 (fxand (fx- x2 (swar4 1)) (fxxor x2 -1)))
-             (x3 (fxxor w (swar4 93))) (h3 (fxand (fx- x3 (swar4 1)) (fxxor x3 -1))))
-        (if (fx= (fxand (fxor (fxor mc h1) (fxor h2 h3)) (swar4 128)) 0)
-          (plain-end-text s (fx+ i 4) n)
-          (plain-end-text-step s i (fx+ i 4) n)))
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (mc (fxor (fx- w (swar7 32)) w))
+             (x1 (fxxor w (swar7 38))) (h1 (fxand (fx- x1 (swar7 1)) (fxxor x1 -1)))
+             (x2 (fxxor w (swar7 60))) (h2 (fxand (fx- x2 (swar7 1)) (fxxor x2 -1)))
+             (x3 (fxxor w (swar7 93))) (h3 (fxand (fx- x3 (swar7 1)) (fxxor x3 -1))))
+        (if (fx= (fxand (fxor (fxor mc h1) (fxor h2 h3)) (swar7 128)) 0)
+          (plain-end-text s (fx+ i 7) n)
+          (plain-end-text-step s i (fx+ i 7) n)))
       (plain-end-text-step s i n n)))
 
-  ;; Scalar scan over the matched 4-byte window [i, lim), advancing past the hit before resuming 4-byte SWAR.
+  ;; Validates the matched word before resuming the bulk scan, without losing the exact error offset.
   (def- plain-end-text-step ((s str) (i i64) (lim i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
@@ -889,11 +893,11 @@
                (if (name-start? cp) (values (sub name start n) t) (values "" nil))))
             (t (values "" nil)))))))
 
-  ;; Fast-path recognition of declaration attributes before expanding ordinary attribute names.
+  ;; Recognizes the little-endian word "xmln" (1852599672), followed by the exact trailing 's' or 's:'.
   (def- ns-decl? ((name str)) -> bool
     (let ((n (len name)))
-      (and (fx>= n 5) (fx= (byte name 0) 120)
-           (or (equal name "xmlns") (string-eq-at name 0 "xmlns:")))))
+      (and (fx>= n 5) (fx= (bytes-u32-at name 0) 1852599672) (fx= (byte name 4) 115)
+           (or (fx= n 5) (fx= (byte name 5) 58)))))
 
   ;; Forbid rebinding reserved namespaces and require nonempty values for prefixed declarations.
   (def- binding-ok? ((prefix str) (uri str)) -> bool

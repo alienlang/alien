@@ -1,4 +1,3 @@
-// Touch-action ownership, TAP/DOUBLE_TAP, rAF coalescing, activation permits, gesture ledger (§2.2.D/E).
 import { packVel } from "./am_web_codec.mjs";
 
 const TAP = 2, LONG = 3, TEXT = 4, TOGGLE = 5, PINCH = 15, PAN = 16, DTAP = 17;

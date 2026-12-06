@@ -243,18 +243,22 @@
 
 ;; Fact / kind helpers for H->L
 ;; Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-;; payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`.
+;; payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
+;; payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
 (def xa-air-h2l-build-data-kinds (data acc)
   (if (null data)
     acc
     (let ((d (car data)))
       (xa-air-h2l-build-data-kinds (cdr data)
         (if (and (pairp d) (pairp (cdr d)) (stringp (nth 0 d)))
-          (let ((acc1 (xa-sb-put (nth 0 d) (str (nth 1 d)) acc)))
-            (if (and (equal (str (nth 1 d)) "string") (pairp (cdr (cdr d))) (stringp (nth 2 d))
-                     (fx<= (len (nth 2 d)) 32))
-              (xa-sb-put (cat "$s:" (nth 0 d)) (nth 2 d) acc1)
-              acc1))
+          (let* ((k (str (nth 1 d)))
+                 (pl-p (pairp (cdr (cdr d))))
+                 (acc1 (xa-sb-put (nth 0 d) k acc)))
+            (cond
+              ((and (equal k "string") pl-p (stringp (nth 2 d)) (fx<= (len (nth 2 d)) 32))
+               (xa-sb-put (cat "$s:" (nth 0 d)) (nth 2 d) acc1))
+              ((and (equal k "f64") pl-p (f64p (nth 2 d))) (xa-sb-put (cat "$f:" (nth 0 d)) (nth 2 d) acc1))
+              (t acc1)))
           acc)))))
 
 ;; Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the

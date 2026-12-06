@@ -2498,24 +2498,15 @@ static inline uint8_t rt_dist_quant_int8_f32_scalar(float v, float mn, float inv
     return (uint8_t)(int)qf;
 }
 
+/* Rejects NaN / +-Inf. The AVX-512 body tests exponent bits (rt_avx512_out_of_range): the previous
+ * MINPS / MAXPS scan raised FE_INVALID on a quiet-NaN lane, so an FP-trapping daemon died with SIGFPE
+ * where the scalar build returns false. */
 static bool rt_dist_check_finite_f32(const float *src, int64_t nelem) {
     if (nelem <= 0) return true;
     int64_t i = 0;
 #if defined(__AVX512F__)
-    if (nelem >= 16) {
-        __m512 vmin = _mm512_loadu_ps(src);
-        __m512 vmax = vmin;
-        __mmask16 nan_m = _mm512_cmp_ps_mask(vmin, vmin, _CMP_UNORD_Q);
-        for (i = 16; i + 16 <= nelem; i += 16) {
-            __m512 v = _mm512_loadu_ps(src + i);
-            nan_m |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
-            vmin = _mm512_min_ps(vmin, v);
-            vmax = _mm512_max_ps(vmax, v);
-        }
-        if (nan_m != 0) return false;
-        if (!isfinite(_mm512_reduce_min_ps(vmin)) || !isfinite(_mm512_reduce_max_ps(vmax))) {
-            return false;
-        }
+    for (; i + 16 <= nelem; i += 16) {
+        if (rt_avx512_out_of_range(_mm512_loadu_ps(src + i), FLT_MAX) != 0) return false;
     }
 #endif
     for (; i < nelem; ++i) {
@@ -2564,16 +2555,17 @@ static bool rt_dist_quant_pack_buf(const float *src, int64_t nelem, int qmode, i
             int64_t d = 0;
 #if defined(__AVX512F__)
             if (row_dim >= 16) {
+                /* Non-finite lanes are rejected on their bits before MINPS / MAXPS (which raise
+                 * FE_INVALID on a quiet NaN), matching the scalar loop's isfinite-first order. */
                 __m512 vmin = _mm512_loadu_ps(row);
+                if (rt_avx512_out_of_range(vmin, FLT_MAX) != 0) return false;
                 __m512 vmax = vmin;
-                __mmask16 nan_m = _mm512_cmp_ps_mask(vmin, vmin, _CMP_UNORD_Q);
                 for (d = 16; d + 16 <= row_dim; d += 16) {
                     __m512 v = _mm512_loadu_ps(row + d);
-                    nan_m |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+                    if (rt_avx512_out_of_range(v, FLT_MAX) != 0) return false;
                     vmin = _mm512_min_ps(vmin, v);
                     vmax = _mm512_max_ps(vmax, v);
                 }
-                if (nan_m != 0) return false;
                 mn = _mm512_reduce_min_ps(vmin);
                 mx = _mm512_reduce_max_ps(vmax);
             }
@@ -2671,9 +2663,10 @@ static void rt_dist_quant_unpack_buf(const uint8_t *src, int64_t nelem, int qmod
             memcpy(&bias, src_row + 4, 4);
             const uint8_t *qrow = src_row + 8;
             float *out_row = dst + r * row_dim;
-            double max_prod = 255.0 * fabs((double)scale);
             int64_t d = 0;
-            if (!(max_prod <= FLT_MAX)) {
+            /* Shared TBE guard: |255 * scale| in double, quiet islessequal (an ordered `<=` raised
+             * FE_INVALID on a quiet-NaN wire scale and killed an FP-trapping daemon with SIGFPE). */
+            if (rt_tbe_quant_row_wide(8, scale)) {
                 double sd = (double)scale, bd = (double)bias;
                 for (; d < row_dim; ++d) {
                     out_row[d] = (float)((double)qrow[d] * sd + bd);

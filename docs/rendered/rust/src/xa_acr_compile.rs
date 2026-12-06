@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 60 fns, 0 structs | 13 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -111,13 +111,13 @@ fn xa_acr_c_peephole(ir_list: Val, cmod: Val, o2_p: Val) -> Val {
     }
 }
 
-/// Verify post-RA CFG directly on the numeric peephole output; the public entry still normalizes symbolic fixtures.
+/// Verify post-RA CFG directly on the numeric peephole output with exact TC-addressing mode r15-p.
 // local
-fn xa_acr_c_verify_user_ir(fname: Val, ir_list: Val, jtbl_map: Val, preempt_p: Val) -> Val {
+fn xa_acr_c_verify_user_ir(fname: Val, ir_list: Val, jtbl_map: Val, preempt_p: Val, r15_p: Val) -> Val {
     if preempt_p.is_none() {
         true
     } else {
-        let vr = xa_acr_verify_post_ra_cfg_norm(fname, ir_list, jtbl_map);
+        let vr = xa_acr_verify_post_ra_cfg_norm(fname, ir_list, jtbl_map, r15_p);
         if (pairp(vr) && al_truthy(&(head(vr)))) {
             true
         } else {
@@ -210,13 +210,18 @@ fn xa_acr_c_compile_one(afn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, o2_
     } else {
         let payload = tail(res);
         let new_cmod = nth(1, payload);
-        let opt = xa_acr_c_peephole(head(payload), new_cmod, o2_p);
+        let opt0 = xa_acr_c_peephole(head(payload), new_cmod, o2_p);
+        let opt = if al_truthy(&(preempt_p)) {
+            xa_acr_inline_poll_x64(opt0, xa_air_fn_name(afn), None)
+        } else {
+            opt0
+        };
         let jtbl_map = if al_truthy(&(preempt_p)) {
             xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
         } else {
             None
         };
-        xa_acr_c_verify_user_ir(xa_air_fn_name(afn), (if xa_cmod_xcmdbg(new_cmod).is_none() { opt } else { xa_acr_c_drop_dbg_lbls(opt, None) }), jtbl_map, preempt_p);
+        xa_acr_c_verify_user_ir(xa_air_fn_name(afn), (if xa_cmod_xcmdbg(new_cmod).is_none() { opt } else { xa_acr_c_drop_dbg_lbls(opt, None) }), jtbl_map, preempt_p, None);
         cons(opt, xa_par_reset_code(new_cmod))
     }
 }
@@ -266,6 +271,32 @@ fn xa_acr_c_par_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, mo
     }
 }
 
+/// Push bytes s[0..i] in reverse order onto acc so reversing acc places the last byte first in reverse cacc order.
+// local
+fn xa_acr_c_push_str_pk_rev(s: Val, i: Val, acc: Val) -> Val {
+    if (i < 0) {
+        acc
+    } else {
+        xa_acr_c_push_str_pk_rev(s, al_wrap((i - 1)), cons(xa_pk1(al_at(s, i)), acc))
+    }
+}
+
+/// Expand raw string chunks (opcode 48 ascii) in reverse code accumulator cacc into packed xa-pk1 fixnums
+/// for xa-par-pack-cacc without modifying stock xa_comp_mod.
+// local
+fn xa_acr_c_norm_cacc_strs(cacc: Val, acc: Val) -> Val {
+    if cacc.is_none() {
+        reverse(acc)
+    } else {
+        let el = head(cacc);
+        if stringp(el) {
+            xa_acr_c_norm_cacc_strs(tail(cacc), xa_acr_c_push_str_pk_rev(el, al_wrap((el.len() - 1)), acc))
+        } else {
+            xa_acr_c_norm_cacc_strs(tail(cacc), cons(el, acc))
+        }
+    }
+}
+
 /// Parallel x86-64 ACR user codegen worker returning a 16-byte-aligned packed chunk plus its max frame claim.
 pub fn xa_acr_c_par_compile_user_chunk(task: Val) -> Val {
     let base_id = nth(0, task);
@@ -305,7 +336,7 @@ pub fn xa_acr_c_par_compile_user_chunk(task: Val) -> Val {
     let cpos0 = head(csst);
     let cpad = xa_align16_pad(cpos0);
     let cpos = al_wrap((cpos0 + cpad));
-    let cacc = xa_push_nops(cpad, nth(2, csst));
+    let cacc = xa_acr_c_norm_cacc_strs(xa_push_nops(cpad, nth(2, csst)), None);
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
     vec![
         cpos,
@@ -640,6 +671,55 @@ fn xa_acr_c_front_lower(cmod0: Val, top_fn: Val, fn_lbl_map0: Val, par_p: Val) -
     }
 }
 
+/// Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
+// local
+fn xa_acr_c_gc_run_gate_x64(ir: Val, seen: Val, acc: Val) -> Val {
+    if ir.is_none() {
+        if al_truthy(&(seen)) {
+            reverse(acc)
+        } else {
+            panic!("{}", "acr-compile: rt_gc_entry call to rt_gc_run missing");
+        }
+    } else if ((head(ir) == vec![9, "rt_gc_run"]) || (head(ir) == vec!["call", "rt_gc_run"])) {
+        xa_acr_c_gc_run_gate_x64(tail(ir), true, cons(vec![head(head(ir)), "rt_acr_gc_run"], acc))
+    } else {
+        xa_acr_c_gc_run_gate_x64(tail(ir), seen, cons(head(ir), acc))
+    }
+}
+
+/// Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+// local
+fn xa_acr_c_stage2_rt(u_refs: Val, cmod0b: Val, bclo_refs0: Val) -> Val {
+    let bclo_tbl = xa_air_rt_bclo_table();
+    let index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts());
+    let raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, None, bclo_refs0, None, bclo_tbl, index, None, None);
+    let rt_data = nth(0, raw);
+    let rt_rforms = nth(1, raw);
+    let rt_fn_lbl_map = nth(3, raw);
+    let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
+    let tramp = xa_acr_c_gc_run_gate_x64(xa_air_m4b_trampoline_ir_opts(cli_main_p), None, None);
+    let sst1a = xa_stream_add_ir(tramp, 4194304, xa_stream_new(176, None));
+    let stubs = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
+    let sst1 = (if stubs.is_none() { sst1a } else { xa_stream_add_ir(stubs, 4194304, sst1a) });
+    let rpr = xa_air_par_lower_compile_rt(
+        rt_rforms,
+        "x86-64",
+        nth(2, raw),
+        bclo_tbl,
+        rt_data,
+        rt_fn_lbl_map,
+        None,
+        cmod0b,
+        sst1,
+        index
+    );
+    let bclo_refs = xa_air_m4b_merge_bclos(
+        bclo_refs0,
+        xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, None, bclo_tbl)
+    );
+    vec![nth(0, rpr), nth(1, rpr), bclo_refs]
+}
+
 /// Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 /// Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
 /// live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
@@ -674,7 +754,13 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val, caps_str: Va
         let data_norm0 = nth(5, vv);
         let user_lfuncs = xa_air_mod_funcs(lmod1);
         let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
-        let opt_user_refs = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
+        let opt_user_refs0 = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
+        let opt_user_refs1 = cons("rt_acr_gc_run", opt_user_refs0);
+        let opt_user_refs = if al_truthy(&(preempt_p)) {
+            cons("rt_acr_poll_slow", opt_user_refs1)
+        } else {
+            opt_user_refs1
+        };
         let asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, None);
         let shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, "x86-64");
         let opt_rforms = nth(0, shaken);
@@ -692,7 +778,7 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val, caps_str: Va
             let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
             let asm_refs = xa_acr_rt_stock_asm_refs();
             let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });
-            let s2 = xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, None, bclo_refs1, None, None, None);
+            let s2 = xa_acr_c_stage2_rt(u_refs, cmod0b, bclo_refs1);
             let cmod0d = nth(0, s2);
             let sst2 = nth(1, s2);
             let bclo_refs = nth(2, s2);
@@ -1327,6 +1413,7 @@ fn xa_acr_lib_stop_routines() -> Val {
                                     ],
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127520]], 0, 0],
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 127520]], 8, 0],
+                                    vec![sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                                     vec![sym("call-void"), "rt_lib_tc_free", sym("tc")],
                                     vec![
                                         sym("if"),
@@ -1529,23 +1616,16 @@ fn xa_acr_lib_free_routines() -> Val {
                             sym("while"),
                             vec![sym("<"), sym("i"), 4096],
                             vec![
-                                sym("let"),
+                                sym("let*"),
                                 vec![
+                                    vec![sym("slot"), sym("i64"), vec![sym("+"), sym("tbl"), vec![sym("shl"), sym("i"), 6]]],
                                     vec![
                                         sym("fd1"),
                                         sym("i64"),
-                                        vec![
-                                            sym("and"),
-                                            vec![
-                                                sym("load"),
-                                                sym("i64"),
-                                                vec![sym("i64->ptr"), vec![sym("+"), sym("tbl"), vec![sym("shl"), sym("i"), 6]]],
-                                                8
-                                            ],
-                                            131071
-                                        ]
+                                        vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("slot")], 8], 131071]
                                     ]
                                 ],
+                                vec![sym("call-void"), "rt_acr_upb_spill_drop", sym("slot")],
                                 vec![
                                     sym("if"),
                                     vec![sym(">"), sym("fd1"), 0],
@@ -1695,6 +1775,48 @@ fn xa_acr_lib_free_routines() -> Val {
                         vec![sym("call-void"), "rt_pal_munmap_raw", sym("hd"), sym("pgz")],
                         vec![sym("set!"), sym("hd"), sym("nx")]
                     ]
+                ],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_lib_drain_old_mags",
+            vec![vec![sym("tc"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("no-tc")],
+            vec![
+                sym("let"),
+                vec![vec![sym("b"), sym("i64"), 0]],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("b"), 4],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("mslot"),
+                                sym("i64"),
+                                vec![sym("+"), sym("tc"), vec![sym("+"), 127536, vec![sym("shl"), sym("b"), 4]]]
+                            ],
+                            vec![sym("hd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("mslot")], 0]],
+                            vec![sym("sz"), sym("i64"), vec![sym("shl"), 65536, sym("b")]]
+                        ],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("mslot")], 0, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("mslot")], 8, 0],
+                        vec![
+                            sym("while"),
+                            vec![sym("!="), sym("hd"), 0],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("nx"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("hd")], 0]]],
+                                vec![sym("call-void"), "rt_pal_munmap_raw", sym("hd"), sym("sz")],
+                                vec![sym("set!"), sym("hd"), sym("nx")]
+                            ]
+                        ]
+                    ],
+                    vec![sym("set!"), sym("b"), vec![sym("+"), sym("b"), 1]]
                 ],
                 vec![sym("ret")]
             ]
@@ -1882,6 +2004,7 @@ fn xa_acr_lib_free_routines() -> Val {
                     ]
                 ],
                 vec![sym("call-void"), "rt_acr_msg_pool_drain"],
+                vec![sym("call-void"), "rt_acr_old_pool_drain"],
                 vec![sym("tailcall"), "rt_acr_lib_reset_sched"]
             ]
         ]
@@ -2553,6 +2676,7 @@ pub fn xa_acr_lib_expected_sigs() -> Val {
         vec!["rt_acr_lib_free_reactor", None, None],
         vec!["rt_acr_lib_zero_words", vec!["i64", "i64"], None],
         vec!["rt_acr_lib_drain_cap_list", vec!["i64"], None],
+        vec!["rt_acr_lib_drain_old_mags", vec!["i64"], None],
         vec!["rt_acr_lib_free_sched", None, None],
         vec!["rt_acr_lib_reset_sched", None, None],
         vec!["rt_acr_lib_precheck", None, vec!["i64"]],
@@ -2603,6 +2727,11 @@ pub fn xa_acr_lib_rt_lbls(lib_p: Val, lbls: Val, rt_lbls: Val) -> Val {
     }
 }
 
+/// Add ACR GC and preemption slow-path roots to the optional runtime shake root list.
+pub fn xa_acr_add_core_opt_roots(preempt_p: Val, refs: Val) -> Val {
+    cons("rt_acr_gc_run", (if al_truthy(&(preempt_p)) { cons("rt_acr_poll_slow", refs) } else { refs }))
+}
+
 /// Library ACR label map: ACR calls of rt_pal_thread_spawn_tc start recorded joinable threads via rt_acr_lib_spawn_tc.
 pub fn xa_acr_lib_lbls(lib_p: Val, lbls: Val) -> Val {
     if al_truthy(&(lib_p)) {
@@ -2632,13 +2761,18 @@ fn xa_acr_x64_obj_compile_user(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod:
         } else {
             let payload = tail(res);
             let new_cmod = nth(1, payload);
-            let ir = xa_peephole_for_mod(nth(0, payload), new_cmod);
+            let ir0 = xa_peephole_for_mod(nth(0, payload), new_cmod);
+            let ir = if al_truthy(&(preempt_p)) {
+                xa_acr_inline_poll_x64(ir0, xa_air_fn_name(afn), true)
+            } else {
+                ir0
+            };
             let jtbl_map = if al_truthy(&(preempt_p)) {
                 xa_acr_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, HashMap::new())
             } else {
                 None
             };
-            xa_acr_c_verify_user_ir(xa_air_fn_name(afn), ir, jtbl_map, preempt_p);
+            xa_acr_c_verify_user_ir(xa_air_fn_name(afn), ir, jtbl_map, preempt_p, true);
             xa_acr_x64_obj_compile_user(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_cmod, _code, None), preempt_p, ra_tgt, td, cons(ir, irs), xa_acr_c_max_frame(mf, ir))
         }
     }
@@ -2716,8 +2850,7 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let data_norm0 = nth(5, vv);
             let user_lfuncs = xa_air_mod_funcs(lmod1);
             let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
-            let opt_user_refs0 = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
-            let opt_user_refs = xa_acr_lib_user_refs(lib_p, opt_user_refs0);
+            let opt_user_refs = xa_acr_lib_user_refs(lib_p, xa_acr_add_core_opt_roots(preempt_p, (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) })));
             let asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, None);
             let shaken = xa_acr_shake_opt_bundle(opt_rforms0, data_norm0, asm_opt_refs, opt_user_refs, fn_lbl_map, td1);
             let opt_rforms = nth(0, shaken);
@@ -2775,7 +2908,10 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let t0 = xa_air_m4b_tramp_clo_ir_opts(None, true);
             let t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, true, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }));
             let t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, true, true);
-            let tramp_ir = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap));
+            let tramp_ir = xa_append_fast(
+                xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
+                tail(pswap)
+            );
             let exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs);
             let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map);
             let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);

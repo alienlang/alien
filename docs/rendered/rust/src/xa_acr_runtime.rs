@@ -323,6 +323,26 @@ fn xa_acr_rt_data_shared_ir(acc: Val) -> Val {
         quad_data(0),
         label("acr_cap_cnt"),
         quad_data(0),
+        label("acr_old_pool_lock"),
+        quad_data(0),
+        label("acr_old_pool_free"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_old_pool_cnt"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_old_pool_cap"),
+        quad_data(0),
+        label("acr_old_pool_bytes"),
+        quad_data(0),
+        label("acr_old_pool_hits"),
+        quad_data(0),
+        label("acr_old_pool_misses"),
+        quad_data(0),
         label("acr_vdso_clock_fn"),
         quad_data(0),
         label("acr_vdso_clock_clo"),
@@ -444,6 +464,13 @@ pub fn xa_acr_rt_data_labels() -> Val {
         "acr_cap_lock",
         "acr_cap_free",
         "acr_cap_cnt",
+        "acr_old_pool_lock",
+        "acr_old_pool_free",
+        "acr_old_pool_cnt",
+        "acr_old_pool_cap",
+        "acr_old_pool_bytes",
+        "acr_old_pool_hits",
+        "acr_old_pool_misses",
         "acr_vdso_clock_fn",
         "acr_vdso_clock_clo",
         "acr_apply_list_clo",
@@ -644,6 +671,7 @@ fn xa_acr_rt_data_forms() -> Val {
         vec![sym("data"), "acr_d_env_sim_tc_oom", "raw", "ALIEN_ACR_SIM_TC_OOM="],
         vec![sym("data"), "acr_d_env_tc_cache", "raw", "ALIEN_ACR_TC_CACHE="],
         vec![sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="],
+        vec![sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="],
         vec![sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="],
         vec![sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"],
         vec![sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"],
@@ -1912,7 +1940,11 @@ fn xa_acr_rt_abi_mailbox_empty() -> Val {
                                             vec![sym("<"), sym("dl_ns"), 0],
                                             vec![sym(">="), vec![sym("-"), sym("dl_ns"), sym("now")], 50000000]
                                         ],
-                                        vec![sym("call-void"), "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1]
+                                        vec![
+                                            sym("progn"),
+                                            vec![sym("call-void"), "rt_acr_msg_pool_trim_idle", 0, 0, 0, -1],
+                                            vec![sym("call-void"), "rt_acr_old_pool_trim_idle", 0, 0, 0, -1]
+                                        ]
                                     ],
                                     vec![sym("xchg"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 120, 1],
                                     vec![
@@ -2776,6 +2808,22 @@ fn xa_acr_rt_abi_move_detach() -> Val {
                                     ],
                                     vec![sym("memcpy"), vec![sym("i64->ptr"), sym("pg")], vec![sym("i64->ptr"), sym("a")], sym("len")],
                                     vec![sym("call-void"), "rt_acr_madvise_inward", sym("a"), sym("b")]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("!="), sym("os"), 0],
+                                        vec![sym("u>="), sym("obj"), sym("os")],
+                                        vec![sym("u<="), vec![sym("+"), sym("obj"), sym("totb")], vec![sym("tc-load"), sym("old-bump")]]
+                                    ],
+                                    vec![
+                                        sym("store"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 184]],
+                                        0,
+                                        1
+                                    ]
                                 ]
                             ],
                             vec![
@@ -3290,7 +3338,11 @@ fn xa_acr_rt_abi_move_adopt() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("=="), sym("rc"), sym("dst")],
-                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 24, 0],
+                                vec![
+                                    sym("progn"),
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 184]], 0, 1],
+                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("m")], 24, 0]
+                                ],
                                 vec![
                                     sym("progn"),
                                     vec![
@@ -3311,6 +3363,7 @@ fn xa_acr_rt_abi_move_adopt() -> Val {
                                                     vec![sym("sys"), sym("mmap"), sym("dst"), sym("len"), 3, 1048610, -1, 0]
                                                 ]
                                             ],
+                                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 184]], 0, 1],
                                             vec![
                                                 sym("if"),
                                                 vec![sym("!="), sym("rr"), sym("dst")],
@@ -4519,11 +4572,12 @@ pub fn xa_acr_rt_forms() -> Val {
         xa_acr_rt_core_routines(),
         xa_acr_rt_sched_routines(),
         xa_acr_rt_abi_routines(),
-        xa_acr_links_routines()
+        xa_acr_links_routines(),
+        vec![xa_air_rt_w1s_rt_gc_run_form_for(true)]
     ])
 }
 
-/// Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+/// Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 // local
 fn xa_acr_rt_expected_sigs_w9b() -> Val {
     vec![
@@ -4539,6 +4593,13 @@ fn xa_acr_rt_expected_sigs_w9b() -> Val {
             vec!["i64"]
         ],
         vec!["rt_acr_copy_capture", vec!["val", "i64"], vec!["val", "i64", "i64", "i64"]],
+        vec!["rt_acr_old_bucket", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_old_pool_reserve", vec!["i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_old_alloc", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_old_free", vec!["i64", "i64", "i64"], None],
+        vec!["rt_acr_old_pool_trim_idle", vec!["i64", "i64", "i64", "i64"], None],
+        vec!["rt_acr_old_pool_drain", None, None],
+        vec!["rt_acr_gc_run", None, None],
         vec!["rt_acr_auxv_ehdr", None, vec!["i64"]],
         vec!["rt_acr_vdso_cstr_eq", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_vdso_gnu_nsyms", vec!["i64"], vec!["i64"]],

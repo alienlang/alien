@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 14 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1913,6 +1913,181 @@ fn xa_acr_cfg_step_jtbl(op: Val, ins: Val, jst: Val) -> Val {
     }
 }
 
+/// Exact 10-byte x86-64 GS-mode reduction decrement: sub qword ptr gs:[122880], 1.
+pub fn xa_acr_inline_dec_bytes_gs() -> Val {
+    bytes_concat(vec![bytes_u32(746801253), bytes_byte(37), bytes_u32(122880), bytes_byte(1)])
+}
+
+/// Exact 8-byte x86-64 tc-r15 reduction decrement: sub qword ptr [r15 + 122880], 1.
+pub fn xa_acr_inline_dec_bytes_r15() -> Val {
+    bytes_concat(vec![bytes_byte(73), bytes_byte(131), bytes_byte(175), bytes_u32(122880), bytes_byte(1)])
+}
+
+/// Extract the function's entry label string for globally unique inline-poll local labels, falling back to fname.
+// local
+fn xa_acr_fn_poll_tag(ir: Val, fname: Val) -> Val {
+    if (pairp(ir) &&
+        pairp(head(ir)) &&
+        ((head(head(ir)) == 0) || al_eq(head(head(ir)), sym("lbl"))) &&
+        pairp(tail(head(ir))) &&
+        stringp(nth(1, head(ir)))) {
+        nth(1, head(ir))
+    } else {
+        fname
+    }
+}
+
+/// Rewrite every (9 "rt_acr_poll") in normalized x86-64 IR into an inline 2-instruction decrement+jcc
+/// fast path with a cold (call "rt_acr_poll_slow") stub appended at the function tail.
+// local
+fn xa_acr_inline_poll_x64_loop(xs: Val, tag: Val, dec_b: Val, idx: Val, acc: Val, stubs: Val, orig: Val) -> Val {
+    if xs.is_none() {
+        if stubs.is_none() {
+            orig
+        } else {
+            xa_append_fast(reverse(acc), reverse(stubs))
+        }
+    } else {
+        let ins = head(xs);
+        if (pairp(ins) && (head(ins) == 9) && pairp(tail(ins)) && (nth(1, ins) == "rt_acr_poll")) {
+            let sfx = concat(tag, concat("_", idx.to_string()));
+            let cold_lbl = concat(".Lacr_p_", sfx);
+            let res_lbl = concat(".Lacr_pr_", sfx);
+            let acc1 = cons(vec![0, res_lbl], cons(vec![5, "le", cold_lbl], cons(vec![48, dec_b], acc)));
+            let st1 = cons(vec![7, res_lbl], cons(vec![9, "rt_acr_poll_slow"], cons(vec![0, cold_lbl], stubs)));
+            xa_acr_inline_poll_x64_loop(tail(xs), tag, dec_b, al_wrap((idx + 1)), acc1, st1, orig)
+        } else {
+            xa_acr_inline_poll_x64_loop(tail(xs), tag, dec_b, idx, cons(ins, acc), stubs, orig)
+        }
+    }
+}
+
+/// Inline preemption fast paths in compiled x86-64 user function IR (GS mode when r15-p is nil, tc-r15 when truthy).
+pub fn xa_acr_inline_poll_x64(ir: Val, fname: Val, r15_p: Val) -> Val {
+    xa_acr_inline_poll_x64_loop(ir, xa_acr_fn_poll_tag(ir, fname), (if al_truthy(&(r15_p)) { xa_acr_inline_dec_bytes_r15() } else { xa_acr_inline_dec_bytes_gs() }), 0, None, None, ir)
+}
+
+/// Rewrite every (bl "rt_acr_poll") in AArch64 user IR into an inline TC+122880 decrement+bcond fast path
+/// using IP0/IP1 scratch regs (x16/x17) with a cold (bl "rt_acr_poll_slow") stub appended at the function tail.
+// local
+fn xa_acr_inline_poll_a64_loop(xs: Val, tag: Val, idx: Val, acc: Val, stubs: Val, orig: Val) -> Val {
+    if xs.is_none() {
+        if stubs.is_none() {
+            orig
+        } else {
+            xa_append_fast(reverse(acc), reverse(stubs))
+        }
+    } else {
+        let ins = head(xs);
+        if (pairp(ins) &&
+            al_eq(head(ins), sym("bl")) &&
+            pairp(tail(ins)) &&
+            (nth(1, ins) == "rt_acr_poll")) {
+            let sfx = concat(tag, concat("_", idx.to_string()));
+            let cold_lbl = concat(".Lacr_p_", sfx);
+            let res_lbl = concat(".Lacr_pr_", sfx);
+            let acc1 = cons(
+                vec![sym("lbl"), res_lbl],
+                cons(
+                    vec![sym("bcond"), "le", cold_lbl],
+                    cons(
+                        vec![sym("str-x"), 17, 16, 0],
+                        cons(
+                            vec![sym("subs-i"), 17, 17, 1],
+                            cons(vec![sym("ldr-x"), 17, 16, 0], cons(vec![sym("add-i12"), 16, 28, 30], acc))
+                        )
+                    )
+                )
+            );
+            let st1 = cons(
+                vec![sym("b"), res_lbl],
+                cons(vec![sym("bl"), "rt_acr_poll_slow"], cons(vec![sym("lbl"), cold_lbl], stubs))
+            );
+            xa_acr_inline_poll_a64_loop(tail(xs), tag, al_wrap((idx + 1)), acc1, st1, orig)
+        } else {
+            xa_acr_inline_poll_a64_loop(tail(xs), tag, idx, cons(ins, acc), stubs, orig)
+        }
+    }
+}
+
+/// Inline preemption fast paths in compiled AArch64 user function IR.
+pub fn xa_acr_inline_poll_a64(ir: Val, fname: Val) -> Val {
+    xa_acr_inline_poll_a64_loop(ir, xa_acr_fn_poll_tag(ir, fname), 0, None, None, ir)
+}
+
+/// True iff normalized x86-64 instruction ins is the exact active-mode reduction decrement byte sequence.
+// local
+fn xa_acr_cfg_inline_dec_p(ins: Val, dec_b: Val) -> Val {
+    (
+        pairp(ins) &&
+        ((head(ins) == 48) && (pairp(tail(ins)) && (stringp(nth(1, ins)) && (nth(1, ins) == dec_b))))
+    )
+}
+
+/// Pre-scan normalized x86-64 IR for exact cold poll stubs: (0 .L...) (9 "rt_acr_poll_slow") (7|8 resume-lbl).
+/// Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
+// local
+fn xa_acr_cfg_scan_cold_stubs(xs: Val, addr_refs: Val, cm: Val) -> Val {
+    if xs.is_none() {
+        cm
+    } else {
+        let ins = head(xs);
+        let rest = tail(xs);
+        if (pairp(ins) && (head(ins) == 0) && pairp(tail(ins))) {
+            let lbl = nth(1, ins);
+            if al_truthy(&(xa_sb_has_p(lbl, cm))) {
+                xa_acr_cfg_scan_cold_stubs(rest, addr_refs, xa_sb_put(lbl, sym("bad"), cm))
+            } else if (stringp(lbl) &&
+                al_truthy(&(xa_acr_p_starts_with_p(lbl, ".L"))) &&
+                (!(al_truthy(&(xa_sb_has_p(lbl, addr_refs))))) &&
+                pairp(rest) &&
+                pairp(tail(rest)) &&
+                (head(rest) == vec![9, "rt_acr_poll_slow"]) &&
+                pairp(head(tail(rest))) &&
+                ((head(head(tail(rest))) == 7) || (head(head(tail(rest))) == 8)) &&
+                pairp(tail(head(tail(rest)))) &&
+                al_truthy(&(xa_acr_cfg_local_lbl_p(nth(1, head(tail(rest))))))) {
+                xa_acr_cfg_scan_cold_stubs(rest, addr_refs, xa_sb_put(lbl, cons(sym("ok"), nth(1, head(tail(rest)))), cm))
+            } else {
+                xa_acr_cfg_scan_cold_stubs(rest, addr_refs, xa_sb_put(lbl, sym("bad"), cm))
+            }
+        } else {
+            xa_acr_cfg_scan_cold_stubs(rest, addr_refs, cm)
+        }
+    }
+}
+
+/// Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
+/// Returns resume-lbl on exact match, or nil.
+// local
+fn xa_acr_cfg_match_inline_poll(ins: Val, rest: Val, cold_map: Val, dec_b: Val) -> Val {
+    if (al_truthy(&(xa_acr_cfg_inline_dec_p(ins, dec_b))) && pairp(rest) && pairp(tail(rest))) {
+        let jins = head(rest);
+        let lins = head(tail(rest));
+        if (pairp(jins) &&
+            ((head(jins) == 5) || (head(jins) == 6)) &&
+            pairp(tail(jins)) &&
+            (nth(1, jins) == "le") &&
+            pairp(tail(tail(jins))) &&
+            pairp(lins) &&
+            (head(lins) == 0) &&
+            pairp(tail(lins))) {
+            let cold_lbl = nth(2, jins);
+            let res_lbl = nth(1, lins);
+            let st = xa_sb_get_val(cold_lbl, cold_map);
+            if (pairp(st) && al_eq(head(st), sym("ok")) && (tail(st) == res_lbl)) {
+                res_lbl
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Construct a raw machine basic block record before local-label resolution:
 /// (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
 // local
@@ -1921,9 +2096,9 @@ fn xa_acr_cfg_mk_raw(bid: Val, icnt: Val, poll_p: Val, tkind: Val, targ: Val, fa
 }
 
 /// Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
-/// (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+/// (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
 // local
-fn xa_acr_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, lbl_map: Val, raw_acc: Val) -> Val {
+fn xa_acr_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, lbl_map: Val, raw_acc: Val, cold_map: Val, dec_b: Val) -> Val {
     if xs.is_none() {
         if ((icnt > 0) || (!lbls_rev.is_none())) {
             cons(
@@ -1937,48 +2112,53 @@ fn xa_acr_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, lbl_m
         let ins = head(xs);
         let rest = tail(xs);
         let op = (if pairp(ins) { head(ins) } else { -1 });
-        if (op == 0) {
+        let in_res = (if (op == 48) { xa_acr_cfg_match_inline_poll(ins, rest, cold_map, dec_b) } else { None });
+        if (!in_res.is_none()) {
+            let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 2)), true, sym("poll"), None, None, lbls_rev);
+            let nbid = al_wrap((bid + 1));
+            xa_acr_cfg_split(tail(tail(rest)), nbid, 0, None, vec![in_res], xa_sb_put(in_res, nbid, lbl_map), cons(blk, raw_acc), cold_map, dec_b)
+        } else if (op == 0) {
             let lbl = nth(1, ins);
             if (icnt > 0) {
                 let blk = xa_acr_cfg_mk_raw(bid, icnt, None, sym("fall"), None, true, lbls_rev);
                 let nbid = al_wrap((bid + 1));
-                xa_acr_cfg_split(rest, nbid, 0, None, vec![lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc))
+                xa_acr_cfg_split(rest, nbid, 0, None, vec![lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc), cold_map, dec_b)
             } else {
-                xa_acr_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc)
+                xa_acr_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc, cold_map, dec_b)
             }
         } else if ((op == 50) || (op == 51)) {
-            xa_acr_cfg_split(rest, bid, icnt, jst, lbls_rev, lbl_map, raw_acc)
+            xa_acr_cfg_split(rest, bid, icnt, jst, lbls_rev, lbl_map, raw_acc, cold_map, dec_b)
         } else if (op == 9) {
             let tgt = nth(1, ins);
             let nic = al_wrap((icnt + 1));
             if (tgt == "rt_acr_poll") {
                 let blk = xa_acr_cfg_mk_raw(bid, nic, true, sym("poll"), None, None, lbls_rev);
-                xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+                xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), cold_map, dec_b)
             } else if al_truthy(&(xa_acr_cfg_known_trap_p(tgt))) {
                 let has_ud2 = (pairp(rest) && (pairp(head(rest)) && (head(head(rest)) == 75)));
                 let rest1 = (if al_truthy(&(has_ud2)) { tail(rest) } else { rest });
                 let nic1 = (if al_truthy(&(has_ud2)) { al_wrap((nic + 1)) } else { nic });
                 let blk = xa_acr_cfg_mk_raw(bid, nic1, None, sym("trap"), tgt, None, lbls_rev);
-                xa_acr_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+                xa_acr_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), cold_map, dec_b)
             } else {
-                xa_acr_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc)
+                xa_acr_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc, cold_map, dec_b)
             }
         } else if ((op == 5) || (op == 6)) {
             let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(2, ins), true, lbls_rev);
-            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), cold_map, dec_b)
         } else if ((op == 7) || (op == 8)) {
             let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jmp"), nth(1, ins), None, lbls_rev);
-            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), cold_map, dec_b)
         } else if (op == 21) {
             let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("ret"), None, None, lbls_rev);
-            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), cold_map, dec_b)
         } else if (op == 60) {
             let r = nth(1, ins);
             let is_jtbl = (pairp(jst) && (al_eq(head(jst), sym("loaded")) && (nth(1, jst) == r)));
             let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, (if al_truthy(&(is_jtbl)) { sym("jtbl") } else { sym("jmp-r") }), (if al_truthy(&(is_jtbl)) { nth(2, jst) } else { r }), None, lbls_rev);
-            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc), cold_map, dec_b)
         } else {
-            xa_acr_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_cfg_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc)
+            xa_acr_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_cfg_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc, cold_map, dec_b)
         }
     }
 }
@@ -2339,13 +2519,17 @@ pub fn xa_acr_cfg_all_paths(b: Val, nb: Val, state: Val, mx: Val, icnt_v: Val, s
 }
 
 /// Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+/// r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
 /// An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-pub fn xa_acr_verify_post_ra_cfg_norm(fn_name: Val, insts: Val, jtbl_map: Val) -> Val {
+pub fn xa_acr_verify_post_ra_cfg_norm(fn_name: Val, insts: Val, jtbl_map: Val, r15_p: Val) -> Val {
     let insts_2 = insts;
     if insts_2.is_none() {
         panic!("{}", concat("acr-cfg: empty IR for ", fn_name));
     } else {
-        let sr = xa_acr_cfg_split(insts_2, 0, 0, None, None, HashMap::new(), None);
+        let addr_refs = xa_acr_cfg_addr_refs(insts_2, HashMap::new());
+        let cold_map = xa_acr_cfg_scan_cold_stubs(insts_2, addr_refs, HashMap::new());
+        let dec_b = (if al_truthy(&(r15_p)) { xa_acr_inline_dec_bytes_r15() } else { xa_acr_inline_dec_bytes_gs() });
+        let sr = xa_acr_cfg_split(insts_2, 0, 0, None, None, HashMap::new(), None, cold_map, dec_b);
         let raw_blks = head(sr);
         let lbl_map = tail(sr);
         let raw_vec = xa_air_list_to_vec(raw_blks);
@@ -2359,7 +2543,7 @@ pub fn xa_acr_verify_post_ra_cfg_norm(fn_name: Val, insts: Val, jtbl_map: Val) -
             let ext_v = nth(2, rr);
             let has_in = xa_acr_cfg_collect_indeg(raw_vec, succs_v, 0, nb, HashMap::new());
             let _jcov = xa_acr_cfg_check_jtbl_covered(raw_vec, 0, nb, has_in, fn_name);
-            let roots = xa_acr_cfg_collect_roots(raw_vec, 0, nb, xa_acr_cfg_addr_refs(insts_2, HashMap::new()), None);
+            let roots = xa_acr_cfg_collect_roots(raw_vec, 0, nb, addr_refs, None);
             let _e = xa_acr_cfg_check_entry_tail(roots, HashMap::new(), succs_v, ext_v, fn_name);
             let mx = xa_acr_cfg_all_paths(0, nb, None, 0, icnt_v, succs_v, fn_name, "acr-cfg: poll-free cycle detected in ");
             if (mx > 100000) {
@@ -2371,9 +2555,9 @@ pub fn xa_acr_verify_post_ra_cfg_norm(fn_name: Val, insts: Val, jtbl_map: Val) -
     }
 }
 
-/// Normalize symbolic and mixed-opcode fixtures before using the numeric verifier.
+/// Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 pub fn xa_acr_verify_post_ra_cfg_opts(fn_name: Val, ir_list: Val, jtbl_map: Val) -> Val {
-    xa_acr_verify_post_ra_cfg_norm(fn_name, xa_norm_insts(ir_list), jtbl_map)
+    xa_acr_verify_post_ra_cfg_norm(fn_name, xa_norm_insts(ir_list), jtbl_map, None)
 }
 
 /// Verify post-RA x86-64 machine CFG of one user function using fallback jump-table target discovery.
@@ -2557,6 +2741,23 @@ fn xa_acr_st_assert_hook_cap(fns: Val, rt_name: Val, c: Val, acc: Val) -> Val {
     } else {
         let blks = xa_air_fn_blocks(head(fns));
         xa_acr_st_assert_hook_cap(tail(fns), rt_name, c, xa_acr_st_cap_blks(blks, 0, xa_air_v_nblks(blks), rt_name, c, acc))
+    }
+}
+
+/// Run xa-acr-verify-post-ra-cfg-norm with explicit TC-addressing mode r15-p and assert acr-cfg fails closed.
+// local
+// !caps: !try
+fn xa_acr_st_expect_cfg_err_mode(label: Val, fn_name: Val, ir: Val, r15_p: Val) -> Val {
+    let r = xa_try(
+        (|| {
+            xa_acr_verify_post_ra_cfg_norm(fn_name, xa_norm_insts(ir), None, r15_p)
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("err")) &&
+        al_truthy(&(xa_acr_p_starts_with_p(al_at(r, 1), "acr-cfg:")))) {
+        true
+    } else {
+        panic!("{}", concat("acr-pass-selftest FAILED (expected acr-cfg reject for ", concat(label, concat("): ", format_sexp(r)))));
     }
 }
 
@@ -3661,6 +3862,151 @@ fn xa_acr_st_cfg_cases() -> Val {
     xa_acr_st_assert(al_eq(head(jt_ok), true), "exact jump-table wiring rejected a valid dispatch")
 }
 
+/// Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
+// local
+// !caps: !try
+fn xa_acr_st_inline_poll_cases() -> Val {
+    let gs_b = xa_acr_inline_dec_bytes_gs();
+    let r15_b = xa_acr_inline_dec_bytes_r15();
+    let bad_off_b = bytes_concat(vec![bytes_u32(746801253), bytes_byte(37), bytes_u32(122888), bytes_byte(1)]);
+    let bad_imm_b = bytes_concat(vec![bytes_u32(746801253), bytes_byte(37), bytes_u32(122880), bytes_byte(0)]);
+    let loop_src = vec![
+        vec![0, "xfn_ip_ok"],
+        vec![9, "rt_acr_poll"],
+        vec![0, ".Lhdr"],
+        vec![9, "rt_acr_poll"],
+        vec![12, 7, 8],
+        vec![10, 7, 0],
+        vec![5, "ne", ".Lhdr"],
+        vec![21]
+    ];
+    let gs_ir = xa_acr_inline_poll_x64(loop_src, "ip_ok", None);
+    let r15_ir = xa_acr_inline_poll_x64(loop_src, "ip_ok_r15", true);
+    let gs_v = xa_acr_verify_post_ra_cfg_norm("ip_ok", gs_ir, None, None);
+    let r15_v = xa_acr_verify_post_ra_cfg_norm("ip_ok_r15", r15_ir, None, true);
+    xa_acr_st_assert(al_eq(head(gs_v), true), "valid GS inline poll loop rejected");
+    xa_acr_st_assert(al_eq(head(r15_v), true), "valid tc-r15 inline poll loop rejected");
+    xa_acr_st_expect_cfg_err_mode("inline-r15-loop-in-gs-mode", "ip_r15_gs", r15_ir, None);
+    xa_acr_st_expect_cfg_err_mode("inline-gs-loop-in-r15-mode", "ip_gs_r15", gs_ir, true);
+    xa_acr_st_expect_cfg_err_mode("inline-r15-tail-in-gs-mode", "ip_r15_t_gs", vec![
+        vec![0, "xfn_ip_rg"],
+        vec![48, r15_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_0"]
+    ], None);
+    xa_acr_st_expect_cfg_err_mode("inline-gs-tail-in-r15-mode", "ip_gs_t_r15", vec![
+        vec![0, "xfn_ip_gr"],
+        vec![48, gs_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_0"]
+    ], true);
+    xa_acr_st_expect_cfg_err("inline-missing-dec", "ip_no_dec", vec![
+        vec![0, "xfn_ip_nd"],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_0"]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-wrong-off", "ip_bad_off", vec![
+        vec![0, "xfn_ip_bo"],
+        vec![48, bad_off_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_0"]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-wrong-imm", "ip_bad_imm", vec![
+        vec![0, "xfn_ip_bi"],
+        vec![48, bad_imm_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_0"]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-wrong-cc", "ip_bad_cc", vec![
+        vec![0, "xfn_ip_cc"],
+        vec![48, gs_b],
+        vec![5, "l", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_0"]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-wrong-callee", "ip_bad_callee", vec![
+        vec![0, "xfn_ip_cal"],
+        vec![48, gs_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_self"],
+        vec![7, ".Lacr_pr_0"]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-missing-resume-jmp", "ip_no_jmp", vec![
+        vec![0, "xfn_ip_nj"],
+        vec![48, gs_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![21]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-wrong-resume-target", "ip_bad_res", vec![
+        vec![0, "xfn_ip_br"],
+        vec![48, gs_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_other"],
+        vec![0, ".Lacr_other"],
+        vec![21]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-dup-cold-lbl", "ip_dup_cold", vec![
+        vec![0, "xfn_ip_dc"],
+        vec![48, gs_b],
+        vec![5, "le", ".Lacr_p_0"],
+        vec![0, ".Lacr_pr_0"],
+        vec![7, "xfn_other"],
+        vec![0, ".Lacr_p_0"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_0"],
+        vec![0, ".Lacr_p_0"],
+        vec![21]
+    ]);
+    xa_acr_st_expect_cfg_err("inline-loop-bad-cc", "ip_loop_cc", vec![
+        vec![0, "xfn_ip_lc"],
+        vec![9, "rt_acr_poll"],
+        vec![0, ".Lhdr"],
+        vec![48, gs_b],
+        vec![5, "l", ".Lacr_p_1"],
+        vec![0, ".Lacr_pr_1"],
+        vec![12, 7, 8],
+        vec![5, "ne", ".Lhdr"],
+        vec![21],
+        vec![0, ".Lacr_p_1"],
+        vec![9, "rt_acr_poll_slow"],
+        vec![7, ".Lacr_pr_1"]
+    ])
+}
+
 /// Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 // !caps: (!jit !io !try)
 pub fn xa_acr_selftest_pass() -> Val {
@@ -3669,6 +4015,7 @@ pub fn xa_acr_selftest_pass() -> Val {
     let cv = head(r);
     let stats = tail(r);
     xa_acr_st_cfg_cases();
+    xa_acr_st_inline_poll_cases();
     xa_acr_st_front_fast_path();
     concat("acr-pass-selftest ok: funcs=", head(cv).to_string(), " rewrites=", (nth(1, stats)).to_string(), " polls=", (nth(2, stats)).to_string(), " max_nonpoll=", tail(cv).to_string())
 }

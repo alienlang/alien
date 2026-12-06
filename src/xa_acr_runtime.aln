@@ -23,7 +23,8 @@
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
 ;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
-;;; (head, count); the rest is free.
+;;; (head, count), +127536 old-gen slab magazines (4 x 16 B: 64K/128K/256K/512K); actor TC+184 (inside the live
+;;; snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled); the rest is free.
 ;;; ============================================================================
 
 ;;; ============================================================================
@@ -262,6 +263,14 @@
     (label "acr_cap_lock") (quad-data 0)
     (label "acr_cap_free") (quad-data 0)
     (label "acr_cap_cnt") (quad-data 0)
+    ;; Byte-capped power-of-2 ACR old-gen slab pool (4 buckets: 64K, 128K, 256K, 512K; default cap 64 MiB).
+    (label "acr_old_pool_lock") (quad-data 0)
+    (label "acr_old_pool_free") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_pool_cnt") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (label "acr_old_pool_cap") (quad-data 0)
+    (label "acr_old_pool_bytes") (quad-data 0)
+    (label "acr_old_pool_hits") (quad-data 0)
+    (label "acr_old_pool_misses") (quad-data 0)
     ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
     (label "acr_vdso_clock_fn") (quad-data 0)
     (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
@@ -307,6 +316,8 @@
     "acr_conn_fl_lock" "acr_conn_fl_head"
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
     "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
+    "acr_old_pool_lock" "acr_old_pool_free" "acr_old_pool_cnt"
+    "acr_old_pool_cap" "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses"
     "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
@@ -459,6 +470,7 @@
     (data "acr_d_env_sim_tc_oom" "raw" "ALIEN_ACR_SIM_TC_OOM=")
     (data "acr_d_env_tc_cache" "raw" "ALIEN_ACR_TC_CACHE=")
     (data "acr_d_env_msg_pool_cap" "raw" "ALIEN_ACR_MSG_POOL_CAP=")
+    (data "acr_d_env_old_pool_cap" "raw" "ALIEN_ACR_OLD_POOL_CAP=")
     (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
     (data "acr_d_vdso_sym_x64" "raw" "__vdso_clock_gettime")
@@ -873,7 +885,9 @@
               (if (>= sp 4096)
                 (progn
                   (if (or (< dl_ns 0) (>= (- dl_ns now) 50000000))
-                    (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1))
+                    (progn
+                      (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1)
+                      (call-void "rt_acr_old_pool_trim_idle" 0 0 0 -1)))
                   (xchg i64 (i64->ptr act) 120 1)
                   (if (> dl_ns 0)
                     (let* ((rem i64 (- dl_ns now))
@@ -1387,7 +1401,10 @@
                   (memcpy (i64->ptr pg) (i64->ptr a) len)
                   ;; Drop the consumed lanes' whole pages, as after a DONTUNMAP move, so RSS stays flat; never a page
                   ;; shared with the head/tail bytes copied below or with a neighbor object (rt_acr_madvise_inward).
-                  (call-void "rt_acr_madvise_inward" a b)))
+                  (call-void "rt_acr_madvise_inward" a b))
+                ;; MREMAP_DONTUNMAP split the source VMA; if it was this actor's old-gen, never recycle it to the pool.
+                (if (and (!= os 0) (u>= obj os) (u<= (+ obj totb) (tc-load old-bump)))
+                  (store i64 (i64->ptr (+ (tc-load base) 184)) 0 1)))
               (memcpy (i64->ptr (+ tok 64)) (i64->ptr obj) h)
               (memcpy (i64->ptr (+ (+ tok 64) h)) (i64->ptr b) tl)
               ;; The consumed sender object reads as an empty vector; the rest is a skippable pointer-free filler.
@@ -1548,13 +1565,16 @@
                                -22
                                (call "rt_acr_sys_mremap" pg len len 3 dst)))))
               (if (== rc dst)
-                (store i64 (i64->ptr m) 24 0)
+                (progn
+                  (store i64 (i64->ptr (+ tc 184)) 0 1)
+                  (store i64 (i64->ptr m) 24 0))
                 (progn
                   ;; EINVAL, EPERM, ENOSYS and EACCES fail before MREMAP_FIXED unmaps dst, so dst is still mapped
                   ;; and the copy fallback succeeds directly; other failures may leave a hole at dst.
                   (if (and (!= rc -22) (!= rc -1) (!= rc -38) (!= rc -13))
                     ;; MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
                     (let ((rr i64 (sys mmap dst len 3 1048610 -1 0)))
+                      (store i64 (i64->ptr (+ tc 184)) 0 1)
                       (if (!= rr dst)
                         (progn
                           (if (and (> rr 0) (u<= rr -4096)) (sys-void munmap rr len))
@@ -1902,9 +1922,10 @@
       (xa-acr-rt-core-routines)
       (xa-acr-rt-sched-routines)
       (xa-acr-rt-abi-routines)
-      (xa-acr-links-routines))))
+      (xa-acr-links-routines)
+      (list (xa-air-rt-w1s-rt-gc-run-form-for t)))))
 
-;; Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 (def- xa-acr-rt-expected-sigs-w9b ()
   (list
     (list "rt_acr_tc_get_ex" nil (list "i64" "i64"))
@@ -1916,6 +1937,13 @@
     (list "rt_acr_cap_copy_one_small"
       (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_copy_capture" (list "val" "i64") (list "val" "i64" "i64" "i64"))
+    (list "rt_acr_old_bucket" (list "i64") (list "i64"))
+    (list "rt_acr_old_pool_reserve" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_old_alloc" (list "i64") (list "i64"))
+    (list "rt_acr_old_free" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_old_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
+    (list "rt_acr_old_pool_drain" nil nil)
+    (list "rt_acr_gc_run" nil nil)
     (list "rt_acr_auxv_ehdr" nil (list "i64"))
     (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))
     (list "rt_acr_vdso_gnu_nsyms" (list "i64") (list "i64"))

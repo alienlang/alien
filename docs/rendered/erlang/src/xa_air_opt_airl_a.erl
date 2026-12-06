@@ -4593,18 +4593,30 @@ xa_air_opt_l_sbpos_rt_gated_p(Rtn) ->
     ((Rtn =:= "rt_ffi_find_json_special") orelse
         (Rtn =:= "rt_ffi_skip_json_ws") orelse
         (Rtn =:= "rt_ffi_span_eq") orelse
+        (Rtn =:= "rt_ffi_memeq") orelse
         (Rtn =:= "rt_ffi_copy_at") orelse
         (Rtn =:= "rt_ffi_memcpy") orelse
         (Rtn =:= "rt_ffi_memset") orelse
         (Rtn =:= "rt_ffi_read_u8") orelse
         (Rtn =:= "rt_ffi_write_u8") orelse
         (Rtn =:= "rt_ffi_read_i64") orelse
+        (Rtn =:= "rt_ffi_read_i64_fx") orelse
         (Rtn =:= "rt_ffi_write_i64") orelse
+        (Rtn =:= "rt_ffi_read_i32") orelse
+        (Rtn =:= "rt_ffi_read_u32") orelse
+        (Rtn =:= "rt_ffi_write_i32") orelse
         (Rtn =:= "rt_ffi_read_f64") orelse
         (Rtn =:= "rt_ffi_write_f64") orelse
         (Rtn =:= "rt_ffi_parse_f64_to") orelse
         (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
-        (Rtn =:= "rt_ffi_parse_i64_to")).
+        (Rtn =:= "rt_ffi_parse_i64_to") orelse
+        (Rtn =:= "rt_ffi_read_leb128_to") orelse
+        (Rtn =:= "rt_ffi_read_zigzag_to") orelse
+        (Rtn =:= "rt_ffi_read_zigzag_array") orelse
+        (Rtn =:= "rt_ffi_write_leb128") orelse
+        (Rtn =:= "rt_ffi_write_zigzag") orelse
+        (Rtn =:= "rt_ffi_write_zigzag_from") orelse
+        (Rtn =:= "rt_ffi_write_zigzag_array")).
 
 %% True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
@@ -4839,7 +4851,10 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
                     true -> al_put(M1, xa_air_v_op_arg1(A2), true);
                     false -> M1
                 end;
-                false -> case (Rtn =:= "rt_ffi_copy_at") of
+                false -> case ((Rtn =:= "rt_ffi_copy_at") orelse
+                    (Rtn =:= "rt_ffi_memeq") orelse
+                    (Rtn =:= "rt_ffi_write_zigzag_from") orelse
+                    (Rtn =:= "rt_ffi_write_zigzag_array")) of
                     true -> M1_1 = al_put(NzM, P1, true),
                     A3 = case (al_pairp(al_cdr(al_cdr(Args))) andalso al_pairp(al_cdr(al_cdr(al_cdr(Args))))) of
                         true -> al_nth(3, Args);
@@ -4851,15 +4866,24 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
                     end;
                     false -> case ((Rtn =:= "rt_ffi_scan_copy_json_str") orelse
                         (Rtn =:= "rt_ffi_parse_i64_to") orelse
-                        (Rtn =:= "rt_ffi_parse_f64_to")) of
+                        (Rtn =:= "rt_ffi_parse_f64_to") orelse
+                        (Rtn =:= "rt_ffi_read_leb128_to") orelse
+                        (Rtn =:= "rt_ffi_read_zigzag_to") orelse
+                        (Rtn =:= "rt_ffi_read_zigzag_array")) of
                         true -> M1_2 = al_put(NzM, P1, true),
                         xa_air_opt_l_sbpos_maybe_put(M1_2, xa_air_opt_l_sbpos_nth_var_name(Args, 4));
                         false -> case ((Rtn =:= "rt_ffi_read_u8") orelse
                             (Rtn =:= "rt_ffi_write_u8") orelse
                             (Rtn =:= "rt_ffi_read_i64") orelse
+                            (Rtn =:= "rt_ffi_read_i64_fx") orelse
                             (Rtn =:= "rt_ffi_write_i64") orelse
+                            (Rtn =:= "rt_ffi_read_i32") orelse
+                            (Rtn =:= "rt_ffi_read_u32") orelse
+                            (Rtn =:= "rt_ffi_write_i32") orelse
                             (Rtn =:= "rt_ffi_read_f64") orelse
                             (Rtn =:= "rt_ffi_write_f64") orelse
+                            (Rtn =:= "rt_ffi_write_leb128") orelse
+                            (Rtn =:= "rt_ffi_write_zigzag") orelse
                             (Rtn =:= "rt_ffi_ptr_add")) of
                             true -> al_put(NzM, P1, true);
                             false -> NzM
@@ -4873,9 +4897,19 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
 %% True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 xa_air_opt_l_sbpos_rt_fix_ret_p(Rtn) ->
     ((Rtn =:= "rt_ffi_read_u8") orelse
+        (Rtn =:= "rt_ffi_read_i64_fx") orelse
+        (Rtn =:= "rt_ffi_read_i32") orelse
+        (Rtn =:= "rt_ffi_read_u32") orelse
         (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
         (Rtn =:= "rt_ffi_parse_i64_to") orelse
         (Rtn =:= "rt_ffi_parse_f64_to") orelse
+        (Rtn =:= "rt_ffi_read_leb128_to") orelse
+        (Rtn =:= "rt_ffi_read_zigzag_to") orelse
+        (Rtn =:= "rt_ffi_read_zigzag_array") orelse
+        (Rtn =:= "rt_ffi_write_leb128") orelse
+        (Rtn =:= "rt_ffi_write_zigzag") orelse
+        (Rtn =:= "rt_ffi_write_zigzag_from") orelse
+        (Rtn =:= "rt_ffi_write_zigzag_array") orelse
         (Rtn =:= "rt_ffi_find_json_special") orelse
         (Rtn =:= "rt_ffi_skip_json_ws")).
 

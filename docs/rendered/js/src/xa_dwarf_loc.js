@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 34 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -457,9 +457,42 @@ function xaDwlClose(ps, e, acc) {
   }
 }
 
-/** Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tm` = internal targets). */
-function xaDwlWalk(s, off, fnlen, i, tm, ps) {
-  if (((i >= fnlen) || ((i > 0n) && tm.has(i)))) {
+/**
+ * True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
+ * that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
+ */
+function xaDwlCallStubP(s, off, fnlen, nxt, pk, tcnt) {
+  if (((xaDwcPkKind(pk) === 10n) && al_equal(tcnt.get(nxt), 1n))) {
+    const ctgt = al_wrap((nxt + xaDwcPkArg(pk)));
+    if (((ctgt >= 0n) && (ctgt < fnlen) && al_equal(tcnt.get(ctgt), 1n))) {
+      const pk1 = xaDwcDecode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)));
+      if (((!(pk1 === 0n)) && (xaDwcPkKind(pk1) === 18n))) {
+        const c2 = al_wrap((ctgt + xaDwcPkLen(pk1)));
+        const pk2 = xaDwcDecode(s, al_wrap((off + c2)), al_wrap((off + fnlen)));
+        return (
+          al_bool((!(pk2 === 0n))) &&
+          (
+            al_bool((xaDwcPkKind(pk2) === 9n)) &&
+            al_bool((al_wrap((al_wrap((c2 + xaDwcPkLen(pk2))) + xaDwcPkArg(pk2))) === nxt))
+          )
+        );
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+ * `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+ */
+function xaDwlWalk(s, off, fnlen, i, tcnt, skipP, ps) {
+  if (((i >= fnlen) || ((!al_truthy(skipP)) && (i > 0n) && tcnt.has(i)))) {
     return xaDwlClose(ps, i, null);
   } else {
     const pk = xaDwcDecode(s, al_wrap((off + i)), al_wrap((off + fnlen)));
@@ -467,23 +500,26 @@ function xaDwlWalk(s, off, fnlen, i, tm, ps) {
       return xaDwlClose(ps, i, null);
     } else {
       const nxt = al_wrap((i + xaDwcPkLen(pk)));
-      const eff = xaDwlEffect(s, al_wrap((off + i)), al_wrap((off + nxt)));
+      const stubP = xaDwlCallStubP(s, off, fnlen, nxt, pk, tcnt);
+      const eff = (al_truthy(stubP) ? [3n] : xaDwlEffect(s, al_wrap((off + i)), al_wrap((off + nxt))));
       const ps2 = xaDwlStepAll(ps, eff, i, nxt, null);
       if ((head(eff) === 0n)) {
         return xaDwlClose(ps2, nxt, null);
       } else {
-        return xaDwlWalk(s, off, fnlen, nxt, tm, ps2);
+        return xaDwlWalk(s, off, fnlen, nxt, tcnt, stubP, ps2);
       }
     }
   }
 }
 
-/** Set (map) of the integers `xs`. */
-function xaDwlSet(xs, m) {
+/** Count occurrences of each internal branch target offset in `xs`. */
+function xaDwlTargetCounts(xs, m) {
   if ((xs === null)) {
     return m;
   } else {
-    return xaDwlSet(tail(xs), mapPut(m, head(xs), true));
+    const k = head(xs);
+    const c = m.get(k);
+    return xaDwlTargetCounts(tail(xs), mapPut(m, k, ((c === null) ? 1n : al_wrap((c + 1n)))));
   }
 }
 
@@ -496,7 +532,7 @@ function xaDwlFnLocs(s, off, fnlen, n) {
   if ((!al_truthy(head(dec)))) {
     return null;
   } else {
-    return xaDwlWalk(s, off, fnlen, 0n, xaDwlSet(xaDwcFnTargets(reverse(tail(dec)), fnlen, null), new Map()), xaDwlInit(0n, n, null));
+    return xaDwlWalk(s, off, fnlen, 0n, xaDwlTargetCounts(xaDwcFnTargets(reverse(tail(dec)), fnlen, null), new Map()), null, xaDwlInit(0n, n, null));
   }
 }
 

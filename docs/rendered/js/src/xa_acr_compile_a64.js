@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 63 fns, 0 structs | 11 effectful]
+// [Alien pure view (js) | 68 fns, 0 structs | 12 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -409,11 +409,109 @@ function xaAcrA64AddAddrRef(op, ins, refs) {
 }
 
 /**
- * Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
- * label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")`.
+ * Pre-scan AArch64 IR for exact cold poll stubs: (lbl .L...) (bl "rt_acr_poll_slow") (b|b-far resume-lbl).
+ * Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
  */
 // local
-function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, refs) {
+function xaAcrA64ScanColdStubs(xs, cm) {
+  if ((xs === null)) {
+    return cm;
+  } else {
+    const ins = head(xs);
+    const rest = tail(xs);
+    if ((pairp(ins) && al_eq(head(ins), sym("lbl")) && pairp(tail(ins)))) {
+      const lbl = nth(1n, ins);
+      if (al_truthy(xaSbHasP(lbl, cm))) {
+        return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, sym("bad"), cm));
+      } else if ((stringp(lbl) &&
+        al_truthy(xaAcrA64StartsWithP(lbl, ".L")) &&
+        pairp(rest) &&
+        pairp(tail(rest)) &&
+        al_equal(head(rest), [sym("bl"), "rt_acr_poll_slow"]) &&
+        pairp(head(tail(rest))) &&
+        (al_eq(head(head(tail(rest))), sym("b")) || al_eq(head(head(tail(rest))), sym("b-far"))) &&
+        pairp(tail(head(tail(rest)))) &&
+        al_truthy(xaAcrA64LocalLblP(nth(1n, head(tail(rest))))))) {
+        return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, cons(sym("ok"), nth(1n, head(tail(rest)))), cm));
+      } else {
+        return xaAcrA64ScanColdStubs(rest, xaSbPut(lbl, sym("bad"), cm));
+      }
+    } else {
+      return xaAcrA64ScanColdStubs(rest, cm);
+    }
+  }
+}
+
+/** Collect address-taken AArch64 label refs in one pre-pass so cold poll stubs cannot be address-taken. */
+// local
+function xaAcrA64ScanAddrRefs(xs, refs) {
+  if ((xs === null)) {
+    return refs;
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : null);
+    return xaAcrA64ScanAddrRefs(tail(xs), (al_eq(op, sym("bl")) ? xaSbPut(nth(1n, ins), true, refs) : xaAcrA64AddAddrRef(op, ins, refs)));
+  }
+}
+
+/**
+ * Match an exact verified AArch64 inline poll sequence starting at ins/rest:
+ * (add-i12 16 28 30) (ldr-x 17 16 0) (subs-i 17 17 1) (str-x 17 16 0) (bcond|bcond-far "le" cold) (lbl resume)
+ * where cold is not address-taken and resolves in cold-map to (ok . resume). Returns (cons resume tail) or nil.
+ */
+// local
+function xaAcrA64MatchInlinePoll(ins, rest, coldMap, addrRefs) {
+  if ((al_equal(ins, [sym("add-i12"), 16n, 28n, 30n]) &&
+    pairp(rest) &&
+    al_equal(head(rest), [sym("ldr-x"), 17n, 16n, 0n]))) {
+    const r1 = tail(rest);
+    if ((pairp(r1) &&
+      al_equal(head(r1), [sym("subs-i"), 17n, 17n, 1n]) &&
+      pairp(tail(r1)) &&
+      al_equal(head(tail(r1)), [sym("str-x"), 17n, 16n, 0n]))) {
+      const r2 = tail(tail(r1));
+      if ((pairp(r2) && pairp(tail(r2)))) {
+        const bi = head(r2);
+        const li = head(tail(r2));
+        if ((pairp(bi) &&
+          (al_eq(head(bi), sym("bcond")) || al_eq(head(bi), sym("bcond-far"))) &&
+          pairp(tail(bi)) &&
+          al_equal(nth(1n, bi), "le") &&
+          pairp(tail(tail(bi))) &&
+          pairp(li) &&
+          al_eq(head(li), sym("lbl")) &&
+          pairp(tail(li)))) {
+          const coldLbl = nth(2n, bi);
+          const resLbl = nth(1n, li);
+          const st = xaSbGetVal(coldLbl, coldMap);
+          if (((!(al_truthy(xaSbHasP(coldLbl, addrRefs)))) &&
+            pairp(st) &&
+            al_eq(head(st), sym("ok")) &&
+            al_equal(tail(st), resLbl))) {
+            return cons(resLbl, tail(tail(r2)));
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Partition compiled AArch64 IR into machine basic blocks while simultaneously collecting address-taken
+ * label refs in one pass, splitting immediately after every `(bl "rt_acr_poll")` or verified inline poll.
+ */
+// local
+function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, refs, coldMap, addrRefs) {
   if ((xs === null)) {
     if (((icnt > 0n) || (!(lblsRev === null)))) {
       return [
@@ -428,14 +526,20 @@ function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, refs) {
     const ins = head(xs);
     const rest = tail(xs);
     const op = (pairp(ins) ? head(ins) : null);
-    if (al_eq(op, sym("lbl"))) {
+    const inHit = (al_eq(op, sym("add-i12")) ? xaAcrA64MatchInlinePoll(ins, rest, coldMap, addrRefs) : null);
+    if ((!(inHit === null))) {
+      const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 5n)), true, sym("poll"), null, null, lblsRev);
+      const nbid = al_wrap((bid + 1n));
+      const resLbl = head(inHit);
+      return xaAcrA64CfgSplit(tail(inHit), nbid, 0n, null, [resLbl], xaSbPut(resLbl, nbid, lblMap), cons(blk, rawAcc), refs, coldMap, addrRefs);
+    } else if (al_eq(op, sym("lbl"))) {
       const lbl = nth(1n, ins);
       if ((icnt > 0n)) {
         const blk = xaAcrA64MkRaw(bid, icnt, null, sym("fall"), null, true, lblsRev);
         const nbid = al_wrap((bid + 1n));
-        return xaAcrA64CfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc), refs);
+        return xaAcrA64CfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc), refs, coldMap, addrRefs);
       } else {
-        return xaAcrA64CfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc, refs);
+        return xaAcrA64CfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc, refs, coldMap, addrRefs);
       }
     } else if (al_eq(op, sym("bl"))) {
       const tgt = nth(1n, ins);
@@ -443,15 +547,15 @@ function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, refs) {
       const refs1 = xaSbPut(nth(1n, ins), true, refs);
       if (al_equal(tgt, "rt_acr_poll")) {
         const blk = xaAcrA64MkRaw(bid, nic, true, sym("poll"), null, null, lblsRev);
-        return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs1);
+        return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs1, coldMap, addrRefs);
       } else if (al_truthy(xaAcrA64KnownTrapP(tgt))) {
         const hasBrk = (pairp(rest) && (pairp(head(rest)) && al_eq(head(head(rest)), sym("brk"))));
         const rest1 = (al_truthy(hasBrk) ? tail(rest) : rest);
         const nic1 = (al_truthy(hasBrk) ? al_wrap((nic + 1n)) : nic);
         const blk = xaAcrA64MkRaw(bid, nic1, null, sym("trap"), tgt, null, lblsRev);
-        return xaAcrA64CfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs1);
+        return xaAcrA64CfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs1, coldMap, addrRefs);
       } else {
-        return xaAcrA64CfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc, refs1);
+        return xaAcrA64CfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc, refs1, coldMap, addrRefs);
       }
     } else if ((al_eq(op, sym("bcond")) ||
       al_eq(op, sym("bcond-far")) ||
@@ -460,29 +564,29 @@ function xaAcrA64CfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc, refs) {
       al_eq(op, sym("cbz-far")) ||
       al_eq(op, sym("cbnz-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(2n, ins), true, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs, coldMap, addrRefs);
     } else if ((al_eq(op, sym("tbz")) ||
       al_eq(op, sym("tbnz")) ||
       al_eq(op, sym("tbz-far")) ||
       al_eq(op, sym("tbnz-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(3n, ins), true, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs, coldMap, addrRefs);
     } else if ((al_eq(op, sym("b")) || al_eq(op, sym("b-far")))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("jmp"), nth(1n, ins), null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs, coldMap, addrRefs);
     } else if (al_eq(op, sym("ret"))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("ret"), null, null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs, coldMap, addrRefs);
     } else if (al_eq(op, sym("brk"))) {
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, sym("trap"), "brk", null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs, coldMap, addrRefs);
     } else if (al_eq(op, sym("br"))) {
       const r = nth(1n, ins);
       const isJtbl = (pairp(jst) && (al_eq(nth(0n, jst), sym("loaded")) && al_bool((nth(1n, jst) === r))));
       const blk = xaAcrA64MkRaw(bid, al_wrap((icnt + 1n)), null, (al_truthy(isJtbl) ? sym("jtbl") : sym("br-ind")), (al_truthy(isJtbl) ? nth(2n, jst) : r), null, lblsRev);
-      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs);
+      return xaAcrA64CfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc), refs, coldMap, addrRefs);
     } else {
-      return xaAcrA64CfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrA64StepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc, xaAcrA64AddAddrRef(op, ins, refs));
+      return xaAcrA64CfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrA64StepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc, xaAcrA64AddAddrRef(op, ins, refs), coldMap, addrRefs);
     }
   }
 }
@@ -702,7 +806,9 @@ function xaAcrVerifyPostRaCfgA64Opts(fnName, irList, jtblMap) {
   if ((irList === null)) {
     throw new Error(("acr-cfg-a64: empty IR for " + fnName));
   } else {
-    const sr = xaAcrA64CfgSplit(irList, 0n, 0n, null, null, new Map(), null, new Map());
+    const coldMap = xaAcrA64ScanColdStubs(irList, new Map());
+    const addrRefs0 = xaAcrA64ScanAddrRefs(irList, new Map());
+    const sr = xaAcrA64CfgSplit(irList, 0n, 0n, null, null, new Map(), null, new Map(), coldMap, addrRefs0);
     const rawBlks = nth(0n, sr);
     const lblMap = nth(1n, sr);
     const addrRefs = nth(2n, sr);
@@ -888,7 +994,8 @@ function xaAcrA64CompileUserLoop(funcs, fnLblMap, dataMap, cmod, preemptP, targe
       throw new Error(tail(res));
     } else {
       const payload = tail(res);
-      const irList = nth(0n, payload);
+      const irList0 = nth(0n, payload);
+      const irList = (al_truthy(preemptP) ? xaAcrInlinePollA64(irList0, fname) : irList0);
       const newCmod = nth(1n, payload);
       const jtblMap = (
         al_truthy(preemptP)
@@ -979,6 +1086,22 @@ function xaAcrA64CompileUserChunks(funcs, fnLblMap, dataMap, cmod, preemptP, tar
   }
 }
 
+/** Route AArch64 rt_gc_entry's bl from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing). */
+// local
+function xaAcrA64GcRunGate(ir, seen, acc) {
+  if ((ir === null)) {
+    if (al_truthy(seen)) {
+      return reverse(acc);
+    } else {
+      throw new Error("acr-compile-a64: rt_gc_entry bl to rt_gc_run missing");
+    }
+  } else if (al_equal(head(ir), [sym("bl"), "rt_gc_run"])) {
+    return xaAcrA64GcRunGate(tail(ir), true, cons([sym("bl"), "rt_acr_gc_run"], acc));
+  } else {
+    return xaAcrA64GcRunGate(tail(ir), seen, cons(head(ir), acc));
+  }
+}
+
 /**
  * Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
  * static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
@@ -1022,7 +1145,9 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP, capsStr, contracts, dbg)
     const dataNorm0 = nth(5n, vv);
     const userLfuncs = xaAirModFuncs(lmod1);
     const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
-    const optUserRefs = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+    const optUserRefs0 = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
+    const optUserRefs1 = cons("rt_acr_gc_run", optUserRefs0);
+    const optUserRefs = (al_truthy(preemptP) ? cons("rt_acr_poll_slow", optUserRefs1) : optUserRefs1);
     const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
     const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, "aarch64");
     const optRforms = nth(0n, shaken);
@@ -1078,7 +1203,7 @@ function xaAcrCompileUserFormsA64(forms, o2P, preemptP, capsStr, contracts, dbg)
       const initIr = tail(ipr);
       const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
       const jitStubs = xaBeA64UnusedJitCliStubs(rtMod);
-      const pfxIr = xaAppendFast(xaBeA64TrampolineIr(), jitStubs);
+      const pfxIr = xaAppendFast(xaAcrA64GcRunGate(xaBeA64TrampolineIr(), null, null), jitStubs);
       const pfxChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0n, xaBeA64StreamNew(0n, null)));
       const initChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0n, xaBeA64StreamNew(0n, null)));
       const codeChunks = cons(
@@ -1206,7 +1331,8 @@ function xaAcrA64ObjCompileUser(funcs, fnLblMap, dataMap, cmod, preemptP, raTgt,
       throw new Error(tail(res));
     } else {
       const payload = tail(res);
-      const irList = nth(0n, payload);
+      const irList0 = nth(0n, payload);
+      const irList = (al_truthy(preemptP) ? xaAcrInlinePollA64(irList0, fname) : irList0);
       const newCmod = nth(1n, payload);
       const jtblMap = (
         al_truthy(preemptP)
@@ -1305,8 +1431,10 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       const dataNorm0 = nth(5n, vv);
       const userLfuncs = xaAirModFuncs(lmod1);
       const uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null);
-      const optUserRefs0 = ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0));
-      const optUserRefs = xaAcrLibUserRefs(libP1, optUserRefs0);
+      const optUserRefs = xaAcrLibUserRefs(
+        libP1,
+        xaAcrAddCoreOptRoots(preemptP, ((bcloRefs1 === null) ? uRefs0 : xaRevPrepend(bcloRefs1, uRefs0)))
+      );
       const asmOptRefs = xaAcrScanA64AsmRefs(a64AsmIr, null);
       const shaken = xaAcrShakeOptBundle(optRforms0, dataNorm0, asmOptRefs, optUserRefs, fnLblMap, td1);
       const optRforms = nth(0n, shaken);
@@ -1360,7 +1488,10 @@ function xaAcrCompileA64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       const modf = head(ipr);
       const initIr = tail(ipr);
       const bcloRefsF = xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(null, modf));
-      const trampIr = xaAppendFast(xaObjA64RtTramps(pthreadP, (al_truthy(libP1) ? libP1 : hasFfi)), tail(pswap));
+      const trampIr = xaAppendFast(
+        xaAcrA64GcRunGate(xaObjA64RtTramps(pthreadP, (al_truthy(libP1) ? libP1 : hasFfi)), null, null),
+        tail(pswap)
+      );
       const expIr = xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, null, xaBeA64UseLseP(cmod0b), null);
       const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b));
       const saP = xaObjSaAnchorP(libP1, exps, cbs);
@@ -1752,6 +1883,93 @@ function xaAcrA64StFrameGuard() {
   }
 }
 
+/** Verify AArch64 inline preemption fast-path acceptance and fail-closed mutation rejection. */
+// local
+/** @caps !try */
+function xaAcrA64StInlinePoll() {
+  const loopSrc = [
+    [sym("lbl"), "xfn_a64_ip"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("lbl"), ".Lhdr"],
+    [sym("bl"), "rt_acr_poll"],
+    [sym("subs-i"), 0n, 0n, 1n],
+    [sym("bcond"), "ne", ".Lhdr"],
+    [sym("ret")]
+  ];
+  const inIr = xaAcrInlinePollA64(loopSrc, "a64_ip");
+  const ok = xaAcrVerifyPostRaCfgA64("a64_ip", inIr);
+  if ((!(pairp(ok) && al_eq(head(ok), true)))) {
+    throw new Error("acr-a64-selftest: valid AArch64 inline poll loop rejected");
+  }
+  xaAcrA64StExpectCfgErr("a64-inline-wrong-off", "a64_ip_off", [
+    [sym("lbl"), "xfn_a64_bo"],
+    [sym("add-i12"), 16n, 28n, 31n],
+    [sym("ldr-x"), 17n, 16n, 0n],
+    [sym("subs-i"), 17n, 17n, 1n],
+    [sym("str-x"), 17n, 16n, 0n],
+    [sym("bcond"), "le", ".Lacr_p_0"],
+    [sym("lbl"), ".Lacr_pr_0"],
+    [sym("b"), "xfn_other"],
+    [sym("lbl"), ".Lacr_p_0"],
+    [sym("bl"), "rt_acr_poll_slow"],
+    [sym("b"), ".Lacr_pr_0"]
+  ]);
+  xaAcrA64StExpectCfgErr("a64-inline-wrong-cc", "a64_ip_cc", [
+    [sym("lbl"), "xfn_a64_cc"],
+    [sym("add-i12"), 16n, 28n, 30n],
+    [sym("ldr-x"), 17n, 16n, 0n],
+    [sym("subs-i"), 17n, 17n, 1n],
+    [sym("str-x"), 17n, 16n, 0n],
+    [sym("bcond"), "lt", ".Lacr_p_0"],
+    [sym("lbl"), ".Lacr_pr_0"],
+    [sym("b"), "xfn_other"],
+    [sym("lbl"), ".Lacr_p_0"],
+    [sym("bl"), "rt_acr_poll_slow"],
+    [sym("b"), ".Lacr_pr_0"]
+  ]);
+  xaAcrA64StExpectCfgErr("a64-inline-wrong-callee", "a64_ip_cal", [
+    [sym("lbl"), "xfn_a64_cal"],
+    [sym("add-i12"), 16n, 28n, 30n],
+    [sym("ldr-x"), 17n, 16n, 0n],
+    [sym("subs-i"), 17n, 17n, 1n],
+    [sym("str-x"), 17n, 16n, 0n],
+    [sym("bcond"), "le", ".Lacr_p_0"],
+    [sym("lbl"), ".Lacr_pr_0"],
+    [sym("b"), "xfn_other"],
+    [sym("lbl"), ".Lacr_p_0"],
+    [sym("bl"), "rt_acr_self"],
+    [sym("b"), ".Lacr_pr_0"]
+  ]);
+  xaAcrA64StExpectCfgErr("a64-inline-missing-str", "a64_ip_str", [
+    [sym("lbl"), "xfn_a64_str"],
+    [sym("add-i12"), 16n, 28n, 30n],
+    [sym("ldr-x"), 17n, 16n, 0n],
+    [sym("subs-i"), 17n, 17n, 1n],
+    [sym("bcond"), "le", ".Lacr_p_0"],
+    [sym("lbl"), ".Lacr_pr_0"],
+    [sym("b"), "xfn_other"],
+    [sym("lbl"), ".Lacr_p_0"],
+    [sym("bl"), "rt_acr_poll_slow"],
+    [sym("b"), ".Lacr_pr_0"]
+  ]);
+  xaAcrA64StExpectCfgErr("a64-inline-wrong-res", "a64_ip_res", [
+    [sym("lbl"), "xfn_a64_res"],
+    [sym("add-i12"), 16n, 28n, 30n],
+    [sym("ldr-x"), 17n, 16n, 0n],
+    [sym("subs-i"), 17n, 17n, 1n],
+    [sym("str-x"), 17n, 16n, 0n],
+    [sym("bcond"), "le", ".Lacr_p_0"],
+    [sym("lbl"), ".Lacr_pr_0"],
+    [sym("b"), "xfn_other"],
+    [sym("lbl"), ".Lacr_p_0"],
+    [sym("bl"), "rt_acr_poll_slow"],
+    [sym("b"), ".Lother"],
+    [sym("lbl"), ".Lother"],
+    [sym("ret")]
+  ]);
+  return true;
+}
+
 /** Verify AArch64 ACR manifests and runtime lowering, then check CFG and frame guards. */
 /** @caps (!jit !io !try) */
 function xaAcrSelftestA64() {
@@ -1778,6 +1996,7 @@ function xaAcrSelftestA64() {
       throw new Error(("acr-a64-selftest: AIR verify failed: " + xaBeA64JoinErrs(nth(1n, ver))));
     } else {
       const _cfg = xaAcrA64StCfgCases();
+      const _ip = xaAcrA64StInlinePoll();
       const _frame = xaAcrA64StFrameGuard();
       return ("acr-a64-selftest ok (" + al_str(xaListLen(optFns)) + " aarch64 routines, " + al_str(xaListLen(xaAcrManAsmRoots(man))) + " asm roots, CFG + frame-guard verified)");
     }

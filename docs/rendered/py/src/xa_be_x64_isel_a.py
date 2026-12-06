@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1453,10 +1453,10 @@ def xa_be_x64_store_to_mem(ty, base_reg, disp, op_val, sc_p, loc_map, vmap, fr, 
                                     lambda __th_3:
                                         (
                                             lambda __th_4:
-                                                xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, t0, 5, tmp1), __th_4)
+                                                xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp1, __th_4)
                                         )(xa_be_x64_emit([96, base_reg, disp, t0], __th_3))
                                 )(xa_be_x64_load_op_xmm(op_val, t0, loc_map, vmap, fr, data_map, __th_2))
-                        )(xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp1, t0), __th_1))
+                        )(xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp1, t0, __th_1))
                 )(st)
         )(xa_be_x64_pick_xmm_temp(None), xa_be_x64_fr_tmp1(fr))
     ) if al_equal(ty, "f64") else ((
@@ -1478,12 +1478,12 @@ def xa_be_x64_store_to_mem(ty, base_reg, disp, op_val, sc_p, loc_map, vmap, fr, 
                                                             lambda __th_1:
                                                                 (
                                                                     lambda __th_2:
-                                                                        xa_be_x64_emit(xa_be_x64_xmm_rest_ins(fr, t0, 5, tmp1), __th_2)
+                                                                        xa_be_x64_emit_xmm_tmp_rest(fr, t0, 5, tmp1, __th_2)
                                                                 )(xa_be_x64_emit([115, base_reg, disp, t0], __th_1))
                                                         )(s2)
                                                 )((xa_be_x64_emit([117, t0, t0], s1) if al_truthy(need_cvt) else s1))
                                         )(xa_be_x64_load_op_xmm(op_val, t0, loc_map, vmap, fr, data_map, s0))
-                                )(xa_be_x64_emit(xa_be_x64_xmm_save_ins(fr, 5, tmp1, t0), st))
+                                )(xa_be_x64_emit_xmm_tmp_save(fr, 5, tmp1, t0, st))
                         )(xa_be_x64_fr_tmp1(fr))
                 )(xa_be_x64_pick_xmm_temp(None))
             )
@@ -2225,35 +2225,64 @@ def xa_be_x64_plan_max_raw(plan, mx):
 # Emit, on the cold path before the slow call's argument setup, the stores of every register a cold safepoint must
 # preserve into its save slot (GPRs by mov, FP values by movsd).
 def xa_be_x64_emit_csp_saves_cold(saves, fr, st):
-    if (saves is None):
-        return st
-    else:
-        sv = head(saves)
-        rx = xa_be_x64_resolve_loc(nth(0, sv), fr)
-        sx = xa_be_x64_resolve_loc(nth(1, sv), fr)
-        return xa_be_x64_emit_csp_saves_cold(tail(saves), fr, xa_be_x64_emit_cold(
-            ([96, 5, tail(sx), tail(rx)] if al_eq(head(rx), sym("xmm")) else [3, 5, tail(sx), tail(rx)]),
-            st
-        ))
+    return xa_be_x64_emit_csp_saves_in(True, saves, fr, st)
 
 # Emit, on the cold path right after the slow call, the reloads of the saved registers; each GC save slot is then
 # reset to nil so no stale root outlives the call.
 def xa_be_x64_emit_csp_restores_cold(saves, fr, st):
+    return xa_be_x64_emit_csp_restores_in(True, saves, fr, st)
+
+# Emit `ins` onto the out-of-line cold stream when `cold-p`, else inline.
+def xa_be_x64_emit_in(cold_p, ins, st):
+    if al_truthy(cold_p):
+        return xa_be_x64_emit_cold(ins, st)
+    else:
+        return xa_be_x64_emit(ins, st)
+
+# Emit the save-slot stores of a cold safepoint's live caller-saved registers (GPRs by mov, FP values by movsd), on
+# the cold stream when `cold-p` (an `l.alloc` slow path) or inline (a call that is itself in a cold block).
+def xa_be_x64_emit_csp_saves_in(cold_p, saves, fr, st):
     if (saves is None):
         return st
     else:
         sv = head(saves)
         rx = xa_be_x64_resolve_loc(nth(0, sv), fr)
         sx = xa_be_x64_resolve_loc(nth(1, sv), fr)
-        st1 = xa_be_x64_emit_cold(
-            ([95, tail(rx), 5, tail(sx)] if al_eq(head(rx), sym("xmm")) else [2, tail(rx), 5, tail(sx)]),
-            st
-        )
-        return xa_be_x64_emit_csp_restores_cold(tail(saves), fr, (
-            xa_be_x64_emit_cold([142, 5, tail(sx), 7], st1)
+        return xa_be_x64_emit_csp_saves_in(cold_p, tail(saves), fr, xa_be_x64_emit_in(cold_p, ([96, 5, tail(sx), tail(rx)] if al_eq(head(rx), sym("xmm")) else [3, 5, tail(sx), tail(rx)]), st))
+
+# Emit the reloads of a cold safepoint's saved registers after its call, resetting each GC save slot to nil so no
+# stale root outlives the call; cold stream or inline as in `xa-be-x64-emit-csp-saves-in`.
+def xa_be_x64_emit_csp_restores_in(cold_p, saves, fr, st):
+    if (saves is None):
+        return st
+    else:
+        sv = head(saves)
+        rx = xa_be_x64_resolve_loc(nth(0, sv), fr)
+        sx = xa_be_x64_resolve_loc(nth(1, sv), fr)
+        st1 = xa_be_x64_emit_in(cold_p, ([95, tail(rx), 5, tail(sx)] if al_eq(head(rx), sym("xmm")) else [2, tail(rx), 5, tail(sx)]), st)
+        return xa_be_x64_emit_csp_restores_in(cold_p, tail(saves), fr, (
+            xa_be_x64_emit_in(cold_p, [142, 5, tail(sx), 7], st1)
             if al_truthy(xa_air_ra_gc_slot_p(nth(1, sv)))
             else st1
         ))
+
+# Lower a `c` op (`call*`). A call in a cold block is a cold safepoint: the caller-saved registers live across it
+# (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
+def xa_be_x64_lower_inst_op_c(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, dsts, data_map, loc_map, vmap, fr, valtbl, has_d0, d0, d0_ty, d0_xloc):
+    saves = xa_be_x64_csp_saves(ctx, ipos)
+    return xa_be_x64_emit_csp_restores_in(None, saves, fr, xa_be_x64_lower_call_op(
+        ins,
+        ctx,
+        xa_be_x64_emit_csp_saves_in(None, saves, fr, st),
+        opstr,
+        args,
+        dsts,
+        data_map,
+        loc_map,
+        vmap,
+        fr,
+        valtbl
+    ))
 
 # Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 def xa_be_x64_emit_alloc_hdr(r_dst, hdr, st):

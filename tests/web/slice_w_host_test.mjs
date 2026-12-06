@@ -1387,6 +1387,21 @@ test("reconciler: AM_P_CONTENT_MODE (prop 18) maps 0/1/2/unknown onto img.style.
   }
 });
 
+test("reconciler: AM_P_CONTENT_MODE updates objectFit on the same image without leaving a stale style", async () => {
+  const r = await booted({ tree: ambp(1, 1, 1, [OP.create(1, 7), OP.root(1), OP.frame(1, 0, 0, 800, 800)]) });
+  const img = r.host.rec.els.get(1).el;
+  eq(img.tagName, "IMG");
+  eq(img.style.objectFit, "contain", "unset mode");
+  let rev = 1;
+  for (const [mode, want] of [[1, "cover"], [2, "fill"], [99, "contain"], [1, "cover"], [0, "contain"]]) {
+    const patch = ambp(0, 1, ++rev, [OP.i32(1, P.AM.AM_PROP_IMAGE_FIT, mode)]);
+    r.core.responses.push(() => ({ patch }));
+    r.host.enqueue({ kind: 8 }); await tick();
+    eq(r.host.rec.els.get(1).el, img, "image reused across updates");
+    eq(img.style.objectFit, want, `updated img mode ${mode}`);
+  }
+});
+
 // ============================================================ 10. static gates
 const CORE = ["am_web_protocol", "am_web_codec", "am_web_measure", "am_web_native", "am_web_reconciler", "am_web_gestures", "am_web_host"].map((m) => m + ".mjs");
 const ALL = [...CORE, "am_web_dev_client.mjs", "sw.js", "index.html", "manifest.webmanifest"];
