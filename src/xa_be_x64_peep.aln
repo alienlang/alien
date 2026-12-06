@@ -494,7 +494,7 @@
 (def xa-be-x64-peep-flag-transp-p (op)
   (case op
     ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 187 45 188 51 191 56 70 71
-      79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 192 193 194 195) t)
+      79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 192 193 194 195 196 197) t)
     (else nil)))
 
 ;; Look through a bounded run of transparent instructions or to a separately proven jump target or non-local tailcall.
@@ -1102,7 +1102,7 @@
             (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const 11 const-m nil)))
             (lf1 (xa-be-x64-peep-flags-on-def last-flags 11)))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
-    ((79 94 95 97 114 168)
+    ((79 94 95 97 114 168 196 197)
      (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm (cons ins acc)))
     ((41 43 45 188)
      (let ((km1 (if (null const-m) nil (xa-be-x64-peep-al-del-const -1 const-m nil))))

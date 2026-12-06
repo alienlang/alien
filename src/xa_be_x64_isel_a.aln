@@ -1488,6 +1488,12 @@
            (xa-be-x64-emit (list 28 dg dg))
            (xa-be-x64-emit (list 140 "ne" dg))
            (xa-be-x64-emit (list 141 dg)))))
+      ;; Opcodes 196 / 197 = movsd / movss xmm, [b+i*sc+d]: one SIB load into an XMM destination, no address lea.
+      ((and (or (equal mty "f64") (equal mty "f32")) sib-both (not (null disp-val)) (fx>= (xa-be-x64-op-xmm-id dst-xloc) 0)
+            (or (fx= sc-val 1) (fx= sc-val 2) (fx= sc-val 4) (fx= sc-val 8)))
+       (xa-be-x64-emit (list (if (equal mty "f64") 196 197) (xa-be-x64-op-xmm-id dst-xloc) bg ig disp-val
+                             (cond ((fx= sc-val 1) 0) ((fx= sc-val 2) 1) ((fx= sc-val 4) 2) (t 3)))
+                       st))
       ((and (or (equal mty "f64") (equal mty "f32")) sib-both (not (null disp-val)) (xa-be-x64-lea-scale-p sc-val))
        (xa-be-x64-load-from-mem dst-xloc mty 11 disp-val fr (xa-be-x64-emit-lea-scaled bg ig sc-val st)))
       (t

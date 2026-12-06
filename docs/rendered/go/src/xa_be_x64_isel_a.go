@@ -2159,6 +2159,32 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
 		alTruthy(sibBoth) &&
 		(!(dispVal == nil)) &&
+		(xaBeX64OpXmmId(dstXloc) >= 0) &&
+		((scVal == 1) || (scVal == 2) || (scVal == 4) || (scVal == 8))) {
+		return xaBeX64Emit(
+			[]any{
+				func() any { if alEqual(mty, "f64") { return 196 }; return 197 }(),
+				xaBeX64OpXmmId(dstXloc),
+				bg,
+				ig,
+				dispVal,
+				func() any {
+					if (scVal == 1) {
+						return 0
+					} else if (scVal == 2) {
+						return 1
+					} else if (scVal == 4) {
+						return 2
+					} else {
+						return 3
+					}
+				}(),
+			},
+			st,
+		)
+	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
+		alTruthy(sibBoth) &&
+		(!(dispVal == nil)) &&
 		alTruthy(xaBeX64LeaScaleP(scVal))) {
 		return xaBeX64LoadFromMem(dstXloc, mty, 11, dispVal, fr, xaBeX64EmitLeaScaled(bg, ig, scVal, st))
 	} else {

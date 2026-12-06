@@ -2062,7 +2062,8 @@ def xav_amir_clob_slot_err(ins: list[Any], mkind: int, base: int, disp: int, wid
     if (not al_truthy(framed)):
         return ""
     elif (al_num_eq(mkind, 6) or al_num_eq(mkind, 7)):
-        if (xav_fp_base_ea(base, rsp, framed, fpm) is None):
+        if ((xav_fp_base_ea(base, rsp, framed, fpm) is None) and
+            (xav_fp_base_ea((xav_i3(ins) if al_num_eq(mkind, 6) else xav_i2(ins)), rsp, framed, fpm) is None)):
             return ""
         else:
             return "SIB access through a frame address while a call-clobbered spill is live"

@@ -1488,7 +1488,8 @@ def xa_air_l_cw_ret_kind_rk(sig, rk):
         return rk
 
 # Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
-# rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
+# rec-fields hyps hyp-track)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
+# `hyp-track` are the parameter kind hypotheses of xa-cwh-solve),
 # where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
 # `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 def xa_air_l_cw_ctx_set(ctx, i, v):
@@ -1502,7 +1503,9 @@ def xa_air_l_cw_ctx_set(ctx, i, v):
         (v if al_num_eq(i, 6) else ctx[6]),
         (v if al_num_eq(i, 7) else ctx[7]),
         (v if al_num_eq(i, 8) else ctx[8]),
-        (v if al_num_eq(i, 9) else ctx[9])
+        (v if al_num_eq(i, 9) else ctx[9]),
+        (v if al_num_eq(i, 10) else ctx[10]),
+        (v if al_num_eq(i, 11) else ctx[11])
     ]
 
 # Replace slot `i` (2 or 3) of the closed-world context with `v`, appending event `ev` to its event log when one is
@@ -1519,12 +1522,15 @@ def xa_air_l_cw_ctx_set_logged(ctx, i, v, ev):
         ctx[6],
         (None if (lg is None) else cons(sym("log"), cons(ev, tail(lg)))),
         ctx[8],
-        ctx[9]
+        ctx[9],
+        ctx[10],
+        ctx[11]
     ]
 
-# Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
+# Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
+# mismatched arity).
 def xa_air_l_cw_escape(nm, ctx):
-    if al_truthy(xa_sb_has_p(nm, ctx[0])):
+    if (al_truthy(xa_sb_has_p(nm, ctx[0])) or al_truthy(xa_cwh_elig_p(nm, ctx))):
         return xa_air_l_cw_ctx_set_logged(ctx, 3, xa_sb_put(nm, True, ctx[3]), cons(sym("esc"), nm))
     else:
         return ctx
@@ -1618,7 +1624,7 @@ def xa_air_l_cw_sym_kind(e, env, ctx):
         return cons(vk, ctx)
     elif al_eq(e, True):
         return cons("symbol", ctx)
-    elif al_truthy(xa_sb_has_p(nm, ctx[0])):
+    elif (al_truthy(xa_sb_has_p(nm, ctx[0])) or al_truthy(xa_cwh_elig_p(nm, ctx))):
         return cons("closure", xa_air_l_cw_escape(nm, ctx))
     elif al_truthy(xa_sb_has_p(nm, ctx[1])):
         return cons("closure", ctx)
@@ -2187,11 +2193,15 @@ def xa_air_l_cw_and_proofs(pg, kinds, old, acc):
         )
         return xa_air_l_cw_and_proofs(tail(pg), (tail(kinds) if pairp(kinds) else None), (tail(old) if pairp(old) else None), cons((True if al_truthy(ok) else None), acc))
 
-# Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs.
-def xa_air_l_cw_record(nm, kinds, ctx):
+# Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs and hypotheses.
+def xa_air_l_cw_record(nm, kinds, ctx0):
+    ctx = xa_cwh_note(nm, kinds, ctx0)
     pg = xa_sb_get_val(nm, ctx[0])
     if (pg is None):
-        return ctx
+        if al_truthy(xa_cwh_elig_p(nm, ctx)):
+            return xa_air_l_cw_ctx_set_logged(ctx, 2, ctx[2], cons(sym("rec"), cons(nm, kinds)))
+        else:
+            return ctx
     elif al_truthy(xa_sb_has_p(nm, ctx[3])):
         if (ctx[7] is None):
             return ctx
@@ -2342,7 +2352,10 @@ def xa_air_l_cw_mark_names(rnames, ctx):
 def xa_air_l_cw_walk_def_sq(d, sq, ctx):
     body = nth(4, d)
     rnames = nth(9, d)
-    env = cons(xa_air_l_cw_param_env(rnames, xa_air_l_cw_guards(d), sq, {}), sq)
+    env = cons(
+        xa_air_l_cw_param_env(rnames, xa_cwh_guards(nth(0, d), xa_air_l_cw_guards(d), ctx), sq, {}),
+        sq
+    )
     r = xa_air_l_cw_run(xa_air_l_cw_push_seq(body, env, None), None, xa_air_l_cw_mark_names(rnames, ctx))
     return cons((head(head(r)) if pairp(head(r)) else sym("none")), tail(r))
 
@@ -3648,32 +3661,27 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
             return [fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
         else:
             sqs = xa_air_l_cw_setq_sets(defs, None)
-            ir = xa_air_l_cw_infer_defs(defs, sqs, {}, None)
-            names = tail(ir)
-            bottoms = xa_air_l_cw_bot_kinds(names, {})
-            ctx0 = [cands, fn_sigs, {}, {}, bottoms, {}, None, None, {}, {}]
-            fx = xa_air_l_cw_fix(names, bottoms, head(ir), ctx0, al_wrap((al_wrap((8 * xa_list_len(names))) + 64)), {})
-            ctx1 = head(fx)
-            sctx = [
+            sr = xa_cwh_solve(
+                defs,
+                sqs,
                 cands,
                 fn_sigs,
-                xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
-                {},
-                ctx1[4],
-                {},
-                None,
-                None,
-                ctx1[8],
-                ctx1[9]
-            ]
-            sr = (
-                xa_air_l_cw_scan_defs(defs, sqs, sctx, {})
-                if (tail(fx) is None)
-                else xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, {})
+                xa_cwh_elig(
+                    defs,
+                    xa_cmod_xcmlocals(cmod),
+                    xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), {}),
+                    tfn,
+                    {}
+                )
             )
             return [
                 xa_air_l_rcc_apply(defs, head(sr), xa_air_l_rcc_fp_cap(cmod), fn_sigs),
-                xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None)
+                xa_cwh_apply_defs(
+                    xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None),
+                    sqs,
+                    head(sr)[10],
+                    None
+                )
             ]
 
 # True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor

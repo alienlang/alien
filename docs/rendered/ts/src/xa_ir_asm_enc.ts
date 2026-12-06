@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 239 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -273,6 +273,11 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 187n:
     {
       return al_wrap((2n + xaIdxDispTailLen(nth(2n, ins), xaIdxDisp(ins))));
+    }
+    case 196n:
+    case 197n:
+    {
+      return al_wrap((xaXidxRexLen(ins) + al_wrap((3n + xaIdxDispTailLen(nth(2n, ins), nth(4n, ins))))));
     }
     case 46n:
     case 47n:
@@ -1561,6 +1566,14 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     {
       return xaEncIdxopDispRaw(1n, 137n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, xaIdxDisp(ins), acc);
     }
+    case 196n:
+    {
+      return xaEncPfxXidxRaw(242n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+    }
+    case 197n:
+    {
+      return xaEncPfxXidxRaw(243n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(5n, ins), nth(4n, ins), acc);
+    }
     case 189n:
     {
       return xaEncTzcntRaw(nth(1n, ins), nth(2n, ins), acc);
@@ -2344,6 +2357,46 @@ export function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: un
       const d32 = xaChkI32(disp, "idxop-disp32");
       return cons(xaPkU32(d32), cons(xaPk4(rex, opc, xaModrm(2n, rl, 4n), sib), acc));
     }
+  }
+}
+
+/**
+ * Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
+ * register, the index or the base is an extended register (REX.R / REX.X / REX.B).
+ */
+export function xaXidxRexLen(ins: unknown): unknown {
+  if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n) || (nth(3n, ins) >= 8n))) {
+    return 1n;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
+ * rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
+ */
+export function xaEncPfxXidxRaw(pfx: unknown, xmm: unknown, base: unknown, idx: unknown, sc: unknown, disp: unknown, acc: unknown): unknown {
+  const x = xaChkReg16(xmm, "pfx-xidx");
+  const b = xaChkReg16(base, "pfx-xidx");
+  const i = xaChkReg16(idx, "pfx-xidx");
+  const _i = ((i === 4n) ? (() => { throw new Error("x86-64 SIB index cannot be rsp (reg 4)"); })() : i);
+  const _sc = (
+    ((sc >= 0n) && (sc <= 3n))
+      ? sc
+      : (() => { throw new Error(("Invalid SIB scale log2: " + al_str(sc))); })()
+  );
+  const rex = xaRex(0n, xaRegHi(x), xaRegHi(i), xaRegHi(b));
+  const rl = xaRegLo(x);
+  const bl = xaRegLo(b);
+  const sib = al_wrap((al_wrap((al_wrap((_sc * 64n)) + al_wrap((xaRegLo(i) * 8n)))) + bl));
+  const a1 = ((rex === 64n) ? cons(xaPk3(pfx, 15n, 16n), acc) : cons(xaPk4(pfx, rex, 15n, 16n), acc));
+  if (((disp === 0n) && (!(bl === 5n)))) {
+    return cons(xaPk2(xaModrm(0n, rl, 4n), sib), a1);
+  } else if (al_truthy(xaI8Fits(disp))) {
+    return cons(xaPk3(xaModrm(1n, rl, 4n), sib, disp), a1);
+  } else {
+    return cons(xaPkU32(xaChkI32(disp, "xidx-disp32")), cons(xaPk2(xaModrm(2n, rl, 4n), sib), a1));
   }
 }
 

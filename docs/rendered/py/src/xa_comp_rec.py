@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -8,6 +8,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -175,22 +176,31 @@ def xa_rec_parse_open_tail(rest):
     else:
         raise RuntimeError("Type error: &open must end a record type")
 
+# Adds field `f` to the key-descending field list `rfs`: one `cons` when its key follows every key so far (the
+# canonical, already sorted order every record code is printed in), else an insertion at its place.
+def xa_rec_push_field(f, rfs):
+    if ((rfs is None) or al_truthy(xa_rec_str_lt(head(head(rfs)), head(f)))):
+        return cons(f, rfs)
+    else:
+        return reverse(xa_rec_insert_field(f, reverse(rfs), None))
+
 # Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
-# returns `(fields open-p rowvar)`.
-def xa_rec_parse_items(items, fields, seen):
+# returns `(fields open-p rowvar)`. `rfs` holds the fields in descending key order, so a canonical record code
+# parses in one pass instead of an insertion per field.
+def xa_rec_parse_items(items, rfs, seen):
     if (items is None):
-        return [fields, None, None]
+        return [reverse(rfs), None, None]
     elif (pairp(items) is None):
         raise RuntimeError("Type error: malformed record type")
     elif al_truthy(xa_rec_sym_is_p(head(items), "&open")):
-        return [fields, True, xa_rec_parse_open_tail(tail(items))]
+        return [reverse(rfs), True, xa_rec_parse_open_tail(tail(items))]
     else:
         f = xa_rec_parse_field(head(items))
         k = head(f)
         if (not (xa_sb_has_p(k, seen) is None)):
             raise RuntimeError(("Type error: duplicate record key " + k))
         else:
-            return xa_rec_parse_items(tail(items), xa_rec_insert_field(f, fields, None), xa_avl_put(k, True, seen))
+            return xa_rec_parse_items(tail(items), xa_rec_push_field(f, rfs), xa_avl_put(k, True, seen))
 
 # Parses a record type form into `(fields open-p rowvar unique-p)`; `fields` is sorted by key and each field is
 # `(key required-p raw-type)`.
@@ -613,19 +623,24 @@ def xa_rec_field_of(fields, k):
     else:
         return xa_rec_field_of(tail(fields), k)
 
+# Parsed record `(fields open-p rowvar unique-p)` of a record code: one canonical read and one in-order field pass
+# (xa-rec-push-field), shared by the field, open-flag and guard readers below.
+def xa_rec_code_parse(c):
+    return xa_rec_parse(xa_rec_code_tree(c))
+
 # Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
 def xa_rec_code_fields(c):
-    return xa_rec_p_fields(xa_rec_parse(xa_rec_code_tree(c)))
+    return xa_rec_p_fields(xa_rec_code_parse(c))
 
 # Open flag of a record code.
 def xa_rec_code_open_p(c):
-    return xa_rec_p_open(xa_rec_parse(xa_rec_code_tree(c)))
+    return xa_rec_p_open(xa_rec_code_parse(c))
 
 # Runtime guard AST of record code `c` over variable `v` (Section 4.6): `mapp`, each required key present with
 # a valid value, each present optional key valid, and exactness for closed records. Only shadow-proof
 # `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
 def xa_rec_guard_ast(v, c, mode, ctx):
-    pr = xa_rec_parse(xa_rec_code_tree(c))
+    pr = xa_rec_code_parse(c)
     return cons(
         sym("and"),
         cons(
@@ -1263,7 +1278,7 @@ def xa_rec_cw_fkind_nonopt(fc):
 
 # Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
 def xa_rec_cw_fields(canon):
-    pr = xa_rec_parse(xa_rec_code_tree(("rec:" + canon)))
+    pr = xa_rec_code_parse(("rec:" + canon))
     return cons(xa_rec_p_open(pr), xa_rec_cw_fields_loop(xa_rec_p_fields(pr), None))
 
 # Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
@@ -1511,4 +1526,335 @@ def xa_rec_cw_memo_fill(canon, ctx):
         return ctx
     else:
         return xa_air_l_cw_ctx_set(ctx, 9, xa_sb_put(canon, xa_rec_cw_fields(canon), ctx[9]))
+
+# The kind a verified plain-vector hypothesis assumes: a plain boxed vector of unknown length.
+def xa_cwh_plain_kind():
+    return [sym("s"), sym("tup"), None]
+
+# True when every value of closed-world kind `k` is a plain tag-5 boxed vector (subtag 104): a plain vector or tuple,
+# a boxed struct, a `pvec` root, or an ADT value (`(R lo hi ...)`, which also types a vector literal whose first
+# element is a fixnum).
+def xa_cwh_plain_k_p(k):
+    return (
+        pairp(k) and
+        (
+            pairp(tail(k)) and
+            (
+                al_eq(head(k), sym("r")) or
+                (
+                    al_eq(head(k), sym("s")) and
+                    (
+                        al_eq(nth(1, k), sym("tup")) or
+                        (al_eq(nth(1, k), sym("struct")) or al_eq(nth(1, k), sym("pvec")))
+                    )
+                )
+            )
+        )
+    )
+
+# True when an argument of kind `k` satisfies hypothesis `h` (`'bot`, a value that never arrives, satisfies all).
+def xa_cwh_sat_p(k, h):
+    if al_eq(k, sym("bot")):
+        return True
+    elif al_truthy(xa_cwh_plain_k_p(h)):
+        return xa_cwh_plain_k_p(k)
+    else:
+        return xa_air_l_cw_sat_p(k, h)
+
+# Hypothesis-eligible helpers: non-entry `def-` definitions that are neither hook names nor explicitly exported,
+# mapped to their def records (a name defined twice maps to `'dup` and is never eligible). A unit record predicate
+# `__xa_recg_*` never is: synthesized guards call it before their parameter's guard kind holds, which the walk (binding
+# each parameter to its guard kind throughout the body) would otherwise count as a proof.
+def xa_cwh_elig(defs, locals, exports, tfn, acc):
+    if (defs is None):
+        return acc
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        return xa_cwh_elig(tail(defs), locals, exports, tfn, (acc if (not (stringp(nm) and al_truthy(xa_sb_get_val(nm, locals)))) else (xa_sb_put(nm, sym("dup"), acc) if al_truthy(xa_sb_has_p(nm, acc)) else (acc if ((not (nth(5, d) is None)) or
+            al_equal(nm, tfn) or
+            al_truthy(xa_air_l_cw_hook_name_p(nm)) or
+            al_truthy(xa_sb_has_p(nm, exports)) or
+            al_truthy(string_eq_at(nm, 0, "__xa_recg_"))) else xa_sb_put(nm, d, acc)))))
+
+# True when `nm` is a hypothesis-eligible helper of the closed-world context `ctx`.
+def xa_cwh_elig_p(nm, ctx):
+    eh = ctx[10]
+    return (pairp(eh) and pairp(xa_sb_get_val(nm, head(eh))))
+
+# Guard kinds of `nm`'s parameters with each hypothesis of `nm` in force taking its slot's place.
+def xa_cwh_guards(nm, gs, ctx):
+    eh = ctx[10]
+    hs = (xa_sb_get_val(nm, tail(eh)) if pairp(eh) else None)
+    if (hs is None):
+        return gs
+    else:
+        return xa_cwh_zip_guards(hs, gs, None)
+
+# Worker of `xa-cwh-guards`: a hypothesis wins over the guard kind of its slot.
+def xa_cwh_zip_guards(hs, gs, acc):
+    if ((not pairp(hs)) and (not pairp(gs))):
+        return reverse(acc)
+    else:
+        return xa_cwh_zip_guards((tail(hs) if pairp(hs) else None), (tail(gs) if pairp(gs) else None), cons(
+            (head(hs) if (pairp(hs) and (not (head(hs) is None))) else (head(gs) if pairp(gs) else None)),
+            acc
+        ))
+
+# Track one direct call of eligible helper `nm` with argument kinds `kinds` in context slot 11.
+def xa_cwh_note(nm, kinds, ctx):
+    eh = ctx[10]
+    if ((not pairp(eh)) or (not pairp(xa_sb_get_val(nm, head(eh))))):
+        return ctx
+    else:
+        tr = ctx[11]
+        old = xa_sb_get_val(nm, tr)
+        n = xa_list_len(nth(1, xa_sb_get_val(nm, head(eh))))
+        return xa_air_l_cw_ctx_set(
+            ctx,
+            11,
+            xa_sb_put(
+                nm,
+                xa_cwh_merge(xa_air_l_nth_or_nil(old, 0), xa_air_l_nth_or_nil(old, 1), xa_air_l_nth_or_nil(old, 2), al_bool((old is None)), kinds, xa_sb_get_val(nm, tail(eh)), n, None, None, None),
+                tr
+            )
+        )
+
+# Per-parameter call tracking `(recs plains oks)`: the record kind every call passing one passed (`'mix` for two
+# different ones), whether some call passed a plain vector, and whether every call satisfied the slot's hypothesis.
+def xa_cwh_merge(rs, ps, oks, fresh, ks, hs, n, racc, pacc, oacc):
+    if (n <= 0):
+        return [reverse(racc), reverse(pacc), reverse(oacc)]
+    else:
+        k = (xa_air_l_cw_k1(head(ks)) if pairp(ks) else sym("none"))
+        r0 = (head(rs) if pairp(rs) else None)
+        h = (head(hs) if pairp(hs) else None)
+        r1 = (r0 if (not al_truthy(xa_rec_cw_k_p(k))) else (k if ((r0 is None) or al_equal(r0, k)) else sym("mix")))
+        p1 = (True if ((pairp(ps) and al_truthy(head(ps))) or al_truthy(xa_cwh_plain_k_p(k))) else None)
+        o1 = (
+            True
+            if ((al_truthy(fresh) or (pairp(oks) and al_truthy(head(oks)))) and
+                ((h is None) or al_truthy(xa_cwh_sat_p(k, h))))
+            else None
+        )
+        return xa_cwh_merge((tail(rs) if pairp(rs) else None), (tail(ps) if pairp(ps) else None), (tail(oks) if pairp(oks) else None), fresh, (tail(ks) if pairp(ks) else None), (tail(hs) if pairp(hs) else None), al_wrap((n - 1)), cons(r1, racc), cons(p1, pacc), cons(o1, oacc))
+
+# One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+# `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+def xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps):
+    names = tail(ir)
+    bottoms = xa_air_l_cw_bot_kinds(names, {})
+    eh = cons(elig, hyps)
+    ctx0 = [cands, fn_sigs, {}, {}, bottoms, {}, None, None, {}, {}, eh, {}]
+    fx = xa_air_l_cw_fix(
+        names,
+        bottoms,
+        head(ir),
+        ctx0,
+        al_wrap((al_wrap((8 * xa_list_len(names))) + 64)),
+        {}
+    )
+    ctx1 = head(fx)
+    sctx = [
+        cands,
+        fn_sigs,
+        xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+        {},
+        ctx1[4],
+        {},
+        None,
+        None,
+        ctx1[8],
+        ctx1[9],
+        eh,
+        {}
+    ]
+    if (tail(fx) is None):
+        return xa_air_l_cw_scan_defs(defs, sqs, sctx, {})
+    else:
+        return xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, {})
+
+# Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
+# else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
+def xa_cwh_solve(defs, sqs, cands, fn_sigs, elig):
+    ir = xa_air_l_cw_infer_defs(defs, sqs, {}, None)
+    sr0 = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, {})
+    seeds = xa_cwh_seeds(defs, sqs, elig, head(sr0), {})
+    if al_num_eq(al_len(seeds), 0):
+        return sr0
+    else:
+        return xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, seeds, sr0, 0)
+
+# Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
+def xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, hyps, sr0, round):
+    sr = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps)
+    pr = xa_cwh_prune(map_keys(hyps), hyps, head(sr)[11], head(sr)[3], None)
+    if (not al_truthy(tail(pr))):
+        return sr
+    elif ((round >= 4) or al_num_eq(al_len(head(pr)), 0)):
+        return sr0
+    else:
+        return xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, head(pr), sr0, al_wrap((round + 1)))
+
+# Hypotheses without the ones a call failed (all of a helper that escaped or was never called); `(hyps . changed)`.
+def xa_cwh_prune(names, hyps, tr, esc, changed):
+    if (names is None):
+        return cons(hyps, changed)
+    else:
+        nm = head(names)
+        te = xa_sb_get_val(nm, tr)
+        hs = xa_sb_get_val(nm, hyps)
+        nhs = (
+            None
+            if ((te is None) or al_truthy(xa_sb_has_p(nm, esc)))
+            else xa_cwh_keep(hs, nth(2, te), None)
+        )
+        if al_equal(nhs, hs):
+            return xa_cwh_prune(tail(names), hyps, tr, esc, changed)
+        elif al_truthy(xa_air_l_has_nonnil_p(nhs)):
+            return xa_cwh_prune(tail(names), xa_sb_put(nm, nhs, hyps), tr, esc, True)
+        else:
+            return xa_cwh_prune(tail(names), map_del(hyps, nm), tr, esc, True)
+
+# Hypotheses `hs` with each slot every call did not satisfy (`oks`) cleared.
+def xa_cwh_keep(hs, oks, acc):
+    if (not pairp(hs)):
+        return reverse(acc)
+    else:
+        return xa_cwh_keep(tail(hs), (tail(oks) if pairp(oks) else None), cons(
+            (head(hs) if ((not (head(hs) is None)) and pairp(oks) and al_truthy(head(oks))) else None),
+            acc
+        ))
+
+# Seed hypotheses from the tracking of a walk without them: per eligible, non-escaped helper, its parameters' seeds. A
+# plain-vector seed needs a single-form, setq-free, self-tail loop body: the shape whose entry guards the self-tail
+# bypass (xa-air-l-s1-plan) skips on every iteration.
+def xa_cwh_seeds(defs, sqs, elig, ctx, acc):
+    if (defs is None):
+        return acc
+    else:
+        d = head(defs)
+        nm = nth(0, d)
+        te = (
+            xa_sb_get_val(nm, ctx[11])
+            if (stringp(nm) and al_eq(xa_sb_get_val(nm, elig), d) and (not al_truthy(xa_sb_has_p(nm, ctx[3]))))
+            else None
+        )
+        body = nth(4, d)
+        sq = head(sqs)
+        loop_p = (
+            (
+                (
+                    (
+                        (
+                            xa_air_l_s1_mentions_p([head(body)], string_to_symbol(nm))
+                            if al_truthy(xa_air_l_cw_tail_self_p(nm, body))
+                            else None
+                        )
+                        if ((sq is None) or al_num_eq(al_len(sq), 0))
+                        else None
+                    )
+                    if (tail(body) is None)
+                    else None
+                )
+                if pairp(body)
+                else None
+            )
+            if pairp(te)
+            else None
+        )
+        hs = (
+            None
+            if (te is None)
+            else xa_cwh_seed_params(nth(9, d), xa_air_l_cw_guards(d), nth(0, te), nth(1, te), sq, loop_p, None)
+        )
+        return xa_cwh_seeds(tail(defs), tail(sqs), elig, ctx, (xa_sb_put(nm, hs, acc) if al_truthy(xa_air_l_has_nonnil_p(hs)) else acc))
+
+# Per-parameter seeds: the record kind every record-passing call agreed on, for an unguarded or `map`-guarded
+# parameter, or the plain-vector kind for an unguarded or `vec`-guarded loop parameter some call passes one; never a
+# parameter the body reassigns (`sq`).
+def xa_cwh_seed_params(rnames, gs, rs, ps, sq, loop_p, acc):
+    if (not pairp(rnames)):
+        return reverse(acc)
+    else:
+        pn = head(rnames)
+        g = (head(gs) if pairp(gs) else None)
+        r = (head(rs) if pairp(rs) else None)
+        h = (None if ((not stringp(pn)) or ((not (sq is None)) and al_truthy(xa_sb_has_p(pn, sq)))) else (r if (((g is None) or al_equal(g, "map")) and al_truthy(xa_rec_cw_k_p(r))) else (xa_cwh_plain_kind() if (al_truthy(loop_p) and
+            pairp(ps) and
+            al_truthy(head(ps)) and
+            ((g is None) or al_equal(g, "vec"))) else None)))
+        return xa_cwh_seed_params(tail(rnames), (tail(gs) if pairp(gs) else None), (tail(rs) if pairp(rs) else None), (tail(ps) if pairp(ps) else None), sq, loop_p, cons(h, acc))
+
+# Apply verified hypotheses (`eh`, context slot 10) to the rewritten definitions: a `(kind map)` fact on each record
+# parameter, and a never-failing `__xa_plain_vec_p` guard around the body for each plain-vector one.
+def xa_cwh_apply_defs(defs, sqs, eh, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        hs = (xa_sb_get_val(nth(0, d), tail(eh)) if (pairp(eh) and stringp(nth(0, d))) else None)
+        return xa_cwh_apply_defs(tail(defs), tail(sqs), eh, cons(
+            (
+                d
+                if (hs is None)
+                else xa_dws_def_keep(
+                    d,
+                    cons(
+                        nth(0, d),
+                        cons(
+                            xa_cwh_map_facts(nth(1, d), hs, None),
+                            cons(
+                                nth(2, d),
+                                cons(nth(3, d), cons(xa_cwh_wrap_plain(nth(4, d), nth(9, d), hs), xa_air_l_def_tail(d, 5)))
+                            )
+                        )
+                    )
+                )
+            ),
+            acc
+        ))
+
+# Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+def xa_cwh_map_facts(ps, hs, acc):
+    if (not pairp(ps)):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        f0 = (nth(2, p) if (pairp(p) and pairp(tail(p)) and pairp(tail(tail(p)))) else None)
+        mf = ["kind", "map"]
+        rec_p = (
+            (
+                (pairp(p) and (pairp(tail(p)) and al_bool((not al_truthy(xa_air_h2l_bce_mem_fact_p(mf, f0))))))
+                if al_truthy(xa_rec_cw_k_p(head(hs)))
+                else None
+            )
+            if pairp(hs)
+            else None
+        )
+        return xa_cwh_map_facts(tail(ps), (tail(hs) if pairp(hs) else None), cons(([nth(0, p), nth(1, p), cons(mf, f0)] if al_truthy(rec_p) else p), acc))
+
+# Single-form body wrapped in one `(if (__xa_plain_vec_p p) ... (__xa_b_error ...))` guard per plain-vector parameter,
+# the synthesized guard shape xa-air-l-s1-plan peels.
+def xa_cwh_wrap_plain(body, rnames, hs):
+    if ((not pairp(body)) or (not (tail(body) is None))):
+        return body
+    else:
+        return [xa_cwh_wrap_plain_loop(head(body), rnames, hs)]
+
+# Worker of `xa-cwh-wrap-plain`.
+def xa_cwh_wrap_plain_loop(core, rnames, hs):
+    if ((not pairp(rnames)) or (not pairp(hs))):
+        return core
+    else:
+        return xa_cwh_wrap_plain_loop((
+            [
+                sym("if"),
+                [sym("__xa_plain_vec_p"), string_to_symbol(head(rnames))],
+                core,
+                [sym("__xa_b_error"), "Runtime type error\n"]
+            ]
+            if (al_truthy(xa_cwh_plain_k_p(head(hs))) and stringp(head(rnames)))
+            else core
+        ), tail(rnames), tail(hs))
 

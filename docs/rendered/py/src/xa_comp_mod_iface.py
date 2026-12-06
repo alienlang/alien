@@ -2218,6 +2218,8 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
         return xa_lean_push_sib(187, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
     elif al_equal(__xar_case_k, 188):
         return xa_lean_push_sib(188, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
+        return xa_lean_push_sib(op, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
     elif al_equal(__xar_case_k, 190):
         if al_truthy(xa_be_x64_rmw_alu_p(nth(5, ins))):
             return xa_lean_push_sib(190, nth(3, ins), nth(1, ins), nth(2, ins), 0, nth(4, ins), acc)
@@ -2272,7 +2274,9 @@ def xa_lean_collect_rt_vex_loop(insts, pos, vbase, tbl, acc):
             ((op >= 40) and (op <= 45)) or
             al_num_eq(op, 187) or
             al_num_eq(op, 188) or
-            al_num_eq(op, 190)):
+            al_num_eq(op, 190) or
+            al_num_eq(op, 196) or
+            al_num_eq(op, 197)):
             va = al_wrap((vbase + pos))
             nacc = xa_lean_inst_checks(ins, va, tbl, acc)
             return xa_lean_collect_rt_vex_loop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc)

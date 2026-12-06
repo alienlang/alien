@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 239 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -304,6 +304,8 @@ func xaInstSize(ins any, pos any) any {
 		return alWrap((2 + xaIdxDispTailLen(nth(1, ins), xaIdxDisp(ins))))
 	case 42, 44, 187:
 		return alWrap((2 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
+	case 196, 197:
+		return alWrap((xaXidxRexLen(ins) + alWrap((3 + xaIdxDispTailLen(nth(2, ins), nth(4, ins))))))
 	case 46, 47:
 		return 8
 	case 48:
@@ -1035,6 +1037,10 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncIdxopDispRaw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), 0, xaIdxDisp(ins), acc)
 	case 188:
 		return xaEncIdxopDispRaw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xaIdxDisp(ins), acc)
+	case 196:
+		return xaEncPfxXidxRaw(242, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+	case 197:
+		return xaEncPfxXidxRaw(243, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
 	case 189:
 		return xaEncTzcntRaw(nth(1, ins), nth(2, ins), acc)
 	case 191:
@@ -1799,6 +1805,38 @@ func xaEncIdxopDispRaw(w any, opc any, r any, base any, idx any, sc any, disp an
 			d32 := xaChkI32(disp, "idxop-disp32")
 			return alCons(xaPkU32(d32), alCons(xaPk4(rex, opc, xaModrm(2, rl, 4), sib), acc))
 		}
+	}
+}
+
+// Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
+// register, the index or the base is an extended register (REX.R / REX.X / REX.B).
+func xaXidxRexLen(ins any) any {
+	if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8) || (nth(3, ins) >= 8)) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
+// rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
+func xaEncPfxXidxRaw(pfx any, xmm any, base any, idx any, sc any, disp any, acc any) any {
+	x := xaChkReg16(xmm, "pfx-xidx")
+	b := xaChkReg16(base, "pfx-xidx")
+	i := xaChkReg16(idx, "pfx-xidx")
+	_i := func() any { if (i == 4) { return func() any { panic("x86-64 SIB index cannot be rsp (reg 4)") }() }; return i }()
+	_sc := func() any { if ((sc >= 0) && (sc <= 3)) { return sc }; return func() any { panic(alCat("Invalid SIB scale log2: ", alStr(sc))) }() }()
+	rex := xaRex(0, xaRegHi(x), xaRegHi(i), xaRegHi(b))
+	rl := xaRegLo(x)
+	bl := xaRegLo(b)
+	sib := alWrap((alWrap((alWrap((_sc * 64)) + alWrap((xaRegLo(i) * 8)))) + bl))
+	a1 := func() any { if (rex == 64) { return alCons(xaPk3(pfx, 15, 16), acc) }; return alCons(xaPk4(pfx, rex, 15, 16), acc) }()
+	if ((disp == 0) && (!(bl == 5))) {
+		return alCons(xaPk2(xaModrm(0, rl, 4), sib), a1)
+	} else if alTruthy(xaI8Fits(disp)) {
+		return alCons(xaPk3(xaModrm(1, rl, 4), sib, disp), a1)
+	} else {
+		return alCons(xaPkU32(xaChkI32(disp, "xidx-disp32")), alCons(xaPk2(xaModrm(2, rl, 4), sib), a1))
 	}
 }
 

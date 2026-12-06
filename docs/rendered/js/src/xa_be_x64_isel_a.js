@@ -1906,6 +1906,22 @@ function xaBeX64EmitLoadxEx(dstXloc, args, dty, zextP, locMap, vmap, fr, dataMap
   } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
     al_truthy(sibBoth) &&
     (!(dispVal === null)) &&
+    (xaBeX64OpXmmId(dstXloc) >= 0n) &&
+    ((scVal === 1n) || (scVal === 2n) || (scVal === 4n) || (scVal === 8n)))) {
+    return xaBeX64Emit(
+      [
+        (al_equal(mty, "f64") ? 196n : 197n),
+        xaBeX64OpXmmId(dstXloc),
+        bg,
+        ig,
+        dispVal,
+        ((scVal === 1n) ? 0n : ((scVal === 2n) ? 1n : ((scVal === 4n) ? 2n : 3n)))
+      ],
+      st
+    );
+  } else if (((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
+    al_truthy(sibBoth) &&
+    (!(dispVal === null)) &&
     al_truthy(xaBeX64LeaScaleP(scVal)))) {
     return xaBeX64LoadFromMem(dstXloc, mty, 11n, dispVal, fr, xaBeX64EmitLeaScaled(bg, ig, scVal, st));
   } else {

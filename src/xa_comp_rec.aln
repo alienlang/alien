@@ -109,20 +109,28 @@
      (string-downcase (str (car rest))))
     (t (error "Type error: &open must end a record type"))))
 
+;; Adds field `f` to the key-descending field list `rfs`: one `cons` when its key follows every key so far (the
+;; canonical, already sorted order every record code is printed in), else an insertion at its place.
+(def xa-rec-push-field (f rfs)
+  (if (or (null rfs) (xa-rec-str-lt (car (car rfs)) (car f)))
+    (cons f rfs)
+    (reverse (xa-rec-insert-field f (reverse rfs) nil))))
+
 ;; Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
-;; returns `(fields open-p rowvar)`.
-(def xa-rec-parse-items (items fields seen)
+;; returns `(fields open-p rowvar)`. `rfs` holds the fields in descending key order, so a canonical record code
+;; parses in one pass instead of an insertion per field.
+(def xa-rec-parse-items (items rfs seen)
   (cond
-    ((null items) (list fields nil nil))
+    ((null items) (list (reverse rfs) nil nil))
     ((null (pairp items)) (error "Type error: malformed record type"))
     ((xa-rec-sym-is-p (car items) "&open")
-     (list fields t (xa-rec-parse-open-tail (cdr items))))
+     (list (reverse rfs) t (xa-rec-parse-open-tail (cdr items))))
     (t
      (let* ((f (xa-rec-parse-field (car items)))
             (k (car f)))
        (if (not (null (xa-sb-has-p k seen)))
          (error (cat "Type error: duplicate record key " k))
-         (xa-rec-parse-items (cdr items) (xa-rec-insert-field f fields nil) (xa-avl-put k t seen)))))))
+         (xa-rec-parse-items (cdr items) (xa-rec-push-field f rfs) (xa-avl-put k t seen)))))))
 
 ;; Parses a record type form into `(fields open-p rowvar unique-p)`; `fields` is sorted by key and each field is
 ;; `(key required-p raw-type)`.
@@ -460,19 +468,24 @@
     ((equal (car (car fields)) k) (car fields))
     (t (xa-rec-field-of (cdr fields) k))))
 
+;; Parsed record `(fields open-p rowvar unique-p)` of a record code: one canonical read and one in-order field pass
+;; (xa-rec-push-field), shared by the field, open-flag and guard readers below.
+(def xa-rec-code-parse (c)
+  (xa-rec-parse (xa-rec-code-tree c)))
+
 ;; Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
 (def xa-rec-code-fields (c)
-  (xa-rec-p-fields (xa-rec-parse (xa-rec-code-tree c))))
+  (xa-rec-p-fields (xa-rec-code-parse c)))
 
 ;; Open flag of a record code.
 (def xa-rec-code-open-p (c)
-  (xa-rec-p-open (xa-rec-parse (xa-rec-code-tree c))))
+  (xa-rec-p-open (xa-rec-code-parse c)))
 
 ;; Runtime guard AST of record code `c` over variable `v` (Section 4.6): `mapp`, each required key present with
 ;; a valid value, each present optional key valid, and exactness for closed records. Only shadow-proof
 ;; `__xa_b_*` aliases and the reserved `__air_rv` temporary are referenced.
 (def xa-rec-guard-ast (v c mode ctx)
-  (let ((pr (xa-rec-parse (xa-rec-code-tree c))))
+  (let ((pr (xa-rec-code-parse c)))
     (cons 'and
       (cons (list '__xa_b_mapp v)
         (xa-rec-guard-fields (xa-rec-p-fields pr) v mode ctx nil 0 nil (xa-rec-p-open pr))))))
@@ -957,7 +970,7 @@
 
 ;; Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
 (def xa-rec-cw-fields (canon)
-  (let ((pr (xa-rec-parse (xa-rec-code-tree (cat "rec:" canon)))))
+  (let ((pr (xa-rec-code-parse (cat "rec:" canon))))
     (cons (xa-rec-p-open pr) (xa-rec-cw-fields-loop (xa-rec-p-fields pr) nil))))
 
 ;; Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
@@ -1135,3 +1148,236 @@
   (if (xa-sb-has-p canon (vec-ref ctx 9))
     ctx
     (xa-air-l-cw-ctx-set ctx 9 (xa-sb-put canon (xa-rec-cw-fields canon) (vec-ref ctx 9)))))
+
+;;; ----------------------------------------------------------------------------
+;;; Closed-world parameter kind hypotheses (xa-cwh-*)
+;;; ----------------------------------------------------------------------------
+;;; The closed-world pass binds each parameter to its guard kind. A local `def-` helper's parameter may carry a stronger
+;;; kind at every call: an untyped (or plain `map`) parameter that every call passes the same canonical record, or an
+;;; unguarded or `vec`-guarded parameter of a self-tail loop that every call passes a plain subtag-104 vector. A first
+;;; walk seeds such kinds from the recorded calls; each later walk assumes them inside the helper (context slot 10) and
+;;; checks every direct call, self calls included, against them (slot 11), dropping a hypothesis that some call fails and
+;;; every hypothesis of a helper that escapes, until all remaining hypotheses hold. The walk that verifies them is the
+;;; one whose results the rewrite uses. A verified record hypothesis adds a `(kind map)` fact to its parameter; a
+;;; verified plain-vector one wraps the loop body in a `__xa_plain_vec_p` guard that never fails, which the self-tail
+;;; guard bypass (xa-air-l-s1-*) runs once per outer call, so the vector shape analysis sees a plain vector all loop long.
+
+;; The kind a verified plain-vector hypothesis assumes: a plain boxed vector of unknown length.
+(def xa-cwh-plain-kind () (list 'S 'tup nil))
+
+;; True when every value of closed-world kind `k` is a plain tag-5 boxed vector (subtag 104): a plain vector or tuple,
+;; a boxed struct, a `pvec` root, or an ADT value (`(R lo hi ...)`, which also types a vector literal whose first
+;; element is a fixnum).
+(def xa-cwh-plain-k-p (k)
+  (and (pairp k) (pairp (cdr k))
+       (or (eq (car k) 'R)
+           (and (eq (car k) 'S) (or (eq (nth 1 k) 'tup) (eq (nth 1 k) 'struct) (eq (nth 1 k) 'pvec))))))
+
+;; True when an argument of kind `k` satisfies hypothesis `h` (`'bot`, a value that never arrives, satisfies all).
+(def xa-cwh-sat-p (k h)
+  (cond
+    ((eq k 'bot) t)
+    ((xa-cwh-plain-k-p h) (xa-cwh-plain-k-p k))
+    (t (xa-air-l-cw-sat-p k h))))
+
+;; Hypothesis-eligible helpers: non-entry `def-` definitions that are neither hook names nor explicitly exported,
+;; mapped to their def records (a name defined twice maps to `'dup` and is never eligible). A unit record predicate
+;; `__xa_recg_*` never is: synthesized guards call it before their parameter's guard kind holds, which the walk (binding
+;; each parameter to its guard kind throughout the body) would otherwise count as a proof.
+(def xa-cwh-elig (defs locals exports tfn acc)
+  (if (null defs)
+    acc
+    (let* ((d (car defs))
+           (nm (nth 0 d)))
+      (xa-cwh-elig (cdr defs) locals exports tfn
+        (cond
+          ((not (and (stringp nm) (xa-sb-get-val nm locals))) acc)
+          ((xa-sb-has-p nm acc) (xa-sb-put nm 'dup acc))
+          ((or (not (null (nth 5 d))) (equal nm tfn) (xa-air-l-cw-hook-name-p nm) (xa-sb-has-p nm exports)
+               (string-eq-at nm 0 "__xa_recg_"))
+           acc)
+          (t (xa-sb-put nm d acc)))))))
+
+;; True when `nm` is a hypothesis-eligible helper of the closed-world context `ctx`.
+(def xa-cwh-elig-p (nm ctx)
+  (let ((eh (vec-ref ctx 10)))
+    (and (pairp eh) (pairp (xa-sb-get-val nm (car eh))))))
+
+;; Guard kinds of `nm`'s parameters with each hypothesis of `nm` in force taking its slot's place.
+(def xa-cwh-guards (nm gs ctx)
+  (let* ((eh (vec-ref ctx 10))
+         (hs (if (pairp eh) (xa-sb-get-val nm (cdr eh)) nil)))
+    (if (null hs) gs (xa-cwh-zip-guards hs gs nil))))
+
+;; Worker of `xa-cwh-guards`: a hypothesis wins over the guard kind of its slot.
+(def xa-cwh-zip-guards (hs gs acc)
+  (if (and (not (pairp hs)) (not (pairp gs)))
+    (reverse acc)
+    (xa-cwh-zip-guards (if (pairp hs) (cdr hs) nil)
+      (if (pairp gs) (cdr gs) nil)
+      (cons
+        (cond
+          ((and (pairp hs) (not (null (car hs)))) (car hs))
+          ((pairp gs) (car gs))
+          (t nil))
+        acc))))
+
+;; Track one direct call of eligible helper `nm` with argument kinds `kinds` in context slot 11.
+(def xa-cwh-note (nm kinds ctx)
+  (let ((eh (vec-ref ctx 10)))
+    (if (or (not (pairp eh)) (not (pairp (xa-sb-get-val nm (car eh)))))
+      ctx
+      (let* ((tr (vec-ref ctx 11))
+             (old (xa-sb-get-val nm tr))
+             (n (xa-list-len (nth 1 (xa-sb-get-val nm (car eh))))))
+        (xa-air-l-cw-ctx-set ctx 11
+          (xa-sb-put nm (xa-cwh-merge (xa-air-l-nth-or-nil old 0) (xa-air-l-nth-or-nil old 1) (xa-air-l-nth-or-nil old 2)
+                          (null old) kinds (xa-sb-get-val nm (cdr eh)) n nil nil nil)
+            tr))))))
+
+;; Per-parameter call tracking `(recs plains oks)`: the record kind every call passing one passed (`'mix` for two
+;; different ones), whether some call passed a plain vector, and whether every call satisfied the slot's hypothesis.
+(def xa-cwh-merge (rs ps oks fresh ks hs n racc pacc oacc)
+  (if (fx<= n 0)
+    (list (reverse racc) (reverse pacc) (reverse oacc))
+    (let* ((k (if (pairp ks) (xa-air-l-cw-k1 (car ks)) 'none))
+           (r0 (if (pairp rs) (car rs) nil))
+           (h (if (pairp hs) (car hs) nil))
+           (r1 (cond ((not (xa-rec-cw-k-p k)) r0) ((or (null r0) (equal r0 k)) k) (t 'mix)))
+           (p1 (if (or (and (pairp ps) (car ps)) (xa-cwh-plain-k-p k)) t nil))
+           (o1 (if (and (or fresh (and (pairp oks) (car oks))) (or (null h) (xa-cwh-sat-p k h))) t nil)))
+      (xa-cwh-merge (if (pairp rs) (cdr rs) nil) (if (pairp ps) (cdr ps) nil) (if (pairp oks) (cdr oks) nil) fresh
+        (if (pairp ks) (cdr ks) nil) (if (pairp hs) (cdr hs) nil) (fx- n 1) (cons r1 racc) (cons p1 pacc) (cons o1 oacc)))))
+
+;; One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+;; `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+(def xa-cwh-pass (defs sqs ir cands fn-sigs elig hyps)
+  (let* ((names (cdr ir))
+         (bottoms (xa-air-l-cw-bot-kinds names (map)))
+         (eh (cons elig hyps))
+         (ctx0 (vec cands fn-sigs (map) (map) bottoms (map) nil nil (map) (map) eh (map)))
+         (fx (xa-air-l-cw-fix names bottoms (car ir) ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
+         (ctx1 (car fx))
+         (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
+                    (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map))))
+    (if (null (cdr fx))
+      (xa-air-l-cw-scan-defs defs sqs sctx (map))
+      (xa-air-l-cw-scan-logged defs sqs (car ir) (cdr fx) sctx (map)))))
+
+;; Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
+;; else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
+(def xa-cwh-solve (defs sqs cands fn-sigs elig)
+  (let* ((ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
+         (sr0 (xa-cwh-pass defs sqs ir cands fn-sigs elig (map)))
+         (seeds (xa-cwh-seeds defs sqs elig (car sr0) (map))))
+    (if (fx= (map-len seeds) 0) sr0 (xa-cwh-iter defs sqs ir cands fn-sigs elig seeds sr0 0))))
+
+;; Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
+(def xa-cwh-iter (defs sqs ir cands fn-sigs elig hyps sr0 round)
+  (let* ((sr (xa-cwh-pass defs sqs ir cands fn-sigs elig hyps))
+         (pr (xa-cwh-prune (map-keys hyps) hyps (vec-ref (car sr) 11) (vec-ref (car sr) 3) nil)))
+    (cond
+      ((not (cdr pr)) sr)
+      ((or (fx>= round 4) (fx= (map-len (car pr)) 0)) sr0)
+      (t (xa-cwh-iter defs sqs ir cands fn-sigs elig (car pr) sr0 (fx+ round 1))))))
+
+;; Hypotheses without the ones a call failed (all of a helper that escaped or was never called); `(hyps . changed)`.
+(def xa-cwh-prune (names hyps tr esc changed)
+  (if (null names)
+    (cons hyps changed)
+    (let* ((nm (car names))
+           (te (xa-sb-get-val nm tr))
+           (hs (xa-sb-get-val nm hyps))
+           (nhs (if (or (null te) (xa-sb-has-p nm esc)) nil (xa-cwh-keep hs (nth 2 te) nil))))
+      (cond
+        ((equal nhs hs) (xa-cwh-prune (cdr names) hyps tr esc changed))
+        ((xa-air-l-has-nonnil-p nhs) (xa-cwh-prune (cdr names) (xa-sb-put nm nhs hyps) tr esc t))
+        (t (xa-cwh-prune (cdr names) (del hyps nm) tr esc t))))))
+
+;; Hypotheses `hs` with each slot every call did not satisfy (`oks`) cleared.
+(def xa-cwh-keep (hs oks acc)
+  (if (not (pairp hs))
+    (reverse acc)
+    (xa-cwh-keep (cdr hs) (if (pairp oks) (cdr oks) nil)
+      (cons (if (and (not (null (car hs))) (pairp oks) (car oks)) (car hs) nil) acc))))
+
+;; Seed hypotheses from the tracking of a walk without them: per eligible, non-escaped helper, its parameters' seeds. A
+;; plain-vector seed needs a single-form, setq-free, self-tail loop body: the shape whose entry guards the self-tail
+;; bypass (xa-air-l-s1-plan) skips on every iteration.
+(def xa-cwh-seeds (defs sqs elig ctx acc)
+  (if (null defs)
+    acc
+    (let* ((d (car defs))
+           (nm (nth 0 d))
+           (te (if (and (stringp nm) (eq (xa-sb-get-val nm elig) d) (not (xa-sb-has-p nm (vec-ref ctx 3))))
+                 (xa-sb-get-val nm (vec-ref ctx 11))
+                 nil))
+           (body (nth 4 d))
+           (sq (car sqs))
+           (loop-p (and (pairp te) (pairp body) (null (cdr body)) (or (null sq) (fx= (map-len sq) 0))
+                        (xa-air-l-cw-tail-self-p nm body)
+                        (xa-air-l-s1-mentions-p (list (car body)) (string-to-symbol nm))))
+           (hs (if (null te) nil (xa-cwh-seed-params (nth 9 d) (xa-air-l-cw-guards d) (nth 0 te) (nth 1 te) sq loop-p nil))))
+      (xa-cwh-seeds (cdr defs) (cdr sqs) elig ctx (if (xa-air-l-has-nonnil-p hs) (xa-sb-put nm hs acc) acc)))))
+
+;; Per-parameter seeds: the record kind every record-passing call agreed on, for an unguarded or `map`-guarded
+;; parameter, or the plain-vector kind for an unguarded or `vec`-guarded loop parameter some call passes one; never a
+;; parameter the body reassigns (`sq`).
+(def xa-cwh-seed-params (rnames gs rs ps sq loop-p acc)
+  (if (not (pairp rnames))
+    (reverse acc)
+    (let* ((pn (car rnames))
+           (g (if (pairp gs) (car gs) nil))
+           (r (if (pairp rs) (car rs) nil))
+           (h (cond
+                ((or (not (stringp pn)) (and (not (null sq)) (xa-sb-has-p pn sq))) nil)
+                ((and (or (null g) (equal g "map")) (xa-rec-cw-k-p r)) r)
+                ((and loop-p (pairp ps) (car ps) (or (null g) (equal g "vec"))) (xa-cwh-plain-kind))
+                (t nil))))
+      (xa-cwh-seed-params (cdr rnames) (if (pairp gs) (cdr gs) nil) (if (pairp rs) (cdr rs) nil)
+        (if (pairp ps) (cdr ps) nil) sq loop-p (cons h acc)))))
+
+;; Apply verified hypotheses (`eh`, context slot 10) to the rewritten definitions: a `(kind map)` fact on each record
+;; parameter, and a never-failing `__xa_plain_vec_p` guard around the body for each plain-vector one.
+(def xa-cwh-apply-defs (defs sqs eh acc)
+  (if (null defs)
+    (reverse acc)
+    (let* ((d (car defs))
+           (hs (if (and (pairp eh) (stringp (nth 0 d))) (xa-sb-get-val (nth 0 d) (cdr eh)) nil)))
+      (xa-cwh-apply-defs (cdr defs) (cdr sqs) eh
+        (cons (if (null hs)
+                d
+                (xa-dws-def-keep d
+                  (cons (nth 0 d)
+                    (cons (xa-cwh-map-facts (nth 1 d) hs nil)
+                      (cons (nth 2 d)
+                        (cons (nth 3 d) (cons (xa-cwh-wrap-plain (nth 4 d) (nth 9 d) hs) (xa-air-l-def-tail d 5))))))))
+          acc)))))
+
+;; Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+(def xa-cwh-map-facts (ps hs acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let* ((p (car ps))
+           (f0 (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (nth 2 p) nil))
+           (mf (list "kind" "map"))
+           (rec-p (and (pairp hs) (xa-rec-cw-k-p (car hs)) (pairp p) (pairp (cdr p)) (not (xa-air-h2l-bce-mem-fact-p mf f0)))))
+      (xa-cwh-map-facts (cdr ps) (if (pairp hs) (cdr hs) nil)
+        (cons (if rec-p (list (nth 0 p) (nth 1 p) (cons mf f0)) p) acc)))))
+
+;; Single-form body wrapped in one `(if (__xa_plain_vec_p p) ... (__xa_b_error ...))` guard per plain-vector parameter,
+;; the synthesized guard shape xa-air-l-s1-plan peels.
+(def xa-cwh-wrap-plain (body rnames hs)
+  (if (or (not (pairp body)) (not (null (cdr body))))
+    body
+    (list (xa-cwh-wrap-plain-loop (car body) rnames hs))))
+
+;; Worker of `xa-cwh-wrap-plain`.
+(def xa-cwh-wrap-plain-loop (core rnames hs)
+  (if (or (not (pairp rnames)) (not (pairp hs)))
+    core
+    (xa-cwh-wrap-plain-loop
+      (if (and (xa-cwh-plain-k-p (car hs)) (stringp (car rnames)))
+        (list 'if (list '__xa_plain_vec_p (string-to-symbol (car rnames))) core (list '__xa_b_error "Runtime type error\n"))
+        core)
+      (cdr rnames) (cdr hs))))

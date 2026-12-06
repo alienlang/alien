@@ -148,10 +148,14 @@ xav_gen_sib_for_base(Base, Idxs, Acc) ->
             _Th17 = al_cons([188, Base, Idx, 15], _Th16),
             _Th18 = al_cons([190, Base, Idx, 3, 0, 26], _Th17),
             _Th19 = al_cons([190, Base, Idx, 14, 0, 23], _Th18),
-            xav_gen_sib_for_base(Base, al_cdr(Idxs), _Th19)
+            _Th20 = al_cons([196, 0, Base, Idx, 0, 0], _Th19),
+            _Th21 = al_cons([196, 15, Base, Idx, 0, 3], _Th20),
+            _Th22 = al_cons([197, 8, Base, Idx, 0, 2], _Th21),
+            _Th23 = al_cons([197, 7, Base, Idx, 0, 1], _Th22),
+            xav_gen_sib_for_base(Base, al_cdr(Idxs), _Th23)
     end.
 
-%% Sweep all SIB indexed load/store opcodes (40..45, 187, 188) across tricky bases and non-rsp indices.
+%% Sweep all SIB indexed load/store opcodes (40..45, 187, 188, 190, 196, 197) across tricky bases and non-rsp indices.
 % -spec xav_gen_sib_all(xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_sib_all(Bases, Idxs, Acc) ->
     case (Bases =:= nil orelse Bases =:= []) of
@@ -368,29 +372,31 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th17 = xav_gen_cross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th16),
     _Th18 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids, [23, 24, 25, 26, 27]], _Th17),
     _Th19 = xav_gen_cross(120, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th18),
-    _Th20 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th19),
-    _Th21 = xav_gen_rr_ops(
+    _Th20 = xav_gen_cross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th19),
+    _Th21 = xav_gen_cross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th20),
+    _Th22 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th21),
+    _Th23 = xav_gen_rr_ops(
         [152, 153, 154, 156, 158, 159, 160, 179, 181, 184, 185, 192, 193, 194, 195],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th20
+        _Th22
     ),
-    _Th22 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th21),
-    _Th23 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th22),
-    _Th24 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th23),
-    _Th25 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th24),
-    _Th26 = xav_gen_cross(163, [Regs16, Regs16], _Th25),
-    _Th27 = xav_gen_rr_ops(
+    _Th24 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th23),
+    _Th25 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th24),
+    _Th26 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th25),
+    _Th27 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th26),
+    _Th28 = xav_gen_cross(163, [Regs16, Regs16], _Th27),
+    _Th29 = xav_gen_rr_ops(
         [164, 165, 166, 167, 168, 169, 170, 173],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th26
+        _Th28
     ),
-    _Th28 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th27),
-    _Th29 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th28),
-    _Th30 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th29),
-    _Th31 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th30),
-    _Th32 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th31),
-    _Th33 = xav_gen_cross(177, [Regs16], _Th32),
-    xav_gen_cross(178, [Regs16], _Th33).
+    _Th30 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th29),
+    _Th31 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th30),
+    _Th32 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th31),
+    _Th33 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th32),
+    _Th34 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th33),
+    _Th35 = xav_gen_cross(177, [Regs16], _Th34),
+    xav_gen_cross(178, [Regs16], _Th35).
 
 %% Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 %% reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).

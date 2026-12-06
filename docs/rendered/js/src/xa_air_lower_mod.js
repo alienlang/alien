@@ -1752,7 +1752,8 @@ function xaAirLCwRetKindRk(sig, rk) {
 
 /**
  * Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
- * rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
+ * rec-fields hyps hyp-track)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
+ * `hyp-track` are the parameter kind hypotheses of xa-cwh-solve),
  * where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
  * `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
  */
@@ -1767,7 +1768,9 @@ function xaAirLCwCtxSet(ctx, i, v) {
     ((i === 6n) ? v : al_vec_ref(ctx, 6n)),
     ((i === 7n) ? v : al_vec_ref(ctx, 7n)),
     ((i === 8n) ? v : al_vec_ref(ctx, 8n)),
-    ((i === 9n) ? v : al_vec_ref(ctx, 9n))
+    ((i === 9n) ? v : al_vec_ref(ctx, 9n)),
+    ((i === 10n) ? v : al_vec_ref(ctx, 10n)),
+    ((i === 11n) ? v : al_vec_ref(ctx, 11n))
   ];
 }
 
@@ -1787,13 +1790,18 @@ function xaAirLCwCtxSetLogged(ctx, i, v, ev) {
     al_vec_ref(ctx, 6n),
     ((lg === null) ? null : cons(sym("log"), cons(ev, tail(lg)))),
     al_vec_ref(ctx, 8n),
-    al_vec_ref(ctx, 9n)
+    al_vec_ref(ctx, 9n),
+    al_vec_ref(ctx, 10n),
+    al_vec_ref(ctx, 11n)
   ];
 }
 
-/** Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity). */
+/**
+ * Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
+ * mismatched arity).
+ */
 function xaAirLCwEscape(nm, ctx) {
-  if (al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 0n)))) {
+  if ((al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 0n))) || al_truthy(xaCwhEligP(nm, ctx)))) {
     return xaAirLCwCtxSetLogged(ctx, 3n, xaSbPut(nm, true, al_vec_ref(ctx, 3n)), cons(sym("esc"), nm));
   } else {
     return ctx;
@@ -1913,7 +1921,7 @@ function xaAirLCwSymKind(e, env, ctx) {
     return cons(vk, ctx);
   } else if (al_eq(e, true)) {
     return cons("symbol", ctx);
-  } else if (al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 0n)))) {
+  } else if ((al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 0n))) || al_truthy(xaCwhEligP(nm, ctx)))) {
     return cons("closure", xaAirLCwEscape(nm, ctx));
   } else if (al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 1n)))) {
     return cons("closure", ctx);
@@ -2581,11 +2589,16 @@ function xaAirLCwAndProofs(pg, kinds, old, acc) {
   }
 }
 
-/** Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs. */
-function xaAirLCwRecord(nm, kinds, ctx) {
+/** Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs and hypotheses. */
+function xaAirLCwRecord(nm, kinds, ctx0) {
+  const ctx = xaCwhNote(nm, kinds, ctx0);
   const pg = xaSbGetVal(nm, al_vec_ref(ctx, 0n));
   if ((pg === null)) {
-    return ctx;
+    if (al_truthy(xaCwhEligP(nm, ctx))) {
+      return xaAirLCwCtxSetLogged(ctx, 2n, al_vec_ref(ctx, 2n), cons(sym("rec"), cons(nm, kinds)));
+    } else {
+      return ctx;
+    }
   } else if (al_truthy(xaSbHasP(nm, al_vec_ref(ctx, 3n)))) {
     if ((al_vec_ref(ctx, 7n) === null)) {
       return ctx;
@@ -2765,7 +2778,7 @@ function xaAirLCwMarkNames(rnames, ctx) {
 function xaAirLCwWalkDefSq(d, sq, ctx) {
   const body = nth(4n, d);
   const rnames = nth(9n, d);
-  const env = cons(xaAirLCwParamEnv(rnames, xaAirLCwGuards(d), sq, new Map()), sq);
+  const env = cons(xaAirLCwParamEnv(rnames, xaCwhGuards(nth(0n, d), xaAirLCwGuards(d), ctx), sq, new Map()), sq);
   const r = xaAirLCwRun(xaAirLCwPushSeq(body, env, null), null, xaAirLCwMarkNames(rnames, ctx));
   return cons((pairp(head(r)) ? head(head(r)) : sym("none")), tail(r));
 }
@@ -4311,32 +4324,27 @@ function xaAirLCwApply(sd, cmod, tfn) {
       return [fnSigs, xaAirLCwStripDefs(defs, null)];
     } else {
       const sqs = xaAirLCwSetqSets(defs, null);
-      const ir = xaAirLCwInferDefs(defs, sqs, new Map(), null);
-      const names = tail(ir);
-      const bottoms = xaAirLCwBotKinds(names, new Map());
-      const ctx0 = [cands, fnSigs, new Map(), new Map(), bottoms, new Map(), null, null, new Map(), new Map()];
-      const fx_2 = xaAirLCwFix(names, bottoms, head(ir), ctx0, al_wrap((al_wrap((8n * xaListLen(names))) + 64n)), new Map());
-      const ctx1 = head(fx_2);
-      const sctx = [
+      const sr = xaCwhSolve(
+        defs,
+        sqs,
         cands,
         fnSigs,
-        xaAirLCwInitProofs(mapKeys(cands), cands, new Map()),
-        new Map(),
-        al_vec_ref(ctx1, 4n),
-        new Map(),
-        null,
-        null,
-        al_vec_ref(ctx1, 8n),
-        al_vec_ref(ctx1, 9n)
-      ];
-      const sr = (
-        (tail(fx_2) === null)
-          ? xaAirLCwScanDefs(defs, sqs, sctx, new Map())
-          : xaAirLCwScanLogged(defs, sqs, head(ir), tail(fx_2), sctx, new Map())
+        xaCwhElig(
+          defs,
+          xaCmodXcmlocals(cmod),
+          xaAirLCwExportSet(xaCmodXcmexports(cmod), new Map()),
+          tfn,
+          new Map()
+        )
       );
       return [
         xaAirLRccApply(defs, head(sr), xaAirLRccFpCap(cmod), fnSigs),
-        xaAirLCwRewriteDefs(defs, head(sr), tail(sr), cmod, tfn, null)
+        xaCwhApplyDefs(
+          xaAirLCwRewriteDefs(defs, head(sr), tail(sr), cmod, tfn, null),
+          sqs,
+          al_vec_ref(head(sr), 10n),
+          null
+        )
       ];
     }
   }
