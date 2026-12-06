@@ -5241,7 +5241,10 @@ xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
                 false ->
                     xa_air_ok(
                         xa_air_l_loop_opt_apply(
-                            xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(al_cdr(Sr), Cmod, Tfn), Cmod), Cmod),
+                            xa_air_l_std_getor_apply(
+                                xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(al_cdr(Sr), Cmod, Tfn), Cmod), Cmod),
+                                Cmod
+                            ),
                             Cmod
                         )
                     )

@@ -905,21 +905,34 @@ xa_be_x64_emit_alu_ovf_core(RrOp, Cc, DRes, DFlag, MatFlagP, OpA, OpB, LocMap, V
         true -> xa_be_x64_emit([3, 5, Tmp0, T0], St);
         false -> St
     end,
-    St1 = case ((Bg =:= RRes) andalso (not (AXloc =:= BXloc))) of
-        true ->
-            _Th1 = St0,
-            _Th2 = xa_be_x64_emit([1, 11, Bg], _Th1),
-            _Th3 = xa_be_x64_load_op_gpr(OpA, RRes, LocMap, Vmap, Fr, nil, DataMap, _Th2),
+    BImm = case ((RrOp =:= 37) andalso
+        (xa_air_v_op_tag(OpB) =:= 'imm-i') andalso
+        al_truthy(xa_be_x64_i32_fits(xa_air_v_op_arg1(OpB)))) of
+        true -> xa_air_v_op_arg1(OpB);
+        false -> nil
+    end,
+    St1 = case (not (BImm =:= nil orelse BImm =:= [])) of
+        true -> case (Ag >= 0) of
+            true -> xa_be_x64_emit([77, RRes, Ag, BImm], St0);
+            false ->
+                _Th1 = St0,
+                _Th2 = xa_be_x64_load_op_gpr(OpA, RRes, LocMap, Vmap, Fr, nil, DataMap, _Th1),
+                xa_be_x64_emit([77, RRes, RRes, BImm], _Th2)
+        end;
+        false -> case ((Bg =:= RRes) andalso (not (AXloc =:= BXloc))) of
+            true -> _Th1_1 = St0,
+            _Th2_1 = xa_be_x64_emit([1, 11, Bg], _Th1_1),
+            _Th3 = xa_be_x64_load_op_gpr(OpA, RRes, LocMap, Vmap, Fr, nil, DataMap, _Th2_1),
             xa_be_x64_emit([RrOp, RRes, 11], _Th3);
-        false ->
-            S1 = xa_be_x64_load_op_gpr(OpA, RRes, LocMap, Vmap, Fr, nil, DataMap, St0),
+            false -> S1 = xa_be_x64_load_op_gpr(OpA, RRes, LocMap, Vmap, Fr, nil, DataMap, St0),
             case (Bg >= 0) of
                 true -> xa_be_x64_emit([RrOp, RRes, Bg], S1);
                 false ->
-                    _Th1_1 = S1,
-                    _Th2_1 = xa_be_x64_load_op_gpr(OpB, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
-                    xa_be_x64_emit([RrOp, RRes, 11], _Th2_1)
+                    _Th1_2 = S1,
+                    _Th2_2 = xa_be_x64_load_op_gpr(OpB, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
+                    xa_be_x64_emit([RrOp, RRes, 11], _Th2_2)
             end
+        end
     end,
     St2 = case (Dg < 0) of
         true -> xa_be_x64_store_gpr(DRes, RRes, St1);
@@ -929,9 +942,9 @@ xa_be_x64_emit_alu_ovf_core(RrOp, Cc, DRes, DFlag, MatFlagP, OpA, OpB, LocMap, V
         true -> St2;
         false ->
             St3 = begin
-                _Th1_2 = St2,
-                _Th2_2 = xa_be_x64_emit([140, Cc, RFlg], _Th1_2),
-                xa_be_x64_emit([141, RFlg], _Th2_2)
+                _Th1_3 = St2,
+                _Th2_3 = xa_be_x64_emit([140, Cc, RFlg], _Th1_3),
+                xa_be_x64_emit([141, RFlg], _Th2_3)
             end,
             case (Fg < 0) of
                 true -> xa_be_x64_store_gpr(DFlag, RFlg, St3);

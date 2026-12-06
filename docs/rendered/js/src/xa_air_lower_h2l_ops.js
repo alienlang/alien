@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 93 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1010,15 +1010,20 @@ function xaAirH2lEmitVecRef(vOp, idxOp, isI64Idx, knownFixIdx, knownVecNew, know
     })()));
     const uir = (al_truthy(hasConstK) ? cons([sym("imm-i"), constK], st4) : (al_truthy(isI64Idx) ? cons(idxOp, st4) : (() => {
       const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [idxOp], st4);
-      const sr = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3n]], tail(wir));
-      return cons([sym("var"), head(sr)], tail(sr));
+      return cons([sym("var"), head(wir)], tail(wir));
     })()));
     const uiOp = head(uir);
+    const bitsP = al_bool((!(al_truthy(hasConstK) || al_truthy(isI64Idx))));
     const st6 = (
       al_truthy(inb)
         ? tail(uir)
         : (() => {
-          const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), 3n]], tail(uir));
+          const lr0 = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), 3n]], tail(uir));
+          const lr = (
+            al_truthy(bitsP)
+              ? xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(lr0)], [sym("imm-i"), 3n]], tail(lr0))
+              : lr0
+          );
           const bndr = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr));
           const st5 = (
             al_truthy(hasConstK)
@@ -1044,7 +1049,13 @@ function xaAirH2lEmitVecRef(vOp, idxOp, isI64Idx, knownFixIdx, knownVecNew, know
         : xaAirH2lEmitFresh(
           "val",
           "l.loadx",
-          [[sym("imm-type"), "val"], vOp, uiOp, [sym("imm-i"), 8n], [sym("imm-i"), 11n]],
+          [
+            [sym("imm-type"), "val"],
+            vOp,
+            uiOp,
+            [sym("imm-i"), (al_truthy(bitsP) ? 1n : 8n)],
+            [sym("imm-i"), 11n]
+          ],
           st6
         )
     );
@@ -1514,6 +1525,237 @@ function xaAirH2lEmitMapGet(mOp, kOp, knownSym, dst, st) {
   const svr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_b_map_get_sym_raw"], mOp, kOp], st14);
   const st15 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
   return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st15);
+}
+
+/**
+ * Probe one HAMT level inline for symbol key `k-op` in the non-empty root node `root` (the `h.map.get` fast path): a
+ * collision node or a sub-node entry branches to `cold`, an absent bitmap bit or a different leaf key to `miss`. On a
+ * hit the block stays open and the result is `(leaf-entry-var . st)`.
+ */
+// local
+function xaAirH2lHamtProbe1(root, kOp, miss, cold, src, st) {
+  const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], kOp, [sym("imm-i"), 13n]], st);
+  const bmr = xaAirH2lEmitFresh(
+    "i64",
+    "l.load",
+    [[sym("imm-type"), "i64"], [sym("var"), root], [sym("imm-i"), 3n]],
+    tail(hr)
+  );
+  const colr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(bmr)], [sym("imm-i"), 4294967296n]], tail(bmr));
+  const s1 = xaAirH2lGuard("l.eq", [[sym("var"), head(colr)], [sym("imm-i"), 0n]], cold, src, tail(colr));
+  const idx5r = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 31n]], s1);
+  const bitr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("imm-i"), 1n], [sym("var"), head(idx5r)]], tail(idx5r));
+  const presr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(bmr)], [sym("var"), head(bitr)]], tail(bitr));
+  const s2 = xaAirH2lGuard("l.ne", [[sym("var"), head(presr)], [sym("imm-i"), 0n]], miss, src, tail(presr));
+  const maskr = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(bitr)], [sym("imm-i"), 1n]], s2);
+  const maskedr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(bmr)], [sym("var"), head(maskr)]], tail(maskr));
+  const slotr = xaAirH2lEmitFresh("i64", "l.popcnt", [[sym("var"), head(maskedr)]], tail(maskedr));
+  const entr = xaAirH2lEmitFresh(
+    "val",
+    "l.loadx",
+    [
+      [sym("imm-type"), "val"],
+      [sym("var"), root],
+      [sym("var"), head(slotr)],
+      [sym("imm-i"), 8n],
+      [sym("imm-i"), 11n]
+    ],
+    tail(slotr)
+  );
+  const ewr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(entr)]], tail(entr));
+  const etgr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(ewr)], [sym("imm-i"), 7n]], tail(ewr));
+  const s3 = xaAirH2lGuard("l.eq", [[sym("var"), head(etgr)], [sym("imm-i"), 1n]], cold, src, tail(etgr));
+  const ekr = xaAirH2lEmitFresh(
+    "val",
+    "l.load",
+    [[sym("imm-type"), "val"], [sym("var"), head(entr)], [sym("imm-i"), 7n]],
+    s3
+  );
+  const ekwr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(ekr)]], tail(ekr));
+  const kwr = xaAirH2lEmitFresh("i64", "l.val.bits", [kOp], tail(ekwr));
+  const s4 = xaAirH2lGuard("l.eq", [[sym("var"), head(ekwr)], [sym("var"), head(kwr)]], miss, src, tail(kwr));
+  return cons(head(entr), s4);
+}
+
+/**
+ * Enter the inline map probe: unless proven, guard the map receiver (tag 5, subtag 168) and the symbol key (tag 3)
+ * into `full`; an empty root goes to `miss`. Returns `(root-var . st)` with the probe block open.
+ */
+// local
+function xaAirH2lHamtEnter(mOp, kOp, knownMap, knownSym, miss, full, src, st) {
+  const s1 = (al_truthy(knownMap) ? st : xaAirH2lEmitSubtagGuard(mOp, 168n, full, src, st));
+  const s2 = (
+    al_truthy(knownSym)
+      ? s1
+      : (() => {
+        const kwr = xaAirH2lEmitFresh("i64", "l.val.bits", [kOp], s1);
+        const ktr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(kwr)], [sym("imm-i"), 7n]], tail(kwr));
+        return xaAirH2lGuard("l.eq", [[sym("var"), head(ktr)], [sym("imm-i"), 3n]], full, src, tail(ktr));
+      })()
+  );
+  const rootr = xaAirH2lEmitFresh("val", "l.load", [[sym("imm-type"), "val"], mOp, [sym("imm-i"), 11n]], s2);
+  const rwr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(rootr)]], tail(rootr));
+  const s3 = xaAirH2lGuard("l.ne", [[sym("var"), head(rwr)], [sym("imm-i"), 7n]], miss, src, tail(rwr));
+  return cons(head(rootr), s3);
+}
+
+/** Close the open block with a cold runtime call `rtn args...` that rejoins `jblk` with its result. */
+// local
+function xaAirH2lColdCallJoin(blk, rtn, args, jblk, src, st) {
+  const cr = xaAirH2lEmitFresh(
+    "val",
+    "call.rt",
+    cons([sym("imm-sym"), rtn], args),
+    xaAirH2lOpenBlk(blk, null, ["cold"], st)
+  );
+  return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cr)], src), tail(cr));
+}
+
+/** Open `blk`, emit `h.const` operand `cop` and jump to `jblk` with it. */
+// local
+function xaAirH2lConstJoin(blk, cop, jblk, src, st) {
+  const cr = xaAirH2lEmitFresh("val", "h.const", [cop], xaAirH2lOpenBlk(blk, null, null, st));
+  return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cr)], src), tail(cr));
+}
+
+/**
+ * Lower `has`/`map-has` (`call.rt rt_b_map_has m k`) inline with the one-level HAMT probe of `h.map.get`: t on a leaf
+ * hit, nil for an empty map, an absent bit or another leaf key. An unproven non-map receiver or non-symbol key re-runs
+ * `rt_b_map_has` cold (its exact result or error); a collision node or deeper level takes `rt_b_map_has_sym_raw`.
+ */
+function xaAirH2lEmitMapHas(mOp, kOp, knownMap, knownSym, dst, st) {
+  const src = xaAirH2lStSrc(st);
+  const brn = xaAirH2lFreshBlk(st);
+  const brc = xaAirH2lFreshBlk(tail(brn));
+  const brf = (
+    (al_truthy(knownMap) && al_truthy(knownSym))
+      ? cons(null, tail(brc))
+      : xaAirH2lFreshBlk(tail(brc))
+  );
+  const brj = xaAirH2lFreshBlk(tail(brf));
+  const jblk = head(brj);
+  const er = xaAirH2lHamtEnter(mOp, kOp, knownMap, knownSym, head(brn), head(brf), src, tail(brj));
+  const pr = xaAirH2lHamtProbe1(head(er), kOp, head(brn), head(brc), src, tail(er));
+  const tr = xaAirH2lEmitFresh("val", "h.const", [[sym("imm-t")]], tail(pr));
+  const st1 = (() => {
+    const __th_1 = tail(tr);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(tr)], src), __th_1);
+    const __th_3 = xaAirH2lConstJoin(head(brn), [sym("imm-nil")], jblk, src, __th_2);
+    return xaAirH2lColdCallJoin(head(brc), "rt_b_map_has_sym_raw", [mOp, kOp], jblk, src, __th_3);
+  })();
+  const st2 = (
+    (head(brf) === null)
+      ? st1
+      : xaAirH2lColdCallJoin(head(brf), "rt_b_map_has", [mOp, kOp], jblk, src, st1)
+  );
+  return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st2);
+}
+
+/**
+ * Lower a call to the embedded stdlib `get-or`/`map-get-or` (marked `std-getor` by `xa-air-l-std-getor-p`) inline: the
+ * default is already evaluated, a one-level leaf hit returns its stored value (a present nil stays nil) and an empty
+ * map, absent bit or other leaf key returns the default. A collision node or deeper level takes the cold
+ * `rt_b_map_get_sym_raw` and keeps a non-nil result; an unproven receiver or key, or a nil deep result (absent or
+ * present-nil), re-runs the original call, so errors keep the callee's exact behavior.
+ */
+function xaAirH2lEmitGetOr(callee, mOp, kOp, dOp, knownMap, knownSym, dst, attrs, st) {
+  const src = xaAirH2lStSrc(st);
+  const brm = xaAirH2lFreshBlk(st);
+  const brd = xaAirH2lFreshBlk(tail(brm));
+  const brc = xaAirH2lFreshBlk(tail(brd));
+  const brj = xaAirH2lFreshBlk(tail(brc));
+  const jblk = head(brj);
+  const er = xaAirH2lHamtEnter(mOp, kOp, knownMap, knownSym, head(brm), head(brc), src, tail(brj));
+  const pr = xaAirH2lHamtProbe1(head(er), kOp, head(brm), head(brd), src, tail(er));
+  const vr = xaAirH2lEmitFresh(
+    "val",
+    "l.load",
+    [[sym("imm-type"), "val"], [sym("var"), head(pr)], [sym("imm-i"), 15n]],
+    tail(pr)
+  );
+  const st1 = (() => {
+    const __th_1 = tail(vr);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(vr)], src), __th_1);
+    const __th_3 = xaAirH2lOpenBlk(head(brm), null, null, __th_2);
+    const __th_4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [xaAirVOpArg1(dOp)], src), __th_3);
+    return xaAirH2lOpenBlk(head(brd), null, ["cold"], __th_4);
+  })();
+  const dr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_b_map_get_sym_raw"], mOp, kOp], st1);
+  const dwr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(dr)]], tail(dr));
+  const dnr = xaAirH2lEmitFresh("b1", "l.ne", [[sym("var"), head(dwr)], [sym("imm-i"), 7n]], tail(dwr));
+  const st2 = (() => {
+    const __th_1 = tail(dnr);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(dnr), jblk, [head(dr)], head(brc), null, src), __th_1);
+    return xaAirH2lOpenBlk(head(brc), null, ["cold"], __th_2);
+  })();
+  const cv = xaAirH2lFreshVal(st2);
+  const __th_1 = xaAirH2lEmit(
+    [[head(cv), "val"]],
+    "call",
+    [[sym("imm-sym"), callee], mOp, kOp, dOp],
+    xaAirH2lDropAttr(attrs, "std-getor"),
+    tail(cv)
+  );
+  const __th_2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cv)], src), __th_1);
+  return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, __th_2);
+}
+
+/** `attrs` without the entries keyed `k` (order kept). */
+function xaAirH2lDropAttr(attrs, k) {
+  return xaAirH2lDropAttrLoop(attrs, k, null);
+}
+
+/** Tail-recursive worker of `xa-air-h2l-drop-attr`, accumulating kept entries in reverse. */
+function xaAirH2lDropAttrLoop(attrs, k, acc) {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(attrs)) && al_equal(head(head(attrs)), k))) {
+    return xaAirH2lDropAttrLoop(tail(attrs), k, acc);
+  } else {
+    return xaAirH2lDropAttrLoop(tail(attrs), k, cons(head(attrs), acc));
+  }
+}
+
+/**
+ * Callee name of a `call` the stdlib `get-or` fast path can lower (three variable `val` arguments, one `val` result,
+ * the `std-getor` attribute AST lowering puts on calls to the unshadowed stdlib body, a receiver/key that may be a
+ * map/symbol), else nil.
+ */
+function xaAirH2lGetorCallee(args, dsts, attrs, valtbl, blocks, st) {
+  const cn = (
+    (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+      ? al_str(xaAirVOpArg1(head(args)))
+      : ""
+  );
+  if (((al_equal(cn, "get-or") || al_equal(cn, "map-get-or")) &&
+    (xaListLen(args) === 4n) &&
+    pairp(dsts) &&
+    (tail(dsts) === null) &&
+    ((xaAirVDstType(head(dsts)) === null) || al_equal(xaAirVDstType(head(dsts)), "val")) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+    al_eq(xaAirVOpTag(nth(2n, args)), sym("var")) &&
+    al_eq(xaAirVOpTag(nth(3n, args)), sym("var")) &&
+    al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(3n, args), valtbl), "val") &&
+    (!(xaAirVGetAttr(attrs, "std-getor") === null)) &&
+    al_truthy(xaAirH2lOpMayBeKindP(nth(1n, args), xaAirH2lStKmap(st), valtbl, blocks, "map")) &&
+    al_truthy(xaAirH2lOpMayBeKindP(nth(2n, args), xaAirH2lStKmap(st), valtbl, blocks, "symbol")))) {
+    return cn;
+  } else {
+    return null;
+  }
+}
+
+/** Resolve receiver/key facts for a stdlib `get-or` call and lower it with `xa-air-h2l-emit-get-or`. */
+function xaAirH2lLowerGetOr(cn, dsts, args, attrs, st) {
+  const kmap = xaAirH2lStKmap(st);
+  const km = xaAirH2lOpIsKindP(nth(1n, args), kmap, "map");
+  const ks = al_or(
+    xaAirH2lOpIsKindP(nth(2n, args), kmap, "symbol"),
+    () => xaAirH2lOpIsKindP(nth(2n, args), kmap, "sym")
+  );
+  return xaAirH2lEmitGetOr(cn, nth(1n, args), nth(2n, args), nth(3n, args), km, ks, nth(0n, head(dsts)), attrs, st);
 }
 
 /**
@@ -2003,6 +2245,9 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
     );
     if (al_equal(op, "h.const")) {
       return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0));
+    } else if ((al_equal(op, "call") &&
+      (!(xaAirH2lGetorCallee(args, dsts, nth(2n, meta), valtbl, blocks, st0) === null)))) {
+      return xaAirH2lLowerGetOr(xaAirH2lGetorCallee(args, dsts, nth(2n, meta), valtbl, blocks, st0), dsts, args, nth(2n, meta), st0);
     } else if ((al_truthy(stringEqAt(op, 0n, "l.")) || al_equal(op, "call") || al_equal(op, "call.clo"))) {
       return xaAirH2lEmitInst(
         (al_eq(args, origArgs) ? ins : xaAirMkInst(dsts, op0, args, head(meta), src, nth(2n, meta))),
@@ -2297,6 +2542,39 @@ function xaAirH2lLowerMapGetOp(origArgs, args, valtbl, blocks, st0, kmap, dst, h
   } else {
     return xaAirH2lEmitMapGetRaw(nth(0n, args), nth(1n, args), dst, st0);
   }
+}
+
+/** Resolve the map receiver and symbol key facts of a runtime `has` call and lower it inline. */
+// local
+function xaAirH2lLowerMapHasOp(origArgs, args, st0, kmap, dst, ak1, ak2) {
+  const oa = ((pairp(origArgs) && (xaListLen(origArgs) === 3n)) ? origArgs : args);
+  const km = (
+    al_equal(ak1, "map")
+      ? true
+      : al_or(
+        xaAirH2lOpIsKindP(nth(1n, oa), kmap, "map"),
+        () => xaAirH2lOpIsKindP(nth(1n, args), kmap, "map")
+      )
+  );
+  const ks = (
+    al_equal(ak2, "symbol")
+      ? true
+      : (
+        al_equal(ak2, "sym")
+          ? true
+          : al_or(
+            xaAirH2lOpIsKindP(nth(2n, oa), kmap, "symbol"),
+            () => al_or(
+              xaAirH2lOpIsKindP(nth(2n, oa), kmap, "sym"),
+              () => al_or(
+                xaAirH2lOpIsKindP(nth(2n, args), kmap, "symbol"),
+                () => xaAirH2lOpIsKindP(nth(2n, args), kmap, "sym")
+              )
+            )
+          )
+      )
+  );
+  return xaAirH2lEmitMapHas(nth(1n, args), nth(2n, args), km, ks, dst, st0);
 }
 
 /** Reuse the raw f64 SSA value when it is a variable, otherwise call the boxer. */
@@ -2622,6 +2900,16 @@ function xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st) {
 function xaAirH2lLowerRtAccess(ins, dsts, origArgs, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, ak2, cname, tvk, tvk0, blop, cpred) {
   if (al_truthy(xaAirH2lF64vRedP(cname, args, dst, valtbl))) {
     return xaAirH2lEmitF64vRed(cname, args, dst, facts, attrs, st0);
+  } else if ((al_equal(cname, "rt_b_map_has") &&
+    (xaListLen(args) === 3n) &&
+    (!(dst === null)) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+    al_eq(xaAirVOpTag(nth(2n, args)), sym("var")) &&
+    al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
+    al_truthy(xaAirH2lOpMayBeKindP(nth(1n, args), kmap, valtbl, blocks, "map")) &&
+    al_truthy(xaAirH2lOpMayBeKindP(nth(2n, args), kmap, valtbl, blocks, "symbol")))) {
+    return xaAirH2lLowerMapHasOp(origArgs, args, st0, kmap, dst, ak1, ak2);
   } else if ((al_equal(cname, "rt_b_numberp") &&
     (xaListLen(args) === 2n) &&
     al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {

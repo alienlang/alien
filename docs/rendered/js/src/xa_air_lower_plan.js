@@ -1399,6 +1399,19 @@ function xaAirLFinishArgsCallFn(data, vnames, kstk, st) {
     (xaListLen(vnames) === 1n))) {
     const r = xaAirLEmitSaccInline(fname, xaAirLNthOrNil(data, 8n), head(vnames), st0);
     return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
+  } else if (((retcnt === 1n) &&
+    (rcc === null) &&
+    (xaListLen(vnames) === 3n) &&
+    al_truthy(xaAirLStdGetorCallP(fname, xaAirLStFnsigs(st0))))) {
+    const r = xaAirLEmit1Attrs(
+      "r",
+      "val",
+      "call",
+      cons([sym("imm-sym"), fname], vargs),
+      [["std-getor", true]],
+      st0
+    );
+    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
   } else if ((al_truthy(effTail) &&
     (!al_truthy(hasRg)) &&
     al_truthy(rtyOk) &&
