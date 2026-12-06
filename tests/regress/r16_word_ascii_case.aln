@@ -1,0 +1,48 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; bytes-ascii-upcase and bytes-ascii-downcase: every byte value, every length through two words (the masked tail
+;; and the overlapping final word), letters next to bytes >= 0x80 in one word, identity results, the first-class
+;; closures and the type error.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; The bytes lo..hi-1.
+(def- span-bytes ((i i64) (hi i64) (sb !strbuf)) -> str
+  (if (fx= i hi) (strbuf-to-str sb) (span-bytes (fx+ i 1) hi (strbuf-push-byte! sb i))))
+
+;; Bytewise reference: maps bytes in [first, first + 26) by flipping bit 5.
+(def- ref ((s str) (first i64) (i i64) (sb !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (ref s first (fx+ i 1) (strbuf-push-byte! sb (if (and (fx>= b first) (fx< b (fx+ first 26))) (fxxor b 32) b))))))
+
+;; True when both maps of every prefix of s up to length k match the reference.
+(def- prefixes-ok ((s str) (k i64)) -> bool
+  (or (fx< k 0)
+      (let ((p (sub s 0 k)))
+        (and (equal (bytes-ascii-upcase p) (ref p 97 0 (strbuf-new k)))
+             (equal (bytes-ascii-downcase p) (ref p 65 0 (strbuf-new k)))
+             (prefixes-ok s (fx- k 1))))))
+
+;; A 1000-byte mix of every byte value.
+(def- long-mix ((i i64) (sb !strbuf)) -> str
+  (if (fx= i 1000) (strbuf-to-str sb) (long-mix (fx+ i 1) (strbuf-push-byte! sb (fxand (fx* i 37) 255)))))
+
+(def main () !try
+  (let* ((all (span-bytes 0 256 (strbuf-new 256)))
+         (pat (cat "aZ@[`{zA" (span-bytes 192 196 (strbuf-new 4)) "mN" (span-bytes 97 101 (strbuf-new 4)) "q"))
+         (lm (long-mix 0 (strbuf-new 1000)))
+         (same-up "ALREADY UPPER 123 [@]")
+         (same-down "already lower 123 `{}"))
+    (list (equal (bytes-ascii-upcase all) (ref all 97 0 (strbuf-new 256)))
+          (equal (bytes-ascii-downcase all) (ref all 65 0 (strbuf-new 256)))
+          (prefixes-ok pat (len pat))
+          (equal (bytes-ascii-upcase lm) (ref lm 97 0 (strbuf-new 1000)))
+          (equal (bytes-ascii-downcase lm) (ref lm 65 0 (strbuf-new 1000)))
+          (bytes-ascii-upcase "Hello, World! zz") (bytes-ascii-downcase "Hello, World! ZZ")
+          (bytes-ascii-upcase "ABCDEFGHz") (bytes-ascii-downcase "abcdefghZ")
+          (eq (bytes-ascii-upcase same-up) same-up) (eq (bytes-ascii-downcase same-down) same-down)
+          (bytes-ascii-upcase "") (bytes-ascii-downcase "")
+          (funcall (dyn bytes-ascii-upcase) "first-class") (funcall (dyn bytes-ascii-downcase) "FIRST-CLASS")
+          (bytes-ascii-upcase (dyn "untyped x")) (bytes-ascii-downcase (dyn "UNTYPED X"))
+          (xa-try (lambda () (bytes-ascii-upcase (dyn 7)))) (xa-try (lambda () (bytes-ascii-downcase (dyn 'sym)))))))

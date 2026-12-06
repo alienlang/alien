@@ -427,7 +427,7 @@
                 (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_json_special")
                 (equal rtn "rt_b_bytes_skip_json_ws") (equal rtn "rt_b_strbuf_len"))
             "fix")
-           (t nil))))
+           (t (xa-word-rt-kind rtn)))))
       (t nil))))
 
 ;; True when an `h.refine` re-proves a heap kind contradicting the static kind its input already carries, so

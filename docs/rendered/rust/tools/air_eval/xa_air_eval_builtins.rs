@@ -459,6 +459,15 @@ fn xaire_builtin_rt_alias(bname: String) -> Option<String> {
         "strbuf-push-u64!" => {
             "rt_b_strbuf_push_u64"
         }
+        "f64-vec-make" => {
+            "rt_b_f64_vec_make"
+        }
+        "bytes-ascii-upcase" => {
+            "rt_b_bytes_ascii_upcase"
+        }
+        "bytes-ascii-downcase" => {
+            "rt_b_bytes_ascii_downcase"
+        }
         "strbuf-clear!" => {
             "rt_b_strbuf_clear"
         }

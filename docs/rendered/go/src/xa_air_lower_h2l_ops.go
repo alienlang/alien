@@ -697,8 +697,9 @@ func xaAirH2lGuard(cmp any, args any, fail any, src any, st any) any {
 	return xaAirH2lOpenBlk(alHead(next), nil, nil, __th_2)
 }
 
-// Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
-// Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+// Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
+// current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
+// Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
 // local
 func xaAirH2lEmitStrbufPushByte(args any, kf any, dst any, st any) any {
 	sbOp := nth(1, args)
@@ -722,26 +723,7 @@ func xaAirH2lEmitStrbufPushByte(args any, kf any, dst any, st any) any {
 	)
 	s1 := xaAirH2lEmitSubtagGuard(sbOp, 208, fail, src, s0)
 	s2 := func() any { if alTruthy(kf) { return s1 }; return xaAirH2lEmitFixGuard(bOp, fail, src, s1) }()
-	vw := xaAirH2lEmitFresh("i64", "l.val.bits", []any{sbOp}, s2)
-	obj := xaAirH2lEmitFresh(
-		"i64",
-		"l.sub",
-		[]any{[]any{alSym("var"), alHead(vw)}, []any{alSym("imm-i"), 5}},
-		alTail(vw),
-	)
-	owner := xaAirH2lEmitFresh(
-		"i64",
-		"call.rt",
-		[]any{[]any{alSym("imm-sym"), "rt_w1d_in_nursery"}, []any{alSym("var"), alHead(obj)}},
-		alTail(obj),
-	)
-	s3 := xaAirH2lGuard(
-		"l.ne",
-		[]any{[]any{alSym("var"), alHead(owner)}, []any{alSym("imm-i"), 0}},
-		fail,
-		src,
-		alTail(owner),
-	)
+	s3 := xaAirH2lWordOwnerGuard(sbOp, fail, src, s2)
 	nr := xaAirH2lEmitFresh(
 		"i64",
 		"l.load",
@@ -3742,6 +3724,21 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
 		alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {
 		return xaAirH2lLowerRtPushByte(args, valtbl, blocks, st0, kmap, dst, ak2)
+	} else if alTruthy(xaAirH2lWordF64P(cname, args, valtbl)) {
+		return xaAirH2lWordEmitF64(
+			cname,
+			args,
+			origArgs,
+			ak1,
+			ak2,
+			kmap,
+			valtbl,
+			blocks,
+			dst,
+			facts,
+			attrs,
+			st0,
+		)
 	} else if alTruthy(xaAirH2lWordP(cname, args, origArgs, ak1, kmap, valtbl, dst)) {
 		return xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0)
 	} else if (alEqual(cname, "rt_b_bytes_skip_ws") &&

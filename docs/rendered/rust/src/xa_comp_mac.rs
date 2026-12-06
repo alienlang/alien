@@ -1077,7 +1077,7 @@ pub fn xa_builtin_info_f64(name: Val) -> Val {
     } else if (name == "f64-vec-mask-dot") {
         vec![4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -3711,7 +3711,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "spawn", "make-pid"))))) {
                 "pid"
             } else {
-                0
+                xa_word_ret_type(hname, argc)
             }
         }
     }

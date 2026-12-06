@@ -174,7 +174,7 @@ Key rules for `f64` literals:
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
 
-[`f64->str`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), `str`, `print`, and `format-sexp` print the **shortest decimal** that parses back to the exact same IEEE-754 double (for example `0.1234567891`, `0.30000000000000004`, `5.0e-324`, `1.7976931348623157e+308`), so `(f64= x (f64 (f64->str x)))` holds for every finite `x`.
+[`f64->str`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), `str`, `print`, and `format-sexp` print the **shortest decimal** that parses back to the exact same IEEE-754 double (for example `0.1234567891`, `0.30000000000000004`, `5.0e-324`, `1.7976931348623157e+308`), so `(f64= x (f64 (f64->str x)))` holds for every finite `x`.
 
 - **Formatting style**:
   - Positional with at least one fractional digit (`123.5`, `100.0`, `0.0001`) when `1e-4 <= |x| < 1e15`.
@@ -290,7 +290,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Fixed-arity heterogeneous tuples | `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard) |
 | Multiple return values | `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`) |
 | Parameterized futures & typed actors | `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)` |
-| Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-9) |
+| Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-9) |
 | Length-indexed vectors | `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`) |
 | Effect-parameterized declarations | `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)` |
 | Traits & constrained generics | `(trait (Name a) ...)`, `(impl (Name Concrete) ...)`, constrained generic headers `(def (f (a Trait ...) ... !e) ...)` |
@@ -1778,7 +1778,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 - **`i32-vec` arithmetic**:
   - [`i32-vec-add`](api-reference.md#packed-8-wide-avx2-i32-vec-9) wraps 32-bit lanes modulo `2^32`; `i32-vec-dot` and `i32-vec-sum` return exact arbitrary-precision integers.
 - **`f64-vec` representation, coercion & numerics**:
-  - `f64-vec` is a distinct typed vector with its own header subtag (`f64-vecp`), printing as `#<f64-vec:N>` (never as a string). Every [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23) operation rejects other types, and string operations reject `f64-vec`s.
+  - `f64-vec` is a distinct typed vector with its own header subtag (`f64-vecp`), printing as `#<f64-vec:N>` (never as a string). Every [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24) operation rejects other types, and string operations reject `f64-vec`s.
   - `equal` and HAMT map keys compare elements IEEE-style (`0.0 == -0.0`, `NaN != NaN`).
   - **Coercion rule**: Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
   - **Cross-CPU rounding**: AVX2+FMA3 kernels and the SSE2 fallback reduce `f64-vec-dot` / `f64-vec-sum` in different orders and FMA fuses multiply-add, so results can differ in the last bits across CPUs with vs. without AVX2+FMA3. On CPUs with FMA, x86-64 and AArch64 results match bit-for-bit, and reductions over `>= 128 KB` vectors use a fixed 4-chunk summation order, so results never depend on core count or the sandbox.
@@ -1794,7 +1794,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1061) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
+Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1063) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.

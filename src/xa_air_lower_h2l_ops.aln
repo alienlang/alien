@@ -287,8 +287,9 @@
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car test) (car next) nil fail nil src))
       (xa-air-h2l-open-blk (car next) nil nil))))
 
-;; Inline certified affine `strbuf-push-byte!` updates for nursery-resident builders with spare capacity.
-;; Old-space, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
+;; Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
+;; current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
+;; Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path.
 (def- xa-air-h2l-emit-strbuf-push-byte (args kf dst st)
   (let* ((sb-op (nth 1 args)) (b-op (nth 2 args))
          (src (xa-air-h2l-st-src st))
@@ -299,11 +300,7 @@
          (s0 (xa-air-h2l-guard "l.ne" (list (list 'var (car sbm)) (list 'imm-i 2)) fail src (cdr sbm)))
          (s1 (xa-air-h2l-emit-subtag-guard sb-op 208 fail src s0))
          (s2 (if kf s1 (xa-air-h2l-emit-fix-guard b-op fail src s1)))
-         (vw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sb-op) s2))
-         (obj (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car vw)) (list 'imm-i 5)) (cdr vw)))
-         (owner (xa-air-h2l-emit-fresh "i64" "call.rt"
-                  (list (list 'imm-sym "rt_w1d_in_nursery") (list 'var (car obj))) (cdr obj)))
-         (s3 (xa-air-h2l-guard "l.ne" (list (list 'var (car owner)) (list 'imm-i 0)) fail src (cdr owner)))
+         (s3 (xa-air-h2l-word-owner-guard sb-op fail src s2))
          (nr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sb-op (list 'imm-i 3)) s3))
          (capr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sb-op (list 'imm-i 11)) (cdr nr)))
          (s4 (xa-air-h2l-guard "l.ult" (list (list 'var (car nr)) (list 'var (car capr))) fail src (cdr capr)))
@@ -1688,6 +1685,8 @@
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
           (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
      (xa-air-h2l-lower-rt-push-byte args valtbl blocks st0 kmap dst ak2))
+    ((xa-air-h2l-word-f64-p cname args valtbl)
+     (xa-air-h2l-word-emit-f64 cname args orig-args ak1 ak2 kmap valtbl blocks dst facts attrs st0))
     ((xa-air-h2l-word-p cname args orig-args ak1 kmap valtbl dst)
      (xa-air-h2l-word-emit cname args orig-args ak1 ak2 kmap valtbl blocks dst st0))
     ((and (equal cname "rt_b_bytes_skip_ws") (fx= (xa-list-len args) 3)

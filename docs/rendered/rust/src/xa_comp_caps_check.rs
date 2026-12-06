@@ -801,7 +801,7 @@ pub fn xa_uq_fresh_prod_type(hn: Val, argc: Val) -> Val {
         "i64-vec"
     } else if (((argc == 1) && (hn == "f64-vec-from-list")) ||
         ((argc == 2) &&
-            al_truthy(&(xa_str_in(hn, "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec"))))) {
+            al_truthy(&(xa_str_in(hn, "f64-vec-make", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "ffi-read-f64-vec"))))) {
         "f64-vec"
     } else if (((argc == 1) && (hn == "f32-vec-from-list")) ||
         ((argc == 2) && al_truthy(&(xa_str_in(hn, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))))) {

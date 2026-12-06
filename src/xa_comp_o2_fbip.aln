@@ -526,7 +526,7 @@
                (xa-str-in hn "i64-vec-from-list" "f64-vec-from-list"
                  "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list"))
               ((equal argc 2)
-               (xa-str-in hn "i64-vec-make" "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
+               (xa-str-in hn "i64-vec-make" "f64-vec-make" "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
                  "f32-vec-make" "f32-vec-add" "f32-vec-scale" "i32-vec-make" "i32-vec-add" "u8-vec-make"))
               ((equal argc 3)
                (xa-str-in hn "i64-vec-set" "vec-set" "f64-vec-set" "f64-vec-axpy"

@@ -685,7 +685,7 @@
     ((equal name "f64-vec-dot-sel") (list 3 "rt_b_f64_vec_dot_sel" "rt_clo_f64_vec_dot_sel"))
     ((equal name "f64-vec-mask-filter") (list 6 "rt_b_f64_vec_mask_filter" "rt_clo_f64_vec_mask_filter"))
     ((equal name "f64-vec-mask-dot") (list 4 "rt_b_f64_vec_mask_dot" "rt_clo_f64_vec_mask_dot"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
 (def xa-builtin-info-f32 (name)
@@ -2383,4 +2383,4 @@
               ((or (and (equal argc 0) (equal hname "self"))
                    (and (equal argc 2) (xa-str-in hname "spawn" "make-pid")))
                "pid")
-              (t 0))))))))
+              (t (xa-word-ret-type hname argc)))))))))

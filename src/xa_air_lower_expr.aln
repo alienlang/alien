@@ -514,7 +514,7 @@
          (and (fx= argc 1) (equal bn "i64-vec-from-list")))
      "i64-vec")
     ((or (and (fx= argc 1) (equal bn "f64-vec-from-list"))
-         (and (fx= argc 2) (or (equal bn "f64-vec-add") (equal bn "f64-vec-mul")
+         (and (fx= argc 2) (or (equal bn "f64-vec-make") (equal bn "f64-vec-add") (equal bn "f64-vec-mul")
                                (equal bn "f64-vec-scale") (equal bn "ffi-read-f64-vec"))))
      "f64-vec")
     ((or (and (fx= argc 1) (equal bn "f32-vec-from-list"))

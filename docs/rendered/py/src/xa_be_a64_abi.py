@@ -388,6 +388,8 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
 def xa_be_a64_rt_fixed_arity_1(rt_name):
     if al_truthy(xa_word_rt_arity2_p(rt_name)):
         return 2
+    elif al_truthy(xa_word_rt_arity1_p(rt_name)):
+        return 1
     else:
         __xar_case_k = al_len(rt_name)
         if al_equal(__xar_case_k, 6):

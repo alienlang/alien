@@ -750,7 +750,8 @@ export function xaAirLUniqFreshBase(bn: unknown, argc: unknown): unknown {
     return "i64-vec";
   } else if ((((argc === 1n) && al_equal(bn, "f64-vec-from-list")) ||
     ((argc === 2n) &&
-      (al_equal(bn, "f64-vec-add") ||
+      (al_equal(bn, "f64-vec-make") ||
+        al_equal(bn, "f64-vec-add") ||
         al_equal(bn, "f64-vec-mul") ||
         al_equal(bn, "f64-vec-scale") ||
         al_equal(bn, "ffi-read-f64-vec"))))) {

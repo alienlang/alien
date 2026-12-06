@@ -260,7 +260,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 						}
 					}(),
 				)
-			case "rt_w1d_in_nursery", "rt_w1d_strbuf_writable":
+			case "rt_w1d_in_nursery", "rt_w1d_strbuf_writable", "rt_w1d_vec_writable":
 				return xaireReqArity(1, rname, vals, alValues(true, []any{xaireMkI64(0)}))
 			case "rt_b_f64_add", "rt_b_f64_sub", "rt_b_f64_mul", "rt_b_f64_div":
 				return xaireReqArity(
@@ -528,6 +528,24 @@ func xaireCallRtNumStr(rname string, vals XaaeAnyList, st XaaeState) any {
 					xaireOkStar(
 						(dv(xaireDerefMem(nth(0, vals), dgen, mem)))(),
 						func() any { if stringp(dv) { return alValues(true, []any{xaireWrapArena(stringDowncase(dv), astk)}) }; return xaireTrap("type", "rt_b_string_downcase expects string") }(),
+					),
+				)
+			case "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase":
+				return xaireReqArity(
+					1,
+					rname,
+					vals,
+					xaireOkStar(
+						(dv(xaireDerefMem(nth(0, vals), dgen, mem)))(),
+						func() any {
+							if (!stringp(dv)) {
+								return xaireTrap("type", "Expected string")
+							} else if alEqual(rname, "rt_b_bytes_ascii_upcase") {
+								return alValues(true, []any{xaireWrapArena(bytesAsciiUpcase(dv), astk)})
+							} else {
+								return alValues(true, []any{xaireWrapArena(bytesAsciiDowncase(dv), astk)})
+							}
+						}(),
 					),
 				)
 			case "rt_b_string_to_number":
@@ -1287,6 +1305,11 @@ func xaireHostLoadShortcut(op string, mty any, base any, off any, dgen XaaeGenSe
 			} else {
 				return true, xaireMkIntTyped(word, mty)
 			}
+		} else if (stringp(dv) &&
+			(alEqual(mty, "f64") || alEqual(mty, "f32")) &&
+			(off >= 14) &&
+			(((off - 14) + func() any { if alEqual(mty, "f64") { return 8 }; return 4 }()) <= alLen(dv))) {
+			return true, xaireMkF64(func() any { if alEqual(mty, "f64") { return bytesF64At(dv, (off - 14)) }; return bytesF32At(dv, (off - 14)) }())
 		} else if (mapp(dv) && (off == 3)) {
 			return true, xaireMkI64(xaireMapCount(dv))
 		} else if (mapp(dv) && (off == 11)) {
@@ -1362,7 +1385,7 @@ func xaireHostStrLoad(s string, o int64, w int64, k int64, acc any) any {
 }
 
 // Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
-// words anywhere in the string object).
+// words anywhere in the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
 func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dgen XaaeGenSet) any {
 	okd, dv := xaireDeref(base, dgen)
 	if (okd == nil) {
@@ -1401,6 +1424,13 @@ func xaireHostLoadxShortcut(base any, idx any, scale any, disp any, mty any, dge
 			return alValues(alSym("err"), []any{alSym("trap"), "bounds", alCat("l.loadx ", alStr(mty), " outside the string object")})
 		} else {
 			return alValues(true, xaireMkIntTyped(word, mty))
+		}
+	} else if (stringp(dv) && (alEqual(mty, "f64") || alEqual(mty, "f32"))) {
+		p := (((idx * scale) + disp) - 14)
+		if ((p < 0) || ((p + func() any { if alEqual(mty, "f64") { return 8 }; return 4 }()) > alLen(dv))) {
+			return alValues(alSym("err"), []any{alSym("trap"), "bounds", alCat("l.loadx ", alStr(mty), " outside the string payload")})
+		} else {
+			return alValues(true, xaireMkF64(func() any { if alEqual(mty, "f64") { return bytesF64At(dv, p) }; return bytesF32At(dv, p) }()))
 		}
 	} else {
 		return alValues(nil, nil)
