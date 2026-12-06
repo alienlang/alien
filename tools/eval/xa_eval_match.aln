@@ -1560,6 +1560,7 @@
           (let ((smap2 (xae-genv-structs ng)))
             (progn
               (xae-impl-chk-pending (reverse (get-or smap2 '__xat_pending_sup nil)) smap2)
+              (xae-t15-chk-pending (reverse (get-or smap2 '__xat_t15_pending nil)) smap2)
               (if (or (not (null (get smap2 '__xat_any_gen)))
                       (not (null (get smap2 '__xat_any_trait))))
                 (xae-xat-audit-program expanded-t15 smap2)
