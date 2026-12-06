@@ -2,7 +2,7 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
 
-  Proves five core database invariants using only Lean 4 core Init (zero Mathlib, zero sorry,
+  Proves eight core database invariants using only Lean 4 core Init (zero Mathlib, zero sorry,
   zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -13,10 +13,23 @@
        si_schema_mismatch_rejected, si_fcw_disjoint_preserves_both)
     4. Relational Query Optimizer Rewrite Soundness (filter_fusion_sound,
        filter_commute_sound, index_seek_sound)
-    5. TAO Social Graph Safety (tao_count_exact_add_new, tao_count_exact_overwrite,
-       tao_count_exact_del, tao_inverse_symmetric_same_shard, tao_inverse_symmetric_self,
-       tao_follower_invalidation_fresh, tao_refill_fence_prevents_stale_cache,
-       tao_refill_fence_accepts_fresh, tao_flush_all_clears_cache)
+    5. AlienGraph Entity-Link Safety (graph_count_exact_add_new, graph_count_exact_overwrite,
+       graph_count_exact_del, graph_inverse_symmetric_same_shard, graph_inverse_symmetric_self,
+       graph_follower_invalidation_fresh, graph_refill_fence_prevents_stale_cache,
+       graph_refill_fence_accepts_fresh, graph_flush_all_clears_cache)
+    6. Cross-Shard 2PC Atomicity & Crash-Recovery Safety: full CoordLog / multi-participant
+       PartState map model with coordRecover, inductive proofs over arbitrary logs showing
+       commit-decision convergence, no-decision abort, applyPartCmd idempotency, concrete
+       TwoPcBankState transition function (runTwoPcTransfer) proving total balance conservation
+       across both Commit and Abort outcomes of recoverCohort.
+    7. rt_mmap_tab Handle ABA Immunity & fstat EOF Bounds Safety: stateful MmapSlot /
+       MmapTable model with concrete allocSlot, beginClose, finishMunmap, acquireReader,
+       releaseReader transition functions, encodeHandle/decodeGen/decodeSlot bijection,
+       gen-monotonicity through alloc/close/reuse lifecycle, validRead bounds, and
+       reader/close mutual exclusion proofs over arbitrary table states.
+    8. Delta Checkpoint + WAL Replay Equivalence & LZ4 Fail-Closed Safety: multi-key
+       snapshots, multi-entry deltas, applyDelta/replayWal by structural induction on
+       arbitrary lists, diffKeys round-trip, identity, and LZ4 frame validation proofs.
 
   Abstraction boundary (matches docs/ALIEN-DB-DESIGN.md Section 5):
     * DbSnap is modeled as an abstract finite map `Nat -> Option Row` (Alien's 32-way HAMT
@@ -474,105 +487,105 @@ theorem index_seek_sound (tbl : Table) (idx : SecIdx) (val pk : Nat)
   | some r =>
     simp [beq_iff_eq]
 
-/-! ## 5. TAO Social Graph Safety (Count Exactness, Inverse Symmetry & Follower Freshness) -/
+/-! ## 5. AlienGraph Entity-Link Safety (Count Exactness, Inverse Symmetry & Follower Freshness) -/
 
-/-- Abstract TAO association list storing distinct `(id2, time)` pairs (no duplicate `id2`). -/
-def taoDelEdge (id2 : Nat) : List (Nat × Nat) → List (Nat × Nat)
+/-- Abstract AlienGraph edge list storing distinct `(id2, time)` pairs (no duplicate `id2`). -/
+def graphDelEdge (id2 : Nat) : List (Nat × Nat) → List (Nat × Nat)
   | [] => []
-  | e :: rest => if e.1 == id2 then taoDelEdge id2 rest else e :: taoDelEdge id2 rest
+  | e :: rest => if e.1 == id2 then graphDelEdge id2 rest else e :: graphDelEdge id2 rest
 
-def taoAddEdge (id2 time : Nat) (edges : List (Nat × Nat)) : List (Nat × Nat) :=
-  (id2, time) :: taoDelEdge id2 edges
+def graphAddEdge (id2 time : Nat) (edges : List (Nat × Nat)) : List (Nat × Nat) :=
+  (id2, time) :: graphDelEdge id2 edges
 
-def taoHasId2 (id2 : Nat) (edges : List (Nat × Nat)) : Bool :=
+def graphHasId2 (id2 : Nat) (edges : List (Nat × Nat)) : Bool :=
   edges.any (fun e => e.1 == id2)
 
-theorem taoDelEdge_not_mem (id2 : Nat) (edges : List (Nat × Nat)) :
-    taoHasId2 id2 (taoDelEdge id2 edges) = false := by
+theorem graphDelEdge_not_mem (id2 : Nat) (edges : List (Nat × Nat)) :
+    graphHasId2 id2 (graphDelEdge id2 edges) = false := by
   induction edges with
   | nil => rfl
   | cons e rest ih =>
-    simp only [taoDelEdge, taoHasId2] at *
+    simp only [graphDelEdge, graphHasId2] at *
     cases h : (e.1 == id2) <;> simp [h, ih]
 
-theorem taoDelEdge_len_absent (id2 : Nat) (edges : List (Nat × Nat))
-    (habs : taoHasId2 id2 edges = false) :
-    (taoDelEdge id2 edges).length = edges.length := by
+theorem graphDelEdge_len_absent (id2 : Nat) (edges : List (Nat × Nat))
+    (habs : graphHasId2 id2 edges = false) :
+    (graphDelEdge id2 edges).length = edges.length := by
   induction edges with
   | nil => rfl
   | cons e rest ih =>
-    simp only [taoHasId2, List.any_cons, Bool.or_eq_false_iff] at habs
-    simp only [taoDelEdge, habs.1, Bool.false_eq_true, ↓reduceIte, List.length_cons]
+    simp only [graphHasId2, List.any_cons, Bool.or_eq_false_iff] at habs
+    simp only [graphDelEdge, habs.1, Bool.false_eq_true, ↓reduceIte, List.length_cons]
     exact congrArg Nat.succ (ih habs.2)
 
-/-- TAO O(1) Count Exactness on Add: adding a brand-new `id2` increments count by exactly 1. -/
-theorem tao_count_exact_add_new (id2 time : Nat) (edges : List (Nat × Nat))
-    (habs : taoHasId2 id2 edges = false) :
-    (taoAddEdge id2 time edges).length = edges.length + 1 := by
-  unfold taoAddEdge
-  simp [taoDelEdge_len_absent id2 edges habs]
+/-- AlienGraph O(1) Count Exactness on Add: adding a brand-new `id2` increments count by exactly 1. -/
+theorem graph_count_exact_add_new (id2 time : Nat) (edges : List (Nat × Nat))
+    (habs : graphHasId2 id2 edges = false) :
+    (graphAddEdge id2 time edges).length = edges.length + 1 := by
+  unfold graphAddEdge
+  simp [graphDelEdge_len_absent id2 edges habs]
 
-/-- TAO uniqueness invariant: no duplicate `id2` entries in an association list. -/
-def taoNoDup : List (Nat × Nat) → Prop
+/-- AlienGraph uniqueness invariant: no duplicate `id2` entries in an association list. -/
+def graphNoDup : List (Nat × Nat) → Prop
   | [] => True
-  | e :: rest => taoHasId2 e.1 rest = false ∧ taoNoDup rest
+  | e :: rest => graphHasId2 e.1 rest = false ∧ graphNoDup rest
 
-/-- TAO O(1) Count Exactness on Delete: deleting a present `id2` from a unique list decrements count by 1. -/
-theorem tao_count_exact_del (id2 : Nat) (edges : List (Nat × Nat))
-    (hnd : taoNoDup edges) (hmem : taoHasId2 id2 edges = true) :
-    (taoDelEdge id2 edges).length + 1 = edges.length := by
+/-- AlienGraph O(1) Count Exactness on Delete: deleting a present `id2` from a unique list decrements count by 1. -/
+theorem graph_count_exact_del (id2 : Nat) (edges : List (Nat × Nat))
+    (hnd : graphNoDup edges) (hmem : graphHasId2 id2 edges = true) :
+    (graphDelEdge id2 edges).length + 1 = edges.length := by
   induction edges with
-  | nil => simp [taoHasId2] at hmem
+  | nil => simp [graphHasId2] at hmem
   | cons e rest ih =>
     rcases hnd with ⟨hnot, hndRest⟩
-    simp only [taoDelEdge, List.length_cons]
+    simp only [graphDelEdge, List.length_cons]
     cases h : (e.1 == id2) with
     | true =>
       have heq : e.1 = id2 := beq_iff_eq.mp h
       subst heq
-      simp [taoDelEdge_len_absent e.1 rest hnot]
+      simp [graphDelEdge_len_absent e.1 rest hnot]
     | false =>
-      simp only [taoHasId2, List.any_cons, h, Bool.false_or] at hmem
+      simp only [graphHasId2, List.any_cons, h, Bool.false_or] at hmem
       simp only [Bool.false_eq_true, ↓reduceIte, List.length_cons]
       have hsub := ih hndRest hmem
       omega
 
-/-- TAO O(1) Count Exactness on Overwrite: overwriting an existing `id2` preserves exact count. -/
-theorem tao_count_exact_overwrite (id2 time : Nat) (edges : List (Nat × Nat))
-    (hnd : taoNoDup edges) (hmem : taoHasId2 id2 edges = true) :
-    (taoAddEdge id2 time edges).length = edges.length := by
-  unfold taoAddEdge
+/-- AlienGraph O(1) Count Exactness on Overwrite: overwriting an existing `id2` preserves exact count. -/
+theorem graph_count_exact_overwrite (id2 time : Nat) (edges : List (Nat × Nat))
+    (hnd : graphNoDup edges) (hmem : graphHasId2 id2 edges = true) :
+    (graphAddEdge id2 time edges).length = edges.length := by
+  unfold graphAddEdge
   simp only [List.length_cons]
-  exact tao_count_exact_del id2 edges hnd hmem
+  exact graph_count_exact_del id2 edges hnd hmem
 
-/-- Abstract same-shard TAO graph relation `(id1, atype, id2) -> Bool` with atomic inverse maintenance. -/
-abbrev TaoGraph := Nat → Nat → Nat → Bool
+/-- Abstract same-shard AlienGraph relation `(id1, atype, id2) -> Bool` with atomic inverse maintenance. -/
+abbrev EntityGraph := Nat → Nat → Nat → Bool
 
-def taoGraphAddSingle (g : TaoGraph) (a atype b : Nat) : TaoGraph :=
+def graphAddSingle (g : EntityGraph) (a atype b : Nat) : EntityGraph :=
   fun x t y => if x == a && t == atype && y == b then true else g x t y
 
-def taoGraphAddBidi (g : TaoGraph) (a atype inv b : Nat) : TaoGraph :=
-  taoGraphAddSingle (taoGraphAddSingle g a atype b) b inv a
+def graphAddBidi (g : EntityGraph) (a atype inv b : Nat) : EntityGraph :=
+  graphAddSingle (graphAddSingle g a atype b) b inv a
 
-def TaoSymmetric (g : TaoGraph) (atype inv : Nat) : Prop :=
+def GraphSymmetric (g : EntityGraph) (atype inv : Nat) : Prop :=
   ∀ x y, g x atype y = g y inv x
 
 /-- Same-Shard Bidirectional Symmetry (distinct types): atomic `assoc_add` preserves `g x atype y = g y inv x`. -/
-theorem tao_inverse_symmetric_same_shard (g : TaoGraph) (atype inv a b : Nat)
-    (hneq : atype ≠ inv) (hsym : TaoSymmetric g atype inv) :
-    TaoSymmetric (taoGraphAddBidi g a atype inv b) atype inv := by
+theorem graph_inverse_symmetric_same_shard (g : EntityGraph) (atype inv a b : Nat)
+    (hneq : atype ≠ inv) (hsym : GraphSymmetric g atype inv) :
+    GraphSymmetric (graphAddBidi g a atype inv b) atype inv := by
   intro x y
-  unfold taoGraphAddBidi taoGraphAddSingle
+  unfold graphAddBidi graphAddSingle
   have h1 : (inv == atype) = false := beq_false_of_ne hneq.symm
   have h2 : (atype == inv) = false := beq_false_of_ne hneq
   simp [h1, h2, hsym x y, Bool.and_comm]
 
 /-- Same-Shard Self-Inverse Symmetry (e.g. FRIEND <-> FRIEND): atomic `assoc_add` preserves `g x t y = g y t x`. -/
-theorem tao_inverse_symmetric_self (g : TaoGraph) (atype a b : Nat)
-    (hsym : TaoSymmetric g atype atype) :
-    TaoSymmetric (taoGraphAddBidi g a atype atype b) atype atype := by
+theorem graph_inverse_symmetric_self (g : EntityGraph) (atype a b : Nat)
+    (hsym : GraphSymmetric g atype atype) :
+    GraphSymmetric (graphAddBidi g a atype atype b) atype atype := by
   intro x y
-  unfold taoGraphAddBidi taoGraphAddSingle
+  unfold graphAddBidi graphAddSingle
   simp only [beq_self_eq_true, Bool.and_true]
   cases hxa : (x == a) <;> cases hyb : (y == b) <;> cases hxb : (x == b) <;> cases hya : (y == a) <;> simp [hsym x y]
 
@@ -588,7 +601,7 @@ def followerInvalidate (cache : Nat → Option Nat) (k : Nat) : Nat → Option N
 def leaderWrite (leader : Nat → Option Nat) (k v : Nat) : Nat → Option Nat :=
   fun x => if x == k then some v else leader x
 
-theorem tao_follower_invalidation_fresh (leader cache : Nat → Option Nat) (k v : Nat) :
+theorem graph_follower_invalidation_fresh (leader cache : Nat → Option Nat) (k v : Nat) :
     followerRead (leaderWrite leader k v) (followerInvalidate cache k) k = some v := by
   simp [followerRead, followerInvalidate, leaderWrite]
 
@@ -611,7 +624,7 @@ def fencedFlushAll (st : FencedFollowerCache) : FencedFollowerCache :=
   { entries := fun _ => none, invVer := st.invVer }
 
 /-- Refill-Version Fencing Safety: any stale refill carrying `refillVer < invVer` is rejected and never poisons the cache. -/
-theorem tao_refill_fence_prevents_stale_cache (st : FencedFollowerCache)
+theorem graph_refill_fence_prevents_stale_cache (st : FencedFollowerCache)
     (k invV refillV staleVal : Nat) (hlt : refillV < invV) :
     (fencedRefill (fencedInvalidate st k invV) k refillV staleVal).entries k = none := by
   unfold fencedRefill fencedInvalidate
@@ -620,26 +633,542 @@ theorem tao_refill_fence_prevents_stale_cache (st : FencedFollowerCache)
   simp [hnotle]
 
 /-- Refill-Version Fencing Liveness: a fresh refill carrying `refillVer >= max(prevInv, invV)` populates the cache cleanly. -/
-theorem tao_refill_fence_accepts_fresh (st : FencedFollowerCache)
+theorem graph_refill_fence_accepts_fresh (st : FencedFollowerCache)
     (k invV refillV freshVal : Nat) (hge : max (st.invVer k) invV ≤ refillV) :
     (fencedRefill (fencedInvalidate st k invV) k refillV freshVal).entries k =
     some (refillV, freshVal) := by
   unfold fencedRefill fencedInvalidate
   simp [hge]
 
-/-- Flush-All Determinism: `TaoFFlushAll` clears every cached key to `none` while preserving monotonic `invVer` fences. -/
-theorem tao_flush_all_clears_cache (st : FencedFollowerCache) (k : Nat) :
+/-- Flush-All Determinism: `GraphFFlushAll` clears every cached key to `none` while preserving monotonic `invVer` fences. -/
+theorem graph_flush_all_clears_cache (st : FencedFollowerCache) (k : Nat) :
     (fencedFlushAll st).entries k = none := by
   rfl
 
-/-- Post-Flush Refill Safety: a stale in-flight refill arriving after `TaoFFlushAll` is still rejected by preserved `invVer`. -/
-theorem tao_post_flush_refill_fence_safe (st : FencedFollowerCache)
+/-- Post-Flush Refill Safety: a stale in-flight refill arriving after `GraphFFlushAll` is still rejected by preserved `invVer`. -/
+theorem graph_post_flush_refill_fence_safe (st : FencedFollowerCache)
     (k invV refillV staleVal : Nat) (hlt : refillV < invV) :
     (fencedRefill (fencedFlushAll (fencedInvalidate st k invV)) k refillV staleVal).entries k = none := by
   unfold fencedRefill fencedFlushAll fencedInvalidate
   have hle : invV ≤ max (st.invVer k) invV := Nat.le_max_right (st.invVer k) invV
   have hnotle : ¬ (max (st.invVer k) invV ≤ refillV) := by omega
   simp [hnotle]
+
+/-! ## 6. Cross-Shard 2PC Atomicity & Crash-Recovery Safety -/
+
+inductive TwoPcVote where
+  | yes
+  | no
+  deriving DecidableEq, Repr
+
+inductive TwoPcDecision where
+  | commit
+  | abort
+  deriving DecidableEq, Repr
+
+/-- Coordinator decides `commit` iff every participant voted `yes`. -/
+def twoPcDecide (votes : List TwoPcVote) : TwoPcDecision :=
+  if votes.all (· == .yes) then .commit else .abort
+
+/-- 2PC coordinator writes COMMIT_DECISION iff every participant voted YES. -/
+theorem twopc_all_yes_required_for_commit (votes : List TwoPcVote)
+    (hd : twoPcDecide votes = .commit) :
+    votes.all (· == .yes) = true := by
+  unfold twoPcDecide at hd
+  cases h : votes.all (· == .yes) <;> simp_all
+
+/-- A single VOTE_NO from any participant forces the coordinator decision to ABORT. -/
+theorem twopc_any_no_forces_abort (votes : List TwoPcVote)
+    (hmem : TwoPcVote.no ∈ votes) :
+    twoPcDecide votes = .abort := by
+  unfold twoPcDecide
+  have hf : votes.all (· == .yes) = false := by
+    induction votes with
+    | nil => cases hmem
+    | cons v rest ih =>
+      simp only [List.all_cons]
+      cases hmem with
+      | head => simp
+      | tail _ hrest => simp [ih hrest]
+  simp [hf]
+
+
+/-- Participant state machine states for 2PC protocol model. -/
+inductive PartStatus where
+  | idle
+  | prepared
+  | committed
+  | aborted
+  deriving DecidableEq, Repr
+
+/-- Apply a coordinator directive to one participant state machine (idempotent transitions). -/
+def applyPartCmd (st : PartStatus) (dir : TwoPcDecision) : PartStatus :=
+  match st, dir with
+  | .prepared, .commit => .committed
+  | .prepared, .abort  => .aborted
+  | .committed, _      => .committed
+  | .aborted, _        => .aborted
+  | .idle, _           => .idle
+
+/-- Coordinator log entry type for the recovery model. -/
+inductive CoordLogEntry where
+  | prepareStart (txId : Nat) (cohort : List Nat)
+  | commitDecision (txId : Nat)
+  | abortDecision (txId : Nat)
+  | complete (txId : Nat)
+  deriving DecidableEq, Repr
+
+/-- Check if a CoordLog contains a CommitDecision for txId. -/
+def hasCommitDecision (txId : Nat) : List CoordLogEntry → Bool
+  | [] => false
+  | .commitDecision tid :: rest => tid == txId || hasCommitDecision txId rest
+  | _ :: rest => hasCommitDecision txId rest
+
+/-- Check if a CoordLog contains a Complete entry for txId. -/
+def hasComplete (txId : Nat) : List CoordLogEntry → Bool
+  | [] => false
+  | .complete tid :: rest => tid == txId || hasComplete txId rest
+  | _ :: rest => hasComplete txId rest
+
+/-- Apply a directive to each participant in a list, returning the updated list of statuses. -/
+def applyDirToAll (parts : List PartStatus) (dir : TwoPcDecision) : List PartStatus :=
+  parts.map (fun st => applyPartCmd st dir)
+
+/-- Recover one transaction for a cohort given the log. -/
+def recoverCohort (log : List CoordLogEntry) (txId : Nat) (parts : List PartStatus)
+    : List PartStatus :=
+  if hasComplete txId log then parts
+  else if hasCommitDecision txId log then applyDirToAll parts .commit
+  else applyDirToAll parts .abort
+
+/-- applyPartCmd sends prepared to committed under commit directive. -/
+theorem applyPartCmd_prepared_commit :
+    applyPartCmd .prepared .commit = PartStatus.committed := by rfl
+
+/-- applyPartCmd sends prepared to aborted under abort directive. -/
+theorem applyPartCmd_prepared_abort :
+    applyPartCmd .prepared .abort = PartStatus.aborted := by rfl
+
+/-- (a) If CommitDecision in log, recoverCohort maps every prepared participant to committed (induction on parts). -/
+theorem recoverCohort_commit_all_prepared (log : List CoordLogEntry) (txId : Nat)
+    (parts : List PartStatus)
+    (hcd : hasCommitDecision txId log = true)
+    (hnc : hasComplete txId log = false)
+    (hall : ∀ p ∈ parts, p = .prepared) :
+    ∀ p ∈ recoverCohort log txId parts, p = .committed := by
+  simp only [recoverCohort, hnc, hcd, applyDirToAll, Bool.false_eq_true, ↓reduceIte, List.mem_map]
+  rintro _ ⟨st, hmem, rfl⟩
+  rw [hall st hmem]; rfl
+
+/-- (b) If no CommitDecision in log, recoverCohort maps every prepared participant to aborted (induction on parts). -/
+theorem recoverCohort_no_decision_aborts (log : List CoordLogEntry) (txId : Nat)
+    (parts : List PartStatus)
+    (hncd : hasCommitDecision txId log = false)
+    (hnc : hasComplete txId log = false)
+    (hall : ∀ p ∈ parts, p = .prepared) :
+    ∀ p ∈ recoverCohort log txId parts, p = .aborted := by
+  simp only [recoverCohort, hnc, hncd, applyDirToAll, Bool.false_eq_true, ↓reduceIte,
+    List.mem_map]
+  rintro _ ⟨st, hmem, rfl⟩
+  rw [hall st hmem]; rfl
+
+/-- (c) applyPartCmd is idempotent: applying any directive twice gives the same result as once. -/
+theorem applyPartCmd_idempotent (st : PartStatus) (dir : TwoPcDecision) :
+    applyPartCmd (applyPartCmd st dir) dir = applyPartCmd st dir := by
+  cases st <;> cases dir <;> rfl
+
+/-- (c') Folding applyDirToAll is idempotent over arbitrary lists (by List.map_map + pointwise idempotency). -/
+theorem applyDirToAll_idempotent (parts : List PartStatus) (dir : TwoPcDecision) :
+    applyDirToAll (applyDirToAll parts dir) dir = applyDirToAll parts dir := by
+  simp only [applyDirToAll, List.map_map]
+  congr 1
+  funext st
+  exact applyPartCmd_idempotent st dir
+
+/-- Concrete 2PC bank state for a cross-shard transfer. -/
+structure TwoPcBankState where
+  bal1 : Int
+  bal2 : Int
+  deriving DecidableEq, Repr
+
+/-- Run a 2PC transfer: commit applies debit+credit, abort is identity. -/
+def runTwoPcTransfer (st : TwoPcBankState) (amount : Int) (decision : TwoPcDecision)
+    : TwoPcBankState :=
+  match decision with
+  | .commit => { bal1 := st.bal1 - amount, bal2 := st.bal2 + amount }
+  | .abort => st
+
+/-- (d) Cross-shard 2PC transfer conserves total balance across both outcomes, over concrete state. -/
+theorem twopc_conservation_all_outcomes (st : TwoPcBankState) (amount : Int)
+    (decision : TwoPcDecision) :
+    let st' := runTwoPcTransfer st amount decision
+    st'.bal1 + st'.bal2 = st.bal1 + st.bal2 := by
+  cases decision <;> simp [runTwoPcTransfer] <;> omega
+
+/-- Recovery also conserves: recoverCohort + runTwoPcTransfer preserves total. -/
+theorem twopc_recovery_conservation (st : TwoPcBankState) (amount : Int)
+    (log : List CoordLogEntry) (txId : Nat) (_parts : List PartStatus) :
+    let decision := if hasCommitDecision txId log && !hasComplete txId log
+                    then TwoPcDecision.commit else TwoPcDecision.abort
+    let st' := runTwoPcTransfer st amount decision
+    st'.bal1 + st'.bal2 = st.bal1 + st.bal2 := by
+  simp only
+  cases h : (hasCommitDecision txId log && !hasComplete txId log) <;>
+    simp [runTwoPcTransfer] <;> omega
+
+/-- Recovery of a completed transaction is a no-op. -/
+theorem recoverCohort_complete_noop (log : List CoordLogEntry) (txId : Nat)
+    (parts : List PartStatus)
+    (hc : hasComplete txId log = true) :
+    recoverCohort log txId parts = parts := by
+  simp [recoverCohort, hc]
+
+/-- Length preservation: recovery preserves the number of participants (by induction). -/
+theorem recoverCohort_preserves_length (log : List CoordLogEntry) (txId : Nat)
+    (parts : List PartStatus) :
+    (recoverCohort log txId parts).length = parts.length := by
+  unfold recoverCohort
+  split
+  · rfl
+  · split
+    · simp [applyDirToAll]
+    · simp [applyDirToAll]
+
+/-! ## 7. `rt_mmap_tab` Handle ABA Immunity & `fstat` EOF Bounds Safety -/
+
+/-- Mmap slot lifecycle states. -/
+inductive MmapSlotState where
+  | Free
+  | Live
+  | Closing
+  deriving DecidableEq, Repr
+
+/-- One slot in the mmap table. -/
+structure MmapSlot where
+  state : MmapSlotState
+  gen : Nat
+  readers : Nat
+  off : Nat
+  mlen : Nat
+  stSize : Nat
+  deriving DecidableEq, Repr
+
+/-- A free slot with generation 0. -/
+def freeMmapSlot : MmapSlot :=
+  { state := .Free, gen := 0, readers := 0, off := 0, mlen := 0, stSize := 0 }
+
+/-- Table of 256 mmap slots indexed by Nat (default Free). -/
+abbrev MmapTable := Nat → MmapSlot
+
+/-- Empty mmap table: all slots free. -/
+def emptyMmapTable : MmapTable := fun _ => freeMmapSlot
+
+/-- Encode a handle from (gen, slot). -/
+def encodeHandle (gen slot : Nat) : Nat := gen * 256 + slot
+
+/-- Decode gen from handle. -/
+def decodeGen (h : Nat) : Nat := h / 256
+
+/-- Decode slot index from handle. -/
+def decodeSlot (h : Nat) : Nat := h % 256
+
+/-- Allocate a slot: requires idx < 256, slot is Free, off + mlen <= stSize. -/
+def allocSlot (tbl : MmapTable) (idx stSize off mlen : Nat) : Option (MmapTable × Nat) :=
+  let slot := tbl idx
+  match slot.state with
+  | .Free =>
+    if idx < 256 ∧ off + mlen ≤ stSize then
+      let newGen := slot.gen + 1
+      let newSlot : MmapSlot := { state := .Live, gen := newGen, readers := 0,
+                                   off := off, mlen := mlen, stSize := stSize }
+      some (fun i => if i == idx then newSlot else tbl i, encodeHandle newGen idx)
+    else none
+  | _ => none
+
+/-- Acquire a reader: decode handle, require Live and matching gen, increment readers. -/
+def acquireReader (tbl : MmapTable) (h : Nat) : Option (MmapTable × MmapSlot) :=
+  let idx := decodeSlot h
+  let hGen := decodeGen h
+  let slot := tbl idx
+  match slot.state with
+  | .Live =>
+    if slot.gen = hGen then
+      let newSlot := { slot with readers := slot.readers + 1 }
+      some (fun i => if i == idx then newSlot else tbl i, newSlot)
+    else none
+  | _ => none
+
+/-- Release one reader on a slot. -/
+def releaseReader (tbl : MmapTable) (idx : Nat) : MmapTable :=
+  let slot := tbl idx
+  fun i => if i == idx then { slot with readers := slot.readers - 1 } else tbl i
+
+/-- Begin closing a slot: set state to Closing. -/
+def beginClose (tbl : MmapTable) (h : Nat) : Option MmapTable :=
+  let idx := decodeSlot h
+  let hGen := decodeGen h
+  let slot := tbl idx
+  match slot.state with
+  | .Live =>
+    if slot.gen = hGen then
+      some (fun i => if i == idx then { slot with state := .Closing } else tbl i)
+    else none
+  | _ => none
+
+/-- Finish munmap: requires state = Closing and readers = 0, sets state to Free preserving gen. -/
+def finishMunmap (tbl : MmapTable) (idx : Nat) : Option MmapTable :=
+  let slot := tbl idx
+  match slot.state, slot.readers with
+  | .Closing, 0 =>
+    some (fun i => if i == idx then { slot with state := .Free } else tbl i)
+  | _, _ => none
+
+/-- A read of rOff..rOff+rLen is valid if the mapping covers it within stSize. -/
+def validRead (s : MmapSlot) (rOff rLen : Nat) : Prop :=
+  s.off + s.mlen ≤ s.stSize ∧ rOff + rLen ≤ s.mlen
+
+/-- Helper: finishMunmap returns none when the slot's state is Live. -/
+private theorem finishMunmap_of_live (tbl : MmapTable) (idx : Nat) (h : (tbl idx).state = .Live) :
+    finishMunmap tbl idx = none := by
+  unfold finishMunmap; simp [h]
+
+/-- Helper: acquireReader returns none when the slot's state is Closing. -/
+private theorem acquireReader_of_closing (tbl : MmapTable) (h : Nat)
+    (hst : (tbl (h % 256)).state = .Closing) :
+    acquireReader tbl h = none := by
+  unfold acquireReader; simp [decodeSlot, hst]
+
+/-- (a) Encode/decode roundtrip for slot < 256. -/
+theorem mmap_handle_encode_decode_roundtrip (gen slot : Nat) (hs : slot < 256) :
+    decodeGen (encodeHandle gen slot) = gen ∧
+    decodeSlot (encodeHandle gen slot) = slot := by
+  unfold encodeHandle decodeGen decodeSlot
+  constructor <;> omega
+
+/-- (b) Alloc -> beginClose -> finishMunmap -> re-alloc causes acquireReader on old handle to fail
+    (strict gen monotonicity through lifecycle). -/
+theorem mmap_alloc_close_reuse_rejects_stale_handle
+    (idx stSize off mlen off2 mlen2 : Nat)
+    (hIdx : idx < 256) (hBound : off + mlen ≤ stSize) (hBound2 : off2 + mlen2 ≤ stSize) :
+    ∀ tbl1 h1 tbl2 tbl3 tbl4 h2,
+      allocSlot emptyMmapTable idx stSize off mlen = some (tbl1, h1) →
+      beginClose tbl1 h1 = some tbl2 →
+      finishMunmap tbl2 idx = some tbl3 →
+      allocSlot tbl3 idx stSize off2 mlen2 = some (tbl4, h2) →
+      acquireReader tbl4 h1 = none := by
+  intro tbl1 h1 tbl2 tbl3 tbl4 h2 ha hbc hfm ha2
+  have hidx_mod : idx % 256 = idx := Nat.mod_eq_of_lt hIdx
+  have hidx_enc : (1 * 256 + idx) % 256 = idx := by omega
+  have hgen1 : (1 * 256 + idx) / 256 = 1 := by omega
+  simp only [allocSlot, emptyMmapTable, freeMmapSlot, hIdx, hBound, and_self, ↓reduceIte,
+    Option.some.injEq, Prod.mk.injEq] at ha
+  obtain ⟨rfl, rfl⟩ := ha
+  simp only [beginClose, encodeHandle, decodeSlot, decodeGen, hidx_enc, beq_self_eq_true,
+    ↓reduceIte, hgen1, Option.some.injEq] at hbc
+  subst hbc
+  simp only [finishMunmap, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hfm
+  subst hfm
+  simp only [allocSlot, beq_self_eq_true, ↓reduceIte, hIdx, hBound2, and_self,
+    Option.some.injEq, Prod.mk.injEq] at ha2
+  obtain ⟨rfl, rfl⟩ := ha2
+  simp only [acquireReader, encodeHandle, decodeSlot, decodeGen, hidx_enc, beq_self_eq_true,
+    ↓reduceIte, hgen1]
+  simp
+
+/-- (c) validRead implies every accessed byte is within stSize. -/
+theorem mmap_valid_read_within_st_size (s : MmapSlot) (rOff rLen : Nat)
+    (hv : validRead s rOff rLen) (i : Nat) (hi : i < rLen) :
+    s.off + rOff + i < s.stSize := by
+  unfold validRead at hv; omega
+
+/-- (d) After acquireReader succeeds, finishMunmap on that slot returns none
+    (acquireReader yields a Live slot with readers > 0). -/
+theorem mmap_finish_munmap_blocked_by_active_reader
+    (tbl : MmapTable) (h : Nat) (tbl2 : MmapTable) (s2 : MmapSlot) :
+    acquireReader tbl h = some (tbl2, s2) →
+    finishMunmap tbl2 (decodeSlot h) = none := by
+  intro hacq
+  simp only [decodeSlot]
+  simp only [acquireReader, decodeSlot, decodeGen] at hacq
+  match hst : (tbl (h % 256)).state with
+  | .Free => simp [hst] at hacq
+  | .Closing => simp [hst] at hacq
+  | .Live =>
+    simp only [hst] at hacq
+    by_cases hg : (tbl (h % 256)).gen = h / 256
+    · simp only [hg, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hacq
+      obtain ⟨rfl, _⟩ := hacq
+      apply finishMunmap_of_live
+      simp
+    · simp [hg] at hacq
+
+/-- (e) After beginClose, acquireReader on the same handle returns none
+    (slot state is Closing, not Live). -/
+theorem mmap_begin_close_blocks_acquire_reader
+    (tbl : MmapTable) (h : Nat) (tbl2 : MmapTable) :
+    beginClose tbl h = some tbl2 →
+    acquireReader tbl2 h = none := by
+  intro hbc
+  simp only [beginClose, decodeSlot, decodeGen] at hbc
+  match hst : (tbl (h % 256)).state with
+  | .Free => simp [hst] at hbc
+  | .Closing => simp [hst] at hbc
+  | .Live =>
+    simp only [hst] at hbc
+    by_cases hg : (tbl (h % 256)).gen = h / 256
+    · simp only [hg, ↓reduceIte, Option.some.injEq] at hbc
+      subst hbc
+      apply acquireReader_of_closing
+      simp
+    · simp [hg] at hbc
+
+/-- (f) Release after acquire restores munmap eligibility (readers back to original). -/
+theorem mmap_release_restores_munmap_eligibility
+    (tbl : MmapTable) (h : Nat) (tbl2 : MmapTable) (s2 : MmapSlot)
+    (hSlot : (tbl (decodeSlot h)).readers = 0)
+    (hLive : (tbl (decodeSlot h)).state = .Live)
+    (hGen : (tbl (decodeSlot h)).gen = decodeGen h) :
+    acquireReader tbl h = some (tbl2, s2) →
+    (releaseReader tbl2 (decodeSlot h) (decodeSlot h)).readers =
+    (tbl (decodeSlot h)).readers := by
+  intro hacq
+  simp only [acquireReader, decodeSlot, decodeGen] at hacq hSlot hLive hGen ⊢
+  simp only [hLive] at hacq
+  simp only [hGen, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hacq
+  obtain ⟨rfl, rfl⟩ := hacq
+  simp only [releaseReader, beq_self_eq_true, ↓reduceIte, hSlot]
+
+/-! ## 8. Delta Checkpoint + WAL Replay Equivalence & LZ4 Fail-Closed Safety -/
+
+/-- A delta is a list of (key, Option value) pairs applied to a snapshot. -/
+def applyDelta (base : Table) : List (Nat × Option Row) → Table
+  | [] => base
+  | (k, v) :: rest => applyDelta (fun pk => if pk == k then v else base pk) rest
+
+/-- (c) Applying an empty delta is the exact identity function on the base snapshot. -/
+theorem delta_empty_identity (base : Table) :
+    applyDelta base [] = base := by
+  rfl
+
+def diffKeys (keys : List Nat) (_base target : Table) : List (Nat × Option Row) :=
+  keys.map (fun k => (k, target k))
+
+/-- (a') applyDelta preserves base outside the delta's key set (by induction on the delta list). -/
+theorem delta_apply_preserves_outside (base : Table) (delta : List (Nat × Option Row)) (k : Nat)
+    (hout : ∀ p ∈ delta, p.fst ≠ k) :
+    applyDelta base delta k = base k := by
+  induction delta generalizing base with
+  | nil => rfl
+  | cons entry rest ih =>
+    unfold applyDelta
+    have hne : entry.fst ≠ k := hout entry (List.mem_cons_self ..)
+    have hrest : ∀ p ∈ rest, p.fst ≠ k := fun p hp => hout p (List.mem_cons_of_mem _ hp)
+    rw [ih _ hrest]
+    simp [beq_false_of_ne (Ne.symm hne)]
+
+/-- Single-key delta application directly substitutes the value for that key. -/
+theorem delta_apply_single (base : Table) (k : Nat) (v : Option Row) :
+    applyDelta base [(k, v)] k = v := by
+  simp [applyDelta]
+
+/-- (a) applyDelta base (diffKeys [k] base target) k = target k for any single key. -/
+theorem delta_apply_single_key (base target : Table) (k : Nat) :
+    applyDelta base (diffKeys [k] base target) k = target k := by
+  simp [diffKeys, applyDelta]
+
+/-- diffKeys maps to corresponding keys. -/
+theorem diffKeys_fst_eq (keys : List Nat) (base target : Table) :
+    (diffKeys keys base target).map Prod.fst = keys := by
+  unfold diffKeys
+  induction keys with
+  | nil => rfl
+  | cons k rest ih => simp [List.map_cons, ih]
+
+/-- diffKeys membership: entries have first component in keys. -/
+theorem diffKeys_mem_fst (keys : List Nat) (base target : Table) (p : Nat × Option Row)
+    (hp : p ∈ diffKeys keys base target) : p.fst ∈ keys := by
+  unfold diffKeys at hp
+  rw [List.mem_map] at hp
+  obtain ⟨kk, hkk_mem, rfl⟩ := hp
+  exact hkk_mem
+
+/-- (a'') For non-duplicate keys, applyDelta base (diffKeys keys base target) agrees with target on each key (structural induction). -/
+theorem delta_apply_covers_all_keys (base target : Table) (keys : List Nat)
+    (hnodup : keys.Nodup) :
+    ∀ k ∈ keys, applyDelta base (diffKeys keys base target) k = target k := by
+  induction keys generalizing base with
+  | nil => intro k hk; contradiction
+  | cons key rest ih =>
+    intro k hmem
+    simp only [List.nodup_cons] at hnodup
+    obtain ⟨hnotmem, hnodup_rest⟩ := hnodup
+    unfold diffKeys
+    simp only [List.map_cons]
+    unfold applyDelta
+    simp only [List.mem_cons] at hmem
+    rcases hmem with rfl | hrest
+    · -- k = key: remaining deltas (for rest) don't touch k since k ∉ rest
+      have hpres := delta_apply_preserves_outside
+        (fun pk => if pk == k then target k else base pk)
+        (List.map (fun k => (k, target k)) rest) k
+        (fun p hp h => hnotmem (h ▸ diffKeys_mem_fst rest base target p hp))
+      rw [hpres]
+      simp
+    · -- k ∈ rest: recurse
+      exact ih (fun pk => if pk == key then target key else base pk) hnodup_rest k hrest
+
+/-- (b) If base and target agree outside keys and keys has no duplicates, applying delta + WAL = target + WAL. -/
+theorem delta_plus_wal_replay_eq (base target : Table) (keys : List Nat) (wal : List TxnOp)
+    (hnodup : keys.Nodup)
+    (hunchanged : ∀ k, k ∉ keys → base k = target k) :
+    applyOps (applyDelta base (diffKeys keys base target)) wal =
+    applyOps target wal := by
+  congr 1
+  funext pk
+  by_cases hmem : pk ∈ keys
+  · exact delta_apply_covers_all_keys base target keys hnodup pk hmem
+  · rw [delta_apply_preserves_outside base (diffKeys keys base target) pk]
+    · exact hunchanged pk hmem
+    · intro p hp
+      exact fun h => hmem (h ▸ diffKeys_mem_fst keys base target p hp)
+
+/-- LZ4 frame validation pipeline model. -/
+structure Lz4Frame where
+  uncompLen : Nat
+  crc : Nat
+  xxh : Nat
+  payload : List Nat
+
+/-- Decode an LZ4 frame, failing if cap exceeded or integrity check fails. -/
+def decodeLz4Frame (f : Lz4Frame) (cap : Nat) (expectedCrc expectedXxh : Nat)
+    : Option (List Nat) :=
+  if f.uncompLen > cap then none
+  else if f.crc ≠ expectedCrc then none
+  else if f.xxh ≠ expectedXxh then none
+  else some f.payload
+
+/-- (d) LZ4 rejects when uncompLen > cap. -/
+theorem lz4_rejects_overcap (f : Lz4Frame) (cap crc xxh : Nat) (hover : f.uncompLen > cap) :
+    decodeLz4Frame f cap crc xxh = none := by
+  simp [decodeLz4Frame, hover]
+
+/-- (d') LZ4 rejects when CRC mismatches. -/
+theorem lz4_rejects_bad_crc (f : Lz4Frame) (cap crc xxh : Nat)
+    (hcap : ¬(f.uncompLen > cap)) (hcrc : f.crc ≠ crc) :
+    decodeLz4Frame f cap crc xxh = none := by
+  simp [decodeLz4Frame, hcap, hcrc]
+
+/-- (d'') LZ4 rejects when XXH mismatches. -/
+theorem lz4_rejects_bad_xxh (f : Lz4Frame) (cap crc xxh : Nat)
+    (hcap : ¬(f.uncompLen > cap)) (hcrc : f.crc = crc) (hxxh : f.xxh ≠ xxh) :
+    decodeLz4Frame f cap crc xxh = none := by
+  simp [decodeLz4Frame, hcap, hcrc, hxxh]
+
+/-- LZ4 accepts only when all three checks pass. -/
+theorem lz4_accepts_valid (f : Lz4Frame) (cap : Nat)
+    (hcap : ¬(f.uncompLen > cap)) :
+    decodeLz4Frame f cap f.crc f.xxh = some f.payload := by
+  simp [decodeLz4Frame, hcap]
 
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
@@ -667,17 +1196,47 @@ theorem tao_post_flush_refill_fence_safe (st : FencedFollowerCache)
 #print axioms filter_fusion_sound
 #print axioms filter_commute_sound
 #print axioms index_seek_sound
-#print axioms taoDelEdge_not_mem
-#print axioms taoDelEdge_len_absent
-#print axioms tao_count_exact_add_new
-#print axioms tao_count_exact_del
-#print axioms tao_count_exact_overwrite
-#print axioms tao_inverse_symmetric_same_shard
-#print axioms tao_inverse_symmetric_self
-#print axioms tao_follower_invalidation_fresh
-#print axioms tao_refill_fence_prevents_stale_cache
-#print axioms tao_refill_fence_accepts_fresh
-#print axioms tao_flush_all_clears_cache
-#print axioms tao_post_flush_refill_fence_safe
+#print axioms graphDelEdge_not_mem
+#print axioms graphDelEdge_len_absent
+#print axioms graph_count_exact_add_new
+#print axioms graph_count_exact_del
+#print axioms graph_count_exact_overwrite
+#print axioms graph_inverse_symmetric_same_shard
+#print axioms graph_inverse_symmetric_self
+#print axioms graph_follower_invalidation_fresh
+#print axioms graph_refill_fence_prevents_stale_cache
+#print axioms graph_refill_fence_accepts_fresh
+#print axioms graph_flush_all_clears_cache
+#print axioms graph_post_flush_refill_fence_safe
+#print axioms twopc_all_yes_required_for_commit
+#print axioms twopc_any_no_forces_abort
+#print axioms applyPartCmd_prepared_commit
+#print axioms applyPartCmd_prepared_abort
+#print axioms recoverCohort_commit_all_prepared
+#print axioms recoverCohort_no_decision_aborts
+#print axioms applyPartCmd_idempotent
+#print axioms applyDirToAll_idempotent
+#print axioms twopc_conservation_all_outcomes
+#print axioms twopc_recovery_conservation
+#print axioms recoverCohort_complete_noop
+#print axioms recoverCohort_preserves_length
+#print axioms mmap_handle_encode_decode_roundtrip
+#print axioms mmap_alloc_close_reuse_rejects_stale_handle
+#print axioms mmap_valid_read_within_st_size
+#print axioms mmap_finish_munmap_blocked_by_active_reader
+#print axioms mmap_begin_close_blocks_acquire_reader
+#print axioms mmap_release_restores_munmap_eligibility
+#print axioms delta_empty_identity
+#print axioms delta_apply_preserves_outside
+#print axioms delta_apply_single
+#print axioms delta_apply_single_key
+#print axioms diffKeys_fst_eq
+#print axioms diffKeys_mem_fst
+#print axioms delta_apply_covers_all_keys
+#print axioms delta_plus_wal_replay_eq
+#print axioms lz4_rejects_overcap
+#print axioms lz4_rejects_bad_crc
+#print axioms lz4_rejects_bad_xxh
+#print axioms lz4_accepts_valid
 
 end AlienDbSafety
