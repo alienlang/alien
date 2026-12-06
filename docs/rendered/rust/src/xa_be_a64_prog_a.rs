@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -178,147 +178,9 @@ pub fn xa_be_a64_rt_data_strs() -> Val {
     )
 }
 
-/// Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
-// local
-fn xa_be_a64_u32_list_bytes_loop(ws: Val, acc: Val) -> Val {
-    if ws.is_none() {
-        bytes_concat(reverse(acc))
-    } else {
-        xa_be_a64_u32_list_bytes_loop(tail(ws), cons(bytes_u32(head(ws)), acc))
-    }
-}
-
-/// Return the 256-byte packed SHA-256 K64 round constant table in little-endian u32 order for ARMv8 SHA2.
-// local
-fn xa_be_a64_sha256_k64_bytes() -> Val {
-    xa_be_a64_u32_list_bytes_loop(vec![
-        1116352408,
-        1899447441,
-        3049323471,
-        3921009573,
-        961987163,
-        1508970993,
-        2453635748,
-        2870763221,
-        3624381080,
-        310598401,
-        607225278,
-        1426881987,
-        1925078388,
-        2162078206,
-        2614888103,
-        3248222580,
-        3835390401,
-        4022224774,
-        264347078,
-        604807628,
-        770255983,
-        1249150122,
-        1555081692,
-        1996064986,
-        2554220882,
-        2821834349,
-        2952996808,
-        3210313671,
-        3336571891,
-        3584528711,
-        113926993,
-        338241895,
-        666307205,
-        773529912,
-        1294757372,
-        1396182291,
-        1695183700,
-        1986661051,
-        2177026350,
-        2456956037,
-        2730485921,
-        2820302411,
-        3259730800,
-        3345764771,
-        3516065817,
-        3600352804,
-        4094571909,
-        275423344,
-        430227734,
-        506948616,
-        659060556,
-        883997877,
-        958139571,
-        1322822218,
-        1537002063,
-        1747873779,
-        1955562222,
-        2024104815,
-        2227730452,
-        2361852424,
-        2428436474,
-        2756734187,
-        3204031479,
-        3329325298
-    ], None)
-}
-
-/// Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
-/// (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
-// local
-fn xa_be_a64_static_crc32_p(tgt_desc: Val, minos: Val) -> Val {
-    if tgt_desc.is_none() {
-        None
-    } else {
-        let os = xa_tgt_os(tgt_desc);
-        if ((os == "darwin") || (os == "ios-sim")) {
-            true
-        } else if (os == "ios") {
-            (xa_be_a64_minos_major(minos) >= 16)
-        } else {
-            None
-        }
-    }
-}
-
-/// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
-/// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
-// local
-fn xa_be_a64_rt_data_hw_tail(tgt_desc: Val, minos: Val) -> Val {
-    let apple_p = (if (!tgt_desc.is_none()) { xa_tgt_apple_p(tgt_desc) } else { None });
-    let crc32_p = xa_be_a64_static_crc32_p(tgt_desc, minos);
-    xa_append_fast(
-        vec![
-            vec![sym("lbl"), "rt_has_avx2_fma"],
-            vec![sym("u64"), 1],
-            vec![sym("lbl"), "rt_has_sha_ni"],
-            vec![sym("u64"), (if al_truthy(&(apple_p)) { 1 } else { 0 })],
-            vec![sym("lbl"), "rt_has_sse42"],
-            vec![sym("u64"), (if al_truthy(&(crc32_p)) { 1 } else { 2 })],
-            vec![sym("align16")],
-            vec![sym("lbl"), "a64_sha256_k64"],
-            vec![sym("bytes"), xa_be_a64_sha256_k64_bytes()]
-        ],
-        xa_append_fast(
-            xa_be_a64_rt_cstr_data("a64_env_crc32", "ALIEN_A64_CRC32="),
-            xa_append_fast(
-                xa_be_a64_rt_cstr_data("a64_env_sha2", "ALIEN_A64_SHA2="),
-                xa_be_a64_rt_cstr_data("a64_env_noshani", "ALIEN_NO_SHA_NI=")
-            )
-        )
-    )
-}
-
-/// Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
-pub fn xa_be_a64_rt_data_globals_base_tgt(tgt_desc: Val, minos: Val) -> Val {
-    xa_append_fast(xa_be_a64_rt_data_globals_base_core(), xa_be_a64_rt_data_hw_tail(tgt_desc, minos))
-}
-
-/// Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
-pub fn xa_be_a64_rt_data_globals_base() -> Val {
-    xa_be_a64_rt_data_globals_base_tgt(None, None)
-}
-
 /// Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
 /// symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
-// local
-fn xa_be_a64_rt_data_globals_base_core() -> Val {
+pub fn xa_be_a64_rt_data_globals_base() -> Val {
     vec![
         vec![sym("align8")],
         vec![sym("lbl"), "a64_static_roots_start"],
@@ -509,7 +371,13 @@ fn xa_be_a64_rt_data_globals_base_core() -> Val {
         vec![sym("lbl"), "a64_bench_t0"],
         vec![sym("zeros"), 16],
         vec![sym("lbl"), "a64_bench_t1"],
-        vec![sym("zeros"), 16]
+        vec![sym("zeros"), 16],
+        vec![sym("lbl"), "rt_has_avx2_fma"],
+        vec![sym("u64"), 1],
+        vec![sym("lbl"), "rt_has_sha_ni"],
+        vec![sym("u64"), 0],
+        vec![sym("lbl"), "rt_has_sse42"],
+        vec![sym("u64"), 2]
     ]
 }
 
@@ -555,9 +423,8 @@ pub fn xa_be_a64_rt_jit_symtab_data(syms: Val) -> Val {
     xa_append_fast(s1, xa_append_fast(hdr, ents))
 }
 
-/// Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
-/// with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
-pub fn xa_be_a64_rt_data_for_opts_tgt(bclo_refs: Val, jit_syms: Val, tgt_desc: Val, minos: Val) -> Val {
+/// Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab).
+pub fn xa_be_a64_rt_data_for_opts(bclo_refs: Val, jit_syms: Val) -> Val {
     let bclo_data = if bclo_refs.is_none() {
         None
     } else {
@@ -589,17 +456,9 @@ pub fn xa_be_a64_rt_data_for_opts_tgt(bclo_refs: Val, jit_syms: Val, tgt_desc: V
         ],
         xa_append_fast(
             xa_be_a64_rt_data_strs(),
-            xa_append_fast(
-                xa_be_a64_rt_data_globals_base_tgt(tgt_desc, minos),
-                xa_append_fast(bclo_data, symtab_data)
-            )
+            xa_append_fast(xa_be_a64_rt_data_globals_base(), xa_append_fast(bclo_data, symtab_data))
         )
     )
-}
-
-/// Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
-pub fn xa_be_a64_rt_data_for_opts(bclo_refs: Val, jit_syms: Val) -> Val {
-    xa_be_a64_rt_data_for_opts_tgt(bclo_refs, jit_syms, None, None)
 }
 
 /// Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
@@ -767,7 +626,6 @@ fn xa_be_a64_tramp_start_ir_p1() -> Val {
         vec![sym("add-r-lsl"), 0, 20, 0, 3],
         vec![sym("adr-lbl"), 16, "rt_cli_envp"],
         vec![sym("str-x"), 0, 16, 0],
-        vec![sym("bl"), "a64_detect_cpu_features"],
         vec![sym("movz"), 21, 64, 1],
         vec![sym("movz"), 23, 0, 0],
         vec![sym("movz"), 22, 1, 0],
@@ -2648,23 +2506,14 @@ pub fn xa_be_a64_tramp_try_ir_c() -> Val {
     ]
 }
 
-/// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
-/// `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
+/// Emit AArch64 JIT/sandbox invocation and unwind trampolines: `rt_jit_invoke_tramp` (raw + sandboxed modes
+/// with fuel/memory/stack isolation), `rt_sb_catch_a64`, and `rt_sb_longjmp`.
 pub fn xa_be_a64_tramp_sb_ir() -> Val {
     xa_append_fast(
         xa_be_a64_tramp_sb_ir_p1(),
         xa_append_fast(
             xa_be_a64_tramp_sb_ir_p2(),
-            xa_append_fast(
-                xa_be_a64_tramp_sb_ir_p3(),
-                xa_append_fast(
-                    xa_be_a64_tramp_sb_ir_p4(),
-                    xa_append_fast(
-                        xa_be_a64_tramp_sha256_hw_ir(),
-                        xa_append_fast(xa_be_a64_tramp_crc32c_hw_ir(), xa_be_a64_tramp_cpu_detect_ir())
-                    )
-                )
-            )
+            xa_append_fast(xa_be_a64_tramp_sb_ir_p3(), xa_be_a64_tramp_sb_ir_p4())
         )
     )
 }
@@ -3058,225 +2907,10 @@ fn xa_be_a64_tramp_sb_ir_p4() -> Val {
         vec![sym("ldr-x"), 24, 28, 384],
         vec![sym("ldr-x"), 25, 28, 392],
         vec![sym("ldr-x"), 16, 28, 360],
-        vec![sym("br"), 16]
-    ]
-}
-
-/// Emit the 16 unrolled 4-round groups (64 rounds) of ARMv8 hardware SHA-256 compression.
-// local
-fn xa_be_a64_sha256_rounds_ir(g: Val, acc: Val) -> Val {
-    if (g >= 16) {
-        reverse(acc)
-    } else {
-        let vm = al_wrap((4 + (g & 3)));
-        let a1 = {
-            let __th_1 = acc;
-            let __th_2 = cons(vec![sym("ldr-q"), 18, 3, al_wrap((g * 16))], __th_1);
-            let __th_3 = cons(vec![sym("v-add"), sym("s4"), 16, vm, 18], __th_2);
-            let __th_4 = cons(vec![sym("v-mov"), 17, 0], __th_3);
-            let __th_5 = cons(vec![sym("v-sha256h"), 0, 1, 16], __th_4);
-            cons(vec![sym("v-sha256h2"), 1, 17, 16], __th_5)
-        };
-        let a2 = if (g < 12) {
-            {
-                let vm1 = al_wrap((4 + (al_wrap((g + 1)) & 3)));
-                let vm2 = al_wrap((4 + (al_wrap((g + 2)) & 3)));
-                let vm3 = al_wrap((4 + (al_wrap((g + 3)) & 3)));
-                cons(vec![sym("v-sha256su1"), vm, vm2, vm3], cons(vec![sym("v-sha256su0"), vm, vm1], a1))
-            }
-        } else {
-            a1
-        };
-        xa_be_a64_sha256_rounds_ir(al_wrap((g + 1)), a2)
-    }
-}
-
-/// Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`.
-// local
-fn xa_be_a64_tramp_sha256_hw_ir() -> Val {
-    xa_append_fast(
-        vec![
-            vec![sym("lbl"), "rt_sha256_blocks_shani"],
-            vec![sym("cmp-i"), 2, 0],
-            vec![sym("bcond"), "le", ".La_sha256_done"],
-            vec![sym("adr-lbl"), 3, "a64_sha256_k64"],
-            vec![sym("ldr-q"), 0, 0, 0],
-            vec![sym("ldr-q"), 1, 0, 16],
-            vec![sym("lbl"), ".La_sha256_blk"],
-            vec![sym("v-mov"), 2, 0],
-            vec![sym("v-mov"), 3, 1],
-            vec![sym("ldr-q"), 4, 1, 0],
-            vec![sym("v-rev32"), 4, 4],
-            vec![sym("ldr-q"), 5, 1, 16],
-            vec![sym("v-rev32"), 5, 5],
-            vec![sym("ldr-q"), 6, 1, 32],
-            vec![sym("v-rev32"), 6, 6],
-            vec![sym("ldr-q"), 7, 1, 48],
-            vec![sym("v-rev32"), 7, 7],
-            vec![sym("add-i"), 1, 1, 64]
-        ],
-        xa_append_fast(
-            xa_be_a64_sha256_rounds_ir(0, None),
-            vec![
-                vec![sym("v-add"), sym("s4"), 0, 0, 2],
-                vec![sym("v-add"), sym("s4"), 1, 1, 3],
-                vec![sym("subs-i"), 2, 2, 1],
-                vec![sym("bcond"), "ne", ".La_sha256_blk"],
-                vec![sym("str-q"), 0, 0, 0],
-                vec![sym("str-q"), 1, 0, 16],
-                vec![sym("lbl"), ".La_sha256_done"],
-                vec![sym("ret")]
-            ]
-        )
-    )
-}
-
-/// Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
-// local
-fn xa_be_a64_tramp_crc32c_hw_ir() -> Val {
-    vec![
+        vec![sym("br"), 16],
+        vec![sym("lbl"), "rt_sha256_blocks_shani"],
+        vec![sym("ret")],
         vec![sym("lbl"), "rt_crc32c_hw"],
-        vec![sym("tbnz"), 2, 63, ".La_crc32c_probe"],
-        vec![sym("mvn-r"), 0, 0],
-        vec![sym("cmp-i"), 2, 8],
-        vec![sym("bcond"), "lo", ".La_crc32c_t4"],
-        vec![sym("lbl"), ".La_crc32c_q"],
-        vec![sym("ldr-x"), 3, 1, 0],
-        vec![sym("crc32cx"), 0, 0, 3],
-        vec![sym("add-i"), 1, 1, 8],
-        vec![sym("sub-i"), 2, 2, 8],
-        vec![sym("cmp-i"), 2, 8],
-        vec![sym("bcond"), "hs", ".La_crc32c_q"],
-        vec![sym("lbl"), ".La_crc32c_t4"],
-        vec![sym("tbz"), 2, 2, ".La_crc32c_t2"],
-        vec![sym("ldr-w"), 3, 1, 0],
-        vec![sym("crc32cw"), 0, 0, 3],
-        vec![sym("add-i"), 1, 1, 4],
-        vec![sym("lbl"), ".La_crc32c_t2"],
-        vec![sym("tbz"), 2, 1, ".La_crc32c_t1"],
-        vec![sym("ldr-h"), 3, 1, 0],
-        vec![sym("crc32ch"), 0, 0, 3],
-        vec![sym("add-i"), 1, 1, 2],
-        vec![sym("lbl"), ".La_crc32c_t1"],
-        vec![sym("tbz"), 2, 0, ".La_crc32c_done"],
-        vec![sym("ldr-b"), 3, 1, 0],
-        vec![sym("crc32cb"), 0, 0, 3],
-        vec![sym("lbl"), ".La_crc32c_done"],
-        vec![sym("mvn-r"), 0, 0],
-        vec![sym("ubfm"), 0, 0, 0, 31],
-        vec![sym("ret")],
-        vec![sym("lbl"), ".La_crc32c_probe"],
-        vec![sym("adr-lbl"), 16, "rt_has_sse42"],
-        vec![sym("ldr-x"), 0, 16, 0],
-        vec![sym("cbnz"), 0, ".La_crc32c_pret"],
-        vec![sym("movz"), 0, 2, 0],
-        vec![sym("str-x"), 0, 16, 0],
-        vec![sym("lbl"), ".La_crc32c_pret"],
-        vec![sym("ret")]
-    ]
-}
-
-/// Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
-/// `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
-/// honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
-// local
-fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
-    vec![
-        vec![sym("lbl"), "a64_env_prefix_val"],
-        vec![sym("lbl"), ".La_epv_lp"],
-        vec![sym("ldr-b"), 2, 1, 0],
-        vec![sym("cbz"), 2, ".La_epv_val"],
-        vec![sym("ldr-b"), 3, 0, 0],
-        vec![sym("cmp-r"), 3, 2],
-        vec![sym("bcond"), "ne", ".La_epv_no"],
-        vec![sym("add-i"), 0, 0, 1],
-        vec![sym("add-i"), 1, 1, 1],
-        vec![sym("b"), ".La_epv_lp"],
-        vec![sym("lbl"), ".La_epv_val"],
-        vec![sym("ldr-b"), 2, 0, 0],
-        vec![sym("ldr-b"), 3, 0, 1],
-        vec![sym("cbnz"), 3, ".La_epv_no"],
-        vec![sym("cmp-i"), 2, 48],
-        vec![sym("bcond"), "eq", ".La_epv_z"],
-        vec![sym("cmp-i"), 2, 49],
-        vec![sym("bcond"), "eq", ".La_epv_o"],
-        vec![sym("lbl"), ".La_epv_no"],
-        vec![sym("movn"), 0, 0, 0],
-        vec![sym("ret")],
-        vec![sym("lbl"), ".La_epv_z"],
-        vec![sym("movz"), 0, 0, 0],
-        vec![sym("ret")],
-        vec![sym("lbl"), ".La_epv_o"],
-        vec![sym("movz"), 0, 1, 0],
-        vec![sym("ret")],
-        vec![sym("lbl"), "a64_detect_cpu_features"],
-        vec![sym("cbz"), 0, ".La_cpu_ret_imm"],
-        vec![sym("mov-rr"), 4, 0],
-        vec![sym("movn"), 5, 0, 0],
-        vec![sym("movn"), 6, 0, 0],
-        vec![sym("movz"), 9, 0, 0],
-        vec![sym("mov-rr"), 7, 30],
-        vec![sym("lbl"), ".La_cpu_env_lp"],
-        vec![sym("ldr-x"), 8, 4, 0],
-        vec![sym("add-i"), 4, 4, 8],
-        vec![sym("cbz"), 8, ".La_cpu_auxv"],
-        vec![sym("mov-rr"), 0, 8],
-        vec![sym("adr-lbl"), 1, "a64_env_crc32"],
-        vec![sym("bl"), "a64_env_prefix_val"],
-        vec![sym("cmp-i"), 0, 0],
-        vec![sym("bcond"), "lt", ".La_cpu_chk_sha"],
-        vec![sym("movz"), 5, 1, 0],
-        vec![sym("cbnz"), 0, ".La_cpu_env_lp"],
-        vec![sym("movz"), 5, 2, 0],
-        vec![sym("b"), ".La_cpu_env_lp"],
-        vec![sym("lbl"), ".La_cpu_chk_sha"],
-        vec![sym("mov-rr"), 0, 8],
-        vec![sym("adr-lbl"), 1, "a64_env_sha2"],
-        vec![sym("bl"), "a64_env_prefix_val"],
-        vec![sym("cmp-i"), 0, 0],
-        vec![sym("bcond"), "lt", ".La_cpu_chk_noshani"],
-        vec![sym("mov-rr"), 6, 0],
-        vec![sym("b"), ".La_cpu_env_lp"],
-        vec![sym("lbl"), ".La_cpu_chk_noshani"],
-        vec![sym("mov-rr"), 0, 8],
-        vec![sym("adr-lbl"), 1, "a64_env_noshani"],
-        vec![sym("bl"), "a64_env_prefix_val"],
-        vec![sym("cmp-i"), 0, 1],
-        vec![sym("bcond"), "ne", ".La_cpu_env_lp"],
-        vec![sym("movz"), 9, 1, 0],
-        vec![sym("b"), ".La_cpu_env_lp"],
-        vec![sym("lbl"), ".La_cpu_auxv"],
-        vec![sym("movz"), 8, 0, 0],
-        vec![sym("lbl"), ".La_cpu_aux_lp"],
-        vec![sym("ldr-x"), 0, 4, 0],
-        vec![sym("ldr-x"), 1, 4, 8],
-        vec![sym("add-i"), 4, 4, 16],
-        vec![sym("cbz"), 0, ".La_cpu_apply"],
-        vec![sym("cmp-i"), 0, 16],
-        vec![sym("bcond"), "ne", ".La_cpu_aux_lp"],
-        vec![sym("mov-rr"), 8, 1],
-        vec![sym("b"), ".La_cpu_aux_lp"],
-        vec![sym("lbl"), ".La_cpu_apply"],
-        vec![sym("cmp-i"), 5, 2],
-        vec![sym("bcond"), "eq", ".La_cpu_crc_st"],
-        vec![sym("movz"), 5, 2, 0],
-        vec![sym("tbz"), 8, 7, ".La_cpu_crc_st"],
-        vec![sym("movz"), 5, 1, 0],
-        vec![sym("lbl"), ".La_cpu_crc_st"],
-        vec![sym("adr-lbl"), 16, "rt_has_sse42"],
-        vec![sym("str-x"), 5, 16, 0],
-        vec![sym("cbnz"), 9, ".La_cpu_sha_off"],
-        vec![sym("cbz"), 6, ".La_cpu_sha_st"],
-        vec![sym("tbz"), 8, 6, ".La_cpu_sha_off"],
-        vec![sym("movz"), 6, 1, 0],
-        vec![sym("b"), ".La_cpu_sha_st"],
-        vec![sym("lbl"), ".La_cpu_sha_off"],
-        vec![sym("movz"), 6, 0, 0],
-        vec![sym("lbl"), ".La_cpu_sha_st"],
-        vec![sym("adr-lbl"), 16, "rt_has_sha_ni"],
-        vec![sym("str-x"), 6, 16, 0],
-        vec![sym("mov-rr"), 30, 7],
-        vec![sym("lbl"), ".La_cpu_ret_imm"],
         vec![sym("ret")]
     ]
 }

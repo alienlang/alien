@@ -376,10 +376,10 @@ def xal_contract_int_list(xs, vt, tsigs, tenv, wrap_fn, acc):
 
 # Translates an Alien expression inside a contract (`requires`/`ensures`/`decreases`) and taints untrusted bools.
 def xal_contract_term(expr, vt, tsigs, tenv, expected_k):
-    ek = xal_strip_utd(expected_k)
-    return xal_opt_coerce_res(
-        xal_taint_result(expr, tsigs, xal_contract_term_core(expr, vt, tsigs, tenv, ek)),
-        ek
+    return xal_taint_result(
+        expr,
+        tsigs,
+        xal_contract_term_core(expr, vt, tsigs, tenv, xal_strip_utd(expected_k))
     )
 
 # Verify argument kinds and emit the selected ADT constructor.
@@ -885,18 +885,11 @@ def xal_contract_term_u8_vectors(hd, args, len_2, vt, tsigs, tenv, expected_k, v
 def xal_contract_term_control(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap, sop, smap, dmap):
     if (al_eq(hd, sym("null")) and al_num_eq(len_2, 1)):
         r = xal_contract_term(head(args), vt, tsigs, tenv, None)
-        if (r is None):
-            return None
-        elif al_truthy(xal_list_kind_p(head(r))):
+        if ((not (r is None)) and al_truthy(xal_list_kind_p(head(r)))):
             return cons(sym("bool"), ("(" + tail(r) + ").isEmpty"))
-        elif al_truthy(xal_opt_kind_p(head(r))):
-            return cons(sym("bool"), ("(" + tail(r) + ").isNone"))
         else:
             return None
-    elif ((al_eq(hd, sym("length")) or
-            al_eq(hd, sym("len")) or
-            al_eq(hd, sym("string-length")) or
-            al_eq(hd, sym("vec-len"))) and
+    elif ((al_eq(hd, sym("length")) or al_eq(hd, sym("len")) or al_eq(hd, sym("string-length"))) and
         al_num_eq(len_2, 1)):
         r = xal_contract_term(head(args), vt, tsigs, tenv, None)
         if (r is None):
@@ -904,8 +897,6 @@ def xal_contract_term_control(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap
         elif (al_truthy(xaln_tag_p(r, sym("str"))) and
             (al_eq(hd, sym("len")) or al_eq(hd, sym("string-length")))):
             return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").utf8ByteSize)"))
-        elif (al_eq(hd, sym("vec-len")) and al_eq(head(r), sym("bvec"))):
-            return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
         elif (((al_eq(hd, sym("length")) or al_eq(hd, sym("len"))) and al_truthy(xal_list_kind_p(head(r)))) or
             (al_eq(hd, sym("len")) and al_truthy(xal_typed_vec_len_kind_p(head(r))))):
             return cons(sym("int"), ("(Int.ofNat (" + tail(r) + ").length)"))
@@ -913,54 +904,27 @@ def xal_contract_term_control(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap
             return None
     elif (al_eq(hd, sym("if")) and al_num_eq(len_2, 3)):
         cond_e = nth(0, args)
-        ov = xal_opt_if_var(cond_e, vt)
-        if (not (ov is None)):
-            v = al_at(ov, 0)
-            ik = al_at(ov, 1)
-            null_then = al_at(ov, 2)
-            lv = xal_contract_var(v, vt)
-            e_none = (nth(1, args) if al_truthy(null_then) else nth(2, args))
-            e_some = (nth(2, args) if al_truthy(null_then) else nth(1, args))
-            vt_some = map_put(vt, v, ik)
-            rn0 = xal_contract_term(e_none, vt, tsigs, tenv, expected_k)
-            exp_s = (expected_k if (not (expected_k is None)) else (None if (rn0 is None) else head(rn0)))
-            rs = xal_contract_term(e_some, vt_some, tsigs, tenv, exp_s)
-            rn = (
-                xal_contract_term(e_none, vt, tsigs, tenv, head(rs))
-                if ((rn0 is None) and (not (rs is None)) and (expected_k is None))
-                else rn0
+        pc = xal_contract_prop(cond_e, vt, tsigs, tenv)
+        vt_t = xal_vt_add_nz_from_pred(cond_e, vt)
+        vt_f = xal_vt_add_nz_from_pred([sym("not"), cond_e], vt)
+        rt0 = xal_contract_term(nth(1, args), vt_t, tsigs, tenv, expected_k)
+        exp_b = (expected_k if (not (expected_k is None)) else (None if (rt0 is None) else head(rt0)))
+        rf = xal_contract_term(nth(2, args), vt_f, tsigs, tenv, exp_b)
+        rt = (
+            xal_contract_term(nth(1, args), vt_t, tsigs, tenv, head(rf))
+            if ((rt0 is None) and (not (rf is None)) and (expected_k is None))
+            else rt0
+        )
+        if ((not (pc is None)) and
+            (not (rt is None)) and
+            (not (rf is None)) and
+            (not (xal_kind_join(head(rt), head(rf)) is None))):
+            return cons(
+                xal_kind_join(head(rt), head(rf)),
+                ("(if _h : " + pc + " then " + tail(rt) + " else " + tail(rf) + ")")
             )
-            if ((not (rn is None)) and
-                (not (rs is None)) and
-                (not (xal_kind_join(head(rn), head(rs)) is None))):
-                return cons(
-                    xal_kind_join(head(rn), head(rs)),
-                    ("(match " + lv + " with | none => " + tail(rn) + " | some " + lv + " => " + tail(rs) + ")")
-                )
-            else:
-                return None
         else:
-            pc = xal_contract_prop(cond_e, vt, tsigs, tenv)
-            vt_t = xal_vt_add_nz_from_pred(cond_e, vt)
-            vt_f = xal_vt_add_nz_from_pred([sym("not"), cond_e], vt)
-            rt0 = xal_contract_term(nth(1, args), vt_t, tsigs, tenv, expected_k)
-            exp_b = (expected_k if (not (expected_k is None)) else (None if (rt0 is None) else head(rt0)))
-            rf = xal_contract_term(nth(2, args), vt_f, tsigs, tenv, exp_b)
-            rt = (
-                xal_contract_term(nth(1, args), vt_t, tsigs, tenv, head(rf))
-                if ((rt0 is None) and (not (rf is None)) and (expected_k is None))
-                else rt0
-            )
-            if ((not (pc is None)) and
-                (not (rt is None)) and
-                (not (rf is None)) and
-                (not (xal_kind_join(head(rt), head(rf)) is None))):
-                return cons(
-                    xal_kind_join(head(rt), head(rf)),
-                    ("(if _h : " + pc + " then " + tail(rt) + " else " + tail(rf) + ")")
-                )
-            else:
-                return None
+            return None
     elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("par-let")) or al_eq(hd, sym("let*"))) and
         (len_2 >= 2) and
         al_truthy(xal_proper_list_p(head(args)))):
@@ -1016,10 +980,7 @@ def xal_contract_term_core(expr, vt, tsigs, tenv, expected_k):
     elif al_eq(expr, True):
         return cons(sym("bool"), "true")
     elif (expr is None):
-        if al_truthy(xal_opt_kind_p(expected_k)):
-            return cons(expected_k, ("(none : " + xal_kind_lean_type(expected_k) + ")"))
-        else:
-            return cons(sym("bool"), "false")
+        return cons(sym("bool"), "false")
     elif stringp(expr):
         return cons(sym("str"), xal_lean_str(expr))
     elif (not (xal_t12_symlit_name(expr) is None)):
@@ -1318,30 +1279,15 @@ def xal_contract_prop(expr, vt, tsigs, tenv):
                     return ("(¬ (" + p + "))")
         elif (al_eq(hd, sym("if")) and al_num_eq(len_2, 3)):
             cond_e = nth(0, args)
-            ov = xal_opt_if_var(cond_e, vt)
-            if (not (ov is None)):
-                v = al_at(ov, 0)
-                ik = al_at(ov, 1)
-                null_then = al_at(ov, 2)
-                lv = xal_contract_var(v, vt)
-                e_none = (nth(1, args) if al_truthy(null_then) else nth(2, args))
-                e_some = (nth(2, args) if al_truthy(null_then) else nth(1, args))
-                pn = xal_contract_prop(e_none, vt, tsigs, tenv)
-                ps = xal_contract_prop(e_some, map_put(vt, v, ik), tsigs, tenv)
-                if ((not (pn is None)) and (not (ps is None))):
-                    return ("(match " + lv + " with | none => " + pn + " | some " + lv + " => " + ps + ")")
-                else:
-                    return None
+            pc = xal_contract_prop(cond_e, vt, tsigs, tenv)
+            vt_t = xal_vt_add_nz_from_pred(cond_e, vt)
+            vt_f = xal_vt_add_nz_from_pred([sym("not"), cond_e], vt)
+            pt = xal_contract_prop(nth(1, args), vt_t, tsigs, tenv)
+            pf = xal_contract_prop(nth(2, args), vt_f, tsigs, tenv)
+            if ((not (pc is None)) and (not (pt is None)) and (not (pf is None))):
+                return ("(if _h : " + pc + " then " + pt + " else " + pf + ")")
             else:
-                pc = xal_contract_prop(cond_e, vt, tsigs, tenv)
-                vt_t = xal_vt_add_nz_from_pred(cond_e, vt)
-                vt_f = xal_vt_add_nz_from_pred([sym("not"), cond_e], vt)
-                pt = xal_contract_prop(nth(1, args), vt_t, tsigs, tenv)
-                pf = xal_contract_prop(nth(2, args), vt_f, tsigs, tenv)
-                if ((not (pc is None)) and (not (pt is None)) and (not (pf is None))):
-                    return ("(if _h : " + pc + " then " + pt + " else " + pf + ")")
-                else:
-                    return None
+                return None
         else:
             rt = xal_contract_term(expr, vt, tsigs, tenv, sym("bool"))
             if al_truthy(xal_boolish_p(rt)):
@@ -1571,7 +1517,6 @@ def xal_dec_atom(expr, vt, tsigs, tenv):
             al_eq(k, sym("u8vec")) or
             al_eq(k, sym("f32vec")) or
             al_eq(k, sym("f64vec")) or
-            al_eq(k, sym("bvec")) or
             al_truthy(xal_list_kind_p(k)) or
             (pairp(k) and al_truthy(xaln_tag_p(k, sym("data"))))):
             return ("sizeOf " + s)

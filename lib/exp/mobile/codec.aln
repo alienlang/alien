@@ -540,25 +540,6 @@
                 (dec-bp-pres-loop buf end blen (- rem 1)
                                   (cons (make-bppresententry sid rnid pk title) acc))))))))))
 
-  ;; Accept a decoded op only with a nonzero node id, which am_ambp_next_op_profile checks after the op's own fields.
-  (def- bp-node-op ((nid i64) (op BpOp) (next i64)) -> (res/Result (pair BpOp i64) i64)
-    (if (= nid 0) (res/Err (p/AM-ERR-INVALID)) (res/Ok (cons op next))))
-
-  ;; True iff a and b are distinct nonzero node ids and idx (if any) is below AM_MAX_CHILDREN, as
-  ;; am_ambp_next_op_profile requires of REMOVE_CHILD (idx 0), MOVE_CHILD and INSERT_CHILD.
-  (def- bp-pair-ok? ((a i64) (b i64) (idx i64)) -> bool
-    (and (not (= a 0)) (not (= b 0)) (not (= a b)) (< idx (p/AM-MAX-CHILDREN))))
-
-  ;; True iff a LIST_WINDOW op satisfies am_ambp_next_op_profile: total <= 2^24, item_h in [16, 65536], a window
-  ;; [first, end) within total of at most 256 rows, content_h = total * item_h, origin = first * item_h,
-  ;; 0 <= restore <= content_h, scroll_gen below AM_ROLLOVER_LIMIT, and a nonzero list id.
-  (def- bp-list-window-ok? ((lid i64) (tot i64) (fi i64) (ei i64) (ih i64) (ch i64) (woy i64) (rsy i64) (sgen i64))
-    -> bool
-    (and (<= tot (p/AM-MAX-LAZY-TOTAL)) (>= ih (p/AM-LAZY-ITEM-H-MIN)) (<= ih (p/AM-LAZY-ITEM-H-MAX))
-         (<= fi ei) (<= ei tot) (<= (- ei fi) (p/AM-MAX-LAZY-ROWS))
-         (= ch (* tot ih)) (= woy (* fi ih)) (>= rsy 0) (<= rsy ch)
-         (< sgen (p/AM-ROLLOVER-LIMIT)) (not (= lid 0))))
-
   ;; Decode one AMBP v1 opcode at pos in buf under profile admission, returning (op . next-pos).
   (def- dec-bp-op ((profile i64) (buf str) (pos i64) (blen i64)) -> (res/Result (pair BpOp i64) i64)
     (if (>= pos blen)
@@ -590,28 +571,21 @@
           ((= opc (p/AM-BP-REMOVE-CHILD))
            (if (> (+ p1 8) blen)
              (res/Err (p/AM-ERR-INVALID))
-             (let ((a (rd-u32 buf p1)) (b (rd-u32 buf (+ p1 4))))
-               (if (bp-pair-ok? a b 0)
-                 (res/Ok (cons (BpRemoveChild a b) (+ p1 8)))
-                 (res/Err (p/AM-ERR-INVALID))))))
+             (res/Ok (cons (BpRemoveChild (rd-u32 buf p1) (rd-u32 buf (+ p1 4))) (+ p1 8)))))
           ((= opc (p/AM-BP-DESTROY))
            (if (> (+ p1 4) blen)
              (res/Err (p/AM-ERR-INVALID))
-             (bp-node-op (rd-u32 buf p1) (BpDestroy (rd-u32 buf p1)) (+ p1 4))))
+             (res/Ok (cons (BpDestroy (rd-u32 buf p1)) (+ p1 4)))))
           ((= opc (p/AM-BP-MOVE-CHILD))
            (if (> (+ p1 12) blen)
              (res/Err (p/AM-ERR-INVALID))
-             (let ((a (rd-u32 buf p1)) (b (rd-u32 buf (+ p1 4))) (c (rd-u32 buf (+ p1 8))))
-               (if (bp-pair-ok? a b c)
-                 (res/Ok (cons (BpMoveChild a b c) (+ p1 12)))
-                 (res/Err (p/AM-ERR-INVALID))))))
+             (res/Ok (cons (BpMoveChild (rd-u32 buf p1) (rd-u32 buf (+ p1 4))
+                                        (rd-u32 buf (+ p1 8))) (+ p1 12)))))
           ((= opc (p/AM-BP-INSERT-CHILD))
            (if (> (+ p1 12) blen)
              (res/Err (p/AM-ERR-INVALID))
-             (let ((a (rd-u32 buf p1)) (b (rd-u32 buf (+ p1 4))) (c (rd-u32 buf (+ p1 8))))
-               (if (bp-pair-ok? a b c)
-                 (res/Ok (cons (BpInsertChild a b c) (+ p1 12)))
-                 (res/Err (p/AM-ERR-INVALID))))))
+             (res/Ok (cons (BpInsertChild (rd-u32 buf p1) (rd-u32 buf (+ p1 4))
+                                          (rd-u32 buf (+ p1 8))) (+ p1 12)))))
           ((= opc (p/AM-BP-SET-PROP-I32))
            (if (> (+ p1 10) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -620,7 +594,7 @@
                    (val (rd-i32 buf (+ p1 6))))
                (if (not (bp-i32-admitted? profile pid val))
                  (res/Err (p/AM-ERR-INVALID))
-                 (bp-node-op nid (BpSetPropI32 nid pid val) (+ p1 10))))))
+                 (res/Ok (cons (BpSetPropI32 nid pid val) (+ p1 10)))))))
           ((= opc (p/AM-BP-SET-PROP-STR))
            (if (> (+ p1 8) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -635,7 +609,7 @@
                   (let ((s (sub buf (+ p1 8) end)))
                     (if (not (utf8-valid? s))
                       (res/Err (p/AM-ERR-UTF8))
-                      (bp-node-op nid (BpSetPropStr nid pid s) end))))))))
+                      (res/Ok (cons (BpSetPropStr nid pid s) end)))))))))
           ((= opc (p/AM-BP-UNSET-PROP))
            (if (> (+ p1 6) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -643,7 +617,7 @@
                    (pid (rd-u16 buf (+ p1 4))))
                (if (not (bp-prop-admitted? profile pid))
                  (res/Err (p/AM-ERR-INVALID))
-                 (bp-node-op nid (BpUnsetProp nid pid) (+ p1 6))))))
+                 (res/Ok (cons (BpUnsetProp nid pid) (+ p1 6)))))))
           ((= opc (p/AM-BP-BIND-EVENT))
            (if (> (+ p1 9) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -652,7 +626,7 @@
                    (hid (rd-u32 buf (+ p1 5))))
                (if (not (p/am-profile-event-admitted-p profile evk))
                  (res/Err (p/AM-ERR-INVALID))
-                 (bp-node-op nid (BpBindEvent nid evk hid) (+ p1 9))))))
+                 (res/Ok (cons (BpBindEvent nid evk hid) (+ p1 9)))))))
           ((= opc (p/AM-BP-SET-FRAME))
            (if (> (+ p1 20) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -665,8 +639,8 @@
                        (< x (p/AM-Q4-COORD-MIN)) (> x (p/AM-Q4-COORD-MAX))
                        (< y (p/AM-Q4-COORD-MIN)) (> y (p/AM-Q4-COORD-MAX))
                        (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
-                 (res/Err (p/AM-ERR-INVALID))
-                 (bp-node-op nid (BpSetFrame nid x y w h) (+ p1 20))))))
+                 (res/Err (p/AM-ERR-OVERFLOW))
+                 (res/Ok (cons (BpSetFrame nid x y w h) (+ p1 20)))))))
           ((= opc (p/AM-BP-LIST-WINDOW))
            (if (> (+ p1 56) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -681,9 +655,14 @@
                    (rsy (rd-i64 buf (+ p1 40)))
                    (sgen (rd-u32 buf (+ p1 48)))
                    (jseq (rd-u32 buf (+ p1 52))))
-               (if (bp-list-window-ok? lid tot fi ei ih ch woy rsy sgen)
-                 (bp-node-op nid (BpListWindow nid lid tot fi ei ih ch woy rsy sgen jseq) (+ p1 56))
-                 (res/Err (p/AM-ERR-INVALID))))))
+               (if (or (= lid 0) (< ei fi) (> (- ei fi) (p/AM-MAX-LAZY-ROWS))
+                       (< ch 0) (< woy 0) (< rsy 0)
+                       (not (p/am-i-mob-in-range ch))
+                       (not (p/am-i-mob-in-range woy))
+                       (not (p/am-i-mob-in-range rsy)))
+                 (res/Err (p/AM-ERR-INVALID))
+                 (res/Ok (cons (BpListWindow nid lid tot fi ei ih ch woy rsy sgen jseq)
+                               (+ p1 56)))))))
           ((= opc (p/AM-BP-SCROLL-TO))
            (if (> (+ p1 16) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -692,7 +671,7 @@
                    (jseq (rd-u32 buf (+ p1 12))))
                (if (or (< ty 0) (not (p/am-i-mob-in-range ty)))
                  (res/Err (p/AM-ERR-INVALID))
-                 (bp-node-op nid (BpScrollTo nid ty jseq) (+ p1 16))))))
+                 (res/Ok (cons (BpScrollTo nid ty jseq) (+ p1 16)))))))
           ((= opc (p/AM-BP-SCROLL-RESTORE))
            (if (> (+ p1 16) blen)
              (res/Err (p/AM-ERR-INVALID))
@@ -701,7 +680,7 @@
                    (jseq (rd-u32 buf (+ p1 12))))
                (if (or (< rsy 0) (not (p/am-i-mob-in-range rsy)))
                  (res/Err (p/AM-ERR-INVALID))
-                 (bp-node-op nid (BpScrollRestore nid rsy jseq) (+ p1 16))))))
+                 (res/Ok (cons (BpScrollRestore nid rsy jseq) (+ p1 16)))))))
           (t (res/Err (p/AM-ERR-INVALID)))))))
 
   ;; Decode rem AMBP opcodes and verify exact buffer consumption.
@@ -731,9 +710,7 @@
             ((not (= magic (p/AM-MAGIC-AMBP))) (res/Err (p/AM-ERR-INVALID)))
             ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
             ((not (= (fxand flags (fx- 0 2)) 0)) (res/Err (p/AM-ERR-INVALID)))
-            ;; am_ambp_parse_header: more than AM_MAX_PATCH_OPS ops, or more than the buffer holds at two bytes per
-            ;; op, is INVALID before any op is read.
-            ((or (> cnt (p/AM-MAX-PATCH-OPS)) (> cnt (/ (- blen (p/AM-AMBP-HDR-SIZE)) 2))) (res/Err (p/AM-ERR-INVALID)))
+            ((> cnt (p/AM-MAX-PATCH-OPS)) (res/Err (p/AM-ERR-FRAME-LIMIT)))
             (t
              (match (dec-bp-ops-loop profile buf (p/AM-AMBP-HDR-SIZE) blen cnt nil)
                ((res/Err e) (res/Err e))
@@ -1269,7 +1246,7 @@
              (w (rd-i32 buf (+ pos 4)))
              (h (rd-i32 buf (+ pos 8))))
          (if (or (< w 0) (< h 0) (> w (p/AM-Q4-COORD-MAX)) (> h (p/AM-Q4-COORD-MAX)))
-           (res/Err (p/AM-ERR-INVALID))
+           (res/Err (p/AM-ERR-OVERFLOW))
            (dec-ammr-res buf (+ pos 12) blen (- rem 1)
                          (cons (make-ammrres rid w h) acc)))))))
 
@@ -1287,8 +1264,7 @@
           (cond
             ((not (= magic (p/AM-MAGIC-AMMR))) (res/Err (p/AM-ERR-INVALID)))
             ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
-            ;; am_ammr_parse_header and measures_validate reject an oversized batch and an out-of-range size as INVALID.
-            ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-INVALID)))
+            ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-MEASURE-LIMIT)))
             (t
              (match (dec-ammr-res buf (p/AM-AMMR-HDR-SIZE) blen cnt nil)
                ((res/Err e) (res/Err e))

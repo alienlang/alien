@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 162 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 159 fns, 0 structs | 0 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_ro_upd_idx/2, xa_uq_drop_nth/4, xa_uq_eval_ro_upd/8, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_call/8, xa_uq_apply_vec_p/4, xa_uq_plain_fresh_call_p/3, xa_uq_cont_vmk/7, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1, xa_chk_trait_args/2, xa_gtyp_ev_neff/2, xa_gtyp_ev_nparams/2, xa_num_exact_join/2, xa_num_exact_err/2, xa_gtyp_num_fold/3, xa_gtyp_chk_num_ops/4, xa_typ_num_fold/4, xa_typ_bi_argk/6, xa_tr_lows/2, xa_tr_bimpl_cons/2, xa_tr_valid_impl_cons_p/1]).
+-export([xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_ro_upd_idx/2, xa_uq_drop_nth/4, xa_uq_eval_ro_upd/8, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_call/8, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1, xa_chk_trait_args/2, xa_gtyp_ev_neff/2, xa_gtyp_ev_nparams/2, xa_num_exact_join/2, xa_num_exact_err/2, xa_gtyp_num_fold/3, xa_gtyp_chk_num_ops/4, xa_typ_num_fold/4, xa_typ_bi_argk/6, xa_tr_lows/2, xa_tr_bimpl_cons/2, xa_tr_valid_impl_cons_p/1]).
 
 %% Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters
 %% (a function passing an unchecked `'dyn` value to an effect-typed callback parameter never qualifies).
@@ -1827,50 +1827,34 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                         Argc = xa_list_len(Args),
                                         case ((Bhn =:= "error") orelse (Bhn =:= "__xa_contract_fail")) of
                                             true -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-err'], Kstk), State);
-                                            false -> case ((Argc =:= 2) andalso (Bhn =:= "vec-make")) of
-                                                true -> xa_uq_eval_fn_args(
-                                                    [al_car(Args)],
-                                                    0,
-                                                    nil,
-                                                    nil,
-                                                    Env,
-                                                    Dead,
-                                                    Uid,
-                                                    al_cons(['vmk-init', al_nth(1, Args), Env], Kstk),
-                                                    State
-                                                );
-                                                false -> case al_truthy(xa_uq_apply_vec_p(Bhn, Args, Env, State)) of
-                                                    true -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-fresh', "vec"], Kstk), State);
-                                                    false -> case (((Argc =:= 1) andalso al_truthy(xa_uq_ro_1arg_p(Bhn))) orelse
-                                                        ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
-                                                        ((Argc =:= 3) andalso
-                                                            al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
-                                                        ((Argc =:= 4) andalso (Bhn =:= "crc32c-u8-vec")) orelse
-                                                        ((Argc =:= 5) andalso
-                                                            al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) of
-                                                        true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
-                                                        false -> case (xa_uq_ro_upd_idx(Bhn, Argc) >= 0) of
-                                                            true -> xa_uq_eval_ro_upd(Bhn, Args, xa_uq_ro_upd_idx(Bhn, Argc), Env, Dead, Uid, Kstk, State);
-                                                            false -> Tidx = xa_uq_upd_target_idx(Bhn, Argc),
-                                                            case (Tidx >= 0) of
-                                                                true -> xa_uq_eval_upd(Bhn, Args, Argc, Tidx, Env, Dead, Uid, Kstk, State);
+                                            false -> case (((Argc =:= 1) andalso al_truthy(xa_uq_ro_1arg_p(Bhn))) orelse
+                                                ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
+                                                ((Argc =:= 3) andalso
+                                                    al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
+                                                ((Argc =:= 4) andalso (Bhn =:= "crc32c-u8-vec")) orelse
+                                                ((Argc =:= 5) andalso
+                                                    al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) of
+                                                true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);
+                                                false -> case (xa_uq_ro_upd_idx(Bhn, Argc) >= 0) of
+                                                    true -> xa_uq_eval_ro_upd(Bhn, Args, xa_uq_ro_upd_idx(Bhn, Argc), Env, Dead, Uid, Kstk, State);
+                                                    false -> Tidx = xa_uq_upd_target_idx(Bhn, Argc),
+                                                    case (Tidx >= 0) of
+                                                        true -> xa_uq_eval_upd(Bhn, Args, Argc, Tidx, Env, Dead, Uid, Kstk, State);
+                                                        false ->
+                                                            Fprod = xa_uq_fresh_prod_type(Bhn, Argc),
+                                                            case (not (Fprod =:= nil orelse Fprod =:= [])) of
+                                                                true ->
+                                                                    case al_truthy(xa_uq_fresh_ro_p(Bhn, Argc)) of
+                                                                        true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State);
+                                                                        false -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State)
+                                                                    end;
                                                                 false ->
-                                                                    Fprod = xa_uq_fresh_prod_type(Bhn, Argc),
-                                                                    case (not (Fprod =:= nil orelse Fprod =:= [])) of
-                                                                        true ->
-                                                                            case al_truthy(xa_uq_fresh_ro_p(Bhn, Argc)) of
-                                                                                true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State);
-                                                                                false -> xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-fresh', Fprod], Kstk), State)
-                                                                            end;
-                                                                        false ->
-                                                                            _Qchk = case (((Bhn =:= "funcall") orelse (Bhn =:= "apply")) andalso (is_list(Args) andalso Args =/= [])) of
-                                                                                true -> xa_uq_chk_quote_fn(al_car(Args), Env, State);
-                                                                                false -> true
-                                                                            end,
-                                                                            xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
-                                                                    end
+                                                                    _Qchk = case (((Bhn =:= "funcall") orelse (Bhn =:= "apply")) andalso (is_list(Args) andalso Args =/= [])) of
+                                                                        true -> xa_uq_chk_quote_fn(al_car(Args), Env, State);
+                                                                        false -> true
+                                                                    end,
+                                                                    xa_uq_eval_fn_args(Args, 0, nil, nil, Env, Dead, Uid, al_cons(['ret-shared'], Kstk), State)
                                                             end
-                                                        end
                                                     end
                                                 end
                                             end
@@ -1879,97 +1863,6 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                         end
                 end
             end
-        end
-    end.
-
-%% `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
-%% function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
-%% spread list's elements are shared values (a list never holds a live `!T` handle), so the result is a fresh `!vec`.
-xa_uq_apply_vec_p(Bhn, Args, Env, State) ->
-    case (Bhn =:= "apply") of
-        true ->
-            case (is_list(Args) andalso Args =/= []) of
-                true ->
-                    case al_pairp(al_cdr(Args)) of
-                        true ->
-                            case is_atom(al_car(Args)) of
-                                true ->
-                                    begin
-                                        Fnm = al_str(al_car(Args)),
-                                        ((Fnm =:= "__xa_b_vec") orelse
-                                            ((Fnm =:= "vec") andalso
-                                                al_null(xa_sb_has_p(Fnm, xa_uq_env_vars(Env))) andalso
-                                                al_null(xa_sb_get_val(Fnm, al_nth(0, State))) andalso
-                                                al_null(xa_sb_has_p(Fnm, al_nth(2, State)))))
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% True when `e` is a direct call of a builtin fresh constructor (`vec`, `vec-make`, `(apply vec ...)`, `make-map`,
-%% `*-vec-make` ...) no local or user function shadows: a plain-typed fresh value nobody else names, which a
-%% vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
-xa_uq_plain_fresh_call_p(E, Env, State) ->
-    case (is_list(E) andalso E =/= []) of
-        true ->
-            case is_atom(al_car(E)) of
-                true ->
-                    case (not al_null(al_car(E))) of
-                        true ->
-                            begin
-                                Hn = al_str(al_car(E)),
-                                Bhn = xa_bi_name(Hn),
-                                Args = al_cdr(E),
-                                Argc = xa_list_len(Args),
-                                case (al_truthy(xa_bi_alias_p(Hn)) orelse
-                                    (al_null(xa_sb_has_p(Hn, xa_uq_env_vars(Env))) andalso
-                                        al_null(xa_sb_get_val(Hn, al_nth(0, State))))) of
-                                    true ->
-                                        case (not al_null(xa_uq_fresh_prod_type(Bhn, Argc))) of
-                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                            _ ->
-                                                case ((Argc =:= 2) andalso (Bhn =:= "vec-make")) of
-                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                    _ ->
-                                                        xa_uq_apply_vec_p(Bhn, Args, Env, State)
-                                                end
-                                        end;
-                                    false -> nil
-                                end
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
-%% unique variable, an update of one or a `-> !T` call), since every one of the n slots would alias that unique
-%% handle, and return a fresh `!vec` (`vmk-chk`). A direct builtin fresh-constructor fill stays allowed.
-xa_uq_cont_vmk(Kind, Fr, Val, Dead, Uid, Rem, State) ->
-    case (Kind =:= 'vmk-init') of
-        true -> C = xa_uq_consume_any(Val, al_nth(2, Fr), Dead, al_nth(3, State)),
-        Plain = xa_uq_plain_fresh_call_p(al_nth(1, Fr), al_nth(2, Fr), State),
-        xa_uq_eval(
-            al_nth(1, Fr),
-            nil,
-            al_nth(2, Fr),
-            al_cdr(C),
-            Uid,
-            al_cons(['vmk-chk', al_nth(2, Fr), Plain], Rem),
-            State
-        );
-        false -> case ((is_list(Val) andalso Val =/= []) andalso
-            ((al_car(Val) =:= uvar) orelse ((al_car(Val) =:= ufresh) andalso al_null(al_nth(2, Fr))))) of
-            true -> error(("Uniqueness error: vec-make cannot replicate unique value !" ++ (al_str(al_nth(1, Val)) ++ " into every slot")));
-            false -> C_1 = xa_uq_consume_any(Val, al_nth(1, Fr), Dead, al_nth(3, State)),
-            xa_uq_cont([ufresh, "vec"], al_cdr(C_1), Uid, Rem, State)
         end
     end.
 
@@ -2463,20 +2356,17 @@ xa_uq_cont4(Kind, Fr, Val, Dead, Uid, Rem, State) ->
                                 al_cons(['upd-cmpd-done', Resbase], Rem),
                                 State
                             );
-                            false -> case ((Kind =:= 'vmk-init') orelse (Kind =:= 'vmk-chk')) of
-                                true -> xa_uq_cont_vmk(Kind, Fr, Val, Dead, Uid, Rem, State);
-                                false -> Resbase_1 = al_nth(1, Fr),
-                                xa_uq_cont(
-                                    case (Resbase_1 =:= nil orelse Resbase_1 =:= []) of
-                                        true -> shared;
-                                        false -> [ufresh, Resbase_1]
-                                    end,
-                                    Dead,
-                                    Uid,
-                                    Rem,
-                                    State
-                                )
-                            end
+                            false -> Resbase_1 = al_nth(1, Fr),
+                            xa_uq_cont(
+                                case (Resbase_1 =:= nil orelse Resbase_1 =:= []) of
+                                    true -> shared;
+                                    false -> [ufresh, Resbase_1]
+                                end,
+                                Dead,
+                                Uid,
+                                Rem,
+                                State
+                            )
                         end
                     end
                 end

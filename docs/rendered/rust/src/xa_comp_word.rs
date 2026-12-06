@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -44,8 +44,6 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![2, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at"]
     } else if (name == "f64-vec-make") {
         vec![2, "rt_b_f64_vec_make", "rt_clo_f64_vec_make"]
-    } else if (name == "vec-make") {
-        vec![2, "rt_b_vec_make", "rt_clo_vec_make"]
     } else if (name == "bytes-ascii-upcase") {
         vec![1, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase"]
     } else if (name == "bytes-ascii-downcase") {
@@ -106,14 +104,12 @@ pub fn xa_word_xxh_p(hn: Val) -> Val {
 }
 
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-/// f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+/// f64-vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
 pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     if ((argc == 2) && al_truthy(&(xa_word_f64load_p(hn)))) {
         "f64"
     } else if ((argc == 2) && (hn == "f64-vec-make")) {
         "f64-vec"
-    } else if ((argc == 2) && (hn == "vec-make")) {
-        "vec"
     } else if ((argc == 1) && al_truthy(&(xa_word_case_p(hn)))) {
         "str"
     } else if ((argc == 4) && al_truthy(&(xa_word_xxh_p(hn)))) {
@@ -128,7 +124,7 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
 }
 
 /// Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-/// offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
+/// offset, f64-vec-make an integer count and any number, the ASCII case maps a string, and the range hashes a string,
 /// two fixnum bounds and an exact integer seed.
 pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     if ((argc == 2) && al_truthy(&(xa_word_f64load_p(hn)))) {
@@ -137,7 +133,7 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
-    } else if ((argc == 2) && al_truthy(&(xa_str_in(hn, "f64-vec-make", "vec-make")))) {
+    } else if ((argc == 2) && (hn == "f64-vec-make")) {
         if (idx == 0) {
             1
         } else {
@@ -170,22 +166,10 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "f64"
     } else if (rtn == "rt_b_f64_vec_make") {
         "f64-vec"
-    } else if (rtn == "rt_b_vec_make") {
-        "vec"
     } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_ascii_upcase", "rt_b_bytes_ascii_downcase"))) {
         "string"
     } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
         "fix"
-    } else {
-        None
-    }
-}
-
-/// AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-/// fresh boxed vector), else nil.
-pub fn xa_word_rt_kind_fact(rtn: Val) -> Val {
-    if (xa_word_rt_kind(rtn) == "vec") {
-        vec!["kind", "vec"]
     } else {
         None
     }
@@ -216,8 +200,8 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
     al_or(xa_word_rt_fix_p(rtn), || (rtn == "rt_w1d_strbuf_writable"))
 }
 
-/// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
-/// all of fixed arity two (backend ABI descriptors).
+/// Runtime labels of the word builtins, their integer and float appends, the float loads and f64-vec-make, all of
+/// fixed arity two (backend ABI descriptors).
 pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
     al_or(
         xa_word_rt_fix_p(rtn),
@@ -227,7 +211,7 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
             if (xa_word_pushf_rt_width(rtn) > 0) {
                 true
             } else {
-                al_or(xa_word_rt_f64_p(rtn), || ((rtn == "rt_b_f64_vec_make") || (rtn == "rt_b_vec_make")))
+                al_or(xa_word_rt_f64_p(rtn), || (rtn == "rt_b_f64_vec_make"))
             }
         }
     )

@@ -376,7 +376,7 @@ export function xalStT7NegSrcs(): unknown {
     "(def (bad-imp9 !e) ((f (fn (i64) i64 (!io !e))) (x i64)) -> i64 !e x)",
     "(def bad-imp10 ((f (fn (i64) i64 !io)) (x i64)) -> i64 x)",
     "(struct BadImpS (f (fn (i64) i64 !io)))",
-    "(def bad-c1 ((x (? (tuple i64 str)))) -> i64 (ensures (>= result 0)) 0)",
+    "(def bad-c1 ((x (? i64))) -> i64 (ensures (>= result 0)) 0)",
     "(def bad-c2 ((p (tuple i64 str))) -> i64 (ensures (>= result 0)) 0)",
     "(def bad-h4-1 () (bind ((a nil)) (values 1) a))",
     "(def bad-h4-2 () ((lambda ((x nil)) x) 1))",

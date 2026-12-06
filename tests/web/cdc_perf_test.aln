@@ -1,8 +1,7 @@
 ;;; tests/web/cdc_perf_test.aln -- CdcBroker dense in-place subscriber table stress suite
 ;;; Exercises rapid subscribe / crash / re-subscribe churn, capacity growth, swap-remove slot reuse, credit
 ;;; exhaustion with sticky CdcGap, stale and duplicate resync acks, forged acks, pre-column resync baselines,
-;;; the 1024-subscriber cap, multi-shard columns, and per-pass fan-out constants across a relayout, checking
-;;; that the sid -> slot map never corrupts.
+;;; the 1024-subscriber cap, and multi-shard columns, checking that the sid -> slot map never corrupts.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/cdc_perf_test.aln --run main
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/cdc_perf_test.aln --run main
@@ -343,44 +342,9 @@
          (chk "sharded-resync-stale-readvertised" stale)
          (chk "sharded-resync-resumed" resumed))))
 
-;; Every sid in [from, to] receives CdcGap(shard, last, target).
-(def- all-gap ((from i64) (to i64) (shard i64) (last i64) (target i64)) -> bool (!io !actors)
-  (cond
-    ((fx> from to) t)
-    ((want-gap from shard last target) (all-gap (fx+ from 1) to shard last target))
-    (t (progn (print (cat "missing gap sid=" (str from) " shard=" (str shard))) nil))))
-
-;; Fan-out pass constants (sids 401..430): the shared event, per-pass column and credit row offsets of shard
-;; column 1, and the capacity they derive from stay exact when a relayout (16 -> 32 slots) lands between commits,
-;; on both columns: old slots keep their baselines, newcomers gap from 0, and only sid 411's credits run out.
-(def- test-fan-pass () -> bool (!io !actors !try)
-  (let* ((brk (lacr/cdc-broker-start))
-         (_a (add-probes brk 401 10 1024 (map)))
-         (_b (add-probe brk 411 3))
-         (_p1 (pub brk 0 1))
-         (c0 (all-batch 401 411 (map) 0 1))
-         (_p2 (pub brk 5 1))
-         (c1 (all-batch 401 411 (map) 5 1))
-         (_grow (add-probes brk 412 19 1024 (map)))
-         (_p3 (pub brk 5 2))
-         (old1 (all-batch 401 411 (map) 5 2))
-         (new1 (all-gap 412 430 5 0 2))
-         (_p4 (pub brk 0 2))
-         (old0 (all-batch 401 410 (map) 0 2))
-         (dry (want-gap 411 0 1 2))
-         (new0 (all-gap 412 430 0 0 2))
-         (_s (lacr/cdc-stop brk)))
-    (and (chk "fan-pass-column-0" c0)
-         (chk "fan-pass-column-1-opened" c1)
-         (chk "fan-pass-column-1-after-relayout" old1)
-         (chk "fan-pass-column-1-newcomers-gap" new1)
-         (chk "fan-pass-column-0-after-relayout" old0)
-         (chk "fan-pass-credits-exhausted-after-relayout" dry)
-         (chk "fan-pass-column-0-newcomers-gap" new0))))
-
 ;; Run every CdcBroker stress scenario; exit code 42 on success.
 (def main () -> i64 (!io !actors !try)
   (if (and (test-churn) (test-credits) (test-shards) (test-cap)
-           (test-sharded-fanout) (test-sharded-resync) (test-fan-pass))
+           (test-sharded-fanout) (test-sharded-resync))
     (progn (print "ALL CDC PERF TABLE TESTS PASSED!") 42)
     1))

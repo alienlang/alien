@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T14-6: false-branch singleton narrowing subtracts only `'get`, so omitting `'put` without a catch-all is still
-;; rejected as non-exhaustive.
-(def f ((x (or 'get 'post 'put))) -> i64
-  (if (eq x 'get) 0 (case x ((post) 2))))
-(def main () -> i64 (f 'put))

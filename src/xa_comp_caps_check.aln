@@ -977,11 +977,6 @@
                    (cond
                      ((or (equal bhn "error") (equal bhn "__xa_contract_fail"))
                       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state))
-                     ((and (equal argc 2) (equal bhn "vec-make"))
-                      (xa-uq-eval-fn-args (list (car args)) 0 nil nil env dead uid
-                        (cons (list 'vmk-init (nth 1 args) env) kstk) state))
-                     ((xa-uq-apply-vec-p bhn args env state)
-                      (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh "vec") kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
@@ -1003,48 +998,6 @@
                                              (xa-uq-chk-quote-fn (car args) env state)
                                              t)))
                                 (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))))))))))))))))))
-
-;; `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
-;; function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
-;; spread list's elements are shared values (a list never holds a live `!T` handle), so the result is a fresh `!vec`.
-(def xa-uq-apply-vec-p (bhn args env state)
-  (and (equal bhn "apply") (pairp args) (pairp (cdr args)) (symbolp (car args))
-       (let ((fnm (str (car args))))
-         (or (equal fnm "__xa_b_vec")
-             (and (equal fnm "vec")
-                  (null (xa-sb-has-p fnm (xa-uq-env-vars env)))
-                  (null (xa-sb-get-val fnm (nth 0 state)))
-                  (null (xa-sb-has-p fnm (nth 2 state))))))))
-
-;; True when `e` is a direct call of a builtin fresh constructor (`vec`, `vec-make`, `(apply vec ...)`, `make-map`,
-;; `*-vec-make` ...) no local or user function shadows: a plain-typed fresh value nobody else names, which a
-;; vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
-(def xa-uq-plain-fresh-call-p (e env state)
-  (and (pairp e) (symbolp (car e)) (not (null (car e)))
-       (let* ((hn (str (car e)))
-              (bhn (xa-bi-name hn))
-              (args (cdr e))
-              (argc (xa-list-len args)))
-         (and (or (xa-bi-alias-p hn)
-                  (and (null (xa-sb-has-p hn (xa-uq-env-vars env))) (null (xa-sb-get-val hn (nth 0 state)))))
-              (or (not (null (xa-uq-fresh-prod-type bhn argc)))
-                  (and (equal argc 2) (equal bhn "vec-make"))
-                  (xa-uq-apply-vec-p bhn args env state))))))
-
-;; `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
-;; unique variable, an update of one or a `-> !T` call), since every one of the n slots would alias that unique
-;; handle, and return a fresh `!vec` (`vmk-chk`). A direct builtin fresh-constructor fill stays allowed.
-(def xa-uq-cont-vmk (kind fr val dead uid rem state)
-  (cond
-    ((eq kind 'vmk-init)
-     (let ((c (xa-uq-consume-any val (nth 2 fr) dead (nth 3 state)))
-           (plain (xa-uq-plain-fresh-call-p (nth 1 fr) (nth 2 fr) state)))
-       (xa-uq-eval (nth 1 fr) nil (nth 2 fr) (cdr c) uid (cons (list 'vmk-chk (nth 2 fr) plain) rem) state)))
-    ((and (pairp val) (or (eq (car val) 'uvar) (and (eq (car val) 'ufresh) (null (nth 2 fr)))))
-     (error (cat "Uniqueness error: vec-make cannot replicate unique value !" (cat (str (nth 1 val)) " into every slot"))))
-    (t
-     (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
-       (xa-uq-cont (list 'ufresh "vec") (cdr c) uid rem state)))))
 
 ;; Evaluates in-place container updaters (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`),
 ;; consuming the target and propagating `'ufresh`.
@@ -1300,7 +1253,6 @@
             (v0 (car c))
             (resbase (if (and (pairp v0) (eq (car v0) 'ufresh)) (xa-uq-upd-result-base hn (nth 1 v0)) nil)))
        (xa-uq-eval-fn-args rest 0 nil nil env (cdr c) uid (cons (list 'upd-cmpd-done resbase) rem) state)))
-    ((or (eq kind 'vmk-init) (eq kind 'vmk-chk)) (xa-uq-cont-vmk kind fr val dead uid rem state))
     (t
      (let ((resbase (nth 1 fr)))
        (xa-uq-cont (if (null resbase) 'shared (list 'ufresh resbase)) dead uid rem state)))))

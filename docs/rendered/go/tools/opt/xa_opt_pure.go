@@ -224,8 +224,6 @@ func xaoPureOpP(sym any) any {
 		return true
 	case alSym("vec"):
 		return true
-	case alSym("vec-make"):
-		return true
 	case alSym("car"):
 		return true
 	case alSym("cdr"):
@@ -267,8 +265,6 @@ func xaoPureOpP(sym any) any {
 	case alSym("f64>"):
 		return true
 	case alSym("f64="):
-		return true
-	case alSym("f64-vec-make"):
 		return true
 	case alSym("f32-vec-make"):
 		return true
@@ -1199,9 +1195,10 @@ func xaoRefinePredsP(ps any) bool {
 }
 
 // A refinement binder names the refined value itself, so it must be a fresh plain symbol: `t`, an effect sigil, a
-// qualified name, a builtin type name or a declared nominal `struct`/`data` name would make the form an ordinary
-// applied type instead. Type aliases are per-declaration and do not block binders in other aliases, so
-// `(type P (i64 p (>= p 1)))` and `(type Q (i64 p (<= p 10)))` coexist cleanly.
+// qualified name or a builtin type name would make the form an ordinary applied type instead. The binder may
+// shadow only the declaration whose own target is being read right now, which `visiting` carries: in
+// `(type P (int p (>= p 0)))` the reader folds `P` and `p` to one name, and inside the predicate that name is the
+// refined value, exactly as alien-verify and alien-lean read it. Shadowing any OTHER declared name stays rejected.
 // local
 func xaoRefineBinderP(b any, curAl any, visiting any) bool {
 	return (alTruthy(xaoNonNilSymP(b)) &&
@@ -1214,10 +1211,7 @@ func xaoRefineBinderP(b any, curAl any, visiting any) bool {
 				(!(alEqual(s, "_"))) &&
 				(!alTruthy(xaoBuiltinTypeNameP(s))) &&
 				(!alTruthy(xaoBuiltinTypeCtorP(s))) &&
-				((curAl == nil) ||
-					(!(alHas(curAl, s))) ||
-					(!(alEq(alAt(alGet(curAl, s), 0), alSym("nominal")))) ||
-					((!(visiting == nil)) && alHas(visiting, s))))
+				((curAl == nil) || (!(alHas(curAl, s))) || ((!(visiting == nil)) && alHas(visiting, s))))
 		}()))
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 134 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -747,7 +747,7 @@ function xaAirLUniqSymBase(e, env, st) {
 function xaAirLUniqFreshBase(bn, argc) {
   if (((argc === 1n) && al_equal(bn, "strbuf-new"))) {
     return "strbuf";
-  } else if ((al_equal(bn, "vec") || ((argc === 2n) && al_equal(bn, "vec-make")))) {
+  } else if (al_equal(bn, "vec")) {
     return "vec";
   } else if (((al_equal(bn, "make-map") || al_equal(bn, "map")) && (argc === 0n))) {
     return "map";
@@ -858,53 +858,11 @@ function xaAirLUniqExprBase(e, env, st) {
         return fp;
       } else if ((ui >= 0n)) {
         return xaAirLUniqExprBase(nth(ui, args), env, st);
-      } else if (al_truthy(xaAirLApplyVecP(bn, args, env, st))) {
-        return "vec";
       } else {
         return null;
       }
     }
   }
-}
-
-/**
- * `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
- * shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.
- */
-function xaAirLApplyVecP(bn, args, env, st) {
-  return (
-    al_equal(bn, "apply")
-      ? (
-        pairp(args)
-          ? (
-            pairp(tail(args))
-              ? (
-                symbolp(head(args))
-                  ? (
-                    (!(head(args) === null))
-                      ? (() => {
-                        const fnm = symbolToString(head(args));
-                        return (
-                          al_equal(fnm, "__xa_b_vec") ||
-                          (
-                            al_equal(fnm, "vec") &&
-                            (
-                              al_bool((!(al_truthy(xaSbHasP(fnm, env))))) &&
-                              al_bool((!(al_truthy(xaSbHasP(fnm, xaAirLStFnsigs(st))))))
-                            )
-                          )
-                        );
-                      })()
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      )
-      : null
-  );
 }
 
 /**

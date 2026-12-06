@@ -561,8 +561,7 @@ func xalContractIntList(xs any, vt any, tsigs any, tenv any, wrapFn any, acc any
 
 // Translates an Alien expression inside a contract (`requires`/`ensures`/`decreases`) and taints untrusted bools.
 func xalContractTerm(expr any, vt any, tsigs any, tenv any, expectedK any) any {
-	ek := xalStripUtd(expectedK)
-	return xalOptCoerceRes(xalTaintResult(expr, tsigs, xalContractTermCore(expr, vt, tsigs, tenv, ek)), ek)
+	return xalTaintResult(expr, tsigs, xalContractTermCore(expr, vt, tsigs, tenv, xalStripUtd(expectedK)))
 }
 
 // Verify argument kinds and emit the selected ADT constructor.
@@ -1125,19 +1124,12 @@ func xalContractTermU8Vectors(hd any, args any, len_2 any, vt any, tsigs any, te
 func xalContractTermControl(hd any, args any, len_2 any, vt any, tsigs any, tenv any, expectedK any, vmap any, sop any, smap any, dmap any) any {
 	if (alEq(hd, alSym("null")) && (len_2 == 1)) {
 		r := xalContractTerm(alHead(args), vt, tsigs, tenv, nil)
-		if (r == nil) {
-			return nil
-		} else if alTruthy(xalListKindP(alHead(r))) {
+		if ((!(r == nil)) && alTruthy(xalListKindP(alHead(r)))) {
 			return alCons(alSym("bool"), alCat("(", alTail(r), ").isEmpty"))
-		} else if alTruthy(xalOptKindP(alHead(r))) {
-			return alCons(alSym("bool"), alCat("(", alTail(r), ").isNone"))
 		} else {
 			return nil
 		}
-	} else if ((alEq(hd, alSym("length")) ||
-			alEq(hd, alSym("len")) ||
-			alEq(hd, alSym("string-length")) ||
-			alEq(hd, alSym("vec-len"))) &&
+	} else if ((alEq(hd, alSym("length")) || alEq(hd, alSym("len")) || alEq(hd, alSym("string-length"))) &&
 		(len_2 == 1)) {
 		r := xalContractTerm(alHead(args), vt, tsigs, tenv, nil)
 		if (r == nil) {
@@ -1145,8 +1137,6 @@ func xalContractTermControl(hd any, args any, len_2 any, vt any, tsigs any, tenv
 		} else if (alTruthy(xalnTagP(r, alSym("str"))) &&
 			(alEq(hd, alSym("len")) || alEq(hd, alSym("string-length")))) {
 			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").utf8ByteSize)"))
-		} else if (alEq(hd, alSym("vec-len")) && alEq(alHead(r), alSym("bvec"))) {
-			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
 		} else if (((alEq(hd, alSym("length")) || alEq(hd, alSym("len"))) && alTruthy(xalListKindP(alHead(r)))) ||
 			(alEq(hd, alSym("len")) && alTruthy(xalTypedVecLenKindP(alHead(r))))) {
 			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
@@ -1155,56 +1145,28 @@ func xalContractTermControl(hd any, args any, len_2 any, vt any, tsigs any, tenv
 		}
 	} else if (alEq(hd, alSym("if")) && (len_2 == 3)) {
 		condE := nth(0, args)
-		ov := xalOptIfVar(condE, vt)
-		if (!(ov == nil)) {
-			v := alAt(ov, 0)
-			ik := alAt(ov, 1)
-			nullThen := alAt(ov, 2)
-			lv := xalContractVar(v, vt)
-			eNone := func() any { if alTruthy(nullThen) { return nth(1, args) }; return nth(2, args) }()
-			eSome := func() any { if alTruthy(nullThen) { return nth(2, args) }; return nth(1, args) }()
-			vtSome := alPut(vt, v, ik)
-			rn0 := xalContractTerm(eNone, vt, tsigs, tenv, expectedK)
-			expS := func() any {
-				if (!(expectedK == nil)) {
-					return expectedK
-				} else if (rn0 == nil) {
-					return nil
-				} else {
-					return alHead(rn0)
-				}
-			}()
-			rs := xalContractTerm(eSome, vtSome, tsigs, tenv, expS)
-			rn := func() any { if ((rn0 == nil) && (!(rs == nil)) && (expectedK == nil)) { return xalContractTerm(eNone, vt, tsigs, tenv, alHead(rs)) }; return rn0 }()
-			if ((!(rn == nil)) && (!(rs == nil)) && (!(xalKindJoin(alHead(rn), alHead(rs)) == nil))) {
-				return alCons(xalKindJoin(alHead(rn), alHead(rs)), alCat("(match ", lv, " with | none => ", alTail(rn), " | some ", lv, " => ", alTail(rs), ")"))
-			} else {
+		pc := xalContractProp(condE, vt, tsigs, tenv)
+		vtT := xalVtAddNzFromPred(condE, vt)
+		vtF := xalVtAddNzFromPred([]any{alSym("not"), condE}, vt)
+		rt0 := xalContractTerm(nth(1, args), vtT, tsigs, tenv, expectedK)
+		expB := func() any {
+			if (!(expectedK == nil)) {
+				return expectedK
+			} else if (rt0 == nil) {
 				return nil
+			} else {
+				return alHead(rt0)
 			}
+		}()
+		rf := xalContractTerm(nth(2, args), vtF, tsigs, tenv, expB)
+		rt := func() any { if ((rt0 == nil) && (!(rf == nil)) && (expectedK == nil)) { return xalContractTerm(nth(1, args), vtT, tsigs, tenv, alHead(rf)) }; return rt0 }()
+		if ((!(pc == nil)) &&
+			(!(rt == nil)) &&
+			(!(rf == nil)) &&
+			(!(xalKindJoin(alHead(rt), alHead(rf)) == nil))) {
+			return alCons(xalKindJoin(alHead(rt), alHead(rf)), alCat("(if _h : ", pc, " then ", alTail(rt), " else ", alTail(rf), ")"))
 		} else {
-			pc := xalContractProp(condE, vt, tsigs, tenv)
-			vtT := xalVtAddNzFromPred(condE, vt)
-			vtF := xalVtAddNzFromPred([]any{alSym("not"), condE}, vt)
-			rt0 := xalContractTerm(nth(1, args), vtT, tsigs, tenv, expectedK)
-			expB := func() any {
-				if (!(expectedK == nil)) {
-					return expectedK
-				} else if (rt0 == nil) {
-					return nil
-				} else {
-					return alHead(rt0)
-				}
-			}()
-			rf := xalContractTerm(nth(2, args), vtF, tsigs, tenv, expB)
-			rt := func() any { if ((rt0 == nil) && (!(rf == nil)) && (expectedK == nil)) { return xalContractTerm(nth(1, args), vtT, tsigs, tenv, alHead(rf)) }; return rt0 }()
-			if ((!(pc == nil)) &&
-				(!(rt == nil)) &&
-				(!(rf == nil)) &&
-				(!(xalKindJoin(alHead(rt), alHead(rf)) == nil))) {
-				return alCons(xalKindJoin(alHead(rt), alHead(rf)), alCat("(if _h : ", pc, " then ", alTail(rt), " else ", alTail(rf), ")"))
-			} else {
-				return nil
-			}
+			return nil
 		}
 	} else if ((alEq(hd, alSym("let")) || alEq(hd, alSym("par-let")) || alEq(hd, alSym("let*"))) &&
 		(len_2 >= 2) &&
@@ -1267,11 +1229,7 @@ func xalContractTermCore(expr any, vt any, tsigs any, tenv any, expectedK any) a
 	} else if alEq(expr, true) {
 		return alCons(alSym("bool"), "true")
 	} else if (expr == nil) {
-		if alTruthy(xalOptKindP(expectedK)) {
-			return alCons(expectedK, alCat("(none : ", xalKindLeanType(expectedK), ")"))
-		} else {
-			return alCons(alSym("bool"), "false")
-		}
+		return alCons(alSym("bool"), "false")
 	} else if stringp(expr) {
 		return alCons(alSym("str"), xalLeanStr(expr))
 	} else if (!(xalT12SymlitName(expr) == nil)) {
@@ -1601,32 +1559,15 @@ func xalContractProp(expr any, vt any, tsigs any, tenv any) any {
 			}
 		} else if (alEq(hd, alSym("if")) && (len_2 == 3)) {
 			condE := nth(0, args)
-			ov := xalOptIfVar(condE, vt)
-			if (!(ov == nil)) {
-				v := alAt(ov, 0)
-				ik := alAt(ov, 1)
-				nullThen := alAt(ov, 2)
-				lv := xalContractVar(v, vt)
-				eNone := func() any { if alTruthy(nullThen) { return nth(1, args) }; return nth(2, args) }()
-				eSome := func() any { if alTruthy(nullThen) { return nth(2, args) }; return nth(1, args) }()
-				pn := xalContractProp(eNone, vt, tsigs, tenv)
-				ps := xalContractProp(eSome, alPut(vt, v, ik), tsigs, tenv)
-				if ((!(pn == nil)) && (!(ps == nil))) {
-					return alCat("(match ", lv, " with | none => ", pn, " | some ", lv, " => ", ps, ")")
-				} else {
-					return nil
-				}
+			pc := xalContractProp(condE, vt, tsigs, tenv)
+			vtT := xalVtAddNzFromPred(condE, vt)
+			vtF := xalVtAddNzFromPred([]any{alSym("not"), condE}, vt)
+			pt := xalContractProp(nth(1, args), vtT, tsigs, tenv)
+			pf := xalContractProp(nth(2, args), vtF, tsigs, tenv)
+			if ((!(pc == nil)) && (!(pt == nil)) && (!(pf == nil))) {
+				return alCat("(if _h : ", pc, " then ", pt, " else ", pf, ")")
 			} else {
-				pc := xalContractProp(condE, vt, tsigs, tenv)
-				vtT := xalVtAddNzFromPred(condE, vt)
-				vtF := xalVtAddNzFromPred([]any{alSym("not"), condE}, vt)
-				pt := xalContractProp(nth(1, args), vtT, tsigs, tenv)
-				pf := xalContractProp(nth(2, args), vtF, tsigs, tenv)
-				if ((!(pc == nil)) && (!(pt == nil)) && (!(pf == nil))) {
-					return alCat("(if _h : ", pc, " then ", pt, " else ", pf, ")")
-				} else {
-					return nil
-				}
+				return nil
 			}
 		} else {
 			rt := xalContractTerm(expr, vt, tsigs, tenv, alSym("bool"))
@@ -1948,7 +1889,6 @@ func xalDecAtom(expr any, vt any, tsigs any, tenv any) any {
 			alEq(k, alSym("u8vec")) ||
 			alEq(k, alSym("f32vec")) ||
 			alEq(k, alSym("f64vec")) ||
-			alEq(k, alSym("bvec")) ||
 			alTruthy(xalListKindP(k)) ||
 			(pairp(k) && alTruthy(xalnTagP(k, alSym("data"))))) {
 			return alCat("sizeOf ", s)
