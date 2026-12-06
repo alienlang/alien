@@ -5,8 +5,12 @@
 ;;; live-patch-encode-json. Each delivered patch is verified in the subscriber against an
 ;;; independently built expected JSON string and monotonic tx order. Each subscriber
 ;;; times its own verified delivery from the producer's monotonic start timestamp.
-;;; The CdcBroker caps subscribers at 1024 per broker, so subscribers are sharded at 1024
-;;; (5 shards for 5000); the Go bench partitions identically. Like the Go arm, acks are bare
+;;; The CdcBroker caps subscribers at 1024 per broker, and one broker actor fans out serially, so
+;;; subscribers are split evenly over max(ceil(n/1024), W) brokers, W being the scheduler worker
+;;; count (ALIEN_ACR_WORKERS, default 4): 4 brokers of 250 for 1000 and 5 of 1000 for 5000 at W=4.
+;;; Every subscriber is still its own actor with its own cdc-subscribe call. Disclosure: bench_w5_live.go still
+;;; splits at 1024 per broker (one broker for 1000), so W5-1000 topologies differ until the Go arm splits the
+;;; same way (W5-5000 uses 5 brokers in both). Like the Go arm, acks are bare
 ;;; integers, the digest input and timings are appended in place (presized buffers), and each
 ;;; subscriber churns a little scratch heap during setup so its first minor GC (old-generation
 ;;; creation) happens before timing; after its stream it stays subscribed and idle until exit.
@@ -180,9 +184,35 @@
     (recv-match
       ((AckDigest r) (collect-loop shard (fx- left 1) (cons r res) mainp)))))
 
-;; Partition subscriptions at the real broker's 1024-subscriber cap.
-(def- broker-count ((n i64)) -> i64
-  (if (fx<= n 1024) 1 (fx+ (fx/ (fx- n 1) 1024) 1)))
+;; Start of the value of NUL-separated environ entry key=... at or after pos, or -1 when absent.
+(def- environ-find ((txt str) (pos i64) (key str)) -> i64
+  (if (fx>= pos (len txt))
+    -1
+    (let ((nul (bytes-find-byte txt pos 0)))
+      (cond
+        ((string-eq-at txt pos key) (fx+ pos (len key)))
+        ((fx< nul 0) -1)
+        (t (environ-find txt (fx+ nul 1) key))))))
+
+;; Scheduler worker count W from ALIEN_ACR_WORKERS in /proc/self/environ (clamped to 1..16), else 4.
+(def- sched-workers () -> i64 (!io !fs-ro !try)
+  (let* ((tr (xa-try (lambda () -> str (read-file "/proc/self/environ"))))
+         (txt (if (eq (at tr 0) 'ok) (at tr 1) ""))
+         (v (environ-find txt 0 "ALIEN_ACR_WORKERS="))
+         (end (if (fx< v 0) -1 (bytes-find-byte txt v 0)))
+         (w (if (fx< v 0) -1 (parse-first-int txt v (if (fx< end 0) (len txt) end) 0 nil))))
+    (cond ((fx< w 1) 4) ((fx> w 16) 16) (t w))))
+
+;; Broker count: enough for the real broker's 1024-subscriber cap, and at least one per scheduler worker so the
+;; serial per-broker fan-out runs on every worker (never more brokers than subscribers).
+(def- broker-count ((n i64) (w i64)) -> i64
+  (let ((need (if (fx<= n 1024) 1 (fx+ (fx/ (fx- n 1) 1024) 1))))
+    (cond ((fx>= need w) need) ((fx< n w) n) (t w))))
+
+;; Ceiling of n / k: subscribers per broker for an even split over k brokers (never above 1024 for the broker-count
+;; k), and the broker count ceil(n / per) that leaves no broker empty (the last takes the remainder).
+(def- shard-size ((n i64) (k i64)) -> i64
+  (fx/ (fx+ n (fx- k 1)) k))
 
 ;; Wait until every shard reports ready, failing on any subscriber error or timeout.
 (def- wait-ready ((remaining i64)) -> bool !actors
@@ -193,22 +223,29 @@
       ((DoneBad sid why) (error (cat "w5: subscriber " (str sid) " failed: " why)))
       ((:after 30000) (error "w5: ready timeout")))))
 
-;; Wait until every shard reports commit tx done, failing on any error or timeout.
-(def- wait-tx ((remaining i64) (tx i64)) -> bool !actors
+;; Wait until every shard reports commit tx done, failing on any error or once deadline (monotonic ns, 30 s after
+;; the commit was published, like the Go arm's timer) passes. The wait runs in 20 ms slices: ACR's native main
+;; trims the shared message-node pool before any blocking wait of 50 ms or more, and doing that between every
+;; pair of commits would unmap the nodes the next commit's fan-out needs again (W5-5000: ~37k munmap calls).
+(def- wait-tx ((remaining i64) (tx i64) (deadline i64)) -> bool (!io !actors)
   (if (fx<= remaining 0)
     t
     (recv-match
-      ((DoneTx got) :when (fx= got tx) (wait-tx (fx- remaining 1) tx))
+      ((DoneTx got) :when (fx= got tx) (wait-tx (fx- remaining 1) tx deadline))
       ((DoneBad sid why) (error (cat "w5: subscriber " (str sid) " failed: " why)))
-      ((:after 30000) (error (cat "w5: commit " (str tx) " timeout"))))))
+      ((:after 20)
+       (if (fx>= (net/acr-monotonic-ns) deadline)
+         (error (cat "w5: commit " (str tx) " timeout"))
+         (wait-tx remaining tx deadline))))))
 
 ;; Bound in-flight work to one commit and carry timing metadata before the row bytes.
 (def- run-commits ((brokers (list (pid lacr/CdcCmd))) (nshards i64) (tx i64) (total i64)) -> bool (!io !actors)
   (if (fx> tx total)
     t
-    (let ((row (cat (bytes-u64 (net/acr-monotonic-ns)) "v-" (str tx))))
+    (let* ((t0 (net/acr-monotonic-ns))
+           (row (cat (bytes-u64 t0) "v-" (str tx))))
       (publish-all brokers tx 0 row)
-      (wait-tx nshards tx)
+      (wait-tx nshards tx (fx+ t0 30000000000))
       (run-commits brokers nshards (fx+ tx 1) total))))
 
 ;; Deliver the same single-row commit to every shard's subscriber partition.
@@ -265,28 +302,28 @@
     (let ((h (get digests sid)))
       (if (null h) (error "w5: missing subscriber digest") (checksum digests (fx- sid 1) (cons h parts))))))
 
-;; Spawn subscribers for one shard; sids are global (shard*1024 + local + 1).
-(def- spawn-shard-subs ((shard i64) (local i64) (size i64) (brk (pid lacr/CdcCmd))
+;; Spawn one subscriber actor per sid of a shard; sids are global (base + local + 1), so 1..n each appear once.
+(def- spawn-shard-subs ((shard i64) (base i64) (local i64) (size i64) (brk (pid lacr/CdcCmd))
                         (sink ShardSink) (mainp (pid BenchDone)) (total i64)) -> bool (!io !actors)
   (if (fx>= local size)
     t
-    (let ((sid (fx+ (fx+ (fx* shard 1024) local) 1)))
+    (let ((sid (fx+ (fx+ base local) 1)))
       (progn
         (spawn (lambda () (sub-actor sid shard brk sink mainp total)) nil)
-        (spawn-shard-subs shard (fx+ local 1) size brk sink mainp total)))))
+        (spawn-shard-subs shard base (fx+ local 1) size brk sink mainp total)))))
 
-;; Spawn every subscriber across shards, in shard order.
-(def- spawn-all-subs ((shard i64) (nshards i64) (n i64) (brokers (list (pid lacr/CdcCmd)))
+;; Spawn every subscriber across shards of per subscribers each (the last takes the remainder), in shard order.
+(def- spawn-all-subs ((shard i64) (nshards i64) (n i64) (per i64) (brokers (list (pid lacr/CdcCmd)))
                       (sinks (list ShardSink)) (mainp (pid BenchDone)) (total i64)) -> bool (!io !actors)
   (if (fx>= shard nshards)
     t
-    (let* ((base (fx* shard 1024))
-           (size (if (fx< (fx- n base) 1024) (fx- n base) 1024))
+    (let* ((base (fx* shard per))
+           (size (if (fx< (fx- n base) per) (fx- n base) per))
            (brk (nth shard brokers))
            (sink (nth shard sinks)))
       (progn
-        (spawn-shard-subs shard 0 size brk sink mainp total)
-        (spawn-all-subs (fx+ shard 1) nshards n brokers sinks mainp total)))))
+        (spawn-shard-subs shard base 0 size brk sink mainp total)
+        (spawn-all-subs (fx+ shard 1) nshards n per brokers sinks mainp total)))))
 
 ;; CLI entrypoint: bench_w5_live -- <subscribers> <commits>, one summary line on stdout.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
@@ -297,11 +334,12 @@
       (progn (print-err "usage: bench_w5_live -- <subscribers:1..5000> <commits:1..256>") 1)
       (let* ((n n0)
              (commits c0)
-             (nshards (broker-count n))
+             (per (shard-size n (broker-count n (sched-workers))))
+             (nshards (shard-size n per))
              ((mainp (pid BenchDone)) (self))
              (brokers (build-brokers nshards nil))
-             (sinks (build-sinks nshards n mainp nil))
-             (_subs (spawn-all-subs 0 nshards n brokers sinks mainp commits))
+             (sinks (build-sinks nshards n per mainp nil))
+             (_subs (spawn-all-subs 0 nshards n per brokers sinks mainp commits))
              (_ready (wait-ready nshards))
              (t-start (net/acr-monotonic-ns))
              (_commits (run-commits brokers nshards 1 commits))
@@ -329,13 +367,14 @@
     (build-brokers (fx- nshards 1) (cons (lacr/cdc-broker-start) acc))))
 
 ;; Build per-shard ack aggregators and result collectors in shard order, each sized to its own shard.
-(def- build-sinks ((nshards i64) (n i64) (mainp (pid BenchDone)) (acc (list ShardSink))) -> (list ShardSink) !actors
+(def- build-sinks ((nshards i64) (n i64) (per i64) (mainp (pid BenchDone)) (acc (list ShardSink)))
+  -> (list ShardSink) !actors
   (if (fx<= nshards 0)
     acc
     (let* ((shard (fx- nshards 1))
-           (base (fx* shard 1024))
+           (base (fx* shard per))
            (rem (fx- n base))
-           (size (if (fx< rem 1024) rem 1024))
+           (size (if (fx< rem per) rem per))
            ((agg (pid i64)) (spawn (lambda () (agg-loop shard size 0 1 0 mainp)) nil))
            ((col (pid BenchAck)) (spawn (lambda () (collect-loop shard size nil mainp)) nil)))
-      (build-sinks (fx- nshards 1) n mainp (cons (make-shardsink agg col) acc)))))
+      (build-sinks (fx- nshards 1) n per mainp (cons (make-shardsink agg col) acc)))))
