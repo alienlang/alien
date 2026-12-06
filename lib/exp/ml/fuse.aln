@@ -1333,8 +1333,8 @@
       (let* ((n (car nodes))
              (idx (gr/mlnode-idx n))
              (kind (gr/mlnode-kind n))
-             (ln (if cuda-p (cr/layernorm-launch-spec n nmap) nil))
-             (widths (if cuda-p (cr/concat-launch-spec n nmap) nil)))
+             (ln (if (and cuda-p (not (has claimed idx))) (cr/layernorm-launch-spec n nmap) nil))
+             (widths (if (and cuda-p (not (has claimed idx))) (cr/concat-launch-spec n nmap) nil)))
         (cond
           ((pairp ln)
            (let ((ins (gr/mlnode-input-idxs n)))
@@ -1613,19 +1613,157 @@
                        (plan (make-fusedplan g (list st) (gr/graph-op-count g) 1 nil)))
                   (cons plan (cat "CPU_FUSED " (str rows) " " (str cols) " " (string-join code " ")))))))))))
 
+  ;; Remaps a list of node indices through an identity alias map.
+  (def- remap-alias-idxs ((idxs (list i64)) (amap any) (acc (list i64))) -> (list i64)
+    (if (null idxs)
+      (rev-any acc nil)
+      (let ((k (car idxs)))
+        (remap-alias-idxs (cdr idxs) amap (cons (get-or amap k k) acc)))))
+
+  ;; Returns the normalized non-negative concat axis for a concat MlNode.
+  (def- concat-norm-axis ((n gr/MlNode)) -> i64
+    (let ((a (car (gr/mlnode-attrs n)))
+          (r (length (gr/mlnode-shape n))))
+      (if (fx< a 0) (fx+ a r) a)))
+
+  ;; Drops zero-numel input indices from a concat operand list.
+  (def- filter-nonempty-idxs ((idxs (list i64)) (nv vec) (acc (list i64))) -> (list i64)
+    (if (null idxs)
+      (rev-any acc nil)
+      (let ((k (car idxs)))
+        (if (fx> (sh/shape-numel (gr/mlnode-shape (n-get nv k))) 0)
+          (filter-nonempty-idxs (cdr idxs) nv (cons k acc))
+          (filter-nonempty-idxs (cdr idxs) nv acc)))))
+
+  ;; Appends elements of xs in reverse onto acc for O(|xs|) flat concatenation.
+  (def- rev-push-idxs ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-push-idxs (cdr xs) (cons (car xs) acc))))
+
+  ;; Flattens nested same-axis, same-dtype concat inputs and drops zero-numel operands.
+  (def- flatten-concat-ins ((idxs (list i64)) (nv vec) (rmap any) (dt sym) (ax i64)
+                            (acc (list i64))) -> (list i64)
+    (if (null idxs)
+      (rev-any acc nil)
+      (let* ((k (car idxs))
+             (src (get-or rmap k (n-get nv k))))
+        (cond
+          ((and (eq (gr/mlnode-kind src) 'op) (eq (gr/mlnode-op src) 'concat)
+                (eq (gr/mlnode-dtype src) dt) (fx= (concat-norm-axis src) ax))
+           (flatten-concat-ins (cdr idxs) nv rmap dt ax
+                               (rev-push-idxs (gr/mlnode-input-idxs src) acc)))
+          ((fx> (sh/shape-numel (gr/mlnode-shape src)) 0)
+           (flatten-concat-ins (cdr idxs) nv rmap dt ax (cons k acc)))
+          (t (flatten-concat-ins (cdr idxs) nv rmap dt ax acc))))))
+
+  ;; Returns the aliased source idx when n is a shape/dtype-preserving identity copy or concat, else -1.
+  (def- identity-copy-src ((n gr/MlNode) (ins (list i64)) (nv vec) (rmap any)) -> i64
+    (if (not (eq (gr/mlnode-kind n) 'op))
+      -1
+      (let ((op (gr/mlnode-op n))
+            (sh (gr/mlnode-shape n))
+            (dt (gr/mlnode-dtype n)))
+        (cond
+          ((and (pairp ins) (null (cdr ins)))
+           (let* ((sidx (car ins))
+                  (src (get-or rmap sidx (n-get nv sidx))))
+             (if (and (equal sh (gr/mlnode-shape src)) (eq dt (gr/mlnode-dtype src))
+                      (or (eq op 'contiguous) (eq op 'reshape) (eq op 'expand) (eq op 'concat)
+                          (and (eq op 'slice) (fx= (gr/mlnode-offset n) 0)
+                               (equal (gr/mlnode-strides n) (gr/mlnode-strides src)))))
+               sidx -1)))
+          ((eq op 'concat)
+           (let ((ne (filter-nonempty-idxs ins nv nil)))
+             (if (and (pairp ne) (null (cdr ne)))
+               (let* ((sidx (car ne))
+                      (src (get-or rmap sidx (n-get nv sidx))))
+                 (if (and (equal sh (gr/mlnode-shape src)) (eq dt (gr/mlnode-dtype src)))
+                   sidx -1))
+               -1)))
+          (t -1)))))
+
+  ;; Rewrites nodes in topological order to bypass identity copies and flatten nested concats.
+  (def- rewrite-concat-copy-loop ((nodes (list gr/MlNode)) (nv vec) (cuda-p bool)
+                                  (amap any) (rmap any) (acc (list gr/MlNode))) -> (pair any (list gr/MlNode))
+    (if (null nodes)
+      (cons amap (rev-any acc nil))
+      (let* ((n (car nodes))
+             (idx (gr/mlnode-idx n))
+             (ins0 (remap-alias-idxs (gr/mlnode-input-idxs n) amap nil))
+             (ins1 (if (and (eq (gr/mlnode-kind n) 'op) (eq (gr/mlnode-op n) 'concat))
+                     (let ((flat (flatten-concat-ins ins0 nv rmap (gr/mlnode-dtype n) (concat-norm-axis n) nil)))
+                       (if (or (null flat) (and cuda-p (fx> (length flat) 8) (fx<= (length ins0) 8)))
+                         ins0 flat))
+                     ins0))
+             (id-src (identity-copy-src n ins1 nv rmap))
+             (n2 (gr/make-mlnode idx (gr/mlnode-id-lo n) (gr/mlnode-id-hi n) (gr/mlnode-kind n)
+                                 (gr/mlnode-op n) (gr/mlnode-dtype n) (gr/mlnode-shape n)
+                                 (gr/mlnode-strides n) (gr/mlnode-offset n) ins1
+                                 (gr/mlnode-attrs n) (gr/mlnode-const-tensor n))))
+        (if (fx>= id-src 0)
+          (rewrite-concat-copy-loop (cdr nodes) nv cuda-p (put amap idx id-src) (put rmap idx n2) (cons n2 acc))
+          (rewrite-concat-copy-loop (cdr nodes) nv cuda-p amap (put rmap idx n2) (cons n2 acc))))))
+
+  ;; Marks all nodes transitively reachable from worklist indices in live-set.
+  (def- mark-live-nodes ((work (list i64)) (nv vec) (live any)) -> any
+    (if (null work)
+      live
+      (let ((k (car work)))
+        (if (or (has live k) (not (n-has nv k)))
+          (mark-live-nodes (cdr work) nv live)
+          (mark-live-nodes (rev-push-idxs (gr/mlnode-input-idxs (n-get nv k)) (cdr work))
+                           nv (put live k t))))))
+
+  ;; Marks unreachable op nodes as pre-claimed so dead concats/copies emit zero steps.
+  (def- mark-dead-ops ((nodes (list gr/MlNode)) (live any) (claimed any)) -> any
+    (if (null nodes)
+      claimed
+      (let* ((n (car nodes))
+             (idx (gr/mlnode-idx n)))
+        (if (and (eq (gr/mlnode-kind n) 'op) (not (has live idx)))
+          (mark-dead-ops (cdr nodes) live (put claimed idx -1))
+          (mark-dead-ops (cdr nodes) live claimed)))))
+
+  ;; Filters nodes to those present in live-set so dead concats/copies do not inflate consumer counts.
+  (def- filter-live-nodes ((nodes (list gr/MlNode)) (live any) (acc (list gr/MlNode))) -> (list gr/MlNode)
+    (if (null nodes)
+      (rev-any acc nil)
+      (let ((n (car nodes)))
+        (filter-live-nodes (cdr nodes) live (if (has live (gr/mlnode-idx n)) (cons n acc) acc)))))
+
+  ;; Pure graph pre-pass eliminating identity copies/concats and flattening nested same-axis concats.
+  (def- fuse-concat-copy-graph ((g gr/MlGraph) (cuda-p bool)) -> (list any)
+    (let* ((nodes (gr/mlgraph-nodes g))
+           (nv (build-node-vec nodes))
+           (rw (rewrite-concat-copy-loop nodes nv cuda-p (map) (map) nil))
+           (amap (car rw))
+           (new-nodes (cdr rw))
+           (new-outs (remap-alias-idxs (gr/mlgraph-output-idxs g) amap nil))
+           (new-nv (build-node-vec new-nodes))
+           (live (mark-live-nodes new-outs new-nv (map)))
+           (dead-claimed (mark-dead-ops new-nodes live (map)))
+           (live-nodes (filter-live-nodes new-nodes live nil))
+           (new-g (gr/make-mlgraph (gr/mlgraph-name g) (gr/mlgraph-version g)
+                                   (gr/mlgraph-input-specs g) new-nodes new-outs
+                                   (gr/mlgraph-fast-math g) (gr/mlgraph-cache-key g))))
+      (list new-g dead-claimed live-nodes)))
+
   ;; Fuses the optimized graph and retains the op count from before backend-specific rewrites.
   (def- fuse-optimized-graph ((opt-g gr/MlGraph) (cuda-p bool) (unfused i64)) -> (pair sym any)
-    (let* ((nodes (gr/mlgraph-nodes opt-g))
+    (let* ((cc (fuse-concat-copy-graph opt-g cuda-p))
+           (g1 (nth 0 cc))
+           (claimed0 (nth 1 cc))
+           (live-nodes (nth 2 cc))
+           (nodes (gr/mlgraph-nodes g1))
            (n-total (length nodes))
            (nmap (build-node-vec nodes))
-           (counts (build-consumer-counts nodes n-total))
-           (out-set (build-output-set (gr/mlgraph-output-idxs opt-g) n-total))
-           (pat-res (match-patterns-loop (rev-any nodes nil) nmap counts out-set (map) (map) (map)))
+           (counts (build-consumer-counts live-nodes n-total))
+           (out-set (build-output-set (gr/mlgraph-output-idxs g1) n-total))
+           (pat-res (match-patterns-loop (rev-any nodes nil) nmap counts out-set claimed0 (map) (map)))
            (claimed1 (nth 0 pat-res))
            (pmap (nth 1 pat-res))
            (mg1 (nth 2 pat-res))
            (q1 (index-pattern-quotient (map-keys pmap) mg1 nmap (map) nil))
-           (users (index-node-users nodes))
+           (users (index-node-users live-nodes))
            (pw-res (find-pw-clusters-loop nodes users nmap counts out-set claimed1 (map) (car q1) (cdr q1)))
            (claimed2 (nth 0 pw-res))
            (pw-map (nth 1 pw-res))
@@ -1639,7 +1777,7 @@
             (let* ((steps (cdr sr))
                    (kernels (nth 1 res))
                    (launches (nth 2 res)))
-              (ok (make-fusedplan opt-g steps unfused launches kernels))))))))
+              (ok (make-fusedplan g1 steps unfused launches kernels))))))))
 
   ;; Optimizes and fuses portable RMSNorm, Softmax and pointwise regions of a captured graph.
   (def fuse-graph ((g gr/MlGraph)) -> (pair sym any)
