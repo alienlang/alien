@@ -2735,7 +2735,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_sketch_test.aln",
     "tests/exp_sketch_scale_test.aln",
     "tests/exp_mime_test.aln",
-    "tests/exp_mime_scale_test.aln"
+    "tests/exp_mime_scale_test.aln",
+    "tests/exp_cron_test.aln",
+    "tests/exp_cron_scale_test.aln"
   ];
   return append(
     srcFs,
@@ -2832,7 +2834,8 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-graphql-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graphql"]), envS, wd, null),
     xrtCmdJob("exp-asn1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), envS, wd, null),
     xrtCmdJob("exp-sketch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), envS, wd, null),
-    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null)
+    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null),
+    xrtCmdJob("exp-cron-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cron"]), envS, wd, null)
   ];
 }
 
