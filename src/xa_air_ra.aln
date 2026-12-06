@@ -509,7 +509,7 @@
 
 ;; Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools, plus the
 ;; register numbering the linear scan works in (slots 23..27: index -> name vector, name -> index map, caller-saved
-;; mask, and the nine candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
+;; mask, and the ten candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
 (def xa-air-ra-mk-target ((name str) (root xa-air-ra-reg-list) (rawsave xa-air-ra-reg-list) (scratch xa-air-ra-reg-list) (fp xa-air-ra-reg-list) (fpsave xa-air-ra-reg-list) (pinned xa-air-ra-reg-list) (reserved xa-air-ra-reg-list) (stack-align i64) (args xa-air-ra-reg-list) (rets xa-air-ra-reg-list)) -> vec
   (let* ((names (xa-append-fast root (xa-append-fast rawsave (xa-append-fast scratch (xa-append-fast fp fpsave)))))
          (_lim (if (fx> (xa-list-len names) 60) (error (cat "air-ra: more than 60 allocatable registers on " name)) nil))
@@ -522,7 +522,8 @@
                       (xa-append-fast (xa-append-fast scratch rawsave) root)
                       fpsave
                       (xa-append-fast fp fpsave)
-                      fp))
+                      fp
+                      (xa-append-fast root scratch)))
          (ipools (xa-air-ra-tgt-idx-pools pools idx-m nil)))
     (vec 'ra-target
       name
@@ -611,9 +612,9 @@
 (def xa-air-ra-tgt-reg-idx-map ((tgt vec)) (vec-ref tgt 24))
 ;; Accessor for the fixnum mask of the caller-saved registers (scratch and fp) a call or default safepoint clobbers.
 (def xa-air-ra-tgt-caller-mask ((tgt vec)) -> i64 (vec-ref tgt 25))
-;; Accessor for the nine candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
+;; Accessor for the ten candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
 (def xa-air-ra-tgt-idx-pools-vec ((tgt vec)) -> vec (vec-ref tgt 26))
-;; Accessor for the fixnum masks of the nine candidate pools.
+;; Accessor for the fixnum masks of the ten candidate pools.
 (def xa-air-ra-tgt-pool-mask-vec ((tgt vec)) -> vec (vec-ref tgt 27))
 
 ;; O(1) predicate testing whether a physical register belongs to the target's GC root class.
@@ -1677,3 +1678,82 @@
               (reach-rpo (cdr res0))
               (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks cold-v heads (car res0) reach-rpo)))
          all-rpo)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3b. Natural-Loop Nesting Depth (loop-weighted spill costs)
+;;; ----------------------------------------------------------------------------
+;;; A retreating edge `l -> h` of the linear block order (h at or before l) closes a loop with header h. The natural
+;;; loop of h holds h and every block reaching one of its latches without passing through h, and a block's nesting
+;;; depth is the number of distinct headers whose loop holds it: a loop with several latches (a tail-recursive loop
+;;; with several self calls) counts once, and an exit path laid out between a header and its last latch counts not at
+;;; all. The backward walk never climbs above its header in the order, which bounds it on irreducible flow, where a
+;;; retreating edge need not close a natural loop.
+
+;; Fills `pv[b]` with the position of block `b` in the order `ord` (from position `k`); ids outside `pv` are skipped.
+(def- xa-air-ra-ld-pos-fill (ord (k i64) (pv !i64-vec)) -> !i64-vec
+  (if (null ord)
+    pv
+    (let ((b (car ord)))
+      (xa-air-ra-ld-pos-fill (cdr ord) (fx+ k 1)
+        (if (and (fx>= b 0) (fx< b (i64-vec-len pv))) (i64-vec-set pv b k) pv)))))
+
+;; Conses the retreating edges `(h . b)` of block `b` (position `bp`) to its successors `succs` onto `acc`.
+(def xa-air-ra-ld-edges-succs (succs b bp posv n acc)
+  (if (null succs)
+    acc
+    (let ((s (car succs)))
+      (xa-air-ra-ld-edges-succs (cdr succs) b bp posv n
+        (if (and (fx>= s 0) (fx< s n) (fx>= (i64-vec-ref posv s) 0) (fx<= (i64-vec-ref posv s) bp))
+          (cons (cons s b) acc)
+          acc)))))
+
+;; Retreating edges `(header . latch)` of the blocks of `ord`, consed onto `acc`.
+(def xa-air-ra-ld-edges (ord blks posv n acc)
+  (if (null ord)
+    acc
+    (let ((b (car ord)))
+      (xa-air-ra-ld-edges (cdr ord) blks posv n
+        (xa-air-ra-ld-edges-succs (vec-ref (vec-ref blks b) 5) b (i64-vec-ref posv b) posv n acc)))))
+
+;; Conses the predecessor entries `pv[base + k]` for `k` in [k, e) (xa-air-ra-liv-preds-pv) onto `stk`.
+(def xa-air-ra-ld-preds (pv base k e stk)
+  (if (fx>= k e) stk (xa-air-ra-ld-preds pv base (fx+ k 1) e (cons (i64-vec-ref pv (fx+ base k)) stk))))
+
+;; Natural-loop walk of header `h` (position `hp`) over the vector `dm` (`dm[b]`: depth, `dm[n + b]`: the last
+;; header walk that reached b, plus one): pops `stk`, and a block first reached in this walk, not above h in the
+;; order, gains one depth level and, unless it is h, pushes its predecessors (table `pv`).
+(def- xa-air-ra-ld-walk (stk (h i64) (hp i64) posv pv (n i64) (dm !i64-vec)) -> !i64-vec
+  (if (null stk)
+    dm
+    (let ((b (car stk)))
+      (if (or (fx= (i64-vec-ref dm (fx+ n b)) (fx+ h 1)) (fx< (i64-vec-ref posv b) hp))
+        (xa-air-ra-ld-walk (cdr stk) h hp posv pv n dm)
+        (let ((d (i64-vec-ref dm b)))
+          (xa-air-ra-ld-walk
+            (if (fx= b h) (cdr stk) (xa-air-ra-ld-preds pv (fx* 2 n) (xa-air-ra-lp-start pv b) (i64-vec-ref pv b) (cdr stk)))
+            h hp posv pv n
+            (i64-vec-set (i64-vec-set dm (fx+ n b) (fx+ h 1)) b (fx+ d 1))))))))
+
+;; The leading latches of header `h` in the header-sorted edges `hl`, consed onto `acc`: `(latches . rest)`.
+(def xa-air-ra-ld-latches (hl h acc)
+  (if (and (pairp hl) (fx= (car (car hl)) h))
+    (xa-air-ra-ld-latches (cdr hl) h (cons (cdr (car hl)) acc))
+    (cons acc hl)))
+
+;; One natural-loop walk per header of the header-sorted retreating edges `hl`, started from its latches.
+(def- xa-air-ra-ld-groups (hl posv pv (n i64) (dm !i64-vec)) -> !i64-vec
+  (if (null hl)
+    dm
+    (let* ((h (car (car hl)))
+           (g (xa-air-ra-ld-latches hl h (list h))))
+      (xa-air-ra-ld-groups (cdr g) posv pv n (xa-air-ra-ld-walk (car g) h (i64-vec-ref posv h) posv pv n dm)))))
+
+;; Natural-loop nesting depth of every block of `blks` laid out in `ord`: an i64-vec whose slot b is block b's depth
+;; (the slots past the block count are walk scratch), or nil when the order has no retreating edge (no loop).
+(def xa-air-ra-loop-depths (ord blks)
+  (let* ((n (vec-len blks))
+         (posv (xa-air-ra-ld-pos-fill ord 0 (i64-vec-make n -1)))
+         (hl (xa-air-ra-ld-edges ord blks posv n nil)))
+    (if (null hl)
+      nil
+      (xa-air-ra-ld-groups (xa-air-ra-sort-car hl) posv (xa-air-ra-liv-preds-pv blks n) n (i64-vec-make (fx* 2 n) 0)))))
