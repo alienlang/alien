@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 13 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 16 fns, 0 structs | 4 effectful]
 // effects: sys-exec=2
 package alien
 
@@ -242,6 +242,65 @@ func xarStSkMobileSrc() string {
 	return alCat("(struct State (count i64))\n", ";; Start the counter at zero on a fresh app instance.\n", "(def init () -> State (make-State 0))\n", ";; Increment only on the counter button's committed tap binding.\n", "(def update ((s State) (ev Event))\n", "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n", ";; Keep widget identities stable.\n", "(def view ((s State))\n", "  (let ((st (make-style -1 -1 0 16))\n", "        (button-style (make-style 1536 704 0 0)))\n", "    (v-vstack 1 st\n", "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n", "           (v-button 3 button-style \"Increment\" 1)))))\n")
 }
 
+// Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
+// local
+func xarStSkRegressSrc() string {
+	return alCat("(struct Pt (x i64) (y i64))\n", "(data (Res a) (Ok (v a)) (Err (v a)))\n", "(module m\n", "  (data Color (Red) (Blue))\n", "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n", "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n", "(def pair-guard ((p (pair i64 i64))) -> i64\n", "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n", "(def pt-guard ((pt Pt)) -> i64\n", "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n", "(def unwrap-or ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) v)))\n", "(def unwrap-or-pos ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n", "(def greet ((flag bool)) -> str\n", "  (cat (if flag \"yes\" \"no\") \"!\"))\n", "(def str-lens ((s str) (arr (vec i64))) -> i64\n", "  (let ((s2 (cat s \"!\"))\n", "        (t2 (sub s 0 1))\n", "        (n2 (str (len arr))))\n", "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n", "(def mut-demo ((n i64)) -> i64\n", "  (let ((acc 0) (step 1))\n", "    (let* ((i 0) (k 2))\n", "      (while (< i n)\n", "        (setq acc (+ acc step))\n", "        (setq i (+ i 1)))\n", "      (+ acc k))))\n", "(def color-code ((c m/Color)) -> i64\n", "  (match c (m/Red 1) (m/Blue 2)))\n", "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n")
+}
+
+// Verify Swift H1/H2/M7/M8/L1 regressions against the rendered regression fixture.
+// local
+func xarStSwiftRegressOk(s string) bool {
+	return (alTruthy(xarStSkBalancedP(s)) &&
+		alTruthy(xarHasAll(
+			s,
+			"if __match.0 > __match.1 {",
+			"if __match is Pt && (__match.x > 0 || __match.y > 0) {",
+			"case .ok(let v), .err(let v):\n        return v",
+			"case .ok(let v) where v > 0, .err(let v) where v > 0:",
+			"var acc = 0",
+			"let step = 1",
+			"var i = 0",
+			"let k = 2",
+			"    // !caps: !ffi\n    // extern-c:",
+			"    // export-c:",
+			"func dropRest(_: Int64, _: String...) -> Int64",
+		)) &&
+		(!(alTruthy(xarStrContainsP(s, "if a > b {")))) &&
+		(!(alTruthy(xarStrContainsP(s, "let v2")))) &&
+		(!(alTruthy(xarStrContainsP(s, "fatalError(\"non-exhaustive\")")))) &&
+		(!(alTruthy(xarStrContainsP(s, "_ _:")))))
+}
+
+// Verify Kotlin H2/H3/M6/M7/M8 regressions against the rendered regression fixture.
+// local
+func xarStKotlinRegressOk(s string) bool {
+	return (alTruthy(xarStSkBalancedP(s)) &&
+		alTruthy(xarHasAll(
+			s,
+			"is Res.Ok -> {\n            val v = x.v\n            return v",
+			"is Res.Err -> {\n            val v = x.v\n            return v",
+			"x is Res.Ok && x.v > 0L -> {",
+			"x is Res.Err && x.v > 0L -> {",
+			"(if (flag) \"yes\" else \"no\") + \"!\"",
+			"arr.size",
+			"s.length",
+			"s2.length",
+			"t2.length",
+			"n2.length",
+			"stringDowncase(s).length",
+			"var acc = 0L",
+			"val step = 1L",
+			"var i = 0L",
+			"val k = 2L",
+			"    // !caps: !ffi\n    // extern-c:",
+			"    // export-c:",
+		)) &&
+		(!(alTruthy(xarStrContainsP(s, "s.size")))) &&
+		(!(alTruthy(xarStrContainsP(s, "s2.size")))) &&
+		(!(alTruthy(xarStrContainsP(s, "error(\"non-exhaustive\")")))))
+}
+
 // Optional external `swiftc -parse` check; emits `[SKIP]` when `swiftc` is unavailable.
 // local
 // !caps: (!io !fs !exec)
@@ -284,10 +343,12 @@ func xarStSwift(td any) any {
 	csrc := xarStSkStandaloneSrc()
 	esrc := xarStSkEdgeSrc()
 	msrc := xarStSkMobileSrc()
+	rsrc := xarStSkRegressSrc()
 	cp := xarParseLisp(csrc)
 	ep := xarParseLisp(esrc)
 	mp := xarParseLisp(msrc)
-	if ((alHead(cp) == nil) || (alHead(ep) == nil) || (alHead(mp) == nil)) {
+	rp := xarParseLisp(rsrc)
+	if ((alHead(cp) == nil) || (alHead(ep) == nil) || (alHead(mp) == nil) || (alHead(rp) == nil)) {
 		return xarStReport("swift-renderer", nil, "self-test source parse error")
 	} else {
 		sw1, _d1, _s1, _e1, _l1 := xarRenderProgramSrc(csrc, alTail(cp), "swift", nil)
@@ -295,6 +356,7 @@ func xarStSwift(td any) any {
 		swAnn, _d3, _s3, _e3, _l3 := xarRenderProgramSrc(csrc, alTail(cp), "swift", true)
 		swEdge, _d4, _s4, _e4, _l4 := xarRenderProgramSrc(esrc, alTail(ep), "swift", nil)
 		swMob, _d5, _s5, _e5, _l5 := xarRenderProgramSrc(msrc, alTail(mp), "swift", nil)
+		swReg, _d6, _s6, _e6, _l6 := xarRenderProgramSrc(rsrc, alTail(rp), "swift", nil)
 		det := alEqual(sw1, sw2)
 		bal := alAnd(
 			xarStSkBalancedP(sw1),
@@ -307,36 +369,42 @@ func xarStSwift(td any) any {
 				)
 			},
 		)
-		coreOk := xarHasAll(
-			sw1,
-			"// Generated by alien-render --lang swift",
-			"/// Counter state struct.",
-			"struct State {",
-			"let count: Int64",
-			"indirect enum Tree {",
-			"case leaf(Int64)",
-			"case node(Tree, Tree)",
-			"enum Option<A> {",
-			"case none",
-			"case some(A)",
-			"typealias PosI64 = Int64 /* refine n: (> n 0) */",
-			"typealias OptUnion = Any? /* String | Int64 */",
-			"func `init`() -> State {",
-			"return State(count: 0)",
-			"private func bump(_ s: State, _ delta: Int64) -> Int64 {",
-			"precondition(delta >= 0, \"requires contract failed\")",
-			"precondition(result >= 0, \"ensures contract failed\")",
-			"switch o {",
-			"case .none:",
-			"case .some(let v) where v > 0:",
-			"if flag {",
-			"if ({\n",
-			"// !caps: !io",
-			"_ `default`: Int64, _ `in`: Int64",
-			"[Int64]",
-			"[String: Int64]",
-			"(String, Int64)",
-			"-> Int64?",
+		coreOk := alAnd(
+			xarHasAll(
+				sw1,
+				"// Generated by alien-render --lang swift",
+				"/// Counter state struct.",
+				"struct State {",
+				"let count: Int64",
+				"indirect enum Tree {",
+				"case leaf(Int64)",
+				"case node(Tree, Tree)",
+				"enum Option<A> {",
+				"case none",
+				"case some(A)",
+				"typealias PosI64 = Int64 /* refine n: (> n 0) */",
+				"typealias OptUnion = Any? /* String | Int64 */",
+				"func `init`() -> State {",
+				"return State(count: 0)",
+				"private func bump(_ s: State, _ delta: Int64) -> Int64 {",
+				"precondition(delta >= 0, \"requires contract failed\")",
+				"precondition(result >= 0, \"ensures contract failed\")",
+				"switch o {",
+				"case .none:",
+				"case .some(let v) where v > 0:",
+				"if flag {",
+				"if ({\n",
+				"// !caps: !io",
+				"_ `default`: Int64, _ `in`: Int64",
+				"_: Int64",
+				"[Int64]",
+				"[String: Int64]",
+				"(String, Int64)",
+				"-> Int64?",
+			),
+			func() any {
+				return (!(alTruthy(xarStrContainsP(sw1, "_ _:"))))
+			},
 		)
 		edgeOk := xarHasAll(
 			swEdge,
@@ -349,6 +417,7 @@ func xarStSwift(td any) any {
 			"(s2 is State)",
 			"case \"a\", \"b\":",
 		)
+		regOk := xarStSwiftRegressOk(swReg)
 		annOk := xarStrContainsP(swAnn, "// Alien: (struct state (count i64))")
 		mobOk := xarHasAll(
 			swMob,
@@ -375,7 +444,12 @@ func xarStSwift(td any) any {
 								return alAnd(
 									edgeOk,
 									func() any {
-										return alAnd(annOk, func() any { return alAnd(mobOk, func() any { return toolOk }) })
+										return alAnd(
+											regOk,
+											func() any {
+												return alAnd(annOk, func() any { return alAnd(mobOk, func() any { return toolOk }) })
+											},
+										)
 									},
 								)
 							},
@@ -389,13 +463,14 @@ func xarStSwift(td any) any {
 			ok,
 			func() any {
 				if alTruthy(ok) {
-					return "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI balanced and deterministic"
+					return "swift struct/indirect-enum/switch-where/nested-pat/let/cond/lambda/private/effects/refinements/keywords/annotate/mobile-UI/regressions balanced and deterministic"
 				} else {
 					return xarStMFlags(
 						"det"(det),
 						"bal"(bal),
 						"core"(coreOk),
 						"edge"(edgeOk),
+						"reg"(regOk),
 						"ann"(annOk),
 						"mob"(mobOk),
 						"tool"(toolOk),
@@ -412,10 +487,12 @@ func xarStKotlin(td any) any {
 	csrc := xarStSkStandaloneSrc()
 	esrc := xarStSkEdgeSrc()
 	msrc := xarStSkMobileSrc()
+	rsrc := xarStSkRegressSrc()
 	cp := xarParseLisp(csrc)
 	ep := xarParseLisp(esrc)
 	mp := xarParseLisp(msrc)
-	if ((alHead(cp) == nil) || (alHead(ep) == nil) || (alHead(mp) == nil)) {
+	rp := xarParseLisp(rsrc)
+	if ((alHead(cp) == nil) || (alHead(ep) == nil) || (alHead(mp) == nil) || (alHead(rp) == nil)) {
 		return xarStReport("kotlin-renderer", nil, "self-test source parse error")
 	} else {
 		kt1, _d1, _s1, _e1, _l1 := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", nil)
@@ -423,6 +500,7 @@ func xarStKotlin(td any) any {
 		ktAnn, _d3, _s3, _e3, _l3 := xarRenderProgramSrc(csrc, alTail(cp), "kotlin", true)
 		ktEdge, _d4, _s4, _e4, _l4 := xarRenderProgramSrc(esrc, alTail(ep), "kotlin", nil)
 		ktMob, _d5, _s5, _e5, _l5 := xarRenderProgramSrc(msrc, alTail(mp), "kotlin", nil)
+		ktReg, _d6, _s6, _e6, _l6 := xarRenderProgramSrc(rsrc, alTail(rp), "kotlin", nil)
 		det := alEqual(kt1, kt2)
 		bal := alAnd(
 			xarStSkBalancedP(kt1),
@@ -479,6 +557,7 @@ func xarStKotlin(td any) any {
 			"(s2 is State)",
 			"\"a\", \"b\" -> {",
 		)
+		regOk := xarStKotlinRegressOk(ktReg)
 		annOk := xarStrContainsP(ktAnn, "// Alien: (struct state (count i64))")
 		mobOk := xarHasAll(
 			ktMob,
@@ -504,7 +583,12 @@ func xarStKotlin(td any) any {
 								return alAnd(
 									edgeOk,
 									func() any {
-										return alAnd(annOk, func() any { return alAnd(mobOk, func() any { return toolOk }) })
+										return alAnd(
+											regOk,
+											func() any {
+												return alAnd(annOk, func() any { return alAnd(mobOk, func() any { return toolOk }) })
+											},
+										)
 									},
 								)
 							},
@@ -518,13 +602,14 @@ func xarStKotlin(td any) any {
 			ok,
 			func() any {
 				if alTruthy(ok) {
-					return "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI balanced and deterministic"
+					return "kotlin data-class/sealed-interface/when/nested-pat/val/lambda/private/effects/refinements/keywords/dollar-escape/annotate/mobile-UI/regressions balanced and deterministic"
 				} else {
 					return xarStMFlags(
 						"det"(det),
 						"bal"(bal),
 						"core"(coreOk),
 						"edge"(edgeOk),
+						"reg"(regOk),
 						"ann"(annOk),
 						"mob"(mobOk),
 						"tool"(toolOk),

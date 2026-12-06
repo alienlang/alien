@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 68 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -743,6 +743,121 @@ def xar_kt_bool_expr_p(expr, env, stbl) -> bool:
     else:
         return None
 
+# Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings).
+def xar_kt_is_string_ty_p(ty: str) -> bool:
+    return (
+        True
+        if al_equal(ty, "String")
+        else (
+            al_or(string_eq_at(ty, 0, "String "), lambda: string_eq_at(ty, 0, "String?"))
+            if (al_len(ty) >= 7)
+            else None
+        )
+    )
+
+# Check whether a built-in Alien operation always returns a `String` in Kotlin.
+# local
+def xar_kt_str_builtin_p(hn: str) -> bool:
+    return (
+        al_equal(hn, "cat") or
+        (
+            al_equal(hn, "string-append") or
+            (
+                al_equal(hn, "str-cat") or
+                (
+                    al_equal(hn, "str") or
+                    (
+                        al_equal(hn, "sub") or
+                        (
+                            al_equal(hn, "substring") or
+                            (
+                                al_equal(hn, "slice") or
+                                (
+                                    al_equal(hn, "string-downcase") or
+                                    (
+                                        al_equal(hn, "string-upcase") or
+                                        (
+                                            al_equal(hn, "int->str") or
+                                            (
+                                                al_equal(hn, "f64->str") or
+                                                (
+                                                    al_equal(hn, "sym->str") or
+                                                    (
+                                                        al_equal(hn, "string-join") or
+                                                        (
+                                                            al_equal(hn, "bytes-concat") or
+                                                            (
+                                                                al_equal(hn, "string-trim") or
+                                                                (
+                                                                    al_equal(hn, "string-replace") or
+                                                                    (
+                                                                        al_equal(hn, "format-sexp") or
+                                                                        (al_equal(hn, "char->str") or (al_equal(hn, "read-file") or al_equal(hn, "read-line")))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Check whether an expression statically produces a Kotlin `String` (so `len` emits `.length` instead of `.size`).
+def xar_kt_str_expr_p(expr, env, stbl) -> bool:
+    if stringp(expr):
+        return True
+    elif symbolp(expr):
+        return (
+            (
+                lambda sm:
+                    (al_bool((not (sm is None))) and al_bool((xar_kt_env_lookup(str(expr), env, stbl) in sm)))
+            )(stbl.get("__kt_lstrs"))
+            if (not (stbl is None))
+            else None
+        )
+    elif (pairp(expr) and symbolp(head(expr))):
+        hn = str(head(expr))
+        args = tail(expr)
+        if ((xar_env_rmap(env).get(hn) is None) and al_truthy(xar_kt_str_builtin_p(hn))):
+            return True
+        elif (al_equal(hn, "quote") and pairp(args)):
+            return (stringp(head(args)) or symbolp(head(args)))
+        elif (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
+            return (xar_kt_str_expr_p(xar_list_last(args), env, stbl) if pairp(args) else None)
+        elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and
+            pairp(args) and
+            pairp(tail(args))):
+            return xar_kt_str_expr_p(xar_list_last(tail(args)), env, stbl)
+        elif (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) and
+            pairp(args) and
+            pairp(tail(args)) and
+            pairp(tail(tail(args)))):
+            return xar_kt_str_expr_p(xar_list_last(tail(tail(args))), env, stbl)
+        elif (al_equal(hn, "if") and (xar_proper_list_len(args) >= 3)):
+            return (
+                xar_kt_str_expr_p(head(tail(tail(args))), env, stbl)
+                if al_truthy(xar_kt_str_expr_p(head(tail(args)), env, stbl))
+                else None
+            )
+        elif (al_num_eq(xar_proper_list_len(args), 1) and
+            (not (xar_kt_prescan_lookup("__kt_saccs", hn, env, stbl) is None))):
+            return True
+        elif (not (xar_kt_prescan_lookup("__kt_sfns", hn, env, stbl) is None)):
+            return True
+        else:
+            return None
+    else:
+        return None
+
 # Render an expression in Kotlin boolean context using native `!`, `&&`, `||`, and `!= null` only for non-booleans.
 def xar_kt_render_cond(expr, env, stbl) -> str:
     hn = (str(head(expr)) if (pairp(expr) and symbolp(head(expr))) else "")
@@ -829,12 +944,13 @@ def xar_kt_render_cmp_chain(op: str, vals, acc) -> str:
     else:
         return xar_kt_render_cmp_chain(op, tail(vals), cons((head(vals) + " " + op + " " + head(tail(vals))), acc))
 
-# Render an infix operand in Kotlin, parenthesizing nested binary or conditional subexpressions.
+# Render an infix operand in Kotlin, parenthesizing nested binary or inline conditional subexpressions.
 # local
 def xar_kt_render_infix_arg(arg, env, stbl) -> str:
     s = xar_kt_render_expr(arg, env, stbl)
     if (pairp(arg) and
         symbolp(head(arg)) and
+        (not ((al_len(s) >= 5) and al_truthy(string_eq_at(s, 0, "run {")))) and
         al_truthy((
             lambda h:
                 (
@@ -1010,20 +1126,21 @@ def xar_kt_fmt_lambda_params(pnames, ptypes, acc) -> str:
 def xar_kt_render_lambda_expr(params, rest, env, stbl) -> str:
     _has_ret, _raw_ret, body = xar_split_defun_body(rest)
     pnames, ptypes, _hr, _preqs, _uniqs, env2 = xar_kt_bind_params(params, None, env, stbl)
+    stbl2 = xar_kt_record_param_types(pnames, ptypes, stbl)
     pstr = xar_kt_fmt_lambda_params(pnames, ptypes, None)
     hdr = ("" if (pnames is None) else (pstr + " ->"))
     b1 = ([None] if (body is None) else body)
     if ((tail(b1) is None) and (not al_truthy(xar_go_compound_form_p(head(b1))))):
-        es = xar_kt_render_expr(head(b1), env2, stbl)
+        es = xar_kt_render_expr(head(b1), env2, stbl2)
         if ((string_find(es, "\n", 0) < 0) and (al_wrap((al_len(hdr) + al_len(es))) <= 84)):
             if al_num_eq(al_len(hdr), 0):
                 return ("{ " + es + " }")
             else:
                 return ("{ " + hdr + " " + es + " }")
         else:
-            return ("{" + ("" if al_num_eq(al_len(hdr), 0) else (" " + hdr)) + "\n" + xar_kt_render_stmts(b1, "expr", 1, env2, stbl, None) + "}")
+            return ("{" + ("" if al_num_eq(al_len(hdr), 0) else (" " + hdr)) + "\n" + xar_kt_render_stmts(b1, "expr", 1, env2, stbl2, None) + "}")
     else:
-        return ("{" + ("" if al_num_eq(al_len(hdr), 0) else (" " + hdr)) + "\n" + xar_kt_render_stmts(b1, "expr", 1, env2, stbl, None) + "}")
+        return ("{" + ("" if al_num_eq(al_len(hdr), 0) else (" " + hdr)) + "\n" + xar_kt_render_stmts(b1, "expr", 1, env2, stbl2, None) + "}")
 
 # Render a Kotlin multi-value constructor (`Pair`, `Triple`, or `listOf`).
 def xar_kt_render_values_expr(vals) -> str:
@@ -1119,13 +1236,12 @@ def xar_kt_render_std_builtin(hn: str, args, n: int, env, stbl):
     elif (al_equal(hn, "null") and al_num_eq(n, 1)):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + " == null")
     elif (al_equal(hn, "string-append") or al_equal(hn, "cat") or al_equal(hn, "str-cat")):
-        vals = xar_kt_render_expr_list(args, env, stbl, None)
-        if (vals is None):
+        if (args is None):
             return "\"\""
-        elif (tail(vals) is None):
-            return head(vals)
+        elif (tail(args) is None):
+            return xar_kt_render_expr(head(args), env, stbl)
         else:
-            return string_join(vals, " + ")
+            return string_join(xar_kt_render_infix_args(args, env, stbl, None), " + ")
     elif (al_truthy(xar_str_eq2(hn, "str", "int->str")) and al_num_eq(n, 1)):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".toString()")
     elif (al_equal(hn, "int") and al_num_eq(n, 1)):
@@ -1164,7 +1280,7 @@ def xar_kt_render_std_builtin(hn: str, args, n: int, env, stbl):
         return (xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)) + ".length")
     elif (al_equal(hn, "len") and al_num_eq(n, 1)):
         a0 = head(args)
-        return (xar_kt_wrap_recv(xar_kt_render_expr(a0, env, stbl)) + (".length" if stringp(a0) else ".size"))
+        return (xar_kt_wrap_recv(xar_kt_render_expr(a0, env, stbl)) + (".length" if al_truthy(xar_kt_str_expr_p(a0, env, stbl)) else ".size"))
     elif ((al_equal(hn, "vec-len") or
             al_equal(hn, "map-len") or
             al_equal(hn, "length") or

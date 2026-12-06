@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 70 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -194,6 +194,49 @@ function xarSkSymCmt(names) {
     " | "
   );
   return (" /* " + xarSkSanitizeBlkCmt(joined) + " */");
+}
+
+/** Pre-scan an AST form list to collect every `(setq sym ...)` target symbol string into a map for mutability checks. */
+/** @returns {ReadonlyMap<unknown, unknown>} */
+function xarSkCollectMuts(forms, acc) {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const a = head(forms);
+    if (symbolp(a)) {
+      if (al_eq(a, sym("quote"))) {
+        return acc;
+      } else if ((al_eq(a, sym("setq")) && pairp(tail(forms)) && symbolp(head(tail(forms))))) {
+        const s = al_str(head(tail(forms)));
+        const acc1 = (acc.has(s) ? acc : mapPut(acc, s, true));
+        return xarSkCollectMuts(tail(tail(forms)), acc1);
+      } else {
+        return xarSkCollectMuts(tail(forms), acc);
+      }
+    } else if (pairp(a)) {
+      return xarSkCollectMuts(tail(forms), xarSkCollectMuts(a, acc));
+    } else {
+      return xarSkCollectMuts(tail(forms), acc);
+    }
+  }
+}
+
+/** Check whether a local symbol is mutated by `setq` in `scope-forms`, using `stbl[key]` as an O(1) fast-path filter. */
+/** @param {string} key @returns {boolean} */
+function xarSkSymMutP(sym_2, scopeForms, key, stbl) {
+  if ((!symbolp(sym_2))) {
+    return null;
+  } else {
+    const m = ((stbl === null) ? null : stbl.get(key));
+    if ((m === null)) {
+      return al_bool((xarSkCollectMuts(scopeForms, new Map())).has(al_str(sym_2)));
+    } else {
+      return (
+        al_bool(m.has(al_str(sym_2))) &&
+        al_bool((xarSkCollectMuts(scopeForms, new Map())).has(al_str(sym_2)))
+      );
+    }
+  }
 }
 
 /** Return the set of Swift reserved keywords escaped with backticks when used as identifiers. */

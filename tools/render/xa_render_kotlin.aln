@@ -519,6 +519,52 @@
          (t nil))))
     (t nil)))
 
+;; Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings).
+(def xar-kt-is-string-ty-p ((ty str)) -> bool
+  (or (equal ty "String")
+      (and (fx>= (len ty) 7)
+           (or (string-eq-at ty 0 "String ")
+               (string-eq-at ty 0 "String?")))))
+
+;; Check whether a built-in Alien operation always returns a `String` in Kotlin.
+(def- xar-kt-str-builtin-p ((hn str)) -> bool
+  (or (equal hn "cat") (equal hn "string-append") (equal hn "str-cat")
+      (equal hn "str") (equal hn "sub") (equal hn "substring") (equal hn "slice")
+      (equal hn "string-downcase") (equal hn "string-upcase")
+      (equal hn "int->str") (equal hn "f64->str") (equal hn "sym->str")
+      (equal hn "string-join") (equal hn "bytes-concat") (equal hn "string-trim")
+      (equal hn "string-replace") (equal hn "format-sexp") (equal hn "char->str")
+      (equal hn "read-file") (equal hn "read-line")))
+
+;; Check whether an expression statically produces a Kotlin `String` (so `len` emits `.length` instead of `.size`).
+(def xar-kt-str-expr-p (expr env stbl) -> bool
+  (cond
+    ((stringp expr) t)
+    ((symbolp expr)
+     (and (not (null stbl))
+          (let ((sm (get stbl "__kt_lstrs")))
+            (and (not (null sm)) (has sm (xar-kt-env-lookup (str expr) env stbl))))))
+    ((and (pairp expr) (symbolp (car expr)))
+     (let ((hn (str (car expr)))
+           (args (cdr expr)))
+       (cond
+         ((and (null (get (xar-env-rmap env) hn)) (xar-kt-str-builtin-p hn)) t)
+         ((and (equal hn "quote") (pairp args))
+          (or (stringp (car args)) (symbolp (car args))))
+         ((or (equal hn "progn") (equal hn "with-arena"))
+          (and (pairp args) (xar-kt-str-expr-p (xar-list-last args) env stbl)))
+         ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp args) (pairp (cdr args)))
+          (xar-kt-str-expr-p (xar-list-last (cdr args)) env stbl))
+         ((and (xar-str-eq2 hn "mv-let" "bind") (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+          (xar-kt-str-expr-p (xar-list-last (cddr args)) env stbl))
+         ((and (equal hn "if") (fx>= (xar-proper-list-len args) 3))
+          (and (xar-kt-str-expr-p (cadr args) env stbl) (xar-kt-str-expr-p (car (cddr args)) env stbl)))
+         ((and (fx= (xar-proper-list-len args) 1) (not (null (xar-kt-prescan-lookup "__kt_saccs" hn env stbl))))
+          t)
+         ((not (null (xar-kt-prescan-lookup "__kt_sfns" hn env stbl))) t)
+         (t nil))))
+    (t nil)))
+
 ;; Render an expression in Kotlin boolean context using native `!`, `&&`, `||`, and `!= null` only for non-booleans.
 (def xar-kt-render-cond (expr env stbl) -> str
   (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
@@ -571,10 +617,11 @@
     (xar-kt-render-cmp-chain op (cdr vals)
       (cons (cat (car vals) " " op " " (cadr vals)) acc))))
 
-;; Render an infix operand in Kotlin, parenthesizing nested binary or conditional subexpressions.
+;; Render an infix operand in Kotlin, parenthesizing nested binary or inline conditional subexpressions.
 (def- xar-kt-render-infix-arg (arg env stbl) -> str
   (let ((s (xar-kt-render-expr arg env stbl)))
     (if (and (pairp arg) (symbolp (car arg))
+             (not (and (fx>= (len s) 5) (string-eq-at s 0 "run {")))
              (let ((h (str (car arg))))
                (or (not (null (xar-kt-infix-op h)))
                    (xar-str-eq2 h "and" "or")
@@ -699,17 +746,18 @@
 (def- xar-kt-render-lambda-expr (params rest env stbl) -> str
   (bind (_has-ret _raw-ret body) (xar-split-defun-body rest)
     (bind (pnames ptypes _hr _preqs _uniqs env2) (xar-kt-bind-params params nil env stbl)
-      (let* ((pstr (xar-kt-fmt-lambda-params pnames ptypes nil))
+      (let* ((stbl2 (xar-kt-record-param-types pnames ptypes stbl))
+             (pstr (xar-kt-fmt-lambda-params pnames ptypes nil))
              (hdr (if (null pnames) "" (cat pstr " ->")))
              (b1 (if (null body) (list nil) body)))
         (if (and (null (cdr b1)) (not (xar-go-compound-form-p (car b1))))
-          (let ((es (xar-kt-render-expr (car b1) env2 stbl)))
+          (let ((es (xar-kt-render-expr (car b1) env2 stbl2)))
             (if (and (fx< (string-find es "\n" 0) 0) (fx<= (fx+ (len hdr) (len es)) 84))
               (if (fx= (len hdr) 0) (cat "{ " es " }") (cat "{ " hdr " " es " }"))
               (cat "{" (if (fx= (len hdr) 0) "" (cat " " hdr)) "\n"
-                   (xar-kt-render-stmts b1 "expr" 1 env2 stbl nil) "}")))
+                   (xar-kt-render-stmts b1 "expr" 1 env2 stbl2 nil) "}")))
           (cat "{" (if (fx= (len hdr) 0) "" (cat " " hdr)) "\n"
-               (xar-kt-render-stmts b1 "expr" 1 env2 stbl nil) "}"))))))
+               (xar-kt-render-stmts b1 "expr" 1 env2 stbl2 nil) "}"))))))
 
 ;; Render a Kotlin multi-value constructor (`Pair`, `Triple`, or `listOf`).
 (def xar-kt-render-values-expr (vals) -> str
@@ -773,8 +821,10 @@
     ((and (equal hn "not") (fx= n 1)) (xar-kt-render-cond (cons 'not args) env stbl))
     ((and (equal hn "null") (fx= n 1)) (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) " == null"))
     ((or (equal hn "string-append") (equal hn "cat") (equal hn "str-cat"))
-     (let ((vals (xar-kt-render-expr-list args env stbl nil)))
-       (cond ((null vals) "\"\"") ((null (cdr vals)) (car vals)) (t (string-join vals " + ")))))
+     (cond
+       ((null args) "\"\"")
+       ((null (cdr args)) (xar-kt-render-expr (car args) env stbl))
+       (t (string-join (xar-kt-render-infix-args args env stbl nil) " + "))))
     ((and (xar-str-eq2 hn "str" "int->str") (fx= n 1))
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".toString()"))
     ((and (equal hn "int") (fx= n 1))
@@ -803,7 +853,7 @@
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".length"))
     ((and (equal hn "len") (fx= n 1))
      (let ((a0 (car args)))
-       (cat (xar-kt-wrap-recv (xar-kt-render-expr a0 env stbl)) (if (stringp a0) ".length" ".size"))))
+       (cat (xar-kt-wrap-recv (xar-kt-render-expr a0 env stbl)) (if (xar-kt-str-expr-p a0 env stbl) ".length" ".size"))))
     ((and (or (equal hn "vec-len") (equal hn "map-len") (equal hn "length")
               (equal hn "i64-vec-len") (equal hn "f64-vec-len") (equal hn "i32-vec-len")
               (equal hn "f32-vec-len") (equal hn "u8-vec-len"))
