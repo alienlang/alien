@@ -328,6 +328,8 @@ pub fn xa_be_a64_rt_data_globals_base() -> Val {
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_proc_tab"],
         vec![sym("zeros"), 2048],
+        vec![sym("lbl"), "rt_mmap_tab"],
+        vec![sym("zeros"), 8208],
         vec![sym("lbl"), "rt_opt_sbworker"],
         vec![sym("u64"), 0],
         vec![sym("lbl"), "a64_opt_call_cstr"],

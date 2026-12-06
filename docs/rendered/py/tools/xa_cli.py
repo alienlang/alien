@@ -143,6 +143,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_comp_o2_fbip.aln",
         "xa_comp_o2_noalloc.aln",
         "xa_comp_caps.aln",
+        "xa_comp_caps_check.aln",
         "xa_comp_effclaim.aln",
         "xa_comp_mod.aln",
         "xa_comp_modscope.aln",

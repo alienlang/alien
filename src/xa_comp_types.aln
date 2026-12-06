@@ -1045,7 +1045,7 @@
 ;; Recognize the arity of each strbuf append for typing and ownership transfer.
 (def xa-strbuf-update-p (hn argc)
   (or (and (equal argc 2) (xa-str-in hn "strbuf-push-byte!" "strbuf-push-str!" "strbuf-push-i64!"))
-      (and (equal argc 4) (equal hn "strbuf-push-slice!"))))
+      (and (equal argc (if (equal hn "strbuf-push-backref!") 3 4)) (xa-str-in hn "strbuf-push-slice!" "strbuf-push-backref!"))))
 
 ;; Filters builtin signatures by initial byte before checking arity and argument position.
 (def xa-typ-builtin-arg-type (hn argc idx)

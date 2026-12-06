@@ -364,13 +364,9 @@
       (xa-mod-trait-forms (cdr forms)
         (if (or (equal hn "trait") (equal hn "__xa_trait_meta")) (cons (car forms) acc) acc)))))
 
-;; Privacy map of one XAO compilation unit: what its own `(module ...)` forms declare, plus, for a unit the linker
-;; compiles from its authenticated `.xme` expansion (`xme-p`), the entries the record of that expansion adds for the
-;; modules it already flattened away. The union is additive and this unit's own module ownership always wins, so a
-;; record can only make more names private; every other path never reads one, and the frontend rejects it there.
-(def xa-mod-unit-privmap (forms0 ifm xme-p)
-  (let ((own (if (xa-mod-has-forms-p forms0) (cdr (xa-mod-unit-iface forms0 ifm)) nil))
-        (xme (if xme-p (cdr (xa-mod-xao-privmeta forms0)) nil)))
+;; Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
+(def xa-mod-unit-privmap (forms ifm xme)
+  (let ((own (if (xa-mod-has-forms-p forms) (cdr (xa-mod-unit-iface forms ifm)) nil)))
     (if (null xme) own (xa-mod-priv-union (xa-avl-keys-stk (list xme) nil) xme own))))
 
 ;; Adds the entries of `src` that `dst` does not already own.
@@ -380,14 +376,14 @@
     (xa-mod-priv-union (cdr ks) src
       (if (null (xa-avl-get (car ks) dst)) (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) dst) dst))))
 
-;; Prints the privacy map of an expansion as the `(__xa_mod_priv_meta ...)` record of a cross-unit `.xme` body, the
-;; only carrier of module privacy past flattening. The record is compiler-written into the linker's authenticated
-;; cache and is read back only by the XAO compile and interface entry points (`xa-mod-xao-privmeta`): every other
-;; frontend rejects it as an internal op, so user source can never supply one.
-(def xa-mod-privmeta-src (privmap)
-  (if (null privmap)
+;; Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+(def xa-mod-privmeta-src (privmap aliases)
+  (if (and (null privmap) (null aliases))
     nil
-    (list '__xa_mod_priv_meta (list 'quote (xa-mod-priv-alist (xa-avl-keys-stk (list privmap) nil) privmap nil)))))
+    (let ((pm (list 'quote (xa-mod-priv-alist (xa-avl-keys-stk (list privmap) nil) privmap nil))))
+      (if (null aliases)
+        (list '__xa_mod_priv_meta pm)
+        (list '__xa_mod_priv_meta pm (list 'quote aliases))))))
 
 ;; `((name . owner) ...)` of a privacy map, in canonical key order.
 (def xa-mod-priv-alist (ks privmap acc)
@@ -402,21 +398,22 @@
     ((equal (xa-mpm-head (car forms)) "__xa_mod_priv_meta") t)
     (t (xa-mod-has-privmeta-p (cdr forms)))))
 
-;; Strips the privacy records of an XAO unit body, returning `(forms . privmap)`. Only the XAO entry points call
-;; this: everywhere else the record stays forbidden user input.
+;; Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 (def xa-mod-xao-privmeta (forms)
   (if (null (xa-mod-has-privmeta-p forms))
     (cons forms nil)
-    (xa-mod-xao-privmeta-loop forms nil nil)))
+    (xa-mod-xao-privmeta-loop forms nil nil nil)))
 
-;; Accumulating half of `xa-mod-xao-privmeta`.
-(def xa-mod-xao-privmeta-loop (forms pm acc)
+;; Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
+(def xa-mod-xao-privmeta-loop (forms pm aliases acc)
   (if (null (pairp forms))
-    (cons (reverse acc) pm)
+    (cons (xa-xme-restore-aliases (reverse acc) aliases) pm)
     (let ((f (car forms)))
       (if (equal (xa-mpm-head f) "__xa_mod_priv_meta")
-        (xa-mod-xao-privmeta-loop (cdr forms) (xa-mod-priv-from-src (xa-list-nth-safe f 1) pm) acc)
-        (xa-mod-xao-privmeta-loop (cdr forms) pm (cons f acc))))))
+        (let ((a (xa-list-nth-safe f 2)))
+          (xa-mod-xao-privmeta-loop (cdr forms) (xa-mod-priv-from-src (xa-list-nth-safe f 1) pm)
+            (if (and (pairp a) (eq (car a) 'quote)) (xa-list-nth-safe a 1) aliases) acc))
+        (xa-mod-xao-privmeta-loop (cdr forms) pm aliases (cons f acc))))))
 
 ;; Rebuilds a privacy map from the `((name . owner) ...)` alist a printed record carries; entries of any other shape
 ;; are ignored, and a hand-written record can only make more names private, never fewer.
@@ -575,20 +572,30 @@
                       (not (null (xa-sb-has-p nm sig-types))))))
        (xa-xif-pub-trait-metas (cdr metas) privmap sig-types (if keep (cons m acc) acc))))))
 
-;; Expand macros and modules in `forms0` and print the resulting canonical Alien source program, module-preserving
-;; (`xa-mpp-source`) when that provably matches the flattened expansion. Flattened text cannot express which struct,
-;; data and trait helpers a module keeps private, so a module program that falls back to it is printed behind the
-;; `xa-mod-nocache-marker` line and the CLI compiles it directly instead of caching that text.
+;; Print the canonical macro expansion for tooling, preserving module structure when possible.
 (def xa-expand-program-source (forms0) (!try !jit)
+  (xa-expand-program-source-mode forms0 nil))
+
+;; Return only the nocache marker when the expansion cannot be safely read back for compilation.
+(def xa-expand-program-source-cacheable (forms0) (!try !jit)
+  (xa-expand-program-source-mode forms0 t))
+
+;; Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
+(def xa-expand-program-source-mode (forms0 cacheable) (!try !jit)
   (let* ((fp (xa-expand-program-pm forms0 nil))
          (forms (car fp)))
-    (if (null forms)
-      ""
-      (let ((mp (xa-mpp-source forms0 forms)))
-        (if (stringp mp)
-          mp
-          (cat (if (xa-mod-flat-drops-privacy-p forms (cdr fp)) (xa-mod-nocache-marker) "")
-            (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen))))))))
+    (cond
+      ((null forms) "")
+      ((and cacheable (xa-esq-loop forms (map))) ";; xa-nocache: shared vector literal\n")
+      (t
+       (let ((mp (xa-mpp-source forms0 forms)))
+         (if (stringp mp)
+           mp
+           (let ((loses-p (xa-mod-flat-drops-privacy-p forms (cdr fp))))
+             (if (and cacheable loses-p)
+               ";; xa-nocache: flattened module privacy\n"
+               (cat (if loses-p (xa-mod-nocache-marker) "")
+                 (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen)))))))))))
 
 ;; Whether flattening `forms` loses privacy the expansion knew: a definition keeps it as `defun-local`, but a
 ;; `struct`, `data`, `trait` or `impl` declaration of a module with private names expands into helpers only the
@@ -704,3 +711,162 @@
 ;; The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
 (def xa-xao-iface-xme (forms0) !jit
   (xa-xao-iface-core forms0 nil nil t t))
+
+;; Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
+;; objects seen twice. Do not intern equal contents: they only select a bounded identity-lookup bucket.
+(def xa-xme-vec-aliases (forms)
+  (xa-xme-alias-scan (list forms) (map) 0 nil))
+
+;; Match the source printer's raw and normalized vector forms, including quoted and nested data.
+(def xa-xme-vec-p (x)
+  (or (vecp x) (xa-fmt-src-is-veclit-p x)))
+
+;; Return the vector's elements in source order regardless of its representation.
+(def xa-xme-vec-elems (x)
+  (if (vecp x) (xa-xme-raw-elems x (fx- (vec-len x) 1) nil) (cdr x)))
+
+;; Build the sequence of children without recursion on vector depth.
+(def xa-xme-raw-elems (x i acc)
+  (if (fx< i 0) acc (xa-xme-raw-elems x (fx- i 1) (cons (vec-ref x i) acc))))
+
+;; Search only as far as AIR's identity bucket window, keeping the cost bounded even for identical contents.
+(def xa-xme-alias-find (entries x fuel)
+  (cond
+    ((or (null entries) (fx= fuel 0)) nil)
+    ((eq (car (car entries)) x) (cdr (car entries)))
+    (t (xa-xme-alias-find (cdr entries) x (fx- fuel 1)))))
+
+;; Walk the syntax in the same preorder as the source printer: vector before its children, then left to right.
+(def xa-xme-alias-scan (stk seen i aliases)
+  (if (null stk)
+    (reverse aliases)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((xa-xme-vec-p x)
+         (let* ((key (xa-esq-key x))
+                (ents (get seen key))
+                (hit (xa-xme-alias-find ents x 256))
+                (kids (xa-append-fast (xa-xme-vec-elems x) rest)))
+           (if (null hit)
+             (xa-xme-alias-scan kids (put seen key (cons (cons x i) ents)) (fx+ i 1) aliases)
+             (xa-xme-alias-scan kids seen (fx+ i 1) (cons (list i hit) aliases)))))
+        ((pairp x) (xa-xme-alias-scan (cons (car x) (cons (cdr x) rest)) seen i aliases))
+        (t (xa-xme-alias-scan rest seen i aliases))))))
+
+;; Index the sparse alias records and mark their referenced ordinals as canonical values to retain during re-read.
+(def xa-xme-alias-index (aliases idx prev)
+  (if (null aliases)
+    idx
+    (let ((a (if (pairp aliases) (car aliases) nil)))
+      (if (and (pairp a) (pairp (cdr a)) (null (cdr (cdr a)))
+               (numberp (car a)) (not (f64p (car a))) (numberp (nth 1 a)) (not (f64p (nth 1 a)))
+               (> (car a) prev) (>= (nth 1 a) 0) (< (nth 1 a) (car a)))
+        (let ((prior (nth 1 a)))
+          (xa-xme-alias-index (cdr aliases) (put (put idx prior prior) (car a) prior) (car a)))
+        (error "Malformed XME vector identity metadata")))))
+
+;; Normalize first: normalizing two shared raw vectors separately would rebuild two distinct literal forms again.
+(def xa-xme-restore-aliases (forms aliases)
+  (if (null aliases)
+    forms
+    (xa-xme-restore-loop (list (cons 0 (xa-norm-vec-lits forms))) nil 0
+      (xa-xme-alias-index aliases (map) -1) (map))))
+
+;; Schedule vector children from right to left so the explicit worklist visits them in source order.
+(def xa-xme-restore-kids (rev stk)
+  (if (null rev) stk (xa-xme-restore-kids (cdr rev) (cons (cons 0 (car rev)) stk))))
+
+;; Rebuild just the paths to aliases, retaining the first vector object for each referenced ordinal.
+(def xa-xme-restore-loop (stk vals i pending saved)
+  (if (null stk)
+    (if (fx= (len pending) 0) (car vals) (error "Unresolved XME vector identity metadata"))
+    (let* ((fr (car stk)) (kind (car fr)) (x (cdr fr)) (rest (cdr stk)))
+      (cond
+        ((eq kind 1)
+         (let ((a (nth 1 vals)) (d (car vals)))
+           (xa-xme-restore-loop rest (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))) i pending saved)))
+        ((eq kind 2)
+         (let* ((ord (nth 0 x)) (orig (nth 1 x)) (kids (nth 2 x))
+                (p (xa-nvl-pop-n (xa-list-len kids) vals nil)) (elems (car p)) (prior (get pending ord)))
+           (cond
+             ((and (not (null prior)) (not (eq ord prior)))
+              (let ((v (get saved prior)))
+                (if (null v) (error "Missing XME vector identity target")
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i (del pending ord) saved))))
+             (t
+              (let ((v (cond ((xa-nvl-same-p elems kids) orig)
+                             ((vecp orig) (apply vec elems))
+                             (t (cons '__xa_vec_lit elems)))))
+                (if (null prior)
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i pending saved)
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i (del pending ord) (put saved ord v))))))))
+        ((xa-xme-vec-p x)
+         (let* ((kids (xa-xme-vec-elems x)) (resume (cons (cons 2 (list i x kids)) rest)))
+           (xa-xme-restore-loop (xa-xme-restore-kids (reverse kids) resume) vals (fx+ i 1) pending saved)))
+        ((pairp x)
+         (xa-xme-restore-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (cons 1 x) rest))) vals i pending saved))
+        (t (xa-xme-restore-loop rest (cons x vals) i pending saved))))))
+
+;; Expand one XAO unit. Attach literal aliases alongside privacy metadata, leaving its source readable by the linker.
+(def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
+  (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
+         ;; Match the ordinary frontend's normalization before observing identity; macro-built raw vectors
+         ;; are rebuilt per occurrence there and must not become aliases just because the XME pass came first.
+         (forms (xa-norm-vec-lits (nth 0 res)))
+         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
+         (meta (xa-mod-privmeta-src (nth 3 res) (xa-xme-vec-aliases forms)))
+         (out (if (null meta) forms (xa-append-fast forms (list meta))))
+         (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
+    (cat hdr body)))
+
+;;; ============================================================================
+;;; Macro-Cache Shared-Vector-Datum Guard
+;;; ============================================================================
+
+;; Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+(def xa-esq-find (ents d lim)
+  (cond
+    ((null ents) 'miss)
+    ((fx<= lim 0) 'full)
+    ((eq (car ents) d) 'hit)
+    (t (xa-esq-find (cdr ents) d (fx- lim 1)))))
+
+;; Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+(def xa-esq-plen (x n)
+  (if (pairp x) (xa-esq-plen (cdr x) (fx+ n 1)) n))
+
+;; Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+(def xa-esq-key (d)
+  (cond
+    ((xa-air-l-small-sexp-p d nil 128) (cat "C:" (xa-std-format-sexp d)))
+    ((vecp d) (cat "V:" (number-to-string (vec-len d))))
+    (t (cat "L:" (number-to-string (xa-esq-plen d 0))))))
+
+;; Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+(def xa-esq-vec-p (d)
+  (or (vecp d) (and (pairp d) (symbolp (car d)) (equal (symbol-to-string (car d)) "__xa_vec_lit"))))
+
+;; Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+(def xa-esq-note (d seen)
+  (let* ((k (xa-esq-key d))
+         (ents (get seen k)))
+    (if (eq (xa-esq-find ents d 256) 'miss) (put seen k (cons d ents)) nil)))
+
+;; Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+(def xa-esq-loop (stk seen)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((vecp x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        ((not (pairp x)) (xa-esq-loop rest seen))
+        ((and (symbolp (car x)) (equal (symbol-to-string (car x)) "quote") (pairp (cdr x)))
+         (let ((d (car (cdr x))))
+           (if (xa-esq-vec-p d)
+             (let ((s1 (xa-esq-note d seen))) (if (null s1) t (xa-esq-loop rest s1)))
+             (xa-esq-loop rest seen))))
+        ((xa-esq-vec-p x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        (t (xa-esq-loop (cons (car x) (cons (cdr x) rest)) seen))))))

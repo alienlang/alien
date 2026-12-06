@@ -917,26 +917,32 @@ function xalImpureOpP(sym_2) {
                                                                                                                                                                                             (
                                                                                                                                                                                               al_equal(s, "ffi-copy-at") ||
                                                                                                                                                                                               (
-                                                                                                                                                                                                al_equal(s, "ffi-read-f64-vec") ||
+                                                                                                                                                                                                al_equal(s, "ffi-scan-copy-json-str") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                  al_equal(s, "ffi-read-f64-vec-into!") ||
+                                                                                                                                                                                                  al_equal(s, "ffi-parse-i64-to") ||
                                                                                                                                                                                                   (
-                                                                                                                                                                                                    al_equal(s, "ffi-write-f64-vec") ||
+                                                                                                                                                                                                    al_equal(s, "ffi-read-f64-vec") ||
                                                                                                                                                                                                     (
-                                                                                                                                                                                                      al_equal(s, "ffi-read-i64-vec") ||
+                                                                                                                                                                                                      al_equal(s, "ffi-read-f64-vec-into!") ||
                                                                                                                                                                                                       (
-                                                                                                                                                                                                        al_equal(s, "ffi-write-i64-vec") ||
+                                                                                                                                                                                                        al_equal(s, "ffi-write-f64-vec") ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                          al_equal(s, "ffi-alloc-buf") ||
+                                                                                                                                                                                                          al_equal(s, "ffi-read-i64-vec") ||
                                                                                                                                                                                                           (
-                                                                                                                                                                                                            al_equal(s, "ffi-free-buf") ||
+                                                                                                                                                                                                            al_equal(s, "ffi-write-i64-vec") ||
                                                                                                                                                                                                             (
-                                                                                                                                                                                                              al_equal(s, "sys-fd-read-ptr") ||
+                                                                                                                                                                                                              al_equal(s, "ffi-alloc-buf") ||
                                                                                                                                                                                                               (
-                                                                                                                                                                                                                al_equal(s, "sys-fd-read-exact-ptr") ||
+                                                                                                                                                                                                                al_equal(s, "ffi-free-buf") ||
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                  al_equal(s, "sys-fd-write-ptr") ||
-                                                                                                                                                                                                                  (al_equal(s, "sys-fd-read-bytes") || al_equal(s, "sys-fd-write-bytes"))
+                                                                                                                                                                                                                  al_equal(s, "sys-fd-read-ptr") ||
+                                                                                                                                                                                                                  (
+                                                                                                                                                                                                                    al_equal(s, "sys-fd-read-exact-ptr") ||
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                      al_equal(s, "sys-fd-write-ptr") ||
+                                                                                                                                                                                                                      (al_equal(s, "sys-fd-read-bytes") || al_equal(s, "sys-fd-write-bytes"))
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                  )
                                                                                                                                                                                                                 )
                                                                                                                                                                                                               )
                                                                                                                                                                                                             )
@@ -1285,7 +1291,10 @@ function xalBuiltinArityProblem(hd, args) {
 // local
 /** @param {string} op @returns {boolean} */
 function xalUnmodeledBytesP(op) {
-  return (al_eq(op, sym("bytes-find-non-ascii")) || al_eq(op, sym("u8-vec-copy-str")));
+  return (
+    al_eq(op, sym("bytes-find-non-ascii")) ||
+    (al_eq(op, sym("u8-vec-copy-str")) || al_eq(op, sym("strbuf-push-backref!")))
+  );
 }
 
 /** Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude. */

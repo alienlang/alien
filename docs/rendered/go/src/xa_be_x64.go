@@ -490,7 +490,9 @@ func xaBeX64FfiNogcP(nm any) any {
 		alEqual(nm, "rt_ffi_read_u8") ||
 		alEqual(nm, "rt_ffi_write_u8") ||
 		alEqual(nm, "rt_ffi_write_i64") ||
-		alEqual(nm, "rt_ffi_write_f64"))
+		alEqual(nm, "rt_ffi_write_f64") ||
+		alEqual(nm, "rt_ffi_scan_copy_json_str") ||
+		alEqual(nm, "rt_ffi_parse_i64_to"))
 }
 
 // Whitelist runtime routines proven not to trigger GC so call.rt sites can omit

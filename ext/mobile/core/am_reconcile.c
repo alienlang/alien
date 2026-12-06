@@ -142,6 +142,22 @@ static bool ident_eq(const AmTNode *a, const AmTNode *b) {
     return true;
 }
 
+static bool native_kind_eq(const uint8_t *tb_a, const AmTNode *a,
+                           const uint8_t *tb_b, const AmTNode *b) {
+    if (a->kind != AM_VIEW_NATIVE) return true;
+    const AmTProp *pa = am_tree_find_prop((uint8_t *)tb_a, a, AM_PROP_NATIVE_KIND);
+    const AmTProp *pb = am_tree_find_prop((uint8_t *)tb_b, b, AM_PROP_NATIVE_KIND);
+    if (pa == NULL || pb == NULL) return pa == pb;
+    if (pa->str_len != pb->str_len) return false;
+    if (pa->str_len == 0U) return true;
+    return am_memcmp(tb_a + pa->str_off, tb_b + pb->str_off, pa->str_len) == 0;
+}
+
+static bool match_ident_eq(const uint8_t *tb_a, const AmTNode *a,
+                           const uint8_t *tb_b, const AmTNode *b) {
+    return ident_eq(a, b) && native_kind_eq(tb_a, a, tb_b, b);
+}
+
 static uint32_t ht_cap_for(uint32_t n) {
     uint32_t cap = 8;
     while (cap < n * 2U) cap <<= 1;
@@ -244,7 +260,7 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
             for (uint32_t j = 0; j < ocount; ++j) {
                 uint32_t oc = ofirst + j;
                 if (R->old_to_new[oc] != 0U) continue;
-                if (!ident_eq(&R->on[oc], &R->nn[c])) continue;
+                if (!match_ident_eq(R->ob, &R->on[oc], R->nb, &R->nn[c])) continue;
                 R->old_to_new[oc] = c + 1U;
                 R->nn[c].match = oc + 1U;
                 pairs[2U * np] = oc;
@@ -281,7 +297,7 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
         uint32_t slot = (uint32_t)(ident_hash(&R->nn[c]) & mask);
         while (ht[slot] != 0U) {
             uint32_t oc = ht[slot] - 1U;
-            if (R->old_to_new[oc] == 0U && ident_eq(&R->on[oc], &R->nn[c])) {
+            if (R->old_to_new[oc] == 0U && match_ident_eq(R->ob, &R->on[oc], R->nb, &R->nn[c])) {
                 R->old_to_new[oc] = c + 1U;
                 R->nn[c].match = oc + 1U;
                 pairs[2U * np] = oc;
@@ -311,7 +327,7 @@ static int rec_match(Rec *R) {
     int rc;
     if (R->nh->main_root != 0U && R->oh->main_root != 0U) {
         uint32_t oi = R->oh->main_root - 1U, ni = R->nh->main_root - 1U;
-        if (ident_eq(&R->on[oi], &R->nn[ni])) {
+        if (match_ident_eq(R->ob, &R->on[oi], R->nb, &R->nn[ni])) {
             if ((rc = rec_match_pair(R, oi, ni, 1)) != AM_OK) return rc;
         }
     }
@@ -321,7 +337,7 @@ static int rec_match(Rec *R) {
         for (uint32_t j = 0; j < R->oh->present_count; ++j) {
             if (op[j].screen_id != np[i].screen_id) continue;
             uint32_t oi = op[j].root - 1U, ni = np[i].root - 1U;
-            if (R->old_to_new[oi] == 0U && ident_eq(&R->on[oi], &R->nn[ni])) {
+            if (R->old_to_new[oi] == 0U && match_ident_eq(R->ob, &R->on[oi], R->nb, &R->nn[ni])) {
                 if ((rc = rec_match_pair(R, oi, ni, 1)) != AM_OK) return rc;
             }
             break;
@@ -885,6 +901,39 @@ static void rec_setup(Rec *R, AmApp *app, uint8_t *ob, uint8_t *nb) {
 /* Turn entry points                                                         */
 /* ========================================================================= */
 
+/* Writer-derived conservative FULL_RESET wire upper bound (ALIEN-UI-DESIGN §3.1). */
+static size_t rec_reset_wire_bound(const Rec *R) {
+    size_t node_count = R->nh->node_count;
+    size_t total_i32 = 0, total_str = 0, total_str_bytes = 0, total_binds = 0, total_lazy = 0;
+    for (uint32_t i = 0; i < R->nh->node_count; ++i) {
+        const AmTNode *n = &R->nn[i];
+        if (n->kind == AM_VIEW_LAZY_LIST) total_lazy += 1U;
+        total_binds += n->bind_count;
+        const AmTProp *pr = am_tree_props(R->nb, n);
+        for (uint32_t p = 0; p < n->prop_count; ++p) {
+            if (pr[p].is_str) {
+                total_str += 1U;
+                total_str_bytes += pr[p].str_len;
+            } else {
+                total_i32 += 1U;
+            }
+        }
+    }
+    size_t present_count = R->nh->present_count;
+    size_t total_present_title_bytes = 0;
+    if (present_count != 0U) {
+        const AmTPresent *pr = (const AmTPresent *)(const void *)(R->nb + R->nh->present_off);
+        for (uint32_t i = 0; i < present_count; ++i) total_present_title_bytes += pr[i].title_len;
+    }
+    return (size_t)AM_AMBP_HDR_SIZE + 8U
+         + node_count * (6U + 13U + 21U)
+         + total_i32 * 11U
+         + total_str * 9U + total_str_bytes
+         + total_binds * 10U
+         + total_lazy * 57U
+         + present_count * 12U + total_present_title_bytes;
+}
+
 int am_reconcile_emit(AmApp *app) {
     AmTurn *t = &app->turn;
     am_arena_reset(&app->scratch);
@@ -903,12 +952,19 @@ int am_reconcile_emit(AmApp *app) {
     bool want_full = t->want_full_reset || R.ob == NULL ||
                      app->committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT;
     bool need_reset = false;
-    /* always-resettable pre-check */
+    /* always-resettable pre-check (+ §3.1 writer-derived FULL_RESET size guard on UI_V1) */
+    size_t reset_bound = (app->profile == AM_PROFILE_UI_V1) ? rec_reset_wire_bound(&R) : 0U;
     if ((rc = rec_finalize(&R, true, &need_reset)) != AM_OK) return rc;
     AmPw w;
     am_pw_begin(&w, NULL, app->cfg.patch_buf_bytes, true);
     if ((rc = rec_emit(&R, &w, true)) != AM_OK) return rc;
-    if (w.overflow) return AM_ERR_FRAME_LIMIT;
+    if (w.overflow) {
+        if (app->profile == AM_PROFILE_UI_V1 && w.ops <= AM_MAX_PATCH_OPS &&
+            reset_bound > app->cfg.patch_buf_bytes) {
+            return AM_ERR_OOM;
+        }
+        return AM_ERR_FRAME_LIMIT;
+    }
 
     bool full = want_full;
     if (!full) {

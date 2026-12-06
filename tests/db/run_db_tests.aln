@@ -667,11 +667,9 @@
 (def- make-40-lens ((i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n) (reverse acc) (make-40-lens (fx+ i 1) n (cons 2 acc))))
 
-;; 11. Test fd-mmap-ro, fd-mmap-len, fd-mmap-read-{u8,i64,i64-vec,f64-vec}, fd-munmap, and OOB/ABA/EOF traps.
-(def- test-mmap-builtins () -> bool (!io !fs !fs-ro !try)
-  (let* ((dir (cat "/tmp/alndb_mmap_test_" (str (sys-time-ns))))
-         (_ (xa-try (lambda () (sys-mkdir dir))))
-         (path (cat dir "/mmap_test.bin"))
+;; 11. Test fd-mmap-ro, fd-mmap-len, fd-mmap-read-{u8,i64,i64-vec,f64-vec}, fd-munmap, and OOB/ABA/EOF traps under dir.
+(def- mmap-builtin-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((path (cat dir "/mmap_test.bin"))
          (fd (fd-open path 22 420))
          (_ (fd-pwrite fd (cat (bytes-u64 42) (bytes-u64 99) (bytes-u64 123456) (bytes-u64 789)) 0))
          (_ (fd-close fd))
@@ -707,11 +705,13 @@
          (chk "mmap-after-munmap" after-ok) (chk "mmap-double-munmap" double-ok)
          (chk "mmap-invalid-handle" bad-ok) (chk "mmap-past-eof" eof-ok))))
 
-;; 12. Test uring-probe, uring-batch-pwrite-sync, and uring-batch-pread-u8 (both <=32 stack & 40-entry mmap scratch).
-(def- test-uring-builtins () -> bool (!io !fs !fs-ro !try)
+;; Run the mmap builtin cases in a fresh scratch directory that is always removed.
+(def- test-mmap-builtins () -> bool (!io !fs !fs-ro !exec !try)
+  (in-storage-scratch "mmap" (lambda ((dir str)) (mmap-builtin-cases dir))))
+
+;; 12. Test uring-probe, uring-batch-pwrite-sync, and uring-batch-pread-u8 (<=32 stack & 40-entry mmap scratch) under dir.
+(def- uring-builtin-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((probe-val (uring-probe))
-         (dir (cat "/tmp/alndb_uring_test_" (str (sys-time-ns))))
-         (_ (xa-try (lambda () (sys-mkdir dir))))
          (path (cat dir "/uring_test.bin"))
          (fd (fd-open path 22 420))
          (wrc (uring-batch-pwrite-sync fd (vec "hello" "world") (vec 0 5) 1))
@@ -738,10 +738,13 @@
          (chk "uring-batch-pread-8" read-ok)
          (chk "uring-batch-40-mmap-scratch" b40-ok))))
 
-;; 13. Test storage.aln integration: disk-db-read-ckpt-mmap and disk-db-exec-batch-uring.
-(def- test-storage-integration () -> bool (!io !fs !fs-ro !try)
-  (let* ((dir (cat "/tmp/alndb_int_test_" (str (sys-time-ns))))
-         (uuid "1234567890abcdef")
+;; Run the io_uring batch builtin cases in a fresh scratch directory that is always removed.
+(def- test-uring-builtins () -> bool (!io !fs !fs-ro !exec !try)
+  (in-storage-scratch "uring" (lambda ((dir str)) (uring-builtin-cases dir))))
+
+;; 13. Test storage.aln integration (disk-db-read-ckpt-mmap and disk-db-exec-batch-uring) under dir.
+(def- storage-integration-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((uuid "1234567890abcdef")
          (sc (account-schema))
          (r0 (stor/disk-db-create dir uuid (stor/DurableTier2Sync) 10000 999999)))
     (match r0
@@ -767,6 +770,10 @@
                         ((stor/DiskTxnErr d2 _) (stor/disk-db-close d2)))))
               (and (chk "int-mmap-ckpt-read" mmap-ok)
                    (chk "int-uring-batch-write" uring-ok))))))))))
+
+;; Run the storage mmap/uring integration cases in a fresh scratch directory that is always removed.
+(def- test-storage-integration () -> bool (!io !fs !fs-ro !exec !try)
+  (in-storage-scratch "int" (lambda ((work str)) (storage-integration-cases (cat work "/int_db")))))
 
 ;; Run full AlienDB M0+Tier2+mmap+uring test suite, printing summary and returning 0 on pass or 1 on failure.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
