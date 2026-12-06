@@ -101,7 +101,8 @@
       (cond
         ((not (pairp x)) (xal-uses-loop rem acc))
         ((xal-head2-p hn "quote" "__xa_vec_lit") (xal-uses-loop rem acc))
-        ((equal hn "quasiquote") (xal-uses-loop (xal-uses-unquotes (list x) bnd rem) acc))
+        ((equal hn "quasiquote")
+         (xal-uses-loop (xal-uses-unquotes (list (cons (xal-list-nth x 1) 0)) bnd rem) acc))
         ((or (xal-head2-p hn "let" "let*") (equal hn "par-let")) (xal-uses-loop (xal-uses-let x hn bnd rem) acc))
         ((or (xal-head2-p hn "lambda" "bind") (equal hn "mv-let"))
          (xal-uses-loop
@@ -140,18 +141,37 @@
       (if seq (xal-bind-one (xal-bind-name (car bs)) bnd) bnd)
       (xal-uses-push (xal-list-tail (car bs) 1) bnd stk))))
 
-;; Pushes the unquoted expressions of a quasiquote template: only they become code.
+;; Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+(def xal-uses-qq-elems (xs (depth i64) (stk (list any))) -> (list any)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xal-uses-qq-elems (cdr xs) depth (cons (cons (car xs) depth) stk)))
+    (t (cons (cons xs depth) stk))))
+
+;; Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
 (def xal-uses-unquotes ((stk (list any)) (bnd xal-StrSet) (acc (list any))) -> (list any)
   (if (null stk)
     acc
-    (let* ((x (car stk))
-           (rem (cdr stk))
-           (hn (if (pairp x) (xal-form-head x) "")))
+    (let* ((it (car stk))
+           (x (car it))
+           (depth (cdr it))
+           (rem (cdr stk)))
       (cond
+        ((vecp x) (xal-uses-unquotes (xal-uses-qq-elems (xal-vec-onto x (fx- (len x) 1) nil) depth rem) bnd acc))
         ((not (pairp x)) (xal-uses-unquotes rem bnd acc))
-        ((xal-head2-p hn "unquote" "unquote-splicing")
-         (xal-uses-unquotes rem bnd (xal-uses-push (xal-list-tail x 1) bnd acc)))
-        (t (xal-uses-unquotes (cons (car x) (cons (cdr x) rem)) bnd acc))))))
+        (t
+         (let* ((hn (xal-form-head x))
+                (args (cdr x))
+                (unary (and (pairp args) (null (cdr args)))))
+           (cond
+             ((equal hn "__xa_vec_lit") (xal-uses-unquotes (xal-uses-qq-elems args depth rem) bnd acc))
+             ((and unary (equal hn "quasiquote"))
+              (xal-uses-unquotes (cons (cons (car args) (fx+ depth 1)) rem) bnd acc))
+             ((and unary (xal-head2-p hn "unquote" "unquote-splicing"))
+              (if (fx= depth 0)
+                (xal-uses-unquotes rem bnd (cons (cons (car args) bnd) acc))
+                (xal-uses-unquotes (cons (cons (car args) (fx- depth 1)) rem) bnd acc)))
+             (t (xal-uses-unquotes (cons (cons (car x) depth) (cons (cons args depth) rem)) bnd acc)))))))))
 
 ;; Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
 (def xal-uses-steps (xs (bnd xal-StrSet) (stk (list any))) -> (list any)
