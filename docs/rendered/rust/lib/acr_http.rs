@@ -1,7 +1,5 @@
-// [Alien pure view (rust) | 110 fns, 7 structs | 80 effectful]
+// [Alien pure view (rust) | 111 fns, 7 structs | 80 effectful]
 // effects: spawn=7
-fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
-fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1173,22 +1171,39 @@ pub mod acr_http {
         }
     }
 
-    /// Last canonical keep-alive response of a repeated request: #(status body content-type wire), where body and
-    /// content-type are the exact string objects the handler returned and wire their framed bytes ("" = none).
-    pub type WireCache = (i64, String, String, String);
+    /// Last canonical response on this connection: #(status body content-type wire head-p headers).
+    /// The cached header map is immutable and has one canonical content-type; nil marks an unused cache.
+    pub type WireCache = (i64, String, Option<String>, String, bool, Option<HttpRespHeaders>);
 
-    /// Placeholder cache that never matches: an empty wire marks it unused.
+    /// Start each connection with no response to reuse.
     // local
     fn empty_wire_cache() -> WireCache {
-        vec![0, "", "", ""]
+        vec![0, "", None, "", None, None]
     }
 
-    /// Runs the handler for a repeated keep-alive request (every request still reaches it) and writes the response.
-    /// A response with the identical status, body string and content-type objects as the cached one reuses its wire
-    /// bytes: strings are immutable, so the framing is byte-identical. Returns the next cache, or nil to stop.
+    /// Inspect a fresh response header map only when it is not the cached single-entry map.
+    // local
+    fn repeat_content_type<H>(headers0: H, cache: WireCache) -> Option<String> {
+        let headers = (if (0 == 1) { sym("headers") } else { headers0 });
+        if ((!(al_at(cache, 5)).is_none()) && al_eq(headers, al_at(cache, 5))) {
+            al_at(cache, 2)
+        } else if (mapp(headers) && (headers.len() == 1)) {
+            let ct = headers.get("content-type");
+            if stringp(ct) {
+                ct
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Always run the handler. Only reuse response framing when status, body and content-type objects
+    /// match and both requests agree on HEAD. Returns the next cache, or nil to stop.
     // local
     // !caps: (!io !actors !e)
-    fn serve_repeat_request<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, req: HttpReq, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
+    fn serve_keep_alive<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, req: HttpReq, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
         let resp = handler(req);
         if ((!mapp(resp)) ||
             (resp.contains_key(sym(":streamed")) && (!resp.get(sym(":streamed")).is_none()))) {
@@ -1200,15 +1215,15 @@ pub mod acr_http {
         } else {
             let s0 = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
             let status = (if (numberp(s0) && (!f64p(s0))) { (s0 as i64) } else { 200 });
-            let h0 = (if resp.contains_key(sym(":headers")) { resp.get(sym(":headers")) } else { None });
-            let hdrs = (if mapp(h0) { coerce_resp_hdrs(h0) } else { HashMap::new() });
+            let hdrs0 = (if resp.contains_key(sym(":headers")) { resp.get(sym(":headers")) } else { None });
             let b0 = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
             let body0 = (if stringp(b0) { b0 } else { "" });
-            let ct = (if (hdrs.len() == 1) { hdrs.get("content-type") } else { None });
-            if (((al_at(cache, 3)).len() > 0) &&
+            let ct = repeat_content_type(hdrs0, cache);
+            if ((!ct.is_none()) &&
                 (status == al_at(cache, 0)) &&
                 al_eq(body0, al_at(cache, 1)) &&
-                al_eq(ct, al_at(cache, 2))) {
+                al_eq(ct, al_at(cache, 2)) &&
+                al_eq(head_p, al_at(cache, 4))) {
                 if al_truthy(&(write_http_wire(fd, al_at(cache, 3), wr_tmo))) {
                     cache
                 } else {
@@ -1220,7 +1235,14 @@ pub mod acr_http {
                 if ((!line.is_none()) && (!type_line.is_none()) && stringp(ct)) {
                     let wire = format_simple_response(line, type_line, "connection: keep-alive\r\n\r\n", (if al_truthy(&(head_p)) { "" } else { body0 }), body0.len(), None);
                     if al_truthy(&(write_http_wire(fd, wire, wr_tmo))) {
-                        vec![(if (status == 200) { 200 } else { 404 }), body0, ct, wire]
+                        vec![
+                            (if (status == 200) { 200 } else { 404 }),
+                            body0,
+                            ct,
+                            wire,
+                            head_p,
+                            (if mapp(hdrs0) { coerce_resp_hdrs(hdrs0) } else { None })
+                        ]
                     } else {
                         None
                     }
@@ -1233,8 +1255,8 @@ pub mod acr_http {
         }
     }
 
-    /// Byte-identical, standalone GET/HEAD heads need no reparsing. On a miss the entire read falls
-    /// back to the cursor loop, including pipelined requests and partial headers, without discarding bytes.
+    /// Only byte-identical, standalone GET/HEAD heads reuse a parse. A miss passes the complete read to
+    /// the strict parser, including partial heads and pipeline suffixes. The response cache is independent.
     // local
     // !caps: (!io !actors !e)
     fn conn_serve_repeated<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, wire: String, req: HttpReq, head_p: bool, want: i64, rd_tmo: i64, wr_tmo: i64, cache: WireCache) -> Symbol {
@@ -1244,21 +1266,21 @@ pub mod acr_http {
         } else if (chunk.len() == 0) {
             sym("eof")
         } else if ((rem_reqs > 1) && (chunk == wire)) {
-            let next = serve_repeat_request(fd, handler, req, head_p, wr_tmo, cache);
+            let next = serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache);
             if next.is_none() {
                 sym("done")
             } else {
                 conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, req, head_p, want, rd_tmo, wr_tmo, next)
             }
         } else {
-            conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs)
+            conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache)
         }
     }
 
     /// Serves sequential requests, retaining an unread pipeline suffix via its cursor.
     // local
     // !caps: (!io !actors !e)
-    fn conn_serve_loop<V>(fd: i64, buf: String, start: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64) -> Symbol {
+    fn conn_serve_loop<V>(fd: i64, buf: String, start: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, rem_reqs: i64, cache: WireCache) -> Symbol {
         if (rem_reqs <= 0) {
             sym("max-requests")
         } else {
@@ -1285,13 +1307,19 @@ pub mod acr_http {
                 let req = (if al_eq(req_ka, ka) { req0 } else { map_put(req0, sym(":keep-alive"), ka) });
                 let wr_tmo = cfg.get(sym(":write-timeout-ms"));
                 let head_p = (req.get(sym(":method")) == "HEAD");
-                if (!(al_truthy(&(serve_tcp_request(fd, handler, req, ka, head_p, wr_tmo))))) {
+                if (!al_truthy(&(ka))) {
+                    serve_tcp_request(fd, handler, req, None, head_p, wr_tmo);
                     sym("done")
-                } else if al_truthy(&(al_at(rr, 5))) {
-                    let lim = al_wrap((cfg.get(sym(":max-header-bytes")) + 4));
-                    conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, req, head_p, (if (lim < 4096) { lim } else { 4096 }), cfg.get(sym(":read-timeout-ms")), wr_tmo, empty_wire_cache())
                 } else {
-                    conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)))
+                    let next = serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache);
+                    if next.is_none() {
+                        sym("done")
+                    } else if al_truthy(&(al_at(rr, 5))) {
+                        let lim = al_wrap((cfg.get(sym(":max-header-bytes")) + 4));
+                        conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, req, head_p, (if (lim < 4096) { lim } else { 4096 }), cfg.get(sym(":read-timeout-ms")), wr_tmo, next)
+                    } else {
+                        conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next)
+                    }
                 }
             }
         }
@@ -1335,7 +1363,7 @@ pub mod acr_http {
     // !caps: (!io !actors !e)
     fn conn_actor<V>(fd: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, reaper: Pid<HttpReaperMsg>) -> Symbol {
         {
-            let tag = conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")));
+            let tag = conn_serve_loop(fd, "", 0, handler, cfg, cfg.get(sym(":max-keep-alive-requests")), empty_wire_cache());
             if (al_eq(tag, sym("eof")) || al_eq(tag, sym("eof-partial"))) {
                 None;
             } else {
