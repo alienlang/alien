@@ -1502,7 +1502,7 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                     ),
                     RtSplit = xa_rt_bss_split(
                         xa_append_fast(
-                            xa_be_a64_rt_data_for_opts_tgt(BcloRefsF, nil, AppleP),
+                            xa_be_a64_rt_data_for_opts_tgt(BcloRefsF, nil, Td1, nil),
                             xa_be_a64_rt_data_pal(AppleP)
                         ),
                         lbl,

@@ -975,7 +975,6 @@ func xaBeA64ParseMajorLoop(s any, i any, n any, acc any) any {
 }
 
 // Extract the major version integer from a packed `major<<16|...` minos int or `"major.minor..."` string (default 17).
-// local
 func xaBeA64MinosMajor(v any) any {
 	if (v == nil) {
 		return 17
