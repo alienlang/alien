@@ -12,6 +12,7 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_gap1_quant_mma_test.aln --run main
 
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 (import exp.ml.runtime :as rt)
 (import exp.ml.cuda_graph :as cg)
 (import exp.ml.cuda_quant :as qnt)
@@ -414,16 +415,20 @@
   (w4t-graph sess)
   (graph-suite sess))
 
-;; Starts ALIEN_ML_RT, or a daemon from rt-build-daemon's source-hash cache, on CUDA device 0.
+;; Starts ALIEN_ML_RT, or a daemon from rt-build-daemon's source-hash cache, on CUDA device 0. Without a C11 compiler or a
+;; CUDA device nothing runs, so it declares a whole-suite skip (tk/skip-suite!); a daemon that fails to compile fails.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((override (sh/getenv "ALIEN_ML_RT"))
          (built (if (and (stringp override) (fx> (len override) 0))
                   (cons 'ok override)
                   (rt/rt-build-daemon "." nil)))
+         (_b (if (or (eq (car built) 'ok) (eq (car built) 'no-cc))
+               nil
+               (error (cat "m14_gap1_quant_mma: alien-ml-rt build failed: " (str (cdr built))))))
          (sess-r (if (eq (car built) 'ok) (rt/rt-start-device (cdr built) "cuda" 0) built)))
-    (if (eq (car sess-r) 'err)
+    (if (not (eq (car sess-r) 'ok))
       (progn
-        (print (cat "[SKIP] m14_gap1_quant_mma: no CUDA device or runtime (" (str (cdr sess-r)) ")"))
+        (tk/skip-suite! "m14_gap1_quant_mma" (cat "no CUDA device or runtime (" (str (cdr sess-r)) ")"))
         0)
       (let* ((sess (cdr sess-r))
              (r (xa-try (lambda () (run-all sess))))

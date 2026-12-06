@@ -991,7 +991,9 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Runs the pure unit tests and, when available, the PyTorch E2E fixtures.
+;; Runs the pure unit tests and, when available, the PyTorch E2E fixtures. test-e2e! raises on any real E2E failure and
+;; prints a [SKIP] line when an optional dependency is absent, so the pass marker follows it either way and the runner
+;; counts the skip (PASSED-WITH-SKIPS) instead of failing a run whose required checks all passed.
 (def- run-suite ((tmpdir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (print "=== M13 FX Import Test Suite ===")
   (test-malformed-json!)
@@ -1006,7 +1008,8 @@
   (test-verify-gate! tmpdir)
   (test-verify-scale! tmpdir)
   (test-load! tmpdir)
-  (if (test-e2e! tmpdir) (print "M13_FX_IMPORT_ALL_PASSED"))
+  (test-e2e! tmpdir)
+  (print "M13_FX_IMPORT_ALL_PASSED")
   0)
 
 ;; Removes fixtures and intermediate files even on an assertion failure.

@@ -140,6 +140,7 @@
 
 (import exp.str :as s)
 (import exp.sh :as sh)
+(import exp.testkit :as tk)
 
 ;; Return a non-empty environment variable value or nil when unset or empty.
 (def env-nonempty-nil (name) !exec
@@ -197,16 +198,10 @@
        (let ((ap (sh/abs-path cand-repo))) (if (null ap) cand-repo ap)))
       (t (sh/which "alien")))))
 
-;; Collects the distinct "[SKIP] ..." lines of a suite's output in sorted order.
+;; Collects the distinct "[SKIP] ..." lines of a suite's output in sorted order, indented ones included (tk/skip-scan,
+;; the scanner tools/xa_run_tests.aln counts with), so an indented subcheck skip is never dropped.
 (def skip-lines (out)
-  (s/uniq-sorted (s/sort-strings (skip-lines-loop (s/split-lines out) nil))))
-
-;; Keeps the lines that start with "[SKIP]".
-(def skip-lines-loop (lines acc)
-  (cond
-    ((null lines) acc)
-    ((s/starts-with (car lines) "[SKIP]") (skip-lines-loop (cdr lines) (cons (car lines) acc)))
-    (t (skip-lines-loop (cdr lines) acc))))
+  (tk/skip-scan out))
 
 ;; Prints each passed-through [SKIP] line indented under the check that produced it.
 (def print-skips (lines) !io
@@ -216,27 +211,42 @@
       (print (cat "  " (car lines)))
       (print-skips (cdr lines)))))
 
-;; Run one test command in repo-dir with env-pairs, requiring exit code 0 and (when marker is a string) that marker in
-;; the combined output; echoes the command's [SKIP] lines and updates the (pass . fail) tally.
-(def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
+;; Run one test command in repo-dir with env-pairs, requiring exit code 0 and (when marker is a string) that marker: a
+;; substring of the combined output, or with exact-p a whole trimmed line of stdout (tk/has-output-line), which a short
+;; return value such as t or 42 needs. A run without its marker that declared a whole-suite skip (tk/skip-suite!) and
+;; printed no failure line counts as neither pass nor fail. Echoes the command's [SKIP] lines and updates the
+;; (pass . fail) tally.
+(def run-check-with (repo-dir desc argv env-pairs marker exact-p tally) (!io !exec)
   (let* ((res (sh/exec-in-dir repo-dir env-pairs argv ""))
          (rc (at res 0))
          (out (cat (at res 1) (at res 2)))
          (p-cnt (car tally))
-         (f-cnt (cdr tally)))
+         (f-cnt (cdr tally))
+         (marker-ok (or (not (stringp marker))
+                        (if exact-p (tk/has-output-line (at res 1) marker) (s/contains out marker)))))
     (print-skips (skip-lines out))
     (cond
       ((not (fx= rc 0))
        (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
-      ((and (stringp marker) (not (s/contains out marker)))
-       (print (cat "[FAIL] " desc ": missing " marker " marker"))
+      ((and (not marker-ok) (tk/has-skip-suite (at res 1)) (null (tk/fail-lines out)))
+       tally)
+      ((not marker-ok)
+       (print (cat "[FAIL] " desc ": missing " marker (if exact-p " stdout line" " marker")))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
       (t
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
+
+;; Runs one test command requiring exit 0 and marker as a substring of the combined output (see run-check-with).
+(def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
+  (run-check-with repo-dir desc argv env-pairs marker nil tally))
+
+;; Runs one test command requiring exit 0 and line as a whole trimmed stdout line (see run-check-with).
+(def run-line-check (repo-dir desc argv env-pairs line tally) (!io !exec)
+  (run-check-with repo-dir desc argv env-pairs line t tally))
 
 ;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc or 'o2gc (64 KiB GC heap).
 (def mode-flags (mode)
@@ -286,7 +296,7 @@
     (run-modes repo-dir alien "exp_sse_jsonrpc --caps none" "tests/exp_sse_jsonrpc_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_sse_regress --caps none" "tests/exp_sse_regress_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_jsonrpc_regress --caps try" "tests/exp_jsonrpc_regress_test.aln" (list "--caps" "try") "ALL_TESTS_PASSED" (all-modes))
-    (run-marker-check repo-dir "exp_jsonrpc_regress encoder errors (--caps try)" (list alien "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/exp_jsonrpc_regress_test.aln" "--run" "main-try") nil nil)
+    (run-line-check repo-dir "exp_jsonrpc_regress encoder errors (--caps try)" (list alien "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/exp_jsonrpc_regress_test.aln" "--run" "main-try") nil "ALL_TRY_TESTS_PASSED")
     (run-marker-check repo-dir
       "exp.path Lean 4 extraction (--lean)"
       (list alien "--lib-dir" "lib" "--file" "lib/exp/path.aln" "--lean" "--lean-out" (sh/path-join tmp-dir "path.lean"))
@@ -412,7 +422,7 @@
 (def run-deleted-cwd (repo-dir tmp-dir tag label bin rt-flags tally) (!io !fs-ro !exec)
   (if (not (sh/file-p bin))
     tally
-    (run-marker-check repo-dir (cat "exp_lib_fastpaths deleted-cwd " label)
+    (run-line-check repo-dir (cat "exp_lib_fastpaths deleted-cwd " label)
       (append (list "/bin/sh" "-c" (deleted-cwd-script) "_" (sh/path-join tmp-dir (cat "gone_" tag)) bin)
               (append rt-flags (list "--call" "deleted-cwd")))
       nil "t" tally)))
@@ -456,7 +466,7 @@
 ;; Check that dynamic annotations and native builtin validation reject the same inputs in every execution mode.
 (def run-strbuf-guard-cases ((repo-dir str) (base str) argv (guard-error str) tally) (!io !exec)
   (->> tally
-    (run-marker-check repo-dir (cat base " good parameter")
+    (run-line-check repo-dir (cat base " good parameter")
       (append argv (list "--call" "good-param")) nil "42")
     (run-marker-check repo-dir (cat base " first-class append")
       (append argv (list "--call" "first-class")) nil "\"bc\"")
@@ -2182,10 +2192,58 @@
     tally
     (run-sections repo-dir alien tmp-dir (cdr xs) (run-suite-into repo-dir alien tmp-dir (car xs) tally))))
 
-;; Entry point locating alien, running the requested exp suite section(s), cleaning up temp files, and printing the summary.
+;; Pass count from the inner run's "=== Test Summary: P passed, F failed ===" line, or -1 when it is malformed.
+(def- summary-pass-count ((ln str)) -> i64
+  (let* ((pre "=== Test Summary: ")
+         (rest (sub ln (len pre) (len ln)))
+         (sp (s/index-of rest " "))
+         (v (if (fx> sp 0) (s/parse-uint (sub rest 0 sp)) nil)))
+    (if (null v) -1 v)))
+
+;; Echoes the inner run's stdout line by line as it arrives, counting its distinct [SKIP] lines and reading the pass
+;; count from its summary line; returns (pass-count . distinct-skips), pass-count -1 when no summary was printed.
+(def- stream-inner ((h i64) (seen (map str bool)) (npass i64) (nskip i64)) -> (pair i64 i64) (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      (cons npass nskip)
+      (let ((tl (s/trim ln)))
+        (print ln)
+        (cond
+          ((and (s/starts-with tl "[SKIP]") (not (has seen tl))) (stream-inner h (put seen tl t) npass (fx+ nskip 1)))
+          ((s/starts-with tl "=== Test Summary: ") (stream-inner h seen (summary-pass-count tl) nskip))
+          (t (stream-inner h seen npass nskip)))))))
+
+;; Runs the sections in a child (this binary with --inner) streamed through stream-inner, so the verdict can count the
+;; skipped checks: a failing child fails, a run in which nothing passed fails (nothing was verified), any skip makes
+;; the verdict PASSED-WITH-SKIPS, and only a run without skips prints a bare PASSED.
+(def- run-counted ((sections (list str))) -> i64 (!io !exec)
+  (let* ((h (proc-spawn (cons (car (sys-argv)) (cons "--inner" sections))))
+         (res (stream-inner h (map) -1 0))
+         (rc (proc-wait h)))
+    (cond
+      ((not (fx= rc 0)) rc)
+      ((fx<= (car res) 0)
+       (print "No exp test PASSED: every selected check was skipped or none ran, so nothing was verified (FAIL)")
+       1)
+      ((fx> (cdr res) 0)
+       (print (cat "All exp tests PASSED-WITH-SKIPS (" (str (cdr res)) " distinct skipped checks above are NOT verified)"))
+       0)
+      (t
+       (print "All exp tests PASSED!")
+       0))))
+
+;; Entry point: without --inner it runs itself as a child and judges the counted result (run-counted); with --inner it
+;; locates alien, runs the requested exp suite section(s), cleans up temp files, and prints the summary.
 (def xa-cli-main () (!io !fs !exec)
-  (let* ((args (cdr (sys-argv)))
-         (sections (if (pairp args) args (list "all")))
+  (let ((argv (cdr (sys-argv))))
+    (if (and (pairp argv) (equal (car argv) "--inner"))
+      (run-inner (cdr argv))
+      (run-counted (if (pairp argv) argv (list "all"))))))
+
+;; Runs the requested exp suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
+;; on a usage error.
+(def- run-inner ((args (list str))) (!io !fs !exec)
+  (let* ((sections (if (pairp args) args (list "all")))
          (label (string-join sections ","))
          (repo-dir (resolve-repo-dir)))
     (cond
@@ -2216,9 +2274,7 @@
                  (print "")
                  (print (cat "=== Test Summary: " (str p-cnt) " passed, " (str f-cnt) " failed ==="))
                  (if (fx= f-cnt 0)
-                   (progn
-                     (print "All exp tests PASSED!")
-                     0)
+                   0
                    (progn
                      (print "Some tests FAILED!")
                      1)))))))))))

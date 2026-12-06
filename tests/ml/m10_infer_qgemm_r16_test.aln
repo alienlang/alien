@@ -1057,7 +1057,8 @@
                                    (strx/contains (at run 1) "GUARD_PAGES_ALL_OK")))))
     t))
 
-;; Compiles and runs the leading+trailing PROT_NONE + FE_INVALID qNaN harness under GCC and Clang.
+;; Compiles and runs the leading+trailing PROT_NONE + FE_INVALID qNaN harness under GCC and Clang (a missing clang is a
+;; [SKIP], and the [OK] line names only the compilers that ran).
 (def- test-section-guard-pages! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((g1 (sh/which "gcc"))
          (g2 (sh/which "cc"))
@@ -1068,11 +1069,15 @@
          (c2 (sh/which "clang"))
          (clang-bin (cond ((and (stringp c1) (fx> (len c1) 0) (sh/file-p c1)) c1)
                           ((and (stringp c2) (fx> (len c2) 0) (sh/file-p c2)) c2)
-                          (t ""))))
+                          (t "")))
+         (has-clang (fx> (len clang-bin) 0)))
     (progn
       (run-guard-cc! tmp "gcc" gcc-bin)
-      (if (fx> (len clang-bin) 0) (run-guard-cc! tmp "clang" clang-bin) t)
-      (print "  [OK] Section 6: leading+trailing PROT_NONE guard pages & FE_INVALID qNaN traps passed (GCC & Clang)")
+      (if has-clang
+        (run-guard-cc! tmp "clang" clang-bin)
+        (print "[SKIP] Section 6 clang guard-page/qNaN checks: clang not found"))
+      (print (cat "  [OK] Section 6: leading+trailing PROT_NONE guard pages & FE_INVALID qNaN traps passed ("
+                  (if has-clang "GCC & Clang" "GCC only") ")"))
       t)))
 
 ;; ---------------------------------------------------------------------------

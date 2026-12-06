@@ -117,17 +117,20 @@
 
 ;; Builds the daemon (ASan+UBSan when a sanitizer toolchain works) and returns
 ;; (launcher plan-cgraph-launcher sanitized-p rt-bin cuda-so cublas-so); only the second launcher
-;; enables PLAN_RUN's own capture, and the last three build launchers with other settings.
+;; enables PLAN_RUN's own capture, and the last three build launchers with other settings. Only a host where no
+;; compiler builds sanitized programs (rt-build-daemon's no-sanitizer result) falls back to a plain build with a
+;; [SKIP]; a sanitized build that fails to compile fails.
 (def- build-env! ((tmpdir str)) -> (list any) (!io !fs !fs-ro !exec !try)
   (let* ((cuda-so (build-mock-so! "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda.so")))
          (cublas-so (build-mock-so! "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas.so")))
          (asan-bin (sh/path-join tmpdir "alien-ml-rt-asan"))
          (ra (rt/rt-build-daemon asan-bin t))
+         (_ra (if (eq (car ra) 'no-sanitizer) t (assert-ok "build ASan+UBSan alien-ml-rt" ra)))
          (san (eq (car ra) 'ok))
          (rt-bin (if san
                    asan-bin
                    (let* ((plain-bin (sh/path-join tmpdir "alien-ml-rt"))
-                          (_p (print "[SKIP] ASan/UBSan daemon: no working sanitizer toolchain; using plain build"))
+                          (_p (print (cat "[SKIP] ASan/UBSan daemon (using a plain build): " (str (cdr ra)))))
                           (_b (assert-ok "build plain alien-ml-rt" (rt/rt-build-daemon plain-bin nil))))
                      plain-bin))))
     (list (build-launcher! tmpdir "mock_launcher" rt-bin cuda-so cublas-so (list (cons "ALIEN_ML_PLAN_CGRAPH" "0")))

@@ -561,36 +561,41 @@
 (def pure-lists (ts)
   (if (null ts) nil (cons (ten/tensor-to-list (car ts)) (pure-lists (cdr ts)))))
 
-;; Checks compiled concat keeps -0.0 bits and the crossing graph executes with unfused values.
+;; Checks compiled concat keeps -0.0 bits and the crossing graph executes with unfused values. Only a host without a C11
+;; compiler skips; a daemon that fails to build is a failure.
 (def test-fuse-rt-runtime () (!io !fs !fs-ro !net !exec !try)
   (let ((rb (rt/rt-build-daemon "." nil)))
-    (if (not (eq (car rb) 'ok))
-      (print (cat "  [SKIP] fuse_rt runtime checks: alien-ml-rt unavailable: " (str (cdr rb))))
-      (let* ((sess (assert-ok "rt-start cpu" (rt/rt-start (cdr rb) "cpu")))
-             (res (xa-try
-                    (lambda ()
-                      (let* ((concat-fn (lambda (ins) (ops/t-concat ins 0)))
-                             (specs (list (list "x" 'f64 '(2)) (list "y" 'f64 '(2))))
-                             (inputs (list (ten/tensor-from-f64-list '(2) '(-0.0 1.0))
-                                           (ten/tensor-from-f64-list '(2) '(2.0 -0.0))))
-                             (cg (assert-ok "compile signed-zero concat"
-                                   (frt/ml-compile-plan sess "concat_sign" 1 concat-fn specs nil)))
-                             (outs (assert-ok "exec compiled concat" (frt/ml-exec-compiled! sess cg inputs nil)))
-                             (vals (car (download-and-free! sess outs nil))))
-                        (assert-eq "compiled concat keeps -0.0 bits"
-                                   (f64-bits-list '(-0.0 1.0 2.0 -0.0)) (f64-bits-list vals)))
-                      (let* ((specs (list (list "x" 'f32 '(4)) (list "y" 'f32 '(8))))
-                             (xs (ten/tensor-from-f32-list '(4) '(-1.0 2.0 -3.0 4.0)))
-                             (ys (ten/tensor-from-f32-list '(8) '(1.0 -2.0 3.0 -4.0 5.0 6.0 -7.0 8.0)))
-                             (cg (assert-ok "compile crossing graph" (frt/ml-compile-plan sess "cyc_rt" 1 cyc-fn specs nil)))
-                             (outs (assert-ok "exec crossing graph" (frt/ml-exec-compiled! sess cg (list xs ys) nil)))
-                             (got (download-and-free! sess outs nil)))
-                        (assert-eq "crossing graph compiled == pure" (pure-lists (cyc-fn (list xs ys))) got))
-                      t))))
-        (rt/rt-stop sess)
-        (if (not (eq (at res 0) 'ok))
-          (error (cat "fuse_rt runtime checks failed: " (str (at res 1))))
-          (print "  [OK] fuse_rt compiled concat -0.0 bits + crossing graph on alien-ml-rt"))))))
+    (cond
+      ((eq (car rb) 'no-cc)
+       (print (cat "  [SKIP] fuse_rt runtime checks: " (str (cdr rb)))))
+      ((not (eq (car rb) 'ok))
+       (error (cat "fuse_rt runtime checks: alien-ml-rt build failed: " (str (cdr rb)))))
+      (t
+       (let* ((sess (assert-ok "rt-start cpu" (rt/rt-start (cdr rb) "cpu")))
+              (res (xa-try
+                     (lambda ()
+                       (let* ((concat-fn (lambda (ins) (ops/t-concat ins 0)))
+                              (specs (list (list "x" 'f64 '(2)) (list "y" 'f64 '(2))))
+                              (inputs (list (ten/tensor-from-f64-list '(2) '(-0.0 1.0))
+                                            (ten/tensor-from-f64-list '(2) '(2.0 -0.0))))
+                              (cg (assert-ok "compile signed-zero concat"
+                                    (frt/ml-compile-plan sess "concat_sign" 1 concat-fn specs nil)))
+                              (outs (assert-ok "exec compiled concat" (frt/ml-exec-compiled! sess cg inputs nil)))
+                              (vals (car (download-and-free! sess outs nil))))
+                         (assert-eq "compiled concat keeps -0.0 bits"
+                                    (f64-bits-list '(-0.0 1.0 2.0 -0.0)) (f64-bits-list vals)))
+                       (let* ((specs (list (list "x" 'f32 '(4)) (list "y" 'f32 '(8))))
+                              (xs (ten/tensor-from-f32-list '(4) '(-1.0 2.0 -3.0 4.0)))
+                              (ys (ten/tensor-from-f32-list '(8) '(1.0 -2.0 3.0 -4.0 5.0 6.0 -7.0 8.0)))
+                              (cg (assert-ok "compile crossing graph" (frt/ml-compile-plan sess "cyc_rt" 1 cyc-fn specs nil)))
+                              (outs (assert-ok "exec crossing graph" (frt/ml-exec-compiled! sess cg (list xs ys) nil)))
+                              (got (download-and-free! sess outs nil)))
+                         (assert-eq "crossing graph compiled == pure" (pure-lists (cyc-fn (list xs ys))) got))
+                       t))))
+         (rt/rt-stop sess)
+         (if (not (eq (at res 0) 'ok))
+           (error (cat "fuse_rt runtime checks failed: " (str (at res 1))))
+           (print "  [OK] fuse_rt compiled concat -0.0 bits + crossing graph on alien-ml-rt")))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 10. Real NVIDIA ptxas (sm_80 / sm_90) on every new emission pattern

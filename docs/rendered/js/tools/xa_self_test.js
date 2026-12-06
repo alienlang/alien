@@ -405,7 +405,10 @@ function xatSelectedPhases(cfg) {
   }
 }
 
-/** Pretty-print each `tool|label` record from `skips.log` in the final test summary. */
+/**
+ * Pretty-print each `tool|label` record from `skips.log` in the final test summary (tool "=": a forwarded child skip,
+ * printed verbatim).
+ */
 /** @caps (!io) */
 function xatPrintSkipsLoop(s, idx, n) {
   if ((idx >= n)) {
@@ -420,7 +423,7 @@ function xatPrintSkipsLoop(s, idx, n) {
     } else {
       const tool = al_sub(line, 0n, bar);
       const label = al_sub(line, al_wrap((bar + 1n)), al_len(line));
-      print(("  [SKIP] " + label + (al_equal(tool, "Darwin") ? " on Darwin" : (": " + tool + " not found"))));
+      print(("  [SKIP] " + label + (al_equal(tool, "Darwin") ? " on Darwin" : (al_equal(tool, "=") ? "" : (": " + tool + " not found")))));
     }
     return xatPrintSkipsLoop(s, al_wrap((end + 1n)), n);
   }

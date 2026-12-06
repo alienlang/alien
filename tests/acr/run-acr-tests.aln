@@ -34,6 +34,15 @@
   (print (cat "[SKIP] " msg))
   (vec (at tly 0) (at tly 1) (fx+ (at tly 2) 1)))
 
+;; Records each distinct `[SKIP]` line of a fixture's output (from tk/skip-scan) as a skip of tag, so a sub-check that a
+;; passing fixture skipped is counted (and fails --strict) instead of vanishing behind its PASS.
+(def- record-subskips ((tly Tally) (tag str) (lines StrList)) -> Tally !io
+  (if (null lines)
+    tly
+    (let* ((ln (car lines))
+           (why (if (s/starts-with ln "[SKIP] ") (sub ln 7 (len ln)) ln)))
+      (record-subskips (record-skip tly (cat tag ": " why)) tag (cdr lines)))))
+
 ;; Return the first executable file path from candidates, or nil if none exist.
 (def- find-first-exec ((cands StrList)) !fs-ro
   (cond
@@ -248,14 +257,16 @@
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
          (let* ((fallback-p (and t56-p (s/contains out "backend=epoll-fallback")))
-                (passed (record-pass tly (cat tag (if fallback-p " [fallback]" "") " (" (str ms) " ms)"))))
+                (passed (record-subskips (record-pass tly (cat tag (if fallback-p " [fallback]" "") " (" (str ms) " ms)"))
+                                         tag (tk/skip-scan out))))
            (cons (cond
                    ((not (equal name "t49_acr_reactor_inline_timers")) passed)
                    ((fx= workers 1) (run-t49-home-case passed bin tier "1" "busy-home"))
                    (t (run-t49-home-case (run-t49-home-case passed bin tier "2" "busy-home")
                         bin tier "2" "sleeping-home")))
                  (put outputs key out)))))
-      ((and (fx= rc 0) (s/contains out "[SKIP] "))
+      ;; Without PASS, exit 0 is a skip only when the fixture skipped and printed no failure line (tk/fail-lines).
+      ((and (fx= rc 0) (s/contains out "[SKIP] ") (null (tk/fail-lines out)))
        (progn
          (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
          (cons (record-skip tly (cat tag (if skip (cat ": " skip) (cat " (" (str ms) " ms)")))) outputs)))
