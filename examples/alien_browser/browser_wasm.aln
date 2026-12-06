@@ -1,0 +1,77 @@
+;;; examples/alien_browser/browser_wasm.aln -- Thin !ffi wasm32-web adapter for zero-server AlienBrowser
+;;; Exposes `browser_audit_aml_json` (parse + 4-gate security audit + canonical .amlb encode) and
+;;; `browser_render_aml_png` (full layout + compositor validate + RGBA/PNG rasterization) in WebAssembly.
+;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib \
+;;;          --file examples/alien_browser/browser_wasm.aln --out-obj alien_browser.wasm
+
+(import result :as res)
+(import exp.json :as json)
+(import exp.browser.verify_sec :as vs)
+(import exp.browser.limits :as lim)
+(import exp.browser.sec_url :as u)
+(import exp.browser.aml_parse :as ap)
+(import exp.browser.aml_bin :as ab)
+(import exp.browser.sec_validate :as sv)
+(import exp.browser.browser :as br)
+
+;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+;; Convert SecFinding list into JSON array string.
+(def- findings-to-json ((fs (list lim/SecFinding)) (first bool)) -> str
+  (if (null fs)
+    ""
+    (let* ((f (car fs))
+           (sep (if first "" ","))
+           (item (cat sep "{\"severity\":" (str (lim/secfinding-severity f))
+                      ",\"code\":" (json/quote-str (lim/secfinding-code f))
+                      ",\"detail\":" (json/quote-str (lim/secfinding-detail f)) "}")))
+      (cat item (findings-to-json (cdr fs) nil)))))
+
+;; Audit an .aml document string, returning JSON report with risk tier, no_auto_fetch, .amlb byte size, and findings.
+(def browser-audit-aml-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "playground.alien.dev" 443 nil))
+              (apol (sv/audit-default-policy)))
+         (match (ap/aml-parse src)
+           ((res/Err e)
+            (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok doc)
+            (let* ((rep (sv/aml-sec-audit doc orig apol))
+                   (ok-s (if (sv/secreport-ok rep) "true" "false"))
+                   (naf-s (if (sv/secreport-no-auto-fetch rep) "true" "false"))
+                   (bin-len (match (ab/aml-encode-bin doc (sv/secreport-risk-tier rep))
+                              ((res/Ok b) (len b))
+                              ((res/Err _) 0)))
+                   (body (cat "{\"ok\":" ok-s
+                              ",\"risk_tier\":" (str (sv/secreport-risk-tier rep))
+                              ",\"no_auto_fetch\":" naf-s
+                              ",\"aml_bytes\":" (str (len src))
+                              ",\"amlb_bytes\":" (str bin-len)
+                              ",\"findings\":[" (findings-to-json (sv/secreport-findings rep) t) "]}")))
+              (write-out body out-buf out-cap)))))))))
+
+;; Parse, security-audit, lay out, validate, and paint an .aml document straight to PNG bytes inside Wasm.
+(def browser-render-aml-png ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let ((src (ffi-read-str in-ptr in-len)))
+         (match (br/browser-render-aml-to-png src "https://playground.alien.dev/" 480 270)
+           ((res/Err _) -1)
+           ((res/Ok png) (write-out png out-buf out-cap))))))))
+
+(export-c "browser_audit_aml_json" browser-audit-aml-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_render_aml_png" browser-render-aml-png
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
