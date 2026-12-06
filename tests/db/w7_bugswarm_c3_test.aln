@@ -519,12 +519,16 @@
 
 ;; Regressions J1-J3 + JSONB edge cases (UTF-8, surrogates, depth cap, dup keys, GIN rebuild).
 (def- test-jsonb-regressions () -> bool !io
-  (let* (;; J1: Crafted AJNB TAG-I64 outside 61-bit range must be rejected by jsonb-from-u8-vec!
+  (let* (;; J1: a crafted AJNB TAG-I64 holding INT64_MAX (outside the 61-bit fixnum range) must load without a crash.
+         ;; Since R70 the tag stores the whole i64 range exactly (jsonb-parse writes such ids) and every consumer is
+         ;; BigInt-safe, so the value renders exactly and contains itself instead of being rejected.
          (raw-j1 (cat "AJNB" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
                       (bytes-byte 3) (bytes-u32 4294967295) (bytes-u32 2147483647)))
          (v-j1 (u8-vec-copy-str (u8-vec-make (len raw-j1) 0) 0 raw-j1))
-         (_ (assert! (match (jb/jsonb-from-u8-vec v-j1) ((res/Err _) t) (_ nil))
-                     "J1: AJNB TAG-I64 outside 61-bit range rejected cleanly"))
+         (_ (assert! (match (jb/jsonb-from-u8-vec v-j1)
+                       ((res/Ok j) (and (equal (jb/jsonb-to-json j) "9223372036854775807") (jb/jsonb-contains? j j)))
+                       (_ nil))
+                     "J1: AJNB TAG-I64 INT64_MAX loads exactly and stays BigInt-safe"))
          ;; J2: jsonb-parse must reject invalid UTF-8 bytes
          (bad-utf8 (cat "\"" (bytes-byte 255) "\""))
          (_ (assert! (match (jb/jsonb-parse bad-utf8) ((res/Err _) t) (_ nil))
