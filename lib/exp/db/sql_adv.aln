@@ -582,10 +582,11 @@
     (if (null cols) m
       (row-to-map (cdr cols) vs (fx+ i 1) (put m (string-downcase (dbt/coldef-name (car cols))) (at vs i)))))
 
-  ;; Process each VALUES tuple of an UPSERT sequentially against the live staging snapshot.
+  ;; Process each VALUES tuple of an UPSERT sequentially against the live staging snapshot. seen holds the keys this
+  ;; statement already inserted or updated: DO UPDATE on one of them fails, as in PostgreSQL (SQLSTATE 21000).
   (def- upsert-rows-loop ((tx st/DbTxn) (tid i64) (sc dbt/TableSchema) (spec UpsertSpec)
                           (rows-sql (list str)) (pvec (vec sql/SqlValue))
-                          (changes i64) (affected (list dbt/DbRow)))
+                          (changes i64) (affected (list dbt/DbRow)) (seen (map i64 bool)))
       -> (res/Result (tuple st/DbTxn i64 (list dbt/DbRow)) dbt/DbErr)
     (if (null rows-sql)
       (res/Ok (vec tx changes (reverse affected)))
@@ -611,9 +612,12 @@
                          (match (st/db-txn-put tx tid cand)
                            ((res/Err e) (res/Err e))
                            ((res/Ok tx2)
-                            (upsert-rows-loop tx2 tid sc spec (cdr rows-sql) pvec (fx+ changes 1) (cons cand affected))))))
+                            (upsert-rows-loop tx2 tid sc spec (cdr rows-sql) pvec (fx+ changes 1) (cons cand affected)
+                                              (put seen (dbt/dbrow-pk cand) t))))))
                       ((not (upsertspec-do-update spec))
-                       (upsert-rows-loop tx tid sc spec (cdr rows-sql) pvec changes affected))
+                       (upsert-rows-loop tx tid sc spec (cdr rows-sql) pvec changes affected seen))
+                      ((has seen (dbt/dbrow-pk hit))
+                       (res/Err (dbt/DbErrSql "sql: ON CONFLICT DO UPDATE command cannot affect row a second time")))
                       (t
                        (match (eval-update-set sc hit cand (upsertspec-set-cols spec) (upsertspec-set-exprs spec) pvec)
                          ((res/Err e) (res/Err e))
@@ -629,7 +633,8 @@
                                      ((res/Err e) (res/Err e))
                                      ((res/Ok tx2)
                                       (upsert-rows-loop tx2 tid sc spec (cdr rows-sql) pvec
-                                                        (fx+ changes 1) (cons updated affected))))))))))))))))))))))))
+                                                        (fx+ changes 1) (cons updated affected)
+                                                        (put seen (dbt/dbrow-pk updated) t))))))))))))))))))))))))
 
   ;; Evaluate optional RETURNING projection over affected UPSERT rows with bound query parameters.
   (def- eval-upsert-returning ((sc dbt/TableSchema) (affected (list dbt/DbRow)) (proj str)
@@ -699,7 +704,7 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok _)
                      (let ((tx-g (se/sql-guard-write tx (dbt/tableschema-name sc))))
-                       (match (upsert-rows-loop tx-g tid sc spec (upsertspec-rows-sql spec) pvec 0 nil)
+                       (match (upsert-rows-loop tx-g tid sc spec (upsertspec-rows-sql spec) pvec 0 nil (map))
                          ((res/Err e) (res/Err e))
                          ((res/Ok out)
                           (let ((tx2 (at out 0)) (chg (at out 1)) (aff (at out 2))
@@ -942,14 +947,28 @@
     (if (null rows) (reverse acc)
       (copy-format-rows-loop (cdr rows) spec (cons (copy-format-row (car rows) spec nil) acc))))
 
-  ;; Split COPY payload into lines (stripping trailing \r).
-  (def- split-copy-lines ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
-    (cond
-      ((fx>= i (len s))
-       (reverse (if (fx< start (len s)) (cons (strip-cr (sub s start (len s))) acc) acc)))
-      ((fx= (at s i) 10)
-       (split-copy-lines s (fx+ i 1) (fx+ i 1) (cons (strip-cr (sub s start i)) acc)))
-      (t (split-copy-lines s (fx+ i 1) start acc))))
+  ;; Split a COPY text payload into lines at each LF (stripping one trailing CR), slicing without per-byte work.
+  (def- split-copy-lines ((s str) (start i64) (acc (list str))) -> (list str)
+    (let ((nl (bytes-find-byte s start 10)))
+      (if (fx< nl 0)
+        (reverse (if (fx< start (len s)) (cons (strip-cr (sub s start (len s))) acc) acc))
+        (split-copy-lines s (fx+ nl 1) (cons (strip-cr (sub s start nl)) acc)))))
+
+  ;; Split a COPY CSV payload into records at each LF outside double quotes (a quoted field may hold LF or CRLF, as
+  ;; COPY TO STDOUT CSV emits), stripping one trailing CR. pos is the scan position outside quotes and nl0 the
+  ;; first LF at or after an earlier position (rescanned only once pos passes it).
+  (def- split-csv-records ((s str) (start i64) (pos i64) (nl0 i64) (acc (list str))) -> (list str)
+    (let ((nl (if (and (fx>= nl0 0) (fx< nl0 pos)) (bytes-find-byte s pos 10) nl0))
+          (q (bytes-find-byte s pos 34)))
+      (cond
+        ((and (fx>= q 0) (or (fx< nl 0) (fx< q nl)))
+         (let ((cq (bytes-find-byte s (fx+ q 1) 34)))
+           (if (fx< cq 0)
+             (reverse (cons (strip-cr (sub s start (len s))) acc))
+             (split-csv-records s start (fx+ cq 1) nl acc))))
+        ((fx>= nl 0)
+         (split-csv-records s (fx+ nl 1) (fx+ nl 1) (bytes-find-byte s (fx+ nl 1) 10) (cons (strip-cr (sub s start nl)) acc)))
+        (t (reverse (if (fx< start (len s)) (cons (strip-cr (sub s start (len s))) acc) acc))))))
 
   ;; Strip a single trailing CR byte if present.
   (def- strip-cr ((line str)) -> str
@@ -957,70 +976,94 @@
       (sub line 0 (fx- (len line) 1))
       line))
 
-  ;; Unescape one PG COPY text field, rejecting a trailing lone backslash.
-  (def- copy-text-unescape ((s str) (i i64) (acc (list str))) -> (res/Result str str)
+  ;; Value of hex digit byte b, or -1.
+  (def- hex-digit ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          (t -1)))
+
+  ;; Accumulate up to max-n digits of base (8 or 16) from s at i, returning (value . next-index).
+  (def- escape-digits ((s str) (i i64) (base i64) (max-n i64) (acc i64)) -> (pair i64 i64)
+    (let ((d (if (fx< i (len s)) (hex-digit (at s i)) -1)))
+      (if (or (fx<= max-n 0) (fx< d 0) (fx>= d base))
+        (cons acc i)
+        (escape-digits s (fx+ i 1) base (fx- max-n 1) (fx+ (fx* acc base) d)))))
+
+  ;; Decode the PostgreSQL COPY text escape whose letter is at i (after the backslash): \b \f \n \r \t \v, 1-3 octal
+  ;; digits, x with 1-2 hex digits, or any other byte taken literally. Returns (bytes . next-index).
+  (def- decode-copy-escape ((s str) (i i64)) -> (pair str i64)
+    (let ((c (at s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 55))
+         (let ((pr (escape-digits s i 8 3 0))) (cons (bytes-byte (fxand (car pr) 255)) (cdr pr))))
+        ((and (fx= c 120) (fx< (fx+ i 1) (len s)) (fx>= (hex-digit (at s (fx+ i 1))) 0))
+         (let ((pr (escape-digits s (fx+ i 1) 16 2 0))) (cons (bytes-byte (car pr)) (cdr pr))))
+        ((fx= c 98) (cons (bytes-byte 8) (fx+ i 1)))
+        ((fx= c 102) (cons (bytes-byte 12) (fx+ i 1)))
+        ((fx= c 110) (cons "\n" (fx+ i 1)))
+        ((fx= c 114) (cons "\r" (fx+ i 1)))
+        ((fx= c 116) (cons "\t" (fx+ i 1)))
+        ((fx= c 118) (cons (bytes-byte 11) (fx+ i 1)))
+        (t (cons (bytes-byte c) (fx+ i 1))))))
+
+  ;; Unescape one PG COPY text field, returning it unchanged when it holds no backslash.
+  (def- copy-text-unescape ((s str)) -> (res/Result str str)
+    (let ((bs (bytes-find-byte s 0 92)))
+      (if (fx< bs 0) (res/Ok s) (unescape-segments s 0 bs nil))))
+
+  ;; Copy the bytes before each backslash at bs as one slice and decode its escape, rejecting a trailing backslash.
+  (def- unescape-segments ((s str) (start i64) (bs i64) (acc (list str))) -> (res/Result str str)
     (cond
-      ((fx>= i (len s)) (res/Ok (bytes-concat (reverse acc))))
-      ((fx= (at s i) 92)
-       (if (fx>= (fx+ i 1) (len s))
-         (res/Err "malformed trailing backslash escape in COPY text")
-         (let* ((c (at s (fx+ i 1)))
-                (rep (cond ((fx= c 98) (bytes-byte 8))
-                           ((fx= c 102) (bytes-byte 12))
-                           ((fx= c 110) "\n")
-                           ((fx= c 114) "\r")
-                           ((fx= c 116) "\t")
-                           ((fx= c 118) (bytes-byte 11))
-                           (t (bytes-byte c)))))
-           (copy-text-unescape s (fx+ i 2) (cons rep acc)))))
-      (t (copy-text-unescape s (fx+ i 1) (cons (bytes-byte (at s i)) acc)))))
+      ((fx< bs 0) (res/Ok (bytes-concat (reverse (cons (sub s start (len s)) acc)))))
+      ((fx>= (fx+ bs 1) (len s)) (res/Err "malformed trailing backslash escape in COPY text"))
+      (t (let ((pr (decode-copy-escape s (fx+ bs 1))))
+           (unescape-segments s (cdr pr) (bytes-find-byte s (cdr pr) 92) (cons (car pr) (cons (sub s start bs) acc)))))))
 
   ;; Split one delimited COPY text line on delim byte, pairing each raw field with quoted=nil.
-  (def- split-text-fields ((line str) (delim i64) (i i64) (start i64) (acc (list (pair str bool))))
+  (def- split-text-fields ((line str) (delim i64) (start i64) (acc (list (pair str bool))))
       -> (res/Result (list (pair str bool)) str)
-    (cond
-      ((fx>= i (len line)) (res/Ok (reverse (cons (cons (sub line start (len line)) nil) acc))))
-      ((fx= (at line i) delim)
-       (split-text-fields line delim (fx+ i 1) (fx+ i 1) (cons (cons (sub line start i) nil) acc)))
-      (t (split-text-fields line delim (fx+ i 1) start acc))))
+    (let ((d (bytes-find-byte line start delim)))
+      (if (fx< d 0)
+        (res/Ok (reverse (cons (cons (sub line start (len line)) nil) acc)))
+        (split-text-fields line delim (fx+ d 1) (cons (cons (sub line start d) nil) acc)))))
 
-  ;; Split one RFC 4180 / PG CSV line into (text . was-quoted) pairs, rejecting unterminated or stray quotes.
-  ;; Mode: 0 = field start, 1 = inside unquoted field, 2 = inside quoted field, 3 = immediately after closing quote.
-  (def- split-csv-fields ((line str) (delim i64) (i i64) (mode i64) (cur (list str)) (acc (list (pair str bool))))
+  ;; Split one RFC 4180 / PG CSV record into (text . was-quoted) pairs by slicing, rejecting unterminated quotes,
+  ;; a quote inside an unquoted field, and bytes after a closing quote. p is the start of the next field.
+  (def- split-csv-fields ((line str) (delim i64) (p i64) (acc (list (pair str bool))))
       -> (res/Result (list (pair str bool)) str)
-    (if (fx>= i (len line))
-      (if (fx= mode 2)
-        (res/Err "unterminated quoted field in COPY CSV")
-        (res/Ok (reverse (cons (cons (bytes-concat (reverse cur)) (fx= mode 3)) acc))))
-      (let ((b (at line i)))
-        (cond
-          ((fx= mode 0)
+    (let ((n (len line)))
+      (cond
+        ((fx>= p n) (res/Ok (reverse (cons (cons "" nil) acc))))
+        ((fx= (at line p) 34) (csv-quoted-field line delim (fx+ p 1) (fx+ p 1) nil acc))
+        (t
+         (let* ((d (bytes-find-byte line p delim)) (end (if (fx< d 0) n d)) (q (bytes-find-byte line p 34)))
            (cond
-             ((fx= b 34) (split-csv-fields line delim (fx+ i 1) 2 nil acc))
-             ((fx= b delim) (split-csv-fields line delim (fx+ i 1) 0 nil (cons (cons "" nil) acc)))
-             (t (split-csv-fields line delim (fx+ i 1) 1 (list (bytes-byte b)) acc))))
-          ((fx= mode 1)
+             ((and (fx>= q 0) (fx< q end)) (res/Err "unexpected quote inside unquoted COPY CSV field"))
+             ((fx< d 0) (res/Ok (reverse (cons (cons (sub line p n) nil) acc))))
+             (t (split-csv-fields line delim (fx+ d 1) (cons (cons (sub line p d) nil) acc)))))))))
+
+  ;; Scan a quoted CSV field whose content resumes at pos (seg is the start of the pending slice), joining "" pairs.
+  (def- csv-quoted-field ((line str) (delim i64) (seg i64) (pos i64) (parts (list str)) (acc (list (pair str bool))))
+      -> (res/Result (list (pair str bool)) str)
+    (let ((q (bytes-find-byte line pos 34)) (n (len line)))
+      (cond
+        ((fx< q 0) (res/Err "unterminated quoted field in COPY CSV"))
+        ((and (fx< (fx+ q 1) n) (fx= (at line (fx+ q 1)) 34))
+         (csv-quoted-field line delim (fx+ q 2) (fx+ q 2) (cons (sub line seg (fx+ q 1)) parts) acc))
+        (t
+         (let ((field (cons (bytes-concat (reverse (cons (sub line seg q) parts))) t)))
            (cond
-             ((fx= b delim) (split-csv-fields line delim (fx+ i 1) 0 nil (cons (cons (bytes-concat (reverse cur)) nil) acc)))
-             ((fx= b 34) (res/Err "unexpected quote inside unquoted COPY CSV field"))
-             (t (split-csv-fields line delim (fx+ i 1) 1 (cons (bytes-byte b) cur) acc))))
-          ((fx= mode 2)
-           (cond
-             ((and (fx= b 34) (fx< (fx+ i 1) (len line)) (fx= (at line (fx+ i 1)) 34))
-              (split-csv-fields line delim (fx+ i 2) 2 (cons "\"" cur) acc))
-             ((fx= b 34) (split-csv-fields line delim (fx+ i 1) 3 cur acc))
-             (t (split-csv-fields line delim (fx+ i 1) 2 (cons (bytes-byte b) cur) acc))))
-          (t
-           (if (fx= b delim)
-             (split-csv-fields line delim (fx+ i 1) 0 nil (cons (cons (bytes-concat (reverse cur)) t) acc))
-             (res/Err "unexpected character after closing quote in COPY CSV")))))))
+             ((fx= (fx+ q 1) n) (res/Ok (reverse (cons field acc))))
+             ((fx= (at line (fx+ q 1)) delim) (split-csv-fields line delim (fx+ q 2) (cons field acc)))
+             (t (res/Err "unexpected character after closing quote in COPY CSV"))))))))
 
   ;; Parse one raw COPY field (with its CSV quoted flag) into a typed DbVal without SQL execution.
   (def- parse-copy-field ((raw str) (quoted bool) (col dbt/ColDef) (spec CopySpec)) -> (res/Result dbt/DbVal str)
     (if (and (not quoted) (equal raw (copyspec-null-str spec)))
       (if (dbt/coldef-nullable col) (res/Ok (dbt/DbNull))
         (res/Err (cat "NOT NULL violation in COPY column " (dbt/coldef-name col))))
-      (match (if (copyspec-csv spec) (res/Ok raw) (copy-text-unescape raw 0 nil))
+      (match (if (copyspec-csv spec) (res/Ok raw) (copy-text-unescape raw))
         ((res/Err e) (res/Err e))
         ((res/Ok txt)
          (let ((ty (dbt/coldef-type col)))
@@ -1038,67 +1081,100 @@
                     (t (res/Err (cat "invalid boolean in COPY: " txt)))))
              (t (res/Err "unsupported column type in COPY"))))))))
 
+  ;; Column plan resolved once per COPY: for each schema column, the index of its field in each line (-1 when the
+  ;; column list omits it), the field count, and the primary key position.
+  (struct CopyPlan
+    (cols (list dbt/ColDef))
+    (srcs (list i64))
+    (nfields i64)
+    (pk-i i64))
+
+  ;; Field index of schema column name nm (lowercase) in the target list, or -1.
+  (def- name-index ((ns (list str)) (nm str) (i i64)) -> i64
+    (cond ((null ns) -1) ((equal (car ns) nm) i) (t (name-index (cdr ns) nm (fx+ i 1)))))
+
+  ;; Field source index of every schema column.
+  (def- plan-srcs ((cols (list dbt/ColDef)) (ns (list str)) (acc (list i64))) -> (list i64)
+    (if (null cols) (reverse acc)
+      (plan-srcs (cdr cols) ns (cons (name-index ns (string-downcase (dbt/coldef-name (car cols))) 0) acc))))
+
+  ;; Validate the COPY column list once (unknown or duplicate names fail) and build its CopyPlan.
+  (def- copy-plan ((sc dbt/TableSchema) (spec CopySpec)) -> (res/Result CopyPlan str)
+    (let* ((cols (dbt/tableschema-cols sc))
+           (ns (if (null (copyspec-cols spec)) (map-col-names cols nil) (copyspec-cols spec)))
+           (pk-i (col-pos cols (string-downcase (dbt/tableschema-pk-col sc)) 0)))
+      (match (copy-names-valid cols ns (map))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (if (fx< pk-i 0) (res/Err "COPY table schema missing primary key")
+           (res/Ok (make-copyplan cols (plan-srcs cols ns nil) (length ns) pk-i)))))))
+
+  ;; Reject a COPY target column that the table lacks or that the list names twice.
+  (def- copy-names-valid ((cols (list dbt/ColDef)) (ns (list str)) (seen (map str bool))) -> (res/Result bool str)
+    (cond
+      ((null ns) (res/Ok t))
+      ((fx< (col-pos cols (car ns) 0) 0) (res/Err (cat "no such column in COPY: " (car ns))))
+      ((has seen (car ns)) (res/Err (cat "duplicate column in COPY: " (car ns))))
+      (t (copy-names-valid cols (cdr ns) (put seen (car ns) t)))))
+
   ;; Parse accumulated COPY FROM STDIN payload into validated DbRows.
   (def copy-parse-data ((data str) (sc dbt/TableSchema) (spec CopySpec)) -> (res/Result (list dbt/DbRow) str)
-    (let* ((raw-lines (split-copy-lines data 0 0 nil))
-           (lines (if (and (copyspec-header spec) (not (null raw-lines))) (cdr raw-lines) raw-lines))
-           (sc-cols (dbt/tableschema-cols sc))
-           (target-names (if (null (copyspec-cols spec)) (map-col-names sc-cols nil) (copyspec-cols spec))))
-      (parse-copy-lines-loop lines sc target-names spec nil)))
+    (match (copy-plan sc spec)
+      ((res/Err e) (res/Err e))
+      ((res/Ok plan)
+       (let* ((raw-lines (if (copyspec-csv spec) (split-csv-records data 0 0 (bytes-find-byte data 0 10) nil) (split-copy-lines data 0 nil)))
+              (lines (if (and (copyspec-header spec) (not (null raw-lines))) (cdr raw-lines) raw-lines)))
+         (parse-copy-lines-loop lines plan spec nil)))))
 
   ;; Convert each COPY input line into a DbRow, stopping at "\." terminator in text mode.
-  (def- parse-copy-lines-loop ((lines (list str)) (sc dbt/TableSchema) (tnames (list str))
-                               (spec CopySpec) (acc (list dbt/DbRow))) -> (res/Result (list dbt/DbRow) str)
+  (def- parse-copy-lines-loop ((lines (list str)) (plan CopyPlan) (spec CopySpec) (acc (list dbt/DbRow)))
+      -> (res/Result (list dbt/DbRow) str)
     (if (null lines)
       (res/Ok (reverse acc))
       (let ((line (car lines)))
         (cond
           ((and (not (copyspec-csv spec)) (equal line "\\.")) (res/Ok (reverse acc)))
-          ((fx= (len line) 0) (parse-copy-lines-loop (cdr lines) sc tnames spec acc))
+          ((fx= (len line) 0) (parse-copy-lines-loop (cdr lines) plan spec acc))
           (t
            (let ((f-res (if (copyspec-csv spec)
-                          (split-csv-fields line (copyspec-delim spec) 0 0 nil nil)
-                          (split-text-fields line (copyspec-delim spec) 0 0 nil))))
+                          (split-csv-fields line (copyspec-delim spec) 0 nil)
+                          (split-text-fields line (copyspec-delim spec) 0 nil))))
              (match f-res
                ((res/Err e) (res/Err e))
                ((res/Ok fields)
-                (if (not (fx= (len fields) (len tnames)))
+                (if (not (fx= (length fields) (copyplan-nfields plan)))
                   (res/Err "COPY field count does not match column list")
-                  (match (parse-copy-row sc tnames fields spec)
+                  (match (parse-copy-row plan (apply vec fields) spec)
                     ((res/Err e) (res/Err e))
-                    ((res/Ok row) (parse-copy-lines-loop (cdr lines) sc tnames spec (cons row acc)))))))))))))
+                    ((res/Ok row) (parse-copy-lines-loop (cdr lines) plan spec (cons row acc)))))))))))))
 
-  ;; Build one DbRow from parsed COPY fields.
-  (def- parse-copy-row ((sc dbt/TableSchema) (tnames (list str)) (fields (list (pair str bool))) (spec CopySpec))
-      -> (res/Result dbt/DbRow str)
-    (match (parse-copy-fields-map (dbt/tableschema-cols sc) tnames fields spec (map))
+  ;; Build one schema-ordered DbRow from a line's fields through the precomputed plan.
+  (def- parse-copy-row ((plan CopyPlan) (fields (vec (pair str bool))) (spec CopySpec)) -> (res/Result dbt/DbRow str)
+    (match (copy-row-vals (copyplan-cols plan) (copyplan-srcs plan) fields spec nil)
       ((res/Err e) (res/Err e))
-      ((res/Ok vmap)
-       (match (fill-schema-vals (dbt/tableschema-cols sc) vmap nil)
-         ((res/Err e) (res/Err (dbt/db-err-msg e)))
-         ((res/Ok ordered)
-          (let ((pk-i (col-pos (dbt/tableschema-cols sc) (string-downcase (dbt/tableschema-pk-col sc)) 0))
-                (vvec (apply vec ordered)))
-            (if (fx< pk-i 0)
-              (res/Err "COPY table schema missing primary key")
-              (match (at vvec pk-i)
-                ((dbt/DbInt pk) (res/Ok (dbt/make-dbrow pk vvec)))
-                (_ (res/Err "COPY requires integer primary key"))))))))))
+      ((res/Ok ordered)
+       (let ((vvec (apply vec ordered)))
+         (match (at vvec (copyplan-pk-i plan))
+           ((dbt/DbInt pk) (res/Ok (dbt/make-dbrow pk vvec)))
+           (_ (res/Err "COPY requires integer primary key")))))))
 
-  ;; Map target column names and raw fields to typed DbVals, rejecting unknown or duplicate target columns.
-  (def- parse-copy-fields-map ((sc-cols (list dbt/ColDef)) (ns (list str)) (fs (list (pair str bool)))
-                               (spec CopySpec) (m (map str dbt/DbVal))) -> (res/Result (map str dbt/DbVal) str)
-    (if (null ns)
-      (res/Ok m)
-      (let ((col-nm (car ns)) (idx (col-pos sc-cols (car ns) 0)))
-        (cond
-          ((fx< idx 0) (res/Err (cat "no such column in COPY: " col-nm)))
-          ((has m col-nm) (res/Err (cat "duplicate column in COPY: " col-nm)))
-          (t
-           (let ((fp (car fs)))
-             (match (parse-copy-field (car fp) (cdr fp) (nth idx sc-cols) spec)
-               ((res/Err e) (res/Err e))
-               ((res/Ok v) (parse-copy-fields-map sc-cols (cdr ns) (cdr fs) spec (put m col-nm v))))))))))
+  ;; Typed value of every schema column: its parsed field, or NULL (NOT NULL checked) when the list omits it.
+  (def- copy-row-vals ((cols (list dbt/ColDef)) (srcs (list i64)) (fields (vec (pair str bool))) (spec CopySpec)
+                       (acc (list dbt/DbVal))) -> (res/Result (list dbt/DbVal) str)
+    (if (null cols)
+      (res/Ok (reverse acc))
+      (let* ((col (car cols))
+             (si (car srcs))
+             (vr
+               (cond
+                 ((fx>= si 0)
+                  (let ((fp (at fields si))) (parse-copy-field (car fp) (cdr fp) col spec)))
+                 ((dbt/coldef-nullable col) (res/Ok (dbt/DbNull)))
+                 (t
+                  (res/Err (cat "constraint: NOT NULL constraint failed: " (dbt/coldef-name col)))))))
+        (match vr
+          ((res/Err e) (res/Err e))
+          ((res/Ok v) (copy-row-vals (cdr cols) (cdr srcs) fields spec (cons v acc)))))))
 
   ;; Stage all COPY FROM STDIN rows into tx with SI write guard, refusing hidden internal catalog tables.
   (def copy-stage-rows ((tx st/DbTxn) (table str) (rows (list dbt/DbRow)))
@@ -1113,14 +1189,18 @@
                 (tx-g (se/sql-guard-write tx (dbt/tableschema-name sc))))
            (copy-put-loop tx-g tid rows 0))))))
 
-  ;; Stage a list of DbRows via db-txn-put and count rows written.
+  ;; Stage a list of DbRows via db-txn-put and count rows written. COPY inserts: a key already present (stored or
+  ;; earlier in the same payload) is a unique violation, never a silent overwrite.
   (def- copy-put-loop ((tx st/DbTxn) (tid i64) (rows (list dbt/DbRow)) (n i64))
       -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
     (if (null rows)
       (res/Ok (cons tx n))
-      (match (st/db-txn-put tx tid (car rows))
-        ((res/Err e) (res/Err e))
-        ((res/Ok tx2) (copy-put-loop tx2 tid (cdr rows) (fx+ n 1))))))
+      (let ((td (get (st/dbsnap-tables (st/dbtxn-staging-snap tx)) tid)))
+        (if (and (not (null td)) (has (st/tabledata-rows td) (dbt/dbrow-pk (car rows))))
+          (res/Err (dbt/DbErrSql "sql: UNIQUE constraint failed: primary key"))
+          (match (st/db-txn-put tx tid (car rows))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx2) (copy-put-loop tx2 tid (cdr rows) (fx+ n 1))))))))
 
   ;; ============================================================================
   ;; Parameter OID Inference for Describe('S', stmt)
