@@ -394,9 +394,17 @@
        (if (and (xa-sb-has-p s tpset) (null (xa-avl-get s tyenv)))
          (xa-avl-put s ty tyenv)
          tyenv)))
+    ((and (xa-rec-type-p pat) (xa-rec-type-p ty))
+     (xa-tr-unify-pairs (xa-trmp-rec-pairs pat ty nil) tpset tyenv))
     ((and (pairp pat) (pairp ty))
      (xa-tr-unify-l (cdr pat) (cdr ty) tpset (xa-tr-unify1 (car pat) (car ty) tpset tyenv)))
     (t tyenv)))
+
+;; Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
+(def xa-tr-unify-pairs (prs tpset tyenv)
+  (if (null prs)
+    tyenv
+    (xa-tr-unify-pairs (cdr prs) tpset (xa-tr-unify1 (car (car prs)) (cdr (car prs)) tpset tyenv))))
 
 ;; Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
 (def xa-tr-unify1 (pat ty tpset tyenv)

@@ -408,11 +408,12 @@
 
 ;; Normalizes the projections of a type the rewriter computed; inside a template's abstract check copy (`" ?abs"`)
 ;; a projection still open over the template's variables becomes its synthetic rigid parameter, or the type an
-;; equality constraint (`" ?eqs"`) fixes it to. The identity when the program declares no associated type.
+;; equality constraint (`" ?eqs"`) fixes it to. The identity when the program declares no associated type. The
+;; type parameters still bound in `tps` are protected while impls are selected (`xa-trmp-norm-prot`).
 (def xa-trat-fix-ty (ty tps ctx)
   (if (or (null (pairp ty)) (null (xa-sb-has-p " ?hasat" ctx)))
     ty
-    (let ((n (xa-trat-normalize ty ctx nil)))
+    (let ((n (xa-trmp-norm-prot ty tps ctx)))
       (if (xa-tr-abs-p tps) (xa-trat-skolemize n tps ctx) n))))
 
 ;; Replaces every open projection of a normalized type by its equality-constrained type or synthetic parameter.
