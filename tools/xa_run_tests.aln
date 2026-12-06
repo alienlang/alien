@@ -1758,6 +1758,7 @@
                          "bench/gif_webp/run.aln"
                          "bench/gif_webp/alien_arm.aln"
                          "bench/raft/run.aln" "bench/raft/driver.aln"
+                         "bench/ecc_qr/alien_arm.aln" "bench/ecc_qr/run.aln"
                          "bench/crypto_proto/alien_arm.aln"
                          "bench/crypto_proto/run.aln"
                          "bench/rope_crdt/workload.aln" "bench/rope_crdt/run.aln"
@@ -1832,6 +1833,7 @@
                         "tests/exp_gif_oracle_test.aln"
                         "tests/exp_raft_test.aln" "tests/exp_raft_hostile_test.aln"
                         "tests/exp_rope_crdt_test.aln" "tests/exp_rope_crdt_hostile_test.aln" "tests/exp_rope_crdt_oracle_test.aln"
+                        "tests/exp_ecc_qr_test.aln" "tests/exp_ecc_qr_edge_test.aln"
                         "tests/exp_rope_crdt_regress_test.aln"
                         "tests/exp_h2_ws_test.aln" "tests/exp_h2_ws_hostile_test.aln" "tests/exp_h2_ws_regress_test.aln"
                         "tests/exp_peg_test.aln" "tests/exp_peg_hostile_test.aln"
@@ -2042,6 +2044,7 @@
     (xrt-cmd-job "exp-automata-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "automata")) env-s wd nil)
     (xrt-cmd-job "exp-raft-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "raft")) env-s wd nil)
     (xrt-cmd-job "exp-cryptoproto-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cryptoproto")) env-s wd nil)
+    (xrt-cmd-job "exp-eccqr-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "eccqr")) env-s wd nil)
     (xrt-cmd-job "exp-ropecrdt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ropecrdt")) env-s wd nil)
     (xrt-cmd-job "exp-http2-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "http2")) env-s wd nil)
     (xrt-cmd-job "exp-peg-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "peg")) env-s wd nil)
