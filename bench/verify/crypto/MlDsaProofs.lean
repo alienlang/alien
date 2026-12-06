@@ -4,7 +4,8 @@ import Init
     Alien code. The mask proof starts at the three absolute maxima and the hint
     weight; it does not prove the production scans or their evaluation order.
     `zeta_256` checks the root, not the emitted table (the Alien regression checks
-    all 256 slots). This file does not prove code generation or runtime timing. -/
+    all 256 slots). The verifier model starts at the size-checked wire fields
+    and recomputed challenge. It does not prove code generation or timing. -/
 
 namespace MlDsa
 
@@ -183,6 +184,68 @@ theorem reject_mask (z r0 ct0 weight gamma1 gamma2 beta omegaCap : Int)
     by_cases c : ct0 ≥ gamma2 <;> by_cases d : weight > omegaCap <;>
     simp [a, b, c, d] <;> decide
 
+-- Restart the ordering check at each row; repeated indices across rows are legal.
+def strictRow : List UInt8 → Bool
+  | [] | [_] => true
+  | x :: y :: tail => decide (x < y) && strictRow (y :: tail)
+
+def Ascending : List UInt8 → Prop
+  | [] | [_] => True
+  | x :: y :: tail => x < y ∧ Ascending (y :: tail)
+
+theorem strict_row_exact (indices : List UInt8) : strictRow indices = true ↔ Ascending indices := by
+  match indices with
+  | [] | [_] => simp [strictRow, Ascending]
+  | x :: y :: tail => simp [strictRow, Ascending, strict_row_exact (y :: tail)]
+
+def scanHints (indices : List UInt8) (omegaCap used : Nat) : List UInt8 → Bool
+  | [] => (indices.drop used).all (· == 0)
+  | ep :: rest =>
+    let last := ep.toNat
+    decide (used ≤ last) && decide (last ≤ omegaCap) &&
+      strictRow ((indices.drop used).take (last - used)) && scanHints indices omegaCap last rest
+
+def CanonicalHints (indices : List UInt8) (omegaCap used : Nat) : List UInt8 → Prop
+  | [] => ∀ b ∈ indices.drop used, b = 0
+  | ep :: rest =>
+    used ≤ ep.toNat ∧ ep.toNat ≤ omegaCap ∧
+      Ascending ((indices.drop used).take (ep.toNat - used)) ∧
+      CanonicalHints indices omegaCap ep.toNat rest
+
+theorem scan_hints_exact (indices : List UInt8) (omegaCap used : Nat) (ends : List UInt8) :
+    scanHints indices omegaCap used ends = true ↔ CanonicalHints indices omegaCap used ends := by
+  induction ends generalizing used with
+  | nil => simp [scanHints, CanonicalHints]
+  | cons ep rest ih =>
+    simp only [scanHints, CanonicalHints, Bool.and_eq_true, decide_eq_true_eq, strict_row_exact, ih]
+    exact ⟨fun ⟨⟨⟨a, b⟩, c⟩, d⟩ => ⟨a, b, c, d⟩, fun ⟨a, b, c, d⟩ => ⟨⟨⟨a, b⟩, c⟩, d⟩⟩
+
+-- The final cumulative endpoint counts all used slots.
+def encodedWeight (used : Nat) : List UInt8 → Nat
+  | [] => used
+  | ep :: rest => encodedWeight ep.toNat rest
+
+theorem canonical_weight (indices : List UInt8) (omegaCap used : Nat) (ends : List UInt8)
+    (hu : used ≤ omegaCap) (h : CanonicalHints indices omegaCap used ends) :
+    encodedWeight used ends ≤ omegaCap := by
+  induction ends generalizing used with
+  | nil => exact hu
+  | cons ep rest ih => exact ih ep.toNat h.2.1 h.2.2.2
+
+-- Model the decision after recomputing the challenge hash, without timing claims.
+def verifyFields (z : List Int) (zBound : Int) (indices ends ct computed : List UInt8)
+    (omegaCap : Nat) : Bool :=
+  z.all (fun x => decide (-zBound < x ∧ x < zBound)) &&
+    scanHints indices omegaCap 0 ends && (ct == computed)
+
+theorem verify_fields_exact (z : List Int) (zBound : Int) (indices ends ct computed : List UInt8)
+    (omegaCap : Nat) : verifyFields z zBound indices ends ct computed omegaCap = true ↔
+      (∀ x ∈ z, -zBound < x ∧ x < zBound) ∧ CanonicalHints indices omegaCap 0 ends ∧
+      encodedWeight 0 ends ≤ omegaCap ∧ ct = computed := by
+  simp only [verifyFields, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, scan_hints_exact, beq_iff_eq]
+  exact ⟨fun ⟨⟨hz, hh⟩, hc⟩ => ⟨hz, hh, canonical_weight _ _ _ _ (Nat.zero_le _) hh, hc⟩,
+         fun ⟨hz, hh, _, hc⟩ => ⟨⟨hz, hh⟩, hc⟩⟩
+
 #print axioms small_nonfactor
 #print axioms q_prime
 #print axioms zeta_256
@@ -196,5 +259,9 @@ theorem reject_mask (z r0 ct0 weight gamma1 gamma2 beta omegaCap : Int)
 #print axioms frame_exact
 #print axioms sign_mask_word
 #print axioms reject_mask
+#print axioms strict_row_exact
+#print axioms scan_hints_exact
+#print axioms canonical_weight
+#print axioms verify_fields_exact
 
 end MlDsa

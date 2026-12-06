@@ -6,7 +6,7 @@
   (import exp.crypto_sha3 :as sha3)
   (import exp.crypto_mldsa_ntt :as n)
   (export KeyPair keypair-pk keypair-sk mldsa-keygen mldsa-sign mldsa-sign-deterministic mldsa-verify
-          expand-s-poly sample-in-ball)
+          DecodedSignature decode-signature expand-s-poly sample-in-ball)
 
   ;; Public FIPS parameter set, including the widths used by the polynomial codecs.
   (struct Params (k i64) (l i64) (eta i64) (tau i64) (beta i64) (gamma1 i64) (gamma2 i64) (omega i64)
@@ -274,21 +274,6 @@
              (bit (n/make-hint (fx- 0 x) y g)))
         (hints (put v i bit) r ct0 (fx+ i 1) end g))))
 
-  ;; Count every hint bit without early termination.
-  (def- weight ((v i64-vec) (i i64) (end i64) (sum i64)) -> i64
-    (if (fx= i end) sum (weight v (fx+ i 1) end (fx+ sum (i64-vec-ref v i)))))
-
-  ;; The only per-attempt acceptance decision combines all four complete bounds scans.
-  (def- reject-mask ((z i64-vec) (r0 i64-vec) (ct0 i64-vec) (h i64-vec) (p Params)) -> i64
-    (let* ((kn (fxshl (params-k p) 8))
-           (beta (params-beta p))
-           (g (params-gamma2 p))
-           (mz (n/z-norm-mask z (fxshl (params-l p) 8) (params-gamma1 p) beta))
-           (mr (n/norm-mask r0 kn (fx- g beta)))
-           (mt (n/norm-mask ct0 kn g))
-           (mh (n/sign-mask (fx- (params-omega p) (weight h 0 kn 0)))))
-      (fxor (fxor mz mr) (fxor mt mh))))
-
   ;; Precompute transformed secret vectors once, rather than in each signing attempt.
   (struct SignState (p Params) (a i64-vec) (s1 i64-vec) (s2 i64-vec) (t0 i64-vec) (mu str) (rho str))
 
@@ -309,7 +294,7 @@
            ((ct0 !i64-vec) (transform (times-challenge (i64-vec-make kn 0) c (signstate-t0 st) 0 k) 0 k t))
            ((ct0 i64-vec) (normalize ct0 0 kn nil))
            (h (hints (i64-vec-make kn 0) r ct0 0 kn g))
-           (mask (reject-mask z r0 ct0 h p)))
+           (mask (n/reject-mask z r0 ct0 h (params-gamma1 p) g (params-beta p) (params-omega p))))
       (if (fx= mask 0)
         (res/Ok (cat ch (n/pack z ln (params-z-bits p) -1 (params-gamma1 p)) (n/hint-pack h k (params-omega p))))
         (sign-loop st (fx+ nonce l)))))
@@ -396,25 +381,38 @@
            (check (sha3/shake256 (cat mu (n/pack w1 kn (params-w-bits p) 1 0)) (len ch))))
       (fx= (ct-diff ch check 0 (len ch) 0) 0)))
 
-  ;; Decode and validate public signature values before running the lattice check.
-  (def- verify-sized ((pk str) (msg str) (ctx str) (sig str) (p Params) (z-end i64)) -> bool
-    (let* ((ln (fxshl (params-l p) 8))
-           (g (params-gamma1 p))
-           (ch (sub sig 0 (params-cbytes p)))
-           (z (n/unpack sig (len ch) (i64-vec-make ln 0) 0 ln (params-z-bits p) -1 g)))
-      (and (fx= (n/z-norm-mask z ln g (params-beta p)) 0)
-           (match (n/hint-unpack (sub sig z-end (len sig)) (params-k p) (params-omega p))
-             ((res/Err _) nil)
-             ((res/Ok h)
-              (match (sample-in-ball (sha3/shake256 ch 520) (params-tau p))
-                ((res/Err _) nil)
-                ((res/Ok c) (verify-challenge pk (message-rep pk ctx msg) ch z h c p))))))))
+  ;; Public signature fields that passed decoding, but not cryptographic verification.
+  (struct DecodedSignature (challenge str) (z i64-vec) (hints i64-vec))
+
+  ;; Validate the exact layout, strict z bound and canonical hints independently of the challenge check.
+  (def decode-signature ((id i64) (sig str)) -> (res/Result DecodedSignature str)
+    (let* ((p (params id))
+           (k (params-k p))
+           (l (params-l p))
+           (bits (params-z-bits p))
+           (cbytes (params-cbytes p))
+           (omega (params-omega p))
+           (z-end (fx+ cbytes (fxshl (fx* l bits) 5))))
+      (if (and (valid-id id) (fx= (len sig) (fx+ (fx+ z-end omega) k)))
+        (let* ((ln (fxshl l 8))
+               (g (params-gamma1 p))
+               (z (n/unpack sig cbytes (i64-vec-make ln 0) 0 ln bits -1 g)))
+          (if (fx= (n/z-norm-mask z ln g (params-beta p)) 0)
+            (match (n/hint-unpack (sub sig z-end (len sig)) k omega)
+              ((res/Err msg) (res/Err msg))
+              ((res/Ok h) (res/Ok (make-decodedsignature (sub sig 0 cbytes) z h))))
+            (res/Err "mldsa: z out of range")))
+        (res/Err "mldsa: invalid signature size or parameter set"))))
 
   ;; Verify a pure ML-DSA signature with strict lengths, framing and canonical hint encoding.
   (def mldsa-verify ((id i64) (pk str) (msg str) (ctx str) (sig str)) -> bool
-    (let* ((p (params id))
-           (k (params-k p))
-           (z-end (fx+ (params-cbytes p) (fxshl (fx* (params-l p) (params-z-bits p)) 5))))
-      (and (valid-id id) (fx<= (len ctx) 255) (fx= (len pk) (fx+ 32 (fx* 320 k)))
-           (fx= (len sig) (fx+ (fx+ z-end (params-omega p)) k))
-           (verify-sized pk msg ctx sig p z-end)))))
+    (let ((p (params id)))
+      (and (fx<= (len ctx) 255) (fx= (len pk) (fx+ 32 (fx* 320 (params-k p))))
+           (match (decode-signature id sig)
+             ((res/Err _) nil)
+             ((res/Ok s)
+              (let ((ch (decodedsignature-challenge s)))
+                (match (sample-in-ball (sha3/shake256 ch 520) (params-tau p))
+                  ((res/Err _) nil)
+                  ((res/Ok c) (verify-challenge pk (message-rep pk ctx msg) ch
+                                                (decodedsignature-z s) (decodedsignature-hints s) c p))))))))))
