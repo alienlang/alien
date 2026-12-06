@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; bench/ml/bench_gpu_4gpu_recsys.aln -- 1 vs 2 vs 4 GPU sharded RecSys DLRM scaling over real NCCL.
 ;;;
 ;;; Hybrid parallel DLRM (exp.ml.recsys_sharded_4gpu): model-parallel sharded TBE tables (T / W tables per
