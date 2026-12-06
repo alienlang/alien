@@ -74,16 +74,15 @@
         (ret fs fe)))
     ;; Map power-of-4 transfer block sizes (64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB) to cache class index 0..4, or -1.
     (routine "rt_w2p_xf_blk_cls" ((bytes i64)) -> (i64)
-      (attrs noguard)
+      (attrs noguard no-tc)
       (if (== bytes 65536) (ret 0))
       (if (== bytes 262144) (ret 1))
       (if (== bytes 1048576) (ret 2))
       (if (== bytes 4194304) (ret 3))
       (if (== bytes 16777216) (ret 4))
       (ret -1))
-    ;; 5-class power-of-4 block cache (64 KiB x32, 256 KiB x16, 1 MiB x16, 4 MiB x8, 16 MiB x4; spinlocked lists
-    ;; linked through each block's first word) shared by image buffers, memo tables and freed images, avoiding
-    ;; multi-core munmap TLB shootdowns and minor page-fault churn across parallel worker transfers.
+    ;; 5-class power-of-4 block cache (64 KiB x32, 256 KiB x16, 1 MiB x16, 4 MiB x8 hosted / x24 static, 16 MiB x4; spinlocked lists
+    ;; linked through each block's first word) shared by transfer images, leaf slabs and memo tables.
     (routine "rt_w2p_xf_blk_get" ((bytes i64)) -> (i64)
       (attrs noguard)
       (let ((cls i64 (call "rt_w2p_xf_blk_cls" bytes)))
@@ -102,12 +101,16 @@
                 (store i64 cnt_a 0 (- (load i64 cnt_a 0) 1))))
             (store-rel i64 lkp 0 0)
             (ret b)))))
+    ;; Keep the larger 4 MiB cache only for standalone executables, not hosted runtimes.
+    (routine "rt_w2p_xf_blk_cap4m" () -> (i64)
+      (attrs noguard no-tc)
+      (impl (static (ret 24)) (portable (ret 8))))
     ;; Release a mapping: a pooled-class block goes back to the block cache when it has room, anything else is unmapped
     (routine "rt_w2p_xf_blk_release" ((m i64) (bytes i64)) -> ()
-      (attrs noguard)
+      (attrs noguard no-tc)
       (let ((cls i64 (call "rt_w2p_xf_blk_cls" bytes)))
         (if (>= cls 0)
-          (let* ((cap i64 (if (== cls 0) 32 (if (== cls 3) 8 (if (== cls 4) 4 16))))
+          (let* ((cap i64 (if (== cls 0) 32 (if (== cls 3) (call "rt_w2p_xf_blk_cap4m") (if (== cls 4) 4 16))))
                  (lk i64 (sym-addr "rt_xf_blk_lock"))
                  (lkp ptr (i64->ptr lk))
                  (off i64 (shl cls 3))
@@ -124,7 +127,9 @@
                   (store-rel i64 lkp 0 0)
                   (ret))))
             (store-rel i64 lkp 0 0))))
-      (sys-void munmap m bytes))
+      (impl
+        (apple (call-void "rt_pal_munmap_raw" m bytes))
+        (portable (sys-void munmap m bytes))))
    ))
 
 ;; Part 2 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_xf_reserve .. rt_w2p_xf_addref (3 routines).
@@ -138,7 +143,7 @@
              (total i64 (+ used need))
              (cap i64 (load i64 (i64->ptr st) 8)))
         ;; Cap payload plus references independently of header space and page rounding.
-        (if (or (u< total used) (u> total 536870912))
+        (if (or (u< total used) (u> (+ total (load i64 (i64->ptr st) 112)) 536870912))
           (progn (store i64 (i64->ptr st) 48 3) (ret 0)))
         (if (u<= (+ total 48) cap) (ret 1))
         (let* ((ncap0 i64 (and (+ total 4143) -4096))
@@ -225,7 +230,7 @@
           (store i64 stp2 32 ncap)
           (store i64 stp2 64 nt_mmap)
           (ret 1))))
-    ;; Record one reference the image holds (sbin|1 or future block|2), growing the list; 0 + status 2 on failure
+    ;; Record one reference the image holds (wire sbin|1, future block|2, or shared leaf|3).
     (routine "rt_w2p_xf_addref" ((st i64) (r i64)) -> (i64)
       (attrs noguard)
       (let* ((n i64 (load i64 (i64->ptr st) 88))
@@ -246,7 +251,7 @@
         (ret 1)))
    ))
 
-;; Part 3 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_xf_release_refs .. rt_w2p_xf_val (3 routines).
+;; Shared references, leaf snapshots and the packing slow path.
 (def- xa-air-rt-w2p-xfer-part-03 ()
   '(
     ;; Drop the references recorded in an image (or a failed pack): SHARED_BIN refcounts and future block holds
@@ -257,14 +262,54 @@
           (let* ((e i64 (loadx i64 (i64->ptr refs) i 8 0))
                  (k i64 (and e 7))
                  (p i64 (- e k)))
-            (if (== k 1)
-              (if (== (xadd i64 (i64->ptr p) 8 -1) 1)
-                (sys-void munmap p (load i64 (i64->ptr p) 0)))
+            (if (or (== k 1) (== k 3))
+              (call-void "rt_w2p_sbin_drop" p)
               (if (== k 2)
                 (call-void "rt_w2p_fut_release_blk" p))))
           (set! i (+ i 1)))))
-    ;; Cold path of rt_w2p_xf_val: handles cells, corrupt headers, SHARED_BIN, futures, memo growth, buffer growth,
-    ;; and large objects (> 64 B).
+    ;; Round transfer buffers into the existing block cache; larger buffers use exact page-rounded mappings.
+    (routine "rt_w2p_xf_map_bytes" ((need i64)) -> (i64)
+      (attrs noguard)
+      (let ((bytes i64 65536))
+        (while (and (u< bytes need) (u< bytes 16777216))
+          (set! bytes (shl bytes 2)))
+        (if (u>= bytes need) (ret bytes))
+        (let ((mask i64 (if (== (arch-id) 1) 16383 4095)))
+          (ret (and (+ need mask) (xor mask -1))))))
+    ;; Snapshot a pointer-free leaf once. The image owns the initial ref; the receiver's GC tracks its own ref.
+    ;; Header bit 2 distinguishes these slabs from heap objects; the last word memoizes a permanent freeze copy.
+    (routine "rt_w2p_xf_leaf_snapshot" ((st i64) (obj i64) (hdr i64)) -> (i64)
+      (attrs noguard)
+      (let* ((totb i64 (shr hdr 8))
+             (sub i64 (and hdr 248))
+             (sb i64 (tc-load sandbox)))
+        (if (or (u< totb 1048576) (u> totb 536870912) (== sb 1) (== sb 2)
+                (not (or (== sub 16) (== sub 56) (== sub 88) (== sub 136) (== sub 184) (== sub 248))))
+          (ret 0))
+        (let* ((sp ptr (i64->ptr st))
+               (total i64 (+ (load i64 sp 112) totb)))
+          (if (u> (+ total (load i64 sp 16)) 536870912) (ret 0))
+          (let* ((bytes i64 (call "rt_w2p_xf_map_bytes" (+ totb 24)))
+                 (cached i64 (call "rt_w2p_xf_blk_get" bytes))
+                 (m i64 (if (!= cached 0) cached (sys mmap 0 bytes 3 34 -1 0))))
+            (if (or (<= m 0) (u> m -4096)) (ret 0))
+            (let ((mp ptr (i64->ptr m)))
+              (store i64 mp 0 bytes)
+              (store i64 mp 8 1)
+              (store i64 mp 16 (or hdr 4))
+              (memcpy (i64->ptr (+ m 24)) (i64->ptr (+ obj 8)) (- totb 8))
+              (store i64 mp (+ totb 16) 0)
+              (store i64 (i64->ptr st) 112 total)
+              (ret m))))))
+    ;; A leaf header is valid only just past a page-aligned slab prefix, never in the active heap.
+    (routine "rt_w2p_xf_leaf_valid" ((obj i64) (hdr i64)) -> (b1)
+      (attrs noguard)
+      (if (or (!= (and obj 4095) 16)
+              (u< (- obj (tc-load nursery-start)) (- (hp-get) (tc-load nursery-start)))
+              (u< (- obj (tc-load old-start)) (- (tc-load old-bump) (tc-load old-start))))
+        (ret (== 0 1)))
+      (ret (== (load i64 (i64->ptr obj) -16) (call "rt_w2p_xf_map_bytes" (+ (shr hdr 8) 24)))))
+    ;; Cold path of rt_w2p_xf_val: handles cells, corrupt headers, shared leaves, futures, and image growth.
     (routine "rt_w2p_xf_val_slow" ((st i64) (w i64)) -> (i64)
       (attrs noguard)
       (let ((tg i64 (and w 7)))
@@ -272,7 +317,10 @@
         (let* ((obj i64 (- w tg))
                (hdr i64 (load i64 (i64->ptr obj) 0))
                (sub i64 (and hdr 248))
-               (is_sbin b1 (and (== tg 2) (== sub 144))))
+               (is_leaf b1 (!= (and hdr 4) 0))
+               (is_sbin b1 (or is_leaf (and (== tg 2) (== sub 144)))))
+          (if (and is_leaf (not (call "rt_w2p_xf_leaf_valid" obj hdr)))
+            (progn (store i64 (i64->ptr st) 48 4) (ret 0)))
           (if (== sub 40) (progn (store i64 (i64->ptr st) 48 1) (ret 0)))
           (if (and (not is_sbin) (!= (and hdr 1799) 0))
             (progn (store i64 (i64->ptr st) 48 4) (ret 0)))
@@ -290,16 +338,23 @@
                 (set! k (loadx i64 keys j 8 0)))
               (if (== k obj)
                 (ret (loadx i64 vals j 8 0)))
-              (if (and is_sbin (u<= (shl (+ (load i64 stp 40) 1) 1) cap))
-                (progn
-                  (if (== (call "rt_w2p_xf_addref" st (or (- obj 16) 1)) 0) (ret 0))
-                  (xadd i64 (i64->ptr (- obj 16)) 8 1)
-                  (storex i64 keys j 8 0 obj)
-                  (storex i64 vals j 8 0 w)
-                  (store i64 (i64->ptr st) 40 (+ (load i64 (i64->ptr st) 40) 1))
-                  (ret w)))
               (if (u<= (shl (+ (load i64 stp 40) 1) 1) cap)
-                (let ((totb i64 (shr hdr 8)))
+                (let* ((totb i64 (shr hdr 8))
+                       (snap i64 (if (and (not is_sbin) (u>= totb 1048576))
+                                   (call "rt_w2p_xf_leaf_snapshot" st obj hdr) 0)))
+                  (if (or is_sbin (!= snap 0))
+                    (let* ((m i64 (if is_sbin (- obj 16) snap))
+                           (xw i64 (or (+ m 16) tg))
+                           (rk i64 (if (and is_sbin (not is_leaf)) 1 3)))
+                      (if is_leaf
+                        (store i64 (i64->ptr st) 112 (+ (load i64 (i64->ptr st) 112) totb)))
+                      (if (== (call "rt_w2p_xf_addref" st (or m rk)) 0)
+                        (progn (if (!= snap 0) (call-void "rt_w2p_sbin_drop" snap)) (ret 0)))
+                      (if is_sbin (xadd i64 (i64->ptr m) 8 1))
+                      (storex i64 keys j 8 0 obj)
+                      (storex i64 vals j 8 0 xw)
+                      (store i64 (i64->ptr st) 40 (+ (load i64 (i64->ptr st) 40) 1))
+                      (ret xw)))
                   (if (u< totb 16) (progn (store i64 (i64->ptr st) 48 4) (ret 0)))
                   (if (== (call "rt_w2p_xf_reserve" st totb) 0) (ret 0))
                   (let* ((stp2 ptr (i64->ptr st))
@@ -320,6 +375,11 @@
                     (ret ref))))
               (if (== (call "rt_w2p_xf_htgrow" st) 0) (ret 0))))
           (ret 0))))
+   ))
+
+;; Return the small-object packing fast path separately to keep the routine bundles bounded.
+(def- xa-air-rt-w2p-xfer-fast-value ()
+  '(
     ;; Frameless register-only fast path of value transfer packing: probes split memo keys[cap]/vals[cap] and
     ;; copies small objects (<= 64 B, 8-byte aligned) inline with zero calls; defers growth, large objects,
     ;; SHARED_BIN, futures, cells, and corrupt headers to rt_w2p_xf_val_slow.
@@ -374,10 +434,9 @@
 (def- xa-air-rt-w2p-xfer-part-04 ()
   '(
     ;; Zero-call in-register Cheney scan loop for rt_w2p_xfer_pack: scans copied objects from `scan_in` until
-    ;; completion (returns used) or pauses at the current object's `scan` offset whenever a child needs
-    ;; rt_w2p_xf_val_slow (htgrow, reserve, large object > 64B, SHARED_BIN, future, cell, or corrupt header).
-    ;; Already-packed fields are < 0 (internal refs) so resuming on the paused object skips them idempotently.
-    (routine "rt_w2p_xf_pack_loop" ((st i64) (scan_in i64)) -> (i64)
+    ;; completion or pauses at (object offset, field offset) whenever a child needs rt_w2p_xf_val_slow.
+    ;; Resume at that exact field: already-packed external references are not negative internal offsets.
+    (routine "rt_w2p_xf_pack_loop" ((st i64) (scan_in i64)) -> (i64 i64)
       (attrs noguard)
       (let* ((stp ptr (i64->ptr st))
              (buf_base i64 (+ (load i64 stp 0) 48))
@@ -421,7 +480,7 @@
                         (progn
                           (store i64 stp 16 used)
                           (store i64 stp 40 cnt)
-                          (ret scan)))
+                          (ret scan f)))
                       (let ((j i64 (and (shr (* (shr cobj 3) -7046029254386353131) 32) mask))
                             (k i64 0))
                         (set! k (loadx i64 keys j 8 0))
@@ -438,7 +497,7 @@
                               (progn
                                 (store i64 stp 16 used)
                                 (store i64 stp 40 cnt)
-                                (ret scan)))
+                                (ret scan f)))
                             (let* ((dst ptr (i64->ptr (+ buf_base used)))
                                    (src ptr (i64->ptr cobj))
                                    (ref i64 (or (or used (and fw 7)) -9223372036854775808)))
@@ -460,7 +519,7 @@
             (set! scan (+ scan totb))))
         (store i64 stp 16 used)
         (store i64 stp 40 cnt)
-        (ret scan)))
+        (ret scan 0)))
    ))
 
 ;; Part 5 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_smsg_alloc (1 routine).
@@ -521,6 +580,22 @@
             (store i64 (i64->ptr bm) 8 256)
             (store i64 (i64->ptr bm) 16 0)
             (ret bm)))))
+    ;; Flat medium leaves need one ordinary image, but no memo table or Cheney walk.
+    (routine "rt_w2p_xf_pack_medium" ((obj i64) (tg i64) (totb i64)) -> (i64 i64)
+      (attrs noguard)
+      (let* ((bytes i64 (call "rt_w2p_xf_map_bytes" (+ 48 totb)))
+             (cached i64 (call "rt_w2p_xf_blk_get" bytes))
+             (msg i64 (if (!= cached 0) cached (sys mmap 0 bytes 3 34 -1 0))))
+        (if (or (<= msg 0) (u> msg -4096)) (ret 0 2))
+        (let ((mp ptr (i64->ptr msg)))
+          (store i64 mp 0 0)
+          (store i64 mp 8 bytes)
+          (store i64 mp 16 (+ 24 totb))
+          (store i64 mp 24 (or tg -9223372036854775808))
+          (store i64 mp 32 totb)
+          (store i64 mp 40 0)
+          (memcpy (i64->ptr (+ msg 48)) (i64->ptr obj) totb)
+          (ret msg 0))))
    ))
 
 ;; Piece 1 of rt_w2p_xfer_pack_opt: header, attrs, and fast-path transfer check.
@@ -561,6 +636,10 @@
                 (store i64 mp 32 vtotb)
                 (store i64 mp 40 0)
                 (ret msg1 0))))
+          ;; Larger pointer-free leaves below the adoption threshold keep the pooled copy path.
+          (if (and (== (and vhdr 1799) 0) (u> vtotb 4048) (u< vtotb 1048576)
+                   (or (== vsub 16) (== vsub 56) (== vsub 88) (== vsub 136) (== vsub 184) (== vsub 248)))
+            (tailcall "rt_w2p_xf_pack_medium" vobj vtg vtotb))
           ;; Fast path 2b: small vector whose elements are all immediates or permanent symbols
           (if (and (== vtg 5) (== vsub 104) (== (and vhdr 1799) 0) (u>= vtotb 16) (u<= vtotb 4048))
             (let* ((vlen i64 (load i64 (i64->ptr vobj) 8))
@@ -590,7 +669,7 @@
 ;; Piece 2 of rt_w2p_xfer_pack_opt: full deep-copy transfer buffer pack loop.
 (def- xa-air-rt-w2p-xfer-pack-opt-piece-2 ()
   '(
-    (let* ((st i64 (ptr->i64 (alloca 112)))
+    (let* ((st i64 (ptr->i64 (alloca 120)))
            (sbuf i64 (ptr->i64 (alloca 4096)))
            (sht0 i64 (ptr->i64 (alloca 512)))
            (sht1 i64 (ptr->i64 (alloca 8192)))
@@ -612,26 +691,30 @@
       (store i64 stp 88 0)
       (store i64 stp 96 0)
       (store i64 stp 104 sht1)
+      (store i64 stp 112 0)
       (call-void "rt_w2p_zero_qwords" sht0 256)
       (set! root (call "rt_w2p_xf_val" st (val->i64 v)))
       (while (and (== (load i64 (i64->ptr st) 48) 0) (u< scan (load i64 (i64->ptr st) 16)))
-        (set! scan (call "rt_w2p_xf_pack_loop" st scan))
-        (if (and (== (load i64 (i64->ptr st) 48) 0) (u< scan (load i64 (i64->ptr st) 16)))
-          (let* ((obj_p i64 (+ (+ (load i64 (i64->ptr st) 0) 48) scan))
-                 (totb i64 (shr (load i64 (i64->ptr obj_p) 0) 8)))
-            (let-mv ((fs i64) (fe i64)) (call "rt_w2p_xf_fields" obj_p)
-              (let ((f i64 fs))
-                (while (and (== (load i64 (i64->ptr st) 48) 0) (u< f fe))
-                  (let* ((fa i64 (+ (+ (+ (load i64 (i64->ptr st) 0) 48) scan) f))
-                         (fw i64 (load i64 (i64->ptr fa) 0)))
-                    (if (and (> fw 0) (!= (and fw 7) 0) (!= (and fw 3) 3))
-                      (let ((nw i64 (call "rt_w2p_xf_val" st fw)))
-                        (store i64 (i64->ptr (+ (+ (+ (load i64 (i64->ptr st) 0) 48) scan) f)) 0 nw))))
-                  (set! f (+ f 8)))))
-            (set! scan (+ scan totb)))))
+        (let-mv ((next_scan i64) (field i64)) (call "rt_w2p_xf_pack_loop" st scan)
+          (set! scan next_scan)
+          (if (!= field 0)
+            (let* ((obj_p i64 (+ (+ (load i64 (i64->ptr st) 0) 48) scan))
+                   (totb i64 (shr (load i64 (i64->ptr obj_p) 0) 8)))
+              (let-mv ((fs i64) (fe i64)) (call "rt_w2p_xf_fields" obj_p)
+                (let ((f i64 field))
+                  (while (and (== (load i64 (i64->ptr st) 48) 0) (u< f fe))
+                    (let* ((fa i64 (+ (+ (+ (load i64 (i64->ptr st) 0) 48) scan) f))
+                           (fw i64 (load i64 (i64->ptr fa) 0)))
+                      (if (and (> fw 0) (!= (and fw 7) 0) (!= (and fw 3) 3))
+                        (let ((nw i64 (call "rt_w2p_xf_val" st fw)))
+                          (store i64 (i64->ptr (+ (+ (+ (load i64 (i64->ptr st) 0) 48) scan) f)) 0 nw))))
+                    (set! f (+ f 8)))))
+              (set! scan (+ scan totb))))))
       ;; a mapped buffer becomes the image itself (room for the reference list reserved first; its tail is unmapped
       ;; only when that saves at least 64 KiB); an inline one is copied into a slab message
-      (if (and (== (load i64 (i64->ptr st) 48) 0) (!= (load i64 (i64->ptr st) 56) 0))
+      ;; Include external leaf bytes in the original graph cap, even when its image fits on the stack.
+      (if (and (== (load i64 (i64->ptr st) 48) 0)
+               (or (!= (load i64 (i64->ptr st) 56) 0) (!= (load i64 (i64->ptr st) 112) 0)))
         (call "rt_w2p_xf_reserve" st (shl (load i64 (i64->ptr st) 88) 3)))
       (let* ((status i64 (load i64 (i64->ptr st) 48))
              (used i64 (load i64 (i64->ptr st) 16))
@@ -684,7 +767,7 @@
       (xa-air-rt-w2p-xfer-pack-opt-piece-1)
       (xa-air-rt-w2p-xfer-pack-opt-piece-2))))
 
-;; Part 6 of the transfer-pool routine bundle assembled by xa-air-rt-w2p-xfer-routines: rt_w2p_xfer_pack .. rt_w2p_xfer_unpack (5 routines).
+;; Transfer wrapper, errors and the regular in-heap relocation scan.
 (def- xa-air-rt-w2p-xfer-part-06 ()
   '(
     ;; Pack a value graph into a page-aligned image message (safe for futures and actors).
@@ -764,39 +847,121 @@
                                   (set! has_fut 1))))))))))))
             (set! p (+ p totb))))
         (ret has_fut)))
-    ;; Rebuild an image's value in the current heap (image kept): ONE rt_alloc for the object area (the only GC point),
-    ;; memcpy, frameless relocation, cold future registration when present, then this thread's SHARED_BIN holds.
+   ))
+
+;; Unpack moving objects and retain shared leaves (or copy them into a capped heap).
+(def- xa-air-rt-w2p-xfer-unpack-routines ()
+  '(
+    ;; Count promoted bytes for a sandbox receiver, whose result must still consume its heap budget.
+    (routine "rt_w2p_xf_leaf_sum" ((refs i64) (nref i64)) -> (i64)
+      (attrs noguard)
+      (let ((sum i64 0) (i i64 0))
+        (while (< i nref)
+          (let ((r i64 (loadx i64 (i64->ptr refs) i 8 0)))
+            (if (== (and r 7) 3)
+              (set! sum (+ sum (shr (load i64 (i64->ptr (and r -8)) 16) 8)))))
+          (set! i (+ i 1)))
+        (ret sum)))
+    ;; Resolve a shared leaf word to its copied address in a capped receiver's allocation.
+    (routine "rt_w2p_xf_leaf_rebase" ((w i64) (refs i64) (nref i64) (start i64)) -> (i64)
+      (attrs noguard)
+      (let ((tg i64 (and w 7)))
+        (if (or (<= w 0) (not (or (== tg 2) (== tg 5)))) (ret w))
+        (let ((obj i64 (- w tg)))
+          (if (== (and (load i64 (i64->ptr obj) 0) 4) 0) (ret w))
+          (let ((i i64 0) (p i64 start))
+            (while (< i nref)
+              (let ((r i64 (loadx i64 (i64->ptr refs) i 8 0)))
+                (if (== (and r 7) 3)
+                  (let ((m i64 (- r 3)))
+                    (if (== (+ m 16) obj) (ret (or p tg)))
+                    (set! p (+ p (shr (load i64 (i64->ptr m) 16) 8))))))
+              (set! i (+ i 1)))))
+        (ret w)))
+    ;; Capped receivers copy and rebase new-style slabs into the GC heap, preserving aliases and accounting.
+    (routine "rt_w2p_xf_leaf_copy" ((dst i64) (n i64) (refs i64) (nref i64)) -> ()
+      (attrs noguard)
+      (let* ((end i64 (+ dst n)) (p i64 end) (i i64 0))
+        (while (< i nref)
+          (let ((r i64 (loadx i64 (i64->ptr refs) i 8 0)))
+            (if (== (and r 7) 3)
+              (let* ((obj i64 (+ (- r 3) 16))
+                     (hdr i64 (load i64 (i64->ptr obj) 0))
+                     (sz i64 (shr hdr 8)))
+                (memcpy (i64->ptr p) (i64->ptr obj) sz)
+                (store i64 (i64->ptr p) 0 (and hdr -5))
+                (set! p (+ p sz)))))
+          (set! i (+ i 1)))
+        (set! p dst)
+        (while (u< p end)
+          (let-mv ((fs i64) (fe i64)) (call "rt_w2p_xf_fields" p)
+            (while (u< fs fe)
+              (let* ((slot i64 (+ p fs))
+                     (w i64 (load i64 (i64->ptr slot) 0)))
+                (store i64 (i64->ptr slot) 0 (call "rt_w2p_xf_leaf_rebase" w refs nref end)))
+              (set! fs (+ fs 8))))
+          (set! p (+ p (shr (load i64 (i64->ptr p) 0) 8))))))
+    ;; Keep pointer relocation and allocation on a separate fast path for results with no external holds.
+    ;; Every pending future needs a hold, so this path cannot need weak-future registration.
     (routine "rt_w2p_xfer_unpack" ((msg i64)) -> (val)
       (if (== msg 0) (progn (call-void "rt_gc_oom") (ret (nil))))
+      (let* ((mp ptr (i64->ptr msg))
+             (nref i64 (load i64 mp 40)))
+        (if (!= nref 0) (tailcall "rt_w2p_xfer_unpack_refs" msg))
+        (let ((root i64 (load i64 mp 24)) (n i64 (load i64 mp 32)))
+          (if (== n 0) (ret (i64->val root)))
+          (let ((dst i64 (call "rt_alloc" n)))
+            (memcpy (i64->ptr dst) (i64->ptr (+ msg 48)) n)
+            (call "rt_w2p_xf_reloc_range" dst n)
+            (if (and (< root 0) (!= (and root 7) 0))
+              (ret (i64->val (+ root (xor dst -9223372036854775808)))))
+            (ret (i64->val root))))))
+    ;; Unpack the moving graph; ordinary receivers register leaf slabs instead of copying their payloads.
+    (routine "rt_w2p_xfer_unpack_refs" ((msg i64)) -> (val)
       (let* ((mp ptr (i64->ptr msg))
              (root i64 (load i64 mp 24))
              (n i64 (load i64 mp 32))
              (nref i64 (load i64 mp 40))
-             (dst i64 (if (== n 0) 0 (call "rt_alloc" n)))
+             (refs i64 (+ (+ msg 48) n))
+             (sb i64 (tc-load sandbox))
+             (capped b1 (or (== sb 1) (== sb 2)))
+             (extra i64 (if (and capped (> nref 0)) (call "rt_w2p_xf_leaf_sum" refs nref) 0))
              (i i64 0))
-        (while (< i nref)
-          (let ((e i64 (loadx i64 (i64->ptr (+ (+ msg 48) n)) i 8 0)))
-            (if (== (and e 7) 1)
-              (if (== (call "rt_w2p_sbin_register" (- e 1)) 0)
-                (call-void "rt_gc_oom"))))
-          (set! i (+ i 1)))
-        (if (== n 0) (ret (i64->val root)))
-        (memcpy (i64->ptr dst) (i64->ptr (+ msg 48)) n)
-        (if (!= (call "rt_w2p_xf_reloc_range" dst n) 0)
-          (let ((p i64 dst)
-                (end i64 (+ dst n)))
-            (while (u< p end)
-              (let ((hdr i64 (load i64 (i64->ptr p) 0)))
-                (if (== (and hdr 248) 176)
-                  (let ((pend i64 (load i64 (i64->ptr p) 16)))
-                    (if (and (!= pend 0) (!= pend 1) (!= pend 2))
-                      (if (== (call "rt_w1s_fut_weak_reg" p pend 0) 0)
-                        (call-void "rt_gc_oom")
-                        (xadd i64 (i64->ptr (+ pend 56)) 0 1)))))
-                (set! p (+ p (shr hdr 8)))))))
-        (if (and (< root 0) (!= (and root 7) 0))
-          (ret (i64->val (+ root (xor dst -9223372036854775808)))))
-        (ret (i64->val root))))
+        ;; A stream of leaf-only images might otherwise allocate nothing in the nursery and never collect.
+        (if (and (> nref 0) (not capped))
+          (let ((stats ptr (i64->ptr (+ (tc-load base) 69704))))
+            (if (or (u>= (load i64 stats 0) 134217728) (u>= (load i64 stats 8) 256))
+              (progn (tc-store is-major 1) (call-void "rt_gc_entry")))))
+        (let* ((total i64 (+ n extra))
+               (dst i64 (if (== total 0) 0 (call "rt_alloc" total))))
+          (if (> n 0) (memcpy (i64->ptr dst) (i64->ptr (+ msg 48)) n))
+          (if (> extra 0)
+            (progn
+              (call-void "rt_w2p_xf_leaf_copy" dst n refs nref)
+              (set! root (call "rt_w2p_xf_leaf_rebase" root refs nref (+ dst n)))))
+          (while (< i nref)
+            (let* ((e i64 (loadx i64 (i64->ptr refs) i 8 0))
+                   (k i64 (and e 7)))
+              (if (or (== k 1) (and (== k 3) (not capped)))
+                (if (== (call "rt_w2p_sbin_register" (- e k)) 0)
+                  (call-void "rt_gc_oom"))))
+            (set! i (+ i 1)))
+          (if (== n 0) (ret (i64->val root)))
+          (if (!= (call "rt_w2p_xf_reloc_range" dst n) 0)
+            (let ((p i64 dst)
+                  (end i64 (+ dst n)))
+              (while (u< p end)
+                (let ((hdr i64 (load i64 (i64->ptr p) 0)))
+                  (if (== (and hdr 248) 176)
+                    (let ((pend i64 (load i64 (i64->ptr p) 16)))
+                      (if (and (!= pend 0) (!= pend 1) (!= pend 2))
+                        (if (== (call "rt_w1s_fut_weak_reg" p pend 0) 0)
+                          (call-void "rt_gc_oom")
+                          (xadd i64 (i64->ptr (+ pend 56)) 0 1)))))
+                  (set! p (+ p (shr hdr 8)))))))
+          (if (and (< root 0) (!= (and root 7) 0))
+            (ret (i64->val (+ root (xor dst -9223372036854775808)))))
+          (ret (i64->val root)))))
    ))
 
 ;; Returns Wave 2 Parallel 5-class transfer block cache and cross-thread pack/unpack routines.
@@ -806,10 +971,12 @@
       (xa-air-rt-w2p-xfer-part-01)
       (xa-air-rt-w2p-xfer-part-02)
       (xa-air-rt-w2p-xfer-part-03)
+      (xa-air-rt-w2p-xfer-fast-value)
       (xa-air-rt-w2p-xfer-part-04)
       (xa-air-rt-w2p-xfer-part-05)
       (list (xa-air-rt-w2p-xfer-pack-opt-form))
-      (xa-air-rt-w2p-xfer-part-06))))
+      (xa-air-rt-w2p-xfer-part-06)
+      (xa-air-rt-w2p-xfer-unpack-routines))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Distributed TCP Transport & Mutual HMAC-SHA256 Authentication

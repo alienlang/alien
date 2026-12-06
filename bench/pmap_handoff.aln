@@ -1,0 +1,66 @@
+;; Measure warm fork/join result traffic and verify every returned payload.
+(def- indexes ((i i64) (acc (list i64))) -> (vec i64)
+  (if (< i 0) (apply vec acc) (indexes (- i 1) (cons i acc))))
+
+;; Build a dynamic string without a per-byte interpreter-like loop.
+(def- make-string ((n i64) (i i64)) -> str
+  (let* ((b (bytes-byte i)) (p (cat b b b b b b b b)))
+    (fill-string n p)))
+
+;; Double the initialized prefix, then take the exact requested byte count.
+(def- fill-string ((n i64) (prefix str)) -> str
+  (if (>= (len prefix) n) (sub prefix 0 n) (fill-string n (cat prefix prefix))))
+
+;; Create lanes for f64, whose public API does not expose a fill constructor.
+(def- constant-list ((n i64) (acc (list f64))) -> (list f64)
+  (if (= n 0) acc (constant-list (- n 1) (cons 2.5 acc))))
+
+;; Build the same number of payload bytes across each packed kind.
+(def- make-payload ((kind i64) (n i64) (i i64))
+  (cond
+    ((= kind 0) i)
+    ((= kind 1) (make-string n i))
+    ((= kind 2) (i64-vec-make (/ n 8) i))
+    ((= kind 3) (f64-vec-from-list (constant-list (/ n 8) nil)))
+    ((= kind 4) (u8-vec-make n i))
+    ((= kind 5) (i32-vec-make (/ n 4) i))
+    ((= kind 6) (f32-vec-make (/ n 4) 2.5))
+    (t (let ((x (make-string (/ n 2) i))
+             (y (i32-vec-make (/ n 8) i)))
+         (vec x (list x) (put (map) 'payload y))))))
+
+;; Touch distant parts of each payload without scanning it a third time.
+(def- check ((kind i64) (n i64) (v vec) (i i64)) -> bool
+  (if (= i (len v))
+    t
+    (let* ((x (at v i))
+           (ok
+             (cond
+               ((= kind 0) (= x i))
+               ((= kind 1) (and (= (len x) n) (= (byte x (- n 1)) i)))
+               ((= kind 7) (and (= (len (at x 0)) (/ n 2)) (= (byte (car (at x 1)) (- (/ n 2) 1)) i)
+                                (= (at (get (at x 2) 'payload) (- (/ n 8) 1)) i)))
+               (t
+                (and
+                  (= (len x)
+                    (/ n
+                      (cond
+                        ((= kind 4) 1)
+                        ((or (= kind 5) (= kind 6)) 4)
+                        (t 8))))
+                  (equal (at x (- (len x) 1)) (if (or (= kind 3) (= kind 6)) 2.5 i)))))))
+      (and ok (check kind n v (+ i 1))))))
+
+;; Time just pmap, excluding validation and startup, for each batch.
+(def- repeat-map ((kind i64) (n i64) (xs (vec i64)) (runs i64)) -> i64 (!actors !io)
+  (if (= runs 0) 0
+    (let* ((start (sys-time-ns))
+           (out (pmap-vec (lambda ((i i64)) (make-payload kind n i)) xs))
+           (elapsed (- (sys-time-ns) start)))
+      (if (check kind n out 0)
+        (progn (print elapsed) (repeat-map kind n xs (- runs 1)))
+        (error "bad result")))))
+
+;; Numeric command line: kind, bytes per task, batches, tasks.
+(def main ((kind i64) (n i64) (runs i64) (tasks i64)) -> i64 (!actors !io)
+  (repeat-map kind n (indexes (- tasks 1) nil) runs))

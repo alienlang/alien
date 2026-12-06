@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 17 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 19 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_nursery_routines/0]).
 
@@ -2005,6 +2005,102 @@ xa_air_rt_w1s_gc_arena_routines_part_08() ->
                     ]
                 ]
             ]
+        ]
+    ].
+
+%% Per-TC hold table: [capacity, length], dense [mapping | mark] words, then 2*capacity buckets.
+%% Buckets are dense indices plus one, never addresses or owning references. Capacity is a power of two.
+% local
+xa_air_rt_w1s_sbin_routines() ->
+    [
+        [
+            routine,
+            "rt_w1s_sbin_bytes",
+            [[cap, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [[pgmask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]]],
+                [ret, ['and', ['+', ['+', 16, ['*', cap, 24]], pgmask], ['xor', pgmask, -1]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_sbin_slot",
+            [[tab, i64], [m, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [
+                    [cap, i64, [load, i64, ['i64->ptr', tab], 0]],
+                    [ep, ptr, ['i64->ptr', ['+', tab, 16]]],
+                    [buckets, i64, ['+', ['+', tab, 16], [shl, cap, 3]]],
+                    [mask, i64, ['-', [shl, cap, 1], 1]],
+                    [i, i64, ['and', [shr, ['*', [shr, m, 12], -7046029254386353131], 32], mask]]
+                ],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let*',
+                        [[slot, i64, ['+', buckets, [shl, i, 3]]], [entry, i64, [load, i64, ['i64->ptr', slot], 0]]],
+                        [
+                            'if',
+                            ['or', ['==', entry, 0], ['==', ['and', [loadx, i64, ep, ['-', entry, 1], 8, 0], -2], m]],
+                            [ret, slot]
+                        ]
+                    ],
+                    ['set!', i, ['and', ['+', i, 1], mask]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_sbin_reindex",
+            [[tab, i64], [len, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [[cap, i64, [load, i64, ['i64->ptr', tab], 0]], [ep, i64, ['+', tab, 16]], [i, i64, 0]],
+                [memset, ['i64->ptr', ['+', ep, [shl, cap, 3]]], [trunc, i8, 0], [shl, cap, 4]],
+                [
+                    while,
+                    ['<', i, len],
+                    [
+                        'let*',
+                        [
+                            [m, i64, ['and', [loadx, i64, ['i64->ptr', ep], i, 8, 0], -2]],
+                            [slot, i64, [call, "rt_w1s_sbin_slot", tab, m]]
+                        ],
+                        [store, i64, ['i64->ptr', slot], 0, ['+', i, 1]]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_sbin_mark_in",
+            [[tab, i64], [m, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let*',
+                [[slot, i64, [call, "rt_w1s_sbin_slot", tab, m]], [entry, i64, [load, i64, ['i64->ptr', slot], 0]]],
+                [
+                    'if',
+                    ['!=', entry, 0],
+                    [storex, i64, ['i64->ptr', ['+', tab, 16]], ['-', entry, 1], 8, 0, ['or', m, 1]]
+                ]
+            ]
         ],
         [
             routine,
@@ -2016,25 +2112,7 @@ xa_air_rt_w1s_gc_arena_routines_part_08() ->
             [
                 'let',
                 [[tab, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 69648]], 0]]],
-                ['if', ['==', tab, 0], [ret]],
-                [
-                    'let',
-                    [[len, i64, [load, i64, ['i64->ptr', tab], 8]], [ep, i64, ['+', tab, 16]], [i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, len],
-                        [
-                            'let',
-                            [[off, i64, [shl, i, 4]]],
-                            [
-                                'if',
-                                ['==', [load, i64, ['i64->ptr', ep], off], m],
-                                [progn, [store, i64, ['i64->ptr', ep], ['+', off, 8], 1], [ret]]
-                            ]
-                        ],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ]
+                ['if', ['!=', tab, 0], ['call-void', "rt_w1s_sbin_mark_in", tab, m]]
             ]
         ],
         [
@@ -2055,37 +2133,30 @@ xa_air_rt_w1s_gc_arena_routines_part_08() ->
                         while,
                         ['<', i, len],
                         [
-                            'let*',
-                            [
-                                [off, i64, [shl, i, 4]],
-                                [m, i64, [load, i64, ['i64->ptr', ep], off]],
-                                [mk, i64, [load, i64, ['i64->ptr', ep], ['+', off, 8]]]
-                            ],
+                            'let',
+                            [[marked, i64, [loadx, i64, ['i64->ptr', ep], i, 8, 0]]],
                             [
                                 'if',
-                                ['!=', mk, 0],
-                                [
-                                    'let',
-                                    [[woff, i64, [shl, w, 4]]],
-                                    ['if', ['!=', w, i], [store, i64, ['i64->ptr', ep], woff, m]],
-                                    [store, i64, ['i64->ptr', ep], ['+', woff, 8], 0],
-                                    ['set!', w, ['+', w, 1]]
-                                ],
-                                [
-                                    'if',
-                                    ['==', [xadd, i64, ['i64->ptr', m], 8, -1], 1],
-                                    ['sys-void', munmap, m, [load, i64, ['i64->ptr', m], 0]]
-                                ]
+                                ['!=', ['and', marked, 1], 0],
+                                [progn, [storex, i64, ['i64->ptr', ep], w, 8, 0, ['and', marked, -2]], ['set!', w, ['+', w, 1]]],
+                                ['call-void', "rt_w2p_sbin_drop", marked]
                             ]
                         ],
                         ['set!', i, ['+', i, 1]]
                     ],
-                    [store, i64, ['i64->ptr', tab], 8, w]
+                    [store, i64, ['i64->ptr', tab], 8, w],
+                    ['if', ['!=', w, len], ['call-void', "rt_w1s_sbin_reindex", tab, w]]
                 ]
             ],
             [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
             [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0]
-        ],
+        ]
+    ].
+
+%% Drop future blocks during collection without requiring a current TC.
+% local
+xa_air_rt_w1s_gc_future_release() ->
+    [
         [
             routine,
             "rt_w1s_fut_release_blk",
@@ -2368,6 +2439,73 @@ xa_air_rt_w1s_gc_arena_routines_part_09() ->
         ],
         [
             routine,
+            "rt_w1s_fut_drain_final",
+            [[tab, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [
+                'let',
+                [
+                    [tp, ptr, ['i64->ptr', tab]],
+                    [bsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                    [blk, i64, [load, i64, ['i64->ptr', tab], 16]]
+                ],
+                [
+                    while,
+                    ['!=', blk, 0],
+                    [store, i64, tp, 16, [load, i64, ['i64->ptr', blk], 0]],
+                    [
+                        'let',
+                        [[m, i64, ['and', ['load-acq', i64, ['i64->ptr', blk], 40], -8]]],
+                        [
+                            'if',
+                            ['!=', m, 0],
+                            [
+                                'let*',
+                                [[mp, ptr, ['i64->ptr', m]], [bytes, i64, [load, i64, mp, 8]]],
+                                [
+                                    'if',
+                                    ['!=', ['and', [load, i64, mp, 16], 288230376151711744], 0],
+                                    [
+                                        'let',
+                                        [[rp, i64, ['+', m, ['+', 48, [load, i64, mp, 32]]]], [nr, i64, [load, i64, mp, 40]], [i, i64, 0]],
+                                        [
+                                            while,
+                                            ['<', i, nr],
+                                            [
+                                                'let*',
+                                                [[r, i64, [loadx, i64, ['i64->ptr', rp], i, 8, 0]], [k, i64, ['and', r, 7]]],
+                                                [
+                                                    'if',
+                                                    ['or', ['==', k, 1], ['==', k, 3]],
+                                                    ['call-void', "rt_w2p_sbin_drop", ['-', r, k]],
+                                                    ['if', ['==', k, 2], ['call-void', "rt_w1s_fut_release_blk", ['-', r, 2], tab]]
+                                                ]
+                                            ],
+                                            ['set!', i, ['+', i, 1]]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    impl,
+                                    [apple, ['call-void', "rt_pal_munmap_raw", m, bytes]],
+                                    [portable, ['sys-void', munmap, m, bytes]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        impl,
+                        [apple, ['call-void', "rt_pal_munmap_raw", blk, bsz]],
+                        [portable, ['sys-void', munmap, blk, bsz]]
+                    ],
+                    ['set!', blk, [load, i64, ['i64->ptr', tab], 16]]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_w1s_fut_weak_release_all",
             [[tc, i64], [unmap_tab, i64]],
             '->',
@@ -2399,6 +2537,7 @@ xa_air_rt_w1s_gc_arena_routines_part_09() ->
                         [
                             'let',
                             [[bytes, i64, ['and', ['+', ['+', 32, ['*', cap, 24]], 4095], -4096]]],
+                            ['call-void', "rt_w1s_fut_drain_final", tab],
                             [store, i64, ['i64->ptr', ['+', tc, 69720]], 0, 0],
                             [
                                 impl,
@@ -2463,14 +2602,18 @@ xa_air_rt_w1s_gc_arena_routines_part_10() ->
                             progn,
                             [
                                 'if',
-                                ['and', ['==', tg, 2], ['or', ['!=', is_maj, 0], ['==', os, 0]]],
+                                ['and', ['or', ['==', tg, 2], ['==', tg, 5]], ['or', ['!=', is_maj, 0], ['==', os, 0]]],
                                 [
                                     'if',
                                     ['!=', [load, i64, ['i64->ptr', ['+', ['tc-load', base], 69648]], 0], 0],
                                     [
-                                        'if',
-                                        ['==', ['and', [load, i64, ['i64->ptr', obj], 0], 248], 144],
-                                        ['call-void', "rt_w1s_sbin_mark", ['-', obj, 16]]
+                                        'let',
+                                        [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                                        [
+                                            'if',
+                                            ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
+                                            ['call-void', "rt_w1s_sbin_mark", ['-', obj, 16]]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -2679,32 +2822,14 @@ xa_air_rt_w1s_gc_arena_routines_part_11() ->
                                     ],
                                     [
                                         'if',
-                                        ['and', ['==', tg, 2], ['!=', sbin_tab, 0]],
+                                        ['and', ['!=', sbin_tab, 0], ['or', ['==', tg, 2], ['==', tg, 5]]],
                                         [
-                                            'if',
-                                            ['==', ['and', [load, i64, ['i64->ptr', obj], 0], 248], 144],
+                                            'let',
+                                            [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
                                             [
-                                                'let',
-                                                [
-                                                    [m, i64, ['-', obj, 16]],
-                                                    [slen, i64, [load, i64, ['i64->ptr', sbin_tab], 8]],
-                                                    [sep, i64, ['+', sbin_tab, 16]],
-                                                    [si, i64, 0]
-                                                ],
-                                                [
-                                                    while,
-                                                    ['<', si, slen],
-                                                    [
-                                                        'let',
-                                                        [[soff, i64, [shl, si, 4]]],
-                                                        [
-                                                            'if',
-                                                            ['==', [load, i64, ['i64->ptr', sep], soff], m],
-                                                            [progn, [store, i64, ['i64->ptr', sep], ['+', soff, 8], 1], [break]]
-                                                        ]
-                                                    ],
-                                                    ['set!', si, ['+', si, 1]]
-                                                ]
+                                                'if',
+                                                ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
+                                                ['call-void', "rt_w1s_sbin_mark_in", sbin_tab, ['-', obj, 16]]
                                             ]
                                         ]
                                     ]
@@ -2735,6 +2860,8 @@ xa_air_rt_w1s_gc_arena_routines() ->
         xa_air_rt_w1s_gc_arena_routines_part_06(),
         xa_air_rt_w1s_gc_arena_routines_part_07(),
         xa_air_rt_w1s_gc_arena_routines_part_08(),
+        xa_air_rt_w1s_sbin_routines(),
+        xa_air_rt_w1s_gc_future_release(),
         xa_air_rt_w1s_gc_arena_routines_part_09(),
         xa_air_rt_w1s_gc_arena_routines_part_10(),
         xa_air_rt_w1s_gc_arena_routines_part_11(),

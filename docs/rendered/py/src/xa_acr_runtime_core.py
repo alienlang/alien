@@ -6445,15 +6445,23 @@ def xa_acr_rt_core_cap_copy():
                             ],
                             [
                                 sym("if"),
+                                [sym("or"), [sym("=="), sym("tg"), 2], [sym("=="), sym("tg"), 5]],
                                 [
-                                    sym("and"),
-                                    [sym("=="), sym("tg"), 2],
-                                    [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0], 248], 144]
-                                ],
-                                [
-                                    sym("if"),
-                                    [sym("=="), [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16]], 0],
-                                    [sym("ret"), -1]
+                                    sym("let"),
+                                    [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0]]],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("or"),
+                                            [sym("!="), [sym("and"), sym("hdr"), 4], 0],
+                                            [sym("=="), [sym("and"), sym("hdr"), 248], 144]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16]], 0],
+                                            [sym("ret"), -1]
+                                        ]
+                                    ]
                                 ]
                             ],
                             [

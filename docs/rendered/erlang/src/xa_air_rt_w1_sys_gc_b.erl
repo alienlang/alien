@@ -1736,32 +1736,14 @@ xa_air_rt_w1s_gc_arena_routines_b_part_01() ->
                                             ],
                                             [
                                                 'if',
-                                                ['and', ['==', tg, 2], ['!=', sbin_tab, 0]],
+                                                ['and', ['!=', sbin_tab, 0], ['or', ['==', tg, 2], ['==', tg, 5]]],
                                                 [
-                                                    'if',
-                                                    ['==', ['and', [load, i64, ['i64->ptr', obj], 0], 248], 144],
+                                                    'let',
+                                                    [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
                                                     [
-                                                        'let',
-                                                        [
-                                                            [m, i64, ['-', obj, 16]],
-                                                            [slen, i64, [load, i64, ['i64->ptr', sbin_tab], 8]],
-                                                            [sep, i64, ['+', sbin_tab, 16]],
-                                                            [si, i64, 0]
-                                                        ],
-                                                        [
-                                                            while,
-                                                            ['<', si, slen],
-                                                            [
-                                                                'let',
-                                                                [[soff, i64, [shl, si, 4]]],
-                                                                [
-                                                                    'if',
-                                                                    ['==', [load, i64, ['i64->ptr', sep], soff], m],
-                                                                    [progn, [store, i64, ['i64->ptr', sep], ['+', soff, 8], 1], [break]]
-                                                                ]
-                                                            ],
-                                                            ['set!', si, ['+', si, 1]]
-                                                        ]
+                                                        'if',
+                                                        ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
+                                                        ['call-void', "rt_w1s_sbin_mark_in", sbin_tab, ['-', obj, 16]]
                                                     ]
                                                 ]
                                             ]
@@ -3286,6 +3268,37 @@ xa_air_rt_w1s_gc_arena_routines_b_part_11() ->
     [
         [
             routine,
+            "rt_w1s_freeze_xf_leaf",
+            [[v, i64], [obj, i64], [hdr, i64]],
+            '->',
+            [i64, i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [sz, i64, [shr, hdr, 8]],
+                    [saved, i64, ['+', obj, sz]],
+                    [existing, i64, [load, i64, ['i64->ptr', saved], 0]]
+                ],
+                ['if', ['!=', existing, 0], [ret, existing, 0]],
+                [
+                    'let-mv',
+                    [[dst, i64], [err, i64]],
+                    [call, "rt_w1s_perm_alloc_grow_try_nolock", sz],
+                    ['if', ['!=', err, 0], [ret, v, err]],
+                    [memcpy, ['i64->ptr', dst], ['i64->ptr', obj], sz],
+                    [store, i64, ['i64->ptr', dst], 0, ['and', hdr, -5]],
+                    [
+                        'let',
+                        [[out, i64, ['or', dst, ['and', v, 7]]]],
+                        [store, i64, ['i64->ptr', saved], 0, out],
+                        [ret, out, 0]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_w1s_freeze_copy_nolock",
             [[v, i64], [ns, i64], [nsz, i64], [os, i64], [osz, i64]],
             '->',
@@ -3305,8 +3318,13 @@ xa_air_rt_w1s_gc_arena_routines_b_part_11() ->
                             progn,
                             [
                                 'if',
-                                ['and', ['==', tg, 2], ['==', ['and', [load, i64, ['i64->ptr', obj], 0], 248], 144]],
-                                [xadd, i64, ['i64->ptr', ['-', obj, 16]], 8, 1]
+                                ['or', ['==', tg, 2], ['==', tg, 5]],
+                                [
+                                    'let',
+                                    [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                                    ['if', ['!=', ['and', hdr, 4], 0], [tailcall, "rt_w1s_freeze_xf_leaf", v, obj, hdr]],
+                                    ['if', ['==', ['and', hdr, 248], 144], [xadd, i64, ['i64->ptr', ['-', obj, 16]], 8, 1]]
+                                ]
                             ],
                             [ret, v, 0]
                         ]
@@ -3629,13 +3647,21 @@ xa_air_rt_w1s_gc_arena_routines_b_part_13() ->
                         'if',
                         ['not', ['or', ['u<', ['-', obj, ns], nsz], ['u<', ['-', obj, os], osz]]],
                         [
-                            progn,
+                            'let',
+                            [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
                             [
                                 'if',
-                                ['and', ['==', tg, 2], ['==', ['and', [load, i64, ['i64->ptr', obj], 0], 248], 144]],
-                                [xadd, i64, ['i64->ptr', ['-', obj, 16]], 8, 1]
-                            ],
-                            [ret, v]
+                                ['not', ['and', ['or', ['==', tg, 2], ['==', tg, 5]], ['!=', ['and', hdr, 4], 0]]],
+                                [
+                                    progn,
+                                    [
+                                        'if',
+                                        ['and', ['==', tg, 2], ['==', ['and', hdr, 248], 144]],
+                                        [xadd, i64, ['i64->ptr', ['-', obj, 16]], 8, 1]
+                                    ],
+                                    [ret, v]
+                                ]
+                            ]
                         ]
                     ],
                     [

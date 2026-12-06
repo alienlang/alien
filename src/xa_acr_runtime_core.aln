@@ -2294,8 +2294,10 @@
           (if (not in_src)
             (progn
               (if (and (== tg 5) (== (and (load i64 (i64->ptr obj) 0) 248) 40)) (ret -1))
-              (if (and (== tg 2) (== (and (load i64 (i64->ptr obj) 0) 248) 144))
-                (if (== (call "rt_w2p_sbin_register_tc" dst_tc (- obj 16)) 0) (ret -1)))
+              (if (or (== tg 2) (== tg 5))
+                (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
+                  (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
+                    (if (== (call "rt_w2p_sbin_register_tc" dst_tc (- obj 16)) 0) (ret -1)))))
               (if (and (== tg 5) (== (and (load i64 (i64->ptr obj) 0) 248) 176))
                 (let ((pend i64 (load-acq i64 (i64->ptr obj) 16)))
                   (if (and (!= pend 0) (!= pend 1) (!= pend 2))

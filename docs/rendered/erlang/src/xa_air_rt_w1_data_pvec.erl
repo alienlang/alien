@@ -293,7 +293,8 @@ xa_air_rt_w1d_pvec_part_01() ->
                         [p, i64, [call, "rt_alloc", totb]],
                         [ov, i64, ['-', ['val->i64', v], 5]]
                     ],
-                    [memcpy, ['i64->ptr', p], ['i64->ptr', ov], totb],
+                    [memcpy, ['i64->ptr', ['+', p, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                    [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                     [storex, i64, ['i64->ptr', p], i, 8, 16, nv],
                     [ret, ['i64->val', ['or', p, 5]]]
                 ]
@@ -354,7 +355,8 @@ xa_air_rt_w1d_pvec_part_02() ->
                                             [
                                                 progn,
                                                 ['hp-set', nxt],
-                                                [memcpy, ['i64->ptr', cur], ['i64->ptr', ov], totb],
+                                                [memcpy, ['i64->ptr', ['+', cur, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                                                [store, i64, ['i64->ptr', cur], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                                                 [storex, i64, ['i64->ptr', cur], i, 8, 16, [sar, wv, 3]],
                                                 [ret, ['i64->val', ['or', cur, 5]]]
                                             ]
@@ -686,7 +688,8 @@ xa_air_rt_w1d_pvec_part_03() ->
                         [p, i64, [call, "rt_alloc", totb]],
                         [ov, i64, ['-', ['val->i64', v], 5]]
                     ],
-                    [memcpy, ['i64->ptr', p], ['i64->ptr', ov], totb],
+                    [memcpy, ['i64->ptr', ['+', p, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                    [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                     [storex, f64, ['i64->ptr', p], i, 8, 16, fv],
                     [ret, ['i64->val', ['or', p, 5]]]
                 ]
@@ -752,7 +755,8 @@ xa_air_rt_w1d_pvec_part_03() ->
                                                 [
                                                     progn,
                                                     ['hp-set', nxt],
-                                                    [memcpy, ['i64->ptr', cur], ['i64->ptr', ov], totb],
+                                                    [memcpy, ['i64->ptr', ['+', cur, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                                                    [store, i64, ['i64->ptr', cur], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                                                     [storex, f64, ['i64->ptr', cur], i, 8, 16, fv],
                                                     [ret, ['i64->val', ['or', cur, 5]]]
                                                 ]
@@ -2102,7 +2106,8 @@ xa_air_rt_w1d_pvec_part_10() ->
                         [p, i64, [call, "rt_alloc", totb]],
                         [ov, i64, ['-', ['val->i64', v], 5]]
                     ],
-                    [memcpy, ['i64->ptr', p], ['i64->ptr', ov], totb],
+                    [memcpy, ['i64->ptr', ['+', p, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                    [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                     [storex, i32, ['i64->ptr', p], i, 4, 16, fb],
                     [ret, ['i64->val', ['or', p, 5]]]
                 ]
@@ -2162,7 +2167,8 @@ xa_air_rt_w1d_pvec_part_10() ->
                                             [
                                                 progn,
                                                 ['hp-set', nxt],
-                                                [memcpy, ['i64->ptr', cur], ['i64->ptr', ov], totb],
+                                                [memcpy, ['i64->ptr', ['+', cur, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                                                [store, i64, ['i64->ptr', cur], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                                                 [storex, i32, ['i64->ptr', cur], i, 4, 16, fb],
                                                 [ret, ['i64->val', ['or', cur, 5]]]
                                             ]
@@ -3220,7 +3226,8 @@ xa_air_rt_w1d_pvec_part_15() ->
                         [p, i64, [call, "rt_alloc", totb]],
                         [ov, i64, ['-', ['val->i64', v], 5]]
                     ],
-                    [memcpy, ['i64->ptr', p], ['i64->ptr', ov], totb],
+                    [memcpy, ['i64->ptr', ['+', p, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                    [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                     [storex, i32, ['i64->ptr', p], i, 4, 16, iv],
                     [ret, ['i64->val', ['or', p, 5]]]
                 ]
@@ -3288,7 +3295,8 @@ xa_air_rt_w1d_pvec_part_15() ->
                                                 [
                                                     progn,
                                                     ['hp-set', nxt],
-                                                    [memcpy, ['i64->ptr', cur], ['i64->ptr', ov], totb],
+                                                    [memcpy, ['i64->ptr', ['+', cur, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                                                    [store, i64, ['i64->ptr', cur], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                                                     [storex, i32, ['i64->ptr', cur], i, 4, 16, [trunc, i32, iv]],
                                                     [ret, ['i64->val', ['or', cur, 5]]]
                                                 ]
@@ -4038,7 +4046,8 @@ xa_air_rt_w1d_pvec_part_19() ->
                         [p, i64, [call, "rt_alloc", totb]],
                         [ov, i64, ['-', ['val->i64', v], 5]]
                     ],
-                    [memcpy, ['i64->ptr', p], ['i64->ptr', ov], totb],
+                    [memcpy, ['i64->ptr', ['+', p, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                    [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                     [storex, i8, ['i64->ptr', p], i, 1, 16, bv],
                     [ret, ['i64->val', ['or', p, 5]]]
                 ]
@@ -4106,7 +4115,8 @@ xa_air_rt_w1d_pvec_part_19() ->
                                                 [
                                                     progn,
                                                     ['hp-set', nxt],
-                                                    [memcpy, ['i64->ptr', cur], ['i64->ptr', ov], totb],
+                                                    [memcpy, ['i64->ptr', ['+', cur, 8]], ['i64->ptr', ['+', ov, 8]], ['-', totb, 8]],
+                                                    [store, i64, ['i64->ptr', cur], 0, ['and', [load, i64, ['i64->ptr', ov], 0], -5]],
                                                     [storex, i8, ['i64->ptr', cur], i, 1, 16, [trunc, i8, bv]],
                                                     [ret, ['i64->val', ['or', cur, 5]]]
                                                 ]
@@ -4262,7 +4272,12 @@ xa_air_rt_w1d_pvec_part_19() ->
                             [[total, i64, ['and', ['+', len, 23], -8]]],
                             ['if', ['==', sb, 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, total, 6]]]],
                             ['set!', obj, [call, "rt_alloc", total]],
-                            [memcpy, ['i64->ptr', obj], ['i64->ptr', ['-', ['val->i64', v], 5]], total]
+                            [
+                                'let',
+                                [[src, i64, ['-', ['val->i64', v], 5]]],
+                                [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', src, 8]], ['-', total, 8]],
+                                [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', src], 0], -5]]
+                            ]
                         ]
                     ],
                     [memcpy, ['i64->ptr', ['+', ['+', obj, 16], i]], ['i64->ptr', ['+', ['val->i64', s], 14]], n],

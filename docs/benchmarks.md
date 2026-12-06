@@ -71,6 +71,22 @@ In runtime comparison on the `1.83M`-node corpus, Alien `-O2` beats `rustc -O` b
 
 ---
 
+### Fork/join result handoff
+
+[`pmap_handoff.aln`](../bench/pmap_handoff.aln) times result construction and transfer, excluding validation and process startup. Its arguments are `(kind bytes-per-task batches tasks)`: `0` is a scalar, `1` is a string, `2`–`6` are `i64`, `f64`, `u8`, `i32`, and `f32` packed vectors, and `7` is a nested result. Use a fixed CPU affinity and alternate baseline and candidate runs.
+
+```sh
+build/alien -O2 --file bench/pmap_handoff.aln --bin /tmp/pmap-handoff
+for bytes in 131072 262144 524288 786432 1048576 2097152 8388608; do
+  taskset -c 0-7 /tmp/pmap-handoff --call main --args "(4 $bytes 32 8)"
+done
+build/alien -O2 --file bench/pmap_handoff_retained.aln --bin /tmp/pmap-retained
+taskset -c 0-7 /tmp/pmap-retained --call main --args '(131072 400 64)'
+/tmp/pmap-retained --call wire --args '(25600)'
+```
+
+The retained join keeps 25,600 results (3.125 GiB of payload) live. The `wire` case keeps the same number of distinct 8 KiB shared binaries live, isolating the hold table from the join's 1 MiB snapshot threshold.
+
 ## 4. Concurrency Comparison (`--acr`, 6 Languages)
 
 Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **Node.js**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, using standard libraries only with zero external packages and bit-for-bit verified checksums. See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.md), [methodology](../bench/acr/conc_bench/README.md), and [raw JSON results](../bench/acr/conc_bench/results.json).

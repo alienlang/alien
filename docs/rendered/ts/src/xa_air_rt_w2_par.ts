@@ -2384,19 +2384,27 @@ function xaAirRtW2pActorPart02(): unknown {
               ],
               [
                 sym("if"),
+                [sym("or"), [sym("=="), sym("tg"), 2n], [sym("=="), sym("tg"), 5n]],
                 [
-                  sym("and"),
-                  [sym("=="), sym("tg"), 2n],
-                  [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0n], 248n], 144n]
-                ],
-                [
-                  sym("if"),
+                  sym("let"),
+                  [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0n]]],
                   [
-                    sym("=="),
-                    [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16n]],
-                    0n
-                  ],
-                  [sym("ret"), -1n]
+                    sym("if"),
+                    [
+                      sym("or"),
+                      [sym("!="), [sym("and"), sym("hdr"), 4n], 0n],
+                      [sym("=="), [sym("and"), sym("hdr"), 248n], 144n]
+                    ],
+                    [
+                      sym("if"),
+                      [
+                        sym("=="),
+                        [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16n]],
+                        0n
+                      ],
+                      [sym("ret"), -1n]
+                    ]
+                  ]
                 ]
               ],
               [

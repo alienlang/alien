@@ -1692,8 +1692,16 @@ xa_air_rt_w2p_actor_part_02() ->
                             ],
                             [
                                 'if',
-                                ['and', ['==', tg, 2], ['==', ['and', [load, i64, ['i64->ptr', obj], 0], 248], 144]],
-                                ['if', ['==', [call, "rt_w2p_sbin_register_tc", dst_tc, ['-', obj, 16]], 0], [ret, -1]]
+                                ['or', ['==', tg, 2], ['==', tg, 5]],
+                                [
+                                    'let',
+                                    [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                                    [
+                                        'if',
+                                        ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
+                                        ['if', ['==', [call, "rt_w2p_sbin_register_tc", dst_tc, ['-', obj, 16]], 0], [ret, -1]]
+                                    ]
+                                ]
                             ],
                             [
                                 'if',
