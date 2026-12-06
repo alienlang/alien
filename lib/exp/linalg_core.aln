@@ -9,7 +9,7 @@
           Matrix matrix-p make-matrix matrix-rows matrix-cols matrix-data
           f64-abs f64-hypot f64-copysign f64-finite-p f64-vec-all-finite-p
           vec-max-abs vec-dot-n vec-axpy-n vec-norm2-n
-          pow2-f64 pow2-scale-factors scale-f64-vec-2step scale-f64-2step
+          pow2-f64 pow2-unit-factors pow2-scale-factors scale-f64-vec-2step scale-f64-2step
           checked-mul-max alloc-zeros-f64 alloc-filled-f64 copy-f64-into
           mat-new mat-validate mat-zeros mat-eye mat-from-lists mat-get
           mat-add mat-sub mat-scale mat-vec-mul
@@ -115,15 +115,21 @@
       ((f64< v 1.0) (find-pow2-exp (f64* v 2.0) (fx+ e 1)))
       (t e)))
 
-  ;; Computes exact 0-ulp split power-of-two scaling tuple #(s1 s2 inv1 inv2) mapping amax into [1, 2).
-  ;; Returns #(1.0 1.0 1.0 1.0) when amax is already in the safe band [1e-60, 1e+60] (zero overhead on normal inputs).
-  (def pow2-scale-factors ((amax f64)) -> (tuple f64 f64 f64 f64)
-    (if (or (f64= amax 0.0) (and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e+60))))
+  ;; Returns split powers of two mapping a positive finite maximum into [1, 2).
+  ;; The split keeps both multipliers representable even for the smallest subnormal.
+  (def pow2-unit-factors ((amax f64)) -> (tuple f64 f64 f64 f64)
+    (if (or (not (f64-finite-p amax)) (not (f64> amax 0.0)))
       (vec 1.0 1.0 1.0 1.0)
       (let* ((e (find-pow2-exp amax 0))
              (e1 (fx/ e 2))
              (e2 (fx- e e1)))
         (vec (pow2-f64 e1) (pow2-f64 e2) (pow2-f64 (fx- 0 e1)) (pow2-f64 (fx- 0 e2))))))
+
+  ;; Skips scaling in the safe band for kernels that do not need unit-scale input.
+  (def pow2-scale-factors ((amax f64)) -> (tuple f64 f64 f64 f64)
+    (if (and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e+60)))
+      (vec 1.0 1.0 1.0 1.0)
+      (pow2-unit-factors amax)))
 
   ;; Applies two-step exact power-of-two scaling (s1 then s2) to an f64-vec (no-op when s1 = s2 = 1.0).
   (def scale-f64-vec-2step ((v f64-vec) (s1 f64) (s2 f64)) -> f64-vec
@@ -388,8 +394,9 @@
              (let ((mx (vec-max-abs d 0 tot 0.0)))
                (if (f64= mx 0.0)
                  (res/Ok 0.0)
-                 (let* ((sd (f64-vec-scale d (f64/ 1.0 mx)))
-                        (res (f64* mx (f64sqrt (f64-vec-dot sd sd)))))
+                 (let* ((sf (pow2-scale-factors mx))
+                        (sd (scale-f64-vec-2step d (at sf 0) (at sf 1)))
+                        (res (scale-f64-2step (f64sqrt (f64-vec-dot sd sd)) (at sf 2) (at sf 3))))
                    (if (f64-finite-p res)
                      (res/Ok res)
                      (res/Err "linalg: overflow in mat-norm-fro")))))))))))
