@@ -2778,6 +2778,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/raytrace/raytrace_alien.aln",
         "bench/vision/vision_alien.aln",
         "bench/vision/run.aln",
+        "bench/bio/alien_arm.aln",
+        "bench/bio/run.aln",
         "bench/pathfind/driver.aln",
         "bench/pathfind/run.aln",
         "bench/cas/run.aln",
@@ -2813,6 +2815,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/air_m6_selfhost.aln",
         "tests/run_exp_pkg_test.aln",
         "tests/run_exp_fs_safe_test.aln",
+        "tests/exp_bio_test.aln",
+        "tests/exp_bio_edge_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -3768,6 +3772,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-automata-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["automata"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-bio-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["bio"]),
             EnvS,
             Wd,
             nil
