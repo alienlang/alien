@@ -2747,7 +2747,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
         "bench/raft/run.aln",
-        "bench/raft/driver.aln"
+        "bench/raft/driver.aln",
+        "bench/crypto_proto/alien_arm.aln",
+        "bench/crypto_proto/run.aln"
     ],
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = [
@@ -2801,6 +2803,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_compression_mutations_test.aln",
         "tests/exp_crypto_test.aln",
         "tests/exp_crypto_mem_test.aln",
+        "tests/exp_crypto_proto_test.aln",
+        "tests/exp_crypto_proto_hostile_test.aln",
         "tests/exp_webauth_test.aln",
         "tests/exp_wasm_test.aln",
         "tests/exp_wasm_e2e_test.aln",
@@ -3651,6 +3655,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-raft-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["raft"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-cryptoproto-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cryptoproto"]),
             EnvS,
             Wd,
             nil

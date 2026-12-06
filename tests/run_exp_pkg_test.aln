@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -41,6 +41,9 @@
 ;;;         and live bidirectional references against bzip2, xz and Python, also under AArch64 QEMU.
 ;;;   crypto exp.crypto pure cryptography suite (--strict-types --caps none), module compile check, AArch64 -O2 under qemu-aarch64 ([SKIP] without it),
 ;;;         and the codec memory bound (tests/exp_crypto_mem_test.aln: 3 MiB through all hex/Base64 codecs, peak RSS growth < 256 MiB).
+;;;   cryptoproto exp.bech32, exp.argon2, exp.noise, and exp.age pure zero-caps compiles (--strict-types --caps none), standards-vector suite
+;;;         (tests/exp_crypto_proto_test.aln: BIP-173/BIP-350, RFC 7693 BLAKE2b, RFC 9106 Argon2d/2i/2id + PHC, Noise XX/IK/NK, C2SP age v1,
+;;;         exact SHA-256 parity across -O1/-O2/GC64K/AArch64), and hostile bomb + mutation fuzz suite (tests/exp_crypto_proto_hostile_test.aln).
 ;;;   webauth exp.webauth zero-caps strict JWT, OTP, and URI suites, also AArch64 -O2 under qemu-aarch64.
 ;;;   wasm  exp.wasm zero-caps strict compile check, its suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/exp_wasm_e2e_test.aln, -O1/-O2 drivers), the
@@ -2809,8 +2812,9 @@
          (t67 (if (or all-p (equal section "raster")) (run-raster repo-dir alien tmp-dir t66) t66))
          (t68 (if (or all-p (equal section "x509")) (run-x509 repo-dir alien tmp-dir t67) t67))
          (t69 (if (or all-p (equal section "gif")) (run-gif repo-dir alien tmp-dir t68) t68))
-         (t70 (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69) t69)))
-    (if (or all-p (equal section "raft")) (run-raft repo-dir alien tmp-dir t70) t70)))
+         (t70 (if (or all-p (equal section "automata")) (run-automata repo-dir alien tmp-dir t69) t69))
+         (t71 (if (or all-p (equal section "raft")) (run-raft repo-dir alien tmp-dir t70) t70)))
+    (if (or all-p (equal section "cryptoproto")) (run-cryptoproto repo-dir alien tmp-dir t71) t71)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3051,10 +3055,32 @@
           (run-marker-check repo-dir "exp_raft_hostile 20,000 mutants aarch64 -O2 (qemu-aarch64)"
             (list qemu bin "--call" "main" "--" "20000") nil "ALL_TESTS_PASSED" t1)
           t1)))))
+;; Runs zero-caps strict compiles of exp.{bech32,argon2,noise,age}, standards vectors with SHA-256 parity across all modes + AArch64, and hostile bombs + mutation fuzzing.
+(def run-cryptoproto ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((want-marker "ALL_TESTS_PASSED 230 checks DIGEST=0e02559c08f0644a9c0cbf6a24017afb684ff0f69e152fc07af121b68c19ecde"))
+    (->> tally
+      (run-marker-check repo-dir "exp.bech32 compiles with --caps none --strict-types -O2"
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/bech32.aln"
+          "--bin" (sh/path-join tmp-dir "bech32_core")) nil nil)
+      (run-marker-check repo-dir "exp.argon2 compiles with --caps none --strict-types -O2"
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/argon2.aln"
+          "--bin" (sh/path-join tmp-dir "argon2_core")) nil nil)
+      (run-marker-check repo-dir "exp.noise compiles with --caps none --strict-types -O2"
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/noise.aln"
+          "--bin" (sh/path-join tmp-dir "noise_core")) nil nil)
+      (run-marker-check repo-dir "exp.age compiles with --caps none --strict-types -O2"
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/age.aln"
+          "--bin" (sh/path-join tmp-dir "age_core")) nil nil)
+      (run-modes repo-dir alien "exp_crypto_proto --strict-types --caps none" "tests/exp_crypto_proto_test.aln"
+        (list "--strict-types" "--caps" "none") want-marker (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp_crypto_proto" "tests/exp_crypto_proto_test.aln" (list "main") want-marker)
+      (run-modes repo-dir alien "exp_crypto_proto_hostile --strict-types --caps io,try" "tests/exp_crypto_proto_hostile_test.aln"
+        (list "--strict-types" "--caps" "io,try") "CRYPTO_PROTO_HOSTILE_OK" (all-modes))
+      (run-caps-a64 repo-dir alien tmp-dir "exp_crypto_proto_hostile" "tests/exp_crypto_proto_hostile_test.aln" "io,try"))))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto"
+  (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -3130,7 +3156,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

@@ -67,7 +67,13 @@
         (ck "base64url-nopad-decode" (fx= (ok-len (cr/base64url-nopad-decode b64)) 3145728))
         (ck "hex-decode" (ok-eq (cr/hex-decode hex) hex-want))))))
 
-;; Measures the peak RSS growth of the codec runs.
+;; Reject before encrypting when the tag would exceed the max-size string.
+(def- aead-output-bound? () -> bool
+  (match (cr/chacha20-poly1305-seal (rep "k" 32) "0123456789ab" "" (rep "p" 67108864))
+    ((r/Err msg) (equal msg "crypto: aead output exceeds string limit"))
+    ((r/Ok _ct) nil)))
+
+;; Measures the peak RSS growth of the codec runs before testing the larger AEAD boundary.
 (def main () -> str !fs-ro
   (let* ((raw (rep (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3)) 1048576))
          (h0 (hwm-kb))
@@ -78,4 +84,5 @@
       ((pairp fails) (cat "FAIL: wrong codec output: " (string-join fails ", ")))
       ((fx= h0 0) "FAIL: VmHWM missing from /proc/self/status")
       ((fx>= grow 262144) (cat "FAIL: peak RSS grew by " (str grow) " KiB (limit 262144)"))
+      ((not (aead-output-bound?)) "FAIL: AEAD output limit did not reject an oversized result")
       (t (cat "CRYPTO_MEM_OK grew_kib=" (str grow))))))
