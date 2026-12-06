@@ -23,6 +23,7 @@
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
 #include "rt_cuda_plan_ops.h"
+#include "rt_qgemm_fp8.h"
 #include "rt_cuda_streams.h"
 #include "rt_hybrid_tbe.h"
 #include "rt_cuda_xform_ops.h"
@@ -1750,11 +1751,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             snprintf(errbuf, errsz, "bad QGEMM dims");
             return false;
         }
-        return rt_op_qgemm(st, toks[1],
-                           rt_lookup_handle(st, ha),
-                           rt_lookup_handle(st, hqw),
-                           rt_lookup_handle(st, hsc),
-                           m, n, k, out_h, errcode, errbuf, errsz);
+        return rt_dispatch_qgemm(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hqw),
+                                 rt_lookup_handle(st, hsc), m, n, k, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "PAGED_ATTN") == 0) {
         if (ntoks != 13) {
@@ -2081,10 +2079,9 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         }
         int64_t B = 0, T = 0, D = 0, bits = 0, mode = 0;
         if (!rt_parse_i64(toks[7], &B) || !rt_parse_i64(toks[8], &T) ||
-            !rt_parse_i64(toks[9], &D) || !rt_parse_i64(toks[10], &bits) ||
-            !rt_parse_i64(toks[11], &mode) ||
-            (bits != 4 && bits != 8) || (mode != 0 && mode != 1)) {
-            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad TBE_QUANT_FWD dims, bits, or mode"); return false;
+            !rt_parse_i64(toks[9], &D) || !rt_parse_tbe_quant_mode(toks[10], &bits) ||
+            !rt_parse_i64(toks[11], &mode) || (mode != 0 && mode != 1)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad TBE_QUANT_FWD dims, format, or mode"); return false;
         }
         /* CR2-W3 begin */
         if (st->is_cuda)
@@ -3638,7 +3635,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  "active_bytes=%zu dyn_emb_bytes=%zu peak_bytes=%zu "
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
-                 "cublas_calls=%" PRIu64 " last_batch_ms=%.6f "
+                 "cublas_calls=%" PRIu64 " last_batch_ms=%.6f fp8_qgemm=%s "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
                  /* CR1-W3 begin */
                  "host_allocs=%" PRIu64 " arena_slot_reuses=%" PRIu64 " arena_bytes=%zu "
@@ -3660,6 +3657,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
                  st->cuda_launches, st->cuda_syncs,
                  st->cublas_calls, st->last_batch_ms,
+                 st->cu.fn_fp8_lt_pack ? "native" : st->cu.fn_fp8_qgemm ? "portable" : "none",
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
                  /* CR1-W3 begin */
@@ -4748,8 +4746,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         uint64_t hw = 0;
         int64_t rows = 0, D = 0, bits = 0;
-        if (!parse_opt_handle(toks[3], &hw) ||
-            !rt_parse_i64(toks[4], &rows) || !rt_parse_i64(toks[5], &D) || !rt_parse_i64(toks[6], &bits)) {
+        bool fp8 = rt_is_fp8(toks[6]);
+        if (!parse_opt_handle(toks[3], &hw) || !rt_parse_i64(toks[4], &rows) || !rt_parse_i64(toks[5], &D) ||
+            (!fp8 && !rt_parse_i64(toks[6], &bits))) {
             send_err(fd, req_id, 0, "ERR_PARSE", "bad TBE_QUANT_PACK args");
             return true;
         }
@@ -4758,8 +4757,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale TBE_QUANT_PACK handle");
             return true;
         }
-        if (bits != 4 && bits != 8) {
-            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "TBE_QUANT_PACK bits must be 4 or 8");
+        if (fp8) bits = RT_TBE_FP8;
+        else if (bits != 4 && bits != 8) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "TBE_QUANT_PACK format must be 4, 8, or fp8");
             return true;
         }
         uint64_t out_q_h = 0, out_p_h = 0;

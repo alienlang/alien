@@ -598,7 +598,7 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
          * TBE_QUANT_FWD, INTERACT_DOT_FWD/BWD and GEMM_EPI are stream-ordered CUDA kernels now. */
         if (k == POP_UNIQUE_CONSECUTIVE
             /* CR1-W3 begin */
-            || k == POP_QGEMM ||
+            || (k == POP_QGEMM && !rt_is_fp8(op->sub_op)) ||
             k == POP_LAYERNORM_FWD || k == POP_LAYERNORM_BWD || k == POP_EW_CHAIN
             /* CR1-W3 end */
             || k == POP_CPU_FUSED || k == POP_PAGED_ATTN_APPEND) return false;
@@ -1364,9 +1364,8 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
             !rt_plan_parse_ref(toks[5], n_inputs, cur_op, last_use, &op->refs[4], errbuf, errsz) ||
             !rt_plan_parse_opt_ref(toks[6], n_inputs, cur_op, last_use, &op->refs[5], errbuf, errsz) ||
             !rt_parse_i64(toks[7], &op->dims[0]) || !rt_parse_i64(toks[8], &op->dims[1]) ||
-            !rt_parse_i64(toks[9], &op->dims[2]) || !rt_parse_i64(toks[10], &op->dims[3]) ||
-            !rt_parse_i64(toks[11], &op->dims[4]) ||
-            (op->dims[3] != 4 && op->dims[3] != 8) || (op->dims[4] != 0 && op->dims[4] != 1)) {
+            !rt_parse_i64(toks[9], &op->dims[2]) || !rt_parse_tbe_quant_mode(toks[10], &op->dims[3]) ||
+            !rt_parse_i64(toks[11], &op->dims[4]) || (op->dims[4] != 0 && op->dims[4] != 1)) {
             if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan TBE_QUANT_FWD");
             return false;
         }
@@ -2718,9 +2717,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             if (!sa || !sqw || !ssc) {
                 strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale handle"); return false;
             }
-            return rt_op_qgemm(st, op->sub_op, sa, sqw, ssc,
-                               op->dims[0], op->dims[1], op->dims[2],
-                               out_h, errcode, errbuf, errsz);
+            return rt_dispatch_qgemm(st, op->sub_op, sa, sqw, ssc, op->dims[0], op->dims[1], op->dims[2],
+                                     out_h, errcode, errbuf, errsz);
         }
         case POP_GEMM_EPI: {
             RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
