@@ -535,9 +535,9 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 
 **AlienDW (`lib/exp/dw/`, 17 modules)** is a native columnar analytical engine and lakehouse (`ALNDW1` format) with compile-time staged queries, zero-ETL live HTAP ingestion from AlienDB, direct chunk sharing into Alien-ML, and a built-in SQL-99 subset frontend.
 
-- **Beats DuckDB, Polars, DataFusion & SQLite on every query Q1-Q10 (1M rows, bit-exact parity):** **0.16 ms** Q1 scan+agg (**5.1x** Polars, **7.0x** DuckDB, **15x** DataFusion), **0.65 ms** Q4 star-schema hash join (**4.7x** DuckDB, **7.4x** Polars), **17.16 ms** Q6 point-in-time ASOF join (**2.9x** Polars, **10.9x** DuckDB), **3.55 ms** Q7 on-disk `ALNDW1` mmap vs Parquet (**1.5x-2.1x**), and **71.8x-82.7x faster** zero-ETL `ColSegment` handoff from AlienDB (`1.48-1.63 ms` for 50k rows).
-- **Machine-checked query optimizer:** **43 verified relational algebra rewrite proofs** with zero unproven gaps (zone-map pruning, 3-valued logic rewrites, aggregation monoids, Bloom semi-join soundness, ASOF causality, and format bounds) plus an independent reference oracle so optimizer passes cannot silently alter query results ([Optimizer Proofs](bench/verify/dw/DwOptProofs.lean)).
-- **Native core + SQL at the perimeter:** Hot queries compile straight to monomorphic SIMD loops while standard SQL-99 runs natively via `exp.dw.sql_bridge`, paired with a direct HTAP CDC bridge from AlienDB and zero-copy `f32-vec` chunk sharing into Alien-ML. *(Multi-node distributed scale-out and native Parquet/Arrow write codecs are planned for M2/M3.)*
+- **Undefeated across 85 / 85 benchmark cells (Waves 1-6, bit-exact parity vs DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0 & SQLite):** **0.16 ms** Q1 1M scan+agg (**5.1x** Polars, **7.0x** DuckDB, **15x** DataFusion), **0.65 ms** Q4 star-schema hash join, **22 / 22 TPC-H SF1 queries won** (`0.63-6.93 ms`, Q21 **94.6x**), **10.12 ms** SF10 (60M CPU), **1.86 ms** for **1,000,000,000 rows** on 8x NVIDIA A100 GPUs (**537B rows/s** native verified Alien PTX, **2.63 ms** 1B-row hash-join), and **0.087 ms** loopback PostgreSQL v3.0 wire RTT.
+- **Machine-checked optimizer & lakehouse verification:** **60 / 60 zero-sorry Lean 4.36.0 theorems** (zone-map pruning, 3VL rewrites, aggregation monoids, Bloom semi-joins, ASOF causality, MVCC stripe reclamation, Raft catalog CAS, Van Herk sliding windows, Iceberg v2 transforms & delete causality, Grace hash partitioning, PGWire framing, and GPU radix striping) plus 21/21 test suites and a 2,400-case wire-parser fuzzer ([Optimizer Proofs](bench/verify/dw/DwOptProofs.lean)).
+- **Complete analytical stack at the perimeter:** Full SQL-99 engine (`exp.dw.sql_engine`: CTEs, set ops, `HAVING`, `OVER()` windows, HLL/t-digest sketches, `ASOF JOIN`, `EXPLAIN ANALYZE`), loopback PostgreSQL v3.0 TCP server (`exp.dw.pgwire_server`), native Arrow IPC / Parquet / Apache Iceberg v2 (hidden partitions, Merge-on-Read deletes, REST Catalog), multimodal BM25 + HNSW + Gorilla TSDB, Raft + S3 lakehouse + disk-spilling Grace join/sort, and zero-ETL AlienDB/Alien-ML bridges.
 
 **Start here:** **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)**
 
@@ -568,7 +568,7 @@ ORDER BY region ASC
 
 ![AlienDW vs. DuckDB, Polars, DataFusion & SQLite](docs/assets/bench-dw.svg)
 
-*Upcoming M2/M3 benchmarks not yet measured: 100M+ row out-of-core and multi-node TPC-H/ClickBench sweeps, and native Parquet/Arrow write codecs ([roadmap](docs/ALIEN-DW-GUIDE.md#upcoming-benchmarks-m2--m3-placeholders)).*
+*All Wave 1-6 CPU, multimodal, distributed, Iceberg v2, PGWire v3.0, disk-spill, and 1-billion-row 8x A100 GPU benchmark suites are checked in ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-tpc-h-sf1sf10-multimodal-lakehouse--billion-row-multi-gpu-benchmarks-waves-2-6)).*
 
 **Deep links:** [AlienDW User Guide](docs/ALIEN-DW-GUIDE.md) · [Architecture](docs/ALIEN-DW-DESIGN.md#1-executive-summary--core-philosophy) · [`ALNDW1` Storage & MVCC](docs/ALIEN-DW-DESIGN.md#4-storage-format-alndw1--crash-safe-mvcc-catalog-alndwc1) · [Staged Query Engine](docs/ALIEN-DW-DESIGN.md#5-query-compilation-execution-engine--verified-optimizer) · [Optimizer Proofs](bench/verify/dw/DwOptProofs.lean) · [1M-Row Benchmark Suite](bench/dw/bench_dw.aln)
 
@@ -599,7 +599,7 @@ make check        # Full gate: test + examples + formal proof verification
 | **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** | Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 typed RPC, `SafeHtml`, WebSockets/SSE, `wasm32` browser RPC, live CDC, and MVCC leases |
 | **[Alien-Mobile Guide](docs/EXP-MOBILE.md)** | Native iOS UIKit, Android View, and Web/PWA UI engine (`lib/exp/mobile/`): checked frontend, `AMBC v1` hot-reload VM, freestanding AOT C11, and [`AlienPic`](examples/alienpic/README.md) |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP distributed training, quantized LLM serving, and 158 proofs |
-| **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)** | Columnar lakehouse (`lib/exp/dw/`): `ALNDW1` storage, staged & vectorized queries, SQL-99 frontend, Zero-ETL AlienDB/Alien-ML bridges, and 43 proofs |
+| **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)** | Columnar lakehouse (`lib/exp/dw/`, 37 modules): `ALNDW1`/Arrow/Parquet/Iceberg v2, full SQL-99 + PGWire v3.0, 1B-row multi-GPU PTX OLAP, multimodal BM25+HNSW+TSDB, and 60 Lean proofs |
 | **[Verification & Security](docs/verification-and-security.md)** | Plain-English guide to formal verification, real bugs caught, `--verify-native`, Lean 4 extraction, E-graph `--opt`, capabilities, and W^X / `seccomp-bpf` sandboxes |
 | **[Cryptography](docs/CRYPTOGRAPHY.md)** | Zero-dependency crypto stack (`exp.crypto`, TLS 1.3, X.509, SCRAM-SHA-256), RFC enforcement, constant-time assurance matrix, and explicit security disclaimers |
 | **[Multi-Target & C-ABI](docs/MULTI-TARGET.md)** | All 10 native & WebAssembly targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and Android AARs |
