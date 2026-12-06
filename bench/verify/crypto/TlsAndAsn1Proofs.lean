@@ -3,35 +3,60 @@
   QUIC (RFC 9001), ASN.1 DER (X.690), and RSA PKCS#1 v1.5 / RSA-PSS (RFC 8017) stack.
   Init-only Lean 4.36.0 (no Mathlib, no Lake, zero sorry, zero axiom, zero opaque).
 
-  Provenance: [Hand-Modeled Spec/Protocol] aligned with `lib/acr_tls.aln`, `lib/acr_grpc_tls.aln`,
-  `lib/acr_quic.aln`, `lib/acr_quic_wire.aln`, `lib/acr_tls_crypto.aln`, `lib/exp/asn1.aln`, and
-  `docs/ALIEN-CRYPTO-DESIGN.md` (Section 3.2 & Section 5).
+  Provenance (split by section):
+  - Sections 1-3: [Hand-Modeled M4 Target Specification] per `docs/ALIEN-CRYPTO-DESIGN.md`
+    (Section 3.2 & Section 5). These sections formalize the M4 target security requirements;
+    they do NOT describe the currently shipped `lib/acr_tls*.aln` or `lib/acr_quic*.aln` code:
+      * Fail-closed missing trust store: NOT YET IMPLEMENTED in shipped `lib/acr_tls.aln`
+        (`acr-tls-connect` / `acr-https-*` with empty CA and empty pin currently accept any
+        validly signed cert) or `lib/acr_quic.aln` (`cli-on-cert` with empty pin).
+      * TLS 1.3 per-suite AEAD caps (`2^23`, `2^36`), `pendingCt` partial-write suffix
+        resumption, `poisoned` writer state, and one-shot consuming `tls-split` handoff
+        (`handedOff`): NOT YET IMPLEMENTED in shipped `lib/acr_tls*.aln` / `lib/acr_grpc_tls.aln`
+        (which currently check only `tls-seq-ok` `< 2^64 - 1`, abort on short writes, have no
+        poisoned state, and do not invalidate the original handle on `tls-split`).
+      * QUIC RFC 9001 packet spaces, key phases, AES-GCM/ChaCha20 packet suites, and per-suite
+        confidentiality/integrity counters: NOT YET IMPLEMENTED in shipped `lib/acr_quic*.aln`
+        (which currently uses a raw-Ed25519 handshake).
+  - Sections 4-6: [Hand-Modeled Implementation-Aligned Parser/Padding Spec] aligned with
+    `lib/exp/asn1.aln` (`read-length`, `integer-ok?`) and `lib/exp/crypto.aln` /
+    `lib/acr_tls_crypto.aln` (`rsa-pkcs1-sha256-verify-impl`, `rsa-pss-sha256-verify-impl`).
 
   What is proved:
-  1. TLS 1.3 State Machine, Nonce Uniqueness & AEAD Limits (RFC 8446):
+  1. [M4 Target Spec] TLS 1.3 State Machine, Nonce Uniqueness & AEAD Limits (RFC 8446):
      - Single-owner non-rollback transmit and receive connection state (`txSeq`, `txEpoch`,
        `pendingCt`, `rxSeq`, `rxEpoch`, `rbuf`, `handedOff`) covering normal sends, partial writes
        (`pendingCt` suffix resumption), `KeyUpdate` epoch transitions, `close_notify`, poisoning,
-       and one-shot `tls-split` handoff.
+       and one-shot `tls-split` handoff into independent split reader/writer cursors.
      - Strict monotonic `(epoch, seq)` nonce uniqueness: no two distinct TLS records ever reuse
-       `(key, iv ^^^ seq)` across sends, partial-write flushes, epoch rotations, or handoff;
-       post-handoff reads and writes are unconditionally rejected.
-     - RFC 8446 Section 5.5 per-suite AEAD record limits (`<= 2^23` records for AES-128-GCM,
-       `<= 2^36` for ChaCha20-Poly1305) fail closed before overflow.
-     - TLS 1.3 handshake state transition DAG: application data cannot be enabled before
-       `Finished` is verified, transcript is bound, X25519 shared secret is non-zero, and peer
-       trust policy is satisfied; missing trust store fails closed unless explicit insecure opt-in;
-       RFC 6125 peer identity binding requires matching SAN (under CA) or matching pin.
-  2. QUIC (RFC 9001) Datagram State Machine & Per-Suite Limits:
+       `(key, iv ^^^ seq)` across sends, partial-write flushes, epoch rotations, and post-split
+       continuation on the handed-off reader/writer; post-handoff operations on the original
+       handle are unconditionally rejected.
+     - Per-suite AEAD record caps (`<= 2^23` conservative cap below RFC 8446 Section 5.5's
+       `2^24.5` limit for AES-128-GCM; `<= 2^36` conservative local M4 cap for ChaCha20-Poly1305,
+       where RFC 8446 Section 5.5 sets only the `2^64 - 1` sequence wrap limit) fail closed.
+  2. [M4 Target Spec] TLS 1.3 Handshake State Transition DAG & RFC 6125 Identity Binding:
+     - State-bound cryptographic & transcript checks via `TlsHsEnv` (X25519 DH secret computed
+       from state's `clientPriv` and received `serverPub` is non-zero; `CertificateVerify`
+       signature binds the validated peer certificate's `pubKey` and exact running transcript hash;
+       `Finished` MAC binds the established `sharedSecret` and exact running transcript hash;
+       RFC 6125 SAN check binds `cert.sanHosts` against state's reference `targetHost`; CA
+       validation and key hashing are fixed by `TlsHsEnv`, not chosen by the peer cert).
+     - Application data cannot be enabled before all of the above hold; missing trust store
+       fails closed unless explicit insecure opt-in is configured.
+  3. [M4 Target Spec] QUIC (RFC 9001) Datagram State Machine & Per-Suite Limits:
      - Separate packet spaces (`Initial`, `Handshake`, `App1RTT`) with monotonic packet numbers
-       that never reset on `KeyPhase` update, fresh packet numbers on retransmission, and RFC 9001
-       Section 6.6 per-suite confidentiality/integrity limits (`2^23` AES-GCM confidentiality,
-       `2^52` AES-GCM integrity failures, `2^36` ChaCha20-Poly1305).
+       that never reset on `KeyPhase` update, fresh packet numbers on retransmission, RFC 9001
+       Section 6.6 AES-GCM limits (`2^23` confidentiality, `2^52` integrity failures), RFC 9001
+       Section 6.6 ChaCha20-Poly1305 integrity limit (`2^36`), and a conservative local M4
+       confidentiality cap (`2^36`, as RFC 9001 Section 6.6 notes no practical confidentiality
+       limit for ChaCha20-Poly1305).
      - Strict `(space, keyPhase, pn)` and `(space, pn)` uniqueness, and explicit exclusion of
        Initial space from confidentiality and peer-authentication claims.
-  3. ASN.1 DER Canonicality & RSA Padding Strictness:
-     - DER length canonicality: short form `< 128`, long form `>= 128` with no leading zero byte,
-       rejection of indefinite `0x80` and non-minimal encodings, round-trip, and uniqueness.
+  4-6. [Implementation-Aligned] ASN.1 DER Canonicality & RSA Padding Strictness:
+     - DER length canonicality (general X.690 `1 <= k <= 126` AND `lib/exp/asn1.aln` `read-length`
+       `1 <= k <= 4` subset): short form `< 128`, long form `>= 128` with no leading zero byte,
+       rejection of indefinite `0x80` and non-minimal encodings, and uniqueness.
      - DER INTEGER minimal two's-complement canonicality: rejects empty, redundant `0x00`, and
        redundant `0xFF` prefixes; full injectivity (unique canonical byte encoding per `Int`).
      - RSA PKCS#1 v1.5 signature padding (`0x00 0x01 0xFF^>=8 0x00 DigestInfo`) unique parse
@@ -43,7 +68,9 @@
 namespace TlsAndAsn1Proofs
 
 -- ============================================================================
--- Section 1: TLS 1.3 Nonce Uniqueness, Single-Owner State & AEAD Limits
+-- Section 1 [M4 Target Spec]: TLS 1.3 Nonce Uniqueness, Single-Owner State & AEAD Limits
+-- (Not yet implemented in shipped `lib/acr_tls*.aln` / `lib/acr_grpc_tls.aln`;
+--  models the M4 target specification in `docs/ALIEN-CRYPTO-DESIGN.md` Section 3.2 & 5.)
 -- ============================================================================
 
 inductive TlsCipherSuite where
@@ -51,7 +78,10 @@ inductive TlsCipherSuite where
   | chacha20Poly1305Sha256
   deriving DecidableEq, Repr
 
-/-- Per-suite AEAD record limit (RFC 8446 Section 5.5 conservative caps). -/
+/-- Per-suite AEAD record cap for the M4 target spec:
+    - `aes128GcmSha256`: `2^23` (conservative cap strictly below RFC 8446 Section 5.5's `2^24.5` limit).
+    - `chacha20Poly1305Sha256`: `2^36` (conservative local M4 design cap; RFC 8446 Section 5.5
+      imposes no confidentiality limit below the `2^64 - 1` sequence-number wrap). -/
 def tlsRecordLimit : TlsCipherSuite -> Nat
   | .aes128GcmSha256 => 2 ^ 23
   | .chacha20Poly1305Sha256 => 2 ^ 36
@@ -418,11 +448,250 @@ theorem tls_limit_fail_closed {s s' : TlsConnState}
   | rxClose _ => rfl
   | splitHandoff _ _ _ => rfl
 
+/-- Post-handoff split transmit half initialized from the consumed handle's cursor and history. -/
+structure TlsSplitTx where
+  cipher    : TlsCipherSuite
+  txSeq     : Nat
+  txEpoch   : Nat
+  pendingCt : Option (Nat × Nat)
+  txStatus  : TlsTxStatus
+  txHistory : List (Nat × Nat)
+
+/-- Post-handoff split receive half initialized from the consumed handle's cursor and history. -/
+structure TlsSplitRx where
+  cipher    : TlsCipherSuite
+  rxSeq     : Nat
+  rxEpoch   : Nat
+  rbuf      : List UInt8
+  rxClosed  : Bool
+  rxHistory : List (Nat × Nat)
+
+/-- Extract the independent post-handoff writer state at the moment `splitHandoff` consumes `s`. -/
+def tlsSplitTxFrom (s : TlsConnState) : TlsSplitTx :=
+  { cipher    := s.cipher
+    txSeq     := s.txSeq
+    txEpoch   := s.txEpoch
+    pendingCt := none
+    txStatus  := s.txStatus
+    txHistory := s.txHistory }
+
+/-- Extract the independent post-handoff reader state at the moment `splitHandoff` consumes `s`. -/
+def tlsSplitRxFrom (s : TlsConnState) : TlsSplitRx :=
+  { cipher    := s.cipher
+    rxSeq     := s.rxSeq
+    rxEpoch   := s.rxEpoch
+    rbuf      := s.rbuf
+    rxClosed  := s.rxClosed
+    rxHistory := s.rxHistory }
+
+structure TlsSplitTxInv (s : TlsSplitTx) : Prop where
+  txBelow   : forall p, p ∈ s.txHistory -> pairLt p (s.txEpoch, s.txSeq)
+  txNodup   : s.txHistory.Nodup
+  txBounded : forall p, p ∈ s.txHistory -> p.2 < tlsRecordLimit s.cipher
+  pendValid : forall total sent, s.pendingCt = some (total, sent) ->
+                sent < total /\ s.txStatus = .pendingFlush
+
+structure TlsSplitRxInv (s : TlsSplitRx) : Prop where
+  rxBelow   : forall p, p ∈ s.rxHistory -> pairLt p (s.rxEpoch, s.rxSeq)
+  rxNodup   : s.rxHistory.Nodup
+  rxBounded : forall p, p ∈ s.rxHistory -> p.2 < tlsRecordLimit s.cipher
+
+inductive TlsSplitTxStep : TlsSplitTx -> TlsSplitTx -> Prop where
+  | sealComplete (s : TlsSplitTx)
+      (hReady : s.txStatus = .openReady)
+      (hNoPend : s.pendingCt = none)
+      (hLim : s.txSeq < tlsRecordLimit s.cipher) :
+      TlsSplitTxStep s { s with
+        txSeq := s.txSeq + 1
+        txHistory := (s.txEpoch, s.txSeq) :: s.txHistory }
+  | sealPartial (s : TlsSplitTx) (total sent : Nat)
+      (hReady : s.txStatus = .openReady)
+      (hNoPend : s.pendingCt = none)
+      (hLim : s.txSeq < tlsRecordLimit s.cipher)
+      (hPart : sent < total) :
+      TlsSplitTxStep s { s with
+        txSeq := s.txSeq + 1
+        pendingCt := some (total, sent)
+        txStatus := .pendingFlush
+        txHistory := (s.txEpoch, s.txSeq) :: s.txHistory }
+  | flushProgress (s : TlsSplitTx) (total sent sent' : Nat)
+      (hPendStatus : s.txStatus = .pendingFlush)
+      (hPend : s.pendingCt = some (total, sent))
+      (hAdv : sent < sent')
+      (hRem : sent' < total) :
+      TlsSplitTxStep s { s with pendingCt := some (total, sent') }
+  | flushComplete (s : TlsSplitTx) (total sent : Nat)
+      (hPendStatus : s.txStatus = .pendingFlush)
+      (hPend : s.pendingCt = some (total, sent)) :
+      TlsSplitTxStep s { s with pendingCt := none, txStatus := .openReady }
+  | keyUpdate (s : TlsSplitTx)
+      (hReady : s.txStatus = .openReady)
+      (hNoPend : s.pendingCt = none) :
+      TlsSplitTxStep s { s with txEpoch := s.txEpoch + 1, txSeq := 0 }
+  | poison (s : TlsSplitTx) :
+      TlsSplitTxStep s { s with pendingCt := none, txStatus := .poisoned }
+  | closeNotify (s : TlsSplitTx)
+      (hReady : s.txStatus = .openReady)
+      (hNoPend : s.pendingCt = none)
+      (hLim : s.txSeq < tlsRecordLimit s.cipher) :
+      TlsSplitTxStep s { s with
+        txSeq := s.txSeq + 1
+        txStatus := .closed
+        txHistory := (s.txEpoch, s.txSeq) :: s.txHistory }
+
+inductive TlsSplitTxSteps : TlsSplitTx -> TlsSplitTx -> Prop where
+  | refl (s : TlsSplitTx) : TlsSplitTxSteps s s
+  | step {s1 s2 s3 : TlsSplitTx} : TlsSplitTxStep s1 s2 -> TlsSplitTxSteps s2 s3 -> TlsSplitTxSteps s1 s3
+
+inductive TlsSplitRxStep : TlsSplitRx -> TlsSplitRx -> Prop where
+  | acceptRecord (s : TlsSplitRx) (rbuf' : List UInt8)
+      (hRxOpen : s.rxClosed = false)
+      (hLim : s.rxSeq < tlsRecordLimit s.cipher) :
+      TlsSplitRxStep s { s with
+        rxSeq := s.rxSeq + 1
+        rbuf := rbuf'
+        rxHistory := (s.rxEpoch, s.rxSeq) :: s.rxHistory }
+  | keyUpdate (s : TlsSplitRx)
+      (hRxOpen : s.rxClosed = false) :
+      TlsSplitRxStep s { s with rxEpoch := s.rxEpoch + 1, rxSeq := 0 }
+  | close (s : TlsSplitRx) :
+      TlsSplitRxStep s { s with rxClosed := true }
+
+inductive TlsSplitRxSteps : TlsSplitRx -> TlsSplitRx -> Prop where
+  | refl (s : TlsSplitRx) : TlsSplitRxSteps s s
+  | step {s1 s2 s3 : TlsSplitRx} : TlsSplitRxStep s1 s2 -> TlsSplitRxSteps s2 s3 -> TlsSplitRxSteps s1 s3
+
+theorem tlsSplitTxStep_preserves_inv {s s' : TlsSplitTx}
+    (hInv : TlsSplitTxInv s) (hStep : TlsSplitTxStep s s') : TlsSplitTxInv s' := by
+  cases hStep with
+  | sealComplete _ _ hLim =>
+    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
+      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
+    refine ⟨?_, ?_, ?_, hInv.pendValid⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
+      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
+    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact hLim
+      · exact hInv.txBounded p hIn
+  | sealPartial total sent _ _ hLim hPart =>
+    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
+      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
+      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
+    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact hLim
+      · exact hInv.txBounded p hIn
+    · intro t' s' hEq
+      injection hEq with hPair
+      injection hPair with ht hs
+      subst ht; subst hs
+      exact ⟨hPart, rfl⟩
+  | flushProgress total sent sent' hPendStatus _ _ hRem =>
+    refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_⟩
+    intro t' s' hEq
+    injection hEq with hPair
+    injection hPair with ht hs
+    subst ht; subst hs
+    exact ⟨hRem, hPendStatus⟩
+  | flushComplete _ _ _ _ =>
+    refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_⟩
+    intro t' s' hEq; simp at hEq
+  | keyUpdate _ _ =>
+    refine ⟨?_, hInv.txNodup, hInv.txBounded, hInv.pendValid⟩
+    intro p hp
+    exact pairLt_trans (hInv.txBelow p hp) (Or.inl (Nat.lt_succ_self s.txEpoch))
+  | poison =>
+    refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_⟩
+    intro t' s' hEq; simp at hEq
+  | closeNotify _ hNoPend hLim =>
+    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
+      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
+      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
+    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact hLim
+      · exact hInv.txBounded p hIn
+    · intro t' s' hEq; simp [hNoPend] at hEq
+
+theorem tlsSplitRxStep_preserves_inv {s s' : TlsSplitRx}
+    (hInv : TlsSplitRxInv s) (hStep : TlsSplitRxStep s s') : TlsSplitRxInv s' := by
+  cases hStep with
+  | acceptRecord rbuf' _ hLim =>
+    have hFresh : (s.rxEpoch, s.rxSeq) ∉ s.rxHistory := fun hIn =>
+      pairLt_irrefl (s.rxEpoch, s.rxSeq) (hInv.rxBelow _ hIn)
+    refine ⟨?_, ?_, ?_⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.rxSeq⟩
+      · exact pairLt_trans (hInv.rxBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.rxSeq⟩)
+    · exact List.nodup_cons.mpr ⟨hFresh, hInv.rxNodup⟩
+    · intro p hp
+      rcases List.mem_cons.mp hp with rfl | hIn
+      · exact hLim
+      · exact hInv.rxBounded p hIn
+  | keyUpdate _ =>
+    refine ⟨?_, hInv.rxNodup, hInv.rxBounded⟩
+    intro p hp
+    exact pairLt_trans (hInv.rxBelow p hp) (Or.inl (Nat.lt_succ_self s.rxEpoch))
+  | close => exact ⟨hInv.rxBelow, hInv.rxNodup, hInv.rxBounded⟩
+
+/-- End-to-end transmit and receive nonce uniqueness across one-shot `tls-split` handoff:
+    the original handle is permanently dead (`tls_post_handoff_no_step`) while the split
+    writer and reader continue from `(txEpoch, txSeq)` / `(rxEpoch, rxSeq)` with zero reuse. -/
+theorem tls_split_handoff_preserves_nonce_unique (c : TlsCipherSuite)
+    (s : TlsConnState) (txEnd : TlsSplitTx) (rxEnd : TlsSplitRx)
+    (hPre : TlsSteps (tlsInit c) s)
+    (hTxPost : TlsSplitTxSteps (tlsSplitTxFrom s) txEnd)
+    (hRxPost : TlsSplitRxSteps (tlsSplitRxFrom s) rxEnd) :
+    txEnd.txHistory.Nodup /\
+    rxEnd.rxHistory.Nodup /\
+    (forall p, p ∈ txEnd.txHistory -> p.2 < tlsRecordLimit txEnd.cipher) /\
+    (forall p, p ∈ rxEnd.rxHistory -> p.2 < tlsRecordLimit rxEnd.cipher) := by
+  have hInv := tlsSteps_preserves_inv (tlsInit_inv c) hPre
+  have hTx0 : TlsSplitTxInv (tlsSplitTxFrom s) :=
+    ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, fun _ _ h => by simp [tlsSplitTxFrom] at h⟩
+  have hRx0 : TlsSplitRxInv (tlsSplitRxFrom s) :=
+    ⟨hInv.rxBelow, hInv.rxNodup, hInv.rxBounded⟩
+  have hTxInv : TlsSplitTxInv txEnd := by
+    have hAux : forall a b, TlsSplitTxInv a -> TlsSplitTxSteps a b -> TlsSplitTxInv b := by
+      intro a b ha hs
+      induction hs with
+      | refl _ => exact ha
+      | step hs1 _ ihs => exact ihs (tlsSplitTxStep_preserves_inv ha hs1)
+    exact hAux _ _ hTx0 hTxPost
+  have hRxInv : TlsSplitRxInv rxEnd := by
+    have hAux : forall a b, TlsSplitRxInv a -> TlsSplitRxSteps a b -> TlsSplitRxInv b := by
+      intro a b ha hs
+      induction hs with
+      | refl _ => exact ha
+      | step hs1 _ ihs => exact ihs (tlsSplitRxStep_preserves_inv ha hs1)
+    exact hAux _ _ hRx0 hRxPost
+  exact ⟨hTxInv.txNodup, hRxInv.rxNodup, hTxInv.txBounded, hRxInv.rxBounded⟩
+
 -- ============================================================================
--- Section 2: TLS 1.3 Handshake State Transition DAG & RFC 6125 Identity Binding
+-- Section 2 [M4 Target Spec]: TLS 1.3 Handshake State Transition DAG & RFC 6125 Identity Binding
+-- (Not yet implemented in shipped `lib/acr_tls.aln` / `lib/acr_quic.aln`: shipped client
+--  entry points with empty CA & empty pin currently accept validly signed untrusted certs.
+--  This section models the M4 fail-closed target policy with state-bound DH, transcript,
+--  CertificateVerify, Finished, and RFC 6125 SAN/pin checks.)
 -- ============================================================================
 
-/-- Client trust store configuration. Missing trust store fails closed unless explicit insecure opt-in. -/
+/-- Client trust store configuration (M4 target policy: missing trust store fails closed
+    unless explicit insecure opt-in is selected). -/
 inductive TlsTrustPolicy where
   | noTrustStore
   | caBundle (caId : Nat)
@@ -430,36 +699,50 @@ inductive TlsTrustPolicy where
   | explicitInsecureOptIn
   deriving DecidableEq, Repr
 
-/-- Modeled peer certificate attributes (CA chain validity, RFC 6125 SAN/IP match, SPKI/cert pin hash). -/
+/-- Peer leaf certificate data (pure data; trust validity and key hashing are evaluated by `TlsHsEnv`,
+    never chosen by the peer certificate itself). -/
 structure TlsPeerCert where
-  validUnderCa   : Nat -> Bool
-  sanMatchesHost : Bool
-  pubKeyHash     : Nat
+  pubKey   : Nat
+  sanHosts : List String
+  certBody : Nat
+  deriving DecidableEq, Repr
 
-/-- Peer trust & RFC 6125 identity verification predicate. -/
-def tlsTrustAccepted (policy : TlsTrustPolicy) (cert : TlsPeerCert) : Bool :=
+/-- Fixed cryptographic & PKI environment for a TLS 1.3 handshake run.
+    Binding these functions in `TlsHsEnv` prevents a peer from fabricating trust validity,
+    X25519 shared secrets, CertificateVerify signatures, or Finished MACs. -/
+structure TlsHsEnv where
+  x25519       : Nat -> Nat -> Nat                -- (clientPriv, serverPub) -> sharedSecret
+  hashUpdate   : Nat -> Nat -> Nat                -- (transcriptHash, msgTag) -> nextHash
+  caValid      : Nat -> TlsPeerCert -> Bool       -- (caId, cert) -> chain valid under CA
+  keyHash      : Nat -> Nat                       -- pubKey -> SPKI/cert pin hash
+  certVerifyOk : Nat -> Nat -> Nat -> Bool        -- (pubKey, transcriptHash, sig) -> valid
+  finishedMac  : Nat -> Nat -> Nat                -- (sharedSecret, transcriptHash) -> MAC
+
+/-- Peer trust & RFC 6125 identity verification predicate bound to `env` and reference `targetHost`. -/
+def tlsTrustAccepted (env : TlsHsEnv) (policy : TlsTrustPolicy)
+    (targetHost : String) (cert : TlsPeerCert) : Bool :=
   match policy with
   | .noTrustStore => false
-  | .caBundle caId => cert.validUnderCa caId && cert.sanMatchesHost
-  | .pinnedKey pinHash => cert.pubKeyHash == pinHash
+  | .caBundle caId => env.caValid caId cert && cert.sanHosts.contains targetHost
+  | .pinnedKey pinHash => env.keyHash cert.pubKey == pinHash
   | .explicitInsecureOptIn => true
 
-theorem tlsTrust_noStore_rejects (cert : TlsPeerCert) :
-    tlsTrustAccepted .noTrustStore cert = false := rfl
+theorem tlsTrust_noStore_rejects (env : TlsHsEnv) (targetHost : String) (cert : TlsPeerCert) :
+    tlsTrustAccepted env .noTrustStore targetHost cert = false := rfl
 
-theorem tlsTrust_ca_requires_san (caId : Nat) (cert : TlsPeerCert)
-    (hNoSan : cert.sanMatchesHost = false) :
-    tlsTrustAccepted (.caBundle caId) cert = false := by
-  simp [tlsTrustAccepted, hNoSan]
+theorem tlsTrust_ca_requires_san (env : TlsHsEnv) (caId : Nat) (targetHost : String)
+    (cert : TlsPeerCert) (hNoSan : cert.sanHosts.contains targetHost = false) :
+    tlsTrustAccepted env (.caBundle caId) targetHost cert = false := by
+  simp only [tlsTrustAccepted, hNoSan, Bool.and_false]
 
-theorem tlsTrust_ca_requires_valid_chain (caId : Nat) (cert : TlsPeerCert)
-    (hBadCa : cert.validUnderCa caId = false) :
-    tlsTrustAccepted (.caBundle caId) cert = false := by
+theorem tlsTrust_ca_requires_valid_chain (env : TlsHsEnv) (caId : Nat) (targetHost : String)
+    (cert : TlsPeerCert) (hBadCa : env.caValid caId cert = false) :
+    tlsTrustAccepted env (.caBundle caId) targetHost cert = false := by
   simp [tlsTrustAccepted, hBadCa]
 
-theorem tlsTrust_pin_requires_match (pin : Nat) (cert : TlsPeerCert)
-    (hNe : cert.pubKeyHash ≠ pin) :
-    tlsTrustAccepted (.pinnedKey pin) cert = false := by
+theorem tlsTrust_pin_requires_match (env : TlsHsEnv) (pin : Nat) (targetHost : String)
+    (cert : TlsPeerCert) (hNe : env.keyHash cert.pubKey ≠ pin) :
+    tlsTrustAccepted env (.pinnedKey pin) targetHost cert = false := by
   simp [tlsTrustAccepted, beq_false_of_ne hNe]
 
 /-- TLS 1.3 handshake DAG phases. -/
@@ -484,178 +767,236 @@ def hsPhaseRank : TlsHsPhase -> Nat
   | .hsAppData => 6
   | .hsAborted => 7
 
-/-- TLS 1.3 handshake state. -/
+/-- TLS 1.3 handshake state storing concrete cryptographic & transcript bindings
+    (not unconstrained Booleans). -/
 structure TlsHsState where
-  phase            : TlsHsPhase
-  trustPolicy      : TlsTrustPolicy
-  offeredSuites    : List TlsCipherSuite
-  selectedSuite    : Option TlsCipherSuite
-  x25519NonZero    : Bool
-  transcriptBound  : Bool
-  peerTrustOk      : Bool
-  certVerifyOk     : Bool
-  finishedVerified : Bool
-  appDataEnabled   : Bool
+  phase           : TlsHsPhase
+  trustPolicy     : TlsTrustPolicy
+  targetHost      : String
+  clientPriv      : Nat
+  offeredSuites   : List TlsCipherSuite
+  selectedSuite   : Option TlsCipherSuite
+  transcriptHash  : Nat
+  serverPub       : Option Nat
+  sharedSecret    : Option Nat
+  peerCert        : Option TlsPeerCert
+  cvTranscript    : Option Nat
+  cvSig           : Option Nat
+  finTranscript   : Option Nat
+  finMac          : Option Nat
+  appDataEnabled  : Bool
 
-def tlsHsInit (policy : TlsTrustPolicy) (offered : List TlsCipherSuite) : TlsHsState :=
-  { phase            := .hsStart
-    trustPolicy      := policy
-    offeredSuites    := offered
-    selectedSuite    := none
-    x25519NonZero    := false
-    transcriptBound  := false
-    peerTrustOk      := false
-    certVerifyOk     := false
-    finishedVerified := false
-    appDataEnabled   := false }
+def tlsHsInit (policy : TlsTrustPolicy) (targetHost : String) (clientPriv : Nat)
+    (offered : List TlsCipherSuite) : TlsHsState :=
+  { phase          := .hsStart
+    trustPolicy    := policy
+    targetHost     := targetHost
+    clientPriv     := clientPriv
+    offeredSuites  := offered
+    selectedSuite  := none
+    transcriptHash := 0
+    serverPub      := none
+    sharedSecret   := none
+    peerCert       := none
+    cvTranscript   := none
+    cvSig          := none
+    finTranscript  := none
+    finMac         := none
+    appDataEnabled := false }
 
-/-- Handshake DAG transitions: strictly forward with fail-closed abort. -/
-inductive TlsHsStep : TlsHsState -> TlsHsState -> Prop where
-  | sendClientHello (s : TlsHsState)
+/-- State-bound handshake DAG transitions parameterized by fixed environment `env`. -/
+inductive TlsHsStep (env : TlsHsEnv) : TlsHsState -> TlsHsState -> Prop where
+  | sendClientHello (s : TlsHsState) (chMsg : Nat)
       (hP : s.phase = .hsStart) :
-      TlsHsStep s { s with phase := .hsClientHelloSent }
-  | recvServerHello (s : TlsHsState) (suite : TlsCipherSuite) (sharedSecret : Nat)
+      TlsHsStep env s { s with
+        phase := .hsClientHelloSent
+        transcriptHash := env.hashUpdate s.transcriptHash chMsg }
+  | recvServerHello (s : TlsHsState) (suite : TlsCipherSuite) (srvPub shMsg : Nat)
       (hP : s.phase = .hsClientHelloSent)
       (hInOffered : suite ∈ s.offeredSuites)
-      (hNonZero : sharedSecret ≠ 0) :
-      TlsHsStep s { s with
+      (hNonZero : env.x25519 s.clientPriv srvPub ≠ 0) :
+      TlsHsStep env s { s with
         phase := .hsServerHelloRecv
         selectedSuite := some suite
-        x25519NonZero := true }
-  | recvEncryptedExt (s : TlsHsState)
+        serverPub := some srvPub
+        sharedSecret := some (env.x25519 s.clientPriv srvPub)
+        transcriptHash := env.hashUpdate s.transcriptHash shMsg }
+  | recvEncryptedExt (s : TlsHsState) (eeMsg : Nat)
       (hP : s.phase = .hsServerHelloRecv) :
-      TlsHsStep s { s with phase := .hsEncryptedExtRecv }
-  | verifyPeerCert (s : TlsHsState) (cert : TlsPeerCert) (certVerifySigOk : Bool)
+      TlsHsStep env s { s with
+        phase := .hsEncryptedExtRecv
+        transcriptHash := env.hashUpdate s.transcriptHash eeMsg }
+  | verifyPeerCert (s : TlsHsState) (cert : TlsPeerCert) (cvSig : Nat)
       (hP : s.phase = .hsEncryptedExtRecv)
-      (hTrust : tlsTrustAccepted s.trustPolicy cert = true)
-      (hCertVerifySig : certVerifySigOk = true) :
-      TlsHsStep s { s with
+      (hTrust : tlsTrustAccepted env s.trustPolicy s.targetHost cert = true)
+      (hCertVerify : env.certVerifyOk cert.pubKey (env.hashUpdate s.transcriptHash cert.certBody) cvSig = true) :
+      TlsHsStep env s { s with
         phase := .hsCertVerified
-        peerTrustOk := true
-        certVerifyOk := true }
-  | verifyFinished (s : TlsHsState)
-      (hP : s.phase = .hsCertVerified) :
-      TlsHsStep s { s with
+        peerCert := some cert
+        cvTranscript := some (env.hashUpdate s.transcriptHash cert.certBody)
+        cvSig := some cvSig
+        transcriptHash := env.hashUpdate (env.hashUpdate s.transcriptHash cert.certBody) cvSig }
+  | verifyFinished (s : TlsHsState) (ss finMac : Nat)
+      (hP : s.phase = .hsCertVerified)
+      (hSs : s.sharedSecret = some ss)
+      (hMac : finMac = env.finishedMac ss s.transcriptHash) :
+      TlsHsStep env s { s with
         phase := .hsFinishedVerified
-        transcriptBound := true
-        finishedVerified := true }
+        finTranscript := some s.transcriptHash
+        finMac := some finMac
+        transcriptHash := env.hashUpdate s.transcriptHash finMac }
   | enableAppData (s : TlsHsState)
-      (hP : s.phase = .hsFinishedVerified)
-      (hFin : s.finishedVerified = true)
-      (hTr : s.transcriptBound = true)
-      (hTrust : s.peerTrustOk = true)
-      (hCv : s.certVerifyOk = true)
-      (hDh : s.x25519NonZero = true) :
-      TlsHsStep s { s with
+      (hP : s.phase = .hsFinishedVerified) :
+      TlsHsStep env s { s with
         phase := .hsAppData
         appDataEnabled := true }
   | abortHs (s : TlsHsState)
       (hNotAborted : s.phase ≠ .hsAborted) :
-      TlsHsStep s { s with
+      TlsHsStep env s { s with
         phase := .hsAborted
         appDataEnabled := false }
 
-inductive TlsHsSteps : TlsHsState -> TlsHsState -> Prop where
-  | refl (s : TlsHsState) : TlsHsSteps s s
-  | step {s1 s2 s3 : TlsHsState} : TlsHsStep s1 s2 -> TlsHsSteps s2 s3 -> TlsHsSteps s1 s3
+inductive TlsHsSteps (env : TlsHsEnv) : TlsHsState -> TlsHsState -> Prop where
+  | refl (s : TlsHsState) : TlsHsSteps env s s
+  | step {s1 s2 s3 : TlsHsState} : TlsHsStep env s1 s2 -> TlsHsSteps env s2 s3 -> TlsHsSteps env s1 s3
 
 /-- Every handshake transition strictly increases `hsPhaseRank` (acyclic DAG). -/
-theorem tlsHs_dag_strict_monotone {s s' : TlsHsState} (hStep : TlsHsStep s s') :
+theorem tlsHs_dag_strict_monotone {env : TlsHsEnv} {s s' : TlsHsState} (hStep : TlsHsStep env s s') :
     hsPhaseRank s.phase < hsPhaseRank s'.phase := by
   cases hStep with
-  | sendClientHello hP => simp [hP, hsPhaseRank]
-  | recvServerHello _ _ hP _ _ => simp [hP, hsPhaseRank]
-  | recvEncryptedExt hP => simp [hP, hsPhaseRank]
+  | sendClientHello _ hP => simp [hP, hsPhaseRank]
+  | recvServerHello _ _ _ hP _ _ => simp [hP, hsPhaseRank]
+  | recvEncryptedExt _ hP => simp [hP, hsPhaseRank]
   | verifyPeerCert _ _ hP _ _ => simp [hP, hsPhaseRank]
-  | verifyFinished hP => simp [hP, hsPhaseRank]
-  | enableAppData hP _ _ _ _ _ => simp [hP, hsPhaseRank]
+  | verifyFinished _ _ hP _ _ => simp [hP, hsPhaseRank]
+  | enableAppData hP => simp [hP, hsPhaseRank]
   | abortHs hNotAborted =>
     cases hp : s.phase <;> simp [hp, hsPhaseRank] at hNotAborted ⊢
 
-/-- Handshake security invariant tying Application Data to full authentication and policy compliance. -/
-structure TlsHsInv (s : TlsHsState) : Prop where
-  appRequiresAuth : s.appDataEnabled = true ->
-      s.phase = .hsAppData /\
-      s.finishedVerified = true /\
-      s.transcriptBound = true /\
-      s.peerTrustOk = true /\
-      s.certVerifyOk = true /\
-      s.x25519NonZero = true
-  noStoreNeverTrusted : s.trustPolicy = .noTrustStore -> s.peerTrustOk = false
+/-- Concrete cryptographic authentication predicates bound to `env` and state `s`. -/
+def tlsDhBound (env : TlsHsEnv) (s : TlsHsState) : Prop :=
+  exists sp ss,
+    s.serverPub = some sp /\
+    s.sharedSecret = some ss /\
+    ss = env.x25519 s.clientPriv sp /\
+    ss ≠ 0
+
+def tlsCertBound (env : TlsHsEnv) (s : TlsHsState) : Prop :=
+  exists cert trCv sig,
+    s.peerCert = some cert /\
+    s.cvTranscript = some trCv /\
+    s.cvSig = some sig /\
+    tlsTrustAccepted env s.trustPolicy s.targetHost cert = true /\
+    env.certVerifyOk cert.pubKey trCv sig = true
+
+def tlsFinBound (env : TlsHsEnv) (s : TlsHsState) : Prop :=
+  exists ss trFin mac,
+    s.sharedSecret = some ss /\
+    s.finTranscript = some trFin /\
+    s.finMac = some mac /\
+    mac = env.finishedMac ss trFin
+
+/-- Handshake security invariant tying each phase and Application Data to concrete state-bound
+    DH, trust policy + RFC 6125 SAN/pin, CertificateVerify, and Finished MAC checks. -/
+structure TlsHsInv (env : TlsHsEnv) (s : TlsHsState) : Prop where
+  dhAtPhase : hsPhaseRank s.phase >= 2 /\ s.phase ≠ .hsAborted -> tlsDhBound env s
+  certAtPhase : hsPhaseRank s.phase >= 4 /\ s.phase ≠ .hsAborted -> tlsCertBound env s
+  finAtPhase : hsPhaseRank s.phase >= 5 /\ s.phase ≠ .hsAborted -> tlsFinBound env s
+  appAtPhase : s.appDataEnabled = true -> s.phase = .hsAppData
   suiteInOffered : forall c, s.selectedSuite = some c -> c ∈ s.offeredSuites
 
-theorem tlsHsInit_inv (policy : TlsTrustPolicy) (offered : List TlsCipherSuite) :
-    TlsHsInv (tlsHsInit policy offered) := by
-  refine ⟨?_, ?_, ?_⟩
+theorem tlsHsInit_inv (env : TlsHsEnv) (policy : TlsTrustPolicy) (targetHost : String)
+    (clientPriv : Nat) (offered : List TlsCipherSuite) :
+    TlsHsInv env (tlsHsInit policy targetHost clientPriv offered) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro ⟨h, _⟩; simp [tlsHsInit, hsPhaseRank] at h
+  · intro ⟨h, _⟩; simp [tlsHsInit, hsPhaseRank] at h
+  · intro ⟨h, _⟩; simp [tlsHsInit, hsPhaseRank] at h
   · intro h; simp [tlsHsInit] at h
-  · intro _; rfl
   · intro c hc; simp [tlsHsInit] at hc
 
-theorem tlsHsStep_preserves_inv {s s' : TlsHsState}
-    (hInv : TlsHsInv s) (hStep : TlsHsStep s s') : TlsHsInv s' := by
+theorem tlsHsStep_preserves_inv {env : TlsHsEnv} {s s' : TlsHsState}
+    (hInv : TlsHsInv env s) (hStep : TlsHsStep env s s') : TlsHsInv env s' := by
   cases hStep with
-  | sendClientHello hP =>
-    refine ⟨?_, hInv.noStoreNeverTrusted, hInv.suiteInOffered⟩
-    intro hApp
-    have ⟨hp, _⟩ := hInv.appRequiresAuth hApp
-    rw [hP] at hp; cases hp
-  | recvServerHello suite _ hP hIn _ =>
-    refine ⟨?_, hInv.noStoreNeverTrusted, ?_⟩
-    · intro hApp
-      have ⟨hp, _⟩ := hInv.appRequiresAuth hApp
-      rw [hP] at hp; cases hp
-    · intro c hc
-      injection hc with hEq
-      subst hEq
-      exact hIn
-  | recvEncryptedExt hP =>
-    refine ⟨?_, hInv.noStoreNeverTrusted, hInv.suiteInOffered⟩
-    intro hApp
-    have ⟨hp, _⟩ := hInv.appRequiresAuth hApp
-    rw [hP] at hp; cases hp
-  | verifyPeerCert cert _ hP hTrust _ =>
-    refine ⟨?_, ?_, hInv.suiteInOffered⟩
-    · intro hApp
-      have ⟨hp, _⟩ := hInv.appRequiresAuth hApp
-      rw [hP] at hp; cases hp
-    · intro hNoStore
-      rw [hNoStore] at hTrust
-      simp [tlsTrustAccepted] at hTrust
-  | verifyFinished hP =>
-    refine ⟨?_, hInv.noStoreNeverTrusted, hInv.suiteInOffered⟩
-    intro hApp
-    have ⟨hp, _⟩ := hInv.appRequiresAuth hApp
-    rw [hP] at hp; cases hp
-  | enableAppData _ hFin hTr hTrust hCv hDh =>
-    refine ⟨?_, hInv.noStoreNeverTrusted, hInv.suiteInOffered⟩
-    intro _
-    exact ⟨rfl, hFin, hTr, hTrust, hCv, hDh⟩
+  | sendClientHello chMsg hP =>
+    refine ⟨?_, ?_, ?_, ?_, hInv.suiteInOffered⟩
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro hApp; have hp := hInv.appAtPhase hApp; rw [hP] at hp; cases hp
+  | recvServerHello suite srvPub shMsg hP hIn hNonZero =>
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · intro _
+      exact ⟨srvPub, env.x25519 s.clientPriv srvPub, rfl, rfl, rfl, hNonZero⟩
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro hApp; have hp := hInv.appAtPhase hApp; rw [hP] at hp; cases hp
+    · intro c hc; injection hc with hEq; subst hEq; exact hIn
+  | recvEncryptedExt eeMsg hP =>
+    have hDh : tlsDhBound env s := hInv.dhAtPhase ⟨by simp [hP, hsPhaseRank], by simp [hP]⟩
+    refine ⟨?_, ?_, ?_, ?_, hInv.suiteInOffered⟩
+    · intro _; exact hDh
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro hApp; have hp := hInv.appAtPhase hApp; rw [hP] at hp; cases hp
+  | verifyPeerCert cert cvSig hP hTrust hCv =>
+    have hDh : tlsDhBound env s := hInv.dhAtPhase ⟨by simp [hP, hsPhaseRank], by simp [hP]⟩
+    refine ⟨?_, ?_, ?_, ?_, hInv.suiteInOffered⟩
+    · intro _; exact hDh
+    · intro _
+      exact ⟨cert, env.hashUpdate s.transcriptHash cert.certBody, cvSig, rfl, rfl, rfl, hTrust, hCv⟩
+    · intro ⟨h, _⟩; simp [hsPhaseRank] at h
+    · intro hApp; have hp := hInv.appAtPhase hApp; rw [hP] at hp; cases hp
+  | verifyFinished ss finMac hP hSs hMac =>
+    have hDh : tlsDhBound env s := hInv.dhAtPhase ⟨by simp [hP, hsPhaseRank], by simp [hP]⟩
+    have hCert : tlsCertBound env s := hInv.certAtPhase ⟨by simp [hP, hsPhaseRank], by simp [hP]⟩
+    refine ⟨?_, ?_, ?_, ?_, hInv.suiteInOffered⟩
+    · intro _; exact hDh
+    · intro _; exact hCert
+    · intro _
+      exact ⟨ss, s.transcriptHash, finMac, hSs, rfl, rfl, hMac⟩
+    · intro hApp; have hp := hInv.appAtPhase hApp; rw [hP] at hp; cases hp
+  | enableAppData hP =>
+    have hDh : tlsDhBound env s := hInv.dhAtPhase ⟨by simp [hP, hsPhaseRank], by simp [hP]⟩
+    have hCert : tlsCertBound env s := hInv.certAtPhase ⟨by simp [hP, hsPhaseRank], by simp [hP]⟩
+    have hFin : tlsFinBound env s := hInv.finAtPhase ⟨by simp [hP, hsPhaseRank], by simp [hP]⟩
+    refine ⟨fun _ => hDh, fun _ => hCert, fun _ => hFin, fun _ => rfl, hInv.suiteInOffered⟩
   | abortHs _ =>
-    refine ⟨?_, hInv.noStoreNeverTrusted, hInv.suiteInOffered⟩
-    intro hApp; simp at hApp
+    refine ⟨?_, ?_, ?_, ?_, hInv.suiteInOffered⟩
+    · intro ⟨_, hNe⟩; exact absurd rfl hNe
+    · intro ⟨_, hNe⟩; exact absurd rfl hNe
+    · intro ⟨_, hNe⟩; exact absurd rfl hNe
+    · intro hApp; simp at hApp
 
-theorem tlsHsSteps_preserves_inv {s s' : TlsHsState}
-    (hInv : TlsHsInv s) (hSteps : TlsHsSteps s s') : TlsHsInv s' := by
+theorem tlsHsSteps_preserves_inv {env : TlsHsEnv} {s s' : TlsHsState}
+    (hInv : TlsHsInv env s) (hSteps : TlsHsSteps env s s') : TlsHsInv env s' := by
   induction hSteps with
   | refl _ => exact hInv
   | step h1 _ ih => exact ih (tlsHsStep_preserves_inv hInv h1)
 
-/-- Application data can never be enabled before Finished, transcript binding, trust check, and non-zero DH. -/
-theorem tlsHs_appData_safety (policy : TlsTrustPolicy) (offered : List TlsCipherSuite)
-    (s : TlsHsState) (hReach : TlsHsSteps (tlsHsInit policy offered) s)
+/-- Application data can never be enabled without concrete state-bound non-zero X25519 DH,
+    trust-policy + RFC 6125 identity + CertificateVerify over the transcript, and
+    Finished MAC bound to the DH secret and transcript. -/
+theorem tlsHs_appData_safety (env : TlsHsEnv) (policy : TlsTrustPolicy) (targetHost : String)
+    (clientPriv : Nat) (offered : List TlsCipherSuite) (s : TlsHsState)
+    (hReach : TlsHsSteps env (tlsHsInit policy targetHost clientPriv offered) s)
     (hApp : s.appDataEnabled = true) :
-    s.finishedVerified = true /\ s.transcriptBound = true /\
-    s.peerTrustOk = true /\ s.certVerifyOk = true /\ s.x25519NonZero = true := by
-  have hInv := tlsHsSteps_preserves_inv (tlsHsInit_inv policy offered) hReach
-  have ⟨_, h1, h2, h3, h4, h5⟩ := hInv.appRequiresAuth hApp
-  exact ⟨h1, h2, h3, h4, h5⟩
+    tlsDhBound env s /\ tlsCertBound env s /\ tlsFinBound env s := by
+  have hInv := tlsHsSteps_preserves_inv (tlsHsInit_inv env policy targetHost clientPriv offered) hReach
+  have hPhase : s.phase = .hsAppData := hInv.appAtPhase hApp
+  have hDh := hInv.dhAtPhase ⟨by simp [hPhase, hsPhaseRank], by simp [hPhase]⟩
+  have hCert := hInv.certAtPhase ⟨by simp [hPhase, hsPhaseRank], by simp [hPhase]⟩
+  have hFin := hInv.finAtPhase ⟨by simp [hPhase, hsPhaseRank], by simp [hPhase]⟩
+  exact ⟨hDh, hCert, hFin⟩
 
-/-- Missing trust store fails closed: Application Data is unreachable when `trustPolicy = .noTrustStore`. -/
-theorem tlsHs_noTrustStore_fail_closed (offered : List TlsCipherSuite)
-    (s : TlsHsState) (hReach : TlsHsSteps (tlsHsInit .noTrustStore offered) s) :
+/-- [M4 Target Spec] Missing trust store fails closed: Application Data is unreachable when
+    `trustPolicy = .noTrustStore`. (Note: shipped `lib/acr_tls.aln` does not yet enforce this.) -/
+theorem tlsHs_noTrustStore_fail_closed (env : TlsHsEnv) (targetHost : String)
+    (clientPriv : Nat) (offered : List TlsCipherSuite) (s : TlsHsState)
+    (hReach : TlsHsSteps env (tlsHsInit .noTrustStore targetHost clientPriv offered) s) :
     s.appDataEnabled = false := by
   have hPol : s.trustPolicy = .noTrustStore := by
-    have hAux : forall s1 s2, TlsHsSteps s1 s2 -> s2.trustPolicy = s1.trustPolicy := by
+    have hAux : forall s1 s2, TlsHsSteps env s1 s2 -> s2.trustPolicy = s1.trustPolicy := by
       intro s1 s2 hs
       induction hs with
       | refl _ => rfl
@@ -663,22 +1004,22 @@ theorem tlsHs_noTrustStore_fail_closed (offered : List TlsCipherSuite)
         rw [ih]
         cases h1 <;> rfl
     exact hAux _ _ hReach
-  have hInv := tlsHsSteps_preserves_inv (tlsHsInit_inv .noTrustStore offered) hReach
   cases hApp : s.appDataEnabled
   · rfl
-  · have ⟨_, _, _, hTrust, _, _⟩ := hInv.appRequiresAuth hApp
-    have hFalse := hInv.noStoreNeverTrusted hPol
-    rw [hTrust] at hFalse
-    cases hFalse
+  · have ⟨_, hCert, _⟩ := tlsHs_appData_safety env .noTrustStore targetHost clientPriv offered s hReach hApp
+    rcases hCert with ⟨cert, _, _, _, _, _, hTrust, _⟩
+    rw [hPol] at hTrust
+    simp [tlsTrustAccepted] at hTrust
 
 /-- Any negotiated cipher suite stays strictly within the client's offered suite list. -/
-theorem tlsHs_selected_suite_in_offered (policy : TlsTrustPolicy) (offered : List TlsCipherSuite)
+theorem tlsHs_selected_suite_in_offered (env : TlsHsEnv) (policy : TlsTrustPolicy)
+    (targetHost : String) (clientPriv : Nat) (offered : List TlsCipherSuite)
     (s : TlsHsState) (c : TlsCipherSuite)
-    (hReach : TlsHsSteps (tlsHsInit policy offered) s)
+    (hReach : TlsHsSteps env (tlsHsInit policy targetHost clientPriv offered) s)
     (hSel : s.selectedSuite = some c) :
     c ∈ offered := by
   have hOff : s.offeredSuites = offered := by
-    have hAux : forall s1 s2, TlsHsSteps s1 s2 -> s2.offeredSuites = s1.offeredSuites := by
+    have hAux : forall s1 s2, TlsHsSteps env s1 s2 -> s2.offeredSuites = s1.offeredSuites := by
       intro s1 s2 hs
       induction hs with
       | refl _ => rfl
@@ -686,12 +1027,14 @@ theorem tlsHs_selected_suite_in_offered (policy : TlsTrustPolicy) (offered : Lis
         rw [ih]
         cases h1 <;> rfl
     exact hAux _ _ hReach
-  have hInv := tlsHsSteps_preserves_inv (tlsHsInit_inv policy offered) hReach
+  have hInv := tlsHsSteps_preserves_inv (tlsHsInit_inv env policy targetHost clientPriv offered) hReach
   rw [← hOff]
   exact hInv.suiteInOffered c hSel
 
 -- ============================================================================
--- Section 3: QUIC (RFC 9001) Datagram State Machine & Per-Suite AEAD Limits
+-- Section 3 [M4 Target Spec]: QUIC (RFC 9001) Datagram State Machine & Per-Suite AEAD Limits
+-- (Not yet implemented in shipped `lib/acr_quic*.aln`, which currently uses a raw-Ed25519
+--  handshake without RFC 9001 key phases, AES-GCM/ChaCha20 packet suites, or AEAD counters.)
 -- ============================================================================
 
 inductive QuicSpace where
@@ -709,7 +1052,10 @@ inductive QuicCipherSuite where
 /-- RFC 9000 Section 12.3 maximum packet number (`2^62 - 1`). -/
 def QUIC_PN_MAX : Nat := 2 ^ 62 - 1
 
-/-- RFC 9001 Section 6.6 per-suite confidentiality limits (`2^23` AES-GCM, `2^36` ChaCha20-Poly1305). -/
+/-- Per-suite QUIC confidentiality caps for the M4 target spec:
+    - `aes128Gcm` / `aes256Gcm`: `2^23` encrypted packets (RFC 9001 Section 6.6).
+    - `chacha20Poly1305`: `2^36` (conservative local M4 design cap; RFC 9001 Section 6.6 notes
+      no practical confidentiality limit for ChaCha20-Poly1305). -/
 def quicConfLimit : QuicCipherSuite -> Nat
   | .aes128Gcm => 2 ^ 23
   | .aes256Gcm => 2 ^ 23
@@ -1077,7 +1423,7 @@ theorem beVal_minimal_injective (bs1 bs2 : List Nat)
       · omega
   exact beVal_injective_same_len bs1 bs2 hLen hB1 hB2 hEq
 
-/-- Strict DER length decoder matching X.690 Section 10.1 and `lib/exp/asn1.aln` (`read-length`).
+/-- General X.690 Section 10.1 strict DER length decoder (`1 <= k <= 126` length bytes).
     Rejects indefinite length (`0x80`), reserved `0xFF`, leading zero bytes, and non-minimal long forms. -/
 def derLenDecode : List Nat -> Option Nat
   | [] => none
@@ -1089,6 +1435,44 @@ def derLenDecode : List Nat -> Option Nat
        b0 ≠ 0 /\ 128 <= beVal rest then
       some (beVal rest)
     else none
+
+/-- Implementation-exact DER length decoder matching `lib/exp/asn1.aln` (`read-length`):
+    restricts long-form length octets to `1 <= k <= 4` (`129 <= hdr <= 132`). -/
+def derLenDecodeU32 : List Nat -> Option Nat
+  | [] => none
+  | [b] => if b < 128 then some b else none
+  | hdr :: b0 :: tail =>
+    let rest := b0 :: tail
+    if 129 <= hdr /\ hdr <= 132 /\ rest.length = hdr - 128 /\
+       rest.all (fun b => decide (b < 256)) = true /\
+       b0 ≠ 0 /\ 128 <= beVal rest then
+      some (beVal rest)
+    else none
+
+theorem derLenDecodeU32_reject_over4 (hdr b0 : Nat) (tail : List Nat) (hOver : 133 <= hdr) :
+    derLenDecodeU32 (hdr :: b0 :: tail) = none := by
+  simp only [derLenDecodeU32]
+  have hNot : ¬ (hdr <= 132) := by omega
+  simp [hNot]
+
+theorem derLenDecodeU32_sound (bs : List Nat) (n : Nat)
+    (h : derLenDecodeU32 bs = some n) : derLenDecode bs = some n := by
+  match bs with
+  | [] => simp [derLenDecodeU32] at h
+  | [b] => simpa [derLenDecode, derLenDecodeU32] using h
+  | hdr :: b0 :: tail =>
+    simp only [derLenDecodeU32] at h
+    split at h
+    · rename_i hCond
+      simp only [derLenDecode]
+      have hLt : hdr < 255 := by omega
+      have hGen : 129 <= hdr /\ hdr < 255 /\ (b0 :: tail).length = hdr - 128 /\
+          (b0 :: tail).all (fun b => decide (b < 256)) = true /\
+          b0 ≠ 0 /\ 128 <= beVal (b0 :: tail) :=
+        ⟨hCond.1, hLt, hCond.2.2⟩
+      simp [hGen] at h ⊢
+      exact h
+    · contradiction
 
 theorem derLen_reject_indefinite (rest : List Nat) :
     derLenDecode (128 :: rest) = none := by
@@ -1163,6 +1547,12 @@ theorem derLen_canonical_unique (bs1 bs2 : List Nat) (n : Nat)
         exact congrArg (hdr1 :: ·) hRestEq
       · contradiction
     · contradiction
+
+/-- Canonicality / uniqueness for `lib/exp/asn1.aln`'s `k <= 4` DER length decoder. -/
+theorem derLenDecodeU32_canonical_unique (bs1 bs2 : List Nat) (n : Nat)
+    (h1 : derLenDecodeU32 bs1 = some n) (h2 : derLenDecodeU32 bs2 = some n) :
+    bs1 = bs2 :=
+  derLen_canonical_unique bs1 bs2 n (derLenDecodeU32_sound bs1 n h1) (derLenDecodeU32_sound bs2 n h2)
 
 -- ============================================================================
 -- Section 5: ASN.1 DER INTEGER Minimal Two's-Complement Canonicality
@@ -1676,6 +2066,9 @@ end TlsAndAsn1Proofs
 #print axioms TlsAndAsn1Proofs.tls_post_handoff_no_step
 #print axioms TlsAndAsn1Proofs.tls_poisoned_permanent
 #print axioms TlsAndAsn1Proofs.tls_limit_fail_closed
+#print axioms TlsAndAsn1Proofs.tlsSplitTxStep_preserves_inv
+#print axioms TlsAndAsn1Proofs.tlsSplitRxStep_preserves_inv
+#print axioms TlsAndAsn1Proofs.tls_split_handoff_preserves_nonce_unique
 #print axioms TlsAndAsn1Proofs.tlsTrust_noStore_rejects
 #print axioms TlsAndAsn1Proofs.tlsTrust_ca_requires_san
 #print axioms TlsAndAsn1Proofs.tlsTrust_ca_requires_valid_chain
@@ -1701,11 +2094,14 @@ end TlsAndAsn1Proofs
 #print axioms TlsAndAsn1Proofs.beVal_ge_of_head_pos
 #print axioms TlsAndAsn1Proofs.beVal_injective_same_len
 #print axioms TlsAndAsn1Proofs.beVal_minimal_injective
+#print axioms TlsAndAsn1Proofs.derLenDecodeU32_reject_over4
+#print axioms TlsAndAsn1Proofs.derLenDecodeU32_sound
 #print axioms TlsAndAsn1Proofs.derLen_reject_indefinite
 #print axioms TlsAndAsn1Proofs.derLen_reject_reserved_ff
 #print axioms TlsAndAsn1Proofs.derLen_reject_leading_zero
 #print axioms TlsAndAsn1Proofs.derLen_reject_nonminimal_short
 #print axioms TlsAndAsn1Proofs.derLen_canonical_unique
+#print axioms TlsAndAsn1Proofs.derLenDecodeU32_canonical_unique
 #print axioms TlsAndAsn1Proofs.derInt_reject_empty
 #print axioms TlsAndAsn1Proofs.derInt_reject_redundant_zero
 #print axioms TlsAndAsn1Proofs.derInt_reject_redundant_ff
