@@ -1,8 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-
-
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -237,6 +235,13 @@
 
 ;;;   physics2d   strict pure convex collision and rigid-body world suites, exact state parity across modes and AArch64,
 ;;;               four review regressions, and 40,000 rejection and degeneracy trials at -O2 and -O2 GC64K.
+;;;   scicomp  exp.sparse, exp.ode and exp.interp (and their submodules) zero-caps strict compiles, the pure suite
+;;;         (tests/exp_scicomp_test.aln) and the adversarial-review regressions (tests/exp_scicomp_regress_test.aln,
+;;;         22 checks) in every mode and AArch64 -O2 under qemu-aarch64, the 56,000-case hostile fuzz
+;;;         (tests/exp_scicomp_fuzz_test.aln: 0 raises, PEAK_LIVE <= 256 MiB, -O2 and -O2 GC64K), one bit-identical
+;;;         output digest across -O1, -O2, -O1/-O2 GC64K and AArch64 -O2, and the live SciPy differential oracle
+;;;         (tests/exp_scicomp_oracle_test.aln: scipy.sparse, solve_ivp, scipy.interpolate and quad; [SKIP] without
+;;;         Python + NumPy + SciPy, selected through ALIEN_PYTHON_BIN or PATH).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -3033,6 +3038,88 @@
         "tests/exp_timeseries_edge_test.aln" flags (list "main") "TIMESERIES_EDGE_OK TRIALS=50000"
         (vec 524288 67108864 0 30) (list 'o2 'o2gc)))))
 
+;; Compiles each named lib/exp module with --caps none --strict-types -O2.
+(def- scicomp-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !exec)
+  (if (null mods)
+    tally
+    (scicomp-compiles repo-dir alien tmp-dir (cdr mods)
+      (run-marker-check repo-dir (cat "exp." (car mods) " compiles with --caps none --strict-types -O2")
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" (car mods) ".aln")
+              "--bin" (sh/path-join tmp-dir (cat (car mods) "_core")))
+        nil nil tally))))
+
+;; Trimmed stdout of one digest run, or "" when it failed.
+(def- digest-of ((repo-dir str) (argv (list str))) -> str (!exec)
+  (let ((res (sh/exec-in-dir repo-dir nil argv "")))
+    (if (fx= (at res 0) 0) (s/trim (at res 1)) "")))
+
+;; Requires every build of tests/exp_scicomp_oracle_test.aln (-O1, -O2, each with a 64 KiB GC heap, and AArch64 -O2
+;; under qemu-aarch64) to print the same SCICOMP_DIGEST, i.e. bit-identical outputs.
+(def- run-scicomp-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((src "tests/exp_scicomp_oracle_test.aln")
+         (b1 (sh/path-join tmp-dir "scicomp_digest_o1"))
+         (b2 (sh/path-join tmp-dir "scicomp_digest_o2"))
+         (ba (sh/path-join tmp-dir "scicomp_digest_a64"))
+         (_c1 (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" src "--bin" b1) ""))
+         (_c2 (sh/exec-in-dir repo-dir nil (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" b2) ""))
+         (qemu (sh/find-qemu-aarch64))
+         (_c3 (if (null qemu) nil (sh/exec-in-dir repo-dir nil (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" src "--bin" ba) "")))
+         (d1 (digest-of repo-dir (list b1 "--call" "digest")))
+         (ds (list (digest-of repo-dir (list b2 "--call" "digest"))
+                   (digest-of repo-dir (list b1 "--gc-size" "65536" "--call" "digest"))
+                   (digest-of repo-dir (list b2 "--gc-size" "65536" "--call" "digest"))))
+         (da (if (null qemu) d1 (digest-of repo-dir (list qemu ba "--call" "digest"))))
+         (same (and (s/contains d1 "SCICOMP_DIGEST=") (equal d1 (nth 0 ds)) (equal d1 (nth 1 ds)) (equal d1 (nth 2 ds)) (equal d1 da))))
+    (if (null qemu) (print "[SKIP] exp_scicomp digest parity aarch64 -O2: qemu-aarch64 not found") nil)
+    (if same
+      (progn (print (cat "[PASS] exp_scicomp bit-identical outputs across -O1, -O2, -O1/-O2 GC64K"
+                         (if (null qemu) "" " and AArch64 -O2") " (" d1 ")"))
+             (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] exp_scicomp digest parity: -O1 " d1 " | -O2 " (nth 0 ds) " | -O1 GC64K " (nth 1 ds)
+                         " | -O2 GC64K " (nth 2 ds) " | AArch64 " da))
+             (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Prints the oracle's ORACLE_* summary lines indented under its PASS line.
+(def- print-oracle-lines ((lines (list str))) -> bool !io
+  (if (null lines)
+    t
+    (progn
+      (if (s/starts-with (car lines) "ORACLE_") (print (cat "  " (car lines))) nil)
+      (print-oracle-lines (cdr lines)))))
+
+;; Runs the live SciPy differential oracle once at -O2 ([SKIP] uncounted when Python + NumPy + SciPy is absent).
+(def- run-scicomp-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_scicomp_oracle_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (cond
+      ((and (fx= (at res 0) 0) (s/contains out "SCICOMP_ORACLE_SKIP")) (progn (print-skips (skip-lines out)) tally))
+      ((and (fx= (at res 0) 0) (s/contains out "SCICOMP_ORACLE_OK"))
+       (progn (print "[PASS] exp_scicomp_oracle live SciPy sparse / solve_ivp / interpolate / quad differential -O2")
+              (print-oracle-lines (s/split-lines (at res 1)))
+              (cons (fx+ (car tally) 1) (cdr tally))))
+      (t (progn (print (cat "[FAIL] exp_scicomp_oracle (exit " (str (at res 0)) ")")) (print (s/rstrip-nl out))
+                (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Section scicomp: zero-caps strict compiles of exp.sparse, exp.ode and exp.interp and their submodules, the pure
+;; suite in every mode and on AArch64, the hostile fuzz, the cross-build digest parity and the live SciPy oracle.
+(def run-scicomp ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (scicomp-compiles repo-dir alien tmp-dir
+      (list "sparse" "sparse_core" "sparse_iter" "ode" "ode_core" "ode_rk" "ode_stiff" "interp" "interp_spline" "interp_grid"
+            "interp_quad"))
+    (run-modes repo-dir alien "exp_scicomp --strict-types --caps none" "tests/exp_scicomp_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_scicomp" "tests/exp_scicomp_test.aln")
+    (run-modes repo-dir alien "exp_scicomp_regress adversarial-review regressions --strict-types --caps none"
+      "tests/exp_scicomp_regress_test.aln" (list "--strict-types" "--caps" "none") "SCICOMP_REGRESS_OK" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_scicomp_regress" "tests/exp_scicomp_regress_test.aln")
+    (run-peak-live-modes repo-dir alien "exp_scicomp_fuzz 56,000 hostile cases, 0 raises, PEAK_LIVE <= 256 MiB"
+      "tests/exp_scicomp_fuzz_test.aln" (list "--strict-types" "--caps" "io") "SCICOMP_FUZZ_OK" 268435456 (list 'o2 'o2gc))
+    (run-scicomp-parity repo-dir alien tmp-dir)
+    (run-scicomp-oracle repo-dir alien)))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -3113,8 +3200,9 @@
          (t73 (if (or all-p (equal section "ropecrdt")) (run-ropecrdt repo-dir alien tmp-dir t72) t72))
          (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73))
          (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74))
-         (t76 (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75)))
-    (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76)))
+         (t76 (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
+         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76)))
+    (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3385,7 +3473,8 @@
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "http2" "peg" "physics2d" "timeseries"))
+        "ropecrdt" "http2" "peg" "physics2d" "timeseries"
+        "scicomp"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3457,7 +3546,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

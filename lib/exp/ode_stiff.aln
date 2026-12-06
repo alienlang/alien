@@ -1,0 +1,359 @@
+;;; lib/exp/ode_stiff.aln -- L-stable stiffly accurate Rosenbrock RODAS3 integrator for stiff ODE systems
+;;;
+;;; Pure (`--caps none --strict-types`). RODAS3 (Sandu et al. 1997): 4 stages, order 3 with an embedded order 2
+;;; error estimate, gamma = 1/2, L-stable and stiffly accurate, so stiff chemical kinetics (Robertson) and
+;;; relaxation oscillators (Van der Pol, mu = 1000) take thousands of steps where explicit RK45 needs millions.
+;;; Each step forms M = I / (h gamma) - J with a finite-difference or user Jacobian, factors it once with the
+;;; partial-pivoting LU of `exp.linalg` (systems of at most 4 equations use the same pivoting rule on one packed
+;;; buffer) and solves the 4 stage systems; non-autonomous problems get the df/dt correction. Output at t-eval
+;;; uses the cubic Hermite interpolant (third order, like the method). A singular matrix or a failed stage rejects
+;;; the step; Err is returned only for invalid arguments.
+
+(module exp.ode_stiff
+  (export rosenbrock rosenbrock-jac stiff-max-dim)
+
+  (import result :as res)
+  (import exp.ode_core :as oc)
+  (import exp.linalg :as la)
+
+  ;; Largest system size for the dense Jacobian (n * n within the dense matrix element cap).
+  (def stiff-max-dim () -> i64 4096)
+
+  ;; Square root of the double-precision machine epsilon (finite-difference increment scale).
+  (def- sqrt-eps () -> f64 1.4901161193847656e-08)
+
+  ;; Forward-difference Jacobian column j into the flat row-major matrix (one f call per column).
+  (def- fd-columns ((f oc/OdeFn) (tc f64) (y f64-vec) (f0 f64-vec) (thr f64) (j i64) (n i64) (jm !f64-vec))
+      -> (res/Option f64-vec)
+    (if (fx>= j n)
+      (res/Some jm)
+      (let* ((yj (f64-vec-ref y j))
+             (d0 (f64* (sqrt-eps) (oc/maxf (oc/absf yj) thr)))
+             (d (f64- (f64+ yj d0) yj)))
+        (match (oc/call-rhs f tc (f64-vec-set (f64-vec-scale y 1.0) j (f64+ yj d)) n)
+          ((res/None) (res/None))
+          ((res/Some fj) (fd-columns f tc y f0 thr (fx+ j 1) n (fd-store fj f0 d jm 0 j n)))))))
+
+  ;; Stores (fj - f0) / d as column j of the flat row-major Jacobian.
+  (def- fd-store ((fj f64-vec) (f0 f64-vec) (d f64) (jm !f64-vec) (i i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      jm
+      (fd-store fj f0 d (f64-vec-set jm (fx+ (fx* i n) j) (f64/ (f64- (f64-vec-ref fj i) (f64-vec-ref f0 i)) d)) (fx+ i 1) j n)))
+
+  ;; Evaluates the Jacobian (user callback when jac-p, else forward differences) and the df/dt column.
+  ;; Returns Some #(J dfdt nfev-used), or None when a callback output is unusable or a difference quotient
+  ;; overflows (so the run ends at once instead of refactoring a non-finite matrix).
+  (def- jacobian ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (tc f64) (y f64-vec) (f0 f64-vec) (atol f64) (n i64))
+      -> (res/Option (tuple f64-vec f64-vec i64))
+    (let* ((dt (f64* (sqrt-eps) (oc/maxf 1.0e-5 (oc/absf tc))))
+           (dte (f64- (f64+ tc dt) tc))
+           (jm (if jac-p
+                 (let ((jv (jf tc y)))
+                   (if (and (fx= (f64-vec-len jv) (fx* n n)) (oc/vec-finite-p jv)) (res/Some jv) (res/None)))
+                 (fd-columns f tc y f0 (oc/maxf atol 1.0e-12) 0 n (f64-vec-make (fx* n n) 0.0)))))
+      (match jm
+        ((res/None) (res/None))
+        ((res/Some j)
+         (match (oc/call-rhs f (f64+ tc dte) y n)
+           ((res/None) (res/None))
+           ((res/Some ft)
+            (let ((dfdt (f64-vec-scale (f64-vec-axpy -1.0 f0 (f64-vec-scale ft 1.0)) (f64/ 1.0 dte))))
+              (if (and (oc/vec-finite-p j) (oc/vec-finite-p dfdt))
+                (res/Some (vec j dfdt (fx+ (if jac-p 0 n) 1)))
+                (res/None)))))))))
+
+  ;; Adds s to every diagonal lane of the flat n x n matrix.
+  (def- add-diag ((mv !f64-vec) (s f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      mv
+      (let ((k (fx+ (fx* i n) i)))
+        (add-diag (f64-vec-set mv k (f64+ (f64-vec-ref mv k) s)) s (fx+ i 1) n))))
+
+  ;; LU factors (lower data, upper data, row permutation); tiny systems share one packed buffer for both.
+  (type Lu (tuple f64-vec f64-vec i64-vec))
+
+  ;; Row of the largest |a[i, k]| for i in [i, n) (first one on ties).
+  (def- pivot-row ((a f64-vec) (k i64) (i i64) (n i64) (best i64)) -> i64
+    (if (fx>= i n)
+      best
+      (pivot-row a k (fx+ i 1) n
+                 (if (f64> (oc/absf (f64-vec-ref a (fx+ (fx* i n) k))) (oc/absf (f64-vec-ref a (fx+ (fx* best n) k)))) i best))))
+
+  ;; Swaps rows r and q of the n x n buffer (functional; tiny n only).
+  (def- swap-rows ((a f64-vec) (r i64) (q i64) (j i64) (n i64)) -> f64-vec
+    (if (or (fx>= j n) (fx= r q))
+      a
+      (let ((x (f64-vec-ref a (fx+ (fx* r n) j))) (y (f64-vec-ref a (fx+ (fx* q n) j))))
+        (swap-rows (f64-vec-set (f64-vec-set a (fx+ (fx* r n) j) y) (fx+ (fx* q n) j) x) r q (fx+ j 1) n))))
+
+  ;; Eliminates column k below the pivot, storing multipliers in place (rows i..n-1, columns j..n-1).
+  (def- eliminate ((a f64-vec) (k i64) (i i64) (j i64) (n i64)) -> f64-vec
+    (cond
+      ((fx>= i n) a)
+      ((fx>= j n) (eliminate a k (fx+ i 1) (fx+ k 1) n))
+      ((fx= j (fx+ k 1))
+       (let ((l (f64/ (f64-vec-ref a (fx+ (fx* i n) k)) (f64-vec-ref a (fx+ (fx* k n) k)))))
+         (eliminate (f64-vec-set (f64-vec-set a (fx+ (fx* i n) k) l) (fx+ (fx* i n) j)
+                                 (f64- (f64-vec-ref a (fx+ (fx* i n) j)) (f64* l (f64-vec-ref a (fx+ (fx* k n) j)))))
+                    k i (fx+ j 1) n)))
+      (t
+       (let ((l (f64-vec-ref a (fx+ (fx* i n) k))))
+         (eliminate (f64-vec-set a (fx+ (fx* i n) j) (f64- (f64-vec-ref a (fx+ (fx* i n) j)) (f64* l (f64-vec-ref a (fx+ (fx* k n) j)))))
+                    k i (fx+ j 1) n)))))
+
+  ;; Packed partial-pivoting Doolittle LU for tiny systems (n <= 4); None when a pivot is zero.
+  (def- small-lu ((a f64-vec) (piv i64-vec) (k i64) (n i64)) -> (res/Option Lu)
+    (if (fx>= k n)
+      (res/Some (vec a a piv))
+      (let* ((p (pivot-row a k (fx+ k 1) n k))
+             (a1 (swap-rows a k p 0 n))
+             (pk (i64-vec-ref piv k))
+             (piv1 (i64-vec-set (i64-vec-set piv k (i64-vec-ref piv p)) p pk)))
+        (cond
+          ((f64= (f64-vec-ref a1 (fx+ (fx* k n) k)) 0.0) (res/None))
+          ((fx= n 1) (small-lu a1 piv1 (fx+ k 1) n))
+          (t (small-lu (eliminate a1 k (fx+ k 1) (fx+ k 1) n) piv1 (fx+ k 1) n))))))
+
+  ;; Identity permutation lanes.
+  (def- iota ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) v (iota (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Factors M = I / (h gamma) - J: exp.linalg partial-pivoting LU, or for n <= 4 the same pivoting rule on one
+  ;; packed buffer (avoiding Matrix conversions); None when singular (a zero pivot) or non-finite.
+  (def- factor ((jm f64-vec) (h f64) (n i64)) -> (res/Option Lu)
+    (let ((mv (add-diag (f64-vec-scale jm -1.0) (f64/ 1.0 (f64* h 0.5)) 0 n)))
+      (cond
+        ((not (oc/vec-finite-p mv)) (res/None))
+        ((fx<= n 4) (small-lu mv (iota (i64-vec-make n 0) 0 n) 0 n))
+        (t
+         (match (la/mat-new n n mv)
+           ((res/Err _e) (res/None))
+           ((res/Ok mat)
+            (match (la/lu mat)
+              ((res/Err _e) (res/None))
+              ((res/Ok lu)
+               (let ((ld (la/matrix-data (la/lufactor-l lu)))
+                     (ud (la/matrix-data (la/lufactor-u lu))))
+                 (if (and (pivots-ok-p ud 0 n) (oc/vec-finite-p ld) (oc/vec-finite-p ud))
+                   (res/Some (vec ld ud (la/lufactor-piv lu)))
+                   (res/None)))))))))))
+
+  ;; True iff every pivot U[i, i] for i in [i, n) is non-zero (exp.linalg lu accepts singular matrices).
+  (def- pivots-ok-p ((ud f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((f64= (f64-vec-ref ud (fx+ (fx* i n) i)) 0.0) nil)
+      (t (pivots-ok-p ud (fx+ i 1) n))))
+
+  ;; Forward substitution with the unit lower factor on the permuted right-hand side: row i accumulates
+  ;; acc = b[piv[i]] - sum_{j < i} L[i, j] z[j] lane by lane, then stores z[i].
+  (def- lu-fwd ((ld f64-vec) (piv i64-vec) (b f64-vec) (z !f64-vec) (i i64) (j i64) (n i64) (acc f64)) -> !f64-vec
+    (cond
+      ((fx>= i n) z)
+      ((fx< j i)
+       (let ((acc1 (f64- acc (f64* (f64-vec-ref ld (fx+ (fx* i n) j)) (f64-vec-ref z j)))))
+         (lu-fwd ld piv b z i (fx+ j 1) n acc1)))
+      (t
+       (let ((i1 (fx+ i 1)))
+         (lu-fwd ld piv b (f64-vec-set z i acc) i1 0 n (if (fx< i1 n) (f64-vec-ref b (i64-vec-ref piv i1)) 0.0))))))
+
+  ;; Back substitution with the upper factor: row i accumulates acc = z[i] - sum_{j > i} U[i, j] x[j], then stores
+  ;; x[i] = acc / U[i, i] and moves to row i - 1.
+  (def- lu-bwd ((ud f64-vec) (z f64-vec) (x !f64-vec) (i i64) (j i64) (n i64) (acc f64)) -> !f64-vec
+    (cond
+      ((fx< i 0) x)
+      ((fx< j n)
+       (let ((acc1 (f64- acc (f64* (f64-vec-ref ud (fx+ (fx* i n) j)) (f64-vec-ref x j)))))
+         (lu-bwd ud z x i (fx+ j 1) n acc1)))
+      (t
+       (let ((i1 (fx- i 1)))
+         (lu-bwd ud z (f64-vec-set x i (f64/ acc (f64-vec-ref ud (fx+ (fx* i n) i)))) i1 i n
+                 (if (fx>= i1 0) (f64-vec-ref z i1) 0.0))))))
+
+  ;; Solves M x = b with the stored LU factors (P M = L U).
+  (def- lu-apply ((lu Lu) (b f64-vec) (n i64)) -> f64-vec
+    (let* ((piv (at lu 2))
+           (z (lu-fwd (at lu 0) piv b (f64-vec-make n 0.0) 0 0 n (f64-vec-ref b (i64-vec-ref piv 0)))))
+      (lu-bwd (at lu 1) z (f64-vec-make n 0.0) (fx- n 1) n n (f64-vec-ref z (fx- n 1)))))
+
+  ;; The four RODAS3 stages for step h from (tc, y) with f0 = f(tc, y), Jacobian factors and df/dt.
+  ;; Returns Some #(y-new error-estimate) and the right-hand-side calls made, or None on a failed stage or an
+  ;; overflowing stage state (f is never called on a non-finite state).
+  (def- stages ((f oc/OdeFn) (lu Lu) (dfdt f64-vec) (tc f64) (y f64-vec) (f0 f64-vec) (h f64) (n i64))
+      -> (pair (res/Option (pair f64-vec f64-vec)) i64)
+    (let* ((hi (f64/ 1.0 h))
+           (k1 (lu-apply lu (f64-vec-axpy (f64* h 0.5) dfdt (f64-vec-scale f0 1.0)) n))
+           (k2 (lu-apply lu (f64-vec-axpy (f64* h 1.5) dfdt (f64-vec-axpy (f64* 4.0 hi) k1 (f64-vec-scale f0 1.0))) n))
+           (y3 (f64-vec-axpy 2.0 k1 (f64-vec-scale y 1.0))))
+      (if (not (oc/vec-finite-p y3))
+        (cons (res/None) 0)
+        (match (oc/call-rhs f (f64+ tc h) y3 n)
+          ((res/None) (cons (res/None) 1))
+          ((res/Some f3)
+           (let* ((k3 (lu-apply lu (f64-vec-axpy (f64- 0.0 hi) k2 (f64-vec-axpy hi k1 (f64-vec-scale f3 1.0))) n))
+                  (y4 (f64-vec-axpy 1.0 k3 (f64-vec-axpy 2.0 k1 (f64-vec-scale y 1.0)))))
+             (if (not (oc/vec-finite-p y4))
+               (cons (res/None) 1)
+               (match (oc/call-rhs f (f64+ tc h) y4 n)
+                 ((res/None) (cons (res/None) 2))
+                 ((res/Some f4)
+                  (let* ((rhs4 (f64-vec-axpy (f64* (f64/ -8.0 3.0) hi) k3
+                                 (f64-vec-axpy (f64- 0.0 hi) k2 (f64-vec-axpy hi k1 (f64-vec-scale f4 1.0)))))
+                         (k4 (lu-apply lu rhs4 n))
+                         (yn (f64-vec-axpy 1.0 k4 y4)))
+                    (if (and (oc/vec-finite-p k4) (oc/vec-finite-p yn))
+                      (cons (res/Some (cons yn k4)) 2)
+                      (cons (res/None) 2))))))))))))
+
+  ;; Loop state: #(t y f h-abs reject-last reject-more jacobian dfdt has-jacobian).
+  (type St (tuple f64 f64-vec f64-vec f64 bool bool f64-vec f64-vec bool))
+
+  ;; Counters: #(attempts naccept nreject nfev njev nlu t-eval-index nrows).
+  (type Ct (tuple i64 i64 i64 i64 i64 i64 i64 i64))
+
+  ;; Problem constants: #(f jac jac-p t1 dir opts t-eval n).
+  (type Pb (tuple oc/OdeFn oc/JacFn bool f64 f64 oc/OdeOpts f64-vec i64))
+
+  ;; Packs the result from newest-first rows and times.
+  (def- pack ((pb Pb) (ct Ct) (rows (list f64-vec)) (ts (list f64)) (status i64)) -> oc/OdeResult
+    (oc/make-oderesult (f64-vec-from-list (reverse ts)) (oc/rows-flatten rows (at ct 7) (at pb 7)) (at pb 7) status
+                       (at ct 3) (at ct 4) (at ct 5) (at ct 1) (at ct 2)))
+
+  ;; Shrinks the step after a failed attempt (x0.1 on a third consecutive rejection) and records the rejection.
+  (def- reject ((pb Pb) (st St) (ct Ct) (rows (list f64-vec)) (ts (list f64)) (fac f64) (nfev i64) (nlu i64)) -> oc/OdeResult
+    (let ((h1 (f64* (at st 3) (if (at st 5) 0.1 fac))))
+      (ros-loop pb (vec (at st 0) (at st 1) (at st 2) h1 t (at st 4) (at st 6) (at st 7) (at st 8))
+                (vec (fx+ (at ct 0) 1) (at ct 1) (fx+ (at ct 2) 1) nfev (at ct 4) nlu (at ct 6) (at ct 7)) rows ts)))
+
+  ;; Emits Hermite dense output rows for t-eval lanes at or before tn.
+  (def- emit ((te f64-vec) (ti i64) (dir f64) (ta f64) (ya f64-vec) (fa f64-vec) (tn f64) (yn f64-vec) (fnew f64-vec)
+              (rows (list f64-vec)) (ts (list f64)) (nr i64)) -> (tuple i64 (list f64-vec) (list f64) i64)
+    (if (or (fx>= ti (f64-vec-len te)) (f64> (f64* dir (f64- (f64-vec-ref te ti) tn)) 0.0))
+      (vec ti rows ts nr)
+      (let* ((tv (f64-vec-ref te ti))
+             (row (if (f64= tv tn) yn (oc/hermite-eval tv ta ya fa tn yn fnew))))
+        (emit te (fx+ ti 1) dir ta ya fa tn yn fnew (cons row rows) (cons tv ts) (fx+ nr 1)))))
+
+  ;; Accepts a step whose error norm is at most 1: evaluates f at the new point, emits output and grows h.
+  (def- accept ((pb Pb) (st St) (ct Ct) (rows (list f64-vec)) (ts (list f64)) (tn f64) (yn f64-vec) (err f64)
+                (nfev i64) (nlu i64)) -> oc/OdeResult
+    (let ((n (at pb 7)) (dir (at pb 4)) (te (at pb 6)))
+      (match (oc/call-rhs (at pb 0) tn yn n)
+        ((res/None) (reject pb st ct rows ts 0.25 (fx+ nfev 1) nlu))
+        ((res/Some fnew)
+         (let* ((fac (oc/minf 6.0 (oc/maxf 0.2 (f64/ 0.9 (cbrt err)))))
+                (hn0 (f64* (at st 3) fac))
+                (hn (if (at st 4) (oc/minf hn0 (at st 3)) hn0))
+                (em (if (fx= (f64-vec-len te) 0)
+                      (vec 0 (cons yn rows) (cons tn ts) (fx+ (at ct 7) 1))
+                      (emit te (at ct 6) dir (at st 0) (at st 1) (at st 2) tn yn fnew rows ts (at ct 7)))))
+           (cond
+             ((not (new-rows-finite-p (at em 1) (fx- (at em 3) (at ct 7)))) (reject pb st ct rows ts 0.25 (fx+ nfev 1) nlu))
+             ((fx> (fx* (at em 3) n) (oc/ode-max-out)) (pack pb ct rows ts 4))
+             (t
+              (ros-loop pb (vec tn yn fnew hn nil nil (at st 6) (at st 7) nil)
+                        (vec (fx+ (at ct 0) 1) (fx+ (at ct 1) 1) (at ct 2) (fx+ nfev 1) (at ct 4) nlu (at em 0) (at em 3))
+                        (at em 1) (at em 2)))))))))
+
+  ;; True iff the k newest output rows are finite (a Hermite output row can overflow between finite steps).
+  (def- new-rows-finite-p ((rows (list f64-vec)) (k i64)) -> bool
+    (cond
+      ((or (fx<= k 0) (null rows)) t)
+      ((not (oc/vec-finite-p (car rows))) nil)
+      (t (new-rows-finite-p (cdr rows) (fx- k 1)))))
+
+  ;; Cube root of a positive finite value by Newton iteration from a power-of-two bracket.
+  (def- cbrt ((x f64)) -> f64
+    (cbrt-newton x (cbrt-seed x 1.0) 0))
+
+  ;; Brackets x by powers of 8 to seed the cube-root iteration.
+  (def- cbrt-seed ((x f64) (g f64)) -> f64
+    (cond
+      ((f64> x (f64* 8.0 (f64* g (f64* g g)))) (cbrt-seed x (f64* g 2.0)))
+      ((f64< x (f64* 0.125 (f64* g (f64* g g)))) (cbrt-seed x (f64* g 0.5)))
+      (t g)))
+
+  ;; Newton steps g <- (2 g + x / g^2) / 3 (converges in a few steps from the bracket seed).
+  (def- cbrt-newton ((x f64) (g f64) (i i64)) -> f64
+    (if (fx>= i 8) g (cbrt-newton x (f64/ (f64+ (f64* 2.0 g) (f64/ x (f64* g g))) 3.0) (fx+ i 1))))
+
+  ;; One RODAS3 step attempt per call: refreshes the Jacobian at a new point, factors M, runs the stages and
+  ;; accepts or rejects (factor clamp [0.2, 6], safety 0.9, x0.1 after repeated rejections).
+  (def- ros-loop ((pb Pb) (st St) (ct Ct) (rows (list f64-vec)) (ts (list f64))) -> oc/OdeResult
+    (let* ((tc (at st 0)) (y (at st 1)) (f0 (at st 2)) (n (at pb 7)) (dir (at pb 4)) (t1 (at pb 3)) (opts (at pb 5))
+           (mins (oc/min-step tc))
+           (habs0 (oc/minf (at st 3) (oc/odeopts-max-step opts))))
+      (cond
+        ((not (f64< (f64* dir (f64- tc t1)) 0.0)) (pack pb ct rows ts 0))
+        ((fx>= (at ct 0) (oc/odeopts-max-steps opts)) (pack pb ct rows ts 1))
+        ((not (f64> habs0 mins)) (pack pb ct rows ts 2))
+        ((not (at st 8))
+         (match (jacobian (at pb 0) (at pb 1) (at pb 2) tc y f0 (oc/odeopts-atol opts) n)
+           ((res/None) (pack pb ct rows ts 3))
+           ((res/Some jd)
+            (ros-loop pb (vec tc y f0 (at st 3) (at st 4) (at st 5) (at jd 0) (at jd 1) t)
+                      (vec (at ct 0) (at ct 1) (at ct 2) (fx+ (at ct 3) (at jd 2)) (fx+ (at ct 4) 1) (at ct 5) (at ct 6) (at ct 7))
+                      rows ts))))
+        (t
+         (let* ((tn0 (f64+ tc (f64* dir habs0)))
+                (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
+                (h (f64- tn tc))
+                (st1 (vec tc y f0 (oc/absf h) (at st 4) (at st 5) (at st 6) (at st 7) t))
+                (nlu (fx+ (at ct 5) 1)))
+           (match (factor (at st 6) h n)
+             ((res/None) (reject pb st1 ct rows ts 0.5 (at ct 3) nlu))
+             ((res/Some lu)
+              (let ((sr (stages (at pb 0) lu (at st 7) tc y f0 h n)))
+                (match (car sr)
+                  ((res/None) (reject pb st1 ct rows ts 0.25 (fx+ (at ct 3) (cdr sr)) nlu))
+                  ((res/Some ye)
+                   (let ((err (oc/maxf 1.0e-10 (oc/err-norm (cdr ye) y (car ye) (oc/odeopts-rtol opts) (oc/odeopts-atol opts)))))
+                     (if (and (oc/finite-p err) (not (f64> err 1.0)))
+                       (accept pb st1 ct rows ts tn (car ye) err (fx+ (at ct 3) (cdr sr)) nlu)
+                       (reject pb st1 ct rows ts (if (oc/finite-p err) (oc/maxf 0.2 (f64/ 0.9 (cbrt err))) 0.2)
+                               (fx+ (at ct 3) (cdr sr)) nlu)))))))))))))
+
+  ;; Emits the t-eval lanes equal to t0 as copies of y0.
+  (def- emit-start ((te f64-vec) (i i64) (t0 f64) (y0 f64-vec) (rows (list f64-vec)) (ts (list f64)))
+      -> (tuple i64 (list f64-vec) (list f64))
+    (if (or (fx>= i (f64-vec-len te)) (not (f64= (f64-vec-ref te i) t0)))
+      (vec i rows ts)
+      (emit-start te (fx+ i 1) t0 y0 (cons y0 rows) (cons t0 ts))))
+
+  ;; Shared driver for both Jacobian modes.
+  (def- run ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
+      -> (res/Result oc/OdeResult str)
+    (match (oc/check-opts opts t0 t1 y0 (stiff-max-dim))
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (match (oc/check-teval te t0 t1 n)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _nte)
+          (let* ((dir (if (f64< t1 t0) -1.0 1.0))
+                 (s0 (if (fx= (f64-vec-len te) 0) (vec 0 (list y0) (list t0)) (emit-start te 0 t0 y0 nil nil)))
+                 (nr0 (len (at s0 1)))
+                 (pb (vec f jf jac-p t1 dir opts te n)))
+            (match (oc/call-rhs f t0 y0 n)
+              ((res/None) (res/Ok (pack pb (vec 0 0 0 1 0 0 0 nr0) (at s0 1) (at s0 2) 3)))
+              ((res/Some f0)
+               (let* ((fs (oc/odeopts-first-step opts))
+                      (hs (if (or (f64> fs 0.0) (f64= t0 t1))
+                            (cons (res/Some fs) 0)
+                            (oc/select-initial-step f t0 y0 t1 (oc/odeopts-max-step opts) f0 dir 2.0
+                                                    (oc/odeopts-rtol opts) (oc/odeopts-atol opts)))))
+                 (match (car hs)
+                   ((res/None) (res/Ok (pack pb (vec 0 0 0 (fx+ 1 (cdr hs)) 0 0 0 nr0) (at s0 1) (at s0 2) 3)))
+                   ((res/Some h0)
+                    (res/Ok (ros-loop pb (vec t0 y0 f0 h0 nil nil (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) nil)
+                                      (vec 0 0 0 (fx+ 1 (cdr hs)) 0 0 (at s0 0) nr0) (at s0 1) (at s0 2))))))))))))))
+
+  ;; Integrates a stiff system y' = f(t, y) from t0 to t1 with RODAS3, using a forward-difference Jacobian
+  ;; (n extra calls per step) and returning states at t-eval (or every accepted step when t-eval is empty).
+  (def rosenbrock ((f oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
+      -> (res/Result oc/OdeResult str)
+    (run f (lambda ((tc f64) (y f64-vec)) -> f64-vec y) nil t0 t1 y0 te opts))
+
+  ;; Integrates a stiff system with RODAS3 and a user Jacobian jac(t, y) (flat row-major n x n df/dy).
+  (def rosenbrock-jac ((f oc/OdeFn) (jac oc/JacFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
+      -> (res/Result oc/OdeResult str)
+    (run f jac t t0 t1 y0 te opts)))
