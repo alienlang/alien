@@ -17,6 +17,7 @@
 (import exp.mesh_core :as mc)
 (import exp.mesh :as mesh)
 (import exp.bvh_build :as bb)
+(import exp.bvh :as bvh)
 (import exp.raytrace_scene :as rs)
 (import exp.raytrace :as rt)
 
@@ -262,6 +263,108 @@
          (eq (mesh/mesh-format "ply\nformat ascii 1.0\n") 'ply)
          (eq (mesh/mesh-format "v 0 0 0\nply\n") 'obj))))
 
+;; M12: mesh-quad clamps huge mat ids, mesh-merge validates before i32 offsetting, and subnormal-length normals
+;; (cross product 1e-310) stay exact finite unit vectors across mesh, BVH, light list, and subnormal scaling.
+(def- m12-subnormal-and-bounds? () -> bool
+  (let* ((q (mesh/mesh-quad (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0 0.0)) 3000000000))
+         (bx (mesh/mesh-box 0.0 0.0 0.0 1.0 1.0 1.0))
+         (bad-b (mc/make-mesh (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0))
+                              (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                              (i32-vec-from-list (list 2147483647 0 1))
+                              (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         (pos (f64-vec-from-list (list 0.0 0.0 0.0  1.0 0.0 0.0  0.0 1.0 0.0
+                                       0.0 0.0 0.0  1.0e-155 0.0 0.0  0.0 1.0e-155 0.0)))
+         (tris (i32-vec-from-list (list 0 1 2  3 4 5)))
+         (mats (i32-vec-from-list (list 0 1)))
+         (m-ok (match (mesh/mesh-make-full pos (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) tris (i32-vec-make 0 0) (i32-vec-make 0 0) mats)
+                 ((res/Ok m)
+                  (let* ((fn (mesh/mesh-face-normals m))
+                         (vn (mesh/mesh-vertex-normals m))
+                         (b-ok (match (bvh/bvh-build m)
+                                 ((res/Ok b)
+                                  (let ((h (bvh/bvh-intersect b (bvh/ray 2.5e-156 2.5e-156 1.0 0.0 0.0 -1.0e100 0.0 10.0))))
+                                    (and (fx= (bvh/hit-tri h) 1) (f64= (bvh/hit-nx h) 0.0) (f64= (bvh/hit-ny h) 0.0) (f64= (bvh/hit-nz h) 1.0))))
+                                 ((res/Err _) nil)))
+                         (cam (rs/camera-look-at (f64-vec-from-list (list 0.25 0.25 2.0)) (f64-vec-from-list (list 0.25 0.25 0.0))
+                                                 (f64-vec-from-list (list 0.0 1.0 0.0)) 60.0 1.0))
+                         (sc-ok (match (rs/scene-make m (vec (rs/mat-lambert 0.5 0.5 0.5) (rs/mat-emissive 10.0 10.0 10.0))
+                                                      cam (rs/render-opts 4 4 1 2 1))
+                                  ((res/Ok sc)
+                                   (let ((ls (rs/scene-lights sc)))
+                                     (and (fx= (rs/scene-light-count sc) 1)
+                                          (f64= (f64-vec-ref ls 9) 0.0) (f64= (f64-vec-ref ls 10) 0.0) (f64= (f64-vec-ref ls 11) 1.0))))
+                                  ((res/Err _) nil))))
+                    (and (f64= (f64-vec-ref fn 3) 0.0) (f64= (f64-vec-ref fn 4) 0.0) (f64= (f64-vec-ref fn 5) 1.0)
+                         (f64= (f64-vec-ref vn 9) 0.0) (f64= (f64-vec-ref vn 10) 0.0) (f64= (f64-vec-ref vn 11) 1.0)
+                         b-ok sc-ok)))
+                 ((res/Err _) nil)))
+         (bxn (mesh/mesh-with-vertex-normals bx))
+         (bxs (mesh/mesh-scale-translate bxn 1.0e-310 1.0e-310 1.0e-310 0.0 0.0 0.0))
+         (bxm (mesh/mesh-scale-translate bxn -1.0e-200 1.0e-200 1.0 0.0 0.0 0.0)))
+    (and (fx= (mesh/mesh-tri-mat q 0) 2147483647)
+         (res/ok-p (mesh/mesh-validate q))
+         (not (res/ok-p (mesh/mesh-merge bx bad-b)))
+         m-ok
+         (res/ok-p (mesh/mesh-validate bxs))
+         (res/ok-p (mesh/mesh-validate bxm))
+         (not (fx= (i32-vec-ref (mesh/mesh-tris bxm) 1) (i32-vec-ref (mesh/mesh-tris bxn) 1))))))
+
+;; True iff every 3-lane normal in v[i..n) is finite and has Euclidean length within 1e-12 of 1.0.
+(def- all-unit-normals? ((v f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((x (f64-vec-ref v i)) (y (f64-vec-ref v (fx+ i 1))) (z (f64-vec-ref v (fx+ i 2)))
+           (l (f64sqrt (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))))
+           (d (if (f64< l 1.0) (f64- 1.0 l) (f64- l 1.0))))
+      (and (mc/f64-finite? l) (f64< d 1.0e-12) (all-unit-normals? v (fx+ i 3) n)))))
+
+;; True iff a tilted tiny triangle of leg l yields exact unit face/vertex/light normals (|len - 1| < 1e-12).
+(def- tiny-tilted-unit? ((l f64)) -> bool
+  (let ((pos (f64-vec-from-list (list 0.0 0.0 0.0  1.0 0.0 0.0  0.0 1.0 0.0
+                                      0.0 0.0 0.0  l 0.0 l  0.0 l 0.0)))
+        (tris (i32-vec-from-list (list 0 1 2  3 4 5)))
+        (mats (i32-vec-from-list (list 0 1))))
+    (match (mesh/mesh-make-full pos (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) tris (i32-vec-make 0 0) (i32-vec-make 0 0) mats)
+      ((res/Err _) nil)
+      ((res/Ok m)
+       (let* ((fn (mesh/mesh-face-normals m))
+              (vn (mesh/mesh-vertex-normals m))
+              (cam (rs/camera-look-at (f64-vec-from-list (list 0.25 0.25 2.0)) (f64-vec-from-list (list 0.25 0.25 0.0))
+                                      (f64-vec-from-list (list 0.0 1.0 0.0)) 60.0 1.0))
+              (sc-ok (match (rs/scene-make m (vec (rs/mat-lambert 0.5 0.5 0.5) (rs/mat-emissive 10.0 10.0 10.0))
+                                           cam (rs/render-opts 4 4 1 2 1))
+                       ((res/Err _) nil)
+                       ((res/Ok sc)
+                        (let* ((ls (rs/scene-lights sc))
+                               (lx (f64-vec-ref ls 9)) (ly (f64-vec-ref ls 10)) (lz (f64-vec-ref ls 11))
+                               (ll (f64sqrt (f64+ (f64+ (f64* lx lx) (f64* ly ly)) (f64* lz lz))))
+                               (dl (if (f64< ll 1.0) (f64- 1.0 ll) (f64- ll 1.0))))
+                          (and (fx= (rs/scene-light-count sc) 1) (mc/f64-finite? ll) (f64< dl 1.0e-12)))))))
+         (and (all-unit-normals? fn 3 6) (all-unit-normals? vn 9 18) sc-ok))))))
+
+;; M13: deep-subnormal tilted triangle normals stay exact unit length (|len - 1| < 1e-12) and extreme anisotropic
+;; mesh-scale-translate preserves axis-aligned and box vertex normals without zeroing them out.
+(def- m13-tiny-unit-and-aniso? () -> bool
+  (let* ((bx (mesh/mesh-with-vertex-normals (mesh/mesh-box -1.0 -1.0 -1.0 1.0 1.0 1.0)))
+         (s1 (mesh/mesh-scale-translate bx 1.0e300 1.0e-300 1.0 0.0 0.0 0.0))
+         (s2 (mesh/mesh-scale-translate bx 1.0e-300 1.0e24 1.0 0.0 0.0 0.0))
+         (s3 (mesh/mesh-scale-translate bx 1.0e-310 1.0e24 1.0 0.0 0.0 0.0))
+         (ax-ok (match (mc/mesh-make-full (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0))
+                                          (f64-vec-from-list (list 0.0 1.0 0.0)) (f64-vec-make 0 0.0)
+                                          (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 0 0 0))
+                                          (i32-vec-make 0 0) (i32-vec-make 0 0))
+                  ((res/Err _) nil)
+                  ((res/Ok m)
+                   (let ((n1 (mc/mesh-normals (mc/mesh-scale-translate m 1.0e-300 1.0e24 1.0 0.0 0.0 0.0)))
+                         (n2 (mc/mesh-normals (mc/mesh-scale-translate m 1.0e-310 1.0e24 1.0 0.0 0.0 0.0))))
+                     (and (f64= (f64-vec-ref n1 1) 1.0) (f64= (f64-vec-ref n2 1) 1.0)))))))
+    (and (tiny-tilted-unit? 1.0e-158)
+         (tiny-tilted-unit? 1.0e-160)
+         (tiny-tilted-unit? 1.0e-161)
+         (all-unit-normals? (mc/mesh-normals s1) 0 (f64-vec-len (mc/mesh-normals s1)))
+         (all-unit-normals? (mc/mesh-normals s2) 0 (f64-vec-len (mc/mesh-normals s2)))
+         (all-unit-normals? (mc/mesh-normals s3) 0 (f64-vec-len (mc/mesh-normals s3)))
+         ax-ok)))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry points
 ;; ---------------------------------------------------------------------------
@@ -285,7 +388,9 @@
                               (cons "m8-int32-max-material" m8-int32-max-material?)
                               (cons "m9-huge-scene-sah" m9-huge-scene-sah?)
                               (cons "m10-scene-scale" m10-scene-scale?)
-                              (cons "m11-transforms-and-format" m11-transforms-and-format?))
+                              (cons "m11-transforms-and-format" m11-transforms-and-format?)
+                              (cons "m12-subnormal-and-bounds" m12-subnormal-and-bounds?)
+                              (cons "m13-tiny-unit-and-aniso" m13-tiny-unit-and-aniso?))
                         (run-h3))))
     (if (fx= fails 0) "ALL_TESTS_PASSED" (cat "FAIL: " (str fails) " regression checks"))))
 
