@@ -2908,6 +2908,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_parquet_fuzz_test.aln",
 		"tests/exp_parquet_oracle_test.aln",
 		"tests/exp_parquet_hostile_test.aln",
+		"tests/exp_image_test.aln",
+		"tests/exp_png_test.aln",
+		"tests/exp_jpeg_test.aln",
+		"tests/exp_image_scale_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3473,6 +3477,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-parquet-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"parquet"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-image-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"png", "jpeg", "image"}),
 			envS,
 			wd,
 			nil,
