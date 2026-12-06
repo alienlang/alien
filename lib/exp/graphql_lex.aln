@@ -68,7 +68,7 @@
 
   ;; NameStart: '_' or an ASCII letter.
   (def- name-start? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+    (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (fx= b 95)))
 
   ;; ASCII decimal digit.
   (def- digit? ((b i64)) -> bool
@@ -76,11 +76,16 @@
 
   ;; NameContinue: NameStart or a digit.
   (def- name-char? ((b i64)) -> bool
-    (or (name-start? b) (digit? b)))
+    (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
 
-  ;; End offset of the name continuation starting at i.
+  ;; End offset of the name continuation starting at i (inlined ASCII check).
   (def- name-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (name-char? (byte s i))) (name-end s (fx+ i 1) n) i))
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
+          (name-end s (fx+ i 1) n)
+          i))))
 
   ;; True when byte i exists and lies in lo..hi.
   (def- cont? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
@@ -112,13 +117,20 @@
           (t (let ((k (utf8-size s i n b)))
                (if (fx= k 0) (fail c i "Invalid UTF-8 in comment") (skip-comment c s (fx+ i k) n))))))))
 
-  ;; Skips Ignored text (space, tab, line breaks, commas, comments, U+FEFF) and returns the next token offset.
+  ;; Skips Ignored text (space, tab, line breaks, commas, comments, U+FEFF) using SIMD bytes-skip-ws for whitespace runs.
   (def- skip-ignored ((c Px) (s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
       (let ((b (byte s i)))
         (cond
-          ((or (fx= b 32) (fx= b 10) (fx= b 44) (fx= b 9) (fx= b 13)) (skip-ignored c s (fx+ i 1) n))
+          ((and (fx> b 44) (not (fx= b 239))) i)
+          ((or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13))
+           (let ((j (bytes-skip-ws s (fx+ i 1))))
+             (if (fx>= j n)
+               n
+               (let ((b2 (byte s j)))
+                 (if (and (fx> b2 44) (not (fx= b2 239))) j (skip-ignored c s j n))))))
+          ((fx= b 44) (skip-ignored c s (fx+ i 1) n))
           ((fx= b 35) (skip-ignored c s (skip-comment c s (fx+ i 1) n) n))
           ((and (fx= b 239) (cont? s (fx+ i 1) n 187 187) (cont? s (fx+ i 2) n 191 191)) (skip-ignored c s (fx+ i 3) n))
           (t i)))))
@@ -248,17 +260,20 @@
                (t (fail c j "Invalid Unicode escape sequence"))))))
         (t (fail c j "Invalid character escape sequence")))))
 
-  ;; Offset of the first quote or backslash at or after i; fails on a line break, EOF or malformed UTF-8.
+  ;; Offset of the first quote or backslash at or after i via SIMD bytes-find-json-special; fails on CR/LF, EOF, or bad UTF-8.
   (def- plain-str-end ((c Px) (s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       (fail c i "Unterminated string")
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 92)) i)
-          ((or (fx= b 10) (fx= b 13)) (fail c i "Unterminated string"))
-          ((fx< b 128) (plain-str-end c s (fx+ i 1) n))
-          (t (let ((k (utf8-size s i n b)))
-               (if (fx= k 0) (fail c i "Invalid UTF-8 within String") (plain-str-end c s (fx+ i k) n))))))))
+      (let ((j (bytes-find-json-special s i n)))
+        (if (fx>= j n)
+          (fail c n "Unterminated string")
+          (let ((b (byte s j)))
+            (cond
+              ((or (fx= b 34) (fx= b 92)) j)
+              ((or (fx= b 10) (fx= b 13)) (fail c j "Unterminated string"))
+              ((fx< b 128) (plain-str-end c s (fx+ j 1) n))
+              (t (let ((k (utf8-size s j n b)))
+                   (if (fx= k 0) (fail c j "Invalid UTF-8 within String") (plain-str-end c s (fx+ j k) n))))))))))
 
   ;; Copies plain runs and decoded escapes of a string body into out until the closing quote.
   (def- str-escaped ((c Px) (s str) (n i64) (i i64) (j i64) (out !strbuf)) -> (values str i64)
@@ -396,9 +411,13 @@
           (values (sub s pos e) (adv c st e) (nodes+ c st cnt 1)))
         (expected c st "Name"))))
 
-  ;; Operation kind of the keyword at st, or -1.
+  ;; Operation kind of the keyword at st, or -1 (first-byte dispatch).
   (def- op-kind ((c Px) (st i64)) -> i64
-    (cond ((kw? c st "query") 0) ((kw? c st "mutation") 1) ((kw? c st "subscription") 2) (t -1)))
+    (case (peek c st)
+      ((113) (if (kw? c st "query") 0 -1))
+      ((109) (if (kw? c st "mutation") 1 -1))
+      ((115) (if (kw? c st "subscription") 2 -1))
+      (else -1)))
 
   ;; Parses NamedType (delim NamedType)* (implements lists, union members).
   (def- p-delimited ((c Px) (st i64) (cnt i64) (delim i64) (acc (list str))) -> (values (list str) i64 i64)
@@ -434,7 +453,13 @@
   (def- ext-check ((c Px) (st i64) (empty bool)) -> i64
     (if empty (fail c (st-pos st) (cat "Unexpected " (tok-desc c (st-pos st)))) st))
 
-  ;; True when the token at st starts a type system definition keyword.
+  ;; True when the token at st starts a type system definition keyword (first-byte dispatch).
   (def- type-system-kw? ((c Px) (st i64)) -> bool
-    (or (kw? c st "schema") (kw? c st "scalar") (kw? c st "type") (kw? c st "interface") (kw? c st "union")
-      (kw? c st "enum") (kw? c st "input") (kw? c st "directive"))))
+    (case (peek c st)
+      ((115) (or (kw? c st "schema") (kw? c st "scalar")))
+      ((116) (kw? c st "type"))
+      ((105) (or (kw? c st "interface") (kw? c st "input")))
+      ((117) (kw? c st "union"))
+      ((101) (kw? c st "enum"))
+      ((100) (kw? c st "directive"))
+      (else nil))))
