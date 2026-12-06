@@ -7,6 +7,7 @@
 
 (import result :as res)
 (import exp.sh :as sh)
+(import exp.deflate :as zlib)
 (import exp.git_obj :as obj)
 (import exp.git_index :as ix)
 (import exp.git_rev :as rev)
@@ -283,7 +284,58 @@
       (check (res/err-p r-unrd-lr) "M2 chmod 004 loose ref returns Err")
       (check (res/ok-p r-list-loop) "M2 list-refs survives loop->. and ELOOP symlinks")
       (check (res/err-p r-eloop-ref) "M2 resolve-ref on ELOOP returns Err")
-      (check (res/err-p r-bad-gd) "LOW gitdir: /etc rejected"))))
+      (check (res/err-p r-bad-gd) "LOW gitdir: /etc rejected")
+      (test-r58-loose-overhead git-bin r2))))
+
+;; Append stored DEFLATE blocks of at most step bytes covering raw[pos..n) into sb.
+(def- push-stored-blocks ((raw str) (pos i64) (n i64) (step i64) (sb !strbuf)) -> !strbuf
+  (let* ((rem (fx- n pos))
+         (take (if (fx<= rem step) rem step))
+         (fin (if (fx= take rem) 1 0))
+         (nlen (fxxor take 65535))
+         ((s1 !strbuf) (strbuf-push-byte! sb fin))
+         ((s2 !strbuf) (strbuf-push-u16! s1 take))
+         ((s3 !strbuf) (strbuf-push-u16! s2 nlen))
+         ((s4 !strbuf) (strbuf-push-slice! s3 raw pos (fx+ pos take))))
+    (if (fx= fin 1) s4 (push-stored-blocks raw (fx+ pos take) n step s4))))
+
+;; Wrap raw in a valid RFC 1950 zlib stream split into small stored blocks (adds >4096 B framing on a 64 KiB blob).
+(def- zlib-stored-chunked ((raw str) (step i64)) -> str
+  (let* ((n (len raw))
+         (ad (zlib/adler32 raw))
+         ((sb !strbuf) (strbuf-new (fx+ n 8192)))
+         ((sb !strbuf) (strbuf-push-byte! sb 120))
+         ((sb !strbuf) (strbuf-push-byte! sb 1))
+         ((sb !strbuf) (push-stored-blocks raw 0 n step sb))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr ad 24) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr ad 16) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr ad 8) 255))))
+    (strbuf-to-str (strbuf-push-byte! sb (fxand ad 255)))))
+
+;; Repeat byte b n times into a new string.
+(def- repeat-byte-str ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte-str b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; R58 Bug 5: loose object whose valid zlib framing exceeds max-object-bytes + 4096 must still read under max-object-bytes.
+(def- test-r58-loose-overhead ((git-bin str) (r2 str)) -> bool (!io !fs !exec !try)
+  (let* ((payload (repeat-byte-str 90 65450 (strbuf-new 65450)))
+         (oid (g/git-hash-object (obj/GitBlob) payload))
+         (hex (obj/oid-to-hex oid))
+         (raw (cat "blob 65450" (bytes-byte 0) payload))
+         ;; 851 stored blocks of 77 bytes -> 65461 + 851*5 + 6 = 69722 B (> 65536 + 4096 = 69632 B)
+         (zbytes (zlib-stored-chunked raw 77))
+         (dir2 (sh/path-join (sh/path-join r2 ".git/objects") (sub hex 0 2)))
+         (_mk (sh/mkdir-p dir2))
+         (_wr (write-file (sh/path-join dir2 (sub hex 2 40)) zbytes))
+         (git-sz (chomp (git-cmd git-bin r2 (list "cat-file" "-s" hex) "1700000700" "")))
+         (lim (obj/limits-with-max-object-bytes (g/default-limits) 65536))
+         (repo (match (gfs/git-open-repo-with r2 lim) ((res/Ok r) r) ((res/Err m) (error m)))))
+    (and
+      (check (fx> (len zbytes) (fx+ 65536 4096)) "R58 Bug5 fixture exceeds +4096 overhead")
+      (check (equal git-sz "65450") "R58 Bug5 git accepts loose object")
+      (check (match (gfs/git-fs-read-object repo oid)
+               ((res/Ok o) (and (fx= (obj/gitobject-size o) 65450) (equal (obj/gitobject-data o) payload)))
+               ((res/Err _) nil)) "R58 Bug5 git-fs-read-object reads valid >+4096-overhead loose object"))))
 
 ;; Run all live oracle phases inside temp workspace td: loose, aggressive OFS_DELTA, REF_DELTA, multi-pack,
 ;; index v3, worktree, bare repo, merge-base, ancestor, tree diff, and hardening regressions.
