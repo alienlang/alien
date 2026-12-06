@@ -16,8 +16,9 @@ xav_print_help() ->
     print("Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker"),
     print(""),
     print("Usage: alien-ir-verify [options]"),
-    print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2"),
-    print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file"),
+    print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2"),
+    print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64"),
+    print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file"),
     print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)"),
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check"),
     print("  --ct-check <fn>:<i,j,...>"),
@@ -99,11 +100,12 @@ xav_default_cfg() ->
     M_6 = al_put(M_5, "jobs", 8),
     M_7 = al_put(M_6, "verbose", nil),
     M_8 = al_put(M_7, "strict-unpriv", nil),
-    M_9 = al_put(M_8, "help", nil),
-    M_10 = al_put(M_9, "ct-specs", nil),
-    M_11 = al_put(M_10, "ct-declass", nil),
-    M_12 = al_put(M_11, "ct-level", "both"),
-    M_12.
+    M_9 = al_put(M_8, "arch", "x86-64"),
+    M_10 = al_put(M_9, "help", nil),
+    M_11 = al_put(M_10, "ct-specs", nil),
+    M_12 = al_put(M_11, "ct-declass", nil),
+    M_13 = al_put(M_12, "ct-level", "both"),
+    M_13.
 
 %% Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
 % -spec xav_parse_pos_int_loop(string(), integer(), integer(), integer()) -> any().
@@ -134,64 +136,71 @@ xav_parse_args_loop(Args, Cfg) ->
                         true -> xav_parse_args_loop(Rem, al_put(Cfg, "verbose", true));
                         false -> case (A =:= "--strict-unpriv") of
                             true -> xav_parse_args_loop(Rem, al_put(Cfg, "strict-unpriv", true));
-                            false -> case (A =:= "--check-encoder") of
-                                true -> xav_parse_args_loop(Rem, al_put(Cfg, "check-encoder", true));
-                                false -> case (A =:= "--self-test") of
-                                    true -> xav_parse_args_loop(Rem, al_put(Cfg, "self-test", true));
-                                    false -> case (A =:= "--jobs") of
-                                        true -> case (Rem =:= nil orelse Rem =:= []) of
-                                            true -> al_cons(nil, "missing value for --jobs");
-                                            false ->
-                                                Sv = al_car(Rem),
-                                                Jv = case (al_len(Sv) =:= 0) of
-                                                    true -> nil;
-                                                    false -> xav_parse_pos_int_loop(Sv, 0, al_len(Sv), 0)
-                                                end,
-                                                case ((Jv =:= nil orelse Jv =:= []) orelse (Jv < 1) orelse (Jv > 16)) of
-                                                    true -> al_cons(nil, ("invalid --jobs value (expected 1..16): " ++ Sv));
-                                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "jobs", Jv))
-                                                end
-                                        end;
-                                        false -> case (A =:= "--file") of
+                            false -> case (A =:= "--arch") of
+                                true -> case ((Rem =:= nil orelse Rem =:= []) orelse
+                                    (not ((al_car(Rem) =:= "x86-64") orelse (al_car(Rem) =:= "aarch64")))) of
+                                    true -> al_cons(nil, "invalid --arch value (expected x86-64 or aarch64)");
+                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "arch", al_car(Rem)))
+                                end;
+                                false -> case (A =:= "--check-encoder") of
+                                    true -> xav_parse_args_loop(Rem, al_put(Cfg, "check-encoder", true));
+                                    false -> case (A =:= "--self-test") of
+                                        true -> xav_parse_args_loop(Rem, al_put(Cfg, "self-test", true));
+                                        false -> case (A =:= "--jobs") of
                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                true -> al_cons(nil, "missing value for --file");
-                                                false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "file", al_car(Rem)))
+                                                true -> al_cons(nil, "missing value for --jobs");
+                                                false ->
+                                                    Sv = al_car(Rem),
+                                                    Jv = case (al_len(Sv) =:= 0) of
+                                                        true -> nil;
+                                                        false -> xav_parse_pos_int_loop(Sv, 0, al_len(Sv), 0)
+                                                    end,
+                                                    case ((Jv =:= nil orelse Jv =:= []) orelse (Jv < 1) orelse (Jv > 16)) of
+                                                        true -> al_cons(nil, ("invalid --jobs value (expected 1..16): " ++ Sv));
+                                                        false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "jobs", Jv))
+                                                    end
                                             end;
-                                            false -> case (A =:= "--air-file") of
+                                            false -> case (A =:= "--file") of
                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                    true -> al_cons(nil, "missing value for --air-file");
-                                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "air-file", al_car(Rem)))
+                                                    true -> al_cons(nil, "missing value for --file");
+                                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "file", al_car(Rem)))
                                                 end;
-                                                false -> case (A =:= "--ct-check") of
+                                                false -> case (A =:= "--air-file") of
                                                     true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                        true -> al_cons(nil, "missing value for --ct-check");
-                                                        false ->
-                                                            xav_parse_args_loop(
-                                                                al_cdr(Rem),
-                                                                al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), [al_car(Rem)]))
-                                                            )
+                                                        true -> al_cons(nil, "missing value for --air-file");
+                                                        false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "air-file", al_car(Rem)))
                                                     end;
-                                                    false -> case (A =:= "--ct-declassify") of
+                                                    false -> case (A =:= "--ct-check") of
                                                         true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                            true -> al_cons(nil, "missing value for --ct-declassify");
+                                                            true -> al_cons(nil, "missing value for --ct-check");
                                                             false ->
                                                                 xav_parse_args_loop(
                                                                     al_cdr(Rem),
-                                                                    al_put(Cfg, "ct-declass", al_cons(al_car(Rem), maps:get("ct-declass", Cfg, nil)))
+                                                                    al_put(Cfg, "ct-specs", xav_append_fast(maps:get("ct-specs", Cfg, nil), [al_car(Rem)]))
                                                                 )
                                                         end;
-                                                        false -> case (A =:= "--ct-level") of
-                                                            true -> case ((Rem =:= nil orelse Rem =:= []) orelse
-                                                                (not ((al_car(Rem) =:= "a") orelse (al_car(Rem) =:= "b") orelse (al_car(Rem) =:= "both")))) of
-                                                                true -> al_cons(nil, "invalid --ct-level value (expected a, b or both)");
-                                                                false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-level", al_car(Rem)))
+                                                        false -> case (A =:= "--ct-declassify") of
+                                                            true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                true -> al_cons(nil, "missing value for --ct-declassify");
+                                                                false ->
+                                                                    xav_parse_args_loop(
+                                                                        al_cdr(Rem),
+                                                                        al_put(Cfg, "ct-declass", al_cons(al_car(Rem), maps:get("ct-declass", Cfg, nil)))
+                                                                    )
                                                             end;
-                                                            false -> case (A =:= "--compiler") of
-                                                                true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                    true -> al_cons(nil, "missing value for --compiler");
-                                                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
+                                                            false -> case (A =:= "--ct-level") of
+                                                                true -> case ((Rem =:= nil orelse Rem =:= []) orelse
+                                                                    (not ((al_car(Rem) =:= "a") orelse (al_car(Rem) =:= "b") orelse (al_car(Rem) =:= "both")))) of
+                                                                    true -> al_cons(nil, "invalid --ct-level value (expected a, b or both)");
+                                                                    false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ct-level", al_car(Rem)))
                                                                 end;
-                                                                false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                false -> case (A =:= "--compiler") of
+                                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                                        true -> al_cons(nil, "missing value for --compiler");
+                                                                        false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
+                                                                    end;
+                                                                    false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -313,7 +322,7 @@ xa_cli_main() ->
                     false -> case (not al_null(maps:get("air-file", Cfg, nil))) of
                         true -> Ap = maps:get("air-file", Cfg, nil),
                         RtTbls = xav_make_rt_tables_opts(maps:get("strict-unpriv", Cfg, nil)),
-                        {values, Ok, Msg, Af, Mf, Mi} = xav_verify_air_file_rt(Ap, RtTbls),
+                        {values, Ok, Msg, Af, Mf, Mi} = xav_a64_verify_air_file_rt(Ap, RtTbls),
                         case al_truthy(Ok) of
                             true ->
                                 xav_finish(
@@ -342,7 +351,10 @@ xa_cli_main() ->
                                                 false -> case al_truthy(maps:get("check-encoder", Cfg, nil)) of
                                                     true -> {values, Ok_2, Msg_2} = xav_run_check_encoder(Comp, Td),
                                                     xav_finish(Td, T0, Ok_2, Msg_2);
-                                                    false -> xav_run_file_mode(Cfg, Td, T0)
+                                                    false -> case (maps:get("arch", Cfg, nil) =:= "aarch64") of
+                                                        true -> xav_a64_run_file_mode(Cfg, Td, T0);
+                                                        false -> xav_run_file_mode(Cfg, Td, T0)
+                                                    end
                                                 end
                                             end
                                     end
