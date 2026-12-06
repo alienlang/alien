@@ -1,12 +1,12 @@
 ;;; Shared safe Euclidean kernels for row-major tree and clustering inputs.
 (module exp.trees_num
-  (import exp.stats_num :as n)
   (export valid-coordinates? distance2 row-vector)
 
   ;; Keeps squared distances and all practical reductions well within binary64 range.
   (def- bounded ((x f64-vec) (i i64) (size i64)) -> bool
-    (or (fx= i size)
-      (and (f64< (n/abs (f64-vec-ref x i)) 1e140) (bounded x (fx+ i 1) size))))
+    (if (fx= i size) t
+      (let ((v (f64-vec-ref x i)))
+        (and (f64< v 1e140) (f64> v -1e140) (bounded x (fx+ i 1) size)))))
 
   ;; Rejects NaN/Inf and magnitudes outside the documented numeric workspace.
   (def valid-coordinates? ((x f64-vec)) -> bool
@@ -15,8 +15,8 @@
   ;; Computes squared L2 in fixed lane order, avoiding cancellation from the dot identity.
   (def distance2 ((x f64-vec) (a i64) (y f64-vec) (b i64) (j i64) (dim i64) (sum f64)) -> f64
     (if (fx= j dim) sum
-      (distance2 x a y b (fx+ j 1) dim
-        (f64+ sum (n/square (f64- (f64-vec-ref x (fx+ a j)) (f64-vec-ref y (fx+ b j))))))))
+      (let ((d (f64- (f64-vec-ref x (fx+ a j)) (f64-vec-ref y (fx+ b j)))))
+        (distance2 x a y b (fx+ j 1) dim (f64+ sum (f64* d d))))))
 
   ;; Gathers one flat matrix row from the last lane to the first.
   (def- row-lanes ((x f64-vec) (off i64) (j i64) (xs (list f64))) -> (list f64)

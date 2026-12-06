@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
-;;; Run from the repository root. Optional environment: ALIEN_BIN, ALIEN_PYTHON_BIN, STATS_ML_CPU.
+;;; Run from the repository root. Optional environment: ALIEN_BIN, ALIEN_PYTHON_BIN, STATS_ML_CPU,
+;;; STATS_ML_BEFORE_BIN (prebuilt baseline), and STATS_ML_BEFORE_LBFGS_BIN (baseline library, current callback).
 ;;; Each enabled arm is verified on all outputs before any timed round for that workload.
 (import result :as res)
 (import exp.sh :as sh)
@@ -149,15 +150,28 @@
     (verify-arms (cdr a) ref work taskset cpu)
     (summary a work (rounds a work taskset cpu 1 nil))))
 
+;; Adds an optional prebuilt Alien arm, rejecting a configured but unusable path.
+(def- optional-alien-arm ((key str) (name str)) -> (list Arm) (!fs-ro !exec)
+  (let ((path (sh/getenv-or key "")))
+    (cond ((equal path "") nil)
+      ((not (sh/exec-p path)) (error (cat key " must name an executable workload binary")))
+      (t (list (make-arm name (list path) t))))))
+
+;; Optionally interleaves the unmodified Alien arm with the new one on the same CPU and compiler.
+(def- comparison-arms ((alien str) (tmp str)) -> (list Arm) (!io !fs-ro !exec)
+  (let* ((a (compile-arms alien tmp)) (before (optional-alien-arm "STATS_ML_BEFORE_BIN" "Alien -O2 (before)")))
+    (cons (car a) (append before (cdr a)))))
+
 ;; Builds and benchmarks all available language arms, preserving before/after host-load evidence.
 (def- run ((alien str) (tmp str) (taskset str) (cpu str) (uptime str)) -> i64 (!io !fs-ro !exec)
-  (let* ((a (compile-arms alien tmp)) (py (numpy-arm)))
+  (let* ((a (comparison-arms alien tmp)) (py (numpy-arm))
+         (lb (optional-alien-arm "STATS_ML_BEFORE_LBFGS_BIN" "Alien -O2 (old solver, new callback)")))
     (print (cat "Pinned CPU " cpu ", seven rotated rounds, fit/build and query/inference medians in ms"))
     (print (cat "uptime before: " (s/rstrip-nl (checked (list uptime) nil))))
     (workload (append a py) "kmeans" taskset cpu)
     (workload a "kd" taskset cpu)
     (workload a "gbdt" taskset cpu)
-    (workload a "lbfgs" taskset cpu)
+    (workload (append a lb) "lbfgs" taskset cpu)
     (print (cat "uptime after: " (s/rstrip-nl (checked (list uptime) nil))))
     0))
 

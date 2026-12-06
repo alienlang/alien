@@ -10,19 +10,24 @@
   (struct KMeans (centers f64-vec) (labels i32-vec) (inertia f64) (dimensions i64) (iterations i64))
 
   ;; Caches the squared norm to amortize the dot-product distance identity.
-  (struct Row (x f64-vec) (norm f64))
+  (type Row (tuple f64-vec f64))
   (type Rows (vec Row))
   (type Assignment (pair i32-vec f64))
+
+  ;; Gathers a row directly into its packed buffer, without a list of boxed lanes.
+  (def- copy-row ((x f64-vec) (off i64) (j i64) (dim i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j dim) out
+      (copy-row x off (fx+ j 1) dim (f64-vec-set out j (f64-vec-ref x (fx+ off j))))))
 
   ;; Prepares packed rows once for repeated SIMD assignments.
   (def- pack ((x f64-vec) (i i64) (dim i64) (out (list Row))) -> Rows
     (if (fx< i 0) (apply vec out)
-      (let ((v (tnum/row-vector x i dim)))
-        (pack x (fx- i 1) dim (cons (make-row v (f64-vec-dot v v)) out)))))
+      (let ((v (copy-row x (fx* i dim) 0 dim (f64-vec-make dim 0.0))))
+        (pack x (fx- i 1) dim (cons (vec v (f64-vec-dot v v)) out)))))
 
   ;; Recomputes cancellation-prone distances directly and never clamps a real distance to zero.
   (def- distance ((a Row) (b Row) (dim i64)) -> f64
-    (let* ((x (row-x a)) (y (row-x b)) (norm (f64+ (row-norm a) (row-norm b)))
+    (let* ((x (at a 0)) (y (at b 0)) (norm (f64+ (at a 1) (at b 1)))
            (ds (f64- norm (f64* 2.0 (f64-vec-dot x y)))))
       ;; Dot and norm roundoff is O(eps * dim * norm). This floor keeps the
       ;; retained estimate's relative error below the comparison and pruning slack.
@@ -31,49 +36,71 @@
 
   ;; Recomputes both distances for an ambiguous SIMD comparison, including exact ties.
   (def- direct-distance ((a Row) (b Row) (dim i64)) -> f64
-    (tnum/distance2 (row-x a) 0 (row-x b) 0 0 dim 0.0))
+    (tnum/distance2 (at a 0) 0 (at b 0) 0 0 dim 0.0))
 
   ;; Park-Miller step, using exact fixnum multiplication before reduction.
   (def- random-next ((seed i64)) -> i64
     (fxmod (fx* seed 48271) 2147483647))
 
   ;; Updates the nearest-center squared distances after inserting one new seed.
-  (def- update-dist ((data Rows) (c Row) (dim i64) (d !f64-vec) (i i64) (first bool)) -> f64-vec
+  (def- update-dist ((data Rows) (c Row) (dim i64) (d !f64-vec) (i i64) (first bool) (near f64)) -> !f64-vec
     (if (fx= i (len data)) d
-      (let* ((ds (distance (at data i) c dim)) (v (if first ds (n/min-f ds (f64-vec-ref d i)))))
-        (update-dist data c dim (f64-vec-set d i v) (fx+ i 1) first))))
+      (let ((old (f64-vec-ref d i)))
+        (if (and (not first) (f64> old 1e-280) (f64< (f64* old 4.001) near))
+          (update-dist data c dim d (fx+ i 1) first near)
+          (let ((ds (distance (at data i) c dim)))
+            (if (or first (f64< ds old))
+              (update-dist data c dim (f64-vec-set d i ds) (fx+ i 1) first near)
+              (update-dist data c dim d (fx+ i 1) first near)))))))
 
-  ;; Samples proportionally to the remaining squared cost, skipping exact zeros.
-  (def- weighted ((d f64-vec) (i i64) (u f64) (last i64)) -> i64
-    (if (fx= i (f64-vec-len d)) last
-      (let ((ds (f64-vec-ref d i)))
-        (cond ((not (f64> ds 0.0)) (weighted d (fx+ i 1) u last))
-          ((f64< u ds) i) (t (weighted d (fx+ i 1) (f64- u ds) i))))))
+  ;; Samples the next seed in place, passing the same nearest-distance buffer to the next round.
+  (def- weighted-seed ((data Rows) (dim i64) (d !f64-vec) (seed i64) (step i64) (k i64)
+                       (cs (list Row)) (i i64) (u f64) (last i64)) -> Rows
+    (if (fx= i (f64-vec-len d)) (seed-centers data dim d last seed step k cs)
+      (let ((ds (f64-vec-ref d i)) (j (fx+ i 1)))
+        (cond
+          ((not (f64> ds 0.0)) (weighted-seed data dim d seed step k cs j u last))
+          ((f64< u ds) (seed-centers data dim d i seed step k cs))
+          (t (weighted-seed data dim d seed step k cs j (f64- u ds) i))))))
 
-  ;; Builds the k-means++ seed rows without restarting the random stream per center.
-  (def- seed-centers ((data Rows) (dim i64) (d f64-vec) (id i64) (seed i64) (i i64) (k i64) (acc (list Row))) -> Rows
-    (let* ((c (at data id)) (xs (cons c acc)))
-      (if (fx= (fx+ i 1) k) (apply vec (reverse xs))
-        (let* (((buf !f64-vec) (f64-vec-scale d 1.0)) (ds (update-dist data c dim buf 0 (fx= i 0)))
-               (total (f64-vec-sum ds)) (rng (random-next seed))
-               (next (if (f64> total 0.0)
-                       (weighted ds 0 (f64* total (f64/ (f64 rng) 2147483647.0)) 0) (fxmod (fx+ i 1) (len data)))))
-          (seed-centers data dim ds next rng (fx+ i 1) k xs)))))
+  ;; Gives a conservative separation bound against every previously selected seed.
+  (def- seed-separation ((x f64-vec) (centers (list Row)) (dim i64) (near f64)) -> f64
+    (if (null centers) near
+      (let ((d (tnum/distance2 x 0 (at (car centers) 0) 0 0 dim 0.0)))
+        (if (f64< d near) (seed-separation x (cdr centers) dim d)
+          (seed-separation x (cdr centers) dim near)))))
 
-  ;; Precomputes conservative squared center separations for the triangle inequality.
-  (def- separations ((cs Rows) (dim i64) (k i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx= i k) out) ((fx= j k) (separations cs dim k (fx+ i 1) 0 out))
-      (t (let ((d (tnum/distance2 (row-x (at cs i)) 0 (row-x (at cs j)) 0 0 dim 0.0)))
-           (separations cs dim k i (fx+ j 1) (f64-vec-set out (fx+ (fx* i k) j) d))))))
+  ;; Builds the k-means++ seed rows without restarting the stream or copying the weight buffer.
+  (def- seed-centers ((data Rows) (dim i64) (d !f64-vec) (id i64) (seed i64) (i i64) (k i64) (acc (list Row))) -> Rows
+    (let* ((c (at data id)) (xs (cons c acc)) (step (fx+ i 1)))
+      (if (fx= step k) (apply vec (reverse xs))
+        (let* ((near (seed-separation (at c 0) acc dim (f64/ 1.0 0.0)))
+               ((ds !f64-vec) (update-dist data c dim d 0 (fx= i 0) near))
+               (total (f64-vec-sum ds)) (rng (random-next seed)))
+          (if (f64> total 0.0)
+            (weighted-seed data dim ds rng step k xs 0 (f64* total (f64/ (f64 rng) 2147483647.0)) 0)
+            (seed-centers data dim ds (fxmod step (len data)) rng step k xs))))))
+
+  ;; Stores each center's nearest other center beside its pairwise squared separations.
+  (def- separations ((cs Rows) (dim i64) (k i64) (i i64) (j i64) (near f64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i k) out)
+      ((fx= j k) (separations cs dim k (fx+ i 1) 0 (f64/ 1.0 0.0)
+                   (f64-vec-set out (fx+ (fx* i (fx+ k 1)) k) near)))
+      ((fx= i j) (separations cs dim k i (fx+ j 1) near out))
+      (t (let* ((d (tnum/distance2 (at (at cs i) 0) 0 (at (at cs j) 0) 0 0 dim 0.0))
+                (next (if (f64< d near) d near)))
+           (separations cs dim k i (fx+ j 1) next (f64-vec-set out (fx+ (fx* i (fx+ k 1)) j) d))))))
 
   ;; Skips centers too far from the incumbent using the Elkan half-separation criterion.
   (def- closest ((row Row) (cs Rows) (sep f64-vec) (dim i64) (j i64) (k i64) (id i64) (best f64)) -> (pair i64 f64)
     (cond ((fx= j k) (cons id best))
       ((or (fx= id j)
-           (f64< (f64* best 4.001) (f64-vec-ref sep (fx+ (fx* id k) j))))
+           (f64< (f64* best 4.001) (f64-vec-ref sep (fx+ (fx* id (fx+ k 1)) j))))
        (closest row cs sep dim (fx+ j 1) k id best))
       (t (let* ((candidate (at cs j)) (ds (distance row candidate dim))
-                (near (not (f64> (n/abs (f64- ds best)) (f64* 1e-7 (n/max-f ds best)))))
+                (gap (f64- ds best)) (max-dist (if (f64> ds best) ds best))
+                (slack (f64* 1e-7 max-dist))
+                (near (not (or (f64> gap slack) (f64< gap (f64- 0.0 slack)))))
                 (a (if near (direct-distance row candidate dim) ds))
                 (b (if near (direct-distance row (at cs id) dim) best))
                 (use (or (f64< a b) (and (f64= a b) (fx< j id)))))
@@ -84,8 +111,11 @@
                 (i i64) (lo i64) (hi i64) (ids !i32-vec) (loss f64)) -> Assignment
     (if (fx= i hi) (cons ids loss)
       (let* ((row (at data i)) (k (len cs)) (id (i32-vec-ref prev i))
-             (best (closest row cs sep dim 0 k id (distance row (at cs id) dim))))
-        (assign data cs sep dim prev (fx+ i 1) lo hi (i32-vec-set ids (fx- i lo) (car best)) (f64+ loss (cdr best))))))
+             (d (distance row (at cs id) dim)))
+        (if (f64< (f64* d 4.001) (f64-vec-ref sep (fx+ (fx* id (fx+ k 1)) k)))
+          (assign data cs sep dim prev (fx+ i 1) lo hi (i32-vec-set ids (fx- i lo) id) (f64+ loss d))
+          (let ((best (closest row cs sep dim 0 k id d)))
+            (assign data cs sep dim prev (fx+ i 1) lo hi (i32-vec-set ids (fx- i lo) (car best)) (f64+ loss (cdr best))))))))
 
   ;; Builds bounded tiles for optional stock pure fork-join assignment.
   (def- tiles ((lo i64) (size i64) (rev (list (pair i64 i64)))) -> (vec (pair i64 i64))
@@ -106,8 +136,8 @@
 
   ;; Uses exactly the same centroid comparison and tie order in both execution modes.
   (def- all-assign ((xs Rows) (cs Rows) (dim i64) (prev i32-vec) (par bool)) -> Assignment
-    (let* ((size (len xs)) (k (len cs)) ((buf !f64-vec) (n/fresh-f64 (fx* k k)))
-           (sep (separations cs dim k 0 0 buf)) ((out !i32-vec) (i32-vec-make size 0)))
+    (let* ((size (len xs)) (k (len cs)) ((buf !f64-vec) (n/fresh-f64 (fx* k (fx+ k 1))))
+           (sep (separations cs dim k 0 0 (f64/ 1.0 0.0) buf)) ((out !i32-vec) (i32-vec-make size 0)))
       (if (and par (fx> size 4096))
         (combine (pmap-vec (lambda ((rg (pair i64 i64))) -> Assignment
                     (let* ((lo (car rg)) (hi (cdr rg)) ((local !i32-vec) (i32-vec-make (fx- hi lo) 0)))
@@ -124,14 +154,14 @@
   (def- sum-rows ((xs Rows) (ids i32-vec) (cs Rows) (i i64) (dim i64) (s !f64-vec) (counts !i32-vec)) -> f64-vec
     (if (fx= i (len xs)) (finish-centers cs counts dim 0 0 s)
       (let* ((id (i32-vec-ref ids i)) (cnt (i32-vec-ref counts id)))
-        (sum-rows xs ids cs (fx+ i 1) dim (sum-row (row-x (at xs i)) s (fx* id dim) 0 dim)
+        (sum-rows xs ids cs (fx+ i 1) dim (sum-row (at (at xs i) 0) s (fx* id dim) 0 dim)
           (i32-vec-set counts id (fx+ cnt 1))))))
 
   ;; Leaves an empty cluster at its old center, making degeneracy deterministic.
   (def- finish-centers ((cs Rows) (counts i32-vec) (dim i64) (i i64) (j i64) (s !f64-vec)) -> f64-vec
     (cond ((fx= i (len cs)) s) ((fx= j dim) (finish-centers cs counts dim (fx+ i 1) 0 s))
       (t (let* ((o (fx+ (fx* i dim) j)) (k (i32-vec-ref counts i))
-                (x (if (fx= k 0) (f64-vec-ref (row-x (at cs i)) j) (f64/ (f64-vec-ref s o) (f64 k)))))
+                (x (if (fx= k 0) (f64-vec-ref (at (at cs i) 0) j) (f64/ (f64-vec-ref s o) (f64 k)))))
            (finish-centers cs counts dim i (fx+ j 1) (f64-vec-set s o x))))))
 
   ;; Labels are stable exactly when the next deterministic centroid update would be a no-op.
@@ -143,11 +173,13 @@
   (def- lloyd ((xs Rows) (cs Rows) (center-flat f64-vec) (ids i32-vec) (dim i64)
                (left i64) (done i64) (par bool) (early bool)) -> KMeans
     (let* ((a (all-assign xs cs dim ids par)) (next (car a)))
-      (if (or (fx= left 0) (and early (fx> done 0) (same-labels? ids next 0 (len xs))))
-        (make-kmeans center-flat next (cdr a) dim done)
-        (let* ((k (len cs)) ((sum !f64-vec) (n/fresh-f64 (fx* k dim))) ((cnt !i32-vec) (i32-vec-make k 0))
+      (cond
+        ((fx= left 0) (make-kmeans center-flat next (cdr a) dim done))
+        ((and early (fx> done 0) (same-labels? ids next 0 (len xs)))
+         (make-kmeans center-flat next (cdr a) dim done))
+        (t (let* ((k (len cs)) ((sum !f64-vec) (n/fresh-f64 (fx* k dim))) ((cnt !i32-vec) (i32-vec-make k 0))
                (flat (sum-rows xs next cs 0 dim sum cnt)))
-          (lloyd xs (pack flat (fx- k 1) dim nil) flat next dim (fx- left 1) (fx+ done 1) par early)))))
+          (lloyd xs (pack flat (fx- k 1) dim nil) flat next dim (fx- left 1) (fx+ done 1) par early))))))
 
   ;; Validates and seeds either convergent or fixed-work fits in one place.
   (def- fit ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64) (parallel bool) (early bool))
@@ -156,14 +188,14 @@
                   (fx> iters 0) (fx<= iters 10000) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
       (res/Err "kmeans: invalid dimensions, cluster count, iterations or coordinates")
       (let* ((xs (pack x (fx- rows 1) dim nil)) (rng (random-next (fx+ 1 (fxmod (fxand seed 2147483647) 2147483646))))
-             (d (n/fresh-f64 rows)) (cs (seed-centers xs dim d (fxmod rng rows) rng 0 k nil)))
-        (res/Ok (lloyd xs cs d (i32-vec-make rows 0) dim iters 0 parallel early)))))
+             (cs (seed-centers xs dim (f64-vec-make rows 0.0) (fxmod rng rows) rng 0 k nil)))
+        (res/Ok (lloyd xs cs (f64-vec-make 0 0.0) (i32-vec-make rows 0) dim iters 0 parallel early)))))
 
   ;; Fits a reproducible k-means++ model, stopping when labels stabilize.
   (def kmeans-fit ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64) (parallel bool)) -> (res/Result KMeans str)
     (fit x rows dim k iters seed parallel t))
 
-  ;; Performs a fixed number of Lloyd updates for comparisons against fixed-work baselines.
+  ;; Executes every requested Lloyd update and a final assignment, even at a stationary state.
   (def kmeans-fit-fixed ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64) (parallel bool)) -> (res/Result KMeans str)
     (fit x rows dim k iters seed parallel nil))
 
