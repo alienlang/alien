@@ -44,10 +44,14 @@
   (def- u8-vec-to-str ((u u8-vec)) -> str
     (bytes-from-tvec u 0 (u8-vec-len u)))
 
-  ;; Extract (status, lo, hi) integer bounds from a DwZoneMap: status=1 valid, 2 all-null, 0 non-int.
+  ;; Extract (status, lo, hi) fixnum integer bounds from a DwZoneMap: status=1 valid, 2 all-null, 0 non-int/non-fixnum.
   (def- zm-int-bounds ((zm c/DwZoneMap)) -> (pair i64 (pair i64 i64))
     (match zm
-      ((c/IntZone lo hi nn _ _) (if (fx> nn 0) (cons 1 (cons lo hi)) (cons 2 (cons 0 0))))
+      ((c/IntZone lo hi nn _ _)
+       (cond
+         ((fx<= nn 0) (cons 2 (cons 0 0)))
+         ((and (fixnump lo) (fixnump hi)) (cons 1 (cons lo hi)))
+         (t (cons 0 (cons 0 0)))))
       (_ (cons 0 (cons 0 0)))))
 
   ;; True iff DwZoneMap has any NULL value (`null-cnt > 0`).
@@ -89,7 +93,7 @@
   (def- ts-full-included-p ((zm c/DwZoneMap) (ts-lo i64) (ts-hi i64)) -> bool
     (match zm
       ((c/IntZone lo hi nn nl _)
-       (and (fx> nn 0) (fx= nl 0) (fx>= lo ts-lo) (fx<= hi ts-hi)))
+       (and (fx> nn 0) (fx= nl 0) (fixnump lo) (fixnump hi) (fx>= lo ts-lo) (fx<= hi ts-hi)))
       (_ nil)))
 
   ;; Guarded fd-pread-u8 catching kernel/bounds I/O errors so callers always clean up fds and leases.
@@ -97,13 +101,6 @@
     (match (res/from-try (xa-try (lambda () -> u8-vec (fd-pread-u8 fd n off))))
       ((res/Ok u) (res/Ok u))
       ((res/Err msg) (res/Err (s/DwErrIo (cat "pread failed: " msg))))))
-
-  ;; Verify every element of i64-vec v[i..n) fits in 61-bit fixnum range before fast fx ops.
-  (def- check-i64-fix-loop ((v i64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fixnump (i64-vec-ref v i))) nil)
-      (t (check-i64-fix-loop v (fx+ i 1) n))))
 
   ;; Validate Q1 schema column indices and physical column types before scanning any stripe.
   (def- validate-q1-cols ((sc s/DwSchema) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)) -> (res/Result bool s/DwErr)
@@ -207,14 +204,8 @@
             (res/Ok raw)
             (res/Err (s/DwErrCorrupt "deflate decoded page length != uncomp_len"))))))))
 
-  ;; Guarded fd-mmap-read-u8 catching mmap bounds/I/O errors so callers always munmap and release leases.
-  (def- safe-mmap-read-u8 ((mh i64) (off i64) (n i64)) -> (res/Result u8-vec s/DwErr) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> u8-vec (fd-mmap-read-u8 mh off n))))
-      ((res/Ok u) (res/Ok u))
-      ((res/Err msg) (res/Err (s/DwErrIo (cat "mmap read-u8 failed: " msg))))))
-
-  ;; Read one i64 column page from mmap handle mh enforcing exact ulen == rows*8, CODEC-NONE dlen == ulen & fixnum61!
-  (def- read-i64-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro !try)
+  ;; Read one i64 column page from mmap handle mh enforcing exact ulen == rows*8 & CODEC-NONE dlen == ulen!
+  (def- read-i64-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro)
     (let* ((doff (f/dwchunkpagemeta-data-off pm))
            (dlen (f/dwchunkpagemeta-data-len pm))
            (ulen (f/dwchunkpagemeta-uncomp-len pm))
@@ -228,36 +219,22 @@
         ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
          (res/Err (s/DwErrCorrupt "i64 CODEC-NONE page data_len != rows*8")))
         ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-         (match (res/from-try (xa-try (lambda () -> i64-vec (fd-mmap-read-i64-vec mh doff rows))))
-           ((res/Err msg) (res/Err (s/DwErrIo (cat "mmap read-i64 failed: " msg))))
-           ((res/Ok v)
-            (if (check-i64-fix-loop v 0 rows)
-              (res/Ok v)
-              (res/Err (s/DwErrCorrupt "i64 page contains value outside 61-bit fixnum range"))))))
+         (res/Ok (fd-mmap-read-i64-vec mh doff rows)))
         (t
-         (match (safe-mmap-read-u8 mh doff dlen)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw-u8)
-            (let ((acrc (bytes-crc32c raw-u8 0 dlen)))
-              (cond
-                ((not (fx= acrc dcrc))
-                 (res/Err (s/DwErrCorrupt "i64 page CRC32C mismatch")))
-                ((fx= cod (f/CODEC-NONE))
-                 (let ((v (bytes-to-i64-vec raw-u8 0 rows)))
-                   (if (check-i64-fix-loop v 0 rows)
-                     (res/Ok v)
-                     (res/Err (s/DwErrCorrupt "i64 page contains value outside 61-bit fixnum range")))))
-                (t
-                 (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok raw)
-                    (let ((v (bytes-to-i64-vec raw 0 rows)))
-                      (if (check-i64-fix-loop v 0 rows)
-                        (res/Ok v)
-                        (res/Err (s/DwErrCorrupt "i64 page contains value outside 61-bit fixnum range")))))))))))))))
+         (let* ((raw-u8 (fd-mmap-read-u8 mh doff dlen))
+                (acrc (bytes-crc32c raw-u8 0 dlen)))
+           (cond
+             ((not (fx= acrc dcrc))
+              (res/Err (s/DwErrCorrupt "i64 page CRC32C mismatch")))
+             ((fx= cod (f/CODEC-NONE))
+              (res/Ok (bytes-to-i64-vec raw-u8 0 rows)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (bytes-to-i64-vec raw 0 rows)))))))))))
 
   ;; Read one f64 column page from mmap handle mh enforcing exact ulen == rows*8 & CODEC-NONE dlen == ulen!
-  (def- read-f64-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result f64-vec s/DwErr) (!fs-ro !try)
+  (def- read-f64-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result f64-vec s/DwErr) (!fs-ro)
     (let* ((doff (f/dwchunkpagemeta-data-off pm))
            (dlen (f/dwchunkpagemeta-data-len pm))
            (ulen (f/dwchunkpagemeta-uncomp-len pm))
@@ -271,26 +248,22 @@
         ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
          (res/Err (s/DwErrCorrupt "f64 CODEC-NONE page data_len != rows*8")))
         ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-         (match (res/from-try (xa-try (lambda () -> f64-vec (fd-mmap-read-f64-vec mh doff rows))))
-           ((res/Err msg) (res/Err (s/DwErrIo (cat "mmap read-f64 failed: " msg))))
-           ((res/Ok v) (res/Ok v))))
+         (res/Ok (fd-mmap-read-f64-vec mh doff rows)))
         (t
-         (match (safe-mmap-read-u8 mh doff dlen)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw-u8)
-            (let ((acrc (bytes-crc32c raw-u8 0 dlen)))
-              (cond
-                ((not (fx= acrc dcrc))
-                 (res/Err (s/DwErrCorrupt "f64 page CRC32C mismatch")))
-                ((fx= cod (f/CODEC-NONE))
-                 (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
-                (t
-                 (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok raw) (res/Ok (bytes-to-f64-vec raw 0 rows)))))))))))))
+         (let* ((raw-u8 (fd-mmap-read-u8 mh doff dlen))
+                (acrc (bytes-crc32c raw-u8 0 dlen)))
+           (cond
+             ((not (fx= acrc dcrc))
+              (res/Err (s/DwErrCorrupt "f64 page CRC32C mismatch")))
+             ((fx= cod (f/CODEC-NONE))
+              (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (bytes-to-f64-vec raw 0 rows)))))))))))
 
   ;; Read one i32 column page from mmap handle mh enforcing exact ulen == rows*4 & CODEC-NONE dlen == ulen!
-  (def- read-i32-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i32-vec s/DwErr) (!fs-ro !try)
+  (def- read-i32-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i32-vec s/DwErr) (!fs-ro)
     (let* ((doff (f/dwchunkpagemeta-data-off pm))
            (dlen (f/dwchunkpagemeta-data-len pm))
            (ulen (f/dwchunkpagemeta-uncomp-len pm))
@@ -304,23 +277,19 @@
         ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
          (res/Err (s/DwErrCorrupt "i32 CODEC-NONE page data_len != rows*4")))
         ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-         (match (res/from-try (xa-try (lambda () -> i32-vec (fd-mmap-read-i32-vec mh doff rows))))
-           ((res/Err msg) (res/Err (s/DwErrIo (cat "mmap read-i32 failed: " msg))))
-           ((res/Ok v) (res/Ok v))))
+         (res/Ok (fd-mmap-read-i32-vec mh doff rows)))
         (t
-         (match (safe-mmap-read-u8 mh doff dlen)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw-u8)
-            (let ((acrc (bytes-crc32c raw-u8 0 dlen)))
-              (cond
-                ((not (fx= acrc dcrc))
-                 (res/Err (s/DwErrCorrupt "i32 page CRC32C mismatch")))
-                ((fx= cod (f/CODEC-NONE))
-                 (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
-                (t
-                 (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok raw) (res/Ok (bytes-to-i32-vec raw 0 rows)))))))))))))
+         (let* ((raw-u8 (fd-mmap-read-u8 mh doff dlen))
+                (acrc (bytes-crc32c raw-u8 0 dlen)))
+           (cond
+             ((not (fx= acrc dcrc))
+              (res/Err (s/DwErrCorrupt "i32 page CRC32C mismatch")))
+             ((fx= cod (f/CODEC-NONE))
+              (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (bytes-to-i32-vec raw 0 rows)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Inner Vectorized Chunk Evaluators for Q1 (with Full-Inclusion ts Skip!)
@@ -330,7 +299,7 @@
   (def- amt-ge-p ((a0 f64) (min-amt f64) (min-nan bool)) -> bool
     (if min-nan
       (not (f64= a0 a0))
-      (or (f64> a0 min-amt) (f64= a0 min-amt) (not (f64= a0 a0)))))
+      (not (f64< a0 min-amt))))
 
   ;; Fast AVX2-filtered Q1 inner loop when ts is ALREADY proven full-included by zone map (zero ts reads!).
   (def- q1-chunk-sel-nots ((amt f64-vec) (qty i32-vec) (sel i32-vec) (j i64) (k i64)
@@ -400,8 +369,8 @@
                                                        (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))))))))))))))))
 
   ;; Lock-free pread column readers (zero kernel mmap_lock / TLB shootdown contention across T=8 actors!).
-  ;; Enforces exact ulen == rows*8, CODEC-NONE dlen == rows*8, short-read check, and 61-bit fixnum domain!
-  (def- read-i64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro !try)
+  ;; Enforces exact ulen == rows*8, CODEC-NONE dlen == rows*8, and short-read checks (contained by per-stripe xa-try).
+  (def- read-i64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro)
     (let* ((doff (f/dwchunkpagemeta-data-off pm))
            (dlen (f/dwchunkpagemeta-data-len pm))
            (ulen (f/dwchunkpagemeta-uncomp-len pm))
@@ -415,35 +384,23 @@
         ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
          (res/Err (s/DwErrCorrupt "i64 pread CODEC-NONE data_len != rows*8")))
         (t
-         (match (safe-pread-u8 fd dlen doff)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw-u8)
-            (cond
-              ((not (fx= (u8-vec-len raw-u8) dlen))
-               (res/Err (s/DwErrCorrupt "short pread on i64 page")))
-              ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-               (let ((v (bytes-to-i64-vec raw-u8 0 rows)))
-                 (if (check-i64-fix-loop v 0 rows)
-                   (res/Ok v)
-                   (res/Err (s/DwErrCorrupt "i64 pread page value outside 61-bit fixnum range")))))
-              ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
-               (res/Err (s/DwErrCorrupt "i64 pread page CRC32C mismatch")))
-              ((fx= cod (f/CODEC-NONE))
-               (let ((v (bytes-to-i64-vec raw-u8 0 rows)))
-                 (if (check-i64-fix-loop v 0 rows)
-                   (res/Ok v)
-                   (res/Err (s/DwErrCorrupt "i64 pread page value outside 61-bit fixnum range")))))
-              (t
-               (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok raw)
-                  (let ((v (bytes-to-i64-vec raw 0 rows)))
-                    (if (check-i64-fix-loop v 0 rows)
-                      (res/Ok v)
-                      (res/Err (s/DwErrCorrupt "i64 pread page value outside 61-bit fixnum range"))))))))))))))
+         (let ((raw-u8 (fd-pread-u8 fd dlen doff)))
+           (cond
+             ((not (fx= (u8-vec-len raw-u8) dlen))
+              (res/Err (s/DwErrCorrupt "short pread on i64 page")))
+             ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
+              (res/Ok (bytes-to-i64-vec raw-u8 0 rows)))
+             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
+              (res/Err (s/DwErrCorrupt "i64 pread page CRC32C mismatch")))
+             ((fx= cod (f/CODEC-NONE))
+              (res/Ok (bytes-to-i64-vec raw-u8 0 rows)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (bytes-to-i64-vec raw 0 rows)))))))))))
 
   ;; Lock-free pread f64 page reader with exact ulen/dlen & short-read validation.
-  (def- read-f64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result f64-vec s/DwErr) (!fs-ro !try)
+  (def- read-f64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result f64-vec s/DwErr) (!fs-ro)
     (let* ((doff (f/dwchunkpagemeta-data-off pm))
            (dlen (f/dwchunkpagemeta-data-len pm))
            (ulen (f/dwchunkpagemeta-uncomp-len pm))
@@ -457,24 +414,22 @@
         ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
          (res/Err (s/DwErrCorrupt "f64 pread CODEC-NONE data_len != rows*8")))
         (t
-         (match (safe-pread-u8 fd dlen doff)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw-u8)
-            (cond
-              ((not (fx= (u8-vec-len raw-u8) dlen))
-               (res/Err (s/DwErrCorrupt "short pread on f64 page")))
-              ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-               (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
-              ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
-               (res/Err (s/DwErrCorrupt "f64 pread page CRC32C mismatch")))
-              ((fx= cod (f/CODEC-NONE)) (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
-              (t
-               (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok raw) (res/Ok (bytes-to-f64-vec raw 0 rows))))))))))))
+         (let ((raw-u8 (fd-pread-u8 fd dlen doff)))
+           (cond
+             ((not (fx= (u8-vec-len raw-u8) dlen))
+              (res/Err (s/DwErrCorrupt "short pread on f64 page")))
+             ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
+              (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
+             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
+              (res/Err (s/DwErrCorrupt "f64 pread page CRC32C mismatch")))
+             ((fx= cod (f/CODEC-NONE)) (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (bytes-to-f64-vec raw 0 rows)))))))))))
 
   ;; Lock-free pread i32 page reader with exact ulen/dlen & short-read validation.
-  (def- read-i32-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i32-vec s/DwErr) (!fs-ro !try)
+  (def- read-i32-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i32-vec s/DwErr) (!fs-ro)
     (let* ((doff (f/dwchunkpagemeta-data-off pm))
            (dlen (f/dwchunkpagemeta-data-len pm))
            (ulen (f/dwchunkpagemeta-uncomp-len pm))
@@ -488,21 +443,19 @@
         ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
          (res/Err (s/DwErrCorrupt "i32 pread CODEC-NONE data_len != rows*4")))
         (t
-         (match (safe-pread-u8 fd dlen doff)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw-u8)
-            (cond
-              ((not (fx= (u8-vec-len raw-u8) dlen))
-               (res/Err (s/DwErrCorrupt "short pread on i32 page")))
-              ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-               (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
-              ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
-               (res/Err (s/DwErrCorrupt "i32 pread page CRC32C mismatch")))
-              ((fx= cod (f/CODEC-NONE)) (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
-              (t
-               (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok raw) (res/Ok (bytes-to-i32-vec raw 0 rows))))))))))))
+         (let ((raw-u8 (fd-pread-u8 fd dlen doff)))
+           (cond
+             ((not (fx= (u8-vec-len raw-u8) dlen))
+              (res/Err (s/DwErrCorrupt "short pread on i32 page")))
+             ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
+              (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
+             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
+              (res/Err (s/DwErrCorrupt "i32 pread page CRC32C mismatch")))
+             ((fx= cod (f/CODEC-NONE)) (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (bytes-to-i32-vec raw 0 rows)))))))))))
 
   ;; Evaluate all chunks of one stripe via lock-free fd-pread-u8 (zero mmap_lock / TLB shootdowns across T=8!).
   (def- q1-stripe-chunks-pread ((fd i64) (pts (pvec f/DwChunkPageMeta)) (preg (pvec f/DwChunkPageMeta))
@@ -584,8 +537,12 @@
                                    (let ((_c (fd-close fd)))
                                      (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))))
                                   ((fx> step 1)
-                                   (let* ((rp (q1-stripe-chunks-pread fd pts preg pamt pqty 0 nc ts-full chk-crc
-                                                                      ts-lo ts-hi reg-eq min-amt 0 0.0 0))
+                                   (let* ((rp (match (res/from-try
+                                                       (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
+                                                                 (q1-stripe-chunks-pread fd pts preg pamt pqty 0 nc ts-full chk-crc
+                                                                                         ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
+                                                ((res/Ok r) r)
+                                                ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 stripe failed: " msg))))))
                                           (_c (fd-close fd)))
                                      rp))
                                   (t
@@ -593,8 +550,12 @@
                                           (_c (fd-close fd)))
                                      (if (fx<= mh 0)
                                        (res/Err (s/DwErrIo (cat "fd-mmap-ro failed: " spath)))
-                                       (let* ((rm (q1-stripe-chunks-mmap mh pts preg pamt pqty 0 nc ts-full chk-crc
-                                                                         ts-lo ts-hi reg-eq min-amt 0 0.0 0))
+                                       (let* ((rm (match (res/from-try
+                                                           (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
+                                                                     (q1-stripe-chunks-mmap mh pts preg pamt pqty 0 nc ts-full chk-crc
+                                                                                            ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
+                                                    ((res/Ok r) r)
+                                                    ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 stripe failed: " msg))))))
                                               (_u (fd-munmap mh)))
                                          rm)))))))
                        (match r1
@@ -605,39 +566,48 @@
                                                    (fx+ cnt (vec-ref t3 0)) (f64+ sa (vec-ref t3 1))
                                                    (fx+ sq (vec-ref t3 2)) (fx+ scanned 1) pruned))))))))))))))
 
-  ;; Private tagged envelope isolating parallel Q1 fan-out/fan-in from the caller's mailbox.
-  (struct Q1CoordMsg
+  ;; Private tagged envelope isolating parallel Q1 worker replies directly on the caller's mailbox (0 extra coord!).
+  (struct Q1WorkerMsg
     (wp (pid i64))
     (res (res/Result DwStreamQ1Res s/DwErr)))
+
+  ;; True iff worker pid p appears in the spawned worker pid list ps.
+  (def- pid-in-list-p ((p (pid i64)) (ps (list (pid i64)))) -> bool
+    (cond
+      ((null ps) nil)
+      ((equal p (car ps)) t)
+      (t (pid-in-list-p p (cdr ps)))))
 
   ;; Spawn nw strided parallel worker actors (guarded by xa-try so no panic ever deadlocks or leaks leases!).
   (def- q1-spawn-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (w i64) (nw i64) (ns i64)
                           (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64) (chk-crc bool)
                           (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64)
-                          (me (pid (res/Result DwStreamQ1Res s/DwErr)))) -> i64 (!fs !fs-ro !actors !try)
+                          (me (pid Q1WorkerMsg)) (acc (list (pid i64)))) -> (list (pid i64)) (!fs !fs-ro !actors !try)
     (if (fx>= w nw)
-      0
-      (let ((_p (spawn (lambda ((wid i64)) -> i64
-                         (let* ((r (match (res/from-try
-                                            (xa-try (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
-                                                      (q1-stripes-strided-mmap sdir sc snames wid nw ns
-                                                                               c-ts c-reg c-amt c-qty chk-crc
-                                                                               ts-lo ts-hi reg-eq min-amt 0 0.0 0 0 0))))
-                                     ((res/Ok qr) qr)
-                                     ((res/Err msg) (res/Err (s/DwErrIo (cat "stream Q1 worker failed: " msg))))))
-                                (_s (send me r)))
-                           0))
-                       (list w))))
-        (q1-spawn-workers sdir sc snames (fx+ w 1) nw ns c-ts c-reg c-amt c-qty chk-crc ts-lo ts-hi reg-eq min-amt me))))
+      acc
+      (let ((p (spawn (lambda ((wid i64)) -> i64
+                        (let* ((r (match (res/from-try
+                                           (xa-try (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
+                                                     (q1-stripes-strided-mmap sdir sc snames wid nw ns
+                                                                              c-ts c-reg c-amt c-qty chk-crc
+                                                                              ts-lo ts-hi reg-eq min-amt 0 0.0 0 0 0))))
+                                    ((res/Ok qr) qr)
+                                    ((res/Err msg) (res/Err (s/DwErrIo (cat "stream Q1 worker failed: " msg))))))
+                               (_s (send me (make-q1workermsg (self) r))))
+                          0))
+                      (list w))))
+        (q1-spawn-workers sdir sc snames (fx+ w 1) nw ns c-ts c-reg c-amt c-qty chk-crc ts-lo ts-hi reg-eq min-amt me (cons p acc)))))
 
-  ;; Collect and merge ALL nw worker results (draining every worker before returning any Err so lease & mailbox stay clean!).
-  (def- q1-recv-workers ((rem i64) (acc DwStreamQ1Res) (first-err (? s/DwErr))) -> (res/Result DwStreamQ1Res s/DwErr) (!actors)
+  ;; Collect and merge ALL nw worker results selectively without disturbing unrelated caller mailbox messages!
+  (def- q1-recv-workers ((rem i64) (wpids (list (pid i64))) (acc DwStreamQ1Res) (first-err (? s/DwErr)))
+                        -> (res/Result DwStreamQ1Res s/DwErr) (!actors)
     (if (fx<= rem 0)
       (if (null first-err) (res/Ok acc) (res/Err first-err))
-      (match (recv)
-        ((res/Err e) (q1-recv-workers (fx- rem 1) acc (if (null first-err) e first-err)))
+      (match (recv-match
+               ((Q1WorkerMsg p r) :when (pid-in-list-p p wpids) r))
+        ((res/Err e) (q1-recv-workers (fx- rem 1) wpids acc (if (null first-err) e first-err)))
         ((res/Ok r)
-         (q1-recv-workers (fx- rem 1)
+         (q1-recv-workers (fx- rem 1) wpids
                           (make-dwstreamq1res
                             (fx+ (dwstreamq1res-cnt acc) (dwstreamq1res-cnt r))
                             (f64+ (dwstreamq1res-sum-amt acc) (dwstreamq1res-sum-amt r))
@@ -646,22 +616,14 @@
                             (fx+ (dwstreamq1res-stripes-pruned acc) (dwstreamq1res-stripes-pruned r)))
                           first-err)))))
 
-  ;; Run parallel Q1 fan-out/fan-in inside an ephemeral coordinator actor so caller mailbox stays untouched.
+  ;; Run parallel Q1 fan-out/fan-in directly from caller with private tagged selective receive (0 coordinator spawn).
   (def- run-isolated-q1-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (nw i64) (ns i64)
                                  (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64) (chk-crc bool)
                                  (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64))
                                  -> (res/Result DwStreamQ1Res s/DwErr) (!fs !fs-ro !actors !try)
-    (let* ((caller (self))
-           (coord (spawn (lambda ((_arg i64)) -> i64
-                           (let* ((me (self))
-                                  (_sp (q1-spawn-workers sdir sc snames 0 nw ns c-ts c-reg c-amt c-qty chk-crc
-                                                         ts-lo ts-hi reg-eq min-amt me))
-                                  (qr (q1-recv-workers nw (make-dwstreamq1res 0 0.0 0 0 0) nil))
-                                  (_s (send caller (make-q1coordmsg me qr))))
-                             0))
-                         (list 0))))
-      (recv-match
-        ((Q1CoordMsg p r) :when (equal p coord) r))))
+    (let ((wpids (q1-spawn-workers sdir sc snames 0 nw ns c-ts c-reg c-amt c-qty chk-crc
+                                   ts-lo ts-hi reg-eq min-amt (self) nil)))
+      (q1-recv-workers nw wpids (make-dwstreamq1res 0 0.0 0 0 0) nil)))
 
   ;; Shared entry point for streaming Q1 mmap with configurable per-page CRC32C verification.
   (def- stream-q1-mmap-impl ((tdir str) (mode i64) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)
@@ -805,20 +767,18 @@
                        (match (verify-decode-u8-page (vec-ref bufs 3) mq)
                          ((res/Err e) (res/Err e))
                          ((res/Ok raw-q)
-                          (let ((ts-v (bytes-to-i64-vec raw-t 0 rows)))
-                            (if (not (check-i64-fix-loop ts-v 0 rows))
-                              (res/Err (s/DwErrCorrupt "uring ts page contains value outside 61-bit fixnum range"))
-                              (let* ((reg-v (bytes-to-i32-vec raw-r 0 rows))
-                                     (sel (i32-vec-filter-range reg-v 0 rows reg-eq reg-eq))
-                                     (k (i32-vec-len sel))
-                                     (r (if (fx= k 0)
-                                          (vec cnt sa sq)
-                                          (q1-chunk-sel-ts ts-v
-                                                           (bytes-to-f64-vec raw-a 0 rows)
-                                                           (bytes-to-i32-vec raw-q 0 rows)
-                                                           sel 0 k ts-lo ts-hi min-amt min-nan cnt sa sq))))
-                                (q1-stripe-chunks-uring rh fd pts preg pamt pqty (fx+ ci 1) nc ts-full ts-lo ts-hi reg-eq min-amt
-                                                        (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))))))))))))))))))
+                          (let* ((ts-v (bytes-to-i64-vec raw-t 0 rows))
+                                 (reg-v (bytes-to-i32-vec raw-r 0 rows))
+                                 (sel (i32-vec-filter-range reg-v 0 rows reg-eq reg-eq))
+                                 (k (i32-vec-len sel))
+                                 (r (if (fx= k 0)
+                                      (vec cnt sa sq)
+                                      (q1-chunk-sel-ts ts-v
+                                                       (bytes-to-f64-vec raw-a 0 rows)
+                                                       (bytes-to-i32-vec raw-q 0 rows)
+                                                       sel 0 k ts-lo ts-hi min-amt min-nan cnt sa sq))))
+                            (q1-stripe-chunks-uring rh fd pts preg pamt pqty (fx+ ci 1) nc ts-full ts-lo ts-hi reg-eq min-amt
+                                                    (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))))))))))))))))
 
   ;; Read stripe header+trailer+footer via persistent io_uring batched pread (validating exact lengths!).
   (def- open-stripe-parts-uring ((rh i64) (fd i64) (sc s/DwSchema) (sz i64))
@@ -888,8 +848,12 @@
                              (if (or (not (fx= (pvec-len preg) nc)) (not (fx= (pvec-len pamt) nc))
                                      (not (fx= (pvec-len pqty) nc)))
                                (res/Err (s/DwErrCorrupt "mismatched chunk page counts across Q1 columns"))
-                               (match (q1-stripe-chunks-uring rh fd pts preg pamt pqty 0 nc ts-full
-                                                              ts-lo ts-hi reg-eq min-amt 0 0.0 0)
+                               (match (match (res/from-try
+                                               (xa-try (lambda () -> (res/Result (tuple i64 f64 i64) s/DwErr)
+                                                         (q1-stripe-chunks-uring rh fd pts preg pamt pqty 0 nc ts-full
+                                                                                 ts-lo ts-hi reg-eq min-amt 0 0.0 0))))
+                                        ((res/Ok r) r)
+                                        ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming Q1 uring stripe failed: " msg)))))
                                  ((res/Err e) (res/Err e))
                                  ((res/Ok t3)
                                   (res/Ok (vec (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2) 1 0))))))))))))
@@ -960,47 +924,51 @@
                    (res/Err (s/DwErrUnsupported "streaming group-topn requires non-null key/value columns"))
                    (match (pvec-ref zs c-key)
                      ((c/IntZone zlo zhi nn _ _)
-                      (if (fx= nn 0)
-                        (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val has lo hi)
-                        (let* ((nlo (if (or (fx= has 0) (fx< zlo lo)) zlo lo))
-                               (nhi (if (or (fx= has 0) (fx> zhi hi)) zhi hi))
-                               ;; Overflow-safe check: span = nhi - nlo + 1 <= 524288 iff nhi - nlo <= 524287.
-                               (too-wide (or (fx< nhi nlo)
-                                             (fx> (fx/ nhi 2) (fx+ (fx/ nlo 2) 262144))
-                                             (fx> (fx- nhi nlo) 524287))))
-                          (if too-wide
-                            (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0)
-                            (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val
-                                                   (if (fx= has 2) 2 1) nlo nhi)))))
+                      (cond
+                        ((fx= nn 0)
+                         (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val has lo hi))
+                        ((or (not (fixnump zlo)) (not (fixnump zhi)))
+                         (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0))
+                        (t
+                         (let* ((nlo (if (or (fx= has 0) (fx< zlo lo)) zlo lo))
+                                (nhi (if (or (fx= has 0) (fx> zhi hi)) zhi hi))
+                                ;; Overflow-safe check: span = nhi - nlo + 1 <= 524288 iff nhi - nlo <= 524287.
+                                (too-wide (or (fx< nhi nlo)
+                                              (fx> (fx/ nhi 2) (fx+ (fx/ nlo 2) 262144))
+                                              (fx> (fx- nhi nlo) 524287))))
+                           (if too-wide
+                             (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0)
+                             (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val
+                                                    (if (fx= has 2) 2 1) nlo nhi))))))
                      (_ (probe-key-bounds-loop sdir sc snames (fx+ i 1) n c-key c-val 2 0 0))))))))))))
 
   ;; Tight all-in-registers dense perfect-hash accumulation loop (100% certified affine FBIP in-place!).
-  ;; Fails closed on any key outside [base..base+span-1] (stale/corrupt zone map) instead of silently dropping rows!
+  ;; Fails closed on any non-fixnum or out-of-range key outside [base..hi] (stale/corrupt zone map)!
   (def- dense-acc-chunk ((sdir str) (sc s/DwSchema) (snames (pvec str)) (si i64) (step i64) (ns i64)
                          (c-key i64) (c-val i64) (mh i64) (pk (pvec f/DwChunkPageMeta)) (pv (pvec f/DwChunkPageMeta))
                          (ci i64) (nc i64) (kv i64-vec) (vv f64-vec) (i i64) (n i64)
-                         (base i64) (span i64) (sums !f64-vec) (seen !u8-vec))
+                         (base i64) (hi i64) (sums !f64-vec) (seen !u8-vec))
                          -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !try)
     (if (fx>= i n)
-      (dense-stripe-chunks sdir sc snames si step ns c-key c-val mh pk pv (fx+ ci 1) nc base span sums seen)
+      (dense-stripe-chunks sdir sc snames si step ns c-key c-val mh pk pv (fx+ ci 1) nc base hi sums seen)
       (let ((k (i64-vec-ref kv i)))
-        (if (or (< k base) (> k (fx+ base (fx- span 1))))
-          (let ((_u (fd-munmap mh)))
-            (res/Err (s/DwErrCorrupt "dense key outside stripe zone map bounds")))
+        (if (and (fixnump k) (fx>= k base) (fx<= k hi))
           (let ((idx (fx- k base)))
-            (dense-acc-chunk sdir sc snames si step ns c-key c-val mh pk pv ci nc kv vv (fx+ i 1) n base span
+            (dense-acc-chunk sdir sc snames si step ns c-key c-val mh pk pv ci nc kv vv (fx+ i 1) n base hi
                              (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vv i)))
-                             (u8-vec-set seen idx 1)))))))
+                             (u8-vec-set seen idx 1)))
+          (let ((_u (fd-munmap mh)))
+            (res/Err (s/DwErrCorrupt "dense key outside stripe zone map bounds")))))))
 
   ;; Accumulate all chunks of one mmap stripe into dense (sums, seen) arrays, then munmap and advance stripe!
   (def- dense-stripe-chunks ((sdir str) (sc s/DwSchema) (snames (pvec str)) (si i64) (step i64) (ns i64)
                              (c-key i64) (c-val i64) (mh i64)
                              (pk (pvec f/DwChunkPageMeta)) (pv (pvec f/DwChunkPageMeta))
-                             (ci i64) (nc i64) (base i64) (span i64) (sums !f64-vec) (seen !u8-vec))
+                             (ci i64) (nc i64) (base i64) (hi i64) (sums !f64-vec) (seen !u8-vec))
                              -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !try)
     (if (fx>= ci nc)
       (let ((_u (fd-munmap mh)))
-        (dense-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val base span sums seen))
+        (dense-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val base hi sums seen))
       (match (read-i64-page-mmap mh (pvec-ref pk ci) nil)
         ((res/Err e) (let ((_u (fd-munmap mh))) (res/Err e)))
         ((res/Ok kv)
@@ -1010,17 +978,17 @@
             (if (not (fx= (i64-vec-len kv) (f64-vec-len vv)))
               (let ((_u (fd-munmap mh))) (res/Err (s/DwErrCorrupt "mismatched dense key/val chunk row counts")))
               (dense-acc-chunk sdir sc snames si step ns c-key c-val mh pk pv ci nc kv vv 0 (i64-vec-len kv)
-                               base span sums seen))))))))
+                               base hi sums seen))))))))
 
   ;; Accumulate all chunks of one stripe via lock-free fd-pread-u8 (zero mmap_lock on T>1!).
   (def- dense-stripe-chunks-pread ((sdir str) (sc s/DwSchema) (snames (pvec str)) (si i64) (step i64) (ns i64)
                                    (c-key i64) (c-val i64) (fd i64)
                                    (pk (pvec f/DwChunkPageMeta)) (pv (pvec f/DwChunkPageMeta))
-                                   (ci i64) (nc i64) (base i64) (span i64) (sums !f64-vec) (seen !u8-vec))
+                                   (ci i64) (nc i64) (base i64) (hi i64) (sums !f64-vec) (seen !u8-vec))
                                    -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !try)
     (if (fx>= ci nc)
       (let ((_c (fd-close fd)))
-        (dense-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val base span sums seen))
+        (dense-stripes-strided sdir sc snames (fx+ si step) step ns c-key c-val base hi sums seen))
       (match (read-i64-page-pread fd (pvec-ref pk ci) nil)
         ((res/Err e) (let ((_c (fd-close fd))) (res/Err e)))
         ((res/Ok kv)
@@ -1030,29 +998,29 @@
             (if (not (fx= (i64-vec-len kv) (f64-vec-len vv)))
               (let ((_c (fd-close fd))) (res/Err (s/DwErrCorrupt "mismatched pread dense key/val chunk row counts")))
               (dense-acc-chunk-pread sdir sc snames si step ns c-key c-val fd pk pv ci nc kv vv 0 (i64-vec-len kv)
-                                     base span sums seen))))))))
+                                     base hi sums seen))))))))
 
   ;; Tight inner loop for lock-free pread dense perfect-hash accumulation (100% certified affine FBIP!).
-  ;; Fails closed on any key outside [base..base+span-1] (stale/corrupt zone map)!
+  ;; Fails closed on any non-fixnum or out-of-range key outside [base..hi] (stale/corrupt zone map)!
   (def- dense-acc-chunk-pread ((sdir str) (sc s/DwSchema) (snames (pvec str)) (si i64) (step i64) (ns i64)
                                (c-key i64) (c-val i64) (fd i64) (pk (pvec f/DwChunkPageMeta)) (pv (pvec f/DwChunkPageMeta))
                                (ci i64) (nc i64) (kv i64-vec) (vv f64-vec) (i i64) (n i64)
-                               (base i64) (span i64) (sums !f64-vec) (seen !u8-vec))
+                               (base i64) (hi i64) (sums !f64-vec) (seen !u8-vec))
                                -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !try)
     (if (fx>= i n)
-      (dense-stripe-chunks-pread sdir sc snames si step ns c-key c-val fd pk pv (fx+ ci 1) nc base span sums seen)
+      (dense-stripe-chunks-pread sdir sc snames si step ns c-key c-val fd pk pv (fx+ ci 1) nc base hi sums seen)
       (let ((k (i64-vec-ref kv i)))
-        (if (or (< k base) (> k (fx+ base (fx- span 1))))
-          (let ((_c (fd-close fd)))
-            (res/Err (s/DwErrCorrupt "dense pread key outside stripe zone map bounds")))
+        (if (and (fixnump k) (fx>= k base) (fx<= k hi))
           (let ((idx (fx- k base)))
-            (dense-acc-chunk-pread sdir sc snames si step ns c-key c-val fd pk pv ci nc kv vv (fx+ i 1) n base span
+            (dense-acc-chunk-pread sdir sc snames si step ns c-key c-val fd pk pv ci nc kv vv (fx+ i 1) n base hi
                                    (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vv i)))
-                                   (u8-vec-set seen idx 1)))))))
+                                   (u8-vec-set seen idx 1)))
+          (let ((_c (fd-close fd)))
+            (res/Err (s/DwErrCorrupt "dense pread key outside stripe zone map bounds")))))))
 
   ;; Stream stripes [si, si+step, ...) into worker's dense (sums, seen) arrays (mmap for T=1, lock-free pread for T>1!).
   (def- dense-stripes-strided ((sdir str) (sc s/DwSchema) (snames (pvec str)) (si i64) (step i64) (ns i64)
-                               (c-key i64) (c-val i64) (base i64) (span i64) (sums !f64-vec) (seen !u8-vec)) -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !try)
+                               (c-key i64) (c-val i64) (base i64) (hi i64) (sums !f64-vec) (seen !u8-vec)) -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !try)
     (if (fx>= si ns)
       (res/Ok (cons sums seen))
       (let* ((spath (pjoin sdir (pvec-ref snames si)))
@@ -1072,74 +1040,66 @@
                      (let ((_c (fd-close fd))) (res/Err (s/DwErrCorrupt "mismatched dense key/val chunk counts"))))
                     ((fx> step 1)
                      (dense-stripe-chunks-pread sdir sc snames si step ns c-key c-val fd pk pv 0 (pvec-len pk)
-                                                base span sums seen))
+                                                base hi sums seen))
                     (t
                      (let* ((mh (fd-mmap-ro fd sz 0))
                             (_c (fd-close fd)))
                        (if (fx<= mh 0)
                          (res/Err (s/DwErrIo (cat "dense stream mmap failed: " spath)))
                          (dense-stripe-chunks sdir sc snames si step ns c-key c-val mh pk pv 0 (pvec-len pk)
-                                              base span sums seen)))))))))))))
+                                              base hi sums seen)))))))))))))
 
   ;; Bitwise OR u8-vec `src` into affine `dst`, then tail-call dense-recv-workers!
   (def- or-u8-into-recv ((src u8-vec) (dst !u8-vec) (i i64) (span i64)
-                         (rem i64) (sums f64-vec) (first-err (? s/DwErr))) -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!actors)
+                         (rem i64) (wpids (list (pid i64))) (sums f64-vec) (first-err (? s/DwErr)))
+                         -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!actors)
     (if (fx>= i span)
-      (dense-recv-workers rem t sums dst span first-err)
+      (dense-recv-workers rem wpids t sums dst span first-err)
       (or-u8-into-recv src (if (fx= (u8-vec-ref src i) 0) dst (u8-vec-set dst i 1))
-                       (fx+ i 1) span rem sums first-err)))
+                       (fx+ i 1) span rem wpids sums first-err)))
 
-  ;; Private tagged envelope isolating parallel dense group-topn fan-out from the caller's mailbox.
-  (struct DenseCoordMsg
+  ;; Private tagged envelope isolating parallel dense worker replies directly on the caller's mailbox (0 extra coord!).
+  (struct DenseWorkerMsg
     (wp (pid i64))
     (res (res/Result (pair f64-vec u8-vec) s/DwErr)))
 
-  ;; Spawn nw dense perfect-hash streaming workers (guarded by xa-try so no panic ever deadlocks or leaks leases!).
+  ;; Spawn nw dense perfect-hash streaming workers (runs outside xa-try so inline FBIP old-space writes stay fast!).
   (def- dense-spawn-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (w i64) (nw i64) (ns i64)
-                             (c-key i64) (c-val i64) (base i64) (span i64)
-                             (me (pid (res/Result (pair f64-vec u8-vec) s/DwErr)))) -> i64 (!fs !fs-ro !actors !try)
+                             (c-key i64) (c-val i64) (base i64) (hi i64) (span i64)
+                             (me (pid DenseWorkerMsg)) (acc (list (pid i64)))) -> (list (pid i64)) (!fs !fs-ro !actors !try)
     (if (fx>= w nw)
-      0
-      (let ((_p (spawn (lambda ((wid i64)) -> i64
-                         (let* ((r (match (res/from-try
-                                            (xa-try (lambda () -> (res/Result (pair f64-vec u8-vec) s/DwErr)
-                                                      (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base span
-                                                                             (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0)))))
-                                     ((res/Ok qr) qr)
-                                     ((res/Err msg) (res/Err (s/DwErrIo (cat "stream dense worker failed: " msg))))))
-                                (_s (send me r)))
-                           0))
-                       (list w))))
-        (dense-spawn-workers sdir sc snames (fx+ w 1) nw ns c-key c-val base span me))))
+      acc
+      (let ((p (spawn (lambda ((wid i64)) -> i64
+                        (let* ((r (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base hi
+                                                         (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0)))
+                               (_s (send me (make-denseworkermsg (self) r))))
+                          0))
+                      (list w))))
+        (dense-spawn-workers sdir sc snames (fx+ w 1) nw ns c-key c-val base hi span me (cons p acc)))))
 
-  ;; Merge ALL nw worker dense (sums . seen) arrays via native AVX2 f64-vec-add (draining all replies before returning Err!).
-  (def- dense-recv-workers ((rem i64) (has bool) (sums f64-vec) (seen !u8-vec) (span i64) (first-err (? s/DwErr)))
-                           -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!actors)
+  ;; Merge ALL nw worker dense (sums . seen) arrays via native AVX2 f64-vec-add selectively without disturbing caller mailbox!
+  (def- dense-recv-workers ((rem i64) (wpids (list (pid i64))) (has bool) (sums f64-vec) (seen !u8-vec) (span i64)
+                            (first-err (? s/DwErr))) -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!actors)
     (if (fx<= rem 0)
       (if (null first-err) (res/Ok (cons sums seen)) (res/Err first-err))
-      (match (recv)
-        ((res/Err e) (dense-recv-workers (fx- rem 1) has sums seen span (if (null first-err) e first-err)))
+      (match (recv-match
+               ((DenseWorkerMsg p r) :when (pid-in-list-p p wpids) r))
+        ((res/Err e) (dense-recv-workers (fx- rem 1) wpids has sums seen span (if (null first-err) e first-err)))
         ((res/Ok pr)
          (if (not (null first-err))
-           (dense-recv-workers (fx- rem 1) has sums seen span first-err)
+           (dense-recv-workers (fx- rem 1) wpids has sums seen span first-err)
            (let ((nsums (if (not has) (car pr) (f64-vec-add sums (car pr)))))
-             (or-u8-into-recv (cdr pr) seen 0 span (fx- rem 1) nsums first-err)))))))
+             (or-u8-into-recv (cdr pr) seen 0 span (fx- rem 1) wpids nsums first-err)))))))
 
-  ;; Run parallel dense group-topn fan-out/fan-in inside an ephemeral coordinator actor (caller mailbox isolated).
+  ;; Run parallel dense group-topn fan-out/fan-in directly from caller with private tagged selective receive (0 coord spawn!).
   (def- run-isolated-dense-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (nw i64) (ns i64)
-                                    (c-key i64) (c-val i64) (base i64) (span i64))
-                                    -> (res/Result (pair f64-vec u8-vec) s/DwErr) (!fs !fs-ro !actors !try)
-    (let* ((caller (self))
-           (coord (spawn (lambda ((_arg i64)) -> i64
-                           (let* ((me (self))
-                                  (_sp (dense-spawn-workers sdir sc snames 0 nw ns c-key c-val base span me))
-                                  (dr (dense-recv-workers nw nil (s/dw-make-f64-vec-mut 0 0.0)
-                                                          (u8-vec-make span 0) span nil))
-                                  (_s (send caller (make-densecoordmsg me dr))))
-                             0))
-                         (list 0))))
-      (recv-match
-        ((DenseCoordMsg p r) :when (equal p coord) r))))
+                                    (c-key i64) (c-val i64) (base i64) (hi i64) (span i64) (top-n i64))
+                                    -> (res/Result (list (pair i64 f64)) s/DwErr) (!fs !fs-ro !actors !try)
+    (let ((wpids (dense-spawn-workers sdir sc snames 0 nw ns c-key c-val base hi span (self) nil)))
+      (match (dense-recv-workers nw wpids nil (s/dw-make-f64-vec-mut 0 0.0) (u8-vec-make span 0) span nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (res/Ok (dense-topn-loop (car pr) (cdr pr) 0 span base top-n (s/dw-f64-ninf) 0 nil))))))
 
   ;; Insert (key . sum) into descending-by-sum Top-N sorted list using canonical DuckDB/PG float total order!
   (def- topn-insert ((k i64) (v f64) (xs (list (pair i64 f64))) (lim i64)) -> (list (pair i64 f64))
@@ -1151,7 +1111,7 @@
               (hk (car hd))
               (hv (cdr hd))
               (cmp (s/dw-f64-cmp-total v hv)))
-         (if (or (fx> cmp 0) (and (fx= cmp 0) (fx< k hk)))
+         (if (or (fx> cmp 0) (and (fx= cmp 0) (< k hk)))
            (cons (cons k v) (take-n xs (fx- lim 1)))
            (cons hd (topn-insert k v (cdr xs) (fx- lim 1))))))))
 
@@ -1306,22 +1266,24 @@
                                (if (fx= (vec-ref kb 0) 1)
                                  ;; Tier 1: Adaptive Dense Perfect-Hash (span <= 524,288) + AVX2 f64-vec-add merge!
                                  (let* ((base (vec-ref kb 1))
-                                        (span (fx+ (fx- (vec-ref kb 2) base) 1)))
+                                        (hi (vec-ref kb 2))
+                                        (span (fx+ (fx- hi base) 1)))
                                    (if (fx<= nw 1)
-                                     (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base span
+                                     (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base hi
                                                                    (s/dw-make-f64-vec-mut span 0.0) (u8-vec-make span 0))
                                        ((res/Err e) (res/Err e))
                                        ((res/Ok pr)
                                         (res/Ok (dense-topn-loop (car pr) (cdr pr) 0 span base top-n ninf 0 nil))))
-                                     (match (run-isolated-dense-workers sdir sc snames nw ns c-key c-val base span)
-                                       ((res/Err e) (res/Err e))
-                                       ((res/Ok pr)
-                                        (res/Ok (dense-topn-loop (car pr) (cdr pr) 0 span base top-n ninf 0 nil))))))
+                                     (run-isolated-dense-workers sdir sc snames nw ns c-key c-val base hi span top-n)))
                                  ;; Tier 2: Arbitrary sparse keys via native i64-vec-hash-sum!
-                                 (match (sparse-stripes-strided sdir sc snames 0 1 ns c-key c-val nil nil 0 524288)
-                                   ((res/Err e) (res/Err e))
-                                   ((res/Ok pr)
-                                    (res/Ok (pair-topn-loop (car pr) (cdr pr) 0 (i64-vec-len (car pr))
-                                                            top-n ninf 0 nil))))))))))))))
+                                 (match (res/from-try
+                                          (xa-try (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr)
+                                                    (match (sparse-stripes-strided sdir sc snames 0 1 ns c-key c-val nil nil 0 524288)
+                                                      ((res/Err e) (res/Err e))
+                                                      ((res/Ok pr)
+                                                       (res/Ok (pair-topn-loop (car pr) (cdr pr) 0 (i64-vec-len (car pr))
+                                                                               top-n ninf 0 nil)))))))
+                                   ((res/Ok r) r)
+                                   ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "streaming sparse topn failed: " msg)))))))))))))))
                 (_rel (if (fx= mode (f/LOCK-MODE-M2)) (st/dw-release-reader-lease lease) t)))
            res-topn))))))

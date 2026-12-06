@@ -5,9 +5,11 @@
 ;;; M1c AVX2 vs AArch64 portable edge-case parity.
 
 (import result :as res)
+(import exp.sh :as sh)
 (import exp.lz4 :as lz4)
 (import exp.db.types :as dbt)
 (import exp.db.store :as dbst)
+(import exp.db.dw_bridge :as dbdw)
 (import exp.dw.schema :as s)
 (import exp.dw.column :as c)
 (import exp.dw.format :as f)
@@ -115,11 +117,16 @@
                            ((res/Err (s/DwErrIo _)) t) (_ nil)))
          ;; dw-break-lock! on absent lock MUST return nil (not t!).
          (break-nil-ok (not (st/dw-break-lock! tdir)))
+         ;; Read-only 0444 stale lease file (simulating multi-user 0644 lease) MUST probe via O_RDONLY & unlink cleanly!
+         (ro-lp (pjoin (pjoin tdir "leases") "l_1_abcdef0123456789.flock"))
+         (_wro (bytes-write-file "" ro-lp 292))
+         (ro-lease-ok (and (res/ok-p (st/dw-vacuum-online! tdir 10))
+                           (null (sys-lstat ro-lp))))
          ;; Unlink failure (EISDIR on unreferenced stripe dir) MUST fail closed in vacuum.
          (_sd (sys-mkdir (pjoin (pjoin tdir "stripes") "s_99_0_0123456789abcdef.alndw")))
          (sweep-eisdir-rej (match (st/dw-vacuum-online! tdir 10)
                              ((res/Err (s/DwErrIo _)) t) (_ nil)))
-         ;; Non-ENOENT fd-open failure (EISDIR on lease entry) MUST fail closed AND preserve v_1!
+         ;; Non-regular lease entry (directory l_1_*.flock) MUST fail closed AND preserve v_1!
          (_ld (sys-mkdir (pjoin (pjoin tdir "leases") "l_1_0123456789abcdef.flock")))
          (lease-failclosed (match (st/dw-vacuum-online! tdir 0)
                              ((res/Err (s/DwErrIo _)) t) (_ nil)))
@@ -135,7 +142,7 @@
          (file-leases-rej (match (st/dw-upgrade-lock-mode! wdir tm1)
                             ((res/Err (s/DwErrIo _)) t) (_ nil))))
     (chk "r60-storage-syscall-and-lease-safety"
-         (and tmp-eisdir-rej break-nil-ok sweep-eisdir-rej lease-failclosed
+         (and tmp-eisdir-rej break-nil-ok ro-lease-ok sweep-eisdir-rej lease-failclosed
               v1-preserved bad-wh-rej file-leases-rej))))
 
 ;; Group 2: manifest duplicate stripe rejection, orphan staging cleanup, CDC lineage & M1 lease guards.
@@ -319,6 +326,53 @@
     (chk "r60-stream-q1-topn-and-mailbox"
          (and prune-ok nan-ok checks-ok topn-nan-ok mb-q1-ok mb-gt-ok mb-preserved))))
 
+;; Verify exact CDC coercions (DbInt -> f64, str <-> bytes) match baseline/column-builder without DwErrCdcGap,
+;; while lossy/incompatible coercions (int -> f32, f64 -> i64, bool -> f64, str -> i64, NULL NotNull) stay rejected.
+(def- test-htap-cdc-coercions ((wdir str) (ds1 dbst/DbSnap)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((btx (dbst/dbsnap-tx-id ds1))
+         (hp (match (cdc/dw-htap-durable-start wdir "ord_coerce" ds1 1 42 1 0)
+               ((res/Ok p) p) ((res/Err _) (error "hp-c"))))
+         ;; Native AlienDB TxnPut storing DbInt 7 into 'f64 amt column, followed by tx2 (must NOT hit DwErrCdcGap!).
+         (ops1 (list (dbst/TxnPut 1 2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 10) (dbt/DbInt 7))))))
+         (tx1 (dbdw/db-cdc-events->dw-tx-for-table btx (fx+ btx 1) 1 ops1))
+         (ops2 (list (dbst/TxnPut 1 3 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 10) (dbt/DbReal 3.0))))))
+         (tx2 (dbdw/db-cdc-events->dw-tx-for-table (fx+ btx 1) (fx+ btx 2) 1 ops2))
+         (p1-ok (match (cdc/dw-htap-durable-push-tx hp tx1) ((res/Ok v) (fx= v (fx+ btx 1))) (_ nil)))
+         (p2-ok (match (cdc/dw-htap-durable-push-tx hp tx2) ((res/Ok v) (fx= v (fx+ btx 2))) (_ nil)))
+         (agg-ok (match (cdc/dw-htap-durable-query-agg hp 1 2)
+                   ((res/Ok xs) (and (fx= (length xs) 1)
+                                     (match (cdr (car xs)) ((s/DwValF64 v) (f64= v 110.0)) (_ nil))))
+                   (_ nil)))
+         (_stop (cdc/dw-htap-durable-stop hp))
+         ;; Pure in-memory HtapView path accepts DbInt -> f64 identically.
+         (pure-ok (match (dbdw/htap-open ds1 1)
+                    ((res/Ok v0) (res/ok-p (dbdw/htap-apply-cdc-tx v0 tx1)))
+                    (_ nil)))
+         ;; Schema with i64, f64, f32, str-view, str-dict, bytes columns for exact vs lossy coercion matrix.
+         (msc (match (s/dw-make-schema "mix"
+                       (s/dw-pvec-from-list
+                         (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                               (s/make-dwcoldef "f64c" (s/DwF64) nil)
+                               (s/make-dwcoldef "f32c" (s/DwF32) nil)
+                               (s/make-dwcoldef "svc" (s/DwStrView) nil)
+                               (s/make-dwcoldef "sdc" (s/DwStrDict) nil)
+                               (s/make-dwcoldef "byc" (s/DwBytes) nil)))
+                       (s/dw-pvec-from-list (list 0)))
+                ((res/Ok x) x) ((res/Err _) (error "msc"))))
+         (ok-row (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 9) (s/DwValF32 1.5)
+                                            (s/DwValBytes "bv") (s/DwValBytes "bd") (s/DwValStr "sb"))))
+         (ok-tx (dwb/make-dwcdctx 0 1 (list (dwb/make-dwcdcevent 1 1 (dwb/CdcPut ok-row)))))
+         (bad-f32 (dwb/make-dwcdctx 0 1 (list (dwb/make-dwcdcevent 1 1
+                    (dwb/CdcPut (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValF64 1.0) (s/DwValI64 5)
+                                                           (s/DwValStr "a") (s/DwValStr "b") (s/DwValBytes "c"))))))))
+         (bad-i64 (dwb/make-dwcdctx 0 1 (list (dwb/make-dwcdcevent 1 1
+                    (dwb/CdcPut (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValBool t) (s/DwValF32 1.0)
+                                                           (s/DwValStr "a") (s/DwValStr "b") (s/DwValBytes "c"))))))))
+         (mat-ok (and (res/ok-p (dwb/dw-cdc-collapse-tx msc ok-tx))
+                      (match (dwb/dw-cdc-collapse-tx msc bad-f32) ((res/Err (s/DwErrTypeError _)) t) (_ nil))
+                      (match (dwb/dw-cdc-collapse-tx msc bad-i64) ((res/Err (s/DwErrTypeError _)) t) (_ nil)))))
+    (and p1-ok p2-ok agg-ok pure-ok mat-ok)))
+
 ;; Group 5: HTAP durable CDC actor duplicate replay, mailbox isolation, start validation & non-PK CDC row validation.
 (def- test-htap-cdc-regressions ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((dbsc (dbt/make-tableschema 1 "ord" 1 "id"
@@ -347,21 +401,24 @@
          (tx1 (dwb/make-dwcdctx btx (fx+ btx 1)
                 (list (dwb/make-dwcdcevent (fx+ btx 1) 1
                         (dwb/CdcPut (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 10) (s/DwValF64 50.0))))))))
+         ;; 3. Forged DwHtapReply + unrelated message queued in caller mailbox MUST both be ignored and preserved!
+         (_forged (send (self) (cdc/HtapOkTx 999)))
+         (_sent (send (self) 555123456))
          (p1 (cdc/dw-htap-durable-push-tx hp tx1))
          (p1-dup (cdc/dw-htap-durable-push-tx hp tx1))
          (fl-noop (cdc/dw-htap-durable-flush hp))
-         (dup-ok (and (res/ok-p p1) (res/ok-p p1-dup)
+         (dup-ok (and (match p1 ((res/Ok v) (fx= v (fx+ btx 1))) (_ nil))
+                      (res/ok-p p1-dup)
                       (match fl-noop ((res/Ok v) (fx= v 2)) (_ nil))
                       (match (cdc/dw-htap-durable-stats hp)
                         ((res/Ok st0) (and (fx= (cdc/dwhtapstats-manifest-ver st0) 2)
                                            (fx= (cdc/dwhtapstats-total-flushes st0) 1)
                                            (fx= (cdc/dwhtapstats-pending-txs st0) 0)))
                         (_ nil))))
-         ;; 3. Caller mailbox isolation across durable HTAP RPC clients!
-         (_sent (send (self) 555123456))
          (mb-st-ok (res/ok-p (cdc/dw-htap-durable-stats hp)))
          (mb-ag-ok (res/ok-p (cdc/dw-htap-durable-query-agg hp 1 2)))
          (mb-cn-ok (match (cdc/dw-htap-durable-query-count hp 1 10 10) ((res/Ok c) (fx= c 2)) (_ nil)))
+         (forged-kept (recv-match ((cdc/HtapOkTx v) (fx= v 999)) ((:after 200) nil)))
          (mb-kept (fx= (recv) 555123456))
          ;; 4. Non-PK NotNull / type-mismatch CdcPut MUST be rejected fail-closed!
          (hsc (match (st/dw-open-head-manifest (pjoin wdir "ord_r60") (f/LOCK-MODE-M2))
@@ -377,9 +434,11 @@
                          (match (dwb/dw-cdc-collapse-tx hsc bad-ty-tx)
                            ((res/Err (s/DwErrTypeError _)) t) (_ nil))
                          (res/err-p (cdc/dw-htap-durable-push-tx hp bad-ty-tx))))
-         (_stop (cdc/dw-htap-durable-stop hp)))
+         (_stop (cdc/dw-htap-durable-stop hp))
+         ;; 5. Exact coercions (DbInt -> f64, str <-> bytes) match baseline & column builder cleanly!
+         (coerce-ok (test-htap-cdc-coercions wdir ds1)))
     (chk "r60-htap-cdc-regressions"
-         (and bad-start-ok dup-ok mb-st-ok mb-ag-ok mb-cn-ok mb-kept nonpk-rej))))
+         (and bad-start-ok dup-ok mb-st-ok mb-ag-ok mb-cn-ok forged-kept mb-kept nonpk-rej coerce-ok))))
 
 ;; Populate i32-vec with INT32_MIN/MAX/-1/0/1 edges for M1c AVX2 vs portable parity.
 (def- fill-i32-edge ((v !i32-vec) (i i64) (n i64)) -> i32-vec
@@ -484,17 +543,17 @@
                    ((res/Err (s/DwErrCorrupt _)) t) (_ nil))))
     (chk "r60-stream-stale-zonemap-failclosed" (and t1-rej t2-rej))))
 
-;; Run all 7 Round-60 adversarial regression suites and exit 0 iff every group passes.
-(def main () -> i64 (!io !fs !fs-ro !actors !try)
-  (let* ((wdir (cat "/tmp/alien_dw_r60_" (str (sys-time-ns))))
-         (_mk (sys-mkdir wdir))
-         (p1 (test-storage-syscall-and-lease-safety wdir))
-         (p2 (test-storage-manifest-hygiene wdir))
-         (p3 (test-format-hostile-alndw1))
-         (p4 (test-stream-q1-and-topn wdir))
-         (p4b (test-stream-stale-zonemap wdir))
-         (p5 (test-htap-cdc-regressions wdir))
-         (p6 (test-m1c-simd-edges))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 p6))))))))
-    (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 7 PASS")
-    (if (fx= tot 7) 0 1)))
+;; Run all 7 Round-60 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
+(def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (sh/with-temp-dir "alien_dw_r60"
+    (lambda ((wdir str)) -> i64
+      (let* ((p1 (test-storage-syscall-and-lease-safety wdir))
+             (p2 (test-storage-manifest-hygiene wdir))
+             (p3 (test-format-hostile-alndw1))
+             (p4 (test-stream-q1-and-topn wdir))
+             (p4b (test-stream-stale-zonemap wdir))
+             (p5 (test-htap-cdc-regressions wdir))
+             (p6 (test-m1c-simd-edges))
+             (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p4b (fx+ p5 p6))))))))
+        (print "ALIEN-DW R60 REGRESSION SUITE:" tot "/ 7 PASS")
+        (if (fx= tot 7) 0 1)))))
