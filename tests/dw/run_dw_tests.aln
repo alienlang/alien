@@ -12,6 +12,8 @@
 
 (import result)
 (import exp.crypto)
+(import exp.db.types)
+(import exp.db.store)
 (import exp.dw.schema)
 (import exp.dw.column)
 (import exp.dw.format)
@@ -21,6 +23,7 @@
 (import exp.dw.exec_agg)
 (import exp.dw.exec_join)
 (import exp.dw.exec_par)
+(import exp.dw.exec_stream)
 (import exp.dw.ref_eval)
 (import exp.dw.storage)
 (import exp.dw.sql_parser)
@@ -28,6 +31,7 @@
 (import exp.dw.codec_csv)
 (import exp.dw.ml_bridge)
 (import exp.dw.db_bridge)
+(import exp.dw.db_cdc_actor)
 (import exp.dw.verify_dw)
 
 ;; Compile-time staged table & queries for differential parity against vectorized & ref_eval.
@@ -865,7 +869,213 @@
            (and crc-ok btv-ok mmap-ok flt-ok mask-ok vecop-ok hash-ok lz4-ok
                 fix61-ok pk-neg-trapped ma-exact-ok))))
 
-;; Run all M1a+M1b+M1c verification suites and exit 0 iff every suite passes.
+;; Helper: build one synthetic 4-column stripe (ts, uid, reg, amt, qty) with shifted ts/uid/reg for M2a tests.
+(def- m2a-make-stripe ((sbbf-t i64-vec) (sc exp.dw.schema/DwSchema) (base-ts i64) (reg-val i64) (n i64)
+                       (i i64) (acc (pvec (pvec exp.dw.schema/DwVal)))) -> exp.dw.column/DwStripe
+  (if (fx>= i n)
+    (pvec-ref (exp.dw.column/dwtable-stripes (exp.dw.column/dw-build-table-from-rows sbbf-t sc acc 0)) 0)
+    (let ((row (exp.dw.schema/dw-pvec-from-list
+                 (list (exp.dw.schema/DwValI64 (fx+ base-ts i))
+                       (exp.dw.schema/DwValI64 (fxmod i 10))
+                       (exp.dw.schema/DwValI32 reg-val)
+                       (exp.dw.schema/DwValF64 (f64+ 10.0 (f64 (fxmod i 5))))
+                       (exp.dw.schema/DwValI32 2)))))
+      (m2a-make-stripe sbbf-t sc base-ts reg-val n (fx+ i 1) (pvec-push acc row)))))
+
+;; Helper: spawn 4 concurrent M2 writers racing dw-commit-append-codec! onto the same table under fd-flock.
+(def- m2a-spawn-writers ((wdir str) (tdir str) (st exp.dw.column/DwStripe) (k i64) (me (pid i64))) -> i64
+                        (!fs !fs-ro !io !actors !try)
+  (if (fx<= k 0)
+    0
+    (let ((_p (spawn (lambda ((id i64)) -> i64
+                       (let* ((ok (match (exp.dw.storage/dw-commit-append-codec! wdir tdir
+                                           (exp.dw.format/LOCK-MODE-M2) -1
+                                           (exp.dw.schema/dw-pvec-from-list (list st))
+                                           (exp.dw.format/CODEC-LZ4))
+                                    ((result/Ok v) (if (fx> v 0) 1 0))
+                                    ((result/Err _) 0)))
+                              (_s (send me ok)))
+                         id))
+                     (list k))))
+      (m2a-spawn-writers wdir tdir st (fx- k 1) me))))
+
+;; Collect k writer completion flags.
+(def- m2a-recv-sum ((k i64) (acc i64)) -> i64 (!actors)
+  (if (fx<= k 0) acc (m2a-recv-sum (fx- k 1) (fx+ acc (recv)))))
+
+;; Helper: sum all numeric DwVal values in a (list (pair DwVal DwVal)).
+(def- m2a-sum-pairs ((xs (list (pair exp.dw.schema/DwVal exp.dw.schema/DwVal))) (acc f64)) -> f64
+  (if (null xs)
+    acc
+    (let ((v (match (cdr (car xs))
+               ((exp.dw.schema/DwValF64 x) x)
+               ((exp.dw.schema/DwValI64 x) (f64 x))
+               (_ 0.0))))
+      (m2a-sum-pairs (cdr xs) (f64+ acc v)))))
+
+;; Suite 11: Wave 2 (M2a) multi-writer ALNDWC1 (upgrade M1->M2, online reader-lease vacuum,
+;; crash-injection orphan tmp/stale lease cleanup, 4-writer fd-flock race, out-of-core mmap &
+;; persistent io_uring streaming queries, and live Zero-ETL AlienDB HTAP durable CDC actor).
+(def- test-m2a-multiwriter-vacuum-stream-htap () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
+         (wdir (cat "/tmp/alien_dw_m2a_" (str (sys-time-ns))))
+         (_mk (sys-mkdir wdir))
+         (sc (match (exp.dw.schema/dw-make-schema "m2a_ev"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "ts" (exp.dw.schema/DwI64) nil)
+                              (exp.dw.schema/make-dwcoldef "uid" (exp.dw.schema/DwI64) nil)
+                              (exp.dw.schema/make-dwcoldef "reg" (exp.dw.schema/DwI32) nil)
+                              (exp.dw.schema/make-dwcoldef "amt" (exp.dw.schema/DwF64) nil)
+                              (exp.dw.schema/make-dwcoldef "qty" (exp.dw.schema/DwI32) nil)))
+                      (pvec-empty))
+               ((result/Ok x) x) ((result/Err _) (error "m2a sc"))))
+         (st-a (m2a-make-stripe sbbf-t sc 1000 1 100 0 (pvec-empty)))
+         (st-b (m2a-make-stripe sbbf-t sc 5000 2 100 0 (pvec-empty)))
+         (tdir (cat wdir "/events_m2"))
+         ;; 1. Create M1 table -> commit v1 -> fenced upgrade M1->M2 -> reject M1 commit -> accept M2 LZ4 commit!
+         (_c1 (exp.dw.storage/dw-create-table! wdir "events_m2" sc (exp.dw.format/LOCK-MODE-M1)))
+         (v1 (match (exp.dw.storage/dw-commit-append! wdir tdir (exp.dw.format/LOCK-MODE-M1) 0
+                      (exp.dw.schema/dw-pvec-from-list (list st-a)) nil)
+               ((result/Ok v) v) ((result/Err _) -1)))
+         (ep2 (match (exp.dw.storage/dw-upgrade-lock-mode! wdir tdir)
+                ((result/Ok ep) ep) ((result/Err _) -1)))
+         (m1-rej (match (exp.dw.storage/dw-commit-append! wdir tdir (exp.dw.format/LOCK-MODE-M1) 1
+                          (exp.dw.schema/dw-pvec-from-list (list st-b)) nil)
+                   ((result/Err (exp.dw.schema/DwErrModeMismatch _)) t) (_ nil)))
+         (v2 (match (exp.dw.storage/dw-commit-append-codec! wdir tdir (exp.dw.format/LOCK-MODE-M2) 1
+                      (exp.dw.schema/dw-pvec-from-list (list st-b)) (exp.dw.format/CODEC-LZ4))
+               ((result/Ok v) v) ((result/Err _) -1)))
+         (v3 (match (exp.dw.storage/dw-commit-append-codec! wdir tdir (exp.dw.format/LOCK-MODE-M2) 2
+                      (exp.dw.schema/dw-pvec-from-list (list st-a)) (exp.dw.format/CODEC-NONE))
+               ((result/Ok v) v) ((result/Err _) -1)))
+         (upgrade-ok (and (fx= v1 1) (fx= ep2 2) m1-rej (fx= v2 2) (fx= v3 3)))
+         ;; 2. Crash-injection: plant orphan *.tmp files, stale CURRENT=v1, stale dead lease l_0_*.flock!
+         (_t1 (write-file (cat tdir "/stripes/s_99_0_deadbeef01234567.tmp") "orphan"))
+         (_t2 (write-file (cat tdir "/snapshots/v_99.deadbeef01234567.tmp") "orphan"))
+         (_l0 (write-file (cat tdir "/leases/l_0_deadbeef01234567.flock") ""))
+         (_sc (write-file (cat tdir "/CURRENT") (exp.dw.format/dw-current-encode 1)))
+         (cleaned (match (exp.dw.storage/dw-cleanup-orphan-tmps! tdir (exp.dw.format/LOCK-MODE-M2))
+                    ((result/Ok k) k) ((result/Err _) -1)))
+         ;; 3. Concurrent online reader leases (2 simultaneous leases on v1!): release one -> vacuum MUST keep v1!
+         ;; Release the second -> vacuum expires v1 cleanly!
+         (lease1a (match (exp.dw.storage/dw-acquire-reader-lease tdir 1)
+                    ((result/Ok l) l) ((result/Err _) (error "lease1a"))))
+         (lease1b (match (exp.dw.storage/dw-acquire-reader-lease tdir 1)
+                    ((result/Ok l) l) ((result/Err _) (error "lease1b"))))
+         (_rel1a (exp.dw.storage/dw-release-reader-lease lease1a))
+         (_vac1 (exp.dw.storage/dw-vacuum-online! tdir 0))
+         (v1-kept (result/ok-p (exp.dw.storage/dw-open-table-version tdir (exp.dw.format/LOCK-MODE-M2) 1)))
+         (v0-gone (result/err-p (exp.dw.storage/dw-open-manifest tdir 0)))
+         (_rel1b (exp.dw.storage/dw-release-reader-lease lease1b))
+         (_vac2 (exp.dw.storage/dw-vacuum-online! tdir 0))
+         (v1-now-gone (result/err-p (exp.dw.storage/dw-open-manifest tdir 1)))
+         (lease-ok (and (fx= cleaned 2) (not (equal (exp.dw.storage/dwreaderlease-path lease1a)
+                                                    (exp.dw.storage/dwreaderlease-path lease1b)))
+                        v1-kept v0-gone v1-now-gone
+                        (result/ok-p (exp.dw.storage/dw-verify-table! tdir))))
+         ;; 4. Out-of-core streaming Q1 (mmap T=1, mmap T=4, persistent io_uring!) & group-topn (T=1, T=4)!
+         ;; Table at v3 has 3 stripes: st-a (ts 1000..1099, reg=1), st-b (ts 5000..5099, reg=2, PRUNED!), st-a (reg=1).
+         (q1-m1 (match (exp.dw.exec_stream/dw-stream-q1-mmap tdir (exp.dw.format/LOCK-MODE-M2)
+                         0 2 3 4 1000 1099 1 12.0 1)
+                  ((result/Ok r) r) ((result/Err e) (error (cat "q1-m1: " (exp.dw.schema/dw-err-msg e))))))
+         (q1-m4 (match (exp.dw.exec_stream/dw-stream-q1-mmap tdir (exp.dw.format/LOCK-MODE-M2)
+                         0 2 3 4 1000 1099 1 12.0 4)
+                  ((result/Ok r) r) ((result/Err _) (error "q1-m4"))))
+         (q1-ur (match (exp.dw.exec_stream/dw-stream-q1-uring tdir (exp.dw.format/LOCK-MODE-M2)
+                         0 2 3 4 1000 1099 1 12.0)
+                  ((result/Ok r) r) ((result/Err _) (error "q1-ur"))))
+         ;; Each st-a has 60 rows with amt >= 12.0 (12, 13, 14 -> avg 13.0, sum = 780.0, qty = 120); 2 st-a -> 120, 1560.0, 240!
+         (gt-1 (match (exp.dw.exec_stream/dw-stream-group-topn-mmap tdir (exp.dw.format/LOCK-MODE-M2) 1 3 5 1)
+                 ((result/Ok xs) xs) ((result/Err _) nil)))
+         (gt-4 (match (exp.dw.exec_stream/dw-stream-group-topn-mmap tdir (exp.dw.format/LOCK-MODE-M2) 1 3 5 4)
+                 ((result/Ok xs) xs) ((result/Err _) nil)))
+         (gt-0-ok (match (exp.dw.exec_stream/dw-stream-group-topn-mmap tdir (exp.dw.format/LOCK-MODE-M2) 1 3 0 1)
+                    ((result/Ok xs) (null xs)) ((result/Err _) nil)))
+         (q1-ver-ok (match (exp.dw.exec_stream/dw-stream-q1-mmap-verified tdir (exp.dw.format/LOCK-MODE-M2)
+                             0 2 3 4 1000 1099 1 12.0 2)
+                      ((result/Ok r) (fx= (exp.dw.exec_stream/dwstreamq1res-cnt r) 120))
+                      ((result/Err _) nil)))
+         (stream-ok (and (fx= (exp.dw.exec_stream/dwstreamq1res-cnt q1-m1) 120)
+                         (f64= (exp.dw.exec_stream/dwstreamq1res-sum-amt q1-m1) 1560.0)
+                         (fx= (exp.dw.exec_stream/dwstreamq1res-sum-qty q1-m1) 240)
+                         (fx= (exp.dw.exec_stream/dwstreamq1res-stripes-pruned q1-m1) 1)
+                         (fx= (exp.dw.exec_stream/dwstreamq1res-cnt q1-m4) 120)
+                         (fx= (exp.dw.exec_stream/dwstreamq1res-cnt q1-ur) 120)
+                         (f64= (exp.dw.exec_stream/dwstreamq1res-sum-amt q1-ur) 1560.0)
+                         (fx= (length gt-1) 5) (equal gt-1 gt-4) gt-0-ok q1-ver-ok))
+         ;; 5. 4 concurrent M2 fd-flock writers racing commits onto tdir -> all 4 commit cleanly (v3 -> v7)!
+         (me (self))
+         (_sw (m2a-spawn-writers wdir tdir st-b 4 me))
+         (w-ok (m2a-recv-sum 4 0))
+         (v-after (match (exp.dw.storage/dw-verify-table! tdir)
+                    ((result/Ok v) v) ((result/Err _) -1)))
+         (par-wr-ok (and (fx= w-ok 4) (fx= v-after 7)))
+         ;; 6. Live Zero-ETL AlienDB HTAP durable CDC actor (baseline -> live Put/Update/Del -> query -> M2 flush)!
+         (dbsc (exp.db.types/make-tableschema 1 "orders_htap" 1 "id"
+                 (list (exp.db.types/make-coldef "id" 'i64 nil "")
+                       (exp.db.types/make-coldef "grp" 'i64 nil "")
+                       (exp.db.types/make-coldef "amt" 'f64 nil ""))
+                 nil 'sync))
+         (st0 (match (exp.db.store/db-create-table (exp.db.store/db-empty-snap "dw-htap-uuid") dbsc)
+                ((result/Ok s1) s1) ((result/Err _) (error "db-create"))))
+         (st1 (match (exp.db.store/db-snap-put st0 1 (exp.db.types/make-dbrow 1
+                       (vec (exp.db.types/DbInt 1) (exp.db.types/DbInt 10) (exp.db.types/DbReal 100.0))))
+                ((result/Ok s2) s2) ((result/Err _) (error "db-put1"))))
+         (snap0 (match (exp.db.store/db-snap-put st1 1 (exp.db.types/make-dbrow 2
+                         (vec (exp.db.types/DbInt 2) (exp.db.types/DbInt 10) (exp.db.types/DbReal 50.0))))
+                  ((result/Ok s3) s3) ((result/Err _) (error "db-put2"))))
+         (btx (exp.db.store/dbsnap-tx-id snap0))
+         (htap-pid (match (exp.dw.db_cdc_actor/dw-htap-durable-start wdir "orders_htap" snap0 1 42 1 10)
+                     ((result/Ok p) p) ((result/Err _) (error "htap-start"))))
+         ;; Live CDC tx: insert id=3 (grp=20, amt=25.0) AND update id=1 (grp=10, amt=200.0) in one tx!
+         (tx1 (exp.dw.db_bridge/make-dwcdctx btx (fx+ btx 1)
+                (list (exp.dw.db_bridge/make-dwcdcevent (fx+ btx 1) 1
+                        (exp.dw.db_bridge/CdcPut (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/DwValI64 3) (exp.dw.schema/DwValI64 20) (exp.dw.schema/DwValF64 25.0)))))
+                      (exp.dw.db_bridge/make-dwcdcevent (fx+ btx 1) 2
+                        (exp.dw.db_bridge/CdcPut (exp.dw.schema/dw-pvec-from-list
+                          (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValF64 200.0))))))))
+         (p-tx1 (exp.dw.db_cdc_actor/dw-htap-durable-push-tx htap-pid tx1))
+         ;; Total across live HTAP view MUST be: id=1 (200) + id=2 (50) + id=3 (25) = 275.0, count = 3!
+         (q-agg (match (exp.dw.db_cdc_actor/dw-htap-durable-query-agg htap-pid 1 2)
+                  ((result/Ok rs) (m2a-sum-pairs rs 0.0)) ((result/Err _) -1.0)))
+         (q-cnt (match (exp.dw.db_cdc_actor/dw-htap-durable-query-count htap-pid 1 10 20)
+                  ((result/Ok c) c) ((result/Err _) -1)))
+         (fl-ver (match (exp.dw.db_cdc_actor/dw-htap-durable-flush htap-pid)
+                   ((result/Ok v) v) ((result/Err _) -1)))
+         ;; C1/C2 regression: persisted ALNDWC1 table MUST have EXACTLY 3 rows (zero baseline duplication!),
+         ;; a no-op flush with 0 pending txs keeps version=2, and deleting id=2 + flushing yields EXACTLY 2 rows!
+         (disk-r1 (match (exp.dw.storage/dw-open-table (cat wdir "/orders_htap") (exp.dw.format/LOCK-MODE-M2))
+                    ((result/Ok dt) (exp.dw.column/dwtable-total-rows dt)) ((result/Err _) -1)))
+         (fl-noop (match (exp.dw.db_cdc_actor/dw-htap-durable-flush htap-pid)
+                    ((result/Ok v) v) ((result/Err _) -1)))
+         (htap-sc (match (exp.dw.storage/dw-open-head-manifest (cat wdir "/orders_htap") (exp.dw.format/LOCK-MODE-M2))
+                    ((result/Ok m) (exp.dw.format/dwmanifest-schema m)) ((result/Err _) (error "htap-sc"))))
+         (pk2 (match (exp.dw.format/dw-pk-encode-canonical htap-sc
+                       (exp.dw.schema/dw-pvec-from-list
+                         (list (exp.dw.schema/DwValI64 2) (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValF64 50.0))))
+                ((result/Ok b) b) ((result/Err _) (error "pk2"))))
+         (tx2 (exp.dw.db_bridge/make-dwcdctx (fx+ btx 1) (fx+ btx 2)
+                (list (exp.dw.db_bridge/make-dwcdcevent (fx+ btx 2) 1 (exp.dw.db_bridge/CdcDel pk2)))))
+         (_p2 (exp.dw.db_cdc_actor/dw-htap-durable-push-tx htap-pid tx2))
+         (fl-ver2 (match (exp.dw.db_cdc_actor/dw-htap-durable-flush htap-pid)
+                    ((result/Ok v) v) ((result/Err _) -1)))
+         (disk-r2 (match (exp.dw.storage/dw-open-table (cat wdir "/orders_htap") (exp.dw.format/LOCK-MODE-M2))
+                    ((result/Ok dt) (exp.dw.column/dwtable-total-rows dt)) ((result/Err _) -1)))
+         ;; M-R4 regression: verify base row id=1 (updated amt=200.0) + inserted id=3 (amt=25.0) = 225.0 survived!
+         (q-agg2 (match (exp.dw.db_cdc_actor/dw-htap-durable-query-agg htap-pid 1 2)
+                   ((result/Ok rs) (m2a-sum-pairs rs 0.0)) ((result/Err _) -1.0)))
+         (_stop (exp.dw.db_cdc_actor/dw-htap-durable-stop htap-pid))
+         (m-htap (match (exp.dw.storage/dw-open-head-manifest (cat wdir "/orders_htap") (exp.dw.format/LOCK-MODE-M2))
+                   ((result/Ok m) (exp.dw.format/dwmanifest-last-tx-id m)) ((result/Err _) -1)))
+         (htap-ok (and (result/ok-p p-tx1) (f64= q-agg 275.0) (fx= q-cnt 3)
+                       (fx= fl-ver 2) (fx= disk-r1 3) (fx= fl-noop 2)
+                       (fx= fl-ver2 3) (fx= disk-r2 2) (f64= q-agg2 225.0) (fx= m-htap (fx+ btx 2))
+                       (result/ok-p (exp.dw.storage/dw-verify-table! (cat wdir "/orders_htap"))))))
+    (check "m2a-multiwriter-vacuum-stream-htap"
+           (and upgrade-ok lease-ok stream-ok par-wr-ok htap-ok))))
+
+;; Run all M1a+M1b+M1c+M2a verification suites and exit 0 iff every suite passes.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((p1 (test-sbbf-and-crc))
          (p2 (test-arithmetic))
@@ -877,6 +1087,7 @@
          (p8 (test-adversarial-regressions))
          (p9 (test-m1b-compiler-and-fallbacks))
          (p10 (test-m1c-runtime-and-lz4))
-         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 p10)))))))))))
-    (print "ALIEN-DW M1a+M1b+M1c TEST SUITE:" tot "/ 10 PASS")
-    (if (fx= tot 10) 0 1)))
+         (p11 (test-m2a-multiwriter-vacuum-stream-htap))
+         (tot (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fx+ p6 (fx+ p7 (fx+ p8 (fx+ p9 (fx+ p10 p11))))))))))))
+    (print "ALIEN-DW M1a+M1b+M1c+M2a TEST SUITE:" tot "/ 11 PASS")
+    (if (fx= tot 11) 0 1)))
