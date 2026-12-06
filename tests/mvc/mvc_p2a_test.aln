@@ -943,6 +943,36 @@
       (chk "r64-poison-in-dlq" (match pdlq ((res/Ok ds) (fx= (len ds) 1)) ((res/Err _) nil)))
       (chk "r64-stop" _stop))))
 
+;; R64: a lease longer than 2^40 ms is rejected on claim, renew and the idle fast path instead of wrapping its
+;; deadline negative (instantly reclaimable by a second worker while the first can never complete).
+(def- test-r64-lease-bound () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "8899001122334455" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700008000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+         (huge 1152921504606846975)
+         (idle-huge (job/job-claim-next! repo "leaseq" huge))
+         (_e (job/enqueue-job! repo (must-ji "leaseq" "long" "l" "" 3 1000)))
+         (busy-huge (job/job-claim-next! repo "leaseq" huge))
+         (max-ok (job/job-claim-next! repo "leaseq" 1099511627776))
+         (j (match max-ok ((res/Ok x) x) ((res/Err _) nil)))
+         (jid (if (null j) 0 (job/mvcjob-id j)))
+         (ep (if (null j) 0 (job/mvcjob-lease-epoch j)))
+         (again (job/job-claim-next! repo "leaseq" 100))
+         (renew-huge (job/job-renew-lease! repo jid ep huge))
+         (renew-ok (job/job-renew-lease! repo jid ep 100))
+         (done (job/job-complete! repo jid ep))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r64-lease-huge-idle-rejected" (match idle-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-huge-claim-rejected" (match busy-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-max-claimed"
+        (and (claimed-name-p max-ok "long" 1) (not (null j)) (fx= (job/mvcjob-lease-until-unix-ms j) 1099511632776)))
+      (chk "r64-lease-max-not-reclaimable" (match again ((res/Ok x) (null x)) ((res/Err _) nil)))
+      (chk "r64-lease-huge-renew-rejected" (match renew-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-renew-ok" (res/ok-p renew-ok))
+      (chk "r64-lease-complete-ok" (res/ok-p done))
+      (chk "r64-lease-stop" _stop))))
+
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
   (if (and (test-migrations-core)
            (test-migrations-disk-reopen)
@@ -957,6 +987,7 @@
            (test-audit-heartbeat-cron-and-lease)
            (test-audit-medium7-fk-and-sys-guard)
            (test-audit-r2-wall-clock-and-composite-idx)
-           (test-r64-expired-lease-not-starved))
+           (test-r64-expired-lease-not-starved)
+           (test-r64-lease-bound))
     42
     1))
