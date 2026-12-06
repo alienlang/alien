@@ -2925,6 +2925,11 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/spice/run.aln",
 		"bench/quant/alien_arm.aln",
 		"bench/quant/run.aln",
+		"bench/html5/alien_arm.aln",
+		"bench/html5/run.aln",
+		"bench/jsonschema/run.aln",
+		"bench/jsonschema/alien_arm.aln",
+		"bench/jsonschema/fixtures.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -3157,6 +3162,12 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_quant_test.aln",
 		"tests/exp_quant_hostile_test.aln",
 		"tests/exp_quant_regress_test.aln",
+		"tests/exp_html5_test.aln",
+		"tests/exp_html5_hostile_test.aln",
+		"tests/exp_html5_regress_test.aln",
+		"tests/exp_jsonschema_test.aln",
+		"tests/exp_jsonschema_hostile_test.aln",
+		"tests/exp_jsonschema_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -4083,6 +4094,22 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
+			"exp-quant-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"quant"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-html5-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"html5"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-prob-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prob"}),
@@ -4094,6 +4121,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-quant-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"quant"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-jsonschema-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"jsonschema"}),
 			envS,
 			wd,
 			nil,
