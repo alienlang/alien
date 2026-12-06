@@ -18,6 +18,8 @@
  *     [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>]
  */
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -246,6 +248,7 @@ static int json_req_pos(const char *s, const char *e, const char *k, double *out
 
 /* --- Drawing primitives --- */
 static void blit_resized(Image *dst, const Image *src, int dx, int dy, int dw, int dh) {
+    if (dw <= 0 || dh <= 0 || src->w <= 0 || src->h <= 0) return;
     for (int y = 0; y < dh; ++y) {
         int ty = dy + y;
         if (ty < 0 || ty >= dst->h) continue;
@@ -575,8 +578,9 @@ static uint16_t ht_val[HT_SIZE];
 static void gif_write_lzw_rect(FILE *f, const uint8_t *buf, int stride,
                                int sx, int sy, int dx, int dy, int rw, int rh,
                                int delay_cs, int has_trans, uint8_t trans_idx) {
+    int d_cs = delay_cs < 0 ? 0 : (delay_cs > 65535 ? 65535 : delay_cs);
     uint8_t gce[8] = {0x21, 0xF9, 0x04, (uint8_t)(has_trans ? 0x05 : 0x04),
-                      (uint8_t)(delay_cs & 0xFF), (uint8_t)((delay_cs >> 8) & 0xFF),
+                      (uint8_t)(d_cs & 0xFF), (uint8_t)((d_cs >> 8) & 0xFF),
                       has_trans ? trans_idx : 0x00, 0x00};
     fwrite(gce, 1, 8, f);
     fputc(0x2C, f);
@@ -1374,7 +1378,8 @@ static int gif_dec_next_frame(GifDecoder *dec) {
             if (label == 0xF9) {
                 if (dec->pos >= dec->size) return -1;
                 uint8_t bsz = dec->data[dec->pos++];
-                if (bsz == 4 && dec->pos + 4 <= dec->size) {
+                if (bsz == 0 || (size_t)bsz > dec->size - dec->pos) return -1;
+                if (bsz == 4) {
                     uint8_t g_packed = dec->data[dec->pos];
                     gce_disposal = (g_packed >> 2) & 7;
                     gce_has_trans = g_packed & 1;
@@ -1382,17 +1387,19 @@ static int gif_dec_next_frame(GifDecoder *dec) {
                     gce_trans_idx = dec->data[dec->pos + 3];
                 }
                 dec->pos += bsz;
-                while (dec->pos < dec->size) {
+                for (;;) {
+                    if (dec->pos >= dec->size) return -1;
                     uint8_t s = dec->data[dec->pos++];
                     if (s == 0) break;
-                    if (dec->pos + s > dec->size) return -1;
+                    if ((size_t)s > dec->size - dec->pos) return -1;
                     dec->pos += s;
                 }
             } else {
-                while (dec->pos < dec->size) {
+                for (;;) {
+                    if (dec->pos >= dec->size) return -1;
                     uint8_t s = dec->data[dec->pos++];
                     if (s == 0) break;
-                    if (dec->pos + s > dec->size) return -1;
+                    if ((size_t)s > dec->size - dec->pos) return -1;
                     dec->pos += s;
                 }
             }
@@ -1476,6 +1483,7 @@ static int gif_dec_next_frame(GifDecoder *dec) {
 /* --- Fractional area resampling (clean downscaling with zero Moire) --- */
 static void blit_area(Image *dst, const uint8_t *src_rgb, int sw, int sh,
                       int dx, int dy, int dw, int dh) {
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
     if (dw == sw && dh == sh) {
         for (int y = 0; y < dh; ++y) {
             int ty = dy + y;
@@ -1543,19 +1551,19 @@ typedef struct {
     uint64_t *qr, *qg, *qb;
 } ColorHist;
 
-static int hist_init(ColorHist *h) {
-    memset(h, 0, sizeof(*h));
-    h->keys = malloc(HIST_CAP * sizeof(uint32_t));
-    h->counts = calloc(HIST_CAP, sizeof(uint64_t));
-    if (!h->keys || !h->counts) { free(h->keys); free(h->counts); return -1; }
-    memset(h->keys, 0xFF, HIST_CAP * sizeof(uint32_t));
-    return 0;
-}
-
 static void hist_free(ColorHist *h) {
     free(h->keys); free(h->counts);
     free(h->qcnt); free(h->qr); free(h->qg); free(h->qb);
     memset(h, 0, sizeof(*h));
+}
+
+static int hist_init(ColorHist *h) {
+    memset(h, 0, sizeof(*h));
+    h->keys = malloc(HIST_CAP * sizeof(uint32_t));
+    h->counts = calloc(HIST_CAP, sizeof(uint64_t));
+    if (!h->keys || !h->counts) { hist_free(h); return -1; }
+    memset(h->keys, 0xFF, HIST_CAP * sizeof(uint32_t));
+    return 0;
 }
 
 static int hist_switch_quantized(ColorHist *h) {
@@ -1563,7 +1571,13 @@ static int hist_switch_quantized(ColorHist *h) {
     h->qr = calloc(HIST6_CAP, sizeof(uint64_t));
     h->qg = calloc(HIST6_CAP, sizeof(uint64_t));
     h->qb = calloc(HIST6_CAP, sizeof(uint64_t));
-    if (!h->qcnt || !h->qr || !h->qg || !h->qb) return -1;
+    if (!h->qcnt || !h->qr || !h->qg || !h->qb) {
+        free(h->qcnt); h->qcnt = NULL;
+        free(h->qr);   h->qr = NULL;
+        free(h->qg);   h->qg = NULL;
+        free(h->qb);   h->qb = NULL;
+        return -1;
+    }
     for (int i = 0; i < HIST_CAP; ++i) {
         if (h->keys[i] != 0xFFFFFFFFu && h->counts[i] > 0) {
             uint32_t k = h->keys[i];
@@ -1874,53 +1888,116 @@ static void gif_delta_frame_trans(FILE *f, uint8_t *cur, uint8_t *prev, uint8_t 
     gif_write_lzw_rect(f, delta_buf, rw, 0, 0, x0, y0, rw, rh, delay_cs, 1, 255);
 }
 
+static int parse_int_range(const char *s, int lo, int hi, int *out) {
+    if (!s || !*s || isspace((unsigned char)*s)) return -1;
+    errno = 0;
+    char *ep = NULL;
+    long v = strtol(s, &ep, 10);
+    if (errno != 0 || ep == s || *ep != '\0' || v < (long)lo || v > (long)hi) {
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
 static int run_combine_mode(const char *top_path, const char *bot_path, const char *out_path,
                             int step, int target_w, int gap, int diff_tol) {
-    if (step < 1) step = 1;
-    if (gap < 0) gap = 0;
+    if (step < 1 || step > 10000) {
+        fprintf(stderr, "render_iteration_gif: --step out of range (%d, expected 1..10000)\n", step);
+        return -1;
+    }
+    if (gap < 0 || gap > 8192) {
+        fprintf(stderr, "render_iteration_gif: --gap out of range (%d, expected 0..8192)\n", gap);
+        return -1;
+    }
+    if (target_w != 0 && (target_w < 1 || target_w > 8192)) {
+        fprintf(stderr, "render_iteration_gif: --width out of range (%d, expected 1..8192)\n", target_w);
+        return -1;
+    }
+    if (diff_tol < 0) {
+        fprintf(stderr, "render_iteration_gif: --diff-tol out of range (%d, expected >= 0)\n", diff_tol);
+        return -1;
+    }
 
     GifDecoder top, bot;
     if (gif_dec_open(&top, top_path) != 0) return -1;
     if (gif_dec_open(&bot, bot_path) != 0) { gif_dec_close(&top); return -1; }
 
-    int out_w = (target_w > 0) ? target_w : (top.w >= bot.w ? top.w : bot.w);
-    int top_h = (out_w == top.w) ? top.h : (int)lrint((double)top.h * out_w / top.w);
-    int bot_h = (out_w == bot.w) ? bot.h : (int)lrint((double)bot.h * out_w / bot.w);
-    int out_h = top_h + gap + bot_h;
-    if (out_w <= 0 || out_h <= 0 || out_w > 8192 || out_h > 8192) {
+    int64_t out_w64 = (target_w > 0) ? (int64_t)target_w : (int64_t)(top.w >= bot.w ? top.w : bot.w);
+    if (out_w64 < 1 || out_w64 > 8192) {
+        fprintf(stderr, "render_iteration_gif: output width %lld out of range (1..8192)\n", (long long)out_w64);
         gif_dec_close(&top); gif_dec_close(&bot); return -1;
     }
+    double top_h_d = (out_w64 == top.w) ? (double)top.h : ((double)top.h * (double)out_w64 / (double)top.w);
+    double bot_h_d = (out_w64 == bot.w) ? (double)bot.h : ((double)bot.h * (double)out_w64 / (double)bot.w);
+    if (!isfinite(top_h_d) || !isfinite(bot_h_d) || top_h_d > 16384.0 || bot_h_d > 16384.0) {
+        fprintf(stderr, "render_iteration_gif: rescaled panel height out of range\n");
+        gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    int64_t top_h64 = (out_w64 == top.w) ? (int64_t)top.h : (int64_t)llrint(top_h_d);
+    int64_t bot_h64 = (out_w64 == bot.w) ? (int64_t)bot.h : (int64_t)llrint(bot_h_d);
+    if (top_h64 < 1) top_h64 = 1;
+    if (bot_h64 < 1) bot_h64 = 1;
+    int64_t out_h64 = top_h64 + (int64_t)gap + bot_h64;
+    if (out_h64 < 1 || out_h64 > 16384) {
+        fprintf(stderr, "render_iteration_gif: output height %lld out of range (1..16384)\n", (long long)out_h64);
+        gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    int out_w = (int)out_w64;
+    int top_h = (int)top_h64;
+    int bot_h = (int)bot_h64;
+    int out_h = (int)out_h64;
+    if ((size_t)out_w > SIZE_MAX / (size_t)out_h ||
+        (size_t)out_w * (size_t)out_h > SIZE_MAX / 3u) {
+        gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    size_t out_npix = (size_t)out_w * (size_t)out_h;
+    size_t top_npix = (size_t)out_w * (size_t)top_h;
+    size_t bot_npix = (size_t)out_w * (size_t)bot_h;
 
     /* Pass 1: measure timelines & build unified color histogram */
     ColorHist hist;
     if (hist_init(&hist) != 0) {
         gif_dec_close(&top); gif_dec_close(&bot); return -1;
     }
-    hist_add_rgb(&hist, 0x0B, 0x11, 0x20, 50000);
-    hist_add_rgb(&hist, 0x33, 0x41, 0x55, 50000);
+    if (hist_add_rgb(&hist, 0x0B, 0x11, 0x20, 50000) != 0 ||
+        hist_add_rgb(&hist, 0x33, 0x41, 0x55, 50000) != 0) {
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
 
-    int top_frames = 0, bot_frames = 0;
-    int top_total_cs = 0, bot_total_cs = 0;
-    int min_delay_cs = 1000000;
+    int64_t top_frames = 0, bot_frames = 0;
+    int64_t top_total_cs = 0, bot_total_cs = 0;
+    int64_t min_delay_cs = INT64_MAX;
     int rc;
     int resample_needed = (out_w != top.w || out_w != bot.w);
-    Image tmp_top = {out_w, top_h, resample_needed ? malloc((size_t)out_w * (size_t)top_h * 3) : NULL};
-    Image tmp_bot = {out_w, bot_h, resample_needed ? malloc((size_t)out_w * (size_t)bot_h * 3) : NULL};
+    Image tmp_top = {out_w, top_h, resample_needed ? malloc(top_npix * 3) : NULL};
+    Image tmp_bot = {out_w, bot_h, resample_needed ? malloc(bot_npix * 3) : NULL};
     if (resample_needed && (!tmp_top.rgb || !tmp_bot.rgb)) {
         free(tmp_top.rgb); free(tmp_bot.rgb);
         hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
     }
 
     while ((rc = gif_dec_next_frame(&top)) == 1) {
-        int d = top.cur_delay_cs > 0 ? top.cur_delay_cs : 2;
+        int64_t d = top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2;
+        if (top_total_cs > INT64_MAX - d) {
+            fprintf(stderr, "render_iteration_gif: timeline duration overflow in %s\n", top_path);
+            free(tmp_top.rgb); free(tmp_bot.rgb);
+            hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+        }
         top_total_cs += d;
         if (d < min_delay_cs) min_delay_cs = d;
         if (top_frames % step == 0) {
+            int hrc;
             if (resample_needed) {
                 blit_area(&tmp_top, top.canvas, top.w, top.h, 0, 0, out_w, top_h);
-                hist_add_image(&hist, tmp_top.rgb, (size_t)out_w * (size_t)top_h, 4);
+                hrc = hist_add_image(&hist, tmp_top.rgb, top_npix, 4);
             } else {
-                hist_add_image(&hist, top.canvas, (size_t)top.w * (size_t)top.h, 4);
+                hrc = hist_add_image(&hist, top.canvas, (size_t)top.w * (size_t)top.h, 4);
+            }
+            if (hrc != 0) {
+                fprintf(stderr, "render_iteration_gif: out of memory building color histogram\n");
+                free(tmp_top.rgb); free(tmp_bot.rgb);
+                hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
             }
         }
         top_frames++;
@@ -1932,15 +2009,26 @@ static int run_combine_mode(const char *top_path, const char *bot_path, const ch
     }
 
     while ((rc = gif_dec_next_frame(&bot)) == 1) {
-        int d = bot.cur_delay_cs > 0 ? bot.cur_delay_cs : 2;
+        int64_t d = bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2;
+        if (bot_total_cs > INT64_MAX - d) {
+            fprintf(stderr, "render_iteration_gif: timeline duration overflow in %s\n", bot_path);
+            free(tmp_top.rgb); free(tmp_bot.rgb);
+            hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+        }
         bot_total_cs += d;
         if (d < min_delay_cs) min_delay_cs = d;
         if (bot_frames % step == 0) {
+            int hrc;
             if (resample_needed) {
                 blit_area(&tmp_bot, bot.canvas, bot.w, bot.h, 0, 0, out_w, bot_h);
-                hist_add_image(&hist, tmp_bot.rgb, (size_t)out_w * (size_t)bot_h, 4);
+                hrc = hist_add_image(&hist, tmp_bot.rgb, bot_npix, 4);
             } else {
-                hist_add_image(&hist, bot.canvas, (size_t)bot.w * (size_t)bot.h, 4);
+                hrc = hist_add_image(&hist, bot.canvas, (size_t)bot.w * (size_t)bot.h, 4);
+            }
+            if (hrc != 0) {
+                fprintf(stderr, "render_iteration_gif: out of memory building color histogram\n");
+                free(tmp_top.rgb); free(tmp_bot.rgb);
+                hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
             }
         }
         bot_frames++;
@@ -1948,6 +2036,19 @@ static int run_combine_mode(const char *top_path, const char *bot_path, const ch
     free(tmp_top.rgb); free(tmp_bot.rgb);
     if (rc < 0 || bot_frames == 0) {
         fprintf(stderr, "render_iteration_gif: failed to decode %s\n", bot_path);
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+
+    int64_t total_cs = (top_total_cs >= bot_total_cs) ? top_total_cs : bot_total_cs;
+    int64_t base_delay_cs = (min_delay_cs > 0 && min_delay_cs < INT64_MAX) ? min_delay_cs : 2;
+    if (base_delay_cs > INT64_MAX / (int64_t)step) {
+        fprintf(stderr, "render_iteration_gif: combined frame delay overflow\n");
+        hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
+    }
+    int64_t dt_cs = base_delay_cs * (int64_t)step;
+    if (dt_cs < 1 || dt_cs > 65535) {
+        fprintf(stderr, "render_iteration_gif: combined frame delay %lld cs exceeds GIF89a 16-bit max (65535 cs)\n",
+                (long long)dt_cs);
         hist_free(&hist); gif_dec_close(&top); gif_dec_close(&bot); return -1;
     }
 
@@ -1962,10 +2063,10 @@ static int run_combine_mode(const char *top_path, const char *bot_path, const ch
     gif_dec_rewind(&top);
     gif_dec_rewind(&bot);
 
-    Image canvas = {out_w, out_h, malloc((size_t)out_w * (size_t)out_h * 3)};
-    uint8_t *cur = malloc((size_t)out_w * (size_t)out_h);
-    uint8_t *prev = malloc((size_t)out_w * (size_t)out_h);
-    uint8_t *delta_buf = malloc((size_t)out_w * (size_t)out_h);
+    Image canvas = {out_w, out_h, malloc(out_npix * 3)};
+    uint8_t *cur = malloc(out_npix);
+    uint8_t *prev = malloc(out_npix);
+    uint8_t *delta_buf = malloc(out_npix);
     QuantCache *qc = malloc(sizeof(QuantCache));
     if (!canvas.rgb || !cur || !prev || !delta_buf || !qc) {
         free(canvas.rgb); free(cur); free(prev); free(delta_buf); free(qc);
@@ -1981,31 +2082,30 @@ static int run_combine_mode(const char *top_path, const char *bot_path, const ch
     }
     gif_header_pal(f, out_w, out_h, pal, 255);
 
-    int total_cs = (top_total_cs >= bot_total_cs) ? top_total_cs : bot_total_cs;
-    int dt_cs = (min_delay_cs > 0 ? min_delay_cs : 2) * step;
-
-    int top_end_cs = 0, bot_end_cs = 0;
+    int64_t top_end_cs = 0, bot_end_cs = 0;
     int top_done = 0, bot_done = 0;
-    if (gif_dec_next_frame(&top) == 1) top_end_cs = (top.cur_delay_cs > 0 ? top.cur_delay_cs : 2);
+    if (gif_dec_next_frame(&top) == 1) top_end_cs = (top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2);
     else top_done = 1;
-    if (gif_dec_next_frame(&bot) == 1) bot_end_cs = (bot.cur_delay_cs > 0 ? bot.cur_delay_cs : 2);
+    if (gif_dec_next_frame(&bot) == 1) bot_end_cs = (bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2);
     else bot_done = 1;
 
-    int out_frames = 0;
-    int out_total_cs = 0;
-    for (int t_cs = 0; t_cs < total_cs; t_cs += dt_cs) {
-        int delay = (t_cs + dt_cs <= total_cs) ? dt_cs : (total_cs - t_cs);
-        int top_want_final = (t_cs + delay >= top_total_cs);
-        int bot_want_final = (t_cs + delay >= bot_total_cs);
+    int64_t out_frames = 0;
+    int64_t out_total_cs = 0;
+    for (int64_t t_cs = 0; t_cs < total_cs; ) {
+        int64_t rem = total_cs - t_cs;
+        int64_t delay64 = (dt_cs <= rem) ? dt_cs : rem;
+        int delay = (int)delay64;
+        int top_want_final = (t_cs + delay64 >= top_total_cs);
+        int bot_want_final = (t_cs + delay64 >= bot_total_cs);
 
         while (!top_done && (top_want_final || top_end_cs <= t_cs)) {
             int r = gif_dec_next_frame(&top);
-            if (r == 1) top_end_cs += (top.cur_delay_cs > 0 ? top.cur_delay_cs : 2);
+            if (r == 1) top_end_cs += (top.cur_delay_cs > 0 ? (int64_t)top.cur_delay_cs : 2);
             else { top_done = 1; break; }
         }
         while (!bot_done && (bot_want_final || bot_end_cs <= t_cs)) {
             int r = gif_dec_next_frame(&bot);
-            if (r == 1) bot_end_cs += (bot.cur_delay_cs > 0 ? bot.cur_delay_cs : 2);
+            if (r == 1) bot_end_cs += (bot.cur_delay_cs > 0 ? (int64_t)bot.cur_delay_cs : 2);
             else { bot_done = 1; break; }
         }
 
@@ -2016,12 +2116,13 @@ static int run_combine_mode(const char *top_path, const char *bot_path, const ch
 
         if (out_frames == 0) {
             gif_write_lzw_rect(f, cur, out_w, 0, 0, 0, 0, out_w, out_h, delay, 0, 0);
-            memcpy(prev, cur, (size_t)out_w * (size_t)out_h);
+            memcpy(prev, cur, out_npix);
         } else {
             gif_delta_frame_trans(f, cur, prev, delta_buf, pal, out_w, out_h, delay, diff_tol);
         }
         out_frames++;
-        out_total_cs += delay;
+        out_total_cs += delay64;
+        t_cs += delay64;
     }
 
     fputc(0x3B, f);
@@ -2033,8 +2134,8 @@ static int run_combine_mode(const char *top_path, const char *bot_path, const ch
     gif_dec_close(&top); gif_dec_close(&bot);
     if (err) return -1;
 
-    printf("[OK] combined %s (%dx%d, %d frames, %.2f s, %d colors, %ld bytes)\n",
-           out_path, out_w, out_h, out_frames, out_total_cs / 100.0, ncolors, out_bytes);
+    printf("[OK] combined %s (%dx%d, %lld frames, %.2f s, %d colors, %ld bytes)\n",
+           out_path, out_w, out_h, (long long)out_frames, (double)out_total_cs / 100.0, ncolors, out_bytes);
     return 0;
 }
 
@@ -2055,11 +2156,27 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--timings") == 0) timings = argv[i + 1];
             else if (strcmp(argv[i], "--frames-dir") == 0) frames_dir = argv[i + 1];
             else if (strcmp(argv[i], "--out") == 0) out_path = argv[i + 1];
-            else if (strcmp(argv[i], "--step") == 0) step = atoi(argv[i + 1]);
-            else if (strcmp(argv[i], "--width") == 0) target_w = atoi(argv[i + 1]);
-            else if (strcmp(argv[i], "--gap") == 0) gap = atoi(argv[i + 1]);
-            else if (strcmp(argv[i], "--diff-tol") == 0) diff_tol = atoi(argv[i + 1]);
-            else {
+            else if (strcmp(argv[i], "--step") == 0) {
+                if (parse_int_range(argv[i + 1], 1, 10000, &step) != 0) {
+                    fprintf(stderr, "render_iteration_gif: invalid --step '%s' (expected 1..10000)\n", argv[i + 1]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--width") == 0) {
+                if (parse_int_range(argv[i + 1], 1, 8192, &target_w) != 0) {
+                    fprintf(stderr, "render_iteration_gif: invalid --width '%s' (expected 1..8192)\n", argv[i + 1]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--gap") == 0) {
+                if (parse_int_range(argv[i + 1], 0, 8192, &gap) != 0) {
+                    fprintf(stderr, "render_iteration_gif: invalid --gap '%s' (expected 0..8192)\n", argv[i + 1]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--diff-tol") == 0) {
+                if (parse_int_range(argv[i + 1], 0, 1000000, &diff_tol) != 0) {
+                    fprintf(stderr, "render_iteration_gif: invalid --diff-tol '%s' (expected 0..1000000)\n", argv[i + 1]);
+                    return 2;
+                }
+            } else {
                 fprintf(stderr, "render_iteration_gif: unknown option '%s'\n", argv[i]);
                 return 2;
             }

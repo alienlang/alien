@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -148,6 +148,47 @@ pub fn xar_sk_sym_cmt(names: Val) -> String {
         " | "
     );
     concat(" /* ", xar_sk_sanitize_blk_cmt(joined), " */")
+}
+
+/// Pre-scan an AST form list to collect every `(setq sym ...)` target symbol string into a map for mutability checks.
+pub fn xar_sk_collect_muts(forms: Val, acc: Val) -> HashMap<Val, Val> {
+    if (!pairp(forms)) {
+        acc
+    } else {
+        let a = head(forms);
+        if symbolp(a) {
+            if al_eq(a, sym("quote")) {
+                acc
+            } else if (al_eq(a, sym("setq")) && pairp(tail(forms)) && symbolp(head(tail(forms)))) {
+                let s = head(tail(forms)).to_string();
+                let acc1 = (if acc.contains_key(s) { acc } else { map_put(acc, s, true) });
+                xar_sk_collect_muts(tail(tail(forms)), acc1)
+            } else {
+                xar_sk_collect_muts(tail(forms), acc)
+            }
+        } else if pairp(a) {
+            xar_sk_collect_muts(tail(forms), xar_sk_collect_muts(a, acc))
+        } else {
+            xar_sk_collect_muts(tail(forms), acc)
+        }
+    }
+}
+
+/// Check whether a local symbol is mutated by `setq` in `scope-forms`, using `stbl[key]` as an O(1) fast-path filter.
+pub fn xar_sk_sym_mut_p(sym_2: Val, scope_forms: Val, key: String, stbl: Val) -> bool {
+    if (!symbolp(sym_2)) {
+        None
+    } else {
+        let m = (if stbl.is_none() { None } else { stbl.get(key) });
+        if m.is_none() {
+            (xar_sk_collect_muts(scope_forms, HashMap::new())).contains_key(sym_2.to_string())
+        } else {
+            (
+                m.contains_key(sym_2.to_string()) &&
+                (xar_sk_collect_muts(scope_forms, HashMap::new())).contains_key(sym_2.to_string())
+            )
+        }
+    }
 }
 
 /// Return the set of Swift reserved keywords escaped with backticks when used as identifiers.

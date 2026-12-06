@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -208,25 +208,26 @@ func xarKtEmitPass(mode string, lvl int64) string {
 	}
 }
 
-// Format a single Kotlin local `val` binding line, emitting a bare expression for `_` discards.
+// Format a single Kotlin local `val` or mutable `var` binding line, emitting a bare expression for `_` discards.
 // local
-func xarKtEmitLetLine(nm string, rstr string, tyS any, isU bool, pad string) string {
+func xarKtEmitLetLine(nm string, rstr string, tyS any, isMut bool, isU bool, pad string) string {
 	r2 := xarIndentCont(rstr, pad)
+	kw := func() any { if alTruthy(isMut) { return "var " }; return "val " }()
 	ucmt := func() any { if alTruthy(isU) { return " // !unique" }; return "" }()
 	if alEqual(nm, "_") {
 		return alCat(pad, r2, ucmt, "\n")
 	} else if (!(tyS == nil)) {
-		return alCat(pad, "val ", nm, ": ", tyS, " = ", r2, ucmt, "\n")
+		return alCat(pad, kw, nm, ": ", tyS, " = ", r2, ucmt, "\n")
 	} else {
-		return alCat(pad, "val ", nm, " = ", r2, ucmt, "\n")
+		return alCat(pad, kw, nm, " = ", r2, ucmt, "\n")
 	}
 }
 
 // Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Kotlin names.
 // local
-func xarKtLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, any) {
+func xarKtLetPrepLoop(bnds any, body any, outerEnv any, env any, stbl any, acc any) (any, any, any) {
 	if (bnds == nil) {
-		return reverse(acc), env
+		return reverse(acc), env, stbl
 	} else {
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
@@ -235,28 +236,43 @@ func xarKtLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, 
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
 		nm, env2 := xarKtEnvAllocWild(sym, env)
 		tyS := func() any { if alTruthy(hasTy) { return xarKtRenderType(ty, xarEnvKw(env), outerEnv, stbl) }; return nil }()
+		isMut := xarSkSymMutP(sym, body, "__kt_muts", stbl)
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
-		return xarKtLetPrepLoop(alTail(bnds), outerEnv, env2, stbl, alCons([]any{nm, rstr, tyS, isU}, acc))
+		isStr := alAnd(
+			(!(alEqual(nm, "_"))),
+			func() any {
+				return func() any { if stringp(tyS) { return xarKtIsStringTyP(tyS) }; return xarKtStrExprP(rhs, outerEnv, stbl) }()
+			},
+		)
+		stbl2 := func() any { if alTruthy(isStr) { return xarKtPutIn(stbl, "__kt_lstrs", nm, true) }; return stbl }()
+		return xarKtLetPrepLoop(
+			alTail(bnds),
+			body,
+			outerEnv,
+			env2,
+			stbl2,
+			alCons([]any{nm, rstr, tyS, isMut, isU}, acc),
+		)
 	}
 }
 
-// Emit prepared Kotlin `val` declarations at the requested indentation level.
+// Emit prepared Kotlin `val`/`var` declarations at the requested indentation level.
 // local
 func xarKtEmitLetBnds(pbnds any, lvl int64, acc any) string {
 	if (pbnds == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
 		b := alHead(pbnds)
-		line := xarKtEmitLetLine(alAt(b, 0), alAt(b, 1), alAt(b, 2), alAt(b, 3), xarKtIndent(lvl))
+		line := xarKtEmitLetLine(alAt(b, 0), alAt(b, 1), alAt(b, 2), alAt(b, 3), alAt(b, 4), xarKtIndent(lvl))
 		return xarKtEmitLetBnds(alTail(pbnds), lvl, alCons(line, acc))
 	}
 }
 
-// Emit sequential `let*` bindings in Kotlin, extending lexical scope after each binding.
+// Emit sequential `let*` bindings in Kotlin, extending lexical scope and string-type tracking after each binding.
 // local
-func xarKtLetstarEmitLoop(bnds any, lvl int64, env any, stbl any, acc any) (any, any) {
+func xarKtLetstarEmitLoop(bnds any, body any, lvl int64, env any, stbl any, acc any) (any, any, any) {
 	if (bnds == nil) {
-		return env, bytesConcat(reverse(acc))
+		return env, stbl, bytesConcat(reverse(acc))
 	} else {
 		b := alHead(bnds)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return b }()
@@ -264,10 +280,33 @@ func xarKtLetstarEmitLoop(bnds any, lvl int64, env any, stbl any, acc any) (any,
 		rstr := xarKtRenderExpr(rhs, env, stbl)
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
 		tyS := func() any { if alTruthy(hasTy) { return xarKtRenderType(ty, xarEnvKw(env), env, stbl) }; return nil }()
+		isMut := xarSkSymMutP(sym, alCons(alTail(bnds), body), "__kt_muts", stbl)
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
 		nm, env2 := xarKtEnvAllocWild(sym, env)
-		line := xarKtEmitLetLine(nm, rstr, tyS, isU, xarKtIndent(lvl))
-		return xarKtLetstarEmitLoop(alTail(bnds), lvl, env2, stbl, alCons(line, acc))
+		isStr := alAnd(
+			(!(alEqual(nm, "_"))),
+			func() any {
+				return func() any { if stringp(tyS) { return xarKtIsStringTyP(tyS) }; return xarKtStrExprP(rhs, env, stbl) }()
+			},
+		)
+		stbl2 := func() any { if alTruthy(isStr) { return xarKtPutIn(stbl, "__kt_lstrs", nm, true) }; return stbl }()
+		line := xarKtEmitLetLine(nm, rstr, tyS, isMut, isU, xarKtIndent(lvl))
+		return xarKtLetstarEmitLoop(alTail(bnds), body, lvl, env2, stbl2, alCons(line, acc))
+	}
+}
+
+// Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+// local
+func xarKtMvletAnyMutP(vars any, body any, stbl any) bool {
+	if (vars == nil) {
+		return nil
+	} else {
+		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
+		if alTruthy(xarSkSymMutP(sym, body, "__kt_muts", stbl)) {
+			return true
+		} else {
+			return xarKtMvletAnyMutP(alTail(vars), body, stbl)
+		}
 	}
 }
 
@@ -283,17 +322,18 @@ func xarKtMvletBindLoop(vars any, env any, acc any) (any, any) {
 	}
 }
 
-// Emit a Kotlin destructuring `val (a, b) = ...` declaration for `mv-let`/`bind`.
+// Emit a Kotlin destructuring `val (a, b) = ...` (or `var` when mutated) declaration for `mv-let`/`bind`.
 // local
-func xarKtEmitMvlet(vars any, prod any, lvl int64, env any, stbl any) (any, any) {
+func xarKtEmitMvlet(vars any, prod any, body any, lvl int64, env any, stbl any) (any, any) {
 	pad := xarKtIndent(lvl)
 	if ((vars == nil) || (!alTruthy(xarProperListP(vars)))) {
 		return env, xarKtEmitRetStr(xarKtRenderExpr(prod, env, stbl), "void", lvl)
 	} else {
 		nms, env2 := xarKtMvletBindLoop(vars, env, nil)
 		rhs := xarIndentCont(xarKtRenderExpr(prod, env, stbl), pad)
+		kw := func() any { if alTruthy(xarKtMvletAnyMutP(vars, body, stbl)) { return "var " }; return "val " }()
 		lhs := func() any { if (alTail(nms) == nil) { return alHead(nms) }; return alCat("(", stringJoin(nms, ", "), ")") }()
-		return env2, alCat(pad, "val ", lhs, " = ", rhs, "\n")
+		return env2, alCat(pad, kw, lhs, " = ", rhs, "\n")
 	}
 }
 
@@ -419,7 +459,6 @@ func xarKtRenderCaseStmt(key any, clauses any, mode string, lvl int64, env any, 
 	return alCat(pad, "when (", kstr, ") {\n", xarKtRenderCaseClauses(clauses, mode, alWrap((lvl + 1)), env, stbl, nil, nil), pad, "}\n")
 }
 
-// Check whether a single pattern can be used directly as a Kotlin `when (expr)` subject branch (no nested conditions).
 // Test whether a pattern symbol is a plain variable/wildcard binder (not `nil`, `t`, or an ADT constructor).
 // local
 func xarKtPlainVarPatP(p any, env any, stbl any) bool {
@@ -456,6 +495,55 @@ func xarKtWhenSubjPatP(pat any, env any, stbl any) bool {
 	}
 }
 
+// Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+// local
+func xarKtCollectPatAdt(pat any, env any, stbl any, ownerKey any, seen any) any {
+	if (pairp(pat) && symbolp(alHead(pat)) && alEq(alHead(pat), alSym("or"))) {
+		return xarKtCollectPatAdtList(alTail(pat), env, stbl, ownerKey, seen)
+	} else {
+		vraw := func() any {
+			if symbolp(pat) {
+				return alStr(pat)
+			} else if (pairp(pat) &&
+				symbolp(alHead(pat)) &&
+				alTruthy(xarAllP(
+					alTail(pat),
+					func(a any) any {
+						return xarKtPlainVarPatP(a, env, stbl)
+					},
+				))) {
+				return alStr(alHead(pat))
+			} else {
+				return nil
+			}
+		}()
+		vinfo := func() any { if (vraw == nil) { return nil }; return xarKtPrescanLookup("__kt_adts", vraw, env, stbl) }()
+		if (vinfo == nil) {
+			return alValues(ownerKey, seen)
+		} else {
+			ok2 := func() any { if (ownerKey == nil) { return alAt(vinfo, 6) }; return ownerKey }()
+			if (!(alEqual(ok2, alAt(vinfo, 6)))) {
+				return alValues(ownerKey, seen)
+			} else {
+				_tm, mem := xarResolveModSym(vraw, nil, env, stbl)
+				bare := func() any { if (mem == nil) { return vraw }; return mem }()
+				return alValues(ok2, alPut(seen, stringDowncase(bare), true))
+			}
+		}
+	}
+}
+
+// Fold `xar-kt-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+// local
+func xarKtCollectPatAdtList(pats any, env any, stbl any, ownerKey any, seen any) (any, any) {
+	if (pats == nil) {
+		return ownerKey, seen
+	} else {
+		ok2, seen2 := xarKtCollectPatAdt(alHead(pats), env, stbl, ownerKey, seen)
+		return xarKtCollectPatAdtList(alTail(pats), env, stbl, ok2, seen2)
+	}
+}
+
 // Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 // local
 func xarKtCollectAdtCovered(clauses any, env any, stbl any, ownerKey any, seen any) (any, any) {
@@ -467,29 +555,11 @@ func xarKtCollectAdtCovered(clauses any, env any, stbl any, ownerKey any, seen a
 			return xarKtCollectAdtCovered(alTail(clauses), env, stbl, ownerKey, seen)
 		} else {
 			pat, hasG, _g, _b := xarSplitMatchClause(cl)
-			vraw := func() any {
-				if ((!alTruthy(hasG)) && symbolp(pat)) {
-					return alStr(pat)
-				} else if ((!alTruthy(hasG)) &&
-					pairp(pat) &&
-					symbolp(alHead(pat)) &&
-					alTruthy(xarAllP(
-						alTail(pat),
-						func(a any) any {
-							return xarKtPlainVarPatP(a, env, stbl)
-						},
-					))) {
-					return alStr(alHead(pat))
-				} else {
-					return nil
-				}
-			}()
-			vinfo := func() any { if (vraw == nil) { return nil }; return xarKtPrescanLookup("__kt_adts", vraw, env, stbl) }()
-			if (vinfo == nil) {
+			if alTruthy(hasG) {
 				return xarKtCollectAdtCovered(alTail(clauses), env, stbl, ownerKey, seen)
 			} else {
-				ok2 := func() any { if (ownerKey == nil) { return alAt(vinfo, 6) }; return ownerKey }()
-				return xarKtCollectAdtCovered(alTail(clauses), env, stbl, ok2, alPut(seen, stringDowncase(vraw), true))
+				ok2, seen2 := xarKtCollectPatAdt(pat, env, stbl, ownerKey, seen)
+				return xarKtCollectAdtCovered(alTail(clauses), env, stbl, ok2, seen2)
 			}
 		}
 	}
@@ -513,17 +583,23 @@ func xarKtAdtExhaustiveP(clauses any, env any, stbl any) bool {
 	}
 }
 
-// Extract a deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
+// Extract a canonical deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
 // local
 func xarKtPatHeadKey(pat any, env any, stbl any) any {
-	if (symbolp(pat) && (!(xarKtPrescanLookup("__kt_adts", alStr(pat), env, stbl) == nil))) {
-		return alCat("adt:", stringDowncase(alStr(pat)))
-	} else if (pairp(pat) &&
-		symbolp(alHead(pat)) &&
-		(!(xarKtPrescanLookup("__kt_adts", alStr(alHead(pat)), env, stbl) == nil))) {
-		return alCat("adt:", stringDowncase(alStr(alHead(pat))))
-	} else {
+	vraw := func() any {
+		if symbolp(pat) {
+			return alStr(pat)
+		} else if (pairp(pat) && symbolp(alHead(pat))) {
+			return alStr(alHead(pat))
+		} else {
+			return nil
+		}
+	}()
+	vinfo := func() any { if (vraw == nil) { return nil }; return xarKtPrescanLookup("__kt_adts", vraw, env, stbl) }()
+	if (vinfo == nil) {
 		return nil
+	} else {
+		return alCat("adt:", alAt(vinfo, 6), ":", alAt(vinfo, 2))
 	}
 }
 
@@ -922,9 +998,155 @@ func xarKtRenderMatchWhenClauses(scrut string, clauses any, mode string, lvl int
 	}
 }
 
+// Check whether any pattern in `pats` binds a variable in Kotlin matching.
+// local
+func xarKtPatsAnyBindP(pats any, env any, stbl any) bool {
+	if (pats == nil) {
+		return nil
+	} else if alTruthy(xarKtPatHasBindP(alHead(pats), env, stbl)) {
+		return true
+	} else {
+		return xarKtPatsAnyBindP(alTail(pats), env, stbl)
+	}
+}
+
+// Return true when a Kotlin match pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+// local
+func xarKtPatHasBindP(pat any, env any, stbl any) bool {
+	if symbolp(pat) {
+		nm := alStr(pat)
+		return ((!(alEqual(nm, "_"))) &&
+			(!(alEqual(nm, "nil"))) &&
+			(!(alEqual(nm, "t"))) &&
+			(xarKtPrescanLookup("__kt_adts", nm, env, stbl) == nil))
+	} else if (!pairp(pat)) {
+		return nil
+	} else if (symbolp(alHead(pat)) && alEq(alHead(pat), alSym("quote"))) {
+		return nil
+	} else {
+		return xarKtPatsAnyBindP(alTail(pat), env, stbl)
+	}
+}
+
+// Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+// local
+func xarKtRevPrepend(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xarKtRevPrepend(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Flatten expanded alternatives of a binding `(or ...)` pattern for Kotlin matching.
+// local
+func xarKtExpandOrAlts(alts any, env any, stbl any, acc any) any {
+	if (alts == nil) {
+		return reverse(acc)
+	} else {
+		return xarKtExpandOrAlts(
+			alTail(alts),
+			env,
+			stbl,
+			xarKtRevPrepend(xarKtExpandBindingOrPat(alHead(alts), env, stbl), acc),
+		)
+	}
+}
+
+// Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+// local
+func xarKtPatProdOne(h any, tailCombos any, acc any) any {
+	if (tailCombos == nil) {
+		return acc
+	} else {
+		return xarKtPatProdOne(h, alTail(tailCombos), alCons(alCons(h, alHead(tailCombos)), acc))
+	}
+}
+
+// Compute the Cartesian product of head pattern choices and tail argument combinations.
+// local
+func xarKtPatProduct(heads any, tailCombos any, acc any) any {
+	if (heads == nil) {
+		return reverse(acc)
+	} else {
+		return xarKtPatProduct(alTail(heads), tailCombos, xarKtPatProdOne(alHead(heads), tailCombos, acc))
+	}
+}
+
+// Expand each sub-pattern of a compound pattern into argument-list combinations.
+// local
+func xarKtExpandPatArgs(args any, env any, stbl any) any {
+	if (args == nil) {
+		return []any{nil}
+	} else {
+		hs := xarKtExpandBindingOrPat(alHead(args), env, stbl)
+		tcs := xarKtExpandPatArgs(alTail(args), env, stbl)
+		if (pairp(hs) && (alTail(hs) == nil) && pairp(tcs) && (alTail(tcs) == nil)) {
+			return []any{alCons(alHead(hs), alHead(tcs))}
+		} else {
+			return xarKtPatProduct(hs, tcs, nil)
+		}
+	}
+}
+
+// Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+// local
+func xarKtExpandBindingOrPat(pat any, env any, stbl any) any {
+	if ((!pairp(pat)) || (!symbolp(alHead(pat))) || alEq(alHead(pat), alSym("quote"))) {
+		return []any{pat}
+	} else if alEq(alHead(pat), alSym("or")) {
+		if alTruthy(xarKtPatsAnyBindP(alTail(pat), env, stbl)) {
+			return xarKtExpandOrAlts(alTail(pat), env, stbl, nil)
+		} else {
+			return []any{pat}
+		}
+	} else if (!(alTruthy(xarKtPatsAnyBindP(alTail(pat), env, stbl)))) {
+		return []any{pat}
+	} else {
+		combos := xarKtExpandPatArgs(alTail(pat), env, stbl)
+		if (pairp(combos) && (alTail(combos) == nil)) {
+			return []any{pat}
+		} else {
+			return xarMapList(
+				combos,
+				func(as any) any {
+					return alCons(alHead(pat), as)
+				},
+			)
+		}
+	}
+}
+
+// Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+// local
+func xarKtPrependExpanded(pats any, tail any, acc any) any {
+	if (pats == nil) {
+		return acc
+	} else {
+		return xarKtPrependExpanded(alTail(pats), tail, alCons(alCons(alHead(pats), tail), acc))
+	}
+}
+
+// Expand Kotlin match clauses containing binding `(or ...)` patterns into separate per-alternative clauses.
+// local
+func xarKtExpandMatchClauses(clauses any, env any, stbl any, acc any) any {
+	if (clauses == nil) {
+		return reverse(acc)
+	} else {
+		cl := alHead(clauses)
+		if (!pairp(cl)) {
+			return xarKtExpandMatchClauses(alTail(clauses), env, stbl, alCons(cl, acc))
+		} else {
+			pats := xarKtExpandBindingOrPat(alHead(cl), env, stbl)
+			return xarKtExpandMatchClauses(alTail(clauses), env, stbl, xarKtPrependExpanded(pats, alTail(cl), acc))
+		}
+	}
+}
+
 // Render `(match scrut ...)` as Kotlin `when (scrut)` when unguarded/distinct or `when { ... }` otherwise.
 // local
-func xarKtRenderMatchStmt(scrut any, clauses any, mode string, lvl int64, env any, stbl any) string {
+func xarKtRenderMatchStmt(scrut any, rawClauses any, mode string, lvl int64, env any, stbl any) string {
+	clauses := xarKtExpandMatchClauses(rawClauses, env, stbl, nil)
 	pad := xarKtIndent(lvl)
 	sstr := xarIndentCont(xarKtRenderExpr(scrut, env, stbl), pad)
 	isAdt := xarMatchAdtInP(clauses, env, stbl)
@@ -1023,10 +1245,10 @@ func xarKtRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarKtRenderStmts(body, mode, lvl, env, stbl, acc)
 				} else {
-					pbnds, env2 := xarKtLetPrepLoop(bnds, env, env, stbl, nil)
+					pbnds, env2, stbl2 := xarKtLetPrepLoop(bnds, body, env, env, stbl, nil)
 					cmt := func() any { if alEqual(hn, "par-let") { return alCat(xarKtIndent(lvl), "// par-let\n") }; return "" }()
 					bstr := alCat(cmt, xarKtEmitLetBnds(pbnds, lvl, nil))
-					return xarKtRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
+					return xarKtRenderStmts(body, mode, lvl, env2, stbl2, alCons(bstr, acc))
 				}
 			}
 		} else if alEqual(hn, "let*") {
@@ -1038,23 +1260,17 @@ func xarKtRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarKtRenderStmts(body, mode, lvl, env, stbl, acc)
 				} else {
-					env2, bstr := xarKtLetstarEmitLoop(bnds, lvl, env, stbl, nil)
-					return xarKtRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
+					env2, stbl2, bstr := xarKtLetstarEmitLoop(bnds, body, lvl, env, stbl, nil)
+					return xarKtRenderStmts(body, mode, lvl, env2, stbl2, alCons(bstr, acc))
 				}
 			}
 		} else if alTruthy(xarStrEq2(hn, "mv-let", "bind")) {
 			if (!(pairp(args) && pairp(alTail(args)))) {
 				return bytesConcat(reverse(alCons(xarKtEmitPass(mode, lvl), acc)))
 			} else {
-				env2, bstr := xarKtEmitMvlet(alHead(args), alHead(alTail(args)), lvl, env, stbl)
-				return xarKtRenderStmts(
-					func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }(),
-					mode,
-					lvl,
-					env2,
-					stbl,
-					alCons(bstr, acc),
-				)
+				body := func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }()
+				env2, bstr := xarKtEmitMvlet(alHead(args), alHead(alTail(args)), body, lvl, env, stbl)
+				return xarKtRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
 			}
 		} else if (alEqual(hn, "if") && (xarProperListLen(args) >= 2)) {
 			els := func() any { if pairp(alTail(alTail(args))) { return alHead(alTail(alTail(args))) }; return nil }()
@@ -1245,14 +1461,16 @@ func xarKtRenderFnBody(body any, retMode string, retAnn string, lvl int64, ens a
 	}
 }
 
-// Record `Boolean`-typed Kotlin parameters in `stbl["__kt_lbools"]` so conditions test them directly without `!= null`.
-// local
-func xarKtRecordBoolParams(pnames any, ptypes any, stbl any) any {
+// Record `Boolean` and `String`-typed Kotlin parameters in `stbl` so conditions and `len` lower natively.
+func xarKtRecordParamTypes(pnames any, ptypes any, stbl any) any {
 	if ((pnames == nil) || (ptypes == nil)) {
 		return stbl
 	} else {
-		s1 := func() any { if alEqual(alHead(ptypes), "Boolean") { return xarKtPutIn(stbl, "__kt_lbools", alHead(pnames), true) }; return stbl }()
-		return xarKtRecordBoolParams(alTail(pnames), alTail(ptypes), s1)
+		nm := alHead(pnames)
+		ty := alHead(ptypes)
+		s1 := func() any { if alEqual(ty, "Boolean") { return xarKtPutIn(stbl, "__kt_lbools", nm, true) }; return stbl }()
+		s2 := func() any { if alTruthy(xarKtIsStringTyP(ty)) { return xarKtPutIn(s1, "__kt_lstrs", nm, true) }; return s1 }()
+		return xarKtRecordParamTypes(alTail(pnames), alTail(ptypes), s2)
 	}
 }
 
@@ -1281,7 +1499,8 @@ func xarKtRenderDefunEnv(form any, kindTag string, lvl int64, env0 any, stbl any
 		hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEv(rest, evset)
 		retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
 		pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarKtBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
-		stblFn := xarKtRecordBoolParams(pnames, ptypes, alPut(stblTp, "__kt_lbools", map[any]any{}))
+		stblM := alPut(alPut(alPut(stblTp, "__kt_lbools", map[any]any{}), "__kt_lstrs", map[any]any{}), "__kt_muts", xarSkCollectMuts(body, map[any]any{}))
+		stblFn := xarKtRecordParamTypes(pnames, ptypes, stblM)
 		reqs := xarAppendFast(paramReqs, reqs0)
 		ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
 		retAnn := func() any { if alTruthy(hasRet) { return xarKtRenderTypeTp(retTyExpr, kw, env1, stblFn, tpset) }; return "Any?" }()
@@ -1632,9 +1851,9 @@ func xarKtRenderTopForm(f any, lvl int64, env any, stbl any, annotate any, docma
 		} else if alEqual(hn, "export") {
 			return alCat(pad, "// export: ", xarSanitizeComment(stringJoin(xarExportNames(alTail(f), nil), ", "), nil), "\n\n")
 		} else if alEqual(hn, "extern-c") {
-			return xarRenderExternC(f, env, "kotlin")
+			return xarKtIndentBlock(xarRenderExternC(f, env, "kotlin"), pad)
 		} else if alEqual(hn, "export-c") {
-			return xarRenderExportC(f, env, "kotlin")
+			return xarKtIndentBlock(xarRenderExportC(f, env, "kotlin"), pad)
 		} else if alEqual(hn, "import") {
 			return xarKtRenderImport(alTail(f), lvl, stbl)
 		} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
@@ -1732,20 +1951,53 @@ func xarKtCollectFieldNames(fields any, kw any, acc any) any {
 	}
 }
 
-// Register Kotlin `<struct>-<field>` accessors and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
+// Check whether a raw Alien type expression denotes a `String` type (including refined `(str ...)` and `'sym`).
+// local
+func xarKtAlienStrTyP(ty any) bool {
+	if symbolp(ty) {
+		_b, nm := xarStripBang(stringDowncase(alStr(ty)))
+		return (alEqual(nm, "str") ||
+			alEqual(nm, "string") ||
+			alEqual(nm, "slice") ||
+			alEqual(nm, "sym") ||
+			alEqual(nm, "symbol"))
+	} else if alTruthy(xarT12SymLitP(ty)) {
+		return true
+	} else if (pairp(ty) && symbolp(alHead(ty))) {
+		hn := stringDowncase(alStr(alHead(ty)))
+		if (alEqual(hn, "str") ||
+			alEqual(hn, "string") ||
+			alEqual(hn, "slice") ||
+			alEqual(hn, "sym") ||
+			alEqual(hn, "symbol")) {
+			return true
+		} else if (alEqual(hn, "?") && pairp(alTail(ty))) {
+			return xarKtAlienStrTyP(alHead(alTail(ty)))
+		} else if alEqual(hn, "or") {
+			return (!(xarT12SymUnionNames(xarFlattenOrArgs(alTail(ty))) == nil))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Register Kotlin `<struct>-<field>` accessors, string-field markers, and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
 // local
 func xarKtPrescanStructFields(modPfx any, slow string, fields any, kw any, stbl any) any {
 	if (!pairp(fields)) {
 		return stbl
 	} else {
-		fsym, _ht, _ty := xarSplitTypedItem(alHead(fields))
+		fsym, hasTy, ty := xarSplitTypedItem(alHead(fields))
 		flow := stringDowncase(alStr(fsym))
 		fnm := xarKtFieldIdent(alStr(fsym), kw)
 		akey := func() any { if (modPfx == nil) { return alCat(slow, "-", flow) }; return alCat(modPfx, "/", slow, "-", flow) }()
 		ukey := func() any { if (modPfx == nil) { return alCat(slow, "-with-", flow) }; return alCat(modPfx, "/", slow, "-with-", flow) }()
 		s1 := xarKtPutIn(stbl, "__kt_accs", akey, fnm)
 		s2 := xarKtPutIn(s1, "__kt_upds", ukey, fnm)
-		return xarKtPrescanStructFields(modPfx, slow, alTail(fields), kw, s2)
+		s3 := func() any { if (alTruthy(hasTy) && alTruthy(xarKtAlienStrTyP(ty))) { return xarKtPutIn(s2, "__kt_saccs", akey, true) }; return s2 }()
+		return xarKtPrescanStructFields(modPfx, slow, alTail(fields), kw, s3)
 	}
 }
 
@@ -1773,7 +2025,33 @@ func xarKtPrescanDataVariants(vs any, modPfx any, tname string, okey string, isO
 	}
 }
 
-// Prescan structs, ADTs, and `-> bool` functions across top-level and inline module forms.
+// Register `-> bool` and `-> str` trait method signatures in `stbl` for Kotlin expression type tracking.
+// local
+func xarKtPrescanTraitMethods(ms any, modPfx any, stbl any) any {
+	if (ms == nil) {
+		return stbl
+	} else {
+		mraw, _ps, hasRet, ret := xarTraitMethodParts(alHead(ms))
+		mkey := func() any { if (modPfx == nil) { return stringDowncase(mraw) }; return alCat(modPfx, "/", stringDowncase(mraw)) }()
+		isB := alAnd(
+			hasRet,
+			func() any {
+				return alAnd(
+					symbolp(ret),
+					func() any {
+						return xarStrEq2(stringDowncase(alStr(ret)), "bool", "boolean")
+					},
+				)
+			},
+		)
+		isS := alAnd(hasRet, func() any { return xarKtAlienStrTyP(ret) })
+		s1 := func() any { if alTruthy(isB) { return xarKtPutIn(stbl, "__kt_bfns", mkey, true) }; return stbl }()
+		s2 := func() any { if alTruthy(isS) { return xarKtPutIn(s1, "__kt_sfns", mkey, true) }; return s1 }()
+		return xarKtPrescanTraitMethods(alTail(ms), modPfx, s2)
+	}
+}
+
+// Prescan structs, ADTs, traits/impls, and `-> bool`/`-> str` functions across top-level and inline module forms.
 // local
 func xarKtPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 	if (forms == nil) {
@@ -1788,6 +2066,12 @@ func xarKtPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 			flen := xarProperListLen(f)
 			if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 				s1 := xarKtPrescanExtras(alTail(alTail(f)), stringDowncase(alStr(alHead(alTail(f)))), kw, stbl)
+				return xarKtPrescanExtras(rem, modPfx, kw, s1)
+			} else if alTruthy(xarImplFormP(f)) {
+				s1 := xarKtPrescanExtras(xarImplMembers(f), modPfx, kw, stbl)
+				return xarKtPrescanExtras(rem, modPfx, kw, s1)
+			} else if alTruthy(xarTraitFormP(f)) {
+				s1 := xarKtPrescanTraitMethods(xarTraitMethods(f), modPfx, stbl)
 				return xarKtPrescanExtras(rem, modPfx, kw, s1)
 			} else if ((flen >= 3) &&
 				(alEqual(hn, "def") ||
@@ -1808,9 +2092,11 @@ func xarKtPrescanExtras(forms any, modPfx any, kw any, stbl any) any {
 						)
 					},
 				)
+				isS := alAnd(hasRet, func() any { return xarKtAlienStrTyP(rawRet) })
 				fkey := func() any { if (modPfx == nil) { return stringDowncase(fraw) }; return alCat(modPfx, "/", stringDowncase(fraw)) }()
 				s1 := func() any { if alTruthy(isB) { return xarKtPutIn(stbl, "__kt_bfns", fkey, true) }; return stbl }()
-				return xarKtPrescanExtras(rem, modPfx, kw, s1)
+				s2 := func() any { if alTruthy(isS) { return xarKtPutIn(s1, "__kt_sfns", fkey, true) }; return s1 }()
+				return xarKtPrescanExtras(rem, modPfx, kw, s2)
 			} else if (alTruthy(xarStrEq2(hn, "struct", "defstruct")) &&
 				(flen >= 2) &&
 				(symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
