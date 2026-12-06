@@ -228,10 +228,15 @@ export function createWarehouseClient({
   totalDeadlineMs = 10000,
   maxRecoverySpawns = 2,
   onStatus = null,
+  osCheckOp = null,
+  osTransfer = null,
 } = {}) {
   const store = deltaStore || (framedReadOnly ? createMemDeltaStore() : createIdbDeltaStore());
   let worker = null;
   let workerReady = false;
+  let initialized = false;
+  let admissionClosed = false;
+  let abortEpoch = 0;
   let workerGen = 0;
   let resetEpoch = 1;
   let hydratedStateRev = -1;
@@ -264,7 +269,7 @@ export function createWarehouseClient({
     };
   }
 
-  function killWorker() {
+  function killWorker(reason = "Warehouse worker terminated", noRetry = false) {
     workerReady = false;
     if (worker) {
       try { worker.terminate(); } catch { /* ignore */ }
@@ -272,7 +277,9 @@ export function createWarehouseClient({
     }
     for (const [, p] of pending) {
       clearTimeout(p.timer);
-      p.reject(new Error("Warehouse worker terminated"));
+      const err = new Error(reason);
+      if (noRetry) err.noRetry = true;
+      p.reject(err);
     }
     pending.clear();
   }
@@ -281,18 +288,20 @@ export function createWarehouseClient({
     killWorker();
     workerGen++;
     const gen = workerGen;
-    worker = createWorker
+    const w = createWorker
       ? createWorker(gen)
       : new Worker(new URL("./playground_wh_worker.mjs", import.meta.url), { type: "module" });
+    worker = w;
 
-    worker.onmessage = (ev) => {
+    w.onmessage = (ev) => {
+      if (w !== worker) return;
       const msg = ev.data || {};
       const entry = pending.get(msg.id);
       if (!entry) return;
       if (
-        (msg.workerGen | 0) !== entry.expectWorkerGen ||
-        (entry.checkEpoch && (msg.resetEpoch | 0) !== entry.expectEpoch) ||
-        (entry.checkRev && (msg.catalogRev | 0) !== entry.expectCatalogRev)
+        Number(msg.workerGen || 0) !== entry.expectWorkerGen ||
+        (entry.checkEpoch && Number(msg.resetEpoch || 0) !== entry.expectEpoch) ||
+        (entry.checkRev && Number(msg.catalogRev || 0) !== entry.expectCatalogRev)
       ) {
         return; // Strictly discard stale replies (3-tuple admission check)
       }
@@ -301,7 +310,8 @@ export function createWarehouseClient({
       entry.resolve(msg);
     };
 
-    worker.onerror = (err) => {
+    w.onerror = (err) => {
+      if (w !== worker) return;
       workerReady = false;
       for (const [, p] of pending) {
         clearTimeout(p.timer);
@@ -322,7 +332,7 @@ export function createWarehouseClient({
     return Math.min(attemptTimeoutMs, rem);
   }
 
-  function postAttempt(payload, { deadlineAt, checkEpoch = true, checkRev = false, expectEpoch = resetEpoch, expectCatalogRev = catalogRev } = {}) {
+  function postAttempt(payload, { deadlineAt, checkEpoch = true, checkRev = false, expectEpoch = resetEpoch, expectCatalogRev = catalogRev, transfer = null } = {}) {
     if (!worker) spawnWorker();
     const timeoutMs = remainingAttemptMs(deadlineAt);
     const id = nextReqId++;
@@ -335,7 +345,14 @@ export function createWarehouseClient({
         reject(err);
       }, timeoutMs);
       pending.set(id, { resolve, reject, timer, expectWorkerGen, checkEpoch, checkRev, expectEpoch, expectCatalogRev });
-      worker.postMessage({ ...payload, id });
+      try {
+        if (transfer && transfer.length > 0) worker.postMessage({ ...payload, id }, transfer);
+        else worker.postMessage({ ...payload, id });
+      } catch (e) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(e);
+      }
     });
   }
 
@@ -396,6 +413,7 @@ export function createWarehouseClient({
 
   /** Run a worker operation under submission-time 10 s deadline, 5 s watchdog, and 0..2 recoverySpawns. */
   async function runWithRecovery(deadlineAt, opFn, { allowRecovery = true, requireReady = true } = {}) {
+    const startAbortEpoch = abortEpoch;
     let recoverySpawns = 0;
     while (true) {
       remainingAttemptMs(deadlineAt);
@@ -406,7 +424,7 @@ export function createWarehouseClient({
         return await opFn(deadlineAt);
       } catch (e) {
         killWorker();
-        if (!allowRecovery || e?.noRetry || recoverySpawns >= maxRecoverySpawns || Date.now() >= deadlineAt) {
+        if (abortEpoch !== startAbortEpoch || !allowRecovery || e?.noRetry || recoverySpawns >= maxRecoverySpawns || Date.now() >= deadlineAt) {
           throw e;
         }
         recoverySpawns++;
@@ -416,7 +434,10 @@ export function createWarehouseClient({
   }
 
   // Capture submission deadline IMMEDIATELY and race BOTH queue wait and execution against it!
-  function enqueue(fn) {
+  function enqueue(fn, { bypassAdmission = false } = {}) {
+    if (admissionClosed && !bypassAdmission) {
+      return Promise.reject(Object.assign(new Error("Warehouse domain is quiescing/recovering"), { code: "ERR_DOMAIN_RECOVERING", noRetry: true }));
+    }
     const deadlineAt = Date.now() + totalDeadlineMs;
     const work = queue.then(() => {
       remainingAttemptMs(deadlineAt);
@@ -454,8 +475,17 @@ export function createWarehouseClient({
     return summary;
   }
 
+  async function enforceOsCheck(op, meta = {}) {
+    if (!osCheckOp) return;
+    const res = await osCheckOp(op, meta);
+    if (res && res.ok === false) {
+      throw new Error(res.error || `ERR_CAP_DENIED: ${op}`);
+    }
+  }
+
   async function init({ usersBytes, accountBytes, engagementBytes }) {
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_bootstrap", { framedReadOnly });
       const st = await raceDeadline(store.read(), deadlineAt, "Warehouse init IDB read");
       resetEpoch = st.resetEpoch | 0;
       targetStateRev = st.stateRev | 0;
@@ -471,12 +501,16 @@ export function createWarehouseClient({
         engagement_delta_b64: "",
       };
       catalogRev++;
-      return initAndHydrateOnce(deadlineAt);
+      const res = await initAndHydrateOnce(deadlineAt);
+      initialized = true;
+      return res;
     });
   }
 
   async function loadPacks({ usersBytes = null, accountBytes = null, engagementBytes = null }) {
+    if (framedReadOnly) throw new Error("Framed read-only preview: loading optional Warehouse packs is disabled.");
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_load_packs", { framedReadOnly });
       await reconcileFromStore(deadlineAt);
       const baseOverrides = {};
       if (usersBytes) baseOverrides.users_dim_b64 = bytesToBase64(usersBytes);
@@ -487,10 +521,37 @@ export function createWarehouseClient({
   }
 
   async function validateAndImportPack(bytes) {
+    if (framedReadOnly) throw new Error("Framed read-only preview: importing .alndw packs is disabled.");
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_import", { framedReadOnly, byteLength: bytes?.length || 0 });
       await reconcileFromStore(deadlineAt);
+      // Retain immutable base64 copy BEFORE any linear buffer transfer so staging cannot see a detached buffer!
+      const rawBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+      const b64 = bytesToBase64(rawBytes);
       const val = await runWithRecovery(deadlineAt, async (dl) => {
-        const r = await postAttempt({ type: "VALIDATE_IMPORT", bytes }, { deadlineAt: dl, checkEpoch: true });
+        if (osTransfer) {
+          const r = await osTransfer({
+            src: "workbench",
+            dst: "aliendw",
+            chanOid: "o_ipc_dw",
+            label: "alndw-import",
+            bytes: rawBytes,
+            stagePost: (xid, transferBuf) =>
+              postAttempt({ type: "STAGE_TRANSFER", xid, op: "VALIDATE_IMPORT", transferBuf }, { deadlineAt: dl, checkEpoch: true, transfer: [transferBuf] }),
+            releasePost: (xid) =>
+              postAttempt({ type: "IPC_RELEASE", xid }, { deadlineAt: dl, checkEpoch: true }),
+            discardPost: (xid) =>
+              postAttempt({ type: "IPC_DISCARD", xid }, { deadlineAt: dl, checkEpoch: false }).catch(() => {}),
+          });
+          if (!r.ok) {
+            const e = new Error(r.error || "Invalid ALNDW1 pack");
+            e.noRetry = true;
+            throw e;
+          }
+          return r.data;
+        }
+        const txBuf = rawBytes.slice().buffer;
+        const r = await postAttempt({ type: "VALIDATE_IMPORT", transferBuf: txBuf }, { deadlineAt: dl, checkEpoch: true, transfer: [txBuf] });
         if (!r.ok) {
           const e = new Error(r.error || "Invalid ALNDW1 pack");
           e.noRetry = true;
@@ -498,7 +559,6 @@ export function createWarehouseClient({
         }
         return r.data;
       }, { allowRecovery: false });
-      const b64 = bytesToBase64(bytes);
       const baseOverrides = {};
       if (val.table === "users_dim") baseOverrides.users_dim_b64 = b64;
       else if (val.table === "account_events") baseOverrides.account_events_b64 = b64;
@@ -512,6 +572,7 @@ export function createWarehouseClient({
   async function appendDeltaEvent(table, row) {
     if (framedReadOnly) return null;
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_delta_write", { table });
       await reconcileFromStore(deadlineAt);
       const res = await raceDeadline(store.appendAtomic(table, row, resetEpoch, MAX_DELTA_ROWS, deadlineAt), deadlineAt, "Warehouse delta append");
       const curEpoch = res.state.resetEpoch | 0;
@@ -530,16 +591,15 @@ export function createWarehouseClient({
       if (!res.committed) {
         return { deltaCount, resetEpoch, catalogRev, droppedByEpoch: true };
       }
-      await runWithRecovery(deadlineAt, async () => {
-        // initAndHydrateOnce encodes BOTH tables from deltaRowsAccount/Engagement and ACKs hydratedStateRev!
-        return true;
-      });
+      await runWithRecovery(deadlineAt, async () => true);
       return { deltaCount, resetEpoch, catalogRev };
     });
   }
 
   async function resetDeltas() {
+    if (framedReadOnly) throw new Error("Framed read-only preview: resetting Warehouse deltas is disabled.");
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_reset", { framedReadOnly });
       const next = await raceDeadline(store.bumpEpochReset(deadlineAt), deadlineAt, "Warehouse reset epoch");
       resetEpoch = next.resetEpoch | 0;
       targetStateRev = next.stateRev | 0;
@@ -561,6 +621,7 @@ export function createWarehouseClient({
 
   async function querySql(sql) {
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_query", { framedReadOnly });
       await reconcileFromStore(deadlineAt);
       return runWithRecovery(deadlineAt, async (dl) => {
         const r = await postAttempt(
@@ -574,6 +635,7 @@ export function createWarehouseClient({
 
   async function summaryFast() {
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_query", { framedReadOnly });
       await reconcileFromStore(deadlineAt);
       return runWithRecovery(deadlineAt, async (dl) => {
         const r = await postAttempt(
@@ -588,6 +650,7 @@ export function createWarehouseClient({
 
   async function extractMlSplit({ maxTrain = 240, maxVal = 140 } = {}) {
     return enqueue(async (deadlineAt) => {
+      await enforceOsCheck("wh_query", { framedReadOnly });
       await reconcileFromStore(deadlineAt);
       return runWithRecovery(deadlineAt, async (dl) => {
         const r = await postAttempt(
@@ -600,8 +663,45 @@ export function createWarehouseClient({
     });
   }
 
+  /**
+   * Serialized AlienOS crash & supervisor respawn: closes admission and aborts in-flight retries
+   * BEFORE taking the exclusive queue (preventing self-deadlock), kills concrete Worker, and
+   * preserves both lazy unopened state AND last-ACKed local .alndw imports across crash recovery.
+   */
+  async function forceCrashAndRespawn({ onBeginCrash = null, onBeginRecovery = null, onFinishRespawn = null } = {}) {
+    admissionClosed = true;
+    abortEpoch++;
+    killWorker("Warehouse domain crashed by supervisor", true);
+    try {
+      return await enqueue(async (deadlineAt) => {
+        await onBeginCrash?.();
+        killWorker("Warehouse domain quiescing", true);
+        let summary = null;
+        let ok = false;
+        try {
+          await onBeginRecovery?.();
+          if (initialized) {
+            await reconcileFromStore(deadlineAt);
+            catalog = { ...catalog, account_delta_b64: "", engagement_delta_b64: "" };
+            catalogRev++;
+            hydratedStateRev = -1;
+            summary = await initAndHydrateOnce(deadlineAt);
+          }
+          ok = true;
+        } finally {
+          await onFinishRespawn?.(ok);
+        }
+        return { ok, initialized, workerGen, summary };
+      }, { bypassAdmission: true });
+    } finally {
+      admissionClosed = false;
+    }
+  }
+
   function close() {
-    killWorker();
+    admissionClosed = true;
+    abortEpoch++;
+    killWorker("Warehouse client closed", true);
     bc?.close();
   }
 
@@ -614,7 +714,8 @@ export function createWarehouseClient({
     querySql,
     summaryFast,
     extractMlSplit,
-    getState: () => ({ workerGen, resetEpoch, hydratedStateRev, targetStateRev, catalogRev, deltaCount, hasDelta: deltaCount > 0, workerReady }),
+    forceCrashAndRespawn,
+    getState: () => ({ workerGen, resetEpoch, hydratedStateRev, targetStateRev, catalogRev, deltaCount, hasDelta: deltaCount > 0, workerReady, initialized }),
     close,
   };
 }
