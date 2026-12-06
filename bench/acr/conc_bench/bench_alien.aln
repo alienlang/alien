@@ -8,6 +8,10 @@
 
 (import acr_http :as http)
 
+;; Only the entry point is public, so the tree shaker drops every library export this program never reaches (the
+;; HTTPS, TLS, client and pool code of lib/acr_http.aln), as the C and Rust servers link only what they call.
+(export xa-cli-main)
+
 ;; Abort with a clear diagnostic when cond-ok is false.
 (def- assert-ok ((label str) cond-ok)
   (if cond-ok
@@ -334,14 +338,16 @@
 ;; Workload 5: http_server [port]
 ;; ---------------------------------------------------------------------------
 
-;; JSON handler for GET /bench returning the exact shared benchmark payload.
-(def- bench-http-handler ((req map)) -> map
+;; JSON response for GET /bench carrying the exact shared benchmark payload.
+(def- bench-http-response () -> map
   (http/acr-http-json 200 "{\"ok\":true,\"service\":\"conc_bench\"}"))
 
-;; Build the HTTP router serving GET /bench with 404 fallback.
+;; Build the HTTP router serving GET /bench with 404 fallback. Like the static responses of the C and Rust servers,
+;; the response is built once and every request returns it, so the keep-alive wire cache reuses its framing.
 (def- make-http-router () (!io !actors !dyn)
-  (http/acr-http-router
-    (list (list "GET" "/bench" bench-http-handler))))
+  (let ((resp (bench-http-response)))
+    (http/acr-http-router
+      (list (list "GET" "/bench" (lambda ((req map)) -> map resp))))))
 
 ;; Park the server main loop indefinitely until terminated by signal.
 (def- park-forever () !actors

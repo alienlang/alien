@@ -631,7 +631,7 @@ function xaAcrCompileUserForms(forms, o2P, preemptP) {
       const uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0);
       const asmRefs = xaAcrRtStockAsmRefs();
       const uRefs = ((asmRefs === null) ? uRefs1 : xaAppendFast(asmRefs, uRefs1));
-      const s2 = xaAirM4bStage2RtFromRefs(uRefs, cmod0b, null, bcloRefs1, null, null);
+      const s2 = xaAirM4bStage2RtFromRefs(uRefs, cmod0b, null, bcloRefs1, null, null, null);
       const cmod0d = nth(0n, s2);
       const sst2 = nth(1n, s2);
       const bcloRefs = nth(2n, s2);
@@ -1175,12 +1175,7 @@ function xaAcrLibStopRoutines() {
                 sym("let*"),
                 [
                   [sym("ep"), sym("i64"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4n]]],
-                  [sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n]],
-                  [
-                    sym("etc"),
-                    sym("i64"),
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 124104n]], 0n]
-                  ]
+                  [sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n]]
                 ],
                 [
                   sym("call-ext-raw-void"),
@@ -1189,11 +1184,28 @@ function xaAcrLibStopRoutines() {
                   [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 0n],
                   0n
                 ],
-                [sym("call-void"), "rt_lib_tc_free", sym("tc")],
                 [
-                  sym("if"),
-                  [sym("!="), sym("etc"), 0n],
-                  [sym("call-void"), "rt_pal_munmap_raw", sym("etc"), 131072n]
+                  sym("let"),
+                  [
+                    [
+                      sym("etc"),
+                      sym("i64"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 124104n]], 0n]
+                    ]
+                  ],
+                  [
+                    sym("call-void"),
+                    "rt_acr_lib_drain_cap_list",
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 0n]
+                  ],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 0n, 0n],
+                  [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520n]], 8n, 0n],
+                  [sym("call-void"), "rt_lib_tc_free", sym("tc")],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("etc"), 0n],
+                    [sym("call-void"), "rt_pal_munmap_raw", sym("etc"), 131072n]
+                  ]
                 ]
               ],
               [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
@@ -1283,6 +1295,11 @@ function xaAcrLibFreeRoutines() {
             sym("i64"),
             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n]
           ],
+          [
+            sym("rbufs"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0n]
+          ],
           [sym("i"), sym("i64"), 0n]
         ],
         [
@@ -1311,6 +1328,11 @@ function xaAcrLibFreeRoutines() {
           sym("if"),
           [sym("!="), sym("fst"), 0n],
           [sym("call-void"), "rt_pal_munmap_raw", sym("fst"), 4194304n]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("rbufs"), 0n],
+          [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840n]
         ],
         [
           sym("if"),
@@ -1352,6 +1374,7 @@ function xaAcrLibFreeRoutines() {
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n, 0n],
+        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_ctrl_inited"]], 0n, 0n],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0n, 0n],
@@ -1388,6 +1411,29 @@ function xaAcrLibFreeRoutines() {
             0n
           ],
           [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+        ],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_lib_drain_cap_list",
+      [[sym("hd"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
+      [
+        sym("let"),
+        [[sym("pgz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]]],
+        [
+          sym("while"),
+          [sym("!="), sym("hd"), 0n],
+          [
+            sym("let"),
+            [[sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hd")], 0n]]],
+            [sym("call-void"), "rt_pal_munmap_raw", sym("hd"), sym("pgz")],
+            [sym("set!"), sym("hd"), sym("nx")]
+          ]
         ],
         [sym("ret")]
       ]
@@ -1536,6 +1582,11 @@ function xaAcrLibFreeRoutines() {
           ]
         ],
         [
+          sym("call-void"),
+          "rt_acr_lib_drain_cap_list",
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_free"]], 0n]
+        ],
+        [
           sym("let"),
           [
             [
@@ -1546,6 +1597,7 @@ function xaAcrLibFreeRoutines() {
           ],
           [sym("if"), [sym("!="), sym("tab"), 0n], [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 4096n]]
         ],
+        [sym("call-void"), "rt_acr_msg_pool_drain"],
         [sym("tailcall"), "rt_acr_lib_reset_sched"]
       ]
     ]
@@ -1593,8 +1645,12 @@ function xaAcrLibGateRoutines() {
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tc_attached"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_ptr"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cblk_end"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_msg_cap"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_sleepers"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_nappers"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_idle_spinner"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_free"]], 0n, 0n],
+      [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_cnt"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_inited"]], 0n, 0n],
       [sym("ret")]
@@ -1922,6 +1978,7 @@ function xaAcrLibExpectedSigs() {
     ["rt_acr_lib_free_shards", ["i64", "i64"], null],
     ["rt_acr_lib_free_reactor", null, null],
     ["rt_acr_lib_zero_words", ["i64", "i64"], null],
+    ["rt_acr_lib_drain_cap_list", ["i64"], null],
     ["rt_acr_lib_free_sched", null, null],
     ["rt_acr_lib_reset_sched", null, null],
     ["rt_acr_lib_precheck", null, ["i64"]],

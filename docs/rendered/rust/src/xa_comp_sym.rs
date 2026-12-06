@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 72 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -47,11 +47,37 @@ pub fn xa_sym_widen_ok_p(t1: Val, t2: Val) -> Val {
     (if al_truthy(&(xa_sym_lit_p(t1))) { (t2 == "sym") } else { None })
 }
 
-/// One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
-/// covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
-/// (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+/// Tests whether a generic-pass target type accepts every plain `sym`: `sym` itself, a nullable `(? T)` whose
+/// inner type does, or a closed union listing `sym` (`(or sym str)`), so a singleton union widens into each.
+pub fn xa_sym_target_accepts_sym_p(db: Val) -> Val {
+    if (db == "sym") {
+        true
+    } else if (pairp(db) && (head(db) == "?") && pairp(tail(db))) {
+        xa_sym_target_accepts_sym_p(nth(1, db))
+    } else if (pairp(db) && (head(db) == "or") && pairp(tail(db)) && pairp(nth(1, db))) {
+        xa_sym_str_member_p("sym", nth(1, db))
+    } else {
+        None
+    }
+}
+
+/// One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to a `sym`-accepting target (`sym`,
+/// `(? sym)`, `(or sym str)`) inside immutable and covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`,
+/// `future`, `map`); a nullable `(? (or 'ok 'err))` widens only into a nullable target, so it never reaches a
+/// non-nullable `sym`. Strict invariant positions (`pid`, user invariant/contravariant generics) use
+/// `xa-gtyp-inv-eq-loop` and never widen through this helper.
 pub fn xa_sym_union_widen_ok_p(da: Val, db: Val) -> Val {
-    ((db == "sym") && (!xa_sym_members_gen(da).is_none()))
+    if (pairp(da) && (head(da) == "?") && pairp(tail(da))) {
+        if (pairp(db) && (head(db) == "?") && pairp(tail(db))) {
+            xa_sym_union_widen_ok_p(nth(1, da), nth(1, db))
+        } else {
+            None
+        }
+    } else if xa_sym_members_gen(da).is_none() {
+        None
+    } else {
+        xa_sym_target_accepts_sym_p(db)
+    }
 }
 
 /// Container element, key and value types, and every type a fresh unification variable absorbs, infer the
@@ -685,24 +711,61 @@ pub fn xa_sym_case_keys_safe(ks: Val, ms: Val, covered: Val) -> Val {
     }
 }
 
+/// Open-dispatch key scan of a `case` that HAS a catch-all over an inferred closed type: a key outside the
+/// type is dead but legal (a macro-generated dispatch table, or a scrutinee narrowed by `(eq x 'get)`), so only
+/// an always-wrong quoted key (`'get`, and the never-symbol `'nil`, `'t`, `'3`) and a repeated symbol key are
+/// rejected. Returns the extended seen-name list.
+pub fn xa_sym_case_keys_open(ks: Val, ms: Val, covered: Val) -> Val {
+    if pairp(ks).is_none() {
+        covered
+    } else {
+        let k = head(ks);
+        let nm = (if (symbolp(k) && (!k.is_none()) && (!(al_eq(k, true)))) { k.to_string() } else { None });
+        if (nm.is_none() && (!xa_sym_quote_expr_name(k).is_none())) {
+            xa_sym_quoted_key_err(k)
+        } else if (nm.is_none() && al_truthy(&(xa_sym_type_quote_p(k)))) {
+            panic!("{}", concat("Type error: unreachable case arm ", concat(xa_sym_key_disp(k), concat(" not in ", xa_sym_desc_disp(ms)))));
+        } else if nm.is_none() {
+            xa_sym_case_keys_open(tail(ks), ms, covered)
+        } else if al_truthy(&(xa_sym_str_member_p(nm, covered))) {
+            panic!("{}", concat("Type error: duplicate case arm '", nm));
+        } else {
+            xa_sym_case_keys_open(tail(ks), ms, cons(nm, covered))
+        }
+    }
+}
+
 /// Scans every clause of a `case` over a closed singleton symbol scrutinee, returning
-/// `(covered-names . has-catch-all)`; `safe` suppresses the diagnostics for the non-raising probe.
-pub fn xa_sym_case_scan(cls: Val, ms: Val, covered: Val, hasdef: Val, safe: Val) -> Val {
+/// `(covered-names . has-catch-all)`. `mode` 0 raises every diagnostic, 1 is the non-raising inference probe
+/// and 2 the open-dispatch scan (`xa-sym-case-keys-open`, whose seen names are not a coverage set).
+pub fn xa_sym_case_scan(cls: Val, ms: Val, covered: Val, hasdef: Val, mode: Val) -> Val {
     if cls.is_none() {
         cons(covered, hasdef)
     } else if pairp(head(cls)).is_none() {
         cons(covered, hasdef)
     } else if al_truthy(&(xa_sym_case_def_p(head(cls)))) {
-        xa_sym_case_scan(tail(cls), ms, covered, true, safe)
+        xa_sym_case_scan(tail(cls), ms, covered, true, mode)
     } else if pairp(tail(head(cls))).is_none() {
         cons(covered, hasdef)
     } else {
         let ks = xa_sym_case_keys(head(head(cls)));
-        xa_sym_case_scan(tail(cls), ms, if al_truthy(&(safe)) {
-            xa_sym_case_keys_safe(ks, ms, covered)
-        } else {
-            xa_sym_case_keys_scan(ks, ms, covered)
-        }, hasdef, safe)
+        xa_sym_case_scan(tail(cls), ms, (if (mode == 1) { xa_sym_case_keys_safe(ks, ms, covered) } else { (if (mode == 2) { xa_sym_case_keys_open(ks, ms, covered) } else { xa_sym_case_keys_scan(ks, ms, covered) }) }), hasdef, mode)
+    }
+}
+
+/// Tests whether a `case` reaches a `t`/`else` catch-all arm, stopping at the first malformed clause exactly as
+/// `xa-sym-case-scan` (and `xa-gtyp-case-has-def-p`) do.
+pub fn xa_sym_case_any_def_p(cls: Val) -> Val {
+    if pairp(cls).is_none() {
+        None
+    } else if pairp(head(cls)).is_none() {
+        None
+    } else if al_truthy(&(xa_sym_case_def_p(head(cls)))) {
+        true
+    } else if pairp(tail(head(cls))).is_none() {
+        None
+    } else {
+        xa_sym_case_any_def_p(tail(cls))
     }
 }
 
@@ -724,10 +787,13 @@ pub fn xa_sym_case_scrut_ok_p(scrut: Val) -> Val {
 }
 
 /// Full Wave-T12 `case` check: raises `duplicate case arm`, `unreachable case arm` and `non-exhaustive case`,
-/// and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all).
-pub fn xa_sym_case_verify(ms: Val, cls: Val) -> Val {
-    let sc = xa_sym_case_scan(cls, ms, None, None, None);
-    let miss = xa_sym_case_missing(ms, head(sc));
+/// and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all). A
+/// `case` with a catch-all is an open dispatch: unless `strictdef` says the closed type was declared, its keys
+/// get only the open scan, so an inferred type never turns a legal legacy arm into a compile error.
+pub fn xa_sym_case_verify(ms: Val, cls: Val, strictdef: Val) -> Val {
+    let isopen = (if strictdef.is_none() { xa_sym_case_any_def_p(cls) } else { None });
+    let sc = xa_sym_case_scan(cls, ms, None, None, (if al_truthy(&(isopen)) { 2 } else { 0 }));
+    let miss = (if al_truthy(&(isopen)) { None } else { xa_sym_case_missing(ms, head(sc)) });
     if miss.is_none() {
         true
     } else if (!tail(sc).is_none()) {
@@ -740,21 +806,24 @@ pub fn xa_sym_case_verify(ms: Val, cls: Val) -> Val {
 /// Non-raising exhaustiveness probe so type INFERENCE keeps the exact join of a statically total `case`
 /// (returning `t`) without turning a speculative inference round into a compile error.
 pub fn xa_sym_case_exh_p(ms: Val, cls: Val) -> Val {
-    let sc = xa_sym_case_scan(cls, ms, None, None, true);
+    let sc = xa_sym_case_scan(cls, ms, None, None, 1);
     ((!tail(sc).is_none()) || (xa_sym_case_missing(ms, head(sc))).is_none())
 }
 
 /// Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-/// whether the form is total; every other scrutinee keeps the caller's `hasdef`.
+/// whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
+/// closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
+/// rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
+/// catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
 pub fn xa_sym_case_chk_gen(scrut: Val, vt: Val, cls: Val, hasdef: Val) -> Val {
-    if ((!hasdef.is_none()) || xa_sym_case_scrut_ok_p(scrut).is_none()) {
+    if xa_sym_case_scrut_ok_p(scrut).is_none() {
         hasdef
     } else {
         let ms = xa_sym_members_gen(vt);
         if ms.is_none() {
             hasdef
         } else {
-            xa_sym_case_verify(ms, cls)
+            al_or(xa_sym_case_verify(ms, cls, None), || hasdef)
         }
     }
 }
@@ -787,7 +856,10 @@ pub fn xa_sym_case_chk_eval(scrut: Val, vt: Val, cls: Val, hasdef: Val, isinf: V
 }
 
 /// Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-/// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check.
+/// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
+/// pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
+/// annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
+/// (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
 pub fn xa_sym_case_exh_mono(scrut: Val, cls: Val, env: Val, state: Val) -> Val {
     if xa_sym_case_scrut_ok_p(scrut).is_none() {
         None
@@ -796,7 +868,7 @@ pub fn xa_sym_case_exh_mono(scrut: Val, cls: Val, env: Val, state: Val) -> Val {
         if ms.is_none() {
             None
         } else {
-            xa_sym_case_verify(ms, cls)
+            xa_sym_case_verify(ms, cls, pairp(tail(ms)))
         }
     }
 }

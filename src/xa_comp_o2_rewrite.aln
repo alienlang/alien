@@ -1344,7 +1344,7 @@
        "string-length" "vec-len" "f64-vec-len" "i64-vec-len"
        "f32-vec-len" "i32-vec-len" "u8-vec-len" "u8-vec-sum" "slice-len" "len"))
     ((equal argc 2)
-     (or (xa-str-in hn
+     (or (xa-word-pure2-p hn) (xa-str-in hn
            "fx+" "fx-" "fx*" "fx/" "fxmod"
            "fxand" "fxor" "fxxor" "fxshl" "fxshr"
            "fx<" "fx>" "fx<=" "fx>=" "fx="

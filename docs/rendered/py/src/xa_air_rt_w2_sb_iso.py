@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 20 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 21 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3751,6 +3751,54 @@ def xa_air_rt_w2s_sb_part_01():
         ]
     ]
 
+# Provide the original argument validation and diagnostics in standalone ELFs with no embedded JIT compiler.
+# local
+def xa_air_rt_w2s_unbacked_jit_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_aot_jit_call",
+            [[sym("forms"), sym("val")], [sym("fn_name"), sym("val")], [sym("args"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_sb_jitcall"]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("val->i64"), sym("fn_name")], 7], 2],
+                [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [None]]]
+            ],
+            [sym("call-void"), "rt_w2s_check_no_nul", sym("fn_name")],
+            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_nojit"]],
+            [sym("ret"), [None]]
+        ],
+        [
+            sym("routine"),
+            "rt_aot_jit_cli_exec",
+            [[sym("forms"), sym("val")], [sym("fn_name"), sym("i64")], [sym("args"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_nojit"]],
+            [sym("ret"), [None]]
+        ],
+        [
+            sym("routine"),
+            "rt_aot_jit_unwind",
+            [[sym("msg"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), sym("msg")]
+        ]
+    ]
+
 # Part 02 of the sb routine bundle assembled by xa-air-rt-w2s-sb-routines: rt_b_xa_jit_call.
 # local
 def xa_air_rt_w2s_sb_part_02():
@@ -5244,6 +5292,7 @@ def xa_air_rt_w2s_sb_routines():
     return xa_air_rt_w2s_concat(
         [
             xa_air_rt_w2s_sb_part_01(),
+            xa_air_rt_w2s_unbacked_jit_routines(),
             xa_air_rt_w2s_sb_part_02(),
             xa_air_rt_w2s_sb_part_03(),
             xa_air_rt_w2s_sb_part_04(),

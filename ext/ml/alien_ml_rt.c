@@ -1590,8 +1590,30 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             }
             return true;
         }
+#if defined(__AVX512F__)
+        if (sa && sa->dtype == DT_F32 && !ta && tb && M >= 2 && M <= 8)
+            return rt_op_gemm(st, sa, sb, M, N, K, false, true, out_h, errcode, errbuf, errsz);
+#endif
         return rt_gemm2_op(st, sa, sb, M, N, K, ta != 0, tb != 0,
                            out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "GEMV_ROWS") == 0) {
+        if (ntoks != 6) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "GEMV_ROWS expects 5 args");
+            return false;
+        }
+        uint64_t ha = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        int64_t M = 0, N = 0, K = 0;
+        if (!rt_parse_i64(toks[3], &M) || !rt_parse_i64(toks[4], &N) || !rt_parse_i64(toks[5], &K)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "bad GEMV_ROWS dims");
+            return false;
+        }
+        return rt_op_gemv_rows(st, rt_lookup_handle(st, ha), rt_lookup_handle(st, hb),
+                               M, N, K, out_h, errcode, errbuf, errsz);
     }
     if (strcmp(verb, "BMM") == 0) {
         if (ntoks != 9) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "BMM expects 8 args"); return false; }
@@ -1904,6 +1926,23 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_op_argsort(st, rt_lookup_handle(st, hi), outer, alen, inner, desc != 0,
                              out_h, errcode, errbuf, errsz);
     }
+    /* CR3-W1 begin */
+    if (strcmp(verb, "TOPK_F32") == 0) {
+        /* TOPK_F32 <scores f32[B*N]> <B> <N> <K> <indices i64[B*K]> -> values f32[B*K]; indices in place. */
+        if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "TOPK_F32 expects 5 args"); return false; }
+        uint64_t hx = 0, hi = 0;
+        int64_t B = 0, N = 0, K = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &hx, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &hi, errcode, errbuf, errsz)) return false;
+        if (!rt_parse_i64(toks[2], &B) || !rt_parse_i64(toks[3], &N) || !rt_parse_i64(toks[4], &K)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad TOPK_F32 args"); return false;
+        }
+        if (st->is_cuda) return rt_cuda_topk_f32(st, rt_lookup_handle(st, hx), B, N, K, rt_lookup_handle(st, hi),
+                                                 out_h, errcode, errbuf, errsz);
+        return rt_op_topk_f32(st, rt_lookup_handle(st, hx), B, N, K, rt_lookup_handle(st, hi),
+                              out_h, errcode, errbuf, errsz);
+    }
+    /* CR3-W1 end */
     if (strcmp(verb, "BUCKETIZE") == 0) {
         if (ntoks != 4) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "BUCKETIZE expects 3 args"); return false; }
         uint64_t hi = 0, hb = 0;
@@ -2368,7 +2407,8 @@ static bool is_compute_verb(const char *v) {
         case 'F':
             return strcmp(v, "FILL") == 0;
         case 'G':
-            return strcmp(v, "GEMM") == 0 || strcmp(v, "GEMM_EPI") == 0 || strcmp(v, "GATHER") == 0;
+            return strcmp(v, "GEMM") == 0 || strcmp(v, "GEMM_EPI") == 0 ||
+                   strcmp(v, "GEMV_ROWS") == 0 || strcmp(v, "GATHER") == 0;
         case 'H':
             return strcmp(v, "HSTU_ATTN_FWD") == 0 || strcmp(v, "HSTU_ATTN_BWD") == 0 ||
                    fp_verb(v);
@@ -2391,7 +2431,8 @@ static bool is_compute_verb(const char *v) {
         case 'S':
             return strcmp(v, "SCATTER_ADD") == 0;
         case 'T':
-            return strcmp(v, "TBE_FWD") == 0 || strcmp(v, "TBE_QUANT_FWD") == 0;
+            return strcmp(v, "TBE_FWD") == 0 || strcmp(v, "TBE_QUANT_FWD") == 0 ||
+                   strcmp(v, "TOPK_F32") == 0; /* CR3-W1 */
         case 'U':
             return strcmp(v, "UNIQUE_CONSECUTIVE") == 0;
         case 'L':
@@ -2504,6 +2545,15 @@ static bool rt_batch_ensure_op_toks(size_t need) {
     g_batch_scratch.op_toks = ot;
     g_batch_scratch.op_toks_cap = ncap;
     return true;
+}
+
+/* CR3-W1: true when a successful batch TOPK_F32 stored indices into a caller tensor. The op was
+ * validated (0 <= K <= N, indices[B*K]), so it wrote exactly when B*K > 0 and the destination is
+ * a handle; an empty TOPK, or one into a batch register, mutates nothing outside the batch. */
+static bool rt_batch_topk_wrote_ext(char **toks, int ntoks) {
+    int64_t b = 0, k = 0;
+    return ntoks == 6 && toks[5][0] == 'h' && toks[5][1] == ':' && rt_parse_i64(toks[2], &b) &&
+           rt_parse_i64(toks[4], &k) && b > 0 && k > 0;
 }
 
 static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
@@ -2924,6 +2974,10 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
             }
             step_ok = exec_compute_op(st, op_toks[i], op_ntoks[i], true, reg_h, (int)i,
                                       &out_h, errcode, errbuf, sizeof(errbuf));
+            /* CR3-W1: TOPK_F32 writes its indices into an existing tensor; once it stored into a
+             * caller handle (not a batch register) a later failure must poison the session. */
+            if (step_ok && v[0] == 'T' && strcmp(v, "TOPK_F32") == 0 && rt_batch_topk_wrote_ext(op_toks[i], op_ntoks[i]))
+                mutated_external = true;
         }
 
         if (!step_ok) goto batch_failed;
@@ -4309,7 +4363,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         /* CR1-W3 begin */
-        char payload[256];
+        char payload[512]; /* CR3-W1: room for the zero-copy replay counters */
         /* CR1-W3 end */
         rt_plan_info_payload(pl, payload, sizeof(payload));
         send_ok(fd, req_id, payload);

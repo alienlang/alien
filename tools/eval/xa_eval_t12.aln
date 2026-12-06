@@ -378,22 +378,25 @@
                     (if (null nm) "sym" nm) ")"))))
 
 ;; Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
-;; duplicates, whether they repeat across arms or inside one arm's key list.
-(def xae-t12-chk-case-keys (keys mems seen)
+;; duplicates, whether they repeat across arms or inside one arm's key list. `open` (a catch-all over a lone
+;; singleton, matching the compiler's open dispatch) skips the reachability test but still rejects quoted
+;; and repeated keys.
+(def xae-t12-chk-case-keys (keys mems seen open)
   (if (not (pairp keys))
     t
     (let ((k (car keys)))
       (cond
         ((xae-t12-quote-type-p k) (xae-t12-reject-quoted-key k))
+        ((and open (not (and (symbolp k) (not (null k))))) (xae-t12-chk-case-keys (cdr keys) mems seen open))
         ((not (and (symbolp k) (not (null k))))
          (xae-raise (cat "Type error: unreachable case arm key " (xae-format-sexp k)
                          ": not a member of " (xae-t12-mems-name mems ""))))
-        ((not (xae-t12-mem-p (string-downcase (str k)) mems))
-         (xae-raise (cat "Type error: unreachable case arm key '" (string-downcase (str k))
-                         ": not a member of " (xae-t12-mems-name mems ""))))
         ((has seen (string-downcase (str k)))
          (xae-raise (cat "Type error: duplicate case arm key '" (string-downcase (str k)))))
-        (t (xae-t12-chk-case-keys (cdr keys) mems (put seen (string-downcase (str k)) t)))))))
+        ((and (not open) (not (xae-t12-mem-p (string-downcase (str k)) mems)))
+         (xae-raise (cat "Type error: unreachable case arm key '" (string-downcase (str k))
+                         ": not a member of " (xae-t12-mems-name mems ""))))
+        (t (xae-t12-chk-case-keys (cdr keys) mems (put seen (string-downcase (str k)) t) open))))))
 
 ;; Lowercase names of the collected `case` keys, for the coverage comparison against the union's members.
 (def xae-t12-key-names (keys acc)
@@ -402,11 +405,12 @@
     (xae-t12-key-names (cdr keys) (cons (string-downcase (str (car keys))) acc))))
 
 ;; Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-;; absorbs the remaining members.
+;; absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
+;; (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
 (def xae-t12-chk-case-arms (mems cls)
   (bind (keys dflt) (xae-t12-case-keys cls nil nil)
     (progn
-      (xae-t12-chk-case-keys keys mems (map))
+      (xae-t12-chk-case-keys keys mems (map) (and dflt (not (pairp (cdr mems)))))
       (if dflt
         t
         (let ((miss (xae-t12-missing mems (xae-t12-key-names keys nil) nil)))

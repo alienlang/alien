@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1561,6 +1561,15 @@ pub fn xa_enc_movdqu_xrip_dst(xmm: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val
 /// Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
 pub fn xa_enc_movdqu_xrip_raw(xmm: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     xa_enc_movdqu_xrip_dst(xmm, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+}
+
+/// Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15).
+pub fn xa_enc_movdqu_xrip_ext(xmm: Val, acc: Val) -> Val {
+    let x = xa_chk_reg16(xmm, "movdqu-xrip");
+    let hi = xa_reg_hi(x);
+    let mrm = xa_modrm(0, xa_reg_lo(x), 5);
+    let pfx = (if (hi == 1) { xa_pk5(243, 68, 15, 111, mrm) } else { xa_pk4(243, 15, 111, mrm) });
+    cons(xa_pk_u32(0), cons(pfx, acc))
 }
 
 /// Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
@@ -3192,7 +3201,10 @@ fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
                                     (lbl == "rt_shm_tab") ||
                                     (
                                         (lbl == "rt_proc_tab") ||
-                                        ((lbl == "rt_mmap_tab") || ((lbl == "rt_pal_futex_table") || (lbl == "rt_lib_init_errbuf")))
+                                        (
+                                            (lbl == "rt_mmap_tab") ||
+                                            ((lbl == "rt_uring_tab") || ((lbl == "rt_pal_futex_table") || (lbl == "rt_lib_init_errbuf")))
+                                        )
                                     )
                                 )
                             )
@@ -3884,7 +3896,7 @@ pub fn xa_inst_size_opts(ins: Val, pos: Val, tc_r15_p: Val) -> Val {
             7
         } else if (op == 150) {
             11
-        } else if (op == 180) {
+        } else if (op == 182) {
             8
         } else {
             xa_inst_size(ins, pos)
@@ -3907,7 +3919,7 @@ pub fn xa_enc_inst_raw_opts(ins: Val, vaddr: Val, lbls: Val, acc: Val, tc_r15_p:
         xa_enc_r15op_raw(137, nth(2, ins), nth(1, ins), acc)
     } else if (al_truthy(&(tc_r15_p)) && (op == 150)) {
         xa_enc_mov_r15i64_raw(nth(1, ins), nth(2, ins), acc)
-    } else if (al_truthy(&(win64_p)) && (op == 180)) {
+    } else if (al_truthy(&(win64_p)) && (op == 182)) {
         cons(xa_pk_u32(xa_chk_i32(nth(1, ins), "win64-probe")), cons(xa_pk4(72, 133, 164, 36), acc))
     } else {
         xa_enc_inst_raw(ins, vaddr, lbls, acc)
@@ -4240,7 +4252,7 @@ pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, 
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(xa_obj_x64_unw_push_op(nth(1, ins), rel), ops), nk, acc)
                 } else if (op == 20) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), rel, cons(vec![sym("alloc"), rel, 8], ops), nk, acc)
-                } else if (op == 180) {
+                } else if (op == 182) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("nofp"), pro, ops, nk, acc)
                 } else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
                     xa_obj_x64_collect_unwind(tail(insts), npos, tc_r15_p, fn_, start, sym("done"), rel, cons(vec![sym("set-fpreg"), rel, 5, 0], ops), 0, acc)
@@ -4267,16 +4279,16 @@ pub fn xa_obj_x64_collect_unwind(insts: Val, pos: Val, tc_r15_p: Val, fn_: Val, 
     }
 }
 
-/// Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+/// Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 pub fn xa_obj_x64_win64_probes(k: Val, n: Val, acc: Val) -> Val {
     if (k > n) {
         if ((n & 4095) == 0) {
             acc
         } else {
-            cons(vec![180, al_wrap((0 - n))], acc)
+            cons(vec![182, al_wrap((0 - n))], acc)
         }
     } else {
-        xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons(vec![180, al_wrap((0 - k))], acc))
+        xa_obj_x64_win64_probes(al_wrap((k + 4096)), n, cons(vec![182, al_wrap((0 - k))], acc))
     }
 }
 

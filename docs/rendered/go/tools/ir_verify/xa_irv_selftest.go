@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 50 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 51 fns, 0 structs | 20 effectful]
 // effects: spawn=1
 package alien
 
@@ -2352,7 +2352,7 @@ func xavAirNegExpectedGroup05() XaiStrPairList {
 	}
 }
 
-// Expected rejection reasons 06, entries 623-686 of xav-air-neg-expected, in original suite order.
+// Expected rejection reasons 06, entries 623-688 of xav-air-neg-expected, in original suite order.
 // local
 func xavAirNegExpectedGroup06() XaiStrPairList {
 	return []any{
@@ -2420,6 +2420,8 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-o2r37-l2-quad-value-slot", "xfn_o2r37_670@6: quad-label data word names a non-entry code label or forbidden runtime label: xsym_0"),
 		alCons("air-mir-neg-o2r37-l2-quad-acr-global", "xfn_o2r37_671@6: quad-label data word names a non-entry code label or forbidden runtime label: acr_o2r37_global"),
 		alCons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
+		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 	}
 }
 
@@ -2544,6 +2546,12 @@ func xavAirFuncallMvPath() string {
 // results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
 func xavAirMulfxPath() string {
 	return "tests/regress/sol4_r28_mul_const_trusted_ok.aln"
+}
+
+// Regression source shared with the runtime corpus: inline `fxmulhi`, word-load and strbuf-append results kept live
+// across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
+func xavAirWordfxPath() string {
+	return "tests/regress/r16_word_live_gc.aln"
 }
 
 // Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
@@ -2976,7 +2984,8 @@ func xavCollectAirRegTailfall(rmap any, af int64, mf int64, mi int64, verbose an
 	}
 }
 
-// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals.
+// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_wordfx, reg_tailfall) into the running
+// AIR totals.
 // !caps: !io
 func xavCollectAirRegs(rmap any, af int64, mf int64, mi int64, verbose any) (any, any, any, any, any) {
 	ok1, af1, mf1, mi1, err1 := xavCollectAirReg(rmap, "reg_n22", af, mf, mi, verbose)
@@ -2991,7 +3000,12 @@ func xavCollectAirRegs(rmap any, af int64, mf int64, mi int64, verbose any) (any
 			if (ok3 == nil) {
 				return nil, af3, mf3, mi3, err3
 			} else {
-				return xavCollectAirRegTailfall(rmap, af3, mf3, mi3, verbose)
+				ok4, af4, mf4, mi4, err4 := xavCollectAirReg(rmap, "reg_wordfx", af3, mf3, mi3, verbose)
+				if (ok4 == nil) {
+					return nil, af4, mf4, mi4, err4
+				} else {
+					return xavCollectAirRegTailfall(rmap, af4, mf4, mi4, verbose)
+				}
 			}
 		}
 	}
@@ -3433,9 +3447,9 @@ func xavRunShUnitsRtLoop(cases any, comp string, rtTbls []any, cnt int64, verbos
 	}
 }
 
-// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
-// AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
-// cross-check in parallel LPT order.
+// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tailfall
+// regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the
+// encoder cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
@@ -3501,6 +3515,9 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:reg_mulfx:air", xavAirMulfxPath(), "reg_mulfx_air", nil},
 		[]any{alSym("air"), "air:reg_mulfx:m4b", xavAirMulfxPath(), "reg_mulfx_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_mulfx:o2", xavAirMulfxPath(), "reg_mulfx_air_o2"},
+		[]any{alSym("air"), "air:reg_wordfx:air", xavAirWordfxPath(), "reg_wordfx_air", nil},
+		[]any{alSym("air"), "air:reg_wordfx:m4b", xavAirWordfxPath(), "reg_wordfx_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_wordfx:o2", xavAirWordfxPath(), "reg_wordfx_air_o2"},
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},

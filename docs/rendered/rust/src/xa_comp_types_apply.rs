@@ -956,12 +956,13 @@ fn xa_gtyp_apcv_mono(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Va
         let iptypes = al_at(mono, 1);
         let dyn2 = if al_truthy(&(al_at(mono, 5))) {
             {
+                let dyn2a = xa_gtyp_chk_any_args(hn, arg_vals, state, dyn_);
                 let _sl = if al_truthy(&(state[10])) {
-                    xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn_)
+                    xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a)
                 } else {
                     true
                 };
-                dyn_
+                dyn2a
             }
         } else {
             {
@@ -1020,18 +1021,14 @@ fn xa_gtyp_apcv_plain(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: V
     } else {
         true
     };
-    let dyn1 = if (al_truthy(&(hasf)) && (argc == par) && (fnent.is_none() || (al_at(fnent, 4)).is_none())) {
-        {
-            let la = if (fnent.is_none() || al_truthy(&(al_at(fnent, 3)))) {
-                xa_gtyp_lit_args(args_orig, arg_vals, ptypes, env, state, dyn_, None)
-            } else {
-                cons(arg_vals, dyn_)
-            };
-            xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la))
-        }
-    } else {
-        dyn_
-    };
+    let dyn1 = (if (al_truthy(&(hasf)) && (argc == par) && (fnent.is_none() || (al_at(fnent, 4)).is_none())) { {
+        let la = if (fnent.is_none() || al_truthy(&(al_at(fnent, 3)))) {
+            xa_gtyp_lit_args(args_orig, arg_vals, ptypes, env, state, dyn_, None)
+        } else {
+            cons(arg_vals, dyn_)
+        };
+        xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la))
+    } } else { (if (hasf.is_none() || (argc == par)) { xa_gtyp_chk_any_args(hn, arg_vals, state, dyn_) } else { dyn_ }) });
     if al_truthy(&(xa_gtyp_widened_p(grhit))) {
         cons(None, dyn1)
     } else if (!grhit.is_none()) {
@@ -1257,7 +1254,20 @@ fn xa_gtyp_apcv_fast_bi(hn: Val, argc: Val, arg_vals: Val, state: Val) -> Val {
                     let t0 = nth(0, arg_vals);
                     let t1 = nth(1, arg_vals);
                     if ((t0.is_none() || (t0 == "i64")) && (t1.is_none() || (t1 == "i64"))) {
-                        if al_truthy(&(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr"))) {
+                        if al_truthy(&(xa_str_in(
+                            hn,
+                            "fx+",
+                            "fx-",
+                            "fx*",
+                            "fx/",
+                            "fxmod",
+                            "fxand",
+                            "fxor",
+                            "fxxor",
+                            "fxshl",
+                            "fxshr",
+                            "fxmulhi"
+                        ))) {
                             "i64"
                         } else if al_truthy(&(xa_str_in(hn, "fx=", "fx<", "fx>", "fx<=", "fx>="))) {
                             "bool"

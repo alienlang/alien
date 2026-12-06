@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 25 effectful]
 // effects: sys-exec=9
 package alien
 
@@ -902,7 +902,7 @@ func xacTraitClauses(f any) any {
 }
 
 // Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
-func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrintmap, tmap XacStrintmap, mexps XacOpts, mtyps XacModtypemap) int64 {
+func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrintmap, tmap XacStrintmap, mexps XacOpts, mtyps XacModtypemap, ra XacStrset) int64 {
 	if (forms == nil) {
 		return acc
 	} else {
@@ -916,26 +916,27 @@ func xacCountContractsLoop(forms []any, acc int64, curMod any, baseTmap XacStrin
 			mname := stringDowncase(alStr(alHead(alTail(f))))
 			mt := alGet(mtyps, mname)
 			modT := func() any { if (mt == nil) { return baseTmap }; return xacBindImportedTkeys(mapKeys(mt), mname, nil, true, baseTmap) }()
-			subCnt := xacCountContractsLoop(alTail(alTail(f)), 0, mname, modT, modT, mexps, mtyps)
-			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps)
+			subCnt := xacCountContractsLoop(alTail(alTail(f)), 0, mname, modT, modT, mexps, mtyps, ra)
+			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps, ra)
 		} else if (pairp(f) && alEq(alHead(f), alSym("import"))) {
 			nt := xacApplyImpTypes(f, curMod, tmap, mexps, mtyps)
-			return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps)
+			return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps, ra)
 		} else if alTruthy(xacIsImplFormP(f)) {
-			subCnt := xacCountContractsLoop(xacImplClauses(f), 0, curMod, baseTmap, tmap, mexps, mtyps)
-			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps)
+			subCnt := xacCountContractsLoop(xacImplClauses(f), 0, curMod, baseTmap, tmap, mexps, mtyps, ra)
+			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps, ra)
 		} else if alTruthy(xacIsTraitFormP(f)) {
-			subCnt := xacCountContractsLoop(xacTraitClauses(f), 0, curMod, baseTmap, tmap, mexps, mtyps)
-			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps)
+			subCnt := xacCountContractsLoop(xacTraitClauses(f), 0, curMod, baseTmap, tmap, mexps, mtyps, ra)
+			return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps, ra)
 		} else {
 			return xacCountContractsLoop(
 				rem,
-				func() any { if alTruthy(xacDefunHasEnsuresWith(f, tmap)) { return (acc + 1) }; return acc }(),
+				func() any { if (alTruthy(xacDefunHasEnsuresWith(f, tmap)) || alTruthy(xacDefAliasRefinedP(f, ra, nil))) { return (acc + 1) }; return acc }(),
 				curMod,
 				baseTmap,
 				tmap,
 				mexps,
 				mtyps,
+				ra,
 			)
 		}
 	}
@@ -987,7 +988,16 @@ func xacCountContractsFile(path string) XacResult[any] {
 			st := xacCollectModTdeclsState(forms, nil, map[any]any{}, map[any]any{})
 			baseT := alHead(st)
 			mtyps := alTail(st)
-			return alCons(true, xacCountContractsLoop(forms, 0, nil, baseT, baseT, map[any]any{}, mtyps))
+			return alCons(true, xacCountContractsLoop(
+				forms,
+				0,
+				nil,
+				baseT,
+				baseT,
+				map[any]any{},
+				mtyps,
+				xacRefinedAliasNames(forms),
+			))
 		}(),
 	)
 }
@@ -1225,32 +1235,563 @@ func xacPruneCandidateP(f any) bool {
 	return ((!(xacPruneDefName(f) == nil)) && (!alTruthy(xacPruneMaybeContractP(f))))
 }
 
-// Split top-level forms into (candidates . roots): candidates are contract-free defs directly inside
-// (module ...) forms; roots are every other form (module export lists excluded).
-func xacPruneSplitLoop(forms []any, cands []any, roots []any) struct{ Head []any; Tail []any } {
+// Gather every def form of a program: top level, module bodies, and impl and trait method clauses.
+func xacPruneAllDefs(forms any, acc []any) []any {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := alHead(forms)
+		rem := alTail(forms)
+		if (!(xacPruneDefName(f) == nil)) {
+			return xacPruneAllDefs(rem, alCons(f, acc))
+		} else if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
+			return xacPruneAllDefs(rem, xacPruneAllDefs(alTail(alTail(f)), acc))
+		} else if alTruthy(xacIsImplFormP(f)) {
+			return xacPruneAllDefs(rem, xacPruneAllDefs(xacImplClauses(f), acc))
+		} else if alTruthy(xacIsTraitFormP(f)) {
+			return xacPruneAllDefs(rem, xacPruneAllDefs(xacTraitClauses(f), acc))
+		} else {
+			return xacPruneAllDefs(rem, acc)
+		}
+	}
+}
+
+// Is `f` a type declaration (struct, defstruct, data, type, enum or newtype) with a header?
+func xacPruneTdeclP(f any) bool {
+	return (pairp(f) &&
+		symbolp(alHead(f)) &&
+		pairp(alTail(f)) &&
+		alTruthy(func() any {
+			h := stringDowncase(alStr(alHead(f)))
+			return (alEqual(h, "struct") ||
+				alEqual(h, "defstruct") ||
+				alEqual(h, "data") ||
+				alEqual(h, "type") ||
+				alEqual(h, "enum") ||
+				alEqual(h, "newtype"))
+		}()))
+}
+
+// Add a declared name to `acc` both as written and with trailing '?'/'!' stripped, the two spellings
+// xac-prune-any-tname-p compares mentioned symbols against.
+func xacPrunePutName(acc XacStrset, nm string) XacStrset {
+	return alPut(alPut(acc, nm, true), xacPruneStripSuffix(nm, alLen(nm)), true)
+}
+
+// Add the variant names of an ADT or enum body (bare symbols and clause heads) to `acc`.
+func xacPruneVariantNames(vs any, acc XacStrset) XacStrset {
+	if (!pairp(vs)) {
+		return acc
+	} else if symbolp(alHead(vs)) {
+		return xacPruneVariantNames(alTail(vs), xacPrunePutName(acc, xacSymBaseName(alHead(vs))))
+	} else if (pairp(alHead(vs)) && symbolp(alHead(alHead(vs)))) {
+		return xacPruneVariantNames(alTail(vs), xacPrunePutName(acc, xacSymBaseName(alHead(alHead(vs)))))
+	} else {
+		return xacPruneVariantNames(alTail(vs), acc)
+	}
+}
+
+// Record one type declaration: an unparameterized `(type NAME body)` alias seen once goes to the alias map;
+// every other declared name (structs, ADTs, enums, newtypes, their variants, parameterized or repeated
+// aliases) goes to `others`. Returns (aliases . others).
+func xacPruneTdeclAdd(f any, al map[string]any, others XacStrset) struct{ Head map[string]any; Tail XacStrset } {
+	h := stringDowncase(alStr(alHead(f)))
+	raw := xacTypeHdrName(alHead(alTail(f)))
+	nm := func() any { if (raw == nil) { return nil }; return xacSymBaseName(raw) }()
+	o1 := func() any { if (alEqual(h, "data") || alEqual(h, "enum")) { return xacPruneVariantNames(alTail(alTail(f)), others) }; return others }()
+	if (nm == nil) {
+		return alCons(al, o1)
+	} else if (alEqual(h, "type") &&
+		symbolp(alHead(alTail(f))) &&
+		(xacProperListLenLoop(f, 0) == 3) &&
+		(!(alHas(al, nm)))) {
+		return alCons(alPut(al, nm, nth(2, f)), o1)
+	} else {
+		return alCons(al, xacPrunePutName(o1, nm))
+	}
+}
+
+// Collect the type declarations of a program at any nesting as (aliases . others) (xac-prune-tdecl-add).
+func xacPruneTdecls(forms any, acc struct{ Head map[string]any; Tail XacStrset }) struct{ Head map[string]any; Tail XacStrset } {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := alHead(forms)
+		rem := alTail(forms)
+		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
+			return xacPruneTdecls(rem, xacPruneTdecls(alTail(alTail(f)), acc))
+		} else if alTruthy(xacPruneTdeclP(f)) {
+			return xacPruneTdecls(rem, xacPruneTdeclAdd(f, alHead(acc), alTail(acc)))
+		} else {
+			return xacPruneTdecls(rem, acc)
+		}
+	}
+}
+
+// Arity a compound plain type head takes: 1 for list/pvec/?/future/vec (a second `vec` argument is a
+// length index), 2 for pair/map, -1 (one or more) for tuple, -2 (two or more) for or, and 0 for every other
+// head (scalars, typed vectors, fn, values, user types), which is never plain.
+func xacPruneHeadArity(h any) int64 {
+	if (!symbolp(h)) {
+		return 0
+	} else {
+		s := xacUnbangStr(h)
+		if (alEqual(s, "list") ||
+			alEqual(s, "pvec") ||
+			alEqual(s, "?") ||
+			alEqual(s, "future") ||
+			alEqual(s, "vec") ||
+			alEqual(s, "vector")) {
+			return 1
+		} else if (alEqual(s, "pair") || alEqual(s, "map")) {
+			return 2
+		} else if alEqual(s, "tuple") {
+			return -1
+		} else if alEqual(s, "or") {
+			return -2
+		} else {
+			return 0
+		}
+	}
+}
+
+// Is a type expression built purely from builtin type names, well-formed unions, lists, pairs, maps, tuples
+// and options of them, and the plain aliases `pa` (no refinement, struct, ADT, singleton symbol, literal,
+// function type or length index)?
+func xacPrunePlainTypeP(ty any, pa XacStrset) bool {
+	if symbolp(ty) {
+		return (alTruthy(xacKnownPrimTypeP(ty)) || alHas(pa, xacSymBaseName(ty)))
+	} else if pairp(ty) {
+		ar := xacPruneHeadArity(alHead(ty))
+		n := xacProperListLenLoop(alTail(ty), 0)
+		return ((!(ar == 0)) &&
+			alTruthy(func() any { if (ar > 0) { return (n == ar) }; return (n >= alWrap((0 - ar))) }()) &&
+			alTruthy(xacPrunePlainTypesP(alTail(ty), pa)))
+	} else {
+		return nil
+	}
+}
+
+// Is every element of a proper list a plain type (xac-prune-plain-type-p)?
+func xacPrunePlainTypesP(ts any, pa XacStrset) bool {
+	if (ts == nil) {
+		return true
+	} else if pairp(ts) {
+		return (alTruthy(xacPrunePlainTypeP(alHead(ts), pa)) && alTruthy(xacPrunePlainTypesP(alTail(ts), pa)))
+	} else {
+		return nil
+	}
+}
+
+// One pass of the plain-alias fixpoint: add each alias outside `others` whose body is plain under `pa`.
+// Returns (changed . pa).
+func xacPrunePaPass(names []string, al map[string]any, others XacStrset, pa XacStrset, changed bool) struct{ Head bool; Tail XacStrset } {
+	if (names == nil) {
+		return alCons(changed, pa)
+	} else if ((!(alHas(pa, alHead(names)))) &&
+		(!(alHas(others, alHead(names)))) &&
+		alTruthy(xacPrunePlainTypeP(alGet(al, alHead(names)), pa))) {
+		return xacPrunePaPass(alTail(names), al, others, alPut(pa, alHead(names), true), true)
+	} else {
+		return xacPrunePaPass(alTail(names), al, others, pa, changed)
+	}
+}
+
+// Iterate xac-prune-pa-pass to its fixpoint: the aliases that only rename plain types.
+func xacPrunePaFix(al map[string]any, others XacStrset, pa XacStrset) XacStrset {
+	r := xacPrunePaPass(mapKeys(al), al, others, pa, nil)
+	if alTruthy(alHead(r)) {
+		return xacPrunePaFix(al, others, alTail(r))
+	} else {
+		return alTail(r)
+	}
+}
+
+// Declared type names that may carry an obligation: every name in `others` plus each alias not in `pa`.
+func xacPruneOblTnames(names []string, pa XacStrset, acc XacStrset) XacStrset {
+	if (names == nil) {
+		return acc
+	} else if alHas(pa, alHead(names)) {
+		return xacPruneOblTnames(alTail(names), pa, acc)
+	} else {
+		return xacPruneOblTnames(alTail(names), pa, xacPrunePutName(acc, alHead(names)))
+	}
+}
+
+// Is every parameter of a def either bare or a two-element `(name type)` with a plain type?
+func xacPruneParamsPlainP(ps any, pa XacStrset) bool {
+	if (ps == nil) {
+		return true
+	} else if (!pairp(ps)) {
+		return nil
+	} else if symbolp(alHead(ps)) {
+		return xacPruneParamsPlainP(alTail(ps), pa)
+	} else if (pairp(alHead(ps)) && pairp(alTail(alHead(ps))) && (alTail(alTail(alHead(ps))) == nil)) {
+		return (alTruthy(xacPrunePlainTypeP(alHead(alTail(alHead(ps))), pa)) &&
+			alTruthy(xacPruneParamsPlainP(alTail(ps), pa)))
+	} else {
+		return nil
+	}
+}
+
+// Are the parameter annotations and the declared return type (if any) of def `f` all plain?
+func xacPruneSigPlainP(f any, pa XacStrset) bool {
+	after := alTail(alTail(alTail(f)))
+	return (alTruthy(xacPruneParamsPlainP(nth(2, f), pa)) &&
+		((!(pairp(after) && alTruthy(xacArrowSymP(alHead(after))) && pairp(alTail(after)))) ||
+			alTruthy(xacPrunePlainTypeP(alHead(alTail(after)), pa))))
+}
+
+// Drop trailing '?' and '!' bytes from the first `n` bytes of `s`.
+func xacPruneStripSuffix(s string, n int64) string {
+	if ((n > 0) && ((alAt(s, alWrap((n - 1))) == 63) || (alAt(s, alWrap((n - 1))) == 33))) {
+		return xacPruneStripSuffix(s, alWrap((n - 1)))
+	} else {
+		return alSub(s, 0, n)
+	}
+}
+
+// Is some run of '-'-separated components of `s` starting at byte `i` (ending at or after `j`) in `tn`?
+func xacPruneTnameEnds(s string, i int64, j int64, n int64, tn XacStrset) bool {
+	d := stringFind(s, "-", j)
+	if (d < 0) {
+		return alHas(tn, alSub(s, i, n))
+	} else {
+		return (alHas(tn, alSub(s, i, d)) || alTruthy(xacPruneTnameEnds(s, i, alWrap((d + 1)), n, tn)))
+	}
+}
+
+// Try every component start of `s` at or after byte `i` for xac-prune-tname-ends.
+func xacPruneTnameStarts(s string, i int64, n int64, tn XacStrset) bool {
+	if (i > n) {
+		return nil
+	} else if alTruthy(xacPruneTnameEnds(s, i, i, n, tn)) {
+		return true
+	} else {
+		d := stringFind(s, "-", i)
+		if (d < 0) {
+			return nil
+		} else {
+			return xacPruneTnameStarts(s, alWrap((d + 1)), n, tn)
+		}
+	}
+}
+
+// Does any mentioned symbol name a declared type or contain one as a run of '-'-separated components (after
+// trailing '?'/'!'), the way struct/ADT constructors, accessors and predicates (make-s, s-a, s?) do?
+func xacPruneAnyTnameP(syms []string, tn XacStrset) bool {
+	if (syms == nil) {
+		return nil
+	} else if alTruthy(xacPruneTnameStarts(alHead(syms), 0, alLen(alHead(syms)), tn)) {
+		return true
+	} else if alTruthy(func() any {
+		core := xacPruneStripSuffix(alHead(syms), alLen(alHead(syms)))
+		return xacPruneTnameStarts(core, 0, alLen(core), tn)
+	}()) {
+		return true
+	} else {
+		return xacPruneAnyTnameP(alTail(syms), tn)
+	}
+}
+
+// Is any string of `xs` in the set `s`?
+func xacPruneAnyInP(xs []string, s XacStrset) bool {
+	if (xs == nil) {
+		return nil
+	} else if alHas(s, alHead(xs)) {
+		return true
+	} else {
+		return xacPruneAnyInP(alTail(xs), s)
+	}
+}
+
+// Is a `let`-family binding list free of non-plain `((name type) value)` annotations?
+func xacPruneBindsPlainP(bs any, pa XacStrset) bool {
+	if (!pairp(bs)) {
+		return true
+	} else if (pairp(alHead(bs)) && pairp(alHead(alHead(bs)))) {
+		return (alTruthy(xacPruneParamsPlainP([]any{alHead(alHead(bs))}, pa)) &&
+			alTruthy(xacPruneBindsPlainP(alTail(bs), pa)))
+	} else {
+		return xacPruneBindsPlainP(alTail(bs), pa)
+	}
+}
+
+// Does a lambda/fn form carry a non-plain parameter or `-> type` annotation?
+func xacPruneLambdaOblP(e any, pa XacStrset) bool {
+	return ((!pairp(alTail(e))) ||
+		(!(alTruthy(xacPruneParamsPlainP(alHead(alTail(e)), pa)))) ||
+		(pairp(alTail(alTail(e))) &&
+			alTruthy(xacArrowSymP(alHead(alTail(alTail(e))))) &&
+			((!pairp(alTail(alTail(alTail(e))))) ||
+				(!(alTruthy(xacPrunePlainTypeP(alHead(alTail(alTail(alTail(e)))), pa)))))))
+}
+
+// Does a def/def-/defun/defun-local form carry an own obligation: a possible contract, a generic header (type
+// or length parameters), or a non-plain signature?
+func xacPruneDefOblP(e any, pa XacStrset) bool {
+	return (alTruthy(xacPruneMaybeContractP(e)) ||
+		pairp(alHead(alTail(e))) ||
+		(!(alTruthy(xacPruneSigPlainP(e, pa)))))
+}
+
+// Does one subform of a def carry a Wave-T12 annotation: a non-plain lambda/let/bind/nested-def annotation,
+// a typed-vector head `(i64-vec ...)`, a `(vec T N)` whose element is a type name, or an `or` with a quoted
+// singleton symbol? Over-approximates on ordinary code (only keeps more defs).
+func xacPruneNodeOblP(e any, pa XacStrset, tn XacStrset) bool {
+	h := func() any { if symbolp(alHead(e)) { return xacUnbangStr(alHead(e)) }; return "" }()
+	if (!(xacPruneDefName(e) == nil)) {
+		return xacPruneDefOblP(e, pa)
+	} else if (alEqual(h, "lambda") || alEqual(h, "fn")) {
+		return xacPruneLambdaOblP(e, pa)
+	} else if (alEqual(h, "let") || alEqual(h, "let*") || alEqual(h, "letrec") || alEqual(h, "letrec*")) {
+		return (pairp(alTail(e)) && (!(alTruthy(xacPruneBindsPlainP(alHead(alTail(e)), pa)))))
+	} else if alEqual(h, "bind") {
+		return (pairp(alTail(e)) && (!(alTruthy(xacPruneParamsPlainP(alHead(alTail(e)), pa)))))
+	} else if (alEqual(h, "i64-vec") ||
+		alEqual(h, "f64-vec") ||
+		alEqual(h, "f32-vec") ||
+		alEqual(h, "i32-vec") ||
+		alEqual(h, "u8-vec")) {
+		return true
+	} else if (alEqual(h, "vec") || alEqual(h, "vector")) {
+		return (pairp(alTail(e)) &&
+			pairp(alTail(alTail(e))) &&
+			symbolp(alHead(alTail(e))) &&
+			(alTruthy(xacKnownPrimTypeP(alHead(alTail(e)))) ||
+				alHas(pa, xacSymBaseName(alHead(alTail(e)))) ||
+				alHas(tn, xacSymBaseName(alHead(alTail(e))))))
+	} else if alEqual(h, "or") {
+		return xacPruneHasQuotedSymP(alTail(e))
+	} else {
+		return nil
+	}
+}
+
+// Does a list contain a quoted symbol element `'s`?
+func xacPruneHasQuotedSymP(xs any) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else if (pairp(alHead(xs)) &&
+		alEq(alHead(alHead(xs)), alSym("quote")) &&
+		pairp(alTail(alHead(xs))) &&
+		symbolp(alHead(alTail(alHead(xs))))) {
+		return true
+	} else {
+		return xacPruneHasQuotedSymP(alTail(xs))
+	}
+}
+
+// Walk every subform (lists, improper tails and vector literals) on an explicit stack, reporting whether any
+// carries a Wave-T12 annotation (xac-prune-node-obl-p).
+func xacPruneWalkOblP(stk []any, pa XacStrset, tn XacStrset) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if pairp(e) {
+			if alTruthy(xacPruneNodeOblP(e, pa, tn)) {
+				return true
+			} else {
+				return xacPruneWalkOblP(alCons(alHead(e), alCons(alTail(e), rem)), pa, tn)
+			}
+		} else if vecp(e) {
+			return xacPruneWalkOblP(xacPushVecElems(e, alWrap((alLen(e) - 1)), rem), pa, tn)
+		} else {
+			return xacPruneWalkOblP(rem, pa, tn)
+		}
+	}
+}
+
+// Per-def facts for the obligation fixpoint: (vec base-name mentioned-symbols self-obligated), where a def is
+// self-obligated when it or any subform carries an own obligation or annotation (xac-prune-walk-obl-p) or it
+// mentions an obligation-bearing declared type name `tn`.
+func xacPruneDefInfos(defs []any, pa XacStrset, tn XacStrset, acc []any) []any {
+	if (defs == nil) {
+		return acc
+	} else {
+		f := alHead(defs)
+		syms := mapKeys(xacPruneScanSyms([]any{f}, map[any]any{}))
+		self := alOr(xacPruneWalkOblP([]any{f}, pa, tn), func() any { return xacPruneAnyTnameP(syms, tn) })
+		return xacPruneDefInfos(alTail(defs), pa, tn, alCons([]any{xacPruneDefName(f), syms, self}, acc))
+	}
+}
+
+// One propagation pass: add each def that is self-obligated or mentions an obligated name. Returns (changed . set).
+func xacPruneOblPass(infos []any, obl XacStrset, changed bool) struct{ Head bool; Tail XacStrset } {
+	if (infos == nil) {
+		return alCons(changed, obl)
+	} else {
+		inf := alHead(infos)
+		nm := alAt(inf, 0)
+		if ((!(alHas(obl, nm))) && (alTruthy(alAt(inf, 2)) || alTruthy(xacPruneAnyInP(alAt(inf, 1), obl)))) {
+			return xacPruneOblPass(alTail(infos), alPut(obl, nm, true), true)
+		} else {
+			return xacPruneOblPass(alTail(infos), obl, changed)
+		}
+	}
+}
+
+// Iterate xac-prune-obl-pass to its fixpoint.
+func xacPruneOblFix(infos []any, obl XacStrset) XacStrset {
+	r := xacPruneOblPass(infos, obl, nil)
+	if alTruthy(alHead(r)) {
+		return xacPruneOblFix(infos, alTail(r))
+	} else {
+		return alTail(r)
+	}
+}
+
+// Base names of every def that carries, or reaches by mention, a contract or a derived Wave-T12 obligation.
+func xacPruneObligatedNames(forms []any) XacStrset {
+	td := xacPruneTdecls(forms, alCons(map[any]any{}, map[any]any{}))
+	pa := xacPrunePaFix(alHead(td), alTail(td), map[any]any{})
+	tn := xacPruneOblTnames(mapKeys(alHead(td)), pa, alTail(td))
+	return xacPruneOblFix(xacPruneDefInfos(xacPruneAllDefs(forms, nil), pa, tn, nil), map[any]any{})
+}
+
+// Is an alias body a refinement `(base binder pred)` over a scalar base or a refined alias in `ra` (with a
+// comparison/logical predicate head), or a plain rename of a refined alias?
+func xacRefinedAliasBodyP(b any, ra XacStrset) bool {
+	if symbolp(b) {
+		return alHas(ra, xacSymBaseName(b))
+	} else if (pairp(b) &&
+		(xacProperListLenLoop(b, 0) == 3) &&
+		symbolp(alHead(b)) &&
+		symbolp(alHead(alTail(b)))) {
+		h := xacUnbangStr(alHead(b))
+		return ((alEqual(h, "i64") ||
+				alEqual(h, "int") ||
+				alEqual(h, "integer") ||
+				alEqual(h, "fixnum") ||
+				alEqual(h, "num") ||
+				alEqual(h, "number") ||
+				alEqual(h, "f64") ||
+				alEqual(h, "float") ||
+				alHas(ra, xacSymBaseName(alHead(b)))) &&
+			alTruthy(xacRetPredHeadP(nth(2, b))))
+	} else {
+		return nil
+	}
+}
+
+// One pass of the refined-alias fixpoint over the unique aliases outside `others`. Returns (changed . ra).
+func xacRaPass(names []string, al map[string]any, others XacStrset, ra XacStrset, changed bool) struct{ Head bool; Tail XacStrset } {
+	if (names == nil) {
+		return alCons(changed, ra)
+	} else if ((!(alHas(ra, alHead(names)))) &&
+		(!(alHas(others, alHead(names)))) &&
+		alTruthy(xacRefinedAliasBodyP(alGet(al, alHead(names)), ra))) {
+		return xacRaPass(alTail(names), al, others, alPut(ra, alHead(names), true), true)
+	} else {
+		return xacRaPass(alTail(names), al, others, ra, changed)
+	}
+}
+
+// Iterate xac-ra-pass to its fixpoint.
+func xacRaFix(al map[string]any, others XacStrset, ra XacStrset) XacStrset {
+	r := xacRaPass(mapKeys(al), al, others, ra, nil)
+	if alTruthy(alHead(r)) {
+		return xacRaFix(al, others, alTail(r))
+	} else {
+		return alTail(r)
+	}
+}
+
+// Base names of the uniquely declared refined type aliases of a program (`(type Port (i64 p (>= p 1)))`,
+// chains of them, and renames of them), whose uses synthesize contracts the verifiers report as specs.
+func xacRefinedAliasNames(forms any) XacStrset {
+	td := xacPruneTdecls(forms, alCons(map[any]any{}, map[any]any{}))
+	return xacRaFix(alHead(td), alTail(td), map[any]any{})
+}
+
+// Does some `(name type)` parameter of a def use a refined alias in `ra` as its type?
+func xacParamsAliasP(ps any, ra XacStrset) bool {
+	if (!pairp(ps)) {
+		return nil
+	} else if (pairp(alHead(ps)) &&
+		pairp(alTail(alHead(ps))) &&
+		symbolp(alHead(alTail(alHead(ps)))) &&
+		alHas(ra, xacSymBaseName(alHead(alTail(alHead(ps)))))) {
+		return true
+	} else {
+		return xacParamsAliasP(alTail(ps), ra)
+	}
+}
+
+// Does def `f` declare a refined alias (`ra`) as its return type or, when `params` is set, as a parameter
+// type? The counters add such defs so a verifier that silently drops their synthesized contract is caught.
+func xacDefAliasRefinedP(f any, ra XacStrset, params bool) bool {
+	return ((!(xacPruneDefName(f) == nil)) &&
+		alTruthy(func() any {
+			after := alTail(alTail(alTail(f)))
+			return alOr(
+				alAnd(
+					pairp(after),
+					func() any {
+						return alAnd(
+							xacArrowSymP(alHead(after)),
+							func() any {
+								return (pairp(alTail(after)) &&
+									symbolp(alHead(alTail(after))) &&
+									alHas(ra, xacSymBaseName(alHead(alTail(after)))))
+							},
+						)
+					},
+				),
+				func() any {
+					return alAnd(params, func() any { return xacParamsAliasP(nth(2, f), ra) })
+				},
+			)
+		}()))
+}
+
+// Is a top-level form a `(module NAME ...)` bundled from an imported library (a member of `libs`)?
+func xacPruneLibModP(f any, libs XacStrset) bool {
+	return (pairp(f) &&
+		alEq(alHead(f), alSym("module")) &&
+		pairp(alTail(f)) &&
+		symbolp(alHead(alTail(f))) &&
+		alHas(libs, alStr(alHead(alTail(f)))))
+}
+
+// Is `f` prunable in its module: a contract-free def that, outside library modules, also carries no derived
+// obligation (its base name is not in the obligated-name set `obl`)?
+// Under both rules a def using a refined alias in its signature stays, like an inline refinement, so the
+// anti-skip counters (which count such defs) never exceed what the verifiers see.
+func xacPruneCandInP(f any, lib bool, obl XacStrset, ra XacStrset) bool {
+	return (alTruthy(xacPruneCandidateP(f)) &&
+		(!(alTruthy(xacDefAliasRefinedP(f, ra, true)))) &&
+		(alTruthy(lib) || (!(alHas(obl, xacPruneDefName(f))))))
+}
+
+// Split top-level forms into (candidates . roots): candidates are the prunable defs directly inside
+// (module ...) forms (xac-prune-cand-in-p); roots are every other form (module export lists excluded).
+func xacPruneSplitLoop(forms []any, libs XacStrset, obl XacStrset, ra XacStrset, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (forms == nil) {
 		return alCons(cands, roots)
 	} else {
 		f := alHead(forms)
 		if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
-			sub := xacPruneSplitBody(alTail(alTail(f)), cands, roots)
-			return xacPruneSplitLoop(alTail(forms), alHead(sub), alTail(sub))
+			sub := xacPruneSplitBody(alTail(alTail(f)), xacPruneLibModP(f, libs), obl, ra, cands, roots)
+			return xacPruneSplitLoop(alTail(forms), libs, obl, ra, alHead(sub), alTail(sub))
 		} else {
-			return xacPruneSplitLoop(alTail(forms), cands, alCons(f, roots))
+			return xacPruneSplitLoop(alTail(forms), libs, obl, ra, cands, alCons(f, roots))
 		}
 	}
 }
 
 // Classify the forms of one module body for xac-prune-split-loop.
-func xacPruneSplitBody(body any, cands []any, roots []any) struct{ Head []any; Tail []any } {
+func xacPruneSplitBody(body any, lib bool, obl XacStrset, ra XacStrset, cands []any, roots []any) struct{ Head []any; Tail []any } {
 	if (!pairp(body)) {
 		return alCons(cands, roots)
-	} else if alTruthy(xacPruneCandidateP(alHead(body))) {
-		return xacPruneSplitBody(alTail(body), alCons(alHead(body), cands), roots)
+	} else if alTruthy(xacPruneCandInP(alHead(body), lib, obl, ra)) {
+		return xacPruneSplitBody(alTail(body), lib, obl, ra, alCons(alHead(body), cands), roots)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
-		return xacPruneSplitBody(alTail(body), cands, roots)
+		return xacPruneSplitBody(alTail(body), lib, obl, ra, cands, roots)
 	} else {
-		return xacPruneSplitBody(alTail(body), cands, alCons(alHead(body), roots))
+		return xacPruneSplitBody(alTail(body), lib, obl, ra, cands, alCons(alHead(body), roots))
 	}
 }
 
@@ -1308,34 +1849,41 @@ func xacPruneExportSyms(xs any, dropped XacStrset, acc []any) []any {
 }
 
 // Rewrite one module body, dropping pruned candidate defs and their export entries.
-func xacPruneBody(body any, kept XacStrset, dropped XacStrset, acc []any) []any {
+func xacPruneBody(body any, lib bool, obl XacStrset, ra XacStrset, kept XacStrset, dropped XacStrset, acc []any) []any {
 	if (!pairp(body)) {
 		return reverse(acc)
-	} else if (alTruthy(xacPruneCandidateP(alHead(body))) && (!(alHas(kept, xacPruneDefName(alHead(body)))))) {
-		return xacPruneBody(alTail(body), kept, dropped, acc)
+	} else if (alTruthy(xacPruneCandInP(alHead(body), lib, obl, ra)) &&
+		(!(alHas(kept, xacPruneDefName(alHead(body)))))) {
+		return xacPruneBody(alTail(body), lib, obl, ra, kept, dropped, acc)
 	} else if (pairp(alHead(body)) && alEq(alHead(alHead(body)), alSym("export"))) {
 		return xacPruneBody(
 			alTail(body),
+			lib,
+			obl,
+			ra,
 			kept,
 			dropped,
 			alCons(alCons(alSym("export"), xacPruneExportSyms(alTail(alHead(body)), dropped, nil)), acc),
 		)
 	} else {
-		return xacPruneBody(alTail(body), kept, dropped, alCons(alHead(body), acc))
+		return xacPruneBody(alTail(body), lib, obl, ra, kept, dropped, alCons(alHead(body), acc))
 	}
 }
 
 // Rewrite top-level forms with every module body pruned.
-func xacPruneFormsLoop(forms []any, kept XacStrset, dropped XacStrset, acc []any) []any {
+func xacPruneFormsLoop(forms []any, libs XacStrset, obl XacStrset, ra XacStrset, kept XacStrset, dropped XacStrset, acc []any) []any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
 		f := alHead(forms)
 		return xacPruneFormsLoop(
 			alTail(forms),
+			libs,
+			obl,
+			ra,
 			kept,
 			dropped,
-			alCons(func() any { if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) { return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), kept, dropped, nil))) }; return f }(), acc),
+			alCons(func() any { if (pairp(f) && alEq(alHead(f), alSym("module")) && pairp(alTail(f))) { return alCons(alSym("module"), alCons(alHead(alTail(f)), xacPruneBody(alTail(alTail(f)), xacPruneLibModP(f, libs), obl, ra, kept, dropped, nil))) }; return f }(), acc),
 		)
 	}
 }
@@ -1351,9 +1899,11 @@ func xacPruneDropped(names []string, kept XacStrset, acc XacStrset) XacStrset {
 	}
 }
 
-// Prune a parsed program: returns (cons pruned-forms dropped-count).
-func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
-	sp := xacPruneSplitLoop(forms, nil, nil)
+// Prune a parsed program whose library modules are `libs`: returns (cons pruned-forms dropped-count).
+func xacPruneVerifyForms(forms []any, libs XacStrset) struct{ Head []any; Tail int64 } {
+	obl := xacPruneObligatedNames(forms)
+	ra := xacRefinedAliasNames(forms)
+	sp := xacPruneSplitLoop(forms, libs, obl, ra, nil, nil)
 	cands := alHead(sp)
 	names0 := xacPruneScanSyms(alTail(sp), map[any]any{})
 	kept := xacPruneFix(cands, map[any]any{}, names0)
@@ -1361,19 +1911,111 @@ func xacPruneVerifyForms(forms []any) struct{ Head []any; Tail int64 } {
 	if (mapKeys(dropped) == nil) {
 		return alCons(forms, 0)
 	} else {
-		return alCons(xacPruneFormsLoop(forms, kept, dropped, nil), alLen(mapKeys(dropped)))
+		return alCons(xacPruneFormsLoop(forms, libs, obl, ra, kept, dropped, nil), alLen(mapKeys(dropped)))
 	}
 }
 
-// Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned),
-// failing closed unless the pruned program round-trips through the reader.
+// Library module names: declared in the bundle, imported by some bundled form, and not declared in the entry.
+func xacPruneLibFilter(mods []string, entryMods XacStrset, imported XacStrset, acc XacStrset) XacStrset {
+	if (mods == nil) {
+		return acc
+	} else if (alHas(imported, alHead(mods)) && (!(alHas(entryMods, alHead(mods))))) {
+		return xacPruneLibFilter(alTail(mods), entryMods, imported, alPut(acc, alHead(mods), true))
+	} else {
+		return xacPruneLibFilter(alTail(mods), entryMods, imported, acc)
+	}
+}
+
+// Set of the strings in a list.
+func xacPruneStrSet(xs []string, acc XacStrset) XacStrset {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xacPruneStrSet(alTail(xs), alPut(acc, alHead(xs), true))
+	}
+}
+
+// The exact text the bundler appends for an entry file `raw`: a shebang line blanked to a newline and a
+// final newline added when missing (mirrors xac-concat-pair-contents-loop).
+func xacPruneEntryPart(raw string) string {
+	n := alLen(raw)
+	sb := xacSkipShebang(raw, n)
+	txt := func() any { if (sb > 0) { return alCat("\n", alSub(raw, sb, n)) }; return raw }()
+	tn := alLen(txt)
+	if ((tn > 0) && (alAt(txt, alWrap((tn - 1))) == 10)) {
+		return txt
+	} else {
+		return alCat(txt, "\n")
+	}
+}
+
+// Library module names from the bundle text and the entry part it ends with: declared in the bundle,
+// imported by some bundled form, and not declared by the entry part. Empty when either side fails to parse.
+func xacPruneLibModsText(btxt string, part string) XacStrset {
+	er := xacParseLisp(part)
+	br := xacParseLisp(btxt)
+	es := func() any { if alTruthy(alHead(er)) { return xacScanAstModsImports(alTail(er)) }; return alCons(nil, nil) }()
+	bs := func() any { if alTruthy(alHead(br)) { return xacScanAstModsImports(alTail(br)) }; return alCons(nil, nil) }()
+	if (alTruthy(alHead(es)) && alTruthy(alHead(bs))) {
+		return xacPruneLibFilter(
+			mapKeys(alAt(alTail(bs), 0)),
+			alAt(alTail(es), 0),
+			xacPruneStrSet(alAt(alTail(bs), 1), map[any]any{}),
+			map[any]any{},
+		)
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Names of the modules a bundled verification input took from imported library files. `bundle` is the
+// private staged bundle and `entry-raw` the entry source the bundler held in memory when it wrote that
+// bundle (slot 3 of its record), so no re-read of the entry file is involved. A bundle that does not end
+// with the entry part, an unreadable bundle, or a parse failure yields the empty set (no module is treated
+// as a library; every module gets the obligation-aware rule).
+// !caps: (!fs-ro !try)
+func xacPruneLibMods(bundle string, entryRaw any) XacStrset {
+	rb := xaTry(
+		func() any {
+			return readFile(bundle)
+		},
+	)
+	if (alEq(alAt(rb, 0), alSym("ok")) && stringp(alAt(rb, 1)) && stringp(entryRaw)) {
+		btxt := alAt(rb, 1)
+		part := xacPruneEntryPart(entryRaw)
+		lb := alLen(btxt)
+		lp := alLen(part)
+		if ((lb >= lp) && alEqual(alSub(btxt, alWrap((lb - lp)), lb), part)) {
+			return xacPruneLibModsText(btxt, part)
+		} else {
+			return map[any]any{}
+		}
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Library module names for a verify run: empty for a self-contained entry (no bundle record), otherwise
+// xac-prune-lib-mods over the staged bundle and the bundler's in-memory entry text.
+// !caps: (!fs-ro !try)
+func xacVerifyLibMods(bundle string, bpair any) XacStrset {
+	if (pairp(bpair) && vecp(alHead(bpair)) && (alLen(alHead(bpair)) >= 4)) {
+		return xacPruneLibMods(bundle, alAt(alHead(bpair), 3))
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Write the pruned extractor input next to `src` (or return `src` unchanged when nothing is pruned), with
+// `libs` the library module names (xac-prune-lib-mods), failing closed unless the pruned program
+// round-trips through the reader.
 // !caps: !fs
-func xacPruneVerifyFile(src string, dir string, tag string) XacResult[any] {
+func xacPruneVerifyFile(src string, libs XacStrset, dir string, tag string) XacResult[any] {
 	return xacLetOkWith(
 		e(alCons(nil, alCat("parse error in ", src, ": ", e))),
 		forms(xacParseLisp(readFile(src)))(),
 		func() any {
-			pr := xacPruneVerifyForms(forms)
+			pr := xacPruneVerifyForms(forms, libs)
 			if (alTail(pr) == 0) {
 				return alCons(true, src)
 			} else {
@@ -1429,7 +2071,7 @@ func xacVerifyRuntimeSource(source string, dir string) XacResult[any] {
 }
 
 // Count functions with any contract/refinement and top-level law declarations across a parsed program.
-func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTmap XacStrintmap, tmap XacStrintmap, mexps XacOpts, mtyps XacModtypemap) struct{ Head int64; Tail int64 } {
+func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTmap XacStrintmap, tmap XacStrintmap, mexps XacOpts, mtyps XacModtypemap, ra XacStrset) struct{ Head int64; Tail int64 } {
 	if (forms == nil) {
 		return alCons(sAcc, lAcc)
 	} else {
@@ -1444,7 +2086,7 @@ func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTma
 			mt := alGet(mtyps, mname)
 			modT0 := func() any { if (mt == nil) { return baseTmap }; return xacBindImportedTkeys(mapKeys(mt), mname, nil, true, baseTmap) }()
 			modT := xacResolveImpTmapLoop(alTail(alTail(f)), mname, modT0, mexps, mtyps)
-			sub := xacCountNativeLoop(alTail(alTail(f)), 0, 0, mname, modT, modT, mexps, mtyps)
+			sub := xacCountNativeLoop(alTail(alTail(f)), 0, 0, mname, modT, modT, mexps, mtyps, ra)
 			return xacCountNativeLoop(
 				rem,
 				(sAcc + alHead(sub)),
@@ -1454,14 +2096,15 @@ func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTma
 				tmap,
 				mexps,
 				mtyps,
+				ra,
 			)
 		} else if (pairp(f) && alEq(alHead(f), alSym("import"))) {
 			nt := xacApplyImpTypes(f, curMod, tmap, mexps, mtyps)
-			return xacCountNativeLoop(rem, sAcc, lAcc, curMod, baseTmap, nt, mexps, mtyps)
+			return xacCountNativeLoop(rem, sAcc, lAcc, curMod, baseTmap, nt, mexps, mtyps, ra)
 		} else if alTruthy(xacIsLawFormP(f)) {
-			return xacCountNativeLoop(rem, sAcc, (lAcc + 1), curMod, baseTmap, tmap, mexps, mtyps)
+			return xacCountNativeLoop(rem, sAcc, (lAcc + 1), curMod, baseTmap, tmap, mexps, mtyps, ra)
 		} else if alTruthy(xacIsImplFormP(f)) {
-			sub := xacCountNativeLoop(xacImplClauses(f), 0, 0, curMod, baseTmap, tmap, mexps, mtyps)
+			sub := xacCountNativeLoop(xacImplClauses(f), 0, 0, curMod, baseTmap, tmap, mexps, mtyps, ra)
 			return xacCountNativeLoop(
 				rem,
 				(sAcc + alHead(sub)),
@@ -1471,9 +2114,10 @@ func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTma
 				tmap,
 				mexps,
 				mtyps,
+				ra,
 			)
 		} else if alTruthy(xacIsTraitFormP(f)) {
-			sub := xacCountNativeLoop(xacTraitClauses(f), 0, 0, curMod, baseTmap, tmap, mexps, mtyps)
+			sub := xacCountNativeLoop(xacTraitClauses(f), 0, 0, curMod, baseTmap, tmap, mexps, mtyps, ra)
 			return xacCountNativeLoop(
 				rem,
 				(sAcc + alHead(sub)),
@@ -1483,17 +2127,19 @@ func xacCountNativeLoop(forms []any, sAcc int64, lAcc int64, curMod any, baseTma
 				tmap,
 				mexps,
 				mtyps,
+				ra,
 			)
 		} else {
 			return xacCountNativeLoop(
 				rem,
-				func() any { if alTruthy(xacDefunHasAnyContractWith(f, tmap)) { return (sAcc + 1) }; return sAcc }(),
+				func() any { if (alTruthy(xacDefunHasAnyContractWith(f, tmap)) || alTruthy(xacDefAliasRefinedP(f, ra, true))) { return (sAcc + 1) }; return sAcc }(),
 				lAcc,
 				curMod,
 				baseTmap,
 				tmap,
 				mexps,
 				mtyps,
+				ra,
 			)
 		}
 	}
@@ -1510,7 +2156,17 @@ func xacCountNativeSpecsAndLawsFile(path string) XacResult[any] {
 			baseT := alHead(st)
 			mtyps := alTail(st)
 			topT := xacResolveImpTmapLoop(forms, nil, baseT, map[any]any{}, mtyps)
-			return alCons(true, xacCountNativeLoop(forms, 0, 0, nil, baseT, topT, map[any]any{}, mtyps))
+			return alCons(true, xacCountNativeLoop(
+				forms,
+				0,
+				0,
+				nil,
+				baseT,
+				topT,
+				map[any]any{},
+				mtyps,
+				xacRefinedAliasNames(forms),
+			))
 		}(),
 	)
 }
@@ -2302,13 +2958,13 @@ func xacEmitVerifyOk(opts XacOpts, path string, source string, contracts int64, 
 
 // Extract the (module-helper-pruned) source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
 // !caps: (!io !fs !exec !try)
-func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe string, workSrc string, contractsCnt int64, lawsCnt int64, optThms int64, t0 int64, emitOk bool) int64 {
+func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe string, workSrc string, libs XacStrset, contractsCnt int64, lawsCnt int64, optThms int64, t0 int64, emitOk bool) int64 {
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "verify", e, 1, t0)),
 		leanDir(xacMktempDir("xa_ver_lean"))(),
 		func() any {
 			tmpLean := xacPathJoin(leanDir, "verify.lean")
-			pr := xacPruneVerifyFile(workSrc, leanDir, "lean_input")
+			pr := xacPruneVerifyFile(workSrc, libs, leanDir, "lean_input")
 			exGen := func() any { if alTruthy(alHead(pr)) { return sysExec([]any{leanBin, "--file", alTail(pr), "--out", tmpLean, "--stats"}, "") }; return []any{1, "", alTail(pr)} }()
 			rcGen := nth(0, exGen)
 			outGen := nth(1, exGen)
@@ -2418,7 +3074,7 @@ func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe str
 
 // Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot.
 // !caps: (!io !fs !exec !try)
-func xacVerifyFile(opts XacOpts, compiler string, leanBin string, leanExe string, source string, label string, dir string, contractsCnt int64, optThms int64, t0 int64, emitOk bool) int64 {
+func xacVerifyFile(opts XacOpts, compiler string, leanBin string, leanExe string, source string, libs XacStrset, label string, dir string, contractsCnt int64, optThms int64, t0 int64, emitOk bool) int64 {
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "verify", e, 1, t0)),
 		(runtimeSource(xacVerifyRuntimeSource(source, dir)))(),
@@ -2443,6 +3099,7 @@ func xacVerifyFile(opts XacOpts, compiler string, leanBin string, leanExe string
 					leanBin,
 					leanExe,
 					source,
+					libs,
 					contractsCnt,
 					alTail(runtimeSource),
 					optThms,
@@ -2456,7 +3113,7 @@ func xacVerifyFile(opts XacOpts, compiler string, leanBin string, leanExe string
 
 // Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 // !caps: (!io !fs !exec !try)
-func xacVerifySnapshot(opts XacOpts, selfDir string, compiler string, leanBin string, leanExe string, srcFile string, origLabel string, dir string, t0 int64) int64 {
+func xacVerifySnapshot(opts XacOpts, selfDir string, compiler string, leanBin string, leanExe string, srcFile string, libs XacStrset, origLabel string, dir string, t0 int64) int64 {
 	source := xacPathJoin(dir, "source.aln")
 	_ = writeFile(source, readFile(srcFile))
 	return xacLetOkWith(
@@ -2470,6 +3127,7 @@ func xacVerifySnapshot(opts XacOpts, selfDir string, compiler string, leanBin st
 					leanBin,
 					leanExe,
 					source,
+					libs,
 					origLabel,
 					dir,
 					contractsCnt,
@@ -2499,6 +3157,7 @@ func xacVerifySnapshot(opts XacOpts, selfDir string, compiler string, leanBin st
 									leanBin,
 									leanExe,
 									alTail(optPair),
+									libs,
 									origLabel,
 									dir,
 									contractsCnt,
@@ -2514,6 +3173,7 @@ func xacVerifySnapshot(opts XacOpts, selfDir string, compiler string, leanBin st
 										leanBin,
 										leanExe,
 										source,
+										libs,
 										origLabel,
 										dir,
 										contractsCnt,
@@ -2642,7 +3302,7 @@ func xacEmitVerifyNativeOk(opts XacOpts, path string, source string, contracts i
 
 // Pure-compile projected runtime source with --caps none and invoke alien-verify on the module-helper-pruned source, checking spec/law/VC/cert counts.
 // !caps: (!io !fs !exec !try)
-func xacVerifyNativeFile(opts XacOpts, compiler string, verifyBin string, source string, label string, dir string, contractsCnt int64, lawsCnt int64, optRw int64, optCerts int64, t0 int64, emitOk bool) int64 {
+func xacVerifyNativeFile(opts XacOpts, compiler string, verifyBin string, source string, libs XacStrset, label string, dir string, contractsCnt int64, lawsCnt int64, optRw int64, optCerts int64, t0 int64, emitOk bool) int64 {
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "verify-native", e, 1, t0)),
 		(runtimeSource(xacVerifyRuntimeSource(source, dir)))(),
@@ -2661,7 +3321,7 @@ func xacVerifyNativeFile(opts XacOpts, compiler string, verifyBin string, source
 					t0,
 				)
 			} else {
-				pr := xacPruneVerifyFile(source, dir, "native_input")
+				pr := xacPruneVerifyFile(source, libs, dir, "native_input")
 				exV := func() any { if alTruthy(alHead(pr)) { return sysExec([]any{verifyBin, "--file", alTail(pr), "--stats"}, "") }; return []any{1, "", alTail(pr)} }()
 				rcV := nth(0, exV)
 				outV := nth(1, exV)
@@ -2723,7 +3383,7 @@ func xacVerifyNativeFile(opts XacOpts, compiler string, verifyBin string, source
 
 // Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 // !caps: (!io !fs !exec !try)
-func xacVerifyNativeSnapshot(opts XacOpts, selfDir string, compiler string, verifyBin string, srcFile string, origLabel string, dir string, t0 int64) int64 {
+func xacVerifyNativeSnapshot(opts XacOpts, selfDir string, compiler string, verifyBin string, srcFile string, libs XacStrset, origLabel string, dir string, t0 int64) int64 {
 	source := xacPathJoin(dir, "source.aln")
 	_ = writeFile(source, readFile(srcFile))
 	return xacLetOkWith(
@@ -2738,6 +3398,7 @@ func xacVerifyNativeSnapshot(opts XacOpts, selfDir string, compiler string, veri
 					compiler,
 					verifyBin,
 					source,
+					libs,
 					origLabel,
 					dir,
 					contractsCnt,
@@ -2760,6 +3421,7 @@ func xacVerifyNativeSnapshot(opts XacOpts, selfDir string, compiler string, veri
 							compiler,
 							verifyBin,
 							alTail(optPair),
+							libs,
 							origLabel,
 							dir,
 							contractsCnt,
@@ -2776,6 +3438,7 @@ func xacVerifyNativeSnapshot(opts XacOpts, selfDir string, compiler string, veri
 								compiler,
 								verifyBin,
 								source,
+								libs,
 								origLabel,
 								dir,
 								contractsCnt,
@@ -2893,6 +3556,7 @@ func xacDoVerifyNative(opts XacOpts, selfDir string, t0 int64) int64 {
 							compiler,
 							verifyBin,
 							workSrc,
+							xacVerifyLibMods(workSrc0, bpair),
 							xacOrigLabel(opts, "file"),
 							td,
 							t0,
@@ -3006,6 +3670,7 @@ func xacDoVerify(opts XacOpts, selfDir string, t0 int64) int64 {
 											leanBin,
 											leanExe,
 											workSrc,
+											xacVerifyLibMods(workSrc0, bpair),
 											xacOrigLabel(opts, "file"),
 											td,
 											t0,

@@ -180,7 +180,7 @@
           (rs 560 0) nil)
         (v-node 3 2 (vec (make-prop 1 253176575) (make-prop 5 224) (make-prop 12 1))
           (vec (make-bind 15 24) (make-bind 16 25) (make-bind 17 26))
-          (vec (pimg 1 (% pid 12) l t 3520)) (rs 3520 0) nil)
+          (vec (pimg 1 (% pid 60) l t 3520)) (rs 3520 0) nil)
         (v-node 12 3 (vec (make-prop 108 "alienpic.world_card") (make-prop 109 cfg))
           (vec (make-bind 18 23)) nil (vs 1760 0 0) nil)
         (v-node 2 4 nil nil
@@ -225,7 +225,7 @@
           (rs 640 112) nil)
         (v-node 3 2 (vec (make-prop 1 253176575) (make-prop 12 1))
           (vec (make-bind 15 (+ 300000 pid)) (make-bind 17 (+ 200000 pid)))
-          (vec (pimg 1 (% pid 12) p act 3680)
+          (vec (pimg 1 (% pid 60) p act 3680)
                (v-node 1 2
                  (vec (make-prop 1 (if hb -518174465 253176524)) (make-prop 5 320)
                       (make-prop 8 (if hb ha (if (> sc 260) 235 0)))

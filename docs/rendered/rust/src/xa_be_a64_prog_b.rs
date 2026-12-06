@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,8 +19,13 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 pub fn xa_be_a64_trampoline_ir() -> Val {
+    xa_be_a64_trampoline_ir_opts(None)
+}
+
+/// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
+pub fn xa_be_a64_trampoline_ir_opts(cli_main_p: Val) -> Val {
     xa_append_fast(
-        xa_be_a64_tramp_start_ir(),
+        xa_be_a64_tramp_start_ir_opts(cli_main_p),
         xa_append_fast(
             xa_be_a64_tramp_core_ir(),
             xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir())
@@ -750,7 +755,24 @@ pub fn xa_be_a64_collect_lbls_into(forms: Val, tbl: Val) -> Val {
 /// Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT
 /// (`rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging in place).
 pub fn xa_be_a64_extra_roots(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val) -> Val {
-    let base_roots = vec![
+    xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, None)
+}
+
+/// Remove only generic CLI roots, keeping the original order and preserving independent closure roots.
+// local
+fn xa_be_a64_custom_cli_roots(roots: Val, generic: Val, acc: Val) -> Val {
+    if roots.is_none() {
+        reverse(acc)
+    } else {
+        let root = head(roots);
+        xa_be_a64_custom_cli_roots(tail(roots), generic, (if al_truthy(&(xa_be_a64_in_list_p(root, generic))) { acc } else { cons(root, acc) }))
+    }
+}
+
+/// Keep generic CLI roots for general-purpose and ACR dispatchers, not for proven custom CLI ELFs.
+// local
+fn xa_be_a64_extra_roots_opts(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val, cli_main_p: Val) -> Val {
+    let startup = vec![
         "rt_gc_run",
         "rt_intern_buf",
         "rt_err_notfn",
@@ -793,6 +815,11 @@ pub fn xa_be_a64_extra_roots(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val) -> V
         "rt_cli_emit_result",
         "rt_print_profile"
     ];
+    let base_roots = if al_truthy(&(cli_main_p)) {
+        xa_be_a64_custom_cli_roots(startup, cons("rt_b_cdr", xa_air_m4b_generic_cli_roots()), None)
+    } else {
+        startup
+    };
     let jit_roots = if al_truthy(&(uses_jit_p)) {
         cons(
             "rt_sandbox_worker_main",
@@ -824,7 +851,8 @@ pub fn xa_be_a64_unused_jit_cli_stubs(rt_mod: Val) -> Val {
     } else {
         None
     };
-    let s1 = if (xa_air_rt_find_fn(fns, "rt_w2s_jit_cli_exec")).is_none() {
+    let s1 = if ((xa_air_rt_find_fn(fns, "rt_w2s_jit_cli_exec")).is_none() &&
+            (xa_air_rt_find_fn(fns, "rt_aot_jit_cli_exec")).is_none()) {
         cons(
             vec![sym("lbl"), "rt_w2s_jit_cli_exec"],
             cons(vec![sym("movz"), 0, 1, 0], cons(vec![sym("movz"), 8, 94, 0], cons(vec![sym("svc"), 0], s0)))
@@ -837,7 +865,23 @@ pub fn xa_be_a64_unused_jit_cli_stubs(rt_mod: Val) -> Val {
     } else {
         s1
     };
-    s2
+    xa_be_a64_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), fns, s2)
+}
+
+/// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
+// local
+fn xa_be_a64_standalone_jit_stubs(alts: Val, fns: Val, acc: Val) -> Val {
+    if alts.is_none() {
+        acc
+    } else {
+        let edge = head(alts);
+        let next = if al_truthy(&(xa_air_rt_find_fn(fns, tail(edge)))) {
+            cons(vec![sym("lbl"), head(edge)], cons(vec![sym("b"), tail(edge)], acc))
+        } else {
+            acc
+        };
+        xa_be_a64_standalone_jit_stubs(tail(alts), fns, next)
+    }
 }
 
 /// Insert a chunk's string symbol definitions into a defined-label lookup set.
@@ -888,7 +932,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
         xa_be_a64_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
     };
     let jit_stubs = (if al_truthy(&(uses_jit_p)) { None } else { xa_be_a64_unused_jit_cli_stubs(rt_mod) });
-    let pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir(), jit_stubs);
+    let pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir_opts(xa_air_m4b_main_export_p(cmod0c)), jit_stubs);
     let pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)));
     let init_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(init_ir, 0, xa_be_a64_stream_new(0, None)));
     let jit_syms = if al_truthy(&(uses_jit_p)) {
@@ -906,7 +950,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
         None
     };
     let code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))));
-    let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None);
+    let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
     let rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms);
     let jit_note_p = if al_truthy(&(uses_jit_p)) {
         xa_str_in_list_p("xa-jit-compile", xa_export_names_for(modf))
@@ -956,19 +1000,25 @@ pub fn xa_be_a64_merge_top_fused(top_res: Val, mpl: Val, new_id: Val) -> Val {
     }
 }
 
-/// Select the full raw runtime for JIT. For ordinary ELFs, resolve isolated-sandbox worker
-/// requirements before lowering the shaken runtime.
+/// Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
+/// of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 // local
-fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, lmod: Val, extra_roots: Val) -> Val {
+fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val) -> Val {
     if al_truthy(&(uses_jit_p)) {
         xa_air_rt_full_raw_and_lbl_map()
     } else {
-        let refs = (if lmod.is_none() { None } else { xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None) });
-        let raw = xa_air_rt_shaken_raw_from_refs("aarch64", refs, extra_roots);
+        let extra_roots = xa_air_m4b_unbacked_jit_roots(refs, bclo_refs, roots, true);
+        let raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, sym("compact"), None);
         let names = xa_air_rt_rform_names_map(nth(1, raw), HashMap::new());
         let live = if (al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names))) &&
                 (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", names)))))) {
-            xa_air_rt_shaken_raw_from_refs("aarch64", refs, cons("rt_sandbox_worker_main", extra_roots))
+            xa_air_rt_shaken_raw_from_refs_opts(
+                "aarch64",
+                refs,
+                cons("rt_sandbox_worker_main", extra_roots),
+                sym("compact"),
+                None
+            )
         } else {
             raw
         };
@@ -1073,8 +1123,8 @@ pub fn xa_be_a64_build_elf_from_air_opts(forms: Val, caps_str: Val, shk: Val, pr
             let bclo_refs0 = nth(3, mpl);
             let uses_jit_p = nth(4, mpl);
             let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
-            let extra_roots = xa_append_fast(u_refs, xa_be_a64_extra_roots(cmod0c, bclo_flbls, uses_jit_p));
-            let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, None, extra_roots);
+            let extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c));
+            let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0);
             xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0)
         }
     } else {
@@ -1114,11 +1164,15 @@ pub fn xa_be_a64_build_elf_from_air_opts(forms: Val, caps_str: Val, shk: Val, pr
         let t_pl = (if al_truthy(&(xa_air_err_p(t_res))) { panic!("{}", tail(t_res)) } else { tail(t_res) });
         let top_chunks = nth(0, t_pl);
         let cmod0c = nth(1, t_pl);
-        let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
         let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0c);
+        let refs = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None);
+        let uses_jit_p = al_or(
+            xa_air_rt_any_jit_fn_p(xa_air_mod_funcs(lmod)),
+            || al_or(xa_air_m4b_any_full_runtime_ref_p(refs), || xa_air_m4b_any_full_runtime_ref_p(bclo_refs0))
+        );
         let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
-        let extra_roots = xa_be_a64_extra_roots(cmod0c, bclo_flbls, uses_jit_p);
-        let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, lmod, extra_roots);
+        let extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c));
+        let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, refs, extra_roots, bclo_refs0);
         xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map)
     }
 }

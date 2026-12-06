@@ -2597,6 +2597,14 @@ def xaire_packed_rt_spec(rname: str):
             return cons(3, strbuf_push_backref_bang)
         case "rt_b_strbuf_push_i64" | "rt_fbip_strbuf_push_i64":
             return cons(2, strbuf_push_i64_bang)
+        case "rt_b_strbuf_push_u16" | "rt_fbip_strbuf_push_u16":
+            return cons(2, strbuf_push_u16_bang)
+        case "rt_b_strbuf_push_u32" | "rt_fbip_strbuf_push_u32":
+            return cons(2, strbuf_push_u32_bang)
+        case "rt_b_strbuf_push_u56" | "rt_fbip_strbuf_push_u56":
+            return cons(2, strbuf_push_u56_bang)
+        case "rt_b_strbuf_push_u64" | "rt_fbip_strbuf_push_u64":
+            return cons(2, strbuf_push_u64_bang)
         case "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear":
             return cons(1, strbuf_clear_bang)
         case _:
@@ -2771,6 +2779,14 @@ def xaire_byte_op(key: str):
             return ["rt_b_bytes_concat", 1, sym("concat")]
         case "bytes-u32-at" | "rt_b_bytes_u32_at":
             return ["rt_b_bytes_u32_at", 2, sym("u32-at"), 4]
+        case "bytes-u16-at" | "rt_b_bytes_u16_at":
+            return ["rt_b_bytes_u16_at", 2, sym("u16-at"), 2]
+        case "bytes-u56-at" | "rt_b_bytes_u56_at":
+            return ["rt_b_bytes_u56_at", 2, sym("u56-at"), 7]
+        case "bytes-u16be-at" | "rt_b_bytes_u16be_at":
+            return ["rt_b_bytes_u16be_at", 2, sym("u16be-at"), 2]
+        case "bytes-u32be-at" | "rt_b_bytes_u32be_at":
+            return ["rt_b_bytes_u32be_at", 2, sym("u32be-at"), 4]
         case "bytes-u64-at" | "rt_b_bytes_u64_at":
             return ["rt_b_bytes_u64_at", 2, sym("u64-at"), 8]
         case "bytes-i64-at" | "rt_b_bytes_i64_at":
@@ -2783,6 +2799,8 @@ def xaire_byte_op(key: str):
             return ["rt_b_bytes_scan_atom", 2, sym("atom")]
         case "bytes-find-byte" | "rt_b_bytes_find_byte":
             return ["rt_b_bytes_find_byte", 3, sym("find")]
+        case "bytes-find-non-ascii" | "rt_b_bytes_find_non_ascii":
+            return ["rt_b_bytes_find_non_ascii", 2, sym("non-ascii")]
         case "bytes-find-byte-in" | "rt_b_bytes_find_byte_in":
             return ["rt_b_bytes_find_byte_in", 4, sym("find-in")]
         case "bytes-find-json-special" | "rt_b_bytes_find_json_special":
@@ -2824,6 +2842,11 @@ def xaire_byte_indexed(op: str, width: Any, text: str, args: XaaeAnyList, dgen: 
         return (True, [bytes_skip_ws(text, i)])
     elif al_eq(op, sym("atom")):
         return (True, [bytes_scan_atom(text, i)])
+    elif al_eq(op, sym("non-ascii")):
+        if ((i < 0) or (i > al_len(text))):
+            return (None, [sym("trap"), "bounds", "Index out of bounds"])
+        else:
+            return (True, [bytes_find_non_ascii(text, i)])
     elif al_eq(op, sym("patch")):
         ok_value, n = xaire_deref_mem(head(tail(args)), dgen, mem)
         if (ok_value is None):
@@ -2859,7 +2882,7 @@ def xaire_byte_indexed(op: str, width: Any, text: str, args: XaaeAnyList, dgen: 
         else:
             return (True, [bytes_find_byte(text, i, n)])
     else:
-        n = (lambda __xar_k: (bytes_u32_at(text, i) if al_equal(__xar_k, sym("u32-at")) else (bytes_u64_at(text, i) if al_equal(__xar_k, sym("u64-at")) else bytes_i64_at(text, i))))(op)
+        n = (lambda __xar_k: (bytes_u32_at(text, i) if al_equal(__xar_k, sym("u32-at")) else (bytes_u64_at(text, i) if al_equal(__xar_k, sym("u64-at")) else (bytes_u16_at(text, i) if al_equal(__xar_k, sym("u16-at")) else (bytes_u56_at(text, i) if al_equal(__xar_k, sym("u56-at")) else (bytes_u16be_at(text, i) if al_equal(__xar_k, sym("u16be-at")) else (bytes_u32be_at(text, i) if al_equal(__xar_k, sym("u32be-at")) else bytes_i64_at(text, i))))))))(op)
         return (True, [(n if al_truthy(xaire_fixnum_p(n)) else xaire_wrap_arena(n, astk))])
 
 # Interpret pure binary primitives without bypassing the interpreter's ban on host filesystem writes.
@@ -3641,7 +3664,7 @@ def xaire_rt_fx(op: str, vals: XaaeAnyList, dgen: XaaeGenSet):
             elif (al_num_eq(b, 0) and (al_equal(op, "fx/") or al_equal(op, "fxmod"))):
                 return (None, [sym("trap"), "div0", "Division by zero\n"])
             else:
-                return (True, [(al_wrap((a + b)) if al_equal(op, "fx+") else (al_wrap((a - b)) if al_equal(op, "fx-") else (al_wrap((a * b)) if al_equal(op, "fx*") else (al_wrap((a // b)) if al_equal(op, "fx/") else ((a % b) if al_equal(op, "fxmod") else (al_bool((a < b)) if al_equal(op, "fx<") else (al_bool((a > b)) if al_equal(op, "fx>") else (al_bool((a <= b)) if al_equal(op, "fx<=") else (al_bool((a >= b)) if al_equal(op, "fx>=") else (al_bool(al_num_eq(a, b)) if al_equal(op, "fx=") else ((a & b) if al_equal(op, "fxand") else ((a | b) if al_equal(op, "fxor") else ((a ^ b) if al_equal(op, "fxxor") else (al_wrap((a << (b & 63))) if al_equal(op, "fxshl") else (a >> (b & 63))))))))))))))))])
+                return (True, [(al_wrap((a + b)) if al_equal(op, "fx+") else (al_wrap((a - b)) if al_equal(op, "fx-") else (al_wrap((a * b)) if al_equal(op, "fx*") else (al_wrap((a // b)) if al_equal(op, "fx/") else ((a % b) if al_equal(op, "fxmod") else (al_bool((a < b)) if al_equal(op, "fx<") else (al_bool((a > b)) if al_equal(op, "fx>") else (al_bool((a <= b)) if al_equal(op, "fx<=") else (al_bool((a >= b)) if al_equal(op, "fx>=") else (al_bool(al_num_eq(a, b)) if al_equal(op, "fx=") else ((a & b) if al_equal(op, "fxand") else ((a | b) if al_equal(op, "fxor") else ((a ^ b) if al_equal(op, "fxxor") else (al_wrap((a << (b & 63))) if al_equal(op, "fxshl") else (fxmulhi(a, b) if al_equal(op, "fxmulhi") else (a >> (b & 63)))))))))))))))))])
 
 # Maps each fixnum runtime entry point to its source-level builtin name.
 def xaire_rt_fx_name(rname: str):
@@ -3675,6 +3698,8 @@ def xaire_rt_fx_name(rname: str):
         return "fxshl"
     elif al_equal(rname, "rt_b_fxshr"):
         return "fxshr"
+    elif al_equal(rname, "rt_b_fxmulhi"):
+        return "fxmulhi"
     else:
         return None
 

@@ -13,7 +13,8 @@
     disk-db-create disk-db-open disk-db-open-mode disk-db-exec-txn disk-db-exec-txn-checked
     disk-db-begin-si disk-db-commit-si-checked disk-db-release-si
     disk-db-exec-batch-checked disk-db-checkpoint disk-db-close
-    disk-db-read-ckpt-mmap disk-db-exec-batch-uring)
+    disk-db-read-ckpt-mmap disk-db-exec-batch-uring
+    disk-db-put-row-fast)
 
   (import result :as res)
   (import exp.db.types :as dbt)
@@ -26,7 +27,7 @@
     (DurableWalBuffered)
     (DurableTier2Sync))
 
-  ;; Live embedded database handle with persistent lock-fd and optional open WAL fd for Tier 2.
+  ;; Live embedded database handle with persistent lock-fd and optional open WAL fd.
   (struct DiskDb
     (dir str)
     (mode DurabilityMode)
@@ -452,19 +453,82 @@
           ((res/Ok ddb2) (DiskTxnOk ddb2 ret)))
         (DiskTxnOk ddb1 ret))))
 
-  ;; Encode and write one WAL transaction inside a scratch arena (returns >= 0 bytes written, or -1/-2 on error).
+  ;; Encode and write one WAL transaction via u8-vec (returns >= 0 bytes written, or -1/-2 on error).
+  ;; Uses fd-pwrite-u8 at tracked offset for zero-string single-syscall commits.
   (def- wal-write-u8-fast ((tbl i64-vec) (snap st/DbSnap) (flsn i64) (txid i64) (ops (list st/TxnOp))
                            (wfd i64) (foff i64) (sync-p bool)) -> i64 (!fs)
-    (with-arena
-      (match (wal/wal-encode-txn-with-table tbl snap flsn txid ops)
-        ((res/Err _) -1)
-        ((res/Ok fbs)
-          (let* ((blen (len fbs))
-                 (rc (fd-write-append wfd fbs)))
-            (cond
-              ((or (< rc 0) (not (= rc blen))) -2)
-              (sync-p (if (< (fd-fdatasync wfd) 0) -2 blen))
-              (t blen)))))))
+    (match (wal/wal-encode-txn-u8 tbl snap flsn txid ops)
+      ((res/Err _) -1)
+      ((res/Ok u8v)
+        (let* ((blen (u8-vec-len u8v))
+               (rc (fd-pwrite-u8 wfd u8v 0 blen foff)))
+          (cond
+            ((or (< rc 0) (not (= rc blen))) -2)
+            (sync-p (if (< (fd-fdatasync wfd) 0) -2 blen))
+            (t blen))))))
+
+  ;; Fast-path single-row PUT bypassing closure/DbTxn allocation, writing to OS page cache immediately.
+  ;; Encodes WAL frame via zero-string u8-vec and writes via fd-pwrite-u8 on EVERY transaction.
+  (def disk-db-put-row-fast ((ddb DiskDb) (tid i64) (row dbt/DbRow))
+      -> (DiskTxnOut bool) (!fs !try)
+    (let ((eng0 (diskdb-engine ddb)))
+      (if (st/dbengine-fenced eng0)
+        (DiskTxnErr ddb (dbt/DbErrUncertainWrite "writer fenced until recovery"))
+        (let ((snap0 (st/dbengine-snap eng0)))
+          (match (st/db-snap-put snap0 tid row)
+            ((res/Err e) (DiskTxnErr ddb e))
+            ((res/Ok new-snap-body)
+             (let* ((old-tx (st/dbsnap-tx-id snap0))
+                    (old-lsn (st/dbsnap-lsn snap0))
+                    (new-tx (fx+ old-tx 1))
+                    (new-lsn (fx+ old-lsn 1))
+                    (pk (dbt/dbrow-pk row))
+                    (ops (list (st/TxnPut tid pk row)))
+                    (max-r (st/dbengine-max-mem-rows eng0)))
+               (cond
+                 ((not (and (dbt/db-u60-valid-p new-tx) (dbt/db-u60-valid-p new-lsn)))
+                  (DiskTxnErr ddb (dbt/DbErrRange "tx_id or lsn u60 exhausted")))
+                 ((and (fx> max-r 0)
+                       (not (st/single-overwrite-p snap0 new-snap-body ops))
+                       (fx> (st/total-snap-rows new-snap-body) max-r))
+                  (DiskTxnErr ddb (dbt/DbErrMemLimit "engine exceeded max_mem_rows")))
+                 (t
+                  (let* ((pub-snap (st/make-dbsnap (st/dbsnap-db-uuid snap0) new-tx new-lsn
+                                     (st/dbsnap-tables new-snap-body) (st/dbsnap-name-to-id new-snap-body)))
+                         (has-leases (fx> (len (st/dbengine-leases eng0)) 0))
+                         (wset (if has-leases (put (map) (cat (str tid) ":" (str pk)) t) (map)))
+                         (hist1 (if has-leases
+                                  (cons (st/make-commithistentry new-tx wset)
+                                        (st/dbengine-history eng0))
+                                  nil))
+                         (min-ret (if has-leases (st/dbengine-min-retained-tx eng0) new-tx))
+                         (eng1 (st/make-dbengine pub-snap hist1 min-ret (st/dbengine-leases eng0)
+                                  (st/dbengine-next-lease-id eng0) nil max-r)))
+                    (match (diskdb-mode ddb)
+                      (DurableMemory
+                       (DiskTxnOk (ddb-with ddb eng1 (diskdb-epoch ddb) 0 (NO-FD)) t))
+                      (DurableTier2Sync
+                       (put-row-write-immediate ddb eng0 eng1 snap0 new-lsn new-tx ops t))
+                      (_
+                       (put-row-write-immediate ddb eng0 eng1 snap0 new-lsn new-tx ops nil)))))))))))))
+
+  ;; Write frame immediately via u8-vec fd-pwrite-u8 (Tier 1 and Tier 2 path).
+  (def- put-row-write-immediate ((ddb DiskDb) (eng0 st/DbEngine) (eng1 st/DbEngine)
+                                  (snap0 st/DbSnap) (nlsn i64) (ntx i64) (ops (list st/TxnOp))
+                                  (sync-p bool)) -> (DiskTxnOut bool) (!fs !try)
+    (let ((wfd (diskdb-wal-fd ddb)))
+      (if (>= wfd 0)
+        (let* ((foff (diskdb-wal-bytes ddb))
+               (rc (wal-write-u8-fast (diskdb-crc-tbl ddb) snap0 nlsn ntx ops wfd foff sync-p)))
+          (cond
+            ((fx>= rc 0) (finish-wal-commit ddb eng1 t rc))
+            ((fx= rc -1)
+             (DiskTxnErr ddb (dbt/DbErrIo "wal encode failed")))
+            (t (DiskTxnErr (ddb-with ddb (fence-engine eng0)
+                                     (diskdb-epoch ddb) (diskdb-wal-bytes ddb) wfd)
+                           (dbt/DbErrUncertainWrite "wal write failed")))))
+        (DiskTxnErr ddb (dbt/DbErrIo "Tier 2 requires open WAL fd")))))
+
 
   ;; Internal WAL commit for a single transaction via zero-string fd-pwrite-u8 (or append-file fallback).
   (def- wal-commit-single ((ddb DiskDb) (eng1 st/DbEngine) (ret a) (ops (list st/TxnOp)))

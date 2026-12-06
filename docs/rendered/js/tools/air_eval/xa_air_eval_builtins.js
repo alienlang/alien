@@ -510,6 +510,7 @@ function xaireBuiltinRtAlias(bname) {
       return "rt_b_cons";
     }
     case "numberp":
+    case "integerp":
     {
       return "rt_b_numberp";
     }
@@ -536,6 +537,22 @@ function xaireBuiltinRtAlias(bname) {
     case "strbuf-push-backref!":
     {
       return "rt_b_strbuf_push_backref";
+    }
+    case "strbuf-push-u16!":
+    {
+      return "rt_b_strbuf_push_u16";
+    }
+    case "strbuf-push-u32!":
+    {
+      return "rt_b_strbuf_push_u32";
+    }
+    case "strbuf-push-u56!":
+    {
+      return "rt_b_strbuf_push_u56";
+    }
+    case "strbuf-push-u64!":
+    {
+      return "rt_b_strbuf_push_u64";
     }
     case "strbuf-clear!":
     {
@@ -886,6 +903,7 @@ function xaireCallBuiltinVals(bname, vals, st) {
       case "functionp":
       case "pidp":
       case "futurep":
+      case "fixnump":
       {
         return xaireReqArity(
           1n,
@@ -905,6 +923,10 @@ function xaireCallBuiltinVals(bname, vals, st) {
                 case "mapp":
                 {
                   return "map";
+                }
+                case "fixnump":
+                {
+                  return "fix";
                 }
                 default:
                 {
@@ -934,6 +956,7 @@ function xaireCallBuiltinVals(bname, vals, st) {
       case "fxxor":
       case "fxshl":
       case "fxshr":
+      case "fxmulhi":
       {
         return xaireRtFx(bname, vals, dgen);
       }

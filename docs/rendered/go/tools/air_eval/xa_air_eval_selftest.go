@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 25 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 26 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1557,6 +1557,36 @@ func xaireTests17(acc XaaeStList) XaaeStList {
 	)
 }
 
+// Runs self-test case `63a.first_class_integerp_fixnump_non_ascii` for recent builtin closures and byte scan bounds parity.
+// local
+// !caps: (!io !try)
+func xaireTests18(acc XaaeStList) XaaeStList {
+	m63 := "(air-module m63\n                (func oob_clo_4 () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const 4)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_neg () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const -1)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_emp () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"\"))) (= k (h.const 1)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_max () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const 1152921504606846975)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_rt_9 () -> (val)\n                  (block entry () (= s (h.const (str \"abc\"))) (= k (h.const 9)) (= r (call.rt (sym rt_b_bytes_find_non_ascii) s k)) (ret r)))\n                (func xa_main () -> (val val val val val val val val val val)\n                  (block entry ()\n                    (= ic (h.clo.new integerp))\n                    (= fc (h.clo.new fixnump))\n                    (= nc (h.clo.new bytes-find-non-ascii))\n                    (= n0 (h.const 0))\n                    (= n3 (h.const 3))\n                    (= n5 (h.const 5))\n                    (= big0 (h.const 1152921504606846975))\n                    (= big (h.add big0 n5))\n                    (= flt (call.rt (sym rt_b_f64) n5))\n                    (= s0 (h.const (str \"abc\")))\n                    (= se (h.const (str \"\")))\n                    (= s_ab (h.const (str \"ab\")))\n                    (= c200 (h.const 200))\n                    (= bhi (call.rt (sym rt_b_bytes_byte) c200))\n                    (= s1 (call.rt (sym rt_b_string_append) s_ab bhi))\n                    (= r0 (call.clo ic n5))\n                    (= r1 (call.clo ic big))\n                    (= r2 (call.clo ic flt))\n                    (= r3 (call.clo fc n5))\n                    (= r4 (call.clo fc big))\n                    (= r5 (call.clo fc s0))\n                    (= r6 (call.clo nc s0 n0))\n                    (= r7 (call.rt (sym rt_b_bytes_find_non_ascii) s1 n0))\n                    (= r8 (call.clo nc s0 n3))\n                    (= r9 (call.clo nc se n0))\n                    (ret r0 r1 r2 r3 r4 r5 r6 r7 r8 r9)))\n                (func xa_oob () -> (val val val val val)\n                  (block entry ()\n                    (= t0 (h.clo.new oob_clo_4))\n                    (= t1 (h.clo.new oob_clo_neg))\n                    (= t2 (h.clo.new oob_clo_emp))\n                    (= t3 (h.clo.new oob_clo_max))\n                    (= t4 (h.clo.new oob_rt_9))\n                    (= r0 (call.rt (sym rt_b_xa_try) t0))\n                    (= r1 (call.rt (sym rt_b_xa_try) t1))\n                    (= r2 (call.rt (sym rt_b_xa_try) t2))\n                    (= r3 (call.rt (sym rt_b_xa_try) t3))\n                    (= r4 (call.rt (sym rt_b_xa_try) t4))\n                    (ret r0 r1 r2 r3 r4))))"
+	__th_1 := acc
+	__th_2 := xaireStCheck(
+		"63a.first_class_integerp_fixnump_non_ascii",
+		m63,
+		"xa_main",
+		nil,
+		10000,
+		nil,
+		alSym("done"),
+		"(values t t nil t nil nil 3 2 3 0)",
+		__th_1,
+	)
+	return xaireStCheck(
+		"63b.non_ascii_oob_bounds",
+		m63,
+		"xa_oob",
+		nil,
+		10000,
+		nil,
+		alSym("done"),
+		"(values #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\"))",
+		__th_2,
+	)
+}
+
 // Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 // fact-check, and privileged-op regression suite.
 // !caps: (!io !try)
@@ -1579,7 +1609,8 @@ func xaireRunAllSelfTests() XaaeStList {
 	__th_16 := xaireTests15(__th_15)
 	__th_17 := xaireTests16(__th_16)
 	__th_18 := xaireTests17(__th_17)
-	return reverse(__th_18)
+	__th_19 := xaireTests18(__th_18)
+	return reverse(__th_19)
 }
 
 // Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

@@ -1906,9 +1906,13 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "unix-write-bounded") or
                 al_equal(nm, "unix-close")):
                 return "net"
-            elif (al_equal(nm, "uring-probe") or al_equal(nm, "uring-batch-pread-u8")):
+            elif (al_equal(nm, "uring-probe") or
+                al_equal(nm, "uring-batch-pread-u8") or
+                al_equal(nm, "uring-open") or
+                al_equal(nm, "uring-close") or
+                al_equal(nm, "uring-ring-pread-u8")):
                 return "fs-ro"
-            elif al_equal(nm, "uring-batch-pwrite-sync"):
+            elif (al_equal(nm, "uring-batch-pwrite-sync") or al_equal(nm, "uring-ring-pwrite-sync")):
                 return "fs-rw"
             else:
                 return None
@@ -2511,40 +2515,43 @@ def xa_static_fix_expr_p(expr, pfix, funs):
             if ((not (xa_sb_has_p(hn, pfix) is None)) or al_truthy(xa_sb_has_p(hn, funs))):
                 return None
             else:
-                return xa_str_in(
-                    hn,
-                    "fx+",
-                    "fx-",
-                    "fx*",
-                    "fx/",
-                    "fxmod",
-                    "fxand",
-                    "fxor",
-                    "fxxor",
-                    "fxshl",
-                    "fxshr",
-                    "string-length",
-                    "char-code",
-                    "char-code-at",
-                    "byte",
-                    "length",
-                    "len",
-                    "vec-len",
-                    "map-len",
-                    "string-find",
-                    "bytes-skip-ws",
-                    "bytes-scan-atom",
-                    "bytes-find-byte",
-                    "slice-len",
-                    "slice-ref",
-                    "f64-vec-len",
-                    "i64-vec-len",
-                    "f32-vec-len",
-                    "i32-vec-len",
-                    "i32-vec-ref",
-                    "u8-vec-len",
-                    "u8-vec-ref",
-                    "u8-vec-sum"
+                return al_or(
+                    xa_word_pure2_p(hn),
+                    lambda: xa_str_in(
+                        hn,
+                        "fx+",
+                        "fx-",
+                        "fx*",
+                        "fx/",
+                        "fxmod",
+                        "fxand",
+                        "fxor",
+                        "fxxor",
+                        "fxshl",
+                        "fxshr",
+                        "string-length",
+                        "char-code",
+                        "char-code-at",
+                        "byte",
+                        "length",
+                        "len",
+                        "vec-len",
+                        "map-len",
+                        "string-find",
+                        "bytes-skip-ws",
+                        "bytes-scan-atom",
+                        "bytes-find-byte",
+                        "slice-len",
+                        "slice-ref",
+                        "f64-vec-len",
+                        "i64-vec-len",
+                        "f32-vec-len",
+                        "i32-vec-len",
+                        "i32-vec-ref",
+                        "u8-vec-len",
+                        "u8-vec-ref",
+                        "u8-vec-sum"
+                    )
                 )
 
 # Identifies runtime-invoked stdlib hook functions excluded from internal fixnum-parameter specialization.

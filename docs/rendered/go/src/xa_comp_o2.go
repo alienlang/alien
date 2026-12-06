@@ -2369,7 +2369,7 @@ func xaO2SfFxOpP(hn any, argc any) any {
 		return alAnd(
 			alEqual(argc, 2),
 			func() any {
-				return xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr")
+				return xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi")
 			},
 		)
 	}
@@ -2383,7 +2383,12 @@ func xaO2SfSmallIntBiP(hn any, argc any) any {
 			return alAnd(
 				alEqual(argc, 2),
 				func() any {
-					return xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")
+					return alOr(
+						xaWordPure2P(hn),
+						func() any {
+							return xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")
+						},
+					)
 				},
 			)
 		},
@@ -2774,6 +2779,7 @@ func xaO2TfFxOpP(hn any, argc any) any {
 					"fxxor",
 					"fxshl",
 					"fxshr",
+					"fxmulhi",
 				)
 			},
 		)
@@ -3332,41 +3338,46 @@ func xaO2CseBi2P(hn any, args any, rtenv any, mset any, ctxinfo any) any {
 			},
 		)
 	} else {
-		return xaStrIn(
-			hn,
-			"char-code-at",
-			"byte",
-			"i32-vec-ref",
-			"u8-vec-ref",
-			"map-get",
-			"get",
-			"map-has",
-			"has",
-			"fx+",
-			"fx-",
-			"fx*",
-			"fx/",
-			"fxmod",
-			"fx<",
-			"fx>",
-			"fx<=",
-			"fx>=",
-			"fx=",
-			"fxand",
-			"fxor",
-			"fxxor",
-			"fxshl",
-			"fxshr",
-			"eq",
-			"equal",
-			"<",
-			">",
-			"<=",
-			">=",
-			"=",
-			"bytes-skip-ws",
-			"bytes-scan-atom",
-			"bytes-u32-at",
+		return alOr(
+			xaWordPure2P(hn),
+			func() any {
+				return xaStrIn(
+					hn,
+					"char-code-at",
+					"byte",
+					"i32-vec-ref",
+					"u8-vec-ref",
+					"map-get",
+					"get",
+					"map-has",
+					"has",
+					"fx+",
+					"fx-",
+					"fx*",
+					"fx/",
+					"fxmod",
+					"fx<",
+					"fx>",
+					"fx<=",
+					"fx>=",
+					"fx=",
+					"fxand",
+					"fxor",
+					"fxxor",
+					"fxshl",
+					"fxshr",
+					"eq",
+					"equal",
+					"<",
+					">",
+					"<=",
+					">=",
+					"=",
+					"bytes-skip-ws",
+					"bytes-scan-atom",
+					"bytes-u32-at",
+				)
+			},
 		)
 	}
 }

@@ -16,7 +16,7 @@
 
 (module acr_swim
   (export
-    SwimConfig SwimMember SwimRumor SwimMsg SwimReply SwimPid SwimState
+    SwimConfig SwimMember SwimRumor SwimMsg SwimReply SwimPid SwimState SwimStatus SwimPhase
     SwimPing SwimAck SwimPingReq SwimIndirectPing SwimIndirectAck SwimGossip SwimJoinHello
     make-swimconfig make-swimrumor swimmember-id swimmember-node-pid swimmember-status
     swimmember-incarnation swimmember-since-ns
@@ -34,21 +34,36 @@
   ;; 1. Types & Protocol Messages
   ;; ---------------------------------------------------------------------------
 
+  ;; Membership state of one node; a closed union so member dispatch is exhaustive and typo-proof.
+  (type SwimStatus (or 'alive 'suspect 'dead))
+
+  ;; Failure-detector probe phase: no probe in flight, awaiting a direct ACK, or awaiting an indirect ACK.
+  (type SwimPhase (or 'idle 'direct 'indirect))
+
+  ;; Positive protocol timing in milliseconds (a zero period or timeout would spin the detector).
+  (type SwimMs (i64 ms (> ms 0)))
+
+  ;; Non-negative peer count for indirect-probe helpers and gossip fanout.
+  (type SwimFanout (i64 k (>= k 0)))
+
+  ;; Admissible incarnation number in [0, 2^60 - 1] (see swim-incarnation-max).
+  (type SwimInc (i64 n (and (>= n 0) (<= n 1152921504606846975))))
+
   ;; Tunable SWIM failure-detector and gossip protocol timings (milliseconds and fanout counts).
   (struct SwimConfig
-    (period-ms i64)
-    (ack-timeout-ms i64)
-    (indirect-timeout-ms i64)
-    (suspect-timeout-ms i64)
-    (indirect-k i64)
-    (gossip-fanout i64))
+    (period-ms SwimMs)
+    (ack-timeout-ms SwimMs)
+    (indirect-timeout-ms SwimMs)
+    (suspect-timeout-ms SwimMs)
+    (indirect-k SwimFanout)
+    (gossip-fanout SwimFanout))
 
   ;; Membership table record; since-ns is when it entered SUSPECT or DEAD (0 while ALIVE).
   (struct SwimMember
     (id str)
     (node-pid (pid SwimMsg))
-    (status sym)
-    (incarnation i64)
+    (status SwimStatus)
+    (incarnation SwimInc)
     (since-ns i64))
 
   ;; Compact membership rumor piggybacked on SWIM protocol messages.
@@ -58,9 +73,9 @@
     (status sym)
     (incarnation i64))
 
-  ;; Active failure-detector probe tracking (phase is 'idle, 'direct, or 'indirect).
+  ;; Active failure-detector probe tracking for the current probe phase.
   (struct SwimProbe
-    (phase sym)
+    (phase SwimPhase)
     (seq i64)
     (target-id str)
     (target-pid (? (pid SwimMsg)))
@@ -222,13 +237,20 @@
       (if (fx= acc 0) 1 acc)
       (hash-str-loop s (fx+ i 1) n (fxand (fx+ (fx* acc 33) (byte s i)) 2147483647))))
 
-  ;; Map SWIM member status symbol to precedence rank (alive < suspect < dead), -1 if unknown.
-  (def- status-rank ((st sym)) -> i64
-    (cond
-      ((eq st 'dead) 2)
-      ((eq st 'suspect) 1)
-      ((eq st 'alive) 0)
-      (t -1)))
+  ;; Narrow a wire rumor status into SwimStatus, or nil for an unknown status (such rumors are ignored).
+  (def- rumor-status ((st sym)) -> (? SwimStatus)
+    (case st
+      ((alive) 'alive)
+      ((suspect) 'suspect)
+      ((dead) 'dead)
+      (t nil)))
+
+  ;; Precedence rank of a member status (alive < suspect < dead) for equal-incarnation merges.
+  (def- status-rank ((st SwimStatus)) -> i64
+    (case st
+      ((alive) 0)
+      ((suspect) 1)
+      ((dead) 2)))
 
   ;; Convert milliseconds to nanoseconds.
   (def- ms-to-ns ((ms i64)) -> i64
@@ -380,13 +402,19 @@
   ;; ignored, DEAD rumors about unknown members are not resurrected, and every winning SUSPECT or DEAD
   ;; record starts a fresh since-ns timer.
   (def- apply-rumor ((st SwimState) (r SwimRumor) (now i64)) -> SwimState !actors
+    (let ((rst (rumor-status (swimrumor-status r)))
+          (rinc (swimrumor-incarnation r)))
+      (if (or (null rst) (fx< rinc 0) (fx> rinc (swim-incarnation-max)))
+        st
+        (apply-known-rumor st r rst rinc now))))
+
+  ;; Merge a rumor whose status and incarnation were already validated by apply-rumor.
+  (def- apply-known-rumor ((st SwimState) (r SwimRumor) (rst SwimStatus) (rinc SwimInc) (now i64))
+                          -> SwimState !actors
     (let ((my-id (swimstate-id st))
           (rid (swimrumor-id r))
-          (rpid (swimrumor-node-pid r))
-          (rst (swimrumor-status r))
-          (rinc (swimrumor-incarnation r)))
+          (rpid (swimrumor-node-pid r)))
       (cond
-        ((or (fx< rinc 0) (fx> rinc (swim-incarnation-max)) (fx< (status-rank rst) 0)) st)
         ((equal rid my-id)
          (if (and (not (eq rst 'alive))
                   (fx>= rinc (swimstate-incarnation st))
@@ -518,32 +546,34 @@
   ;; 5. Probe Timers & Protocol Tick
   ;; ---------------------------------------------------------------------------
 
+  ;; Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
+  ;; target at once when no helper (or no target pid) is available.
+  (def- escalate-direct-probe ((st SwimState) (pr SwimProbe) (now i64)) -> SwimState !actors
+    (let* ((tid (swimprobe-target-id pr))
+           (tpid (swimprobe-target-pid pr))
+           (cfg (swimstate-cfg st))
+           (helpers (collect-peers-loop (map-keys (swimstate-members st))
+                                        (swimstate-members st) (swimstate-id st) tid t nil))
+           (picked (pick-k-members helpers (swimconfig-indirect-k cfg) (swimstate-rng st) nil))
+           (chosen (car picked)))
+      (if (or (null chosen) (null tpid))
+        (with-probe (mark-suspect st tid now) (idle-probe))
+        (progn
+          (send-to-members chosen (SwimPingReq (swimprobe-seq pr) tid tpid (swimstate-me st) (state-rumors st)))
+          (with-rng
+            (with-probe st (make-swimprobe 'indirect (swimprobe-seq pr) tid tpid
+                                           (fx+ now (ms-to-ns (swimconfig-indirect-timeout-ms cfg)))))
+            (cdr picked))))))
+
   ;; Handle expired direct or indirect probe timers; an expired probe is always cleared, even when the
   ;; target is already SUSPECT, DEAD, or retired, so failure detection can never stall.
   (def- check-probe-timeout ((st SwimState) (now i64)) -> SwimState !actors
     (let* ((pr (swimstate-probe st))
-           (ph (swimprobe-phase pr)))
-      (cond
-        ((eq ph 'idle) st)
-        ((fx< now (swimprobe-deadline-ns pr)) st)
-        ((eq ph 'direct)
-         (let* ((tid (swimprobe-target-id pr))
-                (tpid (swimprobe-target-pid pr))
-                (cfg (swimstate-cfg st))
-                (helpers (collect-peers-loop (map-keys (swimstate-members st))
-                                             (swimstate-members st) (swimstate-id st) tid t nil))
-                (picked (pick-k-members helpers (swimconfig-indirect-k cfg) (swimstate-rng st) nil))
-                (chosen (car picked)))
-           (if (or (null chosen) (null tpid))
-             (with-probe (mark-suspect st tid now) (idle-probe))
-             (progn
-               (send-to-members chosen (SwimPingReq (swimprobe-seq pr) tid tpid (swimstate-me st) (state-rumors st)))
-               (with-rng
-                 (with-probe st (make-swimprobe 'indirect (swimprobe-seq pr) tid tpid
-                                                (fx+ now (ms-to-ns (swimconfig-indirect-timeout-ms cfg)))))
-                 (cdr picked))))))
-        (t
-         (with-probe (mark-suspect st (swimprobe-target-id pr) now) (idle-probe))))))
+           (pending (fx< now (swimprobe-deadline-ns pr))))
+      (case (swimprobe-phase pr)
+        ((idle) st)
+        ((direct) (if pending st (escalate-direct-probe st pr now)))
+        ((indirect) (if pending st (with-probe (mark-suspect st (swimprobe-target-id pr) now) (idle-probe)))))))
 
   ;; Compare two strings bytewise starting at index i; returns t iff a < b.
   (def- str-lt-at ((a str) (b str) (i i64) (la i64) (lb i64)) -> bool
@@ -742,7 +772,7 @@
     (swimstate-incarnation st))
 
   ;; Phase of the active probe in st ('idle, 'direct, or 'indirect).
-  (def swim-state-probe-phase ((st SwimState)) -> sym
+  (def swim-state-probe-phase ((st SwimState)) -> SwimPhase
     (swimprobe-phase (swimstate-probe st)))
 
   ;; Target id of the active probe in st ("" when idle).

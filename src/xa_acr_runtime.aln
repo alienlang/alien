@@ -22,7 +22,8 @@
 ;;; +124032/+124048/+124064 desc/sarg/slot magazines, +124080 linger, +124088 TC magazine, +124104 emergency TC,
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
 ;;; chunk, +125440 reactor peer-stall snapshots (64 x 16 B), +126464 last clock reading, +126472 unarmed relative recv
-;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511); the rest is free.
+;;; deadline queue (count, +126480 oldest tick, 32 x 32 B entries at +126488..+127511), +127520 capture-block magazine
+;;; (head, count); the rest is free.
 ;;; ============================================================================
 
 ;;; ============================================================================
@@ -174,6 +175,16 @@
     (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
     (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
     (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    ;; ACR-dedicated page-size-aware message-slab cache (default 16 MiB: 4,096 x 4 KiB on x86-64,
+    ;; 1,024 x 16 KiB on AArch64; overridable via ALIEN_ACR_MSG_POOL_CAP) to avoid 256-node munmap churn.
+    (label "acr_msg_lock")
+    (quad-data 0)
+    (label "acr_msg_head")
+    (quad-data 0)
+    (label "acr_msg_cnt")
+    (quad-data 0)
+    (label "acr_msg_cap")
+    (quad-data 0)
     ;; Seeded simulator state is scheduler-worker local after startup.
     (label "acr_sim_seed")
     (quad-data 0)
@@ -243,8 +254,17 @@
     ;; an unbounded sleeper only while this is zero.
     (label "acr_idle_nappers")
     (quad-data 0)
+    ;; The one worker in its post-run spin (0 = none); a newly idle worker swaps itself in, superseding the old one.
+    (label "acr_idle_spinner") (quad-data 0)
     ;; --acr --lib shutdown stop flag (rt_acr_lib_stop_threads), read only on idle paths.
-    (label "acr_lib_stopping") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
+    (label "acr_lib_stopping") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    ;; Pooled small closure-capture blocks (4 KiB x86-64 / 16 KiB AArch64) for zero-mmap spawn/reap.
+    (label "acr_cap_lock") (quad-data 0)
+    (label "acr_cap_free") (quad-data 0)
+    (label "acr_cap_cnt") (quad-data 0)
+    ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
+    (label "acr_vdso_clock_fn") (quad-data 0)
+    (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
 
 ;; Emit forward x86-64 .data IR, ending with the apply-list and actor builtin closures.
 (def xa-acr-rt-data-ir ()
@@ -278,13 +298,16 @@
     "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_end" "acr_tcp_batches"
     "acr_tc_attached" "acr_tc_cache"
     "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" "acr_cblk_batches"
+    "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap"
     "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" "acr_idle_sleepers" "acr_idle_nappers"
-    "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
+    "acr_idle_spinner" "acr_rmon_lock" "acr_rmon_head" "acr_rmon_next_ref"
     "acr_rmon_fl_lock" "acr_rmon_fl_head"
     "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt"
     "acr_rwatch_fl_lock" "acr_rwatch_fl_head"
     "acr_conn_fl_lock" "acr_conn_fl_head"
     "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
+    "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
+    "acr_vdso_clock_fn" "acr_vdso_clock_clo"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
     "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor"))
@@ -435,7 +458,11 @@
     (data "acr_d_env_sim_seed" "raw" "ALIEN_ACR_SIM_SEED=")
     (data "acr_d_env_sim_tc_oom" "raw" "ALIEN_ACR_SIM_TC_OOM=")
     (data "acr_d_env_tc_cache" "raw" "ALIEN_ACR_TC_CACHE=")
+    (data "acr_d_env_msg_pool_cap" "raw" "ALIEN_ACR_MSG_POOL_CAP=")
+    (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=")
     (data "acr_d_auxv_path" "raw" "/proc/self/auxv")
+    (data "acr_d_vdso_sym_x64" "raw" "__vdso_clock_gettime")
+    (data "acr_d_vdso_sym_a64" "raw" "__kernel_clock_gettime")
     (data "acr_d_down_normal" "raw" (
       5 4 4 0 0 0 100 111 119 110 5 8 0 0 0 0 0 0 0 0 5 4 6 0 0 0 110 111 114 109 97 108))
     (data "acr_d_down_error" "raw" (
@@ -458,9 +485,44 @@
     (data "acr_d_msg_mv_timeout" "string" "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n")
     (data "acr_d_msg_mv_kind" "string" "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n")
     (data "acr_d_msg_mv_remap" "string" "ACR linear send: heap pages could not be restored after a failed remap")
+    (data "acr_d_msg_unser" "string" "Unserializable message value\n")
     (data "acr_d_err_pfx" "string" "Error: ")
     (data "acr_d_nl" "string" "\n")))
 
+
+;; Emit minor-GC block transfer helper used by rt_acr_park_evac.
+(def- xa-acr-rt-abi-park-gc-move ()
+  '(
+    ;; Move slen live nursery-evacuated bytes from [src, src+slen) into [dst, dst+dlen) via one minor GC,
+    ;; restoring the actor's real nursery bounds [cns, cns+nsz) and GC counters. Returns bytes written at dst.
+    (routine "rt_acr_park_gc_move" ((tc i64) (cns i64) (nsz i64) (nsz0 i64)
+                                    (src i64) (slen i64) (dst i64) (dlen i64)) -> (i64)
+      (attrs noguard)
+      (let ((g0 i64 (load i64 (i64->ptr tc) 144))
+            (g1 i64 (load i64 (i64->ptr tc) 152))
+            (g2 i64 (load i64 (i64->ptr tc) 160))
+            (g3 i64 (load i64 (i64->ptr tc) 168)))
+        (store i64 (i64->ptr tc) 40 dst)
+        (store i64 (i64->ptr tc) 56 dst)
+        (store i64 (i64->ptr tc) 48 (+ dst dlen))
+        (store i64 (i64->ptr tc) 16 src)
+        (store i64 (i64->ptr tc) 24 (+ src slen))
+        (store i64 (i64->ptr tc) 32 slen)
+        (hp-set (+ src slen))
+        (hl-set (+ src slen))
+        (call-void "rt_gc_entry")
+        (let ((written i64 (- (load i64 (i64->ptr tc) 56) dst)))
+          (store i64 (i64->ptr tc) 16 cns)
+          (store i64 (i64->ptr tc) 24 (+ cns nsz))
+          (store i64 (i64->ptr tc) 32 nsz0)
+          (store i64 (i64->ptr tc) 40 0)
+          (store i64 (i64->ptr tc) 48 0)
+          (store i64 (i64->ptr tc) 56 0)
+          (store i64 (i64->ptr tc) 144 g0)
+          (store i64 (i64->ptr tc) 152 g1)
+          (store i64 (i64->ptr tc) 160 g2)
+          (store i64 (i64->ptr tc) 168 g3)
+          (ret written))))))
 
 ;; Emit heap evacuation before a receiver detaches its parked stack.
 (def- xa-acr-rt-abi-park-evac ()
@@ -469,10 +531,10 @@
     ;; detach it (more TCs attached than ALIEN_ACR_TC_CACHE), its TC is clean, no unwind record is live and its
     ;; nursery and remset are the canonical in-slot pair, empty the slab nursery with one ordinary minor GC
     ;; (rt_gc_entry): with no old generation (at most 1 KiB used, no remset, weak symbols, futures or shared binaries)
-    ;; a compact block poses as the old generation and receives the survivors; otherwise survivors are promoted into
-    ;; the actor's own old generation when they are sure to fit. recv is already a GC safepoint for every caller, so
-    ;; all live roots are visible. The scheduler can then move the stack too and recycle the whole slab slot;
-    ;; rt_acr_park_restore undoes this on wake.
+    ;; evacuate into a 1 KiB stack scratch first to learn the exact post-GC survivor size hlen, allocate the exact
+    ;; compact block class, and transfer hlen bytes into blk+64 (or restore back to the nursery on OOM). Otherwise
+    ;; survivors are promoted into the actor's own old generation when they are sure to fit. Exact sizing eliminates
+    ;; class mismatches between rt_acr_park_evac and rt_acr_stk_detach so freed compact blocks are reused directly.
     (routine "rt_acr_park_evac" () -> ()
       (attrs noguard)
       (let* ((tc i64 (tc-load base))
@@ -509,52 +571,74 @@
               (ret)))
           (let ((used i64 (- (hp-get) cns))
                 (fpv i64 (fp-get))
-                (os i64 (load i64 (i64->ptr tc) 40)))
+                (os i64 (load i64 (i64->ptr tc) 40))
+                (remcnt i64 (load i64 (i64->ptr tc) 128))
+                (nsz0 i64 (load i64 (i64->ptr tc) 32))
+                (sw_sz i64 (if (== (arch-id) 1) 144 40))
+                (tmp i64 (ptr->i64 (alloca 1024)))
+                (hlen i64 0))
             (if (or (< used 0) (> used nsz) (u<= fpv stk) (u>= fpv top)) (ret))
+            ;; Pre-check minimum block size (64 B header + 32 B min snapshot + live stack + switch frame)
+            ;; against the 2,048 B class-31 ceiling so deep-stack parks skip minor GC completely.
+            (if (> (+ (+ 96 (- top fpv)) sw_sz) 2048) (ret))
             (if (== os 0)
               (if (or (> used 1024) (!= (load i64 (i64->ptr tc) 104) 0) (!= (load i64 (i64->ptr tc) 112) 0)
-                      (!= (load i64 (i64->ptr tc) 128) 0))
+                      (!= remcnt 0))
                 (ret))
               (if (u> (+ (load i64 (i64->ptr tc) 56) used) (load i64 (i64->ptr tc) 48)) (ret)))
-            ;; Upper bound: header + heap image + sparse snapshot (bitmap, values, alignment) + live stack estimate with
-            ;; switch-frame slack. rt_acr_stk_detach shrinks the block to the exact image size.
-            (let* ((himg i64 (if (== os 0) used 0))
-                   (need i64 (+ (+ (+ 64 himg) (+ 32 (shl (call "rt_acr_snap_nnz" tc) 3))) (+ (- top fpv) 256)))
-                   (cls i64 (shr (- need 1) 6)))
-              (if (> cls 31) (ret))
-              (let ((blk i64 (call "rt_acr_cblk_alloc" cls)))
-                (if (== blk 0) (ret))
-                (store i64 (i64->ptr blk) 0 cls)
-                (store i64 (i64->ptr blk) 24 0)
-                (let ((hlen i64 0)
-                      (remcnt i64 (load i64 (i64->ptr tc) 128)))
-                  (if (or (> used 0) (!= remcnt 0))
-                    (if (!= os 0)
-                      ;; An ordinary minor GC: survivors move into the actor's old generation, which stays put,
-                      ;; and any remembered-set entries (e.g. direct large old-gen allocs with used == 0) drain.
-                      (call-void "rt_gc_entry")
-                      (let ((g0 i64 (load i64 (i64->ptr tc) 144))
-                            (g1 i64 (load i64 (i64->ptr tc) 152))
-                            (g2 i64 (load i64 (i64->ptr tc) 160))
-                            (g3 i64 (load i64 (i64->ptr tc) 168)))
-                        (store i64 (i64->ptr tc) 40 (+ blk 64))
-                        (store i64 (i64->ptr tc) 56 (+ blk 64))
-                        (store i64 (i64->ptr tc) 48 (+ (+ blk 64) used))
-                        (call-void "rt_gc_entry")
-                        (set! hlen (- (load i64 (i64->ptr tc) 56) (+ blk 64)))
-                        (store i64 (i64->ptr tc) 40 0)
-                        (store i64 (i64->ptr tc) 48 0)
-                        (store i64 (i64->ptr tc) 56 0)
-                        (store i64 (i64->ptr tc) 144 g0)
-                        (store i64 (i64->ptr tc) 152 g1)
-                        (store i64 (i64->ptr tc) 160 g2)
-                        (store i64 (i64->ptr tc) 168 g3))))
-                  (store i64 (i64->ptr blk) 16 hlen)
-                  ;; The slot may be recycled only if the slab nursery is now empty and the remset is clear
-                  ;; (flag 2 forbids a stack detach).
-                  (if (or (!= (hp-get) cns) (!= (load i64 (i64->ptr tc) 128) 0))
-                    (store i64 (i64->ptr blk) 24 2))
-                  (store i64 (i64->ptr act) 248 blk))))))))))
+            (if (or (> used 0) (!= remcnt 0))
+              (if (!= os 0)
+                (call-void "rt_gc_entry")
+                (let ((g0 i64 (load i64 (i64->ptr tc) 144))
+                      (g1 i64 (load i64 (i64->ptr tc) 152))
+                      (g2 i64 (load i64 (i64->ptr tc) 160))
+                      (g3 i64 (load i64 (i64->ptr tc) 168)))
+                  (store i64 (i64->ptr tc) 40 tmp)
+                  (store i64 (i64->ptr tc) 56 tmp)
+                  (store i64 (i64->ptr tc) 48 (+ tmp used))
+                  (call-void "rt_gc_entry")
+                  (set! hlen (- (load i64 (i64->ptr tc) 56) tmp))
+                  (store i64 (i64->ptr tc) 40 0)
+                  (store i64 (i64->ptr tc) 48 0)
+                  (store i64 (i64->ptr tc) 56 0)
+                  (store i64 (i64->ptr tc) 144 g0)
+                  (store i64 (i64->ptr tc) 152 g1)
+                  (store i64 (i64->ptr tc) 160 g2)
+                  (store i64 (i64->ptr tc) 168 g3))))
+            ;; Exact class: header + aligned hlen + sparse snapshot (accounting for cleared send-cache words
+            ;; and yield/deadline words) + exact switch-frame depth (40 B on x86-64, 144 B on AArch64).
+            (let* ((soff i64 (+ 64 (and (+ hlen 15) -16)))
+                   (nnz0 i64 (call "rt_acr_snap_nnz" tc))
+                   (sc_drop i64 (if (!= (load i64 (i64->ptr (+ tc 122944)) 0) 0)
+                                  (+ 1 (if (!= (load i64 (i64->ptr (+ tc 122952)) 0) 0) 1 0))
+                                  0))
+                   (nnz i64 (+ (- nnz0 sc_drop) 2))
+                   (snap_b0 i64 (and (+ (+ 16 (shl nnz 3)) 15) -16))
+                   (snap_b i64 (if (< snap_b0 32) 32 snap_b0))
+                   (stk_est i64 (+ (- top fpv) sw_sz))
+                   (need i64 (+ (+ soff snap_b) stk_est))
+                   (cls i64 (shr (- need 1) 6))
+                   (blk i64 (if (<= cls 31) (call "rt_acr_cblk_alloc" cls) 0)))
+              (if (== blk 0)
+                (progn
+                  (if (> hlen 0)
+                    (let ((nb i64 (call "rt_acr_park_gc_move" tc cns nsz nsz0 tmp hlen cns nsz)))
+                      (hp-set (+ cns nb))
+                      (hl-set (+ cns nsz))))
+                  (ret)))
+              (if (> hlen 0)
+                (progn
+                  (set! hlen (call "rt_acr_park_gc_move" tc cns nsz nsz0 tmp hlen (+ blk 64) hlen))
+                  (hp-set cns)
+                  (hl-set (+ cns nsz))))
+              (store i64 (i64->ptr blk) 0 cls)
+              (store i64 (i64->ptr blk) 16 hlen)
+              (store i64 (i64->ptr blk) 24 0)
+              ;; The slot may be recycled only if the slab nursery is now empty and the remset is clear
+              ;; (flag 2 forbids a stack detach).
+              (if (or (!= (hp-get) cns) (!= (load i64 (i64->ptr tc) 128) 0))
+                (store i64 (i64->ptr blk) 24 2))
+              (store i64 (i64->ptr act) 248 blk))))))))
 
 ;; Emit parked heap restoration and deadline clock helpers.
 (def- xa-acr-rt-abi-park-restore ()
@@ -613,7 +697,7 @@
     ;; bound of the current time that proves a deadline has passed without another clock_gettime.
     (routine "rt_acr_clock_now" ((stc i64)) -> (i64)
       (attrs noguard)
-      (let ((now i64 (call "rt_w1s_now_ns")))
+      (let ((now i64 (call "rt_acr_now_ns")))
         (if (> now (load i64 (i64->ptr (+ stc 126464)) 0))
           (store i64 (i64->ptr (+ stc 126464)) 0 now))
         (ret now)))
@@ -749,7 +833,7 @@
                   (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0))))))
           (if (> dl_ns 0)
             (progn
-              (set! now (call "rt_w1s_now_ns"))
+              (set! now (call "rt_acr_now_ns"))
               (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0)))))
         (if (!= is_green 0)
           (let* ((tc i64 (tc-load base))
@@ -776,16 +860,19 @@
             ;; The deterministic simulator batches initial main-thread spawns. Its first blocking
             ;; wait releases the sole scheduler worker after the whole ready set exists.
             (call-void "rt_acr_sim_release")
-            ;; Native main first spins briefly for mail, so a reply that lands within microseconds is
-            ;; taken without a futex sleep/wake pair. Only then does it publish its sleeping flag (act+120,
-            ;; which only the worker park paths of green actors otherwise touch) with a full barrier;
+            ;; Native main first spins for mail (pausing per probe, as long as a worker's post-run spin), so a
+            ;; reply served by a chain of actor hops is taken without a futex sleep/wake pair. Only then does it
+            ;; publish its sleeping flag (act+120, which only green park paths otherwise touch) with a full barrier;
             ;; rt_acr_deliver_msg bumps the wake sequence with xadd and issues FUTEX_WAKE only when the
             ;; flag is set, so a busy main never costs its senders a syscall.
             (let ((sp i64 0))
               (while (and (< sp 4096) (== (load-acq i64 (i64->ptr act) 168) 0))
+                (spin-hint)
                 (set! sp (+ sp 1)))
               (if (>= sp 4096)
                 (progn
+                  (if (or (< dl_ns 0) (>= (- dl_ns now) 50000000))
+                    (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1))
                   (xchg i64 (i64->ptr act) 120 1)
                   (if (> dl_ns 0)
                     (let* ((rem i64 (- dl_ns now))
@@ -851,7 +938,7 @@
                     (progn
                       (store-rel i64 (i64->ptr act) 224 0)
                       (store i64 (i64->ptr act) 232 0)
-                      (call-void "rt_w2p_msg_free" sp)))
+                      (call-void "rt_acr_msg_free" sp)))
                   (if (== word 4)
                     (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
                           (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
@@ -911,7 +998,7 @@
                     (progn
                       (call-void "rt_spin_unlock" mlk)
                       (if (== detach 2) (store i64 (i64->ptr act) 232 m))
-                      (if (== detach 1) (call-void "rt_w2p_msg_free" m))
+                      (if (== detach 1) (call-void "rt_acr_msg_free" m))
                       (if (== word 4)
                         (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
                               (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
@@ -928,7 +1015,7 @@
                   (ret av 1)))
               ;; The remaining node is detached and contains a wire payload.
               (let-mv ((mv val) (ok i64)) (call "rt_wire_decode" m)
-                (call-void "rt_w2p_msg_free" m)
+                (call-void "rt_acr_msg_free" m)
                 (let ((tc1 i64 (tc-load base)))
                   (if (!= (load i64 (i64->ptr (+ tc1 69720)) 0) 0)
                     (call-void "rt_w2p_fut_drain_dead" tc1)))
@@ -958,7 +1045,7 @@
         (cap_bump i64 0)
         (cap_e i64 0))
     (if (or (== slab 0) (!= tc 0))
-      (let-mv ((cf val) (cb i64) (cbump i64) (ce i64)) (call "rt_w2p_copy_capture" fn_keep tc)
+      (let-mv ((cf val) (cb i64) (cbump i64) (ce i64)) (call "rt_acr_copy_capture" fn_keep tc)
         (set! c_fn cf)
         (set! cap_b cb)
         (set! cap_bump cbump)
@@ -974,7 +1061,7 @@
               (call-void "rt_w2p_fut_drain_dead" tc)
               (call-void "rt_w1s_fut_weak_unmap_tab" tc)
               (if (!= slab 0) (call-void "rt_acr_tc_put" tc))))
-          (if (> cap_b 0) (sys-void munmap cap_b (- cap_e cap_b)))
+          (if (> cap_b 0) (call-void "rt_acr_cap_release" cap_b (- cap_e cap_b)))
           (call-void "rt_acr_free_actor_region" stk tc ns0 rb0 stk_bytes)
           (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
           (if (u> amsg 15) (call-void "rt_w2p_msg_free" amsg))
@@ -1062,13 +1149,13 @@
           (store i64 (i64->ptr pid_p) 8 raw_pid)
           (let ((pid_val val (i64->val (or pid_p 5))))
             (let-mv ((stag i64) (sw0 i64) (sw1 i64)) (call "rt_acr_sarg_try_inline" args_keep)
-              (let* ((amsg i64 (if (>= stag 0) stag (call "rt_wire_encode" args_keep 256)))
+              (let* ((amsg i64 (if (>= stag 0) stag (call "rt_acr_wire_encode" args_keep 256)))
                      (max_l i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_live")) 0))
                      (prev_l i64 (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 1)))
                 (if (>= prev_l max_l)
                   (progn
                     (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                    (if (u> amsg 15) (call-void "rt_w2p_msg_free" amsg))
+                    (if (u> amsg 15) (call-void "rt_acr_msg_free" amsg))
                     (call-void "rt_fatal_str" (data "acr_d_msg_max_live"))
                     (ret (nil))))
                 ;; Placement: a green spawner keeps the child on its own worker while its runq is shallow (< 64: cache-warm,
@@ -1126,7 +1213,7 @@
                         (if (== stk 0)
                           (progn
                             (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                            (if (u> amsg 15) (call-void "rt_w2p_msg_free" amsg))
+                            (if (u> amsg 15) (call-void "rt_acr_msg_free" amsg))
                             (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
                             (ret (nil))))))
                     (if (== slab 0)
@@ -1138,7 +1225,7 @@
                             (progn
                               (call-void "rt_acr_free_actor_region" stk 0 ns0 rb0 stk_bytes)
                               (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                              (if (u> amsg 15) (call-void "rt_w2p_msg_free" amsg))
+                              (if (u> amsg 15) (call-void "rt_acr_msg_free" amsg))
                               (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
                               (ret (nil)))))))
                     ;; Static closures return untouched without writing the child TC; captured heap closures are copied into
@@ -1192,7 +1279,7 @@
                                 (set! imm 2)
                                 (set! enc pair_buf)))))
                         (if (== imm 0)
-                          (set! enc (call "rt_wire_encode" msg 256)))))))
+                          (set! enc (call "rt_acr_wire_encode" msg 256)))))))
                 ;; Per-actor 1-slot destination cache in cur_tc+122944/122952 (100% hit on pingpong and ring),
                 ;; with fallback to the worker's spawn-warm cache cur_w+104/112 before rt_acr_tbl_lookup.
                 (let* ((is_main b1 (== dst_local 1))
@@ -1223,7 +1310,7 @@
                             (store i64 (i64->ptr (+ cur_tc 122952)) 0 dst_local)
                             (if (!= old_ac 0) (call-void "rt_acr_desc_release" old_ac)))
                           (call-void "rt_acr_desc_release" act)))))
-                  (if (and (<= dres 0) (== imm 0)) (call-void "rt_w2p_msg_free" enc))
+                  (if (and (<= dres 0) (== imm 0)) (call-void "rt_acr_msg_free" enc))
                   (if (== dres -2) (progn (call-void "rt_gc_oom") (ret (nil))))
                   (if (< dres 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")) (ret (nil))))
                   (ret msg))))))))))
@@ -1662,7 +1749,7 @@
               (set! dl (- -2 (* mc 1000000)))
               (let-mv ((mv0 val) (ok0 i64)) (call "rt_acr_recv_mbox_impl" 0)
                 (if (!= ok0 0) (tailcall "rt_acr_ok_cons" mv0))
-                (let ((now i64 (call "rt_w1s_now_ns")))
+                (let ((now i64 (call "rt_acr_now_ns")))
                   (if (>= now 0)
                     (set! dl (call "rt_acr_dl_after" now (* mc 1000000))))))))
           (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" dl)
@@ -1760,9 +1847,9 @@
                      (tail1 val (call "rt_b_cons" np (nil)))
                      (tail2 val (call "rt_b_cons" pid_keep tail1))
                      (msg_val val (call "rt_b_cons" dn tail2))
-                     (enc i64 (call "rt_wire_encode" msg_val 0)))
+                     (enc i64 (call "rt_acr_wire_encode" msg_val 0)))
                 (if (<= (call "rt_acr_deliver_msg" self_act enc 0) 0)
-                  (call-void "rt_w2p_msg_free" enc))
+                  (call-void "rt_acr_msg_free" enc))
                 (ret (true)))))
           ;; Remote PID: allocate unique ref, atomically register (ref, conn_gen) under peer write lock,
           ;; and send MON_REQ via the non-blocking epoll-reactor peer transport.
@@ -1784,6 +1871,7 @@
 ;; Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
 (def- xa-acr-rt-abi-routines ()
   `(
+    ,@(xa-acr-rt-abi-park-gc-move)
     ,@(xa-acr-rt-abi-park-evac)
     ,@(xa-acr-rt-abi-park-restore)
     ,@(xa-acr-rt-abi-park-timers)
@@ -1808,10 +1896,31 @@
       (xa-acr-rt-abi-routines)
       (xa-acr-links-routines))))
 
+;; Return signature allowlist entries for fresh-TC, capture-pool, and Linux vDSO helpers.
+(def- xa-acr-rt-expected-sigs-w9b ()
+  (list
+    (list "rt_acr_tc_get_ex" nil (list "i64" "i64"))
+    (list "rt_acr_tc_alloc_ex" nil (list "i64" "i64"))
+    (list "rt_acr_cap_pgz" nil (list "i64"))
+    (list "rt_acr_cap_alloc" nil (list "i64"))
+    (list "rt_acr_cap_release" (list "i64" "i64") nil)
+    (list "rt_acr_cap_reclaim_idle" (list "i64" "i64" "i64") nil)
+    (list "rt_acr_cap_copy_one_small"
+      (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_copy_capture" (list "val" "i64") (list "val" "i64" "i64" "i64"))
+    (list "rt_acr_auxv_ehdr" nil (list "i64"))
+    (list "rt_acr_vdso_cstr_eq" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_vdso_gnu_nsyms" (list "i64") (list "i64"))
+    (list "rt_acr_vdso_lookup" (list "i64" "i64") (list "i64"))
+    (list "rt_acr_vdso_init" nil nil)
+    (list "rt_acr_now_ns" nil (list "i64"))))
+
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 (def xa-acr-rt-expected-sigs ()
   (xa-append-fast
-    (list
+    (xa-append-fast
+      (xa-acr-rt-expected-sigs-w9b)
+      (list
       (list "rt_acr_parse_env_u64" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_parse_sim_seed" nil (list "i64"))
       (list "rt_acr_sim_rand" nil (list "i64"))
@@ -1838,8 +1947,14 @@
       (list "rt_acr_tc_clean" (list "i64") (list "i64"))
       (list "rt_acr_tc_snapshot" (list "i64" "i64" "i64") nil)
       (list "rt_acr_cblk_alloc" (list "i64") (list "i64"))
-      (list "rt_acr_cblk_shrink" (list "i64" "i64") nil)
+      (list "rt_acr_cblk_pop_free" (list "i64") (list "i64"))
+      (list "rt_acr_cblk_shrink" (list "i64" "i64" "i64" "i64") nil)
       (list "rt_acr_cblk_free" (list "i64") nil)
+      (list "rt_acr_msg_alloc" nil (list "i64"))
+      (list "rt_acr_msg_free" (list "i64") nil)
+      (list "rt_acr_msg_pool_drain" nil nil)
+      (list "rt_acr_msg_pool_trim_idle" (list "i64" "i64" "i64" "i64") nil)
+      (list "rt_acr_wire_encode" (list "val" "i64") (list "i64"))
       (list "rt_acr_nz_range" (list "i64" "i64") (list "i64"))
       (list "rt_acr_snap_nnz" (list "i64") (list "i64"))
       (list "rt_acr_spk_pack" (list "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
@@ -1910,6 +2025,7 @@
       (list "rt_acr_actor_entry" nil nil)
       (list "rt_acr_actor_finish" (list "i64") nil)
       (list "rt_acr_poll_slow" nil nil)
+      (list "rt_acr_park_gc_move" (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") (list "i64"))
       (list "rt_acr_park_evac" nil nil)
       (list "rt_acr_park_restore" nil nil)
       (list "rt_acr_clock_now" (list "i64") (list "i64"))
@@ -1935,7 +2051,7 @@
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_ok_cons" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val")))
+      (list "rt_acr_monitor" (list "val") (list "val"))))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================

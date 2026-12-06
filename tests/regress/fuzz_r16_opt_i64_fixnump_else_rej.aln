@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 F4 sibling: a 61..64-bit allowbig `i64` inside `(? i64)` fails `fixnump`, so the false branch of
+;; `(if (fixnump x) ...)` must not narrow `(? i64)` to `nil` (which is a subtype of `(list str)`).
+(def- take-list ((xs (list str))) -> i64
+  (if (null xs) 0 (len (car xs))))
+
+;; Reject unsound narrowing of `(? i64)` to `nil` after a failed `fixnump` check.
+(def main () -> i64
+  (let (((x (? i64)) 9223372036854775807))
+    (if (fixnump x) 0 (take-list x))))

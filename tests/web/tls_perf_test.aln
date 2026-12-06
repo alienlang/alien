@@ -1,4 +1,5 @@
-;;; Loopback regressions for TLS request dispatch and single-owner shutdown.
+;;; Loopback regressions for TLS request dispatch, H2 response fast paths, fail-closed TLS/H2/H1 edges and
+;;; single-owner shutdown.
 ;;; Compile with build/alien --acr --strict-types --lib-dir lib.
 
 (import result :as res)
@@ -18,15 +19,44 @@
 (def- (need v) ((label str) (val (? v))) -> v
   (if (null val) (error (cat "TLS regression: " label)) val))
 
+;; Mixed-case hop-by-hop names, custom names and policy headers that must survive (or not) the H2 conversion.
+(def- mixed-case-resp ((env wt/ReqEnv)) -> wt/WebResp
+  (wt/make-webresp 200
+    (list (cons "Content-Type" "text/plain") (cons "TE" "trailers") (cons "Upgrade" "h2c") (cons "Keep-Alive" "5")
+      (cons "Proxy-Connection" "x") (cons "Transfer-Encoding" "chunked") (cons "X-Custom-Hdr" "v")
+      (cons "x-lower" "w") (cons "Strict-Transport-Security" "max-age=63072000")
+      (cons "Content-Security-Policy" (cat "script-src 'nonce-" (wt/reqenv-nonce env) "'")))
+    nil (wt/RespBytes (wt/reqenv-nonce env)) nil))
+
+;; Return the numeric suffix after prefix p of path, or -1 when absent or malformed.
+(def- path-num ((path str) (p str)) -> i64
+  (if (string-eq-at path 0 p)
+    (let ((n (wt/parse-nonneg-i64-strict (sub path (len p) (len path))))) (if (null n) -1 n))
+    -1))
+
+;; Handler-built responses that every transport must reject with 500 (status, header injection, pseudo-header).
+(def- bad-resp ((path str)) -> (? wt/WebResp)
+  (cond
+    ((string-eq-at path 0 "/status/") (wt/resp-text (path-num path "/status/") "s"))
+    ((equal path "/inject-name") (wt/make-webresp 200 (list (cons "X-Bad\r\nName" "v")) nil (wt/RespEmpty) nil))
+    ((equal path "/inject-nul") (wt/make-webresp 200 (list (cons "x-ok" (cat "a" (bytes-byte 0) "b"))) nil (wt/RespEmpty) nil))
+    ((equal path "/pseudo") (wt/make-webresp 200 (list (cons ":status" "200")) nil (wt/RespEmpty) nil))
+    (t nil)))
+
 ;; Echo the request path and nonce while deliberately exercising response header normalization.
 (def- reply ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-  (let ((path (wt/webreq-path req)))
+  (let ((path (wt/webreq-path req))
+        (bad (bad-resp (wt/webreq-path req))))
     (cond
+      ((not (null bad)) bad)
       ((equal path "/cookies")
        (wt/make-webresp 200 (list (cons "Set-Cookie" "a=1") (cons "SET-cookie" "b=2")) nil (wt/RespEmpty) nil))
       ((equal path "/asset") (wt/resp-asset-id 200 "fixture"))
       ((equal path "/bad-header") (wt/resp-with-header (wt/resp-text 200 "bad") "Connection" "bad\r\nvalue"))
       ((equal path "/h1") (wt/resp-text 200 (cat path ":" (wt/reqenv-nonce env))))
+      ((equal path "/mixed") (mixed-case-resp env))
+      ((fx>= (path-num path "/json/") 0)
+       (wt/resp-json 200 (cat "{\"id\":" (str (path-num path "/json/")) ",\"ok\":true}")))
       (t (wt/make-webresp 200
            (list (cons "Content-Type" "text/plain") (cons "Vary" "Accept") (cons "VARY" "Accept-Encoding")
              (cons "Connection" "close") (cons "X-Content-Type-Options" "wrong") (cons "Content-Length" "999"))
@@ -79,6 +109,105 @@
      (check (cat method " " path) (and (fx= status want) (not (has hdrs "set-cookie"))
                                     (or (not empty) (equal body "")))))
     (_ (error (cat "TLS/H2 stream failed: " path)))))
+
+;; Issue one H2 request and return the full result, failing on any stream error.
+(def- h2-get ((client h2/H2Client) (method str) (path str)) -> (tuple i64 (map str str) str) !actors
+  (match (h2/acr-h2-request client method path (map) "")
+    ((h2/H2Ok status hdrs body _ _) (vec status hdrs body))
+    (_ (error (cat "TLS/H2 stream failed: " path)))))
+
+;; Non-final or out-of-range handler statuses and header injection must fail closed with 500 on H2.
+(def- check-h2-fail-closed ((client h2/H2Client) (paths (list str))) -> bool (!io !actors)
+  (if (null paths) t
+    (progn
+      (h2-status client "GET" (car paths) 500 nil)
+      (check-h2-fail-closed client (cdr paths)))))
+
+;; Mixed-case hop-by-hop names are stripped, custom names lowercased, and CSP/HSTS forwarded intact.
+(def- check-h2-mixed-case ((client h2/H2Client)) -> bool (!io !actors)
+  (let* ((r (h2-get client "GET" "/mixed"))
+         (hdrs (at r 1))
+         (nonce (at r 2)))
+    (check "H2 mixed-case hop-by-hop strip, lowercase passthrough, CSP nonce and HSTS"
+      (and (fx= (at r 0) 200) (nonce-ok nonce)
+           (not (has hdrs "te")) (not (has hdrs "upgrade")) (not (has hdrs "keep-alive"))
+           (not (has hdrs "proxy-connection")) (not (has hdrs "transfer-encoding"))
+           (equal (get-or hdrs "x-custom-hdr" "") "v") (equal (get-or hdrs "x-lower" "") "w")
+           (not (has hdrs "X-Custom-Hdr"))
+           (equal (get-or hdrs "strict-transport-security" "") "max-age=63072000")
+           (equal (get-or hdrs "content-security-policy" "") (cat "script-src 'nonce-" nonce "'"))
+           (equal (get-or hdrs "x-content-type-options" "") "nosniff")))))
+
+;; Bodyless statuses keep their status but never carry a body; TRACE is refused before any handler runs.
+(def- check-h2-bodyless ((client h2/H2Client)) -> bool (!io !actors)
+  (let ((r204 (h2-get client "GET" "/status/204"))
+        (r304 (h2-get client "GET" "/status/304"))
+        (rtr (h2-get client "TRACE" "/anything")))
+    (check "H2 204/304 bodyless and TRACE 405"
+      (and (fx= (at r204 0) 204) (equal (at r204 2) "") (fx= (at r304 0) 304) (equal (at r304 2) "")
+           (fx= (at rtr 0) 405) (equal (get-or (at rtr 1) "allow" "") "GET, HEAD, OPTIONS")))))
+
+;; Launch n JSON streams before awaiting any, so the server holds them all concurrently.
+(def- launch-json ((client h2/H2Client) (n i64) (handles (list h2/H2StreamHandle))) -> (list h2/H2StreamHandle) !actors
+  (if (fx= n 0) handles
+    (launch-json client (fx- n 1)
+      (cons (h2/acr-h2-request-async client "GET" (cat "/json/" (str n)) (map) "") handles))))
+
+;; Every concurrent JSON stream must receive exactly its own body with the JSON content type and nosniff.
+(def- drain-json ((hs (list h2/H2StreamHandle)) (i i64)) -> i64 !actors
+  (if (null hs) (fx- i 1)
+    (match (h2/acr-h2-await (car hs) 5000)
+      ((h2/H2Ok status hdrs body _ _)
+       (if (and (fx= status 200) (equal body (cat "{\"id\":" (str i) ",\"ok\":true}"))
+                (equal (get-or hdrs "content-type" "") "application/json; charset=utf-8")
+                (equal (get-or hdrs "x-content-type-options" "") "nosniff"))
+         (drain-json (cdr hs) (fx+ i 1))
+         (error (cat "invalid concurrent JSON reply for stream " (str i)))))
+      (_ (error "concurrent JSON stream failed")))))
+
+;; Wrap a DER certificate as a PEM block with 64-column base64 lines.
+(def- pem-lines ((b64 str) (off i64) (acc (list str))) -> str
+  (if (fx>= off (len b64))
+    (cat "-----BEGIN CERTIFICATE-----\n" (string-join (reverse acc) "\n") "\n-----END CERTIFICATE-----\n")
+    (pem-lines b64 (fx+ off 64) (cons (sub b64 off (if (fx> (fx+ off 64) (len b64)) (len b64) (fx+ off 64))) acc))))
+
+;; ALPN mismatch, an unpinned key, SNI that the CA-verified chain does not name, and invalid SNI all fail closed.
+(def- check-tls-fail-closed ((port i64) (pin str) (cert str)) -> bool (!io !fs-ro)
+  (let ((pem (pem-lines (crypto/base64-encode cert) 0 nil))
+        (bad-pin (cat (sub pin 0 31) (bytes-byte (fxxor (byte pin 31) 1)))))
+    (check "ALPN without a shared protocol fails closed"
+      (null (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "spdy/3"))))
+    (check "unpinned server key fails closed"
+      (null (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin bad-pin 'alpn "h2"))))
+    (check "CA-verified SNI not named by the certificate fails closed"
+      (null (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'ca-pem pem 'alpn "h2"))))
+    (check "invalid SNI fails closed before connecting"
+      (null (tls/acr-tls-connect-opts "127.0.0.1" port "bad host\r\n" (map 'ca-pem pem 'alpn "h2"))))
+    (let ((c (open-tls port pin "h2")))
+      (check "listener healthy after rejected handshakes" (equal (tls/acr-tls-alpn c) "h2"))
+      (tls/acr-tls-close c))))
+
+;; Read an H1 response head under a deadline and return the status line ("" on EOF or timeout).
+(def- h1-head ((conn tls/TLSConnection) (wire str) (until i64)) -> str !io
+  (let ((eol (string-find wire "\r\n" 0))
+        (left-ms (fx/ (fx- until (net/acr-monotonic-ns)) 1000000)))
+    (cond
+      ((fx>= eol 0) (sub wire 0 eol))
+      ((or (fx> (len wire) 4096) (fx<= left-ms 0)) "")
+      (t (let ((rd (tls/acr-tls-read conn left-ms)))
+           (if (or (null rd) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
+             ""
+             (h1-head (car rd) (cat wire (cdr rd)) until)))))))
+
+;; Non-final statuses and header injection must also fail closed with 500 on HTTPS/1.1 (one connection each).
+(def- check-h1-fail-closed ((port i64) (pin str) (paths (list str))) -> bool (!io !fs-ro)
+  (if (null paths) t
+    (let* ((c (open-tls port pin "http/1.1"))
+           (c1 (need "H1 send" (tls/acr-tls-write c (cat "GET " (car paths) " HTTP/1.1\r\nHost: localhost\r\n\r\n"))))
+           (line (h1-head c1 "" (fx+ (net/acr-monotonic-ns) 5000000000))))
+      (tls/acr-tls-close c1)
+      (check (cat "H1 fail-closed 500 " (car paths)) (string-eq-at line 0 "HTTP/1.1 500 "))
+      (check-h1-fail-closed port pin (cdr paths)))))
 
 ;; Read the exact fixture body across TLS records under one deadline, with a bound on the fixture headers.
 (def- h1-read-reply ((conn tls/TLSConnection) (wire str) (until i64)) -> (pair tls/TLSConnection str) !io
@@ -146,6 +275,14 @@
              (h2-status client "GET" "/bad-header" 500 nil)
              (h2-status client "GET" "/asset" 501 nil)
              (h2-status client "HEAD" "/head" 200 t)
+             (check-h2-fail-closed client
+               (list "/status/101" "/status/199" "/status/600" "/status/42" "/inject-name" "/inject-nul" "/pseudo"))
+             (check-h2-mixed-case client)
+             (check-h2-bodyless client)
+             (check "32 concurrent H2 JSON streams on one connection"
+               (fx= (drain-json (launch-json client 32 nil) 1) 32))
+             (check-tls-fail-closed port pin (car cert-key))
+             (check-h1-fail-closed port pin (list "/status/101" "/status/600" "/inject-name"))
              (let ((c1 (h1-roundtrip (open-tls port pin "http/1.1") seen)))
                (check-drain server (h1-roundtrip c1 seen) client))
              0)))))))

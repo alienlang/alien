@@ -219,7 +219,7 @@
     (list 'lbl "rt_proc_lock") (list 'u64 0)
     (list 'lbl "rt_proc_generation") (list 'u64 0)
     (list 'lbl "rt_rl_stdin_poison") (list 'u64 0)
-    (list 'lbl "rt_proc_tab") (list 'zeros 2048) (list 'lbl "rt_mmap_tab") (list 'zeros 8208)
+    (list 'lbl "rt_proc_tab") (list 'zeros 2048) (list 'lbl "rt_mmap_tab") (list 'zeros 8208) (list 'lbl "rt_uring_tab") (list 'zeros 8208)
     (list 'lbl "rt_opt_sbworker") (list 'u64 0)
     (list 'lbl "a64_opt_call_cstr") (list 'u64 0)
     (list 'lbl "a64_opt_out_cstr") (list 'u64 0)
@@ -345,15 +345,22 @@
 ;; Emit the Linux AArch64 `_start` entrypoint and raw CLI helpers: parses `--gc-size`/`--sandbox-worker`,
 ;; mmaps TC (`x28`/TPIDR_EL0) and 4 MiB nursery, runs `xa_init_program`, and dispatches `xa-cli-main` or `--call`/`--jit-aln`/`--bench`/`--gc-stats`.
 (def xa-be-a64-tramp-start-ir ()
+  (xa-be-a64-tramp-start-ir-opts nil))
+
+;; Omit generic dispatch when the export table is known to contain the custom CLI entry.
+(def xa-be-a64-tramp-start-ir-opts (cli-main-p)
   (xa-append-fast (xa-be-a64-tramp-start-ir-p1)
     (xa-append-fast (xa-be-a64-tramp-start-ir-p2)
-      (xa-append-fast (xa-be-a64-tramp-start-ir-p3)
-        (xa-append-fast (xa-be-a64-tramp-start-ir-p4)
-          (xa-append-fast (xa-be-a64-tramp-start-ir-p5)
-            (xa-append-fast (xa-be-a64-tramp-start-ir-p6)
-              (xa-append-fast (xa-be-a64-tramp-start-ir-p7)
-                (xa-append-fast (xa-be-a64-tramp-start-ir-p8)
-                  (xa-be-a64-tramp-start-ir-p9))))))))))
+      (xa-append-fast (xa-be-a64-tramp-start-ir-p3 cli-main-p)
+        (if cli-main-p
+          (xa-be-a64-tramp-start-exit-ir)
+          (xa-append-fast (xa-be-a64-tramp-start-cli-scan-ir)
+            (xa-append-fast (xa-be-a64-tramp-start-ir-p4)
+              (xa-append-fast (xa-be-a64-tramp-start-ir-p5)
+                (xa-append-fast (xa-be-a64-tramp-start-ir-p6)
+                  (xa-append-fast (xa-be-a64-tramp-start-ir-p7)
+                    (xa-append-fast (xa-be-a64-tramp-start-ir-p8)
+                      (xa-be-a64-tramp-start-ir-p9))))))))))))
 
 ;; Part 1 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Helper: a64_cstr_eq(x0=s1, x1=s2) -> x0=1|0.
 (def- xa-be-a64-tramp-start-ir-p1 ()
@@ -591,8 +598,8 @@
     (list 'movz 21 7 0)
     (list 'movz 22 7 0)))
 
-;; Part 3 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Runtime init: SIGPIPE, main stack guard, env telemetry, symbol 't, us...
-(def- xa-be-a64-tramp-start-ir-p3 ()
+;; Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
+(def- xa-be-a64-tramp-start-ir-p3 (cli-main-p)
   (list
     ;; Runtime init: SIGPIPE, main stack guard, env telemetry, symbol 't, user init, freeze const globals
     (list 'bl "rt_sigaction_ign_pipe")
@@ -666,13 +673,16 @@
     (list 'adr-lbl 1 "a64_cstr_xa_cli_main")
     (list 'bl "rt_find_export")
     (list 'cmp-i 0 0)
-    (list 'bcond "eq" ".La_cli_nocli")
+    (list 'bcond "eq" (if cli-main-p ".La_cli_exit0" ".La_cli_nocli"))
     (list 'movz 1 0 0)
     (list 'mov-rr 2 31)
     (list 'bl "rt_call_clo")
     (list 'mov-rr 25 0)
-    (list 'b ".La_cli_after_call")
-    ;; No xa-cli-main: validate then scan --call, --arg, --int-arg, --args, --bench, --gc-stats, --gc-size/-s
+    (list 'b ".La_cli_after_call")))
+
+;; Without a custom CLI, validate and scan the native runtime options.
+(def- xa-be-a64-tramp-start-cli-scan-ir ()
+  (list
     (list 'lbl ".La_cli_nocli")
     (list 'bl "rt_cli_validate_flags")
     (list 'movz 23 1 0)
@@ -1283,10 +1293,13 @@
     (list 'adr-lbl 1 "a64_msg_nl")
     (list 'bl "a64_write_cstr_raw")))
 
-;; Part 9 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Emit/print result via portable helper and clean up CLI JIT buffer if any.
+;; Emit/print the generic call result, clean up any JIT buffer, then emit the common epilogue.
 (def- xa-be-a64-tramp-start-ir-p9 ()
+  (xa-append-fast (xa-be-a64-tramp-start-result-ir) (xa-be-a64-tramp-start-exit-ir)))
+
+;; Emit the generic dispatcher's result and release any CLI-owned JIT buffer.
+(def- xa-be-a64-tramp-start-result-ir ()
   (list
-    ;; Emit/print result via portable helper and clean up CLI JIT buffer if any
     (list 'lbl ".La_cli_print_res")
     (list 'ldur-x 0 29 -24)
     (list 'adr-lbl 16 "a64_opt_fmtprog")
@@ -1306,7 +1319,11 @@
     (list 'adr-lbl 16 "a64_opt_outelfhex_cstr")
     (list 'ldr-x 4 16 0)
     (list 'bl "rt_cli_emit_result")
-    (list 'bl "rt_w2s_jit_cli_cleanup")
+    (list 'bl "rt_w2s_jit_cli_cleanup")))
+
+;; Share profile/GC reports, process exit, and startup failure handling across CLI layouts.
+(def- xa-be-a64-tramp-start-exit-ir ()
+  (list
     (list 'lbl ".La_cli_after_call")
     ;; Print profile report if --profile / --profile-json / ALIEN_PROFILE_JSON=1
     (list 'adr-lbl 16 "a64_opt_profile")

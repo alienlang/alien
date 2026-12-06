@@ -107,89 +107,60 @@ pub fn xa_be_a64_rt_variadic_p(rt_name: String) -> bool {
 
 /// Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
-    match rt_name.len() {
-        6 => {
-            (rt_name == "rt_cmp")
-        }
-        7 => {
-            (
-                (rt_name == "rt_b_eq") ||
+    if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
+        true
+    } else {
+        match rt_name.len() {
+            6 => {
+                (rt_name == "rt_cmp")
+            }
+            7 => {
                 (
-                    (rt_name == "rt_b_lt") ||
-                    ((rt_name == "rt_b_gt") || ((rt_name == "rt_b_le") || (rt_name == "rt_b_ge")))
-                )
-            )
-        }
-        8 => {
-            (
-                (rt_name == "rt_b_not") ||
-                ((rt_name == "rt_cmp_i") || ((rt_name == "rt_b_len") || (rt_name == "rt_b_nth")))
-            )
-        }
-        9 => {
-            (
-                (rt_name == "rt_b_fxor") ||
-                (
-                    (rt_name == "rt_b_null") ||
+                    (rt_name == "rt_b_eq") ||
                     (
-                        (rt_name == "rt_b_vecp") ||
-                        ((rt_name == "rt_b_mapp") || ((rt_name == "rt_b_pidp") || (rt_name == "rt_b_f64p")))
+                        (rt_name == "rt_b_lt") ||
+                        ((rt_name == "rt_b_gt") || ((rt_name == "rt_b_le") || (rt_name == "rt_b_ge")))
                     )
                 )
-            )
-        }
-        10 => {
-            (
-                (rt_name == "rt_b_fx_lt") ||
+            }
+            8 => {
                 (
-                    (rt_name == "rt_b_fx_gt") ||
+                    (rt_name == "rt_b_not") ||
+                    ((rt_name == "rt_cmp_i") || ((rt_name == "rt_b_len") || (rt_name == "rt_b_nth")))
+                )
+            }
+            9 => {
+                (
+                    (rt_name == "rt_b_fxor") ||
                     (
-                        (rt_name == "rt_b_fx_le") ||
+                        (rt_name == "rt_b_null") ||
                         (
-                            (rt_name == "rt_b_fx_ge") ||
-                            (
-                                (rt_name == "rt_b_fx_eq") ||
-                                (
-                                    (rt_name == "rt_b_fxand") ||
-                                    (
-                                        (rt_name == "rt_b_fxxor") ||
-                                        (
-                                            (rt_name == "rt_b_fxshl") ||
-                                            (
-                                                (rt_name == "rt_b_fxshr") ||
-                                                ((rt_name == "rt_b_pairp") || ((rt_name == "rt_b_equal") || (rt_name == "rt_el_core")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                            (rt_name == "rt_b_vecp") ||
+                            ((rt_name == "rt_b_mapp") || ((rt_name == "rt_b_pidp") || (rt_name == "rt_b_f64p")))
                         )
                     )
                 )
-            )
-        }
-        11 => {
-            (
-                (rt_name == "rt_b_fx_add") ||
+            }
+            10 => {
                 (
-                    (rt_name == "rt_b_fx_sub") ||
+                    (rt_name == "rt_b_fx_lt") ||
                     (
-                        (rt_name == "rt_b_fx_mul") ||
+                        (rt_name == "rt_b_fx_gt") ||
                         (
-                            (rt_name == "rt_b_fx_div") ||
+                            (rt_name == "rt_b_fx_le") ||
                             (
-                                (rt_name == "rt_b_fx_mod") ||
+                                (rt_name == "rt_b_fx_ge") ||
                                 (
-                                    (rt_name == "rt_b_slicep") ||
+                                    (rt_name == "rt_b_fx_eq") ||
                                     (
-                                        (rt_name == "rt_b_length") ||
+                                        (rt_name == "rt_b_fxand") ||
                                         (
-                                            (rt_name == "rt_b_f64_lt") ||
+                                            (rt_name == "rt_b_fxxor") ||
                                             (
-                                                (rt_name == "rt_b_f64_gt") ||
+                                                (rt_name == "rt_b_fxshl") ||
                                                 (
-                                                    (rt_name == "rt_b_f64_eq") ||
-                                                    ((rt_name == "rt_rem_slot") || ((rt_name == "rt_b_num_eq") || (rt_name == "rt_f64_both")))
+                                                    (rt_name == "rt_b_fxshr") ||
+                                                    ((rt_name == "rt_b_pairp") || ((rt_name == "rt_b_equal") || (rt_name == "rt_el_core")))
                                                 )
                                             )
                                         )
@@ -199,26 +170,32 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                         )
                     )
                 )
-            )
-        }
-        12 => {
-            (
-                (rt_name == "rt_b_symbolp") ||
+            }
+            11 => {
                 (
-                    (rt_name == "rt_b_stringp") ||
+                    (rt_name == "rt_b_fx_add") ||
                     (
-                        (rt_name == "rt_b_numberp") ||
+                        (rt_name == "rt_b_fx_sub") ||
                         (
-                            (rt_name == "rt_b_futurep") ||
+                            (rt_name == "rt_b_fx_mul") ||
                             (
-                                (rt_name == "rt_b_u8_vecp") ||
+                                (rt_name == "rt_b_fx_div") ||
                                 (
-                                    (rt_name == "rt_b_vec_len") ||
+                                    (rt_name == "rt_b_fx_mod") ||
                                     (
-                                        (rt_name == "rt_b_map_len") ||
+                                        (rt_name == "rt_b_slicep") ||
                                         (
-                                            (rt_name == "rt_slice_chk") ||
-                                            ((rt_name == "rt_b_map_has") || ((rt_name == "rt_b_map_get") || (rt_name == "rt_f64_unbox")))
+                                            (rt_name == "rt_b_length") ||
+                                            (
+                                                (rt_name == "rt_b_f64_lt") ||
+                                                (
+                                                    (rt_name == "rt_b_f64_gt") ||
+                                                    (
+                                                        (rt_name == "rt_b_f64_eq") ||
+                                                        ((rt_name == "rt_rem_slot") || ((rt_name == "rt_b_num_eq") || (rt_name == "rt_f64_both")))
+                                                    )
+                                                )
+                                            )
                                         )
                                     )
                                 )
@@ -226,80 +203,26 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                         )
                     )
                 )
-            )
-        }
-        13 => {
-            (
-                (rt_name == "rt_b_fx_sub_v") ||
+            }
+            12 => {
                 (
-                    (rt_name == "rt_b_f64_vecp") ||
+                    (rt_name == "rt_b_symbolp") ||
                     (
-                        (rt_name == "rt_b_i64_vecp") ||
+                        (rt_name == "rt_b_stringp") ||
                         (
-                            (rt_name == "rt_b_f32_vecp") ||
+                            (rt_name == "rt_b_numberp") ||
                             (
-                                (rt_name == "rt_b_i32_vecp") ||
+                                (rt_name == "rt_b_futurep") ||
                                 (
-                                    (rt_name == "rt_equal_bool") ||
+                                    (rt_name == "rt_b_u8_vecp") ||
                                     (
-                                        (rt_name == "rt_b_slice_eq") ||
-                                        ((rt_name == "rt_val_to_i64") || ((rt_name == "rt_ryu_ent_mv") || (rt_name == "rt_ryu_format")))
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        }
-        14 => {
-            (
-                (rt_name == "rt_b_functionp") ||
-                (
-                    (rt_name == "rt_b_slice_len") ||
-                    (
-                        (rt_name == "rt_b_char_code") ||
-                        (
-                            (rt_name == "rt_b_slice_ref") ||
-                            ((rt_name == "rt_arena_enter") || (rt_name == "rt_big_cmp_abs"))
-                        )
-                    )
-                )
-            )
-        }
-        15 => {
-            (
-                (rt_name == "rt_b_u8_vec_len") ||
-                (
-                    (rt_name == "rt_b_u8_vec_ref") ||
-                    (
-                        (rt_name == "rt_b_u8_vec_sum") ||
-                        (
-                            (rt_name == "rt_str_range_eq") ||
-                            ((rt_name == "rt_b_bytes_byte") || (rt_name == "rt_b_unix_close"))
-                        )
-                    )
-                )
-            )
-        }
-        16 => {
-            (
-                (rt_name == "rt_b_f64_vec_len") ||
-                (
-                    (rt_name == "rt_b_i64_vec_len") ||
-                    (
-                        (rt_name == "rt_b_f32_vec_len") ||
-                        (
-                            (rt_name == "rt_b_i32_vec_len") ||
-                            (
-                                (rt_name == "rt_b_string_find") ||
-                                (
-                                    (rt_name == "rt_b_i32_vec_ref") ||
-                                    (
-                                        (rt_name == "rt_b_u8_vec_find") ||
+                                        (rt_name == "rt_b_vec_len") ||
                                         (
-                                            (rt_name == "rt_b_map_get_raw") ||
-                                            ((rt_name == "rt_b_map_has_raw") || (rt_name == "rt_arena_exit_mv"))
+                                            (rt_name == "rt_b_map_len") ||
+                                            (
+                                                (rt_name == "rt_slice_chk") ||
+                                                ((rt_name == "rt_b_map_has") || ((rt_name == "rt_b_map_get") || (rt_name == "rt_f64_unbox")))
+                                            )
                                         )
                                     )
                                 )
@@ -307,352 +230,437 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                         )
                     )
                 )
-            )
-        }
-        17 => {
-            (
-                (rt_name == "rt_b_char_code_at") ||
+            }
+            13 => {
                 (
-                    (rt_name == "rt_b_string_eq_at") ||
+                    (rt_name == "rt_b_fx_sub_v") ||
                     (
-                        (rt_name == "rt_b_bytes_u32_at") ||
-                        ((rt_name == "rt_val_to_raw_i64") || (rt_name == "rt_w1d_in_nursery"))
-                    )
-                )
-            )
-        }
-        18 => {
-            (
-                (rt_name == "rt_b_string_length") ||
-                (
-                    (rt_name == "rt_b_bytes_skip_ws") ||
-                    ((rt_name == "rt_arena_unwind_to") || (rt_name == "rt_b_recv_deadline"))
-                )
-            )
-        }
-        19 => {
-            ((rt_name == "rt_b_recv_stash_put") || (rt_name == "rt_b_shm_ring_close"))
-        }
-        20 => {
-            (
-                (rt_name == "rt_map_get_str_range") ||
-                (
-                    (rt_name == "rt_b_map_get_sym_raw") ||
-                    (
-                        (rt_name == "rt_b_map_has_sym_raw") ||
+                        (rt_name == "rt_b_f64_vecp") ||
                         (
-                            (rt_name == "rt_b_bytes_find_byte") ||
-                            ((rt_name == "rt_b_recv_stash_take") || (rt_name == "rt_b_shm_ring_attach"))
+                            (rt_name == "rt_b_i64_vecp") ||
+                            (
+                                (rt_name == "rt_b_f32_vecp") ||
+                                (
+                                    (rt_name == "rt_b_i32_vecp") ||
+                                    (
+                                        (rt_name == "rt_equal_bool") ||
+                                        (
+                                            (rt_name == "rt_b_slice_eq") ||
+                                            ((rt_name == "rt_val_to_i64") || ((rt_name == "rt_ryu_ent_mv") || (rt_name == "rt_ryu_format")))
+                                        )
+                                    )
+                                )
+                            )
                         )
                     )
                 )
-            )
-        }
-        22 => {
-            (rt_name == "rt_sha256_blocks_shani")
-        }
-        24 => {
-            (rt_name == "rt_arena_unwind_to_depth")
-        }
-        25 => {
-            (rt_name == "rt_b_bytes_find_non_ascii")
-        }
-        _ => {
-            None
+            }
+            14 => {
+                (
+                    (rt_name == "rt_b_functionp") ||
+                    (
+                        (rt_name == "rt_b_slice_len") ||
+                        (
+                            (rt_name == "rt_b_char_code") ||
+                            (
+                                (rt_name == "rt_b_slice_ref") ||
+                                ((rt_name == "rt_arena_enter") || (rt_name == "rt_big_cmp_abs"))
+                            )
+                        )
+                    )
+                )
+            }
+            15 => {
+                (
+                    (rt_name == "rt_b_u8_vec_len") ||
+                    (
+                        (rt_name == "rt_b_u8_vec_ref") ||
+                        (
+                            (rt_name == "rt_b_u8_vec_sum") ||
+                            (
+                                (rt_name == "rt_str_range_eq") ||
+                                ((rt_name == "rt_b_bytes_byte") || (rt_name == "rt_b_unix_close"))
+                            )
+                        )
+                    )
+                )
+            }
+            16 => {
+                (
+                    (rt_name == "rt_b_f64_vec_len") ||
+                    (
+                        (rt_name == "rt_b_i64_vec_len") ||
+                        (
+                            (rt_name == "rt_b_f32_vec_len") ||
+                            (
+                                (rt_name == "rt_b_i32_vec_len") ||
+                                (
+                                    (rt_name == "rt_b_string_find") ||
+                                    (
+                                        (rt_name == "rt_b_i32_vec_ref") ||
+                                        (
+                                            (rt_name == "rt_b_u8_vec_find") ||
+                                            (
+                                                (rt_name == "rt_b_map_get_raw") ||
+                                                ((rt_name == "rt_b_map_has_raw") || (rt_name == "rt_arena_exit_mv"))
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+            17 => {
+                (
+                    (rt_name == "rt_b_char_code_at") ||
+                    (
+                        (rt_name == "rt_b_string_eq_at") ||
+                        (
+                            (rt_name == "rt_b_bytes_u32_at") ||
+                            ((rt_name == "rt_val_to_raw_i64") || (rt_name == "rt_w1d_in_nursery"))
+                        )
+                    )
+                )
+            }
+            18 => {
+                (
+                    (rt_name == "rt_b_string_length") ||
+                    (
+                        (rt_name == "rt_b_bytes_skip_ws") ||
+                        ((rt_name == "rt_arena_unwind_to") || (rt_name == "rt_b_recv_deadline"))
+                    )
+                )
+            }
+            19 => {
+                ((rt_name == "rt_b_recv_stash_put") || (rt_name == "rt_b_shm_ring_close"))
+            }
+            20 => {
+                (
+                    (rt_name == "rt_map_get_str_range") ||
+                    (
+                        (rt_name == "rt_b_map_get_sym_raw") ||
+                        (
+                            (rt_name == "rt_b_map_has_sym_raw") ||
+                            (
+                                (rt_name == "rt_b_bytes_find_byte") ||
+                                ((rt_name == "rt_b_recv_stash_take") || (rt_name == "rt_b_shm_ring_attach"))
+                            )
+                        )
+                    )
+                )
+            }
+            22 => {
+                (rt_name == "rt_sha256_blocks_shani")
+            }
+            24 => {
+                (rt_name == "rt_arena_unwind_to_depth")
+            }
+            25 => {
+                (rt_name == "rt_b_bytes_find_non_ascii")
+            }
+            _ => {
+                None
+            }
         }
     }
 }
 
 /// Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
 pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
-    match rt_name.len() {
-        6 => {
-            if (rt_name == "rt_neg") {
-                1
-            } else if (rt_name == "rt_cmp") {
-                2
-            } else {
-                -1
+    if al_truthy(&(xa_word_rt_arity2_p(rt_name))) {
+        2
+    } else {
+        match rt_name.len() {
+            6 => {
+                if (rt_name == "rt_neg") {
+                    1
+                } else if (rt_name == "rt_cmp") {
+                    2
+                } else {
+                    -1
+                }
             }
-        }
-        7 => {
-            if ((rt_name == "rt_add2") ||
-                (rt_name == "rt_b_at") ||
-                (rt_name == "rt_b_eq") ||
-                (rt_name == "rt_b_ge") ||
-                (rt_name == "rt_b_gt") ||
-                (rt_name == "rt_b_le") ||
-                (rt_name == "rt_b_lt") ||
-                (rt_name == "rt_div2") ||
-                (rt_name == "rt_mod2") ||
-                (rt_name == "rt_mul2") ||
-                (rt_name == "rt_sub2")) {
-                2
-            } else {
-                -1
+            7 => {
+                if ((rt_name == "rt_add2") ||
+                    (rt_name == "rt_b_at") ||
+                    (rt_name == "rt_b_eq") ||
+                    (rt_name == "rt_b_ge") ||
+                    (rt_name == "rt_b_gt") ||
+                    (rt_name == "rt_b_le") ||
+                    (rt_name == "rt_b_lt") ||
+                    (rt_name == "rt_div2") ||
+                    (rt_name == "rt_mod2") ||
+                    (rt_name == "rt_mul2") ||
+                    (rt_name == "rt_sub2")) {
+                    2
+                } else {
+                    -1
+                }
             }
-        }
-        8 => {
-            if ((rt_name == "rt_alloc") ||
-                (rt_name == "rt_b_car") ||
-                (rt_name == "rt_b_cdr") ||
-                (rt_name == "rt_b_f64") ||
-                (rt_name == "rt_b_int") ||
-                (rt_name == "rt_b_len") ||
-                (rt_name == "rt_b_not") ||
-                (rt_name == "rt_b_str") ||
-                (rt_name == "rt_b_sym")) {
-                1
-            } else if ((rt_name == "rt_b_elt") || (rt_name == "rt_b_nth") || (rt_name == "rt_cmp_i")) {
-                2
-            } else if (rt_name == "rt_b_put") {
-                3
-            } else {
-                -1
+            8 => {
+                if ((rt_name == "rt_alloc") ||
+                    (rt_name == "rt_b_car") ||
+                    (rt_name == "rt_b_cdr") ||
+                    (rt_name == "rt_b_f64") ||
+                    (rt_name == "rt_b_int") ||
+                    (rt_name == "rt_b_len") ||
+                    (rt_name == "rt_b_not") ||
+                    (rt_name == "rt_b_str") ||
+                    (rt_name == "rt_b_sym")) {
+                    1
+                } else if ((rt_name == "rt_b_elt") || (rt_name == "rt_b_nth") || (rt_name == "rt_cmp_i")) {
+                    2
+                } else if (rt_name == "rt_b_put") {
+                    3
+                } else {
+                    -1
+                }
             }
-        }
-        9 => {
-            if ((rt_name == "rt_b_recv") || (rt_name == "rt_b_self")) {
-                0
-            } else if ((rt_name == "rt_b_caar") ||
-                (rt_name == "rt_b_cadr") ||
-                (rt_name == "rt_b_cdar") ||
-                (rt_name == "rt_b_cddr") ||
-                (rt_name == "rt_b_f64p") ||
-                (rt_name == "rt_b_mapp") ||
-                (rt_name == "rt_b_null") ||
-                (rt_name == "rt_b_pidp") ||
-                (rt_name == "rt_b_vecp")) {
-                1
-            } else if ((rt_name == "rt_b_cons") ||
-                (rt_name == "rt_b_fxor") ||
-                (rt_name == "rt_b_pmap") ||
-                (rt_name == "rt_b_send")) {
-                2
-            } else {
-                -1
+            9 => {
+                if ((rt_name == "rt_b_recv") || (rt_name == "rt_b_self")) {
+                    0
+                } else if ((rt_name == "rt_b_caar") ||
+                    (rt_name == "rt_b_cadr") ||
+                    (rt_name == "rt_b_cdar") ||
+                    (rt_name == "rt_b_cddr") ||
+                    (rt_name == "rt_b_f64p") ||
+                    (rt_name == "rt_b_mapp") ||
+                    (rt_name == "rt_b_null") ||
+                    (rt_name == "rt_b_pidp") ||
+                    (rt_name == "rt_b_vecp")) {
+                    1
+                } else if ((rt_name == "rt_b_cons") ||
+                    (rt_name == "rt_b_fxor") ||
+                    (rt_name == "rt_b_pmap") ||
+                    (rt_name == "rt_b_send")) {
+                    2
+                } else {
+                    -1
+                }
             }
-        }
-        10 => {
-            if ((rt_name == "rt_b_force") || (rt_name == "rt_b_pairp") || (rt_name == "rt_f64_box")) {
-                1
-            } else if ((rt_name == "rt_b_assoc") ||
-                (rt_name == "rt_b_equal") ||
-                (rt_name == "rt_b_fx_eq") ||
-                (rt_name == "rt_b_fx_ge") ||
-                (rt_name == "rt_b_fx_gt") ||
-                (rt_name == "rt_b_fx_le") ||
-                (rt_name == "rt_b_fx_lt") ||
-                (rt_name == "rt_b_fxand") ||
-                (rt_name == "rt_b_fxshl") ||
-                (rt_name == "rt_b_fxshr") ||
-                (rt_name == "rt_b_fxxor") ||
-                (rt_name == "rt_b_spawn")) {
-                2
-            } else if (rt_name == "rt_b_slice") {
-                3
-            } else if (rt_name == "rt_b_pfold") {
-                4
-            } else {
-                -1
+            10 => {
+                if ((rt_name == "rt_b_force") || (rt_name == "rt_b_pairp") || (rt_name == "rt_f64_box")) {
+                    1
+                } else if ((rt_name == "rt_b_assoc") ||
+                    (rt_name == "rt_b_equal") ||
+                    (rt_name == "rt_b_fx_eq") ||
+                    (rt_name == "rt_b_fx_ge") ||
+                    (rt_name == "rt_b_fx_gt") ||
+                    (rt_name == "rt_b_fx_le") ||
+                    (rt_name == "rt_b_fx_lt") ||
+                    (rt_name == "rt_b_fxand") ||
+                    (rt_name == "rt_b_fxshl") ||
+                    (rt_name == "rt_b_fxshr") ||
+                    (rt_name == "rt_b_fxxor") ||
+                    (rt_name == "rt_b_spawn")) {
+                    2
+                } else if (rt_name == "rt_b_slice") {
+                    3
+                } else if (rt_name == "rt_b_pfold") {
+                    4
+                } else {
+                    -1
+                }
             }
-        }
-        11 => {
-            if ((rt_name == "rt_b_future") ||
-                (rt_name == "rt_b_length") ||
-                (rt_name == "rt_b_sha256") ||
-                (rt_name == "rt_b_slicep") ||
-                (rt_name == "rt_b_xa_try")) {
-                1
-            } else if ((rt_name == "rt_b_f64_eq") ||
-                (rt_name == "rt_b_f64_gt") ||
-                (rt_name == "rt_b_f64_lt") ||
-                (rt_name == "rt_b_fx_add") ||
-                (rt_name == "rt_b_fx_div") ||
-                (rt_name == "rt_b_fx_mod") ||
-                (rt_name == "rt_b_fx_mul") ||
-                (rt_name == "rt_b_fx_sub") ||
-                (rt_name == "rt_b_member") ||
-                (rt_name == "rt_b_num_eq") ||
-                (rt_name == "rt_rem_slot")) {
-                2
-            } else if (rt_name == "rt_call_clo") {
-                3
-            } else {
-                -1
+            11 => {
+                if ((rt_name == "rt_b_future") ||
+                    (rt_name == "rt_b_length") ||
+                    (rt_name == "rt_b_sha256") ||
+                    (rt_name == "rt_b_slicep") ||
+                    (rt_name == "rt_b_xa_try")) {
+                    1
+                } else if ((rt_name == "rt_b_f64_eq") ||
+                    (rt_name == "rt_b_f64_gt") ||
+                    (rt_name == "rt_b_f64_lt") ||
+                    (rt_name == "rt_b_fx_add") ||
+                    (rt_name == "rt_b_fx_div") ||
+                    (rt_name == "rt_b_fx_mod") ||
+                    (rt_name == "rt_b_fx_mul") ||
+                    (rt_name == "rt_b_fx_sub") ||
+                    (rt_name == "rt_b_member") ||
+                    (rt_name == "rt_b_num_eq") ||
+                    (rt_name == "rt_rem_slot")) {
+                    2
+                } else if (rt_name == "rt_call_clo") {
+                    3
+                } else {
+                    -1
+                }
             }
-        }
-        12 => {
-            if ((rt_name == "rt_b_futurep") ||
-                (rt_name == "rt_b_map_len") ||
-                (rt_name == "rt_b_monitor") ||
-                (rt_name == "rt_b_numberp") ||
-                (rt_name == "rt_b_par_run") ||
-                (rt_name == "rt_b_reverse") ||
-                (rt_name == "rt_b_stringp") ||
-                (rt_name == "rt_b_symbolp") ||
-                (rt_name == "rt_b_u8_vecp") ||
-                (rt_name == "rt_b_vec_len") ||
-                (rt_name == "rt_f64_unbox")) {
-                1
-            } else if ((rt_name == "rt_b_f64_add") ||
-                (rt_name == "rt_b_f64_div") ||
-                (rt_name == "rt_b_f64_mul") ||
-                (rt_name == "rt_b_f64_sub") ||
-                (rt_name == "rt_b_map_del") ||
-                (rt_name == "rt_b_map_get") ||
-                (rt_name == "rt_b_map_has") ||
-                (rt_name == "rt_b_vec_ref") ||
-                (rt_name == "rt_vref_f64s") ||
-                (rt_name == "rt_vref_i64s") ||
-                (rt_name == "rt_add2_fold") ||
-                (rt_name == "rt_sub2_fold") ||
-                (rt_name == "rt_mul2_fold")) {
-                2
-            } else if ((rt_name == "rt_b_map_put") || (rt_name == "rt_b_vec_set") || (rt_name == "rt_slice_chk")) {
-                3
-            } else if (rt_name == "rt_alloc_clo") {
-                4
-            } else {
-                -1
+            12 => {
+                if ((rt_name == "rt_b_futurep") ||
+                    (rt_name == "rt_b_map_len") ||
+                    (rt_name == "rt_b_monitor") ||
+                    (rt_name == "rt_b_numberp") ||
+                    (rt_name == "rt_b_par_run") ||
+                    (rt_name == "rt_b_reverse") ||
+                    (rt_name == "rt_b_stringp") ||
+                    (rt_name == "rt_b_symbolp") ||
+                    (rt_name == "rt_b_u8_vecp") ||
+                    (rt_name == "rt_b_vec_len") ||
+                    (rt_name == "rt_f64_unbox")) {
+                    1
+                } else if ((rt_name == "rt_b_f64_add") ||
+                    (rt_name == "rt_b_f64_div") ||
+                    (rt_name == "rt_b_f64_mul") ||
+                    (rt_name == "rt_b_f64_sub") ||
+                    (rt_name == "rt_b_map_del") ||
+                    (rt_name == "rt_b_map_get") ||
+                    (rt_name == "rt_b_map_has") ||
+                    (rt_name == "rt_b_vec_ref") ||
+                    (rt_name == "rt_vref_f64s") ||
+                    (rt_name == "rt_vref_i64s") ||
+                    (rt_name == "rt_add2_fold") ||
+                    (rt_name == "rt_sub2_fold") ||
+                    (rt_name == "rt_mul2_fold")) {
+                    2
+                } else if ((rt_name == "rt_b_map_put") || (rt_name == "rt_b_vec_set") || (rt_name == "rt_slice_chk")) {
+                    3
+                } else if (rt_name == "rt_alloc_clo") {
+                    4
+                } else {
+                    -1
+                }
             }
-        }
-        13 => {
-            if ((rt_name == "rt_b_cli_args") || (rt_name == "rt_b_make_map") || (rt_name == "rt_b_sys_argv")) {
-                0
-            } else if ((rt_name == "rt_arena_exit") ||
-                (rt_name == "rt_b_f32_vecp") ||
-                (rt_name == "rt_b_f64_sqrt") ||
-                (rt_name == "rt_b_f64_vecp") ||
-                (rt_name == "rt_b_i32_vecp") ||
-                (rt_name == "rt_b_i64_vecp") ||
-                (rt_name == "rt_b_map_keys") ||
-                (rt_name == "rt_b_sys_stat") ||
-                (rt_name == "rt_i64_to_val") ||
-                (rt_name == "rt_sb_longjmp") ||
-                (rt_name == "rt_u64_to_val") ||
-                (rt_name == "rt_val_to_i64")) {
-                1
-            } else if ((rt_name == "rt_b_make_pid") ||
-                (rt_name == "rt_b_pmap_vec") ||
-                (rt_name == "rt_b_slice_eq") ||
-                (rt_name == "rt_b_sys_exec") ||
-                (rt_name == "rt_equal_bool")) {
-                2
-            } else if (rt_name == "rt_ryu_format") {
-                3
-            } else {
-                -1
+            13 => {
+                if ((rt_name == "rt_b_cli_args") || (rt_name == "rt_b_make_map") || (rt_name == "rt_b_sys_argv")) {
+                    0
+                } else if ((rt_name == "rt_arena_exit") ||
+                    (rt_name == "rt_b_f32_vecp") ||
+                    (rt_name == "rt_b_f64_sqrt") ||
+                    (rt_name == "rt_b_f64_vecp") ||
+                    (rt_name == "rt_b_i32_vecp") ||
+                    (rt_name == "rt_b_i64_vecp") ||
+                    (rt_name == "rt_b_map_keys") ||
+                    (rt_name == "rt_b_sys_stat") ||
+                    (rt_name == "rt_i64_to_val") ||
+                    (rt_name == "rt_sb_longjmp") ||
+                    (rt_name == "rt_u64_to_val") ||
+                    (rt_name == "rt_val_to_i64")) {
+                    1
+                } else if ((rt_name == "rt_b_make_pid") ||
+                    (rt_name == "rt_b_pmap_vec") ||
+                    (rt_name == "rt_b_slice_eq") ||
+                    (rt_name == "rt_b_sys_exec") ||
+                    (rt_name == "rt_equal_bool")) {
+                    2
+                } else if (rt_name == "rt_ryu_format") {
+                    3
+                } else {
+                    -1
+                }
             }
-        }
-        14 => {
-            if ((rt_name == "rt_arena_enter") || (rt_name == "rt_b_read_line")) {
-                0
-            } else if ((rt_name == "rt_b_bytes_u32") ||
-                (rt_name == "rt_b_bytes_u64") ||
-                (rt_name == "rt_b_char_code") ||
-                (rt_name == "rt_b_functionp") ||
-                (rt_name == "rt_b_mmap_file") ||
-                (rt_name == "rt_b_proc_wait") ||
-                (rt_name == "rt_b_read_file") ||
-                (rt_name == "rt_b_slice_len") ||
-                (rt_name == "rt_b_sys_lstat") ||
-                (rt_name == "rt_b_sys_mkdir")) {
-                1
-            } else if ((rt_name == "rt_b_map_merge") ||
-                (rt_name == "rt_b_slice_ref") ||
-                (rt_name == "rt_cstr_to_num") ||
-                (rt_name == "rt_str_append2")) {
-                2
-            } else if (rt_name == "rt_b_substring") {
-                3
-            } else {
-                -1
+            14 => {
+                if ((rt_name == "rt_arena_enter") || (rt_name == "rt_b_read_line")) {
+                    0
+                } else if ((rt_name == "rt_b_bytes_u32") ||
+                    (rt_name == "rt_b_bytes_u64") ||
+                    (rt_name == "rt_b_char_code") ||
+                    (rt_name == "rt_b_functionp") ||
+                    (rt_name == "rt_b_mmap_file") ||
+                    (rt_name == "rt_b_proc_wait") ||
+                    (rt_name == "rt_b_read_file") ||
+                    (rt_name == "rt_b_slice_len") ||
+                    (rt_name == "rt_b_sys_lstat") ||
+                    (rt_name == "rt_b_sys_mkdir")) {
+                    1
+                } else if ((rt_name == "rt_b_map_merge") ||
+                    (rt_name == "rt_b_slice_ref") ||
+                    (rt_name == "rt_cstr_to_num") ||
+                    (rt_name == "rt_str_append2")) {
+                    2
+                } else if (rt_name == "rt_b_substring") {
+                    3
+                } else {
+                    -1
+                }
             }
-        }
-        15 => {
-            if (rt_name == "rt_b_sys_getcwd") {
-                0
-            } else if ((rt_name == "rt_b_bytes_byte") ||
-                (rt_name == "rt_b_f64_to_int") ||
-                (rt_name == "rt_b_f64_to_str") ||
-                (rt_name == "rt_b_parse_lisp") ||
-                (rt_name == "rt_b_proc_spawn") ||
-                (rt_name == "rt_b_sys_unlink") ||
-                (rt_name == "rt_b_u8_vec_len") ||
-                (rt_name == "rt_b_u8_vec_sum") ||
-                (rt_name == "rt_b_unix_close") ||
-                (rt_name == "rt_f64_box_slow") ||
-                (rt_name == "rt_fbip_reverse")) {
-                1
-            } else if ((rt_name == "rt_b_proc_write") ||
-                (rt_name == "rt_b_string_ref") ||
-                (rt_name == "rt_b_sys_rename") ||
-                (rt_name == "rt_b_u8_vec_ref") ||
-                (rt_name == "rt_b_unix_write") ||
-                (rt_name == "rt_b_write_file") ||
-                (rt_name == "rt_call_clo_vec")) {
-                2
-            } else if ((rt_name == "rt_b_u8_vec_set") ||
-                (rt_name == "rt_fbip_map_put") ||
-                (rt_name == "rt_fbip_vec_set")) {
-                3
-            } else if ((rt_name == "rt_clone_thread") || (rt_name == "rt_str_range_eq")) {
-                4
-            } else {
-                -1
+            15 => {
+                if (rt_name == "rt_b_sys_getcwd") {
+                    0
+                } else if ((rt_name == "rt_b_bytes_byte") ||
+                    (rt_name == "rt_b_f64_to_int") ||
+                    (rt_name == "rt_b_f64_to_str") ||
+                    (rt_name == "rt_b_parse_lisp") ||
+                    (rt_name == "rt_b_proc_spawn") ||
+                    (rt_name == "rt_b_sys_unlink") ||
+                    (rt_name == "rt_b_u8_vec_len") ||
+                    (rt_name == "rt_b_u8_vec_sum") ||
+                    (rt_name == "rt_b_unix_close") ||
+                    (rt_name == "rt_f64_box_slow") ||
+                    (rt_name == "rt_fbip_reverse")) {
+                    1
+                } else if ((rt_name == "rt_b_proc_write") ||
+                    (rt_name == "rt_b_string_ref") ||
+                    (rt_name == "rt_b_sys_rename") ||
+                    (rt_name == "rt_b_u8_vec_ref") ||
+                    (rt_name == "rt_b_unix_write") ||
+                    (rt_name == "rt_b_write_file") ||
+                    (rt_name == "rt_call_clo_vec")) {
+                    2
+                } else if ((rt_name == "rt_b_u8_vec_set") ||
+                    (rt_name == "rt_fbip_map_put") ||
+                    (rt_name == "rt_fbip_vec_set")) {
+                    3
+                } else if ((rt_name == "rt_clone_thread") || (rt_name == "rt_str_range_eq")) {
+                    4
+                } else {
+                    -1
+                }
             }
-        }
-        16 => {
-            if ((rt_name == "rt_arena_exit_mv") || (rt_name == "rt_b_sys_time_ns")) {
-                0
-            } else if ((rt_name == "rt_b_f32_vec_len") ||
-                (rt_name == "rt_b_f32_vec_sum") ||
-                (rt_name == "rt_b_f64_vec_len") ||
-                (rt_name == "rt_b_f64_vec_sum") ||
-                (rt_name == "rt_b_format_sexp") ||
-                (rt_name == "rt_b_i32_vec_len") ||
-                (rt_name == "rt_b_i32_vec_sum") ||
-                (rt_name == "rt_b_i64_vec_len") ||
-                (rt_name == "rt_b_i64_vec_sum") ||
-                (rt_name == "rt_b_sys_readdir") ||
-                (rt_name == "rt_b_unix_accept") ||
-                (rt_name == "rt_b_unix_listen") ||
-                (rt_name == "rt_unwind_return")) {
-                1
-            } else if ((rt_name == "rt_b_append_file") ||
-                (rt_name == "rt_b_f32_vec_add") ||
-                (rt_name == "rt_b_f32_vec_dot") ||
-                (rt_name == "rt_b_f32_vec_ref") ||
-                (rt_name == "rt_b_f64_vec_add") ||
-                (rt_name == "rt_b_f64_vec_dot") ||
-                (rt_name == "rt_b_f64_vec_mul") ||
-                (rt_name == "rt_b_f64_vec_ref") ||
-                (rt_name == "rt_b_hmac_sha256") ||
-                (rt_name == "rt_b_i32_vec_add") ||
-                (rt_name == "rt_b_i32_vec_dot") ||
-                (rt_name == "rt_b_i32_vec_ref") ||
-                (rt_name == "rt_b_i64_vec_ref") ||
-                (rt_name == "rt_b_map_get_raw") ||
-                (rt_name == "rt_b_map_has_raw") ||
-                (rt_name == "rt_b_node_listen") ||
-                (rt_name == "rt_b_string_join") ||
-                (rt_name == "rt_b_u8_vec_make")) {
-                2
-            } else if ((rt_name == "rt_b_f32_vec_set") ||
-                (rt_name == "rt_b_f64_vec_set") ||
-                (rt_name == "rt_b_i32_vec_set") ||
-                (rt_name == "rt_b_i64_vec_set") ||
-                (rt_name == "rt_b_string_find") ||
-                (rt_name == "rt_b_u8_vec_find") ||
-                (rt_name == "rt_b_xa_jit_call")) {
-                3
-            } else {
-                -1
+            16 => {
+                if ((rt_name == "rt_arena_exit_mv") || (rt_name == "rt_b_sys_time_ns")) {
+                    0
+                } else if ((rt_name == "rt_b_f32_vec_len") ||
+                    (rt_name == "rt_b_f32_vec_sum") ||
+                    (rt_name == "rt_b_f64_vec_len") ||
+                    (rt_name == "rt_b_f64_vec_sum") ||
+                    (rt_name == "rt_b_format_sexp") ||
+                    (rt_name == "rt_b_i32_vec_len") ||
+                    (rt_name == "rt_b_i32_vec_sum") ||
+                    (rt_name == "rt_b_i64_vec_len") ||
+                    (rt_name == "rt_b_i64_vec_sum") ||
+                    (rt_name == "rt_b_sys_readdir") ||
+                    (rt_name == "rt_b_unix_accept") ||
+                    (rt_name == "rt_b_unix_listen") ||
+                    (rt_name == "rt_unwind_return")) {
+                    1
+                } else if ((rt_name == "rt_b_append_file") ||
+                    (rt_name == "rt_b_f32_vec_add") ||
+                    (rt_name == "rt_b_f32_vec_dot") ||
+                    (rt_name == "rt_b_f32_vec_ref") ||
+                    (rt_name == "rt_b_f64_vec_add") ||
+                    (rt_name == "rt_b_f64_vec_dot") ||
+                    (rt_name == "rt_b_f64_vec_mul") ||
+                    (rt_name == "rt_b_f64_vec_ref") ||
+                    (rt_name == "rt_b_hmac_sha256") ||
+                    (rt_name == "rt_b_i32_vec_add") ||
+                    (rt_name == "rt_b_i32_vec_dot") ||
+                    (rt_name == "rt_b_i32_vec_ref") ||
+                    (rt_name == "rt_b_i64_vec_ref") ||
+                    (rt_name == "rt_b_map_get_raw") ||
+                    (rt_name == "rt_b_map_has_raw") ||
+                    (rt_name == "rt_b_node_listen") ||
+                    (rt_name == "rt_b_string_join") ||
+                    (rt_name == "rt_b_u8_vec_make")) {
+                    2
+                } else if ((rt_name == "rt_b_f32_vec_set") ||
+                    (rt_name == "rt_b_f64_vec_set") ||
+                    (rt_name == "rt_b_i32_vec_set") ||
+                    (rt_name == "rt_b_i64_vec_set") ||
+                    (rt_name == "rt_b_string_find") ||
+                    (rt_name == "rt_b_u8_vec_find") ||
+                    (rt_name == "rt_b_xa_jit_call")) {
+                    3
+                } else {
+                    -1
+                }
             }
-        }
-        _ => {
-            xa_be_a64_rt_fixed_arity_1_g2(rt_name)
+            _ => {
+                xa_be_a64_rt_fixed_arity_1_g2(rt_name)
+            }
         }
     }
 }

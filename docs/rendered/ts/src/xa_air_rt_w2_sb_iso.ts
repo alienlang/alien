@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 21 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3834,6 +3834,55 @@ function xaAirRtW2sSbPart01(): unknown {
   ];
 }
 
+/** Provide the original argument validation and diagnostics in standalone ELFs with no embedded JIT compiler. */
+// local
+function xaAirRtW2sUnbackedJitRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_aot_jit_call",
+      [[sym("forms"), sym("val")], [sym("fn_name"), sym("val")], [sym("args"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("if"),
+        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_sb_jitcall"]],
+          [sym("ret"), [null]]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("fn_name")], 7n], 2n],
+        [sym("progn"), [sym("call-void"), "rt_err_not_str"], [sym("ret"), [null]]]
+      ],
+      [sym("call-void"), "rt_w2s_check_no_nul", sym("fn_name")],
+      [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_nojit"]],
+      [sym("ret"), [null]]
+    ],
+    [
+      sym("routine"),
+      "rt_aot_jit_cli_exec",
+      [[sym("forms"), sym("val")], [sym("fn_name"), sym("i64")], [sym("args"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2s_msg_nojit"]],
+      [sym("ret"), [null]]
+    ],
+    [
+      sym("routine"),
+      "rt_aot_jit_unwind",
+      [[sym("msg"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [sym("ret"), sym("msg")]
+    ]
+  ];
+}
+
 /** Part 02 of the sb routine bundle assembled by xa-air-rt-w2s-sb-routines: rt_b_xa_jit_call. */
 // local
 function xaAirRtW2sSbPart02(): unknown {
@@ -5337,6 +5386,7 @@ export function xaAirRtW2sSbRoutines(): unknown {
   return xaAirRtW2sConcat(
     [
       xaAirRtW2sSbPart01(),
+      xaAirRtW2sUnbackedJitRoutines(),
       xaAirRtW2sSbPart02(),
       xaAirRtW2sSbPart03(),
       xaAirRtW2sSbPart04(),
