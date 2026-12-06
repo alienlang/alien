@@ -212111,17 +212111,21 @@ oF U2 ^ !oF0 xA8w
 
 ;; Mirrors `xa-mod-rw-ret-sig`: decides whether a 2-element `(T P)` template return spec is a refinement
 ;; `(Type (pred result ...))` rather than a generic type application, handling unquote holes cleanly. A compound
-;; non-hole `T` (an inline spec, `(? spec)`) heads no type application, so any non-hole `P` makes it a refinement.
+;; non-hole `T` (an inline spec, `(? spec)`) heads no type application, so a predicate-shaped `P` (a call form, a hole
+;; or `result`, `xa-ref-ret-pred-form-p`) makes it a refinement; tested after the hole arm, an unquoted `P` left the
+;; module helper in `-> ((i64 p (pos-p p)) ,pred)` bare. Behind a hole `T`, a call-form `P` is a refinement unless it
+;; reads as a type argument (`xa-mtp-type-call-p`), as alien-eval reads it: `-> (,ty (pos-p x))` qualifies `m/pos-p`.
 (def xa-mtp-ret-refined-p (rawret env tpset)
   (let* ((t0 (car rawret))
          (p0 (nth 1 rawret))
          (res-is-tp (and (not (null tpset)) (not (null (xa-sb-has-p "result" tpset)))))
          (ment-res (and (null res-is-tp) (xa-mtp-mentions-result-p (list p0)))))
     (cond
+      ((and (pairp t0) (null (xa-mtp-hole-p t0))) (xa-ref-ret-pred-form-p p0 nil tpset))
       ((xa-mtp-hole-p p0) nil)
-      ((and (pairp t0) (null (xa-mtp-hole-p t0))) t)
       ((null (pairp p0)) nil)
-      ((xa-mtp-hole-p t0) (or ment-res (xa-ret-pred-head-ctx-p p0 (list 'env env))))
+      ((xa-mtp-hole-p t0)
+       (or ment-res (xa-ret-pred-head-ctx-p p0 (list 'env env)) (null (xa-mtp-type-call-p p0 env tpset))))
       ((symbolp t0)
        (let ((ts (string-downcase (str t0))))
          (cond
@@ -212133,6 +212137,19 @@ oF U2 ^ !oF0 xA8w
             nil)
            (t t))))
       (t t))))
+
+;; True when the call form `p0` behind a hole return head `(,ty p0)` reads as a type argument, so `(,ty p0)` is the
+;; type application it spells: its head is no symbol (a hole included), an `(or ...)` the predicate test declined (a
+;; union of types), a builtin or `!` unique type name, a quoted singleton, a type parameter, or a type the module sees.
+(def xa-mtp-type-call-p (p0 env tpset)
+  (let ((h (car p0)))
+    (or (null (symbolp h)) (null h)
+      (xa-ret-pred-head-sym-p h)
+      (xa-sym-bang-p h)
+      (xa-prim-type-name-p (string-downcase (str h)))
+      (xa-str-in (string-downcase (str h)) "quote" "opt")
+      (not (null (xa-sb-has-p (string-downcase (str h)) tpset)))
+      (not (null (xa-mod-type-arity h env))))))
 
 ;; Rewrites a template def's `->` return spec: a hole in the macro's lexical environment, a refinement as a
 ;; rewritten type plus a predicate scoped over params and `result`, otherwise a rewritten compound type. The type
@@ -212822,9 +212839,10 @@ oF U2 ^ !oF0 xA8w
                 (xa-mod-exported-type-arity tm mem (nth 6 env))))))))))
 
 ;; Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
-;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one is a refinement
-;; whose head keeps the parameters and `result` in scope too (`xa-mod-rw-type-lex`): qualified with an empty scope,
-;; a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
+;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped
+;; `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
+;; (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
+;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -212838,7 +212856,8 @@ oF U2 ^ !oF0 xA8w
              (res-is-tp (and (not (null fntps)) (not (null (xa-sb-has-p "result" fntps)))))
              (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
         (cond
-          ((pairp t0) (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
+          ((and (pairp t0) (xa-ref-ret-pred-form-p p0 nil fntps))
+           (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))
@@ -255569,8 +255588,9 @@ oF U2 ^ !oF0 xA8w
 ;; Alias-contributed predicate of a binder or return type over `to`: exactly the part `xa-ref-type-pred`,
 ;; `xa-ref-rw-ret` and `xa-ref-lam-ret-pred` expand from a refined alias declared elsewhere, namely a refined alias
 ;; name, the refined alias base of an inline spec, the inner type of a nullable `(? T)`, or (`ret`) the type heading a
-;; two-element `(T pred)` return. A type parameter of `tpset` and any other compound type expand nothing; an inline
-;; predicate is written at its own use site and may mean that site's locals on purpose.
+;; two-element `(T pred)` return with a predicate-shaped `pred` (`xa-ref-ret-pred-form-p`). A type parameter of `tpset`
+;; and any other compound type expand nothing; an inline predicate is written at its own use site and may mean that
+;; site's locals on purpose.
 (def xa-ref-alias-part (rawt to rtab tn tpset ret)
   (let ((uw (xa-ref-unwrap-opt rawt 0)))
     (cond
@@ -255579,7 +255599,8 @@ oF U2 ^ !oF0 xA8w
       ((null (pairp rawt)) nil)
       ((and (symbolp (car rawt)) (not (null (car rawt))) (equal (xa-ref-spec-kind rawt tn tpset) 2))
        (xa-ref-alias-pred-tp (xa-ref-low (car rawt)) to rtab tpset))
-      ((and ret (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2)) (xa-ref-alias-part (car rawt) to rtab tn tpset nil))
+      ((and ret (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2) (xa-ref-ret-pred-form-p (nth 1 rawt) tn tpset))
+       (xa-ref-alias-part (car rawt) to rtab tn tpset nil))
       (t nil))))
 
 ;; First name of `ks` that the local set binds, or nil.
@@ -256067,19 +256088,31 @@ oF U2 ^ !oF0 xA8w
 
 ;; Rewrites a `->` return annotation so a refined return type (including nullable `(? Port)`) becomes the
 ;; `(T pred)` refinement the contract lowering already turns into an `ensures` over `result`; a generic type
-;; parameter of `tpset` stays as written.
+;; parameter of `tpset` stays as written. A two-element `(T p0)` over a refined `T` conjoins `T`'s predicate only when
+;; `p0` can be a predicate (`xa-ref-ret-pred-form-p`).
 (def xa-ref-rw-ret (rawret rtab tnames tpset ctx)
   (cond
     ((and (symbolp rawret) (not (null rawret)))
      (let ((p (or (xa-ref-alias-pred-tp (xa-ref-low rawret) 'result rtab tpset)
                   (cdr (xa-rec-refine-pred rawret 'result rtab tnames tpset ctx (xa-sb-get-val " ?recalias" rtab))))))
        (if (null p) rawret (list rawret p))))
-    ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2))
+    ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2)
+       (xa-ref-ret-pred-form-p (nth 1 rawret) tnames tpset))
      (let ((r (xa-ref-type-pred (car rawret) 'result rtab tnames tpset ctx)))
        (if (null r)
          (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx)
          (list (car r) (xa-ref-conj (cdr r) (nth 1 rawret))))))
     (t (xa-ref-rw-ret-spec rawret rtab tnames tpset ctx))))
+
+;; True when the second element `p0` of a two-element `(T p0)` return can be its predicate: a call form, or the bare
+;; symbol `result` unless a type or type parameter of that name hides it, exactly what alien-eval's
+;; `xae-split-ret-refinement-tp` accepts. Any other atom leaves `(Port i64)`, `(Port "hello")` or `(Port x)` the type
+;; application it spells, which the type checks reject; conjoined, `(and pred i64)` passed as a predicate, so the
+;; ill-formed type compiled and ran at every tier while alien-eval, alien-verify and alien-lean refused it.
+(def xa-ref-ret-pred-form-p (p0 tnames tpset)
+  (or (pairp p0)
+    (and (symbolp p0) (not (null p0)) (equal (xa-ref-low p0) "result")
+      (null (xa-sb-has-p "result" tpset)) (null (xa-sb-has-p "result" tnames)))))
 
 ;; Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
 (def xa-ref-rw-ret-spec (rawret rtab tnames tpset ctx)
@@ -256245,13 +256278,16 @@ oF U2 ^ !oF0 xA8w
 ;; Base type and predicate of a `lambda` return annotation. Besides the inline spec `xa-ref-type-pred`
 ;; reads, it accepts the two-element `(Alias pred)` form a `def` return already accepts, so
 ;; `-> (Port (>= result 80))` enforces the alias range and the inline bound together instead of dropping
-;; both. The inline predicate names its value `result`, exactly as on a `def`.
+;; both. The inline predicate names its value `result`, exactly as on a `def`, and must be predicate-shaped
+;; (`xa-ref-ret-pred-form-p`): `-> (Port "hello")` stays the ill-formed type it spells.
 (def xa-ref-lam-ret-pred (rawret rtab tnames tps)
   (let ((r (xa-ref-type-pred rawret '__xa_lrr rtab tnames tps "lambda")))
     (cond
       ((not (null r)) r)
       ((null (and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2)
-               (symbolp (car rawret)) (not (null (car rawret))))) nil)
+               (symbolp (car rawret)) (not (null (car rawret)))
+               (xa-ref-ret-pred-form-p (nth 1 rawret) tnames tps)))
+       nil)
       (t
        (let ((p (xa-ref-alias-pred-tp (xa-ref-low (car rawret)) '__xa_lrr rtab tps)))
          (if (null p)

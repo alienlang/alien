@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R69 (R68 MED-2): a lambda's `-> (Port "hello")` return is the same ill-formed type; the lambda pass guarded the
+;; alias and the string together, so every compiled build ran it.
+(type Port (i64 p (> p 0)))
+(def main () -> i64 (funcall (lambda ((x i64)) -> (Port "hello") x) 5))

@@ -47,9 +47,10 @@
                 (xa-mod-exported-type-arity tm mem (nth 6 env))))))))))
 
 ;; Qualifies a `->` return annotation, distinguishing generic type args from `(Type (pred result ...))` refinements.
-;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one is a refinement
-;; whose head keeps the parameters and `result` in scope too (`xa-mod-rw-type-lex`): qualified with an empty scope,
-;; a parameter `lim` read by `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
+;; A compound head (an inline spec, `(? spec)`) heads no type application, so `(T pred)` with one and a predicate-shaped
+;; `pred` (`xa-ref-ret-pred-form-p`) is a refinement whose head keeps the parameters and `result` in scope too
+;; (`xa-mod-rw-type-lex`): qualified with an empty scope, a parameter `lim` read by
+;; `-> ((i64 p (funcall lim p)) (< result 10))` became the module helper `m/lim`.
 (def xa-mod-rw-ret-sig (rawret lex env)
   (let ((typmap (xa-mod-all-types-env env))
         (fntps (xa-nth-safe 11 env)))
@@ -63,7 +64,8 @@
              (res-is-tp (and (not (null fntps)) (not (null (xa-sb-has-p "result" fntps)))))
              (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
         (cond
-          ((pairp t0) (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
+          ((and (pairp t0) (xa-ref-ret-pred-form-p p0 nil fntps))
+           (list (xa-mod-rw-type-lex t0 fntps env rlex) (xa-mod-rw-expr p0 rlex env)))
           ((null (pairp p0)) (xa-mod-rw-type rawret fntps env))
           ((symbolp t0)
            (let ((ts (string-downcase (str t0))))

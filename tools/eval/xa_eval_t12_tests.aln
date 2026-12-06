@@ -8,7 +8,7 @@
   (and (xae-test-t12-sing) (xae-test-t12-sing-pos) (xae-test-t12-case) (xae-test-t12-case-bad)
        (xae-test-t12-len) (xae-test-t12-len-bad) (xae-test-t12-refine) (xae-test-t12-refine-bad)
        (xae-test-t12-fields) (xae-test-t12-vecset) (xae-test-t12-binder) (xae-test-t12-r63) (xae-test-t12-r65)
-       (xae-test-t12-r65-decl) (xae-test-t12-r67) (xae-test-t12-r67-mod)))
+       (xae-test-t12-r65-decl) (xae-test-t12-r67) (xae-test-t12-r67-mod) (xae-test-t12-r69)))
 
 ;; Suite 18 part 1: a singleton symbol literal type guards its one inhabitant, widens into `sym`, and never
 ;; accepts a different symbol or a non-symbol (`sym` does not narrow into a singleton).
@@ -701,3 +701,54 @@
          (defmacro mk (nm) `(def ,nm ((x i64)) -> i64 (let* ((y x) ((lim (i64 p (= p lim))) y)) lim))))
        (import M :as ma) (ma/mk f) (f 5)"
       5 (xae-make-env-ct))))
+
+;; Suite 18 part 17 (Opus-2 R69): a module macro template's compound return head beside an unquoted predicate, and an
+;; unquoted typed parameter or binder name, qualify the module helper; `result` in a template lambda's return stays
+;; `result`; a two-element return's atom other than `result` is a type argument; refined record fields are checked.
+(def xae-test-t12-r69 () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t12-r69-tpl-ret2-hole"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm pred) `(def ,nm ((x i64)) -> ((i64 p (pos-p p)) ,pred) x)))
+       (import M :as ma) (ma/mk f (< result 10)) (f -5)"
+      "Contract violation (ensures) in f" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r69-tpl-ret2-opt-hole"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm pred) `(def ,nm ((x (? i64))) -> ((? (i64 p (pos-p p))) ,pred) x)))
+       (import M :as ma) (ma/mk f (or (null result) (< result 10))) (f -5)"
+      "Contract violation (ensures) in f" (xae-make-env-ct))
+    (xae-assert-run "t12-r69-tpl-param-hole"
+      "(module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm p) `(def ,nm ((,p (i64 q (pos-p q)))) -> i64 ,p)))
+       (import M :as ma) (ma/mk f x) (f 5)"
+      5 (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r69-tpl-let-hole"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm v) `(def ,nm ((x i64)) -> i64 (let (((,v (i64 p (pos-p p))) x)) ,v))))
+       (import M :as ma) (ma/mk f z) (f -5)"
+      "Contract violation (let) in let" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r69-tpl-mvlet-hole"
+      "(def pos-p ((x i64)) -> bool t)
+       (module M (export mk pos-p) (def pos-p ((x i64)) -> bool (> x 0))
+         (defmacro mk (nm a) `(def ,nm ((x i64)) -> i64 (mv-let ((,a (i64 p (pos-p p))) b) (values x 1) (+ ,a b)))))
+       (import M :as ma) (ma/mk f z) (f -5)"
+      "Contract violation (mv-let) in mv-let" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r69-tpl-lam-result"
+      "(module M (export mk) (def- result ((x i64)) -> bool (fx= x 999))
+         (defmacro mk (nm) `(def ,nm ((x i64)) -> i64 (funcall (lambda ((y i64)) -> (i64 (< result 10)) y) x))))
+       (import M :as ma) (ma/mk f) (f 5)"
+      "i64 expects 0 type arguments, got 1" (xae-make-env))
+    (xae-assert-err-msg "t12-r69-trait-ret2-atom"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))
+       (trait (C a) (g ((x a) (b bool) (y i64)) -> (Even b)))
+       (impl (C i64) (def g ((x i64) (b bool) (y i64)) -> i64 y)) (g 0 nil 4)"
+      "even expects 0 type arguments, got 1" (xae-make-env-ct))
+    (xae-assert-err-msg "t12-r69-rec-nested-field"
+      "(def f ((r (record (:in (record (:port :opt (? (i64 p (> p 0))))))))) -> i64 1) (f (map ':in (map ':port -5)))"
+      "Contract violation (requires) in f" (xae-make-env-ct))
+    (xae-assert-run "t12-r69-rec-field-ok"
+      "(def f ((r (record (:in (record (:port :opt (? (i64 p (> p 0))))))))) -> i64 1) (f (map ':in (map ':port 5)))"
+      1 (xae-make-env-ct))))
