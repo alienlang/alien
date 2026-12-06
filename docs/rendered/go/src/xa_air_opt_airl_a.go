@@ -4388,18 +4388,30 @@ func xaAirOptLSbposRtGatedP(rtn any) any {
 	return (alEqual(rtn, "rt_ffi_find_json_special") ||
 		alEqual(rtn, "rt_ffi_skip_json_ws") ||
 		alEqual(rtn, "rt_ffi_span_eq") ||
+		alEqual(rtn, "rt_ffi_memeq") ||
 		alEqual(rtn, "rt_ffi_copy_at") ||
 		alEqual(rtn, "rt_ffi_memcpy") ||
 		alEqual(rtn, "rt_ffi_memset") ||
 		alEqual(rtn, "rt_ffi_read_u8") ||
 		alEqual(rtn, "rt_ffi_write_u8") ||
 		alEqual(rtn, "rt_ffi_read_i64") ||
+		alEqual(rtn, "rt_ffi_read_i64_fx") ||
 		alEqual(rtn, "rt_ffi_write_i64") ||
+		alEqual(rtn, "rt_ffi_read_i32") ||
+		alEqual(rtn, "rt_ffi_read_u32") ||
+		alEqual(rtn, "rt_ffi_write_i32") ||
 		alEqual(rtn, "rt_ffi_read_f64") ||
 		alEqual(rtn, "rt_ffi_write_f64") ||
 		alEqual(rtn, "rt_ffi_parse_f64_to") ||
 		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
-		alEqual(rtn, "rt_ffi_parse_i64_to"))
+		alEqual(rtn, "rt_ffi_parse_i64_to") ||
+		alEqual(rtn, "rt_ffi_read_leb128_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_array") ||
+		alEqual(rtn, "rt_ffi_write_leb128") ||
+		alEqual(rtn, "rt_ffi_write_zigzag") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_array"))
 }
 
 // True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
@@ -4615,7 +4627,10 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 		} else {
 			return m1
 		}
-	} else if alEqual(rtn, "rt_ffi_copy_at") {
+	} else if (alEqual(rtn, "rt_ffi_copy_at") ||
+		alEqual(rtn, "rt_ffi_memeq") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_array")) {
 		m1 := alPut(nzM, p1, true)
 		a3 := func() any { if (pairp(alTail(alTail(args))) && pairp(alTail(alTail(alTail(args))))) { return nth(3, args) }; return nil }()
 		if ((!(a3 == nil)) && alEq(xaAirVOpTag(a3), alSym("var"))) {
@@ -4625,15 +4640,24 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 		}
 	} else if (alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
 		alEqual(rtn, "rt_ffi_parse_i64_to") ||
-		alEqual(rtn, "rt_ffi_parse_f64_to")) {
+		alEqual(rtn, "rt_ffi_parse_f64_to") ||
+		alEqual(rtn, "rt_ffi_read_leb128_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_array")) {
 		m1 := alPut(nzM, p1, true)
 		return xaAirOptLSbposMaybePut(m1, xaAirOptLSbposNthVarName(args, 4))
 	} else if (alEqual(rtn, "rt_ffi_read_u8") ||
 		alEqual(rtn, "rt_ffi_write_u8") ||
 		alEqual(rtn, "rt_ffi_read_i64") ||
+		alEqual(rtn, "rt_ffi_read_i64_fx") ||
 		alEqual(rtn, "rt_ffi_write_i64") ||
+		alEqual(rtn, "rt_ffi_read_i32") ||
+		alEqual(rtn, "rt_ffi_read_u32") ||
+		alEqual(rtn, "rt_ffi_write_i32") ||
 		alEqual(rtn, "rt_ffi_read_f64") ||
 		alEqual(rtn, "rt_ffi_write_f64") ||
+		alEqual(rtn, "rt_ffi_write_leb128") ||
+		alEqual(rtn, "rt_ffi_write_zigzag") ||
 		alEqual(rtn, "rt_ffi_ptr_add")) {
 		return alPut(nzM, p1, true)
 	} else {
@@ -4644,9 +4668,19 @@ func xaAirOptLSbposRtNzArgs(rtn any, args any, zeroM any, nzM any) any {
 // True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 func xaAirOptLSbposRtFixRetP(rtn any) any {
 	return (alEqual(rtn, "rt_ffi_read_u8") ||
+		alEqual(rtn, "rt_ffi_read_i64_fx") ||
+		alEqual(rtn, "rt_ffi_read_i32") ||
+		alEqual(rtn, "rt_ffi_read_u32") ||
 		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
 		alEqual(rtn, "rt_ffi_parse_i64_to") ||
 		alEqual(rtn, "rt_ffi_parse_f64_to") ||
+		alEqual(rtn, "rt_ffi_read_leb128_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_array") ||
+		alEqual(rtn, "rt_ffi_write_leb128") ||
+		alEqual(rtn, "rt_ffi_write_zigzag") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_array") ||
 		alEqual(rtn, "rt_ffi_find_json_special") ||
 		alEqual(rtn, "rt_ffi_skip_json_ws"))
 }

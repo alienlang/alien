@@ -2067,7 +2067,11 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-read-str") ||
           al_equal(nm, "ffi-read-cstr") ||
           al_equal(nm, "ffi-read-i64") ||
+          al_equal(nm, "ffi-read-i64-fx") ||
           al_equal(nm, "ffi-write-i64") ||
+          al_equal(nm, "ffi-read-i32") ||
+          al_equal(nm, "ffi-read-u32") ||
+          al_equal(nm, "ffi-write-i32") ||
           al_equal(nm, "ffi-read-f64") ||
           al_equal(nm, "ffi-write-f64") ||
           al_equal(nm, "ffi-alloc-buf") ||
@@ -2082,9 +2086,17 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-find-json-special") ||
           al_equal(nm, "ffi-skip-json-ws") ||
           al_equal(nm, "ffi-span-eq") ||
+          al_equal(nm, "ffi-memeq") ||
           al_equal(nm, "ffi-scan-copy-json-str") ||
           al_equal(nm, "ffi-parse-i64-to") ||
           al_equal(nm, "ffi-parse-f64-to") ||
+          al_equal(nm, "ffi-read-leb128-to") ||
+          al_equal(nm, "ffi-read-zigzag-to") ||
+          al_equal(nm, "ffi-read-zigzag-array") ||
+          al_equal(nm, "ffi-write-leb128") ||
+          al_equal(nm, "ffi-write-zigzag") ||
+          al_equal(nm, "ffi-write-zigzag-from") ||
+          al_equal(nm, "ffi-write-zigzag-array") ||
           al_equal(nm, "ffi-read-f64-vec") ||
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||

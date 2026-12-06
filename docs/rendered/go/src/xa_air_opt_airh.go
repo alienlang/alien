@@ -514,6 +514,9 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_bytes_find_byte_in") ||
 		alEqual(rtn, "rt_b_bytes_find_non_ascii") ||
 		alEqual(rtn, "rt_ffi_read_u8") ||
+		alEqual(rtn, "rt_ffi_read_i64_fx") ||
+		alEqual(rtn, "rt_ffi_read_i32") ||
+		alEqual(rtn, "rt_ffi_read_u32") ||
 		alEqual(rtn, "rt_ffi_memcpy") ||
 		alEqual(rtn, "rt_ffi_memset") ||
 		alEqual(rtn, "rt_ffi_find_json_special") ||
@@ -521,9 +524,17 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_ffi_copy_at") ||
 		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
 		alEqual(rtn, "rt_ffi_parse_i64_to") ||
-		alEqual(rtn, "rt_ffi_parse_f64_to")) {
+		alEqual(rtn, "rt_ffi_read_leb128_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_to") ||
+		alEqual(rtn, "rt_ffi_read_zigzag_array") ||
+		alEqual(rtn, "rt_ffi_parse_f64_to") ||
+		alEqual(rtn, "rt_ffi_write_leb128") ||
+		alEqual(rtn, "rt_ffi_write_zigzag") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_from") ||
+		alEqual(rtn, "rt_ffi_write_zigzag_array")) {
 		return "fix"
 	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
+		alEqual(rtn, "rt_ffi_write_i32") ||
 		alEqual(rtn, "rt_ffi_write_u8") ||
 		alEqual(rtn, "rt_ffi_write_f64")) {
 		return []any{"tag", 7}
@@ -2619,16 +2630,28 @@ func xaAirOptHInlineLeafRtP(rtName any) any {
 		return (alEqual(rtName, "rt_ffi_find_json_special") ||
 			alEqual(rtName, "rt_ffi_skip_json_ws") ||
 			alEqual(rtName, "rt_ffi_span_eq") ||
+			alEqual(rtName, "rt_ffi_memeq") ||
 			alEqual(rtName, "rt_ffi_copy_at") ||
 			alEqual(rtName, "rt_ffi_memcpy") ||
 			alEqual(rtName, "rt_ffi_memset") ||
 			alEqual(rtName, "rt_ffi_read_u8") ||
 			alEqual(rtName, "rt_ffi_write_u8") ||
+			alEqual(rtName, "rt_ffi_read_i64_fx") ||
+			alEqual(rtName, "rt_ffi_read_i32") ||
+			alEqual(rtName, "rt_ffi_read_u32") ||
+			alEqual(rtName, "rt_ffi_write_i32") ||
 			alEqual(rtName, "rt_ffi_write_i64") ||
 			alEqual(rtName, "rt_ffi_write_f64") ||
 			alEqual(rtName, "rt_ffi_scan_copy_json_str") ||
 			alEqual(rtName, "rt_ffi_parse_i64_to") ||
-			alEqual(rtName, "rt_ffi_parse_f64_to"))
+			alEqual(rtName, "rt_ffi_read_leb128_to") ||
+			alEqual(rtName, "rt_ffi_read_zigzag_to") ||
+			alEqual(rtName, "rt_ffi_read_zigzag_array") ||
+			alEqual(rtName, "rt_ffi_parse_f64_to") ||
+			alEqual(rtName, "rt_ffi_write_leb128") ||
+			alEqual(rtName, "rt_ffi_write_zigzag") ||
+			alEqual(rtName, "rt_ffi_write_zigzag_from") ||
+			alEqual(rtName, "rt_ffi_write_zigzag_array"))
 	}
 }
 
