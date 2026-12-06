@@ -1,0 +1,1 @@
+COMPILE-ERROR: Impl error: a structural record type cannot be an impl target; wrap it in a struct
