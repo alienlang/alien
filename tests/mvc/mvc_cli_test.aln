@@ -1,0 +1,312 @@
+#!/usr/bin/env alien-run
+;;; Run from the checkout: make build/alien-mvc && build/alien-run --lib-dir lib tests/mvc/mvc_cli_test.aln
+(import exp.sh :as sh)
+(import exp.str :as s)
+(import exp.mobile.fe :as fe)
+(import exp.mobile.bc_emit :as bc)
+
+(type MvcCliResult (tuple i64 str str))
+(type MvcCliArgs (list str))
+
+(def- mvc-cli-test-check ((ok bool) (label str)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+(def- mvc-cli-test-result ((r MvcCliResult) (ok bool) (label str)) -> bool !io
+  (mvc-cli-test-check ok (if ok label (cat label " (exit " (str (at r 0)) ")\n" (at r 1) (at r 2)))))
+
+(def- mvc-cli-test-run ((argv MvcCliArgs)) -> MvcCliResult !exec
+  (sh/exec-cmd (append (list "timeout" "-k" "2" "120") argv) ""))
+
+(def- mvc-cli-test-cli ((args MvcCliArgs)) -> MvcCliResult !exec
+  (mvc-cli-test-run (cons "./build/alien-mvc" args)))
+
+(def- mvc-cli-test-pure ((path str) (label str)) -> bool (!io !exec)
+  (let ((r (mvc-cli-test-run (list "./build/alien" "--lib-dir" "lib" "--caps" "none" "--strict-types" "-O2"
+                                   "--file" path "--run" "main"))))
+    (mvc-cli-test-result r (and (fx= (at r 0) 0) (not (null (member "42" (s/split-lines (at r 1)))))) label)))
+
+(def- mvc-cli-test-generate ((args MvcCliArgs) (path str)) -> str (!io !fs !exec)
+  (let ((r (mvc-cli-test-cli (cons "gen" args))))
+    (mvc-cli-test-result r (and (fx= (at r 0) 0) (not (equal (at r 1) ""))) (cat "gen " (car args)))
+    (write-file path (at r 1))
+    (at r 1)))
+
+(def- mvc-cli-test-new ((dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((mvc-root (sh/path-join dir "myapp")) (api-root (sh/path-join dir "myapi"))
+         (app (sh/path-join mvc-root "app.aln"))
+         (mvc (mvc-cli-test-cli (list "new" "myapp" "--dir" dir)))
+         (api (mvc-cli-test-cli (list "new" "myapi" "--template" "web-api" "--dir" dir))))
+    (mvc-cli-test-result mvc (fx= (at mvc 0) 0) "new myapp")
+    (mvc-cli-test-result api (fx= (at api 0) 0) "new myapi --template web-api")
+    (mvc-cli-test-check (sh/file-p (sh/path-join mvc-root "Makefile")) "starter includes a Makefile")
+    (mvc-cli-test-pure app "MVC app compiles and passes its smoke check")
+    (mvc-cli-test-pure (sh/path-join mvc-root "tests/app_test.aln") "generated MVC test compiles and passes")
+    (mvc-cli-test-pure (sh/path-join api-root "app.aln") "API starter compiles and serves JSON in-process")
+    (let* ((before (read-file app)) (again (mvc-cli-test-cli (list "new" "myapp" "--dir" dir))))
+      (mvc-cli-test-result again (and (fx= (at again 0) 1) (equal before (read-file app))) "new never overwrites a project"))))
+
+(def- mvc-cli-test-scaffold ((dir str)) -> bool (!io !fs !exec)
+  (let ((path (sh/path-join dir "post scaffold.aln")))
+    (mvc-cli-test-generate (list "scaffold" "Post" "title:str" "body:str" "views:i64" "published:bool" "--table-id" "12") path)
+    (mvc-cli-test-pure path "scaffold schema, migration, views, controller, routes, and CSRF integration test")
+    (let ((r (mvc-cli-test-cli (list "routes" "--file" path))))
+      (mvc-cli-test-result r (and (fx= (at r 0) 0)
+                                 (equal (s/trim (at r 1))
+                                   (cat "METHOD\tPATH\tCONTROLLER#ACTION\tAUTH\tFORMAT\tHELPER\n"
+                                        "GET\t/posts\tpostcontroller#index\tsession\thtml\tposts-path\n"
+                                        "GET\t/posts/new\tpostcontroller#new\tsession\thtml\tnew-post-path\n"
+                                        "POST\t/posts\tpostcontroller#create\tsession\thtml\tposts-path\n"
+                                        "GET\t/posts/:id<i64>\tpostcontroller#show\tsession\thtml\tpost-path")))
+        "routes prints the exact macro-expanded resource rows"))))
+
+(def- mvc-cli-test-routes ((dir str)) -> bool (!io !fs !exec)
+  (let* ((path (sh/path-join dir "scoped.aln"))
+         (_local (write-file (sh/path-join dir "status.aln")
+                   "(module status (export check) (def check () -> i64 0))\n"))
+         (_ (write-file path
+              (cat ";; (defroutes ignored)\n(import exp.mvc.router :as router)\n(import status :as status)\n"
+                   "(router/defroutes scoped ((deps i64))\n"
+                   "  (:scope \"/api\" :prefix \"api\" :auth :bearer :format :json\n"
+                   "    (:get \"/posts/:id<i64>\" (Posts read-by-id) :as post)))\n"
+                   "(router/defroutes public-routes ((deps i64)) (:head \"/\" status/check :as check))\n")))
+         (r (mvc-cli-test-cli (list "routes" "--file" path))))
+    (mvc-cli-test-result r (and (fx= (at r 0) 0)
+                               (s/contains (at r 1) "GET\t/api/posts/:id<i64>\tposts#read-by-id\tbearer\tjson\tapi-post-path")
+                               (s/contains (at r 1) "HEAD\t/\tstatus#check\tsession\thtml\tcheck-path"))
+      "routes preserves scoped policy, typed paths, hyphenated actions, and multiple tables")))
+
+;; Route discovery also sees declarations inside a module, without losing the original action spelling.
+(def- mvc-cli-test-module-routes ((dir str)) -> bool (!io !fs !exec)
+  (let* ((path (sh/path-join dir "mod_routes.aln"))
+         (_ (write-file path
+              (cat "(module mod_routes\n"
+                   "  (import exp.mvc.router :as router)\n"
+                   "  (router/defroutes public-routes ((deps i64)) (:head \"/ready\" (Probe ready-now) :as ready)))\n")))
+         (r (mvc-cli-test-cli (list "routes" "--file" path))))
+    (mvc-cli-test-result r (and (fx= (at r 0) 0)
+                               (equal (s/trim (at r 1))
+                                 (cat "METHOD\tPATH\tCONTROLLER#ACTION\tAUTH\tFORMAT\tHELPER\n"
+                                      "HEAD\t/ready\tprobe#ready-now\tsession\thtml\tready-path")))
+      "routes reads declarations inside a module")))
+
+(def- mvc-cli-test-model-and-migration ((dir str)) -> bool (!io !fs !exec)
+  (let* ((model (sh/path-join dir "model.aln")) (migration (sh/path-join dir "migration.aln"))
+         (src (mvc-cli-test-generate (list "model" "Note" "title:str" "--table-id" "21") model))
+         (mig (mvc-cli-test-generate (list "migration" "create-notes" "--version" "7") migration)))
+    (mvc-cli-test-check (s/contains src ":permit (create update) :expose t") "every generated column explicitly opts in")
+    (write-file model (cat src "\n(def main () -> i64 (if (fx= (note-table-id) 21) 42 (error \"Wrong table id\")))\n"))
+    (mvc-cli-test-pure model "gen model emits a working defschema")
+    (write-file migration
+      (cat mig "\n(def main () -> i64\n"
+           "  (let ((plan (create-notes)))\n"
+           "    (if (and (fx= (migrationplan-version plan) 7) (fx= (len (migrationplan-checksum plan)) 64)) 42\n"
+           "      (error \"Invalid migration plan\"))))\n"))
+    (mvc-cli-test-pure migration "gen migration emits a typed versioned plan with a checksum")))
+
+;; A native test harness supplies the VM's intrinsic names without modifying the
+;; profile artifact passed to fe-compile. VNode/Effect use the native UI ADTs.
+(def- mvc-cli-test-mobile-native-prelude () -> str
+  (cat "(import exp.mobile.ui :as ui)\n(import exp.mvc.changeset :as cs)\n"
+       "(type VNode ui/VNode)\n(type Effect ui/Effect)\n(data Event (UnusedEvent))\n"
+       "(def str-eq ((a str) (b str)) -> bool (equal a b))\n"
+       "(def str-byte-len ((a str)) -> i64 (len a))\n"
+       "(def str-codepoints ((a str)) -> i64 (cs/utf8-length a))\n"
+       "(def str-slice-bytes ((a str) (i i64) (end i64)) -> str (sub a i end))\n"
+       "(def str-cat ((a str) (b str) (c str)) -> str (cat a b c))\n"
+       "(def int->str ((n i64)) -> str (str n))\n"
+       "(def default-style () -> ui/Style (ui/default-style))\n"
+       "(def v-text ((key i64) (style ui/Style) (val str)) -> VNode (ui/v-text key style val))\n"))
+
+;; Test required markers for VT and FF separately alongside the regular validation pipeline.
+(def- mvc-cli-test-mobile-native-check () -> str
+  (cat "\n(def main () -> i64\n"
+       "  (let* ((base (photo-changeset-update (init) 31))\n"
+       "         (ok (photo-validate-required base \"caption\" \"é\"))\n"
+       "         (blank (photo-validate-required base \"caption\" \" \\t\\r\\n\"))\n"
+       "         (vt (photo-validate-required base \"caption\" (bytes-byte 11)))\n"
+       "         (ff (photo-validate-required base \"caption\" (bytes-byte 12)))\n"
+       "         (bad-len (photo-validate-length blank \"caption\" \"é\" 1 1))\n"
+       "         (bad-range (photo-validate-range-i64 bad-len \"likes\" -1 0 10))\n"
+       "         (bad-choice (photo-validate-inclusion bad-range \"caption\" \"other\" (list \"a\" \"b\")))\n"
+       "         (failed (photo-before-save bad-choice)))\n"
+       "    (if (and (fx= (photo-table-id) 15) (equal (photo-collection-path) \"/photos\")\n"
+       "             (match (photo-member-path 7) ((MobilePathOk p) (equal p \"/photos/7\")) (_ nil))\n"
+       "             (match (photo-member-path -1) ((MobilePathBad _) t) (_ nil))\n"
+       "             (match failed ((MobileBeforeHalt _) t) (_ nil))\n"
+       "             (match (photo-before-save ok) ((MobileBeforeContinue c) (fx= (photochangeset-expected-ver c) 31)) (_ nil))\n"
+       "             (photo-valid-p (photo-validate-length ok \"caption\" \"é\" 2 2))\n"
+       "             (not (photo-valid-p vt)) (not (photo-valid-p ff))\n"
+       "             (equal (photofielderr-code (car (photochangeset-errors vt))) \"required\")\n"
+       "             (equal (photofielderr-code (car (photochangeset-errors ff))) \"required\")\n"
+       "             (fx= (len (photochangeset-errors bad-choice)) 4)\n"
+       "             (equal (photofielderr-code (car (photochangeset-errors bad-choice))) \"inclusion\")) 42\n"
+       "      (error \"Mobile validator or path helper failed\"))))\n"))
+
+(def- mvc-cli-test-mobile ((dir str)) -> bool (!io !fs !exec)
+  (let* ((path (sh/path-join dir "photo.aln")) (native (sh/path-join dir "photo-native.aln"))
+         (src (mvc-cli-test-generate (list "mobile-schema" "Photo" "caption:str" "likes:i64" "--table-id" "15") path)))
+    (match (fe/fe-compile src)
+      ((fe/FeErr _ why) (error (cat "Mobile Pure Profile rejected generated source: " why)))
+      ((fe/FeOk mir)
+       (match (bc/bc-emit mir)
+         ((bc/BcErr _ why) (error (cat "AMBC emission failed: " why)))
+         ((bc/BcOk bytes) (mvc-cli-test-check (s/starts-with bytes "AMBC") "standalone generated source passes Mobile FE and emits AMBC")))))
+    (write-file native (cat (mvc-cli-test-mobile-native-prelude) src (mvc-cli-test-mobile-native-check)))
+    (mvc-cli-test-pure native "mobile validators, ADTs and deep links compile and work with native intrinsic bindings")))
+
+;; Exercise app arguments, exit codes and project-relative side effects through the real CLI.
+(def- mvc-cli-test-app-commands ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (sh/path-join dir "custom app.aln")) (mark (sh/path-join dir "migration.applied"))
+         (_ (write-file path
+              (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro)\n"
+                   "  (let ((args (cli-args)))\n"
+                   "    (cond ((equal args (list \"db:status\"))\n"
+                   "           (print (if (null (sys-stat \"migration.applied\")) \"pending\" \"applied\")) 0)\n"
+                   "          ((equal args (list \"db:migrate\")) (write-file \"migration.applied\" \"yes\") 0)\n"
+                   "          ((equal args (list \"--port\" \"9876\"))\n"
+                   "           (if (null (sys-stat \"migration.applied\")) 18 (progn (print \"dev:9876\") 0)))\n"
+                   "          ((equal args (list \"--port\" \"8080\")) (print \"dev:8080\") 0)\n"
+                   "          (t 17))))\n")))
+         (pending (mvc-cli-test-cli (list "db:status" "--file" path)))
+         (applied (mvc-cli-test-cli (list "db:migrate" "--file" path)))
+         (status (mvc-cli-test-cli (list "db:status" "--file" path)))
+         (dev (mvc-cli-test-cli (list "dev" "--file" path "--port" "9876")))
+         (default (mvc-cli-test-cli (list "dev" "--file" path)))
+         (failed (mvc-cli-test-cli (list "dev" "--file" path "--port" "9877")))
+         (starter (mvc-cli-test-cli (list "db:status" "--file" (sh/path-join dir "myapp/app.aln")))))
+    (mvc-cli-test-result pending (and (fx= (at pending 0) 0) (equal (s/trim (at pending 1)) "pending")) "db:status runs the app hook")
+    (mvc-cli-test-result applied (and (fx= (at applied 0) 0) (sh/file-p mark) (equal (read-file mark) "yes"))
+      "db:migrate runs the hook in the app directory")
+    (mvc-cli-test-result status (and (fx= (at status 0) 0) (equal (s/trim (at status 1)) "applied")) "db:status sees the persisted hook result")
+    (mvc-cli-test-result starter (and (fx= (at starter 0) 0) (s/contains (at starter 1) "No database")) "starter declares no database")
+    (mvc-cli-test-result dev (and (fx= (at dev 0) 0) (equal (s/trim (at dev 1)) "dev:9876")) "dev builds and runs the app with the requested port")
+    (mvc-cli-test-result default (and (fx= (at default 0) 0) (equal (s/trim (at default 1)) "dev:8080")) "dev defaults to port 8080")
+    (mvc-cli-test-result failed (fx= (at failed 0) 17) "dev propagates the app's exit code")))
+
+;; Exercise streaming launch from another directory with a relative, dash-prefixed temp root.
+(def- mvc-cli-test-relative-temp ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cwd (sh/path-join dir "dev-cwd")) (tmp (sh/path-join cwd "-scratch")))
+    (mvc-cli-test-check (and (sys-mkdir cwd) (sys-mkdir tmp)) "relative TMPDIR fixture")
+    (let ((r (sh/exec-in-dir cwd (list (cons "TMPDIR" "-scratch"))
+               (list "timeout" "-k" "2" "120" (sh/abs-path "build/alien-mvc")
+                     "dev" "--file" (sh/path-join dir "custom app.aln") "--port" "9876") "")))
+      (mvc-cli-test-result r (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "dev:9876"))
+        "dev normalizes its executable and still runs in the app directory"))))
+
+;; An empty override falls through to siblings or PATH; a CWD-only executable is not a toolchain.
+(def- mvc-cli-test-toolchain ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((installed (sh/path-join dir "installed")) (cli (sh/path-join installed "alien-mvc"))
+         (cwd (sh/path-join dir "toolchain-cwd")) (build (sh/path-join cwd "build"))
+         (lib (sh/abs-path "lib")) (tool-dir (sh/abs-path "build"))
+         (empty (list (cons "ALIEN_MVC_ALIEN" "") (cons "ALIEN_MVC_LIB_DIR" "") (cons "ALIEN_LIB_DIR" "")))
+         (routes (list "routes" "--file" (sh/path-join dir "mod_routes.aln")))
+         (sibling (sh/exec-env empty (append (list "timeout" "-k" "2" "120" (sh/path-join tool-dir "alien-mvc")) routes) "")))
+    (mvc-cli-test-result sibling (and (fx= (at sibling 0) 0) (s/contains (at sibling 1) "probe#ready-now"))
+      "empty overrides use the sibling compiler and library")
+    (mvc-cli-test-check (and (sys-mkdir installed) (sys-mkdir cwd) (sys-mkdir build)
+                            (sh/cp-file (sh/path-join tool-dir "alien-mvc") cli)
+                            (sh/cp-file "/bin/false" (sh/path-join build "alien"))) "isolated toolchain fixture")
+    (let* ((argv (append (list "timeout" "-k" "2" "120" cli) routes))
+           (env (append empty (list (cons "ALIEN_LIB_DIR" lib) (cons "PATH" (cat tool-dir ":/usr/bin:/bin")))))
+           (path (sh/exec-in-dir cwd env argv ""))
+           (override (sh/exec-in-dir cwd (append env (list (cons "ALIEN_MVC_ALIEN" "/bin/false"))) argv "")))
+      (mvc-cli-test-result path (and (fx= (at path 0) 0) (s/contains (at path 1) "probe#ready-now"))
+        "installed CLI uses PATH rather than the CWD build directory")
+      (mvc-cli-test-result override (and (fx= (at override 0) 1) (equal (at override 1) ""))
+        "nonempty compiler override takes precedence"))))
+
+;; Let timeout reap the long-running starter preview after checking its real startup line.
+(def- mvc-cli-test-preview ((dir str)) -> bool (!io !exec)
+  (let* ((port (str (fx+ 20000 (fxmod (sys-time-ns) 40000))))
+         (r (sh/exec-cmd (list "timeout" "-k" "2" "30" "./build/alien-mvc" "dev" "--file"
+                              (sh/path-join dir "myapp/app.aln") "--port" port) "")))
+    (mvc-cli-test-result r (and (fx= (at r 0) 124)
+                               (member (cat "Listening on port " port " /") (s/split-lines (at r 1))))
+      "starter dev preview prints the listening port and path separately")))
+
+(def- mvc-cli-test-invalid ((cases (list (pair MvcCliArgs str)))) -> bool (!io !exec)
+  (if (null cases) t
+    (let* ((case (car cases)) (r (mvc-cli-test-cli (car case))) (want (cdr case)))
+      (mvc-cli-test-result r (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) want)) (cat "rejects " (str (car case))))
+      (mvc-cli-test-invalid (cdr cases)))))
+
+(def- mvc-cli-test-negatives ((dir str)) -> bool (!io !exec)
+  (mvc-cli-test-invalid
+    (list
+      (cons (list "new" "../evil" "--dir" dir) "app name")
+      (cons (list "new" "a/b" "--dir" dir) "app name")
+      (cons (list "new" "starter" "--template" "unknown") "--template must be")
+      (cons (list "gen" "model" "../../Bad" "x:str") "invalid model name")
+      (cons (list "gen" "model" "Post" "x:f64") "invalid field type")
+      (cons (list "gen" "model" "Post" "x:str" "x:bool") "colliding field")
+      (cons (list "gen" "model" "Post" "with-id:str") "colliding field")
+      (cons (list "gen" "model" "Post" "x:str" "--table-id" "9") "--table-id must be")
+      (cons (list "gen" "mobile-schema" "Map" "x:str") "invalid model name")
+      (cons (list "gen" "mobile-schema" "Post" "false:bool") "reserved field name")
+      (cons (list "gen" "migration" "create-posts" "--version" "0") "--version must be")
+      (cons (list "routes" "--file") "missing value")
+      (cons (list "db:status" "--file" (sh/path-join dir "missing.aln")) "not a regular file")
+      (cons (list "db:migrate" "--port" "9") "unknown option")
+      (cons (list "dev" "--file" "app.aln" "--port" "65536") "--port must be")
+      (cons (list "dev" "--port" "1" "--port" "2") "duplicate option"))))
+
+;; Regress collisions in each generator, including derived updaters and reserved callable names.
+(def- mvc-cli-test-collisions () -> bool (!io !exec)
+  (mvc-cli-test-invalid
+    (list
+      (cons (list "gen" "model" "Make" "make:str") "collision on make-make")
+      (cons (list "gen" "model" "Bytes" "byte:str") "collision on bytes-byte")
+      (cons (list "gen" "scaffold" "Make" "make:str") "collision on make-make")
+      (cons (list "gen" "scaffold" "Make" "migrationplan:str") "collision on make-migrationplan")
+      (cons (list "gen" "scaffold" "App" "routes:str") "collision on app-routes")
+      (cons (list "gen" "scaffold" "App" "routes-table:str") "collision on app-routes-table")
+      (cons (list "gen" "scaffold" "App" "routes-dispatch:str") "collision on app-routes-dispatch")
+      (cons (list "gen" "scaffold" "App" "routes-bearer-scopes:str") "collision on app-routes-bearer-scopes")
+      (cons (list "gen" "scaffold" "Fixture" "ok:str") "collision on fixture-ok")
+      (cons (list "gen" "scaffold" "Fixture" "user:str") "collision on fixture-user")
+      (cons (list "gen" "scaffold" "Fixture" "config:str") "collision on fixture-config")
+      (cons (list "gen" "scaffold" "Fixture" "dispatch:str") "collision on fixture-dispatch")
+      (cons (list "gen" "scaffold" "Fixture" "client:str") "collision on fixture-client")
+      (cons (list "gen" "scaffold" "Fixture" "migration-p:str") "collision on fixture-migration-p")
+      (cons (list "gen" "scaffold" "Create" "creates:str") "collision on create-creates")
+      (cons (list "gen" "scaffold" "New" "new-path:str") "collision on new-new-path")
+      (cons (list "gen" "scaffold" "Migration" "plan-hex:str") "collision on migration-plan-hex")
+      (cons (list "gen" "mobile-schema" "Make" "make:str") "collision on make-make")
+      (cons (list "gen" "mobile-schema" "V" "text:str") "collision on v-text")
+      (cons (list "gen" "mobile-schema" "Default" "style:str") "collision on default-style")
+      (cons (list "gen" "mobile-schema" "Ev" "text:str") "collision on ev-text")
+      (cons (list "gen" "mobile-schema" "Ev" "arg0:i64") "collision on ev-arg0")
+      (cons (list "gen" "mobile-schema" "Ev" "kind:i64") "collision on ev-kind")
+      (cons (list "gen" "mobile-schema" "EvTap" "foo:str") "collision on evtap")
+      (cons (list "gen" "migration" "car") "collision on car")
+      (cons (list "gen" "migration" "cdr") "collision on cdr")
+      (cons (list "gen" "migration" "cons") "collision on cons")
+      (cons (list "gen" "migration" "list") "collision on list")
+      (cons (list "gen" "migration" "def") "collision on def")
+      (cons (list "gen" "migration" "let") "collision on let")
+      (cons (list "gen" "migration" "if") "collision on if")
+      (cons (list "gen" "migration" "match") "collision on match")
+      (cons (list "gen" "migration" "migrationplan-with-up") "collision on migrationplan-with-up"))))
+
+;; Run the CLI against isolated, generated and hand-written fixture apps.
+(def- mvc-cli-test-suite ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((help (mvc-cli-test-cli (list "--help"))) (space (sh/path-join dir "with space")))
+    (mvc-cli-test-result help (and (fx= (at help 0) 0) (s/contains (at help 1) "Usage: alien-mvc")) "--help")
+    (mvc-cli-test-check (sys-mkdir space) "private fixture directory with spaces")
+    (mvc-cli-test-negatives space)
+    (mvc-cli-test-collisions)
+    (mvc-cli-test-new space)
+    (mvc-cli-test-scaffold space)
+    (mvc-cli-test-routes space)
+    (mvc-cli-test-module-routes space)
+    (mvc-cli-test-model-and-migration space)
+    (mvc-cli-test-mobile space)
+    (mvc-cli-test-app-commands space)
+    (mvc-cli-test-relative-temp space)
+    (mvc-cli-test-toolchain space)
+    (mvc-cli-test-preview space)
+    (print "AlienMVC CLI: all checks passed")
+    0))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-mvc-cli-test" mvc-cli-test-suite))

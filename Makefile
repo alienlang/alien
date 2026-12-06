@@ -434,8 +434,8 @@ endef
 
 compile-native-tool = $(call cached-tool,$(1),"$<",$(call build-native-tool,$(1)))
 
-# Build all 14 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
-tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner
+# Build the native Alien tools (ordered LPT for optimal `make -j` scheduling).
+tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner build/alien-mvc
 
 build/xa_cli_all.aln: $(CLI_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_cli_all.XXXXXX); \
@@ -641,6 +641,15 @@ build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 	@$(call cached-tool,alien-runner,$(RUNNER_SRCS) build/alien,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" --file tools/xa_run_tests.aln --bin "$$staging/tool")
 
+# Use the normal import resolver and include the CLI's transitive library inputs in the cache key.
+MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/result.aln lib/exp/sh.aln lib/exp/str.aln \
+	lib/exp/mvc/schema.aln lib/exp/mvc/core.aln lib/exp/mvc/changeset.aln lib/exp/db/types.aln \
+	lib/exp/json.aln lib/exp/json_scan.aln lib/exp/regex.aln lib/exp/regex_syntax.aln lib/exp/regex_dfa.aln \
+	lib/exp/mobile/fe_builtins.aln lib/exp/mobile/fe_sexpr.aln lib/exp/mobile/codec.aln lib/exp/mobile/proto_ids.aln
+build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
+	@$(call cached-tool,alien-mvc,$(MVC_CLI_SRCS) build/alien Makefile,\
+		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
+
 # Keep the generation rule available to native and cold bootstrap builds.
 # An explicit assembly request also checks a newer, independently edited aggregate.
 ifneq ($(filter assemble,$(MAKECMDGOALS)),)
@@ -817,8 +826,9 @@ test-web: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/web/run_web_tests.aln $(WEB_TEST_ARGS)
 
 # Run pure AlienMVC runtime, macro, wasm32 and incremental-compilation regressions.
-test-mvc: build/alien-compiler build/alien build/alien-run build/alien-link
+test-mvc: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-mvc
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/mvc_cli_test.aln
 
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.
 # Override ACR_STRICT_FLAG=--strict to also fail on optional host-tool sub-check skips (e.g. gdb, OpenSSL 3.5+).
