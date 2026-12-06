@@ -6490,6 +6490,13 @@ def xa_air_rt_w1d_rng():
                     sym("totb")
                 ],
                 [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("p")],
+                    0,
+                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0], -5]
+                ],
+                [
                     sym("if"),
                     [
                         sym("=="),

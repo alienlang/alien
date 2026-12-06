@@ -1250,6 +1250,10 @@ xa_fncap_ho_kind(Hn0) ->
                     true -> 3;
                     false -> nil
                 end;
+                109 -> case (Hn =:= "map-fold") of
+                    true -> 3;
+                    false -> nil
+                end;
                 112 -> case (Hn =:= "pmap") of
                     true -> 2;
                     false -> case (Hn =:= "pmap-vec") of

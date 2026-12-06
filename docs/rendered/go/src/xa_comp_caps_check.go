@@ -1163,7 +1163,8 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 		(alEqual(argc, 3) && alEqual(hn, "f64-beam-sort")) ||
 		(alEqual(argc, 10) && alEqual(hn, "f32-vec-rng-select")) ||
 		(alEqual(argc, 10) && alEqual(hn, "f32-beam-step")) ||
-		(alEqual(argc, 10) && alEqual(hn, "f32-beam-search"))) {
+		(alEqual(argc, 10) && alEqual(hn, "f32-beam-search")) ||
+		(alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt"))) {
 		return 0
 	} else {
 		return -1
@@ -1188,11 +1189,7 @@ func xaUqEvalRoUpd(hn any, args any, tidx any, env any, dead any, uid any, kstk 
 	targ := nth(tidx, args)
 	bs := xaUqCollectRoBorrows(ro, env, nil)
 	k3 := func() any { if (bs == nil) { return kstk }; return alCons([]any{alSym("chk-borrows"), bs}, kstk) }()
-	k2 := alCons([]any{
-		alSym("ro-upd-done"),
-		env,
-		func() any { if alEqual(hn, "f32-vec-rng-select") { return "i32-vec" }; return "f64-vec" }(),
-	}, k3)
+	k2 := alCons([]any{alSym("ro-upd-done"), env, xaAirLRoUpdBase(hn)}, k3)
 	return xaUqEvalRoArgsLoop(
 		ro,
 		env,

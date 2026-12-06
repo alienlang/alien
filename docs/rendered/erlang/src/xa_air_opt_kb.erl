@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_s/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/2, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_imm_p/2, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/8, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/10, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_tails/2, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_op_of/1, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_cmp_decided_p/4, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_kb_st_check/2, xa_air_opt_kb_st_conc/3, xa_air_opt_kb_st_abs/3, xa_air_opt_kb_st_run/3, xa_air_opt_kb_st_member_p/3, xa_air_opt_kb_st_chains/4, xa_air_opt_kb_st_xs/4, xa_air_opt_kb_st_chain_list/0, xa_air_opt_kb_st_words/0, xa_air_opt_kb_st_src/0, xa_air_opt_kb_st_src2/0, xa_air_opt_kb_st_src3/0, xa_air_opt_kb_st_src4/0, xa_air_opt_kb_st_long_links/3, xa_air_opt_kb_st_count_op/5, xa_air_opt_kb_st_count_insts/5, xa_air_opt_kb_st_ops/3, xa_air_opt_kb_st_kb_mod/1, xa_air_opt_kb_st_kb_fns/2, xa_air_opt_kb_st_def/3, xa_air_opt_kb_st_folded_p/3, xa_air_opt_kb_st_blk_reads_p/4, xa_air_opt_kb_st_blks_read_p/4, xa_air_opt_kb_st_insts_read_p/3, xa_air_opt_kb_st_has_var_p/2, xa_air_opt_kb_st_review_checks/3, xa_air_opt_kb_selftest/0]).
+-export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_s/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/2, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_imm_p/2, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/8, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/10, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_tails/2, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_op_of/1, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_def_av/3, xa_air_opt_kb_cmp_decided_p/5, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_kb_st_check/2, xa_air_opt_kb_st_conc/3, xa_air_opt_kb_st_abs/3, xa_air_opt_kb_st_run/3, xa_air_opt_kb_st_member_p/3, xa_air_opt_kb_st_chains/4, xa_air_opt_kb_st_xs/4, xa_air_opt_kb_st_chain_list/0, xa_air_opt_kb_st_words/0, xa_air_opt_kb_st_src/0, xa_air_opt_kb_st_src2/0, xa_air_opt_kb_st_src3/0, xa_air_opt_kb_st_src4/0, xa_air_opt_kb_st_long_links/3, xa_air_opt_kb_st_count_op/5, xa_air_opt_kb_st_count_insts/5, xa_air_opt_kb_st_ops/3, xa_air_opt_kb_st_kb_mod/1, xa_air_opt_kb_st_kb_fns/2, xa_air_opt_kb_st_def/3, xa_air_opt_kb_st_folded_p/3, xa_air_opt_kb_st_blk_reads_p/4, xa_air_opt_kb_st_blks_read_p/4, xa_air_opt_kb_st_insts_read_p/3, xa_air_opt_kb_st_has_var_p/2, xa_air_opt_kb_st_review_checks/3, xa_air_opt_kb_selftest/0]).
 
 %% Modulus 2^64 of AIR-L integer arithmetic.
 xa_air_opt_kb_two64() ->
@@ -2133,11 +2133,30 @@ xa_air_opt_kb_tag_test_p(Insts, I, V) ->
         (xa_air_v_op_arg1(B) >= 0) andalso
         (xa_air_v_op_arg1(B) =< 7)).
 
+%% Single-step abstract value of SSA operand v from its global defining instruction in valtbl/blocks (used when the
+%% local near-def window misses a cross-block definition such as a masked slice index checked in a later block).
+xa_air_opt_kb_def_av(V, Valtbl, Blocks) ->
+    D = xa_air_opt_kb_def_of(V, Valtbl, Blocks),
+    case (D =:= nil orelse D =:= []) of
+        true -> nil;
+        false ->
+            Op = al_car(D),
+            Args = xa_air_inst_args(al_cdr(D)),
+            case ((Op =:= "l.and") orelse
+                (Op =:= "l.shr") orelse
+                (Op =:= "l.sar") orelse
+                (Op =:= "l.zext") orelse
+                (Op =:= "l.sext")) of
+                true -> xa_air_opt_kb_xfer(Op, Args, #{}, #{}, #{}, Valtbl);
+                false -> nil
+            end
+    end.
+
 %% True for an integer comparison insts[i] against an immediate that the near abstract value of its other operand
-%% (a mask, shift, extension or arithmetic result computed just before it, possibly through a re-tag pair) already
-%% decides, so the walk will fold it.
-% -spec xa_air_opt_kb_cmp_decided_p(any(), list(), integer(), any()) -> any().
-xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl) ->
+%% (a mask, shift, extension or arithmetic result computed just before it, or its cross-block defining instruction)
+%% already decides, so the walk will fold it.
+% -spec xa_air_opt_kb_cmp_decided_p(any(), list(), integer(), any(), any()) -> any().
+xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl, Blocks) ->
     Args = xa_air_inst_args(al_at(Insts, I)),
     case (is_list(Args) andalso Args =/= []) of
         true ->
@@ -2154,9 +2173,13 @@ xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl) ->
                                 false -> nil
                             end
                         end,
-                        Av = case ((V =:= nil orelse V =:= []) orelse al_truthy(xa_air_opt_kb_tag_test_p(Insts, I, V))) of
+                        Av0 = case ((V =:= nil orelse V =:= []) orelse al_truthy(xa_air_opt_kb_tag_test_p(Insts, I, V))) of
                             true -> nil;
                             false -> xa_air_opt_kb_near_av(Insts, I, V, Valtbl, 6)
+                        end,
+                        Av = case ((not (Av0 =:= nil orelse Av0 =:= [])) orelse (V =:= nil orelse V =:= [])) of
+                            true -> Av0;
+                            false -> xa_air_opt_kb_def_av(V, Valtbl, Blocks)
                         end,
                         K = case (Av =:= nil orelse Av =:= []) of
                             true -> nil;
@@ -2226,7 +2249,7 @@ xa_air_opt_kb_scan_insts(Insts, I, N, Valtbl, Blocks, Flags) ->
                             al_truthy(xa_air_opt_kb_link_shape_p(Opstr, xa_air_inst_args(Ins))) andalso
                             al_truthy(xa_air_opt_kb_chain_p(Insts, I, xa_air_inst_args(Ins)))) orelse
                         (al_truthy(xa_air_opt_kb_cmp_op_p(Opstr, C2)) andalso
-                            al_truthy(xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl))))) of
+                            al_truthy(xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl, Blocks))))) of
                     true -> xa_air_opt_kb_scan_insts(Insts, al_wrap((I + 1)), N, Valtbl, Blocks, (Flags bor 1));
                     false -> xa_air_opt_kb_scan_insts(Insts, al_wrap((I + 1)), N, Valtbl, Blocks, Flags)
                 end

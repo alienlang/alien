@@ -1665,7 +1665,7 @@ export function xalCollectTopSyms(initSyms: unknown, symVa: unknown, acc: unknow
 /** Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off */
 export function xalP1Text(iobjs: readonly XalIdxobjpair[], curOff: bigint, symVa: XalIntmap, toffsMap: XalIdxintmap, initSymsRev: XalStrlist, rtRev: readonly XalIdxobjpair[], nonrtRev: readonly XalIdxobjpair[], isA64: boolean, venCounts: unknown): readonly unknown[] {
   if ((iobjs === null)) {
-    const pad = xalAlignPad(curOff, 16n);
+    const pad = xalAlignPad(curOff, 32n);
     const initOff = al_wrap((curOff + pad));
     const baseInitSyms = reverse(initSymsRev);
     const topSyms = xalCollectTopSyms(baseInitSyms, symVa, null);
@@ -1730,7 +1730,7 @@ export function xalP1Text(iobjs: readonly XalIdxobjpair[], curOff: bigint, symVa
         0n
       ];
     } else {
-      const pad = xalAlignPad(curOff, 16n);
+      const pad = xalAlignPad(curOff, 32n);
       const objOff = al_wrap((curOff + pad));
       const [symVa2, err] = xalRegDefs(tdefs, al_wrap((4194304n + objOff)), tlen, [objId, "TEXT_DEF"], symVa);
       if (al_truthy(err)) {
@@ -1752,7 +1752,7 @@ export function xalP1Text(iobjs: readonly XalIdxobjpair[], curOff: bigint, symVa
   }
 }
 
-/** Start Pass 1a .text layout immediately after the 176-byte ELF64 header and two program headers. */
+/** Start Pass 1a .text layout after the 176-byte ELF64 header and two program headers (first object aligns up to 192 = 0x4000c0). */
 export function xalP1TextStart(iobjs: readonly XalIdxobjpair[], isA64: boolean, venCounts: unknown): readonly unknown[] {
   return xalP1Text(iobjs, 176n, new Map(), new Map(), null, null, null, isA64, venCounts);
 }

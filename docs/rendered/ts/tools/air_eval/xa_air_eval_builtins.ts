@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 85 fns, 0 structs | 34 effectful]
+// [Alien pure view (ts) | 88 fns, 0 structs | 39 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -741,6 +741,10 @@ function xaireBuiltinRtAlias(bname: string): string | null {
     {
       return "rt_b_map_merge";
     }
+    case "map-fold":
+    {
+      return "rt_b_map_fold";
+    }
     case "str":
     {
       return "rt_b_str";
@@ -1132,6 +1136,7 @@ export function xaireRestoreTrySt(tf: XaaeAnyList, outerCstk: XaaeAnyList, nastk
 }
 
 /** Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation. */
+/** @caps (!io !try) */
 export function xaireUnwindTrapFrame(trapRes: XaaeAnyList, tf: XaaeAnyList, outerCstk: XaaeAnyList, st: XaaeState): unknown {
   const ua = xaireUnwindArenasTo(xaireStAstk(st), nth(11n, tf), xaireStDgen(st));
   const nastk = head(ua);
@@ -1142,6 +1147,7 @@ export function xaireUnwindTrapFrame(trapRes: XaaeAnyList, tf: XaaeAnyList, oute
 }
 
 /** Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps. */
+/** @caps (!io !try) */
 export function xaireUnwindTrap(res: XaaeAnyList, st: XaaeState): unknown {
   if ((pairp(res) && al_eq(head(res), sym("trap")) && (!(al_equal(nth(1n, res), "fuel"))))) {
     const [tf, outerCstk] = xaireFindTryFrame(xaireStCstk(st));
@@ -1159,6 +1165,7 @@ export function xaireUnwindTrap(res: XaaeAnyList, st: XaaeState): unknown {
  * Delivers runtime/builtin return values to the current call's destinations, or directly
  * to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
  */
+/** @caps (!io !try) */
 export function xaireReturnRvals(rvals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeState): unknown {
   const fn = xaireStFn(st);
   const blk = xaireStBlk(st);
@@ -1204,6 +1211,15 @@ export function xaireReturnRvals(rvals: XaaeAnyList, dsts: XaaeAnyList, isTail: 
           const v0 = (pairp(rvals1) ? head(rvals1) : null);
           const okVec = xaireWrapArena([sym("ok"), v0], nastk);
           return xaireReturnRvals([okVec], nth(7n, fr), nth(9n, fr), stOut);
+        }
+      } else if (al_eq(head(fr), sym("fold-frame"))) {
+        const stOut = xaireRestoreTrySt(fr, tail(cstk), xaireStAstk(st), dgen, st);
+        const accV = (pairp(rvals1) ? head(rvals1) : null);
+        const remEs = nth(13n, fr);
+        if ((remEs === null)) {
+          return xaireReturnRvals([accV], nth(7n, fr), nth(9n, fr), stOut);
+        } else {
+          return xaireStepMapFold(nth(12n, fr), accV, remEs, nth(7n, fr), nth(9n, fr), stOut);
         }
       } else if ((okrg === null)) {
         return xaireUnwindTrap(rvals1, st);
@@ -1334,7 +1350,7 @@ export function xaireRawStructSet(addr: unknown, hk: bigint, idxV: unknown, repV
  * Executes rt_b_vec_set / rt_fbip_vec_set / rt_b_put with virtual-heap state updates for raw-struct hrefs,
  * delegating all other receivers to xaire-call-rt.
  */
-/** @caps !try */
+/** @caps (!io !try) */
 export function xaireExecVecSetOrPut(rname: string, vals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeState): unknown {
   if ((xaireListLen(vals) === 3n)) {
     const [okd, dv] = xaireDerefLiveHref(nth(0n, vals), xaireStDgen(st), xaireStAgen(st));
@@ -1379,7 +1395,7 @@ export function xaireExecVecSetOrPut(rname: string, vals: XaaeAnyList, dsts: Xaa
 }
 
 /** Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`. */
-/** @caps !io */
+/** @caps (!io !try) */
 export function xaireExecWriteStdout(vals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeState): unknown {
   if ((!(xaireListLen(vals) === 1n))) {
     return [null, [sym("trap"), "arity", "rt_b_write_stdout expects 1 arg"]];
@@ -1469,6 +1485,99 @@ export function xaireExecXaTry(vals: XaaeAnyList, dsts: XaaeAnyList, isTail: boo
         return [true, res];
       } else {
         return xaireUnwindTrap(res, stTry);
+      }
+    }
+  }
+}
+
+/** Unboxes `(orig-key . val)` entry pairs from a host map for `rt_b_map_fold`. */
+// local
+function xaireMapFoldOrigPairs(es: XaaePairList<unknown, unknown>, acc: XaaePairList<unknown, unknown>): XaaePairList<unknown, unknown> {
+  if ((es === null)) {
+    return reverse(acc);
+  } else {
+    const e = head(es);
+    return xaireMapFoldOrigPairs(tail(es), cons(cons(xaireMkvKey(head(e), tail(e)), xaireMkvVal(tail(e))), acc));
+  }
+}
+
+/** Pushes a `'fold-frame` continuation for remaining entries and invokes `(fn acc k v)` on the head entry. */
+// local
+/** @caps (!io !try) */
+function xaireStepMapFold(cloV: unknown, accV: unknown, entries: XaaePairList<unknown, unknown>, dsts: XaaeAnyList, isTail: boolean, st: XaaeState): unknown {
+  const e = head(entries);
+  const nfid = xaireStNfid(st);
+  const astk = xaireStAstk(st);
+  const ff = [
+    sym("fold-frame"),
+    xaireStFn(st),
+    xaireStBlk(st),
+    xaireStPc(st),
+    xaireStEnv(st),
+    xaireStCfid(st),
+    xaireStCurClo(st),
+    dsts,
+    null,
+    isTail,
+    xaireStKstk(st),
+    xaireListLen(astk),
+    cloV,
+    tail(entries)
+  ];
+  const stFold = [
+    xaireStFn(st),
+    xaireStBlk(st),
+    xaireStPc(st),
+    xaireStEnv(st),
+    cons(ff, xaireStCstk(st)),
+    xaireStKstk(st),
+    astk,
+    xaireStNgen(st),
+    xaireStDgen(st),
+    xaireStAgen(st),
+    xaireStMem(st),
+    xaireStHp(st),
+    xaireStTc(st),
+    xaireStFuel(st),
+    xaireStCyc(st),
+    xaireStData(st),
+    xaireStFmap(st),
+    xaireStChkf(st),
+    (nfid + 1n),
+    nfid,
+    xaireStAsize(st),
+    xaireStCurClo(st)
+  ];
+  return xaireExecCloCall(cloV, [accV, head(e), tail(e)], null, true, stFold);
+}
+
+/** Executes `rt_b_map_fold` / `__xa_b_map-fold`: validates closure and map before folding entries via `'fold-frame`. */
+/** @caps (!io !try) */
+export function xaireExecMapFold(vals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeState): unknown {
+  if ((!(xaireListLen(vals) === 3n))) {
+    return [null, [sym("trap"), "arity", "rt_b_map_fold expects 3 args"]];
+  } else {
+    const cloV = nth(0n, vals);
+    const initV = nth(1n, vals);
+    const mapV = nth(2n, vals);
+    const [okc, dc] = xaireDeref(cloV, xaireStDgen(st));
+    if ((okc === null)) {
+      return [null, dc];
+    } else if ((!(al_truthy(xaireTagHeadP(dc, sym("xaire-clo")))))) {
+      return [null, [sym("trap"), "type", "Expected function"]];
+    } else {
+      const [okm, dm] = xaireDerefMem(mapV, xaireStDgen(st), xaireStMem(st));
+      if ((okm === null)) {
+        return [null, dm];
+      } else if ((!mapp(dm))) {
+        return [null, [sym("trap"), "type", "Expected map\n"]];
+      } else {
+        const entries = xaireMapFoldOrigPairs(xaireMapEntries(dm), null);
+        if ((entries === null)) {
+          return xaireReturnRvals([initV], dsts, isTail, st);
+        } else {
+          return xaireStepMapFold(cloV, initV, entries, dsts, isTail, st);
+        }
       }
     }
   }
@@ -1605,6 +1714,8 @@ export function xaireExecCloCall(cloV: unknown, callArgs: XaaeAnyList, dsts: Xaa
         return xaireExecWriteStdout(bargs, dsts, isTail, st);
       } else if (al_equal(cname, "xa-try")) {
         return xaireExecXaTry(bargs, dsts, isTail, st);
+      } else if (al_equal(cname, "map-fold")) {
+        return xaireExecMapFold(bargs, dsts, isTail, st);
       } else if (al_equal(cname, "force")) {
         return xaireExecForce(bargs, dsts, isTail, st);
       } else if (al_equal(cname, "vec-set")) {
@@ -2996,6 +3107,8 @@ function xaireExecHCalls(inst: XaaeAnyList, st: XaaeState): unknown {
             return xaireExecWriteStdout(vals, dsts, null, st);
           } else if (al_equal(rname, "rt_b_xa_try")) {
             return xaireExecXaTry(vals, dsts, null, st);
+          } else if (al_equal(rname, "rt_b_map_fold")) {
+            return xaireExecMapFold(vals, dsts, null, st);
           } else if (al_equal(rname, "rt_b_force")) {
             return xaireExecForce(vals, dsts, null, st);
           } else if ((al_equal(rname, "rt_b_vec_set") ||
@@ -3444,6 +3557,8 @@ function xaireExecLConv(inst: XaaeAnyList, st: XaaeState): unknown {
       case sym("l.fsqrt"):
       case sym("l.fma"):
       case sym("l.fmsub"):
+      case sym("l.fmin"):
+      case sym("l.fmax"):
       case sym("l.cvt.i64.f64"):
       case sym("l.cvt.f64.i64"):
       case sym("l.cvt.f32.f64"):
@@ -4021,6 +4136,8 @@ function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     case sym("l.fsqrt"):
     case sym("l.fma"):
     case sym("l.fmsub"):
+    case sym("l.fmin"):
+    case sym("l.fmax"):
     case sym("l.cvt.i64.f64"):
     case sym("l.cvt.f64.i64"):
     case sym("l.cvt.f32.f64"):
@@ -4211,7 +4328,7 @@ function xaireTermRet(term: XaaeAnyList, st: XaaeState): unknown {
       } else {
         const fr = head(cstk);
         const rgs = nth(8n, fr);
-        if (al_eq(head(fr), sym("try-frame"))) {
+        if ((al_eq(head(fr), sym("try-frame")) || al_eq(head(fr), sym("fold-frame")))) {
           return xaireReturnRvals(rvals, null, true, st);
         } else {
           const [okrg, rvals1] = xaireApplyFrameRgs(rgs, rvals, dgen, mem);
@@ -4330,6 +4447,8 @@ function xaireTermTailcallRt(term: XaaeAnyList, st: XaaeState): unknown {
             return xaireExecWriteStdout(vals, null, true, st1);
           } else if (al_equal(rname, "rt_b_xa_try")) {
             return xaireExecXaTry(vals, null, true, st1);
+          } else if (al_equal(rname, "rt_b_map_fold")) {
+            return xaireExecMapFold(vals, null, true, st1);
           } else if (al_equal(rname, "rt_b_force")) {
             return xaireExecForce(vals, null, true, st1);
           } else if ((al_equal(rname, "rt_b_vec_set") ||

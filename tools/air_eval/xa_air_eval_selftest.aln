@@ -1286,7 +1286,8 @@
                 "(values 0 0 0 0)" acc)))
     acc))
 
-;; Runs self-test cases `52c.str_load_past_nul_traps` to `52d.fbip_reverse_href_pair` (2 checks), prepending each result to `acc`.
+;; Runs self-test cases `52c.str_load_past_nul_traps` to `52e.fmin_fmax_ieee_select` (3 checks), prepending each result to
+;; `acc`.
 (def- xaire-tests-12 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
   ;; 52c. i8 load past the trailing NUL byte (14 + len + 1) must still trap
   (let* ((m52c "(air-module m52c
@@ -1315,7 +1316,32 @@
                       (= (c2 val) (l.tag p2 (i 1)))
                       (= (rev val) (call.rt (sym rt_fbip_reverse) c2))
                       (ret rev))))")
-         (acc (xaire-st-check "52d.fbip_reverse_href_pair" m52d "xa_main" nil 1000 nil 'done "(2 1)" acc)))
+         (acc (xaire-st-check "52d.fbip_reverse_href_pair" m52d "xa_main" nil 1000 nil 'done "(2 1)" acc))
+         ;; 52e. l.fmin / l.fmax are the exact strict selects (a<b)?a:b / (a>b)?a:b: the second operand on equal signed
+         ;; zeros and on any NaN, with the selected NaN payload kept bit for bit.
+         (m52e "(air-module m52e
+                  (func xa_main () -> (i64 i64 i64 i64 i64 i64 i64 i64)
+                    (block entry ()
+                      (= (z1 f64) (l.fmin (f #x8000000000000000) (f 0.0)))
+                      (= (z2 f64) (l.fmin (f 0.0) (f #x8000000000000000)))
+                      (= (z3 f64) (l.fmax (f #x8000000000000000) (f 0.0)))
+                      (= (z4 f64) (l.fmax (f 0.0) (f #x8000000000000000)))
+                      (= (n1 f64) (l.fmin (f #x7ff8000000000001) (f #x7ff8000000000002)))
+                      (= (n2 f64) (l.fmax (f #x7ff8000000000001) (f 1.0)))
+                      (= (n3 f64) (l.fmin (f 1.0) (f #x7ff8000000000002)))
+                      (= (o1 f64) (l.fmax (f -1.0) (f 2.0)))
+                      (= (b1 i64) (l.bitcast i64 z1))
+                      (= (b2 i64) (l.bitcast i64 z2))
+                      (= (b3 i64) (l.bitcast i64 z3))
+                      (= (b4 i64) (l.bitcast i64 z4))
+                      (= (b5 i64) (l.bitcast i64 n1))
+                      (= (b6 i64) (l.bitcast i64 n2))
+                      (= (b7 i64) (l.bitcast i64 n3))
+                      (= (b8 i64) (l.bitcast i64 o1))
+                      (ret b1 b2 b3 b4 b5 b6 b7 b8))))")
+         (acc (xaire-st-check "52e.fmin_fmax_ieee_select" m52e "xa_main" nil 1000 nil 'done
+                "(values 0 -9223372036854775808 0 -9223372036854775808 9221120237041090562 4607182418800017408 9221120237041090562 4611686018427387904)"
+                acc)))
     acc))
 
 ;; Runs self-test cases `53a.rt_map_len_href` to `56.rt_str_nested_clo_and_raw_structs` (8 checks), prepending each result to `acc`.

@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1749,10 +1749,27 @@ pub fn xa_air_opt_kb_tag_test_p(insts: Vec<Val>, i: i64, v: Val) -> Val {
     )
 }
 
+/// Single-step abstract value of SSA operand v from its global defining instruction in valtbl/blocks (used when the
+/// local near-def window misses a cross-block definition such as a masked slice index checked in a later block).
+pub fn xa_air_opt_kb_def_av(v: Val, valtbl: Val, blocks: Val) -> Val {
+    let d = xa_air_opt_kb_def_of(v, valtbl, blocks);
+    if d.is_none() {
+        None
+    } else {
+        let op = head(d);
+        let args = xa_air_inst_args(tail(d));
+        if ((op == "l.and") || (op == "l.shr") || (op == "l.sar") || (op == "l.zext") || (op == "l.sext")) {
+            xa_air_opt_kb_xfer(op, args, HashMap::new(), HashMap::new(), HashMap::new(), valtbl)
+        } else {
+            None
+        }
+    }
+}
+
 /// True for an integer comparison insts[i] against an immediate that the near abstract value of its other operand
-/// (a mask, shift, extension or arithmetic result computed just before it, possibly through a re-tag pair) already
-/// decides, so the walk will fold it.
-pub fn xa_air_opt_kb_cmp_decided_p(opstr: Val, insts: Vec<Val>, i: i64, valtbl: Val) -> Val {
+/// (a mask, shift, extension or arithmetic result computed just before it, or its cross-block defining instruction)
+/// already decides, so the walk will fold it.
+pub fn xa_air_opt_kb_cmp_decided_p(opstr: Val, insts: Vec<Val>, i: i64, valtbl: Val, blocks: Val) -> Val {
     let args = xa_air_inst_args(al_vec_ref(insts, i));
     if pairp(args) {
         if pairp(tail(args)) {
@@ -1761,11 +1778,12 @@ pub fn xa_air_opt_kb_cmp_decided_p(opstr: Val, insts: Vec<Val>, i: i64, valtbl: 
                 let b = nth(1, args);
                 let imm_b = al_eq(xa_air_v_op_tag(b), sym("imm-i"));
                 let v = (if al_truthy(&(imm_b)) { a } else { (if al_eq(xa_air_v_op_tag(a), sym("imm-i")) { b } else { None }) });
-                let av = if (v.is_none() || al_truthy(&(xa_air_opt_kb_tag_test_p(insts, i, v)))) {
+                let av0 = if (v.is_none() || al_truthy(&(xa_air_opt_kb_tag_test_p(insts, i, v)))) {
                     None
                 } else {
                     xa_air_opt_kb_near_av(insts, i, v, valtbl, 6)
                 };
+                let av = (if ((!av0.is_none()) || v.is_none()) { av0 } else { xa_air_opt_kb_def_av(v, valtbl, blocks) });
                 let k = if av.is_none() {
                     None
                 } else {
@@ -1841,7 +1859,7 @@ pub fn xa_air_opt_kb_scan_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bl
                     al_truthy(&(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins)))) &&
                     al_truthy(&(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins))))) ||
                 (al_truthy(&(xa_air_opt_kb_cmp_op_p(opstr, c2))) &&
-                    al_truthy(&(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl)))))) {
+                    al_truthy(&(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks)))))) {
             xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, (flags | 1))
         } else {
             xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, flags)

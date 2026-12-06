@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -379,7 +379,7 @@ function xanT9cSopFields(nstr, nm, fs, acc) {
  */
 function xanT9cSopStruct(nm, fs, acc) {
   const nstr = xanT9cLc(nm);
-  return xanT9cSopFields(nstr, nm, fs, mapPut(mapPut(acc, ("make-" + nstr), nm), (nstr + "-p"), sym("bool")));
+  return xanT9cSopFields(nstr, nm, fs, xanT9cPutSymKeys(xanStructMakeSyms(nm), nm, mapPut(acc, (nstr + "-p"), sym("bool"))));
 }
 
 /** Result types of the constructor, predicate and accessors of one data variant. */
@@ -2601,6 +2601,19 @@ function xanT9cFtypeof(e, env, gt) {
   }
 }
 
+/** Homogeneous list literals supply the element type for a generic parameter `(list T)`. */
+function xanT9cListElements(xs, ty, env, gt) {
+  if ((xs === null)) {
+    return [sym("list"), ty];
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((!(al_equal(ty, xanT9cFtypeof(head(xs), env, gt))))) {
+    return null;
+  } else {
+    return xanT9cListElements(tail(xs), ty, env, gt);
+  }
+}
+
 /**
  * Return type of a call: trait methods and generics resolve through their records, known functions through their
  * declared return type or signature, container reads through their receiver, and total builtins through a table.
@@ -2637,6 +2650,13 @@ function xanT9cFtypeofCall(e, env, gt) {
     return xanT9cSigRet((xanT9cGtSmap(gt).get(hlc) ?? null), tail(e), env, gt);
   } else if (xanT9cGtRmap(gt).has(hlc)) {
     return (xanT9cGtRmap(gt).get(hlc) ?? null);
+  } else if ((al_eq(hd, sym("list")) && pairp(tail(e)))) {
+    const ty = xanT9cFtypeof(head(tail(e)), env, gt);
+    if (al_truthy(ty)) {
+      return xanT9cListElements(tail(tail(e)), ty, env, gt);
+    } else {
+      return null;
+    }
   } else if (al_truthy(xanT9cBoolOpP(hlc))) {
     return sym("bool");
   } else if (al_truthy(xanT9cIntOpP(hlc))) {
@@ -2858,6 +2878,22 @@ function xanT9cSolve(g, args, env, gt) {
   }
 }
 
+/** A map's annotation can solve a type argument without making a map a supported trait receiver. */
+function xanT9cParamEvidenceP(ty, mts) {
+  return al_or(
+    xanT9cEnvTypeP(ty, mts),
+    () => (
+      al_equal(xanT9cTyHead(ty), "map")
+        ? (
+          (xanProperListLen(ty) === 3n)
+            ? (al_truthy(xanT9cEnvTypeP(nth(1n, ty), mts)) ? xanT9cEnvTypeP(nth(2n, ty), mts) : null)
+            : null
+        )
+        : null
+    )
+  );
+}
+
 /**
  * Type environment of a typed or refined parameter list, holding the modelled types and the containers of
  * modelled types resolution can read an element back out of.
@@ -2868,7 +2904,7 @@ function xanT9cParamEnv(ps, env, mts) {
   } else {
     const p = head(ps);
     const pty = xanT9cParamType(p);
-    return xanT9cParamEnv(tail(ps), (((!(pty === null)) && al_truthy(xanT9cEnvTypeP(pty, mts))) ? mapPut(env, xanT9cLc(head(p)), pty) : ((pairp(p) && symbolp(head(p))) ? mapDel(env, xanT9cLc(head(p))) : (symbolp(p) ? mapDel(env, xanT9cLc(p)) : env))), mts);
+    return xanT9cParamEnv(tail(ps), (((!(pty === null)) && al_truthy(xanT9cParamEvidenceP(pty, mts))) ? mapPut(env, xanT9cLc(head(p)), pty) : ((pairp(p) && symbolp(head(p))) ? mapDel(env, xanT9cLc(head(p))) : (symbolp(p) ? mapDel(env, xanT9cLc(p)) : env))), mts);
   }
 }
 
@@ -3264,6 +3300,17 @@ function xanT9cTvsOf(e, tvenv, gt) {
       } else {
         return xanT9cTvsGenRet(al_at(sig, 1n), tail(e), rtvs, tvenv, gt, null);
       }
+    } else if (((!tvenv.has(hlc)) &&
+      xanT9cGtRmap(gt).has(hlc) &&
+      al_truthy((() => {
+        const rty = (xanT9cGtRmap(gt).get(hlc) ?? null);
+        return (al_bool((!(rty === null))) && al_bool((!al_truthy(xanT9cDynamicAnnP(rty)))));
+      })()))) {
+      return null;
+    } else if (((al_equal(hlc, "get") || al_equal(hlc, "map-get")) &&
+      (!tvenv.has(hlc)) &&
+      (!xanT9cGtRmap(gt).has(hlc)))) {
+      return null;
     } else if ((al_truthy(xanT9cPolyScalarBuiltinP(hlc)) && (!tvenv.has(hlc)) && (!xanT9cGtRmap(gt).has(hlc)))) {
       return null;
     } else {
@@ -3277,16 +3324,7 @@ function xanT9cTvsOf(e, tvenv, gt) {
  * caller type variable.
  */
 function xanT9cPolyScalarBuiltinP(hlc) {
-  return (
-    al_equal(hlc, "len") ||
-    (
-      al_equal(hlc, "null") ||
-      (
-        al_equal(hlc, "not") ||
-        (al_equal(hlc, "equal") || (al_equal(hlc, "eq") || al_equal(hlc, "str")))
-      )
-    )
-  );
+  return al_or(xat9LengthP(hlc), () => al_or(xat9PredicateP(hlc), () => al_equal(hlc, "str")));
 }
 
 /** True when every caller type variable in `tvs` declares trait `trlc` in `cmap`. */
@@ -3325,8 +3363,8 @@ function xanT9cTvsBounds(ptvs, gCmap, acc) {
 
 /**
  * Verify that every argument carrying a caller type variable satisfies all trait bounds of the callee generic,
- * at a bare type-variable parameter and at a container of them alike: passing `(list a)` where the callee
- * declares `(list b)` with a bound demands that bound of `a`, which is what the compiler's template copy checks.
+ * at a bare type-variable parameter and at a container of them alike, and reject a caller type variable passed
+ * at a concrete (non-`any`) parameter that mentions no callee type variable.
  */
 function xanT9cCheckGenArgs(ps, args, g, tvenv, cmap, gt, ctx) {
   if (((ps === null) || (args === null))) {
@@ -3335,7 +3373,18 @@ function xanT9cCheckGenArgs(ps, args, g, tvenv, cmap, gt, ctx) {
     const pty = xanT9cParamType(head(ps));
     const ptvs = xanT9cTyTvs(pty, al_at(g, 2n), null);
     if ((ptvs === null)) {
-      return xanT9cCheckGenArgs(tail(ps), tail(args), g, tvenv, cmap, gt, ctx);
+      const epty = xat9ExpandAnn(pty, al_at(gt, 11n), new Map());
+      if (((!(pty === null)) &&
+        (!al_truthy(xanT9cDynamicAnnP(epty))) &&
+        (!(xanT9cTvsOf(head(args), tvenv, gt) === null)) &&
+        (!(al_truthy(xanT9cArgMixedOkP(epty, head(args), tvenv, gt)))))) {
+        return xanErrCat(
+          "Unconstrained call to constrained generic ",
+          (al_str(al_at(g, 1n)) + (" (caller type variable at concrete parameter) in " + ctx))
+        );
+      } else {
+        return xanT9cCheckGenArgs(tail(ps), tail(args), g, tvenv, cmap, gt, ctx);
+      }
     } else {
       const argTvs = xanT9cTvsOf(head(args), tvenv, gt);
       const gCmap = xanT9cCmap(al_at(g, 2n), al_at(g, 3n), new Map());
@@ -3524,13 +3573,36 @@ function xanT9cRwTraitCall(e, env, tvenv, cmap, gt, ctx) {
 /**
  * Every argument at a parameter the trait declares at its own type variable is a receiver: each must carry
  * the same modelled type and the same trait constraint, so one impl is selected for all of them exactly as
- * the compiler's own check copy demands.
+ * the compiler's own check copy demands. Non-receiver parameters declaring a concrete (non-`any`) type reject
+ * arguments carrying a caller type variable.
  */
 function xanT9cCheckRecvArgs(ps, args, tvlc, rty, trlc, env, tvenv, cmap, gt, what) {
   if (((ps === null) || (args === null))) {
     return cons(true, null);
   } else if ((!(symbolp(xanT9cParamType(head(ps))) && al_equal(xanT9cLc(xanT9cParamType(head(ps))), tvlc)))) {
-    return xanT9cCheckRecvArgs(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what);
+    const pty = xanT9cParamType(head(ps));
+    const argTvs = xanT9cTvsOf(head(args), tvenv, gt);
+    if (((!(pty === null)) && (!(xanT9cTyTvs(pty, [stringToSymbol(tvlc)], null) === null)))) {
+      if ((!(al_truthy(xanT9cTvsHaveTraitP(argTvs, trlc, cmap))))) {
+        return xanErrCat("Unconstrained trait method call: ", what);
+      } else {
+        return xanT9cCheckRecvArgs(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what);
+      }
+    } else if (((!(pty === null)) &&
+      al_truthy((() => {
+        const epty = xat9ExpandAnn(pty, al_at(gt, 11n), new Map());
+        return (
+          al_bool((!al_truthy(xanT9cDynamicAnnP(epty)))) &&
+          (
+            al_bool((!(argTvs === null))) &&
+            al_bool((!(al_truthy(xanT9cArgMixedOkP(epty, head(args), tvenv, gt)))))
+          )
+        );
+      })()))) {
+      return xanErrCat("Unconstrained trait method call (caller type variable at concrete parameter): ", what);
+    } else {
+      return xanT9cCheckRecvArgs(tail(ps), tail(args), tvlc, rty, trlc, env, tvenv, cmap, gt, what);
+    }
   } else if ((!(al_truthy(xanT9cTvsHaveTraitP(xanT9cTvsOf(head(args), tvenv, gt), trlc, cmap))))) {
     return xanErrCat("Unconstrained trait method call: ", what);
   } else if ((!(al_truthy((() => {
@@ -3777,7 +3849,9 @@ function xanT9cMaskGt(gt, hdr) {
       al_at(gt, 6n),
       al_at(gt, 7n),
       xanT9cMaskMts(tail(hdr), xanT9cGtMts(gt)),
-      al_at(gt, 9n)
+      al_at(gt, 9n),
+      al_at(gt, 10n),
+      al_at(gt, 11n)
     ];
   }
 }
@@ -3807,7 +3881,7 @@ function xanT9cEmitLoop(forms, gt, acc) {
       al_truthy(xanT9cConstrainedHdrP(head(tail(f)))))) {
       const g = (xanT9cGtGmap(gt).get(xanT9cLc(xanT9cHdrName(head(tail(f))))) ?? null);
       return xanLetOk(
-        (is(xanT9cEmitInsts(g, (xanT9cGtImap(gt).get(xanT9cLc(al_at(g, 1n))) ?? null), gt, null)))(),
+        (_raw(xanT9cCheckGenericRaw(g, gt)))(is(xanT9cEmitInsts(g, (xanT9cGtImap(gt).get(xanT9cLc(al_at(g, 1n))) ?? null), gt, null))),
         xanT9cEmitLoop(tail(forms), gt, xanRevAppend(is, acc))
       );
     } else if ((al_truthy(xanDefHeadP(head(f))) &&
@@ -3977,11 +4051,30 @@ function xanT9cDesugar(forms0) {
                       im(xanT9cBuildImap(mapKeys(gmap), gmap, impltypes, new Map(), xanT9cRmapSops(mapKeys(sops), sops, xanT9cRmapImpls(mapKeys(implmeth), implmeth, xanT9cRmapDefs(mapKeys(defret), defret, new Map()))), 0n, mts))
                     ),
                     (() => {
-                      const gt = [traits, mmap, implset, implmeth, impltypes, gmap, tail(im), head(im), mts, smap];
-                      return xanLetOk(
-                        (main(xanT9cEmitLoop(forms, gt, null)))(gen(xanT9cEmitGeninsts(geninsts, gt, null))),
-                        cons(true, xanAppendFast(gen, main))
-                      );
+                      const tsigs = xat9Signatures(forms, new Map());
+                      const aerr = xat9AliasError(tsigs);
+                      if (al_truthy(aerr)) {
+                        return cons(null, aerr);
+                      } else {
+                        const gt = [
+                          traits,
+                          mmap,
+                          implset,
+                          implmeth,
+                          impltypes,
+                          gmap,
+                          tail(im),
+                          head(im),
+                          mts,
+                          smap,
+                          xanT9cPmap(forms, new Map()),
+                          tsigs
+                        ];
+                        return xanLetOk(
+                          (main(xanT9cEmitLoop(forms, gt, null)))(gen(xanT9cEmitGeninsts(geninsts, gt, null))),
+                          cons(true, xanAppendFast(gen, main))
+                        );
+                      }
                     })()
                   );
                 })()

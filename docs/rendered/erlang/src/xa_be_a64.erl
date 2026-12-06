@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 119 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 121 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_sym/1, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs_loop/2, xa_be_a64_join_errs/1, xa_be_a64_hex_digit/1, xa_be_a64_parse_hex_loop/4, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_float_special_bits/1, xa_be_a64_norm_qval_push_vec/4, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_clo_lbl/2, xa_be_a64_fn_arity/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_fx_ones_len/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_data_form_p/1, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_data_seg_layout/2, xa_be_a64_emit_elf/3, xa_be_a64_obj_opt/3, xa_be_a64_obj_ext_set/2, xa_be_a64_obj_bss_map/2, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_emit_obj_bundle/7]).
+-export([xa_be_a64_fixnum_fits/1, xa_be_a64_i32_fits/1, xa_be_a64_align_up/2, xa_be_a64_max2/2, xa_be_a64_op_sym/1, xa_be_a64_op_str/1, xa_be_a64_in_list_p/2, xa_be_a64_join_errs_loop/2, xa_be_a64_join_errs/1, xa_be_a64_hex_digit/1, xa_be_a64_parse_hex_loop/4, xa_be_a64_u64_to_i64/1, xa_be_a64_parse_hex_i64/1, xa_be_a64_float_special_bits/1, xa_be_a64_norm_qval_push_vec/4, xa_be_a64_norm_qval_map_alist/3, xa_be_a64_norm_qval_loop/2, xa_be_a64_norm_qval_take/4, xa_be_a64_norm_qval/1, xa_be_a64_fn_lbl/2, xa_be_a64_clo_lbl/2, xa_be_a64_fn_arity/2, xa_be_a64_vec_to_list_loop/4, xa_be_a64_vec_to_list/1, xa_be_a64_cc_code/1, xa_be_a64_invert_cc/1, xa_be_a64_chk_reg31/2, xa_be_a64_chk_u/3, xa_be_a64_chk_s/4, xa_be_a64_u32/1, xa_be_a64_movw_word/4, xa_be_a64_dproc2_word/4, xa_be_a64_dproc2_sh_word/5, xa_be_a64_dproc3_word/5, xa_be_a64_imm12_word/4, xa_be_a64_bitm_word/6, xa_be_a64_ldst_unscaled_word/4, xa_be_a64_ldst_reg_word/5, xa_be_a64_ldst_scaled_word/5, xa_be_a64_pair_word/5, xa_be_a64_v_arr_bits/2, xa_be_a64_v_fp_arr_bits/1, xa_be_a64_v_arr_ebits/1, xa_be_a64_v_across_bits/1, xa_be_a64_v_shr_word/5, xa_be_a64_v_imm5/2, xa_be_a64_v_copy_word/5, xa_be_a64_lookup_lbl/3, xa_be_a64_adrp_words_addr/3, xa_be_a64_adrp_words/4, xa_be_a64_adrp_add_words_addr/4, xa_be_a64_adrp_add_words/5, xa_be_a64_adrp_ldr_words_addr/3, xa_be_a64_adrp_ldr_words/4, xa_be_a64_adrp_str_words_addr/4, xa_be_a64_adrp_str_words/5, xa_be_a64_branch_delta_word/3, xa_be_a64_branch_word/4, xa_be_a64_bcond_word/4, xa_be_a64_bcond_far_words/4, xa_be_a64_cbz_word/5, xa_be_a64_cbz_far_words/5, xa_be_a64_tbz_word/6, xa_be_a64_tbz_far_words/6, xa_be_a64_inst_word/3, xa_be_a64_u64_chunks/1, xa_be_a64_count_eq/3, xa_be_a64_emit_imm64_movk_loop/6, xa_be_a64_emit_imm64_onto/3, xa_be_a64_fx_ctz_shift/2, xa_be_a64_fx_ones_len/2, xa_be_a64_encode_bm_u32/1, xa_be_a64_encode_bm_neg32/1, xa_be_a64_bitmask_match_loop/2, xa_be_a64_count_ones_u64/2, xa_be_a64_encode_bitmask_sub_one/4, xa_be_a64_encode_bitmask_sub/2, xa_be_a64_encode_bitmask/1, xa_be_a64_bm0_op/1, xa_be_a64_emit_bitm_op_onto/7, xa_be_a64_emit_add_off_onto/5, xa_be_a64_ld_unscaled_op/1, xa_be_a64_st_unscaled_op/1, xa_be_a64_ld_scaled_op/1, xa_be_a64_st_scaled_op/1, xa_be_a64_wk_scale/1, xa_be_a64_off_direct_p/2, xa_be_a64_emit_load_off_onto/6, xa_be_a64_emit_store_off_onto/6, xa_be_a64_align_pad/2, xa_be_a64_data_form_p/1, xa_be_a64_bind_pending/4, xa_be_a64_form_size/2, xa_be_a64_layout_loop/5, xa_be_a64_widen_bcond_loop/6, xa_be_a64_has_oob_tbz_p/4, xa_be_a64_layout_code_fixpoint/3, xa_be_a64_encode_loop_ex/6, xa_be_a64_encode_loop/5, xa_be_a64_push_ehdr/3, xa_be_a64_push_phdr/7, xa_be_a64_data_seg_layout/2, xa_be_a64_emit_elf/3, xa_be_a64_obj_opt/3, xa_be_a64_obj_ext_set/2, xa_be_a64_obj_bss_map/2, xa_be_a64_obj_sym_kind/5, xa_be_a64_obj_ldst_info/2, xa_be_a64_obj_collect_defs/6, xa_be_a64_obj_collect_bss_defs/3, xa_be_a64_obj_resolve_globals/5, xa_be_a64_obj_encode_code/10, xa_be_a64_obj_encode_data/8, xa_be_a64_emit_obj_bundle/7]).
 -export_type([xa_be_a64_str_list/0, xa_be_a64_i64_list/0, xa_be_a64_i64_pair/0, xa_be_a64_slot_map/0, xa_be_a64_reg_off_list/0, xa_be_a64_reg_pair_list/0, xa_be_a64_alist/2]).
 
 %% List of AArch64 register names, labels, or symbol strings.
@@ -998,6 +998,7 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'fsqrt-d' -> xa_be_a64_dproc2_word(509722624, A1, A2, 0);
         'fmadd-d' -> xa_be_a64_dproc3_word(524288000, A1, A2, A3, A4);
         'fcmp-d' -> xa_be_a64_dproc2_word(509616128, 0, A1, A2);
+        'fcsel-d' -> xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, A1, A2, A3) bor al_wrap((xa_be_a64_cc_code(A4) bsl 12))));
         'fmov-dd' -> xa_be_a64_dproc2_word(509624320, A1, A2, 0);
         'fmov-dx' -> xa_be_a64_dproc2_word(2657550336, A1, A2, 0);
         'fmov-xd' -> xa_be_a64_dproc2_word(2657484800, A1, A2, 0);
@@ -1018,10 +1019,12 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'cnt-8b' -> xa_be_a64_dproc2_word(237000704, A1, A2, 0);
         'addv-8b' -> xa_be_a64_dproc2_word(238139392, A1, A2, 0);
         'v-add' -> xa_be_a64_dproc2_word((237011968 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
+        'v-sub' -> xa_be_a64_dproc2_word((773882880 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
         'v-mul' -> xa_be_a64_dproc2_word((237018112 bor xa_be_a64_v_arr_bits(A1, nil)), A2, A3, A4);
         'v-mla' -> xa_be_a64_dproc2_word((237016064 bor xa_be_a64_v_arr_bits(A1, nil)), A2, A3, A4);
         'v-cmeq' -> xa_be_a64_dproc2_word((773884928 bor xa_be_a64_v_arr_bits(A1, true)), A2, A3, A4);
         'v-fadd' -> xa_be_a64_dproc2_word((237032448 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
+        'v-fsub' -> xa_be_a64_dproc2_word((245421056 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         'v-fmul' -> xa_be_a64_dproc2_word((773905408 bor xa_be_a64_v_fp_arr_bits(A1)), A2, A3, A4);
         _ -> xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4)
     end.
@@ -1045,6 +1048,30 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
             A3,
             A4
         );
+        'v-and' -> xa_be_a64_dproc2_word(
+            (236985344 bor case A1 of
+                b8 -> 0;
+                b16 -> 1073741824;
+                _ -> error("Invalid AArch64 NEON and arrangement")
+            end),
+            A2,
+            A3,
+            A4
+        );
+        'v-eor' -> case is_number(A1) of
+            true -> xa_be_a64_dproc2_word(1847598080, A1, A2, A3);
+            false ->
+                xa_be_a64_dproc2_word(
+                    (773856256 bor case A1 of
+                        b8 -> 0;
+                        b16 -> 1073741824;
+                        _ -> error("Invalid AArch64 NEON eor arrangement")
+                    end),
+                    A2,
+                    A3,
+                    A4
+                )
+        end;
         'v-mov' -> xa_be_a64_dproc2_word(1319115776, A1, A2, A2);
         'v-fcvtl' -> xa_be_a64_dproc2_word(241268736, A1, A2, 0);
         'v-fcvtl2' -> xa_be_a64_dproc2_word(1315010560, A1, A2, 0);
@@ -1070,6 +1097,7 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-smov-h' -> xa_be_a64_v_copy_word(1308634112, 16, A1, A2, A3);
         'v-smov-s' -> xa_be_a64_v_copy_word(1308634112, 32, A1, A2, A3);
         'v-movi0' -> xa_be_a64_u32((1862329344 bor xa_be_a64_chk_reg31(A1, "rd")));
+        'fmov-di' -> xa_be_a64_u32((509612032 bor (al_wrap((xa_be_a64_chk_u(A2, 255, "fmov imm8") bsl 13)) bor xa_be_a64_chk_reg31(A1, "rd"))));
         'ldr-rq' -> xa_be_a64_ldst_reg_word(1021339648, A1, A2, A3, A4);
         'str-rq' -> xa_be_a64_ldst_reg_word(1017145344, A1, A2, A3, A4);
         'casal-x' -> xa_be_a64_dproc2_word(3370187776, A2, A3, A1);
@@ -1099,6 +1127,19 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-sha256h2' -> xa_be_a64_dproc2_word(1577078784, A1, A2, A3);
         'v-sha256su0' -> xa_be_a64_dproc2_word(1579689984, A1, A2, 0);
         'v-sha256su1' -> xa_be_a64_dproc2_word(1577082880, A1, A2, A3);
+        'v-aese' -> xa_be_a64_dproc2_word(1311262720, A1, A2, 0);
+        'v-aesmc' -> xa_be_a64_dproc2_word(1311270912, A1, A2, 0);
+        'v-pmull' -> xa_be_a64_dproc2_word(249618432, A1, A2, A3);
+        'v-pmull2' -> xa_be_a64_dproc2_word(1323360256, A1, A2, A3);
+        'v-ext' -> xa_be_a64_dproc2_word(
+            (1845493760 bor al_wrap((xa_be_a64_chk_u(A4, 15, "ext imm4") bsl 11))),
+            A1,
+            A2,
+            A3
+        );
+        'v-rbit' -> xa_be_a64_dproc2_word(1851807744, A1, A2, 0);
+        'v-zip1-d' -> xa_be_a64_dproc2_word(1321220096, A1, A2, A3);
+        'v-ins-s' -> xa_be_a64_v_copy_word(1308630016, 32, A1, A2, A3);
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 
@@ -1747,11 +1788,20 @@ xa_be_a64_data_form_p(Op) ->
     ((Op =:= lbl) orelse
         (Op =:= align8) orelse
         (Op =:= align16) orelse
+        (Op =:= align32) orelse
         (Op =:= u64) orelse
         (Op =:= 'u64-lbl') orelse
         (Op =:= addr) orelse
         (Op =:= bytes) orelse
         (Op =:= zeros)).
+
+%% Push `n` AArch64 `nop` (`0xd503201f`) 4-byte chunks onto `acc` (in reverse order).
+% local
+xa_be_a64_push_nops_enc(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xa_be_a64_push_nops_enc(al_wrap((N - 1)), al_cons(xa_pk_u32(3573751839), Acc))
+    end.
 
 %% Bind queued label names to a virtual address and code/data flag, rejecting duplicate definitions.
 xa_be_a64_bind_pending(Pending, Vaddr, CodeP, Lbls) ->
@@ -1772,6 +1822,7 @@ xa_be_a64_form_size(Form, Pos) ->
         lbl -> 0;
         align8 -> xa_be_a64_align_pad(Pos, 8);
         align16 -> xa_be_a64_align_pad(Pos, 16);
+        align32 -> xa_be_a64_align_pad(Pos, 32);
         AlCase_1 when AlCase_1 =:= u64; AlCase_1 =:= 'u64-lbl'; AlCase_1 =:= addr -> 8;
         bytes -> al_len(al_nth(1, Form));
         zeros -> Cnt = al_nth(1, Form),
@@ -1796,11 +1847,14 @@ end);
             Op = al_car(Form),
             case Op of
                 lbl -> xa_be_a64_layout_loop(al_cdr(Forms), Pos, Vbase, al_cons(al_car(al_cdr(Form)), Pending), Lbls);
-                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16 -> Pad = xa_be_a64_align_pad(
+                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
                     Pos,
-                    case (Op =:= align16) of
-                        true -> 16;
-                        false -> 8
+                    case (Op =:= align32) of
+                        true -> 32;
+                        false -> case (Op =:= align16) of
+                            true -> 16;
+                            false -> 8
+                        end
                     end
                 ),
                 xa_be_a64_layout_loop(al_cdr(Forms), al_wrap((Pos + Pad)), Vbase, Pending, Lbls);
@@ -1923,83 +1977,132 @@ xa_be_a64_layout_code_fixpoint(Forms, StartPos, Vbase) ->
         end
     end.
 
-%% Pass-2 encoder converting laid-out code or data forms into packed little-endian byte chunks.
-xa_be_a64_encode_loop(Forms, Pos, Vbase, Lbls, Acc) ->
+%% Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
+%% Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+xa_be_a64_encode_loop_ex(Forms, Pos, Vbase, Lbls, CodeP, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
         false ->
             Form = al_car(Forms),
             Op = al_car(Form),
             case Op of
-                lbl -> xa_be_a64_encode_loop(al_cdr(Forms), Pos, Vbase, Lbls, Acc);
-                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16 -> Pad = xa_be_a64_align_pad(
+                lbl -> xa_be_a64_encode_loop_ex(al_cdr(Forms), Pos, Vbase, Lbls, CodeP, Acc);
+                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
                     Pos,
-                    case (Op =:= align16) of
-                        true -> 16;
-                        false -> 8
+                    case (Op =:= align32) of
+                        true -> 32;
+                        false -> case (Op =:= align16) of
+                            true -> 16;
+                            false -> 8
+                        end
                     end
                 ),
-                xa_be_a64_encode_loop(al_cdr(Forms), (Pos + Pad), Vbase, Lbls, xa_push_zeros_raw(Pad, Acc));
+                xa_be_a64_encode_loop_ex(
+                    al_cdr(Forms),
+                    (Pos + Pad),
+                    Vbase,
+                    Lbls,
+                    CodeP,
+                    case (al_truthy(CodeP) andalso (Op =:= align32) andalso ((Pad band 3) =:= 0)) of
+                        true -> xa_be_a64_push_nops_enc((Pad bsr 2), Acc);
+                        false -> xa_push_zeros_raw(Pad, Acc)
+                    end
+                );
                 zeros -> Cnt = al_nth(1, Form),
                 case (Cnt > 0) of
-                    true -> xa_be_a64_encode_loop(al_cdr(Forms), (Pos + Cnt), Vbase, Lbls, xa_push_zeros_raw(Cnt, Acc));
-                    false -> xa_be_a64_encode_loop(al_cdr(Forms), Pos, Vbase, Lbls, Acc)
+                    true ->
+                        xa_be_a64_encode_loop_ex(
+                            al_cdr(Forms),
+                            (Pos + Cnt),
+                            Vbase,
+                            Lbls,
+                            CodeP,
+                            xa_push_zeros_raw(Cnt, Acc)
+                        );
+                    false -> xa_be_a64_encode_loop_ex(al_cdr(Forms), Pos, Vbase, Lbls, CodeP, Acc)
                 end;
                 bytes -> S = al_nth(1, Form),
-                xa_be_a64_encode_loop(al_cdr(Forms), (Pos + al_len(S)), Vbase, Lbls, xa_push_ascii_raw(S, Acc));
-                u64 -> xa_be_a64_encode_loop(al_cdr(Forms), (Pos + 8), Vbase, Lbls, xa_push_u64_raw(al_nth(1, Form), Acc));
+                xa_be_a64_encode_loop_ex(
+                    al_cdr(Forms),
+                    (Pos + al_len(S)),
+                    Vbase,
+                    Lbls,
+                    CodeP,
+                    xa_push_ascii_raw(S, Acc)
+                );
+                u64 -> xa_be_a64_encode_loop_ex(
+                    al_cdr(Forms),
+                    (Pos + 8),
+                    Vbase,
+                    Lbls,
+                    CodeP,
+                    xa_push_u64_raw(al_nth(1, Form), Acc)
+                );
                 AlCase_2 when AlCase_2 =:= 'u64-lbl'; AlCase_2 =:= addr -> Tgt = xa_be_a64_lookup_lbl(al_nth(1, Form), Lbls, nil),
                 Addend = case (xa_list_len(Form) >= 3) of
                     true -> al_nth(2, Form);
                     false -> 0
                 end,
-                xa_be_a64_encode_loop(al_cdr(Forms), (Pos + 8), Vbase, Lbls, xa_push_u64_raw((Tgt + Addend), Acc));
-                'adr-lbl' -> Ws = xa_be_a64_adrp_words(al_nth(1, Form), al_nth(2, Form), (Vbase + Pos), Lbls),
-                xa_be_a64_encode_loop(
+                xa_be_a64_encode_loop_ex(
                     al_cdr(Forms),
                     (Pos + 8),
                     Vbase,
                     Lbls,
+                    CodeP,
+                    xa_push_u64_raw((Tgt + Addend), Acc)
+                );
+                'adr-lbl' -> Ws = xa_be_a64_adrp_words(al_nth(1, Form), al_nth(2, Form), (Vbase + Pos), Lbls),
+                xa_be_a64_encode_loop_ex(
+                    al_cdr(Forms),
+                    (Pos + 8),
+                    Vbase,
+                    Lbls,
+                    CodeP,
                     [xa_pk_u32(al_cdr(Ws)) | al_cons(xa_pk_u32(al_car(Ws)), Acc)]
                 );
                 'adr-lbl-add' -> Ws_1 = xa_be_a64_adrp_add_words(al_nth(1, Form), al_nth(2, Form), al_nth(3, Form), (Vbase + Pos), Lbls),
-                xa_be_a64_encode_loop(
+                xa_be_a64_encode_loop_ex(
                     al_cdr(Forms),
                     (Pos + 8),
                     Vbase,
                     Lbls,
+                    CodeP,
                     [xa_pk_u32(al_cdr(Ws_1)) | al_cons(xa_pk_u32(al_car(Ws_1)), Acc)]
                 );
                 'adr-ldr-x' -> Ws_2 = xa_be_a64_adrp_ldr_words(al_nth(1, Form), al_nth(2, Form), (Vbase + Pos), Lbls),
-                xa_be_a64_encode_loop(
+                xa_be_a64_encode_loop_ex(
                     al_cdr(Forms),
                     (Pos + 8),
                     Vbase,
                     Lbls,
+                    CodeP,
                     [xa_pk_u32(al_cdr(Ws_2)) | al_cons(xa_pk_u32(al_car(Ws_2)), Acc)]
                 );
                 'adr-str-x' -> Ws_3 = xa_be_a64_adrp_str_words(al_nth(1, Form), al_nth(2, Form), al_nth(3, Form), (Vbase + Pos), Lbls),
-                xa_be_a64_encode_loop(
+                xa_be_a64_encode_loop_ex(
                     al_cdr(Forms),
                     (Pos + 8),
                     Vbase,
                     Lbls,
+                    CodeP,
                     [xa_pk_u32(al_cdr(Ws_3)) | al_cons(xa_pk_u32(al_car(Ws_3)), Acc)]
                 );
                 'bcond-far' -> Ws_4 = xa_be_a64_bcond_far_words(al_nth(1, Form), al_nth(2, Form), (Vbase + Pos), Lbls),
-                xa_be_a64_encode_loop(
+                xa_be_a64_encode_loop_ex(
                     al_cdr(Forms),
                     (Pos + 8),
                     Vbase,
                     Lbls,
+                    CodeP,
                     [xa_pk_u32(al_cdr(Ws_4)) | al_cons(xa_pk_u32(al_car(Ws_4)), Acc)]
                 );
                 AlCase_3 when AlCase_3 =:= 'cbz-far'; AlCase_3 =:= 'cbnz-far' -> Ws_5 = xa_be_a64_cbz_far_words((Op =:= 'cbnz-far'), al_nth(1, Form), al_nth(2, Form), (Vbase + Pos), Lbls),
-                xa_be_a64_encode_loop(
+                xa_be_a64_encode_loop_ex(
                     al_cdr(Forms),
                     (Pos + 8),
                     Vbase,
                     Lbls,
+                    CodeP,
                     [xa_pk_u32(al_cdr(Ws_5)) | al_cons(xa_pk_u32(al_car(Ws_5)), Acc)]
                 );
                 AlCase_4 when AlCase_4 =:= 'tbz-far'; AlCase_4 =:= 'tbnz-far' -> Ws_6 = xa_be_a64_tbz_far_words(
@@ -2010,17 +2113,22 @@ xa_be_a64_encode_loop(Forms, Pos, Vbase, Lbls, Acc) ->
                     (Vbase + Pos),
                     Lbls
                 ),
-                xa_be_a64_encode_loop(
+                xa_be_a64_encode_loop_ex(
                     al_cdr(Forms),
                     (Pos + 8),
                     Vbase,
                     Lbls,
+                    CodeP,
                     [xa_pk_u32(al_cdr(Ws_6)) | al_cons(xa_pk_u32(al_car(Ws_6)), Acc)]
                 );
                 _ -> W = xa_be_a64_inst_word(Form, (Vbase + Pos), Lbls),
-                xa_be_a64_encode_loop(al_cdr(Forms), (Pos + 4), Vbase, Lbls, al_cons(xa_pk_u32(W), Acc))
+                xa_be_a64_encode_loop_ex(al_cdr(Forms), (Pos + 4), Vbase, Lbls, CodeP, al_cons(xa_pk_u32(W), Acc))
             end
     end.
+
+%% Pass-2 code encoder converting laid-out code forms into packed little-endian byte chunks.
+xa_be_a64_encode_loop(Forms, Pos, Vbase, Lbls, Acc) ->
+    xa_be_a64_encode_loop_ex(Forms, Pos, Vbase, Lbls, true, Acc).
 
 %% Emit the 64-byte ELF64 executable header for Linux AArch64 (`e_machine = EM_AARCH64 = 183`).
 xa_be_a64_push_ehdr(Entry, Phnum, Acc) ->
@@ -2059,11 +2167,11 @@ xa_be_a64_data_seg_layout(CodeEnd, Vbase) ->
     al_cons(Off, ((Vbase + xa_be_a64_align_up(CodeEnd, 65536)) + (Off band 65535))).
 
 %% Two-segment static Linux AArch64 ELF64 writer:
-%% Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
+%% Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 %% Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 xa_be_a64_emit_elf(CodeForms, DataForms, BssSize) ->
     Vbase = 4194304,
-    CodeOff = 176,
+    CodeOff = xa_elf_code_off(),
     Cinfo = xa_be_a64_layout_code_fixpoint(CodeForms, CodeOff, Vbase),
     CodeEnd = al_nth(0, Cinfo),
     Tbl1 = al_nth(1, Cinfo),
@@ -2082,10 +2190,11 @@ xa_be_a64_emit_elf(CodeForms, DataForms, BssSize) ->
     R0 = xa_be_a64_push_ehdr(Entry, 2, nil),
     R1 = xa_be_a64_push_phdr(5, 0, Vbase, CodeEnd, CodeEnd, 65536, R0),
     R2 = xa_be_a64_push_phdr(6, DataOff, DataVaddr, DataSz, Dmemsz, 65536, R1),
-    R3 = xa_be_a64_encode_loop(Wcode, CodeOff, Vbase, Tbl3, R2),
+    R2p = xa_push_zeros_raw(xa_elf_hdr_pad(CodeOff, 176), R2),
+    R3 = xa_be_a64_encode_loop(Wcode, CodeOff, Vbase, Tbl3, R2p),
     Gap = (DataOff - CodeEnd),
     R4 = xa_push_zeros_raw(Gap, R3),
-    R5 = xa_be_a64_encode_loop(DataForms, 0, DataVaddr, Tbl3, R4),
+    R5 = xa_be_a64_encode_loop_ex(DataForms, 0, DataVaddr, Tbl3, nil, R4),
     TotBytes = (DataOff + DataSz),
     al_cons(TotBytes, lists:reverse(R5)).
 
@@ -2290,18 +2399,24 @@ xa_be_a64_obj_encode_code_loop(Forms, Pos, Oenv, BytesAcc, TrelsAcc, ExtSt) ->
                 false ->
                     case Op of
                         lbl -> xa_be_a64_obj_encode_code_loop(al_cdr(Forms), Pos, Oenv, BytesAcc, TrelsAcc, ExtSt);
-                        AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16 -> Pad = xa_be_a64_align_pad(
+                        AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
                             Pos,
-                            case (Op =:= align16) of
-                                true -> 16;
-                                false -> 8
+                            case (Op =:= align32) of
+                                true -> 32;
+                                false -> case (Op =:= align16) of
+                                    true -> 16;
+                                    false -> 8
+                                end
                             end
                         ),
                         xa_be_a64_obj_encode_code_loop(
                             al_cdr(Forms),
                             al_wrap((Pos + Pad)),
                             Oenv,
-                            xa_push_zeros_raw(Pad, BytesAcc),
+                            case ((Op =:= align32) andalso ((Pad band 3) =:= 0)) of
+                                true -> xa_be_a64_push_nops_enc((Pad bsr 2), BytesAcc);
+                                false -> xa_push_zeros_raw(Pad, BytesAcc)
+                            end,
                             TrelsAcc,
                             ExtSt
                         );
@@ -2540,11 +2655,14 @@ xa_be_a64_obj_encode_data(Forms, Pos, TextLbls, DataLbls, BssLbls, ExtSet, Bytes
                     BytesAcc,
                     DrelsAcc
                 );
-                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16 -> Pad = xa_be_a64_align_pad(
+                AlCase_1 when AlCase_1 =:= align8; AlCase_1 =:= align16; AlCase_1 =:= align32 -> Pad = xa_be_a64_align_pad(
                     Pos,
-                    case (Op =:= align16) of
-                        true -> 16;
-                        false -> 8
+                    case (Op =:= align32) of
+                        true -> 32;
+                        false -> case (Op =:= align16) of
+                            true -> 16;
+                            false -> 8
+                        end
                     end
                 ),
                 xa_be_a64_obj_encode_data(

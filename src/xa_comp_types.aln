@@ -1128,7 +1128,8 @@
             (and (equal argc 2)
               (or (equal hn "map-merge")
                   (and (equal idx 0) (xa-str-in hn "map-get" "get" "map-has" "map-del" "del"))))
-            (and (equal argc 3) (equal idx 0) (xa-str-in hn "map-put" "map-get-or" "get-or")))
+            (and (equal argc 3) (equal idx 0) (xa-str-in hn "map-put" "map-get-or" "get-or"))
+            (and (equal argc 3) (equal idx 2) (equal hn "map-fold")))
           "map")
          (t 0)))
       (112

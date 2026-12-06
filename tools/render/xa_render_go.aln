@@ -166,7 +166,7 @@
   (list "alSym" "alTruthy" "alAnd" "alOr" "alEq" "alEqual" "alDiv" "alMod" "alWrap" "alShl" "alShr"
         "alAt" "alVecRef" "alVecGetOr" "alVecFromList" "alVecSum" "alLen" "alSub" "alInt" "alStr" "alCat"
         "alCons" "alHead" "alListHeadOr" "alTail" "alIsPair" "alIsVec" "alList"
-        "alGet" "alMapGetOr" "alPut" "alHas" "alDel" "alNarrow" "alSliceHeadOpt" "alApply" "alAssert"
+        "alGet" "alMapGetOr" "alMapFold" "alPut" "alHas" "alDel" "alNarrow" "alSliceHeadOpt" "alApply" "alAssert"
         "alBigInt" "alNaN" "alInf" "alCatchReturn" "alReturnVal"
         "alFuture" "alForce" "alRecv" "alRecvTimeout"
         "alQuasiquote" "alUnquote" "alUnquoteSplice" "alValues"))
@@ -1290,6 +1290,7 @@
       ("alVecGetOr" 3 "vec-get-or" "pvec-get-or")
       ("alListHeadOr" 2 "list-head-or")
       ("alHas" 2 "map-has" "has")
+      ("alMapFold" 3 "map-fold")
       ("alPut" 3 "map-put" "put")
       ("alDel" 2 "map-del" "del")
       ("alSub" 3 "slice" "substring" "sub")

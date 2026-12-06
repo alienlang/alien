@@ -1,0 +1,133 @@
+;;; Composable signed distance fields and welded, ambiguity-resolving Marching Cubes.
+(module exp.geom3d_sdf
+  (import result :as r)
+  (import exp.geom3d_core :as g)
+  (import exp.geom3d_cube :as mcube)
+  (import exp.mesh_core :as mc)
+  (import exp.ml.math_pure :as math)
+  (export Sdf SdfSphere SdfBox SdfCylinder SdfTorus SdfCapsule SdfTranslate SdfRotate SdfScale
+          SdfUnion SdfIntersect SdfSubtract SdfSmoothUnion geom3d-sdf-distance geom3d-marching-cubes geom3d-mc-case)
+  (type P g/Point3)
+
+  ;; Origin-centered primitives. Cylinder and capsule run along y; the torus ring lies in xz.
+  (data Sdf
+    (SdfSphere (radius f64))
+    (SdfBox (half-extents P))
+    (SdfCylinder (radius f64) (half-height f64))
+    (SdfTorus (major f64) (minor f64))
+    (SdfCapsule (radius f64) (half-segment f64))
+    (SdfTranslate (offset P) (child Sdf))
+    (SdfRotate (axis sym) (radians f64) (child Sdf))
+    (SdfScale (factor f64) (child Sdf))
+    (SdfUnion (left Sdf) (right Sdf))
+    (SdfIntersect (left Sdf) (right Sdf))
+    (SdfSubtract (left Sdf) (right Sdf))
+    (SdfSmoothUnion (radius f64) (left Sdf) (right Sdf)))
+
+  ;; Prepared nodes cache validation and trigonometry outside the hot sampling loop.
+  (data Node (Primitive (kind sym) (dims P)) (Transform (kind sym) (params P) (child Node))
+    (Compose (kind sym) (radius f64) (left Node) (right Node)))
+  ;; Budget counts expanded nodes even for a repeatedly shared AST subexpression.
+  (struct Program (root Node) (size i64))
+
+  ;; Positive sizes in the safe coordinate range, including rejection of non-finite inputs.
+  (def- size? ((x f64)) -> bool (and (f64> x 0.0) (g/fle x 1.0e50)))
+  ;; Form a checked primitive and account for its single evaluation node.
+  (def- compile-primitive ((tag sym) (x f64) (y f64) (z f64) (ok bool)) -> (r/Result Program str)
+    (if ok (r/Ok (make-program (Primitive tag (g/make-point3 x y z)) 1)) (r/Err "geom3d: invalid SDF primitive dimensions")))
+  ;; Add a validated transform, passing a decremented work and depth budget to the child.
+  (def- compile-transform ((tag sym) (p P) (child Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (match (prepare child (fx- depth 1) (fx- left 1))
+      ((r/Err e) (r/Err e))
+      ((r/Ok a) (r/Ok (make-program (Transform tag p (program-root a)) (fx+ 1 (program-size a)))))))
+  ;; Validate both sides without letting shared subtrees evade the expanded work bound.
+  (def- compile-compose ((tag sym) (k f64) (a Sdf) (b Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (match (prepare a (fx- depth 1) (fx- left 1))
+      ((r/Err e) (r/Err e))
+      ((r/Ok pa)
+       (match (prepare b (fx- depth 1) (fx- (fx- left 1) (program-size pa)))
+         ((r/Err e) (r/Err e))
+         ((r/Ok pb) (r/Ok (make-program (Compose tag k (program-root pa) (program-root pb))
+                                       (fx+ 1 (fx+ (program-size pa) (program-size pb))))))))))
+  ;; Finite rotation around a named axis; precompute its inverse sine and cosine.
+  (def- prepare-rotation ((axis sym) (angle f64) (child Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (if (and (or (eq axis 'x) (eq axis 'y) (eq axis 'z)) (g/fle (g/absf angle) 1.0e6))
+      (compile-transform axis (g/make-point3 (math/cos angle) (math/sin angle) 0.0) child depth left)
+      (r/Err "geom3d: invalid SDF rotation")))
+  ;; Validate finite parameters and cap both the depth and expanded size before sampling.
+  (def- prepare ((s Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (if (or (fx<= depth 0) (fx<= left 0)) (r/Err "geom3d: SDF depth or expansion limit")
+      (match s
+        ((SdfSphere radius) (compile-primitive 'sphere radius 0.0 0.0 (size? radius)))
+        ((SdfBox p) (let ((x (g/point3-x p)) (y (g/point3-y p)) (z (g/point3-z p)))
+                      (compile-primitive 'box x y z (and (size? x) (size? y) (size? z)))))
+        ((SdfCylinder radius half) (compile-primitive 'cylinder radius half 0.0 (and (size? radius) (size? half))))
+        ((SdfTorus major minor) (compile-primitive 'torus major minor 0.0 (and (size? major) (size? minor) (f64> major minor))))
+        ((SdfCapsule radius half) (compile-primitive 'capsule radius half 0.0 (and (size? radius) (g/fge half 0.0) (g/fle half 1.0e50))))
+        ((SdfTranslate p child) (if (g/coord? p) (compile-transform 'translate p child depth left) (r/Err "geom3d: invalid SDF offset")))
+        ((SdfRotate axis angle child) (prepare-rotation axis angle child depth left))
+        ((SdfScale factor child)
+         (if (and (g/fge factor 1.0e-20) (g/fle factor 1.0e20))
+           (compile-transform 'scale (g/make-point3 factor 0.0 0.0) child depth left) (r/Err "geom3d: invalid SDF scale")))
+        ((SdfUnion a b) (compile-compose 'union 0.0 a b depth left))
+        ((SdfIntersect a b) (compile-compose 'intersect 0.0 a b depth left))
+        ((SdfSubtract a b) (compile-compose 'subtract 0.0 a b depth left))
+        ((SdfSmoothUnion k a b) (if (size? k) (compile-compose 'smooth k a b depth left) (r/Err "geom3d: invalid smooth-union radius"))))))
+
+  ;; Scale-aware length of a two-axis displacement.
+  (def- norm2d ((a f64) (b f64)) -> f64 (g/norm (g/make-point3 a b 0.0)))
+  ;; Signed distance to a box in offset-to-face coordinates.
+  (def- box-offset ((x f64) (y f64) (z f64)) -> f64
+    (f64+ (g/norm (g/make-point3 (g/maxf 0.0 x) (g/maxf 0.0 y) (g/maxf 0.0 z)))
+          (g/minf 0.0 (g/maxf x (g/maxf y z)))))
+  ;; Evaluate analytic primitive distances with negative values on the interior.
+  (def- eval-primitive ((tag sym) (d P) (p P)) -> f64
+    (let* ((x (g/point3-x p)) (y (g/point3-y p)) (z (g/point3-z p)) (a (g/point3-x d)) (b (g/point3-y d)))
+      (cond
+        ((eq tag 'sphere) (f64- (g/norm p) a))
+        ((eq tag 'box) (box-offset (f64- (g/absf x) a) (f64- (g/absf y) b) (f64- (g/absf z) (g/point3-z d))))
+        ((eq tag 'cylinder) (box-offset (f64- (norm2d x z) a) (f64- (g/absf y) b) -1.0e300))
+        ((eq tag 'torus) (f64- (norm2d (f64- (norm2d x z) a) y) b))
+        (t (f64- (g/norm (g/make-point3 x (g/maxf 0.0 (f64- (g/absf y) b)) z)) a)))))
+  ;; Apply the inverse right-hand coordinate rotation before evaluating the child.
+  (def- inverse-rotate ((axis sym) (p P) (c f64) (s f64)) -> P
+    (let ((x (g/point3-x p)) (y (g/point3-y p)) (z (g/point3-z p)))
+      (cond ((eq axis 'x) (g/make-point3 x (f64+ (f64* c y) (f64* s z)) (f64- (f64* c z) (f64* s y))))
+            ((eq axis 'y) (g/make-point3 (f64- (f64* c x) (f64* s z)) y (f64+ (f64* c z) (f64* s x))))
+            (t (g/make-point3 (f64+ (f64* c x) (f64* s y)) (f64- (f64* c y) (f64* s x)) z)))))
+  ;; Uniform scale corrects distance units, not just the argument coordinates.
+  (def- eval-transform ((tag sym) (d P) (p P) (child Node)) -> f64
+    (cond ((eq tag 'translate) (evaluate child (g/point- p d)))
+          ((eq tag 'scale) (let ((s (g/point3-x d))) (f64* s (evaluate child (g/point* p (f64/ 1.0 s))))))
+          (t (evaluate child (inverse-rotate tag p (g/point3-x d) (g/point3-y d))))))
+  ;; CSG min/max algebra and compact-support polynomial blending; propagate numeric failures.
+  (def- combine ((tag sym) (k f64) (x f64) (y f64)) -> f64
+    (cond ((not (and (g/finite? x) (g/finite? y))) (bits->f64 9221120237041090560))
+          ((eq tag 'union) (g/minf x y))
+          ((eq tag 'intersect) (g/maxf x y))
+          ((eq tag 'subtract) (g/maxf x (f64- 0.0 y)))
+          (t (let* ((gap (g/absf (f64- x y))) (h (if (f64< gap k) (f64/ (f64- k gap) k) 0.0)))
+               (f64- (g/minf x y) (f64* (f64* (f64* 0.25 k) h) h))))))
+  ;; Evaluate prepared nodes with no capability-bearing dependencies.
+  (def- evaluate ((a Node) (p P)) -> f64
+    (if (not (g/finite-point? p)) (bits->f64 9221120237041090560)
+      (match a
+        ((Primitive kind d) (eval-primitive kind d p))
+        ((Transform kind d child) (eval-transform kind d p child))
+        ((Compose kind k left right) (combine kind k (evaluate left p) (evaluate right p))))))
+  ;; Query a validated SDF at one finite point. Never return a non-finite sample.
+  (def geom3d-sdf-distance ((s Sdf) (p P)) -> (r/Result f64 str)
+    (if (not (g/coord? p)) (r/Err "geom3d: invalid SDF query point")
+      (match (prepare s 32 4096)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a) (let ((v (evaluate (program-root a) p)))
+                    (if (g/finite? v) (r/Ok v) (r/Err "geom3d: unrepresentable SDF value")))))))
+  ;; Extract a closed indexed zero set from a grid with dimensions measured in sample points.
+  (def geom3d-marching-cubes ((s Sdf) (lo P) (hi P) (nx int) (ny int) (nz int) (lim g/Geom3dLimits)) -> (r/Result mc/Mesh str)
+    (if (not (mcube/grid-request? lo hi nx ny nz lim)) (r/Err "geom3d: invalid grid, bounds or limits")
+      (match (prepare s 32 4096)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a) (mcube/extract (lambda ((p P)) -> f64 (evaluate (program-root a) p)) (program-size a) lo hi nx ny nz lim)))))
+  ;; Unit-cell diagnostic for any of the 256 binary corner-sign masks (open patches allowed).
+  (def geom3d-mc-case ((mask int)) -> (r/Result mc/Mesh str) (mcube/unit-case mask))
+)

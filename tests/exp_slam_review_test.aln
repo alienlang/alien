@@ -1,0 +1,77 @@
+;;; Regression oracles for angular sigma charts, ESS bounds and scale-invariant damping.
+(import exp.slam :as s)
+(import result :as r)
+
+;; Checks a numeric result without accepting a non-finite value or an unexpected error.
+(def- close? ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b))) (and (f64< d tol) (f64> d (f64- 0.0 tol)))))
+
+;; Rejects out-of-chart headings through the model's typed length contract.
+(def- canonical-model ((x f64-vec)) -> f64-vec
+  (let ((a (at x 0)))
+    (if (and (f64> a -3.141592653589793) (not (f64> a 3.141592653589793))) x (f64-vec-make 0 0.0))))
+
+;; Both prediction and observation must present the central sigma point in the principal chart.
+(def- sigma-case ((o s/SlamLimits) (a f64)) -> bool
+  (let* ((cov (f64-vec-make 1 0.01)) (x (s/make-ukfstate (f64-vec-make 1 a) cov))
+         (p (s/make-merweparams 0.7 2.0 0.0)) (target (s/se2-wrap-angle a)))
+    (and (match (s/ukf-predict o x p canonical-model cov 0)
+           ((r/Err _) nil)
+           ((r/Ok y) (close? (s/se2-wrap-angle (f64- (at (s/ukfstate-mean y) 0) target)) 0.0 1.0e-12)))
+         (match (s/ukf-update o x p canonical-model (f64-vec-make 1 target) cov 0 0)
+           ((r/Err _) nil)
+           ((r/Ok y) (close? (at (s/innovation-residual (s/ukfupdate-innovation y)) 0) 0.0 1.0e-12))))))
+
+;; Exercises both sides of the branch cut and a heading large enough to lose small perturbations before wrapping.
+(def- canonical-sigma ((o s/SlamLimits)) -> bool
+  (and (sigma-case o 4.0) (sigma-case o -3.141592653589793) (sigma-case o 1.0e16)))
+
+;; Uniform mass attains N, while single-point mass attains 1 in both public diagnostics.
+(def- ess-case ((o s/SlamLimits) (st s/PfState) (expected f64)) -> bool
+  (and (match (s/pf-ess o st) ((r/Err _) nil) ((r/Ok x) (f64= x expected)))
+       (match (s/pf-stats o st) ((r/Err _) nil) ((r/Ok x) (f64= (s/pfstats-ess x) expected)))))
+
+;; Uniform 1/10000 weights expose quotient roundoff above the physical upper bound.
+(def- ess-range ((o s/SlamLimits)) -> bool
+  (let* ((x (f64-vec-make 10000 1.0)) (uniform (s/make-pfstate x 1 x 0))
+         (sparse (s/make-pfstate x 1 (f64-vec-set (f64-vec-make 10000 0.0) 7 1.0) 0)))
+    (and (ess-case o uniform 10000.0) (ess-case o sparse 1.0))))
+
+;; Tiny but well-conditioned information must be damped relative to its positive diagonal.
+(def- scaled-graph ((o s/SlamLimits)) -> bool
+  (let* ((w 1.0e-100) (info (f64-vec-from-list (list w 0.0 0.0 0.0 w 0.0 0.0 0.0 w)))
+         (pin (s/make-se2pose 0.0 0.0 0.0)) (goal (s/make-se2pose 1.0 0.0 0.0))
+         (xs (vec pin (s/make-se2pose 2.0 0.0 0.0))) (es (vec (s/make-se2edge 0 1 goal info))))
+    (match (s/slam-graph-optimize o xs es (s/make-graphopts 10 20 1.0e-4 0.0 1.0e-12))
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (let* ((ys (s/slamresult-poses x)) (after (at ys 1)) (costs (s/slamresult-chi2-history x)))
+         (and (equal (at ys 0) pin) (close? (s/se2pose-x after) 1.0 1.0e-10)
+              (not (null (cdr costs))) (f64< (cadr costs) (car costs))))))))
+
+;; Even a position-only metric must not admit a pose with an invalid orientation.
+(def- finite-heading ((o s/SlamLimits)) -> bool
+  (let ((a (s/make-se2pose 0.0 0.0 0.0)) (b (s/make-se2pose 0.0 0.0 (f64/ 1.0 0.0))))
+    (match (s/slam-position-rmse o (vec a) (vec b)) ((r/Err _) t) ((r/Ok _) nil))))
+
+;; A constant observation has no dependence on the state.
+(def- observe-zero ((_x f64-vec)) -> f64-vec (f64-vec-make 1 0.0))
+
+;; A valid squared norm remains finite even when forming S^-1 v would overflow.
+(def- whitened-innovation ((o s/SlamLimits)) -> bool
+  (let* ((z 1.0e-7) (tiny 1.0e-320) (one (f64-vec-make 1 1.0)) (zero (f64-vec-make 1 0.0))
+         (x (s/make-ekfstate zero one)) (want (f64/ (f64* z z) tiny)))
+    (match (s/ekf-update o x observe-zero zero (f64-vec-make 1 z) (f64-vec-make 1 tiny) -1 -1)
+      ((r/Err _) nil)
+      ((r/Ok v) (close? (f64/ (s/innovation-mahalanobis2 (s/ekfupdate-innovation v)) want) 1.0 1.0e-12)))))
+
+;; Reports each failing case independently to distinguish the original failure modes.
+(def- result-label ((pass bool)) -> str (if pass "PASS" "FAIL"))
+
+;; Runs every regression before raising if any numerical contract was violated.
+(def main () -> str
+  (let* ((o (s/slam-default-limits)) (h1 (canonical-sigma o)) (m2 (ess-range o)) (m3 (scaled-graph o))
+         (rmse (finite-heading o)) (whiten (whitened-innovation o))
+         (summary (cat "H1=" (result-label h1) " M2=" (result-label m2) " M3=" (result-label m3)
+                       " RMSE=" (result-label rmse) " WHITEN=" (result-label whiten))))
+    (if (and h1 m2 m3 rmse whiten) (cat "SLAM_REVIEW_OK " summary) (error (cat "SLAM_REVIEW_FAIL " summary)))))

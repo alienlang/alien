@@ -933,6 +933,42 @@ Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
     slot_release(idx);
     return result;
 }
+
+/* 4b. nativeHotReloadDiff (dev only: differential shadow-tree hot reload) */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeHotReloadDiff(JNIEnv *env, jclass cls,
+                                                         jlong handle, jbyteArray ambc,
+                                                         jbyteArray optViewportAmev,
+                                                         jlongArray outMeta, jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+    uint8_t *bc_buf = NULL;
+    size_t bc_len = 0U;
+    uint8_t vp_stack[AM_JNI_STACK_COPY_BYTES];
+    uint8_t *vp_buf = NULL;
+    size_t vp_len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    rc = copy_in_bytecode(env, app, ambc, &bc_buf, &bc_len);
+    if (rc == AM_OK && optViewportAmev != NULL) {
+        rc = copy_in_bytes_slice(env, optViewportAmev, 0, true, AM_EVENT_BUF_MAX_BYTES,
+                                 vp_stack, sizeof(vp_stack), &vp_buf, &vp_len);
+    }
+    if (rc == AM_OK) {
+        rc = am_app_hot_reload_diff(app, bc_buf, bc_len, vp_buf, vp_len, &patch, &measure);
+    }
+    free_copied_bytes(vp_buf, vp_stack);
+    free(bc_buf);
+
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
 #endif /* !ALIEN_MOBILE_RELEASE && AM_JNI_ALLOW_BYTECODE_LOAD */
 
 /* 5. nativeStep */

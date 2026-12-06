@@ -1131,7 +1131,18 @@ function xaAirRtW1dPolyPart03() {
                 sym("if"),
                 [sym("=="), [sym("load"), sym("i64"), sym("op"), 8n], 0n],
                 [sym("ret"), 1n],
-                [sym("tailcall"), "rt_w1d_has_nan_eq", sym("w")]
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("r"),
+                      sym("i64"),
+                      [sym("call"), "rt_w1d_hnode_no_nan", [sym("load"), sym("val"), sym("op"), 16n]]
+                    ]
+                  ],
+                  [sym("if"), [sym("!="), sym("r"), 2n], [sym("ret"), sym("r")]],
+                  [sym("tailcall"), "rt_w1d_has_nan_eq", sym("w")]
+                ]
               ]
             ],
             [
@@ -2334,18 +2345,18 @@ function xaAirRtW1dEqRecPiece2() {
           [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
           [
             sym("tailcall"),
-            "rt_w1d_hnode_subset_sb",
+            "rt_w1d_hnode_eq_sb",
             [sym("load"), sym("val"), [sym("i64->ptr"), sym("pa_i")], 16n],
-            sym("cb"),
+            [sym("load"), sym("val"), [sym("i64->ptr"), sym("pb_i")], 16n],
             sym("nrem"),
             sym("slim")
           ]
         ],
         [
           sym("tailcall"),
-          "rt_w1d_hnode_subset",
+          "rt_w1d_hnode_eq",
           [sym("load"), sym("val"), [sym("i64->ptr"), sym("pa_i")], 16n],
-          sym("cb"),
+          [sym("load"), sym("val"), [sym("i64->ptr"), sym("pb_i")], 16n],
           sym("nrem"),
           sym("slim")
         ]

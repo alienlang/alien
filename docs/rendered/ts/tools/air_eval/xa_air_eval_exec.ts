@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 51 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 52 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1654,6 +1654,19 @@ export function xaireEvalLFloat(op: string, args: XaaeAnyList, d0ty: unknown): u
         )
       );
     }
+    case "l.fmin":
+    case "l.fmax":
+    {
+      return xaireReqMinArity(
+        2n,
+        op,
+        args,
+        xaireOkStar(
+          (a(xaireReqF64(nth(0n, args), op)))(b(xaireReqF64(nth(1n, args), op))),
+          [true, xaireMkF64((al_truthy(xaireFcmp((al_equal(op, "l.fmin") ? "olt" : "ogt"), a, b)) ? a : b))]
+        )
+      );
+    }
     case "l.fsqrt":
     {
       return xaireReqMinArity(
@@ -1784,6 +1797,24 @@ export function xaireSimdLaneAdd(ety: string, a: unknown, b: unknown): unknown {
   }
 }
 
+/** Computes single-lane SIMD subtraction with binary32/binary64 float rounding or width-masked integer wrap. */
+export function xaireSimdLaneSub(ety: string, a: unknown, b: unknown): unknown {
+  if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
+    const fa = xaireSimdLaneToF64(ety, a);
+    const fb = xaireSimdLaneToF64(ety, b);
+    return xaireSimdF64ToLane(ety, (() => {
+      const r = (fa - fb);
+      if (al_equal(ety, "f32")) {
+        return xaireRoundF32(r);
+      } else {
+        return r;
+      }
+    })());
+  } else {
+    return xaireIntWrap((a - b), xaireTypeBits(ety));
+  }
+}
+
 /** Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap. */
 export function xaireSimdLaneMul(ety: string, a: unknown, b: unknown): unknown {
   if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
@@ -1865,25 +1896,26 @@ export function xaireSimdMap2(op: string, ety: string, xs: XaaeAnyList, ys: Xaae
   } else {
     const a = head(xs);
     const b = head(ys);
-    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : (al_equal(op, "v.cmpgt") ? xaireSimdLaneCmpgt(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b))));
+    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.sub") ? xaireSimdLaneSub(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : (al_equal(op, "v.cmpgt") ? xaireSimdLaneCmpgt(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b)))));
     return xaireSimdMap2(op, ety, tail(xs), tail(ys), cons(r, acc));
   }
 }
 
-/** Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns. */
-export function xaireSimdOrLoop(ety: unknown, xs: unknown, ys: unknown, acc: unknown): unknown {
+/** Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns. */
+export function xaireSimdBitLoop(op: unknown, ety: unknown, xs: unknown, ys: unknown, acc: unknown): unknown {
   if (((xs === null) || (ys === null))) {
     return reverse(acc);
   } else {
+    const k = (al_equal(op, "v.and") ? 0n : (al_equal(op, "v.or") ? 1n : 2n));
     const r = (
       (al_equal(ety, "f64") || al_equal(ety, "f32"))
-        ? xaireU64Or(head(xs), head(ys))
+        ? xaireU64Binop(head(xs), head(ys), k)
         : (() => {
           const w = xaireTypeBits(ety);
-          return xaireIntWrap(xaireU64Or(xaireUwrap(head(xs), w), xaireUwrap(head(ys), w)), w);
+          return xaireIntWrap(xaireU64Binop(xaireUwrap(head(xs), w), xaireUwrap(head(ys), w), k), w);
         })()
     );
-    return xaireSimdOrLoop(ety, tail(xs), tail(ys), cons(r, acc));
+    return xaireSimdBitLoop(op, ety, tail(xs), tail(ys), cons(r, acc));
   }
 }
 
@@ -2653,10 +2685,13 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
       case "v.add":
+      case "v.sub":
       case "v.mul":
       case "v.cmpeq":
       case "v.cmpgt":
       case "v.or":
+      case "v.and":
+      case "v.xor":
       {
         if ((xaireListLen(args) < 2n)) {
           return xaireTrap("arity", (op + " expects 2 vectors"));
@@ -2674,8 +2709,8 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
               } else {
                 const ety = nth(1n, v0);
                 const lanes = (
-                  al_equal(op, "v.or")
-                    ? xaireSimdOrLoop(ety, nth(2n, v0), nth(2n, v1), null)
+                  (al_equal(op, "v.or") || al_equal(op, "v.and") || al_equal(op, "v.xor"))
+                    ? xaireSimdBitLoop(op, ety, nth(2n, v0), nth(2n, v1), null)
                     : xaireSimdMap2(op, ety, nth(2n, v0), nth(2n, v1), null)
                 );
                 return xaireFinish1(st, dsts, xaireMkVec(ety, lanes), facts);

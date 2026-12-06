@@ -3,7 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -100,10 +100,10 @@ pub fn xa_dump_air_lean_core(forms: Val, o2: Val) -> Val {
     let code = xa_air_lean_concat_rev(xa_air_lean_code_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, None), None);
     let sets = xa_air_lean_label_sets(code, HashMap::new(), HashMap::new());
     let seed = xa_air_lean_seed_ext(map_keys(head(sets)), tail(sets), 71303168, None);
-    let rel = xa_relax_code_chunk(code, 176, 4194304, seed);
+    let rel = xa_relax_code_chunk(code, xa_elf_code_off(), 4194304, seed);
     let tbl = nth(1, rel);
     let __th_1 = None;
-    let __th_2 = xa_lean_collect_ir_raw(nth(2, rel), 176, 4194304, tbl, __th_1);
+    let __th_2 = xa_lean_collect_ir_raw(nth(2, rel), xa_elf_code_off(), 4194304, tbl, __th_1);
     let __th_3 = reverse(__th_2);
     xa_lean_format_live_ir(__th_3)
 }

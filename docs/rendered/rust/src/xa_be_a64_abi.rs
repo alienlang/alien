@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 140 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -107,7 +107,7 @@ pub fn xa_be_a64_rt_variadic_p(rt_name: String) -> bool {
 
 /// Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
-    if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
+    if (al_truthy(&(xa_word_rt_nogc_p(rt_name))) || al_truthy(&(xa_air_ffi_nogc_p(rt_name)))) {
         true
     } else {
         match rt_name.len() {
@@ -381,6 +381,8 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
         1
     } else if al_truthy(&(xa_word_rt_arity4_p(rt_name))) {
         4
+    } else if al_truthy(&(xa_word_rt_arity3_p(rt_name))) {
+        3
     } else {
         match rt_name.len() {
             6 => {
@@ -559,7 +561,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                     (rt_name == "rt_b_sys_exec") ||
                     (rt_name == "rt_equal_bool")) {
                     2
-                } else if (rt_name == "rt_ryu_format") {
+                } else if ((rt_name == "rt_b_map_fold") || (rt_name == "rt_ryu_format")) {
                     3
                 } else {
                     -1
@@ -2440,15 +2442,14 @@ pub fn xa_be_a64_load_op_gpr(op: Val, reg: Val, loc_map: Val, vmap: Val, fr: Val
     }
 }
 
-/// Load a vreg or constant AIR operand into FPR `freg`, using `tmp-gpr` to stage constant bit patterns.
+/// Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
+/// other constants are staged through `tmp-gpr` (see `xa-be-a64-load-const-fpr`).
 pub fn xa_be_a64_load_op_fpr_with_tmp(op: Val, freg: Val, tmp_gpr: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let tag = xa_air_v_op_tag(op);
     if al_eq(tag, sym("var")) {
         xa_be_a64_load_fpr(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr), freg, fr, st)
     } else {
-        let __th_1 = st;
-        let __th_2 = xa_be_a64_load_const_reg(op, tmp_gpr, None, data_map, __th_1);
-        xa_be_a64_emit(vec![sym("fmov-dx"), freg, tmp_gpr], __th_2)
+        xa_be_a64_load_const_fpr(op, freg, tmp_gpr, data_map, st)
     }
 }
 
@@ -3324,7 +3325,8 @@ fn xa_be_a64_mir_scan_inst(ins: Val, op: Val, c0: Val, valtbl: Val, fn_lbl_map: 
     }
 }
 
-/// Compact 7-arg fused MIR + frame/callee-mask instruction loop (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map)`).
+/// Compact 7-arg fused MIR + frame/callee-mask instruction loop
+/// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
 // local
 fn xa_be_a64_mir_insts_rev_scan(insts: Val, i: Val, n: Val, menv: Val, acc: Val, fmask: Val, cs_sc: Val) -> Val {
     if (i >= n) {
@@ -3334,7 +3336,13 @@ fn xa_be_a64_mir_insts_rev_scan(insts: Val, i: Val, n: Val, menv: Val, acc: Val,
         let op = xa_be_a64_op_str(xa_air_inst_op(ins));
         let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
         let vmap = al_at(menv, 3);
-        let mi = xa_be_a64_mir_inst_op(ins, op, c0, vmap, al_at(menv, 4), al_at(menv, 6), al_at(menv, 7));
+        let mi = xa_be_a64_nhr_demote_call(
+            xa_be_a64_mir_inst_op(ins, op, c0, vmap, al_at(menv, 4), al_at(menv, 6), al_at(menv, 7)),
+            ins,
+            op,
+            c0,
+            al_at(menv, 10)
+        );
         let cs0 = head(cs_sc);
         let sc0 = tail(cs_sc);
         let cs1 = if ((c0 == 108) && (op.len() > 2) && (al_at(op, 2) == 99) && (op == "l.clo.self")) {
@@ -3547,6 +3555,11 @@ fn xa_be_a64_mir_blocks_loop_scan(i: Val, n: Val, menv: Val, blk_acc: Val, bflag
 
 /// Build AArch64 MIR together with fused frame scan `(max-stage has-call has-sw has-fp)` and `call-use-m` in one pass.
 pub fn xa_be_a64_build_mir_with_scan(air_fn: Val, target: Val, fn_lbl_map: Val) -> Val {
+    xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, None)
+}
+
+/// `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
+pub fn xa_be_a64_build_mir_with_scan_nhr(air_fn: Val, target: Val, fn_lbl_map: Val, nhr_m: Val) -> Val {
     let blocks = xa_air_fn_blocks(air_fn);
     let nblks = xa_air_v_nblks(blocks);
     let valtbl = xa_air_fn_valtbl(air_fn);
@@ -3581,7 +3594,8 @@ pub fn xa_be_a64_build_mir_with_scan(air_fn: Val, target: Val, fn_lbl_map: Val) 
         target,
         all_caller_clobs,
         valtbl,
-        fn_lbl_map
+        fn_lbl_map,
+        nhr_m
     ];
     let bres = xa_be_a64_mir_blocks_loop_scan(0, nblks, menv, None, 0, None, vec![0, None, None, HashMap::new()]);
     vec![

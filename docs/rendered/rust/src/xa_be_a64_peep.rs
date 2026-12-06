@@ -1,0 +1,813 @@
+// [Alien pure view (rust) | 39 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Encode an f64 bit pattern as the 8-bit VFP immediate of `fmov Dd, #imm`, or return -1 when it is not representable
+/// (the low 48 bits must be zero and the exponent must be `!b:bbbbbbbb:cd`).
+pub fn xa_be_a64_fmov_imm8(bits: Val) -> Val {
+    let cs = xa_be_a64_u64_chunks(bits);
+    let w3 = nth(3, cs);
+    if (!((nth(0, cs) == 0) && (nth(1, cs) == 0) && (nth(2, cs) == 0))) {
+        -1
+    } else {
+        let b = ((w3 >> 13) & 1);
+        let mid = ((w3 >> 6) & 255);
+        let nb = ((w3 >> 14) & 1);
+        if ((mid == (if (b == 1) { 255 } else { 0 })) && (nb == al_wrap((1 - b)))) {
+            (al_wrap(((w3 >> 15) << 7)) | (al_wrap((b << 6)) | (al_wrap((((w3 >> 4) & 3) << 4)) | (w3 & 15))))
+        } else {
+            -1
+        }
+    }
+}
+
+/// Decode the raw IEEE-754 bit pattern of an `imm-f` AIR operand payload (special names, `#x` hex, or decimal).
+pub fn xa_be_a64_imm_f_bits(a1: Val) -> Val {
+    let spbits = xa_be_a64_float_special_bits(a1);
+    if (!spbits.is_none()) {
+        spbits
+    } else if al_truthy(&(xa_air_hex_imm_p(a1))) {
+        xa_be_a64_parse_hex_i64(a1)
+    } else {
+        xa_be_a64_f64_to_bits(f64(a1))
+    }
+}
+
+/// Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
+/// `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+pub fn xa_be_a64_emit_f64_bits_fpr(bits: Val, freg: Val, tmp: Val, st: Val) -> Val {
+    let imm8 = xa_be_a64_fmov_imm8(bits);
+    if (bits == 0) {
+        xa_be_a64_emit(vec![sym("v-movi0"), freg], st)
+    } else if (imm8 >= 0) {
+        xa_be_a64_emit(vec![sym("fmov-di"), freg, imm8], st)
+    } else if (xa_list_len(xa_be_a64_emit_imm64_onto(tmp, bits, None)) >= 3) {
+        let lp = xa_be_a64_new_data_lbl("xba_dfk_", st);
+        let lbl = head(lp);
+        let st1 = tail(lp);
+        let cm1 = {
+            let __th_1 = nth(2, st1);
+            let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
+            let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
+            xa_cmod_emit_data(vec![46, bits], __th_3)
+        };
+        let __th_1 = vec![nth(0, st1), nth(1, st1), cm1];
+        let __th_2 = xa_be_a64_emit(vec![sym("adr-lbl"), tmp, lbl], __th_1);
+        xa_be_a64_emit_load_off(sym("d"), freg, tmp, 0, 17, __th_2)
+    } else {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit_imm64(tmp, bits, __th_1);
+        xa_be_a64_emit(vec![sym("fmov-dx"), freg, tmp], __th_2)
+    }
+}
+
+/// Load a constant AIR operand into FPR `freg`: `imm-f` payloads use `xa-be-a64-emit-f64-bits-fpr`, every other constant
+/// keeps the GPR staging through `tmp` + `fmov`.
+pub fn xa_be_a64_load_const_fpr(op: Val, freg: Val, tmp: Val, data_map: Val, st: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("imm-f")) {
+        xa_be_a64_emit_f64_bits_fpr(xa_be_a64_imm_f_bits(xa_air_v_op_arg1(op)), freg, tmp, st)
+    } else {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_load_const_reg(op, tmp, None, data_map, __th_1);
+        xa_be_a64_emit(vec![sym("fmov-dx"), freg, tmp], __th_2)
+    }
+}
+
+/// True when `l.bitcast` of constant `op` into f64 location `xloc` can use the FPR constant forms: the destination is an
+/// FPR and the operand is raw integer bits (`imm-i`) or an `imm-f` literal.
+pub fn xa_be_a64_f64_imm_to_fpr_p(xloc: Val, op: Val) -> Val {
+    let tag = xa_air_v_op_tag(op);
+    let a1 = xa_air_v_op_arg1(op);
+    (
+        (xa_be_a64_op_fpr_id(xloc) >= 0) &&
+        ((al_eq(tag, sym("imm-i")) && (numberp(a1) && (!f64p(a1)))) || al_eq(tag, sym("imm-f")))
+    )
+}
+
+/// Materialize the constant f64 operand `op` straight into the FPR named by `xloc` (staging through `x16` if needed).
+pub fn xa_be_a64_emit_f64_imm_to_fpr(xloc: Val, op: Val, st: Val) -> Val {
+    let a1 = xa_air_v_op_arg1(op);
+    let bits = (if al_eq(xa_air_v_op_tag(op), sym("imm-f")) { xa_be_a64_imm_f_bits(a1) } else { a1 });
+    xa_be_a64_emit_f64_bits_fpr(bits, xa_be_a64_op_fpr_id(xloc), 16, st)
+}
+
+/// Audited runtime leaves allowed inside NHR code: GC-free per `xa-be-a64-rt-nogc-p`, never arena entry/exit, never the
+/// variadic argv-staging ABI, and none of the helpers that read `hp`/`hl` or touch GC metadata.
+pub fn xa_be_a64_rt_nhr_p(callee: Val) -> Val {
+    if stringp(callee) {
+        if al_truthy(&(xa_be_a64_rt_nogc_p(callee))) {
+            (
+                (!(al_truthy(&(string_eq_at(callee, 0, "rt_arena_"))))) &&
+                (
+                    (!al_truthy(&(xa_be_a64_rt_variadic_p(callee)))) &&
+                    (
+                        (!(callee == "rt_rem_slot")) &&
+                        (
+                            (!(callee == "rt_b_recv_stash_put")) &&
+                            (
+                                (!(callee == "rt_ffi_memset")) &&
+                                (
+                                    (!(callee == "rt_fatal_str")) &&
+                                    (
+                                        (!(callee == "rt_w1d_in_nursery")) &&
+                                        (
+                                            (!(callee == "rt_w1d_vec_writable")) &&
+                                            (
+                                                (!(callee == "rt_w1d_strbuf_writable")) &&
+                                                (
+                                                    (!(callee == "rt_b_fx_add")) &&
+                                                    (
+                                                        (!(callee == "rt_b_fx_sub")) &&
+                                                        ((!(callee == "rt_b_fx_mul")) && ((!(callee == "rt_b_fx_div")) && (!(callee == "rt_b_fx_mod"))))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True for AIR-L `l.*` opcodes that may appear in NHR code (rejects allocation, GC polls, write barriers, syscalls,
+/// frame/heap/limit register access, thread-context slots and any `l.arena*` op).
+pub fn xa_be_a64_nhr_l_op_ok_p(op: Val) -> Val {
+    (!((op == "l.alloc") ||
+        (op == "l.alloc.fill") ||
+        (op == "l.gc.poll") ||
+        (op == "l.sys") ||
+        (op == "l.store.wb") ||
+        (op == "l.fp.get") ||
+        (op == "l.hp.get") ||
+        (op == "l.hp.set") ||
+        (op == "l.hl.get") ||
+        (op == "l.hl.set") ||
+        (op == "l.tc.load") ||
+        (op == "l.tc.store") ||
+        al_truthy(&(string_eq_at(op, 0, "l.arena")))))
+}
+
+/// Classify one call for NHR analysis: `deps` (t = none yet, list = module callees) or nil when the call is not provable.
+pub fn xa_be_a64_nhr_call_deps(op: Val, args: Val, attrs: Val, deps: Val) -> Val {
+    let callee = xa_air_v_callee_name(args);
+    if (callee.is_none() || (pairp(attrs) && al_truthy(&(xa_air_v_has_attr_p(attrs, "safepoint"))))) {
+        None
+    } else if al_truthy(&(xa_air_v_call_op_p(op))) {
+        cons(callee, (if al_eq(deps, true) { None } else { deps }))
+    } else if al_truthy(&(xa_be_a64_rt_nhr_p(callee))) {
+        deps
+    } else {
+        None
+    }
+}
+
+/// Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
+pub fn xa_be_a64_nhr_inst_deps(insts: Val, i: Val, n: Val, deps: Val) -> Val {
+    if (deps.is_none() || (i >= n)) {
+        deps
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let d1 = (if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "call.rt")) { xa_be_a64_nhr_call_deps(op, xa_air_inst_args(ins), xa_air_inst_attrs(ins), deps) } else { (if ((op == "h.const") || (op == "h.refine")) { deps } else { (if al_truthy(&(string_eq_at(op, 0, "v."))) { deps } else { (if (al_truthy(&(string_eq_at(op, 0, "l."))) && al_truthy(&(xa_be_a64_nhr_l_op_ok_p(op)))) { deps } else { None }) }) }) });
+        xa_be_a64_nhr_inst_deps(insts, al_wrap((i + 1)), n, d1)
+    }
+}
+
+/// Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
+pub fn xa_be_a64_nhr_blk_deps(blocks: Val, i: Val, n: Val, deps: Val) -> Val {
+    if (deps.is_none() || (i >= n)) {
+        deps
+    } else {
+        let blk = xa_air_v_blk_at(blocks, i);
+        let tm = xa_air_blk_term(blk);
+        let op = xa_air_term_op(tm).to_string();
+        let args = xa_air_term_args(tm);
+        let d1 = (if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) { None } else { (if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "tailcall.rt")) { xa_be_a64_nhr_call_deps(op, args, xa_air_term_attrs(tm), deps) } else { (if ((op == "ret") || (op == "jump") || (op == "br") || (op == "switch") || (op == "unreachable")) { deps } else { (if ((op == "trap") && pairp(args) && (!(xa_air_v_op_arg1(head(args)).to_string() == "user"))) { deps } else { None }) }) }) });
+        xa_be_a64_nhr_blk_deps(blocks, al_wrap((i + 1)), n, xa_be_a64_nhr_inst_deps(xa_air_blk_insts(blk), 0, xa_air_v_ninsts(xa_air_blk_insts(blk)), d1))
+    }
+}
+
+/// Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
+pub fn xa_be_a64_nhr_fn_deps(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    xa_be_a64_nhr_blk_deps(blocks, 0, xa_air_v_nblks(blocks), true)
+}
+
+/// Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
+pub fn xa_be_a64_nhr_init(funcs: Val, candidates: Val, edges: Val) -> Val {
+    if funcs.is_none() {
+        cons(candidates, edges)
+    } else {
+        let fn_ = head(funcs);
+        let nm = xa_air_fn_name(fn_);
+        let deps = xa_be_a64_nhr_fn_deps(fn_);
+        xa_be_a64_nhr_init(tail(funcs), (if al_truthy(&(deps)) { map_put(candidates, nm, true) } else { candidates }), (if pairp(deps) { cons(cons(nm, deps), edges) } else { edges }))
+    }
+}
+
+/// Prove transitive NHR over `funcs` (closed recursive cycles survive, calls leaving the set are pruned); returns the
+/// name map or nil when no function qualifies.
+pub fn xa_be_a64_compute_nhr_fns(funcs: Val) -> Val {
+    let init = xa_be_a64_nhr_init(funcs, HashMap::new(), None);
+    let m = xa_be_a64_sv_fixpoint(tail(init), head(init));
+    if (m.len() == 0) {
+        None
+    } else {
+        m
+    }
+}
+
+/// True when every callee in `deps` is `self-nm` (self-recursion is the only call-graph edge a local check can close).
+pub fn xa_be_a64_nhr_all_self_p(deps: Val, self_nm: Val) -> Val {
+    if deps.is_none() {
+        true
+    } else if (head(deps) == self_nm) {
+        xa_be_a64_nhr_all_self_p(tail(deps), self_nm)
+    } else {
+        None
+    }
+}
+
+/// Single-function NHR check used without module facts: leaf, NHR-runtime-only, or purely self-recursive functions.
+pub fn xa_be_a64_fn_local_nhr_p(air_fn: Val) -> Val {
+    let deps = xa_be_a64_nhr_fn_deps(air_fn);
+    if deps.is_none() {
+        None
+    } else if al_eq(deps, true) {
+        true
+    } else {
+        xa_be_a64_nhr_all_self_p(deps, xa_air_fn_name(air_fn))
+    }
+}
+
+/// Resolve the NHR callee map for compiling `air-fn`: nil when disabled (fast RA, sandbox), a module map as given, or for
+/// `'local` the singleton self map when the function passes the local check.
+pub fn xa_be_a64_nhr_resolve(nhr: Val, air_fn: Val, cmod: Val, fast_ra_p: Val) -> Val {
+    if (nhr.is_none() || al_truthy(&(fast_ra_p)) || al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
+        None
+    } else if al_eq(nhr, sym("local")) {
+        if al_truthy(&(xa_be_a64_fn_local_nhr_p(air_fn))) {
+            map_put(HashMap::new(), xa_air_fn_name(air_fn), true)
+        } else {
+            None
+        }
+    } else {
+        nhr
+    }
+}
+
+/// Module NHR map for user code compiled into `cmod` (nil for sandboxed modules, which keep every call a safepoint).
+pub fn xa_be_a64_user_nhr_fns(funcs: Val, cmod: Val) -> Val {
+    if al_truthy(&(xa_cmod_sandbox_p(cmod))) {
+        None
+    } else {
+        xa_be_a64_compute_nhr_fns(funcs)
+    }
+}
+
+/// Append no-heap-regs facts `nhr` as element 8 of each packed worker task list in vector `tasks` (unchanged when nil).
+pub fn xa_be_a64_par_tasks_add_nhr(tasks: Val, i: Val, n: Val, nhr: Val) -> Val {
+    if (nhr.is_none() || (i >= n)) {
+        tasks
+    } else {
+        xa_be_a64_par_tasks_add_nhr(map_put(tasks, i, xa_append_fast(al_vec_ref(tasks, i), vec![nhr])), al_wrap((i + 1)), n, nhr)
+    }
+}
+
+/// Clear the safepoint bit of a direct `call`/`call.u` MIR instruction whose callee is in `nhr-m` (no GC can run in the
+/// callee, so live roots need no GC-visible home across it); every other instruction is returned unchanged.
+pub fn xa_be_a64_nhr_demote_call(mi: Val, ins: Val, op: Val, c0: Val, nhr_m: Val) -> Val {
+    if (nhr_m.is_none() ||
+        (!(c0 == 99)) ||
+        ((xa_air_ra_minst_flags(mi) & 1) == 0) ||
+        (!((op == "call") || (op == "call.u")))) {
+        mi
+    } else {
+        let attrs = xa_air_inst_attrs(ins);
+        let callee = xa_air_v_callee_name(xa_air_inst_args(ins));
+        if ((!callee.is_none()) &&
+            nhr_m.contains_key(callee) &&
+            (!(pairp(attrs) && al_truthy(&(xa_air_v_has_attr_p(attrs, "safepoint")))))) {
+            map_put(mi, 4, al_wrap((xa_air_ra_minst_flags(mi) - 1)))
+        } else {
+            mi
+        }
+    }
+}
+
+/// True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
+pub fn xa_be_a64_peep_cset_neutral_p(ins: Val, r: Val) -> Val {
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") {
+        (!(nth(1, ins) == r))
+    } else if __xar_case_k == sym("mov-rr") {
+        ((!(nth(1, ins) == r)) && (!(nth(2, ins) == r)))
+    } else {
+        None
+    }
+}
+
+/// Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
+pub fn xa_be_a64_peep_cset_sink_scan(xs: Val, r: Val, fuel: Val, mids_rev: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_truthy(&({
+        let ins = head(xs);
+        (al_eq(head(ins), sym("cmp-i")) && ((nth(1, ins) == r) && (nth(2, ins) == 0)))
+    })) {
+        if mids_rev.is_none() {
+            None
+        } else {
+            cons(mids_rev, xs)
+        }
+    } else if (fuel <= 0) {
+        None
+    } else if al_truthy(&(xa_be_a64_peep_cset_neutral_p(head(xs), r))) {
+        xa_be_a64_peep_cset_sink_scan(tail(xs), r, al_wrap((fuel - 1)), cons(head(xs), mids_rev))
+    } else {
+        None
+    }
+}
+
+/// Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
+pub fn xa_be_a64_peep_pre_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        if (al_eq(head(ins), sym("cset")) && pairp(tail(xs))) {
+            let m = xa_be_a64_peep_cset_sink_scan(tail(xs), nth(1, ins), 4, None);
+            if m.is_none() {
+                xa_be_a64_peep_pre_loop(tail(xs), cons(ins, acc))
+            } else {
+                xa_be_a64_peep_pre_loop(tail(m), cons(ins, xa_append_fast(head(m), acc)))
+            }
+        } else {
+            xa_be_a64_peep_pre_loop(tail(xs), cons(ins, acc))
+        }
+    }
+}
+
+/// True when `xs` contains an instruction with opcode `op` (zero-alloc prescan).
+pub fn xa_be_a64_peep_has_op_p(xs: Val, op: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_eq(head(head(xs)), op) {
+        true
+    } else {
+        xa_be_a64_peep_has_op_p(tail(xs), op)
+    }
+}
+
+/// Pre-peephole pass: sinks `cset` next to its `cmp-i #0` so the backward fusion folds `cset; cmp; csel/b.cc` (bool
+/// boxing of `fcmp` results). Returns `ir` itself when it contains no `cset`.
+pub fn xa_be_a64_peep_pre(ir: Val) -> Val {
+    if al_truthy(&(xa_be_a64_peep_has_op_p(ir, sym("cset")))) {
+        xa_be_a64_peep_pre_loop(ir, None)
+    } else {
+        ir
+    }
+}
+
+/// True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
+pub fn xa_be_a64_peep_frame_base_p(b: Val) -> Val {
+    ((b == 29) || (b == 31))
+}
+
+/// Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
+pub fn xa_be_a64_peep_st_ld_rep(ins: Val, ins1: Val) -> Val {
+    let op = head(ins);
+    let op1 = head(ins1);
+    if ((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) &&
+        (al_eq(op1, sym("ldr-x")) || al_eq(op1, sym("ldur-x"))) &&
+        al_truthy(&(xa_be_a64_peep_frame_base_p(nth(2, ins)))) &&
+        (nth(2, ins) == nth(2, ins1)) &&
+        (nth(3, ins) == nth(3, ins1)) &&
+        numberp(nth(1, ins)) &&
+        numberp(nth(1, ins1)) &&
+        (nth(1, ins) < 29) &&
+        (nth(1, ins1) < 29)) {
+        if (nth(1, ins) == nth(1, ins1)) {
+            sym("drop")
+        } else {
+            vec![sym("mov-rr"), nth(1, ins1), nth(1, ins)]
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
+pub fn xa_be_a64_peep_dead_mov_p(ins: Val, ins1: Val) -> Val {
+    let d = nth(1, ins);
+    let s = nth(2, ins);
+    if numberp(d) {
+        if numberp(s) {
+            if (d < 29) {
+                (if (s < 31) { xa_be_a64_peep_kills_gpr_p(ins1, d) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rewrite `cmp-i r 0; b.eq/b.ne L` to `cbz/cbnz r L` (flags must be dead on fallthrough and at `L`), or return nil.
+pub fn xa_be_a64_peep_cmp0_br(ins: Val, ins1: Val, rest: Val, flag_m: Val) -> Val {
+    if (al_eq(head(ins), sym("cmp-i")) &&
+        (nth(2, ins) == 0) &&
+        numberp(nth(1, ins)) &&
+        (nth(1, ins) < 31) &&
+        al_eq(head(ins1), sym("bcond")) &&
+        ((nth(1, ins1) == "eq") || (nth(1, ins1) == "ne")) &&
+        al_truthy(&(xa_be_a64_peep_flags_dead_both_p(rest, nth(2, ins1), flag_m)))) {
+        vec![(if (nth(1, ins1) == "eq") { sym("cbz") } else { sym("cbnz") }), nth(1, ins), nth(2, ins1)]
+    } else {
+        None
+    }
+}
+
+/// Forward post-RA rewrite loop over the final IR (self/dead moves, frame reload forwarding, cbz/cbnz fusion).
+pub fn xa_be_a64_peep_post_loop(xs: Val, flag_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let rest = tail(xs);
+        let ins1 = (if pairp(rest) { head(rest) } else { None });
+        if (al_eq(op, sym("mov-rr")) && (nth(1, ins) == nth(2, ins))) {
+            xa_be_a64_peep_post_loop(rest, flag_m, acc)
+        } else if (al_eq(op, sym("mov-rr")) && pairp(ins1) && al_truthy(&(xa_be_a64_peep_dead_mov_p(ins, ins1)))) {
+            xa_be_a64_peep_post_loop(rest, flag_m, acc)
+        } else if ins1.is_none() {
+            xa_be_a64_peep_post_loop(rest, flag_m, cons(ins, acc))
+        } else if (al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) {
+            let rep = xa_be_a64_peep_st_ld_rep(ins, ins1);
+            if rep.is_none() {
+                xa_be_a64_peep_post_loop(rest, flag_m, cons(ins, acc))
+            } else if al_eq(rep, sym("drop")) {
+                xa_be_a64_peep_post_loop(tail(rest), flag_m, cons(ins, acc))
+            } else {
+                xa_be_a64_peep_post_loop(tail(rest), flag_m, cons(rep, cons(ins, acc)))
+            }
+        } else if (al_eq(op, sym("cmp-i")) && (!flag_m.is_none())) {
+            let fz = xa_be_a64_peep_cmp0_br(ins, ins1, tail(rest), flag_m);
+            if fz.is_none() {
+                xa_be_a64_peep_post_loop(rest, flag_m, cons(ins, acc))
+            } else {
+                xa_be_a64_peep_post_loop(tail(rest), flag_m, cons(fz, acc))
+            }
+        } else {
+            xa_be_a64_peep_post_loop(rest, flag_m, cons(ins, acc))
+        }
+    }
+}
+
+/// True when `xs` holds any `cmp-i r 0` immediately followed by `b.eq`/`b.ne` (gates the label-info pass).
+pub fn xa_be_a64_peep_has_cmp0_br_p(xs: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        None
+    } else if al_truthy(&({
+        let ins = head(xs);
+        let ins1 = head(tail(xs));
+        (
+            al_eq(head(ins), sym("cmp-i")) &&
+            (
+                (nth(2, ins) == 0) &&
+                (al_eq(head(ins1), sym("bcond")) && ((nth(1, ins1) == "eq") || (nth(1, ins1) == "ne")))
+            )
+        )
+    })) {
+        true
+    } else {
+        xa_be_a64_peep_has_cmp0_br_p(tail(xs))
+    }
+}
+
+/// True when `xs` holds a self move, a dead move, or an adjacent frame store/reload pair (zero-alloc prescan).
+pub fn xa_be_a64_peep_has_mov_st_p(xs: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        None
+    } else if al_truthy(&({
+        let ins = head(xs);
+        let ins1 = head(tail(xs));
+        let op = head(ins);
+        if al_eq(op, sym("mov-rr")) {
+            (if (nth(1, ins) == nth(2, ins)) { true } else { xa_be_a64_peep_dead_mov_p(ins, ins1) })
+        } else if (al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) {
+            (!(xa_be_a64_peep_st_ld_rep(ins, ins1)).is_none())
+        } else {
+            None
+        }
+    })) {
+        true
+    } else {
+        xa_be_a64_peep_has_mov_st_p(tail(xs))
+    }
+}
+
+/// Post-RA AArch64 peephole on a finished function IR list, run before LDP/STP pairing so new adjacencies pair:
+/// drops `mov xA, xA` and dead moves, forwards `str xR,[fp/sp,#o]; ldr xR2,[fp/sp,#o]` and fuses flag-dead
+/// `cmp xR, #0; b.eq/b.ne` into `cbz`/`cbnz`. Returns `ir` itself when nothing applies.
+pub fn xa_be_a64_peep_post(ir: Val) -> Val {
+    let br_p = xa_be_a64_peep_has_cmp0_br_p(ir);
+    if ((!al_truthy(&(br_p))) && (!al_truthy(&(xa_be_a64_peep_has_mov_st_p(ir))))) {
+        ir
+    } else {
+        let flag_m = if al_truthy(&(br_p)) {
+            nth(1, xa_be_a64_peep_label_info(ir, HashMap::new(), HashMap::new(), HashMap::new()))
+        } else {
+            None
+        };
+        xa_be_a64_peep_post_loop(ir, flag_m, None)
+    }
+}
+
+/// AIR-L fixture for the NHR analysis: a leaf, a self-recursive fn, a caller of the leaf, an `hp` reader and its caller.
+pub fn xa_be_a64_nhr_st_src() -> Val {
+    "(air-module nhr_st (attrs privileged)\n    (func leaf ((a i64)) -> (i64) (attrs (effects) (caps))\n      (block entry ((a i64)) (= (r i64) (l.add a (i 1))) (ret r)))\n    (func rec ((a i64)) -> (i64) (attrs (effects trap) (caps))\n      (block entry ((a i64)) (= (r i64) (call (sym rec) a)) (ret r)))\n    (func mid ((a i64)) -> (i64) (attrs (effects trap) (caps))\n      (block entry ((a i64)) (= (r i64) (call (sym leaf) a)) (ret r)))\n    (func hpr ((a i64)) -> (i64) (attrs (effects hp) (caps) noguard)\n      (block entry ((a i64)) (= (h i64) (l.hp.get)) (ret h)))\n    (func up ((a i64)) -> (i64) (attrs (effects trap hp) (caps))\n      (block entry ((a i64)) (= (r i64) (call (sym hpr) a)) (ret r))))"
+}
+
+/// NHR analysis checks: transitive membership, pruning through an `hp` reader, and the local self-recursion check.
+pub fn xa_be_a64_nhr_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_be_a64_nhr_st_src());
+    let funcs = (if al_truthy(&(head(pr))) { xa_air_mod_funcs(tail(pr)) } else { None });
+    let m = xa_be_a64_compute_nhr_fns(funcs);
+    let by_name = xa_be_a64_nhr_st_find(funcs, "rec");
+    let mid_fn = xa_be_a64_nhr_st_find(funcs, "mid");
+    if (!m.is_none()) {
+        if m.contains_key("leaf") {
+            if m.contains_key("rec") {
+                if m.contains_key("mid") {
+                    if (!m.contains_key("hpr")) {
+                        if (!m.contains_key("up")) {
+                            if al_truthy(&(xa_be_a64_fn_local_nhr_p(by_name))) {
+                                if (!al_truthy(&(xa_be_a64_fn_local_nhr_p(mid_fn)))) {
+                                    if al_truthy(&(xa_be_a64_rt_nhr_p("rt_b_len"))) {
+                                        (
+                                            (!al_truthy(&(xa_be_a64_rt_nhr_p("rt_arena_enter")))) &&
+                                            (
+                                                (!al_truthy(&(xa_be_a64_rt_nhr_p("rt_w1d_in_nursery")))) &&
+                                                (!al_truthy(&(xa_be_a64_rt_nhr_p("rt_alloc"))))
+                                            )
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Find the AIR function named `nm` in `funcs` (nil when absent).
+pub fn xa_be_a64_nhr_st_find(funcs: Val, nm: Val) -> Val {
+    if funcs.is_none() {
+        None
+    } else if (xa_air_fn_name(head(funcs)).to_string() == nm) {
+        head(funcs)
+    } else {
+        xa_be_a64_nhr_st_find(tail(funcs), nm)
+    }
+}
+
+/// f64 constant checks: VFP imm8 encodability (incl. the 2^-3..31 range edges) and the exact `fmov-di` encoding.
+pub fn xa_be_a64_fconst_selftest() -> Val {
+    (
+        (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(1))) == 112) &&
+        (
+            (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(3))) == 8) &&
+            (
+                (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(-2.5))) == 132) &&
+                (
+                    (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(0.125))) == 64) &&
+                    (
+                        (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(31))) == 63) &&
+                        (
+                            (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(32))) == -1) &&
+                            (
+                                (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(0.0625))) == -1) &&
+                                (
+                                    (xa_be_a64_fmov_imm8(0) == -1) &&
+                                    (
+                                        (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64(0.1))) == -1) &&
+                                        (
+                                            (xa_be_a64_fmov_imm8(xa_be_a64_f64_to_bits(f64("inf"))) == -1) &&
+                                            (
+                                                (xa_be_a64_fmov_imm8(xa_be_a64_u64_to_i64(9223372036854775808i128)) == -1) &&
+                                                (
+                                                    (xa_be_a64_inst_word(vec![sym("fmov-di"), 1, 112], 0, None) == 510529537) &&
+                                                    (xa_be_a64_inst_word(vec![sym("fmov-di"), 31, 132], 0, None) == 510693407)
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Post-RA peephole checks: self/dead moves, frame reload forwarding (and non-frame refusal), cbz/cbnz fusion only with
+/// dead flags on both paths, and `cset` sinking that stops at labels and `r` writers.
+pub fn xa_be_a64_post_peep_selftest() -> Val {
+    (
+        (xa_be_a64_peep_post(vec![vec![sym("mov-rr"), 3, 3], vec![sym("ret")]]) == vec![vec![sym("ret")]]) &&
+        (
+            (xa_be_a64_peep_post(vec![vec![sym("mov-rr"), 4, 5], vec![sym("movz"), 4, 1, 0], vec![sym("ret")]]) == vec![vec![sym("movz"), 4, 1, 0], vec![sym("ret")]]) &&
+            (
+                (xa_be_a64_peep_post(vec![vec![sym("mov-rr"), 4, 5], vec![sym("add-i"), 4, 4, 1], vec![sym("ret")]]) == vec![vec![sym("mov-rr"), 4, 5], vec![sym("add-i"), 4, 4, 1], vec![sym("ret")]]) &&
+                (
+                    (xa_be_a64_peep_post(vec![vec![sym("stur-x"), 5, 29, -24], vec![sym("ldur-x"), 5, 29, -24], vec![sym("ret")]]) == vec![vec![sym("stur-x"), 5, 29, -24], vec![sym("ret")]]) &&
+                    (
+                        (xa_be_a64_peep_post(vec![vec![sym("str-x"), 5, 31, 16], vec![sym("ldr-x"), 6, 31, 16], vec![sym("ret")]]) == vec![vec![sym("str-x"), 5, 31, 16], vec![sym("mov-rr"), 6, 5], vec![sym("ret")]]) &&
+                        (
+                            (xa_be_a64_peep_post(vec![vec![sym("stur-x"), 5, 0, 8], vec![sym("ldur-x"), 6, 0, 8], vec![sym("ret")]]) == vec![vec![sym("stur-x"), 5, 0, 8], vec![sym("ldur-x"), 6, 0, 8], vec![sym("ret")]]) &&
+                            (
+                                (xa_be_a64_peep_post(vec![vec![sym("stur-x"), 5, 29, -8], vec![sym("ldur-x"), 6, 29, -16], vec![sym("ret")]]) == vec![vec![sym("stur-x"), 5, 29, -8], vec![sym("ldur-x"), 6, 29, -16], vec![sym("ret")]]) &&
+                                (
+                                    (xa_be_a64_peep_post(vec![
+                                        vec![sym("cmp-i"), 3, 0],
+                                        vec![sym("bcond"), "eq", 7],
+                                        vec![sym("movz"), 0, 1, 0],
+                                        vec![sym("ret")],
+                                        vec![sym("lbl"), 7],
+                                        vec![sym("movz"), 0, 2, 0],
+                                        vec![sym("ret")]
+                                    ]) == vec![
+                                        vec![sym("cbz"), 3, 7],
+                                        vec![sym("movz"), 0, 1, 0],
+                                        vec![sym("ret")],
+                                        vec![sym("lbl"), 7],
+                                        vec![sym("movz"), 0, 2, 0],
+                                        vec![sym("ret")]
+                                    ]) &&
+                                    (
+                                        (xa_be_a64_peep_post(vec![
+                                            vec![sym("cmp-i"), 3, 0],
+                                            vec![sym("bcond"), "ne", 7],
+                                            vec![sym("ret")],
+                                            vec![sym("lbl"), 7],
+                                            vec![sym("movz"), 0, 2, 0],
+                                            vec![sym("ret")]
+                                        ]) == vec![
+                                            vec![sym("cbnz"), 3, 7],
+                                            vec![sym("ret")],
+                                            vec![sym("lbl"), 7],
+                                            vec![sym("movz"), 0, 2, 0],
+                                            vec![sym("ret")]
+                                        ]) &&
+                                        (
+                                            (xa_be_a64_peep_post(vec![
+                                                vec![sym("cmp-i"), 3, 0],
+                                                vec![sym("bcond"), "eq", 7],
+                                                vec![sym("ret")],
+                                                vec![sym("lbl"), 7],
+                                                vec![sym("cset"), 0, "eq"],
+                                                vec![sym("ret")]
+                                            ]) == vec![
+                                                vec![sym("cmp-i"), 3, 0],
+                                                vec![sym("bcond"), "eq", 7],
+                                                vec![sym("ret")],
+                                                vec![sym("lbl"), 7],
+                                                vec![sym("cset"), 0, "eq"],
+                                                vec![sym("ret")]
+                                            ]) &&
+                                            (
+                                                (xa_be_a64_peep_post(vec![
+                                                    vec![sym("cmp-i"), 3, 0],
+                                                    vec![sym("bcond"), "ne", 7],
+                                                    vec![sym("cset"), 0, "eq"],
+                                                    vec![sym("ret")],
+                                                    vec![sym("lbl"), 7],
+                                                    vec![sym("ret")]
+                                                ]) == vec![
+                                                    vec![sym("cmp-i"), 3, 0],
+                                                    vec![sym("bcond"), "ne", 7],
+                                                    vec![sym("cset"), 0, "eq"],
+                                                    vec![sym("ret")],
+                                                    vec![sym("lbl"), 7],
+                                                    vec![sym("ret")]
+                                                ]) &&
+                                                (
+                                                    (xa_be_a64_peep_post(vec![
+                                                        vec![sym("cmp-i"), 3, 0],
+                                                        vec![sym("bcond"), "lt", 7],
+                                                        vec![sym("ret")],
+                                                        vec![sym("lbl"), 7],
+                                                        vec![sym("ret")]
+                                                    ]) == vec![
+                                                        vec![sym("cmp-i"), 3, 0],
+                                                        vec![sym("bcond"), "lt", 7],
+                                                        vec![sym("ret")],
+                                                        vec![sym("lbl"), 7],
+                                                        vec![sym("ret")]
+                                                    ]) &&
+                                                    (
+                                                        (xa_be_a64_peep_pre(vec![
+                                                            vec![sym("fcmp-d"), 0, 1],
+                                                            vec![sym("cset"), 0, "mi"],
+                                                            vec![sym("adr-ldr-x"), 1, "rt_val_t"],
+                                                            vec![sym("movz"), 2, 7, 0],
+                                                            vec![sym("cmp-i"), 0, 0],
+                                                            vec![sym("csel"), 0, 1, 2, "ne"]
+                                                        ]) == vec![
+                                                            vec![sym("fcmp-d"), 0, 1],
+                                                            vec![sym("adr-ldr-x"), 1, "rt_val_t"],
+                                                            vec![sym("movz"), 2, 7, 0],
+                                                            vec![sym("cset"), 0, "mi"],
+                                                            vec![sym("cmp-i"), 0, 0],
+                                                            vec![sym("csel"), 0, 1, 2, "ne"]
+                                                        ]) &&
+                                                        (
+                                                            (xa_be_a64_peep_pre(vec![
+                                                                vec![sym("cset"), 0, "mi"],
+                                                                vec![sym("lbl"), 9],
+                                                                vec![sym("movz"), 2, 7, 0],
+                                                                vec![sym("cmp-i"), 0, 0]
+                                                            ]) == vec![
+                                                                vec![sym("cset"), 0, "mi"],
+                                                                vec![sym("lbl"), 9],
+                                                                vec![sym("movz"), 2, 7, 0],
+                                                                vec![sym("cmp-i"), 0, 0]
+                                                            ]) &&
+                                                            (xa_be_a64_peep_pre(vec![vec![sym("cset"), 0, "mi"], vec![sym("movz"), 0, 7, 0], vec![sym("cmp-i"), 0, 0]]) == vec![vec![sym("cset"), 0, "mi"], vec![sym("movz"), 0, 7, 0], vec![sym("cmp-i"), 0, 0]])
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
+pub fn xa_be_a64_p9_peep_selftest() -> Val {
+    if (!al_truthy(&(xa_be_a64_fconst_selftest()))) {
+        panic!("{}", "a64 P9 f64 constant selftest failed");
+    } else if (!al_truthy(&(xa_be_a64_post_peep_selftest()))) {
+        panic!("{}", "a64 P9 post-RA peephole selftest failed");
+    } else if (!al_truthy(&(xa_be_a64_nhr_selftest()))) {
+        panic!("{}", "a64 P9 NHR selftest failed");
+    } else {
+        true
+    }
+}
+

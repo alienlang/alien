@@ -216,7 +216,7 @@
         "al_i32_vec_make" "al_i64_vec_make" "al_f64_vec_make" "al_f32_vec_make" "al_u8_vec_make"
         "al_u8_vec_find" "al_append" "al_member" "al_assoc"
         "al_len" "al_sub" "al_int" "al_f64" "al_str" "al_cat"
-        "al_get" "al_map_get_or" "al_put" "al_has" "al_del" "al_map_keys" "al_map_vals"
+        "al_get" "al_map_get_or" "al_map_fold" "al_put" "al_has" "al_del" "al_map_keys" "al_map_vals"
         "al_apply" "al_assert" "al_error" "al_big_int" "al_nan" "al_inf"
         "al_catch_return" "al_return_val" "al_future" "al_force"
         "al_recv" "al_recv_timeout" "al_quasiquote" "al_unquote" "al_unquote_splice"
@@ -2033,6 +2033,7 @@
     ("al_u8_vec_find" 3 "u8-vec-find")
     ("al_get" 2 "map-get" "get")
     ("al_map_get_or" 3 "map-get-or" "get-or")
+    ("al_map_fold" 3 "map-fold")
     ("al_vec_get_or" 3 "vec-get-or" "pvec-get-or")
     ("al_list_head_or" 2 "list-head-or")
     ("al_has" 2 "map-has" "has")

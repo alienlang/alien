@@ -565,9 +565,18 @@
          (and (fx= argc 2) (equal bn "f64-beam-pop")) (and (fx= argc 3) (equal bn "f64-beam-sort"))
          (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
          (and (fx= argc 10) (equal bn "f32-beam-step"))
-         (and (fx= argc 10) (equal bn "f32-beam-search")))
+         (and (fx= argc 10) (equal bn "f32-beam-search"))
+         (and (fx= argc 4) (equal bn "i64-vec-ntt")))
      0)
     (t -1)))
+
+;; Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
+;; `i64-vec-ntt`, else f64-vec.
+(def xa-air-l-ro-upd-base (bn)
+  (cond
+    ((equal bn "f32-vec-rng-select") "i32-vec")
+    ((equal bn "i64-vec-ntt") "i64-vec")
+    (t "f64-vec")))
 
 ;; Argument index of the container an ownership-preserving update builtin returns, else -1.
 (def xa-air-l-uniq-upd-idx (bn argc)
@@ -658,7 +667,7 @@
       ;; The f32 gather-dot and f64 beam builtins update their f64-vec in place only when it is uniquely owned.
       ((>= (xa-air-l-ro-upd-idx bn (xa-list-len args)) 0)
        (if (equal (xa-air-l-uniq-expr-base (nth (xa-air-l-ro-upd-idx bn (xa-list-len args)) args) env st)
-                  (if (equal bn "f32-vec-rng-select") "i32-vec" "f64-vec"))
+                  (xa-air-l-ro-upd-base bn))
          (cat "rt_fbip_" (sub (nth 1 (xa-builtin-info bn)) 5 (len (nth 1 (xa-builtin-info bn)))))
          nil))
       ((equal bn "u8-vec-copy-str")
@@ -2191,14 +2200,16 @@
                         (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-l-def-fn-attrs def-item retcnt))))
              (cons (xa-air-ok fn) st2))))))))
 
-;; Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
-;; the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+;; Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
+;; (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
 (def xa-air-l-def-fn-attrs (def-item retcnt)
-  (let ((lo (and (fx> (xa-list-len def-item) 14) (not (null (nth 14 def-item))))))
-    (cond
-      ((fx< retcnt 0) (if lo (list "var-results" "loop-opt") (list "var-results")))
-      (lo (list "loop-opt"))
-      (t nil))))
+  (let* ((lo (if (fx> (xa-list-len def-item) 14) (nth 14 def-item) nil))
+         (a0 (cond
+               ((eq lo 'no-vec) (list "loop-opt" "no-loop-vec"))
+               ((eq lo 'acr-preempt) (list "loop-opt" "acr-preempt"))
+               ((not (null lo)) (list "loop-opt"))
+               (t nil))))
+    (if (fx< retcnt 0) (cons "var-results" a0) a0)))
 
 ;; Lower all top-level module definitions in order, appending any lifted lambda functions and finalized
 ;; module data entries.

@@ -503,38 +503,17 @@ func xaBeX64RtVariadicP(rtName string) bool {
 	}
 }
 
-// Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
-// do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+// Classify x86-64 non-allocating FFI runtime helpers: shared portable FFI nogc leaves plus the 3 x86-64 BMI2 leaves.
 // local
 func xaBeX64FfiNogcP(nm any) any {
-	return (alEqual(nm, "rt_ffi_find_json_special") ||
-		alEqual(nm, "rt_ffi_skip_json_ws") ||
-		alEqual(nm, "rt_ffi_span_eq") ||
-		alEqual(nm, "rt_ffi_memeq") ||
-		alEqual(nm, "rt_ffi_copy_at") ||
-		alEqual(nm, "rt_ffi_memcpy") ||
-		alEqual(nm, "rt_ffi_memset") ||
-		alEqual(nm, "rt_ffi_read_u8") ||
-		alEqual(nm, "rt_ffi_write_u8") ||
-		alEqual(nm, "rt_ffi_read_i64_fx") ||
-		alEqual(nm, "rt_ffi_read_i32") ||
-		alEqual(nm, "rt_ffi_read_u32") ||
-		alEqual(nm, "rt_ffi_write_i32") ||
-		alEqual(nm, "rt_ffi_write_i64") ||
-		alEqual(nm, "rt_ffi_write_f64") ||
-		alEqual(nm, "rt_ffi_scan_copy_json_str") ||
-		alEqual(nm, "rt_ffi_parse_i64_to") ||
-		alEqual(nm, "rt_ffi_parse_f64_to") ||
-		alEqual(nm, "rt_ffi_read_leb128_to") ||
-		alEqual(nm, "rt_ffi_read_zigzag_to") ||
-		alEqual(nm, "rt_ffi_read_zigzag_array") ||
-		alEqual(nm, "rt_ffi_write_leb128") ||
-		alEqual(nm, "rt_ffi_write_zigzag") ||
-		alEqual(nm, "rt_ffi_write_zigzag_from") ||
-		alEqual(nm, "rt_ffi_write_zigzag_array") ||
-		alEqual(nm, "rt_ffi_bmi2_probe") ||
-		alEqual(nm, "rt_ffi_leb128_dec_bmi2") ||
-		alEqual(nm, "rt_ffi_leb128_enc_bmi2"))
+	return alOr(
+		xaAirFfiNogcP(nm),
+		func() any {
+			return (alEqual(nm, "rt_ffi_bmi2_probe") ||
+				alEqual(nm, "rt_ffi_leb128_dec_bmi2") ||
+				alEqual(nm, "rt_ffi_leb128_enc_bmi2"))
+		},
+	)
 }
 
 // Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
@@ -866,7 +845,7 @@ func xaBeX64RtFixedArityBHi(rtName any, c5 any) any {
 			alEqual(rtName, "rt_b_member") ||
 			alEqual(rtName, "rt_b_make_pid")) {
 			return 2
-		} else if alEqual(rtName, "rt_b_map_put") {
+		} else if (alEqual(rtName, "rt_b_map_put") || alEqual(rtName, "rt_b_map_fold")) {
 			return 3
 		} else if (alEqual(rtName, "rt_b_mapp") ||
 			alEqual(rtName, "rt_b_map_len") ||
@@ -1059,6 +1038,8 @@ func xaBeX64RtFixedArity1(rtName any) any {
 		return 1
 	} else if alTruthy(xaWordRtArity4P(rtName)) {
 		return 4
+	} else if alTruthy(xaWordRtArity3P(rtName)) {
+		return 3
 	} else if ((alAt(rtName, 3) == 98) && (alAt(rtName, 4) == 95)) {
 		return xaBeX64RtFixedArityB(rtName)
 	} else {
@@ -1960,6 +1941,8 @@ func xaBeX64InstMayUseTmpP(ins any) any {
 		alEqual(op, "l.fsub") ||
 		alEqual(op, "l.fmul") ||
 		alEqual(op, "l.fdiv") ||
+		alEqual(op, "l.fmin") ||
+		alEqual(op, "l.fmax") ||
 		alEqual(op, "l.fcmp") ||
 		alEqual(op, "l.cvt.i64.f64") ||
 		alEqual(op, "l.cvt.f64.i64") ||
@@ -3372,7 +3355,9 @@ func xaBeX64MirLConstraints(op any, c2 any) any {
 		if (alEqual(op, "l.fadd") ||
 			alEqual(op, "l.fsub") ||
 			alEqual(op, "l.fmul") ||
-			alEqual(op, "l.fdiv")) {
+			alEqual(op, "l.fdiv") ||
+			alEqual(op, "l.fmin") ||
+			alEqual(op, "l.fmax")) {
 			return 8
 		} else {
 			return 0
@@ -3563,10 +3548,13 @@ func xaBeX64MirVTieIdx(opstr any, rawArgs any, dsts any) any {
 			return nil
 		}
 	} else if (alEqual(opstr, "v.add") ||
+		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
-		alEqual(opstr, "v.or")) {
+		alEqual(opstr, "v.or") ||
+		alEqual(opstr, "v.and") ||
+		alEqual(opstr, "v.xor")) {
 		if (pairp(rawArgs) &&
 			alEq(xaAirVOpTag(alHead(rawArgs)), alSym("var")) &&
 			pairp(dsts) &&
@@ -3951,8 +3939,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 		)
 		f0 := func() any { if alTruthy(safepointP) { return 1 }; return 0 }()
 		f1 := func() any { if alTruthy(callP) { return (f0 | 2) }; return f0 }()
-		f2 := func() any { if alTruthy(inNursP) { return (f1 | 4) }; return f1 }()
-		f4 := func() any { if alTruthy(arenaEnterP) { return (f2 | 16) }; return f2 }()
+		f4 := func() any { if alTruthy(arenaEnterP) { return (f1 | 16) }; return f1 }()
 		f5 := func() any { if alTruthy(arenaExitP) { return (f4 | 32) }; return f4 }()
 		f6 := func() any { if alTruthy(catchEnterP) { return (f5 | 64) }; return f5 }()
 		flags := func() any { if alTruthy(catchExitP) { return (f6 | 128) }; return f6 }()
@@ -3962,7 +3949,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 			} else if (alTruthy(callP) || alTruthy(arenaExitP) || alTruthy(safepointP) || alTruthy(arenaEnterP)) {
 				return allCallerClobs
 			} else if alTruthy(inNursP) {
-				return []any{"r10"}
+				return []any{"r10", "flags"}
 			} else {
 				return nil
 			}

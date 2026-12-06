@@ -111,7 +111,7 @@
     (151
       (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
-    ((152 153 154 158 159 160 179 181)
+    ((152 153 154 158 159 160 179 181 184 185 192 193 194 195)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (180 (if (fx>= (nth 1 ins) 8) 9 8))
     ((164 165 166 167 172 173 174 175 176 177 178) 5)
@@ -409,8 +409,13 @@
     (178 (xa-enc-gsbase-raw 3 (nth 1 ins) acc))
     (180 (xa-enc-movdqu-xrip-raw (nth 1 ins) (nth 2 ins) vaddr lbls acc))
     (181 (xa-enc-xx-raw 102 100 (nth 1 ins) (nth 2 ins) acc))
-    (184 (error "xa-enc-inst-raw: op 184 is reserved/unsupported"))
-    (185 (error "xa-enc-inst-raw: op 185 is reserved/unsupported"))
+    ;; minsd / maxsd xmm, xmm (F2 [REX] 0F 5D / 5F /r): dst = (dst < src) ? dst : src (resp. >), the AIR-L l.fmin / l.fmax.
+    (184 (xa-enc-xx-raw 242 93 (nth 1 ins) (nth 2 ins) acc))
+    (185 (xa-enc-xx-raw 242 95 (nth 1 ins) (nth 2 ins) acc))
+    (192 (xa-enc-xx-raw 102 212 (nth 1 ins) (nth 2 ins) acc))
+    (193 (xa-enc-xx-raw 102 251 (nth 1 ins) (nth 2 ins) acc))
+    (194 (xa-enc-xx-raw 102 92 (nth 1 ins) (nth 2 ins) acc))
+    (195 (xa-enc-xx-raw 102 219 (nth 1 ins) (nth 2 ins) acc))
     (186 (xa-enc-fence-raw (nth 1 ins) acc))
     (187 (xa-enc-idxop-disp-raw 1 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
     (188 (xa-enc-idxop-disp-raw 1 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
@@ -1173,8 +1178,19 @@
 (def xa-push-elf-ehdr-raw (entry acc)
   (xa-push-elf-ehdr-phnum-raw entry 2 acc))
 
-;; First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
-(def xa-elf-air-jit-code-off () 272)
+;; First code byte offset of a standard 2-PHDR ELF64 image: 64B header + 2x56B PHDRs (176B) padded to 32B (192B = 0xc0).
+(def xa-elf-code-off () 192)
+
+;; First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + 40-byte JIT note (272B)
+;; padded to a 32-byte boundary (288B = 0x120).
+(def xa-elf-air-jit-code-off () 288)
+
+;; Validate that `code-off` is 32-byte aligned and >= `hdr-bytes`, returning the zero-pad byte count.
+(def xa-elf-hdr-pad (code-off hdr-bytes)
+  (let ((pad (- code-off hdr-bytes)))
+    (if (or (not (fx= (fxand code-off 31) 0)) (fx< pad 0))
+      (error (cat "ELF code-off not 32-byte aligned or < headers: " (str code-off)))
+      pad)))
 
 ;; Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
 ;; (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
@@ -1321,7 +1337,7 @@
 ;; Assemble code/data/bss into a 2-segment (RX text + RW data/bss) static ELF64 image at vbase 0x400000.
 (def xa-emit-elf-core (codeinsts datainsts bsssize)
   (let* ((vbase 4194304)
-         (codeoff 176)
+         (codeoff (xa-elf-code-off))
          (rel (xa-relax-code-chunk codeinsts codeoff vbase nil))
          (codeend (car rel))
          (tbl1 (nth 1 rel))
@@ -1340,7 +1356,8 @@
          (r0 (xa-push-elf-ehdr-raw entry nil))
          (r1 (xa-push-elf-phdr-raw 5 0 vbase codeend codeend r0))
          (r2 (xa-push-elf-phdr-raw 6 dataoff datavaddr datasz dmemsz r1))
-         (r3 (xa-pass2-raw-loop rcode codeoff vbase tbl3 r2))
+         (r2p (xa-push-zeros-raw (xa-elf-hdr-pad codeoff 176) r2))
+         (r3 (xa-pass2-raw-loop rcode codeoff vbase tbl3 r2p))
          (padlen (- dataoff codeend))
          (r4 (xa-push-zeros-raw padlen r3))
          (r5 (xa-pass2-raw-loop dnorm 0 datavaddr tbl3 r4))
@@ -2030,7 +2047,9 @@
          (h0 (xa-push-elf-ehdr-phnum-raw entry (if note-p 3 2) nil))
          (h1 (xa-push-elf-phdr-raw 5 0 vbase codeend codeend h0))
          (h2 (xa-push-elf-phdr-raw 6 dataoff datavaddr datasz dmemsz h1))
-         (h3 (if note-p (xa-push-air-jit-note-raw vbase note-desc h2) h2))
+         (h3 (xa-push-zeros-raw (xa-elf-hdr-pad (if note-p (xa-elf-air-jit-code-off) (xa-elf-code-off))
+                                  (if note-p 272 176))
+               (if note-p (xa-push-air-jit-note-raw vbase note-desc h2) h2)))
          (chunks (xa-rev-prepend h3 bodychunks))
          (totbytes (+ dataoff datasz)))
     (vec (cons totbytes chunks) tbl3 codeend dataoff datasz dmemsz note-p)))

@@ -150,11 +150,16 @@ const char *rt_vulkan_kernel_name(int idx) {
 
 static RtVulkanStatus rt_vk_open_loader(RtVulkanCtx *ctx, const char *path) {
     static const char *const probe[] = {
-        "libvulkan.so.1", "libvulkan.so",
-#if defined(__APPLE__)
+#if defined(__ANDROID__)
+        "libvulkan.so"
+#elif defined(__APPLE__)
         "libvulkan.1.dylib",
-#endif
         "libMoltenVK.dylib"
+#else
+        "libvulkan.so.1",
+        "libvulkan.so",
+        "libMoltenVK.dylib"
+#endif
     };
     size_t n = path ? 1u : sizeof(probe) / sizeof(probe[0]);
     for (size_t i = 0; i < n && !ctx->dl; ++i) {
@@ -163,7 +168,13 @@ static RtVulkanStatus rt_vk_open_loader(RtVulkanCtx *ctx, const char *path) {
         if (ctx->dl) snprintf(ctx->loader_path, sizeof(ctx->loader_path), "%s", p);
     }
     if (!ctx->dl) {
+#if defined(__ANDROID__)
+        rt_vk_set_err(ctx, "Vulkan loader not found (libvulkan.so)", VK_SUCCESS);
+#elif defined(__APPLE__)
+        rt_vk_set_err(ctx, "Vulkan loader not found (libvulkan.1.dylib / libMoltenVK.dylib)", VK_SUCCESS);
+#else
         rt_vk_set_err(ctx, "Vulkan loader not found (libvulkan.so.1 / libvulkan.so / libMoltenVK.dylib)", VK_SUCCESS);
+#endif
         return RT_VULKAN_ERR_UNAVAILABLE;
     }
     RT_VK_LOAD_DLSYM(ctx->fn.vkGetInstanceProcAddr, dlsym(ctx->dl, "vkGetInstanceProcAddr"));

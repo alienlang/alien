@@ -1,9 +1,9 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1276,6 +1276,8 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc3_word(524288000, a1, a2, a3, a4)
     } else if __xar_case_k == sym("fcmp-d") {
         xa_be_a64_dproc2_word(509616128, 0, a1, a2)
+    } else if __xar_case_k == sym("fcsel-d") {
+        xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, a1, a2, a3) | al_wrap((xa_be_a64_cc_code(a4) << 12))))
     } else if __xar_case_k == sym("fmov-dd") {
         xa_be_a64_dproc2_word(509624320, a1, a2, 0)
     } else if __xar_case_k == sym("fmov-dx") {
@@ -1316,6 +1318,8 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc2_word(238139392, a1, a2, 0)
     } else if __xar_case_k == sym("v-add") {
         xa_be_a64_dproc2_word((237011968 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-sub") {
+        xa_be_a64_dproc2_word((773882880 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
     } else if __xar_case_k == sym("v-mul") {
         xa_be_a64_dproc2_word((237018112 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
     } else if __xar_case_k == sym("v-mla") {
@@ -1324,6 +1328,8 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc2_word((773884928 | xa_be_a64_v_arr_bits(a1, true)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fadd") {
         xa_be_a64_dproc2_word((237032448 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-fsub") {
+        xa_be_a64_dproc2_word((245421056 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fmul") {
         xa_be_a64_dproc2_word((773905408 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else {
@@ -1355,6 +1361,32 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
                 panic!("{}", "Invalid AArch64 NEON orr arrangement");
             }
         }), a2, a3, a4)
+    } else if __xar_case_k == sym("v-and") {
+        xa_be_a64_dproc2_word((236985344 | {
+            let __xar_case_k_2 = a1;
+            if __xar_case_k_2 == sym("b8") {
+                0
+            } else if __xar_case_k_2 == sym("b16") {
+                1073741824
+            } else {
+                panic!("{}", "Invalid AArch64 NEON and arrangement");
+            }
+        }), a2, a3, a4)
+    } else if __xar_case_k == sym("v-eor") {
+        if numberp(a1) {
+            xa_be_a64_dproc2_word(1847598080, a1, a2, a3)
+        } else {
+            xa_be_a64_dproc2_word((773856256 | {
+                let __xar_case_k_2 = a1;
+                if __xar_case_k_2 == sym("b8") {
+                    0
+                } else if __xar_case_k_2 == sym("b16") {
+                    1073741824
+                } else {
+                    panic!("{}", "Invalid AArch64 NEON eor arrangement");
+                }
+            }), a2, a3, a4)
+        }
     } else if __xar_case_k == sym("v-mov") {
         xa_be_a64_dproc2_word(1319115776, a1, a2, a2)
     } else if __xar_case_k == sym("v-fcvtl") {
@@ -1403,6 +1435,8 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_v_copy_word(1308634112, 32, a1, a2, a3)
     } else if __xar_case_k == sym("v-movi0") {
         xa_be_a64_u32((1862329344 | xa_be_a64_chk_reg31(a1, "rd")))
+    } else if __xar_case_k == sym("fmov-di") {
+        xa_be_a64_u32((509612032 | (al_wrap((xa_be_a64_chk_u(a2, 255, "fmov imm8") << 13)) | xa_be_a64_chk_reg31(a1, "rd"))))
     } else if __xar_case_k == sym("ldr-rq") {
         xa_be_a64_ldst_reg_word(1021339648, a1, a2, a3, a4)
     } else if __xar_case_k == sym("str-rq") {
@@ -1461,6 +1495,22 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word(1579689984, a1, a2, 0)
     } else if __xar_case_k == sym("v-sha256su1") {
         xa_be_a64_dproc2_word(1577082880, a1, a2, a3)
+    } else if __xar_case_k == sym("v-aese") {
+        xa_be_a64_dproc2_word(1311262720, a1, a2, 0)
+    } else if __xar_case_k == sym("v-aesmc") {
+        xa_be_a64_dproc2_word(1311270912, a1, a2, 0)
+    } else if __xar_case_k == sym("v-pmull") {
+        xa_be_a64_dproc2_word(249618432, a1, a2, a3)
+    } else if __xar_case_k == sym("v-pmull2") {
+        xa_be_a64_dproc2_word(1323360256, a1, a2, a3)
+    } else if __xar_case_k == sym("v-ext") {
+        xa_be_a64_dproc2_word((1845493760 | al_wrap((xa_be_a64_chk_u(a4, 15, "ext imm4") << 11))), a1, a2, a3)
+    } else if __xar_case_k == sym("v-rbit") {
+        xa_be_a64_dproc2_word(1851807744, a1, a2, 0)
+    } else if __xar_case_k == sym("v-zip1-d") {
+        xa_be_a64_dproc2_word(1321220096, a1, a2, a3)
+    } else if __xar_case_k == sym("v-ins-s") {
+        xa_be_a64_v_copy_word(1308630016, 32, a1, a2, a3)
     } else {
         panic!("{}", concat("Unknown AArch64 opcode: ", op.to_string()));
     }
@@ -2109,15 +2159,28 @@ pub fn xa_be_a64_data_form_p(op: Val) -> Val {
             (
                 al_eq(op, sym("align16")) ||
                 (
-                    al_eq(op, sym("u64")) ||
+                    al_eq(op, sym("align32")) ||
                     (
-                        al_eq(op, sym("u64-lbl")) ||
-                        (al_eq(op, sym("addr")) || (al_eq(op, sym("bytes")) || al_eq(op, sym("zeros"))))
+                        al_eq(op, sym("u64")) ||
+                        (
+                            al_eq(op, sym("u64-lbl")) ||
+                            (al_eq(op, sym("addr")) || (al_eq(op, sym("bytes")) || al_eq(op, sym("zeros"))))
+                        )
                     )
                 )
             )
         )
     )
+}
+
+/// Push `n` AArch64 `nop` (`0xd503201f`) 4-byte chunks onto `acc` (in reverse order).
+// local
+fn xa_be_a64_push_nops_enc(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_be_a64_push_nops_enc(al_wrap((n - 1)), cons(xa_pk_u32(3573751839), acc))
+    }
 }
 
 /// Bind queued label names to a virtual address and code/data flag, rejecting duplicate definitions.
@@ -2144,6 +2207,8 @@ pub fn xa_be_a64_form_size(form: Val, pos: Val) -> Val {
         xa_be_a64_align_pad(pos, 8)
     } else if __xar_case_k == sym("align16") {
         xa_be_a64_align_pad(pos, 16)
+    } else if __xar_case_k == sym("align32") {
+        xa_be_a64_align_pad(pos, 32)
     } else if __xar_case_k == sym("u64") || __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") {
         8
     } else if __xar_case_k == sym("bytes") {
@@ -2179,8 +2244,8 @@ pub fn xa_be_a64_layout_loop(forms: Val, pos: Val, vbase: Val, pending: Val, lbl
         let __xar_case_k = op;
         if __xar_case_k == sym("lbl") {
             xa_be_a64_layout_loop(tail(forms), pos, vbase, cons(head(tail(form)), pending), lbls)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
             xa_be_a64_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, lbls)
         } else if __xar_case_k == sym("u64") || __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") || __xar_case_k == sym("bytes") || __xar_case_k == sym("zeros") {
             let sz = xa_be_a64_form_size(form, pos);
@@ -2291,8 +2356,9 @@ pub fn xa_be_a64_layout_code_fixpoint(forms: Val, start_pos: Val, vbase: Val) ->
     }
 }
 
-/// Pass-2 encoder converting laid-out code or data forms into packed little-endian byte chunks.
-pub fn xa_be_a64_encode_loop(forms: Val, pos: Val, vbase: Val, lbls: Val, acc: Val) -> Val {
+/// Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
+/// Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+pub fn xa_be_a64_encode_loop_ex(forms: Val, pos: Val, vbase: Val, lbls: Val, code_p: Val, acc: Val) -> Val {
     if forms.is_none() {
         acc
     } else {
@@ -2300,52 +2366,61 @@ pub fn xa_be_a64_encode_loop(forms: Val, pos: Val, vbase: Val, lbls: Val, acc: V
         let op = head(form);
         let __xar_case_k = op;
         if __xar_case_k == sym("lbl") {
-            xa_be_a64_encode_loop(tail(forms), pos, vbase, lbls, acc)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
-            xa_be_a64_encode_loop(tail(forms), (pos + pad), vbase, lbls, xa_push_zeros_raw(pad, acc))
+            xa_be_a64_encode_loop_ex(tail(forms), pos, vbase, lbls, code_p, acc)
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + pad), vbase, lbls, code_p, if (al_truthy(&(code_p)) && al_eq(op, sym("align32")) && ((pad & 3) == 0)) {
+                xa_be_a64_push_nops_enc((pad >> 2), acc)
+            } else {
+                xa_push_zeros_raw(pad, acc)
+            })
         } else if __xar_case_k == sym("zeros") {
             let cnt = nth(1, form);
             if (cnt > 0) {
-                xa_be_a64_encode_loop(tail(forms), (pos + cnt), vbase, lbls, xa_push_zeros_raw(cnt, acc))
+                xa_be_a64_encode_loop_ex(tail(forms), (pos + cnt), vbase, lbls, code_p, xa_push_zeros_raw(cnt, acc))
             } else {
-                xa_be_a64_encode_loop(tail(forms), pos, vbase, lbls, acc)
+                xa_be_a64_encode_loop_ex(tail(forms), pos, vbase, lbls, code_p, acc)
             }
         } else if __xar_case_k == sym("bytes") {
             let s = nth(1, form);
-            xa_be_a64_encode_loop(tail(forms), (pos + s.len()), vbase, lbls, xa_push_ascii_raw(s, acc))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + s.len()), vbase, lbls, code_p, xa_push_ascii_raw(s, acc))
         } else if __xar_case_k == sym("u64") {
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, xa_push_u64_raw(nth(1, form), acc))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, xa_push_u64_raw(nth(1, form), acc))
         } else if __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") {
             let tgt = xa_be_a64_lookup_lbl(nth(1, form), lbls, None);
             let addend = (if (xa_list_len(form) >= 3) { nth(2, form) } else { 0 });
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, xa_push_u64_raw((tgt + addend), acc))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, xa_push_u64_raw((tgt + addend), acc))
         } else if __xar_case_k == sym("adr-lbl") {
             let ws = xa_be_a64_adrp_words(nth(1, form), nth(2, form), (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         } else if __xar_case_k == sym("adr-lbl-add") {
             let ws = xa_be_a64_adrp_add_words(nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         } else if __xar_case_k == sym("adr-ldr-x") {
             let ws = xa_be_a64_adrp_ldr_words(nth(1, form), nth(2, form), (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         } else if __xar_case_k == sym("adr-str-x") {
             let ws = xa_be_a64_adrp_str_words(nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         } else if __xar_case_k == sym("bcond-far") {
             let ws = xa_be_a64_bcond_far_words(nth(1, form), nth(2, form), (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         } else if __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") {
             let ws = xa_be_a64_cbz_far_words(al_eq(op, sym("cbnz-far")), nth(1, form), nth(2, form), (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         } else if __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") {
             let ws = xa_be_a64_tbz_far_words(al_eq(op, sym("tbnz-far")), nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         } else {
             let w = xa_be_a64_inst_word(form, (vbase + pos), lbls);
-            xa_be_a64_encode_loop(tail(forms), (pos + 4), vbase, lbls, cons(xa_pk_u32(w), acc))
+            xa_be_a64_encode_loop_ex(tail(forms), (pos + 4), vbase, lbls, code_p, cons(xa_pk_u32(w), acc))
         }
     }
+}
+
+/// Pass-2 code encoder converting laid-out code forms into packed little-endian byte chunks.
+pub fn xa_be_a64_encode_loop(forms: Val, pos: Val, vbase: Val, lbls: Val, acc: Val) -> Val {
+    xa_be_a64_encode_loop_ex(forms, pos, vbase, lbls, true, acc)
 }
 
 /// Emit the 64-byte ELF64 executable header for Linux AArch64 (`e_machine = EM_AARCH64 = 183`).
@@ -2387,11 +2462,11 @@ pub fn xa_be_a64_data_seg_layout(code_end: i64, vbase: i64) -> Val {
 }
 
 /// Two-segment static Linux AArch64 ELF64 writer:
-/// Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
+/// Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 /// Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 pub fn xa_be_a64_emit_elf(code_forms: Val, data_forms: Val, bss_size: Val) -> Val {
     let vbase = 4194304;
-    let code_off = 176;
+    let code_off = xa_elf_code_off();
     let cinfo = xa_be_a64_layout_code_fixpoint(code_forms, code_off, vbase);
     let code_end = nth(0, cinfo);
     let tbl1 = nth(1, cinfo);
@@ -2410,10 +2485,11 @@ pub fn xa_be_a64_emit_elf(code_forms: Val, data_forms: Val, bss_size: Val) -> Va
     let r0 = xa_be_a64_push_ehdr(entry, 2, None);
     let r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0);
     let r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1);
-    let r3 = xa_be_a64_encode_loop(wcode, code_off, vbase, tbl3, r2);
+    let r2p = xa_push_zeros_raw(xa_elf_hdr_pad(code_off, 176), r2);
+    let r3 = xa_be_a64_encode_loop(wcode, code_off, vbase, tbl3, r2p);
     let gap = (data_off - code_end);
     let r4 = xa_push_zeros_raw(gap, r3);
-    let r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4);
+    let r5 = xa_be_a64_encode_loop_ex(data_forms, 0, data_vaddr, tbl3, None, r4);
     let tot_bytes = (data_off + data_sz);
     cons(tot_bytes, reverse(r5))
 }
@@ -2580,9 +2656,13 @@ fn xa_be_a64_obj_encode_code_loop(forms: Val, pos: Val, oenv: Val, bytes_acc: Va
             let __xar_case_k = op;
             if __xar_case_k == sym("lbl") {
                 xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
-            } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
-                let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
-                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, xa_push_zeros_raw(pad, bytes_acc), trels_acc, ext_st)
+            } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+                let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
+                xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, if (al_eq(op, sym("align32")) && ((pad & 3) == 0)) {
+                    xa_be_a64_push_nops_enc((pad >> 2), bytes_acc)
+                } else {
+                    xa_push_zeros_raw(pad, bytes_acc)
+                }, trels_acc, ext_st)
             } else if __xar_case_k == sym("zeros") {
                 let cnt = head(tail(form));
                 if (cnt > 0) {
@@ -2680,8 +2760,8 @@ pub fn xa_be_a64_obj_encode_data(forms: Val, pos: Val, text_lbls: Val, data_lbls
         let __xar_case_k = op;
         if __xar_case_k == sym("lbl") {
             xa_be_a64_obj_encode_data(tail(forms), pos, text_lbls, data_lbls, bss_lbls, ext_set, bytes_acc, drels_acc)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") {
-            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align16")) { 16 } else { 8 }));
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+            let pad = xa_be_a64_align_pad(pos, (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) }));
             xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + pad)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(pad, bytes_acc), drels_acc)
         } else if __xar_case_k == sym("zeros") {
             let cnt = nth(1, form);

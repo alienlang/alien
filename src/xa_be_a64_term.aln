@@ -1207,6 +1207,26 @@
                   ((and (or (equal lop "l.gt") (equal lop "l.le"))
                         (eq (xa-air-v-op-tag la0) 'imm-i) (equal (xa-air-v-op-arg1 la0) 0))
                    (cons (if (equal lop "l.gt") "ne" "eq") la1))
+                  (t nil)))
+              (uinfo
+                (cond
+                  ((or (not (null zarg)) (not (null sinfo))) nil)
+                  ((and (or (equal lop "l.ugt") (equal lop "l.ule")) (eq (xa-air-v-op-tag la1) 'imm-i)
+                        (equal (str (xa-air-v-op-type la0 valtbl)) "i64"))
+                   (let ((k (xa-air-v-op-arg1 la1)))
+                     (cond
+                       ((equal k 4294967295) (list (if (equal lop "l.ugt") "ne" "eq") la0 32))
+                       ((equal k 65535) (list (if (equal lop "l.ugt") "ne" "eq") la0 16))
+                       ((equal k 255) (list (if (equal lop "l.ugt") "ne" "eq") la0 8))
+                       (t nil))))
+                  ((and (or (equal lop "l.ult") (equal lop "l.uge")) (eq (xa-air-v-op-tag la0) 'imm-i)
+                        (equal (str (xa-air-v-op-type la1 valtbl)) "i64"))
+                   (let ((k (xa-air-v-op-arg1 la0)))
+                     (cond
+                       ((equal k 4294967295) (list (if (equal lop "l.ult") "ne" "eq") la1 32))
+                       ((equal k 65535) (list (if (equal lop "l.ult") "ne" "eq") la1 16))
+                       ((equal k 255) (list (if (equal lop "l.ult") "ne" "eq") la1 8))
+                       (t nil))))
                   (t nil))))
          (cond
            ((not (null zarg))
@@ -1230,6 +1250,19 @@
                           st
                           (xa-be-a64-load-op-gpr sarg 16 loc-map vmap fr nil data-map st))))
               (xa-be-a64-emit-z-br (car sinfo) (cons sreg 63) bid tbref fbref next-bid air-fn ctx st1)))
+           ((not (null uinfo))
+            (let* ((ucc (nth 0 uinfo))
+                   (uop (nth 1 uinfo))
+                   (ush (nth 2 uinfo))
+                   (ug (if (eq (xa-air-v-op-tag uop) 'var)
+                         (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 uop) loc-map vmap fr))
+                         -1))
+                   (ureg (if (fx>= ug 0) ug 16))
+                   (st1 (->> (if (fx>= ug 0)
+                               st
+                               (xa-be-a64-load-op-gpr uop 16 loc-map vmap fr nil data-map st))
+                          (xa-be-a64-emit (list 'ubfm 16 ureg ush 63)))))
+              (xa-be-a64-emit-z-br ucc 16 bid tbref fbref next-bid air-fn ctx st1)))
            (t
             (let ((cres (xa-be-a64-emit-cmp-flags-cc (xa-be-a64-cmp-op-cc lop) nil la0 la1 loc-map vmap fr data-map st)))
               (xa-be-a64-emit-cc-br (car cres) bid tbref fbref next-bid air-fn ctx (cdr cres)))))))
@@ -2451,7 +2484,7 @@
                   (xa-be-a64-chk-fx-p (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 63))
            errs
            (cons (cat "invalid tst-bm operand at #" (str idx)) errs)))
-        ((csel csinc csinv csneg)
+        ((csel csinc csinv csneg fcsel-d)
          (if (and (xa-be-a64-chk-reg31-p (nth 1 ins))
                   (xa-be-a64-chk-reg31-p (nth 2 ins))
                   (xa-be-a64-chk-reg31-p (nth 3 ins))
@@ -2556,12 +2589,12 @@
      (if (xa-be-a64-chk-reg31-p (nth 1 ins))
        errs
        (cons (cat "invalid single-reg operand at #" (str idx)) errs)))
-    ((ret nop dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex) errs)
+    ((ret nop align8 align16 align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex) errs)
     ((svc brk)
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs
        (cons (cat "invalid svc/brk imm at #" (str idx)) errs)))
-    ((v-add v-mul v-mla v-cmeq v-cmgt v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-orr)
+    ((v-add v-sub v-mul v-mla v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr v-and v-eor)
      (if (and (xa-be-a64-chk-v-arr-p op (nth 1 ins))
               (xa-be-a64-chk-reg31-p (nth 2 ins))
               (xa-be-a64-chk-reg31-p (nth 3 ins))
@@ -2605,17 +2638,22 @@
      (if (xa-be-a64-chk-reg31-p (nth 1 ins))
        errs
        (cons (cat "invalid NEON movi operand at #" (str idx)) errs)))
+    (fmov-di
+     (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-fx-p (nth 2 ins))
+              (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
+       errs
+       (cons (cat "invalid fmov immediate operand at #" (str idx)) errs)))
     (else (cons (cat "unknown A64 mnemonic at #" (str idx) ": " (str op)) errs))))
 
 ;; Whether `arr` is a NEON arrangement symbol the vector mnemonic `op` accepts (the encodable forms of
 ;; xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 (def xa-be-a64-chk-v-arr-p (op arr)
   (case op
-    ((v-fadd v-fmul v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
+    ((v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
     ((v-mul v-mla)
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))
     ((v-addv v-sminv v-smaxv) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's4)))
-    (v-orr (or (eq arr 'b8) (eq arr 'b16)))
+    ((v-orr v-and v-eor) (or (eq arr 'b8) (eq arr 'b16)))
     (else
      (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4) (eq arr 'd2)))))
 

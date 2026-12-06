@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -840,10 +840,25 @@ export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
     ((argc === 3n) && al_equal(bn, "f64-beam-sort")) ||
     ((argc === 10n) && al_equal(bn, "f32-vec-rng-select")) ||
     ((argc === 10n) && al_equal(bn, "f32-beam-step")) ||
-    ((argc === 10n) && al_equal(bn, "f32-beam-search")))) {
+    ((argc === 10n) && al_equal(bn, "f32-beam-search")) ||
+    ((argc === 4n) && al_equal(bn, "i64-vec-ntt")))) {
     return 0n;
   } else {
     return -1n;
+  }
+}
+
+/**
+ * Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
+ * `i64-vec-ntt`, else f64-vec.
+ */
+export function xaAirLRoUpdBase(bn: unknown): unknown {
+  if (al_equal(bn, "f32-vec-rng-select")) {
+    return "i32-vec";
+  } else if (al_equal(bn, "i64-vec-ntt")) {
+    return "i64-vec";
+  } else {
+    return "f64-vec";
   }
 }
 
@@ -1025,7 +1040,7 @@ export function xaAirLFbipUpdLbl(hn: unknown, args: unknown, env: unknown, st: u
       return "rt_fbip_f64_vec_axpy";
     }
   } else if ((xaAirLRoUpdIdx(bn, xaListLen(args)) >= 0n)) {
-    if (al_equal(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), (al_equal(bn, "f32-vec-rng-select") ? "i32-vec" : "f64-vec"))) {
+    if (al_equal(xaAirLUniqExprBase(nth(xaAirLRoUpdIdx(bn, xaListLen(args)), args), env, st), xaAirLRoUpdBase(bn))) {
       return ("rt_fbip_" + al_sub((nth(1n, xaBuiltinInfo(bn))), 5n, al_len(nth(1n, xaBuiltinInfo(bn)))));
     } else {
       return null;
@@ -3170,21 +3185,16 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
 }
 
 /**
- * Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt` when
- * the `-O2` scan marked the definition (field 14), which enables the AIR-L loop pass (xa-air-opt-loop-fn).
+ * Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
+ * (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
  */
 export function xaAirLDefFnAttrs(defItem: unknown, retcnt: unknown): unknown {
-  const lo = (al_bool((xaListLen(defItem) > 14n)) && al_bool((!(nth(14n, defItem) === null))));
+  const lo = ((xaListLen(defItem) > 14n) ? nth(14n, defItem) : null);
+  const a0 = (al_eq(lo, sym("no-vec")) ? ["loop-opt", "no-loop-vec"] : (al_eq(lo, sym("acr-preempt")) ? ["loop-opt", "acr-preempt"] : ((!(lo === null)) ? ["loop-opt"] : null)));
   if ((retcnt < 0n)) {
-    if (al_truthy(lo)) {
-      return ["var-results", "loop-opt"];
-    } else {
-      return ["var-results"];
-    }
-  } else if (al_truthy(lo)) {
-    return ["loop-opt"];
+    return cons("var-results", a0);
   } else {
-    return null;
+    return a0;
   }
 }
 

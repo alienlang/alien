@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 146 fns, 0 structs | 14 effectful]
+// [Alien pure view (js) | 147 fns, 0 structs | 15 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1393,12 +1393,13 @@ function xaAcrPProcBlks(blocks, i, nb, fnName, userFns, valtbl, rets, preemptP, 
 
 /**
  * Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
- * Preemption first revokes the loop-carried writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC
- * safepoint, so no in-place proof may cross it.
+ * Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
+ * writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
+ * ownership proof made before it.
  */
 // local
 function xaAcrPProcFn(fn0, userFns, preemptP, pollInst) {
-  const fn = (al_truthy(preemptP) ? xaAirPwfUncarryFn(fn0) : fn0);
+  const fn = (al_truthy(preemptP) ? xaAirPwfUncarryFn(xaAirOptLoopUnforceFn(fn0)) : fn0);
   const fname = xaAirFnName(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);
@@ -1934,7 +1935,8 @@ function xaAcrFrSeq(cmod0, topFn, fnLblMap0, parP, preemptP, jitMsg) {
  */
 /** @caps (!jit !io !try) */
 function xaAcrFront(forms, o2P, preemptP, jitMsg) {
-  const cmod0 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const cmod00 = xaAirPrepCmodOpts(forms, "all", true, null, true, o2P, null, null, true);
+  const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod00) : cmod00);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
@@ -2018,10 +2020,8 @@ function xaAcrCfgStepJtbl(op, ins, jst) {
     } else {
       return null;
     }
-  } else if ((op === 2n)) {
-    const dst = nth(1n, ins);
-    const base = nth(2n, ins);
-    if ((pairp(jst) && al_eq(head(jst), sym("loaded")) && (base === 5n) && (!(nth(1n, jst) === dst)))) {
+  } else if (((op === 1n) || ((op === 2n) && (nth(2n, ins) === 5n)))) {
+    if ((pairp(jst) && al_eq(head(jst), sym("loaded")) && (!(nth(1n, jst) === nth(1n, ins))))) {
       return jst;
     } else {
       return null;
@@ -3884,6 +3884,23 @@ function xaAcrStCfgCases() {
   return xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
 }
 
+/** In the load-to-jump window, only the whitelisted non-clobbering moves preserve the exact table edge. */
+// local
+/** @caps !try */
+function xaAcrStJtblMoveCases() {
+  const prefix = [[0n, "xfn_jt_move"], [9n, "rt_acr_poll"], [15n, 11n, "xjtbl_8"], [44n, 11n, 11n, 0n]];
+  const suffix = [[60n, 11n], [0n, "xjta_b_3"], [21n]];
+  const tables = xaSbPut("xjtbl_8", ["xjta_b_3"], new Map());
+  const valid = xaAppendFast(prefix, cons([1n, 0n, 3n], cons([1n, 1n, 11n], cons([2n, 10n, 5n, -16n], suffix))));
+  const clobber = xaAppendFast(prefix, cons([1n, 0n, 3n], cons([1n, 11n, 3n], suffix)));
+  const clobberMem = xaAppendFast(prefix, cons([2n, 11n, 5n, -16n], suffix));
+  const nonFrame = xaAppendFast(prefix, cons([2n, 0n, 11n, 0n], suffix));
+  xaAcrStAssert(head(xaAcrVerifyPostRaCfgOpts("jt_move", valid, tables)), "unrelated moves invalidated a loaded jump table");
+  xaAcrStExpectCfgErrJt("jtbl-loaded-target-clobbered", "jt_move", clobber, tables);
+  xaAcrStExpectCfgErrJt("jtbl-restore-clobbers-target", "jt_move", clobberMem, tables);
+  return xaAcrStExpectCfgErrJt("jtbl-non-frame-load", "jt_move", nonFrame, tables);
+}
+
 /** Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection. */
 // local
 /** @caps !try */
@@ -4037,6 +4054,7 @@ function xaAcrSelftestPass() {
   const cv = head(r);
   const stats = tail(r);
   xaAcrStCfgCases();
+  xaAcrStJtblMoveCases();
   xaAcrStInlinePollCases();
   xaAcrStFrontFastPath();
   return ("acr-pass-selftest ok: funcs=" + al_str(head(cv)) + " rewrites=" + al_str(nth(1n, stats)) + " polls=" + al_str(nth(2n, stats)) + " max_nonpoll=" + al_str(tail(cv)));

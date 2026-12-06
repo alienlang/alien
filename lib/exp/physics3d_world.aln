@@ -1,0 +1,415 @@
+;;; Pure discrete rigid-body worlds: warm-started velocity constraints and split contact stabilization.
+(module exp.physics3d_world
+  (import result :as r)
+  (import exp.physics3d_quat :as q)
+  (import exp.physics3d_collide :as c)
+  (export Body p3d-dynamic p3d-static body-collider body-velocity body-omega body-mass body-restitution body-friction
+          Joint p3d-ball p3d-hinge World p3d-new p3d-step world-bodies p3d-body-at
+          p3d-total-momentum p3d-angular-momentum p3d-kinetic-energy p3d-potential-energy p3d-max-penetration)
+
+  ;; Motion is world-space. Static fixtures have zero mass, velocity and inertia.
+  (struct Body (collider c/Collider) (velocity q/V3) (omega q/V3) (mass f64) (im f64)
+    (inertia q/V3) (inverse q/V3) (iw q/M3) (restitution f64) (friction f64))
+
+  ;; An unnormalized or out-of-domain pose never reaches the inertia or solver kernels.
+  (def- inertia ((s c/Shape) (m f64)) -> (r/Result q/V3 str)
+    (match s
+      ((c/Sphere rad) (q/sphere-inertia m rad))
+      ((c/Box half) (q/box-inertia m half))
+      ((c/Capsule rad half) (q/capsule-inertia m rad half))
+      ((c/Plane) (r/Err "physics3d: a plane must be static"))))
+  ;; Contact material is finite and bounded before combining two materials.
+  (def- material? ((e f64) (mu f64)) -> bool
+    (and (q/ge e 0.0) (q/le e 1.0) (q/ge mu 0.0) (q/le mu 1.0e3)))
+  ;; Reciprocate a previously checked positive principal tensor.
+  (def- inverse-diag ((d q/V3)) -> q/V3
+    (q/make-v3 (f64/ 1.0 (q/v3-x d)) (f64/ 1.0 (q/v3-y d)) (f64/ 1.0 (q/v3-z d))))
+  ;; Create a dynamic fixture with inertia derived from its uniform-density shape.
+  (def p3d-dynamic ((s c/Shape) (p q/V3) (rot q/Quat) (v q/V3) (w q/V3) (mass f64) (e f64) (mu f64))
+    -> (r/Result Body str)
+    (if (not (and (material? e mu) (q/bounded-v? v 1.0e9) (q/bounded-v? w 1.0e9)))
+      (r/Err "physics3d: invalid motion or material")
+      (match (c/place s p rot)
+        ((r/Err err) (r/Err err))
+        ((r/Ok co)
+         (match (inertia s mass)
+           ((r/Err err) (r/Err err))
+           ((r/Ok i)
+            (let ((inv (inverse-diag i)))
+              (r/Ok (make-body co v w mass (f64/ 1.0 mass) i inv (q/world-tensor rot inv) e mu)))))))))
+  ;; Fixtures have zero velocity and inverse mass; the same material conventions apply.
+  (def p3d-static ((s c/Shape) (p q/V3) (rot q/Quat) (e f64) (mu f64)) -> (r/Result Body str)
+    (if (not (material? e mu)) (r/Err "physics3d: invalid material")
+      (match (c/place s p rot)
+        ((r/Err err) (r/Err err))
+        ((r/Ok co) (let ((z (q/zero))) (r/Ok (make-body co z z 0.0 0.0 z z (q/make-m3 z z z) e mu)))))))
+  ;; True for fixtures that cannot receive constraint impulses.
+  (def- fixed? ((b Body)) -> bool (f64= (body-im b) 0.0))
+  ;; Read the orientation used both by contact poses and rotation diagnostics.
+  (def- orientation ((b Body)) -> q/Quat (c/collider-orientation (body-collider b)))
+  ;; Read the center of mass about which constraint torques are measured.
+  (def- center ((b Body)) -> q/V3 (c/collider-center (body-collider b)))
+
+  ;; Local anchor directions are only used for hinges. Canonicalized IDs fit fixnums after admission.
+  (struct Joint (a int) (b int) (pa q/V3) (pb q/V3) (hinge bool) (ua q/V3) (ub q/V3))
+  ;; Validate descriptors before storing the indices for world admission.
+  (def- joint-args? ((a int) (b int) (pa q/V3) (pb q/V3)) -> bool
+    (and (fixnump a) (fixnump b) (fx>= a 0) (fx>= b 0) (fx< a 65536) (fx< b 65536)
+         (not (fx= a b)) (q/bounded-v? pa 1.0e6) (q/bounded-v? pb 1.0e6)))
+  ;; Ball-and-socket constrains coincidence of two local anchors and leaves angular motion free.
+  (def p3d-ball ((a int) (b int) (pa q/V3) (pb q/V3)) -> (r/Result Joint str)
+    (if (joint-args? a b pa pb) (r/Ok (make-joint a b pa pb nil (q/zero) (q/zero)))
+      (r/Err "physics3d: invalid ball joint indices or anchors")))
+  ;; Hinge constrains coincidence and aligns directed axes while leaving twist free.
+  (def p3d-hinge ((a int) (b int) (pa q/V3) (pb q/V3) (ua q/V3) (ub q/V3)) -> (r/Result Joint str)
+    (let* ((z (q/zero)) (u (q/unit-or ua z)) (v (q/unit-or ub z)))
+      (if (and (joint-args? a b pa pb) (f64> (q/norm2 u) 0.0) (f64> (q/norm2 v) 0.0))
+        (r/Ok (make-joint a b pa pb t u v)) (r/Err "physics3d: invalid hinge indices, anchors or axes"))))
+  ;; Explicitly guard before converting an externally representable integer to a fixnum.
+  (def- narrow ((n int)) -> i64 (if (fixnump n) n 0))
+
+  ;; Stable local anchors and world tangent impulse allow warm-starting under small changes of frame.
+  (struct Cached (pa q/V3) (pb q/V3) (normal q/V3) (jn f64) (jt q/V3))
+  ;; Joint impulses are retained in world coordinates, independent of a hinge's tangent frame.
+  (struct JointCache (linear q/V3) (swing q/V3))
+  ;; Opaque value: all indices and budgets have already passed admission.
+  (struct World (bodies (pvec Body)) (joints (vec Joint)) (gravity q/V3) (limits c/Physics3dLimits)
+    (cache (map i64 (list Cached))) (joint-cache (list JointCache)) (previous-dt f64))
+
+  ;; Check actual body count before using a validated descriptor's indices.
+  (def- joints-fit? ((js (vec Joint)) (i i64) (n i64)) -> bool
+    (or (fx= i (len js))
+      (let* ((j (at js i)) (a (joint-a j)) (b (joint-b j)))
+        (and (fixnump a) (fixnump b) (fx< a n) (fx< b n) (joints-fit? js (fx+ i 1) n)))))
+  ;; Freeze input into an indexed persistent world. Each intermediate respects the admitted size.
+  (def- freeze ((bs (vec Body)) (i i64) (out (pvec Body))) -> (pvec Body)
+    (if (fx= i (len bs)) out (freeze bs (fx+ i 1) (pvec-push out (at bs i)))))
+  ;; All scene-size and topology checks precede allocation of persistent state.
+  (def p3d-new ((bs (vec Body)) (js (vec Joint)) (g q/V3) (limits c/Physics3dLimits)) -> (r/Result World str)
+    (cond ((not (c/limits-valid? limits)) (r/Err "physics3d: invalid limits"))
+      ((or (> (len bs) (c/physics3dlimits-bodies limits)) (> (len js) (c/physics3dlimits-joints limits)))
+       (r/Err "physics3d: world count limit"))
+      ((not (q/bounded-v? g 1.0e9)) (r/Err "physics3d: invalid gravity"))
+      ((not (joints-fit? js 0 (len bs))) (r/Err "physics3d: joint body out of bounds"))
+      (t (r/Ok (make-world (freeze bs 0 (pvec-empty)) js g limits (map) nil 0.0)))))
+  ;; Checked access for callers with a possibly wide body ID.
+  (def p3d-body-at ((w World) (i int)) -> (r/Result Body str)
+    (if (and (fixnump i) (fx>= i 0) (fx< i (pvec-len (world-bodies w))))
+      (r/Ok (pvec-ref (world-bodies w) i)) (r/Err "physics3d: body out of bounds")))
+
+  ;; Pseudo velocities move poses to correct penetration but never become physical velocities.
+  (struct Motion (v q/V3) (w q/V3) (pv q/V3) (pw q/V3))
+  ;; Pair-local state amortizes array writes over each manifold's rows.
+  (struct Motions (a Motion) (b Motion))
+  ;; Kick all bodies with gravity, leaving the fixed fixtures still.
+  (def- kick ((bs (pvec Body)) (i i64) (u q/V3) (out (pvec Motion))) -> (pvec Motion)
+    (if (fx= i (pvec-len bs)) out
+      (let* ((b (pvec-ref bs i)) (z (q/zero))
+             (v (if (fixed? b) z (q/v+ (body-velocity b) u))))
+        (kick bs (fx+ i 1) u (pvec-push out (make-motion v (body-omega b) z z))))))
+  ;; Prepare only immutable pose data for the broad phase.
+  (def- broad-items ((bs (pvec Body)) (i i64) (out (pvec c/BroadItem))) -> (pvec c/BroadItem)
+    (if (fx= i (pvec-len bs)) out
+      (let ((b (pvec-ref bs i)))
+        (broad-items bs (fx+ i 1) (pvec-push out (c/make-broaditem (body-collider b) (fixed? b)))))))
+  ;; Read the two velocities in constraint order.
+  (def- motion-pair ((ms (pvec Motion)) (a i64) (b i64)) -> Motions
+    (make-motions (pvec-ref ms a) (pvec-ref ms b)))
+  ;; Store velocities once per group, rather than once per scalar row.
+  (def- store-pair ((ms (pvec Motion)) (a i64) (b i64) (m Motions)) -> (pvec Motion)
+    (pvec-set (pvec-set ms a (motions-a m)) b (motions-b m)))
+
+  ;; One constraint Jacobian and its mass-weighted columns. Stored signs are A-to-B.
+  (struct Row (n q/V3) (ra q/V3) (rb q/V3) (va q/V3) (vb q/V3) (wa q/V3) (wb q/V3) (k f64))
+  ;; Form the effective mass from the linear and angular Jacobians, with zero inertia for fixtures.
+  (def- make-axis ((a Body) (b Body) (n q/V3) (ta q/V3) (tb q/V3)) -> Row
+    (let* ((va (q/scale n (body-im a))) (vb (q/scale n (body-im b)))
+           (wa (q/mv (body-iw a) ta)) (wb (q/mv (body-iw b) tb))
+           (k (f64+ (q/dot n (q/v+ va vb)) (f64+ (q/dot ta wa) (q/dot tb wb)))))
+      (make-row n ta tb va vb wa wb k)))
+  ;; The angular Jacobian of point velocity along n is r cross n.
+  (def- point-axis ((a Body) (b Body) (ra q/V3) (rb q/V3) (n q/V3)) -> Row
+    (make-axis a b n (q/cross ra n) (q/cross rb n)))
+  ;; Choose a reproducible tangent independent of the slip direction, which can vanish at rest.
+  (def- tangent ((n q/V3)) -> q/V3
+    (q/unit-or (q/cross n (if (f64< (q/absf (q/v3-x n)) 0.5773502691896258) (q/ex) (q/ey))) (q/ez)))
+  ;; Stereo velocity evaluation shares the same Jacobian in the physical and pseudo solves.
+  (def- relative ((m Motions) (r0 Row) (pseudo bool)) -> f64
+    (let* ((a (motions-a m)) (b (motions-b m))
+           (va (if pseudo (motion-pv a) (motion-v a))) (vb (if pseudo (motion-pv b) (motion-v b)))
+           (wa (if pseudo (motion-pw a) (motion-w a))) (wb (if pseudo (motion-pw b) (motion-w b))))
+      (f64+ (q/dot-difference (row-n r0) vb va) (f64- (q/dot (row-rb r0) wb) (q/dot (row-ra r0) wa)))))
+  ;; Route a velocity delta to the physical or split correction lanes.
+  (def- change ((m Motion) (v q/V3) (w q/V3) (s f64) (pseudo bool)) -> Motion
+    (if pseudo (make-motion (motion-v m) (motion-w m) (q/add-scaled (motion-pv m) v s) (q/add-scaled (motion-pw m) w s))
+      (make-motion (q/add-scaled (motion-v m) v s) (q/add-scaled (motion-w m) w s) (motion-pv m) (motion-pw m))))
+  ;; Apply equal and opposite physical impulses about the supplied witness arms.
+  (def- impulse ((m Motions) (r0 Row) (s f64) (pseudo bool)) -> Motions
+    (if (f64= s 0.0) m
+      (make-motions (change (motions-a m) (row-va r0) (row-wa r0) (f64- 0.0 s) pseudo)
+        (change (motions-b m) (row-vb r0) (row-wb r0) s pseudo))))
+  ;; Avoid division for immobile or unresolvable constraints.
+  (def- inv-k ((k f64)) -> f64 (if (f64> k 1.0e-24) (f64/ 1.0 k) 0.0))
+
+  ;; One contact constraint block: normal, two tangents, and an independent split correction.
+  (struct PointRow (n Row) (u Row) (v Row) (mk f64) (mt f64) (target f64) (bias f64)
+    (pa q/V3) (pb q/V3) (jn f64) (ju f64) (jv f64) (jp f64))
+  ;; Group contacts that act on the same two bodies.
+  (struct Group (a i64) (b i64) (key i64) (mu f64) (rows (list PointRow)))
+  ;; Unique pair key for admitted body indices (<65536).
+  (def- key ((a i64) (b i64)) -> i64 (fx+ (fxshl a 16) b))
+  ;; Warm-start points only when both local anchors remain close and the normal has not rotated much.
+  (def- cache-distance ((c0 Cached) (n q/V3) (pa q/V3) (pb q/V3)) -> f64
+    (if (f64< (q/dot n (cached-normal c0)) 0.95) 1.0e300
+      (f64+ (q/norm2 (q/v- pa (cached-pa c0))) (q/norm2 (q/v- pb (cached-pb c0))))))
+  ;; Select the nearest cached point, with deterministic ties, at most four comparisons.
+  (def- nearest ((xs (list Cached)) (n q/V3) (pa q/V3) (pb q/V3) (best (r/Option Cached)) (d f64)) -> (r/Option Cached)
+    (if (null xs) best
+      (let* ((x (car xs)) (s (cache-distance x n pa pb)))
+        (if (f64< s d) (nearest (cdr xs) n pa pb (r/Some x) s) (nearest (cdr xs) n pa pb best d)))))
+  ;; A cached impulse can seed at most one of the new witnesses.
+  (def- remove-cached ((xs (list Cached)) (c0 Cached)) -> (list Cached)
+    (cond ((null xs) nil) ((eq (car xs) c0) (cdr xs)) (t (cons (car xs) (remove-cached (cdr xs) c0)))))
+  ;; Shape-only part of a pair's contact preparation, reused across all its manifold points.
+  (struct Prep (a Body) (b Body) (n q/V3) (u q/V3) (v q/V3) (step f64) (ratio f64) (mu f64) (e f64) (motion Motions))
+  ;; Disk projection enforces the full circular Coulomb cone, not two independently clamped tangents.
+  (def- disk-scale ((u f64) (v f64) (cap f64)) -> f64
+    (let ((rr (f64+ (f64* u u) (f64* v v))))
+      (if (f64> rr (f64* cap cap)) (f64/ cap (f64sqrt rr)) 1.0)))
+  ;; Targets use pre-warm velocities. Gravity does not by itself cause impact restitution.
+  (def- point-row ((p Prep) (x c/Contact) (pa q/V3) (pb q/V3) (seed (r/Option Cached))) -> PointRow
+    (let* ((a (prep-a p)) (b (prep-b p)) (normal (prep-n p))
+           (ra (q/v- (c/contact-point x) (center a))) (rb (q/v- (c/contact-point x) (center b)))
+           (n (point-axis a b ra rb normal)) (u (point-axis a b ra rb (prep-u p))) (v (point-axis a b ra rb (prep-v p)))
+           (incoming (relative (prep-motion p) n nil))
+           (target (match seed ((r/None) (f64* (prep-e p) (q/maxf 0.0 (f64- 0.0 incoming)))) ((r/Some _) 0.0)))
+           (bias (if (f64> target 0.0) 0.0 (q/minf 10.0 (f64/ (f64* 0.22 (q/maxf 0.0 (f64- (c/contact-depth x) 0.0001))) (prep-step p)))))
+           (jn (match seed ((r/None) 0.0) ((r/Some h) (f64* (cached-jn h) (prep-ratio p)))))
+           (jt (match seed ((r/None) (q/zero)) ((r/Some h) (q/scale (cached-jt h) (prep-ratio p)))))
+           (ju (q/dot jt (prep-u p))) (jv (q/dot jt (prep-v p)))
+           (f (disk-scale ju jv (f64* (prep-mu p) jn))))
+      (make-pointrow n u v (inv-k (row-k n)) (inv-k (f64+ (row-k u) (row-k v))) target bias pa pb jn (f64* ju f) (f64* jv f) 0.0)))
+  ;; Prepare mass blocks and match the new witness points one-to-one against the previous manifold.
+  (def- prepare-points ((xs (list c/Contact)) (p Prep) (cache (list Cached)) (out (list PointRow))) -> (list PointRow)
+    (if (null xs) (reverse out)
+      (let* ((x (car xs)) (y (c/contact-point x)) (a (prep-a p)) (b (prep-b p))
+             (pa (q/unrotate (orientation a) (q/v- y (center a)))) (pb (q/unrotate (orientation b) (q/v- y (center b))))
+             (seed (nearest cache (prep-n p) pa pb (r/None) 0.0018))
+             (next (match seed ((r/None) cache) ((r/Some h) (remove-cached cache h)))))
+        (prepare-points (cdr xs) p next (cons (point-row p x pa pb seed) out)))))
+  ;; Narrow phase and velocity targets are frozen before any impulses have been applied.
+  (def- prepare-groups ((cs (list c/Candidate)) (w World) (dt f64) (ratio f64) (out (list Group))) -> (list Group)
+    (if (null cs) (reverse out)
+      (let* ((c0 (car cs)) (m (c/collide (c/candidate-ca c0) (c/candidate-cb c0))) (xs (c/manifold-points m)))
+        (if (null xs) (prepare-groups (cdr cs) w dt ratio out)
+          (let* ((a (narrow (c/candidate-a c0))) (b (narrow (c/candidate-b c0))) (k (key a b))
+                 (ba (pvec-ref (world-bodies w) a)) (bb (pvec-ref (world-bodies w) b))
+                 (n (c/manifold-normal m)) (u (tangent n)) (v (q/cross n u)) (mu (f64sqrt (f64* (body-friction ba) (body-friction bb))))
+                 (e (q/maxf (body-restitution ba) (body-restitution bb))) (z (q/zero))
+                 (ma (make-motion (body-velocity ba) (body-omega ba) z z)) (mb (make-motion (body-velocity bb) (body-omega bb) z z))
+                 (p (make-prep ba bb n u v dt ratio mu e (make-motions ma mb)))
+                 (rows (prepare-points xs p (get-or (world-cache w) k nil) nil)))
+            (prepare-groups (cdr cs) w dt ratio (cons (make-group a b k mu rows) out)))))))
+  ;; Apply a two-component impulse in the row's tangent basis.
+  (def- tangent-impulse ((m Motions) (r0 PointRow) (u f64) (v f64)) -> Motions
+    (impulse (impulse m (pointrow-u r0) u nil) (pointrow-v r0) v nil))
+  ;; Project accumulated normal impulses, then update the friction block with a convergent isotropic step.
+  (def- solve-point ((m Motions) (r0 PointRow) (mu f64) (warm bool)) -> (pair Motions PointRow)
+    (let* ((n (pointrow-n r0)) (jn (pointrow-jn r0)) (ju (pointrow-ju r0)) (jv (pointrow-jv r0)))
+      (if warm (cons (tangent-impulse (impulse m n jn nil) r0 ju jv) r0)
+        (let* ((k (pointrow-mk r0))
+               (nn (q/maxf 0.0 (f64+ jn (f64* k (f64- (pointrow-target r0) (relative m n nil))))))
+               (x (impulse m n (f64- nn jn) nil)) (mt (pointrow-mt r0))
+               (u (if (f64= mu 0.0) 0.0 (f64- ju (f64* mt (relative x (pointrow-u r0) nil)))))
+               (v (if (f64= mu 0.0) 0.0 (f64- jv (f64* mt (relative x (pointrow-v r0) nil)))))
+               (s (disk-scale u v (f64* mu nn))) (nu (f64* s u)) (nv (f64* s v))
+               (jp (pointrow-jp r0))
+               (np (if (f64= (pointrow-bias r0) 0.0) 0.0
+                     (q/maxf 0.0 (f64+ jp (f64* k (f64- (pointrow-bias r0) (relative x n t)))))))
+               (next (impulse (tangent-impulse x r0 (f64- nu ju) (f64- nv jv)) n (f64- np jp) t)))
+          (cons next (make-pointrow n (pointrow-u r0) (pointrow-v r0) k mt
+            (pointrow-target r0) (pointrow-bias r0) (pointrow-pa r0) (pointrow-pb r0) nn nu nv np))))))
+  ;; Do one Gauss-Seidel pass through the at-most-four witnesses in a manifold.
+  (def- solve-points ((xs (list PointRow)) (m Motions) (mu f64) (warm bool) (out (list PointRow)))
+    -> (pair Motions (list PointRow))
+    (if (null xs) (cons m (reverse out))
+      (let ((p (solve-point m (car xs) mu warm))) (solve-points (cdr xs) (car p) mu warm (cons (cdr p) out)))))
+  ;; Consume contact groups in deterministic broad-phase order.
+  (def- solve-groups ((xs (list Group)) (ms (pvec Motion)) (warm bool) (out (list Group)))
+    -> (pair (pvec Motion) (list Group))
+    (if (null xs) (cons ms (reverse out))
+      (let* ((g (car xs)) (a (group-a g)) (b (group-b g)) (p (solve-points (group-rows g) (motion-pair ms a b) (group-mu g) warm nil)))
+        (solve-groups (cdr xs) (store-pair ms a b (car p)) warm
+          (cons (make-group a b (group-key g) (group-mu g) (cdr p)) out)))))
+
+  ;; Accumulated unbounded bilateral impulse along one joint's anchor or swing axis.
+  (struct JointRow (row Row) (k f64) (target f64) (j f64))
+  ;; Iterate over one pair at a time: three anchor rows, plus two swing rows for hinges.
+  (struct JointBlock (a i64) (b i64) (rows (list JointRow)))
+  ;; Baumgarte drift target is clamped to keep badly misaligned anchors from injecting extreme velocities.
+  (def- joint-row ((r0 Row) (error f64) (dt f64)) -> JointRow
+    (make-jointrow r0 (inv-k (row-k r0)) (q/clamp (f64/ (f64* -0.25 error) dt) -20.0 20.0) 0.0))
+  ;; Correct angular error in the tangent plane; exactly antiparallel axes get a deterministic swing axis.
+  (def- hinge-error ((ua q/V3) (ub q/V3) (t0 q/V3)) -> q/V3
+    (let* ((x (q/cross ua ub)) (d (q/dot ua ub)))
+      (if (f64< d 0.0) (q/unit-or x t0) x)))
+  ;; Build anchor and swing Jacobians in the current world frame.
+  (def- joint-rows ((j Joint) (a Body) (b Body) (dt f64)) -> (list JointRow)
+    (let* ((qa (orientation a)) (qb (orientation b)) (ra (q/rotate qa (joint-pa j))) (rb (q/rotate qb (joint-pb j)))
+           (err (q/v+ (q/v- (center b) (center a)) (q/v- rb ra)))
+           (x (joint-row (point-axis a b ra rb (q/ex)) (q/v3-x err) dt))
+           (y (joint-row (point-axis a b ra rb (q/ey)) (q/v3-y err) dt))
+           (z (joint-row (point-axis a b ra rb (q/ez)) (q/v3-z err) dt)))
+      (if (joint-hinge j)
+        (let* ((ua (q/rotate qa (joint-ua j))) (ub (q/rotate qb (joint-ub j)))
+               (u (tangent ua)) (v (q/cross ua u)) (e (hinge-error ua ub u)) (zero (q/zero)))
+          (list x y z (joint-row (make-axis a b zero u u) (q/dot e u) dt)
+            (joint-row (make-axis a b zero v v) (q/dot e v) dt)))
+        (list x y z))))
+  ;; Reproject the previous world-space impulse onto this step's Jacobian axes.
+  (def- cached-lambda ((c0 JointCache) (x JointRow) (i i64)) -> f64
+    (let ((linear (jointcache-linear c0)))
+      (case i
+        ((0) (q/v3-x linear)) ((1) (q/v3-y linear)) ((2) (q/v3-z linear))
+        (else (q/dot (jointcache-swing c0) (row-ra (jointrow-row x)))))))
+  ;; Scale each projected impulse to match the new timestep.
+  (def- seed-joint ((xs (list JointRow)) (c0 JointCache) (ratio f64) (i i64)) -> (list JointRow)
+    (if (null xs) nil
+      (let* ((x (car xs)) (seed (f64* (cached-lambda c0 x i) ratio)))
+        (cons (make-jointrow (jointrow-row x) (jointrow-k x) (jointrow-target x) seed)
+          (seed-joint (cdr xs) c0 ratio (fx+ i 1))))))
+  ;; Preserve joint order, advancing the warm-start cache once per prepared block.
+  (def- prepare-joints ((w World) (i i64) (dt f64) (ratio f64) (cache (list JointCache)) (out (list JointBlock))) -> (list JointBlock)
+    (if (fx= i (len (world-joints w))) (reverse out)
+      (let* ((j (at (world-joints w) i)) (a (narrow (joint-a j))) (b (narrow (joint-b j)))
+             (bs (world-bodies w)) (rows (joint-rows j (pvec-ref bs a) (pvec-ref bs b) dt))
+             (seed (if (null cache) rows (seed-joint rows (car cache) ratio 0))))
+        (prepare-joints w (fx+ i 1) dt ratio (if (null cache) nil (cdr cache)) (cons (make-jointblock a b seed) out)))))
+  ;; Solve unrestricted bilateral rows, or apply the stored warm-start impulses.
+  (def- solve-joint-rows ((xs (list JointRow)) (m Motions) (warm bool) (out (list JointRow))) -> (pair Motions (list JointRow))
+    (if (null xs) (cons m (reverse out))
+      (let* ((j (car xs)) (r0 (jointrow-row j))
+             (d (if warm (jointrow-j j) (f64* (jointrow-k j) (f64- (jointrow-target j) (relative m r0 nil)))))
+             (x (if warm j (make-jointrow r0 (jointrow-k j) (jointrow-target j) (f64+ (jointrow-j j) d)))))
+        (solve-joint-rows (cdr xs) (impulse m r0 d nil) warm (cons x out)))))
+  ;; Solve bilateral blocks in stable admission order.
+  (def- run-joint-blocks ((xs (list JointBlock)) (ms (pvec Motion)) (warm bool) (out (list JointBlock)))
+    -> (pair (pvec Motion) (list JointBlock))
+    (if (null xs) (cons ms (reverse out))
+      (let* ((j (car xs)) (a (jointblock-a j)) (b (jointblock-b j))
+             (p (solve-joint-rows (jointblock-rows j) (motion-pair ms a b) warm nil)))
+        (run-joint-blocks (cdr xs) (store-pair ms a b (car p)) warm (cons (make-jointblock a b (cdr p)) out)))))
+  ;; Joint and contact passes alternate, retaining updated impulses and both velocity buffers.
+  (struct Solve (ms (pvec Motion)) (contacts (list Group)) (joints (list JointBlock)))
+  ;; The first pass only applies cached impulses; subsequent passes do projected Gauss-Seidel.
+  (def- iterate ((s Solve) (i i64) (max i64)) -> Solve
+    (if (or (fx= i max) (and (null (solve-contacts s)) (null (solve-joints s)))) s
+      (let* ((w (fx< i 0)) (j (run-joint-blocks (solve-joints s) (solve-ms s) w nil))
+             (g (solve-groups (solve-contacts s) (car j) w nil)))
+        (iterate (make-solve (car g) (cdr g) (cdr j)) (fx+ i 1) max))))
+  ;; Store only physical friction impulses in the common world tangent plane.
+  (def- cache-points ((xs (list PointRow)) (out (list Cached))) -> (list Cached)
+    (if (null xs) (reverse out)
+      (let* ((x (car xs)) (u (q/scale (row-n (pointrow-u x)) (pointrow-ju x)))
+             (v (q/scale (row-n (pointrow-v x)) (pointrow-jv x))))
+        (cache-points (cdr xs) (cons (make-cached (pointrow-pa x) (pointrow-pb x) (row-n (pointrow-n x))
+          (pointrow-jn x) (q/v+ u v)) out)))))
+  ;; Discard contacts whose pairs are absent in the new timestep.
+  (def- cache-groups ((xs (list Group)) (out (map i64 (list Cached)))) -> (map i64 (list Cached))
+    (if (null xs) out
+      (let ((g (car xs))) (cache-groups (cdr xs) (put out (group-key g) (cache-points (group-rows g) nil))))))
+  ;; Sum the angular-only rows in world space so switching the tangent basis cannot flip the cached impulse.
+  (def- cache-swing ((xs (list JointRow)) (out q/V3)) -> q/V3
+    (if (null xs) out
+      (let ((j (car xs))) (cache-swing (cdr xs) (q/add-scaled out (row-ra (jointrow-row j)) (jointrow-j j))))))
+  ;; Every admitted block begins with three Cartesian linear rows, then any hinge swing rows.
+  (def- cache-joint ((xs (list JointRow))) -> JointCache
+    (let* ((y (cdr xs)) (z (cdr y))
+           (linear (q/make-v3 (jointrow-j (car xs)) (jointrow-j (car y)) (jointrow-j (car z)))))
+      (make-jointcache linear (cache-swing (cdr z) (q/zero)))))
+  ;; Joints retain their initial indices and block order over the world's lifetime.
+  (def- cache-joints ((xs (list JointBlock)) (out (list JointCache))) -> (list JointCache)
+    (if (null xs) (reverse out) (cache-joints (cdr xs) (cons (cache-joint (jointblock-rows (car xs))) out))))
+
+  ;; Step with bounded angular displacement. No partial or non-finite body can enter the next world.
+  (def- drift ((b Body) (m Motion) (dt f64)) -> (r/Result Body str)
+    (if (fixed? b) (r/Ok b)
+      (let* ((v (motion-v m)) (w (motion-w m)) (spin (q/v+ w (motion-pw m))) (q0 (orientation b))
+             (p (q/v+ (center b) (q/scale (q/v+ v (motion-pv m)) dt))))
+        (if (not (and (q/bounded-v? v 1.0e9) (q/bounded-v? w 1.0e9) (q/bounded-v? spin 1.0e9)
+                      (q/le (q/norm2 (q/scale spin dt)) 1.0) (q/bounded-v? p 1.0e9)))
+          (r/Err "physics3d: integration exceeds numeric or angular step domain")
+          (let* ((ii (body-inertia b)) (inv (body-inverse b)) (momentum (q/angular-momentum q0 ii w))
+                 (combined (q/angular-momentum q0 ii spin)) (q1 (q/advance-rotation q0 inv combined dt))
+                 (w1 (q/angular-momentum q1 inv momentum)))
+            (if (not (q/bounded-v? w1 1.0e9)) (r/Err "physics3d: angular motion exceeds numeric domain")
+              (match (c/place (c/collider-shape (body-collider b)) p q1)
+                ((r/Err e) (r/Err e))
+                ((r/Ok co) (r/Ok (make-body co v w1 (body-mass b) (body-im b) ii inv (q/world-tensor q1 inv)
+                                    (body-restitution b) (body-friction b)))))))))))
+  ;; Validate every new body before publishing the updated world.
+  (def- drift-all ((bs (pvec Body)) (ms (pvec Motion)) (dt f64) (i i64) (out (pvec Body))) -> (r/Result (pvec Body) str)
+    (if (fx= i (pvec-len bs)) (r/Ok out)
+      (match (drift (pvec-ref bs i) (pvec-ref ms i) dt)
+        ((r/Err e) (r/Err e)) ((r/Ok b) (drift-all bs ms dt (fx+ i 1) (pvec-push out b))))))
+  ;; Large timestep changes cold-start instead of amplifying old constraint impulses.
+  (def- warm-ratio ((dt f64) (prev f64)) -> f64
+    (if (f64= prev 0.0) 0.0 (let ((r0 (f64/ dt prev))) (if (and (q/ge r0 0.5) (q/le r0 2.0)) r0 0.0))))
+  ;; Collision detection has no side effects and shares the same hard budgets as diagnostics.
+  (def- pairs ((w World)) -> (r/Result (list c/Candidate) str)
+    (c/broadphase (broad-items (world-bodies w) 0 (pvec-empty)) (world-limits w)))
+  ;; Charge the worst-case row count for each pass, including warm-start, before preparing rows.
+  (def- solve-room? ((cs (list c/Candidate)) (w World) (iters i64)) -> bool
+    (fx<= (fx+ (fx* 4 (len cs)) (fx* 5 (len (world-joints w)))) (fx/ 33554432 (fx+ iters 1))))
+  ;; Solve one admitted candidate set, then publish the next world and only its warm-start caches.
+  (def- advance ((w World) (cs (list c/Candidate)) (dt f64) (iters i64)) -> (r/Result World str)
+    (let* ((bs (world-bodies w)) (g (world-gravity w)) (ratio (warm-ratio dt (world-previous-dt w)))
+           (xs (prepare-groups cs w dt ratio nil)) (js (prepare-joints w 0 dt ratio (world-joint-cache w) nil))
+           (s (iterate (make-solve (kick bs 0 (q/scale g dt) (pvec-empty)) xs js) -1 iters)))
+      (match (drift-all bs (solve-ms s) dt 0 (pvec-empty))
+        ((r/Err e) (r/Err e))
+        ((r/Ok next) (r/Ok (make-world next (world-joints w) g (world-limits w)
+                            (cache-groups (solve-contacts s) (map)) (cache-joints (solve-joints s) nil) dt))))))
+  ;; Advance a discrete step or return an error without invalidating the input world.
+  (def p3d-step ((w World) (dt f64) (iters int)) -> (r/Result World str)
+    (cond ((not (and (q/ge dt 1.0e-9) (q/le dt 1.0) (fixnump iters) (fx> iters 0)
+                    (<= iters (c/physics3dlimits-iterations (world-limits w)))))
+           (r/Err "physics3d: invalid timestep or iteration count"))
+      (t (match (pairs w)
+           ((r/Err e) (r/Err e))
+           ((r/Ok cs) (let ((n (narrow iters)))
+                        (if (solve-room? cs w n) (advance w cs dt n) (r/Err "physics3d: solve work limit"))))))))
+
+  ;; Fold linear momentum, optionally adding translational and spin angular momentum about the origin.
+  (def- momentum ((bs (pvec Body)) (i i64) (angular bool) (out q/V3)) -> q/V3
+    (if (fx= i (pvec-len bs)) out
+      (let* ((b (pvec-ref bs i)) (p (q/scale (body-velocity b) (body-mass b)))
+             (value (if angular (q/v+ (q/cross (center b) p) (q/angular-momentum (orientation b) (body-inertia b) (body-omega b))) p)))
+        (momentum bs (fx+ i 1) angular (q/v+ out value)))))
+  ;; Sum mass times velocity over dynamic bodies only (fixtures have zero mass).
+  (def p3d-total-momentum ((w World)) -> q/V3 (momentum (world-bodies w) 0 nil (q/zero)))
+  ;; Sum r cross mv and I_world omega about the world origin.
+  (def p3d-angular-momentum ((w World)) -> q/V3 (momentum (world-bodies w) 0 t (q/zero)))
+  ;; Energy diagnostics share an indexed fold and a deterministic sum order.
+  (def- energy ((bs (pvec Body)) (i i64) (g q/V3) (potential bool) (out f64)) -> f64
+    (if (fx= i (pvec-len bs)) out
+      (let* ((b (pvec-ref bs i)) (m (body-mass b))
+             (e (if potential (f64* (f64- 0.0 m) (q/dot g (center b)))
+                  (f64+ (f64* (f64* m 0.5) (q/norm2 (body-velocity b)))
+                    (q/rotational-energy (orientation b) (body-inertia b) (body-omega b))))))
+        (energy bs (fx+ i 1) g potential (f64+ out e)))))
+  ;; Include both translational and rotational kinetic energy.
+  (def p3d-kinetic-energy ((w World)) -> f64 (energy (world-bodies w) 0 (q/zero) nil 0.0))
+  ;; Gravitational potential energy relative to the world origin under uniform gravity.
+  (def p3d-potential-energy ((w World)) -> f64 (energy (world-bodies w) 0 (world-gravity w) t 0.0))
+  ;; Find the greatest penetration among a manifold's witnesses.
+  (def- point-depth ((xs (list c/Contact)) (m f64)) -> f64
+    (if (null xs) m (point-depth (cdr xs) (q/maxf m (c/contact-depth (car xs))))))
+  ;; Recompute the diagnostic against current poses, not a previous solver manifold.
+  (def- max-depth ((xs (list c/Candidate)) (m f64)) -> f64
+    (if (null xs) m
+      (let* ((x (car xs)) (g (c/collide (c/candidate-ca x) (c/candidate-cb x))))
+        (max-depth (cdr xs) (point-depth (c/manifold-points g) m)))))
+  ;; Report the current largest dynamic penetration, or the error from the bounded broad phase.
+  (def p3d-max-penetration ((w World)) -> (r/Result f64 str)
+    (match (pairs w) ((r/Err e) (r/Err e)) ((r/Ok xs) (r/Ok (max-depth xs 0.0))))))

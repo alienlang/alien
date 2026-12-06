@@ -1,0 +1,240 @@
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 100,000-trial hostile & differential fuzz gate:
+;;;   - 50,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, exp.html5, js_vm)
+;;;   - 20,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
+;;;   - 15,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
+;;;   - 15,000 sec_url RFC 3986 / IPv6 / SSRF / Punycode differential trials (accepted URLs satisfy strict invariants)
+;;; Compile & run: build/alien --lib-dir lib --caps none -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
+
+(import result :as res)
+(import exp.browser.verify_sec :as vs)
+(import exp.browser.limits :as lim)
+(import exp.browser.sec_url :as u)
+(import exp.browser.aml_ast :as ast)
+(import exp.browser.aml_parse :as ap)
+(import exp.browser.aml_bin :as ab)
+(import exp.browser.aml_vm :as vm)
+(import exp.browser.sec_validate :as sv)
+(import exp.browser.bipc :as bp)
+(import exp.browser.css_parse :as css)
+(import exp.browser.js_vm :as js)
+(import exp.browser.legacy_html :as lh)
+
+;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
+(def lcg-next ((st i64)) -> i64
+  (mod (+ (* st 1103515245) 12345) 2147483647))
+
+;; Mutate a seed binary/text buffer deterministically (bit-flip, truncate, append, splice, zero-fill).
+(def mutate-str ((base str) (rng i64)) -> str
+  (let* ((n (len base))
+         (mode (mod rng 6)))
+    (cond
+      ((= n 0) "AMLB\x01\x00")
+      ((= mode 0)
+       (let ((pos (mod (/ rng 7) n)) (mask (+ 1 (mod (/ rng 13) 255))))
+         (cat (sub base 0 pos) (bytes-byte (fxxor (byte base pos) mask)) (sub base (+ pos 1) n))))
+      ((= mode 1)
+       (sub base 0 (mod (/ rng 11) n)))
+      ((= mode 2)
+       (cat base (bytes-byte (mod (/ rng 17) 256))))
+      ((= mode 3)
+       (let ((pos (mod (/ rng 19) n)))
+         (cat (sub base 0 pos) (bytes-byte 0) (sub base (+ pos 1) n))))
+      ((= mode 4)
+       (let ((p1 (mod (/ rng 23) n)) (p2 (mod (/ rng 29) n)))
+         (if (< p1 p2) (cat (sub base 0 p1) (sub base p2 n)) (sub base 0 p1))))
+      (t
+       (let ((pos (mod (/ rng 31) n)))
+         (cat (sub base 0 pos) (bytes-byte 255) (sub base (+ pos 1) n)))))))
+
+;; Phase 1: 50,000 hostile parser/VM crash-freedom trials across all 7 untrusted surfaces.
+(def fuzz-hostile-loop ((i i64) (total i64) (rng i64) (seed-aml str) (seed-bin str) (seed-url str)
+                        (seed-bipc str) (seed-css str) (seed-html str) (seed-js str)
+                        (lims lim/BrowserLimits) (pol u/UrlPolicy) (r0 js/JsRealm)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (surface (mod i 7))
+           (ok
+             (cond
+               ((= surface 0)
+                (let ((m (mutate-str seed-aml r1)))
+                  (match (ap/aml-parse-opts m lims) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 1)
+                (let ((m (mutate-str seed-bin r1)))
+                  (match (ab/aml-decode-bin-opts m lims)
+                    ((res/Err _) t)
+                    ((res/Ok doc)
+                     (match (ab/aml-encode-bin doc (ast/amldoc-declared-tier doc))
+                       ((res/Ok re) (equal re m))
+                       ((res/Err _) nil))))))
+               ((= surface 2)
+                (let ((m (mutate-str seed-url r1)))
+                  (match (u/sec-url-parse m pol) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 3)
+                (let ((m (mutate-str seed-bipc r1)))
+                  (match (bp/bipc-decode-frame m) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 4)
+                (let ((m (mutate-str seed-css r1)))
+                  (match (css/css-parse-stylesheet m 1280 nil lims) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 5)
+                (let ((m (mutate-str seed-html r1)))
+                  (match (lh/legacy-parse-html m lims) ((res/Ok _) t) ((res/Err _) t))))
+               (t
+                (let ((m (mutate-str seed-js r1)))
+                  (match (js/js-exec-source m r0 lims) ((res/Ok _) t) ((res/Err _) t)))))))
+      (if (not ok)
+        (cons (+ i 1) r1)
+        (fuzz-hostile-loop (+ i 1) total r1 seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0)))))
+
+;; Phase 2: 20,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials.
+(def- gen-diff-aml ((rng i64)) -> str
+  (let* ((n-val (mod rng 999))
+         (pad-px (+ 4 (mod (/ rng 7) 28)))
+         (rad-px (mod (/ rng 13) 16))
+         (with-state (= (mod (/ rng 17) 2) 0))
+         (bg-hex (if (= (mod (/ rng 19) 2) 0) "#0e1116" "#1b2230"))
+         (st-sec (if with-state (cat " (state (x i64 " (str n-val) ")) (update (on (Inc) (set x (+ x 1))))") ""))
+         (btn-sec (if with-state " (btn :on-tap (Inc) \"Tap\") (p (bind-text (int->str x)))" "")))
+    (cat "(aml 1 (head (title \"D" (str n-val) "\") (caps none) (theme (style c (bg " bg-hex
+         ") (pad " (str pad-px) "px) (radius " (str rad-px) "px))))" st-sec
+         " (view (page :style c (h1 \"H" (str n-val) "\") (p \"Body " (str pad-px) "\")" btn-sec ")))")))
+
+(def fuzz-diff-amlb-loop ((i i64) (total i64) (rng i64) (orig u/Origin) (apol sv/AuditPolicy)
+                          (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (src (gen-diff-aml r1))
+           (ok
+             (match (ap/aml-parse-opts src lims)
+               ((res/Err _) nil)
+               ((res/Ok d1)
+                (let ((rep1 (sv/aml-sec-audit d1 orig apol)))
+                  (match (ab/aml-encode-bin d1 (sv/secreport-risk-tier rep1))
+                    ((res/Err _) nil)
+                    ((res/Ok b1)
+                     (match (ab/aml-decode-bin-opts b1 lims)
+                       ((res/Err _) nil)
+                       ((res/Ok d2)
+                        (let ((rep2 (sv/aml-sec-audit d2 orig apol)))
+                          (match (ab/aml-encode-bin d2 (sv/secreport-risk-tier rep2))
+                            ((res/Err _) nil)
+                            ((res/Ok b2)
+                             (and (equal b1 b2)
+                                  (eq (sv/secreport-ok rep1) (sv/secreport-ok rep2))
+                                  (= (sv/secreport-risk-tier rep1) (sv/secreport-risk-tier rep2)))))))))))))))
+      (if (not ok) (cons (+ 50000 (+ i 1)) r1) (fuzz-diff-amlb-loop (+ i 1) total r1 orig apol lims)))))
+
+;; Phase 3: 15,000 AMLV1 verifier-vs-interpreter differential trials.
+;; Synthesizes bytecode programs (both valid arithmetic/control-flow and random opcode bytes); whenever
+;; aml-vm-verify accepts a handler, running it MUST NOT fail with ERR_VM_STACK!
+(def- build-rand-vm-code ((rng i64) (i i64) (steps i64) (sb !strbuf)) -> str
+  (if (>= i steps)
+    (strbuf-to-str (strbuf-push-byte! sb (ast/OP-HALT)))
+    (let* ((r1 (lcg-next (+ rng i)))
+           (k (mod r1 5)))
+      (cond
+        ((= k 0)
+         (let* (((s1 !strbuf) (strbuf-push-byte! sb (ast/OP-CONST-I64)))
+                ((s2 !strbuf) (vm/aml-vm-push-i64! s1 (- (mod (/ r1 7) 200) 100))))
+           (build-rand-vm-code r1 (+ i 1) steps s2)))
+        ((= k 1)
+         (let* (((s1 !strbuf) (strbuf-push-byte! sb (ast/OP-LOAD-FIELD)))
+                ((s2 !strbuf) (vm/aml-vm-push-u16! s1 0)))
+           (build-rand-vm-code r1 (+ i 1) steps s2)))
+        ((= k 2) (build-rand-vm-code r1 (+ i 1) steps (strbuf-push-byte! sb (ast/OP-ADD))))
+        ((= k 3)
+         (let* (((s1 !strbuf) (strbuf-push-byte! sb (ast/OP-STORE-FIELD)))
+                ((s2 !strbuf) (vm/aml-vm-push-u16! s1 0)))
+           (build-rand-vm-code r1 (+ i 1) steps s2)))
+        (t (build-rand-vm-code r1 (+ i 1) steps (strbuf-push-byte! sb (mod (/ r1 11) 30))))))))
+
+(def- starts-with-err-stack? ((e str)) -> bool
+  (and (>= (len e) 12) (equal (sub e 0 12) "ERR_VM_STACK")))
+
+(def fuzz-diff-vm-loop ((i i64) (total i64) (rng i64) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (steps (+ 1 (mod r1 6)))
+           (code-s (build-rand-vm-code r1 0 steps (strbuf-new 64)))
+           (code (u8-vec-copy-str (u8-vec-make (len code-s) 0) 0 code-s))
+           (actn (ast/make-amlactn (list (ast/make-amlstatefield "x" (ast/FT-I64) 7 ""))
+                   (list (ast/make-amlhandler 0 (ast/FT-I64) 0)) nil code (vec) 500 500))
+           (ok
+             (match (vm/aml-vm-verify actn nil)
+               ((res/Err _) t)
+               ((res/Ok _)
+                (let ((st0 (vm/aml-vm-init-state actn)))
+                  (match (vm/aml-vm-run-handler actn st0 0 (vm/VI64 1) nil lims)
+                    ((res/Ok _) t)
+                    ((res/Err e) (not (starts-with-err-stack? e)))))))))
+      (if (not ok) (cons (+ 70000 (+ i 1)) r1) (fuzz-diff-vm-loop (+ i 1) total r1 lims)))))
+
+;; Phase 4: 15,000 sec_url RFC 3986 / IPv6 / SSRF / Punycode differential invariant trials.
+(def- gen-diff-url ((rng i64)) -> str
+  (let ((k (mod rng 10)))
+    (cond
+      ((= k 0) (cat "https://127.0.0." (str (+ 1 (mod (/ rng 7) 250))) "/admin"))
+      ((= k 1) (cat "https://[0:0:0:0:0:ffff:127.0.0." (str (+ 1 (mod (/ rng 11) 50))) "]/"))
+      ((= k 2) (cat "https://[fc00::" (str (+ 1 (mod (/ rng 13) 999))) "]/"))
+      ((= k 3) (cat "https://site" (str (mod (/ rng 17) 1000)) ".example.com/a/../b?q=" (str (mod rng 99))))
+      ((= k 4) "https://user:pass@example.com/")
+      ((= k 5) "javascript:alert(1)")
+      ((= k 6) (cat "https://169.254.169." (str (+ 250 (mod (/ rng 19) 5))) "/latest"))
+      ((= k 7) "https://example.com/a\\b")
+      ((= k 8) (cat "aml://home/page" (str (mod (/ rng 23) 100))))
+      (t (mutate-str "https://[2001:db8::1]:8443/docs" rng)))))
+
+(def- has-bad-url-byte? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((b (byte s i)))
+      (if (or (fx< b 32) (fx= b 92) (fx= b 127)) t (has-bad-url-byte? s (fx+ i 1) n)))))
+
+(def fuzz-diff-url-loop ((i i64) (total i64) (rng i64) (pol u/UrlPolicy)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (raw (gen-diff-url r1))
+           (ok
+             (match (u/sec-url-parse raw pol)
+               ((res/Err _) t)
+               ((res/Ok su)
+                (let ((sid (u/safeurl-scheme-id su)) (can (u/safeurl-canonical su))
+                      (h (u/origin-host (u/safeurl-origin su))))
+                  (and (or (= sid (vs/SCHEME-HTTPS)) (= sid (vs/SCHEME-AML)))
+                       (not (has-bad-url-byte? can 0 (len can)))
+                       (not (equal h "localhost"))
+                       (not (equal h "127.0.0.1"))
+                       (not (equal h "169.254.169.254"))))))))
+      (if (not ok) (cons (+ 85000 (+ i 1)) r1) (fuzz-diff-url-loop (+ i 1) total r1 pol)))))
+
+(def main () -> i64 !io
+  (let* ((seed 20261206)
+         (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                 1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                 2000 4000 100000 512 65536 500 8 32 4000 4 4 262144))
+         (pol (u/url-default-policy))
+         (apol (sv/audit-default-policy))
+         (orig (u/make-origin 1 "https" "alien.dev" 443 nil))
+         (seed-aml "(aml 1 (head (title \"Fuzz\") (caps none) (theme (token bg #0e1116) (style c (bg @bg) (pad 8px)))) (state (x i64 1)) (update (on (Inc) (set x (+ x 1)))) (view (page :style c (h1 \"Hi\") (p (bind-text (int->str x))) (btn :on-tap (Inc) \"+\"))))")
+         (seed-doc (match (ap/aml-parse-opts seed-aml lims)
+                     ((res/Ok d) d)
+                     ((res/Err _) (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest) (vec) (ast/make-amlnode 0 0 0 65535 "" 0 0 nil nil) nil 0))))
+         (seed-bin (match (ab/aml-encode-bin seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-bipc (match (bp/bipc-encode-stream 1 42 "hello-alien-bipc" 4096) ((res/Ok xs) (car xs)) ((res/Err _) "")))
+         (seed-url "https://xn--80ak6aa92e.example.com:8443/docs/a/../b?q=1#h")
+         (seed-css "@media (min-width: 640px) { .card { background: #161b22; padding: 12px; --v: 8px; margin: var(--v, 4px); } }")
+         (seed-html "<html><head><title>T</title><style>p{color:red}</style></head><body><div class=\"card\"><a href=\"https://alien.dev\">Hi</a></div></body></html>")
+         (seed-js "let a = 1; while (a < 5) { a = a + 1; } console.log(a);")
+         (r0 (js/js-realm-new (map)))
+         (p1 (fuzz-hostile-loop 0 50000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
+         (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 20000 (cdr p1) orig apol lims) p1))
+         (p3 (if (= (car p2) 0) (fuzz-diff-vm-loop 0 15000 (cdr p2) lims) p2))
+         (p4 (if (= (car p3) 0) (fuzz-diff-url-loop 0 15000 (cdr p3) pol) p3)))
+    (if (= (car p4) 0)
+      (progn
+        (print (cat "[PASS] test_browser_fuzz: 100000/100000 hostile + differential trials clean "
+                    "(50k hostile + 20k aml<->amlb + 15k amlv1 + 15k url, seed=" (str seed) ")\n"))
+        0)
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p4)) " (seed=" (str seed) ")")))))

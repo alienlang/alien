@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 45 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -354,6 +354,12 @@ def xa_acr_rt_data_shared_ir(acc):
         quad_data(0),
         label("acr_old_pool_misses"),
         quad_data(0),
+        label("acr_wake_stats"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
         label("acr_vdso_clock_fn"),
         quad_data(0),
         label("acr_vdso_clock_clo"),
@@ -502,6 +508,7 @@ def xa_acr_rt_data_labels():
         "acr_old_pool_bytes",
         "acr_old_pool_hits",
         "acr_old_pool_misses",
+        "acr_wake_stats",
         "acr_vdso_clock_fn",
         "acr_vdso_clock_clo",
         "acr_apply_list_clo",
@@ -689,6 +696,13 @@ def xa_acr_rt_data_forms():
         [sym("data"), "acr_d_env_msg_pool_cap", "raw", "ALIEN_ACR_MSG_POOL_CAP="],
         [sym("data"), "acr_d_env_old_pool_cap", "raw", "ALIEN_ACR_OLD_POOL_CAP="],
         [sym("data"), "acr_d_env_no_vdso", "raw", "ALIEN_ACR_NO_VDSO="],
+        [sym("data"), "acr_d_env_wake_stats", "raw", "ALIEN_ACR_WAKE_STATS="],
+        [
+            sym("data"),
+            "acr_d_wake_stat_names",
+            "raw",
+            "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n"
+        ],
         [sym("data"), "acr_d_auxv_path", "raw", "/proc/self/auxv"],
         [sym("data"), "acr_d_vdso_sym_x64", "raw", "__vdso_clock_gettime"],
         [sym("data"), "acr_d_vdso_sym_a64", "raw", "__kernel_clock_gettime"],
@@ -4140,6 +4154,7 @@ def xa_acr_rt_expected_sigs_w9b():
         ["rt_acr_copy_capture", ["val", "i64"], ["val", "i64", "i64", "i64"]],
         ["rt_acr_old_bucket", ["i64"], ["i64"]],
         ["rt_acr_old_pool_reserve", ["i64", "i64"], ["i64"]],
+        ["rt_acr_old_pool_cap", None, ["i64"]],
         ["rt_acr_old_alloc", ["i64"], ["i64"]],
         ["rt_acr_old_free", ["i64", "i64", "i64"], None],
         ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], None],
@@ -4154,11 +4169,25 @@ def xa_acr_rt_expected_sigs_w9b():
         ["rt_acr_sys_time_ns", None, ["val"]]
     ]
 
+# Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
+# local
+def xa_acr_rt_expected_sigs_wake():
+    return [
+        ["rt_acr_rebase_range", ["i64", "i64", "i64", "i64", "i64"], None],
+        ["rt_acr_count_range", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_rebase_pairs", ["i64", "i64", "i64", "i64", "i64"], None],
+        ["rt_acr_park_heap_direct", ["i64", "i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_wake_stats_probe", None, ["i64"]],
+        ["rt_acr_wake_stat", ["i64"], None],
+        ["rt_acr_wake_stat_fb", None, None],
+        ["rt_acr_wake_stat_ok", ["i64", "i64", "i64", "i64", "i64"], None]
+    ]
+
 # Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 def xa_acr_rt_expected_sigs():
     return xa_append_fast(
         xa_append_fast(
-            xa_acr_rt_expected_sigs_w9b(),
+            xa_append_fast(xa_acr_rt_expected_sigs_w9b(), xa_acr_rt_expected_sigs_wake()),
             [
                 ["rt_acr_parse_env_u64", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
                 ["rt_acr_parse_sim_seed", None, ["i64"]],

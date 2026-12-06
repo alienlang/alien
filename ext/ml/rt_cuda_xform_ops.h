@@ -21471,6 +21471,9 @@ static bool rt_xf_argmax(RtState *st, char **toks, int ntoks, char *errcode, cha
     int dt = rt_xf_bit(&lg, 0) | rt_xf_bit(&ids, 1);
     int T = ids_ld;
     CUdeviceptr p0 = lg.ptr, p1 = ids.ptr, p2 = rt_xf_p(&pos);
+    int sk = rt_sk_argmax(st, p0, lg.dt == DT_BF16, p1, ids.dt == DT_I64, N, V, ids_ld, p2, wr_off, T,
+                          errcode, errbuf, errsz); /* two-pass multi-block (rt_cuda_skinny_gemm.h) */
+    if (sk != 0) return sk > 0;
     void *params[9] = {&p0, &p1, &N, &V, &ids_ld, &p2, &wr_off, &T, &dt};
     return rt_xf_launch(st, XF_FN_ARGMAX, (unsigned)N, 1u, 256u, 1u, 0u, params, "XFORM_ARGMAX",
                         errcode, errbuf, errsz);
@@ -21657,6 +21660,8 @@ static bool rt_xf_gemv_verb(RtState *st, char **toks, int ntoks,
         !rt_xf_need(&A[2], true, XF_BF16, ny, "y", errcode, errbuf, errsz) ||
         !rt_xf_check_exact_alias("CUDA_BF16_GEMV", &A[2], ny, &A[0], nx, false, errcode, errbuf, errsz) ||
         !rt_xf_check_exact_alias("CUDA_BF16_GEMV", &A[2], ny, &A[1], nw, false, errcode, errbuf, errsz)) return false;
+    int sk = m > 1 ? rt_sk_gemm(st, DT_BF16, DT_BF16, A[0].ptr, A[1].ptr, A[2].ptr, m, n, k, errcode, errbuf, errsz) : 0;
+    if (sk != 0) return sk > 0;
     if (m > 1 && st->cublas.loaded)
         return rt_xf_gemm_packed(st, A, m, n, k, false, true, errcode, errbuf, errsz);
     return rt_xf_bf16_gemv(st, A, (unsigned)m, (unsigned)n, (unsigned)k, errcode, errbuf, errsz);
@@ -21721,6 +21726,14 @@ static bool rt_xf_gemm(RtState *st, char **toks, int ntoks, char *errcode, char 
         !rt_xf_check_exact_alias("XFORM_GEMM", &A[2], eC, &A[1], eB, false, errcode, errbuf, errsz)) return false;
     bool packed = batch == 1 && lda == ac && ldb == bc && ldc == N && alpha == 1.0 && beta == 0.0;
     bool bf16_decode = M <= 8 && !ta && tb && dab == DT_BF16 && dc == DT_BF16;
+    /* Skinny-M (2..8) tensor-core / strict FP32 kernels and FP32 prefill plans: rt_cuda_skinny_gemm.h. */
+    int sk = !packed || ta || !tb ? 0
+             : M <= 8 ? rt_sk_gemm(st, dab, dc, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K, errcode, errbuf, errsz)
+             : dab == dc ? rt_sk_prefill(st, dab, A[0].ptr, A[1].ptr, A[2].ptr, (int)M, (int)N, (int)K,
+                                         A[1].ptr == A[1].slot->dev_ptr ? (int)(A[1].slot - st->slots) : 0,
+                                         errcode, errbuf, errsz)
+                         : 0;
+    if (sk != 0) return sk > 0;
     /* cuBLAS wins on measured multi-row decode shapes. Also keep the library
      * path if this device cannot load the PTX or a cold graph is capturing. */
     if (packed && bf16_decode && M == 1 && rt_cuda_ensure_xform_mod(st, NULL, NULL, 0)) {

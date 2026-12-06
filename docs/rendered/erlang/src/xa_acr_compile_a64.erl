@@ -1614,13 +1614,14 @@ xa_acr_compile_a64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
         true -> LibPfx;
         false -> ""
     end,
-    S1 = xa_air_m4b_stage1_user_mt(
+    S1 = xa_air_m4b_stage1_user_mt_opts(
         Forms,
         "all",
         true,
         true,
         O2P,
-        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td1, true, LibP1, Pfx, nil, nil), xa_be_a64_cli_lse_p())
+        xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(Td1, true, LibP1, Pfx, nil, nil), xa_be_a64_cli_lse_p()),
+        PreemptP
     ),
     TopFn = al_nth(0, S1),
     FnLblMap0 = al_nth(1, S1),

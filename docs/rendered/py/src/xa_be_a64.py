@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1130,6 +1130,8 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc3_word(524288000, a1, a2, a3, a4)
     elif al_equal(__xar_case_k, sym("fcmp-d")):
         return xa_be_a64_dproc2_word(509616128, 0, a1, a2)
+    elif al_equal(__xar_case_k, sym("fcsel-d")):
+        return xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, a1, a2, a3) | al_wrap((xa_be_a64_cc_code(a4) << 12))))
     elif al_equal(__xar_case_k, sym("fmov-dd")):
         return xa_be_a64_dproc2_word(509624320, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("fmov-dx")):
@@ -1170,6 +1172,8 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(238139392, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-add")):
         return xa_be_a64_dproc2_word((237011968 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-sub")):
+        return xa_be_a64_dproc2_word((773882880 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mul")):
         return xa_be_a64_dproc2_word((237018112 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mla")):
@@ -1178,6 +1182,8 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word((773884928 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-fadd")):
         return xa_be_a64_dproc2_word((237032448 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-fsub")):
+        return xa_be_a64_dproc2_word((245421056 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-fmul")):
         return xa_be_a64_dproc2_word((773905408 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     else:
@@ -1198,6 +1204,13 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word((782296064 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-orr")):
         return xa_be_a64_dproc2_word((245373952 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON orr arrangement"))))(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-and")):
+        return xa_be_a64_dproc2_word((236985344 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON and arrangement"))))(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-eor")):
+        if numberp(a1):
+            return xa_be_a64_dproc2_word(1847598080, a1, a2, a3)
+        else:
+            return xa_be_a64_dproc2_word((773856256 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON eor arrangement"))))(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mov")):
         return xa_be_a64_dproc2_word(1319115776, a1, a2, a2)
     elif al_equal(__xar_case_k, sym("v-fcvtl")):
@@ -1246,6 +1259,8 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_v_copy_word(1308634112, 32, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("v-movi0")):
         return xa_be_a64_u32((1862329344 | xa_be_a64_chk_reg31(a1, "rd")))
+    elif al_equal(__xar_case_k, sym("fmov-di")):
+        return xa_be_a64_u32((509612032 | (al_wrap((xa_be_a64_chk_u(a2, 255, "fmov imm8") << 13)) | xa_be_a64_chk_reg31(a1, "rd"))))
     elif al_equal(__xar_case_k, sym("ldr-rq")):
         return xa_be_a64_ldst_reg_word(1021339648, a1, a2, a3, a4)
     elif al_equal(__xar_case_k, sym("str-rq")):
@@ -1304,6 +1319,22 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(1579689984, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-sha256su1")):
         return xa_be_a64_dproc2_word(1577082880, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-aese")):
+        return xa_be_a64_dproc2_word(1311262720, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-aesmc")):
+        return xa_be_a64_dproc2_word(1311270912, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-pmull")):
+        return xa_be_a64_dproc2_word(249618432, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-pmull2")):
+        return xa_be_a64_dproc2_word(1323360256, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-ext")):
+        return xa_be_a64_dproc2_word((1845493760 | al_wrap((xa_be_a64_chk_u(a4, 15, "ext imm4") << 11))), a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-rbit")):
+        return xa_be_a64_dproc2_word(1851807744, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-zip1-d")):
+        return xa_be_a64_dproc2_word(1321220096, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-ins-s")):
+        return xa_be_a64_v_copy_word(1308630016, 32, a1, a2, a3)
     else:
         raise RuntimeError(("Unknown AArch64 opcode: " + str(op)))
 
@@ -1853,15 +1884,26 @@ def xa_be_a64_data_form_p(op):
             (
                 al_eq(op, sym("align16")) or
                 (
-                    al_eq(op, sym("u64")) or
+                    al_eq(op, sym("align32")) or
                     (
-                        al_eq(op, sym("u64-lbl")) or
-                        (al_eq(op, sym("addr")) or (al_eq(op, sym("bytes")) or al_eq(op, sym("zeros"))))
+                        al_eq(op, sym("u64")) or
+                        (
+                            al_eq(op, sym("u64-lbl")) or
+                            (al_eq(op, sym("addr")) or (al_eq(op, sym("bytes")) or al_eq(op, sym("zeros"))))
+                        )
                     )
                 )
             )
         )
     )
+
+# Push `n` AArch64 `nop` (`0xd503201f`) 4-byte chunks onto `acc` (in reverse order).
+# local
+def xa_be_a64_push_nops_enc(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_be_a64_push_nops_enc(al_wrap((n - 1)), cons(xa_pk_u32(3573751839), acc))
 
 # Bind queued label names to a virtual address and code/data flag, rejecting duplicate definitions.
 def xa_be_a64_bind_pending(pending, vaddr, code_p, lbls):
@@ -1884,6 +1926,8 @@ def xa_be_a64_form_size(form, pos):
         return xa_be_a64_align_pad(pos, 8)
     elif al_equal(__xar_case_k, sym("align16")):
         return xa_be_a64_align_pad(pos, 16)
+    elif al_equal(__xar_case_k, sym("align32")):
+        return xa_be_a64_align_pad(pos, 32)
     elif al_equal(__xar_case_k, sym("u64")) or al_equal(__xar_case_k, sym("u64-lbl")) or al_equal(__xar_case_k, sym("addr")):
         return 8
     elif al_equal(__xar_case_k, sym("bytes")):
@@ -1912,8 +1956,8 @@ def xa_be_a64_layout_loop(forms, pos, vbase, pending, lbls):
         __xar_case_k = op
         if al_equal(__xar_case_k, sym("lbl")):
             return xa_be_a64_layout_loop(tail(forms), pos, vbase, cons(head(tail(form)), pending), lbls)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
             return xa_be_a64_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, lbls)
         elif al_equal(__xar_case_k, sym("u64")) or al_equal(__xar_case_k, sym("u64-lbl")) or al_equal(__xar_case_k, sym("addr")) or al_equal(__xar_case_k, sym("bytes")) or al_equal(__xar_case_k, sym("zeros")):
             sz = xa_be_a64_form_size(form, pos)
@@ -1985,8 +2029,9 @@ def xa_be_a64_layout_code_fixpoint(forms, start_pos, vbase):
         else:
             return [head(lay), tail(lay), forms]
 
-# Pass-2 encoder converting laid-out code or data forms into packed little-endian byte chunks.
-def xa_be_a64_encode_loop(forms, pos, vbase, lbls, acc):
+# Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
+# Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+def xa_be_a64_encode_loop_ex(forms, pos, vbase, lbls, code_p, acc):
     if (forms is None):
         return acc
     else:
@@ -1994,49 +2039,57 @@ def xa_be_a64_encode_loop(forms, pos, vbase, lbls, acc):
         op = head(form)
         __xar_case_k = op
         if al_equal(__xar_case_k, sym("lbl")):
-            return xa_be_a64_encode_loop(tail(forms), pos, vbase, lbls, acc)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
-            return xa_be_a64_encode_loop(tail(forms), (pos + pad), vbase, lbls, xa_push_zeros_raw(pad, acc))
+            return xa_be_a64_encode_loop_ex(tail(forms), pos, vbase, lbls, code_p, acc)
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + pad), vbase, lbls, code_p, (
+                xa_be_a64_push_nops_enc((pad >> 2), acc)
+                if (al_truthy(code_p) and al_eq(op, sym("align32")) and al_num_eq((pad & 3), 0))
+                else xa_push_zeros_raw(pad, acc)
+            ))
         elif al_equal(__xar_case_k, sym("zeros")):
             cnt = nth(1, form)
             if (cnt > 0):
-                return xa_be_a64_encode_loop(tail(forms), (pos + cnt), vbase, lbls, xa_push_zeros_raw(cnt, acc))
+                return xa_be_a64_encode_loop_ex(tail(forms), (pos + cnt), vbase, lbls, code_p, xa_push_zeros_raw(cnt, acc))
             else:
-                return xa_be_a64_encode_loop(tail(forms), pos, vbase, lbls, acc)
+                return xa_be_a64_encode_loop_ex(tail(forms), pos, vbase, lbls, code_p, acc)
         elif al_equal(__xar_case_k, sym("bytes")):
             s = nth(1, form)
-            return xa_be_a64_encode_loop(tail(forms), (pos + al_len(s)), vbase, lbls, xa_push_ascii_raw(s, acc))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + al_len(s)), vbase, lbls, code_p, xa_push_ascii_raw(s, acc))
         elif al_equal(__xar_case_k, sym("u64")):
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, xa_push_u64_raw(nth(1, form), acc))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, xa_push_u64_raw(nth(1, form), acc))
         elif al_equal(__xar_case_k, sym("u64-lbl")) or al_equal(__xar_case_k, sym("addr")):
             tgt = xa_be_a64_lookup_lbl(nth(1, form), lbls, None)
             addend = (nth(2, form) if (xa_list_len(form) >= 3) else 0)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, xa_push_u64_raw((tgt + addend), acc))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, xa_push_u64_raw((tgt + addend), acc))
         elif al_equal(__xar_case_k, sym("adr-lbl")):
             ws = xa_be_a64_adrp_words(nth(1, form), nth(2, form), (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         elif al_equal(__xar_case_k, sym("adr-lbl-add")):
             ws = xa_be_a64_adrp_add_words(nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         elif al_equal(__xar_case_k, sym("adr-ldr-x")):
             ws = xa_be_a64_adrp_ldr_words(nth(1, form), nth(2, form), (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         elif al_equal(__xar_case_k, sym("adr-str-x")):
             ws = xa_be_a64_adrp_str_words(nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         elif al_equal(__xar_case_k, sym("bcond-far")):
             ws = xa_be_a64_bcond_far_words(nth(1, form), nth(2, form), (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         elif al_equal(__xar_case_k, sym("cbz-far")) or al_equal(__xar_case_k, sym("cbnz-far")):
             ws = xa_be_a64_cbz_far_words(al_eq(op, sym("cbnz-far")), nth(1, form), nth(2, form), (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         elif al_equal(__xar_case_k, sym("tbz-far")) or al_equal(__xar_case_k, sym("tbnz-far")):
             ws = xa_be_a64_tbz_far_words(al_eq(op, sym("tbnz-far")), nth(1, form), nth(2, form), nth(3, form), (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 8), vbase, lbls, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 8), vbase, lbls, code_p, cons(xa_pk_u32(tail(ws)), cons(xa_pk_u32(head(ws)), acc)))
         else:
             w = xa_be_a64_inst_word(form, (vbase + pos), lbls)
-            return xa_be_a64_encode_loop(tail(forms), (pos + 4), vbase, lbls, cons(xa_pk_u32(w), acc))
+            return xa_be_a64_encode_loop_ex(tail(forms), (pos + 4), vbase, lbls, code_p, cons(xa_pk_u32(w), acc))
+
+# Pass-2 code encoder converting laid-out code forms into packed little-endian byte chunks.
+def xa_be_a64_encode_loop(forms, pos, vbase, lbls, acc):
+    return xa_be_a64_encode_loop_ex(forms, pos, vbase, lbls, True, acc)
 
 # Emit the 64-byte ELF64 executable header for Linux AArch64 (`e_machine = EM_AARCH64 = 183`).
 def xa_be_a64_push_ehdr(entry, phnum, acc):
@@ -2074,11 +2127,11 @@ def xa_be_a64_data_seg_layout(code_end: int, vbase: int):
     return cons(off, ((vbase + xa_be_a64_align_up(code_end, 65536)) + (off & 65535)))
 
 # Two-segment static Linux AArch64 ELF64 writer:
-# Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
+# Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 # Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 def xa_be_a64_emit_elf(code_forms, data_forms, bss_size):
     vbase = 4194304
-    code_off = 176
+    code_off = xa_elf_code_off()
     cinfo = xa_be_a64_layout_code_fixpoint(code_forms, code_off, vbase)
     code_end = nth(0, cinfo)
     tbl1 = nth(1, cinfo)
@@ -2097,10 +2150,11 @@ def xa_be_a64_emit_elf(code_forms, data_forms, bss_size):
     r0 = xa_be_a64_push_ehdr(entry, 2, None)
     r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0)
     r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1)
-    r3 = xa_be_a64_encode_loop(wcode, code_off, vbase, tbl3, r2)
+    r2p = xa_push_zeros_raw(xa_elf_hdr_pad(code_off, 176), r2)
+    r3 = xa_be_a64_encode_loop(wcode, code_off, vbase, tbl3, r2p)
     gap = (data_off - code_end)
     r4 = xa_push_zeros_raw(gap, r3)
-    r5 = xa_be_a64_encode_loop(data_forms, 0, data_vaddr, tbl3, r4)
+    r5 = xa_be_a64_encode_loop_ex(data_forms, 0, data_vaddr, tbl3, None, r4)
     tot_bytes = (data_off + data_sz)
     return cons(tot_bytes, reverse(r5))
 
@@ -2237,9 +2291,13 @@ def xa_be_a64_obj_encode_code_loop(forms, pos, oenv, bytes_acc, trels_acc, ext_s
             __xar_case_k = op
             if al_equal(__xar_case_k, sym("lbl")):
                 return xa_be_a64_obj_encode_code_loop(tail(forms), pos, oenv, bytes_acc, trels_acc, ext_st)
-            elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
-                pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
-                return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, xa_push_zeros_raw(pad, bytes_acc), trels_acc, ext_st)
+            elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+                pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
+                return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, (
+                    xa_be_a64_push_nops_enc((pad >> 2), bytes_acc)
+                    if (al_eq(op, sym("align32")) and al_num_eq((pad & 3), 0))
+                    else xa_push_zeros_raw(pad, bytes_acc)
+                ), trels_acc, ext_st)
             elif al_equal(__xar_case_k, sym("zeros")):
                 cnt = head(tail(form))
                 if (cnt > 0):
@@ -2326,8 +2384,8 @@ def xa_be_a64_obj_encode_data(forms, pos, text_lbls, data_lbls, bss_lbls, ext_se
         __xar_case_k = op
         if al_equal(__xar_case_k, sym("lbl")):
             return xa_be_a64_obj_encode_data(tail(forms), pos, text_lbls, data_lbls, bss_lbls, ext_set, bytes_acc, drels_acc)
-        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")):
-            pad = xa_be_a64_align_pad(pos, (16 if al_eq(op, sym("align16")) else 8))
+        elif al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+            pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
             return xa_be_a64_obj_encode_data(tail(forms), al_wrap((pos + pad)), text_lbls, data_lbls, bss_lbls, ext_set, xa_push_zeros_raw(pad, bytes_acc), drels_acc)
         elif al_equal(__xar_case_k, sym("zeros")):
             cnt = nth(1, form)

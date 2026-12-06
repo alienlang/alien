@@ -1501,6 +1501,62 @@
                 (xa-air-l-exact-fp-loop mv-defs rm1 sigs0 ex0 (fx+ (xa-list-len mv-defs) 2)))))
     (xa-air-l-apply-retcnt-defs defs0 rm1 ex1 sigs0 nil)))
 
+;; Add the stdlib `get-or`/`map-get-or` markers (`xa-air-l-std-getor-mark`) to the `(fn-sigs defs)` scan result;
+;; unchanged in instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+(def xa-air-l-std-getor-apply (sd cmod)
+  (if (or (not (null (xa-cmod-trace-fn cmod))) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
+    sd
+    (list (xa-air-l-std-getor-mark (nth 1 sd) (nth 0 sd) (nth 0 sd)) (nth 1 sd))))
+
+;; True when `body` is the embedded stdlib `get-or`/`map-get-or` body (`src/xa_stdlib_embed.aln`), as written or with
+;; the front end's `(if (null c) a b)` -> `(if c b a)` normalization applied.
+(def xa-air-l-std-getor-body-p (body)
+  (or (equal body
+        '((if (mapp m)
+            (let ((v (map-get m k)))
+              (if v v (if (map-has m k) nil default)))
+            (error "map-get-or: expected map"))))
+      (equal body
+        '((if (null (mapp m))
+            (error "map-get-or: expected map")
+            (let ((v (map-get m k)))
+              (if (null v) (if (map-has m k) nil default) v)))))))
+
+;; True when def record `d` is the unmodified stdlib `get-or`/`map-get-or` and no module function shadows a name its
+;; body depends on, so a call to it may take the inline HAMT lookup (`xa-air-h2l-emit-get-or`).
+(def xa-air-l-std-getor-p (d fn-sigs)
+  (let ((nm (nth 0 d)))
+    (and (or (equal nm "get-or") (equal nm "map-get-or"))
+         (equal (nth 9 d) (list "m" "k" "default"))
+         (equal (nth 6 d) (list nil nil nil))
+         ;; No return type or guard (an inline lookup would skip it) and no capabilities.
+         (null (nth 7 d)) (null (nth 8 d)) (equal (nth 3 d) 0)
+         (xa-air-l-std-getor-body-p (nth 4 d))
+         (not (or (xa-sb-has-p "if" fn-sigs) (xa-sb-has-p "let" fn-sigs) (xa-sb-has-p "null" fn-sigs)
+                  (xa-sb-has-p "mapp" fn-sigs) (xa-sb-has-p "map-get" fn-sigs) (xa-sb-has-p "map-has" fn-sigs)
+                  (xa-sb-has-p "error" fn-sigs))))))
+
+;; Signature-table key of the stdlib marker for function `nm` (see `xa-air-l-std-getor-mark`).
+(def xa-air-l-std-getor-key (nm)
+  (cat "(std " (cat nm ")")))
+
+;; True when `fn-sigs` carries the stdlib `get-or` marker for callee `fname`.
+(def xa-air-l-std-getor-call-p (fname fn-sigs)
+  (let ((sig (xa-sb-get-val (xa-air-l-std-getor-key fname) fn-sigs)))
+    (and (pairp sig) (fx= (xa-list-len sig) 7) (eq (nth 6 sig) 'std-getor))))
+
+;; Record a marker entry `"(std <name>)"` in `fn-sigs` for each stdlib `get-or`/`map-get-or` def
+;; `xa-air-l-std-getor-p` accepts. The entry is shaped like a signature (arity -1, one result, tag `std-getor` at
+;; index 6) so whole-table scans stay valid; an existing entry of that name (a function literally named so) is kept.
+(def xa-air-l-std-getor-mark (defs sigs0 acc)
+  (cond
+    ((null defs) acc)
+    ((and (xa-air-l-std-getor-p (car defs) sigs0)
+          (not (xa-sb-has-p (xa-air-l-std-getor-key (nth 0 (car defs))) acc)))
+     (xa-air-l-std-getor-mark (cdr defs) sigs0
+       (xa-sb-put (xa-air-l-std-getor-key (nth 0 (car defs))) (list -1 1 0 nil nil nil 'std-getor) acc)))
+    (t (xa-air-l-std-getor-mark (cdr defs) sigs0 acc))))
+
 ;; Tail-position worklist: t when every path returns exactly `n` values (non-call tails pad to `n`; tail calls must hit an
 ;; exact local function of count `n`); nil for other user/imported, closure, funcall/apply, `->>` or catch tails.
 (def xa-air-l-exact-mv-loop (stk n fn-ret-map sigs exact-m)
@@ -1925,6 +1981,7 @@
     ((equal hn "map-keys")         (list 1 1  "rt_b_map_keys" nil))
     ((equal hn "map-from-pairs")   (list 1 1  "rt_b_map_from_pairs" nil))
     ((equal hn "map-merge")        (list 2 2  "rt_b_map_merge" nil))
+    ((equal hn "map-fold")         (list 3 3  "rt_b_map_fold" nil))
     ((equal hn "number-to-string") (list 1 1  "rt_b_number_to_string" nil))
     ((equal hn "numberp")          (list 1 1  "rt_b_numberp" nil))
     ((equal hn "parse-lisp")       (list 1 1  "rt_b_parse_lisp" nil))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 11 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -476,17 +476,31 @@ def xa_obj_x64_collect_exts(insts, def_m, seen, acc):
 
 # Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
 def xa_obj_a64_compile_fns(funcs, fn_lbl_map, data_map, cmod, ra_tgt, acc):
+    return xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, None, acc)
+
+# `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
+def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
-        res = xa_be_a64_compile_fn_with_tgt(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt)
+        res = xa_be_a64_compile_fn_with_tgt_sv_nhr(
+            head(funcs),
+            fn_lbl_map,
+            data_map,
+            cmod,
+            None,
+            None,
+            ra_tgt,
+            None,
+            nhr
+        )
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
             ir = nth(0, pl)
             ncmod = xa_be_a64_cmod_reset_code(nth(1, pl))
-            return xa_obj_a64_compile_fns(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, cons(ir, acc))
+            return xa_obj_a64_compile_fns_nhr(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, nhr, cons(ir, acc))
 
 # Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf.
 def xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, acc):
@@ -832,7 +846,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0)
     cmod1 = cmod0
     ra_tgt = xa_air_ra_target_a64()
-    ur = xa_obj_a64_compile_fns(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, None)
+    ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod1), None)
     cmod2 = head(ur)
     u_irs = tail(ur)
     extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod2, lib_p, has_ffi, bclo_flbls)))

@@ -645,8 +645,8 @@ xav_amir_rt_data_lbl_p(Lbl) ->
 
 %% Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 %% Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-%% I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
-%% probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+%% minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+%% probe 182); label ops route to `xav-amir-check-inst-labels`.
 % -spec xav_amir_check_inst_bounds(any(), string(), integer(), #{string() => V}, xai_str_set(), xai_str_set(), boolean()) -> any().
 xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
@@ -656,14 +656,12 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 191) orelse
+                (Op > 195) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
-                (Op =:= 182) orelse
-                (Op =:= 184) orelse
-                (Op =:= 185)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..191: " ++ al_str(Op));
+                (Op =:= 182)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..195: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -782,7 +780,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
                         end;
-                        AlCase_7 when AlCase_7 =:= 152; AlCase_7 =:= 153; AlCase_7 =:= 154; AlCase_7 =:= 156; AlCase_7 =:= 158; AlCase_7 =:= 159; AlCase_7 =:= 160; AlCase_7 =:= 179; AlCase_7 =:= 181 -> case ((Alen =:= 3) andalso
+                        AlCase_7 when AlCase_7 =:= 152; AlCase_7 =:= 153; AlCase_7 =:= 154; AlCase_7 =:= 156; AlCase_7 =:= 158; AlCase_7 =:= 159; AlCase_7 =:= 160; AlCase_7 =:= 179; AlCase_7 =:= 181; AlCase_7 =:= 184; AlCase_7 =:= 185; AlCase_7 =:= 192; AlCase_7 =:= 193; AlCase_7 =:= 194; AlCase_7 =:= 195 -> case ((Alen =:= 3) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
                             true -> nil;
