@@ -1127,6 +1127,9 @@ func xaBeA64InstWord(ins any, pcVaddr any, lbls any) any {
 	case alSym("ror-i32"):
 		sh := xaBeA64ChkU(a3, 31, "ror-i32")
 		return xaBeA64U32((327155712 | (alWrap(alShl(xaBeA64ChkReg31(a2, "rn"), 16)) | (alWrap(alShl(sh, 10)) | (alWrap(alShl(a2, 5)) | xaBeA64ChkReg31(a1, "rd"))))))
+	case alSym("ror-i64"):
+		sh := xaBeA64ChkU(a3, 63, "ror-i64")
+		return xaBeA64U32((2478833664 | (alWrap(alShl(xaBeA64ChkReg31(a2, "rn"), 16)) | (alWrap(alShl(sh, 10)) | (alWrap(alShl(a2, 5)) | xaBeA64ChkReg31(a1, "rd"))))))
 	case alSym("ubfm"):
 		return xaBeA64BitmWord(3544186880, a1, a2, 1, a3, a4)
 	case alSym("sbfm"):

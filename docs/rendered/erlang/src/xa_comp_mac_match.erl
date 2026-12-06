@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 159 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mac_mk_progn/1, xa_mac_mk_and_loop/2, xa_mac_mk_and/1, xa_mac_has_true_p/1, xa_mac_mk_or_loop/2, xa_mac_mk_or/1, xa_mac_desugar_list_loop/2, xa_mac_desugar_list/1, xa_mac_pat_is_var_p/1, xa_mac_pat_has_vars_loop/1, xa_mac_pat_has_vars_p/1, xa_mac_pt_vec_items/4, xa_mac_pt_or_items/3, xa_mac_pt_quote/3, xa_mac_pt_eval/6, xa_mac_pt_compound/7, xa_mac_pt_compound_sym/7, xa_mac_pt_cont/5, xa_mac_pb_push_vec/4, xa_mac_adt_fld_proj/4, xa_mac_mfld_hint/5, xa_mac_ty_opaque_p/2, xa_mac_ty_subst_eval/4, xa_mac_ty_subst_cont/4, xa_mac_mvty_note/3, xa_mac_pb_push_adt/6, xa_mac_pb_loop/5, xa_mac_pb_compound/8, xa_mac_pb_compound_sym/8, xa_mac_bind_simple/6, xa_mac_norm_top_else/1, xa_mac_split_match_clause/1, xa_mac_avl_subset_p/2, xa_mac_avl_set_eq_p/2, xa_mac_pat_var_sym_p/3, xa_mac_pat_flat_vars_loop/4, xa_mac_avl_vals_collect/3, xa_mac_avl_vals_stk/2, xa_mac_collect_ors_loop/2, xa_mac_check_or_alts_loop/4, xa_mac_check_one_or/3, xa_mac_check_or_list_loop/3, xa_mac_check_or_vars_pat/3, xa_mac_pat_has_or_vars_loop/3, xa_mac_pat_has_or_vars_p/3, xa_mac_pat_plug_or_alts/3, xa_mac_pat_plug_ctx/2, xa_mac_pat_find_or/3, xa_mac_pat_find_or_cont/3, xa_mac_pat_dist_ors/3, xa_mac_strs_to_syms/2, xa_mac_mk_nils/2, xa_mac_vec_pack_bnds/4, xa_mac_or_vals_loop/7, xa_mac_adt_or_tests/5, xa_mac_or_mv_slots/4, xa_mac_or_selected_arm/6, xa_mac_or_bind_once/11, xa_mac_pat_bind/6, xa_mac_match_clause_one/9, xa_mac_match_scls_loop/6, xa_mac_split_all_clauses/2, xa_mac_proper_list_p/1, xa_mac_adt_detect_pat/2, xa_mac_adt_detect/2, xa_mac_has_any_adt_pat/2, xa_mac_has_any_adt_p/2, xa_mac_has_any_adt_recv/2, xa_mac_adt_pat_in_list_p/2, xa_mac_adt_simple_fields_p/2, xa_mac_adt_norm_scls/2, xa_mac_adt_build_bnds/6, xa_mac_mat_is_wild_p/2, xa_mac_mat_row_wild_p/2, xa_mac_mat_any_wild_row_p/2, xa_mac_mat_mk_wilds/2, xa_mac_mat_replace_col/4, xa_mac_mat_flat_ors/2, xa_mac_mat_expand_col_alts/4, xa_mac_mat_expand_col_rows/3, xa_mac_mat_col_has_nonwild_p/3, xa_mac_mat_find_col/4, xa_mac_fn_tparam_p/2, xa_mac_mat_resolve/2, xa_mac_mat_targ_for/4, xa_mac_mat_subst_eval/4, xa_mac_mat_subst_cont/4, xa_mac_mat_field_domains/5, xa_mac_mat_spec_rows/6, xa_mac_mat_push_vmeta/8, xa_mac_mat_exhaust_loop/2, xa_mac_adt_ung_vrows/3, xa_mac_adt_ung_subs_rows/2, xa_mac_scrut_rawt/2, xa_mac_scrut_targs/3, xa_mac_adt_check_exhaust/6, xa_mac_adt_or_check2/9, xa_mac_adt_validate_scls/8, xa_mac_adt_pat_has_wild_loop/2, xa_mac_adt_split_wilds/3, xa_mac_adt_collect_sub_or/6, xa_mac_adt_collect_subs/3, xa_mac_adt_fields_eval/6, xa_mac_adt_fields_push/6, xa_mac_adt_fields_bnds/4, xa_mac_adt_fields_has_or_vars_p/2, xa_mac_adt_sub_one_flat/8, xa_mac_adt_sub_or_vals/6, xa_mac_adt_sub_disj_args/2, xa_mac_adt_sub_one/8, xa_mac_count_nodes_spine/4, xa_mac_count_nodes_lim/3, xa_mac_sbx_chk/2, xa_mac_adt_subchain_loop/5, xa_mac_adt_build_arms/7, xa_mac_pat_dup_push_or/5, xa_mac_pat_dup_loop/8, xa_mac_check_clause_dups/3, xa_mac_adt_or_multi_p/2, xa_mac_adt_needs_sequential_or_p/2, xa_mac_count_sym_loop/3, xa_mac_subst_sym_eval/4, xa_mac_subst_sym_cont/4, xa_mac_expand_match/4, xa_mac_rw_list/4, xa_mac_rw_clauses/4, xa_mac_rw_bnd_type_in/2, xa_mac_rw_bnd_unique_in/2, xa_mac_rw_let/5, xa_mac_rw_cond/5, xa_mac_parse_recv_raw/4, xa_mac_recv_to_clauses_loop/2, xa_mac_recv_to_clauses/1, xa_mac_adt_detect_recv/2, xa_mac_recv_split_after/2, xa_mac_recv_stash_expr/2, xa_mac_recv_guard_wrap/3, xa_mac_recv_has_guard_p/1, xa_mac_recv_pvars/3, xa_mac_recv_gen_caps/3, xa_mac_recv_cap_setqs/3, xa_mac_recv_acc_capbnds/2, xa_mac_recv_zip_bnds/3, xa_mac_recv_rebind_body/3, xa_mac_recv_build_dispatch_loop/3, xa_mac_recv_build_dispatch/4, xa_mac_recv_clauses_loop/10, xa_mac_recv_drain_exprs/8, xa_mac_expand_recv_match/3, xa_mac_par_validate_bnds/2, xa_mac_par_build_thunks/4, xa_mac_par_build_extracts/5, xa_mac_rw_par_let/4, xa_mac_rw_future/4, xa_mac_thread_bad_head_p/1, xa_chk_shape_thread_steps/1, xa_mac_thread_apply/2, xa_mac_thread_build/3, xa_mac_rw_thread/4]).
+-export([xa_mac_mk_progn/1, xa_mac_mk_and_loop/2, xa_mac_mk_and/1, xa_mac_has_true_p/1, xa_mac_mk_or_loop/2, xa_mac_mk_or/1, xa_mac_desugar_list_loop/2, xa_mac_desugar_list/1, xa_mac_pat_is_var_p/1, xa_mac_pat_has_vars_loop/1, xa_mac_pat_has_vars_p/1, xa_mac_pt_vec_items/4, xa_mac_pt_or_items/3, xa_mac_pt_quote/3, xa_mac_pt_eval/6, xa_mac_pt_compound/7, xa_mac_pt_compound_sym/7, xa_mac_pt_cont/5, xa_mac_pb_push_vec/4, xa_mac_pb_loop/5, xa_mac_pb_compound/8, xa_mac_pb_compound_sym/8, xa_mac_bind_simple/6, xa_mac_norm_top_else/1, xa_mac_split_match_clause/1, xa_mac_avl_subset_p/2, xa_mac_avl_set_eq_p/2, xa_mac_pat_var_sym_p/3, xa_mac_pat_flat_vars_loop/4, xa_mac_avl_vals_collect/3, xa_mac_avl_vals_stk/2, xa_mac_collect_ors_loop/2, xa_mac_check_or_alts_loop/4, xa_mac_check_one_or/3, xa_mac_check_or_list_loop/3, xa_mac_check_or_vars_pat/3, xa_mac_pat_has_or_vars_loop/3, xa_mac_pat_has_or_vars_p/3, xa_mac_pat_plug_or_alts/3, xa_mac_pat_plug_ctx/2, xa_mac_pat_find_or/3, xa_mac_pat_find_or_cont/3, xa_mac_pat_dist_ors/3, xa_mac_strs_to_syms/2, xa_mac_mk_nils/2, xa_mac_vec_pack_bnds/4, xa_mac_or_vals_loop/7, xa_mac_adt_or_tests/5, xa_mac_or_mv_slots/4, xa_mac_or_selected_arm/6, xa_mac_or_bind_once/11, xa_mac_pat_bind/6, xa_mac_match_clause_one/9, xa_mac_match_scls_loop/6, xa_mac_split_all_clauses/2, xa_mac_proper_list_p/1, xa_mac_adt_detect_pat/2, xa_mac_adt_detect/2, xa_mac_has_any_adt_pat/2, xa_mac_has_any_adt_p/2, xa_mac_has_any_adt_recv/2, xa_mac_adt_pat_in_list_p/2, xa_mac_adt_simple_fields_p/2, xa_mac_adt_norm_scls/2, xa_mac_adt_build_bnds/4, xa_mac_mat_is_wild_p/2, xa_mac_mat_row_wild_p/2, xa_mac_mat_any_wild_row_p/2, xa_mac_mat_mk_wilds/2, xa_mac_mat_replace_col/4, xa_mac_mat_flat_ors/2, xa_mac_mat_expand_col_alts/4, xa_mac_mat_expand_col_rows/3, xa_mac_mat_col_has_nonwild_p/3, xa_mac_mat_find_col/4, xa_mac_fn_tparam_p/2, xa_mac_mat_resolve/2, xa_mac_mat_targ_for/4, xa_mac_mat_subst_eval/4, xa_mac_mat_subst_cont/4, xa_mac_mat_field_domains/5, xa_mac_mat_spec_rows/6, xa_mac_mat_push_vmeta/8, xa_mac_mat_exhaust_loop/2, xa_mac_adt_ung_vrows/3, xa_mac_adt_ung_subs_rows/2, xa_mac_scrut_targs/3, xa_mac_adt_check_exhaust/6, xa_mac_adt_or_check2/9, xa_mac_adt_validate_scls/8, xa_mac_adt_pat_has_wild_loop/2, xa_mac_adt_split_wilds/3, xa_mac_adt_collect_sub_or/6, xa_mac_adt_collect_subs/3, xa_mac_adt_fields_eval/6, xa_mac_adt_fields_push/4, xa_mac_adt_fields_bnds/4, xa_mac_adt_fields_has_or_vars_p/2, xa_mac_adt_sub_one_flat/8, xa_mac_adt_sub_or_vals/6, xa_mac_adt_sub_disj_args/2, xa_mac_adt_sub_one/8, xa_mac_count_nodes_spine/4, xa_mac_count_nodes_lim/3, xa_mac_sbx_chk/2, xa_mac_adt_subchain_loop/5, xa_mac_adt_build_arms/7, xa_mac_pat_dup_push_or/5, xa_mac_pat_dup_loop/8, xa_mac_check_clause_dups/3, xa_mac_adt_or_multi_p/2, xa_mac_adt_needs_sequential_or_p/2, xa_mac_count_sym_loop/3, xa_mac_subst_sym_eval/4, xa_mac_subst_sym_cont/4, xa_mac_expand_match/4, xa_mac_rw_list/4, xa_mac_rw_clauses/4, xa_mac_rw_bnd_type_in/2, xa_mac_rw_bnd_unique_in/2, xa_mac_rw_let/5, xa_mac_rw_cond/5, xa_mac_parse_recv_raw/4, xa_mac_recv_to_clauses_loop/2, xa_mac_recv_to_clauses/1, xa_mac_adt_detect_recv/2, xa_mac_recv_split_after/2, xa_mac_recv_stash_expr/2, xa_mac_recv_guard_wrap/3, xa_mac_recv_has_guard_p/1, xa_mac_recv_pvars/3, xa_mac_recv_gen_caps/3, xa_mac_recv_cap_setqs/3, xa_mac_recv_acc_capbnds/2, xa_mac_recv_zip_bnds/3, xa_mac_recv_rebind_body/3, xa_mac_recv_build_dispatch_loop/3, xa_mac_recv_build_dispatch/4, xa_mac_recv_clauses_loop/10, xa_mac_recv_drain_exprs/8, xa_mac_expand_recv_match/3, xa_mac_par_validate_bnds/2, xa_mac_par_build_thunks/4, xa_mac_par_build_extracts/5, xa_mac_rw_par_let/4, xa_mac_rw_future/4, xa_mac_thread_bad_head_p/1, xa_chk_shape_thread_steps/1, xa_mac_thread_apply/2, xa_mac_thread_build/3, xa_mac_rw_thread/4]).
 
 %% Wraps multiple forms in `progn`, returning `nil` or the single form directly when no wrapper is needed.
 xa_mac_mk_progn(Xs) ->
@@ -438,153 +438,6 @@ xa_mac_pb_push_vec(Pats, Vs, Idx, Stk) ->
             xa_mac_pb_push_vec(al_cdr(Pats), Vs, (Idx - 1), Nstk)
     end.
 
-%% Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
-%% reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
-%% binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
-xa_mac_adt_fld_proj(Vs, Idx, Vname, Stbl) ->
-    Proj = ['__xa_b_vec-ref', Vs, Idx],
-    Vrec = case ((Vname =:= nil orelse Vname =:= []) orelse al_null(is_atom(Vs))) of
-        true -> nil;
-        false -> xa_sb_get_val(("__data_var:" ++ Vname), Stbl)
-    end,
-    Fnm = case (Vrec =:= nil orelse Vrec =:= []) of
-        true -> nil;
-        false -> xa_nth_safe((Idx - 1), al_nth(3, Vrec))
-    end,
-    Drec = case (Fnm =:= nil orelse Fnm =:= []) of
-        true -> nil;
-        false -> xa_sb_get_val(("__data_type:" ++ al_nth(0, Vrec)), Stbl)
-    end,
-    Raws = case (Drec =:= nil orelse Drec =:= []) of
-        true -> nil;
-        false -> al_cdr(assoc(Vname, al_nth(5, Drec)))
-    end,
-    Rawt = case (is_list(Raws) andalso Raws =/= []) of
-        true -> xa_nth_safe((Idx - 1), Raws);
-        false -> 0
-    end,
-    case ((Fnm =:= nil orelse Fnm =:= []) orelse (Rawt =:= nil orelse Rawt =:= []) orelse (Rawt =:= 0)) of
-        true -> Proj;
-        false ->
-            Acc = al_sym((Vname ++ ("-" ++ string:lowercase(al_str(Fnm))))),
-            Hint = case al_null(al_nth(4, Drec)) of
-                true -> nil;
-                false -> xa_mac_mfld_hint(Rawt, al_nth(0, Vrec), al_nth(4, Drec), Vs, Stbl)
-            end,
-            [
-                '__xa_uniq',
-                nil,
-                Proj,
-                nil,
-                [
-                    quote,
-                    case (Hint =:= nil orelse Hint =:= []) of
-                        true -> [Acc, al_nth(0, Vrec)];
-                        false -> [Acc, al_nth(0, Vrec), Hint]
-                    end
-                ]
-            ]
-    end.
-
-%% Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
-%% accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
-%% any parameter stays unknown or the type mentions an effect token (only the generic checker models effects).
-xa_mac_mfld_hint(Rawt, Tname, Tps, Vs, Stbl) ->
-    Srt = xa_sb_get_val((" ?mvty:" ++ al_str(Vs)), Stbl),
-    Targs = case ((is_list(Srt) andalso Srt =/= []) andalso
-        is_atom(al_car(Srt)) andalso
-        (not al_null(al_car(Srt))) andalso
-        (string:lowercase(al_str(al_car(Srt))) =:= Tname)) of
-        true -> al_cdr(Srt);
-        false -> nil
-    end,
-    H = xa_mac_ty_subst_eval(Rawt, Tps, Targs, nil),
-    case al_truthy(xa_mac_ty_opaque_p([H], Stbl)) of
-        true -> nil;
-        false -> H
-    end.
-
-%% True when a raw type worklist holds an unknown (0) slot, an effect token, or a type parameter of the enclosing
-%% definition (a trait specialization rewrites those only inside type annotations) outside a quoted symbol.
-xa_mac_ty_opaque_p(Stk, Stbl) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> nil;
-        false -> case (al_car(Stk) =:= 0) of
-            true -> true;
-            false -> case (is_atom(al_car(Stk)) andalso
-                (not al_null(al_car(Stk))) andalso
-                ((al_at(al_str(al_car(Stk)), 0) =:= 33) orelse
-                    al_truthy(xa_mac_fn_tparam_p(string:lowercase(al_str(al_car(Stk))), Stbl)))) of
-                true -> true;
-                false -> case (al_pairp(al_car(Stk)) andalso (al_car(al_car(Stk)) =:= quote)) of
-                    true -> xa_mac_ty_opaque_p(al_cdr(Stk), Stbl);
-                    false -> case al_pairp(al_car(Stk)) of
-                        true -> xa_mac_ty_opaque_p([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Stbl);
-                        false -> xa_mac_ty_opaque_p(al_cdr(Stk), Stbl)
-                    end
-                end
-            end
-        end
-    end.
-
-%% Explicit-stack substitution of ADT type parameters `tps` by `targs` at every position of a raw type (an
-%% unbound parameter becomes 0); quoted symbols are left alone.
-xa_mac_ty_subst_eval(Rt, Tps, Targs, Kstk) ->
-    case (is_atom(Rt) andalso (not (Rt =:= nil orelse Rt =:= []))) of
-        true -> xa_mac_ty_subst_cont(
-            xa_mac_mat_targ_for(string:lowercase(al_str(Rt)), Rt, Tps, Targs),
-            Tps,
-            Targs,
-            Kstk
-        );
-        false -> case ((is_list(Rt) andalso Rt =/= []) andalso (al_car(Rt) =:= quote)) of
-            true -> xa_mac_ty_subst_cont(Rt, Tps, Targs, Kstk);
-            false -> case (is_list(Rt) andalso Rt =/= []) of
-                true -> xa_mac_ty_subst_eval(al_car(Rt), Tps, Targs, al_cons([nil, al_cdr(Rt)], Kstk));
-                false -> xa_mac_ty_subst_cont(Rt, Tps, Targs, Kstk)
-            end
-        end
-    end.
-
-%% Continuation step of `xa-mac-ty-subst-eval` rebuilding each list once its elements are substituted.
-xa_mac_ty_subst_cont(Val, Tps, Targs, Kstk) ->
-    case (Kstk =:= nil orelse Kstk =:= []) of
-        true -> Val;
-        false ->
-            Fr = al_car(Kstk),
-            Ndone = al_cons(Val, al_nth(0, Fr)),
-            Todo = al_nth(1, Fr),
-            case (is_list(Todo) andalso Todo =/= []) of
-                true -> xa_mac_ty_subst_eval(al_car(Todo), Tps, Targs, al_cons([Ndone, al_cdr(Todo)], al_cdr(Kstk)));
-                false -> xa_mac_ty_subst_cont(xa_rev_prepend(Ndone, Todo), Tps, Targs, al_cdr(Kstk))
-            end
-    end.
-
-%% Records the declared raw type of a bound match value `vs` as ` ?mvty:<vs>` (from a typed scrutinee parameter or
-%% from a field-read marker's instantiated hint), so nested field reads can instantiate generic field types.
-xa_mac_mvty_note(Vs, Ve, Stbl) ->
-    Spec = case ((is_list(Ve) andalso Ve =/= []) andalso (al_car(Ve) =:= '__xa_uniq')) of
-        true -> xa_gtyp_mfld_spec(al_cdr(Ve));
-        false -> nil
-    end,
-    case ((is_list(Spec) andalso Spec =/= []) andalso al_pairp(al_cdr(al_cdr(Spec)))) of
-        true -> xa_avl_put((" ?mvty:" ++ al_str(Vs)), al_nth(2, Spec), Stbl);
-        false -> Stbl
-    end.
-
-%% Pushes variable-bearing ADT variant field subpatterns (last field first) paired with typed field reads.
-xa_mac_pb_push_adt(Pats, Vs, Idx, Vname, Stbl, Stk) ->
-    case (Pats =:= nil orelse Pats =:= []) of
-        true -> Stk;
-        false ->
-            P = al_car(Pats),
-            Nstk = case al_truthy(xa_mac_pat_has_vars_p(P)) of
-                true -> al_cons(al_cons(P, xa_mac_adt_fld_proj(Vs, Idx, Vname, Stbl)), Stk);
-                false -> Stk
-            end,
-            xa_mac_pb_push_adt(al_cdr(Pats), Vs, (Idx - 1), Vname, Stbl, Nstk)
-    end.
-
 %% Explicit-stack extractor producing `let*` variable bindings from a matched pattern without re-testing structure.
 xa_mac_pb_loop(Stk, AllowAdt, Bnds, Stbl, Gid) ->
     case (Stk =:= nil orelse Stk =:= []) of
@@ -632,16 +485,7 @@ xa_mac_pb_compound(Hn, Args, Ve, Rem, AllowAdt, Bnds, Stbl, Gid) ->
             Gp = xa_mac_gensym(Gid),
             Vs = al_car(Gp),
             Gid1 = al_cdr(Gp),
-            xa_mac_pb_compound_sym(
-                Hn,
-                Args,
-                Vs,
-                Rem,
-                AllowAdt,
-                al_cons([Vs, Ve], Bnds),
-                xa_mac_mvty_note(Vs, Ve, Stbl),
-                Gid1
-            )
+            xa_mac_pb_compound_sym(Hn, Args, Vs, Rem, AllowAdt, al_cons([Vs, Ve], Bnds), Stbl, Gid1)
     end.
 
 %% Dispatches subpattern binding extraction for `cons`, `vec`, struct, and ADT variant patterns.
@@ -670,7 +514,7 @@ xa_mac_pb_compound_sym(Hn, Args, Vs, Rem, AllowAdt, Bnds, Stbl, Gid) ->
                         true -> xa_mac_pb_loop(Rem, AllowAdt, Bnds, Stbl, Gid);
                         false ->
                             Nf = xa_list_len(al_nth(3, al_cdr(Vhit))),
-                            S1_2 = xa_mac_pb_push_adt(lists:reverse(Args), Vs, Nf, string:lowercase(Hn), Stbl, Rem),
+                            S1_2 = xa_mac_pb_push_vec(lists:reverse(Args), Vs, Nf, Rem),
                             xa_mac_pb_loop(S1_2, AllowAdt, Bnds, Stbl, Gid)
                     end;
                 false ->
@@ -1376,17 +1220,17 @@ xa_mac_adt_norm_scls(Scls, Acc) ->
             )
     end.
 
-%% Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via typed field reads.
-xa_mac_adt_build_bnds(Pats, Vsym, Idx, Vname, Stbl, Acc) ->
+%% Generates `let` bindings projecting each non-wildcard field of a simple ADT variant pattern via `__xa_b_vec-ref`.
+xa_mac_adt_build_bnds(Pats, Vsym, Idx, Acc) ->
     case (Pats =:= nil orelse Pats =:= []) of
         true -> lists:reverse(Acc);
         false ->
             P = al_car(Pats),
             Nacc = case (al_str(P) =:= "_") of
                 true -> Acc;
-                false -> al_cons([P, xa_mac_adt_fld_proj(Vsym, Idx, Vname, Stbl)], Acc)
+                false -> al_cons([P, ['__xa_b_vec-ref', Vsym, Idx]], Acc)
             end,
-            xa_mac_adt_build_bnds(al_cdr(Pats), Vsym, (Idx + 1), Vname, Stbl, Nacc)
+            xa_mac_adt_build_bnds(al_cdr(Pats), Vsym, (Idx + 1), Nacc)
     end.
 
 %% Tests whether a Maranget pattern-matrix cell is a wildcard/binding variable rather than a literal or nullary variant.
@@ -1745,18 +1589,6 @@ xa_mac_adt_ung_subs_rows(Subs, Acc) ->
     case (Subs =:= nil orelse Subs =:= []) of
         true -> Acc;
         false -> xa_mac_adt_ung_subs_rows(al_cdr(Subs), al_cons(al_nth(0, al_car(Subs)), Acc))
-    end.
-
-%% Declared raw type of a scrutinee naming a typed, never-rebound parameter of the enclosing definition (see
-%% `xa-mac-def-scope-stbl`), or nil.
-xa_mac_scrut_rawt(Scrut, Stbl) ->
-    Pm = case (is_atom(Scrut) andalso (not (Scrut =:= nil orelse Scrut =:= []))) of
-        true -> xa_sb_get_val(" ?mtparams", Stbl);
-        false -> nil
-    end,
-    case (Pm =:= nil orelse Pm =:= []) of
-        true -> nil;
-        false -> xa_sb_get_val(string:lowercase(al_str(Scrut)), Pm)
     end.
 
 %% Finds the declared type arguments of a scrutinee naming a typed, never-rebound parameter of the enclosing
@@ -2157,23 +1989,22 @@ xa_mac_adt_fields_eval(Fargs, Vsym, Idx, Stbl, Gid, Tests) ->
             xa_mac_adt_fields_eval(al_cdr(Fargs), Vsym, (Idx + 1), Stbl, al_cdr(Tr), Ntests)
     end.
 
-%% Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with typed field reads.
-xa_mac_adt_fields_push(Fargs, Vsym, Idx, Vname, Stbl, Stk) ->
+%% Pushes variable-bearing ADT field subpatterns onto the binding worklist paired with `__xa_b_vec-ref` projections.
+xa_mac_adt_fields_push(Fargs, Vsym, Idx, Stk) ->
     case (Fargs =:= nil orelse Fargs =:= []) of
         true -> Stk;
         false ->
             Fa = al_car(Fargs),
             Nstk = case al_truthy(xa_mac_pat_has_vars_p(Fa)) of
-                true -> al_cons(al_cons(Fa, xa_mac_adt_fld_proj(Vsym, Idx, Vname, Stbl)), Stk);
+                true -> al_cons([Fa | ['__xa_b_vec-ref', Vsym, Idx]], Stk);
                 false -> Stk
             end,
-            xa_mac_adt_fields_push(al_cdr(Fargs), Vsym, (Idx + 1), Vname, Stbl, Nstk)
+            xa_mac_adt_fields_push(al_cdr(Fargs), Vsym, (Idx + 1), Nstk)
     end.
 
-%% Extracts `let*` variable bindings for all fields of the matched ADT variant that `xa-mac-adt-build-arms`
-%% records under `" ?mvar"`.
+%% Extracts `let*` variable bindings for all fields of a matched ADT variant.
 xa_mac_adt_fields_bnds(Fargs, Vsym, Stbl, Gid) ->
-    Stk = lists:reverse(xa_mac_adt_fields_push(Fargs, Vsym, 1, xa_sb_get_val(" ?mvar", Stbl), Stbl, nil)),
+    Stk = lists:reverse(xa_mac_adt_fields_push(Fargs, Vsym, 1, nil)),
     case (Stk =:= nil orelse Stk =:= []) of
         true -> al_cons(nil, Gid);
         false -> xa_mac_pb_loop(Stk, true, nil, Stbl, Gid)
@@ -2332,7 +2163,7 @@ xa_mac_adt_build_arms(Vmeta, Vcls, Vsym, Stbl, Elsebody, Gid, Arms) ->
                         al_null(al_nth(1, S0)) andalso
                         al_truthy(xa_mac_adt_simple_fields_p(al_nth(0, S0), Stbl))) of
                         true ->
-                            Bnds = xa_mac_adt_build_bnds(al_nth(0, S0), Vsym, 1, Vname, Stbl, nil),
+                            Bnds = xa_mac_adt_build_bnds(al_nth(0, S0), Vsym, 1, nil),
                             Bexpr = xa_mac_mk_progn(al_nth(3, S0)),
                             Armbody0 = case (Bnds =:= nil orelse Bnds =:= []) of
                                 true -> Bexpr;
@@ -2347,13 +2178,7 @@ xa_mac_adt_build_arms(Vmeta, Vcls, Vsym, Stbl, Elsebody, Gid, Arms) ->
                             Arm = [[Tagk], Armbody],
                             xa_mac_adt_build_arms(al_cdr(Vmeta), Vcls, Vsym, Stbl, Elsebody, Gid, al_cons(Arm, Arms));
                         false ->
-                            Cr = xa_mac_adt_subchain_loop(
-                                lists:reverse(Subs),
-                                Vsym,
-                                xa_avl_put(" ?mvar", Vname, Stbl),
-                                Gid,
-                                Elsebody
-                            ),
+                            Cr = xa_mac_adt_subchain_loop(lists:reverse(Subs), Vsym, Stbl, Gid, Elsebody),
                             Armbody_1 = [
                                 'if',
                                 ['__xa_b_fx=', ['__xa_b_vec-len', Vsym], (Exp + 1)],
@@ -2586,23 +2411,18 @@ xa_mac_subst_sym_cont(Val, Target, Rep, Kstk) ->
 
 %% Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 %% or `if` chain.
-xa_mac_expand_match(Scrut, Clauses, Stbl0, Gid0) ->
+xa_mac_expand_match(Scrut, Clauses, Stbl, Gid) ->
     Scls0 = xa_mac_split_all_clauses(Clauses, nil),
-    Adt = xa_mac_adt_detect(Clauses, Stbl0),
+    Adt = xa_mac_adt_detect(Clauses, Stbl),
     AllowAdt = case (not (Adt =:= nil orelse Adt =:= [])) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            xa_mac_has_any_adt_p(Clauses, Stbl0)
+            xa_mac_has_any_adt_p(Clauses, Stbl)
     end,
-    _Dup = xa_mac_check_clause_dups(Scls0, AllowAdt, Stbl0),
-    Gp = xa_mac_gensym(Gid0),
+    _Dup = xa_mac_check_clause_dups(Scls0, AllowAdt, Stbl),
+    Gp = xa_mac_gensym(Gid),
     Vsym = al_car(Gp),
     Gid1 = al_cdr(Gp),
-    Srt = xa_mac_scrut_rawt(Scrut, Stbl0),
-    Stbl = case (Srt =:= nil orelse Srt =:= []) of
-        true -> Stbl0;
-        false -> xa_avl_put((" ?mvty:" ++ al_str(Vsym)), Srt, Stbl0)
-    end,
     Res = case (Adt =:= nil orelse Adt =:= []) of
         true ->
             Cr = xa_mac_match_scls_loop(lists:reverse(Scls0), Vsym, AllowAdt, Stbl, Gid1, nil),
@@ -3593,16 +3413,6 @@ xa_mac_rw_thread(Args, Kstk, Stbl, Gid) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
-
-al_at(nil, _) -> nil;
-al_at({al_vec, L}, I) ->
-    Len = length(L),
-    K = case I < 0 of true -> Len + I; false -> I end,
-    lists:nth(K + 1, L);
-al_at(L, I) when is_list(L) ->
-    Len = length(L),
-    K = case I < 0 of true -> Len + I; false -> I end,
-    lists:nth(K + 1, L).
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

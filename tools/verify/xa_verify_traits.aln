@@ -2526,7 +2526,7 @@
           (tsigs (at p 6)) (cg (at p 7)) (sopmap (at p 8))
           (tmap (at p 10)) (norm-amap (at p 11)))
       (xan-let-ok ((_cv (xan-t12-check-call-vlens defuns fnmap))
-                   (_ec (xan-t12-check-eff-ctors-in defuns sopmap vmap smap dmap tsigs))
+                   (_ec (xan-t12-check-eff-ctors defuns sopmap vmap))
                    (vd (xan-verify-all-defuns defuns smap dmap vmap fnmap tsigs cg sopmap (at p 9) tmap norm-amap 0 0 0))
                    (vl (xan-verify-all-laws laws smap dmap vmap fnmap tsigs cg sopmap tmap norm-amap 0 0 0)))
         (cons t (vec (xan-proper-list-len defuns)

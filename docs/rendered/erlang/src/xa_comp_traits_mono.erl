@@ -309,15 +309,8 @@ xa_tr_dv_field(Owner, I, Ctx) ->
 
 %% Type of the ADT field a lowered `match` arm reads with `(vec-ref <scrutinee> <k>)`: the arm's tag names the
 %% variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
-%% the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
-%% (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
-xa_tr_adt_field_ty(E0, Env, Ctx) ->
-    E = case ((is_list(E0) andalso E0 =/= []) andalso
-        (al_car(E0) =:= '__xa_uniq') andalso
-        al_truthy(xa_gtyp_mfld_spec(al_cdr(E0)))) of
-        true -> al_nth(2, E0);
-        false -> E0
-    end,
+%% the instantiation is unknown, which leaves the binding untyped exactly as before.
+xa_tr_adt_field_ty(E, Env, Ctx) ->
     V = xa_tr_vecref_var(E),
     I = case (V =:= nil orelse V =:= []) of
         true -> -1;

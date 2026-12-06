@@ -1285,6 +1285,7 @@ export function xaBeA64PeepKillsGprP(ins: unknown, d: unknown): unknown {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
+    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -1424,6 +1425,7 @@ export function xaBeA64PeepFoldMovOp(d: unknown, s: unknown, ins1: unknown): unk
     case sym("adds-i12"):
     case sym("subs-i12"):
     case sym("ror-i32"):
+    case sym("ror-i64"):
     case sym("ldur-x"):
     case sym("ldr-x"):
     case sym("ldur-w"):
@@ -1570,6 +1572,7 @@ export function xaBeA64PeepNotReadsGprP(ins: unknown, d: unknown): unknown {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
+    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -2311,6 +2314,7 @@ export function xaBeA64PeepCopyProp(ins: unknown, copyM: unknown): unknown {
       case sym("adds-i12"):
       case sym("subs-i12"):
       case sym("ror-i32"):
+      case sym("ror-i64"):
       case sym("ldur-x"):
       case sym("ldr-x"):
       case sym("ldur-w"):
@@ -2823,6 +2827,7 @@ export function xaBeA64PeepPureRegMidP(mid: unknown): unknown {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
+    case sym("ror-i64"):
     case sym("adr-lbl"):
     case sym("adr-lbl-add"):
     {
@@ -2870,6 +2875,7 @@ export function xaBeA64PeepMidReadsP(mid: unknown, r: unknown): unknown {
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
+    case sym("ror-i64"):
     {
       return al_equal(nth(2n, mid), r);
     }
@@ -3063,6 +3069,7 @@ export function xaBeA64PeepSingleGprDefP(op: unknown): unknown {
     case sym("rorv"):
     case sym("rorv32"):
     case sym("ror-i32"):
+    case sym("ror-i64"):
     case sym("ubfm"):
     case sym("sbfm"):
     case sym("rbit"):
@@ -3542,6 +3549,7 @@ export function xaBeA64PeepFpdStep(ins: unknown, fpd: unknown, env: unknown, ssm
     case sym("rev"):
     case sym("rev32"):
     case sym("ror-i32"):
+    case sym("ror-i64"):
     case sym("add-i"):
     case sym("sub-i"):
     case sym("add-i12"):
@@ -4360,6 +4368,7 @@ function xaBeA64PeepFpdMayDeriveP(xs: unknown, ssm: unknown): unknown {
       case sym("rev"):
       case sym("rev32"):
       case sym("ror-i32"):
+      case sym("ror-i64"):
       case sym("add-i"):
       case sym("sub-i"):
       case sym("add-i12"):

@@ -43,6 +43,7 @@
     (135 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 2 1) (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     (136 (fx+ (if (or (fx>= (nth 3 ins) 8) (fx>= (nth 1 ins) 8)) 2 1) (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
     (137 (if (fx>= (nth 1 ins) 8) 4 3))
+    (183 4)
     (138 (if (fx>= (nth 1 ins) 8) 3 2))
     (4 (xa-movri-size (nth 1 ins) (nth 2 ins)))
     (5 6)
@@ -348,6 +349,10 @@
     (135 (xa-enc-memop32-raw 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (136 (xa-enc-memop32-raw 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
     (137 (xa-enc-ror32-raw (nth 1 ins) (nth 2 ins) acc))
+    (183 (xa-enc-ror64-raw (nth 1 ins) (nth 2 ins) acc))
+    ;; 182 is the Win64 page-probe pseudo-op `xa-enc-inst-raw-opts` encodes for Win64 objects only; anywhere else the
+    ;; catch-all below would silently turn it into a 3-byte F7 unary op.
+    (182 (error "xa-enc-inst-raw: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object"))
     (138 (xa-enc-bswap32-raw (nth 1 ins) acc))
     (139 (xa-enc-bsr-raw (nth 1 ins) (nth 2 ins) acc))
     (134 (xa-enc-vex-ymem-pp-raw 1 0 90 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
@@ -473,6 +478,14 @@
     (if (fx= (xa-reg-hi d) 1)
       (cons (xa-pk4 65 193 mrm c) acc)
       (cons (xa-pk3 193 mrm c) acc))))
+
+;; Encode the 64-bit rotate `ror r64, imm8` (REX.W 0xC1 /1 ib, always 4 bytes) emitted for the AIR-L rotate idiom.
+(def xa-enc-ror64-raw (dst cnt acc)
+  (let* ((d (xa-chk-reg16 dst "ror-ri64"))
+         (mrm (xa-modrm 3 1 (xa-reg-lo d))))
+    (if (and (>= cnt 0) (<= cnt 63))
+      (cons (xa-pk4 (xa-rex 1 0 0 (xa-reg-hi d)) 193 mrm cnt) acc)
+      (error (cat "ror-ri64: rotate count out of range 0..63: " (str cnt))))))
 
 ;; Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
 (def xa-enc-bswap32-raw (dst acc)
@@ -2474,7 +2487,7 @@
     (case op
       ((19) nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 52 56 57 58 61 62 63 64 65 66 67 69
-        70 77 78 80 84 93 120 132 135 138 139 141 143 145 148 163)
+        70 77 78 80 84 93 120 132 135 137 138 139 141 143 145 148 163 183)
        (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
       ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))
       (else t))))

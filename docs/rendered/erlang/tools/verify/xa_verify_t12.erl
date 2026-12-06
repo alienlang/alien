@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 172 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 114 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xan_t12_max_union_arms/0, xan_t12_max_ref_depth/0, xan_t12_max_ref_preds/0, xan_t12_quoted_p/1, xan_t12_symlit_p/1, xan_t12_symlit_name/1, xan_t12_any_quoted_p/1, xan_t12_quoted_arms_ok_p/1, xan_t12_symlit_names/2, xan_t12_drop_quoted/2, xan_t12_or_symlits_ok_p/2, xan_t12_closed_symset_type_p/1, xan_t12_closed_symset_names/1, xan_t12_symset_kind/1, xan_t12_symset_k_p/1, xan_t12_symset_inf_p/1, xan_t12_sym_view/1, xan_t12_sym_lit_kind/1, xan_t12_names_subset_p/2, xan_t12_collect_symset_names/2, xan_t12_merge_names/2, xan_t12_drop_symsets/2, xan_t12_merge_symsets/1, xan_t12_sym_eq/2, xan_t12_sym_eqs/3, xan_t12_symset_fact/2, xan_t12_symset_type_fact/2, xan_t12_symset_param_facts/3, xan_t12_symset_ret_ens/1, xan_t12_case_default_p/1, xan_t12_case_key_list/1, xan_t12_case_has_default_p/1, xan_t12_case_check_keys/2, xan_t12_case_scan_clauses/3, xan_t12_case_add_cov/2, xan_t12_case_missing/2, xan_t12_case_symset_check/2, xan_t12_drop_sym_name/3, xan_t12_narrow_sym_kind/3, xan_t12_narrow_sym_eq_ests/5, xan_t12_narrow_sym_eq_loop/5, xan_t12_implicit_param_facts/2, xan_t12_implicit_ret_ens/1, xan_t12_term_kind_view/1, xan_t12_tylen_slot_p/2, xan_t12_tylen_slot_k_p/1, xan_t12_tylen_index/1, xan_t12_tylen_literal_index_p/1, xan_t12_tylen_var/2, xan_t12_tylen_op/1, xan_t12_strip_len_index/1, xan_t12_tvars_loop/3, xan_t12_elem_tvars/3, xan_t12_vlen_tvar_conflict/3, xan_t12_len_tvars/3, xan_t12_first_member/2, xan_t12_vlen_anchors/5, xan_t12_vlen_eqs/3, xan_t12_vlen_one/6, xan_t12_vlen_fold/8, xan_t12_vlen_sig_facts/5, xan_t12_bind_length_tps/4, xan_t12_bind_len_loop/2, xan_t12_caller_descrs/4, xan_t12_descr_str/1, xan_t12_call_descrs/6, xan_t12_descrs_agree/3, xan_t12_call_check_tps/6, xan_t12_call_lane_stats/8, xan_t12_call_float_check/6, xan_t12_last_of/1, xan_t12_let_rhss/2, xan_t12_let_denv/3, xan_t12_check_one_call/4, xan_t12_walk_calls/3, xan_t12_check_call_vlens/2, xan_t12_ctor_head_p/1, xan_t12_all_pairs_p/1, xan_t12_refine_shape_p/2, xan_t12_split_refine/5, xan_t12_pred_free_bad/2, xan_t12_collect_refines/4, xan_t12_inherit_one/4, xan_t12_inherit_refines/4, xan_t12_pred_mentions_loop/2, xan_t12_subst_pred/3, xan_t12_refine_facts/4, xan_t12_subst_pred_list/4, xan_t12_ref_close/5, xan_t12_attach_refines/4, xan_t12_type_refine/2, xan_t12_type_refine_in/3, xan_t12_mentions_refine_loop/3, xan_t12_data_ref_args_ok_p/3, xan_t12_data_ref_app_p/4, xan_t12_opt_type_refine_in/3, xan_t12_opt_type_refine/2, xan_t12_opt_wrap_facts/2, xan_t12_check_refine_pos_in/6, xan_t12_check_refine_pos/4, xan_t12_expand_data_arg/3, xan_t12_expand_data_args/4, xan_t12_expand_type/5, xan_t12_refine_param_facts_in/5, xan_t12_refine_param_facts/4, xan_t12_refine_ret_ens_in/4, xan_t12_refine_ret_ens/3, xan_t12_struct_valued_p/4, xan_t12_mk_refined_field/7, xan_t12_resolve_field_type/5, xan_t12_wrap_symset_field/1, xan_t12_fty_ref/1, xan_t12_fty_base/1, xan_t12_ref_k_p/1, xan_t12_ref_k_base/1, xan_t12_ref_k_ref/1, xan_t12_ref_k_make/3, xan_t12_kind_has_ref_p/1, xan_t12_kinds_have_ref_p/1, xan_t12_args_have_inv_p/1, xan_t12_field_ref/2, xan_t12_field_refs/3, xan_t12_prove_field_invs_in/7, xan_t12_prove_field_invs/6, xan_t12_prove_symset_args/6, xan_t12_accessor_sts/5, xan_t12_assume_ref_on_sts/6, xan_t12_match_field_invs/7, xan_t12_add_utd_facts/3, xan_t12_ev_utd_arg_loop/2, xan_t12_ev_utd_arg_p/2, xan_t12_fspecs_refined_p/1, xan_t12_variants_refined_p/1, xan_t12_kind_has_inv_p/3, xan_t12_ty_args_have_inv_p/1, xan_t12_ty_collect_inv_adts/3, xan_t12_tys_collect_inv_adts/3, xan_t12_fspecs_collect_inv_adts/3, xan_t12_smap_collect_inv_adts/4, xan_t12_vars_collect_inv_adts/3, xan_t12_dmap_collect_inv_adts/3, xan_t12_collect_inv_adts/4, xan_t12_defuns_collect_inv_adts/3, xan_t12_inv_ctor_p/4, xan_t12_params_have_inv_p/2, xan_t12_collect_inv_fns_loop/4, xan_t12_collect_inv_fns/2, xan_t12_eff_lam_pnames/2, xan_t12_eff_lam_body/1, xan_t12_walk_eff_list/7, xan_t12_walk_eff_binds/9, xan_t12_walk_eff_match/7, xan_t12_walk_eff_case/7, xan_t12_walk_eff_expr/7, xan_t12_check_eff_ctors_loop/5, xan_t12_check_eff_ctors_in/6, xan_t12_check_eff_ctors/3, xan_t12_raw_ref_loop/2, xan_t12_check_alias_refines/3, xan_t12_bad_binder_p/4, xan_t14_ty_inv_p/2, xan_t14_variant_ftys/2, xan_t14_fspec_ftys/2, xan_t14_inv_round/5, xan_t14_inv_fix/5, xan_t14_inv_types/2, xan_t14_kind_inv_in_p/2, xan_t14_slot_inv_p/2, xan_t14_slots_inv_p/2, xan_t14_ev_inv_ok_p/2, xan_t14_utd_inv_args/7, xan_t14_utd_inv_loop/6]).
+-export([xan_t12_max_union_arms/0, xan_t12_max_ref_depth/0, xan_t12_max_ref_preds/0, xan_t12_quoted_p/1, xan_t12_symlit_p/1, xan_t12_symlit_name/1, xan_t12_any_quoted_p/1, xan_t12_quoted_arms_ok_p/1, xan_t12_symlit_names/2, xan_t12_drop_quoted/2, xan_t12_or_symlits_ok_p/2, xan_t12_closed_symset_type_p/1, xan_t12_closed_symset_names/1, xan_t12_symset_kind/1, xan_t12_symset_k_p/1, xan_t12_symset_inf_p/1, xan_t12_sym_view/1, xan_t12_sym_lit_kind/1, xan_t12_names_subset_p/2, xan_t12_collect_symset_names/2, xan_t12_merge_names/2, xan_t12_drop_symsets/2, xan_t12_merge_symsets/1, xan_t12_sym_eq/2, xan_t12_sym_eqs/3, xan_t12_symset_fact/2, xan_t12_symset_type_fact/2, xan_t12_symset_param_facts/3, xan_t12_symset_ret_ens/1, xan_t12_case_default_p/1, xan_t12_case_key_list/1, xan_t12_case_has_default_p/1, xan_t12_case_check_keys/2, xan_t12_case_scan_clauses/3, xan_t12_case_add_cov/2, xan_t12_case_missing/2, xan_t12_case_symset_check/2, xan_t12_drop_sym_name/3, xan_t12_narrow_sym_kind/3, xan_t12_narrow_sym_eq_ests/5, xan_t12_narrow_sym_eq_loop/5, xan_t12_implicit_param_facts/2, xan_t12_implicit_ret_ens/1, xan_t12_term_kind_view/1, xan_t12_tylen_slot_p/2, xan_t12_tylen_slot_k_p/1, xan_t12_tylen_index/1, xan_t12_tylen_literal_index_p/1, xan_t12_tylen_var/2, xan_t12_tylen_op/1, xan_t12_strip_len_index/1, xan_t12_tvars_loop/3, xan_t12_elem_tvars/3, xan_t12_vlen_tvar_conflict/3, xan_t12_len_tvars/3, xan_t12_first_member/2, xan_t12_vlen_anchors/5, xan_t12_vlen_eqs/3, xan_t12_vlen_one/6, xan_t12_vlen_fold/8, xan_t12_vlen_sig_facts/5, xan_t12_bind_length_tps/4, xan_t12_bind_len_loop/2, xan_t12_caller_descrs/4, xan_t12_descr_str/1, xan_t12_call_descrs/6, xan_t12_descrs_agree/3, xan_t12_call_check_tps/6, xan_t12_call_lane_stats/8, xan_t12_call_float_check/6, xan_t12_last_of/1, xan_t12_let_rhss/2, xan_t12_let_denv/3, xan_t12_check_one_call/4, xan_t12_walk_calls/3, xan_t12_check_call_vlens/2, xan_t12_ctor_head_p/1, xan_t12_all_pairs_p/1, xan_t12_refine_shape_p/2, xan_t12_split_refine/5, xan_t12_pred_free_bad/2, xan_t12_collect_refines/4, xan_t12_inherit_one/4, xan_t12_inherit_refines/4, xan_t12_pred_mentions_loop/2, xan_t12_subst_pred/3, xan_t12_refine_facts/4, xan_t12_subst_pred_list/4, xan_t12_ref_close/5, xan_t12_attach_refines/4, xan_t12_type_refine/2, xan_t12_mentions_refine_loop/2, xan_t12_opt_type_refine/2, xan_t12_opt_wrap_facts/2, xan_t12_check_refine_pos/4, xan_t12_refine_param_facts/4, xan_t12_refine_ret_ens/3, xan_t12_struct_valued_p/4, xan_t12_mk_refined_field/7, xan_t12_resolve_field_type/5, xan_t12_wrap_symset_field/1, xan_t12_fty_ref/1, xan_t12_fty_base/1, xan_t12_prove_field_invs/6, xan_t12_accessor_sts/5, xan_t12_fspecs_refined_p/1, xan_t12_variants_refined_p/1, xan_t12_kind_has_inv_p/3, xan_t12_inv_ctor_p/3, xan_t12_walk_eff_ctors/4, xan_t12_check_eff_ctors/3, xan_t12_raw_ref_loop/2, xan_t12_check_alias_refines/3, xan_t12_bad_binder_p/4]).
 
 %% Recognize any one-argument (quote X) form in type position so a non-symbol datum such as '3 or '(a b) is
 %% diagnosed as a bad singleton symbol type instead of falling through to the generic invalid-type message.
@@ -535,18 +535,15 @@ xan_t12_implicit_param_facts(Names, Types) ->
 xan_t12_implicit_ret_ens(Ty) ->
     xan_append_fast(xan_tylen_ret_ens(Ty), xan_t12_symset_ret_ens(Ty)).
 
-%% Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union or refined
-%% ADT type argument from the runtime kind it refines: the refinement lives in path hypotheses, never in a term's
-%% runtime kind, so refined and unrefined values stay congruent in the SMT term table.
+%% Term kinds the kernel compares structurally must never distinguish a closed singleton symbol union from the
+%% symbol kind it refines: the membership refinement lives in the path hypotheses, never in a term's runtime
+%% kind, so a symbol literal and a union-typed variable stay congruent.
 xan_t12_term_kind_view(K) ->
     case al_truthy(xan_t12_symset_k_p(K)) of
         true -> sym;
-        false -> case al_truthy(xan_t12_ref_k_p(K)) of
-            true -> xan_t12_term_kind_view(al_car(al_cdr(K)));
-            false -> case (not (is_list(K) andalso K =/= [])) of
-                true -> K;
-                false -> al_cons(xan_t12_term_kind_view(al_car(K)), xan_t12_term_kind_view(al_cdr(K)))
-            end
+        false -> case (not (is_list(K) andalso K =/= [])) of
+            true -> K;
+            false -> al_cons(xan_t12_term_kind_view(al_car(K)), xan_t12_term_kind_view(al_cdr(K)))
         end
     end.
 
@@ -1442,83 +1439,32 @@ xan_t12_type_refine(Ty, NormAmap) ->
         false -> nil
     end.
 
-%% Same as `xan-t12-type-refine`, respecting bound type parameters in `tp-set` so a type parameter shadows an alias.
-xan_t12_type_refine_in(Ty, NormAmap, TpSet) ->
-    case (is_atom(Ty) andalso (not (TpSet =:= nil orelse TpSet =:= [])) andalso maps:is_key(Ty, TpSet)) of
-        true -> nil;
-        false -> xan_t12_type_refine(Ty, NormAmap)
-    end.
-
-%% Does a raw type expression mention a refined alias anywhere at all (skipping bound type parameters in `tp-set`)?
-xan_t12_mentions_refine_loop(Stk, NormAmap, TpSet) ->
+%% Does a raw type expression mention a refined alias anywhere at all?
+xan_t12_mentions_refine_loop(Stk, NormAmap) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
             E = al_car(Stk),
             Rem = al_cdr(Stk),
-            case (is_atom(E) andalso (not al_null(xan_t12_type_refine_in(E, NormAmap, TpSet)))) of
+            case (is_atom(E) andalso (not al_null(xan_t12_type_refine(E, NormAmap)))) of
                 true -> true;
                 false -> case (is_list(E) andalso E =/= []) of
-                    true -> xan_t12_mentions_refine_loop([al_car(E) | al_cons(al_cdr(E), Rem)], NormAmap, TpSet);
-                    false -> xan_t12_mentions_refine_loop(Rem, NormAmap, TpSet)
+                    true -> xan_t12_mentions_refine_loop([al_car(E) | al_cons(al_cdr(E), Rem)], NormAmap);
+                    false -> xan_t12_mentions_refine_loop(Rem, NormAmap)
                 end
             end
     end.
 
-%% True when every argument of a parameterized ADT type expression is either a bare refined alias or completely free
-%% of refined aliases, so only direct generic-ADT arguments that the verifier discharges are admitted.
-xan_t12_data_ref_args_ok_p(Args, NormAmap, TpSet) ->
-    case (Args =:= nil orelse Args =:= []) of
-        true -> true;
-        false -> case (not (is_list(Args) andalso Args =/= [])) of
-            true -> nil;
-            false -> case ((not al_null(xan_t12_type_refine_in(al_car(Args), NormAmap, TpSet))) orelse
-                (not al_truthy(xan_t12_mentions_refine_loop([al_car(Args)], NormAmap, TpSet)))) of
-                true -> xan_t12_data_ref_args_ok_p(al_cdr(Args), NormAmap, TpSet);
-                false -> nil
-            end
-        end
-    end.
-
-%% True when `ty` is a top-level application of a declared parameterized `data` type whose arguments are each either
-%% a bare refined alias or refinement-free, so constructors prove and match binders assume those predicates.
-xan_t12_data_ref_app_p(Ty, Tmap, NormAmap, TpSet) ->
-    case (is_list(Ty) andalso Ty =/= []) of
-        true ->
-            case al_truthy(xan_proper_list_p(Ty)) of
-                true ->
-                    case is_atom(al_car(Ty)) of
-                        true ->
-                            case al_truthy(xan_tmap_data_p(Tmap, al_car(Ty))) of
-                                true ->
-                                    case (xan_tmap_arity(Tmap, al_car(Ty)) > 0) of
-                                        true ->
-                                            xan_t12_data_ref_args_ok_p(al_cdr(Ty), NormAmap, TpSet);
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% The refinement a nullable `(? Alias)` type expression carries, skipping bound type parameters in `tp-set`.
-xan_t12_opt_type_refine_in(Ty, NormAmap, TpSet) ->
+%% The refinement a nullable `(? Alias)` type expression carries, or nil when `ty` is not one.
+xan_t12_opt_type_refine(Ty, NormAmap) ->
     case ((is_list(Ty) andalso Ty =/= []) andalso
         al_truthy(xan_proper_list_p(Ty)) andalso
         (xan_proper_list_len(Ty) =:= 2) andalso
         is_atom(al_car(Ty)) andalso
         (string:lowercase(al_str(al_car(Ty))) =:= "?")) of
-        true -> xan_t12_type_refine_in(al_car(al_cdr(Ty)), NormAmap, TpSet);
+        true -> xan_t12_type_refine(al_car(al_cdr(Ty)), NormAmap);
         false -> nil
     end.
-
-%% Wrapper preserving the 2-argument signature for callers without `tp-set`.
-xan_t12_opt_type_refine(Ty, NormAmap) ->
-    xan_t12_opt_type_refine_in(Ty, NormAmap, nil).
 
 %% Wrap instantiated refinement predicates in a null guard `(or (null subj) ...)` for nullable `(? Alias)`.
 xan_t12_opt_wrap_facts(Fs, Subj) ->
@@ -1530,70 +1476,23 @@ xan_t12_opt_wrap_facts(Fs, Subj) ->
         end
     end.
 
-%% A refined alias is admitted only where the caller discharges its predicate: the whole type (or nullable
-%% `(? Alias)`) of a parameter or def return type, or a direct type argument of a top-level parameterized `data`
-%% type there. Anywhere else the predicate would be erased, so it fails closed.
-xan_t12_check_refine_pos_in(Ty, Tmap, NormAmap, TpSet, Ctx, AllowTop) ->
+%% A refined alias is admitted where the caller discharges its predicate: the whole type (or nullable `(? Alias)`)
+%% of a parameter or of a def return type. Anywhere else the predicate would be silently dropped, so it fails closed.
+xan_t12_check_refine_pos(Ty, NormAmap, Ctx, AllowTop) ->
     Top = case al_truthy(AllowTop) of
         true ->
-            case (not al_null(xan_t12_type_refine_in(Ty, NormAmap, TpSet))) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case (not al_null(xan_t12_opt_type_refine_in(Ty, NormAmap, TpSet))) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            xan_t12_data_ref_app_p(Ty, Tmap, NormAmap, TpSet)
-                    end
-            end;
+            ((not al_null(xan_t12_type_refine(Ty, NormAmap))) orelse
+                (not al_null(xan_t12_opt_type_refine(Ty, NormAmap))));
         false -> nil
     end,
-    case (al_truthy(Top) orelse (not al_truthy(xan_t12_mentions_refine_loop([Ty], NormAmap, TpSet)))) of
+    case (al_truthy(Top) orelse (not al_truthy(xan_t12_mentions_refine_loop([Ty], NormAmap)))) of
         true -> al_cons(true, Ty);
         false -> al_cons(nil, ("Refinement type alias in " ++ Ctx ++ " where nothing discharges its predicate: " ++ al_str(Ty)))
     end.
 
-%% Wrapper preserving the 4-argument signature for callers without `tmap` or `tp-set`.
-xan_t12_check_refine_pos(Ty, NormAmap, Ctx, AllowTop) ->
-    xan_t12_check_refine_pos_in(Ty, nil, NormAmap, nil, Ctx, AllowTop).
-
-%% Expand one direct argument of a top-level generic `data` type, preserving a bare refined alias as an internal
-%% `(__xan_ref base binder pred ...)` node so its invariant survives alias expansion into the ADT kind.
-xan_t12_expand_data_arg(Arg, NormAmap, TpSet) ->
-    Ref = xan_t12_type_refine_in(Arg, NormAmap, TpSet),
-    case (Ref =:= nil orelse Ref =:= []) of
-        true -> xan_expand_type(Arg, NormAmap, TpSet);
-        false ->
-            Base = al_at(maps:get(Arg, NormAmap, nil), 1),
-            [true | ['__xan_ref' | [Base | al_cons(al_at(Ref, 0), al_at(Ref, 1))]]]
-    end.
-
-%% Expand all direct arguments of a top-level generic `data` type while preserving bare refined aliases.
-xan_t12_expand_data_args(Args, NormAmap, TpSet, Acc) ->
-    case (Args =:= nil orelse Args =:= []) of
-        true -> al_cons(true, lists:reverse(Acc));
-        false ->
-            xan_let_ok(
-                (ea(xan_t12_expand_data_arg(al_car(Args), NormAmap, TpSet)))(),
-                xan_t12_expand_data_args(al_cdr(Args), NormAmap, TpSet, al_cons(ea, Acc))
-            )
-    end.
-
-%% Expand aliases in a type expression, preserving bare refined aliases placed directly in top-level generic `data`
-%% arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
-xan_t12_expand_type(Ty, Tmap, NormAmap, TpSet, AllowTop) ->
-    case (al_truthy(AllowTop) andalso al_truthy(xan_t12_data_ref_app_p(Ty, Tmap, NormAmap, TpSet))) of
-        true ->
-            xan_let_ok(
-                (eargs(xan_t12_expand_data_args(al_cdr(Ty), NormAmap, TpSet, nil)))(),
-                [true | al_cons(al_car(Ty), eargs)]
-            );
-        false -> xan_expand_type(Ty, NormAmap, TpSet)
-    end.
-
 %% Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
-%% reading the RAW parameter specs so the alias name, and therefore its predicate, is still visible before alias
-%% expansion while respecting bound type parameters in `tp-set`.
-xan_t12_refine_param_facts_in(Ps, NormAmap, TpSet, Ctx, Acc) ->
+%% reading the RAW parameter specs so the alias name, and therefore its predicate, is visible before alias expansion.
+xan_t12_refine_param_facts(Ps, NormAmap, Ctx, Acc) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> al_cons(true, lists:reverse(Acc));
         false ->
@@ -1604,41 +1503,36 @@ xan_t12_refine_param_facts_in(Ps, NormAmap, TpSet, Ctx, Acc) ->
                     al_truthy(xan_proper_list_p(P)) andalso
                     (xan_proper_list_len(P) >= 2) andalso
                     al_truthy(xan_name_sym_p(al_car(P)))) of
-                    true -> Ref = xan_t12_type_refine_in(al_car(al_cdr(P)), NormAmap, TpSet),
-                    Oref = xan_t12_opt_type_refine_in(al_car(al_cdr(P)), NormAmap, TpSet),
+                    true -> Ref = xan_t12_type_refine(al_car(al_cdr(P)), NormAmap),
+                    Oref = xan_t12_opt_type_refine(al_car(al_cdr(P)), NormAmap),
                     case (not (Ref =:= nil orelse Ref =:= [])) of
                         true -> xan_let_ok(
                             (fs(xan_t12_refine_facts(Ref, al_car(P), Ctx, nil)))(),
-                            xan_t12_refine_param_facts_in(al_cdr(Ps), NormAmap, TpSet, Ctx, xan_rev_append(fs, Acc))
+                            xan_t12_refine_param_facts(al_cdr(Ps), NormAmap, Ctx, xan_rev_append(fs, Acc))
                         );
                         false -> case (not (Oref =:= nil orelse Oref =:= [])) of
                             true -> xan_let_ok(
                                 (fs(xan_t12_refine_facts(Oref, al_car(P), Ctx, nil)))(),
-                                xan_t12_refine_param_facts_in(
+                                xan_t12_refine_param_facts(
                                     al_cdr(Ps),
                                     NormAmap,
-                                    TpSet,
                                     Ctx,
                                     xan_rev_append(xan_t12_opt_wrap_facts(fs, al_car(P)), Acc)
                                 )
                             );
-                            false -> xan_t12_refine_param_facts_in(al_cdr(Ps), NormAmap, TpSet, Ctx, Acc)
+                            false -> xan_t12_refine_param_facts(al_cdr(Ps), NormAmap, Ctx, Acc)
                         end
                     end;
-                    false -> xan_t12_refine_param_facts_in(al_cdr(Ps), NormAmap, TpSet, Ctx, Acc)
+                    false -> xan_t12_refine_param_facts(al_cdr(Ps), NormAmap, Ctx, Acc)
                 end
             end
     end.
 
-%% Wrapper preserving the 4-argument signature for callers without `tp-set`.
-xan_t12_refine_param_facts(Ps, NormAmap, Ctx, Acc) ->
-    xan_t12_refine_param_facts_in(Ps, NormAmap, nil, Ctx, Acc).
-
-%% The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, skipping bound type
-%% parameters in `tp-set`, so the result is PROVEN to satisfy the predicate instead of being assumed to.
-xan_t12_refine_ret_ens_in(Ty, NormAmap, TpSet, Ctx) ->
-    Ref = xan_t12_type_refine_in(Ty, NormAmap, TpSet),
-    Oref = xan_t12_opt_type_refine_in(Ty, NormAmap, TpSet),
+%% The implicit ensures a refined def return type (or nullable `(? Alias)`) contributes, so the result is PROVEN
+%% to satisfy the predicate instead of being assumed to.
+xan_t12_refine_ret_ens(Ty, NormAmap, Ctx) ->
+    Ref = xan_t12_type_refine(Ty, NormAmap),
+    Oref = xan_t12_opt_type_refine(Ty, NormAmap),
     case (not (Ref =:= nil orelse Ref =:= [])) of
         true -> xan_t12_refine_facts(Ref, result, Ctx, nil);
         false -> case (not (Oref =:= nil orelse Oref =:= [])) of
@@ -1649,10 +1543,6 @@ xan_t12_refine_ret_ens_in(Ty, NormAmap, TpSet, Ctx) ->
             false -> [true]
         end
     end.
-
-%% Wrapper preserving the 3-argument signature for callers without `tp-set`.
-xan_t12_refine_ret_ens(Ty, NormAmap, Ctx) ->
-    xan_t12_refine_ret_ens_in(Ty, NormAmap, nil, Ctx).
 
 %% A raw positional write to a declared struct or ADT value could install a field violating a refinement
 %% invariant, so it is named explicitly rather than falling through to the generic unmodelled-op message.
@@ -1695,50 +1585,45 @@ xan_t12_mk_refined_field(Base, Binder, Preds, Tmap, Amap, TpSet, Ctx) ->
     end.
 
 %% Resolve a struct or ADT field type, keeping any refinement attached so the constructor can PROVE it and the
-%% accessor or match binder may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)`
-%% are admitted; bound type parameters in `tp-set` always shadow same-named aliases.
+%% accessor may ASSUME it. Refined aliases, nullable `(? Alias)`, and inline `(Base binder pred ...)` are admitted.
 xan_t12_resolve_field_type(Fty, Tmap, NormAmap, TpSet, Ctx) ->
-    case (is_atom(Fty) andalso (not (TpSet =:= nil orelse TpSet =:= [])) andalso maps:is_key(Fty, TpSet)) of
-        true -> al_cons(true, Fty);
-        false ->
-            Ref = xan_t12_type_refine_in(Fty, NormAmap, TpSet),
-            Oref = xan_t12_opt_type_refine_in(Fty, NormAmap, TpSet),
-            case (not (Ref =:= nil orelse Ref =:= [])) of
-                true -> xan_t12_mk_refined_field(
-                    al_at(maps:get(Fty, NormAmap, nil), 1),
-                    al_at(Ref, 0),
-                    al_at(Ref, 1),
-                    Tmap,
-                    NormAmap,
-                    TpSet,
-                    Ctx
-                );
-                false -> case (not (Oref =:= nil orelse Oref =:= [])) of
-                    true -> xan_t12_mk_refined_field(
-                        ['?', al_at(maps:get(al_car(al_cdr(Fty)), NormAmap, nil), 1)],
-                        al_at(Oref, 0),
-                        xan_t12_opt_wrap_facts(al_at(Oref, 1), al_at(Oref, 0)),
-                        Tmap,
-                        NormAmap,
-                        TpSet,
-                        Ctx
-                    );
-                    false -> case al_truthy(xan_t12_refine_shape_p(Fty, Tmap)) of
-                        true -> case (not al_null(xan_t12_type_refine_in(al_car(Fty), NormAmap, TpSet))) of
-                            true -> al_cons(nil, ("Inline refined field in " ++ Ctx ++ " may not refine another refinement alias; name the chained refinement with (type ...)"));
-                            false ->
-                                xan_let_ok(
-                                    (base(xan_resolve_type_expr(al_car(Fty), Tmap, NormAmap, TpSet, TpSet, Ctx)))(),
-                                    xan_t12_mk_refined_field(base, al_car(al_cdr(Fty)), al_cdr(al_cdr(Fty)), Tmap, NormAmap, TpSet, Ctx)
-                                )
-                        end;
-                        false -> xan_let_ok(
-                            (ef(xan_resolve_type_expr(Fty, Tmap, NormAmap, TpSet, TpSet, Ctx)))(),
-                            al_cons(true, xan_t12_wrap_symset_field(ef))
+    Ref = xan_t12_type_refine(Fty, NormAmap),
+    Oref = xan_t12_opt_type_refine(Fty, NormAmap),
+    case (not (Ref =:= nil orelse Ref =:= [])) of
+        true -> xan_t12_mk_refined_field(
+            al_at(maps:get(Fty, NormAmap, nil), 1),
+            al_at(Ref, 0),
+            al_at(Ref, 1),
+            Tmap,
+            NormAmap,
+            TpSet,
+            Ctx
+        );
+        false -> case (not (Oref =:= nil orelse Oref =:= [])) of
+            true -> xan_t12_mk_refined_field(
+                ['?', al_at(maps:get(al_car(al_cdr(Fty)), NormAmap, nil), 1)],
+                al_at(Oref, 0),
+                xan_t12_opt_wrap_facts(al_at(Oref, 1), al_at(Oref, 0)),
+                Tmap,
+                NormAmap,
+                TpSet,
+                Ctx
+            );
+            false -> case al_truthy(xan_t12_refine_shape_p(Fty, Tmap)) of
+                true -> case (not al_null(xan_t12_type_refine(al_car(Fty), NormAmap))) of
+                    true -> al_cons(nil, ("Inline refined field in " ++ Ctx ++ " may not refine another refinement alias; name the chained refinement with (type ...)"));
+                    false ->
+                        xan_let_ok(
+                            (base(xan_resolve_type_expr(al_car(Fty), Tmap, NormAmap, TpSet, TpSet, Ctx)))(),
+                            xan_t12_mk_refined_field(base, al_car(al_cdr(Fty)), al_cdr(al_cdr(Fty)), Tmap, NormAmap, TpSet, Ctx)
                         )
-                    end
-                end
+                end;
+                false -> xan_let_ok(
+                    (ef(xan_resolve_type_expr(Fty, Tmap, NormAmap, TpSet, TpSet, Ctx)))(),
+                    al_cons(true, xan_t12_wrap_symset_field(ef))
+                )
             end
+        end
     end.
 
 %% A struct or ADT field whose type is a CLOSED singleton symbol union carries its membership exactly like a
@@ -1767,108 +1652,17 @@ xan_t12_fty_base(Fty) ->
         false -> al_car(al_cdr(Fty))
     end.
 
-%% True for the internal refined type-argument kind `(ref base-k binder pred1 ...)` carried inside generic ADT kinds.
-xan_t12_ref_k_p(K) ->
-    ((is_list(K) andalso K =/= []) andalso
-        (al_car(K) =:= ref) andalso
-        al_pairp(al_cdr(K)) andalso
-        al_pairp(al_cdr(al_cdr(K)))).
-
-%% Base semantic kind underlying a refined type-argument kind `(ref base-k binder pred1 ...)`.
-xan_t12_ref_k_base(K) ->
-    al_car(al_cdr(K)).
-
-%% Refinement `(vec binder preds)` carried by a refined type-argument kind.
-xan_t12_ref_k_ref(K) ->
-    al_vec([al_car(al_cdr(al_cdr(K))), al_cdr(al_cdr(al_cdr(K)))]).
-
-%% Build a canonical refined type-argument kind, alpha-normalizing the binder to `__xan_refv` when capture-free so
-%% plain aliases over the same refinement share one structural kind.
-xan_t12_ref_k_make(BaseK, Binder, Preds) ->
-    case ((not (Binder =:= '__xan_refv')) andalso
-        al_truthy(xan_t12_pred_mentions_loop(Preds, '__xan_refv'))) of
-        true -> [ref | [BaseK | al_cons(Binder, Preds)]];
-        false -> [ref | [BaseK | al_cons('__xan_refv', xan_t12_subst_pred_list(Preds, Binder, '__xan_refv', nil))]]
-    end.
-
-%% True when a semantic kind is or contains any refined type-argument kind `(ref ...)`.
-xan_t12_kind_has_ref_p(K) ->
-    case al_truthy(xan_t12_ref_k_p(K)) of
-        true -> true;
-        false -> case (not (is_list(K) andalso K =/= [])) of
-            true -> nil;
-            false -> case xan_t12_kind_has_ref_p(al_car(K)) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xan_t12_kind_has_ref_p(al_cdr(K))
-            end
-        end
-    end.
-
-%% True when any kind in a list is or contains a refined type-argument kind `(ref ...)`.
-xan_t12_kinds_have_ref_p(Ks) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> nil;
-        false -> case al_truthy(xan_t12_kind_has_ref_p(al_car(Ks))) of
-            true -> true;
-            false -> xan_t12_kinds_have_ref_p(al_cdr(Ks))
-        end
-    end.
-
-%% True when any ADT type-argument kind carries a refinement or closed singleton symbol union invariant.
-xan_t12_args_have_inv_p(Ks) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> nil;
-        false -> case (al_truthy(xan_t12_ref_k_p(al_car(Ks))) orelse al_truthy(xan_t12_symset_k_p(al_car(Ks)))) of
-            true -> true;
-            false -> xan_t12_args_have_inv_p(al_cdr(Ks))
-        end
-    end.
-
-%% Extract the `(vec binder preds)` invariant a field carries, from its own `(__xan_ref ...)` wrapper or from a bare
-%% generic type parameter bound in `tp-bind` to a refined `(ref ...)` or closed `(symset ...)` kind.
-xan_t12_field_ref(Fty, TpBind) ->
-    Own = xan_t12_fty_ref(Fty),
-    case (not (Own =:= nil orelse Own =:= [])) of
-        true -> Own;
-        false -> case (is_atom(Fty) andalso
-            (not (TpBind =:= nil orelse TpBind =:= [])) andalso
-            maps:is_key(Fty, TpBind)) of
-            true -> K = maps:get(Fty, TpBind, nil),
-            case al_truthy(xan_t12_ref_k_p(K)) of
-                true -> xan_t12_ref_k_ref(K);
-                false -> case al_truthy(xan_t12_symset_k_p(K)) of
-                    true -> al_vec(['__xan_symv', [xan_t12_symset_fact('__xan_symv', al_cdr(K))]]);
-                    false -> nil
-                end
-            end;
-            false -> nil
-        end
-    end.
-
-%% Collect per-field refinements for every `(name . type)` spec under `tp-bind` (used by constructor retyping).
-xan_t12_field_refs(Fspecs, TpBind, Acc) ->
-    case (Fspecs =:= nil orelse Fspecs =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            xan_t12_field_refs(
-                al_cdr(Fspecs),
-                TpBind,
-                al_cons(xan_t12_field_ref(al_cdr(al_car(Fspecs)), TpBind), Acc)
-            )
-    end.
-
-%% Prove the field invariants a constructor's or updater's arguments must satisfy, including invariants coming from
-%% refined or closed-symbol-union type arguments bound in `tp-bind`.
-xan_t12_prove_field_invs_in(Fspecs, TpBind, Aids, Aks, St, Genv, Ctx) ->
+%% Prove the field invariants a constructor's or updater's arguments must satisfy. The field binder is the
+%% predicate's only free name, so the argument term is bound to it directly and no substitution can capture.
+xan_t12_prove_field_invs(Fspecs, Aids, Aks, St, Genv, Ctx) ->
     case ((Fspecs =:= nil orelse Fspecs =:= []) orelse
         (Aids =:= nil orelse Aids =:= []) orelse
         (Aks =:= nil orelse Aks =:= [])) of
         true -> al_cons(true, St);
         false ->
-            Ref = xan_t12_field_ref(al_cdr(al_car(Fspecs)), TpBind),
+            Ref = xan_t12_fty_ref(al_cdr(al_car(Fspecs))),
             case (Ref =:= nil orelse Ref =:= []) of
-                true -> xan_t12_prove_field_invs_in(al_cdr(Fspecs), TpBind, al_cdr(Aids), al_cdr(Aks), St, Genv, Ctx);
+                true -> xan_t12_prove_field_invs(al_cdr(Fspecs), al_cdr(Aids), al_cdr(Aks), St, Genv, Ctx);
                 false ->
                     xan_let_ok(
                         (s1(
@@ -1880,53 +1674,13 @@ xan_t12_prove_field_invs_in(Fspecs, TpBind, Aids, Aks, St, Genv, Ctx) ->
                                 ("field invariant of " ++ Ctx)
                             )
                         ))(),
-                        xan_t12_prove_field_invs_in(
+                        xan_t12_prove_field_invs(
                             al_cdr(Fspecs),
-                            TpBind,
                             al_cdr(Aids),
                             al_cdr(Aks),
                             xan_st_ev_restore(s1, St),
                             Genv,
                             Ctx
-                        )
-                    )
-            end
-    end.
-
-%% Prove declared field invariants on monomorphic struct/updater arguments (no generic `tp-bind`).
-xan_t12_prove_field_invs(Fspecs, Aids, Aks, St, Genv, Ctx) ->
-    xan_t12_prove_field_invs_in(Fspecs, nil, Aids, Aks, St, Genv, Ctx).
-
-%% Prove closed-symbol-union membership at a polymorphic call site whose instantiated parameter kind is a `symset`,
-%% so an unvalidated value cannot enter a recursive generic callee without establishing membership.
-xan_t12_prove_symset_args(Aids, Aks, Pkinds, St, Genv, Fname) ->
-    case ((Aids =:= nil orelse Aids =:= []) orelse
-        (Aks =:= nil orelse Aks =:= []) orelse
-        (Pkinds =:= nil orelse Pkinds =:= [])) of
-        true -> al_cons(true, St);
-        false ->
-            Pk = al_car(Pkinds),
-            case (not al_truthy(xan_t12_symset_k_p(Pk))) of
-                true -> xan_t12_prove_symset_args(al_cdr(Aids), al_cdr(Aks), al_cdr(Pkinds), St, Genv, Fname);
-                false ->
-                    F = xan_t12_symset_fact('__xan_symv', al_cdr(Pk)),
-                    xan_let_ok(
-                        (s1(
-                            xan_vc_prove_preds_on_st(
-                                [F],
-                                al_put(#{}, '__xan_symv', al_cons(al_car(Aids), al_car(Aks))),
-                                xan_st_ev_off(St),
-                                Genv,
-                                ("requires of " ++ al_str(Fname))
-                            )
-                        ))(),
-                        xan_t12_prove_symset_args(
-                            al_cdr(Aids),
-                            al_cdr(Aks),
-                            al_cdr(Pkinds),
-                            xan_st_ev_restore(s1, St),
-                            Genv,
-                            Fname
                         )
                     )
             end
@@ -1951,89 +1705,6 @@ xan_t12_accessor_sts(Fty, Gid, Rk, St, Genv) ->
                 al_cons(true, xan_st_ev_restore_list(sts, St, nil))
             )
     end.
-
-%% Assume one field refinement `(vec binder preds)` on term `fid` across every state in `sts`, enforcing the branch cap.
-xan_t12_assume_ref_on_sts(Ref, Fid, Fk, Sts, Genv, Acc) ->
-    case (Sts =:= nil orelse Sts =:= []) of
-        true -> al_cons(true, lists:reverse(Acc));
-        false ->
-            S = al_car(Sts),
-            xan_let_ok(
-                (ns(
-                    xan_vc_assume_preds(
-                        al_at(Ref, 1),
-                        al_put(#{}, al_at(Ref, 0), al_cons(Fid, xan_strip_utd(Fk))),
-                        [xan_st_ev_off(S)],
-                        Genv
-                    )
-                ))(),
-                begin
-                    Nacc = xan_rev_append(xan_st_ev_restore_list(ns, S, nil), Acc),
-                    case (xan_proper_list_len(Nacc) > 128) of
-                        true -> al_cons(nil, "Verification failed: branch explosion limit (128) exceeded");
-                        false -> xan_t12_assume_ref_on_sts(Ref, Fid, Fk, al_cdr(Sts), Genv, Nacc)
-                    end
-                end
-            )
-    end.
-
-%% Assume every non-wildcard matched ADT variant field's declared invariant (and closed symbol-union membership) on the
-%% unpacked field term IDs `fids`, mirroring `xan-t12-accessor-sts` for `match` binders on validated ADT values.
-xan_t12_match_field_invs(Pats, Fspecs, TpBind, Fids, Fks, Sts, Genv) ->
-    case (Sts =:= nil orelse Sts =:= []) of
-        true -> [true];
-        false -> case ((Pats =:= nil orelse Pats =:= []) orelse
-            (Fspecs =:= nil orelse Fspecs =:= []) orelse
-            (Fids =:= nil orelse Fids =:= []) orelse
-            (Fks =:= nil orelse Fks =:= [])) of
-            true -> al_cons(true, Sts);
-            false -> case (al_car(Pats) =:= '_') of
-                true -> xan_t12_match_field_invs(al_cdr(Pats), al_cdr(Fspecs), TpBind, al_cdr(Fids), al_cdr(Fks), Sts, Genv);
-                false -> Ref = xan_t12_field_ref(al_cdr(al_car(Fspecs)), TpBind),
-                case (Ref =:= nil orelse Ref =:= []) of
-                    true -> xan_t12_match_field_invs(al_cdr(Pats), al_cdr(Fspecs), TpBind, al_cdr(Fids), al_cdr(Fks), Sts, Genv);
-                    false ->
-                        xan_let_ok(
-                            (sts1(xan_t12_assume_ref_on_sts(Ref, al_car(Fids), al_car(Fks), Sts, Genv, nil)))(),
-                            xan_t12_match_field_invs(
-                                al_cdr(Pats),
-                                al_cdr(Fspecs),
-                                TpBind,
-                                al_cdr(Fids),
-                                al_cdr(Fks),
-                                sts1,
-                                Genv
-                            )
-                        )
-                end
-            end
-        end
-    end.
-
-%% Record an `utd-arg` path fact for every unvalidated constructor argument so nested `match` patterns on a freshly
-%% constructed wrapper never launder an unvalidated inner ADT value into a trusted field invariant.
-xan_t12_add_utd_facts(St, Aids, Aks) ->
-    case ((Aids =:= nil orelse Aids =:= []) orelse (Aks =:= nil orelse Aks =:= [])) of
-        true -> St;
-        false -> case al_truthy(xan_utd_p(al_car(Aks))) of
-            true -> xan_t12_add_utd_facts(xan_st_add_ev_fact(St, 'utd-arg', [al_car(Aids)]), al_cdr(Aids), al_cdr(Aks));
-            false -> xan_t12_add_utd_facts(St, al_cdr(Aids), al_cdr(Aks))
-        end
-    end.
-
-%% Scan an event log for an `utd-arg` fact tagging term ID `tid`.
-xan_t12_ev_utd_arg_loop(Tid, Evs) ->
-    case (Evs =:= nil orelse Evs =:= []) of
-        true -> nil;
-        false -> case ((al_at(al_car(Evs), 0) =:= 'utd-arg') andalso (al_car(al_at(al_car(Evs), 1)) =:= Tid)) of
-            true -> true;
-            false -> xan_t12_ev_utd_arg_loop(Tid, al_cdr(Evs))
-        end
-    end.
-
-%% True when term `tid` was passed as an unvalidated constructor argument on this path.
-xan_t12_ev_utd_arg_p(Tid, St) ->
-    xan_t12_ev_utd_arg_loop(Tid, xan_st_evs(St)).
 
 %% True when any field spec of a struct or ADT variant carries a refinement invariant.
 xan_t12_fspecs_refined_p(Fspecs) ->
@@ -2068,464 +1739,63 @@ xan_t12_kind_has_inv_p(K, Smap, Dmap) ->
             false -> case ((al_car(Kk) =:= data) andalso
                 (not (Dmap =:= nil orelse Dmap =:= [])) andalso
                 maps:is_key(al_car(al_cdr(Kk)), Dmap)) of
-                true -> case xan_t12_variants_refined_p(al_at(maps:get(al_car(al_cdr(Kk)), Dmap, nil), 1)) of
-                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                    _ ->
-                        xan_t12_args_have_inv_p(al_cdr(al_cdr(Kk)))
-                end;
+                true -> xan_t12_variants_refined_p(al_at(maps:get(al_car(al_cdr(Kk)), Dmap, nil), 1));
                 false -> nil
             end
         end
     end.
 
-%% True when any argument type expression in `args` is a refined wrapper or closed singleton symbol union.
-xan_t12_ty_args_have_inv_p(Args) ->
-    case (not (is_list(Args) andalso Args =/= [])) of
-        true -> nil;
-        false -> case ((not al_null(xan_t12_fty_ref(al_car(Args)))) orelse
-            al_truthy(xan_t12_closed_symset_type_p(al_car(Args)))) of
-            true -> true;
-            false -> xan_t12_ty_args_have_inv_p(al_cdr(Args))
-        end
-    end.
-
-%% Record every generic ADT name in `ty` that is instantiated with a refined or closed-symbol-union type argument.
-xan_t12_ty_collect_inv_adts(Ty, Dmap, Acc) ->
-    case ((is_list(Ty) andalso Ty =/= []) andalso
-        al_truthy(xan_proper_list_p(Ty)) andalso
-        is_atom(al_car(Ty)) andalso
-        (not (Dmap =:= nil orelse Dmap =:= [])) andalso
-        maps:is_key(al_car(Ty), Dmap) andalso
-        al_truthy(xan_t12_ty_args_have_inv_p(al_cdr(Ty)))) of
-        true -> al_put(Acc, al_car(Ty), true);
-        false -> Acc
-    end.
-
-%% Scan a list of signature types for generic ADTs instantiated with refined or closed-symbol-union type arguments.
-xan_t12_tys_collect_inv_adts(Tys, Dmap, Acc) ->
-    case (Tys =:= nil orelse Tys =:= []) of
-        true -> Acc;
-        false -> xan_t12_tys_collect_inv_adts(al_cdr(Tys), Dmap, xan_t12_ty_collect_inv_adts(al_car(Tys), Dmap, Acc))
-    end.
-
-%% Scan a list of `(name . type)` field specs for generic ADTs instantiated with refined or closed-symbol-union args.
-xan_t12_fspecs_collect_inv_adts(Fspecs, Dmap, Acc) ->
-    case (Fspecs =:= nil orelse Fspecs =:= []) of
-        true -> Acc;
-        false ->
-            xan_t12_fspecs_collect_inv_adts(
-                al_cdr(Fspecs),
-                Dmap,
-                xan_t12_ty_collect_inv_adts(xan_t12_fty_base(al_cdr(al_car(Fspecs))), Dmap, Acc)
-            )
-    end.
-
-%% Scan all struct declarations in `smap` for fields instantiating a generic ADT with invariants.
-xan_t12_smap_collect_inv_adts(Snames, Smap, Dmap, Acc) ->
-    case (Snames =:= nil orelse Snames =:= []) of
-        true -> Acc;
-        false ->
-            Srec = maps:get(al_car(Snames), Smap, nil),
-            xan_t12_smap_collect_inv_adts(
-                al_cdr(Snames),
-                Smap,
-                Dmap,
-                case (Srec =:= nil orelse Srec =:= []) of
-                    true -> Acc;
-                    false -> xan_t12_fspecs_collect_inv_adts(al_at(Srec, 1), Dmap, Acc)
-                end
-            )
-    end.
-
-%% Scan all variant field lists of one ADT for fields instantiating a generic ADT with invariants.
-xan_t12_vars_collect_inv_adts(Vs, Dmap, Acc) ->
-    case (Vs =:= nil orelse Vs =:= []) of
-        true -> Acc;
-        false ->
-            xan_t12_vars_collect_inv_adts(
-                al_cdr(Vs),
-                Dmap,
-                xan_t12_fspecs_collect_inv_adts(al_cdr(al_car(Vs)), Dmap, Acc)
-            )
-    end.
-
-%% Scan all `data` declarations in `dmap` for variant fields instantiating a generic ADT with invariants.
-xan_t12_dmap_collect_inv_adts(Dnames, Dmap, Acc) ->
-    case (Dnames =:= nil orelse Dnames =:= []) of
-        true -> Acc;
-        false ->
-            Drec = maps:get(al_car(Dnames), Dmap, nil),
-            xan_t12_dmap_collect_inv_adts(
-                al_cdr(Dnames),
-                Dmap,
-                case (Drec =:= nil orelse Drec =:= []) of
-                    true -> Acc;
-                    false -> xan_t12_vars_collect_inv_adts(al_at(Drec, 1), Dmap, Acc)
-                end
-            )
-    end.
-
-%% Collect every generic ADT name whose signature or struct/ADT field uses a refined or closed-symbol-union type
-%% argument anywhere in the program, so effectful bodies cannot construct unchecked instances of those generic ADTs.
-xan_t12_collect_inv_adts(Defuns, Smap, Dmap, Acc) ->
-    A0 = case (Smap =:= nil orelse Smap =:= []) of
-        true -> Acc;
-        false -> xan_t12_smap_collect_inv_adts(maps:keys(Smap), Smap, Dmap, Acc)
-    end,
-    A1 = case (Dmap =:= nil orelse Dmap =:= []) of
-        true -> A0;
-        false -> xan_t12_dmap_collect_inv_adts(maps:keys(Dmap), Dmap, A0)
-    end,
-    xan_t12_defuns_collect_inv_adts(Defuns, Dmap, A1).
-
-%% Collect generic ADTs instantiated with invariants across every defun's parameter and return types.
-xan_t12_defuns_collect_inv_adts(Defuns, Dmap, Acc) ->
-    case (Defuns =:= nil orelse Defuns =:= []) of
-        true -> Acc;
-        false ->
-            D = al_car(Defuns),
-            _Th1 = Acc,
-            _Th2 = xan_t12_tys_collect_inv_adts(al_at(D, 2), Dmap, _Th1),
-            _Th3 = xan_t12_ty_collect_inv_adts(al_at(D, 3), Dmap, _Th2),
-            xan_t12_defuns_collect_inv_adts(al_cdr(Defuns), Dmap, _Th3)
-    end.
-
-%% Does a call head construct or functionally update a value whose type carries a declared or instantiated invariant?
-xan_t12_inv_ctor_p(Hd, Sopmap, Vmap, InvAdts) ->
+%% Does a call head construct or functionally update a value whose type declares a field invariant?
+xan_t12_inv_ctor_p(Hd, Sopmap, Vmap) ->
     case ((not (Sopmap =:= nil orelse Sopmap =:= [])) andalso maps:is_key(Hd, Sopmap)) of
         true -> D = maps:get(Hd, Sopmap, nil),
         case ((al_at(D, 0) =:= make) orelse (al_at(D, 0) =:= with)) of
             true ->
-                case xan_t12_fspecs_refined_p(al_at(al_at(D, 2), 1)) of
-                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                    _ ->
-                        ((not (InvAdts =:= nil orelse InvAdts =:= [])) andalso maps:is_key(al_at(D, 1), InvAdts))
-                end;
+                xan_t12_fspecs_refined_p(al_at(al_at(D, 2), 1));
             false -> nil
         end;
         false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) of
-            true -> Vrec = maps:get(Hd, Vmap, nil),
-            case xan_t12_fspecs_refined_p(al_at(Vrec, 2)) of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    ((not (InvAdts =:= nil orelse InvAdts =:= [])) andalso maps:is_key(al_at(Vrec, 0), InvAdts))
-            end;
+            true -> xan_t12_fspecs_refined_p(al_at(maps:get(Hd, Vmap, nil), 2));
             false -> nil
         end
     end.
 
-%% True when any parameter kind in `ks` carries an invariant: a closed symbol union, a refined kind, or a struct or
-%% ADT kind that carries one through its declaration or type arguments (`inv-set` from `xan-t14-inv-types`).
-xan_t12_params_have_inv_p(Ks, InvSet) ->
-    xan_t14_kind_inv_in_p(Ks, InvSet).
-
-%% Collect every typed pure function in `tsigs` whose entry assumes a precondition or invariant-bearing generic ADT
-%% parameter, since a non-pure or effect-polymorphic body raises no proof obligations to discharge it.
-xan_t12_collect_inv_fns_loop(Names, Tsigs, InvSet, Acc) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> Acc;
-        false ->
-            Nm = al_car(Names),
-            Sig = maps:get(Nm, Tsigs, nil),
-            HasInv = case (not (Sig =:= nil orelse Sig =:= [])) of
-                true ->
-                    case (not al_null(al_at(Sig, 3))) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xan_t12_params_have_inv_p(al_at(Sig, 1), InvSet)
-                    end;
-                false -> nil
-            end,
-            xan_t12_collect_inv_fns_loop(
-                al_cdr(Names),
-                Tsigs,
-                InvSet,
-                case al_truthy(HasInv) of
-                    true -> al_put(Acc, Nm, true);
-                    false -> Acc
-                end
-            )
-    end.
-
-%% Map every pure function requiring caller-discharged preconditions or invariant-carrying args to `t`; when any
-%% declared type carries an invariant, the raw positional writes `vec-set` and `put` join the set, since an
-%% effectful body could forge a payload with them.
-xan_t12_collect_inv_fns(Tsigs, InvSet) ->
-    Fns = case (Tsigs =:= nil orelse Tsigs =:= []) of
-        true -> #{};
-        false -> xan_t12_collect_inv_fns_loop(maps:keys(Tsigs), Tsigs, InvSet, #{})
-    end,
-    case (al_len(InvSet) =:= 0) of
-        true -> Fns;
-        false -> al_put(al_put(Fns, 'vec-set', true), put, true)
-    end.
-
-%% Extract parameter variable names from a lambda parameter list (bare, typed, refined, or `&rest`).
-xan_t12_eff_lam_pnames(Ps, Acc) ->
-    case (not (is_list(Ps) andalso Ps =/= [])) of
-        true -> Acc;
-        false -> case (is_atom(al_car(Ps)) andalso al_truthy(xan_rest_kw_p(al_car(Ps)))) of
-            true -> xan_t12_eff_lam_pnames(al_cdr(Ps), Acc);
-            false -> case al_truthy(xan_name_sym_p(al_car(Ps))) of
-                true -> xan_t12_eff_lam_pnames(al_cdr(Ps), al_put(Acc, al_car(Ps), true));
-                false -> case (al_pairp(al_car(Ps)) andalso al_truthy(xan_name_sym_p(al_car(al_car(Ps))))) of
-                    true -> xan_t12_eff_lam_pnames(al_cdr(Ps), al_put(Acc, al_car(al_car(Ps)), true));
-                    false -> xan_t12_eff_lam_pnames(al_cdr(Ps), Acc)
-                end
-            end
-        end
-    end.
-
-%% Skip optional `-> RetType` and `(!eff)` annotations at the head of a lambda body list.
-xan_t12_eff_lam_body(Rest) ->
-    R1 = case ((is_list(Rest) andalso Rest =/= []) andalso
-        al_truthy(xan_arrow_sym_p(al_car(Rest))) andalso
-        al_pairp(al_cdr(Rest))) of
-        true -> al_cdr(al_cdr(Rest));
-        false -> Rest
-    end,
-    R2 = case ((is_list(R1) andalso R1 =/= []) andalso
-        al_truthy(xan_cap_form_p(al_car(R1))) andalso
-        al_pairp(al_cdr(R1))) of
-        true -> al_cdr(R1);
-        false -> R1
-    end,
-    R2.
-
-%% Walk a list of expressions inside a non-pure body under lexical binder set `bnd`.
-xan_t12_walk_eff_list(Xs, Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname) ->
-    case (not (is_list(Xs) andalso Xs =/= [])) of
+%% Walk an effectful body for a construction the pure kernel never checks. An effectful body raises no proof
+%% obligations at all, so a field invariant built there would be ASSUMED later by every accessor without ever
+%% having been established: SPEC feature #6 requires every other forging path to fail closed, and this is one.
+xan_t12_walk_eff_ctors(Stk, Sopmap, Vmap, Fname) ->
+    case (Stk =:= nil orelse Stk =:= []) of
         true -> [true];
         false ->
-            xan_let_ok(
-                (a__r(xan_t12_walk_eff_expr(al_car(Xs), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)))(),
-                xan_t12_walk_eff_list(al_cdr(Xs), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)
-            )
-    end.
-
-%% Walk `let`/`let*`/`par-let` binding RHSes (skipping type annotations) and return the extended binder map.
-xan_t12_walk_eff_binds(Bs, Bnd, CurBnd, SeqP, Sopmap, Vmap, InvAdts, InvFns, Fname) ->
-    case (not (is_list(Bs) andalso Bs =/= [])) of
-        true -> al_cons(true, CurBnd);
-        false ->
-            B = al_car(Bs),
-            case (not ((is_list(B) andalso B =/= []) andalso
-                al_truthy(xan_proper_list_p(B)) andalso
-                (xan_proper_list_len(B) >= 2))) of
-                true -> xan_t12_walk_eff_binds(al_cdr(Bs), Bnd, CurBnd, SeqP, Sopmap, Vmap, InvAdts, InvFns, Fname);
-                false ->
-                    Lp = case (xan_proper_list_len(B) =:= 2) of
-                        true -> xan_let_lhs_parts(al_car(B));
-                        false -> nil
-                    end,
-                    Vnm = case (not (Lp =:= nil orelse Lp =:= [])) of
-                        true -> al_car(Lp);
-                        false -> case al_truthy(xan_name_sym_p(al_car(B))) of
-                            true -> al_car(B);
-                            false -> nil
-                        end
-                    end,
-                    Rhs = xan_t12_last_of(B),
-                    EvalBnd = case al_truthy(SeqP) of
-                        true -> CurBnd;
-                        false -> Bnd
-                    end,
-                    xan_let_ok(
-                        (a__r(xan_t12_walk_eff_expr(Rhs, EvalBnd, Sopmap, Vmap, InvAdts, InvFns, Fname)))(),
-                        xan_t12_walk_eff_binds(
-                            al_cdr(Bs),
-                            Bnd,
-                            case (Vnm =:= nil orelse Vnm =:= []) of
-                                true -> CurBnd;
-                                false -> al_put(CurBnd, Vnm, true)
-                            end,
-                            SeqP,
-                            Sopmap,
-                            Vmap,
-                            InvAdts,
-                            InvFns,
-                            Fname
-                        )
-                    )
-            end
-    end.
-
-%% Walk `match` clauses in a non-pure body, skipping constructor heads in patterns while checking guards and bodies.
-xan_t12_walk_eff_match(Cls, Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname) ->
-    case (not (is_list(Cls) andalso Cls =/= [])) of
-        true -> [true];
-        false ->
-            Sr = xan_split_match_clause(al_car(Cls)),
-            case al_null(al_at(Sr, 0)) of
-                true -> xan_t12_walk_eff_match(al_cdr(Cls), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname);
-                false ->
-                    Pvars = xan_pat_var_list(al_at(Sr, 1), Vmap, nil),
-                    Bnd1 = xan_mod_bind_syms(Pvars, Bnd),
-                    xan_let_ok(
-                        (a__g(
-                            case al_truthy(al_at(Sr, 2)) of
-                                true -> xan_t12_walk_eff_expr(al_at(Sr, 3), Bnd1, Sopmap, Vmap, InvAdts, InvFns, Fname);
-                                false -> [true]
-                            end
-                        ))(a__b(xan_t12_walk_eff_list(al_at(Sr, 4), Bnd1, Sopmap, Vmap, InvAdts, InvFns, Fname))),
-                        xan_t12_walk_eff_match(al_cdr(Cls), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)
-                    )
-            end
-    end.
-
-%% Walk `case` clauses in a non-pure body, skipping literal datum key lists and checking clause bodies.
-xan_t12_walk_eff_case(Cls, Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname) ->
-    case (not (is_list(Cls) andalso Cls =/= [])) of
-        true -> [true];
-        false ->
-            Cl = al_car(Cls),
-            xan_let_ok(
-                (a__b(
-                    case (is_list(Cl) andalso Cl =/= []) of
-                        true -> xan_t12_walk_eff_list(al_cdr(Cl), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname);
-                        false -> [true]
-                    end
-                ))(),
-                xan_t12_walk_eff_case(al_cdr(Cls), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)
-            )
-    end.
-
-%% Walk one expression in a non-pure or effect-polymorphic body, rejecting any unshadowed reference (direct call,
-%% `funcall`, `apply`, `#'`, `pmap-vec`, or value use) to an invariant constructor/maker/updater or to a pure
-%% function whose preconditions or refined generic-ADT parameters cannot be discharged in a non-pure body.
-xan_t12_walk_eff_expr(E, Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname) ->
-    case is_atom(E) of
-        true -> case ((not (Bnd =:= nil orelse Bnd =:= [])) andalso maps:is_key(E, Bnd)) of
-            true -> [true];
-            false -> case al_truthy(xan_t12_inv_ctor_p(E, Sopmap, Vmap, InvAdts)) of
-                true -> al_cons(nil, ("Effectful function '" ++ al_str(Fname) ++ "' builds or references '" ++ al_str(E) ++ "', whose type declares a field invariant: an effectful body raises no proof" ++ " obligations, so nothing could establish it (construct the value in a pure function)"));
-                false -> case (((E =:= 'vec-set') orelse (E =:= put)) andalso
-                    (not (InvFns =:= nil orelse InvFns =:= [])) andalso
-                    maps:is_key(E, InvFns)) of
-                    true -> al_cons(nil, ("Effectful function '" ++ al_str(Fname) ++ "' uses '" ++ al_str(E) ++ "' in a program whose declared types" ++ " carry field invariants: a raw positional write could forge such a payload (fail closed)"));
-                    false -> case ((not (InvFns =:= nil orelse InvFns =:= [])) andalso maps:is_key(E, InvFns)) of
-                        true -> al_cons(nil, ("Effectful function '" ++ al_str(Fname) ++ "' calls or references '" ++ al_str(E) ++ "', whose precondition or refined parameter invariant cannot be discharged in a" ++ " non-pure body (call it from a pure function)"));
-                        false -> [true]
+            E = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case ((not (is_list(E) andalso E =/= [])) orelse (not al_truthy(xan_proper_list_p(E)))) of
+                true -> xan_t12_walk_eff_ctors(Rem, Sopmap, Vmap, Fname);
+                false -> case (al_car(E) =:= quote) of
+                    true -> xan_t12_walk_eff_ctors(Rem, Sopmap, Vmap, Fname);
+                    false -> case (is_atom(al_car(E)) andalso al_truthy(xan_t12_inv_ctor_p(al_car(E), Sopmap, Vmap))) of
+                        true -> al_cons(nil, ("Effectful function '" ++ al_str(Fname) ++ "' builds a value with '" ++ al_str(al_car(E)) ++ "', whose type declares a field invariant: an effectful body raises no proof" ++ " obligations, so nothing could establish it (construct the value in a pure function)"));
+                        false -> xan_t12_walk_eff_ctors(xan_append_fast(E, Rem), Sopmap, Vmap, Fname)
                     end
                 end
             end
-        end;
-        false -> case ((not (is_list(E) andalso E =/= [])) orelse (not al_truthy(xan_proper_list_p(E)))) of
-            true -> [true];
-            false -> case (al_car(E) =:= quote) of
-                true -> [true];
-                false -> case (is_atom(al_car(E)) andalso
-                    ((al_car(E) =:= 'let') orelse (al_car(E) =:= 'let*') orelse (al_car(E) =:= 'par-let')) andalso
-                    (xan_proper_list_len(E) >= 2) andalso
-                    al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
-                    true -> xan_let_ok(
-                        (bnd1(
-                            xan_t12_walk_eff_binds(
-                                al_car(al_cdr(E)),
-                                Bnd,
-                                Bnd,
-                                (al_car(E) =:= 'let*'),
-                                Sopmap,
-                                Vmap,
-                                InvAdts,
-                                InvFns,
-                                Fname
-                            )
-                        ))(),
-                        xan_t12_walk_eff_list(al_cdr(al_cdr(E)), bnd1, Sopmap, Vmap, InvAdts, InvFns, Fname)
-                    );
-                    false -> case (is_atom(al_car(E)) andalso
-                        ((al_car(E) =:= bind) orelse (al_car(E) =:= 'mv-let')) andalso
-                        (xan_proper_list_len(E) >= 4) andalso
-                        al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
-                        true -> xan_let_ok(
-                            (a__p_2(xan_t12_walk_eff_expr(al_nth(2, E), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)))(),
-                            xan_t12_walk_eff_list(
-                                al_cdr(al_cdr(al_cdr(E))),
-                                xan_t12_eff_lam_pnames(al_car(al_cdr(E)), Bnd),
-                                Sopmap,
-                                Vmap,
-                                InvAdts,
-                                InvFns,
-                                Fname
-                            )
-                        );
-                        false -> case (is_atom(al_car(E)) andalso
-                            (al_car(E) =:= lambda) andalso
-                            (xan_proper_list_len(E) >= 3) andalso
-                            al_truthy(xan_proper_list_p(al_car(al_cdr(E))))) of
-                            true -> xan_t12_walk_eff_list(
-                                xan_t12_eff_lam_body(al_cdr(al_cdr(E))),
-                                xan_t12_eff_lam_pnames(al_car(al_cdr(E)), Bnd),
-                                Sopmap,
-                                Vmap,
-                                InvAdts,
-                                InvFns,
-                                Fname
-                            );
-                            false -> case (is_atom(al_car(E)) andalso (al_car(E) =:= match) andalso (xan_proper_list_len(E) >= 2)) of
-                                true -> xan_let_ok(
-                                    (a__s(xan_t12_walk_eff_expr(al_car(al_cdr(E)), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)))(),
-                                    xan_t12_walk_eff_match(al_cdr(al_cdr(E)), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)
-                                );
-                                false -> case (is_atom(al_car(E)) andalso (al_car(E) =:= 'case') andalso (xan_proper_list_len(E) >= 2)) of
-                                    true -> xan_let_ok(
-                                        (a__s(xan_t12_walk_eff_expr(al_car(al_cdr(E)), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)))(),
-                                        xan_t12_walk_eff_case(al_cdr(al_cdr(E)), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)
-                                    );
-                                    false -> case (is_atom(al_car(E)) andalso (al_car(E) =:= the) andalso (xan_proper_list_len(E) =:= 3)) of
-                                        true -> xan_t12_walk_eff_expr(al_nth(2, E), Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname);
-                                        false -> xan_t12_walk_eff_list(E, Bnd, Sopmap, Vmap, InvAdts, InvFns, Fname)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
     end.
 
-%% Walk all non-pure defuns rejecting unchecked invariant constructions and calls into invariant-assuming pure defs.
-xan_t12_check_eff_ctors_loop(Defuns, Sopmap, Vmap, InvAdts, InvFns) ->
+%% Program-wide guard: a declared field invariant may only be established where the kernel checks it.
+xan_t12_check_eff_ctors(Defuns, Sopmap, Vmap) ->
     case (Defuns =:= nil orelse Defuns =:= []) of
         true -> [true];
         false ->
             D = al_car(Defuns),
             case (al_at(D, 4) =:= pure) of
-                true -> xan_t12_check_eff_ctors_loop(al_cdr(Defuns), Sopmap, Vmap, InvAdts, InvFns);
+                true -> xan_t12_check_eff_ctors(al_cdr(Defuns), Sopmap, Vmap);
                 false ->
                     xan_let_ok(
-                        (a__r(
-                            xan_t12_walk_eff_list(
-                                al_at(D, 9),
-                                xan_mod_bind_syms(al_at(D, 1), #{}),
-                                Sopmap,
-                                Vmap,
-                                InvAdts,
-                                InvFns,
-                                al_at(D, 0)
-                            )
-                        ))(),
-                        xan_t12_check_eff_ctors_loop(al_cdr(Defuns), Sopmap, Vmap, InvAdts, InvFns)
+                        (a__r(xan_t12_walk_eff_ctors(al_at(D, 9), Sopmap, Vmap, al_at(D, 0))))(),
+                        xan_t12_check_eff_ctors(al_cdr(Defuns), Sopmap, Vmap)
                     )
             end
     end.
-
-%% Program-wide guard: a declared or instantiated invariant may only be established or consumed where the kernel checks it.
-xan_t12_check_eff_ctors_in(Defuns, Sopmap, Vmap, Smap, Dmap, Tsigs) ->
-    InvSet = xan_t14_inv_types(Smap, Dmap),
-    xan_t12_check_eff_ctors_loop(
-        Defuns,
-        Sopmap,
-        Vmap,
-        xan_t12_collect_inv_adts(Defuns, Smap, Dmap, InvSet),
-        xan_t12_collect_inv_fns(Tsigs, InvSet)
-    ).
-
-%% Wrapper preserving the 3-argument signature for callers without `smap`, `dmap`, or `tsigs`.
-xan_t12_check_eff_ctors(Defuns, Sopmap, Vmap) ->
-    xan_t12_check_eff_ctors_loop(Defuns, Sopmap, Vmap, #{}, #{}).
 
 %% Does a raw alias target mention any refinement alias name anywhere inside it?
 xan_t12_raw_ref_loop(Stk, Rawmap) ->
@@ -2578,176 +1848,6 @@ xan_t12_bad_binder_p(B, Tmap, Amap, Own) ->
                     xan_reserved_op_p(B)
             end;
         false -> nil
-    end.
-
-%% True when a field type expression stores an invariant: a refinement or closed symbol union at any depth, or a
-%% mention of a struct or ADT name already known to carry one.
-xan_t14_ty_inv_p(Stk, InvSet) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> nil;
-        false ->
-            Ty = al_car(Stk),
-            case (not al_null(xan_t12_fty_ref(Ty))) of
-                true -> true;
-                false -> case al_truthy(xan_t12_closed_symset_type_p(Ty)) of
-                    true -> true;
-                    false -> case is_atom(Ty) of
-                        true -> case ((not (Ty =:= nil orelse Ty =:= [])) andalso maps:is_key(Ty, InvSet)) of
-                            true -> true;
-                            false -> xan_t14_ty_inv_p(al_cdr(Stk), InvSet)
-                        end;
-                        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
-                            al_truthy(xan_proper_list_p(Ty)) andalso
-                            (not (al_car(Ty) =:= quote))) of
-                            true -> xan_t14_ty_inv_p(xan_rev_append(Ty, al_cdr(Stk)), InvSet);
-                            false -> xan_t14_ty_inv_p(al_cdr(Stk), InvSet)
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Field type expressions of every variant of one ADT record.
-xan_t14_variant_ftys(Vs, Acc) ->
-    case (not (is_list(Vs) andalso Vs =/= [])) of
-        true -> Acc;
-        false -> xan_t14_variant_ftys(al_cdr(Vs), xan_t14_fspec_ftys(al_cdr(al_car(Vs)), Acc))
-    end.
-
-%% Field type expressions of a `(name . type)` field-spec list.
-xan_t14_fspec_ftys(Fs, Acc) ->
-    case (not (is_list(Fs) andalso Fs =/= [])) of
-        true -> Acc;
-        false -> xan_t14_fspec_ftys(al_cdr(Fs), al_cons(al_cdr(al_car(Fs)), Acc))
-    end.
-
-%% One fixpoint round: adds every struct or ADT name whose fields carry an invariant; returns (changed . set).
-xan_t14_inv_round(Names, Smap, Dmap, Set, Changed) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> al_cons(Changed, Set);
-        false ->
-            Nm = al_car(Names),
-            Ftys = case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Nm, Smap)) of
-                true -> xan_t14_fspec_ftys(al_at(maps:get(Nm, Smap, nil), 1), nil);
-                false -> case ((not (Dmap =:= nil orelse Dmap =:= [])) andalso maps:is_key(Nm, Dmap)) of
-                    true -> xan_t14_variant_ftys(al_at(maps:get(Nm, Dmap, nil), 1), nil);
-                    false -> nil
-                end
-            end,
-            case (maps:is_key(Nm, Set) orelse (not al_truthy(xan_t14_ty_inv_p(Ftys, Set)))) of
-                true -> xan_t14_inv_round(al_cdr(Names), Smap, Dmap, Set, Changed);
-                false -> xan_t14_inv_round(al_cdr(Names), Smap, Dmap, al_put(Set, Nm, true), true)
-            end
-    end.
-
-%% Iterates the round until no name is added; bounded by the number of declarations.
-xan_t14_inv_fix(Names, Smap, Dmap, Set, Fuel) ->
-    R = xan_t14_inv_round(Names, Smap, Dmap, Set, nil),
-    case (al_null(al_car(R)) orelse (Fuel =< 0)) of
-        true -> al_cdr(R);
-        false -> xan_t14_inv_fix(Names, Smap, Dmap, al_cdr(R), al_wrap((Fuel - 1)))
-    end.
-
-%% Every declared struct or ADT whose values carry a field invariant directly or through a nested field, so an
-%% unchecked value of that type could break an invariant some `match` binder or accessor assumes.
-xan_t14_inv_types(Smap, Dmap) ->
-    Names = xan_rev_append(
-        case (Smap =:= nil orelse Smap =:= []) of
-            true -> nil;
-            false -> maps:keys(Smap)
-        end,
-        case (Dmap =:= nil orelse Dmap =:= []) of
-            true -> nil;
-            false -> maps:keys(Dmap)
-        end
-    ),
-    xan_t14_inv_fix(Names, Smap, Dmap, #{}, al_wrap((1 + xan_proper_list_len(Names)))).
-
-%% True when a semantic kind carries an invariant anywhere: a refined or closed-union kind, or a struct or ADT kind
-%% whose declaration (or any type argument) carries one.
-xan_t14_kind_inv_in_p(Stk, InvSet) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> nil;
-        false ->
-            K = xan_strip_utd(al_car(Stk)),
-            case (al_truthy(xan_t12_ref_k_p(K)) orelse al_truthy(xan_t12_symset_k_p(K))) of
-                true -> true;
-                false -> case (not ((is_list(K) andalso K =/= []) andalso al_truthy(xan_proper_list_p(K)))) of
-                    true -> xan_t14_kind_inv_in_p(al_cdr(Stk), InvSet);
-                    false -> case (((al_car(K) =:= struct) orelse (al_car(K) =:= data)) andalso
-                        al_pairp(al_cdr(K)) andalso
-                        maps:is_key(al_car(al_cdr(K)), InvSet)) of
-                        true -> true;
-                        false -> xan_t14_kind_inv_in_p(xan_rev_append(al_cdr(K), al_cdr(Stk)), InvSet)
-                    end
-                end
-            end
-    end.
-
-%% True when a parameter or field slot stores a struct or ADT whose invariant the receiver assumes; a bare refined or
-%% closed-union slot is excluded, since its `requires` is proved at every call site, and container elements stay
-%% unvalidated in the receiver anyway.
-xan_t14_slot_inv_p(K, InvSet) ->
-    Kk = xan_strip_utd(K),
-    case (not (is_list(Kk) andalso Kk =/= [])) of
-        true -> nil;
-        false -> case (((al_car(Kk) =:= struct) orelse (al_car(Kk) =:= data)) andalso al_pairp(al_cdr(Kk))) of
-            true -> case maps:is_key(al_car(al_cdr(Kk)), InvSet) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xan_t14_kind_inv_in_p(al_cdr(al_cdr(Kk)), InvSet)
-            end;
-            false -> case (al_car(Kk) =:= opt) of
-                true -> xan_t14_slot_inv_p(al_cdr(Kk), InvSet);
-                false -> case ((al_car(Kk) =:= union) orelse (al_car(Kk) =:= tuple)) of
-                    true -> xan_t14_slots_inv_p(al_cdr(Kk), InvSet);
-                    false -> nil
-                end
-            end
-        end
-    end.
-
-%% True when any kind in a member list is an invariant-carrying slot.
-xan_t14_slots_inv_p(Ks, InvSet) ->
-    case (not (is_list(Ks) andalso Ks =/= [])) of
-        true -> nil;
-        false -> case al_truthy(xan_t14_slot_inv_p(al_car(Ks), InvSet)) of
-            true -> true;
-            false -> xan_t14_slots_inv_p(al_cdr(Ks), InvSet)
-        end
-    end.
-
-%% True when term `tid` is a `match` binder whose field invariant was assumed from a validated scrutinee.
-xan_t14_ev_inv_ok_p(Tid, Evs) ->
-    case (Evs =:= nil orelse Evs =:= []) of
-        true -> nil;
-        false -> case ((al_at(al_car(Evs), 0) =:= 'inv-ok') andalso (al_car(al_at(al_car(Evs), 1)) =:= Tid)) of
-            true -> true;
-            false -> xan_t14_ev_inv_ok_p(Tid, al_cdr(Evs))
-        end
-    end.
-
-%% Rejects an unvalidated argument for a slot that stores an invariant-carrying struct or ADT, unless the argument is
-%% a `match` binder of a validated scrutinee: the receiver would otherwise assume the invariant of a value nothing
-%% checked, laundering a forged payload into a trusted one.
-xan_t14_utd_inv_args(Aks, Aids, St, Pkinds, Smap, Dmap, What) ->
-    case (not al_truthy(xan_any_utd_p(Aks))) of
-        true -> [true];
-        false -> xan_t14_utd_inv_loop(Aks, Aids, xan_st_evs(St), Pkinds, xan_t14_inv_types(Smap, Dmap), What)
-    end.
-
-%% Walks argument kinds against slot kinds for `xan-t14-utd-inv-args`.
-xan_t14_utd_inv_loop(Aks, Aids, Evs, Pkinds, InvSet, What) ->
-    case ((Aks =:= nil orelse Aks =:= []) orelse
-        (Pkinds =:= nil orelse Pkinds =:= []) orelse
-        (Aids =:= nil orelse Aids =:= [])) of
-        true -> [true];
-        false -> case (al_truthy(xan_utd_p(al_car(Aks))) andalso
-            al_truthy(xan_t14_slot_inv_p(al_car(Pkinds), InvSet)) andalso
-            (not al_truthy(xan_t14_ev_inv_ok_p(al_car(Aids), Evs)))) of
-            true -> al_cons(nil, ("Verification error: unvalidated argument passed to " ++ What ++ " where the slot type carries a field invariant nothing checked (fail closed)"));
-            false -> xan_t14_utd_inv_loop(al_cdr(Aks), al_cdr(Aids), Evs, al_cdr(Pkinds), InvSet, What)
-        end
     end.
 
 %% Alien semantics helpers

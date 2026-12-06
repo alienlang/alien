@@ -244,7 +244,7 @@
            (xav-amir-str-in-p lbl (xav-amir-rt-data-globals)))))
 
 ;; Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
-;; FSGSBASE 177..178, paddb 179);
+;; FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
 ;; `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
 (def xav-amir-check-inst-bounds (ins (fn-name str) (idx i64) (local-lbls xai-str-set) (fn-entries xai-str-set)
                                  (code-lbls xai-str-set))
@@ -253,8 +253,8 @@
     (let ((op (car ins))
           (alen (xav-list-len ins)))
       (cond
-        ((or (not (numberp op)) (< op 0) (> op 181) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..181: " (str op)))
+        ((or (not (numberp op)) (< op 0) (> op 183) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..183: " (str op)))
         ((or (fx= op 177) (fx= op 178))
          (cond
            ((not (and (fx= alen 2) (xav-reg-ok-p (nth 1 ins))))
@@ -345,6 +345,11 @@
         ((fx= op 163)
          (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)))
            nil (cat fn-name "@" (str idx) ": invalid xor-rr32 operands")))
+        ;; 183: (183 dst rotate0..63) -- ror r64, imm8, the AIR-L 64-bit rotate idiom (op 182 is the Win64 page probe
+        ;; the COFF emitter inserts after MIR, rejected above)
+        ((fx= op 183)
+         (if (and (fx= alen 3) (xav-reg-ok-p (nth 1 ins)) (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 63))
+           nil (cat fn-name "@" (str idx) ": rotate immediate out of 0..63 in op 183")))
         (t (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls op alen))))))
 
 ;; Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds; other shapes fall to xav-check-inst-bounds.

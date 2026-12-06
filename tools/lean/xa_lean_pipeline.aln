@@ -515,13 +515,13 @@
 ;; typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
 ;; or references such a function would silently skip the obligation, so fail closed (same rule as
 ;; alien-verify: "cannot call typed/contracted function ... from untyped function").
-;; Lists functions whose preconditions or proof-carrying signatures require a checked caller.
-(def xal-collect-req-names (defuns tenv acc)
+;; Collects the map of all functions carrying `requires` preconditions whose call sites must be statically checked.
+(def xal-collect-req-names (defuns acc)
   (cond
     ((null defuns) acc)
-    ((or (not (null (at (car defuns) 6))) (xal-t14-signature-proof-p (car defuns) tenv))
-     (xal-collect-req-names (cdr defuns) tenv (put acc (at (car defuns) 0) t)))
-    (t (xal-collect-req-names (cdr defuns) tenv acc))))
+    ((not (null (at (car defuns) 6)))
+     (xal-collect-req-names (cdr defuns) (put acc (at (car defuns) 0) t)))
+    (t (xal-collect-req-names (cdr defuns) acc))))
 
 ;; Scans an untyped function body for any call or reference to a precondition-bearing function.
 (def xal-find-req-mention (stk reqs)
@@ -550,7 +550,7 @@
          (xal-check-untyped-req-calls (cdr defuns) tsigs reqs)
          (cons nil (cat "Lean verify error: untyped function '" (str (at (car defuns) 0))
                         "' calls or references '" (str hit)
-                        "' which has requires or a proof-carrying signature; add type annotations to the caller so the precondition is checked")))))))
+                        "' which has requires; add type annotations to the caller so the precondition is checked")))))))
 
 ;; Reject precondition-bearing references in laws: their AVal backend has no call-site proof arguments.
 (def- xal-check-law-req-calls ((laws (list any)) (reqs (map sym bool))) -> (pair bool any)
@@ -634,12 +634,11 @@
               (let ((wrap-t-res (xal-emit-rec-typed-loop wrapf-ord cyc cg nf (at mut-t-res 2) tenv nil)))
                 (if (null (at wrap-t-res 0))
                   (vec nil (at wrap-t-res 1) 0 0)
-                 (let* ((reqs (xal-collect-req-names defuns tenv (map)))
-                        (rq (xal-let-ok ((_c (xal-t14-check-untyped-ctors defuns (at wrap-t-res 2) tenv)))
-                              (if (fx= (len reqs) 0)
-                                (cons t nil)
-                                (xal-let-ok ((_r (xal-check-law-req-calls laws reqs)))
-                                  (xal-check-untyped-req-calls defuns (at wrap-t-res 2) reqs))))))
+                 (let* ((reqs (xal-collect-req-names defuns (map)))
+                        (rq (if (fx= (len reqs) 0)
+                              (cons t nil)
+                              (xal-let-ok ((_r (xal-check-law-req-calls laws reqs)))
+                                (xal-check-untyped-req-calls defuns (at wrap-t-res 2) reqs)))))
                   (if (null (car rq))
                   (vec nil (cdr rq) 0 0)
                   (let* ((s-rec-t (cat (at mut-t-res 1) (at wrap-t-res 1)))
@@ -751,10 +750,7 @@
 ;; before the purity audit, so only the named definitions and their callees must have a Lean model.
 (def xal-translate-program-roots (forms0 mod-name use-pre roots)
   (xal-let-ok-or xal-fail-mv4
-      ((_internal (if (xal-has-sym-loop (list forms0) '__xat_match_field)
-                    (cons nil "Type error: reserved ADT field marker")
-                    (cons t nil)))
-       (nforms (if (xal-mnorm-needed-p forms0 nil) (xal-mnorm-eval forms0 nil) (cons t forms0)))
+      ((nforms (if (xal-mnorm-needed-p forms0 nil) (xal-mnorm-eval forms0 nil) (cons t forms0)))
        ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
        ;; an ordinary top-level `m/ord` declaration.  The raw pre-check keeps a hand-written qualified trait
        ;; or method name rejected, since only the flattener may introduce a `/`.
@@ -770,11 +766,8 @@
         (let ((vres (with-arena (xal-translate-validate tdecls defuns laws top-other tenv))))
           (if (null (car vres))
             (values nil (cdr vres) 0 0)
-           (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
-            (if (null (car t14))
-              (values nil (cdr t14) 0 0)
             (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre)))
-              (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))))
+              (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))
 
 ;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.
 (def xal-translate-program (forms0 mod-name)

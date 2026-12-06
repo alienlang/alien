@@ -514,13 +514,15 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
         end;
         18 -> case ((RtName =:= "rt_b_recv_deadline") orelse
             (RtName =:= "rt_b_recv_mbox_raw") orelse
-            (RtName =:= "rt_b_string_length")) of
+            (RtName =:= "rt_b_string_length") orelse
+            (RtName =:= "rt_b_f64_vec_sum_u")) of
             true -> 1;
             false -> case ((RtName =:= "rt_arena_unwind_to") orelse
                 (RtName =:= "rt_b_bytes_skip_ws") orelse
                 (RtName =:= "rt_b_f32_vec_scale") orelse
                 (RtName =:= "rt_b_f64_vec_scale") orelse
-                (RtName =:= "rt_b_write_elf_raw")) of
+                (RtName =:= "rt_b_write_elf_raw") orelse
+                (RtName =:= "rt_b_f64_vec_dot_u")) of
                 true -> 2;
                 false -> case (RtName =:= "rt_b_shm_ring_call") of
                     true -> 3;

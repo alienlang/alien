@@ -3431,9 +3431,7 @@ function xalEffArgsPureP(targs: unknown, allParams: unknown): unknown {
 
 /** Recognizes valid built-in, nullable, union, parameterized pid, length-indexed vec, tuple, future, effect-annotated fn, and user Alien type expressions. */
 export function xalTypeExprPWithEff(expr: unknown, tmap: unknown, epset: unknown, allowBang: unknown, inArg: unknown): unknown {
-  if (al_truthy(xalT14RefTypeP(expr))) {
-    return xalTypeExprPWithEff(head(tail(expr)), tmap, epset, null, null);
-  } else if ((expr === null)) {
+  if ((expr === null)) {
     return al_bool((inArg === null));
   } else if (symbolp(expr)) {
     if ((al_eq(expr, true) || al_eq(expr, sym("_")))) {

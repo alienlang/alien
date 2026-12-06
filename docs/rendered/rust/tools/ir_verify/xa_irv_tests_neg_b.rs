@@ -8682,6 +8682,26 @@ fn xav_air_neg_group_38() -> Vec<Val> {
             vec![1, 4, 5],
             vec![19, 5],
             vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-ror64-count-64",
+            "xfn_r16r_675",
+            0,
+            true,
+            vec![0, "xfn_r16r_675"],
+            vec![1, 0, 7],
+            vec![183, 0, 64],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r16-win64-probe-op182",
+            "xfn_r16r_676",
+            0,
+            true,
+            vec![0, "xfn_r16r_676"],
+            vec![1, 0, 7],
+            vec![182, 0, 33],
+            vec![21]
         )
     ]
 }

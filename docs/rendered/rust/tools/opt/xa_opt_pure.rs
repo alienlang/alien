@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -519,43 +519,6 @@ pub fn xao_intvars_del_params(params: Vec<Val>, iv: XaoSymAnyMap) -> XaoSymAnyMa
     }
 }
 
-/// Build a typed `'non-int` type-env entry carrying the declared type and its defining alias map for match-binder resolution.
-pub fn xao_mk_non_int_iv(ty: Val, aliases: Val) -> Val {
-    if ty.is_none() {
-        sym("non-int")
-    } else {
-        cons(sym("non-int"), cons(ty, aliases))
-    }
-}
-
-/// Build a typed `'list` type-env entry carrying the declared list type and its defining alias map.
-pub fn xao_mk_list_iv(ty: Val, aliases: Val) -> Val {
-    if ty.is_none() {
-        sym("list")
-    } else {
-        cons(sym("list"), cons(ty, aliases))
-    }
-}
-
-/// Return true if a type-environment entry represents a non-integer value (bare `'non-int` or typed `('non-int . (ty . al))`).
-pub fn xao_ivk_non_int_p(k: Val) -> bool {
-    (al_eq(k, sym("non-int")) || (pairp(k) && al_eq(head(k), sym("non-int"))))
-}
-
-/// Return true if a type-environment entry represents a list value (bare `'list` or typed `('list . (ty . al))`).
-pub fn xao_ivk_list_p(k: Val) -> bool {
-    (al_eq(k, sym("list")) || (pairp(k) && al_eq(head(k), sym("list"))))
-}
-
-/// Extract the `(ty . aliases)` pair from a typed `'non-int` or `'list` type-environment entry, or nil if untyped.
-pub fn xao_ivk_type_env(k: Val) -> Val {
-    if (pairp(k) && (al_eq(head(k), sym("non-int")) || al_eq(head(k), sym("list"))) && pairp(tail(k))) {
-        tail(k)
-    } else {
-        None
-    }
-}
-
 /// Tail-recursive binder parameter environment updater tracking `&rest` so both typed and bare rest params are marked `'non-int`;
 /// a declared `int` or `num` binder takes its fail-closed kind instead of inheriting any outer fixnum fact.
 pub fn xao_intvars_update_binder_params_loop(params: Vec<Val>, iv: XaoSymAnyMap, after_rest: bool, aliases: Val) -> XaoSymAnyMap {
@@ -572,7 +535,7 @@ pub fn xao_intvars_update_binder_params_loop(params: Vec<Val>, iv: XaoSymAnyMap,
             if ps.is_none() {
                 xao_intvars_update_binder_params_loop(tail(params), iv, after_rest, aliases)
             } else {
-                xao_intvars_update_binder_params_loop(tail(params), (if al_truthy(&(after_rest)) { map_put(iv, ps, sym("non-int")) } else { (if (!dk.is_none()) { map_put(iv, ps, dk) } else { (if al_truthy(&(xao_non_int_type_p(pt))) { map_put(iv, ps, xao_mk_non_int_iv(pt, aliases)) } else { map_del(iv, ps) }) }) }), after_rest, aliases)
+                xao_intvars_update_binder_params_loop(tail(params), (if al_truthy(&(after_rest)) { map_put(iv, ps, sym("non-int")) } else { (if (!dk.is_none()) { map_put(iv, ps, dk) } else { (if al_truthy(&(xao_non_int_type_p(pt))) { map_put(iv, ps, sym("non-int")) } else { map_del(iv, ps) }) }) }), after_rest, aliases)
             }
         }
     }
@@ -1340,9 +1303,9 @@ pub fn xao_builtin_type_ctor_p(s: Val) -> Val {
     }
 }
 
-/// Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset [ctors])` vector.
+/// Extract the effect-parameter set from a bare `epset` map, a `(epset . aliases)` pair, or a `#(tctx epset aliases tpset)` vector.
 pub fn xao_tctx_epset(tctx: Val) -> Val {
-    if (vecp(tctx) && (tctx.len() >= 4) && al_eq(al_at(tctx, 0), sym("tctx"))) {
+    if (vecp(tctx) && (tctx.len() == 4) && al_eq(al_at(tctx, 0), sym("tctx"))) {
         al_at(tctx, 1)
     } else if pairp(tctx) {
         head(tctx)
@@ -1353,7 +1316,7 @@ pub fn xao_tctx_epset(tctx: Val) -> Val {
 
 /// Extract the type-declaration map from a type context pair or vector, or nil for a bare `epset` map.
 pub fn xao_tctx_aliases(tctx: Val) -> Val {
-    if (vecp(tctx) && (tctx.len() >= 4) && al_eq(al_at(tctx, 0), sym("tctx"))) {
+    if (vecp(tctx) && (tctx.len() == 4) && al_eq(al_at(tctx, 0), sym("tctx"))) {
         al_at(tctx, 2)
     } else if pairp(tctx) {
         tail(tctx)
@@ -1362,54 +1325,13 @@ pub fn xao_tctx_aliases(tctx: Val) -> Val {
     }
 }
 
-/// Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset [ctors])` vector, or nil otherwise.
+/// Extract the enclosing value type-parameter set from a `#(tctx epset aliases tpset)` vector, or nil otherwise.
 // local
 fn xao_tctx_tpset(tctx: Val) -> Val {
-    if (vecp(tctx) && (tctx.len() >= 4) && al_eq(al_at(tctx, 0), sym("tctx"))) {
+    if (vecp(tctx) && (tctx.len() == 4) && al_eq(al_at(tctx, 0), sym("tctx"))) {
         al_at(tctx, 3)
     } else {
         None
-    }
-}
-
-/// Remove every key in `ks` from an alias map so generic function type parameters shadow same-named top-level aliases.
-// local
-fn xao_del_str_keys_loop(ks: Vec<Val>, al: Val) -> Val {
-    if ks.is_none() {
-        al
-    } else {
-        xao_del_str_keys_loop(tail(ks), map_del(al, head(ks)))
-    }
-}
-
-/// Return `aliases` with any names bound by `tpset` removed (O(1) no-op when `tpset` is empty).
-pub fn xao_aliases_without_tpset(aliases: Val, tpset: Val) -> Val {
-    if (aliases.is_none() || tpset.is_none() || (tpset.len() == 0)) {
-        aliases
-    } else {
-        xao_del_str_keys_loop(map_keys(tpset), aliases)
-    }
-}
-
-/// Extract the caller-scoped alias map from `tctx` with any enclosing generic type parameters shadowed out.
-pub fn xao_tctx_caller_aliases(tctx: Val) -> Val {
-    xao_aliases_without_tpset(xao_tctx_aliases(tctx), xao_tctx_tpset(tctx))
-}
-
-/// Extract the cached ADT/struct constructor index from `tctx`, building it from `aliases` on demand when absent.
-pub fn xao_tctx_ctors(tctx: Val) -> Val {
-    if (vecp(tctx) &&
-        (tctx.len() >= 5) &&
-        al_eq(al_at(tctx, 0), sym("tctx")) &&
-        (!(al_at(tctx, 4)).is_none())) {
-        al_at(tctx, 4)
-    } else {
-        let al = xao_tctx_aliases(tctx);
-        if al.is_none() {
-            HashMap::new()
-        } else {
-            xao_build_ctors_from_aliases(al)
-        }
     }
 }
 
@@ -1431,16 +1353,6 @@ fn xao_make_tctx_full(epset: Val, aliases: Val, tpset: Val) -> Val {
         cons(epset, aliases)
     } else {
         vec![sym("tctx"), epset, aliases, tpset]
-    }
-}
-
-/// Build a full type context also carrying the precomputed ADT/struct constructor index for match-binder typing.
-// local
-fn xao_make_tctx_full_ctors(epset: Val, aliases: Val, tpset: Val, ctors: Val) -> Val {
-    if ctors.is_none() {
-        xao_make_tctx_full(epset, aliases, tpset)
-    } else {
-        vec![sym("tctx"), epset, aliases, tpset, ctors]
     }
 }
 
@@ -2350,7 +2262,11 @@ fn xao_project_exported_tdecls_loop(ks: Val, al: Val, has_exp: Val, exp_map: Val
             xao_project_exported_tdecls_loop(tail(ks), al, has_exp, exp_map, acc)
         } else {
             let ent = al.get(k);
-            let e2 = (if al_eq(al_at(ent, 0), sym("alias")) { vec![sym("alias"), al_at(ent, 1), al_at(ent, 2), al] } else { (if al_eq(al_at(ent, 0), sym("nominal")) { vec![sym("nominal"), al_at(ent, 1), al_at(ent, 2), al_at(ent, 3), al] } else { ent }) });
+            let e2 = if al_eq(al_at(ent, 0), sym("alias")) {
+                vec![sym("alias"), al_at(ent, 1), al_at(ent, 2), al]
+            } else {
+                ent
+            };
             xao_project_exported_tdecls_loop(tail(ks), al, has_exp, exp_map, map_put(acc, k, e2))
         }
     }
@@ -3021,7 +2937,7 @@ pub fn xao_split_param_info_loop(params: Val, shadow: Val, iv: Val, allow_big: V
                 xao_split_param_info_loop(tail(params), shadow, iv, allow_big, after_rest, aliases)
             } else {
                 let sh1 = map_put(shadow, ps, true);
-                let iv1 = (if al_truthy(&(after_rest)) { map_put(iv, ps, sym("non-int")) } else { (if (!dk.is_none()) { map_put(iv, ps, dk) } else { (if al_truthy(&(xao_i64_type_p(pt))) { map_put(iv, ps, (if al_truthy(&(allow_big)) { sym("int") } else { sym("fix") })) } else { (if al_truthy(&(xao_non_int_type_p(pt))) { map_put(iv, ps, xao_mk_non_int_iv(pt, aliases)) } else { map_del(iv, ps) }) }) }) });
+                let iv1 = (if al_truthy(&(after_rest)) { map_put(iv, ps, sym("non-int")) } else { (if (!dk.is_none()) { map_put(iv, ps, dk) } else { (if al_truthy(&(xao_i64_type_p(pt))) { map_put(iv, ps, (if al_truthy(&(allow_big)) { sym("int") } else { sym("fix") })) } else { (if al_truthy(&(xao_non_int_type_p(pt))) { map_put(iv, ps, sym("non-int")) } else { map_del(iv, ps) }) }) }) });
                 xao_split_param_info_loop(tail(params), sh1, iv1, allow_big, after_rest, aliases)
             }
         }
@@ -3813,115 +3729,10 @@ pub fn xao_pure_expr_p(expr: Val) -> Val {
     xao_pure_expr_loop_ctx(vec![cons(expr, HashMap::new())], None, None)
 }
 
-/// Return the module qualifier prefix up to and including the last `'/'` of a type key, or `""` when unqualified.
-// local
-fn xao_key_mod_prefix(k: String) -> String {
-    let idx = xao_last_slash(k, al_wrap((k.len() - 1)));
-    if (idx < 0) {
-        ""
-    } else {
-        (&k[0..al_wrap((idx + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    }
-}
-
-/// Map struct or ADT variant field specs to their declared type expressions, using `'any` for untyped fields.
-// local
-fn xao_extract_field_types(fields: Vec<Val>, acc: Val) -> Vec<Val> {
-    if fields.is_none() {
-        reverse(acc)
-    } else {
-        let sp = head(fields);
-        xao_extract_field_types(tail(fields), cons(
-            if (pairp(sp) && al_truthy(&(xao_list_len_eq(sp, 2))) && symbolp(head(sp))) {
-                head(tail(sp))
-            } else {
-                sym("any")
-            },
-            acc
-        ))
-    }
-}
-
-/// Insert one constructor record into the constructor index, marking conflicting duplicate keys `'ambiguous` so callers fail closed.
-// local
-fn xao_ctors_put(ctors: Val, key: String, info: Val) -> Val {
-    if (!ctors.contains_key(key)) {
-        map_put(ctors, key, info)
-    } else {
-        let prev = ctors.get(key);
-        if ((!(al_eq(prev, sym("ambiguous")))) && (prev == info)) {
-            ctors
-        } else {
-            map_put(ctors, key, sym("ambiguous"))
-        }
-    }
-}
-
-/// Index every variant of a `(data ...)` declaration under `pfx` as `#(tname tparams field-types def-al nil)`.
-// local
-fn xao_ctors_add_variants(vs: Vec<Val>, pfx: String, tname: String, tparams: Val, def_al: Val, ctors: Val) -> Val {
-    if vs.is_none() {
-        ctors
-    } else {
-        let v = head(vs);
-        if al_truthy(&(xao_non_nil_sym_p(v))) {
-            let k = concat(pfx, string_downcase(v.to_string()));
-            xao_ctors_add_variants(tail(vs), pfx, tname, tparams, def_al, xao_ctors_put(ctors, k, vec![tname, tparams, None, def_al, None]))
-        } else if (pairp(v) && al_truthy(&(xao_proper_list_p(v))) && al_truthy(&(xao_non_nil_sym_p(head(v))))) {
-            let k = concat(pfx, string_downcase(head(v).to_string()));
-            let ftys = xao_extract_field_types(tail(v), None);
-            xao_ctors_add_variants(tail(vs), pfx, tname, tparams, def_al, xao_ctors_put(ctors, k, vec![tname, tparams, ftys, def_al, None]))
-        } else {
-            xao_ctors_add_variants(tail(vs), pfx, tname, tparams, def_al, ctors)
-        }
-    }
-}
-
-/// Index one `'nominal` struct or ADT entry from `aliases` into the match constructor table.
-// local
-fn xao_ctors_add_entry(k: String, ent: Val, aliases: Val, ctors: Val) -> Val {
-    if (!(vecp(ent) && (ent.len() >= 4) && al_eq(al_at(ent, 0), sym("nominal")))) {
-        ctors
-    } else {
-        let tparams = al_at(ent, 1);
-        let raw = al_at(ent, 2);
-        let kind = al_at(ent, 3);
-        let def_al = (if ((ent.len() > 4) && (!(al_at(ent, 4)).is_none())) { al_at(ent, 4) } else { aliases });
-        if al_eq(kind, sym("struct")) {
-            let psets = xao_split_param_sets_loop(tparams, HashMap::new(), HashMap::new());
-            let fields = xao_extract_struct_fields_with_aliases(raw, head(psets), def_al);
-            let ftys = xao_extract_field_types(fields, None);
-            xao_ctors_put(ctors, k, vec![k, tparams, ftys, def_al, true])
-        } else {
-            xao_ctors_add_variants(raw, xao_key_mod_prefix(k), k, tparams, def_al, ctors)
-        }
-    }
-}
-
-/// Fold over `aliases` keys to populate the ADT variant and struct constructor index for match-binder typing.
-// local
-fn xao_build_ctors_loop(ks: Vec<Val>, aliases: Val, ctors: Val) -> Val {
-    if ks.is_none() {
-        ctors
-    } else {
-        let k = head(ks);
-        xao_build_ctors_loop(tail(ks), aliases, (if stringp(k) { xao_ctors_add_entry(k, aliases.get(k), aliases, ctors) } else { ctors }))
-    }
-}
-
-/// Build the constructor index mapping lowercased variant/struct names (plain and module-qualified) to field-type records.
-pub fn xao_build_ctors_from_aliases(aliases: Val) -> Val {
-    if aliases.is_none() {
-        HashMap::new()
-    } else {
-        xao_build_ctors_loop(map_keys(aliases), aliases, HashMap::new())
-    }
-}
-
-/// Recognize the `#(tdecls aliases mod-tdecls taints [ctors])` type-declaration bundle.
+/// Recognize the `#(tdecls aliases mod-tdecls taints)` type-declaration bundle.
 // local
 fn xao_tdecls_bundle_p(env: Val) -> bool {
-    (vecp(env) && ((env.len() >= 4) && al_eq(al_at(env, 0), sym("tdecls"))))
+    (vecp(env) && ((env.len() == 4) && al_eq(al_at(env, 0), sym("tdecls"))))
 }
 
 /// Unwrap the active type-declaration map from either a bare map or a type-declaration bundle.
@@ -3955,20 +3766,10 @@ fn xao_env_taints(env: Val) -> Val {
     }
 }
 
-/// Unwrap the precomputed ADT/struct constructor index from a type-declaration bundle, or nil if absent.
-// local
-fn xao_env_ctors(env: Val) -> Val {
-    if (al_truthy(&(xao_tdecls_bundle_p(env))) && (env.len() >= 5)) {
-        al_at(env, 4)
-    } else {
-        None
-    }
-}
-
-/// Pack a type-declaration map, module type-declaration table, declared-taint map and constructor index into one opaque bundle.
+/// Pack a type-declaration map, module type-declaration table and declared-taint map into one opaque bundle.
 // local
 fn xao_pack_tdecls(al: Val, mt: Val, taints: Val) -> Val {
-    vec![sym("tdecls"), al, mt, taints, xao_build_ctors_from_aliases(al)]
+    vec![sym("tdecls"), al, mt, taints]
 }
 
 /// Inter-procedural impurity fixpoint across top-level def/defun forms with `(type ...)` alias scope `aliases`.

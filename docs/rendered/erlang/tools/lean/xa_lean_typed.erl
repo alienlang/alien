@@ -813,65 +813,55 @@ xal_unify_typelist(Fts, Aks, Tps, TpEnv, Smap, Dmap) ->
 
 %% Unifies one generic type expression against an inferred argument kind, extending or checking `tp-env`.
 xal_unify_type_term(Ft, ArgK, Tps, TpEnv, Smap, Dmap) ->
-    case al_truthy(xal_t14_ref_type_p(Ft)) of
-        true -> Rk = xal_t14_ref_kind(Ft, TpEnv, Smap, Dmap),
-        case (Rk =:= nil orelse Rk =:= []) of
-            true -> xal_unify_type_term(al_car(al_cdr(Ft)), ArgK, Tps, TpEnv, Smap, Dmap);
-            false -> case al_truthy(xal_kind_boundary_ok_p(ArgK, xal_t14_value_kind(Rk), true)) of
-                true -> al_cons(true, TpEnv);
-                false -> [nil]
-            end
-        end;
-        false -> case (is_atom(Ft) andalso (not al_null(member(Ft, Tps)))) of
-            true -> case maps:is_key(Ft, TpEnv) of
-                true ->
-                    case (maps:get(Ft, TpEnv, nil) =:= ArgK) of
-                        true -> al_cons(true, TpEnv);
-                        false -> [nil]
-                    end;
-                false -> al_cons(true, al_put(TpEnv, Ft, ArgK))
-            end;
-            false -> case ((is_list(Ft) andalso Ft =/= []) andalso
-                al_truthy(xal_proper_list_p(Ft)) andalso
-                is_atom(al_car(Ft))) of
-                true -> Hs = string:lowercase(al_str(al_car(Ft))),
-                Fargs = al_cdr(Ft),
-                case ((Hs =:= "list") andalso
-                    (xal_proper_list_len(Fargs) =:= 1) andalso
-                    al_truthy(xal_list_kind_p(ArgK))) of
-                    true -> xal_unify_type_term(al_car(Fargs), al_car(al_cdr(ArgK)), Tps, TpEnv, Smap, Dmap);
-                    false -> case ((is_list(ArgK) andalso ArgK =/= []) andalso
-                        (al_truthy(xaln_tag_p(ArgK, data)) orelse al_truthy(xaln_tag_p(ArgK, struct))) andalso
-                        al_truthy(xaln_tag_p(Ft, al_car(al_cdr(ArgK))))) of
-                        true -> Nm = al_car(al_cdr(ArgK)),
-                        AllPs = case (al_truthy(xaln_tag_p(ArgK, data)) andalso
-                            (not (Dmap =:= nil orelse Dmap =:= [])) andalso
-                            maps:is_key(Nm, Dmap)) of
-                            true -> xal_darec_all_params(maps:get(Nm, Dmap, nil));
-                            false -> case (al_truthy(xaln_tag_p(ArgK, struct)) andalso
-                                (not (Smap =:= nil orelse Smap =:= [])) andalso
-                                maps:is_key(Nm, Smap)) of
-                                true -> xal_srec_all_params(maps:get(Nm, Smap, nil));
-                                false -> nil
-                            end
-                        end,
-                        Vfargs = case ((not (AllPs =:= nil orelse AllPs =:= [])) andalso
-                            (xal_proper_list_len(Fargs) =:= xal_proper_list_len(AllPs))) of
-                            true -> xal_filter_type_args(Fargs, AllPs, nil);
-                            false -> Fargs
-                        end,
-                        case (xal_proper_list_len(Vfargs) =:= xal_proper_list_len(xal_kind_targs(ArgK))) of
-                            true -> xal_unify_typelist(Vfargs, xal_kind_targs(ArgK), Tps, TpEnv, Smap, Dmap);
-                            false -> [nil]
-                        end;
-                        false -> [nil]
-                    end
-                end;
-                false -> Fk = xal_field_type_kind_in(Ft, nil, Smap, Dmap),
-                case (Fk =:= ArgK) of
+    case (is_atom(Ft) andalso (not al_null(member(Ft, Tps)))) of
+        true -> case maps:is_key(Ft, TpEnv) of
+            true ->
+                case (maps:get(Ft, TpEnv, nil) =:= ArgK) of
                     true -> al_cons(true, TpEnv);
                     false -> [nil]
+                end;
+            false -> al_cons(true, al_put(TpEnv, Ft, ArgK))
+        end;
+        false -> case ((is_list(Ft) andalso Ft =/= []) andalso
+            al_truthy(xal_proper_list_p(Ft)) andalso
+            is_atom(al_car(Ft))) of
+            true -> Hs = string:lowercase(al_str(al_car(Ft))),
+            Fargs = al_cdr(Ft),
+            case ((Hs =:= "list") andalso
+                (xal_proper_list_len(Fargs) =:= 1) andalso
+                al_truthy(xal_list_kind_p(ArgK))) of
+                true -> xal_unify_type_term(al_car(Fargs), al_car(al_cdr(ArgK)), Tps, TpEnv, Smap, Dmap);
+                false -> case ((is_list(ArgK) andalso ArgK =/= []) andalso
+                    (al_truthy(xaln_tag_p(ArgK, data)) orelse al_truthy(xaln_tag_p(ArgK, struct))) andalso
+                    al_truthy(xaln_tag_p(Ft, al_car(al_cdr(ArgK))))) of
+                    true -> Nm = al_car(al_cdr(ArgK)),
+                    AllPs = case (al_truthy(xaln_tag_p(ArgK, data)) andalso
+                        (not (Dmap =:= nil orelse Dmap =:= [])) andalso
+                        maps:is_key(Nm, Dmap)) of
+                        true -> xal_darec_all_params(maps:get(Nm, Dmap, nil));
+                        false -> case (al_truthy(xaln_tag_p(ArgK, struct)) andalso
+                            (not (Smap =:= nil orelse Smap =:= [])) andalso
+                            maps:is_key(Nm, Smap)) of
+                            true -> xal_srec_all_params(maps:get(Nm, Smap, nil));
+                            false -> nil
+                        end
+                    end,
+                    Vfargs = case ((not (AllPs =:= nil orelse AllPs =:= [])) andalso
+                        (xal_proper_list_len(Fargs) =:= xal_proper_list_len(AllPs))) of
+                        true -> xal_filter_type_args(Fargs, AllPs, nil);
+                        false -> Fargs
+                    end,
+                    case (xal_proper_list_len(Vfargs) =:= xal_proper_list_len(xal_kind_targs(ArgK))) of
+                        true -> xal_unify_typelist(Vfargs, xal_kind_targs(ArgK), Tps, TpEnv, Smap, Dmap);
+                        false -> [nil]
+                    end;
+                    false -> [nil]
                 end
+            end;
+            false -> Fk = xal_field_type_kind_in(Ft, nil, Smap, Dmap),
+            case (Fk =:= ArgK) of
+                true -> al_cons(true, TpEnv);
+                false -> [nil]
             end
         end
     end.
@@ -894,10 +884,6 @@ xal_typed_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) ->
         false -> case ((Args =:= nil orelse Args =:= []) orelse (Ftypes =:= nil orelse Ftypes =:= [])) of
             true -> [nil];
             false -> Ft = al_car(Ftypes),
-            Ref = case al_truthy(xal_t14_ref_type_p(Ft)) of
-                true -> xal_t14_ref_kind(Ft, TpEnv, xal_tenv_smap(Tenv), xal_tenv_dmap(Tenv));
-                false -> nil
-            end,
             Ek = case (is_atom(Ft) andalso al_truthy(member(Ft, Tps)) andalso maps:is_key(Ft, TpEnv)) of
                 true -> maps:get(Ft, TpEnv, nil);
                 false -> nil
@@ -926,7 +912,7 @@ xal_typed_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) ->
                             Vt,
                             Tsigs,
                             Tenv,
-                            al_cons(xal_t14_pack(Ref, al_cdr(Ar)), Astrs)
+                            al_cons(al_cdr(Ar), Astrs)
                         )
                     )
             end
@@ -940,10 +926,6 @@ xal_contract_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) -
         false -> case ((Args =:= nil orelse Args =:= []) orelse (Ftypes =:= nil orelse Ftypes =:= [])) of
             true -> [nil];
             false -> Ft = al_car(Ftypes),
-            Ref = case al_truthy(xal_t14_ref_type_p(Ft)) of
-                true -> xal_t14_ref_kind(Ft, TpEnv, xal_tenv_smap(Tenv), xal_tenv_dmap(Tenv));
-                false -> nil
-            end,
             Ek = case (is_atom(Ft) andalso al_truthy(member(Ft, Tps)) andalso maps:is_key(Ft, TpEnv)) of
                 true -> maps:get(Ft, TpEnv, nil);
                 false -> nil
@@ -972,7 +954,7 @@ xal_contract_infer_ctor_args(Args, Ftypes, Tps, TpEnv, Vt, Tsigs, Tenv, Astrs) -
                             Vt,
                             Tsigs,
                             Tenv,
-                            al_cons(xal_t14_pack(Ref, al_cdr(Ar)), Astrs)
+                            al_cons(al_cdr(Ar), Astrs)
                         )
                     )
             end
@@ -1346,21 +1328,11 @@ xal_typed_call_args(Args, ParamKinds, Vt, Tsigs, Tenv, Acc) ->
         true -> al_cons(true, lists:reverse(Acc));
         false -> case ((Args =:= nil orelse Args =:= []) orelse (ParamKinds =:= nil orelse ParamKinds =:= [])) of
             true -> [nil];
-            false -> Storage = al_car(ParamKinds),
-            Base = xal_t14_value_kind(Storage),
-            R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, Base),
+            false -> R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, al_car(ParamKinds)),
             case ((R =:= nil orelse R =:= []) orelse
-                (not al_truthy(xal_kind_boundary_ok_p(al_car(R), Base, true)))) of
+                (not al_truthy(xal_kind_boundary_ok_p(al_car(R), al_car(ParamKinds), true)))) of
                 true -> [nil];
-                false ->
-                    xal_typed_call_args(
-                        al_cdr(Args),
-                        al_cdr(ParamKinds),
-                        Vt,
-                        Tsigs,
-                        Tenv,
-                        al_cons(xal_t14_pack(Storage, al_cdr(R)), Acc)
-                    )
+                false -> xal_typed_call_args(al_cdr(Args), al_cdr(ParamKinds), Vt, Tsigs, Tenv, al_cons(al_cdr(R), Acc))
             end
         end
     end.
@@ -2080,7 +2052,8 @@ xal_filter_missing_unguarded(Seen, RemCtors, Acc) ->
             )
     end.
 
-%% Lowers constructor fields, opening proof-carrying payloads and leaving ordinary fields unvalidated.
+%% Translates constructor/struct pattern arguments into Lean patterns, parenthesizing nested applications. Field
+%% binders are unvalidated (utd): `match` never checks payload or struct-pattern field types.
 xal_typed_match_subpats(Pats, Ftypes, TpEnv, Vt, Tenv, Acc) ->
     case ((Pats =:= nil orelse Pats =:= []) andalso (Ftypes =:= nil orelse Ftypes =:= [])) of
         true -> al_cons(true, al_vec([lists:reverse(Acc), Vt]));
@@ -2088,10 +2061,10 @@ xal_typed_match_subpats(Pats, Ftypes, TpEnv, Vt, Tenv, Acc) ->
             true -> [nil];
             false -> Smap = xal_tenv_smap(Tenv),
             Dmap = xal_tenv_dmap(Tenv),
-            Fk = xal_field_type_kind_in(al_car(Ftypes), TpEnv, Smap, Dmap),
+            Fk = xal_utd_kind(xal_field_type_kind_in(al_car(Ftypes), TpEnv, Smap, Dmap)),
             xal_let_ok_or(
                 'xal-fail-cons',
-                (pinfo(xal_t14_subpat(al_car(Pats), Fk, Vt, Tenv)))(),
+                (pinfo(xal_typed_match_pat(al_car(Pats), Fk, Vt, Tenv, nil, nil)))(),
                 begin
                     Pstr = al_at(pinfo, 0),
                     Vt1 = al_at(pinfo, 1),

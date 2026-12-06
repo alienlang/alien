@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 187 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1847,17 +1847,10 @@ def xan_tmap_entry(tps):
     else:
         return cons(xan_proper_list_len(tps), fl)
 
-# Encode a declared `data` type's arity and effect flags with a `'data` tag so type resolution can distinguish
-# generic ADTs from structs, containers and type aliases before `dmap` is built.
-def xan_tmap_entry_data(tps):
-    return [sym("data"), xan_proper_list_len(tps), xan_tparam_epflags(tps)]
-
-# Read the declared arity of a type name whose tmap entry may be a bare count, a pair, or a tagged data vector.
+# Read the declared arity of a type name whose tmap entry may be a bare count or a (count . effect-flags) pair.
 def xan_tmap_arity(tmap, tn):
     v = tmap.get(tn)
-    if vecp(v):
-        return al_at(v, 1)
-    elif pairp(v):
+    if pairp(v):
         return head(v)
     else:
         return v
@@ -1865,19 +1858,10 @@ def xan_tmap_arity(tmap, tn):
 # Read the positional effect-binder flags of a declared type name, or nil when it binds only value parameters.
 def xan_tmap_epflags(tmap, tn):
     v = tmap.get(tn)
-    if vecp(v):
-        return al_at(v, 2)
-    elif pairp(v):
+    if pairp(v):
         return tail(v)
     else:
         return None
-
-# True when `tn` is registered in `tmap` as a declared `data` (ADT) type.
-def xan_tmap_data_p(tmap, tn):
-    return (
-        al_bool((not (tmap is None))) and
-        (al_bool((tn in tmap)) and (vecp(tmap.get(tn)) and al_eq(al_at(tmap.get(tn), 0), sym("data"))))
-    )
 
 # Type variable one def-header parameter binds: a bare symbol, or the head of a Wave-T9C trait-constraint
 # entry `(tyvar Trait ...)`. Anything else yields nil, which fails the header closed.

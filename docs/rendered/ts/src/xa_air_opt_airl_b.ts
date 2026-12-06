@@ -4203,10 +4203,11 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
  * Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
  * folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
  * merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
- * motion (xa-air-opt-licm-fn).
+ * motion (xa-air-opt-licm-fn) and, last, writable-flag threading between chained in-place FBIP updates
+ * (xa-air-opt-pwf-fn, which must see the final CFG).
  */
 export function xaAirOptLFn(fn0: unknown): unknown {
-  return xaAirOptLicmFn(xaAirOptLFnCore(fn0));
+  return xaAirOptPwfFn(xaAirOptLicmFn(xaAirOptLFnCore(fn0)));
 }
 
 /**
