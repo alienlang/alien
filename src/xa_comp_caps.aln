@@ -4656,3 +4656,54 @@
         (xa-chk-trait-args (cdr args) (cons (cons it t) rem))
         (let ((_dok (xa-chk-decl-loop (list it))))
           (xa-chk-trait-args (cdr args) rem))))))
+;;; ============================================================================
+;;; Macro-Cache Shared-Vector-Datum Guard
+;;; ============================================================================
+
+;; Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+(def xa-esq-find (ents d lim)
+  (cond
+    ((null ents) 'miss)
+    ((fx<= lim 0) 'full)
+    ((eq (car ents) d) 'hit)
+    (t (xa-esq-find (cdr ents) d (fx- lim 1)))))
+
+;; Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+(def xa-esq-plen (x n)
+  (if (pairp x) (xa-esq-plen (cdr x) (fx+ n 1)) n))
+
+;; Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+(def xa-esq-key (d)
+  (cond
+    ((xa-air-l-small-sexp-p d nil 128) (cat "C:" (xa-std-format-sexp d)))
+    ((vecp d) (cat "V:" (number-to-string (vec-len d))))
+    (t (cat "L:" (number-to-string (xa-esq-plen d 0))))))
+
+;; Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+(def xa-esq-vec-p (d)
+  (or (vecp d) (and (pairp d) (symbolp (car d)) (equal (symbol-to-string (car d)) "__xa_vec_lit"))))
+
+;; Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+(def xa-esq-note (d seen)
+  (let* ((k (xa-esq-key d))
+         (ents (get seen k)))
+    (if (eq (xa-esq-find ents d 256) 'miss) (put seen k (cons d ents)) nil)))
+
+;; Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+(def xa-esq-loop (stk seen)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((vecp x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        ((not (pairp x)) (xa-esq-loop rest seen))
+        ((and (symbolp (car x)) (equal (symbol-to-string (car x)) "quote") (pairp (cdr x)))
+         (let ((d (car (cdr x))))
+           (if (xa-esq-vec-p d)
+             (let ((s1 (xa-esq-note d seen))) (if (null s1) t (xa-esq-loop rest s1)))
+             (xa-esq-loop rest seen))))
+        ((xa-esq-vec-p x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        (t (xa-esq-loop (cons (car x) (cons (cdr x) rest)) seen))))))

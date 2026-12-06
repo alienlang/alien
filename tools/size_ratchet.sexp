@@ -35,7 +35,6 @@
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-v6-udp-routines" 473)
     ("src/xa_air_lower.aln" top "xa-air-h2l-inst-slow" 337)
     ("src/xa_air_lower.aln" top "xa-air-l-cont" 861)
-    ("src/xa_air_lower.aln" top "xa-air-l-eval-call" 298)
     ("src/xa_air_lower.aln" top "xa-air-l-finish-args" 333)
     ("src/xa_air_lower.aln" top "xa-air-l-infer-retcnt-loop" 183)
     ("src/xa_air_rt_w1_sys.aln" top "xa-air-rt-w1s-cli-routines" 778)
