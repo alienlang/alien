@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -289,13 +289,26 @@ export function xafEmitInlineArgs(src: unknown, items: unknown, col: unknown, ac
   }
 }
 
+/** Compute the ending column of the final line of a rendered string that starts at `start-col`. */
+// local
+function xafLastLineCol(s: string, startCol: bigint): bigint {
+  const nl = xafFindLastNl(s, al_wrap((al_len(s) - 1n)));
+  if ((nl < 0n)) {
+    return al_wrap((startCol + al_len(s)));
+  } else {
+    return al_wrap((al_wrap((al_len(s) - nl)) - 1n));
+  }
+}
+
 /** Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline. */
 export function xafEmitDefunHdr(src: unknown, hdr: unknown, col: unknown, hdrCol: unknown): unknown {
   if ((hdr === null)) {
     return "";
   } else {
     const hs = xafEmitInlineArgs(src, hdr, hdrCol, null);
-    if ((!(hs === null))) {
+    if (((!(hs === null)) &&
+      ((al_wrap((hdrCol + al_len(hs))) <= 88n) ||
+        (!(al_eq(al_vec_get_or(xafItemNode(head(hdr)), 7n, null), sym("t12-ret"))))))) {
       return hs;
     } else {
       const hcol = al_wrap((col + 2n));
@@ -448,11 +461,7 @@ function xafEmitListDefun(src: unknown, hdS: unknown, hn: unknown, args: unknown
   const psCol = (al_truthy(nmMl) ? al_wrap((col + 2n)) : al_wrap((al_wrap((nmCol + al_len(nmS))) + 1n)));
   const psSep = (al_truthy(nmMl) ? ("\n" + xafSpaces(psCol)) : " ");
   const psS = xafEmitItemBody(src, head(tail(args)), psCol);
-  const hdrCol = (
-    al_truthy(xafHasNl(psS))
-      ? al_wrap((col + 2n))
-      : al_wrap((al_wrap((psCol + al_len(psS))) + 1n))
-  );
+  const hdrCol = al_wrap((xafLastLineCol(psS, psCol) + 1n));
   const hdrS = xafEmitDefunHdr(src, hdr, col, hdrCol);
   const bS = xafEmitLinesLoop(src, body, al_wrap((col + 2n)), null);
   return xafEmitClose(("(" + hdS + " " + nmS + psSep + psS + hdrS + "\n" + bS), trail, al_wrap((col + 2n)));
@@ -475,15 +484,16 @@ function xafEmitListMvlet(src: unknown, hdS: unknown, hn: unknown, args: unknown
   return xafEmitClose((hdr + bS), trail, al_wrap((col + 2n)));
 }
 
-/** Pretty-print a general call list inline when <= 80 cols, else with one arg per line. */
+/** Pretty-print a general call list inline when within budget (88 cols for tagged type-position singleton unions, 80 otherwise), else one arg per line. */
 // local
-function xafEmitListDefault(src: unknown, hdS: unknown, args: unknown, trail: unknown, col: unknown): unknown {
+function xafEmitListDefault(src: unknown, nd: unknown, hdS: unknown, args: unknown, trail: unknown, col: unknown): unknown {
+  const budget = (al_eq(al_vec_get_or(nd, 6n, null), sym("type-or")) ? 88n : 80n);
   const inl = (
     ((trail === null) && (!al_truthy(xafHasNl(hdS))))
       ? xafEmitInlineArgs(src, args, (col + 1n + al_len(hdS)), null)
       : null
   );
-  if (((!(inl === null)) && ((col + 2n + al_len(hdS) + al_len(inl)) <= 80n))) {
+  if (((!(inl === null)) && ((col + 2n + al_len(hdS) + al_len(inl)) <= budget))) {
     return ("(" + hdS + inl + ")");
   } else if ((args === null)) {
     return xafEmitClose(("(" + hdS), trail, al_wrap((col + 2n)));
@@ -566,11 +576,7 @@ function xafEmitListNode(src: unknown, nd: unknown, col: unknown): unknown {
       const [lhdr, lbody] = xafSkipLambdaHeader(tail(args));
       const psCol = (col + al_len(hn) + 2n);
       const psS = xafEmitItemBody(src, head(args), psCol);
-      const hdrCol = (
-        al_truthy(xafHasNl(psS))
-          ? al_wrap((col + 2n))
-          : al_wrap((al_wrap((psCol + al_len(psS))) + 1n))
-      );
+      const hdrCol = al_wrap((xafLastLineCol(psS, psCol) + 1n));
       const hdrS = xafEmitDefunHdr(src, lhdr, col, hdrCol);
       const restS = ((lbody === null) ? "" : ("\n" + xafEmitLinesLoop(src, lbody, al_wrap((col + 2n)), null)));
       return xafEmitClose(("(" + hdS + " " + psS + hdrS + restS), trail, al_wrap((col + 2n)));
@@ -618,7 +624,7 @@ function xafEmitListNode(src: unknown, nd: unknown, col: unknown): unknown {
         return xafEmitClose(("(" + hdS + "\n" + xafEmitLinesLoop(src, args, al_wrap((col + 2n)), null)), trail, al_wrap((col + 2n)));
       }
     } else {
-      return xafEmitListDefault(src, hdS, args, trail, col);
+      return xafEmitListDefault(src, nd, hdS, args, trail, col);
     }
   }
 }
@@ -1130,7 +1136,8 @@ function xafStreamCheckLoop(src: string, pos: bigint, n: bigint, ls: bigint, b0:
     } else {
       const nd = xafItemNode(it);
       if (al_equal(xafListHeadLow(nd), "type")) {
-        return [sym("ok"), nextPos, nextLs];
+        const [chg, _nd2] = xafXformTypeDeclNode(nd, b0, flags);
+        return [(al_truthy(chg) ? sym("changed") : sym("ok")), nextPos, nextLs];
       } else {
         const [chg, _nd2] = xafXformNode(nd, b0, flags);
         return [(al_truthy(chg) ? sym("changed") : sym("ok")), nextPos, nextLs];
@@ -1154,7 +1161,8 @@ function xafStreamCheckLoop(src: string, pos: bigint, n: bigint, ls: bigint, b0:
 function xafFormatParsed(src: string, flags: readonly unknown[], items: unknown, trail: unknown): unknown {
   const sbPfx = al_sub(src, 0n, xafShebangEnd(src));
   const hasUq = xafItemsHaveUqOrImpLoop(items, null);
-  const initB = (al_truthy(hasUq) ? mapPut(new Map(), "__xaf_uq_file__", true) : new Map());
+  const initB0 = mapPut(new Map(), "__xaf_src__", src);
+  const initB = (al_truthy(hasUq) ? mapPut(initB0, "__xaf_uq_file__", true) : initB0);
   const [b0, mmods, mexports] = xafCollectMacrosWithMods(items, initB);
   if (al_truthy(al_vec_get_or(flags, 4n, null))) {
     const fctx0 = xafBuildFoldCtxInit(items, null, null);
@@ -1188,6 +1196,34 @@ export function xafFormatChecked(src: string, flags: readonly unknown[]): unknow
   }
 }
 
+/**
+ * Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
+ * by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
+ */
+// local
+function xafStabilizeOut(orig: string, cur: string, flags: readonly unknown[], rem: bigint): unknown {
+  if (((rem <= 0n) || al_truthy(al_vec_get_or(flags, 5n, null)))) {
+    return [true, al_bool((!(al_equal(orig, cur)))), cur];
+  } else {
+    const res = (() => {
+      const [ok, items, trail] = xafParseCst(cur);
+      if ((ok === null)) {
+        return [sym("err"), items, null];
+      } else {
+        const [fok, chg, out] = xafFormatParsed(cur, flags, items, trail);
+        return [fok, chg, out];
+      }
+    })();
+    if ((al_eq(al_at(res, 0n), sym("err")) || (al_at(res, 0n) === null))) {
+      return [null, al_at(res, 1n), null];
+    } else if ((al_at(res, 1n) === null)) {
+      return [true, al_bool((!(al_equal(orig, cur)))), cur];
+    } else {
+      return xafStabilizeOut(orig, al_at(res, 2n), flags, al_wrap((rem - 1n)));
+    }
+  }
+}
+
 /** Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation. */
 // local
 function xafFormatFull(src: string, flags: readonly unknown[]): unknown {
@@ -1207,6 +1243,8 @@ function xafFormatFull(src: string, flags: readonly unknown[]): unknown {
     } else {
       return [null, tail(ref), null];
     }
+  } else if ((al_truthy(al_at(res, 0n)) && al_truthy(al_at(res, 1n)))) {
+    return xafStabilizeOut(src, al_at(res, 2n), flags, 3n);
   } else {
     return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n)];
   }
@@ -1240,7 +1278,8 @@ export function xafFormatSource(src: string, flags: readonly unknown[]): unknown
       return xafFormatFull(src, flags);
     } else {
       const hasUq = (al_truthy(hasUq0) ? hasUq0 : xafItemsHaveUqOrImpLoop(decls, null));
-      const initB0 = (al_truthy(hasUq) ? mapPut(new Map(), "__xaf_uq_file__", true) : new Map());
+      const initB00 = mapPut(new Map(), "__xaf_src__", src);
+      const initB0 = (al_truthy(hasUq) ? mapPut(initB00, "__xaf_uq_file__", true) : initB00);
       const initB = ((al_len(ldefs) > 0n) ? mapPut(initB0, "__xaf_ldef_set__", ldefs) : initB0);
       const [b0, _mm, _me] = xafCollectMacrosWithMods(decls, initB);
       const res = xafStreamCheckLoop(src, start, n, sbEnd, b0, flags);

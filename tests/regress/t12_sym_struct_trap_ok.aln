@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T12 Feature 4: a struct field's singleton symbol union is guarded by the generated constructor.
+(def opaque ((x any)) -> any x)
+(struct Req (method (or 'get 'post)))
+(def main () -> i64 (if (eq (Req-method (make-Req (opaque 'delete))) 'get) 1 0))

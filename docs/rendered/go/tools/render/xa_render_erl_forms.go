@@ -180,14 +180,19 @@ func xarErlHasAnyTypeP(ptypes any) any {
 // Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
 func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, doc any, annotate any) any {
 	_fnSym, rawFn, tparams0 := xarSplitFnHdr(alHead(alTail(form)))
-	tparams, evars := xarPartitionTparams(tparams0)
+	tparamsAll, evars := xarPartitionTparams(tparams0)
+	lenvs := xarT12LenTparams(form, tparamsAll)
+	tparams := xarT12StripLenTps(tparamsAll, lenvs, nil)
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarErlEnvKw(env0)
 	cm := xarErlEnvCurmod(env0)
 	fnName := xarErlFlatFnName(rawFn, cm, kw, stbl)
 	modCtx := xarEnvToModCtx(xarEnvWithMod(xarEnvEmpty("py"), cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)))
-	tpset := func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }()
+	tpset := xarT12TpsetWithLens(
+		func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }(),
+		lenvs,
+	)
 	evset := func() any { if (evars == nil) { return nil }; return xarTparamStrsToSet(evars, map[any]any{}) }()
 	stblTp := xarStblWithEvset(xarStblWithTpset(stbl, tpset), evset)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
@@ -880,9 +885,10 @@ func xarErlRenderTypeAlias(form any, env any, stbl any, doc any, annotate any, p
 	tvars := xarErlAliasTparamsVars(tparams, targetTy, nil)
 	rhs := xarErlRenderType(targetTy, env, stblTp, tpset)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
+	note := func() any { if alTruthy(xarT12RefineP(targetTy, stbl, xarEnvToModCtx(env))) { return alCat("% ", xarT12RefineNote(targetTy), "\n") }; return "" }()
 	spos := func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__erl_safe_pos") }()
 	pfx := func() any { if ((!(spos == nil)) && alHas(spos, posKey)) { return "-type " }; return "%% -type " }()
-	return alCat(ann, doc, pfx, tatom, "(", stringJoin(tvars, ", "), ") :: ", rhs, ".\n\n")
+	return alCat(ann, doc, note, pfx, tatom, "(", stringJoin(tvars, ", "), ") :: ", rhs, ".\n\n")
 }
 
 // Apply (import ...) to Erlang env

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2007,8 +2007,8 @@ func xaBeWasmEmitSelect(ins any, fx any, mc any, acc any) any {
 	return alCons(xaBeWasmSet(dn, vt, fx, xaObjWasmSelect(alHead(r2))), alTail(r2))
 }
 
-// Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
-func xaBeWasmEmitFma(ins any, fx any, mc any, acc any) any {
+// Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`.
+func xaBeWasmEmitFmaEx(ins any, negBP any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	d := alHead(xaAirInstDsts(ins))
 	f32p := alEqual(xaBeWasmTyname(xaAirVDstType(d)), "f32")
@@ -2016,7 +2016,8 @@ func xaBeWasmEmitFma(ins any, fx any, mc any, acc any) any {
 	r0 := xaBeWasmOp(nth(0, args), vt, nil, fx, mc, acc)
 	a0 := func() any { if alTruthy(f32p) { return alCons(187, alHead(r0)) }; return alHead(r0) }()
 	r1 := xaBeWasmOp(nth(1, args), vt, nil, fx, alTail(r0), a0)
-	a1 := func() any { if alTruthy(f32p) { return alCons(187, alHead(r1)) }; return alHead(r1) }()
+	a1a := func() any { if alTruthy(f32p) { return alCons(187, alHead(r1)) }; return alHead(r1) }()
+	a1 := func() any { if alTruthy(negBP) { return alCons(154, a1a) }; return a1a }()
 	r2 := xaBeWasmOp(nth(2, args), vt, nil, fx, alTail(r1), a1)
 	a2 := func() any { if alTruthy(f32p) { return alCons(187, alHead(r2)) }; return alHead(r2) }()
 	a3 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_fma", mc)), a2)
@@ -2026,6 +2027,11 @@ func xaBeWasmEmitFma(ins any, fx any, mc any, acc any) any {
 		fx,
 		func() any { if alTruthy(f32p) { return alCons(182, a3) }; return a3 }(),
 	), alTail(r2))
+}
+
+// Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
+func xaBeWasmEmitFma(ins any, fx any, mc any, acc any) any {
+	return xaBeWasmEmitFmaEx(ins, nil, fx, mc, acc)
 }
 
 // Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address.
@@ -2176,6 +2182,7 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		"l.fmul"(xaBeWasmFbin(ins, 162, 148, fx, mc, acc)),
 		"l.fdiv"(xaBeWasmFbin(ins, 163, 149, fx, mc, acc)),
 		"l.fma"(xaBeWasmEmitFma(ins, fx, mc, acc)),
+		"l.fmsub"(xaBeWasmEmitFmaEx(ins, true, fx, mc, acc)),
 		"l.fcmp"(xaBeWasmFcmp(ins, fx, mc, acc)),
 		"l.zext"(
 			"l.sext",

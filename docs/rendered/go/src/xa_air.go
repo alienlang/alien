@@ -1777,6 +1777,8 @@ func xaAirOpInfoLFl(op any) any {
 		return []any{"l", "op", 1, 1, 0, 0}
 	} else if alEqual(op, "l.fma") {
 		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "l.fmsub") {
+		return []any{"l", "op", 3, 3, 0, 0}
 	} else if alEqual(op, "l.fcmp") {
 		return []any{"l", "op", 2, 3, 0, 0}
 	} else if alEqual(op, "l.fence") {
@@ -1978,6 +1980,8 @@ func xaAirOpInfoV(op any) any {
 	} else if alEqual(op, "v.broadcast") {
 		return []any{"l", "op", 1, 2, 0, 0}
 	} else if alEqual(op, "v.cmpeq") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.cmpgt") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.movemask") {
 		return []any{"l", "op", 1, 2, 0, 0}

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 Feature 4: a singleton symbol type and a closed symbol union both widen seamlessly to `sym`,
+;; so no existing `sym` code breaks.
+(def w1 ((m 'get)) -> sym m)
+(def w2 ((m (or 'get 'post))) -> sym m)
+(def show ((s sym)) -> str (str s))
+(def main () -> str (cat (show (w1 'get)) (show (w2 'post))))

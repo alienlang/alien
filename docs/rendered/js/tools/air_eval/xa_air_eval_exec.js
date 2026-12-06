@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 48 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 49 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1577,6 +1577,24 @@ function xaireEvalLFloat(op, args, d0ty) {
         )
       );
     }
+    case "l.fmsub":
+    {
+      return xaireReqMinArity(
+        3n,
+        "l.fmsub",
+        args,
+        xaireOkStar(
+          (a(xaireReqF64(nth(0n, args), op)))(
+            b(xaireReqF64(nth(1n, args), op)),
+            c(xaireReqF64(nth(2n, args), op))
+          ),
+          (() => {
+            const nb = xaireF64NegBits(b);
+            return [true, xaireMkF64((al_truthy(isF32) ? xaireF32Fma(a, nb, c) : xaireF64Fma(a, nb, c)))];
+          })()
+        )
+      );
+    }
     case "l.cvt.i64.f64":
     {
       return xaireReqMinArity(
@@ -1717,7 +1735,30 @@ function xaireSimdLaneCmpeq(ety, a, b) {
   }
 }
 
-/** Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists. */
+/** Computes single-lane SIMD signed greater-than mask (all-ones bitmask on ordered a > b, 0 otherwise). */
+/** @param {string} ety @param {unknown} a @param {unknown} b */
+function xaireSimdLaneCmpgt(ety, a, b) {
+  if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
+    const fa = xaireSimdLaneToF64(ety, a);
+    const fb = xaireSimdLaneToF64(ety, b);
+    const gtp = (al_bool((fa === fa)) && (al_bool((fb === fb)) && al_bool((fa > fb))));
+    if (al_truthy(gtp)) {
+      if (al_equal(ety, "f32")) {
+        return 4294967295n;
+      } else {
+        return 18446744073709551615n;
+      }
+    } else {
+      return 0n;
+    }
+  } else if ((a > b)) {
+    return -1n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists. */
 /** @param {string} op @param {string} ety @param {XaaeAnyList} xs @param {XaaeAnyList} ys @param {XaaeAnyList} acc @returns {XaaeAnyList} */
 function xaireSimdMap2(op, ety, xs, ys, acc) {
   if (((xs === null) || (ys === null))) {
@@ -1725,7 +1766,7 @@ function xaireSimdMap2(op, ety, xs, ys, acc) {
   } else {
     const a = head(xs);
     const b = head(ys);
-    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b)));
+    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : (al_equal(op, "v.cmpgt") ? xaireSimdLaneCmpgt(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b))));
     return xaireSimdMap2(op, ety, tail(xs), tail(ys), cons(r, acc));
   }
 }
@@ -2533,6 +2574,7 @@ function xaireEvalSimd(inst, st) {
       case "v.add":
       case "v.mul":
       case "v.cmpeq":
+      case "v.cmpgt":
       case "v.or":
       {
         if ((xaireListLen(args) < 2n)) {

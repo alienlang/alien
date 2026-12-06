@@ -2468,7 +2468,7 @@ function xaAirRtW1dBytesPart06() {
               [
                 sym("let"),
                 [
-                  [sym("bias"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 96n]],
+                  [sym("v32"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 32n]],
                   [sym("quote_v"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 34n]],
                   [sym("slash_v"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 92n]]
                 ],
@@ -2484,21 +2484,15 @@ function xaAirRtW1dBytesPart06() {
                         [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("pos")]
                       ],
                       [
-                        sym("marked"),
-                        [sym("vec"), sym("i8"), 16n],
-                        [
-                          sym("vor"),
-                          sym("w"),
-                          [sym("vor"), [sym("veq"), sym("w"), sym("quote_v")], [sym("veq"), sym("w"), sym("slash_v")]]
-                        ]
-                      ],
-                      [
                         sym("hit"),
                         sym("i64"),
                         [
-                          sym("or"),
-                          [sym("vmask"), sym("marked")],
-                          [sym("xor"), [sym("vmask"), [sym("vadd"), sym("w"), sym("bias")]], 65535n]
+                          sym("vmask"),
+                          [
+                            sym("vor"),
+                            [sym("vgt"), sym("v32"), sym("w")],
+                            [sym("vor"), [sym("veq"), sym("w"), sym("quote_v")], [sym("veq"), sym("w"), sym("slash_v")]]
+                          ]
                         ]
                       ]
                     ],
@@ -2907,25 +2901,19 @@ function xaAirRtW1dBytesPart07() {
                       [sym("vec"), sym("i8"), 16n],
                       [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), sym("lo")]
                     ],
-                    [sym("bias"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 96n]],
+                    [sym("v32"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 32n]],
                     [sym("qv"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 34n]],
                     [sym("sv"), [sym("vec"), sym("i8"), 16n], [sym("vbcast"), [sym("vec"), sym("i8"), 16n], 92n]],
-                    [
-                      sym("mk"),
-                      [sym("vec"), sym("i8"), 16n],
-                      [
-                        sym("vor"),
-                        sym("w"),
-                        [sym("vor"), [sym("veq"), sym("w"), sym("qv")], [sym("veq"), sym("w"), sym("sv")]]
-                      ]
-                    ],
                     [
                       sym("hit"),
                       sym("i64"),
                       [
-                        sym("or"),
-                        [sym("vmask"), sym("mk")],
-                        [sym("xor"), [sym("vmask"), [sym("vadd"), sym("w"), sym("bias")]], 65535n]
+                        sym("vmask"),
+                        [
+                          sym("vor"),
+                          [sym("vgt"), sym("v32"), sym("w")],
+                          [sym("vor"), [sym("veq"), sym("w"), sym("qv")], [sym("veq"), sym("w"), sym("sv")]]
+                        ]
                       ]
                     ]
                   ],

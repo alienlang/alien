@@ -1798,6 +1798,7 @@
     ((equal hn "ffi-copy-at")      (list 5 5  "rt_ffi_copy_at" "ffi"))
     ((equal hn "ffi-scan-copy-json-str") (list 6 6 "rt_ffi_scan_copy_json_str" "ffi"))
     ((equal hn "ffi-parse-i64-to") (list 5 5 "rt_ffi_parse_i64_to" "ffi"))
+    ((equal hn "ffi-parse-f64-to") (list 5 5 "rt_ffi_parse_f64_to" "ffi"))
     ((equal hn "ffi-read-f64-vec")       (list 2 2  "rt_ffi_read_f64_vec" "ffi"))
     ((equal hn "ffi-read-f64-vec-into!") (list 3 3  "rt_ffi_read_f64_vec_into" "ffi"))
     ((equal hn "ffi-write-f64-vec")      (list 3 3  "rt_ffi_write_f64_vec" "ffi"))
@@ -2161,15 +2162,16 @@
          (okr (xa-air-l-guard-ok-blk "tgok_" bok0 (cdr bl)))
          (trr (xa-air-l-guard-fail-blk "tgtr_" bfail (cdr okr)))
          (bok (car okr))
-         (btr (car trr))
-         (st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr)))
-         (st2 (xa-air-l-open-blk (car bl) nil nil st1))
-         (vvr (xa-air-l-emit1 "tgv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "vec"))) st2))
-         (lnr (xa-air-l-emit1 "tgln" "i64" "l.load" (list (list 'imm-type "i64") (list 'var (car vvr)) (list 'imm-i 3)) (cdr vvr)))
-         (lck (xa-air-l-emit1 "tglk" "b1" "l.eq" (list (list 'var (car lnr)) (list 'imm-i n)) (cdr lnr))))
-    (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) bok btr) (cdr lck))
-      (xa-air-l-finish-guard-blks bok btr bfail)
-      (cons (car vvr)))))
+         (btr (car trr)))
+    (if (null n)
+      (->> (xa-air-l-emit-plain-vec-guard-br v bok btr (cdr trr)) (xa-air-l-finish-guard-blks bok btr bfail) (cons v))
+      (let* ((st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr)))
+             (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+             (vvr (xa-air-l-emit1 "tgv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "vec"))) st2))
+             (lnr (xa-air-l-emit1 "tgln" "i64" "l.load" (list (list 'imm-type "i64") (list 'var (car vvr)) (list 'imm-i 3)) (cdr vvr)))
+             (lck (xa-air-l-emit1 "tglk" "b1" "l.eq" (list (list 'var (car lnr)) (list 'imm-i n)) (cdr lnr))))
+        (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) bok btr) (cdr lck))
+          (xa-air-l-finish-guard-blks bok btr bfail) (cons (car vvr)))))))
 
 ;; Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
 ;; exact length `n`: the AIR kind test, then the element count the header stores at +3. The count load runs on
@@ -7773,8 +7775,9 @@
 ;; Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 ;; when the suffix is not a decimal count.
 (def xa-air-l-vn-mk (kind ns)
-  (let ((n (xa-air-l-parse-uint ns)))
-    (if (null n) nil (cons kind n))))
+  (if (xa-vecn-sym-suffix-p ns)
+    (cons kind nil)
+    (let ((n (xa-air-l-parse-uint ns))) (if (null n) nil (cons kind n)))))
 
 ;; Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
 ;; `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
@@ -7809,6 +7812,7 @@
     ((equal pt "f64") (list '__xa_b_f64p var-sym))
     ((equal pt "str") (list '__xa_b_stringp var-sym))
     ((equal pt "sym") (list '__xa_b_symbolp var-sym))
+    ((xa-sym-lit-p pt) (xa-sym-guard-ast var-sym (xa-sym-lit-name pt)))
     ((equal pt "pair") (list '__xa_b_pairp var-sym))
     ((equal pt "list") (list 'or (list '__xa_b_null var-sym) (list '__xa_b_pairp var-sym)))
     ((equal pt "fn") (list '__xa_b_functionp var-sym))
@@ -7831,15 +7835,14 @@
 (def xa-air-l-cmod-struct-guard-nonopt (var-sym pt cmod)
   (cond
     ((not (stringp pt)) nil)
+    ((xa-sym-lit-p pt) (xa-sym-guard-ast var-sym (xa-sym-lit-name pt)))
     ((not (null (xa-air-l-vn-spec pt)))
      ;; `"vecn:<N>"` reuses the plain-vec + exact-length pair of `"tup:<N>"`; a typed vector checks its own
      ;; element-kind predicate and then the element count `len` reads from the header.
      (let ((sp (xa-air-l-vn-spec pt)))
        (if (equal (car sp) "vec")
-         (list 'and (list '__xa_plain_vec_p var-sym)
-               (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) (cdr sp)))
-         (list 'and (xa-air-l-cmod-prim-guard-expr var-sym (car sp))
-               (list '__xa_b_fx= (list '__xa_b_len var-sym) (cdr sp))))))
+         (xa-vecn-guard-and-len (list '__xa_plain_vec_p var-sym) (list '__xa_b_vec-len var-sym) (cdr sp))
+         (xa-vecn-guard-and-len (xa-air-l-cmod-prim-guard-expr var-sym (car sp)) (list '__xa_b_len var-sym) (cdr sp)))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n)
@@ -8027,7 +8030,8 @@
     body
     (let* ((p (car rparams))
            (pt (car rptypes))
-           (g (xa-air-l-cmod-struct-guard-expr p pt cmod))
+           (g0 (xa-air-l-cmod-struct-guard-expr p pt cmod))
+           (g (xa-vecn-join-guard g0 (xa-vecn-param-len-guard p pt (cdr rparams) (cdr rptypes))))
            (nbody (if (null g)
                     body
                     (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
@@ -8089,6 +8093,7 @@
     ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec")) nil)
     ((equal tc 1) "i64")
     ((not (null (xa-air-l-vn-spec tc))) nil)
+    ((xa-sym-lit-p tc) nil)
     ((stringp tc)
      (if (or (and (fx>= (len tc) 7) (equal (sub tc 0 7) "struct:"))
              (and (fx>= (len tc) 4) (equal (sub tc 0 4) "adt:"))
@@ -8147,7 +8152,10 @@
     ((not (null (xa-air-l-vn-spec pt)))
      ;; A plain `"vecn:<N>"` is exactly a `tup` check; a typed one keeps its element kind in the descriptor.
      (let ((sp (xa-air-l-vn-spec pt)))
-       (if (equal (car sp) "vec") (list 'tup (cdr sp)) (list 'tvec (car sp) (cdr sp)))))
+       (cond
+         ((equal (car sp) "vec") (list 'tup (cdr sp)))
+         ((null (cdr sp)) (xa-air-l-cmod-guard-kind-str (car sp)))
+         (t (list 'tvec (car sp) (cdr sp))))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n) nil (list 'tup n))))
@@ -8227,7 +8235,8 @@
             (ptypes (if (null fthit) nil (car (cdr fthit))))
             (rtype (if (null fthit) 0 (cdr (cdr fthit))))
             (sguard (xa-air-l-cmod-struct-ret-guard rtype cmod))
-            (guard-p (xa-air-l-cmod-has-struct-param-p ptypes cmod))
+            (symret (if (null sguard) (xa-air-l-cmod-struct-guard-expr '__air_ret rtype cmod) nil))
+            (guard-p (or (not (null symret)) (xa-air-l-cmod-has-struct-param-p ptypes cmod)))
             (rename-p (and guard-p (xa-air-l-cmod-any-reserved-param-p oparams0)))
             (params0 (if rename-p (xa-air-l-cmod-guard-fresh-params oparams0 0 nil) oparams0))
             (body1 (if rename-p
@@ -8237,10 +8246,11 @@
             (tr (if traced-p (xa-maybe-trace-fn fname params0 body1 cmod) (cons params0 body1)))
             (use-params (car tr))
             (body3 (cdr tr))
+            (body3r (xa-vecn-wrap-ret-guards body3 rtype symret use-params ptypes cmod))
             (body4 (if (not guard-p)
-                     body3
+                     body3r
                      (let ((rp (xa-air-l-cmod-rev-param-types use-params ptypes nil nil)))
-                       (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))))
+                       (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) body3r cmod))))
             (body (xa-air-l-strip-contracts body4))
             (allowbig (xa-air-l-cmod-raw-i64-ctor-p fname rtype obody1 cmod))
             (pr (xa-air-l-cmod-collect-params use-params ptypes allowbig (map) nil)))
@@ -8284,7 +8294,7 @@
                      (kst (xa-append-fast (if guard-p (xa-air-l-cmod-raw-struct-params use-params ptypes cmod nil) nil)
                             (xa-air-l-cmod-uniq-params fname use-params cmod)))
                      (sgi (if (and guard-p (not traced-p))
-                            (list body3 use-params ptypes (xa-air-l-cmod-param-descs use-params ptypes cmod nil))
+                            (list body3r use-params ptypes (xa-air-l-cmod-param-descs use-params ptypes cmod nil))
                             nil)))
                 (xa-air-ok
                   (list fname (nth 0 pinfo) 1 (cdr cr) body nil
@@ -9599,7 +9609,7 @@
       (equal nm "xa-cli-main")))
 
 ;; A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
-;; wraps the body (def field 12, `(body3 use-params ptypes sdescs)`, present only for struct-guarded definitions).
+;; wraps the body (def field 12, `(body3r use-params ptypes sdescs)`, present only for struct-guarded definitions).
 (def xa-air-l-cw-guards (d)
   (let ((sg (if (fx> (xa-list-len d) 12) (nth 12 d) nil)))
     (if (null sg)
@@ -9715,17 +9725,10 @@
                    (t acc))))
       (xa-air-l-cw-dropped-kst (cdr rnames) (cdr cg) (if (pairp proofs) (cdr proofs) nil) nacc))))
 
-;; Parameter types with each dropped struct parameter's type replaced by untyped `0`.
-(def xa-air-l-cw-drop-types (pts drops acc)
-  (if (null pts)
-    (reverse acc)
-    (xa-air-l-cw-drop-types (cdr pts) (if (pairp drops) (cdr drops) nil)
-      (cons (if (and (pairp drops) (car drops)) 0 (car pts)) acc))))
-
-;; Rebuild a body from struct guard info `(body3 use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
+;; Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
 ;; leaving out the struct guards of the dropped parameters.
 (def xa-air-l-cw-rewrap-body (sgi drops cmod)
-  (let ((rp (xa-air-l-cmod-rev-param-types (nth 1 sgi) (xa-air-l-cw-drop-types (nth 2 sgi) drops nil) nil nil)))
+  (let ((rp (xa-air-l-cmod-rev-param-types (nth 1 sgi) (xa-vecn-cw-drop-types (nth 2 sgi) drops nil) nil nil)))
     (xa-air-l-strip-contracts (xa-air-l-cmod-wrap-param-guards-rev (car rp) (cdr rp) (nth 0 sgi) cmod))))
 
 ;; True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.

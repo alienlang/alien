@@ -6,6 +6,10 @@
 #error "The browser bridge requires wasm32"
 #endif
 
+#ifndef AM_WASM_HAS_PROFILES
+#error "The browser bridge requires the profile-aware mobile core"
+#endif
+
 #define AM_WASM_EXPORT(name) __attribute__((export_name(#name)))
 #define AM_WASM_PAGE_BYTES 65536U
 
@@ -41,6 +45,8 @@ typedef struct {
  * to the same core headers as the linked traversals. */
 _Static_assert(AM_MAX_TREE_DEPTH == 256 && AM_MAX_CALL_DEPTH == 256 && AM_AMST_MAX_DEPTH == 64,
                "Re-audit Wasm stack bounds after changing core depth limits");
+_Static_assert(AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2,
+               "Web profile IDs are part of the wire ABI");
 _Static_assert(sizeof(AmWasmOut) == 32, "AmWasmOut size");
 _Static_assert(offsetof(AmWasmOut, status) == 0, "status offset");
 _Static_assert(offsetof(AmWasmOut, flags) == 4, "flags offset");
@@ -80,17 +86,6 @@ static size_t tier_pages(uint32_t tier) {
     static const uint8_t pages[] = {23, 59, 116};
 #endif
     return pages[tier];
-}
-
-/* The profile registry can land ahead of the runtime entry point. The build
- * probes both. Never downgrade a profile the linked core cannot enforce. */
-static bool profile_supported(uint32_t profile) {
-#ifdef AM_WASM_HAS_PROFILES
-    return profile == AM_PROFILE_LEGACY_V1 || profile == AM_PROFILE_WAVE3_V1 ||
-           profile == AM_PROFILE_UI_V1;
-#else
-    return profile == 0U;
-#endif
 }
 
 static int32_t finish(int32_t status) {
@@ -144,7 +139,7 @@ AM_WASM_EXPORT(am_wasm_init)
 int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier) {
     if (app != NULL) return AM_ERR_BUSY;
     const AmSlabConfig *cfg = tier_config(tier);
-    if (!profile_supported(profile) || cfg == NULL) return AM_ERR_INVALID;
+    if (!am_profile_valid(profile) || cfg == NULL) return AM_ERR_INVALID;
     out = (AmWasmOut){0};
 
     /* Reserve all staging in one grow. Fit a full AMMR batch and fill the
@@ -165,11 +160,7 @@ int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier) {
         return finish(AM_ERR_OOM);
     }
     void *slab = (void *)(uintptr_t)base;
-#ifdef AM_WASM_HAS_PROFILES
     app = am_app_init_with_config_profile(profile, policy_mask, slab, slab_bytes, cfg);
-#else
-    app = am_app_init_with_config(policy_mask, slab, slab_bytes, cfg);
-#endif
     if (app == NULL) return finish(AM_ERR_OOM);
     /* Tokens are opaque. Start above 32 bits so a truncated host token cannot
      * accidentally work for all ordinary turns. */

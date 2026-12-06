@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T12 Feature 4: a fixnum never satisfies a singleton symbol guard.
+(def opaque ((x any)) -> any x)
+(def ack ((m 'ok)) -> i64 1)
+(def main () -> i64 (ack (opaque 42)))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -257,13 +257,26 @@ pub fn xaf_emit_inline_args(src: Val, items: Val, col: Val, acc: Val) -> Val {
     }
 }
 
+/// Compute the ending column of the final line of a rendered string that starts at `start-col`.
+// local
+fn xaf_last_line_col(s: String, start_col: i64) -> i64 {
+    let nl = xaf_find_last_nl(s, al_wrap((s.len() - 1)));
+    if (nl < 0) {
+        al_wrap((start_col + s.len()))
+    } else {
+        al_wrap((al_wrap((s.len() - nl)) - 1))
+    }
+}
+
 /// Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline.
 pub fn xaf_emit_defun_hdr(src: Val, hdr: Val, col: Val, hdr_col: Val) -> Val {
     if hdr.is_none() {
         ""
     } else {
         let hs = xaf_emit_inline_args(src, hdr, hdr_col, None);
-        if (!hs.is_none()) {
+        if ((!hs.is_none()) &&
+            ((al_wrap((hdr_col + hs.len())) <= 88) ||
+                (!(al_eq(al_vec_get_or(xaf_item_node(head(hdr)), 7, None), sym("t12-ret")))))) {
             hs
         } else {
             let hcol = al_wrap((col + 2));
@@ -432,11 +445,7 @@ fn xaf_emit_list_defun(src: Val, hd_s: Val, hn: Val, args: Val, trail: Val, col:
     };
     let ps_sep = (if al_truthy(&(nm_ml)) { concat("\n", xaf_spaces(ps_col)) } else { " " });
     let ps_s = xaf_emit_item_body(src, head(tail(args)), ps_col);
-    let hdr_col = if al_truthy(&(xaf_has_nl(ps_s))) {
-        al_wrap((col + 2))
-    } else {
-        al_wrap((al_wrap((ps_col + ps_s.len())) + 1))
-    };
+    let hdr_col = al_wrap((xaf_last_line_col(ps_s, ps_col) + 1));
     let hdr_s = xaf_emit_defun_hdr(src, hdr, col, hdr_col);
     let b_s = xaf_emit_lines_loop(src, body, al_wrap((col + 2)), None);
     xaf_emit_close(concat("(", hd_s, " ", nm_s, ps_sep, ps_s, hdr_s, "\n", b_s), trail, al_wrap((col + 2)))
@@ -459,15 +468,16 @@ fn xaf_emit_list_mvlet(src: Val, hd_s: Val, hn: Val, args: Val, trail: Val, col:
     xaf_emit_close(concat(hdr, b_s), trail, al_wrap((col + 2)))
 }
 
-/// Pretty-print a general call list inline when <= 80 cols, else with one arg per line.
+/// Pretty-print a general call list inline when within budget (88 cols for tagged type-position singleton unions, 80 otherwise), else one arg per line.
 // local
-fn xaf_emit_list_default(src: Val, hd_s: Val, args: Val, trail: Val, col: Val) -> Val {
+fn xaf_emit_list_default(src: Val, nd: Val, hd_s: Val, args: Val, trail: Val, col: Val) -> Val {
+    let budget = (if al_eq(al_vec_get_or(nd, 6, None), sym("type-or")) { 88 } else { 80 });
     let inl = if (trail.is_none() && (!al_truthy(&(xaf_has_nl(hd_s))))) {
         xaf_emit_inline_args(src, args, (col + 1 + hd_s.len()), None)
     } else {
         None
     };
-    if ((!inl.is_none()) && ((col + 2 + hd_s.len() + inl.len()) <= 80)) {
+    if ((!inl.is_none()) && ((col + 2 + hd_s.len() + inl.len()) <= budget)) {
         concat("(", hd_s, inl, ")")
     } else if args.is_none() {
         xaf_emit_close(concat("(", hd_s), trail, al_wrap((col + 2)))
@@ -554,11 +564,7 @@ fn xaf_emit_list_node(src: Val, nd: Val, col: Val) -> Val {
             let (lhdr, lbody) = xaf_skip_lambda_header(tail(args));
             let ps_col = (col + hn.len() + 2);
             let ps_s = xaf_emit_item_body(src, head(args), ps_col);
-            let hdr_col = if al_truthy(&(xaf_has_nl(ps_s))) {
-                al_wrap((col + 2))
-            } else {
-                al_wrap((al_wrap((ps_col + ps_s.len())) + 1))
-            };
+            let hdr_col = al_wrap((xaf_last_line_col(ps_s, ps_col) + 1));
             let hdr_s = xaf_emit_defun_hdr(src, lhdr, col, hdr_col);
             let rest_s = if lbody.is_none() {
                 ""
@@ -607,7 +613,7 @@ fn xaf_emit_list_node(src: Val, nd: Val, col: Val) -> Val {
                 xaf_emit_close(concat("(", hd_s, "\n", xaf_emit_lines_loop(src, args, al_wrap((col + 2)), None)), trail, al_wrap((col + 2)))
             }
         } else {
-            xaf_emit_list_default(src, hd_s, args, trail, col)
+            xaf_emit_list_default(src, nd, hd_s, args, trail, col)
         }
     }
 }
@@ -1120,7 +1126,8 @@ fn xaf_stream_check_loop(src: String, pos: i64, n: i64, ls: i64, b0: HashMap<Val
         } else {
             let nd = xaf_item_node(it);
             if (xaf_list_head_low(nd) == "type") {
-                vec![sym("ok"), next_pos, next_ls]
+                let (chg, _nd2) = xaf_xform_type_decl_node(nd, b0, flags);
+                vec![(if al_truthy(&(chg)) { sym("changed") } else { sym("ok") }), next_pos, next_ls]
             } else {
                 let (chg, _nd2) = xaf_xform_node(nd, b0, flags);
                 vec![(if al_truthy(&(chg)) { sym("changed") } else { sym("ok") }), next_pos, next_ls]
@@ -1144,11 +1151,8 @@ fn xaf_stream_check_loop(src: String, pos: i64, n: i64, ls: i64, b0: HashMap<Val
 fn xaf_format_parsed(src: String, flags: Vec<Val>, items: Val, trail: Val) -> Val {
     let sb_pfx = (&src[0..xaf_shebang_end(src)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let has_uq = xaf_items_have_uq_or_imp_loop(items, None);
-    let init_b = if al_truthy(&(has_uq)) {
-        map_put(HashMap::new(), "__xaf_uq_file__", true)
-    } else {
-        HashMap::new()
-    };
+    let init_b0 = map_put(HashMap::new(), "__xaf_src__", src);
+    let init_b = (if al_truthy(&(has_uq)) { map_put(init_b0, "__xaf_uq_file__", true) } else { init_b0 });
     let (b0, mmods, mexports) = xaf_collect_macros_with_mods(items, init_b);
     if al_truthy(&(al_vec_get_or(flags, 4, None))) {
         let fctx0 = xaf_build_fold_ctx_init(items, None, None);
@@ -1182,6 +1186,32 @@ pub fn xaf_format_checked(src: String, flags: Vec<Val>) -> Val {
     }
 }
 
+/// Re-run formatting up to `rem` times on rewritten output so any Wave-T12 type shifted past 88 cols
+/// by an outer rewrite (such as `let` -> `let*`) wraps in the same call and guarantees fixed-point idempotence.
+// local
+fn xaf_stabilize_out(orig: String, cur: String, flags: Vec<Val>, rem: i64) -> Val {
+    if ((rem <= 0) || al_truthy(&(al_vec_get_or(flags, 5, None)))) {
+        (true, (!(orig == cur)), cur)
+    } else {
+        let res = {
+            let (ok, items, trail) = xaf_parse_cst(cur);
+            if ok.is_none() {
+                vec![sym("err"), items, None]
+            } else {
+                let (fok, chg, out) = xaf_format_parsed(cur, flags, items, trail);
+                vec![fok, chg, out]
+            }
+        };
+        if (al_eq(al_at(res, 0), sym("err")) || (al_at(res, 0)).is_none()) {
+            (None, al_at(res, 1), None)
+        } else if (al_at(res, 1)).is_none() {
+            (true, (!(orig == cur)), cur)
+        } else {
+            xaf_stabilize_out(orig, al_at(res, 2), flags, al_wrap((rem - 1)))
+        }
+    }
+}
+
 /// Run full-file CST formatting inside an arena, deferring `xaf-ref-parse` to syntax-error fallback and rewritten-output validation.
 // local
 fn xaf_format_full(src: String, flags: Vec<Val>) -> Val {
@@ -1201,6 +1231,8 @@ fn xaf_format_full(src: String, flags: Vec<Val>) -> Val {
         } else {
             (None, tail(ref_), None)
         }
+    } else if (al_truthy(&(al_at(res, 0))) && al_truthy(&(al_at(res, 1)))) {
+        xaf_stabilize_out(src, al_at(res, 2), flags, 3)
     } else {
         (al_at(res, 0), al_at(res, 1), al_at(res, 2))
     }
@@ -1238,11 +1270,8 @@ pub fn xaf_format_source(src: String, flags: Vec<Val>) -> Val {
             xaf_format_full(src, flags)
         } else {
             let has_uq = (if al_truthy(&(has_uq0)) { has_uq0 } else { xaf_items_have_uq_or_imp_loop(decls, None) });
-            let init_b0 = if al_truthy(&(has_uq)) {
-                map_put(HashMap::new(), "__xaf_uq_file__", true)
-            } else {
-                HashMap::new()
-            };
+            let init_b00 = map_put(HashMap::new(), "__xaf_src__", src);
+            let init_b0 = (if al_truthy(&(has_uq)) { map_put(init_b00, "__xaf_uq_file__", true) } else { init_b00 });
             let init_b = (if (ldefs.len() > 0) { map_put(init_b0, "__xaf_ldef_set__", ldefs) } else { init_b0 });
             let (b0, _mm, _me) = xaf_collect_macros_with_mods(decls, init_b);
             let res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags);

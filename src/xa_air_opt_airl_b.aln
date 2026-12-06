@@ -30,7 +30,7 @@
         ((fx= c2 101) (equal op "l.eq"))
         ((fx= c2 102) (or (equal op "l.fix.word") (equal op "l.fadd") (equal op "l.fsub")
                           (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
-                          (equal op "l.fma") (equal op "l.fcmp")))
+                          (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fcmp")))
         ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
         ((fx= c2 108) (or (equal op "l.load") (equal op "l.loadx") (equal op "l.load.imm")
                           (equal op "l.lt") (equal op "l.le")))

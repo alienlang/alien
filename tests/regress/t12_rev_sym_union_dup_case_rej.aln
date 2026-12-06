@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 merge review Core-M8 / Tools-M1: the reader folds symbol case, so `'ok` and `'OK` are one and
+;; the same member and `(or 'ok 'OK)` is the same duplicate as `(or 'ok 'ok)`.
+(def f ((x (or 'ok 'OK))) -> i64 1)
+(def main () -> i64 (f 'ok))

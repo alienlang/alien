@@ -720,6 +720,13 @@
                      (b (xaire-req-f64 (nth 1 args) op))
                      (c (xaire-req-f64 (nth 2 args) op)))
            (values t (xaire-mk-f64 (if is-f32 (xaire-f32-fma a b c) (xaire-f64-fma a b c)))))))
+      ("l.fmsub"
+       (xaire-req-min-arity 3 "l.fmsub" args
+         (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op))
+                     (b (xaire-req-f64 (nth 1 args) op))
+                     (c (xaire-req-f64 (nth 2 args) op)))
+           (let ((nb (xaire-f64-neg-bits b)))
+             (values t (xaire-mk-f64 (if is-f32 (xaire-f32-fma a nb c) (xaire-f64-fma a nb c))))))))
       ("l.cvt.i64.f64"
        (xaire-req-min-arity 1 "l.cvt.i64.f64" args
          (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op)))
@@ -788,7 +795,20 @@
     ((= a b) -1)
     (t 0)))
 
-;; Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
+;; Computes single-lane SIMD signed greater-than mask (all-ones bitmask on ordered a > b, 0 otherwise).
+(def xaire-simd-lane-cmpgt ((ety str) (a any) (b any))
+  (cond
+    ((or (equal ety "f64") (equal ety "f32"))
+     (let* ((fa (xaire-simd-lane-to-f64 ety a))
+            (fb (xaire-simd-lane-to-f64 ety b))
+            (gtp (and (f64= fa fa) (f64= fb fb) (f64> fa fb))))
+       (if gtp
+         (if (equal ety "f32") 4294967295 18446744073709551615)
+         0)))
+    ((> a b) -1)
+    (t 0)))
+
+;; Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 (def xaire-simd-map2 ((op str) (ety str) (xs xaae-any-list) (ys xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
   (if (or (null xs) (null ys))
     (reverse acc)
@@ -798,6 +818,7 @@
              (cond
                ((equal op "v.add") (xaire-simd-lane-add ety a b))
                ((equal op "v.mul") (xaire-simd-lane-mul ety a b))
+               ((equal op "v.cmpgt") (xaire-simd-lane-cmpgt ety a b))
                (t (xaire-simd-lane-cmpeq ety a b)))))
       (xaire-simd-map2 op ety (cdr xs) (cdr ys) (cons r acc)))))
 
@@ -1301,7 +1322,7 @@
                                  (values t (xaire-int-wrap iv (xaire-type-bits ety)))))))
                (xaire-finish1 st dsts (xaire-mk-vec ety (xaire-simd-bcast-loop lanes sv nil)) facts))))))
 
-      (("v.add" "v.mul" "v.cmpeq" "v.or")
+      (("v.add" "v.mul" "v.cmpeq" "v.cmpgt" "v.or")
        (if (< (xaire-list-len args) 2)
          (xaire-trap "arity" (cat op " expects 2 vectors"))
          (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))

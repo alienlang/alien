@@ -1542,6 +1542,8 @@ export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtEmit1("sl_", tail(nth(1n, vals)), "l.select", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("fma"))) {
     return xaAirRtEmit1("fm_", extra, "l.fma", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("fmsub"))) {
+    return xaAirRtEmit1("fms_", extra, "l.fmsub", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("s-byte-at"))) {
     return xaAirRtSByteAt(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("s-load-u64"))) {
@@ -2333,6 +2335,10 @@ function xaAirRtStepExprAlu(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtEvalArgs(sym("fma"), "f64", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
   } else if (al_equal(hd, "f32-fma")) {
     return xaAirRtEvalArgs(sym("fma"), "f32", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+  } else if (al_equal(hd, "fmsub")) {
+    return xaAirRtEvalArgs(sym("fmsub"), "f64", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+  } else if (al_equal(hd, "f32-fmsub")) {
+    return xaAirRtEvalArgs(sym("fmsub"), "f32", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
   } else {
     return xaAirRtStepExprMem(hd, form, kstk, st);
   }
@@ -2418,8 +2424,12 @@ function xaAirRtStepExprMem(hd: unknown, form: unknown, kstk: unknown, st: unkno
 function xaAirRtStepExprSimd(hd: unknown, form: unknown, kstk: unknown, st: unknown): unknown {
   if (al_equal(hd, "vload")) {
     return xaAirRtEvalArgs(sym("vload"), xaAirRtParseTy(nth(1n, form)), [nth(2n, form), nth(3n, form)], null, kstk, st);
-  } else if ((al_equal(hd, "vadd") || al_equal(hd, "vmul") || al_equal(hd, "veq") || al_equal(hd, "vor"))) {
-    return xaAirRtEvalArgs(sym("vbin"), (al_equal(hd, "vadd") ? "v.add" : (al_equal(hd, "vmul") ? "v.mul" : (al_equal(hd, "vor") ? "v.or" : "v.cmpeq"))), [nth(1n, form), nth(2n, form)], null, kstk, st);
+  } else if ((al_equal(hd, "vadd") ||
+    al_equal(hd, "vmul") ||
+    al_equal(hd, "veq") ||
+    al_equal(hd, "vgt") ||
+    al_equal(hd, "vor"))) {
+    return xaAirRtEvalArgs(sym("vbin"), (al_equal(hd, "vadd") ? "v.add" : (al_equal(hd, "vmul") ? "v.mul" : (al_equal(hd, "vor") ? "v.or" : (al_equal(hd, "vgt") ? "v.cmpgt" : "v.cmpeq")))), [nth(1n, form), nth(2n, form)], null, kstk, st);
   } else if (al_equal(hd, "vfma")) {
     return xaAirRtEvalArgs(sym("vfma"), null, [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
   } else if (al_equal(hd, "vbcast")) {

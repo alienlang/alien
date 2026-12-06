@@ -2493,6 +2493,7 @@ export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown
     const k24 = xalStFinishDepIfReq(leanBin, tmpDir, xalStPrepDepIfReq(leanBin, tmpDir, usePre), null, usePre);
     const k25 = xalStFinishScannerLiveBypasses(leanBin, tmpDir, xalStPrepScannerLiveBypasses(leanBin, tmpDir, usePre), null, usePre);
     const k26 = xalStFinishT11Intnum(leanBin, tmpDir, xalStPrepT11Intnum(leanBin, tmpDir, usePre), null, usePre);
+    const k27 = xalStFinishT12(leanBin, tmpDir, xalStPrepT12(leanBin, tmpDir, usePre), null, usePre);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -2539,7 +2540,11 @@ export function xalRunSelfTestSerial(leanBin: unknown, tmpDir: unknown): unknown
                                                                                           al_truthy(k21)
                                                                                             ? (
                                                                                               al_truthy(k22)
-                                                                                                ? (al_truthy(k23) ? (al_truthy(k24) ? (al_truthy(k25) ? k26 : null) : null) : null)
+                                                                                                ? (
+                                                                                                  al_truthy(k23)
+                                                                                                    ? (al_truthy(k24) ? (al_truthy(k25) ? (al_truthy(k26) ? k27 : null) : null) : null)
+                                                                                                    : null
+                                                                                                )
                                                                                                 : null
                                                                                             )
                                                                                             : null
@@ -2637,8 +2642,32 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
     const p24 = xalStPrepDepIfReq(leanBin, tmpDir, true);
     const p25 = xalStPrepScannerLiveBypasses(leanBin, tmpDir, true);
     const p26 = xalStPrepT11Intnum(leanBin, tmpDir, true);
+    const p27 = xalStPrepT12(leanBin, tmpDir, true);
     const jobs = xalStCollectJobs(
-      [p9, p8, p3, p12, p16, p19, p20, p21, p22, p26, p15, p4, p7, p17, p6, p2, p5, p13, p18, p24, p25],
+      [
+        p9,
+        p8,
+        p3,
+        p12,
+        p16,
+        p19,
+        p20,
+        p21,
+        p22,
+        p26,
+        p27,
+        p15,
+        p4,
+        p7,
+        p17,
+        p6,
+        p2,
+        p5,
+        p13,
+        p18,
+        p24,
+        p25
+      ],
       null
     );
     const allJobs = xalStPrioritizeJobs(jobs, null, null);
@@ -2668,6 +2697,7 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
     const k24 = xalStFinishDepIfReq(leanBin, tmpDir, p24, resMap, true);
     const k25 = xalStFinishScannerLiveBypasses(leanBin, tmpDir, p25, resMap, true);
     const k26 = xalStFinishT11Intnum(leanBin, tmpDir, p26, resMap, true);
+    const k27 = xalStFinishT12(leanBin, tmpDir, p27, resMap, true);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -2714,7 +2744,11 @@ export function xalRunSelfTestParallel(leanBin: unknown, tmpDir: unknown, njobs:
                                                                                           al_truthy(k21)
                                                                                             ? (
                                                                                               al_truthy(k22)
-                                                                                                ? (al_truthy(k23) ? (al_truthy(k24) ? (al_truthy(k25) ? k26 : null) : null) : null)
+                                                                                                ? (
+                                                                                                  al_truthy(k23)
+                                                                                                    ? (al_truthy(k24) ? (al_truthy(k25) ? (al_truthy(k26) ? k27 : null) : null) : null)
+                                                                                                    : null
+                                                                                                )
                                                                                                 : null
                                                                                             )
                                                                                             : null

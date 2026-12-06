@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 934 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 933 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2592,6 +2592,8 @@ def xa_air_l_rt_builtin_lo(hn):
         return [6, 6, "rt_ffi_scan_copy_json_str", "ffi"]
     elif al_equal(hn, "ffi-parse-i64-to"):
         return [5, 5, "rt_ffi_parse_i64_to", "ffi"]
+    elif al_equal(hn, "ffi-parse-f64-to"):
+        return [5, 5, "rt_ffi_parse_f64_to", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec"):
         return [2, 2, "rt_ffi_read_f64_vec", "ffi"]
     elif al_equal(hn, "ffi-read-f64-vec-into!"):
@@ -3064,14 +3066,19 @@ def xa_air_l_emit_tup_retguard(v, n, bok0, bfail, st):
     trr = xa_air_l_guard_fail_blk("tgtr_", bfail, tail(okr))
     bok = head(okr)
     btr = head(trr)
-    st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr))
-    st2 = xa_air_l_open_blk(head(bl), None, None, st1)
-    vvr = xa_air_l_emit1("tgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2)
-    lnr = xa_air_l_emit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3]], tail(vvr))
-    lck = xa_air_l_emit1("tglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr))
-    __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), bok, btr), tail(lck))
-    __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
-    return cons(head(vvr), __th_2)
+    if (n is None):
+        __th_1 = xa_air_l_emit_plain_vec_guard_br(v, bok, btr, tail(trr))
+        __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
+        return cons(v, __th_2)
+    else:
+        st1 = xa_air_l_emit_plain_vec_guard_br(v, head(bl), btr, tail(trr))
+        st2 = xa_air_l_open_blk(head(bl), None, None, st1)
+        vvr = xa_air_l_emit1("tgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2)
+        lnr = xa_air_l_emit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3]], tail(vvr))
+        lck = xa_air_l_emit1("tglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr))
+        __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), bok, btr), tail(lck))
+        __th_2 = xa_air_l_finish_guard_blks(bok, btr, bfail, __th_1)
+        return cons(head(vvr), __th_2)
 
 # Emit a runtime return guard validating a Wave-T9B length-indexed typed vector (`f64-vec` .. `u8-vec`) of
 # exact length `n`: the AIR kind test, then the element count the header stores at +3. The count load runs on
@@ -9386,11 +9393,14 @@ def xa_air_l_vn_pfx_p(s, p):
 # Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 # when the suffix is not a decimal count.
 def xa_air_l_vn_mk(kind, ns):
-    n = xa_air_l_parse_uint(ns)
-    if (n is None):
-        return None
+    if al_truthy(xa_vecn_sym_suffix_p(ns)):
+        return cons(kind, None)
     else:
-        return cons(kind, n)
+        n = xa_air_l_parse_uint(ns)
+        if (n is None):
+            return None
+        else:
+            return cons(kind, n)
 
 # Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
 # `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
@@ -9431,6 +9441,8 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
         return [sym("__xa_b_stringp"), var_sym]
     elif al_equal(pt, "sym"):
         return [sym("__xa_b_symbolp"), var_sym]
+    elif al_truthy(xa_sym_lit_p(pt)):
+        return xa_sym_guard_ast(var_sym, xa_sym_lit_name(pt))
     elif al_equal(pt, "pair"):
         return [sym("__xa_b_pairp"), var_sym]
     elif al_equal(pt, "list"):
@@ -9468,20 +9480,22 @@ def xa_air_l_cmod_prim_guard_expr(var_sym, pt):
 def xa_air_l_cmod_struct_guard_nonopt(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
+    elif al_truthy(xa_sym_lit_p(pt)):
+        return xa_sym_guard_ast(var_sym, xa_sym_lit_name(pt))
     elif (not (xa_air_l_vn_spec(pt) is None)):
         sp = xa_air_l_vn_spec(pt)
         if al_equal(head(sp), "vec"):
-            return [
-                sym("and"),
+            return xa_vecn_guard_and_len(
                 [sym("__xa_plain_vec_p"), var_sym],
-                [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], tail(sp)]
-            ]
+                [sym("__xa_b_vec-len"), var_sym],
+                tail(sp)
+            )
         else:
-            return [
-                sym("and"),
+            return xa_vecn_guard_and_len(
                 xa_air_l_cmod_prim_guard_expr(var_sym, head(sp)),
-                [sym("__xa_b_fx="), [sym("__xa_b_len"), var_sym], tail(sp)]
-            ]
+                [sym("__xa_b_len"), var_sym],
+                tail(sp)
+            )
     elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
         n = xa_air_l_parse_uint(al_sub(pt, 4, al_len(pt)))
         if (n is None):
@@ -9742,7 +9756,8 @@ def xa_air_l_cmod_wrap_param_guards_rev(rparams: list[Any], rptypes: list[Any], 
     else:
         p = head(rparams)
         pt = head(rptypes)
-        g = xa_air_l_cmod_struct_guard_expr(p, pt, cmod)
+        g0 = xa_air_l_cmod_struct_guard_expr(p, pt, cmod)
+        g = xa_vecn_join_guard(g0, xa_vecn_param_len_guard(p, pt, tail(rparams), tail(rptypes)))
         nbody = (
             body
             if (g is None)
@@ -9851,6 +9866,8 @@ def xa_air_l_cmod_type_sym_name(tc, allowbig):
         return "i64"
     elif (not (xa_air_l_vn_spec(tc) is None)):
         return None
+    elif al_truthy(xa_sym_lit_p(tc)):
+        return None
     elif stringp(tc):
         if (((al_len(tc) >= 7) and al_equal(al_sub(tc, 0, 7), "struct:")) or
             ((al_len(tc) >= 4) and al_equal(al_sub(tc, 0, 4), "adt:")) or
@@ -9918,6 +9935,8 @@ def xa_air_l_cmod_struct_ret_guard_nonopt(pt, cmod):
         sp = xa_air_l_vn_spec(pt)
         if al_equal(head(sp), "vec"):
             return [sym("tup"), tail(sp)]
+        elif (tail(sp) is None):
+            return xa_air_l_cmod_guard_kind_str(head(sp))
         else:
             return [sym("tvec"), head(sp), tail(sp)]
     elif ((al_len(pt) >= 5) and al_equal(al_sub(pt, 0, 4), "tup:")):
@@ -10018,7 +10037,8 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
         ptypes = (None if (fthit is None) else head(tail(fthit)))
         rtype = (0 if (fthit is None) else tail(tail(fthit)))
         sguard = xa_air_l_cmod_struct_ret_guard(rtype, cmod)
-        guard_p = xa_air_l_cmod_has_struct_param_p(ptypes, cmod)
+        symret = (xa_air_l_cmod_struct_guard_expr(sym("__air_ret"), rtype, cmod) if (sguard is None) else None)
+        guard_p = (True if (not (symret is None)) else xa_air_l_cmod_has_struct_param_p(ptypes, cmod))
         rename_p = (xa_air_l_cmod_any_reserved_param_p(oparams0) if al_truthy(guard_p) else None)
         params0 = (xa_air_l_cmod_guard_fresh_params(oparams0, 0, None) if al_truthy(rename_p) else oparams0)
         body1 = (
@@ -10034,12 +10054,13 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
         )
         use_params = head(tr)
         body3 = tail(tr)
+        body3r = xa_vecn_wrap_ret_guards(body3, rtype, symret, use_params, ptypes, cmod)
         body4 = (
-            body3
+            body3r
             if (not al_truthy(guard_p))
             else (
                 lambda rp:
-                    xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
+                    xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), body3r, cmod)
             )(xa_air_l_cmod_rev_param_types(use_params, ptypes, None, None))
         )
         body = xa_air_l_strip_contracts(body4)
@@ -10092,7 +10113,7 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
                     xa_air_l_cmod_uniq_params(fname, use_params, cmod)
                 )
                 sgi = (
-                    [body3, use_params, ptypes, xa_air_l_cmod_param_descs(use_params, ptypes, cmod, None)]
+                    [body3r, use_params, ptypes, xa_air_l_cmod_param_descs(use_params, ptypes, cmod, None)]
                     if (al_truthy(guard_p) and (not al_truthy(traced_p)))
                     else None
                 )
@@ -11789,7 +11810,7 @@ def xa_air_l_cw_hook_name_p(nm: str) -> bool:
     )
 
 # A definition's parameter guard kinds: scalar `h.check` kinds, plus struct kinds for parameters whose struct guard
-# wraps the body (def field 12, `(body3 use-params ptypes sdescs)`, present only for struct-guarded definitions).
+# wraps the body (def field 12, `(body3r use-params ptypes sdescs)`, present only for struct-guarded definitions).
 def xa_air_l_cw_guards(d):
     sg = (nth(12, d) if (xa_list_len(d) > 12) else None)
     if (sg is None):
@@ -11938,17 +11959,10 @@ def xa_air_l_cw_dropped_kst(rnames, cg, proofs, acc):
         nacc = (cons([pn, 104, pl], acc) if numberp(pl) else (cons([pn, sym("opt"), oknd], acc) if (not (oknd is None)) else acc))
         return xa_air_l_cw_dropped_kst(tail(rnames), tail(cg), (tail(proofs) if pairp(proofs) else None), nacc)
 
-# Parameter types with each dropped struct parameter's type replaced by untyped `0`.
-def xa_air_l_cw_drop_types(pts, drops, acc):
-    if (pts is None):
-        return reverse(acc)
-    else:
-        return xa_air_l_cw_drop_types(tail(pts), (tail(drops) if pairp(drops) else None), cons((0 if (pairp(drops) and al_truthy(head(drops))) else head(pts)), acc))
-
-# Rebuild a body from struct guard info `(body3 use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
+# Rebuild a body from struct guard info `(body3r use-params ptypes sdescs)` exactly as `xa-air-l-cmod-build-def` does,
 # leaving out the struct guards of the dropped parameters.
 def xa_air_l_cw_rewrap_body(sgi, drops, cmod):
-    rp = xa_air_l_cmod_rev_param_types(nth(1, sgi), xa_air_l_cw_drop_types(nth(2, sgi), drops, None), None, None)
+    rp = xa_air_l_cmod_rev_param_types(nth(1, sgi), xa_vecn_cw_drop_types(nth(2, sgi), drops, None), None, None)
     return xa_air_l_strip_contracts(xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), nth(0, sgi), cmod))
 
 # True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.

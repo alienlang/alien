@@ -3929,6 +3929,7 @@ xao_run_self_test_in(TmpDir) ->
             ),
             (BadVer =:= nil orelse BadVer =:= [])
         end,
+        xao_st_test_t12(Laws, TmpDir),
         xao_st_finish_lean_chain(Chain, Certs)
     ),
     Ms = xao_format_ms((sys_time_ns() - T0)),

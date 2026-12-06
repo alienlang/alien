@@ -1,1 +1,1 @@
-COMPILE-ERROR: Type error in bad: argument to acct-bal expected struct:acct, got vec
+COMPILE-ERROR: Type error: vec-set cannot mutate or forge struct/ADT value of type acct
