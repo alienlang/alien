@@ -3956,8 +3956,7 @@ fn xa_acr_reactor_uring_entry_routines() -> Val {
 /// +272 spin credit, +288/+296 cancel tickets taken/drained, +304 stalled-owner mark (drained ticket + 1),
 /// +312 close drain requested, +320..+376 and +4064..+4088 completion I/O (src/xa_acr_uring_pbuf.aln),
 /// +384 first queue block (229 entries, ending at +4064).
-// local
-fn xa_acr_reactor_uring_routines() -> Val {
+pub fn xa_acr_reactor_uring_routines() -> Val {
     xa_acr_reactor_concat(
         vec![
             xa_acr_reactor_uring_setup_routines(),
@@ -3974,8 +3973,7 @@ fn xa_acr_reactor_uring_routines() -> Val {
 }
 
 /// Return the close-release routines: a ring owner's multishot poll pins its socket until that owner runs the cancel.
-// local
-fn xa_acr_reactor_close_routines() -> Val {
+pub fn xa_acr_reactor_close_routines() -> Val {
     vec![
         vec![
             sym("routine"),

@@ -20,7 +20,7 @@
 ;;; dedicated OS thread per authenticated connection, exactly as in the stock runtime.
 
 ;; Return additional static .data forms for distributed node diagnostics and ALNODE02 handshake labels.
-(def- xa-acr-reactor-node-data-forms ()
+(def xa-acr-reactor-node-data-forms ()
   '((data "acr_d_node_msg_cookie" "string" "node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n")
     (data "acr_d_node_msg_net_err" "string" "ACR node network error\n")
     (data "acr_d_node_msg_no_peer" "string" "send: no node-connect connection to the destination node\n")
@@ -1453,7 +1453,7 @@
     ))
 
 ;; Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
-(def- xa-acr-reactor-node-routines ()
+(def xa-acr-reactor-node-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-node-hs-routines)
       (xa-acr-reactor-node-dial-routines)

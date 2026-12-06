@@ -1228,8 +1228,7 @@ function xaAcrReactorUnixWriteRoutines(): unknown {
 }
 
 /** Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins. */
-// local
-function xaAcrReactorUnixRoutines(): unknown {
+export function xaAcrReactorUnixRoutines(): unknown {
   return xaAcrReactorConcat(
     [
       xaAcrReactorUnixListenRoutines(),
@@ -3324,8 +3323,7 @@ function xaAcrReactorTcpSendfileRoutines(): unknown {
 }
 
 /** Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives. */
-// local
-function xaAcrReactorTcpRoutines(): unknown {
+export function xaAcrReactorTcpRoutines(): unknown {
   return xaAcrReactorConcat(
     [
       xaAcrReactorTcpTableRoutines(),
@@ -4765,8 +4763,7 @@ function xaAcrReactorV6UdpIoRoutines(): unknown {
 }
 
 /** Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP. */
-// local
-function xaAcrReactorV6UdpRoutines(): unknown {
+export function xaAcrReactorV6UdpRoutines(): unknown {
   return xaAcrReactorConcat(
     [
       xaAcrReactorV6ParseRoutines(),

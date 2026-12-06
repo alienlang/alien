@@ -4467,8 +4467,7 @@ function xaAcrReactorCorePublishRoutines(): unknown {
 }
 
 /** Return Alien-S v2 routines shared by the sharded reactor threads. */
-// local
-function xaAcrReactorCoreRoutines(): unknown {
+export function xaAcrReactorCoreRoutines(): unknown {
   return xaAcrReactorConcat(
     [
       xaAcrReactorCoreShardRoutines(),
@@ -4487,8 +4486,7 @@ function xaAcrReactorCoreRoutines(): unknown {
 }
 
 /** Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order). */
-// local
-function xaAcrReactorWaitRoutines(): unknown {
+export function xaAcrReactorWaitRoutines(): unknown {
   return [
     [
       sym("routine"),

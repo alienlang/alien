@@ -3683,7 +3683,6 @@ function xaAcrReactorUringEntryRoutines() {
  * +312 close drain requested, +320..+376 and +4064..+4088 completion I/O (src/xa_acr_uring_pbuf.aln),
  * +384 first queue block (229 entries, ending at +4064).
  */
-// local
 function xaAcrReactorUringRoutines() {
   return xaAcrReactorConcat(
     [
@@ -3701,7 +3700,6 @@ function xaAcrReactorUringRoutines() {
 }
 
 /** Return the close-release routines: a ring owner's multishot poll pins its socket until that owner runs the cancel. */
-// local
 function xaAcrReactorCloseRoutines() {
   return [
     [

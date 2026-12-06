@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 11 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([]).
+-export([xa_acr_reactor_uring_routines/0, xa_acr_reactor_close_routines/0]).
 
 %% Emit ring creation, per-shard ring setup, queue reset and deferred ring enable.
 % local
@@ -2282,7 +2282,6 @@ xa_acr_reactor_uring_entry_routines() ->
 %% +272 spin credit, +288/+296 cancel tickets taken/drained, +304 stalled-owner mark (drained ticket + 1),
 %% +312 close drain requested, +320..+376 and +4064..+4088 completion I/O (src/xa_acr_uring_pbuf.aln),
 %% +384 first queue block (229 entries, ending at +4064).
-% local
 xa_acr_reactor_uring_routines() ->
     xa_acr_reactor_concat(
         [
@@ -2299,7 +2298,6 @@ xa_acr_reactor_uring_routines() ->
     ).
 
 %% Return the close-release routines: a ring owner's multishot poll pins its socket until that owner runs the cancel.
-% local
 xa_acr_reactor_close_routines() ->
     [
         [
