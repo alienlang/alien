@@ -110,7 +110,8 @@
     (stem? bool)
     (stopwords? bool))
 
-  ;; Default fast configuration matching SQLite FTS5 unicode61 behavior (no stemming or stopwords).
+  ;; Default fast configuration (no stemming or stopwords). Matches SQLite FTS5 unicode61 on ASCII only: every
+  ;; byte >= 0x80 is a token byte, so non-ASCII punctuation does not split tokens and case folding is ASCII-only.
   (def fts-config-default () -> FtsConfig
     (make-ftsconfig nil nil))
 
@@ -273,6 +274,11 @@
   ;; Average live document length in tokens.
   (def fts-avgdl ((idx FtsIndex)) -> f64
     (ftsindex-avgdl idx))
+
+  ;; Clamp a caller top-k to the live document count (no query returns more), keeping the 2-lane-per-slot
+  ;; heap scratch inside the 33,554,432-lane vector limit (k = 20M used to raise "Vector size out of range").
+  (def- clamp-k ((idx FtsIndex) (k i64)) -> i64
+    (imin k (imin (ftsindex-live-docs idx) 16777216)))
 
   ;; Compute non-zero 40-bit FNV-1a hash of lowercased bytes s[i..end) (matches scan-and-hash).
   (def- hash-lower-slice ((s str) (i i64) (end i64) (h i64)) -> i64
@@ -793,7 +799,7 @@
               (ftsindex-post-off idx) (ftsindex-postings idx) dm1)
             doc-id)))
 
-  ;; Tombstone-delete doc-id in O(1); idempotent if already deleted or out of range.
+  ;; Tombstone-delete doc-id (O(n): copies the tombstones, recomputes norms); idempotent if deleted or out of range.
   (def fts-delete-doc ((idx FtsIndex) (doc-id i64)) -> FtsIndex
     (let ((n (ftsindex-n-docs idx)))
       (if (or (fx< doc-id 0) (fx>= doc-id n) (fx= (u8-vec-ref (ftsindex-deleted idx) doc-id) 1))
@@ -816,13 +822,23 @@
            (base (fts-build (ftsindex-cfg idx) (ftsindex-docs idx))))
       (if (not (ftsindex-has-deleted? idx))
         base
-        (reapply-deletes base (ftsindex-deleted idx) 0 n))))
+        (reapply-deletes base (ftsindex-deleted idx) 0 n 0 0))))
 
-  ;; Re-apply tombstones after compaction so deleted doc_ids stay excluded.
-  (def- reapply-deletes ((idx FtsIndex) (del u8-vec) (i i64) (n i64)) -> FtsIndex
-    (if (fx>= i n)
-      idx
-      (reapply-deletes (if (fx= (u8-vec-ref del i) 1) (fts-delete-doc idx i) idx) del (fx+ i 1) n)))
+  ;; Re-apply all tombstones in one pass (live count, live tokens, then doc norms once): deleting them one by
+  ;; one copied the tombstone vector and recomputed every norm per delete, O(n * deleted).
+  (def- reapply-deletes ((idx FtsIndex) (del u8-vec) (i i64) (n i64) (live i64) (tot i64)) -> FtsIndex
+    (cond
+      ((fx< i n)
+       (if (fx= (u8-vec-ref del i) 1)
+         (reapply-deletes idx del (fx+ i 1) n live tot)
+         (reapply-deletes idx del (fx+ i 1) n (fx+ live 1) (fx+ tot (i32-vec-ref (ftsindex-doc-lens idx) i)))))
+      (t
+       (let ((avg (if (fx> live 0) (f64/ (f64 tot) (f64 live)) 0.0)))
+         (make-ftsindex (ftsindex-cfg idx) n live tot avg (ftsindex-doc-lens idx)
+           (compute-doc-norms (ftsindex-doc-lens idx) n avg) del t (ftsindex-docs idx)
+           (ftsindex-n-terms idx) (ftsindex-term-blob idx) (ftsindex-term-off idx)
+           (ftsindex-ht-hash idx) (ftsindex-ht-tid idx) (ftsindex-ht-mask idx)
+           (ftsindex-post-off idx) (ftsindex-postings idx) (ftsindex-delta-terms idx))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Top-K Min-Heap Extraction (Single Affine !f64-vec, Zero Allocation)
@@ -968,19 +984,18 @@
 
   ;; Execute single-term BM25 top-k search.
   (def- search-single ((idx FtsIndex) (term str) (k i64)) -> (list (pair i64 f64))
-    (let* ((kc (imin k (ftsindex-live-docs idx)))
-           (sl (if (fx<= kc 0) (vec (ftsindex-postings idx) 0 0) (term-postings-vec idx term)))
+    (let* ((sl (term-postings-vec idx term))
            (posts (at sl 0))
            (s (at sl 1))
            (e (at sl 2)))
-      (if (or (fx<= kc 0) (fx>= s e))
+      (if (fx>= s e)
         nil
         (let* ((df (slice-df idx posts s e))
                (idf-k1 (f64* 2.2 (fts-bm25-idf (ftsindex-live-docs idx) df)))
-               ((h !f64-vec) (f64-vec-make (fxshl kc 1) 0.0)))
+               ((h !f64-vec) (f64-vec-make (fxshl k 1) 0.0)))
           (if (ftsindex-has-deleted? idx)
-            (bm25-1-del posts s e (ftsindex-doc-norm idx) (ftsindex-deleted idx) idf-k1 h 0 kc)
-            (bm25-1-fast posts s e (ftsindex-doc-norm idx) idf-k1 h 0 kc))))))
+            (bm25-1-del posts s e (ftsindex-doc-norm idx) (ftsindex-deleted idx) idf-k1 h 0 k)
+            (bm25-1-fast posts s e (ftsindex-doc-norm idx) idf-k1 h 0 k))))))
 
   ;; Binary search in sorted posts[lo..hi) for first index with doc_id >= target.
   (def- bsearch-doc ((posts i64-vec) (lo i64) (hi i64) (target i64)) -> i64
@@ -1137,19 +1152,35 @@
                  (w (f64* 2.2 (fts-bm25-idf (ftsindex-live-docs idx) df))))
             (resolve-slices idx (cdr terms) (cons (make-termslice posts s e w) acc)))))))
 
+  ;; Merge two ascending-by-length TermSlice lists into acc (reversed).
+  (def- merge-slices ((xs (list TermSlice)) (ys (list TermSlice)) (acc (list TermSlice))) -> (list TermSlice)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((fx<= (fx- (termslice-end (car xs)) (termslice-start (car xs)))
+             (fx- (termslice-end (car ys)) (termslice-start (car ys))))
+       (merge-slices (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-slices xs (cdr ys) (cons (car ys) acc)))))
+
   ;; Insert TermSlice x into ascending-by-length list xs.
   (def- insert-slice-sorted ((x TermSlice) (xs (list TermSlice))) -> (list TermSlice)
-    (if (null xs)
-      (list x)
-      (let ((lx (fx- (termslice-end x) (termslice-start x)))
-            (lh (fx- (termslice-end (car xs)) (termslice-start (car xs)))))
-        (if (fx<= lx lh)
-          (cons x xs)
-          (cons (car xs) (insert-slice-sorted x (cdr xs)))))))
+    (if (or (null xs) (fx<= (fx- (termslice-end x) (termslice-start x)) (fx- (termslice-end (car xs)) (termslice-start (car xs)))))
+      (cons x xs)
+      (cons (car xs) (insert-slice-sorted x (cdr xs)))))
 
-  ;; Sort TermSlices by ascending posting list length (rarest term first).
-  (def- sort-slices ((xs (list TermSlice)) (acc (list TermSlice))) -> (list TermSlice)
-    (if (null xs) acc (sort-slices (cdr xs) (insert-slice-sorted (car xs) acc))))
+  ;; Sort TermSlices by ascending posting list length (rarest term first): insertion sort for up to 16 terms,
+  ;; O(m log m) merge sort (alternating split into a and b) for huge AND queries.
+  (def- sort-slices ((xs (list TermSlice)) (a (list TermSlice)) (b (list TermSlice))) -> (list TermSlice)
+    (cond
+      ((and (null a) (null b) (fx<= (len xs) 16)) (isort-slices xs nil))
+      ((and (null xs) (null a)) b)
+      ((and (null xs) (null b)) a)
+      ((null xs) (merge-slices (sort-slices a nil nil) (sort-slices b nil nil) nil))
+      (t (sort-slices (cdr xs) b (cons (car xs) a)))))
+
+  ;; Insertion-sort TermSlices onto acc.
+  (def- isort-slices ((xs (list TermSlice)) (acc (list TermSlice))) -> (list TermSlice)
+    (if (null xs) acc (isort-slices (cdr xs) (insert-slice-sorted (car xs) acc))))
 
   ;; Accumulate BM25 score of one TermSlice into flat score vector + touched-doc list.
   (def- accum-slice ((posts i64-vec) (i i64) (end i64) (w f64) (dnorm f64-vec)
@@ -1215,87 +1246,82 @@
 
   ;; Execute single-term BM25 top-k search directly over an already-resolved TermSlice.
   (def- search-single-slice ((idx FtsIndex) (sl TermSlice) (k i64)) -> (list (pair i64 f64))
-    (let ((kc (imin k (ftsindex-live-docs idx))))
-      (if (fx<= kc 0)
-        nil
-        (let ((posts (termslice-posts sl))
-              (s (termslice-start sl))
-              (e (termslice-end sl))
-              (w (termslice-weight sl))
-              ((h !f64-vec) (f64-vec-make (fxshl kc 1) 0.0)))
-          (if (ftsindex-has-deleted? idx)
-            (bm25-1-del posts s e (ftsindex-doc-norm idx) (ftsindex-deleted idx) w h 0 kc)
-            (bm25-1-fast posts s e (ftsindex-doc-norm idx) w h 0 kc))))))
+    (let ((posts (termslice-posts sl))
+          (s (termslice-start sl))
+          (e (termslice-end sl))
+          (w (termslice-weight sl))
+          ((h !f64-vec) (f64-vec-make (fxshl k 1) 0.0)))
+      (if (ftsindex-has-deleted? idx)
+        (bm25-1-del posts s e (ftsindex-doc-norm idx) (ftsindex-deleted idx) w h 0 k)
+        (bm25-1-fast posts s e (ftsindex-doc-norm idx) w h 0 k))))
 
   ;; Multi-term AND BM25 search over already-normalized terms (no re-normalization/re-stemming).
   (def- fts-search-and-norm ((idx FtsIndex) (norm-terms (list str)) (k i64)) -> (list (pair i64 f64))
-    (let ((kc (imin k (ftsindex-live-docs idx))))
-      (if (fx<= kc 0)
-        nil
-        (let* ((terms (dedup-strs norm-terms (make-map) nil))
-               (m (len terms)))
-          (cond
-            ((fx= m 0) nil)
-            ((fx= m 1) (search-single idx (car terms) kc))
-            (t
-             (let ((slices (resolve-slices idx terms nil)))
-               (if (not (fx= (len slices) m))
-                 nil
-                 (let ((ss (sort-slices slices nil)))
-                   (if (fx= m 2)
-                     (let* ((s0 (car ss))
-                            (s1 (car (cdr ss))))
-                       (bm25-and2-loop (termslice-posts s0) (termslice-start s0) (termslice-end s0) (termslice-weight s0)
-                         (termslice-posts s1) (termslice-start s1) (termslice-end s1) (termslice-weight s1)
-                         (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
-                         (f64-vec-make (fxshl kc 1) 0.0) 0 kc))
-                     (let* ((nd (ftsindex-n-docs idx))
-                            (ac (accum-all-slices ss (ftsindex-doc-norm idx) (ftsindex-deleted idx)
-                                  (ftsindex-has-deleted? idx) (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil)))
-                       (extract-touched-topk (at ac 2) (at ac 0) (at ac 1) m
-                         (f64-vec-make (fxshl kc 1) 0.0) 0 kc))))))))))))
+    (if (or (fx<= k 0) (fx= (ftsindex-live-docs idx) 0))
+      nil
+      (let* ((terms (dedup-strs norm-terms (make-map) nil))
+             (m (len terms)))
+        (cond
+          ((fx= m 0) nil)
+          ((fx= m 1) (search-single idx (car terms) k))
+          (t
+           (let ((slices (resolve-slices idx terms nil)))
+             (if (not (fx= (len slices) m))
+               nil
+               (let ((ss (sort-slices slices nil nil)))
+                 (if (fx= m 2)
+                   (let* ((s0 (car ss))
+                          (s1 (car (cdr ss))))
+                     (bm25-and2-loop (termslice-posts s0) (termslice-start s0) (termslice-end s0) (termslice-weight s0)
+                       (termslice-posts s1) (termslice-start s1) (termslice-end s1) (termslice-weight s1)
+                       (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
+                       (f64-vec-make (fxshl k 1) 0.0) 0 k))
+                   (let* ((nd (ftsindex-n-docs idx))
+                          (ac (accum-all-slices ss (ftsindex-doc-norm idx) (ftsindex-deleted idx)
+                                (ftsindex-has-deleted? idx) (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil)))
+                     (extract-touched-topk (at ac 2) (at ac 0) (at ac 1) m
+                       (f64-vec-make (fxshl k 1) 0.0) 0 k)))))))))))
 
   ;; Multi-term AND BM25 search: document must contain every term in terms.
   (def fts-search-and ((idx FtsIndex) (raw-terms (list str)) (k i64)) -> (list (pair i64 f64))
-    (fts-search-and-norm idx (norm-term-list (ftsindex-cfg idx) raw-terms nil) k))
+    (fts-search-and-norm idx (norm-term-list (ftsindex-cfg idx) raw-terms nil) (clamp-k idx k)))
 
   ;; Multi-term OR BM25 search over already-normalized terms (no re-normalization/re-stemming).
   (def- fts-search-or-norm ((idx FtsIndex) (norm-terms (list str)) (k i64)) -> (list (pair i64 f64))
-    (let ((kc (imin k (ftsindex-live-docs idx))))
-      (if (fx<= kc 0)
-        nil
-        (let* ((terms (dedup-strs norm-terms (make-map) nil))
-               (slices (resolve-slices idx terms nil))
-               (m (len slices)))
-          (cond
-            ((fx= m 0) nil)
-            ((fx= m 1) (search-single-slice idx (car slices) kc))
-            ((fx= m 2)
-             (let* ((s0 (car slices))
-                    (s1 (car (cdr slices))))
-               (bm25-or2-loop (termslice-posts s0) (termslice-start s0) (termslice-end s0) (termslice-weight s0)
-                 (termslice-posts s1) (termslice-start s1) (termslice-end s1) (termslice-weight s1)
-                 (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
-                 (f64-vec-make (fxshl kc 1) 0.0) 0 kc)))
-            ((fx= m 3)
-             (let* ((s0 (car slices))
-                    (s1 (car (cdr slices)))
-                    (s2 (car (cdr (cdr slices)))))
-               (bm25-or3-loop (termslice-posts s0) (termslice-start s0) (termslice-end s0) (termslice-weight s0)
-                 (termslice-posts s1) (termslice-start s1) (termslice-end s1) (termslice-weight s1)
-                 (termslice-posts s2) (termslice-start s2) (termslice-end s2) (termslice-weight s2)
-                 (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
-                 (f64-vec-make (fxshl kc 1) 0.0) 0 kc)))
-            (t
-             (let* ((nd (ftsindex-n-docs idx))
-                    (ac (accum-all-slices slices (ftsindex-doc-norm idx) (ftsindex-deleted idx)
-                          (ftsindex-has-deleted? idx) (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil)))
-               (extract-touched-topk (at ac 2) (at ac 0) (at ac 1) 1
-                 (f64-vec-make (fxshl kc 1) 0.0) 0 kc))))))))
+    (if (or (fx<= k 0) (fx= (ftsindex-live-docs idx) 0))
+      nil
+      (let* ((terms (dedup-strs norm-terms (make-map) nil))
+             (slices (resolve-slices idx terms nil))
+             (m (len slices)))
+        (cond
+          ((fx= m 0) nil)
+          ((fx= m 1) (search-single-slice idx (car slices) k))
+          ((fx= m 2)
+           (let* ((s0 (car slices))
+                  (s1 (car (cdr slices))))
+             (bm25-or2-loop (termslice-posts s0) (termslice-start s0) (termslice-end s0) (termslice-weight s0)
+               (termslice-posts s1) (termslice-start s1) (termslice-end s1) (termslice-weight s1)
+               (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
+               (f64-vec-make (fxshl k 1) 0.0) 0 k)))
+          ((fx= m 3)
+           (let* ((s0 (car slices))
+                  (s1 (car (cdr slices)))
+                  (s2 (car (cdr (cdr slices)))))
+             (bm25-or3-loop (termslice-posts s0) (termslice-start s0) (termslice-end s0) (termslice-weight s0)
+               (termslice-posts s1) (termslice-start s1) (termslice-end s1) (termslice-weight s1)
+               (termslice-posts s2) (termslice-start s2) (termslice-end s2) (termslice-weight s2)
+               (ftsindex-doc-norm idx) (ftsindex-deleted idx) (ftsindex-has-deleted? idx)
+               (f64-vec-make (fxshl k 1) 0.0) 0 k)))
+          (t
+           (let* ((nd (ftsindex-n-docs idx))
+                  (ac (accum-all-slices slices (ftsindex-doc-norm idx) (ftsindex-deleted idx)
+                        (ftsindex-has-deleted? idx) (f64-vec-make nd 0.0) (i32-vec-make nd 0) nil)))
+             (extract-touched-topk (at ac 2) (at ac 0) (at ac 1) 1
+               (f64-vec-make (fxshl k 1) 0.0) 0 k)))))))
 
   ;; Multi-term OR BM25 search: document matches if it contains any term in terms.
   (def fts-search-or ((idx FtsIndex) (raw-terms (list str)) (k i64)) -> (list (pair i64 f64))
-    (fts-search-or-norm idx (norm-term-list (ftsindex-cfg idx) raw-terms nil) k))
+    (fts-search-or-norm idx (norm-term-list (ftsindex-cfg idx) raw-terms nil) (clamp-k idx k)))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Prefix Search, Exact Phrase Search & Unified Query Parser (fts-search-bm25)
@@ -1332,7 +1358,7 @@
                     0 (ftsindex-n-terms idx) pref plen nil))
                (dm (ftsindex-delta-terms idx))
                (all (if (fx= (len dm) 0) b (scan-prefix-delta (map-keys dm) pref plen b))))
-          (fts-search-or-norm idx all k)))))
+          (fts-search-or-norm idx all (clamp-k idx k))))))
 
   ;; True when phrase tokens ps match the leading elements of doc tokens ds.
   (def- phrase-prefix-match? ((ps (list str)) (ds (list str))) -> bool
@@ -1350,8 +1376,12 @@
       ((phrase-prefix-match? ps ds) t)
       (t (phrase-in-toks? ps (cdr ds)))))
 
-  ;; Filter candidate (doc_id . score) list to documents containing the exact phrase tokens.
-  (def- filter-phrase-cands ((idx FtsIndex) (ptoks (list str)) (cands (list (pair i64 f64)))
+  ;; True when every phrase token list in pts occurs contiguously in doc tokens ds.
+  (def- all-phrases-in-toks? ((pts (list (list str))) (ds (list str))) -> bool
+    (or (null pts) (and (phrase-in-toks? (car pts) ds) (all-phrases-in-toks? (cdr pts) ds))))
+
+  ;; Keep candidates (score order) whose text holds every phrase in pts, stopping after k matches.
+  (def- filter-phrase-cands ((idx FtsIndex) (pts (list (list str))) (cands (list (pair i64 f64)))
                              (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (or (null cands) (fx<= k 0))
       (reverse acc)
@@ -1359,19 +1389,21 @@
              (d (car c))
              (docs (ftsindex-docs idx)))
         (if (and (fx>= d 0) (fx< d (len docs))
-                 (phrase-in-toks? ptoks (fts-tokenize (ftsindex-cfg idx) (vec-ref docs d))))
-          (filter-phrase-cands idx ptoks (cdr cands) (fx- k 1) (cons c acc))
-          (filter-phrase-cands idx ptoks (cdr cands) k acc)))))
+                 (all-phrases-in-toks? pts (fts-tokenize (ftsindex-cfg idx) (vec-ref docs d))))
+          (filter-phrase-cands idx pts (cdr cands) (fx- k 1) (cons c acc))
+          (filter-phrase-cands idx pts (cdr cands) k acc)))))
 
-  ;; Exact phrase search: intersects term postings then verifies contiguous token order.
+  ;; Exact phrase search. Postings carry no positions, so every document holding all phrase terms is a
+  ;; candidate: they are verified in score order until k match (a bounded pool dropped real matches).
   (def fts-search-phrase ((idx FtsIndex) (phrase str) (k i64)) -> (list (pair i64 f64))
-    (let ((ptoks (fts-tokenize (ftsindex-cfg idx) phrase)))
+    (let ((ptoks (fts-tokenize (ftsindex-cfg idx) phrase))
+          (kk (clamp-k idx k)))
       (cond
-        ((or (null ptoks) (fx<= k 0)) nil)
-        ((null (cdr ptoks)) (search-single idx (car ptoks) k))
+        ((or (null ptoks) (fx<= kk 0)) nil)
+        ((null (cdr ptoks)) (search-single idx (car ptoks) kk))
         (t
-         (let ((cands (fts-search-and-norm idx ptoks (imax (fx* k 8) 64))))
-           (filter-phrase-cands idx ptoks cands k nil))))))
+         (let ((cands (fts-search-and-norm idx ptoks (clamp-k idx (ftsindex-live-docs idx)))))
+           (filter-phrase-cands idx (list ptoks) cands kk nil))))))
 
   ;; Parse query string into (req-terms, opt-terms, phrases, prefixes).
   (def- parse-query-loop ((q str) (i i64) (n i64)
@@ -1439,14 +1471,12 @@
   ;; Execute mixed required + optional/prefix BM25 query over already-normalized terms.
   (def- search-req-opt-norm ((idx FtsIndex) (req-terms (list str)) (opt-terms (list str)) (k i64))
       -> (list (pair i64 f64))
-    (let* ((kc (imin k (ftsindex-live-docs idx)))
-           (req-u (dedup-strs req-terms (make-map) nil))
+    (let* ((req-u (dedup-strs req-terms (make-map) nil))
            (opt-u (dedup-strs (filter-not-in opt-terms (terms-to-set req-u (make-map)) nil) (make-map) nil))
            (rm (len req-u)))
       (cond
-        ((fx<= kc 0) nil)
-        ((fx= rm 0) (fts-search-or-norm idx opt-u kc))
-        ((null opt-u) (fts-search-and-norm idx req-u kc))
+        ((fx= rm 0) (fts-search-or-norm idx opt-u k))
+        ((null opt-u) (fts-search-and-norm idx req-u k))
         (t
          (let ((req-sl (resolve-slices idx req-u nil)))
            (if (not (fx= (len req-sl) rm))
@@ -1457,7 +1487,7 @@
                     (opt-sl (resolve-slices idx opt-u nil))
                     (scores1 (accum-opt-slices opt-sl (ftsindex-doc-norm idx) (at ac 1) rm (at ac 0))))
                (extract-touched-topk (at ac 2) scores1 (at ac 1) rm
-                 (f64-vec-make (fxshl kc 1) 0.0) 0 kc))))))))
+                 (f64-vec-make (fxshl k 1) 0.0) 0 k))))))))
 
   ;; Unified BM25 search supporting OR, AND (+term), exact phrases ("..."), and prefixes (term*).
   (def fts-search-bm25 ((idx FtsIndex) (query str) (k i64)) -> (list (pair i64 f64))
@@ -1483,7 +1513,7 @@
                   (phr-terms (collect-phrase-terms cfg phrs nil))
                   (req-norm (append (norm-term-list cfg req nil) phr-terms))
                   (opt-norm (append (norm-term-list cfg opt nil) pterms))
-                  (pool (if (null phrs) k (imax (fx* k 8) 64)))
+                  (pool (clamp-k idx (if (null phrs) k (ftsindex-live-docs idx))))
                   (cands (search-req-opt-norm idx req-norm opt-norm pool)))
              (filter-all-phrases idx phrs cands k)))))))
 
@@ -1505,14 +1535,16 @@
       acc
       (collect-phrase-terms cfg (cdr phrs) (append (fts-tokenize cfg (car phrs)) acc))))
 
-  ;; Filter candidates through every phrase constraint and truncate to top-k.
+  ;; Tokenize every phrase clause.
+  (def- tok-phrases ((cfg FtsConfig) (phrs (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null phrs) (reverse acc) (tok-phrases cfg (cdr phrs) (cons (fts-tokenize cfg (car phrs)) acc))))
+
+  ;; Keep the top-k candidates (score order) that satisfy every phrase constraint.
   (def- filter-all-phrases ((idx FtsIndex) (phrs (list str)) (cands (list (pair i64 f64))) (k i64))
       -> (list (pair i64 f64))
     (if (null phrs)
       (take-k cands k nil)
-      (let ((ptoks (fts-tokenize (ftsindex-cfg idx) (car phrs))))
-        (filter-all-phrases idx (cdr phrs)
-          (filter-phrase-cands idx ptoks cands (imax (fx* k 8) 64) nil) k))))
+      (filter-phrase-cands idx (tok-phrases (ftsindex-cfg idx) phrs nil) cands k nil)))
 
   ;; Take at most k items from xs preserving order.
   (def- take-k ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
@@ -1685,15 +1717,17 @@
            (res/Err (dbt/DbErrCorruptCkpt "afts: invalid doc length"))
            (dec-doc-lens s (cdr pr) end (fx+ i 1) n (i32-vec-set dl i (car pr))))))))
 
-  ;; Decode n deleted flags into u8-vec and return (tuple del has-deleted? live-count).
-  (def- dec-deleted ((s str) (pos i64) (i i64) (n i64) (del !u8-vec) (any-del? bool) (live-acc i64))
-      -> (tuple u8-vec bool i64)
-    (if (fx>= i n)
-      (vec del any-del? live-acc)
-      (let ((b (byte s (fx+ pos i))))
-        (dec-deleted s pos (fx+ i 1) n (u8-vec-set del i (if (fx= b 0) 0 1))
-          (or any-del? (not (fx= b 0)))
-          (if (fx= b 0) (fx+ live-acc 1) live-acc)))))
+  ;; Decode n deleted flags into u8-vec as Ok (del . has-deleted?). lv and tk count down the header's live docs and
+  ;; live tokens (doc-lens of non-deleted docs); both must reach exactly 0 or the header misstates the index.
+  (def- dec-deleted ((s str) (pos i64) (i i64) (n i64) (del !u8-vec) (any-del? bool) (dl i32-vec) (lv i64) (tk i64))
+      -> (res/Result (pair u8-vec bool) dbt/DbErr)
+    (cond
+      ((fx< i n)
+       (let ((live? (fx= (byte s (fx+ pos i)) 0)))
+         (dec-deleted s pos (fx+ i 1) n (u8-vec-set del i (if live? 0 1)) (or any-del? (not live?)) dl
+           (if live? (fx- lv 1) lv) (if live? (fx- tk (i32-vec-ref dl i)) tk))))
+      ((and (fx= lv 0) (fx= tk 0)) (res/Ok (cons del any-del?)))
+      (t (res/Err (dbt/DbErrCorruptCkpt "afts: header live counts disagree with tombstones")))))
 
   ;; Decode df delta-varint postings for one term, validating doc_id monotonicity, bounds, and tf.
   (def- dec-term-posts ((s str) (pos i64) (end i64) (rem i64) (nd i64)
@@ -1815,50 +1849,50 @@
            (nd (bytes-u32-at s 12))
            (live (bytes-u32-at s 16))
            (nt (bytes-u32-at s 20))
-           (tot-lo (bytes-u32-at s 24))
-           (tot-hi (bytes-u32-at s 28))
+           (tot (bytes-i64-at s 24))
            (cfg (make-ftsconfig (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0)))))
       (cond
         ((not (fx= (fxand flags 7) flags))
          (res/Err (dbt/DbErrCorruptCkpt "afts: unknown header flags")))
         ((fx= (fxand flags 4) 0)
          (res/Err (dbt/DbErrCorruptCkpt "afts: missing doc texts flag")))
-        ((fx>= tot-hi 268435456)
-         (res/Err (dbt/DbErrCorruptCkpt "afts: total-tokens out of 61-bit range")))
-        ((or (fx> nd body-len) (fx> nt body-len) (fx> live nd)
-             (fx> (fx+ 32 (fxshl nd 1)) body-len))
+        ;; tot is a raw i64: a BigInt (beyond +-2^60, INT64_MIN included) crashed the fx< below ("Expected integer").
+        ((or (not (fixnump tot)) (fx< tot 0) (fx> nd body-len) (fx> nt body-len) (fx> live nd)
+             (fx> (fx+ (fx+ 32 (fx* nd 3)) (fxshl nt 1)) body-len))
          (res/Err (dbt/DbErrCorruptCkpt "afts: header counts exceed payload")))
+        ;; Fail closed before sizing vectors past the 33,554,432-lane limit (the hash table is 2 * (nt + 1)).
+        ((or (fx> nd 33554432) (fx>= nt 16777216))
+         (res/Err (dbt/DbErrCorruptCkpt "afts: header counts exceed index limits")))
         (t
-         (let ((tot (fxor tot-lo (fxshl tot-hi 32))))
-           (match (dec-doc-lens s 32 body-len 0 nd (i32-vec-make nd 0))
-             ((res/Err e) (res/Err e))
-             ((res/Ok dlpr)
-              (let ((dl (car dlpr))
-                    (p1 (cdr dlpr)))
-                (if (fx> nd (fx- body-len p1))
-                  (res/Err (dbt/DbErrCorruptCkpt "afts: truncated tombstones"))
-                  (let* ((deltr (dec-deleted s p1 0 nd (u8-vec-make nd 0) nil 0))
-                         (ht-cap (next-pow2 (imax 16 (fx* (fx+ nt 1) 2)) 16))
-                         (mask (fx- ht-cap 1)))
-                    (if (not (fx= (at deltr 2) live))
-                      (res/Err (dbt/DbErrCorruptCkpt "afts: live-docs mismatch"))
-                      (match (dec-all-terms s (fx+ p1 nd) body-len 0 nt nd 0 0
-                               (strbuf-new 256) (i32-vec-make (fx+ nt 1) 0)
-                               (i32-vec-make (fx+ nt 1) 0) nil 0
-                               (i64-vec-make ht-cap 0) (i32-vec-make ht-cap 0) mask)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok tr)
-                         (match (dec-docs s (at tr 6) body-len 0 nd nil)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok dpr)
-                            (if (not (fx= (cdr dpr) body-len))
-                              (res/Err (dbt/DbErrCorruptCkpt "afts: trailing bytes"))
-                              (let* ((avgdl (if (fx> live 0) (f64/ (f64 tot) (f64 live)) 0.0))
-                                     (dnorm (compute-doc-norms dl nd avgdl)))
-                                (res/Ok (make-ftsindex cfg nd live tot avgdl dl dnorm
-                                          (at deltr 0) (at deltr 1) (car dpr)
-                                          nt (at tr 0) (at tr 1) (at tr 4) (at tr 5) mask
-                                          (at tr 2) (at tr 3) (make-map))))))))))))))))))))
+         (match (dec-doc-lens s 32 body-len 0 nd (i32-vec-make nd 0))
+           ((res/Err e) (res/Err e))
+           ((res/Ok dlpr)
+            (let ((dl (car dlpr))
+                  (p1 (cdr dlpr)))
+              (if (fx> nd (fx- body-len p1))
+                (res/Err (dbt/DbErrCorruptCkpt "afts: truncated tombstones"))
+                (match (dec-deleted s p1 0 nd (u8-vec-make nd 0) nil dl live tot)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok delpr)
+                   (let* ((ht-cap (next-pow2 (imax 16 (fx* (fx+ nt 1) 2)) 16))
+                          (mask (fx- ht-cap 1)))
+                     (match (dec-all-terms s (fx+ p1 nd) body-len 0 nt nd 0 0
+                              (strbuf-new 256) (i32-vec-make (fx+ nt 1) 0)
+                              (i32-vec-make (fx+ nt 1) 0) nil 0
+                              (i64-vec-make ht-cap 0) (i32-vec-make ht-cap 0) mask)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok tr)
+                        (match (dec-docs s (at tr 6) body-len 0 nd nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok dpr)
+                           (if (not (fx= (cdr dpr) body-len))
+                             (res/Err (dbt/DbErrCorruptCkpt "afts: trailing bytes"))
+                             (let* ((avgdl (if (fx> live 0) (f64/ (f64 tot) (f64 live)) 0.0))
+                                    (dnorm (compute-doc-norms dl nd avgdl)))
+                               (res/Ok (make-ftsindex cfg nd live tot avgdl dl dnorm
+                                         (car delpr) (cdr delpr) (car dpr)
+                                         nt (at tr 0) (at tr 1) (at tr 4) (at tr 5) mask
+                                         (at tr 2) (at tr 3) (make-map))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 9. Hybrid Vector + BM25 Reciprocal Rank Fusion (RRF) & DbSnap Filtering
@@ -1903,10 +1937,9 @@
       nil
       (let* ((m1 (rrf-accum vec-res 1 w-vec rrf-k (make-map)))
              (m2 (rrf-accum fts-res 1 w-fts rrf-k m1))
-             (kc (imin k (len m2))))
-        (if (fx<= kc 0)
-          nil
-          (rrf-topk-loop (map-keys m2) m2 (f64-vec-make (fxshl kc 1) 0.0) 0 kc)))))
+             (ks (map-keys m2))
+             (kk (imin k (len ks))))
+        (rrf-topk-loop ks m2 (f64-vec-make (fxshl kk 1) 0.0) 0 kk))))
 
   ;; Hybrid HNSW Vector + FTS BM25 Reciprocal Rank Fusion search.
   (def fts-hybrid-rrf ((fts FtsIndex) (hnsw vec/HnswIndex) (q-text str) (q-vec f32-vec)
@@ -1914,7 +1947,7 @@
       -> (list (pair i64 f64))
     (if (or (fx<= k 0) (not (rrf-params-valid? rrf-k w-vec w-fts)))
       nil
-      (let* ((pool (imax (fx* k 4) 40))
+      (let* ((pool (imax (fx* (imin k 4194304) 4) 40))
              (vres (vec/hnsw-search hnsw q-vec pool ef-search))
              (fres (fts-search-bm25 fts q-text pool)))
         (rrf-fuse vres fres k rrf-k w-vec w-fts))))
@@ -1925,7 +1958,7 @@
       -> (list (pair i64 f64))
     (if (or (fx<= k 0) (not (rrf-params-valid? rrf-k w-vec w-fts)))
       nil
-      (let* ((pool (imax (fx* k 4) 40))
+      (let* ((pool (imax (fx* (imin k 4194304) 4) 40))
              (vres (vec/flat-vec-search flat q-vec pool))
              (fres (fts-search-bm25 fts q-text pool)))
         (rrf-fuse vres fres k rrf-k w-vec w-fts))))
@@ -1954,7 +1987,7 @@
         ((res/Err _e) nil)
         ((res/Ok td)
          (let* ((rows (st/tabledata-rows td))
-                (pool (imax (fx* k 8) 64))
+                (pool (imax (fx* (imin k 2097152) 8) 64))
                 (pk-pred (lambda ((nid i64))
                            (let ((r (get rows nid)))
                              (if (null r) nil (pred r)))))
