@@ -159,6 +159,7 @@ pub fn xac_compiler_modules() -> XacStrlist {
         "xa_comp_modscope.aln",
         "xa_comp_word.aln",
         "xa_comp_aead_x64.aln",
+        "xa_comp_aead_a64.aln",
         "xa_dwarf_cfi.aln",
         "xa_dwarf.aln",
         "xa_dwarf_obj.aln",
