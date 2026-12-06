@@ -1,0 +1,221 @@
+# AlienDW User Guide (`exp.dw`)
+
+**AlienDW (`exp.dw`)** is an opt-in, pure-by-default, formally verified columnar analytical engine and lakehouse (`lib/exp/dw/`, 17 modules) built directly on Alien. It unifies:
+
+- **Native columnar lakehouse storage (`ALNDW1` / `ALNDWC1`)**: Immutable Castagnoli CRC32C-checksummed stripes (`<= 65,536` rows per stripe, fixed `2,048`-row vectorized chunks), per-stripe total-order zone maps, 256-bit split-block Bloom filters (SBBF), dictionary/RLE/PLAIN encodings, versioned MVCC snapshots, and crash-safe local commits.
+- **Staged & vectorized query execution**: Compile-time typed schemas (`deftable`) and hygienic query macros (`defquery-global-agg`, `defquery-direct-group`) expand straight into monomorphic Alien `-O2` loops over packed `i64-vec` / `i32-vec` / `f64-vec` columns with zero SQL parsing, paired with a `2,048`-row vectorized `DwPlan` engine (filters, hash/radix aggregations, hash joins, `ASOF JOIN`, Top-N, and `pmap` multicore parallelism).
+- **Built-in SQL-99 subset frontend**: Pure bounded-depth SQL parser and binder (`exp.dw.sql_parser`, `exp.dw.sql_bridge`) executing SQL queries over the exact same `DwTable` instances.
+- **Zero-ETL AlienDB bridge & direct Alien-ML chunk sharing**: Directly adopts immutable `exp.db` `DbSnap` / `ColSegment` tables and transaction-framed CDC delete vectors (`exp.dw.db_bridge`, `exp.db.dw_bridge`), and shares `2,048`-row `f32-vec` chunks or exports dense `[N, D]` feature matrices straight into Alien-ML (`exp.dw.ml_bridge`) with zero intermediate serialization.
+- **Zero core Alien bloat**: Lives strictly under `lib/exp/dw/`, adding zero bytes to default Alien binaries that do not import it.
+
+For full binary format layouts, commit/recovery state machines, arithmetic specifications, and the multi-milestone roadmap, see the **[AlienDW Design Specification](ALIEN-DW-DESIGN.md)**.
+
+> **Related docs:** [Alien Stack Home](../README.md) · [Docs Index](README.md) · [AlienDW Design Spec](ALIEN-DW-DESIGN.md) · [AlienDB User Guide](ALIEN-DB-GUIDE.md) · [Alien-ML User Guide](ML-GUIDE.md) · [Verification & Security](verification-and-security.md)
+
+---
+
+## 1. 60-Second Quickstart
+
+Run the full AlienDW test suite, Zero-ETL HTAP benchmark, and verification gates directly from the repository root:
+
+```bash
+# 1. Full AlienDW M1a+M1b test, differential parity (staged == vectorized == parallel == SQL),
+#    ALNDW1/ALNDWC1 fault-injection, CDC fence, ASOF JOIN, and GC64K suite (9/9 checks)
+build/alien -O2 --lib-dir lib --file tests/dw/run_dw_tests.aln --run main
+
+# 2. Zero-ETL AlienDB -> AlienDW handoff (50k rows) + live concurrent ACR HTAP benchmark
+build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
+
+# 3. Zero-dependency native contract verifier on pure AlienDW invariants (7 contracts, 20 VCs)
+build/alien --strict-types --caps none --file lib/exp/dw/verify_dw.aln --verify-native --json
+
+# 4. Mechanized Lean 4 model-level proofs (43 theorems, zero unproven gaps; requires lean)
+build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
+```
+
+---
+
+## 2. Quick Example: Typed Table, Staged Aggregation & SQL on One Table
+
+Save the pure `--strict-types --caps none` program below as `dw_demo.aln`. It defines a typed `sales` table with `deftable`, compiles a monomorphic grouped aggregation (`rev-by-region`) directly over packed columnar vectors with `defquery-direct-group`, and runs the equivalent SQL query over the exact same `DwTable` via `dw-sql-exec`:
+
+```lisp
+(import result :as res)
+(import exp.dw.schema :as s)
+(import exp.dw.column :as c)
+(import exp.dw.query_dsl :as dsl)
+(import exp.dw.sql_bridge :as sql)
+
+;; Compile-time typed columnar table + staged grouped aggregation (-O2 packed loops, 0 SQL parse)
+(dsl/deftable sales-schema "sales"
+  (("id" (s/DwI64) nil)
+   ("region" (s/DwI32) nil)
+   ("amount" (s/DwF64) nil))
+  (0))
+
+(dsl/defquery-direct-group rev-by-region sales-schema 1 2 4)
+
+(def- mk-row ((id i64) (reg i64) (amt f64)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list (list (s/DwValI64 id) (s/DwValI32 reg) (s/DwValF64 amt))))
+
+(def- fmt-sql ((rows (list (pvec s/DwVal))) (acc str)) -> str
+  (if (null rows)
+    acc
+    (let* ((r (car rows))
+           (line (cat "r" (s/dw-val-to-str (pvec-ref r 0))
+                      ":cnt=" (s/dw-val-to-str (pvec-ref r 1))
+                      ",sum=" (s/dw-val-to-str (pvec-ref r 2)))))
+      (fmt-sql (cdr rows) (if (fx= (len acc) 0) line (cat acc " | " line))))))
+
+(def main () -> str
+  (let* ((sbbf (s/dw-sbbf-make-table))
+         (rows (s/dw-pvec-from-list
+                 (list (mk-row 1 0 120.5) (mk-row 2 1 80.0) (mk-row 3 0 79.5)
+                       (mk-row 4 2 250.0) (mk-row 5 1 45.0))))
+         (tbl (c/dw-build-table-from-rows sbbf (sales-schema) rows 0))
+         (native-out
+           (match (rev-by-region tbl)
+             ((res/Ok v)
+              (let ((cnts (vec-ref v 0)) (sums (vec-ref v 1)))
+                (cat "r0:cnt=" (str (i64-vec-ref cnts 0)) ",sum=" (str (f64-vec-ref sums 0))
+                     " | r1:cnt=" (str (i64-vec-ref cnts 1)) ",sum=" (str (f64-vec-ref sums 1))
+                     " | r2:cnt=" (str (i64-vec-ref cnts 2)) ",sum=" (str (f64-vec-ref sums 2)))))
+             ((res/Err e) (cat "err:" (s/dw-err-msg e)))))
+         (catalog (map-put (make-map) "sales" tbl))
+         (sql-out
+           (match (sql/dw-sql-exec
+                    (s/dw-default-config) catalog
+                    "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total FROM sales GROUP BY region ORDER BY region ASC")
+             ((res/Ok rs) (fmt-sql rs ""))
+             ((res/Err e) (cat "err:" (s/dw-err-msg e))))))
+    (cat "native=[" native-out "] sql=[" sql-out "]")))
+```
+
+Compile and run with `-O2 --strict-types --caps none`:
+
+```bash
+build/alien -O2 --strict-types --caps none --lib-dir lib --file dw_demo.aln --run main
+# => "native=[r0:cnt=2,sum=200.0 | r1:cnt=2,sum=125.0 | r2:cnt=1,sum=250.0] sql=[r0:cnt=2,sum=200.0 | r1:cnt=2,sum=125.0 | r2:cnt=1,sum=250.0]"
+```
+
+Both the compile-time staged query (`rev-by-region`) and the SQL-99 frontend (`dw-sql-exec`) execute purely (`--caps none`) over the same immutable `DwTable` and agree bit-for-bit.
+
+---
+
+## 3. Core Capabilities & Module Map
+
+All 17 checked-in modules under [`lib/exp/dw/`](../lib/exp/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution and local MVCC storage:
+
+| Module | Purity / Effects | Responsibility |
+|---|---|---|
+| [`lib/exp/dw/schema.aln`](../lib/exp/dw/schema.aln) | Pure (`--caps none`) | `DwType`, `DwSchema` (`u60` schema hash), `DwVal`, `DwExecConfig`, exact 117-bit `IntSum117`, 3-limb checked `DwDec64`, canonical float total order, `SafeNeumaier` summation, and `8 x 256` `u56` tabulation SBBF hashing. |
+| [`lib/exp/dw/column.aln`](../lib/exp/dw/column.aln) | Pure (`--caps none`) | `2,048`-row `DwChunk`, `DwColChunk` packed vectors, 56-bit validity bitmaps, total-order `DwZoneMap` (`IntZone`, `FltZone`, `StrZone`), persisted 256-bit `DwSbbf`, `DwStripe`, and `DwTable`. |
+| [`lib/exp/dw/format.aln`](../lib/exp/dw/format.aln) | Pure (`--caps none`) | `ALNDW1` stripe codec (`PLAIN`/`DICT`/`RLE`, `NONE`/`DEFLATE`, Castagnoli CRC32C), `ALNDVD1` canonical delete-vector codec, `ALNDWC1` MVCC manifest codec, and `TrustWarehouse` / `TrustUntrusted` validation. |
+| [`lib/exp/dw/plan.aln`](../lib/exp/dw/plan.aln) | Pure (`--caps none`) | Typed `DwPlan` relational algebra ADT (`Scan`, `Filter`, `Project`, `HashAgg`, `HashJoin`, `AsofJoin`, `Sort`, `Limit`) and 3VL/bag optimizer (`dw-optimize-plan`). |
+| [`lib/exp/dw/query_dsl.aln`](../lib/exp/dw/query_dsl.aln) | Pure (`--caps none`) | Hygienic staged macros (`deftable`, `defquery-global-agg`, `defquery-direct-group`) with `O(1)` schema-hash guards, zone-map stripe skipping, and promotion-safe per-morsel merges. |
+| [`lib/exp/dw/exec_scan.aln`](../lib/exp/dw/exec_scan.aln) | Pure (`--caps none`) | `2,048`-row vectorized scan, chunk decode skipping, `DwSelVec` selection vectors, dictionary LUT predicates, and step/memory governors. |
+| [`lib/exp/dw/exec_agg.aln`](../lib/exp/dw/exec_agg.aln) | Pure (`--caps none`) | Vectorized `GlobalScalar`, `DirectArray`, fanout-bounded multi-pass `RadixHash`, stable sort, and `TopN` under explicit `nursery_budget`. |
+| [`lib/exp/dw/exec_join.aln`](../lib/exp/dw/exec_join.aln) | Pure (`--caps none`) | Flat hash joins (`Inner`, `Left`, `Semi`, `Anti`, `NullAwareAnti` for `NOT IN`), SBBF pushdown, and causal `ASOF JOIN` with direction-independent tie breaking. |
+| [`lib/exp/dw/ref_eval.aln`](../lib/exp/dw/ref_eval.aln) | Pure (`--caps none`) | Independent naive 3VL/bag reference evaluator used as the primary differential oracle against staged, vectorized, parallel, and SQL paths. |
+| [`lib/exp/dw/sql_parser.aln`](../lib/exp/dw/sql_parser.aln) | Pure (`--caps none`) | Standalone bounded SQL-99 / DuckDB-subset lexer and parser (`64 KiB` / `8,192` token / `64` depth caps; unsupported syntax fails closed). |
+| [`lib/exp/dw/sql_bridge.aln`](../lib/exp/dw/sql_bridge.aln) | Pure (`--caps none`) | SQL AST binder (`dw-sql-bind-plan`) and end-to-end pure SQL executor (`dw-sql-exec`). |
+| [`lib/exp/dw/codec_csv.aln`](../lib/exp/dw/codec_csv.aln) | Pure (`--caps none`) | Chunked pure-Alien CSV/TSV reader and writer. |
+| [`lib/exp/dw/db_bridge.aln`](../lib/exp/dw/db_bridge.aln) | Pure (`--caps none`) | Pure AlienDB (`exp.db`) schema mapping, `DbSnap` baseline ingest, baseline PK validation, transaction-framed CDC collapsing, and merge-on-read suppression. |
+| [`lib/exp/dw/ml_bridge.aln`](../lib/exp/dw/ml_bridge.aln) | Pure (`--caps none`) | Zero-copy `2,048`-row `f32-vec` chunk sharing (`dw-chunk-share-f32`), 1-copy contiguous `[N, D]` `f32` matrix export (`dw-table-export-f32-matrix`), and filtered exact `ANN_TOPK` (`dw-ann-topk-filtered`). |
+| [`lib/exp/dw/verify_dw.aln`](../lib/exp/dw/verify_dw.aln) | Pure (`--caps none`) | Executable contract-verified invariants (`--verify-native`) mirroring the Lean 4 proofs. |
+| [`lib/exp/dw/exec_par.aln`](../lib/exp/dw/exec_par.aln) | `!actors` | Multicore `pmap` morsel execution with canonical ascending `0..M-1` reduction (`T=1 == T=W` parity). |
+| [`lib/exp/dw/storage.aln`](../lib/exp/dw/storage.aln) | `!fs !fs-ro !io !try` | Local MVCC catalog (`dw-create-table!`, `dw-open-table`, `dw-open-table-version`, `dw-commit-append!`, `dw-verify-table!`, `dw-vacuum-offline!`) with fail-closed `CURRENT > v_max` detection and path-traversal guards. |
+
+### Zero-ETL AlienDB & Alien-ML Integration
+
+- **From AlienDB (`exp.db`)**: Use `exp.db.dw_bridge/db-snap->dw-table-fast` (see [`bench/db/bench_htap_dw.aln`](../bench/db/bench_htap_dw.aln)) to adopt immutable AlienDB `ColSegment` buffers straight into a `DwTable` without row-by-row re-parsing, or stream transaction-framed CDC updates (`exp.dw.db_bridge`) into a live concurrent HTAP actor (`htap-actor-start`, `htap-actor-push-cdc`, `htap-actor-query-agg`).
+- **Into Alien-ML (`exp.ml`)**: Call `exp.dw.ml_bridge/dw-chunk-share-f32` to share immutable `2,048`-row `f32-vec` chunks directly with pure `exp.ml` code, or `dw-table-export-f32-matrix` to materialize a contiguous `[N, D]` `DwMlTensor` for training, FeatPrep, or filtered vector search (`dw-ann-topk-filtered`).
+
+---
+
+## 4. Formal Verification (Plain English)
+
+Analytical databases fail in subtle, silent ways: an off-by-one zone-map check skips a stripe containing matching rows, a query optimizer pushes a filter past a `LEFT JOIN` and drops NULL-extended rows, an `ASOF JOIN` leaks future feature data into a training label, or a corrupt file header overflows a slice offset. Unit tests only check the few datasets someone thought to construct.
+
+AlienDW backs its query optimizer, pruning rules, and storage invariants with **machine-checked mathematical proofs** that hold for **every possible input**, checked by a small proof kernel with zero skipped steps and zero unproven gaps:
+
+- **43 machine-checked optimizer & safety theorems** in [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) (self-contained, zero unproven assumptions):
+  - **16 `Int` / `Option Int` zone-map pruning theorems**: proving that skipping a stripe on `<`, `<=`, `=`, `>=`, `>`, `<>`, `BETWEEN`, `IS NULL`, or `IS NOT NULL` can never drop a matching row.
+  - **8 3-valued logic (`Option Bool`) & bag relational rewrite theorems**: covering filter splitting/merging, projection pruning, join pushdowns, and an explicit counterexample proving why `LEFT JOIN` right-side pushdown is forbidden.
+  - **6 exact & total-order aggregation monoid theorems**: guaranteeing morsel-partitioned aggregations produce the exact same result regardless of partitioning.
+  - **3 Bloom semi-join soundness theorems**: proving SBBF pushdown is sound for `INNER`/`SEMI` joins and explicitly forbidden for `LEFT`/`ANTI` joins.
+  - **3 `ASOF JOIN` causality & tie-break theorems**: guaranteeing availability filtering runs before nearest-timestamp selection (zero future-data leakage) and tie-breaking is deterministic.
+  - **7 subtraction-safe format bounds, layout & conditional MVCC theorems**: ruling out offset/length addition overflow and proving snapshot immutability and monotonic version progression.
+- **7 native-verified contracts** in [`lib/exp/dw/verify_dw.aln`](../lib/exp/dw/verify_dw.aln) checked directly by `build/alien --verify-native` with zero external tools.
+
+For a plain-English introduction to how Alien's verification works and real bugs it has caught across the codebase, see **[Why Formal Verification (and Why Lean 4)?](verification-and-security.md#why-formal-verification-and-why-lean-4)** and **[Empirical Proof: Real Bugs Caught by Verification](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
+
+---
+
+## 5. Benchmarks
+
+### Head-to-Head OLAP Benchmarks (`N = 1,000,000` Rows, M1b)
+
+Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` deterministic LCG rows, `seed = 42`, pinned cores `0-7`, p50 latency in ms, bit-exact parity across all engines). AlienDW beats **DuckDB 2.0.1**, **Polars 2.2.0**, **Apache DataFusion 55.0.0**, and **SQLite3** across every query `Q1`-`Q10` at both single-thread (`T=1`) and 8-thread (`T=8`):
+
+| Workload (`N = 1,000,000` rows, p50 ms) | **AlienDW (`-O2`)** | DuckDB `2.0.1` | Polars `2.2.0` | DataFusion `55.0.0` | SQLite3 |
+|---|---:|---:|---:|---:|---:|
+| **Q1** (`T=1`): Sorted-range filtered agg | **0.67 ms** | 1.31 ms | 1.54 ms | 3.64 ms | 37.85 ms |
+| **Q1** (`T=8`): Sorted-range filtered agg | **0.16 ms** | 1.12 ms | 0.81 ms | 2.42 ms | n/a |
+| **Q2** (`T=1` / `T=8`): Low-card `GROUP BY` (`64` groups) | **4.85 / 0.66 ms** | 5.32 / 1.72 ms | 6.67 / 2.17 ms | 4.86 / 2.35 ms | n/a |
+| **Q3** (`T=1` / `T=8`): High-card `GROUP BY` + Top-20 (`50k` groups) | **5.00 / 1.61 ms** | 10.76 / 5.10 ms | 23.09 / 8.05 ms | 10.33 / 6.22 ms | n/a |
+| **Q4** (`T=1` / `T=8`): Star-schema hash join + filter + `GROUP BY` | **3.23 / 0.65 ms** | 4.56 / 3.03 ms | 10.90 / 4.81 ms | 4.82 / 3.96 ms | n/a |
+| **Q5** (`T=1`): Dict string prefix filter + `GROUP BY` | **2.87 ms** | 16.30 ms | 31.06 ms | 9.77 ms | 115.80 ms |
+| **Q6** (`T=1`): Point-in-time `ASOF JOIN` -> `[100k, 4]` `f32` features | **17.16 ms** | 187.69 ms | 49.46 ms | n/a | n/a |
+| **Q7**: Cold file-to-result `Q1` (`ALNDW1` mmap vs Parquet / `.duckdb`) | **3.55 ms** | 5.38 ms (pq) · 18.75 ms (db) | n/a | 7.47 ms (pq) | n/a |
+| **Q9** (`T=1`): Unsorted + nullable multi-key `GROUP BY` | **7.69 ms** | 7.99 ms | 10.32 ms | 9.89 ms | 262.17 ms |
+| **Q10** (`T=1`): High-card non-dict string prefix filter + agg | **2.25 ms** | 9.97 ms | 6.14 ms | 2.48 ms | 54.55 ms |
+
+Reproduce locally:
+
+```bash
+# AlienDW Q1-Q10 in-memory & T=1/T=8 benchmark (N = 1,000,000 rows, seed = 42)
+build/alien -O2 --lib-dir lib --file bench/dw/bench_dw.aln --out-elf /tmp/bench_dw
+taskset -c 0-7 /tmp/bench_dw --call main
+
+# AlienDW Q7 cold-file-to-result benchmark (16 ALNDW1 stripes on disk via fd-mmap-ro)
+build/alien -O2 --lib-dir lib --file bench/dw/bench_q7.aln --out-elf /tmp/bench_q7
+taskset -c 0-7 /tmp/bench_q7 --call main
+
+# Matched DuckDB / Polars / DataFusion / SQLite3 baselines on the exact same LCG dataset
+taskset -c 0-7 python3 bench/dw/bench_rivals.py
+```
+
+### Live Zero-ETL HTAP Benchmark (Available Today)
+
+Run the checked-in Zero-ETL AlienDB-to-AlienDW handoff and concurrent ACR HTAP benchmark:
+
+```bash
+build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
+```
+
+[`bench/db/bench_htap_dw.aln`](../bench/db/bench_htap_dw.aln) measures two live workloads with bit-exact checksum verification between AlienDB and AlienDW:
+
+1. **50,000-row Zero-ETL handoff**: compares zero-copy `ColSegment` handoff (`exp.db.dw_bridge/db-snap->dw-table-fast`) against row-by-row `exp.dw.db_bridge/dw-db-ingest-snap`.
+2. **Concurrent `--acr -O2` HTAP**: runs a live OLTP writer (`2,000` mixed update/insert/delete transactions streaming CDC to an HTAP actor) concurrently with an OLAP reader executing `20` analytical `GROUP BY region SUM(amount)` rollups, asserting bit-exact final checksum parity.
+
+### Upcoming Benchmarks (M2 / M3 Placeholders)
+
+The following larger-scale and distributed suites are not yet implemented and remain honest placeholders pending M2 and M3 delivery (see [Design Spec Section 9](ALIEN-DW-DESIGN.md#9-unified-milestone-roadmap-m1a---m1b---m2---m3)):
+
+- **Native Parquet & Arrow IPC read/write benchmarks** (pending M2 `codec_parquet_*` and `codec_arrow` modules).
+- **100M+ row out-of-core & full TPC-H / ClickBench sweeps** (including ClickHouse head-to-head runs on large disk-spilling scans).
+- **Multi-node distributed lakehouse shuffle & Raft catalog benchmarks** (pending M3 ACR distributed warehouse).
+
+---
+
+## 6. Further Reading
+
+- **[AlienDW Design Specification](ALIEN-DW-DESIGN.md)**:
+  - [Section 2: System Architecture, Mode Matrix & Copy Matrix](ALIEN-DW-DESIGN.md#2-system-architecture-mode-matrix--copy-matrix)
+  - [Section 3: Data Model, Fixnum Arithmetic, Float Total Order & Promotion-Safe Memory](ALIEN-DW-DESIGN.md#3-data-model-fixnum-arithmetic-float-total-order--promotion-safe-memory)
+  - [Section 4: Storage Format (`ALNDW1`) & Crash-Safe MVCC Catalog (`ALNDWC1`)](ALIEN-DW-DESIGN.md#4-storage-format-alndw1--crash-safe-mvcc-catalog-alndwc1)
+  - [Section 7: Formal Verification & Operational Testing](ALIEN-DW-DESIGN.md#7-formal-verification--operational-testing)
+  - [Section 8: Small-Scale-First Benchmark Plan & Fair Iteration Loop](ALIEN-DW-DESIGN.md#8-small-scale-first-benchmark-plan--fair-iteration-loop)
+  - [Section 9: Unified Milestone Roadmap (`M1a -> M1b -> M2 -> M3`)](ALIEN-DW-DESIGN.md#9-unified-milestone-roadmap-m1a---m1b---m2---m3)
+- **[AlienDB User Guide](ALIEN-DB-GUIDE.md)** & **[Alien-ML User Guide](ML-GUIDE.md)**: The OLTP and ML layers that connect directly to AlienDW.

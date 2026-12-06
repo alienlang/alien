@@ -1,7 +1,7 @@
-# Alien-ML: Experimental Full-Stack Machine Learning Extension (`exp.ml`)
+# Alien-ML: Full-Stack Machine Learning Extension (`exp.ml`)
 
 Status: **Design v3.1 (Converged: Unanimous APPROVE from Opus, Codex, Neon)** (2026-12-03)
-Scope: **Opt-in Experimental Extension** (`lib/exp/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`)
+Scope: **Opt-in Extension** (`lib/exp/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`)
 Core Alien Impact: **Zero bytes added to core compiler (`src/xa_*.aln`), embedded stdlib, or default static ELF64 binaries**
 
 ---
@@ -20,7 +20,7 @@ Modern ML stacks are split across Python (model authoring and orchestration), C+
    - **Compiled C11 CPU backend** (`cpu_emit.aln`, using structured uniform-region work-item coalescing).
 4. **Honest hardware certification boundary**: On GPU-less x86-64 hosts, `ptxas` + `ptx_interp` + `mock_libcuda` verify PTX syntax/resources, emitted-PTX semantics relative to GPU-IR, and CUDA Driver ABI call sequences. They do **not** certify physical silicon accuracy or driver compatibility. **Production CUDA execution support is only claimed after running the suite on a physical NVIDIA GPU (`sm_80+`).**
 
-### 1.1 Experimental Extension & Dependency Policy
+### 1.1 Opt-in Extension & Dependency Policy
 
 - **Zero Core Bloat**: All Alien code lives under `lib/exp/ml/*.aln` (resolved via existing `--lib-dir lib` module lookup, e.g. `(import exp.ml.tensor)` -> `lib/exp/ml/tensor.aln`). Core `src/xa_*.aln`, `tools/*`, embedded stdlib, Stage-2 == Stage-3 fixed point, and `0 sorry` Lean 4 proofs are untouched. Extension modules do not need Stage-0 compliance.
 - **Permitted Extension Dependencies**:
