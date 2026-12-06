@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 56 fns, 15 structs | 17 effectful]
+// [Alien pure view (go) | 69 fns, 15 structs | 24 effectful]
 package acr_h2_conn
 
 // Alien semantics helpers used below
@@ -119,6 +119,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alGet(m map[any]any, k any) any { return m[k] }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -149,7 +150,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_h2_conn
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
 
 // import acr_net as net
 
@@ -311,7 +312,35 @@ func makeH2srvstream(method string, path string, scheme string, authority string
 	return H2SrvStream{Method: method, Path: path, Scheme: scheme, Authority: authority, Headers: headers, BodyChunks: bodyChunks, RecvBytes: recvBytes, Clen: clen, RecvWin: recvWin, RecvConsumed: recvConsumed}
 }
 
-// Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
+// Messages to a pooled per-connection handler worker: run one complete request of stream sid, the
+// coordinator's verdict on a finished job (pooled for reuse), or exit.
+type H2WorkerMsg interface {
+	isH2WorkerMsg()
+}
+
+type H2WkRun struct {
+	Sid int64
+	Method string
+	Path string
+	Scheme string
+	Authority string
+	Headers map[string]string
+	Trailers map[string]string
+	Body string
+}
+
+func (H2WkRun) isH2WorkerMsg() {}
+
+type H2WkPooled struct{}
+
+func (H2WkPooled) isH2WorkerMsg() {}
+
+type H2WkStop struct{}
+
+func (H2WkStop) isH2WorkerMsg() {}
+
+// Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
+// H2SrvWorkerDone reports a clean handler completion; H2SrvWorkerIdleExit asks to retire an idle worker.
 type H2SrvCoordMsg interface {
 	isH2SrvCoordMsg()
 }
@@ -344,11 +373,18 @@ type H2SrvCtlAck struct{}
 
 func (H2SrvCtlAck) isH2SrvCoordMsg() {}
 
-type H2SrvHandlerDone struct {
+type H2SrvWorkerDone struct {
 	Sid int64
+	W AlPid[H2WorkerMsg]
 }
 
-func (H2SrvHandlerDone) isH2SrvCoordMsg() {}
+func (H2SrvWorkerDone) isH2SrvCoordMsg() {}
+
+type H2SrvWorkerIdleExit struct {
+	W AlPid[H2WorkerMsg]
+}
+
+func (H2SrvWorkerIdleExit) isH2SrvCoordMsg() {}
 
 type H2SrvStopConn struct{}
 
@@ -375,6 +411,9 @@ func (H2RdStop) isH2ReaderMsg() {}
 // the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
 // control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
 // received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+// workers maps each live monitored handler worker to its state (0 idle, sid > 0 running stream sid,
+// -sid still running stream sid after the client reset it, srv-retired-tag stopping), idle lists
+// the pooled idle workers, and wsid maps a running stream to its worker.
 type H2SrvState struct {
 	Writer AlPid[H2WriterCmd]
 	Reader AlPid[H2ReaderMsg]
@@ -398,20 +437,14 @@ type H2SrvState struct {
 	CtlPending int64
 	CtlRecv int64
 	RdConsumed int64
+	Workers map[AlPid[H2WorkerMsg]]int64
+	Idle []AlPid[H2WorkerMsg]
+	Wsid map[int64]AlPid[H2WorkerMsg]
 }
 
-func makeH2srvstate(writer AlPid[H2WriterCmd], reader AlPid[H2ReaderMsg], hpack Hpackctx, streams map[int64]H2SrvStream, active map[int64]int64, contSid int64, contChunks []string, contEs bool, connWin int64, connConsumed int64, lastSid int64, peerInitWin int64, peerMaxFrame int64, peerHdrTbl int64, gotSettings bool, maxBody int64, maxStreams int64, buffered int64, bufMax int64, ctlPending int64, ctlRecv int64, rdConsumed int64) H2SrvState {
-	return H2SrvState{Writer: writer, Reader: reader, Hpack: hpack, Streams: streams, Active: active, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnWin: connWin, ConnConsumed: connConsumed, LastSid: lastSid, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerHdrTbl: peerHdrTbl, GotSettings: gotSettings, MaxBody: maxBody, MaxStreams: maxStreams, Buffered: buffered, BufMax: bufMax, CtlPending: ctlPending, CtlRecv: ctlRecv, RdConsumed: rdConsumed}
+func makeH2srvstate(writer AlPid[H2WriterCmd], reader AlPid[H2ReaderMsg], hpack Hpackctx, streams map[int64]H2SrvStream, active map[int64]int64, contSid int64, contChunks []string, contEs bool, connWin int64, connConsumed int64, lastSid int64, peerInitWin int64, peerMaxFrame int64, peerHdrTbl int64, gotSettings bool, maxBody int64, maxStreams int64, buffered int64, bufMax int64, ctlPending int64, ctlRecv int64, rdConsumed int64, workers map[AlPid[H2WorkerMsg]]int64, idle []AlPid[H2WorkerMsg], wsid map[int64]AlPid[H2WorkerMsg]) H2SrvState {
+	return H2SrvState{Writer: writer, Reader: reader, Hpack: hpack, Streams: streams, Active: active, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnWin: connWin, ConnConsumed: connConsumed, LastSid: lastSid, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerHdrTbl: peerHdrTbl, GotSettings: gotSettings, MaxBody: maxBody, MaxStreams: maxStreams, Buffered: buffered, BufMax: bufMax, CtlPending: ctlPending, CtlRecv: ctlRecv, RdConsumed: rdConsumed, Workers: workers, Idle: idle, Wsid: wsid}
 }
-
-// Signal from a handler actor to its watcher that the response was handed to the writer.
-type H2HandlerWatchMsg interface {
-	isH2HandlerWatchMsg()
-}
-
-type H2HandlerFin struct{}
-
-func (H2HandlerFin) isH2HandlerWatchMsg() {}
 
 // Messages handled by the server manager / connection tracker actor.
 type H2SrvMgrMsg interface {
@@ -1167,10 +1200,22 @@ func srvAwaitSlot(ss H2SrvState, ms int64) H2SrvState {
 				_ = kind
 				return srvAwaitSlot(srvApplyWriterEv(ss, sid, kind), ms)
 			}
-			if __xar_v, ok := __xar_m.(H2SrvHandlerDone); ok {
+			if __xar_v, ok := __xar_m.(H2SrvWorkerDone); ok {
 				sid := __xar_v.Sid
 				_ = sid
-				return srvAwaitSlot(h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 2)), ms)
+				w := __xar_v.W
+				_ = w
+				return srvAwaitSlot(srvWorkerDone(ss, sid, w), ms)
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alHas(h2srvstateWorkers(ss), p) {
+					return srvAwaitSlot(srvWorkerDown(ss, p), ms)
+				}
 			}
 			panic("non-exhaustive")
 		}
@@ -1276,5 +1321,188 @@ func h2AcceptLoop(lfd int64, mgr AlPid[H2SrvMgrMsg]) AlSym {
 		}
 		panic("non-exhaustive")
 	}
+}
+
+// Worker state of a worker told to stop (pool full or idle retirement) whose down notice is pending.
+// local
+func srvRetiredTag() int64 {
+	return -1152921504606846976
+}
+
+// Idle workers a connection keeps for reuse: at most 32 and never more than max-streams.
+func srvPoolCap(ss H2SrvState) int64 {
+	return fxMin(32, h2srvstateMaxStreams(ss))
+}
+
+// Most recently pooled idle worker, or nil when none is idle (the caller then spawns a fresh one).
+func srvWorkerTake(ss H2SrvState) *AlPid[H2WorkerMsg] {
+	idle := h2srvstateIdle(ss)
+	if (idle == nil) {
+		return nil
+	} else {
+		return alHead(idle)
+	}
+}
+
+// Record worker w (the pooled head or a freshly spawned one) as running stream sid.
+func srvWorkerAssign(ss H2SrvState, w AlPid[H2WorkerMsg], sid int64) H2SrvState {
+	idle := h2srvstateIdle(ss)
+	return h2srvstateWithWsid(
+		h2srvstateWithWorkers(
+			h2srvstateWithIdle(
+				ss,
+				func() any { if ((!(idle == nil)) && alEqual(alHead(idle), w)) { return alTail(idle) }; return idle }(),
+			),
+			alPut(h2srvstateWorkers(ss), w, sid),
+		),
+		alPut(h2srvstateWsid(ss), sid, w),
+	)
+}
+
+// After a client reset of stream sid, mark its running worker cancelled. As before pooling, the handler
+// runs to completion and keeps its slot (the writer drops its response), but the worker is never reused.
+func srvWorkerCancel(ss H2SrvState, sid int64) H2SrvState {
+	m := h2srvstateWsid(ss)
+	if (!(alHas(m, sid))) {
+		return ss
+	} else {
+		return h2srvstateWithWsid(
+			h2srvstateWithWorkers(ss, alPut(h2srvstateWorkers(ss), alGet(m, sid), alWrap((0 - sid)))),
+			alDel(m, sid),
+		)
+	}
+}
+
+// Tell worker w to exit, keeping it tracked until its down notice arrives.
+// local
+// !caps: !actors
+func srvRetireWorker(ss H2SrvState, w AlPid[H2WorkerMsg]) H2SrvState {
+	send(w, H2WkStop{})
+	return h2srvstateWithWorkers(ss, alPut(h2srvstateWorkers(ss), w, srvRetiredTag()))
+}
+
+// Remove pid p from a worker list.
+// local
+func removePid(xs []AlPid[H2WorkerMsg], p AlPid[H2WorkerMsg], acc []AlPid[H2WorkerMsg]) []AlPid[H2WorkerMsg] {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(xs), p) {
+		return removePid(alTail(xs), p, acc)
+	} else {
+		return removePid(alTail(xs), p, alCons(alHead(xs), acc))
+	}
+}
+
+// A worker finished stream sid cleanly (its response is already queued on the writer): release the
+// handler slot and pool the worker, or stop it past the pool bound or when the stream was reset.
+// !caps: !actors
+func srvWorkerDone(ss H2SrvState, sid int64, w AlPid[H2WorkerMsg]) H2SrvState {
+	workers := h2srvstateWorkers(ss)
+	st := alMapGetOr(workers, w, 0)
+	if (!((st == sid) || (st == alWrap((0 - sid))))) {
+		return ss
+	} else {
+		ss1 := h2srvstateWithWsid(
+			h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 2)),
+			alDel(h2srvstateWsid(ss), sid),
+		)
+		if ((st == sid) && (alLen(h2srvstateIdle(ss1)) < srvPoolCap(ss1))) {
+			send(w, H2WkPooled{})
+			return h2srvstateWithIdle(
+				h2srvstateWithWorkers(ss1, alPut(workers, w, 0)),
+				alCons(w, h2srvstateIdle(ss1)),
+			)
+		} else {
+			return srvRetireWorker(ss1, w)
+		}
+	}
+}
+
+// A monitored worker exited. One still running a stream crashed, so that stream is reset with INTERNAL_ERROR
+// (when still open) and both its open and handler bits are cleared (the writer reports no end for a reset);
+// a cancelled one releases the handler slot of its reset stream; an idle one leaves the pool.
+// !caps: !actors
+func srvWorkerDown(ss H2SrvState, p AlPid[H2WorkerMsg]) H2SrvState {
+	st := alGet(h2srvstateWorkers(ss), p)
+	ss1 := h2srvstateWithWorkers(ss, alDel(h2srvstateWorkers(ss), p))
+	if (st == srvRetiredTag()) {
+		return ss1
+	} else if (st == 0) {
+		return h2srvstateWithIdle(ss1, removePid(h2srvstateIdle(ss1), p, nil))
+	} else if (st > 0) {
+		send(h2srvstateWriter(ss1), H2WResetIfOpen{Sid: st, ErrCode: 2})
+		return h2srvstateWithWsid(
+			h2srvstateWithActive(ss1, activeClear(h2srvstateActive(ss1), st, 3)),
+			alDel(h2srvstateWsid(ss1), st),
+		)
+	} else {
+		return h2srvstateWithActive(ss1, activeClear(h2srvstateActive(ss1), alWrap((0 - st)), 2))
+	}
+}
+
+// An idle worker asked to retire after a long idle spell: stop it while it is still idle (a job
+// already sent to it wins, and the worker serves that job instead).
+// !caps: !actors
+func srvWorkerIdleExit(ss H2SrvState, w AlPid[H2WorkerMsg]) H2SrvState {
+	workers := h2srvstateWorkers(ss)
+	if (alHas(workers, w) && (alGet(workers, w) == 0)) {
+		return srvRetireWorker(h2srvstateWithIdle(ss, removePid(h2srvstateIdle(ss), w, nil)), w)
+	} else {
+		return ss
+	}
+}
+
+// After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
+// stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
+// swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+// !caps: (!io !actors)
+func srvWorkerVerdict(coord AlPid[H2SrvCoordMsg], deadlineNs int64) bool {
+	rem := alWrap(alDiv(alWrap((deadlineNs - sysTimeNs())), 1000000))
+	if (rem <= 0) {
+		return nil
+	} else {
+		__xar_msg := alRecvTimeout(rem) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if _, ok := __xar_m.(H2WkPooled); ok {
+				return true
+			}
+			if _, ok := __xar_m.(H2WkStop); ok {
+				return nil
+			}
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("down")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				if alEqual(p, coord) {
+					return nil
+				}
+			}
+			return srvWorkerVerdict(coord, deadlineNs)
+		}
+	}
+}
+
+// Send a stop to each worker in ws.
+// local
+// !caps: !actors
+func stopWorkerList(ws []AlPid[H2WorkerMsg]) bool {
+	if (ws == nil) {
+		return true
+	} else {
+		send(alHead(ws), H2WkStop{})
+		return stopWorkerList(alTail(ws))
+	}
+}
+
+// Tell every live worker to exit as the connection ends: idle ones exit at once and running ones as soon
+// as their handler returns (the closed writer drops their responses).
+// !caps: !actors
+func srvStopWorkers(ss H2SrvState) bool {
+	return stopWorkerList(mapKeys(h2srvstateWorkers(ss)))
 }
 

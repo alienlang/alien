@@ -980,38 +980,55 @@
   ;; 10. Multiplexed HTTP/2 Server Coordinator & Listener
   ;; ---------------------------------------------------------------------------
 
-  ;; Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
-  ;; crashes and always reports H2SrvHandlerDone so concurrency slots are released exactly when it ends.
-  (def- (spawn-srv-handler !e) ((sid i64) (req H2ReqMap) (handler (fn (H2ReqMap) H2RespMap !e))
-                                (writer (pid H2WriterCmd)) (coord (pid H2SrvCoordMsg))) -> bool (!io !actors !e)
-    (spawn (lambda ()
-      (let* ((wme (self))
-             (hp (spawn (lambda ()
-                   (let* ((resp (funcall handler req))
-                          (status (acr-h2-resp-status resp))
-                          (hdrs (acr-h2-resp-headers resp))
-                          (body (acr-h2-resp-body resp)))
-                     (send writer (H2WSendResp sid status hdrs body))
-                     (send wme (H2HandlerFin))
-                     'done))
-                   nil)))
-        (monitor hp)
-        (recv-match
-          ((H2HandlerFin) nil)
-          ((list 'down p _) :when (equal p hp)
-           (send writer (H2WResetIfOpen sid 2))))
-        (send coord (H2SrvHandlerDone sid))
-        'watched))
-      nil)
-    t)
+  ;; Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
+  ;; worker is free, so a stream's handler slot is released only once its response is queued.
+  (def- (srv-worker-run !e) ((handler (fn (H2ReqMap) H2RespMap !e)) (writer (pid H2WriterCmd))
+                             (coord (pid H2SrvCoordMsg)) (sid i64) (req H2ReqMap)) -> bool (!io !actors !e)
+    (let ((resp (funcall handler req)))
+      (send writer (H2WSendResp sid (acr-h2-resp-status resp) (acr-h2-resp-headers resp) (acr-h2-resp-body resp)))
+      (send coord (H2SrvWorkerDone sid (self)))
+      t))
 
-  ;; Dispatch a complete request on sid to a watched handler and mark the handler live.
+  ;; Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
+  ;; only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
+  ;; or a minute idle (asking first, so a job already sent is still served); stray messages are dropped while idle.
+  (def- (h2-srv-worker-loop !e) ((handler (fn (H2ReqMap) H2RespMap !e)) (writer (pid H2WriterCmd))
+                                 (coord (pid H2SrvCoordMsg)) (retiring bool)) -> sym (!io !actors !e)
+    (recv-match
+      ((H2WkRun sid method path scheme authority headers trailers body)
+       (srv-worker-run handler writer coord sid (make-req-map method path scheme authority headers trailers body))
+       (if (srv-worker-verdict coord (fx+ (sys-time-ns) 10000000000))
+         (h2-srv-worker-loop handler writer coord nil)
+         'stopped))
+      ((H2WkStop) 'stopped)
+      ((list 'down p _) :when (equal p coord) 'orphaned)
+      (_ (h2-srv-worker-loop handler writer coord retiring))
+      ((:after (if retiring 5000 60000))
+       (if retiring
+         'retired
+         (progn
+           (send coord (H2SrvWorkerIdleExit (self)))
+           (h2-srv-worker-loop handler writer coord t))))))
+
+  ;; Spawn a pooled worker, each side monitoring the other; the handler closure is copied once per worker
+  ;; rather than once per stream.
+  (def- (spawn-srv-worker !e) ((handler (fn (H2ReqMap) H2RespMap !e)) (writer (pid H2WriterCmd)))
+                              -> (pid H2WorkerMsg) (!io !actors !e)
+    (let* ((coord (self))
+           ((w (pid H2WorkerMsg))
+            (spawn (lambda () (monitor coord) (h2-srv-worker-loop handler writer coord nil)) nil)))
+      (monitor w)
+      w))
+
+  ;; Dispatch a complete request on sid to an idle pooled worker (spawning one only when none is idle) and
+  ;; mark the handler live.
   (def- (srv-dispatch !e) ((ss H2SrvState) (sid i64) (method str) (path str) (scheme str) (authority str)
                            (headers (map str str)) (trailers (map str str)) (body str)
                            (handler (fn (H2ReqMap) H2RespMap !e))) -> H2SrvState (!io !actors !e)
-    (let ((req (make-req-map method path scheme authority headers trailers body)))
-      (spawn-srv-handler sid req handler (h2srvstate-writer ss) (self))
-      (h2srvstate-with-active (srv-drop-stream ss sid)
+    (let* ((pooled (srv-worker-take ss))
+           (w (if (null pooled) (spawn-srv-worker handler (h2srvstate-writer ss)) pooled)))
+      (send w (H2WkRun sid method path scheme authority headers trailers body))
+      (h2srvstate-with-active (srv-drop-stream (srv-worker-assign ss w sid) sid)
         (active-set (h2srvstate-active ss) sid 2))))
 
   ;; Open a new client stream: refuse past max-streams (counting reset streams whose handlers still
@@ -1201,8 +1218,9 @@
            ((srv-idle-p ss sid) (srv-goaway ss 1 "RST_STREAM on idle stream"))
            (t
             (send writer (H2WCancelStream sid))
-            (h2srvstate-with-active (srv-drop-stream ss sid)
-              (active-clear (h2srvstate-active ss) sid 1)))))
+            (srv-worker-cancel
+              (h2srvstate-with-active (srv-drop-stream ss sid) (active-clear (h2srvstate-active ss) sid 1))
+              sid))))
         ((fx= ftype 7)
          (send writer (H2WStop nil))
          (srv-wake-reader ss)
@@ -1219,26 +1237,35 @@
       ((H2SrvStopConn)
        (send (h2srvstate-writer ss) (H2WGoAwayAndClose (h2srvstate-last-sid ss) 0 "server stopping" nil))
        (srv-wake-reader ss)
+       (srv-stop-workers ss)
        'stopped)
       ((H2SrvInEof)
        (send (h2srvstate-writer ss) (H2WStop nil))
        (srv-wake-reader ss)
+       (srv-stop-workers ss)
        'eof)
       ((H2SrvInErr code detail)
        (send (h2srvstate-writer ss) (H2WGoAwayAndClose (h2srvstate-last-sid ss) code detail nil))
        (srv-wake-reader ss)
+       (srv-stop-workers ss)
        'proto-err)
       ((H2SrvWriterEv sid kind)
        (h2-srv-coord-loop (srv-apply-writer-ev ss sid kind) handler))
       ((H2SrvCtlAck)
        (h2-srv-coord-loop
          (h2srvstate-with-ctl-pending ss (hp/fx-max 0 (fx- (h2srvstate-ctl-pending ss) 1))) handler))
-      ((H2SrvHandlerDone sid)
-       (h2-srv-coord-loop (h2srvstate-with-active ss (active-clear (h2srvstate-active ss) sid 2)) handler))
+      ((H2SrvWorkerDone sid w)
+       (h2-srv-coord-loop (srv-worker-done ss sid w) handler))
+      ((list 'down p _) :when (has (h2srvstate-workers ss) p)
+       (h2-srv-coord-loop (srv-worker-down ss p) handler))
+      ((H2SrvWorkerIdleExit w)
+       (h2-srv-coord-loop (srv-worker-idle-exit ss w) handler))
       ((H2SrvInFrame frame)
        (let ((r (srv-on-frame ss frame handler)))
          (if (null r)
-           'closed
+           (progn
+             (srv-stop-workers ss)
+             'closed)
            (h2-srv-coord-loop (srv-grant-credit r) handler))))))
 
   ;; Run the HTTP/2 server protocol over a connected transport with explicit receive body and
@@ -1274,7 +1301,7 @@
                (h2-srv-coord-loop
                  (make-h2srvstate writer reader (acr-h2-hpack-new 4096) (map) (map) 0 nil nil 65535 0 0
                    65535 16384 4096 nil max-body max-streams
-                   0 (hp/fx-max (acr-h2-max-conn-buffer) max-body) 0 0 0)
+                   0 (hp/fx-max (acr-h2-max-conn-buffer) max-body) 0 0 0 (map) nil (map))
                  handler))))))))
 
   ;; Run the HTTP/2 server protocol over an already-connected pluggable H2Transport (h2c or TLS ALPN h2).

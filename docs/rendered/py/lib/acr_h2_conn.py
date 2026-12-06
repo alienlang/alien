@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 56 fns, 15 structs | 17 effectful]
+# [Alien pure view (python) | 69 fns, 15 structs | 24 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -40,7 +40,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h2_conn
 
-# export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvhandlerdone, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2handlerfin, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2handlerwatchmsg, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
+# export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
 
 import acr_net as net
 
@@ -158,7 +158,31 @@ class AcrH2Conn__H2SrvStream:
     recv_win: int
     recv_consumed: int
 
-# Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
+# Messages to a pooled per-connection handler worker: run one complete request of stream sid, the
+# coordinator's verdict on a finished job (pooled for reuse), or exit.
+@dataclass(frozen=True)
+class AcrH2Conn__H2WkRun:
+    sid: int
+    method: str
+    path: str
+    scheme: str
+    authority: str
+    headers: dict[str, str]
+    trailers: dict[str, str]
+    body: str
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WkPooled:
+    pass
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2WkStop:
+    pass
+
+AcrH2Conn__H2WorkerMsg = AcrH2Conn__H2WkRun | AcrH2Conn__H2WkPooled | AcrH2Conn__H2WkStop
+
+# Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
+# H2SrvWorkerDone reports a clean handler completion; H2SrvWorkerIdleExit asks to retire an idle worker.
 @dataclass(frozen=True)
 class AcrH2Conn__H2SrvInFrame:
     frame: H2frame
@@ -182,14 +206,19 @@ class AcrH2Conn__H2SrvCtlAck:
     pass
 
 @dataclass(frozen=True)
-class AcrH2Conn__H2SrvHandlerDone:
+class AcrH2Conn__H2SrvWorkerDone:
     sid: int
+    w: Pid[AcrH2Conn__H2WorkerMsg]
+
+@dataclass(frozen=True)
+class AcrH2Conn__H2SrvWorkerIdleExit:
+    w: Pid[AcrH2Conn__H2WorkerMsg]
 
 @dataclass(frozen=True)
 class AcrH2Conn__H2SrvStopConn:
     pass
 
-AcrH2Conn__H2SrvCoordMsg = AcrH2Conn__H2SrvInFrame | AcrH2Conn__H2SrvInErr | AcrH2Conn__H2SrvInEof | AcrH2Conn__H2SrvWriterEv | AcrH2Conn__H2SrvCtlAck | AcrH2Conn__H2SrvHandlerDone | AcrH2Conn__H2SrvStopConn
+AcrH2Conn__H2SrvCoordMsg = AcrH2Conn__H2SrvInFrame | AcrH2Conn__H2SrvInErr | AcrH2Conn__H2SrvInEof | AcrH2Conn__H2SrvWriterEv | AcrH2Conn__H2SrvCtlAck | AcrH2Conn__H2SrvWorkerDone | AcrH2Conn__H2SrvWorkerIdleExit | AcrH2Conn__H2SrvStopConn
 
 # Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
 # so a flood cannot grow the coordinator mailbox without limit.
@@ -208,6 +237,9 @@ AcrH2Conn__H2ReaderMsg = AcrH2Conn__H2RdCredit | AcrH2Conn__H2RdStop
 # the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
 # control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
 # received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+# workers maps each live monitored handler worker to its state (0 idle, sid > 0 running stream sid,
+# -sid still running stream sid after the client reset it, srv-retired-tag stopping), idle lists
+# the pooled idle workers, and wsid maps a running stream to its worker.
 @dataclass(frozen=True)
 class AcrH2Conn__H2SrvState:
     writer: Pid[AcrH2Conn__H2WriterCmd]
@@ -232,13 +264,9 @@ class AcrH2Conn__H2SrvState:
     ctl_pending: int
     ctl_recv: int
     rd_consumed: int
-
-# Signal from a handler actor to its watcher that the response was handed to the writer.
-@dataclass(frozen=True)
-class AcrH2Conn__H2HandlerFin:
-    pass
-
-AcrH2Conn__H2HandlerWatchMsg = AcrH2Conn__H2HandlerFin
+    workers: dict[Pid[AcrH2Conn__H2WorkerMsg], int]
+    idle: list[Pid[AcrH2Conn__H2WorkerMsg]]
+    wsid: dict[int, Pid[AcrH2Conn__H2WorkerMsg]]
 
 # Messages handled by the server manager / connection tracker actor.
 @dataclass(frozen=True)
@@ -863,11 +891,10 @@ def acr_h2_conn__srv_await_slot(ss: AcrH2Conn__H2SrvState, ms: int) -> AcrH2Conn
             match __xar_m:
                 case AcrH2Conn__H2SrvWriterEv(sid, kind):
                     return acr_h2_conn__srv_await_slot(acr_h2_conn__srv_apply_writer_ev(ss, sid, kind), ms)
-                case AcrH2Conn__H2SrvHandlerDone(sid):
-                    return acr_h2_conn__srv_await_slot(acr_h2_conn__h2srvstate_with_active(
-                        ss,
-                        acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss), sid, 2)
-                    ), ms)
+                case AcrH2Conn__H2SrvWorkerDone(sid, w):
+                    return acr_h2_conn__srv_await_slot(acr_h2_conn__srv_worker_done(ss, sid, w), ms)
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and (p in acr_h2_conn__h2srvstate_workers(ss))):
+                    return acr_h2_conn__srv_await_slot(acr_h2_conn__srv_worker_down(ss, p), ms)
 
 # Clear any pending CONTINUATION accumulation.
 def acr_h2_conn__srv_clear_cont(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvState:
@@ -960,4 +987,178 @@ def acr_h2_conn__h2_accept_loop(lfd: int, mgr: Pid[AcrH2Conn__H2SrvMgrMsg]) -> s
             case AcrH2Conn__H2AcceptStop():
                 send(mgr, AcrH2Conn__H2MgrAccepterDone())
                 return sym("stopped")
+
+# Worker state of a worker told to stop (pool full or idle retirement) whose down notice is pending.
+# local
+def acr_h2_conn__srv_retired_tag() -> int:
+    return -1152921504606846976
+
+# Idle workers a connection keeps for reuse: at most 32 and never more than max-streams.
+def acr_h2_conn__srv_pool_cap(ss: AcrH2Conn__H2SrvState) -> int:
+    return fx_min(32, acr_h2_conn__h2srvstate_max_streams(ss))
+
+# Most recently pooled idle worker, or nil when none is idle (the caller then spawns a fresh one).
+def acr_h2_conn__srv_worker_take(ss: AcrH2Conn__H2SrvState) -> Pid[AcrH2Conn__H2WorkerMsg] | None:
+    idle = acr_h2_conn__h2srvstate_idle(ss)
+    if (idle is None):
+        return None
+    else:
+        return head(idle)
+
+# Record worker w (the pooled head or a freshly spawned one) as running stream sid.
+def acr_h2_conn__srv_worker_assign(ss: AcrH2Conn__H2SrvState, w: Pid[AcrH2Conn__H2WorkerMsg], sid: int) -> AcrH2Conn__H2SrvState:
+    idle = acr_h2_conn__h2srvstate_idle(ss)
+    return acr_h2_conn__h2srvstate_with_wsid(
+        acr_h2_conn__h2srvstate_with_workers(
+            acr_h2_conn__h2srvstate_with_idle(
+                ss,
+                (tail(idle) if ((not (idle is None)) and al_equal(head(idle), w)) else idle)
+            ),
+            map_put(acr_h2_conn__h2srvstate_workers(ss), w, sid)
+        ),
+        map_put(acr_h2_conn__h2srvstate_wsid(ss), sid, w)
+    )
+
+# After a client reset of stream sid, mark its running worker cancelled. As before pooling, the handler
+# runs to completion and keeps its slot (the writer drops its response), but the worker is never reused.
+def acr_h2_conn__srv_worker_cancel(ss: AcrH2Conn__H2SrvState, sid: int) -> AcrH2Conn__H2SrvState:
+    m = acr_h2_conn__h2srvstate_wsid(ss)
+    if (not (sid in m)):
+        return ss
+    else:
+        return acr_h2_conn__h2srvstate_with_wsid(
+            acr_h2_conn__h2srvstate_with_workers(
+                ss,
+                map_put(acr_h2_conn__h2srvstate_workers(ss), m.get(sid), al_wrap((0 - sid)))
+            ),
+            map_del(m, sid)
+        )
+
+# Tell worker w to exit, keeping it tracked until its down notice arrives.
+# local
+# !caps: !actors
+def acr_h2_conn__srv_retire_worker(ss: AcrH2Conn__H2SrvState, w: Pid[AcrH2Conn__H2WorkerMsg]) -> AcrH2Conn__H2SrvState:
+    send(w, AcrH2Conn__H2WkStop())
+    return acr_h2_conn__h2srvstate_with_workers(
+        ss,
+        map_put(acr_h2_conn__h2srvstate_workers(ss), w, acr_h2_conn__srv_retired_tag())
+    )
+
+# Remove pid p from a worker list.
+# local
+def acr_h2_conn__remove_pid(xs: list[Pid[AcrH2Conn__H2WorkerMsg]], p: Pid[AcrH2Conn__H2WorkerMsg], acc: list[Pid[AcrH2Conn__H2WorkerMsg]]) -> list[Pid[AcrH2Conn__H2WorkerMsg]]:
+    if (xs is None):
+        return reverse(acc)
+    elif al_equal(head(xs), p):
+        return acr_h2_conn__remove_pid(tail(xs), p, acc)
+    else:
+        return acr_h2_conn__remove_pid(tail(xs), p, cons(head(xs), acc))
+
+# A worker finished stream sid cleanly (its response is already queued on the writer): release the
+# handler slot and pool the worker, or stop it past the pool bound or when the stream was reset.
+# !caps: !actors
+def acr_h2_conn__srv_worker_done(ss: AcrH2Conn__H2SrvState, sid: int, w: Pid[AcrH2Conn__H2WorkerMsg]) -> AcrH2Conn__H2SrvState:
+    workers = acr_h2_conn__h2srvstate_workers(ss)
+    st = al_map_get_or(workers, w, 0)
+    if (not (al_num_eq(st, sid) or al_num_eq(st, al_wrap((0 - sid))))):
+        return ss
+    else:
+        ss1 = acr_h2_conn__h2srvstate_with_wsid(
+            acr_h2_conn__h2srvstate_with_active(
+                ss,
+                acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss), sid, 2)
+            ),
+            map_del(acr_h2_conn__h2srvstate_wsid(ss), sid)
+        )
+        if (al_num_eq(st, sid) and
+            (al_len(acr_h2_conn__h2srvstate_idle(ss1)) < acr_h2_conn__srv_pool_cap(ss1))):
+            send(w, AcrH2Conn__H2WkPooled())
+            return acr_h2_conn__h2srvstate_with_idle(
+                acr_h2_conn__h2srvstate_with_workers(ss1, map_put(workers, w, 0)),
+                cons(w, acr_h2_conn__h2srvstate_idle(ss1))
+            )
+        else:
+            return acr_h2_conn__srv_retire_worker(ss1, w)
+
+# A monitored worker exited. One still running a stream crashed, so that stream is reset with INTERNAL_ERROR
+# (when still open) and both its open and handler bits are cleared (the writer reports no end for a reset);
+# a cancelled one releases the handler slot of its reset stream; an idle one leaves the pool.
+# !caps: !actors
+def acr_h2_conn__srv_worker_down(ss: AcrH2Conn__H2SrvState, p: Pid[AcrH2Conn__H2WorkerMsg]) -> AcrH2Conn__H2SrvState:
+    st = acr_h2_conn__h2srvstate_workers(ss).get(p)
+    ss1 = acr_h2_conn__h2srvstate_with_workers(ss, map_del(acr_h2_conn__h2srvstate_workers(ss), p))
+    if al_num_eq(st, acr_h2_conn__srv_retired_tag()):
+        return ss1
+    elif al_num_eq(st, 0):
+        return acr_h2_conn__h2srvstate_with_idle(
+            ss1,
+            acr_h2_conn__remove_pid(acr_h2_conn__h2srvstate_idle(ss1), p, None)
+        )
+    elif (st > 0):
+        send(acr_h2_conn__h2srvstate_writer(ss1), AcrH2Conn__H2WResetIfOpen(st, 2))
+        return acr_h2_conn__h2srvstate_with_wsid(
+            acr_h2_conn__h2srvstate_with_active(
+                ss1,
+                acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss1), st, 3)
+            ),
+            map_del(acr_h2_conn__h2srvstate_wsid(ss1), st)
+        )
+    else:
+        return acr_h2_conn__h2srvstate_with_active(
+            ss1,
+            acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss1), al_wrap((0 - st)), 2)
+        )
+
+# An idle worker asked to retire after a long idle spell: stop it while it is still idle (a job
+# already sent to it wins, and the worker serves that job instead).
+# !caps: !actors
+def acr_h2_conn__srv_worker_idle_exit(ss: AcrH2Conn__H2SrvState, w: Pid[AcrH2Conn__H2WorkerMsg]) -> AcrH2Conn__H2SrvState:
+    workers = acr_h2_conn__h2srvstate_workers(ss)
+    if ((w in workers) and al_num_eq(workers.get(w), 0)):
+        return acr_h2_conn__srv_retire_worker(acr_h2_conn__h2srvstate_with_idle(
+            ss,
+            acr_h2_conn__remove_pid(acr_h2_conn__h2srvstate_idle(ss), w, None)
+        ), w)
+    else:
+        return ss
+
+# After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
+# stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
+# swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
+# !caps: (!io !actors)
+def acr_h2_conn__srv_worker_verdict(coord: Pid[AcrH2Conn__H2SrvCoordMsg], deadline_ns: int) -> bool:
+    rem = al_wrap((al_wrap((deadline_ns - sys_time_ns())) // 1000000))
+    if (rem <= 0):
+        return None
+    else:
+        __xar_msg = recv_timeout(rem)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH2Conn__H2WkPooled():
+                    return True
+                case AcrH2Conn__H2WkStop():
+                    return None
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, coord)):
+                    return None
+                case _:
+                    return acr_h2_conn__srv_worker_verdict(coord, deadline_ns)
+
+# Send a stop to each worker in ws.
+# local
+# !caps: !actors
+def acr_h2_conn__stop_worker_list(ws: list[Pid[AcrH2Conn__H2WorkerMsg]]) -> bool:
+    if (ws is None):
+        return True
+    else:
+        send(head(ws), AcrH2Conn__H2WkStop())
+        return acr_h2_conn__stop_worker_list(tail(ws))
+
+# Tell every live worker to exit as the connection ends: idle ones exit at once and running ones as soon
+# as their handler returns (the closed writer drops their responses).
+# !caps: !actors
+def acr_h2_conn__srv_stop_workers(ss: AcrH2Conn__H2SrvState) -> bool:
+    return acr_h2_conn__stop_worker_list(map_keys(acr_h2_conn__h2srvstate_workers(ss)))
 
