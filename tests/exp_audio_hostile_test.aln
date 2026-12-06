@@ -1,6 +1,7 @@
 ;;; tests/exp_audio_hostile_test.aln -- Hostile-input and mutation-fuzz suite for exp.wav, exp.flac and exp.audio
 ;;; Crafted inputs: huge RIFF/data sizes, floods of zero-size chunks (20000, past the 16384-chunk cap), broken fmt
-;;; chunks, huge STREAMINFO totals and block sizes, a 262M-sample CONSTANT bomb, LPC order 32 in a 16-sample block,
+;;; chunks, huge STREAMINFO totals and block sizes, 262M-sample CONSTANT and FIXED escape-width-0 bombs (the second
+;;; keeps the R61 limit check of the sync scan on structure, not samples), LPC order 32 in a 16-sample block,
 ;;; partition orders that do not divide the block or undercut the predictor, Rice escapes of width 0 and 31 (Rice and
 ;;; Rice2), unary runs past the 32-bit residual limit, wasted bits >= sample bits, reserved codes, negative LPC
 ;;; shifts, samples restored or decorrelated past the stream bit depth, bad CRC-8/CRC-16/MD5, nonzero padding,
@@ -155,18 +156,24 @@
       (make-case "seektable-17-bytes" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 3 t (fill-bytes 17 0))))
       (make-case "streaminfo-not-first" nil (cat "fLaC" (fm/padding-block 4 nil) (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") t)))
       (make-case "streaminfo-block-sizes" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 8 4 0 0 44100 1 16 0 "") t)))
-      (make-case "constant-bomb-262M-samples" nil (stream 16 65535 44100 2 16 0 (bomb-frames 0 2000 nil)))
+      (make-case "constant-bomb-262M-samples" nil
+                 (stream 16 65535 44100 2 16 0 (bomb-frames 0 2000 (bits (list (cons 0 8) (cons 0 16) (cons 0 8) (cons 0 16))) nil)))
+      (make-case "escape0-bomb-262M-samples" nil
+                 (stream 16 65535 44100 2 16 0 (bomb-frames 0 2000 (bits (append (fixed0 0 0 (list (cons 15 4) (cons 0 5)))
+                                                                                  (fixed0 0 0 (list (cons 15 4) (cons 0 5)))))
+                                                            nil)))
       (make-case "empty-input" nil "")
       (make-case "magic-only" nil "fLaC"))))
 
-;; n stereo CONSTANT frames of 65535 samples (code 7, 16-bit size), frame numbers 0.. (2-byte coded numbers past 127).
-(def- bomb-frames ((i i64) (n i64) (acc (list str))) -> (list str)
+;; n stereo frames of 65535 samples (code 7, 16-bit size) with subframe bytes sub, frame numbers 0.. (2-byte coded
+;; numbers past 127).
+(def- bomb-frames ((i i64) (n i64) (sub str) (acc (list str))) -> (list str)
   (if (fx>= i n) (reverse acc)
     (let ((num (if (fx< i 128) (bytes-of (list i)) (bytes-of (list (fxor 192 (fxshr i 6)) (fxor 128 (fxand i 63)))))))
-      (bomb-frames (fx+ i 1) n (cons (frame (let ((h (cat (bytes-of (list 255 248 121 24)) num (bytes-of (list 255 254)))))
-                                              (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
-                                            (bits (list (cons 0 8) (cons 0 16) (cons 0 8) (cons 0 16))))
-                                     acc)))))
+      (bomb-frames (fx+ i 1) n sub (cons (frame (let ((h (cat (bytes-of (list 255 248 121 24)) num (bytes-of (list 255 254)))))
+                                                  (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
+                                                sub)
+                                         acc)))))
 
 ;; A RIFF chunk padded to even length.
 (def- chunk ((id str) (body str)) -> str
