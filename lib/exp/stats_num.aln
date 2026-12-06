@@ -1,7 +1,7 @@
 ;;; Shared numerics for the experimental statistics, optimization, and ML packages.
 (module exp.stats_num
   (import result :as res)
-  (export finite? finite-vector? finite-result abs min-f max-f square matrix-shape? fresh-f64)
+  (export finite? finite-vector? finite-result abs min-f max-f square matrix-shape? fresh-f64 max-abs unit-scale)
 
   ;; Starts an affine f64 buffer with one native zero-fill allocation.
   (def fresh-f64 ((size i64)) -> !f64-vec
@@ -43,4 +43,29 @@
   ;; Validates a nonempty flat matrix without multiplying untrusted dimensions.
   (def matrix-shape? ((v f64-vec) (rows i64) (cols i64)) -> bool
     (let ((n (f64-vec-len v)))
-      (and (fx> rows 0) (fx> cols 0) (fx= (fxmod n cols) 0) (fx= (fx/ n cols) rows)))))
+      (and (fx> rows 0) (fx> cols 0) (fx= (fxmod n cols) 0) (fx= (fx/ n cols) rows))))
+
+  ;; Finds the largest lane magnitude (NaN lanes are skipped; callers validate finiteness separately).
+  (def- max-abs-loop ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((a (abs (f64-vec-ref v i)))) (max-abs-loop v (fx+ i 1) n (if (f64> a best) a best)))))
+
+  ;; Returns the largest absolute lane of v (0.0 for an empty vector).
+  (def max-abs ((v f64-vec)) -> f64
+    (max-abs-loop v 0 (f64-vec-len v) 0.0))
+
+  ;; Accumulates exact power-of-two steps moving v into [1, 2) while keeping |log2 s| <= 1000.
+  (def- unit-scale-loop ((v f64) (s f64) (e i64)) -> f64
+    (cond
+      ((and (f64> v 4294967296.0) (fx> e -968))
+       (unit-scale-loop (f64* v 2.3283064365386963e-10) (f64* s 2.3283064365386963e-10) (fx- e 32)))
+      ((and (f64< v 2.3283064365386963e-10) (fx< e 968))
+       (unit-scale-loop (f64* v 4294967296.0) (f64* s 4294967296.0) (fx+ e 32)))
+      ((and (not (f64< v 2.0)) (fx> e -1000)) (unit-scale-loop (f64* v 0.5) (f64* s 0.5) (fx- e 1)))
+      ((and (f64< v 1.0) (fx< e 1000)) (unit-scale-loop (f64* v 2.0) (f64* s 2.0) (fx+ e 1)))
+      (t s)))
+
+  ;; Returns an exact power of two s with s * m near [1, 2) when the finite magnitude m lies outside
+  ;; [1e-100, 1e100], else 1.0; scale-free statistics multiply their data by s before squaring deviations.
+  (def unit-scale ((m f64)) -> f64
+    (if (and (finite? m) (f64> m 0.0) (or (f64< m 1e-100) (f64> m 1e100))) (unit-scale-loop m 1.0 0) 1.0)))
