@@ -1,0 +1,334 @@
+;;; Pure forward-mode automatic differentiation using dual and hyper-dual arithmetic.
+;;; Scalar operations propagate a nonfinite primal on domain/overflow errors. Drivers return Err.
+(module exp.autodiff
+  (export Dual make-dual dual-val dual-dot HyperDual make-hyperdual hyperdual-v hyperdual-d1 hyperdual-d2 hyperdual-d12
+          AdLimits make-adlimits ad-limits ad-limits-valid? ad-shape?
+          AdJacobian make-adjacobian adjacobian-values adjacobian-jacobian
+          AdJvp adjvp-values adjvp-tangent DualFn DualVecFn HyperFn
+          dual-unary dual-binary hyper-unary hyper-binary
+          dual-add dual-sub dual-mul dual-div dual-neg dual-pow dual-pow-const dual-exp dual-log dual-sqrt
+          dual-sin dual-cos dual-tan dual-tanh dual-sigmoid dual-softplus dual-atan dual-atan2 dual-abs
+          dual-max dual-min dual-hypot
+          hyper-add hyper-sub hyper-mul hyper-div hyper-neg hyper-pow hyper-pow-const hyper-exp hyper-log hyper-sqrt
+          hyper-sin hyper-cos hyper-tan hyper-tanh hyper-sigmoid hyper-softplus hyper-atan hyper-atan2 hyper-abs
+          hyper-max hyper-min hyper-hypot
+          ad-jvp ad-fwd-eval ad-fwd-grad ad-fwd-jacobian ad-hessian ad-hvp)
+  (import result :as res)
+  (import exp.autodiff_rules :as r)
+  (import exp.ml.math_pure :as math)
+
+  (type AdLimits r/AdLimits)
+  (type DualFn (fn ((vec Dual)) Dual))
+  (type DualVecFn (fn ((vec Dual)) (vec Dual)))
+  (type HyperFn (fn ((vec HyperDual)) HyperDual))
+
+  ;; A primal and one directional derivative, with no finite-difference perturbation.
+  (struct Dual (val f64) (dot f64))
+
+  ;; Coefficients of the two independent nilpotents and their mixed product.
+  (struct HyperDual (v f64) (d1 f64) (d2 f64) (d12 f64))
+
+  ;; Row-major dense derivative alongside the primal callback outputs at the same point.
+  (struct AdJacobian (values f64-vec) (jacobian f64-vec))
+
+  ;; Vector-valued primal and its tangent in the supplied direction.
+  (struct AdJvp (values f64-vec) (tangent f64-vec))
+
+  ;; Creates limits; consumers validate every field before using it for allocation.
+  (def make-adlimits ((vars i64) (outputs i64) (elems i64) (nodes i64)) -> r/AdLimits
+    (r/make-adlimits vars outputs elems nodes))
+
+  ;; Supplies default bounds for all derivative modes.
+  (def ad-limits () -> r/AdLimits (r/ad-limits))
+
+  ;; Allows callers to validate custom bounds without attempting allocation.
+  (def ad-limits-valid? ((limits r/AdLimits)) -> bool (r/ad-limits-valid? limits))
+
+  ;; Checks a dense input/output shape against every applicable bound.
+  (def ad-shape? ((limits r/AdLimits) (n i64) (m i64)) -> bool (r/ad-shape? limits n m))
+
+  ;; Rejects a domain error sentinel or nonfinite coefficients before chaining.
+  (def- dual-valid? ((x Dual)) -> bool (and (r/ad-finite? (dual-val x)) (r/ad-finite? (dual-dot x))))
+
+  ;; Invalid duals carry a quiet NaN without raising or silently repairing the value.
+  (def- dual-invalid () -> Dual (make-dual (r/bad-f64) 0.0))
+
+  ;; Applies a unary rule with an inactive tangent skipped.
+  (def dual-unary ((op sym) (x Dual)) -> Dual
+    (if (not (dual-valid? x)) (dual-invalid)
+      (let ((p (r/unary op (dual-val x))))
+        (make-dual (r/rule-v p) (r/product (r/rule-x p) (dual-dot x))))))
+
+  ;; Applies a binary rule, including a checked fixed-exponent operation.
+  (def dual-binary ((op sym) (x Dual) (y Dual)) -> Dual
+    (if (not (and (dual-valid? x) (dual-valid? y))) (dual-invalid)
+      (let* ((a (dual-val x)) (seed (dual-dot y))
+             (kind (if (and (eq op 'pow) (not (f64> a 0.0)) (f64= seed 0.0)) 'pow-const op))
+             (p (r/binary kind a (dual-val y))))
+        (make-dual (r/rule-v p) (f64+ (r/product (r/rule-x p) (dual-dot x))
+                                   (r/product (r/rule-y p) seed))))))
+
+  ;; Hyper-dual validity protects unused branches from hiding a bad operand.
+  (def- hyper-valid? ((x HyperDual)) -> bool
+    (and (r/ad-finite? (hyperdual-v x)) (r/ad-finite? (hyperdual-d1 x))
+         (r/ad-finite? (hyperdual-d2 x)) (r/ad-finite? (hyperdual-d12 x))))
+
+  ;; Produces the same domain-failure sentinel as first-order mode.
+  (def- hyper-invalid () -> HyperDual (make-hyperdual (r/bad-f64) 0.0 0.0 0.0))
+
+  ;; Avoids manufacturing NaN from zero partials or inactive directions.
+  (def- mixed ((partial f64) (a f64) (b f64)) -> f64
+    (if (or (f64= partial 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0
+      (f64* (f64* partial a) b)))
+
+  ;; Propagates the first-order components and the mixed second derivative.
+  (def hyper-unary ((op sym) (x HyperDual)) -> HyperDual
+    (if (not (hyper-valid? x)) (hyper-invalid)
+      (let* ((p (r/unary op (hyperdual-v x))) (d (r/rule-x p))
+             (a (hyperdual-d1 x)) (b (hyperdual-d2 x)))
+        (make-hyperdual (r/rule-v p) (r/product d a) (r/product d b)
+          (f64+ (r/product d (hyperdual-d12 x)) (mixed (r/rule-xx p) a b))))))
+
+  ;; Applies the full two-argument second-order chain rule, without subtractive differencing.
+  (def hyper-binary ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
+    (if (not (and (hyper-valid? x) (hyper-valid? y))) (hyper-invalid)
+      (let* ((a0 (hyperdual-v x))
+             (fixed (and (eq op 'pow) (not (f64> a0 0.0)) (f64= (hyperdual-d1 y) 0.0)
+                         (f64= (hyperdual-d2 y) 0.0) (f64= (hyperdual-d12 y) 0.0)))
+             (p (r/binary (if fixed 'pow-const op) a0 (hyperdual-v y)))
+             (dx (r/rule-x p)) (dy (r/rule-y p)) (xy (r/rule-xy p))
+             (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d1 y)) (d (hyperdual-d2 y))
+             (linear (f64+ (r/product dx (hyperdual-d12 x)) (r/product dy (hyperdual-d12 y)))))
+        (make-hyperdual (r/rule-v p) (f64+ (r/product dx a) (r/product dy c))
+          (f64+ (r/product dx b) (r/product dy d))
+          (f64+ (f64+ linear (mixed (r/rule-xx p) a b))
+                (f64+ (f64+ (mixed xy a d) (mixed xy c b)) (mixed (r/rule-yy p) c d)))))))
+
+  ;; Adds primal and tangent directly; IEEE arithmetic preserves nonfinite inputs.
+  (def dual-add ((x Dual) (y Dual)) -> Dual
+    (make-dual (f64+ (dual-val x) (dual-val y)) (f64+ (dual-dot x) (dual-dot y))))
+  ;; Subtracts coefficients without packing a generic derivative rule.
+  (def dual-sub ((x Dual) (y Dual)) -> Dual
+    (make-dual (f64- (dual-val x) (dual-val y)) (f64- (dual-dot x) (dual-dot y))))
+  ;; The hot product rule needs just the two values and tangent coefficients.
+  (def dual-mul ((x Dual) (y Dual)) -> Dual
+    (let ((a (dual-val x)) (b (dual-val y)))
+      (make-dual (f64* a b) (f64+ (f64* (dual-dot x) b) (f64* a (dual-dot y))))))
+  ;; Uses the quotient rule with a zero-denominator guard.
+  (def dual-div ((x Dual) (y Dual)) -> Dual (dual-binary 'div x y))
+  ;; Negates both components.
+  (def dual-neg ((x Dual)) -> Dual (dual-unary 'neg x))
+  ;; Differentiates both operands for positive bases; a zero exponent tangent permits fixed-power rules.
+  (def dual-pow ((x Dual) (y Dual)) -> Dual (dual-binary 'pow x y))
+  ;; Differentiates a fixed power, also permitting negative bases for integer exponents.
+  (def dual-pow-const ((x Dual) (y f64)) -> Dual (dual-binary 'pow-const x (make-dual y 0.0)))
+  ;; Reuses the exponential value in the first derivative without a rule record.
+  (def dual-exp ((x Dual)) -> Dual
+    (if (not (dual-valid? x)) (dual-invalid)
+      (let ((v (math/exp (dual-val x)))) (make-dual v (f64* v (dual-dot x))))))
+  ;; Rejects nonpositive inputs before evaluating the logarithm.
+  (def dual-log ((x Dual)) -> Dual (dual-unary 'log x))
+  ;; Supplies zero at the chosen sqrt boundary.
+  (def dual-sqrt ((x Dual)) -> Dual (dual-unary 'sqrt x))
+  ;; Applies the sine chain rule.
+  (def dual-sin ((x Dual)) -> Dual (dual-unary 'sin x))
+  ;; Applies the cosine chain rule.
+  (def dual-cos ((x Dual)) -> Dual (dual-unary 'cos x))
+  ;; Applies the tangent chain rule.
+  (def dual-tan ((x Dual)) -> Dual (dual-unary 'tan x))
+  ;; Uses the stable derivative even for a saturated tanh primal.
+  (def dual-tanh ((x Dual)) -> Dual (dual-unary 'tanh x))
+  ;; Differentiates the logistic sigmoid without subtracting from a rounded one.
+  (def dual-sigmoid ((x Dual)) -> Dual (dual-unary 'sigmoid x))
+  ;; Uses sigmoid as the derivative of softplus.
+  (def dual-softplus ((x Dual)) -> Dual (dual-unary 'softplus x))
+  ;; Differentiates the principal arctangent.
+  (def dual-atan ((x Dual)) -> Dual (dual-unary 'atan x))
+  ;; Uses the scaled two-argument angle partials in (y,x) order.
+  (def dual-atan2 ((y Dual) (x Dual)) -> Dual (dual-binary 'atan2 y x))
+  ;; Selects a zero derivative at the cusp.
+  (def dual-abs ((x Dual)) -> Dual (dual-unary 'abs x))
+  ;; Uses the left operand at ties.
+  (def dual-max ((x Dual) (y Dual)) -> Dual (dual-binary 'max x y))
+  ;; Uses the left operand at ties.
+  (def dual-min ((x Dual) (y Dual)) -> Dual (dual-binary 'min x y))
+  ;; Uses zero derivatives at the origin of the Euclidean norm.
+  (def dual-hypot ((x Dual) (y Dual)) -> Dual (dual-binary 'hypot x y))
+
+  ;; Adds each lane directly, preserving nonfinite coefficients through IEEE arithmetic.
+  (def hyper-add ((x HyperDual) (y HyperDual)) -> HyperDual
+    (make-hyperdual (f64+ (hyperdual-v x) (hyperdual-v y)) (f64+ (hyperdual-d1 x) (hyperdual-d1 y))
+      (f64+ (hyperdual-d2 x) (hyperdual-d2 y)) (f64+ (hyperdual-d12 x) (hyperdual-d12 y))))
+  ;; Subtracts each lane without materializing local partials.
+  (def hyper-sub ((x HyperDual) (y HyperDual)) -> HyperDual
+    (make-hyperdual (f64- (hyperdual-v x) (hyperdual-v y)) (f64- (hyperdual-d1 x) (hyperdual-d1 y))
+      (f64- (hyperdual-d2 x) (hyperdual-d2 y)) (f64- (hyperdual-d12 x) (hyperdual-d12 y))))
+  ;; Includes both mixed products but avoids the zero local diagonal curvature terms.
+  (def hyper-mul ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let* ((a (hyperdual-v x)) (b (hyperdual-v y)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x))
+           (s (hyperdual-d1 y)) (t0 (hyperdual-d2 y)))
+      (make-hyperdual (f64* a b) (f64+ (f64* u b) (f64* a s)) (f64+ (f64* v b) (f64* a t0))
+        (f64+ (f64+ (f64* (hyperdual-d12 x) b) (f64* a (hyperdual-d12 y)))
+              (f64+ (f64* u t0) (f64* v s))))))
+  ;; Applies the second-order quotient rule after guarding the denominator.
+  (def hyper-div ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'div x y))
+  ;; Negates all four coefficients.
+  (def hyper-neg ((x HyperDual)) -> HyperDual (hyper-unary 'neg x))
+  ;; Includes exponent and mixed derivatives for positive bases, or uses fixed-power rules for zero seeds.
+  (def hyper-pow ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'pow x y))
+  ;; Differentiates a fixed power to second order.
+  (def hyper-pow-const ((x HyperDual) (y f64)) -> HyperDual (hyper-binary 'pow-const x (make-hyperdual y 0.0 0.0 0.0)))
+  ;; Reuses the exponential primal in both derivative orders.
+  (def hyper-exp ((x HyperDual)) -> HyperDual (hyper-unary 'exp x))
+  ;; Applies both logarithm partials on the positive domain.
+  (def hyper-log ((x HyperDual)) -> HyperDual (hyper-unary 'log x))
+  ;; Supplies zero first and second derivatives at zero.
+  (def hyper-sqrt ((x HyperDual)) -> HyperDual (hyper-unary 'sqrt x))
+  ;; Uses the sine and cosine partials of the sine.
+  (def hyper-sin ((x HyperDual)) -> HyperDual (hyper-unary 'sin x))
+  ;; Uses the sine and cosine partials of the cosine.
+  (def hyper-cos ((x HyperDual)) -> HyperDual (hyper-unary 'cos x))
+  ;; Applies both tangent derivatives without differencing.
+  (def hyper-tan ((x HyperDual)) -> HyperDual (hyper-unary 'tan x))
+  ;; Computes tanh curvature from the stable first derivative.
+  (def hyper-tanh ((x HyperDual)) -> HyperDual (hyper-unary 'tanh x))
+  ;; Computes sigmoid curvature without subtractive differencing.
+  (def hyper-sigmoid ((x HyperDual)) -> HyperDual (hyper-unary 'sigmoid x))
+  ;; Uses sigmoid and its derivative for softplus curvature.
+  (def hyper-softplus ((x HyperDual)) -> HyperDual (hyper-unary 'softplus x))
+  ;; Uses scaled arctangent derivatives for large arguments.
+  (def hyper-atan ((x HyperDual)) -> HyperDual (hyper-unary 'atan x))
+  ;; Propagates angle curvature in (y,x) order.
+  (def hyper-atan2 ((y HyperDual) (x HyperDual)) -> HyperDual (hyper-binary 'atan2 y x))
+  ;; Uses zero at the cusp and zero curvature on either branch.
+  (def hyper-abs ((x HyperDual)) -> HyperDual (hyper-unary 'abs x))
+  ;; Propagates the selected branch, deterministically using the left at ties.
+  (def hyper-max ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'max x y))
+  ;; Propagates the selected branch, deterministically using the left at ties.
+  (def hyper-min ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'min x y))
+  ;; Computes norm curvature away from the origin and supplies zero at the origin.
+  (def hyper-hypot ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'hypot x y))
+
+  ;; Seeds a basis column, a dense direction, or zero (basis -1 and empty direction).
+  (def- dual-seed ((x f64-vec) (dir f64-vec) (basis i64) (i i64) (n i64) (out (!vec Dual))) -> (vec Dual)
+    (if (fx= i n) out
+      (let ((d (if (fx= (len dir) 0) (if (fx= i basis) 1.0 0.0) (at dir i))))
+        (dual-seed x dir basis (fx+ i 1) n (put out i (make-dual (at x i) d))))))
+
+  ;; Allocates exactly one checked seed vector.
+  (def- dual-input ((x f64-vec) (dir f64-vec) (basis i64)) -> (vec Dual)
+    (dual-seed x dir basis 0 (len x) (vec-make (len x) (make-dual 0.0 0.0))))
+
+  ;; Evaluates the primal or tangent projection of a validated callback return.
+  (def- unpack ((y (vec Dual)) (dot bool) (i i64) (m i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i m) out
+      (unpack y dot (fx+ i 1) m (put out i (if dot (dual-dot (at y i)) (dual-val (at y i)))))))
+
+  ;; Checks callback length and all coefficients before extracting packed results.
+  (def- output-valid? ((y (vec Dual)) (i i64) (m i64)) -> bool
+    (if (fx= i m) t (and (dual-valid? (at y i)) (output-valid? y (fx+ i 1) m))))
+
+  ;; One callback computes both the primal vector and its directional derivative.
+  (def ad-jvp ((f DualVecFn) (x f64-vec) (direction f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result AdJvp str)
+    (if (not (and (r/ad-shape? limits (len x) m) (fx= (len x) (len direction))
+                  (r/ad-finite-vec? x) (r/ad-finite-vec? direction)))
+      (res/Err "autodiff: invalid JVP dimensions, limits, or seeds")
+      (let ((y (f (dual-input x direction -1))))
+        (if (and (fx= (len y) m) (output-valid? y 0 m))
+          (res/Ok (make-adjvp (unpack y nil 0 m (f64-vec-make m 0.0)) (unpack y t 0 m (f64-vec-make m 0.0))))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Evaluates residuals without forming a Jacobian, for a primal-only trial point.
+  (def ad-fwd-eval ((f DualVecFn) (x f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (if (not (and (r/ad-shape? limits (len x) m) (r/ad-finite-vec? x)))
+      (res/Err "autodiff: invalid evaluation input")
+      (let ((y (f (dual-input x (f64-vec-make 0 0.0) -1))))
+        (if (and (fx= (len y) m) (output-valid? y 0 m))
+          (res/Ok (unpack y nil 0 m (f64-vec-make m 0.0)))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Evaluates one forward pass for each basis vector, keeping the output buffer affine.
+  (def- gradient ((f DualFn) (x f64-vec) (zero f64-vec) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (let ((y (f (dual-input x zero i))))
+        (if (dual-valid? y) (gradient f x zero (fx+ i 1) n (put out i (dual-dot y)))
+          (res/Err "autodiff: nonfinite scalar output")))))
+
+  ;; Computes a scalar gradient in n seed passes.
+  (def ad-fwd-grad ((f DualFn) (x f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (if (and (r/ad-shape? limits (len x) 1) (r/ad-finite-vec? x))
+      (gradient f x (f64-vec-make 0 0.0) 0 (len x) (f64-vec-make (len x) 0.0))
+      (res/Err "autodiff: invalid gradient input")))
+
+  ;; Scatters a checked derivative column into row-major storage.
+  (def- scatter ((y (vec Dual)) (i i64) (m i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i m) out
+      (scatter y (fx+ i 1) m n k (put out (fx+ (fx* i n) k) (dual-dot (at y i))))))
+
+  ;; Assembles the Jacobian in n evaluations and captures their shared primal at column zero.
+  (def- columns ((f DualVecFn) (x f64-vec) (zero f64-vec) (j i64) (m i64) (n i64)
+                 (primal f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
+    (if (fx= j n) (res/Ok (make-adjacobian primal out))
+      (let ((ys (f (dual-input x zero j))))
+        (if (and (fx= (len ys) m) (output-valid? ys 0 m))
+          (columns f x zero (fx+ j 1) m n
+            (if (fx= j 0) (unpack ys nil 0 m (f64-vec-make m 0.0)) primal)
+            (scatter ys 0 m n j out))
+          (res/Err "autodiff: invalid callback output")))))
+
+  ;; Computes a row-major dense Jacobian with a forward pass per input dimension.
+  (def ad-fwd-jacobian ((f DualVecFn) (x f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result AdJacobian str)
+    (let ((n (len x)) (z (f64-vec-make 0 0.0)))
+      (if (and (r/ad-shape? limits n m) (r/ad-finite-vec? x))
+        (columns f x z 0 m n z (f64-vec-make (fx* m n) 0.0))
+        (res/Err "autodiff: invalid Jacobian input"))))
+
+  ;; Seeds two independent hyper-dual directions; the first is always a basis vector.
+  (def- hyper-seed ((x f64-vec) (dir f64-vec) (a i64) (b i64) (i i64) (n i64)
+                    (out (!vec HyperDual))) -> (vec HyperDual)
+    (if (fx= i n)
+      out
+      (let* ((d1 (if (fx= i a) 1.0 0.0))
+             (d2
+               (cond
+                 ((fx= b -1) (at dir i))
+                 ((fx= i b) 1.0)
+                 (t 0.0))))
+        (hyper-seed x dir a b (fx+ i 1) n (put out i (make-hyperdual (at x i) d1 d2 0.0))))))
+
+  ;; Evaluates one mixed entry or one directional row derivative.
+  (def- mixed-eval ((f HyperFn) (x f64-vec) (dir f64-vec) (a i64) (b i64) (n i64)) -> HyperDual
+    (f (hyper-seed x dir a b 0 n (vec-make n (make-hyperdual 0.0 0.0 0.0 0.0)))))
+
+  ;; Fills only the upper triangle, mirroring each coefficient for exact symmetry.
+  (def- hessian-loop ((f HyperFn) (x f64-vec) (empty f64-vec) (n i64) (i i64) (j i64)
+                      (out !f64-vec)) -> (res/Result f64-vec str)
+    (cond
+      ((fx= i n) (res/Ok out))
+      ((fx= j n) (hessian-loop f x empty n (fx+ i 1) (fx+ i 1) out))
+      (t
+       (let ((y (mixed-eval f x empty i j n)))
+         (if (not (hyper-valid? y)) (res/Err "autodiff: nonfinite Hessian coefficient")
+           (let* ((d (hyperdual-d12 y)) ((next !f64-vec) (put out (fx+ (fx* i n) j) d)))
+             (hessian-loop f x empty n i (fx+ j 1) (if (fx= i j) next (put next (fx+ (fx* j n) i) d)))))))))
+
+  ;; Computes a dense exact-rule Hessian in n(n+1)/2 callback evaluations.
+  (def ad-hessian ((f HyperFn) (x f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (let ((n (len x)))
+      (if (and (r/ad-shape? limits n n) (r/ad-finite-vec? x))
+        (hessian-loop f x (f64-vec-make 0 0.0) n 0 0 (f64-vec-make (fx* n n) 0.0))
+        (res/Err "autodiff: invalid Hessian input"))))
+
+  ;; Does not allocate a dense Hessian: each pass seeds one basis row and the whole direction.
+  (def- hvp-loop ((f HyperFn) (x f64-vec) (v f64-vec) (i i64) (n i64) (out !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= i n) (res/Ok out)
+      (let ((y (mixed-eval f x v i -1 n)))
+        (if (hyper-valid? y) (hvp-loop f x v (fx+ i 1) n (put out i (hyperdual-d12 y)))
+          (res/Err "autodiff: nonfinite HVP coefficient")))))
+
+  ;; Computes H*v without differencing or dense storage, using one pass per input.
+  (def ad-hvp ((f HyperFn) (x f64-vec) (v f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
+    (let ((n (len x)))
+      (if (and (r/ad-shape? limits n 1) (fx= (len v) n) (r/ad-finite-vec? x) (r/ad-finite-vec? v))
+        (hvp-loop f x v 0 n (f64-vec-make n 0.0))
+        (res/Err "autodiff: invalid HVP input")))))
