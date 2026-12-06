@@ -1789,7 +1789,8 @@
                          "bench/slam/alien_arm.aln" "bench/slam/run.aln"
                          "bench/control/alien_arm.aln" "bench/control/run.aln"
                          "bench/wavelet/alien_arm.aln" "bench/wavelet/run.aln"
-                         "bench/nurbs/alien_arm.aln" "bench/nurbs/run.aln"))
+                         "bench/nurbs/alien_arm.aln" "bench/nurbs/run.aln"
+                         "bench/stoch/alien_arm.aln" "bench/stoch/run.aln"))
 
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
@@ -1859,6 +1860,7 @@
                         "tests/exp_autodiff_test.aln" "tests/exp_autodiff_edge_test.aln" "tests/exp_autodiff_review_test.aln"
         "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln" "tests/exp_ddg_test.aln" "tests/exp_ddg_edge_test.aln" "tests/exp_ddg_review_test.aln"
         "tests/exp_slam_test.aln" "tests/exp_slam_edge_test.aln" "tests/exp_slam_review_test.aln"
+        "tests/exp_stoch_test.aln" "tests/exp_stoch_edge_test.aln" "tests/exp_stoch_review_test.aln"
         "tests/exp_geom3d_test.aln" "tests/exp_geom3d_edge_test.aln" "tests/exp_geom3d_review_test.aln"
         "tests/exp_delaunay_test.aln" "tests/exp_delaunay_edge_test.aln" "tests/exp_delaunay_review_test.aln"
                          "tests/exp_nbody_test.aln" "tests/exp_nbody_edge_test.aln"
@@ -2173,7 +2175,8 @@
     (xrt-cmd-job "exp-datalog-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "datalog")) env-s wd nil)
     (xrt-cmd-job "exp-slam-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "slam")) env-s wd nil)
     (xrt-cmd-job "exp-control-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "control")) env-s wd nil)
-    (xrt-cmd-job "exp-wavelet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wavelet")) env-s wd nil)))
+    (xrt-cmd-job "exp-wavelet-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wavelet")) env-s wd nil)
+    (xrt-cmd-job "exp-stoch-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stoch")) env-s wd nil)))
 
 ;; Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
 (def- xrt-wave1-exp-jobs (repo env-s wd)

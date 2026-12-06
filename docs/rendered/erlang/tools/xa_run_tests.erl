@@ -2838,7 +2838,9 @@ xrt_fmt_check_bench_files() ->
         "bench/wavelet/alien_arm.aln",
         "bench/wavelet/run.aln",
         "bench/nurbs/alien_arm.aln",
-        "bench/nurbs/run.aln"
+        "bench/nurbs/run.aln",
+        "bench/stoch/alien_arm.aln",
+        "bench/stoch/run.aln"
     ].
 
 %% Static test source paths checked by alien-fmt --check.
@@ -3033,6 +3035,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_slam_test.aln",
         "tests/exp_slam_edge_test.aln",
         "tests/exp_slam_review_test.aln",
+        "tests/exp_stoch_test.aln",
+        "tests/exp_stoch_edge_test.aln",
+        "tests/exp_stoch_review_test.aln",
         "tests/exp_geom3d_test.aln",
         "tests/exp_geom3d_edge_test.aln",
         "tests/exp_geom3d_review_test.aln",
@@ -4252,6 +4257,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-wavelet-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["wavelet"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-stoch-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["stoch"]),
             EnvS,
             Wd,
             nil

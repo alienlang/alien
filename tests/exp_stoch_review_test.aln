@@ -1,0 +1,146 @@
+;;; Regression tests for adversarial review findings H1, M1, M2, M4, L1, and L2 under --caps none.
+(import exp.stoch :as st)
+(import exp.stoch_sde :as sde)
+(import exp.stoch_ssa :as ssa)
+(import result :as r)
+
+;; Aborts native test execution on any failed regression check.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error msg)))
+
+;; Unwraps an expected Ok result, preserving its diagnostic on failure.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; True iff a Result is Err.
+(def- (err? a) ((v (r/Result a str))) -> bool
+  (match v ((r/Err _) t) ((r/Ok _) nil)))
+
+;; Checks H1: wide 64-bit values inside public i64-vec inputs return Err with zero raises.
+(def- test-h1 ((lim st/StochLimits)) -> bool
+  (let* ((net (ok (st/ssa-birth-death 1.0 1.0 lim)))
+         (w60 (i64-vec-set (i64-vec-make 1 0) 0 1152921504606846976))
+         (w62 (i64-vec-set (i64-vec-make 1 0) 0 4611686018427387904))
+         (wneg (i64-vec-set (i64-vec-make 1 0) 0 -9223372036854775808))
+         (z1 (i64-vec-make 1 0))
+         (dup-w (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 4611686018427387904) 1 0))
+         (d2 (i64-vec-from-list (list 1 1))))
+    (check (and (err? (st/ssa-direct net w60 1.0 1 lim))
+                (err? (st/ssa-direct net w62 1.0 1 lim))
+                (err? (st/ssa-direct net wneg 1.0 1 lim))
+                (err? (st/ssa-next-reaction net w60 1.0 1 lim))
+                (err? (st/ssa-next-reaction net w62 1.0 1 lim))
+                (err? (st/ssa-next-reaction net wneg 1.0 1 lim))
+                (err? (st/ssa-tau-leap net w62 1.0 0.1 0.0 1 lim))
+                (err? (st/ssa-tau-leap net wneg 1.0 0.1 0.0 1 lim))
+                (err? (st/ssa-ensemble-par net w62 1.0 4 1 (st/ssa-method-direct) 1 lim))
+                (err? (st/ssa-ensemble-par net wneg 1.0 4 1 (st/ssa-method-next-reaction) 2 lim))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) z1 w60))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) z1 w62))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) z1 wneg))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) w62 z1))
+                (err? (st/ssa-reaction (ssa/FirstOrder 1.0 0) wneg z1))
+                (err? (st/ssa-reaction (ssa/ZeroOrder 1.0) dup-w d2)))
+           "H1: wide 64-bit values inside public i64-vec must return Err")))
+
+;; Checks M1: SdeCustom PlatenSRK perturbs only coordinate i, injecting zero spurious cross-derivative term.
+(def- test-m1 ((lim st/StochLimits)) -> bool
+  (let* ((m-off (st/sde-custom-model
+                  (f64-vec-from-list (list 1.0 0.0))
+                  (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-make 2 0.0))
+                  (lambda ((x f64-vec) (_t f64)) -> f64-vec (f64-vec-from-list (list 1.0 (f64-vec-ref x 0))))
+                  (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-make 2 0.0))
+                  (f64-vec-make 0 0.0)))
+         (tr-em (ok (st/sde-solve-nd m-off 0.0 0.0625 16 42 (st/sde-euler-maruyama) lim)))
+         (tr-mi (ok (st/sde-solve-nd m-off 0.0 0.0625 16 42 (st/sde-milstein) lim)))
+         (tr-sr (ok (st/sde-solve-nd m-off 0.0 0.0625 16 42 (st/sde-platen-srk) lim)))
+         (fe (st/sdetrajectory-final-state tr-em))
+         (fm (st/sdetrajectory-final-state tr-mi))
+         (fs (st/sdetrajectory-final-state tr-sr))
+         (m-diag (st/sde-custom-model
+                   (f64-vec-from-list (list 1.0 2.0))
+                   (lambda ((x f64-vec) (_t f64)) -> f64-vec
+                     (f64-vec-from-list (list (f64* 0.05 (f64-vec-ref x 0)) (f64* 0.03 (f64-vec-ref x 1)))))
+                   (lambda ((x f64-vec) (_t f64)) -> f64-vec
+                     (f64-vec-from-list (list (f64* 0.3 (f64-vec-ref x 0)) (f64* 0.4 (f64-vec-ref x 1)))))
+                   (lambda ((_x f64-vec) (_t f64)) -> f64-vec (f64-vec-from-list (list 0.3 0.4)))
+                   (f64-vec-make 0 0.0)))
+         (m-gbm (sde/SdeGbm (f64-vec-from-list (list 1.0 2.0)) (f64-vec-from-list (list 0.05 0.03))
+                            (f64-vec-from-list (list 0.3 0.4)) (f64-vec-make 0 0.0)))
+         (d-cust (st/sdetrajectory-final-state (ok (st/sde-solve-nd m-diag 0.0 0.01 50 99 (st/sde-platen-srk) lim))))
+         (d-gbm (st/sdetrajectory-final-state (ok (st/sde-solve-nd m-gbm 0.0 0.01 50 99 (st/sde-platen-srk) lim)))))
+    (check (and (f64= (f64-vec-ref fs 0) (f64-vec-ref fe 0))
+                (f64= (f64-vec-ref fs 1) (f64-vec-ref fe 1))
+                (f64= (f64-vec-ref fm 1) (f64-vec-ref fe 1))
+                (f64< (sde/stoch-abs (f64- (f64-vec-ref d-cust 0) (f64-vec-ref d-gbm 0))) 1.0e-13)
+                (f64< (sde/stoch-abs (f64- (f64-vec-ref d-cust 1) (f64-vec-ref d-gbm 1))) 1.0e-13))
+           "M1: SdeCustom PlatenSRK per-coordinate support avoids spurious off-diagonal term and matches diagonal GBM")))
+
+;; Accumulates centered sample variance / lambda over n draws of Poisson(lam).
+(def- pois-var-ratio ((i i64) (n i64) (lam f64) (rng st/StochRng) (s f64) (s2 f64)) -> f64
+  (if (fx= i n)
+    (let* ((mu (f64/ s (f64 n)))
+           (vr (f64/ (f64- s2 (f64* s mu)) (f64 (fx- n 1)))))
+      (f64/ vr lam))
+    (let* ((pr (ok (st/ssa-poisson-sample lam rng)))
+           (d (f64- (f64 (car pr)) lam)))
+      (pois-var-ratio (fx+ i 1) n lam (cdr pr) (f64+ s d) (f64+ s2 (f64* d d))))))
+
+;; Checks M2: cancellation-free Hormann PTRS matches exact Poisson variance through lambda = 1e14.
+(def- test-m2 () -> bool
+  (let* ((r5 (pois-var-ratio 0 80000 5.0e13 (ok (st/stoch-rng-seed 12345 0)) 0.0 0.0))
+         (r10 (pois-var-ratio 0 80000 1.0e14 (ok (st/stoch-rng-seed 12345 1)) 0.0 0.0)))
+    (check (and (f64> r5 0.985) (f64< r5 1.015) (f64> r10 0.985) (f64< r10 1.015))
+           "M2: Poisson PTRS variance/lambda remains exact through 1e14")))
+
+;; Checks M4: stoch-quantiles never overflows or produces NaN on extreme finite doubles.
+(def- test-m4 ((lim st/StochLimits)) -> bool
+  (let* ((q1 (ok (st/stoch-quantiles (f64-vec-from-list (list -1.0e308 1.0e308)) lim)))
+         (v21 (f64-vec-set (f64-vec-set (f64-vec-make 21 1.0e308) 0 -1.7e308) 1 -1.0e308))
+         (q2 (ok (st/stoch-quantiles v21 lim)))
+         (dm 1.7976931348623157e308)
+         (q3 (ok (st/stoch-quantiles (f64-vec-from-list (list dm dm)) lim))))
+    (check (and (sde/stoch-finite? (at q1 0)) (sde/stoch-finite? (at q1 1)) (sde/stoch-finite? (at q1 2))
+                (f64= (at q1 1) 0.0)
+                (sde/stoch-finite? (at q2 0)) (sde/stoch-finite? (at q2 1)) (sde/stoch-finite? (at q2 2))
+                (f64= (at q2 0) -1.0e308) (f64= (at q2 1) 1.0e308) (f64= (at q2 2) 1.0e308)
+                (f64= (at q3 0) dm) (f64= (at q3 1) dm) (f64= (at q3 2) dm))
+           "M4: stoch-quantiles avoids overflow/NaN on extreme finite doubles")))
+
+;; Checks L1 & L2: widened exported integer helpers never raise on BigInts, and Cholesky uses relative tolerances.
+(def- test-l1-l2 ((lim st/StochLimits)) -> bool
+  (let* ((big 4611686018427387904)
+         (nbig -9223372036854775808)
+         (huge 1267650600228229401496703205376)
+         (b0 (sde/stoch-xoshiro-seed-into! (i64-vec-make 12 7) big 0))
+         (b1 (sde/stoch-xoshiro-seed-into! (i64-vec-make 12 9) 1 huge))
+         (indef1 (st/stoch-cholesky (f64-vec-from-list (list 0.0 1.0e-11 1.0e-11 0.0)) 2 lim))
+         (indef2 (st/stoch-cholesky (f64-vec-from-list (list 1.0e-20 1.0e-11 1.0e-11 1.0e-20)) 2 lim))
+         (psd-sm (ok (st/stoch-cholesky (f64-vec-from-list (list 1.0e-20 1.0e-20 1.0e-20 1.0e-20)) 2 lim)))
+         (psd-z (ok (st/stoch-cholesky (f64-vec-from-list (list 0.0 0.0 0.0 0.0)) 2 lim))))
+    (check (and (not (sde/stoch-cap? 1 big))
+                (not (sde/stoch-cap? big 10))
+                (not (sde/stoch-mul-le? big 2 10))
+                (not (sde/stoch-mul-le? 2 nbig 10))
+                (not (sde/stoch-mul-le? 2 2 huge))
+                (f64= (sde/stoch-xoshiro-u01 big) 0.0)
+                (f64= (sde/stoch-xoshiro-u01 nbig) 0.0)
+                (f64> (sde/stoch-xoshiro-u01-pos huge) 0.0)
+                (fx= (i64-vec-ref b0 0) 7)
+                (fx= (i64-vec-ref b1 0) 9)
+                (err? indef1)
+                (err? indef2)
+                (f64< (sde/stoch-abs (f64- (f64-vec-ref psd-sm 0) 1.0e-10)) 1.0e-24)
+                (f64< (sde/stoch-abs (f64-vec-ref psd-sm 3)) 1.0e-17)
+                (f64= (f64-vec-ref psd-z 0) 0.0))
+           "L1/L2: widened helpers never raise on wide ints and Cholesky enforces relative PSD tolerance")))
+
+;; Runs all adversarial review regressions under --caps none.
+(def main () -> str
+  (let ((lim (st/stoch-default-limits)))
+    (test-h1 lim)
+    (test-m1 lim)
+    (test-m2)
+    (test-m4 lim)
+    (test-l1-l2 lim)
+    "STOCH_REVIEW_OK H1=PASS M1=PASS M2=PASS M4=PASS L1=PASS L2=PASS"))
