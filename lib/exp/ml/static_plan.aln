@@ -15,7 +15,8 @@
   (export TrainStepPlan trainstepplan-p trainstepplan-id
           capture-train-step-plan! run-train-step-plan! free-train-step-plan!
           DecodePlan decodeplan-p decodeplan-id
-          capture-decode-plan! run-decode-plan! read-decode-token! free-decode-plan!)
+          capture-decode-plan! run-decode-plan! read-decode-token! free-decode-plan!
+          attach-decode-plan! decode-plan-eligible-p exec-decode-step!)
 
   ;; Holds the bound session, compiled program and symbolic parameter layout (no weights owned).
   (struct TrainStepPlan (sess rt/RtSession) (program xrt/RtPlan) (keys (list str))
@@ -194,6 +195,22 @@
                 (quant-projection b mw qw x n k))))
       (if (fx> bias 0) (bin-op y "add" (reg y) (checked-ref bias "f32" n)) y)))
 
+  ;; Fuses FP32 projection + optional bias + optional residual add + optional activation via GEMM_EPI
+  ;; (bit-identical to unfused ops); quantized projections fall back to QGEMM + separate add/act.
+  (def- projection-epi ((b Code) (mw mdl/ModelWeights) (key str) (x str) (n i64) (k i64)
+                        (act str) (res str)) -> Code
+    (let* ((wk (cat key ".weight"))
+           (bias (map-get-or (mdl/modelweights-fp-handles mw) (cat key ".bias") 0))
+           (qw (map-get-or (mdl/modelweights-q-weights mw) wk nil)))
+      (if (null qw)
+        (let ((bop (if (fx> bias 0) (checked-ref bias "f32" n) "none"))
+              (rop (if (equal res "") "none" res)))
+          (emit b (cat "GEMM_EPI " act " " x " " (weight mw wk (* n k)) " " bop " " rop
+                       " 1 " (str n) " " (str k) " 0 1")))
+        (let* ((y (projection b mw key x n k))
+               (y2 (if (equal res "") y (bin-op y "add" res (reg y)))))
+          (if (equal act "none") y2 (un-op y2 act))))))
+
   ;; Gathers one f64 RoPE table row and repeats it over the Q or K heads by a zero stride.
   (def- rope-row ((b Code) (table str) (pos str) (rows i64) (heads i64) (hd i64)) -> Code
     (let ((r (emit b (cat "GATHER " table " " pos " " (str rows) " " (str hd)))))
@@ -260,17 +277,16 @@
                            " " (decodeargs-length args) " " (decodeargs-slot args) " " (str nh) " " (str nk)
                            " " (str (decodeargs-width args)) " " (str (decodeargs-block-size args)) " " (str hd)
                            " " (decodeargs-scale args))))
-           (o (projection att mw (cat p ".self_attn.o_proj") (reg att) d d))
-           (r (bin-op o "add" x (reg o)))
+           (r (projection-epi att mw (cat p ".self_attn.o_proj") (reg att) d d "none" x))
            (h2 (norm-op r (reg r) mw args (cat p (if gpt2 ".ln_2.weight" ".post_attention_layernorm.weight"))
                         (if gpt2 (cat p ".ln_2.bias") "") d))
-           (g (projection h2 mw (cat p ".mlp.gate_proj") (reg h2) ff d))
-           (mlp (if gpt2 (gelu-new g (reg g))
-                  (let* ((sg (un-op g "silu"))
+           (mlp (if gpt2
+                  (let ((g (projection h2 mw (cat p ".mlp.gate_proj") (reg h2) ff d)))
+                    (gelu-new g (reg g)))
+                  (let* ((sg (projection-epi h2 mw (cat p ".mlp.gate_proj") (reg h2) ff d "silu" ""))
                          (u (projection sg mw (cat p ".mlp.up_proj") (reg h2) ff d)))
-                    (bin-op u "mul" (reg sg) (reg u)))))
-           (down (projection mlp mw (cat p ".mlp.down_proj") (reg mlp) d ff)))
-      (bin-op down "add" (reg r) (reg down))))
+                    (bin-op u "mul" (reg sg) (reg u))))))
+      (projection-epi mlp mw (cat p ".mlp.down_proj") (reg mlp) d ff "none" (reg r))))
 
   ;; Emits each layer with its own pair of dynamic K/V bindings.
   (def- decode-layers ((b Code) (mw mdl/ModelWeights) (args DecodeArgs) (gpt2 bool) (li i64) (n i64)) -> Code
@@ -301,10 +317,11 @@
                                   (if gpt2 (reg ep) (href (nth 3 hs)))
                                   (pr/f32-hex-wire (f64/ 1.0 (f64sqrt (f64 hd)))) (reg c) (reg s)
                                   (reg bt) (reg sl) (reg sm) width bs))
+           (msl (mdl/infermodelconfig-max-seq-len cfg))
            (xe (emit ep (cat "GATHER " (weight mw emb (* v d)) " " (reg tok) " " (str v) " " (str d))))
            (x (if gpt2
-                (let ((pe (emit xe (cat "GATHER " (weight mw "transformer.wpe.weight" (* n-pos d)) " " (reg pos)
-                                       " " (str n-pos) " " (str d)))))
+                (let ((pe (emit xe (cat "GATHER " (weight mw "transformer.wpe.weight" (* msl d)) " " (reg pos)
+                                       " " (str msl) " " (str d)))))
                   (bin-op pe "add" (reg xe) (reg pe))) xe))
            (l (decode-layers x mw args gpt2 0 (mdl/infermodelconfig-n-layers cfg)))
            (h (norm-op l (reg l) mw args (if gpt2 "transformer.ln_f.weight" "model.norm.weight")
@@ -415,4 +432,123 @@
     (let* ((sess (decodeplan-sess plan))
            (p (rt/rt-plan-free sess (decodeplan-id plan)))
            (r (mdl/infer-free-fwd-plan! sess (decodeplan-resident plan))))
-      (if (eq (car p) 'err) p r))))
+      (if (eq (car p) 'err) p r)))
+
+  ;; Compiles a single-token CPU decode plan reusing resident's existing RoPE/constant tables and
+  ;; attaches its daemon plan ID onto resident. Returns resident unchanged if ineligible or on error.
+  (def attach-decode-plan! ((sess rt/RtSession) (mw mdl/ModelWeights) (resident mdl/FwdPlan)
+                            (max-blocks i64) (block-size i64)) -> mdl/FwdPlan (!io !fs !net !try)
+    (let* ((cfg (mdl/modelweights-cfg mw))
+           (arch (mdl/infermodelconfig-arch cfg))
+           (layers (mdl/infermodelconfig-n-layers cfg))
+           (gpt2 (eq arch 'gpt2))
+           (n-pos (if gpt2
+                    (let ((kv-cap (fx* max-blocks block-size))
+                          (msl (mdl/infermodelconfig-max-seq-len cfg)))
+                      (if (fx< msl kv-cap) msl kv-cap))
+                    (mdl/fwdplan-n-pos resident)))
+           (need-w (if (fx> block-size 0) (fx/ (fx+ n-pos (fx- block-size 1)) block-size) 0)))
+      (if (not (and (equal (rt/rtsession-backend sess) "cpu")
+                    (or (eq arch 'llama) gpt2)
+                    (fx>= layers 1) (fx<= layers 511)
+                    (or gpt2 (fx> (mdl/fwdplan-cos-h resident) 0))
+                    (fx>= n-pos 1) (fx<= n-pos (mdl/infermodelconfig-max-seq-len cfg))
+                    (fx>= need-w 1) (fx<= need-w max-blocks) (fx<= need-w 512)
+                    (valid-decode-config-p cfg arch n-pos need-w block-size)))
+        resident
+        (let* ((built (xa-try (lambda () (decode-program mw resident n-pos need-w block-size))))
+               (created (if (eq (at built 0) 'ok)
+                          (let ((p (at built 1)))
+                            (rt/rt-plan-create sess (fx+ 1 (fx* 2 layers)) (car p) (cdr p)))
+                          (cons 'err (at built 1)))))
+          (if (eq (car created) 'ok)
+            (mdl/fwdplan-with-decode resident (cdr created) need-w block-size)
+            resident)))))
+
+  ;; Writes block-table entries from bt into v starting at dst, padding remaining width with -1.
+  (def- fill-bt-meta ((v !i32-vec) (bt (list i64)) (dst i64) (end i64)) -> !i32-vec
+    (if (fx>= dst end)
+      v
+      (let* ((blk (if (null bt) -1 (car bt)))
+             (rest (if (null bt) nil (cdr bt)))
+             ((v2 !i32-vec) (put v dst blk)))
+        (fill-bt-meta v2 rest (fx+ dst 1) end))))
+
+  ;; Builds the packed i32 metadata vector [tok, pos, phys, off, bt[0..width-1]].
+  (def- build-decode-meta ((tok i64) (pos i64) (phys i64) (off i64) (bt (list i64)) (width i64)) -> i32-vec
+    (let* (((v0 !i32-vec) (i32-vec-make (fx+ 4 width) -1))
+           ((v1 !i32-vec) (put v0 0 tok))
+           ((v2 !i32-vec) (put v1 1 pos))
+           ((v3 !i32-vec) (put v2 2 phys))
+           ((v4 !i32-vec) (put v3 3 off)))
+      (fill-bt-meta v4 bt 4 (fx+ 4 width))))
+
+  ;; Downloads a single row of full logits from logits-h as (ok . (list logits-row)).
+  (def- download-logits-row! ((sess rt/RtSession) (logits-h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((r (rt/rt-download-f32 sess logits-h)))
+      (if (eq (car r) 'err) r
+        (let ((v (cdr r)))
+          (cons 'ok (list (logits-list v (fx- (f32-vec-len v) 1) nil)))))))
+
+  ;; Reads either the greedy token id or the fallback logits row from [probe-h, logits-h], matching
+  ;; infer-ragged-forward-plan!'s return contract and always freeing both handles.
+  (def- finish-decode-step! ((sess rt/RtSession) (outputs (list i64)) (greedy bool))
+    -> (pair sym any) (!io !fs-ro !net !try)
+    (if (not (fx= (length outputs) 2))
+      (cons 'err "expected static decode outputs [probe, logits]")
+      (let* ((probe-h (car outputs))
+             (logits-h (cadr outputs))
+             (res (if (not greedy)
+                    (download-logits-row! sess logits-h)
+                    (let ((rp (rt/rt-download-f32 sess probe-h)))
+                      (if (eq (car rp) 'err) rp
+                        (let ((p (cdr rp)))
+                          (if (and (fx= (f32-vec-len p) 2)
+                                   (num/f64-finite-p (f32-vec-ref p 1))
+                                   (num/f64-finite-p (f32-vec-ref p 0)))
+                            (cons 'ok (list (int (f64- 0.0 (f32-vec-ref p 0)))))
+                            (download-logits-row! sess logits-h)))))))
+             (f1 (rt/rt-free sess probe-h))
+             (f2 (rt/rt-free sess logits-h)))
+        (cond ((eq (car res) 'err) res) ((eq (car f1) 'err) f1) ((eq (car f2) 'err) f2) (t res)))))
+
+  ;; Returns t iff a single-token step satisfies every invariant of plan's compiled DecodePlan.
+  (def decode-plan-eligible-p ((cfg mdl/InferModelConfig) (plan mdl/FwdPlan) (num-copies i64)
+                               (slices (list any)) (toks (list i64)) (pos-ids (list i64))
+                               (q-lens (list i64)) (seq-lens (list i64)) (slots (list i64))
+                               (bt (list i64)) (skip-logits bool)) -> bool
+    (if (or skip-logits (fx<= (mdl/fwdplan-dec-plan-id plan) 0) (not (fx= num-copies 0))
+            (not (null slices)) (null toks) (not (null (cdr toks)))
+            (null q-lens) (not (null (cdr q-lens))) (not (fx= (car q-lens) 1))
+            (null pos-ids) (null seq-lens) (null slots) (null (cdr slots)))
+      nil
+      (let* ((pos (car pos-ids))
+             (bs (mdl/fwdplan-dec-bs plan))
+             (w (mdl/fwdplan-dec-width plan))
+             (blk-idx (fx/ pos bs))
+             (phys (car slots))
+             (off (cadr slots)))
+        (and (fx>= pos 0) (fx< pos (fx* w bs))
+             (if (eq (mdl/infermodelconfig-arch cfg) 'gpt2)
+               (fx< pos (mdl/infermodelconfig-max-seq-len cfg))
+               (fx< pos (mdl/fwdplan-n-pos plan)))
+             (fx= (car seq-lens) (fx+ pos 1))
+             (fx= (fxmod pos bs) off)
+             (fx< blk-idx (length bt))
+             (fx= (nth blk-idx bt) phys)))))
+
+  ;; Executes one single-token decode step via plan's compiled DecodePlan (1 PLAN_RUN donating its
+  ;; metadata upload), returning (ok . (list tok-id-or-logits-row)) like infer-ragged-forward-plan!.
+  (def exec-decode-step! ((sess rt/RtSession) (plan mdl/FwdPlan)
+                          (k-pools (list i64)) (v-pools (list i64))
+                          (tok i64) (pos i64) (phys i64) (off i64)
+                          (bt (list i64)) (greedy bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((width (mdl/fwdplan-dec-width plan))
+           (rmeta (rt/rt-upload-i32 sess (build-decode-meta tok pos phys off bt width))))
+      (if (eq (car rmeta) 'err) rmeta
+        (let* ((mh (cdr rmeta))
+               (rr (rt/rt-plan-run sess (mdl/fwdplan-dec-plan-id plan)
+                                   (cons mh (kv-bindings k-pools v-pools nil)) (list mh))))
+          (if (eq (car rr) 'err)
+            (let ((_f (rt/rt-free sess mh))) rr)
+            (finish-decode-step! sess (cdr rr) greedy)))))))

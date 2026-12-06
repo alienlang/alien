@@ -22,7 +22,8 @@
     db-index-eq db-index-range db-index-range-desc db-pk-range
     db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
     db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del
-    db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired)
+    db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired
+    single-overwrite-p total-snap-rows)
 
   (import result :as res)
   (import exp.db.types :as dbt)
@@ -636,8 +637,12 @@
       acc
       (total-rows-loop tables (cdr tids) (fx+ acc (len (tabledata-rows (get tables (car tids))))))))
 
+  ;; Count total rows across all tables in a snap (wraps internal total-rows-loop).
+  (def total-snap-rows ((snap DbSnap)) -> i64
+    (total-rows-loop (dbsnap-tables snap) (map-keys (dbsnap-tables snap)) 0))
+
   ;; True when a single-op overwrite did not increase row count, skipping full-table scan.
-  (def- single-overwrite-p ((old-snap DbSnap) (new-snap DbSnap) (ops (list TxnOp))) -> bool
+  (def single-overwrite-p ((old-snap DbSnap) (new-snap DbSnap) (ops (list TxnOp))) -> bool
     (if (and (not (null ops)) (null (cdr ops)))
       (match (car ops)
         ((TxnPut tid _ _)
