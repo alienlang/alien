@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **16 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln)), and opt-in experimental scripting packages in [`lib/exp/`](../lib/exp/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
+Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **16 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** ([`lib/result.aln`](../lib/result.aln), [`lib/result_io.aln`](../lib/result_io.aln)), and opt-in packages in [`lib/exp/`](../lib/exp/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -32,7 +32,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-24--xa-write-elf-raw)
 - [11. Standard Pure Macro Library (`lib/macros.aln`, `16` Macros)](#11-standard-pure-macro-library-libmacrosaln-16-macros)
 - [12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)](#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
-- [13. Opt-in Experimental Package Tier (`lib/exp/`)](#13-opt-in-experimental-package-tier-libexp)
+- [13. Opt-in Package Tier (`lib/exp/`)](#13-opt-in-package-tier-libexp)
 
 ---
 
@@ -691,9 +691,9 @@ All 15 generic combinators and container lookups declare explicit function-level
 
 ---
 
-## 13. Opt-in Experimental Package Tier ([`lib/exp/`](../lib/exp/README.md))
+## 13. Opt-in Package Tier ([`lib/exp/`](../lib/exp/README.md))
 
-The [`lib/exp/`](../lib/exp/README.md) directory provides **12 top-level opt-in experimental modules**: 6 data/protocol/confinement modules (`exp.json`, `exp.path`, `exp.jsonl`, `exp.fs_safe`, `exp.sse`, `exp.jsonrpc`) and 6 scripting modules (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`; full scripting guide and `build/alien-run` reference in [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)).
+The [`lib/exp/`](../lib/exp/README.md) directory provides **12 core opt-in modules** documented below (6 data/protocol/confinement modules: `exp.json`, `exp.path`, `exp.jsonl`, `exp.fs_safe`, `exp.sse`, `exp.jsonrpc`, and 6 scripting modules: `exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`; full scripting guide and `build/alien-run` reference in [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)), alongside the opt-in stack packages (`exp.db`, `exp.dw`, `exp.web`, `exp.mobile`, `exp.ml`).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
@@ -701,7 +701,7 @@ The [`lib/exp/`](../lib/exp/README.md) directory provides **12 top-level opt-in 
 - **Pure & static capabilities**: `exp.json`, `exp.path`, `exp.jsonl`, `exp.sse`, `exp.jsonrpc`, `exp.str`, `exp.sjson`, and `exp.cli` are `pure` (`--caps none` compatible). OS-facing modules (`exp.fs_safe`, `exp.sh`, `exp.bench`, `exp.testkit`) declare minimal per-function capabilities.
 
 ```bash
-# Compile and run with experimental libraries enabled
+# Compile and run with opt-in lib/exp/ libraries enabled
 build/alien --lib-dir lib --file app.aln --run main
 ```
 
