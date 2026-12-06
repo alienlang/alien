@@ -401,7 +401,7 @@
            (same (and (has a k) (has b k) (equal (get a k) (get b k)))))
       (xav-fpm-merge-keys (cdr ks) a b
         (cond
-          ((or (fx= k 36) (fx= k 37))
+          ((or (fx= k 36) (fx= k 37) (fx= k 38) (fx= k 39) (fx= k 40) (fx= k 41) (fx= k 42))
            (let ((m (fxor (get-or a k 0) (get-or b k 0))))
              (if (fx= m 0) acc (put acc k m))))
           (same (put acc k (get a k)))
@@ -624,7 +624,7 @@
     (t
      (let ((rtag (get rslots roff)))
        (cond
-         ((or (eq rtag 'nfx) (eq rtag 'fx)) 1)
+         ((or (eq rtag 'nfx) (eq rtag 'nfx-nil) (eq rtag 'fx)) 1)
          ((eq rtag 'uninit) (if gc-p 2 3))
          ((not (null rtag)) 2)
          (gc-p 1)
@@ -836,7 +836,9 @@
              (let ((roff (fx+ (fx+ be off) 8)))
                (values (xav-vk-set vk dst (xav-frame-load-kind roff -40 rslots (xav-is-gc-slot-p framed nslots roff)))
                        rslots
-                       (xav-nfx-put nfx dst (and (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx))))))
+                       (xav-nfx-put nfx dst
+                         (and (fx= (fxand roff 7) 0)
+                              (let ((rt (get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil))))))))
             ((numberp be)
              ;; Outside a frame, every rsp/rbp/fp-copy load is raw (2): unframed stack slots are not tracked in rslots
              ;; and may hold saved rbp, the return address, or unframed raw pushes/writes.
@@ -911,7 +913,7 @@
                     ((numberp be) 2)
                     (t 3)))
               (dk (if (fx= op 74) (xav-vk-join1 lk (xav-vk-get vk 0)) lk))
-              (ln (and fp (fx= (fxand roff 7) 0) (eq (get rslots roff) 'nfx)))
+              (ln (and fp (fx= (fxand roff 7) 0) (let ((rt (get rslots roff))) (or (eq rt 'nfx) (eq rt 'nfx-nil)))))
               (dnfx (if (fx= op 74) (or ln (xav-nfx-p nfx 0)) ln))
               (nrslots (if fp (xav-taint-store-range roff (fx+ roff 8) rslots) rslots)))
          (values (xav-vk-set vk d dk) nrslots (xav-nfx-put nfx d dnfx))))

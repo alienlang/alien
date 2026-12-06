@@ -519,7 +519,7 @@
 ;; (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
 (def xa-gtyp-eval-vec-make (args_orig arg_vals state dyn)
   (let* ((dyn1 (xa-gtyp-chk-bi-args "vec-make" 2 arg_vals 0 state dyn))
-         (er (xa-gtyp-eval-vec-elems (cdr arg_vals) dyn1))
+         (er (xa-gtyp-eval-vec-elems (cdr arg_vals) dyn1 (vec-ref state 10)))
          (vt (car er))
          (et0 (if (and (pairp vt) (equal (car vt) "g")) (car (nth 2 vt)) nil))
          (et (if (or (equal et0 "nil") (equal (car args_orig) 0)) nil et0)))
