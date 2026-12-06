@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 61 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -35,12 +35,17 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 
+# Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
+# its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+def xa_gtyp_eval_ho_bi(hn, argc, args_orig, arg_vals, env, state, dyn):
+    return xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn))
+
 # Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 # `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 # `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 # effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 # its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
-def xa_gtyp_eval_ho_bi(hn, argc, args_orig, arg_vals, env, state, dyn):
+def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
     if (al_equal(hn, "funcall") and pairp(arg_vals)):
         _sl0 = (xa_gtyp_chk_strict_lam_args([head(args_orig)], None, state, dyn) if pairp(args_orig) else True)
         return xa_gtyp_call_fn_type(
@@ -960,14 +965,14 @@ def xa_gtyp_apcv_plain(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, cu
     hasf = (al_bool((not (fnent is None))) or al_bool((not (fhit is None))))
     par = (al_at(fnent, 0) if (not (fnent is None)) else xa_list_len(ptypes))
     _sl = (xa_gtyp_chk_strict_lam_args(args_orig, ptypes, state, dyn) if al_truthy(state[10]) else True)
-    dyn1 = ((
+    dyn1 = (dyn if al_truthy(xa_gtyp_gen_pred_call_p(hn, argc, state)) else ((
         lambda la:
             xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la))
     )((
             xa_gtyp_lit_args(args_orig, arg_vals, ptypes, env, state, dyn, None)
             if ((fnent is None) or al_truthy(al_at(fnent, 3)))
             else cons(arg_vals, dyn)
-        )) if (al_truthy(hasf) and al_num_eq(argc, par) and ((fnent is None) or (al_at(fnent, 4) is None))) else (xa_gtyp_chk_any_args(hn, arg_vals, state, dyn) if ((hasf is None) or al_num_eq(argc, par)) else dyn))
+        )) if (al_truthy(hasf) and al_num_eq(argc, par) and ((fnent is None) or (al_at(fnent, 4) is None))) else (xa_gtyp_chk_any_args(hn, arg_vals, state, dyn) if ((hasf is None) or al_num_eq(argc, par)) else dyn)))
     if al_truthy(xa_gtyp_widened_p(grhit)):
         return cons(None, dyn1)
     elif (not (grhit is None)):

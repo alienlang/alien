@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -164,7 +164,7 @@ func xaGtypEffDefiniteP(ef any) any {
 // that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
 // effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
 // A user nominal whose declared fields make such a claim (`xa-gtyp-nom-claim-p`) and a type parameter a generic
-// re-check marks (`xa-gtyp-tp-marked-p`) claim too. A function's own parameters are negative: they only constrain
+// re-check marks (`xa-gtyp-tp-marked-p`, or `xa-gtyp-tp-nmarked-p` in the negative reading) claim too. A function's own parameters are negative: they only constrain
 // what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
 // a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
 func xaGtypEffClaimP(stk any, subst any, n any) any {
@@ -202,7 +202,8 @@ func xaGtypClaimPushG(name any, args any, pos any, idx any, subst any, rem any) 
 }
 
 // Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
-// and parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`).
+// parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
+// user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
 func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 	if (stk == nil) {
 		return nil
@@ -214,7 +215,7 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 		if (n > (4 * xaGtypSizeLim())) {
 			return true
 		} else if (pairp(t0) == nil) {
-			if (alTruthy(pos) && stringp(t0) && alTruthy(xaGtypNomClaimP(t0, subst))) {
+			if (stringp(t0) && alTruthy(xaGtypNomPolClaimP(t0, pos, subst))) {
 				return true
 			} else {
 				return xaGtypEffClaimPolP(rem, subst, (n + 1))
@@ -236,7 +237,7 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 				)
 			}
 		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
-			if (alTruthy(pos) && alTruthy(xaGtypNomClaimP(t0, subst))) {
+			if alTruthy(xaGtypNomPolClaimP(t0, pos, subst)) {
 				return true
 			} else {
 				lits := xaNthSafe(3, t0)
@@ -254,7 +255,7 @@ func xaGtypEffClaimPolP(stk any, subst any, n any) any {
 				)
 			}
 		} else if alEqual(alHead(t0), "tp") {
-			if (alTruthy(pos) && alTruthy(xaGtypTpMarkedP(nth(1, t0), subst))) {
+			if alTruthy(func() any { if alTruthy(pos) { return xaGtypTpMarkedP(nth(1, t0), subst) }; return xaGtypTpNmarkedP(nth(1, t0), subst) }()) {
 				return true
 			} else {
 				return xaGtypEffClaimPolP(rem, subst, (n + 1))
@@ -424,7 +425,8 @@ func xaGtypEffEraseArgsBadP(name any, mode any, args any, idx any, subst any) an
 }
 
 // Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-// contravariant definite effect claim.
+// contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
 func xaGtypEffEraseBadP(t1 any, subst any) any {
 	return alAnd(
 		pairp(t1),
@@ -432,7 +434,12 @@ func xaGtypEffEraseBadP(t1 any, subst any) any {
 			return alAnd(
 				(alEqual(alHead(t1), "g") || alEqual(alHead(t1), "m")),
 				func() any {
-					return xaGtypEffEraseArgsBadP(nth(1, t1), xaGtypInvMode(nth(1, t1)), nth(2, t1), 0, subst)
+					return alOr(
+						xaGtypEffEraseArgsBadP(nth(1, t1), xaGtypInvMode(nth(1, t1)), nth(2, t1), 0, subst),
+						func() any {
+							return xaGtypEraseNegP(t1, subst)
+						},
+					)
 				},
 			)
 		},
@@ -522,7 +529,28 @@ func xaGtypClaimNomName(t0 any) any {
 // `" ?eclaims"` (`xa-gtyp-claim-noms`): one of its declared fields, such as the `r` of
 // `(struct Holder2 (r (Router !pure)))`, makes a definite effect claim no type argument of it covers.
 func xaGtypNomClaimP(t0 any, subst any) any {
-	tbl := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?eclaims") }()
+	return xaGtypNomTblClaimP(t0, " ?eclaims", subst)
+}
+
+// True when the user nominal `t0` names is in the NEGATIVE effect-claim table (`" ?enclaims"`): a declared field owes
+// an obligation its holder must supply, as `(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))` makes every caller of
+// `f` pass a pure callback, so a Box escaping into `any` would let an index read hand `f` an impure one.
+func xaGtypNomNegclaimP(t0 any, subst any) any {
+	return xaGtypNomTblClaimP(t0, " ?enclaims", subst)
+}
+
+// The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise.
+func xaGtypNomPolClaimP(t0 any, pos any, subst any) any {
+	if alTruthy(pos) {
+		return xaGtypNomClaimP(t0, subst)
+	} else {
+		return xaGtypNomNegclaimP(t0, subst)
+	}
+}
+
+// True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`.
+func xaGtypNomTblClaimP(t0 any, key any, subst any) any {
+	tbl := func() any { if (subst == nil) { return nil }; return alGet(subst, key) }()
 	return alAnd(
 		(!(tbl == nil)),
 		func() any {
@@ -538,6 +566,13 @@ func xaGtypNomClaimP(t0 any, subst any) any {
 // for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
 func xaGtypTpMarkedP(nm any, subst any) any {
 	ms := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?efftp") }()
+	return alAnd((!(ms == nil)), func() any { return xaSbHasP(nm, ms) })
+}
+
+// True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
+// a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+func xaGtypTpNmarkedP(nm any, subst any) any {
+	ms := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?effntp") }()
 	return alAnd((!(ms == nil)), func() any { return xaSbHasP(nm, ms) })
 }
 
@@ -803,28 +838,31 @@ func xaGtypWithTvarNoms(keys any, st0 any) any {
 	}
 }
 
-// `st0` with the effect-claim table of its user nominals (`xa-gtyp-claim-noms` over its `keys`) under
-// `" ?eclaims"` when one qualifies.
+// `st0` with the positive and negative effect-claim tables of its user nominals (`xa-gtyp-claim-noms` over its
+// `keys`) under `" ?eclaims"` and `" ?enclaims"`, each stored when non-empty.
 func xaGtypWithClaimNoms(keys any, st0 any) any {
-	tbl := xaGtypClaimNoms(keys, st0)
-	if (tbl == nil) {
-		return st0
+	tbls := xaGtypClaimNoms(keys, st0)
+	st1 := func() any { if (alHead(tbls) == nil) { return st0 }; return alPut(st0, " ?eclaims", alHead(tbls)) }()
+	if (alTail(tbls) == nil) {
+		return st1
 	} else {
-		return alPut(st0, " ?eclaims", tbl)
+		return alPut(st1, " ?enclaims", alTail(tbls))
 	}
 }
 
-// Effect-claim table (`name -> t`) of the user nominals recorded in `st0`, or nil when none qualifies: a struct or
-// ADT whose declared field types make a definite effect claim by themselves (`xa-gtyp-eff-claim-p` with its own
-// type parameters rigid and its effect parameters standing for `!dyn`, which its type arguments cover), directly
-// or through a field of another qualifying nominal; iterated to a fixpoint over the finite set of declarations.
+// Effect-claim tables `(positive . negative)` (each `name -> t`, or nil) of the user nominals recorded in `st0`: a
+// struct or ADT whose declared field types make a definite effect claim by themselves in the positive reading
+// (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
+// `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
+// for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
+// to a joint fixpoint over the finite set of declarations.
 func xaGtypClaimNoms(keys any, st0 any) any {
 	decls := xaGtypClaimDecls(keys, st0, nil)
 	tvtbl := xaSbGetVal(" ?tvar", st0)
 	if (decls == nil) {
-		return nil
+		return alCons(nil, nil)
 	} else {
-		return xaGtypClaimFix(decls, nil, tvtbl)
+		return xaGtypClaimFix(decls, nil, nil, tvtbl)
 	}
 }
 
@@ -864,39 +902,69 @@ func xaGtypClaimTmap(tps any, acc any) any {
 	}
 }
 
-// Fixpoint of `xa-gtyp-claim-noms`: each pass moves every pending declaration whose fields claim under `tbl` into
-// it, and a pass that moves none ends the iteration, so it runs at most one pass per declaration.
-func xaGtypClaimFix(decls any, tbl any, tvtbl any) any {
-	r := xaGtypClaimPass(decls, tbl, tvtbl, nil, nil)
+// Joint fixpoint of `xa-gtyp-claim-noms` over the positive table `ptbl` and the negative table `ntbl`: each pass reads
+// every pending declaration's fields both ways under the current tables, enters it into the table of each reading
+// that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
+// per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
+func xaGtypClaimFix(decls any, ptbl any, ntbl any, tvtbl any) any {
+	r := xaGtypClaimPass(decls, ptbl, ntbl, tvtbl, nil, nil)
 	if alTruthy(nth(0, r)) {
-		return xaGtypClaimFix(nth(2, r), nth(1, r), tvtbl)
+		return xaGtypClaimFix(nth(3, r), nth(1, r), nth(2, r), tvtbl)
 	} else {
-		return tbl
+		return alCons(ptbl, ntbl)
 	}
 }
 
-// One pass of `xa-gtyp-claim-fix`, returning `(moved-p tbl pending)`.
-func xaGtypClaimPass(decls any, tbl any, tvtbl any, moved any, pend any) any {
+// One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`.
+func xaGtypClaimPass(decls any, ptbl any, ntbl any, tvtbl any, moved any, pend any) any {
 	if (decls == nil) {
-		return []any{moved, tbl, pend}
+		return []any{moved, ptbl, ntbl, pend}
 	} else {
 		d := alHead(decls)
+		nm := alHead(d)
 		s0 := xaAvlPut(
-			" ?eclaims",
-			tbl,
-			func() any { if (tvtbl == nil) { return nil }; return xaAvlPut(" ?tvar", tvtbl, nil) }(),
+			" ?enclaims",
+			ntbl,
+			xaAvlPut(
+				" ?eclaims",
+				ptbl,
+				func() any { if (tvtbl == nil) { return nil }; return xaAvlPut(" ?tvar", tvtbl, nil) }(),
+			),
 		)
-		if alTruthy(xaGtypEffClaimP(alTail(d), s0, 0)) {
-			return xaGtypClaimPass(alTail(decls), xaAvlPut(alHead(d), true, tbl), tvtbl, true, pend)
-		} else {
-			return xaGtypClaimPass(alTail(decls), tbl, tvtbl, moved, alCons(d, pend))
-		}
+		p0 := (!(xaSbGetVal(nm, ptbl) == nil))
+		n0 := (!(xaSbGetVal(nm, ntbl) == nil))
+		p1 := alOr(p0, func() any { return xaGtypEffClaimP(alTail(d), s0, 0) })
+		n1 := alOr(
+			n0,
+			func() any {
+				return xaGtypEffClaimPolP(xaGtypClaimPushPol(alTail(d), nil, nil), s0, 0)
+			},
+		)
+		moved1 := alOr(
+			moved,
+			func() any {
+				return alOr(
+					alAnd(p1, func() any { return (!alTruthy(p0)) }),
+					func() any {
+						return alAnd(n1, func() any { return (!alTruthy(n0)) })
+					},
+				)
+			},
+		)
+		return xaGtypClaimPass(
+			alTail(decls),
+			func() any { if (alTruthy(p1) && (!alTruthy(p0))) { return xaAvlPut(nm, true, ptbl) }; return ptbl }(),
+			func() any { if (alTruthy(n1) && (!alTruthy(n0))) { return xaAvlPut(nm, true, ntbl) }; return ntbl }(),
+			tvtbl,
+			moved1,
+			func() any { if (alTruthy(p1) && alTruthy(n1)) { return pend }; return alCons(d, pend) }(),
+		)
 	}
 }
 
 // Type parameters among `tps` that a generic instantiation `tmap` binds (under `subst`) to a type making a definite
-// effect claim.
-func xaGtypEffTpBound(tps any, tmap any, subst any, acc any) any {
+// effect claim (`neg` nil), or to one owing a negative effect obligation (`neg` t, `xa-gtyp-eff-claim-neg-p`).
+func xaGtypEffTpBound(tps any, tmap any, subst any, acc any, neg any) any {
 	if (tps == nil) {
 		return acc
 	} else {
@@ -907,7 +975,7 @@ func xaGtypEffTpBound(tps any, tmap any, subst any, acc any) any {
 				return alAnd(
 					(!(alTail(hit) == nil)),
 					func() any {
-						return xaGtypEffClaimP([]any{alTail(hit)}, subst, 0)
+						return func() any { if alTruthy(neg) { return xaGtypEffClaimNegP(alTail(hit), subst) }; return xaGtypEffClaimP([]any{alTail(hit)}, subst, 0) }()
 					},
 				)
 			},
@@ -917,6 +985,7 @@ func xaGtypEffTpBound(tps any, tmap any, subst any, acc any) any {
 			tmap,
 			subst,
 			func() any { if alTruthy(hot) { return alCons(alHead(tps), acc) }; return acc }(),
+			neg,
 		)
 	}
 }
@@ -1110,17 +1179,32 @@ func xaGtypStrListInAvlP(tps any, done any) any {
 
 // Re-runs the generic checker over the body `frec` of `fn` with the type parameters in AVL set `tpavl` marked as
 // claiming (`" ?efftp"`, seeded into the substitution by `xa-gtyp-init-dyn`), so a body casting an unknown value into
-// one of them is refused. A generic declaring no result type is checked against the result inferred for its body
+// one of them is refused, or with `neg` as owing a negative effect obligation (`" ?effntp"`), so a body letting one
+// escape into `any` is refused. A generic declaring no result type is checked against the result inferred for its body
 // (`grtbl`, its variables renamed apart by `xa-gtyp-fresh-uvs-eval`) unless that result is missing or widened. The set
-// is also kept as `" ?efftp-active:<fn>"`, so polymorphic recursion re-checks only when it marks a further parameter
-// (at most `|tps|` nested re-checks per function). Returns the sandbox work clock `w`, advanced by the re-check when
-// `state` has a budget.
-func xaGtypEffTpRecheck(fn any, frec any, ghit any, tpavl any, state any, w any) any {
+// is also kept as `" ?efftp-active:<fn>"` (`" ?effntp-active:<fn>"`), so polymorphic recursion re-checks only when it
+// marks a further parameter (at most `|tps|` nested re-checks per function and reading). Returns the sandbox work clock
+// `w`, advanced by the re-check when `state` has a budget.
+func xaGtypEffTpRecheck(fn any, frec any, ghit any, tpavl any, neg any, state any, w any) any {
 	st0a := alVecRef(state, 3)
 	funs := alVecRef(state, 1)
 	grtbl := alVecRef(state, 5)
 	wlim := alVecRef(state, 8)
-	st0 := xaSbPut(" ?efftp", tpavl, xaSbPut(alCat(" ?efftp-active:", fn), tpavl, st0a))
+	st0 := func() any {
+		if alTruthy(neg) {
+			return xaSbPut(
+				" ?efftp",
+				nil,
+				xaSbPut(" ?effntp", tpavl, xaSbPut(alCat(" ?effntp-active:", fn), tpavl, st0a)),
+			)
+		} else {
+			return xaSbPut(
+				" ?effntp",
+				nil,
+				xaSbPut(" ?efftp", tpavl, xaSbPut(alCat(" ?efftp-active:", fn), tpavl, st0a)),
+			)
+		}
+	}()
 	rawps := alHead(ghit)
 	fntps := xaSbGetVal(alCat(" ?gfntp:", fn), st0)
 	sktmap := xaGtypRetOnlyTmap(
@@ -1170,10 +1254,11 @@ func xaGtypEffTpRecheck(fn any, frec any, ghit any, tpavl any, state any, w any)
 
 // At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
 // (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
-// instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), unless all of them are already active for `hn`. A
-// body the module does not hold, as for a generic imported from a separately compiled unit, cannot be re-checked,
-// so such an instantiation is refused (fail closed). Skipped while return types are inferred. Returns `dyn`, its
-// work clock advanced in a sandbox.
+// instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
+// negative effect obligation (a value of it flows into the body, which must not hand it to `any`), each unless all of
+// them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
+// compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
+// are inferred. Returns `dyn`, its work clock advanced in a sandbox.
 func xaGtypEffTpChkCall(hn any, tps any, tmap any, state any, dyn any) any {
 	if ((tps == nil) || (!(alVecRef(state, 6) == nil))) {
 		return dyn
@@ -1181,24 +1266,47 @@ func xaGtypEffTpChkCall(hn any, tps any, tmap any, state any, dyn any) any {
 		st0 := alVecRef(state, 3)
 		ghit := xaSbGetVal(alCat(" ?gfn:", hn), st0)
 		grhit := func() any { if ((ghit == nil) || (!(alTail(ghit) == nil))) { return nil }; return xaSbGetVal(hn, alVecRef(state, 5)) }()
-		bound := func() any { if (ghit == nil) { return nil }; return xaGtypEffTpBound(xaGtypTpOutFilter(tps, ghit, grhit, nil), tmap, alHead(dyn), nil) }()
+		bound := func() any { if (ghit == nil) { return nil }; return xaGtypEffTpBound(xaGtypTpOutFilter(tps, ghit, grhit, nil), tmap, alHead(dyn), nil, nil) }()
+		nbound := func() any { if (ghit == nil) { return nil }; return xaGtypEffTpBound(tps, tmap, alHead(dyn), nil, true) }()
 		funs := alVecRef(state, 1)
 		frec := func() any { if (funs == nil) { return nil }; return alGet(funs, hn) }()
-		if (bound == nil) {
+		if ((bound == nil) && (nbound == nil)) {
 			return dyn
 		} else if ((frec == nil) || (nth(3, frec) == nil)) {
 			panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": generic ", alCat(hn, alCat(" is defined in a separately compiled unit, so its body cannot be re-checked for the ", "effect-carrying instantiation of its type parameters; compile the units together"))))))
 		} else {
-			prev := xaSbGetVal(alCat(" ?efftp-active:", hn), st0)
-			if alTruthy(xaGtypStrListInAvlP(bound, prev)) {
+			return xaGtypEffTpRecheckIf(
+				hn,
+				frec,
+				ghit,
+				nbound,
+				true,
+				state,
+				xaGtypEffTpRecheckIf(hn, frec, ghit, bound, nil, state, dyn),
+			)
+		}
+	}
+}
+
+// Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
+// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+// `dyn`, its work clock advanced in a sandbox.
+func xaGtypEffTpRecheckIf(hn any, frec any, ghit any, bound any, neg any, state any, dyn any) any {
+	if (bound == nil) {
+		return dyn
+	} else {
+		prev := xaSbGetVal(
+			alCat(func() any { if alTruthy(neg) { return " ?effntp-active:" }; return " ?efftp-active:" }(), hn),
+			alVecRef(state, 3),
+		)
+		if alTruthy(xaGtypStrListInAvlP(bound, prev)) {
+			return dyn
+		} else {
+			w := xaGtypEffTpRecheck(hn, frec, ghit, xaStrListToAvl(bound, prev), neg, state, alTail(dyn))
+			if (alVecRef(state, 8) == nil) {
 				return dyn
 			} else {
-				w := xaGtypEffTpRecheck(hn, frec, ghit, xaStrListToAvl(bound, prev), state, alTail(dyn))
-				if (alVecRef(state, 8) == nil) {
-					return dyn
-				} else {
-					return alCons(alHead(dyn), w)
-				}
+				return alCons(alHead(dyn), w)
 			}
 		}
 	}
@@ -1797,7 +1905,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		} else if (pairp(t1) && alEqual(alHead(t1), "h") && pairp(t2) && alEqual(alHead(t2), "h")) {
 			return xaGtypUnifyHH(t1, t2, rem, subst, n)
 		} else if (pairp(t1) && alEqual(alHead(t1), "h") && stringp(t2)) {
-			if alTruthy(xaGtypHetCompatStrP(t1, t2)) {
+			if (alTruthy(xaGtypHetCompatStrP(t1, t2)) && (xaGtypEffClaimNegP(t1, subst) == nil)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else {
 				return alCons(nil, subst)
@@ -1809,7 +1917,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		} else if (pairp(t1) && alEqual(alHead(t1), "g") && pairp(t2) && alEqual(alHead(t2), "h")) {
 			return xaGtypUnifyGH(t1, t2, rem, subst, n)
 		} else if (pairp(t1) && (alEqual(alHead(t1), "g") || alEqual(alHead(t1), "m")) && stringp(t2)) {
-			if alTruthy(xaGtypGradualCompatP(t1, t2)) {
+			if (alTruthy(xaGtypGradualCompatP(t1, t2)) && (xaGtypEraseNegP(t1, subst) == nil)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else {
 				return alCons(nil, subst)
@@ -1939,7 +2047,8 @@ func xaGtypUnifyOrT2(t1 any, t2 any, rem any, subst any, n any) any {
 }
 
 // `unify-loop-n` bare-name/bare-name arm: identical, numeric-widenable, symbol-widenable, or the handful of accepted
-// vec/struct, list/pair relations unify, and a bare `vec` never satisfies a struct's own field claims.
+// vec/struct, list/pair relations unify; a bare `vec` never satisfies a struct's own field claims, and a struct owing
+// a negative effect obligation never passes for a bare `vec` (whose reads are `any`).
 // local
 func xaGtypUnifyStrs(t1 any, t2 any, rem any, subst any, n any) any {
 	if alEqual(t1, t2) {
@@ -1949,6 +2058,8 @@ func xaGtypUnifyStrs(t1 any, t2 any, rem any, subst any, n any) any {
 	} else if alTruthy(xaSymWidenOkP(t1, t2)) {
 		return xaGtypUnifyLoopN(rem, subst, n)
 	} else if (alEqual(t1, "vec") && alTruthy(xaTypIsStructP(t2)) && alTruthy(xaGtypNomClaimP(t2, subst))) {
+		return alCons(nil, subst)
+	} else if (alEqual(t2, "vec") && alTruthy(xaTypIsStructP(t1)) && alTruthy(xaGtypNomNegclaimP(t1, subst))) {
 		return alCons(nil, subst)
 	} else if ((alTruthy(xaTypIsStructP(t1)) && alEqual(t2, "vec")) ||
 		(alTruthy(xaTypIsStructP(t2)) && alEqual(t1, "vec")) ||
@@ -2371,22 +2482,27 @@ func xaGtypOpenUvP(d any) any {
 // Initial `(subst . next-uid)` state for one generic-checker run in module table `st0` (the uid starts at `w` under a
 // sandbox work budget `wlim`, else at 1). `subst` starts out holding `st0` itself under `" ?st0"`, so unifier guards
 // (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading, plus the nominal
-// effect-claim table (`" ?eclaims"`) and the type parameters a generic re-check marks (`" ?efftp"`), both read by
-// `xa-gtyp-eff-claim-p`. Unification variable ids are fixnums, so the string keys never meet a binding.
+// effect-claim tables (`" ?eclaims"`, `" ?enclaims"`) and the type parameters a generic re-check marks
+// (`" ?efftp"`, `" ?effntp"`), all read by `xa-gtyp-eff-claim-pol-p`. Unification variable ids are fixnums, so the string keys
+// never meet a binding.
 func xaGtypInitDyn(st0 any, wlim any, w any) any {
 	gid := func() any { if (wlim == nil) { return 1 }; return w }()
 	if (st0 == nil) {
 		return alCons(nil, gid)
 	} else {
 		cl := xaSbGetVal(" ?eclaims", st0)
+		ncl := xaSbGetVal(" ?enclaims", st0)
 		tv := xaSbGetVal(" ?tvar", st0)
 		mk := xaSbGetVal(" ?efftp", st0)
+		nmk := xaSbGetVal(" ?effntp", st0)
 		ec := xaSbGetVal(" ?effcov", st0)
-		s1 := xaAvlPut(" ?st0", st0, nil)
+		s0 := xaAvlPut(" ?st0", st0, nil)
+		s1 := func() any { if (ncl == nil) { return s0 }; return xaAvlPut(" ?enclaims", ncl, s0) }()
 		s2 := func() any { if (cl == nil) { return s1 }; return xaAvlPut(" ?eclaims", cl, s1) }()
 		s3 := func() any { if (tv == nil) { return s2 }; return xaAvlPut(" ?tvar", tv, s2) }()
 		s4 := func() any { if (ec == nil) { return s3 }; return xaAvlPut(" ?effcov", ec, s3) }()
-		return alCons(func() any { if (mk == nil) { return s4 }; return xaAvlPut(" ?efftp", mk, s4) }(), gid)
+		s5 := func() any { if (nmk == nil) { return s4 }; return xaAvlPut(" ?effntp", nmk, s4) }()
+		return alCons(func() any { if (mk == nil) { return s5 }; return xaAvlPut(" ?efftp", mk, s5) }(), gid)
 	}
 }
 

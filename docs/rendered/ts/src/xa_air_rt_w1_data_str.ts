@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 16 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 17 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4424,6 +4424,179 @@ export function xaAirRtW1dVecMakeRoutines(): unknown {
           ]
         ]
       ]
+    ]
+  ];
+}
+
+/**
+ * Windows x64 one-row gather-dot loop of rt_w1d_f32_dots (src/xa_air_rt_w1_data_bytes.aln, kept here for that file's
+ * size cap): Win64 allocates only xmm0..xmm5, so the x86-64 arm's eight 8-lane accumulators spill and a spilled
+ * 256-bit value has no lowering. Each row keeps its own two accumulators (the same 16 canonical lanes, f64 reduction
+ * xa-air-rt-w1d-f32-red-x64 and unfused tail), so every result is bit-identical to the x86-64 arm.
+ */
+export function xaAirRtW1dF32DotsWin(): unknown {
+  return [
+    sym("windows"),
+    [
+      sym("let"),
+      [
+        [
+          sym("has"),
+          sym("i64"),
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n]
+        ],
+        [sym("rb4"), sym("i64"), [sym("shl"), sym("rs"), 2n]],
+        [sym("lim16"), sym("i64"), [sym("and"), sym("dim"), -16n]],
+        [sym("i"), sym("i64"), 0n]
+      ],
+      [
+        sym("if"),
+        [sym("=="), sym("has"), 0n],
+        [
+          sym("progn"),
+          [
+            sym("while"),
+            [sym("<"), sym("i"), sym("cnt")],
+            [
+              sym("let"),
+              [
+                [
+                  sym("r"),
+                  sym("i64"),
+                  [
+                    sym("if"),
+                    [sym("=="), sym("idp"), 0n],
+                    [sym("+"), sym("start"), sym("i")],
+                    [
+                      sym("sext"),
+                      sym("i64"),
+                      [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("idp")], sym("i"), 4n, 0n]
+                    ]
+                  ]
+                ]
+              ],
+              [
+                sym("storex"),
+                sym("f64"),
+                [sym("i64->ptr"), sym("op")],
+                sym("i"),
+                8n,
+                0n,
+                [
+                  sym("call"),
+                  "rt_w1d_f32_dot32_sc",
+                  sym("qp"),
+                  [sym("+"), sym("fp"), [sym("*"), sym("r"), sym("rb4")]],
+                  sym("dim")
+                ]
+              ]
+            ],
+            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+          ],
+          [sym("ret")]
+        ]
+      ],
+      [
+        sym("while"),
+        [sym("<"), sym("i"), sym("cnt")],
+        [
+          sym("let*"),
+          [
+            [
+              sym("r0"),
+              sym("i64"),
+              [
+                sym("if"),
+                [sym("=="), sym("idp"), 0n],
+                [sym("+"), sym("start"), sym("i")],
+                [
+                  sym("sext"),
+                  sym("i64"),
+                  [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("idp")], sym("i"), 4n, 0n]
+                ]
+              ]
+            ],
+            [sym("pa"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("fp"), [sym("*"), sym("r0"), sym("rb4")]]]],
+            [sym("pq"), sym("ptr"), [sym("i64->ptr"), sym("qp")]],
+            [sym("a0"), [sym("vec"), sym("f32"), 8n], [sym("vzero"), [sym("vec"), sym("f32"), 8n]]],
+            [sym("a1"), [sym("vec"), sym("f32"), 8n], [sym("vzero"), [sym("vec"), sym("f32"), 8n]]],
+            [sym("k"), sym("i64"), 0n],
+            [sym("da"), sym("f64"), [sym("f"), 0.0]]
+          ],
+          [
+            sym("while"),
+            [sym("<"), sym("k"), sym("lim16")],
+            [
+              sym("set!"),
+              sym("a0"),
+              [
+                sym("vfma"),
+                [sym("vload"), [sym("vec"), sym("f32"), 8n], sym("pa"), 0n],
+                [sym("vload"), [sym("vec"), sym("f32"), 8n], sym("pq"), 0n],
+                sym("a0")
+              ]
+            ],
+            [
+              sym("set!"),
+              sym("a1"),
+              [
+                sym("vfma"),
+                [sym("vload"), [sym("vec"), sym("f32"), 8n], sym("pa"), 32n],
+                [sym("vload"), [sym("vec"), sym("f32"), 8n], sym("pq"), 32n],
+                sym("a1")
+              ]
+            ],
+            [sym("set!"), sym("pq"), [sym("ptr+"), sym("pq"), 64n]],
+            [sym("set!"), sym("pa"), [sym("ptr+"), sym("pa"), 64n]],
+            [sym("set!"), sym("k"), [sym("+"), sym("k"), 16n]]
+          ],
+          [
+            sym("if"),
+            [sym("<="), [sym("+"), sym("k"), 8n], sym("dim")],
+            [
+              sym("progn"),
+              [
+                sym("set!"),
+                sym("a0"),
+                [
+                  sym("vfma"),
+                  [sym("vload"), [sym("vec"), sym("f32"), 8n], sym("pa"), 0n],
+                  [sym("vload"), [sym("vec"), sym("f32"), 8n], sym("pq"), 0n],
+                  sym("a0")
+                ]
+              ],
+              [sym("set!"), sym("pq"), [sym("ptr+"), sym("pq"), 32n]],
+              [sym("set!"), sym("pa"), [sym("ptr+"), sym("pa"), 32n]],
+              [sym("set!"), sym("k"), [sym("+"), sym("k"), 8n]]
+            ]
+          ],
+          xaAirRtW1dF32RedX64(sym("a0"), sym("a1"), sym("da")),
+          [sym("vzeroupper")],
+          [
+            sym("while"),
+            [sym("<"), sym("k"), sym("dim")],
+            [
+              sym("set!"),
+              sym("da"),
+              [
+                sym("fadd"),
+                sym("da"),
+                [
+                  sym("fmul"),
+                  [sym("f32->f64"), [sym("load"), sym("f32"), sym("pq"), 0n]],
+                  [sym("f32->f64"), [sym("load"), sym("f32"), sym("pa"), 0n]]
+                ]
+              ]
+            ],
+            [sym("set!"), sym("pq"), [sym("ptr+"), sym("pq"), 4n]],
+            [sym("set!"), sym("pa"), [sym("ptr+"), sym("pa"), 4n]],
+            [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+          ],
+          [sym("storex"), sym("f64"), [sym("i64->ptr"), sym("op")], sym("i"), 8n, 0n, sym("da")],
+          [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]]
+        ]
+      ],
+      [sym("ret")]
     ]
   ];
 }

@@ -593,12 +593,15 @@ def xa_gtyp_chk_ret(expr, env, exp, state, dyn):
         else:
             raise RuntimeError(("Type error in " + (state[0] + (": return expected " + (xa_gtyp_fmt_eval(exp, head(dyn1), None) + (", got " + xa_gtyp_fmt_eval(tr, head(dyn1), None)))))))
 
-# Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression.
+# Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
+# variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
 def xa_gtyp_chk_push_seq(exprs, env, exp, stk):
     if (exprs is None):
         return stk
     elif (tail(exprs) is None):
         return cons([head(exprs), env, exp], stk)
+    elif symbolp(head(exprs)):
+        return xa_gtyp_chk_push_seq(tail(exprs), env, exp, stk)
     else:
         return xa_gtyp_chk_push_seq(tail(exprs), env, exp, cons([head(exprs), env, None], stk))
 
@@ -721,7 +724,7 @@ def xa_gtyp_chk_loop(stk, state, dyn):
         env = nth(1, item)
         exp = nth(2, item)
         if (pairp(expr) is None):
-            if ((exp is None) and (state[8] is None)):
+            if ((exp is None) and (state[8] is None) and (symbolp(expr) is None)):
                 return xa_gtyp_chk_loop(rem, state, dyn)
             else:
                 return xa_gtyp_chk_loop(rem, state, xa_gtyp_chk_ret(expr, env, exp, state, dyn))

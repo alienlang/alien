@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 12 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 24 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -18,19 +18,50 @@ function al_equal(a, b) { // equal: structural; returns true or null
   }
   return null;
 }
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
 function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. */
+/**
+ * True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
+ * nominal name claims through the negative table (`xa-gtyp-nom-negclaim-p`).
+ */
 function xaGtypEffClaimNegP(t0, subst) {
-  return (pairp(t0) ? xaGtypEffClaimPolP([cons(t0, null)], subst, 0n) : null);
+  if (stringp(t0)) {
+    return xaGtypNomNegclaimP(t0, subst);
+  } else {
+    return (pairp(t0) ? xaGtypEffClaimPolP([cons(t0, null)], subst, 0n) : null);
+  }
 }
 
 /** Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms. */
@@ -156,6 +187,168 @@ function xaGtypArgSkipP(ta, tk, dyn) {
   );
 }
 
+/**
+ * True when collapsing `t1` (`("g"/"m" name args)`) to a bare container or nominal name drops a negative effect
+ * obligation that its readers would then see as `any`: one owed through a covariant argument or a literal slot
+ * (`(list pure-g)` as `list`), or a user nominal's own fields. Invariant and contravariant arguments are left to the
+ * either-polarity erasure rule (`xa-gtyp-eff-erase-args-bad-p`), so a typed pure-protocol pid still meets a bare pid.
+ */
+function xaGtypEraseNegP(t1, subst) {
+  return (
+    pairp(t1)
+      ? (
+        (al_equal(head(t1), "g") || al_equal(head(t1), "m"))
+          ? al_or(
+            xaGtypNomNegclaimP(t1, subst),
+            () => al_or(
+              xaGtypEraseNegArgsP(nth(1n, t1), xaGtypInvMode(nth(1n, t1)), nth(2n, t1), 0n, subst),
+              () => xaGtypAnyNegP(xaNthSafe(3n, t1), subst)
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Worker of `xa-gtyp-erase-neg-p` over the type arguments `args` of `name` from position `idx`. */
+function xaGtypEraseNegArgsP(name, mode, args, idx, subst) {
+  if ((pairp(args) === null)) {
+    return null;
+  } else {
+    const m = xaGtypInvModeAt(name, mode, idx, subst);
+    if (((!(al_eq(m, sym("strict")))) &&
+      (!(al_eq(m, sym("contra")))) &&
+      al_truthy(xaGtypEffClaimNegP(head(args), subst)))) {
+      return true;
+    } else {
+      return xaGtypEraseNegArgsP(name, mode, tail(args), (idx + 1n), subst);
+    }
+  }
+}
+
+/** True when a type of the list `ts` (nil or not a list: none) owes a negative effect obligation. */
+function xaGtypAnyNegP(ts, subst) {
+  if ((pairp(ts) === null)) {
+    return null;
+  } else if (al_truthy(xaGtypEffClaimNegP(head(ts), subst))) {
+    return true;
+  } else {
+    return xaGtypAnyNegP(tail(ts), subst);
+  }
+}
+
+/**
+ * Join result `r` of two branch types, kept as their closed union when a side owes a negative effect obligation that
+ * `r` no longer owes (the gradual join widened it to `any`, a bare `fn` or a bare container): `(if c 1 pure-g)` is no
+ * `any` for `funcall` to feed, and `(if c (vec 1 2) (make-Box pure-g))` no bare `vec` for `at` to read. A result
+ * demanding bottom where a side owed the obligation (a function meet taking `(Opt __err__)`) accepts nothing there,
+ * so it stands.
+ */
+function xaGtypJoinKeepNeg(r, d1, d2, subst) {
+  if (((al_truthy(xaGtypEffClaimNegP(d1, subst)) || al_truthy(xaGtypEffClaimNegP(d2, subst))) &&
+    (xaGtypEffClaimNegP(r, subst) === null) &&
+    (xaGtypBotPosLoop([cons(r, null)], subst, 0n, null) === null))) {
+    return xaGtypMkOr([d1, d2]);
+  } else {
+    return r;
+  }
+}
+
+/**
+ * `xa-gtyp-join-keep-neg` over a whole branch join of `t1` and `t2`, whose `(type . dyn)` answer is `res`, so every
+ * arm of `xa-gtyp-join-eval` (`values`, fixed-length vectors, failed variable joins included) keeps the obligation.
+ */
+function xaGtypJoinTopKeepNeg(t1, t2, res) {
+  const subst = head(tail(res));
+  if ((al_truthy(xaGtypEffClaimNegP(t1, subst)) || al_truthy(xaGtypEffClaimNegP(t2, subst)))) {
+    return cons(
+      xaGtypJoinKeepNeg(head(res), xaGtypResolveEval(t1, subst, null), xaGtypResolveEval(t2, subst, null), subst),
+      tail(res)
+    );
+  } else {
+    return res;
+  }
+}
+
+/**
+ * Element type answer `res` (`(type . dyn)`) of `at`/`vec-ref` on `t0` at index form `idx`, refused when it is `any`
+ * while `t0` owes a negative effect obligation: a dynamic index into a `(struct Box (f (fn ((fn (i64) i64 !pure))
+ * i64)))`, or an index into a union holding one, would read `f` as `any` for `funcall` to feed an impure callback.
+ * Slot 0 of a struct or ADT is its tag, which every generated predicate and accessor reads.
+ */
+function xaGtypVecrefNegChk(hn, t0, idx, state, res) {
+  if (((head(res) === null) &&
+    (!(al_equal(idx, 0n) && stringp(t0) && al_truthy(xaTypIsStructP(t0)))) &&
+    al_truthy(xaGtypEffClaimNegP(t0, head(tail(res)))))) {
+    throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": " + (hn + (" cannot type an element of " + (xaGtypFmtEval(t0, head(tail(res)), null) + (", which holds a value owing an effect obligation (give it a precise type, or read a struct field" + " with a literal index or its accessor)"))))))));
+  } else {
+    return res;
+  }
+}
+
+/**
+ * `(type . dyn1)` of `(at x idx)`, literal `idx >= 1`, on a struct or ADT `t0` the declared-field path does not type
+ * (type metadata `tm`): a slot of an ADT owing a negative effect obligation is the closed union of that slot over
+ * the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
+ */
+function xaGtypNomAtType(t0, idx, tm, st0, dyn1) {
+  const nt = (
+    ((!(tm === null)) && al_truthy(nth(3n, tm)) && al_truthy(xaGtypNomNegclaimP(t0, head(dyn1))))
+      ? xaGtypAdtHeldSlots(nth(2n, tm), idx, st0, null)
+      : null
+  );
+  return cons(((nt === null) ? xaGtypNormBase(xaTypStField(t0, idx, st0)) : xaGtypMkOr(nt)), dyn1);
+}
+
+/** Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does). */
+function xaGtypAdtHeldSlots(vars, idx, st0, acc) {
+  if ((vars === null)) {
+    return reverse(acc);
+  } else if (((pairp(head(vars)) === null) || (xaListLen(tail(head(vars))) < idx))) {
+    return xaGtypAdtHeldSlots(tail(vars), idx, st0, acc);
+  } else {
+    return xaGtypAdtHeldSlots(tail(vars), idx, st0, cons(xaGtypRawEval(nth((idx - 1n), tail(head(vars))), null, st0, null), acc));
+  }
+}
+
+/**
+ * At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
+ * filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
+ * negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+ */
+function xaGtypChkApplyUnkCallee(hn, arg_vals, args_orig, env, state, dyn) {
+  if ((al_equal(hn, "apply") &&
+    pairp(arg_vals) &&
+    pairp(tail(arg_vals)) &&
+    al_truthy((() => {
+      const ft0 = xaGtypDeref(head(arg_vals), head(dyn));
+      return (al_bool((ft0 === null)) || al_equal(ft0, "fn"));
+    })()))) {
+    const lo = (pairp(args_orig) ? head(reverse(args_orig)) : null);
+    const n = (xaListLen(arg_vals) + ((pairp(lo) && al_truthy(xaProperListP(lo))) ? xaListLen(lo) : 1n));
+    return xaGtypChkApplyClaims(
+      tail(arg_vals),
+      (pairp(args_orig) ? tail(args_orig) : null),
+      xaGtypAnyParams(n, null),
+      env,
+      state,
+      dyn
+    );
+  } else {
+    return dyn;
+  }
+}
+
+/** `n` parameters of unknown type (`any`), as a parameter type list. */
+function xaGtypAnyParams(n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaGtypAnyParams((n - 1n), cons(null, acc));
+  }
+}
+
 /** Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before. */
 function xaGtypJoinAnyClaim(d1, d2, subst) {
   if (((d1 === null) && al_truthy(xaGtypEffClaimNegP(d2, subst)))) {
@@ -194,16 +387,59 @@ function xaGtypOrRefineMem(bn, m, truth) {
   }
 }
 
-/** Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots. */
+/**
+ * True when `hn` called with one argument is an unmodified compiler-generated struct or ADT predicate
+ * (`xa-gtyp-gen-pred-p`): it only tests its argument's tag, so a value owing a negative effect obligation may
+ * reach its `any` parameter without escaping, as `(Box-p u)` does when it narrows a `(or str Box)` union.
+ */
+function xaGtypGenPredCallP(hn, argc, state) {
+  const n = (stringp(hn) ? al_len(hn) : 0n);
+  return (
+    (argc === 1n)
+      ? (
+        (n > 2n)
+          ? (
+            (al_at(hn, al_wrap((n - 2n))) === 45n)
+              ? (
+                ((al_at(hn, al_wrap((n - 1n))) === 112n) || (al_at(hn, al_wrap((n - 1n))) === 80n))
+                  ? (() => {
+                    const st0 = al_vec_ref(state, 3n);
+                    const base = al_sub(stringDowncase(hn), 0n, al_wrap((n - 2n)));
+                    return (
+                      al_truthy(al_or(xaSbHasP(("struct:" + base), st0), () => xaSbHasP(("data:" + base), st0)))
+                        ? xaGtypGenPredP(hn, base, al_vec_ref(state, 1n), st0)
+                        : null
+                    );
+                  })()
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`). */
 function xaGtypChkAnyArgs(hn, args, state, dyn) {
+  if (al_truthy(xaGtypGenPredCallP(hn, xaListLen(args), state))) {
+    return dyn;
+  } else {
+    return xaGtypChkAnyArgsLoop(hn, args, state, dyn);
+  }
+}
+
+/** Worker of `xa-gtyp-chk-any-args` raising the direct call's type error on the first obligated actual. */
+function xaGtypChkAnyArgsLoop(hn, args, state, dyn) {
   if ((args === null)) {
     return dyn;
   } else {
     const ta = head(args);
-    if ((pairp(ta) && al_truthy(xaGtypEffClaimNegP(ta, head(dyn))))) {
+    if (al_truthy(xaGtypEffClaimNegP(ta, head(dyn)))) {
       throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": argument to " + (hn + (" expected any, got " + xaGtypFmtEval(ta, head(dyn), null)))))));
     } else {
-      return xaGtypChkAnyArgs(hn, tail(args), state, dyn);
+      return xaGtypChkAnyArgsLoop(hn, tail(args), state, dyn);
     }
   }
 }

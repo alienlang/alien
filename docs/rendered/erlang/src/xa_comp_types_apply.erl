@@ -1,13 +1,26 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_eval_ho_bi/7, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_set/2, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_flag_cands_idx/7, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_gen_union_all_err_p/1, xa_gtyp_gen_union_has_vals_p/1, xa_gtyp_gen_union_join_vals/3, xa_gtyp_gen_union_fits_p/3, xa_gtyp_gen_union_eval/5, xa_gtyp_gen_union_try/4, xa_gtyp_chk_bot_sinks/5, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_eval_uniq/5, xa_gtyp_try_atom_val/2]).
+-export([xa_gtyp_eval_ho_bi/7, xa_gtyp_eval_ho_bi_core/7, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_set/2, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_flag_cands_idx/7, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_gen_union_all_err_p/1, xa_gtyp_gen_union_has_vals_p/1, xa_gtyp_gen_union_join_vals/3, xa_gtyp_gen_union_fits_p/3, xa_gtyp_gen_union_eval/5, xa_gtyp_gen_union_try/4, xa_gtyp_chk_bot_sinks/5, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_eval_uniq/5, xa_gtyp_try_atom_val/2]).
+
+%% Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
+%% its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+xa_gtyp_eval_ho_bi(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
+    xa_gtyp_eval_ho_bi_core(
+        Hn,
+        Argc,
+        ArgsOrig,
+        ArgVals,
+        Env,
+        State,
+        xa_gtyp_chk_apply_unk_callee(Hn, ArgVals, ArgsOrig, Env, State, Dyn)
+    ).
 
 %% Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 %% `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 %% `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
 %% effectful callback extracted from a container still demands its capability instead of escaping unchecked;
 %% its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
-xa_gtyp_eval_ho_bi(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
+xa_gtyp_eval_ho_bi_core(Hn, Argc, ArgsOrig, ArgVals, Env, State, Dyn) ->
     case ((Hn =:= "funcall") andalso (is_list(ArgVals) andalso ArgVals =/= [])) of
         true -> _Sl0 = case (is_list(ArgsOrig) andalso ArgsOrig =/= []) of
             true -> xa_gtyp_chk_strict_lam_args([al_car(ArgsOrig)], nil, State, Dyn);
@@ -1250,17 +1263,20 @@ xa_gtyp_apcv_plain(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Grhit, Curfn, F
         true -> xa_gtyp_chk_strict_lam_args(ArgsOrig, Ptypes, State, Dyn);
         false -> true
     end,
-    Dyn1 = case (al_truthy(Hasf) andalso
-        (Argc =:= Par) andalso
-        ((Fnent =:= nil orelse Fnent =:= []) orelse al_null(al_at(Fnent, 4)))) of
-        true -> La = case ((Fnent =:= nil orelse Fnent =:= []) orelse al_truthy(al_at(Fnent, 3))) of
-            true -> xa_gtyp_lit_args(ArgsOrig, ArgVals, Ptypes, Env, State, Dyn, nil);
-            false -> al_cons(ArgVals, Dyn)
-        end,
-        xa_gtyp_chk_arg_pairs(Hn, al_car(La), Ptypes, State, al_cdr(La));
-        false -> case ((Hasf =:= nil orelse Hasf =:= []) orelse (Argc =:= Par)) of
-            true -> xa_gtyp_chk_any_args(Hn, ArgVals, State, Dyn);
-            false -> Dyn
+    Dyn1 = case al_truthy(xa_gtyp_gen_pred_call_p(Hn, Argc, State)) of
+        true -> Dyn;
+        false -> case (al_truthy(Hasf) andalso
+            (Argc =:= Par) andalso
+            ((Fnent =:= nil orelse Fnent =:= []) orelse al_null(al_at(Fnent, 4)))) of
+            true -> La = case ((Fnent =:= nil orelse Fnent =:= []) orelse al_truthy(al_at(Fnent, 3))) of
+                true -> xa_gtyp_lit_args(ArgsOrig, ArgVals, Ptypes, Env, State, Dyn, nil);
+                false -> al_cons(ArgVals, Dyn)
+            end,
+            xa_gtyp_chk_arg_pairs(Hn, al_car(La), Ptypes, State, al_cdr(La));
+            false -> case ((Hasf =:= nil orelse Hasf =:= []) orelse (Argc =:= Par)) of
+                true -> xa_gtyp_chk_any_args(Hn, ArgVals, State, Dyn);
+                false -> Dyn
+            end
         end
     end,
     case al_truthy(xa_gtyp_widened_p(Grhit)) of

@@ -2232,8 +2232,9 @@ function xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st) {
 
 /**
  * Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
- * vbroadcastsd/vbroadcastss/vpbroadcastb from a register; a 16-byte i8 splat multiplies the low byte by 0x01010101
- * in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+ * vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
+ * destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
+ * pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
  */
 function xaBeX64VFastBroadcast(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, st) {
   const vi = xaBeX64VecInfo(d0Ty);
@@ -2257,10 +2258,15 @@ function xaBeX64VFastBroadcast(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, st) {
     }
   } else if (((tb === 32n) && (al_equal(ety, "f64") || al_equal(ety, "f32")))) {
     const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
-    if ((sx < 0n)) {
-      return null;
+    const opc = (al_equal(ety, "f64") ? 165n : 166n);
+    if ((sx >= 0n)) {
+      return xaBeX64Emit([opc, dx, sx], st);
+    } else if (al_eq(tag, sym("var"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpXmm(srcOp, dx, locMap, vmap, fr, null, __th_1);
+      return xaBeX64Emit([opc, dx, dx], __th_2);
     } else {
-      return xaBeX64Emit([(al_equal(ety, "f64") ? 165n : 166n), dx, sx], st);
+      return null;
     }
   } else if (((tb === 32n) && al_equal(ety, "i8"))) {
     const sg = xaBeX64SelOpGpr(srcOp, locMap, vmap, fr);

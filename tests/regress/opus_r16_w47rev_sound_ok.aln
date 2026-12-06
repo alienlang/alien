@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-47 review (R16) positive control: the shapes the sealed negative-claim escapes sit next to stay accepted, so
+;; obligated values still flow where the obligation is kept or never read: ADT slots through `match` and generated
+;; accessors (which read the tag slot 0), a literal struct field, a typed `(map str F)` lookup, generic identity
+;; without a declared result, `apply` of it, `len` / `vec-len` of obligated containers, a variable statement, and
+;; plain values through bare `fn` and untyped callees.
+(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))
+
+(data Hook (Live (f (fn ((fn (i64) i64 !pure)) i64))) (Off))
+
+;; Calls its callback, declared pure, on 41.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+;; A pure callback.
+(def pl ((x i64)) -> i64 (+ x 1))
+
+;; Generic identity with an inferred result, which keeps its argument's type.
+(def (id A) ((x A)) x)
+
+;; Untyped identity.
+(def id-untyped (g) g)
+
+;; Calls a bare-`fn` callee on a plain value.
+(def run-bare ((f fn)) -> any (funcall f 5))
+
+;; Reads a Hook's callback through `match`.
+(def hook-run ((h Hook)) -> i64
+  (match h ((Live f) (funcall f pl)) ((Off) 0)))
+
+;; Runs every accepted shape.
+(def main () -> (list i64)
+  (let* ((b (make-Box pure-g))
+         (h (Live pure-g))
+         ((m (map str (fn ((fn (i64) i64 !pure)) i64))) (map "k" pure-g))
+         (tag-ok (if (eq (at b 0) (at b 0)) 1 0)))
+    (progn
+      pure-g
+      (list (hook-run h) (funcall (Live-f h) pl) (funcall (at b 1) pl) tag-ok (funcall (get m "k") pl)
+            (funcall (id pure-g) pl) (funcall (apply id (list pure-g)) pl) (len (list pure-g pure-g))
+            (vec-len (vec pure-g)) (vec-len b) (run-bare id-untyped) (funcall id-untyped 3)))))

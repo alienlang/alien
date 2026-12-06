@@ -670,12 +670,15 @@ pub fn xa_gtyp_chk_ret(expr: Val, env: Val, exp: Val, state: Val, dyn_: Val) -> 
     }
 }
 
-/// Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression.
+/// Pushes body expressions onto the generic typecheck stack, forwarding `exp` only to the final tail expression; a
+/// variable alone as a statement has no effect to check, so only a tail variable is typed (`xa-gtyp-chk-loop`).
 pub fn xa_gtyp_chk_push_seq(exprs: Val, env: Val, exp: Val, stk: Val) -> Val {
     if exprs.is_none() {
         stk
     } else if tail(exprs).is_none() {
         cons(vec![head(exprs), env, exp], stk)
+    } else if symbolp(head(exprs)) {
+        xa_gtyp_chk_push_seq(tail(exprs), env, exp, stk)
     } else {
         xa_gtyp_chk_push_seq(tail(exprs), env, exp, cons(vec![head(exprs), env, None], stk))
     }
@@ -824,7 +827,7 @@ pub fn xa_gtyp_chk_loop(stk: Val, state: Val, dyn_: Val) -> Val {
         let env = nth(1, item);
         let exp = nth(2, item);
         if pairp(expr).is_none() {
-            if (exp.is_none() && state[8].is_none()) {
+            if (exp.is_none() && state[8].is_none() && symbolp(expr).is_none()) {
                 xa_gtyp_chk_loop(rem, state, dyn_)
             } else {
                 xa_gtyp_chk_loop(rem, state, xa_gtyp_chk_ret(expr, env, exp, state, dyn_))

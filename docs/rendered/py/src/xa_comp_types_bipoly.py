@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -48,15 +48,25 @@ def xa_gtyp_eval_bi_poly(hn, argc, args_orig, arg_vals, state, dyn):
             lambda: al_or(
                 xa_gtyp_eval_bi_poly_cons(hn, argc, args_orig, arg_vals, state, dyn),
                 lambda: al_or(
-                    xa_gtyp_eval_bi_poly_cxr(hn, argc, arg_vals, state, dyn),
+                    xa_gtyp_read_neg_chk(hn, head(arg_vals), state, xa_gtyp_eval_bi_poly_cxr(hn, argc, arg_vals, state, dyn)),
                     lambda: al_or(
-                        xa_gtyp_eval_bi_poly_seq(hn, argc, args_orig, arg_vals, state, dyn),
+                        xa_gtyp_read_neg_chk(hn, (nth(1, arg_vals) if al_equal(hn, "nth") else head(arg_vals)), state, xa_gtyp_eval_bi_poly_seq(hn, argc, args_orig, arg_vals, state, dyn)),
                         lambda: xa_gtyp_eval_bi_poly_map(hn, argc, args_orig, arg_vals, state, dyn)
                     )
                 )
             )
         )
     )
+
+# `eval-bi-poly` answer `res` of a read (`car`/`cdr`/`cadr`/`cddr`, `nth`, `elt`) from the container type `tc`, refused
+# when it is `any` while `tc` owes a negative effect obligation (`xa-gtyp-vecref-neg-chk`), as a heterogeneous
+# `(list 1 pure-g)` does; nil when the bucket did not handle the call.
+# local
+def xa_gtyp_read_neg_chk(hn, tc, state, res):
+    if (res is None):
+        return None
+    else:
+        return xa_gtyp_vecref_neg_chk(hn, tc, None, state, res)
 
 # `eval-bi-poly` bucket for `vec-len`/`len`: bare-tagged arguments raise, every other shape resolves to `i64`.
 # local
@@ -2513,12 +2523,13 @@ def xa_gtyp_scope_evars(state):
 
 # Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
 # arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
-# `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments.
+# `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
+# callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`).
 def xa_gtyp_call_fn_type(callee, ftype, arg_vals, args_orig, env, state, dyn):
     ft = xa_gtyp_deref(ftype, head(dyn))
     if ((ft is None) or al_equal(ft, "fn") or al_equal(ft, "__err__")):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
-        return cons(None, dyn)
+        return cons(None, (dyn if al_equal(ft, "__err__") else xa_gtyp_chk_any_args(callee, arg_vals, state, dyn)))
     elif (pairp(ft) and al_equal(head(ft), "fn")):
         fps = nth(1, ft)
         fret = nth(2, ft)
@@ -2776,11 +2787,13 @@ def xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, subst):
         return None
 
 # Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
-# claim (`xa-gtyp-eff-claim-p`) is kept. A missing key yields `nil`, through which no callback can run, so a lookup
-# in a typed `(map str (Router !pure))` stays usable although no value of unknown type may pass for that type.
+# claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
+# which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
+# unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
 def xa_gtyp_get_claim_val(vt, subst):
     r = xa_gtyp_resolve_eval(vt, subst, None)
-    if ((not (r is None)) and al_truthy(xa_gtyp_eff_claim_p([r], subst, 0))):
+    if ((not (r is None)) and
+        (al_truthy(xa_gtyp_eff_claim_p([r], subst, 0)) or al_truthy(xa_gtyp_eff_claim_neg_p(r, subst)))):
         return r
     else:
         return None
@@ -2832,10 +2845,15 @@ def xa_gtyp_chk_claim_arg(ta, tk, state, dyn):
 # `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 # fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 # `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
-# recorded element types may put any of them anywhere, and any other list holds elements of unknown type.
+# recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
+# holds elements of unknown type.
 def xa_gtyp_chk_apply_rest_claims(lt, lo, ps, env, state, dyn):
     if ((ps is None) or al_equal(lt, "nil")):
         return dyn
+    elif al_truthy(xa_gtyp_or_p(lt)):
+        return xa_gtyp_chk_apply_rest_or(nth(1, lt), ps, env, state, dyn)
+    elif (pairp(lt) and al_equal(head(lt), "?")):
+        return xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(nth(1, lt), head(dyn)), None, ps, env, state, dyn)
     elif (pairp(lo) and
         symbolp(head(lo)) and
         al_equal(xa_bi_name(str(head(lo))), "list") and
@@ -2861,6 +2879,13 @@ def xa_gtyp_chk_apply_rest_claims(lt, lo, ps, env, state, dyn):
     else:
         return xa_gtyp_chk_apply_same_claims([None], ps, state, dyn)
 
+# `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread.
+def xa_gtyp_chk_apply_rest_or(ms, ps, env, state, dyn):
+    if (ms is None):
+        return dyn
+    else:
+        return xa_gtyp_chk_apply_rest_or(tail(ms), ps, env, state, xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(head(ms), head(dyn)), None, ps, env, state, dyn))
+
 # Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
 def xa_gtyp_chk_apply_lit_claims(es, ps, env, state, dyn):
     if ((es is None) or (ps is None)):
@@ -2878,16 +2903,32 @@ def xa_gtyp_chk_apply_same_claims(ets, ps, state, dyn):
 
 # Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
 # direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`) is unified with
-# each of them and raises the direct call's type error on a mismatch. Any other parameter is unified with all of them
-# in turn (`xa-gtyp-apply-soft-loop`), so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are
-# bound to the types they receive: `(apply id (list r))` then types as `r` does, never as an open variable a later
-# use could claim as `(Router !pure)` while `r` is an `(Router !io)` or unknown.
+# each of them and raises the direct call's type error on a mismatch, and so is every one of them that owes a negative
+# effect obligation (`xa-gtyp-eff-claim-neg-p`), which a mismatch left to the callee's runtime guards would hand to an
+# `any` or bare-`fn` parameter that never discharges it (`(apply id-untyped (list pure-g))`). Any other value is
+# unified with the parameter in turn (`xa-gtyp-apply-soft-loop`, after the obligated ones), so its open variables,
+# such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive: `(apply id (list r))` then
+# types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
 def xa_gtyp_chk_apply_each_claim(ets, tk, state, dyn):
     if (al_truthy(xa_gtyp_eff_claim_p([tk], head(dyn), 0)) or
         al_truthy(xa_gtyp_chk_apply_sinks(ets, tk, state, dyn))):
         return xa_gtyp_chk_apply_hard_loop(ets, tk, state, dyn)
     else:
-        return xa_gtyp_apply_soft_loop(ets, tk, dyn, dyn)
+        neg = xa_gtyp_apply_neg_ets(ets, head(dyn), True, None)
+        dyn1 = (dyn if (neg is None) else xa_gtyp_chk_apply_hard_loop(neg, tk, state, dyn))
+        rest = (ets if (neg is None) else xa_gtyp_apply_neg_ets(ets, head(dyn), None, None))
+        return xa_gtyp_apply_soft_loop(rest, tk, dyn1, dyn1)
+
+# The members of `ets` that owe a negative effect obligation (`want` t) or that owe none (`want` nil), in order.
+def xa_gtyp_apply_neg_ets(ets, subst, want, acc):
+    if (ets is None):
+        return reverse(acc)
+    else:
+        return xa_gtyp_apply_neg_ets(tail(ets), subst, want, (
+            cons(head(ets), acc)
+            if al_eq(al_bool((not al_truthy(xa_gtyp_eff_claim_neg_p(head(ets), subst)))), al_bool((not al_truthy(want))))
+            else acc
+        ))
 
 # Rejects an `apply` value of `ets` that would fill a bottom slot of the parameter type `tk`
 # (`xa-gtyp-chk-bot-sinks`); returns nil when none does.

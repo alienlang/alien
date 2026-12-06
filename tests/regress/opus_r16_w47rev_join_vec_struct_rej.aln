@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 review (R16): a branch join of a vector with an obligated struct widened to a bare `vec`; it is now their
+;; union, which `at` refuses to read untyped. Before the fix it compiled and the `!io` callback ran inside `pure-g`,
+;; printing LIVE-IO-IN-PURE.
+(struct Box (f (fn ((fn (i64) i64 !pure)) i64)))
+
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+(def io-cb ((x i64)) -> i64 !io (progn (print "LIVE-IO-IN-PURE") (+ x 1)))
+
+(def opaque (x) x)
+
+(def main () -> i64 (!io !dyn)
+  (let ((v (if (null (opaque 1)) (vec 1 2) (make-Box pure-g))))
+    (funcall (at v 1) io-cb)))
