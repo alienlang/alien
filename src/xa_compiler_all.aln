@@ -280496,7 +280496,7 @@ BF U2 ^ !BF0 xA8w
 ;;;   +376 setup state: 0 untried, -1 unavailable, else the buffer count
 ;;;   +4096/+4104 ACCEPT index and live list; +4112 unlocked SQ handoff
 ;;;   +4176 ACCEPT queue depth; +4192 allocation failures; +4200 idle scan needed
-;;;   +4224 terminal accept successes; +4232 single-shot test injection
+;;;   +4224 terminal accept successes; +4232 next ACCEPT test mode (1 single-shot, 2 EMFILE)
 ;;; acr_uring_pbuf_on: requested buffer count (0 off), bit 16 set by ALIEN_ACR_URING_SEND_ALL=1.
 ;;; Spill (mapping at handle slot +32, 1 = bytes were lost): +0 size, +8 bytes, +16 read offset,
 ;;;   +24 end (1 EOF or -errno), data from +32.
@@ -280702,7 +280702,7 @@ BF U2 ^ !BF0 xA8w
   '(
     ;; The ring's sparse fd index and live list share the same listener records.
     ;; Records hold next/prev/fd/token at +0/+8/+16/+24, flags at +32 (SQE, closing,
-    ;; ever armed, deferred close, cancelling, resume below watermark), FIFO head/tail
+    ;; ever armed, deferred close, cancelling, resume below watermark, test EMFILE), FIFO head/tail
     ;; at +40/+48, handle at +56 and i32 fds at +64. Reserve all 65536 representable fds
     ;; before arming, with demand-paged overflow beyond the hot first page.
     (routine "rt_acr_upb_accept_state" ((r i64) (fd i64)) -> (i64)
@@ -280816,12 +280816,11 @@ BF U2 ^ !BF0 xA8w
       (let* ((fd i64 (- (and id 131071) 65537)) (a i64 (call "rt_acr_upb_accept_state" r fd)))
         (if (or (== a 0) (!= (load i64 (i64->ptr a) 24) id)
                 (!= (and (load i64 (i64->ptr a) 32) 2) 0)) (ret 1))
-        (let ((one i64 (load i64 (i64->ptr r) 4232)))
-          (if (== (call "rt_acr_uring_put_locked" r 13 fd (if (== one 0) 1 0) id) 0) (ret 0))
-          (if (!= one 0) (store i64 (i64->ptr r) 4232 0)))
-        (let ((f i64 (load i64 (i64->ptr a) 32)))
+        (let ((mode i64 (load i64 (i64->ptr r) 4232)) (f i64 (load i64 (i64->ptr a) 32)))
+          (if (== (call "rt_acr_uring_put_locked" r 13 fd (if (== mode 0) 1 0) id) 0) (ret 0))
+          (if (!= mode 0) (store i64 (i64->ptr r) 4232 0))
           (if (!= (and f 4) 0) (store i64 (i64->ptr r) 4144 (+ (load i64 (i64->ptr r) 4144) 1)))
-          (store i64 (i64->ptr a) 32 (or f 5)))
+          (store i64 (i64->ptr a) 32 (or f (if (== mode 2) 69 5))))
         (store i64 (i64->ptr r) 4120 (+ (load i64 (i64->ptr r) 4120) 1))
         (ret 1)))
 
@@ -280892,16 +280891,21 @@ BF U2 ^ !BF0 xA8w
         (ret wake)))
 
     ;; End only this token. Success and transient errors leave other acceptors
-    ;; parked; hard errors fail one call and wait for new demand before rearming.
-    (routine "rt_acr_upb_accept_cqe_locked" ((sb i64) (r i64) (id i64) (res i64) (flags i64) (wake0 i64)) -> (i64)
+    ;; parked; hard errors fail one call and wake the remaining acceptors to retry.
+    (routine "rt_acr_upb_accept_cqe_locked" ((sb i64) (r i64) (id i64) (result i64) (flags i64) (wake0 i64)) -> (i64)
       (attrs noguard)
       (let* ((fd i64 (- (and id 131071) 65537)) (a i64 (call "rt_acr_upb_accept_state" r fd))
              (terminal i64 (if (== (and flags 2) 0) 1 0)) (wake i64 wake0))
         (if (or (== a 0) (!= (load i64 (i64->ptr a) 24) id))
-          (progn (if (>= res 0) (sys-void close res)) (ret wake)))
-        (let ((f i64 (load i64 (i64->ptr a) 32)))
+          (progn (if (>= result 0) (sys-void close result)) (ret wake)))
+        (let ((f i64 (load i64 (i64->ptr a) 32)) (res i64 result))
           (if (!= terminal 0)
-            (progn (store i64 (i64->ptr a) 24 0) (store i64 (i64->ptr a) 32 (and f -50))))
+            (progn
+              (store i64 (i64->ptr a) 24 0)
+              (store i64 (i64->ptr a) 32 (and f -114))
+              ;; Turn a real single-shot completion into EMFILE for the regression test.
+              (if (and (!= (and f 64) 0) (>= res 0))
+                (progn (sys-void close res) (set! res -24)))))
           (if (or (!= (and f 2) 0) (== res -9)
                   (== (call "rt_acr_tcp_fd_live_p" (load i64 (i64->ptr a) 56)) 0))
             (progn
@@ -280925,7 +280929,8 @@ BF U2 ^ !BF0 xA8w
                       (and (!= (and f 32) 0) (< (- (load i64 (i64->ptr a) 48) (load i64 (i64->ptr a) 40)) 64)))
                 (call "rt_acr_upb_accept_arm_locked" sb r a))
               (let-mv ((w i64) (_taken i64)) (call "rt_acr_upb_accept_deliver_locked" sb fd res 0 wake)
-                (set! wake w)))))
+                (let-mv ((retry i64) (_taken i64)) (call "rt_acr_upb_accept_deliver_locked" sb fd -1000 1 w)
+                  (set! wake retry))))))
         (ret wake)))
 
     ;; Map test-only selectors to ring-local counters without adding atomics to steady-state I/O.
@@ -281532,7 +281537,7 @@ BF U2 ^ !BF0 xA8w
       (if (< which 16) (tailcall "rt_acr_uring_test_stat" which))
       (if (== which 25) (ret (and (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 65535)))
       (if (== which 36) (ret (load-acq i64 (i64->ptr (sym-addr "acr_uring_accept_ok")) 0)))
-      (if (or (u> which 38) (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)) (ret 0))
+      (if (or (u> which 39) (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)) (ret 0))
       (let ((ws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0))
             (nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0))
             (i i64 0) (n i64 0))
@@ -281545,8 +281550,8 @@ BF U2 ^ !BF0 xA8w
               (if (and (< which 26) (!= r 0) (!= (load i64 (i64->ptr r) 4064) 0))
                 (set! n (+ n (if (== which 16) 1 (load i64 (i64->ptr r) (+ 320 (shl (- which 17) 3)))))))
               (if (and (>= which 27) (!= r 0))
-                (if (== which 37)
-                  (progn (store i64 (i64->ptr r) 4232 1) (set! n (+ n 1)))
+                (if (or (== which 37) (== which 39))
+                  (progn (store i64 (i64->ptr r) 4232 (if (== which 39) 2 1)) (set! n (+ n 1)))
                   (set! n (+ n (call "rt_acr_upb_accept_stat_locked" r which))))))
             (call-void "rt_spin_unlock" sb))
           (set! i (+ i 1)))
