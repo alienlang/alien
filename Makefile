@@ -90,6 +90,9 @@ LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude.aln values.
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
 FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln selftest.aln) tools/xa_fmt.aln
 IR_VERIFY_MODULES := $(addprefix tools/ir_verify/xa_irv_,core.aln dataflow.aln encoder.aln air.aln mir.aln mir_step.aln tests_neg_a.aln tests_neg_b.aln selftest.aln) tools/xa_ir_verify.aln
+# alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
+# verification/pruner/streams, then the tools/xa_cli.aln driver.
+CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln daemon_jit.aln compile.aln bundle.aln verify.aln) tools/xa_cli.aln
 
 # Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
 ifeq ($(HOST_OS),Darwin)
@@ -429,7 +432,19 @@ compile-native-tool = $(call cached-tool,$(1),"$<",$(call build-native-tool,$(1)
 # Build all 14 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
 tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner
 
-build/alien: tools/xa_cli.aln $(compiler-prereq) | build
+build/xa_cli_all.aln: $(CLI_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_cli_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(CLI_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien: build/xa_cli_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # alien-link and alien-eval are each split across a tools/<tool>/*.aln scope shard plus their driver (shard first:
@@ -787,7 +802,7 @@ air-m4b-selftest: build/alien-compiler build/alien build/alien-run
 
 # x86-64 W^X JIT gate: live JIT/sandboxes/defmacro, CLI --jit-aln (x86-64 + aarch64 via qemu-aarch64), PT_NOTE
 # capability checks, and the compiler self-hosting defmacro to a fixed point
-air-m4b-jit-selftest: build/alien-compiler build/alien build/alien-run
+air-m4b-jit-selftest: build/alien-compiler build/alien build/alien-run build/xa_cli_all.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_jit_selftest.aln
 
 air-m5a-selftest: build/alien-compiler build/alien build/alien-run
