@@ -990,6 +990,57 @@
       (ck-fmt-err "LOW: encode-chunked 12 MiB chunk-size=1 pre-sized reject"
         (http/http-encode-chunked body-12m 1)))))
 
+;; Regressions from R59 audit: 304 no-body status rejects trailers (even with TE: chunked), and chunked
+;; message formatting writes headers + chunks + trailers into one exact-size buffer.
+(def- t-r59-regressions ((f Tally)) -> Tally
+  (let* ((te-hdr (list (cons "Transfer-Encoding" "chunked")))
+         (r304-bad (http/make-httpresponse "HTTP/1.1" 304 "Not Modified" te-hdr ""
+                     (list (cons "Bad\r\nHeader" "val")) 0 t))
+         (r304-tr (http/make-httpresponse "HTTP/1.1" 304 "Not Modified" te-hdr ""
+                    (list (cons "X-Checksum" "abc")) 0 t))
+         (r304-ok (http/make-httpresponse "HTTP/1.1" 304 "Not Modified" te-hdr "" nil 0 t))
+         (r200-empty-tr (http/make-httpresponse "HTTP/1.1" 200 "OK" te-hdr ""
+                          (list (cons "X-A" "1") (cons "X-B" "two")) 0 t))
+         (r200-body-tr (http/make-httpresponse "HTTP/1.1" 200 "OK" te-hdr "hello world"
+                         (list (cons "X-Hash" "deadbeef")) 0 t))
+         (req-tr (http/make-httprequest "POST" "/up" "HTTP/1.1"
+                   (list (cons "Host" "example.com") (cons "Transfer-Encoding" "chunked"))
+                   "payload" (list (cons "X-Sig" "ok")) 0 t)))
+    (->> f
+      (ck-fmt-err "R59: 304 rejects malformed/CRLF trailer" (http/http-format-response-obj r304-bad))
+      (ck-fmt-err "R59: 304 rejects valid trailer on no-body status" (http/http-format-response-obj r304-tr))
+      (ck "R59: 304 allows TE: chunked with empty body and nil trailers"
+        (match (http/http-format-response-obj r304-ok)
+          ((res/Ok w) (equal w "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"))
+          ((res/Err _) nil)))
+      (ck "R59: 200 chunked empty body + trailers roundtrip"
+        (match (http/http-format-response-obj r200-empty-tr)
+          ((res/Err _) nil)
+          ((res/Ok w)
+           (match (http/http-parse-response w)
+             ((res/Ok (http/Complete p))
+              (and (equal (http/httpresponse-body p) "")
+                   (hdrs-eq? (http/httpresponse-trailers p) (list (cons "X-A" "1") (cons "X-B" "two")))))
+             (_ nil)))))
+      (ck "R59: 200 chunked body + trailer roundtrip"
+        (match (http/http-format-response-obj r200-body-tr)
+          ((res/Err _) nil)
+          ((res/Ok w)
+           (match (http/http-parse-response w)
+             ((res/Ok (http/Complete p))
+              (and (equal (http/httpresponse-body p) "hello world")
+                   (hdrs-eq? (http/httpresponse-trailers p) (list (cons "X-Hash" "deadbeef")))))
+             (_ nil)))))
+      (ck "R59: POST chunked body + trailer roundtrip"
+        (match (http/http-format-request-obj req-tr)
+          ((res/Err _) nil)
+          ((res/Ok w)
+           (match (http/http-parse-request w)
+             ((res/Ok (http/Complete p))
+              (and (equal (http/httprequest-body p) "payload")
+                   (hdrs-eq? (http/httprequest-trailers p) (list (cons "X-Sig" "ok")))))
+             (_ nil))))))))
+
 ;; Formats failure labels separated by newlines for readable test output.
 (def- join-fails ((xs (list str))) -> str
   (cond
@@ -1006,7 +1057,8 @@
               (t-chunked-and-format-roundtrips)
               (t-structured-headers)
               (t-caps-and-clamping)
-              (t-audit-regressions))))
+              (t-audit-regressions)
+              (t-r59-regressions))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "exp_http1_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

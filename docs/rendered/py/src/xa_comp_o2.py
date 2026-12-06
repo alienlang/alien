@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3154,4 +3154,100 @@ def xa_tr_impl_any_meta(f, hdr):
         return xa_tr_impl_meta(f, string_downcase(str(head(hdr))), xa_tr_tyname(nth(1, hdr)), None)
     else:
         return None
+
+# Pass A fact a 1-argument numeric predicate yields about its argument along one branch: the proved scalar when it
+# holds (`numberp` proves `int` for a `num` local only), else `"!f64"` / `"!int"` for a failed `f64p` / `integerp`
+# or `numberp`, which split a `num` local exactly as they split `(or int f64)`; nil for every other builtin.
+def xa_typ_scalar_pred_fact(name, truth):
+    if al_truthy(truth):
+        if al_equal(name, "numberp"):
+            return "#int"
+        else:
+            return xa_typ_scalar_pred_target(name)
+    elif al_equal(name, "f64p"):
+        return "!f64"
+    elif (al_equal(name, "integerp") or al_equal(name, "numberp")):
+        return "!int"
+    else:
+        return None
+
+# Refined Pass A descriptor of a local under one predicate fact. The `num` facts of `xa-typ-scalar-pred-fact` only
+# ever narrow a `num` / `(? num)` local and leave any other type unchanged (never dead); the rest are proved scalars.
+def xa_typ_pred_refine_fact(tp, tgt):
+    if al_equal(tgt, "!f64"):
+        if al_equal(tp, "num"):
+            return "int"
+        elif al_equal(tp, "opt:num"):
+            return "opt:int"
+        else:
+            return tp
+    elif al_equal(tgt, "!int"):
+        if al_equal(tp, "num"):
+            return "f64"
+        elif al_equal(tp, "opt:num"):
+            return "opt:f64"
+        else:
+            return tp
+    elif al_equal(tgt, "#int"):
+        if (al_equal(tp, "num") or al_equal(tp, "opt:num")):
+            return "int"
+        else:
+            return tp
+    else:
+        return xa_typ_pred_refine_one(tp, tgt)
+
+# Generic-pass predicate narrowing that partitions a `num` (or `(? num)`) local like the union `(or int f64)` it
+# denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
+# exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
+# their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
+def xa_gtyp_narrow_pred_num(bn, cur0, truth):
+    cur = xa_gtyp_narrow_canon(cur0, None)
+    isopt = (pairp(cur) and al_equal(head(cur), "?"))
+    inner = (nth(1, cur) if al_truthy(isopt) else cur)
+    if ((not al_equal(inner, "num")) or (xa_gtyp_narrow_pred_bn_p(bn) is None)):
+        return xa_gtyp_narrow_pred_type(bn, cur, truth)
+    elif (truth is None):
+        return xa_gtyp_narrow_or_pred(bn, ["int", "f64"], isopt, None)
+    elif al_equal(bn, "numberp"):
+        return cons(True, "int")
+    else:
+        return xa_gtyp_narrow_pred_type(bn, cur, truth)
+
+# Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
+# nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
+def xa_gtyp_narrow_canon(cur, opt):
+    if (pairp(cur) and al_equal(head(cur), "?") and pairp(tail(cur))):
+        return xa_gtyp_narrow_canon(nth(1, cur), True)
+    elif (al_equal(cur, 0) or al_equal(cur, "any")):
+        return None
+    elif al_truthy(opt):
+        return xa_gtyp_mk_opt(cur)
+    else:
+        return cur
+
+# Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
+# `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
+# the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+def xa_gtyp_f64p_kind(tp0, subst):
+    tp = xa_gtyp_deref(tp0, subst)
+    isopt = (pairp(tp) and al_equal(head(tp), "?"))
+    in_ = (xa_gtyp_deref(nth(1, tp), subst) if al_truthy(isopt) else tp)
+    if (al_truthy(isopt) and pairp(in_) and al_equal(head(in_), "?")):
+        return xa_gtyp_f64p_kind(in_, subst)
+    elif ((in_ is None) or
+        al_equal(in_, 0) or
+        al_truthy(xa_str_in(in_, "f64", "float", "any", "__err__", "num"))):
+        return sym("f64")
+    elif (pairp(in_) and al_equal(head(in_), "uv")):
+        if al_truthy(isopt):
+            return sym("f64")
+        else:
+            return sym("keep")
+    elif pairp(in_):
+        if al_truthy(xa_str_in(head(in_), "g", "fn", "h", "values")):
+            return sym("dead")
+        else:
+            return sym("keep")
+    else:
+        return sym("dead")
 

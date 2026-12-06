@@ -518,6 +518,67 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
+## Ecosystem Pillars
+
+<table align="center">
+  <tr>
+    <td align="center" width="170">
+      <a href="#alienweb-native-web-safe-html--typed-rpc-expweb">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg">
+          <img src="docs/assets/alien-web-icon.svg" alt="AlienWeb icon" width="48">
+        </picture><br>
+        <strong>AlienWeb</strong>
+      </a><br>
+      <sub><code>exp.web</code> · Native Web &amp; RPC</sub>
+    </td>
+    <td align="center" width="170">
+      <a href="#aliendb-embedded-distributed-acr--unified-entity-link-graph-database-expdb">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg">
+          <img src="docs/assets/alien-db-icon.svg" alt="AlienDB icon" width="48">
+        </picture><br>
+        <strong>AlienDB</strong>
+      </a><br>
+      <sub><code>exp.db</code> · Database &amp; Graph</sub>
+    </td>
+    <td align="center" width="170">
+      <a href="docs/ALIEN-DW-DESIGN.md">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-warehouse-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-warehouse-icon.svg">
+          <img src="docs/assets/alien-warehouse-icon.svg" alt="AlienDW warehouse icon" width="48">
+        </picture><br>
+        <strong>AlienDW</strong>
+      </a><br>
+      <sub><code>exp.dw</code> · Columnar Warehouse</sub>
+    </td>
+    <td align="center" width="170">
+      <a href="#alien-mobile-cross-platform-native-ios--android-ui-expmobile">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-mobile-icon-dark.svg">
+          <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-mobile-icon.svg">
+          <img src="docs/assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="48">
+        </picture><br>
+        <strong>Alien-Mobile</strong>
+      </a><br>
+      <sub><code>exp.mobile</code> · iOS &amp; Android UI</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg">
+    <img src="docs/assets/alien-db-icon.svg" alt="AlienDB icon" width="40">
+  </picture>
+</p>
+
 ## AlienDB: Embedded, Distributed ACR & Unified Entity-Link Graph Database (`exp.db`)
 
 **AlienDB (`exp.db`)** is an opt-in, pure-by-default, formally verified database ([`lib/exp/db/`](lib/exp/db/), 19 modules) built directly on Alien's type system, hygienic macros, Lean 4 verifier, and ACR green-actor runtime. One immutable core (`DbSnap`) serves embedded mobile/desktop `--lib` workloads, multi-shard distributed ACR clusters, 3-process TCP Raft & cross-shard 2PC with Tier 2 `fdatasync` WAL, Tier 2.5 mmap cold segments & LZ4/delta checkpoints, PostgreSQL v3.0 Extended Query + relational SQL wire clients, Zero-ETL AlienDW HTAP analytics, and a unified **AlienGraph typed entity-link graph + 2-tier Leader/Follower cache** ([AlienDB User Guide](docs/ALIEN-DB-GUIDE.md) · [Design Spec](docs/ALIEN-DB-DESIGN.md)).
@@ -646,23 +707,45 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-web-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-web-icon.svg">
+    <img src="docs/assets/alien-web-icon.svg" alt="AlienWeb icon" width="40">
+  </picture>
+</p>
+
 ## AlienWeb: Native Web, Safe HTML & Typed RPC (`exp.web`)
 
-**AlienWeb (`exp.web`)** is an opt-in, pure-Alien web stack on ACR: multi-acceptor **HTTP/1.1**, native **TLS 1.3 + HTTP/2**, **`ALNR` v1** typed RPC, typed **`SafeHtml`** with a zero-tree streaming **`SafeHtmlBuilder`**, pure RFC 6455 **WebSocket** and **SSE** codecs, verified **static bundles** with an opt-in Wasm CSP, a loopback **Wasm dev host** and **`alien-dev-v1` hot reload**, commit-atomic **live CDC**, and fenced **MVCC leases** for in-process data. The native server needs no C libraries or reverse proxy. A **`wasm32-web`** codec and small JS bridge bring unary RPC to the browser, and **67 Lean 4 theorems across 8 models** check escaping, streaming HTML, HTTP/1.1 framing, TLS, RPC credits, CDC and snapshot leases.
+**AlienWeb (`exp.web`)** is an opt-in, pure-Alien web stack on ACR. One typed `WebReq` to `WebResp` handler serves multi-acceptor **HTTP/1.1**, native **TLS 1.3 + HTTP/2**, and **HTTP/3 over QUIC** (RFC 9114 with a fail-closed RFC 8470 replay gate), with no C libraries or reverse proxy.
 
-| Workload | AlienWeb (`--acr -O2`) | vs. C `-O3` (epoll) | vs. Go 1.27 | vs. Node.js v24 |
-|---|---:|---:|---:|---:|
-| **W1: Dynamic JSON API** | **501.7k req/s** | 0.93x | **2.28x** | **3.16x** |
-| **W3: `ALNR` v1 Binary RPC** | **603.6k RPC/s** | **1.01x** | **1.15x** | **1.88x** |
-| **W4: Escaped HTML, 100-Row Table** (64 KiB nursery) | **87.1k pages/s** | **1.04x** | **13.07x** | **4.36x** |
-| **W8a: HTTP + 10k In-Memory KV** | **561.6k req/s** | 0.86x | **2.16x** | **3.72x** |
-| **W6: HTTP + AlienDB MVCC, Lease-Fenced** | **107.6k req/s** | | **1.06x** | |
-| **W5: Live CDC Fan-Out, 1,000 Subscribers** | **904.0k patches/s** | | **1.32x** | |
-| **W7: `wasm32-web` Browser RPC** | **7.9k req/s** | | | **1.01x** |
-| **W2: TLS 1.3 + HTTP/2 JSON** | 13.1k req/s | | 0.41x | |
-| **W5: Live CDC Fan-Out, 5,000 Subscribers** | 302.6k patches/s | | 0.36x | |
+- **Safe by construction:** typed **`SafeHtml`** with a zero-tree streaming **`SafeHtmlBuilder`**, RFC 9112 anti-smuggling, CORS/CSP/cookie middleware, and pure **HS256 JWT, CSRF, OAuth2 PKCE and token-bucket rate limiting** (`exp.web.auth`).
+- **Production batteries:** bounded **streaming multipart uploads** (`exp.web.upload`), verified **static bundles** with **Range `206`/`416`** and precompressed **br/gzip** variants, and **W3C Trace Context, Prometheus `/metrics` and health probes** (`exp.web.otel`).
+- **Typed RPC and live data:** **`ALNR` v1** binary RPC with JSON, JSON-RPC, gRPC and GraphQL projections, a **`wasm32-web`** browser codec and JS bridge, pure RFC 6455 **WebSocket** and **SSE**, sharded commit-atomic **live CDC**, and fenced **MVCC leases**.
+- **Checked:** **121 Lean 4 theorems across 12 models** (escaping, HTTP/1.1 framing, TLS, RPC credits, CDC, leases, WebSocket framing, static-bundle CSP, hot reload, byte ranges and rate limits), a 173-case Autobahn-style WebSocket suite, a 551-case differential HTTP/1.1 fuzzer against Go `net/http`, and 100 rounds of deterministic fault injection.
 
-Verified Linux x86-64 snapshot, four workers per arm, checksums checked on every run: W1, W3, W4 and W8a are the median of five runs; W2 and W5 to W7 the median of three. With the default 16 KiB nursery W4 runs at 53.8k pages/s (0.64x C, 8.07x Go). The C arm is a minimal baseline, and W7 is at parity within noise. W2 (H2 frame coalescing) and W5-5000 (ACR park-block and message-node cache) trail Go for runtime-level reasons documented in the [benchmark suite](bench/web/README.md), along with exact rates, latency, memory and methodology.
+**Popular web stacks** (`./bench/web/run_stacks_bench.sh`, four workers per arm, same load generator and checksums, median of 3; frameworks are HTTP-only, so W3 is blank):
+
+| Stack | W1 JSON API (req/s) | W3 `ALNR` RPC (RPC/s) | W4 SSR HTML (pages/s) | W8a HTTP + KV (req/s) | W1 peak RSS |
+|---|---:|---:|---:|---:|---:|
+| **AlienWeb-O2** | **490.4k** | **585.9k** | **84.1k** | **509.3k** | **4.5 MiB** |
+| C `-O3` (epoll) | 513.9k | 554.2k | 79.3k | 577.9k | 2.7 MiB |
+| Rust `-O3` (epoll) | 414.8k | 592.6k | 98.1k | 596.4k | 3.6 MiB |
+| Bun 1.3.11 | 247.3k | 385.3k | 28.4k | 292.7k | 245 MiB |
+| Go 1.27 `net/http` | 136.6k | 503.0k | 6.4k | 233.6k | 22.5 MiB |
+| Node.js v24 raw | 110.1k | 257.4k | 19.1k | 102.0k | 395 MiB |
+| Node.js v24 + Fastify 5 | 132.0k | | 16.5k | 121.0k | 436 MiB |
+| Node.js v24 + Express 5 | 80.0k | | 16.6k | 107.1k | 398 MiB |
+| Python aiohttp | 75.9k | | 5.2k | 91.9k | 165 MiB |
+| Python FastAPI + Uvicorn | 12.4k | | 2.5k | 16.2k | 228 MiB |
+| Python Flask + Gunicorn | 2.8k | | 1.1k | 3.3k | 139 MiB |
+| Python Django + Gunicorn | 2.2k | | 0.3k | 2.1k | 159 MiB |
+| Ruby 3.4 + YJIT, Puma + Rack | 39.1k | | 10.3k | 42.0k | 141 MiB |
+| Ruby 3.4 + YJIT, Puma + Sinatra | 15.9k | | 7.3k | 20.9k | 187 MiB |
+
+AlienWeb beats every managed-runtime and framework arm on every workload (W1: **1.98x** Bun, **3.59x** Go, **3.71x** Fastify, **6.46x** aiohttp, **12.5x** Puma + Rack), beats C on W3 and W4 and Rust on W1, and stays within 0.85x to 0.99x of C and Rust elsewhere. The C and Rust arms are minimal hard-coded-route baselines; pre-forked stacks report summed multi-process RSS.
+
+**Extended suite** (median of 3): **W7** `wasm32-web` browser RPC runs at **35.6k req/s**, **2.20x** a Node JSON client and server with 31.8x less server memory; **W2b** HTTP/3 + QUIC JSON serves 14.5k req/s; **W6** HTTP + AlienDB MVCC reaches 0.91x Go with 1.47x less memory; **W5** live CDC to 1,000 and 5,000 one-actor subscribers reaches 0.86x and 0.69x Go with a lower p99; **W2** TLS 1.3 + HTTP/2 reaches 0.46x Go. The W2 and W5 gaps are runtime-level and documented, with exact rates, latency, memory, checksums and the core C/Go/Node suite, in the [benchmark suite](bench/web/README.md).
 
 **Try it:** save as `web-demo.aln`. It starts four `SO_REUSEPORT` acceptors on one loopback port, serves escaped HTML at `/`, and exposes a digit-checked JSON route at `/api/users/42`.
 
@@ -705,6 +788,14 @@ ALIEN_ACR_WORKERS=4 ./web-demo
 **Start here:** **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[Architecture & Design](docs/ALIEN-WEB-DESIGN.md)** · **[Benchmarks](bench/web/README.md)** · **[Lean 4 Safety Models](bench/verify/web/AlienWebSafety.lean)**.
 
 ---
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-mobile-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-mobile-icon.svg">
+    <img src="docs/assets/alien-mobile-icon.svg" alt="Alien-Mobile icon" width="40">
+  </picture>
+</p>
 
 ## Alien-Mobile: Cross-Platform Native iOS & Android UI (`exp.mobile`)
 
@@ -795,7 +886,9 @@ For full 7-language steady-state, 6-language concurrency, Alien-ML, verification
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, [Execution & Checking Tradeoff Continuum](docs/language-guide.md#execution--checking-tradeoff-continuum), gradual & strict typing (`(? T)` narrowing, `(tuple ...)`, `(future T)`, `(values ...)` & typed `lambda`/`bind`, effect-polymorphic `(fn ... !e)`, `(vec T)`, `(def (swap a b) ...)`, `trait`/`impl`, `int`/`num`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
+| **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** | Opt-in pure-Alien web stack on ACR (`lib/exp/web/`): multi-acceptor HTTP/1.1, native TLS 1.3 + HTTP/2, `ALNR` v1 typed RPC, `SafeHtml` streaming builder, WebSocket/SSE, live CDC, and 67 Lean 4 safety theorems ([Design Spec](docs/ALIEN-WEB-DESIGN.md)) |
 | **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)** | Opt-in verified embedded, distributed ACR, and unified AlienGraph entity-link database (`lib/exp/db/`): DSL macros, MVCC/FCW SI, packed B+Tree, SIMD `ColSegment`, Tier 2 `fdatasync` WAL, 3-process TCP Raft, PG v3 Extended Query server, `--lib` mobile C-ABI, 48 Lean 4 theorems, and 7-DB benchmarks ([Design Spec](docs/ALIEN-DB-DESIGN.md)) |
+| **[AlienDW Design Spec (`exp.dw`)](docs/ALIEN-DW-DESIGN.md)** | Opt-in native verified columnar data warehouse & lakehouse (`lib/exp/dw/`): `ALNDW1` columnar format, staged & vectorized OLAP execution, SQL/DSL bridges, and zero-ETL AlienDB HTAP & Alien-ML integration |
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Opt-in experimental unified ML stack (`lib/exp/ml/`, `ext/ml/`): pure `nn`/`autograd`, `Alien-S-GPU` & `deftile` PTX 7.x kernels, `DDP`/`FSDP`/`TP`, 158 Lean 4 theorems, M9 inference/PagedAttention ([EXP-ML](docs/EXP-ML.md), [EXP-ML-INFER](docs/EXP-ML-INFER.md), [CPU ANN](docs/ML-ANN.md)) |
 | **[Alien-Mobile (`exp.mobile`)](docs/EXP-MOBILE.md)** | Opt-in cross-platform native iOS UIKit & Android View UI engine (`lib/exp/mobile/`, `ext/mobile/`): checked pure frontend, verified `AMBC v1` hot-reload VM & freestanding AOT C11 (`ios-arm64`, `android-arm64`, `wasm32`), `<1 MiB` widget slab, and 50 FPS live-device [`AlienPic`](examples/mobile/alienpic.aln) showcase ([Examples & CLI](examples/mobile/README.md)) |
 | **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |

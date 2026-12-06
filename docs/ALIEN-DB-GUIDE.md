@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-db-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-db-icon.svg">
+    <img src="assets/alien-db-icon.svg" alt="AlienDB icon" width="44">
+  </picture>
+</p>
+
 # AlienDB User Guide (`exp.db`)
 
 **AlienDB** (`lib/exp/db/`) is a pure-by-default, formally verified, high-performance database built directly on the Alien language, type system, compiler, Lean 4 verifier, and ACR green-actor runtime. One immutable storage core serves:

@@ -202,7 +202,7 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
       } else if ((pairp(args) && (tail(args) === null))) {
         const name = xaBiName(hn);
         const isnot = al_equal(name, "not");
-        const tgt = ((al_truthy(truth) && symbolp(head(args))) ? xaTypScalarPredTarget(name) : null);
+        const tgt = (symbolp(head(args)) ? xaTypScalarPredFact(name, truth) : null);
         if ((!(al_truthy(isnot) || al_truthy(tgt)))) {
           return xaTypF64TestVars(rem, env, funs, mset, acc);
         } else if (((!al_truthy(xaBiAliasP(hn))) &&
@@ -230,7 +230,7 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
 /**
  * Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
  * or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
- * `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+ * `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
  * A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
  * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
  */
@@ -250,7 +250,7 @@ export function xaTypPredRefineOne(tp: unknown, tgt: unknown): unknown {
       return "f64";
     }
   } else if (al_equal(tgt, "int")) {
-    if (al_equal(tp, 1n)) {
+    if ((al_equal(tp, 1n) || al_equal(tp, "opt:i64"))) {
       return 1n;
     } else if (((tp === null) || al_equal(tp, 0n))) {
       return "int";
@@ -262,7 +262,7 @@ export function xaTypPredRefineOne(tp: unknown, tgt: unknown): unknown {
       return sym("dead");
     }
   } else {
-    if (al_equal(tp, 1n)) {
+    if ((al_equal(tp, 1n) || al_equal(tp, "opt:i64"))) {
       return 1n;
     } else if (((tp === null) || al_equal(tp, 0n))) {
       return 1n;
@@ -286,7 +286,7 @@ export function xaTypF64Refine(vars: unknown, env: unknown): unknown {
   } else {
     const vn = head(head(vars));
     const tgt = tail(head(vars));
-    const nt = xaTypPredRefineOne(xaSbGetVal(vn, env), tgt);
+    const nt = xaTypPredRefineFact(xaSbGetVal(vn, env), tgt);
     if (al_eq(nt, sym("dead"))) {
       return null;
     } else {
@@ -405,43 +405,26 @@ export function xaTypEnvBindParams(params: unknown, ptypes: unknown, env: unknow
   }
 }
 
-/** Refines dynamic locals without replacing type parameters or unresolved unification variables. */
+/**
+ * Refines dynamic locals through held-`f64p` facts as `xa-gtyp-f64p-kind` classifies them, returning nil only when
+ * one makes the path unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
+ */
 export function xaGtypF64Refine(vars: unknown, env: unknown, subst: unknown): unknown {
   if ((vars === null)) {
     return cons(true, env);
   } else {
     const vn = head(head(vars));
-    const tgt = tail(head(vars));
-    const tp = xaGtypDeref(xaSbGetVal(vn, head(env)), subst);
-    if ((!(al_equal(tgt, "f64")))) {
-      return xaGtypF64Refine(tail(vars), env, subst);
-    } else if ((pairp(tp) && al_equal(head(tp), "?"))) {
-      const in_ = xaGtypDeref(nth(1n, tp), subst);
-      if ((pairp(in_) && al_equal(head(in_), "tp"))) {
-        return xaGtypF64Refine(tail(vars), env, subst);
-      } else if (((in_ === null) ||
-        al_equal(in_, "f64") ||
-        al_equal(in_, "float") ||
-        (pairp(in_) && al_equal(head(in_), "uv")))) {
-        return xaGtypF64Refine(tail(vars), xaGtypEnvPut(vn, "f64", env), subst);
-      } else {
-        return null;
-      }
-    } else if (pairp(tp)) {
-      if ((al_equal(head(tp), "g") ||
-        al_equal(head(tp), "fn") ||
-        al_equal(head(tp), "h") ||
-        al_equal(head(tp), "values"))) {
-        return null;
-      } else {
-        return xaGtypF64Refine(tail(vars), env, subst);
-      }
-    } else if (((tp === null) ||
-      al_equal(tp, 0n) ||
-      al_truthy(xaStrIn(tp, "f64", "float", "any", "__err__", "num")))) {
+    const k = (
+      al_equal(tail(head(vars)), "f64")
+        ? xaGtypF64pKind(xaSbGetVal(vn, head(env)), subst)
+        : sym("keep")
+    );
+    if (al_eq(k, sym("dead"))) {
+      return null;
+    } else if (al_eq(k, sym("f64"))) {
       return xaGtypF64Refine(tail(vars), xaGtypEnvPut(vn, "f64", env), subst);
     } else {
-      return null;
+      return xaGtypF64Refine(tail(vars), env, subst);
     }
   }
 }

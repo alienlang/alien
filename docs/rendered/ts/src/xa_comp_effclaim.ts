@@ -168,16 +168,27 @@ export function xaGtypJoinAnyClaim(d1: unknown, d2: unknown, subst: unknown): un
 }
 
 /**
- * Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
- * under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
+ * Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
+ * `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
+ * `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
  */
-export function xaGtypOrRefineMem(bn: unknown, m: unknown): unknown {
-  if ((al_equal(bn, "fixnump") && (al_equal(m, "int") || al_equal(m, "num")))) {
+export function xaGtypOrRefineMem(bn: unknown, m: unknown, truth: unknown): unknown {
+  if ((al_truthy(truth) && al_equal(bn, "fixnump") && (al_equal(m, "int") || al_equal(m, "num")))) {
     return "i64";
-  } else if ((al_equal(bn, "integerp") && al_equal(m, "num"))) {
-    return "int";
-  } else if ((al_equal(bn, "f64p") && al_equal(m, "num"))) {
-    return "f64";
+  } else if ((!(al_equal(m, "num")))) {
+    return m;
+  } else if (al_equal(bn, "f64p")) {
+    if (al_truthy(truth)) {
+      return "f64";
+    } else {
+      return "int";
+    }
+  } else if ((al_equal(bn, "integerp") || al_equal(bn, "numberp"))) {
+    if (al_truthy(truth)) {
+      return "int";
+    } else {
+      return "f64";
+    }
   } else {
     return m;
   }
