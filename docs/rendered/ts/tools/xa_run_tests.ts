@@ -2685,6 +2685,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/pdf/run_pdf_bench.aln",
     "bench/linalg_fft/alien_arm.aln",
     "bench/linalg_fft/run_bench.aln",
+    "bench/graph_analytics/alien_arm.aln",
+    "bench/graph_analytics/run.aln",
     "bench/bzip2_xz/run.aln",
     "bench/bzip2_xz/worker.aln",
     "bench/audio/run.aln",
@@ -2865,6 +2867,9 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_toml_dos_time.aln",
     "tests/exp_toml_mem_test.aln",
     "tests/exp_cbor_scale_test.aln",
+    "tests/exp_graph_comm_test.aln",
+    "tests/exp_graph_comm_edge_test.aln",
+    "tests/exp_graph_comm_review_test.aln",
     "tests/exp_graph_test.aln",
     "tests/exp_diff_test.aln",
     "tests/exp_diff_scale_test.aln",
@@ -3210,6 +3215,7 @@ function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
 function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
     xrtCmdJob("exp-stats-trees-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), envS, wd, null),
+    xrtCmdJob("exp-graph-analytics-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graph_comm"]), envS, wd, null),
     xrtCmdJob("exp-cfd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cfd"]), envS, wd, null),
     xrtCmdJob("exp-combopt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["combopt"]), envS, wd, null),
     xrtCmdJob("exp-arrow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), envS, wd, null),
