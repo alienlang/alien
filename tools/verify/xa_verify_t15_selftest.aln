@@ -162,6 +162,84 @@
       (cons "(trait (Show a) (shw ((v a)) -> str)) (impl (Show (record (:a i64))) (def shw ((v (record (:a i64)))) -> str \"x\"))"
             "a structural record type cannot be an impl target"))))
 
+;; Shared module prelude (OM6): the two-parameter trait declared and exported inside a module.
+(def- xan-st-t15-mcv () -> str
+  (cat "(module cv (export Convert convert) (trait (Convert a b) (convert ((x a)) -> b))"
+       " (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0)))"
+       " (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0))))"))
+
+;; Shared module prelude (OM6): an associated type declared, bound and exported inside a module.
+(def- xan-st-t15-msq () -> str
+  (cat "(module sq (export Seq seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
+       " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1)))"))
+
+;; Module-scoped Wave-T15 positives (OM6): flattened exactly as the compiler does, each verifies as its flat twin.
+(def- xan-st-t15-mod-good ()
+  (let ((c (xan-st-t15-mcv)) (s (xan-st-t15-msq)))
+    (list
+      ;; Every shape at once: multi-parameter and associated-type traits, parameterized and concrete impls, a
+      ;; module-internal :where generic over `Elem`, an index-mapped :super default method in an importing
+      ;; module, an impl of an imported trait binding `q/Elem` through an alias, and top-level :where generics.
+      (cat
+       "(module cv (export Convert convert) (trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0))) (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0)))) "
+       "(module sq (export Seq seq-len first-or) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-nil ((xs c)) -> (? Elem))) (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs)) (def seq-nil ((xs (list a))) -> (? a) nil)) (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1) (def seq-nil ((xs i64)) -> (? i64) nil)) (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-nil xs))) (if (null h) d h)))) "
+       "(module bj (import cv) (export Bij back) (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def back ((x a) (y b)) -> b (let (((z b) (convert x))) z))) (impl (Bij i64 bool))) "
+       "(module m2 (import sq :as q) (export z) (impl (q/Seq str) (:type q/Elem str) (def seq-len ((xs str)) -> i64 (len xs)) (def seq-nil ((xs str)) -> (? str) nil)) (def z ((s str)) -> i64 (ensures (>= result 0)) (q/seq-len s))) "
+       "(import cv) "
+       "(import sq) "
+       "(import bj) "
+       "(import m2) "
+       "(def demo1 ((b bool)) -> i64 (ensures (>= result 0)) (convert b)) "
+       "(def (sum-seq c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs)) "
+       "(def demo2 ((xs (list i64))) -> i64 (ensures (>= result 0)) (sum-seq xs)) "
+       "(def demo3 ((xs (list i64))) -> i64 (first-or xs 0)) "
+       "(def demo4 () -> bool (back 3 t)) "
+       "(def demo5 ((s str)) -> i64 (ensures (>= result 0)) (z s))")
+      (cat c " (import cv :as k) (def (to2 a b :where (k/Convert a b)) ((x a)) -> b (k/convert x)) (def demo () -> bool (to2 5))")
+      (cat s " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs))"
+           " (def f () -> i64 (ensures (= result 1)) (g 3))")
+      (cat "(module e (export E eqv R rv) (trait (E a b) (eqv ((x a) (y b)) -> i64)) (trait (R a b) :super ((E b a)) (rv ((x a) (y b)) -> i64))"
+           " (impl (E bool i64) (def eqv ((x bool) (y i64)) -> i64 5)) (impl (E i64 bool) (def eqv ((x i64) (y bool)) -> i64 9))"
+           " (impl (R i64 bool) (def rv ((x i64) (y bool)) -> i64 6))) (import e)"
+           " (def (g a b :where (R a b)) ((x a) (y b)) -> i64 (eqv y x)) (def f ((n i64)) -> i64 (ensures (= result 5)) (g n t))")
+      (cat "(module w (export Show shw Wrap wrp) (trait (Show a) (shw ((x a)) -> i64)) (impl (Show i64) (def shw ((x i64)) -> i64 x))"
+           " (trait (Wrap a b) (wrp ((x a)) -> b)) (impl ((a Show)) (Wrap a i64) (def wrp ((x a)) -> i64 42)))"
+           " (import w) (def demo ((n i64)) -> i64 (ensures (= result 42)) (wrp n))")
+      (cat "(module cv (export Conv conv) (trait (Conv a b) (conv ((x a)) -> b)) (impl (a) (Conv (list a) i64) (def conv ((x (list a))) -> i64 (len x)))"
+           " (impl (Conv i64 bool) (def conv ((x i64)) -> bool (> x 0)))) (import cv) (def f ((xs (list bool))) -> i64 (ensures (>= result 0)) (conv xs))")
+      ;; A top-level Wave-T15 trait in a program that also declares a module goes through the flattener too.
+      (cat "(module u (export one) (def one () -> i64 1)) (import u) (trait (Seq c) (:type Elem) (hd ((xs c)) -> Elem))"
+           " (impl (Seq i64) (:type Elem i64) (def hd ((xs i64)) -> i64 (one))) (def (g c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (hd xs))"
+           " (def f () -> i64 (ensures (= result 1)) (g 5))"))))
+
+;; Module-scoped Wave-T15 negatives (OM6): flattening accepts nothing the flat passes would refuse, and module
+;; visibility still applies to traits and associated types (`(source . message-substring)`).
+(def- xan-st-t15-mod-bad ()
+  (let ((c (xan-st-t15-mcv)) (s (xan-st-t15-msq)))
+    (list
+      (cons (cat c " (import cv) (def demo ((b bool)) -> i64 (ensures (>= result 2)) (convert b))") "could not prove ensures in demo")
+      (cons (cat c " (import cv) (def demo () -> any (convert 42))") "cannot determine type parameter b of trait cv__convert")
+      (cons (cat s " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs))"
+                 " (def f () -> i64 (ensures (= result 4)) (g 3))")
+            "could not prove ensures in f")
+      (cons (cat s " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) bool)) ((xs c)) -> i64 (sq/seq-len xs)) (def u () -> i64 (g 1))")
+            "g has zero checked instances")
+      (cons (cat s " (module m2 (import sq) (export z) (impl (Seq str) (def seq-len ((xs str)) -> i64 2)) (def z () -> i64 1)) (import m2)")
+            "does not bind associated type sq__elem")
+      (cons (cat s " (module m2 (import sq) (export z) (impl (Seq str) (:type Elem str) (def seq-len ((xs str)) -> i64 (len xs)))"
+                 " (def z ((s str)) -> i64 (ensures (>= result 1)) (seq-len s))) (import m2)")
+            "could not prove ensures in m2__z")
+      (cons (cat "(module sq (export seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
+                 " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1))) (import sq) (def (g c :where (sq/Seq c)) ((xs c)) -> i64 1)")
+            "'seq' is not exported by module sq")
+      (cons (cat "(module sq (export seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
+                 " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1))) (import sq) (def (g c :where (= (sq/Elem c) i64)) ((xs c)) -> i64 1)")
+            "'elem' is not exported by module sq")
+      (cons "(module m (export C f) (trait (C a b) (f ((x a)) -> i64)))" "method m__f of trait m__c does not mention type parameter b")
+      (cons "(module m (export C f) (trait (C a b) (f ((x a) (y b)) -> i64)) (impl (C i64) (def f ((x i64) (y i64)) -> i64 1)))"
+            "trait m__c expects 2 type arguments, got 1")
+      (cons "(module m (export C) (trait (C a b) (:type m/E) (f ((x a) (y b)) -> i64)))" "malformed associated type in module m"))))
+
 ;; Every negative is rejected with a message containing its expected substring; returns `(cons ok count-or-detail)`.
 (def- xan-st-t15-all-bad (cases (n i64)) (!try)
   (if (null cases)
@@ -183,8 +261,8 @@
 ;; Wave-T15 suite: positives verify, negatives fail for their own reason, counted proofs ran, and the equivalence
 ;; checker never certifies an unsound literal-get fold.
 (def xan-st-t15-traits-records () (!io !try)
-  (let* ((gr (xan-st-t15-all-good (xan-st-t15-good) 0))
-         (br (xan-st-t15-all-bad (xan-st-t15-bad) 0))
+  (let* ((gr (xan-st-t15-all-good (xan-append-fast (xan-st-t15-good) (xan-st-t15-mod-good)) 0))
+         (br (xan-st-t15-all-bad (xan-append-fast (xan-st-t15-bad) (xan-st-t15-mod-bad)) 0))
          (cnt (xan-verify-source (cat (xan-st-t15-cfg) " (def p ((c Config)) -> i64 (ensures (>= result 1)) (get c ':port))")))
          (cnt2 (xan-verify-source (cat (xan-st-t15-conv) " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))")))
          (eqb (xan-verify-opt-equiv "(def f ((x any)) -> any (get (map ':a 1 ':b (car x)) ':a))" "(def f ((x any)) -> any 1)"))
