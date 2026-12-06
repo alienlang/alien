@@ -3695,7 +3695,8 @@
             (list qemu bin "--call" "main-a64") nil marker t1)
           t1)))))
 
-;; Section x509: zero-caps strict compiles of all 6 modules, pure suite, hostile+fuzz suite, and live CA/OpenSSL/SSH oracle.
+;; Section x509: zero-caps strict compiles of all 8 modules, pure suite, ML-DSA/SSH PQ interop suite, hostile+fuzz suite,
+;; and live CA/OpenSSL/SSH oracle.
 (def run-x509 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "exp.pem compiles with --caps none --strict-types -O2"
@@ -3716,6 +3717,14 @@
     (run-marker-check repo-dir "exp.ssh_key compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/ssh_key.aln"
         "--bin" (sh/path-join tmp-dir "ssh_key_core")) nil nil)
+    (run-marker-check repo-dir "exp.x509_pqc compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/x509_pqc.aln"
+        "--bin" (sh/path-join tmp-dir "x509_pqc_core")) nil nil)
+    (run-marker-check repo-dir "exp.ssh_pq compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/ssh_pq.aln"
+        "--bin" (sh/path-join tmp-dir "ssh_pq_core")) nil nil)
+    (run-modes repo-dir alien "pqc_x509_ssh ML-DSA X.509 + mlkem768x25519-sha256 vs OpenSSL/ssh-keygen --strict-types"
+      "tests/crypto/pqc_x509_ssh_test.aln" (list "--strict-types") "PQC_X509_SSH_OK" (all-modes))
     (run-modes repo-dir alien "exp_x509 --strict-types --caps none" "tests/exp_x509_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_x509" "tests/exp_x509_test.aln")

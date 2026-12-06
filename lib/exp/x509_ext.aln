@@ -20,7 +20,7 @@
           RdnAttr make-rdnattr rdnattr-oid rdnattr-short-name rdnattr-value
           X509Name make-x509name x509name-attrs x509name-raw-der x509name-rfc4514
           x509-name-first-attr x509-name-cn
-          X509PublicKey PkEd25519 PkEcdsa PkRsa PkUnknown
+          X509PublicKey PkEd25519 PkEcdsa PkRsa PkMldsa PkUnknown
           PssParams make-pssparams pssparams-hash-alg pssparams-mgf-hash pssparams-salt-len
           SigAlg make-sigalg sigalg-oid sigalg-kind sigalg-pss
           BasicConstraints make-basicconstraints basicconstraints-present? basicconstraints-ca?
@@ -107,6 +107,7 @@
     (PkEd25519 (key str))
     (PkEcdsa (curve-oid str) (curve sym) (point str))
     (PkRsa (modulus int) (exponent int) (bits i64))
+    (PkMldsa (level i64) (key str))
     (PkUnknown (alg-oid str) (raw str)))
 
   ;; Parameters for id-RSASSA-PSS signature algorithms.
