@@ -84,7 +84,7 @@
 (def- dbl-src () -> str
   "(def dbl ((parent pid)) !actors\n  (send parent (fx* 2 (recv))))\n\n")
 
-;; Caps fixture `name`: pure actors (exit code 42), or actors plus !io, !fs, !exec or !net.
+;; Caps fixture `name`: pure actors (exit code 42), or actors plus !io, !fs, !exec, !net or an ACR TCP hook (!io).
 (def- caps-src ((name str)) -> str
   (cond
     ((equal name "act")
@@ -98,9 +98,17 @@
     ((equal name "exec")
      (cat (dbl-src) "(def xa-cli-main () (!exec !actors)\n  (let ((w (spawn dbl (list (self)))))\n    (send w 21)\n"
           "    (sys-exec (list \"/bin/true\") \"\")\n    (recv)))\n"))
+    ((equal name "acr-net")
+     (cat "(def __acr_rt_tcp_listen (port) !io (error \"acr only\"))\n"
+          "(def __acr_rt_tcp_close (fd) !io (error \"acr only\"))\n"
+          (dbl-src)
+          "(def xa-cli-main () (!io !actors)\n  (let* ((w (spawn dbl (list (self))))\n"
+          "         (_ (send w 21))\n         (lp (__acr_rt_tcp_listen 0)))\n"
+          "    (if (pairp lp) (__acr_rt_tcp_close (car lp)) nil)\n"
+          "    (print (cat \"v=\" (str (recv))))\n    0))\n"))
     (t
      (cat (dbl-src) "(def xa-cli-main () (!net !actors)\n  (let ((w (spawn dbl (list (self)))))\n    (send w 21)\n"
-          "    (tcp-listen 0)\n    (recv)))\n"))))
+          "    (node-listen \"127.0.0.1\" 0)\n    (recv)))\n"))))
 
 ;; Contracts fixture: requires / ensures / inline refinement probes run inside green actors under xa-try, then an
 ;; uncaught requires violation in a monitored actor.
@@ -211,6 +219,63 @@
      (dw-name-sample (cdr lines) (fx- lim 1) (cons (s/trim (car lines)) acc)))
     (t (dw-name-sample (cdr lines) lim acc))))
 
+;; Normalize a hex address string (with or without leading 0x and zeros) to lowercase `0x...`.
+(def- norm-hex ((s str)) -> str
+  (let* ((lo (string-downcase (s/trim s)))
+         (raw (if (s/starts-with lo "0x") (sub lo 2 (len lo)) lo)))
+    (if (fx= (len raw) 0) "" (cat "0x" (strip-leading-zeros raw 0 (len raw))))))
+
+;; Substring of `s` starting at its first non-'0' byte, keeping the last digit when all zeros.
+(def- strip-leading-zeros ((s str) (i i64) (n i64)) -> str
+  (if (or (fx>= (fx+ i 1) n) (not (fx= (byte s i) 48)))
+    (sub s i n)
+    (strip-leading-zeros s (fx+ i 1) n)))
+
+;; Last element of a non-empty string list, or "" when empty.
+(def- last-str ((xs StrList)) -> str
+  (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (last-str (cdr xs)))))
+
+;; Normalized hex address of FUNC symbol `sym` in `readelf -W --syms` lines, or "".
+(def- sym-func-addr ((lines StrList) (sym str)) -> str
+  (if (null lines)
+    ""
+    (let ((fs (s/split-ws (car lines))))
+      (if (and (fx>= (len fs) 8) (equal (nth 3 fs) "FUNC") (equal (last-str fs) sym))
+        (norm-hex (nth 1 fs))
+        (sym-func-addr (cdr lines) sym)))))
+
+;; True when `readelf -W --debug-dump=decodedline` rows contain a row for `want-file` at `want-addr`
+;; (and exact line `want-line` when `want-line > 0`, else any positive line).
+(def- decodedline-row-p ((rows StrList) (want-file str) (want-addr str) (want-line i64)) -> bool
+  (cond
+    ((or (null rows) (equal want-addr "")) nil)
+    (t
+     (let ((fs (s/split-ws (car rows))))
+       (if (fx>= (len fs) 3)
+         (let* ((f0 (nth 0 fs))
+                (ln (s/parse-pos-int (nth 1 fs)))
+                (ad (norm-hex (nth 2 fs))))
+           (if (and (or (equal f0 want-file) (s/ends-with f0 (cat "/" want-file)))
+                    (not (null ln))
+                    (or (fx<= want-line 0) (= ln want-line))
+                    (equal ad want-addr))
+             t
+             (decodedline-row-p (cdr rows) want-file want-addr want-line)))
+         (decodedline-row-p (cdr rows) want-file want-addr want-line))))))
+
+;; Resolve `src/xa_acr_reactor.aln` relative to the compiler checkout `<root>/build/...`, falling back to CWD.
+(def- reactor-src-path ((comp str)) -> str (!fs-ro)
+  (let ((p (sh/path-join (sh/dirname (sh/dirname comp)) "src/xa_acr_reactor.aln")))
+    (if (sh/file-p p) p "src/xa_acr_reactor.aln")))
+
+;; 1-based line number of the first occurrence of `needle` in `path`, or 0 when absent/unreadable.
+(def- src-needle-line ((path str) (needle str)) -> i64 (!fs-ro)
+  (if (not (sh/file-p path))
+    0
+    (let* ((txt (read-file path))
+           (pos (string-find txt needle 0)))
+      (if (fx< pos 0) 0 (fx+ 1 (count-in (sub txt 0 pos) "\n" 0 0))))))
+
 ;; readelf checks of a `-g` ACR binary: CU, subprograms with formal parameters, statement lines, CFI, location lists
 ;; (x86-64), and runtime + program `.symtab` entries.
 (def- dwarf-checks ((tly Tally) (ctx Ctx) (tag str) (bin str) (src str)) -> Tally (!io !fs-ro !exec)
@@ -218,10 +283,18 @@
          (info (readelf ctx (list "--debug-dump=info") bin))
          (info-lines (s/split-lines info))
          (line (readelf ctx (list "--debug-dump=decodedline") bin))
+         (line-rows (s/split-lines line))
          (frames (readelf ctx (list "--debug-dump=frames") bin))
          (loc (readelf ctx (list "--debug-dump=loc") bin))
          (syms (readelf ctx (list "--syms") bin))
+         (sym-lines (s/split-lines syms))
          (tramp (if a64-p "rt_acr_a64_ctx_trampoline" "rt_acr_ctx_trampoline"))
+         (sw-file (if a64-p "xa_acr_a64_switch.aln" "xa_acr_x64_switch.aln"))
+         (tramp-addr (sym-func-addr sym-lines tramp))
+         (sw-addr (sym-func-addr sym-lines "rt_acr_ctx_switch"))
+         (evfd-addr (sym-func-addr sym-lines "rt_acr_sys_eventfd2"))
+         (evfd-line (src-needle-line (reactor-src-path (at ctx 1))
+                      (if a64-p "(list 'lbl \"rt_acr_sys_eventfd2\"" "(label \"rt_acr_sys_eventfd2\"")))
          (t1 (chk tly (cat "-g .debug_info: program CU, worker-sum / worker-loop" (if a64-p "" " with formal parameters")
                            ", runtime rt_acr_spawn [" tag "]")
                (and (all-dw-names-p info-lines (list src "worker-sum" "worker-loop" "rt_acr_spawn"))
@@ -229,9 +302,14 @@
                         (and (s/contains info "DW_TAG_formal_parameter")
                              (all-dw-names-p info-lines (list "lo" "hi" "acc" "parent" "scale")))))
                (cat (dw-name-sample info-lines 6 nil) " || " (s/trunc info 160 "..."))))
-         (t2 (chk t1 (cat "-g .debug_line: program rows (statement lines on x86-64) [" tag "]")
-               (fx>= (count-in line (cat src " ") 0 0) (if a64-p 3 8))
-               (s/trunc line 300 "...")))
+         (t2 (chk t1 (cat "-g .debug_line: program rows + arch-accurate runtime rows (" tramp ", rt_acr_ctx_switch, "
+                          "rt_acr_sys_eventfd2) [" tag "]")
+               (and (fx>= (count-in line (cat src " ") 0 0) (if a64-p 3 8))
+                    (decodedline-row-p line-rows sw-file tramp-addr 0)
+                    (decodedline-row-p line-rows sw-file sw-addr 0)
+                    (decodedline-row-p line-rows "xa_acr_reactor.aln" evfd-addr evfd-line))
+               (cat "tramp=" tramp-addr " sw=" sw-addr " evfd=" evfd-addr ":" (str evfd-line) " || "
+                    (s/trunc line 260 "..."))))
          (t3 (chk t2 (cat "-g .debug_frame: CIE + FDEs [" tag "]")
                (all-in-p frames (list "CIE" "FDE")) (s/trunc frames 200 "...")))
          (t4 (if a64-p
@@ -328,15 +406,17 @@
         (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "Capability error") (not (sh/exists-p bin)))
         (both r)))))
 
-;; The caps matrix of one tier: actors / none / actors,io against each fixture (reduced on AArch64).
+;; The caps matrix of one tier: actors / none / actors,io / actors,io,net against each fixture (reduced on AArch64).
 (def- caps-tier ((tly Tally) (ctx Ctx) (tag str)) -> Tally (!io !fs !exec)
   (let* ((cells (if (equal tag "a64")
                   (list (list "act" "actors" t) (list "act" "none" nil) (list "io" "actors" nil)
-                        (list "io" "actors,io" t) (list "fs" "actors,io" nil))
+                        (list "io" "actors,io" t) (list "fs" "actors,io" nil)
+                        (list "acr-net" "actors,io" nil) (list "acr-net" "actors,io,net" t))
                   (list (list "act" "actors" t) (list "io" "actors" nil) (list "fs" "actors" nil)
-                        (list "exec" "actors" nil) (list "net" "actors" nil)
+                        (list "exec" "actors" nil) (list "net" "actors" nil) (list "acr-net" "actors" nil)
                         (list "act" "none" nil) (list "io" "none" nil)
-                        (list "io" "actors,io" t) (list "fs" "actors,io" nil) (list "exec" "actors,io" nil)))))
+                        (list "io" "actors,io" t) (list "fs" "actors,io" nil) (list "exec" "actors,io" nil)
+                        (list "acr-net" "actors,io" nil) (list "acr-net" "actors,io,net" t)))))
     (caps-loop tly ctx tag cells)))
 
 ;; Run each `(name caps allow)` cell.
@@ -396,7 +476,7 @@
 (def- write-fixtures ((ctx Ctx)) !fs
   (write-file (wp ctx "act.aln") (act-src))
   (write-file (wp ctx "con.aln") (con-src))
-  (write-fixture-list ctx (list "act" "io" "fs" "exec" "net")))
+  (write-fixture-list ctx (list "act" "io" "fs" "exec" "net" "acr-net")))
 
 ;; Write the caps fixtures `caps_<name>.aln`.
 (def- write-fixture-list ((ctx Ctx) (names StrList)) !fs

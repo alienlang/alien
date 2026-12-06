@@ -370,7 +370,7 @@
          (rsrcs (nth 2 dbg))
          (sc (xa-dw-scan-sources usrcs))
          (ctx (vec lmap (xa-dwo-fid-names syms data (map)) (xa-dw-lam-owners (xa-dwo-sym-names syms nil) (map)) (at sc 0)
-                   (at sc 1) (xa-dw-scan-rt-sources rsrcs 1 (map)) (fx+ (length rsrcs) 1)))
+                   (at sc 1) (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (string-length text) ctx nil) (at sc 2)))
          (fr (xa-dwc-debug-frame text 0 (xa-dw-cfi-funcs fs 0 nil) a64))
          (frel (xa-dwo-frame-rel (at fr 3) nil))
