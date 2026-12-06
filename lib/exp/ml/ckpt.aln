@@ -300,7 +300,7 @@
                (key (car kp))
                (p1 (json-skip-ws raw (cdr kp) n)))
           (cond
-            ((map-has m key) (err (cat "json: duplicate object key: " key)))
+            ((map-has m key) (err (cat "json: duplicate object key: " (err-key key))))
             ((or (fx>= p1 n) (not (fx= (byte raw p1) 58)))
              (err "json: expected ':' after object key"))
             (t
@@ -420,9 +420,15 @@
                         (t (cat "\\u00" (cat (hex-char (fxshr b 4)) (hex-char (fxand b 15))))))))
             (json-escape-loop raw (fx+ i 1) n (cons esc acc)))))))
 
-  ;; Returns k truncated to 1024 bytes for error messages so oversized keys never overflow the 64 MiB string cap.
+  ;; Retreats cut past trailing UTF-8 continuation bytes (at most 3 bytes) so truncation never splits a code point.
+  (def- err-key-cut ((k str) (cut i64)) -> i64
+    (if (and (fx> cut 1021) (utf8-continuation-p (byte k cut)))
+      (err-key-cut k (fx- cut 1))
+      cut))
+
+  ;; Returns k truncated to at most 1024 bytes on a UTF-8 boundary so oversized keys never overflow the 64 MiB cap.
   (def- err-key ((k str)) -> str
-    (if (fx> (len k) 1024) (cat (sub k 0 1024) "...") k))
+    (if (fx> (len k) 1024) (cat (sub k 0 (err-key-cut k 1024)) "...") k))
 
   ;; Returns the byte length json-quote produces for raw[i, n) (quotes included), stopping once acc exceeds limit.
   (def- json-quoted-len ((raw str) (i i64) (n i64) (acc i64) (limit i64)) -> i64
@@ -723,6 +729,10 @@
                (t (encode-one-tensor k tval keys tmap off hdr-bytes hdr-acc bin-acc)))))
           (t (encode-one-tensor k tval keys tmap off hdr-bytes hdr-acc bin-acc))))))
 
+  ;; Returns t iff every dimension in a tensor shape is non-negative.
+  (def- shape-nonneg-p ((xs (list i64))) -> bool
+    (or (null xs) (and (fx>= (car xs) 0) (shape-nonneg-p (cdr xs)))))
+
   ;; Validates rank, dtype, and 64 MiB header/output budget for one tensor entry, then packs its payload and continues.
   (def- encode-one-tensor ((k str) (tval ten/Tensor) (keys (list str)) (tmap (map str any)) (off i64)
                            (hdr-bytes i64) (hdr-acc (list str)) (bin-acc (list str))) -> (pair sym any)
@@ -733,36 +743,40 @@
              (ebytes (dtype-str-elem-bytes dstr)))
         (if (fx= ebytes 0)
           (err (cat "safetensors-encode: unsupported dtype for key " (err-key k)))
-          (let* ((numel (ten/tensor-numel tval))
+          (let* ((shape (ten/tensor-shape tval))
+                 (numel (ten/tensor-numel tval))
                  (rem (fx- (fx- (max-header-bytes) 8) off)))
-            (if (or (fx< rem 0) (fx> numel (fx/ rem ebytes)))
-              (err "safetensors-encode: output exceeds 64 MiB limit")
-              (let* ((shape (ten/tensor-shape tval))
-                     (end (fx+ off (fx* numel ebytes)))
-                     (tail (cat ":{\"dtype\":"
-                                (cat (json-quote dstr)
-                                     (cat ",\"shape\":"
-                                          (cat (json-int-array shape)
-                                               (cat ",\"data_offsets\":"
-                                                    (cat (json-int-array (list off end)) "}")))))))
-                     (sep (if (fx= hdr-bytes 0) 0 1))
-                     (base (fx+ (fx+ hdr-bytes sep) (fx+ (len tail) 2)))
-                     (limit (fx- (max-header-bytes) base))
-                     (klen (json-quoted-len k 0 (len k) 2 limit)))
-                (if (fx> klen limit)
-                  (err "safetensors-encode: header exceeds 64 MiB limit")
-                  (let* ((raw-hlen (fx+ base klen))
-                         (hlen (fx+ raw-hlen (fxand (fx- 0 raw-hlen) 7))))
-                    (cond
-                      ((fx> hlen (max-header-bytes))
-                       (err "safetensors-encode: header exceeds 64 MiB limit"))
-                      ((fx> (fx+ (fx+ 8 hlen) end) (max-header-bytes))
-                       (err "safetensors-encode: output exceeds 64 MiB limit"))
-                      (t
-                       (let ((bstr (pack-tensor-bytes dt tval))
-                             (entry (cat (json-quote k) tail)))
-                         (encode-tensors-loop (cdr keys) tmap end (fx- raw-hlen 2)
-                                              (cons entry hdr-acc) (cons bstr bin-acc))))))))))))))
+            (cond
+              ((or (not (shape-nonneg-p shape)) (fx< numel 0))
+               (err (cat "safetensors-encode: negative shape dimension for key " (err-key k))))
+              ((or (fx< rem 0) (fx> numel (fx/ rem ebytes)))
+               (err "safetensors-encode: output exceeds 64 MiB limit"))
+              (t
+               (let* ((end (fx+ off (fx* numel ebytes)))
+                      (tail (cat ":{\"dtype\":"
+                                 (cat (json-quote dstr)
+                                      (cat ",\"shape\":"
+                                           (cat (json-int-array shape)
+                                                (cat ",\"data_offsets\":"
+                                                     (cat (json-int-array (list off end)) "}")))))))
+                      (sep (if (fx= hdr-bytes 0) 0 1))
+                      (base (fx+ (fx+ hdr-bytes sep) (fx+ (len tail) 2)))
+                      (limit (fx- (max-header-bytes) base))
+                      (klen (json-quoted-len k 0 (len k) 2 limit)))
+                 (if (fx> klen limit)
+                   (err "safetensors-encode: header exceeds 64 MiB limit")
+                   (let* ((raw-hlen (fx+ base klen))
+                          (hlen (fx+ raw-hlen (fxand (fx- 0 raw-hlen) 7))))
+                     (cond
+                       ((fx> hlen (max-header-bytes))
+                        (err "safetensors-encode: header exceeds 64 MiB limit"))
+                       ((fx> (fx+ (fx+ 8 hlen) end) (max-header-bytes))
+                        (err "safetensors-encode: output exceeds 64 MiB limit"))
+                       (t
+                        (let ((bstr (pack-tensor-bytes dt tval))
+                              (entry (cat (json-quote k) tail)))
+                          (encode-tensors-loop (cdr keys) tmap end (fx- raw-hlen 2)
+                                               (cons entry hdr-acc) (cons bstr bin-acc)))))))))))))))
 
   ;; Joins a list of strings with a single comma separator.
   (def- join-comma-loop ((xs (list str)) (first bool) (acc (list str))) -> str
@@ -829,7 +843,7 @@
       (let* ((k (car keys))
              (v (map-get m k)))
         (if (not (stringp v))
-          (err (cat "safetensors: __metadata__ value must be string for key " k))
+          (err (cat "safetensors: __metadata__ value must be string for key " (err-key k)))
           (validate-metadata-loop (cdr keys) m)))))
 
   ;; Validates shape list (rank <= 8, non-negative i64 dims) and computes overflow-checked numel.
@@ -855,40 +869,40 @@
       ((fx= (len name) 0)
        (err "safetensors: tensor name cannot be empty"))
       ((not (mapp entry))
-       (err (cat "safetensors: tensor entry must be object for " name)))
+       (err (cat "safetensors: tensor entry must be object for " (err-key name))))
       ((or (not (map-has entry "dtype"))
            (not (map-has entry "shape"))
            (not (map-has entry "data_offsets")))
-       (err (cat "safetensors: missing required field in tensor entry " name)))
+       (err (cat "safetensors: missing required field in tensor entry " (err-key name))))
       (t
        (let* ((dstr (map-get entry "dtype"))
               (shape (map-get entry "shape"))
               (offs (map-get entry "data_offsets")))
          (if (not (stringp dstr))
-           (err (cat "safetensors: dtype must be string for " name))
+           (err (cat "safetensors: dtype must be string for " (err-key name)))
            (let ((ebytes (dtype-str-elem-bytes dstr)))
              (if (fx= ebytes 0)
-               (err (cat "safetensors: unsupported dtype " dstr " for tensor " name))
+               (err (cat "safetensors: unsupported dtype " (err-key dstr) " for tensor " (err-key name)))
                (let ((sres (validate-shape-loop shape 0 1 nil)))
                  (if (not (ok-p sres))
                    sres
                    (let ((numel (cdr sres)))
                      (if (fx> numel (fx/ 1125899906842623 ebytes))
-                       (err (cat "safetensors: byte size overflow for " name))
+                       (err (cat "safetensors: byte size overflow for " (err-key name)))
                        (let ((expected-bytes (fx* numel ebytes)))
                          (if (or (not (pairp offs))
                                  (not (pairp (cdr offs)))
                                  (not (null (cdr (cdr offs)))))
-                           (err (cat "safetensors: data_offsets must be [start, end] for " name))
+                           (err (cat "safetensors: data_offsets must be [start, end] for " (err-key name)))
                            (let ((s0 (car offs))
                                  (e0 (car (cdr offs))))
                              (cond
                                ((or (not (exact-int-p s0)) (not (exact-int-p e0)))
-                                (err (cat "safetensors: data_offsets must be integers for " name)))
+                                (err (cat "safetensors: data_offsets must be integers for " (err-key name))))
                                ((or (< s0 0) (< e0 s0) (> e0 data-len))
-                                (err (cat "safetensors: data_offsets out of bounds for " name)))
+                                (err (cat "safetensors: data_offsets out of bounds for " (err-key name))))
                                ((not (fx= (fx- e0 s0) expected-bytes))
-                                (err (cat "safetensors: byte span mismatch for " name)))
+                                (err (cat "safetensors: byte span mismatch for " (err-key name))))
                                (t (ok (list s0 e0 name dstr shape))))))))))))))))))
 
   ;; Collects validated tensor descriptors from all non-metadata header keys.
