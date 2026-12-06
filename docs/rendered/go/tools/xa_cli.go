@@ -2768,6 +2768,7 @@ func xacCompilerModules() XacStrList {
 		"xa_air_rt_w1_sys.aln",
 		"xa_air_rt_w1_fd.aln",
 		"xa_air_rt_w2_sb.aln",
+		"xa_air_rt_w2_sb_iso.aln",
 		"xa_air_rt_w2_par.aln",
 		"xa_air_rt_w2_par_lock.aln",
 		"xa_air_rt_w2_par_pool.aln",
