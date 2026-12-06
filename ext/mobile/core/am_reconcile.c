@@ -963,6 +963,8 @@ int am_reconcile_emit(AmApp *app) {
     AmPw w;
     am_pw_begin(&w, NULL, app->cfg.patch_buf_bytes, true);
     if ((rc = rec_emit(&R, &w, true)) != AM_OK) return rc;
+    /* count_only measured the exact totals (pw_reserve): a reset over AM_MAX_PATCH_OPS is a frame limit
+     * even when its bytes overflow too; the pure engine applies the same rule (run-reconcile-pass). */
     if (w.overflow) {
         if (app->profile == AM_PROFILE_UI_V1 && w.ops <= AM_MAX_PATCH_OPS &&
             reset_bound > app->cfg.patch_buf_bytes) {
