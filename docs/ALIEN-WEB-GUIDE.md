@@ -608,7 +608,12 @@ The [published web benchmark snapshot](../bench/web/README.md) has the full rate
 
 ### Core suite (median of 5)
 
-![AlienWeb vs. C, Go & Node.js](assets/bench-web.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-1-light.svg"><img src="assets/bench/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-2-light.svg"><img src="assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-3-light.svg"><img src="assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-4-light.svg"><img src="assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
+</p>
 
 | Workload | Unit | AlienWeb (`--acr -O2`) | C `-O3` | Go 1.27 | Node.js v24 | AlienWeb vs. C / Go / Node |
 |---|---|---:|---:|---:|---:|---:|

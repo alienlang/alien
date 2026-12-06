@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 286" width="390" height="286" role="img" aria-label="AlienOS: 4-Worker Fan-Out / Fan-In">
+  <title>AlienOS: 4-Worker Fan-Out / Fan-In</title>
+  <desc>AlienOS ACR 4-worker fan-out throughput vs Go, C pthreads, and Node.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="282.0" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">AlienOS: 4-Worker Fan-Out / Fan-In</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">M completed requests/s · Higher is better</text>
+  <text x="16.0" y="66.0" font-size="10.6" font-weight="700" fill="#f0f6fc">Alien ACR</text>
+  <text x="370.0" y="66.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#2dd4bf">10.10 M/s</text>
+  <rect x="16.0" y="71.5" width="354.0" height="11.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="71.5" width="354.0" height="11.0" rx="3" fill="#2dd4bf"/>
+  <text x="16.0" y="110.0" font-size="10.6" font-weight="600" fill="#94a3b8">Go channels</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">6.81 M/s</text>
+  <rect x="16.0" y="115.5" width="354.0" height="11.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="115.5" width="238.7" height="11.0" rx="3" fill="#38bdf8"/>
+  <text x="16.0" y="154.0" font-size="10.6" font-weight="600" fill="#94a3b8">C pthreads</text>
+  <text x="370.0" y="154.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">1.04 M/s</text>
+  <rect x="16.0" y="159.5" width="354.0" height="11.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="159.5" width="36.3" height="11.0" rx="3" fill="#94a3b8"/>
+  <text x="16.0" y="198.0" font-size="10.6" font-weight="600" fill="#94a3b8">Node Workers</text>
+  <text x="370.0" y="198.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#f0f6fc">0.29 M/s</text>
+  <rect x="16.0" y="203.5" width="354.0" height="11.0" rx="3" fill="#21262d"/>
+  <rect x="16.0" y="203.5" width="10.1" height="11.0" rx="3" fill="#4ade80"/>
+  <rect x="16.0" y="254.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
+  <text x="193.0" y="268.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">1.48x Go · 9.74x C pthreads · 35.1x Node Workers</text>
+</svg>

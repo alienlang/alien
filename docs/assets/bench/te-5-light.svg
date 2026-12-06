@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 240" width="390" height="240" role="img" aria-label="TechEmpower: /updates (req/s)">
+  <title>TechEmpower: /updates (req/s)</title>
+  <desc>Read and update 20 World rows atomically across 5 stacks.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="236.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">TechEmpower: /updates (req/s)</text>
+  <text x="16.0" y="39.0" font-size="10" fill="#57606a">4 workers, 64 clients · Higher is better</text>
+  <text x="16.0" y="58.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienWeb</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">7.7k/s</text>
+  <rect x="16.0" y="63.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="63.5" width="29.6" height="9.5" rx="3" fill="#0f766e"/>
+  <text x="16.0" y="86.0" font-size="10.6" font-weight="600" fill="#57606a">Bun</text>
+  <text x="370.0" y="86.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">56.8k/s</text>
+  <rect x="16.0" y="91.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="91.5" width="218.4" height="9.5" rx="3" fill="#b45309"/>
+  <text x="16.0" y="114.0" font-size="10.6" font-weight="600" fill="#57606a">Go</text>
+  <text x="370.0" y="114.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">92.1k/s</text>
+  <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="119.5" width="354.0" height="9.5" rx="3" fill="#0284c7"/>
+  <text x="16.0" y="142.0" font-size="10.6" font-weight="600" fill="#57606a">Node.js</text>
+  <text x="370.0" y="142.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">61.9k/s</text>
+  <rect x="16.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="147.5" width="238.1" height="9.5" rx="3" fill="#16a34a"/>
+  <text x="16.0" y="170.0" font-size="10.6" font-weight="600" fill="#57606a">Python (SQLite)</text>
+  <text x="370.0" y="170.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">4.6k/s</text>
+  <rect x="16.0" y="175.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
+  <rect x="16.0" y="175.5" width="17.9" height="9.5" rx="3" fill="#4f46e5"/>
+  <rect x="16.0" y="208.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="193.0" y="222.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">Go leads at 92.1k/s · AlienWeb 7.7k/s (1.65x Python)</text>
+</svg>

@@ -58,17 +58,38 @@ One compiler (168 Stage-0 Alien modules under [`src/`](../src/): 148 core + 20 o
 
 Every chart below is generated automatically from live benchmark runs (`make bench`, `make verify`, and the 6-language concurrency harness). For the complete auto-updated tables, exact hardware details, and reproduction commands, see **[Full Benchmarks & Charts](benchmarks.md)**.
 
-![Compile Time](assets/bench-compile-time.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-compile-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-compile-light.svg"><img src="assets/bench/lang-compile-light.svg" alt="Compile Time (ms)" width="390"></picture>
+</p>
 
-![Runtime Comparison](assets/bench-steady-state.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-parse-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-parse-light.svg"><img src="assets/bench/lang-parse-light.svg" alt="Runtime: parse-audit (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-eval-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-eval-light.svg"><img src="assets/bench/lang-eval-light.svg" alt="Runtime: eval-symbolic (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-parallel-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-parallel-light.svg"><img src="assets/bench/lang-parallel-light.svg" alt="Runtime: parallel-batch (ms)" width="390"></picture>
+</p>
 
-![Concurrency Comparison: Alien ACR vs. Go, Erlang, Node.js, C & Rust](assets/bench-concurrency.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-1-light.svg"><img src="assets/bench/conc-1-light.svg" alt="Actor Ping-Pong (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-2-light.svg"><img src="assets/bench/conc-2-light.svg" alt="HTTP/1.1 Keep-Alive (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-3-light.svg"><img src="assets/bench/conc-3-light.svg" alt="1,000-Actor Ring (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-4-light.svg"><img src="assets/bench/conc-4-light.svg" alt="Actor Churn (us/actor)" width="390"></picture>
+</p>
 
-![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](assets/bench-verification.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-1-light.svg"><img src="assets/bench/verif-1-light.svg" alt="Formal Verifiability: Handwritten Lean 4 Proof LOC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-2-light.svg"><img src="assets/bench/verif-2-light.svg" alt="Formal Verifiability: Manual Proof Hypotheses" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-3-light.svg"><img src="assets/bench/verif-3-light.svg" alt="Formal Verifiability: Static Verification Hazards" width="390"></picture>
+</p>
 
-![Agent Token Efficiency & Code Compactness](assets/bench-tokens.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-1-light.svg"><img src="assets/bench/tokens-1-light.svg" alt="Agent Token Efficiency: Est. LLM Tokens" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-2-light.svg"><img src="assets/bench/tokens-2-light.svg" alt="Agent Token Efficiency: Non-Comment Code LOC" width="390"></picture>
+</p>
 
-![Code & Binary Footprint](assets/bench-code-and-binary.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-1-light.svg"><img src="assets/bench/code-1-light.svg" alt="Source Size: Total LOC and Est. Tokens" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-2-light.svg"><img src="assets/bench/code-2-light.svg" alt="Compiled Binary / Bytecode Footprint" width="390"></picture>
+</p>
 
 ---
 

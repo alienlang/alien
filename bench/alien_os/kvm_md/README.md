@@ -66,7 +66,12 @@ Requirements: `gcc`, `timeout`, `build/alien-compiler` and `/dev/kvm` with `KVM_
 
 ## Results (committed run)
 
-![AlienOS multi-domain KVM microkernel vs bare-metal C and Linux](../../../docs/assets/bench-os-linux.svg)
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-kvm-1-light.svg"><img src="../../../docs/assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-kvm-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-kvm-2-light.svg"><img src="../../../docs/assets/bench/os-kvm-2-light.svg" alt="AlienOS KVM HW-MMU: Demand Page Fault" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-kvm-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-kvm-3-light.svg"><img src="../../../docs/assets/bench/os-kvm-3-light.svg" alt="AlienOS KVM HW-MMU: Fault and Respawn" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-kvm-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-kvm-4-light.svg"><img src="../../../docs/assets/bench/os-kvm-4-light.svg" alt="AlienOS KVM HW-MMU: Cross-Core Poll IPC" width="390"></picture>
+</p>
 
 AMD EPYC-Genoa (the CPUID string of a KVM virtual CPU: the host is a VM, so this guest is nested), Linux 6.16.1, cores 20 and 21, 3 VMM processes x 9 rounds, base 200000 iterations, guest TSC 1,547,672 kHz. The table shows median TSC cycles per iteration, with ns in parentheses. "Paired" counts the rounds in which AlienOS beat C in the same process and round (27 pairs).
 
