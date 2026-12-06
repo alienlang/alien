@@ -329,8 +329,10 @@
 ;;;         -O2, GC64K and AArch64 -O2 under qemu-aarch64), the hostile suite (tests/exp_html5_hostile_test.aln: crafted
 ;;;         nesting, token, selector and size bombs plus 6,000 mutants in every mode, 60,000 mutants at -O2 and GC64K,
 ;;;         0 raises, 0 sanitizer non-fixpoints, bounded time and RSS), the adversarial-review regressions
-;;;         (tests/exp_html5_regress_test.aln, H1-H4 and M1-M4, all modes and AArch64), and the bench/html5 C baseline
-;;;         under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
+;;;         (tests/exp_html5_regress_test.aln, H1-H4 and M1-M4, all modes and AArch64), the round-72 regressions
+;;;         (tests/exp_html5_r72_regress_test.aln: Noah's Ark attribute bomb under a time bound, column group whitespace,
+;;;         CDATA U+0000, frameset-ok after head, template-contents forms; all modes and AArch64), and the bench/html5 C
+;;;         baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
 
 ;;;   jsonschema exp.jsonschema (Draft 2020-12 / Draft-07 validator), exp.jsonpatch (RFC 6901 / 6902 / 7396) and
 ;;;         exp.jmespath: zero-caps strict compile checks of their seven modules, the compliance and property suite
@@ -4233,8 +4235,8 @@
 
 ;; Section html5: zero-caps strict compiles of the HTML5 parser, sanitizer and CSS selector modules, the conformance
 ;; suite with its pinned cross-mode digest in every mode and on AArch64, the hostile suite in every mode and on
-;; AArch64, the 60,000-mutant fuzz at -O2 and GC64K, the adversarial-review regressions in every mode and on
-;; AArch64, and the bench/html5 C baseline under ASan/LSan/UBSan.
+;; AArch64, the 60,000-mutant fuzz at -O2 and GC64K, the adversarial-review and round-72 regressions in every mode and
+;; on AArch64, and the bench/html5 C baseline under ASan/LSan/UBSan.
 (def run-html5 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let ((want "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721"))
     (->> tally
@@ -4250,6 +4252,9 @@
       (run-modes repo-dir alien "exp_html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try"
         "tests/exp_html5_regress_test.aln" (list "--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "exp_html5_regress" "tests/exp_html5_regress_test.aln" "try")
+      (run-modes repo-dir alien "exp_html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms --strict-types --caps io,try"
+        "tests/exp_html5_r72_regress_test.aln" (list "--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" (all-modes))
+      (run-caps-a64 repo-dir alien tmp-dir "exp_html5_r72_regress" "tests/exp_html5_r72_regress_test.aln" "io,try")
       (run-html5-fuzz60k repo-dir alien 'o2)
       (run-html5-fuzz60k repo-dir alien 'o2gc)
       (run-html5-c-sanitizer repo-dir alien tmp-dir))))
