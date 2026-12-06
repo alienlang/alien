@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 239 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3974,6 +3974,26 @@ func xaChunksToHexLoop(xs []any, acc XaIrStrList) string {
 	} else {
 		return xaChunksToHexLoop(alTail(xs), alCons(xaChunkToHex(alHead(xs)), acc))
 	}
+}
+
+// Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
+// within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
+func xaChunksToHexSafeLoop(xs []any, tot int64, acc XaIrStrList) any {
+	if (xs == nil) {
+		if (tot <= 67108864) {
+			return xaJoinRev(acc)
+		} else {
+			return reverse(acc)
+		}
+	} else {
+		h := xaChunkToHex(alHead(xs))
+		return xaChunksToHexSafeLoop(alTail(xs), (tot + alLen(h)), alCons(h, acc))
+	}
+}
+
+// Convert packed ELF chunks to one hex string (<= 32 MiB ELF) or a list of hex chunk strings (> 32 MiB ELF).
+func xaChunksToHexSafe(xs []any) any {
+	return xaChunksToHexSafeLoop(xs, 0, nil)
 }
 
 // Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.

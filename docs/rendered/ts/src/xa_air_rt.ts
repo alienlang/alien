@@ -40,6 +40,12 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch. */
@@ -1678,8 +1684,12 @@ export function xaAirRtSLoadW(w: unknown, off: unknown, mode: unknown, ptr: unkn
 /** True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`. */
 export function xaAirRtSImmFitsP(val: unknown, vmax: unknown): unknown {
   return (
-    al_eq(xaAirVOpTag(val), sym("imm-i")) &&
-    (al_bool((xaAirVOpArg1(val) >= 0n)) && al_bool((xaAirVOpArg1(val) <= vmax)))
+    al_eq(xaAirVOpTag(val), sym("imm-i"))
+      ? (() => {
+        const k = xaAirVOpArg1(val);
+        return (numberp(k) && (al_bool((!f64p(k))) && (al_bool((k >= 0n)) && al_bool((k <= vmax)))));
+      })()
+      : null
   );
 }
 
@@ -1714,21 +1724,29 @@ export function xaAirRtSPutW(w: unknown, off: unknown, mode: unknown, ptr: unkno
 }
 
 /**
- * Checks both the mapping base and the byte offset for natural alignment, then bounds.
- * Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
+ * Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
+ * Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
+ * offset only needs to test `base & mask`.
  */
-export function xaAirRtSMmioChecked(w: unknown, len_2: unknown, base: unknown, idx: unknown, val: unknown, st: unknown): unknown {
+export function xaAirRtSMmioChecked(w: unknown, mode: unknown, len_2: unknown, base: unknown, idx: unknown, val: unknown, st: unknown): unknown {
   const mask = ((w === 4n) ? 3n : ((w === 8n) ? 7n : (() => { throw new Error("xa-air-rt: invalid MMIO width"); })()));
   const nativeP = (
     al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
       ? (() => { throw new Error("Alien-S: MMIO is not supported on wasm32"); })()
       : true
   );
-  const bits = xaAirRtEmit1("mo_", "i64", "l.or", [base, idx], st);
-  const low = xaAirRtEmit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits));
-  const checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], xaAirRtSIdxSpecs("both", len_2, idx, w));
+  const idxAl = (al_eq(xaAirVOpTag(idx), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(idx), w) === 0n)));
+  const low = (
+    al_truthy(idxAl)
+      ? xaAirRtEmit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
+      : (() => {
+        const bits = xaAirRtEmit1("mo_", "i64", "l.or", [base, idx], st);
+        return xaAirRtEmit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits));
+      })()
+  );
+  const checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], xaAirRtSIdxSpecs(mode, len_2, idx, w));
   const checks_2 = (
-    (al_truthy(val) && (w === 4n))
+    (al_truthy(val) && (w === 4n) && (!(al_truthy(xaAirRtSImmFitsP(val, 4294967295n)))))
       ? xaAppendFast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295n]]])
       : checks
   );
@@ -1736,10 +1754,12 @@ export function xaAirRtSMmioChecked(w: unknown, len_2: unknown, base: unknown, i
 }
 
 /** Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI. */
-export function xaAirRtSMmioLoad(w: unknown, vals: unknown, st: unknown): unknown {
+export function xaAirRtSMmioLoad(extra: unknown, vals: unknown, st: unknown): unknown {
+  const w = (pairp(extra) ? head(extra) : extra);
+  const mode = (pairp(extra) ? xaAirRtKwStr(tail(extra)) : "both");
   const ptr = head(nth(0n, vals));
   const idx = head(nth(3n, vals));
-  const st1 = xaAirRtSMmioChecked(w, head(nth(1n, vals)), head(nth(2n, vals)), idx, null, st);
+  const st1 = xaAirRtSMmioChecked(w, mode, head(nth(1n, vals)), head(nth(2n, vals)), idx, null, st);
   const ty = xaAirRtSWidthTy(w);
   const ld = xaAirRtEmit1("mv_", ty, "l.load.vol", [[sym("imm-type"), ty], ptr, idx], st1);
   if ((w === 8n)) {
@@ -1750,11 +1770,13 @@ export function xaAirRtSMmioLoad(w: unknown, vals: unknown, st: unknown): unknow
 }
 
 /** Issues a single volatile register write (never a read/modify/write) after validation. */
-export function xaAirRtSMmioPut(w: unknown, vals: unknown, st: unknown): unknown {
+export function xaAirRtSMmioPut(extra: unknown, vals: unknown, st: unknown): unknown {
+  const w = (pairp(extra) ? head(extra) : extra);
+  const mode = (pairp(extra) ? xaAirRtKwStr(tail(extra)) : "both");
   const ptr = head(nth(0n, vals));
   const idx = head(nth(3n, vals));
   const val = head(nth(4n, vals));
-  const st1 = xaAirRtSMmioChecked(w, head(nth(1n, vals)), head(nth(2n, vals)), idx, val, st);
+  const st1 = xaAirRtSMmioChecked(w, mode, head(nth(1n, vals)), head(nth(2n, vals)), idx, val, st);
   const ty = xaAirRtSWidthTy(w);
   const v = (
     (w === 8n)

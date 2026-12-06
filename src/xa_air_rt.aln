@@ -1104,7 +1104,9 @@
 
 ;; True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
 (def xa-air-rt-s-imm-fits-p (val vmax)
-  (and (eq (xa-air-v-op-tag val) 'imm-i) (>= (xa-air-v-op-arg1 val) 0) (<= (xa-air-v-op-arg1 val) vmax)))
+  (and (eq (xa-air-v-op-tag val) 'imm-i)
+       (let ((k (xa-air-v-op-arg1 val)))
+         (and (numberp k) (not (f64p k)) (>= k 0) (<= k vmax)))))
 
 ;; Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
 ;; Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before
@@ -1125,34 +1127,42 @@
       (let ((tval (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (list 'imm-type mty) val) (cdr ad))))
         (xa-air-rt-emit0 "l.store" (list (list 'imm-type mty) (car (car ad)) (cdr (car ad)) (car (car tval))) (cdr tval))))))
 
-;; Checks both the mapping base and the byte offset for natural alignment, then bounds.
-;; Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
-(def xa-air-rt-s-mmio-checked (w len base idx val st)
+;; Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
+;; Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
+;; offset only needs to test `base & mask`.
+(def xa-air-rt-s-mmio-checked (w mode len base idx val st)
   (let* ((mask (cond ((= w 4) 3) ((= w 8) 7) (t (error "xa-air-rt: invalid MMIO width"))))
          (native-p (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
                        (error "Alien-S: MMIO is not supported on wasm32") t))
-         (bits (xa-air-rt-emit1 "mo_" "i64" "l.or" (list base idx) st))
-         (low (xa-air-rt-emit1 "ma_" "i64" "l.and" (list (car (car bits)) (list 'imm-i mask)) (cdr bits)))
+         (idx-al (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) w) 0)))
+         (low (if idx-al
+                (xa-air-rt-emit1 "ma_" "i64" "l.and" (list base (list 'imm-i mask)) st)
+                (let ((bits (xa-air-rt-emit1 "mo_" "i64" "l.or" (list base idx) st)))
+                  (xa-air-rt-emit1 "ma_" "i64" "l.and" (list (car (car bits)) (list 'imm-i mask)) (cdr bits)))))
          (checks (cons (list "l.ne" (car (car low)) (list 'imm-i 0))
-                       (xa-air-rt-s-idx-specs "both" len idx w)))
-         (checks (if (and val (= w 4))
+                       (xa-air-rt-s-idx-specs mode len idx w)))
+         (checks (if (and val (= w 4) (not (xa-air-rt-s-imm-fits-p val 4294967295)))
                    (xa-append-fast checks (list (list "l.ugt" val (list 'imm-i 4294967295))))
                    checks)))
     (xa-air-rt-s-guarded checks (cdr low))))
 
 ;; Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
-(def xa-air-rt-s-mmio-load (w vals st)
-  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals)))
-         (st1 (xa-air-rt-s-mmio-checked w (car (nth 1 vals)) (car (nth 2 vals)) idx nil st))
+(def xa-air-rt-s-mmio-load (extra vals st)
+  (let* ((w (if (pairp extra) (car extra) extra))
+         (mode (if (pairp extra) (xa-air-rt-kw-str (cdr extra)) "both"))
+         (ptr (car (nth 0 vals))) (idx (car (nth 3 vals)))
+         (st1 (xa-air-rt-s-mmio-checked w mode (car (nth 1 vals)) (car (nth 2 vals)) idx nil st))
          (ty (xa-air-rt-s-width-ty w))
          (ld (xa-air-rt-emit1 "mv_" ty "l.load.vol" (list (list 'imm-type ty) ptr idx) st1)))
     (if (= w 8) ld
       (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (list 'imm-type "i64") (car (car ld))) (cdr ld)))))
 
 ;; Issues a single volatile register write (never a read/modify/write) after validation.
-(def xa-air-rt-s-mmio-put (w vals st)
-  (let* ((ptr (car (nth 0 vals))) (idx (car (nth 3 vals))) (val (car (nth 4 vals)))
-         (st1 (xa-air-rt-s-mmio-checked w (car (nth 1 vals)) (car (nth 2 vals)) idx val st))
+(def xa-air-rt-s-mmio-put (extra vals st)
+  (let* ((w (if (pairp extra) (car extra) extra))
+         (mode (if (pairp extra) (xa-air-rt-kw-str (cdr extra)) "both"))
+         (ptr (car (nth 0 vals))) (idx (car (nth 3 vals))) (val (car (nth 4 vals)))
+         (st1 (xa-air-rt-s-mmio-checked w mode (car (nth 1 vals)) (car (nth 2 vals)) idx val st))
          (ty (xa-air-rt-s-width-ty w))
          (v (if (= w 8) (cons val st1)
               (let ((tr (xa-air-rt-emit1 "cv_" ty "l.trunc" (list (list 'imm-type ty) val) st1)))

@@ -3678,11 +3678,11 @@ def xa_compile_air_m4b_elf_eval(forms):
         None
     ), None)
 
-# Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
+# Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
 # !caps: (!jit !io !try)
 def xa_compile_air_m4b_elf(forms):
     packed = xa_compile_air_m4b_elf_packed(forms)
-    return xa_chunks_to_hex_loop(tail(packed), None)
+    return xa_chunks_to_hex_safe(tail(packed))
 
 # Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need
 # no prebuilt runtime prefix, so the cached per-daemon prefix is nil.

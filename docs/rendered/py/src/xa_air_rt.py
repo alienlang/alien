@@ -1376,8 +1376,12 @@ def xa_air_rt_s_load_w(w, off, mode, ptr, len_2, idx, st):
 # True when a stored operand is an integer literal already inside the unsigned width range `0..vmax`.
 def xa_air_rt_s_imm_fits_p(val, vmax):
     return (
-        al_eq(xa_air_v_op_tag(val), sym("imm-i")) and
-        (al_bool((xa_air_v_op_arg1(val) >= 0)) and al_bool((xa_air_v_op_arg1(val) <= vmax)))
+        (
+            lambda k:
+                (numberp(k) and (al_bool((not f64p(k))) and (al_bool((k >= 0)) and al_bool((k <= vmax)))))
+        )(xa_air_v_op_arg1(val))
+        if al_eq(xa_air_v_op_tag(val), sym("imm-i"))
+        else None
     )
 
 # Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
@@ -1406,30 +1410,45 @@ def xa_air_rt_s_put_w(w, off, mode, ptr, len_2, idx, val, st):
         tval = xa_air_rt_emit1("cv_", mty, "l.trunc", [[sym("imm-type"), mty], val], tail(ad))
         return xa_air_rt_emit0("l.store", [[sym("imm-type"), mty], head(head(ad)), tail(head(ad)), head(head(tval))], tail(tval))
 
-# Checks both the mapping base and the byte offset for natural alignment, then bounds.
-# Combining the low bits with OR prevents a misaligned base and offset cancelling each other.
-def xa_air_rt_s_mmio_checked(w, len_2, base, idx, val, st):
+# Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
+# Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
+# offset only needs to test `base & mask`.
+def xa_air_rt_s_mmio_checked(w, mode, len_2, base, idx, val, st):
     mask = (3 if al_num_eq(w, 4) else (7 if al_num_eq(w, 8) else raise_err("xa-air-rt: invalid MMIO width")))
     native_p = (
         raise_err("Alien-S: MMIO is not supported on wasm32")
         if al_truthy(xa_air_rt_in_list_p("wasm32", xa_air_rt_target_chain(xa_air_rt_st_target(st))))
         else True
     )
-    bits = xa_air_rt_emit1("mo_", "i64", "l.or", [base, idx], st)
-    low = xa_air_rt_emit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits))
-    checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], xa_air_rt_s_idx_specs("both", len_2, idx, w))
+    idx_al = (
+        al_eq(xa_air_v_op_tag(idx), sym("imm-i")) and
+        al_bool(al_num_eq((xa_air_v_op_arg1(idx) % w), 0))
+    )
+    low = (
+        xa_air_rt_emit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
+        if al_truthy(idx_al)
+        else (
+            lambda bits:
+                xa_air_rt_emit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits))
+        )(xa_air_rt_emit1("mo_", "i64", "l.or", [base, idx], st))
+    )
+    checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0]], xa_air_rt_s_idx_specs(mode, len_2, idx, w))
     checks_2 = (
         xa_append_fast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295]]])
-        if (al_truthy(val) and al_num_eq(w, 4))
+        if (al_truthy(val) and
+            al_num_eq(w, 4) and
+            (not al_truthy(xa_air_rt_s_imm_fits_p(val, 4294967295))))
         else checks
     )
     return xa_air_rt_s_guarded(checks_2, tail(low))
 
 # Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
-def xa_air_rt_s_mmio_load(w, vals, st):
+def xa_air_rt_s_mmio_load(extra, vals, st):
+    w = (head(extra) if pairp(extra) else extra)
+    mode = (xa_air_rt_kw_str(tail(extra)) if pairp(extra) else "both")
     ptr = head(nth(0, vals))
     idx = head(nth(3, vals))
-    st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, None, st)
+    st1 = xa_air_rt_s_mmio_checked(w, mode, head(nth(1, vals)), head(nth(2, vals)), idx, None, st)
     ty = xa_air_rt_s_width_ty(w)
     ld = xa_air_rt_emit1("mv_", ty, "l.load.vol", [[sym("imm-type"), ty], ptr, idx], st1)
     if al_num_eq(w, 8):
@@ -1438,11 +1457,13 @@ def xa_air_rt_s_mmio_load(w, vals, st):
         return xa_air_rt_emit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(ld))], tail(ld))
 
 # Issues a single volatile register write (never a read/modify/write) after validation.
-def xa_air_rt_s_mmio_put(w, vals, st):
+def xa_air_rt_s_mmio_put(extra, vals, st):
+    w = (head(extra) if pairp(extra) else extra)
+    mode = (xa_air_rt_kw_str(tail(extra)) if pairp(extra) else "both")
     ptr = head(nth(0, vals))
     idx = head(nth(3, vals))
     val = head(nth(4, vals))
-    st1 = xa_air_rt_s_mmio_checked(w, head(nth(1, vals)), head(nth(2, vals)), idx, val, st)
+    st1 = xa_air_rt_s_mmio_checked(w, mode, head(nth(1, vals)), head(nth(2, vals)), idx, val, st)
     ty = xa_air_rt_s_width_ty(w)
     v = (
         cons(val, st1)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -110,6 +110,8 @@ export function xaAirOptLicmPureOps(): unknown {
     "l.bswap",
     "l.rotr32",
     "l.ptr.add",
+    "l.ptr.from.i64",
+    "l.ptr.to.i64",
     "l.sym.addr",
     "h.const"
   ];
@@ -1151,6 +1153,72 @@ export function xaAirOptLicmPreJumpP(pre: unknown, blocks: unknown): unknown {
   }
 }
 
+/** True when any instruction in list `xs` references SSA var `vn`. */
+// local
+function xaAirOptLicmListUsesP(xs: unknown, vn: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaAirOptLicmArgsUseP(xaAirInstArgs(head(xs)), vn))) {
+    return true;
+  } else {
+    return xaAirOptLicmListUsesP(tail(xs), vn);
+  }
+}
+
+/** True when operand list `args` mentions SSA var `vn`. */
+// local
+function xaAirOptLicmArgsUseP(args: unknown, vn: unknown): unknown {
+  if ((args === null)) {
+    return null;
+  } else if ((al_truthy(xaAirOptLicmVarP(head(args))) && al_equal(nth(1n, head(args)), vn))) {
+    return true;
+  } else {
+    return xaAirOptLicmArgsUseP(tail(args), vn);
+  }
+}
+
+/**
+ * Appends `kept` to preheader vector `pv`, placing it before a final `b1` compare that feeds `blk`'s `br` so
+ * backend `cmp + br` fusion is never split by hoisted instructions.
+ */
+// local
+function xaAirOptLicmAppendPre(pv: unknown, blk: unknown, kept: unknown): unknown {
+  const n = al_len(pv);
+  const tm = xaAirBlkTerm(blk);
+  const brVar = (
+    ((n > 0n) &&
+      (!(tm === null)) &&
+      al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br") &&
+      pairp(xaAirTermArgs(tm)) &&
+      al_truthy(xaAirOptLicmVarP(head(xaAirTermArgs(tm)))))
+      ? nth(1n, head(xaAirTermArgs(tm)))
+      : null
+  );
+  const last = ((brVar === null) ? null : al_vec_ref(pv, al_wrap((n - 1n))));
+  const ldsts = ((last === null) ? null : xaAirInstDsts(last));
+  const keepLast = (
+    al_bool((!(brVar === null))) &&
+    (
+      pairp(ldsts) &&
+      (
+        al_bool((tail(ldsts) === null)) &&
+        (
+          al_equal(nth(0n, head(ldsts)), brVar) &&
+          (
+            al_equal(al_str(nth(1n, head(ldsts))), "b1") &&
+            al_bool((!(al_truthy(xaAirOptLicmListUsesP(kept, brVar)))))
+          )
+        )
+      )
+    )
+  );
+  if (al_truthy(keepLast)) {
+    return xaAirOptLicmVecAppend(pv, 0n, al_wrap((n - 1n)), xaAppendFast(kept, [last]), null);
+  } else {
+    return xaAirOptLicmVecAppend(pv, 0n, n, kept, null);
+  }
+}
+
 /** Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state. */
 export function xaAirOptLicmOne(h: unknown, hm: unknown, predsM: unknown, rn: unknown, rpo: unknown, blocks: unknown, blkidx: unknown, valtbl: unknown, gs: unknown): unknown {
   const bm = al_vec_ref(gs, 0n);
@@ -1223,7 +1291,7 @@ export function xaAirOptLicmCommit(pre: unknown, bids: unknown, dd: unknown, opt
     } else {
       const pv = (bm1.get(pre) ?? null);
       return [
-        mapPut(bm1, pre, xaAirOptLicmVecAppend(pv, 0n, al_len(pv), us, null)),
+        mapPut(bm1, pre, xaAirOptLicmAppendPre(pv, al_vec_ref(al_vec_ref(cx, 4n), pre), us)),
         xaAirOptLicmMoveNames(names, pre, al_vec_ref(gs, 1n)),
         al_vec_ref(gs, 2n),
         cnt,

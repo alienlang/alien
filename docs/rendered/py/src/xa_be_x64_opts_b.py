@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2864,7 +2864,8 @@ def xa_be_x64_crf_match_epi(xs, saves):
         else:
             return None
 
-# True when any integer register operand of `ins` touches `rsp` (4) or `rbp` (5), or the op is stack/indirect/syscall.
+# True when any integer register operand of `ins` touches `rsp` (4) or `rbp` (5), or the op is stack/indirect/syscall
+# or an unlisted 0-operand instruction (e.g. `cpuid` 103, `rep movs` 54/55).
 # local
 def xa_be_x64_crf_bad_ins_p(ins):
     op = head(ins)
@@ -2886,8 +2887,12 @@ def xa_be_x64_crf_bad_ins_p(ins):
         al_num_eq(op, 19) or
         al_num_eq(op, 20) or
         al_num_eq(op, 53) or
+        al_num_eq(op, 54) or
+        al_num_eq(op, 55) or
         al_num_eq(op, 59) or
-        al_num_eq(op, 60)):
+        al_num_eq(op, 60) or
+        al_num_eq(op, 103) or
+        (tail(ins) is None)):
         return True
     else:
         return xa_be_x64_crf_any_spbp_p(tail(ins), op, 1)
@@ -2919,15 +2924,67 @@ def xa_be_x64_crf_lbls(xs, m):
     else:
         return xa_be_x64_crf_lbls(tail(xs), m)
 
-# Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls & trap jumps.
-# Returns `(list saves has-ret-call has-trap-call has-trap-jmp)` or nil when ineligible.
+# Bitmask of callee-saved GPRs (`rbx=3, r12..r15`) referenced by `ins`, or all 5 (`61448`) for unlisted ops
+# (including any unlisted 0-operand op such as `103` `cpuid`, which implicitly clobbers `rbx`).
 # local
-def xa_be_x64_crf_scan(xs, lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp):
+def xa_be_x64_crf_ins_cs_mask(ins):
+    op = head(ins)
+    if (al_num_eq(op, 0) or
+        al_num_eq(op, 5) or
+        al_num_eq(op, 6) or
+        al_num_eq(op, 7) or
+        al_num_eq(op, 8) or
+        al_num_eq(op, 9) or
+        al_num_eq(op, 21) or
+        al_num_eq(op, 50) or
+        al_num_eq(op, 51) or
+        al_num_eq(op, 52) or
+        al_num_eq(op, 75) or
+        al_num_eq(op, 186) or
+        al_num_eq(op, 191)):
+        return 0
+    elif (tail(ins) is None):
+        return 61448
+    else:
+        return xa_be_x64_crf_args_cs_mask(tail(ins), op, 1, 0)
+
+# Accumulates callee-saved GPR bits across known GPR operand positions of `op`; returns `61448` if `op` is unlisted.
+# local
+def xa_be_x64_crf_args_cs_mask(args, op, p, mask):
+    if (args is None):
+        return mask
+    else:
+        a = head(args)
+        kind = (lambda __xar_k: ((1 if (al_num_eq(p, 1) or al_num_eq(p, 2)) else 0) if al_equal(__xar_k, 1) or al_equal(__xar_k, 22) or al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 28) or al_equal(__xar_k, 29) or al_equal(__xar_k, 30) or al_equal(__xar_k, 37) or al_equal(__xar_k, 56) or al_equal(__xar_k, 69) or al_equal(__xar_k, 78) or al_equal(__xar_k, 139) or al_equal(__xar_k, 189) or al_equal(__xar_k, 163) else ((1 if (al_num_eq(p, 1) or al_num_eq(p, 2)) else 0) if al_equal(__xar_k, 2) or al_equal(__xar_k, 14) or al_equal(__xar_k, 38) or al_equal(__xar_k, 135) or al_equal(__xar_k, 143) else ((1 if (al_num_eq(p, 1) or al_num_eq(p, 3)) else 0) if al_equal(__xar_k, 3) or al_equal(__xar_k, 39) or al_equal(__xar_k, 136) or al_equal(__xar_k, 144) or al_equal(__xar_k, 72) or al_equal(__xar_k, 73) or al_equal(__xar_k, 74) else ((1 if al_num_eq(p, 1) else 0) if al_equal(__xar_k, 4) or al_equal(__xar_k, 10) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 13) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) or al_equal(__xar_k, 57) or al_equal(__xar_k, 58) or al_equal(__xar_k, 61) or al_equal(__xar_k, 62) or al_equal(__xar_k, 63) or al_equal(__xar_k, 64) or al_equal(__xar_k, 65) or al_equal(__xar_k, 66) or al_equal(__xar_k, 67) or al_equal(__xar_k, 137) or al_equal(__xar_k, 138) or al_equal(__xar_k, 141) or al_equal(__xar_k, 142) or al_equal(__xar_k, 183) else ((
+            1
+            if al_truthy((al_bool(al_num_eq(p, 2)) if al_num_eq(op, 17) else al_bool(al_num_eq(p, 1))))
+            else 0
+        ) if al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 17) else ((1 if (al_num_eq(p, 1) or al_num_eq(p, 2) or al_num_eq(p, 3)) else 0) if al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 120) or al_equal(__xar_k, 148) or al_equal(__xar_k, 187) or al_equal(__xar_k, 190) else ((1 if (al_num_eq(p, 1) or al_num_eq(p, 2) or al_num_eq(p, 3)) else 0) if al_equal(__xar_k, 41) or al_equal(__xar_k, 43) or al_equal(__xar_k, 45) or al_equal(__xar_k, 188) else ((1 if (al_num_eq(p, 2) or al_num_eq(p, 3)) else 0) if al_equal(__xar_k, 76) or al_equal(__xar_k, 145) else ((1 if (al_num_eq(p, 1) or al_num_eq(p, 2)) else 0) if al_equal(__xar_k, 77) else ((1 if al_num_eq(p, 2) else 0) if al_equal(__xar_k, 140) else 2)))))))))))(op)
+        if al_num_eq(kind, 2):
+            return 61448
+        elif (al_num_eq(kind, 1) and numberp(a) and al_truthy(xa_be_x64_crf_cs_p(a))):
+            return xa_be_x64_crf_args_cs_mask(tail(args), op, al_wrap((p + 1)), (mask | al_wrap((1 << (a & 63)))))
+        else:
+            return xa_be_x64_crf_args_cs_mask(tail(args), op, al_wrap((p + 1)), mask)
+
+# Keeps only callee-saved entries `(off . r)` from `saves` whose bit `r` is set in `used-cs`.
+# local
+def xa_be_x64_crf_filter_saves(saves, used_cs, acc):
+    if (saves is None):
+        return reverse(acc)
+    else:
+        sv = head(saves)
+        return xa_be_x64_crf_filter_saves(tail(saves), used_cs, (cons(sv, acc) if (not al_num_eq((used_cs & al_wrap((1 << (tail(sv) & 63)))), 0)) else acc))
+
+# Scan `xs` validating single-prologue, zero spill/rbp/rsp usage, exact epilogues, and tracking calls, trap jumps
+# and actually-used callee-saved GPRs. Returns `(list saves has-ret-call has-trap-call has-trap-jmp used-cs)` or nil.
+# local
+def xa_be_x64_crf_scan(xs, lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp, used_cs):
     if (xs is None):
         if (pro_saves is None):
             return None
         else:
-            return [head(pro_saves), has_ret_call, has_trap_call, has_trap_jmp]
+            return [head(pro_saves), has_ret_call, has_trap_call, has_trap_jmp, used_cs]
     else:
         ins = head(xs)
         op = head(ins)
@@ -2936,35 +2993,35 @@ def xa_be_x64_crf_scan(xs, lbls, pro_saves, has_ret_call, has_trap_call, has_tra
             if (pm is None):
                 return None
             else:
-                return xa_be_x64_crf_scan(tail(pm), lbls, [head(pm)], has_ret_call, has_trap_call, has_trap_jmp)
+                return xa_be_x64_crf_scan(tail(pm), lbls, [head(pm)], has_ret_call, has_trap_call, has_trap_jmp, used_cs)
         elif ((not (pro_saves is None)) and
             al_truthy((lambda em: al_bool((not (em is None))))(xa_be_x64_crf_match_epi(xs, head(pro_saves))))):
-            return xa_be_x64_crf_scan(tail(xa_be_x64_crf_match_epi(xs, head(pro_saves))), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp)
+            return xa_be_x64_crf_scan(tail(xa_be_x64_crf_match_epi(xs, head(pro_saves))), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp, used_cs)
         elif al_num_eq(op, 9):
             if al_truthy(xa_be_x64_noreturn_rt_p(nth(1, ins))):
-                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, True, has_trap_jmp)
+                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, True, has_trap_jmp, used_cs)
             else:
-                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, True, has_trap_call, has_trap_jmp)
+                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, True, has_trap_call, has_trap_jmp, used_cs)
         elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
             tgt = nth(2, ins)
             if (tgt in lbls):
-                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp)
+                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp, used_cs)
             elif al_truthy(xa_be_x64_noreturn_rt_p(tgt)):
-                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, True)
+                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, True, used_cs)
             else:
                 return None
         elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
             tgt = nth(1, ins)
             if (tgt in lbls):
-                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp)
+                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp, used_cs)
             elif al_truthy(xa_be_x64_noreturn_rt_p(tgt)):
-                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, True)
+                return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, True, used_cs)
             else:
                 return None
         elif al_truthy(xa_be_x64_crf_bad_ins_p(ins)):
             return None
         else:
-            return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp)
+            return xa_be_x64_crf_scan(tail(xs), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp, (used_cs | xa_be_x64_crf_ins_cs_mask(ins)))
 
 # Build reversed push prologue / pop epilogue lists for `saves` and 8-byte alignment pad `pad8`.
 # local
@@ -3143,7 +3200,47 @@ def xa_be_x64_pp_tzcnt_coal(d, s, r, rest, fuel: int, acc):
         else:
             return None
 
+# True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
+# local
+def xa_be_x64_pp_lbl_overwrites_p(a, lbl, lt_m):
+    return xa_be_x64_pp_first_ow_p(a, lt_m.get(lbl), 4)
+
+# Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
+# Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
+# local
+def xa_be_x64_pp_first_ow_p(a, xs, fuel: int):
+    if ((xs is None) or (fuel <= 0)):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 0) or al_num_eq(op, 51) or al_num_eq(op, 191)):
+            return xa_be_x64_pp_first_ow_p(a, tail(xs), al_wrap((fuel - 1)))
+        elif (al_num_eq(op, 4) and al_num_eq(head(tail(ins)), a)):
+            return True
+        elif ((al_num_eq(op, 27) or al_num_eq(op, 163)) and
+            al_num_eq(head(tail(ins)), a) and
+            al_num_eq(nth(2, ins), a)):
+            return True
+        elif ((al_num_eq(op, 1) or al_num_eq(op, 2) or al_num_eq(op, 14) or al_num_eq(op, 135)) and
+            al_num_eq(head(tail(ins)), a) and
+            (not al_num_eq(nth(2, ins), a))):
+            return True
+        elif ((al_num_eq(op, 40) or
+                al_num_eq(op, 42) or
+                al_num_eq(op, 44) or
+                al_num_eq(op, 120) or
+                al_num_eq(op, 148) or
+                al_num_eq(op, 187)) and
+            al_num_eq(head(tail(ins)), a) and
+            (not al_num_eq(nth(2, ins), a)) and
+            (not al_num_eq(nth(3, ins), a))):
+            return True
+        else:
+            return None
+
 # True when `xs` overwrites GPR `a` without reading it (within `fuel` ops, checking branch targets via `lt-m`).
+# At `ret` (op `21`) only scratch regs `r10`/`r11` count as dead (never SysV arg or multi-return regs).
 # local
 def xa_be_x64_pp_overwrites_soon_p(a, xs, lt_m, fuel: int):
     if ((xs is None) or (fuel <= 0)):
@@ -3151,26 +3248,10 @@ def xa_be_x64_pp_overwrites_soon_p(a, xs, lt_m, fuel: int):
     else:
         ins = head(xs)
         op = head(ins)
-        if al_num_eq(op, 21):
-            return (
-                al_bool((not al_num_eq(a, 0))) and
-                (
-                    al_bool((not al_num_eq(a, 3))) and
-                    (
-                        al_bool((not al_num_eq(a, 4))) and
-                        (
-                            al_bool((not al_num_eq(a, 5))) and
-                            (
-                                al_bool((not al_num_eq(a, 12))) and
-                                (
-                                    al_bool((not al_num_eq(a, 13))) and
-                                    (al_bool((not al_num_eq(a, 14))) and al_bool((not al_num_eq(a, 15))))
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+        if al_num_eq(op, 0):
+            return xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
+        elif al_num_eq(op, 21):
+            return (al_bool(al_num_eq(a, 10)) or al_bool(al_num_eq(a, 11)))
         elif ((al_num_eq(op, 7) or al_num_eq(op, 9)) and al_truthy(xa_be_x64_noreturn_rt_p(nth(1, ins)))):
             return xa_be_x64_pp_non_arg_p(a)
         elif (al_num_eq(op, 1) and al_num_eq(head(tail(ins)), a) and (not al_num_eq(nth(2, ins), a))):
@@ -3224,7 +3305,8 @@ def xa_be_x64_pp_overwrites_soon_p(a, xs, lt_m, fuel: int):
         elif (al_num_eq(op, 77) and (not al_num_eq(head(tail(ins)), a)) and (not al_num_eq(nth(2, ins), a))):
             return xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
         elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and
-            al_truthy(xa_be_x64_pp_dead_at_lbl_p(a, nth(2, ins), lt_m))):
+            (al_truthy(xa_be_x64_pp_dead_at_lbl_p(a, nth(2, ins), lt_m)) or
+                al_truthy(xa_be_x64_pp_lbl_overwrites_p(a, nth(2, ins), lt_m)))):
             return xa_be_x64_pp_overwrites_soon_p(a, tail(xs), lt_m, al_wrap((fuel - 1)))
         else:
             return None
@@ -3421,6 +3503,26 @@ def xa_be_x64_pp_raw_loop(xs, lt_m, acc):
             pairp(tail(r1)) and
             al_num_eq(head(head(tail(r1))), 21)):
             return xa_be_x64_pp_raw_loop(tail(r1), lt_m, cons([148, head(tail(ins)), nth(2, head(r1)), head(tail(ins)), nth(2, ins), 0], acc))
+        elif (al_num_eq(op, 1) and
+            al_num_eq(nth(2, ins), 11) and
+            (not al_num_eq(head(tail(ins)), 11)) and
+            (not al_num_eq(head(tail(ins)), 4)) and
+            (not al_num_eq(head(tail(ins)), 5)) and
+            pairp(r1) and
+            al_num_eq(head(head(r1)), 33) and
+            al_num_eq(head(tail(head(r1))), head(tail(ins))) and
+            al_equal(nth(2, head(r1)), -1) and
+            pairp(tail(r1)) and
+            al_num_eq(head(head(tail(r1))), 190) and
+            al_num_eq(nth(3, head(tail(r1))), head(tail(ins))) and
+            (not al_num_eq(nth(1, head(tail(r1))), head(tail(ins)))) and
+            (not al_num_eq(nth(2, head(tail(r1))), head(tail(ins)))) and
+            (not al_num_eq(nth(1, head(tail(r1))), 11)) and
+            (not al_num_eq(nth(2, head(tail(r1))), 11)) and
+            al_truthy(xa_be_x64_pp_overwrites_soon_p(head(tail(ins)), tail(tail(r1)), lt_m, 8)) and
+            al_truthy(xa_be_x64_pp_overwrites_soon_p(11, tail(tail(r1)), lt_m, 8))):
+            rmw = head(tail(r1))
+            return xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, cons([190, nth(1, rmw), nth(2, rmw), 11, nth(4, rmw), nth(5, rmw)], cons([33, 11, -1], acc)))
         else:
             return xa_be_x64_pp_raw_loop(r1, lt_m, cons(ins, acc))
 
@@ -3475,7 +3577,7 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
         (not al_truthy(no_tc_p))):
         return ir1
     else:
-        sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, {}), None, None, None, None)
+        sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, {}), None, None, None, None, 0)
         if (sc is None):
             return ir1
         else:
@@ -3483,14 +3585,16 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
             has_ret_call = nth(1, sc)
             has_trap_call = nth(2, sc)
             has_trap_jmp = nth(3, sc)
-            k = xa_list_len(saves)
+            used_cs = nth(4, sc)
+            kept = xa_be_x64_crf_filter_saves(saves, used_cs, None)
+            k = xa_list_len(kept)
             even_k = al_bool(al_num_eq((k & 1), 0))
             pad8 = (even_k if al_truthy(has_ret_call) else None)
             pad_traps = ((even_k if al_truthy(has_trap_call) else None) if (not al_truthy(has_ret_call)) else None)
             if (al_truthy(has_trap_jmp) and ((not al_truthy(even_k)) or al_truthy(pad8))):
                 return ir1
             else:
-                pro_rev = xa_be_x64_crf_push_rev(saves, pad8, None)
-                epi_rev = xa_be_x64_crf_pop_rev(saves, pad8)
+                pro_rev = xa_be_x64_crf_push_rev(kept, pad8, None)
+                epi_rev = xa_be_x64_crf_pop_rev(kept, pad8)
                 return xa_be_x64_crf_rewrite(ir1, saves, pro_rev, epi_rev, pad_traps, None, None)
 

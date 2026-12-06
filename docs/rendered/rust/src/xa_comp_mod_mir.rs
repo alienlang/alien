@@ -1166,11 +1166,11 @@ pub fn xa_compile_air_a64_to_elf_o2(forms: Val) -> Val {
     xa_compile_air_a64_to_elf_full(forms, "all", true, true, true)
 }
 
-/// Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
+/// Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex (string or chunk list).
 // !caps: (!jit !io !try)
 pub fn xa_compile_air_a64_to_elf(forms: Val) -> Val {
     let packed = xa_compile_air_a64_to_elf_packed(forms);
-    xa_chunks_to_hex_loop(tail(packed), None)
+    xa_chunks_to_hex_safe(tail(packed))
 }
 
 /// Emit an 8-byte-aligned tagged static heap string object (header tag 16) for M4b runtime diagnostic messages.

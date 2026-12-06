@@ -2467,75 +2467,174 @@ xa_air_rt_w1s_cli_routines_part_05() ->
         ],
         [
             routine,
+            "rt_w1s_hex_decode_chunk",
+            [[hp, ptr], [nbytes, i64], [dp, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[i, i64, 0]],
+                [
+                    while,
+                    ['<', i, nbytes],
+                    [
+                        'let*',
+                        [
+                            [j, i64, [shl, i, 1]],
+                            [c0, i64, [zext, i64, [load, i8, hp, j]]],
+                            [c1, i64, [zext, i64, [load, i8, hp, ['+', j, 1]]]],
+                            [l0, i64, ['or', c0, 32]],
+                            [l1, i64, ['or', c1, 32]],
+                            [
+                                h0,
+                                i64,
+                                [
+                                    'if',
+                                    ['and', ['>=', c0, 48], ['<=', c0, 57]],
+                                    ['-', c0, 48],
+                                    ['if', ['and', ['>=', l0, 97], ['<=', l0, 102]], ['-', l0, 87], -1]
+                                ]
+                            ],
+                            [
+                                h1,
+                                i64,
+                                [
+                                    'if',
+                                    ['and', ['>=', c1, 48], ['<=', c1, 57]],
+                                    ['-', c1, 48],
+                                    ['if', ['and', ['>=', l1, 97], ['<=', l1, 102]], ['-', l1, 87], -1]
+                                ]
+                            ]
+                        ],
+                        ['if', ['or', ['<', h0, 0], ['<', h1, 0]], [ret, 0]],
+                        [store, i8, dp, i, [trunc, i8, ['or', [shl, h0, 4], h1]]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                [ret, 1]
+            ]
+        ],
+        [
+            routine,
             "rt_cli_write_elf_hex",
             [[path, val], [hex_str, val]],
             '->',
             nil,
             [
-                'if',
-                ['!=', ['and', ['val->i64', hex_str], 7], 2],
-                [progn, ['call-void', "rt_err_not_str"], [ret]]
-            ],
-            [
-                'let*',
-                [[ho0, i64, ['-', ['val->i64', hex_str], 2]], [slen, i64, [load, i64, ['i64->ptr', ho0], 8]]],
-                ['if', ['!=', ['and', slen, 1], 0], [progn, ['call-void', "rt_err_type"], [ret]]],
+                'let',
+                [[tag, i64, ['and', ['val->i64', hex_str], 7]]],
                 [
-                    'let*',
-                    [[nbytes, i64, [shr, slen, 1]], [raw, val, [call, "rt_w1s_str_alloc_large", nbytes, 0]]],
+                    'if',
+                    ['==', tag, 2],
                     [
-                        'if',
-                        ['>', nbytes, 0],
+                        'let*',
+                        [[ho0, i64, ['-', ['val->i64', hex_str], 2]], [slen, i64, [load, i64, ['i64->ptr', ho0], 8]]],
+                        ['if', ['!=', ['and', slen, 1], 0], [progn, ['call-void', "rt_err_type"], [ret]]],
                         [
-                            'let',
+                            'let*',
+                            [[nbytes, i64, [shr, slen, 1]], [raw, val, [call, "rt_w1s_str_alloc_large", nbytes, 0]]],
                             [
-                                [hp, ptr, ['i64->ptr', ['+', ['-', ['val->i64', hex_str], 2], 16]]],
-                                [dp, ptr, ['i64->ptr', ['+', ['-', ['val->i64', raw], 2], 16]]],
-                                [i, i64, 0]
-                            ],
-                            [
-                                while,
-                                ['<', i, nbytes],
+                                'if',
+                                ['>', nbytes, 0],
                                 [
-                                    'let*',
+                                    'let',
                                     [
-                                        [j, i64, [shl, i, 1]],
-                                        [c0, i64, [zext, i64, [load, i8, hp, j]]],
-                                        [c1, i64, [zext, i64, [load, i8, hp, ['+', j, 1]]]],
-                                        [l0, i64, ['or', c0, 32]],
-                                        [l1, i64, ['or', c1, 32]],
                                         [
-                                            h0,
+                                            ok,
                                             i64,
                                             [
-                                                'if',
-                                                ['and', ['>=', c0, 48], ['<=', c0, 57]],
-                                                ['-', c0, 48],
-                                                ['if', ['and', ['>=', l0, 97], ['<=', l0, 102]], ['-', l0, 87], -1]
-                                            ]
-                                        ],
-                                        [
-                                            h1,
-                                            i64,
-                                            [
-                                                'if',
-                                                ['and', ['>=', c1, 48], ['<=', c1, 57]],
-                                                ['-', c1, 48],
-                                                ['if', ['and', ['>=', l1, 97], ['<=', l1, 102]], ['-', l1, 87], -1]
+                                                call,
+                                                "rt_w1s_hex_decode_chunk",
+                                                ['i64->ptr', ['+', ['-', ['val->i64', hex_str], 2], 16]],
+                                                nbytes,
+                                                ['i64->ptr', ['+', ['-', ['val->i64', raw], 2], 16]]
                                             ]
                                         ]
                                     ],
-                                    ['if', ['or', ['<', h0, 0], ['<', h1, 0]], [progn, ['call-void', "rt_err_type"], [ret]]],
-                                    [store, i8, dp, i, [trunc, i8, ['or', [shl, h0, 4], h1]]],
-                                    ['set!', i, ['+', i, 1]]
+                                    ['if', ['==', ok, 0], [progn, ['call-void', "rt_err_type"], [ret]]]
                                 ]
+                            ],
+                            [
+                                'let',
+                                [['_wr', val, [call, "rt_b_bytes_write_file", raw, path, ['fix-word', [shl, 493, 3]]]]],
+                                [ret]
                             ]
                         ]
                     ],
                     [
-                        'let',
-                        [['_wr', val, [call, "rt_b_bytes_write_file", raw, path, ['fix-word', [shl, 493, 3]]]]],
-                        [ret]
+                        'if',
+                        ['!=', tag, 1],
+                        [progn, ['call-void', "rt_err_not_str"], [ret]],
+                        [
+                            'let',
+                            [[cur, i64, ['val->i64', hex_str]], [tot, i64, 0]],
+                            [
+                                while,
+                                ['==', ['and', cur, 7], 1],
+                                [
+                                    'let',
+                                    [[el, i64, [load, i64, ['i64->ptr', cur], 7]]],
+                                    ['if', ['!=', ['and', el, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret]]],
+                                    [
+                                        'let',
+                                        [[slen, i64, [load, i64, ['i64->ptr', ['-', el, 2]], 8]]],
+                                        ['if', ['!=', ['and', slen, 1], 0], [progn, ['call-void', "rt_err_type"], [ret]]],
+                                        [
+                                            'let',
+                                            [[nb, i64, [shr, slen, 1]]],
+                                            ['if', ['u>', nb, ['-', 67108864, tot]], [progn, ['call-void', "rt_err_type"], [ret]]],
+                                            ['set!', tot, ['+', tot, nb]]
+                                        ]
+                                    ],
+                                    ['set!', cur, [load, i64, ['i64->ptr', cur], 15]]
+                                ]
+                            ],
+                            ['if', ['!=', cur, 7], [progn, ['call-void', "rt_err_type"], [ret]]],
+                            [
+                                'let*',
+                                [
+                                    [raw, val, [call, "rt_w1s_str_alloc_large", tot, 0]],
+                                    [dp0, i64, ['+', ['-', ['val->i64', raw], 2], 16]],
+                                    [off, i64, 0],
+                                    [p, i64, ['val->i64', hex_str]]
+                                ],
+                                [
+                                    while,
+                                    ['==', ['and', p, 7], 1],
+                                    [
+                                        'let*',
+                                        [
+                                            [el, i64, [load, i64, ['i64->ptr', p], 7]],
+                                            [sobj, i64, ['-', el, 2]],
+                                            [nb, i64, [shr, [load, i64, ['i64->ptr', sobj], 8], 1]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['>', nb, 0],
+                                            [
+                                                'let',
+                                                [
+                                                    [
+                                                        ok,
+                                                        i64,
+                                                        [call, "rt_w1s_hex_decode_chunk", ['i64->ptr', ['+', sobj, 16]], nb, ['i64->ptr', ['+', dp0, off]]]
+                                                    ]
+                                                ],
+                                                ['if', ['==', ok, 0], [progn, ['call-void', "rt_err_type"], [ret]]],
+                                                ['set!', off, ['+', off, nb]]
+                                            ]
+                                        ],
+                                        ['set!', p, [load, i64, ['i64->ptr', p], 15]]
+                                    ]
+                                ],
+                                [
+                                    'let',
+                                    [['_wr', val, [call, "rt_b_bytes_write_file", raw, path, ['fix-word', [shl, 493, 3]]]]],
+                                    [ret]
+                                ]
+                            ]
+                        ]
                     ]
                 ]
             ]

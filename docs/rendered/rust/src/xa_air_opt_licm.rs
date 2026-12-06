@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -78,6 +78,8 @@ pub fn xa_air_opt_licm_pure_ops() -> Val {
         "l.bswap",
         "l.rotr32",
         "l.ptr.add",
+        "l.ptr.from.i64",
+        "l.ptr.to.i64",
         "l.sym.addr",
         "h.const"
     ]
@@ -1091,6 +1093,70 @@ pub fn xa_air_opt_licm_pre_jump_p(pre: Val, blocks: Val) -> Val {
     }
 }
 
+/// True when any instruction in list `xs` references SSA var `vn`.
+// local
+fn xa_air_opt_licm_list_uses_p(xs: Val, vn: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_truthy(&(xa_air_opt_licm_args_use_p(xa_air_inst_args(head(xs)), vn))) {
+        true
+    } else {
+        xa_air_opt_licm_list_uses_p(tail(xs), vn)
+    }
+}
+
+/// True when operand list `args` mentions SSA var `vn`.
+// local
+fn xa_air_opt_licm_args_use_p(args: Val, vn: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if (al_truthy(&(xa_air_opt_licm_var_p(head(args)))) && (nth(1, head(args)) == vn)) {
+        true
+    } else {
+        xa_air_opt_licm_args_use_p(tail(args), vn)
+    }
+}
+
+/// Appends `kept` to preheader vector `pv`, placing it before a final `b1` compare that feeds `blk`'s `br` so
+/// backend `cmp + br` fusion is never split by hoisted instructions.
+// local
+fn xa_air_opt_licm_append_pre(pv: Val, blk: Val, kept: Val) -> Val {
+    let n = pv.len();
+    let tm = xa_air_blk_term(blk);
+    let br_var = if ((n > 0) &&
+            (!tm.is_none()) &&
+            (xa_air_opt_licm_opstr(xa_air_term_op(tm)) == "br") &&
+            pairp(xa_air_term_args(tm)) &&
+            al_truthy(&(xa_air_opt_licm_var_p(head(xa_air_term_args(tm)))))) {
+        nth(1, head(xa_air_term_args(tm)))
+    } else {
+        None
+    };
+    let last = (if br_var.is_none() { None } else { al_vec_ref(pv, al_wrap((n - 1))) });
+    let ldsts = (if last.is_none() { None } else { xa_air_inst_dsts(last) });
+    let keep_last = (
+        (!br_var.is_none()) &&
+        (
+            pairp(ldsts) &&
+            (
+                tail(ldsts).is_none() &&
+                (
+                    (nth(0, head(ldsts)) == br_var) &&
+                    (
+                        ((nth(1, head(ldsts))).to_string() == "b1") &&
+                        (!(al_truthy(&(xa_air_opt_licm_list_uses_p(kept, br_var)))))
+                    )
+                )
+            )
+        )
+    );
+    if al_truthy(&(keep_last)) {
+        xa_air_opt_licm_vec_append(pv, 0, al_wrap((n - 1)), xa_append_fast(kept, vec![last]), None)
+    } else {
+        xa_air_opt_licm_vec_append(pv, 0, n, kept, None)
+    }
+}
+
 /// Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
 pub fn xa_air_opt_licm_one(h: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val, blocks: Val, blkidx: Val, valtbl: Val, gs: Val) -> Val {
     let bm = gs[0];
@@ -1163,7 +1229,7 @@ pub fn xa_air_opt_licm_commit(pre: Val, bids: Val, dd: Val, opt: Val, bm: Val, c
         } else {
             let pv = bm1.get(pre);
             vec![
-                map_put(bm1, pre, xa_air_opt_licm_vec_append(pv, 0, pv.len(), us, None)),
+                map_put(bm1, pre, xa_air_opt_licm_append_pre(pv, al_vec_ref(cx[4], pre), us)),
                 xa_air_opt_licm_move_names(names, pre, gs[1]),
                 gs[2],
                 cnt,
