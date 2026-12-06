@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 119 fns, 9 structs | 2 effectful]
+% [Alien pure view (erlang) | 143 fns, 13 structs | 2 effectful]
 -module(acr_quic_wire).
--export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0]).
+-export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
 
 %% One sent ack-eliciting packet awaiting acknowledgement.
 -record(qsent, {pn, time, size, frames}).
@@ -9,21 +9,33 @@
 %% (reversed), final size, highest offset, advertised limit, bytes read and reset code.
 -record(qstream, {id, tx_buf, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered}).
 
-%% RFC 9002 congestion and RTT state (nanoseconds).
--record(qcong, {cwnd, ssthresh, bif, recovery, srtt, rttvar, latest, pto_count, probes}).
+%% RFC 9002 / RFC 9438 CUBIC congestion, HyStart++ and RTT state (nanoseconds).
+-record(qcong, {cwnd, ssthresh, bif, recovery, srtt, rttvar, latest, pto_count, probes, w_max, w_last_max, epoch_start, origin_point, k_ms, w_est, min_rtt, curr_rtt_min, rtt_samples, css_rounds}).
 
-%% Connection flow control and stream accounting.
--record(qflow, {peer_max_data, tx_data, rx_max_data, rx_data, rx_read, peer_sd_bl, peer_sd_br, peer_sd_uni, peer_max_bidi, peer_max_uni, next_bidi, next_uni, peer_bidi_count, peer_uni_count, our_max_bidi, our_max_uni, peer_bidi_closed, peer_uni_closed}).
+%% Connection flow control, stream accounting and migration transport parameter flags.
+-record(qflow, {peer_max_data, tx_data, rx_max_data, rx_data, rx_read, peer_sd_bl, peer_sd_br, peer_sd_uni, peer_max_bidi, peer_max_uni, next_bidi, next_uni, peer_bidi_count, peer_uni_count, our_max_bidi, our_max_uni, peer_bidi_closed, peer_uni_closed, peer_acl, peer_no_mig, local_no_mig}).
 
 %% Packet counters.
 -record(qcnt, {sent, recv, lost, retx, dropped, app_elic}).
 
-%% Handshake secrets and progress (client steps 0..5, server steps 10..12).
--record(qhs, {priv, pub, random, transcript, hs_secret, c_hs, s_hs, peer_key, step}).
+%% Handshake secrets, progress (client steps 0..5, server steps 10..12) and negotiated TLS 1.3 cipher.
+-record(qhs, {priv, pub, random, transcript, hs_secret, c_hs, s_hs, peer_key, step, cipher, cipher_pref}).
 
 %% Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
 %% newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
 -record(rxins, {chunks, off, data, ok}).
+
+%% Parsed raw QUIC header fields before wrapping in QHdr.
+-record(hdrraw, {long, ptype, dcid, scid, token, pnoff, end_}).
+
+%% Result of validating and reassembling one STREAM frame against a stream and flow state (err < 0 = ok).
+-record(streamrxres, {err, msg, st, fl}).
+
+%% Result of validating a peer RESET_STREAM against an existing stream (err < 0 = ok, credit = bytes to return).
+-record(streamresetres, {err, msg, st, fl, credit}).
+
+%% Result of advancing stream and connection receive windows after consuming n bytes (0 = no update).
+-record(creditres, {st, fl, smax, cmax}).
 
 %% Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
 %% tree whose nodes cache their height and chunk count (CkTip is the empty tree).
@@ -408,6 +420,11 @@ pad_min(Payload, N) ->
         false -> (Payload ++ zeros(al_wrap((N - al_len(Payload)))))
     end.
 
+%% Pad a 1-RTT short-header payload so the protected datagram reaches at least 1200 bytes (RFC 9000 Section 8.2.1).
+% -spec pad_short_1200(string(), integer(), integer(), integer()) -> string().
+pad_short_1200(Payload, DcidLen, Pn, LargestAcked) ->
+    pad_min(Payload, imax(0, al_wrap((al_wrap((1183 - DcidLen)) - pn_encode_len(Pn, LargestAcked))))).
+
 %% True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18).
 % -spec reserved_set(boolean(), integer()) -> boolean().
 reserved_set(Long, B0) ->
@@ -464,7 +481,7 @@ qstream_with_rx_reset(Rec, Val) -> Rec#qstream{rx_reset = Val}.
 qstream_fin_delivered(#qstream{fin_delivered = Val}) -> Val.
 qstream_with_fin_delivered(Rec, Val) -> Rec#qstream{fin_delivered = Val}.
 
-make_qcong(Cwnd, Ssthresh, Bif, Recovery, Srtt, Rttvar, Latest, PtoCount, Probes) -> #qcong{cwnd = Cwnd, ssthresh = Ssthresh, bif = Bif, recovery = Recovery, srtt = Srtt, rttvar = Rttvar, latest = Latest, pto_count = PtoCount, probes = Probes}.
+make_qcong(Cwnd, Ssthresh, Bif, Recovery, Srtt, Rttvar, Latest, PtoCount, Probes, WMax, WLastMax, EpochStart, OriginPoint, KMs, WEst, MinRtt, CurrRttMin, RttSamples, CssRounds) -> #qcong{cwnd = Cwnd, ssthresh = Ssthresh, bif = Bif, recovery = Recovery, srtt = Srtt, rttvar = Rttvar, latest = Latest, pto_count = PtoCount, probes = Probes, w_max = WMax, w_last_max = WLastMax, epoch_start = EpochStart, origin_point = OriginPoint, k_ms = KMs, w_est = WEst, min_rtt = MinRtt, curr_rtt_min = CurrRttMin, rtt_samples = RttSamples, css_rounds = CssRounds}.
 qcong_p(X) -> is_record(X, qcong).
 qcong_cwnd(#qcong{cwnd = Val}) -> Val.
 qcong_with_cwnd(Rec, Val) -> Rec#qcong{cwnd = Val}.
@@ -484,8 +501,28 @@ qcong_pto_count(#qcong{pto_count = Val}) -> Val.
 qcong_with_pto_count(Rec, Val) -> Rec#qcong{pto_count = Val}.
 qcong_probes(#qcong{probes = Val}) -> Val.
 qcong_with_probes(Rec, Val) -> Rec#qcong{probes = Val}.
+qcong_w_max(#qcong{w_max = Val}) -> Val.
+qcong_with_w_max(Rec, Val) -> Rec#qcong{w_max = Val}.
+qcong_w_last_max(#qcong{w_last_max = Val}) -> Val.
+qcong_with_w_last_max(Rec, Val) -> Rec#qcong{w_last_max = Val}.
+qcong_epoch_start(#qcong{epoch_start = Val}) -> Val.
+qcong_with_epoch_start(Rec, Val) -> Rec#qcong{epoch_start = Val}.
+qcong_origin_point(#qcong{origin_point = Val}) -> Val.
+qcong_with_origin_point(Rec, Val) -> Rec#qcong{origin_point = Val}.
+qcong_k_ms(#qcong{k_ms = Val}) -> Val.
+qcong_with_k_ms(Rec, Val) -> Rec#qcong{k_ms = Val}.
+qcong_w_est(#qcong{w_est = Val}) -> Val.
+qcong_with_w_est(Rec, Val) -> Rec#qcong{w_est = Val}.
+qcong_min_rtt(#qcong{min_rtt = Val}) -> Val.
+qcong_with_min_rtt(Rec, Val) -> Rec#qcong{min_rtt = Val}.
+qcong_curr_rtt_min(#qcong{curr_rtt_min = Val}) -> Val.
+qcong_with_curr_rtt_min(Rec, Val) -> Rec#qcong{curr_rtt_min = Val}.
+qcong_rtt_samples(#qcong{rtt_samples = Val}) -> Val.
+qcong_with_rtt_samples(Rec, Val) -> Rec#qcong{rtt_samples = Val}.
+qcong_css_rounds(#qcong{css_rounds = Val}) -> Val.
+qcong_with_css_rounds(Rec, Val) -> Rec#qcong{css_rounds = Val}.
 
-make_qflow(PeerMaxData, TxData, RxMaxData, RxData, RxRead, PeerSdBl, PeerSdBr, PeerSdUni, PeerMaxBidi, PeerMaxUni, NextBidi, NextUni, PeerBidiCount, PeerUniCount, OurMaxBidi, OurMaxUni, PeerBidiClosed, PeerUniClosed) -> #qflow{peer_max_data = PeerMaxData, tx_data = TxData, rx_max_data = RxMaxData, rx_data = RxData, rx_read = RxRead, peer_sd_bl = PeerSdBl, peer_sd_br = PeerSdBr, peer_sd_uni = PeerSdUni, peer_max_bidi = PeerMaxBidi, peer_max_uni = PeerMaxUni, next_bidi = NextBidi, next_uni = NextUni, peer_bidi_count = PeerBidiCount, peer_uni_count = PeerUniCount, our_max_bidi = OurMaxBidi, our_max_uni = OurMaxUni, peer_bidi_closed = PeerBidiClosed, peer_uni_closed = PeerUniClosed}.
+make_qflow(PeerMaxData, TxData, RxMaxData, RxData, RxRead, PeerSdBl, PeerSdBr, PeerSdUni, PeerMaxBidi, PeerMaxUni, NextBidi, NextUni, PeerBidiCount, PeerUniCount, OurMaxBidi, OurMaxUni, PeerBidiClosed, PeerUniClosed, PeerAcl, PeerNoMig, LocalNoMig) -> #qflow{peer_max_data = PeerMaxData, tx_data = TxData, rx_max_data = RxMaxData, rx_data = RxData, rx_read = RxRead, peer_sd_bl = PeerSdBl, peer_sd_br = PeerSdBr, peer_sd_uni = PeerSdUni, peer_max_bidi = PeerMaxBidi, peer_max_uni = PeerMaxUni, next_bidi = NextBidi, next_uni = NextUni, peer_bidi_count = PeerBidiCount, peer_uni_count = PeerUniCount, our_max_bidi = OurMaxBidi, our_max_uni = OurMaxUni, peer_bidi_closed = PeerBidiClosed, peer_uni_closed = PeerUniClosed, peer_acl = PeerAcl, peer_no_mig = PeerNoMig, local_no_mig = LocalNoMig}.
 qflow_p(X) -> is_record(X, qflow).
 qflow_peer_max_data(#qflow{peer_max_data = Val}) -> Val.
 qflow_with_peer_max_data(Rec, Val) -> Rec#qflow{peer_max_data = Val}.
@@ -523,6 +560,12 @@ qflow_peer_bidi_closed(#qflow{peer_bidi_closed = Val}) -> Val.
 qflow_with_peer_bidi_closed(Rec, Val) -> Rec#qflow{peer_bidi_closed = Val}.
 qflow_peer_uni_closed(#qflow{peer_uni_closed = Val}) -> Val.
 qflow_with_peer_uni_closed(Rec, Val) -> Rec#qflow{peer_uni_closed = Val}.
+qflow_peer_acl(#qflow{peer_acl = Val}) -> Val.
+qflow_with_peer_acl(Rec, Val) -> Rec#qflow{peer_acl = Val}.
+qflow_peer_no_mig(#qflow{peer_no_mig = Val}) -> Val.
+qflow_with_peer_no_mig(Rec, Val) -> Rec#qflow{peer_no_mig = Val}.
+qflow_local_no_mig(#qflow{local_no_mig = Val}) -> Val.
+qflow_with_local_no_mig(Rec, Val) -> Rec#qflow{local_no_mig = Val}.
 
 make_qcnt(Sent, Recv, Lost, Retx, Dropped, AppElic) -> #qcnt{sent = Sent, recv = Recv, lost = Lost, retx = Retx, dropped = Dropped, app_elic = AppElic}.
 qcnt_p(X) -> is_record(X, qcnt).
@@ -539,7 +582,7 @@ qcnt_with_dropped(Rec, Val) -> Rec#qcnt{dropped = Val}.
 qcnt_app_elic(#qcnt{app_elic = Val}) -> Val.
 qcnt_with_app_elic(Rec, Val) -> Rec#qcnt{app_elic = Val}.
 
-make_qhs(Priv, Pub, Random, Transcript, HsSecret, CHs, SHs, PeerKey, Step) -> #qhs{priv = Priv, pub = Pub, random = Random, transcript = Transcript, hs_secret = HsSecret, c_hs = CHs, s_hs = SHs, peer_key = PeerKey, step = Step}.
+make_qhs(Priv, Pub, Random, Transcript, HsSecret, CHs, SHs, PeerKey, Step, Cipher, CipherPref) -> #qhs{priv = Priv, pub = Pub, random = Random, transcript = Transcript, hs_secret = HsSecret, c_hs = CHs, s_hs = SHs, peer_key = PeerKey, step = Step, cipher = Cipher, cipher_pref = CipherPref}.
 qhs_p(X) -> is_record(X, qhs).
 qhs_priv(#qhs{priv = Val}) -> Val.
 qhs_with_priv(Rec, Val) -> Rec#qhs{priv = Val}.
@@ -559,6 +602,10 @@ qhs_peer_key(#qhs{peer_key = Val}) -> Val.
 qhs_with_peer_key(Rec, Val) -> Rec#qhs{peer_key = Val}.
 qhs_step(#qhs{step = Val}) -> Val.
 qhs_with_step(Rec, Val) -> Rec#qhs{step = Val}.
+qhs_cipher(#qhs{cipher = Val}) -> Val.
+qhs_with_cipher(Rec, Val) -> Rec#qhs{cipher = Val}.
+qhs_cipher_pref(#qhs{cipher_pref = Val}) -> Val.
+qhs_with_cipher_pref(Rec, Val) -> Rec#qhs{cipher_pref = Val}.
 
 %% Fresh stream with the given send and receive limits.
 % -spec new_stream(integer(), integer(), integer()) -> qstream().
@@ -1035,15 +1082,21 @@ peer_tp_flow(M, Fl, Client, Dcid, Odcid) ->
         (not al_truthy(RoleOk))) of
         true -> nil;
         false ->
-            qflow_with_peer_max_uni(
-                qflow_with_peer_max_bidi(
-                    qflow_with_peer_sd_uni(
-                        qflow_with_peer_sd_br(qflow_with_peer_sd_bl(qflow_with_peer_max_data(Fl, Md), Bl), Br),
-                        Uni
+            qflow_with_peer_no_mig(
+                qflow_with_peer_acl(
+                    qflow_with_peer_max_uni(
+                        qflow_with_peer_max_bidi(
+                            qflow_with_peer_sd_uni(
+                                qflow_with_peer_sd_br(qflow_with_peer_sd_bl(qflow_with_peer_max_data(Fl, Md), Bl), Br),
+                                Uni
+                            ),
+                            Mb
+                        ),
+                        Mu
                     ),
-                    Mb
+                    Acl
                 ),
-                Mu
+                maps:is_key(12, M)
             )
     end.
 
@@ -1503,6 +1556,618 @@ dgram_dcid(D) ->
 % -spec call_tag() -> integer().
 call_tag() ->
     sys_time_ns().
+
+%% Minimal encoded size of v in bytes (1, 2, 4 or 8).
+% -spec vlq_len(integer()) -> integer().
+vlq_len(V) ->
+    case (V < 64) of
+        true -> 1;
+        false -> case (V < 16384) of
+            true -> 2;
+            false -> case (V < 1073741824) of
+                true -> 4;
+                false -> 8
+            end
+        end
+    end.
+
+%% Decode a minimally encoded varint at off as (value . next-offset), or nil.
+% -spec vlq_decode_min(string(), integer()) -> {integer(), integer()} | nil.
+vlq_decode_min(S, Off) ->
+    case (al_truthy(vlq_ok(S, Off, al_len(S))) andalso (vlq_size_at(S, Off) =:= vlq_len(vlq_at(S, Off)))) of
+        true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
+        false -> nil
+    end.
+
+%% Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.
+% -spec pn_encode_len(integer(), integer()) -> integer().
+pn_encode_len(Pn, LargestAcked) ->
+    Num = case (LargestAcked < 0) of
+        true -> al_wrap((Pn + 1));
+        false -> al_wrap((Pn - LargestAcked))
+    end,
+    case (Num < 128) of
+        true -> 1;
+        false -> case (Num < 32768) of
+            true -> 2;
+            false -> case (Num < 8388608) of
+                true -> 3;
+                false -> 4
+            end
+        end
+    end.
+
+%% Recover a full packet number from its truncated nbits encoding (RFC 9000 Appendix A.3).
+% -spec pn_decode(integer(), integer(), integer()) -> integer().
+pn_decode(Largest, Truncated, Nbits) ->
+    Expected = case (Largest < 0) of
+        true -> 0;
+        false -> case (Largest >= vlq_ceiling()) of
+            true -> vlq_ceiling();
+            false -> al_wrap((Largest + 1))
+        end
+    end,
+    Win = al_wrap((1 bsl (imax(1, imin(32, Nbits)) band 63))),
+    Hwin = (Win bsr 1),
+    Mask = al_wrap((Win - 1)),
+    Cand = (al_wrap((Expected - (Expected band Mask))) bor Truncated),
+    case ((Cand =< al_wrap((Expected - Hwin))) andalso (Cand < al_wrap((vlq_ceiling() - Win)))) of
+        true -> al_wrap((Cand + Win));
+        false -> case ((al_wrap((Cand - Hwin)) > Expected) andalso (Cand >= Win)) of
+            true -> al_wrap((Cand - Win));
+            false -> Cand
+        end
+    end.
+
+%% Record pn in the received ranges (keeping the 32 most recent) and raise the replay floor past evicted ranges.
+% -spec pn_window_add(list({integer(), integer()}), integer(), integer()) -> {list({integer(), integer()}), integer()}.
+pn_window_add(Rs, Floor, Pn) ->
+    All = ranges_add_loop(Rs, Pn, nil),
+    Gone = drop_ranges(All, 32),
+    al_cons(take_ranges(All, 32, nil), case (Gone =:= nil orelse Gone =:= []) of
+    true -> Floor;
+    false -> imax(Floor, al_wrap((al_car(al_car(Gone)) + 1)))
+end).
+
+%% True when pn was already received or lies below the replay floor.
+% -spec pn_window_dup(list({integer(), integer()}), integer(), integer()) -> boolean().
+pn_window_dup(Rs, Floor, Pn) ->
+    case (Pn < Floor) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ranges_has(Rs, Pn)
+    end.
+
+make_hdrraw(Long, Ptype, Dcid, Scid, Token, Pnoff, End) -> #hdrraw{long = Long, ptype = Ptype, dcid = Dcid, scid = Scid, token = Token, pnoff = Pnoff, end_ = End}.
+hdrraw_p(X) -> is_record(X, hdrraw).
+hdrraw_long(#hdrraw{long = Val}) -> Val.
+hdrraw_with_long(Rec, Val) -> Rec#hdrraw{long = Val}.
+hdrraw_ptype(#hdrraw{ptype = Val}) -> Val.
+hdrraw_with_ptype(Rec, Val) -> Rec#hdrraw{ptype = Val}.
+hdrraw_dcid(#hdrraw{dcid = Val}) -> Val.
+hdrraw_with_dcid(Rec, Val) -> Rec#hdrraw{dcid = Val}.
+hdrraw_scid(#hdrraw{scid = Val}) -> Val.
+hdrraw_with_scid(Rec, Val) -> Rec#hdrraw{scid = Val}.
+hdrraw_token(#hdrraw{token = Val}) -> Val.
+hdrraw_with_token(Rec, Val) -> Rec#hdrraw{token = Val}.
+hdrraw_pnoff(#hdrraw{pnoff = Val}) -> Val.
+hdrraw_with_pnoff(Rec, Val) -> Rec#hdrraw{pnoff = Val}.
+hdrraw_end(#hdrraw{end_ = Val}) -> Val.
+hdrraw_with_end(Rec, Val) -> Rec#hdrraw{end_ = Val}.
+
+%% Parse the invariant and version 1 header fields of the first packet in s.
+% -spec parse_hdr_raw(string(), integer()) -> hdrraw() | nil.
+parse_hdr_raw(S, ShortDcidLen) ->
+    N = al_len(S),
+    case (N < 1) of
+        true -> nil;
+        false -> case ((al_at(S, 0) band 64) =:= 0) of
+            true -> nil;
+            false -> case ((al_at(S, 0) band 128) =:= 0) of
+                true -> case ((ShortDcidLen < 0) orelse (ShortDcidLen > 20) orelse (N < al_wrap((1 + ShortDcidLen)))) of
+                    true -> nil;
+                    false ->
+                        make_hdrraw(
+                            nil,
+                            3,
+                            al_sub(S, 1, al_wrap((1 + ShortDcidLen))),
+                            "",
+                            "",
+                            al_wrap((1 + ShortDcidLen)),
+                            N
+                        )
+                end;
+                false -> case ((N < 7) orelse (not (rd32(S, 1) =:= 1))) of
+                    true -> nil;
+                    false -> Ptype = ((al_at(S, 0) bsr 4) band 3),
+                    Dl = al_at(S, 5),
+                    P1 = al_wrap((6 + Dl)),
+                    case ((Dl > 20) orelse (P1 >= N) orelse (Ptype =:= 3)) of
+                        true -> nil;
+                        false ->
+                            Sl = al_at(S, P1),
+                            P2 = al_wrap((al_wrap((P1 + 1)) + Sl)),
+                            case ((Sl > 20) orelse (P2 > N)) of
+                                true -> nil;
+                                false ->
+                                    Tk = case (Ptype =:= 0) of
+                                        true -> dec_lenbytes(S, P2, N);
+                                        false -> al_cons("", P2)
+                                    end,
+                                    case ((Tk =:= nil orelse Tk =:= []) orelse (not al_truthy(vlq_ok(S, al_cdr(Tk), N)))) of
+                                        true -> nil;
+                                        false ->
+                                            Plen = vlq_at(S, al_cdr(Tk)),
+                                            Pnoff = al_wrap((al_cdr(Tk) + vlq_size_at(S, al_cdr(Tk)))),
+                                            case ((Plen < 0) orelse (Plen > al_wrap((N - Pnoff)))) of
+                                                true -> nil;
+                                                false ->
+                                                    make_hdrraw(
+                                                        true,
+                                                        Ptype,
+                                                        al_sub(S, 6, P1),
+                                                        al_sub(S, al_wrap((P1 + 1)), P2),
+                                                        al_car(Tk),
+                                                        Pnoff,
+                                                        al_wrap((Pnoff + Plen))
+                                                    )
+                                            end
+                                    end
+                            end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Keys of map m whose value equals target.
+% -spec map_keys_for(#{string() => V}, list(string()), V, list(string())) -> list(string()).
+map_keys_for(M, Ks, Target, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> case (maps:get(al_car(Ks), M, nil) =:= Target) of
+            true -> map_keys_for(M, al_cdr(Ks), Target, al_cons(al_car(Ks), Acc));
+            false -> map_keys_for(M, al_cdr(Ks), Target, Acc)
+        end
+    end.
+
+%% Remove all entries equal to target from xs, preserving order.
+% -spec list_drop_eq(list(V), V, list(V)) -> list(V).
+list_drop_eq(Xs, Target, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Xs) =:= Target) of
+            true -> list_drop_eq(al_cdr(Xs), Target, Acc);
+            false -> list_drop_eq(al_cdr(Xs), Target, al_cons(al_car(Xs), Acc))
+        end
+    end.
+
+%% Delete every key in ks from map m.
+% -spec map_del_keys(#{string() => V}, list(string())) -> #{string() => V}.
+map_del_keys(M, Ks) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false ->
+            map_del_keys(
+                case maps:is_key(al_car(Ks), M) of
+                    true -> maps:remove(al_car(Ks), M);
+                    false -> M
+                end,
+                al_cdr(Ks)
+            )
+    end.
+
+%% Associate every key in ks with val in map m.
+% -spec map_put_val(#{string() => V}, list(string()), V) -> #{string() => V}.
+map_put_val(M, Ks, Val) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false -> map_put_val(al_put(M, al_car(Ks), Val), al_cdr(Ks), Val)
+    end.
+
+%% Decode an ACK frame body into ((delay . ranges) . next-offset), or nil.
+% -spec dec_ack_raw(string(), integer(), integer(), boolean()) -> {{integer(), list({integer(), integer()})}, integer()} | nil.
+dec_ack_raw(S, P, End, Ecn) ->
+    R = vlqs(S, P, End, 4, nil),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false ->
+            Vs = al_car(R),
+            Largest = al_nth(0, Vs),
+            Delay = al_nth(1, Vs),
+            Cnt = al_nth(2, Vs),
+            First = al_nth(3, Vs),
+            case ((First > Largest) orelse (Cnt > 256)) of
+                true -> nil;
+                false ->
+                    Rr = dec_ack_ranges(S, al_cdr(R), End, Cnt, al_wrap((Largest - First)), nil),
+                    case (Rr =:= nil orelse Rr =:= []) of
+                        true -> nil;
+                        false ->
+                            After = case al_truthy(Ecn) of
+                                true -> vlqs(S, al_cdr(Rr), End, 3, nil);
+                                false -> al_cons(nil, al_cdr(Rr))
+                            end,
+                            case (After =:= nil orelse After =:= []) of
+                                true -> nil;
+                                false -> al_cons([Delay | al_cons(al_cons(Largest, al_wrap((Largest - First))), al_car(Rr))], al_cdr(After))
+                            end
+                    end
+            end
+    end.
+
+%% Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil.
+% -spec dec_stream_raw(string(), integer(), integer(), integer()) -> {{{integer(), integer()}, {string(), boolean()}}, integer()} | nil.
+dec_stream_raw(S, P, End, Ft) ->
+    case (not al_truthy(vlq_ok(S, P, End))) of
+        true -> nil;
+        false ->
+            Sid = vlq_at(S, P),
+            P1 = al_wrap((P + vlq_size_at(S, P))),
+            HasOff = ((Ft band 4) =:= 4),
+            HasLen = ((Ft band 2) =:= 2),
+            case (al_truthy(HasOff) andalso (not al_truthy(vlq_ok(S, P1, End)))) of
+                true -> nil;
+                false ->
+                    Off = case al_truthy(HasOff) of
+                        true -> vlq_at(S, P1);
+                        false -> 0
+                    end,
+                    P2 = case al_truthy(HasOff) of
+                        true -> al_wrap((P1 + vlq_size_at(S, P1)));
+                        false -> P1
+                    end,
+                    case (al_truthy(HasLen) andalso (not al_truthy(vlq_ok(S, P2, End)))) of
+                        true -> nil;
+                        false ->
+                            N = case al_truthy(HasLen) of
+                                true -> vlq_at(S, P2);
+                                false -> al_wrap((End - P2))
+                            end,
+                            P3 = case al_truthy(HasLen) of
+                                true -> al_wrap((P2 + vlq_size_at(S, P2)));
+                                false -> P2
+                            end,
+                            case ((N < 0) orelse (N > al_wrap((End - P3))) orelse (Off > al_wrap((vlq_ceiling() - N)))) of
+                                true -> nil;
+                                false -> al_cons([al_cons(Sid, Off) | al_cons(al_sub(S, P3, al_wrap((P3 + N))), ((Ft band 1) =:= 1))], al_wrap((P3 + N)))
+                            end
+                    end
+            end
+    end.
+
+%% Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil.
+% -spec dec_close_raw(string(), integer(), integer(), boolean()) -> {{{integer(), integer()}, string()}, integer()} | nil.
+dec_close_raw(S, P, End, App) ->
+    R = vlqs(
+        S,
+        P,
+        End,
+        case al_truthy(App) of
+            true -> 1;
+            false -> 2
+        end,
+        nil
+    ),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false ->
+            Rs = dec_lenbytes(S, al_cdr(R), End),
+            case (Rs =:= nil orelse Rs =:= []) of
+                true -> nil;
+                false ->
+                    al_cons(al_cons(al_cons(al_nth(0, al_car(R)), case al_truthy(App) of
+    true -> 0;
+    false -> al_nth(1, al_car(R))
+end), al_car(Rs)), al_cdr(Rs))
+            end
+    end.
+
+%% Decode a NEW_CONNECTION_ID (0x18) frame body into ((seq . retire) . ((cid . token) . next)), or nil.
+%% Enforces RFC 9000 Section 19.15: seq >= 1, 0 <= retire_prior_to <= seq, 1 <= cid_len <= 20, 16-byte token.
+% -spec dec_new_cid_raw(string(), integer(), integer()) -> {{integer(), integer()}, {{string(), string()}, integer()}} | nil.
+dec_new_cid_raw(S, P, End) ->
+    R = vlqs(S, P, End, 2, nil),
+    case ((R =:= nil orelse R =:= []) orelse (al_cdr(R) >= End)) of
+        true -> nil;
+        false ->
+            Seq = al_nth(0, al_car(R)),
+            Ret = al_nth(1, al_car(R)),
+            Q = al_cdr(R),
+            Cl = al_at(S, Q),
+            C0 = al_wrap((Q + 1)),
+            C1 = al_wrap((C0 + Cl)),
+            Nxt = al_wrap((C1 + 16)),
+            case ((Seq < 1) orelse
+                (Ret < 0) orelse
+                (Ret > Seq) orelse
+                (Cl < 1) orelse
+                (Cl > 20) orelse
+                (Nxt > End)) of
+                true -> nil;
+                false -> [al_cons(Seq, Ret) | al_cons(al_cons(al_sub(S, C0, C1), al_sub(S, C1, Nxt)), Nxt)]
+            end
+    end.
+
+%% Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m.
+% -spec stream_totals_map(#{integer() => qstream()}, list(integer()), integer(), integer(), integer()) -> list(integer()).
+stream_totals_map(M, Ks, B, N, Off) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> [B, N, Off];
+        false ->
+            St = maps:get(al_car(Ks), M, nil),
+            Ch = qstream_rx_chunks(St),
+            stream_totals_map(
+                M,
+                al_cdr(Ks),
+                al_wrap((B + ck_bytes(Ch))),
+                al_wrap((N + ck_count(Ch))),
+                al_wrap((Off + qstream_rx_off(St)))
+            )
+    end.
+
+%% Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+% -spec window_end(integer(), integer()) -> integer().
+window_end(Consumed, W) ->
+    case (W > al_wrap((vlq_ceiling() - Consumed))) of
+        true -> vlq_ceiling();
+        false -> al_wrap((Consumed + W))
+    end.
+
+%% Encode standard RFC 9000 Section 18 transport parameters (active_connection_id_limit = 4, optional 0x0c).
+% -spec encode_tp_raw(boolean(), string(), string(), integer(), integer(), integer(), integer(), boolean()) -> string().
+encode_tp_raw(Client, Odcid, Scid, IdleMs, MaxData, Msd, Ms, NoMig) ->
+    (case al_truthy(Client) of
+    true -> "";
+    false -> tp_bytes(0, Odcid)
+end ++ tp_int(1, IdleMs) ++ tp_int(3, 1452) ++ tp_int(4, MaxData) ++ tp_int(5, Msd) ++ tp_int(6, Msd) ++ tp_int(7, Msd) ++ tp_int(8, Ms) ++ tp_int(9, Ms) ++ tp_int(10, 3) ++ tp_int(11, 25) ++ case al_truthy(NoMig) of
+    true -> tp_bytes(12, "");
+    false -> ""
+end ++ tp_int(14, 4) ++ tp_bytes(15, Scid)).
+
+make_streamrxres(Err, Msg, St, Fl) -> #streamrxres{err = Err, msg = Msg, st = St, fl = Fl}.
+streamrxres_p(X) -> is_record(X, streamrxres).
+streamrxres_err(#streamrxres{err = Val}) -> Val.
+streamrxres_with_err(Rec, Val) -> Rec#streamrxres{err = Val}.
+streamrxres_msg(#streamrxres{msg = Val}) -> Val.
+streamrxres_with_msg(Rec, Val) -> Rec#streamrxres{msg = Val}.
+streamrxres_st(#streamrxres{st = Val}) -> Val.
+streamrxres_with_st(Rec, Val) -> Rec#streamrxres{st = Val}.
+streamrxres_fl(#streamrxres{fl = Val}) -> Val.
+streamrxres_with_fl(Rec, Val) -> Rec#streamrxres{fl = Val}.
+
+%% Apply one STREAM frame to an existing stream with flow-control, final-size and reassembly checks.
+% -spec stream_rx_step(qstream(), qflow(), integer(), string(), boolean()) -> streamrxres().
+stream_rx_step(St, Fl, Off, D, Fin) ->
+    Sid = qstream_id(St),
+    Rxfin = qstream_rx_fin(St),
+    High = qstream_rx_high(St),
+    End = case ((Off < 0) orelse (Off > al_wrap((qstream_rx_max(St) - al_len(D))))) of
+        true -> -1;
+        false -> al_wrap((Off + al_len(D)))
+    end,
+    case (Off < 0) of
+        true -> make_streamrxres(7, "negative STREAM offset", St, Fl);
+        false -> case ((qstream_rx_reset(St) >= 0) andalso (Off > al_wrap((Rxfin - al_len(D))))) of
+            true -> make_streamrxres(6, "data beyond reset final size", St, Fl);
+            false -> case ((qstream_rx_reset(St) >= 0) andalso
+                al_truthy(Fin) andalso
+                (not (al_wrap((Off + al_len(D))) =:= Rxfin))) of
+                true -> make_streamrxres(6, "final size changed after reset", St, Fl);
+                false -> case (qstream_rx_reset(St) >= 0) of
+                    true -> make_streamrxres(-1, "", St, Fl);
+                    false -> case (End < 0) of
+                        true -> make_streamrxres(3, "stream flow control exceeded", St, Fl);
+                        false -> case ((Rxfin >= 0) andalso (End > Rxfin)) of
+                            true -> make_streamrxres(6, "data beyond final size", St, Fl);
+                            false -> case (al_truthy(Fin) andalso (Rxfin >= 0) andalso (not (End =:= Rxfin))) of
+                                true -> make_streamrxres(6, "final size changed", St, Fl);
+                                false -> case (al_truthy(Fin) andalso (End < High)) of
+                                    true -> make_streamrxres(6, "final size below received data", St, Fl);
+                                    false -> Delta = imax(0, al_wrap((End - High))),
+                                    case (Delta > al_wrap((qflow_rx_max_data(Fl) - qflow_rx_data(Fl)))) of
+                                        true -> make_streamrxres(3, "connection flow control exceeded", St, Fl);
+                                        false ->
+                                            Ins = reasm_insert(qstream_rx_chunks(St), qstream_rx_off(St), Off, D, stream_chunk_cap()),
+                                            case (not al_truthy(rxins_ok(Ins))) of
+                                                true -> make_streamrxres(10, "too many out-of-order stream fragments", St, Fl);
+                                                false ->
+                                                    New = rxins_data(Ins),
+                                                    St2 = make_qstream(
+                                                        Sid,
+                                                        qstream_tx_buf(St),
+                                                        qstream_tx_off(St),
+                                                        qstream_tx_fin(St),
+                                                        qstream_tx_fin_sent(St),
+                                                        qstream_tx_max(St),
+                                                        qstream_tx_reset(St),
+                                                        rxins_chunks(Ins),
+                                                        rxins_off(Ins),
+                                                        rev_onto(New, qstream_rx_ready(St)),
+                                                        al_wrap((qstream_rx_ready_len(St) + chunks_len(New, 0))),
+                                                        case al_truthy(Fin) of
+                                                            true -> End;
+                                                            false -> Rxfin
+                                                        end,
+                                                        imax(High, End),
+                                                        qstream_rx_max(St),
+                                                        qstream_rx_read(St),
+                                                        -1,
+                                                        qstream_fin_delivered(St)
+                                                    ),
+                                                    make_streamrxres(-1, "", St2, qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta))))
+                                            end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+make_streamresetres(Err, Msg, St, Fl, Credit) -> #streamresetres{err = Err, msg = Msg, st = St, fl = Fl, credit = Credit}.
+streamresetres_p(X) -> is_record(X, streamresetres).
+streamresetres_err(#streamresetres{err = Val}) -> Val.
+streamresetres_with_err(Rec, Val) -> Rec#streamresetres{err = Val}.
+streamresetres_msg(#streamresetres{msg = Val}) -> Val.
+streamresetres_with_msg(Rec, Val) -> Rec#streamresetres{msg = Val}.
+streamresetres_st(#streamresetres{st = Val}) -> Val.
+streamresetres_with_st(Rec, Val) -> Rec#streamresetres{st = Val}.
+streamresetres_fl(#streamresetres{fl = Val}) -> Val.
+streamresetres_with_fl(Rec, Val) -> Rec#streamresetres{fl = Val}.
+streamresetres_credit(#streamresetres{credit = Val}) -> Val.
+streamresetres_with_credit(Rec, Val) -> Rec#streamresetres{credit = Val}.
+
+%% Validate and apply a peer RESET_STREAM to an existing stream, returning updated state and credit delta.
+% -spec stream_reset_step(qstream(), qflow(), integer(), integer()) -> streamresetres().
+stream_reset_step(St, Fl, Code, Final) ->
+    Delta = imax(0, al_wrap((Final - qstream_rx_high(St)))),
+    case (qstream_rx_reset(St) >= 0) of
+        true -> case (Final =:= qstream_rx_fin(St)) of
+            true -> make_streamresetres(-1, "", St, Fl, -1);
+            false -> make_streamresetres(6, "reset final size changed", St, Fl, 0)
+        end;
+        false -> case (Final < qstream_rx_high(St)) of
+            true -> make_streamresetres(6, "reset final size below received data", St, Fl, 0);
+            false -> case ((qstream_rx_fin(St) >= 0) andalso (not (Final =:= qstream_rx_fin(St)))) of
+                true -> make_streamresetres(6, "reset final size changed", St, Fl, 0);
+                false -> case (Final > qstream_rx_max(St)) of
+                    true -> make_streamresetres(3, "reset final size exceeds stream flow control", St, Fl, 0);
+                    false -> case (Delta > al_wrap((qflow_rx_max_data(Fl) - qflow_rx_data(Fl)))) of
+                        true -> make_streamresetres(3, "reset final size exceeds connection flow control", St, Fl, 0);
+                        false -> St2 = qstream_with_rx_chunks(
+                            qstream_with_rx_ready_len(
+                                qstream_with_rx_ready(qstream_with_rx_fin(qstream_with_rx_reset(St, Code), Final), nil),
+                                0
+                            ),
+                            {cktip}
+                        ),
+                        make_streamresetres(
+                            -1,
+                            "",
+                            St2,
+                            qflow_with_rx_data(Fl, al_wrap((qflow_rx_data(Fl) + Delta))),
+                            imax(0, al_wrap((Final - qstream_rx_read(St))))
+                        )
+                    end
+                end
+            end
+        end
+    end.
+
+%% Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0).
+% -spec flow_credit_streams(qflow(), integer(), boolean()) -> {qflow(), integer()}.
+flow_credit_streams(Fl, W, Uni) ->
+    Closed = al_wrap((1 + case al_truthy(Uni) of
+    true -> qflow_peer_uni_closed(Fl);
+    false -> qflow_peer_bidi_closed(Fl)
+end)),
+    Lim = case al_truthy(Uni) of
+        true -> qflow_our_max_uni(Fl);
+        false -> qflow_our_max_bidi(Fl)
+    end,
+    Fl1 = case al_truthy(Uni) of
+        true -> qflow_with_peer_uni_closed(Fl, Closed);
+        false -> qflow_with_peer_bidi_closed(Fl, Closed)
+    end,
+    case (al_wrap((Lim - Closed)) >= imax(1, al_wrap(al_div(W, 2)))) of
+        true -> al_cons(Fl1, 0);
+        false ->
+            Nl = al_wrap((Closed + W)),
+            al_cons(case al_truthy(Uni) of
+    true -> qflow_with_our_max_uni(Fl1, Nl);
+    false -> qflow_with_our_max_bidi(Fl1, Nl)
+end, Nl)
+    end.
+
+%% Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil.
+% -spec flow_open_stream(qflow(), boolean(), boolean(), integer()) -> {qflow(), qstream()} | nil.
+flow_open_stream(Fl, Client, Bidi, RxMax) ->
+    N = case al_truthy(Bidi) of
+        true -> qflow_next_bidi(Fl);
+        false -> qflow_next_uni(Fl)
+    end,
+    Lim = case al_truthy(Bidi) of
+        true -> qflow_peer_max_bidi(Fl);
+        false -> qflow_peer_max_uni(Fl)
+    end,
+    Sid = al_wrap((al_wrap((N * 4)) + al_wrap((case al_truthy(Client) of
+    true -> 0;
+    false -> 1
+end + case al_truthy(Bidi) of
+    true -> 0;
+    false -> 2
+end)))),
+    case (N >= Lim) of
+        true -> nil;
+        false ->
+            al_cons(case al_truthy(Bidi) of
+    true -> qflow_with_next_bidi(Fl, al_wrap((N + 1)));
+    false -> qflow_with_next_uni(Fl, al_wrap((N + 1)))
+end, new_stream(
+    Sid,
+    case al_truthy(Bidi) of
+        true -> qflow_peer_sd_br(Fl);
+        false -> qflow_peer_sd_uni(Fl)
+    end,
+    case al_truthy(Bidi) of
+        true -> RxMax;
+        false -> 0
+    end
+))
+    end.
+
+make_creditres(St, Fl, Smax, Cmax) -> #creditres{st = St, fl = Fl, smax = Smax, cmax = Cmax}.
+creditres_p(X) -> is_record(X, creditres).
+creditres_st(#creditres{st = Val}) -> Val.
+creditres_with_st(Rec, Val) -> Rec#creditres{st = Val}.
+creditres_fl(#creditres{fl = Val}) -> Val.
+creditres_with_fl(Rec, Val) -> Rec#creditres{fl = Val}.
+creditres_smax(#creditres{smax = Val}) -> Val.
+creditres_with_smax(Rec, Val) -> Rec#creditres{smax = Val}.
+creditres_cmax(#creditres{cmax = Val}) -> Val.
+creditres_with_cmax(Rec, Val) -> Rec#creditres{cmax = Val}.
+
+%% Advance stream and connection receive windows after consuming n bytes, returning updated state and new limits.
+% -spec flow_consume_credit(qstream(), qflow(), integer(), integer(), integer()) -> creditres().
+flow_consume_credit(St, Fl, W, Cw, N) ->
+    Read = al_wrap((qstream_rx_read(St) + N)),
+    Smax = window_end(Read, W),
+    Bump = ((qstream_rx_fin(St) < 0) andalso
+        (al_wrap((qstream_rx_max(St) - Read)) < imax(1, al_wrap(al_div(W, 2)))) andalso
+        (Smax > qstream_rx_max(St))),
+    St2 = qstream_with_rx_max(
+        qstream_with_rx_read(St, Read),
+        case al_truthy(Bump) of
+            true -> Smax;
+            false -> qstream_rx_max(St)
+        end
+    ),
+    Tot = al_wrap((qflow_rx_read(Fl) + N)),
+    Cmax = window_end(Tot, Cw),
+    Cbump = ((al_wrap((qflow_rx_max_data(Fl) - Tot)) < imax(1, al_wrap(al_div(Cw, 2)))) andalso
+        (Cmax > qflow_rx_max_data(Fl))),
+    Fl2 = qflow_with_rx_max_data(
+        qflow_with_rx_read(Fl, Tot),
+        case al_truthy(Cbump) of
+            true -> Cmax;
+            false -> qflow_rx_max_data(Fl)
+        end
+    ),
+    make_creditres(
+        St2,
+        Fl2,
+        case al_truthy(Bump) of
+            true -> Smax;
+            false -> 0
+        end,
+        case al_truthy(Cbump) of
+            true -> Cmax;
+            false -> 0
+        end
+    ).
 
 %% Alien semantics helpers
 

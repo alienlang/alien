@@ -534,10 +534,14 @@
                      (run-a64-lib-case-flags-env t70 acr-comp alien-cli qemu "t42_acr_sessions" "4" 120 verbose
                        (list "--strict-types") (list (cons "ALIEN_ACR_MAX_LIVE" "256")) " MAX_LIVE=256")
                      t70))
+              (t72a (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t71 acr-comp alien-cli qemu "t38_acr_quic_h3" "4" 180 verbose
+                        (list "--strict-types"))
+                      t71))
               (t72 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t71 acr-comp alien-cli qemu "t38_acr_quic_h3" "4" 180 verbose
+                     (run-a64-lib-case-flags t72a acr-comp alien-cli qemu "t63_acr_quic_rfc9001" "4" 180 verbose
                        (list "--strict-types"))
-                     t71))
+                     t72a))
               (t73 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t72 acr-comp alien-cli qemu "t45_acr_hot_reload" "4" 180 verbose
                        (list "--strict-types"))

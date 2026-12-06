@@ -1,0 +1,537 @@
+;;; lib/acr_quic_crypto.aln -- RFC 9001 AES-128-GCM/ECB packet protection and RFC 8446 TLS 1.3 handshake codec
+;;; Pure-Alien, macro-free module: self-contained FIPS 197 AES-128-ECB for RFC 9001 Section 5.4.3 header
+;;; protection, unified AES-128-GCM / ChaCha20-Poly1305 AEAD & HP dispatch, X.509 v3 Ed25519 self-signed
+;;; certificate builder, and standard TLS 1.3 ClientHello/ServerHello/EncryptedExtensions/Certificate/
+;;; CertificateVerify codecs carrying RFC 9000 Section 18 quic_transport_parameters (extension 0x0039).
+
+(module acr_quic_crypto
+  (export
+    cipher-aes-128-gcm cipher-chacha20-poly1305
+    aes128-ecb-block aes128-hp-mask quic-hp-mask quic-aead-encrypt quic-aead-decrypt
+    protect-short-raw protect-long-raw unprotect-raw unprotect-raw-any
+    quic-ed25519-cert
+    TlsChParsed make-tlschparsed tlschparsed-session-id tlschparsed-cipher tlschparsed-peer-pub
+    tlschparsed-alpn tlschparsed-tp tlschparsed-err
+    tls-build-ch tls-parse-ch tls-build-sh tls-parse-sh tls-build-ee tls-parse-ee
+    tls-build-cert tls-parse-cert tls-build-cv tls-parse-cv)
+  (import acr_tls :as tls)
+  (import acr_quic_wire :as w)
+
+  ;; ==========================================================================
+  ;; 1. Cipher suite identifiers and byte helpers
+  ;; ==========================================================================
+
+  ;; RFC 8446 TLS_AES_128_GCM_SHA256 (0x1301).
+  (def cipher-aes-128-gcm () -> i64 4865)
+
+  ;; RFC 8446 TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+  (def cipher-chacha20-poly1305 () -> i64 4867)
+
+  ;; Encode low 16 bits of v big-endian.
+  (def- u16be ((v i64)) -> str (cat (w/b1 (fxshr v 8)) (w/b1 v)))
+
+  ;; Encode low 24 bits of v big-endian.
+  (def- u24be ((v i64)) -> str (cat (w/b1 (fxshr v 16)) (w/b1 (fxshr v 8)) (w/b1 v)))
+
+  ;; Read big-endian 16-bit integer at offset i.
+  (def- rd16 ((s str) (i i64)) -> i64 (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+
+  ;; Length-prefixed 16-bit TLS vector.
+  (def- vec16 ((s str)) -> str (cat (u16be (len s)) s))
+
+  ;; Length-prefixed 24-bit TLS vector.
+  (def- vec24 ((s str)) -> str (cat (u24be (len s)) s))
+
+  ;; Length-prefixed TLS extension (2-byte type, 2-byte length, body).
+  (def- tls-ext ((etype i64) (body str)) -> str (cat (u16be etype) (vec16 body)))
+
+  ;; ==========================================================================
+  ;; 2. Pure-Alien FIPS 197 AES-128-ECB (RFC 9001 Section 5.4.3 header protection)
+  ;; ==========================================================================
+
+  ;; Build a 16-byte string from 16 byte values using two 64-bit little-endian words (2 chunks, not 16).
+  (def- b16 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)
+             (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)) -> str
+    (let ((lo (fxor a0 (fxor (fxshl a1 8) (fxor (fxshl a2 16) (fxor (fxshl a3 24)
+                (fxor (fxshl a4 32) (fxor (fxshl a5 40) (fxshl a6 48))))))))
+          (hi (fxor a8 (fxor (fxshl a9 8) (fxor (fxshl a10 16) (fxor (fxshl a11 24)
+                (fxor (fxshl a12 32) (fxor (fxshl a13 40) (fxshl a14 48)))))))))
+      (cat (sub (bytes-u64 lo) 0 7) (bytes-byte a7) (sub (bytes-u64 hi) 0 7) (bytes-byte a15))))
+
+  ;; FIPS 197 AES forward S-box as a 256-byte string.
+  (def- aes-sbox () -> str
+    (bytes-concat
+      (list
+        (b16 99 124 119 123 242 107 111 197 48 1 103 43 254 215 171 118)
+        (b16 202 130 201 125 250 89 71 240 173 212 162 175 156 164 114 192)
+        (b16 183 253 147 38 54 63 247 204 52 165 229 241 113 216 49 21)
+        (b16 4 199 35 195 24 150 5 154 7 18 128 226 235 39 178 117)
+        (b16 9 131 44 26 27 110 90 160 82 59 214 179 41 227 47 132)
+        (b16 83 209 0 237 32 252 177 91 106 203 190 57 74 76 88 207)
+        (b16 208 239 170 251 67 77 51 133 69 249 2 127 80 60 159 168)
+        (b16 81 163 64 143 146 157 56 245 188 182 218 33 16 255 243 210)
+        (b16 205 12 19 236 95 151 68 23 196 167 126 61 100 93 25 115)
+        (b16 96 129 79 220 34 42 144 136 70 238 184 20 222 94 11 219)
+        (b16 224 50 58 10 73 6 36 92 194 211 172 98 145 149 228 121)
+        (b16 231 200 55 109 141 213 78 169 108 86 244 234 101 122 174 8)
+        (b16 186 120 37 46 28 166 180 198 232 221 116 31 75 189 139 138)
+        (b16 112 62 181 102 72 3 246 14 97 53 87 185 134 193 29 158)
+        (b16 225 248 152 17 105 217 142 148 155 30 135 233 206 85 40 223)
+        (b16 140 161 137 13 191 230 66 104 65 153 45 15 176 84 187 22))))
+
+  ;; AES round constant for rounds 1..10.
+  (def- aes-rcon ((r i64)) -> i64
+    (cond
+      ((fx= r 1) 1) ((fx= r 2) 2) ((fx= r 3) 4) ((fx= r 4) 8) ((fx= r 5) 16)
+      ((fx= r 6) 32) ((fx= r 7) 64) ((fx= r 8) 128) ((fx= r 9) 27) (t 54)))
+
+  ;; Multiply byte b by 2 in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (0x11b), branch-free.
+  (def- xtime ((b i64)) -> i64
+    (fxxor (fxand (fxshl b 1) 255) (fxand 27 (fx- 0 (fxshr b 7)))))
+
+  ;; Apply SubWord(RotWord(w)) XOR (rcon << 24) for one AES-128 key schedule step.
+  (def- aes-key-core ((sb str) (w i64) (r i64)) -> i64
+    (let ((b0 (byte sb (fxand (fxshr w 16) 255)))
+          (b1 (byte sb (fxand (fxshr w 8) 255)))
+          (b2 (byte sb (fxand w 255)))
+          (b3 (byte sb (fxand (fxshr w 24) 255))))
+      (fxor (fxshl (fxxor b0 (aes-rcon r)) 24)
+            (fxor (fxshl b1 16) (fxor (fxshl b2 8) b3)))))
+
+  ;; SubBytes + ShiftRows + MixColumns for one 32-bit state column (rounds 1..9).
+  (def- aes-mix-col ((sb str) (x0 i64) (x1 i64) (x2 i64) (x3 i64)) -> i64
+    (let* ((a0 (byte sb (fxand (fxshr x0 24) 255)))
+           (a1 (byte sb (fxand (fxshr x1 16) 255)))
+           (a2 (byte sb (fxand (fxshr x2 8) 255)))
+           (a3 (byte sb (fxand x3 255)))
+           (t0 (fxxor (fxxor a0 a1) (fxxor a2 a3)))
+           (b0 (fxxor a0 (fxxor t0 (xtime (fxxor a0 a1)))))
+           (b1 (fxxor a1 (fxxor t0 (xtime (fxxor a1 a2)))))
+           (b2 (fxxor a2 (fxxor t0 (xtime (fxxor a2 a3)))))
+           (b3 (fxxor a3 (fxxor t0 (xtime (fxxor a3 a0))))))
+      (fxor (fxshl b0 24) (fxor (fxshl b1 16) (fxor (fxshl b2 8) b3)))))
+
+  ;; SubBytes + ShiftRows without MixColumns for one 32-bit column (final round 10).
+  (def- aes-fin-col ((sb str) (x0 i64) (x1 i64) (x2 i64) (x3 i64)) -> i64
+    (let ((a0 (byte sb (fxand (fxshr x0 24) 255)))
+          (a1 (byte sb (fxand (fxshr x1 16) 255)))
+          (a2 (byte sb (fxand (fxshr x2 8) 255)))
+          (a3 (byte sb (fxand x3 255))))
+      (fxor (fxshl a0 24) (fxor (fxshl a1 16) (fxor (fxshl a2 8) a3)))))
+
+  ;; Tail-recursive 10-round AES-128 block encryption in register-sized 32-bit column words.
+  (def- aes-rounds ((sb str) (r i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)
+                    (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> str
+    (let* ((nk0 (fxxor k0 (aes-key-core sb k3 r)))
+           (nk1 (fxxor k1 nk0))
+           (nk2 (fxxor k2 nk1))
+           (nk3 (fxxor k3 nk2)))
+      (if (fx= r 10)
+        (cat (w/be32 (fxxor (aes-fin-col sb c0 c1 c2 c3) nk0))
+             (w/be32 (fxxor (aes-fin-col sb c1 c2 c3 c0) nk1))
+             (w/be32 (fxxor (aes-fin-col sb c2 c3 c0 c1) nk2))
+             (w/be32 (fxxor (aes-fin-col sb c3 c0 c1 c2) nk3)))
+        (aes-rounds sb (fx+ r 1)
+          (fxxor (aes-mix-col sb c0 c1 c2 c3) nk0)
+          (fxxor (aes-mix-col sb c1 c2 c3 c0) nk1)
+          (fxxor (aes-mix-col sb c2 c3 c0 c1) nk2)
+          (fxxor (aes-mix-col sb c3 c0 c1 c2) nk3)
+          nk0 nk1 nk2 nk3))))
+
+  ;; Encrypt one 16-byte block under a 16-byte key using FIPS 197 AES-128-ECB.
+  (def aes128-ecb-block ((key str) (block str)) -> str
+    (if (or (not (fx= (len key) 16)) (not (fx= (len block) 16)))
+      (error "acr_quic_crypto: AES-128-ECB requires 16-byte key and block")
+      (let* ((sb (aes-sbox))
+             (k0 (w/rd32 key 0))
+             (k1 (w/rd32 key 4))
+             (k2 (w/rd32 key 8))
+             (k3 (w/rd32 key 12)))
+        (aes-rounds sb 1
+          (fxxor (w/rd32 block 0) k0)
+          (fxxor (w/rd32 block 4) k1)
+          (fxxor (w/rd32 block 8) k2)
+          (fxxor (w/rd32 block 12) k3)
+          k0 k1 k2 k3))))
+
+  ;; ==========================================================================
+  ;; 3. Unified RFC 9001 packet AEAD & header protection dispatch
+  ;; ==========================================================================
+
+  ;; RFC 9001 Section 5.4.3 AES-128-ECB header protection mask (5 bytes).
+  (def aes128-hp-mask ((hp str) (sample str)) -> str
+    (sub (aes128-ecb-block hp sample) 0 5))
+
+  ;; Dispatch header protection mask by key length: 16 B -> AES-128-ECB, 32 B -> ChaCha20.
+  (def quic-hp-mask ((hp str) (sample str)) -> str
+    (if (fx= (len hp) 16) (aes128-hp-mask hp sample) (w/hp-mask hp sample)))
+
+  ;; Dispatch AEAD encryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
+  (def quic-aead-encrypt ((key str) (nonce str) (aad str) (pt str)) -> str
+    (if (fx= (len key) 16)
+      (tls/aes128-gcm-encrypt key nonce aad pt)
+      (tls/aead-encrypt key nonce aad pt)))
+
+  ;; Dispatch AEAD decryption by key length: 16 B -> AES-128-GCM, 32 B -> ChaCha20-Poly1305.
+  (def quic-aead-decrypt ((key str) (nonce str) (aad str) (ct str)) -> (? str)
+    (if (fx= (len key) 16)
+      (tls/aes128-gcm-decrypt key nonce aad ct)
+      (tls/aead-decrypt key nonce aad ct)))
+
+  ;; Encrypt payload under hdr and apply RFC 9001 header protection.
+  (def- protect-raw ((hdr str) (pnoff i64) (pnlen i64) (pn i64) (payload str) (key str) (iv str) (hp str) (long bool)) -> str
+    (let* ((ct (quic-aead-encrypt key (w/pn-nonce iv pn) hdr payload))
+           (soff (fx- 4 pnlen))
+           (mask (quic-hp-mask hp (sub ct soff (fx+ soff 16))))
+           (b0 (fxxor (byte hdr 0) (fxand (byte mask 0) (if long 15 31))))
+           (pnm (w/xor-bytes (sub hdr pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen)))))
+      (cat (w/b1 b0) (sub hdr 1 pnoff) pnm ct)))
+
+  ;; Build a protected 1-RTT short header packet.
+  (def protect-short-raw ((dcid str) (pn i64) (largest-acked i64) (payload str) (key str) (iv str) (hp str)) -> str
+    (let* ((pnlen (w/pn-encode-len pn largest-acked))
+           (hdr (cat (w/b1 (fxor 64 (fx- pnlen 1))) dcid (w/pn-bytes pn pnlen))))
+      (protect-raw hdr (fx+ 1 (len dcid)) pnlen pn (w/pad-min payload (fx- 4 pnlen)) key iv hp nil)))
+
+  ;; Build a protected long header packet (ptype 0 Initial, 2 Handshake).
+  (def protect-long-raw ((ptype i64) (dcid str) (scid str) (token str) (pn i64) (largest-acked i64)
+                         (payload str) (key str) (iv str) (hp str)) -> str
+    (let* ((pnlen (w/pn-encode-len pn largest-acked))
+           (pl (w/pad-min payload (fx- 4 pnlen)))
+           (h0 (cat (w/b1 (fxor 192 (fxor (fxshl ptype 4) (fx- pnlen 1)))) (w/be32 1)
+                    (w/b1 (len dcid)) dcid (w/b1 (len scid)) scid
+                    (if (fx= ptype 0) (cat (w/vlq (len token)) token) "")))
+           (lenv (w/vlq (fx+ pnlen (fx+ (len pl) 16))))
+           (hdr (cat h0 lenv (w/pn-bytes pn pnlen))))
+      (protect-raw hdr (fx+ (len h0) (len lenv)) pnlen pn pl key iv hp t)))
+
+  ;; Remove header protection and authenticate pkt without rejecting reserved header bits (for
+  ;; RFC 9000 Section 17.2 callers that raise PROTOCOL_VIOLATION only after AEAD authentication).
+  (def unprotect-raw-any ((pkt str) (pnoff i64) (end i64) (long bool) (key str) (iv str) (hp str) (largest i64))
+    -> (? (pair i64 (pair str i64)))
+    (if (or (and (not (fx= (len key) 16)) (not (fx= (len key) 32))) (fx> (fx+ pnoff 20) end) (fx> end (len pkt))) nil
+      (let* ((mask (quic-hp-mask hp (sub pkt (fx+ pnoff 4) (fx+ pnoff 20))))
+             (b0 (fxxor (byte pkt 0) (fxand (byte mask 0) (if long 15 31))))
+             (pnlen (fx+ (fxand b0 3) 1))
+             (pnraw (w/xor-bytes (sub pkt pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen))))
+             (pn (w/pn-decode largest (w/be-int pnraw 0 (len pnraw) 0) (fx* 8 pnlen))))
+        (if (and (not long) (fx= (fxand b0 4) 4)) nil
+          (let* ((hdr (cat (w/b1 b0) (sub pkt 1 pnoff) pnraw))
+                 (pt (quic-aead-decrypt key (w/pn-nonce iv pn) hdr (sub pkt (fx+ pnoff pnlen) end))))
+            (if (null pt) nil (cons pn (cons pt b0))))))))
+
+  ;; Remove header protection, reject non-zero RFC 9001 Section 5.4.1 reserved bits, and authenticate pkt.
+  (def unprotect-raw ((pkt str) (pnoff i64) (end i64) (long bool) (key str) (iv str) (hp str) (largest i64)) -> (? (pair i64 (pair str i64)))
+    (let ((r (unprotect-raw-any pkt pnoff end long key iv hp largest)))
+      (if (null r)
+        nil
+        (let ((b0 (cdr (cdr r))))
+          (cond
+            ((not (fx= (fxand b0 128) 0))
+             (if (not (fx= (fxand b0 12) 0)) nil r))
+            ((not (fx= (fxand b0 28) 0)) nil)
+            (t r))))))
+
+  ;; ==========================================================================
+  ;; 4. Deterministic self-signed X.509 v3 Ed25519 DER certificate builder
+  ;; ==========================================================================
+
+  ;; Encode a DER length field (short form < 128, 1-byte or 2-byte long form).
+  (def- der-len ((n i64)) -> str
+    (cond
+      ((fx< n 128) (bytes-byte n))
+      ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+      (t (cat (bytes-byte 130) (u16be n)))))
+
+  ;; Wrap DER content bytes with tag and DER length.
+  (def- der-wrap ((tag i64) (body str)) -> str (cat (bytes-byte tag) (der-len (len body)) body))
+
+  ;; Wrap DER SEQUENCE (tag 0x30).
+  (def- der-seq ((body str)) -> str (der-wrap 48 body))
+
+  ;; Wrap DER BIT STRING (tag 0x03) with 0 unused trailing bits.
+  (def- der-bits ((body str)) -> str (der-wrap 3 (cat (bytes-byte 0) body)))
+
+  ;; Build a valid self-signed X.509 v3 Ed25519 DER certificate from (seed, pub) for TLS 1.3 Certificate.
+  (def quic-ed25519-cert ((seed str) (pub str)) -> str
+    (let* ((ed-oid (w/hexc "06032b6570"))
+           (sig-alg (der-seq ed-oid))
+           (ver (der-wrap 160 (der-wrap 2 (bytes-byte 2))))
+           (ser (der-wrap 2 (bytes-byte 1)))
+           (cn-oid (w/hexc "550403"))
+           (name (der-seq (der-wrap 49 (der-seq (cat (der-wrap 6 cn-oid) (der-wrap 12 "localhost"))))))
+           (val (der-seq (cat (der-wrap 23 "240101000000Z") (der-wrap 23 "340101000000Z"))))
+           (spki (der-seq (cat sig-alg (der-bits pub))))
+           (tbs (der-seq (cat ver ser sig-alg name val name spki)))
+           (sig (tls/ed25519-sign seed tbs)))
+      (der-seq (cat tbs sig-alg (der-bits sig)))))
+
+  ;; ==========================================================================
+  ;; 5. RFC 8446 TLS 1.3 + RFC 9001 CRYPTO-frame handshake codecs
+  ;; ==========================================================================
+
+  ;; Parsed ClientHello fields; err = 0 on success, else TLS alert transport error code (0x100 + alert).
+  (struct TlsChParsed (session-id str) (cipher i64) (peer-pub str) (alpn str) (tp str) (err i64))
+
+  ;; Build a standard RFC 8446 TLS 1.3 ClientHello carrying ALPN and quic_transport_parameters (0x0039).
+  ;; cipher-pref 0 offers AES-128-GCM then ChaCha20-Poly1305; 0x1301 or 0x1303 offers only that suite.
+  (def tls-build-ch ((random str) (pub str) (alpn str) (tp str) (cipher-pref i64)) -> str
+    (let* ((suites (cond
+                     ((fx= cipher-pref (cipher-aes-128-gcm)) (u16be (cipher-aes-128-gcm)))
+                     ((fx= cipher-pref (cipher-chacha20-poly1305)) (u16be (cipher-chacha20-poly1305)))
+                     (t (cat (u16be (cipher-aes-128-gcm)) (u16be (cipher-chacha20-poly1305))))))
+           (e-ver (tls-ext 43 (cat (bytes-byte 2) (u16be 772))))
+           (e-grp (tls-ext 10 (vec16 (u16be 29))))
+           (e-sig (tls-ext 13 (vec16 (u16be 2055))))
+           (e-ks (tls-ext 51 (vec16 (cat (u16be 29) (vec16 pub)))))
+           (e-alpn (tls-ext 16 (vec16 (w/alpn-bytes alpn))))
+           (e-tp (tls-ext 57 tp))
+           (body (cat (u16be 771) random (bytes-byte 0) (vec16 suites) (bytes-byte 1) (bytes-byte 0)
+                      (vec16 (cat e-ver e-grp e-sig e-ks e-alpn e-tp)))))
+      (w/hs-wrap 1 body)))
+
+  ;; Pick the preferred mutually supported TLS 1.3 cipher suite from the client's 2-byte list.
+  (def- pick-cipher ((s str) (p i64) (end i64) (pref i64) (has-aes bool) (has-cc bool)) -> i64
+    (if (fx>= p end)
+      (cond
+        ((fx= pref (cipher-aes-128-gcm)) (if has-aes (cipher-aes-128-gcm) 0))
+        ((fx= pref (cipher-chacha20-poly1305)) (if has-cc (cipher-chacha20-poly1305) 0))
+        (has-cc (cipher-chacha20-poly1305))
+        (has-aes (cipher-aes-128-gcm))
+        (t 0))
+      (let ((cs (rd16 s p)))
+        (pick-cipher s (fx+ p 2) end pref
+          (or has-aes (fx= cs (cipher-aes-128-gcm)))
+          (or has-cc (fx= cs (cipher-chacha20-poly1305)))))))
+
+  ;; Check whether a 2-byte big-endian list in s[p..end) contains want.
+  (def- has-u16 ((s str) (p i64) (end i64) (want i64)) -> bool
+    (cond
+      ((fx> (fx+ p 2) end) nil)
+      ((fx= (rd16 s p) want) t)
+      (t (has-u16 s (fx+ p 2) end want))))
+
+  ;; Scan client key_share entries for X25519 (group 0x001d, 32-byte key), returning the key or "".
+  (def- find-x25519-share ((s str) (p i64) (end i64)) -> str
+    (if (fx> (fx+ p 4) end) ""
+      (let* ((grp (rd16 s p))
+             (kl (rd16 s (fx+ p 2)))
+             (nxt (fx+ (fx+ p 4) kl)))
+        (cond
+          ((fx> nxt end) "")
+          ((and (fx= grp 29) (fx= kl 32)) (sub s (fx+ p 4) nxt))
+          (t (find-x25519-share s nxt end))))))
+
+  ;; Scan ALPN protocol_name_list for want-alpn, returning want-alpn on match or "".
+  (def- find-alpn ((s str) (p i64) (end i64) (want str)) -> str
+    (if (fx>= p end) ""
+      (let* ((n (byte s p))
+             (nxt (fx+ (fx+ p 1) n)))
+        (cond
+          ((or (fx= n 0) (fx> nxt end)) "")
+          ((equal (sub s (fx+ p 1) nxt) want) want)
+          (t (find-alpn s nxt end want))))))
+
+  ;; Walk ClientHello extensions extracting supported_versions, X25519 key_share, ALPN, sig_algs and QUIC TP.
+  ;; Rejects duplicate extension types (RFC 8446 Section 4.2), > 64 extensions (DoS cap), and missing Ed25519 sig_alg.
+  (def- scan-ch-exts ((s str) (p i64) (end i64) (want-alpn str) (seen (map i64 bool)) (cnt i64)
+                      (v13 bool) (pub str) (alpn str) (tp str) (got-tp bool)) -> (list str)
+    (cond
+      ((fx>= p end) (list (if v13 "1" "0") pub alpn tp (if got-tp "1" "0")))
+      ((or (fx> (fx+ p 4) end) (fx>= cnt 64)) (list "E" "" "" "" "0"))
+      (t
+       (let* ((et (rd16 s p))
+              (el (rd16 s (fx+ p 2)))
+              (b0 (fx+ p 4))
+              (nxt (fx+ b0 el)))
+         (cond
+           ((fx> nxt end) (list "E" "" "" "" "0"))
+           ((has seen et) (list "I" "" "" "" "0"))
+           ((fx= et 43)
+            (let ((ok (and (fx>= el 3) (fx= (fx+ 1 (byte s b0)) el) (has-u16 s (fx+ b0 1) nxt 772))))
+              (scan-ch-exts s nxt end want-alpn (put seen et t) (fx+ cnt 1) (or v13 ok) pub alpn tp got-tp)))
+           ((fx= et 13)
+            (cond
+              ((or (fx< el 4) (not (fx= (fxand el 1) 0)) (not (fx= (fx+ 2 (rd16 s b0)) el))) (list "E" "" "" "" "0"))
+              ((not (has-u16 s (fx+ b0 2) nxt 2055)) (list "S" "" "" "" "0"))
+              (t (scan-ch-exts s nxt end want-alpn (put seen et t) (fx+ cnt 1) v13 pub alpn tp got-tp))))
+           ((fx= et 51)
+            (let ((k (if (and (fx>= el 2) (fx= (fx+ 2 (rd16 s b0)) el)) (find-x25519-share s (fx+ b0 2) nxt) "")))
+              (scan-ch-exts s nxt end want-alpn (put seen et t) (fx+ cnt 1) v13 (if (fx= (len k) 32) k pub) alpn tp got-tp)))
+           ((fx= et 16)
+            (let ((a (if (and (fx>= el 2) (fx= (fx+ 2 (rd16 s b0)) el)) (find-alpn s (fx+ b0 2) nxt want-alpn) "")))
+              (scan-ch-exts s nxt end want-alpn (put seen et t) (fx+ cnt 1) v13 pub (if (fx> (len a) 0) a alpn) tp got-tp)))
+           ((fx= et 57)
+            (scan-ch-exts s nxt end want-alpn (put seen et t) (fx+ cnt 1) v13 pub alpn (sub s b0 nxt) t))
+           (t (scan-ch-exts s nxt end want-alpn (put seen et t) (fx+ cnt 1) v13 pub alpn tp got-tp)))))))
+
+  ;; Parse a standard RFC 8446 TLS 1.3 ClientHello body; err != 0 carries the RFC 9001 CRYPTO_ERROR code.
+  (def tls-parse-ch ((body str) (want-alpn str) (cipher-pref i64)) -> TlsChParsed
+    (let ((n (len body)))
+      (if (or (fx< n 39) (not (fx= (rd16 body 0) 771)))
+        (make-tlschparsed "" 0 "" "" "" 306)
+        (let* ((sidl (byte body 34))
+               (p1 (fx+ 35 sidl)))
+          (if (or (fx> sidl 32) (fx> (fx+ p1 2) n))
+            (make-tlschparsed "" 0 "" "" "" 306)
+            (let* ((sid (sub body 35 p1))
+                   (csl (rd16 body p1))
+                   (p2 (fx+ (fx+ p1 2) csl)))
+              (if (or (fx< csl 2) (not (fx= (fxand csl 1) 0)) (fx> (fx+ p2 1) n))
+                (make-tlschparsed "" 0 "" "" "" 306)
+                (let* ((cipher (pick-cipher body (fx+ p1 2) p2 cipher-pref nil nil))
+                       (cml (byte body p2))
+                       (p3 (fx+ (fx+ p2 1) cml)))
+                  (if (or (not (fx= cml 1)) (fx> (fx+ p3 2) n) (not (fx= (byte body (fx+ p2 1)) 0)))
+                    (make-tlschparsed "" 0 "" "" "" 306)
+                    (let* ((extl (rd16 body p3))
+                           (e0 (fx+ p3 2)))
+                      (if (not (fx= (fx+ e0 extl) n))
+                        (make-tlschparsed "" 0 "" "" "" 306)
+                        (let* ((ex (scan-ch-exts body e0 n want-alpn (map) 0 nil "" "" "" nil))
+                               (v13 (nth 0 ex))
+                               (pub (nth 1 ex))
+                               (alpn (nth 2 ex))
+                               (tp (nth 3 ex))
+                               (got-tp (equal (nth 4 ex) "1")))
+                          (cond
+                            ((equal v13 "E") (make-tlschparsed "" 0 "" "" "" 306))
+                            ((equal v13 "I") (make-tlschparsed "" 0 "" "" "" 303))
+                            ((equal v13 "S") (make-tlschparsed "" 0 "" "" "" 296))
+                            ((not (equal v13 "1")) (make-tlschparsed "" 0 "" "" "" 326))
+                            ((fx= cipher 0) (make-tlschparsed "" 0 "" "" "" 296))
+                            ((not (fx= (len pub) 32)) (make-tlschparsed "" 0 "" "" "" 296))
+                            ((not (equal alpn want-alpn)) (make-tlschparsed "" 0 "" "" "" 376))
+                            ((not got-tp) (make-tlschparsed "" 0 "" "" "" 365))
+                            (t (make-tlschparsed sid cipher pub alpn tp 0)))))))))))))))
+
+  ;; Build a standard RFC 8446 TLS 1.3 ServerHello with supported_versions and X25519 key_share.
+  (def tls-build-sh ((random str) (session-id str) (cipher i64) (pub str)) -> str
+    (let* ((e-ver (tls-ext 43 (u16be 772)))
+           (e-ks (tls-ext 51 (cat (u16be 29) (vec16 pub))))
+           (body (cat (u16be 771) random (bytes-byte (len session-id)) session-id
+                      (u16be cipher) (bytes-byte 0) (vec16 (cat e-ver e-ks)))))
+      (w/hs-wrap 2 body)))
+
+  ;; Walk ServerHello extensions extracting supported_versions (0x0304) and X25519 key_share; rejects duplicates and > 64 extensions.
+  (def- scan-sh-exts ((s str) (p i64) (end i64) (seen (map i64 bool)) (cnt i64) (v13 bool) (pub str)) -> (? str)
+    (cond
+      ((fx>= p end) (if (and v13 (fx= (len pub) 32)) pub nil))
+      ((or (fx> (fx+ p 4) end) (fx>= cnt 64)) nil)
+      (t
+       (let* ((et (rd16 s p))
+              (el (rd16 s (fx+ p 2)))
+              (b0 (fx+ p 4))
+              (nxt (fx+ b0 el)))
+         (cond
+           ((or (fx> nxt end) (has seen et)) nil)
+           ((fx= et 43) (if (and (fx= el 2) (fx= (rd16 s b0) 772)) (scan-sh-exts s nxt end (put seen et t) (fx+ cnt 1) t pub) nil))
+           ((fx= et 51)
+            (if (and (fx= el 36) (fx= (rd16 s b0) 29) (fx= (rd16 s (fx+ b0 2)) 32))
+              (scan-sh-exts s nxt end (put seen et t) (fx+ cnt 1) v13 (sub s (fx+ b0 4) nxt))
+              nil))
+           (t (scan-sh-exts s nxt end (put seen et t) (fx+ cnt 1) v13 pub)))))))
+
+  ;; RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random (SHA-256("HelloRetryRequest")).
+  (def- hrr-random () -> str
+    (w/hexc "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"))
+
+  ;; Parse a standard RFC 8446 TLS 1.3 ServerHello body as (cipher . peer-x25519-pub), or nil.
+  ;; Rejects HelloRetryRequest sentinel random and non-empty legacy_session_id_echo.
+  (def tls-parse-sh ((body str) (cipher-pref i64)) -> (? (pair i64 str))
+    (let ((n (len body)))
+      (if (or (fx< n 40) (not (fx= (rd16 body 0) 771)) (equal (sub body 2 34) (hrr-random))) nil
+        (let* ((sidl (byte body 34))
+               (p1 (fx+ 35 sidl)))
+          (if (or (not (fx= sidl 0)) (fx> (fx+ p1 5) n)) nil
+            (let* ((cs (rd16 body p1))
+                   (comp (byte body (fx+ p1 2)))
+                   (extl (rd16 body (fx+ p1 3)))
+                   (e0 (fx+ p1 5))
+                   (cs-ok (and (or (fx= cs (cipher-aes-128-gcm)) (fx= cs (cipher-chacha20-poly1305)))
+                               (or (fx= cipher-pref 0) (fx= cs cipher-pref)))))
+              (if (or (not cs-ok) (not (fx= comp 0)) (not (fx= (fx+ e0 extl) n))) nil
+                (let ((pub (scan-sh-exts body e0 n (map) 0 nil "")))
+                  (if (null pub) nil (cons cs pub))))))))))
+
+  ;; Build a standard RFC 8446 EncryptedExtensions carrying ALPN and quic_transport_parameters (0x0039).
+  (def tls-build-ee ((alpn str) (tp str)) -> str
+    (let ((exts (cat (tls-ext 16 (vec16 (w/alpn-bytes alpn))) (tls-ext 57 tp))))
+      (w/hs-wrap 8 (vec16 exts))))
+
+  ;; Walk EncryptedExtensions extracting ALPN and quic_transport_parameters; rejects duplicates and > 64 extensions.
+  (def- scan-ee-exts ((s str) (p i64) (end i64) (seen (map i64 bool)) (cnt i64)
+                      (alpn str) (tp str) (got-tp bool)) -> (? (pair str str))
+    (cond
+      ((fx>= p end) (if got-tp (cons alpn tp) nil))
+      ((or (fx> (fx+ p 4) end) (fx>= cnt 64)) nil)
+      (t
+       (let* ((et (rd16 s p))
+              (el (rd16 s (fx+ p 2)))
+              (b0 (fx+ p 4))
+              (nxt (fx+ b0 el)))
+         (cond
+           ((or (fx> nxt end) (has seen et)) nil)
+           ((fx= et 16)
+            (if (or (fx< el 4) (not (fx= (fx+ 2 (rd16 s b0)) el))) nil
+              (let ((al (byte s (fx+ b0 2))))
+                (if (not (fx= (fx+ (fx+ b0 3) al) nxt)) nil
+                  (scan-ee-exts s nxt end (put seen et t) (fx+ cnt 1) (sub s (fx+ b0 3) nxt) tp got-tp)))))
+           ((fx= et 57) (scan-ee-exts s nxt end (put seen et t) (fx+ cnt 1) alpn (sub s b0 nxt) t))
+           (t (scan-ee-exts s nxt end (put seen et t) (fx+ cnt 1) alpn tp got-tp)))))))
+
+  ;; Parse a standard RFC 8446 EncryptedExtensions body as (alpn . tp), or nil.
+  (def tls-parse-ee ((body str)) -> (? (pair str str))
+    (let ((n (len body)))
+      (if (fx< n 2) nil
+        (let ((extl (rd16 body 0)))
+          (if (not (fx= (fx+ 2 extl) n)) nil (scan-ee-exts body 2 n (map) 0 "" "" nil))))))
+
+  ;; Build a standard RFC 8446 Certificate message containing one X.509 DER certificate.
+  (def tls-build-cert ((cert-der str)) -> str
+    (let ((entry (cat (vec24 cert-der) (u16be 0))))
+      (w/hs-wrap 11 (cat (bytes-byte 0) (vec24 entry)))))
+
+  ;; Walk remaining RFC 8446 CertificateEntry items in body[p..end), verifying exact framing with no truncation.
+  (def- walk-cert-entries ((body str) (p i64) (end i64)) -> bool
+    (cond
+      ((fx= p end) t)
+      ((fx> (fx+ p 5) end) nil)
+      (t
+       (let* ((clen (w/rd24 body p))
+              (c1 (fx+ (fx+ p 3) clen)))
+         (if (or (fx= clen 0) (fx> (fx+ c1 2) end)) nil
+           (let* ((extl (rd16 body c1))
+                  (nxt (fx+ (fx+ c1 2) extl)))
+             (if (fx> nxt end) nil (walk-cert-entries body nxt end))))))))
+
+  ;; Parse a standard RFC 8446 Certificate body and return the leaf certificate's Ed25519 public key, or nil.
+  (def tls-parse-cert ((body str)) -> (? str)
+    (let ((n (len body)))
+      (if (fx< n 7) nil
+        (let* ((ctxl (byte body 0))
+               (p1 (fx+ 1 ctxl)))
+          (if (or (not (fx= ctxl 0)) (fx> (fx+ p1 6) n)) nil
+            (let* ((listl (w/rd24 body p1))
+                   (p2 (fx+ p1 3)))
+              (if (or (fx< listl 5) (not (fx= (fx+ p2 listl) n))) nil
+                (let* ((clen (w/rd24 body p2))
+                       (c0 (fx+ p2 3))
+                       (c1 (fx+ c0 clen)))
+                  (if (or (fx= clen 0) (fx> (fx+ c1 2) n)) nil
+                    (let* ((extl (rd16 body c1))
+                           (nxt (fx+ (fx+ c1 2) extl)))
+                      (if (or (fx> nxt n) (not (walk-cert-entries body nxt n))) nil
+                        (tls/acr-tls-cert-pubkey (sub body c0 c1)))))))))))))
+
+  ;; Build a standard RFC 8446 CertificateVerify for Ed25519 (signature scheme 0x0807).
+  (def tls-build-cv ((sig str)) -> str
+    (w/hs-wrap 15 (cat (u16be 2055) (vec16 sig))))
+
+  ;; Parse a standard RFC 8446 CertificateVerify body as (sig-scheme . sig-bytes), or nil.
+  (def tls-parse-cv ((body str)) -> (? (pair i64 str))
+    (let ((n (len body)))
+      (if (fx< n 4) nil
+        (let ((alg (rd16 body 0))
+              (sl (rd16 body 2)))
+          (if (not (fx= (fx+ 4 sl) n)) nil (cons alg (sub body 4 n))))))))

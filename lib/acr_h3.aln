@@ -128,14 +128,28 @@
   ;; 3. Field sections (RFC 9204 Section 4.5)
   ;; ==========================================================================
 
+  ;; Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss.
+  (def- enc-field-fast ((name str) (value str)) -> str
+    (cond
+      ((and (equal name ":method") (equal value "GET")) (bytes-byte 209))
+      ((and (equal name ":method") (equal value "POST")) (bytes-byte 212))
+      ((and (equal name ":scheme") (equal value "https")) (bytes-byte 215))
+      ((and (equal name ":status") (equal value "200")) (bytes-byte 217))
+      ((and (equal name ":path") (equal value "/")) (bytes-byte 193))
+      ((equal name ":path") (cat (bytes-byte 81) (qstr 0 7 value)))
+      ((and (equal name ":authority") (fx> (len value) 0)) (cat (bytes-byte 80) (qstr 0 7 value)))
+      (t "")))
+
   ;; Encode one field line: indexed (static) when exact, else literal with static name reference,
   ;; else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
   (def- enc-field ((ns (vec str)) (vs (vec str)) (name str) (value str)) -> str
-    (let ((exact (st-find ns vs name value t 0)))
-      (if (fx>= exact 0) (qpack-encode-int 192 6 exact)
-        (let ((ni (st-find ns vs name "" nil 0)))
-          (if (fx>= ni 0) (cat (qpack-encode-int 80 4 ni) (qstr 0 7 value))
-            (cat (qstr 32 3 name) (qstr 0 7 value)))))))
+    (let ((fast (enc-field-fast name value)))
+      (if (fx> (len fast) 0) fast
+        (let ((exact (st-find ns vs name value t 0)))
+          (if (fx>= exact 0) (qpack-encode-int 192 6 exact)
+            (let ((ni (st-find ns vs name "" nil 0)))
+              (if (fx>= ni 0) (cat (qpack-encode-int 80 4 ni) (qstr 0 7 value))
+                (cat (qstr 32 3 name) (qstr 0 7 value)))))))))
 
   ;; Encode field lines in order.
   (def- enc-fields ((ns (vec str)) (vs (vec str)) (fs (list (pair str str))) (acc (list str))) -> str

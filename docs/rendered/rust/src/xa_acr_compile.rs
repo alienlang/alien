@@ -1488,6 +1488,39 @@ fn xa_acr_lib_free_routines() -> Val {
                     vec![sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840]
                 ],
                 vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("ub"), sym("i64"), vec![sym("sym-addr"), "acr_udp_batch_cache"]],
+                        vec![sym("us"), sym("i64"), 0]
+                    ],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("us"), 4],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("up"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("xchg"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("ub"), vec![sym("shl"), sym("us"), 3]]],
+                                        0,
+                                        0
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), sym("up"), 0],
+                                vec![sym("call-void"), "rt_pal_munmap_raw", sym("up"), 65536]
+                            ]
+                        ],
+                        vec![sym("set!"), sym("us"), vec![sym("+"), sym("us"), 1]]
+                    ]
+                ],
+                vec![
                     sym("if"),
                     vec![sym("!="), sym("tbl"), 0],
                     vec![

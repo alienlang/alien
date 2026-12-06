@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 107 fns, 0 structs | 56 effectful]
+% [Alien pure view (erlang) | 111 fns, 0 structs | 60 effectful]
 -module(acr_net).
--export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0, acr_net_uring_shards/0]).
+-export([acr_monotonic_ns/0, acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp_listen_reuseport_opt/1, acr_tcp_listen_reuseport/1, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_tcp6_listen_reuseport_opt/1, acr_tcp6_listen_reuseport/1, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, udp_recv_batch/4, udp_send_batch/5, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2, acr_net_sendfile/5, acr_net_sendfile_with_head/6, acr_net_sendfile_status/6, acr_net_splice/4, acr_net_uring_probe/0, acr_net_uring_shards/0]).
 -export_type([fdport/0, udpdatagram/0, parseposval/0, dnsanswersres/0, dnsparsedresp/0, xferspec/0]).
 
 %% Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
@@ -180,6 +180,37 @@ a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs) ->
         nil
     ).
 
+%% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_batch) fd max-bytes max-count timeout-ms).
+%% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+% local
+% !caps: !io
+% -spec a___acr_rt_udp_recv_batch(integer(), integer(), integer(), integer()) -> list(udpdatagram()).
+a___acr_rt_udp_recv_batch(Fd, MaxBytes, MaxCount, TimeoutMs) ->
+    acr_net_hook_cond(
+        ((Fd >= 0) andalso (MaxBytes >= 0) andalso (MaxCount > 0) andalso (TimeoutMs >= -1)),
+        [["" | ["" | [0]]]],
+        nil
+    ).
+
+%% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_batch) fd host port pkts timeout-ms).
+%% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+% local
+% !caps: !io
+% -spec a___acr_rt_udp_send_batch(integer(), string(), integer(), list(string()), integer()) -> integer().
+a___acr_rt_udp_send_batch(Fd, Host, Port, Pkts, TimeoutMs) ->
+    _T = sys_time_ns(),
+    case ((_T =:= 0) orelse
+        (Fd < 0) orelse
+        (not is_list(Host)) orelse
+        (Port =< 0) orelse
+        (TimeoutMs < -1)) of
+        true -> -1;
+        false -> case (Pkts =:= nil orelse Pkts =:= []) of
+            true -> 0;
+            false -> 1
+        end
+    end.
+
 %% Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
@@ -283,6 +314,20 @@ acr_udp_send_to_opt(Fd, Host, Port, Data, TimeoutMs) ->
 % -spec acr_udp_recv_from_opt(integer(), integer(), integer()) -> udpdatagram() | nil.
 acr_udp_recv_from_opt(Fd, MaxBytes, TimeoutMs) ->
     a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs).
+
+%% Receive up to max-count (1..64) UDP datagrams in one recvmmsg(2) syscall (recvfrom fallback on non-Linux).
+%% Returns datagrams in arrival order as (list (list payload peer-ip peer-port)), or nil on timeout/error.
+% !caps: !io
+% -spec udp_recv_batch(integer(), integer(), integer(), integer()) -> list(udpdatagram()).
+udp_recv_batch(Fd, MaxBytes, MaxCount, TimeoutMs) ->
+    a___acr_rt_udp_recv_batch(Fd, MaxBytes, MaxCount, TimeoutMs).
+
+%% Send a list of UDP datagram payloads to host:port via sendmmsg(2) (sendto fallback on non-Linux).
+%% Returns the count of datagrams transmitted (>= 0), or -1 on invalid socket/address.
+% !caps: !io
+% -spec udp_send_batch(integer(), string(), integer(), list(string()), integer()) -> integer().
+udp_send_batch(Fd, Host, Port, Pkts, TimeoutMs) ->
+    a___acr_rt_udp_send_batch(Fd, Host, Port, Pkts, TimeoutMs).
 
 %% Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
 %% Returns (cons listener-fd bound-port) on success, or nil on error.
