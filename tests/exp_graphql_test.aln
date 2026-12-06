@@ -384,6 +384,25 @@
          (and (fx= (len errs) 1) (fx< (len (car errs)) 140)
            (fx>= (string-find (car errs) (cat "\"" (rep "x" 64) "...\" is never used.") 0) 0))))
       ((res/Err _) nil))
+    (match (g/gql-parse "query Q { a { b(x: $first) } c(y: $second) }")
+      ((res/Ok d)
+       (equal (g/gql-validate d)
+         (list "graphql: [NoUndefinedVariables] Variable \"$second\" is not defined by operation \"Q\"."
+               "graphql: [NoUndefinedVariables] Variable \"$first\" is not defined by operation \"Q\".")))
+      ((res/Err _) nil))
+    (match (g/gql-parse "query Q { a { b(x: $first) { d(z: $third) } } c(y: $second) }")
+      ((res/Ok d)
+       (equal (g/gql-validate d)
+         (list "graphql: [NoUndefinedVariables] Variable \"$second\" is not defined by operation \"Q\"."
+               "graphql: [NoUndefinedVariables] Variable \"$third\" is not defined by operation \"Q\"."
+               "graphql: [NoUndefinedVariables] Variable \"$first\" is not defined by operation \"Q\".")))
+      ((res/Err _) nil))
+    (match (g/gql-parse "query Q { ...F } fragment F on T { a { b(x: $first) } c(y: $second) }")
+      ((res/Ok d)
+       (equal (g/gql-validate d)
+         (list "graphql: [NoUndefinedVariables] Variable \"$second\" is not defined by operation \"Q\"."
+               "graphql: [NoUndefinedVariables] Variable \"$first\" is not defined by operation \"Q\".")))
+      ((res/Err _) nil))
     (match (g/gql-parse "{ a }") ((res/Ok d) (null (g/gql-validate d))) ((res/Err _) nil))))
 
 ;; Expanded depth, fields, aliases, directives and complexity, including exponential diamonds and cycles.
