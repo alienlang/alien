@@ -1,0 +1,194 @@
+#!/usr/bin/env alien-run
+;;; tests/db/opus_r42_storage_audit.aln -- Opus-4 round 42 audit regressions for the Tier 1/Tier 2 storage layer
+;;; (lib/exp/db/storage.aln, 88b88af7). Run with: build/alien-run tests/db/opus_r42_storage_audit.aln
+;;; 1. LOCK race: disk-db-close released its flock and then unlinked <dir>/LOCK, so an opener that had already opened
+;;;    the old inode won the lock while the next opener created a fresh LOCK file: two writers at once.
+;;; 2. Post-rename checkpoint failure: when the directory fsync failed after MANIFEST was renamed to epoch E+1,
+;;;    disk-db-checkpoint reported an error and every caller kept appending to wal.<E>, which a reopen ignores, so
+;;;    acknowledged commits vanished. Checked on the explicit and the automatic checkpoint paths.
+;;; 3. Tier 1 is documented as needing no fdatasync, directory fsync or kernel lock (and as supported on Apple), but
+;;;    it failed closed on the ENOSYS that the Apple PAL stubs return for flock and fsync, so it could not create or
+;;;    open a database there. The case reruns this script under `strace` with those syscalls failing with ENOSYS:
+;;;    Tier 1 must work and Tier 2 must still refuse.
+;;; Case 2 injects failures through permissions and prints [SKIP] under privileges that ignore them (root); case 3
+;;; prints [SKIP] when strace is missing or cannot trace.
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.storage :as stor)
+(import exp.sh :as sh)
+
+;; Prints a labelled failure; returns ok-p so checks chain with `and`.
+(def- r42-chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] opus_r42_storage_audit: " label)) nil)))
+
+;; Two-column table (id, v) used by every case.
+(def- r42-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "kv" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil ""))
+    nil 'wal))
+
+;; Row pk with value 10*pk.
+(def- r42-row ((pk i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt (fx* pk 10)))))
+
+;; Commits one transaction that puts row pk, creating the table first when mk-p holds.
+(def- r42-put ((ddb stor/DiskDb) (pk i64) (mk-p bool)) -> (stor/DiskTxnOut bool) (!fs !try)
+  (stor/disk-db-exec-txn-checked ddb
+    (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+      (match (if mk-p (st/db-txn-create-table tx (r42-schema)) (res/Ok tx))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx1)
+         (match (st/db-txn-put tx1 1 (r42-row pk))
+           ((res/Err e) (res/Err e))
+           ((res/Ok tx2) (res/Ok (cons tx2 t)))))))))
+
+;; True when the commit was acknowledged.
+(def- r42-acked-p ((out (stor/DiskTxnOut bool))) -> bool
+  (match out ((stor/DiskTxnOk _ _) t) (_ nil)))
+
+;; The handle a commit returned, acknowledged or not.
+(def- r42-out-db ((out (stor/DiskTxnOut bool))) -> stor/DiskDb
+  (match out ((stor/DiskTxnOk d _) d) ((stor/DiskTxnErr d _) d)))
+
+;; True when the committed snapshot of ddb holds row pk.
+(def- r42-has-p ((ddb stor/DiskDb) (pk i64)) -> bool
+  (match (st/db-snap-get (stor/diskdb-snap ddb) 1 pk) ((res/Ok _) t) (_ nil)))
+
+;; Case 1: B opened LOCK before A's disk-db-close and flocks it afterwards; C must then still be refused.
+(def- r42-lock-race ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let ((dir (cat root "/lock")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableWalBuffered) 1000 0)
+      ((res/Err _) (r42-chk "lock: create" nil))
+      ((res/Ok d0)
+       (let* ((bfd (fd-open (cat dir "/LOCK") 2 420))
+              (_a (stor/disk-db-close d0))
+              (blk (fd-flock bfd 6))
+              (c (stor/disk-db-open-mode dir 1000 0 (stor/DurableWalBuffered)))
+              (refused (match c ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+              (_c (match c ((res/Ok dc) (stor/disk-db-close dc)) (_ t)))
+              (_b (fd-close bfd))
+              (again (stor/disk-db-open-mode dir 1000 0 (stor/DurableWalBuffered)))
+              (again-ok (match again ((res/Ok da) (stor/disk-db-close da)) (_ nil))))
+         (and (r42-chk "lock: B opened LOCK" (>= bfd 0))
+              (r42-chk "lock: B locked the inode it opened" (= blk 0))
+              (r42-chk "lock: C refused while B holds the lock" refused)
+              (r42-chk "lock: reopen after B releases" again-ok)))))))
+
+;; Primary keys in acks that were acknowledged (cdr t) but are missing from ddb.
+(def- r42-lost ((ddb stor/DiskDb) (acks (list (pair i64 bool))) (acc (list i64))) -> (list i64)
+  (cond
+    ((null acks) (reverse acc))
+    ((and (cdr (car acks)) (not (r42-has-p ddb (car (car acks)))))
+     (r42-lost ddb (cdr acks) (cons (car (car acks)) acc)))
+    (t (r42-lost ddb (cdr acks) acc))))
+
+;; Reopens dir and checks that row 1 and every acknowledged row in acks survived and that the reopened writer works.
+(def- r42-reopen-check ((dir str) (mode stor/DurabilityMode) (tag str) (acks (list (pair i64 bool)))) -> bool
+    (!io !fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 1000 0 mode)
+    ((res/Err e) (r42-chk (cat tag ": reopen " (str e)) nil))
+    ((res/Ok dr)
+     (let* ((lost (r42-lost dr acks nil))
+            (w (r42-put dr 9 nil))
+            (_ (stor/disk-db-close (r42-out-db w))))
+       (and (r42-chk (cat tag ": row 1 survives") (r42-has-p dr 1))
+            (r42-chk (cat tag ": acknowledged rows survive reopen, lost pks " (str lost)) (null lost))
+            (r42-chk (cat tag ": reopened writer commits") (r42-acked-p w)))))))
+
+;; Case 2a: an explicit checkpoint whose directory fsync fails after the MANIFEST rename.
+(def- r42-ckpt-explicit ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((dir (cat root "/explicit")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+      ((res/Err _) (r42-chk "explicit: create" nil))
+      ((res/Ok d0)
+       (let ((r1 (r42-put d0 1 t)))
+         (if (not (r42-acked-p r1))
+           (r42-chk "explicit: first commit" nil)
+           (let* ((_m (sh/chmod "300" dir))
+                  (ck (stor/disk-db-checkpoint (r42-out-db r1)))
+                  (_r (sh/chmod "700" dir))
+                  (h (match ck ((res/Ok h2) h2) ((res/Err _) (r42-out-db r1))))
+                  (r2 (r42-put h 2 nil))
+                  (_ (stor/disk-db-close (r42-out-db r2))))
+             (r42-reopen-check dir (stor/DurableTier2Sync) "explicit"
+                               (list (cons 1 t) (cons 2 (r42-acked-p r2)))))))))))
+
+;; Case 2b: every commit auto-checkpoints; the first checkpoint fails after its rename, the next one before it.
+(def- r42-ckpt-auto ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((dir (cat root "/auto")))
+    (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 1)
+      ((res/Err _) (r42-chk "auto: create" nil))
+      ((res/Ok d0)
+       (let* ((_m (sh/chmod "300" dir))
+              (r1 (r42-put d0 1 t))
+              (_r (sh/chmod "700" dir))
+              (_ro (sh/chmod "444" (cat dir "/ckpt.2.adbc")))
+              (r2 (r42-put (r42-out-db r1) 2 nil))
+              (_ (stor/disk-db-close (r42-out-db r2)))
+              (_rw (sh/chmod "644" (cat dir "/ckpt.2.adbc"))))
+         (and (r42-chk "auto: first commit" (r42-acked-p r1))
+              (r42-reopen-check dir (stor/DurableTier2Sync) "auto"
+                                (list (cons 1 t) (cons 2 (r42-acked-p r2))))))))))
+
+;; True when permission bits do not stop this process from opening a write-only directory (root), which case 2 needs.
+(def- r42-privileged-p ((root str)) -> bool (!fs !fs-ro !try !exec)
+  (let* ((probe (cat root "/probe"))
+         (_d (sys-mkdir probe))
+         (ok (sh/chmod "300" probe))
+         (rc (fd-fsync-dir probe))
+         (_r (sh/chmod "700" probe)))
+    (or (not ok) (= rc 0))))
+
+;; Case 3 child (run under strace): Tier 1 creates, checkpoints, reopens and commits; Tier 2 refuses to create.
+(def- r42-enosys-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((_ (sys-mkdir dir))
+         (t1 (cat dir "/t1"))
+         (ok1 (match (stor/disk-db-create t1 "0123456789abcdef" (stor/DurableWalBuffered) 1000 1)
+                ((res/Err e) (r42-chk (cat "enosys: Tier 1 create " (str e)) nil))
+                ((res/Ok d0)
+                 (let* ((r1 (r42-put d0 1 t))
+                        (r2 (r42-put (r42-out-db r1) 2 nil))
+                        (ep (stor/diskdb-epoch (r42-out-db r2)))
+                        (_ (stor/disk-db-close (r42-out-db r2))))
+                   (and (r42-chk "enosys: Tier 1 commits" (and (r42-acked-p r1) (r42-acked-p r2)))
+                        (r42-chk (cat "enosys: Tier 1 checkpoints, epoch " (str ep)) (= ep 3))
+                        (r42-reopen-check t1 (stor/DurableWalBuffered) "enosys" (list (cons 1 t) (cons 2 t))))))))
+         (ok2 (match (stor/disk-db-create (cat dir "/t2") "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
+                ((res/Ok d) (let ((_ (stor/disk-db-close d))) (r42-chk "enosys: Tier 2 create must fail closed" nil)))
+                ((res/Err _) t))))
+    (if (and ok1 ok2) (progn (print "opus_r42 enosys child ok") 0) 1)))
+
+;; Case 3 parent: reruns this compiled script under strace with the Apple PAL ENOSYS stubs simulated.
+(def- r42-enosys ((root str)) -> bool (!io !fs-ro !exec)
+  (let* ((strace "/usr/bin/strace")
+         (self (car (sys-argv)))
+         (inj (list "-f" "-o" "/dev/null" "-e" "inject=flock,fsync,fdatasync,pread64,pwrite64,ftruncate:error=ENOSYS"))
+         (probe (if (and (not (null (sys-stat strace))) (not (null (sys-stat self))))
+                  (car (sys-exec (list strace "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" "/bin/true") ""))
+                  1)))
+    (if (not (= probe 0))
+      (progn (print "[SKIP] opus_r42_storage_audit case 3: strace not found or cannot trace") t)
+      (let* ((r (sys-exec (append (list strace) inj (list self "--enosys-child" (cat root "/enosys"))) ""))
+             (out (cat (nth 1 r) (nth 2 r))))
+        (r42-chk (cat "enosys: Tier 1 works and Tier 2 refuses without flock/fsync: " out)
+                 (and (= (car r) 0) (>= (string-find out "opus_r42 enosys child ok" 0) 0)))))))
+
+;; Runs every case in a private scratch directory (or the case 3 child) and returns the process exit code.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (and (not (null args)) (equal (car args) "--enosys-child") (not (null (cdr args))))
+      (r42-enosys-child (car (cdr args)))
+      (let ((ok (sh/with-temp-dir "alien_r42_stor"
+                  (lambda ((root str)) -> bool
+                    (let* ((c1 (r42-lock-race root))
+                           (priv (r42-privileged-p root))
+                           (c2 (if priv
+                                 (progn (print "[SKIP] opus_r42_storage_audit case 2: permission bits are not enforced") t)
+                                 (let* ((a (r42-ckpt-explicit root)) (b (r42-ckpt-auto root))) (and a b))))
+                           (c3 (r42-enosys root)))
+                      (and c1 c2 c3))))))
+        (if ok
+          (progn (print "[PASS] opus_r42_storage_audit: LOCK exclusion, post-rename checkpoint fencing, Tier 1 ENOSYS") 0)
+          (progn (print "[FAIL] opus_r42_storage_audit") 1))))))

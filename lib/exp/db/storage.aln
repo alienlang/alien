@@ -119,14 +119,17 @@
     (st/make-dbengine (st/dbengine-snap eng) (st/dbengine-history eng) (st/dbengine-min-retained-tx eng)
                       (st/dbengine-leases eng) (st/dbengine-next-lease-id eng) t (st/dbengine-max-mem-rows eng)))
 
-  ;; Acquire an exclusive non-blocking flock on <dir>/LOCK, returning lock-fd or DbErr.
-  (def- open-lock-fd ((dir str)) -> (res/Result i64 dbt/DbErr) (!fs)
+  ;; Acquire an exclusive non-blocking flock on <dir>/LOCK, returning lock-fd or DbErr. Only Tier 2 needs the kernel
+  ;; lock: Tier 1 documents externally enforced single-writer ownership, so where flock is missing (ENOSYS, the Apple
+  ;; and Windows PAL stubs) it keeps the unlocked fd instead of failing every create and open.
+  (def- open-lock-fd ((dir str) (mode DurabilityMode)) -> (res/Result i64 dbt/DbErr) (!fs)
     (let ((fd (fd-open (pjoin dir "LOCK") 6 420)))
       (if (< fd 0)
         (res/Err (dbt/DbErrIo (cat "lock open failed: " dir ": errno=" (str (fx* fd -1)))))
         (let ((lk (fd-flock fd 6)))
           (cond
             ((= lk 0) (res/Ok fd))
+            ((and (= lk -38) (not (tier2-p mode))) (res/Ok fd))
             ((= lk -11) (let ((_ (fd-close fd))) (res/Err (dbt/DbErrConflict (cat "database locked: " dir)))))
             (t (let ((_ (fd-close fd))) (res/Err (dbt/DbErrIo (cat "flock failed: errno=" (str (fx* lk -1))))))))))))
 
@@ -137,7 +140,7 @@
         (res/Err (dbt/DbErrIo (cat "wal open failed: " path ": errno=" (str (fx* fd -1)))))
         (res/Ok fd))))
 
-  ;; Close a persistent WAL fd if open.
+  ;; Close a persistent WAL or lock fd if open.
   (def- close-wal-fd ((fd i64)) -> i64 (!fs)
     (if (< fd 0) 0 (fd-close fd)))
 
@@ -162,6 +165,15 @@
         (res/Err (dbt/DbErrIo (cat "fsync-dir failed: " dir ": errno=" (str (fx* rc -1)))))
         (res/Ok t))))
 
+  ;; True for the Tier 2 (real fdatasync) durability mode.
+  (def- tier2-p ((mode DurabilityMode)) -> bool
+    (match mode (DurableTier2Sync t) (_ nil)))
+
+  ;; Fsync the database directory in Tier 2 only. Tier 1 is documented as process-crash safe with no fdatasync or
+  ;; directory fsync, so it neither pays for one nor fails where fsync is missing (ENOSYS on Apple).
+  (def- mode-fsync-dir ((mode DurabilityMode) (dir str)) -> (res/Result bool dbt/DbErr) (!fs)
+    (if (tier2-p mode) (safe-fsync-dir dir) (res/Ok t)))
+
   ;; Rebuild the DiskDb struct with updated fields.
   (def- ddb-with ((ddb DiskDb) (eng st/DbEngine) (ep i64) (wb i64) (wfd i64)) -> DiskDb
     (make-diskdb (diskdb-dir ddb) (diskdb-mode ddb) ep wb
@@ -179,7 +191,7 @@
            (if (and (vecp exists) (eq (vec-ref exists 0) 'ok) (not (null (vec-ref exists 1))))
              (res/Err (dbt/DbErrConflict (cat "database already exists at: " dir)))
              (let ((_ (ensure-dir dir)))
-               (match (open-lock-fd dir)
+               (match (open-lock-fd dir mode)
                  ((res/Err e) (res/Err e))
                  ((res/Ok lkfd)
                   (let* ((snap0 (st/dbengine-snap eng0))
@@ -205,7 +217,7 @@
                                       (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
                                         ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
                                         ((res/Ok _)
-                                         (match (safe-fsync-dir dir)
+                                         (match (mode-fsync-dir mode dir)
                                            ((res/Err e) (let ((_ (fd-close lkfd))) (res/Err e)))
                                            ((res/Ok _)
                                             (match (match mode (DurableMemory (res/Ok (NO-FD))) (_ (open-wal-fd (wal-path dir 1))))
@@ -213,52 +225,58 @@
                                               ((res/Ok wfd)
                                                (res/Ok (make-diskdb dir mode 1 36 ckpt-thresh eng0 ctbl wfd lkfd))))))))))))))))))))))))))))))
 
-;; Execute crash-safe checkpoint + epoch handover E -> E+1 on host filesystem.
+;; Encode the E+1 checkpoint, WAL header and manifest and write ckpt.<E+1>, wal.<E+1> and MANIFEST.tmp (durably in
+;; Tier 2). MANIFEST still names epoch E whenever this returns an error.
+(def- ckpt-stage ((ddb DiskDb) (new-ep i64)) -> (res/Result bool dbt/DbErr) (!fs !try)
+  (let* ((dir (diskdb-dir ddb))
+         (snap (diskdb-snap ddb))
+         (uuid (st/dbsnap-db-uuid snap))
+         (dmode (diskdb-mode ddb)))
+    (match (wal/ckpt-encode snap new-ep)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ck-bs)
+       (match (wal/wal-header-encode uuid new-ep)
+         ((res/Err e) (res/Err e))
+         ((res/Ok wh-bs)
+          (match (wal/manifest-encode (wal/make-manifest uuid new-ep (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok m-bs)
+             (match (mode-write dmode (ckpt-path dir new-ep) ck-bs)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (match (mode-write dmode (wal-path dir new-ep) wh-bs)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _) (mode-write dmode (pjoin dir "MANIFEST.tmp") m-bs)))))))))))))
+
+;; Execute crash-safe checkpoint + epoch handover E -> E+1 on host filesystem. An error leaves MANIFEST at E and ddb
+;; usable. A failure after the MANIFEST rename cannot be undone, so the result is a FENCED handle at E+1 (writes
+;; refused until reopen, epoch E files kept for crash recovery), never an error that would leave callers appending
+;; acknowledged commits to wal.<E>, which recovery no longer reads.
 (def disk-db-checkpoint ((ddb DiskDb)) -> (res/Result DiskDb dbt/DbErr) (!fs !try)
   (match (diskdb-mode ddb)
     (DurableMemory (res/Ok ddb))
     (_
      (let* ((dir (diskdb-dir ddb))
             (old-ep (diskdb-epoch ddb))
-            (new-ep (fx+ old-ep 1))
-            (snap (diskdb-snap ddb))
-            (m2 (wal/make-manifest (st/dbsnap-db-uuid snap) new-ep
-                                   (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap)))
-            (dmode (diskdb-mode ddb)))
-       (match (wal/ckpt-encode snap new-ep)
+            (new-ep (fx+ old-ep 1)))
+       (match (ckpt-stage ddb new-ep)
          ((res/Err e) (res/Err e))
-         ((res/Ok ck-bs)
-          (match (wal/wal-header-encode (st/dbsnap-db-uuid snap) new-ep)
+         ((res/Ok _)
+          (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
             ((res/Err e) (res/Err e))
-            ((res/Ok wh-bs)
-             (match (wal/manifest-encode m2)
-               ((res/Err e) (res/Err e))
-               ((res/Ok m-bs)
-                (match (mode-write dmode (ckpt-path dir new-ep) ck-bs)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok _)
-                   (match (mode-write dmode (wal-path dir new-ep) wh-bs)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok _)
-                      (match (mode-write dmode (pjoin dir "MANIFEST.tmp") m-bs)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok _)
-                         (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok _)
-                            (match (safe-fsync-dir dir)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok _)
-                               (match (match dmode (DurableMemory (res/Ok (NO-FD))) (_ (open-wal-fd (wal-path dir new-ep))))
-                                 ((res/Err e) (res/Err e))
-                                 ((res/Ok new-wfd)
-                                  ;; Close old WAL fd only after new one is open and manifest committed.
-                                  (let* ((_ (close-wal-fd (diskdb-wal-fd ddb)))
-                                         (_1 (try-unlink (ckpt-path dir old-ep)))
-                                         (_2 (try-unlink (wal-path dir old-ep))))
-                                    (res/Ok (make-diskdb dir dmode new-ep 36
-                                                         (diskdb-ckpt-thresh ddb) (diskdb-engine ddb)
-                                                         (diskdb-crc-tbl ddb) new-wfd (diskdb-lock-fd ddb))))))))))))))))))))))))))
+            ((res/Ok _)
+             (match (match (mode-fsync-dir (diskdb-mode ddb) dir)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok _) (open-wal-fd (wal-path dir new-ep))))
+               ((res/Ok new-wfd)
+                ;; Close old WAL fd only after new one is open and manifest committed.
+                (let* ((_ (close-wal-fd (diskdb-wal-fd ddb)))
+                       (_1 (try-unlink (ckpt-path dir old-ep)))
+                       (_2 (try-unlink (wal-path dir old-ep))))
+                  (res/Ok (ddb-with ddb (diskdb-engine ddb) new-ep 36 new-wfd))))
+               ((res/Err _)
+                (let ((_ (close-wal-fd (diskdb-wal-fd ddb))))
+                  (res/Ok (ddb-with ddb (fence-engine (diskdb-engine ddb)) new-ep 36 (NO-FD))))))))))))))
 
 ;; Open and recover an existing database, auto-rolling epoch E -> E+1 if a torn tail was discarded.
 (def disk-db-open ((dir str) (max-rows i64) (ckpt-thresh i64))
@@ -304,7 +322,7 @@
   ;; Open with lock + WAL fd for Tier 1/Tier 2 durability.
   (def- open-mode-locked ((dir str) (max-rows i64) (ckpt-thresh i64) (mode DurabilityMode))
       -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
-    (match (open-lock-fd dir)
+    (match (open-lock-fd dir mode)
       ((res/Err e) (res/Err e))
       ((res/Ok lkfd)
        (match (recover-manifest dir max-rows)
@@ -461,10 +479,9 @@
                ((res/Ok ddb2) (DiskTxnOk ddb2 (reverse acc))))
              (DiskTxnOk ddb1 (reverse acc))))))))
 
-  ;; Cleanly close a database handle, closing WAL fd, lock fd, and removing the advisory LOCK file.
+  ;; Cleanly close a database handle, closing its WAL fd and lock fd. <dir>/LOCK is never unlinked: removing it after the
+  ;; flock is released would let an opener holding the old inode lock it while the next opener creates a fresh LOCK.
   (def disk-db-close ((ddb DiskDb)) -> bool (!fs !try)
     (let ((_ (close-wal-fd (diskdb-wal-fd ddb)))
-          (_lk (if (>= (diskdb-lock-fd ddb) 0) (fd-close (diskdb-lock-fd ddb)) 0)))
-      (match (diskdb-mode ddb)
-        (DurableMemory t)
-        (_ (try-unlink (pjoin (diskdb-dir ddb) "LOCK")))))))
+          (_lk (close-wal-fd (diskdb-lock-fd ddb))))
+      t)))
