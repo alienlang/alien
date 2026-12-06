@@ -239,7 +239,7 @@
            (if (null fp) nil
              (let* ((lfd (car fp)) (port (cdr fp)) (me (self))
                     (_ (spawn tls-scram-srv-actor (list lfd cert key me)))
-                    (c0 (tls/acr-tls-connect "127.0.0.1" port 4000))
+                    (c0 (tls/acr-tls-connect-insecure "127.0.0.1" port 4000))
                     (ok-cli
                       (if (null c0) nil
                         (let* ((r1 (tls/acr-tls-read c0 3000))

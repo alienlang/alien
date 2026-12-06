@@ -214,7 +214,7 @@ func xaeDispatchPureTail(bname any, argVals any, genv any) any {
 	case alSym("ffi-ptr-null?"):
 		p := xaeExpectInt(xaeArity1(argVals, "ffi-ptr-null?"), "ffi-ptr-null?")
 		return (p == 0)
-	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-copy-at"), alSym("ffi-scan-copy-json-str"), alSym("ffi-parse-i64-to"), alSym("ffi-parse-f64-to"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"):
+	case alSym("ffi-ptr-add"), alSym("ffi-read-bytes"), alSym("ffi-write-bytes"), alSym("ffi-read-str"), alSym("ffi-read-cstr"), alSym("ffi-read-i64"), alSym("ffi-write-i64"), alSym("ffi-read-f64"), alSym("ffi-write-f64"), alSym("ffi-find-json-special"), alSym("ffi-skip-json-ws"), alSym("ffi-read-u8"), alSym("ffi-write-u8"), alSym("ffi-memcpy"), alSym("ffi-memset"), alSym("ffi-span-eq"), alSym("ffi-copy-at"), alSym("ffi-scan-copy-json-str"), alSym("ffi-parse-i64-to"), alSym("ffi-parse-f64-to"), alSym("ffi-read-f64-vec"), alSym("ffi-read-f64-vec-into!"), alSym("ffi-write-f64-vec"), alSym("ffi-read-i64-vec"), alSym("ffi-write-i64-vec"), alSym("ffi-f64-dot-ptr"), alSym("ffi-f64-dot-norm-ptr"), alSym("ffi-alloc-buf"), alSym("ffi-free-buf"), alSym("ffi-secret-alloc"), alSym("ffi-zeroize!"):
 		return xaeRaise(alCat("FFI error: cannot execute foreign memory builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
 	case alSym("sys-fd-read-ptr"), alSym("sys-fd-read-exact-ptr"), alSym("sys-fd-write-ptr"), alSym("sys-fd-read-bytes"), alSym("sys-fd-write-bytes"):
 		return xaeRaise(alCat("IO error: cannot execute raw-fd I/O builtin '", alStr(bname), "' in alien-eval interpreter (compile with --out-obj)"))
@@ -743,7 +743,7 @@ func xaeDispatchBuiltin(bname any, argVals any, genv any) any {
 		return xaeBForce(argVals, genv)
 	case alSym("strbuf-new"), alSym("strbuf-len"), alSym("strbuf-push-byte!"), alSym("strbuf-push-str!"), alSym("strbuf-push-slice!"), alSym("strbuf-push-i64!"), alSym("strbuf-push-backref!"), alSym("strbuf-to-str"), alSym("strbuf-clear!"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"):
 		return xaeDispatchStrbuf(bname, argVals, genv)
-	case alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("write-stdout"), alSym("append-file"), alSym("read-line"), alSym("bytes-write-file"), alSym("spawn"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("f64"), alSym("f64->int"), alSym("int"), alSym("string-to-number"), alSym("f64->str"), alSym("f64sqrt"), alSym("f64-vec-from-list"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-sum"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vec-sum"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("bytes-i64-at"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("f64-vec-make"), alSym("vec-make"), alSym("sha256"), alSym("hmac-sha256"):
+	case alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("write-stdout"), alSym("append-file"), alSym("read-line"), alSym("bytes-write-file"), alSym("spawn"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("f64"), alSym("f64->int"), alSym("int"), alSym("string-to-number"), alSym("f64->str"), alSym("f64sqrt"), alSym("f64-vec-from-list"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-sum"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vec-sum"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("bytes-i64-at"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("f64-vec-make"), alSym("vec-make"), alSym("f64->bits"), alSym("bits->f64"), alSym("sha256"), alSym("hmac-sha256"):
 		if (xaeGenvTryDepth(genv) > 0) {
 			return xaeDispatchLeaf(bname, argVals, genv)
 		} else {
@@ -1065,6 +1065,8 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("ffi-f64-dot-norm-ptr"),
 			alSym("ffi-alloc-buf"),
 			alSym("ffi-free-buf"),
+			alSym("ffi-secret-alloc"),
+			alSym("ffi-zeroize!"),
 			alSym("sys-fd-read-ptr"),
 			alSym("sys-fd-read-exact-ptr"),
 			alSym("sys-fd-write-ptr"),
@@ -1174,6 +1176,8 @@ func xaeMakePureEnv() []any {
 			alSym("ffi-f64-dot-norm-ptr"),
 			alSym("ffi-alloc-buf"),
 			alSym("ffi-free-buf"),
+			alSym("ffi-secret-alloc"),
+			alSym("ffi-zeroize!"),
 			alSym("sys-fd-read-ptr"),
 			alSym("sys-fd-read-exact-ptr"),
 			alSym("sys-fd-write-ptr"),

@@ -16,7 +16,7 @@
           base64-encode base64-decode
           base64url-encode base64url-decode
           base64url-nopad-encode base64url-nopad-decode
-          sha256 sha256-hex
+          sha256 sha256-hex sha256-chunks
           sha512 sha512-hex
           hmac-sha256 hmac-sha256-hex
           hmac-sha512 hmac-sha512-hex
@@ -27,7 +27,7 @@
           chacha20-poly1305-seal chacha20-poly1305-open
           chacha20-poly1305-seal-span chacha20-poly1305-open-span
           x25519 x25519-base
-          ed25519-public-key ed25519-sign ed25519-verify)
+          ed25519-public-key ed25519-sign ed25519-verify ed25519-point-status)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Constant-time comparison, low-level byte helpers and strict codecs
@@ -628,6 +628,28 @@
            ((ctx !i64-vec) (sha256-ctx-set-state ctx st))
            ((ctx !i64-vec) (sha256-compress-blocks msg 0 full-end k ctx)))
       (sha256-compress-blocks tail 0 (len tail) k ctx)))
+
+  ;; Stream complete blocks and carry at most one partial block between input chunks.
+  (def- sha256-chunks-loop ((chunks (list str)) (pending str) (prefix i64)
+                            (k i64-vec) (ctx !i64-vec)) -> str
+    (if (null chunks)
+      (let* ((pad (sha256-final-pad pending 0 (len pending) (fx+ prefix (len pending))))
+             ((ctx !i64-vec) (sha256-compress-blocks pad 0 (len pad) k ctx)))
+        (sha256-words-to-bytes (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3)
+          (at ctx 4) (at ctx 5) (at ctx 6) (at ctx 7)))
+      (let* ((chunk (car chunks)) (n (len chunk)) (carry (len pending))
+             (take (if (fx= carry 0) 0 (fx- 64 carry))))
+        (if (fx< n take)
+          (sha256-chunks-loop (cdr chunks) (cat pending chunk) prefix k ctx)
+          (let* (((ctx !i64-vec) (if (fx= take 0) ctx (sha256-compress-block (cat pending (sub chunk 0 take)) 0 k ctx)))
+                 (end (fx- n (fxand (fx- n take) 63)))
+                 ((ctx !i64-vec) (sha256-compress-blocks chunk take end k ctx)))
+            (sha256-chunks-loop (cdr chunks) (sub chunk end n)
+              (fx+ prefix (fx+ carry end)) k ctx))))))
+
+  ;; Hash discontiguous chunks using the portable scalar compressor without concatenating the input.
+  (def sha256-chunks ((chunks (list str))) -> str
+    (sha256-chunks-loop chunks "" 0 (sha256-k) (sha256-ctx-set-state (i64-vec-make 72 0) (sha256-iv))))
 
   ;; Compute the raw 32-byte digest with the runtime's hardware dispatch and scalar fallback.
   (def sha256 ((msg str)) -> str
@@ -1468,6 +1490,14 @@
     (let ((q (ed-double (ed-double (ed-double p)))))
       (and (fp-eq (edpoint-x q) (fp-small 0))
            (fp-eq (edpoint-y q) (edpoint-z q)))))
+
+  ;; Separate canonicality and torsion from signature-equation failure.
+  (def- ed-decoded-point-status ((p (? EdPoint))) -> sym
+    (cond ((null p) 'invalid) ((ed-small-order-p p) 'small-order) (t 'valid)))
+
+  ;; Classify a public RFC 8032 point encoding; valid excludes pure torsion, not mixed-order points.
+  (def ed25519-point-status ((wire str)) -> sym
+    (if (fx= (len wire) 32) (ed-decoded-point-status (ed-decode-point wire)) 'invalid))
 
   ;; Compare two extended Ed25519 points projectively without field inversions.
   (def- ed-point-eq ((a EdPoint) (b EdPoint)) -> bool

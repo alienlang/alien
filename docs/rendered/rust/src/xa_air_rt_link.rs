@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -170,10 +170,27 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_10 = xa_sb_put("rt_lib_run_init_on_tc", vec!["rt_lib_run_init_on_tc", None, 1], __th_9);
     let __th_11 = xa_sb_put("xa_init_program", vec!["xa_init_program", None, 0], __th_10);
     let __th_12 = xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11);
-    xa_sb_put("rt_crc32c_hw", vec!["rt_crc32c_hw", None, 3], __th_12)
+    let __th_13 = xa_sb_put("rt_crc32c_hw", vec!["rt_crc32c_hw", None, 3], __th_12);
+    let __th_14 = xa_sb_put("rt_aead_hw_probe", vec!["rt_aead_hw_probe", None, 1], __th_13);
+    let __th_15 = xa_sb_put("rt_aead_aes128_ecb_hw", vec!["rt_aead_aes128_ecb_hw", None, 1], __th_14);
+    let __th_16 = xa_sb_put("rt_aead_aes128_gcm_hw", vec!["rt_aead_aes128_gcm_hw", None, 1], __th_15);
+    xa_sb_put("rt_aead_chacha20_avx2", vec!["rt_aead_chacha20_avx2", None, 1], __th_16)
 }
 
-/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets.
+/// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+pub fn xa_air_rt_target_x64_sysv_p(target: Val) -> Val {
+    if stringp(target) {
+        if al_truthy(&(string_eq_at(target, 0, "x86-64"))) {
+            (!al_truthy(&(xa_air_rt_target_windows_p(target))))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs.
 pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
     if al_truthy(&(xa_air_rt_target_windows_p(target))) {
         let data_list = vec![
@@ -192,6 +209,7 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_air_rt_core_routines(),
             xa_air_rt_w1n_routines(),
             xa_air_rt_w1d_routines(),
+            xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1s_routines(),
             xa_air_rt_w1f_routines(),
             xa_air_rt_w1u_routines(),
@@ -203,6 +221,8 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
         let dlist = xa_air_rt_flatten_data(data_list, None);
         let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
         xa_append_fast(dlist, routines)
+    } else if (!al_truthy(&(xa_air_rt_target_x64_sysv_p(target)))) {
+        xa_append_fast(xa_air_rt_full_merged_forms(), xa_air_rt_w1d_aead_nonx64_stubs())
     } else {
         xa_air_rt_full_merged_forms()
     }
@@ -543,6 +563,8 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["ffi_f64_dot_norm_ptr", 3, "rt_ffi_f64_dot_norm_ptr"],
         vec!["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
         vec!["ffi_free_buf", 2, "rt_ffi_free_buf"],
+        vec!["ffi_secret_alloc", 1, "rt_ffi_secret_alloc"],
+        vec!["ffi_zeroize", 2, "rt_ffi_zeroize"],
         vec!["sys_fd_read_ptr", 3],
         vec!["sys_fd_read_exact_ptr", 3],
         vec!["sys_fd_write_ptr", 3],
@@ -637,8 +659,15 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["bytes_xxh32", 4],
         vec!["bytes_xxh64", 4],
         vec!["bytes_xxh64_low", 4],
+        vec!["bytes_aes128_ecb_block", 2],
+        vec!["bytes_aes128_gcm_seal", 4],
+        vec!["bytes_aes128_gcm_open", 4],
+        vec!["bytes_chacha20_poly1305_seal", 4],
+        vec!["bytes_chacha20_poly1305_open", 4],
         vec!["strbuf_push_f64", 2],
-        vec!["strbuf_push_f32", 2]
+        vec!["strbuf_push_f32", 2],
+        vec!["f64_to_bits", 1],
+        vec!["bits_to_f64", 1]
     ], m3);
     m4
 }
@@ -1266,6 +1295,18 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
             } else if ((hd == "xa-s-byte-at") || (hd == "xa-s-load-u64") || (hd == "xa-s-byte-put")) {
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
+            } else if ((hd == "xa-s-load-w") || (hd == "xa-s-put-w")) {
+                let mode = xa_air_rt_kw_str(nth(3, form));
+                let w = nth(1, form);
+                let args_rem = tail(tail(tail(tail(form))));
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(args_rem, rem), target, bclo_tbl, if ((mode == "none") && ((hd == "xa-s-load-w") || (w == 8))) {
+                    acc
+                } else {
+                    cons("rt_prim_oob", acc)
+                })
+            } else if (hd == "xa-s-call-leaf") {
+                let nm = xa_air_rt_lbl_str(nth(1, form));
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (if stringp(nm) { cons(nm, acc) } else { acc }))
             } else if (hd == "trap") {
                 let kind = xa_air_rt_kw_str(nth(1, form));
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons((if (kind == "user") { "rt_b_error" } else { xa_air_rt_trap_label(kind) }), acc))
@@ -1514,10 +1555,9 @@ pub fn xa_air_rt_shaken_mod_from_refs_opts(target: Val, u_refs: Val, extra_roots
     cons(xa_air_mk_mod("xa_rt_full", nth(0, raw), fns, vec!["privileged"]), nth(3, raw))
 }
 
-/// Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
-/// lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
-pub fn xa_air_rt_full_raw_and_lbl_map() -> Val {
-    let forms = xa_air_rt_full_merged_forms();
+/// Split the target's complete runtime without lowering it, including its platform-specific stubs.
+pub fn xa_air_rt_full_raw_and_lbl_map_for(target: Val) -> Val {
+    let forms = xa_air_rt_full_merged_forms_for(target);
     let sigs = xa_air_rt_scan_mod_sigs(forms, xa_air_rt_default_sigs());
     let dr = xa_air_rt_split_mod_items(forms, None, None);
     vec![
@@ -1526,6 +1566,11 @@ pub fn xa_air_rt_full_raw_and_lbl_map() -> Val {
         sigs,
         xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(forms, HashMap::new()))
     ]
+}
+
+/// Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
+pub fn xa_air_rt_full_raw_and_lbl_map() -> Val {
+    xa_air_rt_full_raw_and_lbl_map_for("x86-64")
 }
 
 /// Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
@@ -1980,6 +2025,10 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_sb_longjmp",
         "rt_sha256_blocks_shani",
         "rt_crc32c_hw",
+        "rt_aead_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_chacha20_avx2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",
@@ -2303,21 +2352,7 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
         cons(concat("a64 full verify failed: ", (nth(1, va64)).to_string()), e0)
     };
     let lmap = xa_air_rt_full_fn_lbl_map();
-    let lowered_lmap = {
-        let __th_1 = xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(m_x64), HashMap::new());
-        let __th_2 = xa_sb_put("rt_gc_entry", vec!["rt_gc_entry", None, 0], __th_1);
-        let __th_3 = xa_sb_put("rt_call_clo", vec!["rt_call_clo", None, 3], __th_2);
-        let __th_4 = xa_sb_put("rt_call_clo_vec", vec!["rt_call_clo_vec", None, 2], __th_3);
-        let __th_5 = xa_sb_put("rt_b_xa_try", vec!["rt_b_xa_try", None, 1], __th_4);
-        let __th_6 = xa_sb_put("rt_unwind_return", vec!["rt_unwind_return", None, 1], __th_5);
-        let __th_7 = xa_sb_put("rt_clone_thread", vec!["rt_clone_thread", None, 4], __th_6);
-        let __th_8 = xa_sb_put("rt_jit_invoke_tramp", vec!["rt_jit_invoke_tramp", None, 7], __th_7);
-        let __th_9 = xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8);
-        let __th_10 = xa_sb_put("rt_lib_run_init_on_tc", vec!["rt_lib_run_init_on_tc", None, 1], __th_9);
-        let __th_11 = xa_sb_put("xa_init_program", vec!["xa_init_program", None, 0], __th_10);
-        let __th_12 = xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_11);
-        xa_sb_put("rt_crc32c_hw", vec!["rt_crc32c_hw", None, 3], __th_12)
-    };
+    let lowered_lmap = xa_air_rt_add_tramp_lbls(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(m_x64), HashMap::new()));
     let e2 = if ((lmap == lowered_lmap) &&
             (tail(xa_sb_get("rt_b_sha256", lmap)) == vec!["rt_b_sha256", None, 1]) &&
             (tail(xa_sb_get("rt_b_hmac_sha256", lmap)) == vec!["rt_b_hmac_sha256", None, 2]) &&
@@ -2328,7 +2363,11 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
             (tail(xa_sb_get("rt_jit_invoke_tramp", lmap)) == vec!["rt_jit_invoke_tramp", None, 7]) &&
             (tail(xa_sb_get("rt_call_clo_vec", lmap)) == vec!["rt_call_clo_vec", None, 2]) &&
             (tail(xa_sb_get("rt_lib_run_init_on_tc", lmap)) == vec!["rt_lib_run_init_on_tc", None, 1]) &&
-            (tail(xa_sb_get("xa_init_program", lmap)) == vec!["xa_init_program", None, 0])) {
+            (tail(xa_sb_get("xa_init_program", lmap)) == vec!["xa_init_program", None, 0]) &&
+            (tail(xa_sb_get("rt_aead_hw_probe", lmap)) == vec!["rt_aead_hw_probe", None, 1]) &&
+            (tail(xa_sb_get("rt_aead_aes128_ecb_hw", lmap)) == vec!["rt_aead_aes128_ecb_hw", None, 1]) &&
+            (tail(xa_sb_get("rt_aead_aes128_gcm_hw", lmap)) == vec!["rt_aead_aes128_gcm_hw", None, 1]) &&
+            (tail(xa_sb_get("rt_aead_chacha20_avx2", lmap)) == vec!["rt_aead_chacha20_avx2", None, 1])) {
         e1
     } else {
         cons("full fn-lbl-map check failed", e1)

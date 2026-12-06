@@ -559,7 +559,8 @@ pub fn xa_xao_run_base_waves(forms: Val, base_mset: Val, start_id: Val, pass_num
                 hasauth,
                 authcounts,
                 pre_mset,
-                None
+                None,
+                xa_umac_mres_table(forms, ready, pre_mset)
             );
             let mac_fns = head(cr_macs);
             let forms2 = (if al_truthy(&(hasauth)) { xa_mod_update_privmeta(forms, tail(cr_macs), None) } else { forms });
@@ -2637,7 +2638,8 @@ pub fn xa_air_lower_src_l_text(src: Val) -> Val {
 }
 
 /// Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
-/// jump table as `(jtbl-lbl tgt1 tgt2 ...)` with deduplicated target labels in emission order.
+/// jump table as `(jtbl-lbl slot0 slot1 ...)` preserving every slot in `.data` emission order (including duplicates)
+/// so `alien-ir-verify` derives exact table span from the slot manifest length.
 pub fn xa_dump_air_mir_extract_jtbls(cur: Val, stop_tail: Val, tgts: Val, tseen: Val, acc: Val) -> Val {
     if (cur.is_none() || al_eq(cur, stop_tail)) {
         acc
@@ -2646,11 +2648,7 @@ pub fn xa_dump_air_mir_extract_jtbls(cur: Val, stop_tail: Val, tgts: Val, tseen:
         let op = (if (pairp(it) && numberp(head(it))) { head(it) } else { -1 });
         if ((op == 47) && pairp(tail(it)) && stringp(nth(1, it))) {
             let tgt = nth(1, it);
-            if tseen.contains_key(tgt) {
-                xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, tgts, tseen, acc)
-            } else {
-                xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, cons(tgt, tgts), map_put(tseen, tgt, true), acc)
-            }
+            xa_dump_air_mir_extract_jtbls(tail(cur), stop_tail, cons(tgt, tgts), tseen, acc)
         } else if ((op == 0) &&
             pairp(tail(it)) &&
             stringp(nth(1, it)) &&

@@ -1,25 +1,25 @@
-% [Alien pure view (erlang) | 149 fns, 3 structs | 57 effectful]
+% [Alien pure view (erlang) | 169 fns, 3 structs | 67 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_read/2, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 
-%% Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite, the ALPN protocol
-%% ("" for none), the authenticated peer leaf DER ("" when none), and ciphertext read ahead past the last record
-%% (unread bytes of rbuf from offset roff).
--record(tlsconnmeta, {update_owed, cipher, alpn, peer_cert, rbuf, roff}).
+%% Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
+%% single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket).
+-record(tlsconnmeta, {update_owed, cipher, alpn, peer_cert, rbuf, roff, epoch, lane, resumed, res_secret, ticket, ticket_scope, ticket_epoch}).
 
-%% Opaque application traffic state; use only the latest returned state for each socket. It keeps
+%% Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
 %% both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
 %% interface: lib/acr_http.aln, lib/acr_grpc*.aln and tests match all 11 positions to read fd.
 %% The handshake reads exact records, so a fresh connection holds no read-ahead; acr-tls-read keeps what it reads
-%% ahead in the metadata. lib/acr_grpc_tls.aln splits a connection without its metadata, which lib/acr_grpc.aln does
-%% right after the handshake; a split after acr-tls-read would drop read-ahead and fail closed on the next record.
+%% ahead in the metadata. lib/acr_grpc_tls.aln splits a connection only through the one-shot acr-tls-handoff and
+%% carries acr-tls-read-ahead into its reader.
 -record(tlsconnection, {fd, client, c_key, c_iv, s_key, s_iv, c_seq, s_seq, c_secret, s_secret, meta}).
 
 %% Server handshake profile: certificate chain, signing key and kind ('ed25519 or 'p256), ALPN protocols in
 %% server preference order, client trust anchors (non-empty requests a client certificate), whether a
-%% client certificate is mandatory, and an optional single permitted suite (0 accepts the client's order).
--record(tlsservercfg, {chain, key, key_kind, alpn, client_roots, require_client, cipher_pref}).
+%% client certificate is mandatory, optional single permitted suite, enabled key exchange groups
+%% (X25519MLKEM768 then X25519 by default), and optional session ticket key/lifetime.
+-record(tlsservercfg, {chain, key, key_kind, alpn, client_roots, require_client, cipher_pref, groups, ticket_key, ticket_lifetime}).
 
 % module acr_tls
 
@@ -39,32 +39,30 @@ acr_tls_parse_pem(Pem) ->
 acr_tls_load_system_ca() ->
     pem_load_system_ca().
 
-%% Read a fresh Linux CSPRNG UUID; do not substitute a predictable fallback on failure.
-% local
-% !caps: !fs-ro
-% -spec random_uuid() -> string().
-random_uuid() ->
-    U = read_file("/proc/sys/kernel/random/uuid"),
-    case (al_len(U) =:= 37) of
-        true -> U;
-        false -> error("Could not read kernel random UUID")
-    end.
-
-%% Hash independent kernel UUIDs so a 32-byte seed is not limited to one UUID's 122 random bits.
+%% 32 fresh bytes straight from the OS CSPRNG (getrandom / arc4random_buf / BCryptGenRandom via the runtime PAL),
+%% with no userspace pool to duplicate across fork; sys-random-bytes raises instead of returning short output.
 % local
 % !caps: !fs-ro
 % -spec random32() -> string().
 random32() ->
-    sha256((random_uuid() ++ random_uuid() ++ random_uuid())).
+    R = sys_random_bytes(32),
+    case (al_len(R) =:= 32) of
+        true -> R;
+        false -> error("acr_tls: OS CSPRNG returned short output")
+    end.
 
-%% Two independent 32-byte secrets (an ephemeral X25519 key and a hello random) expanded with HKDF from one
-%% random32 seed, so a handshake reads the kernel UUID source three times instead of six.
+%% Independent handshake secrets expanded with HKDF from one OS CSPRNG random32 seed:
+%% an ephemeral X25519 key, a hello random, and 64 bytes of ML-KEM randomness.
 % local
 % !caps: !fs-ro
-% -spec random32_pair() -> {string(), string()}.
-random32_pair() ->
+% -spec tls_rand_set() -> {string(), string(), string()}.
+tls_rand_set() ->
     Seed = random32(),
-    al_cons(hkdf_expand_label_impl(Seed, "alien key share", "", 32), hkdf_expand_label_impl(Seed, "alien hello random", "", 32)).
+    al_vec([
+        hkdf_expand_label_impl(Seed, "alien key share", "", 32),
+        hkdf_expand_label_impl(Seed, "alien hello random", "", 32),
+        hkdf_expand_label_impl(Seed, "alien mlkem seed", "", 64)
+    ]).
 
 %% Return the RFC 7748 raw value, possibly zero. TLS must reject zero before deriving keys.
 % -spec x25519_scalarmult(string(), string()) -> string().
@@ -361,212 +359,22 @@ poly1305_mac(Key, Msg) ->
         false -> poly1305_run(Key, Msg, al_len(Msg), nil, nil)
     end.
 
-%% RFC 8439 2.8 tag over pad16(aad) || pad16(ct[0..ct-len)) || len(aad) || len(ct), absorbing every part
-%% in place instead of first concatenating the whole construction.
-% local
-% -spec aead_tag(string(), string(), string(), integer()) -> string().
-aead_tag(PolyKey, Aad, Ct, CtLen) ->
-    poly1305_run(
-        PolyKey,
-        Aad,
-        al_len(Aad),
-        [al_cons(Ct, CtLen), al_cons((bytes_u64(al_len(Aad)) ++ bytes_u64(CtLen)), 16)],
-        true
-    ).
-
-%% AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag.
+%% AEAD ChaCha20-Poly1305 encrypt: returns ciphertext || 16-byte tag (HW AVX2 + native Poly1305).
 % -spec aead_encrypt(string(), string(), string(), string()) -> string().
 aead_encrypt(Key, Nonce, Aad, Plaintext) ->
-    PolyKey = al_sub(chacha20_block(Key, 0, Nonce), 0, 32),
-    Ct = chacha20_encrypt(Key, 1, Nonce, Plaintext),
-    (Ct ++ aead_tag(PolyKey, Aad, Ct, al_len(Ct))).
+    case (not al_truthy(chacha20_inputs_ok(Key, 1, Nonce, al_len(Plaintext)))) of
+        true -> error("ChaCha20-Poly1305 requires a 32-byte key and a 12-byte nonce");
+        false -> bytes_chacha20_poly1305_seal(Key, Nonce, Aad, Plaintext)
+    end.
 
-%% AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on tag mismatch. The tag is checked in constant
-%% time over the ciphertext prefix in place, before any plaintext is produced.
+%% AEAD ChaCha20-Poly1305 decrypt: returns plaintext or nil on malformed input or tag mismatch.
 % -spec aead_decrypt(string(), string(), string(), string()) -> string() | nil.
 aead_decrypt(Key, Nonce, Aad, CiphertextTag) ->
     Total = al_len(CiphertextTag),
     case ((Total < 16) orelse (not al_truthy(chacha20_inputs_ok(Key, 1, Nonce, al_wrap((Total - 16)))))) of
         true -> nil;
-        false ->
-            CtLen = al_wrap((Total - 16)),
-            PolyKey = al_sub(chacha20_block(Key, 0, Nonce), 0, 32),
-            Expected = aead_tag(PolyKey, Aad, CiphertextTag, CtLen),
-            case al_truthy(bytes_ct_eq(al_sub(CiphertextTag, CtLen, Total), Expected)) of
-                true -> chacha20_stream(Key, 1, Nonce, CiphertextTag, 0, CtLen, nil);
-                false -> nil
-            end
+        false -> bytes_chacha20_poly1305_open(Key, Nonce, Aad, CiphertextTag)
     end.
-
-%% Reverse the byte order of a 32-bit word, converting between little-endian loads and GHASH lanes.
-% local
-% -spec bswap32(integer()) -> integer().
-bswap32(V) ->
-    ((al_wrap(((V band 255) bsl 24)) bor al_wrap(((V band 65280) bsl 8))) bor (((V bsr 8) band 65280) bor (V bsr 24))).
-
-%% XOR two 16-byte blocks in four 32-bit lanes.
-% local
-% -spec block16_xor(string(), string()) -> string().
-block16_xor(A, B) ->
-    (bytes_u32((bytes_u32_at(A, 0) bxor bytes_u32_at(B, 0))) ++ bytes_u32((bytes_u32_at(A, 4) bxor bytes_u32_at(B, 4))) ++ bytes_u32((bytes_u32_at(A, 8) bxor bytes_u32_at(B, 8))) ++ bytes_u32((bytes_u32_at(A, 12) bxor bytes_u32_at(B, 12)))).
-
-%% Carry-less 32x16-bit product (48 bits) of x (split into 3 bit classes mod 3) and y. Branch-free.
-% local
-% -spec clmul_32x16(integer(), integer(), integer(), integer()) -> integer().
-clmul_32x16(Xa, Xb, Xc, Y) ->
-    Ya = (Y band 37449),
-    Yb = (Y band 9362),
-    Yc = (Y band 18724),
-    (((((al_wrap((Xa * Ya)) bxor al_wrap((Xb * Yc))) bxor al_wrap((Xc * Yb))) band 40210710958665) bor (((al_wrap((Xa * Yb)) bxor al_wrap((Xb * Ya))) bxor al_wrap((Xc * Yc))) band 80421421917330)) bor (((al_wrap((Xa * Yc)) bxor al_wrap((Xb * Yb))) bxor al_wrap((Xc * Ya))) band 160842843834660)).
-
-%% Right shift of a 128-bit value by s, for the word whose next higher word is hi.
-% local
-% -spec shr128_word(integer(), integer(), integer()) -> integer().
-shr128_word(Hi, Lo, S) ->
-    (((Lo bsr (S band 63)) bor al_wrap((Hi bsl (al_wrap((32 - S)) band 63)))) band 4294967295).
-
-%% Emit branch-free Karatsuba GF(2^128) multiplication of (y xor block) * h into z0..z3, then evaluate body.
-% @macro
-ghash_karatsuba_step(Data, Off, Y0, Y1, Y2, Y3, H0, H1, H2, H3, Body) ->
-    Psym = fun(Pfx, Name) -> al_sym((Pfx ++ Name)) end,
-    Clmul32 = fun(Pfx_1, XExpr, YExpr, Out0, Out1, Acc) -> Vx = Psym(Pfx_1, "_x"),
-        Vy = Psym(Pfx_1, "_y"),
-        Xa = Psym(Pfx_1, "_xa"),
-        Xb = Psym(Pfx_1, "_xb"),
-        Xc = Psym(Pfx_1, "_xc"),
-        Rl = Psym(Pfx_1, "_rl"),
-        Rh = Psym(Pfx_1, "_rh"),
-        [[Out1, [fxxor, [fxshr, Rh, 16], [fxshr, Rl, 32]]] | [[Out0, [fxand, [fxxor, Rl, [fxshl, Rh, 16]], 4294967295]] | [[Rh, ['clmul-32x16', Xa, Xb, Xc, [fxshr, Vy, 16]]] | [[Rl, ['clmul-32x16', Xa, Xb, Xc, [fxand, Vy, 65535]]] | [[Xc, [fxand, Vx, 613566756]] | [[Xb, [fxand, Vx, 2454267026]] | [[Xa, [fxand, Vx, 1227133513]] | [[Vy, YExpr] | al_cons([Vx, XExpr], Acc)]]]]]]]] end,
-    Clmul64 = fun(Pfx_2, U1E, U0E, V1E, V0E, Acc_1) -> U1 = Psym(Pfx_2, "_u1"),
-        U0 = Psym(Pfx_2, "_u0"),
-        V1 = Psym(Pfx_2, "_v1"),
-        V0 = Psym(Pfx_2, "_v0"),
-        L0 = Psym(Pfx_2, "_l0"),
-        L1 = Psym(Pfx_2, "_l1"),
-        Hh0 = Psym(Pfx_2, "_h0"),
-        Hh1 = Psym(Pfx_2, "_h1"),
-        M0 = Psym(Pfx_2, "_m0"),
-        M1 = Psym(Pfx_2, "_m1"),
-        Acc0 = [[V0, V0E] | [[V1, V1E] | [[U0, U0E] | al_cons([U1, U1E], Acc_1)]]],
-        Acc1 = Clmul32((Pfx_2 ++ "_l"), U0, V0, L0, L1, Acc0),
-        Acc2 = Clmul32((Pfx_2 ++ "_h"), U1, V1, Hh0, Hh1, Acc1),
-        Acc3 = Clmul32((Pfx_2 ++ "_m"), [fxxor, U0, U1], [fxxor, V0, V1], M0, M1, Acc2),
-        [[Psym(Pfx_2, "0"), L0] | [[Psym(Pfx_2, "1"), [fxxor, L1, [fxxor, M0, [fxxor, L0, Hh0]]]] | [[Psym(Pfx_2, "2"), [fxxor, Hh0, [fxxor, M1, [fxxor, L1, Hh1]]]] | al_cons([Psym(Pfx_2, "3"), Hh1], Acc3)]]] end,
-    Init = [
-        [a3, [fxxor, Y3, [bswap32, ['bytes-u32-at', Data, ['fx+', Off, 12]]]]],
-        [a2, [fxxor, Y2, [bswap32, ['bytes-u32-at', Data, ['fx+', Off, 8]]]]],
-        [a1, [fxxor, Y1, [bswap32, ['bytes-u32-at', Data, ['fx+', Off, 4]]]]],
-        [a0, [fxxor, Y0, [bswap32, ['bytes-u32-at', Data, Off]]]]
-    ],
-    AfterMuls = Clmul64("pm", [fxxor, a0, a2], [fxxor, a1, a3], [fxxor, H0, H2], [fxxor, H1, H3], Clmul64("ph", a0, a1, H0, H1, Clmul64("pl", a2, a3, H2, H3, Init))),
-    ShrMix = fun(Hi, Lo) -> [
-            fxxor,
-            [fxxor, Lo, ['shr128-word', Hi, Lo, 1]],
-            [fxxor, ['shr128-word', Hi, Lo, 2], ['shr128-word', Hi, Lo, 7]]
-        ] end,
-    ReduceBnds = [
-        [p2, [fxxor, pl2, [fxxor, pm0, [fxxor, pl0, ph0]]]],
-        [p3, [fxxor, pl3, [fxxor, pm1, [fxxor, pl1, ph1]]]],
-        [p4, [fxxor, ph0, [fxxor, pm2, [fxxor, pl2, ph2]]]],
-        [p5, [fxxor, ph1, [fxxor, pm3, [fxxor, pl3, ph3]]]],
-        [d0, [fxand, [fxshl, pl0, 1], 4294967295]],
-        [d1, [fxand, [fxor, [fxshl, pl1, 1], [fxshr, pl0, 31]], 4294967295]],
-        [d2, [fxand, [fxor, [fxshl, p2, 1], [fxshr, pl1, 31]], 4294967295]],
-        [d3, [fxand, [fxor, [fxshl, p3, 1], [fxshr, p2, 31]], 4294967295]],
-        [e3, [fxand, [fxxor, [fxxor, [fxshl, d0, 31], [fxshl, d0, 30]], [fxshl, d0, 25]], 4294967295]],
-        [f0, [fxxor, [fxxor, e3, [fxshr, e3, 1]], [fxxor, [fxshr, e3, 2], [fxshr, e3, 7]]]],
-        [
-            z0,
-            [
-                fxxor,
-                [fxxor, [fxand, [fxor, [fxshl, ph3, 1], [fxshr, ph2, 31]], 4294967295], f0],
-                [fxxor, [fxxor, d3, [fxshr, d3, 1]], [fxxor, [fxshr, d3, 2], [fxshr, d3, 7]]]
-            ]
-        ],
-        [z1, [fxxor, [fxand, [fxor, [fxshl, ph2, 1], [fxshr, p5, 31]], 4294967295], ShrMix(d3, d2)]],
-        [z2, [fxxor, [fxand, [fxor, [fxshl, p5, 1], [fxshr, p4, 31]], 4294967295], ShrMix(d2, d1)]],
-        [z3, [fxxor, [fxand, [fxor, [fxshl, p4, 1], [fxshr, p3, 31]], 4294967295], ShrMix(d1, d0)]]
-    ],
-    ['let*', (lists:reverse(AfterMuls) ++ ReduceBnds), Body].
-
-%% Absorb data[off..end), then each (bytes . end) segment, into the GHASH state y0..y3 with hash subkey
-%% h0..h3, using branch-free table-free Karatsuba carry-less multiplication unrolled at compile time.
-% local
-% -spec ghash_loop(string(), integer(), integer(), list({string(), integer()}), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> string().
-ghash_loop(Data, Off, End, Segs, H0, H1, H2, H3, Y0, Y1, Y2, Y3) ->
-    Rem = al_wrap((End - Off)),
-    case (Rem >= 16) of
-        true -> ghash_karatsuba_step(
-            Data,
-            Off,
-            Y0,
-            Y1,
-            Y2,
-            Y3,
-            H0,
-            H1,
-            H2,
-            H3,
-            ghash_loop(Data, al_wrap((Off + 16)), End, Segs, H0, H1, H2, H3, z0, z1, z2, z3)
-        );
-        false -> case (Rem > 0) of
-            true -> ghash_loop(
-                (al_sub(Data, Off, End) ++ zero_bytes(al_wrap((16 - Rem)))),
-                0,
-                16,
-                Segs,
-                H0,
-                H1,
-                H2,
-                H3,
-                Y0,
-                Y1,
-                Y2,
-                Y3
-            );
-            false -> case (Segs =:= nil orelse Segs =:= []) of
-                true -> (bytes_u32(bswap32(Y0)) ++ bytes_u32(bswap32(Y1)) ++ bytes_u32(bswap32(Y2)) ++ bytes_u32(bswap32(Y3)));
-                false -> Seg = al_car(Segs),
-                ghash_loop(al_car(Seg), 0, al_cdr(Seg), al_cdr(Segs), H0, H1, H2, H3, Y0, Y1, Y2, Y3)
-            end
-        end
-    end.
-
-%% Encode a byte length as the 64-bit big-endian bit count used by the GHASH length block.
-% local
-% -spec ghash_bit_length(integer()) -> string().
-ghash_bit_length(N) ->
-    (bytes_u32_be((N bsr 29)) ++ bytes_u32_be((al_wrap((N bsl 3)) band 4294967295))).
-
-%% GHASH_H(A, C) over the AAD, the ciphertext prefix ct[0..ct-len) and their bit lengths.
-% local
-% -spec ghash(string(), string(), string(), integer()) -> string().
-ghash(H, Aad, Ct, CtLen) ->
-    ghash_loop(
-        Aad,
-        0,
-        al_len(Aad),
-        [al_cons(Ct, CtLen), al_cons((ghash_bit_length(al_len(Aad)) ++ ghash_bit_length(CtLen)), 16)],
-        bswap32(bytes_u32_at(H, 0)),
-        bswap32(bytes_u32_at(H, 4)),
-        bswap32(bytes_u32_at(H, 8)),
-        bswap32(bytes_u32_at(H, 12)),
-        0,
-        0,
-        0,
-        0
-    ).
-
-%% Tag for ciphertext ct[0..ct-len): GHASH_H xor E(K, J0) with H = E(K, 0^128) and J0 = nonce||1 for
-%% 96-bit nonces. Both blocks come from the table-free bitsliced cipher (exp.crypto_aes_ct).
-% local
-% -spec aes_gcm_tag(list(integer()), string(), string(), string(), integer()) -> string().
-aes_gcm_tag(Ks, Nonce, Aad, Ct, CtLen) ->
-    Z = zero_bytes(16),
-    block16_xor(
-        ghash(aes_ct_encrypt_block(Ks, Z), Aad, Ct, CtLen),
-        aes_ct_gcm_ctr(Ks, Nonce, 1, Z, 0, 16)
-    ).
 
 %% Inputs inside SP 800-38D limits: 16-byte key, 12-byte nonce, plaintext under 2^32-2 blocks.
 % local
@@ -577,31 +385,29 @@ aes_gcm_inputs_ok(Key, Nonce, N) ->
         (N >= 0) andalso
         (N =< 68719476704)).
 
-%% AES-128-GCM encrypt: returns ciphertext || 16-byte tag; errors on a bad key or nonce length.
+%% FIPS 197 AES-128 single-block encrypt (16-byte key, 16-byte block -> 16-byte output; QUIC header protection).
+% -spec aes128_ecb_block(string(), string()) -> string().
+aes128_ecb_block(Key, Block) ->
+    case ((not (al_len(Key) =:= 16)) orelse (not (al_len(Block) =:= 16))) of
+        true -> error("AES-128-ECB requires 16-byte key and block");
+        false -> bytes_aes128_ecb_block(Key, Block)
+    end.
+
+%% AES-128-GCM encrypt: returns ciphertext || 16-byte tag (HW AES-NI + PCLMULQDQ when available).
 % -spec aes128_gcm_encrypt(string(), string(), string(), string()) -> string().
 aes128_gcm_encrypt(Key, Nonce, Aad, Plaintext) ->
     case (not al_truthy(aes_gcm_inputs_ok(Key, Nonce, al_len(Plaintext)))) of
         true -> error("AES-128-GCM requires a 16-byte key and a 12-byte nonce");
-        false ->
-            Ks = aes_ct_key_schedule(Key),
-            Ct = aes_ct_gcm_ctr(Ks, Nonce, 2, Plaintext, 0, al_len(Plaintext)),
-            (Ct ++ aes_gcm_tag(Ks, Nonce, Aad, Ct, al_len(Ct)))
+        false -> bytes_aes128_gcm_seal(Key, Nonce, Aad, Plaintext)
     end.
 
-%% AES-128-GCM decrypt: returns plaintext, or nil on malformed input or a tag mismatch (checked in
-%% constant time over the ciphertext prefix in place, before any plaintext is produced).
+%% AES-128-GCM decrypt: returns plaintext, or nil on malformed input or tag mismatch.
 % -spec aes128_gcm_decrypt(string(), string(), string(), string()) -> string() | nil.
 aes128_gcm_decrypt(Key, Nonce, Aad, CiphertextTag) ->
     Total = al_len(CiphertextTag),
     case ((Total < 16) orelse (not al_truthy(aes_gcm_inputs_ok(Key, Nonce, al_wrap((Total - 16)))))) of
         true -> nil;
-        false ->
-            CtLen = al_wrap((Total - 16)),
-            Ks = aes_ct_key_schedule(Key),
-            case al_truthy(bytes_ct_eq(al_sub(CiphertextTag, CtLen, Total), aes_gcm_tag(Ks, Nonce, Aad, CiphertextTag, CtLen))) of
-                true -> aes_ct_gcm_ctr(Ks, Nonce, 2, CiphertextTag, 0, CtLen);
-                false -> nil
-            end
+        false -> bytes_aes128_gcm_open(Key, Nonce, Aad, CiphertextTag)
     end.
 
 %% Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305.
@@ -1024,7 +830,7 @@ acr_tls_self_signed_cert() ->
     Cert = der_seq((Tbs ++ SigAlg ++ der_bitstring(Sig))),
     al_cons(Cert, Seed).
 
-make_tlsconnmeta(UpdateOwed, Cipher, Alpn, PeerCert, Rbuf, Roff) -> #tlsconnmeta{update_owed = UpdateOwed, cipher = Cipher, alpn = Alpn, peer_cert = PeerCert, rbuf = Rbuf, roff = Roff}.
+make_tlsconnmeta(UpdateOwed, Cipher, Alpn, PeerCert, Rbuf, Roff, Epoch, Lane, Resumed, ResSecret, Ticket, TicketScope, TicketEpoch) -> #tlsconnmeta{update_owed = UpdateOwed, cipher = Cipher, alpn = Alpn, peer_cert = PeerCert, rbuf = Rbuf, roff = Roff, epoch = Epoch, lane = Lane, resumed = Resumed, res_secret = ResSecret, ticket = Ticket, ticket_scope = TicketScope, ticket_epoch = TicketEpoch}.
 tlsconnmeta_p(X) -> is_record(X, tlsconnmeta).
 tlsconnmeta_update_owed(#tlsconnmeta{update_owed = Val}) -> Val.
 tlsconnmeta_with_update_owed(Rec, Val) -> Rec#tlsconnmeta{update_owed = Val}.
@@ -1038,6 +844,20 @@ tlsconnmeta_rbuf(#tlsconnmeta{rbuf = Val}) -> Val.
 tlsconnmeta_with_rbuf(Rec, Val) -> Rec#tlsconnmeta{rbuf = Val}.
 tlsconnmeta_roff(#tlsconnmeta{roff = Val}) -> Val.
 tlsconnmeta_with_roff(Rec, Val) -> Rec#tlsconnmeta{roff = Val}.
+tlsconnmeta_epoch(#tlsconnmeta{epoch = Val}) -> Val.
+tlsconnmeta_with_epoch(Rec, Val) -> Rec#tlsconnmeta{epoch = Val}.
+tlsconnmeta_lane(#tlsconnmeta{lane = Val}) -> Val.
+tlsconnmeta_with_lane(Rec, Val) -> Rec#tlsconnmeta{lane = Val}.
+tlsconnmeta_resumed(#tlsconnmeta{resumed = Val}) -> Val.
+tlsconnmeta_with_resumed(Rec, Val) -> Rec#tlsconnmeta{resumed = Val}.
+tlsconnmeta_res_secret(#tlsconnmeta{res_secret = Val}) -> Val.
+tlsconnmeta_with_res_secret(Rec, Val) -> Rec#tlsconnmeta{res_secret = Val}.
+tlsconnmeta_ticket(#tlsconnmeta{ticket = Val}) -> Val.
+tlsconnmeta_with_ticket(Rec, Val) -> Rec#tlsconnmeta{ticket = Val}.
+tlsconnmeta_ticket_scope(#tlsconnmeta{ticket_scope = Val}) -> Val.
+tlsconnmeta_with_ticket_scope(Rec, Val) -> Rec#tlsconnmeta{ticket_scope = Val}.
+tlsconnmeta_ticket_epoch(#tlsconnmeta{ticket_epoch = Val}) -> Val.
+tlsconnmeta_with_ticket_epoch(Rec, Val) -> Rec#tlsconnmeta{ticket_epoch = Val}.
 
 make_tlsconnection(Fd, Client, CKey, CIv, SKey, SIv, CSeq, SSeq, CSecret, SSecret, Meta) -> #tlsconnection{fd = Fd, client = Client, c_key = CKey, c_iv = CIv, s_key = SKey, s_iv = SIv, c_seq = CSeq, s_seq = SSeq, c_secret = CSecret, s_secret = SSecret, meta = Meta}.
 tlsconnection_p(X) -> is_record(X, tlsconnection).
@@ -1064,7 +884,7 @@ tlsconnection_with_s_secret(Rec, Val) -> Rec#tlsconnection{s_secret = Val}.
 tlsconnection_meta(#tlsconnection{meta = Val}) -> Val.
 tlsconnection_with_meta(Rec, Val) -> Rec#tlsconnection{meta = Val}.
 
-make_tlsservercfg(Chain, Key, KeyKind, Alpn, ClientRoots, RequireClient, CipherPref) -> #tlsservercfg{chain = Chain, key = Key, key_kind = KeyKind, alpn = Alpn, client_roots = ClientRoots, require_client = RequireClient, cipher_pref = CipherPref}.
+make_tlsservercfg(Chain, Key, KeyKind, Alpn, ClientRoots, RequireClient, CipherPref, Groups, TicketKey, TicketLifetime) -> #tlsservercfg{chain = Chain, key = Key, key_kind = KeyKind, alpn = Alpn, client_roots = ClientRoots, require_client = RequireClient, cipher_pref = CipherPref, groups = Groups, ticket_key = TicketKey, ticket_lifetime = TicketLifetime}.
 tlsservercfg_p(X) -> is_record(X, tlsservercfg).
 tlsservercfg_chain(#tlsservercfg{chain = Val}) -> Val.
 tlsservercfg_with_chain(Rec, Val) -> Rec#tlsservercfg{chain = Val}.
@@ -1080,19 +900,35 @@ tlsservercfg_require_client(#tlsservercfg{require_client = Val}) -> Val.
 tlsservercfg_with_require_client(Rec, Val) -> Rec#tlsservercfg{require_client = Val}.
 tlsservercfg_cipher_pref(#tlsservercfg{cipher_pref = Val}) -> Val.
 tlsservercfg_with_cipher_pref(Rec, Val) -> Rec#tlsservercfg{cipher_pref = Val}.
+tlsservercfg_groups(#tlsservercfg{groups = Val}) -> Val.
+tlsservercfg_with_groups(Rec, Val) -> Rec#tlsservercfg{groups = Val}.
+tlsservercfg_ticket_key(#tlsservercfg{ticket_key = Val}) -> Val.
+tlsservercfg_with_ticket_key(Rec, Val) -> Rec#tlsservercfg{ticket_key = Val}.
+tlsservercfg_ticket_lifetime(#tlsservercfg{ticket_lifetime = Val}) -> Val.
+tlsservercfg_with_ticket_lifetime(Rec, Val) -> Rec#tlsservercfg{ticket_lifetime = Val}.
 
-%% Encrypt a bounded TLSInnerPlaintext and authenticate the exact outer header.
+%% Seal one bounded TLSInnerPlaintext under (key, iv XOR seq), authenticating the exact outer header; nil once seq
+%% is exhausted or body exceeds 16 KiB. Sealing is pure: the owner of seq writes the record at most once.
 % local
-% !caps: !io
-% -spec tls_write_enc(integer(), string(), string(), word64(), integer(), string()) -> integer() | nil.
-tls_write_enc(Fd, Key, Iv, Seq, Ct, Body) ->
+% -spec tls_seal(string(), string(), word64(), integer(), string()) -> string() | nil.
+tls_seal(Key, Iv, Seq, Ct, Body) ->
     case ((not al_truthy(tls_seq_ok(Seq))) orelse (al_len(Body) > 16384)) of
         true -> nil;
         false ->
             Inner = (Body ++ bytes_byte(Ct)),
             Aad = tls_header(23, al_wrap((al_len(Inner) + 16))),
-            Encrypted = tls_aead_encrypt(Key, tls_nonce(Iv, Seq), Aad, Inner),
-            acr_tcp_write(Fd, (Aad ++ Encrypted), 10000)
+            (Aad ++ tls_aead_encrypt(Key, tls_nonce(Iv, Seq), Aad, Inner))
+    end.
+
+%% Seal and write one handshake-epoch record.
+% local
+% !caps: !io
+% -spec tls_write_enc(integer(), string(), string(), word64(), integer(), string()) -> integer() | nil.
+tls_write_enc(Fd, Key, Iv, Seq, Ct, Body) ->
+    Rec = tls_seal(Key, Iv, Seq, Ct, Body),
+    case (Rec =:= nil orelse Rec =:= []) of
+        true -> nil;
+        false -> acr_tcp_write(Fd, Rec, 10000)
     end.
 
 %% Authenticate and decode one encrypted record, including its exact wire header.
@@ -1285,7 +1121,15 @@ acr_tls_self_check() ->
                                                                                                                                                                                                 true ->
                                                                                                                                                                                                     case al_truthy(tls_cert_msg_self_check()) of
                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                            case al_truthy(tls_aes_alpn_self_check()) of true -> x509_self_check(); false -> nil end;
+                                                                                                                                                                                                            case al_truthy(tls_aes_alpn_self_check()) of
+                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                    case al_truthy(x509_self_check()) of
+                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                            case al_truthy(tls_kex_self_check()) of true -> tls_limit_self_check(); false -> nil end;
+                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end;
                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                     end;
                                                                                                                                                                                                 false -> nil
@@ -1440,17 +1284,59 @@ tls_build_cv(Key, Kind, Th, Client) ->
             (bytes_byte(15) ++ bytes_u24_be(al_len(Body)) ++ Body)
     end.
 
-%% Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
-%% Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
-%% timeout-ms bounds the TCP connect and the whole handshake together, not each record read.
+%% Bind cached tickets to the endpoint, reference identity, groups, and credentials.
+% local
+% -spec tls_client_ticket_scope(string(), integer(), tlsclientcfg()) -> string().
+tls_client_ticket_scope(Host, Port, Cfg) ->
+    sha256(
+        ("alien-tls13-client-scope-v1" ++ sha256(Host) ++ sha256(al_str(Port)) ++ sha256(tlsclientcfg_sni(Cfg)) ++ sha256(tlsclientcfg_pin(Cfg)) ++ sha256(tlsclientcfg_ca_pem(Cfg)) ++ sha256(tlsclientcfg_key(Cfg)) ++ sha256(tls_alpn_wire(tlsclientcfg_alpn(Cfg), nil)) ++ sha256(tls_build_cert(tlsclientcfg_cert_chain(Cfg))) ++ sha256(
+            case al_truthy(tlsclientcfg_insecure(Cfg)) of
+                true -> "1";
+                false -> "0"
+            end
+        ) ++ sha256(format_sexp(tlsclientcfg_groups(Cfg))))
+    ).
+
+%% Install the wall-clock anchor once, leaving application reads in the !io capability.
+% local
+% -spec tls_client_install_ticket_context(tlsconnection(), string(), integer()) -> tlsconnection().
+tls_client_install_ticket_context(C, Scope, Epoch) ->
+    Meta = tlsconnmeta_with_ticket_scope(tlsconnection_meta(C), Scope),
+    tlsconnection_with_meta(C, tlsconnmeta_with_ticket_epoch(Meta, Epoch)).
+
+%% One key share per configured group, reusing X25519 scalar priv inside X25519MLKEM768; nil if a share fails.
+% local
+% -spec tls_client_shares(list(integer()), string(), string(), list({integer(), string()})) -> list({integer(), string()}) | nil.
+tls_client_shares(Groups, Priv, Kseed, Acc) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Share = case (al_car(Groups) =:= tls_group_hybrid()) of
+                true -> tls_kem_client_share(Kseed, Priv);
+                false -> x25519_base(Priv)
+            end,
+            case (Share =:= nil orelse Share =:= []) of
+                true -> nil;
+                false -> tls_client_shares(al_cdr(Groups), Priv, Kseed, al_cons(al_cons(al_car(Groups), Share), Acc))
+            end
+    end.
+
+%% Client handshake shared secret for the group ServerHello selected, or nil (all-zero X25519 / bad ct).
+% local
+% -spec tls_client_shared(integer(), string(), string(), string()) -> string() | nil.
+tls_client_shared(Group, Priv, Kseed, Share) ->
+    case (Group =:= tls_group_hybrid()) of
+        true -> tls_kem_client_decaps(Kseed, Priv, Share);
+        false -> tls_shared_secret(Priv, Share)
+    end.
+
+%% Connect with optional RFC 8446 session ticket and configured key-exchange groups (X25519MLKEM768 / X25519).
+%% Fails closed before connecting unless tls-client-trust-ok holds.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_connect_impl(string(), integer(), tlsclientcfg(), integer()) -> tlsconnection() | nil.
-tls_connect_impl(Host, Port, Cfg, TimeoutMs) ->
-    case (al_truthy(tlsclientcfg_require_ca(Cfg)) andalso
-        ((not al_truthy(https_wire_atom_p(tlsclientcfg_sni(Cfg)))) orelse
-            (tlsclientcfg_ca_pem(Cfg) =:= "") orelse
-            al_null(x509_parse_roots(acr_tls_parse_pem(tlsclientcfg_ca_pem(Cfg)), nil)))) of
+% -spec tls_connect_psk_impl(string(), integer(), tlsclientcfg(), integer(), tlsclientticket() | nil, string(), integer()) -> tlsconnection() | nil.
+tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, Tkt, Scope, Epoch) ->
+    case (not al_truthy(tls_client_trust_ok(Cfg))) of
         true -> nil;
         false ->
             Deadline = tls_deadline(TimeoutMs),
@@ -1458,17 +1344,34 @@ tls_connect_impl(Host, Port, Cfg, TimeoutMs) ->
             case (Fd =:= nil orelse Fd =:= []) of
                 true -> nil;
                 false ->
-                    Rnd = random32_pair(),
-                    Priv = al_car(Rnd),
-                    Pub = x25519_base(Priv),
-                    Ch = tls_build_client_hello(
-                        al_cdr(Rnd),
-                        Pub,
-                        tlsclientcfg_sni(Cfg),
-                        tlsclientcfg_ciphers(Cfg),
-                        tlsclientcfg_alpn(Cfg)
-                    ),
-                    Wr = tls_write_record(Fd, 22, Ch),
+                    Rnd = tls_rand_set(),
+                    Priv = al_at(Rnd, 0),
+                    Kseed = al_at(Rnd, 2),
+                    Shares = tls_client_shares(tlsclientcfg_groups(Cfg), Priv, Kseed, nil),
+                    Ch0 = case (Shares =:= nil orelse Shares =:= []) of
+                        true -> "";
+                        false ->
+                            tls_build_client_hello(
+                                al_at(Rnd, 1),
+                                Shares,
+                                tlsclientcfg_sni(Cfg),
+                                tlsclientcfg_ciphers(Cfg),
+                                tlsclientcfg_alpn(Cfg)
+                            )
+                    end,
+                    Now = al_wrap((Epoch + al_wrap(al_div(sys_time_ns(), 1000000000)))),
+                    Ch = case ((not (Shares =:= nil orelse Shares =:= [])) andalso
+                        (not (Tkt =:= nil orelse Tkt =:= [])) andalso
+                        al_truthy(tls_psk_client_fresh_p(Tkt, Now)) andalso
+                        al_truthy(i64_member(tlsclientticket_cipher(Tkt), tlsclientcfg_ciphers(Cfg)))) of
+                        true -> tls_psk_append_ch_ext(Ch0, Tkt, Now, "");
+                        false -> Ch0
+                    end,
+                    UseTkt = (al_len(Ch) > al_len(Ch0)),
+                    Wr = case (Shares =:= nil orelse Shares =:= []) of
+                        true -> nil;
+                        false -> tls_write_record(Fd, 22, Ch)
+                    end,
                     Rec = case (Wr =:= nil orelse Wr =:= []) of
                         true -> nil;
                         false -> tls_read_hs(Fd, Deadline, "", "", tls_seq_zero(), "", 2, nil)
@@ -1477,23 +1380,66 @@ tls_connect_impl(Host, Port, Cfg, TimeoutMs) ->
                         true -> tls_abort(Fd);
                         false ->
                             Sh = al_at(Rec, 0),
-                            Parsed = tls_parse_server_hello(Sh, tlsclientcfg_ciphers(Cfg)),
-                            case (Parsed =:= nil orelse Parsed =:= []) of
+                            Parsed = tls_parse_server_hello_psk(Sh, tlsclientcfg_ciphers(Cfg), tlsclientcfg_groups(Cfg), UseTkt),
+                            Shared = case (Parsed =:= nil orelse Parsed =:= []) of
+                                true -> nil;
+                                false -> tls_client_shared(al_at(Parsed, 1), Priv, Kseed, al_at(Parsed, 2))
+                            end,
+                            case ((Parsed =:= nil orelse Parsed =:= []) orelse (Shared =:= nil orelse Shared =:= [])) of
                                 true -> tls_abort(Fd);
                                 false ->
-                                    Shared = tls_shared_secret(Priv, al_cdr(Parsed)),
-                                    Cipher = al_car(Parsed),
-                                    case (Shared =:= nil orelse Shared =:= []) of
+                                    Cipher = al_at(Parsed, 0),
+                                    Resumed = case al_truthy(al_at(Parsed, 3)) of
+                                        true ->
+                                            (not (Tkt =:= nil orelse Tkt =:= []));
+                                        false -> nil
+                                    end,
+                                    TktCipher = case (Tkt =:= nil orelse Tkt =:= []) of
+                                        true -> 0;
+                                        false -> tlsclientticket_cipher(Tkt)
+                                    end,
+                                    TktPsk = case (Tkt =:= nil orelse Tkt =:= []) of
+                                        true -> zero_key();
+                                        false -> tlsclientticket_psk(Tkt)
+                                    end,
+                                    TktPeer = case (Tkt =:= nil orelse Tkt =:= []) of
+                                        true -> "";
+                                        false -> tlsclientticket_peer_cert(Tkt)
+                                    end,
+                                    TktAlpn = case (Tkt =:= nil orelse Tkt =:= []) of
+                                        true -> "";
+                                        false -> tlsclientticket_alpn(Tkt)
+                                    end,
+                                    case (al_truthy(Resumed) andalso (not (Cipher =:= TktCipher))) of
                                         true -> tls_abort(Fd);
                                         false ->
                                             Tr = (Ch ++ Sh),
-                                            Hk = tls13_derive_hs_secrets(Shared, sha256(Tr), tls_cipher_key_len(Cipher)),
-                                            tls_client_process_hs(Fd, Hk, Tr, Cfg, Deadline, Cipher)
+                                            Psk = case al_truthy(Resumed) of
+                                                true -> TktPsk;
+                                                false -> zero_key()
+                                            end,
+                                            Hk = tls_psk_derive_hs_secrets(Psk, Shared, sha256(Tr), tls_cipher_key_len(Cipher)),
+                                            Peer0 = case al_truthy(Resumed) of
+                                                true -> TktPeer;
+                                                false -> ""
+                                            end,
+                                            Conn = tls_client_process_hs(Fd, Hk, Tr, Cfg, Deadline, Cipher, Resumed, Peer0, TktAlpn),
+                                            case (Conn =:= nil orelse Conn =:= []) of
+                                                true -> nil;
+                                                false -> tls_client_install_ticket_context(Conn, Scope, Epoch)
+                                            end
                                     end
                             end
                     end
             end
     end.
+
+%% Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
+% local
+% !caps: (!io !fs-ro)
+% -spec tls_connect_impl(string(), integer(), tlsclientcfg(), integer()) -> tlsconnection() | nil.
+tls_connect_impl(Host, Port, Cfg, TimeoutMs) ->
+    tls_connect_psk_impl(Host, Port, Cfg, TimeoutMs, nil, "", 0).
 
 %% Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
 %% Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
@@ -1505,12 +1451,27 @@ acr_tls_connect_pinned(Host, Port, ExpectedPub, TimeoutMs) ->
         false -> tls_connect_impl(Host, Port, tls_client_cfg(Host, ExpectedPub, "", nil), TimeoutMs)
     end.
 
-%% Establish TLS 1.3 connection verifying CertificateVerify + Finished without a PKI root pin.
-%% Use acr-tls-connect-pinned when authenticating a specific server identity.
+%% Establish TLS 1.3 authenticated by the system CA bundle (acr-tls-load-system-ca paths) with RFC 6125 host
+%% identity checks against host (a DNS name or IP literal); fails closed when no system trust store is usable.
 % !caps: (!io !fs-ro)
 % -spec acr_tls_connect(string(), integer(), integer()) -> tlsconnection() | nil.
 acr_tls_connect(Host, Port, TimeoutMs) ->
-    tls_connect_impl(Host, Port, tls_client_cfg(Host, "", "", nil), TimeoutMs).
+    case (not al_truthy(https_wire_atom_p(Host))) of
+        true -> nil;
+        false -> tls_connect_impl(Host, Port, tls_client_cfg(Host, "", tls_system_ca_pem(), true), TimeoutMs)
+    end.
+
+%% Explicitly UNAUTHENTICATED TLS 1.3: verifies CertificateVerify + Finished against whatever key the server
+%% presents but trusts no CA or pin, so an active attacker can impersonate the server. For tests and lab use only.
+% !caps: (!io !fs-ro)
+% -spec acr_tls_connect_insecure(string(), integer(), integer()) -> tlsconnection() | nil.
+acr_tls_connect_insecure(Host, Port, TimeoutMs) ->
+    tls_connect_impl(
+        Host,
+        Port,
+        tlsclientcfg_with_insecure(tls_client_cfg(Host, "", "", nil), true),
+        TimeoutMs
+    ).
 
 %% Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation.
 %% Always fails closed when the CA bundle is empty or contains no usable trust anchors.
@@ -1524,10 +1485,12 @@ acr_tls_connect_ca(Host, Port, Sni, CaPemOrPath) ->
             tls_connect_impl(Host, Port, tls_client_cfg(Sni, "", Pem, true), 15000)
     end.
 
-%% Connect with an options map (all values strings): 'ca-pem (PEM or path; when set the server chain and
-%% sni are verified, failing closed), 'pin (32-byte Ed25519 key), 'alpn ("h2,http/1.1"), 'cipher-pref
-%% ("aes128gcm" or "chacha20"), 'timeout-ms, and the client identity options of tls-client-identity.
-%% Invalid options return nil before connecting.
+%% Connect with an options map (all values strings): 'ca-pem (PEM or path; the server chain must then reach it
+%% and match the RFC 6125 identity sni, or host when sni is ""), 'pin (32-byte Ed25519 key), 'alpn
+%% ("h2,http/1.1"), 'cipher-pref ("aes128gcm" or "chacha20"), 'groups ("x25519" default, "x25519mlkem768",
+%% or both in preference order), 'timeout-ms, the client identity options of tls-client-identity, and
+%% 'insecure-skip-verify ("true" explicitly accepts an unauthenticated server when no 'ca-pem or 'pin is set).
+%% Without 'ca-pem, 'pin or that opt-in, and for any invalid option, it returns nil before connecting.
 % !caps: (!io !fs-ro)
 % -spec acr_tls_connect_opts(string(), integer(), string(), #{atom() => string()}) -> tlsconnection() | nil.
 acr_tls_connect_opts(Host, Port, Sni, Opts) ->
@@ -1535,14 +1498,27 @@ acr_tls_connect_opts(Host, Port, Sni, Opts) ->
     Pin = al_map_get_or(Opts, pin, ""),
     AlpnS = al_map_get_or(Opts, alpn, ""),
     Suites = tls_client_suites(al_map_get_or(Opts, 'cipher-pref', "")),
+    Groups = tls_groups_opt(al_map_get_or(Opts, groups, ""), [tls_group_x25519()]),
     Timeout = tls_opt_ms(Opts, 'timeout-ms', 15000),
+    VerifyOpt = al_map_get_or(Opts, 'insecure-skip-verify', "false"),
+    Insecure = (VerifyOpt =:= "true"),
     Ident = tls_client_identity(Opts),
+    IdName = case (not (Sni =:= "")) of
+        true -> Sni;
+        false -> case al_truthy(https_wire_atom_p(Host)) of
+            true -> Host;
+            false -> ""
+        end
+    end,
     case ((Suites =:= nil orelse Suites =:= []) orelse
+        (Groups =:= nil orelse Groups =:= []) orelse
         (Ident =:= nil orelse Ident =:= []) orelse
         (Timeout < 0) orelse
         (not al_truthy(tls_alpn_csv_ok(AlpnS, 0))) orelse
         (not ((Pin =:= "") orelse (al_len(Pin) =:= 32))) orelse
-        ((not (CaArg =:= "")) andalso (not al_truthy(https_wire_atom_p(Sni))))) of
+        (not (al_truthy(Insecure) orelse (VerifyOpt =:= "false"))) orelse
+        ((CaArg =:= "") andalso (Pin =:= "") andalso (not al_truthy(Insecure))) orelse
+        ((not (CaArg =:= "")) andalso (not al_truthy(https_wire_atom_p(IdName))))) of
         true -> nil;
         false ->
             Pem = case (CaArg =:= "") of
@@ -1550,8 +1526,9 @@ acr_tls_connect_opts(Host, Port, Sni, Opts) ->
                 false -> x509_load_ca_argument(CaArg)
             end,
             HasId = (not (al_car(al_car(Ident)) =:= none)),
+            TktRaw = al_map_get_or(Opts, 'session-ticket', ""),
             Cfg = make_tlsclientcfg(
-                Sni,
+                IdName,
                 Pin,
                 Pem,
                 (not (CaArg =:= "")),
@@ -1568,9 +1545,23 @@ acr_tls_connect_opts(Host, Port, Sni, Opts) ->
                 case al_truthy(HasId) of
                     true -> al_car(al_car(Ident));
                     false -> none
-                end
+                end,
+                Groups,
+                Insecure
             ),
-            tls_connect_impl(Host, Port, Cfg, Timeout)
+            Scope = tls_client_ticket_scope(Host, Port, Cfg),
+            Now = x509_now_seconds(),
+            Epoch = case (Now < 0) of
+                true -> 0;
+                false -> al_wrap((Now - al_wrap(al_div(sys_time_ns(), 1000000000))))
+            end,
+            Tkt = case ((not (Epoch =:= 0)) andalso
+                (al_len(TktRaw) > 32) andalso
+                al_truthy(bytes_ct_eq(al_sub(TktRaw, 0, 32), Scope))) of
+                true -> tls_psk_decode_client_ticket(al_sub(TktRaw, 32, al_len(TktRaw)), Now);
+                false -> nil
+            end,
+            tls_connect_psk_impl(Host, Port, Cfg, Timeout, Tkt, Scope, Epoch)
     end.
 
 %% Public helper returning the 32-byte Ed25519 SPKI public key from an X.509 DER certificate (or nil).
@@ -1741,15 +1732,19 @@ x509_validate_chain(Chain, Roots, Hostname, Now) ->
                                             true ->
                                                 case al_truthy(x509_leaf_usage_ok(Leaf, nil)) of
                                                     true ->
-                                                        case al_truthy(x509_endpoint_match(
-                                                            Hostname,
-                                                            x509certificate_san_dns_names(Leaf),
-                                                            x509certificate_san_ip_names(Leaf),
-                                                            x509certificate_common_name(Leaf),
-                                                            x509certificate_san_present(Leaf)
-                                                        )) of
+                                                        case al_truthy(x509certificate_san_present(Leaf)) of
                                                             true ->
-                                                                x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, nil, x509_max_sig_checks()));
+                                                                case al_truthy(x509_endpoint_match(
+                                                                    Hostname,
+                                                                    x509certificate_san_dns_names(Leaf),
+                                                                    x509certificate_san_ip_names(Leaf),
+                                                                    "",
+                                                                    true
+                                                                )) of
+                                                                    true ->
+                                                                        x509pathres_ok(x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0, nil, x509_max_sig_checks()));
+                                                                    false -> nil
+                                                                end;
                                                             false -> nil
                                                         end;
                                                     false -> nil
@@ -1836,8 +1831,8 @@ tls_verify_cv(Msg, CertPub, Transcript, Client) ->
 %% and peer the server leaf DER.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_client_flight(integer(), #{atom() => string()}, string(), tlsclientcfg(), integer(), integer(), word64(), string(), x509publickey(), integer(), string(), string(), string()) -> tlsconnection() | nil.
-tls_client_flight(Fd, Hk, Tr, Cfg, Deadline, Expected, Seq, Buf, Pub, Cipher, Alpn, Creq, Peer) ->
+% -spec tls_client_flight(integer(), #{atom() => string()}, string(), tlsclientcfg(), integer(), integer(), word64(), string(), x509publickey(), integer(), string(), string(), string(), boolean()) -> tlsconnection() | nil.
+tls_client_flight(Fd, Hk, Tr, Cfg, Deadline, Expected, Seq, Buf, Pub, Cipher, Alpn, Creq, Peer, Resumed) ->
     AllowCcs = ((Expected =:= 8) andalso
         (word64_hi(Seq) =:= 0) andalso
         (word64_lo(Seq) =:= 0) andalso
@@ -1864,7 +1859,7 @@ tls_client_flight(Fd, Hk, Tr, Cfg, Deadline, Expected, Seq, Buf, Pub, Cipher, Al
                     true -> nil;
                     false -> tls_ee_alpn(Ext, tlsclientcfg_alpn(Cfg))
                 end,
-                case (Sel =:= nil orelse Sel =:= []) of
+                case ((Sel =:= nil orelse Sel =:= []) orelse (al_truthy(Resumed) andalso (not (Sel =:= Alpn)))) of
                     true -> tls_abort(Fd);
                     false ->
                         tls_client_flight(
@@ -1873,21 +1868,41 @@ tls_client_flight(Fd, Hk, Tr, Cfg, Deadline, Expected, Seq, Buf, Pub, Cipher, Al
                             (Tr ++ Msg),
                             Cfg,
                             Deadline,
-                            1311,
+                            case al_truthy(Resumed) of
+                                true -> 20;
+                                false -> 1311
+                            end,
                             Next,
                             Rest,
                             Pub,
                             Cipher,
                             Sel,
                             Creq,
-                            Peer
+                            Peer,
+                            Resumed
                         )
                 end;
                 false -> case (al_at(Msg, 0) =:= 13) of
                     true -> Algs = tls_parse_cert_request(Msg),
                     case (Algs =:= nil orelse Algs =:= []) of
                         true -> tls_abort(Fd);
-                        false -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Cfg, Deadline, 11, Next, Rest, Pub, Cipher, Alpn, Algs, Peer)
+                        false ->
+                            tls_client_flight(
+                                Fd,
+                                Hk,
+                                (Tr ++ Msg),
+                                Cfg,
+                                Deadline,
+                                11,
+                                Next,
+                                Rest,
+                                Pub,
+                                Cipher,
+                                Alpn,
+                                Algs,
+                                Peer,
+                                Resumed
+                            )
                     end;
                     false -> case (al_at(Msg, 0) =:= 11) of
                         true -> RequireCa = tlsclientcfg_require_ca(Cfg),
@@ -1967,17 +1982,34 @@ tls_client_flight(Fd, Hk, Tr, Cfg, Deadline, Expected, Seq, Buf, Pub, Cipher, Al
                                     Cipher,
                                     Alpn,
                                     Creq,
-                                    al_car(Ders)
+                                    al_car(Ders),
+                                    Resumed
                                 )
                         end;
                         false -> case (Expected =:= 15) of
                             true -> case al_truthy(tls_verify_cv(Msg, Pub, Tr, nil)) of
-                                true -> tls_client_flight(Fd, Hk, (Tr ++ Msg), Cfg, Deadline, 20, Next, Rest, Pub, Cipher, Alpn, Creq, Peer);
+                                true ->
+                                    tls_client_flight(
+                                        Fd,
+                                        Hk,
+                                        (Tr ++ Msg),
+                                        Cfg,
+                                        Deadline,
+                                        20,
+                                        Next,
+                                        Rest,
+                                        Pub,
+                                        Cipher,
+                                        Alpn,
+                                        Creq,
+                                        Peer,
+                                        Resumed
+                                    );
                                 false -> tls_abort(Fd)
                             end;
                             false -> case (Expected =:= 20) of
                                 true -> case ((Rest =:= "") andalso al_truthy(tls_finished_ok(Msg, maps:get('s-hs', Hk, nil), sha256(Tr)))) of
-                                    true -> tls_client_send_finished(Fd, Hk, Cfg, (Tr ++ Msg), Cipher, Alpn, Creq, Peer);
+                                    true -> tls_client_send_finished(Fd, Hk, Cfg, (Tr ++ Msg), Cipher, Alpn, Creq, Peer, Resumed);
                                     false -> tls_abort(Fd)
                                 end;
                                 false -> tls_abort(Fd)
@@ -1991,8 +2023,8 @@ tls_client_flight(Fd, Hk, Tr, Cfg, Deadline, Expected, Seq, Buf, Pub, Cipher, Al
 %% Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_client_process_hs(integer(), #{atom() => string()}, string(), tlsclientcfg(), integer(), integer()) -> tlsconnection() | nil.
-tls_client_process_hs(Fd, Hk, Tr, Cfg, Deadline, Cipher) ->
+% -spec tls_client_process_hs(integer(), #{atom() => string()}, string(), tlsclientcfg(), integer(), integer(), boolean(), string(), string()) -> tlsconnection() | nil.
+tls_client_process_hs(Fd, Hk, Tr, Cfg, Deadline, Cipher, Resumed, Peer, TicketAlpn) ->
     tls_client_flight(
         Fd,
         Hk,
@@ -2004,15 +2036,16 @@ tls_client_process_hs(Fd, Hk, Tr, Cfg, Deadline, Cipher) ->
         "",
         make_x509publickey(none, "", 0),
         Cipher,
+        TicketAlpn,
         "",
-        "",
-        ""
+        Peer,
+        Resumed
     ).
 
 %% Install application traffic keys and secrets only after the expected Finished is verified.
 % local
-% -spec tls_app_connection(integer(), #{atom() => string()}, boolean(), integer(), string(), string()) -> tlsconnection().
-tls_app_connection(Fd, Ak, Client, Cipher, Alpn, Peer) ->
+% -spec tls_app_connection(integer(), #{atom() => string()}, boolean(), integer(), string(), string(), boolean(), string()) -> tlsconnection().
+tls_app_connection(Fd, Ak, Client, Cipher, Alpn, Peer, Resumed, ResSecret) ->
     make_tlsconnection(
         Fd,
         Client,
@@ -2024,16 +2057,15 @@ tls_app_connection(Fd, Ak, Client, Cipher, Alpn, Peer) ->
         tls_seq_zero(),
         maps:get('c-ap', Ak, nil),
         maps:get('s-ap', Ak, nil),
-        make_tlsconnmeta(nil, Cipher, Alpn, Peer, "", 0)
+        make_tlsconnmeta(nil, Cipher, Alpn, Peer, "", 0, 0, 0, Resumed, ResSecret, "", "", 0)
     ).
 
 %% Send the client's second flight, then install application keys derived from the transcript through
-%% server Finished (tr). After a CertificateRequest it first sends Certificate (empty when no identity is
-%% configured or the server did not offer this key's scheme) and, with a certificate, CertificateVerify.
+%% server Finished (tr) and resumption_master_secret through client Finished.
 % local
 % !caps: !io
-% -spec tls_client_send_finished(integer(), #{atom() => string()}, tlsclientcfg(), string(), integer(), string(), string(), string()) -> tlsconnection() | nil.
-tls_client_send_finished(Fd, Hk, Cfg, Tr, Cipher, Alpn, Creq, Peer) ->
+% -spec tls_client_send_finished(integer(), #{atom() => string()}, tlsclientcfg(), string(), integer(), string(), string(), string(), boolean()) -> tlsconnection() | nil.
+tls_client_send_finished(Fd, Hk, Cfg, Tr, Cipher, Alpn, Creq, Peer, Resumed) ->
     Kind = tlsclientcfg_key_kind(Cfg),
     Asked = (not (Creq =:= "")),
     UseCert = case al_truthy(Asked) of
@@ -2075,14 +2107,10 @@ tls_client_send_finished(Fd, Hk, Cfg, Tr, Cipher, Alpn, Creq, Peer) ->
             case (S3 =:= nil orelse S3 =:= []) of
                 true -> tls_abort(Fd);
                 false ->
-                    tls_app_connection(
-                        Fd,
-                        tls13_derive_app_secrets(maps:get('hs-secret', Hk, nil), sha256(Tr), tls_cipher_key_len(Cipher)),
-                        true,
-                        Cipher,
-                        Alpn,
-                        Peer
-                    )
+                    Hs = maps:get('hs-secret', Hk, nil),
+                    Ak = tls13_derive_app_secrets(Hs, sha256(Tr), tls_cipher_key_len(Cipher)),
+                    Rms = tls_psk_resumption_master(Hs, sha256(((Tr2 ++ Cv) ++ Fin))),
+                    tls_app_connection(Fd, Ak, true, Cipher, Alpn, Peer, Resumed, Rms)
             end
     end.
 
@@ -2090,7 +2118,13 @@ tls_client_send_finished(Fd, Hk, Cfg, Tr, Cipher, Alpn, Creq, Peer) ->
 % local
 % -spec tls_server_cfg(string(), string()) -> tlsservercfg().
 tls_server_cfg(CertDer, Seed) ->
-    make_tlsservercfg([CertDer], Seed, ed25519, nil, nil, nil, 0).
+    make_tlsservercfg([CertDer], Seed, ed25519, nil, nil, nil, 0, tls_server_groups_default(), "", 0).
+
+%% Server key exchange preference: X25519MLKEM768 whenever the client offers it, else X25519.
+% local
+% -spec tls_server_groups_default() -> list(integer()).
+tls_server_groups_default() ->
+    [tls_group_hybrid(), tls_group_x25519()].
 
 %% Accept one TLS 1.3 connection as server; handshake failure closes the accepted socket.
 %% timeout-ms bounds the wait for a client and, separately, the whole handshake (not each record).
@@ -2107,7 +2141,8 @@ acr_tls_accept(Lfd, CertDer, PrivSeed, TimeoutMs) ->
 %% 32-byte scalar from acr-tls-parse-ec-key), 'alpn (server preference, "h2,http/1.1"), 'cipher-pref
 %% ("aes128gcm" or "chacha20" to permit only that suite), 'timeout-ms, 'client-ca-pem (PEM or path; sends
 %% CertificateRequest and verifies any client chain for clientAuth) and 'require-client-cert (reject
-%% clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
+%% clients without a certificate; needs 'client-ca-pem) and 'groups (enabled key exchange groups in preference
+%% order, default "x25519mlkem768,x25519"). Invalid options return nil without accepting.
 % !caps: (!io !fs-ro)
 % -spec acr_tls_accept_opts(integer(), string(), string(), #{atom() => string()}) -> tlsconnection() | nil.
 acr_tls_accept_opts(Lfd, CertDer, Key, Opts) ->
@@ -2124,8 +2159,8 @@ acr_tls_accept_opts(Lfd, CertDer, Key, Opts) ->
     end.
 
 %% Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
-%% client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
-%% acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+%% client CA roots, required client certificate, optional session ticket key/lifetime, and 'timeout-ms)
+%% for reuse across many acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
 % !caps: (!io !fs-ro)
 % -spec acr_tls_server_cfg_opts(string(), string(), #{atom() => string()}) -> tlsservercfg() | nil.
 acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
@@ -2145,7 +2180,15 @@ acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
     end,
     Required = tls_opt_flag(Opts, 'require-client-cert'),
     Pref = tls_server_suite(al_map_get_or(Opts, 'cipher-pref', "")),
+    Groups = tls_groups_opt(al_map_get_or(Opts, groups, ""), tls_server_groups_default()),
     Timeout = tls_opt_ms(Opts, 'timeout-ms', 10000),
+    TkRaw = al_map_get_or(Opts, 'ticket-key', ""),
+    TkOn = case (not (TkRaw =:= "")) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            tls_opt_flag(Opts, 'session-tickets')
+    end,
+    Tlife = tls_opt_ms(Opts, 'ticket-lifetime', 3600),
     case ((Kind =:= none) orelse
         (not (al_len(Key) =:= 32)) orelse
         ((Kind =:= p256) andalso (not al_truthy(p256_scalar_ok(Key)))) orelse
@@ -2153,10 +2196,22 @@ acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
         (not al_truthy(tls_alpn_csv_ok(AlpnS, 0))) orelse
         (Pref < 0) orelse
         (Timeout < 0) orelse
+        (Groups =:= nil orelse Groups =:= []) orelse
         ((not (CaArg =:= "")) andalso (Roots =:= nil orelse Roots =:= [])) orelse
-        (al_truthy(Required) andalso (Roots =:= nil orelse Roots =:= []))) of
+        (al_truthy(Required) andalso (Roots =:= nil orelse Roots =:= [])) orelse
+        (al_truthy(TkOn) andalso ((Tlife =< 0) orelse (Tlife > 604800)))) of
         true -> nil;
         false ->
+            Tkey = case (not al_truthy(TkOn)) of
+                true -> "";
+                false -> case (not (TkRaw =:= "")) of
+                    true -> hmac_sha256(
+                        tls_psk_ticket_key_32(TkRaw),
+                        ("alien-tls13-server-scope-v1" ++ bytes_u32_be(Tlife) ++ CertDer)
+                    );
+                    false -> sys_random_bytes(32)
+                end
+            end,
             make_tlsservercfg(
                 [CertDer],
                 case (Kind =:= ed25519) of
@@ -2167,7 +2222,10 @@ acr_tls_server_cfg_opts(CertDer, Key, Opts) ->
                 tls_alpn_csv(AlpnS, 0, nil),
                 Roots,
                 Required,
-                Pref
+                Pref,
+                Groups,
+                Tkey,
+                Tlife
             )
     end.
 
@@ -2223,8 +2281,8 @@ tls_server_pick(Hello, Cfg) ->
 acr_tls_accept_fd(Fd, CertDer, PrivSeed, TimeoutMs) ->
     tls_server_hs(Fd, tls_server_cfg(CertDer, PrivSeed), tls_deadline(TimeoutMs)).
 
-%% Reassemble and validate ClientHello before deriving keys or writing the server flight. A hello that
-%% supports X25519 without sending its share gets exactly one HelloRetryRequest (RFC 8446 4.1.1).
+%% Reassemble and validate ClientHello before deriving keys or writing the server flight. Picks the first
+%% enabled group with a client share (or sends one HelloRetryRequest) and enforces RFC 8446 §4.2.11 PSK rules.
 % local
 % !caps: (!io !fs-ro)
 % -spec tls_server_hs(integer(), tlsservercfg(), integer()) -> tlsconnection() | nil.
@@ -2242,24 +2300,32 @@ tls_server_hs(Fd, Cfg, Deadline) ->
                 true -> tls_abort(Fd);
                 false ->
                     Cipher = tls_server_pick(Hello, Cfg),
-                    case (Cipher =:= 0) of
+                    Kx = tls_group_with_share(Hello, tlsservercfg_groups(Cfg)),
+                    Retry = case (Kx =:= nil orelse Kx =:= []) of
+                        true -> tls_group_supported(Hello, tlsservercfg_groups(Cfg));
+                        false -> nil
+                    end,
+                    Rgroup = case (Retry =:= nil orelse Retry =:= []) of
+                        true -> 0;
+                        false -> al_car(Retry)
+                    end,
+                    case ((Cipher =:= 0) orelse ((Kx =:= nil orelse Kx =:= []) andalso (Rgroup =:= 0))) of
                         true -> tls_abort(Fd);
-                        false -> case (al_at(Hello, 0) =:= "") of
-                            true -> tls_server_retry(Fd, Cfg, Deadline, Ch, Hello, Cipher);
-                            false -> tls_server_hello(Fd, Cfg, Deadline, Ch, Hello, Cipher, nil)
+                        false -> case (Kx =:= nil orelse Kx =:= []) of
+                            true -> tls_server_retry(Fd, Cfg, Deadline, Ch, Hello, Cipher, Rgroup);
+                            false -> tls_server_hello(Fd, Cfg, Deadline, "", Ch, Hello, Cipher, nil, Kx)
                         end
                     end
             end
     end.
 
-%% Send HelloRetryRequest (plus the compatibility CCS), then require the second ClientHello to carry an
-%% X25519 share, the same session ID and the retry's suite. The transcript restarts with message_hash(ClientHello1).
+%% Send HelloRetryRequest for group (plus compatibility CCS), then require second ClientHello to carry its share.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_server_retry(integer(), tlsservercfg(), integer(), string(), tlshello(), integer()) -> tlsconnection() | nil.
-tls_server_retry(Fd, Cfg, Deadline, Ch1, Hello1, Cipher) ->
+% -spec tls_server_retry(integer(), tlsservercfg(), integer(), string(), tlshello(), integer(), integer()) -> tlsconnection() | nil.
+tls_server_retry(Fd, Cfg, Deadline, Ch1, Hello1, Cipher, Group) ->
     Sid = al_at(Hello1, 1),
-    Hrr = tls_build_hrr(Sid, Cipher),
+    Hrr = tls_build_hrr(Sid, Cipher, Group),
     Sent = ((not al_null(tls_write_record(Fd, 22, Hrr))) andalso
         ((Sid =:= "") orelse (not al_null(tls_write_record(Fd, 20, bytes_byte(1)))))),
     Rec = case al_truthy(Sent) of
@@ -2273,7 +2339,7 @@ tls_server_retry(Fd, Cfg, Deadline, Ch1, Hello1, Cipher) ->
             Hello = tls_parse_client_hello(Ch2),
             case (Hello =:= nil orelse Hello =:= []) of
                 true -> tls_abort(Fd);
-                false -> case ((al_at(Hello, 0) =:= "") orelse
+                false -> case ((tls_hello_share(Hello, Group) =:= "") orelse
                     (not (al_at(Hello, 1) =:= Sid)) orelse
                     (tls_server_pick(Hello, Cfg) =:= 0) orelse
                     (not al_truthy(i64_member(Cipher, al_at(Hello, 2))))) of
@@ -2282,47 +2348,149 @@ tls_server_retry(Fd, Cfg, Deadline, Ch1, Hello1, Cipher) ->
                         Fd,
                         Cfg,
                         Deadline,
-                        (bytes_byte(254) ++ bytes_u24_be(32) ++ sha256(Ch1) ++ Hrr ++ Ch2),
+                        (bytes_byte(254) ++ bytes_u24_be(32) ++ sha256(Ch1) ++ Hrr),
+                        Ch2,
                         Hello,
                         Cipher,
-                        true
+                        true,
+                        al_cons(Group, tls_hello_share(Hello, Group))
                     )
                 end
             end
     end.
 
-%% Answer with ServerHello after the transcript prefix, sending the compatibility CCS once (unless a
-%% retry already did) for a nonempty legacy session ID, then write the encrypted server flight.
+%% Server (share . shared-secret) for (group . client-share): X25519 or X25519MLKEM768; nil on invalid share.
+% local
+% -spec tls_server_kex({integer(), string()}, string(), string()) -> {string(), string()} | nil.
+tls_server_kex(Kx, Priv, KemRnd) ->
+    case (al_car(Kx) =:= tls_group_hybrid()) of
+        true -> tls_kem_server_encaps(al_cdr(Kx), al_sub(KemRnd, 0, 32), Priv);
+        false ->
+            Shared = tls_shared_secret(Priv, al_cdr(Kx)),
+            case (Shared =:= nil orelse Shared =:= []) of
+                true -> nil;
+                false -> al_cons(x25519_base(Priv), Shared)
+            end
+    end.
+
+%% Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder.
+% local
+% !caps: !fs-ro
+% -spec tls_server_try_psk(tlsservercfg(), string(), string(), integer(), string()) -> a__p().
+tls_server_try_psk(Cfg, HrrPfx, Ch, Cipher, Alpn) ->
+    Result_1 = begin
+        Tkey = tlsservercfg_ticket_key(Cfg),
+        case (Tkey =:= "") of
+            true -> nil;
+            false ->
+                Info = tls_ch_psk_info(Ch),
+                case ((not al_truthy(al_car(Info))) orelse (al_cdr(Info) =:= "")) of
+                    true -> nil;
+                    false ->
+                        ChPsk = tls_psk_parse_ch_ext(Ch, al_cdr(Info)),
+                        case (ChPsk =:= nil orelse ChPsk =:= []) of
+                            true -> nil;
+                            false ->
+                                tls_psk_select_identity(
+                                    ChPsk,
+                                    Ch,
+                                    HrrPfx,
+                                    Tkey,
+                                    Cipher,
+                                    Alpn,
+                                    tlsservercfg_require_client(Cfg),
+                                    x509_now_seconds()
+                                )
+                        end
+                end
+        end
+    end,
+    al_assert(al_truthy(pair(i64, tlsserverticket)), "ensures"),
+    Result_1.
+
+%% Answer with ServerHello (X25519 or X25519MLKEM768, with optional psk_dhe_ke resumption), then encrypted flight.
 % local
 % !caps: (!io !fs-ro)
-% -spec tls_server_hello(integer(), tlsservercfg(), integer(), string(), tlshello(), integer(), boolean()) -> tlsconnection() | nil.
-tls_server_hello(Fd, Cfg, Deadline, Prefix, Hello, Cipher, CcsSent) ->
-    Rnd = random32_pair(),
-    Priv = al_car(Rnd),
-    Shared = tls_shared_secret(Priv, al_at(Hello, 0)),
+% -spec tls_server_hello(integer(), tlsservercfg(), integer(), string(), string(), tlshello(), integer(), boolean(), {integer(), string()}) -> tlsconnection() | nil.
+tls_server_hello(Fd, Cfg, Deadline, HrrPfx, Ch, Hello, Cipher, CcsSent, Kx) ->
+    Rnd = tls_rand_set(),
+    Ks = tls_server_kex(Kx, al_at(Rnd, 0), al_at(Rnd, 2)),
     Sid = al_at(Hello, 1),
-    case (Shared =:= nil orelse Shared =:= []) of
+    case (Ks =:= nil orelse Ks =:= []) of
         true -> tls_abort(Fd);
         false ->
-            Sh = tls_build_server_hello(al_cdr(Rnd), x25519_base(Priv), Sid, Cipher),
-            Tr = (Prefix ++ Sh),
-            Hk = tls13_derive_hs_secrets(Shared, sha256(Tr), tls_cipher_key_len(Cipher)),
-            case (al_null(tls_write_record(Fd, 22, Sh)) orelse
-                ((not al_truthy(CcsSent)) andalso
-                    (not (Sid =:= "")) andalso
-                    al_null(tls_write_record(Fd, 20, bytes_byte(1))))) of
+            Alpn = tls_alpn_select(tlsservercfg_alpn(Cfg), al_at(Hello, 3)),
+            PskSel0 = tls_server_try_psk(Cfg, HrrPfx, Ch, Cipher, Alpn),
+            BadBinder = ((not (PskSel0 =:= nil orelse PskSel0 =:= [])) andalso (al_car(PskSel0) < 0)),
+            PskSel = case al_truthy(BadBinder) of
+                true -> nil;
+                false -> PskSel0
+            end,
+            PskIdx = case (PskSel =:= nil orelse PskSel =:= []) of
+                true -> -1;
+                false -> al_car(PskSel)
+            end,
+            Psk = case (PskSel =:= nil orelse PskSel =:= []) of
+                true -> zero_key();
+                false -> tlsserverticket_psk(al_cdr(PskSel))
+            end,
+            Resumed = (not (PskSel =:= nil orelse PskSel =:= [])),
+            Peer0 = case (PskSel =:= nil orelse PskSel =:= []) of
+                true -> "";
+                false -> tlsserverticket_peer_cert(al_cdr(PskSel))
+            end,
+            Sh = tls_build_server_hello_psk(al_at(Rnd, 1), al_car(Kx), al_car(Ks), Sid, Cipher, PskIdx),
+            Tr = ((HrrPfx ++ Ch) ++ Sh),
+            Hk = tls_psk_derive_hs_secrets(Psk, al_cdr(Ks), sha256(Tr), tls_cipher_key_len(Cipher)),
+            case al_truthy(BadBinder) of
                 true -> tls_abort(Fd);
-                false ->
-                    tls_server_send_flight(
-                        Fd,
-                        Cfg,
-                        Hk,
-                        Tr,
-                        Deadline,
-                        Cipher,
-                        tls_alpn_select(tlsservercfg_alpn(Cfg), al_at(Hello, 3))
-                    )
+                false -> case (al_null(tls_write_record(Fd, 22, Sh)) orelse
+                    ((not al_truthy(CcsSent)) andalso
+                        (not (Sid =:= "")) andalso
+                        al_null(tls_write_record(Fd, 20, bytes_byte(1))))) of
+                    true -> tls_abort(Fd);
+                    false -> case al_truthy(Resumed) of
+                        true -> tls_server_send_resumed_flight(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn, Peer0);
+                        false -> tls_server_send_flight(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn)
+                    end
+                end
             end
+    end.
+
+%% Write resumed server flight (EncryptedExtensions + Finished only, skipping Certificate/CV).
+% local
+% !caps: (!io !fs-ro)
+% -spec tls_server_send_resumed_flight(integer(), tlsservercfg(), #{atom() => string()}, string(), integer(), integer(), string(), string()) -> tlsconnection() | nil.
+tls_server_send_resumed_flight(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn, Peer) ->
+    Sk = maps:get('s-key', Hk, nil),
+    Iv = maps:get('s-iv', Hk, nil),
+    Ee = tls_build_ee(Alpn),
+    Tr1 = (Tr ++ Ee),
+    Fin = tls_build_finished(maps:get('s-hs', Hk, nil), sha256(Tr1)),
+    S1 = tls_write_hs(Fd, Sk, Iv, tls_seq_zero(), Ee, 0),
+    S2 = case (S1 =:= nil orelse S1 =:= []) of
+        true -> nil;
+        false -> tls_write_hs(Fd, Sk, Iv, S1, Fin, 0)
+    end,
+    case (S2 =:= nil orelse S2 =:= []) of
+        true -> tls_abort(Fd);
+        false ->
+            Tr2 = (Tr1 ++ Fin),
+            tls_server_client_fin(
+                Fd,
+                Cfg,
+                Hk,
+                Tr2,
+                Tr2,
+                Deadline,
+                tls_seq_zero(),
+                "",
+                true,
+                Cipher,
+                Alpn,
+                Peer,
+                true
+            )
     end.
 
 %% Write EncryptedExtensions, CertificateRequest (when client roots are configured), Certificate,
@@ -2377,7 +2545,22 @@ tls_server_send_flight(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn) ->
 % -spec tls_server_read_fin(integer(), tlsservercfg(), #{atom() => string()}, string(), integer(), integer(), string()) -> tlsconnection() | nil.
 tls_server_read_fin(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn) ->
     case al_null(tlsservercfg_client_roots(Cfg)) of
-        true -> tls_server_client_fin(Fd, Hk, Tr, Tr, Deadline, tls_seq_zero(), "", true, Cipher, Alpn, "");
+        true ->
+            tls_server_client_fin(
+                Fd,
+                Cfg,
+                Hk,
+                Tr,
+                Tr,
+                Deadline,
+                tls_seq_zero(),
+                "",
+                true,
+                Cipher,
+                Alpn,
+                "",
+                nil
+            );
         false ->
             Cm = tls_read_hs(
                 Fd,
@@ -2397,6 +2580,7 @@ tls_server_read_fin(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn) ->
                         false ->
                             tls_server_client_fin(
                                 Fd,
+                                Cfg,
                                 Hk,
                                 Tr,
                                 (Tr ++ al_at(Cm, 0)),
@@ -2406,7 +2590,8 @@ tls_server_read_fin(Fd, Cfg, Hk, Tr, Deadline, Cipher, Alpn) ->
                                 nil,
                                 Cipher,
                                 Alpn,
-                                ""
+                                "",
+                                nil
                             )
                     end;
                     false -> tls_server_client_cert(Fd, Cfg, Hk, Tr, Deadline, Cm, Cipher, Alpn)
@@ -2451,6 +2636,7 @@ tls_server_client_cert(Fd, Cfg, Hk, Tr, Deadline, Cm, Cipher, Alpn) ->
                 false ->
                     tls_server_client_fin(
                         Fd,
+                        Cfg,
                         Hk,
                         Tr,
                         (Tr2 ++ al_at(Cv, 0)),
@@ -2460,17 +2646,50 @@ tls_server_client_cert(Fd, Cfg, Hk, Tr, Deadline, Cm, Cipher, Alpn) ->
                         nil,
                         Cipher,
                         Alpn,
-                        al_car(Ders)
+                        al_car(Ders),
+                        nil
                     )
             end
     end.
 
-%% Verify the reassembled client Finished over ftr (the transcript through the client's last message),
-%% then derive application keys from tr (through server Finished).
+%% Emit an encrypted post-handshake NewSessionTicket (RFC 8446 §4.6.1) under server app keys when enabled.
 % local
-% !caps: !io
-% -spec tls_server_client_fin(integer(), #{atom() => string()}, string(), string(), integer(), word64(), string(), boolean(), integer(), string(), string()) -> tlsconnection() | nil.
-tls_server_client_fin(Fd, Hk, Tr, Ftr, Deadline, Seq, Buf, AllowCcs, Cipher, Alpn, Peer) ->
+% !caps: (!io !fs-ro)
+% -spec tls_server_emit_ticket(tlsconnection(), tlsservercfg(), string(), integer(), string(), string()) -> tlsconnection() | nil.
+tls_server_emit_ticket(Conn, Cfg, Rms, Cipher, Alpn, Peer) ->
+    Tkey = tlsservercfg_ticket_key(Cfg),
+    case (Tkey =:= "") of
+        true -> Conn;
+        false ->
+            Rnd = sys_random_bytes(24),
+            Tnonce = al_sub(Rnd, 0, 8),
+            AgeAdd = bytes_u32be_at(Rnd, 8),
+            Nonce12 = al_sub(Rnd, 12, 24),
+            Life = tlsservercfg_ticket_lifetime(Cfg),
+            Psk = tls_psk_from_nonce(Rms, Tnonce),
+            Stkt = make_tlsserverticket(Cipher, x509_now_seconds(), Life, AgeAdd, Psk, Alpn, Peer),
+            Blob = tls_psk_seal_server_ticket(Tkey, Nonce12, Stkt),
+            Nst = tls_psk_build_nst(Life, AgeAdd, Tnonce, Blob),
+            Seq = tls_write_hs(
+                tlsconnection_fd(Conn),
+                tlsconnection_s_key(Conn),
+                tlsconnection_s_iv(Conn),
+                tlsconnection_s_seq(Conn),
+                Nst,
+                0
+            ),
+            case (Seq =:= nil orelse Seq =:= []) of
+                true -> tls_abort(tlsconnection_fd(Conn));
+                false -> tls_update_seq(Conn, nil, Seq)
+            end
+    end.
+
+%% Verify the reassembled client Finished over ftr (the transcript through the client's last message),
+%% then derive application keys from tr (through server Finished) and emit NewSessionTicket if configured.
+% local
+% !caps: (!io !fs-ro)
+% -spec tls_server_client_fin(integer(), tlsservercfg(), #{atom() => string()}, string(), string(), integer(), word64(), string(), boolean(), integer(), string(), string(), boolean()) -> tlsconnection() | nil.
+tls_server_client_fin(Fd, Cfg, Hk, Tr, Ftr, Deadline, Seq, Buf, AllowCcs, Cipher, Alpn, Peer, Resumed) ->
     Fin = tls_read_hs(
         Fd,
         Deadline,
@@ -2485,14 +2704,11 @@ tls_server_client_fin(Fd, Hk, Tr, Ftr, Deadline, Seq, Buf, AllowCcs, Cipher, Alp
         (al_at(Fin, 1) =:= "") andalso
         al_truthy(tls_finished_ok(al_at(Fin, 0), maps:get('c-hs', Hk, nil), sha256(Ftr)))) of
         true ->
-            tls_app_connection(
-                Fd,
-                tls13_derive_app_secrets(maps:get('hs-secret', Hk, nil), sha256(Tr), tls_cipher_key_len(Cipher)),
-                nil,
-                Cipher,
-                Alpn,
-                Peer
-            );
+            Hs = maps:get('hs-secret', Hk, nil),
+            Ak = tls13_derive_app_secrets(Hs, sha256(Tr), tls_cipher_key_len(Cipher)),
+            Rms = tls_psk_resumption_master(Hs, sha256((Ftr ++ al_at(Fin, 0)))),
+            Conn = tls_app_connection(Fd, Ak, nil, Cipher, Alpn, Peer, Resumed, Rms),
+            tls_server_emit_ticket(Conn, Cfg, Rms, Cipher, Alpn, Peer);
         false -> tls_abort(Fd)
     end.
 
@@ -2600,108 +2816,370 @@ tls_write_seq(C) ->
         false -> tlsconnection_s_seq(C)
     end.
 
-%% Send KeyUpdate under the current write key, then switch this side's sending keys (RFC 8446 4.6.3).
+%% Spend the complete original state before any key use, or the matching direction after duplex handoff.
+%% No consumed epoch is rolled back, even if the operation does not return to its caller.
 % local
 % !caps: !io
-% -spec tls_send_key_update(tlsconnection(), boolean()) -> tlsconnection() | nil.
-tls_send_key_update(C, Request) ->
-    Client = tlsconnection_client(C),
-    Seq = tls_write_seq(C),
-    case ((not al_truthy(tls_seq_ok(Seq))) orelse
-        al_null(tls_write_enc(
-            tlsconnection_fd(C),
-            case al_truthy(Client) of
-                true -> tlsconnection_c_key(C);
-                false -> tlsconnection_s_key(C)
-            end,
-            case al_truthy(Client) of
-                true -> tlsconnection_c_iv(C);
-                false -> tlsconnection_s_iv(C)
-            end,
-            Seq,
-            22,
-            (bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(
-                case al_truthy(Request) of
-                    true -> 1;
-                    false -> 0
-                end
-            ))
-        ))) of
-        true -> nil;
-        false -> tls_rotate(C, Client, nil)
-    end.
-
-%% Write application records without wrapping or resetting the current key's sequence.
-% local
-% !caps: !io
-% -spec tls_write_loop(tlsconnection(), string(), string(), string(), integer(), word64()) -> tlsconnection() | nil.
-tls_write_loop(Conn, Key, Iv, Data, Off, Seq) ->
-    case (Off >= al_len(Data)) of
-        true -> tls_update_seq(Conn, tlsconnection_client(Conn), Seq);
-        false ->
-            Fd = tlsconnection_fd(Conn),
-            End = tls_chunk_end(Data, Off),
-            Wr = tls_write_enc(Fd, Key, Iv, Seq, 23, al_sub(Data, Off, End)),
-            case (Wr =:= nil orelse Wr =:= []) of
-                true -> tls_abort(Fd);
-                false -> tls_write_loop(Conn, Key, Iv, Data, End, tls_seq_next(Seq))
-            end
-    end.
-
-%% Write application data, first sending any KeyUpdate the peer requested.
-%% Use only the returned state; nil is terminal and already closes the socket.
-% !caps: !io
-% -spec acr_tls_write(tlsconnection(), string()) -> tlsconnection() | nil.
-acr_tls_write(Conn, Data) ->
-    C = case al_truthy(tls_update_owed(Conn)) of
-        true -> tls_send_key_update(Conn, nil);
-        false -> Conn
+% -spec tls_claim(tlsconnection(), integer(), boolean()) -> tlsconnection() | nil.
+tls_claim(C, Dir, Retire) ->
+    M = tlsconnection_meta(C),
+    E = tlsconnmeta_epoch(M),
+    Lane = tlsconnmeta_lane(M),
+    Next = case (al_truthy(Retire) orelse (E =:= 1152921504606846975) orelse (E =:= -1152921504606846976)) of
+        true -> -1;
+        false -> case (Lane =:= 1) of
+            true -> al_wrap((E - 1));
+            false -> al_wrap((E + 1))
+        end
     end,
-    case ((C =:= nil orelse C =:= []) orelse (not al_truthy(tls_seq_ok(tls_write_seq(C))))) of
-        true -> tls_abort(tlsconnection_fd(Conn));
+    case (((not (Lane =:= 0)) andalso (not (Lane =:= Dir))) orelse
+        (not al_truthy(acr_tcp_owner_cas(tlsconnection_fd(C), Lane, E, Next)))) of
+        true -> nil;
+        false -> case ((not al_truthy(Retire)) andalso (Next =:= -1)) of
+            true -> tls_abort(tlsconnection_fd(C));
+            false -> tlsconnection_with_meta(C, tlsconnmeta_with_epoch(M, Next))
+        end
+    end.
+
+%% Seal one record of content type ct under this endpoint's current transmit key and sequence (nil when exhausted).
+% local
+% -spec tls_seal_tx(tlsconnection(), integer(), string()) -> string() | nil.
+tls_seal_tx(C, Ct, Body) ->
+    Client = tlsconnection_client(C),
+    Key = case al_truthy(Client) of
+        true -> tlsconnection_c_key(C);
+        false -> tlsconnection_s_key(C)
+    end,
+    Seq = tls_write_seq(C),
+    case (tls_seq_count(Seq) >= tls_record_limit(al_len(Key), nil)) of
+        true -> nil;
         false ->
-            Client = tlsconnection_client(C),
-            tls_write_loop(
-                C,
-                case al_truthy(Client) of
-                    true -> tlsconnection_c_key(C);
-                    false -> tlsconnection_s_key(C)
-                end,
+            tls_seal(
+                Key,
                 case al_truthy(Client) of
                     true -> tlsconnection_c_iv(C);
                     false -> tlsconnection_s_iv(C)
                 end,
-                Data,
-                0,
-                tls_write_seq(C)
+                Seq,
+                Ct,
+                Body
             )
     end.
 
+%% True once the next transmit record must be a KeyUpdate to keep the key within its RFC 8446 5.5 record budget.
+% local
+% -spec tls_tx_at_limit(tlsconnection()) -> boolean().
+tls_tx_at_limit(C) ->
+    Key = case al_truthy(tlsconnection_client(C)) of
+        true -> tlsconnection_c_key(C);
+        false -> tlsconnection_s_key(C)
+    end,
+    (tls_seq_count(tls_write_seq(C)) >= al_wrap((tls_record_limit(al_len(Key), nil) - 1))).
+
+%% Seal a KeyUpdate under the current transmit key, then switch this side's sending keys (RFC 8446 4.6.3),
+%% returning (next state . sealed record); sending it settles any owed update.
+% local
+% -spec tls_seal_ku(tlsconnection(), boolean()) -> {tlsconnection(), string()} | nil.
+tls_seal_ku(C, Request) ->
+    Rec = tls_seal_tx(
+        C,
+        22,
+        (bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(
+            case al_truthy(Request) of
+                true -> 1;
+                false -> 0
+            end
+        ))
+    ),
+    case (Rec =:= nil orelse Rec =:= []) of
+        true -> nil;
+        false -> al_cons(tls_rotate(C, tlsconnection_client(C), nil), Rec)
+    end.
+
+%% Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
+%% nil means the offset is no longer available to TLS and this batch must never be retried.
+% local
+% !caps: !io
+% -spec tls_flush(tlsconnection(), list(string())) -> boolean().
+tls_flush(C, Acc) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Pending = bytes_concat(lists:reverse(Acc)),
+                (acr_tcp_write_opt(tlsconnection_fd(C), Pending, 10000) =:= al_len(Pending))
+            end
+    end.
+
+%% Pure sealing step of acr-tls-write: seal any owed or budget KeyUpdate and then data from off in records of at
+%% most 16 KiB, at most 4 records per batch, as (state off sealed-records-newest-first); nil once a sequence is
+%% exhausted. Rotation happens before a key would protect its record budget, so no key exceeds it.
+% local
+% -spec tls_seal_batch(tlsconnection(), string(), integer(), list(string()), integer()) -> {tlsconnection(), integer(), list(string())} | nil.
+tls_seal_batch(C, Data, Off, Acc, N) ->
+    case (N >= 4) of
+        true -> al_vec([C, Off, Acc]);
+        false -> case (al_truthy(tls_update_owed(C)) orelse
+            ((Off < al_len(Data)) andalso al_truthy(tls_tx_at_limit(C)))) of
+            true -> Ku = tls_seal_ku(C, nil),
+            case (Ku =:= nil orelse Ku =:= []) of
+                true -> nil;
+                false -> tls_seal_batch(al_car(Ku), Data, Off, al_cons(al_cdr(Ku), Acc), al_wrap((N + 1)))
+            end;
+            false -> case (Off < al_len(Data)) of
+                true -> End = tls_chunk_end(Data, Off),
+                Rec = tls_seal_tx(C, 23, al_sub(Data, Off, End)),
+                case (Rec =:= nil orelse Rec =:= []) of
+                    true -> nil;
+                    false ->
+                        tls_seal_batch(
+                            tls_update_seq(C, tlsconnection_client(C), tls_seq_next(tls_write_seq(C))),
+                            Data,
+                            End,
+                            al_cons(Rec, Acc),
+                            al_wrap((N + 1))
+                        )
+                end;
+                false -> al_vec([C, Off, Acc])
+            end
+        end
+    end.
+
+%% Seal and write batches until data is sent. The transmit lane is already claimed, so only this call can seal
+%% these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
+% local
+% !caps: !io
+% -spec tls_write_loop(tlsconnection(), string(), integer()) -> tlsconnection() | nil.
+tls_write_loop(C, Data, Off) ->
+    B = tls_seal_batch(C, Data, Off, nil, 0),
+    case ((B =:= nil orelse B =:= []) orelse (not al_truthy(tls_flush(C, al_at(B, 2))))) of
+        true -> tls_abort(tlsconnection_fd(C));
+        false -> case (al_at(B, 1) >= al_len(Data)) of
+            true -> al_at(B, 0);
+            false -> tls_write_loop(al_at(B, 0), Data, al_at(B, 1))
+        end
+    end.
+
+%% Write application data, first sending any KeyUpdate the peer requested and rotating before a key reaches its
+%% record limit (2^23 AES-128-GCM, 2^36 ChaCha20-Poly1305). Use only the returned state: nil for a stale or
+%% handed-off state (the socket is left to its owner), and otherwise nil is terminal and closes the socket.
+% !caps: !io
+% -spec acr_tls_write(tlsconnection(), string()) -> tlsconnection() | nil.
+acr_tls_write(Conn, Data) ->
+    C = tls_claim(Conn, 1, nil),
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false -> tls_write_loop(C, Data, 0)
+    end.
+
 %% Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
-%% Use only the returned state; nil is terminal and already closes the socket.
+%% Use only the returned state; nil as for acr-tls-write.
 % !caps: !io
 % -spec acr_tls_key_update(tlsconnection(), boolean()) -> tlsconnection() | nil.
 acr_tls_key_update(Conn, RequestPeer) ->
-    C = tls_send_key_update(Conn, RequestPeer),
+    C = tls_claim(Conn, 1, nil),
     case (C =:= nil orelse C =:= []) of
-        true -> tls_abort(tlsconnection_fd(Conn));
-        false -> C
+        true -> nil;
+        false ->
+            Ku = tls_seal_ku(C, RequestPeer),
+            case ((not (Ku =:= nil orelse Ku =:= [])) andalso al_truthy(tls_flush(C, [al_cdr(Ku)]))) of
+                true -> al_car(Ku);
+                false -> tls_abort(tlsconnection_fd(Conn))
+            end
+    end.
+
+%% Atomically retire both directions of the original socket owner. A stale handoff has no side effects.
+% !caps: !io
+% -spec acr_tls_handoff(tlsconnection()) -> tlsconnection() | nil.
+acr_tls_handoff(Conn) ->
+    tls_claim(Conn, 0, true).
+
+%% Consume the original state and create write-only and read-only owners for the WSS actor pair.
+%% One CAS retires the original epoch and enables both lanes without losing buffered input or sequences.
+% !caps: !io
+% -spec acr_tls_handoff_duplex(tlsconnection()) -> {tlsconnection(), tlsconnection()} | nil.
+acr_tls_handoff_duplex(Conn) ->
+    M = tlsconnection_meta(Conn),
+    case ((tlsconnmeta_lane(M) =:= 0) andalso
+        al_truthy(acr_tcp_owner_cas(tlsconnection_fd(Conn), 0, tlsconnmeta_epoch(M), -2))) of
+        true ->
+            al_cons(tlsconnection_with_meta(Conn, tlsconnmeta_with_epoch(tlsconnmeta_with_lane(M, 1), -2)), tlsconnection_with_meta(
+    Conn,
+    tlsconnmeta_with_update_owed(tlsconnmeta_with_epoch(tlsconnmeta_with_lane(M, 2), 0), nil)
+));
+        false -> nil
+    end.
+
+%% Whether a record with sequence seq may still be opened under receive key rkey (RFC 8446 5.5 receive budget).
+% local
+% -spec tls_rx_budget_ok(word64(), string()) -> boolean().
+tls_rx_budget_ok(Seq, Rkey) ->
+    case al_truthy(tls_seq_ok(Seq)) of
+        true ->
+            (tls_seq_count(Seq) < tls_record_limit(al_len(Rkey), true));
+        false -> nil
+    end.
+
+%% One record short of the AES-128-GCM budget, a write seals a KeyUpdate under the old key before any data and the
+%% data at sequence 0 of the rotated key; one record earlier nothing rotates. ChaCha20 rotates only at 2^36 - 1,
+%% and a receive sequence at its budget is refused.
+% local
+% -spec tls_limit_self_check() -> boolean().
+tls_limit_self_check() ->
+    K = zero_bytes(16),
+    Iv = zero_bytes(12),
+    Sec = zero_bytes(32),
+    Lim = tls_record_limit(16, nil),
+    Seq = make_word64(0, al_wrap((Lim - 1))),
+    Conn = make_tlsconnection(
+        -1,
+        true,
+        K,
+        Iv,
+        K,
+        Iv,
+        Seq,
+        tls_seq_zero(),
+        Sec,
+        Sec,
+        make_tlsconnmeta(nil, 4865, "", "", "", 0, 0, 0, nil, "", "", "", 0)
+    ),
+    B = tls_seal_batch(Conn, "hi", 0, nil, 0),
+    Recs = case (B =:= nil orelse B =:= []) of
+        true -> nil;
+        false -> lists:reverse(al_at(B, 2))
+    end,
+    Ku = case (Recs =:= nil orelse Recs =:= []) of
+        true -> nil;
+        false ->
+            tls_aead_decrypt(
+                K,
+                tls_nonce(Iv, Seq),
+                al_sub(al_car(Recs), 0, 5),
+                al_sub(al_car(Recs), 5, al_len(al_car(Recs)))
+            )
+    end,
+    B2 = tls_seal_batch(tls_update_seq(Conn, true, make_word64(0, al_wrap((Lim - 2)))), "hi", 0, nil, 0),
+    Ck = zero_bytes(32),
+    Cc = make_tlsconnection(
+        -1,
+        true,
+        Ck,
+        Iv,
+        Ck,
+        Iv,
+        make_word64(15, 4294967294),
+        tls_seq_zero(),
+        Sec,
+        Sec,
+        make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0)
+    ),
+    case (not (B =:= nil orelse B =:= [])) of
+        true ->
+            case (al_len(Recs) =:= 2) of
+                true ->
+                    case (Ku =:= (bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(0) ++ bytes_byte(22))) of
+                        true ->
+                            case (tlsconnection_c_secret(al_at(B, 0)) =:= hkdf_expand_label(Sec, "traffic upd", "", 32)) of
+                                true ->
+                                    case (word64_be(tlsconnection_c_seq(al_at(B, 0))) =:= word64_be(make_word64(0, 1))) of
+                                        true ->
+                                            case (not (B2 =:= nil orelse B2 =:= [])) of
+                                                true ->
+                                                    case (al_len(al_at(B2, 2)) =:= 1) of
+                                                        true ->
+                                                            case (not al_truthy(tls_tx_at_limit(Cc))) of
+                                                                true ->
+                                                                    case al_truthy(tls_tx_at_limit(tls_update_seq(Cc, true, make_word64(15, 4294967295)))) of
+                                                                        true ->
+                                                                            case al_truthy(tls_rx_budget_ok(make_word64(0, al_wrap((tls_record_limit(16, true) - 1))), K)) of
+                                                                                true ->
+                                                                                    ((not al_truthy(tls_rx_budget_ok(make_word64(0, tls_record_limit(16, true)), K))) andalso
+                                                                                        (not al_truthy(tls_rx_budget_ok(make_word64(16, 0), Ck))));
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Ciphertext already read past the last record of conn (to carry into a split reader after acr-tls-handoff).
+% -spec acr_tls_read_ahead(tlsconnection()) -> string().
+acr_tls_read_ahead(Conn) ->
+    M = tlsconnection_meta(Conn),
+    B = tlsconnmeta_rbuf(M),
+    al_sub(B, tlsconnmeta_roff(M), al_len(B)).
+
+%% RFC 8446 5.5 per-key record budget for a key of key-len bytes: the transmit rotation point (rx nil) or the
+%% receive rejection point (rx t), shared with the split-direction actors of lib/acr_grpc_tls.aln.
+% -spec acr_tls_record_limit(integer(), boolean()) -> integer().
+acr_tls_record_limit(KeyLen, Rx) ->
+    tls_record_limit(KeyLen, Rx).
+
+%% Capture a validated NewSessionTicket into client connection metadata (rejecting lifetime > 604800).
+% local
+% -spec tls_ph_capture_ticket(tlsconnection(), string(), integer()) -> tlsconnection() | nil.
+tls_ph_capture_ticket(C, M, NowSec) ->
+    case (not al_truthy(tls_ticket_ok(M))) of
+        true -> nil;
+        false ->
+            Life = bytes_u32be_at(M, 4),
+            case (Life > tls_psk_max_lifetime()) of
+                true -> nil;
+                false ->
+                    Meta = tlsconnection_meta(C),
+                    Rms = tlsconnmeta_res_secret(Meta),
+                    case ((Rms =:= "") orelse (tlsconnmeta_ticket_epoch(Meta) =:= 0)) of
+                        true -> C;
+                        false ->
+                            Tkt = tls_psk_parse_nst(
+                                M,
+                                Rms,
+                                tlsconnmeta_cipher(Meta),
+                                tlsconnmeta_alpn(Meta),
+                                tlsconnmeta_peer_cert(Meta),
+                                al_wrap((NowSec + tlsconnmeta_ticket_epoch(Meta)))
+                            ),
+                            case (Tkt =:= nil orelse Tkt =:= []) of
+                                true -> C;
+                                false ->
+                                    tlsconnection_with_meta(
+                                        C,
+                                        tlsconnmeta_with_ticket(Meta, (tlsconnmeta_ticket_scope(Meta) ++ tls_psk_encode_client_ticket(Tkt)))
+                                    )
+                            end
+                    end
+            end
     end.
 
 %% Apply complete post-handshake messages in order. A KeyUpdate must be the last message of its record
-%% with nothing held (it changes keys); it installs the peer's next secret, and update_requested makes
-%% this side owe its own KeyUpdate before its next application data.
+%% with nothing held (it changes keys); NewSessionTicket is validated and captured for PSK resumption.
 % local
-% -spec tls_ph_apply(tlsconnection(), list(string()), boolean()) -> tlsconnection() | nil.
-tls_ph_apply(C, Msgs, Aligned) ->
+% -spec tls_ph_apply(tlsconnection(), list(string()), boolean(), integer()) -> tlsconnection() | nil.
+tls_ph_apply(C, Msgs, Aligned, NowSec) ->
     case (Msgs =:= nil orelse Msgs =:= []) of
         true -> C;
         false ->
             M = al_car(Msgs),
             case (al_at(M, 0) =:= 4) of
-                true -> case al_truthy(tls_ticket_ok(M)) of
-                    true -> tls_ph_apply(C, al_cdr(Msgs), Aligned);
-                    false -> nil
+                true -> C1 = tls_ph_capture_ticket(C, M, NowSec),
+                case (C1 =:= nil orelse C1 =:= []) of
+                    true -> nil;
+                    false -> tls_ph_apply(C1, al_cdr(Msgs), Aligned, NowSec)
                 end;
                 false -> case ((al_at(M, 0) =:= 24) andalso
                     al_truthy(Aligned) andalso
@@ -2725,15 +3203,19 @@ tls_ph_apply(C, Msgs, Aligned) ->
 %% reject invalid alert levels and other alerts. One call shares a single deadline and accepts at most
 %% budget post-handshake records, so ticket or KeyUpdate floods cannot pin it.
 % local
-% !caps: !io
-% -spec tls_read_loop(tlsconnection(), integer(), list(string()), integer(), integer(), integer()) -> {tlsconnection(), R} | nil.
-tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget) ->
+% !caps: (!io !e)
+% -spec tls_read_loop(tlsconnection(), integer(), list(string()), integer(), integer(), integer(), fun(() -> boolean())) -> {tlsconnection(), R} | nil.
+tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget, Notify) ->
     Client = tlsconnection_client(Conn),
     Seq = case al_truthy(Client) of
         true -> tlsconnection_s_seq(Conn);
         false -> tlsconnection_c_seq(Conn)
     end,
-    case ((Budget =< 0) orelse (not al_truthy(tls_seq_ok(Seq)))) of
+    Rkey = case al_truthy(Client) of
+        true -> tlsconnection_s_key(Conn);
+        false -> tlsconnection_c_key(Conn)
+    end,
+    case ((Budget =< 0) orelse (not al_truthy(tls_rx_budget_ok(Seq, Rkey)))) of
         true -> nil;
         false ->
             M = tlsconnection_meta(Conn),
@@ -2747,10 +3229,7 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget) ->
                 false ->
                     tls_decrypt_record(
                         Rec,
-                        case al_truthy(Client) of
-                            true -> tlsconnection_s_key(Conn);
-                            false -> tlsconnection_c_key(Conn)
-                        end,
+                        Rkey,
                         case al_truthy(Client) of
                             true -> tlsconnection_s_iv(Conn);
                             false -> tlsconnection_c_iv(Conn)
@@ -2786,10 +3265,29 @@ tls_read_loop(Conn, Deadline, Pend, Have, Want, Budget) ->
                         case (Sp =:= nil orelse Sp =:= []) of
                             true -> nil;
                             false ->
-                                C2 = tls_ph_apply(Next, al_at(Sp, 0), (al_at(Sp, 2) =:= 0)),
+                                C2 = tls_ph_apply(Next, al_at(Sp, 0), (al_at(Sp, 2) =:= 0), al_wrap(al_div(sys_time_ns(), 1000000000))),
                                 case (C2 =:= nil orelse C2 =:= []) of
                                     true -> nil;
-                                    false -> tls_read_loop(C2, Deadline, al_at(Sp, 1), al_at(Sp, 2), al_at(Sp, 3), al_wrap((Budget - 1)))
+                                    false ->
+                                        M2 = tlsconnection_meta(C2),
+                                        Signal = case (tlsconnmeta_lane(M2) =:= 2) of true -> tlsconnmeta_update_owed(M2); false -> nil end,
+                                        Ready = case al_truthy(Signal) of
+                                            true -> tlsconnection_with_meta(C2, tlsconnmeta_with_update_owed(M2, nil));
+                                            false -> C2
+                                        end,
+                                        case (al_truthy(Signal) andalso (not al_truthy(Notify()))) of
+                                            true -> nil;
+                                            false ->
+                                                tls_read_loop(
+                                                    Ready,
+                                                    Deadline,
+                                                    al_at(Sp, 1),
+                                                    al_at(Sp, 2),
+                                                    al_at(Sp, 3),
+                                                    al_wrap((Budget - 1)),
+                                                    Notify
+                                                )
+                                        end
                                 end
                         end;
                         false -> case (not (Have =:= 0)) of
@@ -2936,14 +3434,14 @@ tls_post_hs_self_check() ->
         make_word64(0, 7),
         Sec,
         Sec,
-        make_tlsconnmeta(nil, 4867, "", "", "", 0)
+        make_tlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0)
     ),
     Ku = (bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(1)),
     Nst = (bytes_byte(4) ++ bytes_u24_be(15) ++ bytes_u32_be(3600) ++ bytes_u32_be(0) ++ bytes_byte(1) ++ "a" ++ bytes_u16_be(1) ++ "b" ++ bytes_u16_be(0)),
     Both = tls_ph_split((Nst ++ Ku), 0, nil, 0, -1, nil, true),
     Rot = case (Both =:= nil orelse Both =:= []) of
         true -> nil;
-        false -> tls_ph_apply(Conn, al_at(Both, 0), (al_at(Both, 2) =:= 0))
+        false -> tls_ph_apply(Conn, al_at(Both, 0), (al_at(Both, 2) =:= 0), 0)
     end,
     Half = tls_ph_split(al_sub(Ku, 0, 2), 0, nil, 0, -1, nil, true),
     Rest = case (Half =:= nil orelse Half =:= []) of
@@ -2965,8 +3463,8 @@ tls_post_hs_self_check() ->
                         (al_len(al_at(Rest, 0)) =:= 1) andalso
                         (al_at(Rest, 2) =:= 0) andalso
                         (not (Late =:= nil orelse Late =:= [])) andalso
-                        al_null(tls_ph_apply(Conn, al_at(Late, 0), true)) andalso
-                        al_null(tls_ph_apply(Conn, [(bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(2))], true)) andalso
+                        al_null(tls_ph_apply(Conn, al_at(Late, 0), true, 0)) andalso
+                        al_null(tls_ph_apply(Conn, [(bytes_byte(24) ++ bytes_u24_be(1) ++ bytes_byte(2))], true, 0)) andalso
                         al_null(tls_ph_split(Nst, 0, nil, 0, -1, nil, nil)) andalso
                         al_null(tls_ph_split((bytes_byte(13) ++ bytes_u24_be(1) ++ bytes_byte(0)), 0, nil, 0, -1, nil, true)) andalso
                         al_null(tls_ph_split((bytes_byte(24) ++ bytes_u24_be(2) ++ bytes_u16_be(0)), 0, nil, 0, -1, nil, true)));
@@ -2975,41 +3473,73 @@ tls_post_hs_self_check() ->
         false -> nil
     end.
 
+%% Spend the RX state before opening records. Failed claimed reads close; rejected claims leave the socket alone.
+% local
+% !caps: (!io !e)
+% -spec tls_read_owned(tlsconnection(), integer(), fun(() -> boolean())) -> {tlsconnection(), R} | nil.
+tls_read_owned(Conn, TimeoutMs, Notify) ->
+    C = tls_claim(Conn, 2, nil),
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false ->
+            Result = tls_read_loop(C, tls_deadline(TimeoutMs), nil, 0, -1, 32, Notify),
+            case (Result =:= nil orelse Result =:= []) of
+                true -> tls_abort(tlsconnection_fd(C));
+                false -> Result
+            end
+    end.
+
 %% Read application data or authenticated close_notify ('eof), handling KeyUpdate and tickets.
-%% timeout-ms bounds the whole call. nil is terminal, including timeout; the caller must close the socket.
+%% Unsplittable or stale state leaves the socket untouched; a claimed failed read closes it.
 % !caps: !io
 % -spec acr_tls_read(tlsconnection(), integer()) -> {tlsconnection(), R} | nil.
 acr_tls_read(Conn, TimeoutMs) ->
-    tls_read_loop(Conn, tls_deadline(TimeoutMs), nil, 0, -1, 32).
+    case (tlsconnmeta_lane(tlsconnection_meta(Conn)) =:= 0) of
+        true -> tls_read_owned(Conn, TimeoutMs, fun() -> true end);
+        false -> nil
+    end.
 
-%% Send close_notify when the write sequence is still usable but keep the socket open, so a server can drain
-%% pipelined input before closing (RFC 9112 9.6). Returns whether the alert was written; conn is spent either way.
+%% Read only from a duplex RX owner, notifying the writer as soon as an authenticated update is requested.
+% !caps: (!io !e)
+% -spec acr_tls_read_duplex(tlsconnection(), integer(), fun(() -> boolean())) -> {tlsconnection(), R} | nil.
+acr_tls_read_duplex(Conn, TimeoutMs, Notify) ->
+    case (tlsconnmeta_lane(tlsconnection_meta(Conn)) =:= 2) of
+        true -> tls_read_owned(Conn, TimeoutMs, Notify);
+        false -> nil
+    end.
+
+%% Seal and flush the terminal alert from a state whose epoch has already been retired.
+% local
+% !caps: !io
+% -spec tls_send_close(tlsconnection()) -> boolean().
+tls_send_close(C) ->
+    Rec = tls_seal_tx(C, 21, bytes_u16_be(256)),
+    case (not (Rec =:= nil orelse Rec =:= [])) of true -> tls_flush(C, [Rec]); false -> nil end.
+
+%% Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
+%% on failure close immediately because the last write's offset may be unknown.
 % !caps: !io
 % -spec acr_tls_close_notify(tlsconnection()) -> boolean().
 acr_tls_close_notify(Conn) ->
-    Client = tlsconnection_client(Conn),
-    (not al_null(tls_write_enc(
-    tlsconnection_fd(Conn),
-    case al_truthy(Client) of
-        true -> tlsconnection_c_key(Conn);
-        false -> tlsconnection_s_key(Conn)
-    end,
-    case al_truthy(Client) of
-        true -> tlsconnection_c_iv(Conn);
-        false -> tlsconnection_s_iv(Conn)
-    end,
-    tls_write_seq(Conn),
-    21,
-    bytes_u16_be(256)
-))).
+    C = tls_claim(Conn, 1, true),
+    case ((C =:= nil orelse C =:= []) orelse al_truthy(tls_send_close(C))) of
+        true -> (not (C =:= nil orelse C =:= []));
+        false ->
+            tls_abort(tlsconnection_fd(C)),
+            nil
+    end.
 
-%% Send close_notify when the write sequence is still usable, then release the socket once.
+%% Consume the live state, send close_notify when possible and release the socket once.
 % !caps: !io
 % -spec acr_tls_close(tlsconnection()) -> boolean().
 acr_tls_close(Conn) ->
-    Fd = tlsconnection_fd(Conn),
-    acr_tls_close_notify(Conn),
-    acr_tcp_close(Fd).
+    C = tls_claim(Conn, 1, true),
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false ->
+            tls_send_close(C),
+            acr_tcp_close(tlsconnection_fd(C))
+    end.
 
 %% Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256) or 4867 (TLS_CHACHA20_POLY1305_SHA256).
 % -spec acr_tls_cipher(tlsconnection()) -> integer().
@@ -3031,6 +3561,17 @@ acr_tls_update_owed(Conn) ->
 % -spec acr_tls_peer_cert(tlsconnection()) -> string().
 acr_tls_peer_cert(Conn) ->
     tlsconnmeta_peer_cert(tlsconnection_meta(Conn)).
+
+%% Whether this connection was resumed via RFC 8446 TLS 1.3 PSK (psk_dhe_ke).
+% -spec acr_tls_resumed(tlsconnection()) -> boolean().
+acr_tls_resumed(Conn) ->
+    tlsconnmeta_resumed(tlsconnection_meta(Conn)).
+
+%% Latest serialized NewSessionTicket and its resumption secret, or "" if absent.
+%% Keep it in trusted confidential storage and reuse only via 'session-ticket.
+% -spec acr_tls_take_ticket(tlsconnection()) -> string().
+acr_tls_take_ticket(Conn) ->
+    tlsconnmeta_ticket(tlsconnection_meta(Conn)).
 
 %% Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 % local
@@ -3163,7 +3704,7 @@ acr_https_handle_conn(Fd, CertDer, PrivSeed, Handler) ->
             end
     end.
 
-%% Make HTTPS GET request (unpinned).
+%% Make an HTTPS GET request authenticated by the system CA bundle and the host identity (see acr-tls-connect).
 % !caps: (!io !fs-ro)
 % -spec acr_https_get(string(), integer(), string()) -> string() | nil.
 acr_https_get(Host, Port, Path) ->
@@ -3213,7 +3754,7 @@ acr_https_read_loop(Conn, Deadline, Acc, MaxLen, RemEmpty) ->
             end
     end.
 
-%% Internal HTTPS request implementation with optional Ed25519 pubkey pinning. timeout-ms bounds the
+%% Internal HTTPS request implementation: Ed25519 pubkey pinning, else system CA trust. timeout-ms bounds the
 %% whole exchange. Rejects CR/LF/whitespace/control bytes in method, path, or host before connecting.
 % local
 % !caps: (!io !fs-ro)
@@ -3289,7 +3830,8 @@ acr_https_request_connection(Conn, Host, Method, Path, Body, Deadline) ->
             end
     end.
 
-%% Make HTTPS request (unpinned). Returns verified response body or nil.
+%% Make an HTTPS request authenticated by the system CA bundle and the host identity (see acr-tls-connect).
+%% Returns the verified response body or nil.
 % !caps: (!io !fs-ro)
 % -spec acr_https_request(string(), integer(), string(), string(), string(), integer()) -> string() | nil.
 acr_https_request(Host, Port, Method, Path, Body, TimeoutMs) ->
@@ -3342,6 +3884,15 @@ al_assert(Cond, Kind) ->
         true -> ok;
         false -> erlang:error({contract_failed, Kind})
     end.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

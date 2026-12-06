@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -172,7 +172,7 @@ func xaAirRtSParams(ps any, env any, abiRev any, ptrRev any) any {
 			mut := alEqual(ty, []any{alSym("slice"), alSym("u8"), alSym("mut")})
 			return xaAirRtSParams(
 				alTail(ps),
-				xaSbPut(nm, []any{ptr, len_2, mut}, env),
+				xaSbPut(nm, []any{ptr, len_2, mut, base}, env),
 				alCons([]any{len_2, alSym("i64")}, alCons([]any{base, alSym("i64")}, abiRev)),
 				alCons([]any{ptr, alSym("ptr"), []any{alSym("i64->ptr"), base}}, ptrRev),
 			)
@@ -611,7 +611,7 @@ func xaAirRtSSyms(stk any, acc any) any {
 }
 
 // Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
-// at, at-unchecked or load-u64 yield loaded data, so neither their slice nor their index symbols count.
+// slice/field loads yield loaded data, so neither their slice nor their index symbols count.
 func xaAirRtSFlowSyms(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -623,7 +623,14 @@ func xaAirRtSFlowSyms(stk any, acc any) any {
 	} else if (pairp(alHead(stk)) &&
 		alTruthy(xaAirRtInListP(
 			alHead(alHead(stk)),
-			[]any{alSym("at"), alSym("at-unchecked"), alSym("load-u64")},
+			[]any{
+				alSym("at"),
+				alSym("at-unchecked"),
+				alSym("load-u16"),
+				alSym("load-u32"),
+				alSym("load-u64"),
+				alSym("field-get"),
+			},
 		))) {
 		return xaAirRtSFlowSyms(alTail(stk), acc)
 	} else if pairp(alHead(stk)) {
@@ -704,9 +711,9 @@ func xaAirRtSRelBinds(bs any, rel any, changed any) any {
 	}
 }
 
-// One relevance pass over a worklist of source forms: index operands of at/load-u64/put! are relevant; relevance
-// flows both ways across assignments and bindings and to every symbol of a comparison that mentions a relevant
-// one. Returns (changed . rel).
+// One relevance pass over a worklist of source forms: index operands of slice/field loads and stores are relevant;
+// relevance flows both ways across assignments and bindings and to every symbol of a comparison that mentions a
+// relevant one. Returns (changed . rel).
 func xaAirRtSRelPass(stk any, rel any, changed any) any {
 	if (stk == nil) {
 		return alCons(changed, rel)
@@ -718,8 +725,23 @@ func xaAirRtSRelPass(stk any, rel any, changed any) any {
 			op := alHead(f)
 			n := xaListLen(f)
 			r := func() any {
-				if ((alEq(op, alSym("at")) || alEq(op, alSym("load-u64")) || alEq(op, alSym("put!"))) && (n >= 3)) {
+				if (alTruthy(xaAirRtInListP(
+						op,
+						[]any{
+							alSym("at"),
+							alSym("load-u16"),
+							alSym("load-u32"),
+							alSym("load-u64"),
+							alSym("put!"),
+							alSym("put-u16!"),
+							alSym("put-u32!"),
+							alSym("put-u64!"),
+						},
+					)) &&
+					(n >= 3)) {
 					return xaAirRtSRelAdd(xaAirRtSSyms([]any{nth(2, f)}, nil), rel, changed)
+				} else if ((alEq(op, alSym("field-get")) || alEq(op, alSym("field-put!"))) && (n >= 5)) {
+					return xaAirRtSRelAdd(xaAirRtSSyms([]any{nth(4, f)}, nil), rel, changed)
 				} else if (alEq(op, alSym("set!")) && (n == 3) && symbolp(nth(1, f))) {
 					return xaAirRtSRelFlow(nth(1, f), nth(2, f), rel, changed)
 				} else if ((alEq(op, alSym("let")) || alEq(op, alSym("let*"))) && (n >= 2)) {
@@ -828,10 +850,58 @@ func xaAirRtSSmallLit(x any) any {
 	}
 }
 
-// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal.
+// Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil.
+func xaAirRtSConstForm(x any, env any) any {
+	stbl := xaSbGetVal("xa-s-structs", env)
+	if ((stbl == nil) || (!pairp(x))) {
+		return nil
+	} else if (alTruthy(xaAirRtSFormP(x, 2)) && alEq(alHead(x), alSym("sizeof")) && symbolp(nth(1, x))) {
+		se := xaSbGet(symbolToString(nth(1, x)), stbl)
+		if (se == nil) {
+			return nil
+		} else {
+			return nth(0, alTail(se))
+		}
+	} else if (alTruthy(xaAirRtSFormP(x, 3)) &&
+		alEq(alHead(x), alSym("offsetof")) &&
+		symbolp(nth(1, x)) &&
+		symbolp(nth(2, x))) {
+		se := xaSbGet(symbolToString(nth(1, x)), stbl)
+		if (se == nil) {
+			return nil
+		} else {
+			fe := xaSbGet(symbolToString(nth(2, x)), nth(2, alTail(se)))
+			if (fe == nil) {
+				return nil
+			} else {
+				return nth(0, alTail(fe))
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil.
+func xaAirRtSSmallLitEnv(x any, env any) any {
+	k := xaAirRtSSmallLit(x)
+	if (!(k == nil)) {
+		return k
+	} else {
+		ck := xaAirRtSConstForm(x, env)
+		if ((!(ck == nil)) && alTruthy(xaAirRtSSmallP(ck))) {
+			return ck
+		} else {
+			return nil
+		}
+	}
+}
+
+// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal/struct const.
 func xaAirRtSLinAtom(x any, env any) any {
-	if (!(xaAirRtSSmallLit(x) == nil)) {
-		return alCons(xaAirRtSZero(), x)
+	k := xaAirRtSSmallLitEnv(x, env)
+	if (!(k == nil)) {
+		return alCons(xaAirRtSZero(), k)
 	} else if symbolp(x) {
 		e := func() any { if (x == nil) { return nil }; return xaSbGet(symbolToString(x), env) }()
 		if ((!(e == nil)) && alEq(alTail(e), alSym("i64"))) {
@@ -853,17 +923,18 @@ func xaAirRtSLinAtom(x any, env any) any {
 
 // Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 // Returns (innermost-term . constants innermost-first).
-func xaAirRtSLinPeel(x any, ks any) any {
+func xaAirRtSLinPeel(x any, env any, ks any) any {
 	if (alTruthy(xaAirRtSFormP(x, 3)) && (alEq(alHead(x), alSym("+")) || alEq(alHead(x), alSym("-")))) {
-		kr := xaAirRtSSmallLit(nth(2, x))
-		kl := func() any { if alEq(alHead(x), alSym("+")) { return xaAirRtSSmallLit(nth(1, x)) }; return nil }()
+		kr := xaAirRtSSmallLitEnv(nth(2, x), env)
+		kl := func() any { if alEq(alHead(x), alSym("+")) { return xaAirRtSSmallLitEnv(nth(1, x), env) }; return nil }()
 		if (!(kr == nil)) {
 			return xaAirRtSLinPeel(
 				nth(1, x),
+				env,
 				alCons(func() any { if alEq(alHead(x), alSym("+")) { return kr }; return (0 - kr) }(), ks),
 			)
 		} else if (!(kl == nil)) {
-			return xaAirRtSLinPeel(nth(2, x), alCons(kl, ks))
+			return xaAirRtSLinPeel(nth(2, x), env, alCons(kl, ks))
 		} else {
 			return alCons(x, ks)
 		}
@@ -888,7 +959,7 @@ func xaAirRtSLinSum(fs any, p any, k any, ks any) any {
 
 // Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
 func xaAirRtSLin(x any, env any, fs any) any {
-	pk := xaAirRtSLinPeel(x, nil)
+	pk := xaAirRtSLinPeel(x, env, nil)
 	base := xaAirRtSLinAtom(alHead(pk), env)
 	if (base == nil) {
 		return nil
@@ -1204,8 +1275,29 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, 8, env, fs)
 			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return []any{alSym("load"), alSym("i64"), alHead(sl), idx} }; return []any{alSym("xa-s-load-u64"), mode, alHead(sl), nth(1, sl), idx} }())
-		} else if (alEq(op, alSym("ctz")) && alTruthy(xaAirRtSFormP(x, 2))) {
-			return alCons(alSym("i64"), []any{alSym("ctz"), xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)})
+		} else if ((alEq(op, alSym("load-u16")) || alEq(op, alSym("load-u32"))) && alTruthy(xaAirRtSFormP(x, 3))) {
+			w := func() any { if alEq(op, alSym("load-u16")) { return 2 }; return 4 }()
+			sl := xaAirRtSSlice(nth(1, x), env)
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+			mode := xaAirRtSCheckMode(nth(2, x), sl, w, env, fs)
+			return alCons(alSym("i64"), []any{alSym("xa-s-load-w"), w, 0, mode, alHead(sl), nth(1, sl), idx})
+		} else if (alEq(op, alSym("sizeof")) && alTruthy(xaAirRtSFormP(x, 2))) {
+			return alCons(alSym("i64"), nth(0, xaAirRtSLookupStruct(nth(1, x), env)))
+		} else if (alEq(op, alSym("offsetof")) && alTruthy(xaAirRtSFormP(x, 3))) {
+			return alCons(alSym("i64"), nth(0, xaAirRtSLookupField(nth(1, x), nth(2, x), env)))
+		} else if (alEq(op, alSym("field-get")) && alTruthy(xaAirRtSFormP(x, 5))) {
+			fld := xaAirRtSLookupField(nth(1, x), nth(2, x), env)
+			off := nth(0, fld)
+			w := nth(1, fld)
+			sl := xaAirRtSSlice(nth(3, x), env)
+			idx := xaAirRtSExpr(nth(4, x), alSym("i64"), env, fs)
+			mode := xaAirRtSCheckMode(nth(4, x), sl, (off + w), env, fs)
+			return alCons(alSym("i64"), []any{alSym("xa-s-load-w"), w, off, mode, alHead(sl), nth(1, sl), idx})
+		} else if (alEq(op, alSym("call-leaf")) && (xaListLen(x) >= 2)) {
+			return alCons(alSym("i64"), xaAirRtSExpandCallLeaf(nth(1, x), alTail(alTail(x)), env, fs))
+		} else if (alTruthy(xaAirRtSUnopP(op)) && alTruthy(xaAirRtSFormP(x, 2))) {
+			e := xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)
+			return alCons(alSym("i64"), func() any { if alEq(op, alSym("bit-not")) { return []any{alSym("xor"), e, -1} }; return []any{op, e} }())
 		} else if (alEq(op, alSym("if")) && alTruthy(xaAirRtSFormP(x, 4))) {
 			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env, fs)
 			a := xaAirRtSExpr(nth(2, x), alSym("i64"), env, xaAirRtSCondFacts(nth(1, x), true, env, fs))
@@ -1218,7 +1310,16 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 		} else if (alTruthy(xaAirRtSFormP(x, 3)) && alTruthy(xaAirRtSBinopP(op))) {
 			math := xaAirRtInListP(
 				op,
-				[]any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("bit-or"), alSym("bit-xor")},
+				[]any{
+					alSym("+"),
+					alSym("-"),
+					alSym("*"),
+					alSym("umulh"),
+					alSym("mulh"),
+					alSym("bit-and"),
+					alSym("bit-or"),
+					alSym("bit-xor"),
+				},
 			)
 			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)
 			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
@@ -1235,6 +1336,21 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 	}
 }
 
+// Returns true if op is a whitelisted total 64-bit unary ALU operator.
+func xaAirRtSUnopP(op any) any {
+	return xaAirRtInListP(
+		op,
+		[]any{
+			alSym("ctz"),
+			alSym("clz"),
+			alSym("popcnt"),
+			alSym("bswap64"),
+			alSym("neg"),
+			alSym("bit-not"),
+		},
+	)
+}
+
 // Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
 func xaAirRtSBinopP(op any) any {
 	return xaAirRtInListP(
@@ -1243,6 +1359,8 @@ func xaAirRtSBinopP(op any) any {
 			alSym("+"),
 			alSym("-"),
 			alSym("*"),
+			alSym("umulh"),
+			alSym("mulh"),
 			alSym("bit-and"),
 			alSym("bit-or"),
 			alSym("bit-xor"),
@@ -1432,6 +1550,31 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs)
 			return []any{[]any{alSym("xa-s-byte-put"), mode, alHead(sl), nth(1, sl), idx, val}, fs, nil, brk}
+		} else if ((alEq(op, alSym("put-u16!")) || alEq(op, alSym("put-u32!")) || alEq(op, alSym("put-u64!"))) &&
+			(n == 4)) {
+			w := func() any {
+				if alEq(op, alSym("put-u16!")) {
+					return 2
+				} else if alEq(op, alSym("put-u32!")) {
+					return 4
+				} else {
+					return 8
+				}
+			}()
+			sl := xaAirRtSMutSlice(nth(1, x), env)
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
+			mode := xaAirRtSCheckMode(nth(2, x), sl, w, env, fs)
+			return []any{[]any{alSym("xa-s-put-w"), w, 0, mode, alHead(sl), nth(1, sl), idx, val}, fs, nil, brk}
+		} else if (alEq(op, alSym("field-put!")) && (n == 6)) {
+			fld := xaAirRtSLookupField(nth(1, x), nth(2, x), env)
+			off := nth(0, fld)
+			w := nth(1, fld)
+			sl := xaAirRtSMutSlice(nth(3, x), env)
+			idx := xaAirRtSExpr(nth(4, x), alSym("i64"), env, fs)
+			val := xaAirRtSExpr(nth(5, x), alSym("i64"), env, fs)
+			mode := xaAirRtSCheckMode(nth(4, x), sl, (off + w), env, fs)
+			return []any{[]any{alSym("xa-s-put-w"), w, off, mode, alHead(sl), nth(1, sl), idx, val}, fs, nil, brk}
 		} else if (alEq(op, alSym("break")) && (n == 1)) {
 			if alEq(brk, alSym("none")) {
 				panic("Alien-S: break outside while")
@@ -1493,8 +1636,295 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 	}
 }
 
-// Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
-func xaAirRtSExpand(form any) any {
+// Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
+func xaAirRtSLookupStruct(sname any, env any) any {
+	nm := xaAirRtSName(sname)
+	stbl := xaSbGetVal("xa-s-structs", env)
+	e := func() any { if (stbl == nil) { return nil }; return xaSbGet(nm, stbl) }()
+	if (e == nil) {
+		panic(alCat("Alien-S: unknown struct-layout ", nm))
+	} else {
+		return alTail(e)
+	}
+}
+
+// Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error.
+func xaAirRtSLookupField(sname any, fname any, env any) any {
+	sd := xaAirRtSLookupStruct(sname, env)
+	fnm := xaAirRtSName(fname)
+	fe := xaSbGet(fnm, nth(2, sd))
+	if (fe == nil) {
+		panic(alCat("Alien-S: unknown field ", fnm, " in struct-layout ", xaAirRtSName(sname)))
+	} else {
+		return alTail(fe)
+	}
+}
+
+// Returns the byte width of a supported struct-layout field type (`u8`/`u16`/`u32`/`u64`/`i64`) or errors.
+func xaAirRtSFieldWidth(ty any) any {
+	if alEq(ty, alSym("u8")) {
+		return 1
+	} else if alEq(ty, alSym("u16")) {
+		return 2
+	} else if alEq(ty, alSym("u32")) {
+		return 4
+	} else if (alEq(ty, alSym("u64")) || alEq(ty, alSym("i64"))) {
+		return 8
+	} else {
+		panic("Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64")
+	}
+}
+
+// Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`.
+func xaAirRtSAlignUp(off any, align any) any {
+	rem := alMod(off, align)
+	if (rem == 0) {
+		return off
+	} else {
+		return (off + (align - rem))
+	}
+}
+
+// Parses struct-layout fields into `(total-size max-align field-map)`, enforcing natural or packed alignment.
+func xaAirRtSParseFields(fs any, packedP any, off any, maxa any, fmap any) any {
+	if (fs == nil) {
+		tot := func() any { if alTruthy(packedP) { return off }; return xaAirRtSAlignUp(off, maxa) }()
+		if (tot > 65536) {
+			panic("Alien-S: struct-layout exceeds 65536-byte limit")
+		} else {
+			return []any{tot, maxa, fmap}
+		}
+	} else {
+		f := alHead(fs)
+		ok := func() any { if alTruthy(xaAirRtSFormP(f, 2)) { return true }; return func() any { panic("Alien-S: expected (field type) in struct-layout") }() }()
+		fnm := xaAirRtSName(alHead(f))
+		dup := func() any { if (xaSbGet(fnm, fmap) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate struct field ", fnm)) }() }()
+		w := xaAirRtSFieldWidth(nth(1, f))
+		fa := func() any { if alTruthy(packedP) { return 1 }; return w }()
+		aoff := xaAirRtSAlignUp(off, fa)
+		nmaxa := func() any { if (fa > maxa) { return fa }; return maxa }()
+		return xaAirRtSParseFields(alTail(fs), packedP, (aoff + w), nmaxa, xaSbPut(fnm, []any{aoff, w}, fmap))
+	}
+}
+
+// Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
+func xaAirRtSParseStruct(form any, stbl any) any {
+	rest := alTail(form)
+	packedP := (pairp(rest) && symbolp(alHead(rest)) && alEqual(symbolToString(alHead(rest)), ":packed"))
+	after := func() any { if alTruthy(packedP) { return alTail(rest) }; return rest }()
+	if (!(pairp(after) && pairp(alTail(after)))) {
+		panic("Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
+	} else {
+		snm := xaAirRtSName(alHead(after))
+		dup := func() any { if (xaSbGet(snm, stbl) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate struct-layout ", snm)) }() }()
+		desc := xaAirRtSParseFields(alTail(after), packedP, 0, 1, map[any]any{})
+		return xaSbPut(snm, desc, stbl)
+	}
+}
+
+// Returns true if `s` starts with prefix `pfx`.
+func xaAirRtSPfxP(s any, pfx any) any {
+	n := alLen(pfx)
+	return ((alLen(s) >= n) && alEqual(alSub(s, 0, n), pfx))
+}
+
+// Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
+func xaAirRtSModFnName(x any) any {
+	nm := xaAirRtSName(x)
+	if (alTruthy(xaAirRtSPfxP(nm, "rt_")) ||
+		alTruthy(xaAirRtSPfxP(nm, "_")) ||
+		alTruthy(xaAirRtSPfxP(nm, "xa_")) ||
+		alTruthy(xaAirRtSPfxP(nm, "m4b_")) ||
+		alTruthy(xaAirRtSPfxP(nm, "acr_")) ||
+		alTruthy(xaAirRtSPfxP(nm, "xfn_")) ||
+		alTruthy(xaAirRtSPfxP(nm, "alien_")) ||
+		alEqual(nm, "main")) {
+		panic(alCat("Alien-S: reserved leaf name ", nm))
+	} else {
+		return nm
+	}
+}
+
+// Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature.
+func xaAirRtSParamKinds(ps any, kindsRev any, nwords any) any {
+	if (ps == nil) {
+		if (nwords > 6) {
+			panic("Alien-S: leaf exceeds 6 flattened ABI parameter words")
+		} else {
+			return reverse(kindsRev)
+		}
+	} else {
+		p := alHead(ps)
+		ok := func() any { if alTruthy(xaAirRtSFormP(p, 2)) { return true }; return func() any { panic("Alien-S: expected (name type) parameter") }() }()
+		ty := nth(1, p)
+		if alEq(ty, alSym("i64")) {
+			return xaAirRtSParamKinds(alTail(ps), alCons(alSym("i64"), kindsRev), alWrap((nwords + 1)))
+		} else if alEqual(ty, []any{alSym("slice"), alSym("u8")}) {
+			return xaAirRtSParamKinds(alTail(ps), alCons(alSym("slice-ro"), kindsRev), alWrap((nwords + 2)))
+		} else if alEqual(ty, []any{alSym("slice"), alSym("u8"), alSym("mut")}) {
+			return xaAirRtSParamKinds(alTail(ps), alCons(alSym("slice-mut"), kindsRev), alWrap((nwords + 2)))
+		} else {
+			panic("Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter")
+		}
+	}
+}
+
+// Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint.
+func xaAirRtSCallArgs(args any, kinds any, env any, fs any, seenSl any, acc any) any {
+	if ((args == nil) && (kinds == nil)) {
+		return reverse(acc)
+	} else if ((args == nil) || (kinds == nil)) {
+		panic("Alien-S: call-leaf argument count mismatch")
+	} else {
+		a := alHead(args)
+		k := alHead(kinds)
+		if alEq(k, alSym("i64")) {
+			return xaAirRtSCallArgs(
+				alTail(args),
+				alTail(kinds),
+				env,
+				fs,
+				seenSl,
+				alCons(xaAirRtSExpr(a, alSym("i64"), env, fs), acc),
+			)
+		} else if (alEq(k, alSym("slice-ro")) || alEq(k, alSym("slice-mut"))) {
+			sl := func() any { if alEq(k, alSym("slice-mut")) { return xaAirRtSMutSlice(a, env) }; return xaAirRtSSlice(a, env) }()
+			snm := xaAirRtSName(a)
+			prev := xaSbGet(snm, seenSl)
+			isMut := alEq(k, alSym("slice-mut"))
+			aliasOk := func() any { if ((!(prev == nil)) && (alTruthy(isMut) || alTruthy(alTail(prev)))) { return func() any { panic(alCat("Alien-S: call-leaf passes same slice twice with mutable access: ", snm)) }() }; return true }()
+			seen1 := xaSbPut(
+				snm,
+				alOr(isMut, func() any { return alAnd((!(prev == nil)), func() any { return alTail(prev) }) }),
+				seenSl,
+			)
+			return xaAirRtSCallArgs(
+				alTail(args),
+				alTail(kinds),
+				env,
+				fs,
+				seen1,
+				alCons(nth(1, sl), alCons(nth(3, sl), acc)),
+			)
+		} else {
+			panic("Alien-S: internal invalid call-leaf parameter kind")
+		}
+	}
+}
+
+// Expands `(call-leaf callee arg...)` into `(xa-s-call-leaf "callee" abi-args...)`.
+func xaAirRtSExpandCallLeaf(callee any, args any, env any, fs any) any {
+	cnm := xaAirRtSName(callee)
+	ftbl := xaSbGetVal("xa-s-fns", env)
+	e := func() any { if (ftbl == nil) { return nil }; return xaSbGet(cnm, ftbl) }()
+	if (e == nil) {
+		panic(alCat("Alien-S: unknown call-leaf callee ", cnm))
+	} else {
+		return alCons(alSym("xa-s-call-leaf"), alCons(cnm, xaAirRtSCallArgs(args, alTail(e), env, fs, map[any]any{}, nil)))
+	}
+}
+
+// Collects all distinct callee names mentioned by `(call-leaf callee ...)` forms inside worklist `stk`.
+func xaAirRtSCollectCalls(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if (!pairp(alHead(stk))) {
+		return xaAirRtSCollectCalls(alTail(stk), acc)
+	} else if (alTruthy(xaAirProperListP(alHead(stk))) &&
+		(xaListLen(alHead(stk)) >= 2) &&
+		alEq(alHead(alHead(stk)), alSym("call-leaf")) &&
+		symbolp(nth(1, alHead(stk)))) {
+		cnm := symbolToString(nth(1, alHead(stk)))
+		acc1 := func() any { if alTruthy(xaAirRtInListP(cnm, acc)) { return acc }; return alCons(cnm, acc) }()
+		return xaAirRtSCollectCalls(xaAppendFast(alTail(alTail(alHead(stk))), alTail(stk)), acc1)
+	} else {
+		return xaAirRtSCollectCalls(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), acc)
+	}
+}
+
+// Verifies that the module call-leaf graph has no direct or mutual recursion cycles via iterative DFS.
+func xaAirRtSDagDfs(stk any, edges any, state any) any {
+	if (stk == nil) {
+		return state
+	} else {
+		top := alHead(stk)
+		kind := alHead(top)
+		nm := alTail(top)
+		if alEq(kind, alSym("done")) {
+			return xaAirRtSDagDfs(alTail(stk), edges, xaSbPut(nm, alSym("black"), state))
+		} else if alEq(xaSbGetVal(nm, state), alSym("gray")) {
+			panic(alCat("Alien-S: recursive call-leaf cycle involving ", nm))
+		} else if alEq(xaSbGetVal(nm, state), alSym("black")) {
+			return xaAirRtSDagDfs(alTail(stk), edges, state)
+		} else {
+			callees := xaSbGetVal(nm, edges)
+			return xaAirRtSDagDfs(
+				xaAirRtSPushVisits(callees, alCons(alCons(alSym("done"), nm), alTail(stk))),
+				edges,
+				xaSbPut(nm, alSym("gray"), state),
+			)
+		}
+	}
+}
+
+// Pushes `(visit . callee)` entries onto the DFS worklist.
+func xaAirRtSPushVisits(cs any, stk any) any {
+	if (cs == nil) {
+		return stk
+	} else {
+		return xaAirRtSPushVisits(alTail(cs), alCons(alCons(alSym("visit"), alHead(cs)), stk))
+	}
+}
+
+// Checks every leaf in `names` for acyclicity in `edges`.
+func xaAirRtSCheckDag(names any, edges any, state any) any {
+	if (names == nil) {
+		return true
+	} else {
+		return xaAirRtSCheckDag(
+			alTail(names),
+			edges,
+			xaAirRtSDagDfs([]any{alCons(alSym("visit"), alHead(names))}, edges, state),
+		)
+	}
+}
+
+// Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
+func xaAirRtSScanMod(forms any, stbl any, ftbl any, edges any, defs any, names any) any {
+	if (forms == nil) {
+		return []any{stbl, ftbl, edges, reverse(defs), reverse(names)}
+	} else {
+		f := alHead(forms)
+		if (!(pairp(f) && alTruthy(xaAirProperListP(f)))) {
+			panic("Alien-S: expected (struct-layout ...) or (def ...) in module")
+		} else if alEq(alHead(f), alSym("struct-layout")) {
+			return xaAirRtSScanMod(alTail(forms), xaAirRtSParseStruct(f, stbl), ftbl, edges, defs, names)
+		} else if (alEq(alHead(f), alSym("def")) &&
+			(xaListLen(f) >= 6) &&
+			alTruthy(xaAirProperListP(nth(2, f))) &&
+			alEq(nth(3, f), alSym("->")) &&
+			alEq(nth(4, f), alSym("i64"))) {
+			nm := xaAirRtSModFnName(nth(1, f))
+			dup := func() any { if (xaSbGet(nm, ftbl) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate leaf def ", nm)) }() }()
+			kinds := xaAirRtSParamKinds(nth(2, f), nil, 0)
+			src := alTail(alTail(alTail(alTail(alTail(f)))))
+			cs := xaAirRtSCollectCalls(src, nil)
+			return xaAirRtSScanMod(
+				alTail(forms),
+				stbl,
+				xaSbPut(nm, kinds, ftbl),
+				xaSbPut(nm, cs, edges),
+				alCons(f, defs),
+				alCons(nm, names),
+			)
+		} else {
+			panic("Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module")
+		}
+	}
+}
+
+// Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
+func xaAirRtSExpandIn(form any, stbl any, ftbl any) any {
 	if (!(pairp(form) &&
 		alTruthy(xaAirProperListP(form)) &&
 		(xaListLen(form) >= 6) &&
@@ -1507,7 +1937,9 @@ func xaAirRtSExpand(form any) any {
 		name := xaAirRtSName(nth(1, form))
 		p := xaAirRtSParams(nth(2, form), map[any]any{}, nil, nil)
 		src := alTail(alTail(alTail(alTail(alTail(form)))))
-		env := xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2, form), nil)), nth(0, p))
+		env0 := xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2, form), nil)), nth(0, p))
+		env1 := func() any { if (stbl == nil) { return env0 }; return xaSbPut("xa-s-structs", stbl, env0) }()
+		env := func() any { if (ftbl == nil) { return env1 }; return xaSbPut("xa-s-fns", ftbl, env1) }()
 		body := nth(0, xaAirRtSStmts(src, env, nil, alSym("none"), nil, nil))
 		ptrs := nth(2, p)
 		stmts := func() any { if (ptrs == nil) { return body }; return []any{alCons(alSym("let"), alCons(ptrs, body))} }()
@@ -1523,5 +1955,36 @@ func xaAirRtSExpand(form any) any {
 			stmts,
 		)
 	}
+}
+
+// Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
+func xaAirRtSExpand(form any) any {
+	return xaAirRtSExpandIn(form, nil, nil)
+}
+
+// Expands all def forms in a scanned module into routine ASTs in declaration order.
+func xaAirRtSExpandDefs(defs any, stbl any, ftbl any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtSExpandDefs(
+			alTail(defs),
+			stbl,
+			ftbl,
+			alCons(xaAirRtSExpandIn(alHead(defs), stbl, ftbl), acc),
+		)
+	}
+}
+
+// Expands a typed Alien-S module containing `(struct-layout ...)` and `(def ...)` leaves into noguard routines.
+func xaAirRtSExpandMod(forms any) any {
+	sc := xaAirRtSScanMod(forms, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil)
+	stbl := nth(0, sc)
+	ftbl := nth(1, sc)
+	edges := nth(2, sc)
+	defs := nth(3, sc)
+	names := nth(4, sc)
+	dagOk := xaAirRtSCheckDag(names, edges, map[any]any{})
+	return xaAirRtSExpandDefs(defs, stbl, ftbl, nil)
 }
 

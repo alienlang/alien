@@ -1,0 +1,175 @@
+;;; Dense mixed-integer branch-and-bound and exact discrete optimization.
+(module exp.milp
+  (import result :as res)
+  (import exp.combopt_limits :as lim)
+  (import exp.milp_lp :as lp)
+  (import exp.milp_discrete :as d)
+  (import exp.stats_num :as n)
+  (export MilpResult MilpOptimal MilpInfeasible MilpUnbounded MilpNodeLimit MilpInvalid
+    Candidate candidate-value candidate-x milp-solve
+    Knapsack knapsack-value knapsack-weight knapsack-items knapsack-01
+    Tour tour-value tour-cities tsp-solve)
+
+  (type Candidate lp/Candidate)
+  (type Knapsack d/Knapsack)
+  (type Tour d/Tour)
+
+  ;; A budget stop preserves the best certified incumbent, if the search found one.
+  (data MilpResult
+    (MilpOptimal (obj f64) (x f64-vec))
+    (MilpInfeasible)
+    (MilpUnbounded)
+    (MilpNodeLimit (best (res/Option Candidate)))
+    (MilpInvalid (reason str)))
+
+  ;; Exposes the certified incumbent objective on a node-limit return.
+  (def candidate-value ((x Candidate)) -> f64 (lp/candidate-value x))
+
+  ;; Exposes the incumbent coordinates on a node-limit return.
+  (def candidate-x ((x Candidate)) -> f64-vec (lp/candidate-x x))
+
+  ;; Stores an inherited lower bound. Unbounded ancestors have no finite bound.
+  (struct Job (box lp/Bounds) (open bool) (bound f64) (ticket i64))
+
+  ;; Leftist priority queue keeps heap merges logarithmic without mutable task objects.
+  (data Queue (Empty) (Node (rank i64) (job Job) (left Queue) (right Queue)))
+
+  ;; Unbounded ancestors sort first; increasing job tickets provide stable FIFO ties.
+  (def- earlier? ((a Job) (b Job)) -> bool
+    (cond
+      ((and (job-open a) (not (job-open b))) t)
+      ((and (job-open b) (not (job-open a))) nil)
+      ((f64< (job-bound a) (job-bound b)) t)
+      ((f64> (job-bound a) (job-bound b)) nil)
+      (t (fx< (job-ticket a) (job-ticket b)))))
+
+  ;; Rank is the length of the shortest path to an empty subtree.
+  (def- rank ((q Queue)) -> i64
+    (match q ((Empty) 0) ((Node r _ _ _) r)))
+
+  ;; Restores the leftist rank invariant after merging on the right spine.
+  (def- leftist-node ((j Job) (a Queue) (b Queue)) -> Queue
+    (let ((ar (rank a)) (br (rank b)))
+      (if (fx< ar br) (Node (fx+ ar 1) j b a) (Node (fx+ br 1) j a b))))
+
+  ;; Combines two queues, preserving both best-bound order and the rank invariant.
+  (def- merge-queue ((a Queue) (b Queue)) -> Queue
+    (match a
+      ((Empty) b)
+      ((Node _ j l r)
+       (match b
+         ((Empty) a)
+         ((Node _ k m s)
+          (if (earlier? j k) (leftist-node j l (merge-queue r b)) (leftist-node k m (merge-queue a s))))))))
+
+  ;; Grants earlier insertion to the floor branch on ties, tightening rather than replacing bounds.
+  (def- branches ((q Queue) (box lp/Bounds) (j i64) (v f64) (value f64) (ray bool) (id i64)) -> Queue
+    (let* ((lo (lp/bounds-lo box)) (hi (lp/bounds-hi box)) (old-lo (at lo j)) (old-hi (at hi j))
+           (f (lp/floor-f v)) (c (lp/ceil-f v))
+           (le (lp/make-bounds lo (put hi j (if (null old-hi) f (n/min-f old-hi f)))))
+           (ge (lp/make-bounds (put lo j (if (null old-lo) c (n/max-f old-lo c))) hi)))
+      (merge-queue q (leftist-node (make-job le ray value id) (Node 1 (make-job ge ray value (fx+ id 1)) (Empty) (Empty)) (Empty)))))
+
+  ;; Leave room for LP objective roundoff even when an integer objective has exact unit spacing.
+  (def- prunable? ((model lp/Model) (open bool) (bound f64) (best (res/Option Candidate))) -> bool
+    (match best
+      ((res/None) nil)
+      ((res/Some b)
+       (and (not open)
+         (let* ((value (lp/candidate-value b)) (scale (n/abs value))
+                (delta (if (lp/model-lattice model)
+                         (f64- (n/min-f 0.49 (n/max-f 1e-6 (f64* 1e-9 (f64+ 1.0 scale)))) 1.0)
+                         (f64* 1e-9 (n/max-f 1.0 scale)))))
+           (f64> (f64- bound value) delta))))))
+
+  ;; Stable ties retain the earlier certified incumbent.
+  (def- improve ((best (res/Option Candidate)) (x Candidate)) -> (res/Option Candidate)
+    (match best
+      ((res/None) (res/Some x))
+      ((res/Some b) (if (f64< (lp/candidate-value x) (lp/candidate-value b)) (res/Some x) best))))
+
+  ;; With no frontier left, the incumbent is optimal, or the model is infeasible.
+  (def- finished ((best (res/Option Candidate))) -> MilpResult
+    (match best
+      ((res/None) (MilpInfeasible))
+      ((res/Some b) (MilpOptimal (lp/candidate-value b) (lp/candidate-x b)))))
+
+  ;; An unbounded LP needs a strictly feasible integer point; a failed snap must still branch.
+  (def- accept ((model lp/Model) (job Job) (x f64-vec) (value f64) (ray bool) (rest Queue)
+                (left i64) (ticket i64) (pivots i64) (best (res/Option Candidate))) -> MilpResult
+    (let* ((box (job-box job)) (exact (lp/snap model x (f64-vec-make (len x) 0.0) 0)))
+      (match (lp/certify model box exact ray)
+        ((res/None)
+         (let ((j (lp/branch-index model x 0 -1 0.0)))
+           (if (fx< j 0) (MilpInvalid "milp: rounded point failed its primal certificate")
+             (search model (branches rest box j (f64-vec-ref x j) value ray ticket) left (fx+ ticket 2) pivots best))))
+        ((res/Some b) (if ray (MilpUnbounded) (search model rest left ticket pivots (improve best b)))))))
+
+  ;; Pops the smallest certified lower bound before spending one node of the relaxation budget.
+  (def- search ((model lp/Model) (queue Queue) (left i64) (ticket i64) (pivots i64)
+                (best (res/Option Candidate))) -> MilpResult
+    (match queue
+      ((Empty) (finished best))
+      ((Node _ job l r)
+       (let* ((box (job-box job)) (rest (merge-queue l r)))
+         (cond
+           ((or (prunable? model (job-open job) (job-bound job) best) (lp/empty-box? box 0))
+            (search model rest left ticket pivots best))
+           ((fx= left 0) (MilpNodeLimit best))
+           (t (let ((remaining (fx- left 1)))
+                (match (lp/probe model box pivots)
+                  ((lp/Dead) (search model rest remaining ticket pivots best))
+                  ((lp/Bad e) (MilpInvalid e))
+                  ((lp/Pending x value ray)
+                   (if (prunable? model ray value best) (search model rest remaining ticket pivots best)
+                     (let ((j (lp/branch-index model x 0 -1 1e-9)))
+                       (if (fx< j 0) (accept model job x value ray rest remaining ticket pivots best)
+                         (search model (branches rest box j (f64-vec-ref x j) value ray ticket) remaining
+                           (fx+ ticket 2) pivots best)))))))))))))
+
+  ;; A model without variables is feasible precisely when every row contains zero.
+  (def- zero-feasible? ((b f64-vec) (i i64)) -> bool
+    (or (fx= i (len b))
+      (and (not (f64< (f64-vec-ref b i) 0.0)) (zero-feasible? b (fx+ i 1)))))
+
+  ;; Solves min c'x over Ax <= b, optional box bounds, and an explicit binary integer mask.
+  (def milp-solve ((a f64-vec) (b f64-vec) (c f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                   (integer u8-vec) (limits lim/OptLimits)) -> MilpResult
+    (let* ((w (len c)) (h (len b)) (budget (lim/optlimits-max-nodes limits))
+           (cap (lim/optlimits-max-cells limits))
+           (tableau (* (+ h (+ (* 2 w) 3)) (+ (* 2 w) 2)))
+           (live (* (* 2 w) (+ budget 2))))
+      (cond
+        ((not (and (lim/opt-limits-valid? limits) (= (* w h) (len a)) (fx= (len lo) w) (fx= (len hi) w)
+                   (fx= (len integer) w) (<= tableau cap) (<= tableau 16000000) (<= live cap)))
+         (MilpInvalid "milp: invalid shape or workspace limit"))
+        ((not (and (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c))) (MilpInvalid "milp: non-finite data"))
+        ((fx= w 0) (if (zero-feasible? b 0) (MilpOptimal 0.0 c) (MilpInfeasible)))
+        (t (let* ((m (lp/build-model a b c integer w lo hi)) (box (lp/make-bounds lo hi)))
+             (if (lp/bounds-valid? m box 0)
+               (search m (Node 1 (make-job (lp/round-bounds m box) t 0.0 0) (Empty) (Empty)) budget 1
+                 (lim/optlimits-max-pivots limits) (res/None))
+               (MilpInvalid "milp: invalid bound or integer mask")))))))
+
+  ;; Returns the exact total value of the selected knapsack items.
+  (def knapsack-value ((k Knapsack)) -> int (d/knapsack-value k))
+
+  ;; Returns the selected items' total weight without scanning them again.
+  (def knapsack-weight ((k Knapsack)) -> int (d/knapsack-weight k))
+
+  ;; Lists the selected original item indices in ascending order.
+  (def knapsack-items ((k Knapsack)) -> (list i64) (d/knapsack-items k))
+
+  ;; Finds an exact 0/1 optimum with item recovery or reports an invalid/oversized instance.
+  (def knapsack-01 ((weights i64-vec) (values i64-vec) (capacity int) (limits lim/OptLimits)) -> (res/Result Knapsack str)
+    (d/knapsack-01 weights values capacity limits))
+
+  ;; Returns the exact distance of the selected closed symmetric tour.
+  (def tour-value ((tour Tour)) -> int (d/tour-value tour))
+
+  ;; Starts and ends at city zero; the zero-city instance has the empty tour.
+  (def tour-cities ((tour Tour)) -> (list i64) (d/tour-cities tour))
+
+  ;; Solves a complete symmetric integer-cost TSP up to twenty cities.
+  (def tsp-solve ((costs i64-vec) (cities int) (limits lim/OptLimits)) -> (res/Result Tour str)
+    (d/tsp-solve costs cities limits)))

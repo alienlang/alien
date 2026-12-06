@@ -1,20 +1,35 @@
 // examples/alienpic/playground/web/playground_app.mjs
-// Browser orchestrator for the Zero-Server AlienPic Full-Stack Wasm Playground + Live Code Editor.
+// Browser orchestrator for the Zero-Server AlienPic Full-Stack Wasm Playground v2:
+//   - Alien Brand Cosmic Dark / Crisp Light theming
+//   - 4-Tab Stack Workbench: Web (UI + Backend), DB (AlienDB OLTP), Warehouse (AlienDW), ML (Alien-ML + AlienAI)
+//   - 3 Dedicated ES-Module Workers (Warehouse with 5s watchdog, ML RecSys, unloadable Mini-GPT LLM)
+//   - Profile B CSP compliant (zero innerHTML / outerHTML / insertAdjacentHTML, zero inline JS/CSS).
+
 import { AlienWebHost } from "./am_web_host.mjs";
 import { hotReload } from "./am_web_dev_client.mjs";
 import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./am_web_native.mjs";
-import { createPlaygroundEngine } from "./playground_engine.mjs";
-import { buildPresets, createCodeEditor } from "./playground_editor.mjs";
+import { createPlaygroundEngine, validateAgentToolCall } from "./playground_engine.mjs";
+import { buildPresets, createCodeEditor, DB_PRESETS, WAREHOUSE_PRESETS } from "./playground_editor.mjs";
+import { bytesToBase64, base64ToBytes, createPackManager, isFramedReadOnly } from "./playground_packs.mjs";
+import { createWarehouseClient } from "./playground_wh_client.mjs";
 
 const meta = (n) => document.querySelector(`meta[name="${n}"]`)?.content || "";
 const SAFE_ASSET_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PLAYGROUND_POLICY_MASK = 1 | 2 | 4 | 8 | 16 | 32; // All AM_CAP_*
+const SVG_NS = "http://www.w3.org/2000/svg";
 const TD = new TextDecoder();
 const asText = (p) => (p instanceof Uint8Array ? TD.decode(p) : String(p ?? ""));
 
 function mkEl(doc, tag, cls, text) {
   const el = doc.createElement(tag);
   if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function mkSvg(doc, tag, attrs = {}, text) {
+  const el = doc.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
   if (text !== undefined) el.textContent = text;
   return el;
 }
@@ -58,12 +73,12 @@ function generateNebulaJpeg(doc, worldName) {
   c.height = 360;
   const ctx = c.getContext("2d");
   const palettes = {
-    Europa: ["#0f172a", "#0284c7", "#7dd3fc"],
-    Mars: ["#1c0f0a", "#c2410c", "#fdba74"],
-    Kepler: ["#0f172a", "#4f46e5", "#c084fc"],
-    Pandora: ["#052e16", "#0d9488", "#6ee7b7"],
-    Titan: ["#1c1917", "#b45309", "#fde047"],
-    Gliese: ["#1e1b4b", "#db2777", "#f9a8d4"],
+    Europa: ["#0F172A", "#0D9488", "#5EEAD4"],
+    Mars: ["#1C0F0A", "#C2410C", "#FDBA74"],
+    Kepler: ["#0F172A", "#4F46E5", "#C084FC"],
+    Pandora: ["#052E16", "#0D9488", "#6EE7B7"],
+    Titan: ["#1C1917", "#B45309", "#FDE047"],
+    Gliese: ["#1E1B4B", "#DB2777", "#F9A8D4"],
   };
   const [c0, c1, c2] = palettes[worldName] || palettes.Europa;
   const g = ctx.createLinearGradient(0, 0, 480, 360);
@@ -80,7 +95,7 @@ function generateNebulaJpeg(doc, worldName) {
     ctx.arc(x, y, (i % 3) + 1, 0, Math.PI * 2);
     ctx.fill();
   }
-  ctx.fillStyle = "rgba(11,17,32,0.55)";
+  ctx.fillStyle = "rgba(15,23,42,0.58)";
   ctx.beginPath();
   ctx.moveTo(0, 360);
   ctx.lineTo(0, 250);
@@ -89,7 +104,7 @@ function generateNebulaJpeg(doc, worldName) {
   ctx.lineTo(480, 360);
   ctx.closePath();
   ctx.fill();
-  ctx.fillStyle = "#f8fafc";
+  ctx.fillStyle = "#F8FAFC";
   ctx.font = "bold 20px system-ui, sans-serif";
   ctx.fillText(`${worldName} Live Capture`, 22, 330);
   return c.toDataURL("image/jpeg", 0.82);
@@ -135,7 +150,7 @@ export function buildMultipartBody({ world, caption, photoBytes = null }) {
   ];
   if (photoBytes && photoBytes.length > 0) {
     parts.push(te.encode(
-      `--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="upload.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`
+      `--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="upload.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`,
     ));
     parts.push(photoBytes);
     parts.push(te.encode("\r\n"));
@@ -148,7 +163,74 @@ export function buildMultipartBody({ world, caption, photoBytes = null }) {
   return { contentType: `multipart/form-data; boundary=${boundary}`, bodyBytes: out };
 }
 
-/** Create the configured AlienWebHost wired to the in-browser AlienWeb + AlienDB Wasm engine. */
+/** Render a crisp Alien-branded SVG bar chart for the Warehouse world conversion funnel (zero innerHTML). */
+export function renderFunnelChartSvg(doc, container, funnelRows) {
+  container.replaceChildren();
+  if (!funnelRows || funnelRows.length === 0) {
+    container.append(mkEl(doc, "div", "", "No funnel rows yet."));
+    return;
+  }
+  const w = 310;
+  const h = 152;
+  const maxExp = Math.max(1, ...funnelRows.map((r) => Number(r.exposures) || 0));
+  const svg = mkSvg(doc, "svg", { class: "pg-svg-chart", viewBox: `0 0 ${w} ${h}`, role: "img", "aria-label": "Warehouse World Funnel" });
+  svg.append(mkSvg(doc, "text", { x: 6, y: 13, fill: "#94A3B8", "font-size": 10, "font-family": "var(--mono)" },
+    "World Funnel: Exposures (slate) · Engaged (teal) · Saved (bright)"));
+  funnelRows.slice(0, 6).forEach((row, idx) => {
+    const y = 22 + idx * 21;
+    const expW = Math.max(2, ((Number(row.exposures) || 0) / maxExp) * 190);
+    const engW = Math.max(1, ((Number(row.engaged) || 0) / maxExp) * 190);
+    const savW = Math.max(1, ((Number(row.saved) || 0) / maxExp) * 190);
+    svg.append(
+      mkSvg(doc, "text", { x: 6, y: y + 11, fill: "#CBD5E1", "font-size": 10, "font-family": "var(--mono)" }, String(row.world || "").slice(0, 8)),
+      mkSvg(doc, "rect", { x: 66, y: y + 2, width: expW.toFixed(1), height: 12, rx: 2, fill: "#334155" }),
+      mkSvg(doc, "rect", { x: 66, y: y + 2, width: engW.toFixed(1), height: 12, rx: 2, fill: "#0D9488" }),
+      mkSvg(doc, "rect", { x: 66, y: y + 2, width: savW.toFixed(1), height: 12, rx: 2, fill: "#5EEAD4" }),
+      mkSvg(doc, "text", { x: 262, y: y + 11, fill: "#94A3B8", "font-size": 9, "font-family": "var(--mono)" },
+        `${row.engaged}/${row.exposures}`),
+    );
+  });
+  container.append(svg);
+}
+
+/** Render a live Alien-ML SVG Loss & Validation AUC curve (zero innerHTML). */
+export function renderMlCurveSvg(doc, container, history, baselineAuc = 0.58) {
+  container.replaceChildren();
+  const w = 310;
+  const h = 152;
+  const svg = mkSvg(doc, "svg", { class: "pg-svg-chart", viewBox: `0 0 ${w} ${h}`, role: "img", "aria-label": "Alien-ML Training Curve" });
+  svg.append(
+    mkSvg(doc, "text", { x: 6, y: 13, fill: "#94A3B8", "font-size": 10, "font-family": "var(--mono)" },
+      "Loss (amber) · Val Eng AUC (teal) · Baseline (dashed)"),
+    mkSvg(doc, "line", { x1: 28, y1: 22, x2: 28, y2: 132, stroke: "#334155", "stroke-width": 1 }),
+    mkSvg(doc, "line", { x1: 28, y1: 132, x2: 298, y2: 132, stroke: "#334155", "stroke-width": 1 }),
+  );
+  const yBase = 132 - Math.min(1, Math.max(0, baselineAuc)) * 105;
+  svg.append(
+    mkSvg(doc, "line", { x1: 28, y1: yBase.toFixed(1), x2: 298, y2: yBase.toFixed(1), stroke: "#64748B", "stroke-dasharray": "4 3", "stroke-width": 1 }),
+    mkSvg(doc, "text", { x: 230, y: Math.max(24, yBase - 3).toFixed(1), fill: "#94A3B8", "font-size": 9, "font-family": "var(--mono)" }, `base ${baselineAuc.toFixed(2)}`),
+  );
+  if (history.length >= 1) {
+    const maxStep = Math.max(1, history.length - 1);
+    const toX = (i) => 30 + (i / maxStep) * 264;
+    const toY = (v) => 132 - Math.min(1, Math.max(0, v)) * 105;
+    const lossPts = history.map((pt, i) => `${toX(i).toFixed(1)},${toY(Math.min(1, pt.loss)).toFixed(1)}`).join(" ");
+    const aucPts = history.map((pt, i) => `${toX(i).toFixed(1)},${toY(pt.auc).toFixed(1)}`).join(" ");
+    svg.append(
+      mkSvg(doc, "polyline", { fill: "none", stroke: "#F59E0B", "stroke-width": 2, points: lossPts }),
+      mkSvg(doc, "polyline", { fill: "none", stroke: "#2DD4BF", "stroke-width": 2.2, points: aucPts }),
+    );
+    const last = history[history.length - 1];
+    svg.append(
+      mkSvg(doc, "circle", { cx: toX(history.length - 1).toFixed(1), cy: toY(last.auc).toFixed(1), r: 3.5, fill: "#5EEAD4" }),
+      mkSvg(doc, "text", { x: 34, y: 146, fill: "#2DD4BF", "font-size": 10, "font-family": "var(--mono)" },
+        `Step ${last.step}: loss=${last.loss.toFixed(3)} · val_auc=${last.auc.toFixed(3)}`),
+    );
+  }
+  container.append(svg);
+}
+
+/** Create the configured AlienWebHost wired to the in-browser AlienWeb + AlienDB + Alien-ML Wasm stack. */
 export function createLiveAlienPicHost({
   vmInstance,
   mount,
@@ -156,6 +238,9 @@ export function createLiveAlienPicHost({
   assetBase = "./assets/",
   onOpenSsr = null,
   onSyncBridgeReady = null,
+  onRankFeed = null,
+  onOpenAiPanel = null,
+  onPrefillUpload = null,
   win = window,
   doc = document,
   measurer,
@@ -165,8 +250,9 @@ export function createLiveAlienPicHost({
 } = {}) {
   const reg = installStandardServices(new AlienWebNativeRegistry(), { navigator: win.navigator, document: doc });
   let syncEmit = null;
+  let uploadComposerApi = null;
 
-  // 1. Live AlienDB sync bridge view (top status bar + push channel into alienpic_live.aln)
+  // 1. Live AlienDB + Alien-ML sync bridge view (top status bar + push channel into alienpic_live.aln)
   reg.registerView("alienpic.sync_bridge", {
     create(_kind, ctx) {
       const root = mkEl(doc, "div", "ap-sync");
@@ -305,10 +391,11 @@ export function createLiveAlienPicHost({
       capIn.value = "Captured live via AlienWeb multipart upload!";
       capLbl.append(capIn);
 
-      const fileLbl = mkEl(doc, "label", "", "Choose image file (optional, or generate nebula photo)");
+      const fileLbl = mkEl(doc, "label", "", "Choose image file (optional, <= 2 MiB, or generate nebula photo)");
       const fileIn = mkEl(doc, "input");
       fileIn.type = "file";
       fileIn.accept = "image/*";
+      if (engine.isFramedReadOnly?.()) fileIn.disabled = true;
       fileLbl.append(fileIn);
 
       const row = mkEl(doc, "div", "ap-up-row");
@@ -316,9 +403,23 @@ export function createLiveAlienPicHost({
       genBtn.type = "button";
       const submitBtn = mkEl(doc, "button", "pg-btn pg-btn-primary", "Upload Multipart -> AlienDB");
       submitBtn.type = "button";
+      if (engine.isFramedReadOnly?.()) submitBtn.disabled = true;
       row.append(genBtn, submitBtn);
-      const msg = mkEl(doc, "div", "ap-up-msg", "Uses real exp.web.upload RFC 7578 multipart parser in Wasm.");
+      const msg = mkEl(doc, "div", "ap-up-msg", engine.isFramedReadOnly?.()
+        ? "Framed read-only preview: uploads and local files are disabled."
+        : "Uses real exp.web.upload RFC 7578 multipart parser in Wasm.");
       root.append(preview, worldLbl, capLbl, fileLbl, row, msg);
+
+      uploadComposerApi = {
+        prefill(world, caption) {
+          worldSel.value = world;
+          capIn.value = caption;
+          currentDataUrl = generateNebulaJpeg(doc, world);
+          preview.src = currentDataUrl;
+          msg.textContent = `Drafted by AlienAI for ${world}. Review and click Upload to commit.`;
+        },
+      };
+      onPrefillUpload?.(uploadComposerApi);
 
       genBtn.addEventListener("click", () => {
         currentDataUrl = generateNebulaJpeg(doc, worldSel.value);
@@ -334,8 +435,14 @@ export function createLiveAlienPicHost({
       }, { signal: ctx.signal });
 
       fileIn.addEventListener("change", () => {
+        if (engine.isFramedReadOnly?.()) { fileIn.value = ""; return; }
         const f = fileIn.files?.[0];
         if (!f) return;
+        if (f.size > 2 * 1024 * 1024) {
+          fileIn.value = "";
+          msg.textContent = `Image ${f.name} (${f.size} B) exceeds 2 MiB limit.`;
+          return;
+        }
         const reader = new FileReader();
         reader.onload = () => {
           currentDataUrl = String(reader.result || "");
@@ -378,6 +485,27 @@ export function createLiveAlienPicHost({
         el: root,
         updateConfig() {},
         setFrame(w, h) { root.style.width = w + "px"; root.style.height = h + "px"; },
+        destroy() { uploadComposerApi = null; root.replaceChildren(); },
+      };
+    },
+  });
+
+  // 4. In-app AlienAI Mini-GPT sheet view mounted when user clicks the "AI" header pill in AlienPic
+  reg.registerView("alienpic.ai_assistant", {
+    create(_kind, ctx) {
+      const root = mkEl(doc, "div", "ap-ai-sheet");
+      root.append(
+        mkEl(doc, "div", "ap-ai-sheet-hdr", "AlienAI Mini-GPT Agent (Zero-Server Wasm)"),
+        mkEl(doc, "div", "ap-ai-sheet-sub", "Runs quantized 2L RoPE SwiGLU Mini-GPT inside a dedicated Web Worker. Use the AlienAI inspector drawer below to load or ask questions."),
+      );
+      const openBtn = mkEl(doc, "button", "pg-btn pg-btn-primary pg-btn-sm", "Open AlienAI Drawer");
+      openBtn.type = "button";
+      openBtn.addEventListener("click", () => onOpenAiPanel?.(), { signal: ctx.signal });
+      root.append(openBtn);
+      return {
+        el: root,
+        updateConfig() {},
+        setFrame(w, h) { root.style.width = w + "px"; root.style.height = h + "px"; },
         destroy() { root.replaceChildren(); },
       };
     },
@@ -389,19 +517,44 @@ export function createLiveAlienPicHost({
     const r = await engine.request({ method: "GET", path: "/api/feed", query });
     if (r.status !== 200 || !syncEmit) return r;
     const data = JSON.parse(r.body);
+    let posts = data.posts || [];
+    let scoreMap = null;
+    if (typeof onRankFeed === "function") {
+      try {
+        const ranked = await onRankFeed(posts, data);
+        if (ranked && Array.isArray(ranked.posts)) {
+          posts = ranked.posts;
+          scoreMap = ranked.scoreMap || null;
+        }
+      } catch { /* fall back to unranked order */ }
+    }
     syncEmit(1000000, data.total | 0, data.tx_id | 0, "");
-    for (const p of data.posts || []) {
+    for (let i = 0; i < posts.length; i++) {
+      const p = posts[i];
       const ev = packFeedItemEvent(p);
       syncEmit(ev.a0, ev.a1, ev.a2, ev.str);
+      if (scoreMap && scoreMap.has(p.id)) {
+        syncEmit(6000000, i, scoreMap.get(p.id) | 0, "");
+      }
     }
-    syncEmit(3000000, (data.posts || []).length, data.tx_id | 0, `Synced ${(data.posts || []).length} posts (tx=#${data.tx_id})`);
+    const label = scoreMap
+      ? `ML Ranked ${posts.length} posts (tx=#${data.tx_id})`
+      : `Synced ${posts.length} posts (tx=#${data.tx_id})`;
+    syncEmit(3000000, posts.length, data.tx_id | 0, label);
     return r;
+  }
+
+  function syncThemeToVm(isLight) {
+    syncEmit?.(7000000, isLight ? 1 : 0, 0, "");
+  }
+
+  function syncWorldFilterToVm(worldIdx) {
+    syncEmit?.(8000000, worldIdx | 0, 0, "");
   }
 
   const pendingTimers = new Set();
   const clearT = timers?.clearTimeout || clearTimeout;
   if (mount) {
-    const ns = "http://www.w3.org/2000/svg";
     const icons = {
       feed: "M4 5h16v14H4zM4 15l4-4 3 3 4-4 5 5",
       worlds: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20",
@@ -424,14 +577,8 @@ export function createLiveAlienPicHost({
         el.dataset.amIcon = nm;
         const d = icons[nm];
         if (d && doc?.createElementNS) {
-          const sv = doc.createElementNS(ns, "svg");
-          const pt = doc.createElementNS(ns, "path");
-          sv.setAttribute("viewBox", "0 0 24 24");
-          pt.setAttribute("d", d);
-          pt.setAttribute("fill", "none");
-          pt.setAttribute("stroke", "currentColor");
-          pt.setAttribute("stroke-width", "2");
-          sv.appendChild(pt);
+          const sv = mkSvg(doc, "svg", { viewBox: "0 0 24 24" });
+          sv.append(mkSvg(doc, "path", { d, fill: "none", stroke: "currentColor", "stroke-width": 2 }));
           el.replaceChildren(sv);
         }
       }
@@ -459,7 +606,6 @@ export function createLiveAlienPicHost({
       return SAFE_ASSET_RE.test(id) ? assetBase + id + ".jpg" : "";
     },
     effects: {
-      // AM_EFF_TIMER
       1(payload, ctx) {
         const ms = Math.max(0, Math.min(60000, parseInt(asText(payload), 10) || 0));
         const t = (timers?.setTimeout || setTimeout)(() => {
@@ -468,9 +614,7 @@ export function createLiveAlienPicHost({
         }, ms);
         pendingTimers.add(t);
       },
-      // AM_EFF_HAPTIC
       3() { try { win.navigator?.vibrate?.(12); } catch { /* ignore */ } },
-      // AM_EFF_HTTP -> real in-browser AlienWeb + AlienDB Wasm backend!
       async 4(payload, ctx) {
         try {
           const text = asText(payload);
@@ -509,6 +653,8 @@ export function createLiveAlienPicHost({
     origDestroy();
   };
   host.pushFeedToVm = pushFeedToVm;
+  host.syncThemeToVm = syncThemeToVm;
+  host.syncWorldFilterToVm = syncWorldFilterToVm;
   return host;
 }
 
@@ -524,9 +670,45 @@ async function fetchText(url) {
   return r.text();
 }
 
+/** Simple promise RPC wrapper for ML and LLM ES-module Web Workers. */
+function makeWorkerRpc(worker) {
+  let nextId = 1;
+  const inflight = new Map();
+  worker.onmessage = (ev) => {
+    const m = ev.data || {};
+    const p = inflight.get(m.id);
+    if (!p) return;
+    inflight.delete(m.id);
+    p.resolve(m);
+  };
+  worker.onerror = (err) => {
+    for (const [, p] of inflight) p.reject(new Error(err?.message || "Worker error"));
+    inflight.clear();
+  };
+  return {
+    call(payload) {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        inflight.set(id, { resolve, reject });
+        worker.postMessage({ ...payload, id });
+      });
+    },
+    terminate() {
+      for (const [, p] of inflight) p.reject(new Error("Worker terminated"));
+      inflight.clear();
+      worker.terminate();
+    },
+  };
+}
+
 export async function bootPlayground() {
   const doc = document;
   const win = window;
+  const framed = isFramedReadOnly(win);
+  if (framed) {
+    doc.getElementById("pg-framed-banner")?.classList.remove("pg-hidden");
+  }
+
   const statusDot = doc.getElementById("pg-status-dot");
   const statusText = doc.getElementById("pg-status-text");
   const statusMetrics = doc.getElementById("pg-status-metrics");
@@ -538,6 +720,21 @@ export async function bootPlayground() {
   const ssrMeta = doc.getElementById("pg-ssr-meta");
   const ssrFrame = doc.getElementById("pg-ssr-frame");
   const ssrRaw = doc.getElementById("pg-ssr-raw");
+  const whStats = doc.getElementById("pg-wh-stats");
+  const whChart = doc.getElementById("pg-wh-chart");
+  const whOut = doc.getElementById("pg-wh-out");
+  const mlMetricsEl = doc.getElementById("pg-ml-metrics");
+  const mlChart = doc.getElementById("pg-ml-chart");
+  const mlLog = doc.getElementById("pg-ml-log");
+  const mlRankSelect = doc.getElementById("pg-ml-rank-select");
+  const mlRankPill = doc.getElementById("pg-ml-rank-pill");
+  const aiStatus = doc.getElementById("pg-ai-status");
+  const aiLog = doc.getElementById("pg-ai-log");
+  const aiInput = doc.getElementById("pg-ai-input");
+  const aiLoadBtn = doc.getElementById("pg-ai-load-btn");
+  const aiUnloadBtn = doc.getElementById("pg-ai-unload-btn");
+  const aiSendBtn = doc.getElementById("pg-ai-send-btn");
+  const aiStopBtn = doc.getElementById("pg-ai-stop-btn");
   const mount = doc.getElementById("app");
 
   function setStatus(kind, msg, metrics = "") {
@@ -550,6 +747,27 @@ export async function bootPlayground() {
     } else {
       errBanner.classList.add("pg-hidden");
     }
+  }
+
+  function renderTableInto(target, parsed) {
+    target.replaceChildren();
+    if (!parsed.ok) {
+      target.append(mkEl(doc, "div", "", `SQL error: ${parsed.error}`));
+      return;
+    }
+    const tbl = mkEl(doc, "table", "pg-sql-table");
+    const thead = mkEl(doc, "thead");
+    const hr = mkEl(doc, "tr");
+    for (const c of parsed.cols || []) hr.append(mkEl(doc, "th", "", c));
+    thead.append(hr);
+    const tbody = mkEl(doc, "tbody");
+    for (const row of parsed.rows || []) {
+      const tr = mkEl(doc, "tr");
+      for (const cell of row) tr.append(mkEl(doc, "td", "", String(cell)));
+      tbody.append(tr);
+    }
+    tbl.append(thead, tbody);
+    target.append(tbl);
   }
 
   function renderDbCards(stats) {
@@ -570,27 +788,6 @@ export async function bootPlayground() {
       c.append(mkEl(doc, "span", "pg-db-card-k", k), mkEl(doc, "span", "pg-db-card-v", String(v)));
       return c;
     }));
-  }
-
-  function renderSqlResult(parsed) {
-    sqlOut.replaceChildren();
-    if (!parsed.ok) {
-      sqlOut.append(mkEl(doc, "div", "", `SQL error: ${parsed.error}`));
-      return;
-    }
-    const tbl = mkEl(doc, "table", "pg-sql-table");
-    const thead = mkEl(doc, "thead");
-    const hr = mkEl(doc, "tr");
-    for (const c of parsed.cols || []) hr.append(mkEl(doc, "th", "", c));
-    thead.append(hr);
-    const tbody = mkEl(doc, "tbody");
-    for (const row of parsed.rows || []) {
-      const tr = mkEl(doc, "tr");
-      for (const cell of row) tr.append(mkEl(doc, "td", "", String(cell)));
-      tbody.append(tr);
-    }
-    tbl.append(thead, tbody);
-    sqlOut.append(tbl);
   }
 
   const netLog = [];
@@ -615,25 +812,99 @@ export async function bootPlayground() {
     if (entry.stats) renderDbCards(entry.stats);
   }
 
-  const [vmBytes, compBytes, backBytes, initAmbc, defaultUiSrc, defaultBackendSrc] = await Promise.all([
+  // 1. Boot core Web/DB Wasm modules + source templates in parallel
+  const [vmBytes, compBytes, backBytes, initAmbc, defaultUiSrc, defaultBackendSrc, defaultModelSrc] = await Promise.all([
     fetchBytes(meta("ap-vm-wasm")),
     fetchBytes(meta("ap-compiler-wasm")),
     fetchBytes(meta("ap-backend-wasm")),
     fetchBytes(meta("ap-initial-ambc")),
     fetchText(meta("ap-ui-src")),
     fetchText(meta("ap-backend-src")),
+    fetchText(meta("ap-model-src")).catch(() => ""),
   ]);
+
+  const packs = createPackManager({ packsBase: meta("ap-packs-base") || "./packs/", framedReadOnly: framed });
+
+  // 2. Initialize Warehouse client & ML worker lazily in parallel
+  let whReady = false;
+  let whSummary = null;
+  let mlRpc = null;
+  let mlReady = false;
+  let mlRankMode = "off";
+  let mlLastEval = null;
+  let mlTrainHistory = [];
+  let cachedMlSplit = null;
+  let llmRpc = null;
+  let llmLoaded = false;
+  let llmGenerating = false;
+  let llmGenSeq = 0;
+  let uploadComposer = null;
+
+  const whClient = createWarehouseClient({
+    wasmUrl: meta("ap-warehouse-wasm") || "./alienpic_warehouse.wasm",
+    framedReadOnly: framed,
+    onStatus: (m) => setStatus("busy", m),
+  });
 
   const engine = await createPlaygroundEngine({
     compilerWasmBytes: compBytes,
     backendWasmBytes: backBytes,
+    framedReadOnly: framed,
     onNetwork: recordNet,
     onCdc: () => host?.pushFeedToVm?.(),
+    onWarehouseDelta: (table, row) => {
+      if (!whReady) return;
+      whClient.appendDeltaEvent(table, row).then(async () => {
+        whSummary = await whClient.summaryFast();
+        renderWhSummary(whSummary);
+      }).catch(() => {});
+    },
   });
   await engine.init(defaultBackendSrc);
 
-  const presets = buildPresets(defaultUiSrc, defaultBackendSrc);
-  const files = { ui: presets.default.ui, backend: presets.default.backend, sql: presets.default.sql };
+  function renderWhSummary(sum) {
+    if (!sum) return;
+    const st = whClient.getState();
+    whStats.textContent = `users=${sum.users_rows} · acct=${sum.account_rows} · eng=${sum.engagement_rows} · deltas=+${st.deltaCount} (epoch=${st.resetEpoch})`;
+    renderFunnelChartSvg(doc, whChart, sum.funnel || []);
+  }
+
+  function updateMlPill() {
+    mlRankSelect.value = mlRankMode;
+    mlRankPill.textContent = mlRankMode === "off" ? "ML Rank: Off" : `ML Rank: ${mlRankMode}`;
+    mlRankPill.classList.toggle("pg-ml-pill-on", mlRankMode !== "off");
+  }
+
+  async function rankFeedCandidates(posts, feedData) {
+    if (mlRankMode === "off" || !mlReady || !mlRpc || posts.length === 0) return null;
+    const cands = await engine.getFeedCandidates({});
+    if (!cands.ok || !cands.posts?.length) return null;
+    const byId = new Map(posts.map((p) => [p.id, p]));
+    const scoringPosts = cands.posts.filter((c) => byId.has(c.id));
+    if (scoringPosts.length === 0) return null;
+    const res = await mlRpc.call({
+      type: "SCORE_ONLINE",
+      mode: mlRankMode,
+      explorerWorld: "Europa",
+      nowUnix: cands.now_unix || Math.floor(Date.now() / 1000),
+      posts: scoringPosts,
+    });
+    if (!res.ok || !res.data?.scores) return null;
+    const scoreMap = new Map();
+    for (const s of res.data.scores) scoreMap.set(s.id, s.score_pm | 0);
+    const ordered = [...posts].sort((a, b) => (scoreMap.get(b.id) ?? 0) - (scoreMap.get(a.id) ?? 0));
+    return { posts: ordered, scoreMap };
+  }
+
+  const presets = buildPresets(defaultUiSrc, defaultBackendSrc, defaultModelSrc);
+  const files = {
+    ui: presets.default.ui,
+    backend: presets.default.backend,
+    sql: presets.default.sql,
+    wh: presets.default.wh,
+    ml: presets.default.ml,
+  };
+  let activeStack = "web";
   let activeTab = "ui";
   let currentAmbc = initAmbc;
   let currentSchemaHash = engine.compileUi(files.ui).schemaHash || "";
@@ -657,17 +928,64 @@ export async function bootPlayground() {
       mount,
       engine,
       assetBase: meta("ap-assets"),
-      onOpenSsr: (pid) => {
-        switchInsp("ssr");
-        refreshSsr(pid);
-      },
+      onOpenSsr: (pid) => { switchInsp("ssr"); refreshSsr(pid); },
+      onRankFeed: rankFeedCandidates,
+      onOpenAiPanel: () => switchInsp("ai"),
+      onPrefillUpload: (api) => { uploadComposer = api; },
     });
     host.start(ambcBytes);
+    host.syncThemeToVm(doc.documentElement.dataset.theme === "light");
   }
 
   await mountVm(currentAmbc);
   win.addEventListener("resize", () => host?.viewport());
   await refreshSsr(24);
+
+  // 3. Boot Warehouse starter 2K packs + ML pretrained RecSys worker in background (non-blocking UI!)
+  async function bootAnalyticsAndMl() {
+    try {
+      const [uPack, aPack, ePack, recPack] = await Promise.all([
+        packs.loadPack("users_dim_200"),
+        packs.loadPack("account_events_500"),
+        packs.loadPack("engagement_events_1500"),
+        packs.loadPack("recsys_pretrained"),
+      ]);
+      whSummary = await whClient.init({
+        usersBytes: uPack.bytes,
+        accountBytes: aPack.bytes,
+        engagementBytes: ePack.bytes,
+      });
+      whReady = true;
+      renderWhSummary(whSummary);
+
+      const mlW = new Worker(new URL("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
+      mlRpc = makeWorkerRpc(mlW);
+      const initMl = await mlRpc.call({
+        type: "INIT",
+        wasmUrl: meta("ap-ml-wasm") || "./alienpic_ml.wasm",
+        packB64: bytesToBase64(recPack.bytes),
+      });
+      if (initMl.ok) {
+        mlReady = true;
+        cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
+        const ev = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
+        if (ev.ok && ev.data) {
+          mlLastEval = ev.data;
+          mlTrainHistory = [{ step: 0, loss: ev.data.eng_logloss || 0.55, auc: ev.data.eng_auc || 0.72 }];
+          renderMlEval(ev.data);
+        }
+      }
+    } catch (e) {
+      whStats.textContent = `Warehouse/ML init note: ${e?.message || e}`;
+    }
+  }
+  bootAnalyticsAndMl();
+
+  function renderMlEval(ev) {
+    if (!ev) return;
+    mlMetricsEl.textContent = `arch=${ev.arch} · Eng AUC=${ev.eng_auc.toFixed(3)} (base ${ev.base_eng_auc.toFixed(3)}) · Vir AUC=${ev.vir_auc.toFixed(3)} (base ${ev.base_vir_auc.toFixed(3)})`;
+    renderMlCurveSvg(doc, mlChart, mlTrainHistory, ev.base_eng_auc || 0.58);
+  }
 
   let applyChain = Promise.resolve();
   let lastAppliedUiSrc = files.ui;
@@ -709,24 +1027,53 @@ export async function bootPlayground() {
           setStatus("err", `backend.aln error: ${chk.error}`, `${chk.ms.toFixed(1)} ms`);
           return;
         }
+        if (chk.ml_rank_mode && chk.ml_rank_mode !== mlRankMode) {
+          mlRankMode = chk.ml_rank_mode;
+          updateMlPill();
+        }
         await host?.pushFeedToVm?.();
         await refreshSsr(lastSsrPostId);
         setStatus("ok", `Applied backend.aln live (${chk.routes} custom routes, like_step=+${chk.like_step})`,
-          `${chk.ms.toFixed(1)} ms · sort=${chk.default_sort}`);
+          `${chk.ms.toFixed(1)} ms · sort=${chk.default_sort} · ml=${mlRankMode}`);
       } else if (tab === "sql") {
-        setStatus("busy", "Running SQL on AlienDB Wasm...");
+        setStatus("busy", "Running OLTP SQL on AlienDB Wasm...");
         const r = await engine.request({ method: "POST", path: "/api/sql", body: JSON.stringify({ sql: source.trim() }) });
         const parsed = JSON.parse(r.body);
         switchInsp("db");
-        renderSqlResult(parsed);
+        renderTableInto(sqlOut, parsed);
         if (!parsed.ok) {
           setStatus("err", `SQL error: ${parsed.error}`, `${r.ms.toFixed(1)} ms`);
           return;
         }
-        if (r.sseEvent) {
-          await host?.pushFeedToVm?.();
+        if (r.sseEvent) await host?.pushFeedToVm?.();
+        setStatus("ok", `AlienDB SQL OK (${parsed.affected} row(s), tx=#${r.txId})`, `${r.ms.toFixed(1)} ms`);
+      } else if (tab === "wh") {
+        if (!whReady) { setStatus("busy", "Warehouse Worker still booting..."); return; }
+        setStatus("busy", "Running SQL-99 on AlienDW Worker (5 s watchdog)...");
+        switchInsp("wh");
+        try {
+          const res = await whClient.querySql(source.trim());
+          renderTableInto(whOut, res);
+          if (!res.ok) {
+            setStatus("err", `Warehouse SQL error: ${res.error}`, `${(res.ms || 0).toFixed(1)} ms`);
+            return;
+          }
+          setStatus("ok", `AlienDW SQL-99 OK (${(res.rows || []).length} rows)`, `${(res.ms || 0).toFixed(1)} ms`);
+        } catch (e) {
+          setStatus("err", `Warehouse query failed: ${e?.message || e}`);
         }
-        setStatus("ok", `SQL OK (${parsed.affected} row(s), AlienDB tx=#${r.txId})`, `${r.ms.toFixed(1)} ms`);
+      } else if (tab === "ml") {
+        if (!mlReady || !mlRpc) { setStatus("busy", "Alien-ML Worker still booting..."); return; }
+        setStatus("busy", "Checking model.aln configuration...");
+        switchInsp("ml");
+        const chk = await mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source });
+        if (!chk.ok) {
+          setStatus("err", `model.aln error: ${chk.error}`, `${(chk.ms || 0).toFixed(1)} ms`);
+          return;
+        }
+        const cfg = chk.data;
+        mlLog.textContent = `Validated model.aln: arch=${cfg.arch}, hidden=${JSON.stringify(cfg.hidden_dims)}, lr=${cfg.lr}, opt=${cfg.optimizer}, steps=${cfg.steps}. Click "Train in Browser" to train fresh weights!`;
+        setStatus("ok", `model.aln valid (arch=${cfg.arch}, lr=${cfg.lr})`, `${(chk.ms || 0).toFixed(1)} ms`);
       }
     });
     applyChain = next.catch(() => {});
@@ -743,52 +1090,485 @@ export async function bootPlayground() {
     onRun: (v) => applyActiveTab(v),
     onChange: (v) => {
       files[activeTab] = v;
-      if (autoChk.checked && activeTab !== "sql") applyActiveTab(v);
+      if (!framed && autoChk.checked && (activeTab === "ui" || activeTab === "backend" || activeTab === "ml")) {
+        applyActiveTab(v);
+      }
     },
   });
   editor.setValue(files.ui, "aln");
-  setStatus("ok", "Ready: edit alienpic.aln, backend.aln, or console.sql!",
+  setStatus("ok", "Ready: edit Web, DB, Warehouse, or ML tabs live in WebAssembly!",
     `${initAmbc.length} B AMBC · schema ${currentSchemaHash.slice(0, 8)}`);
+
+  function syncSubtabVisibility() {
+    doc.getElementById("pg-web-subtabs").classList.toggle("pg-hidden", activeStack !== "web");
+    doc.getElementById("pg-db-subtabs").classList.toggle("pg-hidden", activeStack !== "db");
+    doc.getElementById("pg-wh-subtabs").classList.toggle("pg-hidden", activeStack !== "warehouse");
+    doc.getElementById("pg-ml-subtabs").classList.toggle("pg-hidden", activeStack !== "ml");
+    for (const b of doc.querySelectorAll(".pg-stack-tabs .pg-tab")) {
+      const on = b.dataset.stack === activeStack;
+      b.classList.toggle("pg-tab-active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    }
+    for (const b of doc.querySelectorAll("#pg-web-subtabs .pg-subtab")) {
+      b.classList.toggle("pg-subtab-active", b.dataset.tab === activeTab);
+    }
+  }
 
   function switchTab(tab) {
     files[activeTab] = editor.getValue();
     activeTab = tab;
-    for (const b of doc.querySelectorAll(".pg-editor-pane .pg-tab")) {
-      const on = b.dataset.tab === tab;
-      b.classList.toggle("pg-tab-active", on);
-      b.setAttribute("aria-selected", on ? "true" : "false");
-    }
-    editor.setValue(files[tab], tab === "sql" ? "sql" : "aln");
+    if (tab === "ui" || tab === "backend") activeStack = "web";
+    else if (tab === "sql") activeStack = "db";
+    else if (tab === "wh") activeStack = "warehouse";
+    else if (tab === "ml") activeStack = "ml";
+    syncSubtabVisibility();
+    editor.setValue(files[tab], (tab === "sql" || tab === "wh") ? "sql" : "aln");
   }
 
   function switchInsp(name) {
     for (const b of doc.querySelectorAll(".pg-insp-tabs .pg-tab")) {
       b.classList.toggle("pg-tab-active", b.dataset.insp === name);
     }
-    for (const id of ["net", "db", "ssr"]) {
+    for (const id of ["net", "db", "ssr", "wh", "ml", "ai"]) {
       doc.getElementById(`pg-insp-${id}`).classList.toggle("pg-hidden", id !== name);
     }
   }
 
-  for (const b of doc.querySelectorAll(".pg-editor-pane .pg-tab")) {
+  for (const b of doc.querySelectorAll(".pg-stack-tabs .pg-tab")) {
+    b.addEventListener("click", () => {
+      const s = b.dataset.stack;
+      if (s === "web") switchTab(activeTab === "backend" ? "backend" : "ui");
+      else if (s === "db") { switchTab("sql"); switchInsp("db"); }
+      else if (s === "warehouse") { switchTab("wh"); switchInsp("wh"); }
+      else if (s === "ml") { switchTab("ml"); switchInsp("ml"); }
+    });
+  }
+  for (const b of doc.querySelectorAll("#pg-web-subtabs .pg-subtab")) {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   }
   for (const b of doc.querySelectorAll(".pg-insp-tabs .pg-tab")) {
     b.addEventListener("click", () => switchInsp(b.dataset.insp));
   }
+  for (const b of doc.querySelectorAll("[data-db-preset]")) {
+    b.addEventListener("click", () => {
+      const sql = DB_PRESETS[b.dataset.dbPreset];
+      if (!sql) return;
+      switchTab("sql");
+      editor.setValue(sql, "sql");
+      applyActiveTab(sql);
+    });
+  }
+  for (const b of doc.querySelectorAll("[data-wh-preset]")) {
+    b.addEventListener("click", () => {
+      const sql = WAREHOUSE_PRESETS[b.dataset.whPreset];
+      if (!sql) return;
+      switchTab("wh");
+      editor.setValue(sql, "sql");
+      applyActiveTab(sql);
+    });
+  }
 
+  // Theme toggle (Cosmic Dark <-> Crisp Light) synced with live AlienPic Wasm UI!
+  const themeBtn = doc.getElementById("pg-theme-btn");
+  function setTheme(theme) {
+    const isLight = theme === "light";
+    doc.documentElement.dataset.theme = isLight ? "light" : "dark";
+    themeBtn.textContent = isLight ? "Dark Mode" : "Light Mode";
+    host?.syncThemeToVm?.(isLight);
+    if (!framed) {
+      try { win.localStorage?.setItem("alienpic_pg_theme", theme); } catch { /* ignore */ }
+    }
+  }
+  themeBtn.addEventListener("click", () => {
+    setTheme(doc.documentElement.dataset.theme === "light" ? "dark" : "light");
+  });
+  if (!framed) {
+    try {
+      const savedTheme = win.localStorage?.getItem("alienpic_pg_theme");
+      if (savedTheme === "light" || savedTheme === "dark") setTheme(savedTheme);
+    } catch { /* ignore */ }
+  }
+
+  // Warehouse 50K optional pack download, local .alndw import, and Reset Deltas
+  doc.getElementById("pg-wh-dl50k-btn").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      setStatus("busy", "Downloading & SHA-256 verifying 50K AlienDW packs (692 KiB)...");
+      const [a10k, e40k] = await Promise.all([
+        packs.loadPack("account_events_10k", { optional: true }),
+        packs.loadPack("engagement_events_40k", { optional: true }),
+      ]);
+      whSummary = await whClient.loadPacks({ accountBytes: a10k.bytes, engagementBytes: e40k.bytes });
+      renderWhSummary(whSummary);
+      cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 280, maxVal: 160 });
+      btn.textContent = "50K Pack Active";
+      setStatus("ok", `Loaded 50K AlienDW pack (${whSummary.engagement_rows} engagement + ${whSummary.account_rows} account rows, SHA-256 verified)`);
+    } catch (e) {
+      btn.disabled = false;
+      setStatus("err", `50K pack download failed: ${e?.message || e}`);
+    }
+  });
+
+  doc.getElementById("pg-wh-import-input").addEventListener("change", async (ev) => {
+    const f = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!f) return;
+    try {
+      setStatus("busy", `Validating local ALNDW1 pack ${f.name} (TrustUntrusted)...`);
+      const rec = await packs.readLocalImportFile(f, "alndw");
+      const { validation, summary } = await whClient.validateAndImportPack(rec.bytes);
+      whSummary = summary;
+      renderWhSummary(whSummary);
+      setStatus("ok", `Imported ${f.name} -> ${validation.table} (${validation.rows} rows, CRC32C verified)`);
+    } catch (e) {
+      setStatus("err", `ALNDW1 import rejected: ${e?.message || e}`);
+    }
+  });
+
+  doc.getElementById("pg-wh-reset-btn").addEventListener("click", async () => {
+    if (framed) { setStatus("err", "Reset disabled in framed read-only preview."); return; }
+    whSummary = await whClient.resetDeltas();
+    renderWhSummary(whSummary);
+    setStatus("ok", "Warehouse deltas cleared (durable resetEpoch bumped)");
+  });
+
+  // Alien-ML live browser training, eval, online ranking toggle, and .alnm export/import
+  mlRankSelect.addEventListener("change", async () => {
+    mlRankMode = mlRankSelect.value;
+    updateMlPill();
+    await host?.pushFeedToVm?.();
+    setStatus("ok", mlRankMode === "off" ? "Live ML feed ranking turned off" : `Live AlienPic feed re-ranked via Alien-ML (${mlRankMode})`);
+  });
+
+  doc.getElementById("pg-ml-train-btn").addEventListener("click", async (ev) => {
+    if (framed) { setStatus("err", "Training writes disabled in framed read-only preview."); return; }
+    if (!mlReady || !mlRpc || !whReady) { setStatus("busy", "ML/Warehouse Workers still initializing..."); return; }
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    switchInsp("ml");
+    try {
+      const modelSrc = activeTab === "ml" ? editor.getValue() : files.ml;
+      const chk = await mlRpc.call({ type: "CHECK_CONFIG", modelSrc });
+      if (!chk.ok) throw new Error(chk.error || "Invalid model.aln");
+      const cfg = chk.data;
+      if (!cachedMlSplit) cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
+      const initR = await mlRpc.call({
+        type: "INIT_PACK",
+        modelSrc,
+        worldPriorsJson: JSON.stringify(cachedMlSplit.world_priors || {}),
+        seed: 42,
+      });
+      if (!initR.ok) throw new Error(initR.error || "INIT_PACK failed");
+      let ownedModelGen = initR.modelGen;
+
+      const steps = Math.min(30, Math.max(2, cfg.epochs || cfg.steps || 10));
+      const bsz = Math.min(64, Math.max(16, cfg.batch_size || 48));
+      const maxTr = Math.min(1200, Math.max(100, cfg.train_rows || 480));
+      const trRows = (cachedMlSplit.train || []).slice(0, maxTr);
+      const valRows = cachedMlSplit.val || [];
+      mlTrainHistory = [];
+      const lines = [`Training ${cfg.arch} (lr=${cfg.lr}, opt=${cfg.optimizer}, ${steps} epochs, ${trRows.length} rows)...`];
+      mlLog.textContent = lines.join("\n");
+
+      for (let s = 0; s < steps; s++) {
+        const start = (s * bsz) % Math.max(1, trRows.length);
+        const batch = [];
+        for (let i = 0; i < bsz && trRows.length > 0; i++) batch.push(trRows[(start + i) % trRows.length]);
+        const tr = await mlRpc.call({
+          type: "TRAIN_STEP",
+          expectModelGen: ownedModelGen,
+          batch,
+          lr: cfg.lr,
+          optimizer: cfg.optimizer,
+        });
+        if (!tr.ok) throw new Error(tr.error || "TRAIN_STEP failed");
+        ownedModelGen = tr.modelGen;
+        const evR = await mlRpc.call({ type: "EVAL_SPLIT", rows: valRows });
+        if (evR.ok && evR.data) {
+          mlLastEval = evR.data;
+          mlTrainHistory.push({ step: s + 1, loss: tr.data.eng_loss, auc: evR.data.eng_auc });
+          renderMlEval(evR.data);
+          lines.push(`step ${s + 1}/${steps}: eng_loss=${tr.data.eng_loss.toFixed(3)} · val_eng_auc=${evR.data.eng_auc.toFixed(3)} · val_vir_auc=${evR.data.vir_auc.toFixed(3)} (${tr.ms.toFixed(0)} ms)`);
+          mlLog.textContent = lines.slice(-10).join("\n");
+        }
+      }
+      if (mlRankMode !== "off") await host?.pushFeedToVm?.();
+      setStatus("ok", `Trained ${cfg.arch} in browser: val Eng AUC=${mlLastEval?.eng_auc?.toFixed(3)} vs base ${mlLastEval?.base_eng_auc?.toFixed(3)}`);
+    } catch (e) {
+      setStatus("err", `ML training error: ${e?.message || e}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  doc.getElementById("pg-ml-eval-btn").addEventListener("click", async () => {
+    if (!mlReady || !mlRpc || !whReady) return;
+    switchInsp("ml");
+    if (!cachedMlSplit) cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
+    const ev = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
+    if (ev.ok && ev.data) {
+      mlLastEval = ev.data;
+      renderMlEval(ev.data);
+      mlLog.textContent = JSON.stringify(ev.data, null, 2);
+      setStatus("ok", `Val Eval: Eng AUC=${ev.data.eng_auc.toFixed(3)}, Vir AUC=${ev.data.vir_auc.toFixed(3)}`, `${ev.ms.toFixed(1)} ms`);
+    }
+  });
+
+  doc.getElementById("pg-ml-export-btn").addEventListener("click", async () => {
+    if (!mlReady || !mlRpc) return;
+    const r = await mlRpc.call({ type: "GET_PACK" });
+    if (!r.ok || !r.pack_b64) return;
+    const bytes = base64ToBytes(r.pack_b64);
+    const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    const a = mkEl(doc, "a");
+    a.href = url;
+    a.download = "alienpic_recsys_trained.alnm";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatus("ok", `Exported ${bytes.length} B ALNM1 model pack`);
+  });
+
+  doc.getElementById("pg-ml-import-input").addEventListener("change", async (ev) => {
+    const f = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!f || !mlReady || !mlRpc) return;
+    try {
+      const rec = await packs.readLocalImportFile(f, "alnm");
+      const r = await mlRpc.call({ type: "SET_PACK", bytes: rec.bytes, packB64: bytesToBase64(rec.bytes) });
+      if (!r.ok) throw new Error(r.error || "Invalid ALNM1 pack");
+      if (cachedMlSplit) {
+        const evR = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
+        if (evR.ok && evR.data) renderMlEval(evR.data);
+      }
+      if (mlRankMode !== "off") await host?.pushFeedToVm?.();
+      setStatus("ok", `Imported ALNM1 weights ${f.name} (${rec.bytes.length} B, CRC32C verified)`);
+    } catch (e) {
+      setStatus("err", `ALNM1 import rejected: ${e?.message || e}`);
+    }
+  });
+
+  // AlienAI On-Demand Unloadable Mini-GPT Agentic Assistant
+  function appendAiMsg(text) {
+    aiLog.prepend(mkEl(doc, "div", "pg-ai-msg", text));
+  }
+
+  function clearPendingConfirmCards() {
+    engine.invalidateConfirmTokens();
+    for (const el of aiLog.querySelectorAll(".pg-ai-confirm")) el.remove();
+  }
+
+  function unloadLlm() {
+    llmGenSeq++;
+    llmGenerating = false;
+    clearPendingConfirmCards();
+    if (llmRpc) {
+      llmRpc.terminate();
+      llmRpc = null;
+    }
+    llmLoaded = false;
+    aiStatus.textContent = "AlienAI Mini-GPT (2L RoPE SwiGLU, INT8 q8_row, 153 KiB) — Unloaded";
+    aiLoadBtn.classList.remove("pg-hidden");
+    aiUnloadBtn.classList.add("pg-hidden");
+    aiSendBtn.disabled = true;
+    aiStopBtn.classList.add("pg-hidden");
+  }
+
+  aiLoadBtn.addEventListener("click", async () => {
+    aiLoadBtn.disabled = true;
+    try {
+      aiStatus.textContent = "Downloading & SHA-256 verifying Mini-GPT INT8 pack (153 KiB)...";
+      const pk = await packs.loadPack("alienpic_agent_llm_q8", { optional: true });
+      const w = new Worker(new URL("./playground_llm_worker.mjs", import.meta.url), { type: "module" });
+      llmRpc = makeWorkerRpc(w);
+      const initR = await llmRpc.call({
+        type: "INIT",
+        wasmUrl: meta("ap-llm-wasm") || "./alienpic_llm.wasm",
+        packBytes: pk.bytes,
+        packB64: bytesToBase64(pk.bytes),
+      });
+      if (!initR.ok) throw new Error(initR.error || "LLM init failed");
+      llmLoaded = true;
+      aiStatus.textContent = `AlienAI Mini-GPT Ready (2L d=64, vocab=${initR.data?.vocab_size}, q8_row, CRC32C verified)`;
+      aiLoadBtn.classList.add("pg-hidden");
+      aiUnloadBtn.classList.remove("pg-hidden");
+      aiSendBtn.disabled = false;
+      appendAiMsg("AlienAI Mini-GPT loaded inside dedicated unloadable Web Worker.");
+    } catch (e) {
+      aiStatus.textContent = `Failed to load AlienAI: ${e?.message || e}`;
+      unloadLlm();
+    } finally {
+      aiLoadBtn.disabled = false;
+    }
+  });
+
+  aiUnloadBtn.addEventListener("click", () => {
+    unloadLlm();
+    appendAiMsg("Mini-GPT Worker terminated and Wasm heap freed.");
+  });
+
+  aiStopBtn.addEventListener("click", () => {
+    // Advance llmGenSeq, clear pending Confirm cards, and restore single-flight UI controls cleanly!
+    llmGenSeq++;
+    llmGenerating = false;
+    clearPendingConfirmCards();
+    aiStopBtn.classList.add("pg-hidden");
+    aiSendBtn.disabled = !llmLoaded;
+    appendAiMsg("Generation cancelled (no tool actions executed).");
+  });
+
+  async function executeAgentReadOnly(validated) {
+    const a = validated.action;
+    const args = validated.normalizedArgs;
+    if (a === "filter_world") {
+      const worlds = ["All", "Europa", "Mars", "Kepler", "Pandora", "Titan", "Gliese"];
+      const idx = Math.max(0, worlds.indexOf(args.world));
+      host?.syncWorldFilterToVm?.(idx);
+      const q = args.world === "All" ? `sort=${args.sort}` : `world=${encodeURIComponent(args.world)}&sort=${args.sort}`;
+      await host?.pushFeedToVm?.(q);
+      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+    } else if (a === "query_warehouse_preset") {
+      const sql = WAREHOUSE_PRESETS[args.preset] || WAREHOUSE_PRESETS.funnel;
+      switchTab("wh");
+      editor.setValue(sql, "sql");
+      await applyActiveTab(sql);
+      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+    } else if (a === "query_db_preset") {
+      const sql = DB_PRESETS[args.preset] || DB_PRESETS.summary;
+      switchTab("sql");
+      editor.setValue(sql, "sql");
+      await applyActiveTab(sql);
+      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+    } else if (a === "inspect_ml") {
+      switchTab("ml");
+      switchInsp("ml");
+      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+    } else if (a === "set_ml_rank") {
+      mlRankMode = args.mode;
+      updateMlPill();
+      await host?.pushFeedToVm?.();
+      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+    }
+  }
+
+  function renderConfirmCard(validated, genId) {
+    const tok = engine.createPendingConfirmToken({
+      action: validated.action,
+      normalizedArgs: validated.normalizedArgs,
+      llmGenId: genId,
+    });
+    const card = mkEl(doc, "div", "pg-ai-confirm");
+    const info = mkEl(doc, "span", "", `Confirm mutating tool: ${validated.summary} (${JSON.stringify(validated.normalizedArgs)})`);
+    const btns = mkEl(doc, "div", "pg-ai-confirm-btns");
+    const okBtn = mkEl(doc, "button", "pg-btn pg-btn-sm pg-btn-primary", "Confirm");
+    okBtn.type = "button";
+    const cancelBtn = mkEl(doc, "button", "pg-btn pg-btn-sm", "Cancel");
+    cancelBtn.type = "button";
+    btns.append(okBtn, cancelBtn);
+    card.append(info, btns);
+
+    okBtn.addEventListener("click", async () => {
+      okBtn.disabled = true;
+      cancelBtn.disabled = true;
+      // Enforce live generation & loaded-worker check BEFORE consuming token!
+      if (!llmLoaded || genId !== llmGenSeq) {
+        appendAiMsg("Confirmation rejected: AlienAI session changed or was unloaded.");
+        card.remove();
+        return;
+      }
+      if (validated.action === "like_post") {
+        // Atomically verify & consume Confirm token + commit DB like inside engine's withDbLock!
+        const res = await engine.executeConfirmedLike(tok.nonce, {
+          postId: validated.normalizedArgs.post_id,
+          llmGenId: llmGenSeq,
+        });
+        if (!res.ok) {
+          appendAiMsg(`Confirmation rejected: ${res.error}`);
+        } else {
+          await host?.pushFeedToVm?.();
+          appendAiMsg(`Confirmed & committed like_post #${validated.normalizedArgs.post_id} (HTTP ${res.response.status}, tx=#${res.response.txId})`);
+        }
+      } else if (validated.action === "draft_caption") {
+        const check = engine.consumeConfirmToken(tok.nonce, {
+          action: validated.action,
+          normalizedArgs: validated.normalizedArgs,
+          llmGenId: llmGenSeq,
+        });
+        if (!check.ok) {
+          appendAiMsg(`Confirmation rejected: ${check.error}`);
+        } else {
+          uploadComposer?.prefill?.(validated.normalizedArgs.world, validated.normalizedArgs.caption);
+          appendAiMsg(`Confirmed draft_caption for ${validated.normalizedArgs.world}: "${validated.normalizedArgs.caption}"`);
+        }
+      }
+      card.remove();
+    });
+
+    cancelBtn.addEventListener("click", () => {
+      card.remove();
+      appendAiMsg(`Cancelled mutating tool: ${validated.action}`);
+    });
+    aiLog.prepend(card);
+  }
+
+  async function askAlienAi() {
+    const q = aiInput.value.trim();
+    if (!q || !llmLoaded || !llmRpc || llmGenerating) return;
+    aiInput.value = "";
+    clearPendingConfirmCards();
+    const genId = ++llmGenSeq;
+    llmGenerating = true;
+    aiSendBtn.disabled = true;
+    aiStopBtn.classList.remove("pg-hidden");
+    try {
+      const r = await llmRpc.call({ type: "GENERATE", llmGenId: genId, prompt: q, maxNewTokens: 32, temperature: 0.0 });
+      // Strictly ignore replies from cancelled generations or non-complete statuses!
+      if (genId !== llmGenSeq) return;
+      appendAiMsg(`Q: "${q}" -> [${r.status}, ${r.ms.toFixed(0)} ms, ${r.tok_per_sec.toFixed(0)} tok/s] ${r.text}`);
+      const validated = validateAgentToolCall(r.parsedTool, { status: r.status, framedReadOnly: framed });
+      if (!validated.ok) {
+        appendAiMsg(`Guard: ${validated.error}`);
+      } else if (validated.kind === "unknown") {
+        appendAiMsg(validated.summary);
+      } else if (validated.kind === "readonly") {
+        await executeAgentReadOnly(validated);
+      } else if (validated.kind === "mutating") {
+        renderConfirmCard(validated, genId);
+      }
+    } catch (e) {
+      if (genId === llmGenSeq) appendAiMsg(`AlienAI error: ${e?.message || e}`);
+    } finally {
+      if (genId === llmGenSeq) {
+        llmGenerating = false;
+        aiSendBtn.disabled = !llmLoaded;
+        aiStopBtn.classList.add("pg-hidden");
+      }
+    }
+  }
+
+  aiSendBtn.addEventListener("click", askAlienAi);
+  aiInput.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); askAlienAi(); } });
+  doc.getElementById("pg-ai-toggle-btn").addEventListener("click", () => switchInsp("ai"));
+
+  // Topbar actions
   doc.getElementById("pg-run-btn").addEventListener("click", () => applyActiveTab(editor.getValue()));
   doc.getElementById("pg-revert-tab-btn").addEventListener("click", () => {
     files[activeTab] = presets.default[activeTab];
-    editor.setValue(files[activeTab], activeTab === "sql" ? "sql" : "aln");
+    editor.setValue(files[activeTab], (activeTab === "sql" || activeTab === "wh") ? "sql" : "aln");
     applyActiveTab(files[activeTab]);
   });
   doc.getElementById("pg-reset-db-btn").addEventListener("click", async () => {
+    if (framed) { setStatus("err", "Reset disabled in framed read-only preview."); return; }
     const stats = await engine.resetDb();
     renderDbCards(stats);
+    if (whReady) {
+      whSummary = await whClient.resetDeltas();
+      renderWhSummary(whSummary);
+    }
+    await packs.clearCache();
     await host?.pushFeedToVm?.();
     await refreshSsr(24);
-    setStatus("ok", "AlienDB reset to clean seed snapshot (IndexedDB cleared)");
+    setStatus("ok", "Reset complete (AlienDB seeded, Warehouse epoch bumped, pack cache cleared)");
   });
   function setPlatform(os) {
     const mode = os === "android" ? "android" : "ios";
@@ -830,13 +1610,19 @@ export async function bootPlayground() {
     files.ui = p.ui;
     files.backend = p.backend;
     files.sql = p.sql;
+    files.wh = p.wh;
+    files.ml = p.ml;
     engine.setBackendSrc(files.backend);
+    if (p.mlMode) {
+      mlRankMode = p.mlMode;
+      updateMlPill();
+    }
     if (files.ui !== lastAppliedUiSrc) {
       await applyChain.then(() => applyUiSource(files.ui));
     }
     switchTab(p.tab);
     await applyActiveTab(files[p.tab]);
-    if (p.tab === "ui") {
+    if (p.tab === "ui" || p.mlMode) {
       await host?.pushFeedToVm?.();
     } else if (p.testPath) {
       doc.getElementById("pg-test-path").value = p.testPath;
@@ -844,7 +1630,17 @@ export async function bootPlayground() {
     }
   });
 
-  win.__alienPicPlayground = { engine, getHost: () => host, applyActiveTab, switchTab, setPlatform };
+  win.__alienPicPlayground = {
+    engine,
+    whClient,
+    packs,
+    getHost: () => host,
+    applyActiveTab,
+    switchTab,
+    switchInsp,
+    setTheme,
+    setPlatform,
+  };
 }
 
 if (typeof document !== "undefined" && meta("ap-vm-wasm")) {

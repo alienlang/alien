@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 12 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 13 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1
 package alien
 
@@ -141,7 +141,13 @@ func xavPrintHelp() any {
 	print("Usage: alien-ir-verify [options]")
 	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2")
 	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
+	print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
+	print("  --ct-check <fn>:<i,j,...>")
+	print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
+	print("                      AIR-L (Level A) and post-RA x86-64 MIR (Level B) of --file (-O1 and -O2) or --air-file")
+	print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
+	print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
 	print(xavSelfTestUsage())
 	print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
@@ -215,8 +221,12 @@ func xavDefaultCfg() XaiCfgMap {
 	m_6 := alPut(m_5, "compiler", nil)
 	m_7 := alPut(m_6, "jobs", 8)
 	m_8 := alPut(m_7, "verbose", nil)
-	m_9 := alPut(m_8, "help", nil)
-	return m_9
+	m_9 := alPut(m_8, "strict-unpriv", nil)
+	m_10 := alPut(m_9, "help", nil)
+	m_11 := alPut(m_10, "ct-specs", nil)
+	m_12 := alPut(m_11, "ct-declass", nil)
+	m_13 := alPut(m_12, "ct-level", "both")
+	return m_13
 }
 
 // Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -242,8 +252,12 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 		rem := alTail(args)
 		if (alEqual(a, "--help") || alEqual(a, "-h")) {
 			return xavParseArgsLoop(rem, alPut(cfg, "help", true))
-		} else if (alEqual(a, "--verbose") || alEqual(a, "-v")) {
+		} else if alEqual(a, "--verbose") {
 			return xavParseArgsLoop(rem, alPut(cfg, "verbose", true))
+		} else if alEqual(a, "-v") {
+			return xavParseArgsLoop(rem, alPut(cfg, "verbose", true))
+		} else if alEqual(a, "--strict-unpriv") {
+			return xavParseArgsLoop(rem, alPut(cfg, "strict-unpriv", true))
 		} else if alEqual(a, "--check-encoder") {
 			return xavParseArgsLoop(rem, alPut(cfg, "check-encoder", true))
 		} else if alEqual(a, "--self-test") {
@@ -271,6 +285,31 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 				return alCons(nil, "missing value for --air-file")
 			} else {
 				return xavParseArgsLoop(alTail(rem), alPut(cfg, "air-file", alHead(rem)))
+			}
+		} else if alEqual(a, "--ct-check") {
+			if (rem == nil) {
+				return alCons(nil, "missing value for --ct-check")
+			} else {
+				return xavParseArgsLoop(
+					alTail(rem),
+					alPut(cfg, "ct-specs", xavAppendFast(alGet(cfg, "ct-specs"), []any{alHead(rem)})),
+				)
+			}
+		} else if alEqual(a, "--ct-declassify") {
+			if (rem == nil) {
+				return alCons(nil, "missing value for --ct-declassify")
+			} else {
+				return xavParseArgsLoop(
+					alTail(rem),
+					alPut(cfg, "ct-declass", alCons(alHead(rem), alGet(cfg, "ct-declass"))),
+				)
+			}
+		} else if alEqual(a, "--ct-level") {
+			if ((rem == nil) ||
+				(!(alEqual(alHead(rem), "a") || alEqual(alHead(rem), "b") || alEqual(alHead(rem), "both")))) {
+				return alCons(nil, "invalid --ct-level value (expected a, b or both)")
+			} else {
+				return xavParseArgsLoop(alTail(rem), alPut(cfg, "ct-level", alHead(rem)))
 			}
 		} else if alEqual(a, "--compiler") {
 			if (rem == nil) {
@@ -306,7 +345,7 @@ func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 	if (!alTruthy(xavFileExistsP(lp))) {
 		return xavFinish(td, t0, nil, alCat("source file not found: ", lp))
 	} else {
-		rtTbls := xavMakeRtTables()
+		rtTbls := xavMakeRtTablesOpts(alGet(cfg, "strict-unpriv"))
 		ok1, m1, af1, mf1, mi1 := xavVerifyLispAirRt(comp, lp, td, "file_air", nil, rtTbls)
 		if (ok1 == nil) {
 			return xavFinish(td, t0, nil, alCat(lp, " (AIR): ", m1))
@@ -331,6 +370,41 @@ func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 	}
 }
 
+// Constant-time taint mode: check every --ct-check spec against --air-file, or against the -O1 and -O2 dumps of
+// --file produced by the compiler; returns exit code 0 only when every check passes.
+// !caps: (!io !fs-ro !exec !try)
+func xavRunCtMode(cfg XaiCfgMap, t0 any) int64 {
+	specs := alGet(cfg, "ct-specs")
+	lvl := alGet(cfg, "ct-level")
+	dc := alGet(cfg, "ct-declass")
+	if (!(alGet(cfg, "air-file") == nil)) {
+		if alTruthy(xcbRunDump(alGet(cfg, "air-file"), specs, "dump", lvl, dc, xavMakeRtTables())) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alGet(cfg, "file") == nil) {
+		return xavErr("--ct-check requires --file <aln> or --air-file <dump>")
+	} else if (!(alTruthy(xavFileExistsP(alGet(cfg, "file"))))) {
+		return xavErr(alCat("source file not found: ", alGet(cfg, "file")))
+	} else if (!(alTruthy(xavFileExistsP(alGet(cfg, "compiler"))))) {
+		return xavErr(alCat("compiler not found: ", alGet(cfg, "compiler")))
+	} else {
+		tdRes := xavMktempDir()
+		if (alHead(tdRes) == nil) {
+			return xavErr(alTail(tdRes))
+		} else {
+			ok := xcbRunFile(alGet(cfg, "compiler"), alGet(cfg, "file"), alTail(tdRes), specs, lvl, dc)
+			xavRmRf(alTail(tdRes))
+			if alTruthy(ok) {
+				return 0
+			} else {
+				return 1
+			}
+		}
+	}
+}
+
 // Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
@@ -342,9 +416,12 @@ func xaCliMain() any {
 		cfg := xavFillDefaults(alTail(pres))
 		if alTruthy(alGet(cfg, "help")) {
 			return xavPrintHelp()
+		} else if (!(alGet(cfg, "ct-specs") == nil)) {
+			return xavRunCtMode(cfg, t0)
 		} else if (!(alGet(cfg, "air-file") == nil)) {
 			ap := alGet(cfg, "air-file")
-			ok, msg, af, mf, mi := xavVerifyAirFile(ap)
+			rtTbls := xavMakeRtTablesOpts(alGet(cfg, "strict-unpriv"))
+			ok, msg, af, mf, mi := xavVerifyAirFileRt(ap, rtTbls)
 			if alTruthy(ok) {
 				return xavFinish(
 					nil,

@@ -516,10 +516,15 @@ def acr_quic_wire__new_stream(sid: int, tx_max: int, rx_max: int) -> AcrQuicWire
 def acr_quic_wire__seed_bytes(seed: str, label: str) -> str:
     return hmac_sha256(seed, label)
 
-# 32-byte seed from three kernel CSPRNG UUIDs.
+# Fresh 32-byte connection seed straight from the OS CSPRNG (runtime PAL getrandom / arc4random_buf /
+# BCryptGenRandom); sys-random-bytes raises instead of returning short or predictable output.
 # !caps: !fs-ro
 def acr_quic_wire__random_seed() -> str:
-    return sha256((read_file("/proc/sys/kernel/random/uuid") + read_file("/proc/sys/kernel/random/uuid") + read_file("/proc/sys/kernel/random/uuid")))
+    r = sys_random_bytes(32)
+    if al_num_eq(al_len(r), 32):
+        return r
+    else:
+        raise RuntimeError("acr_quic: OS CSPRNG returned short output")
 
 # Sum the in-flight bytes of sent packets.
 def acr_quic_wire__sent_bytes[F](ps: list[AcrQuicWire__QSent[F]], acc: int) -> int:

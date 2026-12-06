@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 142 fns, 0 structs | 18 effectful]
 -module(alien_mod).
--export([xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_chk_xat_name/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_impl_body/1, xae_pv_impl_clauses/1, xae_pv_trait_form/2, xae_pv_def_items/2, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_sym_in_loop/2, xae_mac_chk_out_loop/8, xae_mac_tag_forms/3, xae_mac_chk_progn_defmacro/1, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_impl_members/6, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/7, xae_mac_chk_fn_clash/2, xae_mac_run_waves_acc/8, xae_mod_chk_export_priv/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_same_p/2, xae_nfl_vec_same_p/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_qq_pair/4, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2]).
+-export([xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_chk_xat_name/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_impl_body/1, xae_pv_impl_clauses/1, xae_pv_trait_form/2, xae_pv_def_items/2, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_sym_in_loop/2, xae_mac_chk_out_loop/8, xae_mac_tag_forms/3, xae_mac_chk_progn_defmacro/1, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/7, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_impl_members/8, xae_mac_exp_top_loop/8, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/7, xae_mac_chk_fn_clash/2, xae_mac_run_waves_acc/8, xae_mod_chk_export_priv/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_same_p/2, xae_nfl_vec_same_p/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_qq_pair/4, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2]).
 
 %% Up-front program validation (parity with the compiler's xa-check-no-internal-ops): the whole program is walked
 %% before anything runs, so malformed special-form shapes (let/case/cond/lambda/... anywhere in a body, reachable or not),
@@ -2688,7 +2688,7 @@ xae_mac_exp_expr(Expr, Mmap, Lex, Step, Mid, Tot, Menv) ->
                                                                             true -> xae_raise("Macro expansion count limit exceeded");
                                                                             false -> {values, Ex, Gm2} = xae_mac_apply(maps:get(Hn_1, Mmap, nil), Args, Mid, Menv, al_cdr(Tot)),
                                                                             xae_mac_exp_expr(
-                                                                                Ex,
+                                                                                xae_mres_out(Ex, maps:get(Hn_1, Mmap, nil), Lex),
                                                                                 Mmap,
                                                                                 Lex,
                                                                                 al_wrap((Step + 1)),
@@ -2716,9 +2716,10 @@ xae_mac_exp_expr(Expr, Mmap, Lex, Step, Mid, Tot, Menv) ->
         end
     end.
 
-%% Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits.
+%% Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits; each
+%% output of a macro of the module the call sits in resolves against `lex` (xae-mres-out).
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_mac_exp_top_mac(F, Mmap, Step, Mid, Tot, Menv) ->
+xae_mac_exp_top_mac(F, Mmap, Step, Mid, Tot, Menv, Lex) ->
     case ((is_list(F) andalso F =/= []) andalso
         is_atom(al_car(F)) andalso
         maps:is_key(string:lowercase(al_str(al_car(F))), Mmap)) of
@@ -2732,12 +2733,13 @@ xae_mac_exp_top_mac(F, Mmap, Step, Mid, Tot, Menv) ->
                         true -> xae_raise("Macro expansion count limit exceeded");
                         false -> {values, Ex, Gm2} = xae_mac_apply(maps:get(Hn, Mmap, nil), al_cdr(F), Mid, Menv, al_cdr(Tot)),
                         xae_mac_exp_top_mac(
-                            Ex,
+                            xae_mres_out(Ex, maps:get(Hn, Mmap, nil), Lex),
                             Mmap,
                             al_wrap((Step + 1)),
                             (Mid + 1),
                             al_cons(al_wrap((al_car(Tot) + 1)), Gm2),
-                            Menv
+                            Menv,
+                            Lex
                         )
                     end
                 end
@@ -2819,22 +2821,24 @@ xae_mac_ret_refinement_p(Rawret) ->
 %% leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
 %% has lowered it to an ordinary definition.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_mac_exp_impl_members(Ms, Mmap, Mid, Tot, Menv, Acc) ->
+xae_mac_exp_impl_members(Ms, Mmap, Mid, Tot, Menv, Acc, Own, Cmap) ->
     case (not (is_list(Ms) andalso Ms =/= [])) of
         true -> {values, lists:reverse(Acc), Mid, Tot};
         false ->
             M = al_car(Ms),
             case ((is_list(M) andalso M =/= []) andalso al_truthy(xae_impl_def_head_p(al_car(M)))) of
                 true ->
-                    {values, Out, M1, T1} = xae_mac_exp_top_loop([M], Mmap, Mid, Tot, Menv, nil),
-                    xae_mac_exp_impl_members(al_cdr(Ms), Mmap, M1, T1, Menv, xae_rev_append(Out, Acc));
-                false -> xae_mac_exp_impl_members(al_cdr(Ms), Mmap, Mid, Tot, Menv, al_cons(M, Acc))
+                    {values, Out, M1, T1} = xae_mac_exp_top_loop([M], Mmap, Mid, Tot, Menv, nil, Own, Cmap),
+                    xae_mac_exp_impl_members(al_cdr(Ms), Mmap, M1, T1, Menv, xae_rev_append(Out, Acc), Own, Cmap);
+                false -> xae_mac_exp_impl_members(al_cdr(Ms), Mmap, Mid, Tot, Menv, al_cons(M, Acc), Own, Cmap)
             end
     end.
 
 %% Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
+%% `own` names the module whose `__xa_mod_top` form is being expanded (nil elsewhere) and `cmap` is the wave's
+%% resolution candidate map (xae-mres-cands): together they seed the module context of each definition and expression.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
+xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc, Own, Cmap) ->
     case (Todo =:= nil orelse Todo =:= []) of
         true -> {values, lists:reverse(Acc), Mid, Tot};
         false ->
@@ -2851,7 +2855,7 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                 true -> case (al_pairp(al_cdr(F)) andalso
                                     is_atom(al_car(al_cdr(F))) andalso
                                     maps:is_key(string:lowercase(al_str(al_car(al_cdr(F)))), Mmap)) of
-                                    true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, Acc);
+                                    true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, Acc, Own, Cmap);
                                     false -> case (al_truthy(xae_mac_uses_any([F], Mmap)) andalso (xae_proper_list_len_loop(F, 0) >= 4)) of
                                         true -> Mlex = xae_mac_bind_ps(al_nth(2, F), #{}),
                                         {values, Nb, M1, T1} = xae_mac_exp_list(al_cdr(al_cdr(al_cdr(F))), Mmap, Mlex, Mid, Tot, Menv, nil),
@@ -2861,34 +2865,38 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                             M1,
                                             T1,
                                             Menv,
-                                            al_cons([al_car(F) | [al_car(al_cdr(F)) | al_cons(al_nth(2, F), Nb)]], Acc)
+                                            al_cons([al_car(F) | [al_car(al_cdr(F)) | al_cons(al_nth(2, F), Nb)]], Acc),
+                                            Own,
+                                            Cmap
                                         );
-                                        false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc))
+                                        false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc), Own, Cmap)
                                     end
                                 end;
                                 false -> case maps:is_key(Hn, Mmap) of
-                                    true -> {values, Ef, M1_1, T1_1} = xae_mac_exp_top_mac(F, Mmap, 0, Mid, Tot, Menv),
+                                    true -> {values, Ef, M1_1, T1_1} = xae_mac_exp_top_mac(F, Mmap, 0, Mid, Tot, Menv, xae_mres_ctx(Own, Cmap)),
                                     case ((is_list(Ef) andalso Ef =/= []) andalso
                                         is_atom(al_car(Ef)) andalso
                                         (string:lowercase(al_str(al_car(Ef))) =:= "progn") andalso
                                         al_truthy(xae_proper_list_p(Ef))) of
-                                        true -> xae_mac_exp_top_loop((al_cdr(Ef) ++ Rem), Mmap, M1_1, T1_1, Menv, Acc);
-                                        false -> xae_mac_exp_top_loop(al_cons(Ef, Rem), Mmap, M1_1, T1_1, Menv, Acc)
+                                        true -> xae_mac_exp_top_loop((al_cdr(Ef) ++ Rem), Mmap, M1_1, T1_1, Menv, Acc, Own, Cmap);
+                                        false -> xae_mac_exp_top_loop(al_cons(Ef, Rem), Mmap, M1_1, T1_1, Menv, Acc, Own, Cmap)
                                     end;
                                     false -> case ((Hn =:= "progn") andalso al_truthy(xae_proper_list_p(F))) of
-                                        true -> xae_mac_exp_top_loop((al_cdr(F) ++ Rem), Mmap, Mid, Tot, Menv, Acc);
+                                        true -> xae_mac_exp_top_loop((al_cdr(F) ++ Rem), Mmap, Mid, Tot, Menv, Acc, Own, Cmap);
                                         false -> case (((Hn =:= "impl") orelse (Hn =:= "trait")) andalso
                                             al_truthy(xae_proper_list_p(F)) andalso
                                             al_pairp(al_cdr(F)) andalso
                                             al_truthy(xae_mac_uses_any([F], Mmap))) of
-                                            true -> {values, Ms, M1_2, T1_2} = xae_mac_exp_impl_members(al_cdr(al_cdr(F)), Mmap, Mid, Tot, Menv, nil),
+                                            true -> {values, Ms, M1_2, T1_2} = xae_mac_exp_impl_members(al_cdr(al_cdr(F)), Mmap, Mid, Tot, Menv, nil, Own, Cmap),
                                             xae_mac_exp_top_loop(
                                                 Rem,
                                                 Mmap,
                                                 M1_2,
                                                 T1_2,
                                                 Menv,
-                                                al_cons([al_car(F) | al_cons(al_car(al_cdr(F)), Ms)], Acc)
+                                                al_cons([al_car(F) | al_cons(al_car(al_cdr(F)), Ms)], Acc),
+                                                Own,
+                                                Cmap
                                             );
                                             false -> case ((Hn =:= "struct") orelse
                                                 (Hn =:= "defstruct") orelse
@@ -2899,17 +2907,26 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                                 (Hn =:= "export-c") orelse
                                                 (Hn =:= "trait") orelse
                                                 (Hn =:= "impl")) of
-                                                true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc));
+                                                true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc), Own, Cmap);
                                                 false -> case (not al_truthy(xae_mac_uses_any([F], Mmap))) of
-                                                    true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc));
+                                                    true -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc), Own, Cmap);
                                                     false -> case ((Hn =:= "__xa_mod_top") andalso (xae_proper_list_len_loop(F, 0) =:= 3)) of
-                                                        true -> Own = al_car(al_cdr(F)),
+                                                        true -> Own2 = al_car(al_cdr(F)),
                                                         Inn = al_nth(2, F),
-                                                        {values, Eout, M1_3, T1_3} = xae_mac_exp_top_loop([Inn], Mmap, Mid, Tot, Menv, nil),
-                                                        xae_mac_exp_top_loop(Rem, Mmap, M1_3, T1_3, Menv, xae_mac_wrap_mtop_onto(Own, Eout, Acc));
+                                                        {values, Eout, M1_3, T1_3} = xae_mac_exp_top_loop([Inn], Mmap, Mid, Tot, Menv, nil, Own2, Cmap),
+                                                        xae_mac_exp_top_loop(
+                                                            Rem,
+                                                            Mmap,
+                                                            M1_3,
+                                                            T1_3,
+                                                            Menv,
+                                                            xae_mac_wrap_mtop_onto(Own2, Eout, Acc),
+                                                            Own,
+                                                            Cmap
+                                                        );
                                                         false -> case (((Hn =:= "law") orelse (Hn =:= "bidi-law") orelse (Hn =:= "verify-theorem")) andalso
                                                             (xae_proper_list_len_loop(F, 0) =:= 5)) of
-                                                            true -> Lex = xae_mac_bind_ps(al_nth(2, F), #{}),
+                                                            true -> Lex = xae_mac_bind_ps(al_nth(2, F), xae_mres_ctx(Own, Cmap)),
                                                             {values, E1, M1_4, T1_4} = xae_mac_exp_expr(al_nth(3, F), Mmap, Lex, 0, Mid, Tot, Menv),
                                                             {values, E2, M2, T2} = xae_mac_exp_expr(al_nth(4, F), Mmap, Lex, 0, M1_4, T1_4, Menv),
                                                             xae_mac_exp_top_loop(
@@ -2918,14 +2935,16 @@ xae_mac_exp_top_loop(Todo, Mmap, Mid, Tot, Menv, Acc) ->
                                                                 M2,
                                                                 T2,
                                                                 Menv,
-                                                                al_cons([al_car(F), al_car(al_cdr(F)), al_nth(2, F), E1, E2], Acc)
+                                                                al_cons([al_car(F), al_car(al_cdr(F)), al_nth(2, F), E1, E2], Acc),
+                                                                Own,
+                                                                Cmap
                                                             );
                                                             false -> case (((Hn =:= "def") orelse (Hn =:= "defun") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local")) andalso
                                                                 al_pairp(al_cdr(F)) andalso
                                                                 al_pairp(al_cdr(al_cdr(F))) andalso
                                                                 al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
                                                                 true -> Ps = al_nth(2, F),
-                                                                Lex_1 = xae_mac_bind_ps(Ps, #{}),
+                                                                Lex_1 = xae_mac_bind_ps(Ps, xae_mres_ctx(xae_mres_def_mod(Own, al_car(al_cdr(F))), Cmap)),
                                                                 After = al_cdr(al_cdr(al_cdr(F))),
                                                                 HasRet = ((is_list(After) andalso After =/= []) andalso
                                                                     is_atom(al_car(After)) andalso
@@ -2974,9 +2993,9 @@ end, M0, T0}
                                                                     false -> Wcap
                                                                 end,
                                                                 Nf = [al_car(F) | [al_car(al_cdr(F)) | al_cons(Nps, Wret)]],
-                                                                xae_mac_exp_top_loop(Rem, Mmap, M2_1, T2_1, Menv, al_cons(Nf, Acc));
-                                                                false -> {values, Ef_1, M1_6, T1_6} = xae_mac_exp_expr(F, Mmap, #{}, 0, Mid, Tot, Menv),
-                                                                xae_mac_exp_top_loop(Rem, Mmap, M1_6, T1_6, Menv, al_cons(Ef_1, Acc))
+                                                                xae_mac_exp_top_loop(Rem, Mmap, M2_1, T2_1, Menv, al_cons(Nf, Acc), Own, Cmap);
+                                                                false -> {values, Ef_1, M1_6, T1_6} = xae_mac_exp_expr(F, Mmap, xae_mres_ctx(Own, Cmap), 0, Mid, Tot, Menv),
+                                                                xae_mac_exp_top_loop(Rem, Mmap, M1_6, T1_6, Menv, al_cons(Ef_1, Acc), Own, Cmap)
                                                             end
                                                         end
                                                     end
@@ -2988,7 +3007,7 @@ end, M0, T0}
                             end
                         end
                     end;
-                false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc))
+                false -> xae_mac_exp_top_loop(Rem, Mmap, Mid, Tot, Menv, al_cons(F, Acc), Own, Cmap)
             end
     end.
 
@@ -3224,7 +3243,16 @@ xae_mac_run_waves_acc(Forms, StartId, PassNum, SeenMacs, Unqual, Privmap, Hasaut
             case (al_len(Mmap) =:= 0) of
                 true -> xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro");
                 false ->
-                    {values, Nforms, Nid, _Tot} = xae_mac_exp_top_loop(Forms, Mmap, StartId, al_cons(0, xae_mac_mg_collect([Forms], #{})), Menv, nil),
+                    {values, Nforms, Nid, _Tot} = xae_mac_exp_top_loop(
+                        Forms,
+                        Mmap,
+                        StartId,
+                        al_cons(0, xae_mac_mg_collect([Forms], #{})),
+                        Menv,
+                        nil,
+                        nil,
+                        xae_mres_cands(Forms)
+                    ),
                     xae_mac_run_waves_acc(Nforms, Nid, al_wrap((PassNum + 1)), Seen2, Unqual, Privmap, Hasauth, Ac2)
             end
         end

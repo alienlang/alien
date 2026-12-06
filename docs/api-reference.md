@@ -21,6 +21,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
   - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
   - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-24)
+  - [IEEE-754 Bit Casts (`2`)](#ieee-754-bit-casts-2)
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
   - [Packed 32-Wide AVX2 `u8-vec` (`9`)](#packed-32-wide-avx2-u8-vec-9)
@@ -28,7 +29,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Range Hashes (`3`)](#range-hashes-3)
   - [String Builder Integer Appends (`4`)](#string-builder-integer-appends-4)
   - [String Builder Float Appends (`2`)](#string-builder-float-appends-2)
-- [6. Cryptography (`2`)](#6-cryptography-2)
+- [6. Cryptography (`7`)](#6-cryptography-7)
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`16`)](#7-unchecked-61-bit-fixnum--bitwise-operations-16)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
@@ -224,7 +225,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1086)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1118)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L164) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2285) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt_core_str.aln#L1202) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -354,15 +355,15 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f64`](../src/xa_air_rt_w1_num.aln#L782) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1283)). |
-| [`f64->int`](../src/xa_air_rt_w1_num.aln#L751) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
-| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1054) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1834)). |
-| [`f64p`](../src/xa_air_rt_w1_num.aln#L738) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
+| [`f64`](../src/xa_air_rt_w1_num.aln#L783) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1284)). |
+| [`f64->int`](../src/xa_air_rt_w1_num.aln#L752) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
+| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1055) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1892)). |
+| [`f64p`](../src/xa_air_rt_w1_num.aln#L739) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
 | [`f64+`](../src/xa_air_lower.aln#L1794) | `(f64+ a b)` | `pure` | IEEE-754 addition. |
 | [`f64-`](../src/xa_air_lower.aln#L1795) | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
 | [`f64*`](../src/xa_air_lower.aln#L1796) | `(f64* a b)` | `pure` | IEEE-754 multiplication. |
 | [`f64/`](../src/xa_air_lower.aln#L1797) | `(f64/ a b)` | `pure` | IEEE-754 division. |
-| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L746) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
+| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L747) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
 | [`f64<`](../src/xa_air_lower.aln#L1799) | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
 | [`f64>`](../src/xa_air_lower.aln#L1800) | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
 | [`f64=`](../src/xa_air_lower.aln#L1801) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
@@ -389,14 +390,23 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1830) | `(ffi-f64-dot-ptr a-ptr b-ptr n)` | `!ffi` | Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
-| [`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1831) | `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)` | `!ffi` | Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
+| [`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1832) | `(ffi-f64-dot-ptr a-ptr b-ptr n)` | `!ffi` | Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
+| [`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1833) | `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)` | `!ffi` | Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
 
 > **Coercion & numerical rules for `f64-vec`**:
 > - Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
 > - `f64-vec` ops reject non-`f64-vec` inputs, and string ops reject `f64-vec` values.
 > - `f64-vec-dot` and `f64-vec-sum` can differ in the last bits between CPUs with AVX2+FMA3 vs. the SSE2 fallback due to lane summation order and FMA fusing (on CPUs with FMA, x86-64 and AArch64 results match bit-for-bit).
 > - `--lean` / `--verify` fails closed (`unmodeled op`) on `f64-vecp` and all `f64-vec-*` operations.
+
+### IEEE-754 Bit Casts (`2`)
+
+`f64->bits` and `bits->f64` convert between an `f64` and its exact 64-bit IEEE-754 bit pattern, read as an unsigned integer in `[0, 2^64 - 1]`: a fixnum below `2^60` and an exact BigInt from `2^60` up, which covers every negative double and every double of magnitude `2^-767` or more (`(f64->bits 1.0)` is the BigInt `4607182418800017408`, static type `int`). The two are inverse bijections over all `2^64` patterns: signed zeros (`(f64->bits -0.0)` is `9223372036854775808`), subnormals, infinities and quiet, signaling and negative NaN payloads round-trip bit for bit. Both are pure (`--caps none`). `f64->bits` raises `expected an f64 value, got <type>` for anything but an `f64`, integers included; `bits->f64` raises `Expected integer` for anything but an exact integer and `bits->f64 expects an integer from 0 to 18446744073709551615` below `0` or from `2^64` up. `-O1` and `-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`, no call): `f64->bits` of an `f64`, boxed or computed unboxed, tags a pattern below `2^60` in place and calls the runtime only to allocate the BigInt of a larger pattern, and `bits->f64` reads a non-negative fixnum or a canonical two-limb BigInt directly and hands an `f64` consumer (`f64+`, `f64-vec-set`, ...) the double unboxed. [`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln) times them against the `exp.tsdb_gorilla` decomposition and the `strbuf-push-f64!` and `bytes-u64` round trips they replace. `alien-lean` and `alien-verify` reject both in call and in value position (no Lean model yet).
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| [`f64->bits`](../src/xa_air_rt_w1_num.aln#L1757) | `(f64->bits x)` | `pure` | The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`. |
+| [`bits->f64`](../src/xa_air_rt_w1_num.aln#L1770) | `(bits->f64 u)` | `pure` | The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`. |
 
 ### Packed 8-Wide AVX2 `f32-vec` (`10`)
 
@@ -550,14 +560,21 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 ---
 
-## 6. Cryptography (`2`)
+## 6. Cryptography (`7`)
 
-Both primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
+These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`sha256`](../src/xa_air_rt_w1_data_str.aln#L960) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
 | [`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1189) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
+| [`bytes-aes128-ecb-block`](../src/xa_air_rt_w1_data_aead.aln#L525) | `(bytes-aes128-ecb-block key block)` | `pure` | Encrypt one 16-byte block under a 16-byte AES-128 key (FIPS 197), for QUIC header protection. Uses AES-NI when available, otherwise a portable arithmetic S-box without secret-indexed table lookups. Other lengths are fatal. |
+| [`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L553) | `(bytes-aes128-gcm-seal key nonce aad pt)` | `pure` | AES-128-GCM (NIST SP 800-38D) with a 16-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AES-NI + PCLMULQDQ 4-block path on x86-64, bit-identical portable path elsewhere or under `ALIEN_NO_HW_AEAD=1`. Bad key/nonce lengths and `pt` over `2^36 - 32` bytes are fatal. |
+| [`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L582) | `(bytes-aes128-gcm-open key nonce aad ct-tag)` | `pure` | Compare the full tag before decrypting. Returns plaintext on success, or `nil` on authentication failure or short input. |
+| [`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L634) | `(bytes-chacha20-poly1305-seal key nonce aad pt)` | `pure` | ChaCha20-Poly1305 (RFC 8439) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AVX2 4-block keystream on x86-64 when available. `pt` over `2^38 - 64` bytes (32-bit block counter exhaustion) is fatal. |
+| [`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L662) | `(bytes-chacha20-poly1305-open key nonce aad ct-tag)` | `pure` | Verify the Poly1305 tag in constant time before decrypting; returns the plaintext or `nil` on authentication failure or short input. |
+
+The five AEAD builtins are not modeled by the proof tools (`alien-verify` and `alien-lean` reject them in verified code) and are not yet implemented by `alien-eval`, which reports them as unbound; both behaviors fail closed. The TLS 1.3 stack in `lib/acr_tls.aln` uses them for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---
 
@@ -640,9 +657,9 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`xa-jit-call`](../src/xa_air_rt_w2_sb_iso.aln#L1392) | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead. |
-| [`xa-jit-sandbox`](../src/xa_air_rt_w2_sb_iso.aln#L1877) | `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)` | `!jit` | Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches). |
-| [`xa-jit-sandbox-stats`](../src/xa_air_rt_w2_sb_iso.aln#L1880) | `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)` | `!jit` | Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed). |
+| [`xa-jit-call`](../src/xa_air_rt_w2_sb_iso.aln#L1393) | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead. |
+| [`xa-jit-sandbox`](../src/xa_air_rt_w2_sb_iso.aln#L1878) | `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)` | `!jit` | Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches). |
+| [`xa-jit-sandbox-stats`](../src/xa_air_rt_w2_sb_iso.aln#L1881) | `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)` | `!jit` | Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed). |
 | [`xa-jit-sandbox-isolated`](../src/xa_air_rt_w2_sb.aln#L914) | `(xa-jit-sandbox-isolated forms fn-name args caps max-bytes max-steps [timeout-ms])` | `!jit` | Tier 2 hardened sandbox: wraps Tier 1 inside a `fork`ed subprocess with `RLIMIT_*`, strict 35-instruction `seccomp-bpf` filter, and optional `timeout-ms` wall-clock cap. |
 
 ---

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 122 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -201,10 +201,27 @@ function xaAirRtAddTrampLbls(m) {
   const __th_10 = xaSbPut("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", null, 1n], __th_9);
   const __th_11 = xaSbPut("xa_init_program", ["xa_init_program", null, 0n], __th_10);
   const __th_12 = xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
-  return xaSbPut("rt_crc32c_hw", ["rt_crc32c_hw", null, 3n], __th_12);
+  const __th_13 = xaSbPut("rt_crc32c_hw", ["rt_crc32c_hw", null, 3n], __th_12);
+  const __th_14 = xaSbPut("rt_aead_hw_probe", ["rt_aead_hw_probe", null, 1n], __th_13);
+  const __th_15 = xaSbPut("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", null, 1n], __th_14);
+  const __th_16 = xaSbPut("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", null, 1n], __th_15);
+  return xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_16);
 }
 
-/** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides only on Windows targets. */
+/** True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`). */
+function xaAirRtTargetX64SysvP(target) {
+  return (
+    stringp(target)
+      ? (
+        al_truthy(stringEqAt(target, 0n, "x86-64"))
+          ? al_bool((!al_truthy(xaAirRtTargetWindowsP(target))))
+          : null
+      )
+      : null
+  );
+}
+
+/** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 AEAD stubs. */
 function xaAirRtFullMergedFormsFor(target) {
   if (al_truthy(xaAirRtTargetWindowsP(target))) {
     const dataList = [
@@ -223,6 +240,7 @@ function xaAirRtFullMergedFormsFor(target) {
       xaAirRtCoreRoutines(),
       xaAirRtW1nRoutines(),
       xaAirRtW1dRoutines(),
+      xaAirRtW1dAeadNonx64Stubs(),
       xaAirRtW1sRoutines(),
       xaAirRtW1fRoutines(),
       xaAirRtW1uRoutines(),
@@ -234,6 +252,8 @@ function xaAirRtFullMergedFormsFor(target) {
     const dlist = xaAirRtFlattenData(dataList, null);
     const routines = xaAirRtMergeRoutineGroups(routineLists, null);
     return xaAppendFast(dlist, routines);
+  } else if ((!al_truthy(xaAirRtTargetX64SysvP(target)))) {
+    return xaAppendFast(xaAirRtFullMergedForms(), xaAirRtW1dAeadNonx64Stubs());
   } else {
     return xaAirRtFullMergedForms();
   }
@@ -574,6 +594,8 @@ function xaAirRtBcloTable() {
     ["ffi_f64_dot_norm_ptr", 3n, "rt_ffi_f64_dot_norm_ptr"],
     ["ffi_alloc_buf", 1n, "rt_ffi_alloc_buf"],
     ["ffi_free_buf", 2n, "rt_ffi_free_buf"],
+    ["ffi_secret_alloc", 1n, "rt_ffi_secret_alloc"],
+    ["ffi_zeroize", 2n, "rt_ffi_zeroize"],
     ["sys_fd_read_ptr", 3n],
     ["sys_fd_read_exact_ptr", 3n],
     ["sys_fd_write_ptr", 3n],
@@ -668,8 +690,15 @@ function xaAirRtBcloTable() {
     ["bytes_xxh32", 4n],
     ["bytes_xxh64", 4n],
     ["bytes_xxh64_low", 4n],
+    ["bytes_aes128_ecb_block", 2n],
+    ["bytes_aes128_gcm_seal", 4n],
+    ["bytes_aes128_gcm_open", 4n],
+    ["bytes_chacha20_poly1305_seal", 4n],
+    ["bytes_chacha20_poly1305_open", 4n],
     ["strbuf_push_f64", 2n],
-    ["strbuf_push_f32", 2n]
+    ["strbuf_push_f32", 2n],
+    ["f64_to_bits", 1n],
+    ["bits_to_f64", 1n]
   ], m3);
   return m4;
 }
@@ -1277,6 +1306,18 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc));
       } else if ((al_equal(hd, "xa-s-byte-at") || al_equal(hd, "xa-s-load-u64") || al_equal(hd, "xa-s-byte-put"))) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, cons("rt_prim_oob", acc));
+      } else if ((al_equal(hd, "xa-s-load-w") || al_equal(hd, "xa-s-put-w"))) {
+        const mode = xaAirRtKwStr(nth(3n, form));
+        const w = nth(1n, form);
+        const argsRem = tail(tail(tail(tail(form))));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(argsRem, rem), target, bcloTbl, (
+          (al_equal(mode, "none") && (al_equal(hd, "xa-s-load-w") || (w === 8n)))
+            ? acc
+            : cons("rt_prim_oob", acc)
+        ));
+      } else if (al_equal(hd, "xa-s-call-leaf")) {
+        const nm = xaAirRtLblStr(nth(1n, form));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
       } else if (al_equal(hd, "trap")) {
         const kind = xaAirRtKwStr(nth(1n, form));
         return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc));
@@ -1518,15 +1559,17 @@ function xaAirRtShakenModFromRefsOpts(target, uRefs, extraRoots, fixEffP) {
   return cons(xaAirMkMod("xa_rt_full", nth(0n, raw), fns, ["privileged"]), nth(3n, raw));
 }
 
-/**
- * Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
- * lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
- */
-function xaAirRtFullRawAndLblMap() {
-  const forms = xaAirRtFullMergedForms();
+/** Split the target's complete runtime without lowering it, including its platform-specific stubs. */
+function xaAirRtFullRawAndLblMapFor(target) {
+  const forms = xaAirRtFullMergedFormsFor(target);
   const sigs = xaAirRtScanModSigs(forms, xaAirRtDefaultSigs());
   const dr = xaAirRtSplitModItems(forms, null, null);
   return [head(dr), tail(dr), sigs, xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(forms, new Map()))];
+}
+
+/** Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker. */
+function xaAirRtFullRawAndLblMap() {
+  return xaAirRtFullRawAndLblMapFor("x86-64");
 }
 
 /** Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups). */
@@ -1978,6 +2021,10 @@ function xaAirRtJitSymsFrom(lmap) {
     "rt_sb_longjmp",
     "rt_sha256_blocks_shani",
     "rt_crc32c_hw",
+    "rt_aead_hw_probe",
+    "rt_aead_aes128_ecb_hw",
+    "rt_aead_aes128_gcm_hw",
+    "rt_aead_chacha20_avx2",
     "rt_cons_slow",
     "rt_f64_xmm0_to_int",
     "rt_bytes_notstr",
@@ -2317,21 +2364,7 @@ function xaAirRtM4bSelftest() {
   );
   const e1 = (al_truthy(head(va64)) ? e0 : cons(("a64 full verify failed: " + al_str(nth(1n, va64))), e0));
   const lmap = xaAirRtFullFnLblMap();
-  const loweredLmap = (() => {
-    const __th_1 = xaAirRtBuildFnLblLoop(xaAirModFuncs(mX64), new Map());
-    const __th_2 = xaSbPut("rt_gc_entry", ["rt_gc_entry", null, 0n], __th_1);
-    const __th_3 = xaSbPut("rt_call_clo", ["rt_call_clo", null, 3n], __th_2);
-    const __th_4 = xaSbPut("rt_call_clo_vec", ["rt_call_clo_vec", null, 2n], __th_3);
-    const __th_5 = xaSbPut("rt_b_xa_try", ["rt_b_xa_try", null, 1n], __th_4);
-    const __th_6 = xaSbPut("rt_unwind_return", ["rt_unwind_return", null, 1n], __th_5);
-    const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
-    const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
-    const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
-    const __th_10 = xaSbPut("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", null, 1n], __th_9);
-    const __th_11 = xaSbPut("xa_init_program", ["xa_init_program", null, 0n], __th_10);
-    const __th_12 = xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
-    return xaSbPut("rt_crc32c_hw", ["rt_crc32c_hw", null, 3n], __th_12);
-  })();
+  const loweredLmap = xaAirRtAddTrampLbls(xaAirRtBuildFnLblLoop(xaAirModFuncs(mX64), new Map()));
   const e2 = (
     (al_equal(lmap, loweredLmap) &&
       al_equal(tail(xaSbGet("rt_b_sha256", lmap)), ["rt_b_sha256", null, 1n]) &&
@@ -2343,7 +2376,11 @@ function xaAirRtM4bSelftest() {
       al_equal(tail(xaSbGet("rt_jit_invoke_tramp", lmap)), ["rt_jit_invoke_tramp", null, 7n]) &&
       al_equal(tail(xaSbGet("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", null, 2n]) &&
       al_equal(tail(xaSbGet("rt_lib_run_init_on_tc", lmap)), ["rt_lib_run_init_on_tc", null, 1n]) &&
-      al_equal(tail(xaSbGet("xa_init_program", lmap)), ["xa_init_program", null, 0n]))
+      al_equal(tail(xaSbGet("xa_init_program", lmap)), ["xa_init_program", null, 0n]) &&
+      al_equal(tail(xaSbGet("rt_aead_hw_probe", lmap)), ["rt_aead_hw_probe", null, 1n]) &&
+      al_equal(tail(xaSbGet("rt_aead_aes128_ecb_hw", lmap)), ["rt_aead_aes128_ecb_hw", null, 1n]) &&
+      al_equal(tail(xaSbGet("rt_aead_aes128_gcm_hw", lmap)), ["rt_aead_aes128_gcm_hw", null, 1n]) &&
+      al_equal(tail(xaSbGet("rt_aead_chacha20_avx2", lmap)), ["rt_aead_chacha20_avx2", null, 1n]))
       ? e1
       : cons("full fn-lbl-map check failed", e1)
   );

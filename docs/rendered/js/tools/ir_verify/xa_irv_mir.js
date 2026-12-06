@@ -785,10 +785,10 @@ function xavAmirRtDataLblP(lbl) {
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176,
  * FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183; never the Win64 page probe 182);
- * `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls).
+ * `code-lbls` holds every code label of the dump (xav-amir-collect-code-lbls); `strict-p` enables Tier B policy.
  */
-/** @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls */
-function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls) {
+/** @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
+function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP) {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": MIR instruction is not a list");
   } else {
@@ -988,15 +988,15 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
         return (fnName + "@" + al_str(idx) + ": rotate immediate out of 0..63 in op 183");
       }
     } else {
-      return xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, op, alen);
+      return xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP, op, alen);
     }
   }
 }
 
 /** Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds; other shapes fall to xav-check-inst-bounds. */
 // local
-/** @param {readonly unknown[]} ins @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {bigint} alen */
-function xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, op, alen) {
+/** @param {readonly unknown[]} ins @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP @param {bigint} alen */
+function xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP, op, alen) {
   if (((op === 0n) && (alen === 2n) && al_truthy(xavAmirRtReservedLblP(nth(1n, ins))))) {
     return (fnName + "@" + al_str(idx) + ": forbidden label definition in a runtime-reserved namespace: " + al_str(nth(1n, ins)));
   } else if (((op === 0n) &&
@@ -1023,6 +1023,14 @@ function xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls
       return (fnName + "@" + al_str(idx) + ": rip-relative reference to another function's internal code label: " + al_str(nth(2n, ins)));
     } else if ((!(al_truthy(xavAmirLripLblOkP(nth(2n, ins), localLbls, fnEntries, codeLbls))))) {
       return (fnName + "@" + al_str(idx) + ": forbidden lea-rip of a label outside the user code and static data namespaces: " + al_str(nth(2n, ins)));
+    } else if ((al_truthy(strictP) && (!(al_truthy(xavAmirCloStrictUnprivP(nth(2n, ins))))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden lea-rip of effectful builtin closure under --strict-unpriv: " + al_str(nth(2n, ins)));
+    } else if ((al_truthy(strictP) &&
+      stringp(nth(2n, ins)) &&
+      (al_truthy(xavAmirUserNsP(nth(2n, ins), "xfn_")) ||
+        al_truthy(xavAmirUserNsP(nth(2n, ins), "xfn:"))) &&
+      (!(fnEntries.has(xavLblKey(nth(2n, ins))))))) {
+      return (fnName + "@" + al_str(idx) + ": forbidden cross-unit lea-rip under --strict-unpriv: " + al_str(nth(2n, ins)));
     } else {
       return null;
     }
@@ -1061,7 +1069,13 @@ function xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls
         return (al_bool(codeLbls.has(k)) && al_bool((!fnEntries.has(k))));
       })()) ||
       al_truthy(xavAmirForbidLripP(nth(1n, ins), localLbls)) ||
-      (!(al_truthy(xavAmirLripLblOkP(nth(1n, ins), localLbls, fnEntries, codeLbls))))))) {
+      (!(al_truthy(xavAmirLripLblOkP(nth(1n, ins), localLbls, fnEntries, codeLbls)))) ||
+      (al_truthy(strictP) && (!(al_truthy(xavAmirCloStrictUnprivP(nth(1n, ins)))))) ||
+      (al_truthy(strictP) &&
+        stringp(nth(1n, ins)) &&
+        (al_truthy(xavAmirUserNsP(nth(1n, ins), "xfn_")) ||
+          al_truthy(xavAmirUserNsP(nth(1n, ins), "xfn:"))) &&
+        (!(fnEntries.has(xavLblKey(nth(1n, ins))))))))) {
     return (fnName + "@" + al_str(idx) + ": quad-label data word names a non-entry code label or forbidden runtime label: " + al_str(nth(1n, ins)));
   } else if ((((op === 7n) || (op === 8n) || (op === 9n)) &&
     (alen === 2n) &&
@@ -1071,22 +1085,57 @@ function xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls
     (alen === 2n) &&
     al_truthy(xavAmirRtDataLblP(nth(1n, ins))))) {
     return (fnName + "@" + al_str(idx) + ": forbidden branch/call to a runtime data label: " + al_str(nth(1n, ins)));
+  } else if ((((op === 7n) || (op === 8n) || (op === 9n)) &&
+    (alen === 2n) &&
+    stringp(nth(1n, ins)) &&
+    al_truthy(xavStrStartsWithP(nth(1n, ins), "rt_")) &&
+    (!(al_truthy(xavAmirRtCallableP(nth(1n, ins))))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden branch/call to non-user-callable runtime routine: " + al_str(nth(1n, ins)));
+  } else if ((al_truthy(strictP) &&
+    ((op === 7n) || (op === 8n) || (op === 9n)) &&
+    (alen === 2n) &&
+    stringp(nth(1n, ins)) &&
+    al_truthy(xavStrStartsWithP(nth(1n, ins), "rt_")) &&
+    (!(al_truthy(xavAmirRtStrictUnprivP(nth(1n, ins))))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden effectful runtime routine under --strict-unpriv: " + al_str(nth(1n, ins)));
+  } else if ((al_truthy(strictP) &&
+    ((op === 7n) || (op === 8n) || (op === 9n)) &&
+    (alen === 2n) &&
+    stringp(nth(1n, ins)) &&
+    (al_truthy(xavAmirUserNsP(nth(1n, ins), "xfn_")) ||
+      al_truthy(xavAmirUserNsP(nth(1n, ins), "xfn:"))) &&
+    (!(fnEntries.has(xavLblKey(nth(1n, ins))))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden cross-unit call/jump under --strict-unpriv: " + al_str(nth(1n, ins)));
+  } else if ((((op === 5n) || (op === 6n)) &&
+    (alen === 3n) &&
+    stringp(nth(2n, ins)) &&
+    al_truthy(xavStrStartsWithP(nth(2n, ins), "rt_")) &&
+    (!(al_truthy((al_truthy(strictP) ? xavAmirRtStrictUnprivP(nth(2n, ins)) : xavAmirRtCallableP(nth(2n, ins)))))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden conditional branch to non-user-callable runtime routine: " + al_str(nth(2n, ins)));
+  } else if ((al_truthy(strictP) &&
+    ((op === 5n) || (op === 6n)) &&
+    (alen === 3n) &&
+    stringp(nth(2n, ins)) &&
+    (al_truthy(xavAmirUserNsP(nth(2n, ins), "xfn_")) ||
+      al_truthy(xavAmirUserNsP(nth(2n, ins), "xfn:"))) &&
+    (!(fnEntries.has(xavLblKey(nth(2n, ins))))))) {
+    return (fnName + "@" + al_str(idx) + ": forbidden cross-unit conditional branch under --strict-unpriv: " + al_str(nth(2n, ins)));
   } else {
     return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries);
   }
 }
 
 /** Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function. */
-/** @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls */
-function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLbls) {
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
+function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLbls, strictP) {
   if ((insts === null)) {
     return null;
   } else {
-    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries, codeLbls);
+    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries, codeLbls, strictP);
     if ((!(e === null))) {
       return e;
     } else {
-      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls);
+      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls, strictP);
     }
   }
 }
@@ -3682,7 +3731,7 @@ function xavAmirHandlerSt(s, rspH, rest) {
   const f0 = mapPut(fc, 36n, (al_map_get_or(fc, 36n, 0n) | 2048n));
   const f1 = xavFpmTcTaintMask(xavFpmDelMask(f0, 3585n), 1536n, 0n);
   const f2 = xavFpmTcTaintMask(xavFpmTaintMask(f1, 49160n, 0n), 49160n, 0n);
-  const f3 = (pairp(rest) ? mapPut(f2, 35n, rest) : (f2.has(35n) ? mapDel(f2, 35n) : f2));
+  const f3 = xavUbndClearAll((pairp(rest) ? mapPut(f2, 35n, rest) : (f2.has(35n) ? mapDel(f2, 35n) : f2)));
   return xavAmirMkSt(rspH, nth(1n, s), xavFlagSet(xavFlagSet(xavFlagClr(nth(2n, s), 14848n), 16384n), 448n), 4096n, 0n, xavVkSet(xavVkClobberMaskLoop(nth(5n, s), 53198n, 0n), 0n, 1n), nth(6n, s), nth(7n, s), xavAmirPackAux(0n, 0n, 0n), (nth(9n, s) & 4096n), f3);
 }
 

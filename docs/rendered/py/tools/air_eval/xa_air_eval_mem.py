@@ -2613,6 +2613,10 @@ def xaire_packed_rt_spec(rname: str):
             return cons(2, strbuf_push_f32_bang)
         case "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear":
             return cons(1, strbuf_clear_bang)
+        case "rt_b_f64_to_bits":
+            return cons(1, f64_to_bits)
+        case "rt_b_bits_to_f64":
+            return cons(1, bits_to_f64)
         case _:
             return None
 
@@ -2730,9 +2734,15 @@ def xaire_packed_apply(rname: str, f, args: XaaeAnyList, astk: XaaeArenaStack, m
             (stringp(msg) and
                 (al_len(msg) >= 24) and
                 al_equal(al_sub(msg, 0, 24), "Vector size out of range"))) else ("pair" if al_equal(msg, "Expected pair") else "type"))
-        strbuf_op = al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), lambda: string_eq_at(rname, 0, "rt_fbip_strbuf_"))
-        prefix = (None if (not (al_truthy(strbuf_op) and stringp(msg))) else ("strbuf: expected builder, got " if al_truthy(string_eq_at(msg, 0, "strbuf: expected builder, got ")) else ("expected an f64 value, got " if (al_truthy(string_eq_at(msg, 0, "expected an f64 value, got ")) and pairp(tail(args))) else (None if al_truthy(else_) else None))))
-        virtual_type = (None if (prefix is None) else (xaire_virtual_type_name(head(args), mem) if al_truthy(string_eq_at(prefix, 0, "strbuf")) else (xaire_virtual_type_name(head(tail(args)), mem) if al_truthy(else_) else None)))
+        bits_op = (al_equal(rname, "rt_b_f64_to_bits") or al_equal(rname, "rt_b_bits_to_f64"))
+        strbuf_op = (
+            bits_op
+            if al_truthy(bits_op)
+            else al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), lambda: string_eq_at(rname, 0, "rt_fbip_strbuf_"))
+        )
+        prefix = (None if (not (al_truthy(strbuf_op) and stringp(msg))) else ("strbuf: expected builder, got " if al_truthy(string_eq_at(msg, 0, "strbuf: expected builder, got ")) else ("expected an f64 value, got " if (al_truthy(string_eq_at(msg, 0, "expected an f64 value, got ")) and
+            (al_truthy(bits_op) or pairp(tail(args)))) else (None if al_truthy(else_) else None))))
+        virtual_type = (None if (prefix is None) else (xaire_virtual_type_name(head(args), mem) if (al_truthy(bits_op) or al_truthy(string_eq_at(prefix, 0, "strbuf"))) else (xaire_virtual_type_name(head(tail(args)), mem) if al_truthy(else_) else None)))
         return (None, [
             sym("trap"),
             kind,

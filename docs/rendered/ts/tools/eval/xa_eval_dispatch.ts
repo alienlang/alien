@@ -248,6 +248,8 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     case sym("ffi-f64-dot-norm-ptr"):
     case sym("ffi-alloc-buf"):
     case sym("ffi-free-buf"):
+    case sym("ffi-secret-alloc"):
+    case sym("ffi-zeroize!"):
     {
       return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + al_str(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
     }
@@ -1290,6 +1292,8 @@ export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unkno
     case sym("bytes-xxh64-low"):
     case sym("f64-vec-make"):
     case sym("vec-make"):
+    case sym("f64->bits"):
+    case sym("bits->f64"):
     case sym("sha256"):
     case sym("hmac-sha256"):
     {
@@ -1612,6 +1616,8 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),
     sym("ffi-free-buf"),
+    sym("ffi-secret-alloc"),
+    sym("ffi-zeroize!"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),
@@ -1718,6 +1724,8 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("ffi-f64-dot-norm-ptr"),
     sym("ffi-alloc-buf"),
     sym("ffi-free-buf"),
+    sym("ffi-secret-alloc"),
+    sym("ffi-zeroize!"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),
