@@ -62,7 +62,7 @@ Bundled under `./assets/brand/` (matching unsuffixed light icon filenames in `do
 - Web tab: `docs/assets/alien-web-icon-dark.svg`, `docs/assets/alien-web-icon.svg`
 - DB tab: `docs/assets/alien-db-icon-dark.svg`, `docs/assets/alien-db-icon.svg`
 - Warehouse tab: `docs/assets/alien-warehouse-icon-dark.svg`, `docs/assets/alien-warehouse-icon.svg`
-- Mobile preview: `docs/assets/alien-mobile-icon-dark.svg`, `docs/assets/alien-mobile-icon.svg`
+- Mobile preview: `docs/assets/alien-touch-icon-dark.svg`, `docs/assets/alien-touch-icon.svg`
 - **New ML tab icons (deliverable)**: `docs/assets/alien-ml-icon.svg`, `docs/assets/alien-ml-icon-dark.svg`, `docs/assets/alien-ml-icon-mono.svg` matching the `128x128` viewBox, stroke widths (`6.5` / `4.5` / `4.6`), and teal gradients of the existing icons.
 - Typography: `ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace` for lockup/code/SQL/metrics; `system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif` for UI chrome.
 - Responsive & Accessible Layout: split-pane above `960 px`; below `960 px`, a top view toggle switches between **Editor Workbench** and **Live AlienPic Preview** so neither pane is squeezed. All tabs implement `role="tablist"`, `aria-selected`, and `ArrowLeft`/`ArrowRight` keyboard navigation.

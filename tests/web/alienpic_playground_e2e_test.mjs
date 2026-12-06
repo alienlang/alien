@@ -814,7 +814,7 @@ const requiredBrandSvgs = [
   "alien-db-icon.svg", "alien-db-icon-dark.svg",
   "alien-warehouse-icon.svg", "alien-warehouse-icon-dark.svg",
   "alien-ml-icon.svg", "alien-ml-icon-dark.svg",
-  "alien-mobile-icon.svg", "alien-mobile-icon-dark.svg",
+  "alien-touch-icon.svg", "alien-touch-icon-dark.svg",
   "alien-os-icon.svg", "alien-os-icon-dark.svg",
 ];
 for (const svg of requiredBrandSvgs) {
