@@ -4202,17 +4202,14 @@ export function xaGtypFlexBotKey(r: unknown, subst: unknown): unknown {
   }
 }
 
-/**
- * True when any invariant (`'strict`) or contravariant (`'contra`) argument of `("g"/"m" name args)` makes a
- * definite effect claim, so a branch join or bare `let` annotation must preserve the contract rather than drop it.
- */
+/** True when an invariant or contravariant argument of `("g"/"m" name args)` claims in either polarity, so a branch join or bare `let` annotation must keep that contract. */
 export function xaGtypEffEraseArgsBadP(name: unknown, mode: unknown, args: unknown, idx: unknown, subst: unknown): unknown {
   if ((pairp(args) === null)) {
     return null;
   } else {
     const m = xaGtypInvModeAt(name, mode, idx, subst);
     if (((al_eq(m, sym("strict")) || al_eq(m, sym("contra"))) &&
-      al_truthy(xaGtypEffClaimP([head(args)], subst, 0n)))) {
+      al_truthy(xaGtypEffClaimEitherP(head(args), subst)))) {
       return true;
     } else {
       return xaGtypEffEraseArgsBadP(name, mode, tail(args), (idx + 1n), subst);
@@ -4338,7 +4335,7 @@ export function xaGtypTpMarkedP(nm: unknown, subst: unknown): unknown {
   return ((!(ms === null)) ? xaSbHasP(nm, ms) : null);
 }
 
-/** Joins two field-use variances in the 4-element lattice `'none < ('cov, 'contra) < 'inv`. */
+/** Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter). */
 export function xaGtypVarJoin(v1: unknown, v2: unknown): unknown {
   if (al_eq(v1, sym("none"))) {
     return v2;
@@ -4355,7 +4352,10 @@ export function xaGtypVarJoin(v1: unknown, v2: unknown): unknown {
 export function xaGtypVarCompose(outer: unknown, inner: unknown): unknown {
   if ((al_eq(outer, sym("none")) || al_eq(inner, sym("none")))) {
     return sym("none");
-  } else if ((al_eq(outer, sym("inv")) || al_eq(inner, sym("inv")))) {
+  } else if ((al_eq(outer, sym("inv")) ||
+    al_eq(inner, sym("inv")) ||
+    al_eq(outer, sym("invt")) ||
+    al_eq(inner, sym("invt")))) {
     return sym("inv");
   } else if (al_eq(outer, sym("cov"))) {
     return inner;
@@ -4471,7 +4471,11 @@ export function xaGtypTvarWalk(stk: unknown, tps: unknown, tbl: unknown, vmap: u
     } else if (symbolp(x)) {
       const low = stringDowncase(al_str(x));
       const hit = xaAvlGet(low, vmap);
-      return xaGtypTvarWalk(rem, tps, tbl, ((hit === null) ? vmap : xaAvlPut(low, xaGtypVarJoin(tail(hit), pol), vmap)), (n + 1n));
+      return xaGtypTvarWalk(rem, tps, tbl, (
+        (hit === null)
+          ? vmap
+          : xaAvlPut(low, xaGtypVarJoin(tail(hit), (al_eq(pol, sym("invt")) ? sym("inv") : pol)), vmap)
+      ), (n + 1n));
     } else if ((pairp(x) === null)) {
       return xaGtypTvarWalk(rem, tps, tbl, vmap, (n + 1n));
     } else if (al_truthy(xaEffListTargP(x))) {
@@ -4483,7 +4487,7 @@ export function xaGtypTvarWalk(stk: unknown, tps: unknown, tbl: unknown, vmap: u
         const fps = xaNthSafe(0n, args);
         const fret = xaNthSafe(1n, args);
         const feff = xaNthSafe(2n, args);
-        const r1 = ((feff === null) ? rem : cons(cons(feff, pol), rem));
+        const r1 = ((feff === null) ? rem : cons(cons(feff, (al_eq(pol, sym("invt")) ? sym("cov") : pol)), rem));
         const r2 = cons(cons(fret, pol), r1);
         const r3 = (
           al_truthy(xaProperListP(fps))
@@ -4493,7 +4497,11 @@ export function xaGtypTvarWalk(stk: unknown, tps: unknown, tbl: unknown, vmap: u
         return xaGtypTvarWalk(r3, tps, tbl, vmap, (n + 1n));
       } else if (al_truthy(xaStrIn(hs, "pid", "!vec", "!map"))) {
         return xaGtypTvarWalk(xaGtypTvarPushPol(args, sym("inv"), rem), tps, tbl, vmap, (n + 1n));
-      } else if (al_truthy(xaStrIn(hs, "vec", "list", "pvec", "map", "pair", "tuple", "?", "or", "values", "future"))) {
+      } else if (al_truthy(xaStrIn(hs, "pair", "tuple", "future"))) {
+        return xaGtypTvarWalk(xaGtypTvarPushPol(args, sym("invt"), rem), tps, tbl, vmap, (n + 1n));
+      } else if (al_equal(hs, "map")) {
+        return xaGtypTvarWalk(xaGtypTvarPushMap(args, pol, rem), tps, tbl, vmap, (n + 1n));
+      } else if (al_truthy(xaStrIn(hs, "vec", "list", "pvec", "?", "or", "values"))) {
         return xaGtypTvarWalk(xaGtypTvarPushPol(args, pol, rem), tps, tbl, vmap, (n + 1n));
       } else if (al_equal(hs, "struct")) {
         return xaGtypTvarWalk(rem, tps, tbl, vmap, (n + 1n));
@@ -5471,7 +5479,7 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
     const t1 = xaGtypDeref(head(pr), subst);
     const t2 = xaGtypDeref(tail(pr), subst);
     if (al_eq(t1, sym("xa-gtyp-inv-recheck"))) {
-      if (al_truthy(xaGtypInvArgsOkP(nth(0n, t2), nth(1n, t2), nth(2n, t2), nth(3n, t2), subst, 0n))) {
+      if (al_truthy(xaGtypInvArgsClaimOkP(nth(0n, t2), nth(1n, t2), nth(2n, t2), nth(3n, t2), subst))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
         return cons(null, subst);
@@ -5506,6 +5514,8 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       pairp(t1) &&
       al_equal(head(t1), "eff") &&
       (xaGtypEvarsHasEuvP(nth(2n, t1)) === null))) {
+      return cons(null, subst);
+    } else if (((t2 === null) && al_truthy(xaGtypEffClaimNegP(t1, subst)))) {
       return cons(null, subst);
     } else if (((t1 === null) && pairp(t2) && (!(al_equal(head(t2), "eff"))))) {
       return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(tail(pr), subst), n);
@@ -5699,7 +5709,11 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
     } else if ((pairp(t2) && al_equal(head(t2), "u"))) {
       return xaGtypUnifyLoopN(cons(cons(t1, nth(1n, t2)), cons(cons(t1, nth(2n, t2)), rem)), subst, n);
     } else if ((pairp(t1) && al_equal(head(t1), "fn") && al_equal(t2, "fn"))) {
-      return xaGtypUnifyLoopN(rem, subst, n);
+      if (al_truthy(xaGtypEffClaimNegP(t1, subst))) {
+        return cons(null, subst);
+      } else {
+        return xaGtypUnifyLoopN(rem, subst, n);
+      }
     } else if ((al_equal(t1, "fn") && pairp(t2) && al_equal(head(t2), "fn"))) {
       if (al_truthy(xaGtypEffCastBadP(t2, subst))) {
         return cons(null, subst);
@@ -5726,7 +5740,7 @@ export function xaGtypUnifyLoopN(stk: unknown, subst: unknown, n0: unknown): unk
       (al_equal(head(t2), "g") || al_equal(head(t2), "m")))) {
       if ((al_equal(nth(1n, t1), nth(1n, t2)) && al_equal(xaListLen(nth(2n, t1)), xaListLen(nth(2n, t2))))) {
         const mode = xaGtypInvMode(nth(1n, t1));
-        if (al_truthy(xaGtypInvArgsOkP(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst, 0n))) {
+        if (al_truthy(xaGtypInvArgsClaimOkP(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst))) {
           if (pairp(xaNthSafe(3n, t2))) {
             return xaGtypUnifyLitSlots(xaNthSafe(3n, t1), nth(3n, t2), t2, xaGtypPushGArgs(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst, 0n, xaGtypInvRecheckPush(nth(1n, t1), mode, nth(2n, t1), nth(2n, t2), subst, rem)), subst, n);
           } else {
@@ -6596,10 +6610,9 @@ export function xaGtypInvMode(name: unknown): unknown {
 }
 
 /**
- * Variance mode of one type-argument position of a container or user nominal: builtin `pid` is `'strict`,
- * immutable `list`/`vec`/`pvec` and `map` value (idx 1) are `'cov`, other builtins keep `'inv`, and user
- * generic structs/ADTs use their computed field-use variance from `subst`'s `" ?tvar"` table (`'inv` ->
- * `'strict`, `'contra` -> `'contra`, `'cov` -> `'cov`, phantom `'none` -> `'inv`).
+ * Variance mode of one type-argument position: `pid` `'strict`, immutable `list`/`vec`/`pvec` and a `map` value
+ * `'cov`, every other builtin `'inv` (read like `'strict` by `xa-gtyp-claim-any-args-bad-p`), a user generic its
+ * `" ?tvar"` variance.
  */
 export function xaGtypInvModeAt(name: unknown, mode: unknown, idx: unknown, subst: unknown): unknown {
   if (al_equal(name, "pid")) {
@@ -6750,8 +6763,7 @@ export function xaGtypArgsSplitP(name: unknown, mode: unknown, as: unknown, bs: 
     if (((al_eq(m, sym("strict")) || al_eq(m, sym("contra"))) &&
       (effp === null) &&
       ((xaGtypInvEqLoop([cons(a, b)], subst) === null) ||
-        ((a === null) && al_truthy(xaGtypEffCastBadP(b, subst))) ||
-        ((b === null) && al_truthy(xaGtypEffCastBadP(a, subst)))))) {
+        al_truthy(xaGtypAnyClaimPairBadP([cons(a, b)], subst, 0n))))) {
       return true;
     } else {
       return xaGtypArgsSplitP(name, mode, tail(as), tail(bs), subst, (idx + 1n));
@@ -6794,14 +6806,15 @@ export function xaGtypPidSplitP(d1: unknown, d2: unknown, subst: unknown): unkno
 
 /**
  * Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
- * an unknown actual only fails against an expected type making a definite effect claim (`xa-gtyp-eff-cast-bad-p`),
- * and binds the open expected variables it meets to `any` (`xa-gtyp-absorb-unk-deep`).
+ * an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
  */
 export function xaGtypUnifyOne(t1: unknown, t2: unknown, dyn: unknown): unknown {
   if (((t1 === null) && al_truthy(xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, head(dyn)))))) {
     return cons(null, dyn);
   } else if ((t1 === null)) {
     return cons(true, cons(xaGtypAbsorbUnkDeep(t2, head(dyn)), tail(dyn)));
+  } else if (((t2 === null) && al_truthy(xaGtypEffClaimNegP(t1, head(dyn))))) {
+    return cons(null, dyn);
   } else if (((t2 === null) ||
     al_equal(t1, "__err__") ||
     al_equal(t2, "__err__") ||
@@ -7599,7 +7612,7 @@ export function xaGtypJoinEval(t1: unknown, t2: unknown, kstk: unknown, dyn: unk
   } else if (((d2 === null) && pairp(d1) && al_equal(head(d1), "eff"))) {
     return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
   } else if (((d1 === null) || (d2 === null))) {
-    return xaGtypJoinCont(null, kstk, dyn, n1, strictP);
+    return xaGtypJoinCont(xaGtypJoinAnyClaim(d1, d2, subst), kstk, dyn, n1, strictP);
   } else if (al_equal(d1, "nil")) {
     return xaGtypJoinCont(xaGtypJoinNilWith(d2, strictP), kstk, dyn, n1, strictP);
   } else if (al_equal(d2, "nil")) {
@@ -9067,8 +9080,7 @@ export function xaGtypArgPairsFit(args: unknown, exps: unknown, dyn: unknown, i:
   } else {
     const ta = head(args);
     const tk = head(exps);
-    if (((tk === null) ||
-      ((ta === null) && (xaGtypEffCastBadP(tk, xaGtypAbsorbUnkDeep(tk, head(dyn))) === null)))) {
+    if (al_truthy(xaGtypArgSkipP(ta, tk, dyn))) {
       return xaGtypArgPairsFit(tail(args), tail(exps), ((ta === null) ? cons(xaGtypAbsorbUnkDeep(tk, head(dyn)), tail(dyn)) : dyn), (i + 1n));
     } else {
       const ur = xaGtypCompatOne(ta, tk, dyn);
@@ -9131,8 +9143,7 @@ export function xaGtypChkArgPairsRaise(hn: unknown, args: unknown, exps: unknown
   } else {
     const ta = head(args);
     const tk = head(exps);
-    if (((tk === null) ||
-      ((ta === null) && (xaGtypEffCastBadP(tk, xaGtypAbsorbUnkDeep(tk, head(dyn))) === null)))) {
+    if (al_truthy(xaGtypArgSkipP(ta, tk, dyn))) {
       return xaGtypChkArgPairsRaise(hn, tail(args), tail(exps), state, ((ta === null) ? cons(xaGtypAbsorbUnkDeep(tk, head(dyn)), tail(dyn)) : dyn));
     } else {
       const ur = xaGtypCompatOne(ta, tk, dyn);
@@ -16735,7 +16746,7 @@ export function xaGtypChkRet(expr: unknown, env: unknown, exp: unknown, state: u
   const er = xaGtypEval(expr, env, null, state, dyn);
   const tr = head(er);
   const dyn1 = tail(er);
-  if ((exp === null)) {
+  if (((exp === null) && (xaGtypEffClaimNegP(tr, head(dyn1)) === null))) {
     return dyn1;
   } else {
     const dtr = xaGtypDeref(tr, head(dyn1));

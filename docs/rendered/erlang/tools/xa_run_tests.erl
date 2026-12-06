@@ -1667,6 +1667,7 @@ xrt_compiler_modules() ->
         "src/xa_comp_o2_fbip.aln",
         "src/xa_comp_o2_noalloc.aln",
         "src/xa_comp_caps.aln",
+        "src/xa_comp_effclaim.aln",
         "src/xa_comp_mod.aln",
         "src/xa_comp_modscope.aln",
         "src/xa_acr_driver.aln",
