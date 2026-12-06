@@ -981,10 +981,8 @@
 (def- run-suite! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((gcc (sh/which "gcc"))
          (cc (if (null gcc) (error "gcc not found (required for the C11 daemon builds)") gcc))
-         (asan-cc (rb/san-cc-for (list "-fsanitize=address,undefined") tmpdir))
-         (san-cc (if (and (fx> (len asan-cc) 0) (equal asan-cc (rb/san-cc-for (list "-fsanitize=thread") tmpdir)))
-                   asan-cc
-                   nil))
+         (asan-cc (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") tmpdir))
+         (tsan-cc (rb/san-cc-for (list "-fsanitize=thread") tmpdir))
          (flags (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
          (b-native (build-variant! "gcc -O3 -march=native"
                                    (append (cons cc (cons "-O3" (cons "-march=native" flags)))
@@ -994,17 +992,17 @@
                                     (append (cons cc (cons "-O2" flags))
                                             (list "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmpdir "rt_generic") "-pthread" "-ldl" "-lm"))
                                     (sh/path-join tmpdir "rt_generic")))
-         (b-asan (if (null san-cc)
+         (b-asan (if (equal asan-cc "")
                    nil
                    (build-variant! "ASan+UBSan"
-                                   (append (cons san-cc (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                                              "-fno-omit-frame-pointer"))
+                                   (append (cons asan-cc (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                                               "-fno-omit-frame-pointer"))
                                            (append flags (list "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmpdir "rt_asan") "-pthread" "-ldl" "-lm")))
                                    (sh/path-join tmpdir "rt_asan"))))
-         (b-tsan (if (null san-cc)
+         (b-tsan (if (equal tsan-cc "")
                    nil
                    (build-variant! "TSan"
-                                   (append (cons san-cc (list "-O1" "-g" "-fsanitize=thread"))
+                                   (append (cons tsan-cc (list "-O1" "-g" "-fsanitize=thread"))
                                            (append flags (list "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmpdir "rt_tsan") "-pthread" "-ldl" "-lm")))
                                    (sh/path-join tmpdir "rt_tsan"))))
          (log-n (sh/path-join tmpdir "native.log"))

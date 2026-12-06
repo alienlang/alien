@@ -9,6 +9,11 @@
 ;;; R75-2: am_runtime.c now drops an EV_TEXT_CHANGE whose revision is in the reserved rollover range
 ;;;        (rev >= AM_ROLLOVER_LIMIT, hosts must reset first), but the Alien runtime still ran update() and committed
 ;;;        a text-rev receipt for it.
+;;; R77-1: app-step laid out the main root and every presentation screen before the depth check, so a 9-screen view
+;;;        whose top screen held a LAZY_LIST without render-row returned NO_ROW_RENDERER (-12) where lay_build_roots
+;;;        rejects the screen count first (INVALID, -1), after unbounded layout work.
+;;; R77-2: d782ffb7's am_ambp_next_op also rejects a PRESENT_STACK entry with root 0 or a screen id or root shared
+;;;        with an earlier entry (INVALID, before the title's UTF-8 check); encode-ambp/decode-ambp accepted them.
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
 (import exp.mobile.proto_ids :as p)
@@ -63,21 +68,40 @@
 (def- bp-entries ((k i64) (acc (list cod/BpPresentEntry))) -> (list cod/BpPresentEntry)
   (if (<= k 0) acc (bp-entries (- k 1) (cons (cod/make-bppresententry k (+ 100 k) (p/AM-PRES-NAV) "t") acc))))
 
+;; Encode result code of a FULL_RESET patch holding one PRESENT_STACK of the given entries.
+(def- enc-stack-rc ((es (list cod/BpPresentEntry))) -> i64
+  (enc-code (cod/encode-ambp (cod/make-ambppacket (p/AMBP-FLAG-FULL-RESET) 1 1 (list (cod/BpPresentStack es))))))
+
 ;; Encode result code of a FULL_RESET patch holding one PRESENT_STACK of depth k.
 (def- enc-rc ((k i64)) -> i64
-  (enc-code (cod/encode-ambp (cod/make-ambppacket (p/AMBP-FLAG-FULL-RESET) 1 1
-                                                  (list (cod/BpPresentStack (bp-entries k nil)))))))
+  (enc-stack-rc (bp-entries k nil)))
+
+;; One raw presentation entry (NAV) with the given title bytes.
+(def- raw-entry-t ((sid i64) (root i64) (title str)) -> str
+  (cat (le32 sid) (le32 root) (bytes-byte (p/AM-PRES-NAV)) (le16 (len title)) title))
+
+;; One raw 11-byte presentation entry (NAV, empty title).
+(def- raw-entry ((sid i64) (root i64)) -> str
+  (raw-entry-t sid root ""))
 
 ;; k raw 11-byte presentation entries (screen id i, root 100 + i, NAV, empty title).
 (def- raw-entries ((k i64)) -> str
   (if (<= k 0)
     ""
-    (cat (raw-entries (- k 1)) (le32 k) (le32 (+ 100 k)) (bytes-byte (p/AM-PRES-NAV)) (le16 0))))
+    (cat (raw-entries (- k 1)) (raw-entry k (+ 100 k)))))
+
+;; Raw FULL_RESET AMBP bytes of one PRESENT_STACK op of depth k holding the given entry bytes.
+(def- raw-stack ((k i64) (entries str)) -> str
+  (cat (le32 (p/AM-MAGIC-AMBP)) (le16 (p/AM-PROTO-VERSION)) (le16 (p/AMBP-FLAG-FULL-RESET)) (le32 1) (le32 1) (le32 1)
+       (bytes-byte (p/AM-BP-PRESENT-STACK)) (bytes-byte k) entries))
 
 ;; Raw FULL_RESET AMBP bytes of one PRESENT_STACK op of depth k, bypassing the encoder's own depth check.
 (def- raw-pres ((k i64)) -> str
-  (cat (le32 (p/AM-MAGIC-AMBP)) (le16 (p/AM-PROTO-VERSION)) (le16 (p/AMBP-FLAG-FULL-RESET)) (le32 1) (le32 1) (le32 1)
-       (bytes-byte (p/AM-BP-PRESENT-STACK)) (bytes-byte k) (raw-entries k)))
+  (raw-stack k (raw-entries k)))
+
+;; Decode result code of raw PRESENT_STACK entry bytes of depth k.
+(def- dec-stack-rc ((k i64) (entries str)) -> i64
+  (dec-code (cod/decode-ambp (raw-stack k entries))))
 
 ;; R75-1: a ninth presentation screen is INVALID in the reconciler, the encoder and the decoder, as in C.
 (def- test-present-depth () -> i64
@@ -149,10 +173,69 @@
     (check (= (receipts-for 4294967294) 0) "rev 2^32-2 is dropped")
     0))
 
+;; R77-2: PRESENT_STACK entries need a nonzero root and screen ids and roots unique in the stack, in the encoder
+;; and the decoder alike (am_ambp_next_op); a duplicate is INVALID even when its title is also bad UTF-8.
+(def- test-present-entry-rules () -> i64
+  (let ((inv (p/AM-ERR-INVALID))
+        (nav (p/AM-PRES-NAV)))
+    (check (= (enc-stack-rc (list (cod/make-bppresententry 0 101 nav "t") (cod/make-bppresententry 2 102 nav "t"))) 0)
+           "encode distinct entries (screen id 0 is a valid app key)")
+    (check (= (enc-stack-rc (list (cod/make-bppresententry 1 0 nav "t"))) inv) "encode root 0 is INVALID")
+    (check (= (enc-stack-rc (list (cod/make-bppresententry 1 101 nav "t") (cod/make-bppresententry 1 102 nav "t"))) inv)
+           "encode duplicate screen id is INVALID")
+    (check (= (enc-stack-rc (list (cod/make-bppresententry 1 101 nav "t") (cod/make-bppresententry 2 101 nav "t"))) inv)
+           "encode duplicate root is INVALID")
+    (check (= (enc-stack-rc (list (cod/make-bppresententry 1 101 nav "t") (cod/make-bppresententry 4294967297 102 nav "t")))
+              inv)
+           "encode a screen id outside u32 (aliasing id 1 on the wire) is INVALID")
+    (check (= (dec-stack-rc 2 (cat (raw-entry 0 101) (raw-entry 2 102))) 0) "decode distinct entries")
+    (check (= (dec-stack-rc 1 (raw-entry 1 0)) inv) "decode root 0 is INVALID")
+    (check (= (dec-stack-rc 2 (cat (raw-entry 1 101) (raw-entry 1 102))) inv) "decode duplicate screen id is INVALID")
+    (check (= (dec-stack-rc 2 (cat (raw-entry 1 101) (raw-entry 2 101))) inv) "decode duplicate root is INVALID")
+    (check (= (dec-stack-rc 2 (cat (raw-entry 1 101) (raw-entry-t 1 102 (bytes-byte 255)))) inv)
+           "decode duplicate screen id is INVALID before its bad UTF-8 title")
+    0))
+
+;; k presentation screens with ids 1..k: screen k holds a 40-row LAZY_LIST, the others one TEXT leaf.
+(def- lazy-top-screens ((i i64) (k i64) (acc (list ui/PresentEntry))) -> (list ui/PresentEntry)
+  (if (<= i 0)
+    acc
+    (lazy-top-screens (- i 1) k
+                      (cons (ui/make-present-entry i
+                                                   (if (= i k)
+                                                     (ui/v-lazy-list (+ 200 i) (ui/default-style) 7 40 256 0 0 0 0 0)
+                                                     (ui/v-text (+ 200 i) (ui/default-style) "s"))
+                                                   (p/AM-PRES-NAV) "t")
+                            acc))))
+
+;; app-step error code (0 on success) of the first viewport turn of an app with no render-row whose view has no main
+;; root and k presentation screens, the top one a LAZY_LIST.
+(def- lazy-stack-step-rc ((k i64)) -> i64
+  (let* ((spec (app/make-appspec field-init field-update
+                                 (lambda ((st FieldState)) -> ui/ViewTree
+                                   (ui/make-view-tree (res/None) (lazy-top-screens k k nil)))
+                                 (res/None) lay/default-measure-text))
+         (vp (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 "")))
+    (match (app/app-step (app/app-init spec) (amev (cod/make-amevpacket 0 0 0 (list vp))))
+      ((res/Ok _) 0)
+      ((res/Err e) e))))
+
+;; R77-1: app-step rejects a too-deep presentation stack as INVALID before laying out any screen, as lay_build_roots.
+(def- test-step-depth-before-layout () -> i64
+  (progn
+    (check (= (lazy-stack-step-rc 8) (p/AM-ERR-NO-ROW-RENDERER)) "8 screens: the top LAZY_LIST needs a render-row")
+    (check (= (lazy-stack-step-rc 9) (p/AM-ERR-INVALID))
+           "9 screens are INVALID before any layout (am_layout.c lay_build_roots), not NO_ROW_RENDERER")
+    (check (= (lazy-stack-step-rc 255) (p/AM-ERR-INVALID)) "255 screens are INVALID before any layout")
+    0))
+
 ;; Runs every R75 parity regression.
 (def main () -> i64 !io
   (progn
     (test-present-depth)
     (test-text-rev-rollover)
-    (print "[PASS] R75 exp.mobile/C parity: 8-screen presentation cap (reconcile/encode/decode) and rollover-range text revisions")
+    (test-present-entry-rules)
+    (test-step-depth-before-layout)
+    (print (cat "[PASS] R75 exp.mobile/C parity: 8-screen presentation cap (reconcile/encode/decode/app-step before layout), "
+                "PRESENT_STACK root/duplicate rules and rollover-range text revisions"))
     0))
