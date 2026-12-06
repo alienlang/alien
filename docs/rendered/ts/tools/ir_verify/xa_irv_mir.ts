@@ -707,6 +707,7 @@ function xavAmirRtDataGlobals(): readonly unknown[] {
     "rt_rl_stdin_poison",
     "rt_proc_tab",
     "rt_mmap_tab",
+    "rt_uring_tab",
     "rt_pal_futex_table"
   ];
 }
