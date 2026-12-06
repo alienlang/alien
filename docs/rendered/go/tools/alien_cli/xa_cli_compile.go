@@ -438,19 +438,18 @@ func xacDebugInfoModeErr(opts XacOpts) any {
 	}
 }
 
-// `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
-// absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
-// `.` and `..` segments when it matches).
-func xacDebugMaps(cwd string, rev any, acc any) any {
+// `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values in command-line order, OLD kept as given: the
+// compiler resolves it against the compilation directory, while an OLD made absolute here could gain an `=` from
+// that directory and match nothing once the object path re-splits `--debug-map OLD=NEW` at its first `=`.
+func xacDebugMaps(rev any, acc any) any {
 	if (rev == nil) {
 		return acc
 	} else {
 		v := alHead(rev)
 		e := stringFind(v, "=", 0)
 		return xacDebugMaps(
-			cwd,
 			alTail(rev),
-			alCons(alCons(xacCallerPath(cwd, alSub(v, 0, e)), alSub(v, alWrap((e + 1)), alLen(v))), acc),
+			alCons(alCons(alSub(v, 0, e), alSub(v, alWrap((e + 1)), alLen(v))), acc),
 		)
 	}
 }
@@ -521,7 +520,8 @@ func xacStrLtP(a string, b string, i int64) bool {
 }
 
 // Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-// shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
+// shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
+// and `xa_stdlib_embed.aln` (the embedded standard library functions).
 func xacDebugRtNames(names any, acc XacStrlist) XacStrlist {
 	if (names == nil) {
 		return acc
@@ -534,6 +534,7 @@ func xacDebugRtNames(names any, acc XacStrlist) XacStrlist {
 					alTruthy(xacStrEndsWithP(n, ".aln")) &&
 					(alEqual(n, "xa_comp_mod.aln") ||
 						alTruthy(xacStartsWithP(n, "xa_comp_mod_")) ||
+						alEqual(n, "xa_stdlib_embed.aln") ||
 						(alTruthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0) < 0)))) {
 					return xacStrInsert(n, acc)
 				} else {
@@ -587,13 +588,7 @@ func xacDebugParts(opts XacOpts, compiler string) []any {
 	)
 	prog := func() any { if alTruthy(man) { return xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0, xacDirname(man), nil), nil) }; return alCons(entry, xacDebugImportPaths(opts, cwd, entry)) }()
 	rt := xacDebugRtSources(cwd, compiler)
-	return []any{
-		cwd,
-		prog,
-		alTail(rt),
-		xacDebugMaps(cwd, alGet(opts, "debug-prefix-map-rev"), nil),
-		alHead(rt),
-	}
+	return []any{cwd, prog, alTail(rt), xacDebugMaps(alGet(opts, "debug-prefix-map-rev"), nil), alHead(rt)}
 }
 
 // Alien list literal of `(old . new)` string pairs.

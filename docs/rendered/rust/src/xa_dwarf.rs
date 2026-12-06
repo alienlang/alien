@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 131 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -696,17 +696,30 @@ pub fn xa_dw_user_name(lbl: Val, fidn: Val, lamo: Val) -> Val {
     }
 }
 
-/// Source owner of a user name for line lookup: a lambda's owner, a trait specialization's (`<fn>__xat_<type>`,
-/// `<fn>__xat__chk`) generic function, else the name itself.
-pub fn xa_dw_line_key(name: Val) -> Val {
-    let d = string_find(name, ".lambda", 0);
-    let x = string_find(name, "__xat_", 0);
-    if (d > 0) {
-        xa_dw_line_key((&name[0..d] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-    } else if (x > 0) {
-        (&name[0..x] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+/// `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
+/// `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+pub fn xa_dw_strip_lam(name: Val, i: Val, best: Val) -> Val {
+    let d = string_find(name, ".lambda", i);
+    if (d < 0) {
+        if ((best > 0) && al_truthy(&(xa_dw_digits(name, al_wrap((best + 7)))))) {
+            (&name[0..best] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            name
+        }
     } else {
-        name
+        xa_dw_strip_lam(name, al_wrap((d + 1)), d)
+    }
+}
+
+/// Source owner of a user name for line lookup: a lifted lambda's owner (`xa-dw-strip-lam`), then for a trait
+/// specialization (`<fn>__xat_<type>`, `<fn>__xat__chk`) its generic function; a `.lambda` inside a real name stays.
+pub fn xa_dw_line_key(name: Val) -> Val {
+    let base = xa_dw_strip_lam(name, 0, -1);
+    let x = string_find(base, "__xat_", 0);
+    if (x > 0) {
+        (&base[0..x] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        base
     }
 }
 
@@ -782,13 +795,14 @@ pub fn xa_dw_fn_records(starts: Val, hi: Val, ctx: Val, acc: Val) -> Val {
         let prim = xa_dw_primary_label(lbls, None);
         let uname = xa_dw_user_name(prim, al_at(ctx, 1), al_at(ctx, 2));
         let top_p = (prim == "xfn___air_top_init");
-        let fl = (if uname.is_none() { xa_dw_rt_line(lbls, al_at(ctx, 5), al_at(ctx, 6)) } else { (if al_truthy(&(top_p)) { (if (al_at(ctx, 4) < 0) { None } else { cons(1, al_at(ctx, 4)) }) } else { (al_at(ctx, 3)).get(xa_dw_line_key(uname)) }) });
+        let kf = (if uname.is_none() { cons(None, xa_dw_rt_line(lbls, al_at(ctx, 5), al_at(ctx, 6))) } else { (if al_truthy(&(top_p)) { cons(true, (if (al_at(ctx, 4) < 0) { None } else { cons(1, al_at(ctx, 4)) })) } else { xa_dw_user_fl(uname, ctx) }) });
+        let fl = tail(kf);
         xa_dw_fn_records(tail(starts), hi, ctx, cons(
             vec![
                 a,
                 end,
                 (if uname.is_none() { prim } else { uname }),
-                (!uname.is_none()),
+                head(kf),
                 (if fl.is_none() { 0 } else { head(fl) }),
                 (if fl.is_none() { 0 } else { tail(fl) }),
                 xa_dw_seed_kind(lbls),
@@ -796,6 +810,31 @@ pub fn xa_dw_fn_records(starts: Val, hi: Val, ctx: Val, acc: Val) -> Val {
             ],
             acc
         ))
+    }
+}
+
+/// `(kind . (file . line))` of the user-code function `uname`: its definition in the program sources (kind t), else
+/// its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
+/// `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
+/// The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+pub fn xa_dw_user_fl(uname: Val, ctx: Val) -> Val {
+    let key = xa_dw_line_key(uname);
+    let ufl = xa_dw_get2(al_at(ctx, 3), uname, key);
+    let sfl = (if ufl.is_none() { xa_dw_get2(al_at(ctx, 5), uname, key) } else { None });
+    if sfl.is_none() {
+        cons(true, ufl)
+    } else {
+        cons(sym("rt"), sfl)
+    }
+}
+
+/// Value of key `a` in map `m`, else of key `b` (nil when neither is present).
+pub fn xa_dw_get2(m: Val, a: Val, b: Val) -> Val {
+    let v = m.get(a);
+    if v.is_none() {
+        m.get(b)
+    } else {
+        v
     }
 }
 
@@ -817,7 +856,7 @@ pub fn xa_dw_known_fids(fs: Val, m: Val) -> Val {
     } else {
         let f = head(fs);
         let fid = xa_dw_rec_fid(al_at(f, 7));
-        xa_dw_known_fids(tail(fs), if (al_truthy(&(al_at(f, 3))) && (al_at(f, 5) > 0) && (fid >= 0)) {
+        xa_dw_known_fids(tail(fs), if (al_eq(al_at(f, 3), true) && (al_at(f, 5) > 0) && (fid >= 0)) {
             map_put(m, fid, cons(al_at(f, 4), al_at(f, 5)))
         } else {
             m
@@ -856,8 +895,8 @@ pub fn xa_dw_form_between(forms: Val, lo: Val, hi: Val) -> Val {
     }
 }
 
-/// `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys
-/// `ks` and the file -> forms map `fm`.
+/// `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
+/// and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
 pub fn xa_dw_fallback_line(u: Val, km: Val, ks: Val, fm: Val) -> Val {
     let lo = xa_dw_below(ks, u, -1);
     let hi = xa_dw_above(ks, u);
@@ -925,7 +964,7 @@ pub fn xa_dw_name_lines(fs: Val, m: Val) -> Val {
     if fs.is_none() {
         m
     } else {
-        xa_dw_name_lines(tail(fs), if (al_truthy(&(al_at(head(fs), 3))) && (al_at(head(fs), 5) > 0)) {
+        xa_dw_name_lines(tail(fs), if (al_eq(al_at(head(fs), 3), true) && (al_at(head(fs), 5) > 0)) {
             map_put(m, al_at(head(fs), 2), cons(al_at(head(fs), 4), al_at(head(fs), 5)))
         } else {
             m
@@ -984,20 +1023,25 @@ pub fn xa_dw_min_pos(a: Val, b: Val) -> Val {
 
 /// Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
 /// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), trampoline labels
-/// (`(label "NAME"`) and Typed Alien-S definitions (`(def rt_NAME`).
+/// (`(label "NAME"`), Typed Alien-S definitions (`(def rt_NAME`) and the embedded standard library functions
+/// (`(defun NAME` / `(defun-local NAME` in the src/xa_stdlib_embed.aln payload, compiled as user code).
 pub fn xa_dw_rt_entries(s: Val, i: Val, n: Val, acc: Val) -> Val {
     let r = string_find(s, "routine \"", i);
     let l = string_find(s, "(label \"", i);
     let d = string_find(s, "(def rt_", i);
-    let j = xa_dw_min_pos(xa_dw_min_pos(r, l), d);
+    let u = string_find(s, "(defun ", i);
+    let k = string_find(s, "(defun-local ", i);
+    let j = xa_dw_min_pos(xa_dw_min_pos(xa_dw_min_pos(r, l), d), xa_dw_min_pos(u, k));
     if (j < 0) {
         reverse(acc)
-    } else if (j == d) {
-        let e = xa_std_scan_atom(s, al_wrap((j + 6)), n);
-        xa_dw_rt_entries(s, e, n, cons(
-            cons((&s[al_wrap((j + 5))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), j),
+    } else if ((j == d) || (j == u) || (j == k)) {
+        let b = al_wrap((j + (if (j == d) { 5 } else { (if (j == u) { 7 } else { 13 }) })));
+        let e = (if (b < n) { xa_std_scan_atom(s, al_wrap((b + 1)), n) } else { b });
+        xa_dw_rt_entries(s, e, n, if ((b >= n) || al_truthy(&(xa_std_is_delim(al_at(s, b))))) {
             acc
-        ))
+        } else {
+            cons(cons((&s[b..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), j), acc)
+        })
     } else {
         let q = al_wrap((string_find(s, "\"", j) + 1));
         let e = string_find(s, "\"", q);
@@ -1009,7 +1053,8 @@ pub fn xa_dw_rt_entries(s: Val, i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (first definition wins).
+/// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` (a later definition of a name
+/// replaces an earlier one, as `xa-dw-lines-map` adds them).
 pub fn xa_dw_scan_rt_source(s: Val, file: Val, m: Val) -> Val {
     let ents = xa_dw_rt_entries(s, 0, s.len(), None);
     let offs = xa_dw_ents_offs(ents, None);
@@ -1784,7 +1829,7 @@ pub fn xa_dw_filter_user(fs: Val, want: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else {
-        xa_dw_filter_user(tail(fs), want, (if al_eq(al_at(head(fs), 3), want) { cons(head(fs), acc) } else { acc }))
+        xa_dw_filter_user(tail(fs), want, (if al_eq(al_eq(al_at(head(fs), 3), true), want) { cons(head(fs), acc) } else { acc }))
     }
 }
 
