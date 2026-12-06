@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T17 RT-2: the self-tail guard bypass skips a parameter's guards only when the self call forwards the very value
+;; that passed them. The first call still checks every guard (bad length, kind or record traps), and a self call that
+;; passes a different value at a guarded position (a shorter vector, a bad record) re-runs the guards and traps.
+(def- hide (x) (car (list x)))
+(def- try1 (f) (!try) (xa-try f))
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N)) (i i64) (acc f64)) -> f64
+  (if (and (fx>= i 0) (fx< i (len a))) (dot a b (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i)))) acc))
+(def (walk N) ((a (f64-vec N)) (b (f64-vec N)) (k i64) (bad f64-vec)) -> i64
+  (if (fx= k 0) (len b) (walk a (if (fx= k 1) (hide bad) b) (fx- k 1) bad)))
+(def (swap N) ((a (f64-vec N)) (b (f64-vec N)) (k i64)) -> f64
+  (if (fx= k 0) (f64-vec-ref a 0) (swap b a (fx- k 1))))
+(type R2 (record (:left i64) (:hits i64)))
+(def spin ((r R2) (k i64) (bad any)) -> i64
+  (cond
+    ((fx= k 0) (fx+ (get r ':left) (get r ':hits)))
+    ((fx= k 1) (spin (hide bad) 0 bad))
+    (t (spin r (fx- k 1) bad))))
+(def main () (!try)
+  (let ((x (f64-vec-from-list (list 1.0 2.0 3.0)))
+        (y (f64-vec-from-list (list 4.0 5.0 6.0)))
+        (z (f64-vec-from-list (list 1.0 2.0))))
+    (list (dot x y 0 0.0)
+          (try1 (lambda () (dot (hide x) (hide z) 0 0.0)))
+          (try1 (lambda () (dot (hide x) (hide (list 1.0)) 0 0.0)))
+          (walk x y 3 y)
+          (try1 (lambda () (walk x y 3 (hide z))))
+          (swap x y 3)
+          (spin (map ':left 3 ':hits 4) 5 (map ':left 1 ':hits 1))
+          (try1 (lambda () (spin (hide (map ':left 3)) 5 (map ':left 1 ':hits 1))))
+          (try1 (lambda () (spin (map ':left 3 ':hits 4) 5 (hide (map ':left 1 ':hits "x"))))))))

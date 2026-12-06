@@ -872,11 +872,7 @@
              (sr (if (null rcc) (cons (xa-air-l-map-vars (car pgr) nil) (cdr pgr))
                      (xa-air-l-rcc-conv-args (car pgr) (car rcc) (cdr pgr) nil)))
              (cvargs (car sr)))
-        (->> (cdr sr)
-          xa-air-l-st-set-loophdr
-          (xa-air-l-close-blk
-            (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil))
-          (xa-air-l-cont (list 'term) kstk))))
+        (xa-air-l-cont (list 'term) kstk (xa-air-l-s1-self-jump vnames cvargs self-tgt (cdr sr)))))
      ;; -O2 struct field accessor: inline field load with a cold call to the accessor on any check failure.
      ((and (pairp (xa-air-l-nth-or-nil data 8)) (fx= retcnt 1) (null rcc) (fx= (xa-list-len vnames) 1))
       (let ((r (xa-air-l-emit-sacc-inline fname (xa-air-l-nth-or-nil data 8) (car vnames) st0)))

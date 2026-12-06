@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -287,9 +287,30 @@ pub fn xa_air_l_st_retguards(st: Val) -> Val {
     st[4][14]
 }
 
-/// Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
+/// Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards); slot 15's head is
+/// `(label . self1-plan)` while a guard-bypass plan is installed (see `xa-air-l-s1-plan`).
 pub fn xa_air_l_st_selftgt(st: Val) -> Val {
-    head(st[4][15])
+    let x = head(st[4][15]);
+    if pairp(x) {
+        head(x)
+    } else {
+        x
+    }
+}
+
+/// Read the current function's self-tail guard-bypass plan (`xa-air-l-s1-plan`), or nil.
+pub fn xa_air_l_st_self1(st: Val) -> Val {
+    let x = head(st[4][15]);
+    if pairp(x) {
+        tail(x)
+    } else {
+        None
+    }
+}
+
+/// Install or replace the current function's self-tail guard-bypass plan.
+pub fn xa_air_l_st_set_self1(st: Val, plan: Val) -> Val {
+    xa_air_l_st_with_cold(st, vec_set(st[4], 15, cons(cons(xa_air_l_st_selftgt(st), plan), xa_air_l_st_pguards(st))))
 }
 
 /// Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
@@ -3551,7 +3572,10 @@ pub fn xa_air_l_apply_refine(bname: Val, ref_info: Val, env: Val, st: Val) -> Va
             vec![sym("var"), orig_v],
             vec![sym("imm-fact"), (if (kind == "fix") { "fix" } else { vec!["kind", kind] })]
         ], st);
-        cons(xa_sb_put(sym_2, head(rr), env), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
+        cons(
+            xa_sb_put(sym_2, head(rr), env),
+            xa_air_l_refine_own_copy(sym_2, orig_v, head(rr), xa_air_l_sacc_copy(orig_v, head(rr), tail(rr)))
+        )
     } else {
         cons(env, st)
     }

@@ -478,7 +478,7 @@ xa_air_l_cmod_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod) ->
         false ->
             P = al_car(Rparams),
             Pt = al_car(Rptypes),
-            G0 = xa_air_l_cmod_struct_guard_expr(P, Pt, Cmod),
+            G0 = xa_rec_param_guard_refine(P, Pt, xa_air_l_cmod_struct_guard_expr(P, Pt, Cmod)),
             G = xa_vecn_join_guard(G0, xa_vecn_param_len_guard(P, Pt, al_cdr(Rparams), al_cdr(Rptypes))),
             Nbody = case (G =:= nil orelse G =:= []) of
                 true -> Body;
@@ -1272,13 +1272,16 @@ xa_air_l_cw_st_plain_len(K) ->
 %% AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 %% own subtag kind, the others are plain vectors.
 xa_air_l_cw_st_base(K) ->
-    case ((al_car(K) =:= s) andalso (al_nth(1, K) =:= 'raw-f64-struct')) of
-        true -> "raw-f64-struct";
-        false -> case ((al_car(K) =:= s) andalso (al_nth(1, K) =:= 'raw-i64-struct')) of
-            true -> "raw-i64-struct";
-            false -> case ((al_car(K) =:= s) andalso (al_nth(1, K) =:= tvec)) of
-                true -> al_nth(2, K);
-                false -> "vec"
+    case ((al_car(K) =:= m) orelse (al_car(K) =:= l)) of
+        true -> "map";
+        false -> case ((al_car(K) =:= s) andalso (al_nth(1, K) =:= 'raw-f64-struct')) of
+            true -> "raw-f64-struct";
+            false -> case ((al_car(K) =:= s) andalso (al_nth(1, K) =:= 'raw-i64-struct')) of
+                true -> "raw-i64-struct";
+                false -> case ((al_car(K) =:= s) andalso (al_nth(1, K) =:= tvec)) of
+                    true -> al_nth(2, K);
+                    false -> "vec"
+                end
             end
         end
     end.
@@ -1291,16 +1294,19 @@ xa_air_l_cw_desc_kind_nonopt(D) ->
         true -> D;
         false -> case al_truthy(xa_air_l_gk_or_p(D)) of
             true -> none;
-            false -> case ((is_list(D) andalso D =/= []) andalso
-                ((al_car(D) =:= 'raw-f64-struct') orelse
-                    (al_car(D) =:= 'raw-i64-struct') orelse
-                    (al_car(D) =:= struct) orelse
-                    (al_car(D) =:= adt) orelse
-                    (al_car(D) =:= pvec) orelse
-                    (al_car(D) =:= tup) orelse
-                    (al_car(D) =:= tvec))) of
-                true -> al_cons(s, D);
-                false -> none
+            false -> case al_truthy(xa_air_l_gk_rec_p(D)) of
+                true -> [m, al_nth(1, D)];
+                false -> case ((is_list(D) andalso D =/= []) andalso
+                    ((al_car(D) =:= 'raw-f64-struct') orelse
+                        (al_car(D) =:= 'raw-i64-struct') orelse
+                        (al_car(D) =:= struct) orelse
+                        (al_car(D) =:= adt) orelse
+                        (al_car(D) =:= pvec) orelse
+                        (al_car(D) =:= tup) orelse
+                        (al_car(D) =:= tvec))) of
+                    true -> al_cons(s, D);
+                    false -> none
+                end
             end
         end
     end.
@@ -1471,27 +1477,30 @@ xa_air_l_cw_join_nonopt(A, B) ->
                 true -> none;
                 false -> case (A =:= B) of
                     true -> A;
-                    false -> case (al_truthy(xa_air_l_cw_st_p(A)) andalso al_truthy(xa_air_l_cw_st_p(B))) of
-                        true -> xa_air_l_cw_st_join(A, B);
-                        false -> case al_truthy(xa_air_l_cw_st_p(A)) of
-                            true -> case is_list(B) of
-                                true -> xa_air_l_cw_join_nonopt(xa_air_l_cw_st_base(A), B);
-                                false -> none
-                            end;
-                            false -> case al_truthy(xa_air_l_cw_st_p(B)) of
-                                true -> case is_list(A) of
-                                    true -> xa_air_l_cw_join_nonopt(A, xa_air_l_cw_st_base(B));
+                    false -> case (al_truthy(xa_rec_cw_k_p(A)) orelse al_truthy(xa_rec_cw_k_p(B))) of
+                        true -> xa_rec_cw_join_any(A, B);
+                        false -> case (al_truthy(xa_air_l_cw_st_p(A)) andalso al_truthy(xa_air_l_cw_st_p(B))) of
+                            true -> xa_air_l_cw_st_join(A, B);
+                            false -> case al_truthy(xa_air_l_cw_st_p(A)) of
+                                true -> case is_list(B) of
+                                    true -> xa_air_l_cw_join_nonopt(xa_air_l_cw_st_base(A), B);
                                     false -> none
                                 end;
-                                false -> case ((not is_list(A)) orelse (not is_list(B))) of
-                                    true -> none;
-                                    false -> case (al_truthy(xa_air_l_cw_list_k_p(A)) andalso al_truthy(xa_air_l_cw_list_k_p(B))) of
-                                        true -> "list";
-                                        false -> case (al_truthy(xa_air_l_cw_num_k_p(A)) andalso al_truthy(xa_air_l_cw_num_k_p(B))) of
-                                            true -> "number";
-                                            false -> case (al_truthy(xa_air_l_cw_vec_k_p(A)) andalso al_truthy(xa_air_l_cw_vec_k_p(B))) of
-                                                true -> "vec";
-                                                false -> none
+                                false -> case al_truthy(xa_air_l_cw_st_p(B)) of
+                                    true -> case is_list(A) of
+                                        true -> xa_air_l_cw_join_nonopt(A, xa_air_l_cw_st_base(B));
+                                        false -> none
+                                    end;
+                                    false -> case ((not is_list(A)) orelse (not is_list(B))) of
+                                        true -> none;
+                                        false -> case (al_truthy(xa_air_l_cw_list_k_p(A)) andalso al_truthy(xa_air_l_cw_list_k_p(B))) of
+                                            true -> "list";
+                                            false -> case (al_truthy(xa_air_l_cw_num_k_p(A)) andalso al_truthy(xa_air_l_cw_num_k_p(B))) of
+                                                true -> "number";
+                                                false -> case (al_truthy(xa_air_l_cw_vec_k_p(A)) andalso al_truthy(xa_air_l_cw_vec_k_p(B))) of
+                                                    true -> "vec";
+                                                    false -> none
+                                                end
                                             end
                                         end
                                     end
@@ -1565,23 +1574,29 @@ xa_air_l_cw_sat_p(K, G) ->
             end;
             false -> case al_truthy(xa_air_l_cw_opt_p(K)) of
                 true -> case (G =:= "list") of true -> xa_air_l_cw_sat_p(al_cdr(K), "list"); false -> nil end;
-                false -> case al_truthy(xa_air_l_cw_st_p(G)) of
-                    true -> xa_air_l_cw_st_sat_p(K, G);
-                    false -> case (al_truthy(xa_air_l_cw_st_p(K)) andalso is_list(G)) of
-                        true -> xa_air_l_cw_sat_p(xa_air_l_cw_st_base(K), G);
-                        false -> case ((not is_list(K)) orelse (not is_list(G))) of
-                            true -> nil;
-                            false -> case (K =:= G) of
-                                true -> true;
-                                false -> case (G =:= "list") of
-                                    true -> xa_air_l_cw_list_k_p(K);
-                                    false -> case (G =:= "int") of
-                                        true -> xa_air_l_int_kind_p(K);
-                                        false -> case (G =:= "number") of
-                                            true -> xa_air_l_cw_num_k_p(K);
-                                            false -> case (G =:= "vec") of
-                                                true -> xa_air_l_cw_vec_k_p(K);
-                                                false -> nil
+                false -> case al_truthy(xa_rec_cw_k_p(G)) of
+                    true -> xa_rec_cw_sat_p(K, G);
+                    false -> case al_truthy(xa_rec_cw_k_p(K)) of
+                        true -> xa_air_l_cw_sat_p("map", G);
+                        false -> case al_truthy(xa_air_l_cw_st_p(G)) of
+                            true -> xa_air_l_cw_st_sat_p(K, G);
+                            false -> case (al_truthy(xa_air_l_cw_st_p(K)) andalso is_list(G)) of
+                                true -> xa_air_l_cw_sat_p(xa_air_l_cw_st_base(K), G);
+                                false -> case ((not is_list(K)) orelse (not is_list(G))) of
+                                    true -> nil;
+                                    false -> case (K =:= G) of
+                                        true -> true;
+                                        false -> case (G =:= "list") of
+                                            true -> xa_air_l_cw_list_k_p(K);
+                                            false -> case (G =:= "int") of
+                                                true -> xa_air_l_int_kind_p(K);
+                                                false -> case (G =:= "number") of
+                                                    true -> xa_air_l_cw_num_k_p(K);
+                                                    false -> case (G =:= "vec") of
+                                                        true -> xa_air_l_cw_vec_k_p(K);
+                                                        false -> nil
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -1705,22 +1720,25 @@ xa_air_l_cw_bi_kind(Bn, Argc, Kinds) ->
                                                 end,
                                                 case (K0_1 =:= bot) of
                                                     true -> bot;
-                                                    false -> case is_number(xa_air_l_cw_st_plain_len(K0_1)) of
-                                                        true -> [s, tup, xa_air_l_cw_st_plain_len(K0_1)];
-                                                        false -> case (al_truthy(xa_air_l_cw_st_p(K0_1)) andalso
-                                                            (al_car(K0_1) =:= s) andalso
-                                                            (al_nth(1, K0_1) =:= tvec)) of
-                                                            true -> K0_1;
-                                                            false -> case al_truthy(xa_air_l_cw_vec_k_p(K0_1)) of
-                                                                true -> "vec";
-                                                                false -> case ((K0_1 =:= "map") orelse
-                                                                    (K0_1 =:= "i64-vec") orelse
-                                                                    (K0_1 =:= "f64-vec") orelse
-                                                                    (K0_1 =:= "f32-vec") orelse
-                                                                    (K0_1 =:= "i32-vec") orelse
-                                                                    (K0_1 =:= "u8-vec")) of
-                                                                    true -> K0_1;
-                                                                    false -> none
+                                                    false -> case al_truthy(xa_rec_cw_k_p(K0_1)) of
+                                                        true -> "map";
+                                                        false -> case is_number(xa_air_l_cw_st_plain_len(K0_1)) of
+                                                            true -> [s, tup, xa_air_l_cw_st_plain_len(K0_1)];
+                                                            false -> case (al_truthy(xa_air_l_cw_st_p(K0_1)) andalso
+                                                                (al_car(K0_1) =:= s) andalso
+                                                                (al_nth(1, K0_1) =:= tvec)) of
+                                                                true -> K0_1;
+                                                                false -> case al_truthy(xa_air_l_cw_vec_k_p(K0_1)) of
+                                                                    true -> "vec";
+                                                                    false -> case ((K0_1 =:= "map") orelse
+                                                                        (K0_1 =:= "i64-vec") orelse
+                                                                        (K0_1 =:= "f64-vec") orelse
+                                                                        (K0_1 =:= "f32-vec") orelse
+                                                                        (K0_1 =:= "i32-vec") orelse
+                                                                        (K0_1 =:= "u8-vec")) of
+                                                                        true -> K0_1;
+                                                                        false -> none
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1812,12 +1830,9 @@ xa_air_l_cw_ret_kind(Nm, Ctx) ->
 xa_air_l_cw_ret_desc_kind(D) ->
     case al_truthy(xa_air_l_gk_symlit_p(D)) of
         true -> "symbol";
-        false -> case al_truthy(xa_air_l_gk_rec_p(D)) of
-            true -> "map";
-            false -> case (al_truthy(xa_air_l_gk_or_p(D)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(D)))) of
-                true -> "symbol";
-                false -> xa_air_l_cw_desc_kind(D)
-            end
+        false -> case (al_truthy(xa_air_l_gk_or_p(D)) andalso al_truthy(xa_air_l_cw_all_symlit_p(al_cdr(D)))) of
+            true -> "symbol";
+            false -> xa_air_l_cw_desc_kind(D)
         end
     end.
 
@@ -1858,7 +1873,8 @@ xa_air_l_cw_ret_kind_rk(Sig, Rk) ->
         end
     end.
 
-%% Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds)`,
+%% Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
+%% rec-fields)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text),
 %% where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
 %% `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 xa_air_l_cw_ctx_set(Ctx, I, V) ->
@@ -1898,6 +1914,10 @@ xa_air_l_cw_ctx_set(Ctx, I, V) ->
         case (I =:= 8) of
             true -> V;
             false -> al_at(Ctx, 8)
+        end,
+        case (I =:= 9) of
+            true -> V;
+            false -> al_at(Ctx, 9)
         end
     ]).
 
@@ -1923,7 +1943,8 @@ xa_air_l_cw_ctx_set_logged(Ctx, I, V, Ev) ->
             true -> nil;
             false -> [log | al_cons(Ev, al_cdr(Lg))]
         end,
-        al_at(Ctx, 8)
+        al_at(Ctx, 8),
+        al_at(Ctx, 9)
     ]).
 
 %% Mark candidate `nm` as escaped (used as a value, shadowed, or called with a mismatched arity).
@@ -2517,12 +2538,20 @@ xa_air_l_cw_ev_call(Hn, Args, Argc, Env, Ks, Vs, Ctx) ->
             Ctx
         );
         false -> case al_truthy(xa_bi_alias_p(Hn)) of
-            true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([bi, xa_bi_name(Hn), Argc], Ks)), Vs, Ctx);
+            true -> xa_air_l_cw_run(
+                xa_air_l_cw_push_args(Args, Env, al_cons(xa_rec_cw_bi_frame(xa_bi_name(Hn), Args, Argc), Ks)),
+                Vs,
+                Ctx
+            );
             false -> case al_truthy(xa_sb_has_p(Hn, al_car(Env))) of
                 true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([popn, Argc, none], Ks)), Vs, Ctx);
                 false -> Sig = xa_sb_get_val(Hn, al_at(Ctx, 1)),
                 case (Sig =:= nil orelse Sig =:= []) of
-                    true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([bi, Hn, Argc], Ks)), Vs, Ctx);
+                    true -> xa_air_l_cw_run(
+                        xa_air_l_cw_push_args(Args, Env, al_cons(xa_rec_cw_bi_frame(Hn, Args, Argc), Ks)),
+                        Vs,
+                        Ctx
+                    );
                     false -> case (Argc =:= al_nth(0, Sig)) of
                         true -> xa_air_l_cw_run(xa_air_l_cw_push_args(Args, Env, al_cons([call, Hn, Argc, Sig], Ks)), Vs, Ctx);
                         false -> xa_air_l_cw_run(
@@ -3059,7 +3088,11 @@ xa_air_l_cw_run(Ks, Vs, Ctx) ->
                                                                                 xa_air_l_cw_run(xa_air_l_cw_push_seq(al_nth(2, Fr), al_car(Br_2), Rem), al_cdr(Vs), al_cdr(Br_2));
                                                                                 false -> case (Tag =:= thread) of
                                                                                     true -> xa_air_l_cw_thread(al_nth(1, Fr), al_nth(2, Fr), Rem, Vs, Ctx);
-                                                                                    false -> xa_air_l_cw_run(Rem, Vs, Ctx)
+                                                                                    false -> case ((Tag =:= rput) orelse (Tag =:= rget) orelse (Tag =:= rlit)) of
+                                                                                        true -> R = xa_rec_cw_step(Fr, Vs, Ctx),
+                                                                                        xa_air_l_cw_run(Rem, al_car(R), al_cdr(R));
+                                                                                        false -> xa_air_l_cw_run(Rem, Vs, Ctx)
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -3677,7 +3710,9 @@ xa_air_l_cw_st_drops(Cg, Proofs, Acc) ->
                     true -> al_cdr(Proofs);
                     false -> nil
                 end,
-                al_cons(case (al_truthy(xa_air_l_cw_st_p(al_car(Cg))) orelse al_truthy(xa_air_l_cw_opt_p(al_car(Cg)))) of
+                al_cons(case (al_truthy(xa_air_l_cw_st_p(al_car(Cg))) orelse
+                    al_truthy(xa_air_l_cw_opt_p(al_car(Cg))) orelse
+                    al_truthy(xa_rec_cw_k_p(al_car(Cg)))) of
                     true ->
                         case (is_list(Proofs) andalso Proofs =/= []) of
                             true ->
@@ -3701,7 +3736,7 @@ xa_air_l_cw_opt_refine_kind(Inner) ->
                     true -> Inner;
                     false -> nil
                 end;
-                false -> case al_truthy(xa_air_l_cw_st_p(Inner)) of
+                false -> case (al_truthy(xa_air_l_cw_st_p(Inner)) orelse al_truthy(xa_rec_cw_k_p(Inner))) of
                     true -> xa_air_l_cw_st_base(Inner);
                     false -> nil
                 end
@@ -4824,7 +4859,7 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
                     Ir = xa_air_l_cw_infer_defs(Defs, Sqs, #{}, nil),
                     Names = al_cdr(Ir),
                     Bottoms = xa_air_l_cw_bot_kinds(Names, #{}),
-                    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, Bottoms, #{}, nil, nil, #{}]),
+                    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, Bottoms, #{}, nil, nil, #{}, #{}]),
                     Fx = xa_air_l_cw_fix(
                         Names,
                         Bottoms,
@@ -4843,7 +4878,8 @@ xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
                         #{},
                         nil,
                         nil,
-                        al_at(Ctx1, 8)
+                        al_at(Ctx1, 8),
+                        al_at(Ctx1, 9)
                     ]),
                     Sr = case al_null(al_cdr(Fx)) of
                         true -> xa_air_l_cw_scan_defs(Defs, Sqs, Sctx, #{});
