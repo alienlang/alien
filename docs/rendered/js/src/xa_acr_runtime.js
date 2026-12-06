@@ -233,6 +233,14 @@ function xaAcrRtDataSharedIr(acc) {
     quadData(0n),
     label("acr_msg_cap"),
     quadData(0n),
+    label("acr_msg_batches"),
+    quadData(0n),
+    label("acr_msg_gact"),
+    quadData(0n),
+    label("acr_msg_trim_act"),
+    quadData(0n),
+    label("acr_msg_trim_ns"),
+    quadData(0n),
     label("acr_sim_seed"),
     quadData(0n),
     label("acr_sim_rng"),
@@ -441,6 +449,10 @@ function xaAcrRtDataLabels() {
     "acr_msg_head",
     "acr_msg_cnt",
     "acr_msg_cap",
+    "acr_msg_batches",
+    "acr_msg_gact",
+    "acr_msg_trim_act",
+    "acr_msg_trim_ns",
     "acr_sim_seed",
     "acr_sim_rng",
     "acr_sim_started",
@@ -3777,6 +3789,60 @@ function xaAcrRtAbiRecvTimeout() {
     ],
     [
       sym("routine"),
+      "rt_acr_recv_deadline",
+      [[sym("ms"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 32n], 0n]
+        ],
+        [sym("tailcall"), "rt_w2p_sb_cap_err_val"]
+      ],
+      [
+        sym("let"),
+        [[sym("wm"), sym("i64"), [sym("val->i64"), sym("ms")]]],
+        [sym("if"), [sym("=="), sym("wm"), 7n], [sym("ret"), [sym("i64->val"), -8n]]],
+        [
+          sym("if"),
+          [sym("!="), [sym("and"), sym("wm"), 7n], 0n],
+          [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+        ],
+        [
+          sym("let"),
+          [[sym("m"), sym("i64"), [sym("sar"), sym("wm"), 3n]]],
+          [sym("if"), [sym("<="), sym("m"), 0n], [sym("ret"), [sym("i64->val"), 0n]]],
+          [
+            sym("let"),
+            [
+              [sym("mc"), sym("i64"), [sym("if"), [sym(">"), sym("m"), 1000000000n], 1000000000n, sym("m")]],
+              [sym("now"), sym("i64"), [sym("call"), "rt_acr_now_ns"]]
+            ],
+            [sym("if"), [sym("<"), sym("now"), 0n], [sym("ret"), [sym("i64->val"), 0n]]],
+            [
+              sym("let*"),
+              [
+                [sym("dl"), sym("i64"), [sym("+"), sym("now"), [sym("*"), sym("mc"), 1000000n]]],
+                [sym("mx"), sym("i64"), 1152921504606846975n]
+              ],
+              [
+                sym("ret"),
+                [
+                  sym("fix-word"),
+                  [sym("shl"), [sym("if"), [sym("u>"), sym("dl"), sym("mx")], sym("mx"), sym("dl")], 3n]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_recv_mbox_raw",
       [[sym("dl"), sym("val")]],
       sym("->"),
@@ -4145,7 +4211,8 @@ function xaAcrRtExpectedSigsW9b() {
     ["rt_acr_vdso_gnu_nsyms", ["i64"], ["i64"]],
     ["rt_acr_vdso_lookup", ["i64", "i64"], ["i64"]],
     ["rt_acr_vdso_init", null, null],
-    ["rt_acr_now_ns", null, ["i64"]]
+    ["rt_acr_now_ns", null, ["i64"]],
+    ["rt_acr_sys_time_ns", null, ["val"]]
   ];
 }
 
@@ -4184,9 +4251,17 @@ function xaAcrRtExpectedSigs() {
         ["rt_acr_cblk_pop_free", ["i64"], ["i64"]],
         ["rt_acr_cblk_shrink", ["i64", "i64", "i64", "i64"], null],
         ["rt_acr_cblk_free", ["i64"], null],
+        ["rt_acr_msg_mag", ["i64"], ["i64"]],
+        ["rt_acr_msg_node_init", ["i64", "i64"], ["i64"]],
+        ["rt_acr_msg_refill", ["i64", "i64"], ["i64"]],
+        ["rt_acr_msg_spill", ["i64", "i64", "i64"], null],
         ["rt_acr_msg_alloc", null, ["i64"]],
+        ["rt_acr_msg_alloc_fresh", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_msg_free", ["i64"], null],
         ["rt_acr_msg_pool_drain", null, null],
+        ["rt_acr_msg_trim_ready", null, ["i64"]],
+        ["rt_acr_msg_trim_due", null, ["i64"]],
+        ["rt_acr_msg_trim_detach", ["i64"], ["i64"]],
         ["rt_acr_msg_pool_trim_idle", ["i64", "i64", "i64", "i64"], null],
         ["rt_acr_wire_encode", ["val", "i64"], ["i64"]],
         ["rt_acr_nz_range", ["i64", "i64"], ["i64"]],
@@ -4284,6 +4359,7 @@ function xaAcrRtExpectedSigs() {
         ["rt_acr_recv", null, ["val"]],
         ["rt_acr_recv_timeout", ["val"], ["val"]],
         ["rt_acr_ok_cons", ["val"], ["val"]],
+        ["rt_acr_recv_deadline", ["val"], ["val"]],
         ["rt_acr_recv_mbox_raw", ["val"], ["val"]],
         ["rt_acr_monitor", ["val"], ["val"]]
       ]

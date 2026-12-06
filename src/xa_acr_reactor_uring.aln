@@ -1086,7 +1086,7 @@
             (if (== failed 0)
               (progn
                 (if (!= (load i64 (i64->ptr sb) 32) 0)
-                  (let* ((now i64 (call "rt_w1s_now_ns"))
+                  (let* ((now i64 (call "rt_acr_now_ns"))
                          (sample i64 (if (< now 0) 9223372036854775807 now)))
                     (while (== 1 1)
                       (let-mv ((deadline i64) (ready i64))
@@ -1120,7 +1120,7 @@
               (let ((flags i64 1) (ap i64 0) (alen i64 0)
                     (minc i64 (if (== more 0) 1 0)))
                 (if (and (!= minc 0) (!= next 0))
-                  (let ((ns i64 (- next (call "rt_w1s_now_ns"))))
+                  (let ((ns i64 (- next (call "rt_acr_now_ns"))))
                     (if (<= ns 0)
                       (set! minc 0)
                       (progn
@@ -1225,7 +1225,7 @@
         (store i64 (i64->ptr ts) 0 0)
         (store i64 (i64->ptr ts) 8 20000)
         (while (== done 0)
-          (if (>= i 64) (progn (set! now (call "rt_w1s_now_ns")) (if (== t0 0) (set! t0 now))))
+          (if (>= i 64) (progn (set! now (call "rt_acr_now_ns")) (if (== t0 0) (set! t0 now))))
           (if (and (>= i 64) (or (== w 0) (== (load-acq i64 (i64->ptr w) 176) 2) (!= (load-acq i64 (i64->ptr w) 144) tick)))
             (progn (set! tp now) (if (!= w 0) (set! tick (load-acq i64 (i64->ptr w) 144)))))
           (call-void "rt_spin_lock" sb)
