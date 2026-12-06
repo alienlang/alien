@@ -327,13 +327,13 @@
                  (res/Err 0)
                  (read-h1-head fd (cat buf chunk) max-bytes dl-ns)))))))))
 
-  ;; Drain pending DevWsMsg push notifications from mailbox and write them as RFC 6455 text frames.
-  (def- drain-ws-pushes ((fd i64)) -> bool (!io !actors)
+  ;; Recheck the idle deadline between pushes so a busy hub cannot extend an idle connection.
+  (def- drain-ws-pushes ((fd i64) (idle-ns i64)) -> bool (!io !actors)
     (recv-match
       ((DevWsSendText txt)
        (let ((frame (ws/ws-encode-frame t (ws/WS-OP-TEXT) txt)))
          (if (write-all-tcp fd frame 0 (len frame) 2000)
-           (drain-ws-pushes fd)
+           (if (fx>= (net/acr-monotonic-ns) idle-ns) t (drain-ws-pushes fd idle-ns))
            nil)))
       ((DevWsClose)
        (let ((cf (ws/ws-encode-frame t (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1000 "shutdown"))))
@@ -341,41 +341,42 @@
          nil))
       ((:after 0) t)))
 
-  ;; Decode and handle all complete RFC 6455 client frames buffered in buf.
-  (def- process-ws-buf ((fd i64) (buf str)) -> (pair bool str) !io
-    (match (ws/ws-decode-frame buf t 65536)
-      ((ws/WsNeedMore _) (cons t buf))
-      ((ws/WsErr code msg)
-       (let ((cf (ws/ws-encode-frame t (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code msg))))
-         (write-all-tcp fd cf 0 (len cf) 500)
-         (cons nil "")))
-      ((ws/WsFrame f consumed)
-       (let ((op (ws/wsframedata-opcode f))
-             (pl (ws/wsframedata-payload f))
-             (rest (sub buf consumed (len buf))))
-         (cond
-           ((fx= op (ws/WS-OP-CLOSE))
-            (let ((cf (ws/ws-encode-frame t (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1000 "bye"))))
-              (write-all-tcp fd cf 0 (len cf) 500)
-              (cons nil "")))
-           ((fx= op (ws/WS-OP-PING))
-            (let ((pf (ws/ws-encode-frame t (ws/WS-OP-PONG) pl)))
-              (if (write-all-tcp fd pf 0 (len pf) 2000)
-                (process-ws-buf fd rest)
-                (cons nil ""))))
-           (t (process-ws-buf fd rest)))))))
+  ;; Allow 60 seconds between complete inbound frames, including the first frame after upgrade.
+  (def- ws-idle-deadline () -> i64 !io
+    (fx+ (net/acr-monotonic-ns) 60000000000))
 
-  ;; Run one live RFC 6455 WebSocket connection, alternating hub pushes and inbound frame reads.
-  (def- ws-conn-loop ((fd i64) (buf str)) -> bool (!io !actors)
-    (if (not (drain-ws-pushes fd))
-      nil
-      (let ((chunk (net/acr-tcp-read-opt fd 4096 25)))
-        (cond
-          ((null chunk) (ws-conn-loop fd buf))
-          ((fx= (len chunk) 0) t)
-          (t
-           (let ((pr (process-ws-buf fd (cat buf chunk))))
-             (if (car pr) (ws-conn-loop fd (cdr pr)) nil)))))))
+  ;; Write one control frame within the shutdown response budget.
+  (def- ws-send-control ((fd i64) (op i64) (payload str)) -> bool !io
+    (let ((frame (ws/ws-encode-frame t op payload)))
+      (write-all-tcp fd frame 0 (len frame) 500)))
+
+  ;; Service control frames and validate messages, without dispatching any client data.
+  (def- ws-conn-loop ((fd i64) (buf str) (frag ws/WsFragment) (idle-ns i64)) -> bool (!io !actors)
+    (cond
+      ((not (drain-ws-pushes fd idle-ns)) nil)
+      ((fx>= (net/acr-monotonic-ns) idle-ns)
+       (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1001 "idle timeout")))
+      (t
+       (match (ws/ws-decode-message-frame buf t 65536 frag)
+         ((ws/WsNeedMore _)
+          (let ((chunk (net/acr-tcp-read-opt fd 4096 25)))
+            (cond
+              ((null chunk) (ws-conn-loop fd buf frag idle-ns))
+              ((fx= (len chunk) 0) t)
+              (t (ws-conn-loop fd (cat buf chunk) frag idle-ns)))))
+         ((ws/WsErr code msg)
+          (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code msg)))
+         ((ws/WsFrame f consumed)
+          (match (ws/ws-fragment-step frag f 65536)
+            ((res/Err code)
+             (ws-send-control fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code "invalid message")))
+            ((res/Ok next)
+             (let ((op (ws/wsframedata-opcode f))
+                   (pl (ws/wsframedata-payload f)))
+               (cond
+                 ((fx= op (ws/WS-OP-CLOSE)) (ws-send-control fd op pl))
+                 ((and (fx= op (ws/WS-OP-PING)) (not (ws-send-control fd (ws/WS-OP-PONG) pl))) nil)
+                 (t (ws-conn-loop fd (sub buf consumed (len buf)) next (ws-idle-deadline))))))))))))
 
   ;; Handle one accepted TCP connection: upgrade /__alien_dev/ws to RFC 6455 or serve static/Wasm HTTP.
   (def- handle-dev-conn ((fd i64) (cfg DevHostCfg) (hub (pid DevHubCmd))) -> bool (!io !actors)
@@ -411,7 +412,7 @@
                          (if (write-all-tcp fd resp101 0 (len resp101) 2000)
                            (progn
                              (send hub (DevHubJoin me))
-                             (ws-conn-loop fd extra)
+                             (ws-conn-loop fd extra (ws/ws-fragment-new) (ws-idle-deadline))
                              (send hub (DevHubLeave me))
                              t)
                            nil)))))
@@ -422,25 +423,53 @@
                       ((res/Err _) nil)
                       ((res/Ok wire) (write-all-tcp fd wire 0 (len wire) 2000)))))))))))))
 
-  ;; Check non-blockingly whether a stop signal arrived at the dev-host acceptor actor.
-  (def- dev-stop-p () -> bool !actors
-    (recv-match
-      ('stop t)
-      ((:after 0) nil)))
+  ;; Close the socket once its worker can no longer use it.
+  (def- dev-reap-conn ((active (map (pid sym) i64)) (p (pid sym))) -> (map (pid sym) i64) !io
+    (let ((fd (get active p)))
+      (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
 
-  ;; Accept TCP connections for DevHostServer and spawn one isolated actor per connection.
-  (def- dev-acceptor-loop ((lfd i64) (cfg DevHostCfg) (hub (pid DevHubCmd))) -> bool (!io !actors)
-    (if (dev-stop-p)
-      (progn (net/acr-tcp-close lfd) t)
-      (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
-        (if (null cfd)
-          (dev-acceptor-loop lfd cfg hub)
-          (progn
-            (spawn (lambda ()
-                     (handle-dev-conn cfd cfg hub)
-                     (net/acr-tcp-close cfd))
-                   nil)
-            (dev-acceptor-loop lfd cfg hub))))))
+  ;; Interrupt any remaining pre-upgrade or upgraded workers when the server stops.
+  (def- dev-kill-workers ((ps (list (pid sym)))) -> bool !actors
+    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (dev-kill-workers (cdr ps)))))
+
+  ;; Finish shutdown only after all worker-owned I/O has stopped.
+  (def- dev-drain-workers ((active (map (pid sym) i64))) -> bool (!io !actors)
+    (if (null (map-keys active))
+      t
+      (recv-match
+        ((list 'down p _reason) (dev-drain-workers (dev-reap-conn active p))))))
+
+  ;; Give the hub's Close broadcasts time to finish before killing remaining workers.
+  (def- dev-stop-workers ((active (map (pid sym) i64)) (deadline i64)) -> bool (!io !actors)
+    (if (null (map-keys active))
+      t
+      (let ((rem (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem 0)
+          (progn (dev-kill-workers (map-keys active)) (dev-drain-workers active))
+          (recv-match
+            ((list 'down p _reason) (dev-stop-workers (dev-reap-conn active p) deadline))
+            ((:after rem) (dev-stop-workers active deadline)))))))
+
+  ;; Limit the server to 64 live TCP workers, including WebSocket upgrades and pending headers.
+  (def- dev-acceptor-loop ((lfd i64) (cfg DevHostCfg) (hub (pid DevHubCmd))
+                          (active (map (pid sym) i64))) -> bool (!io !actors)
+    (recv-match
+      ('stop
+       (net/acr-tcp-close lfd)
+       (dev-stop-workers active (fx+ (net/acr-monotonic-ns) 100000000)))
+      ((list 'down p _reason)
+       (dev-acceptor-loop lfd cfg hub (dev-reap-conn active p)))
+      ((:after 0)
+       (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
+         (cond
+           ((null cfd) (dev-acceptor-loop lfd cfg hub active))
+           ((fx>= (len (map-keys active)) 64)
+            (net/acr-tcp-close cfd)
+            (dev-acceptor-loop lfd cfg hub active))
+           (t
+            (let (((p (pid sym)) (spawn (lambda () (handle-dev-conn cfd cfg hub)) nil)))
+              (monitor p)
+              (dev-acceptor-loop lfd cfg hub (put active p cfd)))))))))
 
   ;; Build the effective DevHostCfg with default loopback Origin allowlist for bound port bp when empty.
   (def- cfg-with-bound-origins ((cfg DevHostCfg) (bp i64)) -> DevHostCfg
@@ -466,7 +495,7 @@
                (bp (cdr lp))
                (eff-cfg (cfg-with-bound-origins cfg bp))
                (hub (dev-reload-hub-start))
-               ((ap (pid sym)) (spawn (lambda () (dev-acceptor-loop lfd eff-cfg hub)) nil)))
+               ((ap (pid sym)) (spawn (lambda () (dev-acceptor-loop lfd eff-cfg hub (map))) nil)))
           (res/Ok (make-devhostserver bp lfd ap hub))))))
 
   ;; Return the bound TCP port of a running DevHostServer.
