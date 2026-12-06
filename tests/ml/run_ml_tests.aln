@@ -1489,10 +1489,16 @@
                    t24))
             (t26 (if (or all-p (equal section "m12"))
                    (run-suite-list repo-dir alien (m12-recsys-suites) t25)
-                   t25)))
+                   t25))
+            ;; -O1 only: this suite's cost is the nine C11 daemon builds it compiles, not the Alien tier.
+            (t27 (if (or all-p (equal section "m11") (equal section "m12"))
+                   (run-modes repo-dir alien "m12_opt4_dq_and_fptrap_r16_test"
+                     "tests/ml/m12_opt4_dq_and_fptrap_r16_test.aln"
+                     nil "M12_OPT4_DQ_FPTRAP_R16_PASSED" (list 'o1) t26)
+                   t26)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t26)
-         t26)))))
+         (run-cli repo-dir alien tmp-dir t27)
+         t27)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str

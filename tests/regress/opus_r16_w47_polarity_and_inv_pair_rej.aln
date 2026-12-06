@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 MEDIUM-5 (Opus R16): a `pair` argument is invariant (`xa-gtyp-inv-mode-at`), so a parameter used in a
+;; `(pair A i64)` field is invariant too and `(PairBox i64)` may not widen to `(PairBox (or i64 str))`.
+(struct (PairBox A) (p (pair A i64)))
+
+(def bad ((b (PairBox i64))) -> (PairBox (or i64 str)) b)
+
+(def main () -> i64 0)

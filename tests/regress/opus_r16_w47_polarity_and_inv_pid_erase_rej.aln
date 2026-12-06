@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 HIGH-3 (Opus R16): erasing `(pid HO)` to a bare `pid` must keep the protocol as a closed union
+;; (`xa-gtyp-eff-erase-args-bad-p`) when HO claims in EITHER polarity. Here the actor hands the message it
+;; receives an `!io` callback, so sending it `ho-pure`, which calls its parameter as `!pure`, runs `!io` from a
+;; statically pure function. Reading the claim positively only, the erasure dropped the protocol and `send`
+;; accepted `ho-pure`.
+(def ho-pure ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))
+
+(def launder ((p (pid (fn ((fn (i64) i64 !io)) i64 !dyn)))) -> i64 !actors
+  (let (((p2 pid) p))
+    (send p2 ho-pure)
+    0))
+
+(def main () -> i64 0)
