@@ -2,9 +2,12 @@
 ;;; bench/ml/bench_a100_pt_vs_aln_infer.aln -- A100-80GB Alien-ML Inference Benchmark & Parity Suite (STRAT-4)
 ;;;
 ;;; Benchmarks real Llama-3 1B, 3B, and 8B inference on NVIDIA A100-80GB across:
-;;;   - Prefill (seq=128, 512) using Tensor-Core FLASH_ATTN_FWD + fused XFORM kernels + CUDA Graphs
+;;;   - Prefill (seq=128, 512) using native-BSHD Tensor-Core FLASH_ATTN_FWD (no Q/K/V/O layout
+;;;     permutes: RoPE writes token-major heads and O lands directly in the Wo input rows) + fused
+;;;     XFORM kernels + CUDA Graphs
 ;;;   - Single-stream (B=1) and batched continuous-batching (B=8, 32) decode using PagedAttention
-;;;     (PAGED_KV_WRITE + PAGED_ATTN_DECODE, block_size=16, FlashDecoding split-KV) + CUDA Graphs
+;;;     (fused ROPE_PAGED_KV_WRITE + PAGED_ATTN_DECODE, block_size=16, FlashDecoding split-KV) + CUDA
+;;;     Graphs, with RoPE positions, slot mappings and context lengths read from device slots
 ;;;   - Precision & quantization modes: bf16, f32, w8a16 (QUANT_W8A16_GEMV/MMA/GEMM), and
 ;;;     w4a16 (W4T_GEMV turbo BF16 for M<=8, QUANT_W4A16_GEMM for M>8)
 ;;;   - Shared-weight numerical parity against bench_a100_pt_infer.py (greedy top-1 identity and
@@ -300,10 +303,10 @@
 ;; Prefill Execution (Tensor-Core FLASH_ATTN_FWD + Fused XFORM + CUDA Graph)
 ;; ---------------------------------------------------------------------------
 
-;; Preallocated activation scratch slots for B=1 prefill of length S.
+;; Preallocated activation scratch slots for B=1 prefill of length S (Q/K/V and att are token-major BSHD).
 (struct PrefillBufs
-  (x i64) (h i64) (qkv i64) (q-bhsd i64) (k-bhsd i64) (v-bhsd i64)
-  (o-bhsd i64) (lse i64) (att i64) (t-out i64) (ff i64) (ffo i64)
+  (x i64) (h i64) (qkv i64) (q i64) (k i64) (v i64)
+  (lse i64) (att i64) (t-out i64) (ff i64) (ffo i64)
   (logits i64) (tok-ids i64))
 
 ;; Allocates exact-sized scratch buffers for B=1 prefill of length sl.
@@ -320,73 +323,77 @@
          (bx (must "alloc x" (cg/cg-alloc! sess dt (fx* sl d))))
          (bh (must "alloc h" (cg/cg-alloc! sess dt (fx* sl d))))
          (bqkv (must "alloc qkv" (cg/cg-alloc! sess ldt (fx* sl qw))))
-         (bq (must "alloc q_bhsd" (cg/cg-alloc! sess dt (fx* (fx* sl h) dh))))
-         (bk (must "alloc k_bhsd" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
-         (bv (must "alloc v_bhsd" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
-         (bo (must "alloc o_bhsd" (cg/cg-alloc! sess dt (fx* (fx* sl h) dh))))
+         (bq (must "alloc q_bshd" (cg/cg-alloc! sess dt (fx* (fx* sl h) dh))))
+         (bk (must "alloc k_bshd" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
+         (bv (must "alloc v_bshd" (cg/cg-alloc! sess dt (fx* (fx* sl hkv) dh))))
          (blse (must "alloc lse" (cg/cg-alloc! sess "f32" (fx* sl h))))
-         (batt (must "alloc att" (cg/cg-alloc! sess dt (fx* sl d))))
+         (batt (must "alloc att" (cg/cg-alloc! sess dt (fx* (fx* sl h) dh))))
          (bt (must "alloc t" (cg/cg-alloc! sess ldt (fx* sl d))))
          (bff (must "alloc ff" (cg/cg-alloc! sess ldt (fx* sl (fx* 2 ff)))))
          (bffo (must "alloc ffo" (cg/cg-alloc! sess dt (fx* sl ff))))
          (blg (must "alloc logits" (cg/cg-alloc! sess dt (llamacfg-v c))))
          (btok (must "upload tok" (rt/rt-upload-i64 sess (i64-vec-from-list ids)))))
-    (make-prefillbufs bx bh bqkv bq bk bv bo blse batt bt bff bffo blg btok)))
+    (make-prefillbufs bx bh bqkv bq bk bv blse batt bt bff bffo blg btok)))
 
 ;; Frees all scratch slots owned by PrefillBufs.
 (def- free-prefill-bufs! ((sess rt/RtSession) (pb PrefillBufs)) -> bool (!io !net !try)
   (free-handle-list! sess
     (list (prefillbufs-x pb) (prefillbufs-h pb) (prefillbufs-qkv pb)
-          (prefillbufs-q-bhsd pb) (prefillbufs-k-bhsd pb) (prefillbufs-v-bhsd pb)
-          (prefillbufs-o-bhsd pb) (prefillbufs-lse pb) (prefillbufs-att pb)
+          (prefillbufs-q pb) (prefillbufs-k pb) (prefillbufs-v pb)
+          (prefillbufs-lse pb) (prefillbufs-att pb)
           (prefillbufs-t-out pb) (prefillbufs-ff pb) (prefillbufs-ffo pb)
           (prefillbufs-logits pb) (prefillbufs-tok-ids pb))))
 
-;; Emits all transformer layers for B=1 prefill of length sl using FLASH_ATTN_FWD.
+;; Native-BSHD causal FlashAttention (GAP-2, FLASH_ATTN_FWD ... bshd): Q [S,Hq,Dh] and K/V [S,Hkv,Dh]
+;; are read token-major and O is written as token-major [S, Hq*Dh] rows, so no layout permute is needed.
+(def- flash-attn-fwd-bshd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (lse i64)
+                            (hq i64) (hkv i64) (sl i64) (dh i64)) -> (pair sym any) (!io !net !try)
+  (rt/rt-rpc sess (cat "FLASH_ATTN_FWD " (str q) " " (str k) " " (str v) " " (str o) " " (str lse)
+                       " 0 1 " (str hq) " " (str hkv) " " (str sl) " " (str sl) " " (str dh) " "
+                       (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 1 bshd")))
+
+;; Rotates Q/K (V copied) from packed QKV rows into contiguous BSHD heads, optionally scatters K/V into
+;; paged pools (slots > 0), then runs native-BSHD FlashAttention straight into the token-major att rows.
+(def- emit-prefill-attn! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)
+                          (kp i64) (vp i64) (slots i64)) -> any (!io !net !try)
+  (let* ((c (modelw-cfg mw))
+         (h (llamacfg-h c))
+         (hkv (llamacfg-hkv c))
+         (dh (llamacfg-dh c))
+         (qw (qkv-width c))
+         (qkv (prefillbufs-qkv pb)))
+    (must "rope q bshd"
+          (xf/xf-rope-fwd! sess (list (xf/xf-at qkv 0) nil nil) (list (prefillbufs-q pb) nil nil)
+                           (modelw-rope-cos mw) (modelw-rope-sin mw)
+                           1 sl h dh 1 0 qw 0 (fx* h dh) nil 0))
+    (must "rope kv bshd"
+          (xf/xf-rope-fwd! sess
+            (list (xf/xf-at qkv (fx* h dh)) (xf/xf-at qkv (fx* (fx+ h hkv) dh)) nil)
+            (list (prefillbufs-k pb) (prefillbufs-v pb) nil)
+            (modelw-rope-cos mw) (modelw-rope-sin mw)
+            1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))
+    (if (fx> slots 0)
+      (must "prefill paged kv write"
+            (pa/pa-kv-write! sess (prefillbufs-k pb) (prefillbufs-v pb) kp vp slots hkv dh 16))
+      nil)
+    (must "flash-attn-fwd bshd"
+          (flash-attn-fwd-bshd! sess (prefillbufs-q pb) (prefillbufs-k pb) (prefillbufs-v pb)
+                                (prefillbufs-att pb) (prefillbufs-lse pb) h hkv sl dh))))
+
+;; Emits all transformer layers for B=1 prefill of length sl; non-zero slots also fill paged KV pools.
 (def- emit-prefill-layers! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)
-                            (ls (list LayerW)) (l i64)) -> any (!io !net !try)
+                            (ls (list LayerW)) (kps (list i64)) (vps (list i64)) (slots i64))
+  -> any (!io !net !try)
   (if (null ls)
     nil
     (let* ((c (modelw-cfg mw))
            (lw (car ls))
            (rest (cdr ls))
            (d (llamacfg-d c))
-           (h (llamacfg-h c))
-           (hkv (llamacfg-hkv c))
-           (dh (llamacfg-dh c))
            (ff (llamacfg-ff c))
-           (qw (qkv-width c))
-           (scale (f64/ 1.0 (f64sqrt (f64 dh))))
            (next-norm (if (null rest) (modelw-norm-w mw) (layerw-attn-norm (car rest)))))
       (emit-linear! sess (layerw-wqkv lw) (prefillbufs-h pb) (prefillbufs-qkv pb) sl)
-      ;; Q: BSHD -> BHSD + NeoX RoPE
-      (must "rope q"
-            (xf/xf-rope-fwd! sess
-              (list (xf/xf-at (prefillbufs-qkv pb) 0) nil nil)
-              (list (prefillbufs-q-bhsd pb) nil nil)
-              (modelw-rope-cos mw) (modelw-rope-sin mw)
-              1 sl h dh 1 0 qw 1 (fx* h dh) nil 0))
-      ;; K + V: BSHD -> BHSD (K rotates, V copies)
-      (must "rope kv"
-            (xf/xf-rope-fwd! sess
-              (list (xf/xf-at (prefillbufs-qkv pb) (fx* h dh))
-                    (xf/xf-at (prefillbufs-qkv pb) (fx* (fx+ h hkv) dh))
-                    nil)
-              (list (prefillbufs-k-bhsd pb) (prefillbufs-v-bhsd pb) nil)
-              (modelw-rope-cos mw) (modelw-rope-sin mw)
-              1 sl hkv dh 1 0 qw 1 (fx* hkv dh) nil 0))
-      ;; Tensor-Core FlashAttention causal prefill
-      (must "flash-attn-fwd"
-            (fa/flash-attn-fwd! sess
-              (prefillbufs-q-bhsd pb) (prefillbufs-k-bhsd pb) (prefillbufs-v-bhsd pb)
-              (prefillbufs-o-bhsd pb) (prefillbufs-lse pb) 0
-              1 h hkv sl sl dh scale t))
-      ;; O: BHSD -> BSHD [sl, d]
-      (must "perm o"
-            (xf/xf-rope-fwd! sess
-              (list (prefillbufs-o-bhsd pb) nil nil)
-              (list (prefillbufs-att pb) nil nil)
-              nil nil 1 sl h dh 0 1 d 0 d nil 0))
+      (emit-prefill-attn! sess mw pb sl (if (null kps) 0 (car kps)) (if (null vps) 0 (car vps)) slots)
       (emit-linear! sess (layerw-wo lw) (prefillbufs-att pb) (prefillbufs-t-out pb) sl)
       (must "res-rms-mlp"
             (xf/xf-residual-rmsnorm-fwd! sess
@@ -402,10 +409,12 @@
             (xf/xf-residual-rmsnorm-fwd! sess
               (prefillbufs-t-out pb) (prefillbufs-x pb) nil next-norm
               (prefillbufs-x pb) (prefillbufs-h pb) nil sl d 0.00001))
-      (emit-prefill-layers! sess mw pb sl rest (fx+ l 1)))))
+      (emit-prefill-layers! sess mw pb sl rest (if (null kps) nil (cdr kps)) (if (null vps) nil (cdr vps))
+                            slots))))
 
-;; Emits a full B=1 prefill pass including embedding, L layers, and last-token lm_head.
-(def- emit-prefill! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)) -> any (!io !net !try)
+;; Emits a full B=1 prefill pass (embedding, L layers, last-token lm_head); slots > 0 also fills paged KV.
+(def- emit-prefill! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (sl i64)
+                     (kps (list i64)) (vps (list i64)) (slots i64)) -> any (!io !net !try)
   (let* ((c (modelw-cfg mw))
          (d (llamacfg-d c))
          (v (llamacfg-v c))
@@ -416,7 +425,7 @@
     (must "rms0"
           (xf/xf-rmsnorm-fwd! sess (prefillbufs-x pb) (layerw-attn-norm (car ls))
                               (prefillbufs-h pb) nil sl d 0.00001))
-    (emit-prefill-layers! sess mw pb sl ls 0)
+    (emit-prefill-layers! sess mw pb sl ls kps vps slots)
     ;; lm_head on the final prompt token (row sl - 1)
     (must "lm_head"
           (xf/xf-gemm! sess (xf/xf-at (prefillbufs-h pb) (fx* (fx- sl 1) d))
@@ -427,13 +436,14 @@
 ;; Continuous-Batching Decode (PagedAttention + FlashDecoding + CUDA Graph)
 ;; ---------------------------------------------------------------------------
 
-;; Preallocated activation and PagedAttention KV-cache buffers for batch size B.
+;; Preallocated activation and PagedAttention KV-cache buffers for batch size B. qkv-a is a cache-dtype
+;; copy of qkv (0 when the projection already emits the cache dtype); pos holds per-sequence RoPE positions.
 (struct DecodeBufs
-  (x i64) (h i64) (qkv i64) (q i64) (k-new i64) (v-new i64)
+  (x i64) (h i64) (qkv i64) (qkv-a i64) (q i64)
   (att i64) (t-out i64) (ff i64) (ffo i64) (logits i64)
   (tok-ids i64) (out-ids i64)
   (k-pools (list i64)) (v-pools (list i64))
-  (slot-map i64) (block-tables i64) (ctx-lens i64)
+  (slot-map i64) (block-tables i64) (ctx-lens i64) (pos i64)
   (max-blocks i64))
 
 ;; Allocates per-layer paged KV pools [num_blocks, Hkv, 16, Dh] filled with finite values.
@@ -490,9 +500,8 @@
          (bx (must "alloc dx" (cg/cg-alloc! sess dt (fx* bsz d))))
          (bh (must "alloc dh" (cg/cg-alloc! sess dt (fx* bsz d))))
          (bqkv (must "alloc dqkv" (cg/cg-alloc! sess ldt (fx* bsz qw))))
+         (bqa (if (equal ldt dt) 0 (must "alloc dqkv-a" (cg/cg-alloc! sess dt (fx* bsz qw)))))
          (bq (must "alloc dq" (cg/cg-alloc! sess dt (fx* (fx* bsz h) dh))))
-         (bkn (must "alloc dkn" (cg/cg-alloc! sess dt (fx* (fx* bsz hkv) dh))))
-         (bvn (must "alloc dvn" (cg/cg-alloc! sess dt (fx* (fx* bsz hkv) dh))))
          (batt (must "alloc datt" (cg/cg-alloc! sess dt (fx* bsz d))))
          (bt (must "alloc dt" (cg/cg-alloc! sess ldt (fx* bsz d))))
          (bff (must "alloc dff" (cg/cg-alloc! sess ldt (fx* bsz (fx* 2 ff)))))
@@ -502,9 +511,10 @@
          (boid (must "alloc doid" (cg/cg-alloc! sess "i64" bsz)))
          (bsm (must "upload sm" (pa/pa-upload-i32! sess slots-list)))
          (bbt (must "upload bt" (pa/pa-upload-i32! sess bt-flat)))
-         (bcl (must "upload cl" (pa/pa-upload-i32! sess clens-list))))
-    (make-decodebufs bx bh bqkv bq bkn bvn batt bt bff bffo blg btok boid
-                     (car pools) (cdr pools) bsm bbt bcl mb)))
+         (bcl (must "upload cl" (pa/pa-upload-i32! sess clens-list)))
+         (bpos (must "upload pos" (pa/pa-upload-i32! sess pos-list))))
+    (make-decodebufs bx bh bqkv bqa bq batt bt bff bffo blg btok boid
+                     (car pools) (cdr pools) bsm bbt bcl bpos mb)))
 
 ;; Frees all scratch and paged KV pool handles owned by DecodeBufs.
 (def- free-decode-bufs! ((sess rt/RtSession) (db DecodeBufs)) -> bool (!io !net !try)
@@ -512,14 +522,44 @@
   (free-handle-list! sess (decodebufs-v-pools db))
   (free-handle-list! sess
     (list (decodebufs-x db) (decodebufs-h db) (decodebufs-qkv db)
-          (decodebufs-q db) (decodebufs-k-new db) (decodebufs-v-new db)
+          (decodebufs-qkv-a db) (decodebufs-q db)
           (decodebufs-att db) (decodebufs-t-out db) (decodebufs-ff db)
           (decodebufs-ffo db) (decodebufs-logits db)
           (decodebufs-tok-ids db) (decodebufs-out-ids db)
-          (decodebufs-slot-map db) (decodebufs-block-tables db) (decodebufs-ctx-lens db))))
+          (decodebufs-slot-map db) (decodebufs-block-tables db) (decodebufs-ctx-lens db)
+          (decodebufs-pos db))))
 
-;; Emits all transformer layers for a continuous-batching decode step of batch B at pos-off.
-(def- emit-decode-layers! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64) (pos-off i64)
+;; Fused GAP-3 ROPE_PAGED_KV_WRITE (NeoX half-split): rotates Q into q-out and K into the paged pools
+;; (V copied) at device-resident positions/slots in ONE launch, replacing 2x XFORM_ROPE + PAGED_KV_WRITE.
+(def- rope-paged-kv-write! ((sess rt/RtSession) (qkv i64) (q-out i64) (kp i64) (vp i64) (cos i64) (sin i64)
+                            (pos i64) (slots i64) (ntok i64) (hq i64) (hkv i64) (dh i64) (ld i64))
+  -> (pair sym any) (!io !net !try)
+  (rt/rt-rpc sess (cat "ROPE_PAGED_KV_WRITE " (str qkv) " " (str q-out) " " (str kp) " " (str vp) " "
+                       (str cos) " " (str sin) " " (str pos) " " (str slots) " " (str ntok) " "
+                       (str hq) " " (str hkv) " " (str dh) " " (str ld) " 16 0")))
+
+;; Decode attention for one layer: casts f32 QKV to the cache dtype when needed, then fused RoPE + paged
+;; K/V write and FlashDecoding split-KV PagedAttention over the block tables.
+(def- emit-decode-attn! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64) (kp i64) (vp i64))
+  -> any (!io !net !try)
+  (let* ((c (modelw-cfg mw))
+         (h (llamacfg-h c))
+         (hkv (llamacfg-hkv c))
+         (dh (llamacfg-dh c))
+         (qw (qkv-width c))
+         (qa (decodebufs-qkv-a db))
+         (src (if (fx> qa 0) qa (decodebufs-qkv db))))
+    (if (fx> qa 0) (must "dec cast qkv" (xf/xf-cast! sess (decodebufs-qkv db) qa (fx* bsz qw))) nil)
+    (must "rope-paged-kv-write"
+          (rope-paged-kv-write! sess src (decodebufs-q db) kp vp (modelw-rope-cos mw) (modelw-rope-sin mw)
+                                (decodebufs-pos db) (decodebufs-slot-map db) bsz h hkv dh qw))
+    (must "paged-attn-decode"
+          (pa/pa-decode! sess (decodebufs-att db) (decodebufs-q db) kp vp (decodebufs-block-tables db)
+                         (decodebufs-ctx-lens db) bsz h hkv dh 16 (decodebufs-max-blocks db)
+                         (f64/ 1.0 (f64sqrt (f64 dh)))))))
+
+;; Emits all transformer layers for a continuous-batching decode step of batch B (RoPE position on device).
+(def- emit-decode-layers! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64)
                            (ls (list LayerW)) (kps (list i64)) (vps (list i64))) -> any (!io !net !try)
   (if (null ls)
     nil
@@ -527,39 +567,10 @@
            (lw (car ls))
            (rest (cdr ls))
            (d (llamacfg-d c))
-           (h (llamacfg-h c))
-           (hkv (llamacfg-hkv c))
-           (dh (llamacfg-dh c))
            (ff (llamacfg-ff c))
-           (qw (qkv-width c))
-           (scale (f64/ 1.0 (f64sqrt (f64 dh))))
            (next-norm (if (null rest) (modelw-norm-w mw) (layerw-attn-norm (car rest)))))
       (emit-linear! sess (layerw-wqkv lw) (decodebufs-h db) (decodebufs-qkv db) bsz)
-      ;; Q: BSHD -> BSHD + NeoX RoPE at pos-off
-      (must "dec rope q"
-            (xf/xf-rope-fwd! sess
-              (list (xf/xf-at (decodebufs-qkv db) 0) nil nil)
-              (list (decodebufs-q db) nil nil)
-              (modelw-rope-cos mw) (modelw-rope-sin mw)
-              bsz 1 h dh 1 0 qw 0 (fx* h dh) nil pos-off))
-      ;; K + V: BSHD -> BSHD (K rotates, V copies)
-      (must "dec rope kv"
-            (xf/xf-rope-fwd! sess
-              (list (xf/xf-at (decodebufs-qkv db) (fx* h dh))
-                    (xf/xf-at (decodebufs-qkv db) (fx* (fx+ h hkv) dh))
-                    nil)
-              (list (decodebufs-k-new db) (decodebufs-v-new db) nil)
-              (modelw-rope-cos mw) (modelw-rope-sin mw)
-              bsz 1 hkv dh 1 0 qw 0 (fx* hkv dh) nil pos-off))
-      ;; Paged KV scatter + FlashDecoding split-KV PagedAttention
-      (must "paged-kv-write"
-            (pa/pa-kv-write! sess (decodebufs-k-new db) (decodebufs-v-new db)
-                             (car kps) (car vps) (decodebufs-slot-map db) hkv dh 16))
-      (must "paged-attn-decode"
-            (pa/pa-decode! sess (decodebufs-att db) (decodebufs-q db)
-                           (car kps) (car vps) (decodebufs-block-tables db)
-                           (decodebufs-ctx-lens db) bsz h hkv dh 16
-                           (decodebufs-max-blocks db) scale))
+      (emit-decode-attn! sess mw db bsz (car kps) (car vps))
       (emit-linear! sess (layerw-wo lw) (decodebufs-att db) (decodebufs-t-out db) bsz)
       (must "dec res-rms-mlp"
             (xf/xf-residual-rmsnorm-fwd! sess
@@ -575,11 +586,11 @@
             (xf/xf-residual-rmsnorm-fwd! sess
               (decodebufs-t-out db) (decodebufs-x db) nil next-norm
               (decodebufs-x db) (decodebufs-h db) nil bsz d 0.00001))
-      (emit-decode-layers! sess mw db bsz pos-off rest (cdr kps) (cdr vps)))))
+      (emit-decode-layers! sess mw db bsz rest (cdr kps) (cdr vps)))))
 
-;; Emits one full decode step (embed, L layers with PagedAttention, lm_head, GPU argmax).
-(def- emit-decode-step! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64) (pos-off i64))
-  -> any (!io !net !try)
+;; Emits one full decode step (embed, L layers with PagedAttention, lm_head, GPU argmax). The RoPE
+;; position, slot mapping and context lengths are read from DecodeBufs device slots at replay time.
+(def- emit-decode-step! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (bsz i64)) -> any (!io !net !try)
   (let* ((c (modelw-cfg mw))
          (d (llamacfg-d c))
          (v (llamacfg-v c))
@@ -590,7 +601,7 @@
     (must "dec rms0"
           (xf/xf-rmsnorm-fwd! sess (decodebufs-x db) (layerw-attn-norm (car ls))
                               (decodebufs-h db) nil bsz d 0.00001))
-    (emit-decode-layers! sess mw db bsz pos-off ls (decodebufs-k-pools db) (decodebufs-v-pools db))
+    (emit-decode-layers! sess mw db bsz ls (decodebufs-k-pools db) (decodebufs-v-pools db))
     (must "dec lm_head"
           (xf/xf-gemm! sess (decodebufs-h db) (modelw-lm-head mw) (decodebufs-logits db)
                        1 bsz v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
@@ -689,10 +700,10 @@
          (mode (modelw-mode mw))
          (pb (alloc-prefill-bufs! sess c mode sl (iota-range 1 sl nil)))
          ;; Eager warmup before CUDA Graph capture
-         (_w (emit-prefill! sess mw pb sl))
+         (_w (emit-prefill! sess mw pb sl nil nil 0))
          (_s (must "sync pre" (rt/rt-sync sess)))
          (_cb (must "cg begin pre" (cg/cg-begin! sess)))
-         (_ce (emit-prefill! sess mw pb sl))
+         (_ce (emit-prefill! sess mw pb sl nil nil 0))
          (gid (must "cg end pre" (cg/cg-end! sess)))
          (tm (time-cgraph! sess gid 3 iters))
          (gpu-ms (car tm))
@@ -720,10 +731,10 @@
          (mode (modelw-mode mw))
          (db (alloc-decode-bufs! sess c mode bsz ctx-len t))
          ;; Eager warmup before CUDA Graph capture
-         (_w (emit-decode-step! sess mw db bsz ctx-len))
+         (_w (emit-decode-step! sess mw db bsz))
          (_s (must "sync dec" (rt/rt-sync sess)))
          (_cb (must "cg begin dec" (cg/cg-begin! sess)))
-         (_ce (emit-decode-step! sess mw db bsz ctx-len))
+         (_ce (emit-decode-step! sess mw db bsz))
          (gid (must "cg end dec" (cg/cg-end! sess)))
          (tm (time-cgraph! sess gid 5 iters))
          (gpu-ms (car tm))
@@ -895,79 +906,6 @@
         (vec-argmax v (fx+ i 1) n i val)
         (vec-argmax v (fx+ i 1) n best-i best-v)))))
 
-;; Emits parity prefill layers while populating paged KV pools for prompt tokens 0..sl-1.
-(def- emit-parity-prefill-layers! ((sess rt/RtSession) (mw ModelW) (pb PrefillBufs) (db DecodeBufs)
-                                   (k-tmp i64) (v-tmp i64) (pre-slots i64) (sl i64)
-                                   (ls (list LayerW)) (kps (list i64)) (vps (list i64)))
-  -> any (!io !net !try)
-  (if (null ls)
-    nil
-    (let* ((c (modelw-cfg mw))
-           (lw (car ls))
-           (rest (cdr ls))
-           (d (llamacfg-d c))
-           (h (llamacfg-h c))
-           (hkv (llamacfg-hkv c))
-           (dh (llamacfg-dh c))
-           (ff (llamacfg-ff c))
-           (qw (qkv-width c))
-           (scale (f64/ 1.0 (f64sqrt (f64 dh))))
-           (next-norm (if (null rest) (modelw-norm-w mw) (layerw-attn-norm (car rest)))))
-      (emit-linear! sess (layerw-wqkv lw) (prefillbufs-h pb) (prefillbufs-qkv pb) sl)
-      ;; Q/K/V BHSD for FlashAttention
-      (must "p rope q"
-            (xf/xf-rope-fwd! sess
-              (list (xf/xf-at (prefillbufs-qkv pb) 0) nil nil)
-              (list (prefillbufs-q-bhsd pb) nil nil)
-              (modelw-rope-cos mw) (modelw-rope-sin mw)
-              1 sl h dh 1 0 qw 1 (fx* h dh) nil 0))
-      (must "p rope kv bhsd"
-            (xf/xf-rope-fwd! sess
-              (list (xf/xf-at (prefillbufs-qkv pb) (fx* h dh))
-                    (xf/xf-at (prefillbufs-qkv pb) (fx* (fx+ h hkv) dh))
-                    nil)
-              (list (prefillbufs-k-bhsd pb) (prefillbufs-v-bhsd pb) nil)
-              (modelw-rope-cos mw) (modelw-rope-sin mw)
-              1 sl hkv dh 1 0 qw 1 (fx* hkv dh) nil 0))
-      ;; Populate paged KV cache with prompt K/V (BSHD -> PAGED_KV_WRITE)
-      (must "p rope kv bshd"
-            (xf/xf-rope-fwd! sess
-              (list (xf/xf-at (prefillbufs-qkv pb) (fx* h dh))
-                    (xf/xf-at (prefillbufs-qkv pb) (fx* (fx+ h hkv) dh))
-                    nil)
-              (list k-tmp v-tmp nil)
-              (modelw-rope-cos mw) (modelw-rope-sin mw)
-              1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))
-      (must "p kv write"
-            (pa/pa-kv-write! sess k-tmp v-tmp (car kps) (car vps) pre-slots hkv dh 16))
-      ;; Tensor-Core FlashAttention causal prefill
-      (must "p flash fwd"
-            (fa/flash-attn-fwd! sess
-              (prefillbufs-q-bhsd pb) (prefillbufs-k-bhsd pb) (prefillbufs-v-bhsd pb)
-              (prefillbufs-o-bhsd pb) (prefillbufs-lse pb) 0
-              1 h hkv sl sl dh scale t))
-      (must "p perm o"
-            (xf/xf-rope-fwd! sess
-              (list (prefillbufs-o-bhsd pb) nil nil)
-              (list (prefillbufs-att pb) nil nil)
-              nil nil 1 sl h dh 0 1 d 0 d nil 0))
-      (emit-linear! sess (layerw-wo lw) (prefillbufs-att pb) (prefillbufs-t-out pb) sl)
-      (must "p res-rms-mlp"
-            (xf/xf-residual-rmsnorm-fwd! sess
-              (prefillbufs-t-out pb) (prefillbufs-x pb) nil (layerw-mlp-norm lw)
-              (prefillbufs-x pb) (prefillbufs-h pb) nil sl d 0.00001))
-      (emit-linear! sess (layerw-wgu lw) (prefillbufs-h pb) (prefillbufs-ff pb) sl)
-      (must "p swiglu"
-            (xf/xf-swiglu-fwd! sess
-              (xf/xf-at (prefillbufs-ff pb) 0) (xf/xf-at (prefillbufs-ff pb) ff)
-              (prefillbufs-ffo pb) sl ff (fx* 2 ff)))
-      (emit-linear! sess (layerw-wdown lw) (prefillbufs-ffo pb) (prefillbufs-t-out pb) sl)
-      (must "p res-rms-next"
-            (xf/xf-residual-rmsnorm-fwd! sess
-              (prefillbufs-t-out pb) (prefillbufs-x pb) nil next-norm
-              (prefillbufs-x pb) (prefillbufs-h pb) nil sl d 0.00001))
-      (emit-parity-prefill-layers! sess mw pb db k-tmp v-tmp pre-slots sl rest (cdr kps) (cdr vps)))))
-
 ;; Runs n-dec teacher-forced decode steps using PagedAttention and records logits + top-1 tokens.
 (def- run-parity-decode-loop! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (refd f32-vec)
                                (prompt-len i64) (j i64) (n-dec i64)
@@ -979,13 +917,14 @@
            (cur-tok (fx+ 1 (fxmod (fx+ (fx* pos 13) 7) 1024)))
            (c (modelw-cfg mw))
            (v (llamacfg-v c))
-           ;; Update input token, slot_mapping=[pos], context_lens=[pos+1]
+           ;; Update input token, RoPE pos=[pos], slot_mapping=[pos], context_lens=[pos+1]
            (up-tok (must "up tok" (rt/rt-upload-i64 sess (i64-vec-from-list (list cur-tok)))))
            (_ct (must "copy tok" (cg/cg-copy-into! sess up-tok (decodebufs-tok-ids db))))
            (_ft (must "free up tok" (rt/rt-free sess up-tok)))
            (_us (must "up slot" (pa/pa-update-i32! sess (decodebufs-slot-map db) (list pos))))
            (_uc (must "up clen" (pa/pa-update-i32! sess (decodebufs-ctx-lens db) (list (fx+ pos 1)))))
-           (_em (emit-decode-step! sess mw db 1 pos))
+           (_up (must "up pos" (pa/pa-update-i32! sess (decodebufs-pos db) (list pos))))
+           (_em (emit-decode-step! sess mw db 1))
            (_sy (must "sync step" (rt/rt-sync sess)))
            (raw (download-logits-f32-bytes! sess (decodebufs-logits db) (modelw-mode mw) v))
            (lv (bytes->f32v raw))
@@ -1002,30 +941,21 @@
                            (cons (fx+ 1 (fxmod (fx+ (fx* (fx+ base i) 13) 7) 1024)) acc))))
 
 ;; Prefills B=8 distinct prompts into 8 disjoint paged KV block ranges for multi-sequence decode parity.
-(def- parity-prefill-b8-go! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (b i64) (plen i64)
-                             (k-tmp i64) (v-tmp i64)) -> bool (!io !fs !net !try)
+(def- parity-prefill-b8-go! ((sess rt/RtSession) (mw ModelW) (db DecodeBufs) (b i64) (plen i64))
+  -> bool (!io !fs !net !try)
   (if (fx>= b 8)
     t
     (let* ((c (modelw-cfg mw))
            (mode (modelw-mode mw))
-           (d (llamacfg-d c))
-           (v (llamacfg-v c))
            (mb (decodebufs-max-blocks db))
            (base-slot (fx* (fx* b mb) 16))
            (pids (parity-prompt-ids-off (fx* b 41) 0 plen nil))
            (pb (alloc-prefill-bufs! sess c mode plen pids))
            (slots (must "up b8 pre slots" (pa/pa-upload-i32! sess (iota-range base-slot plen nil)))))
-      (must "b8 embed"
-            (xf/xf-embed-fwd-v! sess (modelw-tok-emb mw) (prefillbufs-tok-ids pb) nil
-                                (prefillbufs-x pb) plen d plen plen nil v 0))
-      (must "b8 rms0"
-            (xf/xf-rmsnorm-fwd! sess (prefillbufs-x pb) (layerw-attn-norm (car (modelw-layers mw)))
-                                (prefillbufs-h pb) nil plen d 0.00001))
-      (emit-parity-prefill-layers! sess mw pb db k-tmp v-tmp slots plen
-                                   (modelw-layers mw) (decodebufs-k-pools db) (decodebufs-v-pools db))
+      (emit-prefill! sess mw pb plen (decodebufs-k-pools db) (decodebufs-v-pools db) slots)
       (free-handle-list! sess (list slots))
       (free-prefill-bufs! sess pb)
-      (parity-prefill-b8-go! sess mw db (fx+ b 1) plen k-tmp v-tmp))))
+      (parity-prefill-b8-go! sess mw db (fx+ b 1) plen))))
 
 ;; Builds the 8 distinct decode token IDs for B=8 PagedAttention parity matching bench_a100_pt_infer.py.
 (def- b8-dec-toks-go ((b i64) (plen i64) (acc (list i64))) -> (list i64)
@@ -1045,13 +975,11 @@
   -> bool (!io !fs !fs-ro !net !try)
   (let* ((c (modelw-cfg mw))
          (mode (modelw-mode mw))
-         (dt (act-dtype mode))
-         (d (llamacfg-d c))
          (v (llamacfg-v c))
          ;; 1. S=128 FlashAttention + M=128 (>8) W4/W8 GEMM prefill parity
          (p128-ids (parity-prompt-ids-off 0 0 128 nil))
          (pb128 (alloc-prefill-bufs! sess c mode 128 p128-ids))
-         (_em128 (emit-prefill! sess mw pb128 128))
+         (_em128 (emit-prefill! sess mw pb128 128 nil nil 0))
          (_sy128 (must "sync s128" (rt/rt-sync sess)))
          (raw128 (download-logits-f32-bytes! sess (prefillbufs-logits pb128) mode v))
          (v128 (bytes->f32v raw128))
@@ -1062,9 +990,7 @@
          ;; 2. B=8 distinct-prompt, distinct-block-table PagedAttention decode parity
          (plen 16)
          (db8 (alloc-decode-bufs! sess c mode 8 (fx+ plen 2) nil))
-         (k-tmp (must "alloc ktmp8" (cg/cg-alloc! sess dt (fx* (fx* plen (llamacfg-hkv c)) (llamacfg-dh c)))))
-         (v-tmp (must "alloc vtmp8" (cg/cg-alloc! sess dt (fx* (fx* plen (llamacfg-hkv c)) (llamacfg-dh c)))))
-         (_pf8 (parity-prefill-b8-go! sess mw db8 0 plen k-tmp v-tmp))
+         (_pf8 (parity-prefill-b8-go! sess mw db8 0 plen))
          (up-t8 (must "up b8 toks" (rt/rt-upload-i64 sess (i64-vec-from-list (b8-dec-toks-go 0 plen nil)))))
          (_cp8 (must "cp b8 toks" (cg/cg-copy-into! sess up-t8 (decodebufs-tok-ids db8))))
          (_ft8 (must "free up b8" (rt/rt-free sess up-t8)))
@@ -1072,14 +998,14 @@
                                                       (b8-dec-slots-go 0 (decodebufs-max-blocks db8) plen nil))))
          (_uc8 (must "up b8 clens" (pa/pa-update-i32! sess (decodebufs-ctx-lens db8)
                                                       (repeat-i64 (fx+ plen 1) 8 nil))))
-         (_em8 (emit-decode-step! sess mw db8 8 plen))
+         (_up8 (must "up b8 pos" (pa/pa-update-i32! sess (decodebufs-pos db8) (repeat-i64 plen 8 nil))))
+         (_em8 (emit-decode-step! sess mw db8 8))
          (_sy8 (must "sync b8" (rt/rt-sync sess)))
          (rawb8 (download-logits-f32-bytes! sess (decodebufs-logits db8) mode (fx* 8 v)))
          (vb8 (bytes->f32v rawb8))
          (refb8 (bytes->f32v (read-file (cat cdir "/pt_b8_" mode ".f32"))))
          (db8-diff (max-abs-diff vb8 refb8 0 0 (fx* 8 v) 0.0)))
     (write-file (cat cdir "/aln_b8_" mode ".f32") rawb8)
-    (free-handle-list! sess (list k-tmp v-tmp))
     (free-decode-bufs! sess db8)
     (print (cat "    [ALN-PARITY-EXT] " (llamacfg-name c) " " mode
                 ": s128_max_abs=" (f64->str d128) " b8_paged_max_abs=" (f64->str db8-diff)))
@@ -1109,25 +1035,10 @@
          (mw (load-parity-model! sess c mode cdir max-seq))
          (pb (alloc-prefill-bufs! sess c mode prompt-len pids))
          (db (alloc-decode-bufs! sess c mode 1 (fx+ prompt-len n-dec) nil))
-         (dt (act-dtype mode))
-         (k-tmp (must "alloc ktmp" (cg/cg-alloc! sess dt (fx* (fx* prompt-len (llamacfg-hkv c)) (llamacfg-dh c)))))
-         (v-tmp (must "alloc vtmp" (cg/cg-alloc! sess dt (fx* (fx* prompt-len (llamacfg-hkv c)) (llamacfg-dh c)))))
          (pre-slots (must "up pre slots" (pa/pa-upload-i32! sess (iota-range 0 prompt-len nil))))
-         (d (llamacfg-d c))
          (v (llamacfg-v c)))
-    ;; Prefill into paged KV cache + FlashAttention
-    (must "p embed"
-          (xf/xf-embed-fwd-v! sess (modelw-tok-emb mw) (prefillbufs-tok-ids pb) nil
-                              (prefillbufs-x pb) prompt-len d prompt-len prompt-len nil v 0))
-    (must "p rms0"
-          (xf/xf-rmsnorm-fwd! sess (prefillbufs-x pb) (layerw-attn-norm (car (modelw-layers mw)))
-                              (prefillbufs-h pb) nil prompt-len d 0.00001))
-    (emit-parity-prefill-layers! sess mw pb db k-tmp v-tmp pre-slots prompt-len
-                                 (modelw-layers mw) (decodebufs-k-pools db) (decodebufs-v-pools db))
-    (must "p lm_head"
-          (xf/xf-gemm! sess (xf/xf-at (prefillbufs-h pb) (fx* (fx- prompt-len 1) d))
-                       (modelw-lm-head mw) (prefillbufs-logits pb)
-                       1 1 v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    ;; Native-BSHD FlashAttention prefill that also scatters prompt K/V into the paged KV pools
+    (emit-prefill! sess mw pb prompt-len (decodebufs-k-pools db) (decodebufs-v-pools db) pre-slots)
     (must "p sync" (rt/rt-sync sess))
     (let* ((pre-raw (download-logits-f32-bytes! sess (prefillbufs-logits pb) mode v))
            (pre-v (bytes->f32v pre-raw))
@@ -1146,7 +1057,7 @@
            (ok (and top1-ok (f64< pre-diff tol) (f64< dec-diff tol) ext-ok)))
       (write-file (cat cdir "/aln_prefill_" mode ".f32") pre-raw)
       (write-file (cat cdir "/aln_decode_" mode ".f32") (apply cat dec-raws))
-      (free-handle-list! sess (list k-tmp v-tmp pre-slots))
+      (free-handle-list! sess (list pre-slots))
       (free-prefill-bufs! sess pb)
       (free-decode-bufs! sess db)
       (free-modelw! sess mw)
@@ -1229,7 +1140,10 @@
                  (ah (info-int! sess "active_handles"))
                  (full-json (cat "{\"backend\":\"alien-ml-cuda\",\"sm_arch\":\"" sm-arch
                                  "\",\"hbm_peak_gbs\":2039.0,\"tc_bf16_peak_tflops\":312.0"
-                                 ",\"fp32_peak_tflops\":19.5,\"active_handles_end\":" (str ah)
+                                 ",\"fp32_peak_tflops\":19.5"
+                                 ",\"attn_path\":{\"prefill\":\"FLASH_ATTN_FWD bshd\""
+                                 ",\"decode\":\"ROPE_PAGED_KV_WRITE + PAGED_ATTN_DECODE\"}"
+                                 ",\"active_handles_end\":" (str ah)
                                  ",\"runs\":{" runs-json "}}\n")))
             (rt/rt-stop sess)
             (if (not (fx= ah 0))
