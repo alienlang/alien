@@ -4,6 +4,7 @@
 (import result :as res)
 (import acr_net :as net)
 (import exp.web.aln_rpc :as alnr)
+(import exp.web.router :as wr)
 (import exp.web.rpc_dsl :as rpc)
 (import exp.web.rpc_net :as rnet)
 (import exp.web.server :as srv)
@@ -159,6 +160,145 @@
          (srv/web-server-stop server)
          (expect-closed fd))))))
 
+;; Header lists built once, so the server's per-connection cache sees the same (eq) list on every request.
+(def- cache-http ((json (list (pair str str))) (html (list (pair str str))) (bare (list (pair str str)))
+                  (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+  (let ((path (wt/webreq-path req)))
+    (cond
+      ((equal path "/bare-empty") (wt/make-webresp 200 bare nil (wt/RespBytes "") nil))
+      ((equal path "/bare-bytes") (wt/make-webresp 200 bare nil (wt/RespBytes "x") nil))
+      ((equal path "/html-empty") (wt/make-webresp 200 html nil (wt/RespEmpty) nil))
+      ((equal path "/json") (wt/make-webresp 200 json nil (wt/RespBytes "{}") nil))
+      ((equal path "/json-201") (wt/make-webresp 201 json nil (wt/RespBytes "{}") nil))
+      ((equal path "/json-empty") (wt/make-webresp 200 json nil (wt/RespBytes "") nil))
+      ((equal path "/html-raw") (wt/make-webresp 200 html nil (wt/RespBytes "<b>x</b>") t))
+      ((equal path "/html-bytes") (wt/make-webresp 200 html nil (wt/RespBytes "<b>x</b>") nil))
+      ((equal path "/bad")
+       (wt/make-webresp 200 (list (cons "content-type" "text/plain; charset=utf-8") (cons "x-bad" (bytes-byte 127)))
+         nil (wt/RespBytes "x") nil))
+      (t (wt/resp-text 200 path)))))
+
+;; Expected wire bytes of a cache-http response with the given status line, Content-Type and body.
+(def- cached-response ((status-line str) (ct str) (body str)) -> str
+  (cat status-line "\r\ncontent-type: " ct "\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n"
+    "content-length: " (str (len body)) "\r\nconnection: keep-alive\r\n\r\n" body))
+
+;; Expected wire bytes of the empty-body response carrying only x-frame-options.
+(def- bare-response () -> str
+  (cat "HTTP/1.1 200 OK\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n"
+    "content-length: 0\r\nconnection: keep-alive\r\n\r\n"))
+
+;; A cached header list must never bypass checks that differ by status or body variant: the raw-HTML opt-in list is
+;; not cached for plain RespBytes, and a fresh invalid list is still rejected after cache hits.
+(def- test-http-hdr-cache () -> bool (!io !fs-ro !actors)
+  (let ((json (list (cons "content-type" "application/json; charset=utf-8") (cons "x-frame-options" "DENY")
+                    (cons "x-content-type-options" "nosniff")))
+        (html (list (cons "content-type" "text/html; charset=utf-8") (cons "x-frame-options" "DENY")))
+        (bare (list (cons "x-frame-options" "DENY"))))
+    (match (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (cache-http json html bare req env)))
+      ((res/Err e) (error e))
+      ((res/Ok server)
+       (let* ((p (srv/web-server-port server))
+              (jct "application/json; charset=utf-8")
+              (hct "text/html; charset=utf-8")
+              (ok-json (cached-response "HTTP/1.1 200 OK" jct "{}"))
+              (fd (connect p)))
+         (send-wire fd (cat "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                           "GET /json-201 HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                           "GET /json-empty HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /html-raw HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                           "GET /html-raw HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                           "GET /html-empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                           "GET /html-bytes HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+         (expect-wire fd (cat ok-json ok-json (cached-response "HTTP/1.1 201 Created" jct "{}") ok-json
+                           (cached-response "HTTP/1.1 200 OK" jct "")
+                           (cached-response "HTTP/1.1 200 OK" hct "<b>x</b>") (cached-response "HTTP/1.1 200 OK" hct "<b>x</b>")
+                           (cached-response "HTTP/1.1 200 OK" hct "") (response 500 "Internal Server Error" nil nil))
+           "HTTP header cache keyed by list, status and strictest check")
+         (expect-closed fd)
+         (let ((fd2 (connect p)))
+           (send-wire fd2 (cat "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /bad HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+           (expect-wire fd2 (cat ok-json (response 500 "Internal Server Error" nil nil)) "HTTP invalid list after cache hit")
+           (expect-closed fd2))
+         (let ((fd3 (connect p)))
+           (send-wire fd3 (cat "GET /bare-empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                            "GET /bare-empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                            "GET /bare-bytes HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+           (expect-wire fd3 (cat (bare-response) (bare-response) (response 500 "Internal Server Error" nil nil))
+             "HTTP list cached without Content-Type is rechecked for a non-empty body")
+           (expect-closed fd3))
+         (srv/web-server-stop server))))))
+
+;; Accept exactly when every target byte is visible ASCII (33..126) at each probed offset of the word-wise scan.
+(def- target-bytes-loop ((b i64) (offs (list i64))) -> bool
+  (cond
+    ((fx> b 255) t)
+    ((null offs) (target-bytes-loop (fx+ b 1) (list 1 4 7 8 11 15 16 19)))
+    (t
+     (let* ((k (car offs))
+            (tgt (cat "/" (sub "abcdefghijklmnopqrstu" 0 (fx- k 1)) (bytes-byte b) (sub "abcdefghijklmnopqrstu" k 20)))
+            (wire (cat "GET " tgt " HTTP/1.1\r\nHost: x\r\n\r\n"))
+            (ok (match (srv/web-parse-h1-request wire (string-find wire "\r\n\r\n" 0))
+                  ((res/Ok _) t)
+                  ((res/Err _) nil))))
+       (check (cat "target byte " (str b) " at " (str k)) (equal ok (and (fx>= b 33) (fx<= b 126))))
+       (target-bytes-loop b (cdr offs))))))
+
+;; Parse checks for the word-compare fast paths: bare CR, version words, and Host / Connection literals.
+(def- test-parse-fast-paths () -> bool
+  (let ((parse (lambda ((w str)) -> i64
+                 (match (srv/web-parse-h1-request w (string-find w "\r\n\r\n" 0))
+                   ((res/Ok hd) (if (srv/h1head-keep-alive hd) 1 2))
+                   ((res/Err st) (fx- 0 st))))))
+    (target-bytes-loop 0 (list 1 4 7 8 11 15 16 19))
+    (check "bare CR in target" (fx< (funcall parse "GET /a\rb HTTP/1.1\r\nHost: x\r\n\r\n") 0))
+    (check "bare CR in host" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: a\rb\r\n\r\n") -400))
+    (check "HTTP/1.0 close" (fx= (funcall parse "GET /a HTTP/1.0\r\nHost: x\r\n\r\n") 2))
+    (check "HTTP/1.2 rejected" (fx= (funcall parse "GET /a HTTP/1.2\r\nHost: x\r\n\r\n") -505))
+    (check "HTTPS/1.1 rejected" (fx= (funcall parse "GET /a XTTP/1.1\r\nHost: x\r\n\r\n") -505))
+    (check "host-only fast head" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+    (check "keep-alive fast head" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n") 1))
+    (check "near-miss Connection literal" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alivX\r\n\r\n") 1))
+    (check "Host without space" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost:x\r\n\r\n") 1))
+    (check "Hosts header is not Host" (fx= (funcall parse "GET /a HTTP/1.1\r\nHosts: x\r\n\r\n") -400))
+    (check "GETX method" (fx= (funcall parse "GETX /a HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+    (check "TRACE method" (fx= (funcall parse "TRACE /a HTTP/1.1\r\nHost: x\r\n\r\n") -405))))
+
+;; Route outcome as a comparable string: hit id and params, 404, or 405 with Allow.
+(def- route-str ((o wr/RouteOutcome)) -> str
+  (match o
+    ((wr/RouteHit m) (cat "hit " (str (wr/routematch-id m)) (str (len (wr/routematch-params m)))))
+    ((wr/RouteNotFound) "404")
+    ((wr/RouteMethodNotAllowed a) (cat "405 " a))))
+
+;; Hits imply canonical paths now that the trie checks segments on the way down: non-canonical spellings stay 404.
+(def- test-router-canonical () -> bool
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" "/a//b" 1) (wr/make-routespec "GET" "/u/:id<i64>" 2)
+                 (wr/make-routespec "GET" "/files/*rest" 3) (wr/make-routespec "POST" "/p/:x" 4)
+                 (wr/make-routespec "GET" "/s/:name" 5) (wr/make-routespec "GET" "/" 6)))
+    ((res/Err _) (error "router build"))
+    ((res/Ok r)
+     (let ((rt (lambda ((m str) (p str)) -> str (route-str (wr/router-match-with-head r m p)))))
+       (check "static non-canonical pattern" (equal (funcall rt "GET" "/a//b") "404"))
+       (check "param hit" (equal (funcall rt "GET" "/u/12") "hit 21"))
+       (check "param trailing slash" (equal (funcall rt "GET" "/u/12/") "404"))
+       (check "param empty segment" (equal (funcall rt "GET" "//u/12") "404"))
+       (check "str param dot" (equal (funcall rt "GET" "/s/.") "404"))
+       (check "str param dotdot" (equal (funcall rt "GET" "/s/..") "404"))
+       (check "str param dot prefix" (equal (funcall rt "GET" "/s/.x") "hit 51"))
+       (check "wildcard hit" (equal (funcall rt "GET" "/files/x/y") "hit 31"))
+       (check "wildcard dotdot" (equal (funcall rt "GET" "/files/x/../y") "404"))
+       (check "wildcard empty" (equal (funcall rt "GET" "/files/x//y") "404"))
+       (check "wildcard trailing" (equal (funcall rt "GET" "/files/x/") "404"))
+       (check "root" (equal (funcall rt "GET" "/") "hit 60"))
+       (check "empty path" (equal (funcall rt "GET" "") "404"))
+       (check "relative path" (equal (funcall rt "GET" "u/12") "404"))
+       (check "405 canonical" (equal (funcall rt "GET" "/p/1") "405 POST"))
+       (check "405 needs canonical" (equal (funcall rt "GET" "/p/1/") "404"))
+       (check "405 dot" (equal (funcall rt "GET" "/p/.") "404"))
+       (check "HEAD fallback" (equal (funcall rt "HEAD" "/u/7") "hit 21"))
+       (check "HEAD non-canonical" (equal (funcall rt "HEAD" "/u/7/") "404"))))))
+
 ;; Encode canonical frames through the public codec as a wire equality oracle.
 (def- frame ((kind i64) (flags i64) (sid i64) (body str)) -> str
   (match (alnr/alnr-encode-frame (alnr/make-alnrframe kind flags sid body) (alnr/ALNR-DEFAULT-MAX-FRAME))
@@ -250,7 +390,10 @@
 
 ;; Run both transports through the same loopback regression gate.
 (def main () -> i64 (!io !fs-ro !actors)
+  (test-parse-fast-paths)
+  (test-router-canonical)
   (test-http)
+  (test-http-hdr-cache)
   (test-alnr)
   (print "PASS: HTTP/1.1 and ALNR buffered pipelines")
   0)

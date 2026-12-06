@@ -21,20 +21,55 @@
     ((res/Ok r) r)
     ((res/Err _) (error "bad router"))))
 
-;; Build the 10,000-entry compact immutable vector store for W8a.
-(def- build-kv-vec-loop ((i i64) (n i64) (acc (list str))) -> (vec str)
-  (if (fx>= i n)
-    (apply vec (reverse acc))
-    (build-kv-vec-loop (fx+ i 1) n (cons (cat "val-" (str i) "-tier" (str (fxand i 7))) acc))))
+;; Fixed record width of the W8a KV table (matching the C baseline's 32-byte value slots): one length byte + value.
+(def- kv-rec () -> i64 32)
 
-;; Prebuilt header list avoiding per-request cons allocation (validated by server serializer).
+;; Append k zero padding bytes.
+(def- push-zeros ((k i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb (push-zeros (fx- k 1) (strbuf-push-byte! sb 0))))
+
+;; Append KV records i..n-1 ("val-<i>-tier<i&7>") as length-prefixed, zero-padded fixed-width slots.
+(def- build-kv-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((v (cat "val-" (str i) "-tier" (str (fxand i 7))))
+           ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb (len v)) v)))
+      (build-kv-loop (fx+ i 1) n (push-zeros (fx- (fx- (kv-rec) 1) (len v)) sb1)))))
+
+;; Build the 10,000-entry immutable KV store as one flat table string, then round-trip it through this actor's own
+;; mailbox: the send promotes a >= 4 KiB string to a ref-counted SHARED_BIN once, so every acceptor and connection
+;; actor spawned later shares the same table pages instead of deep-copying 10k entries per spawn.
+(def- build-kv-table ((n i64)) -> str !actors
+  (progn
+    (send (self) (list 'kv-table (strbuf-to-str (build-kv-loop 0 n (strbuf-new (fx* n (kv-rec)))))))
+    (recv-match
+      ((list 'kv-table tbl) :when (stringp tbl) tbl)
+      ((:after 5000) (error "kv table self-send failed")))))
+
+;; Response header lists built once at startup, so each connection validates and serializes them only once.
 (def- w1-sec-hdrs () -> (list (pair str str))
   (list (cons "content-type" "application/json; charset=utf-8")
         (cons "x-content-type-options" "nosniff")
         (cons "x-frame-options" "DENY")))
 
+;; Plain JSON response header list for W8a (same bytes as wt/resp-json).
+(def- json-hdrs () -> (list (pair str str))
+  (list (cons "content-type" "application/json; charset=utf-8")))
+
+;; HTML response header list for W4 (same bytes as wt/resp-html-safe with no extra headers).
+(def- html-hdrs () -> (list (pair str str))
+  (list (cons "content-type" "text/html; charset=utf-8")))
+
+;; Look up id in the flat KV table, returning "missing" outside [0, n).
+(def- kv-get ((kv str) (id i64)) -> str
+  (if (and (fx>= id 0) (fx< id (fx/ (len kv) (kv-rec))))
+    (let ((off (fx* id (kv-rec))))
+      (sub kv (fx+ off 1) (fx+ (fx+ off 1) (byte kv off))))
+    "missing"))
+
 ;; Unified routed handler serving W1 (JSON API), W4 (auto-escaped 100-row SSR HTML), and W8a (in-mem KV).
-(def- bench-http-handler ((r wr/Router) (kv (vec str)) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+(def- bench-http-handler ((r wr/Router) (kv str) (w1h (list (pair str str))) (jh (list (pair str str)))
+                          (hh (list (pair str str))) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
   (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
     ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
     ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
@@ -48,7 +83,7 @@
                  (fmt0 (wt/req-query-get req "fmt"))
                  (fmt (if (null fmt0) "full" fmt0))
                  (body (cat "{\"id\":" uid ",\"slug\":\"" slug "\",\"fmt\":\"" fmt "\",\"ok\":true}")))
-            (wt/make-webresp 200 (w1-sec-hdrs) nil (wt/RespBytes body) nil)))
+            (wt/make-webresp 200 w1h nil (wt/RespBytes body) nil)))
          ((fx= rid 2)
           (let* ((pg0 (wt/parse-nonneg-i64-strict (cdr (at ps 0))))
                  (pg (if (null pg0) 0 pg0))
@@ -58,14 +93,13 @@
                         (lambda ((uid i64)) -> str
                           (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
                         "profile")))
-            (wt/resp-html-safe 200 nil doc)))
+            (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
          (t
           (let* ((id-s (cdr (at ps 0)))
                  (id0 (wt/parse-nonneg-i64-strict id-s))
                  (id (if (null id0) 0 id0))
-                 (v (if (and (fx>= id 0) (fx< id (len kv))) (at kv id) "missing"))
-                 (body (cat "{\"k\":" id-s ",\"v\":\"" v "\"}")))
-            (wt/resp-json 200 body))))))))
+                 (body (cat "{\"k\":" id-s ",\"v\":\"" (kv-get kv id) "\"}")))
+            (wt/make-webresp 200 jh nil (wt/RespBytes body) nil))))))))
 
 ;; Typed ALNR v1 binary RPC handler for W3: decodes 61-bit i64 x and returns x*3 + 7 as 8-byte LE.
 (def- w3-rpc-handler ((payload str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
@@ -99,10 +133,13 @@
                         (str (rpc/rpcservice-id svc)) " " (str (rpc/rpcservice-schema-hash svc))))
             (park-forever)))))
       (let* ((r (make-bench-router))
-             (kv (if (equal mode "kv") (build-kv-vec-loop 0 10000 nil) #()))
+             (kv (if (equal mode "kv") (build-kv-table 10000) ""))
+             (w1h (w1-sec-hdrs))
+             (jh (json-hdrs))
+             (hh (html-hdrs))
              (opts (srv/make-webserveropts 4 100000 5000 30000 30000 1048576 (wt/default-socket-budget) (map))))
         (match (srv/web-server-start-opts port
-                 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (bench-http-handler r kv req env))
+                 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (bench-http-handler r kv w1h jh hh req env))
                  opts)
           ((res/Err e) (print e) 1)
           ((res/Ok ws)
