@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 40 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,6 +12,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 
 /// Return the canonical PAL open-flag bit for the named flag (for cross-target translation).
 pub fn xa_pal_open_flag_bit(name: Val) -> Val {
@@ -65,6 +66,28 @@ pub fn xa_air_rt_pal_concat(groups: Val) -> Val {
     reverse(xa_air_rt_pal_concat_rev(groups, None))
 }
 
+/// Extract k little-endian bytes from an unsigned 64-bit integer for static table emission.
+// local
+fn xa_air_rt_pal_u64_bytes(v: Val, k: Val, acc: Val) -> Val {
+    if (k <= 0) {
+        reverse(acc)
+    } else {
+        let q = al_div(v, 256);
+        xa_air_rt_pal_u64_bytes(q, (k - 1), cons((v - (q * 256)), acc))
+    }
+}
+
+/// Flatten a list of 64-bit unsigned words into contiguous little-endian raw bytes.
+// local
+fn xa_air_rt_pal_u64s_bytes(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let bs = xa_air_rt_pal_u64_bytes(head(xs), 8, None);
+        xa_air_rt_pal_u64s_bytes(tail(xs), xa_rev_prepend(bs, acc))
+    }
+}
+
 /// Return static AIR data declarations for tracked perm slabs, --lib lifecycle and library-thread state, the Darwin
 /// futex table, and FFI errors. Static zero-libc ELF builds never reference (or emit) the non-string PAL globals.
 pub fn xa_air_rt_pal_data() -> Val {
@@ -93,6 +116,29 @@ pub fn xa_air_rt_pal_data() -> Val {
         vec![sym("data"), "rt_d_ffi_oob", "string", "FFI: length or capacity out of bounds\n"],
         vec![sym("data"), "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"],
         vec![sym("data"), "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
+        vec![
+            sym("data"),
+            "rt_d_pow10_16",
+            "raw",
+            xa_air_rt_pal_u64s_bytes(vec![
+                4607182418800017408,
+                4621819117588971520,
+                4636737291354636288,
+                4652007308841189376,
+                4666723172467343360,
+                4681608360884174848,
+                4696837146684686336,
+                4711630319722168320,
+                4726483295884279808,
+                4741671816366391296,
+                4756540486875873280,
+                4771362005757984768,
+                4786511204640096256,
+                4801453603149578240,
+                4816244402031689728,
+                4831355200913801216
+            ], None)
+        ],
         vec![sym("data"), "rt_d_lib_init_fail", "string", "alien_lib_init: initialization failed"],
         vec![
             sym("data"),

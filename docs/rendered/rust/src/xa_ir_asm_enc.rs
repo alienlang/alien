@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 223 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 227 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -283,11 +283,18 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 al_wrap((3 + tl))
             }
         }
-        152 | 153 | 154 | 158 | 159 | 160 | 179 => {
+        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 5
             } else {
                 4
+            }
+        }
+        180 => {
+            if (nth(1, ins) >= 8) {
+                9
+            } else {
+                8
             }
         }
         164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 => {
@@ -1063,6 +1070,12 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         178 => {
             xa_enc_gsbase_raw(3, nth(1, ins), acc)
         }
+        180 => {
+            xa_enc_movdqu_xrip_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+        }
+        181 => {
+            xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
+        }
         _ => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
         }
@@ -1532,6 +1545,22 @@ pub fn xa_enc_ripop_dst(opc: Val, r: Val, lbl: Val, dst: Val, vaddr: Val, acc: V
 /// Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
 pub fn xa_enc_ripop_raw(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     xa_enc_ripop_dst(opc, r, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+}
+
+/// Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
+pub fn xa_enc_movdqu_xrip_dst(xmm: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val) -> Val {
+    let x = xa_chk_reg16(xmm, "movdqu-xrip");
+    let hi = xa_reg_hi(x);
+    let mrm = xa_modrm(0, xa_reg_lo(x), 5);
+    let sz = (if (hi == 1) { 9 } else { 8 });
+    let rel = xa_chk_i32_lbl(al_wrap((dst - al_wrap((vaddr + sz)))), lbl);
+    let pfx = (if (hi == 1) { xa_pk5(243, 68, 15, 111, mrm) } else { xa_pk4(243, 15, 111, mrm) });
+    cons(xa_pk_u32(rel), cons(pfx, acc))
+}
+
+/// Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
+pub fn xa_enc_movdqu_xrip_raw(xmm: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    xa_enc_movdqu_xrip_dst(xmm, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
 }
 
 /// Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
@@ -2358,6 +2387,21 @@ pub fn xa_stream_enc_ripop(opc: Val, r: Val, lbl: Val, vaddr: Val, lbls: Val, ac
     }
 }
 
+/// Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
+pub fn xa_stream_enc_movdqu_xrip(xmm: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
+    let dst = xa_lbl_get_val(lbl, lbls);
+    if dst.is_none() {
+        let x = xa_chk_reg16(xmm, "movdqu-xrip");
+        let hi = xa_reg_hi(x);
+        let mrm = xa_modrm(0, xa_reg_lo(x), 5);
+        let sz = (if (hi == 1) { 9 } else { 8 });
+        let pfx = (if (hi == 1) { xa_pk5(243, 68, 15, 111, mrm) } else { xa_pk4(243, 15, 111, mrm) });
+        cons(cons(lbl, al_wrap((vaddr + sz))), cons(pfx, acc))
+    } else {
+        xa_enc_movdqu_xrip_dst(xmm, lbl, dst, vaddr, acc)
+    }
+}
+
 /// Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 /// cons pair) for allocation-free short-branch checks.
 pub fn xa_pack_pos_acnt(pos: Val, acnt: Val) -> Val {
@@ -2626,6 +2670,10 @@ pub fn xa_stream_fn_enc_inst(ins: Val, vaddr: Val, gtbl: Val, ltbl: Val, acc: Va
         17 => {
             let lbl = nth(1, ins);
             xa_stream_enc_ripop(137, nth(2, ins), lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
+        }
+        180 => {
+            let lbl = nth(2, ins);
+            xa_stream_enc_movdqu_xrip(nth(1, ins), lbl, vaddr, (if numberp(lbl) { ltbl } else { gtbl }), acc)
         }
         6 => {
             let lbl = nth(2, ins);
@@ -3490,6 +3538,36 @@ pub fn xa_obj_x64_classify_lbl(lbl: Val, text_m: Val, data_m: Val, bss_m: Val, e
     }
 }
 
+/// Encode a relocatable `movdqu-xrip` (op 180) and its PC32 relocation, returning `(bytes-acc . rels-acc)`.
+// local
+fn xa_obj_x64_enc_movdqu_xrip(ins: Val, pos: Val, sz: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val) -> Val {
+    let x = xa_chk_reg16(nth(1, ins), "movdqu-xrip");
+    let lbl = nth(2, ins);
+    let hi = xa_reg_hi(x);
+    let mrm = xa_modrm(0, xa_reg_lo(x), 5);
+    let skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m);
+    let local_p = (al_eq(skind, sym("text")) && (!stringp(lbl)));
+    let disp = (if al_truthy(&(local_p)) { al_wrap((text_m.get(lbl) - al_wrap((pos + sz)))) } else { 0 });
+    let pfx = (if (hi == 1) { xa_pk5(243, 68, 15, 111, mrm) } else { xa_pk4(243, 15, 111, mrm) });
+    let nb = cons(xa_pk_u32(disp), cons(pfx, bytes_acc));
+    let nr = if al_truthy(&(local_p)) {
+        rels_acc
+    } else {
+        cons(
+            vec![
+                al_wrap((pos + (if (hi == 1) { 5 } else { 4 }))),
+                sym("x64-pc32"),
+                skind,
+                lbl,
+                0,
+                al_wrap((pos + sz))
+            ],
+            rels_acc
+        )
+    };
+    cons(nb, nr)
+}
+
 /// Pass 2 for relocatable .text: resolve intra-.text branches and RIP refs to gensym labels directly, record cross-section
 /// RIP and external PLT32 relocs.
 pub fn xa_obj_x64_pass2_code(insts: Val, pos: Val, text_m: Val, data_m: Val, bss_m: Val, ext_m: Val, bytes_acc: Val, rels_acc: Val) -> Val {
@@ -3561,6 +3639,10 @@ pub fn xa_obj_x64_pass2_code(insts: Val, pos: Val, text_m: Val, data_m: Val, bss
                     cons(vec![al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
                 };
                 xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr)
+            }
+            180 => {
+                let res = xa_obj_x64_enc_movdqu_xrip(ins, pos, sz, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc);
+                xa_obj_x64_pass2_code(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, head(res), tail(res))
             }
             47 => {
                 panic!("{}", concat("xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: ", (nth(1, ins)).to_string()));
@@ -3923,6 +4005,10 @@ pub fn xa_obj_x64_pass2_code_opts(insts: Val, pos: Val, text_m: Val, data_m: Val
                     cons(vec![al_wrap((pos + 3)), sym("x64-pc32"), skind, lbl, 0, al_wrap((pos + 7))], rels_acc)
                 };
                 xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, nb, nr, tc_r15_p, win64_p)
+            }
+            180 => {
+                let res = xa_obj_x64_enc_movdqu_xrip(ins, pos, sz, text_m, data_m, bss_m, ext_m, bytes_acc, rels_acc);
+                xa_obj_x64_pass2_code_opts(tail(insts), al_wrap((pos + sz)), text_m, data_m, bss_m, ext_m, head(res), tail(res), tc_r15_p, win64_p)
             }
             47 => {
                 panic!("{}", concat("xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: ", (nth(1, ins)).to_string()));

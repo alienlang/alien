@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1714,6 +1714,107 @@ func xaAirOptStFfiCapIsolatedP() any {
 	)
 }
 
+// W8A regression: `xa-air-opt-h-fn-slot-fix-build` proves every slot fix for a mv helper whose only `ret`
+// returns fixnum-fitting `imm-i` operands (soundness positive); a mixed-ret helper where one slot returns
+// `nil` leaves that slot unproven (soundness negative).
+// local
+func xaAirOptStW8aFnFixMapP() any {
+	src := alCat("(air-module w8a_fix ", "(func mv_fix ((x i64)) -> (val val) ", "(block entry ((x i64)) (ret (i 1) (i 2)))) ", "(func mv_mix ((x i64)) -> (val val) ", "(block entry ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0)) ", "(block t0 () (ret (i 3) (i 4))) ", "(block f0 () (ret (i 5) nil))))")
+	p := xaAirParseStr(src)
+	mod := func() any { if alTruthy(xaAirErrP(p)) { return nil }; return alTail(p) }()
+	funcs := func() any { if (mod == nil) { return nil }; return xaAirModFuncs(mod) }()
+	fm := func() any { if (funcs == nil) { return map[any]any{} }; return xaAirOptHFnSlotFixBuild(funcs) }()
+	fixBs := alGet(fm, "mv_fix")
+	mixBs := alGet(fm, "mv_mix")
+	csrc := alCat("(air-module w8a_chain ", "(func f0 ((x i64)) -> (val val) (block e ((x i64)) (= (c b1) (l.eq x (i 0))) (br c t0 f0b)) (block t0 () (ret (i 1) (i 2))) (block f0b () (tailcall (sym f1) x))) ", "(func f1 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f2) x))) ", "(func f2 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f3) x))) ", "(func f3 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f4) x))) ", "(func f4 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f5) x))) ", "(func f5 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f6) x))) ", "(func f6 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f7) x))) ", "(func f7 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f8) x))) ", "(func f8 ((x i64)) -> (val val) (block e ((x i64)) (tailcall (sym f9) x))) ", "(func f9 ((x i64)) -> (val val) (block e ((x i64)) (ret (i 1) nil))))")
+	cp := xaAirParseStr(csrc)
+	cfm := func() any { if alTruthy(xaAirErrP(cp)) { return nil }; return xaAirOptHFnSlotFixBuild(xaAirModFuncs(alTail(cp))) }()
+	f0Bs := func() any { if (cfm == nil) { return []any{true, true} }; return alGet(cfm, "f0") }()
+	return ((!(fixBs == nil)) &&
+		(!(mixBs == nil)) &&
+		alEqual(fixBs, []any{true, true}) &&
+		alEqual(mixBs, []any{true, nil}) &&
+		((f0Bs == nil) || (!(alTruthy(nth(1, f0Bs))))))
+}
+
+// W8A regression: `xa-air-opt-l-sbpos-init-fix-v-params` seeds entry fix-v from (facts fix) params.
+// local
+func xaAirOptStW8aInitFixVP() any {
+	m := xaAirOptLSbposInitFixVParams(
+		[]any{
+			[]any{"p", alSym("i64"), []any{"fix"}},
+			[]any{"q", alSym("i64")},
+			[]any{"r", alSym("val"), []any{"kind", "vec"}},
+		},
+		map[any]any{},
+	)
+	return ((alLen(m) == 1) && alHas(m, "p"))
+}
+
+// W8A regression: new FFI builtins (`rt_ffi_scan_copy_json_str`, `rt_ffi_parse_i64_to`,
+// `rt_ffi_parse_f64_to`) propagate nz facts on their pointer slots (slots 0 and 3).
+// local
+func xaAirOptStW8aRtNzArgsP() any {
+	args := []any{
+		[]any{alSym("imm-sym"), "rt_ffi_scan_copy_json_str"},
+		[]any{alSym("var"), "p"},
+		[]any{alSym("var"), "i"},
+		[]any{alSym("var"), "n"},
+		[]any{alSym("var"), "dst"},
+		[]any{alSym("var"), "cap"},
+		[]any{alSym("var"), "pos"},
+	}
+	m := xaAirOptLSbposRtNzArgs("rt_ffi_scan_copy_json_str", args, map[any]any{}, map[any]any{})
+	args2 := []any{
+		[]any{alSym("imm-sym"), "rt_ffi_parse_i64_to"},
+		[]any{alSym("var"), "src"},
+		[]any{alSym("var"), "i"},
+		[]any{alSym("var"), "n"},
+		[]any{alSym("var"), "out"},
+		[]any{alSym("var"), "neg"},
+	}
+	m2 := xaAirOptLSbposRtNzArgs("rt_ffi_parse_i64_to", args2, map[any]any{}, map[any]any{})
+	args3 := []any{
+		[]any{alSym("imm-sym"), "rt_ffi_parse_f64_to"},
+		[]any{alSym("var"), "src"},
+		[]any{alSym("var"), "i"},
+		[]any{alSym("var"), "n"},
+		[]any{alSym("var"), "out"},
+		[]any{alSym("var"), "neg"},
+	}
+	m3 := xaAirOptLSbposRtNzArgs("rt_ffi_parse_f64_to", args3, map[any]any{}, map[any]any{})
+	return (alHas(m, "p") &&
+		alHas(m, "dst") &&
+		(alLen(m) == 2) &&
+		alHas(m2, "src") &&
+		alHas(m2, "out") &&
+		(alLen(m2) == 2) &&
+		alHas(m3, "src") &&
+		alHas(m3, "out") &&
+		(alLen(m3) == 2))
+}
+
+// W8A regression: the `l.gt > 0` guard on a `(p i64)` param with `(facts fix)` folds to a b1 constant after
+// a gated FFI runtime call, because init-fix-v is now seeded from parameter facts.
+// local
+func xaAirOptStW8aSbposParamFoldP() any {
+	src := alCat("(air-module w8a_fold ", "(func f ((p i64 fix) (lo i64) (hi i64)) -> (i64) ", "(attrs (effects read write alloc move hp trap div sync) (caps ffi)) ", "(block entry ((p i64 fix) (lo i64) (hi i64)) ", "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) ", "(= (s b1) (l.eq sb (i 2))) (br s cold fast)) ", "(block fast () (= (r0 val) (call.rt (sym rt_ffi_skip_json_ws) p lo hi) (cap ffi)) ", "(= (pb i64) (l.val.bits p)) (= (gt b1) (l.gt pb (i 0))) (br gt use cold)) ", "(block use () (ret (i 1))) (block cold () (ret (i 0)))))")
+	p := xaAirParseStr(src)
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.gt") == 0),
+				func() any {
+					return alHead(xaAirVerifyModOpts(alTail(r), true))
+				},
+			)
+		},
+	)
+}
+
 // Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 // local
 func xaAirOptStFfiMvChecks() any {
@@ -1772,6 +1873,10 @@ func xaAirOptStFfiMvChecks() any {
 			xaAirOptStMvInlineP("val val val", "(r val) (s val)", "", 1),
 			"inline-arity-mismatch",
 		),
+		xaAirOptStCheck(xaAirOptStW8aFnFixMapP(), "w8a-fn-slot-fix-map"),
+		xaAirOptStCheck(xaAirOptStW8aInitFixVP(), "w8a-init-fix-v-params"),
+		xaAirOptStCheck(xaAirOptStW8aRtNzArgsP(), "w8a-rt-nz-args-new-ffi"),
+		xaAirOptStCheck(xaAirOptStW8aSbposParamFoldP(), "w8a-sbpos-param-fix-fold"),
 	}
 }
 

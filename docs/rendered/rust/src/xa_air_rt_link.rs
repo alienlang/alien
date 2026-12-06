@@ -1270,11 +1270,14 @@ pub fn xa_air_rt_pal_data_label_set(ds: Val, m: Val) -> Val {
     }
 }
 
-/// Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+/// Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) or FFI table (`rt_d_pow10_16`).
 pub fn xa_air_rt_pal_ffi_str_p(nm: Val) -> Val {
     (
-        (nm.len() >= 9) &&
-        ((&nm[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_d_ffi_")
+        (
+            (nm.len() >= 9) &&
+            ((&nm[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_d_ffi_")
+        ) ||
+        (nm == "rt_d_pow10_16")
     )
 }
 

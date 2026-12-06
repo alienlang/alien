@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3819,23 +3819,218 @@ func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBnam
 	}
 }
 
-// Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls.
-func xaAirOptHInlinePostParams(dsts any, facts any, acc any) any {
+// Operand is provably "fix"-tagged: fixnum-fitting `imm-i`, or SSA `var` whose valtbl facts carry "fix".
+func xaAirOptHOpProvenFixP(opnd any, valtbl any) any {
+	tag := xaAirVOpTag(opnd)
+	if alEq(tag, alSym("imm-i")) {
+		v := xaAirVOpArg1(opnd)
+		return alAnd(
+			numberp(v),
+			func() any {
+				return alAnd((!f64p(v)), func() any { return xaAirLFixnumFits(v) })
+			},
+		)
+	} else if alEq(tag, alSym("var")) {
+		return xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(opnd), valtbl), "fix")
+	} else {
+		return nil
+	}
+}
+
+// Builds a list of n booleans, all `v` (v=t seeds GFP all-true, v=nil marks unprovable exits).
+func xaAirOptHMkbs(n any, v any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaAirOptHMkbs(alWrap((n - 1)), v, alCons(v, acc))
+	}
+}
+
+// Pairwise-AND of two equal-length boolean lists.
+func xaAirOptHAndBools(xs any, ys any, acc any) any {
+	if ((xs == nil) || (ys == nil)) {
+		return reverse(acc)
+	} else {
+		return xaAirOptHAndBools(
+			alTail(xs),
+			alTail(ys),
+			alCons(alAnd(alHead(xs), func() any { return alHead(ys) }), acc),
+		)
+	}
+}
+
+// Per-slot fix booleans for a `ret` operand list; args shorter than nrets fill with nil.
+func xaAirOptHRetArgsFix(args any, valtbl any, i any, nrets any, acc any) any {
+	if (i >= nrets) {
+		return reverse(acc)
+	} else {
+		a := func() any { if (i < xaListLen(args)) { return nth(i, args) }; return nil }()
+		return xaAirOptHRetArgsFix(
+			args,
+			valtbl,
+			alWrap((i + 1)),
+			nrets,
+			alCons(alAnd((!(a == nil)), func() any { return xaAirOptHOpProvenFixP(a, valtbl) }), acc),
+		)
+	}
+}
+
+// Per-slot fix booleans for one exit (`ret` or direct `tailcall`/`tailcall.u`); nil if target unprovable.
+func xaAirOptHRetSlotFix(term any, valtbl any, fnFixMap any, nrets any) any {
+	op := alStr(xaAirTermOp(term))
+	args := xaAirTermArgs(term)
+	if alEqual(op, "ret") {
+		return xaAirOptHRetArgsFix(args, valtbl, 0, nrets, nil)
+	} else if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u")) {
+		cn := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args))) }; return nil }()
+		entry := func() any { if (cn == nil) { return nil }; return alGet(fnFixMap, cn) }()
+		if ((!(entry == nil)) && (xaListLen(entry) == nrets)) {
+			return entry
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Visits every block of one function AND-ing per-slot fix contributions across all exits. Internal
+// terminators (jump/br/switch/null) contribute nothing; unknown exits (tailcall.clo etc.) force all-false.
+func xaAirOptHFnSlotFixVisitBlks(blocks any, b any, nb any, valtbl any, fnFixMap any, nrets any, acc any) any {
+	if (b >= nb) {
+		if (acc == nil) {
+			return xaAirOptHMkbs(nrets, nil, nil)
+		} else {
+			return acc
+		}
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		op := func() any { if (term == nil) { return nil }; return alStr(xaAirTermOp(term)) }()
+		if ((op == nil) || alEqual(op, "jump") || alEqual(op, "br") || alEqual(op, "switch")) {
+			return xaAirOptHFnSlotFixVisitBlks(blocks, alWrap((b + 1)), nb, valtbl, fnFixMap, nrets, acc)
+		} else if (alEqual(op, "ret") || alEqual(op, "tailcall") || alEqual(op, "tailcall.u")) {
+			this := xaAirOptHRetSlotFix(term, valtbl, fnFixMap, nrets)
+			this2 := func() any { if (this == nil) { return xaAirOptHMkbs(nrets, nil, nil) }; return this }()
+			nacc := func() any { if (acc == nil) { return this2 }; return xaAirOptHAndBools(acc, this2, nil) }()
+			return xaAirOptHFnSlotFixVisitBlks(blocks, alWrap((b + 1)), nb, valtbl, fnFixMap, nrets, nacc)
+		} else {
+			return xaAirOptHMkbs(nrets, nil, nil)
+		}
+	}
+}
+
+// Seeds GFP with all-true booleans for every local fn with at least one return.
+func xaAirOptHFnSlotFixInit(funcs any, acc any) any {
+	if (funcs == nil) {
+		return acc
+	} else {
+		fn := alHead(funcs)
+		nrets := xaListLen(xaAirFnRets(fn))
+		return xaAirOptHFnSlotFixInit(
+			alTail(funcs),
+			func() any { if (nrets <= 0) { return acc }; return alPut(acc, xaAirFnName(fn), xaAirOptHMkbs(nrets, true, nil)) }(),
+		)
+	}
+}
+
+// One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
+func xaAirOptHFnSlotFixIter(funcs any, acc any, chg any, prevMap any) any {
+	if (funcs == nil) {
+		return alCons(acc, chg)
+	} else {
+		fn := alHead(funcs)
+		nrets := xaListLen(xaAirFnRets(fn))
+		if (nrets <= 0) {
+			return xaAirOptHFnSlotFixIter(alTail(funcs), acc, chg, prevMap)
+		} else {
+			bs := xaAirOptHFnSlotFixVisitBlks(
+				xaAirFnBlocks(fn),
+				0,
+				alLen(xaAirFnBlocks(fn)),
+				xaAirFnValtbl(fn),
+				prevMap,
+				nrets,
+				nil,
+			)
+			name := xaAirFnName(fn)
+			diff := (!(alEqual(alGet(prevMap, name), bs)))
+			return xaAirOptHFnSlotFixIter(
+				alTail(funcs),
+				alPut(acc, name, bs),
+				alOr(chg, func() any { return diff }),
+				prevMap,
+			)
+		}
+	}
+}
+
+// Bounded (<=8 sweeps) GFP of `fn-name -> (list bool_0 ...)`; AND across every returning exit so a slot's
+// bool goes from t to nil as soon as any ret returns a non-proven-fix value or any tailcall targets a
+// function whose matching slot is not proven fix.
+func xaAirOptHFnSlotFixFp(funcs any, prev any, iter any, maxi any) any {
+	if (iter >= maxi) {
+		return map[any]any{}
+	} else {
+		r := xaAirOptHFnSlotFixIter(funcs, map[any]any{}, nil, prev)
+		if (!alTruthy(alTail(r))) {
+			return alHead(r)
+		} else {
+			return xaAirOptHFnSlotFixFp(funcs, alHead(r), alWrap((iter + 1)), maxi)
+		}
+	}
+}
+
+// Public builder: returns the converged fn-slot-fix-map keyed by local fn name.
+func xaAirOptHFnSlotFixBuild(funcs any) any {
+	return xaAirOptHFnSlotFixFp(funcs, xaAirOptHFnSlotFixInit(funcs, map[any]any{}), 0, 8)
+}
+
+// Translates per-slot fix booleans into a list of facts lists; each slot is `("fix")` when proven, else nil.
+func xaAirOptHInlineMvSlotFacts(fixBs any, dsts any, acc any) any {
+	if (dsts == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptHInlineMvSlotFacts(
+			func() any { if pairp(fixBs) { return alTail(fixBs) }; return nil }(),
+			alTail(dsts),
+			alCons(func() any { if (pairp(fixBs) && alTruthy(alHead(fixBs))) { return []any{"fix"} }; return nil }(), acc),
+		)
+	}
+}
+
+// Per-slot facts list for continuation params: scalar calls keep instr facts on the single dst;
+// multi-value calls consult `fn-fix-m` so proven-fix return slots retain their refinement across inlining.
+func xaAirOptHInlinePostSlotFacts(dsts any, calleeName any, fnFixM any, scalarFacts any) any {
+	if (dsts == nil) {
+		return nil
+	} else if (alTail(dsts) == nil) {
+		return []any{scalarFacts}
+	} else {
+		return xaAirOptHInlineMvSlotFacts(alGet(fnFixM, calleeName), dsts, nil)
+	}
+}
+
+// Makes one continuation parameter per call result; `per-slot-facts` lists the facts attached to each dst in
+// order. Scalar calls use the instruction's full fact list; multi-value calls use per-slot fix bits from
+// `fn-fix-m` so proven-fix return slots retain their refinement across the inlined boundary.
+func xaAirOptHInlinePostParams(dsts any, perSlotFacts any, acc any) any {
 	if (dsts == nil) {
 		return reverse(acc)
 	} else {
 		d0 := alHead(dsts)
+		sf := func() any { if pairp(perSlotFacts) { return alHead(perSlotFacts) }; return nil }()
 		return xaAirOptHInlinePostParams(
 			alTail(dsts),
-			nil,
-			alCons([]any{xaAirVDstName(d0), xaAirVDstType(d0), facts}, acc),
+			func() any { if pairp(perSlotFacts) { return alTail(perSlotFacts) }; return nil }(),
+			alCons([]any{xaAirVDstName(d0), xaAirVDstType(d0), sf}, acc),
 		)
 	}
 }
 
 // Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
 // types and a caller growth budget of 360 for pure callees or 200 for impure ones.
-func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps any, candMap any, curBid any, curBname any, curBparams any, curBattrs any, origNb any, usedNames any, curVt any, cnt any, usedBnames any, bCnt any, nextBid any, retSubst any, added any, blksM any, extraBlksM any, acc any, chg any) any {
+func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps any, candMap any, fnFixM any, curBid any, curBname any, curBparams any, curBattrs any, origNb any, usedNames any, curVt any, cnt any, usedBnames any, bCnt any, nextBid any, retSubst any, added any, blksM any, extraBlksM any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
 			xaAirListToVec(reverse(acc)),
@@ -3892,6 +4087,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 				callerName,
 				callerCaps,
 				candMap,
+				fnFixM,
 				curBid,
 				curBname,
 				curBparams,
@@ -3956,6 +4152,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 					callerName,
 					callerCaps,
 					candMap,
+					fnFixM,
 					curBid,
 					curBname,
 					curBparams,
@@ -4001,6 +4198,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 					callerName,
 					callerCaps,
 					candMap,
+					fnFixM,
 					curBid,
 					curBname,
 					curBparams,
@@ -4065,7 +4263,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 				nextBid2 := alWrap((postBid + 1))
 				postParams := xaAirOptHInlinePostParams(
 					dsts,
-					func() any { if (alTail(dsts) == nil) { return xaAirInstFacts(ins) }; return nil }(),
+					xaAirOptHInlinePostSlotFacts(dsts, xaAirFnName(callee), fnFixM, xaAirInstFacts(ins)),
 					nil,
 				)
 				netAdded := alWrap((totCni + alWrap((bpEmit + cnb))))
@@ -4076,6 +4274,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 					callerName,
 					callerCaps,
 					candMap,
+					fnFixM,
 					postBid,
 					postBn,
 					postParams,
@@ -4100,7 +4299,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 }
 
 // Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks.
-func xaAirOptHInlineRpoLoop(rpo any, blocks any, origNb any, callerName any, callerCaps any, candMap any, usedNames any, curVt any, cnt any, usedBnames any, bCnt any, nextBid any, retSubst any, added any, blksM any, extraBlksM any) any {
+func xaAirOptHInlineRpoLoop(rpo any, blocks any, origNb any, callerName any, callerCaps any, candMap any, fnFixM any, usedNames any, curVt any, cnt any, usedBnames any, bCnt any, nextBid any, retSubst any, added any, blksM any, extraBlksM any) any {
 	if (rpo == nil) {
 		return []any{retSubst, blksM, extraBlksM, nextBid}
 	} else {
@@ -4114,6 +4313,7 @@ func xaAirOptHInlineRpoLoop(rpo any, blocks any, origNb any, callerName any, cal
 			callerName,
 			callerCaps,
 			candMap,
+			fnFixM,
 			b,
 			xaAirBlkName(blk),
 			xaAirBlkParams(blk),
@@ -4161,6 +4361,7 @@ func xaAirOptHInlineRpoLoop(rpo any, blocks any, origNb any, callerName any, cal
 			callerName,
 			callerCaps,
 			candMap,
+			fnFixM,
 			u1,
 			vt1,
 			cnt1,
@@ -4194,7 +4395,7 @@ func xaAirOptHInlineAppendExtra(b any, endB any, extraBlksM any, acc any) any {
 }
 
 // Runs bounded leaf and small-DAG AIR-H inlining on one caller function and rebuilds metadata if modified.
-func xaAirOptHInlineFn(fn any, candMap any) any {
+func xaAirOptHInlineFn(fn any, candMap any, fnFixM any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
 	if (nb <= 0) {
@@ -4226,6 +4427,7 @@ func xaAirOptHInlineFn(fn any, candMap any) any {
 			xaAirFnName(fn),
 			callerCaps,
 			candMap,
+			fnFixM,
 			usedNames,
 			valtbl,
 			0,
@@ -4264,7 +4466,7 @@ func xaAirOptHInlineFn(fn any, candMap any) any {
 }
 
 // Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
-func xaAirOptHInlineFnsLoop(fns any, orig any, candMap any, acc any, chg any) any {
+func xaAirOptHInlineFnsLoop(fns any, orig any, candMap any, fnFixM any, acc any, chg any) any {
 	if (fns == nil) {
 		if alTruthy(chg) {
 			return reverse(acc)
@@ -4273,11 +4475,12 @@ func xaAirOptHInlineFnsLoop(fns any, orig any, candMap any, acc any, chg any) an
 		}
 	} else {
 		fn := alHead(fns)
-		nfn := xaAirOptHInlineFn(fn, candMap)
+		nfn := xaAirOptHInlineFn(fn, candMap, fnFixM)
 		return xaAirOptHInlineFnsLoop(
 			alTail(fns),
 			orig,
 			candMap,
+			fnFixM,
 			alCons(nfn, acc),
 			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
 		)
@@ -4503,17 +4706,19 @@ func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
 	} else {
 		devirtFns := xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, nil, nil)
 		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineBuildCands(devirtFns, dataKinds, map[any]any{}) }()
-		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, nil, nil)
+		fixM1 := xaAirOptHFnSlotFixBuild(devirtFns)
+		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, nil, nil)
 		if alEq(pass1, devirtFns) {
 			return pass1
 		} else {
 			candP1 := xaAirOptHInlineBuildCands(pass1, dataKinds, map[any]any{})
 			devirt2 := func() any { if (alLen(candP1) == 0) { return pass1 }; return xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, nil, nil) }()
 			candMap3 := func() any { if alEq(devirt2, pass1) { return candP1 }; return xaAirOptHInlineBuildCands(devirt2, dataKinds, map[any]any{}) }()
+			fixM2 := xaAirOptHFnSlotFixBuild(devirt2)
 			if (alLen(candMap3) == 0) {
 				return devirt2
 			} else {
-				return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, nil, nil)
+				return xaAirOptHInlineFnsLoop(devirt2, devirt2, candMap3, fixM2, nil, nil)
 			}
 		}
 	}

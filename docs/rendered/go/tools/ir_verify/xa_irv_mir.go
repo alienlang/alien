@@ -591,8 +591,8 @@ func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrS
 	} else {
 		op := alHead(ins)
 		alen := xavListLen(ins)
-		if ((!numberp(op)) || (op < 0) || (op > 179) || (op == 146) || (op == 147) || (op == 149)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..179: ", alStr(op))
+		if ((!numberp(op)) || (op < 0) || (op > 181) || (op == 146) || (op == 147) || (op == 149)) {
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..181: ", alStr(op))
 		} else if ((op == 177) || (op == 178)) {
 			if (!((alen == 2) && alTruthy(xavRegOkP(nth(1, ins))))) {
 				return alCat(fnName, "@", alStr(idx), ": invalid FSGSBASE reg operand in op ", alStr(op))
@@ -735,7 +735,8 @@ func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrS
 			(op == 158) ||
 			(op == 159) ||
 			(op == 160) ||
-			(op == 179)) {
+			(op == 179) ||
+			(op == 181)) {
 			if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins)))) {
 				return nil
 			} else {
@@ -800,6 +801,14 @@ func xavAmirCheckInstLabels(ins []any, fnName string, idx int64, localLbls XaiSt
 			return alCat(fnName, "@", alStr(idx), ": rip-relative reference to another function's internal code label: ", alStr(nth(2, ins)))
 		} else if (!(alTruthy(xavAmirLripLblOkP(nth(2, ins), localLbls, fnEntries, codeLbls)))) {
 			return alCat(fnName, "@", alStr(idx), ": forbidden lea-rip of a label outside the user code and static data namespaces: ", alStr(nth(2, ins)))
+		} else {
+			return nil
+		}
+	} else if (op == 180) {
+		if (!((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavLblOperandOkP(nth(2, ins))))) {
+			return alCat(fnName, "@", alStr(idx), ": invalid movdqu-xrip operand in op 180")
+		} else if (!(alTruthy(xavAmirStaticObjLblP(nth(2, ins), codeLbls)))) {
+			return alCat(fnName, "@", alStr(idx), ": forbidden movdqu-xrip of a non-static-data label: ", alStr(nth(2, ins)))
 		} else {
 			return nil
 		}

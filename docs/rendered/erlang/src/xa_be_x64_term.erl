@@ -3938,8 +3938,8 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
             Op = al_car(Ins),
             case (not is_number(Op)) of
                 true -> al_cons(("non-integer opcode at #" ++ al_str(Idx)), Errs);
-                false -> case ((Op < 0) orelse (Op > 179) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
-                    true -> al_cons(("opcode out of range 0..179 at #" ++ al_str(Idx)), Errs);
+                false -> case ((Op < 0) orelse (Op > 181) orelse (Op =:= 146) orelse (Op =:= 147) orelse (Op =:= 149)) of
+                    true -> al_cons(("opcode out of range 0..181 at #" ++ al_str(Idx)), Errs);
                     false -> case ((Op =:= 177) orelse (Op =:= 178)) of
                         true -> case al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) of
                             true -> Errs;
@@ -3986,7 +3986,7 @@ xa_be_x64_chk_one_inst(Ins, Idx, Errs) ->
                                                     true -> Errs;
                                                     false -> al_cons(("invalid shift/rot imm operand at #" ++ al_str(Idx)), Errs)
                                                 end;
-                                                false -> case ((Op =:= 15) orelse (Op =:= 16)) of
+                                                false -> case ((Op =:= 15) orelse (Op =:= 16) orelse (Op =:= 180)) of
                                                     true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso (not al_null(al_nth(2, Ins)))) of
                                                         true -> Errs;
                                                         false -> al_cons(("invalid rip load operand at #" ++ al_str(Idx)), Errs)
@@ -4118,7 +4118,8 @@ xa_be_x64_chk_one_inst_ext(Ins, Op, Idx, Errs) ->
         (Op =:= 169) orelse
         (Op =:= 170) orelse
         (Op =:= 173) orelse
-        (Op =:= 179)) of
+        (Op =:= 179) orelse
+        (Op =:= 181)) of
         true -> case (al_truthy(xa_be_x64_chk_reg_p(al_nth(1, Ins))) andalso
             al_truthy(xa_be_x64_chk_reg_p(al_nth(2, Ins)))) of
             true -> Errs;

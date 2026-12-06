@@ -34,6 +34,20 @@
 (def xa-air-rt-pal-concat (groups)
   (reverse (xa-air-rt-pal-concat-rev groups nil)))
 
+;; Extract k little-endian bytes from an unsigned 64-bit integer for static table emission.
+(def- xa-air-rt-pal-u64-bytes (v k acc)
+  (if (<= k 0)
+    (reverse acc)
+    (let ((q (/ v 256)))
+      (xa-air-rt-pal-u64-bytes q (- k 1) (cons (- v (* q 256)) acc)))))
+
+;; Flatten a list of 64-bit unsigned words into contiguous little-endian raw bytes.
+(def- xa-air-rt-pal-u64s-bytes (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((bs (xa-air-rt-pal-u64-bytes (car xs) 8 nil)))
+      (xa-air-rt-pal-u64s-bytes (cdr xs) (xa-rev-prepend bs acc)))))
+
 ;; Return static AIR data declarations for tracked perm slabs, --lib lifecycle and library-thread state, the Darwin
 ;; futex table, and FFI errors. Static zero-libc ELF builds never reference (or emit) the non-string PAL globals.
 (def xa-air-rt-pal-data ()
@@ -62,6 +76,13 @@
     (list 'data "rt_d_ffi_oob" "string" "FFI: length or capacity out of bounds\n")
     (list 'data "rt_d_ffi_not_u8v_or_str" "string" "FFI: expected u8-vec or str\n")
     (list 'data "rt_d_ffi_ptr_ovf" "string" "FFI: pointer arithmetic overflow\n")
+    (list 'data "rt_d_pow10_16" "raw"
+      (xa-air-rt-pal-u64s-bytes
+        '(4607182418800017408 4621819117588971520 4636737291354636288 4652007308841189376
+          4666723172467343360 4681608360884174848 4696837146684686336 4711630319722168320
+          4726483295884279808 4741671816366391296 4756540486875873280 4771362005757984768
+          4786511204640096256 4801453603149578240 4816244402031689728 4831355200913801216)
+        nil))
     (list 'data "rt_d_lib_init_fail" "string" "alien_lib_init: initialization failed")
     (list 'data "rt_d_lib_init_reent" "string" "alien_lib_init: re-entrant call during library initialization")
     (list 'data "rt_d_lib_attach_fail" "string" "alien_lib: thread TC attach failed")
