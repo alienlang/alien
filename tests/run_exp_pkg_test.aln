@@ -3327,7 +3327,10 @@
     (run-caps-a64 repo-dir alien tmp-dir "exp_peg_hostile" "tests/exp_peg_hostile_test.aln" "io,fs-ro,try")
     (run-modes repo-dir alien "exp_peg_r74 literal steps, rendering budget, name caps --strict-types --caps try"
       "tests/exp_peg_r74_regress_test.aln" (list "--strict-types" "--caps" "try") "PEG_R74_OK ALL_TESTS_PASSED" (all-modes))
-    (run-caps-a64 repo-dir alien tmp-dir "exp_peg_r74" "tests/exp_peg_r74_regress_test.aln" "try")))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_peg_r74" "tests/exp_peg_r74_regress_test.aln" "try")
+    (run-modes repo-dir alien "exp_peg_r76 UTF-8-safe quote clipping, missing-arrow quote, literal step overrun --strict-types --caps try"
+      "tests/exp_peg_r76_regress_test.aln" (list "--strict-types" "--caps" "try") "PEG_R76_OK ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_peg_r76" "tests/exp_peg_r76_regress_test.aln" "try")))
 
 ;; Bound the pure edge process externally. GNU time adds peak RSS without giving the test filesystem caps.
 (def- run-physics2d-edges ((repo-dir str) (alien str) (tmp-dir str) (flags (list str)) (tally (pair i64 i64)))

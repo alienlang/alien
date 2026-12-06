@@ -153,9 +153,14 @@
   ;; Longest rule or capture name a grammar may define (bounds the per-node name bytes of every AST walk).
   (def max-name-bytes () -> i64 256)
 
+  ;; Moves cut k back over at most left bytes while byte k continues a UTF-8 sequence (10xxxxxx).
+  (def- utf8-cut ((s str) (k i64) (left i64)) -> i64
+    (if (and (fx> left 0) (fx= (fxand (byte s k) 192) 128)) (utf8-cut s (fx- k 1) (fx- left 1)) k))
+
   ;; Clips caller text quoted in a diagnostic to 256 bytes plus "...", so no message can reach the 64 MiB string limit.
+  ;; The cut never splits a UTF-8 code point (it backs off up to 3 continuation bytes), so valid UTF-8 stays valid.
   (def clip-quote ((s str)) -> str
-    (if (fx<= (len s) (max-name-bytes)) s (cat (sub s 0 (max-name-bytes)) "...")))
+    (if (fx<= (len s) (max-name-bytes)) s (cat (sub s 0 (utf8-cut s (max-name-bytes) 3)) "...")))
 
   ;; Default resource limits safe for untrusted grammars and inputs.
   (def default-peg-limits () -> PegLimits
@@ -713,7 +718,7 @@
               (rname (sub s i j))
               (k (skip-ws s j n)))
          (if (not (and (fx< (fx+ k 1) n) (fx= (byte s k) 60) (fx= (byte s (fx+ k 1)) 45)))
-           (r/Err (syntax-err s k (cat "expected '<-' after rule name '" rname "'")))
+           (r/Err (syntax-err s k (cat "expected '<-' after rule name '" (clip-quote rname) "'")))
            (let ((body-i (skip-ws s (fx+ k 2) n)))
              (match (parse-choice s body-i n 0 nodes (peglimits-max-expr-nodes lim))
                ((PrErr msg) (r/Err msg))
