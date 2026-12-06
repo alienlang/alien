@@ -12,6 +12,8 @@
 (import exp.arrow_ipc_write :as w)
 (import exp.arrow_ipc_dump :as d)
 (import exp.arrow_ipc_lz4 :as z4)
+(import exp.arrow_ipc_concat :as cc)
+(import exp.lz4 :as lz4)
 (import exp.flatbuffers :as fb)
 (import result :as r)
 
@@ -267,6 +269,93 @@
 ;; Reports a case that traps raises itself.
 (def- report ((name str) (ok bool)) -> bool !io (if ok t (progn (print (cat "FAIL " name)) nil)))
 
+;; Little-endian 16-bit encoding helper for hand-crafted FlatBuffers test buffers.
+(def- u16-le ((x i64)) -> str (sub (bytes-u32 x) 0 2))
+
+;; R55 FlatBuffers hardening: reject root offset < 4, vtable/table overlap, follow offset < 4,
+;; misaligned tables/scalars/vectors/strings, non-positive vector width and non-table finish roots.
+(def- r55-fb-hardening? () -> bool
+  (let* ((root-ov (cat (bytes-u32 3) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                       (rep (bytes-byte 0) 252) (u16-le 4) (u16-le 4)))
+         (vt-ov (cat (bytes-u32 4) (bytes-u32 4294967292) (u16-le 4) (u16-le 8)))
+         (fol-short (cat (bytes-u32 12) (u16-le 6) (u16-le 8) (u16-le 4) (u16-le 0) (bytes-u32 8) (bytes-u32 2) (bytes-u32 0)))
+         (bad-align (cat (bytes-u32 12) (u16-le 6) (u16-le 10) (u16-le 5) (u16-le 0) (bytes-u32 8) (rep (bytes-byte 0) 8)))
+         (good (cat (bytes-u32 12) (u16-le 6) (u16-le 8) (u16-le 4) (u16-le 0) (bytes-u32 8) (bytes-u32 4) (bytes-u32 0))))
+    (and (r/err-p (fb/root root-ov 0 (len root-ov)))
+         (r/err-p (fb/root vt-ov 0 (len vt-ov)))
+         (match (fb/root fol-short 0 (len fol-short)) ((r/Ok t0) (r/err-p (fb/get-vector t0 0 1))) (_ nil))
+         (match (fb/root bad-align 0 (len bad-align)) ((r/Ok t0) (r/err-p (fb/get-i32 t0 0 0))) (_ nil))
+         (match (fb/root good 0 (len good))
+           ((r/Ok t0) (and (r/err-p (fb/get-vector t0 0 -1)) (r/err-p (fb/get-vector t0 0 0)) (r/err-p (fb/get-vector t0 5 -1))))
+           (_ nil))
+         (r/err-p (fb/finish (fb/string-obj "not-a-table")))
+         (r/err-p (fb/finish (fb/vec-i32 (list 1 2)))))))
+
+;; R55 Arrow IPC reader hardening: dictionary-encoded Null validity check and valid? parity,
+;; validity Buffer bounds/alignment checked when null_count=0, and non-zero Schema bodyLength refused.
+(def- r55-arrow-read-hardening? () -> bool
+  (let* ((dn (m/make-field "dn" t (m/TNull) (m/make-dictenc 0 (m/TInt 8 t) nil) (vec) nil))
+         (sf-dn (schema-frame (list dn)))
+         (df-dn (frame 2 (m/dictionary-batch-fb 0 (rb-fb 1 (list (cons 1 1)) nil -1) nil) ""))
+         (rb-crash (rb-frame 8 (list (cons 8 4)) (list (cons 8 0) (cons 0 8)) -1 (bytes-u64 0)))
+         (rb-ok (rb-frame 2 (list (cons 2 0)) (list (cons 0 0) (cons 0 8)) -1 (bytes-u64 0)))
+         (fi (list (fld "x" (m/TInt 64 t) nil)))
+         (sf-bad-body (frame 1 (m/schema-fb (m/make-schema (apply vec fi) nil)) "JUNKJUNK"))
+         (rb-oob-val (rb-frame 1 (list (cons 1 0)) (list (cons 999999 999999) (cons 0 8)) -1 (bytes-u64 42)))
+         (rb-unal-val (rb-frame 1 (list (cons 1 0)) (list (cons 3 1) (cons 0 8)) -1 (bytes-u64 42)))
+         (rb-neg-val (rb-frame 1 (list (cons 1 0)) (list (cons -5 8) (cons 0 8)) -1 (bytes-u64 42))))
+    (and (refused? (cat sf-dn df-dn rb-crash))
+         (match (a/read-ipc (cat sf-dn df-dn rb-ok (eos)))
+           ((r/Ok tb)
+            (let ((col (at (m/batch-columns (car (a/table-batches tb))) 0)))
+              (and (a/valid? col 0) (fx= (a/dict-index col 0) 0))))
+           (_ nil))
+         (refused? (cat sf-bad-body (eos)))
+         (refused? (stream fi (list rb-oob-val)))
+         (refused? (stream fi (list rb-unal-val)))
+         (refused? (stream fi (list rb-neg-val))))))
+
+;; R55 Arrow concat & builder hardening: empty utf8 chunks with 0-byte offsets concatenate cleanly,
+;; plain+dict mixes fail in both orders, dict-array rejects mismatched chunks, and >64 MiB buffers fail cleanly.
+(def- r55-concat-and-builders? () -> bool
+  (let* ((empty-u (m/make-array (m/TUtf8) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))
+         (nonempty-u (arr (w/binary-array (m/TUtf8) (list "hi") nil)))
+         (int-c (arr (w/int-array (m/TInt 32 t) (list 1) nil)))
+         (dict-c (arr (w/dict-array 1 (m/TInt 8 t) (list 0) nil (list nonempty-u)))))
+    (and (match (cc/concat-chunks (vec empty-u nonempty-u))
+           ((r/Ok res) (and (fx= (m/array-length res) 1) (equal (a/bytes-at res 0) "hi")))
+           (_ nil))
+         (r/err-p (cc/concat-chunks (vec nonempty-u dict-c)))
+         (r/err-p (cc/concat-chunks (vec dict-c nonempty-u)))
+         (r/err-p (w/dict-array 0 (m/TInt 8 t) (list 0 1) nil (list nonempty-u int-c)))
+         (r/err-p (w/int-array-vec (m/TInt 64 t) (i64-vec-make 8388609 0) nil)))))
+
+;; Deterministic xorshift byte stream for LZ4 edge-case tests.
+(def- lz4-prng ((n i64) (seed i64) (b !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str b)
+    (let* ((s1 (fxand (fxxor seed (fxshl seed 13)) 2147483647))
+           (s2 (fxxor s1 (fxshr s1 17)))
+           (s3 (fxand (fxxor s2 (fxshl s2 5)) 2147483647)))
+      (lz4-prng (fx- n 1) s3 (strbuf-push-byte! b (fxand s3 255))))))
+
+;; Round-trips raw through exp.arrow_ipc_lz4 fast-block and frame against exp.lz4 decoders.
+(def- lz4-rt? ((raw str)) -> bool
+  (and (match (lz4/block-decompress (z4/fast-block raw)) ((r/Ok x) (equal x raw)) (_ nil))
+       (match (z4/frame raw) ((r/Ok f) (match (lz4/frame-decompress f) ((r/Ok x) (equal x raw)) (_ nil))) (_ nil))))
+
+;; R55 LZ4 encoder boundary checks: 0..64 B, 64 KiB random, all-zero runs, and exact offsets 1, 65535 and 65536.
+(def- r55-lz4-edges? () -> bool
+  (let* ((pat "ABCDEFGHIJKLMNOP")
+         (tail "0123456789XY")
+         (off65535 (cat pat (lz4-prng 65519 1337 (strbuf-new 65519)) pat tail))
+         (off65536 (cat pat (lz4-prng 65520 1337 (strbuf-new 65520)) pat tail)))
+    (and (lz4-rt? "") (lz4-rt? "a") (lz4-rt? (lz4-prng 12 7 (strbuf-new 12)))
+         (lz4-rt? (lz4-prng 13 9 (strbuf-new 13))) (lz4-rt? (lz4-prng 64 11 (strbuf-new 64)))
+         (lz4-rt? (lz4-prng 65536 99991 (strbuf-new 65536)))
+         (lz4-rt? (rep (bytes-byte 0) 65536))
+         (lz4-rt? (cat (rep "A" 40) tail))
+         (lz4-rt? off65535) (lz4-rt? off65536))))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -279,7 +368,11 @@
                               (cons "M1 null counts" (lambda () (null-count?)))
                               (cons "M4 footer blocks" (lambda () (footer-blocks?)))
                               (cons "LOW FlatBuffers struct size and NUL" (lambda () (fb-notes?)))
-                              (cons "LOW half rounding" (lambda () (half-rounding?))))
+                              (cons "LOW half rounding" (lambda () (half-rounding?)))
+                              (cons "R55 FlatBuffers overlap/alignment/width/root" (lambda () (r55-fb-hardening?)))
+                              (cons "R55 Arrow dict-Null/validity-bounds/schema-body" (lambda () (r55-arrow-read-hardening?)))
+                              (cons "R55 Arrow concat/builders/64MiB cap" (lambda () (r55-concat-and-builders?)))
+                              (cons "R55 LZ4 encoder offsets and boundaries" (lambda () (r55-lz4-edges?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))

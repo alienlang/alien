@@ -79,15 +79,19 @@
   (def- push-offsets ((o m/Buf) (i i64) (hi i64) (ow i64) (delta i64) (b !strbuf)) -> !strbuf
     (if (fx> i hi) b (push-offsets o (fx+ i 1) hi ow delta (push-off! b (fx+ (rd/offset-at o i ow) delta) ow))))
 
-  ;; Rebased offsets after the leading 0: each range continues from the running base.
+  ;; Rebased offsets after the leading 0: each nonempty range continues from the running base (empty ranges with
+  ;; zero-length offset buffers emit no entries and are skipped without reading offsets).
   (def- rebased ((rs (list Rng)) (ow i64) (base i64) (b !strbuf)) -> str
     (if (null rs) (strbuf-to-str b)
-      (let* ((x (car rs)) (o (m/array-b1 (rng-a x))) (first (rd/offset-at o (rng-lo x) ow)) (last (rd/offset-at o (rng-hi x) ow)))
-        (rebased (cdr rs) ow (fx+ base (fx- last first)) (push-offsets o (fx+ (rng-lo x) 1) (rng-hi x) ow (fx- base first) b)))))
+      (let ((x (car rs)))
+        (if (fx= (rng-lo x) (rng-hi x)) (rebased (cdr rs) ow base b)
+          (let* ((o (m/array-b1 (rng-a x))) (first (rd/offset-at o (rng-lo x) ow)) (last (rd/offset-at o (rng-hi x) ow)))
+            (rebased (cdr rs) ow (fx+ base (fx- last first)) (push-offsets o (fx+ (rng-lo x) 1) (rng-hi x) ow (fx- base first) b)))))))
 
-  ;; The span [first, last) of child entries or value bytes that a range's offsets cover.
+  ;; The span [first, last) of child entries or value bytes that a range's offsets cover ((0 . 0) for an empty range).
   (def- span-of ((x Rng) (ow i64)) -> (pair i64 i64)
-    (let ((o (m/array-b1 (rng-a x)))) (cons (rd/offset-at o (rng-lo x) ow) (rd/offset-at o (rng-hi x) ow))))
+    (if (fx= (rng-lo x) (rng-hi x)) (cons 0 0)
+      (let ((o (m/array-b1 (rng-a x)))) (cons (rd/offset-at o (rng-lo x) ow) (rd/offset-at o (rng-hi x) ow)))))
 
   ;; Total length of the spans of ranges.
   (def- spans-len ((rs (list Rng)) (ow i64) (acc i64)) -> i64
@@ -126,31 +130,33 @@
   ;; True for the binary and utf8 types (offsets and value bytes, no child).
   (def- binary? ((ty m/DType)) -> bool (match ty ((m/TUtf8) t) ((m/TBinary) t) ((m/TLargeUtf8) t) ((m/TLargeBinary) t) (_ nil)))
 
-  ;; The longest dictionary among the ranges' arrays, nil when they are plain; an Err when ids or index types differ.
-  (def- latest-dict ((rs (list Rng)) (best (? m/Dict))) -> (r/Result (? m/Dict) str)
+  ;; The longest dictionary among the ranges' arrays, nil when all are plain; an Err when plain and dictionary
+  ;; arrays are mixed in either order or when ids or index types differ.
+  (def- latest-dict ((rs (list Rng)) (seen-plain bool) (best (? m/Dict))) -> (r/Result (? m/Dict) str)
     (if (null rs) (r/Ok best)
       (let ((d (m/array-dict (rng-a (car rs)))))
-        (cond ((null d) (if (null best) (latest-dict (cdr rs) best) (r/Err "arrow: cannot concatenate plain and dictionary-encoded arrays")))
-              ((null best) (latest-dict (cdr rs) d))
+        (cond ((null d) (if (null best) (latest-dict (cdr rs) t best) (r/Err "arrow: cannot concatenate plain and dictionary-encoded arrays")))
+              (seen-plain (r/Err "arrow: cannot concatenate plain and dictionary-encoded arrays"))
+              ((null best) (latest-dict (cdr rs) nil d))
               ((not (and (= (m/dict-id d) (m/dict-id best)) (equal (m/dict-index d) (m/dict-index best)))) (r/Err "arrow: cannot concatenate different dictionaries"))
-              (t (latest-dict (cdr rs) (if (fx> (len (m/dict-chunks d)) (len (m/dict-chunks best))) d best)))))))
+              (t (latest-dict (cdr rs) nil (if (fx> (len (m/dict-chunks d)) (len (m/dict-chunks best))) d best)))))))
 
   ;; Validates a concatenated array.
   (def- finish ((a m/Array)) -> (r/Result m/Array str) (ok-let ((_ok (rd/validate-array a))) (r/Ok a)))
 
   ;; Concatenates fixed-width values (w bytes each, possibly 0) or dictionary indices, refusing data past the cap.
   (def- concat-fixed ((rs (list Rng)) (ty m/DType) (n i64) (w i64) (d (? m/Dict))) -> (r/Result m/Array str)
-    (if (fx> (fx* n w) (cap)) (r/Err "arrow: concatenated buffer exceeds the 64 MiB string limit")
+    (if (and (fx> w 0) (fx> n (fx/ (cap) w))) (r/Err "arrow: concatenated buffer exceeds the 64 MiB string limit")
       (let ((v (validity-of rs n)))
-        (finish (m/make-array ty n (cdr v) (car v) (whole (fixed-bytes rs w (strbuf-new (fx+ 8 (fx* n w))))) (m/empty-buf) (vec) d)))))
+        (finish (m/make-array ty n (cdr v) (car v) (whole (fixed-bytes rs w (strbuf-new (fx* n w)))) (m/empty-buf) (vec) d)))))
 
   ;; Concatenates binary or list ranges: rebased offsets, then value bytes or the concatenated child.
   (def- concat-varlen ((rs (list Rng)) (ty m/DType) (n i64) (ow i64) (depth i64)) -> (r/Result m/Array str)
     (let ((span (spans-len rs ow 0)))
-      (if (or (fx> (fx* (fx+ n 1) ow) (cap)) (and (binary? ty) (fx> span (cap))) (and (fx= ow 4) (fx>= span 2147483648)))
+      (if (or (fx> (fx+ n 1) (fx/ (cap) ow)) (and (binary? ty) (fx> span (cap))) (and (fx= ow 4) (fx>= span 2147483648)))
         (r/Err "arrow: concatenated buffer exceeds its limit")
         (let ((v (validity-of rs n)) (offs (whole (rebased rs ow 0 (push-off! (strbuf-new (fx* (fx+ n 1) ow)) 0 ow)))))
-          (if (binary? ty) (finish (m/make-array ty n (cdr v) (car v) offs (whole (value-bytes rs ow (strbuf-new (fx+ 8 span)))) (vec) nil))
+          (if (binary? ty) (finish (m/make-array ty n (cdr v) (car v) offs (whole (value-bytes rs ow (strbuf-new span))) (vec) nil))
             (ok-let ((kid (concat (list-kids rs ow nil) (fx+ depth 1))))
               (finish (m/make-array ty n (cdr v) (car v) offs (m/empty-buf) (vec kid) nil))))))))
 
@@ -172,7 +178,7 @@
       (let ((n (total rs 0)) (ty (m/array-type (rng-a (car rs)))))
         (cond ((fx> depth 64) (r/Err "arrow: arrays nest too deeply to concatenate"))
               ((fx> n 33554431) (r/Err "arrow: concatenation exceeds the vector cap"))
-              (t (ok-let ((d (latest-dict rs nil)))
+              (t (ok-let ((d (latest-dict rs nil nil)))
                    (if (null d) (concat-typed rs ty n depth)
                      (match (m/dict-index d) ((m/TInt bits _s) (concat-fixed rs ty n (fxshr bits 3) d)) (_ (r/Err "arrow: invalid dictionary index type"))))))))))
 
