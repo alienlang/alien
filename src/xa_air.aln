@@ -535,7 +535,7 @@
         ((or (equal s "aarch64-linux") (equal s "arm64-linux") (equal s "aarch64"))
          (list "aarch64-linux" "aarch64" "linux" "elf64" "" 0 0
                (list "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")))
-        ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos"))
+        ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos") (equal s "aarch64-darwin"))
          (list "aarch64-apple-darwin" "aarch64" "darwin" "macho64" "_" 1 0
                (list "aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-ios") (equal s "arm64-ios"))
@@ -544,7 +544,7 @@
         ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-ios-sim"))
          (list "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 (xa-tgt-cap-deny-ios)
                (list "aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
-        ((or (equal s "aarch64-linux-android") (equal s "arm64-android") (equal s "android-arm64"))
+        ((or (equal s "aarch64-linux-android") (equal s "aarch64-android") (equal s "arm64-android") (equal s "android-arm64"))
          (list "aarch64-linux-android" "aarch64" "android" "elf64" "" 0 (xa-tgt-cap-deny-android)
                (list "aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")))
         ((or (equal s "x86-64-linux-android") (equal s "x86_64-linux-android") (equal s "android-x64"))

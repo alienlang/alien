@@ -6960,33 +6960,40 @@ def xa_air_rt_pal_ffi_leb128_read_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let*"),
+                sym("impl"),
                 [
-                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
-                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 0],
+                    sym("x86-64"),
                     [
-                        sym("progn"),
-                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        [
+                            [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                            [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 0],
+                            [
+                                sym("progn"),
+                                [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 1],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                sym("s"),
+                                sym("pos"),
+                                sym("end"),
+                                sym("out"),
+                                [sym("if"), [sym("=="), sym("zz"), 0], -1, -2]
+                            ]
+                        ]
                     ]
                 ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 1],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        sym("s"),
-                        sym("pos"),
-                        sym("end"),
-                        sym("out"),
-                        [sym("if"), [sym("=="), sym("zz"), 0], -1, -2]
-                    ]
-                ]
+                [sym("portable"), [sym("progn")]]
             ],
             [sym("if"), [sym(">="), sym("pos"), sym("end")], [sym("ret"), [sym("fix-word"), -8]]],
             [
@@ -7276,26 +7283,33 @@ def xa_air_rt_pal_ffi_leb128_read_routines():
                     ]
                 ],
                 [
-                    sym("if"),
+                    sym("impl"),
                     [
-                        sym("=="),
+                        sym("x86-64"),
                         [
-                            sym("load"),
-                            sym("i64"),
-                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [
+                                    sym("load"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                [sym("shr"), sym("ws"), 3],
+                                [sym("shr"), sym("wp"), 3],
+                                [sym("shr"), sym("we"), 3],
+                                [sym("+"), [sym("shr"), sym("wo"), 3], [sym("sar"), sym("wf"), 3]],
+                                -1
+                            ]
+                        ]
                     ],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        [sym("shr"), sym("ws"), 3],
-                        [sym("shr"), sym("wp"), 3],
-                        [sym("shr"), sym("we"), 3],
-                        [sym("+"), [sym("shr"), sym("wo"), 3], [sym("sar"), sym("wf"), 3]],
-                        -1
-                    ]
+                    [sym("portable"), [sym("progn")]]
                 ],
                 [
                     sym("tailcall"),
@@ -7370,26 +7384,33 @@ def xa_air_rt_pal_ffi_leb128_read_routines():
                     ]
                 ],
                 [
-                    sym("if"),
+                    sym("impl"),
                     [
-                        sym("=="),
+                        sym("x86-64"),
                         [
-                            sym("load"),
-                            sym("i64"),
-                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [
+                                    sym("load"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                [sym("shr"), sym("ws"), 3],
+                                [sym("shr"), sym("wp"), 3],
+                                [sym("shr"), sym("we"), 3],
+                                [sym("+"), [sym("shr"), sym("wo"), 3], [sym("sar"), sym("wf"), 3]],
+                                -2
+                            ]
+                        ]
                     ],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        [sym("shr"), sym("ws"), 3],
-                        [sym("shr"), sym("wp"), 3],
-                        [sym("shr"), sym("we"), 3],
-                        [sym("+"), [sym("shr"), sym("wo"), 3], [sym("sar"), sym("wf"), 3]],
-                        -2
-                    ]
+                    [sym("portable"), [sym("progn")]]
                 ],
                 [
                     sym("tailcall"),
@@ -7421,25 +7442,32 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let*"),
+                sym("impl"),
                 [
-                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
-                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 0],
+                    sym("x86-64"),
                     [
-                        sym("progn"),
-                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        [
+                            [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                            [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 0],
+                            [
+                                sym("progn"),
+                                [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 1],
+                            [sym("tailcall"), "rt_ffi_leb128_enc_bmi2", sym("u"), -1, sym("out"), sym("pos"), sym("cap")]
+                        ]
                     ]
                 ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 1],
-                    [sym("tailcall"), "rt_ffi_leb128_enc_bmi2", sym("u"), -1, sym("out"), sym("pos"), sym("cap")]
-                ]
+                [sym("portable"), [sym("progn")]]
             ],
             [sym("if"), [sym(">="), sym("pos"), sym("cap")], [sym("ret"), [sym("fix-word"), -8]]],
             [
@@ -7631,26 +7659,33 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
                     [sym("tailcall"), "rt_ffi_write_leb128_slow", sym("ov"), sym("pv"), sym("cv"), sym("vv"), 0]
                 ],
                 [
-                    sym("if"),
+                    sym("impl"),
                     [
-                        sym("=="),
+                        sym("x86-64"),
                         [
-                            sym("load"),
-                            sym("i64"),
-                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [
+                                    sym("load"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_enc_bmi2",
+                                [sym("shr"), sym("wv"), 3],
+                                -1,
+                                [sym("shr"), sym("wo"), 3],
+                                [sym("shr"), sym("wp"), 3],
+                                [sym("shr"), sym("wc"), 3]
+                            ]
+                        ]
                     ],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_enc_bmi2",
-                        [sym("shr"), sym("wv"), 3],
-                        -1,
-                        [sym("shr"), sym("wo"), 3],
-                        [sym("shr"), sym("wp"), 3],
-                        [sym("shr"), sym("wc"), 3]
-                    ]
+                    [sym("portable"), [sym("progn")]]
                 ],
                 [
                     sym("tailcall"),
@@ -7701,26 +7736,33 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
                     sym("let"),
                     [[sym("v"), sym("i64"), [sym("sar"), sym("wv"), 3]]],
                     [
-                        sym("if"),
+                        sym("impl"),
                         [
-                            sym("=="),
+                            sym("x86-64"),
                             [
-                                sym("load"),
-                                sym("i64"),
-                                [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                                0
-                            ],
-                            1
+                                sym("if"),
+                                [
+                                    sym("=="),
+                                    [
+                                        sym("load"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                        0
+                                    ],
+                                    1
+                                ],
+                                [
+                                    sym("tailcall"),
+                                    "rt_ffi_leb128_enc_bmi2",
+                                    sym("v"),
+                                    -2,
+                                    [sym("shr"), sym("wo"), 3],
+                                    [sym("shr"), sym("wp"), 3],
+                                    [sym("shr"), sym("wc"), 3]
+                                ]
+                            ]
                         ],
-                        [
-                            sym("tailcall"),
-                            "rt_ffi_leb128_enc_bmi2",
-                            sym("v"),
-                            -2,
-                            [sym("shr"), sym("wo"), 3],
-                            [sym("shr"), sym("wp"), 3],
-                            [sym("shr"), sym("wc"), 3]
-                        ]
+                        [sym("portable"), [sym("progn")]]
                     ],
                     [
                         sym("tailcall"),
@@ -7882,26 +7924,33 @@ def xa_air_rt_pal_ffi_leb128_write_routines():
                         ]
                     ],
                     [
-                        sym("if"),
+                        sym("impl"),
                         [
-                            sym("=="),
+                            sym("x86-64"),
                             [
-                                sym("load"),
-                                sym("i64"),
-                                [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                                0
-                            ],
-                            1
+                                sym("if"),
+                                [
+                                    sym("=="),
+                                    [
+                                        sym("load"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                        0
+                                    ],
+                                    1
+                                ],
+                                [
+                                    sym("tailcall"),
+                                    "rt_ffi_leb128_enc_bmi2",
+                                    sym("v"),
+                                    -2,
+                                    [sym("shr"), sym("wo"), 3],
+                                    [sym("shr"), sym("wp"), 3],
+                                    [sym("shr"), sym("wc"), 3]
+                                ]
+                            ]
                         ],
-                        [
-                            sym("tailcall"),
-                            "rt_ffi_leb128_enc_bmi2",
-                            sym("v"),
-                            -2,
-                            [sym("shr"), sym("wo"), 3],
-                            [sym("shr"), sym("wp"), 3],
-                            [sym("shr"), sym("wc"), 3]
-                        ]
+                        [sym("portable"), [sym("progn")]]
                     ],
                     [
                         sym("tailcall"),
@@ -7935,33 +7984,40 @@ def xa_air_rt_pal_ffi_leb128_read_array_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let*"),
+                sym("impl"),
                 [
-                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
-                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 0],
+                    sym("x86-64"),
                     [
-                        sym("progn"),
-                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        [
+                            [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                            [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 0],
+                            [
+                                sym("progn"),
+                                [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 1],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                sym("s"),
+                                sym("pos"),
+                                sym("end"),
+                                sym("dst"),
+                                sym("cnt")
+                            ]
+                        ]
                     ]
                 ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 1],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        sym("s"),
-                        sym("pos"),
-                        sym("end"),
-                        sym("dst"),
-                        sym("cnt")
-                    ]
-                ]
+                [sym("portable"), [sym("progn")]]
             ],
             [
                 sym("let"),
@@ -8291,26 +8347,33 @@ def xa_air_rt_pal_ffi_leb128_read_array_routines():
                     ]
                 ],
                 [
-                    sym("if"),
+                    sym("impl"),
                     [
-                        sym("=="),
+                        sym("x86-64"),
                         [
-                            sym("load"),
-                            sym("i64"),
-                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [
+                                    sym("load"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_dec_bmi2",
+                                [sym("shr"), sym("ws"), 3],
+                                [sym("shr"), sym("wp"), 3],
+                                [sym("shr"), sym("we"), 3],
+                                [sym("shr"), sym("wd"), 3],
+                                [sym("shr"), sym("wc"), 3]
+                            ]
+                        ]
                     ],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_dec_bmi2",
-                        [sym("shr"), sym("ws"), 3],
-                        [sym("shr"), sym("wp"), 3],
-                        [sym("shr"), sym("we"), 3],
-                        [sym("shr"), sym("wd"), 3],
-                        [sym("shr"), sym("wc"), 3]
-                    ]
+                    [sym("portable"), [sym("progn")]]
                 ],
                 [
                     sym("tailcall"),
@@ -8343,33 +8406,40 @@ def xa_air_rt_pal_ffi_leb128_write_array_routines():
             [sym("val")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let*"),
+                sym("impl"),
                 [
-                    [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
-                    [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
-                ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 0],
+                    sym("x86-64"),
                     [
-                        sym("progn"),
-                        [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
-                        [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                        sym("let*"),
+                        [
+                            [sym("fp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]]],
+                            [sym("bf"), sym("i64"), [sym("load"), sym("i64"), sym("fp"), 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 0],
+                            [
+                                sym("progn"),
+                                [sym("set!"), sym("bf"), [sym("call"), "rt_ffi_bmi2_probe", 0]],
+                                [sym("store"), sym("i64"), sym("fp"), 0, sym("bf")]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("bf"), 1],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_enc_bmi2",
+                                sym("src"),
+                                sym("cnt"),
+                                sym("out"),
+                                sym("pos"),
+                                sym("cap")
+                            ]
+                        ]
                     ]
                 ],
-                [
-                    sym("if"),
-                    [sym("=="), sym("bf"), 1],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_enc_bmi2",
-                        sym("src"),
-                        sym("cnt"),
-                        sym("out"),
-                        sym("pos"),
-                        sym("cap")
-                    ]
-                ]
+                [sym("portable"), [sym("progn")]]
             ],
             [
                 sym("let"),
@@ -8598,26 +8668,33 @@ def xa_air_rt_pal_ffi_leb128_write_array_routines():
                     ]
                 ],
                 [
-                    sym("if"),
+                    sym("impl"),
                     [
-                        sym("=="),
+                        sym("x86-64"),
                         [
-                            sym("load"),
-                            sym("i64"),
-                            [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
-                            0
-                        ],
-                        1
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [
+                                    sym("load"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ffi_bmi2_flags"]]],
+                                    0
+                                ],
+                                1
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_ffi_leb128_enc_bmi2",
+                                [sym("shr"), sym("ws"), 3],
+                                [sym("shr"), sym("wc"), 3],
+                                [sym("shr"), sym("wo"), 3],
+                                [sym("shr"), sym("wp"), 3],
+                                [sym("shr"), sym("wcap"), 3]
+                            ]
+                        ]
                     ],
-                    [
-                        sym("tailcall"),
-                        "rt_ffi_leb128_enc_bmi2",
-                        [sym("shr"), sym("ws"), 3],
-                        [sym("shr"), sym("wc"), 3],
-                        [sym("shr"), sym("wo"), 3],
-                        [sym("shr"), sym("wp"), 3],
-                        [sym("shr"), sym("wcap"), 3]
-                    ]
+                    [sym("portable"), [sym("progn")]]
                 ],
                 [
                     sym("tailcall"),
