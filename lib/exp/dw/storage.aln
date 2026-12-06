@@ -1126,6 +1126,7 @@
 
   ;; Portable Alien fd-open bitmask constants (src/xa_air_rt_w1_fd.aln/rt_w1f_flags always ORs O_CLOEXEC):
   ;; 0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW.
+  (def- fd-rdonly-nofollow () -> i64 64)
   (def- fd-rdwr-nofollow () -> i64 66)
   (def- fd-rdwr-creat-nofollow () -> i64 70)
   (def- fd-rdwr-creat-excl-nofollow () -> i64 78)
@@ -1184,9 +1185,21 @@
            (_r (release-flock (dwreaderlease-fd lease))))
       t))
 
+  ;; Classify lstat mode of a lease path: 1=regular file, 0=absent (ENOENT), -1=non-regular (dir/symlink/fifo).
+  (def- safe-lstat-reg-p ((path str)) -> (res/Result i64 s/DwErr) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> i64
+                                   (let ((st (sys-lstat path)))
+                                     (cond
+                                       ((null st) 0)
+                                       ((fx= (fxand (nth 2 st) 61440) 32768) 1)
+                                       (t -1))))))
+      ((res/Ok k) (res/Ok k))
+      ((res/Err msg) (res/Err (s/DwErrIo (cat "lstat failed on lease entry: " msg))))))
+
   ;; Scan leases/ under exclusive commit+gate locks: probe each l_<v>_<hex>.flock with non-blocking LOCK_EX|LOCK_NB (6).
-  ;; Active leases clamp min-keep down to v; stale leases are unlinked; non-ENOENT open errors fail CLOSED!
-  (def- probe-leases-loop ((ldir str) (entries (list str)) (min-keep i64)) -> (res/Result i64 s/DwErr) (!fs !try)
+  ;; Opens O_RDONLY|O_NOFOLLOW (64) so other-user 0644 leases can be probed; active leases clamp min-keep down to v,
+  ;; stale leases are unlinked, and non-ENOENT open errors or non-regular entries (dirs/symlinks) fail CLOSED!
+  (def- probe-leases-loop ((ldir str) (entries (list str)) (min-keep i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
     (if (null entries)
       (res/Ok min-keep)
       (let* ((nm (car entries))
@@ -1194,24 +1207,35 @@
         (if (fx< lv 0)
           (probe-leases-loop ldir (cdr entries) min-keep)
           (let* ((lpath (pjoin ldir nm))
-                 ;; Portable 66 = O_RDWR|O_NOFOLLOW|O_CLOEXEC (NO O_CREAT -> never recreates unlinked lease!).
-                 (fd (fd-open lpath (fd-rdwr-nofollow) 420)))
+                 ;; Portable 64 = O_RDONLY|O_NOFOLLOW|O_CLOEXEC (works on 0644/0444 leases, never creates).
+                 (fd (fd-open lpath (fd-rdonly-nofollow) 0)))
             (cond
               ((fx= fd -2)
                ;; -ENOENT (-2): lease file was concurrently unlinked on reader release.
                (probe-leases-loop ldir (cdr entries) min-keep))
               ((fx< fd 0)
-               ;; Any non-ENOENT open failure (EACCES/EISDIR/EMFILE/ELOOP) MUST fail closed to protect active readers!
+               ;; Any non-ENOENT open failure (EACCES/EMFILE/ELOOP) MUST fail closed to protect active readers!
                (res/Err (s/DwErrIo (cat "cannot probe lease file: " nm))))
               (t
-               (let ((rc (fd-flock fd 6)))
-                 ;; 6 = LOCK_EX(2)|LOCK_NB(4): rc < 0 means active reader holds LOCK_SH -> MUST preserve >= lv!
-                 (if (fx< rc 0)
-                   (let ((_c (fd-close fd)))
-                     (probe-leases-loop ldir (cdr entries) (if (fx< lv min-keep) lv min-keep)))
-                   (let* ((_u (try-unlink lpath))
-                          (_r (release-flock fd)))
-                     (probe-leases-loop ldir (cdr entries) min-keep)))))))))))
+               (match (safe-lstat-reg-p lpath)
+                 ((res/Err e)
+                  (let ((_c (fd-close fd))) (res/Err e)))
+                 ((res/Ok 0)
+                  (let ((_c (fd-close fd)))
+                    (probe-leases-loop ldir (cdr entries) min-keep)))
+                 ((res/Ok 1)
+                  (let ((rc (fd-flock fd 6)))
+                    ;; 6 = LOCK_EX(2)|LOCK_NB(4): rc < 0 means active reader holds LOCK_SH -> MUST preserve >= lv!
+                    (if (fx< rc 0)
+                      (let ((_c (fd-close fd)))
+                        (probe-leases-loop ldir (cdr entries) (if (fx< lv min-keep) lv min-keep)))
+                      (let* ((_u (try-unlink lpath))
+                             (_r (release-flock fd)))
+                        (probe-leases-loop ldir (cdr entries) min-keep)))))
+                 ((res/Ok _)
+                  ;; Non-regular entry (directory/FIFO/etc.) MUST fail closed instead of unlinking or skipping!
+                  (let ((_c (fd-close fd)))
+                    (res/Err (s/DwErrIo (cat "non-regular entry in leases dir: " nm)))))))))))))
 
   ;; Execute online lease-aware vacuum body under exclusive M2 commit+gate locks!
   (def- vacuum-online-under-lock ((tdir str) (keep-versions i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
