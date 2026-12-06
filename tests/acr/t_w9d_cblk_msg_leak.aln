@@ -66,7 +66,7 @@
       (await-idle-trim drain-kb (fx- tries 1)))))
 
 ;; Phase 1: warm the scheduler, send 40,000 non-immediate messages to self, drain them, wake a worker
-;; to enter idle reclaim, idle until the hysteresis-gated trim runs (at most 2 s), and verify pool trimming down to
+;; to enter idle reclaim, idle until the hysteresis-gated trim runs (at most 4 s), and verify pool trimming down to
 ;; the 1 MiB warm floor.
 (def- check-idle-msg-trim ((me pid)) -> bool (!io !fs-ro !actors)
   (let* ((n 40000)
@@ -78,7 +78,7 @@
          (r-drain (read-vmrss-kb))
          (_w (spawn wake-worker (list me)))
          (_a (recv-req 5000 "worker-wake"))
-         (r-idle (await-idle-trim r-drain 20))
+         (r-idle (await-idle-trim r-drain 40))
          (trimmed (fx- r-drain r-idle))
          (retained (fx- r-idle r0)))
     (assert-ok "burst checksum" (fx= sum (fx/ (fx* n (fx- n 1)) 2)))

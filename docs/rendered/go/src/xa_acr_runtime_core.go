@@ -3097,7 +3097,9 @@ func xaAcrRtCoreCompactBlocks() any {
 }
 
 // Emit the per-worker message-node magazine: a lock-free [head, count] list at sched TC+127600 that refills from
-// and spills to acr_msg_batches in 32-node batches, so steady fanout takes acr_msg_lock once per 32 nodes.
+// and spills to acr_msg_batches in B-node batches (B = 32 x 4 KiB on x86-64, 8 x 16 KiB on AArch64), so steady fanout
+// takes acr_msg_lock once per B nodes. A magazine keeps at most 2B nodes (256 KiB) warm per worker and is never trimmed;
+// the global pool counts only nodes on acr_msg_head and acr_msg_batches (acr_msg_cnt = |head| + B * |batches|).
 // local
 func xaAcrRtCoreMsgMag() any {
 	return []any{
@@ -3138,6 +3140,11 @@ func xaAcrRtCoreMsgMag() any {
 					[]any{alSym("gb"), alSym("i64"), []any{alSym("sym-addr"), "acr_msg_batches"}},
 					[]any{alSym("ca"), alSym("i64"), []any{alSym("sym-addr"), "acr_msg_cnt"}},
 					[]any{alSym("ga"), alSym("i64"), []any{alSym("sym-addr"), "acr_msg_gact"}},
+					[]any{
+						alSym("bsz"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 8, 32},
+					},
 					[]any{alSym("fst"), alSym("i64"), 0},
 					[]any{alSym("n"), alSym("i64"), 0},
 				},
@@ -3184,7 +3191,7 @@ func xaAcrRtCoreMsgMag() any {
 							0,
 							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("fst")}, 8},
 						},
-						[]any{alSym("set!"), alSym("n"), 32},
+						[]any{alSym("set!"), alSym("n"), alSym("bsz")},
 					},
 					[]any{
 						alSym("let"),
@@ -3199,7 +3206,11 @@ func xaAcrRtCoreMsgMag() any {
 						[]any{alSym("set!"), alSym("fst"), alSym("cur")},
 						[]any{
 							alSym("while"),
-							[]any{alSym("and"), []any{alSym("!="), alSym("cur"), 0}, []any{alSym("<"), alSym("n"), 32}},
+							[]any{
+								alSym("and"),
+								[]any{alSym("!="), alSym("cur"), 0},
+								[]any{alSym("<"), alSym("n"), alSym("bsz")},
+							},
 							[]any{alSym("set!"), alSym("lst"), alSym("cur")},
 							[]any{
 								alSym("set!"),
@@ -3288,13 +3299,18 @@ func xaAcrRtCoreMsgMag() any {
 						alSym("i64"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ms")}, 0},
 					},
+					[]any{
+						alSym("bsz"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 8, 32},
+					},
 					[]any{alSym("i"), alSym("i64"), 1},
 					[]any{alSym("lk"), alSym("i64"), []any{alSym("sym-addr"), "acr_msg_lock"}},
 					[]any{alSym("ca"), alSym("i64"), []any{alSym("sym-addr"), "acr_msg_cnt"}},
 				},
 				[]any{
 					alSym("while"),
-					[]any{alSym("<"), alSym("i"), 32},
+					[]any{alSym("<"), alSym("i"), alSym("bsz")},
 					[]any{
 						alSym("set!"),
 						alSym("lst"),
@@ -3317,7 +3333,7 @@ func xaAcrRtCoreMsgMag() any {
 					[]any{
 						alSym("-"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ms")}, 8},
-						32,
+						alSym("bsz"),
 					},
 				},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("lst")}, 0, 0},
@@ -3341,7 +3357,7 @@ func xaAcrRtCoreMsgMag() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("<="), []any{alSym("+"), alSym("cnt"), 32}, alSym("cap")},
+						[]any{alSym("<="), []any{alSym("+"), alSym("cnt"), alSym("bsz")}, alSym("cap")},
 						[]any{
 							alSym("let"),
 							[]any{
@@ -3361,7 +3377,7 @@ func xaAcrRtCoreMsgMag() any {
 								alSym("i64"),
 								[]any{alSym("i64->ptr"), alSym("ca")},
 								0,
-								[]any{alSym("+"), alSym("cnt"), 32},
+								[]any{alSym("+"), alSym("cnt"), alSym("bsz")},
 							},
 							[]any{
 								alSym("store"),
@@ -3830,7 +3846,15 @@ func xaAcrRtCoreMsgPool() any {
 								},
 								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ms")}, 0, alSym("msg")},
 								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ms")}, 8, alSym("c")},
-								[]any{alSym("if"), []any{alSym("<"), alSym("c"), 64}, []any{alSym("ret")}},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("<"),
+										alSym("c"),
+										[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16, 64},
+									},
+									[]any{alSym("ret")},
+								},
 								[]any{alSym("tailcall"), "rt_acr_msg_spill", alSym("ms"), alSym("cap"), alSym("nsz")},
 							},
 						},
@@ -4071,6 +4095,20 @@ func xaAcrRtCoreMsgPoolMaint() any {
 				[]any{
 					alSym("store"),
 					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_msg_gact"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_msg_trim_act"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
 					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_msg_trim_ns"}},
 					0,
 					0,
@@ -4249,7 +4287,23 @@ func xaAcrRtCoreMsgPoolMaint() any {
 					},
 					[]any{alSym("ret"), 0},
 				},
-				[]any{alSym("ret"), []any{alSym("+"), alSym("ts"), 251000000}},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{alSym("now"), alSym("i64"), []any{alSym("call"), "rt_acr_now_ns"}},
+						[]any{alSym("due"), alSym("i64"), []any{alSym("+"), alSym("ts"), 251000000}},
+					},
+					[]any{alSym("if"), []any{alSym("<="), alSym("now"), 0}, []any{alSym("ret"), 0}},
+					[]any{
+						alSym("ret"),
+						[]any{
+							alSym("if"),
+							[]any{alSym(">"), alSym("due"), alSym("now")},
+							alSym("due"),
+							[]any{alSym("+"), alSym("now"), 10000000},
+						},
+					},
+				},
 			},
 		},
 		[]any{
@@ -4297,6 +4351,11 @@ func xaAcrRtCoreMsgPoolMaint() any {
 							alSym("and"),
 							[]any{alSym(">"), alSym("cnt"), alSym("keep")},
 							[]any{alSym("!="), alSym("b"), 0},
+							[]any{
+								alSym("=="),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hd")}, 0},
+								0,
+							},
 						},
 						[]any{
 							alSym("progn"),
@@ -4312,7 +4371,11 @@ func xaAcrRtCoreMsgPoolMaint() any {
 								alSym("i64"),
 								[]any{alSym("i64->ptr"), alSym("ca")},
 								0,
-								[]any{alSym("-"), alSym("cnt"), 32},
+								[]any{
+									alSym("-"),
+									alSym("cnt"),
+									[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 8, 32},
+								},
 							},
 							[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("lk")}, 0, 0},
 							[]any{alSym("ret"), alSym("b")},

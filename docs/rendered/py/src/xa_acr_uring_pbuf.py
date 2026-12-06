@@ -5698,11 +5698,11 @@ def xa_acr_upb_stg_routines():
                     ],
                     [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                 ],
-                [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0, 1],
                 [
                     sym("let"),
                     [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 65536, 3, 34, -1, 0]]],
                     [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
+                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_upb_stg_miss"]], 0, 1],
                     [sym("ret"), sym("m")]
                 ]
             ]
@@ -6193,7 +6193,16 @@ def xa_acr_upb_send_routines():
                             sym("off0")
                         ],
                         [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 40, -1],
-                        [sym("if"), [sym("!="), sym("big"), 0], [sym("call-void"), "rt_acr_upb_stg_put", sym("stg")]],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("big"), 0],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("status"), 0],
+                                [sym("call-void"), "rt_acr_upb_stg_put", sym("stg")],
+                                [sym("sys-void"), sym("munmap"), sym("stg"), 65536]
+                            ]
+                        ],
                         [
                             sym("let"),
                             [
