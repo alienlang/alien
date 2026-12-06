@@ -1507,14 +1507,14 @@
         nil
         (xa-air-opt-h-inline-params-ok-p (cdr params) valtbl)))))
 
-;; Ensures every imm-data operand in a candidate callee references immutable data, including boxed vector literals.
+;; Ensures every imm-data operand in a candidate callee references immutable data (vector literals; boxed f64 if `rt-ok`).
 (def xa-air-opt-h-inline-data-ok-p (args data-kinds)
   (if (null args)
     t
     (let ((a (car args)))
       (if (eq (xa-air-v-op-tag a) 'imm-data)
         (let ((dk (get data-kinds (str (xa-air-v-op-arg1 a)))))
-          (if (or (equal dk "string") (equal dk "symbol") (equal dk "bigint") (equal dk "vec"))
+          (if (or (equal dk "string") (equal dk "symbol") (equal dk "bigint") (equal dk "vec") (and (equal dk "f64") (get data-kinds 'rt-ok)))
             (xa-air-opt-h-inline-data-ok-p (cdr args) data-kinds)
             nil))
         (xa-air-opt-h-inline-data-ok-p (cdr args) data-kinds)))))
@@ -1556,12 +1556,12 @@
        (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))
        (xa-air-opt-h-inline-data-ok-p args data-kinds)))
 
-;; True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+;; True when a `call.rt` is to a whitelisted leaf runtime (`xa-air-opt-sroa-inl-rt-p`) safe to clone in an inline (no
 ;; `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
 (def xa-air-opt-h-inline-call-rt-ok-p (ins valtbl data-kinds args attrs facts dsts)
   (and (pairp args)
        (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-       (xa-air-opt-h-inline-leaf-rt-p (str (xa-air-v-op-arg1 (car args))))
+       (xa-air-opt-sroa-inl-rt-p (str (xa-air-v-op-arg1 (car args))) data-kinds)
        (not (xa-air-v-has-attr-p attrs "ret-guard"))
        (not (xa-air-v-has-attr-p attrs "handler"))
        (not (xa-air-v-has-attr-p attrs "noinline"))
@@ -1638,10 +1638,10 @@
     ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p callee-name)) nil)
     (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds allow-refine-p callee-name))))
 
-;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
-;; is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
-;; (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
-;; `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch (and `trap` for a callee marked
+;; `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
+;; `tailcall.u` to a non-self `imm-sym` target in multi-block (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc`
+;; rewrites it into a `(call g ...)` plus a `(jump post-bname ...)` so fast-path / cold-slow-path helpers inline.
 (def xa-air-opt-h-inline-term-ok-p (term nrets data-kinds allow-ctrl-p callee-name)
   (if (null term)
     nil
@@ -1652,7 +1652,7 @@
            (cond
              ((equal opstr "ret")
               (fx= (xa-list-len targs) nrets))
-             ((and allow-ctrl-p (or (equal opstr "jump") (equal opstr "br") (equal opstr "switch")))
+             ((and allow-ctrl-p (or (equal opstr "jump") (equal opstr "br") (equal opstr "switch") (and (equal opstr "trap") (get data-kinds 'trap-ok))))
               t)
              ((and allow-ctrl-p (or (equal opstr "tailcall") (equal opstr "tailcall.u")))
               (and (pairp targs)
@@ -1792,7 +1792,7 @@
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
-                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx data-kinds 0 0 max-insts (xa-air-fn-name fn))
+                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx (xa-air-opt-sroa-inl-kinds fn data-kinds) 0 0 max-insts (xa-air-fn-name fn))
                 (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
         (t nil)))))
 
@@ -2933,9 +2933,9 @@
        (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr)))
       (t fn))))
 
-;; Optimizes an isolated function without information about the enclosing module's data declarations.
+;; Optimizes an isolated function (after `-O2` SROA) without information about the module's data declarations.
 (def xa-air-opt-h-fn (fn)
-  (xa-air-opt-h-fn-with-literals fn nil))
+  (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn fn) nil))
 
 ;; Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
 ;; gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
@@ -2975,7 +2975,7 @@
 (def xa-air-opt-h-fns-loop (fns literals acc)
   (if (null fns)
     (reverse acc)
-    (xa-air-opt-h-fns-loop (cdr fns) literals (cons (xa-air-opt-h-fn-with-literals (car fns) literals) acc))))
+    (xa-air-opt-h-fns-loop (cdr fns) literals (cons (xa-air-opt-h-fn-with-literals (xa-air-opt-sroa-fn (car fns)) literals) acc))))
 
 ;; Runs the AIR-H module optimization pipeline: optional inlining, per-function passes, a second inline+cfold
 ;; round so freshly-folded constants (such as devirted tailcalls now returning a `h.const (data vec_N)` leaf
