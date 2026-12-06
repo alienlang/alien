@@ -1,8 +1,9 @@
-// [Alien pure view (ts) | 84 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -645,6 +646,583 @@ export function xaObjWasmEncTags(ts: unknown, acc: unknown): unknown {
     return acc;
   } else {
     return xaObjWasmEncTags(tail(ts), xaObjWasmUleb(head(ts), cons(0n, acc)));
+  }
+}
+
+/**
+ * Immediate shape of an opcode: 0 none, 1 one LEB, 2 two LEBs, 3 one raw byte, 4 and 8 raw bytes, 9 br_table,
+ * 10 the 0xFC prefix, 11 the 0xFD prefix, -1 unknown.
+ */
+export function xaObjWasmPpShape(op: unknown): unknown {
+  if (((op <= 1n) ||
+    (op === 5n) ||
+    (op === 11n) ||
+    (op === 15n) ||
+    (op === 25n) ||
+    (op === 26n) ||
+    (op === 27n))) {
+    return 0n;
+  } else if ((((op >= 2n) && (op <= 4n)) || (op === 6n))) {
+    return 1n;
+  } else if ((((op >= 7n) && (op <= 9n)) || (op === 12n) || (op === 13n) || (op === 16n) || (op === 18n))) {
+    return 1n;
+  } else if ((op === 14n)) {
+    return 9n;
+  } else if (((op === 17n) || (op === 19n))) {
+    return 2n;
+  } else if (((op >= 32n) && (op <= 38n))) {
+    return 1n;
+  } else if (((op >= 40n) && (op <= 62n))) {
+    return 2n;
+  } else if (((op === 63n) || (op === 64n))) {
+    return 3n;
+  } else if (((op === 65n) || (op === 66n))) {
+    return 1n;
+  } else if ((op === 67n)) {
+    return 4n;
+  } else if ((op === 68n)) {
+    return 8n;
+  } else if (((op >= 69n) && (op <= 196n))) {
+    return 0n;
+  } else if ((op === 208n)) {
+    return 3n;
+  } else if ((op === 209n)) {
+    return 0n;
+  } else if ((op === 210n)) {
+    return 1n;
+  } else if ((op === 252n)) {
+    return 10n;
+  } else if ((op === 253n)) {
+    return 11n;
+  } else {
+    return -1n;
+  }
+}
+
+/** Read one unsigned LEB128 from a forward byte list, returning (value . rest). */
+export function xaObjWasmPpUleb(xs: unknown, v: unknown, sh: unknown): unknown {
+  const b = head(xs);
+  if (((b & 128n) === 0n)) {
+    return cons((v + (b * sh)), tail(xs));
+  } else {
+    return xaObjWasmPpUleb(tail(xs), (v + ((b & 127n) * sh)), (sh * 128n));
+  }
+}
+
+/** Copy one LEB128 (signed or unsigned) from xs onto the reversed accumulator, returning (rest . acc). */
+export function xaObjWasmPpCopyLeb(xs: unknown, acc: unknown): unknown {
+  if (((head(xs) & 128n) === 0n)) {
+    return cons(tail(xs), cons(head(xs), acc));
+  } else {
+    return xaObjWasmPpCopyLeb(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Copy n raw bytes from xs onto the reversed accumulator, returning (rest . acc). */
+export function xaObjWasmPpCopyN(xs: unknown, n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return cons(xs, acc);
+  } else {
+    return xaObjWasmPpCopyN(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Copy k LEB128 values from xs onto the reversed accumulator, returning (rest . acc). */
+export function xaObjWasmPpCopyLebs(xs: unknown, k: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return cons(xs, acc);
+  } else {
+    const r = xaObjWasmPpCopyLeb(xs, acc);
+    return xaObjWasmPpCopyLebs(head(r), al_wrap((k - 1n)), tail(r));
+  }
+}
+
+/** Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction. */
+export function xaObjWasmPpCopyPrefixed(op: unknown, xs: unknown, acc: unknown): unknown {
+  const sv = xaObjWasmPpUleb(xs, 0n, 1n);
+  const sub = head(sv);
+  const r = xaObjWasmPpCopyLeb(xs, acc);
+  if (((op === 252n) && (sub <= 7n))) {
+    return r;
+  } else if (((op === 252n) && (sub === 8n))) {
+    const r2 = xaObjWasmPpCopyLeb(head(r), tail(r));
+    return xaObjWasmPpCopyN(head(r2), 1n, tail(r2));
+  } else if (((op === 252n) && (sub === 9n))) {
+    return xaObjWasmPpCopyLeb(head(r), tail(r));
+  } else if (((op === 252n) && (sub === 10n))) {
+    return xaObjWasmPpCopyN(head(r), 2n, tail(r));
+  } else if (((op === 252n) && (sub === 11n))) {
+    return xaObjWasmPpCopyN(head(r), 1n, tail(r));
+  } else if (((op === 253n) && (sub <= 11n))) {
+    return xaObjWasmPpCopyLebs(head(r), 2n, tail(r));
+  } else {
+    throw new Error(("xa-obj-wasm: undecodable prefixed opcode " + al_str(op) + " " + al_str(sub)));
+  }
+}
+
+/** Copy the immediates of opcode op (already consumed) from xs onto acc by its shape, returning (rest . acc). */
+export function xaObjWasmPpCopyImm(op: unknown, xs: unknown, acc: unknown): unknown {
+  const sh = xaObjWasmPpShape(op);
+  if ((sh === 0n)) {
+    return cons(xs, acc);
+  } else if ((sh === 1n)) {
+    return xaObjWasmPpCopyLeb(xs, acc);
+  } else if ((sh === 2n)) {
+    return xaObjWasmPpCopyLebs(xs, 2n, acc);
+  } else if ((sh === 3n)) {
+    return xaObjWasmPpCopyN(xs, 1n, acc);
+  } else if (((sh === 4n) || (sh === 8n))) {
+    return xaObjWasmPpCopyN(xs, sh, acc);
+  } else if ((sh === 9n)) {
+    return xaObjWasmPpCopyLebs(xs, al_wrap((head(xaObjWasmPpUleb(xs, 0n, 1n)) + 2n)), acc);
+  } else if ((sh >= 10n)) {
+    return xaObjWasmPpCopyPrefixed(op, xs, acc);
+  } else {
+    throw new Error(("xa-obj-wasm: undecodable opcode " + al_str(op)));
+  }
+}
+
+/** Increment the integer count of key k in map m. */
+export function xaObjWasmPpInc(m: unknown, k: unknown): unknown {
+  const c = m.get(k);
+  return mapPut(m, k, ((c === null) ? 1n : al_wrap((c + 1n))));
+}
+
+/** Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body. */
+export function xaObjWasmPpScan(xs: unknown, gets: unknown, ntbr: unknown, last: unknown): unknown {
+  if ((xs === null)) {
+    return [gets, ntbr, last];
+  } else if (pairp(head(xs))) {
+    if (al_eq(head(head(xs)), sym("tbr"))) {
+      return xaObjWasmPpScan(tail(xs), gets, al_wrap((ntbr + 1n)), -1n);
+    } else {
+      throw new Error(("xa-obj-wasm: unexpected body placeholder " + al_str(head(xs))));
+    }
+  } else if ((head(xs) === 32n)) {
+    const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    return xaObjWasmPpScan(tail(r), xaObjWasmPpInc(gets, head(r)), ntbr, 32n);
+  } else {
+    return xaObjWasmPpScan(head(xaObjWasmPpCopyImm(head(xs), tail(xs), null)), gets, ntbr, head(xs));
+  }
+}
+
+/** Emit a pending `local.set` (pend >= 0) onto the reversed accumulator. */
+export function xaObjWasmPpFlush(pend: unknown, acc: unknown): unknown {
+  if ((pend < 0n)) {
+    return acc;
+  } else {
+    return xaObjWasmPpLop(33n, pend, acc);
+  }
+}
+
+/** Push a local.get/set/tee (op 32/33/34) of local v as a (loc op v) placeholder, renumbered by xa-obj-wasm-pp-fix. */
+export function xaObjWasmPpLop(op: unknown, v: unknown, acc: unknown): unknown {
+  return cons([sym("loc"), op, v], acc);
+}
+
+/** Shift a branch label that leaves the body (label >= depth d) past the w wrapper blocks. */
+export function xaObjWasmPpLbl(v: unknown, d: unknown, w: unknown): unknown {
+  if ((v >= d)) {
+    return al_wrap((v + w));
+  } else {
+    return v;
+  }
+}
+
+/** Copy br_table's k remaining labels, shifted by xa-obj-wasm-pp-lbl, returning (rest . acc). */
+export function xaObjWasmPpBrt(xs: unknown, k: unknown, d: unknown, w: unknown, acc: unknown): unknown {
+  if ((k <= 0n)) {
+    return cons(xs, acc);
+  } else {
+    const r = xaObjWasmPpUleb(xs, 0n, 1n);
+    return xaObjWasmPpBrt(tail(r), al_wrap((k - 1n)), d, w, xaObjWasmUleb(xaObjWasmPpLbl(head(r), d, w), acc));
+  }
+}
+
+/** Inverse of an integer comparison opcode (i32 and i64 eq/ne/lt/gt/le/ge, signed and unsigned), or -1. */
+export function xaObjWasmPpInvCmp(op: unknown): unknown {
+  if (((op === 70n) || (op === 81n))) {
+    return al_wrap((op + 1n));
+  } else if (((op === 71n) || (op === 82n))) {
+    return al_wrap((op - 1n));
+  } else if ((((op >= 72n) && (op <= 75n)) || ((op >= 83n) && (op <= 86n)))) {
+    return xaObjWasmPpInvCmpLo(op);
+  } else if ((((op >= 76n) && (op <= 79n)) || ((op >= 87n) && (op <= 90n)))) {
+    return xaObjWasmPpInvCmpHi(op);
+  } else {
+    return -1n;
+  }
+}
+
+/** lt_s lt_u gt_s gt_u -> ge_s ge_u le_s le_u (i32 72..75 -> 78 79 76 77, i64 83..86 -> 89 90 87 88). */
+export function xaObjWasmPpInvCmpLo(op: unknown): unknown {
+  const k = ((op < 80n) ? al_wrap((op - 72n)) : al_wrap((op - 83n)));
+  const base = ((op < 80n) ? 76n : 87n);
+  return al_wrap((base + ((k === 0n) ? 2n : ((k === 1n) ? 3n : ((k === 2n) ? 0n : 1n)))));
+}
+
+/** le_s le_u ge_s ge_u -> gt_s gt_u lt_s lt_u (i32 76..79 -> 74 75 72 73, i64 87..90 -> 85 86 83 84). */
+export function xaObjWasmPpInvCmpHi(op: unknown): unknown {
+  const k = ((op < 80n) ? al_wrap((op - 76n)) : al_wrap((op - 87n)));
+  const base = ((op < 80n) ? 72n : 83n);
+  return al_wrap((base + ((k === 0n) ? 2n : ((k === 1n) ? 3n : ((k === 2n) ? 0n : 1n)))));
+}
+
+/**
+ * Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
+ * pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
+ * cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
+ */
+export function xaObjWasmPpRw(xs: unknown, gets: unknown, d: unknown, w: unknown, pend: unknown, lc: unknown, cs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(xaObjWasmPpFlush(pend, acc), cs);
+  } else if (pairp(head(xs))) {
+    return xaObjWasmPpRw(tail(xs), gets, d, w, -1n, null, cs, xaObjWasmBrIf(al_wrap((d + al_wrap((w - 1n)))), xaObjWasmPpFlush(pend, acc)));
+  } else {
+    const op = head(xs);
+    if (((op === 32n) || (op === 33n))) {
+      const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+      const v = head(r);
+      if ((op === 33n)) {
+        return xaObjWasmPpRw(tail(r), gets, d, w, v, (al_truthy(lc) ? al_bool((pend < 0n)) : null), cs, xaObjWasmPpFlush(pend, acc));
+      } else if ((!(v === pend))) {
+        return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmPpLop(32n, v, xaObjWasmPpFlush(pend, acc)));
+      } else if ((gets.get(v) === 1n)) {
+        return xaObjWasmPpRw(tail(r), gets, d, w, -1n, lc, cs, acc);
+      } else {
+        return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmPpLop(34n, v, acc));
+      }
+    } else if ((op === 34n)) {
+      const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+      return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmPpLop(34n, head(r), xaObjWasmPpFlush(pend, acc)));
+    } else if (((op === 69n) && al_truthy(lc) && (pend < 0n))) {
+      return xaObjWasmPpRw(tail(xs), gets, d, w, -1n, null, cs, cons(xaObjWasmPpInvCmp(head(acc)), tail(acc)));
+    } else {
+      return xaObjWasmPpRwOp(op, tail(xs), gets, d, w, cs, xaObjWasmPpFlush(pend, acc));
+    }
+  }
+}
+
+/** Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw. */
+export function xaObjWasmPpRwOp(op: unknown, xs: unknown, gets: unknown, d: unknown, w: unknown, cs: unknown, acc: unknown): unknown {
+  if (((op === 12n) || (op === 13n))) {
+    const r = xaObjWasmPpUleb(xs, 0n, 1n);
+    return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmUleb(xaObjWasmPpLbl(head(r), d, w), cons(op, acc)));
+  } else if ((op === 14n)) {
+    const r = xaObjWasmPpUleb(xs, 0n, 1n);
+    const b = xaObjWasmPpBrt(tail(r), al_wrap((head(r) + 1n)), d, w, xaObjWasmUleb(head(r), cons(op, acc)));
+    return xaObjWasmPpRw(head(b), gets, d, w, -1n, null, cs, tail(b));
+  } else if (((op === 16n) || (op === 18n) || (op === 210n))) {
+    const r = xaObjWasmPpUleb(xs, 0n, 1n);
+    return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cons(head(r), cs), cons([sym("call"), op, head(r)], acc));
+  } else {
+    const r = xaObjWasmPpCopyImm(op, xs, cons(op, acc));
+    const d2 = ((((op >= 2n) && (op <= 4n)) || (op === 6n)) ? al_wrap((d + 1n)) : ((op === 11n) ? al_wrap((d - 1n)) : d));
+    return xaObjWasmPpRw(head(r), gets, d2, w, -1n, al_bool((xaObjWasmPpInvCmp(op) >= 0n)), cs, tail(r));
+  }
+}
+
+/** Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw). */
+export function xaObjWasmPpNoreturnP(op: unknown): unknown {
+  return (
+    al_bool((op === 0n)) ||
+    (
+      al_bool((op === 8n)) ||
+      (
+        al_bool((op === 9n)) ||
+        (
+          al_bool((op === 12n)) ||
+          (
+            al_bool((op === 14n)) ||
+            (al_bool((op === 15n)) || (al_bool((op === 18n)) || al_bool((op === 19n))))
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Post-process one forward body of a function with np parameters, declared locals (valtypes of indices np, np+1,
+ * ...), result valtypes rv and trap function index trap-fn. Returns (list body-rev call-targets locals local-remap):
+ * unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
+ * reachable gets an inner result block plus `return` inside the trap block.
+ */
+export function xaObjWasmPpBody(body: unknown, np: unknown, locals: unknown, rv: unknown, trapFn: unknown): unknown {
+  const r = xaObjWasmPpBodyRw(body, rv, trapFn);
+  const lr = xaObjWasmPpRelocal(head(r), np, locals);
+  return [head(r), tail(r), head(lr), tail(lr)];
+}
+
+/** Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets). */
+export function xaObjWasmPpBodyRw(body: unknown, rv: unknown, trapFn: unknown): unknown {
+  const sc = xaObjWasmPpScan(body, new Map(), 0n, -1n);
+  const ntbr = nth(1n, sc);
+  const w = ((ntbr === 0n) ? 0n : (al_truthy(xaObjWasmPpNoreturnP(nth(2n, sc))) ? 1n : 2n));
+  const mvChk = (
+    ((w === 2n) && (!(rv === null)) && (!(tail(rv) === null)))
+      ? (() => { throw new Error("wasm-pp: multi-value return unsupported in trap wrapper"); })()
+      : true
+  );
+  const pre = ((w === 0n) ? null : ((w === 1n) ? xaObjWasmBlock(64n, null) : xaObjWasmBlock(((rv === null) ? 64n : head(rv)), xaObjWasmBlock(64n, null))));
+  const r = xaObjWasmPpRw(body, nth(0n, sc), 0n, w, -1n, null, null, pre);
+  if ((w === 0n)) {
+    return r;
+  } else {
+    const tail_2 = ((w === 2n) ? xaObjWasmEnd(xaObjWasmReturn(xaObjWasmEnd(head(r)))) : xaObjWasmEnd(head(r)));
+    return cons(xaObjWasmUnreachable(cons([sym("call"), 16n, trapFn], tail_2)), cons(trapFn, tail(r)));
+  }
+}
+
+/** Use counts of the (loc op v) placeholders of a reversed body. */
+export function xaObjWasmPpLcount(rev: unknown, m: unknown): unknown {
+  if ((rev === null)) {
+    return m;
+  } else if ((pairp(head(rev)) && al_eq(head(head(rev)), sym("loc")))) {
+    return xaObjWasmPpLcount(tail(rev), xaObjWasmPpInc(m, nth(2n, head(rev))));
+  } else {
+    return xaObjWasmPpLcount(tail(rev), m);
+  }
+}
+
+/** Sort entries (negated-count index valtype) of the used declared locals from index i. */
+export function xaObjWasmPpLents(ls: unknown, i: unknown, cnt: unknown, acc: unknown): unknown {
+  if ((ls === null)) {
+    return reverse(acc);
+  } else {
+    const c = cnt.get(i);
+    return xaObjWasmPpLents(tail(ls), al_wrap((i + 1n)), cnt, ((c === null) ? acc : cons([al_wrap((0n - c)), i, head(ls)], acc)));
+  }
+}
+
+/** Re-key entries (k index valtype) by valtype for grouping same-typed locals into one declaration run. */
+export function xaObjWasmPpBytype(es: unknown, acc: unknown): unknown {
+  if ((es === null)) {
+    return reverse(acc);
+  } else {
+    return xaObjWasmPpBytype(tail(es), cons(cons(nth(2n, head(es)), head(es)), acc));
+  }
+}
+
+/** Split a list after its first n elements: (prefix . rest). */
+export function xaObjWasmPpSplit(xs: unknown, n: unknown, acc: unknown): unknown {
+  if (((xs === null) || (n <= 0n))) {
+    return cons(reverse(acc), xs);
+  } else {
+    return xaObjWasmPpSplit(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Assign indices from next to (type . (k index valtype)) entries: (locals-rev . remap). */
+export function xaObjWasmPpLassign(es: unknown, next: unknown, lacc: unknown, m: unknown): unknown {
+  if ((es === null)) {
+    return cons(lacc, m);
+  } else {
+    const e = tail(head(es));
+    return xaObjWasmPpLassign(tail(es), al_wrap((next + 1n)), cons(nth(2n, e), lacc), mapPut(m, nth(1n, e), next));
+  }
+}
+
+/**
+ * New local declarations and old -> new local index map: used locals only, the (128 - np) most used first (each
+ * group sorted by valtype so declarations stay a few runs), parameters unchanged.
+ */
+export function xaObjWasmPpRelocal(rev: unknown, np: unknown, locals: unknown): unknown {
+  const es = xaAirRaSortCar(xaObjWasmPpLents(locals, np, xaObjWasmPpLcount(rev, new Map()), null));
+  const sp = xaObjWasmPpSplit(es, al_wrap((128n - np)), null);
+  const hot = xaAirRaSortCar(xaObjWasmPpBytype(head(sp), null));
+  const cold = xaAirRaSortCar(xaObjWasmPpBytype(tail(sp), null));
+  const a1 = xaObjWasmPpLassign(hot, np, null, new Map());
+  const a2 = xaObjWasmPpLassign(cold, al_wrap((np + xaObjWasmLen(hot))), head(a1), tail(a1));
+  return cons(reverse(head(a2)), tail(a2));
+}
+
+/**
+ * Turn a post-processed reversed body into forward bytes, renumbering (call op idx) placeholders through remap and
+ * (loc op idx) placeholders through the local map lmap (indices it does not hold, the parameters, stay).
+ */
+export function xaObjWasmPpFix(rev: unknown, remap: unknown, lmap: unknown, out: unknown): unknown {
+  if ((rev === null)) {
+    return out;
+  } else if (pairp(head(rev))) {
+    const x = head(rev);
+    const v = nth(2n, x);
+    const n = (
+      al_eq(head(x), sym("loc"))
+        ? (() => {
+          const l = lmap.get(v);
+          if ((l === null)) {
+            return v;
+          } else {
+            return l;
+          }
+        })()
+        : remap.get(v)
+    );
+    return xaObjWasmPpFix(tail(rev), remap, lmap, cons(nth(1n, x), xaObjWasmPpRevcat(xaObjWasmUleb(n, null), out)));
+  } else {
+    return xaObjWasmPpFix(tail(rev), remap, lmap, cons(head(rev), out));
+  }
+}
+
+/** Prepend the reverse of xs onto acc. */
+export function xaObjWasmPpRevcat(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaObjWasmPpRevcat(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Map function index -> call targets of post-processed funcs (typeidx locals body-rev targets) starting at nimp. */
+export function xaObjWasmPpCallmap(fs: unknown, i: unknown, m: unknown): unknown {
+  if ((fs === null)) {
+    return m;
+  } else {
+    return xaObjWasmPpCallmap(tail(fs), al_wrap((i + 1n)), mapPut(m, i, nth(3n, head(fs))));
+  }
+}
+
+/** Mark every function index reachable from the worklist through the call map. */
+export function xaObjWasmPpReach(work: unknown, cm: unknown, seen: unknown): unknown {
+  if ((work === null)) {
+    return seen;
+  } else if ((!(seen.get(head(work)) === null))) {
+    return xaObjWasmPpReach(tail(work), cm, seen);
+  } else {
+    return xaObjWasmPpReach(xaAppendFast(cm.get(head(work)), tail(work)), cm, mapPut(seen, head(work), true));
+  }
+}
+
+/** Identity index map for the nimp imported functions. */
+export function xaObjWasmPpImpMap(i: unknown, n: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaObjWasmPpImpMap(al_wrap((i + 1n)), n, mapPut(m, i, i));
+  }
+}
+
+/** Assign consecutive new indices (from next) to the reachable functions, returning the old -> new map. */
+export function xaObjWasmPpRenum(fs: unknown, i: unknown, next: unknown, seen: unknown, m: unknown): unknown {
+  if ((fs === null)) {
+    return m;
+  } else if ((seen.get(i) === null)) {
+    return xaObjWasmPpRenum(tail(fs), al_wrap((i + 1n)), next, seen, m);
+  } else {
+    return xaObjWasmPpRenum(tail(fs), al_wrap((i + 1n)), al_wrap((next + 1n)), seen, mapPut(m, i, next));
+  }
+}
+
+/**
+ * Final encoder funcs (typeidx locals body) of the reachable functions (typeidx locals body-rev targets local-map),
+ * in index order.
+ */
+export function xaObjWasmPpKeep(fs: unknown, i: unknown, seen: unknown, remap: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else if ((seen.get(i) === null)) {
+    return xaObjWasmPpKeep(tail(fs), al_wrap((i + 1n)), seen, remap, acc);
+  } else {
+    const f = head(fs);
+    return xaObjWasmPpKeep(tail(fs), al_wrap((i + 1n)), seen, remap, cons([nth(0n, f), nth(1n, f), xaObjWasmPpFix(nth(2n, f), remap, nth(4n, f), null)], acc));
+  }
+}
+
+/**
+ * Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
+ * (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+ */
+export function xaObjWasmPpShake(fs: unknown, nimp: unknown, roots: unknown): unknown {
+  const seen = xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, new Map()), new Map());
+  const remap = xaObjWasmPpRenum(fs, nimp, nimp, seen, xaObjWasmPpImpMap(0n, nimp, new Map()));
+  return cons(xaObjWasmPpKeep(fs, nimp, seen, remap, null), remap);
+}
+
+/** Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7). */
+export function xaObjWasmPpRun(body: unknown, rv: unknown): unknown {
+  const r = xaObjWasmPpBody(body, 64n, null, rv, 7n);
+  return xaObjWasmPpFix(nth(0n, r), xaObjWasmPpImpMap(0n, 16n, new Map()), nth(3n, r), null);
+}
+
+/** Post-processed (typeidx locals body-rev targets local-map) record of a parameterless body for the shake cases. */
+export function xaObjWasmPpRec(body: unknown): unknown {
+  const r = xaObjWasmPpBody(body, 0n, null, null, 0n);
+  return [0n, null, nth(0n, r), nth(1n, r), nth(3n, r)];
+}
+
+/** Name of each failing post-pass case among (name got want) triples. */
+export function xaObjWasmPpCheck(cases: unknown, acc: unknown): unknown {
+  if ((cases === null)) {
+    return reverse(acc);
+  } else if (al_equal(nth(1n, head(cases)), nth(2n, head(cases)))) {
+    return xaObjWasmPpCheck(tail(cases), acc);
+  } else {
+    return xaObjWasmPpCheck(tail(cases), cons(nth(0n, head(cases)), acc));
+  }
+}
+
+/**
+ * Post-pass regression cases: tee/elision, immediates that look like local ops, compare inversion, trap branch
+ * depths with label shifting (one and two wrapper blocks) and dead-function shaking with call renumbering.
+ */
+export function xaObjWasmPpSelftest(): unknown {
+  const tbr = [sym("tbr")];
+  const sh = xaObjWasmPpShake([xaObjWasmPpRec([16n, 3n]), xaObjWasmPpRec([16n, 1n]), xaObjWasmPpRec([16n, 0n])], 1n, [1n]);
+  const rl = xaObjWasmPpBody([32n, 3n, 32n, 3n, 124n, 32n, 2n, 26n, 34n, 0n, 26n], 1n, [126n, 127n, 126n, 126n], null, 0n);
+  return xaObjWasmPpCheck([
+    [
+      "tee-and-elide",
+      xaObjWasmPpRun([32n, 0n, 33n, 1n, 32n, 1n, 32n, 1n, 124n, 33n, 2n, 32n, 2n, 26n], null),
+      [32n, 0n, 34n, 1n, 32n, 1n, 124n, 26n]
+    ],
+    [
+      "immediates",
+      xaObjWasmPpRun([66n, 33n, 32n, 33n, 33n, 33n, 32n, 5n, 65n, 161n, 33n, 26n], null),
+      [66n, 33n, 32n, 33n, 33n, 33n, 32n, 5n, 65n, 161n, 33n, 26n]
+    ],
+    [
+      "cmp-invert",
+      xaObjWasmPpRun([32n, 0n, 32n, 1n, 81n, 33n, 2n, 32n, 2n, 69n, 13n, 0n], null),
+      [32n, 0n, 32n, 1n, 82n, 13n, 0n]
+    ],
+    [
+      "cmp-keep",
+      xaObjWasmPpRun([32n, 0n, 32n, 1n, 81n, 33n, 2n, 32n, 2n, 69n, 32n, 2n, 26n], null),
+      [32n, 0n, 32n, 1n, 81n, 34n, 2n, 69n, 32n, 2n, 26n]
+    ],
+    [
+      "trap-depth",
+      xaObjWasmPpRun([2n, 64n, 65n, 1n, tbr, 12n, 1n, 65n, 0n, 14n, 1n, 0n, 1n, 11n, 0n], null),
+      [2n, 64n, 2n, 64n, 65n, 1n, 13n, 1n, 12n, 2n, 65n, 0n, 14n, 1n, 0n, 2n, 11n, 0n, 11n, 16n, 7n, 0n]
+    ],
+    [
+      "trap-result",
+      xaObjWasmPpRun([65n, 1n, tbr, 66n, 5n], [126n]),
+      [2n, 64n, 2n, 126n, 65n, 1n, 13n, 1n, 66n, 5n, 11n, 15n, 11n, 16n, 7n, 0n]
+    ],
+    ["shake-funcs", xaListLen(head(sh)), 2n],
+    ["shake-calls", nth(2n, head(head(sh))), [16n, 2n]],
+    ["shake-import", nth(2n, nth(1n, head(sh))), [16n, 0n]],
+    ["shake-dead", tail(sh).get(2n), null],
+    ["relocal-decls", nth(2n, rl), [126n, 127n]],
+    [
+      "relocal-body",
+      xaObjWasmPpFix(nth(0n, rl), new Map(), nth(3n, rl), null),
+      [32n, 1n, 32n, 1n, 124n, 32n, 2n, 26n, 34n, 0n, 26n]
+    ]
+  ], null);
+}
+
+/** CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes. */
+/** @caps !io */
+export function xaObjWasmPpSelftestCli(): unknown {
+  const bad = xaObjWasmPpSelftest();
+  if ((bad === null)) {
+    print("[PASS] wasm body post-pass self-test (12 cases)");
+    return 0n;
+  } else {
+    throw new Error(("wasm body post-pass self-test failed: " + formatSexp(bad)));
   }
 }
 
