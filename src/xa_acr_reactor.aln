@@ -45,7 +45,7 @@
       (xa-acr-reactor-rev-prepend (car groups) acc))))
 
 ;; Flatten a list of Alien-S v2 form groups preserving declaration order.
-(def- xa-acr-reactor-concat (groups)
+(def xa-acr-reactor-concat (groups)
   (reverse (xa-acr-reactor-concat-rev groups nil)))
 
 ;;; ============================================================================

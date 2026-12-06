@@ -10,7 +10,6 @@ func alQuasiquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 
 // Return additional static .data forms for distributed node diagnostics and ALNODE02 handshake labels.
-// local
 func xaAcrReactorNodeDataForms() any {
 	return []any{
 		[]any{
@@ -3826,7 +3825,6 @@ func xaAcrReactorNodeConnectRoutines() any {
 }
 
 // Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
-// local
 func xaAcrReactorNodeRoutines() any {
 	return xaAcrReactorConcat(
 		[]any{

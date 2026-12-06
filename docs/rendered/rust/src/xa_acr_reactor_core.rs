@@ -4945,8 +4945,7 @@ fn xa_acr_reactor_core_publish_routines() -> Val {
 }
 
 /// Return Alien-S v2 routines shared by the sharded reactor threads.
-// local
-fn xa_acr_reactor_core_routines() -> Val {
+pub fn xa_acr_reactor_core_routines() -> Val {
     xa_acr_reactor_concat(
         vec![
             xa_acr_reactor_core_shard_routines(),
@@ -4965,8 +4964,7 @@ fn xa_acr_reactor_core_routines() -> Val {
 }
 
 /// Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
-// local
-fn xa_acr_reactor_wait_routines() -> Val {
+pub fn xa_acr_reactor_wait_routines() -> Val {
     vec![
         vec![
             sym("routine"),

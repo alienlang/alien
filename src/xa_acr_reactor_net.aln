@@ -428,7 +428,7 @@
     ))
 
 ;; Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins.
-(def- xa-acr-reactor-unix-routines ()
+(def xa-acr-reactor-unix-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-unix-listen-routines)
       (xa-acr-reactor-unix-connect-routines)
@@ -1216,7 +1216,7 @@
     ))
 
 ;; Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
-(def- xa-acr-reactor-tcp-routines ()
+(def xa-acr-reactor-tcp-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-tcp-table-routines)
       (xa-acr-reactor-tcp-ref-routines)
@@ -1697,7 +1697,7 @@
     ))
 
 ;; Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
-(def- xa-acr-reactor-v6-udp-routines ()
+(def xa-acr-reactor-v6-udp-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-v6-parse-routines)
       (xa-acr-reactor-v6-fmt-routines)

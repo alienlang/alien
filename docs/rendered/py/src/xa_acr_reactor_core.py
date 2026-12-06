@@ -4327,7 +4327,6 @@ def xa_acr_reactor_core_publish_routines():
     ]
 
 # Return Alien-S v2 routines shared by the sharded reactor threads.
-# local
 def xa_acr_reactor_core_routines():
     return xa_acr_reactor_concat(
         [
@@ -4346,7 +4345,6 @@ def xa_acr_reactor_core_routines():
     )
 
 # Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
-# local
 def xa_acr_reactor_wait_routines():
     return [
         [

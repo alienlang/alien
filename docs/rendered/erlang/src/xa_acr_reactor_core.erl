@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 15 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([]).
+-export([xa_acr_reactor_core_routines/0, xa_acr_reactor_wait_routines/0]).
 
 %% Emit the monotonic clock, shard and per-fd record lookups, home locking and re-homing.
 % local
@@ -2816,7 +2816,6 @@ xa_acr_reactor_core_publish_routines() ->
     ].
 
 %% Return Alien-S v2 routines shared by the sharded reactor threads.
-% local
 xa_acr_reactor_core_routines() ->
     xa_acr_reactor_concat(
         [
@@ -2835,7 +2834,6 @@ xa_acr_reactor_core_routines() ->
     ).
 
 %% Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
-% local
 xa_acr_reactor_wait_routines() ->
     [
         [

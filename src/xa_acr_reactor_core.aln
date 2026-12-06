@@ -1385,7 +1385,7 @@
     ))
 
 ;; Return Alien-S v2 routines shared by the sharded reactor threads.
-(def- xa-acr-reactor-core-routines ()
+(def xa-acr-reactor-core-routines ()
   (xa-acr-reactor-concat
     (list (xa-acr-reactor-core-shard-routines)
       (xa-acr-reactor-core-heap-routines)
@@ -1400,7 +1400,7 @@
       (xa-acr-reactor-core-publish-routines))))
 
 ;; Return the reactor park and wait-fd routines (kept right after xa-acr-reactor-core-routines in the forms order).
-(def- xa-acr-reactor-wait-routines ()
+(def xa-acr-reactor-wait-routines ()
   '(
     ;; Link a stack-pinned waiter on its routed shard and consume its completion before returning.
     ;; persist0 bit 0 selects the permanent owned-handle registration; bits 1.. carry an optional drain

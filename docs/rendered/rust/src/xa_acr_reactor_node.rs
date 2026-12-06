@@ -1,8 +1,7 @@
 // [Alien pure view (rust) | 16 fns, 0 structs | 0 effectful]
 
 /// Return additional static .data forms for distributed node diagnostics and ALNODE02 handshake labels.
-// local
-fn xa_acr_reactor_node_data_forms() -> Val {
+pub fn xa_acr_reactor_node_data_forms() -> Val {
     vec![
         vec![
             sym("data"),
@@ -3321,8 +3320,7 @@ fn xa_acr_reactor_node_connect_routines() -> Val {
 }
 
 /// Return Alien-S v2 routines for ACR distributed node-listen, node-connect and remote send primitives.
-// local
-fn xa_acr_reactor_node_routines() -> Val {
+pub fn xa_acr_reactor_node_routines() -> Val {
     xa_acr_reactor_concat(
         vec![
             xa_acr_reactor_node_hs_routines(),
