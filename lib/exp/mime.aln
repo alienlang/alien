@@ -971,14 +971,26 @@
             ((delim-ok? s (fx+ p (len nlb)) n) (fx+ p (len nlb)))
             (t (open-search s nlb (fx+ p 1) n)))))
 
+  ;; True when a seven-byte little-endian word has a zero lane. A borrow can
+  ;; flag a neighboring lane too, which is harmless for this any-lane test.
+  (def- zero-lane? ((w i64)) -> bool
+    (not (fx= (fxand (fxand (fx- w 282578800148737) (fxxor w -1)) 36170086419038336) 0)))
+
+  ;; Skip runs of ordinary header text. Controls (including HTAB and line
+  ;; terminators) and DEL go through line-end's scalar classification.
+  (def- header-run? ((w i64)) -> bool
+    (not (or (zero-lane? (fxand w 63297651233317088)) (zero-lane? (fxxor w 35887507618889599)))))
+
   ;; Finds the LF that ends the header line at i before lim: its index, -1 when lim is reached, -2 on a control byte.
   (def- line-end ((s str) (i i64) (lim i64)) -> i64
-    (if (fx>= i lim) -1
-      (let ((b (byte s i)))
-        (cond ((fx= b 10) i)
-              ((fx= b 13) (cond ((fx>= (fx+ i 1) lim) -1) ((fx= (byte s (fx+ i 1)) 10) (fx+ i 1)) (t -2)))
-              ((vbyte? b) (line-end s (fx+ i 1) lim))
-              (t -2)))))
+    (cond
+      ((fx>= i lim) -1)
+      ((and (fx<= (fx+ i 7) lim) (header-run? (bytes-u56-at s i))) (line-end s (fx+ i 7) lim))
+      (t (let ((b (byte s i)))
+           (cond ((fx= b 10) i)
+                 ((fx= b 13) (cond ((fx>= (fx+ i 1) lim) -1) ((fx= (byte s (fx+ i 1)) 10) (fx+ i 1)) (t -2)))
+                 ((vbyte? b) (line-end s (fx+ i 1) lim))
+                 (t -2))))))
 
   ;; Parses part header lines from i into a Scan (pos = body start, params = headers). The block, blank line
   ;; included, must end before lim, and its re-encoded form ("Name: value\r\n" lines and a blank line) must fit
