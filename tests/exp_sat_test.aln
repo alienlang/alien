@@ -1,5 +1,10 @@
-;;; Pure certificate, input, and benchmark regressions for exp.sat.
+;;; Pure certificate, input, and benchmark regressions for exp.sat, including the flat engine API, the DIMACS and
+;;; DRAT parsers of exp.sat_dimacs, and exact search counters pinned to the C reference of bench/sat/cdcl.c.
 (import exp.sat :as sat)
+(import exp.sat_dimacs :as d)
+(import exp.sat_gen :as g)
+(import exp.sat_arena :as a)
+(import exp.sat_check :as k)
 (import result :as r)
 
 ;; Labels a decision only after the expected status and its certificate both check out.
@@ -303,6 +308,207 @@
         (bench-random 40 1 t) (bench-random 40 7 nil) (bench-random 50 1 t) (bench-random 50 3 nil)
         (bench-random 60 2 t) (bench-random 60 1 nil) (bench-random 75 1 t) (bench-random 75 3 nil)))
 
+;; ---- Flat engine API ----
+
+;; The FlatCnf of a valid clause list (an empty formula when the list is invalid).
+(def- flat ((n i64) (cs (list (list i64)))) -> d/FlatCnf
+  (match (d/flat-from-lists n cs) ((r/Ok f) f) (_ (d/make-flatcnf 0 0 (i32-vec-make 0 0)))))
+
+;; Unlimited budget with proof logging.
+(def- full () -> sat/SatBudget (sat/make-satbudget 2000000000 2000000000 1000000000000000 134217724 t))
+
+;; True when the flat solve of cnf ends with status st and, for a decision, its certificate checks out.
+(def- flat-certified ((cnf d/FlatCnf) (st i64)) -> bool
+  (let ((run (sat/sat-solve-flat cnf (full))))
+    (and (fx= (sat/satrun-status run) st)
+         (cond ((fx= st 10) (sat/sat-run-model-ok cnf run)) ((fx= st 20) (sat/sat-run-proof-ok cnf run)) (t t)))))
+
+;; Status and reason of a flat solve under a budget.
+(def- flat-unknown ((cnf d/FlatCnf) (b sat/SatBudget) (why str)) -> bool
+  (let ((run (sat/sat-solve-flat cnf b))) (and (fx= (sat/satrun-status run) 0) (equal (sat/satrun-reason run) why))))
+
+;; The exact search of a generated instance: status and the six counters of the C reference comparator.
+(def- trace ((x g/GenCnf) (want (list i64))) -> str
+  (let* ((cnf (flat (g/gencnf-nvars x) (g/gencnf-clauses x))) (run (sat/sat-solve-flat cnf (full)))
+         (got (list (sat/satrun-status run) (sat/satrun-conflicts run) (sat/satrun-decisions run) (sat/satrun-propagations run)
+                    (sat/satrun-restarts run) (sat/satrun-reductions run) (sat/satrun-deleted run)))
+         (cert (if (fx= (sat/satrun-status run) 10) (sat/sat-run-model-ok cnf run) (sat/sat-run-proof-ok cnf run))))
+    (test (and (equal got want) cert) (cat "trace " (g/gencnf-name x) " " (format-sexp got)))))
+
+;; Search counters pinned to bench/sat/cdcl.c (status, conflicts, decisions, propagations, restarts, reductions,
+;; deleted), covering restarts, clause database reduction and deletion.
+(def- trace-tests () -> (list str)
+  (list (trace (g/gen-php 5) (list 20 144 167 1666 1 0 0))
+        (trace (g/gen-php 7) (list 20 3844 4599 48424 20 1 996))
+        (trace (g/gen-queens 8) (list 10 15 41 322 0 0 0))
+        (trace (g/gen-mchess 6) (list 20 42 51 940 0 0 0))
+        (trace (g/gen-ramsey 3 4 8 10) (list 10 40 68 277 0 0 0))
+        (trace (g/gen-tseitin 20 1) (list 20 6240 10208 48315 29 2 2644))
+        (trace (g/gen-rand-k 150 639 3 1) (list 10 951 1157 31653 6 0 0))
+        (trace (g/gen-color 300 3 720 1) (list 10 550 833 94617 4 0 0))))
+
+;; True when text parses to a FlatCnf with these counts and literal stream.
+(def- parses-to ((text str) (n i64) (m i64) (lits (list i64))) -> bool
+  (match (d/dimacs-parse-flat text)
+    ((r/Ok f) (and (fx= (d/flatcnf-nvars f) n) (fx= (d/flatcnf-nclauses f) m) (equal (d/flat-to-lists f) (split-lits lits nil nil))))
+    (_ nil)))
+
+;; Clause lists of a 0-terminated literal list.
+(def- split-lits ((xs (list i64)) (cur (list i64)) (acc (list (list i64)))) -> (list (list i64))
+  (cond ((null xs) (reverse acc)) ((fx= (car xs) 0) (split-lits (cdr xs) nil (cons (reverse cur) acc))) (t (split-lits (cdr xs) (cons (car xs) cur) acc))))
+
+;; True when the flat parser rejects text with exactly this message.
+(def- flat-rejects ((text str) (msg str)) -> bool
+  (match (d/dimacs-parse-flat text) ((r/Err got) (equal got msg)) (_ nil)))
+
+;; The flat DIMACS parser: layout tolerance, exact counts, and every rejection class.
+(def- flat-parse-tests () -> (list str)
+  (list (test (parses-to "p cnf 0 0\n" 0 0 nil) "flat: empty formula")
+        (test (parses-to "c a\n  c b\np cnf 3 2\r\n1 -2\n 0 \t2\n3 0\n" 3 2 (list 1 -2 0 2 3 0)) "flat: layout")
+        (test (parses-to "p cnf 2 1\n0\nc trailing\n" 2 1 (list 0)) "flat: empty clause, trailing comment")
+        (test (parses-to "p cnf 9 1\n007 -09 0\n" 9 1 (list 7 -9 0)) "flat: leading zeros")
+        (test (flat-rejects "" "dimacs: missing problem line") "flat: no header")
+        (test (flat-rejects "p dnf 1 1\n1 0\n" "dimacs: invalid problem line") "flat: wrong format")
+        (test (flat-rejects "p cnf 1\n1 0\n" "dimacs: invalid problem line") "flat: short header")
+        (test (flat-rejects "p cnf 1 1 x\n1 0\n" "dimacs: invalid problem line") "flat: header junk")
+        (test (flat-rejects "p cnf -1 0\n" "dimacs: invalid or oversized counts") "flat: negative nvars")
+        (test (flat-rejects "p cnf 4000001 0\n" "dimacs: invalid or oversized counts") "flat: nvars limit")
+        (test (flat-rejects "p cnf 2 1\n3 0\n" "dimacs: invalid literal") "flat: literal range")
+        (test (flat-rejects "p cnf 2 1\n-0\n" "dimacs: invalid literal") "flat: minus zero")
+        (test (flat-rejects "p cnf 2 1\n00\n" "dimacs: invalid literal") "flat: zero spelling")
+        (test (flat-rejects "p cnf 2 1\n1x 0\n" "dimacs: invalid literal") "flat: junk literal")
+        (test (flat-rejects "p cnf 2 1\n--1 0\n" "dimacs: invalid literal") "flat: double sign")
+        (test (flat-rejects "p cnf 2 1\n99999999999999999999999 0\n" "dimacs: invalid literal") "flat: huge literal")
+        (test (flat-rejects "p cnf 2 2\n1 0\n" "dimacs: incomplete clauses") "flat: missing clause")
+        (test (flat-rejects "p cnf 2 1\n1 2\n" "dimacs: incomplete clauses") "flat: open clause")
+        (test (flat-rejects "p cnf 2 1\n1 0 2 0\n" "dimacs: extra clause data") "flat: extra clause")))
+
+;; List conversion, formatting round trips and DRAT parsing.
+(def- flat-convert-tests () -> (list str)
+  (let ((f (flat 3 (list (list 1 -2) (list 3) nil))))
+    (list (test (equal (d/flat-to-lists f) (list (list 1 -2) (list 3) nil)) "flat: list round trip")
+          (test (equal (d/flat-dimacs f) "p cnf 3 3\n1 -2 0\n3 0\n0\n") "flat: canonical text")
+          (test (parses-to (d/flat-dimacs f) 3 3 (list 1 -2 0 3 0 0)) "flat: text round trip")
+          (test (match (d/flat-from-lists 2 (list (list 1 3))) ((r/Err _) t) (_ nil)) "flat: list literal range")
+          (test (match (d/flat-from-lists 2 (list (list 1 0))) ((r/Err _) t) (_ nil)) "flat: list zero literal")
+          (test (match (d/flat-from-lists -1 nil) ((r/Err _) t) (_ nil)) "flat: list nvars")
+          (test (match (d/drat-parse-flat "1 -2 0\nd 1 -2 0\n0\n" 2) ((r/Ok v) (equal (len v) 7)) (_ nil)) "drat: records")
+          (test (match (d/drat-parse-flat "1 x 0\n" 2) ((r/Err _) t) (_ nil)) "drat: bad token")
+          (test (match (d/drat-parse-flat "1 2\n" 2) ((r/Err _) t) (_ nil)) "drat: unterminated")
+          (test (match (d/drat-parse-flat "d 0\n" 2) ((r/Err _) t) (_ nil)) "drat: empty deletion")
+          (test (match (d/drat-parse-flat "3 0\n" 2) ((r/Err _) t) (_ nil)) "drat: literal range"))))
+
+;; Statuses, budgets and certificates of sat-solve-flat, including sparse renumbering and DRAT checking.
+(def- flat-solve-tests () -> (list str)
+  (let* ((xor2 (flat 2 (list (list 1 2) (list -1 -2) (list 1 -2) (list -1 2))))
+         (php3 (flat 12 (pigeon 3)))
+         (sparse (flat 100000 (list (list 99999 -50000) (list 50000) (list -1 -99999 7))))
+         (run (sat/sat-solve-flat sparse (full))) (model (sat/sat-run-model run)))
+    (list (test (flat-certified (flat 3 nil) 10) "flat: empty formula SAT")
+          (test (flat-certified (flat 2 (list (list 1) nil)) 20) "flat: empty clause UNSAT")
+          (test (fx= (sat/satrun-status (sat/sat-solve-flat (flat 2 (list nil)) (sat/make-satbudget 0 0 0 134217724 nil))) 20) "flat: empty clause needs no budget")
+          (test (flat-unknown (flat 1 (list (list 1) (list -1))) (sat/make-satbudget 0 9 9 134217724 t) "max-conflicts") "flat: unit conflict budget")
+          (test (flat-certified (flat 1 (list (list 1) (list -1))) 20) "flat: contradictory units")
+          (test (flat-certified xor2 20) "flat: binary core")
+          (test (flat-certified php3 20) "flat: PHP 3")
+          (test (flat-unknown php3 (sat/make-satbudget 2 1000 1000000 134217724 t) "max-conflicts") "flat: conflict budget")
+          (test (flat-unknown php3 (sat/make-satbudget 1000 1 1000000 134217724 t) "max-decisions") "flat: decision budget")
+          (test (flat-unknown php3 (sat/make-satbudget 1000 1000 0 134217724 t) "work-limit") "flat: propagation budget")
+          (test (flat-unknown (d/make-flatcnf 1 1 (i32-vec-make 1 5)) (full) "invalid-cnf") "flat: literal outside nvars")
+          (test (flat-unknown (d/make-flatcnf 2 1 (i32-vec-make 1 1)) (full) "invalid-cnf") "flat: unterminated stream")
+          (test (flat-unknown (d/make-flatcnf -3 0 (i32-vec-make 0 0)) (full) "invalid-cnf") "flat: negative nvars")
+          (test (and (fx= (sat/satrun-status run) 10) (sat/sat-run-model-ok sparse run) (fx= (length model) 100000)
+                     (fx= (nth 49999 model) 50000) (fx= (nth 99998 model) 99999) (fx= (nth 6 model) -7) (fx= (car model) -1))
+                "flat: sparse variables renumbered")
+          (test (flat-certified sparse 10) "flat: sparse certificate")
+          (test (match (sat/sat-run-result (sat/sat-solve-flat php3 (full))) ((sat/Unsat p) (sat/sat-verify-rup 12 (pigeon 3) p)) (_ nil))
+                "flat: legacy proof view")
+          (test (sat/sat-check-drat xor2 "1 0\n0\n") "drat: valid refutation")
+          (test (sat/sat-check-drat xor2 "1 0\nd 1 2 0\n0\n") "drat: deletions accepted")
+          (test (not (sat/sat-check-drat xor2 "d 1 2 0\n1 0\n0\n")) "drat: deleted binary leaves propagation")
+          (test (not (sat/sat-check-drat php3 "d 1 2 3 0\n0\n")) "drat: deleted long clause leaves propagation")
+          (test (sat/sat-check-drat (flat 3 (list (list 1 2) (list -1 -2) (list 1 -2) (list -1 2))) "d 1 2 3 0\nd 1 3 0\nd 1 0\n1 0\n0\n")
+                "drat: absent and unit deletions ignored")
+          (test (sat/sat-check-drat xor2 "1 0\n") "drat: refutation by propagation")
+          (test (not (sat/sat-check-drat xor2 "")) "drat: no refutation")
+          (test (not (sat/sat-check-drat (flat 3 (list (list 1 2 3))) "1 0\n0\n")) "drat: non-RUP lemma")
+          (test (not (sat/sat-check-drat xor2 "1 x 0\n")) "drat: unparsable"))))
+
+;; ---- Review regressions (resource limits, proof views, malformed inputs) ----
+
+;; The FlatCnf parsed from DIMACS text (an empty formula when it does not parse).
+(def- parsed ((text str)) -> d/FlatCnf
+  (match (d/dimacs-parse-flat text) ((r/Ok f) f) (_ (d/make-flatcnf 0 0 (i32-vec-make 0 0)))))
+
+;; A stream of reps copies of the clause (x) (or of the empty clause when x is 0), then the unit clause (last).
+(def- padded ((reps i64) (x i64) (last i64)) -> i32-vec
+  (let* ((w (if (fx= x 0) 1 2)) ((v !i32-vec) (i32-vec-make (fx+ (fx* reps w) 2) 0)) ((v !i32-vec) (pad-fill v 0 reps x)))
+    (put v (fx* reps w) last)))
+
+;; Writes the padding clauses of padded.
+(def- pad-fill ((v !i32-vec) (i i64) (reps i64) (x i64)) -> !i32-vec
+  (cond ((fx>= i reps) v) ((fx= x 0) (pad-fill v (fx+ i 1) reps x)) (t (pad-fill (put v (fx* 2 i) x) (fx+ i 1) reps x))))
+
+;; Budget with a word cap (proof logging p).
+(def- capped ((words i64) (p bool)) -> sat/SatBudget (sat/make-satbudget 2000000000 2000000000 1000000000000000 words p))
+
+;; Solves cnf under word caps cs: every run must be UNSAT with a certified proof (when logged) or memory-limit; the
+;; result counts memory-limit runs that stopped after at least one conflict (the growth path mid-search).
+(def- cap-sweep ((cnf d/FlatCnf) (cs (list i64)) (p bool) (mid i64)) -> i64
+  (if (null cs) mid
+    (let* ((run (sat/sat-solve-flat cnf (capped (car cs) p))) (st (sat/satrun-status run)))
+      (cond
+        ((and (fx= st 20) (or (not p) (sat/sat-run-proof-ok cnf run))) (cap-sweep cnf (cdr cs) p mid))
+        ((and (fx= st 0) (equal (sat/satrun-reason run) "memory-limit"))
+         (cap-sweep cnf (cdr cs) p (if (fx> (sat/satrun-conflicts run) 0) (fx+ mid 1) mid)))
+        (t -1000000)))))
+
+;; Caps lo, lo + step, ... below hi.
+(def- caps ((lo i64) (hi i64) (step i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (caps (fx+ lo step) hi step))))
+
+;; HIGH-1: no input raises or allocates far beyond its distinct variables; arenas honor the word cap.
+(def- resource-tests () -> (list str)
+  (let* ((dup (sat/sat-solve-flat (d/make-flatcnf 1900000 950001 (padded 950000 1 1900000)) (full)))
+         (dupm (sat/sat-run-model dup))
+         (emp-cnf (d/make-flatcnf 1890390 950001 (padded 950000 0 1890390)))
+         (emp (sat/sat-solve-flat emp-cnf (full)))
+         (php6 (flat 42 (pigeon 6))) (sweep (caps 2000 60000 1000)))
+    (list (test (not (sat/sat-check-drat (parsed "p cnf 4000000 1\n1 0\n") "0\n")) "drat: declared 4M variables, one used")
+          (test (sat/sat-check-drat (parsed "p cnf 4000000 2\n4000000 0\n-4000000 0\n") "0\n") "drat: sparse formula variables")
+          (test (sat/sat-check-drat (parsed "p cnf 4000000 4\n1 3999999 0\n1 -3999999 0\n-1 3999999 0\n-1 -3999999 0\n") "1 0\n0\n")
+                "drat: sparse renumbered lemma")
+          (test (not (sat/sat-check-drat (parsed "p cnf 4000000 2\n1 3999999 0\n1 -3999999 0\n") "1 0\n0\n")) "drat: sparse satisfiable formula")
+          (test (sat/sat-check-drat (parsed "p cnf 4000000 2\n5 0\n-5 0\n") "3999000 0\n0\n") "drat: fresh proof variable")
+          (test (and (fx= (sat/satrun-status dup) 10) (fx= (car dupm) 1) (fx= (nth 1899999 dupm) 1900000)) "flat: duplicate clauses do not inflate")
+          (test (and (fx= (sat/satrun-status emp) 20) (sat/sat-run-proof-ok emp-cnf emp)) "flat: empty clauses refute before allocation")
+          (test (flat-unknown php6 (capped 1000 t) "memory-limit") "flat: arena over the word cap")
+          (test (flat-unknown php6 (capped -5 nil) "memory-limit") "flat: negative word cap")
+          (test (fx> (cap-sweep php6 sweep t 0) 0) "flat: growth over the cap mid-search (logged)")
+          (test (fx> (cap-sweep php6 sweep nil 0) 0) "flat: growth over the cap mid-search")
+          (test (flat-certified php6 20) "flat: uncapped PHP 6")
+          (test (fx= (len (a/arena-new (a/arena-normalize (i32-vec-make 2 0) 2 1) 1 nil 100)) 0) "arena: new over the cap is empty"))))
+
+;; HIGH-2, MEDIUM-1, MEDIUM-2, LOW-2, LOW-3.
+(def- review-tests () -> (list str)
+  (let* ((php4 (flat 20 (pigeon 4))) (run (sat/sat-solve-flat php4 (sat/sat-budget-default)))
+         (logged (sat/sat-solve-flat php4 (full)))
+         (good (flat 2 (list (list 1))))
+         (grun (sat/sat-solve-flat good (sat/sat-budget-default)))
+         (empty-norm (a/arena-normalize (i32-vec-make 1 0) 1 1)))
+    (list (test (match (d/drat-parse-flat "4500000 0\n" 5000000) ((r/Err _) t) (_ nil)) "drat: nv above flat-max-vars")
+          (test (match (d/drat-parse-flat "1 0\n" -1) ((r/Err _) t) (_ nil)) "drat: negative nv")
+          (test (match (d/drat-parse-flat "4000000 -4000000 0\n" 4000000) ((r/Ok v) (equal (len v) 3)) (_ nil)) "drat: nv at flat-max-vars")
+          (test (and (fx= (sat/satrun-status run) 20) (null (sat/sat-run-proof run))) "flat: no proof without logging")
+          (test (match (sat/sat-run-result run) ((sat/Unsat p) (null p)) (_ nil)) "flat: unlogged result carries no proof")
+          (test (not (sat/sat-run-proof-ok php4 run)) "flat: unlogged run is not certified")
+          (test (sat/sat-verify-rup 20 (pigeon 4) (sat/sat-run-proof logged)) "flat: logged proof verifies")
+          (test (sat/sat-run-model-ok good grun) "flat: model of the solved formula")
+          (test (not (sat/sat-run-model-ok (d/make-flatcnf 2 1 (put (i32-vec-make 1 0) 0 -1)) grun)) "flat: unterminated clause rejected")
+          (test (not (sat/sat-run-model-ok (d/make-flatcnf 2 1 (put (i32-vec-make 2 0) 0 -999)) grun)) "flat: out-of-range literal rejected")
+          (test (match (d/drat-parse-flat "c comment\n1 0\n0\n" 2) ((r/Ok v) (equal (len v) 3)) (_ nil)) "drat: first-line comment")
+          (test (not (k/check-drup-flat empty-norm 1 (i32-vec-make 0 0) -99 999)) "drup: span checked before empty clause")
+          (test (k/check-drup-flat empty-norm 1 (i32-vec-make 0 0) 0 0) "drup: empty clause refutes"))))
+
 ;; Filters out successful checks while retaining a precise failure list.
 (def- failures ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (failures (cdr xs) (if (fx= (len (car xs)) 0) acc (cons (car xs) acc)))))
@@ -311,6 +517,7 @@
 (def main () -> str
   (let* ((checks (append (boundary-tests) (certificate-tests) (dimacs-tests) (encoder-tests) (exhaustive 0 nil)
                    (list (bench-php 3) (bench-php 4) (bench-php 5) (bench-php 6) (bench-sudoku))
-                   (queens 1 nil) (graph-tests) (ramsey-tests) (random-tests)))
+                   (queens 1 nil) (graph-tests) (ramsey-tests) (random-tests)
+                   (flat-parse-tests) (flat-convert-tests) (flat-solve-tests) (trace-tests) (resource-tests) (review-tests)))
          (fail (failures checks nil)))
     (if (null fail) (cat "ALL_TESTS_PASSED " (str (length checks)) " checks") (cat "FAIL: " (format-sexp fail)))))
