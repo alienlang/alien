@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 101 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -74,9 +74,16 @@ export function xaAirSroaVname(op: unknown): unknown {
   }
 }
 
-/** Integer payload of an `(imm-i k)` operand, or nil. */
+/**
+ * Fixnum payload of an `(imm-i k)` operand, or nil (also for a 64-bit literal outside the fixnum range, so constant
+ * folding never feeds a BigInt to the `fx*` ops).
+ */
 export function xaAirSroaImmInt(op: unknown): unknown {
-  if ((pairp(op) && al_eq(head(op), sym("imm-i")) && numberp(nth(1n, op)) && (!(f64p(nth(1n, op)))))) {
+  if ((pairp(op) &&
+    al_eq(head(op), sym("imm-i")) &&
+    numberp(nth(1n, op)) &&
+    (!(f64p(nth(1n, op)))) &&
+    al_truthy(xaAirLFixnumFits(nth(1n, op))))) {
     return nth(1n, op);
   } else {
     return null;
@@ -681,10 +688,10 @@ export function xaAirSroaCiOf(op: unknown, ci: unknown): unknown {
 export function xaAirSroaCvOf(op: unknown, cv: unknown): unknown {
   const tag = (pairp(op) ? head(op) : null);
   if (al_eq(tag, sym("imm-i"))) {
-    if (((!(xaAirSroaImmInt(op) === null)) && al_truthy(xaAirLFixnumFits(nth(1n, op))))) {
-      return cons(sym("i"), nth(1n, op));
-    } else {
+    if ((xaAirSroaImmInt(op) === null)) {
       return null;
+    } else {
+      return cons(sym("i"), nth(1n, op));
     }
   } else if (al_eq(tag, sym("imm-sym"))) {
     return cons(sym("s"), al_str(nth(1n, op)));
@@ -816,7 +823,7 @@ export function xaAirSroaFieldOp(r: unknown, op: unknown, args: unknown, ci: unk
         ? null
         : (xaAirSroaRSlots(r).get(al_wrap((11n + al_wrap((k * 8n))))) ?? null)
     );
-    if (pairp(s)) {
+    if ((pairp(s) && al_equal(head(s), "val"))) {
       return tail(s);
     } else {
       return null;
@@ -843,7 +850,7 @@ export function xaAirSroaHdrLoadP(r: unknown, args: unknown): unknown {
 /** Vector length of an active vector root, from its length slot, or nil. */
 export function xaAirSroaVecLen(r: unknown): unknown {
   const s = (xaAirSroaRSlots(r).get(3n) ?? null);
-  if ((al_equal(xaAirSroaRKind(r), "vec") && pairp(s))) {
+  if ((al_equal(xaAirSroaRKind(r), "vec") && pairp(s) && al_equal(head(s), "i64"))) {
     return xaAirSroaImmInt(tail(s));
   } else {
     return null;
@@ -1023,14 +1030,40 @@ export function xaAirSroaReach(work: unknown, blocks: unknown, blkidx: unknown, 
   }
 }
 
-/** Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. */
+/**
+ * Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
+ * a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
+ */
 export function xaAirSroaAliasArgs(args: unknown, j: unknown, ctx: unknown, good: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return acc;
   } else {
-    const nm = xaAirSroaVname(head(args));
+    const op = head(args);
+    const tag = (pairp(op) ? head(op) : null);
+    const nm = xaAirSroaVname(op);
     const rn = ((nm === null) ? null : ((nth(1n, ctx)).get(nm) ?? null));
-    return xaAirSroaAliasArgs(tail(args), al_wrap((j + 1n)), ctx, good, (((!(rn === null)) && good.has(rn)) ? cons(cons(j, rn), acc) : acc));
+    return xaAirSroaAliasArgs(tail(args), al_wrap((j + 1n)), ctx, good, ((al_eq(tag, sym("blk-ref")) || al_eq(tag, sym("sw-arm"))) ? xaAirSroaAliasNested([op], ctx, good, acc) : (((!(rn === null)) && good.has(rn)) ? cons(cons(j, rn), acc) : acc)));
+  }
+}
+
+/** Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1. */
+export function xaAirSroaAliasNested(ops: unknown, ctx: unknown, good: unknown, acc: unknown): unknown {
+  if ((ops === null)) {
+    return acc;
+  } else {
+    const op = head(ops);
+    const tag = (pairp(op) ? head(op) : null);
+    const nm = xaAirSroaVname(op);
+    const rn = ((nm === null) ? null : ((nth(1n, ctx)).get(nm) ?? null));
+    if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirSroaAliasNested(xaAppendFast(nth(2n, op), tail(ops)), ctx, good, acc);
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      return xaAirSroaAliasNested(cons(nth(2n, op), tail(ops)), ctx, good, acc);
+    } else if (((!(rn === null)) && good.has(rn))) {
+      return xaAirSroaAliasNested(tail(ops), ctx, good, cons(cons(-1n, rn), acc));
+    } else {
+      return xaAirSroaAliasNested(tail(ops), ctx, good, acc);
+    }
   }
 }
 
@@ -1055,7 +1088,9 @@ export function xaAirSroaUseAction(r: unknown, rn: unknown, pos: unknown, ins: u
   const src = xaAirInstSrc(ins);
   const ci = nth(0n, cs);
   const cv = nth(1n, cs);
-  if ((!(pairp(dsts) && (tail(dsts) === null)))) {
+  if ((pos < 0n)) {
+    return null;
+  } else if ((!(pairp(dsts) && (tail(dsts) === null)))) {
     return null;
   } else if (((al_equal(op, "h.refine") || al_equal(op, "h.check")) &&
     (!(al_equal((alias.get(xaAirVDstName(head(dsts))) ?? null), rn))))) {
@@ -1657,7 +1692,15 @@ export function xaAirSroaStSrcA(): unknown {
  * (kept), a pair compared by identity (kept), and a tuple read by constant index and length (replaced).
  */
 export function xaAirSroaStSrcB(): unknown {
-  return ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" + "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" + "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" + "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" + "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" + "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" + "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" + "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" + "    (block n ()\n      (ret b)))\n" + "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" + "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" + "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" + "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" + "    (block bad ()\n      (ret v))))\n");
+  return ("  (func sroa_pair ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (jump j c))\n" + "    (block j ((d val))\n      (= (x val) (h.cdr d))\n      (ret x)))\n" + "  (func sroa_merge ((a val) (b val) (f b1)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (f b1))\n      (br f l r))\n" + "    (block l ()\n      (= (c1 val) (h.cons a b))\n      (jump j c1))\n" + "    (block r ()\n      (= (c2 val) (h.cons b a))\n      (jump j c2))\n" + "    (block j ((d val))\n      (= (x val) (h.car d))\n      (ret x)))\n" + "  (func sroa_eq ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (c val) (h.cons a b))\n      (= (e b1) (h.eq c c))\n" + "      (br e y n))\n    (block y ()\n      (= (x val) (h.car c))\n      (ret x))\n" + "    (block n ()\n      (ret b)))\n" + "  (func sroa_vec ((a val) (b val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val))\n      (= (s val) (h.const (sym __struct_gp)))\n" + "      (= (v val) (h.vec.new s a b))\n      (= (n val) (h.vec.len v))\n      (= (k val) (h.const (i 3)))\n" + "      (= (ok b1) (h.fx.eq n k))\n      (br ok rd bad))\n" + "    (block rd ()\n      (= (i2 val) (h.const (i 2)))\n      (= (x val) (h.vec.ref v i2))\n      (ret x))\n" + "    (block bad ()\n      (ret v)))\n");
+}
+
+/**
+ * Self-test fixture functions, part 3: a pair passed as an `h.case` target argument (kept: the nested block reference
+ * is an escape) and a raw struct holding a non-fixnum 64-bit literal compared by `l.eq` (replaced, never folded).
+ */
+export function xaAirSroaStSrcC(): unknown {
+  return ("  (func sroa_case ((a val) (b val) (x val)) -> (val)\n    (attrs (effects read alloc move hp trap div) loop-opt)\n" + "    (block entry ((a val) (b val) (x val))\n      (= (c val) (h.cons a b))\n" + "      (h.case x (((i 1) (t1 c))) (default (t1 c)))\n      (jump (t1 c)))\n" + "    (block t1 ((p val))\n      (= (y val) (h.car p))\n      (ret y)))\n" + "  (func sroa_big ((a i64) (b i64)) -> (val)\n    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((a i64) (b i64))\n      (= (s val) (h.const (sym __struct_pt)))\n" + "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n" + "      (l.store (type i64) p (i 16) (i 4611686018427387904))\n      (l.store (type i64) p (i 24) b)\n" + "      (= (r val) (l.tag p (i 5)))\n      (= (x i64) (l.load (type i64) r (i 11)))\n" + "      (= (e b1) (l.eq x (i 4611686018427387904)))\n      (br e y n))\n" + "    (block y ()\n      (= (av val) (l.fix.word a))\n      (ret av))\n" + "    (block n ()\n      (= (bv val) (l.fix.word b))\n      (ret bv))))\n");
 }
 
 /** Number of instructions with opcode `op` over all blocks of a function. */
@@ -1714,7 +1757,7 @@ export function xaAirSroaStMap(fns: unknown, acc: unknown): unknown {
  * the failing check names.
  */
 export function xaAirSroaSelftest(): unknown {
-  const pr = xaAirParseStr(("(air-module st_sroa\n" + (xaAirSroaStSrcA() + xaAirSroaStSrcB())));
+  const pr = xaAirParseStr(("(air-module st_sroa\n" + (xaAirSroaStSrcA() + (xaAirSroaStSrcB() + xaAirSroaStSrcC()))));
   if (al_truthy(xaAirErrP(pr))) {
     return [("sroa-parse: " + al_str(tail(pr)))];
   } else {
@@ -1766,6 +1809,19 @@ export function xaAirSroaSelftest(): unknown {
         xaAirOptLicmStCheck(
           al_bool((xaAirSroaStN(m, "sroa_vec", "h.vec.new") === 0n)),
           "sroa-tuple-replaced"
+        ),
+        xaAirOptLicmStCheck(al_bool((xaAirSroaStN(m, "sroa_case", "h.cons") === 1n)), "sroa-hcase-arg-kept"),
+        xaAirOptLicmStCheck(
+          (
+            (xaAirSroaStN(m, "sroa_big", "l.alloc") === 0n)
+              ? (
+                (xaAirSroaStN(m, "sroa_big", "l.eq") === 1n)
+                  ? (al_truthy(xaAirSroaStBlkP(m, "sroa_big", "y")) ? xaAirSroaStBlkP(m, "sroa_big", "n") : null)
+                  : null
+              )
+              : null
+          ),
+          "sroa-big-imm-not-folded"
         )
       ],
       null
