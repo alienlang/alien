@@ -2227,6 +2227,17 @@
     (bytes-concat (reverse acc))
     (xa-rt-bmi2-bytes (cdr bs) (cons (bytes-byte (car bs)) acc))))
 
+;; Environment key whose value `1` makes `rt_ffi_bmi2_probe` pick the portable LEB128/ZigZag path (14 bytes).
+(def xa-rt-bmi2-env-key () "ALIEN_NO_BMI2=")
+
+;; Little-endian 32-bit word of env-key bytes `i..i+3`, so the probe's stack copy of the key always spells it
+;; (hand-typed immediates once stored "ALIEN_NO?BMI2=" and silently ignored ALIEN_NO_BMI2=1).
+(def- xa-rt-bmi2-key-le32 (i)
+  (let ((k (xa-rt-bmi2-env-key)))
+    (fxor (char-code-at k i)
+      (fxor (fxshl (char-code-at k (fx+ i 1)) 8)
+        (fxor (fxshl (char-code-at k (fx+ i 2)) 16) (fxshl (char-code-at k (fx+ i 3)) 24))))))
+
 ;; Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback).
 (def- xa-rt-ffi-bmi2-probe-onto (acc)
   (xa-asm acc
@@ -2235,11 +2246,11 @@
     (cmp-ri 8 0)
     (jcc "e" ".Lbmi2_cpuid")
     (sub-ri 4 24)
-    (mov-ri 0 1162431553) (mov-mr32 4 0 0)
-    (mov-ri 0 1330536270) (mov-mr32 4 4 0)
-    (mov-ri 0 1229799999) (mov-mr32 4 8 0)
-    (mov-ri 0 50) (mov-mr8 4 12 0)
-    (mov-ri 0 61) (mov-mr8 4 13 0)
+    (mov-ri 0 (xa-rt-bmi2-key-le32 0)) (mov-mr32 4 0 0)
+    (mov-ri 0 (xa-rt-bmi2-key-le32 4)) (mov-mr32 4 4 0)
+    (mov-ri 0 (xa-rt-bmi2-key-le32 8)) (mov-mr32 4 8 0)
+    (mov-ri 0 (char-code-at (xa-rt-bmi2-env-key) 12)) (mov-mr8 4 12 0)
+    (mov-ri 0 (char-code-at (xa-rt-bmi2-env-key) 13)) (mov-mr8 4 13 0)
     (label ".Lbmi2_env_lp")
     (mov-rm 9 8 0)
     (cmp-ri 9 0)
@@ -2531,3 +2542,22 @@
       xa-rt-ffi-bmi2-dec-one-onto
       xa-rt-ffi-bmi2-enc-arr-onto
       xa-rt-ffi-bmi2-enc-one-onto)))
+
+;; Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
+;; `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.
+(def xa-rt-bmi2-probe-key (ir imm acc n)
+  (if (null ir)
+    nil
+    (let* ((ins (car ir))
+           (op (car ins)))
+      (cond
+        ((and (fx= op 0) (equal (nth 1 ins) ".Lbmi2_env_lp")) (bytes-concat (reverse acc)))
+        ((and (fx= op 4) (fx= (nth 1 ins) 0)) (xa-rt-bmi2-probe-key (cdr ir) (nth 2 ins) acc n))
+        ((and (fx= op 136) (fx= (nth 1 ins) 4) (fx= (nth 2 ins) n) (fx= (nth 3 ins) 0))
+         (xa-rt-bmi2-probe-key (cdr ir) imm
+           (cons (bytes-byte (fxand (fxshr imm 24) 255)) (cons (bytes-byte (fxand (fxshr imm 16) 255))
+             (cons (bytes-byte (fxand (fxshr imm 8) 255)) (cons (bytes-byte (fxand imm 255)) acc))))
+           (fx+ n 4)))
+        ((and (fx= op 39) (fx= (nth 1 ins) 4) (fx= (nth 2 ins) n) (fx= (nth 3 ins) 0))
+         (xa-rt-bmi2-probe-key (cdr ir) imm (cons (bytes-byte (fxand imm 255)) acc) (fx+ n 1)))
+        (t (xa-rt-bmi2-probe-key (cdr ir) imm acc n))))))
