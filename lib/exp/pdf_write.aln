@@ -164,7 +164,9 @@
   ;; Converts UTF-8 text to the byte encoding of a font: WinAnsi for the 12 Latin fonts, Latin-1 code points as raw
   ;; codes for Symbol and ZapfDingbats.
   (def winansi ((font i64) (s str)) -> str
-    (if (fx>= font 12) (strbuf-to-str (raw-codes s 0 (strbuf-new (len s)))) (pe/utf8-to-winansi s)))
+    (cond ((fx< font 12) (pe/utf8-to-winansi s))
+          ((fx= (bytes-find-non-ascii s 0) (len s)) s)
+          (t (strbuf-to-str (raw-codes s 0 (strbuf-new (len s)))))))
 
   ;; Code points below 256 as bytes ('?' otherwise).
   (def- raw-codes ((s str) (i i64) (sb !strbuf)) -> !strbuf

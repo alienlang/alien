@@ -199,19 +199,28 @@
               ((,s2 !strbuf) (strbuf-push-byte! ,s1 (byte ,ctab (fx+ ,yv (fxshr (fx+ (fxand ,ce 16777215) (fxand ,re 16777215)) 16))))))
          (strbuf-push-byte! ,s2 (byte ,ctab (fx+ ,yv (fxshr ,ce 24)))))))
 
+  ;; Writes the 12 little-endian bytes of four RGB pixels without allocating temporary strings.
+  (defmacro push-ycc4 (sb lo hi)
+    `(strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! ,sb ,lo)
+                          (fxor (fxshr ,lo 32) (fxshl (fxand ,hi 65535) 16))) (fxshr ,hi 16)))
+
+  ;; Writes the six little-endian bytes of a two-pixel tail without allocating a temporary string.
+  (defmacro push-ycc2 (sb word)
+    `(strbuf-push-u16! (strbuf-push-u32! ,sb ,word) (fxshr ,word 32)))
+
   ;; Fast 4-pixels-per-step grayscale scanline writer from packed i32-vec plane into affine strbuf.
   (def- row-gray-sb ((sb !strbuf) (p0 i32-vec) (o0w i64) (x i64) (w i64)) -> !strbuf
     (cond
       ((fx<= (fx+ x 4) w)
        (let ((word (fxand (i32-vec-ref p0 (fx+ o0w (fxshr x 2))) 4294967295)))
-         (row-gray-sb (strbuf-push-str! sb (bytes-u32 word)) p0 o0w (fx+ x 4) w)))
+         (row-gray-sb (strbuf-push-u32! sb word) p0 o0w (fx+ x 4) w)))
       ((fx< x w)
        (let* ((word (i32-vec-ref p0 (fx+ o0w (fxshr x 2))))
               (b (fxand (fxshr word (fxshl (fxand x 3) 3)) 255)))
          (row-gray-sb (strbuf-push-byte! sb b) p0 o0w (fx+ x 1) w)))
       (t sb)))
 
-  ;; Fast 4-pixels-per-step 4:4:4 YCbCr->RGB scanline writer into affine strbuf (2x 6-byte slices per 4 pixels).
+  ;; Converts four packed 4:4:4 pixels per step and writes three RGB words directly to the affine builder.
   (def- row-ycc-444-sb ((sb !strbuf) (py i32-vec) (pcb i32-vec) (pcr i32-vec)
                         (oyw i64) (ocbw i64) (ocrw i64)
                         (crt i64-vec) (cbt i64-vec) (ctab str) (x i64) (w i64)) -> !strbuf
@@ -228,10 +237,8 @@
               (p1 (ycc2-to-w6 (fxand (fxshr yw 16) 255) (fxand (fxshr yw 24) 255)
                               (fxand (fxshr bw 16) 255) (fxand (fxshr rw 16) 255)
                               (fxand (fxshr bw 24) 255) (fxand (fxshr rw 24) 255)
-                              cbt crt ctab))
-              ((s1 !strbuf) (strbuf-push-slice! sb (bytes-u64 p0) 0 6)))
-         (row-ycc-444-sb (strbuf-push-slice! s1 (bytes-u64 p1) 0 6)
-                         py pcb pcr oyw ocbw ocrw crt cbt ctab (fx+ x 4) w)))
+                              cbt crt ctab)))
+         (row-ycc-444-sb (push-ycc4 sb p0 p1) py pcb pcr oyw ocbw ocrw crt cbt ctab (fx+ x 4) w)))
       ((fx< x w)
        (let* ((wi (fxshr x 2))
               (sh (fxshl (fxand x 3) 3))
@@ -272,7 +279,7 @@
             (let* ((cb-o (fxshr (fx+ (fx+ b3 b-nxt) 7) 4)) (cr-o (fxshr (fx+ (fx+ r3 r-nxt) 7) 4))
                    (y1 (fxand (fxshr yw (fx+ ysh 8)) 255))
                    (w6 (ycc2-to-w6 y0 y1 cb-e cr-e cb-o cr-o cbt crt ctab)))
-              (row-ycc-420-tail (strbuf-push-slice! sb (bytes-u64 w6) 0 6)
+              (row-ycc-420-tail (push-ycc2 sb w6)
                                 py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab
                                 nx cw w b-cur b-nxt r-cur r-nxt)))))))
 
@@ -327,10 +334,8 @@
                              (fxshr (fx+ (fx+ bv33 bv2) 8) 4) (fxshr (fx+ (fx+ rv33 rv2) 8) 4)
                              (fxshr (fx+ (fx+ bv33 bv4) 7) 4) (fxshr (fx+ (fx+ rv33 rv4) 7) 4)
                              cbt crt ctab))
-             ((s1 !strbuf) (strbuf-push-slice! sb (bytes-u64 p0) 0 6))
-             ((s2 !strbuf) (strbuf-push-slice! s1 (bytes-u64 p1) 0 6))
-             ((s3 !strbuf) (strbuf-push-slice! s2 (bytes-u64 p2) 0 6)))
-        (row-ycc-420-x8 (strbuf-push-slice! s3 (bytes-u64 p3) 0 6)
+             ((s1 !strbuf) (push-ycc4 sb p0 p1)))
+        (row-ycc-420-x8 (push-ycc4 s1 p2 p3)
                         py oyw pcb pcr cb0w cb1w cr0w cr1w crt cbt ctab nxt nw4 cw w bv3 rv3 nb0 nb1 nr0 nr1))))
 
   ;; Fast 2-pixels-per-step 4:2:2 YCbCr->RGB fancy upsample loop into affine strbuf.
@@ -356,7 +361,7 @@
             (let* ((cb-o (fxshr (fx+ (fx+ b3 b-nxt) 2) 2)) (cr-o (fxshr (fx+ (fx+ r3 r-nxt) 2) 2))
                    (y1 (fxand (fxshr yw (fx+ ysh 8)) 255))
                    (w6 (ycc2-to-w6 y0 y1 cb-e cr-e cb-o cr-o cbt crt ctab)))
-              (row-ycc-422-fast-sb (strbuf-push-slice! sb (bytes-u64 w6) 0 6)
+              (row-ycc-422-fast-sb (push-ycc2 sb w6)
                                    py oyw pcb pcr cb0w cr0w crt cbt ctab
                                    nx cw w b-cur b-nxt r-cur r-nxt)))))))
 
