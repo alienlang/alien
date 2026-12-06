@@ -2834,6 +2834,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/raft/driver.aln",
 		"bench/crypto_proto/alien_arm.aln",
 		"bench/crypto_proto/run.aln",
+		"bench/rope_crdt/workload.aln",
+		"bench/rope_crdt/run.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -3010,6 +3012,10 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_gif_oracle_test.aln",
 		"tests/exp_raft_test.aln",
 		"tests/exp_raft_hostile_test.aln",
+		"tests/exp_rope_crdt_test.aln",
+		"tests/exp_rope_crdt_hostile_test.aln",
+		"tests/exp_rope_crdt_oracle_test.aln",
+		"tests/exp_rope_crdt_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3759,6 +3765,14 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-cryptoproto-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cryptoproto"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-ropecrdt-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"ropecrdt"}),
 			envS,
 			wd,
 			nil,
