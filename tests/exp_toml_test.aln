@@ -191,6 +191,15 @@
       (ck-err "int underflow -1" "n = -9223372036854775809")
       (ck-err "hex overflow 2^63" "n = 0x8000_0000_0000_0000")
       (ck-err "hex overflow u64 max" "n = 0xffff_ffff_ffff_ffff")
+      (ck "hex overflow + trailing junk reports range"
+        (equal (toml/toml-parse "n = 0x8000000000000000x") (res/Err "toml: integer out of 64-bit signed range")))
+      (ck "hex overflow + trailing underscore reports range"
+        (equal (toml/toml-parse "n = 0x8000000000000000_") (res/Err "toml: integer out of 64-bit signed range")))
+      (ck "oct overflow + trailing junk reports range"
+        (equal (toml/toml-parse "n = 0o1000000000000000000000x") (res/Err "toml: integer out of 64-bit signed range")))
+      (ck "bin overflow + trailing junk reports range"
+        (equal (toml/toml-parse "n = 0b1000000000000000000000000000000000000000000000000000000000000000x")
+               (res/Err "toml: integer out of 64-bit signed range")))
       (ck-err "oct overflow 2^63" "n = 0o1000000000000000000000")
       (ck-err "bin overflow 2^63" "n = 0b1000000000000000000000000000000000000000000000000000000000000000")
       (ck-err "int leading 00" "n = 00")
