@@ -1,0 +1,3202 @@
+#!/usr/bin/env python3
+"""bench/ml/bench_a100_pt_vs_aln_train.py -- Fair A100 PyTorch training benchmark & parity harness.
+
+Implements the strongest fair single-A100-40GB PyTorch training baseline matched against
+Alien-ML across eight public causal-LM cells (all S=512):
+
+  Cell ID     Arch (V / D / H / Hkv / L / FF / B)           Dtype  Ckpt   Effective Params
+  ----------  --------------------------------------------  -----  -----  ----------------
+  gpt-f32     50257 / 768  / 12 / 12 /  6 /  2048 / B8      f32    no      119,672,064 (119.67M)
+  gpt-bf16    50257 / 768  / 12 / 12 /  6 /  2048 / B8      bf16   no      119,672,064 (119.67M)
+  350m-b4     32000 / 1024 / 16 / 16 / 24 /  2816 / B4      bf16   no      373,867,520 (373.87M)
+  350m-b8     32000 / 1024 / 16 / 16 / 24 /  2816 / B8      bf16   no      373,867,520 (373.87M)
+  1b-v32k     32000 / 2048 / 32 /  8 / 16 /  8192 / B2      bf16   yes   1,104,218,112 (1.104B)
+  1b-v128k   128256 / 2048 / 32 /  8 / 16 /  8192 / B2      bf16   yes   1,498,482,688 (1.498B)
+  8b-block   128256 / 4096 / 32 /  8 /  1 / 14336 / B2      bf16   no    1,268,789,248 (1.269B)
+  8b-4layer  128256 / 4096 / 32 /  8 /  4 / 14336 / B2      bf16   no    1,923,125,248 (1.923B)
+
+Hardware-limit notes:
+  - Target hardware is a single NVIDIA A100-40GB GPU.
+  - 1b-v32k (1.104B params, ~17.7 GB FP32 master+grad+m+v) and 1b-v128k (1.498B params, ~24.0 GB
+    FP32 master+grad+m+v) use non-reentrant activation checkpointing in both arms.
+  - 8b-block (L=1) and 8b-4layer (L=4) are single-A100-40GB depth proxies with full 128,256-vocab
+    embedding and untied lm_head (1.051B vocab params + 218.11M per transformer block; 8b-4layer
+    FP32 master+grad+m+v alone is ~30.8 GB). A full 32-layer 8B model (~8.03B params) requires
+    ~128 GB for FP32 master weights + grads + AdamW m/v alone, exceeding a single 40 GB A100
+    without ZeRO/sharding or optimizer offloading.
+  - FlashAttention-2 supports BF16/FP16 only and cannot execute FP32. For gpt-f32, strict IEEE
+    FP32 (allow_tf32=False, fp32_precision="ieee") probes and benchmarks valid FP32 SDPA backends
+    (EFFICIENT_ATTENTION vs MATH), selects the fastest valid path, and explicitly reports all
+    candidates.
+
+PyTorch execution stack:
+  - torch.compile(..., fullgraph=True), with optional max-autotune-no-cudagraphs for GEMM tuning.
+    Compilation fails closed rather than silently falling back to eager.
+  - Causal SDPA: FlashAttention-2 for BF16 (native enable_gqa when supported, else repeat_interleave);
+    fastest verified FP32 SDPA backend for gpt-f32
+  - Mixed precision (BF16 cells): FP32 master weights/grads/AdamW m/v + BF16 autocast; RMSNorm,
+    residual stream, RoPE math, and cross-entropy accumulation in FP32
+  - Gradient checkpointing: torch.utils.checkpoint(..., use_reentrant=False, preserve_rng_state=False)
+    per block for 16L cells (1b-v32k, 1b-v128k)
+  - Global clip_grad_norm_(1.0, foreach=True) + AdamW(lr=3e-4, betas=(0.9, 0.95), eps=1e-8,
+    weight_decay=0.1, fused=True, capturable=True) across all trainable parameters
+  - Explicit CUDA Graph capture with opt.zero_grad(set_to_none=True) before capture (so captured
+    backward writes fresh gradients on replay without redundant grad zero/accumulate HBM traffic),
+    verified for 2-step replay parity against eager execution
+  - CUDA event timing: 5 trials x 20 back-to-back replays after parity and 3 warmup replays
+
+Usage:
+  python3 bench/ml/bench_a100_pt_vs_aln_train.py --list-cells
+  python3 bench/ml/bench_a100_pt_vs_aln_train.py --prep <DATA_DIR> --cell gpt-bf16
+  python3 bench/ml/bench_a100_pt_vs_aln_train.py --run <DATA_DIR> --cell gpt-bf16
+  python3 bench/ml/bench_a100_pt_vs_aln_train.py --check <DATA_DIR> --cell gpt-bf16
+  python3 bench/ml/bench_a100_pt_vs_aln_train.py --self-test-cpu
+
+For a scorecard, compile the Alien arm with `build/alien -O2 --file
+bench/ml/bench_a100_pt_vs_aln_train.aln --lib-dir lib --bin build/bench-a100-train`.
+Prepare the same seed in <RUN_DIR>/1, /2 and /3. For each cell and each repetition, run both
+arms in fresh processes on the same idle A100, serially. Use `--full-parity --pad-vocab`
+for PyTorch and `--full-parity 1 --pad-vocab 1` for Alien. Pass the repetition directory to
+`--run`, Alien's `--data`, and `--check`; pass `--out-json <RUN_DIR>/<REP>/<CELL>/parity.json`
+to `--check`. Use the same attention and compile policy for all three repetitions of a cell.
+Then run `--collect <RUN_DIR> --cell all --out-json bench/ml/results_a100_train.json`.
+Rows lacking three valid process pairs or the full five-batch parity gates do not get a speedup.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import contextlib
+import gc
+import hashlib
+import json
+import math
+import os
+import re
+import statistics
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.utils.checkpoint import checkpoint
+
+
+# ---------------------------------------------------------------------------
+# Constants & Agreed Benchmark Contract
+# ---------------------------------------------------------------------------
+
+CHUNK_FLOATS = 1 << 25  # 2^25 float32s = 128 MiB per params.f32.NNN chunk (fits 256 MiB file-read cap)
+DEFAULT_SEED = 1234
+NORM_EPS = 1e-5
+IGNORE_INDEX = -100
+CLIP_MAX_NORM = 1.0
+ADAMW_LR = 3e-4
+ADAMW_BETAS = (0.9, 0.95)
+ADAMW_EPS = 1e-8
+ADAMW_WD = 0.1
+PARITY_STEPS = 5
+MIN_PARITY_COSINE = 0.9999
+DEFAULT_WARMUP_REPLAYS = 3
+DEFAULT_TRIALS = 5
+DEFAULT_STEPS_PER_TRIAL = 20
+
+
+@dataclass(frozen=True)
+class CellConfig:
+    cell: str
+    dtype: str  # "f32" or "bf16"
+    V: int
+    D: int
+    H: int
+    Hkv: int
+    L: int
+    FF: int
+    B: int
+    S: int
+    theta: float
+    ckpt: bool
+    full_parity_default: bool
+    note: str = ""
+
+    @property
+    def dh(self) -> int:
+        return self.D // self.H
+
+    @property
+    def kvd(self) -> int:
+        return self.Hkv * self.dh
+
+    @property
+    def n_params(self) -> int:
+        per_layer = (
+            self.D
+            + (self.D + 2 * self.kvd) * self.D
+            + self.D * self.D
+            + self.D
+            + (2 * self.FF) * self.D
+            + self.D * self.FF
+        )
+        return 2 * self.V * self.D + self.D + self.L * per_layer
+
+
+CELLS: Dict[str, CellConfig] = {
+    "gpt-f32": CellConfig(
+        cell="gpt-f32",
+        dtype="f32",
+        V=50257,
+        D=768,
+        H=12,
+        Hkv=12,
+        L=6,
+        FF=2048,
+        B=8,
+        S=512,
+        theta=10000.0,
+        ckpt=False,
+        full_parity_default=True,
+        note="Llama-style GPT-sized proxy (119.67M params), strict IEEE FP32 (allow_tf32=False); FlashAttention-2 unsupported for FP32.",
+    ),
+    "gpt-bf16": CellConfig(
+        cell="gpt-bf16",
+        dtype="bf16",
+        V=50257,
+        D=768,
+        H=12,
+        Hkv=12,
+        L=6,
+        FF=2048,
+        B=8,
+        S=512,
+        theta=10000.0,
+        ckpt=False,
+        full_parity_default=True,
+        note="Llama-style GPT-sized proxy (119.67M params), BF16 autocast with FP32 master/grads/AdamW state and FlashAttention-2.",
+    ),
+    "350m-b4": CellConfig(
+        cell="350m-b4",
+        dtype="bf16",
+        V=32000,
+        D=1024,
+        H=16,
+        Hkv=16,
+        L=24,
+        FF=2816,
+        B=4,
+        S=512,
+        theta=10000.0,
+        ckpt=False,
+        full_parity_default=False,
+        note="Llama-style 350M proxy: 373.87M effective params (untied 32k lm_head), 24L MHA, B=4.",
+    ),
+    "350m-b8": CellConfig(
+        cell="350m-b8",
+        dtype="bf16",
+        V=32000,
+        D=1024,
+        H=16,
+        Hkv=16,
+        L=24,
+        FF=2816,
+        B=8,
+        S=512,
+        theta=10000.0,
+        ckpt=False,
+        full_parity_default=False,
+        note="Llama-style 350M proxy: 373.87M effective params (untied 32k lm_head), 24L MHA, B=8.",
+    ),
+    "1b-v32k": CellConfig(
+        cell="1b-v32k",
+        dtype="bf16",
+        V=32000,
+        D=2048,
+        H=32,
+        Hkv=8,
+        L=16,
+        FF=8192,
+        B=2,
+        S=512,
+        theta=500000.0,
+        ckpt=True,
+        full_parity_default=False,
+        note="Llama-style 1B proxy: 1.104B effective params, 16L GQA (32/8), non-reentrant grad checkpointing ON.",
+    ),
+    "1b-v128k": CellConfig(
+        cell="1b-v128k",
+        dtype="bf16",
+        V=128256,
+        D=2048,
+        H=32,
+        Hkv=8,
+        L=16,
+        FF=8192,
+        B=2,
+        S=512,
+        theta=500000.0,
+        ckpt=True,
+        full_parity_default=False,
+        note="Llama-style 1B-128k proxy: 1.498B effective params (untied 128k lm_head), 16L GQA (32/8), non-reentrant grad checkpointing ON.",
+    ),
+    "8b-block": CellConfig(
+        cell="8b-block",
+        dtype="bf16",
+        V=128256,
+        D=4096,
+        H=32,
+        Hkv=8,
+        L=1,
+        FF=14336,
+        B=2,
+        S=512,
+        theta=500000.0,
+        ckpt=False,
+        full_parity_default=False,
+        note=(
+            "Llama-style 1-layer 8B single-A100-40GB proxy: 1.269B effective params "
+            "(1.051B untied 128k emb/lm_head + 218.11M block); full 32L 8B exceeds 40GB HBM."
+        ),
+    ),
+    "8b-4layer": CellConfig(
+        cell="8b-4layer",
+        dtype="bf16",
+        V=128256,
+        D=4096,
+        H=32,
+        Hkv=8,
+        L=4,
+        FF=14336,
+        B=2,
+        S=512,
+        theta=500000.0,
+        ckpt=False,
+        full_parity_default=False,
+        note=(
+            "Llama-style 4-layer 8B single-A100-40GB proxy: 1.923B effective params "
+            "(1.051B untied 128k emb/lm_head + 872.45M 4 blocks); full 32L 8B exceeds 40GB HBM."
+        ),
+    ),
+}
+
+CELL_ORDER: List[str] = list(CELLS.keys())
+
+
+# ---------------------------------------------------------------------------
+# Model Architecture (Matched Pre-RMSNorm + NeoX RoPE + GQA SDPA + SwiGLU)
+# ---------------------------------------------------------------------------
+
+
+def rmsnorm_f32(x: torch.Tensor, w: torch.Tensor, eps: float = NORM_EPS) -> torch.Tensor:
+    """Computes RMSNorm strictly in FP32, matching Alien-ML XFORM_RMSNORM_FWD."""
+    xf = x.float()
+    wf = w.float()
+    if hasattr(F, "rms_norm"):
+        return F.rms_norm(xf, (xf.shape[-1],), wf, eps)
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return xf * inv * wf
+
+
+def build_rope_tables(seq_len: int, head_dim: int, theta: float) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Builds [S, dh/2] f32 NeoX RoPE cos/sin tables matching Alien-ML."""
+    half = head_dim // 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32) / float(half)))
+    pos = torch.arange(0, seq_len, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq)
+    return freqs.cos().contiguous(), freqs.sin().contiguous()
+
+
+def apply_neox_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Applies NeoX half-split RoPE in FP32 and returns tensor in x.dtype."""
+    half = x.shape[-1] // 2
+    xf = x.float()
+    x1 = xf[..., :half]
+    x2 = xf[..., half:]
+    out = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    return out.to(x.dtype)
+
+
+class TransformerBlock(nn.Module):
+    """Pre-RMSNorm causal GQA/MHA (fused wqkv + NeoX RoPE) + SwiGLU (fused wgu) block."""
+
+    def __init__(self, cfg: CellConfig, use_native_gqa: bool = True) -> None:
+        super().__init__()
+        self.d_model = cfg.D
+        self.n_heads = cfg.H
+        self.n_kv_heads = cfg.Hkv
+        self.head_dim = cfg.dh
+        self.kvd = cfg.kvd
+        self.attn_scale = 1.0 / math.sqrt(float(cfg.dh))
+        self.use_native_gqa = use_native_gqa and (cfg.H != cfg.Hkv)
+
+        # Registered in exact agreed flat parameter layout order:
+        # norm1 | wqkv | wo | norm2 | wgu | w_down
+        self.norm1_w = nn.Parameter(torch.ones(cfg.D, dtype=torch.float32))
+        self.wqkv = nn.Linear(cfg.D, cfg.D + 2 * cfg.kvd, bias=False, dtype=torch.float32)
+        self.wo = nn.Linear(cfg.D, cfg.D, bias=False, dtype=torch.float32)
+        self.norm2_w = nn.Parameter(torch.ones(cfg.D, dtype=torch.float32))
+        self.wgu = nn.Linear(cfg.D, 2 * cfg.FF, bias=False, dtype=torch.float32)
+        self.w_down = nn.Linear(cfg.FF, cfg.D, bias=False, dtype=torch.float32)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        b, s, d = x.shape
+        h1 = rmsnorm_f32(x, self.norm1_w, NORM_EPS)
+        qkv = self.wqkv(h1)
+        q, k, v = qkv.split([self.d_model, self.kvd, self.kvd], dim=-1)
+        q = q.view(b, s, self.n_heads, self.head_dim).transpose(1, 2)
+        k = k.view(b, s, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.view(b, s, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        q = apply_neox_rope(q, cos, sin)
+        k = apply_neox_rope(k, cos, sin)
+
+        if self.n_heads != self.n_kv_heads:
+            if self.use_native_gqa:
+                attn = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=True, scale=self.attn_scale, enable_gqa=True
+                )
+            else:
+                rep = self.n_heads // self.n_kv_heads
+                k_rep = k.repeat_interleave(rep, dim=1)
+                v_rep = v.repeat_interleave(rep, dim=1)
+                attn = F.scaled_dot_product_attention(
+                    q, k_rep, v_rep, is_causal=True, scale=self.attn_scale
+                )
+        else:
+            attn = F.scaled_dot_product_attention(
+                q, k, v, is_causal=True, scale=self.attn_scale
+            )
+
+        merged = attn.transpose(1, 2).contiguous().view(b, s, d)
+        x1 = x + self.wo(merged)
+
+        h2 = rmsnorm_f32(x1, self.norm2_w, NORM_EPS)
+        gu = self.wgu(h2)
+        gate, up = gu.chunk(2, dim=-1)
+        mlp_out = self.w_down(F.silu(gate) * up)
+        return x1 + mlp_out
+
+
+class CausalLM(nn.Module):
+    """Full causal LM matching Alien-ML flat parameter layout and numerics."""
+
+    def __init__(self, cfg: CellConfig, use_native_gqa: bool = True, vocab_padded: Optional[int] = None) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.use_ckpt = cfg.ckpt
+        self.vocab_padded = cfg.V if vocab_padded is None else int(vocab_padded)
+        if self.vocab_padded < cfg.V:
+            raise ValueError(f"vocab_padded ({self.vocab_padded}) < V ({cfg.V})")
+
+        # Registered in exact agreed flat layout order:
+        # tok_emb | L * (norm1, wqkv, wo, norm2, wgu, w_down) | ln_f | lm_head
+        # When vocab_padded > V, rows [V:vocab_padded] of lm_head.weight are zero-padded for
+        # 64-aligned GEMMs, receive identically zero gradient (loss slices [:V]), stay exactly
+        # zero under AdamW, and are excluded from parity dumps/norms.
+        self.tok_emb = nn.Embedding(cfg.V, cfg.D, dtype=torch.float32)
+        self.blocks = nn.ModuleList([TransformerBlock(cfg, use_native_gqa=use_native_gqa) for _ in range(cfg.L)])
+        self.ln_f_w = nn.Parameter(torch.ones(cfg.D, dtype=torch.float32))
+        self.lm_head = nn.Linear(cfg.D, self.vocab_padded, bias=False, dtype=torch.float32)
+
+        cos, sin = build_rope_tables(cfg.S, cfg.dh, cfg.theta)
+        self.register_buffer("rope_cos", cos.view(1, 1, cfg.S, cfg.dh // 2), persistent=False)
+        self.register_buffer("rope_sin", sin.view(1, 1, cfg.S, cfg.dh // 2), persistent=False)
+
+    def ordered_params(self) -> List[nn.Parameter]:
+        """Returns all trainable parameters in the exact agreed flat layout order."""
+        out: List[nn.Parameter] = [self.tok_emb.weight]
+        for blk in self.blocks:
+            out.extend([
+                blk.norm1_w,
+                blk.wqkv.weight,
+                blk.wo.weight,
+                blk.norm2_w,
+                blk.wgu.weight,
+                blk.w_down.weight,
+            ])
+        out.extend([self.ln_f_w, self.lm_head.weight])
+        return out
+
+    def logical_param_views(self) -> List[torch.Tensor]:
+        """Returns logical parameter views matching the exact unpadded flat layout (lm_head[:V])."""
+        out = [p.detach() for p in self.ordered_params()]
+        if self.vocab_padded > self.cfg.V:
+            out[-1] = out[-1][: self.cfg.V]
+        return out
+
+    def logical_grad_views(self) -> List[torch.Tensor]:
+        """Returns logical gradient views matching the exact unpadded flat layout (lm_head.grad[:V])."""
+        out: List[torch.Tensor] = []
+        for p in self.ordered_params():
+            if p.grad is None:
+                raise RuntimeError("Missing gradient on trainable parameter")
+            out.append(p.grad.detach())
+        if self.vocab_padded > self.cfg.V:
+            out[-1] = out[-1][: self.cfg.V]
+        return out
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.tok_emb(input_ids)
+        cos = self.rope_cos
+        sin = self.rope_sin
+        if self.use_ckpt:
+            for blk in self.blocks:
+                x = checkpoint(blk, x, cos, sin, use_reentrant=False, preserve_rng_state=False)
+        else:
+            for blk in self.blocks:
+                x = blk(x, cos, sin)
+        h_f = rmsnorm_f32(x, self.ln_f_w, NORM_EPS)
+        return self.lm_head(h_f)
+
+
+class CausalLMWithLoss(nn.Module):
+    """Wraps CausalLM + FP32 cross-entropy loss so torch.compile can fuse the loss path."""
+
+    def __init__(self, model: CausalLM, vocab_size: int) -> None:
+        super().__init__()
+        self.model = model
+        self.vocab_size = vocab_size
+
+    def forward(self, input_ids: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        logits = self.model(input_ids)
+        if logits.shape[-1] != self.vocab_size:
+            logits = logits[..., : self.vocab_size]
+        return F.cross_entropy(
+            logits.reshape(-1, self.vocab_size).float(),
+            targets.view(-1),
+            ignore_index=IGNORE_INDEX,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Initialization, Synthetic Data & Chunked Flat I/O
+# ---------------------------------------------------------------------------
+
+
+def _batch_paths(cell_dir: str, step_1based: int) -> Tuple[str, str]:
+    """Returns (x_path, y_path) for 1-based parity batch index (1 -> x.i64/y.i64, 2..5 -> x.i64.k/y.i64.k)."""
+    if step_1based == 1:
+        return os.path.join(cell_dir, "x.i64"), os.path.join(cell_dir, "y.i64")
+    return os.path.join(cell_dir, f"x.i64.{step_1based}"), os.path.join(cell_dir, f"y.i64.{step_1based}")
+
+
+def _all_parity_batches_exist(cell_dir: str, count: int = PARITY_STEPS) -> bool:
+    for step in range(1, count + 1):
+        xp, yp = _batch_paths(cell_dir, step)
+        if not (os.path.exists(xp) and os.path.exists(yp)):
+            return False
+    return True
+
+
+def make_synthetic_batch(cfg: CellConfig, step_1based: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+    """Generates deterministic [B*S] int64 input and target token IDs for 1-based step index.
+
+    Uses the prime-stride permutation f(k) = (k * 1000003 + 12345) % V with contiguous
+    non-overlapping index slices of length M+1 per step: step 1 preserves the original
+    x/y batch bit-for-bit, and steps 1..5 touch pairwise disjoint (x U y) token ranges
+    whenever 5 * (B * S + 1) <= V (true for all 8 public A100 cells).
+    """
+    if step_1based < 1:
+        raise ValueError(f"step_1based must be >= 1, got {step_1based}")
+    n = cfg.B * cfg.S
+    base = (step_1based - 1) * (n + 1)
+    idx = np.arange(base, base + n, dtype=np.int64)
+    x = (idx * 1000003 + 12345) % cfg.V
+    y = ((idx + 1) * 1000003 + 12345) % cfg.V
+    return x.astype("<i8", copy=False), y.astype("<i8", copy=False)
+
+
+def write_parity_batches(
+    cell_dir: str, cfg: CellConfig, count: int = PARITY_STEPS
+) -> List[Tuple[str, str]]:
+    """Writes deterministic distinct parity batches 1..count without touching parameter chunks."""
+    os.makedirs(cell_dir, exist_ok=True)
+    written: List[Tuple[str, str]] = []
+    for step in range(1, count + 1):
+        x_arr, y_arr = make_synthetic_batch(cfg, step_1based=step)
+        xp, yp = _batch_paths(cell_dir, step)
+        x_arr.tofile(xp)
+        y_arr.tofile(yp)
+        written.append((xp, yp))
+
+    meta_path = os.path.join(cell_dir, "meta.json")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if isinstance(meta, dict) and meta.get("cell") == cfg.cell:
+                meta["parity_batch_count"] = count
+                meta["timed_batch"] = 1
+                with open(meta_path, "w", encoding="utf-8") as fh:
+                    json.dump(meta, fh, indent=2)
+                    fh.write("\n")
+        except (OSError, ValueError):
+            pass
+    return written
+
+
+def param_specs(cfg: CellConfig) -> List[Tuple[str, Tuple[int, ...], str, float]]:
+    """Returns (name, shape, kind, std) in exact agreed flat layout order."""
+    res_std = 0.02 / math.sqrt(2.0 * float(cfg.L))
+    specs: List[Tuple[str, Tuple[int, ...], str, float]] = [
+        ("tok_emb.weight", (cfg.V, cfg.D), "normal", 0.02),
+    ]
+    for li in range(cfg.L):
+        p = f"blocks.{li}"
+        specs.extend([
+            (f"{p}.norm1_w", (cfg.D,), "norm", 0.1),
+            (f"{p}.wqkv.weight", (cfg.D + 2 * cfg.kvd, cfg.D), "normal", 0.02),
+            (f"{p}.wo.weight", (cfg.D, cfg.D), "normal", res_std),
+            (f"{p}.norm2_w", (cfg.D,), "norm", 0.1),
+            (f"{p}.wgu.weight", (2 * cfg.FF, cfg.D), "normal", 0.02),
+            (f"{p}.w_down.weight", (cfg.D, cfg.FF), "normal", res_std),
+        ])
+    specs.extend([
+        ("ln_f_w", (cfg.D,), "norm", 0.1),
+        ("lm_head.weight", (cfg.V, cfg.D), "normal", 0.02),
+    ])
+    return specs
+
+
+def _chunk_path(cell_dir: str, idx: int) -> str:
+    return os.path.join(cell_dir, f"params.f32.{idx:03d}")
+
+
+def _list_param_chunks(cell_dir: str) -> List[str]:
+    paths: List[str] = []
+    idx = 0
+    while True:
+        p = _chunk_path(cell_dir, idx)
+        if not os.path.exists(p):
+            break
+        paths.append(p)
+        idx += 1
+    return paths
+
+
+def _sanitize_torch_version(raw: str) -> str:
+    """Strips internal build suffixes from torch.__version__, keeping public semver (+cu/+cpu)."""
+    m = re.match(r"^(\d+\.\d+\.\d+)", raw)
+    base = m.group(1) if m else "unknown"
+    cu = re.search(r"\+(cu\d+|cpu)\b", raw)
+    return f"{base}+{cu.group(1)}" if cu else base
+
+
+def _sanitize_cuda_version(raw: Optional[str]) -> str:
+    if not raw:
+        return "none"
+    m = re.match(r"^(\d+\.\d+)", raw)
+    return m.group(1) if m else "unknown"
+
+
+def prep_cell_dir(
+    data_root: str,
+    cfg: CellConfig,
+    seed: int = DEFAULT_SEED,
+    force: bool = False,
+    chunk_floats: int = CHUNK_FLOATS,
+) -> str:
+    """Writes deterministic init weights (128 MiB chunks), RoPE tables, and x/y tokens to <data_root>/<cell>/."""
+    cell_dir = os.path.join(data_root, cfg.cell)
+    os.makedirs(cell_dir, exist_ok=True)
+    meta_path = os.path.join(cell_dir, "meta.json")
+    first_chunk = _chunk_path(cell_dir, 0)
+
+    if not force and os.path.exists(meta_path) and os.path.exists(first_chunk):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                existing = json.load(fh)
+            if (
+                existing.get("cell") == cfg.cell
+                and existing.get("n_params") == cfg.n_params
+                and existing.get("seed") == seed
+                and existing.get("chunk_floats") == chunk_floats
+                and len(_list_param_chunks(cell_dir)) == existing.get("num_param_chunks")
+                and os.path.exists(os.path.join(cell_dir, "cos.f32"))
+                and os.path.exists(os.path.join(cell_dir, "sin.f32"))
+            ):
+                if (
+                    existing.get("parity_batch_count") == PARITY_STEPS
+                    and _all_parity_batches_exist(cell_dir, PARITY_STEPS)
+                ):
+                    return cell_dir
+                # Weights/RoPE already valid; backfill missing distinct parity batches in-place
+                # so existing multi-GB parameter chunks need not be regenerated.
+                write_parity_batches(cell_dir, cfg, count=PARITY_STEPS)
+                return cell_dir
+        except (OSError, ValueError):
+            pass
+
+    # Remove stale chunks if overwriting.
+    for old_p in _list_param_chunks(cell_dir):
+        os.remove(old_p)
+
+    # Stream-generate deterministic weights using CPU torch.Generator so bytes are device-invariant
+    # and peak host RAM stays bounded even for 8b-4layer (~7.69 GB flat f32).
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(seed)
+
+    chunk_idx = 0
+    written_in_chunk = 0
+    total_written = 0
+    fh = open(_chunk_path(cell_dir, chunk_idx), "wb")
+    try:
+        for _name, shape, kind, std in param_specs(cfg):
+            numel = 1
+            for dim in shape:
+                numel *= dim
+            if kind == "norm":
+                t = 1.0 + std * torch.randn((numel,), generator=gen, dtype=torch.float32)
+            else:
+                t = torch.randn((numel,), generator=gen, dtype=torch.float32) * std
+            arr = t.numpy().astype("<f4", copy=False)
+            pos = 0
+            while pos < numel:
+                space = chunk_floats - written_in_chunk
+                if space == 0:
+                    fh.close()
+                    chunk_idx += 1
+                    written_in_chunk = 0
+                    fh = open(_chunk_path(cell_dir, chunk_idx), "wb")
+                    space = chunk_floats
+                take = min(space, numel - pos)
+                fh.write(arr[pos : pos + take].tobytes())
+                pos += take
+                written_in_chunk += take
+                total_written += take
+    finally:
+        fh.close()
+
+    if total_written != cfg.n_params:
+        raise RuntimeError(f"Expected {cfg.n_params} params for {cfg.cell}, wrote {total_written}")
+
+    num_chunks = chunk_idx + 1
+    cos, sin = build_rope_tables(cfg.S, cfg.dh, cfg.theta)
+    cos.numpy().astype("<f4", copy=False).tofile(os.path.join(cell_dir, "cos.f32"))
+    sin.numpy().astype("<f4", copy=False).tofile(os.path.join(cell_dir, "sin.f32"))
+
+    write_parity_batches(cell_dir, cfg, count=PARITY_STEPS)
+
+    meta = {
+        **asdict(cfg),
+        "dh": cfg.dh,
+        "kvd": cfg.kvd,
+        "n_params": cfg.n_params,
+        "seed": seed,
+        "chunk_floats": chunk_floats,
+        "num_param_chunks": num_chunks,
+        "parity_batch_count": PARITY_STEPS,
+        "timed_batch": 1,
+        "norm_eps": NORM_EPS,
+        "ignore_index": IGNORE_INDEX,
+        "clip_max_norm": CLIP_MAX_NORM,
+        "adamw_lr": ADAMW_LR,
+        "adamw_betas": list(ADAMW_BETAS),
+        "adamw_eps": ADAMW_EPS,
+        "adamw_wd": ADAMW_WD,
+    }
+    with open(meta_path, "w", encoding="utf-8") as mfh:
+        json.dump(meta, mfh, indent=2)
+        mfh.write("\n")
+
+    return cell_dir
+
+
+def _pad_vocab_64(v: int) -> int:
+    """Rounds vocab size up to the next multiple of 64 for aligned Tensor Core head GEMMs."""
+    return ((v + 63) // 64) * 64
+
+
+def load_params_from_chunks_inplace(
+    cell_dir: str,
+    params: Sequence[nn.Parameter],
+    expected_n: int,
+    *,
+    logical_vocab: Optional[int] = None,
+) -> None:
+    """Streams params.f32.NNN directly into parameter tensors in-place (preserving device pointers).
+
+    If the last parameter (lm_head.weight) is zero-padded beyond logical_vocab rows, loads the
+    first logical_vocab rows from disk and zeroes rows [logical_vocab:].
+    """
+    chunk_paths = _list_param_chunks(cell_dir)
+    if not chunk_paths:
+        raise FileNotFoundError(f"No params.f32.000 found in {cell_dir}")
+
+    ci = 0
+    cur_fh = open(chunk_paths[ci], "rb")
+    cur_rem_floats = os.path.getsize(chunk_paths[ci]) // 4
+    total_read = 0
+    last_idx = len(params) - 1
+
+    try:
+        with torch.no_grad():
+            for pi, p in enumerate(params):
+                is_padded_head = (
+                    pi == last_idx
+                    and logical_vocab is not None
+                    and p.ndim == 2
+                    and p.shape[0] > logical_vocab
+                )
+                target = p.data[:logical_vocab] if is_padded_head else p.data
+                need = target.numel()
+                flat_cpu = np.empty(need, dtype=np.float32)
+                dst_pos = 0
+                while dst_pos < need:
+                    if cur_rem_floats == 0:
+                        cur_fh.close()
+                        ci += 1
+                        if ci >= len(chunk_paths):
+                            raise RuntimeError(
+                                f"Truncated param chunks in {cell_dir}: read {total_read}, expected {expected_n}"
+                            )
+                        cur_fh = open(chunk_paths[ci], "rb")
+                        cur_rem_floats = os.path.getsize(chunk_paths[ci]) // 4
+                    take = min(need - dst_pos, cur_rem_floats)
+                    raw = cur_fh.read(take * 4)
+                    if len(raw) != take * 4:
+                        raise RuntimeError(f"Short read from {chunk_paths[ci]}")
+                    flat_cpu[dst_pos : dst_pos + take] = np.frombuffer(raw, dtype="<f4")
+                    dst_pos += take
+                    cur_rem_floats -= take
+                    total_read += take
+                target.copy_(torch.from_numpy(flat_cpu).view_as(target), non_blocking=False)
+                if is_padded_head:
+                    p.data[logical_vocab:].zero_()
+    finally:
+        cur_fh.close()
+
+    if total_read != expected_n:
+        raise RuntimeError(f"Param count mismatch in {cell_dir}: read {total_read}, expected {expected_n}")
+
+
+def save_flat_tensors_f32(path: str, tensors: Sequence[torch.Tensor], *, scale: float = 1.0) -> None:
+    """Streams tensors as one contiguous little-endian float32 file in bounded 32 MiB chunks."""
+    need_scale = scale != 1.0
+    with open(path, "wb") as fh:
+        for t in tensors:
+            flat = t.detach().reshape(-1)
+            n = flat.numel()
+            for off in range(0, n, NORM_CHUNK_FLOATS):
+                chunk = flat[off : off + NORM_CHUNK_FLOATS].float().cpu().numpy()
+                if need_scale:
+                    chunk = (chunk.astype(np.float64) * scale).astype("<f4")
+                else:
+                    chunk = chunk.astype("<f4", copy=False)
+                fh.write(chunk.tobytes())
+
+
+def save_f32_array(path: str, values: Sequence[float]) -> None:
+    np.asarray(values, dtype="<f4").tofile(path)
+
+
+NORM_CHUNK_FLOATS = 1 << 23  # 8M floats (32 MiB view) for bounded-memory F64 norm accumulation
+
+
+def _tensor_sq_l2_f64(t: torch.Tensor) -> float:
+    """Computes sum of squares of t in float64 using chunked native-F32 vector_norm (zero full-tensor temp)."""
+    flat = t.detach().reshape(-1)
+    if flat.dtype != torch.float32:
+        flat = flat.float()
+    n = flat.numel()
+    sq = 0.0
+    for off in range(0, n, NORM_CHUNK_FLOATS):
+        chunk = flat[off : off + NORM_CHUNK_FLOATS]
+        cn = float(torch.linalg.vector_norm(chunk, ord=2).item())
+        sq += cn * cn
+    return sq
+
+
+def compute_global_l2_norm(tensors: Sequence[torch.Tensor]) -> float:
+    """Computes global L2 norm across all tensors with bounded memory and float64 accumulation."""
+    sq_sum = 0.0
+    for t in tensors:
+        sq_sum += _tensor_sq_l2_f64(t)
+    return math.sqrt(sq_sum)
+
+
+def compute_tensor_l2_norms(tensors: Sequence[torch.Tensor]) -> List[float]:
+    """Computes per-tensor L2 norms with bounded memory and float64 accumulation in flat-layout order."""
+    return [math.sqrt(_tensor_sq_l2_f64(t)) for t in tensors]
+
+
+def _configure_strict_fp32(device: torch.device) -> Dict[str, Any]:
+    """Disables TF32 across matmul and cuDNN and verifies strict IEEE FP32 via live readback.
+
+    Uses PyTorch's new fp32_precision='ieee' API exclusively when available (never mixing
+    legacy set_float32_matmul_precision / allow_tf32 calls on PyTorch 2.9+/2.17) and falls
+    back cleanly to legacy allow_tf32=False + set_float32_matmul_precision('highest') on
+    older PyTorch releases. Never swallows errors silently.
+    """
+    _ = device
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
+        matmul_fp32 = str(torch.backends.cuda.matmul.fp32_precision)
+        if matmul_fp32 != "ieee":
+            raise RuntimeError(f"Failed to enforce cuda.matmul.fp32_precision='ieee' (got {matmul_fp32!r})")
+        matmul_tf32 = matmul_fp32 != "ieee"
+        api_mode = "fp32_precision"
+        matmul_prec = "ieee"
+    else:
+        torch.set_float32_matmul_precision("highest")
+        matmul_prec = str(torch.get_float32_matmul_precision())
+        if matmul_prec != "highest":
+            raise RuntimeError(f"Failed to enforce float32_matmul_precision='highest' (got {matmul_prec!r})")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        matmul_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+        matmul_fp32 = f"legacy_allow_tf32={matmul_tf32}"
+        api_mode = "legacy_allow_tf32"
+        if matmul_tf32:
+            raise RuntimeError("Failed to disable cuda.matmul.allow_tf32")
+
+    cudnn_conv_fp32 = "n/a"
+    cudnn_rnn_fp32 = "n/a"
+    if hasattr(torch.backends.cudnn, "fp32_precision"):
+        torch.backends.cudnn.fp32_precision = "ieee"
+        cudnn_fp32 = str(torch.backends.cudnn.fp32_precision)
+        if cudnn_fp32 != "ieee":
+            raise RuntimeError(f"Failed to enforce cudnn.fp32_precision='ieee' (got {cudnn_fp32!r})")
+        if hasattr(torch.backends.cudnn, "conv") and hasattr(torch.backends.cudnn.conv, "fp32_precision"):
+            torch.backends.cudnn.conv.fp32_precision = "ieee"
+            cudnn_conv_fp32 = str(torch.backends.cudnn.conv.fp32_precision)
+            if cudnn_conv_fp32 != "ieee":
+                raise RuntimeError(f"Failed to enforce cudnn.conv.fp32_precision='ieee' (got {cudnn_conv_fp32!r})")
+        if hasattr(torch.backends.cudnn, "rnn") and hasattr(torch.backends.cudnn.rnn, "fp32_precision"):
+            torch.backends.cudnn.rnn.fp32_precision = "ieee"
+            cudnn_rnn_fp32 = str(torch.backends.cudnn.rnn.fp32_precision)
+            if cudnn_rnn_fp32 != "ieee":
+                raise RuntimeError(f"Failed to enforce cudnn.rnn.fp32_precision='ieee' (got {cudnn_rnn_fp32!r})")
+        cudnn_tf32 = (
+            (cudnn_fp32 != "ieee")
+            or (cudnn_conv_fp32 not in ("ieee", "n/a"))
+            or (cudnn_rnn_fp32 not in ("ieee", "n/a"))
+        )
+    else:
+        torch.backends.cudnn.allow_tf32 = False
+        cudnn_tf32 = bool(torch.backends.cudnn.allow_tf32)
+        cudnn_fp32 = f"legacy_allow_tf32={cudnn_tf32}"
+        if cudnn_tf32:
+            raise RuntimeError("Failed to disable cudnn.allow_tf32")
+
+    return {
+        "allow_tf32": bool(matmul_tf32 or cudnn_tf32),
+        "fp32_api": api_mode,
+        "fp32_matmul_precision": matmul_prec,
+        "cuda_matmul_fp32_precision": matmul_fp32,
+        "cudnn_fp32_precision": cudnn_fp32,
+        "cudnn_conv_fp32_precision": cudnn_conv_fp32,
+        "cudnn_rnn_fp32_precision": cudnn_rnn_fp32,
+    }
+
+
+# ---------------------------------------------------------------------------
+# SDPA Backend Probing (FlashAttention-2 for BF16; Fastest Valid Path for F32)
+# ---------------------------------------------------------------------------
+
+
+def _backend_name(b: SDPBackend) -> str:
+    return str(b).split(".")[-1]
+
+
+def probe_bf16_sdpa_and_gqa(
+    device: torch.device, cfg: CellConfig
+) -> Tuple[SDPBackend, bool, Dict[str, Any]]:
+    """Verifies FlashAttention-2 on BF16 and probes native enable_gqa support."""
+    if device.type != "cuda":
+        return SDPBackend.MATH, True, {
+            "sdpa_backend": "MATH",
+            "gqa_mode": "native_enable_gqa" if cfg.H != cfg.Hkv else "mha",
+            "sdpa_selection_note": "CPU device: using MATH SDPA.",
+        }
+
+    # Verify FlashAttention-2 works with MHA or native GQA, falling back to repeat_interleave if
+    # FlashAttention-2 rejects enable_gqa=True for fwd+bwd on this PyTorch build.
+    if cfg.H != cfg.Hkv:
+        try:
+            q = torch.randn(1, cfg.H, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+            k = torch.randn(1, cfg.Hkv, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+            v = torch.randn(1, cfg.Hkv, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+                o.sum().backward()
+            torch.cuda.synchronize(device)
+            del q, k, v, o
+            return SDPBackend.FLASH_ATTENTION, True, {
+                "sdpa_backend": "FLASH_ATTENTION",
+                "gqa_mode": "native_enable_gqa",
+                "sdpa_selection_note": "BF16 causal SDPA via FlashAttention-2 with native enable_gqa=True.",
+            }
+        except RuntimeError:
+            pass
+        # Fallback: repeat_interleave KV heads so FlashAttention-2 still runs.
+        q = torch.randn(1, cfg.H, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+        k = torch.randn(1, cfg.H, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+        v = torch.randn(1, cfg.H, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            o.sum().backward()
+        torch.cuda.synchronize(device)
+        del q, k, v, o
+        return SDPBackend.FLASH_ATTENTION, False, {
+            "sdpa_backend": "FLASH_ATTENTION",
+            "gqa_mode": "repeat_interleave",
+            "sdpa_selection_note": (
+                "BF16 causal SDPA via FlashAttention-2 with KV repeat_interleave "
+                "(native enable_gqa unsupported by FlashAttention-2 backend)."
+            ),
+        }
+
+    # MHA BF16 check
+    q = torch.randn(1, cfg.H, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, cfg.H, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, cfg.H, 64, cfg.dh, device=device, dtype=torch.bfloat16, requires_grad=True)
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        o.sum().backward()
+    torch.cuda.synchronize(device)
+    del q, k, v, o
+    return SDPBackend.FLASH_ATTENTION, False, {
+        "sdpa_backend": "FLASH_ATTENTION",
+        "gqa_mode": "mha",
+        "sdpa_selection_note": "BF16 causal SDPA via FlashAttention-2 (MHA).",
+    }
+
+
+def _eval_f32_sdpa_backend(
+    be: SDPBackend,
+    q0: torch.Tensor,
+    k0: torch.Tensor,
+    v0: torch.Tensor,
+    do0: torch.Tensor,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Evaluates FP32 causal SDPA fwd+bwd accuracy outputs and CUDA-event ms for one backend."""
+    q = q0.detach().clone().requires_grad_(True)
+    k = k0.detach().clone().requires_grad_(True)
+    v = v0.detach().clone().requires_grad_(True)
+    with sdpa_kernel(be):
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        o.backward(do0)
+        o_ref = o.detach().clone()
+        dq_ref = q.grad.detach().clone()
+        dk_ref = k.grad.detach().clone()
+        dv_ref = v.grad.detach().clone()
+        for _ in range(5):
+            q.grad = k.grad = v.grad = None
+            oo = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            oo.backward(do0)
+        torch.cuda.synchronize(device)
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        ev0.record()
+        for _ in range(15):
+            q.grad = k.grad = v.grad = None
+            oo = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            oo.backward(do0)
+        ev1.record()
+        torch.cuda.synchronize(device)
+        ms = ev0.elapsed_time(ev1) / 15.0
+    return o_ref, dq_ref, dk_ref, dv_ref, ms
+
+
+def _pair_rel_metrics(got_t: torch.Tensor, ref_t: torch.Tensor) -> Tuple[float, float]:
+    """Returns (max_rel_to_peak, rel_l2) between two tensors, or (inf, inf) if nonfinite."""
+    if not (torch.isfinite(got_t).all() and torch.isfinite(ref_t).all()):
+        return float("inf"), float("inf")
+    diff_t = (got_t - ref_t).abs()
+    max_abs = float(diff_t.max().item())
+    scale = float(ref_t.abs().max().item())
+    max_rel = max_abs / max(scale, 1e-12)
+    l2_diff = float(torch.linalg.vector_norm(diff_t, ord=2).item())
+    l2_ref = float(torch.linalg.vector_norm(ref_t, ord=2).item())
+    rel_l2 = l2_diff / max(l2_ref, 1e-12)
+    return max_rel, rel_l2
+
+
+def probe_f32_sdpa(
+    device: torch.device, cfg: CellConfig, requested: str = "auto"
+) -> Tuple[SDPBackend, Dict[str, Any]]:
+    """Probes and selects the fastest valid strict-FP32 SDPA backend on CUDA, reporting all candidates."""
+    if device.type != "cuda":
+        return SDPBackend.MATH, {
+            "sdpa_backend": "MATH",
+            "sdpa_f32_flash_supported": False,
+            "sdpa_f32_candidates_ms": {"MATH": 0.0},
+            "sdpa_selection_note": "CPU device: using MATH SDPA for FP32.",
+            "gqa_mode": "mha" if cfg.H == cfg.Hkv else "native_enable_gqa",
+        }
+
+    # 1. Confirm FlashAttention-2 cannot run FP32 (sanitized code only, never raw host exception text).
+    flash_ok = False
+    try:
+        qf = torch.randn(1, cfg.H, 32, cfg.dh, device=device, dtype=torch.float32, requires_grad=True)
+        kf = torch.randn(1, cfg.H, 32, cfg.dh, device=device, dtype=torch.float32, requires_grad=True)
+        vf = torch.randn(1, cfg.H, 32, cfg.dh, device=device, dtype=torch.float32, requires_grad=True)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            of = F.scaled_dot_product_attention(qf, kf, vf, is_causal=True)
+            of.sum().backward()
+        torch.cuda.synchronize(device)
+        flash_ok = True
+        del qf, kf, vf, of
+    except RuntimeError:
+        flash_ok = False
+    flash_reason = "supported" if flash_ok else "unsupported_dtype_f32"
+
+    # 2. Build FP32 reference output/grads from MATH for strict parity validation.
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(77)
+    q0 = torch.randn(cfg.B, cfg.H, cfg.S, cfg.dh, generator=gen, dtype=torch.float32).to(device)
+    k0 = torch.randn(cfg.B, cfg.H, cfg.S, cfg.dh, generator=gen, dtype=torch.float32).to(device)
+    v0 = torch.randn(cfg.B, cfg.H, cfg.S, cfg.dh, generator=gen, dtype=torch.float32).to(device)
+    do0 = torch.randn(cfg.B, cfg.H, cfg.S, cfg.dh, generator=gen, dtype=torch.float32).to(device)
+
+    math_o, math_dq, math_dk, math_dv, math_ms = _eval_f32_sdpa_backend(SDPBackend.MATH, q0, k0, v0, do0, device)
+    candidates_ms: Dict[str, Any] = {"MATH": round(math_ms, 4)}
+    candidate_diffs: Dict[str, Any] = {"MATH": {"max_rel": 0.0, "rel_l2": 0.0}}
+    valid_backends: List[Tuple[float, SDPBackend]] = [(math_ms, SDPBackend.MATH)]
+
+    # Conservative strict-IEEE FP32 parity bars vs MATH (~20x tighter than TF32 ~1e-3 error,
+    # while allowing legitimate tiled FP32 reduction order differences on large N(0,1) grads).
+    f32_sdpa_max_rel_tol = 5e-5
+    f32_sdpa_rel_l2_tol = 1e-5
+
+    for be in (SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION):
+        bname = _backend_name(be)
+        try:
+            bo, bdq, bdk, bdv, bms = _eval_f32_sdpa_backend(be, q0, k0, v0, do0, device)
+            metrics = [
+                _pair_rel_metrics(bo, math_o),
+                _pair_rel_metrics(bdq, math_dq),
+                _pair_rel_metrics(bdk, math_dk),
+                _pair_rel_metrics(bdv, math_dv),
+            ]
+            max_rel = max(m[0] for m in metrics)
+            rel_l2 = max(m[1] for m in metrics)
+            candidate_diffs[bname] = {
+                "max_rel": max_rel if math.isfinite(max_rel) else None,
+                "rel_l2": rel_l2 if math.isfinite(rel_l2) else None,
+            }
+            if (
+                math.isfinite(max_rel)
+                and math.isfinite(rel_l2)
+                and max_rel < f32_sdpa_max_rel_tol
+                and rel_l2 < f32_sdpa_rel_l2_tol
+            ):
+                candidates_ms[bname] = round(bms, 4)
+                valid_backends.append((bms, be))
+            else:
+                candidates_ms[bname] = f"rejected_parity(max_rel={max_rel:.3e},rel_l2={rel_l2:.3e})"
+        except RuntimeError:
+            candidates_ms[bname] = "unsupported"
+            candidate_diffs[bname] = "unsupported"
+
+    del q0, k0, v0, do0, math_o, math_dq, math_dk, math_dv
+    torch.cuda.empty_cache()
+
+    if requested == "math":
+        chosen = SDPBackend.MATH
+    elif requested == "efficient":
+        if any(be == SDPBackend.EFFICIENT_ATTENTION for _, be in valid_backends):
+            chosen = SDPBackend.EFFICIENT_ATTENTION
+        else:
+            raise RuntimeError(f"--f32-sdpa efficient requested but invalid: {candidates_ms}")
+    else:
+        valid_backends.sort(key=lambda item: item[0])
+        chosen = valid_backends[0][1]
+
+    chosen_name = _backend_name(chosen)
+    note = (
+        f"FlashAttention-2 cannot run FP32 ({flash_reason}); "
+        f"selected fastest valid FP32 SDPA backend: {chosen_name} "
+        f"(candidates_ms={candidates_ms})."
+    )
+    return chosen, {
+        "sdpa_backend": chosen_name,
+        "sdpa_f32_flash_supported": flash_ok,
+        "sdpa_f32_flash_reason": flash_reason,
+        "sdpa_f32_candidates_ms": candidates_ms,
+        "sdpa_f32_candidate_diffs": candidate_diffs,
+        "sdpa_selection_note": note,
+        "gqa_mode": "mha" if cfg.H == cfg.Hkv else "native_enable_gqa",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Training Step Runner (Parity + Explicit CUDA Graph + CUDA Event Timing)
+# ---------------------------------------------------------------------------
+
+
+def _restore_pristine_state_inplace(
+    cell_dir: str,
+    params: Sequence[nn.Parameter],
+    opt: torch.optim.Optimizer,
+    expected_n: int,
+    *,
+    zero_grads: bool = False,
+    logical_vocab: Optional[int] = None,
+) -> None:
+    """Restores initial weights and zeroes AdamW state strictly in-place (keeps CUDA Graph ptrs)."""
+    load_params_from_chunks_inplace(cell_dir, params, expected_n, logical_vocab=logical_vocab)
+    with torch.no_grad():
+        for p in params:
+            if zero_grads and p.grad is not None:
+                p.grad.zero_()
+            st = opt.state.get(p)
+            if st is not None:
+                for val in st.values():
+                    if isinstance(val, torch.Tensor):
+                        val.zero_()
+
+
+def _max_rel_list_diff(got: Sequence[float], ref: Sequence[float]) -> float:
+    if len(got) != len(ref) or not ref:
+        return float("inf")
+    worst = 0.0
+    for g, r in zip(got, ref):
+        if not (math.isfinite(g) and math.isfinite(r)):
+            return float("inf")
+        rel = abs(g - r) / max(abs(r), 1e-12)
+        if rel > worst:
+            worst = rel
+    return worst
+
+
+def _sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+PT_OUTPUT_FILES = (
+    "ref_losses.f32",
+    "ref_gnorms.f32",
+    "ref_pnorm.f32",
+    "ref_tensor_gnorms.f32",
+    "ref_tensor_pnorms.f32",
+    "ref_grads.f32",
+    "ref_grads_step5.f32",
+    "ref_params.f32",
+    "pytorch_result.json",
+)
+
+
+def _unlink_stale_pt_outputs(cell_dir: str) -> None:
+    """Removes pre-existing PyTorch per-cell dumps/results so failed or partial runs leave no stale files."""
+    for fn in PT_OUTPUT_FILES:
+        path = os.path.join(cell_dir, fn)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+@dataclass
+class _CellRunContext:
+    """Typed execution context shared across the phases of a single run_cell invocation."""
+
+    cfg: CellConfig
+    cell_dir: str
+    device: torch.device
+    use_bf16: bool
+    sdpa_backend: SDPBackend
+    sdpa_info: Dict[str, Any]
+    fp32_policy: Dict[str, Any]
+    v_padded: int
+    pad_vocab: bool
+    extra_pad_params: int
+    want_full_parity: bool
+    parity_steps: int
+    eager_ref_steps: int
+    replay_loss_rtol: float
+    replay_gnorm_rtol: float
+    model: CausalLM
+    params: List[nn.Parameter]
+    opt: torch.optim.Optimizer
+    use_fused: bool
+    use_capturable: bool
+    wrapper: CausalLMWithLoss
+    compiled_wrapper: nn.Module
+    host_batches: List[Tuple[torch.Tensor, torch.Tensor]]
+    static_x: torch.Tensor
+    static_y: torch.Tensor
+    static_x_ptr: int
+    static_y_ptr: int
+    static_loss: torch.Tensor
+    static_gnorm: torch.Tensor
+
+    def select_batch(self, step_0based: int) -> None:
+        bx, by = self.host_batches[step_0based]
+        self.static_x.copy_(bx, non_blocking=False)
+        self.static_y.copy_(by, non_blocking=False)
+        if self.static_x.data_ptr() != self.static_x_ptr or self.static_y.data_ptr() != self.static_y_ptr:
+            raise RuntimeError("static_x/static_y device pointer changed during in-place batch copy_")
+
+    def autocast_ctx(self) -> Any:
+        # cache_enabled=False: every linear weight is used once per forward (untied lm_head), so
+        # autocast's weight cache has a 0% hit rate and would otherwise pin ~2.6 GiB on 8b-4layer.
+        if self.device.type == "cuda":
+            return torch.amp.autocast(
+                device_type="cuda", dtype=torch.bfloat16, enabled=self.use_bf16, cache_enabled=False
+            )
+        if self.use_bf16:
+            return torch.amp.autocast(
+                device_type="cpu", dtype=torch.bfloat16, enabled=True, cache_enabled=False
+            )
+        return contextlib.nullcontext()
+
+    def sdpa_ctx(self) -> Any:
+        if self.device.type == "cuda":
+            return sdpa_kernel(self.sdpa_backend)
+        return contextlib.nullcontext()
+
+    def restore_pristine(self, *, zero_grads: bool = False) -> None:
+        _restore_pristine_state_inplace(
+            self.cell_dir,
+            self.params,
+            self.opt,
+            self.cfg.n_params,
+            zero_grads=zero_grads,
+            logical_vocab=self.cfg.V,
+        )
+
+    def step_body(self, fn: nn.Module, zero_mode: str) -> None:
+        if zero_mode == "set_to_none":
+            self.opt.zero_grad(set_to_none=True)
+        elif zero_mode == "zero_inplace":
+            self.opt.zero_grad(set_to_none=False)
+        elif zero_mode != "none":
+            raise ValueError(f"Unknown zero_mode: {zero_mode}")
+        with self.sdpa_ctx():
+            with self.autocast_ctx():
+                loss = fn(self.static_x, self.static_y)
+        loss.backward()
+        gnorm = torch.nn.utils.clip_grad_norm_(
+            self.params,
+            max_norm=CLIP_MAX_NORM,
+            norm_type=2.0,
+            error_if_nonfinite=False,
+            foreach=True,
+        )
+        self.opt.step()
+        self.static_loss.copy_(loss.detach().float())
+        self.static_gnorm.copy_(gnorm.detach().float())
+
+
+@dataclass
+class _ParityOutcome:
+    """Captured graph state, 5-step parity metrics, and capture/diagnostic peak memory."""
+
+    cuda_graph: Optional[Any]
+    cuda_graph_captured: bool
+    cuda_graph_fallback_reason: str
+    grad_zero_mode: str
+    losses: List[float]
+    gnorms: List[float]
+    pnorm: float
+    tensor_pnorms: List[float]
+    replay_loss_rel: float
+    replay_gnorm_rel: float
+    replay_verified: bool
+    step5_grad_capture_mode: str
+    capture_peak_mem_bytes: int
+    capture_peak_reserved_bytes: int
+    diagnostic_peak_mem_bytes: int
+    diagnostic_peak_reserved_bytes: int
+
+
+def _init_cell_context(
+    data_root: str,
+    cfg: CellConfig,
+    device: torch.device,
+    *,
+    seed: int,
+    f32_sdpa: str,
+    pad_vocab: bool,
+    dump_full_parity: bool,
+    auto_prep: bool,
+    parity_steps: int,
+) -> _CellRunContext:
+    """Prepares disk inputs, configures strict FP32/SDPA, allocates model/optimizer, and loads batches."""
+    cell_dir = os.path.join(data_root, cfg.cell)
+    if auto_prep:
+        prep_cell_dir(data_root, cfg, seed=seed, force=False)
+    elif not os.path.exists(_chunk_path(cell_dir, 0)):
+        raise FileNotFoundError(f"Missing params.f32.000 in {cell_dir} (--no-auto-prep)")
+
+    _unlink_stale_pt_outputs(cell_dir)
+    fp32_policy = _configure_strict_fp32(device)
+
+    use_bf16 = cfg.dtype == "bf16"
+    if use_bf16:
+        sdpa_backend, use_native_gqa, sdpa_info = probe_bf16_sdpa_and_gqa(device, cfg)
+    else:
+        sdpa_backend, sdpa_info = probe_f32_sdpa(device, cfg, requested=f32_sdpa)
+        use_native_gqa = cfg.H != cfg.Hkv
+
+    v_padded = _pad_vocab_64(cfg.V) if pad_vocab else cfg.V
+    extra_pad_params = (v_padded - cfg.V) * cfg.D
+
+    model = CausalLM(cfg, use_native_gqa=use_native_gqa, vocab_padded=v_padded).to(device)
+    params = model.ordered_params()
+    if len(params) != len(list(model.parameters())):
+        raise RuntimeError("ordered_params() mismatch with model.parameters()")
+    if sum(p.numel() for p in params) != cfg.n_params + extra_pad_params:
+        raise RuntimeError("Parameter count mismatch")
+
+    load_params_from_chunks_inplace(cell_dir, params, cfg.n_params, logical_vocab=cfg.V)
+
+    cos_np = np.fromfile(os.path.join(cell_dir, "cos.f32"), dtype="<f4").reshape(1, 1, cfg.S, cfg.dh // 2)
+    sin_np = np.fromfile(os.path.join(cell_dir, "sin.f32"), dtype="<f4").reshape(1, 1, cfg.S, cfg.dh // 2)
+    model.rope_cos.copy_(torch.from_numpy(cos_np.copy()).to(device))
+    model.rope_sin.copy_(torch.from_numpy(sin_np.copy()).to(device))
+
+    host_batches: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    for step_1b in range(1, parity_steps + 1):
+        xp, yp = _batch_paths(cell_dir, step_1b)
+        if not (os.path.exists(xp) and os.path.exists(yp)):
+            raise FileNotFoundError(
+                f"Missing parity batch {step_1b} in {cell_dir}: {os.path.basename(xp)}/{os.path.basename(yp)}"
+            )
+        bx = torch.from_numpy(np.fromfile(xp, dtype="<i8").reshape(cfg.B, cfg.S).copy()).to(dtype=torch.long)
+        by = torch.from_numpy(np.fromfile(yp, dtype="<i8").reshape(cfg.B, cfg.S).copy()).to(dtype=torch.long)
+        host_batches.append((bx, by))
+
+    static_x = host_batches[0][0].clone().to(device=device, dtype=torch.long)
+    static_y = host_batches[0][1].clone().to(device=device, dtype=torch.long)
+
+    use_fused = device.type == "cuda"
+    use_capturable = device.type == "cuda"
+    opt = torch.optim.AdamW(
+        params,
+        lr=ADAMW_LR,
+        betas=ADAMW_BETAS,
+        eps=ADAMW_EPS,
+        weight_decay=ADAMW_WD,
+        fused=use_fused,
+        capturable=use_capturable,
+    )
+    # Pre-allocate AdamW moments (exp_avg, exp_avg_sq) and step BEFORE any forward/backward so
+    # persistent state lives in contiguous bottom allocator segments without interleaving p.grad.
+    step_dev = device if (use_fused or use_capturable) else torch.device("cpu")
+    with torch.no_grad():
+        for p in params:
+            opt.state[p] = {
+                "step": torch.zeros((), dtype=torch.float32, device=step_dev),
+                "exp_avg": torch.zeros_like(p, memory_format=torch.preserve_format),
+                "exp_avg_sq": torch.zeros_like(p, memory_format=torch.preserve_format),
+            }
+
+    wrapper = CausalLMWithLoss(model, cfg.V)
+    return _CellRunContext(
+        cfg=cfg,
+        cell_dir=cell_dir,
+        device=device,
+        use_bf16=use_bf16,
+        sdpa_backend=sdpa_backend,
+        sdpa_info=sdpa_info,
+        fp32_policy=fp32_policy,
+        v_padded=v_padded,
+        pad_vocab=pad_vocab,
+        extra_pad_params=extra_pad_params,
+        want_full_parity=cfg.full_parity_default or dump_full_parity,
+        parity_steps=parity_steps,
+        eager_ref_steps=min(2, parity_steps),
+        replay_loss_rtol=1e-4 if not use_bf16 else 2e-2,
+        replay_gnorm_rtol=1e-3 if not use_bf16 else 5e-2,
+        model=model,
+        params=params,
+        opt=opt,
+        use_fused=use_fused,
+        use_capturable=use_capturable,
+        wrapper=wrapper,
+        compiled_wrapper=wrapper,
+        host_batches=host_batches,
+        static_x=static_x,
+        static_y=static_y,
+        static_x_ptr=int(static_x.data_ptr()),
+        static_y_ptr=int(static_y.data_ptr()),
+        static_loss=torch.zeros((), dtype=torch.float32, device=device),
+        static_gnorm=torch.zeros((), dtype=torch.float32, device=device),
+    )
+
+
+def _run_eager_reference(ctx: _CellRunContext) -> Tuple[List[float], List[float]]:
+    """Runs 2-step eager reference on distinct batches 1-2 before compile warmup, then restores pristine state."""
+    eager_losses: List[float] = []
+    eager_gnorms: List[float] = []
+    for step_i in range(ctx.eager_ref_steps):
+        ctx.select_batch(step_i)
+        ctx.opt.zero_grad(set_to_none=True)
+        with ctx.sdpa_ctx():
+            with ctx.autocast_ctx():
+                loss_e = ctx.wrapper(ctx.static_x, ctx.static_y)
+        loss_e.backward()
+        _sync(ctx.device)
+        gnorm_e = torch.nn.utils.clip_grad_norm_(
+            ctx.params,
+            max_norm=CLIP_MAX_NORM,
+            norm_type=2.0,
+            error_if_nonfinite=False,
+            foreach=True,
+        )
+        ctx.opt.step()
+        _sync(ctx.device)
+        eager_losses.append(float(loss_e.detach().float().item()))
+        eager_gnorms.append(float(gnorm_e.detach().float().item()))
+        del loss_e, gnorm_e
+
+    ctx.restore_pristine()
+    ctx.opt.zero_grad(set_to_none=True)
+    ctx.select_batch(0)
+    _sync(ctx.device)
+    gc.collect()
+    if ctx.device.type == "cuda":
+        torch.cuda.empty_cache()
+    return eager_losses, eager_gnorms
+
+
+def _compile_and_warmup(ctx: _CellRunContext, compile_mode: str, compile_fullgraph: bool) -> None:
+    """Compiles wrapper (fail closed) and warms up on batch 1 (side stream on CUDA)."""
+    if compile_mode != "none":
+        ctx.compiled_wrapper = torch.compile(ctx.wrapper, mode=compile_mode, fullgraph=compile_fullgraph)
+    else:
+        ctx.compiled_wrapper = ctx.wrapper
+
+    ctx.select_batch(0)
+    if ctx.device.type == "cuda":
+        warmup_stream = torch.cuda.Stream(device=ctx.device)
+        warmup_stream.wait_stream(torch.cuda.current_stream(ctx.device))
+        with torch.cuda.stream(warmup_stream):
+            for _ in range(3):
+                ctx.step_body(ctx.compiled_wrapper, zero_mode="set_to_none")
+        torch.cuda.current_stream(ctx.device).wait_stream(warmup_stream)
+        _sync(ctx.device)
+    else:
+        for _ in range(2):
+            ctx.step_body(ctx.compiled_wrapper, zero_mode="set_to_none")
+
+
+def _snapshot_step1_compiled_grads(ctx: _CellRunContext) -> None:
+    """Restores pristine state and dumps unclipped step-1 compiled gradients on batch 1."""
+    ctx.restore_pristine()
+    ctx.opt.zero_grad(set_to_none=True)
+    ctx.select_batch(0)
+    _sync(ctx.device)
+    with ctx.sdpa_ctx():
+        with ctx.autocast_ctx():
+            loss_g1 = ctx.compiled_wrapper(ctx.static_x, ctx.static_y)
+    loss_g1.backward()
+    _sync(ctx.device)
+    if ctx.v_padded > ctx.cfg.V:
+        pad_grad_max = float(ctx.model.lm_head.weight.grad[ctx.cfg.V :].detach().abs().max().item())  # type: ignore[index]
+        if pad_grad_max != 0.0:
+            raise RuntimeError(f"Non-zero gradient in padded lm_head rows: {pad_grad_max}")
+    grad1_views = ctx.model.logical_grad_views()
+    tensor_gnorms = compute_tensor_l2_norms(grad1_views)
+    save_f32_array(os.path.join(ctx.cell_dir, "ref_tensor_gnorms.f32"), tensor_gnorms)
+    if ctx.want_full_parity:
+        save_flat_tensors_f32(os.path.join(ctx.cell_dir, "ref_grads.f32"), grad1_views)
+    del grad1_views, loss_g1
+    ctx.opt.zero_grad(set_to_none=True)
+    _sync(ctx.device)
+
+
+def _snapshot_step5_compiled_grads(
+    ctx: _CellRunContext, *, is_cuda_graph: bool, in_graph_zero_inplace: bool
+) -> Tuple[str, bool]:
+    """Snapshots exact unclipped compiled step-5 grads on step-4 weights & batch 5, with OOM fallback."""
+    preserve_graph_grads = is_cuda_graph and not in_graph_zero_inplace
+    saved_grads: Optional[List[Optional[torch.Tensor]]] = (
+        [p.grad for p in ctx.params] if preserve_graph_grads else None
+    )
+    loss_g5: Optional[torch.Tensor] = None
+    try:
+        if is_cuda_graph and in_graph_zero_inplace:
+            ctx.opt.zero_grad(set_to_none=False)
+        else:
+            ctx.opt.zero_grad(set_to_none=True)
+        with ctx.sdpa_ctx():
+            with ctx.autocast_ctx():
+                loss_g5 = ctx.compiled_wrapper(ctx.static_x, ctx.static_y)
+        loss_g5.backward()
+        _sync(ctx.device)
+        if ctx.v_padded > ctx.cfg.V:
+            pad_g5 = float(ctx.model.lm_head.weight.grad[ctx.cfg.V :].detach().abs().max().item())  # type: ignore[index]
+            if pad_g5 != 0.0:
+                raise RuntimeError(f"Non-zero step-5 gradient in padded lm_head rows: {pad_g5}")
+        save_flat_tensors_f32(
+            os.path.join(ctx.cell_dir, "ref_grads_step5.f32"), ctx.model.logical_grad_views()
+        )
+        return "compiled_preclip", False
+    except torch.OutOfMemoryError:
+        return "cpu_unscaled_replay_fallback", True
+    finally:
+        loss_g5 = None
+        if preserve_graph_grads and saved_grads is not None:
+            for p, sg in zip(ctx.params, saved_grads):
+                p.grad = sg
+        elif not (is_cuda_graph and in_graph_zero_inplace):
+            ctx.opt.zero_grad(set_to_none=True)
+        gc.collect()
+        if ctx.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+
+def _run_parity_steps(
+    ctx: _CellRunContext,
+    step_fn: Any,
+    eager_losses: Sequence[float],
+    eager_gnorms: Sequence[float],
+    *,
+    is_cuda_graph: bool,
+    in_graph_zero_inplace: bool = False,
+) -> Tuple[List[float], List[float], float, List[float], float, float, bool, str]:
+    """Executes parity_steps over distinct batches 1..N, validates finiteness/padding, and checks eager parity."""
+    step_losses: List[float] = []
+    step_gnorms: List[float] = []
+    s5_mode = "not_requested"
+    s5_need_unscale = False
+
+    for step_i in range(ctx.parity_steps):
+        ctx.select_batch(step_i)
+        if ctx.want_full_parity and step_i == ctx.parity_steps - 1:
+            s5_mode, s5_need_unscale = _snapshot_step5_compiled_grads(
+                ctx, is_cuda_graph=is_cuda_graph, in_graph_zero_inplace=in_graph_zero_inplace
+            )
+
+        step_fn()
+        _sync(ctx.device)
+        cur_loss = float(ctx.static_loss.item())
+        cur_gnorm = float(ctx.static_gnorm.item())
+        if not math.isfinite(cur_loss):
+            raise RuntimeError(f"Non-finite loss at parity step {step_i + 1}: {cur_loss}")
+        if not math.isfinite(cur_gnorm):
+            raise RuntimeError(f"Non-finite pre-clip grad norm at parity step {step_i + 1}: {cur_gnorm}")
+        step_losses.append(cur_loss)
+        step_gnorms.append(cur_gnorm)
+
+        if ctx.want_full_parity and step_i == ctx.parity_steps - 1 and s5_need_unscale:
+            if ctx.v_padded > ctx.cfg.V:
+                pad_g5_fb = float(ctx.model.lm_head.weight.grad[ctx.cfg.V :].detach().abs().max().item())  # type: ignore[index]
+                if pad_g5_fb != 0.0:
+                    raise RuntimeError(f"Non-zero step-5 fallback gradient in padded lm_head rows: {pad_g5_fb}")
+            clip_coef = min(1.0, CLIP_MAX_NORM / (cur_gnorm + 1e-6))
+            if not (math.isfinite(clip_coef) and clip_coef > 0.0):
+                raise RuntimeError(f"Invalid clip_coef={clip_coef} for step-5 unscale (gnorm={cur_gnorm})")
+            save_flat_tensors_f32(
+                os.path.join(ctx.cell_dir, "ref_grads_step5.f32"),
+                ctx.model.logical_grad_views(),
+                scale=1.0 / clip_coef,
+            )
+
+    if ctx.v_padded > ctx.cfg.V:
+        pad_w_max = float(ctx.model.lm_head.weight.detach()[ctx.cfg.V :].abs().max().item())
+        if pad_w_max != 0.0:
+            raise RuntimeError(f"Non-zero weight in padded lm_head rows after parity: {pad_w_max}")
+    param_views = ctx.model.logical_param_views()
+    p_l2 = compute_global_l2_norm(param_views)
+    t_pnorms = compute_tensor_l2_norms(param_views)
+    l_rel = _max_rel_list_diff(step_losses[: ctx.eager_ref_steps], eager_losses)
+    g_rel = _max_rel_list_diff(step_gnorms[: ctx.eager_ref_steps], eager_gnorms)
+    ok = (l_rel <= ctx.replay_loss_rtol) and (g_rel <= ctx.replay_gnorm_rtol)
+    return step_losses, step_gnorms, p_l2, t_pnorms, l_rel, g_rel, ok, s5_mode
+
+
+def _try_capture_cuda_graph(
+    ctx: _CellRunContext,
+    attempt_mode: str,
+) -> Tuple[Optional[Any], str, int, int]:
+    """Prepares grad buffers and attempts one CUDA Graph capture, returning (graph, err_reason, cap_alloc, cap_resv)."""
+    g: Optional[Any] = None
+    ws2: Optional[Any] = None
+    try:
+        ctx.restore_pristine()
+        ctx.select_batch(0)
+        if attempt_mode == "set_to_none_before_capture":
+            ctx.opt.zero_grad(set_to_none=True)
+            inner_zero = "none"
+        else:
+            for p in ctx.params:
+                p.grad = torch.zeros_like(p)
+            ws2 = torch.cuda.Stream(device=ctx.device)
+            ws2.wait_stream(torch.cuda.current_stream(ctx.device))
+            with torch.cuda.stream(ws2):
+                ctx.step_body(ctx.compiled_wrapper, zero_mode="zero_inplace")
+            torch.cuda.current_stream(ctx.device).wait_stream(ws2)
+            ctx.restore_pristine(zero_grads=True)
+            inner_zero = "zero_inplace"
+
+        _sync(ctx.device)
+        gc.collect()
+        if ctx.device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(ctx.device)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            ctx.step_body(ctx.compiled_wrapper, zero_mode=inner_zero)
+        _sync(ctx.device)
+    except RuntimeError as exc:
+        reason = (
+            "cuda_graph_capture_oom"
+            if isinstance(exc, torch.OutOfMemoryError)
+            else f"cuda_graph_capture_failed:{type(exc).__name__}"
+        )
+        # Best-effort sync so in-flight prep/stream work settles without masking the original error.
+        try:
+            if ws2 is not None:
+                torch.cuda.current_stream(ctx.device).wait_stream(ws2)
+            _sync(ctx.device)
+        except Exception:
+            pass
+        ctx.opt.zero_grad(set_to_none=True)
+        g = None
+        ws2 = None
+        gc.collect()
+        if ctx.device.type == "cuda":
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        ctx.restore_pristine()
+        try:
+            _sync(ctx.device)
+        except Exception:
+            pass
+        return None, reason, 0, 0
+
+    cap_alloc = int(torch.cuda.max_memory_allocated(ctx.device)) if ctx.device.type == "cuda" else 0
+    cap_resv = int(torch.cuda.max_memory_reserved(ctx.device)) if ctx.device.type == "cuda" else 0
+    return g, "", cap_alloc, cap_resv
+
+
+def _capture_cuda_graph_and_parity(
+    ctx: _CellRunContext,
+    eager_losses: Sequence[float],
+    eager_gnorms: Sequence[float],
+    *,
+    use_cuda_graph: bool,
+) -> _ParityOutcome:
+    """Captures ONE CUDA Graph (where valid) and executes verified 5-step parity, or falls back cleanly."""
+    gc.collect()
+    if ctx.device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(ctx.device)
+
+    fallback_reason = ""
+    if ctx.device.type == "cuda" and use_cuda_graph:
+        last_l_rel = float("inf")
+        last_g_rel = float("inf")
+        for attempt_mode in ("set_to_none_before_capture", "zero_inplace_in_graph"):
+            g, err_reason, cap_alloc, cap_resv = _try_capture_cuda_graph(ctx, attempt_mode)
+            if g is None:
+                fallback_reason = err_reason
+                break
+
+            ctx.restore_pristine(zero_grads=(attempt_mode == "zero_inplace_in_graph"))
+            _sync(ctx.device)
+            losses, gnorms, pnorm, t_pnorms, l_rel, g_rel, verified, s5_mode = _run_parity_steps(
+                ctx,
+                g.replay,
+                eager_losses,
+                eager_gnorms,
+                is_cuda_graph=True,
+                in_graph_zero_inplace=(attempt_mode == "zero_inplace_in_graph"),
+            )
+            last_l_rel, last_g_rel = l_rel, g_rel
+            if verified:
+                return _ParityOutcome(
+                    cuda_graph=g,
+                    cuda_graph_captured=True,
+                    cuda_graph_fallback_reason="",
+                    grad_zero_mode=attempt_mode,
+                    losses=losses,
+                    gnorms=gnorms,
+                    pnorm=pnorm,
+                    tensor_pnorms=t_pnorms,
+                    replay_loss_rel=l_rel,
+                    replay_gnorm_rel=g_rel,
+                    replay_verified=True,
+                    step5_grad_capture_mode=s5_mode,
+                    capture_peak_mem_bytes=cap_alloc,
+                    capture_peak_reserved_bytes=cap_resv,
+                    diagnostic_peak_mem_bytes=int(torch.cuda.max_memory_allocated(ctx.device)),
+                    diagnostic_peak_reserved_bytes=int(torch.cuda.max_memory_reserved(ctx.device)),
+                )
+            ctx.opt.zero_grad(set_to_none=True)
+            del g
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if not fallback_reason:
+            raise RuntimeError(
+                f"CUDA Graph replay failed eager parity on {ctx.cfg.cell}: "
+                f"loss_rel={last_l_rel:.3e} (tol={ctx.replay_loss_rtol}), "
+                f"gnorm_rel={last_g_rel:.3e} (tol={ctx.replay_gnorm_rtol})"
+            )
+    elif ctx.device.type != "cuda":
+        fallback_reason = "cpu_device"
+    else:
+        fallback_reason = "disabled_by_flag"
+
+    # Non-graph parity path (CPU, --no-cuda-graph, or capture OOM/unsupported).
+    ctx.restore_pristine()
+    ctx.opt.zero_grad(set_to_none=True)
+    _sync(ctx.device)
+    if ctx.device.type == "cuda":
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(ctx.device)
+    losses, gnorms, pnorm, t_pnorms, l_rel, g_rel, verified, s5_mode = _run_parity_steps(
+        ctx,
+        lambda: ctx.step_body(ctx.compiled_wrapper, zero_mode="set_to_none"),
+        eager_losses,
+        eager_gnorms,
+        is_cuda_graph=False,
+        in_graph_zero_inplace=False,
+    )
+    diag_alloc = int(torch.cuda.max_memory_allocated(ctx.device)) if ctx.device.type == "cuda" else 0
+    diag_resv = int(torch.cuda.max_memory_reserved(ctx.device)) if ctx.device.type == "cuda" else 0
+    if not verified:
+        raise RuntimeError(
+            f"Compiled execution failed eager parity on {ctx.cfg.cell}: "
+            f"loss_rel={l_rel:.3e} (tol={ctx.replay_loss_rtol}), "
+            f"gnorm_rel={g_rel:.3e} (tol={ctx.replay_gnorm_rtol})"
+        )
+    return _ParityOutcome(
+        cuda_graph=None,
+        cuda_graph_captured=False,
+        cuda_graph_fallback_reason=fallback_reason,
+        grad_zero_mode="set_to_none_per_step",
+        losses=losses,
+        gnorms=gnorms,
+        pnorm=pnorm,
+        tensor_pnorms=t_pnorms,
+        replay_loss_rel=l_rel,
+        replay_gnorm_rel=g_rel,
+        replay_verified=True,
+        step5_grad_capture_mode=s5_mode,
+        capture_peak_mem_bytes=0,
+        capture_peak_reserved_bytes=0,
+        diagnostic_peak_mem_bytes=diag_alloc,
+        diagnostic_peak_reserved_bytes=diag_resv,
+    )
+
+
+def _time_cell_steps(
+    ctx: _CellRunContext,
+    parity: _ParityOutcome,
+    *,
+    warmup_replays: int,
+    trials: int,
+    steps_per_trial: int,
+) -> Dict[str, Any]:
+    """Restores batch 1, resets peak memory, runs warmup + timed trials, and collects hardware stats."""
+    def run_step() -> None:
+        if parity.cuda_graph is not None:
+            parity.cuda_graph.replay()
+        else:
+            ctx.step_body(ctx.compiled_wrapper, zero_mode="set_to_none")
+
+    ctx.select_batch(0)
+    _sync(ctx.device)
+    if ctx.device.type == "cuda":
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(ctx.device)
+    for _ in range(warmup_replays):
+        run_step()
+    _sync(ctx.device)
+
+    trials_ms: List[float] = []
+    if ctx.device.type == "cuda":
+        for _ in range(trials):
+            ev_start = torch.cuda.Event(enable_timing=True)
+            ev_end = torch.cuda.Event(enable_timing=True)
+            ev_start.record()
+            for _ in range(steps_per_trial):
+                run_step()
+            ev_end.record()
+            torch.cuda.synchronize(ctx.device)
+            trials_ms.append(float(ev_start.elapsed_time(ev_end)) / float(steps_per_trial))
+        timing_alloc = int(torch.cuda.max_memory_allocated(ctx.device))
+        timing_resv = int(torch.cuda.max_memory_reserved(ctx.device))
+        peak_mem_bytes = max(parity.capture_peak_mem_bytes, timing_alloc)
+        peak_reserved_bytes = max(parity.capture_peak_reserved_bytes, timing_resv)
+        diag_mem_bytes = max(parity.diagnostic_peak_mem_bytes, peak_mem_bytes)
+        diag_reserved_bytes = max(parity.diagnostic_peak_reserved_bytes, peak_reserved_bytes)
+        props = torch.cuda.get_device_properties(ctx.device)
+        if "A100" in props.name:
+            gpu_name = "NVIDIA A100-40GB" if props.total_memory < 60 * (1 << 30) else "NVIDIA A100-80GB"
+        else:
+            gpu_name = "other CUDA device"
+    else:
+        for _ in range(trials):
+            t0 = time.perf_counter()
+            for _ in range(steps_per_trial):
+                run_step()
+            t1 = time.perf_counter()
+            trials_ms.append(((t1 - t0) * 1000.0) / float(steps_per_trial))
+        peak_mem_bytes = 0
+        peak_reserved_bytes = 0
+        diag_mem_bytes = 0
+        diag_reserved_bytes = 0
+        gpu_name = "cpu"
+
+    ms_median = float(statistics.median(trials_ms))
+    return {
+        "ms_median": ms_median,
+        "ms_min": float(min(trials_ms)),
+        "ms_mean": float(statistics.mean(trials_ms)),
+        "trials_ms": trials_ms,
+        "tokens_per_s": (float(ctx.cfg.B * ctx.cfg.S) * 1000.0 / ms_median) if ms_median > 0.0 else 0.0,
+        "peak_mem_bytes": peak_mem_bytes,
+        "peak_reserved_bytes": peak_reserved_bytes,
+        "diagnostic_peak_mem_bytes": diag_mem_bytes,
+        "diagnostic_peak_reserved_bytes": diag_reserved_bytes,
+        "gpu_name": gpu_name,
+    }
+
+
+def _build_and_save_cell_result(
+    ctx: _CellRunContext,
+    parity: _ParityOutcome,
+    timing: Dict[str, Any],
+    *,
+    compile_mode: str,
+    compile_fullgraph: bool,
+    warmup_replays: int,
+    trials: int,
+    steps_per_trial: int,
+) -> Dict[str, Any]:
+    """Builds the sanitized cell JSON payload, writes pytorch_result.json, and prints RESULT line."""
+    cfg = ctx.cfg
+    result: Dict[str, Any] = {
+        "impl": "pytorch",
+        "cell": cfg.cell,
+        "dtype": cfg.dtype,
+        "V": cfg.V,
+        "V_padded": ctx.v_padded,
+        "pad_vocab": ctx.pad_vocab,
+        "D": cfg.D,
+        "H": cfg.H,
+        "Hkv": cfg.Hkv,
+        "L": cfg.L,
+        "FF": cfg.FF,
+        "B": cfg.B,
+        "S": cfg.S,
+        "ckpt": cfg.ckpt,
+        "n_params": cfg.n_params,
+        "n_params_allocated": cfg.n_params + ctx.extra_pad_params,
+        "ms_median": timing["ms_median"],
+        "ms_min": timing["ms_min"],
+        "ms_mean": timing["ms_mean"],
+        "trials_ms": timing["trials_ms"],
+        "tokens_per_s": timing["tokens_per_s"],
+        "peak_mem_bytes": timing["peak_mem_bytes"],
+        "peak_reserved_bytes": timing["peak_reserved_bytes"],
+        "diagnostic_peak_mem_bytes": timing["diagnostic_peak_mem_bytes"],
+        "diagnostic_peak_reserved_bytes": timing["diagnostic_peak_reserved_bytes"],
+        "losses": parity.losses,
+        "gnorms": parity.gnorms,
+        "pnorm": parity.pnorm,
+        "torch_version": _sanitize_torch_version(torch.__version__),
+        "cuda_version": _sanitize_cuda_version(torch.version.cuda),
+        "gpu_name": timing["gpu_name"],
+        "compile_mode": compile_mode,
+        "compile_fullgraph": bool(compile_mode != "none" and compile_fullgraph),
+        "cuda_graph_captured": parity.cuda_graph_captured,
+        "cuda_graph_fallback_reason": parity.cuda_graph_fallback_reason,
+        "grad_zero_mode": parity.grad_zero_mode,
+        "graph_replay_verified": parity.replay_verified,
+        "graph_replay_vs_eager_loss_max_rel": parity.replay_loss_rel,
+        "graph_replay_vs_eager_gnorm_max_rel": parity.replay_gnorm_rel,
+        **ctx.fp32_policy,
+        "adamw_fused": ctx.use_fused,
+        "adamw_capturable": ctx.use_capturable,
+        "grad_checkpoint_non_reentrant": cfg.ckpt,
+        "full_parity_dumped": ctx.want_full_parity,
+        "step5_grad_capture_mode": parity.step5_grad_capture_mode,
+        "parity_batch_count": ctx.parity_steps,
+        "timed_batch": 1,
+        "warmup_replays": warmup_replays,
+        "trials": trials,
+        "steps_per_trial": steps_per_trial,
+        "note": cfg.note,
+        **ctx.sdpa_info,
+    }
+    res_path = os.path.join(ctx.cell_dir, "pytorch_result.json")
+    with open(res_path, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=2)
+        fh.write("\n")
+    print("RESULT " + json.dumps(result, separators=(",", ":")), flush=True)
+    return result
+
+
+def run_cell(
+    data_root: str,
+    cfg: CellConfig,
+    device: torch.device,
+    *,
+    seed: int = DEFAULT_SEED,
+    compile_mode: str = "default",
+    compile_fullgraph: bool = True,
+    f32_sdpa: str = "auto",
+    use_cuda_graph: bool = True,
+    pad_vocab: bool = False,
+    dump_full_parity: bool = False,
+    auto_prep: bool = True,
+    parity_steps: int = PARITY_STEPS,
+    warmup_replays: int = DEFAULT_WARMUP_REPLAYS,
+    trials: int = DEFAULT_TRIALS,
+    steps_per_trial: int = DEFAULT_STEPS_PER_TRIAL,
+) -> Dict[str, Any]:
+    """Runs 5-step parity + CUDA-event benchmark for a single cell and writes pytorch_result.json."""
+    ctx = _init_cell_context(
+        data_root,
+        cfg,
+        device,
+        seed=seed,
+        f32_sdpa=f32_sdpa,
+        pad_vocab=pad_vocab,
+        dump_full_parity=dump_full_parity,
+        auto_prep=auto_prep,
+        parity_steps=parity_steps,
+    )
+    eager_losses, eager_gnorms = _run_eager_reference(ctx)
+    _compile_and_warmup(ctx, compile_mode=compile_mode, compile_fullgraph=compile_fullgraph)
+    _snapshot_step1_compiled_grads(ctx)
+    parity = _capture_cuda_graph_and_parity(
+        ctx, eager_losses, eager_gnorms, use_cuda_graph=use_cuda_graph
+    )
+
+    save_f32_array(os.path.join(ctx.cell_dir, "ref_losses.f32"), parity.losses)
+    save_f32_array(os.path.join(ctx.cell_dir, "ref_gnorms.f32"), parity.gnorms)
+    save_f32_array(os.path.join(ctx.cell_dir, "ref_pnorm.f32"), [parity.pnorm])
+    save_f32_array(os.path.join(ctx.cell_dir, "ref_tensor_pnorms.f32"), parity.tensor_pnorms)
+    if ctx.want_full_parity:
+        save_flat_tensors_f32(os.path.join(ctx.cell_dir, "ref_params.f32"), ctx.model.logical_param_views())
+
+    timing = _time_cell_steps(
+        ctx, parity, warmup_replays=warmup_replays, trials=trials, steps_per_trial=steps_per_trial
+    )
+    result = _build_and_save_cell_result(
+        ctx,
+        parity,
+        timing,
+        compile_mode=compile_mode,
+        compile_fullgraph=compile_fullgraph,
+        warmup_replays=warmup_replays,
+        trials=trials,
+        steps_per_trial=steps_per_trial,
+    )
+
+    # Clear grads before dropping parity/ctx so no tensor pins the CUDA Graph private pool.
+    ctx.opt.zero_grad(set_to_none=True)
+    del parity, ctx
+    if compile_mode != "none":
+        try:
+            torch._dynamo.reset()
+        except Exception:
+            pass
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Five-Step Parity Comparator (--check)
+# ---------------------------------------------------------------------------
+
+
+def _rel_err_vec(ref: np.ndarray, got: np.ndarray) -> Tuple[float, float, float]:
+    """Returns (max_abs_diff, max_per_step_rel_diff, rel_l2_diff) for two float32 vectors."""
+    r = ref.astype(np.float64, copy=False)
+    g = got.astype(np.float64, copy=False)
+    if r.shape != g.shape:
+        raise ValueError(f"Shape mismatch: ref {r.shape} vs got {g.shape}")
+    if not (np.all(np.isfinite(r)) and np.all(np.isfinite(g))):
+        return float("inf"), float("inf"), float("inf")
+    diff = np.abs(r - g)
+    max_abs = float(np.max(diff)) if diff.size else 0.0
+    per_elem_rel = diff / np.maximum(np.abs(r), 1e-12)
+    max_rel = float(np.max(per_elem_rel)) if per_elem_rel.size else 0.0
+    l2_diff = float(np.linalg.norm(diff))
+    l2_ref = float(np.linalg.norm(r))
+    rel_l2 = l2_diff / max(l2_ref, 1e-30)
+    return max_abs, max_rel, rel_l2
+
+
+def _cosine(dot: float, sq_ref: float, sq_got: float) -> float:
+    if not (math.isfinite(dot) and math.isfinite(sq_ref) and math.isfinite(sq_got)):
+        return -1.0
+    if sq_ref <= 0.0 or sq_got <= 0.0:
+        return 1.0 if (sq_ref == 0.0 and sq_got == 0.0) else 0.0
+    val = dot / (math.sqrt(sq_ref) * math.sqrt(sq_got))
+    if not math.isfinite(val):
+        return -1.0
+    return max(-1.0, min(1.0, val))
+
+
+def _comparison_blocks(total: int, block_floats: int, init_paths: Sequence[str]):
+    """Yields bounded blocks, optionally reading the pristine weights alongside the two arms."""
+    if not init_paths:
+        for off in range(0, total, block_floats):
+            yield min(total - off, block_floats), None
+        return
+    if sum(os.path.getsize(path) for path in init_paths) != total * 4:
+        raise ValueError("Shared initial weights have a different size than the two parameter dumps")
+    for path in init_paths:
+        with open(path, "rb") as fd:
+            while True:
+                chunk = np.fromfile(fd, dtype="<f4", count=block_floats)
+                if chunk.size == 0:
+                    break
+                yield int(chunk.size), chunk.astype(np.float64)
+
+
+def _compare_large_f32_files(ref_path: str, got_path: str, block_floats: int = 1 << 20,
+                             init_paths: Sequence[str] = ()) -> Dict[str, float]:
+    """Streams flat float32 files, optionally comparing weight increments from shared init."""
+    ref_sz = os.path.getsize(ref_path)
+    got_sz = os.path.getsize(got_path)
+    if ref_sz != got_sz or (ref_sz % 4) != 0:
+        raise ValueError(
+            f"File size mismatch: {os.path.basename(ref_path)} ({ref_sz} B) vs "
+            f"{os.path.basename(got_path)} ({got_sz} B)"
+        )
+    total = ref_sz // 4
+    max_abs = 0.0
+    max_ref = 0.0
+    sq_diff = 0.0
+    sq_ref = 0.0
+    sq_got = 0.0
+    cross = 0.0
+    update_ref = update_got = update_cross = 0.0
+    nonfinite = False
+
+    with open(ref_path, "rb") as rf, open(got_path, "rb") as gf:
+        for take, init in _comparison_blocks(total, block_floats, init_paths):
+            r = np.fromfile(rf, dtype="<f4", count=take).astype(np.float64)
+            g = np.fromfile(gf, dtype="<f4", count=take).astype(np.float64)
+            if not (
+                np.all(np.isfinite(r))
+                and np.all(np.isfinite(g))
+                and (init is None or np.all(np.isfinite(init)))
+            ):
+                nonfinite = True
+                break
+            d = np.abs(r - g)
+            max_abs = max(max_abs, float(np.max(d)))
+            max_ref = max(max_ref, float(np.max(np.abs(r))))
+            sq_diff += float(np.dot(d, d))
+            sq_ref += float(np.dot(r, r))
+            sq_got += float(np.dot(g, g))
+            cross += float(np.dot(r, g))
+            if init is not None:
+                r -= init
+                g -= init
+                update_ref += float(np.dot(r, r))
+                update_got += float(np.dot(g, g))
+                update_cross += float(np.dot(r, g))
+
+    if nonfinite:
+        return {"n_elems": total, "max_abs_diff": float("inf"), "max_rel_diff": float("inf"),
+                "rel_l2_diff": float("inf"), "cosine": -1.0}
+    result = {
+        "n_elems": total,
+        "max_abs_diff": max_abs,
+        "max_rel_diff": max_abs / max(max_ref, 1e-30),
+        "rel_l2_diff": math.sqrt(sq_diff) / max(math.sqrt(sq_ref), 1e-30),
+        "cosine": _cosine(cross, sq_ref, sq_got),
+    }
+    if init_paths:
+        result.update({"update_rel_l2_diff": math.sqrt(sq_diff) / max(math.sqrt(update_ref), 1e-30),
+                       "update_cosine": _cosine(update_cross, update_ref, update_got),
+                       "ref_update_l2": math.sqrt(update_ref), "alien_update_l2": math.sqrt(update_got)})
+    return result
+
+
+def _per_tensor_norm_diff(
+    ref: np.ndarray, got: np.ndarray, names: Sequence[str]
+) -> Dict[str, Any]:
+    """Computes max elementwise relative diff across per-tensor L2 norms and identifies worst tensor."""
+    r = ref.astype(np.float64, copy=False)
+    g = got.astype(np.float64, copy=False)
+    if r.shape != g.shape or r.size != len(names):
+        raise ValueError(f"Per-tensor norm shape mismatch: ref={r.shape}, got={g.shape}, names={len(names)}")
+    if not (np.all(np.isfinite(r)) and np.all(np.isfinite(g))):
+        return {"n_tensors": int(r.size), "max_abs_diff": float("inf"), "max_rel_diff": float("inf"), "worst_tensor": "nonfinite"}
+    diff = np.abs(r - g)
+    rel = diff / np.maximum(np.abs(r), 1e-12)
+    worst_idx = int(np.argmax(rel)) if rel.size else 0
+    return {
+        "n_tensors": int(r.size),
+        "max_abs_diff": float(np.max(diff)) if diff.size else 0.0,
+        "max_rel_diff": float(rel[worst_idx]) if rel.size else 0.0,
+        "worst_tensor": names[worst_idx] if names else "",
+        "worst_ref": float(r[worst_idx]) if rel.size else 0.0,
+        "worst_alien": float(g[worst_idx]) if rel.size else 0.0,
+    }
+
+
+def _check_full_parity_tensors(
+    cell_dir: str,
+    cfg: CellConfig,
+    is_f32: bool,
+    grad_rtol: float,
+) -> Tuple[Dict[str, Any], bool, bool]:
+    """Compares full flat step-1 grads, step-5 grads, and step-5 params (with init delta) when present."""
+    fields: Dict[str, Any] = {}
+    ok_grads = True
+    ok_params = True
+
+    for step, suffix in ((1, "grads.f32"), (5, "grads_step5.f32")):
+        r_grads_p = os.path.join(cell_dir, f"ref_{suffix}")
+        a_grads_p = os.path.join(cell_dir, f"alien_{suffix}")
+        if os.path.exists(r_grads_p) and os.path.exists(a_grads_p):
+            gstats = _compare_large_f32_files(r_grads_p, a_grads_p)
+            grad_ok = (
+                gstats["n_elems"] == cfg.n_params
+                and gstats["max_rel_diff"] <= grad_rtol
+                and gstats["rel_l2_diff"] <= grad_rtol
+                and gstats["cosine"] >= MIN_PARITY_COSINE
+            )
+            fields[f"step{step}_grads"] = {
+                **gstats,
+                "rtol": grad_rtol,
+                "min_cosine": MIN_PARITY_COSINE,
+                "ok": grad_ok,
+            }
+            ok_grads = ok_grads and grad_ok
+
+    r_params_p = os.path.join(cell_dir, "ref_params.f32")
+    a_params_p = os.path.join(cell_dir, "alien_params.f32")
+    if os.path.exists(r_params_p) and os.path.exists(a_params_p):
+        pstats = _compare_large_f32_files(r_params_p, a_params_p, init_paths=_list_param_chunks(cell_dir))
+        # The update vector also has to agree: a skipped optimizer can look close to the
+        # reference when distances are normalized only by the full weight vector.
+        weight_rtol = 5e-4 if is_f32 else 5e-3
+        update_rtol, update_cosine = (1e-3, 0.9999) if is_f32 else (0.2, 0.98)
+        ok_params = (
+            pstats["n_elems"] == cfg.n_params
+            and pstats["rel_l2_diff"] <= weight_rtol
+            and pstats["cosine"] >= MIN_PARITY_COSINE
+            and pstats.get("update_rel_l2_diff", math.inf) <= update_rtol
+            and pstats.get("update_cosine", -1.0) >= update_cosine
+            and pstats.get("ref_update_l2", 0.0) > 0
+            and pstats.get("alien_update_l2", 0.0) > 0
+        )
+        fields["step5_params"] = {
+            **pstats,
+            "rtol": weight_rtol,
+            "min_cosine": MIN_PARITY_COSINE,
+            "update_rtol": update_rtol,
+            "min_update_cosine": update_cosine,
+            "ok": ok_params,
+        }
+
+    return fields, ok_grads, ok_params
+
+
+def check_cell_parity(
+    data_root: str,
+    cfg: CellConfig,
+    *,
+    f32_loss_rtol: float = 1e-5,
+    bf16_loss_rtol: float = 2e-2,
+    f32_gnorm_rtol: float = 1e-4,
+    bf16_gnorm_rtol: float = 5e-2,
+    f32_pnorm_rtol: float = 1e-5,
+    bf16_pnorm_rtol: float = 2e-2,
+    f32_grad_rtol: float = 1e-4,
+    bf16_grad_rtol: float = 5e-2,
+    require_full: bool = False,
+) -> Dict[str, Any]:
+    """Compares PyTorch ref_*.f32 against Alien alien_*.f32 for a single cell."""
+    cell_dir = os.path.join(data_root, cfg.cell)
+    is_f32 = cfg.dtype == "f32"
+    loss_rtol = f32_loss_rtol if is_f32 else bf16_loss_rtol
+    gnorm_rtol = f32_gnorm_rtol if is_f32 else bf16_gnorm_rtol
+    pnorm_rtol = f32_pnorm_rtol if is_f32 else bf16_pnorm_rtol
+    grad_rtol = f32_grad_rtol if is_f32 else bf16_grad_rtol
+
+    full = require_full or cfg.full_parity_default
+    req_files = [
+        ("ref_losses.f32", "alien_losses.f32"),
+        ("ref_gnorms.f32", "alien_gnorms.f32"),
+        ("ref_pnorm.f32", "alien_pnorm.f32"),
+        ("ref_tensor_gnorms.f32", "alien_tensor_gnorms.f32"),
+        ("ref_tensor_pnorms.f32", "alien_tensor_pnorms.f32"),
+    ]
+    if full:
+        req_files.extend([
+            ("ref_grads.f32", "alien_grads.f32"),
+            ("ref_grads_step5.f32", "alien_grads_step5.f32"),
+            ("ref_params.f32", "alien_params.f32"),
+        ])
+    missing = [
+        fn for pair in req_files for fn in pair if not os.path.exists(os.path.join(cell_dir, fn))
+    ]
+    if missing:
+        return {"cell": cfg.cell, "dtype": cfg.dtype, "ok": False, "error": f"missing parity files: {missing}"}
+
+    rl = np.fromfile(os.path.join(cell_dir, "ref_losses.f32"), dtype="<f4")
+    al = np.fromfile(os.path.join(cell_dir, "alien_losses.f32"), dtype="<f4")
+    rg = np.fromfile(os.path.join(cell_dir, "ref_gnorms.f32"), dtype="<f4")
+    ag = np.fromfile(os.path.join(cell_dir, "alien_gnorms.f32"), dtype="<f4")
+    rp = np.fromfile(os.path.join(cell_dir, "ref_pnorm.f32"), dtype="<f4")
+    ap = np.fromfile(os.path.join(cell_dir, "alien_pnorm.f32"), dtype="<f4")
+
+    l_abs, l_rel, l_l2 = _rel_err_vec(rl, al)
+    g_abs, g_rel, g_l2 = _rel_err_vec(rg, ag)
+    p_abs, p_rel, p_l2 = _rel_err_vec(rp, ap)
+
+    ok_loss = rl.size == PARITY_STEPS and l_rel <= loss_rtol
+    ok_gnorm = rg.size == PARITY_STEPS and g_rel <= gnorm_rtol
+    ok_pnorm = rp.size == 1 and p_rel <= pnorm_rtol
+
+    tensor_names = [name for name, _, _, _ in param_specs(cfg)]
+    expected_n_tensors = len(tensor_names)
+    tg_stats = _per_tensor_norm_diff(
+        np.fromfile(os.path.join(cell_dir, "ref_tensor_gnorms.f32"), dtype="<f4"),
+        np.fromfile(os.path.join(cell_dir, "alien_tensor_gnorms.f32"), dtype="<f4"),
+        tensor_names,
+    )
+    ok_tensor_gnorms = tg_stats["n_tensors"] == expected_n_tensors and tg_stats["max_rel_diff"] <= gnorm_rtol
+    tp_stats = _per_tensor_norm_diff(
+        np.fromfile(os.path.join(cell_dir, "ref_tensor_pnorms.f32"), dtype="<f4"),
+        np.fromfile(os.path.join(cell_dir, "alien_tensor_pnorms.f32"), dtype="<f4"),
+        tensor_names,
+    )
+    ok_tensor_pnorms = tp_stats["n_tensors"] == expected_n_tensors and tp_stats["max_rel_diff"] <= pnorm_rtol
+
+    tensor_fields, ok_grads, ok_params = _check_full_parity_tensors(cell_dir, cfg, is_f32, grad_rtol)
+    return {
+        "cell": cfg.cell,
+        "dtype": cfg.dtype,
+        "steps": int(rl.size),
+        "ref_losses": [float(v) for v in rl.tolist()],
+        "alien_losses": [float(v) for v in al.tolist()],
+        "loss_max_abs_diff": l_abs,
+        "loss_max_rel_diff": l_rel,
+        "loss_rel_l2_diff": l_l2,
+        "loss_rtol": loss_rtol,
+        "loss_ok": ok_loss,
+        "ref_gnorms": [float(v) for v in rg.tolist()],
+        "alien_gnorms": [float(v) for v in ag.tolist()],
+        "gnorm_max_abs_diff": g_abs,
+        "gnorm_max_rel_diff": g_rel,
+        "gnorm_rel_l2_diff": g_l2,
+        "gnorm_rtol": gnorm_rtol,
+        "gnorm_ok": ok_gnorm,
+        "ref_pnorm": float(rp[0]) if rp.size else float("nan"),
+        "alien_pnorm": float(ap[0]) if ap.size else float("nan"),
+        "pnorm_abs_diff": p_abs,
+        "pnorm_rel_diff": p_rel,
+        "pnorm_rtol": pnorm_rtol,
+        "pnorm_ok": ok_pnorm,
+        "tensor_gnorms": {**tg_stats, "rtol": gnorm_rtol, "ok": ok_tensor_gnorms},
+        "tensor_pnorms": {**tp_stats, "rtol": pnorm_rtol, "ok": ok_tensor_pnorms},
+        **tensor_fields,
+        "ok": bool(
+            ok_loss and ok_gnorm and ok_pnorm and ok_grads and ok_params and ok_tensor_gnorms and ok_tensor_pnorms
+        ),
+        "timing_digests": {
+            arm: _report_digest(_load_report(os.path.join(cell_dir, f"{arm}_result.json")))
+            for arm in ("alien", "pytorch")
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# CPU Self-Test (Zero GPU Use)
+# ---------------------------------------------------------------------------
+
+
+MAX_FUNCTION_LOC = 150
+
+
+def _selftest_ast_function_sizes() -> None:
+    """Enforces that every function definition (including decorators) is <= MAX_FUNCTION_LOC lines."""
+    with open(__file__, "r", encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    violations: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start_ln = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            end_ln = node.end_lineno or node.lineno
+            size = end_ln - start_ln + 1
+            if size > MAX_FUNCTION_LOC:
+                violations.append(f"{node.name} (L{start_ln}-L{end_ln}: {size} LOC > {MAX_FUNCTION_LOC})")
+    assert not violations, f"Function size cap violations: {violations}"
+
+
+def _selftest_retry_oom_fallback(cpu_dev: torch.device) -> None:
+    """Verifies OOM during zero_inplace_in_graph retry prep cleans grads, never captures, and fails provenance."""
+    cfg = CellConfig(
+        cell="self-test-oom", dtype="f32", V=128, D=32, H=4, Hkv=4, L=1, FF=64,
+        B=2, S=16, theta=10000.0, ckpt=False, full_parity_default=False,
+    )
+
+    class _FakeStream:
+        def __init__(self, device: Any = None) -> None:
+            self.device = device
+            self.waited = False
+
+        def wait_stream(self, other: Any) -> None:
+            self.waited = True
+
+    def _forbidden_capture(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("CUDAGraph must not be instantiated when retry prep OOMs")
+
+    with tempfile.TemporaryDirectory(prefix="pt_train_oom_selftest_") as oom_tmp:
+        ctx = _init_cell_context(
+            oom_tmp, cfg, cpu_dev, seed=DEFAULT_SEED, f32_sdpa="auto",
+            pad_vocab=False, dump_full_parity=False, auto_prep=True, parity_steps=5,
+        )
+        p0_init = ctx.params[0].detach().clone()
+
+        # Case A: OOM mid-way through p.grad = torch.zeros_like(p) in zero_inplace_in_graph prep.
+        orig_zeros_like = torch.zeros_like
+        orig_cuda_graph = torch.cuda.CUDAGraph
+        calls = 0
+
+        def _oom_on_third(t: torch.Tensor, *a: Any, **kw: Any) -> torch.Tensor:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise torch.OutOfMemoryError("mock zeros_like OOM")
+            return orig_zeros_like(t, *a, **kw)
+
+        torch.zeros_like = _oom_on_third  # type: ignore[assignment]
+        torch.cuda.CUDAGraph = _forbidden_capture  # type: ignore[assignment]
+        try:
+            g, reason, ca, cr = _try_capture_cuda_graph(ctx, "zero_inplace_in_graph")
+        finally:
+            torch.zeros_like = orig_zeros_like
+            torch.cuda.CUDAGraph = orig_cuda_graph
+        assert (g, reason, ca, cr) == (None, "cuda_graph_capture_oom", 0, 0)
+        assert all(p.grad is None for p in ctx.params), "Partial p.grad leaked after retry prep OOM"
+
+        # Case B: OOM inside ws2 side-stream warmup + failing sync in cleanup must not mask OOM.
+        orig_stream_cls = torch.cuda.Stream
+        orig_cur_stream = torch.cuda.current_stream
+        orig_stream_ctx = torch.cuda.stream
+        orig_sync = globals()["_sync"]
+        orig_step_body = ctx.step_body
+        cur_s = _FakeStream()
+
+        def _oom_step_body(_fn: Any, zero_mode: str = "") -> None:
+            _ = zero_mode
+            with torch.no_grad():
+                ctx.params[0].add_(1.0)
+            raise torch.OutOfMemoryError("mock ws2 warmup OOM")
+
+        def _failing_sync(_dev: Any) -> None:
+            raise RuntimeError("mock stream sync error")
+
+        torch.cuda.Stream = _FakeStream  # type: ignore[assignment]
+        torch.cuda.current_stream = lambda _dev=None: cur_s  # type: ignore[assignment]
+        torch.cuda.stream = lambda _s: contextlib.nullcontext()  # type: ignore[assignment]
+        torch.cuda.CUDAGraph = _forbidden_capture  # type: ignore[assignment]
+        globals()["_sync"] = _failing_sync
+        ctx.step_body = _oom_step_body  # type: ignore[assignment]
+        try:
+            g2, reason2, ca2, cr2 = _try_capture_cuda_graph(ctx, "zero_inplace_in_graph")
+        finally:
+            torch.cuda.Stream = orig_stream_cls
+            torch.cuda.current_stream = orig_cur_stream
+            torch.cuda.stream = orig_stream_ctx
+            torch.cuda.CUDAGraph = orig_cuda_graph
+            globals()["_sync"] = orig_sync
+            ctx.step_body = orig_step_body  # type: ignore[assignment]
+        assert (g2, reason2, ca2, cr2) == (None, "cuda_graph_capture_oom", 0, 0)
+        assert cur_s.waited, "Expected best-effort current_stream.wait_stream(ws2) during cleanup"
+        assert all(p.grad is None for p in ctx.params), "p.grad leaked after ws2 warmup OOM"
+        assert torch.equal(ctx.params[0].detach(), p0_init), "Pristine params not restored after ws2 OOM"
+
+    # Case C: Non-graph OOM fallback provenance is rejected by _provenance_ok (never published as valid).
+    gpt_bf16 = CELLS["gpt-bf16"]
+    fallback_mock = {
+        "impl": "pytorch", "cell": gpt_bf16.cell, "dtype": gpt_bf16.dtype, "V": gpt_bf16.V, "V_padded": 50304,
+        "D": gpt_bf16.D, "H": gpt_bf16.H, "Hkv": gpt_bf16.Hkv, "L": gpt_bf16.L, "FF": gpt_bf16.FF,
+        "B": gpt_bf16.B, "S": gpt_bf16.S, "ckpt": gpt_bf16.ckpt, "n_params": gpt_bf16.n_params,
+        "trials_ms": [20.0] * DEFAULT_TRIALS, "warmup_replays": DEFAULT_WARMUP_REPLAYS,
+        "steps_per_trial": DEFAULT_STEPS_PER_TRIAL, "parity_batch_count": PARITY_STEPS, "timed_batch": 1,
+        "full_parity_dumped": True, "gpu_name": "NVIDIA A100-40GB", "compile_mode": "default",
+        "compile_fullgraph": True, "adamw_fused": True, "adamw_capturable": True, "allow_tf32": False,
+        "step5_grad_capture_mode": "compiled_preclip", "graph_replay_verified": True,
+        "sdpa_backend": "FLASH_ATTENTION", "cuda_graph_captured": False,
+        "cuda_graph_fallback_reason": "cuda_graph_capture_oom",
+    }
+    assert not _provenance_ok(gpt_bf16, "pytorch", fallback_mock)
+
+
+def _selftest_prep_and_batches(tmpdir: str, cfg: CellConfig) -> Tuple[str, List[Tuple[np.ndarray, np.ndarray]]]:
+    """Verifies chunked prep, batch-only backfill preserving weights, and 5 distinct/disjoint batches."""
+    cdir = prep_cell_dir(tmpdir, cfg, seed=DEFAULT_SEED, force=True, chunk_floats=16384)
+    assert len(_list_param_chunks(cdir)) >= 3, "Expected multi-chunk split in self-test"
+    assert _all_parity_batches_exist(cdir, PARITY_STEPS), "Expected all 5 parity batch files"
+
+    p0_path = _chunk_path(cdir, 0)
+    p0_bytes = open(p0_path, "rb").read()
+    p0_mtime_ns = os.stat(p0_path).st_mtime_ns
+    for step in range(2, PARITY_STEPS + 1):
+        xp, yp = _batch_paths(cdir, step)
+        os.remove(xp)
+        os.remove(yp)
+    assert not _all_parity_batches_exist(cdir, PARITY_STEPS)
+    prep_cell_dir(tmpdir, cfg, seed=DEFAULT_SEED, force=False, chunk_floats=16384)
+    assert _all_parity_batches_exist(cdir, PARITY_STEPS)
+    assert os.stat(p0_path).st_mtime_ns == p0_mtime_ns and open(p0_path, "rb").read() == p0_bytes
+
+    batch_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+    token_sets: List[set] = []
+    for step in range(1, PARITY_STEPS + 1):
+        xp, yp = _batch_paths(cdir, step)
+        bx = np.fromfile(xp, dtype="<i8")
+        by = np.fromfile(yp, dtype="<i8")
+        if step == 1:
+            idx0 = np.arange(cfg.B * cfg.S, dtype=np.int64)
+            assert np.array_equal(bx, (idx0 * 1000003 + 12345) % cfg.V)
+            assert np.array_equal(by, ((idx0 + 1) * 1000003 + 12345) % cfg.V)
+        batch_pairs.append((bx, by))
+        token_sets.append(set(bx.tolist()) | set(by.tolist()))
+    for i in range(PARITY_STEPS):
+        for j in range(i + 1, PARITY_STEPS):
+            assert not np.array_equal(batch_pairs[i][0], batch_pairs[j][0])
+            if PARITY_STEPS * (cfg.B * cfg.S + 1) <= cfg.V:
+                assert token_sets[i].isdisjoint(token_sets[j]), f"Batches {i + 1} and {j + 1} overlapped on {cfg.cell}"
+    return cdir, batch_pairs
+
+
+def _selftest_verify_fresh_reference(
+    tmpdir: str,
+    cdir: str,
+    cfg: CellConfig,
+    res: Dict[str, Any],
+    batch_pairs: Sequence[Tuple[np.ndarray, np.ndarray]],
+    cpu_dev: torch.device,
+) -> None:
+    """Verifies run_cell matches a zero-warmup fresh 5-batch reference bit-for-bit and passes --check."""
+    fresh_m = CausalLM(cfg, use_native_gqa=(cfg.H != cfg.Hkv)).to(cpu_dev)
+    fresh_p = fresh_m.ordered_params()
+    load_params_from_chunks_inplace(cdir, fresh_p, cfg.n_params)
+    fresh_opt = torch.optim.AdamW(fresh_p, lr=ADAMW_LR, betas=ADAMW_BETAS, eps=ADAMW_EPS, weight_decay=ADAMW_WD)
+    fresh_losses: List[float] = []
+    fresh_gnorms: List[float] = []
+    fresh_g1: Optional[np.ndarray] = None
+    fresh_g5: Optional[np.ndarray] = None
+    fresh_g5_on_b1: Optional[np.ndarray] = None
+
+    for step_i in range(5):
+        xp, yp = _batch_paths(cdir, step_i + 1)
+        x_t = torch.from_numpy(np.fromfile(xp, dtype="<i8").reshape(cfg.B, cfg.S).copy())
+        y_t = torch.from_numpy(np.fromfile(yp, dtype="<i8").reshape(cfg.B, cfg.S).copy())
+        ac = (
+            torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True, cache_enabled=False)
+            if cfg.dtype == "bf16"
+            else contextlib.nullcontext()
+        )
+        if step_i == 4:
+            x1_t = torch.from_numpy(batch_pairs[0][0].reshape(cfg.B, cfg.S).copy())
+            y1_t = torch.from_numpy(batch_pairs[0][1].reshape(cfg.B, cfg.S).copy())
+            fresh_opt.zero_grad(set_to_none=False)
+            with ac:
+                lg1 = fresh_m(x1_t)
+                ls1 = F.cross_entropy(lg1.view(-1, cfg.V).float(), y1_t.view(-1), ignore_index=IGNORE_INDEX)
+            ls1.backward()
+            fresh_g5_on_b1 = np.concatenate([p.grad.detach().float().numpy().ravel() for p in fresh_p])
+        fresh_opt.zero_grad(set_to_none=False)
+        with ac:
+            lg = fresh_m(x_t)
+            ls = F.cross_entropy(lg.view(-1, cfg.V).float(), y_t.view(-1), ignore_index=IGNORE_INDEX)
+        ls.backward()
+        if step_i == 0:
+            fresh_g1 = np.concatenate([p.grad.detach().float().numpy().ravel() for p in fresh_p])
+        if step_i == 4:
+            fresh_g5 = np.concatenate([p.grad.detach().float().numpy().ravel() for p in fresh_p])
+        gn = torch.nn.utils.clip_grad_norm_(
+            fresh_p, max_norm=CLIP_MAX_NORM, norm_type=2.0, error_if_nonfinite=False, foreach=True
+        )
+        fresh_opt.step()
+        fresh_losses.append(float(ls.item()))
+        fresh_gnorms.append(float(gn.item()))
+
+    fresh_pnorm = compute_global_l2_norm(fresh_p)
+    assert max(abs(a - b) for a, b in zip(res["losses"], fresh_losses)) == 0.0
+    assert max(abs(a - b) for a, b in zip(res["gnorms"], fresh_gnorms)) == 0.0
+    assert abs(res["pnorm"] - fresh_pnorm) == 0.0
+    got_g1 = np.fromfile(os.path.join(cdir, "ref_grads.f32"), dtype="<f4")
+    got_g5 = np.fromfile(os.path.join(cdir, "ref_grads_step5.f32"), dtype="<f4")
+    assert fresh_g1 is not None and float(np.max(np.abs(got_g1 - fresh_g1))) == 0.0
+    assert fresh_g5 is not None and float(np.max(np.abs(got_g5 - fresh_g5))) == 0.0
+    assert fresh_g5_on_b1 is not None and float(np.max(np.abs(got_g5 - fresh_g5_on_b1))) > 1e-3
+
+    for suf in ("losses", "gnorms", "pnorm", "tensor_gnorms", "tensor_pnorms", "grads", "grads_step5", "params"):
+        src = os.path.join(cdir, f"ref_{suf}.f32")
+        dst = os.path.join(cdir, f"alien_{suf}.f32")
+        with open(src, "rb") as sf, open(dst, "wb") as df:
+            df.write(sf.read())
+    chk = check_cell_parity(tmpdir, cfg)
+    assert chk["ok"], f"Self-parity check failed on {cfg.cell}: {chk}"
+    assert chk["tensor_gnorms"]["n_tensors"] == cfg.L * 6 + 3
+    assert chk["tensor_pnorms"]["n_tensors"] == cfg.L * 6 + 3
+    assert chk["step5_grads"]["ok"] and chk["step5_grads"]["max_abs_diff"] == 0.0
+
+
+def _selftest_pad_vocab(tmpdir: str, cpu_dev: torch.device) -> None:
+    """Verifies --pad-vocab (V=130 -> 192, fullgraph compile) matches unpadded losses/grads/params."""
+    tiny_unaligned = CellConfig(
+        cell="self-test-padv", dtype="f32", V=130, D=64, H=4, Hkv=4, L=1, FF=128,
+        B=2, S=16, theta=10000.0, ckpt=False, full_parity_default=True,
+        note="CPU self-test for --pad-vocab exact parity.",
+    )
+    cdir_u = prep_cell_dir(tmpdir, tiny_unaligned, seed=DEFAULT_SEED, force=True, chunk_floats=16384)
+    res_unpad = run_cell(
+        tmpdir, tiny_unaligned, cpu_dev, compile_mode="none", use_cuda_graph=False,
+        pad_vocab=False, dump_full_parity=True, auto_prep=False,
+        parity_steps=5, warmup_replays=1, trials=1, steps_per_trial=1,
+    )
+    assert res_unpad["V"] == 130 and res_unpad["V_padded"] == 130 and res_unpad["pad_vocab"] is False
+    unpad_grads = np.fromfile(os.path.join(cdir_u, "ref_grads.f32"), dtype="<f4").copy()
+    unpad_params = np.fromfile(os.path.join(cdir_u, "ref_params.f32"), dtype="<f4").copy()
+
+    res_pad = run_cell(
+        tmpdir, tiny_unaligned, cpu_dev, compile_mode="default", use_cuda_graph=False,
+        pad_vocab=True, dump_full_parity=True, auto_prep=False,
+        parity_steps=5, warmup_replays=1, trials=1, steps_per_trial=1,
+    )
+    assert res_pad["V"] == 130 and res_pad["V_padded"] == 192 and res_pad["pad_vocab"] is True
+    assert res_pad["n_params"] == tiny_unaligned.n_params
+    assert res_pad["n_params_allocated"] == tiny_unaligned.n_params + (192 - 130) * 64
+    assert _max_rel_list_diff(res_pad["losses"], res_unpad["losses"]) < 1e-5
+    assert _max_rel_list_diff(res_pad["gnorms"], res_unpad["gnorms"]) < 1e-5
+    assert abs(res_pad["pnorm"] - res_unpad["pnorm"]) / max(res_unpad["pnorm"], 1e-12) < 1e-5
+    pad_grads = np.fromfile(os.path.join(cdir_u, "ref_grads.f32"), dtype="<f4")
+    pad_params = np.fromfile(os.path.join(cdir_u, "ref_params.f32"), dtype="<f4")
+    assert pad_grads.size == unpad_grads.size and float(np.max(np.abs(pad_grads - unpad_grads))) < 1e-5
+    assert pad_params.size == unpad_params.size and float(np.max(np.abs(pad_params - unpad_params))) < 1e-5
+
+
+def _selftest_public_cell_specs() -> None:
+    """Validates all 8 public cell specs, parameter counts, and pairwise disjoint 5-batch token sets."""
+    for cid in CELL_ORDER:
+        c = CELLS[cid]
+        assert c.D % c.H == 0 and c.H % c.Hkv == 0 and (c.dh % 2 == 0)
+        assert c.S == 512
+        assert PARITY_STEPS * (c.B * c.S + 1) <= c.V, f"Expected 5*(M+1)<=V for {cid}"
+        spec_total = sum(math.prod(sh) for _, sh, _, _ in param_specs(c))
+        assert spec_total == c.n_params, f"Param spec mismatch on {cid}: {spec_total} vs {c.n_params}"
+        seen: set = set()
+        for step in range(1, PARITY_STEPS + 1):
+            bx, by = make_synthetic_batch(c, step_1based=step)
+            cur = set(bx.tolist()) | set(by.tolist())
+            assert seen.isdisjoint(cur), f"Non-disjoint parity batch {step} on {cid}"
+            seen |= cur
+
+
+def _selftest_audit_and_collector(cpu_dev: torch.device) -> None:
+    """Validates per-step rel error, NaN cosine, nonfinite init, stale unlink, and collector gates."""
+    _, r_per_step, _ = _rel_err_vec(np.array([100.0, 1.0], dtype=np.float32), np.array([100.0, 1.1], dtype=np.float32))
+    assert abs(r_per_step - 0.1) < 1e-6, f"Expected per-step rel error 0.1, got {r_per_step}"
+    assert _cosine(float("nan"), 1.0, 1.0) == -1.0
+    assert _cosine(1.0, float("nan"), 1.0) == -1.0
+    assert _cosine(1.0, 1.0, float("inf")) == -1.0
+
+    with tempfile.TemporaryDirectory(prefix="pt_train_audit_selftest_") as atmp:
+        rf_p = os.path.join(atmp, "r.f32")
+        gf_p = os.path.join(atmp, "g.f32")
+        in_p = os.path.join(atmp, "init.f32")
+        np.array([1.0, 2.0], dtype="<f4").tofile(rf_p)
+        np.array([1.0, 2.0], dtype="<f4").tofile(gf_p)
+        np.array([1.0, float("nan")], dtype="<f4").tofile(in_p)
+        nf_res = _compare_large_f32_files(rf_p, gf_p, init_paths=[in_p])
+        assert nf_res["cosine"] == -1.0 and not math.isfinite(nf_res["max_abs_diff"])
+
+        tiny_nofull = CellConfig(
+            cell="self-test-stale", dtype="f32", V=128, D=64, H=4, Hkv=4, L=1, FF=128,
+            B=2, S=16, theta=10000.0, ckpt=False, full_parity_default=False,
+        )
+        cdir_s = prep_cell_dir(atmp, tiny_nofull, seed=DEFAULT_SEED, force=True, chunk_floats=16384)
+        stale_g = os.path.join(cdir_s, "ref_grads.f32")
+        np.zeros(4, dtype="<f4").tofile(stale_g)
+        run_cell(
+            atmp, tiny_nofull, cpu_dev, compile_mode="none", use_cuda_graph=False,
+            dump_full_parity=False, auto_prep=False, parity_steps=5,
+            warmup_replays=1, trials=1, steps_per_trial=1,
+        )
+        assert not os.path.exists(stale_g), "Stale ref_grads.f32 was not unlinked before run_cell"
+
+        gpt_bf16 = CELLS["gpt-bf16"]
+        base_ok = {
+            "cell": gpt_bf16.cell, "dtype": gpt_bf16.dtype, "V": gpt_bf16.V, "V_padded": 50304,
+            "D": gpt_bf16.D, "H": gpt_bf16.H, "Hkv": gpt_bf16.Hkv, "L": gpt_bf16.L, "FF": gpt_bf16.FF,
+            "B": gpt_bf16.B, "S": gpt_bf16.S, "ckpt": gpt_bf16.ckpt, "n_params": gpt_bf16.n_params,
+            "trials_ms": [10.0] * DEFAULT_TRIALS, "warmup_replays": DEFAULT_WARMUP_REPLAYS,
+            "steps_per_trial": DEFAULT_STEPS_PER_TRIAL, "cuda_graph_captured": True,
+            "parity_batch_count": PARITY_STEPS, "timed_batch": 1, "full_parity_dumped": True,
+            "gpu_name": "NVIDIA A100-40GB",
+            "losses": [10.0, 9.5, 9.0, 8.5, 8.0], "gnorms": [1.0, 1.0, 1.0, 1.0, 1.0], "pnorm": 100.0,
+        }
+        pt_mock = {
+            **base_ok, "impl": "pytorch", "compile_mode": "default", "compile_fullgraph": True,
+            "adamw_fused": True, "adamw_capturable": True, "allow_tf32": False,
+            "step5_grad_capture_mode": "compiled_preclip", "graph_replay_verified": True,
+            "sdpa_backend": "FLASH_ATTENTION", "gqa_mode": "mha", "grad_zero_mode": "set_to_none_before_capture",
+            "torch_version": "2.17.0", "cuda_version": "12.8",
+        }
+        aln_mock = {
+            **base_ok, "impl": "alien", "xent": "fused", "adamw": "flat-fused", "attention": "flash",
+            "matched_bf16_grad": True, "round_attn_grad": False, "round_weight_grad": False,
+        }
+        assert _provenance_ok(gpt_bf16, "pytorch", pt_mock)
+        assert _provenance_ok(gpt_bf16, "alien", aln_mock)
+        assert _provenance_ok(gpt_bf16, "alien", {**aln_mock, "gpu_name": "NVIDIA A100-PCIE-40GB"})
+        assert _provenance_ok(gpt_bf16, "pytorch", {**pt_mock, "gpu_name": "NVIDIA A100-SXM4-40GB"})
+        gpt_f32 = CELLS["gpt-f32"]
+        f32_mock = {**aln_mock, "cell": gpt_f32.cell, "dtype": "f32", "attention": "bmm-stripe-strict-f32"}
+        stripe128 = {**f32_mock, "attn_stripe": 128}
+        stripe64 = {**f32_mock, "attn_stripe": 64}
+        assert _provenance_ok(gpt_f32, "alien", stripe128)
+        assert _provenance_ok(gpt_f32, "alien", stripe64)
+        assert _process_config("alien", stripe128) != _process_config("alien", stripe64)
+        for width in (-1, 0, True, 63, 1024, "128"):
+            assert not _provenance_ok(gpt_f32, "alien", {**f32_mock, "attn_stripe": width})
+        assert not _provenance_ok(gpt_f32, "alien", {**stripe128, "attention": "flash-tf32x3-ablation"})
+        assert not _provenance_ok(gpt_f32, "alien", {**stripe128, "attention": "bmm-strict-f32"})
+        assert not _provenance_ok(gpt_bf16, "alien", {**aln_mock, "attn_stripe": 128})
+        for arm, mock in (("pytorch", pt_mock), ("alien", aln_mock)):
+            for bad_upd in (
+                {"parity_batch_count": 1}, {"timed_batch": 5}, {"full_parity_dumped": False},
+                {"gpu_name": "NVIDIA A100-80GB"}, {"gpu_name": "NVIDIA H100"}, {"V_padded": gpt_bf16.V - 1},
+            ):
+                assert not _provenance_ok(gpt_bf16, arm, {**mock, **bad_upd})
+            for drop_k in ("parity_batch_count", "gpu_name", "full_parity_dumped", "V_padded"):
+                bad = dict(mock)
+                bad.pop(drop_k)
+                assert not _provenance_ok(gpt_bf16, arm, bad)
+
+        for label, pt_vp, expect_status in (("mismatch", 50257, "config_mismatch"), ("match", 50304, "win")):
+            croot = os.path.join(atmp, f"collect_{label}")
+            for rep_i in range(1, 4):
+                rdir = os.path.join(croot, str(rep_i), gpt_bf16.cell)
+                os.makedirs(rdir, exist_ok=True)
+                pt_r = {**pt_mock, "V_padded": pt_vp, "trials_ms": [20.0 + rep_i * 0.1] * DEFAULT_TRIALS}
+                al_r = {**aln_mock, "V_padded": 50304, "trials_ms": [15.0 + rep_i * 0.1] * DEFAULT_TRIALS}
+                with open(os.path.join(rdir, "pytorch_result.json"), "w", encoding="utf-8") as fh:
+                    json.dump(pt_r, fh)
+                with open(os.path.join(rdir, "alien_result.json"), "w", encoding="utf-8") as fh:
+                    json.dump(al_r, fh)
+                par_rep = {
+                    "ok": True, "cell": gpt_bf16.cell, "steps": PARITY_STEPS,
+                    "ref_losses": pt_r["losses"], "alien_losses": al_r["losses"],
+                    "ref_gnorms": pt_r["gnorms"], "alien_gnorms": al_r["gnorms"],
+                    "ref_pnorm": pt_r["pnorm"], "alien_pnorm": al_r["pnorm"],
+                    "tensor_gnorms": {"ok": True}, "tensor_pnorms": {"ok": True},
+                    "step1_grads": {"ok": True}, "step5_grads": {"ok": True}, "step5_params": {"ok": True},
+                    "timing_digests": {"alien": _report_digest(al_r), "pytorch": _report_digest(pt_r)},
+                }
+                with open(os.path.join(rdir, "parity.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"all_ok": True, "reports": [par_rep]}, fh)
+            col = collect_processes(croot, [gpt_bf16])
+            assert col["cells"][0]["status"] == expect_status, f"{label}: got {col['cells'][0]}"
+
+
+def run_cpu_self_test() -> int:
+    """Validates model math, chunked flat init/load, 5 distinct parity batches, grad ckpt, and --check on CPU."""
+    _selftest_ast_function_sizes()
+    tiny_f32 = CellConfig(
+        cell="self-test-f32", dtype="f32", V=256, D=64, H=4, Hkv=2, L=2, FF=128,
+        B=2, S=16, theta=500000.0, ckpt=True, full_parity_default=True,
+        note="CPU self-test with GQA + non-reentrant grad checkpointing + disjoint 5-batch vocab.",
+    )
+    tiny_bf16 = CellConfig(
+        cell="self-test-bf16", dtype="bf16", V=128, D=64, H=4, Hkv=4, L=2, FF=128,
+        B=2, S=16, theta=10000.0, ckpt=False, full_parity_default=True,
+        note="CPU self-test BF16 autocast.",
+    )
+
+    cpu_dev = torch.device("cpu")
+    with tempfile.TemporaryDirectory(prefix="pt_train_selftest_") as tmpdir:
+        for cfg in (tiny_f32, tiny_bf16):
+            cdir, batch_pairs = _selftest_prep_and_batches(tmpdir, cfg)
+            res = run_cell(
+                tmpdir, cfg, cpu_dev, compile_mode="none", use_cuda_graph=False,
+                dump_full_parity=True, auto_prep=False, parity_steps=5,
+                warmup_replays=1, trials=2, steps_per_trial=2,
+            )
+            assert res["n_params"] == cfg.n_params
+            assert res["parity_batch_count"] == 5 and res["timed_batch"] == 1
+            assert len(res["losses"]) == 5 and all(math.isfinite(v) and v > 0.0 for v in res["losses"])
+            assert len(res["gnorms"]) == 5 and all(math.isfinite(v) and v > 0.0 for v in res["gnorms"])
+            assert math.isfinite(res["pnorm"]) and res["pnorm"] > 0.0
+            _selftest_verify_fresh_reference(tmpdir, cdir, cfg, res, batch_pairs, cpu_dev)
+
+        _selftest_pad_vocab(tmpdir, cpu_dev)
+
+        res_comp = run_cell(
+            tmpdir, tiny_f32, cpu_dev, compile_mode="default", use_cuda_graph=False,
+            dump_full_parity=False, auto_prep=False, parity_steps=2,
+            warmup_replays=1, trials=1, steps_per_trial=1,
+        )
+        assert res_comp["compile_mode"] == "default"
+        assert all(math.isfinite(v) for v in res_comp["losses"])
+
+    _selftest_public_cell_specs()
+    _selftest_audit_and_collector(cpu_dev)
+    _selftest_retry_oom_fallback(cpu_dev)
+    print("SELF-TEST CPU PASS: all 8 public cell specs + 5 disjoint parity batches + audit invariants & AST size gate verified.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Three-process aggregation (--collect)
+# ---------------------------------------------------------------------------
+
+
+def _load_report(path: str) -> Optional[Dict[str, Any]]:
+    """Returns a complete per-process report, or None when no report was written."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return None
+
+
+def _report_digest(result: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Binds the parity check to the timing manifests present in that process directory."""
+    if result is None:
+        return None
+    return hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _normalize_gpu_name(raw: Any) -> str:
+    """Normalizes public A100-40GB device strings without assuming SXM4 vs PCIe form factor."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if s in ("NVIDIA A100-40GB", "NVIDIA A100-SXM4-40GB", "NVIDIA A100-PCIE-40GB", "NVIDIA A100 40GB"):
+        return "NVIDIA A100-40GB"
+    if "A100" in s and "40GB" in s and "80GB" not in s:
+        return "NVIDIA A100-40GB"
+    return s
+
+
+def _process_config(arm: str, result: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Returns execution-policy fields that must agree across independent processes."""
+    keys = ("V_padded",)
+    if arm == "pytorch":
+        keys += (
+            "compile_mode",
+            "torch_version",
+            "cuda_version",
+            "sdpa_backend",
+            "gqa_mode",
+            "grad_zero_mode",
+            "step5_grad_capture_mode",
+        )
+    else:
+        keys += ("attention", "attn_stripe", "xent", "adamw", "matched_bf16_grad", "round_attn_grad", "round_weight_grad")
+    return tuple(result.get(key) for key in keys)
+
+
+def _alien_attention_ok(cfg: CellConfig, result: Dict[str, Any]) -> bool:
+    """Qualifies only BF16 Flash or dense/striped IEEE FP32 BMM; TF32 controls never score."""
+    attn, stripe = result.get("attention"), result.get("attn_stripe", 0)
+    if type(stripe) is not int:
+        return False
+    if cfg.dtype == "bf16":
+        return attn == "flash" and stripe == 0
+    if cfg.H != cfg.Hkv:
+        return False
+    if attn == "bmm-strict-f32":
+        return stripe == 0
+    return attn == "bmm-stripe-strict-f32" and 0 < stripe <= cfg.S and cfg.S % stripe == 0
+
+
+def _provenance_ok(cfg: CellConfig, arm: str, result: Dict[str, Any]) -> bool:
+    """Rejects timings from fallback graphs, different objectives, wrong GPU, or different trial counts."""
+    expected = {k: getattr(cfg, k) for k in ("cell", "dtype", "V", "D", "H", "Hkv", "L", "FF", "B", "S", "ckpt", "n_params")}
+    if result.get("impl") != arm or any(result.get(k) != v for k, v in expected.items()):
+        return False
+    v_pad = result.get("V_padded")
+    if not isinstance(v_pad, int) or isinstance(v_pad, bool) or v_pad < cfg.V:
+        return False
+    trials = result.get("trials_ms", [])
+    if (len(trials) != DEFAULT_TRIALS or not all(math.isfinite(t) and t > 0 for t in trials)
+            or result.get("warmup_replays") != DEFAULT_WARMUP_REPLAYS
+            or result.get("steps_per_trial") != DEFAULT_STEPS_PER_TRIAL
+            or result.get("parity_batch_count") != PARITY_STEPS
+            or result.get("timed_batch") != 1
+            or result.get("full_parity_dumped") is not True
+            or _normalize_gpu_name(result.get("gpu_name")) != "NVIDIA A100-40GB"
+            or result.get("cuda_graph_captured") is not True):
+        return False
+    if arm == "alien":
+        return (result.get("xent") == "fused" and result.get("adamw") == "flat-fused"
+                and _alien_attention_ok(cfg, result))
+    sdpa = ("FLASH_ATTENTION",) if cfg.dtype == "bf16" else ("EFFICIENT_ATTENTION", "MATH")
+    return (result.get("compile_mode") in ("default", "max-autotune-no-cudagraphs")
+            and result.get("compile_fullgraph") is True
+            and result.get("adamw_fused") is True and result.get("adamw_capturable") is True
+            and result.get("allow_tf32") is False
+            and result.get("step5_grad_capture_mode") in ("compiled_preclip", "cpu_unscaled_replay_fallback")
+            and result.get("graph_replay_verified") is True and result.get("sdpa_backend") in sdpa)
+
+
+def _estimate_model_flops(cfg: CellConfig) -> int:
+    """Counts useful dense linear and causal attention FLOPs (no padding or recomputation)."""
+    linear_params = (cfg.V * cfg.D + cfg.L * (
+        cfg.D * (cfg.H + 2 * cfg.Hkv) * cfg.dh + cfg.D * cfg.D + 3 * cfg.D * cfg.FF
+    ))
+    linear = 6 * cfg.B * cfg.S * linear_params
+    attention = 6 * cfg.L * cfg.B * cfg.D * cfg.S * (cfg.S + 1)
+    return linear + attention
+
+
+def _timing_summary(cfg: CellConfig, arm: str, samples: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregates process medians; the range is across processes, not trials."""
+    ms = [statistics.median(run["trials_ms"]) for run in samples]
+    median = statistics.median(ms)
+    item = {"ms_per_step": median, "ms_range": [min(ms), max(ms)],
+            "process_medians_ms": ms, "cuda_event_trials_ms": [r["trials_ms"] for r in samples],
+            "tok_per_s": cfg.B * cfg.S * 1000.0 / median,
+            "mfu_pct": _estimate_model_flops(cfg) / (median * (312.0 if cfg.dtype == "bf16" else 19.5) * 1e7),
+            "max_peak_mem_bytes": max((run.get("peak_mem_bytes") or 0) for run in samples),
+            "padded_vocab": [run.get("V_padded", cfg.V) for run in samples]}
+    if arm == "pytorch":
+        item.update({"torch_version": samples[0]["torch_version"], "cuda_version": samples[0]["cuda_version"],
+                     "compile_mode": samples[0]["compile_mode"],
+                     "sdpa_backend": [run["sdpa_backend"] for run in samples],
+                     "step5_grad_capture_mode": [run["step5_grad_capture_mode"] for run in samples]})
+    else:
+        item.update({"attention": samples[0]["attention"], "attn_stripe": samples[0].get("attn_stripe", 0)})
+        item.update({k: [run.get(k, False) for run in samples]
+                     for k in ("matched_bf16_grad", "round_attn_grad", "round_weight_grad")})
+    return item
+
+
+def _finite_json(value: Any) -> Any:
+    """Serializes unavailable nonfinite error metrics as null, never nonstandard JSON numbers."""
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_json(item) for item in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def _f32_list_close(a: Any, b: Any, tol: float = 1e-5) -> bool:
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and len(a) > 0):
+        return False
+    for x, y in zip(a, b):
+        if not (isinstance(x, (int, float)) and isinstance(y, (int, float)) and math.isfinite(x) and math.isfinite(y)):
+            return False
+        if abs(float(x) - float(y)) > tol * max(1.0, abs(float(x)), abs(float(y))):
+            return False
+    return True
+
+
+def _parity_matches_manifests(
+    rep: Optional[Dict[str, Any]],
+    pt_res: Optional[Dict[str, Any]],
+    aln_res: Optional[Dict[str, Any]],
+) -> bool:
+    """Verifies parity.json losses/gnorms/pnorm agree with the arm result manifests (in addition to digests)."""
+    if not (rep and pt_res and aln_res):
+        return False
+    if rep.get("timing_digests") != {"alien": _report_digest(aln_res), "pytorch": _report_digest(pt_res)}:
+        return False
+    return (
+        _f32_list_close(rep.get("ref_losses"), pt_res.get("losses"))
+        and _f32_list_close(rep.get("alien_losses"), aln_res.get("losses"))
+        and _f32_list_close(rep.get("ref_gnorms"), pt_res.get("gnorms"))
+        and _f32_list_close(rep.get("alien_gnorms"), aln_res.get("gnorms"))
+        and _f32_list_close([rep.get("ref_pnorm")], [pt_res.get("pnorm")])
+        and _f32_list_close([rep.get("alien_pnorm")], [aln_res.get("pnorm")])
+    )
+
+
+def collect_processes(root: str, cells: Sequence[CellConfig]) -> Dict[str, Any]:
+    """Loads independent process results and computes trade-offs without counting incomplete cells."""
+    rows = []
+    for cfg in cells:
+        row: Dict[str, Any] = {"cell": cfg.cell, "dtype": cfg.dtype, "n_params": cfg.n_params,
+                               "shape": {k: getattr(cfg, k) for k in ("V", "D", "H", "Hkv", "L", "FF", "B", "S", "ckpt")},
+                               "model_flops_per_step": _estimate_model_flops(cfg)}
+        paths = [os.path.join(root, str(i), cfg.cell) for i in range(1, 4)]
+        arms = ("alien", "pytorch")
+        manifests = {arm: [_load_report(os.path.join(p, f"{arm}_result.json")) for p in paths] for arm in arms}
+        for arm, samples in manifests.items():
+            passed = [r for r in samples if r is not None and _provenance_ok(cfg, arm, r)]
+            distinct = len({_report_digest(r) for r in passed})
+            same_config = len({_process_config(arm, r) for r in passed}) == 1
+            if len(passed) == distinct == 3 and same_config:
+                row[arm] = _timing_summary(cfg, arm, passed)
+            else:
+                row[arm] = {"valid_processes": len(passed), "distinct_manifests": distinct,
+                            "consistent_configuration": same_config,
+                            "present_processes": sum(r is not None for r in samples)}
+        parity = [_load_report(os.path.join(p, "parity.json")) for p in paths]
+        reports = [(r.get("reports") or [{}])[0] if r else None for r in parity]
+        row["parity"] = [_finite_json(r) for r in reports]
+        timing_ok = all("ms_per_step" in row[arm] for arm in arms)
+        vocab_pad_match = bool(
+            timing_ok and row["alien"]["padded_vocab"] == row["pytorch"]["padded_vocab"]
+        )
+        row["vocab_pad_match"] = vocab_pad_match
+        parity_ok = all(
+            r
+            and r.get("ok")
+            and r.get("cell") == cfg.cell
+            and r.get("steps") == PARITY_STEPS
+            and all(
+                r.get(key, {}).get("ok")
+                for key in ("tensor_gnorms", "tensor_pnorms", "step1_grads", "step5_grads", "step5_params")
+            )
+            and _parity_matches_manifests(r, manifests["pytorch"][i], manifests["alien"][i])
+            for i, r in enumerate(reports)
+        )
+        if not timing_ok or any(r is None for r in reports):
+            row["status"] = "incomplete"
+            row["alien_speedup"] = None
+        elif not vocab_pad_match:
+            row["status"] = "config_mismatch"
+            row["alien_speedup"] = None
+        elif not parity_ok:
+            row["status"] = "parity_failed"
+            row["alien_speedup"] = None
+        else:
+            speedup = row["pytorch"]["ms_per_step"] / row["alien"]["ms_per_step"]
+            row["status"] = "win" if speedup > 1.0 else "tie" if speedup == 1.0 else "loss"
+            row["alien_speedup"] = speedup
+        rows.append(row)
+    return {
+        "schema_version": 1,
+        "device": "NVIDIA A100-40GB",
+        "architecture": "Llama-style synthetic proxies",
+        "method": {"processes_per_arm": 3, "warmup_replays": DEFAULT_WARMUP_REPLAYS,
+                   "trials_per_process": DEFAULT_TRIALS, "replays_per_trial": DEFAULT_STEPS_PER_TRIAL,
+                   "range": "min and max of three independent process medians",
+                   "timer": "CUDA events around all training-step graph replays",
+                   "mfu": "useful dense linear and causal attention training FLOPs / dense peak; excludes recomputation, padding, CE, norms and optimizer",
+                   "peak_tflops": {"bf16": 312.0, "f32": 19.5}, "init_seed": DEFAULT_SEED,
+                   "parity_batch_count": PARITY_STEPS, "timed_batch": 1,
+                   "parity": "5 distinct batches: 5 losses and pre-clip grad norms; full pre-clip gradients at steps 1 and 5; step-5 weights and updates from matched init (timed on batch 1)"},
+        "cells": rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def _resolve_cells(cell_arg: str) -> List[CellConfig]:
+    if cell_arg == "all":
+        return [CELLS[k] for k in CELL_ORDER]
+    out: List[CellConfig] = []
+    for tok in cell_arg.split(","):
+        k = tok.strip()
+        if not k:
+            continue
+        if k not in CELLS:
+            raise ValueError(f"Unknown cell '{k}'. Valid cells: {', '.join(CELL_ORDER)} or 'all'")
+        out.append(CELLS[k])
+    if not out:
+        raise ValueError("No cells specified")
+    return out
+
+
+def _print_cells_table() -> None:
+    hdr = f"{'Cell':<12} {'Dtype':<5} {'V':>6} {'D':>4} {'H/Hkv':>6} {'L':>2} {'FF':>5} {'B':>2} {'S':>3} {'Ckpt':<4} {'Params':>14}  Notes"
+    print(hdr)
+    print("-" * len(hdr))
+    for cid in CELL_ORDER:
+        c = CELLS[cid]
+        print(
+            f"{c.cell:<12} {c.dtype:<5} {c.V:>6} {c.D:>4} {f'{c.H}/{c.Hkv}':>6} "
+            f"{c.L:>2} {c.FF:>5} {c.B:>2} {c.S:>3} {('yes' if c.ckpt else 'no'):<4} "
+            f"{c.n_params:>14,}  {c.note}"
+        )
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Strongest fair PyTorch A100 training benchmark and 5-step parity harness."
+    )
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--list-cells", action="store_true", help="Print all 8 public model cells and exit.")
+    mode.add_argument("--prep", metavar="DATA_DIR", type=str, help="Generate deterministic init/data files for --cell.")
+    mode.add_argument("--run", metavar="DATA_DIR", type=str, help="Run 5-step parity + CUDA-event benchmark for --cell.")
+    mode.add_argument("--check", metavar="DATA_DIR", type=str, help="Compare ref_*.f32 vs alien_*.f32 parity for --cell.")
+    mode.add_argument("--collect", metavar="RUN_DIR", type=str,
+                      help="Aggregate three independent --run/Alien/--check results in RUN_DIR/{1,2,3}/CELL/.")
+    mode.add_argument("--self-test-cpu", action="store_true", help="Run zero-GPU CPU verification of all components.")
+
+    ap.add_argument(
+        "--cell",
+        type=str,
+        default="all",
+        help=f"Cell ID, comma-separated list, or 'all'. Valid: {', '.join(CELL_ORDER)}",
+    )
+    ap.add_argument("--device", type=str, default="cuda", help="Torch device (default: cuda; e.g. cuda:0 or cpu).")
+    ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic weight init seed (default: 1234).")
+    ap.add_argument("--force-prep", action="store_true", help="Regenerate init files even if already present.")
+    ap.add_argument(
+        "--prep-batches-only",
+        action="store_true",
+        help="With --prep, write only the 5 distinct parity batch files (x.i64[.2..5], y.i64[.2..5]) without regenerating weights.",
+    )
+    ap.add_argument("--no-auto-prep", action="store_true", help="Fail in --run if init files are missing.")
+    ap.add_argument(
+        "--compile-mode",
+        choices=["default", "max-autotune-no-cudagraphs", "none"],
+        default="default",
+        help="torch.compile mode; autotune leaves graph capture to the benchmark.",
+    )
+    ap.add_argument(
+        "--no-fullgraph",
+        action="store_true",
+        help="Disable fullgraph=True on torch.compile (default: fullgraph=True).",
+    )
+    ap.add_argument(
+        "--f32-sdpa",
+        choices=["auto", "efficient", "math"],
+        default="auto",
+        help="FP32 SDPA backend policy for gpt-f32 (default: auto selects fastest valid).",
+    )
+    ap.add_argument("--no-cuda-graph", action="store_true", help="Disable explicit CUDA Graph capture.")
+    ap.add_argument(
+        "--pad-vocab",
+        action="store_true",
+        help="Zero-pad lm_head rows to ceil(V/64)*64 (e.g. 50257->50304) with logits sliced to [:V]; default off.",
+    )
+    ap.add_argument(
+        "--full-parity",
+        "--dump-full-parity",
+        dest="full_parity",
+        action="store_true",
+        help="Dump full flat ref_grads.f32 and ref_params.f32 for all selected cells (default: gpt-f32, gpt-bf16).",
+    )
+    ap.add_argument("--parity-steps", type=int, default=PARITY_STEPS, help="Parity steps from pristine init (default: 5).")
+    ap.add_argument("--warmup-replays", type=int, default=DEFAULT_WARMUP_REPLAYS, help="Warmup replays before timing.")
+    ap.add_argument("--trials", type=int, default=DEFAULT_TRIALS, help="Timed trials per cell (default: 5).")
+    ap.add_argument("--steps-per-trial", type=int, default=DEFAULT_STEPS_PER_TRIAL, help="Replays per trial (default: 20).")
+    ap.add_argument("--out-json", type=str, default="", help="Optional aggregated JSON output path.")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+
+    if args.list_cells:
+        _print_cells_table()
+        return 0
+
+    if args.self_test_cpu:
+        return run_cpu_self_test()
+
+    selected = _resolve_cells(args.cell)
+
+    if args.collect:
+        payload = collect_processes(args.collect, selected)
+        text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+        if args.out_json:
+            with open(args.out_json, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        else:
+            print(text, end="")
+        return 0 if all(row["status"] in ("win", "loss", "tie") for row in payload["cells"]) else 1
+
+    if args.prep:
+        os.makedirs(args.prep, exist_ok=True)
+        prepped: List[Dict[str, Any]] = []
+        for cfg in selected:
+            if args.prep_batches_only:
+                cdir = os.path.join(args.prep, cfg.cell)
+                write_parity_batches(cdir, cfg, count=PARITY_STEPS)
+                n_chunks = len(_list_param_chunks(cdir))
+                prepped.append({
+                    "cell": cfg.cell,
+                    "n_params": cfg.n_params,
+                    "num_param_chunks": n_chunks,
+                    "parity_batch_count": PARITY_STEPS,
+                    "batches_only": True,
+                })
+                print(f"PREPPED_BATCHES {cfg.cell}: parity_batch_count={PARITY_STEPS}", flush=True)
+            else:
+                cdir = prep_cell_dir(args.prep, cfg, seed=args.seed, force=args.force_prep)
+                n_chunks = len(_list_param_chunks(cdir))
+                prepped.append({
+                    "cell": cfg.cell,
+                    "n_params": cfg.n_params,
+                    "num_param_chunks": n_chunks,
+                    "parity_batch_count": PARITY_STEPS,
+                })
+                print(
+                    f"PREPPED {cfg.cell}: n_params={cfg.n_params:,} chunks={n_chunks} parity_batches={PARITY_STEPS}",
+                    flush=True,
+                )
+        if args.out_json:
+            with open(args.out_json, "w", encoding="utf-8") as fh:
+                json.dump({"prepped": prepped}, fh, indent=2)
+                fh.write("\n")
+        return 0
+
+    if args.check:
+        reports = [check_cell_parity(args.check, cfg, require_full=args.full_parity) for cfg in selected]
+        all_ok = all(r.get("ok", False) for r in reports)
+        payload = {"all_ok": all_ok, "reports": reports}
+        print(json.dumps(payload, indent=2), flush=True)
+        if args.out_json:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+            with open(args.out_json, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+        return 0 if all_ok else 1
+
+    # --run
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA device requested, but torch.cuda.is_available() is False")
+
+    results: List[Dict[str, Any]] = []
+    for cfg in selected:
+        res = run_cell(
+            args.run,
+            cfg,
+            device,
+            seed=args.seed,
+            compile_mode=args.compile_mode,
+            compile_fullgraph=not args.no_fullgraph,
+            f32_sdpa=args.f32_sdpa,
+            use_cuda_graph=not args.no_cuda_graph,
+            pad_vocab=args.pad_vocab,
+            dump_full_parity=args.full_parity,
+            auto_prep=not args.no_auto_prep,
+            parity_steps=args.parity_steps,
+            warmup_replays=args.warmup_replays,
+            trials=args.trials,
+            steps_per_trial=args.steps_per_trial,
+        )
+        results.append(res)
+
+    if args.out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as fh:
+            json.dump({"impl": "pytorch", "results": results}, fh, indent=2)
+            fh.write("\n")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
