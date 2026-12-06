@@ -5,6 +5,8 @@
 ;;; Guarantees (all fail closed):
 ;;;   - RFC 9114 request fields: lowercase token names, no connection-specific fields, TE only "trailers",
 ;;;     no CR/LF/NUL/CTL in values, pseudo-headers unique, known and first (400 on violation).
+;;;   - :path (path and query) is visible ASCII with well-formed percent-encoding, the HTTP/1.1 server's
+;;;     request-target rule (RFC 3986 2.1), else 400, so both transports admit the same targets.
 ;;;   - RFC 8470 replay gate: early data (transport flag or any Early-Data field) is served only for
 ;;;     GET/HEAD/OPTIONS when allow-0rtt-idempotent is set; everything else gets 425 Too Early.
 ;;;   - Response status outside 200..599, invalid header bytes or RespAssetId never reach the wire (500/501).
@@ -246,14 +248,31 @@
   ;; Length of a request body.
   (def- body-len ((b wt/ReqBody)) -> i64 (match b ((wt/ReqEmpty) 0) ((wt/ReqBytes d) (len d))))
 
-  ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 malformed fields,
-  ;; 425 unsafe early data, 421 host outside the allowlist, 413 body above max-body-bytes.
+  ;; True for an ASCII hex digit.
+  (def- hex-digit-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+  ;; True when s[i..] holds only visible ASCII with every '%' followed by two hex digits: the request-target rule the
+  ;; HTTP/1.1 server enforces (RFC 3986 Section 2.1), so a target it answers with 400 is not served over HTTP/3 either.
+  (def- target-ok ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((fx= (byte s i) 37)
+       (and (fx< (fx+ i 2) (len s)) (hex-digit-p (byte s (fx+ i 1))) (hex-digit-p (byte s (fx+ i 2)))
+            (target-ok s (fx+ i 3))))
+      ((and (fx>= (byte s i) 33) (fx<= (byte s i) 126)) (target-ok s (fx+ i 1)))
+      (t nil)))
+
+  ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 a malformed request target
+  ;; (path or query) or malformed fields, 425 unsafe early data, 421 host outside the allowlist, 413 body above
+  ;; max-body-bytes.
   (def h3-admit-request ((c H3ServerCfg) (req wt/WebReq) (early bool)) -> i64
     (let ((m (wt/webreq-method req))
           (hs (wt/webreq-headers req)))
       (cond
         ((equal m "TRACE") 405)
         ((equal m "CONNECT") 501)
+        ((not (and (target-ok (wt/webreq-path req) 0) (target-ok (wt/webreq-raw-query req) 0))) 400)
         ((res/err-p (h3-validate-fields hs t)) 400)
         ((fx> (h3-check-early-data (h3servercfg-allow-0rtt-idempotent c) m hs early) 0) 425)
         ((not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) (wt/webreq-authority req))) 421)
