@@ -252,6 +252,17 @@
   (let ((rr (sys-exec (list "/bin/sh" "-c" cmd) "")))
     (cons (car rr) (car (cdr rr)))))
 
+;; Shell steps that print each line to s_client's stdin, then poll out (up to 60 s) until its expected reply
+;; appears, so slow handshakes (ML-DSA signing under qemu) never race a fixed sleep.
+(def- feed-steps ((out str) (steps (list (pair str str)))) -> str
+  (if (null steps) ""
+    (cat "printf '" (car (car steps)) "\\n'; i=0; while [ $i -lt 600 ] && ! grep -q '" (cdr (car steps)) "' " out
+         " 2>/dev/null; do sleep 0.1; i=$((i+1)); done; " (feed-steps out (cdr steps)))))
+
+;; Run s_client command sc, feeding steps through feed-steps; returns (rc . combined output).
+(def- sc-run ((sc str) (out str) (steps (list (pair str str)))) -> (pair i64 str) (!io !exec)
+  (sh-run (cat "rm -f " out "; (" (feed-steps out steps) ") | " sc " > " out " 2>&1; rc=$?; cat " out "; exit $rc")))
+
 ;; Read OpenSSL's "ACCEPT 127.0.0.1:<port>" readiness line.
 (def- server-port ((proc i64) (remaining i64)) -> i64 !exec
   (if (fx= remaining 0) (error "t63_acr_tls_aes256_mldsa_pq FAIL: openssl readiness timeout")
@@ -313,11 +324,11 @@
   (let* ((cs (tls/acr-tls-self-signed-cert))
          (cfg (need "ossl cfg" (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'ticket-key "t63-ossl-ticket-key"))))
          (lr (start-echo cfg 2))
-         (sc (cat "/usr/bin/timeout 30 /usr/bin/openssl s_client -connect 127.0.0.1:" (str (cdr lr))
+         (sc (cat "/usr/bin/timeout 90 /usr/bin/openssl s_client -connect 127.0.0.1:" (str (cdr lr))
                   " -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 -servername localhost"))
-         (o1 (sh-run (cat "(printf 'hello1\\n'; sleep 1; printf 'K\\n'; sleep 1; printf 'hello2\\n'; sleep 1) | "
-                          sc " -sess_out " dir "/sess256.pem 2>&1")))
-         (o2 (sh-run (cat "(printf 'hello3\\n'; sleep 1) | " sc " -sess_in " dir "/sess256.pem 2>&1")))
+         (o1 (sc-run (cat sc " -sess_out " dir "/sess256.pem") (cat dir "/o1.txt")
+               (list (cons "hello1" "echo:hello1") (cons "K" "KEYUPDATE") (cons "hello2" "echo:hello2"))))
+         (o2 (sc-run (cat sc " -sess_in " dir "/sess256.pem") (cat dir "/o2.txt") (list (cons "hello3" "echo:hello3"))))
          (tags (finish-echo (car lr))))
     (check "s_client -> Alien TLS_AES_256_GCM_SHA384 full handshake"
       (and (has-sub (cdr o1) "Cipher is TLS_AES_256_GCM_SHA384") (has-sub (cdr o1) "echo:hello1")))
@@ -344,8 +355,9 @@
          (key (need "ml key" (tls/acr-tls-parse-ec-key (read-file (cat dir "/ml" lv ".key")))))
          (cfg (need "ml cfg" (tls/acr-tls-server-cfg-opts cert (cdr key) (map 'key-kind (cat "mldsa" lv)))))
          (lr (start-echo cfg 1))
-         (o (sh-run (cat "(printf 'hello-mldsa\\n'; sleep 1) | /usr/bin/timeout 30 /usr/bin/openssl s_client -connect "
-                         "127.0.0.1:" (str (cdr lr)) " -tls1_3 -CAfile " pemf " -verify_return_error -servername localhost 2>&1")))
+         (o (sc-run (cat "/usr/bin/timeout 90 /usr/bin/openssl s_client -connect 127.0.0.1:" (str (cdr lr)) " -tls1_3 -CAfile "
+                         pemf " -verify_return_error -servername localhost")
+              (cat dir "/oml" lv ".txt") (list (cons "hello-mldsa" "echo:hello-mldsa"))))
          (tags (finish-echo (car lr))))
     (check (cat "PKCS #8 ML-DSA-" lv " key parses as mldsa" lv)
       (eq (car key)
