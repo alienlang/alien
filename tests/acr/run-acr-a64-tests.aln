@@ -544,15 +544,15 @@
                        (list "--strict-types"))
                      t81))
               (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli "t_w8f_ws_hardening" "4" 180 verbose
+                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_w8f_ws_hardening" "4" 180 verbose
                        (list "--strict-types"))
                      t81))
               (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli "t_w8f_h2_ping_leak" "4" 180 verbose
+                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_w8f_h2_ping_leak" "4" 180 verbose
                        (list "--strict-types"))
                      t81))
               (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
-                     (run-a64-lib-case-flags t81 acr-comp alien-cli "t_w9c_h2_coalesce" "4" 180 verbose
+                     (run-a64-lib-case-flags t81 acr-comp alien-cli qemu "t_w9c_h2_coalesce" "4" 180 verbose
                        (list "--strict-types"))
                      t81))
               (t82 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
