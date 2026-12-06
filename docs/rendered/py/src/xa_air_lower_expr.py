@@ -453,6 +453,18 @@ def xa_air_l_eval_call_planned(hd, hn, argc, args, env, fn_sigs, in_tail, want_m
                 al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))):
                 return xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
             elif (al_eq(tag, sym("prim-call-rt")) and
+                al_equal(nth(0, data), "rt_b_apply") and
+                al_num_eq(argc, 2) and
+                al_truthy(xa_air_l_apply_vec_p("apply", args, env, st))):
+                return xa_air_l_eval_args(
+                    tail(args),
+                    env,
+                    sym("prim-call-rt"),
+                    ["rt_b_list_to_vec", None, in_tail, want_mv],
+                    kstk,
+                    st
+                )
+            elif (al_eq(tag, sym("prim-call-rt")) and
                 al_equal(hn, "apply") and
                 al_truthy(in_tail) and
                 pairp(args) and

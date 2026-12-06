@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2413,6 +2413,196 @@ def xa_air_ra_rng_build(rord, blks, live_in, live_out, blk_spans):
     r = xa_air_ra_rng_blks(rord, blks, live_in, live_out, blk_spans, xa_air_ra_rng_open_vids(al_vec_ref(live_out, b0), al_wrap((tail(blk_spans.get(b0)) - 1)), {}), None)
     return cons(head(r), xa_air_ra_sort_car(tail(r)))
 
+# Opens runs in `rh` for every vreg of `vids` at `hi`, initializing `emax` (`rh[nv+v]`) if not yet higher.
+# local
+# !unique: rh: !i64-vec, -> !i64-vec
+def xa_air_ra_rngd_open_vids(vids, hi: int, nv: int, rh: list[int]) -> list[int]:
+    if (vids is None):
+        return rh
+    else:
+        v = head(vids)
+        if (al_vec_ref(rh, v) >= 0):
+            return xa_air_ra_rngd_open_vids(tail(vids), hi, nv, rh)
+        else:
+            rh1: list[int] = i64_vec_set(rh, v, hi)  # !unique
+            ek = al_wrap((nv + v))
+            return xa_air_ra_rngd_open_vids(tail(vids), hi, nv, (i64_vec_set(rh1, ek, hi) if (al_vec_ref(rh1, ek) < hi) else rh1))
+
+# Closes live-in vregs `a` at `bs` (entry boundary, skipping `params` already closed by `xa-air-ra-rngd-params`).
+# local
+# !unique: rh: !i64-vec, rr: !vec
+def xa_air_ra_rngd_close_ins(a, bs: int, params, nv: int, nxt, ctx, rh: list[int], rr: list[Any]):
+    if (a is None):
+        return xa_air_ra_rngd_blks(nxt, nv, ctx, rh, rr)
+    else:
+        v = head(a)
+        if ((not (params is None)) and al_truthy(xa_air_ra_memq_int(v, params))):
+            return xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, rh, rr)
+        else:
+            oh = al_vec_ref(rh, v)
+            if (oh >= 0):
+                return xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, i64_vec_set(rh, v, -1), vec_set(rr, v, xa_air_ra_rng_add(bs, oh, al_vec_ref(rr, v))))
+            else:
+                rs = al_vec_ref(rr, v)
+                if (pairp(rs) and (head(head(rs)) <= bs) and (bs <= tail(head(rs)))):
+                    return xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, rh, rr)
+                else:
+                    ek = al_wrap((nv + v))
+                    return xa_air_ra_rngd_close_ins(tail(a), bs, params, nv, nxt, ctx, (i64_vec_set(rh, ek, bs) if (al_vec_ref(rh, ek) < bs) else rh), vec_set(rr, v, xa_air_ra_rng_add(bs, bs, rs)))
+
+# Merges sorted live-in `a` and predecessor live-out `b` at block boundary `bs` (previous block ends at `hi = bs - 1`).
+# local
+# !unique: rh: !i64-vec, rr: !vec
+def xa_air_ra_rngd_boundary(a, b, bs: int, hi: int, params, nv: int, nxt, ctx, rh: list[int], rr: list[Any]):
+    if (a is None):
+        return xa_air_ra_rngd_blks(nxt, nv, ctx, xa_air_ra_rngd_open_vids(b, hi, nv, rh), rr)
+    elif (b is None):
+        return xa_air_ra_rngd_close_ins(a, bs, params, nv, nxt, ctx, rh, rr)
+    elif al_num_eq(head(a), head(b)):
+        v = head(a)
+        if ((not (params is None)) and
+            al_truthy(xa_air_ra_memq_int(v, params)) and
+            (al_vec_ref(rh, v) < 0)):
+            rh1: list[int] = i64_vec_set(rh, v, hi)  # !unique
+            ek = al_wrap((nv + v))
+            return xa_air_ra_rngd_boundary(tail(a), tail(b), bs, hi, params, nv, nxt, ctx, (i64_vec_set(rh1, ek, hi) if (al_vec_ref(rh1, ek) < hi) else rh1), rr)
+        else:
+            return xa_air_ra_rngd_boundary(tail(a), tail(b), bs, hi, params, nv, nxt, ctx, rh, rr)
+    elif (head(a) < head(b)):
+        v = head(a)
+        if ((not (params is None)) and al_truthy(xa_air_ra_memq_int(v, params))):
+            return xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr)
+        else:
+            oh = al_vec_ref(rh, v)
+            if (oh >= 0):
+                return xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, i64_vec_set(rh, v, -1), vec_set(rr, v, xa_air_ra_rng_add(bs, oh, al_vec_ref(rr, v))))
+            else:
+                rs = al_vec_ref(rr, v)
+                if (pairp(rs) and (head(head(rs)) <= bs) and (bs <= tail(head(rs)))):
+                    return xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, rh, rr)
+                else:
+                    ek = al_wrap((nv + v))
+                    return xa_air_ra_rngd_boundary(tail(a), b, bs, hi, params, nv, nxt, ctx, (i64_vec_set(rh, ek, bs) if (al_vec_ref(rh, ek) < bs) else rh), vec_set(rr, v, xa_air_ra_rng_add(bs, bs, rs)))
+    else:
+        v = head(b)
+        if (al_vec_ref(rh, v) >= 0):
+            return xa_air_ra_rngd_boundary(a, tail(b), bs, hi, params, nv, nxt, ctx, rh, rr)
+        else:
+            rh1: list[int] = i64_vec_set(rh, v, hi)  # !unique
+            ek = al_wrap((nv + v))
+            return xa_air_ra_rngd_boundary(a, tail(b), bs, hi, params, nv, nxt, ctx, (i64_vec_set(rh1, ek, hi) if (al_vec_ref(rh1, ek) < hi) else rh1), rr)
+
+# Dispatches to entry close-ins or inter-block boundary after closing block parameters.
+# local
+# !unique: rh: !i64-vec, rr: !vec
+def xa_air_ra_rngd_after_params(nv: int, bctx, ctx, rh: list[int], rr: list[Any]):
+    bs = bctx[0]
+    params = bctx[1]
+    nxt = bctx[2]
+    ins = al_vec_ref(ctx[1], bctx[3])
+    if (nxt is None):
+        return xa_air_ra_rngd_close_ins(ins, bs, params, nv, nxt, ctx, rh, rr)
+    else:
+        return xa_air_ra_rngd_boundary(ins, al_vec_ref(ctx[2], head(nxt)), bs, al_wrap((bs - 1)), params, nv, nxt, ctx, rh, rr)
+
+# Closes block parameters `ps` at `[bs, bs+1]` in `rh`/`rr` and continues to the block boundary.
+# local
+# !unique: rh: !i64-vec, rr: !vec
+def xa_air_ra_rngd_params(ps, bs: int, nv: int, bctx, ctx, rh: list[int], rr: list[Any]):
+    if (ps is None):
+        return xa_air_ra_rngd_after_params(nv, bctx, ctx, rh, rr)
+    else:
+        v = head(ps)
+        oh = al_vec_ref(rh, v)
+        if (oh >= 0):
+            return xa_air_ra_rngd_params(tail(ps), bs, nv, bctx, ctx, i64_vec_set(rh, v, -1), vec_set(rr, v, xa_air_ra_rng_add(bs, oh, al_vec_ref(rr, v))))
+        else:
+            rs = al_vec_ref(rr, v)
+            hi0 = al_wrap((bs + 1))
+            if (pairp(rs) and (head(head(rs)) <= bs) and (hi0 <= tail(head(rs)))):
+                return xa_air_ra_rngd_params(tail(ps), bs, nv, bctx, ctx, rh, rr)
+            else:
+                ek = al_wrap((nv + v))
+                return xa_air_ra_rngd_params(tail(ps), bs, nv, bctx, ctx, (i64_vec_set(rh, ek, hi0) if (al_vec_ref(rh, ek) < hi0) else rh), vec_set(rr, v, xa_air_ra_rng_add(bs, hi0, rs)))
+
+# Walks one block's instructions backward, updating `rh` and `rr` directly in place (zero HAMT or local-map churn).
+# local
+# !unique: rh: !i64-vec, rr: !vec
+def xa_air_ra_rngd_insts(minsts: list[Any], i: int, defs, uses, ipos: int, nv: int, bctx, ctx, rh: list[int], rr: list[Any]):
+    if pairp(defs):
+        d = head(defs)
+        vid = d[1]
+        p = (ipos if al_eq(d[2], sym("early")) else al_wrap((ipos + 1)))
+        oh = al_vec_ref(rh, vid)
+        if (oh >= 0):
+            return xa_air_ra_rngd_insts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, i64_vec_set(rh, vid, -1), vec_set(rr, vid, xa_air_ra_rng_add(p, oh, al_vec_ref(rr, vid))))
+        else:
+            rs = al_vec_ref(rr, vid)
+            if (pairp(rs) and (head(head(rs)) <= p) and (p <= tail(head(rs)))):
+                return xa_air_ra_rngd_insts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, rh, rr)
+            else:
+                ek = al_wrap((nv + vid))
+                return xa_air_ra_rngd_insts(minsts, i, tail(defs), uses, ipos, nv, bctx, ctx, (i64_vec_set(rh, ek, p) if (al_vec_ref(rh, ek) < p) else rh), vec_set(rr, vid, xa_air_ra_rng_add(p, p, rs)))
+    elif pairp(uses):
+        vid = head(uses)[1]
+        if (al_vec_ref(rh, vid) >= 0):
+            return xa_air_ra_rngd_insts(minsts, i, None, tail(uses), ipos, nv, bctx, ctx, rh, rr)
+        else:
+            rh1: list[int] = i64_vec_set(rh, vid, ipos)  # !unique
+            ek = al_wrap((nv + vid))
+            return xa_air_ra_rngd_insts(minsts, i, None, tail(uses), ipos, nv, bctx, ctx, (i64_vec_set(rh1, ek, ipos) if (al_vec_ref(rh1, ek) < ipos) else rh1), rr)
+    elif (i <= 0):
+        params = bctx[1]
+        if (params is None):
+            return xa_air_ra_rngd_after_params(nv, bctx, ctx, rh, rr)
+        else:
+            return xa_air_ra_rngd_params(params, bctx[0], nv, bctx, ctx, rh, rr)
+    else:
+        j = al_wrap((i - 1))
+        mi = al_vec_ref(minsts, j)
+        return xa_air_ra_rngd_insts(minsts, j, mi[2], mi[1], al_wrap((ipos - 2)), nv, bctx, ctx, rh, rr)
+
+# Walks reversed block order `rord` threading in-place `rh` (`!i64-vec`) and `rr` (`!vec`); returns `(vec 'dense nv rh rr)`.
+# local
+# !unique: rh: !i64-vec, rr: !vec
+def xa_air_ra_rngd_blks(rord, nv: int, ctx, rh: list[int], rr: list[Any]):
+    if (rord is None):
+        return [sym("dense"), nv, rh, rr]
+    else:
+        bid = head(rord)
+        nxt = tail(rord)
+        bs = head(ctx[3].get(bid))
+        blk = al_vec_ref(ctx[0], bid)
+        minsts = blk[4]
+        n = al_len(minsts)
+        params = blk[3]
+        bctx = [bs, params, nxt, bid]
+        if (n > 0):
+            return xa_air_ra_rngd_insts(minsts, n, None, None, al_wrap((bs + al_wrap((2 * al_wrap((n + 1)))))), nv, bctx, ctx, rh, rr)
+        elif (params is None):
+            return xa_air_ra_rngd_after_params(nv, bctx, ctx, rh, rr)
+        else:
+            return xa_air_ra_rngd_params(params, bs, nv, bctx, ctx, rh, rr)
+
+# Dense live-range builder for functions with `nv <= 4000` dense vreg IDs: returns `((vec 'dense nv rh rr) . nil)`.
+def xa_air_ra_rngd_build(rord, blks, live_in, live_out, blk_spans, nv):
+    b0 = head(rord)
+    ctx = [blks, live_in, live_out, blk_spans]
+    rh0: list[int] = xa_air_ra_rngd_open_vids(al_vec_ref(live_out, b0), al_wrap((tail(blk_spans.get(b0)) - 1)), nv, ([-1] * (al_wrap((2 * nv)))))  # !unique
+    return cons(xa_air_ra_rngd_blks(rord, nv, ctx, rh0, vec(*(xa_air_ra_lx_nils(nv, None)))), None)
+
+# Dense equivalent of `xa-air-ra-rng-join` reading directly from `(vec 'dense nv rh rr)` in O(1).
+def xa_air_ra_rng_join_dense(dr, vid):
+    nv = dr[1]
+    rh = dr[2]
+    em = al_vec_ref(rh, al_wrap((nv + vid)))
+    if (em < 0):
+        return None
+    else:
+        oh = al_vec_ref(rh, vid)
+        rs = al_vec_ref(dr[3], vid)
+        return cons((xa_air_ra_rng_add(0, oh, rs) if (oh >= 0) else rs), em)
+
 # Union of two ascending range lists, merging overlapping or adjacent (hi + 1 >= lo) ranges.
 def xa_air_ra_rng_union(a, b, acc):
     if ((a is None) and (b is None)):
@@ -2843,10 +3033,9 @@ def xa_air_ra_iv_build_list_loop(vregs: list[Any], i: int, n: int, spans, arena_
         vr = al_vec_ref(vregs, i)
         vid = vr[0]
         rep = vr[2]
-        rent = (None if (rng is None) else rng.get(vid))
         l_p = ((pairp(le) and al_bool(al_num_eq(head(head(le)), vid))) if al_truthy(zip_p) else None)
         locs = (xa_air_ra_lseg_take(le, vid, None) if al_truthy(l_p) else (None if al_truthy(zip_p) else le.get(vid)))
-        rj = (None if (rng is None) else xa_air_ra_rng_join(rent, locs))
+        rj = (None if (rng is None) else (xa_air_ra_rng_join_dense(rng, vid) if vecp(rng) else xa_air_ra_rng_join(rng.get(vid), locs)))
         rr = (None if (rj is None) else head(rj))
         sph = (spans.get(vid) if (rng is None) else None)
         s = (head(head(rr)) if pairp(rr) else (-1 if (sph is None) else head(sph)))
@@ -2918,6 +3107,7 @@ def xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, single_blk_p):
 # When `has-arena-p` is nil, skips the whole-function arena-CFG scan.
 def xa_air_ra_build_intervals_tgt_opt(mfn, order, live_in, live_out, single_blk_p, target, has_arena_p):
     vregs = mfn[2]
+    nv = al_len(vregs)
     blks = mfn[3]
     acfg = (cons({}, {}) if (not al_truthy(has_arena_p)) else ((
         lambda minsts0:
@@ -2940,11 +3130,10 @@ def xa_air_ra_build_intervals_tgt_opt(mfn, order, live_in, live_out, single_blk_
     ae_list = wres[8]
     fclob_list = wres[9]
     blk_spans = wres[10]
-    rngs = (
-        None
-        if al_truthy(single_blk_p)
-        else xa_air_ra_rng_build(reverse(order), blks, live_in, live_out, blk_spans)
-    )
+    rngs = (None if al_truthy(single_blk_p) else (xa_air_ra_rngd_build(reverse(order), blks, live_in, live_out, blk_spans, nv) if ((not (target is None)) and
+        (nv > 0) and
+        (nv <= 4000) and
+        al_truthy(xa_air_ra_liv_vregs_lim_ok_p(vregs, 0, nv, nv))) else xa_air_ra_rng_build(reverse(order), blks, live_in, live_out, blk_spans)))
     rng = (None if al_truthy(single_blk_p) else head(rngs))
     segs = (None if al_truthy(single_blk_p) else tail(rngs))
     spans1 = (
@@ -2968,8 +3157,7 @@ def xa_air_ra_build_intervals_tgt_opt(mfn, order, live_in, live_out, single_blk_
     fixed_ev = xa_air_ra_sort_car(reverse(wres[1]))
     tied_ev = xa_air_ra_sort_car(reverse(wres[2]))
     tied2_ev = xa_air_ra_sort_car(reverse(wres[17]))
-    croots = xa_air_ra_cc_roots(wres[11], wres[15], wres[14], al_len(vregs))
-    nv = al_len(vregs)
+    croots = xa_air_ra_cc_roots(wres[11], wres[15], wres[14], nv)
     has_arena = al_bool((al_len(arena_m) > 0))
     has_ms = al_bool((al_len(must_spill_m) > 0))
     ivs0 = xa_air_ra_iv_build_list_loop(vregs, 0, nv, spans1, arena_m, must_spill_m, xpc, rng, has_arena, has_ms, al_bool((not (target is None))), xq, True, fixed_ev, tied_ev, head(ecp), tail(ecp), croots, segs, tied2_ev, None)

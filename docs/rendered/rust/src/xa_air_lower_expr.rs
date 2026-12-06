@@ -493,6 +493,18 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 al_truthy(&(xa_air_l_apply_spread_p(args, env, fn_sigs)))) {
                 xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
             } else if (al_eq(tag, sym("prim-call-rt")) &&
+                (nth(0, data) == "rt_b_apply") &&
+                (argc == 2) &&
+                al_truthy(&(xa_air_l_apply_vec_p("apply", args, env, st)))) {
+                xa_air_l_eval_args(
+                    tail(args),
+                    env,
+                    sym("prim-call-rt"),
+                    vec!["rt_b_list_to_vec", None, in_tail, want_mv],
+                    kstk,
+                    st
+                )
+            } else if (al_eq(tag, sym("prim-call-rt")) &&
                 (hn == "apply") &&
                 al_truthy(&(in_tail)) &&
                 pairp(args) &&

@@ -352,6 +352,13 @@
            ;; (apply f a (list x y)) in tail position == (funcall f a x y): a guaranteed tail call
            (xa-air-l-eval (cons (string-to-symbol "__xa_b_funcall") (xa-air-l-apply-spread-args args nil))
              env in-tail want-mv kstk st))
+          ;; Unshadowed `(apply vec xs)` -> direct single-pass `rt_b_list_to_vec(xs)` (no closure alloc or double copy).
+          ((and (eq tag 'prim-call-rt)
+                (equal (nth 0 data) "rt_b_apply")
+                (fx= argc 2)
+                (xa-air-l-apply-vec-p "apply" args env st))
+           (xa-air-l-eval-args (cdr args) env 'prim-call-rt
+             (list "rt_b_list_to_vec" nil in-tail want-mv) kstk st))
           ((and (eq tag 'prim-call-rt)
                 (equal hn "apply")
                 in-tail
