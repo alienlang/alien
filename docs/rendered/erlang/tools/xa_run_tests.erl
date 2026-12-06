@@ -2783,6 +2783,8 @@ xrt_fmt_check_bench_files() ->
         "bench/fem/alien.aln",
         "bench/cfd/run.aln",
         "bench/cfd/alien.aln",
+        "bench/gp_bo/run.aln",
+        "bench/gp_bo/alien.aln",
         "bench/spectral_pde/run.aln",
         "bench/spectral_pde/alien.aln",
         "bench/raytrace/run.aln",
@@ -2872,6 +2874,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_smt_edge_test.aln",
         "tests/exp_cfd_test.aln",
         "tests/exp_cfd_edge_test.aln",
+        "tests/exp_gp_bo_test.aln",
+        "tests/exp_gp_bo_edge_test.aln",
+        "tests/exp_gp_bo_review_test.aln",
         "tests/exp_spectral_pde_test.aln",
         "tests/exp_spectral_pde_edge_test.aln",
         "tests/exp_cfd_ns_regress_test.aln",
@@ -3813,6 +3818,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-fft-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["fft"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-gp-bo-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["gp_bo"]),
             EnvS,
             Wd,
             nil
