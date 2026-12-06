@@ -94,8 +94,9 @@
   (def db-u60-valid-p ((n i64)) -> bool
     (and (>= n 0) (<= n (DB-U60-MAX))))
 
-  ;; True when n lies inside [-2^60, 2^60 - 1].
-  (def db-i61-valid-p ((n i64)) -> bool
+  ;; True when exact integer n lies inside [-2^60, 2^60 - 1]; a wider BigInt (an exp.sql 64-bit value) yields nil
+  ;; instead of tripping an i64 parameter guard.
+  (def db-i61-valid-p ((n int)) -> bool
     (and (>= n (DB-I61-MIN)) (<= n (DB-I61-MAX))))
 
   ;; True when IEEE-754 double r is finite (neither NaN nor +/-Inf).
