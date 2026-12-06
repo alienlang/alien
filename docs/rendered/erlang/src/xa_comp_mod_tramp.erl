@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 42 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 52 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0]).
+-export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0]).
 
 %% Set up the native thread/heap and find xa-cli-main in the finished export table.
 xa_air_m4b_tramp_start_prefix_ir(Acc) ->
@@ -2274,6 +2274,491 @@ end).
 xa_air_m4b_trampoline_ir() ->
     xa_air_m4b_trampoline_ir_opts(nil).
 
+%% Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
+% local
+xa_rt_bmi2_bytes(Bs, Acc) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> xa_rt_bmi2_bytes(al_cdr(Bs), al_cons(bytes_byte(al_car(Bs)), Acc))
+    end.
+
+%% Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback).
+% local
+xa_rt_ffi_bmi2_probe_onto(Acc) ->
+    xa_asm(
+        Acc,
+        label("rt_ffi_bmi2_probe"),
+        mov_rrip(8, "rt_cli_envp"),
+        cmp_ri(8, 0),
+        jcc("e", ".Lbmi2_cpuid"),
+        sub_ri(4, 24),
+        mov_ri(0, 1162431553),
+        mov_mr32(4, 0, 0),
+        mov_ri(0, 1330536270),
+        mov_mr32(4, 4, 0),
+        mov_ri(0, 1229799999),
+        mov_mr32(4, 8, 0),
+        mov_ri(0, 50),
+        mov_mr8(4, 12, 0),
+        mov_ri(0, 61),
+        mov_mr8(4, 13, 0),
+        label(".Lbmi2_env_lp"),
+        mov_rm(9, 8, 0),
+        cmp_ri(9, 0),
+        jcc("e", ".Lbmi2_env_none"),
+        add_ri(8, 8),
+        mov_rr(10, 4),
+        mov_ri(11, 14),
+        label(".Lbmi2_env_cmp"),
+        cmp_ri(11, 0),
+        jcc("e", ".Lbmi2_env_hit"),
+        movzx_rm8(0, 9, 0),
+        movzx_rm8(2, 10, 0),
+        cmp_rr(0, 2),
+        jcc("ne", ".Lbmi2_env_lp"),
+        add_ri(9, 1),
+        add_ri(10, 1),
+        sub_ri(11, 1),
+        jmp(".Lbmi2_env_cmp"),
+        label(".Lbmi2_env_hit"),
+        movzx_rm8(0, 9, 0),
+        cmp_ri(0, 49),
+        jcc("ne", ".Lbmi2_env_lp"),
+        movzx_rm8(0, 9, 1),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lbmi2_env_lp"),
+        add_ri(4, 24),
+        mov_ri(0, 2),
+        ret(),
+        label(".Lbmi2_env_none"),
+        add_ri(4, 24),
+        label(".Lbmi2_cpuid"),
+        push(3),
+        mov_ri(0, 0),
+        cpuid(),
+        cmp_ri(0, 7),
+        jcc("b", ".Lbmi2_no"),
+        mov_ri(0, 7),
+        xor_rr(1, 1),
+        cpuid(),
+        and_ri(3, 264),
+        cmp_ri(3, 264),
+        jcc("ne", ".Lbmi2_no"),
+        pop(3),
+        mov_ri(0, 1),
+        ret(),
+        label(".Lbmi2_no"),
+        pop(3),
+        mov_ri(0, 2),
+        ret()
+    ).
+
+%% Emit `rt_ffi_leb128_dec_bmi2` part A: frameless 1-byte single fast path + bulk ZigZag array PEXT loop.
+% local
+xa_rt_ffi_bmi2_dec_arr_onto(Acc) ->
+    PextRaxR11 = xa_rt_bmi2_bytes([196, 194, 250, 245, 195], nil),
+    PextRaxRbx = xa_rt_bmi2_bytes([196, 226, 250, 245, 195], nil),
+    xa_asm(
+        Acc,
+        label("rt_ffi_leb128_dec_bmi2"),
+        cmp_ri(8, 0),
+        jcc("ge", ".Lbd_multi"),
+        cmp_rr(6, 2),
+        jcc("ae", ".Lbd_err0"),
+        movzx_rx8(0, 7, 6),
+        cmp_ri(0, 128),
+        jcc("ae", ".Lbd_multi"),
+        cmp_ri(8, -1),
+        jcc("e", ".Lbd_1b_raw"),
+        mov_rr(10, 0),
+        shr_ri(0, 1),
+        and_ri(10, 1),
+        neg_r(10),
+        xor_rr(0, 10),
+        label(".Lbd_1b_raw"),
+        mov_mr(1, 0, 0),
+        lea_rm(0, 6, 1),
+        shl_ri(0, 3),
+        ret(),
+        label(".Lbd_err0"),
+        mov_ri(0, -8),
+        ret(),
+        label(".Lbd_multi"),
+        push(3),
+        push(12),
+        mov_rr(12, 1),
+        add_rr(2, 7),
+        add_rr(6, 7),
+        cmp_ri(8, 0),
+        jcc("e", ".Lbd_done"),
+        mov_ri(9, -9187201950435737472),
+        mov_ri(3, 9187201950435737471),
+        cmp_ri(8, 0),
+        jcc("l", ".Lbd_one"),
+        label(".Lbd_arr_lp"),
+        mov_rr(0, 2),
+        sub_rr(0, 6),
+        cmp_ri(0, 10),
+        jcc("b", ".Lbd_arr_tail"),
+        mov_rm(0, 6, 0),
+        mov_rr(10, 0),
+        not_r(10),
+        and_rr(10, 9),
+        jcc("e", ".Lbd_arr_910"),
+        lea_rm(11, 10, -1),
+        xor_rr(11, 10),
+        and_rr(11, 3),
+        ascii(PextRaxR11),
+        bsf_rr(10, 10),
+        add_ri(10, 1),
+        shr_ri(10, 3),
+        add_rr(6, 10),
+        label(".Lbd_arr_zz"),
+        mov_rr(11, 0),
+        shr_ri(0, 1),
+        and_ri(11, 1),
+        neg_r(11),
+        xor_rr(0, 11),
+        mov_mr(12, 0, 0),
+        add_ri(12, 8),
+        sub_ri(8, 1),
+        jcc("ne", ".Lbd_arr_lp"),
+        jmp(".Lbd_done"),
+        label(".Lbd_arr_910"),
+        ascii(PextRaxRbx),
+        movzx_rm8(10, 6, 8),
+        cmp_ri(10, 128),
+        jcc("ae", ".Lbd_arr_10"),
+        shl_ri(10, 56),
+        or_rr(0, 10),
+        add_ri(6, 9),
+        jmp(".Lbd_arr_zz"),
+        label(".Lbd_arr_10"),
+        and_ri(10, 127),
+        shl_ri(10, 56),
+        or_rr(0, 10),
+        movzx_rm8(11, 6, 9),
+        cmp_ri(11, 1),
+        jcc("a", ".Lbd_err"),
+        shl_ri(11, 63),
+        or_rr(0, 11),
+        add_ri(6, 10),
+        jmp(".Lbd_arr_zz"),
+        label(".Lbd_arr_tail"),
+        xor_rr(0, 0),
+        xor_rr(1, 1),
+        label(".Lbd_at_b"),
+        cmp_rr(6, 2),
+        jcc("ae", ".Lbd_err"),
+        movzx_rm8(10, 6, 0),
+        add_ri(6, 1),
+        cmp_ri(1, 63),
+        jcc("e", ".Lbd_at_b9"),
+        mov_rr(11, 10),
+        and_ri(11, 127),
+        shl_rcl(11),
+        or_rr(0, 11),
+        cmp_ri(10, 128),
+        jcc("b", ".Lbd_at_st"),
+        add_ri(1, 7),
+        jmp(".Lbd_at_b"),
+        label(".Lbd_at_b9"),
+        cmp_ri(10, 1),
+        jcc("a", ".Lbd_err"),
+        shl_ri(10, 63),
+        or_rr(0, 10),
+        label(".Lbd_at_st"),
+        mov_rr(11, 0),
+        shr_ri(0, 1),
+        and_ri(11, 1),
+        neg_r(11),
+        xor_rr(0, 11),
+        mov_mr(12, 0, 0),
+        add_ri(12, 8),
+        sub_ri(8, 1),
+        jcc("ne", ".Lbd_arr_tail"),
+        jmp(".Lbd_done")
+    ).
+
+%% Emit `rt_ffi_leb128_dec_bmi2` part B: multi-byte single scalar PEXT decoder (-1 unsigned, -2 zigzag) + exit.
+% local
+xa_rt_ffi_bmi2_dec_one_onto(Acc) ->
+    PextRaxR11 = xa_rt_bmi2_bytes([196, 194, 250, 245, 195], nil),
+    PextRaxRbx = xa_rt_bmi2_bytes([196, 226, 250, 245, 195], nil),
+    xa_asm(
+        Acc,
+        label(".Lbd_one"),
+        mov_rr(0, 2),
+        sub_rr(0, 6),
+        cmp_ri(0, 10),
+        jcc("b", ".Lbd_one_tail"),
+        mov_rm(0, 6, 0),
+        mov_rr(10, 0),
+        not_r(10),
+        and_rr(10, 9),
+        jcc("e", ".Lbd_one_910"),
+        lea_rm(11, 10, -1),
+        xor_rr(11, 10),
+        and_rr(11, 3),
+        ascii(PextRaxR11),
+        bsf_rr(10, 10),
+        add_ri(10, 1),
+        shr_ri(10, 3),
+        add_rr(6, 10),
+        jmp(".Lbd_one_st"),
+        label(".Lbd_one_910"),
+        ascii(PextRaxRbx),
+        movzx_rm8(10, 6, 8),
+        cmp_ri(10, 128),
+        jcc("ae", ".Lbd_one_10"),
+        shl_ri(10, 56),
+        or_rr(0, 10),
+        add_ri(6, 9),
+        jmp(".Lbd_one_st"),
+        label(".Lbd_one_10"),
+        and_ri(10, 127),
+        shl_ri(10, 56),
+        or_rr(0, 10),
+        movzx_rm8(11, 6, 9),
+        cmp_ri(11, 1),
+        jcc("a", ".Lbd_err"),
+        shl_ri(11, 63),
+        or_rr(0, 11),
+        add_ri(6, 10),
+        jmp(".Lbd_one_st"),
+        label(".Lbd_one_tail"),
+        xor_rr(0, 0),
+        xor_rr(1, 1),
+        label(".Lbd_ot_b"),
+        cmp_rr(6, 2),
+        jcc("ae", ".Lbd_err"),
+        movzx_rm8(10, 6, 0),
+        add_ri(6, 1),
+        cmp_ri(1, 63),
+        jcc("e", ".Lbd_ot_b9"),
+        mov_rr(11, 10),
+        and_ri(11, 127),
+        shl_rcl(11),
+        or_rr(0, 11),
+        cmp_ri(10, 128),
+        jcc("b", ".Lbd_one_st"),
+        add_ri(1, 7),
+        jmp(".Lbd_ot_b"),
+        label(".Lbd_ot_b9"),
+        cmp_ri(10, 1),
+        jcc("a", ".Lbd_err"),
+        shl_ri(10, 63),
+        or_rr(0, 10),
+        label(".Lbd_one_st"),
+        cmp_ri(8, -1),
+        jcc("e", ".Lbd_one_raw"),
+        mov_rr(11, 0),
+        shr_ri(0, 1),
+        and_ri(11, 1),
+        neg_r(11),
+        xor_rr(0, 11),
+        label(".Lbd_one_raw"),
+        mov_mr(12, 0, 0),
+        label(".Lbd_done"),
+        mov_rr(0, 6),
+        sub_rr(0, 7),
+        shl_ri(0, 3),
+        pop(12),
+        pop(3),
+        ret(),
+        label(".Lbd_err"),
+        mov_ri(0, -8),
+        pop(12),
+        pop(3),
+        ret()
+    ).
+
+%% Emit `rt_ffi_leb128_enc_bmi2` part A: zero-push frameless array & 1-byte single encoder (atomic on cap full).
+% local
+xa_rt_ffi_bmi2_enc_arr_onto(Acc) ->
+    xa_asm(
+        Acc,
+        label("rt_ffi_leb128_enc_bmi2"),
+        cmp_ri(6, 0),
+        jcc("ge", ".Lbe_arr_entry"),
+        cmp_rr(1, 8),
+        jcc("ae", ".Lbe_err0"),
+        mov_rr(0, 7),
+        cmp_ri(6, -1),
+        jcc("e", ".Lbe_1b_chk"),
+        mov_rr(10, 0),
+        shl_ri(0, 1),
+        sar_ri(10, 63),
+        xor_rr(0, 10),
+        label(".Lbe_1b_chk"),
+        cmp_ri(0, 128),
+        jcc("ae", ".Lbe_one_mb"),
+        mov_xr8(2, 1, 0),
+        lea_rm(0, 1, 1),
+        shl_ri(0, 3),
+        ret(),
+        label(".Lbe_err0"),
+        mov_ri(0, -8),
+        ret(),
+        label(".Lbe_arr_entry"),
+        mov_rr(11, 2),
+        add_rr(11, 1),
+        add_rr(8, 2),
+        cmp_ri(6, 0),
+        jcc("e", ".Lbe_done"),
+        label(".Lbe_arr_lp"),
+        mov_rr(0, 8),
+        sub_rr(0, 11),
+        cmp_ri(0, 10),
+        jcc("b", ".Lbe_arr_tail"),
+        mov_rm(0, 7, 0),
+        add_ri(7, 8),
+        mov_rr(1, 0),
+        shl_ri(0, 1),
+        sar_ri(1, 63),
+        xor_rr(0, 1),
+        cmp_ri(0, 128),
+        jcc("ae", ".Lbe_arr_mb"),
+        mov_mr8(11, 0, 0),
+        add_ri(11, 1),
+        sub_ri(6, 1),
+        jcc("ne", ".Lbe_arr_lp"),
+        jmp(".Lbe_done"),
+        label(".Lbe_arr_mb"),
+        mov_rr(1, 0),
+        or_ri(1, 128),
+        mov_mr8(11, 0, 1),
+        shr_ri(0, 7),
+        add_ri(11, 1),
+        cmp_ri(0, 128),
+        jcc("ae", ".Lbe_arr_mb"),
+        mov_mr8(11, 0, 0),
+        add_ri(11, 1),
+        sub_ri(6, 1),
+        jcc("ne", ".Lbe_arr_lp"),
+        jmp(".Lbe_done"),
+        label(".Lbe_arr_tail"),
+        mov_rm(0, 7, 0),
+        add_ri(7, 8),
+        mov_rr(1, 0),
+        shl_ri(0, 1),
+        sar_ri(1, 63),
+        xor_rr(0, 1),
+        mov_rr(9, 0),
+        mov_ri(10, 1),
+        label(".Lbe_at_cnt"),
+        cmp_ri(9, 128),
+        jcc("b", ".Lbe_at_chk"),
+        shr_ri(9, 7),
+        add_ri(10, 1),
+        jmp(".Lbe_at_cnt"),
+        label(".Lbe_at_chk"),
+        mov_rr(9, 8),
+        sub_rr(9, 11),
+        cmp_rr(9, 10),
+        jcc("b", ".Lbe_err0"),
+        label(".Lbe_at_wr"),
+        cmp_ri(0, 128),
+        jcc("b", ".Lbe_at_last"),
+        mov_rr(1, 0),
+        or_ri(1, 128),
+        mov_mr8(11, 0, 1),
+        shr_ri(0, 7),
+        add_ri(11, 1),
+        jmp(".Lbe_at_wr"),
+        label(".Lbe_at_last"),
+        mov_mr8(11, 0, 0),
+        add_ri(11, 1),
+        sub_ri(6, 1),
+        jcc("ne", ".Lbe_arr_tail"),
+        jmp(".Lbe_done")
+    ).
+
+%% Emit `rt_ffi_leb128_enc_bmi2` part B: zero-push multi-byte single scalar encoder (atomic on cap full).
+% local
+xa_rt_ffi_bmi2_enc_one_onto(Acc) ->
+    xa_asm(
+        Acc,
+        label(".Lbe_one_mb"),
+        mov_rr(11, 2),
+        add_rr(11, 1),
+        add_rr(8, 2),
+        mov_rr(9, 8),
+        sub_rr(9, 11),
+        cmp_ri(9, 10),
+        jcc("b", ".Lbe_one_tail"),
+        label(".Lbe_one_lp"),
+        mov_rr(1, 0),
+        or_ri(1, 128),
+        mov_mr8(11, 0, 1),
+        shr_ri(0, 7),
+        add_ri(11, 1),
+        cmp_ri(0, 128),
+        jcc("ae", ".Lbe_one_lp"),
+        mov_mr8(11, 0, 0),
+        add_ri(11, 1),
+        label(".Lbe_done"),
+        mov_rr(0, 11),
+        sub_rr(0, 2),
+        shl_ri(0, 3),
+        ret(),
+        label(".Lbe_one_tail"),
+        mov_rr(9, 0),
+        mov_ri(10, 1),
+        label(".Lbe_ot_cnt"),
+        cmp_ri(9, 128),
+        jcc("b", ".Lbe_ot_chk"),
+        shr_ri(9, 7),
+        add_ri(10, 1),
+        jmp(".Lbe_ot_cnt"),
+        label(".Lbe_ot_chk"),
+        mov_rr(9, 8),
+        sub_rr(9, 11),
+        cmp_rr(9, 10),
+        jcc("b", ".Lbe_err0"),
+        jmp(".Lbe_one_lp")
+    ).
+
+%% True when any LEB128/ZigZag FFI runtime routine is in the shaken runtime routine set `rt-names`.
+xa_rt_ffi_bmi2_needed_p(RtNames) ->
+    ((not al_null(xa_sb_has_p("rt_ffi_read_leb128_core", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_read_zigzag_arr_core", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_write_leb128_core", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_write_zigzag_arr_core", RtNames)))).
+
+%% True when any LEB128/ZigZag FFI runtime routine appears in AIR-L function list `fns`.
+xa_rt_ffi_bmi2_needed_p_fns(Fns) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false ->
+            Nm = al_str(xa_air_fn_name(al_car(Fns))),
+            case ((Nm =:= "rt_ffi_read_leb128_core") orelse
+                (Nm =:= "rt_ffi_read_zigzag_arr_core") orelse
+                (Nm =:= "rt_ffi_write_leb128_core") orelse
+                (Nm =:= "rt_ffi_write_zigzag_arr_core")) of
+                true -> true;
+                false -> xa_rt_ffi_bmi2_needed_p_fns(al_cdr(Fns))
+            end
+    end.
+
+%% Append the x86-64 BMI2 LEB128/ZigZag hardware leaf suite onto `base` if `rt-mod` includes any LEB128 core routine.
+xa_rt_ffi_bmi2_maybe_append(Base, RtMod) ->
+    case al_truthy(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(RtMod))) of
+        true -> xa_append_fast(Base, xa_rt_ffi_bmi2_x64_ir());
+        false -> Base
+    end.
+
+%% Emit the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaf suite as an xa-asm IR list.
+xa_rt_ffi_bmi2_x64_ir() ->
+    lists:reverse(begin
+    _Th1 = nil,
+    _Th2 = xa_rt_ffi_bmi2_probe_onto(_Th1),
+    _Th3 = xa_rt_ffi_bmi2_dec_arr_onto(_Th2),
+    _Th4 = xa_rt_ffi_bmi2_dec_one_onto(_Th3),
+    _Th5 = xa_rt_ffi_bmi2_enc_arr_onto(_Th4),
+    xa_rt_ffi_bmi2_enc_one_onto(_Th5)
+end).
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -2296,6 +2781,16 @@ al_car(_) -> nil.
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
 
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

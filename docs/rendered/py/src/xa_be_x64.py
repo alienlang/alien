@@ -380,7 +380,16 @@ def xa_be_x64_ffi_nogc_p(nm):
                                                                                             al_equal(nm, "rt_ffi_write_leb128") or
                                                                                             (
                                                                                                 al_equal(nm, "rt_ffi_write_zigzag") or
-                                                                                                (al_equal(nm, "rt_ffi_write_zigzag_from") or al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                                                                (
+                                                                                                    al_equal(nm, "rt_ffi_write_zigzag_from") or
+                                                                                                    (
+                                                                                                        al_equal(nm, "rt_ffi_write_zigzag_array") or
+                                                                                                        (
+                                                                                                            al_equal(nm, "rt_ffi_bmi2_probe") or
+                                                                                                            (al_equal(nm, "rt_ffi_leb128_dec_bmi2") or al_equal(nm, "rt_ffi_leb128_enc_bmi2"))
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
                                                                                             )
                                                                                         )
                                                                                     )
@@ -1076,7 +1085,8 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_fbip_reverse") or
             al_equal(rt_name, "rt_ffi_alloc_buf") or
             al_equal(rt_name, "rt_ffi_state_set") or
-            al_equal(rt_name, "rt_ffi_secret_alloc")):
+            al_equal(rt_name, "rt_ffi_secret_alloc") or
+            al_equal(rt_name, "rt_ffi_bmi2_probe")):
             return 1
         elif (al_equal(rt_name, "rt_ffi_free_buf") or al_equal(rt_name, "rt_ffi_zeroize")):
             return 2
@@ -1084,6 +1094,8 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_fbip_map_put") or
             al_equal(rt_name, "rt_fbip_ffi_read_f64_vec_into")):
             return 3
+        elif (al_equal(rt_name, "rt_ffi_leb128_dec_bmi2") or al_equal(rt_name, "rt_ffi_leb128_enc_bmi2")):
+            return 5
         else:
             return -1
     elif al_equal(__xar_case_k, 105):

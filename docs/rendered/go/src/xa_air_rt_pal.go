@@ -198,6 +198,7 @@ func xaAirRtPalData() any {
 			"string",
 			"FFI: ffi-state-get/set requires main thread\n",
 		},
+		[]any{alSym("data"), "rt_d_ffi_bmi2_flags", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
 		[]any{
 			alSym("data"),
 			"rt_d_pow10_16",

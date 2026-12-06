@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 32 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8748,6 +8748,87 @@ func xaAirRtPalFfiMemeqRoutines() any {
 						},
 					},
 					[]any{
+						alSym("if"),
+						[]any{alSym("u<="), alSym("n"), 32},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{alSym("p1"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("a1")}},
+								[]any{alSym("p2"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("a2")}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("u<="), alSym("n"), 16},
+								[]any{
+									alSym("ret"),
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("=="),
+											[]any{
+												alSym("or"),
+												[]any{
+													alSym("xor"),
+													[]any{alSym("load"), alSym("i64"), alSym("p1"), 0},
+													[]any{alSym("load"), alSym("i64"), alSym("p2"), 0},
+												},
+												[]any{
+													alSym("xor"),
+													[]any{alSym("load"), alSym("i64"), alSym("p1"), []any{alSym("-"), alSym("n"), 8}},
+													[]any{alSym("load"), alSym("i64"), alSym("p2"), []any{alSym("-"), alSym("n"), 8}},
+												},
+											},
+											0,
+										},
+										[]any{alSym("true")},
+										[]any{nil},
+									},
+								},
+								[]any{
+									alSym("ret"),
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("=="),
+											[]any{
+												alSym("or"),
+												[]any{
+													alSym("or"),
+													[]any{
+														alSym("xor"),
+														[]any{alSym("load"), alSym("i64"), alSym("p1"), 0},
+														[]any{alSym("load"), alSym("i64"), alSym("p2"), 0},
+													},
+													[]any{
+														alSym("xor"),
+														[]any{alSym("load"), alSym("i64"), alSym("p1"), 8},
+														[]any{alSym("load"), alSym("i64"), alSym("p2"), 8},
+													},
+												},
+												[]any{
+													alSym("or"),
+													[]any{
+														alSym("xor"),
+														[]any{alSym("load"), alSym("i64"), alSym("p1"), []any{alSym("-"), alSym("n"), 16}},
+														[]any{alSym("load"), alSym("i64"), alSym("p2"), []any{alSym("-"), alSym("n"), 16}},
+													},
+													[]any{
+														alSym("xor"),
+														[]any{alSym("load"), alSym("i64"), alSym("p1"), []any{alSym("-"), alSym("n"), 8}},
+														[]any{alSym("load"), alSym("i64"), alSym("p2"), []any{alSym("-"), alSym("n"), 8}},
+													},
+												},
+											},
+											0,
+										},
+										[]any{alSym("true")},
+										[]any{nil},
+									},
+								},
+							},
+						},
+					},
+					[]any{
 						alSym("tailcall"),
 						"rt_w1d_eq_bytes_val",
 						alSym("a1"),
@@ -8757,6 +8838,51 @@ func xaAirRtPalFfiMemeqRoutines() any {
 					},
 				},
 			},
+		},
+	}
+}
+
+// Portable stubs for the x86-64 BMI1/BMI2 LEB128/ZigZag hardware leaves on non-x86-64-SysV targets.
+func xaAirRtPalFfiBmi2Nonx64Stubs() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_bmi2_probe",
+			[]any{[]any{alSym("dummy"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), 2},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_leb128_dec_bmi2",
+			[]any{
+				[]any{alSym("s"), alSym("i64")},
+				[]any{alSym("pos"), alSym("i64")},
+				[]any{alSym("end"), alSym("i64")},
+				[]any{alSym("dst"), alSym("i64")},
+				[]any{alSym("mc"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_leb128_enc_bmi2",
+			[]any{
+				[]any{alSym("src"), alSym("i64")},
+				[]any{alSym("mc"), alSym("i64")},
+				[]any{alSym("out"), alSym("i64")},
+				[]any{alSym("pos"), alSym("i64")},
+				[]any{alSym("cap"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
 		},
 	}
 }
@@ -8778,6 +8904,39 @@ func xaAirRtPalFfiLeb128ReadRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("fp"),
+						alSym("ptr"),
+						[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+					},
+					[]any{alSym("bf"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("fp"), 0}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("set!"), alSym("bf"), []any{alSym("call"), "rt_ffi_bmi2_probe", 0}},
+						[]any{alSym("store"), alSym("i64"), alSym("fp"), 0, alSym("bf")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 1},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_dec_bmi2",
+						alSym("s"),
+						alSym("pos"),
+						alSym("end"),
+						alSym("out"),
+						[]any{alSym("if"), []any{alSym("=="), alSym("zz"), 0}, -1, -2},
+					},
+				},
+			},
 			[]any{
 				alSym("if"),
 				[]any{alSym(">="), alSym("pos"), alSym("end")},
@@ -9135,6 +9294,28 @@ func xaAirRtPalFfiLeb128ReadRoutines() any {
 					},
 				},
 				[]any{
+					alSym("if"),
+					[]any{
+						alSym("=="),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+							0,
+						},
+						1,
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_dec_bmi2",
+						[]any{alSym("shr"), alSym("ws"), 3},
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("we"), 3},
+						[]any{alSym("+"), []any{alSym("shr"), alSym("wo"), 3}, []any{alSym("sar"), alSym("wf"), 3}},
+						-1,
+					},
+				},
+				[]any{
 					alSym("tailcall"),
 					"rt_ffi_read_leb128_core",
 					[]any{alSym("shr"), alSym("ws"), 3},
@@ -9207,6 +9388,28 @@ func xaAirRtPalFfiLeb128ReadRoutines() any {
 					},
 				},
 				[]any{
+					alSym("if"),
+					[]any{
+						alSym("=="),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+							0,
+						},
+						1,
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_dec_bmi2",
+						[]any{alSym("shr"), alSym("ws"), 3},
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("we"), 3},
+						[]any{alSym("+"), []any{alSym("shr"), alSym("wo"), 3}, []any{alSym("sar"), alSym("wf"), 3}},
+						-2,
+					},
+				},
+				[]any{
 					alSym("tailcall"),
 					"rt_ffi_read_leb128_core",
 					[]any{alSym("shr"), alSym("ws"), 3},
@@ -9236,6 +9439,39 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("fp"),
+						alSym("ptr"),
+						[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+					},
+					[]any{alSym("bf"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("fp"), 0}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("set!"), alSym("bf"), []any{alSym("call"), "rt_ffi_bmi2_probe", 0}},
+						[]any{alSym("store"), alSym("i64"), alSym("fp"), 0, alSym("bf")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 1},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_enc_bmi2",
+						alSym("u"),
+						-1,
+						alSym("out"),
+						alSym("pos"),
+						alSym("cap"),
+					},
+				},
+			},
 			[]any{
 				alSym("if"),
 				[]any{alSym(">="), alSym("pos"), alSym("cap")},
@@ -9481,6 +9717,28 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 					},
 				},
 				[]any{
+					alSym("if"),
+					[]any{
+						alSym("=="),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+							0,
+						},
+						1,
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_enc_bmi2",
+						[]any{alSym("shr"), alSym("wv"), 3},
+						-1,
+						[]any{alSym("shr"), alSym("wo"), 3},
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("wc"), 3},
+					},
+				},
+				[]any{
 					alSym("tailcall"),
 					"rt_ffi_write_leb128_core",
 					[]any{alSym("shr"), alSym("wo"), 3},
@@ -9549,6 +9807,28 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 				[]any{
 					alSym("let"),
 					[]any{[]any{alSym("v"), alSym("i64"), []any{alSym("sar"), alSym("wv"), 3}}},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+								0,
+							},
+							1,
+						},
+						[]any{
+							alSym("tailcall"),
+							"rt_ffi_leb128_enc_bmi2",
+							alSym("v"),
+							-2,
+							[]any{alSym("shr"), alSym("wo"), 3},
+							[]any{alSym("shr"), alSym("wp"), 3},
+							[]any{alSym("shr"), alSym("wc"), 3},
+						},
+					},
 					[]any{
 						alSym("tailcall"),
 						"rt_ffi_write_leb128_core",
@@ -9724,6 +10004,28 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 						},
 					},
 					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+								0,
+							},
+							1,
+						},
+						[]any{
+							alSym("tailcall"),
+							"rt_ffi_leb128_enc_bmi2",
+							alSym("v"),
+							-2,
+							[]any{alSym("shr"), alSym("wo"), 3},
+							[]any{alSym("shr"), alSym("wp"), 3},
+							[]any{alSym("shr"), alSym("wc"), 3},
+						},
+					},
+					[]any{
 						alSym("tailcall"),
 						"rt_ffi_write_leb128_core",
 						[]any{alSym("shr"), alSym("wo"), 3},
@@ -9737,10 +10039,10 @@ func xaAirRtPalFfiLeb128WriteRoutines() any {
 	}
 }
 
-// Bulk frameless non-overlapping ZigZag LEB128 array decoder/encoder (`ffi-read-zigzag-array`, `ffi-write-zigzag-array`).
+// Bulk frameless non-overlapping ZigZag LEB128 array decoder (`ffi-read-zigzag-array`).
 // Source and destination buffers must not overlap (same contract as `ffi-memcpy` / `ffi-copy-at`).
 // local
-func xaAirRtPalFfiLeb128ArrayRoutines() any {
+func xaAirRtPalFfiLeb128ReadArrayRoutines() any {
 	return []any{
 		[]any{
 			alSym("routine"),
@@ -9755,6 +10057,39 @@ func xaAirRtPalFfiLeb128ArrayRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("fp"),
+						alSym("ptr"),
+						[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+					},
+					[]any{alSym("bf"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("fp"), 0}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("set!"), alSym("bf"), []any{alSym("call"), "rt_ffi_bmi2_probe", 0}},
+						[]any{alSym("store"), alSym("i64"), alSym("fp"), 0, alSym("bf")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 1},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_dec_bmi2",
+						alSym("s"),
+						alSym("pos"),
+						alSym("end"),
+						alSym("dst"),
+						alSym("cnt"),
+					},
+				},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -10169,6 +10504,28 @@ func xaAirRtPalFfiLeb128ArrayRoutines() any {
 					},
 				},
 				[]any{
+					alSym("if"),
+					[]any{
+						alSym("=="),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+							0,
+						},
+						1,
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_dec_bmi2",
+						[]any{alSym("shr"), alSym("ws"), 3},
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("we"), 3},
+						[]any{alSym("shr"), alSym("wd"), 3},
+						[]any{alSym("shr"), alSym("wc"), 3},
+					},
+				},
+				[]any{
 					alSym("tailcall"),
 					"rt_ffi_read_zigzag_arr_core",
 					[]any{alSym("shr"), alSym("ws"), 3},
@@ -10179,6 +10536,13 @@ func xaAirRtPalFfiLeb128ArrayRoutines() any {
 				},
 			},
 		},
+	}
+}
+
+// Bulk frameless non-overlapping ZigZag LEB128 array encoder (`ffi-write-zigzag-array`).
+// local
+func xaAirRtPalFfiLeb128WriteArrayRoutines() any {
+	return []any{
 		[]any{
 			alSym("routine"),
 			"rt_ffi_write_zigzag_arr_core",
@@ -10192,6 +10556,39 @@ func xaAirRtPalFfiLeb128ArrayRoutines() any {
 			alSym("->"),
 			[]any{alSym("val")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{
+						alSym("fp"),
+						alSym("ptr"),
+						[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+					},
+					[]any{alSym("bf"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("fp"), 0}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("set!"), alSym("bf"), []any{alSym("call"), "rt_ffi_bmi2_probe", 0}},
+						[]any{alSym("store"), alSym("i64"), alSym("fp"), 0, alSym("bf")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("bf"), 1},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_enc_bmi2",
+						alSym("src"),
+						alSym("cnt"),
+						alSym("out"),
+						alSym("pos"),
+						alSym("cap"),
+					},
+				},
+			},
 			[]any{
 				alSym("let"),
 				[]any{
@@ -10436,6 +10833,28 @@ func xaAirRtPalFfiLeb128ArrayRoutines() any {
 						alSym("ov"),
 						alSym("pv"),
 						alSym("capv"),
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("=="),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_ffi_bmi2_flags"}}},
+							0,
+						},
+						1,
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_ffi_leb128_enc_bmi2",
+						[]any{alSym("shr"), alSym("ws"), 3},
+						[]any{alSym("shr"), alSym("wc"), 3},
+						[]any{alSym("shr"), alSym("wo"), 3},
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("wcap"), 3},
 					},
 				},
 				[]any{
@@ -11179,15 +11598,16 @@ func xaAirRtPalFfiScanRoutines() any {
 			},
 		},
 		func() any {
-			__th_1 := xaAirRtPalFfiLeb128ArrayRoutines()
-			__th_2 := xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_1)
-			__th_3 := xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_2)
-			__th_4 := xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_3)
-			__th_5 := xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_4)
-			__th_6 := xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_5)
-			__th_7 := xaAppendFast(xaAirRtPalFfiJsonLong(), __th_6)
-			__th_8 := xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_7)
-			return xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_8)
+			__th_1 := xaAirRtPalFfiLeb128WriteArrayRoutines()
+			__th_2 := xaAppendFast(xaAirRtPalFfiLeb128ReadArrayRoutines(), __th_1)
+			__th_3 := xaAppendFast(xaAirRtPalFfiLeb128WriteRoutines(), __th_2)
+			__th_4 := xaAppendFast(xaAirRtPalFfiLeb128ReadRoutines(), __th_3)
+			__th_5 := xaAppendFast(xaAirRtPalFfiMemeqRoutines(), __th_4)
+			__th_6 := xaAppendFast(xaAirRtPalFfiParseI64Routines(), __th_5)
+			__th_7 := xaAppendFast(xaAirRtPalFfiParseF64Routines(), __th_6)
+			__th_8 := xaAppendFast(xaAirRtPalFfiJsonLong(), __th_7)
+			__th_9 := xaAppendFast(xaAirRtPalFfiJsonEntry(), __th_8)
+			return xaAppendFast(xaAirRtPalFfiScanSlowRoutines(), __th_9)
 		}(),
 	)
 }
