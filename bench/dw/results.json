@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "source": "bench/dw/ (commit 27e0404e)",
+    "platform": "Linux x86-64 (AMD EPYC Genoa, cores 0-7)",
+    "rows": 1000000,
+    "metric": "p50_ms",
+    "checksum_parity_verified": true,
+    "lean4_optimizer_proofs": 43
+  },
+  "workloads": {
+    "q1_scan_agg_t1": {
+      "label": "Filtered Scan & Agg (Q1, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 0.67,
+        "duckdb": 1.31,
+        "polars": 1.54,
+        "datafusion": 3.64,
+        "sqlite": 37.85
+      }
+    },
+    "q1_scan_agg_t8": {
+      "label": "Filtered Scan & Agg (Q1, T=8)",
+      "threads": 8,
+      "unit": "ms",
+      "results": {
+        "aliendw": 0.16,
+        "polars": 0.81,
+        "duckdb": 1.12,
+        "datafusion": 2.42
+      }
+    },
+    "q2_lowcard_group_t1": {
+      "label": "Low-Card Group-By (Q2, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 4.85,
+        "datafusion": 4.86,
+        "duckdb": 5.32,
+        "polars": 6.67
+      }
+    },
+    "q2_lowcard_group_t8": {
+      "label": "Low-Card Group-By (Q2, T=8)",
+      "threads": 8,
+      "unit": "ms",
+      "results": {
+        "aliendw": 0.66,
+        "duckdb": 1.72,
+        "polars": 2.17,
+        "datafusion": 2.35
+      }
+    },
+    "q3_highcard_topn_t1": {
+      "label": "High-Card Top-20 Group-By (Q3, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 5.0,
+        "datafusion": 10.33,
+        "duckdb": 10.76,
+        "polars": 23.09
+      }
+    },
+    "q3_highcard_topn_t8": {
+      "label": "High-Card Top-20 Group-By (Q3, T=8)",
+      "threads": 8,
+      "unit": "ms",
+      "results": {
+        "aliendw": 1.61,
+        "duckdb": 5.1,
+        "datafusion": 6.22,
+        "polars": 8.05
+      }
+    },
+    "q4_hash_join_t1": {
+      "label": "Star-Schema Hash Join (Q4, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 3.23,
+        "duckdb": 4.56,
+        "datafusion": 4.82,
+        "polars": 10.9
+      }
+    },
+    "q4_hash_join_t8": {
+      "label": "Star-Schema Hash Join (Q4, T=8)",
+      "threads": 8,
+      "unit": "ms",
+      "results": {
+        "aliendw": 0.65,
+        "duckdb": 3.03,
+        "datafusion": 3.96,
+        "polars": 4.81
+      }
+    },
+    "q5_str_filter_group_t1": {
+      "label": "String Filter & Group (Q5, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 2.87,
+        "datafusion": 9.77,
+        "duckdb": 16.3,
+        "polars": 31.06,
+        "sqlite": 115.8
+      }
+    },
+    "q6_asof_join_t1": {
+      "label": "Point-in-Time ASOF Join (Q6, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 17.16,
+        "polars": 49.46,
+        "duckdb": 187.69
+      }
+    },
+    "q7_alndw1_mmap_q1": {
+      "label": "ALNDW1 mmap File Scan (Q7, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw_mmap": 3.55,
+        "duckdb_parquet": 5.38,
+        "datafusion_parquet": 7.47,
+        "duckdb_file": 18.75
+      }
+    },
+    "q9_nullable_group_t1": {
+      "label": "Nullable Group-By (Q9, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 7.69,
+        "duckdb": 7.99,
+        "datafusion": 9.89,
+        "polars": 10.32,
+        "sqlite": 262.17
+      }
+    },
+    "q10_raw_prefix_t1": {
+      "label": "Raw Prefix Filter & Agg (Q10, T=1)",
+      "threads": 1,
+      "unit": "ms",
+      "results": {
+        "aliendw": 2.25,
+        "datafusion": 2.48,
+        "polars": 6.14,
+        "duckdb": 9.97,
+        "sqlite": 54.55
+      }
+    }
+  }
+}
