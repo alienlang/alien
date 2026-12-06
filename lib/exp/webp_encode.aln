@@ -1,0 +1,259 @@
+;;; VP8L writer: complete canonical trees, short-distance LZ77 and optional lossless color indexing.
+
+(module exp.webp_encode
+  (export encode)
+  (import result :as res)
+  (import exp.image :as img)
+  (import exp.image_codec :as c)
+  (import exp.webp_pixels :as p)
+  (import exp.webp_transform :as tr)
+
+  ;; Optional exact palette in insertion order, plus one byte index per original pixel.
+  (struct Palette (count i64) (colors i32-vec) (indices u8-vec))
+
+  ;; A raster to encode, with singleton channels elided from the pixel stream.
+  (struct Stream (pixels i32-vec) (count i64) (width i64) (r i64) (b i64) (a i64))
+
+  ;; Writes up to 24 LSB-first bits into a validated header buffer span.
+  (def- bits ((out !u8-vec) (p i64) (word i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) out
+      (let* ((o (fxshr p 3)) (k (fxand p 7)) (room (fx- 8 k)) (take (if (fx< n room) n room))
+             (v (fxand word (fx- (fxshl 1 take) 1))))
+        (bits (u8-vec-set out o (fxor (u8-vec-ref out o) (fxshl v k))) (fx+ p take) (fxshr word take) (fx- n take)))))
+
+  ;; Reverses n bits for building the 256-entry byte-reversal lookup table.
+  (def- reverse-bits ((v i64) (n i64) (acc i64)) -> i64
+    (if (fx= n 0) acc (reverse-bits (fxshr v 1) (fx- n 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+  ;; Builds the 256-entry 8-bit reversal LUT once per encoded image.
+  (def- make-rev8 ((i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i 256) out (make-rev8 (fx+ i 1) (u8-vec-set out i (reverse-bits i 8 0)))))
+
+  ;; Reverses a 9-bit canonical green/length code in [232..279] via the 8-bit LUT.
+  (def- rev9 ((rev u8-vec) (v i64)) -> i64
+    (let ((c (fx+ v 232))) (fxor (fxshl (fxand c 1) 8) (u8-vec-ref rev (fxshr c 1)))))
+
+  ;; Writes a compact simple singleton code whose only symbol consumes zero payload bits.
+  (def- simple ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (fx< v 2) (bits out p (fxor 1 (fxshl v 3)) 4) (bits out p (fxor 5 (fxshl v 3)) 11)))
+
+  ;; Bits consumed by a channel's code header (normal all-eight tree or simple singleton).
+  (def- channel-header-bits ((v i64)) -> i64
+    (cond ((fx< v 0) 42) ((fx< v 2) 4) (t 11)))
+
+  ;; Writes a normal canonical channel code whose 256 symbols all have length eight.
+  (def- channel-header ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (fx>= v 0) (simple out p v)
+      (bits (bits out p 16 5) (fx+ p 38) 1 3)))
+
+  ;; Emits the green alphabet with 232 length-eight symbols followed by 48 length-nine symbols.
+  (def- green-header ((out !u8-vec) (p i64)) -> !u8-vec
+    (let* (((s1 !u8-vec) (bits out p 18 5))
+           ((s2 !u8-vec) (bits s1 (fx+ p 38) 9 6)))
+      (green-long s2 (fx+ p 277) 48)))
+
+  ;; Fills the final 48 CL tokens (1 = length nine), leaving the preceding length-eight tokens zero.
+  (def- green-long ((out !u8-vec) (p i64) (n i64)) -> !u8-vec
+    (if (fx= n 0) out (green-long (bits out p 255 8) (fx+ p 8) (fx- n 8))))
+
+  ;; Counts up to 4096 matching pixels against one selected, possibly overlapping, prior position.
+  (def- run ((src i32-vec) (i i64) (j i64) (n i64) (k i64)) -> i64
+    (if (or (fx= k n) (not (fx= (i32-vec-ref src i) (i32-vec-ref src j)))) k
+      (run src (fx+ i 1) (fx+ j 1) n (fx+ k 1))))
+
+  ;; Width of the highest set bit of a positive, bounded integer.
+  (def- high-bit ((n i64) (i i64)) -> i64
+    (if (fx< n 2) i (high-bit (fxshr n 1) (fx+ i 1))))
+
+  ;; Flushes remaining partial bits into the output strbuf, enforcing the byte cap.
+  (def- finish-bits ((out !strbuf) (written i64) (cap i64) (bb i64) (nb i64)) -> str
+    (cond
+      ((fx<= nb 0) (strbuf-to-str out))
+      ((fx>= written cap) "")
+      (t (finish-bits (strbuf-push-byte! out (fxand bb 255)) (fx+ written 1) cap (fxshr bb 8) (fx- nb 8)))))
+
+  ;; Single self-tail-recursive token emitter: picks LZ77 matches or emits literal channels inline
+  ;; without cross-function tail-call shuffles.
+  (def- tokens ((out !strbuf) (written i64) (cap i64) (bb i64) (nb i64) (src i32-vec) (cnt i64) (w i64)
+                (sr i64) (sb i64) (sa i64) (rev u8-vec) (i i64)) -> str
+    (if (fx= i cnt) (finish-bits out written cap bb nb)
+      (let* ((left (fx- cnt i)) (max-run (if (fx> left 4096) 4096 left))
+             (a (if (fx> i 0) (run src i (fx- i 1) max-run 0) 0))
+             (b (if (and (fx>= i w) (fx< a max-run)) (run src i (fx- i w) max-run 0) 0)))
+        (if (or (fx>= a 3) (fx>= b 3))
+          (let* ((rn (if (fx>= a b) a b)) (v (fx- rn 1)) (log (high-bit v 0))
+                 (extra (if (fx< rn 5) 0 (fx- log 1)))
+                 (sym0 (if (fx< rn 5) v (fx+ (fxshl log 1) (fxand (fxshr v extra) 1))))
+                 (w1 (fxor bb (fxshl (rev9 rev (fx+ 256 sym0)) nb))) (nb1 (fx+ nb 9))
+                 (w2 (fxor w1 (fxshl (fxand v (fx- (fxshl 1 extra) 1)) nb1))) (nb2 (fx+ nb1 extra))
+                 (w3 (fxor w2 (fxshl (if (fx>= a b) 1 0) nb2))) (nb3 (fx+ nb2 1)))
+            (if (fx>= nb3 32)
+              (if (fx> (fx+ written 4) cap) ""
+                (tokens (strbuf-push-u32! out w3) (fx+ written 4) cap (fxshr w3 32) (fx- nb3 32)
+                        src cnt w sr sb sa rev (fx+ i rn)))
+              (tokens out written cap w3 nb3 src cnt w sr sb sa rev (fx+ i rn))))
+          (let* ((px (i32-vec-ref src i)) (g (fxand (fxshr px 8) 255))
+                 (gb (if (fx< g 232) (u8-vec-ref rev g) (rev9 rev g)))
+                 (gn (if (fx< g 232) 8 9))
+                 (w0 (fxor bb (fxshl gb nb))) (n0 (fx+ nb gn))
+                 (w1 (if (fx< sr 0) (fxor w0 (fxshl (u8-vec-ref rev (fxand (fxshr px 16) 255)) n0)) w0))
+                 (n1 (if (fx< sr 0) (fx+ n0 8) n0)))
+            (if (fx>= n1 32)
+              (if (fx> (fx+ written 4) cap) ""
+                (let* (((o1 !strbuf) (strbuf-push-u32! out w1)) (wr1 (fx+ written 4))
+                       (b1 (fxshr w1 32)) (m1 (fx- n1 32))
+                       (w2 (if (fx< sb 0) (fxor b1 (fxshl (u8-vec-ref rev (fxand px 255)) m1)) b1))
+                       (n2 (if (fx< sb 0) (fx+ m1 8) m1))
+                       (w3 (if (fx< sa 0) (fxor w2 (fxshl (u8-vec-ref rev (fxand (fxshr px 24) 255)) n2)) w2))
+                       (n3 (if (fx< sa 0) (fx+ n2 8) n2)))
+                  (if (fx>= n3 32)
+                    (if (fx> (fx+ wr1 4) cap) ""
+                      (tokens (strbuf-push-u32! o1 w3) (fx+ wr1 4) cap (fxshr w3 32) (fx- n3 32)
+                              src cnt w sr sb sa rev (fx+ i 1)))
+                    (tokens o1 wr1 cap w3 n3 src cnt w sr sb sa rev (fx+ i 1)))))
+              (let* ((w2 (if (fx< sb 0) (fxor w1 (fxshl (u8-vec-ref rev (fxand px 255)) n1)) w1))
+                     (n2 (if (fx< sb 0) (fx+ n1 8) n1))
+                     (w3 (if (fx< sa 0) (fxor w2 (fxshl (u8-vec-ref rev (fxand (fxshr px 24) 255)) n2)) w2))
+                     (n3 (if (fx< sa 0) (fx+ n2 8) n2)))
+                (if (fx>= n3 32)
+                  (if (fx> (fx+ written 4) cap) ""
+                    (tokens (strbuf-push-u32! out w3) (fx+ written 4) cap (fxshr w3 32) (fx- n3 32)
+                            src cnt w sr sb sa rev (fx+ i 1)))
+                  (tokens out written cap w3 n3 src cnt w sr sb sa rev (fx+ i 1))))))))))
+
+  ;; Scans for constant literal channels using a single OR of all differences to pixel zero.
+  (def- varying ((src i32-vec) (first i64) (i i64) (n i64) (diff i64)) -> i64
+    (if (fx= i n) diff (varying src first (fx+ i 1) n (fxor diff (fxxor (i32-vec-ref src i) first)))))
+
+  ;; Constructs the fixed entropy model from a nonempty pixel buffer.
+  (def- stream ((src i32-vec) (w i64) (n i64)) -> Stream
+    (let* ((first (i32-vec-ref src 0)) (diff (varying src first 1 n 0)))
+      (make-stream src n w (if (fx= (p/red diff) 0) (p/red first) -1)
+                   (if (fx= (p/blue diff) 0) (p/blue first) -1) (if (fx= (p/alpha diff) 0) (p/alpha first) -1))))
+
+  ;; Main image stream header: writes trees into the small header buffer, then streams tokens into strbuf.
+  (def- main-stream ((hdr !u8-vec) (bit0 i64) (cap i64) (in Stream) (rev u8-vec)) -> str
+    (let* ((g (fx+ bit0 2)) (r (fx+ g 325)) (b (fx+ r (channel-header-bits (stream-r in))))
+           (a (fx+ b (channel-header-bits (stream-b in)))) (d (fx+ a (channel-header-bits (stream-a in))))
+           (next (fx+ d 12)) (full (fxshr next 3)) (rem (fxand next 7)))
+      (if (or (fx> (p/ceil-shift next 3) cap) (fx>= full 1535)) ""
+        (let* (((s1 !u8-vec) (green-header hdr g))
+               ((s2 !u8-vec) (channel-header s1 r (stream-r in)))
+               ((s3 !u8-vec) (channel-header s2 b (stream-b in)))
+               ((s4 !u8-vec) (channel-header s3 a (stream-a in)))
+               (done (bits s4 d 19 12))
+               (bb (if (fx= rem 0) 0 (fxand (u8-vec-ref done full) (fx- (fxshl 1 rem) 1))))
+               (est (fx+ full (fx+ (fxshl (stream-count in) 2) 64)))
+               (init-sz (if (fx< cap est) cap est))
+               ((sb !strbuf) (strbuf-push-str! (strbuf-new init-sz) (bytes-from-tvec done 0 full))))
+          (tokens sb full cap bb rem (stream-pixels in) (stream-count in) (stream-width in)
+                  (stream-r in) (stream-b in) (stream-a in) rev 0)))))
+
+  ;; Fills a compact exact hash table; no search exceeds the fixed 512 slots at load <= 50%.
+  (def- palette-probe ((src i32-vec) (i i64) (n i64) (v i64) (slot i64) (dict !i64-vec)
+                       (colors !i32-vec) (indices !u8-vec) (count i64)) -> Palette
+    (let ((entry (i64-vec-ref dict slot)))
+      (cond
+        ((fx= entry 0)
+         (if (fx= count 256) (make-palette 0 colors indices)
+           (palette-loop src (fx+ i 1) n
+                         (i64-vec-set dict slot (fxor (fxshl (fxand v 4294967295) 9) (fx+ count 1)))
+                         (i32-vec-set colors count v) (u8-vec-set indices i count) (fx+ count 1))))
+        ((fx= (fxshr entry 9) (fxand v 4294967295))
+         (palette-loop src (fx+ i 1) n dict colors (u8-vec-set indices i (fx- (fxand entry 511) 1)) count))
+        (t (palette-probe src i n v (fxand (fx+ slot 1) 511) dict colors indices count)))))
+
+  ;; Detects up to 256 distinct ARGB words, preserving RGB even at alpha zero.
+  (def- palette-loop ((src i32-vec) (i i64) (n i64) (dict !i64-vec) (colors !i32-vec) (indices !u8-vec)
+                      (count i64)) -> Palette
+    (if (fx= i n) (make-palette count colors indices)
+      (let* ((v (i32-vec-ref src i)) (x (fxxor (fxand v 65535) (fxand (fxshr v 16) 65535))))
+        (palette-probe src i n v (fxand (fxshr (fx* x 40503) 11) 511) dict colors indices count))))
+
+  ;; Packs palette indices into the green byte, restarting at every row boundary.
+  (def- bundle ((src u8-vec) (w i64) (h i64) (ppb i64) (bpp i64) (x i64) (y i64) (i i64) (k i64)
+                (acc i64) (out !i32-vec)) -> i32-vec
+    (cond ((fx= y h) out)
+          ((or (fx= k ppb) (and (fx= x w) (fx> k 0)))
+           (bundle src w h ppb bpp x y (fx+ i 1) 0 0 (i32-vec-set out i (p/signed32-pixel (p/pack-argb 255 0 acc 0)))))
+          ((fx= x w) (bundle src w h ppb bpp 0 (fx+ y 1) i 0 0 out))
+          (t (let ((v (u8-vec-ref src (fx+ (fx* y w) x))))
+               (bundle src w h ppb bpp (fx+ x 1) y i (fx+ k 1) (fxor acc (fxshl v (fx* k bpp))) out)))))
+
+  ;; Writes a palette sub-image with implicit fixed eight-bit channel codes and no cache or matches.
+  (def- palette-literals ((colors i32-vec) (n i64) (i i64) (prev i64) (p0 i64) (rev u8-vec) (out !u8-vec)) -> !u8-vec
+    (if (fx= i n) out
+      (let* ((v (i32-vec-ref colors i)) (d (p/subtract-components (fxand v 4294967295) (fxand prev 4294967295)))
+             ((s1 !u8-vec) (bits out p0 (u8-vec-ref rev (p/green d)) 8))
+             ((s2 !u8-vec) (bits s1 (fx+ p0 8) (u8-vec-ref rev (p/red d)) 8))
+             ((s3 !u8-vec) (bits s2 (fx+ p0 16) (u8-vec-ref rev (p/blue d)) 8)))
+        (palette-literals colors n (fx+ i 1) v (fx+ p0 32) rev (bits s3 (fx+ p0 24) (u8-vec-ref rev (p/alpha d)) 8)))))
+
+  ;; Emits a bounded palette sub-image, then the packed main raster.
+  (def- palette-stream ((hdr !u8-vec) (cap i64) (pal Palette) (w i64) (height i64) (rev u8-vec)) -> str
+    (let* ((n (palette-count pal)) (shift (tr/bundle-bits n)) (pw (p/ceil-shift w shift))
+           (pos 231) (start (fx+ pos 4)) (next (fx+ start (fx* n 32))))
+      (if (fx>= (p/ceil-shift next 3) cap) ""
+        (let* (((s0 !u8-vec) (bits hdr 40 (fxor 7 (fxshl (fx- n 1) 3)) 11))
+               ((g !u8-vec) (bits (channel-header s0 52 -1) 93 (fxor 7 (fxshl 254 4)) 12))
+               ((s2 !u8-vec) (channel-header g 105 -1))
+               ((s3 !u8-vec) (channel-header s2 147 -1))
+               ((s4 !u8-vec) (channel-header s3 189 -1))
+               ((s5 !u8-vec) (simple s4 pos 0))
+               ((s6 !u8-vec) (palette-literals (palette-colors pal) n 0 0 start rev s5))
+               (pixels (bundle (palette-indices pal) w height (fxshl 1 shift) (fxshr 8 shift) 0 0 0 0 0
+                               (i32-vec-make (fx* pw height) 0))))
+          (main-stream s6 (fx+ next 1) cap (stream pixels pw (fx* pw height)) rev)))))
+
+  ;; Applies subtract-green to the packed pixels inline without cross-module calls.
+  (def- subtract-green ((src i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i n) out
+      (let* ((v (i32-vec-ref src i)) (g (fxand (fxshr v 8) 255))
+             (r (fxand (fx- (fxand (fxshr v 16) 255) g) 255))
+             (b (fxand (fx- (fxand v 255) g) 255))
+             (d (fxor (fxand v 4278255360) (fxor (fxshl r 16) b)))
+             (s (if (fx>= d 2147483648) (fx- d 4294967296) d)))
+        (subtract-green src (fx+ i 1) n (i32-vec-set out i s)))))
+
+  ;; Packs the 8-bit RGBA source into wire ARGB words via inline 32-bit loads.
+  (def- pack ((raw str) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i n) out
+      (let* ((v (bytes-u32-at raw (fxshl i 2)))
+             (argb (fxor (fxand v 4278255360) (fxor (fxshl (fxand v 255) 16) (fxand (fxshr v 16) 255))))
+             (s (if (fx>= argb 2147483648) (fx- argb 4294967296) argb)))
+        (pack raw (fx+ i 1) n (i32-vec-set out i s)))))
+
+  ;; Finds whether the alpha-used header hint should be set.
+  (def- alpha-used ((src i32-vec) (i i64) (n i64)) -> bool
+    (and (fx< i n) (or (not (fx= (p/alpha (i32-vec-ref src i)) 255)) (alpha-used src (fx+ i 1) n))))
+
+  ;; Emits a bounded VP8L payload, selecting exact palette only when enabled and available.
+  (def- payload ((src i32-vec) (w i64) (h i64) (n i64) (palette bool) (cap i64)) -> str
+    (let* ((rev (make-rev8 0 (u8-vec-make 256 0))) (hint (if (alpha-used src 0 n) 1 0))
+           ((s0 !u8-vec) (bits (u8-vec-make 1536 0) 0 47 8))
+           ((s1 !u8-vec) (bits (bits (bits s0 8 (fx- w 1) 14) 22 (fx- h 1) 14) 36 hint 1))
+           (pal (if palette (palette-loop src 0 n (i64-vec-make 512 0) (i32-vec-make 256 0) (u8-vec-make n 0) 0)
+                  (make-palette 0 (i32-vec-make 0 0) (u8-vec-make 0 0)))))
+      (if (fx= (palette-count pal) 0)
+        (main-stream (bits s1 40 5 4) 44 cap (stream (subtract-green src 0 n (i32-vec-make n 0)) w n) rev)
+        (palette-stream s1 cap pal w h rev))))
+
+  ;; Packages one VP8L chunk into RIFF, including its mandatory zero pad byte for odd lengths.
+  (def- riff ((s str) (n i64) (pad i64)) -> str
+    (let* (((out !strbuf) (strbuf-push-str! (strbuf-new (fx+ (fx+ n pad) 20)) "RIFF"))
+           ((s1 !strbuf) (strbuf-push-str! (c/push-u32le out (fx+ (fx+ n pad) 12)) "WEBPVP8L"))
+           ((s2 !strbuf) (strbuf-push-str! (c/push-u32le s1 n) s)))
+      (if (fx= pad 0) (strbuf-to-str s2) (strbuf-to-str (strbuf-push-byte! s2 0)))))
+
+  ;; Validates geometry and output allocation bounds before encoding a static WebP.
+  (def encode ((image img/Image) (palette bool) (lim c/CodecLimits)) -> (res/Result str str)
+    (let* ((w (img/image-width image)) (h (img/image-height image))
+           (cap (fx- (c/codeclimits-max-input lim) 21)))
+      (if (or (fx> w 16384) (fx> h 16384) (fx< cap 64)) (res/Err "webp: dimensions or output exceed limits")
+        (match (c/rgba8 image lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok rgba)
+           (let* ((n (fx* w h)) (raw (c/u8-string (img/image-bytes rgba)))
+                  (s (payload (pack raw 0 n (i32-vec-make n 0)) w h n palette cap)))
+             (if (fx= (len s) 0) (res/Err "webp: encoded output exceeds limits")
+               (res/Ok (riff s (len s) (fxand (len s) 1)))))))))))
