@@ -8,6 +8,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 
 - [Capability Legend](#capability-legend)
 - [Declaration Forms: Traits & Constrained Generics](#declaration-forms-traits--constrained-generics)
+- [Declaration Forms: Singleton Symbols, Length Variables & Refinements](#declaration-forms-singleton-symbols-length-variables--refinements)
 - [1. 1-Token Type-Directed Polymorphic Operations](#1-1-token-type-directed-polymorphic-operations)
 - [2. Core: Pairs, Lists, Exact Integers, Strings, Symbols, Predicates & I/O](#2-core-pairs-lists-exact-integers-strings-symbols-predicates--io)
 - [3. Immutable Collections](#3-immutable-collections)
@@ -85,6 +86,33 @@ Compile-time trait declarations, concrete implementations, and bounded generic f
 ```
 
 Numeric type annotations: `i64` (alias `fixnum`) admits only 61-bit fixnums, `int` admits every exact integer including arbitrary-precision BigInts, and `num` (alias `number`) admits any number including `f64`. Every `i64` is an `int`, so widening is free; narrowing is not, and an integer literal outside the signed 64-bit range only ever infers `int`. Use [`fixnump`](#predicates--equality-9) to narrow an `int` or `num` to `i64`. An explicit user `(type Num i64)`, `(struct Num ...)`, `(data Num ...)` or `(trait (Num a) ...)` shadows the builtin name cleanly, while `num` and `number` stay rejected as trait or generic type parameter names. See [Language Guide: Exact Numeric Types](language-guide.md#exact-numeric-types-int-num).
+
+---
+
+## Declaration Forms: Singleton Symbols, Length Variables & Refinements
+
+Three type-position forms that carry a value-level obligation rather than only a shape (see [Language Guide: Singleton Symbol Types](language-guide.md#singleton-symbol-types-ok--exhaustive-case), [Polymorphic Length-Indexed Vectors](language-guide.md#polymorphic-length-parameters-f64-vec-n) and [Refinement Type Aliases & Field Invariants](language-guide.md#refinement-type-aliases-type-with-a-binder) for full rules and rejection cases).
+
+| Form | Signature | Cap | Description |
+|---|---|---|---|
+| Singleton symbol type | `'ok`, `(or 'get 'post 'put 'delete)` | `pure` | A quoted symbol in type position admits that symbol and nothing else; the guard is `(and (symbolp x) (eq x 'ok))`. Legal in every type position and nestable in `(? T)`, `(list T)`, `(map K V)`, `(fn (A ...) R)` and the rest. Widens `'get <: (or 'get 'post) <: sym` and never narrows back. `'nil`, `'t` and non-symbol payloads are rejected. |
+| Exhaustive `case` | `(case m ((get) e1) ((post) e2) ...)` | `pure` | Over a scrutinee typed by a union of singletons, `case` is checked for coverage: a key outside the union, a duplicate key, and a missing member with no `t`/`else` arm are static errors. A `t`/`else` arm satisfies coverage. Keys are unevaluated datums, so they are written **bare** (`((get) e1)`, multi-key `((get post) e1)`); a quoted key is rejected. |
+| Length variable | `(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 ...)` | `pure` | A generic header parameter used in the length position of `(vec T N)` or of `(f64-vec N)` .. `(u8-vec N)` (and their `!` spellings). Parameters sharing one length variable must receive equal-length vectors, checked at entry; an undeclared length variable is rejected. Erased at run time. |
+| Refinement type | `(i64 p (and (>= p 1) (<= p 65535)))` | `pure` | A base type, a binder, and one or more predicates (implicit conjunction). Usable anonymously in a parameter, return or field type, or named by `(type Port (i64 p ...))`; refinements chain, as in `(type PrivPort (Port p (<= p 1023)))`. |
+| Refined field | `(struct Interval (lo i64) (hi (i64 h (>= h 0))))` | `pure` | A `struct` or `data` field invariant, enforced on the generated constructor and every `-with-` updater under [`--check-contracts`](cli-and-tooling.md) and proved under `--verify`. `vec-set` is statically rejected on any value whose static type is a declared `struct` or `data` type, or a union containing one, so the constructors and `<Struct>-with-<field>` updaters are the only way to build or change such a record. |
+
+```lisp
+(type Method (or 'get 'post 'put 'delete))
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+
+(struct Endpoint (host str) (port Port))
+
+(def idempotent ((m Method)) -> bool
+  (case m ((get) t) ((put) t) ((delete) t) ((post) nil)))
+
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64
+  (f64-vec-dot a b))
+```
 
 ---
 
@@ -217,12 +245,12 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic-operations) (or the explicit `vec-len`, `vec-ref`, `vec-set`, and `vec-get-or` builtins below) for flat vector and fixed-arity tuple length, indexed reads (including negative indices), and functional/FBIP updates.
 
-- **Length-indexed vectors (`(vec T N)`)**: A flat vector annotation may record a literal element count, as in `(def dot ((a (vec f64 4)) (b (vec f64 4))) -> f64 ...)`. The length is an annotation only (the runtime value is an ordinary flat `vec`), and it feeds the AIR `(len-of V)` fact that `-O2` bounds-check elimination consumes (see [Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n)).
+- **Length-indexed vectors (`(vec T N)`)**: A flat vector annotation may record an element count, as in `(def dot ((a (vec f64 4)) (b (vec f64 4))) -> f64 ...)`, either as a literal or as a length variable declared by a generic header, as in `(def (dot N) ((a (vec f64 N)) (b (vec f64 N))) -> f64 ...)`. The length is an annotation only (the runtime value is an ordinary flat `vec`), it is checked once in the function's entry block and produces no AIR fact today (`-O2` emits the same bounds checks as `-O1`), and parameters sharing one length variable are checked for equal length at entry (see [Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n) and [Polymorphic Length-Indexed Vectors](language-guide.md#polymorphic-length-parameters-f64-vec-n)).
 - **Fixed-arity heterogeneous tuples (`(tuple T1 T2 ...)`)**: Erased at runtime to a flat `vec` guarded by `tup:N` (`vecp` + `vec-len == N`). `(vec ...)` and `#(...)` check positional element types and exact arity; constant-index reads/writes (`vec-ref`, `at`, `vec-get-or`, `vec-set`, `put`, including negative indices) infer the exact slot type `Tk` and reject out-of-bounds indices at compile time (see [Language Guide: Fixed-Arity Heterogeneous Tuples](language-guide.md#fixed-arity-heterogeneous-tuples-tuple)).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`#(...)`](../src/xa_air_lower.aln#L5215) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
+| [`#(...)`](../src/xa_air_lower.aln#L5216) | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal whose elements are unevaluated quoted data (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements; also constructs fixed-arity `(tuple T1 T2 ...)`). |
 | [`vec`](../src/xa_air_rt_core_str.aln#L937) | `(vec x ...)` | `pure` | Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
 | [`vecp`](../src/xa_air_rt_core.aln#L955) | `(vecp x)` | `pure` | `t` iff `x` is a flat vector (narrows `(? T)` / `any`). |
 | [`vec-len`](../src/xa_air_rt_core_str.aln#L978) | `(vec-len v)` | `pure` | Number of elements in flat vector or tuple `v`. |
@@ -236,7 +264,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`map`](../src/xa_air_lower.aln#L3622) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). As a first-class value (`(apply map kvs)`, `(funcall map k v)`, or an argument to a higher-order function) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
+| [`map`](../src/xa_air_lower.aln#L3623) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). As a first-class value (`(apply map kvs)`, `(funcall map k v)`, or an argument to a higher-order function) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
 | [`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1514) | `(make-map)` | `pure` | Construct an empty HAMT map. |
 | [`map-get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1644) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). |
 | [`map-put`](../src/xa_air_rt_w1_data_hamt_b.aln#L809) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP on `(!map K V)`; explicit equivalent of `put`). |
@@ -300,7 +328,7 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 ## 4. Packed SIMD Vectors & Native IEEE-754 `f64`
 
-Every packed vector name also takes an optional literal length, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)`, annotating a statically known element count without changing the representation or the available operations (see [Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n)).
+Every packed vector name also takes an optional length, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)`, written as a literal or as a length parameter declared in a generic header, annotating a statically known or statically shared element count without changing the representation or the available operations (see [Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n) and [Polymorphic Length Parameters](language-guide.md#polymorphic-length-parameters-f64-vec-n)).
 
 All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L214) in-place updates on affine unique `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`). Runtime CPUID+XGETBV gates 256-bit AVX2+FMA3 kernels with SSE2 fallbacks on x86-64 (128-bit NEON on AArch64), and reductions over `>= 128 KB` vectors (`f64-vec-sum`/`-dot`, `f32-vec-sum`/`-dot`) use a fixed **4-chunk summation order**, so results are deterministic across core counts and the sandbox.
 
@@ -479,10 +507,10 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac.aln#L5985)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
+| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac.aln#L5852)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
 | [`pmap-vec`](../src/xa_air_rt_w2_par_pool.aln#L1632) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
 | [`pfold`](../src/xa_air_rt_w2_par_pool.aln#L1886) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
-| `future` ([`xa-mac-rw-future`](../src/xa_comp_mac.aln#L6000)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
+| `future` ([`xa-mac-rw-future`](../src/xa_comp_mac.aln#L5867)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
 | [`force`](../src/xa_air_rt_w2_par_pool.aln#L2256) | `(force fut)` | `pure` | Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments. |
 | [`futurep`](../src/xa_air_rt_w2_par_pool.aln#L2199) | `(futurep x)` | `pure` | `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`. |
 
@@ -499,7 +527,7 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 | [`send`](../src/xa_air_rt_w2_par.aln#L1540) | `(send p msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).) |
 | [`recv`](../src/xa_air_rt_w2_par.aln#L1678) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
 | [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1696) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
-| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac.aln#L5824)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
+| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac.aln#L5691)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
 | [`monitor`](../src/xa_air_rt_w2_par.aln#L1781) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
 | [`make-pid`](../src/xa_air_rt_w2_par.aln#L1048) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
 | [`node-listen`](../src/xa_air_rt_w2_par_tcp.aln#L1616) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |

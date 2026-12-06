@@ -1175,7 +1175,11 @@ func xarErlTvarName(tp any) any {
 func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 	ty := xarCanonOrNilTy(ty0)
 	effTp := xarEffTpset(tpset, stbl)
-	if symbolp(ty) {
+	if alTruthy(xarT12SymLitP(ty)) {
+		return xarT12SymUnionErl([]any{xarT12SymLitName(ty)}, xarErlEnvKw(env), nil)
+	} else if alTruthy(xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) {
+		return xarErlRenderType(xarT12RefineBase(ty), env, stbl, tpset)
+	} else if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
 		if ((!(effTp == nil)) && alHas(effTp, nm)) {
@@ -1263,11 +1267,16 @@ func xarErlRenderType(ty0 any, env any, stbl any, tpset any) any {
 				return "any()"
 			}
 		} else if alEqual(hn, "or") {
-			ts := xarDedupStrs(xarErlRenderTypeList(xarFlattenOrArgs(args), env, stbl, effTp, nil))
-			if (ts == nil) {
-				return "any()"
+			sn := xarT12SymUnionNames(xarFlattenOrArgs(args))
+			if (!(sn == nil)) {
+				return xarT12SymUnionErl(sn, xarErlEnvKw(env), nil)
 			} else {
-				return stringJoin(ts, " | ")
+				ts := xarDedupStrs(xarErlRenderTypeList(xarFlattenOrArgs(args), env, stbl, effTp, nil))
+				if (ts == nil) {
+					return "any()"
+				} else {
+					return stringJoin(ts, " | ")
+				}
 			}
 		} else if alEqual(hn, "pid") {
 			return "pid()"

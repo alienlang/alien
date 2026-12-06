@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: a refinement type alias keeps its base type everywhere, so a refined parameter and a
+;; refined return compile and run exactly like the `i64` they alias when every value satisfies the predicate.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type NonNeg (i64 n (>= n 0)))
+(def use-port ((x Port)) -> i64 x)
+(def mk-port ((n NonNeg)) -> Port (+ n 1))
+(def main () -> (list i64) (list (use-port 80) (use-port 65535) (mk-port 0) (mk-port 100)))

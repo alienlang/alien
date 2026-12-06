@@ -768,6 +768,8 @@ pub fn xal_aval_type_pred_fn(ty: Val, tenv: Val) -> Val {
     let tps = (if ((!tenv.is_none()) && (tenv.len() >= 5)) { al_at(tenv, 4) } else { None });
     if ty.is_none() {
         None
+    } else if (!xal_t12_symlit_name(ty).is_none()) {
+        concat("(fun __xal_v => decide (__xal_v = AVal.sym ", xal_lean_str(xal_t12_symlit_name(ty)), "))")
     } else if symbolp(ty) {
         if ((!tps.is_none()) && (!(member(ty, tps)).is_none())) {
             None
@@ -962,7 +964,14 @@ pub fn xal_aval_wrap_val_guard(ty: Val, val_expr: Val, body_expr: Val, tenv: Val
         let hd = head(inner);
         let args = tail(inner);
         let s = xal_unbang_type_str(head(inner));
-        if ((s == "values") || (s == "struct")) {
+        if (!xal_t12_symlit_name(inner).is_none()) {
+            let p = xal_aval_type_pred_fn(inner, tenv);
+            if al_truthy(&(is_opt)) {
+                concat("(aGuardTy (aIsOpt ", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
+            } else {
+                concat("(aGuardTy (", p, " ", val_expr, ") ", val_expr, " ", body_expr, ")")
+            }
+        } else if ((s == "values") || (s == "struct")) {
             body_expr
         } else if (s == "pid") {
             if al_truthy(&(is_opt)) {
@@ -1864,6 +1873,8 @@ pub fn xal_scalar_kind(ty: Val) -> Val {
             sym("bool")
         } else if ((s == "str") || (s == "string")) {
             sym("str")
+        } else if ((s == "sym") || (s == "symbol")) {
+            sym("sym")
         } else {
             None
         }
@@ -1971,18 +1982,30 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
         let targs = tail(ty);
         let tlen = xal_proper_list_len(tail(ty));
         let hs = xal_unbang_type_str(head(ty));
-        if ((string_downcase(hd.to_string()) == "list") && (tlen == 1)) {
+        if (!xal_t12_symset_kind(ty).is_none()) {
+            xal_t12_symset_kind(ty)
+        } else if ((string_downcase(hd.to_string()) == "list") && (tlen == 1)) {
             let ik = xal_type_kind_in(head(targs), tp_env, smap, dmap, true);
             vec![sym("list"), (if ik.is_none() { sym("aval") } else { ik })]
-        } else if ((hs == "i64-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+        } else if ((hs == "i64-vec") &&
+            (tlen == 1) &&
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             sym("i64vec")
-        } else if ((hs == "f64-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+        } else if ((hs == "f64-vec") &&
+            (tlen == 1) &&
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             sym("f64vec")
-        } else if ((hs == "f32-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+        } else if ((hs == "f32-vec") &&
+            (tlen == 1) &&
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             sym("f32vec")
-        } else if ((hs == "i32-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+        } else if ((hs == "i32-vec") &&
+            (tlen == 1) &&
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             sym("i32vec")
-        } else if ((hs == "u8-vec") && (tlen == 1) && al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+        } else if ((hs == "u8-vec") &&
+            (tlen == 1) &&
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             sym("u8vec")
         } else if (((hs == "vec") && ((tlen == 1) || (tlen == 2))) ||
             (((hs == "pvec") || (hs == "?") || (hs == "pid")) && (tlen == 1)) ||
@@ -2225,7 +2248,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             }
         } else if (((hs == "i64-vec") || (hs == "i32-vec") || (hs == "u8-vec")) &&
             (tlen == 1) &&
-            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             if al_truthy(&(top_p)) {
                 "List Int"
             } else {
@@ -2233,7 +2256,7 @@ pub fn xal_type_to_lean_inner(ty: Val, tpset: Val, smap: Val, dmap: Val, top_p: 
             }
         } else if (((hs == "f32-vec") || (hs == "f64-vec")) &&
             (tlen == 1) &&
-            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             if al_truthy(&(top_p)) {
                 "List Float"
             } else {
@@ -2329,11 +2352,11 @@ pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, dep
             xal_type_decidable_eq_memo(head(targs), tpset, smap, dmap, al_wrap((depth - 1)), memo)
         } else if (((hs == "f32-vec") || (hs == "f64-vec")) &&
             (tlen == 1) &&
-            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             (None, memo)
         } else if (((hs == "i64-vec") || (hs == "i32-vec") || (hs == "u8-vec")) &&
             (tlen == 1) &&
-            al_truthy(&(xal_vec_len_lit_p(head(targs))))) {
+            ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             (true, memo)
         } else if (((hs == "vec") && ((tlen == 1) || (tlen == 2))) ||
             (((hs == "pvec") || (hs == "?") || (hs == "pid")) && (tlen == 1)) ||

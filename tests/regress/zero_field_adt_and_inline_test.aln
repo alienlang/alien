@@ -4,7 +4,8 @@
 ;; on static singletons and bounded multi-block pure-DAG inlining). Covers:
 ;;   (1) identity/equal/predicate/match semantics of nullary constructors are stable
 ;;       across -O1/-O2/GC64K/eval and shared singletons stay typed ADT, not bare vec,
-;;   (2) `vec-set` on a 0-field ADT yields a fresh copy (no .rodata segfault),
+;;   (2) `vec-set` on a 0-field ADT (through `hide`, since Wave-T12 seals writes into a
+;;       statically typed ADT value) yields a fresh copy (no .rodata segfault),
 ;;   (3) a multi-block pure decision tree returning 0-field variants folds its
 ;;       runtime ADT return guard (nullary `(Public)` lowers to a 1-block
 ;;       `h.const (data vec_N); ret` leaf), its `tailcall` sites devirtualize into
@@ -46,7 +47,7 @@
                       (public-p p1) (public-p dp) (private-p dp) (unknown-p du)
                       (equal p1 p2) (equal p1 pr) (equal dp (Public))
                       (vecp p1) (fx= (vec-len p1) 1) (fx= (vec-ref p1 0) (vec-ref p2 0))))
-         (vs (vec-set p1 0 42))
+         (vs (vec-set (hide p1) 0 42))
          (copy-ok (and (fx= (vec-ref vs 0) 42) (fx= (vec-ref p1 0) (vec-ref p2 0))))
          (dyn (match (hide (Private))
                 (Public 'public)

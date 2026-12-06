@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: non-exhaustive case on (or 'get 'post 'put 'delete): missing 'delete

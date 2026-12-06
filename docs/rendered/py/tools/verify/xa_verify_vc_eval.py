@@ -1179,7 +1179,7 @@ def xan_vc_eval_lambda(expr, env, st, genv, exp_k):
                                                                                                                                                                                                                     (
                                                                                                                                                                                                                         lambda ar:
                                                                                                                                                                                                                             cons(True, [[head(ar), fn_k, tail(ar)]])
-                                                                                                                                                                                                                    )(xan_st_alloc_fresh(st_cnt, [sym("var"), "__lambda", fn_k, lam_desc]))
+                                                                                                                                                                                                                    )(xan_st_alloc_fresh(st_cnt, [sym("var"), "__lambda", xan_t12_term_kind_view(fn_k), lam_desc]))
                                                                                                                                                                                                             )([pnames, pkinds, pguards, has_ret, final_rk, body, env])
                                                                                                                                                                                                     )(xan_st_with_counts(st, al_wrap((base_vc + al_at(chk, 1))), al_wrap((base_cert + al_at(chk, 2)))))
                                                                                                                                                                                             )(cons(sym("fn"), cons(pkinds, final_rk)))
@@ -1389,11 +1389,18 @@ def xan_vc_eval_app(hd, args, alen, expr, env, st, genv, exp_k):
         return cons(None, ("Hygiene violation: cannot call local variable '" + str(hd) + "'"))
     elif al_eq(hd, sym("__xan_float")):
         return cons(None, "Unsupported float literal syntax in Alien")
+    elif ((al_eq(hd, sym("vec-set")) or al_eq(hd, sym("pvec-set")) or al_eq(hd, sym("put"))) and
+        (alen >= 1) and
+        al_truthy(xan_t12_struct_valued_p(head(args), env, xan_ge_smap(genv), xan_ge_dmap(genv)))):
+        return cons(
+            None,
+            ("Raw positional write (" + str(hd) + ") on a declared struct/ADT value is rejected: " + "it could install a field violating that type's declared invariant")
+        )
     elif (al_eq(hd, sym("quote")) and al_num_eq(alen, 1)):
         qv = head(args)
         if symbolp(qv):
             ar = xan_st_lit(st, qv, sym("sym"))
-            return cons(True, [[head(ar), sym("sym"), tail(ar)]])
+            return cons(True, [[head(ar), xan_t12_sym_lit_kind(qv), tail(ar)]])
         elif (qv is None):
             lk = (exp_k if ((not (exp_k is None)) and al_truthy(xan_list_kind_p(exp_k))) else sym("empty-list"))
             ar = xan_st_lit(st, None, lk)
@@ -1745,7 +1752,7 @@ def xan_vc_case_one_key(k, sv, sk, sts, macc, facc):
                 xan_st_add_le(st, xan_lin_add(xan_lin_var_c(sv, -1), xan_lin_const((k + 1)))),
                 cons(xan_st_add_le(st, xan_lin_add(xan_lin_var(sv), xan_lin_const((1 + (0 - k))))), facc)
             ))
-        elif (symbolp(k) and al_eq(sk, sym("sym"))):
+        elif (symbolp(k) and al_eq(xan_t12_sym_view(sk), sym("sym"))):
             lr = xan_st_lit(st, k, sym("sym"))
             return xan_vc_case_one_key(k, sv, sk, tail(sts), cons(xan_st_add_teq(tail(lr), sv, head(lr)), macc), cons(xan_st_add_tne(tail(lr), sv, head(lr)), facc))
         elif (stringp(k) and al_eq(sk, sym("str"))):
@@ -1786,6 +1793,11 @@ def xan_vc_case_split_sts(keys, sv, sk, sts, macc, facc):
         )
 
 # Dispatch symbolic case evaluation across every branch returned by evaluating the scrutinee.
+# The Wave-T12 arm audit (closed-union membership and exhaustiveness) belongs to the scrutinee's DECLARED
+# type, so it runs only at inline depth 0, on the function's own specification. Inside an inlined callee the
+# scrutinee kind is narrowed by the call site (a literal `(idem 'get)` argument makes it the singleton
+# `'get`), under which every arm for another member would read as unreachable; each callee is audited on its
+# own spec pass instead, so nothing is lost by skipping it here.
 def xan_vc_eval_case_brs(cls, sbrs, env, genv, exp_k, acc):
     if (sbrs is None):
         return cons(True, reverse(acc))
@@ -1795,7 +1807,13 @@ def xan_vc_eval_case_brs(cls, sbrs, env, genv, exp_k, acc):
             return cons(None, "Multi-value (values ...) cannot be used as case scrutinee")
         else:
             return xan_let_ok(
-                (r(xan_vc_eval_case_clauses(cls, al_at(b, 0), al_at(b, 1), env, [al_at(b, 2)], genv, exp_k, None)))(),
+                (_ex(
+                    (
+                        xan_t12_case_symset_check(cls, al_at(b, 1))
+                        if al_num_eq(xan_ge_idepth(genv), 0)
+                        else cons(True, None)
+                    )
+                ))(r(xan_vc_eval_case_clauses(cls, al_at(b, 0), al_at(b, 1), env, [al_at(b, 2)], genv, exp_k, None))),
                 xan_vc_eval_case_brs(cls, tail(sbrs), env, genv, exp_k, xan_rev_append(r, acc))
             )
 
@@ -1899,7 +1917,8 @@ def xan_vc_eval_cons_brs(brs, exp_k, acc):
 # constructor's parameter and the updater's new value)? Mirrors `xa-norm-type-in`: only a type parameter of the
 # declaration, `any`/`val`, `bool` and their `(? T)` forms erase to an unchecked code; every other field type is checked,
 # in generic declarations too (a concrete `i64`, `str`, `(list a)`, `(? i64)` or `(tuple ...)` field of `(G a)`).
-def xan_field_type_guarded_p(ty, tps):
+def xan_field_type_guarded_p(ty0, tps):
+    ty = xan_t12_fty_base(ty0)
     if symbolp(ty):
         s = string_downcase(str(ty))
         return al_bool((not ((not (member(ty, tps) is None)) or
@@ -1999,7 +2018,8 @@ def xan_vc_eval_adt_ctor(cname, brs, genv, exp_k, acc):
                                         xan_st_add_int_facts(se, aids, aks),
                                         ("ADT " + str(cname) + " i64 field fix61")
                                     )
-                                )
+                                ),
+                                finv(xan_t12_prove_field_invs(fspecs, aids, aks, brng, genv, str(cname)))
                             ),
                             (
                                 lambda sr:
@@ -2007,7 +2027,7 @@ def xan_vc_eval_adt_ctor(cname, brs, genv, exp_k, acc):
                                         lambda s2:
                                             xan_vc_eval_adt_ctor(cname, tail(brs), genv, exp_k, cons([cid, rk, s2], acc))
                                     )(xan_vc_add_adt_sizeof_eq(head(sr), aids, xan_list_map((lambda k: xan_strip_utd(k)), aks), tail(sr)))
-                            )(xan_st_sizeof(brng, cid))
+                            )(xan_st_sizeof(finv, cid))
                         )
 
 # Struct ops: make-S, S-f, S-with-f
@@ -2142,9 +2162,10 @@ def xan_vc_eval_struct_op(sinfo, brs, genv, exp_k, acc):
                                             xan_st_add_int_facts(se, aids, aks),
                                             ("make-" + str(sn) + (" i64 raw64" if al_truthy(is_raw) else " i64 fix61"))
                                         )
-                                    )
+                                    ),
+                                    finv(xan_t12_prove_field_invs(fspecs, aids, aks, brng, genv, ("make-" + str(sn))))
                                 ),
-                                xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons([head(ar), rk, brng], acc))
+                                xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons([head(ar), rk, finv], acc))
                             )
         elif al_eq(kind, sym("get")):
             if (not al_num_eq(xan_proper_list_len(aids), 1)):
@@ -2199,7 +2220,10 @@ def xan_vc_eval_struct_op(sinfo, brs, genv, exp_k, acc):
                                         lambda sd:
                                             (
                                                 lambda s2:
-                                                    xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons([gid, rk, s2], acc))
+                                                    xan_let_ok(
+                                                        (asts(xan_t12_accessor_sts((None if al_truthy(xan_utd_p(nth(0, aks))) else fty), gid, rk, s2, genv)))(),
+                                                        xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, xan_rev_append(xan_vc_sts_to_brs(asts, gid, rk, None), acc))
+                                                    )
                                             )((
                                                     xan_st_add_teq(s1b, gid, nth(fidx, al_at(sd, 2)))
                                                     if (al_eq(al_at(sd, 0), sym("app")) and
@@ -2261,16 +2285,29 @@ def xan_vc_eval_struct_op(sinfo, brs, genv, exp_k, acc):
                                         (str(sn) + "-with i64" + (" raw64" if al_truthy(is_raw) else " fix61"))
                                     )
                                 ),
-                                fr(xan_vc_build_updated_fields(sn, fspecs, tp_bind, sid, fidx, vid, 0, brng, genv, None))
+                                finv(
+                                    xan_t12_prove_field_invs(
+                                        [nth(fidx, fspecs)],
+                                        [vid],
+                                        [vk],
+                                        brng,
+                                        genv,
+                                        (string_downcase(str(sn)) + "-with-" + str(head(nth(fidx, fspecs))))
+                                    )
+                                ),
+                                fr(xan_vc_build_updated_fields(sn, fspecs, tp_bind, sid, fidx, vid, 0, finv, genv, None))
                             ),
                             (
                                 lambda fids:
                                     (
                                         lambda s1:
                                             (
-                                                lambda ar:
-                                                    xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons([head(ar), sk, tail(ar)], acc))
-                                            )(xan_st_app(s1, ("smake:" + str(sn)), cons(sym("smake"), sn), fids, sk))
+                                                lambda rk2:
+                                                    (
+                                                        lambda ar:
+                                                            xan_vc_eval_struct_op(sinfo, tail(brs), genv, exp_k, cons([head(ar), rk2, tail(ar)], acc))
+                                                    )(xan_st_app(s1, ("smake:" + str(sn)), cons(sym("smake"), sn), fids, sk))
+                                            )((xan_utd_kind(sk) if al_truthy(xan_utd_p(nth(0, aks))) else sk))
                                     )(tail(fr))
                             )(head(fr))
                         )
@@ -2308,7 +2345,7 @@ def xan_vc_inst_fn_sig(sig, aks, exp_k, smap, dmap, fname):
             if (head(ur1) is None):
                 return xan_err_cat("Return type mismatch in polymorphic call to ", str(fname))
             else:
-                tr = xan_resolve_tp_args(fn_tps, tail(ur1), None)
+                tr = xan_resolve_tp_args(fn_tps, xan_t12_bind_length_tps(ptypes, ret_ty, fn_tps, tail(ur1)), None)
                 if (head(tr) is None):
                     return xan_err_cat("Cannot infer type parameters in call to ", str(fname))
                 else:
@@ -2524,7 +2561,7 @@ def xan_vc_alloc_params_g(pnames, pkinds, pguards, idx, st, env, pids, adt_ps, b
         pk = head(pkinds)
         pg = (head(pguards) if pairp(pguards) else True)
         next_pgs = (tail(pguards) if pairp(pguards) else None)
-        ar = xan_st_alloc_fresh(st, [sym("var"), str(pn), xan_strip_utd(pk)])
+        ar = xan_st_alloc_fresh(st, [sym("var"), str(pn), xan_t12_term_kind_view(xan_strip_utd(pk))])
         vid = head(ar)
         s1 = (xan_st_assume_range(tail(ar), vid, xan_fx_min(), xan_fx_max()) if (al_truthy(pg) and al_truthy(bound_i64_p) and al_eq(pk, sym("int"))) else (xan_st_assume_tuple_len(tail(ar), vid, pk) if (al_truthy(pg) and al_truthy(xan_tuple_kind_p(pk))) else tail(ar)))
         bk = (xan_utd_kind(pk) if (not al_truthy(pg)) else (xan_utd_kind(pk) if (al_truthy(xan_bool_or_opt_bool_p(pk)) or al_truthy(xan_kind_has_any_p(pk))) else pk))

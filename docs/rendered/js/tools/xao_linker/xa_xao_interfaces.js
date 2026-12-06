@@ -2013,7 +2013,7 @@ function xalXifValidMetaP(m) {
                               );
                             } else if (al_equal(h, "__xa_type_meta")) {
                               return (
-                                (xalListLen(f) === 5n)
+                                ((xalListLen(f) === 5n) || ((xalListLen(f) === 6n) && al_eq(nth(5n, f), true)))
                                   ? (
                                     stringp(nth(1n, f))
                                       ? (

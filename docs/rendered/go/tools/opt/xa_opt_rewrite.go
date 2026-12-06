@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1464,7 +1464,7 @@ func xaoOptRecLambda(expr any, laws any, maxIters any, nodeCap any, impureFns an
 		return expr, nil, true, nil, nil
 	} else {
 		psh := xaoShadowAddParams(params, shadow)
-		piv0 := xaoIntvarsUpdateBinderParams(params, intVars)
+		piv0 := xaoIntvarsUpdateBinderParamsAl(params, intVars, xaoTctxAliases(epset))
 		piv := xaoDropSetqIvList(body, hasSetq, piv0)
 		obody0, ok, chg0, certs0 := xaoOptExprList(
 	body,
@@ -1622,6 +1622,48 @@ func xaoShadowStructFields(sn string, fields []any, acc XaoUniqShadowSet) XaoUni
 	}
 }
 
+// A one-field struct body `(S (a b))` is ambiguous when `b` is a bare symbol that names no recognized field type
+// and no type parameter: it reads either as one typed field `a : b` or as two untyped fields `a` and `b`. Returns
+// the second reading's extra field specs, whose generated names may not exist at runtime, or nil when the parse is
+// unambiguous.
+// local
+func xaoStructAmbiguousExtra(r2 any, tpset XaoStrSet) any {
+	if (pairp(r2) && (alTail(r2) == nil) && pairp(alHead(r2)) && (!pairp(alHead(alHead(r2))))) {
+		f0 := alHead(r2)
+		if (alTruthy(xaoListLenEq(f0, 2)) &&
+			alTruthy(xaoNonNilSymP(alHead(alTail(f0)))) &&
+			(!alTruthy(xaoKnownFieldTypeP(alHead(alTail(f0))))) &&
+			(!(alHas(tpset, stringDowncase(alStr(alHead(alTail(f0)))))))) {
+			return alTail(f0)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Register the accessor and updater names of an AMBIGUOUS struct field reading as shadow-only (`'type`) entries:
+// they still block a same-named builtin rewrite, but they never assert that the name is a defined total value, so
+// a reference to one is not treated as non-trapping and cannot be dropped by an `if-same` style rewrite.
+// local
+func xaoShadowStructFieldsUncertain(sn string, fields []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
+	if (fields == nil) {
+		return acc
+	} else {
+		fld := alHead(fields)
+		fsym := func() any { if pairp(fld) { return alHead(fld) }; return fld }()
+		if (!symbolp(fsym)) {
+			return xaoShadowStructFieldsUncertain(sn, alTail(fields), acc)
+		} else {
+			fstr := alStr(fsym)
+			var m1 XaoUniqShadowSet = xaoPutSymType(acc, alSym(alCat(sn, "-", fstr)))
+			var m2 XaoUniqShadowSet = xaoPutSymType(m1, alSym(alCat(sn, "-with-", fstr)))
+			return xaoShadowStructFieldsUncertain(sn, alTail(fields), m2)
+		}
+	}
+}
+
 // Add auto-generated ADT variant field accessor (V-field) names to the top-level shadow map.
 func xaoShadowDataVarFields(vn string, fields []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 	if (fields == nil) {
@@ -1771,6 +1813,25 @@ func xaoDeclResultTaintKind(ty any) any {
 	}
 }
 
+// Alias-aware result taint: a declared `(type ...)` alias of `int` or `num`, plain, refined or generic, taints the
+// result exactly like the builtin spelling, so a call or field read through an alias can never reach a fixnum-only
+// or trusted custom rewrite as an untyped value.
+func xaoDeclResultTaintKindAl(ty any, aliases any) any {
+	k := xaoDeclResultTaintKind(ty)
+	if (!(k == nil)) {
+		return k
+	} else {
+		rk := xaoDeclaredTypeKindAl(ty, aliases)
+		if alEq(rk, alSym("exact-int")) {
+			return alSym("ret-exact-int")
+		} else if alEq(rk, alSym("num")) {
+			return alSym("ret-num")
+		} else {
+			return nil
+		}
+	}
+}
+
 // Record a taint kind under both the exact and the lowercased spelling of a name, matching how shadow entries are
 // keyed, so a call site spelled either way is covered.
 // local
@@ -1800,13 +1861,13 @@ func xaoDefunDeclRetType(f any) any {
 // Record the `int`/`num` taint of every generated field accessor `<prefix>-<field>` of a struct or ADT variant.
 // The `<prefix>-with-<field>` updater returns the aggregate, not the field, so it is never tainted.
 // local
-func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap) XaoSymAnyMap {
+func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
 	if (fields == nil) {
 		return acc
 	} else {
 		fld := alHead(fields)
 		if (!(pairp(fld) && symbolp(alHead(fld)) && pairp(alTail(fld)))) {
-			return xaoTaintsFields(pfx, alTail(fields), acc)
+			return xaoTaintsFields(pfx, alTail(fields), acc, aliases)
 		} else {
 			return xaoTaintsFields(
 				pfx,
@@ -1814,8 +1875,9 @@ func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap) XaoSymAnyMap {
 				xaoTaintsPutSym(
 					acc,
 					alSym(alCat(pfx, "-", alStr(alHead(fld)))),
-					xaoDeclResultTaintKind(alHead(alTail(fld))),
+					xaoDeclResultTaintKindAl(alHead(alTail(fld)), aliases),
 				),
+				aliases,
 			)
 		}
 	}
@@ -1823,15 +1885,19 @@ func xaoTaintsFields(pfx string, fields []any, acc XaoSymAnyMap) XaoSymAnyMap {
 
 // Record the field taints of every variant of an ADT declaration.
 // local
-func xaoTaintsDataVariants(vs []any, acc XaoSymAnyMap) XaoSymAnyMap {
+func xaoTaintsDataVariants(vs []any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
 	if (vs == nil) {
 		return acc
 	} else {
 		v := alHead(vs)
 		if (pairp(v) && symbolp(alHead(v)) && alTruthy(xaoProperListP(alTail(v)))) {
-			return xaoTaintsDataVariants(alTail(vs), xaoTaintsFields(alStr(alHead(v)), alTail(v), acc))
+			return xaoTaintsDataVariants(
+				alTail(vs),
+				xaoTaintsFields(alStr(alHead(v)), alTail(v), acc, aliases),
+				aliases,
+			)
 		} else {
-			return xaoTaintsDataVariants(alTail(vs), acc)
+			return xaoTaintsDataVariants(alTail(vs), acc, aliases)
 		}
 	}
 }
@@ -1839,7 +1905,7 @@ func xaoTaintsDataVariants(vs []any, acc XaoSymAnyMap) XaoSymAnyMap {
 // Record the return taint of one trait member: a Traits v2 `(def m ... -> R ...)` default or declaration, or a
 // bodyless Wave-T9C spec `(m (params) -> R ...)`.
 // local
-func xaoTaintsTraitMember(m any, acc XaoSymAnyMap) XaoSymAnyMap {
+func xaoTaintsTraitMember(m any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
 	if (!(pairp(m) && alTruthy(xaoProperListP(m)) && pairp(alTail(m)))) {
 		return acc
 	} else if alTruthy(xaoDefunHeadP(alHead(m))) {
@@ -1847,7 +1913,7 @@ func xaoTaintsTraitMember(m any, acc XaoSymAnyMap) XaoSymAnyMap {
 			return xaoTaintsPutSym(
 				acc,
 				xaoFnHdrName(alHead(alTail(m))),
-				xaoDeclResultTaintKind(xaoDefunDeclRetType(m)),
+				xaoDeclResultTaintKindAl(xaoDefunDeclRetType(m), aliases),
 			)
 		} else {
 			return acc
@@ -1859,7 +1925,7 @@ func xaoTaintsTraitMember(m any, acc XaoSymAnyMap) XaoSymAnyMap {
 			(!(alHead(rest) == nil)) &&
 			alEqual(stringDowncase(alStr(alHead(rest))), "->") &&
 			pairp(alTail(rest))) {
-			return xaoTaintsPutSym(acc, alHead(m), xaoDeclResultTaintKind(alHead(alTail(rest))))
+			return xaoTaintsPutSym(acc, alHead(m), xaoDeclResultTaintKindAl(alHead(alTail(rest)), aliases))
 		} else {
 			return acc
 		}
@@ -1870,11 +1936,11 @@ func xaoTaintsTraitMember(m any, acc XaoSymAnyMap) XaoSymAnyMap {
 
 // Record the return taints of every member of a trait or impl block.
 // local
-func xaoTaintsMembers(ms []any, acc XaoSymAnyMap) XaoSymAnyMap {
+func xaoTaintsMembers(ms []any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
 	if (ms == nil) {
 		return acc
 	} else {
-		return xaoTaintsMembers(alTail(ms), xaoTaintsTraitMember(alHead(ms), acc))
+		return xaoTaintsMembers(alTail(ms), xaoTaintsTraitMember(alHead(ms), acc, aliases), aliases)
 	}
 }
 
@@ -1898,65 +1964,111 @@ func xaoTaintsPrefixAll(ks []any, sub XaoSymAnyMap, mpfx string, acc XaoSymAnyMa
 // and struct/ADT field accessors, module-qualified names included. The optimizer keeps no type for a call result,
 // so without this index an `int` field or an `int`-returning callee would reach a fixnum-only or trusted custom
 // rewrite as an untyped value; with it, every such operand fails closed exactly like an `int` parameter.
-func xaoCollectTaintDecls(forms []any, acc XaoSymAnyMap) XaoSymAnyMap {
+func xaoCollectTaintDeclsAl(forms []any, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
 	if (forms == nil) {
 		return acc
 	} else {
 		f := alHead(forms)
 		if (!(pairp(f) && symbolp(alHead(f)) && pairp(alTail(f)) && alTruthy(xaoProperListP(f)))) {
-			return xaoCollectTaintDecls(alTail(forms), acc)
+			return xaoCollectTaintDeclsAl(alTail(forms), acc, aliases)
 		} else {
 			hd := alHead(f)
 			if (alTruthy(xaoDefunHeadP(hd)) &&
 				(xaoProperListLen(f) >= 4) &&
 				alTruthy(xaoFnHdrValidP(alHead(alTail(f))))) {
-				return xaoCollectTaintDecls(
+				return xaoCollectTaintDeclsAl(
 					alTail(forms),
 					xaoTaintsPutSym(
 						acc,
 						xaoFnHdrName(alHead(alTail(f))),
-						xaoDeclResultTaintKind(xaoDefunDeclRetType(f)),
+						xaoDeclResultTaintKindAl(xaoDefunDeclRetType(f), aliases),
 					),
+					aliases,
 				)
 			} else if (alEq(hd, alSym("struct")) || alEq(hd, alSym("defstruct"))) {
 				snSym := xaoTypeHdrName(alHead(alTail(f)))
 				if (snSym == nil) {
-					return xaoCollectTaintDecls(alTail(forms), acc)
+					return xaoCollectTaintDeclsAl(alTail(forms), acc, aliases)
 				} else {
 					tpset := xaoTparamsSet(xaoTypeHdrTparams(alHead(alTail(f))), map[any]any{})
-					return xaoCollectTaintDecls(
+					fields := xaoExtractStructFieldsWith(alTail(alTail(f)), tpset)
+					acc1 := func() any { if (xaoStructAmbiguousExtra(alTail(alTail(f)), tpset) == nil) { return acc }; return xaoTaintsFields(alStr(snSym), alTail(alTail(f)), acc, aliases) }()
+					return xaoCollectTaintDeclsAl(
 						alTail(forms),
-						xaoTaintsFields(alStr(snSym), xaoExtractStructFieldsWith(alTail(alTail(f)), tpset), acc),
+						xaoTaintsFields(alStr(snSym), fields, acc1, aliases),
+						aliases,
 					)
 				}
 			} else if alEq(hd, alSym("data")) {
 				if alTruthy(xaoProperListP(alTail(alTail(f)))) {
-					return xaoCollectTaintDecls(alTail(forms), xaoTaintsDataVariants(alTail(alTail(f)), acc))
+					return xaoCollectTaintDeclsAl(
+						alTail(forms),
+						xaoTaintsDataVariants(alTail(alTail(f)), acc, aliases),
+						aliases,
+					)
 				} else {
-					return xaoCollectTaintDecls(alTail(forms), acc)
+					return xaoCollectTaintDeclsAl(alTail(forms), acc, aliases)
 				}
 			} else if (alEq(hd, alSym("module")) && symbolp(alHead(alTail(f)))) {
 				mpfx := stringDowncase(alStr(alHead(alTail(f))))
-				sub := xaoCollectTaintDecls(alTail(alTail(f)), map[any]any{})
-				return xaoCollectTaintDecls(alTail(forms), xaoTaintsPrefixAll(mapKeys(sub), sub, mpfx, acc))
+				mal := xaoTaintModuleAliases(alTail(alTail(f)), aliases)
+				sub := xaoCollectTaintDeclsAl(alTail(alTail(f)), map[any]any{}, mal)
+				return xaoCollectTaintDeclsAl(alTail(forms), xaoTaintsPrefixAll(mapKeys(sub), sub, mpfx, acc), aliases)
 			} else if alTruthy(xaoOptTraitFormP(f)) {
-				return xaoCollectTaintDecls(alTail(forms), xaoTaintsMembers(alTail(alTail(f)), acc))
+				return xaoCollectTaintDeclsAl(
+					alTail(forms),
+					xaoTaintsMembers(alTail(alTail(f)), acc, aliases),
+					aliases,
+				)
 			} else if alTruthy(xaoOptImplFormP(f)) {
-				return xaoCollectTaintDecls(alTail(forms), xaoTaintsMembers(alTail(alTail(f)), acc))
+				return xaoCollectTaintDeclsAl(
+					alTail(forms),
+					xaoTaintsMembers(alTail(alTail(f)), acc, aliases),
+					aliases,
+				)
 			} else if alTruthy(xaoOptParamImplFormP(f)) {
-				return xaoCollectTaintDecls(alTail(forms), xaoTaintsMembers(alTail(alTail(alTail(f))), acc))
+				return xaoCollectTaintDeclsAl(
+					alTail(forms),
+					xaoTaintsMembers(alTail(alTail(alTail(f))), acc, aliases),
+					aliases,
+				)
 			} else {
-				return xaoCollectTaintDecls(alTail(forms), acc)
+				return xaoCollectTaintDeclsAl(alTail(forms), acc, aliases)
 			}
 		}
 	}
 }
 
+// A module body's own `(type ...)` declarations are in scope for its taints, so collect them over the enclosing
+// scope; a malformed declaration set falls back to the enclosing aliases rather than dropping the scope.
+// local
+func xaoTaintModuleAliases(body []any, aliases any) any {
+	r := xaoCollectTypeAliasesLoop(
+		body,
+		func() any { if (aliases == nil) { return map[any]any{} }; return aliases }(),
+	)
+	if alTruthy(alHead(r)) {
+		return alTail(r)
+	} else {
+		return aliases
+	}
+}
+
+// Index declared `int`/`num` result positions with no alias scope.
+func xaoCollectTaintDecls(forms []any, acc XaoSymAnyMap) XaoSymAnyMap {
+	return xaoCollectTaintDeclsAl(forms, acc, nil)
+}
+
 // Index the declared `int`/`num` result positions of a module body under both their plain and module-qualified
 // spellings, so a call inside the module and a qualified call outside it fail closed alike.
-func xaoCollectModuleTaints(body []any, mpfx string, acc XaoSymAnyMap) XaoSymAnyMap {
-	sub := xaoCollectTaintDecls(body, map[any]any{})
+func xaoCollectModuleTaintsAl(body []any, mpfx string, acc XaoSymAnyMap, aliases any) XaoSymAnyMap {
+	sub := xaoCollectTaintDeclsAl(body, map[any]any{}, aliases)
 	return xaoTaintsPrefixAll(mapKeys(sub), sub, mpfx, xaoTaintsMerge(mapKeys(sub), sub, acc))
+}
+
+// Index a module body's declared result positions with no alias scope.
+func xaoCollectModuleTaints(body []any, mpfx string, acc XaoSymAnyMap) XaoSymAnyMap {
+	return xaoCollectModuleTaintsAl(body, mpfx, acc, nil)
 }
 
 // Merge one taint map into another, keeping every entry of both.
@@ -2017,10 +2129,11 @@ func xaoCollectTopShadow(forms []any, acc XaoUniqShadowSet) XaoUniqShadowSet {
 					sn := alStr(snSym)
 					tpset := xaoTparamsSet(xaoTypeHdrTparams(alHead(alTail(f))), map[any]any{})
 					fields := xaoExtractStructFieldsWith(alTail(alTail(f)), tpset)
+					extra := xaoStructAmbiguousExtra(alTail(alTail(f)), tpset)
 					var m1 XaoUniqShadowSet = xaoPutSymType(acc, snSym)
 					var m2 XaoUniqShadowSet = xaoPutSymBoth(m1, alSym(alCat("make-", sn)))
 					var m3 XaoUniqShadowSet = xaoPutSymBoth(m2, alSym(alCat(sn, "-p")))
-					var m4 XaoUniqShadowSet = xaoShadowStructFields(sn, fields, m3)
+					var m4 XaoUniqShadowSet = func() any { if (extra == nil) { return xaoShadowStructFields(sn, fields, m3) }; return xaoShadowStructFieldsUncertain(sn, extra, xaoShadowStructFields(sn, []any{alHead(fields)}, m3)) }()
 					return xaoCollectTopShadow(alTail(forms), m4)
 				}
 			} else if alEq(hd, alSym("data")) {
@@ -2678,12 +2791,27 @@ func xaoOptOneDefunFormA(f any, laws any, maxIters any, nodeCap any, impureFns a
 		prefix, body := xaoSplitDefPartsWith(rest, epset)
 		rawret := xaoPrefixRetType(prefix)
 		rbase := func() any { if (rawret == nil) { return nil }; return alHead(xaoSplitRetRefinementWithCtx(rawret, tpset, tctx, topShadow)) }()
-		rok := alOr((rawret == nil), func() any { return xaoTypeExprPWithEff(rbase, tpset, tctx, true) })
+		rok := alAnd(
+			alOr(
+				(rawret == nil),
+				func() any {
+					return alAnd(
+						(!(alTruthy(xaoInlineRefineTypeP(rawret, tpset, tctx)))),
+						func() any {
+							return xaoTypeExprPWithEff(rbase, tpset, tctx, true)
+						},
+					)
+				},
+			),
+			func() any {
+				return (!(alTruthy(xaoDefLengthClashP(params, rawret, tpset, xaoEnvAl(aliases)))))
+			},
+		)
 		if (rok == nil) {
 			return f, 1, 0, 0, nil
 		} else {
 			allowBig := xaoUserStructBaseWithP(rbase, tpset)
-			psh, piv0 := xaoSplitParamInfo(params, topShadow, xaoEnvTaints(aliases), allowBig)
+			psh, piv0 := xaoSplitParamInfoAl(params, topShadow, xaoEnvTaints(aliases), allowBig, xaoEnvAl(aliases))
 			setqVars := xaoCollectSetqVarsList(body, nil)
 			hasSetq := (!(setqVars == nil))
 			piv := func() any { if alTruthy(hasSetq) { return xaoIntvarsDelMutSyms(setqVars, piv0) }; return piv0 }()
@@ -2866,10 +2994,11 @@ func xaoOptOneTopFormA(f any, laws any, maxIters any, nodeCap any, impureFns any
 	xaoPackTdecls(
 		alAt(mar, 1),
 		alAt(mar, 2),
-		xaoCollectModuleTaints(
+		xaoCollectModuleTaintsAl(
 			alTail(alTail(f)),
 			stringDowncase(alStr(alHead(alTail(f)))),
 			xaoEnvTaints(aliases),
+			alAt(mar, 1),
 		),
 	),
 )
@@ -3067,7 +3196,11 @@ func xaoOptProgramSeqLoop(forms any, laws any, maxIters any, nodeCap any, impure
 			requireLeanCert,
 			bmap,
 			allowPar,
-			xaoPackTdecls(alAt(ar, 1), alAt(ar, 2), xaoCollectTaintDecls(forms, map[any]any{})),
+			xaoPackTdecls(
+				alAt(ar, 1),
+				alAt(ar, 2),
+				xaoCollectTaintDeclsAl(forms, map[any]any{}, alAt(ar, 1)),
+			),
 			acc,
 			crecs,
 			dcnt,
@@ -3423,7 +3556,11 @@ func xaoOptProgramLoop(forms []any, laws any, maxIters int64, nodeCap int64, imp
 			requireLeanCert,
 			bmap,
 			true,
-			xaoPackTdecls(alAt(ar, 1), alAt(ar, 2), xaoCollectTaintDecls(forms, map[any]any{})),
+			xaoPackTdecls(
+				alAt(ar, 1),
+				alAt(ar, 2),
+				xaoCollectTaintDeclsAl(forms, map[any]any{}, alAt(ar, 1)),
+			),
 		)
 	}
 }
@@ -3440,7 +3577,11 @@ func xaoOptimizeProgramCertWithShadowExT(forms []any, laws any, maxIters int64, 
 	if (alAt(ar, 0) == nil) {
 		return forms, []any{xaoCountDefuns(forms, 0), 0, 0, origNodes, origNodes, 0}, nil
 	} else {
-		aliases := xaoPackTdecls(alAt(ar, 1), alAt(ar, 2), xaoCollectTaintDecls(forms, map[any]any{}))
+		aliases := xaoPackTdecls(
+			alAt(ar, 1),
+			alAt(ar, 2),
+			xaoCollectTaintDeclsAl(forms, map[any]any{}, alAt(ar, 1)),
+		)
 		impureFns := xaoFindImpureDefunsWith(forms, aliases)
 		lawIdx := xaoEnsureLawIndex(laws)
 		bmap := xaoBuiltinLawNamesMap()

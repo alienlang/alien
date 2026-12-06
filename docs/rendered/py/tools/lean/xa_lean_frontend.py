@@ -2557,15 +2557,17 @@ def xal_type_expr_list_p(xs, tmap, allow_bang):
     return xal_type_expr_list_eff_p(xs, tmap, None, allow_bang)
 
 # Validates union `(or T1 T2 ...)` members: forbids `!unique`, rejects all-nil unions, allows `nil` beside non-nil types.
-def xal_or_member_list_eff_p(xs, tmap, epset, has_non_nil):
+def xal_or_member_list_eff_p(xs, tmap, epset, has_non_nil, in_arg):
     if (xs is None):
         return has_non_nil
     elif (not pairp(xs)):
         return None
     elif (head(xs) is None):
-        return xal_or_member_list_eff_p(tail(xs), tmap, epset, has_non_nil)
+        return xal_or_member_list_eff_p(tail(xs), tmap, epset, has_non_nil, in_arg)
+    elif (not (xal_t12_symlit_name(head(xs)) is None)):
+        return (xal_or_member_list_eff_p(tail(xs), tmap, epset, True, in_arg) if (in_arg is None) else None)
     elif al_truthy(xal_type_expr_p_with_eff(head(xs), tmap, epset, None, True)):
-        return xal_or_member_list_eff_p(tail(xs), tmap, epset, True)
+        return xal_or_member_list_eff_p(tail(xs), tmap, epset, True, in_arg)
     else:
         return None
 
@@ -2668,13 +2670,15 @@ def xal_type_expr_p_with_eff(expr, tmap, epset, allow_bang, in_arg):
         has_bang = xal_sym_bang_p(hd)
         s = xal_unbang_type_str(hd)
         n = xal_proper_list_len(args)
-        if al_truthy(has_bang):
+        if al_eq(hd, sym("quote")):
+            return (al_bool((in_arg is None)) and al_bool((not (xal_t12_symlit_name(expr) is None))))
+        elif al_truthy(has_bang):
             return (
                 ((xal_type_expr_p_with_eff(head(args), tmap, epset, None, True) if al_num_eq(n, 1) else ((
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t12_vlen_slot_ok_p(head(tail(args)), tmap)
                     if al_truthy(xal_type_expr_p_with_eff(head(args), tmap, epset, None, True))
                     else None
-                ) if al_num_eq(n, 2) else None)) if al_equal(s, "vec") else ((xal_vec_len_lit_p(head(args)) if al_num_eq(n, 1) else None) if al_truthy(xal_packed_vec_base_p(s)) else ((xal_type_expr_list_eff_p(args, tmap, epset, None) if al_num_eq(n, 2) else None) if al_equal(s, "map") else None)))
+                ) if al_num_eq(n, 2) else None)) if al_equal(s, "vec") else ((xal_t12_vlen_slot_ok_p(head(args), tmap) if al_num_eq(n, 1) else None) if al_truthy(xal_packed_vec_base_p(s)) else ((xal_type_expr_list_eff_p(args, tmap, epset, None) if al_num_eq(n, 2) else None) if al_equal(s, "map") else None)))
                 if al_truthy(allow_bang)
                 else None
             )
@@ -2683,14 +2687,14 @@ def xal_type_expr_p_with_eff(expr, tmap, epset, allow_bang, in_arg):
                 return xal_type_expr_p_with_eff(head(args), tmap, epset, None, True)
             elif al_num_eq(n, 2):
                 return (
-                    xal_vec_len_lit_p(head(tail(args)))
+                    xal_t12_vlen_slot_ok_p(head(tail(args)), tmap)
                     if al_truthy(xal_type_expr_p_with_eff(head(args), tmap, epset, None, True))
                     else None
                 )
             else:
                 return None
         elif al_truthy(xal_packed_vec_base_p(s)):
-            return (xal_vec_len_lit_p(head(args)) if al_num_eq(n, 1) else None)
+            return (xal_t12_vlen_slot_ok_p(head(args), tmap) if al_num_eq(n, 1) else None)
         elif (al_equal(s, "list") or
             al_equal(s, "pvec") or
             al_equal(s, "?") or
@@ -2698,7 +2702,7 @@ def xal_type_expr_p_with_eff(expr, tmap, epset, allow_bang, in_arg):
             al_equal(s, "pid")):
             return (xal_type_expr_p_with_eff(head(args), tmap, epset, None, True) if al_num_eq(n, 1) else None)
         elif al_equal(s, "or"):
-            return (xal_or_member_list_eff_p(args, tmap, epset, None) if (n >= 2) else None)
+            return (xal_or_member_list_eff_p(args, tmap, epset, None, in_arg) if (n >= 2) else None)
         elif (al_equal(s, "map") or al_equal(s, "pair")):
             return (xal_type_expr_list_eff_p(args, tmap, epset, None) if al_num_eq(n, 2) else None)
         elif al_equal(s, "tuple"):

@@ -63,7 +63,9 @@ pub fn xal_ta_expand_type_budget(ty: Val, taenv: Val, subst: Val, active: Val, d
         let n = xal_proper_list_len(args);
         let s = xal_unbang_type_str(hd);
         let b1 = al_wrap((budget - 1));
-        if (s == "?") {
+        if al_eq(hd, sym("quote")) {
+            cons(true, cons(ty, b1))
+        } else if (s == "?") {
             if (!(n == 1)) {
                 cons(None, concat("Type error: nullable type ? expects 1 type argument, got ", n.to_string()))
             } else {
@@ -975,7 +977,7 @@ pub fn xal_modeled_name_conflict(names: Val) -> Val {
 /// Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records.
 pub fn xal_verify_purity_and_parse(forms0: Val) -> Val {
     xal_let_ok(
-        forms(xal_expand_type_aliases(forms0))(),
+        t12forms(xal_t12_desugar_forms(forms0))(forms(xal_expand_type_aliases(t12forms))),
         {
             let tmap = xal_collect_type_names_loop(forms, HashMap::new());
             let ae = xal_collect_allowed_ops_loop(forms, tmap, HashMap::new(), HashMap::new(), None);

@@ -2150,7 +2150,7 @@ func xalXifValidMetaP(m string) bool {
 													(alMod(alWrap((nth(2, f) - 1000)), 64) == 0))
 											} else if alEqual(h, "__xa_type_meta") {
 												return alAnd(
-													(xalListLen(f) == 5),
+													((xalListLen(f) == 5) || ((xalListLen(f) == 6) && alEq(nth(5, f), true))),
 													func() any {
 														return alAnd(
 															stringp(nth(1, f)),

@@ -572,6 +572,12 @@
          (tps (if (and (not (null tenv)) (fx>= (len tenv) 5)) (at tenv 4) nil)))
     (cond
       ((null ty) nil)
+      ;; Wave-T12 #4: a singleton symbol literal has an EXACT runtime guard, so the untyped AVal
+      ;; model must test it instead of falling through to `(fun _ => false)` or `guard-unknown`,
+      ;; which would disagree with the runtime on every valid symbol of the union.
+      ((not (null (xal-t12-symlit-name ty)))
+       (cat "(fun __xal_v => decide (__xal_v = AVal.sym "
+            (xal-lean-str (xal-t12-symlit-name ty)) "))"))
       ((symbolp ty)
        (if (and (not (null tps)) (not (null (member ty tps))))
          nil
@@ -707,6 +713,12 @@
              (args (cdr inner))
              (s (xal-unbang-type-str (car inner))))
          (cond
+           ;; Wave-T12 #4: a bare singleton symbol literal guards exactly, like a union of one.
+           ((not (null (xal-t12-symlit-name inner)))
+            (let ((p (xal-aval-type-pred-fn inner tenv)))
+              (if is-opt
+                (cat "(aGuardTy (aIsOpt " p " " val-expr ") " val-expr " " body-expr ")")
+                (cat "(aGuardTy (" p " " val-expr ") " val-expr " " body-expr ")"))))
            ((or (equal s "values") (equal s "struct")) body-expr)
            ((equal s "pid")
             (if is-opt
@@ -1245,6 +1257,8 @@
         ((or (equal s "f64") (equal s "float")) 'float)
         ((equal s "bool") 'bool)
         ((or (equal s "str") (equal s "string")) 'str)
+        ;; Wave-T12: a `sym` is an AVal in the model; its refinement rides on a hypothesis.
+        ((or (equal s "sym") (equal s "symbol")) 'sym)
         (t nil)))))
 
 ;; Tests whether an internal type-kind descriptor represents a homogeneous typed `(list T)`.
@@ -1306,14 +1320,27 @@
            (tlen (xal-proper-list-len (cdr ty)))
            (hs (xal-unbang-type-str (car ty))))
        (cond
+         ;; Wave-T12 #4: a singleton symbol literal or a CLOSED singleton symbol union resolves to
+         ;; the `(symset ...)` kind; its Lean type stays `AVal`, the membership rides on a fact.
+         ((not (null (xal-t12-symset-kind ty))) (xal-t12-symset-kind ty))
          ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
           (let ((ik (xal-type-kind-in (car targs) tp-env smap dmap t)))
             (list 'list (if (null ik) 'aval ik))))
-         ((and (equal hs "i64-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'i64vec)
-         ((and (equal hs "f64-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'f64vec)
-         ((and (equal hs "f32-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'f32vec)
-         ((and (equal hs "i32-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'i32vec)
-         ((and (equal hs "u8-vec") (fx= tlen 1) (xal-vec-len-lit-p (car targs))) 'u8vec)
+         ((and (equal hs "i64-vec") (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
+          'i64vec)
+         ((and (equal hs "f64-vec") (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
+          'f64vec)
+         ((and (equal hs "f32-vec") (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
+          'f32vec)
+         ((and (equal hs "i32-vec") (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
+          'i32vec)
+         ((and (equal hs "u8-vec") (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
+          'u8vec)
          ((or (and (equal hs "vec") (or (fx= tlen 1) (fx= tlen 2)))
               (and (or (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
               (and (or (equal hs "map") (equal hs "pair")) (fx= tlen 2))
@@ -1449,9 +1476,11 @@
          ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
           (let ((inner (cat "List " (xal-type-to-lean-inner (car targs) tpset smap dmap nil))))
             (if top-p inner (cat "(" inner ")"))))
-         ((and (or (equal hs "i64-vec") (equal hs "i32-vec") (equal hs "u8-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+         ((and (or (equal hs "i64-vec") (equal hs "i32-vec") (equal hs "u8-vec")) (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
           (if top-p "List Int" "(List Int)"))
-         ((and (or (equal hs "f32-vec") (equal hs "f64-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+         ((and (or (equal hs "f32-vec") (equal hs "f64-vec")) (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
           (if top-p "List Float" "(List Float)"))
          ((or (and (equal hs "vec") (or (fx= tlen 1) (fx= tlen 2)))
               (and (or (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
@@ -1512,9 +1541,11 @@
        (cond
          ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
           (xal-type-decidable-eq-memo (car targs) tpset smap dmap (fx- depth 1) memo))
-         ((and (or (equal hs "f32-vec") (equal hs "f64-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+         ((and (or (equal hs "f32-vec") (equal hs "f64-vec")) (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
           (values nil memo))
-         ((and (or (equal hs "i64-vec") (equal hs "i32-vec") (equal hs "u8-vec")) (fx= tlen 1) (xal-vec-len-lit-p (car targs)))
+         ((and (or (equal hs "i64-vec") (equal hs "i32-vec") (equal hs "u8-vec")) (fx= tlen 1)
+               (or (not (null (xal-vec-len-lit-p (car targs)))) (xal-t12-len-sym-p (car targs))))
           (values t memo))
          ((or (and (equal hs "vec") (or (fx= tlen 1) (fx= tlen 2)))
               (and (or (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
