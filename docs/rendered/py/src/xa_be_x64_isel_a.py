@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4361,4 +4361,24 @@ def xa_be_x64_emit_call_ext(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
                     )(xa_be_x64_emit([9, c_name], __th_1))
             )(st3)
             return xa_be_x64_emit_recv_c_ret(dsts, loc_map, vmap, fr, st4)
+
+# `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
+# xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
+# returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
+# commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
+def xa_be_x64_emit_fminmax(opstr, d0_xloc, args, loc_map, vmap, fr, data_map, st):
+    return xa_be_x64_emit_xmm_binop_ex(
+        (184 if al_equal(opstr, "l.fmin") else 185),
+        d0_xloc,
+        nth(0, args),
+        nth(1, args),
+        loc_map,
+        vmap,
+        fr,
+        data_map,
+        st,
+        "f64",
+        None,
+        None
+    )
 

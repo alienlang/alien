@@ -1816,6 +1816,10 @@ function xaBeA64InstWordG2(pcVaddr, lbls, op, a1, a2, a3, a4) {
     {
       return xaBeA64Dproc2Word(509616128n, 0n, a1, a2);
     }
+    case sym("fcsel-d"):
+    {
+      return xaBeA64U32((xaBeA64Dproc2Word(509611008n, a1, a2, a3) | al_wrap((xaBeA64CcCode(a4) << 12n))));
+    }
     case sym("fmov-dd"):
     {
       return xaBeA64Dproc2Word(509624320n, a1, a2, 0n);

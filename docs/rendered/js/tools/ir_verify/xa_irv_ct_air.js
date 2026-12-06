@@ -1813,12 +1813,18 @@ function xctFloatOpP(op) {
               (
                 al_equal(op, "l.fmsub") ||
                 (
-                  al_equal(op, "l.fcmp") ||
+                  al_equal(op, "l.fmin") ||
                   (
-                    al_equal(op, "l.cvt.i64.f64") ||
+                    al_equal(op, "l.fmax") ||
                     (
-                      al_equal(op, "l.cvt.f64.i64") ||
-                      (al_equal(op, "l.cvt.f32.f64") || al_equal(op, "l.cvt.f64.f32"))
+                      al_equal(op, "l.fcmp") ||
+                      (
+                        al_equal(op, "l.cvt.i64.f64") ||
+                        (
+                          al_equal(op, "l.cvt.f64.i64") ||
+                          (al_equal(op, "l.cvt.f32.f64") || al_equal(op, "l.cvt.f64.f32"))
+                        )
+                      )
                     )
                   )
                 )

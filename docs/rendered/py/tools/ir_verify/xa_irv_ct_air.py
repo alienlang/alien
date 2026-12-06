@@ -1428,12 +1428,18 @@ def xct_float_op_p(op: str) -> bool:
                             (
                                 al_equal(op, "l.fmsub") or
                                 (
-                                    al_equal(op, "l.fcmp") or
+                                    al_equal(op, "l.fmin") or
                                     (
-                                        al_equal(op, "l.cvt.i64.f64") or
+                                        al_equal(op, "l.fmax") or
                                         (
-                                            al_equal(op, "l.cvt.f64.i64") or
-                                            (al_equal(op, "l.cvt.f32.f64") or al_equal(op, "l.cvt.f64.f32"))
+                                            al_equal(op, "l.fcmp") or
+                                            (
+                                                al_equal(op, "l.cvt.i64.f64") or
+                                                (
+                                                    al_equal(op, "l.cvt.f64.i64") or
+                                                    (al_equal(op, "l.cvt.f32.f64") or al_equal(op, "l.cvt.f64.f32"))
+                                                )
+                                            )
                                         )
                                     )
                                 )

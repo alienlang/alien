@@ -893,7 +893,9 @@ def xcb_simd_float_p(op: int) -> bool:
             169,
             170,
             175,
-            176
+            176,
+            184,
+            185
         ]
     )
 

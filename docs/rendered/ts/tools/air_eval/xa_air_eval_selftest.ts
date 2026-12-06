@@ -342,7 +342,10 @@ function xaireTests11(acc: XaaeStList): XaaeStList {
   return acc_5;
 }
 
-/** Runs self-test cases `52c.str_load_past_nul_traps` to `52d.fbip_reverse_href_pair` (2 checks), prepending each result to `acc`. */
+/**
+ * Runs self-test cases `52c.str_load_past_nul_traps` to `52e.fmin_fmax_ieee_select` (3 checks), prepending each result to
+ * `acc`.
+ */
 // local
 /** @caps (!io !try) */
 function xaireTests12(acc: XaaeStList): XaaeStList {
@@ -350,7 +353,9 @@ function xaireTests12(acc: XaaeStList): XaaeStList {
   const acc_2 = xaireStCheck("52c.str_load_past_nul_traps", m52c, "xa_main", null, 1000n, null, sym("trap"), "type", acc);
   const m52d = "(air-module m52d\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= (v1 val) (h.const (i 1)))\n                      (= (v2 val) (h.const (i 2)))\n                      (= (vn val) (h.const nil))\n                      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n                      (l.store val p1 (i 8) v2)\n                      (l.store val p1 (i 16) vn)\n                      (= (c1 val) (l.tag p1 (i 1)))\n                      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n                      (l.store val p2 (i 8) v1)\n                      (l.store val p2 (i 16) c1)\n                      (= (c2 val) (l.tag p2 (i 1)))\n                      (= (rev val) (call.rt (sym rt_fbip_reverse) c2))\n                      (ret rev))))";
   const acc_3 = xaireStCheck("52d.fbip_reverse_href_pair", m52d, "xa_main", null, 1000n, null, sym("done"), "(2 1)", acc_2);
-  return acc_3;
+  const m52e = "(air-module m52e\n                  (func xa_main () -> (i64 i64 i64 i64 i64 i64 i64 i64)\n                    (block entry ()\n                      (= (z1 f64) (l.fmin (f #x8000000000000000) (f 0.0)))\n                      (= (z2 f64) (l.fmin (f 0.0) (f #x8000000000000000)))\n                      (= (z3 f64) (l.fmax (f #x8000000000000000) (f 0.0)))\n                      (= (z4 f64) (l.fmax (f 0.0) (f #x8000000000000000)))\n                      (= (n1 f64) (l.fmin (f #x7ff8000000000001) (f #x7ff8000000000002)))\n                      (= (n2 f64) (l.fmax (f #x7ff8000000000001) (f 1.0)))\n                      (= (n3 f64) (l.fmin (f 1.0) (f #x7ff8000000000002)))\n                      (= (o1 f64) (l.fmax (f -1.0) (f 2.0)))\n                      (= (b1 i64) (l.bitcast i64 z1))\n                      (= (b2 i64) (l.bitcast i64 z2))\n                      (= (b3 i64) (l.bitcast i64 z3))\n                      (= (b4 i64) (l.bitcast i64 z4))\n                      (= (b5 i64) (l.bitcast i64 n1))\n                      (= (b6 i64) (l.bitcast i64 n2))\n                      (= (b7 i64) (l.bitcast i64 n3))\n                      (= (b8 i64) (l.bitcast i64 o1))\n                      (ret b1 b2 b3 b4 b5 b6 b7 b8))))";
+  const acc_4 = xaireStCheck("52e.fmin_fmax_ieee_select", m52e, "xa_main", null, 1000n, null, sym("done"), "(values 0 -9223372036854775808 0 -9223372036854775808 9221120237041090562 4607182418800017408 9221120237041090562 4611686018427387904)", acc_3);
+  return acc_4;
 }
 
 /** Runs self-test cases `53a.rt_map_len_href` to `56.rt_str_nested_clo_and_raw_structs` (8 checks), prepending each result to `acc`. */

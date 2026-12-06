@@ -3676,6 +3676,8 @@ def xa_be_x64_lower_inst_op_lf(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             return xa_be_x64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "l.fcmp"):
         return xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+    elif (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")):
+        return xa_be_x64_emit_fminmax(opstr, d0_xloc, args, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "l.fence"):
         return xa_be_x64_emit_fence(ins, args, fr, st)
     else:

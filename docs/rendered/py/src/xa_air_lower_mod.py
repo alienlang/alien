@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 228 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3080,9 +3080,36 @@ def xa_air_l_rcc_any_f64_p(ptys):
     else:
         return xa_air_l_rcc_any_f64_p(tail(ptys))
 
-# First pass over the original definitions: parameter representations of live candidates with at most six
-# parameters, and the raw-return seed set (single `f64` return guard, one result, a body the lowering supports).
-# Returns `(ptys-map . rset)`.
+# Raw `f64` parameter budget of the target: the FP argument registers every raw position must fit in, since raw
+# values never travel in the GC-scanned TC extra-argument area (xmm0..xmm5 on Windows x64, xmm0..xmm7 on x86-64
+# SysV, d0..d7 on AArch64; wasm32 passes every parameter natively). GPR (`val`) positions past the register limit
+# still use that area, so the total parameter count is not limited.
+def xa_air_l_rcc_fp_cap(cmod):
+    if al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))):
+        return 6
+    else:
+        return 8
+
+# Keeps the first `k` raw "f64" positions of a representation list and demotes the later ones to "val".
+def xa_air_l_rcc_cap_ptys(ptys, k, acc):
+    if (ptys is None):
+        return reverse(acc)
+    elif al_equal(head(ptys), "f64"):
+        return xa_air_l_rcc_cap_ptys(tail(ptys), al_wrap((k - 1)), cons(("f64" if (k > 0) else "val"), acc))
+    else:
+        return xa_air_l_rcc_cap_ptys(tail(ptys), k, cons(head(ptys), acc))
+
+# Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
+def xa_air_l_rcc_cap_map(ks, pm, k, acc):
+    if (ks is None):
+        return acc
+    else:
+        np = xa_air_l_rcc_cap_ptys(xa_sb_get_val(head(ks), pm), k, None)
+        return xa_air_l_rcc_cap_map(tail(ks), pm, k, (xa_sb_put(head(ks), np, acc) if al_truthy(xa_air_l_rcc_any_f64_p(np)) else acc))
+
+# First pass over the original definitions: parameter representations of live candidates (any parameter count; the
+# FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
+# return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
 def xa_air_l_rcc_seed(defs, ctx, pm, rset):
     if (defs is None):
         return cons(pm, rset)
@@ -3091,7 +3118,7 @@ def xa_air_l_rcc_seed(defs, ctx, pm, rset):
         nm = nth(0, d)
         live = (
             (
-                (al_bool((not al_truthy(xa_sb_has_p(nm, ctx[3])))) and al_bool((xa_list_len(nth(1, d)) <= 6)))
+                al_bool((not al_truthy(xa_sb_has_p(nm, ctx[3]))))
                 if al_truthy(xa_sb_has_p(nm, ctx[0]))
                 else None
             )
@@ -3132,7 +3159,8 @@ def xa_air_l_rcc_head(e):
         return None
 
 # 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
-# (`f64sqrt`, `f64->str`), else 0 (user functions shadow builtins).
+# (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
+# builtins).
 def xa_air_l_rcc_f64_op_class(hn, fn_sigs):
     if al_truthy(xa_sb_has_p(hn, fn_sigs)):
         return 0
@@ -3144,7 +3172,11 @@ def xa_air_l_rcc_f64_op_class(hn, fn_sigs):
         al_equal(hn, "f64>") or
         al_equal(hn, "f64=")):
         return 2
-    elif (al_equal(hn, "f64sqrt") or al_equal(hn, "f64->str")):
+    elif (al_equal(hn, "f64sqrt") or
+        al_equal(hn, "f64->str") or
+        al_equal(hn, "f64->int") or
+        al_equal(hn, "int") or
+        al_equal(hn, "f64->bits")):
         return 1
     else:
         return 0
@@ -3416,15 +3448,93 @@ def xa_air_l_rcc_param_fix(defs, pm, rset, fpars, fn_sigs, iters):
         else:
             return head(r)
 
-# Proven-f64 parameter name sets of every function in `pm`.
-def xa_air_l_rcc_fpars(defs, pm, acc):
+# Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
+# xa-air-l-rcc-let-fpar finds.
+def xa_air_l_rcc_fpars(defs, pm, fn_sigs, acc):
     if (defs is None):
         return acc
     else:
         d = head(defs)
         nm = nth(0, d)
         ptys = (xa_sb_get_val(nm, pm) if stringp(nm) else None)
-        return xa_air_l_rcc_fpars(tail(defs), pm, (acc if (ptys is None) else xa_sb_put(nm, xa_air_l_rcc_fpar(nth(9, d), ptys, {}), acc)))
+        return xa_air_l_rcc_fpars(tail(defs), pm, fn_sigs, (
+            acc
+            if (ptys is None)
+            else xa_sb_put(
+                nm,
+                xa_air_l_rcc_let_fpar(nth(4, d), xa_air_l_rcc_fpar(nth(9, d), ptys, {}), fn_sigs, 4),
+                acc
+            )
+        ))
+
+# `fpar` plus the `let` / `let*` names of `body` every binding of which is statically an f64 (an f64 builtin result, a
+# name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
+# such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals; a name bound anywhere to
+# something else stays out. Only profitability depends on it (H->L lowering boxes whenever a use needs the box).
+def xa_air_l_rcc_let_fpar(body, fpar, fn_sigs, iters: int):
+    r = xa_air_l_rcc_let_scan([body], fpar, fn_sigs, {}, {})
+    nf = xa_air_l_rcc_let_merge(map_keys(head(r)), tail(r), fpar)
+    if ((iters <= 0) or al_num_eq(al_len(nf), al_len(fpar))):
+        return nf
+    else:
+        return xa_air_l_rcc_let_fpar(body, nf, fn_sigs, al_wrap((iters - 1)))
+
+# Adds the names of `ks` absent from `bad` to `fpar`.
+def xa_air_l_rcc_let_merge(ks, bad, fpar):
+    if (ks is None):
+        return fpar
+    elif al_truthy(xa_sb_has_p(head(ks), bad)):
+        return xa_air_l_rcc_let_merge(tail(ks), bad, fpar)
+    else:
+        return xa_air_l_rcc_let_merge(tail(ks), bad, xa_sb_put(head(ks), True, fpar))
+
+# Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
+# not (`bad`); returns `(good . bad)`.
+def xa_air_l_rcc_let_scan(stk, fpar, fn_sigs, good, bad):
+    if (stk is None):
+        return cons(good, bad)
+    else:
+        e = head(stk)
+        hn = (symbol_to_string(head(e)) if (pairp(e) and symbolp(head(e))) else "")
+        if (not pairp(e)):
+            return xa_air_l_rcc_let_scan(tail(stk), fpar, fn_sigs, good, bad)
+        elif (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+            return xa_air_l_rcc_let_scan(tail(stk), fpar, fn_sigs, good, bad)
+        elif ((al_equal(hn, "let") or al_equal(hn, "let*")) and
+            pairp(tail(e)) and
+            al_truthy(xa_air_proper_list_p(head(tail(e))))):
+            r = xa_air_l_rcc_let_binds(head(tail(e)), fpar, fn_sigs, good, bad, tail(tail(e)), tail(stk))
+            return xa_air_l_rcc_let_scan(nth(2, r), fpar, fn_sigs, nth(0, r), nth(1, r))
+        else:
+            return xa_air_l_rcc_let_scan(xa_air_l_rcc_push_all(e, tail(stk)), fpar, fn_sigs, good, bad)
+
+# Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
+# onto `stk`; returns `(good bad stk)`.
+def xa_air_l_rcc_let_binds(bs, fpar, fn_sigs, good, bad, body, stk):
+    if (not pairp(bs)):
+        return [good, bad, xa_air_l_rcc_push_all(body, stk)]
+    else:
+        b = head(bs)
+        v = (b if symbolp(b) else (head(head(b)) if (pairp(b) and pairp(head(b))) else (head(b) if pairp(b) else None)))
+        nm = (symbol_to_string(v) if symbolp(v) else None)
+        init = (head(tail(b)) if (pairp(b) and pairp(tail(b))) else None)
+        ok = (
+            (
+                (xa_air_l_rcc_known_f64_tails_p([init], fpar, fn_sigs) if pairp(tail(b)) else None)
+                if pairp(b)
+                else None
+            )
+            if (not (nm is None))
+            else None
+        )
+        return xa_air_l_rcc_let_binds(tail(bs), fpar, fn_sigs, (xa_sb_put(nm, True, good) if (al_truthy(ok) and (not (nm is None))) else good), (xa_sb_put(nm, True, bad) if ((not al_truthy(ok)) and (not (nm is None))) else bad), body, (xa_air_l_rcc_push_all(tail(b), stk) if pairp(b) else stk))
+
+# Pushes every element of a (possibly improper) list onto `stk`.
+def xa_air_l_rcc_push_all(xs, stk):
+    if pairp(xs):
+        return xa_air_l_rcc_push_all(tail(xs), cons(head(xs), stk))
+    else:
+        return stk
 
 # Attach `(ptys . rty)` to the signature of every function with a raw parameter or a raw return.
 def xa_air_l_rcc_attach(names, pm, rset, arities, fn_sigs):
@@ -3457,11 +3567,12 @@ def xa_air_l_rcc_arities(defs, acc):
             else acc
         ))
 
-# Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`) and return
-# the updated signature table.
-def xa_air_l_rcc_apply(defs, ctx, fn_sigs):
+# Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`, at most
+# `fcap` raw parameters per function) and return the updated signature table.
+def xa_air_l_rcc_apply(defs, ctx, fcap, fn_sigs):
     sr = xa_air_l_rcc_seed(defs, ctx, {}, {})
-    pm0 = head(sr)
+    pmu = head(sr)
+    pm0 = xa_air_l_rcc_cap_map(map_keys(pmu), pmu, fcap, {})
     rset0 = tail(sr)
     rset = (
         rset0
@@ -3471,7 +3582,7 @@ def xa_air_l_rcc_apply(defs, ctx, fn_sigs):
     pm = (
         pm0
         if al_num_eq(al_len(pm0), 0)
-        else xa_air_l_rcc_param_fix(defs, pm0, rset, xa_air_l_rcc_fpars(defs, pm0, {}), fn_sigs, al_wrap((al_len(pm0) + 8)))
+        else xa_air_l_rcc_param_fix(defs, pm0, rset, xa_air_l_rcc_fpars(defs, pmu, fn_sigs, {}), fn_sigs, al_wrap((al_len(pm0) + 8)))
     )
     names = xa_air_l_rcc_union(map_keys(pm), rset)
     if (names is None):
@@ -3561,7 +3672,7 @@ def xa_air_l_cw_apply(sd, cmod, tfn):
                 else xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, {})
             )
             return [
-                xa_air_l_rcc_apply(defs, head(sr), fn_sigs),
+                xa_air_l_rcc_apply(defs, head(sr), xa_air_l_rcc_fp_cap(cmod), fn_sigs),
                 xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None)
             ]
 
