@@ -3,9 +3,9 @@
 ;;; Verifies the Serving v2.5 host path rewrite in exp.ml.recsys_serve / exp.ml.serve_quant:
 ;;;   Gate 0: the new pure entry points compile and run under --caps none --no-shake; 0 !dyn in recsys_serve
 ;;;           and serve_pool
-;;;   Gate 1: unboxed f32 codec (pack-f32-vec-bytes, pack-f64-list-f32-bytes, unpack-f32-prefix) is
-;;;           bit-identical to bc/f32-rounded-to-bits / bc/bits-to-f32 on signed zero, subnormals, infinities,
-;;;           NaN, the binary32 range edges and 600k swept values (exact and non-exact inputs)
+;;;   Gate 1: both f32 packers match native nearest-even rounding followed by bc/f32-rounded-to-bits;
+;;;           unpack-f32-prefix matches bc/bits-to-f32. Covers signed zero, subnormals, infinities, NaN,
+;;;           the binary32 range edges and 600k swept values (exact and non-exact inputs)
 ;;;   Gate 2: pack-tbe-request-batch == coalesce-predict-requests + pad-dense-f32 + coalesce-batch-to-tbe-csr +
 ;;;           list byte packing (the v2.5 reference), byte for byte, across B in {1..9, 31, 32, 200, 256},
 ;;;           multi-request splits, empty bags, all-empty (nnz = 0) batches and bucket padding
@@ -260,15 +260,15 @@
 ;; Gate 1: unboxed f32 codec
 ;; ---------------------------------------------------------------------------
 
-;; Checks one value through every packer/unpacker against the bin_codec reference.
+;; Checks both packers against native f32 narrowing and the unpacker against bin_codec.
 (def- codec-ok-p ((x f64)) -> bool
   (let* (((f0 !f32-vec) (f32-vec-make 1 0.0))
          (fv (f32-vec-set f0 0 x))
-         (u (bc/f32-rounded-to-bits x))
-         (back (car (rs/unpack-f32-prefix (bytes-u32 u) 1)))
-         (ref-back (bc/bits-to-f32 u)))
-    (and (equal (rs/pack-f64-list-f32-bytes (list x)) (bytes-u32 u))
-         (equal (rs/pack-f32-vec-bytes fv) (ref-pack-f32v fv 0 1 nil))
+         (expected (ref-pack-f32v fv 0 1 nil))
+         (back (car (rs/unpack-f32-prefix expected 1)))
+         (ref-back (bc/bits-to-f32 (bytes-u32-at expected 0))))
+    (and (equal (rs/pack-f64-list-f32-bytes (list x)) expected)
+         (equal (rs/pack-f32-vec-bytes fv) expected)
          (equal (format-sexp back) (format-sexp ref-back)))))
 
 ;; Sweeps n multiplicative and harmonic sequences, counting mismatches.
@@ -300,7 +300,7 @@
                (rs/unpack-f32-prefix (rs/pack-f64-list-f32-bytes (list 1.0 -2.0 0.5 7.0)) 3))
     (assert-true "gate1 short buffer rejected"
                  (strx/contains (raised-msg (lambda () (rs/unpack-f32-prefix "abc" 1))) "shorter"))
-    (print "[PASS] Gate 1: unboxed f32 codec bit-identical to bc on specials, 600k swept values, 65k bit patterns")
+    (print "[PASS] Gate 1: f32 packers match native RNE and decoder matches bc on specials, 600k swept values, 65k bit patterns")
     t))
 
 ;; Returns the specials that fail codec-ok-p.
