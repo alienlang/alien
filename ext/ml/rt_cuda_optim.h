@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "rt_common.h"
+#include "rt_cuda_train_fused.h"
 
 /* -------------------------------------------------------------------------
  * Built-in PTX 7.0 Multi-Tensor Optimizer, Global L2 Grad-Clip & GradScaler
@@ -37,6 +38,11 @@
  * like PyTorch's default capturable=False path. Betas must stay constant over a
  * run (bias-correction powers are carried as running products in the state).
  * The global norm is bit-deterministic (fixed-order per-CTA partials).
+ *
+ * CUDA_ADAMW_FUSED_STEP uses OPTIM_MULTI_ADAMW's operands and always applies
+ * decoupled weight decay. CUDA_CLIP_GRAD_NORM_FUSED uses OPTIM_MULTI_GRAD_NORM's
+ * operands. It stages the clip coefficient without rewriting gradients: pass
+ * USE_NORM (flag 1) to the AdamW step to apply it and honor nonfinite skipping.
  *
  * Step-order contract (host-enforced per state for USE_NORM launches): per step,
  * run GRAD_NORM over every list (all but the last with NO_FINALIZE), then the
@@ -609,6 +615,7 @@ typedef struct {
 
 typedef struct {
     RtState *st;
+    RtTrainFused train;
     CUfunction fn_gnorm_f32;
     CUfunction fn_gnorm_bf16;
     CUfunction fn_adamw_f32;
@@ -707,13 +714,14 @@ static void rt_cuda_optim_ctx_free(void *p) {
     for (int i = 0; i < cx->n_zombies; ++i) {
         if (cx->zombies[i].dev && st && st->cu.cuMemFree_v2) st->cu.cuMemFree_v2(cx->zombies[i].dev);
     }
+    if (cx->train.mod && st && st->cu.cuModuleUnload) st->cu.cuModuleUnload(cx->train.mod);
     free(cx->zombies);
     free(cx);
 }
 
 static RtOptimCtx *rt_optim_ctx(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !st->cu.loaded) {
-        rt_optim_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "OPTIM_* requires the CUDA backend");
+        rt_optim_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "training and optimizer verbs require the CUDA backend");
         return NULL;
     }
     if (!st->cu.optim_ctx) {
@@ -1269,10 +1277,41 @@ static bool rt_optim_state_io(RtState *st, RtSlot *s, RtOptimStateImg *img, bool
  * RPC dispatcher. Returns 1 = handled OK, -1 = handled ERROR, 0 = unknown verb.
  * ------------------------------------------------------------------------- */
 
+static int rt_cuda_train_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                                       char *errcode, char *errbuf, size_t errsz) {
+    if (strcmp(verb, "CUDA_CROSS_ENTROPY_FWD_BWD") == 0) {
+        RtOptimCtx *cx = rt_optim_ctx(st, errcode, errbuf, errsz);
+        return cx && rt_train_xent(st, &cx->train, toks, ntoks, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    /* Reuse the XFORM fused backward kernels, including stride/alias validation. */
+    bool swiglu = strcmp(verb, "CUDA_SWIGLU_BWD") == 0;
+    if (!swiglu && strcmp(verb, "CUDA_RMSNORM_RESIDUAL_BWD") != 0) return 0;
+    if (!st->is_cuda || !st->cu.loaded) {
+        rt_optim_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "fused backward requires the CUDA backend");
+        return -1;
+    }
+    bool ok = swiglu ? rt_xf_swiglu_bwd(st, toks, ntoks, errcode, errbuf, errsz)
+                     : rt_xf_rmsnorm_bwd(st, toks, ntoks, errcode, errbuf, errsz);
+    return ok ? 1 : -1;
+}
+
 static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                       char *payload, size_t payload_sz,
                                       char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "OPTIM_", 6) != 0) return 0;
+    bool fused_adamw = false;
+    if (strncmp(verb, "CUDA_", 5) == 0) {
+        if (strcmp(verb, "CUDA_ADAMW_FUSED_STEP") == 0) {
+            fused_adamw = true;
+            verb = "OPTIM_MULTI_ADAMW";
+        } else if (strcmp(verb, "CUDA_CLIP_GRAD_NORM_FUSED") == 0) {
+            verb = "OPTIM_MULTI_GRAD_NORM";
+        } else {
+            payload[0] = '\0';
+            return rt_cuda_train_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+        }
+    } else if (strncmp(verb, "OPTIM_", 6) != 0) {
+        return 0;
+    }
     payload[0] = '\0';
     if (!rt_cuda_ensure_optim_mod(st, errcode, errbuf, errsz)) return -1;
     RtOptimCtx *cx = (RtOptimCtx *)st->cu.optim_ctx;
@@ -1496,6 +1535,7 @@ static int rt_cuda_optim_try_dispatch(RtState *st, const char *verb, char **toks
         RtOptimStateReg *reg = NULL;
         RtSlot *s = rt_optim_state_slot(st, toks[4], &reg, errcode, errbuf, errsz);
         if (!s) return -1;
+        if (fused_adamw) flags |= RT_OPTIM_F_DECOUPLED;
         return rt_optim_adamw(st, l, s, reg, lr, b1, b2, eps, wd, (uint32_t)flags, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "OPTIM_MULTI_SGD") == 0) {
