@@ -19,6 +19,49 @@ static bool amev_kind_has_str(uint8_t kind) {
            kind == AM_EV_DEEP_LINK || kind == AM_EV_NATIVE_EVENT;
 }
 
+/* Wave 3 per-kind field thresholds (docs/EXP-MOBILE-WAVE3.md §A.4). Kept
+ * file-local so the admission rule can only move through the single
+ * am_amev_decode_profile authority in this file. */
+#define AM_WAVE3_SWIPE_MIN_Q4      768       /* 48 pt @ q4 */
+#define AM_WAVE3_SWIPE_MAX_ELAPSED 500U      /* milliseconds */
+#define AM_WAVE3_REFRESH_MIN_Q4    1024      /* 64 pt @ q4 */
+#define AM_WAVE3_DEEP_LINK_MAX     2048U     /* bytes of route path */
+
+/* True iff `ch` is a legal canonical-route byte (ASCII [A-Za-z0-9_-]). A dot,
+ * slash, percent escape, query/fragment, or any other byte breaks the
+ * segment; the caller handles the top-level `/` separator. */
+static bool am_route_segment_byte(uint8_t ch) {
+    return (ch >= 'A' && ch <= 'Z') ||
+           (ch >= 'a' && ch <= 'z') ||
+           (ch >= '0' && ch <= '9') ||
+           ch == '_' || ch == '-';
+}
+
+/* Validate a Wave 3 DEEP_LINK canonical route path (§A.5.4). The payload is
+ * exactly `/` or `/` followed by slash-separated nonempty segments of
+ * `[A-Za-z0-9_-]+`, case-sensitive, with no trailing slash (except the bare
+ * `/`), no dots, escapes, query, fragment, ports, credentials or implicit
+ * canonicalization. Bounded to AM_WAVE3_DEEP_LINK_MAX bytes. */
+bool am_deep_link_route_valid(const uint8_t *s, uint32_t len) {
+    if (s == NULL || len == 0U || len > AM_WAVE3_DEEP_LINK_MAX) return false;
+    if (s[0] != (uint8_t)'/') return false;
+    if (len == 1U) return true; /* bare "/" */
+    /* Walk slash-separated nonempty segments; every byte after the leading
+     * "/" must either open a new segment or extend the current one. */
+    uint32_t seg_start = 1U;
+    for (uint32_t i = 1U; i < len; ++i) {
+        uint8_t c = s[i];
+        if (c == (uint8_t)'/') {
+            if (i == seg_start) return false; /* empty segment */
+            seg_start = i + 1U;
+            continue;
+        }
+        if (!am_route_segment_byte(c)) return false;
+    }
+    if (seg_start == len) return false; /* trailing slash past the bare "/" */
+    return true;
+}
+
 bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len) {
     if (s == NULL || len == 0U || len > max_len) return false;
     for (uint32_t i = 0; i < len; ++i) {
@@ -149,6 +192,88 @@ int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmE
                 if (r->arg4_u != 0U) return AM_ERR_INVALID;
                 if (r->str_len > AM_NATIVE_EVENT_STR_MAX) return AM_ERR_INVALID;
                 if (am_bytes_have_nul(r->str, r->str_len)) return AM_ERR_INVALID;
+                break;
+            /* Wave 3 record semantics: these kinds are unreachable in
+             * AM_PROFILE_LEGACY_V1 (am_profile_event_admitted rejects them
+             * above) so the branches gate wave3-v1 and ui-v1 only. */
+            case AM_EV_LONG_PRESS:
+                /* Legacy accepts LONG_PRESS as a bindable UI event with
+                 * nonzero target/handler but no further slot constraints;
+                 * keep legacy's permissive shape untouched. Wave 3 and
+                 * ui-v1 tighten the record to force a bound target and
+                 * forbid stray slot payload bits. */
+                if (profile != AM_PROFILE_LEGACY_V1) {
+                    if (r->target_node_id == 0U || r->handler_id == 0U) return AM_ERR_INVALID;
+                    if (r->arg0 != 0 || r->arg1_u != 0U || r->arg2 != 0 || r->arg4_u != 0U) return AM_ERR_INVALID;
+                    if (r->str_len != 0U) return AM_ERR_INVALID;
+                }
+                break;
+            case AM_EV_NAV_POP:
+                /* Live legacy codec did not reject nonzero target/handler on
+                 * NAV_POP; Wave 3 / UI v1 tighten it (§A.4, §A.6 Layer D). */
+                if (profile != AM_PROFILE_LEGACY_V1) {
+                    if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
+                    if (r->arg0 != 0 || r->arg2 != 0 || r->arg4_u != 0U) return AM_ERR_INVALID;
+                    if (r->str_len != 0U) return AM_ERR_INVALID;
+                    /* arg1 carries resulting depth 0..AM_MAX_PRESENT_DEPTH-1. */
+                    if (r->arg1 < 0 || r->arg1 >= (int32_t)AM_MAX_PRESENT_DEPTH) return AM_ERR_INVALID;
+                }
+                break;
+            case AM_EV_TIMER:
+            case AM_EV_EFFECT_RESULT:
+                /* Wave 3 tightens globals to target==0 && handler==0. Legacy
+                 * matches live code and only enforces it on VIEWPORT. */
+                if (profile != AM_PROFILE_LEGACY_V1) {
+                    if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
+                }
+                break;
+            case AM_EV_SWIPE: {
+                if (r->target_node_id == 0U || r->handler_id == 0U) return AM_ERR_INVALID;
+                if (r->arg1 < 1 || r->arg1 > 4) return AM_ERR_INVALID;
+                if (r->arg0 < AM_Q4_COORD_MIN || r->arg0 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg2 < AM_Q4_COORD_MIN || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg4_u < 1U || r->arg4_u > AM_WAVE3_SWIPE_MAX_ELAPSED) return AM_ERR_INVALID;
+                if (r->str_len != 0U || r->aux_seq != 0U) return AM_ERR_INVALID;
+                /* Dominance: a=max(|dx|,|dy|); b=min. Require a>=768, a>=2b.
+                 * Use i64 so |INT32_MIN| does not wrap. */
+                int64_t adx = r->arg0 < 0 ? -r->arg0 : r->arg0;
+                int64_t ady = (int64_t)r->arg2 < 0 ? -(int64_t)r->arg2 : (int64_t)r->arg2;
+                int64_t amax = adx > ady ? adx : ady;
+                int64_t amin = adx < ady ? adx : ady;
+                if (amax < AM_WAVE3_SWIPE_MIN_Q4) return AM_ERR_INVALID;
+                if (amax < 2 * amin) return AM_ERR_INVALID;
+                /* Sign/axis agreement with direction (1 left, 2 right, 3 up, 4 down). */
+                switch (r->arg1) {
+                    case 1: if (adx < ady || r->arg0 >= 0) return AM_ERR_INVALID; break;
+                    case 2: if (adx < ady || r->arg0 <= 0) return AM_ERR_INVALID; break;
+                    case 3: if (ady < adx || r->arg2 >= 0) return AM_ERR_INVALID; break;
+                    case 4: if (ady < adx || r->arg2 <= 0) return AM_ERR_INVALID; break;
+                    default: return AM_ERR_INVALID;
+                }
+                break;
+            }
+            case AM_EV_REFRESH:
+                if (r->target_node_id == 0U || r->handler_id == 0U) return AM_ERR_INVALID;
+                if (r->arg0 < AM_WAVE3_REFRESH_MIN_Q4 || r->arg0 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg1 != 0 || r->arg2 != 0 || r->arg4_u != 0U) return AM_ERR_INVALID;
+                if (r->str_len != 0U || r->aux_seq != 0U) return AM_ERR_INVALID;
+                break;
+            case AM_EV_INSETS:
+                if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
+                if (r->arg0 != 0) return AM_ERR_INVALID;
+                if (r->arg1 < 0 || r->arg1 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg2 < 0 || r->arg2 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg3 < 0 || r->arg3 > AM_Q4_COORD_MAX) return AM_ERR_INVALID;
+                if (r->arg4_u != 0U) return AM_ERR_INVALID;
+                if (r->str_len != 0U) return AM_ERR_INVALID;
+                if (r->aux_seq < 1U || r->aux_seq >= AM_ROLLOVER_LIMIT) return AM_ERR_INVALID;
+                break;
+            case AM_EV_DEEP_LINK:
+                if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
+                if (r->arg0 != 0 || r->arg1_u != 0U || r->arg2 != 0) return AM_ERR_INVALID;
+                if (r->arg4_u != 0U || r->aux_seq != 0U) return AM_ERR_INVALID;
+                if (r->str_len == 0U || r->str_len > AM_WAVE3_DEEP_LINK_MAX) return AM_ERR_INVALID;
+                if (!am_deep_link_route_valid(r->str, (uint32_t)r->str_len)) return AM_ERR_INVALID;
                 break;
             default:
                 break;

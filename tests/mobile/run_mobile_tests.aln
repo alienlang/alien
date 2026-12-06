@@ -558,6 +558,7 @@
       "tests/mobile/test_r79_aot_const_str.aln"
       "tests/mobile/test_r79_vnode_admission.aln"
       "tests/mobile/test_r79_aot_str_pool.aln"
+      "tests/mobile/test_wave3_amev_validation.aln"
       "tests/mobile/ui_v1_native_fixture.aln"
       "lib/exp/mobile/gen_proto_ids.aln"
       "tests/mobile/r15_textfield.aln"
@@ -610,6 +611,7 @@
         (list "tests/mobile/test_r72_mcache_thrash.c")
         (list "tests/mobile/test_r79_aot_const_str.c")
         (list "tests/mobile/test_r60_view_order_regress.c")
+        (list "tests/mobile/test_wave3_amev_validation.c")
         (list "tests/mobile/test_ui_v1_core.c")
         (list "tests/mobile/test_ios_ui_v1.c")
         (list "bench/mobile/am_napi_addon.c")
@@ -811,6 +813,39 @@
              (f8 (if (= f7 0) (run "UI v1 iOS host release run" (list irel)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
+;; Wave 3 AMEV per-kind validation gate (§A.4): pure Alien + matching C
+;; driver exercising SWIPE/REFRESH/INSETS/DEEP_LINK/LONG_PRESS/NAV_POP under
+;; both AM_PROFILE_LEGACY_V1 and AM_PROFILE_WAVE3_V1, plus the canonical
+;; DEEP_LINK route grammar. Both drivers consume the same raw wire frames so
+;; a divergence in am_amev_decode_profile vs decode-amev-profile fails the
+;; gate immediately. Runs under trapping UBSan + Valgrind + release-mode.
+(def- wave3-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_ (sh/mkdir-p dir))
+         (aln-bin (cat dir "/wave3-amev-aln"))
+         (f1 (run "Wave 3 AMEV validation Alien compile"
+               (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "io"
+                     "--file" "tests/mobile/test_wave3_amev_validation.aln"
+                     "--bin" aln-bin)))
+         (f2 (if (= f1 0)
+               (run "Wave 3 AMEV validation Alien run"
+                 (list aln-bin "--call" "main"))
+               1))
+         (clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print "[SKIP] Wave 3 C11 AMEV validation: clang not found") (+ f1 f2))
+      (let* ((f3 (ubsan-valgrind clang-opt "Wave 3 AMEV validation"
+                   (cat dir "/wave3-amev-ubsan")
+                   (cons "tests/mobile/test_wave3_amev_validation.c" (core-srcs))
+                   nil nil))
+             (rel (cat dir "/wave3-amev-release"))
+             (f4 (run "Wave 3 AMEV validation release compile"
+                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                 "-DALIEN_MOBILE_RELEASE" "-Iext/mobile/core"
+                                 "tests/mobile/test_wave3_amev_validation.c")
+                           (append (core-srcs) (list "-o" rel)))))
+             (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1)))
+        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -874,8 +909,10 @@
          ;; R57: lay_fill's 256-level cap, lay_build_roots entry/OOM order and am_rt_mk_vnode shape and style rules.
          (f21 (alien-regress r48 "R57 exp.mobile/C admission parity regressions" "test_r57_mobile_parity_regress"))
          ;; R60: construction, then lay_build_roots/lay_fill, then layout, across every root and lazy row.
-         (f22 (r60-order-suite r48)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 f22)))))))))))))))))))))))
+         (f22 (r60-order-suite r48))
+         ;; Wave 3 AMEV + runtime admission parity (pure Alien + C driver).
+         (f23 (wave3-suite (cat root "/wave3"))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 f23))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
