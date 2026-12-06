@@ -291,7 +291,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-web test-acr test-acr-a64 verify-acr verify-ml crypto-extract verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-web test-acr test-acr-a64 verify-acr verify-mvc verify-ml crypto-extract verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -841,6 +841,12 @@ verify-acr: build/alien-compiler build/alien build/alien-run
 	done; \
 	[ "$$found" = "1" ] || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }
 
+# Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml.
+verify-mvc: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean
+
 # Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib/exp
 # sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
 crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
@@ -940,7 +946,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-verify: all verify-acr verify-ml verify-crypto
+verify: all verify-acr verify-ml verify-crypto verify-mvc
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
 	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi
