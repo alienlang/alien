@@ -106,35 +106,48 @@
   (defmacro g-fast-breaks (st c)
     `(let ((p# (fxand ,st 15))) (not (or (fx= p# 7) (and (fx> ,c 0) (fx= p# 9))))))
 
-  ;; Counts the clusters of a run from byte i in which every code point starts its own cluster: printable ASCII and
-  ;; two- and three-byte plain scalars (st 0 after them) and Hangul syllables (st 12 or 13, LV or LVT, after them; a
-  ;; syllable also breaks after plain text and after a syllable). Returns acc * 2^31 + st * 2^27 + the end of the run.
+  ;; True when the four bytes of the ASCII word w are all printable (0x20..0x7E): no byte below 0x20 (the exact
+  ;; SWAR test for bytes under n <= 128) and none equal to 0x7F (which alone carries into the high bit when 1 is added).
+  (defmacro printable4? (w)
+    `(let ((w# ,w))
+       (fx= (fxand (fxor (fxand (fx- w# 538976288) (fxxor w# -1)) (fx+ w# 16843009)) 2155905152) 0)))
+
+  ;; True when the three-byte sequence in the low bytes of word w is a Hangul syllable (U+AC00..U+D7A3).
+  (defmacro syllable-w? (w)
+    `(let* ((w# ,w) (cp# (fxor (fxor (fxshl (fxand w# 15) 12) (fxand (fxshr w# 2) 4032)) (fxand (fxshr w# 16) 63))))
+       (and (fx>= cp# 44032) (fx<= cp# 55203))))
+
+  ;; Counts, one little-endian word at a time, the run from byte i in which every code point starts its own cluster
+  ;; (acc is the total so far): printable ASCII (four at once), two- and three-byte plain scalars (st 0 after them)
+  ;; and Hangul syllables (st 14 after them, resolved to LV or LVT when the run ends). Then continues g-count.
   (def- g-plain ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      (g-pack acc st i)
-      (let ((b (byte s i)))
+    (if (fx> (fx+ i 4) n)
+      (g-resume s n i st acc)
+      (let ((w (bytes-u32-at s i)))
         (cond
-          ((fx< b 128) (if (and (fx>= b 32) (fx< b 127)) (g-plain s n (fx+ i 1) 0 (fx+ acc 1)) (g-pack acc st i)))
-          ((and (fx< b 224) (fx>= b 194) (fx< (fx+ i 1) n))
-           (let ((c (byte s (fx+ i 1))))
-             (if (and (fx= (fxand c 192) 128) (sd/g-plain2 b c)) (g-plain s n (fx+ i 2) 0 (fx+ acc 1)) (g-pack acc st i))))
-          ((and (fx>= b 224) (fx< b 240) (fx< (fx+ i 2) n))
-           (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
-             (cond
-               ((not (and (fx= (fxand c2 192) 128) (u/ok3 b c1))) (g-pack acc st i))
-               ((sd/g-plain3 b c1 c2) (g-plain s n (fx+ i 3) 0 (fx+ acc 1)))
-               (t (let ((cp (u/cp3 b c1 c2)))
-                    (if (and (fx>= cp 44032) (fx<= cp 55203))
-                      (g-plain s n (fx+ i 3) (if (fx= (fxmod (fx- cp 44032) 28) 0) 12 13) (fx+ acc 1))
-                      (g-pack acc st i)))))))
-          (t (g-pack acc st i))))))
+          ((fx= (fxand w 128) 0)
+           (cond
+             ((and (fx= (fxand w 2155905152) 0) (printable4? w)) (g-plain s n (fx+ i 4) 0 (fx+ acc 4)))
+             ((let ((b (fxand w 255))) (and (fx>= b 32) (fx< b 127))) (g-plain s n (fx+ i 1) 0 (fx+ acc 1)))
+             (t (g-resume s n i st acc))))
+          ((u/w2? w) (if (sd/g-plain-w2 w) (g-plain s n (fx+ i 2) 0 (fx+ acc 1)) (g-resume s n i st acc)))
+          ((u/w3? w)
+           (cond
+             ((sd/g-plain-w3 w) (g-plain s n (fx+ i 3) 0 (fx+ acc 1)))
+             ((syllable-w? w) (g-plain s n (fx+ i 3) 14 (fx+ acc 1)))
+             (t (g-resume s n i st acc))))
+          (t (g-resume s n i st acc))))))
 
-  ;; Packs a g-plain result.
-  (defmacro g-pack (acc st i)
-    `(fxor (fxshl ,acc 31) (fxor (fxshl ,st 27) ,i)))
+  ;; Continues g-count at byte i after a g-plain run; the syllable marker 14 becomes the class (12 LV, 13 LVT) of
+  ;; the Hangul syllable that ends at i.
+  (def- g-resume ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
+    (if (fx= st 14)
+      (let ((cp (u/cp3 (byte s (fx- i 3)) (byte s (fx- i 2)) (byte s (fx- i 1)))))
+        (g-count s n i (if (fx= (fxmod (fx- cp 44032) 28) 0) 12 13) acc))
+      (g-count s n i st acc)))
 
-  ;; Counts the cluster boundaries of s from byte i (state st); -1 for ill-formed UTF-8. After a code point that
-  ;; starts a new cluster, the run that follows is counted by g-plain.
+  ;; Counts the cluster boundaries of s from byte i (state st, acc the total so far); -1 for ill-formed UTF-8. After a
+  ;; code point that starts a new cluster, the run that follows is counted by g-plain.
   (def- g-count ((s str) (n i64) (i i64) (st i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
@@ -143,11 +156,7 @@
           -1
           (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (c (g-fast cp)))
             (cond
-              ((fx>= c 0)
-               (if (g-fast-breaks st c)
-                 (let ((r (g-plain s n j c 0)))
-                   (g-count s n (fxand r 134217727) (fxand (fxshr r 27) 15) (fx+ (fx+ acc 1) (fxshr r 31))))
-                 (g-count s n j c acc)))
+              ((fx>= c 0) (if (g-fast-breaks st c) (g-plain s n j c (fx+ acc 1)) (g-count s n j c acc)))
               (t (let ((r (g-step st (seg-at cp))))
                    (g-count s n j (fxand r 511) (fx+ acc (fxshr r 9)))))))))))
 

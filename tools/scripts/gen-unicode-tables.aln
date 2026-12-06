@@ -535,6 +535,90 @@
         (aux-loop dec comps (fx+ cp 1) (i64-vec-set arr cp (strbuf-len sb)) (push-aux sb dec cp ps))))))
 
 ;; ---------------------------------------------------------------------------
+;; NFD fast path data
+;; ---------------------------------------------------------------------------
+
+;; Appends the UTF-8 encoding of the scalar cp.
+(def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+    ((fx< cp 65536)
+     (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))) (fxor 128 (fxand (fxshr cp 6) 63)))
+                        (fxor 128 (fxand cp 63))))
+    (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
+                                                                (fxor 128 (fxand (fxshr cp 12) 63)))
+                                             (fxor 128 (fxand (fxshr cp 6) 63)))
+                          (fxor 128 (fxand cp 63))))))
+
+;; Appends the UTF-8 encodings of cps in order.
+(def- push-utf8s ((sb !strbuf) (cps (list i64))) -> !strbuf
+  (if (null cps) sb (push-utf8s (push-utf8 sb (car cps)) (cdr cps))))
+
+;; True when every code point of ds is a non-starter of class at least last (canonical order, no starter).
+(def- marks-ordered? ((ccc i64-vec) (ds (list i64)) (last i64)) -> bool
+  (cond ((null ds) t)
+        ((fx< (i64-vec-ref ccc (car ds)) last) nil)
+        (t (marks-ordered? ccc (cdr ds) (i64-vec-ref ccc (car ds))))))
+
+;; True when the starter cp has a canonical decomposition ds that NFD can write as is: not a Hangul syllable, ds
+;; starts with a starter and the rest are non-starters in canonical order (none can contain '"', '\' or U+2014).
+(def- nfd-fast? ((ccc i64-vec) (cp i64) (ds (list i64))) -> bool
+  (and (not (hangul? cp)) (not (equal ds (list cp))) (fx= (i64-vec-ref ccc cp) 0) (fx= (i64-vec-ref ccc (car ds)) 0)
+       (marks-ordered? ccc (cdr ds) 1) (null (member 34 ds)) (null (member 92 ds)) (null (member 8212 ds))))
+
+;; NFD fast path tables: per code point (offset << 5) | byte length of its decomposition in the UTF-8 blob (0 when
+;; it has none that can be written as is), and the blob.
+(struct Nfdf (arr i64-vec) (blob str))
+
+;; Builds the NFD fast path tables for the code points from cp.
+(def- nfd-fast-loop ((ud Ud) (cp i64) (arr !i64-vec) (sb !strbuf)) -> Nfdf
+  (cond
+    ((fx>= cp (ncp)) (make-nfdf arr (strbuf-to-str sb)))
+    ((null (get (ud-dec ud) cp)) (nfd-fast-loop ud (fx+ cp 1) arr sb))
+    (t
+     (let ((ds (decompose (ud-dec ud) cp nil)))
+       (if (nfd-fast? (ud-ccc ud) cp ds)
+         (nfd-fast-loop ud (fx+ cp 1) (i64-vec-set arr cp (fxor (fxshl (strbuf-len sb) 5) (utf8-size ds 0))) (push-utf8s sb ds))
+         (nfd-fast-loop ud (fx+ cp 1) arr sb))))))
+
+;; Total UTF-8 size of cps.
+(def- utf8-size ((cps (list i64)) (acc i64)) -> i64
+  (if (null cps)
+    acc
+    (utf8-size (cdr cps) (fx+ acc (cond ((fx< (car cps) 128) 1) ((fx< (car cps) 2048) 2) ((fx< (car cps) 65536) 3) (t 4))))))
+
+;; The UTF-8 of every Hangul L V pair (399 pairs of 6 bytes, index (cp - U+AC00) / 28).
+(def- hangul-lv ((k i64) (sb !strbuf)) -> str
+  (if (fx>= k 399)
+    (strbuf-to-str sb)
+    (hangul-lv (fx+ k 1) (push-utf8 (push-utf8 sb (fx+ 4352 (fx/ k 21))) (fx+ 4449 (fxmod k 21))))))
+
+;; The UTF-8 of every Hangul T jamo (index 1..27; index 0 is a 3-byte filler).
+(def- hangul-t ((k i64) (sb !strbuf)) -> str
+  (cond ((fx>= k 28) (strbuf-to-str sb))
+        ((fx= k 0) (hangul-t 1 (strbuf-push-str! sb "###")))
+        (t (hangul-t (fx+ k 1) (push-utf8 sb (fx+ 4519 k))))))
+
+;; Source lines of the NFD fast path data and accessors.
+(def- nfd-fast-defs ((ud Ud)) -> (list str)
+  (let ((nf (nfd-fast-loop ud 0 (i64-vec-make (ncp) 0) (strbuf-new 16384))))
+    (append
+      (trie-defs "nfd-fast" "NFD fast path: (offset << 5) | byte length of the decomposition of cp in nfd-utf8, 0 when none."
+                 (build-trie (nfdf-arr nf)))
+      (append
+        (pub-lit-def "nfd-utf8" "UTF-8 of every canonical decomposition that NFD writes as is (see nfd-fast)." (nfdf-blob nf))
+        (append
+          (list "")
+          (append
+            (pub-lit-def "nfd-lv" "UTF-8 of the Hangul L V jamo pair of each syllable index (cp - U+AC00) / 28, 6 bytes each."
+                         (hangul-lv 0 (strbuf-new 2400)))
+            (append (list "")
+                    (append (pub-lit-def "nfd-t" "UTF-8 of each Hangul T jamo by index 1..27 (index 0 is a filler), 3 bytes each."
+                                         (hangul-t 0 (strbuf-new 84)))
+                            (list "")))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Case data (Unicode 16.0 section 3.13, SpecialCasing.txt, CaseFolding.txt)
 ;; ---------------------------------------------------------------------------
 
@@ -1019,8 +1103,10 @@
           (header "lib/exp/unicode_data_norm.aln"
                   "Internal to exp.unicode: UAX #15 normalization classes, decompositions and primary composites.")
           (list "(module exp.unicode_data_norm"
-                "  (export norm-class norm-info norm-qbits norm-qbits-idx norm-qbits-leaf nfc-clean2 nfc-clean3 nfc-clean-idx"
-                "          nfc-clean-leaf aux-of decomp-len decomp-cp comp-count"
+                "  (export norm-class norm-info norm-qbits norm-qbits-idx norm-qbits-leaf nfc-clean-w2 nfc-clean-w3 nfc-clean-w4 nfc-clean-t2"
+                "          nfc-clean-i3 nfc-clean-l3 nfd-clean-w2 nfd-clean-w3 nfd-clean-w4 nfd-clean-t2 nfd-clean-i3 nfd-clean-l3"
+                "          starter-w2 starter-w3 starter-w4 starter-t2 starter-i3 starter-l3 nfd-fast nfd-utf8 nfd-lv nfd-t"
+                "          aux-of decomp-len decomp-cp comp-count"
                 "          comp-second comp-composite)"
                 "")
           (reader-defs)
@@ -1036,6 +1122,10 @@
                 "")
           (bitset-defs "nfc-clean" "combining class 0 and NFC_QC Yes"
                        (lambda ((cp i64)) -> bool (fx= (fxand (norm-bits np cp) 1) 1)))
+          (bitset-defs "nfd-clean" "combining class 0 and NFD_QC Yes"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (norm-bits np cp) 2) 2)))
+          (bitset-defs "starter" "combining class 0" (lambda ((cp i64)) -> bool (fx= (i64-vec-ref (nprops-ccc np) cp) 0)))
+          (nfd-fast-defs ud)
           (qbits-defs "norm-qbits" (cat "Quick bits of the BMP scalar cp: bit f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD) is set when cp "
                                         "has combining class 0 and quick check Yes under f.")
                       (lambda ((cp i64)) -> i64 (norm-bits np cp)) 15)
@@ -1077,6 +1167,20 @@
         "    (d3 (aux-data) (fx+ (fx+ (pairs-at o) (fx* 6 i)) 3)))"))
 
 ;; Source of lib/exp/unicode_data_case.aln.
+;; Two-byte mapping table of full lowercasing (sel 0), uppercasing (1) or folding (3): at 2 * ((c6 << 5) | b5) the
+;; UTF-8 of the single two-byte code point that the two-byte code point (b5 << 6) | c6 maps to, else "##" (no
+;; mapping of that shape; U+03A3 when lowercasing, whose mapping depends on context).
+(def- map2-table ((cp-props Cprops) (sel i64) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p 2048)
+    (strbuf-to-str sb)
+    (let* ((cp (fxor (fxshl (fxand p 31) 6) (fxshr p 5)))
+           (m (if (fx< cp 128)
+                nil
+                (let ((f (full-of cp-props cp))) (case sel (0 (full-lower f)) (1 (full-upper f)) (else (full-fold f))))))
+           (ok (and (pairp m) (null (cdr m)) (fx>= (car m) 128) (fx< (car m) 2048) (not (fx= (car m) cp))
+                    (not (and (fx= sel 0) (fx= cp 931))))))
+      (map2-table cp-props sel (fx+ p 1) (if ok (push-utf8 sb (car m)) (strbuf-push-str! sb "##"))))))
+
 (def- emit-case ((cp-props Cprops)) -> str
   (let ((c (build-case cp-props)))
     (render-module
@@ -1086,14 +1190,32 @@
                   "Internal to exp.unicode: simple and full case mappings, case folding and casing flags.")
           (list "(module exp.unicode_data_case"
                 "  (export case-rec case-flags case-lower-delta case-upper-delta case-title-delta case-fold-delta"
-                "          case-special special-len special-cp case-qbits case-qbits-idx case-qbits-leaf fold-same2 fold-same3"
-                "          fold-same-idx fold-same-leaf)"
+                "          case-special special-len special-cp case-qbits case-qbits-idx case-qbits-leaf fold-same-w2"
+                "          fold-same-w3 fold-same-w4 fold-same-t2 fold-same-i3 fold-same-l3 lower-same-w2 lower-same-w3"
+                "          lower-same-w4 lower-same-t2 lower-same-i3 lower-same-l3 upper-same-w2 upper-same-w3 upper-same-w4"
+                "          upper-same-t2 upper-same-i3 upper-same-l3 lower2 upper2 fold2)"
                 "")
           (reader-defs)
           (trie-defs "case-rec" (cat "Case record of cp (0 = no case data; " (num (case-nrecs c)) " records).")
                      (build-trie (case-arr c)))
           (bitset-defs "fold-same" "full case folding maps the code point to itself"
                        (lambda ((cp i64)) -> bool (fx= (fxand (case-bits cp-props cp) 4) 4)))
+          (bitset-defs "lower-same" "full lowercasing maps the code point to itself"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (case-bits cp-props cp) 1) 1)))
+          (bitset-defs "upper-same" "full uppercasing maps the code point to itself"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (case-bits cp-props cp) 2) 2)))
+          (pub-lit-def "lower2" (cat "Full lowercasing of two-byte code points that map to one two-byte code point: its "
+                                     "UTF-8 at 2 * (((c & 63) << 5) | (b & 31)) for lead b and continuation c, else ##.")
+                       (map2-table cp-props 0 0 (strbuf-new 4096)))
+          (list "")
+          (pub-lit-def "upper2" (cat "Full uppercasing of two-byte code points that map to one two-byte code point: its "
+                                     "UTF-8 at 2 * (((c & 63) << 5) | (b & 31)) for lead b and continuation c, else ##.")
+                       (map2-table cp-props 1 0 (strbuf-new 4096)))
+          (list "")
+          (pub-lit-def "fold2" (cat "Full case folding of two-byte code points that fold to one two-byte code point: its "
+                                    "UTF-8 at 2 * (((c & 63) << 5) | (b & 31)) for lead b and continuation c, else ##.")
+                       (map2-table cp-props 3 0 (strbuf-new 4096)))
+          (list "")
           (qbits-defs "case-qbits" (cat "Quick bits of the BMP scalar cp: 1 lowercasing, 2 uppercasing, 4 full and 8 simple "
                                         "folding leave cp unchanged; 16 cp is not Cased.")
                       (lambda ((cp i64)) -> i64 (case-bits cp-props cp)) 31)
@@ -1156,8 +1278,8 @@
           (header "lib/exp/unicode_data_seg.aln"
                   "Internal to exp.unicode: UAX #29 Grapheme_Cluster_Break, Word_Break and Sentence_Break classes.")
           (list "(module exp.unicode_data_seg"
-                "  (export seg-class seg-gcb seg-wb seg-sb seg-x seg-qbits seg-qbits-idx seg-qbits-leaf g-plain2 g-plain3"
-                "          g-plain-idx g-plain-leaf seg-ascii)"
+                "  (export seg-class seg-gcb seg-wb seg-sb seg-x seg-qbits seg-qbits-idx seg-qbits-leaf g-plain-w2 g-plain-w3 g-plain-w4"
+                "          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii)"
                 "")
           (reader-defs)
           (trie-defs "seg-class" (cat "Segmentation class of cp (" (num (length keys)) " classes).")
@@ -1367,86 +1489,217 @@
                                 ""))))))))
 
 ;; ---------------------------------------------------------------------------
-;; UTF-8 bit sets
+;; UTF-8 word bit sets
 ;; ---------------------------------------------------------------------------
-;; One predicate over the BMP as a two-level table: the index has one entry per 2^bits code points (bits 6 or 7,
-;; whichever gives the narrower index, then the smaller table), 0 for a block where the predicate always holds, else
-;; 1 + a leaf block of 2^bits digits (1 where it holds). The exported macros <name>2 and <name>3 test a valid two- or
-;; three-byte sequence straight from its bytes.
+;; One predicate over the two- and three-byte UTF-8 sequences, tested straight from a little-endian word w that
+;; holds the sequence in its low bytes (the caller checks the lead and continuation bit patterns). Two-byte
+;; sequences index a 2048-entry table by ((w >> 3) & 0x7E0) | (w & 31); three-byte sequences a transposed index of
+;; 2^bits-code-point blocks ('#' for a block where the predicate always holds), then a leaf block at (r - 36) << bits
+;; for an index byte r (the leaf table has a filler block where r would be 92, so no base-91 decode is needed).
+;; Lead masks skip every table read for leads whose whole range holds. Overlong forms (leads C0 and C1, E0 below A0)
+;; and surrogates never hold, so the fast path needs no further well-formedness check.
 
-;; Builds the index and leaves of the 2^bits-code-point blocks b.. of pred.
-(def- bitset-loop ((pred (fn (i64) bool)) (bits i64) (b i64) (seen (map str i64)) (idx (list i64)) (leaves !strbuf)
-                   (k i64)) -> Qbits
-  (if (fx>= b (fxshr 65536 bits))
-    (make-qbits (reverse idx) (strbuf-to-str leaves) k)
-    (let* ((key (bitset-key pred (fxshl b bits) (fxshl (fx+ b 1) bits) (strbuf-new 128))) (hit (get seen key)))
-      (cond
-        ((fx< (string-find key "#" 0) 0) (bitset-loop pred bits (fx+ b 1) seen (cons 0 idx) leaves k))
-        ((null hit)
-         (bitset-loop pred bits (fx+ b 1) (put seen key k) (cons (fx+ k 1) idx) (strbuf-push-str! leaves key) (fx+ k 1)))
-        (t (bitset-loop pred bits (fx+ b 1) seen (cons (fx+ hit 1) idx) leaves k))))))
+;; True when the three-byte code point cp is encodable (not a surrogate, not overlong) and pred holds.
+(def- bitset-pred3 ((pred (fn (i64) bool)) (cp i64)) -> bool
+  (and (fx>= cp 2048) (not (and (fx>= cp 55296) (fx<= cp 57343))) (funcall pred cp)))
 
-;; The digits ('$' when pred holds, '#' when not) of the code points cp..end.
-(def- bitset-key ((pred (fn (i64) bool)) (cp i64) (end i64) (sb !strbuf)) -> str
-  (if (fx>= cp end) (strbuf-to-str sb) (bitset-key pred (fx+ cp 1) end (push-b91 sb (if (funcall pred cp) 1 0) 1))))
+;; True when pred holds for every code point in lo..hi under bitset-pred3.
+(def- bitset-all ((pred (fn (i64) bool)) (lo i64) (hi i64)) -> bool
+  (cond ((fx>= lo hi) t) ((bitset-pred3 pred lo) (bitset-all pred (fx+ lo 1) hi)) (t nil)))
 
-;; The answer the emitted bit set macros give for the BMP code point cp.
-(def- bitset-get ((idx str) (iw i64) (leaf str) (bits i64) (cp i64)) -> bool
-  (let ((k (read-b91 idx (fx* (fxshr cp bits) iw) iw 0)))
-    (or (fx= k 0) (fx= (b91-digit (byte leaf (fxor (fxshl (fx- k 1) bits) (fxand cp (fx- (fxshl 1 bits) 1))))) 1))))
+;; The two-byte table: position (c6 << 5) | b5 holds '$' when the code point (b5 << 6) | c6 is at least U+0080
+;; and pred holds.
+(def- bitset-t2 ((pred (fn (i64) bool)) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p 2048)
+    (strbuf-to-str sb)
+    (let ((cp (fxor (fxshl (fxand p 31) 6) (fxshr p 5))))
+      (bitset-t2 pred (fx+ p 1) (push-b91 sb (if (and (fx>= cp 128) (funcall pred cp)) 1 0) 1)))))
 
-;; Raises unless the encoded bit set reproduces pred for every BMP code point from cp.
-(def- bitset-verify ((idx str) (iw i64) (leaf str) (bits i64) (pred (fn (i64) bool)) (cp i64)) -> bool
+;; Lead mask over the two-byte leads (bit b5 for lead C0 | b5) whose 64 code points all hold; C0 and C1 never.
+(def- bitset-mask2 ((pred (fn (i64) bool)) (b5 i64) (m i64)) -> i64
   (cond
-    ((fx>= cp 65536) t)
-    ((eq (bitset-get idx iw leaf bits cp) (funcall pred cp)) (bitset-verify idx iw leaf bits pred (fx+ cp 1)))
-    (t (error "gen-unicode-tables: bit set mismatch at" cp))))
+    ((fx>= b5 32) m)
+    ((and (fx>= b5 2) (bitset-all-2 pred (fxshl b5 6) (fx+ (fxshl b5 6) 64))) (bitset-mask2 pred (fx+ b5 1) (fxor m (fxshl 1 b5))))
+    (t (bitset-mask2 pred (fx+ b5 1) m))))
 
-;; Total size of a bit set layout: index entries times width plus leaf digits.
-(def- bitset-size ((q Qbits) (bits i64)) -> i64
-  (fx+ (fx* (fxshr 65536 bits) (b91-width (qbits-nleaves q))) (len (qbits-leaves q))))
+;; True when pred holds for every (two-byte) code point in lo..hi.
+(def- bitset-all-2 ((pred (fn (i64) bool)) (lo i64) (hi i64)) -> bool
+  (cond ((fx>= lo hi) t) ((funcall pred lo) (bitset-all-2 pred (fx+ lo 1) hi)) (t nil)))
 
-;; The block bits (6 or 7) whose layout has the narrower index, then the smaller size.
-(def- bitset-bits ((pred (fn (i64) bool))) -> i64
-  (let* ((a (bitset-loop pred 6 0 (map) nil (strbuf-new 4096) 0))
-         (b (bitset-loop pred 7 0 (map) nil (strbuf-new 4096) 0))
-         (wa (b91-width (qbits-nleaves a)))
-         (wb (b91-width (qbits-nleaves b))))
-    (cond ((fx< wa wb) 6) ((fx< wb wa) 7) ((fx<= (bitset-size a 6) (bitset-size b 7)) 6) (t 7))))
+;; Lead mask over the three-byte leads (bit b4 for lead E0 | b4) whose 4096 code points all hold; E0 (overlong
+;; forms) and ED (surrogates) never.
+(def- bitset-mask3 ((pred (fn (i64) bool)) (b4 i64) (m i64)) -> i64
+  (cond
+    ((fx>= b4 16) m)
+    ((and (fx> b4 0) (not (fx= b4 13)) (bitset-all pred (fxshl b4 12) (fx+ (fxshl b4 12) 4096)))
+     (bitset-mask3 pred (fx+ b4 1) (fxor m (fxshl 1 b4))))
+    (t (bitset-mask3 pred (fx+ b4 1) m))))
 
-;; Source lines of the bit set macro nm<suffix> for a sequence whose scalar expression is cp-expr.
-(def- bitset-macro ((nm str) (doc str) (suffix str) (params str) (what str) (cp-expr str) (iw i64) (bits i64)) -> (list str)
-  (list (cat "  ;; True when " doc " holds for the scalar of the valid " what " (inline).")
-        (cat "  (defmacro " nm suffix " " params)
-        (cat "    `(let* ((cp# " cp-expr ") (k# " (read-expr (cat "(" nm "-idx)") (cat "(fxshr cp# " (num bits) ")") iw) "))")
-        (cat "       (or (fx= k# 0) (fx= (d1 (" nm "-leaf) (fxor (fxshl (fx- k# 1) " (num bits) ") (fxand cp# "
-             (num (fx- (fxshl 1 bits) 1)) "))) 1))))")
-        ""))
+;; Mask over the 4096-code-point regions 16..47 (U+10000..U+2FFFF; bit r - 16 for region r = cp >> 12) in which pred
+;; holds for every code point.
+(def- bitset-mask4 ((pred (fn (i64) bool)) (r i64) (m i64)) -> i64
+  (cond
+    ((fx>= r 48) m)
+    ((bitset-all-2 pred (fxshl r 12) (fx+ (fxshl r 12) 4096)) (bitset-mask4 pred (fx+ r 1) (fxor m (fxshl 1 (fx- r 16)))))
+    (t (bitset-mask4 pred (fx+ r 1) m))))
 
-;; Source lines of the bit set nm of pred (verified for every BMP code point): index, leaves and the exported
-;; byte-level test macros.
+;; What the emitted four-byte macro answers for the word w (any lead): true only inside a region of mask m4.
+(def- bitset-sim4 ((m4 i64) (w i64)) -> bool
+  (let ((r (fxor (fxshl (fxand w 7) 6) (fxand (fxshr w 8) 63))))
+    (and (fx>= r 16) (fx< r 48) (fx> (fxand (fxshr m4 (fx- r 16)) 1) 0))))
+
+;; Raises unless the four-byte macro implies pred for every lead F0..F7 and second byte (the region decides; the
+;; low continuation bytes do not matter), and never answers true for an overlong or out-of-range lead.
+(def- bitset-check4 ((pred (fn (i64) bool)) (m4 i64) (p i64)) -> bool
+  (if (fx>= p 512)
+    t
+    (let* ((b3 (fxand p 7)) (c6 (fxshr p 3)) (r (fxor (fxshl b3 6) c6)) (w (fxor (fxor 240 b3) (fxshl (fxor 128 c6) 8))))
+      (cond
+        ((not (bitset-sim4 m4 w)) (bitset-check4 pred m4 (fx+ p 1)))
+        ((and (fx>= r 16) (fx< r 48) (bitset-all-2 pred (fxshl r 12) (fx+ (fxshl r 12) 4096))) (bitset-check4 pred m4 (fx+ p 1)))
+        (t (error "gen-unicode-tables: four-byte bit set mismatch at region" r))))))
+
+;; The digits ('$' holds, '#' not) of the three-byte code points cp..end.
+(def- bitset-key3 ((pred (fn (i64) bool)) (cp i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= cp end) (strbuf-to-str sb) (bitset-key3 pred (fx+ cp 1) end (push-b91 sb (if (bitset-pred3 pred cp) 1 0) 1))))
+
+;; Leaf slot of the k-th distinct leaf block (0-based): slot 56 is the filler, since index byte 92 is not used.
+(def- leaf-slot ((k i64)) -> i64
+  (if (fx< k 56) k (fx+ k 1)))
+
+;; Index byte of leaf slot t: 36 + t (never 92, which is the filler slot).
+(def- leaf-char ((t i64)) -> i64
+  (fx+ 36 t))
+
+;; The three-byte tables of pred for 2^bits-code-point blocks: (index . leaves), the index in block order (block B
+;; covers B << bits .. +2^bits), or nil when more than 90 distinct leaf blocks are needed.
+(def- bitset-blocks ((pred (fn (i64) bool)) (bits i64) (b i64) (seen (map str i64)) (idx (list i64)) (leaves (list str))
+                     (k i64)) -> (? (pair (list i64) (list str)))
+  (cond
+    ((fx> k 90) nil)
+    ((fx>= b (fxshr 65536 bits)) (cons (reverse idx) (reverse leaves)))
+    (t (let* ((lo (fxshl b bits)) (hi (fx+ lo (fxshl 1 bits))) (key (bitset-key3 pred lo hi (strbuf-new 128))) (hit (get seen key)))
+         (cond
+           ((fx< (string-find key "#" 0) 0) (bitset-blocks pred bits (fx+ b 1) seen (cons 35 idx) leaves k))
+           ((null hit) (bitset-blocks pred bits (fx+ b 1) (put seen key k) (cons (leaf-char (leaf-slot k)) idx) (cons key leaves) (fx+ k 1)))
+           (t (bitset-blocks pred bits (fx+ b 1) seen (cons (leaf-char (leaf-slot hit)) idx) leaves k)))))))
+
+;; The leaf table of the distinct leaf blocks ls (in order), with the filler block of width w at slot 56.
+(def- bitset-leaf-text ((ls (list str)) (k i64) (w i64) (sb !strbuf)) -> str
+  (cond
+    ((null ls) (strbuf-to-str sb))
+    ((fx= k 56) (bitset-leaf-text ls (fx+ k 1) w (push-digits-n sb 0 w)))
+    (t (bitset-leaf-text (cdr ls) (fx+ k 1) w (strbuf-push-str! sb (car ls))))))
+
+;; The transposed index text: position ((c6 >> (bits - 6)) << 4) | b4 holds the index byte of block
+;; (b4 << (12 - bits)) | (c6 >> (bits - 6)).
+(def- bitset-idx-text ((iv i64-vec) (bits i64) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p (i64-vec-len iv))
+    (strbuf-to-str sb)
+    (let* ((b4 (fxand p 15)) (hi (fxshr p 4)) (blk (fxor (fxshl b4 (fx- 12 bits)) hi)))
+      (bitset-idx-text iv bits (fx+ p 1) (strbuf-push-byte! sb (i64-vec-ref iv blk))))))
+
+;; What the emitted two-byte macro answers for the word w (mask2, two-byte table t2).
+(def- bitset-sim2 ((m2 i64) (t2 str) (w i64)) -> bool
+  (or (fx> (fxand (fxshr m2 (fxand w 31)) 1) 0)
+      (fx= (byte t2 (fxor (fxand (fxshr w 3) 2016) (fxand w 31))) 36)))
+
+;; Transposed index position of the three-byte word w for 2^bits blocks.
+(def- idx3-pos ((w i64) (bits i64)) -> i64
+  (if (fx= bits 6) (fxor (fxand (fxshr w 4) 1008) (fxand w 15)) (fxor (fxand (fxshr w 5) 496) (fxand w 15))))
+
+;; Leaf offset within a block of the three-byte word w for 2^bits blocks.
+(def- leaf3-pos ((w i64) (bits i64)) -> i64
+  (if (fx= bits 6) (fxand (fxshr w 16) 63) (fxor (fxand (fxshr w 2) 64) (fxand (fxshr w 16) 63))))
+
+;; What the emitted three-byte macro answers for the word w (mask3, transposed index i3, leaf table l3).
+(def- bitset-sim3 ((m3 i64) (i3 str) (l3 str) (bits i64) (w i64)) -> bool
+  (or (fx> (fxand (fxshr m3 (fxand w 15)) 1) 0)
+      (let ((r (byte i3 (idx3-pos w bits))))
+        (or (fx= r 35) (fx= (byte l3 (fxor (fxshl (fx- r 36) bits) (leaf3-pos w bits))) 36)))))
+
+;; Raises unless the two-byte macro agrees with pred for every lead C0..DF and continuation byte.
+(def- bitset-check2 ((pred (fn (i64) bool)) (m2 i64) (t2 str) (p i64)) -> bool
+  (if (fx>= p 2048)
+    t
+    (let* ((b5 (fxand p 31)) (c6 (fxshr p 5)) (cp (fxor (fxshl b5 6) c6)) (w (fxor (fxor 192 b5) (fxshl (fxor 128 c6) 8))))
+      (if (eq (bitset-sim2 m2 t2 w) (and (fx>= cp 128) (funcall pred cp)))
+        (bitset-check2 pred m2 t2 (fx+ p 1))
+        (error "gen-unicode-tables: two-byte bit set mismatch at" cp)))))
+
+;; Raises unless the three-byte macro agrees with bitset-pred3 for every lead E0..EF and two continuation bytes.
+(def- bitset-check3 ((pred (fn (i64) bool)) (m3 i64) (i3 str) (l3 str) (bits i64) (cp i64)) -> bool
+  (if (fx>= cp 65536)
+    t
+    (let ((w (fxor (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8)) (fxshl (fxor 128 (fxand cp 63)) 16))))
+      (if (eq (bitset-sim3 m3 i3 l3 bits w) (bitset-pred3 pred cp))
+        (bitset-check3 pred m3 i3 l3 bits (fx+ cp 1))
+        (error "gen-unicode-tables: three-byte bit set mismatch at" cp)))))
+
+;; Source lines of the word bit set nm of pred (verified for every two- and three-byte sequence): its tables, lead
+;; masks and the exported macros nm-w2 and nm-w3.
 (def- bitset-defs ((nm str) (doc str) (pred (fn (i64) bool))) -> (list str)
-  (let* ((bits (bitset-bits pred))
-         (q (bitset-loop pred bits 0 (map) nil (strbuf-new 4096) 0))
-         (iw (b91-width (qbits-nleaves q)))
-         (idx (enc-list (qbits-idx q) iw))
-         (ok (bitset-verify idx iw (qbits-leaves q) bits pred 0)))
+  (let* ((b6 (bitset-blocks pred 6 0 (map) nil nil 0))
+         (bits (if (null b6) 7 6))
+         (bl (if (null b6) (bitset-blocks pred 7 0 (map) nil nil 0) b6))
+         (iv (if (null bl) (error "gen-unicode-tables: more than 90 leaf blocks in" nm) (i64-vec-from-list (car bl))))
+         (i3 (bitset-idx-text iv bits 0 (strbuf-new 1024)))
+         (l3 (bitset-leaf-text (cdr bl) 0 (fxshl 1 bits) (strbuf-new 8192)))
+         (t2 (bitset-t2 pred 0 (strbuf-new 2048)))
+         (m2 (bitset-mask2 pred 0 0))
+         (m3 (bitset-mask3 pred 0 0))
+         (m4 (bitset-mask4 pred 16 0))
+         (ok (and (bitset-check2 pred m2 t2 0) (bitset-check3 pred m3 i3 l3 bits 0) (bitset-check4 pred m4 0))))
     (append
-      (pub-lit-def (cat nm "-idx") (cat "Bit set " nm ", index: per " (num (fxshl 1 bits)) " BMP code points, 0 when " doc
-                                        " holds for all of them, else 1 + a leaf block; " (num iw)
-                                        (if (fx= iw 1) " digit" " digits") " each.")
-                   (if ok idx ""))
+      (pub-lit-def (cat nm "-t2") (cat "Word bit set " nm ", two-byte sequences: '$' at ((c & 63) << 5) | (b & 31) where " doc
+                                       " holds for the code point of lead b and continuation c.")
+                   (if ok t2 ""))
       (append
         (list "")
         (append
-          (pub-lit-def (cat nm "-leaf") (cat "Bit set " nm ", leaf blocks: " (num (fxshl 1 bits)) " digits, 1 where " doc
-                                             " holds.")
-                       (qbits-leaves q))
+          (pub-lit-def (cat nm "-i3") (cat "Word bit set " nm ", three-byte index (transposed): '#' for a block of "
+                                           (num (fxshl 1 bits)) " code points where " doc " always holds, else 36 + its leaf slot.")
+                       i3)
           (append
             (list "")
-            (append (bitset-macro nm doc "2" "(b c)" "two-byte sequence b c" "(fxor (fxshl (fxand ,b 31) 6) (fxand ,c 63))" iw bits)
-                    (bitset-macro nm doc "3" "(b c1 c2)" "three-byte sequence b c1 c2"
-                                  "(fxor (fxor (fxshl (fxand ,b 15) 12) (fxshl (fxand ,c1 63) 6)) (fxand ,c2 63))" iw bits))))))))
+            (append
+              (pub-lit-def (cat nm "-l3") (cat "Word bit set " nm ", three-byte leaf blocks of " (num (fxshl 1 bits))
+                                               " digits ('$' where it holds; slot 56 is a filler).")
+                           l3)
+              (append (list "") (bitset-macros nm doc m2 m3 m4 bits)))))))))
+
+;; Source lines of the exported macros nm-w2 and nm-w3 (masks m2 and m3, 2^bits leaf blocks).
+(def- bitset-macros ((nm str) (doc str) (m2 i64) (m3 i64) (m4 i64) (bits i64)) -> (list str)
+  (append
+    (doc-lines (cat "True when " doc " holds for the two-byte sequence in the low bytes of word w (the caller checked "
+                    "110xxxxx 10xxxxxx; overlong leads give false)."))
+    (list
+        (cat "  (defmacro " nm "-w2 (w)")
+        "    `(let ((w# ,w))"
+        (cat "       (or (fx> (fxand (fxshr " (num m2) " (fxand w# 31)) 1) 0)")
+        (cat "           (fx= (byte (" nm "-t2) (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31))) 36))))")
+        "")
+    (doc-lines (cat "True when " doc " holds for the three-byte sequence in the low bytes of word w (the caller "
+                    "checked 1110xxxx 10xxxxxx 10xxxxxx; overlong forms and surrogates give false)."))
+    (list
+        (cat "  (defmacro " nm "-w3 (w)")
+        "    `(let ((w# ,w))"
+        (cat "       (or (fx> (fxand (fxshr " (num m3) " (fxand w# 15)) 1) 0)")
+        (cat "           (let ((r# (byte (" nm "-i3) "
+             (if (fx= bits 6) "(fxor (fxand (fxshr w# 4) 1008) (fxand w# 15))" "(fxor (fxand (fxshr w# 5) 496) (fxand w# 15))")
+             ")))")
+        (cat "             (or (fx= r# 35) (fx= (byte (" nm "-l3) (fxor (fxshl (fx- r# 36) " (num bits) ") "
+             (if (fx= bits 6) "(fxand (fxshr w# 16) 63)" "(fxor (fxand (fxshr w# 2) 64) (fxand (fxshr w# 16) 63))")
+             ")) 36))))))")
+        "")
+    (doc-lines (cat "True when " doc " holds for every code point of the 4096-code-point region of the four-byte "
+                    "sequence in the low bytes of word w (planes 1 and 2 only; the caller checked the bit pattern, "
+                    "and an overlong or out-of-range lead gives false)."))
+    (list
+        (cat "  (defmacro " nm "-w4 (w)")
+        "    `(let ((r# (fxor (fxshl (fxand ,w 7) 6) (fxand (fxshr ,w 8) 63))))"
+        (cat "       (and (fx>= r# 16) (fx< r# 48) (fx> (fxand (fxshr " (num m4) " (fx- r# 16)) 1) 0))))")
+        "")))
 
 ;; A docblocked exported definition returning a string literal.
 (def- pub-lit-def ((name str) (doc str) (text str)) -> (list str)
@@ -1455,5 +1708,4 @@
 ;; Appends k copies of the one-digit value v.
 (def- push-digits-n ((sb !strbuf) (v i64) (k i64)) -> !strbuf
   (if (fx= k 0) sb (push-digits-n (push-b91 sb v 1) v (fx- k 1))))
-
 
