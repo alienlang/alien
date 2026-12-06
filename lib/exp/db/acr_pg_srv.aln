@@ -15,6 +15,7 @@
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
   (import exp.db.sql_compat :as sqlc)
+  (import exp.db.sql_render :as sr)
   (import exp.db.sql_exec :as se)
   (import exp.db.sql_adv :as adv)
   (import exp.db.acr_pg_auth :as auth)
@@ -276,7 +277,18 @@
        (cond ((or (equal raw "t") (equal raw "true") (equal raw "1")) (res/Ok (dbt/DbBool t)))
              ((or (equal raw "f") (equal raw "false") (equal raw "0")) (res/Ok (dbt/DbBool nil)))
              (t (res/Err "invalid boolean bind parameter"))))
-      (t (res/Ok (dbt/DbText raw)))))
+      (t
+       (if (dbt/has-nul-byte-p raw)
+         (res/Err "protocol: embedded NUL byte rejected in text bind parameter")
+         (res/Ok (dbt/DbText raw))))))
+
+  ;; True when any format code in fmts requests binary wire format (1).
+  (def- any-bin-fmt-p ((fmts (list i64))) -> bool
+    (and (not (null fmts)) (or (fx= (car fmts) 1) (any-bin-fmt-p (cdr fmts)))))
+
+  ;; True when any parameter OID in oids is unspecified (0).
+  (def- any-zero-oid-p ((oids (list i64))) -> bool
+    (and (not (null oids)) (or (fx= (car oids) 0) (any-zero-oid-p (cdr oids)))))
 
   ;; Read n two-byte format codes (0 text or 1 binary), returning (codes . next-pos) or nil on error.
   (def- read-fmt-codes ((s str) (pos i64) (n i64) (end i64) (acc (list i64))) -> (? (pair (list i64) i64))
@@ -289,24 +301,27 @@
            (read-fmt-codes s (fx+ pos 2) (fx- n 1) end (cons code acc))
            nil)))))
 
-  ;; Decode nullable text or binary bind values, returning (values . next-offset).
-  (def- decode-bind-values ((s str) (pos i64) (oids (list i64)) (fmts (list i64)) (idx i64)
+  ;; Decode nullable text or binary bind values (using inferred OIDs for binary format when declared OID is 0).
+  (def- decode-bind-values ((s str) (pos i64) (oids (list i64)) (inf-oids (list i64)) (fmts (list i64)) (idx i64)
                             (end i64) (acc (list dbt/DbVal))) -> (res/Result (pair (list dbt/DbVal) i64) str)
     (cond
       ((null oids) (res/Ok (cons (reverse acc) pos)))
       ((fx> (fx+ pos 4) end) (res/Err "truncated Bind parameter length"))
       (t
-       (let ((n (be-i32-at s pos)) (start (fx+ pos 4)))
+       (let ((n (be-i32-at s pos)) (start (fx+ pos 4))
+             (next-inf (if (null inf-oids) nil (cdr inf-oids))))
          (cond
-           ((fx= n -1) (decode-bind-values s start (cdr oids) fmts (fx+ idx 1) end (cons (dbt/DbNull) acc)))
+           ((fx= n -1) (decode-bind-values s start (cdr oids) next-inf fmts (fx+ idx 1) end (cons (dbt/DbNull) acc)))
            ((or (fx< n 0) (fx> n (fx- end start))) (res/Err "invalid Bind parameter length"))
            (t
             (let* ((raw (sub s start (fx+ start n)))
                    (fmt (col-fmt-at fmts idx))
-                   (vr (if (fx= fmt 1) (auth/pg-bin-decode-val raw (car oids)) (bind-text-val raw (car oids)))))
+                   (decl-oid (car oids))
+                   (bin-oid (if (and (fx= decl-oid 0) (not (null inf-oids))) (car inf-oids) decl-oid))
+                   (vr (if (fx= fmt 1) (auth/pg-bin-decode-val raw bin-oid) (bind-text-val raw decl-oid))))
               (match vr
                 ((res/Err e) (res/Err e))
-                ((res/Ok v) (decode-bind-values s (fx+ start n) (cdr oids) fmts (fx+ idx 1) end (cons v acc)))))))))))
+                ((res/Ok v) (decode-bind-values s (fx+ start n) (cdr oids) next-inf fmts (fx+ idx 1) end (cons v acc)))))))))))
 
   ;; Return a state with an error-cycle marker and failed explicit transaction status when applicable.
   (def- fail-conn ((c PgSrvConn)) -> PgSrvConn
@@ -526,6 +541,23 @@
           (let ((saved-tx (cdr (car hit))))
             (res/Ok (make-pgsrvexec (update-conn-tx c 84 saved-tx hit) nil nil "ROLLBACK")))))))
 
+  ;; True when byte b is a valid continuation byte of an unquoted SQL savepoint identifier.
+  (def- sp-cont-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
+
+  ;; Scan savepoint identifier bytes from i to end.
+  (def- sp-ident-tail-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t (and (sp-cont-byte-p (at s i)) (sp-ident-tail-p s (fx+ i 1)))))
+
+  ;; True when name is a valid bounded PostgreSQL savepoint identifier (rejecting punctuation like '(' or ',').
+  (def- valid-sp-name-p ((name str)) -> bool
+    (let ((n (len name)))
+      (and (fx>= n 1) (fx<= n 128)
+           (let ((b0 (at name 0)))
+             (or (and (fx>= b0 65) (fx<= b0 90)) (and (fx>= b0 97) (fx<= b0 122)) (fx= b0 95)))
+           (sp-ident-tail-p name 1))))
+
   ;; Extract target savepoint name from ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] <name>, or nil.
   (def- rollback-to-name ((words (list str))) -> (? str)
     (let* ((r1 (if (and (not (null (cdr words)))
@@ -535,14 +567,14 @@
       (if (and (not (null r1)) (equal (car r1) "to"))
         (let* ((r2 (cdr r1))
                (r3 (if (and (not (null r2)) (equal (car r2) "savepoint")) (cdr r2) r2)))
-          (if (and (not (null r3)) (null (cdr r3)) (fx> (len (car r3)) 0)) (car r3) nil))
+          (if (and (not (null r3)) (null (cdr r3)) (valid-sp-name-p (car r3))) (car r3) nil))
         nil)))
 
   ;; Extract target savepoint name from RELEASE [SAVEPOINT] <name>, or nil.
   (def- release-sp-name ((words (list str))) -> (? str)
     (let* ((r1 (cdr words))
            (r2 (if (and (not (null r1)) (equal (car r1) "savepoint")) (cdr r1) r1)))
-      (if (and (not (null r2)) (null (cdr r2)) (fx> (len (car r2)) 0)) (car r2) nil)))
+      (if (and (not (null r2)) (null (cdr r2)) (valid-sp-name-p (car r2))) (car r2) nil)))
 
   ;; Stage DML in the open transaction block, or run it as its own atomic autocommit transaction.
   (def- exec-dml ((c PgSrvConn) (shard sh/DbShard) (kind str) (sql str)
@@ -605,8 +637,10 @@
          (res/Err "current transaction is aborted, commands ignored until ROLLBACK"))
         ((equal kind "begin") (exec-begin c shard tmo))
         ((equal kind "commit") (exec-commit c shard tmo))
-        ((and (equal kind "savepoint") (fx= (len words) 2) (fx> (len (car (cdr words))) 0))
-         (exec-savepoint c (car (cdr words))))
+        ((equal kind "savepoint")
+         (if (and (fx= (len words) 2) (valid-sp-name-p (car (cdr words))))
+           (exec-savepoint c (car (cdr words)))
+           (res/Err "invalid SAVEPOINT syntax")))
         ((equal kind "release")
          (let ((rn (release-sp-name words)))
            (if (null rn) (res/Err "invalid RELEASE SAVEPOINT syntax") (exec-release-sp c rn))))
@@ -695,38 +729,66 @@
   (def- repeat-zero-i16 ((n i64) (acc (list str))) -> str
     (if (fx<= n 0) (bytes-concat acc) (repeat-zero-i16 (fx- n 1) (cons (enc-i16-be 0) acc))))
 
+  ;; Quote a list of SQL column identifiers via sr/sql-quote-ident and join with ", ".
+  (def- quote-ident-list ((xs (list str)) (acc (list str))) -> (res/Result str str)
+    (if (null xs)
+      (res/Ok (string-join (reverse acc) ", "))
+      (match (sr/sql-quote-ident (car xs))
+        ((res/Err e) (res/Err (dbt/db-err-msg e)))
+        ((res/Ok q) (quote-ident-list (cdr xs) (cons q acc))))))
+
+  ;; Build a properly quoted SELECT query for COPY TO STDOUT, refusing hidden catalog tables.
+  (def- copy-out-query ((spec adv/CopySpec)) -> (res/Result str str)
+    (let ((tbl (adv/copyspec-table spec)))
+      (if (se/sql-hidden-table-p tbl)
+        (res/Err (cat "not-found: table " tbl))
+        (match (sr/sql-quote-ident tbl)
+          ((res/Err e) (res/Err (dbt/db-err-msg e)))
+          ((res/Ok qtbl)
+           (if (null (adv/copyspec-cols spec))
+             (res/Ok (cat "SELECT * FROM " qtbl))
+             (match (quote-ident-list (adv/copyspec-cols spec) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok qcols) (res/Ok (cat "SELECT " qcols " FROM " qtbl))))))))))
+
+  ;; Fail a COPY statement with an ErrorResponse, transitioning active transactions to 'E' and honoring ready.
+  (def- copy-fail-pair ((tr auth/PgTransport) (c PgSrvConn) (state str) (em str) (ready bool) (tmo i64))
+      -> (? (pair auth/PgTransport PgSrvConn)) !io
+    (let* ((fc (fail-conn c))
+           (tr2 (send-pg-error-status tr state em (pgsrvconn-tx-status fc) ready tmo))
+           (next-c (if ready (update-conn fc (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc) (pgsrvconn-txn fc) nil) fc)))
+      (if (null tr2) nil (cons tr2 next-c))))
+
   ;; Execute COPY tbl TO STDOUT and stream CopyOutResponse + CopyData + CopyDone + CommandComplete.
   (def- handle-copy-out ((tr auth/PgTransport) (shard sh/DbShard) (c PgSrvConn) (spec adv/CopySpec)
                          (ready bool) (tmo i64)) -> (? (pair auth/PgTransport PgSrvConn)) (!actors !io !try)
     (let ((snap (connection-snap c shard tmo)))
       (if (null snap)
-        (let ((tr2 (send-pg-error-status tr "53000" "shard snapshot unavailable" (pgsrvconn-tx-status c) ready tmo)))
-          (if (null tr2) nil (cons tr2 c)))
-        (let* ((cols-sel (if (null (adv/copyspec-cols spec)) "*" (string-join (adv/copyspec-cols spec) ", ")))
-               (q (cat "SELECT " cols-sel " FROM " (adv/copyspec-table spec))))
-          (match (query-isolated snap q nil)
-            ((res/Err e)
-             (let* ((em (dbt/db-err-msg e)) (fc (fail-conn c))
-                    (tr2 (send-pg-error-status tr (exec-error-state em) em (pgsrvconn-tx-status fc) ready tmo)))
-               (if (null tr2) nil (cons tr2 (if ready (update-conn fc (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc) (pgsrvconn-txn fc) nil) fc)))))
-            ((res/Ok qr)
-              (let* ((cols (sqlc/sqlcompatresult-cols qr))
-                     (rows (sqlc/sqlcompatresult-rows qr))
-                     (payload (adv/copy-format-rows rows spec cols))
-                     (hdr (encode-copy-resp 72 (len cols)))
-                     (data-msg (if (fx> (len payload) 0) (backend-msg 100 payload) ""))
-                     (done-msg (backend-empty 99)))
-                (if (fx> (len payload) (PG-SRV-MAX-RESP))
-                  (let ((tr2 (send-pg-error-status tr "54000" "PG response exceeds 16 MiB M0 cap" (pgsrvconn-tx-status c) ready tmo)))
-                    (if (null tr2) nil (cons tr2 c)))
-                  (match (pg/pg-encode-cmd-complete (cat "COPY " (str (len rows))))
-                    ((res/Err _) nil)
-                    ((res/Ok cc)
-                      (let* ((tail (if ready
-                                     (match (pg/pg-encode-ready (pgsrvconn-tx-status c)) ((res/Ok rz) rz) (_ ""))
-                                     ""))
-                             (tr2 (auth/pg-tr-write-all tr (bytes-concat (list hdr data-msg done-msg cc tail)) tmo)))
-                        (if (null tr2) nil (cons tr2 c)))))))))))))
+        (copy-fail-pair tr c "53000" "shard snapshot unavailable" ready tmo)
+        (match (copy-out-query spec)
+          ((res/Err em) (copy-fail-pair tr c (exec-error-state em) em ready tmo))
+          ((res/Ok q)
+           (match (query-isolated snap q nil)
+             ((res/Err e)
+              (let ((em (dbt/db-err-msg e)))
+                (copy-fail-pair tr c (exec-error-state em) em ready tmo)))
+             ((res/Ok qr)
+               (let* ((cols (sqlc/sqlcompatresult-cols qr))
+                      (rows (sqlc/sqlcompatresult-rows qr))
+                      (payload (adv/copy-format-rows rows spec cols))
+                      (hdr (encode-copy-resp 72 (len cols)))
+                      (data-msg (if (fx> (len payload) 0) (backend-msg 100 payload) ""))
+                      (done-msg (backend-empty 99)))
+                 (if (fx> (len payload) (PG-SRV-MAX-RESP))
+                   (copy-fail-pair tr c "54000" "PG response exceeds 16 MiB M0 cap" ready tmo)
+                   (match (pg/pg-encode-cmd-complete (cat "COPY " (str (len rows))))
+                     ((res/Err _) nil)
+                     ((res/Ok cc)
+                       (let* ((tail (if ready
+                                      (match (pg/pg-encode-ready (pgsrvconn-tx-status c)) ((res/Ok rz) rz) (_ ""))
+                                      ""))
+                              (tr2 (auth/pg-tr-write-all tr (bytes-concat (list hdr data-msg done-msg cc tail)) tmo)))
+                         (if (null tr2) nil (cons tr2 c))))))))))))))
 
   ;; Accumulate frontend CopyData ('d') frames until CopyDone ('c') or CopyFail ('f').
   (def- read-copy-in-loop ((tr auth/PgTransport) (buf str) (chunks (list str)) (tot i64) (tmo i64))
@@ -754,73 +816,80 @@
                     ((or (fx= tag 72) (fx= tag 83)) (read-copy-in-loop tr2 rem chunks tot tmo))
                     (t (vec tr2 (res/Err "protocol: unexpected message during COPY IN") rem)))))))))))
 
-  ;; Commit or stage COPY FROM STDIN rows within explicit txn or autocommit SI.
+  ;; Commit or stage COPY FROM STDIN rows within explicit txn or autocommit SI, enforcing CHECK and UNIQUE constraints.
   (def- apply-copy-in-rows ((c PgSrvConn) (shard sh/DbShard) (table str) (rows (list dbt/DbRow)) (tmo i64))
       -> (res/Result (pair PgSrvConn i64) str) (!actors !io)
     (if (fx= (pgsrvconn-tx-status c) 84)
       (let ((tx (pgsrvconn-txn c)))
         (if (null tx) (res/Err "shard transaction unavailable")
-          (match (adv/copy-stage-rows tx table rows)
-            ((res/Err e) (res/Err (dbt/db-err-msg e)))
-            ((res/Ok pr)
-             (res/Ok (cons (update-conn c (pgsrvconn-stmts c) (pgsrvconn-portals c) 84 (car pr) (pgsrvconn-skip-until-sync c))
-                           (cdr pr)))))))
+          (let ((pre-len (len (st/dbtxn-ops tx))))
+            (match (adv/copy-stage-rows tx table rows)
+              ((res/Err e) (res/Err (dbt/db-err-msg e)))
+              ((res/Ok pr)
+               (match (sqlc/db-sql-validate-staged (car pr) pre-len)
+                 ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                 ((res/Ok _)
+                  (res/Ok (cons (update-conn c (pgsrvconn-stmts c) (pgsrvconn-portals c) 84 (car pr) (pgsrvconn-skip-until-sync c))
+                                (cdr pr))))))))))
       (let ((tx (sh/db-shard-begin-si shard tmo)))
         (if (null tx) (res/Err "shard transaction unavailable")
-          (match (adv/copy-stage-rows tx table rows)
-            ((res/Err e) (let ((_ (sh/db-shard-release-si shard tx))) (res/Err (dbt/db-err-msg e))))
-            ((res/Ok pr)
-             (match (sh/db-shard-commit-si shard (car pr) tmo)
-               ((res/Err e) (let ((_ (sh/db-shard-release-si shard (car pr)))) (res/Err e)))
-               ((res/Ok _) (res/Ok (cons c (cdr pr)))))))))))
+          (let ((pre-len (len (st/dbtxn-ops tx))))
+            (match (adv/copy-stage-rows tx table rows)
+              ((res/Err e) (let ((_ (sh/db-shard-release-si shard tx))) (res/Err (dbt/db-err-msg e))))
+              ((res/Ok pr)
+               (match (sqlc/db-sql-validate-staged (car pr) pre-len)
+                 ((res/Err e) (let ((_ (sh/db-shard-release-si shard (car pr)))) (res/Err (dbt/db-err-msg e))))
+                 ((res/Ok _)
+                  (match (sh/db-shard-commit-si shard (car pr) tmo)
+                    ((res/Err e) (let ((_ (sh/db-shard-release-si shard (car pr)))) (res/Err e)))
+                    ((res/Ok _) (res/Ok (cons c (cdr pr))))))))))))))
 
-  ;; Execute COPY tbl FROM STDIN wire handshake and stage/commit parsed rows.
+  ;; Fail a COPY IN step with ErrorResponse, returning (tr, conn, buf) or nil on write failure.
+  (def- copy-in-fail ((tr auth/PgTransport) (c PgSrvConn) (state str) (em str) (buf str) (ready bool) (tmo i64))
+      -> (? (tuple auth/PgTransport PgSrvConn str)) !io
+    (let ((p (copy-fail-pair tr c state em ready tmo)))
+      (if (null p) nil (vec (car p) (cdr p) buf))))
+
+  ;; Execute COPY tbl FROM STDIN wire handshake and stage/commit parsed rows, blocking hidden catalog tables.
   (def- handle-copy-in ((tr auth/PgTransport) (shard sh/DbShard) (c PgSrvConn) (spec adv/CopySpec)
                         (buf str) (ready bool) (tmo i64)) -> (? (tuple auth/PgTransport PgSrvConn str)) (!actors !io)
-    (let ((snap (connection-snap c shard tmo)))
-      (if (null snap)
-        (let ((tr2 (send-pg-error-status tr "53000" "shard snapshot unavailable" (pgsrvconn-tx-status c) ready tmo)))
-          (if (null tr2) nil (vec tr2 c buf)))
-        (match (st/db-table-by-name snap (adv/copyspec-table spec))
-          ((res/Err e)
-           (let* ((em (dbt/db-err-msg e)) (fc (fail-conn c))
-                  (tr2 (send-pg-error-status tr (exec-error-state em) em (pgsrvconn-tx-status fc) ready tmo)))
-             (if (null tr2) nil (vec tr2 (if ready (update-conn fc (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc) (pgsrvconn-txn fc) nil) fc) buf))))
-          ((res/Ok td)
-           (let* ((sc (st/tabledata-schema td))
-                  (ncols (if (null (adv/copyspec-cols spec)) (len (dbt/tableschema-cols sc)) (len (adv/copyspec-cols spec))))
-                  (tr1 (auth/pg-tr-write-all tr (encode-copy-resp 71 ncols) tmo)))
-             (if (null tr1)
-               nil
-               (let ((ci (read-copy-in-loop tr1 buf nil 0 tmo)))
-                 (if (null ci)
-                   nil
-                   (let ((tr2 (at ci 0)) (res-data (at ci 1)) (rem (at ci 2)))
-                     (match res-data
-                       ((res/Err em)
-                        (let* ((fc (fail-conn c))
-                               (tr3 (send-pg-error-status tr2 (exec-error-state em) em (pgsrvconn-tx-status fc) ready tmo)))
-                          (if (null tr3) nil (vec tr3 (if ready (update-conn fc (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc) (pgsrvconn-txn fc) nil) fc) rem))))
-                       ((res/Ok raw-data)
-                        (match (adv/copy-parse-data raw-data sc spec)
-                          ((res/Err em)
-                           (let* ((fc (fail-conn c))
-                                  (tr3 (send-pg-error-status tr2 (exec-error-state em) em (pgsrvconn-tx-status fc) ready tmo)))
-                             (if (null tr3) nil (vec tr3 (if ready (update-conn fc (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc) (pgsrvconn-txn fc) nil) fc) rem))))
-                          ((res/Ok rows)
-                           (match (apply-copy-in-rows c shard (dbt/tableschema-name sc) rows tmo)
-                             ((res/Err em)
-                              (let* ((fc (fail-conn c))
-                                     (tr3 (send-pg-error-status tr2 (exec-error-state em) em (pgsrvconn-tx-status fc) ready tmo)))
-                                (if (null tr3) nil (vec tr3 (if ready (update-conn fc (pgsrvconn-stmts fc) (pgsrvconn-portals fc) (pgsrvconn-tx-status fc) (pgsrvconn-txn fc) nil) fc) rem))))
-                             ((res/Ok pr)
-                              (let ((c2 (car pr)) (cnt (cdr pr)))
-                                (match (pg/pg-encode-cmd-complete (cat "COPY " (str cnt)))
-                                  ((res/Err _) nil)
-                                  ((res/Ok cc)
-                                   (let* ((tail (if ready (match (pg/pg-encode-ready (pgsrvconn-tx-status c2)) ((res/Ok rz) rz) (_ "")) ""))
-                                          (tr3 (auth/pg-tr-write-all tr2 (cat cc tail) tmo)))
-                                     (if (null tr3) nil (vec tr3 c2 rem))))))))))))))))))))))
+    (let ((snap (connection-snap c shard tmo)) (tbl (adv/copyspec-table spec)))
+      (cond
+        ((null snap) (copy-in-fail tr c "53000" "shard snapshot unavailable" buf ready tmo))
+        ((se/sql-hidden-table-p tbl) (copy-in-fail tr c "42P01" (cat "not-found: table " tbl) buf ready tmo))
+        (t
+         (match (st/db-table-by-name snap tbl)
+           ((res/Err e)
+            (let ((em (dbt/db-err-msg e))) (copy-in-fail tr c (exec-error-state em) em buf ready tmo)))
+           ((res/Ok td)
+            (let* ((sc (st/tabledata-schema td))
+                   (ncols (if (null (adv/copyspec-cols spec)) (len (dbt/tableschema-cols sc)) (len (adv/copyspec-cols spec))))
+                   (tr1 (auth/pg-tr-write-all tr (encode-copy-resp 71 ncols) tmo)))
+              (if (null tr1)
+                nil
+                (let ((ci (read-copy-in-loop tr1 buf nil 0 tmo)))
+                  (if (null ci)
+                    nil
+                    (let ((tr2 (at ci 0)) (res-data (at ci 1)) (rem (at ci 2)))
+                      (match res-data
+                        ((res/Err em)
+                         (if (or (string-eq-at em 0 "limit: ") (string-eq-at em 0 "protocol: "))
+                           (let ((_ (copy-in-fail tr2 c (exec-error-state em) em rem ready tmo))) nil)
+                           (copy-in-fail tr2 c (exec-error-state em) em rem ready tmo)))
+                        ((res/Ok raw-data)
+                         (match (adv/copy-parse-data raw-data sc spec)
+                           ((res/Err em) (copy-in-fail tr2 c (exec-error-state em) em rem ready tmo))
+                           ((res/Ok rows)
+                            (match (apply-copy-in-rows c shard (dbt/tableschema-name sc) rows tmo)
+                              ((res/Err em) (copy-in-fail tr2 c (exec-error-state em) em rem ready tmo))
+                              ((res/Ok pr)
+                               (let ((c2 (car pr)) (cnt (cdr pr)))
+                                 (match (pg/pg-encode-cmd-complete (cat "COPY " (str cnt)))
+                                   ((res/Err _) nil)
+                                   ((res/Ok cc)
+                                    (let* ((tail (if ready (match (pg/pg-encode-ready (pgsrvconn-tx-status c2)) ((res/Ok rz) rz) (_ "")) ""))
+                                           (tr3 (auth/pg-tr-write-all tr2 (cat cc tail) tmo)))
+                                      (if (null tr3) nil (vec tr3 c2 rem)))))))))))))))))))))))
 
   ;; Dispatch COPY statements for both Simple and Extended query paths.
   (def- handle-copy-sql ((tr auth/PgTransport) (shard sh/DbShard) (c PgSrvConn) (sql str)
@@ -915,8 +984,8 @@
         (portal-bytes portals (cdr names) replace
           (if (equal name replace) n (fx+ n (pgsrvportal-bind-bytes (get portals name))))))))
 
-  ;; Decode and store one Bind message supporting both text (0) and binary (1) parameter/result formats.
-  (def- handle-bind ((c PgSrvConn) (frame str) (end i64)) -> (res/Result PgSrvConn str)
+  ;; Decode and store one Bind message supporting text (0) and binary (1) formats, inferring unspecified OIDs for binary params.
+  (def- handle-bind ((shard sh/DbShard) (c PgSrvConn) (frame str) (end i64) (tmo i64)) -> (res/Result PgSrvConn str) !actors
     (let ((pp (read-cstr-at frame 5 end)))
       (if (or (null pp) (fx> (len (car pp)) 128)) (res/Err "malformed Bind portal name")
         (let ((sp (read-cstr-at frame (cdr pp) end)))
@@ -930,8 +999,12 @@
                       (if (or (null pf-r) (fx> (fx+ (cdr pf-r) 2) end)) (res/Err "malformed Bind formats")
                         (let* ((pfmts (car pf-r)) (p1 (cdr pf-r))
                                (nv (be-u16-at frame p1)) (oids (pgsrvstmt-oids stmt))
+                               (inf-oids (if (and (any-bin-fmt-p pfmts) (any-zero-oid-p oids))
+                                           (let ((snap (connection-snap c shard tmo)))
+                                             (if (null snap) oids (adv/sql-infer-param-oids snap (pgsrvstmt-sql stmt) oids)))
+                                           oids))
                                (vals-r (if (and (fx= nv (len oids)) (or (fx= nf 0) (fx= nf 1) (fx= nf nv)))
-                                           (decode-bind-values frame (fx+ p1 2) oids pfmts 0 end nil)
+                                           (decode-bind-values frame (fx+ p1 2) oids inf-oids pfmts 0 end nil)
                                            (res/Err "Bind parameter/format count does not match Parse"))))
                           (match vals-r
                             ((res/Err e) (res/Err e))
@@ -1166,7 +1239,7 @@
           (let ((tr2 (auth/pg-tr-write-all tr (backend-empty 49) tmo)))
             (if (null tr2) nil (vec tr2 c2 rem))))))
       ((fx= mtype 66)
-       (match (handle-bind c frame end)
+       (match (handle-bind shard c frame end tmo)
          ((res/Err e)
           (let* ((fc (fail-conn c)) (state (exec-error-state e))
                  (tr2 (send-pg-error-status tr (if (equal state "42601") "08P01" state) e (pgsrvconn-tx-status fc) nil tmo)))
@@ -1281,36 +1354,50 @@
                  (if (equal (car key) "user") (car value) user)
                  (if (equal (car key) "database") (car value) db))))))))
 
-  ;; Verify the one allowed cleartext password frame and preserve any buffered frontend bytes.
-  (def- read-password ((tr auth/PgTransport) (buf str) (pw str) (tmo i64)) -> (? (pair auth/PgTransport str)) !io
+  ;; Verify the one allowed cleartext password frame, preserving updated PgTransport on failure so TLS seqs stay fresh.
+  (def- read-password ((tr auth/PgTransport) (buf str) (pw str) (tmo i64))
+      -> (res/Result (pair auth/PgTransport str) (? auth/PgTransport)) !io
     (let ((r1 (auth/pg-tr-read-at-least tr buf 5 tmo)))
-      (if (or (null r1) (not (fx= (at (cdr r1) 0) 112))) nil
-        (let* ((tr1 (car r1)) (head (cdr r1)) (n (be-u32-at head 1)) (end (fx+ n 1))
-               (r2 (if (or (fx< n 5) (fx> end 1024)) nil (auth/pg-tr-read-at-least tr1 head end tmo))))
-          (if (null r2) nil
-            (let ((tr2 (car r2)) (body (cdr r2)))
-              (if (and (fx= (at body (fx- end 1)) 0) (ct-str-eq (sub body 5 (fx- end 1)) pw))
-                (cons tr2 (sub body end (len body))) nil)))))))
+      (if (null r1)
+        (res/Err nil)
+        (let* ((tr1 (car r1)) (head (cdr r1)) (n (be-u32-at head 1)) (end (fx+ n 1)))
+          (if (or (not (fx= (at head 0) 112)) (fx< n 5) (fx> end 1024))
+            (res/Err tr1)
+            (let ((r2 (auth/pg-tr-read-at-least tr1 head end tmo)))
+              (if (null r2)
+                (res/Err nil)
+                (let ((tr2 (car r2)) (body (cdr r2)))
+                  (if (and (fx= (at body (fx- end 1)) 0) (ct-str-eq (sub body 5 (fx- end 1)) pw))
+                    (res/Ok (cons tr2 (sub body end (len body))))
+                    (res/Err tr2))))))))))
 
-  ;; Authenticate using trust, cleartext, or SCRAM-SHA-256, then enter the query loop.
+  ;; Authenticate using trust, cleartext, or SCRAM-SHA-256 (threading updated TLS state on error), then enter query loop.
   (def- start-session ((tr auth/PgTransport) (cfg PgSrvConfig) (acfg auth/PgAuthConfig)
                        (shard sh/DbShard) (buf str) (db str)) -> bool (!actors !io !try !fs-ro)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg))
            (mode (auth/pgauthconfig-auth-mode acfg))
            (pw (auth/pgauthconfig-password acfg))
            (auth-r (cond
-                     ((eq mode 'trust) (cons tr buf))
-                     ((eq mode 'scram-sha-256) (auth/pg-auth-scram-handshake tr buf pw tmo))
-                     (t
+                     ((eq mode 'trust) (res/Ok (cons tr buf)))
+                     ((eq mode 'scram-sha-256) (auth/pg-auth-scram-handshake-tr tr buf pw tmo))
+                     ((eq mode 'cleartext)
                       (let ((tr1 (auth/pg-tr-write-all tr (pg/pg-encode-auth-cleartext) tmo)))
-                        (if (null tr1) nil (read-password tr1 buf pw tmo)))))))
-      (if (null auth-r)
-        (let ((_ (send-pg-error tr "28P01" "invalid password" tmo))) nil)
-        (let ((tr2 (send-startup-ready (car auth-r) tmo)))
-          (if (null tr2) nil
-            (conn-query-loop tr2 shard (make-pgsrvconn (map) (map) 73 nil nil nil db) (cdr auth-r) tmo))))))
+                        (if (null tr1) (res/Err nil) (read-password tr1 buf pw tmo))))
+                     (t (res/Err tr)))))
+      (match auth-r
+        ((res/Err err-tr)
+         (let ((_ (if (null err-tr) nil (send-pg-error err-tr "28P01" "invalid password" tmo)))) nil))
+        ((res/Ok ok-pr)
+         (let ((tr2 (send-startup-ready (car ok-pr) tmo)))
+           (if (null tr2) nil
+             (conn-query-loop tr2 shard (make-pgsrvconn (map) (map) 73 nil nil nil db) (cdr ok-pr) tmo)))))))
 
-  ;; Handle SSLRequest/GSSENCRequest/CancelRequest/StartupMessage with optional TLS 1.3 upgrade.
+  ;; True when acfg supplies both TLS certificate and private key for SSLRequest upgrade.
+  (def- tls-configured-p ((acfg auth/PgAuthConfig)) -> bool
+    (and (fx> (len (auth/pgauthconfig-tls-cert-der acfg)) 0)
+         (fx> (len (auth/pgauthconfig-tls-priv-seed acfg)) 0)))
+
+  ;; Handle SSLRequest/GSSENCRequest/CancelRequest/StartupMessage with CVE-2021-23222 STARTTLS injection defense.
   (def- handle-startup ((tr auth/PgTransport) (cfg PgSrvConfig) (acfg auth/PgAuthConfig)
                         (shard sh/DbShard) (buf str) (negotiations i64)) -> bool (!actors !io !try !fs-ro)
     (let* ((tmo (pgsrvconfig-timeout-ms cfg))
@@ -1318,10 +1405,14 @@
       (if (null r1) nil
         (let* ((tr1 (car r1)) (head (cdr r1)) (n (be-u32-at head 0)) (code (be-u32-at head 4)))
           (cond
-            ((and (fx= n 8) (fx= code 80877103) (fx< negotiations 2))
-             (let ((tr2 (auth/pg-try-tls-upgrade tr1 acfg tmo)))
-               (if (null tr2) nil (handle-startup tr2 cfg acfg shard (sub head 8 (len head)) (fx+ negotiations 1)))))
-            ((and (fx= n 8) (fx= code 80877104) (fx< negotiations 2))
+            ((and (fx= n 8) (fx= code 80877103) (fx< negotiations 2) (not (auth/pg-tr-is-tls-p tr1)))
+             (if (and (tls-configured-p acfg) (fx> (len head) 8))
+               nil
+               (let ((tr2 (auth/pg-try-tls-upgrade tr1 acfg tmo)))
+                 (if (null tr2) nil
+                   (let ((next-buf (if (auth/pg-tr-is-tls-p tr2) "" (sub head 8 (len head)))))
+                     (handle-startup tr2 cfg acfg shard next-buf (fx+ negotiations 1)))))))
+            ((and (fx= n 8) (fx= code 80877104) (fx< negotiations 2) (not (auth/pg-tr-is-tls-p tr1)))
              (let ((tr2 (auth/pg-tr-write-all tr1 "N" tmo)))
                (if (null tr2) nil (handle-startup tr2 cfg acfg shard (sub head 8 (len head)) (fx+ negotiations 1)))))
             ((and (fx= n 16) (fx= code 80877102)) (not (null (auth/pg-tr-read-at-least tr1 head 16 tmo))))
@@ -1394,6 +1485,10 @@
          (res/Err "PG wire listener port must be in [0, 65535] (a negative port would bind 0.0.0.0)"))
         ((or (fx<= (pgsrvconfig-timeout-ms cfg) 1) (fx> (pgsrvconfig-timeout-ms cfg) 60000))
          (res/Err "PG request timeout must be between 2 and 60000 milliseconds"))
+        ((not (or (eq mode 'trust) (eq mode 'cleartext) (eq mode 'scram-sha-256)))
+         (res/Err "PG wire auth-mode must be trust, cleartext, or scram-sha-256"))
+        ((and (auth/pgauthconfig-require-tls acfg) (not (tls-configured-p acfg)))
+         (res/Err "PG wire require-tls needs non-empty TLS certificate and private key"))
         ((and (not (eq mode 'trust))
               (or (fx= (len pw) 0) (fx> (len pw) 1018) (dbt/has-nul-byte-p pw)))
          (res/Err "non-trust loopback PG server requires a password of 1 to 1018 bytes without NUL"))
