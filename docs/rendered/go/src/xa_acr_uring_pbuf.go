@@ -1485,9 +1485,14 @@ func xaAcrUpbAcceptCqeRoutines() any {
 					alSym("let"),
 					[]any{
 						[]any{
-							alSym("one"),
+							alSym("mode"),
 							alSym("i64"),
 							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 4232},
+						},
+						[]any{
+							alSym("f"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("a")}, 32},
 						},
 					},
 					[]any{
@@ -1500,7 +1505,7 @@ func xaAcrUpbAcceptCqeRoutines() any {
 								alSym("r"),
 								13,
 								alSym("fd"),
-								[]any{alSym("if"), []any{alSym("=="), alSym("one"), 0}, 1, 0},
+								[]any{alSym("if"), []any{alSym("=="), alSym("mode"), 0}, 1, 0},
 								alSym("id"),
 							},
 							0,
@@ -1509,18 +1514,8 @@ func xaAcrUpbAcceptCqeRoutines() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("!="), alSym("one"), 0},
+						[]any{alSym("!="), alSym("mode"), 0},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 4232, 0},
-					},
-				},
-				[]any{
-					alSym("let"),
-					[]any{
-						[]any{
-							alSym("f"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("a")}, 32},
-						},
 					},
 					[]any{
 						alSym("if"),
@@ -1542,7 +1537,7 @@ func xaAcrUpbAcceptCqeRoutines() any {
 						alSym("i64"),
 						[]any{alSym("i64->ptr"), alSym("a")},
 						32,
-						[]any{alSym("or"), alSym("f"), 5},
+						[]any{alSym("or"), alSym("f"), []any{alSym("if"), []any{alSym("=="), alSym("mode"), 2}, 69, 5}},
 					},
 				},
 				[]any{
@@ -1884,7 +1879,7 @@ func xaAcrUpbAcceptCqeRoutines() any {
 				[]any{alSym("sb"), alSym("i64")},
 				[]any{alSym("r"), alSym("i64")},
 				[]any{alSym("id"), alSym("i64")},
-				[]any{alSym("res"), alSym("i64")},
+				[]any{alSym("result"), alSym("i64")},
 				[]any{alSym("flags"), alSym("i64")},
 				[]any{alSym("wake0"), alSym("i64")},
 			},
@@ -1926,8 +1921,8 @@ func xaAcrUpbAcceptCqeRoutines() any {
 						alSym("progn"),
 						[]any{
 							alSym("if"),
-							[]any{alSym(">="), alSym("res"), 0},
-							[]any{alSym("sys-void"), alSym("close"), alSym("res")},
+							[]any{alSym(">="), alSym("result"), 0},
+							[]any{alSym("sys-void"), alSym("close"), alSym("result")},
 						},
 						[]any{alSym("ret"), alSym("wake")},
 					},
@@ -1940,6 +1935,7 @@ func xaAcrUpbAcceptCqeRoutines() any {
 							alSym("i64"),
 							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("a")}, 32},
 						},
+						[]any{alSym("res"), alSym("i64"), alSym("result")},
 					},
 					[]any{
 						alSym("if"),
@@ -1952,7 +1948,20 @@ func xaAcrUpbAcceptCqeRoutines() any {
 								alSym("i64"),
 								[]any{alSym("i64->ptr"), alSym("a")},
 								32,
-								[]any{alSym("and"), alSym("f"), -50},
+								[]any{alSym("and"), alSym("f"), -114},
+							},
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("!="), []any{alSym("and"), alSym("f"), 64}, 0},
+									[]any{alSym(">="), alSym("res"), 0},
+								},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("sys-void"), alSym("close"), alSym("res")},
+									[]any{alSym("set!"), alSym("res"), -24},
+								},
 							},
 						},
 					},
@@ -2116,7 +2125,20 @@ func xaAcrUpbAcceptCqeRoutines() any {
 									0,
 									alSym("wake"),
 								},
-								[]any{alSym("set!"), alSym("wake"), alSym("w")},
+								[]any{
+									alSym("let-mv"),
+									[]any{[]any{alSym("retry"), alSym("i64")}, []any{alSym("_taken"), alSym("i64")}},
+									[]any{
+										alSym("call"),
+										"rt_acr_upb_accept_deliver_locked",
+										alSym("sb"),
+										alSym("fd"),
+										-1000,
+										1,
+										alSym("w"),
+									},
+									[]any{alSym("set!"), alSym("wake"), alSym("retry")},
+								},
 							},
 						},
 					},
@@ -5255,7 +5277,7 @@ func xaAcrUpbCancelRoutines() any {
 				alSym("if"),
 				[]any{
 					alSym("or"),
-					[]any{alSym("u>"), alSym("which"), 38},
+					[]any{alSym("u>"), alSym("which"), 39},
 					[]any{
 						alSym("=="),
 						[]any{
@@ -5377,10 +5399,20 @@ func xaAcrUpbCancelRoutines() any {
 								[]any{alSym("and"), []any{alSym(">="), alSym("which"), 27}, []any{alSym("!="), alSym("r"), 0}},
 								[]any{
 									alSym("if"),
-									[]any{alSym("=="), alSym("which"), 37},
+									[]any{
+										alSym("or"),
+										[]any{alSym("=="), alSym("which"), 37},
+										[]any{alSym("=="), alSym("which"), 39},
+									},
 									[]any{
 										alSym("progn"),
-										[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("r")}, 4232, 1},
+										[]any{
+											alSym("store"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), alSym("r")},
+											4232,
+											[]any{alSym("if"), []any{alSym("=="), alSym("which"), 39}, 2, 1},
+										},
 										[]any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}},
 									},
 									[]any{
