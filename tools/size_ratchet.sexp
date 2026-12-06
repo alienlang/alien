@@ -12,7 +12,7 @@
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-core-routines" 1350)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-expected-sigs" 181)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-node-routines" 1358)
-    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-tcp-routines" 909)
+    ("src/xa_acr_reactor.aln" top "xa-acr-reactor-tcp-routines" 809)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-unix-routines" 415)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-uring-routines" 1031)
     ("src/xa_acr_reactor.aln" top "xa-acr-reactor-v6-udp-routines" 473)
