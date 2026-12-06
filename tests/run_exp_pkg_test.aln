@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -86,6 +86,9 @@
 ;;;   cron     exp.cron pure Vixie/Quartz cron and RFC 5545 RRULE engine (--strict-types --caps none), AArch64 -O2 under
 ;;;         qemu-aarch64, and the 100k pair, <1 ms bomb, <30 ms per-search budget and <600 ms 100k-listing gates.
 ;;;   ml       exp.ml checkpoint (safetensors) packers and the u8-vec byte packer bound (tests/exp_ml_mem_test.aln).
+;;;   unicode  exp.unicode (UCD 16.0.0) strict zero-capability compile, the UCD conformance and unit suite in every mode
+;;;         and AArch64 -O2 under qemu-aarch64, the Python unicodedata cross-check ([SKIP] without a supported
+;;;         python3) and the native 1 MiB throughput and hostile-input gates.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1435,6 +1438,48 @@
     (run-modes repo-dir alien "exp_cron_scale 100k pairs <300 ms, bombs <1 ms, budget cases <30 ms, 100k listings <600 ms" "tests/exp_cron_scale_test.aln"
       (list "--strict-types" "--caps" "io") "CRON_SCALE_OK" (list 'o2))))
 
+;; Builds the exp.unicode suite (which reads tests/data/unicode, hence --caps io,fs-ro) for AArch64 at -O2 and runs it
+;; under qemu-aarch64 from the repository root, or prints [SKIP] without qemu.
+(def run-unicode-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] exp_unicode aarch64 -O2: qemu-aarch64 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "exp_unicode_a64"))
+             (t1 (run-marker-check repo-dir "exp_unicode build aarch64 -O2"
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,fs-ro" "--lib-dir" "lib"
+                         "--file" "tests/exp_unicode_test.aln" "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_unicode aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Runs the Python unicodedata cross-check once: a [SKIP] (no supported python3) is passed through uncounted.
+(def run-unicode-python ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_unicode_python_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (cond
+      ((and (fx= (at res 0) 0) (s/contains out "UNICODE_PYTHON_SKIP")) (progn (print-skips (skip-lines out)) tally))
+      ((and (fx= (at res 0) 0) (s/contains out "UNICODE_PYTHON_OK"))
+       (progn (print "[PASS] exp_unicode Python unicodedata cross-check -O2") (cons (fx+ (car tally) 1) (cdr tally))))
+      (t (progn (print "[FAIL] exp_unicode Python unicodedata cross-check -O2") (print (s/rstrip-nl out))
+                (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Section unicode: strict zero-capability compile, UCD 16.0.0 conformance on both targets, the Python cross-check
+;; and the native throughput and hostile-input gates.
+(def run-unicode ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.unicode compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/unicode.aln"
+        "--bin" (sh/path-join tmp-dir "unicode_core")) nil nil)
+    (run-modes repo-dir alien "exp_unicode --strict-types (UCD conformance and units)" "tests/exp_unicode_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (all-modes))
+    (run-unicode-a64 repo-dir alien tmp-dir)
+    (run-unicode-python repo-dir alien)
+    (run-modes repo-dir alien "exp_unicode 1 MiB throughput and hostile-input gates" "tests/exp_unicode_scale_test.aln"
+      (list "--strict-types" "--caps" "io") "UNICODE_SCALE_OK" (list 'o2))))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1477,8 +1522,9 @@
          (t36 (if (or all-p (equal section "asn1")) (run-asn1 repo-dir alien tmp-dir t35) t35))
          (t37 (if (or all-p (equal section "sketch")) (run-sketch repo-dir alien tmp-dir t36) t36))
          (t38 (if (or all-p (equal section "mime")) (run-mime repo-dir alien tmp-dir t37) t37))
-         (t39 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t38) t38)))
-    (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t39) t39)))
+         (t39 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t38) t38))
+         (t40 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t39) t39)))
+    (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t40) t40)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1486,9 +1532,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

@@ -2672,7 +2672,10 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_mime_test.aln",
         "tests/exp_mime_scale_test.aln",
         "tests/exp_cron_test.aln",
-        "tests/exp_cron_scale_test.aln"
+        "tests/exp_cron_scale_test.aln",
+        "tests/exp_unicode_test.aln",
+        "tests/exp_unicode_scale_test.aln",
+        "tests/exp_unicode_python_test.aln"
     ];
     append(
         src_fs,
@@ -2785,7 +2788,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-asn1-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["asn1"]), env_s, wd, None),
         xrt_cmd_job("exp-sketch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sketch"]), env_s, wd, None),
         xrt_cmd_job("exp-mime-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["mime"]), env_s, wd, None),
-        xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cron"]), env_s, wd, None)
+        xrt_cmd_job("exp-cron-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cron"]), env_s, wd, None),
+        xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["unicode"]), env_s, wd, None)
     ]
 }
 
