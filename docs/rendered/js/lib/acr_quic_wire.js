@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 143 fns, 13 structs | 2 effectful]
+// [Alien pure view (js) | 144 fns, 13 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -54,7 +54,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_quic_wire
 
-// export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, pad-short-1200, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-buf, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-buf, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-recovery, qcong-srtt, qcong-rttvar, qcong-latest, qcong-pto-count, qcong-probes, qcong-w-max, qcong-w-last-max, qcong-epoch-start, qcong-origin-point, qcong-k-ms, qcong-w-est, qcong-min-rtt, qcong-curr-rtt-min, qcong-rtt-samples, qcong-css-rounds, qcong-with-cwnd, qcong-with-ssthresh, qcong-with-bif, qcong-with-recovery, qcong-with-srtt, qcong-with-rttvar, qcong-with-latest, qcong-with-pto-count, qcong-with-probes, qcong-with-w-max, qcong-with-w-last-max, qcong-with-epoch-start, qcong-with-origin-point, qcong-with-k-ms, qcong-with-w-est, qcong-with-min-rtt, qcong-with-curr-rtt-min, qcong-with-rtt-samples, qcong-with-css-rounds, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-peer-acl, qflow-peer-no-mig, qflow-local-no-mig, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qflow-with-peer-acl, qflow-with-peer-no-mig, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-cipher, qhs-cipher-pref, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, qhs-with-cipher, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag, vlq-len, vlq-decode-min, pn-encode-len, pn-decode, pn-window-add, pn-window-dup, hdrraw, hdrraw-long, hdrraw-ptype, hdrraw-dcid, hdrraw-scid, hdrraw-token, hdrraw-pnoff, hdrraw-end, parse-hdr-raw, map-keys-for, list-drop-eq, map-del-keys, map-put-val, dec-ack-raw, dec-stream-raw, dec-close-raw, dec-new-cid-raw, stream-totals-map, window-end, encode-tp-raw, streamrxres, streamrxres-err, streamrxres-msg, streamrxres-st, streamrxres-fl, stream-rx-step, streamresetres, streamresetres-err, streamresetres-msg, streamresetres-st, streamresetres-fl, streamresetres-credit, stream-reset-step, flow-credit-streams, flow-open-stream, creditres, creditres-st, creditres-fl, creditres-smax, creditres-cmax, flow-consume-credit
+// export: b1, be32, rd24, rd32, be-int, zeros, xor-bytes, ct-eq, imin, imax, hex-loop, unhex, hexc, vlq-ceiling, vlq-encode, vlq, vlq-size-at, vlq-ok, vlq-at, vlq-decode, vlqs, pn-bytes, enc-ack, max-stream-count, zero-run, stream-count-at, dec-ack-ranges, dec-lenbytes, pn-nonce, hp-mask, pad-min, pad-short-1200, reserved-set, qsent, make-qsent, qsent-pn, qsent-time, qsent-size, qsent-frames, chunktree, cktip, senttree, sntip, qstream, make-qstream, qstream-id, qstream-tx-buf, qstream-tx-pos, qstream-tx-off, qstream-tx-fin, qstream-tx-fin-sent, qstream-tx-max, qstream-tx-reset, qstream-rx-chunks, qstream-rx-off, qstream-rx-ready, qstream-rx-ready-len, qstream-rx-fin, qstream-rx-high, qstream-rx-max, qstream-rx-read, qstream-rx-reset, qstream-fin-delivered, qstream-with-tx-buf, qstream-with-tx-pos, qstream-with-tx-off, qstream-with-tx-fin, qstream-with-tx-fin-sent, qstream-with-tx-max, qstream-with-tx-reset, qstream-with-rx-chunks, qstream-with-rx-ready, qstream-with-rx-ready-len, qstream-with-rx-fin, qstream-with-rx-max, qstream-with-rx-read, qstream-with-rx-reset, qstream-with-fin-delivered, qcong, make-qcong, qcong-cwnd, qcong-ssthresh, qcong-bif, qcong-recovery, qcong-srtt, qcong-rttvar, qcong-latest, qcong-pto-count, qcong-probes, qcong-w-max, qcong-w-last-max, qcong-epoch-start, qcong-origin-point, qcong-k-ms, qcong-w-est, qcong-min-rtt, qcong-curr-rtt-min, qcong-rtt-samples, qcong-css-rounds, qcong-with-cwnd, qcong-with-ssthresh, qcong-with-bif, qcong-with-recovery, qcong-with-srtt, qcong-with-rttvar, qcong-with-latest, qcong-with-pto-count, qcong-with-probes, qcong-with-w-max, qcong-with-w-last-max, qcong-with-epoch-start, qcong-with-origin-point, qcong-with-k-ms, qcong-with-w-est, qcong-with-min-rtt, qcong-with-curr-rtt-min, qcong-with-rtt-samples, qcong-with-css-rounds, qflow, make-qflow, qflow-peer-max-data, qflow-tx-data, qflow-rx-max-data, qflow-rx-data, qflow-rx-read, qflow-peer-sd-bl, qflow-peer-sd-br, qflow-peer-sd-uni, qflow-peer-max-bidi, qflow-peer-max-uni, qflow-next-bidi, qflow-next-uni, qflow-peer-bidi-count, qflow-peer-uni-count, qflow-our-max-bidi, qflow-our-max-uni, qflow-peer-bidi-closed, qflow-peer-uni-closed, qflow-peer-acl, qflow-peer-no-mig, qflow-local-no-mig, qflow-peer-max-udp, qflow-with-peer-max-data, qflow-with-tx-data, qflow-with-rx-max-data, qflow-with-rx-data, qflow-with-rx-read, qflow-with-peer-max-bidi, qflow-with-peer-max-uni, qflow-with-next-bidi, qflow-with-next-uni, qflow-with-peer-bidi-count, qflow-with-peer-uni-count, qflow-with-our-max-bidi, qflow-with-our-max-uni, qflow-with-peer-bidi-closed, qflow-with-peer-uni-closed, qflow-with-peer-acl, qflow-with-peer-no-mig, qflow-with-peer-max-udp, qcnt, make-qcnt, qcnt-sent, qcnt-recv, qcnt-lost, qcnt-retx, qcnt-dropped, qcnt-app-elic, qcnt-with-sent, qcnt-with-recv, qcnt-with-lost, qcnt-with-retx, qcnt-with-dropped, qcnt-with-app-elic, qhs, make-qhs, qhs-priv, qhs-pub, qhs-random, qhs-transcript, qhs-hs-secret, qhs-c-hs, qhs-s-hs, qhs-peer-key, qhs-step, qhs-cipher, qhs-cipher-pref, qhs-with-transcript, qhs-with-hs-secret, qhs-with-c-hs, qhs-with-s-hs, qhs-with-peer-key, qhs-with-step, qhs-with-cipher, new-stream, seed-bytes, random-seed, sent-bytes, take-ranges, ranges-add-loop, drop-ranges, ranges-has, rxins, rxins-chunks, rxins-off, rxins-data, rxins-ok, stream-chunk-cap, crypto-chunk-cap, ck-count, ck-bytes, reasm-insert, chunks-len, rev-onto, tp-int, tp-bytes, decode-tp, peer-tp-flow, hs-wrap, hs-secrets, ap-secrets, finished-mac, cv-content, alpn-bytes, sn-count, sn-tmax, sn-put, sn-get, sn-min, sn-drop-min, sn-del, sn-range-desc, sn-all, loss-delay, pto-period, rtt-update, cc-on-ack, cc-on-loss, acked-packets, lost-packets, loss-deadline-loop, dl-min, uni-sid, stream-sendable, drop-sid, max-path-resps, pn-sum, max-pkt, deadline-after, max-server-conns, dgram-dcid, call-tag, vlq-len, vlq-decode-min, pn-encode-len, pn-decode, pn-window-add, pn-window-dup, hdrraw, hdrraw-long, hdrraw-ptype, hdrraw-dcid, hdrraw-scid, hdrraw-token, hdrraw-pnoff, hdrraw-end, parse-hdr-raw, map-keys-for, list-drop-eq, map-del-keys, map-put-val, dec-ack-raw, dec-stream-raw, dec-close-raw, dec-new-cid-raw, stream-totals-map, window-end, encode-tp-raw, streamrxres, streamrxres-err, streamrxres-msg, streamrxres-st, streamrxres-fl, stream-rx-step, streamresetres, streamresetres-err, streamresetres-msg, streamresetres-st, streamresetres-fl, streamresetres-credit, stream-reset-step, flow-credit-streams, flow-open-stream, creditres, creditres-st, creditres-fl, creditres-smax, creditres-cmax, flow-consume-credit
 
 // import acr_tls as tls
 
@@ -71,6 +71,13 @@ function acr_quic_wire__be16(v) {
   return (acr_quic_wire__b1((v >> 8n)) + acr_quic_wire__b1(v));
 }
 
+/** Swap the 4 bytes of an unsigned 32-bit word between big-endian and little-endian order. */
+// local
+/** @param {bigint} v @returns {bigint} */
+function acr_quic_wire__swap32(v) {
+  return ((al_wrap(((v & 255n) << 24n)) | al_wrap(((v & 65280n) << 8n))) | (((v >> 8n) & 65280n) | ((v >> 24n) & 255n)));
+}
+
 /** Encode the low 24 bits of v big-endian (handshake message lengths). */
 // local
 /** @param {bigint} v @returns {string} */
@@ -78,10 +85,10 @@ function acr_quic_wire__be24(v) {
   return (acr_quic_wire__b1((v >> 16n)) + acr_quic_wire__b1((v >> 8n)) + acr_quic_wire__b1(v));
 }
 
-/** Encode the low 32 bits of v big-endian. */
+/** Encode the low 32 bits of v big-endian via a single native bytes-u32 allocation. */
 /** @param {bigint} v @returns {string} */
 function acr_quic_wire__be32(v) {
-  return (acr_quic_wire__be16((v >> 16n)) + acr_quic_wire__be16(v));
+  return bytesU32(acr_quic_wire__swap32(v));
 }
 
 /** Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number). */
@@ -141,21 +148,30 @@ function acr_quic_wire__zerosPos(n) {
   return acr_quic_wire__repLoop((n >> 3n), bytesU64(0n), [al_sub(bytesU64(0n), 0n, (n & 7n))]);
 }
 
-/** XOR two byte strings over the length of a, building the result back to front. */
+/** Append XOR of a[i..n) and b[i..n) into sb. */
 // local
-/** @param {string} a @param {string} b @param {bigint} i @param {readonly string[]} acc @returns {string} */
-function acr_quic_wire__xorLoop(a, b, i, acc) {
-  if ((i < 0n)) {
-    return bytesConcat(acc);
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} n @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function acr_quic_wire__xorSbLoop(a, b, i, n, sb) {
+  if ((i >= n)) {
+    return strbufToStr(sb);
   } else {
-    return acr_quic_wire__xorLoop(a, b, al_wrap((i - 1n)), cons(acr_quic_wire__b1((al_at(a, i) ^ al_at(b, i))), acc));
+    return acr_quic_wire__xorSbLoop(a, b, al_wrap((i + 1n)), n, strbufPushByteBang(sb, (al_at(a, i) ^ al_at(b, i))));
   }
 }
 
-/** XOR equal-length byte strings (nonce construction and header protection masks). */
+/** XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks. */
 /** @param {string} a @param {string} b @returns {string} */
 function acr_quic_wire__xorBytes(a, b) {
-  return acr_quic_wire__xorLoop(a, b, al_wrap((al_len(a) - 1n)), null);
+  const n = al_len(a);
+  if ((n === 1n)) {
+    return bytesByte((al_at(a, 0n) ^ al_at(b, 0n)));
+  } else if ((n === 2n)) {
+    return (bytesByte((al_at(a, 0n) ^ al_at(b, 0n))) + bytesByte((al_at(a, 1n) ^ al_at(b, 1n))));
+  } else if ((n === 4n)) {
+    return bytesU32((bytesU32At(a, 0n) ^ bytesU32At(b, 0n)));
+  } else {
+    return acr_quic_wire__xorSbLoop(a, b, 0n, n, strbufNew(n));
+  }
 }
 
 /** Accumulate byte differences so the comparison time depends only on the length. */
@@ -350,10 +366,18 @@ function acr_quic_wire__vlqs(s, off, end, n, acc) {
   }
 }
 
-/** Low n bytes of pn, big-endian. */
+/** Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers). */
 /** @param {bigint} pn @param {bigint} n @returns {string} */
 function acr_quic_wire__pnBytes(pn, n) {
-  return al_sub(acr_quic_wire__be32(pn), al_wrap((4n - n)), 4n);
+  if ((n === 1n)) {
+    return bytesByte((pn & 255n));
+  } else if ((n === 2n)) {
+    return (bytesByte(((pn >> 8n) & 255n)) + bytesByte((pn & 255n)));
+  } else if ((n === 4n)) {
+    return acr_quic_wire__be32(pn);
+  } else {
+    return al_sub(acr_quic_wire__be32(pn), al_wrap((4n - n)), 4n);
+  }
 }
 
 /** Encode the additional ACK ranges as gap/length varint pairs after the first range. */
@@ -459,10 +483,12 @@ function acr_quic_wire__decLenbytes(s, p, end) {
   }
 }
 
-/** Per-packet AEAD nonce: the IV XORed with the left-padded packet number. */
+/** Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number. */
 /** @param {string} iv @param {bigint} pn @returns {string} */
 function acr_quic_wire__pnNonce(iv, pn) {
-  return acr_quic_wire__xorBytes(iv, (acr_quic_wire__zeros(4n) + acr_quic_wire__be64(pn)));
+  const w1 = (bytesU32At(iv, 4n) ^ acr_quic_wire__swap32((pn >> 32n)));
+  const w2 = (bytesU32At(iv, 8n) ^ acr_quic_wire__swap32(pn));
+  return (al_sub(iv, 0n, 4n) + bytesU32(w1) + bytesU32(w2));
 }
 
 /** ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample. */
@@ -530,9 +556,10 @@ function AcrQuicWire__SnNode(l, p, r, h, n, tmax) { return { tag: "AcrQuicWire__
  * (reversed), final size, highest offset, advertised limit, bytes read and reset code.
  */
 class AcrQuicWire__QStream {
-  constructor(id, txBuf, txOff, txFin, txFinSent, txMax, txReset, rxChunks, rxOff, rxReady, rxReadyLen, rxFin, rxHigh, rxMax, rxRead, rxReset, finDelivered) {
+  constructor(id, txBuf, txPos, txOff, txFin, txFinSent, txMax, txReset, rxChunks, rxOff, rxReady, rxReadyLen, rxFin, rxHigh, rxMax, rxRead, rxReset, finDelivered) {
     this.id = id;
     this.txBuf = txBuf;
+    this.txPos = txPos;
     this.txOff = txOff;
     this.txFin = txFin;
     this.txFinSent = txFinSent;
@@ -580,7 +607,7 @@ class AcrQuicWire__QCong {
 
 /** Connection flow control, stream accounting and migration transport parameter flags. */
 class AcrQuicWire__QFlow {
-  constructor(peerMaxData, txData, rxMaxData, rxData, rxRead, peerSdBl, peerSdBr, peerSdUni, peerMaxBidi, peerMaxUni, nextBidi, nextUni, peerBidiCount, peerUniCount, ourMaxBidi, ourMaxUni, peerBidiClosed, peerUniClosed, peerAcl, peerNoMig, localNoMig) {
+  constructor(peerMaxData, txData, rxMaxData, rxData, rxRead, peerSdBl, peerSdBr, peerSdUni, peerMaxBidi, peerMaxUni, nextBidi, nextUni, peerBidiCount, peerUniCount, ourMaxBidi, ourMaxUni, peerBidiClosed, peerUniClosed, peerAcl, peerNoMig, localNoMig, peerMaxUdp) {
     this.peerMaxData = peerMaxData;
     this.txData = txData;
     this.rxMaxData = rxMaxData;
@@ -602,6 +629,7 @@ class AcrQuicWire__QFlow {
     this.peerAcl = peerAcl;
     this.peerNoMig = peerNoMig;
     this.localNoMig = localNoMig;
+    this.peerMaxUdp = peerMaxUdp;
     Object.freeze(this);
   }
 }
@@ -643,6 +671,7 @@ function acr_quic_wire__newStream(sid, txMax, rxMax) {
   return acr_quic_wire__makeQstream(
     sid,
     "",
+    0n,
     0n,
     null,
     null,
@@ -1254,24 +1283,27 @@ function acr_quic_wire__peerTpFlow(m, fl, client, dcid, odcid) {
   if ((al_truthy(bad) || (!al_truthy(cidOk)) || (!al_truthy(odcidOk)) || (!al_truthy(roleOk)))) {
     return null;
   } else {
-    return acr_quic_wire__qflowWithPeerNoMig(
-      acr_quic_wire__qflowWithPeerAcl(
-        acr_quic_wire__qflowWithPeerMaxUni(
-          acr_quic_wire__qflowWithPeerMaxBidi(
-            acr_quic_wire__qflowWithPeerSdUni(
-              acr_quic_wire__qflowWithPeerSdBr(
-                acr_quic_wire__qflowWithPeerSdBl(acr_quic_wire__qflowWithPeerMaxData(fl, md), bl),
-                br
+    return acr_quic_wire__qflowWithPeerMaxUdp(
+      acr_quic_wire__qflowWithPeerNoMig(
+        acr_quic_wire__qflowWithPeerAcl(
+          acr_quic_wire__qflowWithPeerMaxUni(
+            acr_quic_wire__qflowWithPeerMaxBidi(
+              acr_quic_wire__qflowWithPeerSdUni(
+                acr_quic_wire__qflowWithPeerSdBr(
+                  acr_quic_wire__qflowWithPeerSdBl(acr_quic_wire__qflowWithPeerMaxData(fl, md), bl),
+                  br
+                ),
+                uni
               ),
-              uni
+              mb
             ),
-            mb
+            mu
           ),
-          mu
+          acl
         ),
-        acl
+        al_bool(m.has(12n))
       ),
-      al_bool(m.has(12n))
+      acr_quic_wire__imin(1452n, udp)
     );
   }
 }
@@ -1749,7 +1781,7 @@ function acr_quic_wire__streamSendable(st) {
   return (
     (!al_truthy(acr_quic_wire__qstreamTxReset(st)))
       ? (
-        (al_len(acr_quic_wire__qstreamTxBuf(st)) > 0n)
+        (acr_quic_wire__qstreamTxPos(st) < al_len(acr_quic_wire__qstreamTxBuf(st)))
           ? true
           : (
             al_truthy(acr_quic_wire__qstreamTxFin(st))
@@ -2203,23 +2235,30 @@ function acr_quic_wire__streamRxStep(st, fl, off, d, fin) {
     if ((delta > al_wrap((acr_quic_wire__qflowRxMaxData(fl) - acr_quic_wire__qflowRxData(fl))))) {
       return acr_quic_wire__makeStreamrxres(3n, "connection flow control exceeded", st, fl);
     } else {
-      const ins = acr_quic_wire__reasmInsert(acr_quic_wire__qstreamRxChunks(st), acr_quic_wire__qstreamRxOff(st), off, d, acr_quic_wire__streamChunkCap());
-      if ((!al_truthy(acr_quic_wire__rxinsOk(ins)))) {
-        return acr_quic_wire__makeStreamrxres(10n, "too many out-of-order stream fragments", st, fl);
-      } else {
-        const new_ = acr_quic_wire__rxinsData(ins);
+      const rxo = acr_quic_wire__qstreamRxOff(st);
+      const ch = acr_quic_wire__qstreamRxChunks(st);
+      const dlen = al_len(d);
+      if (((off === rxo) &&
+        al_truthy((() => {
+          const __xar_m = ch;
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQuicWire__CkTip")) {
+            return true;
+          }
+          return null;
+        })()))) {
         const st2 = acr_quic_wire__makeQstream(
           sid,
           acr_quic_wire__qstreamTxBuf(st),
+          acr_quic_wire__qstreamTxPos(st),
           acr_quic_wire__qstreamTxOff(st),
           acr_quic_wire__qstreamTxFin(st),
           acr_quic_wire__qstreamTxFinSent(st),
           acr_quic_wire__qstreamTxMax(st),
           acr_quic_wire__qstreamTxReset(st),
-          acr_quic_wire__rxinsChunks(ins),
-          acr_quic_wire__rxinsOff(ins),
-          acr_quic_wire__revOnto(new_, acr_quic_wire__qstreamRxReady(st)),
-          al_wrap((acr_quic_wire__qstreamRxReadyLen(st) + acr_quic_wire__chunksLen(new_, 0n))),
+          ch,
+          end,
+          ((dlen > 0n) ? cons(d, acr_quic_wire__qstreamRxReady(st)) : acr_quic_wire__qstreamRxReady(st)),
+          al_wrap((acr_quic_wire__qstreamRxReadyLen(st) + dlen)),
           (al_truthy(fin) ? end : rxfin),
           acr_quic_wire__imax(high, end),
           acr_quic_wire__qstreamRxMax(st),
@@ -2231,8 +2270,45 @@ function acr_quic_wire__streamRxStep(st, fl, off, d, fin) {
           -1n,
           "",
           st2,
-          acr_quic_wire__qflowWithRxData(fl, al_wrap((acr_quic_wire__qflowRxData(fl) + delta)))
+          (
+            (delta === 0n)
+              ? fl
+              : acr_quic_wire__qflowWithRxData(fl, al_wrap((acr_quic_wire__qflowRxData(fl) + delta)))
+          )
         );
+      } else {
+        const ins = acr_quic_wire__reasmInsert(ch, rxo, off, d, acr_quic_wire__streamChunkCap());
+        if ((!al_truthy(acr_quic_wire__rxinsOk(ins)))) {
+          return acr_quic_wire__makeStreamrxres(10n, "too many out-of-order stream fragments", st, fl);
+        } else {
+          const new_ = acr_quic_wire__rxinsData(ins);
+          const st2 = acr_quic_wire__makeQstream(
+            sid,
+            acr_quic_wire__qstreamTxBuf(st),
+            acr_quic_wire__qstreamTxPos(st),
+            acr_quic_wire__qstreamTxOff(st),
+            acr_quic_wire__qstreamTxFin(st),
+            acr_quic_wire__qstreamTxFinSent(st),
+            acr_quic_wire__qstreamTxMax(st),
+            acr_quic_wire__qstreamTxReset(st),
+            acr_quic_wire__rxinsChunks(ins),
+            acr_quic_wire__rxinsOff(ins),
+            acr_quic_wire__revOnto(new_, acr_quic_wire__qstreamRxReady(st)),
+            al_wrap((acr_quic_wire__qstreamRxReadyLen(st) + acr_quic_wire__chunksLen(new_, 0n))),
+            (al_truthy(fin) ? end : rxfin),
+            acr_quic_wire__imax(high, end),
+            acr_quic_wire__qstreamRxMax(st),
+            acr_quic_wire__qstreamRxRead(st),
+            -1n,
+            acr_quic_wire__qstreamFinDelivered(st)
+          );
+          return acr_quic_wire__makeStreamrxres(
+            -1n,
+            "",
+            st2,
+            acr_quic_wire__qflowWithRxData(fl, al_wrap((acr_quic_wire__qflowRxData(fl) + delta)))
+          );
+        }
       }
     }
   }

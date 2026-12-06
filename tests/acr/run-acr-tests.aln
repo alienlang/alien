@@ -931,6 +931,7 @@
                                     "t38_acr_quic_h3"
                                     "t63_acr_quic_rfc9001"
                                     "t64_acr_quic_pq_hw_aead"
+                                    "t_w11d_quic_gso_qpack_ku"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"
                                     "t_r76_h3_conn_budget"

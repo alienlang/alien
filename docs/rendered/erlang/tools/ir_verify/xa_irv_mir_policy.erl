@@ -1599,15 +1599,18 @@ xav_amir_rt_arity_acr(Nm) ->
                 false -> case al_truthy(string_eq_at(Nm, 7, "udp_")) of
                     true -> case (Nm =:= "rt_acr_udp_close") of
                         true -> 1;
-                        false -> case (Nm =:= "rt_acr_udp_bind") of
+                        false -> case ((Nm =:= "rt_acr_udp_bind") orelse (Nm =:= "rt_acr_udp_set_gro")) of
                             true -> 2;
-                            false -> case (Nm =:= "rt_acr_udp_recv_from") of
+                            false -> case ((Nm =:= "rt_acr_udp_recv_from") orelse (Nm =:= "rt_acr_udp_recv_gro")) of
                                 true -> 3;
-                                false -> case (Nm =:= "rt_acr_udp_recv_batch") of
+                                false -> case ((Nm =:= "rt_acr_udp_recv_batch") orelse (Nm =:= "rt_acr_udp_gro_split")) of
                                     true -> 4;
                                     false -> case ((Nm =:= "rt_acr_udp_send_batch") orelse (Nm =:= "rt_acr_udp_send_to")) of
                                         true -> 5;
-                                        false -> -1
+                                        false -> case (Nm =:= "rt_acr_udp_send_gso") of
+                                            true -> 6;
+                                            false -> -1
+                                        end
                                     end
                                 end
                             end

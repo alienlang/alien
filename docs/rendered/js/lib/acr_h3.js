@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 124 fns, 10 structs | 28 effectful]
+// [Alien pure view (js) | 130 fns, 12 structs | 43 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -69,511 +69,46 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_h3
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // import acr_quic as q
 
-/** Emit the continuation bytes of a prefix integer, 7 bits at a time. */
-// local
-/** @param {bigint} v @param {readonly string[]} acc @returns {string} */
-function acr_h3__qintTail(v, acc) {
-  if ((v < 128n)) {
-    return bytesConcat(reverse(cons(bytesByte(v), acc)));
-  } else {
-    return acr_h3__qintTail((v >> 7n), cons(bytesByte((128n | (v & 127n))), acc));
-  }
-}
+// import acr_h3_qpack as qp
 
 /** Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte. */
 /** @param {bigint} flags @param {bigint} n @param {bigint} v @returns {string} */
 function acr_h3__qpackEncodeInt(flags, n, v) {
-  const maxp = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
-  if ((v < maxp)) {
-    return bytesByte((flags | v));
-  } else {
-    return (bytesByte((flags | maxp)) + acr_h3__qintTail(al_wrap((v - maxp)), null));
-  }
-}
-
-/** Largest prefix integer accepted (2^53 - 1), far below the fixnum range so sums never wrap. */
-// local
-/** @returns {bigint} */
-function acr_h3__qintMax() {
-  return 9007199254740991n;
-}
-
-/**
- * Fold continuation bytes, rejecting a shift beyond 49 bits and any value above qint-max, so a
- * hostile encoding can never wrap into a negative index or length.
- */
-// local
-/** @param {string} s @param {bigint} off @param {bigint} acc @param {bigint} shift @returns {([bigint, bigint] | null)} */
-function acr_h3__qintLoop(s, off, acc, shift) {
-  if (((off >= al_len(s)) || (shift > 49n))) {
-    return null;
-  } else if ((al_at(s, off) < 128n)) {
-    const v = al_wrap((acc + al_wrap((al_at(s, off) << (shift & 63n)))));
-    if (((v < 0n) || (v > acr_h3__qintMax()))) {
-      return null;
-    } else {
-      return cons(v, al_wrap((off + 1n)));
-    }
-  } else {
-    return acr_h3__qintLoop(s, al_wrap((off + 1n)), al_wrap((acc + al_wrap(((al_at(s, off) & 127n) << (shift & 63n))))), al_wrap((shift + 7n)));
-  }
+  return qp.qpackEncodeInt(flags, n, v);
 }
 
 /** Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized. */
 /** @param {string} s @param {bigint} off @param {bigint} n @returns {([bigint, bigint] | null)} */
 function acr_h3__qpackDecodeInt(s, off, n) {
-  if (((off < 0n) || (off >= al_len(s)) || (n < 1n) || (n > 8n))) {
-    return null;
-  } else {
-    const maxp = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
-    const v = (al_at(s, off) & maxp);
-    if ((v < maxp)) {
-      return cons(v, al_wrap((off + 1n)));
-    } else {
-      return acr_h3__qintLoop(s, al_wrap((off + 1n)), maxp, 0n);
-    }
-  }
+  return qp.qpackDecodeInt(s, off, n);
 }
 
-/** Encode a raw (non-Huffman) string literal with an n-bit length prefix under flags. */
-// local
-/** @param {bigint} flags @param {bigint} n @param {string} s @returns {string} */
-function acr_h3__qstr(flags, n, s) {
-  return (acr_h3__qpackEncodeInt(flags, n, al_len(s)) + s);
-}
-
-/** Decode a string literal whose H bit is bit n of the first byte; Huffman strings are rejected. */
-// local
-/** @param {string} s @param {bigint} off @param {bigint} n @returns {([string, bigint] | null)} */
-function acr_h3__qstrDec(s, off, n) {
-  if (((off >= al_len(s)) ||
-    ((al_at(s, off) & al_wrap((1n << (n & 63n)))) === al_wrap((1n << (n & 63n)))))) {
-    return null;
-  } else {
-    const r = acr_h3__qpackDecodeInt(s, off, n);
-    if (((r === null) || (head(r) < 0n) || (al_wrap((tail(r) + head(r))) > al_len(s)))) {
-      return null;
-    } else {
-      return cons(al_sub(s, tail(r), al_wrap((tail(r) + head(r)))), al_wrap((tail(r) + head(r))));
-    }
-  }
-}
-
-/** Static table names, indexed 0..98. */
-// local
-/** @returns {readonly string[]} */
-function acr_h3__stNames() {
-  return [
-    ":authority",
-    ":path",
-    "age",
-    "content-disposition",
-    "content-length",
-    "cookie",
-    "date",
-    "etag",
-    "if-modified-since",
-    "if-none-match",
-    "last-modified",
-    "link",
-    "location",
-    "referer",
-    "set-cookie",
-    ":method",
-    ":method",
-    ":method",
-    ":method",
-    ":method",
-    ":method",
-    ":method",
-    ":scheme",
-    ":scheme",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    "accept",
-    "accept",
-    "accept-encoding",
-    "accept-ranges",
-    "access-control-allow-headers",
-    "access-control-allow-headers",
-    "access-control-allow-origin",
-    "cache-control",
-    "cache-control",
-    "cache-control",
-    "cache-control",
-    "cache-control",
-    "cache-control",
-    "content-encoding",
-    "content-encoding",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "content-type",
-    "range",
-    "strict-transport-security",
-    "strict-transport-security",
-    "strict-transport-security",
-    "vary",
-    "vary",
-    "x-content-type-options",
-    "x-xss-protection",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    ":status",
-    "accept-language",
-    "access-control-allow-credentials",
-    "access-control-allow-credentials",
-    "access-control-allow-headers",
-    "access-control-allow-methods",
-    "access-control-allow-methods",
-    "access-control-allow-methods",
-    "access-control-expose-headers",
-    "access-control-request-headers",
-    "access-control-request-method",
-    "access-control-request-method",
-    "alt-svc",
-    "authorization",
-    "content-security-policy",
-    "early-data",
-    "expect-ct",
-    "forwarded",
-    "if-range",
-    "origin",
-    "purpose",
-    "server",
-    "timing-allow-origin",
-    "upgrade-insecure-requests",
-    "user-agent",
-    "x-forwarded-for",
-    "x-frame-options",
-    "x-frame-options"
-  ];
-}
-
-/** Static table values, indexed 0..98. */
-// local
-/** @returns {readonly string[]} */
-function acr_h3__stValues() {
-  return [
-    "",
-    "/",
-    "0",
-    "",
-    "0",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "CONNECT",
-    "DELETE",
-    "GET",
-    "HEAD",
-    "OPTIONS",
-    "POST",
-    "PUT",
-    "http",
-    "https",
-    "103",
-    "200",
-    "304",
-    "404",
-    "503",
-    "*/*",
-    "application/dns-message",
-    "gzip, deflate, br",
-    "bytes",
-    "cache-control",
-    "content-type",
-    "*",
-    "max-age=0",
-    "max-age=2592000",
-    "max-age=604800",
-    "no-cache",
-    "no-store",
-    "public, max-age=31536000",
-    "br",
-    "gzip",
-    "application/dns-message",
-    "application/javascript",
-    "application/json",
-    "application/x-www-form-urlencoded",
-    "image/gif",
-    "image/jpeg",
-    "image/png",
-    "text/css",
-    "text/html; charset=utf-8",
-    "text/plain",
-    "text/plain;charset=utf-8",
-    "bytes=0-",
-    "max-age=31536000",
-    "max-age=31536000; includesubdomains",
-    "max-age=31536000; includesubdomains; preload",
-    "accept-encoding",
-    "origin",
-    "nosniff",
-    "1; mode=block",
-    "100",
-    "204",
-    "206",
-    "302",
-    "400",
-    "403",
-    "421",
-    "425",
-    "500",
-    "",
-    "FALSE",
-    "TRUE",
-    "*",
-    "get",
-    "get, post, options",
-    "options",
-    "content-length",
-    "content-type",
-    "get",
-    "post",
-    "clear",
-    "",
-    "script-src 'none'; object-src 'none'; base-uri 'none'",
-    "1",
-    "",
-    "",
-    "",
-    "",
-    "prefetch",
-    "",
-    "*",
-    "1",
-    "",
-    "",
-    "deny",
-    "sameorigin"
-  ];
-}
-
-/** Number of static table entries. */
+/** Number of static table entries (99). */
 /** @returns {bigint} */
 function acr_h3__qpackStaticCount() {
-  return 99n;
+  return qp.qpackStaticCount();
 }
 
 /** Static table entry i as (name . value); i must be 0..98. */
 /** @param {bigint} i @returns {[string, string]} */
 function acr_h3__qpackStaticEntry(i) {
-  return cons(al_at(acr_h3__stNames(), i), al_at(acr_h3__stValues(), i));
+  return qp.qpackStaticEntry(i);
 }
 
-/** Index of the first entry matching name (and value when want-value), or -1. */
-// local
-/** @param {readonly string[]} ns @param {readonly string[]} vs @param {string} name @param {string} value @param {boolean} wantValue @param {bigint} i @returns {bigint} */
-function acr_h3__stFind(ns, vs, name, value, wantValue, i) {
-  if ((i >= 99n)) {
-    return -1n;
-  } else if ((al_equal(al_at(ns, i), name) && ((!al_truthy(wantValue)) || al_equal(al_at(vs, i), value)))) {
-    return i;
-  } else {
-    return acr_h3__stFind(ns, vs, name, value, wantValue, al_wrap((i + 1n)));
-  }
-}
-
-/** Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss. */
-// local
-/** @param {string} name @param {string} value @returns {string} */
-function acr_h3__encFieldFast(name, value) {
-  if ((al_equal(name, ":method") && al_equal(value, "GET"))) {
-    return bytesByte(209n);
-  } else if ((al_equal(name, ":method") && al_equal(value, "POST"))) {
-    return bytesByte(212n);
-  } else if ((al_equal(name, ":scheme") && al_equal(value, "https"))) {
-    return bytesByte(215n);
-  } else if ((al_equal(name, ":status") && al_equal(value, "200"))) {
-    return bytesByte(217n);
-  } else if ((al_equal(name, ":path") && al_equal(value, "/"))) {
-    return bytesByte(193n);
-  } else if (al_equal(name, ":path")) {
-    return (bytesByte(81n) + acr_h3__qstr(0n, 7n, value));
-  } else if ((al_equal(name, ":authority") && (al_len(value) > 0n))) {
-    return (bytesByte(80n) + acr_h3__qstr(0n, 7n, value));
-  } else {
-    return "";
-  }
-}
-
-/**
- * Encode one field line: indexed (static) when exact, else literal with static name reference,
- * else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
- */
-// local
-/** @param {readonly string[]} ns @param {readonly string[]} vs @param {string} name @param {string} value @returns {string} */
-function acr_h3__encField(ns, vs, name, value) {
-  const fast = acr_h3__encFieldFast(name, value);
-  if ((al_len(fast) > 0n)) {
-    return fast;
-  } else {
-    const exact = acr_h3__stFind(ns, vs, name, value, true, 0n);
-    if ((exact >= 0n)) {
-      return acr_h3__qpackEncodeInt(192n, 6n, exact);
-    } else {
-      const ni = acr_h3__stFind(ns, vs, name, "", null, 0n);
-      if ((ni >= 0n)) {
-        return (acr_h3__qpackEncodeInt(80n, 4n, ni) + acr_h3__qstr(0n, 7n, value));
-      } else {
-        return (acr_h3__qstr(32n, 3n, name) + acr_h3__qstr(0n, 7n, value));
-      }
-    }
-  }
-}
-
-/** Encode field lines in order. */
-// local
-/** @param {readonly string[]} ns @param {readonly string[]} vs @param {readonly [string, string][]} fs @param {readonly string[]} acc @returns {string} */
-function acr_h3__encFields(ns, vs, fs, acc) {
-  if ((fs === null)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    return acr_h3__encFields(ns, vs, tail(fs), cons(acr_h3__encField(ns, vs, head(head(fs)), tail(head(fs))), acc));
-  }
-}
-
-/** Encode a field section: zero Required Insert Count and Delta Base prefix, then the field lines. */
+/** Encode a static-only field section (Required Insert Count = 0, Delta Base = 0). */
 /** @param {readonly [string, string][]} fields @returns {string} */
 function acr_h3__qpackEncodeFieldSection(fields) {
-  return (bytesByte(0n) + bytesByte(0n) + acr_h3__encFields(acr_h3__stNames(), acr_h3__stValues(), fields, null));
+  return qp.qpackEncodeFieldSectionStatic(fields);
 }
 
-/**
- * Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors; the
- * never-index N bit (0x20 of a name reference, 0x10 of a literal name) is accepted either way.
- */
-// local
-/** @param {readonly string[]} ns @param {readonly string[]} vs @param {string} s @param {bigint} off @returns {([[string, string], bigint] | null)} */
-function acr_h3__decField(ns, vs, s, off) {
-  const b = al_at(s, off);
-  if (((b & 192n) === 192n)) {
-    const r = acr_h3__qpackDecodeInt(s, off, 6n);
-    if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-      return null;
-    } else {
-      return cons(cons(al_at(ns, head(r)), al_at(vs, head(r))), tail(r));
-    }
-  } else if (((b & 208n) === 80n)) {
-    const r = acr_h3__qpackDecodeInt(s, off, 4n);
-    if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-      return null;
-    } else {
-      const v = acr_h3__qstrDec(s, tail(r), 7n);
-      if ((v === null)) {
-        return null;
-      } else {
-        return cons(cons(al_at(ns, head(r)), head(v)), tail(v));
-      }
-    }
-  } else if (((b & 224n) === 32n)) {
-    const nm = acr_h3__qstrDec(s, off, 3n);
-    if ((nm === null)) {
-      return null;
-    } else {
-      const v = acr_h3__qstrDec(s, tail(nm), 7n);
-      if ((v === null)) {
-        return null;
-      } else {
-        return cons(cons(head(nm), head(v)), tail(v));
-      }
-    }
-  } else {
-    return null;
-  }
-}
-
-/**
- * Advertised SETTINGS_MAX_FIELD_SECTION_SIZE: the most uncompressed field section bytes accepted,
- * counted as name + value + 32 per field line (RFC 9114 Section 4.2.2).
- */
-// local
-/** @returns {bigint} */
-function acr_h3__maxFieldSectionSize() {
-  return 65536n;
-}
-
-/** Most field lines accepted in one field section. */
-// local
-/** @returns {bigint} */
-function acr_h3__maxFieldLines() {
-  return 1024n;
-}
-
-/**
- * Decode field lines until the end of the section, failing as soon as the decoded size (size so far)
- * or the line count passes its limit, so a small encoded block cannot expand without bound.
- */
-// local
-/** @param {readonly string[]} ns @param {readonly string[]} vs @param {string} s @param {bigint} off @param {bigint} size @param {bigint} n @param {readonly [string, string][]} acc @returns {(readonly [string, string][] | null)} */
-function acr_h3__decFields(ns, vs, s, off, size, n, acc) {
-  if ((off >= al_len(s))) {
-    return reverse(acc);
-  } else {
-    const r = acr_h3__decField(ns, vs, s, off);
-    if ((r === null)) {
-      return null;
-    } else {
-      const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))));
-      if (((sz > acr_h3__maxFieldSectionSize()) || (n >= acr_h3__maxFieldLines()))) {
-        return null;
-      } else {
-        return acr_h3__decFields(ns, vs, s, tail(r), sz, al_wrap((n + 1n)), cons(head(r), acc));
-      }
-    }
-  }
-}
-
-/**
- * Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, as is a
- * Sign bit of 1, whose Base would be negative (RFC 9204 Section 4.5.1.2); any Delta Base with Sign 0 is
- * allowed since the section references no dynamic entry. Sections larger than the advertised
- * field section size are rejected, and an empty section decodes to the empty list.
- */
+/** Decode a static-only field section (rejecting dynamic references and Huffman literals). */
 /** @param {string} s @returns {(readonly [string, string][] | null)} */
 function acr_h3__qpackDecodeFieldSection(s) {
-  const ric = acr_h3__qpackDecodeInt(s, 0n, 8n);
-  if (((ric === null) ||
-    (!(head(ric) === 0n)) ||
-    (tail(ric) >= al_len(s)) ||
-    ((al_at(s, tail(ric)) & 128n) === 128n))) {
-    return null;
-  } else {
-    const base = acr_h3__qpackDecodeInt(s, tail(ric), 7n);
-    if ((base === null)) {
-      return null;
-    } else {
-      return acr_h3__decFields(acr_h3__stNames(), acr_h3__stValues(), s, tail(base), 0n, 0n, null);
-    }
-  }
+  return qp.qpackDecodeFieldSectionStatic(s);
 }
 
 /** Value of the first field named name, or "". */
@@ -672,20 +207,25 @@ function acr_h3__h3EncodeFrame(f) {
   return (acr_h3__vlq(head(p)) + acr_h3__vlq(al_len(tail(p))) + tail(p));
 }
 
-/** Concatenated wire encoding of several frames. */
-/** @param {readonly AcrH3__H3Frame[]} fs @returns {string} */
-function acr_h3__h3EncodeFrames(fs) {
-  return bytesConcat(acr_h3__h3EncList(fs, null));
-}
-
-/** Encode frames into an ordered chunk list. */
+/** Append type varint, length varint, and payload of each frame into a single reversed chunk list. */
 // local
 /** @param {readonly AcrH3__H3Frame[]} fs @param {readonly string[]} acc @returns {readonly string[]} */
-function acr_h3__h3EncList(fs, acc) {
+function acr_h3__h3EncParts(fs, acc) {
   if ((fs === null)) {
     return reverse(acc);
   } else {
-    return acr_h3__h3EncList(tail(fs), cons(acr_h3__h3EncodeFrame(head(fs)), acc));
+    const p = acr_h3__frameParts(head(fs));
+    return acr_h3__h3EncParts(tail(fs), cons(tail(p), cons(acr_h3__vlq(al_len(tail(p))), cons(acr_h3__vlq(head(p)), acc))));
+  }
+}
+
+/** Concatenated wire encoding of several frames in a single bytes-concat allocation. */
+/** @param {readonly AcrH3__H3Frame[]} fs @returns {string} */
+function acr_h3__h3EncodeFrames(fs) {
+  if ((fs === null)) {
+    return "";
+  } else {
+    return bytesConcat(acr_h3__h3EncParts(fs, null));
   }
 }
 
@@ -889,11 +429,25 @@ class AcrH3__H3Response {
  * Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
  * actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
  */
-/** @typedef {{ _tag: "AcrH3__H3Stop", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3GoawaySeen", id: bigint } | { _tag: "AcrH3__H3Query", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Polling", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Claim", reply: Pid<AcrH3__H3Ack>, tag: bigint, ty: bigint } | { _tag: "AcrH3__H3Charge", reply: Pid<AcrH3__H3Ack>, tag: bigint, n: bigint }} AcrH3__H3Ctl */
+/** @typedef {{ _tag: "AcrH3__H3Stop", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3GoawaySeen", id: bigint } | { _tag: "AcrH3__H3PeerSettings", qcap: bigint, qblocked: bigint } | { _tag: "AcrH3__H3QpackEncBytes", data: string } | { _tag: "AcrH3__H3QpackDecBytes", data: string } | { _tag: "AcrH3__H3QpackEncReq", reply: Pid<AcrH3__H3Ack>, tag: bigint, sid: bigint, fields: readonly [string, string][] } | { _tag: "AcrH3__H3QpackDecReq", reply: Pid<AcrH3__H3Ack>, tag: bigint, sid: bigint, blk: string } | { _tag: "AcrH3__H3QpackCancel", sid: bigint } | { _tag: "AcrH3__H3QpackStats", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Query", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Polling", reply: Pid<AcrH3__H3Ack>, tag: bigint } | { _tag: "AcrH3__H3Claim", reply: Pid<AcrH3__H3Ack>, tag: bigint, ty: bigint } | { _tag: "AcrH3__H3Charge", reply: Pid<AcrH3__H3Ack>, tag: bigint, n: bigint }} AcrH3__H3Ctl */
 /** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @returns {AcrH3__H3Ctl} */
 function AcrH3__H3Stop(reply, tag) { return { _tag: "AcrH3__H3Stop", reply, tag }; }
 /** @param {bigint} id @returns {AcrH3__H3Ctl} */
 function AcrH3__H3GoawaySeen(id) { return { _tag: "AcrH3__H3GoawaySeen", id }; }
+/** @param {bigint} qcap @param {bigint} qblocked @returns {AcrH3__H3Ctl} */
+function AcrH3__H3PeerSettings(qcap, qblocked) { return { _tag: "AcrH3__H3PeerSettings", qcap, qblocked }; }
+/** @param {string} data @returns {AcrH3__H3Ctl} */
+function AcrH3__H3QpackEncBytes(data) { return { _tag: "AcrH3__H3QpackEncBytes", data }; }
+/** @param {string} data @returns {AcrH3__H3Ctl} */
+function AcrH3__H3QpackDecBytes(data) { return { _tag: "AcrH3__H3QpackDecBytes", data }; }
+/** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @param {bigint} sid @param {readonly [string, string][]} fields @returns {AcrH3__H3Ctl} */
+function AcrH3__H3QpackEncReq(reply, tag, sid, fields) { return { _tag: "AcrH3__H3QpackEncReq", reply, tag, sid, fields }; }
+/** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @param {bigint} sid @param {string} blk @returns {AcrH3__H3Ctl} */
+function AcrH3__H3QpackDecReq(reply, tag, sid, blk) { return { _tag: "AcrH3__H3QpackDecReq", reply, tag, sid, blk }; }
+/** @param {bigint} sid @returns {AcrH3__H3Ctl} */
+function AcrH3__H3QpackCancel(sid) { return { _tag: "AcrH3__H3QpackCancel", sid }; }
+/** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @returns {AcrH3__H3Ctl} */
+function AcrH3__H3QpackStats(reply, tag) { return { _tag: "AcrH3__H3QpackStats", reply, tag }; }
 /** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @returns {AcrH3__H3Ctl} */
 function AcrH3__H3Query(reply, tag) { return { _tag: "AcrH3__H3Query", reply, tag }; }
 /** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @returns {AcrH3__H3Ctl} */
@@ -903,10 +457,16 @@ function AcrH3__H3Claim(reply, tag, ty) { return { _tag: "AcrH3__H3Claim", reply
 /** @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @param {bigint} n @returns {AcrH3__H3Ctl} */
 function AcrH3__H3Charge(reply, tag, n) { return { _tag: "AcrH3__H3Charge", reply, tag, n }; }
 
-/** Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused). */
-/** @typedef {{ _tag: "AcrH3__H3Ok", tag: bigint, v: bigint }} AcrH3__H3Ack */
+/** Replies to H3Ctl RPCs. */
+/** @typedef {{ _tag: "AcrH3__H3Ok", tag: bigint, v: bigint } | { _tag: "AcrH3__H3EncReply", tag: bigint, blk: string } | { _tag: "AcrH3__H3DecReply", tag: bigint, fields: (readonly [string, string][] | null), err: bigint } | { _tag: "AcrH3__H3Pair", tag: bigint, a: bigint, b: bigint }} AcrH3__H3Ack */
 /** @param {bigint} tag @param {bigint} v @returns {AcrH3__H3Ack} */
 function AcrH3__H3Ok(tag, v) { return { _tag: "AcrH3__H3Ok", tag, v }; }
+/** @param {bigint} tag @param {string} blk @returns {AcrH3__H3Ack} */
+function AcrH3__H3EncReply(tag, blk) { return { _tag: "AcrH3__H3EncReply", tag, blk }; }
+/** @param {bigint} tag @param {(readonly [string, string][] | null)} fields @param {bigint} err @returns {AcrH3__H3Ack} */
+function AcrH3__H3DecReply(tag, fields, err) { return { _tag: "AcrH3__H3DecReply", tag, fields, err }; }
+/** @param {bigint} tag @param {bigint} a @param {bigint} b @returns {AcrH3__H3Ack} */
+function AcrH3__H3Pair(tag, a, b) { return { _tag: "AcrH3__H3Pair", tag, a, b }; }
 
 /** Running HTTP/3 server handle. */
 class AcrH3__H3Server {
@@ -918,29 +478,30 @@ class AcrH3__H3Server {
   }
 }
 
-/** Connected HTTP/3 client handle: QUIC connection, control stream id and helper actor. */
+/** Connected HTTP/3 client handle: QUIC connection, control stream id, helper actor, authority, and QPACK flag. */
 class AcrH3__H3Client {
-  constructor(conn, ctlSid, ctl, host) {
+  constructor(conn, ctlSid, ctl, host, qpack) {
     this.conn = conn;
     this.ctlSid = ctlSid;
     this.ctl = ctl;
     this.host = host;
+    this.qpack = qpack;
     Object.freeze(this);
   }
 }
 
-/** Our SETTINGS: no dynamic table, no blocked streams, 64 KiB field sections, plus one grease pair. */
+/** Our SETTINGS: QPACK table capacity & blocked stream cap, 64 KiB field sections, plus one grease pair. */
 // local
-/** @returns {AcrH3__H3Frame} */
-function acr_h3__ourSettings() {
-  return AcrH3__H3Settings([cons(1n, 0n), cons(7n, 0n), cons(6n, 65536n), cons(64n, 7n)]);
+/** @param {bigint} qcap @param {bigint} qblocked @returns {AcrH3__H3Frame} */
+function acr_h3__ourSettings(qcap, qblocked) {
+  return AcrH3__H3Settings([cons(1n, qcap), cons(7n, qblocked), cons(6n, 65536n), cons(64n, 7n)]);
 }
 
 /** Control stream preface: stream type 0x00, SETTINGS, then a reserved frame receivers must skip. */
 // local
-/** @returns {string} */
-function acr_h3__controlPreface() {
-  return (bytesByte(0n) + acr_h3__h3EncodeFrame(acr_h3__ourSettings()) + acr_h3__h3EncodeFrame(AcrH3__H3Unknown(33n, "grease")));
+/** @param {bigint} qcap @param {bigint} qblocked @returns {string} */
+function acr_h3__controlPreface(qcap, qblocked) {
+  return (bytesByte(0n) + acr_h3__h3EncodeFrame(acr_h3__ourSettings(qcap, qblocked)) + acr_h3__h3EncodeFrame(AcrH3__H3Unknown(33n, "grease")));
 }
 
 /** Lowercase ASCII header names (RFC 9114 Section 4.2 requires lowercase field names). */
@@ -1393,7 +954,13 @@ function acr_h3__regularFields(fs, acc) {
 /** @param {readonly AcrH3__H3Frame[]} fs @param {readonly string[]} acc @param {boolean} trailers @returns {(string | null)} */
 function acr_h3__dataBody(fs, acc, trailers) {
   if ((fs === null)) {
-    return bytesConcat(reverse(acc));
+    if ((acc === null)) {
+      return "";
+    } else if ((tail(acc) === null)) {
+      return head(acc);
+    } else {
+      return bytesConcat(reverse(acc));
+    }
   } else {
     const __xar_m = head(fs);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3Data")) {
@@ -1434,15 +1001,43 @@ function acr_h3__skipUnknown(fs) {
   }
 }
 
-/** Split DATA bodies into frames of at most 16 KiB. */
+/** Split DATA bodies into frames of at most 16 KiB (zero-copy fast path for <= 16 KiB). */
 // local
 /** @param {string} body @param {bigint} off @param {readonly AcrH3__H3Frame[]} acc @returns {readonly AcrH3__H3Frame[]} */
 function acr_h3__dataFrames(body, off, acc) {
-  if ((off >= al_len(body))) {
+  if (((off === 0n) && (al_len(body) === 0n))) {
+    return null;
+  } else if (((off === 0n) && (al_len(body) <= 16384n))) {
+    return [AcrH3__H3Data(body)];
+  } else if ((off >= al_len(body))) {
     return reverse(acc);
   } else {
     const e = ((al_wrap((off + 16384n)) < al_len(body)) ? al_wrap((off + 16384n)) : al_len(body));
     return acr_h3__dataFrames(body, e, cons(AcrH3__H3Data(al_sub(body, off, e)), acc));
+  }
+}
+
+/** Build an H3Request from already-decoded header fields and remaining frames, or nil when malformed. */
+// local
+/** @param {(readonly [string, string][] | null)} fields @param {readonly AcrH3__H3Frame[]} rest @returns {(AcrH3__H3Request | null)} */
+function acr_h3__buildRequest(fields, rest) {
+  if ((fields === null)) {
+    return null;
+  } else {
+    const body = acr_h3__dataBody(rest, null, null);
+    if (((body === null) ||
+      (!al_truthy(acr_h3__requestFieldsOk(fields))) ||
+      (!(al_truthy(acr_h3__lengthOk(fields, al_len(body), true)))))) {
+      return null;
+    } else {
+      return acr_h3__makeH3request(
+        acr_h3__h3HeaderGet(fields, ":method"),
+        acr_h3__h3HeaderGet(fields, ":path"),
+        acr_h3__h3HeaderGet(fields, ":authority"),
+        acr_h3__regularFields(fields, null),
+        body
+      );
+    }
   }
 }
 
@@ -1460,22 +1055,7 @@ function acr_h3__h3ParseRequest(wire) {
       const __xar_m = head(fs);
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3Headers")) {
         const blk = __xar_m.block;
-        const fields = acr_h3__qpackDecodeFieldSection(blk);
-        const body = acr_h3__dataBody(tail(fs), null, null);
-        if (((fields === null) ||
-          (body === null) ||
-          (!al_truthy(acr_h3__requestFieldsOk(fields))) ||
-          (!(al_truthy(acr_h3__lengthOk(fields, al_len(body), true)))))) {
-          return null;
-        } else {
-          return acr_h3__makeH3request(
-            acr_h3__h3HeaderGet(fields, ":method"),
-            acr_h3__h3HeaderGet(fields, ":path"),
-            acr_h3__h3HeaderGet(fields, ":authority"),
-            acr_h3__regularFields(fields, null),
-            body
-          );
-        }
+        return acr_h3__buildRequest(acr_h3__qpackDecodeFieldSection(blk), tail(fs));
       }
       return null;
     }
@@ -1632,26 +1212,46 @@ function acr_h3__userHeaders(hs, acc) {
   }
 }
 
-/**
- * Wire form of a response: HEADERS (with :status and content-length) and DATA frames; 204 and 304
- * responses carry neither content-length nor DATA (RFC 9110 Sections 8.6, 15.3.5, 15.4.5) and HEAD
- * responses keep content-length without DATA.
- */
+/** Response header fields for r. */
 // local
-/** @param {AcrH3__H3Response} r @param {boolean} head_2 @returns {string} */
-function acr_h3__responseWire(r, head_2) {
+/** @param {AcrH3__H3Response} r @returns {readonly [string, string][]} */
+function acr_h3__responseFields(r) {
   const body = acr_h3__h3responseBody(r);
   const st = acr_h3__h3responseStatus(r);
   const bare = (al_bool((st === 204n)) || al_bool((st === 304n)));
-  const fields = append(
-    [cons(":status", al_str(st))],
-    acr_h3__userHeaders(acr_h3__lowerHeaders(acr_h3__h3responseHeaders(r), null), null),
-    (al_truthy(bare) ? null : [cons("content-length", al_str(al_len(body)))])
-  );
+  const uhs = acr_h3__h3responseHeaders(r);
+  const cl = (al_truthy(bare) ? null : [cons("content-length", al_str(al_len(body)))]);
+  if ((uhs === null)) {
+    return cons(cons(":status", al_str(st)), cl);
+  } else {
+    return append(
+      [cons(":status", al_str(st))],
+      acr_h3__userHeaders(acr_h3__lowerHeaders(uhs, null), null),
+      cl
+    );
+  }
+}
+
+/** Wire form of a response using a pre-encoded QPACK header block blk. */
+// local
+/** @param {AcrH3__H3Response} r @param {boolean} head_2 @param {string} blk @returns {string} */
+function acr_h3__responseWireBlk(r, head_2, blk) {
+  const st = acr_h3__h3responseStatus(r);
   return acr_h3__h3EncodeFrames(cons(
-    AcrH3__H3Headers(acr_h3__qpackEncodeFieldSection(fields)),
-    ((al_truthy(head_2) || al_truthy(bare)) ? null : acr_h3__dataFrames(body, 0n, null))
+    AcrH3__H3Headers(blk),
+    (
+      (al_truthy(head_2) || (st === 204n) || (st === 304n))
+        ? null
+        : acr_h3__dataFrames(acr_h3__h3responseBody(r), 0n, null)
+    )
   ));
+}
+
+/** Wire form of a response using static-only QPACK encoding. */
+// local
+/** @param {AcrH3__H3Response} r @param {boolean} head_2 @returns {string} */
+function acr_h3__responseWire(r, head_2) {
+  return acr_h3__responseWireBlk(r, head_2, acr_h3__qpackEncodeFieldSection(acr_h3__responseFields(r)));
 }
 
 /**
@@ -1720,17 +1320,32 @@ function acr_h3__readToFin(c, sid, acc, total, limit, deadline) {
   }
 }
 
+/** Look up setting identifier k in decoded SETTINGS pairs, returning defval when absent. */
+// local
+/** @param {readonly [bigint, bigint][]} ps @param {bigint} k @param {bigint} defval @returns {bigint} */
+function acr_h3__settingVal(ps, k, defval) {
+  if ((ps === null)) {
+    return defval;
+  } else if ((head(head(ps)) === k)) {
+    return tail(head(ps));
+  } else {
+    return acr_h3__settingVal(tail(ps), k, defval);
+  }
+}
+
 /**
  * Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
- * means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag), and any code >= 256
- * is the H3 error to close the connection with.
+ * means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
+ * and any code >= 256 is the H3 error to close the connection with.
  */
 class AcrH3__H3CtlStep {
-  constructor(code, next, goaway, settings) {
+  constructor(code, next, goaway, settings, qcap, qblk) {
     this.code = code;
     this.next = next;
     this.goaway = goaway;
     this.settings = settings;
+    this.qcap = qcap;
+    this.qblk = qblk;
     Object.freeze(this);
   }
 }
@@ -1774,75 +1389,77 @@ function acr_h3__declaredLen(buf) {
   return acr_h3__withVlqPair(t1(l1), buf, 0n, ((l1 === null) ? -1n : head(l1)));
 }
 
-/**
- * Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
- * SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame
- * payload over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded. A GOAWAY id may never exceed
- * the previous one (last, -1 = none) and a client (the receiving side is a client) needs a
- * client-initiated bidirectional stream id in GOAWAY (else H3_ID_ERROR) and never accepts MAX_PUSH_ID.
- */
+/** Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf. */
 // local
 /** @param {string} buf @param {boolean} got @param {boolean} client @param {bigint} last @returns {AcrH3__H3CtlStep} */
 function acr_h3__controlNext(buf, got, client, last) {
   const st = acr_h3__frameStatus(buf, 0n);
   if ((st < 0n)) {
-    return acr_h3__makeH3ctlstep(262n, 0n, -1n, null);
+    return acr_h3__makeH3ctlstep(262n, 0n, -1n, null, 0n, 0n);
   } else if ((acr_h3__declaredLen(buf) > acr_h3__ctlBufMax())) {
-    return acr_h3__makeH3ctlstep(263n, 0n, -1n, null);
+    return acr_h3__makeH3ctlstep(263n, 0n, -1n, null, 0n, 0n);
   } else if ((st === 0n)) {
     if ((al_len(buf) > al_wrap((acr_h3__ctlBufMax() + 16n)))) {
-      return acr_h3__makeH3ctlstep(263n, 0n, -1n, null);
+      return acr_h3__makeH3ctlstep(263n, 0n, -1n, null, 0n, 0n);
     } else {
-      return acr_h3__makeH3ctlstep(0n, 0n, -1n, null);
+      return acr_h3__makeH3ctlstep(0n, 0n, -1n, null, 0n, 0n);
     }
   } else {
     const r = acr_h3__frameAt(buf, 0n);
     if ((r === null)) {
-      return acr_h3__makeH3ctlstep(acr_h3__badCtlCode(buf, got), 0n, -1n, null);
+      return acr_h3__makeH3ctlstep(acr_h3__badCtlCode(buf, got), 0n, -1n, null, 0n, 0n);
     } else {
       const nx = tail(r);
       const __xar_m = head(r);
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3Settings")) {
+        const ps = __xar_m.pairs;
         if (al_truthy(got)) {
-          return acr_h3__makeH3ctlstep(261n, 0n, -1n, null);
+          return acr_h3__makeH3ctlstep(261n, 0n, -1n, null, 0n, 0n);
         } else {
-          return acr_h3__makeH3ctlstep(1n, nx, -1n, true);
+          return acr_h3__makeH3ctlstep(
+            1n,
+            nx,
+            -1n,
+            true,
+            acr_h3__settingVal(ps, 1n, 0n),
+            acr_h3__settingVal(ps, 7n, 0n)
+          );
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3Goaway")) {
         const id = __xar_m.id;
         if ((!al_truthy(got))) {
-          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null);
+          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
         } else if (((al_truthy(client) && (!((id & 3n) === 0n))) || ((last >= 0n) && (id > last)))) {
-          return acr_h3__makeH3ctlstep(264n, 0n, -1n, null);
+          return acr_h3__makeH3ctlstep(264n, 0n, -1n, null, 0n, 0n);
         } else {
-          return acr_h3__makeH3ctlstep(1n, nx, id, null);
+          return acr_h3__makeH3ctlstep(1n, nx, id, null, 0n, 0n);
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3Unknown")) {
         if (al_truthy(got)) {
-          return acr_h3__makeH3ctlstep(1n, nx, -1n, null);
+          return acr_h3__makeH3ctlstep(1n, nx, -1n, null, 0n, 0n);
         } else {
-          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null);
+          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3MaxPushId")) {
         if ((!al_truthy(got))) {
-          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null);
+          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
         } else if (al_truthy(client)) {
-          return acr_h3__makeH3ctlstep(261n, 0n, -1n, null);
+          return acr_h3__makeH3ctlstep(261n, 0n, -1n, null, 0n, 0n);
         } else {
-          return acr_h3__makeH3ctlstep(1n, nx, -1n, null);
+          return acr_h3__makeH3ctlstep(1n, nx, -1n, null, 0n, 0n);
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3CancelPush")) {
         if (al_truthy(got)) {
-          return acr_h3__makeH3ctlstep(1n, nx, -1n, null);
+          return acr_h3__makeH3ctlstep(1n, nx, -1n, null, 0n, 0n);
         } else {
-          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null);
+          return acr_h3__makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
         }
       }
-      return acr_h3__makeH3ctlstep((al_truthy(got) ? 261n : 266n), 0n, -1n, null);
+      return acr_h3__makeH3ctlstep((al_truthy(got) ? 261n : 266n), 0n, -1n, null, 0n, 0n);
     }
   }
 }
@@ -1922,6 +1539,9 @@ function acr_h3__controlLoop(c, sid, buf, gotSettings, owner, client, last) {
     q.quicClose(c, code, "control stream error");
     return sym("error");
   } else if ((code === 1n)) {
+    if (al_truthy(acr_h3__h3ctlstepSettings(s))) {
+      send(owner, AcrH3__H3PeerSettings(acr_h3__h3ctlstepQcap(s), acr_h3__h3ctlstepQblk(s)));
+    }
     if ((acr_h3__h3ctlstepGoaway(s) >= 0n)) {
       send(owner, AcrH3__H3GoawaySeen(acr_h3__h3ctlstepGoaway(s)));
     }
@@ -1950,18 +1570,18 @@ function acr_h3__drainLoop(c, sid) {
   }
 }
 
-/**
- * Discard QPACK encoder/decoder instructions (the dynamic table is disabled); the stream ending is
- * H3_CLOSED_CRITICAL_STREAM.
- */
+/** Forward QPACK encoder (0x02) or decoder (0x03) stream bytes to owner; closing is H3_CLOSED_CRITICAL_STREAM. */
 // local
-/** @param {q.Quicconn} c @param {bigint} sid @caps (!io !actors) @returns {string} */
-function acr_h3__criticalDrain(c, sid) {
+/** @param {q.Quicconn} c @param {bigint} sid @param {Pid<AcrH3__H3Ctl>} owner @param {boolean} isEnc @param {string} init @caps (!io !actors) @returns {string} */
+function acr_h3__qpackUniLoop(c, sid, owner, isEnc, init) {
+  if ((al_len(init) > 0n)) {
+    send(owner, (al_truthy(isEnc) ? AcrH3__H3QpackEncBytes(init) : AcrH3__H3QpackDecBytes(init)));
+  }
   const r = q.quicStreamRecv(c, sid, 30000n);
   if (((r === null) || al_truthy(tail(r)))) {
     return acr_h3__criticalClosed(c);
   } else {
-    return acr_h3__criticalDrain(c, sid);
+    return acr_h3__qpackUniLoop(c, sid, owner, isEnc, head(r));
   }
 }
 
@@ -2019,9 +1639,359 @@ function acr_h3__uniStream(c, sid, owner, buf, client) {
       return sym("error");
     } else if ((head(ty) === 0n)) {
       return acr_h3__controlLoop(c, sid, rest, null, owner, client, -1n);
+    } else if ((head(ty) === 2n)) {
+      return acr_h3__qpackUniLoop(c, sid, owner, true, rest);
     } else {
-      return acr_h3__criticalDrain(c, sid);
+      return acr_h3__qpackUniLoop(c, sid, owner, null, rest);
     }
+  }
+}
+
+/** One stream blocked awaiting Required Insert Count <= decoder insert-count. */
+class AcrH3__H3QpackBlk {
+  constructor(reply, tag, sid, blk, ric) {
+    this.reply = reply;
+    this.tag = tag;
+    this.sid = sid;
+    this.blk = blk;
+    this.ric = ric;
+    Object.freeze(this);
+  }
+}
+
+/** Per-connection QPACK state owned by server-conn or client-ctl. */
+class AcrH3__H3QpackCtx {
+  constructor(localCap, localBlk, encSid, decSid, decAcked, encTbl, decTbl, encBuf, decBuf, blocked) {
+    this.localCap = localCap;
+    this.localBlk = localBlk;
+    this.encSid = encSid;
+    this.decSid = decSid;
+    this.decAcked = decAcked;
+    this.encTbl = encTbl;
+    this.decTbl = decTbl;
+    this.encBuf = encBuf;
+    this.decBuf = decBuf;
+    this.blocked = blocked;
+    Object.freeze(this);
+  }
+}
+
+/** Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0). */
+// local
+/** @param {bigint} localCap @param {bigint} localBlk @param {bigint} encSid @param {bigint} decSid @returns {AcrH3__H3QpackCtx} */
+function acr_h3__h3QpackNew(localCap, localBlk, encSid, decSid) {
+  return acr_h3__makeH3qpackctx(
+    localCap,
+    localBlk,
+    encSid,
+    decSid,
+    0n,
+    qp.qpackTableNew(0n, 0n),
+    qp.qpackTableNew(localCap, localBlk),
+    "",
+    "",
+    null
+  );
+}
+
+/** Open local QPACK encoder (0x02) and decoder (0x03) uni streams when local-cap > 0; returns (enc . dec). */
+// local
+/** @param {q.Quicconn} c @param {bigint} localCap @caps (!io !actors) @returns {[bigint, bigint]} */
+function acr_h3__openQpackStreams(c, localCap) {
+  if ((localCap <= 0n)) {
+    return cons(-1n, -1n);
+  } else {
+    const es = q.quicOpenStream(c, null);
+    const ds = q.quicOpenStream(c, null);
+    if ((es >= 0n)) {
+      q.quicStreamSend(c, es, bytesByte(2n), null);
+    }
+    if ((ds >= 0n)) {
+      q.quicStreamSend(c, ds, bytesByte(3n), null);
+    }
+    return cons(es, ds);
+  }
+}
+
+/**
+ * Apply peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS,
+ * preserving peer-max-cap separately from active eff-cap for RFC 9204 Section 3.2.3 MaxEntries.
+ */
+// local
+/** @param {q.Quicconn} c @param {AcrH3__H3QpackCtx} qctx @param {bigint} pcap @param {bigint} pblk @caps (!io !actors) @returns {AcrH3__H3QpackCtx} */
+function acr_h3__h3QpackOnSettings(c, qctx, pcap, pblk) {
+  const lcap = acr_h3__h3qpackctxLocalCap(qctx);
+  const eff = (((lcap <= 0n) || (pcap <= 0n)) ? 0n : ((lcap < pcap) ? lcap : pcap));
+  const es = acr_h3__h3qpackctxEncSid(qctx);
+  if (((eff <= 0n) || (es < 0n))) {
+    return qctx;
+  } else {
+    const t1 = qp.qpackTableNewEncoder(pcap, eff, pblk);
+    if ((t1 === null)) {
+      return qctx;
+    } else {
+      q.quicStreamSend(c, es, qp.qpackEncSetCap(eff), null);
+      return acr_h3__h3qpackctxWithEncTbl(qctx, t1);
+    }
+  }
+}
+
+/** Retry blocked QPACK decode waiters after dec-tbl insert-count advances; returns (kept . dec-acked). */
+// local
+/** @param {q.Quicconn} c @param {bigint} decSid @param {qp.Qpacktable} dt @param {readonly AcrH3__H3QpackBlk[]} ws @param {readonly AcrH3__H3QpackBlk[]} keep @param {bigint} dack @caps (!io !actors) @returns {[readonly AcrH3__H3QpackBlk[], bigint]} */
+function acr_h3__h3QpackUnblock(c, decSid, dt, ws, keep, dack) {
+  if ((ws === null)) {
+    return cons(reverse(keep), dack);
+  } else {
+    const w = head(ws);
+    if ((acr_h3__h3qpackblkRic(w) > qp.qpacktableInsertCount(dt))) {
+      return acr_h3__h3QpackUnblock(c, decSid, dt, tail(ws), cons(w, keep), dack);
+    } else {
+      const r = qp.qpackDecodeSectionDyn(dt, acr_h3__h3qpackblkBlk(w));
+      if ((qp.qpackdecresStatus(r) === 0n)) {
+        const ric = qp.qpackdecresRic(r);
+        const ndack = (
+          ((ric > 0n) && (decSid >= 0n))
+            ? (() => {
+              q.quicStreamSend(c, decSid, qp.qpackEncSectionAck(acr_h3__h3qpackblkSid(w)), null);
+              if ((ric > dack)) {
+                return ric;
+              } else {
+                return dack;
+              }
+            })()
+            : dack
+        );
+        send(
+          acr_h3__h3qpackblkReply(w),
+          AcrH3__H3DecReply(acr_h3__h3qpackblkTag(w), qp.qpackdecresFields(r), 0n)
+        );
+        return acr_h3__h3QpackUnblock(c, decSid, dt, tail(ws), keep, ndack);
+      } else {
+        q.quicClose(c, 512n, "QPACK decompression failed");
+        send(acr_h3__h3qpackblkReply(w), AcrH3__H3DecReply(acr_h3__h3qpackblkTag(w), null, 512n));
+        return acr_h3__h3QpackUnblock(c, decSid, dt, tail(ws), keep, dack);
+      }
+    }
+  }
+}
+
+/**
+ * Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
+ * Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+ */
+// local
+/** @param {q.Quicconn} c @param {AcrH3__H3QpackCtx} qctx @param {string} chunk @caps (!io !actors) @returns {AcrH3__H3QpackCtx} */
+function acr_h3__h3QpackOnEnc(c, qctx, chunk) {
+  const buf = (
+    (al_len(acr_h3__h3qpackctxEncBuf(qctx)) === 0n)
+      ? chunk
+      : (acr_h3__h3qpackctxEncBuf(qctx) + chunk)
+  );
+  const r = qp.qpackApplyEncoderStream(acr_h3__h3qpackctxDecTbl(qctx), buf);
+  if ((qp.qpackstreamresErr(r) > 0n)) {
+    q.quicClose(c, qp.qpackstreamresErr(r), "QPACK encoder stream error");
+    return qctx;
+  } else {
+    const dt2 = qp.qpackstreamresTbl(r);
+    const ds = acr_h3__h3qpackctxDecSid(qctx);
+    const dack0 = acr_h3__h3qpackctxDecAcked(qctx);
+    const ub = (
+      (acr_h3__h3qpackctxBlocked(qctx) === null)
+        ? cons(null, dack0)
+        : acr_h3__h3QpackUnblock(c, ds, dt2, acr_h3__h3qpackctxBlocked(qctx), null, dack0)
+    );
+    const rem = head(ub);
+    const dack1 = tail(ub);
+    const nic = qp.qpacktableInsertCount(dt2);
+    const dack2 = (
+      ((nic > dack1) && (ds >= 0n))
+        ? (() => {
+          q.quicStreamSend(c, ds, qp.qpackEncIcInc(al_wrap((nic - dack1))), null);
+          return nic;
+        })()
+        : dack1
+    );
+    return acr_h3__h3qpackctxWithDecAcked(
+      acr_h3__h3qpackctxWithBlocked(
+        acr_h3__h3qpackctxWithEncBuf(acr_h3__h3qpackctxWithDecTbl(qctx, dt2), qp.qpackstreamresRest(r)),
+        rem
+      ),
+      dack2
+    );
+  }
+}
+
+/** Apply incoming peer QPACK decoder stream bytes (0x03). */
+// local
+/** @param {q.Quicconn} c @param {AcrH3__H3QpackCtx} qctx @param {string} chunk @caps (!io !actors) @returns {AcrH3__H3QpackCtx} */
+function acr_h3__h3QpackOnDec(c, qctx, chunk) {
+  const buf = (
+    (al_len(acr_h3__h3qpackctxDecBuf(qctx)) === 0n)
+      ? chunk
+      : (acr_h3__h3qpackctxDecBuf(qctx) + chunk)
+  );
+  const r = qp.qpackApplyDecoderStream(acr_h3__h3qpackctxEncTbl(qctx), buf);
+  if ((qp.qpackstreamresErr(r) > 0n)) {
+    q.quicClose(c, qp.qpackstreamresErr(r), "QPACK decoder stream error");
+    return qctx;
+  } else {
+    return acr_h3__h3qpackctxWithDecBuf(
+      acr_h3__h3qpackctxWithEncTbl(qctx, qp.qpackstreamresTbl(r)),
+      qp.qpackstreamresRest(r)
+    );
+  }
+}
+
+/** Partition blocked waiters removing entries for sid; returns (kept . removed-any). */
+// local
+/** @param {readonly AcrH3__H3QpackBlk[]} ws @param {bigint} sid @param {readonly AcrH3__H3QpackBlk[]} keep @param {boolean} hit @returns {[readonly AcrH3__H3QpackBlk[], boolean]} */
+function acr_h3__dropBlockedSid(ws, sid, keep, hit) {
+  if ((ws === null)) {
+    return cons(reverse(keep), hit);
+  } else if ((acr_h3__h3qpackblkSid(head(ws)) === sid)) {
+    return acr_h3__dropBlockedSid(tail(ws), sid, keep, true);
+  } else {
+    return acr_h3__dropBlockedSid(tail(ws), sid, cons(head(ws), keep), hit);
+  }
+}
+
+/**
+ * Release any blocked QPACK decoder entry for stream sid and emit RFC 9204 Section 4.4.2
+ * Stream Cancellation whenever QPACK dynamic table decoding is active.
+ */
+// local
+/** @param {q.Quicconn} c @param {AcrH3__H3QpackCtx} qctx @param {bigint} sid @caps (!io !actors) @returns {AcrH3__H3QpackCtx} */
+function acr_h3__h3QpackCancelSid(c, qctx, sid) {
+  const ds = acr_h3__h3qpackctxDecSid(qctx);
+  const active = (
+    al_bool((sid >= 0n)) &&
+    (al_bool((ds >= 0n)) && al_bool((qp.qpacktableMaxCap(acr_h3__h3qpackctxDecTbl(qctx)) > 0n)))
+  );
+  const r = (
+    (acr_h3__h3qpackctxBlocked(qctx) === null)
+      ? cons(null, null)
+      : acr_h3__dropBlockedSid(acr_h3__h3qpackctxBlocked(qctx), sid, null, null)
+  );
+  if (al_truthy(active)) {
+    q.quicStreamSend(c, ds, qp.qpackEncStreamCancel(sid), null);
+  }
+  if (al_truthy(tail(r))) {
+    return acr_h3__h3qpackctxWithBlocked(qctx, head(r));
+  } else {
+    return qctx;
+  }
+}
+
+/** Encode outbound fields for stream sid via dynamic table, transmitting encoder stream instructions first. */
+// local
+/** @param {q.Quicconn} c @param {AcrH3__H3QpackCtx} qctx @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @param {bigint} sid @param {readonly [string, string][]} fields @caps (!io !actors) @returns {AcrH3__H3QpackCtx} */
+function acr_h3__h3QpackDoEnc(c, qctx, reply, tag, sid, fields) {
+  const r = qp.qpackEncodeSectionStream(acr_h3__h3qpackctxEncTbl(qctx), sid, fields, true);
+  const insts = qp.qpackencresEncInsts(r);
+  if (((al_len(insts) > 0n) && (acr_h3__h3qpackctxEncSid(qctx) >= 0n))) {
+    q.quicStreamSend(c, acr_h3__h3qpackctxEncSid(qctx), insts, null);
+  }
+  send(reply, AcrH3__H3EncReply(tag, qp.qpackencresBlock(r)));
+  return acr_h3__h3qpackctxWithEncTbl(qctx, qp.qpackencresTbl(r));
+}
+
+/** Decode an inbound HEADERS block via dynamic table, enforcing 64 KiB blocked cap & SETTINGS_QPACK_BLOCKED_STREAMS. */
+// local
+/** @param {q.Quicconn} c @param {AcrH3__H3QpackCtx} qctx @param {Pid<AcrH3__H3Ack>} reply @param {bigint} tag @param {bigint} sid @param {string} blk @caps (!io !actors) @returns {AcrH3__H3QpackCtx} */
+function acr_h3__h3QpackDoDec(c, qctx, reply, tag, sid, blk) {
+  if ((al_len(blk) > 65536n)) {
+    q.quicClose(c, 512n, "QPACK field section exceeds 64 KiB cap");
+    send(reply, AcrH3__H3DecReply(tag, null, 512n));
+    return qctx;
+  } else {
+    const r = qp.qpackDecodeSectionDyn(acr_h3__h3qpackctxDecTbl(qctx), blk);
+    if ((qp.qpackdecresStatus(r) === 0n)) {
+      const ric = qp.qpackdecresRic(r);
+      const ds = acr_h3__h3qpackctxDecSid(qctx);
+      const dack = acr_h3__h3qpackctxDecAcked(qctx);
+      const ndack = (
+        ((ric > 0n) && (ds >= 0n))
+          ? (() => {
+            q.quicStreamSend(c, ds, qp.qpackEncSectionAck(sid), null);
+            if ((ric > dack)) {
+              return ric;
+            } else {
+              return dack;
+            }
+          })()
+          : dack
+      );
+      send(reply, AcrH3__H3DecReply(tag, qp.qpackdecresFields(r), 0n));
+      if ((ndack === dack)) {
+        return qctx;
+      } else {
+        return acr_h3__h3qpackctxWithDecAcked(qctx, ndack);
+      }
+    } else if ((qp.qpackdecresStatus(r) === 1n)) {
+      if ((al_len(acr_h3__h3qpackctxBlocked(qctx)) >= acr_h3__h3qpackctxLocalBlk(qctx))) {
+        q.quicClose(c, 512n, "QPACK blocked streams exceeded");
+        send(reply, AcrH3__H3DecReply(tag, null, 512n));
+        return qctx;
+      } else {
+        return acr_h3__h3qpackctxWithBlocked(
+          qctx,
+          append(
+            acr_h3__h3qpackctxBlocked(qctx),
+            [acr_h3__makeH3qpackblk(reply, tag, sid, blk, qp.qpackdecresRic(r))]
+          )
+        );
+      }
+    } else {
+      q.quicClose(c, 512n, "QPACK decompression failed");
+      send(reply, AcrH3__H3DecReply(tag, null, 512n));
+      return qctx;
+    }
+  }
+}
+
+/** RPC helper: encode fields for stream sid via owner's QPACK encoder stream. */
+// local
+/** @param {Pid<AcrH3__H3Ctl>} owner @param {bigint} sid @param {readonly [string, string][]} fields @caps (!io !actors) @returns {string} */
+function acr_h3__qpackRpcEnc(owner, sid, fields) {
+  const tag = sysTimeNs();
+  send(owner, AcrH3__H3QpackEncReq(self(), tag, sid, fields));
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    return acr_h3__qpackEncodeFieldSection(fields);
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3EncReply")) {
+      const tg = __xar_m.tag;
+      const blk = __xar_m.blk;
+      if ((tg === tag)) {
+        return blk;
+      }
+    }
+    return null;
+  }
+}
+
+/** RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. */
+// local
+/** @param {Pid<AcrH3__H3Ctl>} owner @param {bigint} sid @param {string} blk @caps (!io !actors) @returns {(readonly [string, string][] | null)} */
+function acr_h3__qpackRpcDec(owner, sid, blk) {
+  const tag = sysTimeNs();
+  send(owner, AcrH3__H3QpackDecReq(self(), tag, sid, blk));
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    send(owner, AcrH3__H3QpackCancel(sid));
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3DecReply")) {
+      const tg = __xar_m.tag;
+      const fs = __xar_m.fields;
+      if ((tg === tag)) {
+        return fs;
+      }
+    }
+    return null;
   }
 }
 
@@ -2118,7 +2088,11 @@ function acr_h3__readRequest(c, sid, owner, acc, total, held, deadline) {
       } else if (((grant > 0n) && (!(al_truthy(acr_h3__reserve(owner, grant)))))) {
         return acr_h3__makeH3body(null, held, true);
       } else if (al_truthy(tail(r))) {
-        return acr_h3__makeH3body(bytesConcat(reverse(cons(head(r), acc))), al_wrap((held + grant)), null);
+        return acr_h3__makeH3body(
+          ((acc === null) ? head(r) : bytesConcat(reverse(cons(head(r), acc)))),
+          al_wrap((held + grant)),
+          null
+        );
       } else {
         return acr_h3__readRequest(c, sid, owner, cons(head(r), acc), n, al_wrap((held + grant)), deadline);
       }
@@ -2146,18 +2120,99 @@ function acr_h3__drainUntil(c, sid, deadline) {
   }
 }
 
+/** Parse a request stream using dynamic QPACK via owner when qpack-on is set, else static-only. */
+// local
+/** @param {string} wire @param {bigint} sid @param {Pid<AcrH3__H3Ctl>} owner @param {boolean} qpackOn @caps (!io !actors) @returns {(AcrH3__H3Request | null)} */
+function acr_h3__parseRequestOpt(wire, sid, owner, qpackOn) {
+  if ((!al_truthy(qpackOn))) {
+    return acr_h3__h3ParseRequest(wire);
+  } else {
+    const fs0 = acr_h3__h3DecodeFrames(wire);
+    if ((fs0 === null)) {
+      return null;
+    } else {
+      const fs = acr_h3__skipUnknown(fs0);
+      if ((fs === null)) {
+        return null;
+      } else {
+        const __xar_m = head(fs);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3Headers")) {
+          const blk = __xar_m.block;
+          return acr_h3__buildRequest(acr_h3__qpackRpcDec(owner, sid, blk), tail(fs));
+        }
+        return null;
+      }
+    }
+  }
+}
+
+/** Parse a response stream using dynamic QPACK via owner when qpack-on is set, else static-only. */
+// local
+/** @param {string} wire @param {bigint} sid @param {Pid<AcrH3__H3Ctl>} owner @param {boolean} head_2 @param {boolean} qpackOn @caps (!io !actors) @returns {(AcrH3__H3Response | null)} */
+function acr_h3__parseResponseOpt(wire, sid, owner, head_2, qpackOn) {
+  if ((!al_truthy(qpackOn))) {
+    return acr_h3__h3ParseResponse(wire, head_2);
+  } else {
+    const fs0 = acr_h3__h3DecodeFrames(wire);
+    if ((fs0 === null)) {
+      return null;
+    } else {
+      const fs = acr_h3__skipUnknown(fs0);
+      if ((fs === null)) {
+        return null;
+      } else {
+        const __xar_m = head(fs);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrH3__H3Headers")) {
+          const blk = __xar_m.block;
+          const fields = acr_h3__qpackRpcDec(owner, sid, blk);
+          if (((fields === null) || (!al_truthy(acr_h3__responseFieldsOk(fields))))) {
+            return null;
+          } else {
+            const status = acr_h3__parseStatus(acr_h3__h3HeaderGet(fields, ":status"));
+            const body = acr_h3__dataBody(tail(fs), null, null);
+            if (((body === null) ||
+              (status < 0n) ||
+              (status === 101n) ||
+              (al_truthy(acr_h3__noContent(status, head_2)) && (al_len(body) > 0n)) ||
+              (!(al_truthy(acr_h3__lengthOk(fields, al_len(body), al_bool((!(al_truthy(acr_h3__noContent(status, head_2))))))))))) {
+              return null;
+            } else {
+              return acr_h3__makeH3response(status, acr_h3__regularFields(fields, null), body);
+            }
+          }
+        }
+        return null;
+      }
+    }
+  }
+}
+
 /**
- * Request stream actor: read within the connection budget, release the reservation, run the
- * handler and write the response with FIN. A frame that may not appear on a request stream closes the
- * connection with its H3 error code; a malformed or oversized request resets the stream with
- * H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
- * The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
+ * Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+ * release any reservation, run the handler and write the response with FIN asynchronously.
  */
 // local
-/** @param {q.Quicconn} c @param {bigint} sid @param {Pid<AcrH3__H3Ctl>} owner @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @caps (!io !actors !e) @returns {string} */
-function acr_h3__requestActor(c, sid, owner, handler) {
+/** @param {q.Quicconn} c @param {bigint} sid @param {Pid<AcrH3__H3Ctl>} owner @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {boolean} qpackOn @param {string} init @param {boolean} initFin @caps (!io !actors !e) @returns {string} */
+function acr_h3__requestActor(c, sid, owner, handler, qpackOn, init, initFin) {
   const deadline = al_wrap((sysTimeNs() + 30000000000n));
-  const rd = acr_h3__readRequest(c, sid, owner, null, 0n, 0n, deadline);
+  const ilen = al_len(init);
+  const rd = ((al_truthy(initFin) && (ilen <= acr_h3__bodyQuantum())) ? acr_h3__makeH3body(init, 0n, null) : ((ilen > 0n) ? (() => {
+    const need = al_wrap((ilen - acr_h3__bodyQuantum()));
+    const grant = (
+      (need <= 0n)
+        ? 0n
+        : al_wrap((acr_h3__bodyQuantum() * al_wrap(al_div(al_wrap((need + al_wrap((acr_h3__bodyQuantum() - 1n)))), acr_h3__bodyQuantum()))))
+    );
+    if ((ilen > acr_h3__maxRequestBytes())) {
+      return acr_h3__makeH3body(null, 0n, null);
+    } else if (((grant > 0n) && (!(al_truthy(acr_h3__reserve(owner, grant)))))) {
+      return acr_h3__makeH3body(null, 0n, true);
+    } else if (al_truthy(initFin)) {
+      return acr_h3__makeH3body(init, grant, null);
+    } else {
+      return acr_h3__readRequest(c, sid, owner, [init], ilen, grant, deadline);
+    }
+  })() : acr_h3__readRequest(c, sid, owner, null, 0n, 0n, deadline)));
   const _rel = (
     (acr_h3__h3bodyHeld(rd) > 0n)
       ? send(owner, AcrH3__H3Charge(self(), 0n, al_wrap((0n - acr_h3__h3bodyHeld(rd)))))
@@ -2165,11 +2220,14 @@ function acr_h3__requestActor(c, sid, owner, handler) {
   );
   const wire = acr_h3__h3bodyWire(rd);
   const code = ((wire === null) ? 0n : acr_h3__requestFrameCode(wire, 0n, null));
-  const req = (((wire === null) || (code > 0n)) ? null : acr_h3__h3ParseRequest(wire));
+  const req = (((wire === null) || (code > 0n)) ? null : acr_h3__parseRequestOpt(wire, sid, owner, qpackOn));
   if ((code > 0n)) {
     q.quicClose(c, code, "frame not allowed on request stream");
     return sym("error");
   } else if ((req === null)) {
+    if (al_truthy(qpackOn)) {
+      send(owner, AcrH3__H3QpackCancel(sid));
+    }
     q.quicStreamReset(c, sid, (al_truthy(acr_h3__h3bodyRefused(rd)) ? 263n : 270n));
     if ((wire === null)) {
       return acr_h3__drainUntil(c, sid, deadline);
@@ -2178,12 +2236,13 @@ function acr_h3__requestActor(c, sid, owner, handler) {
     }
   } else {
     const resp = handler(req);
-    q.quicStreamSend(
-      c,
-      sid,
-      acr_h3__responseWire(resp, al_equal(acr_h3__h3requestMethod(req), "HEAD")),
-      true
+    const head_2 = al_equal(acr_h3__h3requestMethod(req), "HEAD");
+    const out = (
+      al_truthy(qpackOn)
+        ? acr_h3__responseWireBlk(resp, head_2, acr_h3__qpackRpcEnc(owner, sid, acr_h3__responseFields(resp)))
+        : acr_h3__responseWire(resp, head_2)
     );
+    q.quicStreamSendAsync(c, sid, out, true);
     return sym("served");
   }
 }
@@ -2286,20 +2345,21 @@ function acr_h3__connDrain(c, active, deadline, bud) {
 
 /**
  * Per-connection server actor: control stream, request dispatch, critical unidirectional stream
- * registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
+ * registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
  */
 // local
-/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} ctlSid @param {bigint} tag @param {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} active @param {bigint} maxBidi @param {readonly bigint[]} claimed @param {AcrH3__H3Budget} bud @caps (!io !actors !e) @returns {string} */
-function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud) {
+/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} ctlSid @param {bigint} tag @param {ReadonlyMap<Pid<AcrH3__H3Ctl>, bigint>} active @param {bigint} maxBidi @param {readonly bigint[]} claimed @param {AcrH3__H3Budget} bud @param {AcrH3__H3QpackCtx} qctx @caps (!io !actors !e) @returns {string} */
+function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx) {
   const __xar_msg = recvTimeout(60000n); // recv-match
   if (__xar_msg === null) {
-    return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud);
+    return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx);
   } else {
     const __xar_m = __xar_msg[1];
     if (false) {
       if ((tg === tag)) {
         if ((sid >= 0n)) {
           const me = self();
+          const qon = al_bool((acr_h3__h3qpackctxLocalCap(qctx) > 0n));
           const p = (
             ((sid & 2n) === 2n)
               ? spawn(
@@ -2310,22 +2370,22 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
               )
               : spawn(
                 (() => {
-                  return acr_h3__requestActor(c, sid, me, handler);
+                  return acr_h3__requestActor(c, sid, me, handler, qon, init, fin);
                 }),
                 null
               )
           );
           const ntag = sysTimeNs();
           monitor(p);
-          q.quicAcceptStreamAsync(c, ntag, 1000n);
-          return acr_h3__serverConn(c, handler, ctlSid, ntag, (((sid & 2n) === 2n) ? active : mapPut(active, p, sid)), (((sid & 2n) === 2n) ? maxBidi : ((sid > maxBidi) ? sid : maxBidi)), claimed, bud);
+          q.quicAcceptStreamDataAsync(c, ntag, 1000n);
+          return acr_h3__serverConn(c, handler, ctlSid, ntag, (((sid & 2n) === 2n) ? active : mapPut(active, p, sid)), (((sid & 2n) === 2n) ? maxBidi : ((sid > maxBidi) ? sid : maxBidi)), claimed, bud, qctx);
         } else {
           if ((!al_truthy(acr_h3__connOpen(c)))) {
             return sym("closed");
           } else {
             const ntag = sysTimeNs();
-            q.quicAcceptStreamAsync(c, ntag, 1000n);
-            return acr_h3__serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud);
+            q.quicAcceptStreamDataAsync(c, ntag, 1000n);
+            return acr_h3__serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud, qctx);
           }
         }
       }
@@ -2336,7 +2396,38 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
       const ty = __xar_m.ty;
       const code = acr_h3__h3UniCheck(claimed, ty);
       send(reply, AcrH3__H3Ok(rtag, code));
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, ((code === 0n) ? cons(ty, claimed) : claimed), bud);
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, ((code === 0n) ? cons(ty, claimed) : claimed), bud, qctx);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3PeerSettings")) {
+      const pcap = __xar_m.qcap;
+      const pblk = __xar_m.qblocked;
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackOnSettings(c, qctx, pcap, pblk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackEncBytes")) {
+      const chunk = __xar_m.data;
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackOnEnc(c, qctx, chunk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackDecBytes")) {
+      const chunk = __xar_m.data;
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackOnDec(c, qctx, chunk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackEncReq")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const fields = __xar_m.fields;
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackDoEnc(c, qctx, reply, rtag, sid, fields));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackDecReq")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const blk = __xar_m.blk;
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackDoDec(c, qctx, reply, rtag, sid, blk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackCancel")) {
+      const sid = __xar_m.sid;
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, acr_h3__h3QpackCancelSid(c, qctx, sid));
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Charge")) {
       const reply = __xar_m.reply;
@@ -2346,15 +2437,32 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
       if ((n > 0n)) {
         send(reply, AcrH3__H3Ok(rtag, head(r)));
       }
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, tail(r));
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, tail(r), qctx);
     }
     if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
       const p = head(tail(__xar_m));
       const reason = head(tail(tail(__xar_m)));
-      if ((active.has(p) && (!(al_eq(reason, sym("normal")))))) {
-        q.quicStreamReset(c, (active.get(p) ?? null), 258n);
-      }
-      return acr_h3__serverConn(c, handler, ctlSid, tag, acr_h3__untrack(active, p), maxBidi, claimed, acr_h3__budgetDrop(bud, p));
+      const qctx2 = (
+        active.has(p)
+          ? (() => {
+            const asid = (active.get(p) ?? null);
+            if ((!(al_eq(reason, sym("normal"))))) {
+              q.quicStreamReset(c, asid, 258n);
+              return acr_h3__h3QpackCancelSid(c, qctx, asid);
+            } else if ((acr_h3__h3qpackctxBlocked(qctx) === null)) {
+              return qctx;
+            } else {
+              const r = acr_h3__dropBlockedSid(acr_h3__h3qpackctxBlocked(qctx), asid, null, null);
+              if (al_truthy(tail(r))) {
+                return acr_h3__h3QpackCancelSid(c, qctx, asid);
+              } else {
+                return qctx;
+              }
+            }
+          })()
+          : qctx
+      );
+      return acr_h3__serverConn(c, handler, ctlSid, tag, acr_h3__untrack(active, p), maxBidi, claimed, acr_h3__budgetDrop(bud, p), qctx2);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Stop")) {
       const reply = __xar_m.reply;
@@ -2366,25 +2474,26 @@ function acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, b
       return sym("stopped");
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3GoawaySeen")) {
-      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud);
+      return acr_h3__serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx);
     }
     return null;
   }
 }
 
-/** Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes. */
+/** Per-connection actor entry: open the control stream (and QPACK uni streams if enabled), then serve. */
 // local
-/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} cap @caps (!io !actors !e) @returns {string} */
-function acr_h3__serverConnStart(c, handler, cap) {
+/** @param {q.Quicconn} c @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} cap @param {bigint} qcap @param {bigint} qblk @caps (!io !actors !e) @returns {string} */
+function acr_h3__serverConnStart(c, handler, cap, qcap, qblk) {
   const ctl = q.quicOpenStream(c, null);
   const tag = sysTimeNs();
   if ((ctl < 0n)) {
     q.quicClose(c, 259n, "cannot open control stream");
     return sym("error");
   } else {
-    q.quicStreamSend(c, ctl, acr_h3__controlPreface(), null);
-    q.quicAcceptStreamAsync(c, tag, 1000n);
-    return acr_h3__serverConn(c, handler, ctl, tag, new Map(), -1n, null, acr_h3__makeH3budget(cap, 0n, new Map()));
+    const qs = acr_h3__openQpackStreams(c, qcap);
+    q.quicStreamSend(c, ctl, acr_h3__controlPreface(qcap, qblk), null);
+    q.quicAcceptStreamDataAsync(c, tag, 1000n);
+    return acr_h3__serverConn(c, handler, ctl, tag, new Map(), -1n, null, acr_h3__makeH3budget(cap, 0n, new Map()), acr_h3__h3QpackNew(qcap, qblk, head(qs), tail(qs)));
   }
 }
 
@@ -2441,16 +2550,13 @@ function acr_h3__removePid(ps, p, acc) {
   }
 }
 
-/**
- * Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
- * until stopped.
- */
+/** Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped. */
 // local
-/** @param {q.Quiclistener} l @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} tag @param {readonly Pid<AcrH3__H3Ctl>[]} conns @param {bigint} cap @caps (!io !actors !e) @returns {string} */
-function acr_h3__acceptor(l, handler, tag, conns, cap) {
+/** @param {q.Quiclistener} l @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} tag @param {readonly Pid<AcrH3__H3Ctl>[]} conns @param {bigint} cap @param {bigint} qcap @param {bigint} qblk @caps (!io !actors !e) @returns {string} */
+function acr_h3__acceptor(l, handler, tag, conns, cap, qcap, qblk) {
   const __xar_msg = recvTimeout(60000n); // recv-match
   if (__xar_msg === null) {
-    return acr_h3__acceptor(l, handler, tag, conns, cap);
+    return acr_h3__acceptor(l, handler, tag, conns, cap, qcap, qblk);
   } else {
     const __xar_m = __xar_msg[1];
     if (false) {
@@ -2461,20 +2567,20 @@ function acr_h3__acceptor(l, handler, tag, conns, cap) {
           const qc = q.makeQuicconn(p, null);
           const cp = spawn(
             (() => {
-              return acr_h3__serverConnStart(qc, handler, cap);
+              return acr_h3__serverConnStart(qc, handler, cap, qcap, qblk);
             }),
             null
           );
           monitor(cp);
-          return acr_h3__acceptor(l, handler, ntag, cons(cp, conns), cap);
+          return acr_h3__acceptor(l, handler, ntag, cons(cp, conns), cap, qcap, qblk);
         } else {
-          return acr_h3__acceptor(l, handler, ntag, conns, cap);
+          return acr_h3__acceptor(l, handler, ntag, conns, cap, qcap, qblk);
         }
       }
     }
     if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
       const p = head(tail(__xar_m));
-      return acr_h3__acceptor(l, handler, tag, acr_h3__removePid(conns, p, null), cap);
+      return acr_h3__acceptor(l, handler, tag, acr_h3__removePid(conns, p, null), cap, qcap, qblk);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Stop")) {
       const reply = __xar_m.reply;
@@ -2492,15 +2598,13 @@ function acr_h3__acceptor(l, handler, tag, conns, cap) {
   }
 }
 
-/**
- * Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
- * max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
- * H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
- */
-/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} maxBuffered @caps (!io !actors !fs-ro !e) @returns {(AcrH3__H3Server | null)} */
-function acr_h3__acrH3StartOpts(host, port, cfg, handler, maxBuffered) {
+/** Start an HTTP/3 server with explicit request-body budget and RFC 9204 QPACK dynamic table limits. */
+/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} maxBuffered @param {bigint} qpackCap @param {bigint} qpackBlocked @caps (!io !actors !fs-ro !e) @returns {(AcrH3__H3Server | null)} */
+function acr_h3__acrH3StartQpack(host, port, cfg, handler, maxBuffered, qpackCap, qpackBlocked) {
   const l = q.quicListen(host, port, cfg);
   const cap = ((maxBuffered < 0n) ? 0n : maxBuffered);
+  const qc = ((qpackCap < 0n) ? 0n : ((qpackCap > 65536n) ? 65536n : qpackCap));
+  const qb = ((qpackBlocked < 0n) ? 0n : ((qpackBlocked > 1024n) ? 1024n : qpackBlocked));
   if ((l === null)) {
     return null;
   } else {
@@ -2508,12 +2612,18 @@ function acr_h3__acrH3StartOpts(host, port, cfg, handler, maxBuffered) {
       (() => {
         const tag = sysTimeNs();
         q.quicAcceptAsync(l, tag, 1000n);
-        return acr_h3__acceptor(l, handler, tag, null, cap);
+        return acr_h3__acceptor(l, handler, tag, null, cap, qc, qb);
       }),
       null
     );
     return acr_h3__makeH3server(l, p, q.quicListenerPort(l));
   }
+}
+
+/** Start an HTTP/3 server on host:port with max-buffered request-body budget and static QPACK (cap=0). */
+/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {((a0: AcrH3__H3Request) => AcrH3__H3Response)} handler @param {bigint} maxBuffered @caps (!io !actors !fs-ro !e) @returns {(AcrH3__H3Server | null)} */
+function acr_h3__acrH3StartOpts(host, port, cfg, handler, maxBuffered) {
+  return acr_h3__acrH3StartQpack(host, port, cfg, handler, maxBuffered, 0n, 0n);
 }
 
 /** Start an HTTP/3 server with the default 16 MiB per-connection request-body budget. */
@@ -2552,18 +2662,16 @@ function acr_h3__acrH3Stop(s) {
 }
 
 /**
- * Client helper actor: read server unidirectional streams (a server-initiated bidirectional stream is
- * H3_STREAM_CREATION_ERROR, RFC 9114 Section 6.1), register critical stream types and remember the
- * GOAWAY id (-1 = none, validated by control-next); once the QUIC connection is gone (negative accept reply, :DOWN
- * of the monitored QUIC actor, or a failed liveness check on the idle timeout) it stops polling.
+ * Client helper actor: read server unidirectional streams, enforce critical stream uniqueness,
+ * drive RFC 9204 QPACK dynamic table streams, and track GOAWAY until the QUIC connection closes.
  */
 // local
-/** @param {q.Quicconn} c @param {bigint} tag @param {bigint} goaway @param {readonly bigint[]} claimed @caps (!io !actors) @returns {string} */
-function acr_h3__clientCtl(c, tag, goaway, claimed) {
+/** @param {q.Quicconn} c @param {bigint} tag @param {bigint} goaway @param {readonly bigint[]} claimed @param {AcrH3__H3QpackCtx} qctx @caps (!io !actors) @returns {string} */
+function acr_h3__clientCtl(c, tag, goaway, claimed, qctx) {
   const __xar_msg = recvTimeout(60000n); // recv-match
   if (__xar_msg === null) {
     if (al_truthy(acr_h3__connOpen(c))) {
-      return acr_h3__clientCtl(c, tag, goaway, claimed);
+      return acr_h3__clientCtl(c, tag, goaway, claimed, qctx);
     } else {
       return acr_h3__clientCtlClosed(goaway);
     }
@@ -2594,7 +2702,7 @@ function acr_h3__clientCtl(c, tag, goaway, claimed) {
             );
           }
           q.quicAcceptStreamAsync(c, ntag, 1000n);
-          return acr_h3__clientCtl(c, ntag, goaway, claimed);
+          return acr_h3__clientCtl(c, ntag, goaway, claimed, qctx);
         }
       }
     }
@@ -2604,28 +2712,73 @@ function acr_h3__clientCtl(c, tag, goaway, claimed) {
       const ty = __xar_m.ty;
       const code = acr_h3__h3UniCheck(claimed, ty);
       send(reply, AcrH3__H3Ok(rtag, code));
-      return acr_h3__clientCtl(c, tag, goaway, ((code === 0n) ? cons(ty, claimed) : claimed));
+      return acr_h3__clientCtl(c, tag, goaway, ((code === 0n) ? cons(ty, claimed) : claimed), qctx);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3PeerSettings")) {
+      const pcap = __xar_m.qcap;
+      const pblk = __xar_m.qblocked;
+      return acr_h3__clientCtl(c, tag, goaway, claimed, acr_h3__h3QpackOnSettings(c, qctx, pcap, pblk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackEncBytes")) {
+      const chunk = __xar_m.data;
+      return acr_h3__clientCtl(c, tag, goaway, claimed, acr_h3__h3QpackOnEnc(c, qctx, chunk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackDecBytes")) {
+      const chunk = __xar_m.data;
+      return acr_h3__clientCtl(c, tag, goaway, claimed, acr_h3__h3QpackOnDec(c, qctx, chunk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackEncReq")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const fields = __xar_m.fields;
+      return acr_h3__clientCtl(c, tag, goaway, claimed, acr_h3__h3QpackDoEnc(c, qctx, reply, rtag, sid, fields));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackDecReq")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      const sid = __xar_m.sid;
+      const blk = __xar_m.blk;
+      return acr_h3__clientCtl(c, tag, goaway, claimed, acr_h3__h3QpackDoDec(c, qctx, reply, rtag, sid, blk));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackCancel")) {
+      const sid = __xar_m.sid;
+      return acr_h3__clientCtl(c, tag, goaway, claimed, acr_h3__h3QpackCancelSid(c, qctx, sid));
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackStats")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      send(
+        reply,
+        AcrH3__H3Pair(
+          rtag,
+          qp.qpacktableInsertCount(acr_h3__h3qpackctxEncTbl(qctx)),
+          qp.qpacktableInsertCount(acr_h3__h3qpackctxDecTbl(qctx))
+        )
+      );
+      return acr_h3__clientCtl(c, tag, goaway, claimed, qctx);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3GoawaySeen")) {
       const id = __xar_m.id;
       if (((goaway >= 0n) && (id > goaway))) {
         q.quicClose(c, 264n, "GOAWAY id increased");
-        return acr_h3__clientCtl(c, tag, goaway, claimed);
+        return acr_h3__clientCtl(c, tag, goaway, claimed, qctx);
       } else {
-        return acr_h3__clientCtl(c, tag, id, claimed);
+        q.quicSetGoaway(c, id);
+        return acr_h3__clientCtl(c, tag, id, claimed, qctx);
       }
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Query")) {
       const reply = __xar_m.reply;
       const rtag = __xar_m.tag;
       send(reply, AcrH3__H3Ok(rtag, goaway));
-      return acr_h3__clientCtl(c, tag, goaway, claimed);
+      return acr_h3__clientCtl(c, tag, goaway, claimed, qctx);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Polling")) {
       const reply = __xar_m.reply;
       const rtag = __xar_m.tag;
       send(reply, AcrH3__H3Ok(rtag, 1n));
-      return acr_h3__clientCtl(c, tag, goaway, claimed);
+      return acr_h3__clientCtl(c, tag, goaway, claimed, qctx);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Stop")) {
       const reply = __xar_m.reply;
@@ -2637,10 +2790,7 @@ function acr_h3__clientCtl(c, tag, goaway, claimed) {
   }
 }
 
-/**
- * Client helper after the QUIC connection closed: answer queries without polling the connection and
- * exit on H3Stop or after 60 s without messages.
- */
+/** Client helper after the QUIC connection closed: answer queries without polling the connection. */
 // local
 /** @param {bigint} goaway @caps !actors @returns {string} */
 function acr_h3__clientCtlClosed(goaway) {
@@ -2671,6 +2821,28 @@ function acr_h3__clientCtlClosed(goaway) {
       send(reply, AcrH3__H3Ok(rtag, 0n));
       return acr_h3__clientCtlClosed(goaway);
     }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackStats")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      send(reply, AcrH3__H3Pair(rtag, 0n, 0n));
+      return acr_h3__clientCtlClosed(goaway);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackDecReq")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      send(reply, AcrH3__H3DecReply(rtag, null, 512n));
+      return acr_h3__clientCtlClosed(goaway);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackEncReq")) {
+      const reply = __xar_m.reply;
+      const rtag = __xar_m.tag;
+      const fields = __xar_m.fields;
+      send(reply, AcrH3__H3EncReply(rtag, acr_h3__qpackEncodeFieldSection(fields)));
+      return acr_h3__clientCtlClosed(goaway);
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3QpackCancel")) {
+      return acr_h3__clientCtlClosed(goaway);
+    }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Stop")) {
       const reply = __xar_m.reply;
       const rtag = __xar_m.tag;
@@ -2681,29 +2853,61 @@ function acr_h3__clientCtlClosed(goaway) {
   }
 }
 
-/** Connect to an HTTP/3 server: QUIC handshake (ALPN from cfg), control stream with SETTINGS. */
-/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {bigint} tmo @caps (!io !actors !fs-ro) @returns {(AcrH3__H3Client | null)} */
-function acr_h3__acrH3Connect(host, port, cfg, tmo) {
+/** Connect to an HTTP/3 server with explicit RFC 9204 QPACK dynamic table capacity and blocked-stream cap. */
+/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {bigint} tmo @param {bigint} qpackCap @param {bigint} qpackBlocked @caps (!io !actors !fs-ro) @returns {(AcrH3__H3Client | null)} */
+function acr_h3__acrH3ConnectQpack(host, port, cfg, tmo, qpackCap, qpackBlocked) {
   const c = q.quicConnect(host, port, cfg, tmo);
+  const qc = ((qpackCap < 0n) ? 0n : ((qpackCap > 65536n) ? 65536n : qpackCap));
+  const qb = ((qpackBlocked < 0n) ? 0n : ((qpackBlocked > 1024n) ? 1024n : qpackBlocked));
   if ((c === null)) {
     return null;
   } else {
     const ctl = q.quicOpenStream(c, null);
-    if (((ctl < 0n) || (!(al_truthy(q.quicStreamSend(c, ctl, acr_h3__controlPreface(), null)))))) {
+    if (((ctl < 0n) || (!(al_truthy(q.quicStreamSend(c, ctl, acr_h3__controlPreface(qc, qb), null)))))) {
       q.quicClose(c, 258n, "control stream");
       return null;
     } else {
+      const qs = acr_h3__openQpackStreams(c, qc);
+      const qctx = acr_h3__h3QpackNew(qc, qb, head(qs), tail(qs));
       const p = spawn(
         (() => {
           const tag = sysTimeNs();
           monitor(q.quicconnPid(c));
           q.quicAcceptStreamAsync(c, tag, 1000n);
-          return acr_h3__clientCtl(c, tag, -1n, null);
+          return acr_h3__clientCtl(c, tag, -1n, null, qctx);
         }),
         null
       );
-      return acr_h3__makeH3client(c, ctl, p, host);
+      return acr_h3__makeH3client(c, ctl, p, host, al_bool((qc > 0n)));
     }
+  }
+}
+
+/** Connect to an HTTP/3 server with static QPACK (SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0). */
+/** @param {string} host @param {bigint} port @param {q.Quicconfig} cfg @param {bigint} tmo @caps (!io !actors !fs-ro) @returns {(AcrH3__H3Client | null)} */
+function acr_h3__acrH3Connect(host, port, cfg, tmo) {
+  return acr_h3__acrH3ConnectQpack(host, port, cfg, tmo, 0n, 0n);
+}
+
+/** Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection. */
+/** @param {AcrH3__H3Client} cl @caps (!io !actors) @returns {[bigint, bigint]} */
+function acr_h3__acrH3QpackStats(cl) {
+  const tag = sysTimeNs();
+  send(acr_h3__h3clientCtl(cl), AcrH3__H3QpackStats(self(), tag));
+  const __xar_msg = recvTimeout(5000n); // recv-match
+  if (__xar_msg === null) {
+    return cons(0n, 0n);
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrH3__H3Pair")) {
+      const tg = __xar_m.tag;
+      const a = __xar_m.a;
+      const b = __xar_m.b;
+      if ((tg === tag)) {
+        return cons(a, b);
+      }
+    }
+    return null;
   }
 }
 
@@ -2753,32 +2957,36 @@ function acr_h3__acrH3ClientPolling(cl) {
 }
 
 /**
- * Send one request on a new bidirectional stream and wait up to tmo ms for the full response.
- * Returns nil after GOAWAY, on stream errors, malformed responses or timeout; a frame that may not
- * appear on a request stream also closes the connection with its H3 error code.
+ * Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
+ * stream open + stream-scoped QPACK dynamic encoding when QPACK is enabled) and wait up to tmo ms.
  */
 /** @param {AcrH3__H3Client} cl @param {string} method @param {string} path @param {readonly [string, string][]} headers @param {string} body @param {bigint} tmo @caps (!io !actors) @returns {(AcrH3__H3Response | null)} */
 function acr_h3__acrH3Request(cl, method, path, headers, body, tmo) {
-  if ((acr_h3__acrH3Goaway(cl) >= 0n)) {
-    return null;
-  } else {
-    const c = acr_h3__h3clientConn(cl);
-    const sid = q.quicOpenStream(c, true);
-    const fields = append(
-      [
-        cons(":method", method),
-        cons(":scheme", "https"),
-        cons(":authority", acr_h3__h3clientHost(cl)),
-        cons(":path", path)
-      ],
-      acr_h3__userHeaders(acr_h3__lowerHeaders(headers, null), null),
-      ((al_len(body) > 0n) ? [cons("content-length", al_str(al_len(body)))] : null)
-    );
+  const c = acr_h3__h3clientConn(cl);
+  const qon = acr_h3__h3clientQpack(cl);
+  const base = [
+    cons(":method", method),
+    cons(":scheme", "https"),
+    cons(":authority", acr_h3__h3clientHost(cl)),
+    cons(":path", path)
+  ];
+  const tail_2 = ((al_len(body) > 0n) ? [cons("content-length", al_str(al_len(body)))] : null);
+  const fields = (
+    (headers === null)
+      ? ((tail_2 === null) ? base : append(base, tail_2))
+      : append(base, acr_h3__userHeaders(acr_h3__lowerHeaders(headers, null), null), tail_2)
+  );
+  const deadline = al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n))));
+  if ((!al_truthy(qon))) {
     const wire = acr_h3__h3EncodeFrames(cons(AcrH3__H3Headers(acr_h3__qpackEncodeFieldSection(fields)), acr_h3__dataFrames(body, 0n, null)));
-    if (((sid < 0n) || (!(al_truthy(q.quicStreamSend(c, sid, wire, true)))))) {
+    const r0 = q.quicStreamRpc(c, wire, tmo);
+    if ((r0 === null)) {
       return null;
     } else {
-      const resp = acr_h3__readToFin(c, sid, null, 0n, 67108864n, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
+      const sid = head(r0);
+      const first = head(tail(r0));
+      const fin = tail(tail(r0));
+      const resp = (al_truthy(fin) ? first : ((al_len(first) > 67108864n) ? null : acr_h3__readToFin(c, sid, [first], al_len(first), 67108864n, deadline)));
       const code = ((resp === null) ? 0n : acr_h3__requestFrameCode(resp, 0n, true));
       if ((resp === null)) {
         return null;
@@ -2786,7 +2994,35 @@ function acr_h3__acrH3Request(cl, method, path, headers, body, tmo) {
         q.quicClose(c, code, "frame not allowed on request stream");
         return null;
       } else {
-        return acr_h3__h3ParseResponse(resp, al_equal(method, "HEAD"));
+        return acr_h3__parseResponseOpt(resp, sid, acr_h3__h3clientCtl(cl), al_equal(method, "HEAD"), null);
+      }
+    }
+  } else if ((acr_h3__acrH3Goaway(cl) >= 0n)) {
+    return null;
+  } else {
+    const sid = q.quicOpenStream(c, true);
+    if ((sid < 0n)) {
+      return null;
+    } else {
+      const hblk = acr_h3__qpackRpcEnc(acr_h3__h3clientCtl(cl), sid, fields);
+      const wire = acr_h3__h3EncodeFrames(cons(AcrH3__H3Headers(hblk), acr_h3__dataFrames(body, 0n, null)));
+      const _s = q.quicStreamSendAsync(c, sid, wire, true);
+      const resp = acr_h3__readToFin(c, sid, null, 0n, 67108864n, deadline);
+      const code = ((resp === null) ? 0n : acr_h3__requestFrameCode(resp, 0n, true));
+      if ((resp === null)) {
+        send(acr_h3__h3clientCtl(cl), AcrH3__H3QpackCancel(sid));
+        return null;
+      } else if ((code > 0n)) {
+        q.quicClose(c, code, "frame not allowed on request stream");
+        return null;
+      } else {
+        const pr = acr_h3__parseResponseOpt(resp, sid, acr_h3__h3clientCtl(cl), al_equal(method, "HEAD"), true);
+        if ((pr === null)) {
+          send(acr_h3__h3clientCtl(cl), AcrH3__H3QpackCancel(sid));
+          return null;
+        } else {
+          return pr;
+        }
       }
     }
   }
