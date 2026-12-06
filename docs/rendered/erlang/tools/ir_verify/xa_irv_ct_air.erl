@@ -1110,8 +1110,8 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
 
 %% CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
 %% public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
-%% input lane, so the content taint joins into the whole result, and the runtime sign-extends each output lane from
-%% bit 60, so the content stays in fixnum range.
+%% input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
+%% raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
 % -spec xct_rt_ntt(xai_cfg_map(), string(), list(), string(), string()) -> any().
 xct_rt_ntt(C, Name, Args, Site, Where) ->
     A0 = xct_arg(Args, 0),
@@ -1127,10 +1127,15 @@ xct_rt_ntt(C, Name, Args, Site, Where) ->
         ("polynomial count passed to " ++ Name),
         Where
     ),
+    {values, Ms, Mfx} = xct_rg_read_loop(C2, xct_base_ids(A0), 8, nil, true),
     {values, S, Fx} = xct_rg_read_loop(C2, xct_base_ids(A0), 16, nil, true),
+    C3 = case al_truthy(Ms) of
+        true -> xct_viol(C2, (Where ++ ": secret vector length passed to " ++ Name));
+        false -> C2
+    end,
     case (Name =:= "rt_fbip_i64_vec_ntt") of
-        true -> {values, xct_rg_write_loop(C2, xct_base_ids(A0), 16, S, true), A0};
-        false -> {values, xct_rg_put(C2, Site, nil, S, true, "i64vec"), xct_ptr_av(Site, "i64vec")}
+        true -> {values, xct_rg_write_loop(C3, xct_base_ids(A0), 16, S, Fx), A0};
+        false -> {values, xct_rg_put(C3, Site, nil, S, Fx, "i64vec"), xct_ptr_av(Site, "i64vec")}
     end.
 
 %% CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,

@@ -4381,6 +4381,7 @@ func xaAirRtW1dKeccakBuiltins() any {
 							alSym("o"),
 							alSym("r"),
 						},
+						[]any{alSym("memset"), alSym("st"), []any{alSym("trunc"), alSym("i8"), 0}, 200},
 						[]any{alSym("ret"), alSym("out")},
 					},
 				},

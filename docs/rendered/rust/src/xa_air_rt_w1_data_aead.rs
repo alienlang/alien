@@ -3512,6 +3512,7 @@ fn xa_air_rt_w1d_keccak_builtins() -> Val {
                             sym("o"),
                             sym("r")
                         ],
+                        vec![sym("memset"), sym("st"), vec![sym("trunc"), sym("i8"), 0], 200],
                         vec![sym("ret"), sym("out")]
                     ]
                 ]

@@ -3011,6 +3011,7 @@ def xa_air_rt_w1d_keccak_builtins():
                             sym("o"),
                             sym("r")
                         ],
+                        [sym("memset"), sym("st"), [sym("trunc"), sym("i8"), 0], 200],
                         [sym("ret"), sym("out")]
                     ]
                 ]

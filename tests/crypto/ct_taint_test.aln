@@ -329,6 +329,8 @@
        "(def- kem-invntt-probe ((s str)) -> i64 (at (kn/invntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
        "(def- dsa-ntt-probe ((s str)) -> i64 (at (dn/ntt-at (poly-from s 0 (i64-vec-make 256 0)) 0) 5))\n"
        "(def- ntt-secret-off-probe ((s str)) -> i64 (at (i64-vec-ntt (i64-vec-make 512 0) 2 (fxand (byte s 0) 1) 1) 5))\n"
+       "(def- ntt-dyn-at ((x any)) -> i64 (at x 0))\n"
+       "(def- ntt-launder-probe ((v i64-vec)) -> i64 (ntt-dyn-at (i64-vec-ntt v 2 0 0)))\n"
        "(def- aes-block-probe ((k str) (blk str)) -> str (aes/aes-ct-encrypt-block (ks-from k 0 (i64-vec-make 88 0)) blk))\n"
        "(def xa-cli-main () !io\n"
        "  (let ((key \"0123456789abcdef\"))\n"
@@ -337,7 +339,7 @@
        "           (print (kem-invntt-probe key)) (print (dn/montgomery-reduce 12345)) (print (dn/reduce32 12345))\n"
        "           (print (dn/caddq -5)) (print (dn/freeze 77)) (print (dn/high-bits 12345 95232)) (print (dn/low-bits 12345 95232))\n"
        "           (print (dn/parts-hi (dn/decompose 12345 95232))) (print (dn/make-hint 1 2 95232)) (print (dn/use-hint 1 12345 95232))\n"
-       "           (print (dsa-ntt-probe key)) (print (ntt-secret-off-probe key)) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
+       "           (print (dsa-ntt-probe key)) (print (ntt-secret-off-probe key)) (print (ntt-launder-probe (i64-vec-make 4 0))) (print (aes/aes-ct-sub-word 12345)) (print (aes-block-probe key key))\n"
        "           (print (byte (s3/sha3-256 key) 0)) (print (byte (s3/sha3-512 key) 0)) (print (byte (s3/shake128 key 64) 0))\n"
        "           (print (aes/aes128-ct-block key key)) 0)))\n"))
 
@@ -360,11 +362,13 @@
 ;; Audit findings that still fail closed on both targets: (spec needle). ML-DSA decompose builds its Parts result
 ;; through an unaudited rt_alloc (and, unoptimized, a tag dispatch rt_val_to_raw_i64 on the secret fields); the
 ;; bitsliced AES rounds pass their 8 secret planes (11 arguments, 8 return values) through thread-control-block
-;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove; and an
-;; `i64-vec-ntt` call whose polynomial offset is secret violates the builtin's public-argument summary.
+;; scratch slots; the AES key schedule boxes i64-vec words whose fixnum range Level A cannot prove; an
+;; `i64-vec-ntt` call whose polynomial offset is secret violates the builtin's public-argument summary; and a zero-count
+;; `i64-vec-ntt` copy must not launder the unproven fixnum range of its untransformed lanes.
 (def- pq-findings () -> (list (list str))
   (list (list "decompose:0x" "unaudited runtime helper rt_alloc")
         (list "ntt-secret-off-probe:0s" "secret offset passed to")
+        (list "ntt-launder-probe:0v" "unproven fixnum range")
         (list "aes-block-probe:0s,1s" "secret store into the thread control block")
         (list "aes-ct-key-schedule:0s" "unproven fixnum range")))
 
