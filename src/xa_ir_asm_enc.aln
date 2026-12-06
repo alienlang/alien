@@ -754,6 +754,14 @@
 (def xa-enc-movdqu-xrip-raw (xmm lbl vaddr lbls acc)
   (xa-enc-movdqu-xrip-dst xmm lbl (xa-lookup-label lbl lbls) vaddr acc))
 
+;; Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15).
+(def xa-enc-movdqu-xrip-ext (xmm acc)
+  (let* ((x (xa-chk-reg16 xmm "movdqu-xrip"))
+         (hi (xa-reg-hi x))
+         (mrm (xa-modrm 0 (xa-reg-lo x) 5))
+         (pfx (if (fx= hi 1) (xa-pk5 243 68 15 111 mrm) (xa-pk4 243 15 111 mrm))))
+    (cons (xa-pk-u32 0) (cons pfx acc))))
+
 ;; Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
 (def xa-enc-movri-raw (dst imm acc)
   (let* ((hi (xa-reg-hi dst))
