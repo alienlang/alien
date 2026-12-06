@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 226 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4428,8 +4428,30 @@ function xaAirLScanCmod(cmod0, topFn, extSigs) {
     if (al_truthy(xaAirErrP(sr))) {
       return sr;
     } else {
-      return xaAirOk(xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod), cmod));
+      return xaAirOk(xaAirLLoopOptApply(xaAirLSaccApply(xaAirLBceApply(xaAirLCwApply(tail(sr), cmod, tfn), cmod), cmod), cmod));
     }
+  }
+}
+
+/**
+ * Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set (fields
+ * up to 13 nil-padded, the debug field kept), and lowering turns it into the `loop-opt` function attribute.
+ */
+function xaAirLLoopOptApply(sd, cmod) {
+  if ((!al_truthy(xaCmodO2P(cmod)))) {
+    return sd;
+  } else {
+    return cons(nth(0n, sd), cons(xaAirLLoopOptDefs(nth(1n, sd), null), tail(tail(sd))));
+  }
+}
+
+/** Tail-recursive definition loop of xa-air-l-loop-opt-apply. */
+function xaAirLLoopOptDefs(defs, acc) {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    return xaAirLLoopOptDefs(tail(defs), cons(append(xaDwsPad13(d, 0n, ((xaListLen(d) > 13n) ? nth(13n, d) : null), null), [true]), acc));
   }
 }
 

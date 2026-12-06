@@ -5102,10 +5102,10 @@ func xaAirOptLKindGuardFold(fn any) any {
 // Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
 // folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
 // merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
-// motion (xa-air-opt-licm-fn) and, last, writable-flag threading between chained in-place FBIP updates
-// (xa-air-opt-pwf-fn, which must see the final CFG).
+// motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`) functions the counted-loop pass (xa-air-opt-loop-fn), and,
+// last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
 func xaAirOptLFn(fn0 any) any {
-	return xaAirOptPwfFn(xaAirOptLicmFn(xaAirOptLFnCore(fn0)))
+	return xaAirOptPwfFn(xaAirOptLoopFn(xaAirOptLicmFn(xaAirOptLFnCore(fn0))))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
