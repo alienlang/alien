@@ -47,7 +47,7 @@
     ((and (fx= c0 95) (equal hn "__xa_uniq"))
      (cond
        ((fx< argc 2) (xa-air-l-cont (list 'err "air-lower: malformed __xa_uniq") kstk st))
-       ((or in-tail (not (equal want-mv 1)) (not (stringp (car args))))
+       ((or in-tail (not (equal want-mv 1)) (not (stringp (car args))) (xa-cc-borrow-read-p (nth 1 args)))
         (xa-air-l-eval (nth 1 args) env in-tail want-mv kstk st))
        (t (xa-air-l-eval (nth 1 args) env nil 1 (cons (list 'uniq-mark (car args)) kstk) st))))
     ((equal hn "lambda")
@@ -592,28 +592,11 @@
     (t -1)))
 
 ;; Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
-;; fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
+;; fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
+;; `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
+;; `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
 (def xa-air-l-uniq-expr-base (e env st)
-  (cond
-    ((symbolp e) (xa-air-l-uniq-sym-base e env st))
-    ((not (and (pairp e) (symbolp (car e)) (xa-air-proper-list-p e))) nil)
-    (t
-     (let* ((hn (symbol-to-string (car e)))
-            (args (cdr e))
-            (argc (xa-list-len args)))
-       (cond
-         ((equal hn "__xa_uniq") (if (pairp (cdr args)) (xa-air-l-uniq-expr-base (nth 1 args) env st) nil))
-         ((and (not (xa-bi-alias-p hn)) (xa-sb-has-p hn env)) nil)
-         ((and (not (xa-bi-alias-p hn)) (xa-sb-has-p hn (xa-air-l-st-fnsigs st))) (xa-air-l-uniq-call-base hn st))
-         (t
-          (let* ((bn (xa-bi-name hn))
-                 (fp (xa-air-l-uniq-fresh-base bn argc))
-                 (ui (if (null fp) (xa-air-l-uniq-upd-idx bn argc) -1)))
-            (cond
-              ((not (null fp)) fp)
-              ((fx>= ui 0) (xa-air-l-uniq-expr-base (nth ui args) env st))
-              ((xa-air-l-apply-vec-p bn args env st) "vec")
-              (t nil)))))))))
+  (xa-air-l-uniq-walk (list (cons e nil)) nil env st))
 
 ;; `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
 ;; shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.

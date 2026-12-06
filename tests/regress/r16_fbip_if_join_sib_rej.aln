@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; R16 FBIP joins: the join target is evaluated first, so a sibling argument reading its consumed owner is rejected.
+(def- f ((v !vec) (w !vec) (c bool)) -> !vec
+  (vec-set (if c v w) 0 (vec-ref v 1)))
+(def main () (vec-ref (f (vec 1 2) (vec 3 4) t) 0))
