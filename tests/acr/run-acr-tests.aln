@@ -813,6 +813,7 @@
                                     "t_w8f_h2_ping_leak"
                                     "t_w9c_h2_coalesce"
                                     "t_w9f_h2_reuse_pool"
+                                    "t_r66_h2_pool_big_body"
                                     "t_r23_pubsub_monitor_churn"
                                     "t_r12_acr_perf_ws"
                                     "t_r12_acr_net_sup_cluster"))
