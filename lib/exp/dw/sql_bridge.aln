@@ -14,35 +14,63 @@
   (import exp.dw.ref_eval :as re)
   (import exp.dw.sql_parser :as sp)
 
-  ;; Binding scope mapping optional table alias + column name -> 0-based column index.
+  ;; Binding scope mapping optional table alias + column name -> 0-based column index, plus each column's type.
   (struct BindScope
     (col-map (map str i64))
     (qual-map (map str i64))
-    (ncols i64))
+    (ncols i64)
+    (types (pvec s/DwType)))
 
   ;; Register schema columns [i..n) under base offset into BindScope.
   (def- scope-add-cols ((sc s/DwSchema) (alias str) (base i64) (i i64) (n i64)
-                        (cm (map str i64)) (qm (map str i64))) -> BindScope
+                        (cm (map str i64)) (qm (map str i64)) (tys (pvec s/DwType))) -> BindScope
     (if (fx>= i n)
-      (make-bindscope cm qm (fx+ base n))
-      (let* ((cname (string-downcase (s/dwcoldef-name (pvec-ref (s/dwschema-cols sc) i))))
+      (make-bindscope cm qm (fx+ base n) tys)
+      (let* ((cd (pvec-ref (s/dwschema-cols sc) i))
+             (cname (string-downcase (s/dwcoldef-name cd)))
              (tname (string-downcase (s/dwschema-name sc)))
              (idx (fx+ base i))
-             (qm1 (map-put qm (cat tname "." cname) idx))
-             (qm2 (if (fx> (len alias) 0) (map-put qm1 (cat alias "." cname) idx) qm1)))
-        (scope-add-cols sc alias base (fx+ i 1) n (map-put cm cname idx) qm2))))
+             (qm1 (name-put qm (cat tname "." cname) idx))
+             (qm2 (if (fx> (len alias) 0) (name-put qm1 (cat alias "." cname) idx) qm1)))
+        (scope-add-cols sc alias base (fx+ i 1) n (name-put cm cname idx) qm2 (pvec-push tys (s/dwcoldef-type cd))))))
 
-  ;; Resolve unqualified or qualified column reference against BindScope.
+  ;; Adds nm -> idx to a name map, marking a name already bound to another index ambiguous (-1): a self-join's
+  ;; unqualified or table-qualified column must not silently resolve to the right-hand table.
+  (def- name-put ((m (map str i64)) (nm str) (idx i64)) -> (map str i64)
+    (if (and (map-has m nm) (not (fx= (map-get-or m nm -1) idx))) (map-put m nm -1) (map-put m nm idx)))
+
+  ;; Hash-join key family of a column type. The join encodes integer, float and Dec64 keys differently, so 2 and 2.0
+  ;; never meet; only same-family columns may become equi keys.
+  (def- key-family ((ty s/DwType)) -> i64
+    (match ty
+      (s/DwI64 1) (s/DwI32 1) (s/DwDate32 1) (s/DwTsUs 1)
+      (s/DwF64 2) (s/DwF32 2)
+      ((s/DwDec64 _) 3)
+      (s/DwStrDict 4) (s/DwStrView 4)
+      (s/DwBytes 5)
+      (s/DwBool 6)
+      (_ 7)))
+
+  ;; True iff columns i1 and i2 of scope have the same join key family.
+  (def- same-key-family-p ((scope BindScope) (i1 i64) (i2 i64)) -> bool
+    (let ((tys (bindscope-types scope)))
+      (and (fx< i1 (pvec-len tys)) (fx< i2 (pvec-len tys))
+           (fx= (key-family (pvec-ref tys i1)) (key-family (pvec-ref tys i2))))))
+
+  ;; Column indices [i..n): an explicit full scan projection, so the optimizer knows the scan width.
+  (def- all-cols ((i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc (all-cols (fx+ i 1) n (pvec-push acc i))))
+
+  ;; Resolve unqualified or qualified column reference against BindScope (an ambiguous name fails closed).
   (def- resolve-col ((scope BindScope) (tbl str) (nm str)) -> (res/Result i64 s/DwErr)
-    (cond
-      ((fx> (len tbl) 0)
-       (let ((k (cat tbl "." nm)))
-         (if (map-has (bindscope-qual-map scope) k)
-           (res/Ok (map-get-or (bindscope-qual-map scope) k 0))
-           (res/Err (s/DwErrNotFound (cat "unknown qualified column: " k))))))
-      ((map-has (bindscope-col-map scope) nm)
-       (res/Ok (map-get-or (bindscope-col-map scope) nm 0)))
-      (t (res/Err (s/DwErrNotFound (cat "unknown column: " nm))))))
+    (let* ((k (if (fx> (len tbl) 0) (cat tbl "." nm) nm))
+           (m (if (fx> (len tbl) 0) (bindscope-qual-map scope) (bindscope-col-map scope)))
+           (idx (map-get-or m k -2)))
+      (cond
+        ((fx>= idx 0) (res/Ok idx))
+        ((fx= idx -1) (res/Err (s/DwErrUnsupportedSql (cat "ambiguous column: " k))))
+        ((fx> (len tbl) 0) (res/Err (s/DwErrNotFound (cat "unknown qualified column: " k))))
+        (t (res/Err (s/DwErrNotFound (cat "unknown column: " nm)))))))
 
   ;; Bind SqlExpr to DwExpr.
   (def- bind-expr ((scope BindScope) (e sp/SqlExpr)) -> (res/Result p/DwExpr s/DwErr)
@@ -56,6 +84,9 @@
       ((sp/SExprStr st) (res/Ok (p/ExprLit (s/DwValStr st))))
       ((sp/SExprBool b) (res/Ok (p/ExprLit (s/DwValBool b))))
       (sp/SExprNull (res/Ok (p/ExprLit (s/DwValNull))))
+      ;; A negated numeric literal folds to a literal, keeping `c > -3` total (prunable) and IN lists literal.
+      ((sp/SExprNeg (sp/SExprInt n)) (res/Ok (p/ExprLit (s/DwValI64 (fx- 0 n)))))
+      ((sp/SExprNeg (sp/SExprFlt f)) (res/Ok (p/ExprLit (s/DwValF64 (f64* f -1.0)))))
       ((sp/SExprNeg x)
        (match (bind-expr scope x) ((res/Err err) (res/Err err)) ((res/Ok dx) (res/Ok (p/ExprNeg dx)))))
       ((sp/SExprBin op l r)
@@ -80,6 +111,8 @@
       (match (pvec-ref es i)
         ((sp/SExprInt v) (bind-in-vals es (fx+ i 1) n (pvec-push acc (s/DwValI64 v))))
         ((sp/SExprFlt v) (bind-in-vals es (fx+ i 1) n (pvec-push acc (s/DwValF64 v))))
+        ((sp/SExprNeg (sp/SExprInt v)) (bind-in-vals es (fx+ i 1) n (pvec-push acc (s/DwValI64 (fx- 0 v)))))
+        ((sp/SExprNeg (sp/SExprFlt v)) (bind-in-vals es (fx+ i 1) n (pvec-push acc (s/DwValF64 (f64* v -1.0)))))
         ((sp/SExprStr v) (bind-in-vals es (fx+ i 1) n (pvec-push acc (s/DwValStr v))))
         ((sp/SExprBool v) (bind-in-vals es (fx+ i 1) n (pvec-push acc (s/DwValBool v))))
         (sp/SExprNull (bind-in-vals es (fx+ i 1) n (pvec-push acc (s/DwValNull))))
@@ -174,6 +207,8 @@
                   (match dr
                     ((p/ExprCol i2)
                      (cond
+                       ((and (not (eq (fx< i1 left-n) (fx< i2 left-n))) (not (same-key-family-p scope i1 i2)))
+                        (res/Err (s/DwErrUnsupportedSql "JOIN key columns have incompatible types")))
                        ((and (fx< i1 left-n) (fx>= i2 left-n))
                         (res/Ok (vec (pvec-push lks i1) (pvec-push rks (fx- i2 left-n)) resids)))
                        ((and (fx>= i1 left-n) (fx< i2 left-n))
@@ -202,9 +237,11 @@
                  (rtbl (map-get-or tables rname (c/dw-table-from-stripes empty-sc (pvec-empty))))
                  (rsc (c/dwtable-schema rtbl))
                  (left-n (bindscope-ncols cur-scope))
-                 (scope2 (scope-add-cols rsc (sp/sqljoin-alias j) left-n 0 (s/dw-schema-col-count rsc)
-                                         (bindscope-col-map cur-scope) (bindscope-qual-map cur-scope)))
-                 (rscan (p/PlanScan rname (pvec-empty) nil))
+                 (rn (s/dw-schema-col-count rsc))
+                 (scope2 (scope-add-cols rsc (sp/sqljoin-alias j) left-n 0 rn
+                                         (bindscope-col-map cur-scope) (bindscope-qual-map cur-scope)
+                                         (bindscope-types cur-scope)))
+                 (rscan (p/PlanScan rname (all-cols 0 rn (pvec-empty)) nil))
                  (jkind-s (sp/sqljoin-kind j))
                  (jkind (cond
                           ((equal jkind-s "left") (p/JoinLeft))
@@ -242,11 +279,14 @@
            ((p/ExprCol idx) (bind-group-cols scope gs (fx+ i 1) n (pvec-push acc idx)))
            (_ (res/Err (s/DwErrUnsupportedSql "GROUP BY requires column references"))))))))
 
-  ;; Bind aggregate SELECT items, building output alias -> output column index map for ORDER BY.
+  ;; Bind aggregate SELECT items in SELECT order: each aggregate gets the next HashAgg output slot, plain columns must
+  ;; be GROUP BY columns. Returns (aggs, ORDER BY name map over HashAgg slots, projection exprs, projection names).
   (def- bind-agg-items ((scope BindScope) (items (pvec sp/SqlSelItem)) (gcs (pvec i64))
-                        (i i64) (n i64) (agg-acc (pvec p/DwAggSpec)) (out-map (map str i64))) -> (res/Result (pair (pvec p/DwAggSpec) (map str i64)) s/DwErr)
+                        (i i64) (n i64) (agg-acc (pvec p/DwAggSpec)) (out-map (map str i64))
+                        (pes (pvec p/DwExpr)) (pnms (pvec str)))
+                        -> (res/Result (tuple (pvec p/DwAggSpec) (map str i64) (pvec p/DwExpr) (pvec str)) s/DwErr)
     (if (fx>= i n)
-      (res/Ok (cons agg-acc out-map))
+      (res/Ok (vec agg-acc out-map pes pnms))
       (let* ((it (pvec-ref items i))
              (ex (sp/sqlselitem-expr it))
              (al (sp/sqlselitem-alias it)))
@@ -260,11 +300,13 @@
                          ((equal fn "min") (p/AggMin))
                          (t (p/AggMax))))
                    (out-idx (fx+ (pvec-len gcs) (pvec-len agg-acc)))
-                   (om1 (if (fx> (len al) 0) (map-put out-map al out-idx) out-map)))
+                   (om1 (if (fx> (len al) 0) (name-put out-map al out-idx) out-map))
+                   (pes1 (pvec-push pes (p/ExprCol out-idx)))
+                   (pnms1 (pvec-push pnms (if (fx> (len al) 0) al (cat "c" (str i))))))
               (cond
                 (is-star
                  (bind-agg-items scope items gcs (fx+ i 1) n
-                                 (pvec-push agg-acc (p/make-dwaggspec op -1 nil al)) om1))
+                                 (pvec-push agg-acc (p/make-dwaggspec op -1 nil al)) om1 pes1 pnms1))
                 ((null arg)
                  (res/Err (s/DwErrUnsupportedSql "missing aggregate argument")))
                 (t
@@ -274,24 +316,50 @@
                     (let ((sp-new (match da
                                     ((p/ExprCol ci) (p/make-dwaggspec op ci nil al))
                                     (_ (p/make-dwaggspec op -1 da al)))))
-                      (bind-agg-items scope items gcs (fx+ i 1) n (pvec-push agg-acc sp-new) om1))))))))
+                      (bind-agg-items scope items gcs (fx+ i 1) n (pvec-push agg-acc sp-new) om1 pes1 pnms1))))))))
           (_
-           ;; Group-key passthrough column: register alias in out-map matching its position in gcs.
            (match (bind-expr scope ex)
              ((res/Err e) (res/Err e))
              ((res/Ok de)
               (match de
                 ((p/ExprCol ci)
-                 (let* ((gpos (find-i64-in-pvec gcs ci 0 (pvec-len gcs)))
-                        (nm (match ex ((sp/SExprCol s0) s0) ((sp/SExprQualCol _ s0) s0) (_ "")))
-                        (om1 (if (and (fx>= gpos 0) (fx> (len nm) 0)) (map-put out-map nm gpos) out-map))
-                        (om2 (if (and (fx>= gpos 0) (fx> (len al) 0)) (map-put om1 al gpos) om1)))
-                   (bind-agg-items scope items gcs (fx+ i 1) n agg-acc om2)))
+                 (let ((gpos (find-i64-in-pvec gcs ci 0 (pvec-len gcs)))
+                       (nm (match ex ((sp/SExprCol s0) s0) ((sp/SExprQualCol _ s0) s0) (_ ""))))
+                   (if (fx< gpos 0)
+                     (res/Err (s/DwErrUnsupportedSql (cat "column must appear in GROUP BY: " nm)))
+                     (bind-agg-items scope items gcs (fx+ i 1) n agg-acc
+                                     (if (fx> (len al) 0) (name-put out-map al gpos) out-map)
+                                     (pvec-push pes (p/ExprCol gpos))
+                                     (pvec-push pnms (if (fx> (len al) 0) al nm))))))
                 (_ (res/Err (s/DwErrUnsupportedSql "non-grouped expression in aggregate SELECT")))))))))))
 
   ;; Find index of target in pvec i64, or -1.
   (def- find-i64-in-pvec ((pv (pvec i64)) (target i64) (i i64) (n i64)) -> i64
     (cond ((fx>= i n) -1) ((fx= (pvec-ref pv i) target) i) (t (find-i64-in-pvec pv target (fx+ i 1) n))))
+
+  ;; Map GROUP BY column names [i..n) (bare and, for t.c keys, qualified) to their HashAgg output slots, so ORDER BY
+  ;; may name unselected group keys.
+  (def- group-names ((gexprs (pvec sp/SqlExpr)) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      acc
+      (group-names gexprs (fx+ i 1) n (out-names acc (pvec-ref gexprs i) "" i))))
+
+  ;; Registers the ORDER BY names of output slot idx: its alias, or a column's bare name plus t.c when qualified.
+  (def- out-names ((m (map str i64)) (ex sp/SqlExpr) (al str) (idx i64)) -> (map str i64)
+    (cond
+      ((fx> (len al) 0) (name-put m al idx))
+      (t (match ex
+           ((sp/SExprCol s0) (name-put m s0 idx))
+           ((sp/SExprQualCol t0 s0) (name-put (name-put m s0 idx) (cat t0 "." s0) idx))
+           (_ m)))))
+
+  ;; True iff nm already names an output bound to the same plain column as de (SELECT a, a), which stays unambiguous.
+  (def- same-col-binding-p ((om (map str i64)) (es (pvec p/DwExpr)) (nm str) (de p/DwExpr)) -> bool
+    (let ((oi (map-get-or om nm -1)))
+      (and (fx>= oi 0)
+           (match (pvec-ref es oi)
+             ((p/ExprCol k1) (match de ((p/ExprCol k2) (fx= k1 k2)) (_ nil)))
+             (_ nil)))))
 
   ;; Bind non-aggregate SELECT items into DwExprs + names + output alias map.
   (def- bind-proj-items ((scope BindScope) (items (pvec sp/SqlSelItem)) (i i64) (n i64)
@@ -307,41 +375,120 @@
           ((res/Ok de)
            (let* ((idx (pvec-len es))
                   (nm (if (fx> (len al) 0) al (match ex ((sp/SExprCol s0) s0) ((sp/SExprQualCol _ s0) s0) (_ (cat "c" (str idx))))))
-                  (om1 (map-put om nm idx)))
+                  (om1 (if (same-col-binding-p om es nm de) om (out-names om ex al idx))))
              (bind-proj-items scope items (fx+ i 1) n (pvec-push es de) (pvec-push nms nm) om1)))))))
 
-  ;; Bind ORDER BY items against output alias/column map.
-  (def- bind-order-by ((om (map str i64)) (scope BindScope) (ords (pvec sp/SqlOrdItem))
+  ;; Resolve one ORDER BY key to a column index, or -1. Mode 0 uses output names only (t.c keys by their qualified
+  ;; name, ambiguous names never); mode 1 resolves input columns but maps an output name to its input column only when
+  ;; that output is a plain column.
+  (def- order-key-idx ((om (map str i64)) (es (pvec p/DwExpr)) (scope BindScope) (mode i64) (ex sp/SqlExpr)) -> i64
+    (let* ((tq (match ex ((sp/SExprQualCol t0 _) t0) (_ "")))
+           (nm (match ex ((sp/SExprCol s0) s0) ((sp/SExprQualCol _ s0) s0) (_ "")))
+           (key (if (fx> (len tq) 0) (cat tq "." nm) nm))
+           (oi (map-get-or om key -1)))
+      (cond
+        ((fx= (len nm) 0) -1)
+        ((fx= mode 0) oi)
+        ((fx>= oi 0) (match (pvec-ref es oi) ((p/ExprCol k) k) (_ -1)))
+        ((map-has om key) -1)
+        (t (match (resolve-col scope tq nm) ((res/Ok k) k) ((res/Err _) -1))))))
+
+  ;; Bind ORDER BY items [i..n) with order-key-idx, failing on the first key that does not resolve.
+  (def- bind-order-by ((om (map str i64)) (es (pvec p/DwExpr)) (scope BindScope) (mode i64) (ords (pvec sp/SqlOrdItem))
                        (i i64) (n i64) (acc (pvec p/DwSortKey))) -> (res/Result (pvec p/DwSortKey) s/DwErr)
     (if (fx>= i n)
       (res/Ok acc)
       (let* ((oi (pvec-ref ords i))
              (ex (sp/sqlorditem-expr oi))
-             (nm (match ex ((sp/SExprCol s0) s0) ((sp/SExprQualCol _ s0) s0) (_ "")))
-             (cidx (cond
-                     ((and (fx> (len nm) 0) (map-has om nm)) (map-get-or om nm 0))
-                     ((and (fx> (len nm) 0) (map-has (bindscope-col-map scope) nm))
-                      (map-get-or (bindscope-col-map scope) nm 0))
-                     (t -1))))
+             (cidx (order-key-idx om es scope mode ex)))
         (if (fx< cidx 0)
-          (res/Err (s/DwErrNotFound (cat "ORDER BY column not found: " nm)))
-          (bind-order-by om scope ords (fx+ i 1) n
+          (res/Err (s/DwErrNotFound (cat "ORDER BY column not found: "
+                                         (match ex ((sp/SExprCol s0) s0) ((sp/SExprQualCol _ s0) s0) (_ "")))))
+          (bind-order-by om es scope mode ords (fx+ i 1) n
                          (pvec-push acc (p/make-dwsortkey cidx (sp/sqlorditem-desc oi)
                                                           (sp/sqlorditem-nulls-first oi))))))))
 
-  ;; Bind parsed SqlSelect into an optimized DwPlan against catalog tables.
+  ;; SELECT * keeps the input row layout, so ORDER BY resolves input columns (honoring t.col qualifiers).
+  (def- bind-star-output ((scope BindScope) (ords (pvec sp/SqlOrdItem)) (pl p/DwPlan)) -> (res/Result p/DwPlan s/DwErr)
+    (if (fx= (pvec-len ords) 0)
+      (res/Ok pl)
+      (match (bind-order-by (make-map) (pvec-empty) scope 1 ords 0 (pvec-len ords) (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok sks) (res/Ok (p/PlanSort pl sks))))))
+
+  ;; Plain projection: sort after projecting when every key names an output column, otherwise sort the input rows
+  ;; first (projection keeps row order), so a key is never applied to the wrong output position.
+  (def- bind-proj-output ((scope BindScope) (items (pvec sp/SqlSelItem)) (ords (pvec sp/SqlOrdItem)) (pl p/DwPlan))
+                         -> (res/Result p/DwPlan s/DwErr)
+    (match (bind-proj-items scope items 0 (pvec-len items) (pvec-empty) (pvec-empty) (make-map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ppr)
+       (let ((n (pvec-len ords)) (es (vec-ref ppr 0)) (nms (vec-ref ppr 1)) (om (vec-ref ppr 2)))
+         (if (fx= n 0)
+           (res/Ok (p/PlanProject pl es nms))
+           (match (bind-order-by om es scope 0 ords 0 n (pvec-empty))
+             ((res/Ok sks) (res/Ok (p/PlanSort (p/PlanProject pl es nms) sks)))
+             ((res/Err _)
+              (match (bind-order-by om es scope 1 ords 0 n (pvec-empty))
+                ((res/Err e) (res/Err e))
+                ((res/Ok sks) (res/Ok (p/PlanProject (p/PlanSort pl sks) es nms)))))))))))
+
+  ;; GROUP BY / aggregates: ORDER BY names group keys or aggregate aliases and sorts the HashAgg rows; a projection
+  ;; then restores the SELECT list order and drops group keys that were not selected.
+  (def- bind-agg-output ((scope BindScope) (items (pvec sp/SqlSelItem)) (gexprs (pvec sp/SqlExpr))
+                         (ords (pvec sp/SqlOrdItem)) (pl p/DwPlan)) -> (res/Result p/DwPlan s/DwErr)
+    (match (bind-group-cols scope gexprs 0 (pvec-len gexprs) (pvec-empty))
+      ((res/Err e) (res/Err e))
+      ((res/Ok gcs)
+       (match (bind-agg-items scope items gcs 0 (pvec-len items) (pvec-empty)
+                              (group-names gexprs 0 (pvec-len gexprs) (make-map)) (pvec-empty) (pvec-empty))
+         ((res/Err e) (res/Err e))
+         ((res/Ok r4)
+          (let ((agg (p/PlanHashAgg pl gcs (vec-ref r4 0))))
+            (if (fx= (pvec-len ords) 0)
+              (res/Ok (p/PlanProject agg (vec-ref r4 2) (vec-ref r4 3)))
+              (match (bind-order-by (vec-ref r4 1) (pvec-empty) scope 0 ords 0 (pvec-len ords) (pvec-empty))
+                ((res/Err e) (res/Err e))
+                ((res/Ok sks) (res/Ok (p/PlanProject (p/PlanSort agg sks) (vec-ref r4 2) (vec-ref r4 3))))))))))))
+
+  ;; LIMIT/OFFSET; an OFFSET without LIMIT still skips rows.
+  (def- apply-limit ((sel sp/SqlSelect) (pl p/DwPlan)) -> p/DwPlan
+    (let ((lim (sp/sqlselect-limit sel)) (off (sp/sqlselect-offset sel)))
+      (cond ((fx>= lim 0) (p/PlanLimit pl lim off))
+            ((fx> off 0) (p/PlanLimit pl 1152921504606846975 off))
+            (t pl))))
+
+  ;; Binds the SELECT list, ORDER BY and LIMIT/OFFSET over the joined and filtered plan.
+  (def- bind-output ((scope BindScope) (sel sp/SqlSelect) (pl p/DwPlan)) -> (res/Result p/DwPlan s/DwErr)
+    (let* ((items (sp/sqlselect-items sel))
+           (gexprs (sp/sqlselect-group-by sel))
+           (ords (sp/sqlselect-order-by sel))
+           (is-agg (or (fx> (pvec-len gexprs) 0) (sel-has-agg-p items 0 (pvec-len items))))
+           (is-star (and (fx= (pvec-len items) 1) (equal (sp/sqlselitem-alias (pvec-ref items 0)) "*"))))
+      (match (cond (is-agg (bind-agg-output scope items gexprs ords pl))
+                   (is-star (bind-star-output scope ords pl))
+                   (t (bind-proj-output scope items ords pl)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok p4) (res/Ok (apply-limit sel p4))))))
+
+  ;; Bind parsed SqlSelect into an optimized DwPlan against catalog tables. DISTINCT and HAVING are parsed but not
+  ;; executable here, so they fail closed instead of being dropped.
   (def dw-sql-bind-plan ((tables (map str c/DwTable)) (sel sp/SqlSelect)) -> (res/Result p/DwPlan s/DwErr)
     (let ((fname (sp/sqlselect-from sel)))
-      (if (not (map-has tables fname))
-        (res/Err (s/DwErrNotFound (cat "FROM table not found: " fname)))
-        (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
-               (ftbl (map-get-or tables fname (c/dw-table-from-stripes empty-sc (pvec-empty))))
-               (fsc (c/dwtable-schema ftbl))
-               (scope0 (scope-add-cols fsc (sp/sqlselect-from-alias sel) 0 0 (s/dw-schema-col-count fsc) (make-map) (make-map)))
-               (scan0 (p/PlanScan fname (pvec-empty) nil)))
-          (match (bind-joins-loop tables (sp/sqlselect-joins sel) 0 (pvec-len (sp/sqlselect-joins sel)) scan0 scope0)
-            ((res/Err e) (res/Err e))
-            ((res/Ok jpr)
+      (cond
+        ((sp/sqlselect-distinct sel) (res/Err (s/DwErrUnsupportedSql "SELECT DISTINCT is not supported")))
+        ((not (null (sp/sqlselect-having sel))) (res/Err (s/DwErrUnsupportedSql "HAVING is not supported")))
+        ((not (map-has tables fname)) (res/Err (s/DwErrNotFound (cat "FROM table not found: " fname))))
+        (t
+         (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                (ftbl (map-get-or tables fname (c/dw-table-from-stripes empty-sc (pvec-empty))))
+                (fsc (c/dwtable-schema ftbl))
+                (fn (s/dw-schema-col-count fsc))
+                (scope0 (scope-add-cols fsc (sp/sqlselect-from-alias sel) 0 0 fn (make-map) (make-map) (pvec-empty)))
+                (scan0 (p/PlanScan fname (all-cols 0 fn (pvec-empty)) nil)))
+           (match (bind-joins-loop tables (sp/sqlselect-joins sel) 0 (pvec-len (sp/sqlselect-joins sel)) scan0 scope0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok jpr)
               (let* ((p1 (car jpr))
                      (sc1 (cdr jpr))
                      (wh (sp/sqlselect-where sel))
@@ -353,42 +500,9 @@
                 (match p2-res
                   ((res/Err e) (res/Err e))
                   ((res/Ok p2)
-                    (let* ((items (sp/sqlselect-items sel))
-                           (gexprs (sp/sqlselect-group-by sel))
-                           (is-agg (or (fx> (pvec-len gexprs) 0) (sel-has-agg-p items 0 (pvec-len items))))
-                           (is-star (and (fx= (pvec-len items) 1) (equal (sp/sqlselitem-alias (pvec-ref items 0)) "*")))
-                           (p3-res
-                             (cond
-                               (is-agg
-                                (match (bind-group-cols sc1 gexprs 0 (pvec-len gexprs) (pvec-empty))
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok gcs)
-                                   (match (bind-agg-items sc1 items gcs 0 (pvec-len items) (pvec-empty) (make-map))
-                                     ((res/Err e) (res/Err e))
-                                     ((res/Ok apr) (res/Ok (cons (p/PlanHashAgg p2 gcs (car apr)) (cdr apr))))))))
-                               (is-star (res/Ok (cons p2 (bindscope-col-map sc1))))
-                               (t
-                                (match (bind-proj-items sc1 items 0 (pvec-len items) (pvec-empty) (pvec-empty) (make-map))
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok ppr) (res/Ok (cons (p/PlanProject p2 (vec-ref ppr 0) (vec-ref ppr 1)) (vec-ref ppr 2)))))))))
-                      (match p3-res
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok pr3)
-                         (let* ((p3 (car pr3))
-                                (om (cdr pr3))
-                                (ords (sp/sqlselect-order-by sel))
-                                (p4-res (if (fx= (pvec-len ords) 0)
-                                          (res/Ok p3)
-                                          (match (bind-order-by om sc1 ords 0 (pvec-len ords) (pvec-empty))
-                                            ((res/Err e) (res/Err e))
-                                            ((res/Ok sks) (res/Ok (p/PlanSort p3 sks)))))))
-                           (match p4-res
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok p4)
-                              (let* ((lim (sp/sqlselect-limit sel))
-                                     (off (sp/sqlselect-offset sel))
-                                     (p5 (if (fx>= lim 0) (p/PlanLimit p4 lim off) p4)))
-                                (res/Ok (p/dw-optimize-plan p5))))))))))))))))))
+                   (match (bind-output sc1 sel p2)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok p5) (res/Ok (p/dw-optimize-plan p5))))))))))))))
 
   ;; End-to-end pure SQL query execution: parse -> bind -> verify/optimize -> execute!
   (def dw-sql-exec ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (sql str))
