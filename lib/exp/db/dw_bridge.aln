@@ -512,7 +512,8 @@
   ;; 4. Vectorized Analytical Queries on HtapView (AlienDW Execution Engine)
   ;; ---------------------------------------------------------------------------
 
-  ;; Compute combined IntZone bounds across stripes for dense non-null DirectArray eligibility check.
+  ;; Compute combined IntZone bounds across stripes for the dense DirectArray path, which needs non-null keys
+  ;; and values. Returns the dense capacity, 0 when every stripe is empty, or -1 to select the general path.
   (def- dense-i64-group-cap ((stripes (pvec dwc/DwStripe)) (gcol i64) (vcol i64) (si i64) (ns i64) (mx i64)) -> i64
     (if (fx>= si ns)
       (if (fx< mx 0) 0 (fx+ mx 1))
@@ -523,62 +524,94 @@
         (if (not v-ok)
           -1
           (match gzm
-            ((dwc/IntZone mn zmx nn _ _)
+            ((dwc/IntZone mn zmx nn gnc _)
              (cond
+               ((not (fx= gnc 0)) -1)
                ((fx= nn 0) (dense-i64-group-cap stripes gcol vcol (fx+ si 1) ns mx))
                ((or (fx< mn 0) (fx>= zmx 4096)) -1)
                (t (dense-i64-group-cap stripes gcol vcol (fx+ si 1) ns (if (fx> zmx mx) zmx mx)))))
             (_ -1))))))
 
-  ;; Tight zero-alloc vectorized i64-group -> i64-sum inner loop over one DwChunk.
+  ;; True when fixnum a + v leaves the 61-bit range [-2^60, 2^60 - 1], which the exact general SUM reports as
+  ;; DwErrOverflow.
+  (def- i61-add-overflow-p ((a i64) (v i64)) -> bool
+    (if (fx< v 0)
+      (fx< a (fx- -1152921504606846976 v))
+      (fx> a (fx- 1152921504606846975 v))))
+
+  ;; Tight zero-alloc dense i64-group -> i64-sum loop over one DwChunk. Returns nil to defer to the general
+  ;; path on a NULL key or value, a key outside [0, cap), or (unless the stripe's zone map proves every
+  ;; partial sum fits, safe) a partial SUM leaving the 61-bit range.
   (def- direct-i64-chunk-loop ((gv i64-vec) (gbm (? i64-vec)) (vv i64-vec) (vbm (? i64-vec))
-                               (i i64) (n i64) (cnts !i64-vec) (sums !i64-vec))
-      -> (pair i64-vec i64-vec)
+                               (i i64) (n i64) (cap i64) (safe bool) (cnts !i64-vec) (sums !i64-vec))
+      -> (? (pair i64-vec i64-vec))
+    (if (fx>= i n)
+      (cons cnts sums)
+      (let ((g (i64-vec-ref gv i))
+            (v (i64-vec-ref vv i)))
+        (if (or (not (dwc/dw-valid-get gbm i)) (not (dwc/dw-valid-get vbm i)) (fx< g 0) (fx>= g cap)
+                (and (not safe) (i61-add-overflow-p (i64-vec-ref sums g) v)))
+          nil
+          (let* (((c1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1)))
+                 ((s1 !i64-vec) (i64-vec-set sums g (fx+ (i64-vec-ref sums g) v))))
+            (direct-i64-chunk-loop gv gbm vv vbm (fx+ i 1) n cap safe c1 s1))))))
+
+  ;; True when the value zone map bounds every |v| by (2^60 - 1) / rows, so no partial sum over the stripe's
+  ;; rows can leave the 61-bit range and the per-row overflow check can be skipped.
+  (def- stripe-sum-safe-p ((st dwc/DwStripe) (vcol i64)) -> bool
+    (let ((rows (dwc/dwstripe-rows st)))
+      (match (pvec-ref (dwc/dwstripe-zones st) vcol)
+        ((dwc/IntZone mn mx _ _ _)
+         (or (fx<= rows 0)
+             (let ((lim (fx/ 1152921504606846975 rows)))
+               (and (fx<= mx lim) (fx>= mn (fx- 0 lim))))))
+        (_ nil))))
+
+  ;; Merge two row-count accumulators into a fresh young vector (counts cannot overflow).
+  (def- merge-i64-cnt ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) out (merge-i64-cnt a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n)))
+
+  ;; Merge two partial-sum accumulators into a fresh young vector, or nil when a sum leaves the 61-bit range.
+  (def- merge-i64-sum ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> (? i64-vec)
     (cond
-      ((fx>= i n) (cons cnts sums))
-      ((not (dwc/dw-valid-get gbm i))
-       (direct-i64-chunk-loop gv gbm vv vbm (fx+ i 1) n cnts sums))
-      (t
-       (let* ((g (i64-vec-ref gv i))
-              ((c1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1))))
-         (if (dwc/dw-valid-get vbm i)
-           (let (((s1 !i64-vec) (i64-vec-set sums g (fx+ (i64-vec-ref sums g) (i64-vec-ref vv i)))))
-             (direct-i64-chunk-loop gv gbm vv vbm (fx+ i 1) n c1 s1))
-           (direct-i64-chunk-loop gv gbm vv vbm (fx+ i 1) n c1 sums))))))
+      ((fx>= i n) out)
+      ((i61-add-overflow-p (i64-vec-ref a i) (i64-vec-ref b i)) nil)
+      (t (merge-i64-sum a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n))))
 
-  ;; Merge two i64-vec accumulators into a fresh young vector.
-  (def- merge-i64-acc ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) out (merge-i64-acc a b (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) (fx+ i 1) n)))
-
-  ;; Fold chunks [ci..nc) for vectorized dense i64 GROUP BY SUM(i64).
+  ;; Fold chunks [ci..nc) for vectorized dense i64 GROUP BY SUM(i64), or nil to use the general path.
   (def- direct-i64-chunks-loop ((chs (pvec dwc/DwChunk)) (ci i64) (nc i64) (gcol i64) (vcol i64) (cap i64)
-                                (tc i64-vec) (ts i64-vec)) -> (pair i64-vec i64-vec)
+                                (safe bool) (tc i64-vec) (ts i64-vec)) -> (? (pair i64-vec i64-vec))
     (if (fx>= ci nc)
       (cons tc ts)
       (let* ((ch (pvec-ref chs ci))
-             (cols (dwc/dwchunk-cols ch))
-             (gc (pvec-ref cols gcol))
-             (vc (pvec-ref cols vcol)))
-        (match gc
+             (cols (dwc/dwchunk-cols ch)))
+        (match (pvec-ref cols gcol)
           ((dwc/ChunkI64 gv gbm)
-           (match vc
+           (match (pvec-ref cols vcol)
              ((dwc/ChunkI64 vv vbm)
-              (let ((pr (direct-i64-chunk-loop gv gbm vv vbm 0 (dwc/dwchunk-rows ch)
+              (let ((pr (direct-i64-chunk-loop gv gbm vv vbm 0 (dwc/dwchunk-rows ch) cap safe
                                                (i64-vec-make cap 0) (i64-vec-make cap 0))))
-                (direct-i64-chunks-loop chs (fx+ ci 1) nc gcol vcol cap
-                                        (merge-i64-acc tc (car pr) (i64-vec-make cap 0) 0 cap)
-                                        (merge-i64-acc ts (cdr pr) (i64-vec-make cap 0) 0 cap))))
-             (_ (direct-i64-chunks-loop chs (fx+ ci 1) nc gcol vcol cap tc ts))))
-          (_ (direct-i64-chunks-loop chs (fx+ ci 1) nc gcol vcol cap tc ts))))))
+                (if (null pr)
+                  nil
+                  (let ((ts2 (merge-i64-sum ts (cdr pr) (i64-vec-make cap 0) 0 cap)))
+                    (if (null ts2)
+                      nil
+                      (direct-i64-chunks-loop chs (fx+ ci 1) nc gcol vcol cap safe
+                                              (merge-i64-cnt tc (car pr) (i64-vec-make cap 0) 0 cap) ts2))))))
+             (_ nil)))
+          (_ nil)))))
 
-  ;; Fold stripes [si..ns) for vectorized dense i64 GROUP BY SUM(i64).
+  ;; Fold stripes [si..ns) for vectorized dense i64 GROUP BY SUM(i64), or nil to use the general path.
   (def- direct-i64-stripes-loop ((stripes (pvec dwc/DwStripe)) (si i64) (ns i64) (gcol i64) (vcol i64) (cap i64)
-                                 (tc i64-vec) (ts i64-vec)) -> (pair i64-vec i64-vec)
+                                 (tc i64-vec) (ts i64-vec)) -> (? (pair i64-vec i64-vec))
     (if (fx>= si ns)
       (cons tc ts)
-      (let* ((chs (dwc/dwstripe-chunks (pvec-ref stripes si)))
-             (pr (direct-i64-chunks-loop chs 0 (pvec-len chs) gcol vcol cap tc ts)))
-        (direct-i64-stripes-loop stripes (fx+ si 1) ns gcol vcol cap (car pr) (cdr pr)))))
+      (let* ((st (pvec-ref stripes si))
+             (chs (dwc/dwstripe-chunks st))
+             (pr (direct-i64-chunks-loop chs 0 (pvec-len chs) gcol vcol cap (stripe-sum-safe-p st vcol) tc ts)))
+        (if (null pr)
+          nil
+          (direct-i64-stripes-loop stripes (fx+ si 1) ns gcol vcol cap (car pr) (cdr pr))))))
 
   ;; Drain non-empty dense group sums in ascending key order as (DwValI64 . DwValI64) pairs.
   (def- drain-direct-i64 ((cnts i64-vec) (sums i64-vec) (i i64) (cap i64)
@@ -634,13 +667,14 @@
                   (ns (pvec-len stripes))
                   (cap (if (and (match gty (dws/DwI64 t) (_ nil)) (match vty (dws/DwI64 t) (_ nil)))
                          (dense-i64-group-cap stripes group-col val-col 0 ns -1)
-                         -1)))
+                         -1))
+                  (dense (if (fx> cap 0)
+                           (direct-i64-stripes-loop stripes 0 ns group-col val-col cap
+                                                    (i64-vec-make cap 0) (i64-vec-make cap 0))
+                           nil)))
              (cond
                ((fx= ns 0) (res/Ok nil))
-               ((fx> cap 0)
-                (let ((pr (direct-i64-stripes-loop stripes 0 ns group-col val-col cap
-                                                   (i64-vec-make cap 0) (i64-vec-make cap 0))))
-                  (res/Ok (drain-direct-i64 (car pr) (cdr pr) 0 cap nil))))
+               ((not (null dense)) (res/Ok (drain-direct-i64 (car dense) (cdr dense) 0 cap nil)))
                (t
                 (let ((proj (pvec-push (pvec-push (pvec-empty) group-col) val-col)))
                   (match (dwes/dw-scan-table-filtered tbl proj nil)

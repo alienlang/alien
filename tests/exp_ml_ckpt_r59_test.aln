@@ -5,8 +5,9 @@
 ;;; header+data boundary overflows, while still accepting exact 64 MiB outputs; (2) safetensors-encode returns (err ...)
 ;;; on direct and DAG-nested symbolic tensors; (3) unpack-f16-pvec and unpack-bf16-pvec canonicalize NaN bits for stable
 ;;; 120-bit content IDs across roundtrips; (4) strbuf-backed JSON string decoding handles escapes, surrogates, invalid
-;;; UTF-8, and error cases cleanly; and (5) non-contiguous tensor views (transposed, broadcast, empty transposed) encode
-;;; and decode identically across dtypes.
+;;; UTF-8, and error cases cleanly; (5) non-contiguous tensor views (transposed, broadcast, empty transposed) encode
+;;; and decode identically across dtypes; and (6) decode and encode errors that quote hostile ~64 MiB names, keys or
+;;; dtypes return small (err ...) messages cut at UTF-8 character boundaries instead of raising.
 
 (import exp.ml.ckpt :as ck)
 (import exp.ml.tensor :as ten)
@@ -160,6 +161,72 @@
       (ck "json rejects unterminated string" (err-has? (ck/safetensors-decode bad-unterm) "unterminated"))
       (ck "json rejects lone high surrogate" (err-has? (ck/safetensors-decode bad-surr) "surrogate")))))
 
+;; True when s[i, end) are all UTF-8 continuation bytes.
+(def- utf8-cont? ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((fx= (fxand (byte s i) 192) 128) (utf8-cont? s (fx+ i 1) end))
+    (t nil)))
+
+;; True when s[i..] has well-formed UTF-8 lead/continuation structure, with no cut sequence at the end.
+(def- utf8-ok? ((s str) (i i64)) -> bool
+  (if (fx>= i (len s))
+    t
+    (let* ((b (byte s i))
+           (w (cond ((fx< b 128) 1) ((fx< b 194) 0) ((fx< b 224) 2) ((fx< b 240) 3) ((fx< b 245) 4) (t 0))))
+      (cond
+        ((or (fx= w 0) (fx> (fx+ i w) (len s))) nil)
+        ((utf8-cont? s (fx+ i 1) (fx+ i w)) (utf8-ok? s (fx+ i w)))
+        (t nil)))))
+
+;; True when res is an (err . msg) pair containing needle whose message stays under 4 KiB and is valid UTF-8.
+(def- small-err? ((res (pair sym any)) (needle str)) -> bool
+  (and (err-has? res needle) (fx< (len (cdr res)) 4096) (utf8-ok? (cdr res) 0)))
+
+;; Checks that decode errors quoting hostile ~64 MiB names, keys or dtypes stay small instead of raising
+;; LispError (String length limit) or returning a 64 MiB message, and that every cut keeps UTF-8 valid.
+(def- t-decode-guards ((tl Tally)) -> Tally
+  (let* ((euro (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (grin (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (dup (rep "a" 33554400))
+         (good-entry "{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}"))
+    (->> tl
+      (ck "64 MiB name with non-object entry returns small err"
+        (small-err? (ck/safetensors-decode (mk-meta-st (cat "{\"" (rep "a" 67108850) "\":1}"))) "must be object"))
+      (ck "64 MiB name with missing fields returns small err"
+        (small-err? (ck/safetensors-decode (mk-meta-st (cat "{\"" (rep "a" 67108840) "\":{}}"))) "missing required"))
+      (ck "64 MiB metadata key with non-string value returns small err"
+        (small-err? (ck/safetensors-decode (mk-meta-st (cat "{\"__metadata__\":{\"" (rep "a" 67108820) "\":1}}")))
+                    "__metadata__"))
+      (ck "64 MiB name with non-string dtype returns small err"
+        (small-err? (ck/safetensors-decode
+                      (mk-meta-st (cat "{\"" (rep "a" 67108800) "\":{\"dtype\":1,\"shape\":[],\"data_offsets\":[0,0]}}")))
+                    "dtype must be string"))
+      (ck "64 MiB unsupported dtype returns small err"
+        (small-err? (ck/safetensors-decode
+                      (mk-meta-st (cat "{\"w\":{\"dtype\":\"" (rep "a" 67108700) "\",\"shape\":[],\"data_offsets\":[0,0]}}")))
+                    "unsupported dtype"))
+      (ck "64 MiB name with byte span mismatch returns small err"
+        (small-err? (ck/safetensors-decode
+                      (mk-meta-st (cat "{\"" (rep "a" 67108780) "\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,0]}}")))
+                    "byte span mismatch"))
+      (ck "32 MiB duplicate key returns small err"
+        (small-err? (ck/safetensors-decode (mk-meta-st (cat "{\"__metadata__\":{\"" dup "\":\"x\",\"" dup "\":\"y\"}}")))
+                    "duplicate"))
+      (ck "64 MiB encode key error stays small"
+        (small-err? (ck/safetensors-encode (map) (map (rep "a" 67108764) 5)) "must be string"))
+      (ck "3-byte UTF-8 key cut at a character boundary"
+        (small-err? (ck/safetensors-encode (map) (map (rep euro 400) 5)) "must be string"))
+      (ck "4-byte UTF-8 name cut at a character boundary"
+        (small-err? (ck/safetensors-decode (mk-meta-st (cat "{\"a" (rep grin 300) "\":1}"))) "must be object"))
+      (ck "multi-byte dtype and name cuts keep UTF-8 valid"
+        (small-err? (ck/safetensors-decode
+                      (mk-meta-st (cat "{\"" (rep euro 500) "\":{\"dtype\":\"" (rep grin 400)
+                                       "\",\"shape\":[],\"data_offsets\":[0,0]}}")))
+                    "unsupported dtype"))
+      (ck "short names still decode after the bounded error path"
+        (eq (car (ck/safetensors-decode (mk-meta-st (cat "{\"" (rep euro 400) "\":" good-entry "}")))) 'ok)))))
+
 ;; Checks non-contiguous transposed, expanded, and zero-element tensor views across dtypes.
 (def- t-noncontig-views ((tl Tally)) -> Tally
   (let* ((f32-2d (ten/ml-eval-pure (ten/t-reshape (ten/tensor-arange 12 'f32) '(3 4))))
@@ -197,6 +264,7 @@
               (t-encode-guards)
               (t-half-nan-ids)
               (t-json-strings)
+              (t-decode-guards)
               (t-noncontig-views))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")

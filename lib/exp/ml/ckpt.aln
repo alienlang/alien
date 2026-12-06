@@ -300,7 +300,7 @@
                (key (car kp))
                (p1 (json-skip-ws raw (cdr kp) n)))
           (cond
-            ((map-has m key) (err (cat "json: duplicate object key: " key)))
+            ((map-has m key) (err (cat "json: duplicate object key: " (err-key key))))
             ((or (fx>= p1 n) (not (fx= (byte raw p1) 58)))
              (err "json: expected ':' after object key"))
             (t
@@ -420,9 +420,16 @@
                         (t (cat "\\u00" (cat (hex-char (fxshr b 4)) (hex-char (fxand b 15))))))))
             (json-escape-loop raw (fx+ i 1) n (cons esc acc)))))))
 
-  ;; Returns k truncated to 1024 bytes for error messages so oversized keys never overflow the 64 MiB string cap.
+  ;; Returns k truncated to at most 1024 bytes for error messages so untrusted names never overflow the 64 MiB
+  ;; string cap. The cut backs up to a character boundary, keeping messages about valid UTF-8 keys valid UTF-8.
   (def- err-key ((k str)) -> str
-    (if (fx> (len k) 1024) (cat (sub k 0 1024) "...") k))
+    (if (fx> (len k) 1024) (cat (sub k 0 (utf8-cut k 1024 3)) "...") k))
+
+  ;; Moves cut back over at most budget continuation bytes so k[0, cut) does not end inside a code point.
+  (def- utf8-cut ((k str) (cut i64) (budget i64)) -> i64
+    (if (and (fx> budget 0) (fx> cut 0) (utf8-continuation-p (byte k cut)))
+      (utf8-cut k (fx- cut 1) (fx- budget 1))
+      cut))
 
   ;; Returns the byte length json-quote produces for raw[i, n) (quotes included), stopping once acc exceeds limit.
   (def- json-quoted-len ((raw str) (i i64) (n i64) (acc i64) (limit i64)) -> i64
@@ -829,7 +836,7 @@
       (let* ((k (car keys))
              (v (map-get m k)))
         (if (not (stringp v))
-          (err (cat "safetensors: __metadata__ value must be string for key " k))
+          (err (cat "safetensors: __metadata__ value must be string for key " (err-key k)))
           (validate-metadata-loop (cdr keys) m)))))
 
   ;; Validates shape list (rank <= 8, non-negative i64 dims) and computes overflow-checked numel.
@@ -855,40 +862,40 @@
       ((fx= (len name) 0)
        (err "safetensors: tensor name cannot be empty"))
       ((not (mapp entry))
-       (err (cat "safetensors: tensor entry must be object for " name)))
+       (err (cat "safetensors: tensor entry must be object for " (err-key name))))
       ((or (not (map-has entry "dtype"))
            (not (map-has entry "shape"))
            (not (map-has entry "data_offsets")))
-       (err (cat "safetensors: missing required field in tensor entry " name)))
+       (err (cat "safetensors: missing required field in tensor entry " (err-key name))))
       (t
        (let* ((dstr (map-get entry "dtype"))
               (shape (map-get entry "shape"))
               (offs (map-get entry "data_offsets")))
          (if (not (stringp dstr))
-           (err (cat "safetensors: dtype must be string for " name))
+           (err (cat "safetensors: dtype must be string for " (err-key name)))
            (let ((ebytes (dtype-str-elem-bytes dstr)))
              (if (fx= ebytes 0)
-               (err (cat "safetensors: unsupported dtype " dstr " for tensor " name))
+               (err (cat "safetensors: unsupported dtype " (err-key dstr) " for tensor " (err-key name)))
                (let ((sres (validate-shape-loop shape 0 1 nil)))
                  (if (not (ok-p sres))
                    sres
                    (let ((numel (cdr sres)))
                      (if (fx> numel (fx/ 1125899906842623 ebytes))
-                       (err (cat "safetensors: byte size overflow for " name))
+                       (err (cat "safetensors: byte size overflow for " (err-key name)))
                        (let ((expected-bytes (fx* numel ebytes)))
                          (if (or (not (pairp offs))
                                  (not (pairp (cdr offs)))
                                  (not (null (cdr (cdr offs)))))
-                           (err (cat "safetensors: data_offsets must be [start, end] for " name))
+                           (err (cat "safetensors: data_offsets must be [start, end] for " (err-key name)))
                            (let ((s0 (car offs))
                                  (e0 (car (cdr offs))))
                              (cond
                                ((or (not (exact-int-p s0)) (not (exact-int-p e0)))
-                                (err (cat "safetensors: data_offsets must be integers for " name)))
+                                (err (cat "safetensors: data_offsets must be integers for " (err-key name))))
                                ((or (< s0 0) (< e0 s0) (> e0 data-len))
-                                (err (cat "safetensors: data_offsets out of bounds for " name)))
+                                (err (cat "safetensors: data_offsets out of bounds for " (err-key name))))
                                ((not (fx= (fx- e0 s0) expected-bytes))
-                                (err (cat "safetensors: byte span mismatch for " name)))
+                                (err (cat "safetensors: byte span mismatch for " (err-key name))))
                                (t (ok (list s0 e0 name dstr shape))))))))))))))))))
 
   ;; Collects validated tensor descriptors from all non-metadata header keys.
