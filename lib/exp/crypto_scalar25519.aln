@@ -2,8 +2,8 @@
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero BigInt, zero `mod`,
 ;;; zero secret-dependent branches, and zero secret-indexed memory accesses.
-;;; Uses signed radix-2^21 limbs (25 limbs covering 0..2^512-1) with provable worst-case
-;;; intermediate magnitude < 2^43 (well within 61-bit signed fixnums [-2^59, 2^59)).
+;;; Uses signed radix-2^21 limbs (25 limbs covering 0..2^512-1) with worst-case
+;;; intermediate magnitude < 2^46 (well within 61-bit signed fixnums [-2^60, 2^60)).
 
 (module exp.crypto_scalar25519
   (export ed-reduce64-ct ed-scalar-muladd-ct ed-scalar-lt-l-ct)

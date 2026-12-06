@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Differential fuzzer: Alien exp.crypto + acr_tls vs OpenSSL 3.5.9 (libcrypto) & Python stdlib.
 
-Generates 5,500+ deterministic seeded test cases across 22 cryptographic operations and
+Python is used solely to call OpenSSL 3.x libcrypto via ctypes as an independent external oracle.
+Generates 6,070 deterministic seeded test cases across 22 cryptographic operations and
 verifies 0 mismatches across -O1, -O2, --gc-size 65536, and aarch64-linux (qemu-aarch64).
 """
 
@@ -25,7 +26,11 @@ LIB_DIR = os.path.join(REPO_ROOT, "lib")
 # OpenSSL 3.5.9 libcrypto ctypes oracle
 # ---------------------------------------------------------------------------
 
-libcrypto = ctypes.CDLL("libcrypto.so.3")
+try:
+    libcrypto = ctypes.CDLL("libcrypto.so.3")
+except OSError:
+    print("[SKIP] diff_openssl_fuzz: libcrypto.so.3 not found")
+    sys.exit(0)
 
 c_void_p = ctypes.c_void_p
 c_char_p = ctypes.c_char_p
@@ -478,13 +483,13 @@ def gen_rsa_fixtures(tmpdir: str, rng: random.Random):
     for idx in range(2):
         key_pem = os.path.join(tmpdir, f"rsa_{idx}.pem")
         subprocess.run(
-            ["/usr/bin/openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", key_pem],
+            [(shutil.which("openssl") or "/usr/bin/openssl"), "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", key_pem],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         mod_out = subprocess.check_output(
-            ["/usr/bin/openssl", "pkey", "-in", key_pem, "-text", "-noout"],
+            [(shutil.which("openssl") or "/usr/bin/openssl"), "pkey", "-in", key_pem, "-text", "-noout"],
             stderr=subprocess.DEVNULL,
         ).decode("ascii")
         # Extract modulus hex bytes from openssl text output
@@ -515,7 +520,7 @@ def gen_rsa_fixtures(tmpdir: str, rng: random.Random):
                 f.write(msg)
             subprocess.run(
                 [
-                    "/usr/bin/openssl", "dgst", "-sha256", "-sign", key_pem,
+                    (shutil.which("openssl") or "/usr/bin/openssl"), "dgst", "-sha256", "-sign", key_pem,
                     "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:32",
                     "-out", sig_pss_path, msg_path,
                 ],
@@ -523,7 +528,7 @@ def gen_rsa_fixtures(tmpdir: str, rng: random.Random):
                 stderr=subprocess.DEVNULL,
             )
             subprocess.run(
-                ["/usr/bin/openssl", "dgst", "-sha256", "-sign", key_pem, "-out", sig_pk1_path, msg_path],
+                [(shutil.which("openssl") or "/usr/bin/openssl"), "dgst", "-sha256", "-sign", key_pem, "-out", sig_pk1_path, msg_path],
                 check=True,
                 stderr=subprocess.DEVNULL,
             )
