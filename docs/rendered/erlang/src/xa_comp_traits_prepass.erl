@@ -2425,7 +2425,11 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-read-str") orelse
                     (Nm =:= "ffi-read-cstr") orelse
                     (Nm =:= "ffi-read-i64") orelse
+                    (Nm =:= "ffi-read-i64-fx") orelse
                     (Nm =:= "ffi-write-i64") orelse
+                    (Nm =:= "ffi-read-i32") orelse
+                    (Nm =:= "ffi-read-u32") orelse
+                    (Nm =:= "ffi-write-i32") orelse
                     (Nm =:= "ffi-read-f64") orelse
                     (Nm =:= "ffi-write-f64") orelse
                     (Nm =:= "ffi-alloc-buf") orelse
@@ -2440,9 +2444,17 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-find-json-special") orelse
                     (Nm =:= "ffi-skip-json-ws") orelse
                     (Nm =:= "ffi-span-eq") orelse
+                    (Nm =:= "ffi-memeq") orelse
                     (Nm =:= "ffi-scan-copy-json-str") orelse
                     (Nm =:= "ffi-parse-i64-to") orelse
                     (Nm =:= "ffi-parse-f64-to") orelse
+                    (Nm =:= "ffi-read-leb128-to") orelse
+                    (Nm =:= "ffi-read-zigzag-to") orelse
+                    (Nm =:= "ffi-read-zigzag-array") orelse
+                    (Nm =:= "ffi-write-leb128") orelse
+                    (Nm =:= "ffi-write-zigzag") orelse
+                    (Nm =:= "ffi-write-zigzag-from") orelse
+                    (Nm =:= "ffi-write-zigzag-array") orelse
                     (Nm =:= "ffi-read-f64-vec") orelse
                     (Nm =:= "ffi-read-f64-vec-into!") orelse
                     (Nm =:= "ffi-write-f64-vec") orelse
