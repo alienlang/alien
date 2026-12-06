@@ -2,82 +2,196 @@
 (module exp.markdown_lines
   (import exp.markdown_text :only (hard-max-output-bytes sb-push-byte sb-push-str sb-push-slice digit-p hws-p
     encode-utf8-cp all-hws-p trim-hws skip-hws-fwd skip-hws-bwd join-rev-lines count-byte-run))
-  (export LineView normalize-input split-lines lv-blank-p lv-after-indent lv-strip-cols lv-to-str
-    try-atx-heading thematic-break-p setext-underline-level fence-close-p lv-strip-bq try-list-marker
-    has-unescaped-pipe-p split-table-cells all-dash-p pad-table-row collect-fenced-code collect-indented-code
-    lv-lazy-chunk-p table-delim-possible-p skip-blank-lines push-blank-lvs make-lineview lineview-s
-    lineview-pos lineview-end listmarker-ordered listmarker-start listmarker-delim listmarker-content-col
+  (export LineView LineBuf lb-len lb-at lb-empty-at? normalize-input split-lines lv-list->buf lv-blank-p
+    lv-after-indent lv-indent-info lv-strip-cols lv-to-str try-atx-heading thematic-break-p setext-underline-level
+    fence-close-p lv-strip-bq try-list-marker has-unescaped-pipe-p split-table-cells split-table-cells-range
+    all-dash-p pad-table-row collect-fenced-code collect-indented-code lv-lazy-chunk-p table-delim-possible-p
+    skip-blank-lines push-blank-lvs make-lineview lineview-s lineview-pos lineview-end lineview-col
+    lineview-vspaces listmarker-ordered listmarker-start listmarker-delim listmarker-content-col
     listmarker-first-lv listmarker-empty-first)
 
   ;; Slice view over one normalized line [pos, end) with column tracking and virtual spaces from partial tabs.
   (struct LineView (s str) (pos i64) (end i64) (col i64) (vspaces i64))
 
-  ;; Scans forward in s from i until hitting CR (13) or NUL (0), or reaching n.
-  (def- scan-norm-clean ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((c (byte s i)))
-        (if (or (fx= c 13) (fx= c 0))
-          i
-          (scan-norm-clean s (fx+ i 1) n)))))
+  ;; Flat packed line buffer storing 1 packed i64 (pos | end<<27) per line in meta (and meta2 past 33,554,432 lines),
+  ;; plus optional packed (vs+1 | col<<3) in colv/colv2 (nil for top-level split-lines where col=0, vs=0).
+  (struct LineBuf (src str) (meta i64-vec) (meta2 (? i64-vec)) (colv (? i64-vec)) (colv2 (? i64-vec))
+          (extra (? (map i64 str))) (count i64))
 
-  ;; Replaces CRLF and CR with LF and NUL with U+FFFD in one linear pass, bounded by the 64 MiB string limit.
-  (def- normalize-input-loop ((sb !strbuf) (s str) (i i64) (n i64) (cap i64)) -> !strbuf
+  ;; Returns the number of lines stored in lb.
+  (def- lb-len ((lb LineBuf)) -> i64
+    (linebuf-count lb))
+
+  ;; Reads the packed (pos | end<<27) word for line i across the two 33,554,432-line chunks.
+  (def- lb-meta-at ((lb LineBuf) (i i64)) -> i64
+    (if (fx< i 33554432)
+      (at (linebuf-meta lb) i)
+      (let ((m2 (linebuf-meta2 lb)))
+        (if (null m2) 0 (at m2 (fx- i 33554432))))))
+
+  ;; Reads the packed ((vspaces+1) | col<<3) word for line i, defaulting to 1 (col=0, vspaces=0) when colv is nil.
+  (def- lb-col-at ((lb LineBuf) (i i64)) -> i64
+    (let ((cv (linebuf-colv lb)))
+      (cond
+        ((null cv) 1)
+        ((fx< i 33554432) (at cv i))
+        (t (let ((c2 (linebuf-colv2 lb))) (if (null c2) 1 (at c2 (fx- i 33554432))))))))
+
+  ;; Returns t when line i of lb is an empty non-lazy line (pos >= end and vspaces >= 0), avoiding LineView allocation.
+  (def- lb-empty-at? ((lb LineBuf) (i i64)) -> bool
+    (let* ((w (lb-meta-at lb i))
+           (pos (fxand w 134217727))
+           (e (fxshr w 27)))
+      (and (fx>= pos e)
+           (or (null (linebuf-colv lb)) (fx>= (fx- (fxand (lb-col-at lb i) 7) 1) 0)))))
+
+  ;; Materializes line i of lb as a LineView in O(1) flat i64-vec loads.
+  (def- lb-at ((lb LineBuf) (i i64)) -> LineView
+    (let* ((w (lb-meta-at lb i))
+           (pos (fxand w 134217727))
+           (e (fxshr w 27))
+           (cw (lb-col-at lb i))
+           (ex (linebuf-extra lb))
+           (s (if (and (not (null ex)) (has ex i)) (get ex i) (linebuf-src lb))))
+      (make-lineview s pos e (fxshr cw 3) (fx- (fxand cw 7) 1))))
+
+  ;; Replaces CRLF and CR with LF and NUL with U+FFFD in one O(N) pass, caching cr/nul SIMD positions.
+  (def- normalize-input-loop ((sb !strbuf) (s str) (i i64) (n i64) (cap i64) (cr i64) (nul i64)) -> !strbuf
     (if (fx>= i n)
       sb
-      (let* ((j (scan-norm-clean s i n))
+      (let* ((cr1 (if (and (fx>= cr 0) (fx< cr i)) (bytes-find-byte-in s i n 13) cr))
+             (nul1 (if (and (fx>= nul 0) (fx< nul i)) (bytes-find-byte-in s i n 0) nul))
+             (j (cond
+                  ((and (fx>= cr1 0) (fx>= nul1 0)) (if (fx< cr1 nul1) cr1 nul1))
+                  ((fx>= cr1 0) cr1)
+                  ((fx>= nul1 0) nul1)
+                  (t n)))
              ((sb !strbuf) (if (fx> j i) (sb-push-slice sb s i j cap) sb)))
-        (if (fx>= j n)
-          sb
-          (let ((c (byte s j)))
-            (if (fx= c 13)
-              (let ((nxt (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1))))
-                (normalize-input-loop (sb-push-byte sb 10 cap) s nxt n cap))
-              (normalize-input-loop (sb-push-str sb (encode-utf8-cp 65533) cap) s (fx+ j 1) n cap)))))))
+        (cond
+          ((fx>= j n) sb)
+          ((fx= (byte s j) 13)
+           (let ((nxt (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1))))
+             (normalize-input-loop (sb-push-byte sb 10 cap) s nxt n cap cr1 nul1)))
+          (t
+           (normalize-input-loop (sb-push-str sb (encode-utf8-cp 65533) cap) s (fx+ j 1) n cap cr1 nul1))))))
 
-  ;; Normalizes line endings to LF and replaces NUL bytes with U+FFFD (fast path avoids copying clean input).
+  ;; Normalizes line endings to LF and replaces NUL bytes with U+FFFD using SIMD search (zero-copy when clean).
   (def- normalize-input ((s str)) -> str
     (let* ((n (len s))
-           (first (scan-norm-clean s 0 n)))
-      (if (fx= first n)
+           (cr (bytes-find-byte-in s 0 n 13))
+           (nul (bytes-find-byte-in s 0 n 0)))
+      (if (and (fx< cr 0) (fx< nul 0))
         s
-        (strbuf-to-str (normalize-input-loop (strbuf-new n) s 0 n (hard-max-output-bytes))))))
+        (strbuf-to-str (normalize-input-loop (strbuf-new n) s 0 n (hard-max-output-bytes) cr nul)))))
 
-  ;; Splits normalized LF-delimited text into zero-copy LineViews sharing s in one linear pass.
-  (def- split-lines-loop ((s str) (i i64) (n i64) (acc (pvec LineView))) -> (pvec LineView)
+  ;; Counts LF-delimited lines in s[i..n) using SIMD bytes-find-byte-in.
+  (def- count-lines-loop ((s str) (i i64) (n i64) (cnt i64)) -> i64
     (if (fx>= i n)
-      acc
+      cnt
       (let ((nl (bytes-find-byte-in s i n 10)))
-        (if (fx< nl 0)
-          (pvec-push acc (make-lineview s i n 0 0))
-          (split-lines-loop s (fx+ nl 1) n (pvec-push acc (make-lineview s i nl 0 0)))))))
+        (if (fx< nl 0) (fx+ cnt 1) (count-lines-loop s (fx+ nl 1) n (fx+ cnt 1))))))
 
-  ;; Splits normalized input into LineViews (empty input yields an empty vector).
-  (def- split-lines ((s str)) -> (pvec LineView)
-    (split-lines-loop s 0 (len s) (pvec-empty)))
+  ;; Fills up to lim packed (pos | end<<27) entries into m starting from s[i..n), returning (m, next-s-pos).
+  (def- fill-lines-chunk ((s str) (i i64) (n i64) (idx i64) (lim i64) (m !i64-vec)) -> (tuple i64-vec i64)
+    (if (or (fx>= idx lim) (fx>= i n))
+      (vec m i)
+      (let* ((nl (bytes-find-byte-in s i n 10))
+             (e (if (fx< nl 0) n nl))
+             ((m !i64-vec) (put m idx (fxor i (fxshl e 27)))))
+        (if (fx< nl 0)
+          (vec m n)
+          (fill-lines-chunk s (fx+ nl 1) n (fx+ idx 1) lim m)))))
+
+  ;; Splits normalized input into a flat 1-word-per-line LineBuf supporting up to 67,108,864 lines (64 MiB).
+  (def- split-lines ((s str)) -> LineBuf
+    (let* ((n (len s))
+           (cnt (count-lines-loop s 0 n 0)))
+      (cond
+        ((fx= cnt 0) (make-linebuf s (i64-vec-make 0 0) nil nil nil nil 0))
+        ((fx<= cnt 33554432)
+         (let ((r1 (fill-lines-chunk s 0 n 0 cnt (i64-vec-make cnt 0))))
+           (make-linebuf s (at r1 0) nil nil nil nil cnt)))
+        (t
+         (let* ((r1 (fill-lines-chunk s 0 n 0 33554432 (i64-vec-make 33554432 0)))
+                (rem (fx- cnt 33554432))
+                (r2 (fill-lines-chunk s (at r1 1) n 0 rem (i64-vec-make rem 0))))
+           (make-linebuf s (at r1 0) (at r2 0) nil nil nil cnt))))))
+
+  ;; Fills packed (pos | end<<27) into m downward from idx to 0 from rev-lvs, returning (m, remaining rev-lvs).
+  (def- fill-lv-meta-rev ((rev-lvs (list LineView)) (idx i64) (m !i64-vec)) -> (tuple i64-vec (list LineView))
+    (if (or (fx< idx 0) (null rev-lvs))
+      (vec m rev-lvs)
+      (let* ((lv (car rev-lvs))
+             ((m !i64-vec) (put m idx (fxor (lineview-pos lv) (fxshl (lineview-end lv) 27)))))
+        (fill-lv-meta-rev (cdr rev-lvs) (fx- idx 1) m))))
+
+  ;; Fills packed ((vspaces+1) | col<<3) into c downward from idx to 0 from rev-lvs, returning (c, remaining rev-lvs).
+  (def- fill-lv-col-rev ((rev-lvs (list LineView)) (idx i64) (c !i64-vec)) -> (tuple i64-vec (list LineView))
+    (if (or (fx< idx 0) (null rev-lvs))
+      (vec c rev-lvs)
+      (let* ((lv (car rev-lvs))
+             ((c !i64-vec) (put c idx (fxor (fx+ (lineview-vspaces lv) 1) (fxshl (lineview-col lv) 3)))))
+        (fill-lv-col-rev (cdr rev-lvs) (fx- idx 1) c))))
+
+  ;; Collects any line whose string pointer differs from base-src into a sparse extra map (nil when all match).
+  (def- collect-extra-strs ((rev-lvs (list LineView)) (idx i64) (base-src str) (ex (? (map i64 str)))) -> (? (map i64 str))
+    (if (null rev-lvs)
+      ex
+      (let ((s (lineview-s (car rev-lvs))))
+        (if (eq s base-src)
+          (collect-extra-strs (cdr rev-lvs) (fx- idx 1) base-src ex)
+          (collect-extra-strs (cdr rev-lvs) (fx- idx 1) base-src (put (if (null ex) (map) ex) idx s))))))
+
+  ;; Materializes a reversed list of cnt LineViews into a flat packed LineBuf supporting up to 67,108,864 lines.
+  (def- lv-list->buf ((rev-lvs (list LineView)) (cnt i64)) -> LineBuf
+    (cond
+      ((or (fx<= cnt 0) (null rev-lvs)) (make-linebuf "" (i64-vec-make 0 0) nil nil nil nil 0))
+      ((fx<= cnt 33554432)
+       (let* ((base-src (lineview-s (car rev-lvs)))
+              (m1 (at (fill-lv-meta-rev rev-lvs (fx- cnt 1) (i64-vec-make cnt 0)) 0))
+              (c1 (at (fill-lv-col-rev rev-lvs (fx- cnt 1) (i64-vec-make cnt 1)) 0))
+              (ex (collect-extra-strs rev-lvs (fx- cnt 1) base-src nil)))
+         (make-linebuf base-src m1 nil c1 nil ex cnt)))
+      (t
+       (let* ((base-src (lineview-s (car rev-lvs)))
+              (rem (fx- cnt 33554432))
+              (mr2 (fill-lv-meta-rev rev-lvs (fx- rem 1) (i64-vec-make rem 0)))
+              (mr1 (fill-lv-meta-rev (at mr2 1) 33554431 (i64-vec-make 33554432 0)))
+              (cr2 (fill-lv-col-rev rev-lvs (fx- rem 1) (i64-vec-make rem 1)))
+              (cr1 (fill-lv-col-rev (at cr2 1) 33554431 (i64-vec-make 33554432 1)))
+              (ex (collect-extra-strs rev-lvs (fx- cnt 1) base-src nil)))
+         (make-linebuf base-src (at mr1 0) (at mr2 0) (at cr1 0) (at cr2 0) ex cnt)))))
 
   ;; True when a LineView contains only spaces and tabs.
   (def- lv-blank-p ((lv LineView)) -> bool
     (all-hws-p (lineview-s lv) (lineview-pos lv) (lineview-end lv)))
 
-  ;; Advances past leading spaces and tabs with 4-column tab stops, returning (indent-cols, trimmed-LineView).
-  (def- lv-after-indent-loop ((s str) (p i64) (n i64) (c i64) (base-col i64)) -> (tuple i64 LineView)
+  ;; Zero-alloc unboxed indent scan: advances past spaces/tabs with 4-col tab stops, returning (values indent pos col).
+  (def- lv-indent-loop ((s str) (p i64) (n i64) (c i64) (base-col i64)) -> (values i64 i64 i64)
     (if (fx>= p n)
-      (vec (fx- c base-col) (make-lineview s p n c 0))
+      (values (fx- c base-col) p c)
       (let ((b (byte s p)))
         (cond
-          ((fx= b 32) (lv-after-indent-loop s (fx+ p 1) n (fx+ c 1) base-col))
-          ((fx= b 9)
-           (let ((tw (fx- 4 (fxand c 3))))
-             (lv-after-indent-loop s (fx+ p 1) n (fx+ c tw) base-col)))
-          (t (vec (fx- c base-col) (make-lineview s p n c 0)))))))
+          ((fx= b 32) (lv-indent-loop s (fx+ p 1) n (fx+ c 1) base-col))
+          ((fx= b 9) (lv-indent-loop s (fx+ p 1) n (fx+ c (fx- 4 (fxand c 3))) base-col))
+          (t (values (fx- c base-col) p c))))))
+
+  ;; Zero-alloc indent inspection for lv with inline fast path when line has no leading spaces/tabs or virtual spaces.
+  (def- lv-indent-info ((lv LineView)) -> (values i64 i64 i64)
+    (let ((s (lineview-s lv))
+          (p (lineview-pos lv))
+          (e (lineview-end lv))
+          (base (lineview-col lv))
+          (vs (lineview-vspaces lv)))
+      (if (and (fx= vs 0)
+               (or (fx>= p e) (let ((b (byte s p))) (and (not (fx= b 32)) (not (fx= b 9))))))
+        (values 0 p base)
+        (lv-indent-loop s p e (fx+ base vs) base))))
 
   ;; Skips leading indentation on lv and returns (indent-columns, non-indented-LineView).
   (def- lv-after-indent ((lv LineView)) -> (tuple i64 LineView)
-    (let* ((s (lineview-s lv))
-           (base (lineview-col lv))
-           (c0 (fx+ base (lineview-vspaces lv))))
-      (lv-after-indent-loop s (lineview-pos lv) (lineview-end lv) c0 base)))
+    (bind (ind p c) (lv-indent-info lv)
+      (vec ind (make-lineview (lineview-s lv) p (lineview-end lv) c 0))))
 
   ;; Consumes up to k columns of leading whitespace from s[p..n), preserving partial tab remnants as vspaces.
   (def- lv-strip-cols-loop ((s str) (p i64) (n i64) (c i64) (k i64)) -> LineView
@@ -140,23 +254,19 @@
 
   ;; Parses an ATX heading (#..######) on lv, returning (level, trimmed-content) or nil.
   (def- try-atx-heading ((lv LineView)) -> (? (tuple i64 str))
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) 35)))
-        nil
-        (let* ((lvl (count-byte-run s p n 35))
-               (after (fx+ p lvl)))
-          (cond
-            ((or (fx< lvl 1) (fx> lvl 6)) nil)
-            ((or (fx= after n) (hws-p (byte s after)))
-             (let* ((lo (skip-hws-fwd s after n))
-                    (hi (strip-atx-closing s lo n)))
-               (vec lvl (sub s lo hi))))
-            (t nil))))))
+    (bind (ind p _c) (lv-indent-info lv)
+      (let ((s (lineview-s lv)) (n (lineview-end lv)))
+        (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) 35)))
+          nil
+          (let* ((lvl (count-byte-run s p n 35))
+                 (after (fx+ p lvl)))
+            (cond
+              ((or (fx< lvl 1) (fx> lvl 6)) nil)
+              ((or (fx= after n) (hws-p (byte s after)))
+               (let* ((lo (skip-hws-fwd s after n))
+                      (hi (strip-atx-closing s lo n)))
+                 (vec lvl (sub s lo hi))))
+              (t nil)))))))
 
   ;; Counts matching thematic-break characters in s[i..n), rejecting any non-space/non-matching byte.
   (def- count-hr-chars ((s str) (i i64) (n i64) (ch i64) (cnt i64)) -> i64
@@ -170,72 +280,55 @@
 
   ;; True when lv is a CommonMark thematic break (---, ***, or ___ with indent 0..3).
   (def- thematic-break-p ((lv LineView)) -> bool
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n))
-        nil
-        (let ((c (byte s p)))
-          (if (or (fx= c 45) (fx= c 42) (fx= c 95))
-            (fx>= (count-hr-chars s p n c 0) 3)
-            nil)))))
+    (bind (ind p _c) (lv-indent-info lv)
+      (let ((s (lineview-s lv)) (n (lineview-end lv)))
+        (if (or (fx> ind 3) (fx>= p n))
+          nil
+          (let ((c (byte s p)))
+            (if (or (fx= c 45) (fx= c 42) (fx= c 95))
+              (fx>= (count-hr-chars s p n c 0) 3)
+              nil))))))
 
   ;; Parses a Setext heading underline (=+ for level 1, -+ for level 2), returning 1, 2, or 0.
   (def- setext-underline-level ((lv LineView)) -> i64
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n))
-        0
-        (let ((c (byte s p)))
-          (if (or (fx= c 61) (fx= c 45))
-            (let ((run (count-byte-run s p n c)))
-              (if (and (fx>= run 1) (all-hws-p s (fx+ p run) n))
-                (if (fx= c 61) 1 2)
-                0))
-            0)))))
+    (bind (ind p _c) (lv-indent-info lv)
+      (let ((s (lineview-s lv)) (n (lineview-end lv)))
+        (if (or (fx> ind 3) (fx>= p n))
+          0
+          (let ((c (byte s p)))
+            (if (or (fx= c 61) (fx= c 45))
+              (let ((run (count-byte-run s p n c)))
+                (if (and (fx>= run 1) (all-hws-p s (fx+ p run) n))
+                  (if (fx= c 61) 1 2)
+                  0))
+              0))))))
 
   ;; True when lv is a valid closing fence matching fence-ch and having length >= min-len.
   (def- fence-close-p ((lv LineView) (fence-ch i64) (min-len i64)) -> bool
-    (let* ((ai (lv-after-indent lv))
-           (ind (at ai 0))
-           (rest (at ai 1))
-           (s (lineview-s rest))
-           (p (lineview-pos rest))
-           (n (lineview-end rest)))
-      (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) fence-ch)))
-        nil
-        (let ((flen (count-byte-run s p n fence-ch)))
-          (and (fx>= flen min-len) (all-hws-p s (fx+ p flen) n))))))
+    (bind (ind p _c) (lv-indent-info lv)
+      (let ((s (lineview-s lv)) (n (lineview-end lv)))
+        (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) fence-ch)))
+          nil
+          (let ((flen (count-byte-run s p n fence-ch)))
+            (and (fx>= flen min-len) (all-hws-p s (fx+ p flen) n)))))))
 
   ;; Strips one blockquote '>' marker (and optional single space/tab column) if indent <= 3, else nil.
   (def- lv-strip-bq ((lv LineView)) -> (? LineView)
     (if (fx< (lineview-vspaces lv) 0)
       nil
-      (let* ((ai (lv-after-indent lv))
-             (ind (at ai 0))
-             (rest (at ai 1))
-             (s (lineview-s rest))
-             (p (lineview-pos rest))
-             (n (lineview-end rest))
-             (c (lineview-col rest)))
-        (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) 62)))
-          nil
-          (let ((p1 (fx+ p 1))
-                (c1 (fx+ c 1)))
-            (cond
-              ((fx>= p1 n) (make-lineview s p1 n c1 0))
-              ((fx= (byte s p1) 32) (make-lineview s (fx+ p1 1) n (fx+ c1 1) 0))
-              ((fx= (byte s p1) 9)
-               (let ((tw (fx- 4 (fxand c1 3))))
-                 (make-lineview s (fx+ p1 1) n (fx+ c1 1) (fx- tw 1))))
-              (t (make-lineview s p1 n c1 0))))))))
+      (bind (ind p c) (lv-indent-info lv)
+        (let ((s (lineview-s lv)) (n (lineview-end lv)))
+          (if (or (fx> ind 3) (fx>= p n) (not (fx= (byte s p) 62)))
+            nil
+            (let ((p1 (fx+ p 1))
+                  (c1 (fx+ c 1)))
+              (cond
+                ((fx>= p1 n) (make-lineview s p1 n c1 0))
+                ((fx= (byte s p1) 32) (make-lineview s (fx+ p1 1) n (fx+ c1 1) 0))
+                ((fx= (byte s p1) 9)
+                 (let ((tw (fx- 4 (fxand c1 3))))
+                   (make-lineview s (fx+ p1 1) n (fx+ c1 1) (fx- tw 1))))
+                (t (make-lineview s p1 n c1 0)))))))))
 
   ;; Scans up to 9 decimal digits for an ordered list marker, returning (end-pos, digit-count, value).
   (def- scan-ol-digits ((s str) (i i64) (n i64) (cnt i64) (acc i64)) -> (tuple i64 i64 i64)
@@ -246,38 +339,33 @@
   ;; Computes a list item's content indentation and first inner LineView after the marker.
   (def- build-list-marker ((ordered bool) (start i64) (delim i64) (s str) (after-p i64) (end-p i64) (after-c i64) (base-col i64))
     -> ListMarker
-    (let* ((post (make-lineview s after-p end-p after-c 0))
-           (ai (lv-after-indent post))
-           (sp (at ai 0))
-           (rem (at ai 1))
-           (empty-p (fx>= (lineview-pos rem) end-p))
-           (used-sp (cond
-                      (empty-p 1)
-                      ((fx>= sp 5) 1)
-                      (t sp)))
-           (content-col (fx+ (fx- after-c base-col) used-sp))
-           (first-lv (if empty-p
-                       (make-lineview "" 0 0 (fx+ base-col content-col) 0)
-                       (lv-strip-cols post used-sp))))
-      (make-listmarker ordered start delim content-col first-lv empty-p)))
+    (bind (sp rem-p _rem-c) (lv-indent-loop s after-p end-p after-c after-c)
+      (let* ((empty-p (fx>= rem-p end-p))
+             (used-sp (cond (empty-p 1) ((fx>= sp 5) 1) (t sp)))
+             (content-col (fx+ (fx- after-c base-col) used-sp))
+             (first-lv (if empty-p
+                         (make-lineview "" 0 0 (fx+ base-col content-col) 0)
+                         (lv-strip-cols-loop s after-p end-p after-c used-sp))))
+        (make-listmarker ordered start delim content-col first-lv empty-p))))
 
   ;; Parses an unordered (-, *, +) or ordered (1., 1)) list marker on lv, returning ListMarker or nil.
   (def- try-list-marker ((lv LineView)) -> (? ListMarker)
-    (if (thematic-break-p lv)
-      nil
-      (let* ((ai (lv-after-indent lv))
-             (ind (at ai 0))
-             (rest (at ai 1))
-             (s (lineview-s rest))
-             (p (lineview-pos rest))
-             (n (lineview-end rest))
-             (c (lineview-col rest))
-             (base-col (lineview-col lv)))
+    (bind (ind p c) (lv-indent-info lv)
+      (let ((s (lineview-s lv))
+            (n (lineview-end lv))
+            (base-col (lineview-col lv)))
         (if (or (fx> ind 3) (fx>= p n))
           nil
           (let ((ch (byte s p)))
             (cond
-              ((or (fx= ch 45) (fx= ch 42) (fx= ch 43))
+              ((or (fx= ch 45) (fx= ch 42))
+               (if (fx>= (count-hr-chars s p n ch 0) 3)
+                 nil
+                 (let ((p1 (fx+ p 1)))
+                   (if (or (fx>= p1 n) (hws-p (byte s p1)))
+                     (build-list-marker nil 1 ch s p1 n (fx+ c 1) base-col)
+                     nil))))
+              ((fx= ch 43)
                (let ((p1 (fx+ p 1)))
                  (if (or (fx>= p1 n) (hws-p (byte s p1)))
                    (build-list-marker nil 1 ch s p1 n (fx+ c 1) base-col)
@@ -326,18 +414,32 @@
       (count-preceding-bs s lo (fx- idx 1) (fx+ acc 1))
       acc))
 
+  ;; Fast zero-strbuf GFM table splitter when row contains no backslash-escaped pipes.
+  (def- split-table-fast ((s str) (i i64) (end i64) (acc (list str))) -> (list str)
+    (let ((p (bytes-find-byte-in s i end 124)))
+      (if (fx< p 0)
+        (let* ((lo (skip-hws-fwd s i end)) (hi (skip-hws-bwd s lo end)))
+          (reverse (cons (sub s lo hi) acc)))
+        (let* ((lo (skip-hws-fwd s i p)) (hi (skip-hws-bwd s lo p)))
+          (split-table-fast s (fx+ p 1) end (cons (sub s lo hi) acc))))))
+
+  ;; Splits a GFM table row slice raw[rlo..rhi) into trimmed cells without copying the row string first.
+  (def- split-table-cells-range ((raw str) (rlo i64) (rhi i64)) -> (list str)
+    (let* ((tlo (skip-hws-fwd raw rlo rhi))
+           (thi (skip-hws-bwd raw tlo rhi))
+           (lo (if (and (fx< tlo thi) (fx= (byte raw tlo) 124)) (fx+ tlo 1) tlo))
+           (hi (if (and (fx> thi lo) (fx= (byte raw (fx- thi 1)) 124)
+                        (fx= (count-preceding-bs raw lo (fx- thi 1) 0) 0))
+                 (fx- thi 1)
+                 thi)))
+      (cond
+        ((fx>= lo hi) nil)
+        ((fx< (bytes-find-byte-in raw lo hi 92) 0) (split-table-fast raw lo hi nil))
+        (t (split-table-cells-loop raw lo hi (strbuf-new 32) nil)))))
+
   ;; Splits a GFM table row string into trimmed cells, stripping optional outer leading and trailing pipes.
   (def- split-table-cells ((raw str)) -> (list str)
-    (let* ((s (trim-hws raw))
-           (n (len s))
-           (lo (if (and (fx> n 0) (fx= (byte s 0) 124)) 1 0))
-           (hi (if (and (fx> n lo) (fx= (byte s (fx- n 1)) 124)
-                        (fx= (count-preceding-bs s lo (fx- n 1) 0) 0))
-                 (fx- n 1)
-                 n)))
-      (if (fx>= lo hi)
-        nil
-        (split-table-cells-loop s lo hi (strbuf-new 32) nil))))
+    (split-table-cells-range raw 0 (len raw)))
 
   ;; True when every byte in s[lo..hi) is '-'.
   (def- all-dash-p ((s str) (lo i64) (hi i64)) -> bool
@@ -353,34 +455,57 @@
       ((null cells) (pad-table-row nil (fx- cols 1) (cons "" acc)))
       (t (pad-table-row (cdr cells) (fx- cols 1) (cons (car cells) acc)))))
 
-  ;; Collects fenced code block body lines until matching close fence or end; the flag is t when no close fence
-  ;; was found, so the block ran to end and took every trailing blank line of its container.
-  (def- collect-fenced-code ((lines (pvec LineView)) (i i64) (end i64)
+  ;; Appends a LineView's virtual spaces and underlying slice directly onto sb without allocating an intermediate string.
+  (def- lv-push-to-sb! ((sb !strbuf) (lv LineView)) -> !strbuf
+    (let* ((vs (lineview-vspaces lv))
+           ((sb1 !strbuf)
+            (cond
+              ((fx<= vs 0) sb)
+              ((fx= vs 1) (strbuf-push-byte! sb 32))
+              ((fx= vs 2) (strbuf-push-str! sb "  "))
+              (t (strbuf-push-str! sb "   ")))))
+      (strbuf-push-slice! sb1 (lineview-s lv) (lineview-pos lv) (lineview-end lv))))
+
+  ;; Collects fenced code block body lines directly from packed LineBuf metadata without LineView allocations;
+  ;; the third tuple element is t when no closing fence was found before end.
+  (def- collect-fenced-code ((lines LineBuf) (i i64) (end i64)
                              (fch i64) (flen i64) (findent i64) (sb !strbuf)) -> (tuple i64 str bool)
     (if (fx>= i end)
       (vec i (strbuf-to-str sb) t)
-      (let ((lv (pvec-ref lines i)))
-        (if (fence-close-p lv fch flen)
-          (vec (fx+ i 1) (strbuf-to-str sb) nil)
-          (let* ((stripped (lv-strip-cols lv findent))
-                 ((sb !strbuf) (strbuf-push-str! sb (lv-to-str stripped)))
-                 ((sb !strbuf) (strbuf-push-byte! sb 10)))
-            (collect-fenced-code lines (fx+ i 1) end fch flen findent sb))))))
+      (let* ((w (lb-meta-at lines i))
+             (pos (fxand w 134217727))
+             (e (fxshr w 27))
+             (cw (lb-col-at lines i))
+             (col (fxshr cw 3))
+             (vs (fx- (fxand cw 7) 1))
+             (ex (linebuf-extra lines))
+             (s (if (and (not (null ex)) (has ex i)) (get ex i) (linebuf-src lines))))
+        (if (and (fx= findent 0) (fx= vs 0) (or (fx>= pos e) (let ((c0 (byte s pos))) (and (not (fx= c0 fch)) (not (fx= c0 32)) (not (fx= c0 9))))))
+          (collect-fenced-code lines (fx+ i 1) end fch flen findent
+                               (strbuf-push-byte! (strbuf-push-slice! sb s pos e) 10))
+          (let ((lv (make-lineview s pos e col vs)))
+            (if (fence-close-p lv fch flen)
+              (vec (fx+ i 1) (strbuf-to-str sb) nil)
+              (let* ((stripped (if (fx= findent 0) lv (lv-strip-cols lv findent)))
+                     ((sb !strbuf) (lv-push-to-sb! sb stripped))
+                     ((sb !strbuf) (strbuf-push-byte! sb 10)))
+                (collect-fenced-code lines (fx+ i 1) end fch flen findent sb))))))))
 
   ;; Collects indented code block lines (>= 4 columns or blank), dropping trailing blank lines.
-  (def- collect-indented-code ((lines (pvec LineView)) (i i64) (end i64)
+  (def- collect-indented-code ((lines LineBuf) (i i64) (end i64)
                                (acc (list str)) (pending-blanks (list str))) -> (tuple i64 str)
     (if (fx>= i end)
       (vec i (join-code-lines acc))
-      (let ((lv (pvec-ref lines i)))
-        (if (lv-blank-p lv)
-          (let ((stripped (lv-to-str (lv-strip-cols lv 4))))
-            (collect-indented-code lines (fx+ i 1) end acc (cons stripped pending-blanks)))
-          (let ((ai (lv-after-indent lv)))
-            (if (fx>= (at ai 0) 4)
-              (let ((stripped (lv-to-str (lv-strip-cols lv 4))))
-                (collect-indented-code lines (fx+ i 1) end (cons stripped (append pending-blanks acc)) nil))
-              (vec i (join-code-lines acc))))))))
+      (let ((lv (lb-at lines i)))
+        (bind (ind p _c) (lv-indent-info lv)
+          (cond
+            ((fx>= p (lineview-end lv))
+             (let ((stripped (lv-to-str (lv-strip-cols lv 4))))
+               (collect-indented-code lines (fx+ i 1) end acc (cons stripped pending-blanks))))
+            ((fx>= ind 4)
+             (let ((stripped (lv-to-str (lv-strip-cols lv 4))))
+               (collect-indented-code lines (fx+ i 1) end (cons stripped (append pending-blanks acc)) nil)))
+            (t (vec i (join-code-lines acc))))))))
 
   ;; Joins reversed indented code lines with trailing newlines (empty list yields "").
   (def- join-code-lines ((rev-lines (list str))) -> str
@@ -394,24 +519,20 @@
   (def- table-delim-possible-p ((lv LineView)) -> bool
     (if (lv-lazy-chunk-p lv)
       nil
-      (let* ((ai (lv-after-indent lv))
-             (ind (at ai 0))
-             (rest (at ai 1))
-             (s (lineview-s rest))
-             (p (lineview-pos rest)))
-        (if (or (fx> ind 3) (fx>= p (lineview-end rest)))
+      (bind (ind p _c) (lv-indent-info lv)
+        (if (or (fx> ind 3) (fx>= p (lineview-end lv)))
           nil
-          (let ((c (byte s p)))
+          (let ((c (byte (lineview-s lv) p)))
             (or (fx= c 124) (fx= c 45) (fx= c 58)))))))
 
   ;; Skips forward over consecutive blank lines, returning the first non-blank line index or end.
-  (def- skip-blank-lines ((lines (pvec LineView)) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (lv-blank-p (pvec-ref lines i)))
+  (def- skip-blank-lines ((lines LineBuf) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (lv-blank-p (lb-at lines i)))
       (skip-blank-lines lines (fx+ i 1) end)
       i))
 
-  ;; Appends count blank LineViews onto acc.
-  (def- push-blank-lvs ((acc (pvec LineView)) (cnt i64)) -> (pvec LineView)
+  ;; Prepends count blank LineViews onto reversed list acc.
+  (def- push-blank-lvs ((acc (list LineView)) (cnt i64)) -> (list LineView)
     (if (fx<= cnt 0)
       acc
-      (push-blank-lvs (pvec-push acc (make-lineview "" 0 0 0 0)) (fx- cnt 1)))))
+      (push-blank-lvs (cons (make-lineview "" 0 0 0 0) acc) (fx- cnt 1)))))

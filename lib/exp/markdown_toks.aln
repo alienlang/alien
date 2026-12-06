@@ -1,11 +1,11 @@
-;; Markdown inline token types and the pending-text commit helpers of the Stage A inline scanner.
-;; The scanner writes literal text into one pending buffer instead of a token per special byte, and gives an open
-;; bracket its own placeholder token only when that text is committed while the bracket can still match.
+;; Markdown inline token types and zero-pvec pending-text commit helpers of the Stage A inline scanner.
+;; Tokens accumulate in a reversed (list InlineTok) with a length counter and a sparse patch map used only when a
+;; previously committed open bracket is converted into a link/image opener (eliminating all pvec-push churn).
 (module exp.markdown_toks
   (export InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen ITokLinkClose ITokImgOpen
     ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-tok-idx brkentry-raw-start brkentry-is-image
-    brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit drop-dead-brks rebuild
-    scan-next-of)
+    brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks
+    drop-dead-brks rebuild scan-next-of)
 
   ;; Builds the call (head arg ...) from (name default) specs in argument order, where each (name value) override
   ;; replaces that argument; used for self-calls that change only a few loop arguments.
@@ -36,7 +36,7 @@
     (ITokSimpleLink (url str) (title str) (label str)))
 
   ;; Open bracket frame pushed on '[' or '![' for O(1) link/image matching and link deactivation. tok-idx >= 0 is the
-  ;; index of its committed placeholder token; a pending bracket stores -1 - (offset of its text in the pending buffer).
+  ;; 0-based forward index of its committed placeholder token; a pending bracket stores -1 - (offset in pending buffer).
   (struct BrkEntry (tok-idx i64) (raw-start i64) (is-image bool) (id i64))
 
   ;; Number of ASCII spaces ending s[lo, i).
@@ -59,14 +59,12 @@
       ((and (fx= (byte s i) 93) (unescaped-p s i)) nil)
       (t (near-open-p s (fx- i 1) lo))))
 
-  ;; True when the ']' at q could close a link or image: it is followed by '(' or '[', or references exist and a
-  ;; '[' within the 999-byte label limit precedes it with no unescaped ']' between (a shortcut reference).
+  ;; True when the ']' at q could close a link or image: followed by '(' or '[', or references exist with near '['.
   (def- closer-p ((s str) (q i64) (n i64) (refs? bool)) -> bool
     (let ((nx (if (fx< (fx+ q 1) n) (byte s (fx+ q 1)) 0)))
       (or (fx= nx 40) (fx= nx 91) (and refs? (near-open-p s (fx- q 1) (fx- q 1000))))))
 
-  ;; (unescaped ']' bytes . those that could close a link) from the ']' at q (-1: none) on, packed as a pair. These
-  ;; bound the pops and the matches the scanner can still see, since it only meets ']' bytes counted here.
+  ;; (unescaped ']' bytes . those that could close a link) from the ']' at q (-1: none) on, packed as a pair.
   (def- count-closers ((s str) (q i64) (n i64) (refs? bool) (pops i64) (closers i64)) -> (pair i64 i64)
     (cond
       ((fx< q 0) (cons pops closers))
@@ -83,60 +81,79 @@
   (def- text-tok ((ps str) (cur i64) (end i64)) -> InlineTok
     (ITokText (if (and (fx= cur 0) (fx= end (len ps))) ps (sub ps cur end))))
 
-  ;; Splits the pending entries off the top of brks: returns (pending oldest-first, committed rest).
-  (def- pend-split ((brks (list BrkEntry)) (acc (list BrkEntry))) -> (tuple (list BrkEntry) (list BrkEntry))
+  ;; Splits the pending entries off the top of brks: returns (values pending-oldest-first committed-rest).
+  (def- pend-split ((brks (list BrkEntry)) (acc (list BrkEntry))) -> (values (list BrkEntry) (list BrkEntry))
     (if (and (pairp brks) (fx< (brkentry-tok-idx (car brks)) 0))
       (pend-split (cdr brks) (cons (car brks) acc))
-      (vec acc brks)))
+      (values acc brks)))
 
-  ;; Appends ps[cur, end) to toks as text tokens, splitting out a placeholder for each pending entry (oldest first,
-  ;; pending offsets counted from base) and consing its committed form onto done; returns (toks, done).
-  (def- pend-emit ((ps str) (base i64) (cur i64) (end i64) (pend-es (list BrkEntry)) (toks (pvec InlineTok))
-                   (done (list BrkEntry))) -> (tuple (pvec InlineTok) (list BrkEntry))
+  ;; Prepends text and placeholder tokens for pending entries (oldest first) onto reversed toks; returns (values toks tlen done).
+  (def- pend-emit ((ps str) (base i64) (cur i64) (end i64) (pend-es (list BrkEntry)) (toks (list InlineTok))
+                   (tlen i64) (done (list BrkEntry))) -> (values (list InlineTok) i64 (list BrkEntry))
     (if (null pend-es)
-      (vec (if (fx< cur end) (pvec-push toks (text-tok ps cur end)) toks) done)
+      (if (fx< cur end)
+        (values (cons (text-tok ps cur end) toks) (fx+ tlen 1) done)
+        (values toks tlen done))
       (let* ((e (car pend-es))
              (img (brkentry-is-image e))
              (at-pos (fx+ base (fx- -1 (brkentry-tok-idx e))))
-             (t1 (if (fx< cur at-pos) (pvec-push toks (text-tok ps cur at-pos)) toks)))
-        (pend-emit ps base (fx+ at-pos (if img 2 1)) end (cdr pend-es) (pvec-push t1 (ITokText (if img "![" "[")))
-                   (cons (make-brkentry (pvec-len t1) (brkentry-raw-start e) img (brkentry-id e)) done)))))
+             (has-pre (fx< cur at-pos))
+             (t1 (if has-pre (cons (text-tok ps cur at-pos) toks) toks))
+             (l1 (if has-pre (fx+ tlen 1) tlen)))
+        (pend-emit ps base (fx+ at-pos (if img 2 1)) end (cdr pend-es)
+                   (cons (ITokText (if img "![" "[")) t1) (fx+ l1 1)
+                   (cons (make-brkentry l1 (brkentry-raw-start e) img (brkentry-id e)) done)))))
 
-  ;; Commits the pending text ps[base, end) to toks, with a placeholder token for each pending bracket still on brks;
-  ;; returns (toks, brks with those brackets committed).
-  (def- pend-commit ((toks (pvec InlineTok)) (ps str) (base i64) (end i64) (brks (list BrkEntry)))
-    -> (tuple (pvec InlineTok) (list BrkEntry))
-    (let ((sp (pend-split brks nil)))
-      (pend-emit ps base base end (at sp 0) toks (at sp 1))))
+  ;; Commits pending text ps[base, end) onto reversed toks with placeholders for pending brackets.
+  (def- pend-commit ((toks (list InlineTok)) (tlen i64) (ps str) (base i64) (end i64) (brks (list BrkEntry)))
+    -> (values (list InlineTok) i64 (list BrkEntry))
+    (bind (pends rest) (pend-split brks nil)
+      (pend-emit ps base base end pends toks tlen rest)))
 
-  ;; Opens bracket brk (popped from brks, leaving rest) as a link or image over the pending text ps[base, end): commits
-  ;; the text before it, then the opener and the text after it; returns (toks, rest committed). The caller appends
-  ;; the closer.
-  (def- close-commit ((toks (pvec InlineTok)) (ps str) (base i64) (end i64) (brk BrkEntry) (rest (list BrkEntry))
-                      (url str) (title str)) -> (tuple (pvec InlineTok) (list BrkEntry))
+  ;; Opens bracket brk as a link/image over pending text ps[base, end), returning (values toks tlen patches rest).
+  (def- close-commit ((toks (list InlineTok)) (tlen i64) (patches (? (map i64 InlineTok))) (ps str) (base i64) (end i64)
+                      (brk BrkEntry) (rest (list BrkEntry)) (url str) (title str)) -> (values (list InlineTok) i64 (? (map i64 InlineTok)) (list BrkEntry))
     (let* ((img (brkentry-is-image brk))
            (idx (brkentry-tok-idx brk))
            (open (if img (ITokImgOpen url title) (ITokLinkOpen url title))))
       (if (fx>= idx 0)
-        (let ((t1 (if (fx< base end) (pvec-push toks (text-tok ps base end)) toks)))
-          (vec (pvec-set t1 idx open) rest))
+        (let ((p2 (put (if (null patches) (map) patches) idx open)))
+          (if (fx< base end)
+            (values (cons (text-tok ps base end) toks) (fx+ tlen 1) p2 rest)
+            (values toks tlen p2 rest)))
         (let* ((at-pos (fx+ base (fx- -1 idx)))
-               (body (fx+ at-pos (if img 2 1)))
-               (cm (if (pending-p rest) (pend-commit toks ps base at-pos rest) nil))
-               (t0 (cond
-                     ((not (null cm)) (at cm 0))
-                     ((fx< base at-pos) (pvec-push toks (text-tok ps base at-pos)))
-                     (t toks)))
-               (t1 (pvec-push t0 open)))
-          (vec (if (fx< body end) (pvec-push t1 (text-tok ps body end)) t1) (if (null cm) rest (at cm 1)))))))
+               (body (fx+ at-pos (if img 2 1))))
+          (bind (t0 l0 r0)
+            (cond
+              ((pending-p rest) (pend-commit toks tlen ps base at-pos rest))
+              ((fx< base at-pos)
+               (values (cons (text-tok ps base at-pos) toks) (fx+ tlen 1) rest))
+              (t (values toks tlen rest)))
+            (let ((t1 (cons open t0))
+                  (l1 (fx+ l0 1)))
+              (if (fx< body end)
+                (values (cons (text-tok ps body end) t1) (fx+ l1 1) patches r0)
+                (values t1 l1 patches r0))))))))
+
+  ;; Reverses rev-toks into forward order in one pass, substituting sparse link/image opener patches when non-empty.
+  (def- rev-apply-loop ((rev-toks (list InlineTok)) (idx i64) (patches (map i64 InlineTok))
+                        (acc (list InlineTok))) -> (list InlineTok)
+    (if (null rev-toks)
+      acc
+      (let ((tk (if (has patches idx) (get patches idx) (car rev-toks))))
+        (rev-apply-loop (cdr rev-toks) (fx- idx 1) patches (cons tk acc)))))
+
+  ;; Converts reversed Stage A token list and optional sparse patch map into a forward (list InlineTok).
+  (def- rev-apply-toks ((rev-toks (list InlineTok)) (tlen i64) (patches (? (map i64 InlineTok)))) -> (list InlineTok)
+    (if (null patches)
+      (reverse rev-toks)
+      (rev-apply-loop rev-toks (fx- tlen 1) patches nil)))
 
   ;; Keeps the newest k entries of brks: an entry deeper than the number of ']' bytes left can never be popped.
   (def- drop-dead-brks ((brks (list BrkEntry)) (k i64) (acc (list BrkEntry))) -> (list BrkEntry)
     (if (or (fx<= k 0) (null brks)) (reverse acc) (drop-dead-brks (cdr brks) (fx- k 1) (cons (car brks) acc))))
 
-  ;; Self-call (head ...) of the inline scanner with the named scanner state overridden. The pending text is pend
-  ;; followed by s[plo, phi): (slice a b) appends s[a, b), growing that slice when contiguous, and (text x) appends
-  ;; the string x; (push tok) passes the non-text token tok to the next iteration, which commits the pending text first.
+  ;; Self-call (head ...) of the inline scanner with the named scanner state overridden.
   (defmacro scan-next-of (head &rest overrides)
     (let* ((one (lambda (o)
                   (let ((k (car o)) (a (car (cdr o))) (b (car (cdr (cdr o)))))
@@ -155,6 +172,6 @@
            (ovs (lambda (self xs) (if (null xs) nil (append (one (car xs)) (self self (cdr xs)))))))
       (append (list 'rebuild head (ovs ovs overrides))
               '((s s) (pos pos) (n n) (bt-map bt-map) (last-rp last-rp) (last-gt last-gt) (refs refs) (toks toks)
-                (brks brks) (next-id next-id) (deact-up-to deact-up-to) (dcnt dcnt) (has-open has-open)
-                (last-rk last-rk) (last-rv last-rv) (rb-left rb-left) (lk-left lk-left) (bdepth bdepth)
-                (last-sp last-sp) (plo plo) (phi phi) (pend pend) (tok nil))))))
+                (tlen tlen) (patches patches) (brks brks) (next-id next-id) (deact-up-to deact-up-to) (dcnt dcnt)
+                (has-open has-open) (last-rk last-rk) (last-rv last-rv) (rb-left rb-left) (lk-left lk-left)
+                (bdepth bdepth) (last-sp last-sp) (plo plo) (phi phi) (pend pend) (tok nil))))))
