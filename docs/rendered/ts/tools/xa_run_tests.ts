@@ -2714,7 +2714,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "bench/pathfind/driver.aln",
     "bench/pathfind/run.aln",
     "bench/cas/run.aln",
-    "bench/cas/bench_cas.aln"
+    "bench/cas/bench_cas.aln",
+    "bench/dsp/run.aln",
+    "bench/dsp/alien_arm.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2924,7 +2926,10 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_cas_test.aln",
     "tests/exp_cas_hostile_test.aln",
     "tests/exp_cas_oracle_test.aln",
-    "tests/exp_cas_regress_test.aln"
+    "tests/exp_cas_regress_test.aln",
+    "tests/exp_dsp_test.aln",
+    "tests/exp_dsp_hostile_test.aln",
+    "tests/exp_dsp_oracle_test.aln"
   ];
   return append(
     srcFs,
@@ -3074,7 +3079,8 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-raytrace-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), envS, wd, null),
     xrtCmdJob("exp-vision-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["vision"]), envS, wd, null),
     xrtCmdJob("exp-pathfind-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pathfind"]), envS, wd, null),
-    xrtCmdJob("exp-cas-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cas"]), envS, wd, null)
+    xrtCmdJob("exp-cas-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cas"]), envS, wd, null),
+    xrtCmdJob("exp-dsp-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["dsp"]), envS, wd, null)
   ];
 }
 
