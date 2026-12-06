@@ -17,7 +17,7 @@
   (export RtSession rtsession-p rtsession-backend rtsession-dir
           rtsession-shm-handle rtsession-shm-cap rtsession-has-cpu-fused
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
-          rt-enable-fast-ipc! rt-fast-raw-rpc!
+          rt-enable-fast-ipc! rt-fast-raw-rpc! rt-rpc-pair-i64
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-reset-peak rt-sync rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
@@ -1803,7 +1803,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Sends an RPC returning two space-separated handles and returns (ok . (cons h1 h2)).
-  (def- rt-rpc-pair-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
+  (def rt-rpc-pair-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
     (let ((r (parse-batch-handles (rt-rpc sess cmd))))
       (cond
         ((eq (car r) 'err) r)

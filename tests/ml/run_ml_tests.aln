@@ -1654,6 +1654,24 @@
       (run-serve-gpu-modes repo-dir alien args (cdr modes)
         (run-marker-check repo-dir (cat "m13_serve_gpu_test " (mode-label m)) argv env "M13_SERVE_GPU_PASSED" tally)))))
 
+
+;; Give the parent a disabled graph environment so live runs prove the test enables capture itself.
+(def- run-fp8-recsys ((repo-dir str) (alien str) (marker str) (modes (list any)) (env (list any)) (tally (list i64)))
+  -> (list i64) (!io !exec)
+  (run-modes-entry-env repo-dir alien "m13_fp8_recsys_test" "tests/ml/m13_fp8_recsys_test.aln"
+    nil "xa-cli-main" marker modes (cons (cons "ALIEN_ML_PLAN_CGRAPH" "0") env) tally))
+
+;; Runs the FP8 gate after the source-tree freshness lint. Live CUDA is opt-in.
+(def- run-fp8 ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
+  (let ((fresh (run-modes repo-dir alien "m12_rt_daemon_freshness_test" "tests/ml/m12_rt_daemon_freshness_test.aln"
+                 nil "M12_RT_DAEMON_FRESHNESS_OK" (list 'o1) tally)))
+    (if (fx= (at fresh 1) (at tally 1))
+      (run-marker-check repo-dir "FP8 benchmark block isolation and p95"
+        (list "build/alien-run" "--lib-dir" "lib" "bench/ml/bench_fp8_recsys.aln" "--" "--self-test")
+        nil "M13_FP8_BENCH_TEST_PASSED"
+        (run-fp8-recsys repo-dir alien "M13_FP8_RECSYS_PASSED" (ml-modes) nil fresh))
+      fresh)))
+
 (def- run-m13 ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
   -> (list i64) (!io !fs !fs-ro !exec !try)
   (let ((venv (verify-env-pairs)))
@@ -1680,6 +1698,7 @@
         (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0"))
         (ml-modes))
       (run-gpu-plan-perf-spoof repo-dir alien tmp-dir)
+      (run-fp8 repo-dir alien)
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
@@ -1730,15 +1749,17 @@
 ;; Dispatches section to run-section plus the M13 and M14 suites when selected directly or via all.
 (def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
   -> (list i64) (!io !fs !fs-ro !exec !try)
-  (let* ((t0 (if (or (equal section "m13") (equal section "m14"))
-               (tally-init)
-               (run-section repo-dir alien tmp-dir section)))
-         (t1 (if (or (equal section "m13") (equal section "all"))
-               (run-m13 repo-dir alien tmp-dir t0)
-               t0)))
-    (if (or (equal section "m14") (equal section "all"))
-      (run-m14 repo-dir alien tmp-dir t1)
-      t1)))
+  (if (equal section "fp8")
+    (run-fp8 repo-dir alien (tally-init))
+    (let* ((t0 (if (or (equal section "m13") (equal section "m14"))
+                 (tally-init)
+                 (run-section repo-dir alien tmp-dir section)))
+           (t1 (if (or (equal section "m13") (equal section "all"))
+                 (run-m13 repo-dir alien tmp-dir t0)
+                 t0)))
+      (if (or (equal section "m14") (equal section "all"))
+        (run-m14 repo-dir alien tmp-dir t1)
+        t1))))
 
 ;; RecSys serving, out-of-core TBE, columnar streaming and bug/perf-hunt regression suites, run like m12-cpu-tests
 ;; (name entry marker needs flags; run-m12-tests): every one builds or reuses alien-ml-rt, so a host without a C compiler
@@ -1769,7 +1790,9 @@
            (append (physical-gpu-env)
                    (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1") (cons "ALIEN_ML_SKIP_GPU" "0")))
            (list 'o1))
-         (run-serve-gpu-modes repo-dir alien "--require-gpu --skip-mock" (list 'o1)))))
+         (run-serve-gpu-modes repo-dir alien "--require-gpu --skip-mock" (list 'o1))
+         (run-fp8-recsys repo-dir alien "M13_FP8_CUDA_GRAPH_PASSED" (list 'o1)
+           (cons (cons "ALIEN_ML_FP8_GPU" "1") (physical-gpu-env))))))
     ((equal section "m8_llama")
      (run-modes-entry repo-dir alien "m8_llama_test" "tests/ml/m8_llama_test.aln"
        nil "xa-cli-main" "M8_LLAMA_ALL_PASSED" (ml-modes) (tally-init)))
@@ -1871,11 +1894,11 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|cli|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|fp8|cli|verify [--cert <path>]|cuda]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "cli" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "fp8" "cli" "cuda")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
@@ -1909,6 +1932,7 @@
          (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu)")
          (print "  m13       Static-plan, scale smoke, PyTorch/FX import, FFI, Lean 4 proofs, T12 types, A100 parity")
          (print "  m14       GAP-1..6 (quant MMA, BSHD/cuBLASLt, decode GEMV, CPU BF16 packs, A100 train, multi-GPU/DLPack)")
+         (print "  fp8       E4M3FN codec, PTX certification, and RecSys runtime tests (CUDA opt-in)")
          0))
       ((eq kind 'err)
        (progn

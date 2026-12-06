@@ -298,7 +298,7 @@ RT_FFI_API int32_t alien_ml_ffi_paged_attn_step(RtFfiState *st, const uint64_t *
                                           int64_t batch, int64_t n_heads, int64_t n_kv_heads, int64_t max_blocks,
                                           int32_t causal, double scale, uint64_t *out_h);
 
-/* Quantized GEMM step C = A @ dequant(QW, S)^T (QGEMM) for mode "q8_0", "q8_vnni" or "q4_g<group>". */
+/* Quantized GEMM step C = A @ dequant(QW, S)^T (QGEMM), including weight-only "fp8". */
 RT_FFI_API int32_t alien_ml_ffi_qgemm_step(RtFfiState *st, const char *mode, uint64_t a, uint64_t qw, uint64_t s,
                                      int64_t m, int64_t n, int64_t k, uint64_t *out_h);
 
