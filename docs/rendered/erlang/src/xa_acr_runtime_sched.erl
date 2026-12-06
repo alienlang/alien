@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_rt_sched_routines/0]).
 
@@ -3366,8 +3366,315 @@ xa_acr_rt_sched_vdso_clock() ->
         ]
     ].
 
+%% Emit the GC-free restore of a stack-detached actor's pid/pair-only parked heap (a copy plus a linear root rebase).
+% local
+xa_acr_rt_sched_park_direct() ->
+    [
+        [
+            routine,
+            "rt_acr_rebase_range",
+            [[s, i64], [e, i64], [hb, i64], [hlen, i64], [delta, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[p, i64, s]],
+                [
+                    while,
+                    ['u<', p, e],
+                    [
+                        'let',
+                        [[v, i64, [load, i64, ['i64->ptr', p], 0]]],
+                        [
+                            'if',
+                            ['and', ['u<', ['-', v, hb], hlen], ['u<', ['-', ['and', v, 7], 1], 6]],
+                            [store, i64, ['i64->ptr', p], 0, ['+', v, delta]]
+                        ]
+                    ],
+                    ['set!', p, ['+', p, 8]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_count_range",
+            [[s, i64], [e, i64], [hb, i64], [hlen, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[p, i64, s], [n, i64, 0]],
+                [
+                    while,
+                    ['u<', p, e],
+                    [
+                        'let',
+                        [[v, i64, [load, i64, ['i64->ptr', p], 0]]],
+                        [
+                            'if',
+                            ['and', ['u<', ['-', v, hb], hlen], ['u<', ['-', ['and', v, 7], 1], 6]],
+                            ['set!', n, ['+', n, 1]]
+                        ]
+                    ],
+                    ['set!', p, ['+', p, 8]]
+                ],
+                [ret, n]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_rebase_pairs",
+            [[q, i64], [e, i64], [hb, i64], [hlen, i64], [delta, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                while,
+                ['u<', q, e],
+                [
+                    'if',
+                    ['==', [load, i64, ['i64->ptr', q], 0], 6152],
+                    [
+                        'let',
+                        [[a, i64, [load, i64, ['i64->ptr', q], 8]], [d, i64, [load, i64, ['i64->ptr', q], 16]]],
+                        [
+                            'if',
+                            ['and', ['u<', ['-', a, hb], hlen], ['u<', ['-', ['and', a, 7], 1], 6]],
+                            [store, i64, ['i64->ptr', q], 8, ['+', a, delta]]
+                        ],
+                        [
+                            'if',
+                            ['and', ['u<', ['-', d, hb], hlen], ['u<', ['-', ['and', d, 7], 1], 6]],
+                            [store, i64, ['i64->ptr', q], 16, ['+', d, delta]]
+                        ],
+                        ['set!', q, ['+', q, 24]]
+                    ],
+                    ['set!', q, ['+', q, 16]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_park_heap_direct",
+            [[tc, i64], [blk, i64], [srsp, i64], [ns, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[hlen, i64, [load, i64, ['i64->ptr', blk], 16]], [hb, i64, ['+', blk, 64]], [pairs, i64, 0]],
+                ['if', ['or', ['<=', hlen, 0], ['>', hlen, 1024], ['!=', ['and', hlen, 7], 0]], [ret, 0]],
+                [
+                    'let',
+                    [[p, i64, hb]],
+                    [
+                        while,
+                        ['u<', p, ['+', hb, hlen]],
+                        [
+                            'let',
+                            [[h, i64, [load, i64, ['i64->ptr', p], 0]]],
+                            [
+                                'if',
+                                ['==', h, 4168],
+                                ['set!', p, ['+', p, 16]],
+                                [
+                                    'if',
+                                    ['==', h, 6152],
+                                    [progn, ['set!', p, ['+', p, 24]], ['set!', pairs, 1]],
+                                    [
+                                        progn,
+                                        [
+                                            'if',
+                                            ['!=', [load, i64, ['i64->ptr', ['sym-addr', "acr_wake_stats"]], 0], 1],
+                                            ['call-void', "rt_acr_wake_stat_fb"]
+                                        ],
+                                        [ret, 0]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['if', ['!=', p, ['+', hb, hlen]], [ret, 0]]
+                ],
+                [
+                    'let',
+                    [[tp, ptr, ['i64->ptr', tc]]],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['!=', [load, i64, tp, 40], 0],
+                            ['!=', [load, i64, tp, 64], 0],
+                            ['!=', [load, i64, tp, 72], 0],
+                            ['!=', [load, i64, tp, 96], 0],
+                            ['!=', [load, i64, tp, 104], 0],
+                            ['!=', [load, i64, tp, 112], 0],
+                            ['!=', [load, i64, tp, 128], 0],
+                            ['!=', [load, i64, tp, 200], 0],
+                            ['==', [load, i64, tp, 272], 0],
+                            ['!=', [load, i64, tp, 280], 0],
+                            ['!=', [load, i64, tp, 320], 0],
+                            ['!=', [load, i64, tp, 400], 0],
+                            ['!=', [load, i64, tp, 480], 0],
+                            ['!=', [load, i64, tp, 65496], 0],
+                            ['!=', [load, i64, tp, 69648], 0],
+                            ['!=', [load, i64, tp, 69720], 0],
+                            ['!=', [load, i64, tp, 70056], 0]
+                        ],
+                        [ret, 0]
+                    ]
+                ],
+                [memcpy, ['i64->ptr', ns], ['i64->ptr', hb], hlen],
+                [
+                    'let*',
+                    [
+                        [delta, i64, ['-', ns, hb]],
+                        [x64, i64, ['if', ['==', ['arch-id'], 0], 1, 0]],
+                        [rs, i64, ['+', srsp, ['if', ['!=', x64, 0], 0, 16]]],
+                        [fp, i64, [load, i64, ['i64->ptr', ['+', srsp, ['if', ['!=', x64, 0], 40, 0]]], 0]]
+                    ],
+                    [
+                        'if',
+                        ['!=', [load, i64, ['i64->ptr', ['sym-addr', "acr_wake_stats"]], 0], 1],
+                        ['call-void', "rt_acr_wake_stat_ok", tc, srsp, hb, hlen, pairs]
+                    ],
+                    ['call-void', "rt_acr_rebase_range", rs, ['+', rs, ['if', ['!=', x64, 0], 16, 32]], hb, hlen, delta],
+                    [
+                        'if',
+                        ['!=', x64, 0],
+                        ['call-void', "rt_acr_rebase_range", ['+', srsp, 32], ['+', srsp, 40], hb, hlen, delta]
+                    ],
+                    [
+                        while,
+                        ['and', ['!=', fp, 0], ['==', ['and', fp, 7], 0]],
+                        [
+                            'let',
+                            [[n, i64, [load, i64, ['i64->ptr', ['-', fp, 8]], 0]]],
+                            [
+                                'if',
+                                ['and', ['>', n, 0], ['<', n, 65536]],
+                                [
+                                    'call-void',
+                                    "rt_acr_rebase_range",
+                                    ['-', fp, [shl, ['+', n, 1], 3]],
+                                    ['-', fp, 8],
+                                    hb,
+                                    hlen,
+                                    delta
+                                ]
+                            ]
+                        ],
+                        ['set!', fp, [load, i64, ['i64->ptr', fp], 0]]
+                    ],
+                    ['call-void', "rt_acr_rebase_range", ['+', tc, 232], ['+', tc, 264], hb, hlen, delta],
+                    ['call-void', "rt_acr_rebase_range", ['+', tc, 65480], ['+', tc, 65488], hb, hlen, delta],
+                    ['call-void', "rt_acr_rebase_range", ['+', tc, 69744], ['+', tc, 69800], hb, hlen, delta],
+                    ['if', ['!=', pairs, 0], ['call-void', "rt_acr_rebase_pairs", ns, ['+', ns, hlen], hb, hlen, delta]],
+                    [memset, ['i64->ptr', hb], [trunc, i8, 0], hlen],
+                    [ret, 1]
+                ]
+            ]
+        ]
+    ].
+
+%% Emit the opt-in ALIEN_ACR_WAKE_STATS wake-restore counters: a one-shot env probe and a counter bump that reports
+%% each counter's first event on stderr, so tests can prove which restore path ran; all counting runs only when on.
+% local
+xa_acr_rt_sched_wake_stats() ->
+    [
+        [
+            routine,
+            "rt_acr_wake_stats_probe",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [
+                    [
+                        st,
+                        i64,
+                        ['+', 1, [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_wake_stats"]], 21, 0, 0, 1]]
+                    ]
+                ],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_wake_stats"]], 0, st],
+                [ret, st]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_wake_stat",
+            [[k, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[old, i64, [xadd, i64, ['i64->ptr', ['sym-addr', "acr_wake_stats"]], ['+', 8, [shl, k, 3]], 1]]],
+                [
+                    'if',
+                    ['==', old, 0],
+                    ['sys-void', write, 2, ['+', ['val->i64', [data, "acr_d_wake_stat_names"]], ['*', k, 26]], 26]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_wake_stat_fb",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[st, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_wake_stats"]], 0]]],
+                ['if', ['==', st, 0], ['set!', st, [call, "rt_acr_wake_stats_probe"]]],
+                ['if', ['==', st, 2], ['call-void', "rt_acr_wake_stat", 3]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_wake_stat_ok",
+            [[tc, i64], [srsp, i64], [hb, i64], [hlen, i64], [pairs, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[st, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_wake_stats"]], 0]]],
+                ['if', ['==', st, 0], ['set!', st, [call, "rt_acr_wake_stats_probe"]]],
+                [
+                    'if',
+                    ['==', st, 2],
+                    [
+                        'let*',
+                        [
+                            [x64, i64, ['if', ['==', ['arch-id'], 0], 1, 0]],
+                            [rs, i64, ['+', srsp, ['if', ['!=', x64, 0], 0, 16]]],
+                            [rr, i64, [call, "rt_acr_count_range", rs, ['+', rs, ['if', ['!=', x64, 0], 16, 32]], hb, hlen]]
+                        ],
+                        [
+                            'if',
+                            ['!=', x64, 0],
+                            ['set!', rr, ['+', rr, [call, "rt_acr_count_range", ['+', srsp, 32], ['+', srsp, 40], hb, hlen]]]
+                        ],
+                        ['set!', rr, ['+', rr, [call, "rt_acr_count_range", ['+', tc, 232], ['+', tc, 264], hb, hlen]]],
+                        ['set!', rr, ['+', rr, [call, "rt_acr_count_range", ['+', tc, 65480], ['+', tc, 65488], hb, hlen]]],
+                        ['set!', rr, ['+', rr, [call, "rt_acr_count_range", ['+', tc, 69744], ['+', tc, 69800], hb, hlen]]],
+                        ['call-void', "rt_acr_wake_stat", 0],
+                        ['if', ['!=', pairs, 0], ['call-void', "rt_acr_wake_stat", 1]],
+                        ['if', ['!=', rr, 0], ['call-void', "rt_acr_wake_stat", 2]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 %% lazy scheduler startup, green-actor entry/catch, and preemption slow path.
 xa_acr_rt_sched_routines() ->
-    (xa_acr_rt_sched_init_tc() ++ xa_acr_rt_sched_delivery() ++ xa_acr_rt_sched_handoff() ++ xa_acr_rt_sched_reap() ++ xa_acr_rt_sched_slot_oom() ++ xa_acr_rt_sched_worker_loop() ++ xa_acr_rt_sched_io_and_sim() ++ xa_acr_rt_sched_platform_probes() ++ xa_acr_rt_sched_vdso_elf() ++ xa_acr_rt_sched_vdso_clock() ++ xa_acr_rt_sched_startup() ++ xa_acr_rt_sched_actor_catch() ++ xa_acr_rt_sched_actor_start() ++ xa_acr_rt_sched_actor_exit()).
+    (xa_acr_rt_sched_init_tc() ++ xa_acr_rt_sched_delivery() ++ xa_acr_rt_sched_handoff() ++ xa_acr_rt_sched_reap() ++ xa_acr_rt_sched_slot_oom() ++ xa_acr_rt_sched_worker_loop() ++ xa_acr_rt_sched_io_and_sim() ++ xa_acr_rt_sched_platform_probes() ++ xa_acr_rt_sched_vdso_elf() ++ xa_acr_rt_sched_vdso_clock() ++ xa_acr_rt_sched_startup() ++ xa_acr_rt_sched_actor_catch() ++ xa_acr_rt_sched_actor_start() ++ xa_acr_rt_sched_actor_exit() ++ xa_acr_rt_sched_park_direct() ++ xa_acr_rt_sched_wake_stats()).
 

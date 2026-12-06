@@ -3252,6 +3252,8 @@ fn xa_be_a64_lower_inst_op_g4(ins: Val, st: Val, opstr: Val, args: Val, dsts: Va
                 xa_be_a64_emit_fma_op(true, d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.fcmp") {
                 xa_be_a64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+            } else if ((opstr == "l.fmin") || (opstr == "l.fmax")) {
+                xa_be_a64_emit_fminmax(opstr, d0_xloc, nth(0, args), nth(1, args), loc_map, vmap, fr, data_map, st)
             } else if (opstr == "l.fence") {
                 let io_ord = xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins));
                 if (io_ord == "io-acq") {

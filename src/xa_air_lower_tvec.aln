@@ -90,7 +90,13 @@
          ((xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "u8-vec") 'u8)
          (t nil))))))
 
-;; Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read.
+;; True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
+;; lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+(def xa-air-h2l-tvec-bits-idx-p (ek)
+  (fx= (xa-air-h2l-tvec-scale ek) 8))
+
+;; Emit the raw element load (constant offset or indexed SIB) for a packed typed vector read; an 8-byte lane takes
+;; `ui-op` as the tagged index bits (byte offset, scale 1), narrower lanes the untagged index.
 (def- xa-air-h2l-tvec-load-raw (ek x-op ui-op const-k st)
   (let ((ety (xa-air-h2l-tvec-ety ek))
         (sc (xa-air-h2l-tvec-scale ek)))
@@ -98,7 +104,7 @@
       (xa-air-h2l-emit-fresh ety "l.load"
         (list (list 'imm-type ety) x-op (list 'imm-i (fx+ 11 (fx* sc const-k)))) st)
       (xa-air-h2l-emit-fresh ety "l.loadx"
-        (list (list 'imm-type ety) x-op ui-op (list 'imm-i sc) (list 'imm-i 11)) st))))
+        (list (list 'imm-type ety) x-op ui-op (list 'imm-i (if (fx= sc 8) 1 sc)) (list 'imm-i 11)) st))))
 
 ;; Lower an element read of a packed typed vector inline: fixnum index, unsigned bounds check
 ;; against count at +3, raw element load at +11. Float elements ('f64/'f32) join unboxed into
@@ -145,14 +151,17 @@
             (st7 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
        (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st7)))
     (t
-     (let* ((sxr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car er)) (list 'imm-i 3)) st))
-            (bxr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car sxr)) (list 'imm-i 3)) (cdr sxr)))
-            (okr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car bxr)) (list 'var (car er))) (cdr bxr)))
-            (bro (xa-air-h2l-fresh-blk (cdr okr)))
+     ;; `lane * 8` overflows exactly when the lane lies outside the 61-bit fixnum range: one flag-setting multiply
+     ;; (`imul`+`jo` / `smulh` check) both tags the lane and routes a BigInt-sized lane to `rtn` in the cold block.
+     (let* ((sxv (xa-air-h2l-fresh-val st))
+            (ovv (xa-air-h2l-fresh-val (cdr sxv)))
+            (s1 (xa-air-h2l-emit (list (list (car sxv) "i64") (list (car ovv) "b1"))
+                  "l.mul.ovf" (list (list 'var (car er)) (list 'imm-i 8)) nil (cdr ovv)))
+            (bro (xa-air-h2l-fresh-blk s1))
             (st4 (->> (cdr bro)
-                   (xa-air-h2l-close-blk (xa-air-h2l-br-term (car okr) (car bro) nil sblk nil src))
+                   (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ovv) sblk nil (car bro) nil src))
                    (xa-air-h2l-open-blk (car bro) nil nil)))
-            (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sxr))) (list (list "tag0" t)) st4))
+            (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car sxv))) (list (list "tag0" t)) st4))
             (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
             (st6 (xa-air-h2l-open-blk sblk nil (list "cold") st5))
             (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) x-op i-op) st6))
@@ -185,8 +194,8 @@
          (st1 (if known (cdr brt) (xa-air-h2l-emit-subtag-guard x-op (xa-air-h2l-tvec-subtag ek) gblk src (cdr brt))))
          (st2 (if (or (not (null const-k)) known-fix) st1 (xa-air-h2l-emit-fix-guard i-op tblk src st1)))
          (cr (cond
-               ((and (null const-k) (eq inb 'var)) (xa-air-h2l-tvec-vidx-inb i-op src st2))
-               ((null const-k) (xa-air-h2l-tvec-vidx-chk x-op i-op tblk src st2))
+               ((and (null const-k) (eq inb 'var)) (xa-air-h2l-tvec-vidx-inb ek i-op src st2))
+               ((null const-k) (xa-air-h2l-tvec-vidx-chk ek x-op i-op tblk src st2))
                ((not inb) (xa-air-h2l-tvec-cidx-chk const-k x-op tblk src st2))
                (known nil)
                (t (let ((brl (xa-air-h2l-fresh-blk st2)))
@@ -201,28 +210,36 @@
     (xa-air-h2l-tvec-ref-finish-tr ek er dst facts attrs (cdr er))))
 
 ;; Bounds check of a variable fixnum index: below the count, or negative and rebased by `+ n` in a cold block, it
-;; enters the load block, else the `bounds` trap `tblk`. Leaves no block open; returns `(load-blk index-param . st)`.
-(def- xa-air-h2l-tvec-vidx-chk (x-op i-op tblk src st)
-  (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st))
-         (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir)))
+;; enters the load block, else the `bounds` trap `tblk`. An 8-byte lane compares the tagged bits against `n << 3` and
+;; passes them on as the byte offset. Leaves no block open; returns `(load-blk index-param . st)`.
+(def- xa-air-h2l-tvec-vidx-chk (ek x-op i-op tblk src st)
+  (let* ((bits-p (xa-air-h2l-tvec-bits-idx-p ek))
+         (wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st))
+         (sr (if bits-p wir (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
          (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr sr)))
-         (cr (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car sr)) (list 'var (car lr))) (cdr lr)))
+         (l8r (if bits-p (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car lr)) (list 'imm-i 3)) (cdr lr)) lr))
+         (cr (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car sr)) (list 'var (car l8r))) (cdr l8r)))
          (brl (xa-air-h2l-fresh-blk (cdr cr)))
          (brn (xa-air-h2l-fresh-blk (cdr brl)))
          (st1 (->> (cdr brn)
                 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car cr) (car brl) (list (car sr)) (car brn) nil src))
                 (xa-air-h2l-open-blk (car brn) nil (list "cold"))))
-         (ar (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sr)) (list 'var (car lr))) st1))
+         (ur (if bits-p (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) st1) (cons (car sr) st1)))
+         (ar (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car ur)) (list 'var (car lr))) (cdr ur)))
          (c2r (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car ar)) (list 'var (car lr))) (cdr ar)))
-         (st2 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c2r) (car brl) (list (car ar)) tblk nil src) (cdr c2r)))
+         (pxr (if bits-p (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car ar)) (list 'imm-i 3)) (cdr c2r)) (cons (car ar) (cdr c2r))))
+         (st2 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c2r) (car brl) (list (car pxr)) tblk nil src) (cdr pxr)))
          (pr (xa-air-h2l-fresh-val st2)))
     (cons (car brl) (cons (car pr) (cdr pr)))))
 
-;; Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
-;; block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
-(def- xa-air-h2l-tvec-vidx-inb (i-op src st)
+;; Variable fixnum index proven within `[0, count)`: enter the load block with no comparison, passing the tagged bits
+;; for an 8-byte lane (already the byte offset) or the untagged index otherwise. Leaves no block open; returns
+;; `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+(def- xa-air-h2l-tvec-vidx-inb (ek i-op src st)
   (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st))
-         (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir)))
+         (sr (if (xa-air-h2l-tvec-bits-idx-p ek)
+               wir
+               (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
          (brl (xa-air-h2l-fresh-blk (cdr sr)))
          (st1 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car brl) (list (car sr)) src) (cdr brl)))
          (pr (xa-air-h2l-fresh-val st1)))
@@ -271,16 +288,18 @@
          (jblk (car brj))
          (st1 (if known (cdr brj) (xa-air-h2l-emit-subtag-guard x-op (xa-air-h2l-tvec-subtag ek) sblk src (cdr brj))))
          (st2 (if (or (not (null const-k)) known-fix) st1 (xa-air-h2l-emit-fix-guard i-op sblk src st1)))
+         (bits-p (and (null const-k) (xa-air-h2l-tvec-bits-idx-p ek)))
          (uir (if (not (null const-k))
                 (cons (list 'imm-i const-k) st2)
                 (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st2))
-                       (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
+                       (sr (if bits-p wir (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir)))))
                   (cons (list 'var (car sr)) (cdr sr)))))
          (ui-op (car uir))
          (bce (or (and inb (not (null const-k))) (eq inb 'var)))
          (st3 (if bce
                 (cdr uir)
-                (let* ((lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr uir)))
+                (let* ((lr0 (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr uir)))
+                       (lr (if bits-p (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car lr0)) (list 'imm-i 3)) (cdr lr0)) lr0))
                        (bndr (xa-air-h2l-emit-fresh "b1" "l.ult" (list ui-op (list 'var (car lr))) (cdr lr)))
                        (brf (xa-air-h2l-fresh-blk (cdr bndr))))
                   (->> (cdr brf)

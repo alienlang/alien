@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 219 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3950,7 +3950,7 @@ function xalT9cPsigs(forms: unknown, mts: ReadonlyMap<string, boolean>, acc: Rea
     } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
       const fs = xalT9cFlatFields(tail(tail(f)), null);
       const self = cons(nstr, nm);
-      return xalT9cPsigs(tail(forms), mts, xalT9cPsigSfields(nstr, self, fs, mts, mapPut(acc, ("make-" + nstr), xalT9cPsigParams(fs, mts, null))));
+      return xalT9cPsigs(tail(forms), mts, xalT9cPsigSfields(nstr, self, fs, mts, mapPut(mapPut(acc, ("make-" + nstr), xalT9cPsigParams(fs, mts, null)), stringDowncase(al_str(xalStructOpSymMake(nm))), xalT9cPsigParams(fs, mts, null))));
     } else if (al_equal(hn, "data")) {
       return xalT9cPsigs(tail(forms), mts, xalT9cPsigVars(cons(nstr, nm), tail(tail(f)), mts, acc));
     } else {
@@ -4184,14 +4184,22 @@ function xalT9cAllI64TysP(tys: readonly unknown[]): boolean {
 /**
  * Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
  * `string-length` and `char-code` stay unknown: the compiler's resolver does not type them as receivers either. Inside
- * a generic body (`'check` mode) an `fx` operation over an operand of unknown type is unknown too, since that operand
- * may hold a caller type variable the compiler would reject there.
+ * a generic body (`'check` mode), operand-typed builtins (`fx*`, `<`/`>`/`<=`/`>=`, `cat`/`string-append`) and plain
+ * defs or struct/data ops with non-`any` parameters stay unknown if any required operand has unknown type, since that
+ * operand may hide a caller type variable (for example `(car (list x))`) that the compiler rejects there.
  */
 // local
 function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly unknown[]): unknown {
   const dr = al_map_get_or(al_at(ctx, 4n), hn, null);
+  const chk = al_eq(al_at(ctx, 6n), sym("check"));
   if ((!(dr === null))) {
-    return dr;
+    if ((al_truthy(chk) &&
+      (al_at(ctx, 8n)).has(hn) &&
+      (!(al_truthy(xalT9cPsigAllKnownP(((al_at(ctx, 8n)).get(hn) ?? null), atys)))))) {
+      return null;
+    } else {
+      return dr;
+    }
   } else if ((al_equal(hn, "car") && (xalProperListLen(atys) === 1n))) {
     return xalT9cCarTy(head(atys));
   } else if ((al_equal(hn, "cdr") && (xalProperListLen(atys) === 1n))) {
@@ -4207,7 +4215,7 @@ function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly un
     al_equal(hn, "fxshl") ||
     al_equal(hn, "fxshr") ||
     al_equal(hn, "fxmulhi"))) {
-    if ((al_eq(al_at(ctx, 6n), sym("check")) && (!al_truthy(xalT9cAllKnownP(atys))))) {
+    if ((al_truthy(chk) && (!al_truthy(xalT9cAllKnownP(atys))))) {
       return null;
     } else {
       return "i64";
@@ -4221,7 +4229,10 @@ function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly un
   } else if ((al_equal(hn, "not") ||
     al_equal(hn, "null") ||
     al_equal(hn, "=") ||
-    al_equal(hn, "<") ||
+    al_equal(hn, "equal") ||
+    al_equal(hn, "eq"))) {
+    return "bool";
+  } else if ((al_equal(hn, "<") ||
     al_equal(hn, ">") ||
     al_equal(hn, "<=") ||
     al_equal(hn, ">=") ||
@@ -4229,12 +4240,20 @@ function xalT9cPlainRetTy(hn: string, atys: readonly unknown[], ctx: readonly un
     al_equal(hn, "fx<") ||
     al_equal(hn, "fx>") ||
     al_equal(hn, "fx<=") ||
-    al_equal(hn, "fx>=") ||
-    al_equal(hn, "equal") ||
-    al_equal(hn, "eq"))) {
-    return "bool";
-  } else if ((al_equal(hn, "cat") || al_equal(hn, "str") || al_equal(hn, "string-append"))) {
+    al_equal(hn, "fx>="))) {
+    if ((al_truthy(chk) && (!al_truthy(xalT9cAllKnownP(atys))))) {
+      return null;
+    } else {
+      return "bool";
+    }
+  } else if (al_equal(hn, "str")) {
     return "str";
+  } else if ((al_equal(hn, "cat") || al_equal(hn, "string-append"))) {
+    if ((al_truthy(chk) && (!al_truthy(xalT9cAllKnownP(atys))))) {
+      return null;
+    } else {
+      return "str";
+    }
   } else if ((al_equal(hn, "if") && (xalProperListLen(atys) === 3n))) {
     return xalT9cJoinTy(nth(1n, atys), nth(2n, atys));
   } else if ((al_equal(hn, "progn") && pairp(atys))) {
@@ -4400,6 +4419,149 @@ function xalT9cConsLitTy(ety: unknown, lty: unknown): unknown {
 }
 
 /**
+ * Collects def parameters whose static type is a runtime-guarded non-callable scalar (`i64` or `str`; never `bool`,
+ * container elements, or local bindings), used solely to restrict `xal-t9c-fold-functionp-p` to sound cases.
+ */
+// local
+function xalT9cGuardedParams(ps: unknown, tvmap: ReadonlyMap<string, unknown>, mts: ReadonlyMap<string, boolean>, acc: ReadonlyMap<string, boolean>): ReadonlyMap<string, boolean> {
+  if ((!pairp(ps))) {
+    return acc;
+  } else {
+    const p = head(ps);
+    if ((pairp(p) &&
+      al_truthy(xalProperListP(p)) &&
+      al_truthy((() => {
+        const n = xalProperListLen(p);
+        return (al_bool((n === 2n)) || al_bool((n === 3n)));
+      })()) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)))) {
+      const ty = xalT9cTyOf(nth(1n, p), tvmap, mts);
+      return xalT9cGuardedParams(tail(ps), tvmap, mts, (
+        (al_equal(ty, "i64") || al_equal(ty, "str"))
+          ? mapPut(acc, stringDowncase(al_str(head(p))), true)
+          : acc
+      ));
+    } else {
+      return xalT9cGuardedParams(tail(ps), tvmap, mts, acc);
+    }
+  }
+}
+
+/** True when any top-level, module, or progn declaration introduces a macro or name matching `target`. */
+// local
+function xalT9cMacroOrPrognDefinesP(forms: unknown, target: string): boolean {
+  if ((!pairp(forms))) {
+    return null;
+  } else {
+    const f = head(forms);
+    const hn = xalT9cHead(f);
+    const hdr = ((pairp(f) && pairp(tail(f))) ? head(tail(f)) : null);
+    const nm = ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true)))) ? hdr : ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null))) ? head(hdr) : null));
+    if ((al_equal(hn, "defmacro") && (!(nm === null)) && al_equal(stringDowncase(al_str(nm)), target))) {
+      return true;
+    } else if (al_equal(hn, "module")) {
+      return al_or(
+        xalT9cMacroOrPrognDefinesP(tail(tail(f)), target),
+        () => xalT9cMacroOrPrognDefinesP(tail(forms), target)
+      );
+    } else if (al_equal(hn, "progn")) {
+      const pr = xalT9cDeclNames(tail(f), new Map());
+      return (
+        (head(pr) === null)
+          ? true
+          : (
+            tail(pr).has(target)
+              ? true
+              : al_or(
+                xalT9cMacroOrPrognDefinesP(tail(f), target),
+                () => xalT9cMacroOrPrognDefinesP(tail(forms), target)
+              )
+          )
+      );
+    } else {
+      return xalT9cMacroOrPrognDefinesP(tail(forms), target);
+    }
+  }
+}
+
+/** Replaces slot 10 (the runtime-guarded scalar parameter set) in T9C rewrite context `ctx`. */
+// local
+function xalT9cWithGuarded(ctx: readonly unknown[], gp: ReadonlyMap<string, boolean>): readonly unknown[] {
+  return [
+    al_at(ctx, 0n),
+    al_at(ctx, 1n),
+    al_at(ctx, 2n),
+    al_at(ctx, 3n),
+    al_at(ctx, 4n),
+    al_at(ctx, 5n),
+    al_at(ctx, 6n),
+    al_at(ctx, 7n),
+    al_at(ctx, 8n),
+    al_at(ctx, 9n),
+    gp,
+    al_at(ctx, 11n)
+  ];
+}
+
+/** Deletes every symbol name in `names` from guarded-parameter map `gp`. */
+// local
+function xalT9cDelGuarded(names: readonly unknown[], gp: ReadonlyMap<string, boolean>): ReadonlyMap<string, boolean> {
+  if (((names === null) || (al_len(gp) === 0n))) {
+    return gp;
+  } else {
+    const nm = head(names);
+    return xalT9cDelGuarded(tail(names), ((symbolp(nm) && (!(nm === null))) ? mapDel(gp, stringDowncase(al_str(nm))) : gp));
+  }
+}
+
+/** Drops shadowed binder names from slot 10 of `ctx`, returning `ctx` unchanged in O(1) when no guarded params remain. */
+// local
+function xalT9cDropGuarded(names: readonly unknown[], ctx: readonly unknown[]): readonly unknown[] {
+  const gp = al_at(ctx, 10n);
+  if (((names === null) || (al_len(gp) === 0n))) {
+    return ctx;
+  } else {
+    return xalT9cWithGuarded(ctx, xalT9cDelGuarded(names, gp));
+  }
+}
+
+/** Folds functionp only when unshadowed globally and locally on a runtime-guarded scalar def parameter (`i64` or `str`). */
+// local
+function xalT9cFoldFunctionpP(hn: string, args: unknown, argTypes: readonly unknown[], env: ReadonlyMap<string, unknown>, ctx: readonly unknown[]): boolean {
+  return (
+    al_eq(al_at(ctx, 6n), sym("rw"))
+      ? (
+        al_truthy(al_at(ctx, 11n))
+          ? (
+            al_equal(hn, "functionp") &&
+            (
+              al_bool((!env.has(hn))) &&
+              (
+                al_bool((!(al_at(ctx, 8n)).has(hn))) &&
+                (
+                  pairp(args) &&
+                  (
+                    al_bool((tail(args) === null)) &&
+                    (
+                      symbolp(head(args)) &&
+                      (
+                        al_bool((!(head(args) === null))) &&
+                        al_bool((al_at(ctx, 10n)).has(stringDowncase(al_str(head(args)))))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Rewrites an ordinary call or special form, inferring concrete scalar types from known defs, `if`, and total builtins.
  * Inside a generic body (`'check` mode) a named call's arguments are first checked by `xal-t9c-check-plain-args`.
  */
@@ -4416,7 +4578,11 @@ function xalT9cRwPlain(e: unknown, hn: string, env: ReadonlyMap<string, unknown>
         )
       )
     ),
-    cons(true, [cons(al_at(hr, 0n), al_at(ar, 0n)), xalT9cPlainRetTy(hn, al_at(ar, 1n), ctx)])
+    (
+      al_truthy(xalT9cFoldFunctionpP(hn, al_at(ar, 0n), al_at(ar, 1n), env, ctx))
+        ? cons(true, [null, "bool"])
+        : cons(true, [cons(al_at(hr, 0n), al_at(ar, 0n)), xalT9cPlainRetTy(hn, al_at(ar, 1n), ctx)])
+    )
   );
 }
 

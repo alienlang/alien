@@ -1,0 +1,851 @@
+;;; Exact ranking, broadcast joins and cross-shard certification for the SQL router.
+(module exp.db.acr_dist_w9
+  (export vector-order-p vector-shard-query value-compare sort-rows merge-runs type-oid first-oid
+    distinct-rows strip-cols window-rows concat-runs sort-runs drop-rank-keys prefix skip
+    FtsRank fts-rank-parse fts-rank-inputs fts-bounded-rank fts-projection fts-hints merge-snapshots
+    DistJoin distjoin-left distjoin-right distjoin-lkey distjoin-rkey join-plan
+    JoinBuild make-joinbuild join-install quote-name
+    DistSsiCoord DistLock make-distlock ssi-start ssi-enter ssi-leave ssi-stop needs-ssi SsiMode SsiModeReq SsiModeStop ssi-mode-reply
+    tt tk kw pu span norm close-paren find-kw any-kw split-commas int-lit or-int lit-len pk-ref where-range range-point KMIN KMAX
+    reduce-partials hidden-p table-name delete-range delete-rows final-delta dirty-keys apply-final null-p lex trim-sql publication-status
+    RebalancePolicy make-rebalancepolicy ShardLoad make-shardload shardload-lo shardload-hi
+    RebalanceAction RebalanceNone RebalanceSplit RebalanceMerge choose-rebalance)
+  (import result :as res)
+  (import acr_net :as net)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.sql_exec :as se)
+  (import exp.db.sql_compat :as sqlc)
+  (import exp.db.vector_sql :as vs)
+  (import exp.db.vector :as v)
+  (import exp.db.fts :as fts)
+  (import exp.db.sql_render :as sr)
+  (import exp.sql_parse :as p)
+
+  ;; Tokenize one statement with the shared W7 lexer (unquoted identifiers lowercased, offsets kept), dropping
+  ;; trailing `;` tokens so a terminated statement plans exactly like the bare one.
+  (def lex ((sql str)) -> (vec se/WTok) (apply vec (reverse (drop-semis (reverse (se/sql-w7-lex sql))))))
+
+  ;; Drop leading `;` punctuation tokens of a reversed token list.
+  (def- drop-semis ((ts (list se/WTok))) -> (list se/WTok)
+    (if (and (not (null ts)) (fx= (se/wtok-kind (car ts)) 5) (equal (se/wtok-text (car ts)) ";")) (drop-semis (cdr ts)) ts))
+
+  ;; Source text up to the last kept token, so tails and pass-through SQL never carry the stripped `;`.
+  (def trim-sql ((sql str) (ts (vec se/WTok))) -> str
+    (if (fx= (len ts) 0) "" (sub sql 0 (se/wtok-hi (at ts (fx- (len ts) 1))))))
+
+  ;; Upper partition-key sentinel.
+  (def KMAX () -> i64 1152921504606846975)
+
+  ;; Smallest and largest partition keys accepted by key-range arithmetic.
+  (def KMIN () -> i64 -1152921504606846975)
+
+  ;; Token text at i, or "" outside the vector.
+  (def tt ((ts (vec se/WTok)) (i i64)) -> str
+    (if (and (fx>= i 0) (fx< i (len ts))) (se/wtok-text (at ts i)) ""))
+
+  ;; Token kind at i (1 ident, 2 quoted ident, 3 string, 4 number, 5 punctuation, 6 parameter), 0 outside.
+  (def tk ((ts (vec se/WTok)) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (len ts))) (se/wtok-kind (at ts i)) 0))
+
+  ;; True when token i is the unquoted keyword w.
+  (def kw ((ts (vec se/WTok)) (i i64) (w str)) -> bool (and (fx= (tk ts i) 1) (equal (tt ts i) w)))
+
+  ;; True when token i is punctuation p.
+  (def pu ((ts (vec se/WTok)) (i i64) (p str)) -> bool (and (fx= (tk ts i) 5) (equal (tt ts i) p)))
+
+  ;; Source text covering tokens [a, b).
+  (def span ((sql str) (ts (vec se/WTok)) (a i64) (b i64)) -> str
+    (if (fx>= a b) "" (sub sql (se/wtok-lo (at ts a)) (se/wtok-hi (at ts (fx- b 1))))))
+
+  ;; Case-normalized token texts of [a, b) joined without spaces, used to compare expressions.
+  (def norm ((ts (vec se/WTok)) (a i64) (b i64) (acc (list str))) -> str
+    (if (fx>= a b) (bytes-concat (reverse acc)) (norm ts (fx+ a 1) b (cons (tt ts a) acc))))
+
+  ;; Index of the parenthesis closing the one opened at or before i at depth d, or -1.
+  (def close-paren ((ts (vec se/WTok)) (i i64) (d i64)) -> i64
+    (cond
+      ((fx>= i (len ts)) -1)
+      ((pu ts i "(") (close-paren ts (fx+ i 1) (fx+ d 1)))
+      ((pu ts i ")") (if (fx= d 1) i (close-paren ts (fx+ i 1) (fx- d 1))))
+      (t (close-paren ts (fx+ i 1) d))))
+
+  ;; First depth-0 index in [i, end) holding one of the keywords ws, else end.
+  (def find-kw ((ts (vec se/WTok)) (i i64) (end i64) (ws (list str)) (d i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      ((pu ts i "(") (find-kw ts (fx+ i 1) end ws (fx+ d 1)))
+      ((pu ts i ")") (find-kw ts (fx+ i 1) end ws (fx- d 1)))
+      ((and (fx= d 0) (fx= (tk ts i) 1) (member (tt ts i) ws)) i)
+      (t (find-kw ts (fx+ i 1) end ws d))))
+
+  ;; True when one of the keywords ws occurs at any depth from i on (subqueries, joins, windows).
+  (def any-kw ((ts (vec se/WTok)) (i i64) (ws (list str))) -> bool
+    (and (fx< i (len ts)) (or (and (fx= (tk ts i) 1) (member (tt ts i) ws)) (any-kw ts (fx+ i 1) ws))))
+
+  ;; Split [a, b) at depth-0 commas into token spans.
+  (def split-commas ((ts (vec se/WTok)) (i i64) (b i64) (start i64) (d i64) (acc (list (pair i64 i64))))
+      -> (list (pair i64 i64))
+    (cond
+      ((fx>= i b) (reverse (if (fx< start b) (cons (cons start b) acc) acc)))
+      ((pu ts i "(") (split-commas ts (fx+ i 1) b start (fx+ d 1) acc))
+      ((pu ts i ")") (split-commas ts (fx+ i 1) b start (fx- d 1) acc))
+      ((and (fx= d 0) (pu ts i ",")) (split-commas ts (fx+ i 1) b (fx+ i 1) d (cons (cons start i) acc)))
+      (t (split-commas ts (fx+ i 1) b start d acc))))
+
+  ;; True when s is 1..18 ASCII digits, so int never yields a BigInt.
+  (def- digits-p ((s str) (i i64)) -> bool
+    (cond ((or (fx= (len s) 0) (fx> (len s) 18)) nil)
+          ((fx= i (len s)) t)
+          (t (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57) (digits-p s (fx+ i 1)))))))
+
+  ;; Integer literal spanning exactly [a, b): n, -n or the parenthesized (-n) that parameter inlining emits.
+  (def int-lit ((ts (vec se/WTok)) (a i64) (b i64)) -> (? i64)
+    (let ((n (fx- b a)))
+      (cond
+        ((and (fx= n 1) (fx= (tk ts a) 4) (digits-p (tt ts a) 0)) (int (tt ts a)))
+        ((and (fx= n 2) (pu ts a "-") (fx= (tk ts (fx+ a 1)) 4) (digits-p (tt ts (fx+ a 1)) 0))
+         (fx- 0 (int (tt ts (fx+ a 1)))))
+        ((and (fx= n 4) (pu ts a "(") (pu ts (fx+ a 3) ")")) (int-lit ts (fx+ a 1) (fx+ a 3)))
+        (t nil))))
+
+  ;; Narrow a nullable integer with a default.
+  (def or-int ((x (? i64)) (d i64)) -> i64 (if (null x) d x))
+
+  ;; Length of the integer literal starting at i (1, 2 or 4 tokens), or 0.
+  (def lit-len ((ts (vec se/WTok)) (i i64)) -> i64
+    (cond ((not (null (int-lit ts i (fx+ i 1)))) 1)
+          ((not (null (int-lit ts i (fx+ i 2)))) 2)
+          ((not (null (int-lit ts i (fx+ i 4)))) 4)
+          (t 0)))
+
+  ;; ===== 3. Partition-key pruning (pure) =====
+
+  ;; True when position i starts a conjunct of the WHERE clause beginning at a.
+  (def- conj-start ((ts (vec se/WTok)) (i i64) (a i64)) -> bool (or (fx= i a) (kw ts (fx- i 1) "and")))
+
+  ;; Index where a pk reference ending at i starts (handles t.pk), or -1 when i is not the pk.
+  (def pk-ref ((ts (vec se/WTok)) (i i64) (pk str)) -> i64
+    (cond ((not (and (fx= (tk ts i) 1) (equal (tt ts i) pk))) -1)
+          ((and (pu ts (fx- i 1) ".") (fx= (tk ts (fx- i 2)) 1)) (fx- i 2))
+          ((pu ts (fx- i 1) ".") -1)
+          (t i)))
+
+  ;; True when j ends a conjunct (end of clause or AND).
+  (def- conj-end ((ts (vec se/WTok)) (j i64) (b i64)) -> bool (or (fx= j b) (kw ts j "and")))
+
+  ;; Narrow [lo, hi) by one comparison op against v.
+  (def- narrow ((op str) (v i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (cond
+      ((equal op "=") (cons (if (fx> v lo) v lo) (if (fx< (fx+ v 1) hi) (fx+ v 1) hi)))
+      ((equal op ">=") (cons (if (fx> v lo) v lo) hi))
+      ((equal op ">") (cons (if (fx> (fx+ v 1) lo) (fx+ v 1) lo) hi))
+      ((equal op "<") (cons lo (if (fx< v hi) v hi)))
+      ((equal op "<=") (cons lo (if (fx< (fx+ v 1) hi) (fx+ v 1) hi)))
+      (t (cons lo hi))))
+
+  ;; Fold depth-0 pk conjuncts of WHERE [a, b) into a half-open key range (BETWEEN included).
+  (def- key-loop ((ts (vec se/WTok)) (i i64) (a i64) (b i64) (pk str) (d i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (fx>= i b) (cons lo hi)
+      (let* ((s (if (fx= d 0) (pk-ref ts i pk) -1)) (op (tt ts (fx+ i 1))) (n (lit-len ts (fx+ i 2)))
+             (v (if (fx> n 0) (int-lit ts (fx+ i 2) (fx+ (fx+ i 2) n)) nil))
+             (j (fx+ (fx+ i 2) n)) (n2 (lit-len ts (fx+ j 1)))
+             (v2 (if (fx> n2 0) (int-lit ts (fx+ j 1) (fx+ (fx+ j 1) n2)) nil)))
+        (cond
+          ((pu ts i "(") (key-loop ts (fx+ i 1) a b pk (fx+ d 1) lo hi))
+          ((pu ts i ")") (key-loop ts (fx+ i 1) a b pk (fx- d 1) lo hi))
+          ((or (fx< s 0) (not (conj-start ts s a)) (null v)) (key-loop ts (fx+ i 1) a b pk d lo hi))
+          ((and (kw ts (fx+ i 1) "between") (kw ts j "and") (not (null v2)) (conj-end ts (fx+ (fx+ j 1) n2) b))
+           (let ((r (narrow "<=" v2 (car (narrow ">=" v lo hi)) (cdr (narrow ">=" v lo hi)))))
+             (key-loop ts (fx+ (fx+ j 1) n2) a b pk d (car r) (cdr r))))
+          ((and (fx= (tk ts (fx+ i 1)) 5) (member op (list "=" ">=" ">" "<" "<=")) (conj-end ts j b))
+           (let ((r (narrow op v lo hi))) (key-loop ts j a b pk d (car r) (cdr r))))
+          (t (key-loop ts (fx+ i 1) a b pk d lo hi))))))
+
+  ;; Key range implied by WHERE [a, b) (the full range when an OR/NOT is present or no pk conjunct exists).
+  (def where-range ((ts (vec se/WTok)) (a i64) (b i64) (pk str)) -> (pair i64 i64)
+    (if (or (fx>= a b) (fx< (find-kw ts a b (list "or" "not") 0) b)) (cons (KMIN) (KMAX)) (key-loop ts a a b pk 0 (KMIN) (KMAX))))
+
+  ;; The single key a range pins down, if any.
+  (def range-point ((r (pair i64 i64))) -> (? i64) (if (fx= (cdr r) (fx+ (car r) 1)) (car r) nil))
+
+  ;; Numeric view of an int or real value.
+  (def- to-f64 ((v dbt/DbVal)) -> f64
+    (match v ((dbt/DbInt n) (f64 n)) ((dbt/DbReal r) r) (_ 0.0)))
+
+  ;; True for NULL.
+  (def null-p ((v dbt/DbVal)) -> bool (match v (dbt/DbNull t) (_ nil)))
+
+  ;; SQL-style sum where NULL is the identity; an integer sum leaving the 61-bit fixnum range promotes to real.
+  (def- num-add ((a dbt/DbVal) (b dbt/DbVal)) -> dbt/DbVal
+    (match a
+      (dbt/DbNull b)
+      ((dbt/DbInt x) (match b ((dbt/DbInt y) (if (fx-add-ok x y) (dbt/DbInt (fx+ x y)) (dbt/DbReal (f64+ (f64 x) (f64 y)))))
+                       (dbt/DbNull a) (_ (dbt/DbReal (f64+ (f64 x) (to-f64 b))))))
+      (_ (match b (dbt/DbNull a) (_ (dbt/DbReal (f64+ (to-f64 a) (to-f64 b))))))))
+
+  ;; True when x + y stays inside the fixnum range [-2^60, 2^60 - 1].
+  (def- fx-add-ok ((x i64) (y i64)) -> bool
+    (if (fx>= y 0) (fx<= x (fx- 1152921504606846975 y)) (fx>= x (fx- -1152921504606846976 y))))
+
+  ;; Keep the smaller (want -1) or larger (want 1) non-NULL value.
+  (def- pick ((a dbt/DbVal) (b dbt/DbVal) (want i64)) -> dbt/DbVal
+    (cond ((null-p a) b) ((null-p b) a) ((fx= (value-compare b a) want) b) (t a)))
+
+  ;; Combine two partial vectors element-wise by merge kind.
+  (def- combine ((kinds (list sym)) (xs (list dbt/DbVal)) (ys (list dbt/DbVal)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null kinds) (reverse acc)
+      (let* ((k (car kinds)) (x (car xs)) (y (car ys))
+             (v (cond ((or (eq k 'cnt) (eq k 'sum)) (num-add x y)) ((eq k 'min) (pick x y -1)) (t (pick x y 1)))))
+        (combine (cdr kinds) (cdr xs) (cdr ys) (cons v acc)))))
+
+  ;; Fold shard partial rows into per-group (plain values . partials).
+  (def- fold-groups ((rows (list (list dbt/DbVal))) (ng i64) (np i64) (kinds (list sym))
+                     (acc (map str (pair (list dbt/DbVal) (list dbt/DbVal))))) -> (map str (pair (list dbt/DbVal) (list dbt/DbVal)))
+    (if (null rows) acc
+      (let* ((r (car rows)) (key (str (prefix r ng nil))) (rest (skip r ng))
+             (plain (prefix rest np nil)) (parts (skip rest np)) (old (get-or acc key nil)))
+        (fold-groups (cdr rows) ng np kinds
+          (put acc key (if (null old) (cons plain parts) (cons (car old) (combine kinds (cdr old) parts nil))))))))
+
+  ;; Identity partials for an aggregate over zero rows.
+  (def- empty-parts ((kinds (list sym)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null kinds) (reverse acc) (empty-parts (cdr kinds) (cons (if (eq (car kinds) 'cnt) (dbt/DbInt 0) (dbt/DbNull)) acc))))
+
+  ;; n NULLs.
+  (def- nulls ((n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx<= n 0) acc (nulls (fx- n 1) (cons (dbt/DbNull) acc))))
+
+  ;; Final output row of one group from its plain values and merged partials.
+  (def- finalize ((items (list sym)) (plain (list dbt/DbVal)) (parts (list dbt/DbVal)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null items) (reverse acc)
+      (let ((k (car items)))
+        (cond
+          ((eq k 'none) (finalize (cdr items) (cdr plain) parts (cons (car plain) acc)))
+          ((eq k 'count) (finalize (cdr items) plain (cdr parts) (cons (car parts) acc)))
+          ((or (eq k 'sum) (eq k 'avg))
+           (let* ((s (car parts)) (c (car (cdr parts))) (zero (match c ((dbt/DbInt 0) t) (_ nil)))
+                  (v (cond (zero (dbt/DbNull)) ((eq k 'sum) s) (t (dbt/DbReal (f64/ (to-f64 s) (to-f64 c)))))))
+             (finalize (cdr items) plain (cdr (cdr parts)) (cons v acc))))
+          (t (finalize (cdr items) plain (cdr parts) (cons (car parts) acc)))))))
+
+  ;; Finalize every group in canonical key order.
+  (def- final-rows ((items (list sym)) (m (map str (pair (list dbt/DbVal) (list dbt/DbVal)))) (ks (list str))
+                    (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null ks) (reverse acc)
+      (let ((g (get m (car ks)))) (final-rows items m (cdr ks) (cons (finalize items (car g) (cdr g) nil) acc)))))
+
+  ;; Merge partials from all shards, preserving empty ungrouped aggregate semantics.
+  (def reduce-partials ((items (list sym)) (kinds (list sym)) (ng i64) (np i64) (rows (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (let* ((m0 (fold-groups rows ng np kinds (map)))
+           (m (if (and (fx= ng 0) (fx= (len m0) 0)) (put m0 "" (cons (nulls np nil) (empty-parts kinds nil))) m0)))
+      (final-rows items m (map-keys m) nil)))
+
+  ;; Internal catalog tables (index registry, constraint catalog) are replicated, not partitioned.
+  (def hidden-p ((name str)) -> bool (and (fx>= (len name) 2) (equal (sub name 0 2) "__")))
+
+  ;; Name of table tid in snap, or "" when absent.
+  (def table-name ((snap st/DbSnap) (tid i64)) -> str
+    (match (st/db-table-by-id snap tid)
+      ((res/Ok td) (dbt/tableschema-name (st/tabledata-schema td))) (_ "")))
+
+  ;; Delete rows with pk in [lo, hi] (inclusive) from every user table.
+  (def delete-range ((snap st/DbSnap) (lo i64) (hi i64)) -> st/DbSnap
+    (let ((tabs (st/dbsnap-tables snap))) (delete-tables snap (map-keys tabs) lo hi)))
+
+  ;; Per-table loop of delete-range.
+  (def- delete-tables ((snap st/DbSnap) (ids (list i64)) (lo i64) (hi i64)) -> st/DbSnap
+    (if (null ids) snap
+      (let ((tid (car ids)))
+        (delete-tables (if (or (fx> lo hi) (hidden-p (table-name snap tid))) snap (delete-rows snap tid (st/db-pk-range snap tid lo hi -1)))
+          (cdr ids) lo hi))))
+
+  ;; Delete each listed row.
+  (def delete-rows ((snap st/DbSnap) (tid i64) (rows (list dbt/DbRow))) -> st/DbSnap
+    (if (null rows) snap
+      (delete-rows (match (st/db-snap-del snap tid (dbt/dbrow-pk (car rows))) ((res/Ok s2) s2) (_ snap)) tid (cdr rows))))
+
+  ;; Final delta of the migrating interval: current rows of dirty keys, or deletions when absent.
+  (def final-delta ((snap st/DbSnap) (ks (list (pair i64 i64))) (puts (list (pair i64 dbt/DbRow))) (dels (list (pair i64 i64))))
+      -> (pair (list (pair i64 dbt/DbRow)) (list (pair i64 i64)))
+    (if (null ks) (cons puts dels)
+      (let ((k (car ks)))
+        (match (st/db-snap-get snap (car k) (cdr k))
+          ((res/Ok row) (final-delta snap (cdr ks) (cons (cons (car k) row) puts) dels))
+          (_ (final-delta snap (cdr ks) puts (cons k dels)))))))
+
+  ;; Values of a dirty map.
+  (def dirty-keys ((d (map str (pair i64 i64))) (ks (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ks) acc (dirty-keys d (cdr ks) (cons (get d (car ks)) acc))))
+
+  ;; Apply the final delta on the split target.
+  (def apply-final ((snap st/DbSnap) (puts (list (pair i64 dbt/DbRow))) (dels (list (pair i64 i64)))) -> st/DbSnap
+    (cond
+      ((not (null puts))
+       (apply-final (match (st/db-snap-put snap (car (car puts)) (cdr (car puts))) ((res/Ok s2) s2) (_ snap)) (cdr puts) dels))
+      ((not (null dels))
+       (apply-final (match (st/db-snap-del snap (car (car dels)) (cdr (car dels))) ((res/Ok s2) s2) (_ snap)) puts (cdr dels)))
+      (t snap)))
+
+  ;; Recognize vector operators outside quoted strings and comments.
+  (def vector-order-p ((s str)) -> bool
+    (and (fx>= (string-find s "<" 0) 0) (vector-token-p (se/sql-w7-lex s))))
+
+  ;; Find a token that actually denotes a vector operator.
+  (def- vector-token-p ((ts (list se/WTok))) -> bool
+    (and (not (null ts)) (or (and (fx= 5 (se/wtok-kind (car ts))) (member (se/wtok-text (car ts)) (list "<->" "<=>" "<#>")))
+      (vector-token-p (cdr ts)))))
+
+  ;; Prefix each output row with its total (distance, PK) merge key.
+  (def- vector-rows ((xs (list vs/VecResult)) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null xs) (reverse acc)
+      (let ((x (car xs))) (vector-rows (cdr xs) (cons (cons (dbt/DbReal (vs/vecresult-dist x))
+        (cons (dbt/DbInt (vs/vecresult-pk x)) (vs/vecresult-vals x))) acc)))))
+
+  ;; Exact local top-k, with no approximate index bindings.
+  (def vector-shard-query ((snap st/DbSnap) (sql str)) -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
+    (match (vs/vec-sql-query snap nil sql)
+      ((res/Err e) (res/Err (dbt/DbErrSql e)))
+      ((res/Ok xs) (res/Ok (sqlc/make-sqlcompatresult nil (vector-rows xs nil) 0)))))
+
+  ;; Compare mixed numeric SQL values in the floating-point domain.
+  (def- real-cmp ((a f64) (b f64)) -> i64
+    (cond ((f64< a b) -1) ((f64> a b) 1) (t 0)))
+
+  ;; SQL sort order is numeric across types and puts NULL last in ascending order.
+  (def value-compare ((a dbt/DbVal) (b dbt/DbVal)) -> i64
+    (match a
+      (dbt/DbNull (match b (dbt/DbNull 0) (_ 1)))
+      (_ (match b
+           (dbt/DbNull -1)
+           ((dbt/DbInt y) (match a ((dbt/DbReal x) (real-cmp x (f64 y))) (_ (dbt/dbval-compare a b))))
+           ((dbt/DbReal y) (match a ((dbt/DbInt x) (real-cmp (f64 x) y)) (_ (dbt/dbval-compare a b))))
+           (_ (dbt/dbval-compare a b))))))
+
+  ;; Compare rows by the first sort key on which they differ.
+  (def- row-cmp ((ks (list (pair i64 bool))) (a (list dbt/DbVal)) (b (list dbt/DbVal))) -> i64
+    (if (null ks)
+      0
+      (let* ((k (car ks))
+             (c (value-compare (nth (car k) a) (nth (car k) b))))
+        (cond
+          ((fx= c 0) (row-cmp (cdr ks) a b))
+          ((cdr k) (fx- 0 c))
+          (t c)))))
+
+  ;; Stable linear merge of two sorted runs.
+  (def- merge-rows ((ks (list (pair i64 bool))) (xs (list (list dbt/DbVal))) (ys (list (list dbt/DbVal)))
+                    (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (cond ((null xs) (append (reverse acc) ys)) ((null ys) (append (reverse acc) xs))
+          ((fx<= (row-cmp ks (car xs) (car ys)) 0) (merge-rows ks (cdr xs) ys (cons (car xs) acc)))
+          (t (merge-rows ks xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Split a run without copying its untouched right half.
+  (def- bisect ((xs (list (list dbt/DbVal))) (n i64) (acc (list (list dbt/DbVal))))
+      -> (pair (list (list dbt/DbVal)) (list (list dbt/DbVal)))
+    (if (fx<= n 0) (cons (reverse acc) xs) (bisect (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Stable merge sort with logarithmic recursion depth.
+  (def sort-rows ((ks (list (pair i64 bool))) (xs (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (let ((n (len xs))) (if (fx<= n 1) xs
+      (let ((s (bisect xs (fx/ n 2) nil))) (merge-rows ks (sort-rows ks (car s)) (sort-rows ks (cdr s)) nil)))))
+
+  ;; Merge per-shard runs in logarithmically many pairwise passes.
+  (def merge-runs ((ks (list (pair i64 bool))) (rs (list (list (list dbt/DbVal))))) -> (list (list dbt/DbVal))
+    (cond ((null rs) nil) ((null (cdr rs)) (car rs)) (t (merge-runs ks (merge-pairs ks rs nil)))))
+
+  ;; One pairwise reduction round, preserving run order.
+  (def- merge-pairs ((ks (list (pair i64 bool))) (rs (list (list (list dbt/DbVal)))) (acc (list (list (list dbt/DbVal)))))
+      -> (list (list (list dbt/DbVal)))
+    (cond ((null rs) (reverse acc)) ((null (cdr rs)) (reverse (cons (car rs) acc)))
+          (t (merge-pairs ks (cdr (cdr rs)) (cons (merge-rows ks (car rs) (car (cdr rs)) nil) acc)))))
+
+  ;; Sort each run defensively when the shard used potentially different collation rules.
+  (def sort-runs ((ks (list (pair i64 bool))) (runs (list (list (list dbt/DbVal)))) (acc (list (list (list dbt/DbVal)))))
+      -> (list (list (list dbt/DbVal)))
+    (if (null runs) (reverse acc) (sort-runs ks (cdr runs) (cons (sort-rows ks (car runs)) acc))))
+
+  ;; Remove the two internal ordering cells from each ranked result row.
+  (def drop-rank-keys ((rs (list (list dbt/DbVal))) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null rs) (reverse acc) (drop-rank-keys (cdr rs) (cons (cdr (cdr (car rs))) acc))))
+
+  ;; Remove duplicates in first-occurrence order after distributed collection.
+  (def distinct-rows ((rows (list (list dbt/DbVal))) (seen (map str bool)) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null rows) (reverse acc)
+      (let ((k (str (car rows))))
+        (if (has seen k) (distinct-rows (cdr rows) seen acc) (distinct-rows (cdr rows) (put seen k t) (cons (car rows) acc))))))
+
+  ;; First n elements, or all elements if the input is shorter.
+  (def (prefix a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (prefix (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Skip leading elements, preserving the suffix without copying it.
+  (def (skip a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (null xs) (fx<= n 0)) xs (skip (cdr xs) (fx- n 1))))
+
+  ;; Remove the hidden ORDER BY values used for global reduction.
+  (def strip-cols ((rows (list (list dbt/DbVal))) (n i64) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null rows) (reverse acc) (strip-cols (cdr rows) n (cons (prefix (car rows) n nil) acc))))
+
+  ;; Apply OFFSET and LIMIT after collecting or combining all shards.
+  (def window-rows ((rows (list (list dbt/DbVal))) (off i64) (lim i64)) -> (list (list dbt/DbVal))
+    (let ((r (skip rows off))) (if (fx< lim 0) r (prefix r lim nil))))
+
+  ;; Flatten shard runs without repeatedly copying the growing result prefix.
+  (def concat-runs ((runs (list (list (list dbt/DbVal)))) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null runs) (reverse acc) (concat-runs (cdr runs) (prepend-run (car runs) acc))))
+
+  ;; Add one shard's rows to the reversed flatten accumulator.
+  (def- prepend-run ((xs (list (list dbt/DbVal))) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null xs) acc (prepend-run (cdr xs) (cons (car xs) acc))))
+
+  ;; PostgreSQL wire metadata for a catalog column type.
+  (def type-oid ((ty sym)) -> i64 (cond ((eq ty 'i64) 20) ((eq ty 'f64) 701) ((eq ty 'bool) 16) (t 25)))
+
+  ;; Type OID of a value, or zero when NULL conveys no type information.
+  (def- val-oid ((v dbt/DbVal)) -> i64
+    (match v ((dbt/DbInt _) 20) ((dbt/DbReal _) 701) ((dbt/DbBool _) 16) ((dbt/DbText _) 25) ((dbt/DbBytes _) 17) (_ 0)))
+
+  ;; Use the first non-NULL value for columns that lack static metadata.
+  (def first-oid ((rows (list (list dbt/DbVal))) (i i64)) -> i64
+    (cond ((null rows) 0)
+          ((and (fx< i (len (car rows))) (fx> (val-oid (nth i (car rows))) 0)) (val-oid (nth i (car rows))))
+          (t (first-oid (cdr rows) i))))
+
+  ;; A global scoring expression with validated vector literal, when hybrid.
+  (struct FtsRank (text-col str) (query str) (vec-col str) (literal str) (qv (? f32-vec)))
+
+  ;; Token kind, or 0 outside the expression.
+  (def- kind-at ((ts (vec se/WTok)) (i i64)) -> i64 (if (fx< i (len ts)) (se/wtok-kind (at ts i)) 0))
+
+  ;; Test syntax, not a matching substring in a quoted argument.
+  (def- token-p ((ts (vec se/WTok)) (i i64) (kind i64) (text str)) -> bool
+    (and (fx= kind (kind-at ts i)) (equal text (se/wtok-text (at ts i)))))
+
+  ;; End index of a simple, optionally qualified column reference.
+  (def- col-end ((ts (vec se/WTok)) (i i64)) -> i64
+    (cond ((not (member (kind-at ts i) (list 1 2))) i)
+          ((and (token-p ts (fx+ i 1) 5 ".") (member (kind-at ts (fx+ i 2)) (list 1 2))) (fx+ i 3)) (t (fx+ i 1))))
+
+  ;; Keep identifier quoting intact when generating the corpus scan.
+  (def- col-src ((s str) (ts (vec se/WTok)) (i i64) (j i64)) -> str
+    (sub s (se/wtok-lo (at ts i)) (se/wtok-hi (at ts (fx- j 1)))))
+
+  ;; Recognize an entire supported rank expression, rejecting malformed arguments.
+  (def fts-rank-parse ((s str)) -> (res/Result (? FtsRank) str)
+    (let* ((ts (apply vec (se/sql-w7-lex s))) (hy (token-p ts 0 1 "fts_hybrid")) (j (col-end ts 2)) (k (fx+ j 2)))
+      (cond ((not (or hy (token-p ts 0 1 "fts_bm25"))) (res/Ok nil))
+            ((not (and (token-p ts 1 5 "(") (fx> j 2) (token-p ts j 5 ",") (fx= 3 (kind-at ts (fx+ j 1)))))
+             (res/Err "expected a column and string literal in FTS rank"))
+            (t (let ((txt (col-src s ts 2 j)) (q (se/wtok-text (at ts (fx+ j 1)))))
+                 (cond (hy (parse-hybrid s ts k txt q))
+                       ((and (fx= (len ts) (fx+ k 1)) (token-p ts k 5 ")")) (res/Ok (make-ftsrank txt q "" "" nil)))
+                       (t (res/Err "invalid fts_bm25 arguments"))))))))
+
+  ;; Validate hybrid's column and vector arguments before touching any shard.
+  (def- parse-hybrid ((s str) (ts (vec se/WTok)) (k i64) (txt str) (q str)) -> (res/Result (? FtsRank) str)
+    (let* ((i (fx+ k 1)) (j (col-end ts i)))
+      (if (and (token-p ts k 5 ",") (fx> j i) (token-p ts j 5 ",") (fx= (len ts) (fx+ j 3))
+               (fx= 3 (kind-at ts (fx+ j 1))) (token-p ts (fx+ j 2) 5 ")"))
+        (let ((lit (se/wtok-text (at ts (fx+ j 1)))))
+          (match (vs/vec-sql-parse-vector lit) ((res/Ok v0) (res/Ok (make-ftsrank txt q (col-src s ts i j) lit v0))) ((res/Err e) (res/Err e))))
+        (res/Err "invalid fts_hybrid arguments"))))
+
+  ;; Reuse the global score only for an equivalent projected ranking call.
+  (def- same-rank ((a FtsRank) (b FtsRank)) -> bool
+    (and (equal (ftsrank-text-col a) (ftsrank-text-col b)) (equal (ftsrank-query a) (ftsrank-query b))
+         (equal (ftsrank-vec-col a) (ftsrank-vec-col b)) (equal (ftsrank-literal a) (ftsrank-literal b))))
+
+  ;; Replace the score with a scalar placeholder, retaining positions for final projection.
+  (def fts-projection ((q FtsRank) (xs (list str)) (es (list str)) (fs (list bool))) -> (res/Result (pair (list str) (list bool)) str)
+    (if (null xs) (res/Ok (cons (reverse es) (reverse fs)))
+      (match (fts-rank-parse (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok x) (cond ((null x) (fts-projection q (cdr xs) (cons (car xs) es) (cons nil fs)))
+                          ((same-rank q x) (fts-projection q (cdr xs) (cons "0.0" es) (cons t fs)))
+                          (t (res/Err "projected FTS rank must match ORDER BY rank")))))))
+
+  ;; Float8 OIDs are known for scores even when there are no result rows.
+  (def fts-hints ((fs (list bool)) (hs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null fs) (reverse acc) (fts-hints (cdr fs) (cdr hs) (cons (if (car fs) 701 (car hs)) acc))))
+
+  ;; Collect unfiltered corpus features and a separate predicate flag.
+  (def fts-rank-inputs ((q FtsRank) (pk str) (wh str)) -> (list str)
+    (list pk (ftsrank-text-col q) (if (equal (ftsrank-vec-col q) "") "NULL" (ftsrank-vec-col q))
+      (if (equal wh "") "1" (cat "CASE WHEN (" wh ") THEN 1 ELSE 0 END"))))
+
+  ;; Assign text documents to stable globally sorted PK slots.
+  (def- texts ((xs (list (list dbt/DbVal))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (texts (cdr xs) (cons (match (nth 1 (car xs)) ((dbt/DbText s) s) (_ "")) acc))))
+
+  ;; Collect the comparable vectors and their document slots, without renumbering missing vectors.
+  (def- embeddings ((xs (list (list dbt/DbVal))) (dim i64) (i i64) (ids (list i64)) (out (list f32-vec)))
+      -> (pair (list i64) (list f32-vec))
+    (if (null xs) (cons (reverse ids) (reverse out))
+      (let ((z (vs/vec-sql-row-vector (dbt/make-dbrow i (vec (nth 2 (car xs)))) 0)))
+        (if (or (null z) (not (fx= (f32-vec-len z) dim))) (embeddings (cdr xs) dim (fx+ 1 i) ids out)
+          (embeddings (cdr xs) dim (fx+ 1 i) (cons i ids) (cons z out))))))
+
+  ;; Preserve BM25 scores or accumulate weighted reciprocal ranks for one modality.
+  (def- score-add ((xs (list (pair i64 f64))) (rank i64) (fuse bool) (m (map i64 f64))) -> (map i64 f64)
+    (if (null xs) m
+      (let* ((i (car (car xs))) (s (if fuse (f64+ (get-or m i 0.0) (f64/ 1.0 (f64 (fx+ 60 rank)))) (cdr (car xs)))))
+        (score-add (cdr xs) (fx+ rank 1) fuse (put m i s)))))
+
+  ;; RRF uses document slot as its secondary rank, never the heap's arbitrary order among ties.
+  (def- modality-order ((xs (list (pair i64 f64))) (desc bool)) -> (list (pair i64 f64))
+    (hits-from-rows (sort-rows (list (cons 0 desc) (cons 1 nil)) (hit-rows xs nil)) nil))
+
+  ;; Encode scalar score and document slot for the shared exact sorter.
+  (def- hit-rows ((xs (list (pair i64 f64))) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null xs) acc (hit-rows (cdr xs) (cons (list (dbt/DbReal (cdr (car xs))) (dbt/DbInt (car (car xs)))) acc))))
+
+  ;; Recover modality scores from the sorted keys.
+  (def- hits-from-rows ((xs (list (list dbt/DbVal))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null xs) (reverse acc)
+      (match (car xs)
+        ((cons (dbt/DbReal s) (cons (dbt/DbInt id) nil)) (hits-from-rows (cdr xs) (cons (cons id s) acc)))
+        (_ (hits-from-rows (cdr xs) acc)))))
+
+  ;; Score the full corpus before filtering and truncating: global IDF, normalization and RRF ranks.
+  (def- scores ((q FtsRank) (xs (list (list dbt/DbVal)))) -> (map i64 f64)
+    (let* ((idx (fts/fts-build (fts/fts-config-default) (apply vec (texts xs nil))))
+           (bm (fts/fts-search-bm25 idx (ftsrank-query q) (len xs))) (qv (ftsrank-qv q)))
+      (if (null qv) (score-add bm 1 nil (map))
+        (let* ((d (f32-vec-len qv)) (ev (embeddings xs d 0 nil nil))
+               (near (if (null (car ev)) nil (v/flat-vec-search (v/flat-vec-build (v/VecDistL2) d
+                                       (i64-vec-from-list (car ev)) (apply vec (cdr ev))) qv (len (car ev))))))
+          (score-add (modality-order bm t) 1 t (score-add (modality-order near nil) 1 t (map)))))))
+
+  ;; Materialize requested score cells without rewriting arbitrary SQL expressions.
+  (def- scored-cells ((xs (list dbt/DbVal)) (fs (list bool)) (s dbt/DbVal) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null fs) (reverse acc) (scored-cells (cdr xs) (cdr fs) s (cons (if (car fs) s (car xs)) acc))))
+
+  ;; Attach score and PK sort keys and drop rows rejected by the shard predicate.
+  (def- scored-rows ((xs (list (list dbt/DbVal))) (m (map i64 f64)) (fs (list bool)) (i i64) (acc (list (list dbt/DbVal))))
+      -> (list (list dbt/DbVal))
+    (if (null xs) (reverse acc)
+      (let* ((row (car xs)) (s (dbt/DbReal (get-or m i 0.0))))
+        (scored-rows (cdr xs) m fs (fx+ i 1) (if (equal (nth 3 row) (dbt/DbInt 1))
+          (cons (cons s (cons (car row) (scored-cells (cdr (cdr (cdr (cdr row)))) fs s nil))) acc) acc)))))
+
+  ;; Reduce a PK-ordered unfiltered corpus into globally scored, filtered rows.
+  (def fts-bounded-rank ((q FtsRank) (runs (list (list (list dbt/DbVal)))) (fs (list bool)) (desc bool))
+      -> (res/Result (list (list dbt/DbVal)) str)
+    (if (not (fits-runs runs 4096)) (res/Err "distributed FTS corpus exceeds 4096 rows")
+      (let* ((xs (sort-rows (list (cons 0 nil)) (concat-runs runs nil)))
+             (rows (scored-rows xs (scores q xs) fs 0 nil)))
+        (res/Ok (sort-rows (list (cons 0 desc) (cons 1 nil)) rows)))))
+
+  ;; Fail before concatenating or building a partial corpus (whose IDF would be wrong).
+  (def- fits-runs ((runs (list (list (list dbt/DbVal)))) (left i64)) -> bool
+    (or (null runs) (let ((n (len (car runs)))) (and (fx<= n left) (fits-runs (cdr runs) (fx- left n))))))
+
+  ;; Binary join inputs and qualified equality keys, normalized to left/right orientation.
+  (struct DistJoin (left str) (right str) (lkey str) (rkey str))
+
+  ;; One materialized build input, shipped to each shard for a native local hash join.
+  (struct JoinBuild (table str) (pk-pos i64) (rows (list (list dbt/DbVal))))
+
+  ;; Recognize supported joins using the native SQL AST, not keyword or substring guesses.
+  (def join-plan ((sql str)) -> (res/Result DistJoin str)
+    (match (se/sql-command sql)
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok cmd) (match (se/sqlcommand-stmt cmd)
+        ((p/SSelect (p/Query nil (cons (p/Core nil _ (cons from nil) _ nil nil nil) nil) nil _ _ _)) (join-from from))
+        (_ (res/Err "expected a plain distributed join SELECT"))))))
+
+  ;; Only an equality between distinct qualified aliases proves co-location or supports a build/probe plan.
+  (def- join-from ((f p/FromItem)) -> (res/Result DistJoin str)
+    (match f
+      ((p/FJoin kind (p/FTable a ah al) (p/FTable b bh bl)
+         (cons (p/EBin 7 (p/ECol qx x k) (p/ECol qy y j)) nil) nil nil)
+       (let* ((la (if ah al a)) (ra (if bh bl b)) (ok (and qx qy (member kind (list 1 2)) (not (equal la ra)))))
+         (cond ((and ok (equal la x) (equal ra y)) (res/Ok (make-distjoin a b k j)))
+               ((and ok (equal la y) (equal ra x)) (res/Ok (make-distjoin a b j k)))
+               (t (res/Err "distributed join requires one qualified equality between its inputs")))))
+      (_ (res/Err "distributed join requires INNER or LEFT JOIN of two tables with equijoin ON"))))
+
+  ;; Quote a validated database name for a generated shard scan.
+  (def quote-name ((s str)) -> str (match (sr/sql-quote-ident s) ((res/Ok x) x) (_ "\"\"")))
+
+  ;; Overlay right rows in a read-only staging snapshot; never publish them to the shard engine.
+  (def join-install ((s st/DbSnap) (j JoinBuild)) -> (res/Result st/DbSnap dbt/DbErr)
+    (match (st/db-table-by-name s (joinbuild-table j))
+      ((res/Err e) (res/Err e))
+      ((res/Ok td) (install-build s (dbt/tableschema-id (st/tabledata-schema td)) (joinbuild-pk-pos j) (joinbuild-rows j)))))
+
+  ;; Preserve all build-side row identities even when join keys repeat or are NULL.
+  (def- install-build ((s st/DbSnap) (tid i64) (i i64) (rs (list (list dbt/DbVal)))) -> (res/Result st/DbSnap dbt/DbErr)
+    (if (null rs) (res/Ok s) (match (nth i (car rs))
+      ((dbt/DbInt pk) (match (st/db-snap-put s tid (dbt/make-dbrow pk (apply vec (car rs))))
+         ((res/Err e) (res/Err e)) ((res/Ok next) (install-build next tid i (cdr rs)))))
+      (_ (res/Err (dbt/DbErrSql "broadcast row has invalid primary key"))))))
+
+  ;; In a merge, overlay disjoint user rows; the source already has the replicated catalog.
+  (def merge-snapshots ((base st/DbSnap) (incoming st/DbSnap)) -> (res/Result st/DbSnap dbt/DbErr)
+    (if (equal (st/dbsnap-name-to-id base) (st/dbsnap-name-to-id incoming))
+      (overlay-tables base incoming (map-keys (st/dbsnap-tables incoming)))
+      (res/Err (dbt/DbErrSql "merge source catalogs differ"))))
+
+  ;; Copy each user table and fail closed on a store error.
+  (def- overlay-tables ((base st/DbSnap) (src st/DbSnap) (ids (list i64))) -> (res/Result st/DbSnap dbt/DbErr)
+    (if (null ids) (res/Ok base)
+      (let* ((id (car ids)) (td (get (st/dbsnap-tables src) id)) (name (dbt/tableschema-name (st/tabledata-schema td))))
+        (cond ((string-eq-at name 0 "__") (overlay-tables base src (cdr ids)))
+              ((not (fx= id (get-or (st/dbsnap-name-to-id base) name -1)))
+               (res/Err (dbt/DbErrSql "merge source table ids differ")))
+              (t (match (overlay-rows base id (st/db-snap-all-rows src id))
+                   ((res/Err e) (res/Err e)) ((res/Ok next) (overlay-tables next src (cdr ids)))))))))
+
+  ;; Install immutable user rows into the unpublished merge target.
+  (def- overlay-rows ((base st/DbSnap) (tid i64) (rows (list dbt/DbRow))) -> (res/Result st/DbSnap dbt/DbErr)
+    (if (null rows) (res/Ok base) (match (st/db-snap-put base tid (car rows))
+      ((res/Err e) (res/Err e)) ((res/Ok next) (overlay-rows next tid (cdr rows))))))
+
+  ;; A half-open logical key interval, independent of migration; empty table matches any table.
+  (struct DistLock (table str) (lo i64) (hi i64))
+
+  ;; Committed endpoints are shared by all older snapshots, newest first.
+  (struct SsiCommit (ver i64) (reads (list DistLock)) (writes (list DistLock)) (in-conflict bool) (out-conflict bool))
+
+  ;; An active transaction pins its begin version and tracks both directions of rw conflicts.
+  ;; Incoming conflicts are resolved when the complete write footprint is submitted for certification.
+  (struct Siread (reads (list DistLock)) (expires i64) (in-conflict bool) (out-conflict bool))
+
+  ;; Statement leases order snapshot capture and validation with publication, not whole transactions.
+  (data SsiMsg
+    (SsiEnter (ref i64) (sid i64) (reads (list DistLock)) (writes (list DistLock)) (begin bool) (end bool) (cancel bool) (caller (pid SsiReply)))
+    (SsiLeave (ref i64) (id i64) (writes (list DistLock)) (committed bool) (status sym) (caller (pid SsiReply))) (SsiStop))
+
+  ;; Replies distinguish the caller's RPC ref from the coordinator's lease id / snapshot sequence.
+  (data SsiReply (SsiGrant (ref i64) (id i64)) (SsiDenied (ref i64) (msg str)) (SsiReleased (ref i64)))
+
+  ;; Cluster-local predicate tracker shared by all routes and sessions.
+  (struct DistSsiCoord (actor (pid SsiMsg)))
+
+  ;; Mode transitions fence fast writes at their existing request destinations.
+  (data SsiMode (SsiModeReq (on bool) (ref i64) (to (pid SsiModeReply))) (SsiModeStop))
+
+  ;; Tagged acknowledgement of a publication-lane mode transition.
+  (data SsiModeReply (SsiModeAck (ref i64) (result (res/Result bool str))))
+
+  ;; Acknowledge only after all ingress actors have applied the requested mode.
+  (def ssi-mode-reply ((to (pid SsiModeReply)) (ref i64) (r (res/Result bool str))) -> bool !actors
+    (send to (SsiModeAck ref r)))
+
+  ;; Late acknowledgements cannot satisfy a later transition.
+  (def- set-mode ((mode (pid SsiMode)) (on bool)) -> (res/Result bool str) (!actors !io)
+    (let* ((ref (net/acr-monotonic-ns)) (_ (send mode (SsiModeReq on ref (self)))))
+      (recv-match ((SsiModeAck r result) :when (fx= r ref) result)
+                  ((:after 190000) (res/Err "in doubt: publication mode transition timed out")))))
+
+  ;; Router and shard owners return this before any ungated write can publish in SSI mode.
+  (def needs-ssi () -> str "NeedsSsi")
+
+  ;; Cluster admission state. Non-normal publication outcomes invalidate all extant snapshots.
+  (struct CertState (active (map i64 Siread)) (history (list SsiCommit)) (next i64) (mode (pid SsiMode)) (enabled bool) (blocked sym))
+
+  ;; Key and relation must both overlap for a write to invalidate a predicate.
+  (def- touches ((a DistLock) (xs (list DistLock))) -> bool
+    (and (not (null xs)) (let ((b (car xs)))
+      (or (and (or (equal (string-downcase (distlock-table a)) (string-downcase (distlock-table b))) (equal (distlock-table a) "") (equal (distlock-table b) ""))
+               (fx< (distlock-lo a) (distlock-hi a)) (fx< (distlock-lo b) (distlock-hi b))
+               (fx< (distlock-lo a) (distlock-hi b)) (fx< (distlock-lo b) (distlock-hi a)))
+          (touches a (cdr xs))))))
+
+  ;; Detect an rw antidependency using global key space rather than physical shard ids.
+  (def- rw-conflict ((rs (list DistLock)) (ws (list DistLock))) -> bool
+    (and (not (null rs)) (or (touches (car rs) ws) (rw-conflict (cdr rs) ws))))
+
+  ;; Test only overlapping committed endpoints, never writes visible in the reader's snapshot.
+  (def- committed-edge ((cs (list SsiCommit)) (sid i64) (xs (list DistLock)) (kind sym)) -> bool
+    (and (not (null xs)) (not (null cs)) (fx> (ssicommit-ver (car cs)) sid)
+      (let ((c (car cs)))
+        (or (cond ((eq kind 'out) (rw-conflict xs (ssicommit-writes c)))
+                  ((eq kind 'in) (rw-conflict (ssicommit-reads c) xs))
+                  ((eq kind 'late-in) (and (ssicommit-out-conflict c) (rw-conflict xs (ssicommit-writes c))))
+                  (t (and (ssicommit-in-conflict c) (rw-conflict (ssicommit-reads c) xs))))
+            (committed-edge (cdr cs) sid xs kind)))))
+
+  ;; A lazy read can discover an incoming edge to a writer that has already committed.
+  (def- note-in ((cs (list SsiCommit)) (sid i64) (rs (list DistLock)) (acc (list SsiCommit))) -> (list SsiCommit)
+    (if (or (null rs) (null cs) (fx<= (ssicommit-ver (car cs)) sid)) (append (reverse acc) cs)
+      (let ((c (car cs))) (note-in (cdr cs) sid rs
+        (cons (if (or (ssicommit-in-conflict c) (not (rw-conflict rs (ssicommit-writes c)))) c
+                (ssicommit-with-in-conflict c t)) acc)))))
+
+  ;; Check incoming edges from transactions that have not committed or rolled back yet.
+  (def- incoming-active ((ws (list DistLock)) (a (map i64 Siread)) (ids (list i64)) (sid i64)) -> bool
+    (and (not (null ws)) (not (null ids))
+      (or (and (not (fx= (car ids) sid)) (rw-conflict (siread-reads (get a (car ids))) ws))
+          (incoming-active ws a (cdr ids) sid))))
+
+  ;; Record outgoing edges to this newly committed writer without per-session history copies.
+  (def- note-out ((a (map i64 Siread)) (ids (list i64)) (ws (list DistLock))) -> (map i64 Siread)
+    (if (or (null ws) (null ids)) a
+      (let* ((i (car ids)) (p (get a i)))
+        (note-out (if (or (siread-out-conflict p) (not (rw-conflict (siread-reads p) ws))) a
+                    (put a i (siread-with-out-conflict p t))) (cdr ids) ws))))
+
+  ;; Drop idle snapshots and, under history pressure, abort snapshots older than the bounded window.
+  (def- expire ((a (map i64 Siread)) (ids (list i64)) (now i64) (floor i64)) -> (map i64 Siread)
+    (if (null ids) a
+      (let ((i (car ids))) (expire (if (or (fx< i floor) (fx<= (siread-expires (get a i)) now)) (del a i) a)
+        (cdr ids) now floor))))
+
+  ;; Find the oldest still-registered snapshot without assuming map iteration order.
+  (def- min-active-snap ((ids (list i64)) (best i64)) -> i64
+    (if (null ids) best (min-active-snap (cdr ids) (if (fx< (car ids) best) (car ids) best))))
+
+  ;; Retain at most one bounded shared window and nothing at or before the oldest active snapshot.
+  (def- retain ((cs (list SsiCommit)) (min-snap i64) (left i64) (acc (list SsiCommit))) -> (list SsiCommit)
+    (if (or (null cs) (fx= left 0) (fx<= (ssicommit-ver (car cs)) min-snap)) (reverse acc)
+      (retain (cdr cs) min-snap (fx- left 1) (cons (car cs) acc))))
+
+  ;; After the final session leaves, unfence every publication lane before acknowledging it.
+  (def- ssi-gc ((s CertState)) -> CertState (!actors !io)
+    (let* ((cs (certstate-history s)) (a (certstate-active s))
+           (floor (if (fx> (len cs) 1024) (ssicommit-ver (nth 1024 cs)) 0))
+           (m (expire a (map-keys a) (net/acr-monotonic-ns) floor)) (ids (map-keys m))
+           (next (certstate-with-active (certstate-with-history s (if (null ids) nil (retain cs (min-active-snap ids (certstate-next s)) 1024 nil))) m)))
+      (if (and (null ids) (certstate-enabled next) (not (eq (certstate-blocked next) 'broken)))
+        (match (set-mode (certstate-mode next) nil)
+          ((res/Ok _) (certstate-with-enabled next nil)) (_ (certstate-with-blocked next 'broken))) next)))
+
+  ;; Publish write footprints only when the owner has finished, then release the certification lease.
+  (def- ssi-held ((s CertState) (sid i64) (id i64) (begin bool) (end bool) (to (pid SsiReply))) -> bool (!actors !io)
+    (recv-match
+      ((SsiLeave ref token ws committed status from) :when (and (fx= token id) (equal from to))
+       (let* ((a (certstate-active s)) (p (if (and end committed) (get a sid) nil))
+              (live (if (or end (and begin (not committed))) (del a sid) a))
+              (block (cond ((or (eq status 'broken) (eq (certstate-blocked s) 'broken)) 'broken)
+                           ((eq status 'recovered) 'normal) ((eq status 'uncertain) 'uncertain) (t (certstate-blocked s))))
+              (rs (if (null p) nil (siread-reads p)))
+              (cs (if (or (and (null rs) (null ws)) (fx= (len live) 0)) (certstate-history s)
+                    (cons (make-ssicommit id rs ws (and (not (null p)) (siread-in-conflict p))
+                            (and (not (null p)) (siread-out-conflict p))) (certstate-history s))))
+              (next (ssi-gc (make-certstate (if (eq status 'normal) (note-out live (map-keys live) ws) (map))
+                                cs (certstate-next s) (certstate-mode s) (certstate-enabled s) block)))
+              (_ (send to (SsiReleased ref)))) (ssi-loop next)))
+      ((SsiStop) (send (certstate-mode s) (SsiModeStop)))
+      ((:after 300000) (ssi-loop (certstate-with-blocked (certstate-with-active (certstate-with-history s nil) (map)) 'broken)))))
+
+  ;; Reject either a live pivot or the second edge of a pivot whose commit has already passed.
+  (def- admission-error ((s CertState) (sid i64) (p Siread) (rs (list DistLock)) (ws (list DistLock)) (begin bool) (cancel bool) (inc bool)) -> str
+    (let ((cs (certstate-history s)))
+      (cond ((and (not (eq (certstate-blocked s) 'normal)) (or begin (and (fx> sid 0) (not cancel))))
+             "in doubt: recover distributed decisions before starting or continuing SERIALIZABLE")
+            ((and (fx> sid 0) (not cancel) (not (has (certstate-active s) sid))) "40001: distributed snapshot expired")
+            ((and (not cancel) (or (and inc (or (siread-out-conflict p) (committed-edge cs sid rs 'out)))
+                                   (and (fx> sid 0) (or (committed-edge cs sid ws 'committed-pivot)
+                                                        (committed-edge cs sid rs 'late-in)))))
+             "40001: cross-shard rw dangerous structure")
+            ((and (fx> sid 0) (not cancel) (committed-edge cs sid ws 'out)) "40001: concurrent distributed write")
+            (t ""))))
+
+  ;; Activate the publication barrier only for the first serializable session.
+  (def- admit ((s CertState) (ref i64) (sid i64) (rs (list DistLock)) (ws (list DistLock))
+               (begin bool) (end bool) (cancel bool) (to (pid SsiReply))) -> bool (!actors !io)
+    (let* ((a (certstate-active s)) (cs (certstate-history s)) (p (get-or a sid (make-siread nil 0 nil nil)))
+           (inc (or (incoming-active ws a (map-keys a) sid) (committed-edge cs sid ws 'in)))
+           (err (admission-error s sid p rs ws begin cancel inc)) (now (net/acr-monotonic-ns))
+           (all (append rs (siread-reads p))))
+      (match (cond ((fx> (fx- now ref) 280000000000) (res/Err "in doubt: certification admission expired in queue"))
+                   ((not (equal err "")) (res/Err err))
+                   ((and begin (fx>= (len a) 256)) (res/Err "40001: too many distributed serializable sessions"))
+                   ((fx> (len all) 4096) (res/Err "40001: distributed read footprint exceeds 4096 predicates"))
+                   ((and begin (not (certstate-enabled s))) (set-mode (certstate-mode s) t))
+                   (t (res/Ok t)))
+        ((res/Err e) (let* ((next (ssi-gc (certstate-with-active s (del a sid)))) (_ (send to (SsiDenied ref e)))) (ssi-loop next)))
+        ((res/Ok _) (let* ((id (certstate-next s)) (owner (if begin id sid))
+                         (p1 (make-siread all (fx+ now 60000000000) inc (or (siread-out-conflict p) (committed-edge cs sid rs 'out))))
+                         (live (if (and (fx> owner 0) (or begin (has a owner))) (put a owner p1) a))
+                         (next (make-certstate live (note-in cs sid rs nil) (fx+ id 1) (certstate-mode s) (or begin (certstate-enabled s)) (certstate-blocked s)))
+                         (_ (send to (SsiGrant ref id))))
+                     (ssi-held next owner id begin end to))))))
+
+  ;; Expire abandoned sessions even with no traffic, or before considering a queued request.
+  (def- ssi-loop ((s CertState)) -> bool (!actors !io)
+    (let ((ms (if (fx= (len (certstate-active s)) 0) 60000 1000)))
+      (recv-match
+        ((SsiEnter ref sid rs ws begin end cancel to) (admit (ssi-gc s) ref sid rs ws begin end cancel to))
+        ((SsiLeave ref _ _ _ _ to) (let ((_ (send to (SsiDenied ref "expired certification lease")))) (ssi-loop s)))
+        ((SsiStop) (send (certstate-mode s) (SsiModeStop)))
+        ((:after ms) (ssi-loop (ssi-gc s))))))
+
+  ;; Start one shared certification actor per cluster, with an owner-provided publication barrier.
+  (def ssi-start ((mode (pid SsiMode))) -> DistSsiCoord (!actors !io)
+    (make-distssicoord (spawn ssi-loop (list (make-certstate (map) nil 1 mode nil 'normal)))))
+
+  ;; Ensure the next sequential RPC from this actor samples a strictly later clock value.
+  (def- after-ref ((ref i64)) -> bool !io
+    (or (fx> (net/acr-monotonic-ns) ref) (after-ref ref)))
+
+  ;; Return a tagged grant or a serialization failure before executing a statement.
+  (def ssi-enter ((c DistSsiCoord) (sid i64) (rs (list DistLock)) (ws (list DistLock)) (begin bool) (end bool) (cancel bool)) -> (res/Result i64 str) (!actors !io)
+    (let* ((ref (net/acr-monotonic-ns)) (_ (send (distssicoord-actor c) (SsiEnter ref sid rs ws begin end cancel (self))))
+           (_ (after-ref ref)))
+      (recv-match ((SsiGrant r id) :when (fx= r ref) (res/Ok id)) ((SsiDenied r e) :when (fx= r ref) (res/Err e))
+                  ((:after 305000) (res/Err "in doubt: certification admission timed out")))))
+
+  ;; Close the statement lease only after writes have finished; never consume a stale reply.
+  (def ssi-leave ((c DistSsiCoord) (id i64) (ws (list DistLock)) (committed bool) (status sym)) -> bool (!actors !io)
+    (let* ((ref (net/acr-monotonic-ns)) (_ (send (distssicoord-actor c) (SsiLeave ref id ws committed status (self))))
+           (_ (after-ref ref)))
+      (recv-match ((SsiReleased r) :when (fx= r ref) t) ((SsiDenied r _) :when (fx= r ref) nil) ((:after 30000) nil))))
+
+  ;; A timed-out publisher may still be running; distinguish unknown outcomes from clean rejections.
+  (def (publication-status a) ((r (res/Result a str))) -> sym
+    (match r ((res/Err e) (cond ((or (string-eq-at e 0 "in doubt: statement worker") (equal e "shard RPC timed out")) 'broken)
+                               ((fx>= (string-find e "in doubt" 0) 0) 'uncertain) (t 'normal))) (_ 'normal)))
+
+  ;; Stop the tracker after SQL users have disconnected.
+  (def ssi-stop ((c DistSsiCoord)) -> bool !actors (send (distssicoord-actor c) (SsiStop)))
+
+  ;; Monitoring snapshot of one range; qps is a recent rate, not a lifetime counter.
+  (struct ShardLoad (lo i64) (hi i64) (rows i64) (qps f64))
+
+  ;; Hot and cold budgets are separate to provide hysteresis between split and merge.
+  (struct RebalancePolicy (min-shards i64) (max-shards i64) (cooldown-ms i64)
+    (split-rows i64) (merge-rows i64) (split-qps f64) (merge-qps f64))
+
+  ;; A policy step proposes at most one topology change.
+  (data RebalanceAction (RebalanceNone) (RebalanceSplit (key i64)) (RebalanceMerge (key i64)))
+
+  ;; First overloaded range that can be split into two nonempty intervals.
+  (def- hot ((p RebalancePolicy) (xs (list ShardLoad))) -> (? i64)
+    (if (null xs) nil
+      (let* ((x (car xs)) (lo (shardload-lo x)) (hi (shardload-hi x)))
+        (if (and (fx< lo hi) (fx< (fx+ lo 1) hi)
+                 (or (fx> (shardload-rows x) (rebalancepolicy-split-rows p))
+                     (f64> (shardload-qps x) (rebalancepolicy-split-qps p))))
+          (if (and (fx< lo 0) (fx>= hi 0)) (fx/ (fx+ lo hi) 2) (fx+ lo (fx/ (fx- hi lo) 2)))
+          (hot p (cdr xs))))))
+
+  ;; First adjacent pair whose combined load is still below both cold thresholds.
+  (def- cold ((p RebalancePolicy) (xs (list ShardLoad))) -> (? i64)
+    (if (or (null xs) (null (cdr xs))) nil
+      (let ((a (car xs)) (b (car (cdr xs))))
+        (if (and (fx= (shardload-hi a) (shardload-lo b))
+                 (fx<= (shardload-rows a) (fx- (rebalancepolicy-merge-rows p) (shardload-rows b)))
+                 (not (f64> (f64+ (shardload-qps a) (shardload-qps b)) (rebalancepolicy-merge-qps p))))
+          (shardload-hi a) (cold p (cdr xs))))))
+
+  ;; Malformed or nonfinite load observations cannot trigger a topology change.
+  (def- valid-loads ((xs (list ShardLoad))) -> bool
+    (or (null xs) (let ((x (car xs)))
+      (and (fx>= (shardload-rows x) 0) (not (f64< (shardload-qps x) 0.0)) (dbt/db-f64-finite-p (shardload-qps x))
+           (valid-loads (cdr xs))))))
+
+  ;; Apply cooldown and shard bounds, then prefer hot splits over cold merges.
+  (def choose-rebalance ((p RebalancePolicy) (xs (list ShardLoad)) (age-ms i64)) -> RebalanceAction
+    (let ((n (len xs)) (lo (rebalancepolicy-min-shards p)) (hi (rebalancepolicy-max-shards p)))
+      (if (or (fx< lo 1) (fx> hi 256) (fx> lo hi) (fx< (rebalancepolicy-cooldown-ms p) 0)
+              (fx< age-ms (rebalancepolicy-cooldown-ms p)) (fx< (rebalancepolicy-merge-rows p) 0)
+              (fx<= (rebalancepolicy-split-rows p) (rebalancepolicy-merge-rows p))
+              (f64< (rebalancepolicy-merge-qps p) 0.0) (not (f64> (rebalancepolicy-split-qps p) (rebalancepolicy-merge-qps p)))
+              (not (valid-loads xs))) (RebalanceNone)
+        (let* ((a (if (fx< n hi) (hot p xs) nil)) (b (if (and (null a) (fx> n lo)) (cold p xs) nil)))
+          (cond ((not (null a)) (RebalanceSplit a)) ((not (null b)) (RebalanceMerge b)) (t (RebalanceNone))))))))

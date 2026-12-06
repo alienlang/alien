@@ -188,6 +188,8 @@ static void rt_streams_load_opt_sym(void *h, const char *name, void *dst) {
     if (sym) memcpy(dst, &sym, sizeof(sym));
 }
 
+static bool rt_streams_sync_handle(RtState *st, CUstream s, char *errcode, char *errbuf, size_t errsz);
+
 static RtCudaStreamsState *rt_streams_ensure(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!st || !st->is_cuda || !st->cu.loaded) {
         if (errcode) strcpy(errcode, "ERR_NO_CUDA");
@@ -196,6 +198,12 @@ static RtCudaStreamsState *rt_streams_ensure(RtState *st, char *errcode, char *e
     }
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
     if (!ss) {
+        /* Small bulk uploads stay async on the default stream while no other stream
+         * exists. Drain them once before the first non-blocking stream can read the
+         * tensors (graph capture already synced the stream before it began). */
+        if (!st->cu.is_capturing && !rt_streams_sync_handle(st, st->cu.stream, errcode, errbuf, errsz)) {
+            return NULL;
+        }
         ss = (RtCudaStreamsState *)calloc(1, sizeof(RtCudaStreamsState));
         if (!ss) {
             if (errcode) strcpy(errcode, "ERR_OOM");

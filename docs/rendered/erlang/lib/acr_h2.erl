@@ -1,7 +1,8 @@
-% [Alien pure view (erlang) | 145 fns, 19 structs | 84 effectful]
+% [Alien pure view (erlang) | 142 fns, 18 structs | 84 effectful]
 % effects: spawn=11
 -module(acr_h2).
 -export([make_h2frame/4, h2frame_ftype/1, h2frame_flags/1, h2frame_stream_id/1, h2frame_payload/1, hpackctx_entries/1, hpackctx_size/1, hpackctx_max_size/1, acr_h2_preface/0, acr_h2_encode_frame/4, acr_h2_decode_frame/2, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, acr_h2_hpack_int_encode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, acr_h2_hpack_int_decode/3, acr_h2_hpack_decode/2, acr_h2_tcp_transport/1, acr_h2_make_transport/3, acr_h2_response/3, acr_h2_req_method/1, acr_h2_req_path/1, acr_h2_req_scheme/1, acr_h2_req_authority/1, acr_h2_req_headers/1, acr_h2_req_body/1, acr_h2_resp_status/1, acr_h2_resp_headers/1, acr_h2_resp_body/1, acr_h2_req_trailers/1, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0, acr_h2_serve_transport_opts/4, acr_h2_serve_transport/2, acr_h2_start_opts/4, acr_h2_start/2, acr_h2_serve/2, acr_h2_port/1, acr_h2_stop/1, acr_h2_connect_transport_opts/4, acr_h2_connect_transport/3, acr_h2_connect_opts/3, acr_h2_connect/2, acr_h2_request_async/5, acr_h2_request_async_within/6, acr_h2_await/2, acr_h2_request_timeout/6, acr_h2_request/5, acr_h2_reset_stream/3, acr_h2_cancel_stream/2, acr_h2_ping/3, acr_h2_close/1]).
+-export_type([h2reqmap/0, h2respmap/0]).
 
 %% Per-stream client receive assembly state (clen is -1 when no content-length was received).
 -record(h2clistream, {reply_to, method, status, headers, body_chunks, recv_bytes, clen, recv_win, recv_consumed, headers_done}).
@@ -57,14 +58,11 @@
 %% Result of decoding an HPACK header block.
 %% -type hpackdecoderes() :: {hpackok, list({string(), string()}), hpackctx()} | {hpackerr, string()}.
 
-%% Tagged union of values stored in HTTP/2 request and response maps.
-%% -type h2val() :: {h2vint, integer()} | {h2vstr, string()} | {h2vhdrs, #{string() => string()}}.
+%% HTTP/2 request record containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
+-type h2reqmap() :: #{':authority' := string(), ':body' := string(), ':headers' := #{string() => string()}, ':method' := string(), ':path' := string(), ':scheme' := string(), ':trailers' := #{string() => string()}}.
 
-%% HTTP/2 request map containing :method, :path, :scheme, :authority, :headers, :trailers, :body.
-%% -type h2reqmap() :: #{atom() => h2val()}.
-
-%% HTTP/2 response map containing :status, :headers, :body.
-%% -type h2respmap() :: #{atom() => h2val()}.
+%% HTTP/2 response record containing :status, :headers, :body.
+-type h2respmap() :: #{':body' := string(), ':headers' := #{string() => string()}, ':status' := integer()}.
 
 %% Outcome of an HTTP/2 client request; trailers are kept apart from the initial response headers.
 %% -type h2result() :: {h2ok, integer(), #{string() => string()}, string(), integer(), #{string() => string()}} | {h2streamreset, integer(), integer()} | {h2goawayerr, integer(), integer(), string()} | {h2err, string()}.
@@ -591,99 +589,66 @@ transport_read_exact(Tr, Buf, Need, TimeoutMs) ->
         end
     end.
 
-%% Build a typed HTTP/2 response map with :status, :headers, and :body.
+%% Build a typed HTTP/2 response record with :status, :headers, and :body.
 % -spec acr_h2_response(integer(), #{string() => string()}, string()) -> h2respmap().
 acr_h2_response(Status, Headers, Body) ->
-    M0 = #{':status' => {h2vint, Status}},
-    M1 = al_put(M0, ':headers', {h2vhdrs, Headers}),
-    M2 = al_put(M1, ':body', {h2vstr, Body}),
-    M2.
+    #{':status' => Status, ':headers' => Headers, ':body' => Body}.
 
-%% Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
-% @macro
-h2_map_field(M, K, Tag, Fallback) ->
-    ['if', [has, M, K], [match, [get, M, K], [[Tag, v], v], ['_', Fallback]], Fallback].
-
-%% Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
-% local
-% -spec h2_map_str(#{atom() => h2val()}, atom(), string()) -> string().
-h2_map_str(M, K, Fallback) ->
-    h2_map_field(M, K, h2vstr, Fallback).
-
-%% Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
-% local
-% -spec h2_map_i64(#{atom() => h2val()}, atom(), integer()) -> integer().
-h2_map_i64(M, K, Fallback) ->
-    h2_map_field(M, K, h2vint, Fallback).
-
-%% Extract a string-to-string header map from an H2Val map, returning empty map if missing.
-% local
-% -spec h2_map_hdrs(#{atom() => h2val()}, atom()) -> #{string() => string()}.
-h2_map_hdrs(M, K) ->
-    h2_map_field(M, K, h2vhdrs, #{}).
-
-%% Return the :method string from an HTTP/2 request map.
+%% Return the :method string from an HTTP/2 request record.
 % -spec acr_h2_req_method(h2reqmap()) -> string().
 acr_h2_req_method(Req) ->
-    h2_map_str(Req, ':method', "").
+    maps:get(':method', Req, nil).
 
-%% Return the :path string from an HTTP/2 request map.
+%% Return the :path string from an HTTP/2 request record.
 % -spec acr_h2_req_path(h2reqmap()) -> string().
 acr_h2_req_path(Req) ->
-    h2_map_str(Req, ':path', "/").
+    maps:get(':path', Req, nil).
 
-%% Return the :scheme string from an HTTP/2 request map.
+%% Return the :scheme string from an HTTP/2 request record.
 % -spec acr_h2_req_scheme(h2reqmap()) -> string().
 acr_h2_req_scheme(Req) ->
-    h2_map_str(Req, ':scheme', "http").
+    maps:get(':scheme', Req, nil).
 
-%% Return the :authority string from an HTTP/2 request map.
+%% Return the :authority string from an HTTP/2 request record.
 % -spec acr_h2_req_authority(h2reqmap()) -> string().
 acr_h2_req_authority(Req) ->
-    h2_map_str(Req, ':authority', "").
+    maps:get(':authority', Req, nil).
 
-%% Return the :headers map from an HTTP/2 request map.
+%% Return the :headers map from an HTTP/2 request record.
 % -spec acr_h2_req_headers(h2reqmap()) -> #{string() => string()}.
 acr_h2_req_headers(Req) ->
-    h2_map_hdrs(Req, ':headers').
+    maps:get(':headers', Req, nil).
 
-%% Return the :body string from an HTTP/2 request map.
+%% Return the :body string from an HTTP/2 request record.
 % -spec acr_h2_req_body(h2reqmap()) -> string().
 acr_h2_req_body(Req) ->
-    h2_map_str(Req, ':body', "").
+    maps:get(':body', Req, nil).
 
-%% Return the :status code from an HTTP/2 response map.
+%% Return the :status code from an HTTP/2 response record.
 % -spec acr_h2_resp_status(h2respmap()) -> integer().
 acr_h2_resp_status(Resp) ->
-    h2_map_i64(Resp, ':status', 200).
+    maps:get(':status', Resp, nil).
 
-%% Return the :headers map from an HTTP/2 response map.
+%% Return the :headers map from an HTTP/2 response record.
 % -spec acr_h2_resp_headers(h2respmap()) -> #{string() => string()}.
 acr_h2_resp_headers(Resp) ->
-    h2_map_hdrs(Resp, ':headers').
+    maps:get(':headers', Resp, nil).
 
-%% Return the :body string from an HTTP/2 response map.
+%% Return the :body string from an HTTP/2 response record.
 % -spec acr_h2_resp_body(h2respmap()) -> string().
 acr_h2_resp_body(Resp) ->
-    h2_map_str(Resp, ':body', "").
+    maps:get(':body', Resp, nil).
 
 %% Return the request trailer fields (kept apart from :headers so trailers never override them).
 % -spec acr_h2_req_trailers(h2reqmap()) -> #{string() => string()}.
 acr_h2_req_trailers(Req) ->
-    h2_map_hdrs(Req, ':trailers').
+    maps:get(':trailers', Req, nil).
 
-%% Build an HTTP/2 request map from decoded pseudo-headers, regular headers, trailers, and body.
+%% Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
 % local
 % -spec make_req_map(string(), string(), string(), string(), #{string() => string()}, #{string() => string()}, string()) -> h2reqmap().
 make_req_map(Method, Path, Scheme, Authority, Headers, Trailers, Body) ->
-    M0 = #{':method' => {h2vstr, Method}},
-    M1 = al_put(M0, ':path', {h2vstr, Path}),
-    M2 = al_put(M1, ':scheme', {h2vstr, Scheme}),
-    M3 = al_put(M2, ':authority', {h2vstr, Authority}),
-    M4 = al_put(M3, ':headers', {h2vhdrs, Headers}),
-    M5 = al_put(M4, ':trailers', {h2vhdrs, Trailers}),
-    M6 = al_put(M5, ':body', {h2vstr, Body}),
-    M6.
+    #{':method' => Method, ':path' => Path, ':scheme' => Scheme, ':authority' => Authority, ':headers' => Headers, ':trailers' => Trailers, ':body' => Body}.
 
 %% Return the default receive body bound (16 MiB) applied by servers and clients.
 % -spec acr_h2_default_max_body() -> integer().
@@ -1217,9 +1182,9 @@ h2_srv_reader_loop(Tr, Buf, MaxFrame, Coord, Credits) ->
 % -spec srv_worker_run(fun((h2reqmap()) -> h2respmap()), pid(), pid(), integer(), h2reqmap()) -> boolean().
 srv_worker_run(Handler, Writer, Coord, Sid, Req) ->
     Resp = Handler(Req),
-    Body = acr_h2_resp_body(Resp),
-    (Writer ! h2wsendresp(Sid, acr_h2_resp_status(Resp), acr_h2_resp_headers(Resp), Body)),
-    (Coord ! h2srvworkerdone(Sid, self(), srv_small_job_p(acr_h2_req_body(Req), Body))),
+    Body = maps:get(':body', Resp, nil),
+    (Writer ! h2wsendresp(Sid, maps:get(':status', Resp, nil), maps:get(':headers', Resp, nil), Body)),
+    (Coord ! h2srvworkerdone(Sid, self(), srv_small_job_p(maps:get(':body', Req, nil), Body))),
     true.
 
 %% Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;

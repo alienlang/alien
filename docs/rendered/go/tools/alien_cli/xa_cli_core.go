@@ -2165,10 +2165,10 @@ func xacTargetTable() any {
 	return []any{
 		[]any{"x86-64-linux", "x86_64-linux", "x86-64"},
 		[]any{"aarch64-linux", "arm64-linux", "aarch64"},
-		[]any{"aarch64-apple-darwin", "arm64-apple-darwin", "arm64-macos"},
+		[]any{"aarch64-apple-darwin", "arm64-apple-darwin", "arm64-macos", "aarch64-darwin"},
 		[]any{"aarch64-apple-ios", "arm64-ios"},
 		[]any{"aarch64-apple-ios-sim", "arm64-ios-sim"},
-		[]any{"aarch64-linux-android", "arm64-android", "android-arm64"},
+		[]any{"aarch64-linux-android", "aarch64-android", "arm64-android", "android-arm64"},
 		[]any{"x86-64-linux-android", "x86_64-linux-android", "android-x64"},
 		[]any{"x86-64-pc-windows-msvc", "x86_64-pc-windows-msvc", "x86-64-windows", "win64"},
 		[]any{"wasm32-unknown-unknown", "wasm32", "wasm32-web"},

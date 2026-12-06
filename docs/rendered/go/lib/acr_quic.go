@@ -1546,9 +1546,9 @@ func applyPeerTp(c QConn, m map[int64]string) QConn {
 // local
 func clientStart(c QConn) QConn {
 	hs := qconnHs(c)
-	ch := qc.tlsBuildCh(
+	ch := qc.quicBuildCh(
 		qhsRandom(hs),
-		qhsPub(hs),
+		qhsPriv(hs),
 		quicconfigAlpn(qconnCfg(c)),
 		encodeTp(c),
 		qhsCipherPref(hs),
@@ -1556,7 +1556,7 @@ func clientStart(c QConn) QConn {
 	return queueCrypto(qconnWithHs(c, qhsWithTranscript(hs, ch)), 0, ch)
 }
 
-// Client: ServerHello -> cipher suite, X25519 secret, handshake keys.
+// Client: ServerHello -> cipher suite, X25519 or X25519MLKEM768 secret, handshake keys.
 // local
 func cliOnSh(c QConn, body string, raw string) QConn {
 	hs := qconnHs(c)
@@ -1565,9 +1565,9 @@ func cliOnSh(c QConn, body string, raw string) QConn {
 		return fail(c, 306, "bad ServerHello")
 	} else {
 		cipher := alHead(sh)
-		shared := tls.x25519Scalarmult(qhsPriv(hs), alTail(sh))
-		if alEqual(shared, zeros(32)) {
-			return fail(c, 303, "degenerate X25519 share")
+		shared := qc.quicCliKex(qhsPriv(hs), alTail(sh))
+		if (alLen(shared) == 0) {
+			return fail(c, 303, "degenerate key share")
 		} else {
 			tr := alCat(qhsTranscript(hs), raw)
 			sec := hsSecrets(shared, sha256(tr))
@@ -1682,13 +1682,13 @@ func srvOnCh(c QConn, body string, raw string) QConn {
 		return fail(c, qc.tlschparsedErr(ch), "bad ClientHello")
 	} else {
 		tpm := decodeTp(qc.tlschparsedTp(ch), 0, map[any]any{})
-		shared := tls.x25519Scalarmult(qhsPriv(hs), qc.tlschparsedPeerPub(ch))
+		kx := qc.quicSrvKex(qhsPriv(hs), qc.tlschparsedPeerPub(ch))
 		if (tpm == nil) {
 			return fail(c, 8, "malformed transport parameters")
-		} else if alEqual(shared, zeros(32)) {
-			return fail(c, 303, "degenerate X25519 share")
+		} else if (alLen(alTail(kx)) == 0) {
+			return fail(c, 303, "degenerate key share")
 		} else {
-			return srvFlight(applyPeerTp(c, tpm), hs, shared, ch, raw)
+			return srvFlight(applyPeerTp(c, tpm), hs, kx, ch, raw)
 		}
 	}
 }
@@ -1696,15 +1696,15 @@ func srvOnCh(c QConn, body string, raw string) QConn {
 // Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
 // CertificateVerify and Finished with negotiated handshake and 1-RTT keys.
 // local
-func srvFlight(c0 QConn, hs Qhs, shared string, ch qc.Tlschparsed, raw string) QConn {
+func srvFlight(c0 QConn, hs Qhs, kx struct{ Head string; Tail string }, ch qc.Tlschparsed, raw string) QConn {
 	if alTruthy(connDone(c0)) {
 		return c0
 	} else {
 		cfg := qconnCfg(c0)
 		cipher := qc.tlschparsedCipher(ch)
-		sh := qc.tlsBuildSh(qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, qhsPub(hs))
+		sh := qc.tlsBuildSh(qhsRandom(hs), qc.tlschparsedSessionId(ch), cipher, kx.Head)
 		tr1 := alCat(raw, sh)
-		sec := hsSecrets(shared, sha256(tr1))
+		sec := hsSecrets(kx.Tail, sha256(tr1))
 		ee := qc.tlsBuildEe(qc.tlschparsedAlpn(ch), encodeTp(c0))
 		cert := qc.tlsBuildCert(qc.quicEd25519Cert(quicconfigSeed(cfg), quicconfigPub(cfg)))
 		tr2 := alCat(tr1, ee, cert)
@@ -4473,7 +4473,7 @@ func listenOpts(host string, port int64, cfg QuicConfig, cipherPref int64, noMig
 	}
 }
 
-// Bind a UDP socket on host:port and start a QUIC listener with an optional TLS 1.3 cipher preference.
+// Bind a UDP socket on host:port and start a QUIC listener with an optional cipher preference OR qc/kex-* bits.
 // !caps: (!io !actors !fs-ro)
 func quicListenCipher(host string, port int64, cfg QuicConfig, cipherPref int64) *QuicListener {
 	return listenOpts(host, port, cfg, cipherPref, nil)
@@ -4540,7 +4540,7 @@ func quicListenerClose(l QuicListener) bool {
 	return quicAwait(tag, 60000, QRBool{Tag: tg, Ok: ok}, ok, nil)
 }
 
-// Connect to host:port with an optional TLS 1.3 cipher preference (0 default, 0x1301 AES-128-GCM, 0x1303 ChaCha20).
+// Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
 // !caps: (!io !actors !fs-ro)
 func quicConnectCipher(host string, port int64, cfg QuicConfig, tmo int64, cipherPref int64) *QuicConn {
 	ip := func() any { if alEqual(host, "localhost") { return "127.0.0.1" }; return host }()

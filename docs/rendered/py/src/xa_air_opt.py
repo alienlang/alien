@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1994,4 +1994,316 @@ def xa_air_opt_dce_fn(fn):
         return fn
     else:
         return xa_air_opt_rebuild_fn(fn, head(dr))
+
+# Canonical ordered strict predicate of an `l.fcmp` operand list, "olt" or "ogt" (aliases included), else nil.
+def xa_air_opt_l_fmm_pred(args):
+    p = (
+        str(xa_air_v_op_arg1(head(args)))
+        if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+        else ""
+    )
+    if (al_equal(p, "olt") or al_equal(p, "lt") or al_equal(p, "<")):
+        return "olt"
+    elif (al_equal(p, "ogt") or al_equal(p, "gt") or al_equal(p, ">")):
+        return "ogt"
+    else:
+        return None
+
+# The `l.fcmp` instruction of `insts` that defines `c` (scanning back from index `i`), or nil.
+def xa_air_opt_l_fmm_def(insts, i: int, c):
+    if (i < 0):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if (pairp(ds) and al_equal(str(head(head(ds))), str(c))):
+            if al_equal(str(xa_air_inst_op(ins)), "l.fcmp"):
+                return ins
+            else:
+                return None
+        else:
+            return xa_air_opt_l_fmm_def(insts, al_wrap((i - 1)), c)
+
+# Index of the only position where operand lists `xs` and `ys` (equal length) differ, else -1.
+def xa_air_opt_l_fmm_diff(xs, ys, i: int, k: int) -> int:
+    if ((xs is None) and (ys is None)):
+        return k
+    elif ((xs is None) or (ys is None)):
+        return -1
+    elif al_equal(head(xs), head(ys)):
+        return xa_air_opt_l_fmm_diff(tail(xs), tail(ys), al_wrap((i + 1)), k)
+    elif (k >= 0):
+        return -1
+    else:
+        return xa_air_opt_l_fmm_diff(tail(xs), tail(ys), al_wrap((i + 1)), i)
+
+# `(op p q)` computing what a `br` on `l.fcmp pred x y` passes (`tv` when true, `fv` when false), or nil.
+def xa_air_opt_l_fmm_sel(pred, x, y, tv, fv):
+    if (al_equal(tv, x) and al_equal(fv, y)):
+        return [("l.fmin" if al_equal(pred, "olt") else "l.fmax"), x, y]
+    elif (al_equal(tv, y) and al_equal(fv, x)):
+        return [("l.fmax" if al_equal(pred, "olt") else "l.fmin"), y, x]
+    else:
+        return None
+
+# Copy of operand list `xs` with position `k` replaced by `op`.
+def xa_air_opt_l_fmm_put(xs, k: int, op, i: int, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_l_fmm_put(tail(xs), k, op, al_wrap((i + 1)), cons((op if al_num_eq(i, k) else head(xs)), acc))
+
+# `(args k1 k2)` locating the one differing operand of two operand lists: top-level position k1 (k2 = -1), or
+# position k2 inside the `blk-ref` both lists hold at k1 (same target). Nil unless exactly one operand differs.
+def xa_air_opt_l_fmm_path(xs, ys):
+    k1 = xa_air_opt_l_fmm_diff(xs, ys, 0, -1)
+    if (k1 < 0):
+        return None
+    else:
+        a = nth(k1, xs)
+        b = nth(k1, ys)
+        if (al_eq(xa_air_v_op_tag(a), sym("blk-ref")) and
+            al_eq(xa_air_v_op_tag(b), sym("blk-ref")) and
+            al_equal(xa_air_v_op_arg1(a), xa_air_v_op_arg1(b))):
+            k2 = xa_air_opt_l_fmm_diff(xa_air_v_op_arg2(a), xa_air_v_op_arg2(b), 0, -1)
+            if (k2 < 0):
+                return None
+            else:
+                return [xs, k1, k2]
+        else:
+            return [xs, k1, -1]
+
+# The operand at path `p` (xa-air-opt-l-fmm-path) of operand list `xs`.
+def xa_air_opt_l_fmm_at(xs, p):
+    if (nth(2, p) < 0):
+        return nth(nth(1, p), xs)
+    else:
+        return nth(nth(2, p), xa_air_v_op_arg2(nth(nth(1, p), xs)))
+
+# Operand list `xs` with the operand at path `p` replaced by `op`.
+def xa_air_opt_l_fmm_set(xs, p, op):
+    k1 = nth(1, p)
+    k2 = nth(2, p)
+    if (k2 < 0):
+        return xa_air_opt_l_fmm_put(xs, k1, op, 0, None)
+    else:
+        r = nth(k1, xs)
+        return xa_air_opt_l_fmm_put(xs, k1, [sym("blk-ref"), xa_air_v_op_arg1(r), xa_air_opt_l_fmm_put(xa_air_v_op_arg2(r), k2, op, 0, None)], 0, None)
+
+# The empty, parameterless and attribute-free block the argument-free target `r` names, or nil.
+def xa_air_opt_l_fmm_arm(r, blocks, blkidx):
+    bi = (blkidx.get(xa_air_v_op_arg1(r)) if (xa_air_v_op_arg2(r) is None) else None)
+    if (bi is None):
+        return None
+    else:
+        b = al_vec_ref(blocks, bi)
+        if ((xa_air_blk_params(b) is None) and
+            al_num_eq(al_len(xa_air_blk_insts(b)), 0) and
+            (xa_air_blk_attrs(b) is None) and
+            (not (xa_air_blk_term(b) is None))):
+            return b
+        else:
+            return None
+
+# `(term-op attrs src t-args f-args path)` of the select a `br` with targets `r1` / `r2` performs (see the section
+# comment), or nil: one block J reached with different arguments, or two empty arms with matching terminators.
+def xa_air_opt_l_fmm_shape(r1, r2, term, blocks, blkidx):
+    if al_equal(xa_air_v_op_arg1(r1), xa_air_v_op_arg1(r2)):
+        p = xa_air_opt_l_fmm_path([r1], [r2])
+        if (p is None):
+            return None
+        else:
+            return ["jump", None, xa_air_term_src(term), [r1], [r2], p]
+    else:
+        b1 = xa_air_opt_l_fmm_arm(r1, blocks, blkidx)
+        b2 = (None if (b1 is None) else xa_air_opt_l_fmm_arm(r2, blocks, blkidx))
+        t1 = (None if (b2 is None) else xa_air_blk_term(b1))
+        t2 = (None if (b2 is None) else xa_air_blk_term(b2))
+        op = ("" if (b2 is None) else str(xa_air_term_op(t1)))
+        if ((not (b2 is None)) and
+            al_equal(op, str(xa_air_term_op(t2))) and
+            (al_equal(op, "ret") or
+                al_equal(op, "jump") or
+                al_equal(op, "tailcall") or
+                al_equal(op, "tailcall.u")) and
+            al_equal(xa_air_term_attrs(t1), xa_air_term_attrs(t2))):
+            p = xa_air_opt_l_fmm_path(xa_air_term_args(t1), xa_air_term_args(t2))
+            if (p is None):
+                return None
+            else:
+                return [op, xa_air_term_attrs(t1), xa_air_term_src(t1), xa_air_term_args(t1), xa_air_term_args(t2), p]
+        else:
+            return None
+
+# Name of the block parameter receiving the selected value at path `p` of operand list `xs` (the parameter of the
+# `blk-ref` target at the inner position), or nil when the value leaves through a `ret` / `tailcall` operand.
+def xa_air_opt_l_fmm_dest(xs, p, blocks, blkidx):
+    if (nth(2, p) < 0):
+        return None
+    else:
+        bi = blkidx.get(xa_air_v_op_arg1(nth(nth(1, p), xs)))
+        if (bi is None):
+            return None
+        else:
+            return xa_air_v_param_name(nth(nth(2, p), xa_air_blk_params(al_vec_ref(blocks, bi))))
+
+# Pushes onto `acc` the names of the parameters of `tparams` that edge arguments `as` pass `(var n)` to.
+def xa_air_opt_l_fmm_flow_args(as_, tparams, n, acc):
+    if ((not pairp(as_)) or (not pairp(tparams))):
+        return acc
+    else:
+        return xa_air_opt_l_fmm_flow_args(tail(as_), tail(tparams), n, (
+            cons(xa_air_v_param_name(head(tparams)), acc)
+            if (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and al_equal(xa_air_v_op_arg1(head(as_)), n))
+            else acc
+        ))
+
+# Pushes onto `acc` the parameters that the `blk-ref` operands among `ops` pass `(var n)` to.
+def xa_air_opt_l_fmm_flow_refs(ops, n, blocks, blkidx, acc):
+    if (not pairp(ops)):
+        return acc
+    else:
+        o = head(ops)
+        bi = (blkidx.get(xa_air_v_op_arg1(o)) if al_eq(xa_air_v_op_tag(o), sym("blk-ref")) else None)
+        return xa_air_opt_l_fmm_flow_refs(tail(ops), n, blocks, blkidx, (
+            acc
+            if (bi is None)
+            else xa_air_opt_l_fmm_flow_args(xa_air_v_op_arg2(o), xa_air_blk_params(al_vec_ref(blocks, bi)), n, acc)
+        ))
+
+# Pushes onto `acc` every block parameter some terminator of blocks b..nb-1 passes `(var n)` to.
+def xa_air_opt_l_fmm_flows(blocks, b: int, nb: int, n, blkidx, acc):
+    if (b >= nb):
+        return acc
+    else:
+        tm = xa_air_blk_term(al_vec_ref(blocks, b))
+        return xa_air_opt_l_fmm_flows(blocks, al_wrap((b + 1)), nb, n, blkidx, (
+            acc
+            if (tm is None)
+            else xa_air_opt_l_fmm_flow_refs(xa_air_term_args(tm), n, blocks, blkidx, acc)
+        ))
+
+# True when a name of worklist `wl` reaches, through block-parameter edges, operand name `xn` or `yn`: the select is
+# a loop-carried reduction. A walk past `fuel` names counts as one (keeping the branch is always correct).
+def xa_air_opt_l_fmm_carried_p(wl, seen, blocks, blkidx, xn, yn, fuel: int):
+    if (wl is None):
+        return None
+    elif (head(wl) in seen):
+        return xa_air_opt_l_fmm_carried_p(tail(wl), seen, blocks, blkidx, xn, yn, fuel)
+    elif (al_equal(head(wl), xn) or al_equal(head(wl), yn) or (fuel <= 0)):
+        return True
+    else:
+        return xa_air_opt_l_fmm_carried_p(xa_air_opt_l_fmm_flows(blocks, 0, al_len(blocks), head(wl), blkidx, tail(wl)), map_put(seen, head(wl), True), blocks, blkidx, xn, yn, al_wrap((fuel - 1)))
+
+# `(sel shape fcmp-inst)` when block `blk` ends in a fusable min/max `br` (see the section comment), else nil.
+def xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl):
+    term = xa_air_blk_term(blk)
+    targs = (
+        xa_air_term_args(term)
+        if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br"))
+        else None
+    )
+    shp = (
+        xa_air_opt_l_fmm_shape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+        if (pairp(targs) and
+            al_num_eq(xa_list_len(targs), 3) and
+            al_eq(xa_air_v_op_tag(nth(0, targs)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, targs)), sym("blk-ref")) and
+            al_eq(xa_air_v_op_tag(nth(2, targs)), sym("blk-ref")))
+        else None
+    )
+    insts = xa_air_blk_insts(blk)
+    ci = (
+        None
+        if (shp is None)
+        else xa_air_opt_l_fmm_def(insts, al_wrap((al_len(insts) - 1)), xa_air_v_op_arg1(nth(0, targs)))
+    )
+    cargs = (None if (ci is None) else xa_air_inst_args(ci))
+    pred = (
+        None
+        if ((ci is None) or (not al_num_eq(xa_list_len(cargs), 3)))
+        else xa_air_opt_l_fmm_pred(cargs)
+    )
+    tv = (None if (pred is None) else xa_air_opt_l_fmm_at(nth(3, shp), nth(5, shp)))
+    fv = (None if (pred is None) else xa_air_opt_l_fmm_at(nth(4, shp), nth(5, shp)))
+    if ((not (pred is None)) and
+        al_eq(xa_air_v_op_tag(tv), sym("var")) and
+        al_eq(xa_air_v_op_tag(fv), sym("var")) and
+        al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(tv, valtbl), "f64")) and
+        al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(fv, valtbl), "f64"))):
+        sel = xa_air_opt_l_fmm_sel(pred, nth(1, cargs), nth(2, cargs), tv, fv)
+        dst = (None if (sel is None) else xa_air_opt_l_fmm_dest(nth(3, shp), nth(5, shp), blocks, blkidx))
+        if (sel is None):
+            return None
+        elif ((not (dst is None)) and
+            al_truthy(xa_air_opt_l_fmm_carried_p([dst], {}, blocks, blkidx, xa_air_v_op_arg1(nth(1, cargs)), xa_air_v_op_arg1(nth(2, cargs)), 64))):
+            return None
+        else:
+            return [sel, shp, ci]
+    else:
+        return None
+
+# Block `blk` rewritten for match `m` (xa-air-opt-l-fmm-match): the select appended as `(= (nm f64) (op p q))` and
+# the `br` replaced by the arms' common terminator taking `nm` at the differing operand.
+def xa_air_opt_l_fmm_rewrite(blk, m, nm):
+    sel = nth(0, m)
+    shp = nth(1, m)
+    insts = xa_air_blk_insts(blk)
+    si = xa_air_mk_inst(
+        [[nm, "f64"]],
+        nth(0, sel),
+        [nth(1, sel), nth(2, sel)],
+        None,
+        xa_air_inst_src(nth(2, m)),
+        None
+    )
+    return xa_air_mk_blk(
+        xa_air_blk_id(blk),
+        xa_air_blk_name(blk),
+        xa_air_blk_params(blk),
+        xa_air_opt_licm_vec_append(insts, 0, al_len(insts), [si], None),
+        xa_air_mk_term(
+            nth(0, shp),
+            xa_air_opt_l_fmm_set(nth(3, shp), nth(5, shp), [sym("var"), nm]),
+            nth(2, shp),
+            nth(1, shp)
+        ),
+        xa_air_blk_attrs(blk)
+    )
+
+# First `(name . n)` with name `fmm_<n>` (n counting up) unused by the value table and the block index.
+def xa_air_opt_l_fmm_fresh(n: int, valtbl, blkidx):
+    nm = ("fmm_" + str(n))
+    if ((not (valtbl.get(nm) is None)) or (not (blkidx.get(nm) is None))):
+        return xa_air_opt_l_fmm_fresh(al_wrap((n + 1)), valtbl, blkidx)
+    else:
+        return cons(nm, n)
+
+# Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+def xa_air_opt_l_fmm_scan(blocks, b: int, nb: int, valtbl, blkidx, n: int, acc, changed):
+    if (b >= nb):
+        return cons(reverse(acc), changed)
+    else:
+        blk = al_vec_ref(blocks, b)
+        m = xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl)
+        if (m is None):
+            return xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, n, cons(blk, acc), changed)
+        else:
+            nr = xa_air_opt_l_fmm_fresh(n, valtbl, blkidx)
+            return xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1)), cons(xa_air_opt_l_fmm_rewrite(blk, m, head(nr)), acc), True)
+
+# Fuses every branchy f64 min/max `br` of `fn` into l.fmin / l.fmax. It runs on the cleaned CFG (after
+# xa-air-opt-l-fn-core: threaded joins, no dead arm code); a rewrite only drops edges (a duplicate one, or the edges to
+# two arms the block replicates), so block ids stay valid. Arms left without a predecessor are pruned, and DCE drops
+# each `l.fcmp` the `br` was its only use of.
+def xa_air_opt_l_fminmax_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    if (al_len(blocks) <= 1):
+        return fn
+    else:
+        r = xa_air_opt_l_fmm_scan(blocks, 0, al_len(blocks), xa_air_fn_valtbl(fn), xa_air_fn_blkidx(fn), 0, None, None)
+        if (tail(r) is None):
+            return fn
+        else:
+            return xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn_bi(fn, xa_air_list_to_vec(head(r)), xa_air_fn_blkidx(fn))))
 

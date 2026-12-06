@@ -12,21 +12,19 @@
   (if ok t (error (cat "t26_acr_strict_libs FAIL: " label))))
 
 ;; GET /ping handler.
-(def- (handle-ping v w) ((req (map sym v))) -> (map sym w)
+(def- handle-ping ((req http/HttpReq)) -> http/HttpHandlerOut
   (http/acr-http-text 200 "pong"))
 
 ;; POST /echo handler echoing the request body as JSON.
-(def- (handle-echo v w) ((req0 (map sym v))) -> (map sym w)
-  (let ((req (if (fx= 0 1) 'req req0)))
-    (http/acr-http-json 201 (cat "{\"echo\":\"" (get req ':body) "\"}"))))
+(def- handle-echo ((req http/HttpReq)) -> http/HttpHandlerOut
+  (http/acr-http-json 201 (cat "{\"echo\":\"" (get req ':body) "\"}")))
 
 ;; Prefix handler reporting the matched path.
-(def- (handle-api v w) ((req0 (map sym v))) -> (map sym w) !io
-  (let ((req (if (fx= 0 1) 'req req0)))
-    (http/acr-http-response 200 (map "x-route" "api") (cat "api:" (get req ':path)))))
+(def- handle-api ((req http/HttpReq)) -> http/HttpHandlerOut !io
+  (http/acr-http-response 200 (map "x-route" "api") (cat "api:" (get req ':path))))
 
 ;; Chunked streaming handler writing three chunks.
-(def- (handle-stream v w) ((req (map sym v))) -> (map sym w) (!io !actors)
+(def- handle-stream ((req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
   (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
     (http/acr-http-stream-chunk st "a")
     (http/acr-http-stream-chunk st "bb")
@@ -38,10 +36,9 @@
   (let ((m (recv)))
     (if (eq m 'crash) (error "t26 child crash") 'done)))
 
-;; Return the status code and body of a gradual client response, or -1 and "" for nil.
-(def- (resp-parts r) ((resp r)) -> (pair i64 str)
-  (let ((m (if (fx= 0 1) 'resp resp)))
-    (if (mapp m) (cons (get m ':status) (get m ':body)) (cons -1 ""))))
+;; Return the status code and body of a client response, or -1 and "" for nil.
+(def- resp-parts ((resp (? http/HttpClientResp))) -> (pair i64 str)
+  (if (null resp) (cons -1 "") (cons (get resp ':status) (get resp ':body))))
 
 ;; Entry point: HTTP round trips and a supervised restart under --strict-types.
 (def xa-cli-main () -> i64 (!io !actors !dyn)

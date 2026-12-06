@@ -136,7 +136,7 @@ static AmVal schema_hex(AmExecCtx *ctx, uint64_t h, int *err) {
 
 static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
                         const uint8_t *opt_vp, size_t opt_vp_len,
-                        bool allow_wave3_insets,
+                        bool allow_wave3_insets, bool allow_diff,
                         AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     int rc = am_app_guard_turn(app);
     if (rc != AM_OK) return rc;
@@ -197,7 +197,11 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     AmTurn *t = &app->turn;
     t->staged_code_slot = ns_idx;
     t->staged_code_epoch = app->committed_code_epoch + 1U;
-    t->want_full_reset = true;
+    /* Differential hot reload: preserve mounted native views and emit minimal
+     * AMBP diff ops when schema is unchanged and a live shadow tree exists. */
+    bool can_diff = allow_diff && app->has_tree && !app->force_full_reset &&
+                    opt_vp_len == 0U && desc_equal(old, ns);
+    t->want_full_reset = !can_diff;
     t->is_reload = true;
     t->pending_async_count = 0;
     t->staged_next_effect_id = 1;
@@ -249,14 +253,14 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
 
 static int hot_reload_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
                                const uint8_t *opt_viewport_amev, size_t opt_vp_len,
-                               bool allow_wave3_insets,
+                               bool allow_wave3_insets, bool allow_diff,
                                AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
     if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
     if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
-    rc = reload_inner(app, ambc, len, opt_viewport_amev, opt_vp_len, allow_wave3_insets,
-                      out_patch, out_measure);
+    rc = reload_inner(app, ambc, len, opt_viewport_amev, opt_vp_len,
+                      allow_wave3_insets, allow_diff, out_patch, out_measure);
     am_app_leave(app);
     return rc;
 }
@@ -264,7 +268,14 @@ static int hot_reload_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
 int am_app_hot_reload(AmApp *app, const uint8_t *ambc, size_t len,
                       const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                       AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    return hot_reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, true,
+    return hot_reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, true, false,
+                               out_patch, out_measure);
+}
+
+int am_app_hot_reload_diff(AmApp *app, const uint8_t *ambc, size_t len,
+                           const uint8_t *opt_viewport_amev, size_t opt_vp_len,
+                           AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
+    return hot_reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, true, true,
                                out_patch, out_measure);
 }
 
@@ -281,7 +292,7 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
     uint8_t nonce_c[16];
     int rc = am_reload_verify_request(auth, req, req_len, &ambc, &n, &seq, nonce_c);
     if (rc != AM_OK) return rc;
-    rc = hot_reload_dispatch(app, ambc, n, opt_viewport_amev, opt_vp_len, false,
+    rc = hot_reload_dispatch(app, ambc, n, opt_viewport_amev, opt_vp_len, false, false,
                              out_patch, out_measure);
     if (out_host_mac != NULL) am_reload_host_mac(auth->key, auth->nonce_h, nonce_c, seq, (int32_t)rc, out_host_mac);
     return rc;

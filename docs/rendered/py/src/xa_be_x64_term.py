@@ -3289,9 +3289,7 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
-            al_num_eq(op, 182) or
-            al_num_eq(op, 184) or
-            al_num_eq(op, 185)):
+            al_num_eq(op, 182)):
             return cons(("opcode out of range 0..191 at #" + str(idx)), errs)
         elif al_num_eq(op, 191):
             if ((tail(ins) is None) or
@@ -3482,7 +3480,9 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
         al_num_eq(op, 170) or
         al_num_eq(op, 173) or
         al_num_eq(op, 179) or
-        al_num_eq(op, 181)):
+        al_num_eq(op, 181) or
+        al_num_eq(op, 184) or
+        al_num_eq(op, 185)):
         if (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and al_truthy(xa_be_x64_chk_reg_p(nth(2, ins)))):
             return errs
         else:

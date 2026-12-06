@@ -62,6 +62,21 @@
       (ff/scan-frames s (fm/flacmeta-frames-offset m) end (fm/streaminfo-rate si) (fm/streaminfo-channels si) (fm/streaminfo-bits si)
                       (fm/streaminfo-min-block si) (fm/streaminfo-max-block si))))
 
+  ;; Samples per channel the decoder's sync scan may cover under lim, with the limit error past them: the smaller
+  ;; of max-frames and the sample ceiling per channel, as limits-check applies them once the frames are known.
+  (def- scan-bound ((ch i64) (lim pcm/AudioLimits)) -> (pair i64 str)
+    (let* ((cap (fx/ (if (fx< (pcm/audiolimits-max-samples lim) 33554432) (pcm/audiolimits-max-samples lim) 33554432)
+                     (if (fx< ch 1) 1 ch)))
+           (mf (pcm/audiolimits-max-frames lim)))
+      (if (fx<= mf cap) (cons mf "audio: frame count exceeds limit") (cons cap "audio: sample count exceeds limit"))))
+
+  ;; Sync-scans the frames of s[frames offset .. end) for a decode under lim, failing on the limit before the frame
+  ;; records outgrow it.
+  (def- scan-to-lim ((s str) (m fm/FlacMeta) (end i64) (lim pcm/AudioLimits)) -> (res/Result (list ff/FrameRec) str)
+    (let* ((si (fm/flacmeta-info m)) (b (scan-bound (fm/streaminfo-channels si) lim)))
+      (ff/scan-frames-bounded s (fm/flacmeta-frames-offset m) end (fm/streaminfo-rate si) (fm/streaminfo-channels si)
+                              (fm/streaminfo-bits si) (fm/streaminfo-min-block si) (fm/streaminfo-max-block si) (car b) (cdr b))))
+
   ;; Scans and verifies every frame of a parsed stream (to the input length, then without a trailing ID3v1 tag).
   (def flac-scan ((s str) (m fm/FlacMeta)) -> (res/Result (list ff/FrameRec) str)
     (match (scan-to s m (len s))
@@ -230,7 +245,7 @@
   ;; limit) the bitstream-driven walk, which survives payloads that imitate a frame header. The sync scan's
   ;; error is kept when both fail.
   (def- attempt ((s str) (m fm/FlacMeta) (opts FlacOpts) (end i64)) -> (res/Result FlacDecoded str)
-    (let ((r (match (scan-to s m end) ((res/Err e) (res/Err e)) ((res/Ok recs) (decode-recs s m opts recs)))))
+    (let ((r (match (scan-to-lim s m end (flacopts-limits opts)) ((res/Err e) (res/Err e)) ((res/Ok recs) (decode-recs s m opts recs)))))
       (match r
         ((res/Ok d) (res/Ok d))
         ((res/Err e)

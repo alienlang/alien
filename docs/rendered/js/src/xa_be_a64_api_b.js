@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -889,6 +889,7 @@ function xaBeA64CcswReadsFlagsP(ins) {
     case sym("csinv"):
     case sym("csneg"):
     case sym("ccmp-i"):
+    case sym("fcsel-d"):
     {
       return true;
     }
@@ -2663,19 +2664,27 @@ function xaBeA64RematSelftest() {
   return [xaBeA64RematStLoop(srcs, xaAirRaTargetX64(), xaAirRaTargetA64()), "remat", xaListLen(srcs)];
 }
 
-/**
- * Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
- * RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
- */
+/** Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and an optional module `sv-m`. */
 function xaBeA64CompileFnWithTgtSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM) {
   return xaBeA64CompileFnWithTgtSvNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, null);
 }
 
 /**
  * `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map; see
- * `xa-be-a64-nhr-resolve`) plus the post-RA peepholes of `src/xa_be_a64_peep.aln`.
+ * `xa-be-a64-nhr-resolve`); runtime stubs tagged `a64-aead-hw` take their hand-written AESE/PMULL leaf body.
  */
 function xaBeA64CompileFnWithTgtSvNhr(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr) {
+  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "a64-aead-hw"))) {
+    const fname = xaAirFnName(airLFn0);
+    return xaAirOk([xaA64AeadLeafIr(fname, xaBeA64FnLbl(fname, fnLblMap)), cmod, [0n, 0n, 0n, sym("fast")]]);
+  } else {
+    return xaBeA64CompileAirFnSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr);
+  }
+}
+
+/** Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr`. */
+// local
+function xaBeA64CompileAirFnSv(airLFn0, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr) {
   const rm = xaBeA64RaRematNhr(airLFn0, fastRaP, checkP, target, fnLblMap, xaBeA64NhrResolve(nhr, airLFn0, cmod, fastRaP));
   const airLFn = nth(0n, rm);
   const mirRes = nth(1n, rm);

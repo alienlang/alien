@@ -48,7 +48,7 @@ Replace the 2-way ISA string with an explicit 8-slot target descriptor vector `x
 |---|---|---|---|---|---|---:|---|---|
 | `x86-64-linux` *(default)* | `x86_64-linux` | `"x86-64"` | `"linux"` | `"elf64"` | `""` | `0` | none | `("x86-64-linux" "linux" "x86-64" "portable")` |
 | `aarch64-linux` | `arm64-linux` | `"aarch64"` | `"linux"` | `"elf64"` | `""` | `0` | none | `("aarch64-linux" "linux" "aarch64" "portable")` |
-| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` (`PLATFORM_MACOS`) | `--out-elf`, `--safe-jit` (`--acr` builds a Mach-O `--out-obj` with the kqueue reactor) | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
+| `aarch64-apple-darwin` | `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` (`PLATFORM_MACOS`) | `--out-elf`, `--safe-jit` (`--acr` builds a Mach-O `--out-obj` with the kqueue reactor) | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
 | `aarch64-apple-ios` | `arm64-ios` | `"aarch64"` | `"ios"` | `"macho64"` | `"_"` | `2` (`PLATFORM_IOS`) | `--out-elf`, `!jit`, `!exec`, non-`--lib` | `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")` |
 | `aarch64-apple-ios-sim` | `arm64-ios-sim` | `"aarch64"` | `"ios-sim"` | `"macho64"` | `"_"` | `7` (`PLATFORM_IOSSIMULATOR`) | `--out-elf`, `!jit`, `!exec`, non-`--lib` | `("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")` |
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 4 structs | 11 effectful]
+// [Alien pure view (rust) | 119 fns, 4 structs | 11 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls_msg {
-    // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+    // export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-plain-record, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-ee-cache, tls-ee-cache-get, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported, tls-client-groups-default, tls-sigalgs-wire, tls-key-kind-opt
 
     use acr_net::*;
 
@@ -38,7 +38,7 @@ pub mod acr_tls_msg {
     /// Record tuple preserves the exact transmitted header for AEAD additional data.
     pub type TLSRecord = (i64, String, String);
 
-    /// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
+    /// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865, 4866 or
     /// 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
     pub struct TLSMeta {
         pub update_owed: bool,
@@ -88,13 +88,24 @@ pub mod acr_tls_msg {
         concat(bytes_byte(ct), bytes_byte(3), bytes_byte(3), bytes_u16_be(n))
     }
 
+    /// Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
+    pub fn tls_plain_record(ct: i64, body: String) -> Option<String> {
+        let n = body.len();
+        if ((n > 0) && (n <= 16384)) {
+            concat(tls_header(ct, n), body)
+        } else {
+            None
+        }
+    }
+
     /// Write a bounded nonempty TLSPlaintext record.
     // !caps: !io
     pub fn tls_write_record(fd: i64, ct: i64, body: String) -> Option<i64> {
-        if ((body.len() == 0) || (body.len() > 16384)) {
+        let wire = tls_plain_record(ct, body);
+        if wire.is_none() {
             None
         } else {
-            acr_tcp_write(fd, concat(tls_header(ct, body.len()), body), 10000)
+            acr_tcp_write(fd, wire, 10000)
         }
     }
 
@@ -389,7 +400,7 @@ pub mod acr_tls_msg {
         let ext_ver = concat(bytes_u16_be(43), bytes_u16_be(3), bytes_byte(2), bytes_byte(3), bytes_byte(4));
         let gids = tls_u16_list(tls_share_groups(shares, None), None);
         let ext_grp = concat(bytes_u16_be(10), bytes_u16_be(al_wrap((2 + gids.len()))), bytes_u16_be(gids.len()), gids);
-        let ext_sig = concat(bytes_u16_be(13), bytes_u16_be(8), bytes_u16_be(6), bytes_byte(8), bytes_byte(7), bytes_byte(4), bytes_byte(3), bytes_byte(8), bytes_byte(4));
+        let ext_sig = concat(bytes_u16_be(13), bytes_u16_be(14), bytes_u16_be(12), tls_sigalgs_wire());
         let ke = tls_share_entries(shares, None);
         let ext_ks = concat(bytes_u16_be(51), bytes_u16_be(al_wrap((2 + ke.len()))), bytes_u16_be(ke.len()), ke);
         let ext_sni = if ((sni_host.len() == 0) || al_truthy(&(hostname_ip_literal(sni_host)))) {
@@ -520,14 +531,14 @@ pub mod acr_tls_msg {
         }
     }
 
-    /// Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order.
+    /// Collect the supported suites (0x1301 AES-128-GCM, 0x1302 AES-256-GCM, 0x1303 ChaCha20-Poly1305) in client order.
     // local
     fn tls_supported_suites(s: String, off: i64, end: i64, acc: Vec<i64>) -> Vec<i64> {
         if (off >= end) {
             reverse(acc)
         } else {
             let id = u16_be_at(s, off);
-            tls_supported_suites(s, al_wrap((off + 2)), end, if (((id == 4865) || (id == 4867)) && (!(al_truthy(&(i64_member(id, acc)))))) {
+            tls_supported_suites(s, al_wrap((off + 2)), end, if ((id >= 4865) && (id <= 4867) && (!(al_truthy(&(i64_member(id, acc)))))) {
                 cons(id, acc)
             } else {
                 acc
@@ -610,12 +621,42 @@ pub mod acr_tls_msg {
         ((n >= 4) && (((n & 1) == 0) && (u16_be_at(body, 0) == al_wrap((n - 2)))))
     }
 
-    /// The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519.
+    /// The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256, ed25519, or
+    /// mldsa44 / mldsa65 / mldsa87 (0x0904 / 0x0905 / 0x0906, draft-ietf-tls-mldsa).
     pub fn tls_key_scheme(kind: Symbol) -> i64 {
         if al_eq(kind, sym("p256")) {
             1027
+        } else if al_eq(kind, sym("mldsa44")) {
+            2308
+        } else if al_eq(kind, sym("mldsa65")) {
+            2309
+        } else if al_eq(kind, sym("mldsa87")) {
+            2310
         } else {
             2055
+        }
+    }
+
+    /// Verified SignatureSchemes in preference order: ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and
+    /// ML-DSA-44/65/87 (12 bytes), offered in ClientHello and CertificateRequest signature_algorithms.
+    pub fn tls_sigalgs_wire() -> String {
+        concat(bytes_u16_be(2055), bytes_u16_be(1027), bytes_u16_be(2052), bytes_u16_be(2308), bytes_u16_be(2309), bytes_u16_be(2310))
+    }
+
+    /// Key kind named by a 'key-kind / 'client-key-kind option: ed25519, p256 or mldsa44/65/87; 'none otherwise.
+    pub fn tls_key_kind_opt(s: String) -> Symbol {
+        if (s == "ed25519") {
+            sym("ed25519")
+        } else if (s == "p256") {
+            sym("p256")
+        } else if (s == "mldsa44") {
+            sym("mldsa44")
+        } else if (s == "mldsa65") {
+            sym("mldsa65")
+        } else if (s == "mldsa87") {
+            sym("mldsa87")
+        } else {
+            sym("none")
         }
     }
 
@@ -893,6 +934,34 @@ pub mod acr_tls_msg {
         )
     }
 
+    /// Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
+    /// so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
+    // local
+    fn tls_ee_cache_loop(names: Vec<String>, acc: Vec<(String, String)>) -> Vec<(String, String)> {
+        if names.is_none() {
+            reverse(acc)
+        } else {
+            tls_ee_cache_loop(tail(names), cons(cons(head(names), tls_build_ee(head(names))), acc))
+        }
+    }
+
+    /// Cache the no-ALPN message as well as the server's configured ALPN choices.
+    pub fn tls_ee_cache(names: Vec<String>) -> Vec<(String, String)> {
+        cons(cons("", tls_build_ee("")), tls_ee_cache_loop(names, None))
+    }
+
+    /// Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
+    /// selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
+    pub fn tls_ee_cache_get(cache: Vec<(String, String)>, alpn: String) -> String {
+        if cache.is_none() {
+            tls_build_ee(alpn)
+        } else if (head(head(cache)) == alpn) {
+            tail(head(cache))
+        } else {
+            tls_ee_cache_get(tail(cache), alpn)
+        }
+    }
+
     /// Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
     pub fn tls_build_ee(alpn: String) -> String {
         let exts = (if (alpn == "") { "" } else { tls_alpn_ext(vec![alpn]) });
@@ -917,10 +986,9 @@ pub mod acr_tls_msg {
         concat(bytes_byte(11), bytes_u24_be(clist.len()), clist)
     }
 
-    /// CertificateRequest with an empty context and the schemes this server verifies: ed25519,
-    /// ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
+    /// CertificateRequest with an empty context and the schemes this server verifies (tls-sigalgs-wire).
     pub fn tls_build_cert_request() -> String {
-        let algs = concat(bytes_u16_be(6), bytes_u16_be(2055), bytes_u16_be(1027), bytes_u16_be(2052));
+        let algs = concat(bytes_u16_be(12), tls_sigalgs_wire());
         let exts = concat(bytes_u16_be(13), bytes_u16_be(algs.len()), algs);
         let body = concat(bytes_byte(0), bytes_u16_be(exts.len()), exts);
         concat(bytes_byte(13), bytes_u24_be(body.len()), body)
@@ -932,21 +1000,28 @@ pub mod acr_tls_msg {
         concat(bytes_byte(20), bytes_u24_be(verify.len()), verify)
     }
 
-    /// Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate.
+    /// Default client profile: all three suites (ChaCha20-Poly1305, then AES-128-GCM, then AES-256-GCM), no ALPN,
+    /// no client certificate, and X25519MLKEM768 + X25519 key shares (tls-client-groups-default).
     pub fn tls_client_cfg(sni: String, pin: String, ca_pem: String, require_ca: bool) -> TLSClientCfg {
         make_tlsclientcfg(
             sni,
             pin,
             ca_pem,
             require_ca,
-            vec![4867, 4865],
+            vec![4867, 4865, 4866],
             None,
             None,
             "",
             sym("none"),
-            vec![29],
+            tls_client_groups_default(),
             None
         )
+    }
+
+    /// Default client key exchange: post-quantum X25519MLKEM768 first, then X25519, one share each, so PQ servers
+    /// negotiate the hybrid and X25519-only servers select the X25519 share with no HelloRetryRequest.
+    pub fn tls_client_groups_default() -> Vec<i64> {
+        vec![4588, 29]
     }
 
     /// Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits.
@@ -974,12 +1049,15 @@ pub mod acr_tls_msg {
         }
     }
 
-    /// Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown.
+    /// Client suite option: "" offers all three (ChaCha20, AES-128-GCM, AES-256-GCM), "aes128gcm", "aes256gcm" or
+    /// "chacha20" offer one; nil if unknown.
     pub fn tls_client_suites(s: String) -> Option<Vec<i64>> {
         if (s == "") {
-            vec![4867, 4865]
+            vec![4867, 4865, 4866]
         } else if (s == "aes128gcm") {
             vec![4865]
+        } else if (s == "aes256gcm") {
+            vec![4866]
         } else if (s == "chacha20") {
             vec![4867]
         } else {
@@ -993,6 +1071,8 @@ pub mod acr_tls_msg {
             0
         } else if (s == "aes128gcm") {
             4865
+        } else if (s == "aes256gcm") {
+            4866
         } else if (s == "chacha20") {
             4867
         } else {
@@ -1083,9 +1163,10 @@ pub mod acr_tls_msg {
         }
     }
 
-    /// Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions.
+    /// Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions: 2^23 records
+    /// for AES-GCM keys (16-byte AES-128, 33-byte tagged AES-256), 2^36 for ChaCha20-Poly1305.
     pub fn tls_record_limit(key_len: i64, _rx: bool) -> i64 {
-        if (key_len == 16) {
+        if ((key_len == 16) || (key_len == 33)) {
             8388608
         } else {
             68719476736
@@ -1120,24 +1201,30 @@ pub mod acr_tls_msg {
                                         (
                                             (tls_record_limit(32, true) == 68719476736) &&
                                             (
-                                                (tls_seq_count(make_word64(4294967295, 4294967295)) == 68719476736) &&
+                                                (tls_record_limit(33, None) == 8388608) &&
                                                 (
-                                                    (tls_seq_count(make_word64(1, 5)) == 4294967301) &&
+                                                    (tls_record_limit(33, true) == 8388608) &&
                                                     (
-                                                        (!share.is_none()) &&
+                                                        (tls_seq_count(make_word64(4294967295, 4294967295)) == 68719476736) &&
                                                         (
-                                                            (share.len() == 1216) &&
+                                                            (tls_seq_count(make_word64(1, 5)) == 4294967301) &&
                                                             (
-                                                                (!enc.is_none()) &&
+                                                                (!share.is_none()) &&
                                                                 (
-                                                                    (head(enc).len() == 1120) &&
+                                                                    (share.len() == 1216) &&
                                                                     (
-                                                                        (tail(enc).len() == 64) &&
+                                                                        (!enc.is_none()) &&
                                                                         (
-                                                                            (ss == tail(enc)) &&
+                                                                            (head(enc).len() == 1120) &&
                                                                             (
-                                                                                (tls_kem_server_encaps((&share[0..1215] /* approximate: byte-string sub, panics off a UTF-8 boundary */), m, sx)).is_none() &&
-                                                                                (tls_kem_client_decaps(seed, cx, (&head(enc)[0..1119] /* approximate: byte-string sub, panics off a UTF-8 boundary */))).is_none()
+                                                                                (tail(enc).len() == 64) &&
+                                                                                (
+                                                                                    (ss == tail(enc)) &&
+                                                                                    (
+                                                                                        (tls_kem_server_encaps((&share[0..1215] /* approximate: byte-string sub, panics off a UTF-8 boundary */), m, sx)).is_none() &&
+                                                                                        (tls_kem_client_decaps(seed, cx, (&head(enc)[0..1119] /* approximate: byte-string sub, panics off a UTF-8 boundary */))).is_none()
+                                                                                    )
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -1231,12 +1318,13 @@ pub mod acr_tls_msg {
         let cert_der = al_map_get_or(opts, sym("client-cert-der"), "");
         let raw_key = al_map_get_or(opts, sym("client-key"), "");
         let kind_s = al_map_get_or(opts, sym("client-key-kind"), "");
+        let raw_kind = tls_key_kind_opt((if (kind_s == "") { "ed25519" } else { kind_s }));
         let chain = if (cert_pem == "") {
             (if (cert_der == "") { None } else { vec![cert_der] })
         } else {
             pem_parse_certs(cert_pem)
         };
-        let key = (if (!(key_pem == "")) { pem_parse_ec_key(key_pem) } else { (if (raw_key == "") { None } else { (if (kind_s == "p256") { cons(sym("p256"), raw_key) } else { (if ((kind_s == "") || (kind_s == "ed25519")) { cons(sym("ed25519"), raw_key) } else { None }) }) }) });
+        let key = (if (!(key_pem == "")) { pem_parse_ec_key(key_pem) } else { (if (raw_key == "") { None } else { (if al_eq(raw_kind, sym("none")) { None } else { cons(raw_kind, raw_key) }) }) });
         if (chain.is_none() && (key_pem == "") && (raw_key == "")) {
             cons(cons(sym("none"), ""), None)
         } else if (chain.is_none() || key.is_none() || (!(tail(key).len() == 32))) {
@@ -1302,11 +1390,13 @@ pub mod acr_tls_msg {
         }
     }
 
-    /// Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
+    /// Finished is exactly one HMAC of the suite hash (Hash.length = the traffic secret length, 32 or 48).
+    /// Comparison always scans every verify byte.
     pub fn tls_finished_ok(msg: String, key: String, th: String) -> bool {
-        if (msg.len() == 36) {
+        let n = al_wrap((4 + key.len()));
+        if (msg.len() == n) {
             bytes_ct_eq(
-                (&msg[4..36] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                (&msg[4..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                 tls13_finished_verify(key, th)
             )
         } else {
@@ -1541,9 +1631,73 @@ pub mod acr_tls_msg {
         }
     }
 
-    /// Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
+    /// Request record passed to legacy HTTPS handlers (headers are not exposed by this profile).
+    pub type TlsHttpReq = HashMap<Val, Val> /* record {:body: String, :method: String, :path: String, :query: String} */;
+
+    /// Response record accepted by build-http-resp; invalid status or header values still fail closed to 500.
+    pub type TlsHttpResp = HashMap<Val, Val> /* record {:body?: String, :content-type?: String, :status?: AlienVal<(i64, String)>} open */;
+
+    /// Narrow a legacy handler response map into TlsHttpResp, failing closed via :status -1 on wrong field types.
+    // local
+    fn to_tls_resp<R>(m: HashMap<Symbol, R>) -> TlsHttpResp {
+        let st_ok = if (!m.contains_key(sym(":status"))) {
+            true
+        } else {
+            {
+                let s = m.get(sym(":status"));
+                ((numberp(s) && (!f64p(s))) || stringp(s))
+            }
+        };
+        let b_ok = ((!m.contains_key(sym(":body"))) || stringp(m.get(sym(":body"))));
+        let ct_ok = ((!m.contains_key(sym(":content-type"))) || stringp(m.get(sym(":content-type"))));
+        if (!(al_truthy(&(st_ok)) && al_truthy(&(b_ok)) && al_truthy(&(ct_ok)))) {
+            HashMap::from([(sym(":status"), -1)])
+        } else {
+            let r0 = if m.contains_key(sym(":status")) {
+                {
+                    let s = m.get(sym(":status"));
+                    if stringp(s) {
+                        HashMap::from([(sym(":status"), s)])
+                    } else if (numberp(s) && (!f64p(s)) && (s >= 100) && (s <= 999)) {
+                        HashMap::from([(sym(":status"), (s as i64))])
+                    } else {
+                        HashMap::from([(sym(":status"), -1)])
+                    }
+                }
+            } else {
+                HashMap::from([(sym(":status"), 200)])
+            };
+            let r1 = if m.contains_key(sym(":body")) {
+                {
+                    let b = m.get(sym(":body"));
+                    if stringp(b) {
+                        map_put(r0, sym(":body"), b)
+                    } else {
+                        r0
+                    }
+                }
+            } else {
+                r0
+            };
+            let r2 = if m.contains_key(sym(":content-type")) {
+                {
+                    let c = m.get(sym(":content-type"));
+                    if stringp(c) {
+                        map_put(r1, sym(":content-type"), c)
+                    } else {
+                        r1
+                    }
+                }
+            } else {
+                r1
+            };
+            r2
+        }
+    }
+
+    /// Dispatch a simple HTTP/1.1 request as a structural record; headers are not exposed by this profile.
     // !caps: !e
-    pub fn call_http_handler<R>(handler: impl Fn(HashMap<Symbol, String>) -> HashMap<Symbol, R>, data: String) -> HashMap<Symbol, R> {
+    pub fn call_http_handler<R>(handler: impl Fn(TlsHttpReq) -> HashMap<Symbol, R>, data: String) -> TlsHttpResp {
         let nl = string_find(data, "\r\n", 0);
         let line = if (nl < 0) {
             ""
@@ -1579,12 +1733,12 @@ pub mod acr_tls_msg {
         } else {
             (&data[start..data.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         };
-        handler(HashMap::from([
+        to_tls_resp(handler(HashMap::from([
             (sym(":method"), method),
             (sym(":path"), path),
             (sym(":query"), query),
             (sym(":body"), body)
-        ]))
+        ])))
     }
 
     /// Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
@@ -1660,10 +1814,10 @@ pub mod acr_tls_msg {
         concat("HTTP/1.1 ", number_to_string(code), " ", http_reason(code), "\r\n", "Content-Type: ", ct, "\r\n", "Content-Length: ", number_to_string(body.len()), "\r\n", "Connection: close\r\n\r\n", body)
     }
 
-    /// Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string), a Content-Type
-    /// that is not one header field value, or a non-string body becomes a 500, so handler output that echoes
-    /// request data can never split the response or inject headers.
-    pub fn build_http_resp<V>(resp: HashMap<Symbol, V>) -> String {
+    /// Build the HTTP/1.1 response. A status outside 100..999 (integer or three-digit string) or a Content-Type
+    /// that is not one header field value becomes a 500, so handler output that echoes request data can never
+    /// split the response or inject headers.
+    pub fn build_http_resp(resp: TlsHttpResp) -> String {
         let status = (if resp.contains_key(sym(":status")) { resp.get(sym(":status")) } else { 200 });
         let body = (if resp.contains_key(sym(":body")) { resp.get(sym(":body")) } else { "" });
         let ct = if resp.contains_key(sym(":content-type")) {
@@ -1671,15 +1825,11 @@ pub mod acr_tls_msg {
         } else {
             "text/plain"
         };
-        let code = (if (numberp(status) && (status >= 100) && (status <= 999)) { (status as i64) } else { (if (stringp(status) &&
+        let code = (if (numberp(status) && (status >= 100) && (status <= 999)) { status } else { (if (stringp(status) &&
             (status.len() == 3) &&
             al_truthy(&(http_digits_ok(status, 0))) &&
-            (!(al_at(status, 0) == 48))) { (status as i64) } else { -1 }) });
-        if ((code > 0) &&
-            stringp(body) &&
-            stringp(ct) &&
-            (ct.len() > 0) &&
-            al_truthy(&(http_value_ok(ct, 0)))) {
+            (!(al_at(status, 0) == 48))) { decimal_at(status, 0, 0) } else { -1 }) });
+        if ((code > 0) && (ct.len() > 0) && al_truthy(&(http_value_ok(ct, 0)))) {
             http_resp_wire(code, ct, body)
         } else {
             http_resp_wire(500, "text/plain", "Internal Server Error")
