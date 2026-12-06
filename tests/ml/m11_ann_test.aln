@@ -254,6 +254,21 @@
     (ivf-pq-case! sess 'ip d n nq k nlist pm x q)
     (print "  [OK] PQ codebooks, ADC scores and re-ranked results are bit-identical to the pure reference")))
 
+;; IVF-PQ must reject residual overflow before publishing any part of an append.
+(def- test-pq-add-overflow! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((idx (assert-ok "create residual index" (art/ann-rt-create sess (ann/ann-ivf-pq-spec 'l2 1 1 1 nil 1 1))))
+         (train (f32-vec-make 256 3.4e38))
+         (good (f32-vec-make 1 3.4e38))
+         (bad (f32-vec-make 1 -3.4e38))
+         (mixed (f32-vec-from-list '(3.4e38 3.4e38 3.4e38 3.4e38 3.4e38 3.4e38 3.4e38 -3.4e38))))
+    (assert-ok "train residual index" (art/ann-rt-train-vecs sess idx train 256))
+    (assert-eq "initial count" 1 (assert-ok "add finite residual" (art/ann-rt-add-vecs sess idx good 1 nil)))
+    (assert-err-contains "scalar PQ add rejects overflow" (art/ann-rt-add-vecs sess idx bad 1 nil) "ERR_RANGE")
+    (assert-err-contains "batched PQ add rejects overflow" (art/ann-rt-add-vecs sess idx mixed 8 nil) "ERR_RANGE")
+    (assert-eq "failed appends did not consume ids" 2
+               (assert-ok "append after overflow" (art/ann-rt-add-vecs sess idx good 1 nil)))
+    (assert-ok "free residual index" (art/ann-rt-free sess idx))))
+
 ;; ---------------------------------------------------------------------------
 ;; Gate 5: HNSW recall, determinism, thread-count independence
 ;; ---------------------------------------------------------------------------
@@ -682,6 +697,7 @@
                                    (test-flat! sess)
                                    (test-ivf-flat! sess)
                                    (test-ivf-pq! sess)
+                                   (test-pq-add-overflow! sess)
                                    (test-hnsw! sess)
                                    (test-thread-independence! sess rt-bin tmpdir)
                                    (test-persistence! sess tmpdir)

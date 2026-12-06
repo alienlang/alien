@@ -19,6 +19,7 @@
 (import exp.ml.exec_rt :as xrt)
 (import exp.ml.dist :as dist)
 (import exp.ml.tbe_rt :as tbert)
+(import exp.ml.tbe :as tbe)
 (import exp.ml.dyn_emb :as de)
 (import exp.ml.dyn_emb_rt :as dert)
 
@@ -1015,6 +1016,50 @@
       (assert-eq (cat "int8 D=32 lane3==lane19 row=" (str r)) b32-body b32-hi)
       (check-bitexact-rows-loop v17 v32 (fx+ r 1) nrows))))
 
+;; Checks that storing a rounded affine scale cannot turn the largest finite lane into infinity.
+(def- test-int4-finite-endpoint! ((sess rt/RtSession) (mn f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((row (list mn (bc/bits-to-f32 2139095039)))
+         (w (f32-vec-from-list row))
+         (hw (assert-ok "endpoint weights" (rt/rt-upload-f32 sess w)))
+         (offs (assert-ok "endpoint offsets" (rt/rt-upload-i64 sess (i64-vec-from-list '(0 1)))))
+         (ids (assert-ok "endpoint row" (rt/rt-upload-i64 sess (i64-vec-from-list '(0)))))
+         (pack (assert-ok "pack int4 endpoint" (rt/rt-tbe-quant-pack sess hw 1 2 4)))
+         (ref (tbe/tbe-quantize-int4-ref row 1 2))
+         (params (assert-ok "download int4 endpoint params" (rt/rt-download-f32 sess (cdr pack))))
+         (out (assert-ok "pool int4 endpoint"
+                         (rt/rt-tbe-quant-fwd sess (car pack) (cdr pack) offs ids offs nil 1 1 2 4 0)))
+         (val (f32-vec-ref (assert-ok "download int4 endpoint" (rt/rt-download-f32 sess out)) 1)))
+    (rt/rt-free sess out)
+    (rt/rt-free sess (car pack))
+    (rt/rt-free sess (cdr pack))
+    (rt/rt-free sess ids)
+    (rt/rt-free sess offs)
+    (rt/rt-free sess hw)
+    (assert-f32-vec-exact "extreme int4 pack params match pure reference" (f32-vec-from-list (cdr ref)) params)
+    (assert-true "int4 endpoint remains finite and within one f32 ULP"
+                 (and (num/f64-finite-p val) (not (f64< val (bc/bits-to-f32 2139095038)))))))
+
+;; Checks the actual peer slice, since self slices bypass quantization.
+(def- test-qcomms-finite-endpoint! ((sess rt/RtSession) (pg-id i64) (rank i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((mx (bc/bits-to-f32 2139095039))
+         (mn (bc/bits-to-f32 2059454272))
+         ;; The negative bias forces wide dequantization; the positive one takes the f32 path.
+         (rows (list (bc/bits-to-f32 4274834636) 0.0 mx mn mn mx))
+         (h (assert-ok "upload int8 endpoints" (rt/rt-upload-f32 sess (f32-vec-from-list (append rows rows)))))
+         (r (assert-ok "exchange int8 endpoints"
+                       (rt/rt-dist-all-to-all-v-quant sess pg-id 3 h "int8" 3 '(6 6) '(6 6))))
+         (v (assert-ok "download int8 endpoints" (rt/rt-download-f32 sess (car r))))
+         (i (if (fx= rank 0) 8 2))
+         (wide (f32-vec-ref v i))
+         (narrow (f32-vec-ref v (fx+ i 3)))
+         (floor-val (bc/bits-to-f32 2139095038)))
+    (rt/rt-free sess (car r))
+    (rt/rt-free sess h)
+    (assert-true "wide int8 peer endpoint remains finite and within one f32 ULP"
+                 (and (num/f64-finite-p wide) (not (f64< wide floor-val))))
+    (assert-true "narrow int8 peer endpoint remains finite and within one f32 ULP"
+                 (and (num/f64-finite-p narrow) (not (f64< narrow floor-val))))))
+
 ;; MEDIUM-3 regression worker: verifies int8 QComms AVX-512 body vs scalar tail bit-exactness (D=17, D=32).
 (def run-worker-qcomms-bitexact! (rank world port rt-bin out-path) (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (assert-ok "wb-start" (rt/rt-start rt-bin "cpu")))
@@ -1038,6 +1083,7 @@
                       ;; for rank 1 that's rows [0..nrows-1] from rank 0).
                       (peer-row0 (if (fx= rank 0) nrows 0)))
                  (check-bitexact-rows-loop o17 o32 peer-row0 (fx+ peer-row0 nrows))
+                 (test-qcomms-finite-endpoint! sess pg-id rank)
                  (rt/rt-free sess (car r32))
                  (rt/rt-free sess (car r17))
                  (rt/rt-free sess h32)
@@ -1249,6 +1295,8 @@
                           (inner
                             (xa-try
                               (lambda ()
+                                (test-int4-finite-endpoint! sess -2.1267647932558654e37)
+                                (test-int4-finite-endpoint! sess (bc/bits-to-f32 2099812664))
                                 (test-gate1-mmap-tbe! sess tmpdir)
                                 (test-gate2-dyn-emb! sess)
                                 (test-gate3-qcomms! sess self-bin rt-bin tmpdir base-port)
