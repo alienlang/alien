@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet]
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -90,6 +90,13 @@
 ;;;   unicode  exp.unicode (UCD 16.0.0) strict zero-capability compile, the UCD conformance and unit suite in every mode
 ;;;         and AArch64 -O2 under qemu-aarch64, the Python unicodedata cross-check ([SKIP] without a supported
 ;;;         python3) and the native 1 MiB throughput and hostile-input gates.
+;;;   thrift   exp.thrift_compact Thrift Compact decoder/encoder suite (--strict-types --caps none) and AArch64 -O2.
+;;;   snappy   exp.snappy raw Snappy block suite (--strict-types --caps fs-ro, independent-encoder fixtures) and AArch64 -O2.
+;;;   parquet  exp.parquet reader and exp.parquet_write writer: zero-caps compile checks, the fixture/API suite
+;;;         (--strict-types --caps fs-ro) and the crafted hostile-input suite in every mode and AArch64 -O2 under
+;;;         qemu-aarch64, the native scale and bomb gates, the randomized mutation harness (no mutant may raise,
+;;;         2 s per-input bound) and the pyarrow differential oracle ([SKIP] without python3 + pyarrow; Python from
+;;;         ALIEN_PYTHON_BIN or PATH).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1591,6 +1598,77 @@
     (run-modes repo-dir alien "exp_unicode 1 MiB throughput and hostile-input gates" "tests/exp_unicode_scale_test.aln"
       (list "--strict-types" "--caps" "io") "UNICODE_SCALE_OK" (list 'o2))))
 
+;; Builds a suite for aarch64-linux at -O2 under the given --caps list and runs it under qemu-aarch64 from the
+;; repository root (fixtures use relative paths), or prints [SKIP] when qemu-aarch64 is absent.
+(def run-caps-a64 ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (caps str) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
+      (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
+             (t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" caps "--lib-dir" "lib" "--file" file
+                         "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
+            "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Section thrift: zero-caps compile check of exp.thrift_compact, then its suite in every mode and on AArch64.
+(def run-thrift ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.thrift_compact compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/thrift_compact.aln"
+            "--bin" (sh/path-join tmp-dir "thrift_core")) nil nil)
+    (run-modes repo-dir alien "exp_thrift_compact --strict-types --caps none" "tests/exp_thrift_compact_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_thrift_compact" "tests/exp_thrift_compact_test.aln")))
+
+;; Section snappy: zero-caps compile check of exp.snappy, then its suite (fixtures read with fs-ro) in every mode and
+;; on AArch64.
+(def run-snappy ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.snappy compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/snappy.aln"
+            "--bin" (sh/path-join tmp-dir "snappy_core")) nil nil)
+    (run-modes repo-dir alien "exp_snappy --strict-types --caps fs-ro" "tests/exp_snappy_test.aln"
+      (list "--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_snappy" "tests/exp_snappy_test.aln" "fs-ro")))
+
+;; Runs the pyarrow oracle at -O2: PASS on PARQUET_ORACLE_OK; without Python or pyarrow only its [SKIP] lines are
+;; printed and nothing is counted; anything else is a FAIL.
+(def run-parquet-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_parquet_oracle_test.aln" "--run" "main"))
+         (res (sh/exec-in-dir repo-dir nil argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (if (and (fx= (at res 0) 0) (s/contains out "PARQUET_ORACLE_SKIP"))
+      (progn (print-skips (skip-lines out)) tally)
+      (run-marker-check repo-dir "exp_parquet_oracle pyarrow differential corpus and writer files -O2" argv nil
+        "PARQUET_ORACLE_OK" tally))))
+
+;; Section parquet: zero-caps compile checks, the fixture/API suite in every mode and on AArch64, the native scale and
+;; bomb gates, the mutation harness and the pyarrow oracle.
+(def run-parquet ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.parquet_write (with the exp.parquet reader) compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/parquet_write.aln"
+            "--bin" (sh/path-join tmp-dir "parquet_core")) nil nil)
+    (run-marker-check repo-dir "exp.parquet_dump compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/parquet_dump.aln"
+            "--bin" (sh/path-join tmp-dir "parquet_dump_core")) nil nil)
+    (run-modes repo-dir alien "exp_parquet --strict-types --caps fs-ro" "tests/exp_parquet_test.aln"
+      (list "--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_parquet" "tests/exp_parquet_test.aln" "fs-ro")
+    (run-modes repo-dir alien "exp_parquet_hostile --strict-types --caps io" "tests/exp_parquet_hostile_test.aln"
+      (list "--strict-types" "--caps" "io") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "exp_parquet_hostile" "tests/exp_parquet_hostile_test.aln" "io")
+    (run-modes repo-dir alien "exp_parquet_scale 200k rows <120 ms plain, <400 ms snappy, bombs <25 ms"
+      "tests/exp_parquet_scale_test.aln" (list "--strict-types" "--caps" "io") "PARQUET_SCALE_OK" (list 'o2))
+    (run-modes repo-dir alien "exp_parquet_fuzz 1,500 mutants: no raise, <2 s each" "tests/exp_parquet_fuzz_test.aln"
+      (list "--strict-types" "--caps" "io,fs-ro,try") "PARQUET_FUZZ_OK" (list 'o2 'o2gc))
+    (run-parquet-oracle repo-dir alien)))
+
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.
 (def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -1636,8 +1714,11 @@
          (t39 (if (or all-p (equal section "zstd")) (run-compression repo-dir alien tmp-dir "zstd" t38) t38))
          (t40 (if (or all-p (equal section "lz4")) (run-compression repo-dir alien tmp-dir "lz4" t39) t39))
          (t41 (if (or all-p (equal section "cron")) (run-cron repo-dir alien tmp-dir t40) t40))
-         (t42 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t41) t41)))
-    (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42)))
+         (t42 (if (or all-p (equal section "ml")) (run-ml repo-dir alien tmp-dir t41) t41))
+         (t43 (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42))
+         (t44 (if (or all-p (equal section "thrift")) (run-thrift repo-dir alien tmp-dir t43) t43))
+         (t45 (if (or all-p (equal section "snappy")) (run-snappy repo-dir alien tmp-dir t44) t44)))
+    (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45) t45)))
 
 ;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
@@ -1645,9 +1726,9 @@
          (section (if (pairp args) (car args) "all"))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode")))
+      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet")))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet]")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
