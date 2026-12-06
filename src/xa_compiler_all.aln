@@ -311407,12 +311407,15 @@ oF U2 ^ !oF0 xA8w
       (error (cat "acr-a64-selftest: expected CFG reject for " label ", but passed"))
       t)))
 
-;; Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm.
-(def- xa-acr-a64-st-expect-cfg-err-jt (label fn-name ir jm) !try
+;; Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm and requiring an acr-cfg-a64 reject
+;; whose message contains needle.
+(def- xa-acr-a64-st-expect-cfg-err-jt (label fn-name ir jm needle) !try
   (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-a64-opts fn-name ir jm)))))
-    (if (eq (at r 0) 'ok)
-      (error (cat "acr-a64-selftest: expected CFG reject for " label ", but passed"))
-      t)))
+    (if (and (eq (at r 0) 'err) (xa-acr-a64-starts-with-p (at r 1) "acr-cfg-a64:")
+             (fx>= (string-find (at r 1) needle 0) 0))
+      t
+      (error (cat "acr-a64-selftest: expected CFG reject containing \"" needle "\" for " label ": "
+               (format-sexp r))))))
 
 ;; Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
 (def- xa-acr-a64-lower-and-verify-opt (man opt-data opt-rforms merged-sigs td)
@@ -311751,13 +311754,16 @@ oF U2 ^ !oF0 xA8w
                       (list 'b 90000002) (list 'lbl 90000002) (list 'b "other_fn"))))
          ;; Mutant 5: with the exact .data tables supplied, a dispatch whose table is missing from them fails closed
          ;; instead of falling back to the local xjta_/xjtd_ scan, which never sees an xjtb_ direct target (here the
-         ;; poll-free cycle through xjtb_2).
-         (_m5 (xa-acr-a64-st-expect-cfg-err-jt "jtbl-missing-table" "f_jt_missing"
-                (list (list 'lbl "f_jt_missing") (list 'bl "rt_acr_poll")
+         ;; poll-free cycle through xjtb_2). That holds for a map of other tables and for the empty map that
+         ;; xa-acr-a64-extract-jtbls returns when a function's .data has no table.
+         (m5-ir (list (list 'lbl "f_jt_missing") (list 'bl "rt_acr_poll")
                       (list 'lbl ".Ldisp") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
                       (list 'lbl "xjta_1") (list 'ret)
-                      (list 'lbl "xjtb_2") (list 'b ".Ldisp"))
-                (xa-sb-put "xjtbl_1" (list "xjtb_2") (map))))
+                      (list 'lbl "xjtb_2") (list 'b ".Ldisp")))
+         (_m5 (xa-acr-a64-st-expect-cfg-err-jt "jtbl-missing-table" "f_jt_missing" m5-ir
+                (xa-sb-put "xjtbl_1" (list "xjtb_2") (map)) "missing from .data metadata"))
+         (_m5e (xa-acr-a64-st-expect-cfg-err-jt "jtbl-missing-table-empty-map" "f_jt_missing" m5-ir (map)
+                 "missing from .data metadata"))
          ;; Positive: an unreferenced local trampoline label is dead code, not an entry root.
          (dt-ok (xa-acr-verify-post-ra-cfg-a64 "f_dead_tramp"
                   (list (list 'lbl "f_dead_tramp") (list 'bl "rt_acr_poll") (list 'subs-i 0 0 7)
