@@ -673,14 +673,17 @@
                     (core-srcs) wasm-dir 0 0)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))))
 
-;; Build and run the Round 48 presentation screen-id and nested lazy-row regressions
-;; (tests/mobile/test_r48_identity_regress.aln) under strict types.
-(def- r48-suite ((dir str)) -> i64 (!io !exec)
-  (let* ((bin (cat dir "/r48-identity"))
-         (f1 (run "R48 identity regressions compile"
+;; Build tests/mobile/<name>.aln under strict types with only !io, then run its main; returns failures.
+(def- alien-regress ((dir str) (label str) (name str)) -> i64 (!io !exec)
+  (let* ((bin (cat dir "/" name))
+         (f1 (run (cat label " compile")
                (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "io"
-                     "--file" "tests/mobile/test_r48_identity_regress.aln" "--bin" bin))))
-    (+ f1 (if (= f1 0) (run "R48 identity regressions" (list bin "--call" "main")) 1))))
+                     "--file" (cat "tests/mobile/" name ".aln") "--bin" bin))))
+    (+ f1 (if (= f1 0) (run label (list bin "--call" "main")) 1))))
+
+;; Round 48 presentation screen-id and nested lazy-row regressions (tests/mobile/test_r48_identity_regress.aln).
+(def- r48-suite ((dir str)) -> i64 (!io !exec)
+  (alien-regress dir "R48 identity regressions" "test_r48_identity_regress"))
 
 ;; R72 gate: a measurement working set larger than the slab tier's cache fails closed with AM_ERR_OOM
 ;; instead of thrashing it (trapping UBSan + Valgrind, plus a release-mode run).
@@ -781,8 +784,10 @@
          (f15 (run "R79 VM == AOT case/match/predicate work metering parity"
                 (list "build/alien-run" "--no-cache"
                       "tests/mobile/test_r79_aot_branch_work.aln" (cat root "/r79"))))
-         (f16 (ui-v1-suite r15)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16)))))))))))))))))
+         (f16 (ui-v1-suite r15))
+         ;; R75: the pure Alien mirror keeps the C core's 8-screen and text-revision rollover rules.
+         (f17 (alien-regress r48 "R75 exp.mobile/C parity regressions" "test_r75_parity_regress")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 f17))))))))))))))))))
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
