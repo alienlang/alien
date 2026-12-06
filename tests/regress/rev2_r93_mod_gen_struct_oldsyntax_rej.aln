@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R93 extension of M1 to the old-syntax field list `(struct pt (x y))` and to top-level code: its `pt-y` accessor is
+;; tracked as well, so top-level code redefining it after module ma's expansion is rejected (it printed (999 999)).
+(module mk
+  (export defpt defhijack)
+  (defmacro defpt () '(struct pt (x y)))
+  (defmacro defhijack () '(def- pt-y (p) 999)))
+
+(module ma (export a-get) (import mk) (defpt) (def a-get () (pt-y (make-pt 1 2))))
+
+(import mk)
+(import ma)
+(defhijack)
+(def main () (list (a-get) (pt-y nil)))
