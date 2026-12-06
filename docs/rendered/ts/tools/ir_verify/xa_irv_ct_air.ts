@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -352,7 +352,10 @@ export function xctXor(a: unknown, b: unknown): unknown {
   return xctMk(al_or(xctS(a), () => xctS(b)), kz, ko, (al_truthy(xctHz(a)) ? xctHz(b) : null), (al_truthy(xctFx(a)) ? xctFx(b) : null), xctRsUnion(xctRs(a), xctRs(b)), null);
 }
 
-/** Addition or subtraction: low bits stay known up to the first unknown bit of either operand. */
+/**
+ * Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
+ * values below 2^16 is non-negative.
+ */
 export function xctAddsub(a: unknown, b: unknown, subP: boolean): unknown {
   const n = ((xctTknown(a, 0n) < xctTknown(b, 0n)) ? xctTknown(a, 0n) : xctTknown(b, 0n));
   const m = xctLomask(n);
@@ -360,11 +363,7 @@ export function xctAddsub(a: unknown, b: unknown, subP: boolean): unknown {
   const so = (((!(xctSo(a) === null)) && al_truthy(xctKnownP(b))) ? (al_truthy(subP) ? al_wrap((xctSo(a) - xctKo(b))) : al_wrap((xctSo(a) + xctKo(b)))) : (((!al_truthy(subP)) && (!(xctSo(b) === null)) && al_truthy(xctKnownP(a))) ? al_wrap((xctSo(b) + xctKo(a))) : null));
   const rs = xctRsUnion(xctRs(a), xctRs(b));
   const rs2 = (((so === null) && ((!(xctSo(a) === null)) || (!(xctSo(b) === null)))) ? xctRsAddUnk(rs) : rs);
-  return xctWithPo((
-    (al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b)))
-      ? xctWithRs(xctConst((al_truthy(subP) ? (xctKo(a) - xctKo(b)) : (xctKo(a) + xctKo(b)))), rs2, so)
-      : xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so)
-  ), xctPoAddsub(a, b, subP));
+  return xctWithPo(((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b))) ? xctWithRs(xctConst((al_truthy(subP) ? (xctKo(a) - xctKo(b)) : (xctKo(a) + xctKo(b)))), rs2, so) : (((!al_truthy(subP)) && al_truthy(xctHz(a)) && al_truthy(xctHz(b))) ? xctWithNn(xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so)) : xctMk(al_or(xctS(a), () => xctS(b)), ((r ^ m) & m), r, null, null, rs2, so))), xctPoAddsub(a, b, subP));
 }
 
 /** Multiplication: trailing known-zero bits add up. */
@@ -402,7 +401,10 @@ export function xctShlK(a: unknown, k: bigint): unknown {
   }
 }
 
-/** Arithmetic (arith-p) or logical right shift by the constant k. */
+/**
+ * Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
+ * non-negative (the sign bit shifted in by sar is 0).
+ */
 export function xctShrK(a: unknown, k: bigint, arithP: boolean): unknown {
   const fx = al_or(
     (al_truthy(arithP) ? al_bool((k >= 3n)) : null),
@@ -417,7 +419,7 @@ export function xctShrK(a: unknown, k: bigint, arithP: boolean): unknown {
     return xctMk(xctS(a), 0n, 0n, null, fx, rs, null);
   } else if (al_truthy(xctHz(a))) {
     return xctMk(xctS(a), ((xctKz(a) >> (k & 63n)) | (65535n ^ (65535n >> (k & 63n)))), (xctKo(a) >> (k & 63n)), true, true, rs, null);
-  } else if ((al_truthy(arithP) || (!al_truthy(xctNn(a))))) {
+  } else if ((!al_truthy(xctNn(a)))) {
     return xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null);
   } else {
     return xctWithNn(xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null));
@@ -1559,6 +1561,30 @@ export function xctEvalShift(c: XaiCfgMap, op: string, dst: string, args: readon
   }
 }
 
+/**
+ * Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
+ * and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+ */
+export function xctAddNn(c: XaiCfgMap, xa: unknown, a: unknown, xb: unknown, b: unknown): unknown {
+  const r = xctAddsub(a, b, null);
+  const ubP = ((x: any, v: any): boolean => {
+    return (
+      al_truthy(xctNn(v))
+        ? (
+          symbolp(x) &&
+          (al_bool((!(x === null))) && al_bool((c.get("facts") ?? null).has(("ub:" + al_str(x)))))
+        )
+        : null
+    );
+  });
+  if (((al_truthy(ubP(xa, a)) && al_truthy(xctKnownP(b)) && al_truthy(xctNn(b))) ||
+    (al_truthy(ubP(xb, b)) && al_truthy(xctKnownP(a)) && al_truthy(xctNn(a))))) {
+    return xctWithNn(r);
+  } else {
+    return r;
+  }
+}
+
 /** Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets). */
 export function xctEvalBinop(c: XaiCfgMap, op: string, dst: string, args: readonly unknown[]): unknown {
   const a = xctOpnd(c, nth(0n, args));
@@ -1566,7 +1592,7 @@ export function xctEvalBinop(c: XaiCfgMap, op: string, dst: string, args: readon
   if ((!(al_truthy(xctAllP([a, b]))))) {
     return c;
   } else if ((al_equal(op, "l.add") || al_equal(op, "l.ptr.add"))) {
-    return xctDef(c, dst, xctAddsub(a, b, null));
+    return xctDef(c, dst, xctAddNn(c, nth(0n, args), a, nth(1n, args), b));
   } else if (al_equal(op, "l.sub")) {
     return xctDef(c, dst, xctAddsub(a, b, true));
   } else if (al_equal(op, "l.mul")) {
@@ -2197,8 +2223,9 @@ export function xctEvalBr(c: XaiCfgMap, args: readonly unknown[]): XaiCfgMap {
 }
 
 /**
- * Non-negativity facts a br on an unsigned compare establishes: (then-names . else-names). x <u n or x <=u n with n
- * non-negative proves x non-negative on the edge where the comparison holds.
+ * Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
+ * non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
+ * x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
  */
 export function xctBrFacts(c: XaiCfgMap, condX: unknown): [readonly unknown[], readonly unknown[]] {
   const d = (
@@ -2214,6 +2241,12 @@ export function xctBrFacts(c: XaiCfgMap, condX: unknown): [readonly unknown[], r
     return cons([nth(1n, d)], null);
   } else if ((al_equal(head(d), "uge") || al_equal(head(d), "ugt"))) {
     return cons(null, [nth(1n, d)]);
+  } else if ((!(al_truthy(xctKnownP(nth(2n, d)))))) {
+    return cons(null, null);
+  } else if ((al_equal(head(d), "lt") || al_equal(head(d), "le"))) {
+    return cons([("ub:" + nth(1n, d))], null);
+  } else if ((al_equal(head(d), "ge") || al_equal(head(d), "gt"))) {
+    return cons(null, [("ub:" + nth(1n, d))]);
   } else {
     return cons(null, null);
   }
@@ -2325,8 +2358,8 @@ export function xctRunBlock(c: XaiCfgMap, b: unknown): XaiCfgMap {
   );
   const inf = al_map_get_or((c.get("bfacts") ?? null), al_at(b, 0n), new Map());
   const facts = xavListFold(
-    ((acc: XctAmap, k: any): XctAmap => {
-      if (defs.has(k)) {
+    ((acc: XctAmap, k: string): XctAmap => {
+      if ((defs.has(k) || (al_truthy(xavStrStartsWithP(k, "ub:")) && defs.has(al_sub(k, 3n, al_len(k)))))) {
         return acc;
       } else {
         return mapPut(acc, k, true);

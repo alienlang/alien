@@ -122,7 +122,7 @@ def xa_be_a64_rt_variadic_p(rt_name: str) -> bool:
 
 # Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
-    if al_truthy(xa_word_rt_nogc_p(rt_name)):
+    if (al_truthy(xa_word_rt_nogc_p(rt_name)) or al_truthy(xa_air_ffi_nogc_p(rt_name))):
         return True
     else:
         __xar_case_k = al_len(rt_name)

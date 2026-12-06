@@ -37,6 +37,30 @@
 ;; Replace the flags, recording compare operand facts x.
 (def xcb-set-flags-x (st s src x) (vec (at st 0) (vec s src x) (at st 2) (at st 3)))
 
+;; Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
+(def xcb-set-flags-xk (st s src x k) (vec (at st 0) (vec s src x k) (at st 2) (at st 3)))
+
+;; Known right operand value recorded by the last compare, or nil.
+(def xcb-flags-k (fl) (if (fx> (len fl) 3) (at fl 3) nil))
+
+;; Value of b when it is a known public scalar constant below 2^16, else nil.
+(def xcb-small-k (b) (if (and (xct-known-p b) (not (xct-s b)) (null (xct-rs b))) (xct-ko b) nil))
+
+;; Signed upper-bound refinement for an edge on which the last compare x < K or x <= K holds (K below 2^16): every
+;; register holding x's value number with a non-negative scalar value lies in [0, 2^16), so bits 16..63 are zero.
+(def xcb-ub-refine (st fl (holds bool))
+  (let ((x (at fl 2)))
+    (if (or (not holds) (not (pairp x)) (null (xcb-flags-k fl)))
+      st
+      (xav-list-fold (lambda (acc r) -> any
+                       (if (and (numberp r) (equal (get (at acc 3) r) (car x)))
+                         (let ((v (xcb-reg acc r)))
+                           (if (and (xct-nn v) (null (xct-rs v)) (null (xct-so v)))
+                             (xcb-set-vn acc r (xct-with-nn (xct-mk (xct-s v) (xct-kz v) (xct-ko v) t t nil nil)) (car x))
+                             acc))
+                         acc))
+                     st (map-keys (at st 3))))))
+
 ;; Current rsp offset relative to the entry rsp, or nil when untracked.
 (def xcb-sp (st) (xct-so (xcb-reg st 4)))
 
@@ -355,7 +379,7 @@
          (same (or (and (not ri) (fx= (nth 1 ins) (nth 2 ins))) (and (not (null va)) (equal va vb))))
          (s (or (xct-s a) (xct-s b))))
     (if (or (fx= op 10) (fx= op 22))
-      (values c (xcb-set-flags-x st s (xcb-cmp-src a b same) (if (null va) nil (cons va (xct-nn b)))) 0 nil)
+      (values c (xcb-set-flags-xk st s (xcb-cmp-src a b same) (if (null va) nil (cons va (xct-nn b))) (xcb-small-k b)) 0 nil)
       (values c (xcb-set-flags st s (xcb-logic-src (if same a (xct-and a b)))) 0 nil))))
 
 ;; Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags).
@@ -736,7 +760,13 @@
          (c1 (if (and (fx< dec 0) (at fl 0) (not sel))
                (xct-viol c (cat (xcb-where c idx) ": jcc " (str (nth 1 ins)) " on secret RFLAGS (secret branch)"))
                c)))
-    (xcb-jcc-out c c1 (xcb-fall-facts st (xcb-cc (nth 1 ins)) fl) ins idx dec tgt local)))
+    (xcb-jcc-out c c1 (xcb-edge-states st (xcb-cc (nth 1 ins)) fl) ins idx dec tgt local)))
+
+;; (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
+;; fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+(def xcb-edge-states (st (cc str) fl)
+  (cons (xcb-ub-refine (xcb-fall-facts st cc fl) fl (or (equal cc "ge") (equal cc "g")))
+        (xcb-ub-refine st fl (or (equal cc "l") (equal cc "le")))))
 
 ;; Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
 (def xcb-fall-facts (st (cc str) fl)
@@ -745,12 +775,14 @@
       (vec (at st 0) (at st 1) (at st 2) (put (at st 3) (cat "nn" (car x)) t))
       st)))
 
-;; Control result of a conditional jump given its decision.
-(def xcb-jcc-out ((c0 xai-cfg-map) (c1 xai-cfg-map) st ins (idx i64) (dec i64) tgt local)
-  (let ((c c0))
+;; Control result of a conditional jump given its decision and its (fallthrough . taken) edge states.
+(def xcb-jcc-out ((c0 xai-cfg-map) (c1 xai-cfg-map) sts ins (idx i64) (dec i64) tgt local)
+  (let ((c c0)
+        (st (car sts)))
     (cond
       ((fx= dec 0) (values c1 st 0 nil))
-      (local (values c1 st (if (fx= dec 1) 2 1) (get (get c "lmap") tgt)))
+      ((and local (fx= dec 1)) (values c1 (cdr sts) 2 (get (get c "lmap") tgt)))
+      (local (values (xcb-propagate c1 (get (get c "lmap") tgt) (cdr sts)) st 0 nil))
       ((and (stringp tgt) (equal (xct-rt-kind tgt) "abort")) (values c1 st (if (fx= dec 1) 3 0) nil))
       ((stringp tgt) (let ((c2 (xcb-tail c1 st tgt idx))) (values c2 st (if (fx= dec 1) 3 0) nil)))
       (t (values (xct-viol c1 (cat (xcb-where c idx) ": jcc to unknown label " (str tgt))) st 3 nil)))))

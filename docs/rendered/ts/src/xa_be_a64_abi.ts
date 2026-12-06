@@ -165,7 +165,7 @@ export function xaBeA64RtVariadicP(rtName: string): boolean {
 
 /** Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint. */
 export function xaBeA64RtNogcP(rtName: string): boolean {
-  if (al_truthy(xaWordRtNogcP(rtName))) {
+  if ((al_truthy(xaWordRtNogcP(rtName)) || al_truthy(xaAirFfiNogcP(rtName)))) {
     return true;
   } else {
     switch (al_len(rtName)) {

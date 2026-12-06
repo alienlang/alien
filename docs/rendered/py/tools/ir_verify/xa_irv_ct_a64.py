@@ -561,7 +561,13 @@ def xca_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     elif al_truthy(xav_str_starts_with_p(s, "tst")):
         return (c, xcb_set_flags(st, fs, xca_logic_src((a if al_truthy(same) else xct_and(a, b)))), 0, None)
     else:
-        return (c, xcb_set_flags_x(st, fs, xcb_cmp_src(a, b, same), (None if (va is None) else cons(va, xct_nn(b)))), 0, None)
+        return (c, xcb_set_flags_xk(
+            st,
+            fs,
+            xcb_cmp_src(a, b, same),
+            (None if (va is None) else cons(va, xct_nn(b))),
+            xcb_small_k(b)
+        ), 0, None)
 
 # csel/csinc/csinv/csneg and cset: constant-time selects whose result joins both arms and the flags taint.
 def xca_step_csel(c: XaiCfgMap, st, ins, idx: int):
@@ -898,12 +904,15 @@ def xca_pure_tail_p(c: XaiCfgMap, i: int, n: int) -> bool:
         return None
 
 # Control result of a conditional branch given its decision (local edge, noreturn abort, or external tail).
-def xca_cond_out(c: XaiCfgMap, st, idx: int, dec: int, tgt):
+def xca_cond_out(c: XaiCfgMap, sts, idx: int, dec: int, tgt):
     local = al_bool((tgt in c.get("lmap")))
+    st = head(sts)
     if al_num_eq(dec, 0):
         return (c, st, 0, None)
+    elif (al_truthy(local) and al_num_eq(dec, 1)):
+        return (c, tail(sts), 2, c.get("lmap").get(tgt))
     elif al_truthy(local):
-        return (c, st, (2 if al_num_eq(dec, 1) else 1), c.get("lmap").get(tgt))
+        return (xcb_propagate(c, c.get("lmap").get(tgt), tail(sts)), st, 0, None)
     elif (stringp(tgt) and al_equal(xct_rt_kind(tgt), "abort")):
         return (c, st, (3 if al_num_eq(dec, 1) else 0), None)
     elif stringp(tgt):
@@ -957,8 +966,8 @@ def xca_step_cond(c: XaiCfgMap, st, ins, idx: int):
         c,
         (xcb_where(c, idx) + ": " + str(op) + " on secret register x" + str(nth(1, ins)) + " (secret branch)")
     )))
-    st1 = (xcb_fall_facts(st, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else st)
-    return xca_cond_out(c1, st1, idx, dec, tgt)
+    sts = (xcb_edge_states(st, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else cons(st, st))
+    return xca_cond_out(c1, sts, idx, dec, tgt)
 
 # Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every
 # target of the function's jump-table manifest, blr and secret targets (fail closed), brk (trap stop).
