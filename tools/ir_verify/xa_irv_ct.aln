@@ -600,7 +600,7 @@
 (def xcb-simd-op-p ((op i64)) -> bool
   (or (xcb-simd-float-p op) (xcb-simd-three-p op)
       (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181))))
+                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 194 195))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Calls, control transfers and the per-instruction dispatcher

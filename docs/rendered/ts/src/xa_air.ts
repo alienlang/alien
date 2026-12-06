@@ -1901,9 +1901,15 @@ export function xaAirOpInfoV(op: unknown): unknown {
     return ["l", "op", 4n, 4n, 2n, 16n];
   } else if (al_equal(op, "v.add")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.sub")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.mul")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.or")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.and")) {
+    return ["l", "op", 2n, 2n, 0n, 0n];
+  } else if (al_equal(op, "v.xor")) {
     return ["l", "op", 2n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.fma")) {
     return ["l", "op", 3n, 3n, 0n, 0n];

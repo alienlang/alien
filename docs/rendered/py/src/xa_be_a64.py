@@ -1170,6 +1170,8 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(238139392, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-add")):
         return xa_be_a64_dproc2_word((237011968 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-sub")):
+        return xa_be_a64_dproc2_word((773882880 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mul")):
         return xa_be_a64_dproc2_word((237018112 | xa_be_a64_v_arr_bits(a1, None)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mla")):
@@ -1178,6 +1180,8 @@ def xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word((773884928 | xa_be_a64_v_arr_bits(a1, True)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-fadd")):
         return xa_be_a64_dproc2_word((237032448 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-fsub")):
+        return xa_be_a64_dproc2_word((245421056 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-fmul")):
         return xa_be_a64_dproc2_word((773905408 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     else:
@@ -1198,6 +1202,10 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word((782296064 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-orr")):
         return xa_be_a64_dproc2_word((245373952 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON orr arrangement"))))(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-and")):
+        return xa_be_a64_dproc2_word((236985344 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON and arrangement"))))(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-eor")):
+        return xa_be_a64_dproc2_word((773856256 | (lambda __xar_k: (0 if al_equal(__xar_k, sym("b8")) else (1073741824 if al_equal(__xar_k, sym("b16")) else raise_err("Invalid AArch64 NEON eor arrangement"))))(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-mov")):
         return xa_be_a64_dproc2_word(1319115776, a1, a2, a2)
     elif al_equal(__xar_case_k, sym("v-fcvtl")):

@@ -3958,10 +3958,13 @@ function xaBeX64MirVTieIdx(opstr, rawArgs, dsts) {
       return null;
     }
   } else if ((al_equal(opstr, "v.add") ||
+    al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
-    al_equal(opstr, "v.or"))) {
+    al_equal(opstr, "v.or") ||
+    al_equal(opstr, "v.and") ||
+    al_equal(opstr, "v.xor"))) {
     if ((pairp(rawArgs) &&
       al_eq(xaAirVOpTag(head(rawArgs)), sym("var")) &&
       pairp(dsts) &&

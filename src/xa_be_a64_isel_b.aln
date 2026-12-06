@@ -1124,16 +1124,19 @@
   (let ((fl (or (equal ety "f64") (equal ety "f32"))))
     (cond
       ((equal opstr "v.add") (if fl 'v-fadd 'v-add))
+      ((equal opstr "v.sub") (if fl 'v-fsub 'v-sub))
       ((equal opstr "v.mul") (cond (fl 'v-fmul) ((equal ety "i64") nil) (t 'v-mul)))
       ((equal opstr "v.cmpeq") (if fl 'v-fcmeq 'v-cmeq))
       ((equal opstr "v.cmpgt") (if fl 'v-fcmgt 'v-cmgt))
       ((equal opstr "v.fma") (cond (fl 'v-fmla) ((equal ety "i64") nil) (t 'v-mla)))
       ((equal opstr "v.or") 'v-orr)
+      ((equal opstr "v.and") 'v-and)
+      ((equal opstr "v.xor") 'v-eor)
       (t nil))))
 
 ;; Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes.
 (def xa-be-a64-v-op-arr (opstr vty)
-  (if (equal opstr "v.or")
+  (if (or (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
     (if (fx> (nth 3 (xa-be-a64-vec-info vty)) 8) 'b16 'b8)
     (xa-be-a64-v-arr-of vty)))
 
@@ -1706,7 +1709,8 @@
                  (rem (if has-ty (cdr args) args))
                  (vty (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-op-type (nth 2 rem) valtbl))))
             (xa-be-a64-emit-v-store vty rem loc-map vmap fr data-map st)))
-         ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or"))
+         ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.cmpeq")
+              (equal opstr "v.cmpgt") (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
                  (vty (xa-air-v-op-type op-a valtbl))
