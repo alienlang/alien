@@ -61,6 +61,20 @@
         "<ul>\n<li>\n<pre><code>a\n\n\n</code></pre>\n</li>\n<li>b</li>\n</ul>\n")
     (ck "AST tight flags" (tight-flags "- ```\n  a\n\n- b\n") "tt")))
 
+;; A whitespace-only line inside a list item is blank: commonmark.js drops all of its whitespace, even past the
+;; item's content column, at the end of the item and mid-fence; only a fence outside any list keeps it.
+(def- t-wide-blank ((fails (list str))) -> (list str)
+  (->> fails
+    (ck "5-space blank line ending the item" (html "- ```\n  a\n     \n- b\n")
+        "<ul>\n<li>\n<pre><code>a\n\n</code></pre>\n</li>\n<li>b</li>\n</ul>\n")
+    (ck "tab blank line ending the item" (html "- ```\n  a\n\t\n- b\n")
+        "<ul>\n<li>\n<pre><code>a\n\n</code></pre>\n</li>\n<li>b</li>\n</ul>\n")
+    (ck "5-space blank line mid-fence" (html "- ```\n  a\n     \n  c\n- b\n")
+        "<ul>\n<li>\n<pre><code>a\n\nc\n</code></pre>\n</li>\n<li>b</li>\n</ul>\n")
+    (ck "nested item, 7-space blank line" (html "- - ```\n    a\n       \n- b\n")
+        "<ul>\n<li>\n<ul>\n<li>\n<pre><code>a\n\n</code></pre>\n</li>\n</ul>\n</li>\n<li>b</li>\n</ul>\n")
+    (ck "top-level fence keeps the whitespace" (html "```\na\n     \n```\n") "<pre><code>a\n     \n</code></pre>\n")))
+
 ;; The absorbed blank lines propagate through nested items and inside a block quote container.
 (def- t-nested ((fails (list str))) -> (list str)
   (->> fails
@@ -85,7 +99,7 @@
 
 ;; Runs every group and returns MD_OPEN_FENCE_OK, or fails listing each mismatch.
 (def main () -> str
-  (let ((fails (->> nil t-open-fence t-nested t-still-loose)))
+  (let ((fails (->> nil t-open-fence t-wide-blank t-nested t-still-loose)))
     (if (null fails)
       "MD_OPEN_FENCE_OK"
       (error (cat "exp_markdown_open_fence_test: " (str (len fails)) " failure(s)\n"
