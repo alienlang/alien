@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw]
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -105,6 +105,9 @@
 ;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln) and the round-56 zone-map
 ;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
 ;;;            both --strict-types --caps none, every mode plus AArch64 -O2 under qemu-aarch64.
+;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
+;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
+;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -1749,10 +1752,47 @@
       (list "--strict-types" "--caps" "none") "DW_R56_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r56" "tests/dw/dw_r56_regress_test.aln")))
 
-;; Runs the selected experimental test section and returns the (pass . fail) tally.
-(def run-suite (repo-dir alien tmp-dir section) (!io !fs !exec)
+;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.
+(def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.png compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/png.aln"
+        "--bin" (sh/path-join tmp-dir "png_core")) nil nil)
+    (run-modes repo-dir alien "exp_png --strict-types --caps none" "tests/exp_png_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_png" "tests/exp_png_test.aln")
+    (run-modes repo-dir alien "exp_image_scale PNG fixtures, 100 MiB bomb, H2 >256 MiB Adam7, M-A >64 MiB IDAT"
+      "tests/exp_image_scale_test.aln"
+      (list "--strict-types" "--caps" "io,fs" "--args" (cat "(\"png:" tmp-dir "\")")) "PNG_SCALE_OK" (list 'o2))))
+
+;; Section jpeg: zero-caps strict compile of exp.jpeg, pure suite across all modes and AArch64, plus fixture/bomb/scale gate.
+(def run-jpeg ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.jpeg compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/jpeg.aln"
+        "--bin" (sh/path-join tmp-dir "jpeg_core")) nil nil)
+    (run-modes repo-dir alien "exp_jpeg --strict-types --caps none" "tests/exp_jpeg_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_jpeg" "tests/exp_jpeg_test.aln")
+    (run-modes repo-dir alien "exp_image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates"
+      "tests/exp_image_scale_test.aln"
+      (list "--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (list 'o2))))
+
+;; Section image: zero-caps strict compile of exp.image, pure suite across all modes and AArch64, plus resize/normalize scale gate.
+(def run-image ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-marker-check repo-dir "exp.image compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/exp/image.aln"
+        "--bin" (sh/path-join tmp-dir "image_core")) nil nil)
+    (run-modes repo-dir alien "exp_image --strict-types --caps none" "tests/exp_image_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_image" "tests/exp_image_test.aln")
+    (run-modes repo-dir alien "exp_image_scale resize, normalize, and PNM scale gate" "tests/exp_image_scale_test.aln"
+      (list "--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (list 'o2))))
+
+;; Runs the selected experimental test section and updates tally.
+(def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
-         (t0 (cons 0 0))
          (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir t0) t0))
          (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
          (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien tmp-dir t2) t2))
@@ -1798,18 +1838,43 @@
          (t43 (if (or all-p (equal section "unicode")) (run-unicode repo-dir alien tmp-dir t42) t42))
          (t44 (if (or all-p (equal section "thrift")) (run-thrift repo-dir alien tmp-dir t43) t43))
          (t45 (if (or all-p (equal section "snappy")) (run-snappy repo-dir alien tmp-dir t44) t44))
-         (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45) t45)))
-    (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46)))
+         (t46 (if (or all-p (equal section "parquet")) (run-parquet repo-dir alien tmp-dir t45) t45))
+         (t47 (if (or all-p (equal section "dw")) (run-dw repo-dir alien tmp-dir t46) t46))
+         (t48 (if (or all-p (equal section "png")) (run-png repo-dir alien tmp-dir t47) t47))
+         (t49 (if (or all-p (equal section "jpeg")) (run-jpeg repo-dir alien tmp-dir t48) t48)))
+    (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49)))
 
-;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
+;; Valid CLI section names accepted by run_exp_pkg_test.aln.
+(def valid-sections ()
+  (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto"
+        "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
+        "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
+        "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
+        "png" "jpeg" "image"))
+
+;; True iff every section argument in xs is a recognized section name.
+(def all-valid-sections-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (member (car xs) (valid-sections))) nil)
+    (t (all-valid-sections-p (cdr xs)))))
+
+;; Runs each section name in xs sequentially, accumulating the (pass . fail) tally.
+(def run-sections (repo-dir alien tmp-dir xs tally) (!io !fs !exec)
+  (if (null xs)
+    tally
+    (run-sections repo-dir alien tmp-dir (cdr xs) (run-suite-into repo-dir alien tmp-dir (car xs) tally))))
+
+;; Entry point locating alien, running the requested exp suite section(s), cleaning up temp files, and printing the summary.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
-         (section (if (pairp args) (car args) "all"))
+         (sections (if (pairp args) args (list "all")))
+         (label (string-join sections ","))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (member section (list "all" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver" "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw")))
+      ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw]")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
@@ -1826,8 +1891,8 @@
                (progn
                  (print-err "Error: failed to create temporary directory")
                  1)
-               (let* ((_h (print (cat "=== Running exp test suites (" section ") with " alien " ===")))
-                      (tally (run-suite repo-dir alien tmp-dir section))
+               (let* ((_h (print (cat "=== Running exp test suites (" label ") with " alien " ===")))
+                      (tally (run-sections repo-dir alien tmp-dir sections (cons 0 0)))
                       (_rm (sh/rm-rf tmp-dir))
                       (p-cnt (car tally))
                       (f-cnt (cdr tally)))

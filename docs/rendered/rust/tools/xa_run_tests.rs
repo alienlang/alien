@@ -2717,7 +2717,11 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_parquet_scale_test.aln",
         "tests/exp_parquet_fuzz_test.aln",
         "tests/exp_parquet_oracle_test.aln",
-        "tests/exp_parquet_hostile_test.aln"
+        "tests/exp_parquet_hostile_test.aln",
+        "tests/exp_image_test.aln",
+        "tests/exp_png_test.aln",
+        "tests/exp_jpeg_test.aln",
+        "tests/exp_image_scale_test.aln"
     ];
     append(
         src_fs,
@@ -2846,7 +2850,8 @@ fn xrt_wave1_exp_jobs(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-unicode-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["unicode"]), env_s, wd, None),
         xrt_cmd_job("exp-thrift-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["thrift"]), env_s, wd, None),
         xrt_cmd_job("exp-snappy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["snappy"]), env_s, wd, None),
-        xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["parquet"]), env_s, wd, None)
+        xrt_cmd_job("exp-parquet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["parquet"]), env_s, wd, None),
+        xrt_cmd_job("exp-image-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["png", "jpeg", "image"]), env_s, wd, None)
     ]
 }
 
