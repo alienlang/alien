@@ -712,12 +712,16 @@ def xa_air_l_ro_upd_idx(bn, argc):
         return 7
     elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
         return 6
+    elif (al_num_eq(argc, 6) and
+        (al_equal(bn, "u8-vec-hamming-rows") or al_equal(bn, "u8-vec-adc-rows"))):
+        return 5
     elif ((al_num_eq(argc, 4) and al_equal(bn, "f64-beam-reset")) or
         (al_num_eq(argc, 7) and al_equal(bn, "f64-beam-merge")) or
         (al_num_eq(argc, 2) and al_equal(bn, "f64-beam-pop")) or
         (al_num_eq(argc, 3) and al_equal(bn, "f64-beam-sort")) or
         (al_num_eq(argc, 10) and al_equal(bn, "f32-vec-rng-select")) or
-        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-step"))):
+        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-step")) or
+        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-search"))):
         return 0
     else:
         return -1
