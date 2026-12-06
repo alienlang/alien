@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sys
+import unicodedata
 import urllib.parse
 import zlib
 from pathlib import Path
@@ -46,6 +47,12 @@ def execute(work, data, verify):
         return "".join(
             urllib.parse.urljoin(*line.split("\t")) + "\n" for line in data.decode().splitlines()
         ).encode(), 0
+    if work in ("nfc", "nfc-from-nfd", "nfd"):
+        return unicodedata.normalize("NFD" if work == "nfd" else "NFC", data.decode()).encode(), 0
+    if work == "casefold":
+        return data.decode().casefold().encode(), 0
+    if work == "upper":
+        return data.decode().upper().encode(), 0
     raise ValueError(f"unknown benchmark: {work}")
 
 

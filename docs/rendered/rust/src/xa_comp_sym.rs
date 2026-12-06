@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -45,6 +45,13 @@ pub fn xa_sym_disp(tp: Val) -> Val {
 /// code breaks), and `sym` never flows back into a singleton without a flow-sensitive narrowing.
 pub fn xa_sym_widen_ok_p(t1: Val, t2: Val) -> Val {
     (if al_truthy(&(xa_sym_lit_p(t1))) { (t2 == "sym") } else { None })
+}
+
+/// One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
+/// covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
+/// (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+pub fn xa_sym_union_widen_ok_p(da: Val, db: Val) -> Val {
+    ((db == "sym") && (!xa_sym_members_gen(da).is_none()))
 }
 
 /// Container element, key and value types, and every type a fresh unification variable absorbs, infer the

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 21 fns, 3 structs | 1 effectful]
+// [Alien pure view (rust) | 23 fns, 3 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -88,6 +88,15 @@ pub mod adt {
 
 use crate::adt::core as adt;
 
+/// Non-negative 61-bit integer refinement alias.
+pub type NonNegI64 = i64 /* refine n: (>= n 0) */;
+
+/// Strictly positive 61-bit integer refinement alias.
+pub type PosI64 = i64 /* refine n: (> n 0) */;
+
+/// Closed singleton symbol union tagging the outcome of demo.
+pub type PureStatus = Symbol /* 'pure-ok | 'pure-degraded */;
+
 /// Optional integer score returning nil outside the supported tier range.
 pub type OptScore = Option<i64>;
 
@@ -109,7 +118,7 @@ pub type SimdStats = (i64, i64, i64, i64);
 /// Fixed 3-tuple packing magic tag, version number, and payload value.
 pub type HeaderInfo = (String, i64, i64);
 
-/// Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+/// Top-level result tuple returned by demo combining status, arena, ADT, SIMD, and header summaries.
 pub type DemoResult = (Symbol, ArenaStats, AdtStats, SimdStats, HeaderInfo);
 
 /// Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
@@ -144,11 +153,25 @@ pub fn keep_seed<A>(_f: impl Fn(A) -> A, x: A) -> A {
 
 /// Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 // local
-fn clamp_pos(x: i64) -> i64 {
-    debug_assert!((x > 0));
-    let result = (if (x > 100) { 100 } else { x });
-    debug_assert!((result >= 0));
-    result
+fn clamp_pos(x: PosI64) -> NonNegI64 {
+    if (x > 100) {
+        100
+    } else {
+        x
+    }
+}
+
+/// Maps a closed PureStatus tag to its status code via exhaustive bare-key case (no catch-all arm).
+// local
+fn status_code(st: PureStatus) -> i64 {
+    let __xar_case_k = st;
+    if __xar_case_k == sym("pure-ok") {
+        1
+    } else if __xar_case_k == sym("pure-degraded") {
+        0
+    } else {
+        unreachable!("non-exhaustive case")
+    }
 }
 
 /// Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
@@ -167,9 +190,8 @@ fn compute_adt_none(fallback: i64) -> i64 {
 
 /// Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 // local
-fn bump_i32(iv: [i32; 4], rem: i64) -> [i32; 4] {
+fn bump_i32(iv: [i32; 4], rem: NonNegI64) -> [i32; 4] {
     // decreases: rem
-    debug_assert!((rem >= 0));
     if (rem <= 0) {
         iv
     } else {
@@ -180,6 +202,17 @@ fn bump_i32(iv: [i32; 4], rem: i64) -> [i32; 4] {
         } else {
             iv
         }
+    }
+}
+
+/// Polymorphic bounded dot product requiring both packed i32 vectors to share the same static length N.
+// local
+fn dot_i32(a: Vec<i32> /* len=N */, b: Vec<i32> /* len=N */) -> NonNegI64 {
+    let raw = i32_vec_dot(a, b);
+    if ((raw >= 0) && (raw <= 1000000)) {
+        raw
+    } else {
+        0
     }
 }
 
@@ -206,8 +239,7 @@ fn make_tags_u8() -> [u8; 5] {
 fn simd_summary() -> SimdStats {
     let w0 = make_weights_i32();
     let iv1 = make_bumped_i32();
-    let idot_raw = (if (w0.len() == iv1.len()) { i32_vec_dot(w0, iv1) } else { 0 });
-    let idot = (if ((idot_raw >= 0) && (idot_raw <= 1000000)) { idot_raw } else { 0 });
+    let idot = dot_i32(w0, iv1);
     let isum_raw = iv1.iter().sum();
     let isum = (if ((isum_raw >= 0) && (isum_raw <= 1000000)) { isum_raw } else { 0 });
     let uv1 = make_tags_u8();
@@ -288,8 +320,9 @@ pub fn demo() -> DemoResult {
     let arena_res = run_arena_pass(seed_val, fallback);
     let simd = simd_summary();
     let hdr = make_header("ALIEN", 2, arena_res[2]);
+    let st = (if (status_code(sym("pure-ok")) == 1) { sym("pure-ok") } else { sym("pure-degraded") });
     vec![
-        sym("pure-ok"),
+        st,
         vec![arena_res[0], arena_res[1], arena_res[2], arena_res[3]],
         vec![arena_res[4], arena_res[5]],
         simd,

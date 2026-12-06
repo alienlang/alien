@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 19 structs | 81 effectful]
+# [Alien pure view (python) | 143 fns, 19 structs | 82 effectful]
 # effects: spawn=12
 from __future__ import annotations
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -412,6 +413,7 @@ class AcrH2__H2WState:
     closed: bool
     srv_owner: Pid[H2srvcoordmsg] | None
     cli_owner: Pid[AcrH2__H2ClientCmd] | None
+    out: H2outbuf
 
 # Result of one round-robin pass draining pending outbound DATA frames.
 @dataclass(frozen=True)
@@ -804,51 +806,61 @@ def acr_h2__acr_h2_max_ctl_frames() -> int:
 def acr_h2__acr_h2_reader_window() -> int:
     return hp.acr_h2_reader_window()
 
-# Emit an HPACK header block split across HEADERS and CONTINUATION frames per peer-max-frame.
+# Emit an HPACK header block split across contiguous HEADERS and CONTINUATION frames per peer-max-frame.
 # local
 # !caps: (!io !actors)
-def acr_h2__write_header_block(tr: AcrH2__H2Transport, sid: int, hblock: str, off: int, max_frame: int, end_stream: bool, first: bool) -> bool:
+def acr_h2__write_header_block(ws: AcrH2__H2WState, sid: int, hblock: str, off: int, end_stream: bool, first: bool) -> AcrH2__H2WState:
     hlen = al_len(hblock)
-    rem = al_wrap((hlen - off))
-    take = hp.fx_min(rem, max_frame)
+    take = hp.fx_min(al_wrap((hlen - off)), acr_h2__h2wstate_max_frame(ws))
     is_last = al_bool((al_wrap((off + take)) >= hlen))
-    chunk = al_sub(hblock, off, al_wrap((off + take)))
-    ftype = (1 if al_truthy(first) else 9)
     f_es = (1 if (al_truthy(first) and al_truthy(end_stream)) else 0)
     f_eh = (4 if al_truthy(is_last) else 0)
-    wire = acr_h2__acr_h2_encode_frame(ftype, (f_es | f_eh), sid, chunk)
-    if (not al_truthy(acr_h2__transport_write_all(tr, wire, 15000))):
-        return None
-    elif al_truthy(is_last):
+    ws1 = acr_h2__writer_write(ws, acr_h2__acr_h2_encode_frame((1 if al_truthy(first) else 9), (f_es | f_eh), sid, al_sub(hblock, off, al_wrap((off + take)))))
+    if (al_truthy(is_last) or al_truthy(acr_h2__h2wstate_closed(ws1))):
+        return ws1
+    else:
+        return acr_h2__write_header_block(ws1, sid, hblock, al_wrap((off + take)), end_stream, None)
+
+# Queue a coordinator event behind the frames already batched, so it is only reported once they
+# have actually reached the transport.
+# local
+def acr_h2__writer_defer(ws: AcrH2__H2WState, ev: int) -> AcrH2__H2WState:
+    return acr_h2__h2wstate_with_out(ws, outbuf_defer(acr_h2__h2wstate_out(ws), ev))
+
+# Report to the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
+# local
+def acr_h2__writer_notify(ws: AcrH2__H2WState, sid: int, kind: int) -> AcrH2__H2WState:
+    return acr_h2__writer_defer(ws, al_wrap((al_wrap((sid * 2)) + kind)))
+
+# Report that one control reply left the writer, returning its credit to the coordinator.
+# local
+def acr_h2__writer_ctl_ack(ws: AcrH2__H2WState) -> AcrH2__H2WState:
+    return acr_h2__writer_defer(ws, -1)
+
+# Deliver deferred coordinator events in the order they were queued.
+# local
+# !caps: !actors
+def acr_h2__writer_emit_evs(ws: AcrH2__H2WState, evs: list[int]) -> bool:
+    if (evs is None):
         return True
     else:
-        return acr_h2__write_header_block(tr, sid, hblock, al_wrap((off + take)), max_frame, end_stream, None)
+        so = acr_h2__h2wstate_srv_owner(ws)
+        co = acr_h2__h2wstate_cli_owner(ws)
+        ev = head(evs)
+        if (ev < 0):
+            if (not (so is None)):
+                send(so, h2srvctlack())
+            if (not (co is None)):
+                send(co, AcrH2__H2CliCtlAck())
+        else:
+            if (not (so is None)):
+                send(so, h2srvwriterev(al_wrap((ev // 2)), (ev & 1)))
+            if (not (co is None)):
+                send(co, AcrH2__H2CliWriterEv(al_wrap((ev // 2)), (ev & 1)))
+        return acr_h2__writer_emit_evs(ws, tail(evs))
 
-# Notify the owning coordinator that the writer finished sending (kind 0) or reset (kind 1) sid.
-# local
-# !caps: !actors
-def acr_h2__writer_notify(ws: AcrH2__H2WState, sid: int, kind: int) -> bool:
-    so = acr_h2__h2wstate_srv_owner(ws)
-    co = acr_h2__h2wstate_cli_owner(ws)
-    if (not (so is None)):
-        send(so, h2srvwriterev(sid, kind))
-    if (not (co is None)):
-        send(co, AcrH2__H2CliWriterEv(sid, kind))
-    return True
-
-# Tell the owning coordinator that one control reply left the writer, returning its credit.
-# local
-# !caps: !actors
-def acr_h2__writer_ctl_ack(ws: AcrH2__H2WState) -> bool:
-    so = acr_h2__h2wstate_srv_owner(ws)
-    co = acr_h2__h2wstate_cli_owner(ws)
-    if (not (so is None)):
-        send(so, h2srvctlack())
-    if (not (co is None)):
-        send(co, AcrH2__H2CliCtlAck())
-    return True
-
-# Close the transport exactly once (waking the reader) and drop all send state.
+# Close the transport exactly once (waking the reader) and drop all send state and unsent bytes;
+# deferred events stay queued so every coordinator waiter is still answered.
 # local
 # !caps: (!io !actors)
 def acr_h2__writer_fail(ws: AcrH2__H2WState) -> AcrH2__H2WState:
@@ -856,29 +868,70 @@ def acr_h2__writer_fail(ws: AcrH2__H2WState) -> AcrH2__H2WState:
         return ws
     else:
         acr_h2__transport_close(acr_h2__h2wstate_tr(ws))
-        return acr_h2__make_h2wstate(
-            acr_h2__h2wstate_tr(ws),
-            acr_h2__h2wstate_hpack(ws),
-            acr_h2__h2wstate_conn_win(ws),
-            acr_h2__h2wstate_peer_init_win(ws),
-            acr_h2__h2wstate_max_frame(ws),
-            {},
-            None,
-            True,
-            acr_h2__h2wstate_srv_owner(ws),
-            acr_h2__h2wstate_cli_owner(ws)
+        return acr_h2__h2wstate_with_out(
+            acr_h2__h2wstate_with_closed(
+                acr_h2__h2wstate_with_pending(acr_h2__h2wstate_with_swins(ws, {}), None),
+                True
+            ),
+            outbuf_drop_bytes(acr_h2__h2wstate_out(ws))
         )
 
-# Write wire bytes unless already closed; a failed write closes the transport via writer-fail.
+# Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
+# release its deferred events; a failed write closes the transport via writer-fail first.
 # local
 # !caps: (!io !actors)
-def acr_h2__writer_write(ws: AcrH2__H2WState, wire: str, tmo: int) -> AcrH2__H2WState:
+def acr_h2__writer_flush(ws: AcrH2__H2WState, tmo: int) -> AcrH2__H2WState:
+    ob = acr_h2__h2wstate_out(ws)
+    ok = al_or(
+        acr_h2__h2wstate_closed(ws),
+        lambda: (
+            True
+            if al_num_eq(h2outbuf_bytes(ob), 0)
+            else acr_h2__transport_write_all(acr_h2__h2wstate_tr(ws), outbuf_wire(ob), tmo)
+        )
+    )
+    ws1 = (ws if al_truthy(ok) else acr_h2__writer_fail(ws))
+    acr_h2__writer_emit_evs(ws1, reverse(h2outbuf_evs(ob)))
+    return acr_h2__h2wstate_with_out(ws1, outbuf_new())
+
+# Flush everything still batched, then close the transport.
+# local
+# !caps: (!io !actors)
+def acr_h2__writer_close(ws: AcrH2__H2WState, tmo: int) -> AcrH2__H2WState:
+    return acr_h2__writer_fail(acr_h2__writer_flush(ws, tmo))
+
+# Per-write batch cap: one 16 KiB TLS plaintext record for actor-backed (TLS) transports, 64 KiB
+# for cleartext h2c sockets.
+# local
+def acr_h2__writer_cap(ws: AcrH2__H2WState) -> int:
+    match acr_h2__h2wstate_tr(ws):
+        case AcrH2__H2TcpTransport(_fd):
+            return 65536
+        case _:
+            return 16384
+
+# Append wire bytes to the outbound batch unless already closed; a frame that would overflow the cap
+# flushes the batch first, and a full batch is flushed at once, so wire order is always preserved.
+# local
+# !caps: (!io !actors)
+def acr_h2__writer_write(ws: AcrH2__H2WState, wire: str) -> AcrH2__H2WState:
     if al_truthy(acr_h2__h2wstate_closed(ws)):
         return ws
-    elif al_truthy(acr_h2__transport_write_all(acr_h2__h2wstate_tr(ws), wire, tmo)):
-        return ws
     else:
-        return acr_h2__writer_fail(ws)
+        cap = acr_h2__writer_cap(ws)
+        ws1 = (
+            ws
+            if al_truthy(outbuf_fits_p(acr_h2__h2wstate_out(ws), al_len(wire), cap))
+            else acr_h2__writer_flush(ws, 15000)
+        )
+        if al_truthy(acr_h2__h2wstate_closed(ws1)):
+            return ws1
+        else:
+            ws2 = acr_h2__h2wstate_with_out(ws1, outbuf_push(acr_h2__h2wstate_out(ws1), wire))
+            if al_truthy(outbuf_full_p(acr_h2__h2wstate_out(ws2), cap)):
+                return acr_h2__writer_flush(ws2, 15000)
+            else:
+                return ws2
 
 # Forget stream sid: drop its send window (so late responses are discarded) and pending DATA.
 # local
@@ -909,7 +962,13 @@ def acr_h2__drain_pending_pass(ws: AcrH2__H2WState, items: list[H2pendingdata], 
             rem = al_wrap((al_len(data) - off))
             swin = swins.get(sid)
             cwin = acr_h2__h2wstate_conn_win(ws)
-            avail = hp.fx_min(hp.fx_min(cwin, swin), hp.fx_min(acr_h2__h2wstate_max_frame(ws), rem))
+            avail = hp.fx_min(
+                hp.fx_min(cwin, swin),
+                hp.fx_min(
+                    hp.fx_min(acr_h2__h2wstate_max_frame(ws), rem),
+                    outbuf_data_limit(acr_h2__h2wstate_out(ws), acr_h2__writer_cap(ws), rem)
+                )
+            )
             if (avail <= 0):
                 return acr_h2__drain_pending_pass(ws, tail(items), cons(item, kept), progressed)
             else:
@@ -917,7 +976,7 @@ def acr_h2__drain_pending_pass(ws: AcrH2__H2WState, items: list[H2pendingdata], 
                 done = al_bool((noff >= al_len(data)))
                 fin = (es if al_truthy(done) else None)
                 wire = acr_h2__acr_h2_encode_frame(0, (1 if al_truthy(fin) else 0), sid, al_sub(data, off, noff))
-                ws1 = acr_h2__writer_write(ws, wire, 15000)
+                ws1 = acr_h2__writer_write(ws, wire)
                 if al_truthy(acr_h2__h2wstate_closed(ws1)):
                     return acr_h2__make_drainpassres(ws1, None)
                 else:
@@ -927,9 +986,7 @@ def acr_h2__drain_pending_pass(ws: AcrH2__H2WState, items: list[H2pendingdata], 
                         (map_del(swins, sid) if al_truthy(fin) else map_put(swins, sid, al_wrap((swin - avail))))
                     )
                     kept1 = (kept if al_truthy(done) else cons(make_h2pendingdata(sid, data, noff, es), kept))
-                    if al_truthy(fin):
-                        acr_h2__writer_notify(ws3, sid, 0)
-                    return acr_h2__drain_pending_pass(ws3, tail(items), kept1, True)
+                    return acr_h2__drain_pending_pass((acr_h2__writer_notify(ws3, sid, 0) if al_truthy(fin) else ws3), tail(items), kept1, True)
 
 # Repeatedly drain pending outbound DATA until all is sent or flow-control windows block.
 # local
@@ -955,17 +1012,19 @@ def acr_h2__writer_send_headers(ws: AcrH2__H2WState, sid: int, pseudo: list[tupl
     enc = acr_h2__acr_h2_hpack_encode(acr_h2__h2wstate_hpack(ws), append(pseudo, reg), True)
     ws1 = acr_h2__h2wstate_with_hpack(ws, tail(enc))
     no_body = al_bool(al_num_eq(al_len(body), 0))
-    ok = acr_h2__write_header_block(acr_h2__h2wstate_tr(ws1), sid, head(enc), 0, acr_h2__h2wstate_max_frame(ws1), no_body, True)
-    if (not al_truthy(ok)):
-        return acr_h2__writer_fail(ws1)
+    ws2 = acr_h2__write_header_block(ws1, sid, head(enc), 0, no_body, True)
+    if al_truthy(acr_h2__h2wstate_closed(ws2)):
+        return ws2
     elif al_truthy(no_body):
-        acr_h2__writer_notify(ws1, sid, 0)
-        return acr_h2__h2wstate_with_swins(ws1, map_del(acr_h2__h2wstate_swins(ws1), sid))
+        return acr_h2__h2wstate_with_swins(
+            acr_h2__writer_notify(ws2, sid, 0),
+            map_del(acr_h2__h2wstate_swins(ws2), sid)
+        )
     else:
-        sw = acr_h2__h2wstate_swins(ws1)
-        sw1 = (sw if (sid in sw) else map_put(sw, sid, acr_h2__h2wstate_peer_init_win(ws1)))
-        pend = append(acr_h2__h2wstate_pending(ws1), [make_h2pendingdata(sid, body, 0, True)])
-        return acr_h2__drain_pending_all(acr_h2__h2wstate_with_pending(acr_h2__h2wstate_with_swins(ws1, sw1), pend))
+        sw = acr_h2__h2wstate_swins(ws2)
+        sw1 = (sw if (sid in sw) else map_put(sw, sid, acr_h2__h2wstate_peer_init_win(ws2)))
+        pend = append(acr_h2__h2wstate_pending(ws2), [make_h2pendingdata(sid, body, 0, True)])
+        return acr_h2__drain_pending_all(acr_h2__h2wstate_with_pending(acr_h2__h2wstate_with_swins(ws2, sw1), pend))
 
 # Apply a peer WINDOW_UPDATE: connection overflow is a GOAWAY, stream overflow resets only that
 # stream (notifying the coordinator), and updates for streams the writer no longer tracks are ignored.
@@ -978,7 +1037,7 @@ def acr_h2__writer_window_update(ws: AcrH2__H2WState, sid: int, inc: int) -> Acr
     elif al_num_eq(sid, 0):
         nw = al_wrap((acr_h2__h2wstate_conn_win(ws) + inc))
         if (nw > 2147483647):
-            return acr_h2__writer_fail(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(0, 3, "connection window overflow"), 5000))
+            return acr_h2__writer_close(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(0, 3, "connection window overflow")), 5000)
         else:
             return acr_h2__drain_pending_all(acr_h2__h2wstate_with_conn_win(ws, nw))
     elif (not (sid in swins)):
@@ -986,9 +1045,7 @@ def acr_h2__writer_window_update(ws: AcrH2__H2WState, sid: int, inc: int) -> Acr
     else:
         nw = al_wrap((swins.get(sid) + inc))
         if (nw > 2147483647):
-            ws1 = acr_h2__writer_drop_stream(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_rst_stream(sid, 3), 5000), sid)
-            acr_h2__writer_notify(ws1, sid, 1)
-            return ws1
+            return acr_h2__writer_notify(acr_h2__writer_drop_stream(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_rst_stream(sid, 3)), sid), sid, 1)
         else:
             return acr_h2__drain_pending_all(acr_h2__h2wstate_with_swins(ws, map_put(swins, sid, nw)))
 
@@ -1013,79 +1070,82 @@ def acr_h2__writer_peer_settings(ws: AcrH2__H2WState, mf: int, iw: int, ht: int)
             acr_h2__h2wstate_pending(ws),
             None,
             acr_h2__h2wstate_srv_owner(ws),
-            acr_h2__h2wstate_cli_owner(ws)
+            acr_h2__h2wstate_cli_owner(ws),
+            acr_h2__h2wstate_out(ws)
         )
         if al_truthy(stream_wins_overflow_p(sw1, map_keys(sw1))):
-            return acr_h2__writer_fail(acr_h2__writer_write(ws1, acr_h2__acr_h2_frame_goaway(0, 3, "initial window size overflow"), 5000))
+            return acr_h2__writer_close(acr_h2__writer_write(ws1, acr_h2__acr_h2_frame_goaway(0, 3, "initial window size overflow")), 5000)
         else:
             return acr_h2__drain_pending_all(ws1)
 
 # Dedicated per-connection writer actor owning HPACK encoder, wire writes, and send flow control;
-# any write failure closes the transport exactly once so descriptors never leak.
+# any write failure closes the transport exactly once so descriptors never leak. Frames from every
+# command already queued are batched and flushed in one write once the mailbox is momentarily empty.
 # local
 # !caps: (!io !actors)
 def acr_h2__h2_writer_loop(ws: AcrH2__H2WState) -> str:
-    __xar_msg = recv()  # recv-match
-    if False:
-        return acr_h2__h2_writer_loop(acr_h2__writer_write(ws, wire, 15000))
-    elif False:
-        ws1 = acr_h2__writer_write(ws, wire, 15000)
-        acr_h2__writer_ctl_ack(ws1)
-        return acr_h2__h2_writer_loop(ws1)
-    elif False:
-        if al_truthy(acr_h2__h2wstate_closed(ws)):
-            return acr_h2__h2_writer_loop(ws)
-        else:
-            return acr_h2__h2_writer_loop(acr_h2__h2wstate_with_swins(
-                ws,
-                map_put(acr_h2__h2wstate_swins(ws), sid, acr_h2__h2wstate_peer_init_win(ws))
-            ))
-    elif False:
-        if al_truthy(acr_h2__h2wstate_closed(ws)):
-            return acr_h2__h2_writer_loop(ws)
-        else:
-            return acr_h2__h2_writer_loop(acr_h2__writer_send_headers(ws, sid, (
-                [cons(":method", method), cons(":authority", authority)]
-                if al_equal(method, "CONNECT")
-                else [
-                    cons(":method", method),
-                    cons(":scheme", scheme),
-                    cons(":authority", authority),
-                    cons(":path", path)
-                ]
-            ), headers, body))
-    elif False:
-        if (al_truthy(acr_h2__h2wstate_closed(ws)) or (not (sid in acr_h2__h2wstate_swins(ws)))):
-            return acr_h2__h2_writer_loop(ws)
-        else:
-            st = (status if ((status >= 200) and (status <= 599)) else 500)
-            return acr_h2__h2_writer_loop(acr_h2__writer_send_headers(ws, sid, [cons(":status", str(st))], headers, body))
-    elif False:
-        return acr_h2__h2_writer_loop(acr_h2__writer_window_update(ws, sid, inc))
-    elif False:
-        return acr_h2__h2_writer_loop(acr_h2__writer_peer_settings(ws, new_max_frame, new_init_win, new_hdr_tbl))
-    elif False:
-        return acr_h2__h2_writer_loop(acr_h2__writer_drop_stream(ws, sid))
-    elif False:
-        return acr_h2__h2_writer_loop(acr_h2__writer_drop_stream(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_rst_stream(sid, err_code), 5000), sid))
-    elif False:
-        if (sid in acr_h2__h2wstate_swins(ws)):
-            return acr_h2__h2_writer_loop(acr_h2__writer_drop_stream(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_rst_stream(sid, err_code), 5000), sid))
-        else:
-            return acr_h2__h2_writer_loop(ws)
-    elif False:
-        return acr_h2__h2_writer_loop(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(last_sid, err_code, debug), 3000))
-    elif False:
-        ws1 = acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(last_sid, err_code, debug), 3000)
-        acr_h2__writer_fail(ws1)
-        writer_ack(reply_to)
-        return sym("closed")
-    elif False:
-        acr_h2__writer_fail(ws)
-        writer_ack(reply_to)
-        return sym("stopped")
+    __xar_msg = recv_timeout((3600000 if al_truthy(outbuf_idle_p(acr_h2__h2wstate_out(ws))) else 0))  # recv-match
+    if __xar_msg is None:
+        return acr_h2__h2_writer_loop(acr_h2__writer_flush(ws, 15000))
     else:
-        return None
+        __xar_m = __xar_msg[1]
+        if False:
+            return acr_h2__h2_writer_loop(acr_h2__writer_write(ws, wire))
+        elif False:
+            return acr_h2__h2_writer_loop(acr_h2__writer_ctl_ack(acr_h2__writer_write(ws, wire)))
+        elif False:
+            if al_truthy(acr_h2__h2wstate_closed(ws)):
+                return acr_h2__h2_writer_loop(ws)
+            else:
+                return acr_h2__h2_writer_loop(acr_h2__h2wstate_with_swins(
+                    ws,
+                    map_put(acr_h2__h2wstate_swins(ws), sid, acr_h2__h2wstate_peer_init_win(ws))
+                ))
+        elif False:
+            if al_truthy(acr_h2__h2wstate_closed(ws)):
+                return acr_h2__h2_writer_loop(ws)
+            else:
+                return acr_h2__h2_writer_loop(acr_h2__writer_send_headers(ws, sid, (
+                    [cons(":method", method), cons(":authority", authority)]
+                    if al_equal(method, "CONNECT")
+                    else [
+                        cons(":method", method),
+                        cons(":scheme", scheme),
+                        cons(":authority", authority),
+                        cons(":path", path)
+                    ]
+                ), headers, body))
+        elif False:
+            if (al_truthy(acr_h2__h2wstate_closed(ws)) or (not (sid in acr_h2__h2wstate_swins(ws)))):
+                return acr_h2__h2_writer_loop(ws)
+            else:
+                st = (status if ((status >= 200) and (status <= 599)) else 500)
+                return acr_h2__h2_writer_loop(acr_h2__writer_send_headers(ws, sid, [cons(":status", str(st))], headers, body))
+        elif False:
+            return acr_h2__h2_writer_loop(acr_h2__writer_window_update(ws, sid, inc))
+        elif False:
+            return acr_h2__h2_writer_loop(acr_h2__writer_peer_settings(ws, new_max_frame, new_init_win, new_hdr_tbl))
+        elif False:
+            return acr_h2__h2_writer_loop(acr_h2__writer_drop_stream(ws, sid))
+        elif False:
+            return acr_h2__h2_writer_loop(acr_h2__writer_drop_stream(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_rst_stream(sid, err_code)), sid))
+        elif False:
+            if (sid in acr_h2__h2wstate_swins(ws)):
+                return acr_h2__h2_writer_loop(acr_h2__writer_drop_stream(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_rst_stream(sid, err_code)), sid))
+            else:
+                return acr_h2__h2_writer_loop(ws)
+        elif False:
+            return acr_h2__h2_writer_loop(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(last_sid, err_code, debug)))
+        elif False:
+            acr_h2__writer_close(acr_h2__writer_write(ws, acr_h2__acr_h2_frame_goaway(last_sid, err_code, debug)), 3000)
+            writer_ack(reply_to)
+            return sym("closed")
+        elif False:
+            acr_h2__writer_close(ws, 3000)
+            writer_ack(reply_to)
+            return sym("stopped")
+        else:
+            return None
 
 # Read one full validated RFC 9113 frame from tr + buf into a ReadFrameRes record.
 # local
@@ -1511,7 +1571,8 @@ def acr_h2__acr_h2_serve_transport_opts(tr: AcrH2__H2Transport, handler: Callabl
                         None,
                         None,
                         coord,
-                        None
+                        None,
+                        outbuf_new()
                     ))),
                     None
                 )
@@ -2388,7 +2449,8 @@ def acr_h2__acr_h2_connect_transport_opts(tr: AcrH2__H2Transport, authority: str
                                 None,
                                 None,
                                 None,
-                                cself
+                                cself,
+                                outbuf_new()
                             ))),
                             None
                         ))

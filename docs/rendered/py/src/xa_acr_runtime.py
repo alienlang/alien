@@ -2302,8 +2302,12 @@ def xa_acr_rt_abi_move_detach():
                                     sym("x86-64"),
                                     [
                                         sym("if"),
-                                        [sym("!="), [sym("call"), "rt_acr_mv_pin_ok", sym("pinned")], 0],
-                                        [sym("set!"), sym("pg"), [sym("call"), "rt_acr_sys_mremap", sym("a"), sym("len"), sym("len"), 5, 0]]
+                                        [sym("=="), [sym("call"), "rt_acr_pagesz"], 4096],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), [sym("call"), "rt_acr_mv_pin_ok", sym("pinned")], 0],
+                                            [sym("set!"), sym("pg"), [sym("call"), "rt_acr_sys_mremap", sym("a"), sym("len"), sym("len"), 5, 0]]
+                                        ]
                                     ]
                                 ],
                                 [sym("portable"), [sym("set!"), sym("pg"), -1]]
@@ -2748,20 +2752,30 @@ def xa_acr_rt_abi_move_adopt():
                             ]
                         ],
                         [
-                            sym("let"),
+                            sym("let*"),
                             [
+                                [sym("psz"), sym("i64"), [sym("call"), "rt_acr_pagesz"]],
                                 [
                                     sym("rc"),
                                     sym("i64"),
                                     [
                                         sym("if"),
                                         [
-                                            sym("=="),
-                                            [sym("call"), "rt_acr_mv_pin_ok", [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1]],
-                                            0
+                                            sym("or"),
+                                            [sym("=="), sym("psz"), 0],
+                                            [sym("!="), [sym("and"), [sym("or"), sym("dst"), sym("len")], [sym("-"), sym("psz"), 1]], 0]
                                         ],
                                         -22,
-                                        [sym("call"), "rt_acr_sys_mremap", sym("pg"), sym("len"), sym("len"), 3, sym("dst")]
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("=="),
+                                                [sym("call"), "rt_acr_mv_pin_ok", [sym("and"), [sym("tc-load"), sym("old-alt-start")], 1]],
+                                                0
+                                            ],
+                                            -22,
+                                            [sym("call"), "rt_acr_sys_mremap", sym("pg"), sym("len"), sym("len"), 3, sym("dst")]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -3832,6 +3846,7 @@ def xa_acr_rt_expected_sigs():
             ["rt_acr_tc_get", None, ["i64"]],
             ["rt_acr_tc_alloc", None, ["i64"]],
             ["rt_acr_madvise_pages", ["i64", "i64", "i64"], None],
+            ["rt_acr_pagesz", None, ["i64"]],
             ["rt_acr_madvise_inward", ["i64", "i64"], None],
             ["rt_acr_tc_drop_cold_pages", ["i64"], None],
             ["rt_acr_tc_put", ["i64"], None],
@@ -3904,6 +3919,7 @@ def xa_acr_rt_expected_sigs():
             ["rt_acr_wake_from_io", ["i64"], None],
             ["rt_acr_probe_fsgsbase", None, ["i64"]],
             ["rt_acr_probe_pagesz", None, ["i64"]],
+            ["rt_acr_auxv_pagesz", None, ["i64"]],
             ["rt_acr_ensure_sched", None, None],
             ["rt_acr_reclaim_heap_keep_rb", ["i64"], None],
             ["rt_acr_actor_catch", ["val"], None],

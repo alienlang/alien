@@ -86,6 +86,7 @@ fn main() {
     let out = match work.as_str() {
         "base64" => base64(&input),
         "csv" => csv_rows(&input, file.is_some()),
+        "upper" => String::from_utf8(input).expect("UTF-8 input").to_uppercase().into_bytes(),
         _ => panic!("unknown benchmark: {work}"),
     };
     if let Some(file) = file {

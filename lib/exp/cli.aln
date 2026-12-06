@@ -5,7 +5,13 @@
 
 (module exp.cli
   (import exp.str :as s)
-  (export ok err ok-p unwrap-or parse-args format-usage)
+  (export OptKind CliTag ok err ok-p result-tag unwrap-or parse-args format-usage)
+
+  ;; Supported CLI option value kinds accepted in declarative option specifications.
+  (type OptKind (or 'flag 'str 'int 'pos-int 'f64 'multi-str))
+
+  ;; Result tag distinguishing successful parse values from diagnostic error messages.
+  (type CliTag (or 'ok 'err))
 
   ;; Tagged CLI parse result pair: `(ok . val)` on success, `(err . msg)` on failure.
   (type CliResult (pair sym any))
@@ -14,7 +20,7 @@
   (type OptVal (? (or str i64 f64 bool (list str))))
 
   ;; Normalized option specification tuple carrying long name, kind, optional short flag, and default value.
-  (type SpecEntry (tuple str sym (? str) OptVal))
+  (type SpecEntry (tuple str OptKind (? str) OptVal))
 
   ;; Lookup map from normalized flag names to option specification tuples.
   (type SpecMap (map str SpecEntry))
@@ -47,6 +53,13 @@
   ;; Returns t iff r is an (ok . val) result pair.
   (def ok-p (r) -> bool
     (and (pairp r) (eq (car r) 'ok)))
+
+  ;; Extracts the closed CliTag ('ok or 'err) from a CLI result pair, or nil if malformed.
+  (def result-tag (r) -> (? CliTag)
+    (cond
+      ((and (pairp r) (eq (car r) 'ok)) 'ok)
+      ((and (pairp r) (eq (car r) 'err)) 'err)
+      (t nil)))
 
   ;; Unwraps an (ok . val) result or returns default when r is an error or malformed.
   (def (unwrap-or a) (r (default a)) -> a
@@ -143,14 +156,16 @@
          (not (fx= (byte name 0) 45))
          (valid-opt-name-chars-p name 0 (len name))))
 
-  ;; Tests whether sym is one of the six supported option kinds.
-  (def- valid-kind-p (k) -> bool
-    (or (eq k 'flag)
-        (eq k 'str)
-        (eq k 'int)
-        (eq k 'pos-int)
-        (eq k 'f64)
-        (eq k 'multi-str)))
+  ;; Validates and narrows a dynamic spec kind symbol into the closed OptKind union, or nil.
+  (def- parse-opt-kind (k) -> (? OptKind)
+    (cond
+      ((eq k 'flag) 'flag)
+      ((eq k 'str) 'str)
+      ((eq k 'int) 'int)
+      ((eq k 'pos-int) 'pos-int)
+      ((eq k 'f64) 'f64)
+      ((eq k 'multi-str) 'multi-str)
+      (t nil)))
 
   ;; Tests whether a short-flag byte is printable non-whitespace ASCII excluding '-' and '='.
   (def- valid-short-byte-p ((b i64)) -> bool
@@ -171,24 +186,38 @@
       (t (err (cat "invalid short flag for --" name ": " short)))))
 
   ;; Checks a default without formatting diagnostics on success. A bare nil means invalid.
-  (def- valid-default ((name str) (kind sym) default) -> (? CliResult)
-    (cond
-      ((null default) (ok nil))
-      ((eq kind 'flag) (if (eq default t) (ok t) nil))
-      ((eq kind 'str) (if (stringp default) (ok default) nil))
-      ((eq kind 'multi-str) (if (validate-args-strings default) (ok default) nil))
-      ((stringp default)
-       (let ((pr (parse-typed-val (cat "--" name " default") kind default)))
-         (if (ok-p pr) pr nil)))
-      ((eq kind 'int) (if (numberp default) (ok default) nil))
-      ((eq kind 'pos-int) (if (and (numberp default) (>= default 1)) (ok default) nil))
-      ((eq kind 'f64)
-       (let ((v (cond
-                  ((f64p default) default)
-                  ((numberp default) (f64 default))
-                  (t nil))))
-         (and v (let ((d (f64- v v))) (if (f64= d d) (ok v) nil)))))
-      (t nil)))
+  (def- valid-default ((name str) (kind OptKind) default) -> (? CliResult)
+    (if (null default)
+      (ok nil)
+      (case kind
+        ((flag) (if (eq default t) (ok t) nil))
+        ((str) (if (stringp default) (ok default) nil))
+        ((multi-str) (if (validate-args-strings default) (ok default) nil))
+        ((int)
+         (cond
+           ((stringp default)
+            (let ((pr (parse-typed-val (cat "--" name " default") 'int default)))
+              (if (ok-p pr) pr nil)))
+           ((numberp default) (ok default))
+           (t nil)))
+        ((pos-int)
+         (cond
+           ((stringp default)
+            (let ((pr (parse-typed-val (cat "--" name " default") 'pos-int default)))
+              (if (ok-p pr) pr nil)))
+           ((and (numberp default) (>= default 1)) (ok default))
+           (t nil)))
+        ((f64)
+         (cond
+           ((stringp default)
+            (let ((pr (parse-typed-val (cat "--" name " default") 'f64 default)))
+              (if (ok-p pr) pr nil)))
+           (t
+            (let ((v (cond
+                       ((f64p default) default)
+                       ((numberp default) (f64 default))
+                       (t nil))))
+              (and v (let ((d (f64- v v))) (if (f64= d d) (ok v) nil))))))))))
 
   ;; Checks the bounded option spec shape without walking arbitrary-length or dotted input.
   (def- valid-spec-shape-p (sp) -> bool
@@ -213,13 +242,13 @@
          (if (not (valid-spec-shape-p sp))
            (err "invalid option spec: expected (list name kind short default [desc])")
            (let ((name (nth 0 sp))
-                 (kind (nth 1 sp))
+                 (kind (parse-opt-kind (nth 1 sp)))
                  (short-raw (nth 2 sp))
                  (default (nth 3 sp)))
              (cond
                ((not (valid-opt-name-p name))
                 (err "invalid option spec: name must be a non-empty string without leading '-', '=', whitespace, or '_pos'"))
-               ((not (valid-kind-p kind))
+               ((null kind)
                 (err (cat "invalid option kind for --" name)))
                ((has by-long name)
                 (err (cat "duplicate option name: --" name)))
@@ -242,24 +271,24 @@
   ;; ---- Value parsing & option application ----
 
   ;; Parses and validates raw string value according to option kind, returning (ok . parsed) or (err . msg).
-  (def- parse-typed-val ((opt-label str) (kind sym) (raw str)) -> CliResult
-    (cond
-      ((or (eq kind 'str) (eq kind 'multi-str)) (ok raw))
-      ((eq kind 'int)
+  (def- parse-typed-val ((opt-label str) (kind OptKind) (raw str)) -> CliResult
+    (case kind
+      ((str multi-str) (ok raw))
+      ((int)
        (let ((v (s/parse-int-strict raw)))
          (if (null v)
            (err (cat "invalid integer for " opt-label ": " raw))
            (ok v))))
-      ((eq kind 'pos-int)
+      ((pos-int)
        (let ((v (s/parse-pos-int raw)))
          (if (null v)
            (err (cat "invalid positive integer for " opt-label ": " raw))
            (ok v))))
-      ((eq kind 'f64) (parse-f64-strict opt-label raw))
-      (t (err (cat "option " opt-label " does not take a value")))))
+      ((f64) (parse-f64-strict opt-label raw))
+      ((flag) (err (cat "option " opt-label " does not take a value")))))
 
   ;; Applies a parsed value to vals or multi-rev depending on option kind.
-  (def- apply-opt-val ((name str) (kind sym) (opt-label str) (raw str) (vals ValMap) (multi-rev MultiMap)) -> CliResult
+  (def- apply-opt-val ((name str) (kind OptKind) (opt-label str) (raw str) (vals ValMap) (multi-rev MultiMap)) -> CliResult
     (let ((pr (parse-typed-val opt-label kind raw)))
       (cond
         ((not (ok-p pr)) pr)
@@ -407,15 +436,14 @@
   ;; ---- Usage formatting ----
 
   ;; Returns the placeholder label for a value-taking option kind, or "" for flags.
-  (def- kind-metavar ((kind sym)) -> str
-    (cond
-      ((eq kind 'flag) "")
-      ((eq kind 'str) " <str>")
-      ((eq kind 'int) " <int>")
-      ((eq kind 'pos-int) " <pos-int>")
-      ((eq kind 'f64) " <f64>")
-      ((eq kind 'multi-str) " <str>...")
-      (t "")))
+  (def- kind-metavar ((kind OptKind)) -> str
+    (case kind
+      ((flag) "")
+      ((str) " <str>")
+      ((int) " <int>")
+      ((pos-int) " <pos-int>")
+      ((f64) " <f64>")
+      ((multi-str) " <str>...")))
 
   ;; Normalizes a validated short flag string to "-x" or nil for usage display.
   (def- usage-short-norm (short) -> (? str)
@@ -426,14 +454,14 @@
       (t nil)))
 
   ;; Formats the left flag-signature column for one option spec.
-  (def- fmt-opt-lhs ((name str) (kind sym) (sh-norm (? str))) -> str
+  (def- fmt-opt-lhs ((name str) (kind OptKind) (sh-norm (? str))) -> str
     (let ((meta (kind-metavar kind)))
       (if sh-norm
         (cat "  " sh-norm ", --" name meta)
         (cat "      --" name meta))))
 
   ;; Formats description/default text, advertising a flag's negation only if the parser can use it.
-  (def- fmt-opt-rhs ((name str) (kind sym) default opt-desc (by-long SpecMap)) -> str
+  (def- fmt-opt-rhs ((name str) (kind OptKind) default opt-desc (by-long SpecMap)) -> str
     (let* ((def-str (cond
                       ((eq kind 'flag)
                        (cond
@@ -462,9 +490,9 @@
         (reverse acc2))
       (let* ((sp (car specs))
              (name (nth 0 sp))
-             (kind (nth 1 sp))
              (sh-norm (usage-short-norm (nth 2 sp)))
              (entry (get by-long name))
+             (kind (if (null entry) 'flag (at entry 1)))
              (default (if (null entry) (nth 3 sp) (at entry 3)))
              (opt-desc (car (cddr (cddr sp))))
              (row (cons (fmt-opt-lhs name kind sh-norm)

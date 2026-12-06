@@ -2502,11 +2502,15 @@ fn xa_acr_rt_abi_move_detach() -> Val {
                                     sym("x86-64"),
                                     vec![
                                         sym("if"),
-                                        vec![sym("!="), vec![sym("call"), "rt_acr_mv_pin_ok", sym("pinned")], 0],
+                                        vec![sym("=="), vec![sym("call"), "rt_acr_pagesz"], 4096],
                                         vec![
-                                            sym("set!"),
-                                            sym("pg"),
-                                            vec![sym("call"), "rt_acr_sys_mremap", sym("a"), sym("len"), sym("len"), 5, 0]
+                                            sym("if"),
+                                            vec![sym("!="), vec![sym("call"), "rt_acr_mv_pin_ok", sym("pinned")], 0],
+                                            vec![
+                                                sym("set!"),
+                                                sym("pg"),
+                                                vec![sym("call"), "rt_acr_sys_mremap", sym("a"), sym("len"), sym("len"), 5, 0]
+                                            ]
                                         ]
                                     ]
                                 ],
@@ -3006,24 +3010,38 @@ fn xa_acr_rt_abi_move_adopt() -> Val {
                             ]
                         ],
                         vec![
-                            sym("let"),
+                            sym("let*"),
                             vec![
+                                vec![sym("psz"), sym("i64"), vec![sym("call"), "rt_acr_pagesz"]],
                                 vec![
                                     sym("rc"),
                                     sym("i64"),
                                     vec![
                                         sym("if"),
                                         vec![
-                                            sym("=="),
+                                            sym("or"),
+                                            vec![sym("=="), sym("psz"), 0],
                                             vec![
-                                                sym("call"),
-                                                "rt_acr_mv_pin_ok",
-                                                vec![sym("and"), vec![sym("tc-load"), sym("old-alt-start")], 1]
-                                            ],
-                                            0
+                                                sym("!="),
+                                                vec![sym("and"), vec![sym("or"), sym("dst"), sym("len")], vec![sym("-"), sym("psz"), 1]],
+                                                0
+                                            ]
                                         ],
                                         -22,
-                                        vec![sym("call"), "rt_acr_sys_mremap", sym("pg"), sym("len"), sym("len"), 3, sym("dst")]
+                                        vec![
+                                            sym("if"),
+                                            vec![
+                                                sym("=="),
+                                                vec![
+                                                    sym("call"),
+                                                    "rt_acr_mv_pin_ok",
+                                                    vec![sym("and"), vec![sym("tc-load"), sym("old-alt-start")], 1]
+                                                ],
+                                                0
+                                            ],
+                                            -22,
+                                            vec![sym("call"), "rt_acr_sys_mremap", sym("pg"), sym("len"), sym("len"), 3, sym("dst")]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -4284,6 +4302,7 @@ pub fn xa_acr_rt_expected_sigs() -> Val {
             vec!["rt_acr_tc_get", None, vec!["i64"]],
             vec!["rt_acr_tc_alloc", None, vec!["i64"]],
             vec!["rt_acr_madvise_pages", vec!["i64", "i64", "i64"], None],
+            vec!["rt_acr_pagesz", None, vec!["i64"]],
             vec!["rt_acr_madvise_inward", vec!["i64", "i64"], None],
             vec!["rt_acr_tc_drop_cold_pages", vec!["i64"], None],
             vec!["rt_acr_tc_put", vec!["i64"], None],
@@ -4356,6 +4375,7 @@ pub fn xa_acr_rt_expected_sigs() -> Val {
             vec!["rt_acr_wake_from_io", vec!["i64"], None],
             vec!["rt_acr_probe_fsgsbase", None, vec!["i64"]],
             vec!["rt_acr_probe_pagesz", None, vec!["i64"]],
+            vec!["rt_acr_auxv_pagesz", None, vec!["i64"]],
             vec!["rt_acr_ensure_sched", None, None],
             vec!["rt_acr_reclaim_heap_keep_rb", vec!["i64"], None],
             vec!["rt_acr_actor_catch", vec!["val"], None],
