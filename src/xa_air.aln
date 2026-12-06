@@ -2228,3 +2228,19 @@
              (ndata (cons (list lbl kind payload) (xa-air-l-st-datarev st)))
              (st1 (xa-air-l-st-set-data st ntbl ndata (fx+ did 1))))
         (cons lbl st1)))))
+
+;; Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
+;; omit safepoint flags and avoid forcing counted GC frames.
+(def xa-air-ffi-nogc-p (nm)
+  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
+      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_memeq") (equal nm "rt_ffi_copy_at")
+      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
+      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
+      (equal nm "rt_ffi_read_i64_fx") (equal nm "rt_ffi_read_i32")
+      (equal nm "rt_ffi_read_u32") (equal nm "rt_ffi_write_i32")
+      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")
+      (equal nm "rt_ffi_scan_copy_json_str") (equal nm "rt_ffi_parse_i64_to")
+      (equal nm "rt_ffi_parse_f64_to")
+      (equal nm "rt_ffi_read_leb128_to") (equal nm "rt_ffi_read_zigzag_to") (equal nm "rt_ffi_read_zigzag_array")
+      (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
+      (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")))
