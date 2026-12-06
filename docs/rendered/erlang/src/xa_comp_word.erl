@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 34 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_kind/1, xa_word_rt_fix_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_push_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/5, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_kind/1, xa_word_rt_fix_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_push_rt_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/5, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12]).
 
 %% Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 %% entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
@@ -483,35 +483,59 @@ xa_air_h2l_word_str_guards(SOp, IdxOp, KnownStr, IdxKnown, Sblk, Src, St1) ->
         end
     end.
 
-%% Checked inline string read shared by `byte`/`char-code-at` (`ty` "i8") and the word loads ("i16", "i32", "u56",
-%% "be16", "be32"): tag and index guards, an unsigned bounds check on the first and last byte (adding span - 1 to an
-%% index below the length cannot wrap), one load and the fixnum result. Failures call `rtn` (cold) for the error.
+%% Checked inline string read (`ty` "i8" for `byte`/`char-code-at`, else a word load) into a fixnum `dst`: a bad index
+%% reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join.
 xa_air_h2l_emit_str_word(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ty, Rtn, Dst, St) ->
     Src = xa_air_h2l_st_src(St),
     HasConstK = (not (ConstK =:= nil orelse ConstK =:= [])),
+    Span = xa_air_h2l_word_span(Ty),
     Mem = xa_air_h2l_word_mem(Ty),
-    Brf = xa_air_h2l_fresh_blk(St),
-    Fblk = al_car(Brf),
-    Brs = xa_air_h2l_fresh_blk(al_cdr(Brf)),
-    Sblk = al_car(Brs),
-    Brj = xa_air_h2l_fresh_blk(al_cdr(Brs)),
-    Jblk = al_car(Brj),
-    St4 = xa_air_h2l_word_str_guards(
-        SOp,
-        IdxOp,
-        KnownStr,
-        case IsI64Idx of
-            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-            _ ->
-                case KnownFixIdx of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> HasConstK end
-        end,
-        Sblk,
-        Src,
-        al_cdr(Brj)
-    ),
+    IdxKnown = case IsI64Idx of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case KnownFixIdx of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> HasConstK end
+    end,
+    Brg = xa_air_h2l_fresh_blk(St),
+    Brt = xa_air_h2l_ensure_type_trap_blk("bounds", Src, al_cdr(Brg)),
+    St4 = xa_air_h2l_word_str_guards(SOp, IdxOp, KnownStr, IdxKnown, al_car(Brg), Src, al_cdr(Brt)),
     Uir = xa_air_h2l_word_raw_idx(IdxOp, IsI64Idx, ConstK, St4),
-    UiOp = al_car(Uir),
-    St6 = xa_air_h2l_word_bounds(SOp, UiOp, xa_air_h2l_word_span(Ty), Fblk, Sblk, Src, al_cdr(Uir)),
+    Lr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SOp, ['imm-i', 6]], al_cdr(Uir)),
+    Cr = xa_air_h2l_word_bounds_tr(
+        al_car(Uir),
+        al_car(Lr),
+        Span,
+        ((Span =:= 1) andalso (not al_truthy(HasConstK))),
+        al_car(Brt),
+        Src,
+        al_cdr(Lr)
+    ),
+    St5 = begin
+        _Th1 = al_cdr(al_cdr(Cr)),
+        _Th2 = xa_air_h2l_finish_local_trap_blk("bounds", al_car(Brt), Src, _Th1),
+        xa_air_h2l_word_guard_trap(
+            case al_truthy(KnownStr) of true -> IdxKnown; false -> nil end,
+            al_car(Brg),
+            SOp,
+            IdxOp,
+            IsI64Idx,
+            Rtn,
+            Src,
+            _Th2
+        )
+    end,
+    St6 = xa_air_h2l_open_blk(
+        al_car(Cr),
+        case al_null(al_nth(1, Cr)) of
+            true -> nil;
+            false -> [[al_nth(1, Cr), "i64", nil]]
+        end,
+        nil,
+        St5
+    ),
+    UiOp = case al_null(al_nth(1, Cr)) of
+        true -> al_car(Uir);
+        false -> [var, al_nth(1, Cr)]
+    end,
     B8r = case al_truthy(HasConstK) of
         true ->
             xa_air_h2l_emit_fresh(
@@ -530,22 +554,74 @@ xa_air_h2l_emit_str_word(SOp, IdxOp, IsI64Idx, KnownStr, KnownFixIdx, ConstK, Ty
     end,
     Zr = xa_air_h2l_word_value(Ty, al_car(Mem), al_car(B8r), al_cdr(B8r)),
     Shr = xa_air_h2l_emit_fresh("i64", "l.shl", [[var, al_car(Zr)], ['imm-i', 3]], al_cdr(Zr)),
-    Fwr = xa_air_h2l_emit_fresh_attrs(
-        "val",
-        "l.fix.word",
-        [[var, al_car(Shr)]],
-        [["tag0", true]],
-        al_cdr(Shr)
-    ),
-    St7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Fwr)], Src), al_cdr(Fwr)),
-    St8 = xa_air_h2l_open_blk(Sblk, nil, ["cold"], St7),
-    Boxr = case al_truthy(IsI64Idx) of
-        true -> xa_air_h2l_box_i64_idx(IdxOp, St8);
-        false -> al_cons(IdxOp, St8)
+    xa_air_h2l_emit_dst(Dst, "val", "l.fix.word", [[var, al_car(Shr)]], [["tag0", true]], al_cdr(Shr)).
+
+%% Check untagged `ui-op` (first byte, then a word's last) against length `n` into a fresh load block, else `tblk`;
+%% `rebase` re-enters a negative index plus `n` from a cold block. Returns `(load-blk index-param-or-nil . st)`.
+xa_air_h2l_word_bounds_tr(UiOp, N, Span, Rebase, Tblk, Src, St) ->
+    Brl = xa_air_h2l_fresh_blk(St),
+    Pr = case al_truthy(Rebase) of
+        true -> xa_air_h2l_fresh_val(al_cdr(Brl));
+        false -> al_cons(nil, al_cdr(Brl))
     end,
-    Svr = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', Rtn], SOp, al_car(Boxr)], al_cdr(Boxr)),
-    St9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(Jblk, [al_car(Svr)], Src), al_cdr(Svr)),
-    xa_air_h2l_open_blk(Jblk, [[Dst, "val", nil]], nil, St9).
+    St1 = case (al_truthy(Rebase) andalso (not (xa_air_v_op_tag(UiOp) =:= var))) of
+        true -> Ar = xa_air_h2l_emit_fresh("i64", "l.add", [[var, N], UiOp], al_cdr(Pr)),
+        C2 = xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Ar)], [var, N]], al_cdr(Ar)),
+        xa_air_h2l_close_blk(
+            xa_air_h2l_br_term(al_car(C2), al_car(Brl), [al_car(Ar)], Tblk, nil, Src),
+            al_cdr(C2)
+        );
+        false -> case al_truthy(Rebase) of
+            true -> C1 = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, N]], al_cdr(Pr)),
+            Brn = xa_air_h2l_fresh_blk(al_cdr(C1)),
+            S0 = begin
+                _Th1 = al_cdr(Brn),
+                _Th2 = xa_air_h2l_close_blk(
+                    xa_air_h2l_br_term(al_car(C1), al_car(Brl), [xa_air_v_op_arg1(UiOp)], al_car(Brn), nil, Src),
+                    _Th1
+                ),
+                xa_air_h2l_open_blk(al_car(Brn), nil, ["cold"], _Th2)
+            end,
+            Ar_1 = xa_air_h2l_emit_fresh("i64", "l.add", [UiOp, [var, N]], S0),
+            C2_1 = xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Ar_1)], [var, N]], al_cdr(Ar_1)),
+            xa_air_h2l_close_blk(
+                xa_air_h2l_br_term(al_car(C2_1), al_car(Brl), [al_car(Ar_1)], Tblk, nil, Src),
+                al_cdr(C2_1)
+            );
+            false -> C1_1 = xa_air_h2l_emit_fresh("b1", "l.ult", [UiOp, [var, N]], al_cdr(Pr)),
+            More = xa_air_h2l_fresh_blk(al_cdr(C1_1)),
+            C2_2 = case (Span =:= 1) of
+                true -> al_cons(al_car(C1_1), al_cdr(More));
+                false ->
+                    S0_1 = begin
+                        _Th1_1 = al_cdr(More),
+                        _Th2_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(al_car(C1_1), al_car(More), nil, Tblk, nil, Src), _Th1_1),
+                        xa_air_h2l_open_blk(al_car(More), nil, nil, _Th2_1)
+                    end,
+                    Last = xa_air_h2l_emit_fresh("i64", "l.add", [UiOp, ['imm-i', al_wrap((Span - 1))]], S0_1),
+                    xa_air_h2l_emit_fresh("b1", "l.ult", [[var, al_car(Last)], [var, N]], al_cdr(Last))
+            end,
+            xa_air_h2l_close_blk(
+                xa_air_h2l_br_term(al_car(C2_2), al_car(Brl), nil, Tblk, nil, Src),
+                al_cdr(C2_2)
+            )
+        end
+    end,
+    [al_car(Brl) | al_cons(al_car(Pr), St1)].
+
+%% Unless `skip`, emit the cold block `gblk` of a failed string or index guard: `rtn` on the original operands (a raw
+%% i64 index boxed, saturating) raises the exact error.
+xa_air_h2l_word_guard_trap(Skip, Gblk, SOp, IdxOp, IsI64Idx, Rtn, Src, St) ->
+    case al_truthy(Skip) of
+        true -> St;
+        false ->
+            St1 = xa_air_h2l_open_blk(Gblk, nil, ["cold"], St),
+            Boxr = case al_truthy(IsI64Idx) of
+                true -> xa_air_h2l_box_i64_idx(IdxOp, St1);
+                false -> al_cons(IdxOp, St1)
+            end,
+            xa_air_h2l_close_trap_call(Rtn, SOp, al_car(Boxr), Src, al_cdr(Boxr))
+    end.
 
 %% Raw string index operand of a checked read: the constant offset, the raw i64 index, or the untagged fixnum
 %% index, as `(operand . state)`.

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 94 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9]).
+-export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9]).
 
 %% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 11-slot cold
 %% Hot slots:
@@ -424,6 +424,26 @@ xa_air_h2l_kind_may_be_p(Known, Target) ->
 xa_air_h2l_op_may_be_kind_p(Op, KindMap, Valtbl, Blocks, Target) ->
     xa_air_h2l_kind_may_be_p(xa_air_h2l_op_known_kind(Op, KindMap, Valtbl, Blocks), Target).
 
+%% True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
+%% fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
+xa_air_h2l_at_fix_p(Rtn, Args, KindMap) ->
+    case (Rtn =:= "rt_b_at") of
+        true ->
+            case (xa_list_len(Args) =:= 3) of
+                true ->
+                    case (xa_air_v_op_tag(al_nth(1, Args)) =:= var) of
+                        true ->
+                            begin
+                                K = xa_sb_get_val(xa_air_v_op_arg1(al_nth(1, Args)), KindMap),
+                                ((K =:= "i32-vec") orelse (K =:= "u8-vec") orelse (K =:= "string") orelse (K =:= "str"))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
 %% payload, or runtime callee.
 xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
@@ -603,7 +623,8 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                                                         (Rtn =:= "rt_b_bytes_find_byte_in") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_find_json_special") orelse
                                                                                                         (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
-                                                                                                        (Rtn =:= "rt_b_strbuf_len")) of
+                                                                                                        (Rtn =:= "rt_b_strbuf_len") orelse
+                                                                                                        al_truthy(xa_air_h2l_at_fix_p(Rtn, Args, KindMap))) of
                                                                                                         true -> "fix";
                                                                                                         false -> xa_word_rt_kind(Rtn)
                                                                                                     end

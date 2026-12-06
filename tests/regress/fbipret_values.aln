@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; R16 FBIP: a direct call of a `!T`-returning function yields a uniquely owned container, so updates of its result and
+;; chained updates on it, `(put (f m v) k x)`, `(put (put (f m v) k1 x1) k2 x2)`, `(strbuf-push-byte! (strbuf-push-u32!
+;; (f sb) x) b)`, write in place for every container kind (vec, map, i64/f64/f32/i32/u8 vectors, strbuf), also inside
+;; closures, `with-arena` and branch joins. Values must match -O1, -O2, GC64K, AArch64, alien-eval and --no-typecheck.
+
+;; One in-place update per kind, returned as the unique result.
+(def- fvec ((m !vec) (v i64)) -> !vec (put m 0 v))
+(def- fmap ((m !map) (v i64)) -> !map (put m 0 v))
+(def- fi64 ((m !i64-vec) (v i64)) -> !i64-vec (i64-vec-set m 0 v))
+(def- ff64 ((m !f64-vec) (v f64)) -> !f64-vec (f64-vec-set m 0 v))
+(def- ff32 ((m !f32-vec) (v f64)) -> !f32-vec (f32-vec-set m 0 v))
+(def- fi32 ((m !i32-vec) (v i64)) -> !i32-vec (put m 0 v))
+(def- fu8 ((m !u8-vec) (v i64)) -> !u8-vec (u8-vec-set m 0 v))
+(def- fsb ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! sb (fx+ 65 v)))
+;; A fresh unique container from a call with no unique argument.
+(def- mk-i32 ((n i64)) -> !i32-vec (i32-vec-make n 0))
+
+;; Update loops whose update target is a call result, chained one, two and three deep.
+(def- l-vec ((m !vec) (i i64) (n i64)) -> !vec
+  (if (>= i n) m (l-vec (put (put (fvec m i) (fxand i 3) i) 3 (* i 2)) (+ i 1) n)))
+(def- l-map ((m !map) (i i64) (n i64)) -> !map
+  (if (>= i n) m (l-map (put (put (fmap m i) (fxand i 15) i) (+ 100 i) 1) (+ i 1) n)))
+(def- l-i64 ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (>= i n) m (l-i64 (i64-vec-set (put (fi64 m i) 1 (* i 3)) (fxand i 7) i) (+ i 1) n)))
+(def- l-f64 ((m !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (>= i n) m (l-f64 (put (ff64 m 0.5) (fxand i 7) (f64 i)) (+ i 1) n)))
+(def- l-f32 ((m !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (>= i n) m (l-f32 (f32-vec-set (ff32 m 0.25) (fxand i 7) 1.5) (+ i 1) n)))
+(def- l-i32 ((m !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (>= i n) m (l-i32 (put (put (put (fi32 m i) 1 (- 0 i)) 2 i) (fxand i 7) 7) (+ i 1) n)))
+(def- l-u8 ((m !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (>= i n) m (l-u8 (u8-vec-set (fu8 m (fxand i 255)) (fxand i 7) 9) (+ i 1) n)))
+(def- l-sb ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (>= i n) sb (l-sb (strbuf-push-byte! (strbuf-push-u32! (fsb sb (fxand i 7)) i) 46) (+ i 1) n)))
+
+;; A branch join of two unique results is unique; each arm consumes `m` at most once.
+(def- pick ((m !i32-vec) (c bool)) -> !i32-vec (if c (fi32 m 5) (put m 0 6)))
+(def- l-pick ((m !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (>= i n) m (l-pick (put (pick m (= (fxand i 1) 0)) 1 i) (+ i 1) n)))
+
+;; Sum of an i32-vec, for printing a whole vector compactly.
+(def- sum32 ((v i32-vec) (i i64) (acc i64)) -> i64
+  (if (>= i (len v)) acc (sum32 v (+ i 1) (+ acc (i32-vec-ref v i)))))
+
+;; Sum of the byte codes of `s` from `i`, for printing binary builder output compactly.
+(def- bsum ((s str) (i i64) (acc i64)) -> i64
+  (if (>= i (len s)) acc (bsum s (+ i 1) (+ acc (* (+ i 1) (char-code-at s i))))))
+
+;; Update a fresh result inside `with-arena` and a closure; only a scalar leaves either.
+(def- in-arena ((n i64)) -> i64 (with-arena (sum32 (put (put (mk-i32 n) 0 4) (- n 1) 5) 0 0)))
+(def- in-closure ((n i64)) -> i64 (funcall (lambda (k) (sum32 (put (mk-i32 k) 1 k) 0 0)) n))
+
+(def main ()
+  (let* (((v !vec) (vec 0 0 0 0))
+         ((m !map) (map))
+         ((iv !i64-vec) (i64-vec-make 8 0))
+         ((fv !f64-vec) (f64-vec-from-list (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         ((gv !f32-vec) (f32-vec-make 8 0.0))
+         ((jv !i32-vec) (i32-vec-make 8 0))
+         ((uv !u8-vec) (u8-vec-make 8 0))
+         ((sb !strbuf) (strbuf-new 4))
+         ((pv !i32-vec) (i32-vec-make 4 0))
+         (rv (l-vec v 0 50))
+         (rm (l-map m 0 50))
+         (ri (l-i64 iv 0 50))
+         (rf (l-f64 fv 0 50))
+         (rg (l-f32 gv 0 50))
+         (rj (l-i32 jv 0 50))
+         (ru (l-u8 uv 0 300))
+         (rs (l-sb sb 0 20))
+         (rp (l-pick pv 0 9)))
+    (list rv (len rm) (get rm 3) (get rm 149) (i64-vec-ref ri 0) (i64-vec-ref ri 1) (i64-vec-ref ri 7)
+          (f64-vec-ref rf 0) (f64-vec-ref rf 7) (f32-vec-ref rg 0) (f32-vec-ref rg 7)
+          (sum32 rj 0 0) (i32-vec-ref rj 1) (u8-vec-ref ru 0) (u8-vec-ref ru 7)
+          (strbuf-len rs) (bsum (strbuf-to-str rs) 0 0)
+          (i32-vec-ref rp 0) (i32-vec-ref rp 1) (in-arena 1000) (in-closure 64))))

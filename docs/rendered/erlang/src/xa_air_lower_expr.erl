@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_special_c0_p/1, xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/12, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/10, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4]).
+-export([xa_air_l_special_c0_p/1, xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/12, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/10, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_fix_effects/1, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4]).
 
 %% True when leading byte `c0` can begin a special form dispatched by `xa-air-l-eval-call`.
 xa_air_l_special_c0_p(C0) ->
@@ -758,7 +758,8 @@ xa_air_l_nth_or_nil(Xs, I) ->
         end
     end.
 
-%% The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending)` with element `i` replaced.
+%% The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl)` with element `i`
+%% replaced.
 xa_air_l_st_set_fbip_at(St, I, V) ->
     Fb = xa_air_l_st_fbip(St),
     xa_air_l_st_set_fbip(
@@ -783,6 +784,10 @@ xa_air_l_st_set_fbip_at(St, I, V) ->
             case (I =:= 4) of
                 true -> V;
                 false -> xa_air_l_nth_or_nil(Fb, 4)
+            end,
+            case (I =:= 5) of
+                true -> V;
+                false -> xa_air_l_nth_or_nil(Fb, 5)
             end
         ]
     ).
@@ -922,8 +927,8 @@ xa_air_l_uniq_upd_idx(Bn, Argc) ->
         end
     end.
 
-%% Container kind of a uniquely owned value an expression yields: an owning variable,
-%% a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
+%% Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
+%% fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
 xa_air_l_uniq_expr_base(E, Env, St) ->
     case is_atom(E) of
         true -> xa_air_l_uniq_sym_base(E, Env, St);
@@ -939,25 +944,54 @@ xa_air_l_uniq_expr_base(E, Env, St) ->
                     true -> xa_air_l_uniq_expr_base(al_nth(1, Args), Env, St);
                     false -> nil
                 end;
-                false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso
-                    (al_truthy(xa_sb_has_p(Hn, Env)) orelse al_truthy(xa_sb_has_p(Hn, xa_air_l_st_fnsigs(St))))) of
+                false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso al_truthy(xa_sb_has_p(Hn, Env))) of
                     true -> nil;
-                    false -> Bn = xa_bi_name(Hn),
-                    Fp = xa_air_l_uniq_fresh_base(Bn, Argc),
-                    Ui = case (Fp =:= nil orelse Fp =:= []) of
-                        true -> xa_air_l_uniq_upd_idx(Bn, Argc);
-                        false -> -1
-                    end,
-                    case (not (Fp =:= nil orelse Fp =:= [])) of
-                        true -> Fp;
-                        false -> case (Ui >= 0) of
-                            true -> xa_air_l_uniq_expr_base(al_nth(Ui, Args), Env, St);
-                            false -> nil
+                    false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso al_truthy(xa_sb_has_p(Hn, xa_air_l_st_fnsigs(St)))) of
+                        true -> xa_air_l_uniq_call_base(Hn, St);
+                        false -> Bn = xa_bi_name(Hn),
+                        Fp = xa_air_l_uniq_fresh_base(Bn, Argc),
+                        Ui = case (Fp =:= nil orelse Fp =:= []) of
+                            true -> xa_air_l_uniq_upd_idx(Bn, Argc);
+                            false -> -1
+                        end,
+                        case (not (Fp =:= nil orelse Fp =:= [])) of
+                            true -> Fp;
+                            false -> case (Ui >= 0) of
+                                true -> xa_air_l_uniq_expr_base(al_nth(Ui, Args), Env, St);
+                                false -> nil
+                            end
                         end
                     end
                 end
             end
         end
+    end.
+
+%% Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
+%% uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.
+xa_air_l_uniq_call_base(Hn, St) ->
+    Ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 5),
+    case (Ut =:= nil orelse Ut =:= []) of
+        true -> nil;
+        false ->
+            Uhit = xa_uq_utbl_get(Hn, Ut),
+            Ru = case ((is_list(Uhit) andalso Uhit =/= []) andalso al_pairp(al_cdr(Uhit))) of
+                true -> al_cdr(al_cdr(Uhit));
+                false -> nil
+            end,
+            case (is_list(Ru) andalso al_truthy(xa_type_fbip_base_p(Ru))) of
+                true -> Ru;
+                false -> nil
+            end
+    end.
+
+%% Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
+%% inside the closure body also updates in place (the closure's own ownership maps start empty).
+xa_air_l_st_inherit_uret(St, StLam) ->
+    Ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 5),
+    case (Ut =:= nil orelse Ut =:= []) of
+        true -> StLam;
+        false -> xa_air_l_st_set_fbip(StLam, [nil, nil, nil, nil, nil, Ut])
     end.
 
 %% In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
@@ -3435,7 +3469,7 @@ xa_air_l_lower_def(DefItem, St) ->
                         true -> nil;
                         false -> xa_air_l_uniq_param_map(Kst, Env0, #{})
                     end,
-                    xa_air_l_st_set_fbip(al_cdr(Prep), [Rm, Mm, Km, Um, nil])
+                    xa_air_l_st_set_fbip(al_cdr(Prep), [Rm, Mm, Km, Um, nil, xa_air_l_nth_or_nil(FbipPnames, 2)])
             end,
             Res = xa_air_l_eval_seq(Body, al_car(Prep), true, xa_air_l_retcnt_capacity(Retcnt), nil, StBody),
             Vres = al_car(Res),

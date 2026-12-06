@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -936,11 +936,7 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
                 let has_ret = ((!sguard.is_none()) || (!rsym_str.is_none()));
                 let rgk = (if (!sguard.is_none()) { sguard } else { (if al_truthy(&(has_ret)) { xa_air_l_cmod_guard_kind_str(rsym_str) } else { None }) });
                 let rguards = (if rgk.is_none() { None } else { vec![rgk] });
-                let fbip_pn = if al_truthy(&(xa_cmod_o2_p(cmod))) {
-                    xa_air_l_cmod_fbip_pnames_loop(fname, nth(2, pinfo), cmod, None, None)
-                } else {
-                    None
-                };
+                let fbip_pn = xa_air_l_cmod_fbip_slot(fname, nth(2, pinfo), cmod);
                 let kst = xa_append_fast(
                     if al_truthy(&(guard_p)) {
                         xa_air_l_cmod_raw_struct_params(use_params, ptypes, cmod, None)
@@ -977,6 +973,25 @@ pub fn xa_air_l_cmod_build_def(fname: Val, frec: Val, cmod: Val, ftypes: Val, fn
                 )
             }
         }
+    }
+}
+
+/// FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
+/// uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+pub fn xa_air_l_cmod_fbip_slot(fname: Val, pnames: Val, cmod: Val) -> Val {
+    let pn = if al_truthy(&(xa_cmod_o2_p(cmod))) {
+        xa_air_l_cmod_fbip_pnames_loop(fname, pnames, cmod, None, None)
+    } else {
+        None
+    };
+    let ut = xa_cmod_utbl(cmod);
+    let uret = (if ((!ut.is_none()) && al_truthy(&(xa_sb_has_p(" ?has_uniq", ut)))) { ut } else { None });
+    if uret.is_none() {
+        pn
+    } else if pn.is_none() {
+        vec![None, None, uret]
+    } else {
+        vec![nth(0, pn), nth(1, pn), uret]
     }
 }
 

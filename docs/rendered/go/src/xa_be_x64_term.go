@@ -2524,11 +2524,21 @@ func xaBeX64EmitHandlerEntry(blk any, ctx any, st any) any {
 	}
 }
 
-// Check if ins0 (l.load*/l.loadx of i8/i32) + ins1 (l.zext to i64/i32) can fuse directly
-func xaBeX64FusibleLoadZextP(ins0 any, ins1 any, useCntM any) any {
+// Classify a narrow l.load*/l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
+// the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.
+func xaBeX64FusibleLoadExtKind(ins0 any, ins1 any, useCntM any) any {
 	op1Raw := xaAirInstOp(ins1)
 	op1 := func() any { if stringp(op1Raw) { return op1Raw }; return alStr(op1Raw) }()
-	if (!(alEqual(op1, "l.zext"))) {
+	ek := func() any {
+		if alEqual(op1, "l.zext") {
+			return alSym("zext")
+		} else if alEqual(op1, "l.sext") {
+			return alSym("sext")
+		} else {
+			return nil
+		}
+	}()
+	if (ek == nil) {
 		return nil
 	} else {
 		op0Raw := xaAirInstOp(ins0)
@@ -2556,11 +2566,23 @@ func xaBeX64FusibleLoadZextP(ins0 any, ins1 any, useCntM any) any {
 				hasTy1 := (pairp(args1) && alEq(xaAirVOpTag(alHead(args1)), alSym("imm-type")))
 				src1 := func() any { if alTruthy(hasTy1) { return nth(1, args1) }; return alHead(args1) }()
 				dty1 := alStr(xaAirVDstType(alHead(d1s)))
-				return (alEqual(xaBeX64UseCnt(useCntM, vname), 1) &&
+				if (alEqual(xaBeX64UseCnt(useCntM, vname), 1) &&
 					alEq(xaAirVOpTag(src1), alSym("var")) &&
 					alEqual(xaAirVOpArg1(src1), vname) &&
-					((alEqual(mty0, "i8") && alEqual(dty0, "i8") && (alEqual(dty1, "i64") || alEqual(dty1, "i32"))) ||
-						(alEqual(mty0, "i32") && alEqual(dty0, "i32") && alEqual(dty1, "i64"))))
+					alTruthy(func() any {
+						if alEq(ek, alSym("zext")) {
+							return ((alEqual(mty0, "i8") && alEqual(dty0, "i8") && (alEqual(dty1, "i64") || alEqual(dty1, "i32"))) ||
+								(alEqual(mty0, "i32") && alEqual(dty0, "i32") && alEqual(dty1, "i64")))
+						} else {
+							return (alEqual(mty0, dty0) &&
+								alEqual(dty1, "i64") &&
+								(alEqual(mty0, "i8") || alEqual(mty0, "i16") || alEqual(mty0, "i32")))
+						}
+					}())) {
+					return ek
+				} else {
+					return nil
+				}
 			}
 		}
 	}
@@ -2816,62 +2838,35 @@ func xaBeX64TrySibMemTail(insts any, mIdx any, n any, pname any, bg any, ig any,
 				return xaBeX64StoreGpr(dx, rd, __th_2)
 			}())
 		} else if ((k == 2) && alEqual(mty, "i32") && alEqual(dty, "i32")) {
-			if ((alWrap((mIdx + 1)) < n) &&
-				alTruthy(xaBeX64FusibleLoadZextP(ins, xaAirVInstAt(insts, alWrap((mIdx + 1))), alAt(ctx, 8)))) {
-				zd0 := alHead(xaAirInstDsts(xaAirVInstAt(insts, alWrap((mIdx + 1)))))
-				zdx := xaBeX64VregLoc(xaAirVDstName(zd0), locMap, vmap, fr)
-				zdg := xaBeX64OpGprId(zdx)
-				rd := func() any { if (zdg >= 0) { return zdg }; return 11 }()
-				return alCons(2, func() any {
-					__th_1 := st
-					__th_2 := xaBeX64Emit(
-						func() any { if (disp == 0) { return []any{42, rd, bg, ig} }; return []any{42, rd, bg, ig, disp} }(),
-						__th_1,
-					)
-					return xaBeX64StoreGpr(zdx, rd, __th_2)
-				}())
-			} else {
-				dx := xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)
-				dg := xaBeX64OpGprId(dx)
-				rd := func() any { if (dg >= 0) { return dg }; return 11 }()
-				return alCons(1, func() any {
-					__th_1 := st
-					__th_2 := xaBeX64Emit(
-						func() any { if (disp == 0) { return []any{120, rd, bg, ig} }; return []any{120, rd, bg, ig, disp} }(),
-						__th_1,
-					)
-					return xaBeX64StoreGpr(dx, rd, __th_2)
-				}())
-			}
+			ek := func() any { if (alWrap((mIdx + 1)) < n) { return xaBeX64FusibleLoadExtKind(ins, xaAirVInstAt(insts, alWrap((mIdx + 1))), alAt(ctx, 8)) }; return nil }()
+			dIns := func() any { if (ek == nil) { return ins }; return xaAirVInstAt(insts, alWrap((mIdx + 1))) }()
+			dx := xaBeX64VregLoc(xaAirVDstName(alHead(xaAirInstDsts(dIns))), locMap, vmap, fr)
+			dg := xaBeX64OpGprId(dx)
+			rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+			opc := func() any { if alEq(ek, alSym("zext")) { return 42 }; return 120 }()
+			return alCons(func() any { if (ek == nil) { return 1 }; return 2 }(), func() any {
+				__th_1 := st
+				__th_2 := xaBeX64Emit(
+					func() any { if (disp == 0) { return []any{opc, rd, bg, ig} }; return []any{opc, rd, bg, ig, disp} }(),
+					__th_1,
+				)
+				return xaBeX64StoreGpr(dx, rd, __th_2)
+			}())
 		} else if ((k == 0) && alEqual(mty, "i8") && alEqual(dty, "i8")) {
-			if ((alWrap((mIdx + 1)) < n) &&
-				alTruthy(xaBeX64FusibleLoadZextP(ins, xaAirVInstAt(insts, alWrap((mIdx + 1))), alAt(ctx, 8)))) {
-				zd0 := alHead(xaAirInstDsts(xaAirVInstAt(insts, alWrap((mIdx + 1)))))
-				zdx := xaBeX64VregLoc(xaAirVDstName(zd0), locMap, vmap, fr)
-				zdg := xaBeX64OpGprId(zdx)
-				rd := func() any { if (zdg >= 0) { return zdg }; return 11 }()
-				return alCons(2, func() any {
-					__th_1 := st
-					__th_2 := xaBeX64Emit(
-						func() any { if (disp == 0) { return []any{40, rd, bg, ig} }; return []any{40, rd, bg, ig, disp} }(),
-						__th_1,
-					)
-					return xaBeX64StoreGpr(zdx, rd, __th_2)
-				}())
-			} else {
-				dx := xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr)
-				dg := xaBeX64OpGprId(dx)
-				rd := func() any { if (dg >= 0) { return dg }; return 11 }()
-				return alCons(1, func() any {
-					__th_1 := st
-					__th_2 := xaBeX64Emit(
-						func() any { if (disp == 0) { return []any{40, rd, bg, ig} }; return []any{40, rd, bg, ig, disp} }(),
-						__th_1,
-					)
-					__th_3 := xaBeX64WrapRegWidth(rd, "i8", true, __th_2)
-					return xaBeX64StoreGpr(dx, rd, __th_3)
-				}())
-			}
+			ek := func() any { if (alWrap((mIdx + 1)) < n) { return xaBeX64FusibleLoadExtKind(ins, xaAirVInstAt(insts, alWrap((mIdx + 1))), alAt(ctx, 8)) }; return nil }()
+			dIns := func() any { if (ek == nil) { return ins }; return xaAirVInstAt(insts, alWrap((mIdx + 1))) }()
+			dx := xaBeX64VregLoc(xaAirVDstName(alHead(xaAirInstDsts(dIns))), locMap, vmap, fr)
+			dg := xaBeX64OpGprId(dx)
+			rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+			st1 := xaBeX64Emit(
+				func() any { if (disp == 0) { return []any{40, rd, bg, ig} }; return []any{40, rd, bg, ig, disp} }(),
+				st,
+			)
+			return alCons(func() any { if (ek == nil) { return 1 }; return 2 }(), xaBeX64StoreGpr(
+				dx,
+				rd,
+				func() any { if alEq(ek, alSym("zext")) { return st1 }; return xaBeX64WrapRegWidth(rd, "i8", true, st1) }(),
+			))
 		} else {
 			return nil
 		}
@@ -3039,13 +3034,12 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 		hasNext := (alWrap((i + 1)) < n)
 		ins1 := func() any { if alTruthy(hasNext) { return xaAirVInstAt(insts, alWrap((i + 1))) }; return nil }()
 		vfused := func() any { if (alTruthy(hasNext) && (c0 == 118)) { return xaBeX64TryVloadWiden(ins, ins1, ctx, st) }; return nil }()
+		lek := func() any { if (alTruthy(hasNext) && (c0 == 108) && (c2 == 108)) { return xaBeX64FusibleLoadExtKind(ins, ins1, alAt(ctx, 8)) }; return nil }()
 		if (!(vfused == nil)) {
 			return xaBeX64LowerBlkInsts(insts, alWrap((i + 2)), n, bstart, airFn, ctx, vfused)
-		} else if (alTruthy(hasNext) &&
-			(c0 == 108) &&
-			(c2 == 108) &&
-			alTruthy(xaBeX64FusibleLoadZextP(ins, ins1, alAt(ctx, 8)))) {
+		} else if (!(lek == nil)) {
 			zd0 := alHead(xaAirInstDsts(ins1))
+			zextP := alEq(lek, alSym("zext"))
 			zd0Xloc := xaBeX64VregLoc(xaAirVDstName(zd0), alAt(ctx, 2), alAt(ctx, 3), alAt(ctx, 4))
 			dty0 := xaAirVDstType(alHead(xaAirInstDsts(ins)))
 			st1 := func() any {
@@ -3054,7 +3048,7 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 						zd0Xloc,
 						xaAirInstArgs(ins),
 						dty0,
-						true,
+						zextP,
 						alAt(ctx, 2),
 						alAt(ctx, 3),
 						alAt(ctx, 4),
@@ -3067,7 +3061,7 @@ func xaBeX64LowerBlkInsts(insts any, i any, n any, bstart any, airFn any, ctx an
 						xaAirInstArgs(ins),
 						dty0,
 						(alEqual(opstr, "l.load.acq") || alEqual(opstr, "l.load.sc")),
-						true,
+						zextP,
 						alAt(ctx, 2),
 						alAt(ctx, 3),
 						alAt(ctx, 4),

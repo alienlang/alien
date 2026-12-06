@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -491,6 +491,27 @@ pub fn xa_air_h2l_op_may_be_kind_p(op: Val, kind_map: Val, valtbl: Val, blocks: 
     xa_air_h2l_kind_may_be_p(xa_air_h2l_op_known_kind(op, kind_map, valtbl, blocks), target)
 }
 
+/// True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
+/// fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
+pub fn xa_air_h2l_at_fix_p(rtn: Val, args: Val, kind_map: Val) -> Val {
+    if (rtn == "rt_b_at") {
+        if (xa_list_len(args) == 3) {
+            if al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) {
+                {
+                    let k = xa_sb_get_val(xa_air_v_op_arg1(nth(1, args)), kind_map);
+                    ((k == "i32-vec") || ((k == "u8-vec") || ((k == "string") || (k == "str"))))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
 /// payload, or runtime callee.
 pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_map: Val) -> Val {
@@ -661,7 +682,8 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_bytes_find_byte_in") ||
             (rtn == "rt_b_bytes_find_json_special") ||
             (rtn == "rt_b_bytes_skip_json_ws") ||
-            (rtn == "rt_b_strbuf_len")) {
+            (rtn == "rt_b_strbuf_len") ||
+            al_truthy(&(xa_air_h2l_at_fix_p(rtn, args, kind_map)))) {
             "fix"
         } else {
             xa_word_rt_kind(rtn)

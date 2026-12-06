@@ -2190,11 +2190,13 @@ def xa_be_x64_emit_handler_entry(blk, ctx, st):
         hp = xa_be_x64_collect_handler_params(params, loc_map, vmap, fr, None, None, None)
         return xa_be_x64_emit_mv_gpr_recv_core(nth(0, hp), nth(1, hp), nth(2, hp), fr, None, st1)
 
-# Check if ins0 (l.load*/l.loadx of i8/i32) + ins1 (l.zext to i64/i32) can fuse directly
-def xa_be_x64_fusible_load_zext_p(ins0, ins1, use_cnt_m):
+# Classify a narrow l.load*/l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
+# the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.
+def xa_be_x64_fusible_load_ext_kind(ins0, ins1, use_cnt_m):
     op1_raw = xa_air_inst_op(ins1)
     op1 = (op1_raw if stringp(op1_raw) else str(op1_raw))
-    if (not al_equal(op1, "l.zext")):
+    ek = (sym("zext") if al_equal(op1, "l.zext") else (sym("sext") if al_equal(op1, "l.sext") else None))
+    if (ek is None):
         return None
     else:
         op0_raw = xa_air_inst_op(ins0)
@@ -2222,22 +2224,29 @@ def xa_be_x64_fusible_load_zext_p(ins0, ins1, use_cnt_m):
                 has_ty1 = (pairp(args1) and al_eq(xa_air_v_op_tag(head(args1)), sym("imm-type")))
                 src1 = (nth(1, args1) if al_truthy(has_ty1) else head(args1))
                 dty1 = str(xa_air_v_dst_type(head(d1s)))
-                return (
-                    al_equal(xa_be_x64_use_cnt(use_cnt_m, vname), 1) and
-                    (
-                        al_eq(xa_air_v_op_tag(src1), sym("var")) and
+                if (al_equal(xa_be_x64_use_cnt(use_cnt_m, vname), 1) and
+                    al_eq(xa_air_v_op_tag(src1), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(src1), vname) and
+                    al_truthy((
                         (
-                            al_equal(xa_air_v_op_arg1(src1), vname) and
                             (
-                                (
-                                    al_equal(mty0, "i8") and
-                                    (al_equal(dty0, "i8") and (al_equal(dty1, "i64") or al_equal(dty1, "i32")))
-                                ) or
-                                (al_equal(mty0, "i32") and (al_equal(dty0, "i32") and al_equal(dty1, "i64")))
+                                al_equal(mty0, "i8") and
+                                (al_equal(dty0, "i8") and (al_equal(dty1, "i64") or al_equal(dty1, "i32")))
+                            ) or
+                            (al_equal(mty0, "i32") and (al_equal(dty0, "i32") and al_equal(dty1, "i64")))
+                        )
+                        if al_eq(ek, sym("zext"))
+                        else (
+                            al_equal(mty0, dty0) and
+                            (
+                                al_equal(dty1, "i64") and
+                                (al_equal(mty0, "i8") or (al_equal(mty0, "i16") or al_equal(mty0, "i32")))
                             )
                         )
-                    )
-                )
+                    ))):
+                    return ek
+                else:
+                    return None
 
 # Fuse a single-use integer comparison immediately feeding `l.select` into direct `cmp` + `cmovcc`,
 # avoiding `setcc` + `movzx` + `test` materialization while respecting operand aliasing and flag safety.
@@ -2470,70 +2479,45 @@ def xa_be_x64_try_sib_mem_tail(insts, m_idx, n, pname, bg, ig, k, air_fn, ctx, s
                 )(st)
             )
         elif (al_num_eq(k, 2) and al_equal(mty, "i32") and al_equal(dty, "i32")):
-            if ((al_wrap((m_idx + 1)) < n) and
-                al_truthy(xa_be_x64_fusible_load_zext_p(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8)))):
-                zd0 = head(xa_air_inst_dsts(xa_air_v_inst_at(insts, al_wrap((m_idx + 1)))))
-                zdx = xa_be_x64_vreg_loc(xa_air_v_dst_name(zd0), loc_map, vmap, fr)
-                zdg = xa_be_x64_op_gpr_id(zdx)
-                rd = (zdg if (zdg >= 0) else 11)
-                return cons(
-                    2,
-                    (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    xa_be_x64_store_gpr(zdx, rd, __th_2)
-                            )(xa_be_x64_emit(([42, rd, bg, ig] if al_num_eq(disp, 0) else [42, rd, bg, ig, disp]), __th_1))
-                    )(st)
-                )
-            else:
-                dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr)
-                dg = xa_be_x64_op_gpr_id(dx)
-                rd = (dg if (dg >= 0) else 11)
-                return cons(
-                    1,
-                    (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    xa_be_x64_store_gpr(dx, rd, __th_2)
-                            )(xa_be_x64_emit(([120, rd, bg, ig] if al_num_eq(disp, 0) else [120, rd, bg, ig, disp]), __th_1))
-                    )(st)
-                )
+            ek = (
+                xa_be_x64_fusible_load_ext_kind(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8))
+                if (al_wrap((m_idx + 1)) < n)
+                else None
+            )
+            d_ins = (ins if (ek is None) else xa_air_v_inst_at(insts, al_wrap((m_idx + 1))))
+            dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(head(xa_air_inst_dsts(d_ins))), loc_map, vmap, fr)
+            dg = xa_be_x64_op_gpr_id(dx)
+            rd = (dg if (dg >= 0) else 11)
+            opc = (42 if al_eq(ek, sym("zext")) else 120)
+            return cons(
+                (1 if (ek is None) else 2),
+                (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                xa_be_x64_store_gpr(dx, rd, __th_2)
+                        )(xa_be_x64_emit(([opc, rd, bg, ig] if al_num_eq(disp, 0) else [opc, rd, bg, ig, disp]), __th_1))
+                )(st)
+            )
         elif (al_num_eq(k, 0) and al_equal(mty, "i8") and al_equal(dty, "i8")):
-            if ((al_wrap((m_idx + 1)) < n) and
-                al_truthy(xa_be_x64_fusible_load_zext_p(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8)))):
-                zd0 = head(xa_air_inst_dsts(xa_air_v_inst_at(insts, al_wrap((m_idx + 1)))))
-                zdx = xa_be_x64_vreg_loc(xa_air_v_dst_name(zd0), loc_map, vmap, fr)
-                zdg = xa_be_x64_op_gpr_id(zdx)
-                rd = (zdg if (zdg >= 0) else 11)
-                return cons(
-                    2,
-                    (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    xa_be_x64_store_gpr(zdx, rd, __th_2)
-                            )(xa_be_x64_emit(([40, rd, bg, ig] if al_num_eq(disp, 0) else [40, rd, bg, ig, disp]), __th_1))
-                    )(st)
+            ek = (
+                xa_be_x64_fusible_load_ext_kind(ins, xa_air_v_inst_at(insts, al_wrap((m_idx + 1))), al_at(ctx, 8))
+                if (al_wrap((m_idx + 1)) < n)
+                else None
+            )
+            d_ins = (ins if (ek is None) else xa_air_v_inst_at(insts, al_wrap((m_idx + 1))))
+            dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(head(xa_air_inst_dsts(d_ins))), loc_map, vmap, fr)
+            dg = xa_be_x64_op_gpr_id(dx)
+            rd = (dg if (dg >= 0) else 11)
+            st1 = xa_be_x64_emit(([40, rd, bg, ig] if al_num_eq(disp, 0) else [40, rd, bg, ig, disp]), st)
+            return cons(
+                (1 if (ek is None) else 2),
+                xa_be_x64_store_gpr(
+                    dx,
+                    rd,
+                    (st1 if al_eq(ek, sym("zext")) else xa_be_x64_wrap_reg_width(rd, "i8", True, st1))
                 )
-            else:
-                dx = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr)
-                dg = xa_be_x64_op_gpr_id(dx)
-                rd = (dg if (dg >= 0) else 11)
-                return cons(
-                    1,
-                    (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    (
-                                        lambda __th_3:
-                                            xa_be_x64_store_gpr(dx, rd, __th_3)
-                                    )(xa_be_x64_wrap_reg_width(rd, "i8", True, __th_2))
-                            )(xa_be_x64_emit(([40, rd, bg, ig] if al_num_eq(disp, 0) else [40, rd, bg, ig, disp]), __th_1))
-                    )(st)
-                )
+            )
         else:
             return None
     elif al_equal(op, "l.store"):
@@ -2676,13 +2660,16 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             if (al_truthy(has_next) and al_num_eq(c0, 118))
             else None
         )
+        lek = (
+            xa_be_x64_fusible_load_ext_kind(ins, ins1, al_at(ctx, 8))
+            if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 108))
+            else None
+        )
         if (not (vfused is None)):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
-        elif (al_truthy(has_next) and
-            al_num_eq(c0, 108) and
-            al_num_eq(c2, 108) and
-            al_truthy(xa_be_x64_fusible_load_zext_p(ins, ins1, al_at(ctx, 8)))):
+        elif (not (lek is None)):
             zd0 = head(xa_air_inst_dsts(ins1))
+            zext_p = al_eq(lek, sym("zext"))
             zd0_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(zd0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))
             dty0 = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))
             st1 = (
@@ -2690,7 +2677,7 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
                     zd0_xloc,
                     xa_air_inst_args(ins),
                     dty0,
-                    True,
+                    zext_p,
                     al_at(ctx, 2),
                     al_at(ctx, 3),
                     al_at(ctx, 4),
@@ -2703,7 +2690,7 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
                     xa_air_inst_args(ins),
                     dty0,
                     (al_equal(opstr, "l.load.acq") or al_equal(opstr, "l.load.sc")),
-                    True,
+                    zext_p,
                     al_at(ctx, 2),
                     al_at(ctx, 3),
                     al_at(ctx, 4),

@@ -1993,7 +1993,20 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 		areg := func() any { if alTruthy(useT0) { return xaBeX64PickGprTemp(nil) }; return 11 }()
 		tmp0 := xaBeX64FrTmp0(fr)
 		st0 := func() any { if alTruthy(useT0) { return xaBeX64Emit([]any{3, 5, tmp0, areg}, st) }; return st }()
-		st1 := xaBeX64EmitIdxAddrClean(areg, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, st0)
+		lsh := func() any {
+			if (scVal == 1) {
+				return 0
+			} else if (scVal == 2) {
+				return 1
+			} else if (scVal == 4) {
+				return 2
+			} else if (scVal == 8) {
+				return 3
+			} else {
+				return -1
+			}
+		}()
+		st1 := func() any { if ((!alTruthy(useT0)) && alTruthy(sibBoth) && (!(dispVal == nil)) && (lsh >= 0)) { return xaBeX64Emit([]any{148, 11, bg, ig, lsh, dispVal}, st0) }; return xaBeX64EmitIdxAddrClean(areg, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, st0) }()
 		st2 := func() any {
 			if (alTruthy(zextP) && alEqual(mty, "i8")) {
 				rd := func() any { if (dg >= 0) { return dg }; return 11 }()

@@ -1411,7 +1411,12 @@
               (areg (if use-t0 (xa-be-x64-pick-gpr-temp nil) 11))
               (tmp0 (xa-be-x64-fr-tmp0 fr))
               (st0 (if use-t0 (xa-be-x64-emit (list 3 5 tmp0 areg) st) st))
-              (st1 (xa-be-x64-emit-idx-addr-clean areg op-base op-idx op-sc op-disp loc-map vmap fr data-map st0))
+              ;; Register base and index with an encodable scale: one `lea` forms the address in r11 with no
+              ;; scratch slot (the clean path saves a temporary in the frame, forcing a frameless leaf to retry).
+              (lsh (cond ((fx= sc-val 1) 0) ((fx= sc-val 2) 1) ((fx= sc-val 4) 2) ((fx= sc-val 8) 3) (t -1)))
+              (st1 (if (and (not use-t0) sib-both (not (null disp-val)) (fx>= lsh 0))
+                     (xa-be-x64-emit (list 148 11 bg ig lsh disp-val) st0)
+                     (xa-be-x64-emit-idx-addr-clean areg op-base op-idx op-sc op-disp loc-map vmap fr data-map st0)))
               (st2 (cond
                      ((and zext-p (equal mty "i8"))
                       (let ((rd (if (fx>= dg 0) dg 11)))

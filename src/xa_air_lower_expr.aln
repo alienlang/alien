@@ -460,13 +460,14 @@
     ((fx<= i 0) (car xs))
     (t (xa-air-l-nth-or-nil (cdr xs) (fx- i 1)))))
 
-;; The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending)` with element `i` replaced.
+;; The function's FBIP slot `(rlin-map mlin-map known-struct-map uniq-map uniq-pending uret-tbl)` with element `i`
+;; replaced.
 (def xa-air-l-st-set-fbip-at (st i v)
   (let ((fb (xa-air-l-st-fbip st)))
     (xa-air-l-st-set-fbip st
       (list (if (fx= i 0) v (xa-air-l-nth-or-nil fb 0)) (if (fx= i 1) v (xa-air-l-nth-or-nil fb 1))
             (if (fx= i 2) v (xa-air-l-nth-or-nil fb 2)) (if (fx= i 3) v (xa-air-l-nth-or-nil fb 3))
-            (if (fx= i 4) v (xa-air-l-nth-or-nil fb 4))))))
+            (if (fx= i 4) v (xa-air-l-nth-or-nil fb 4)) (if (fx= i 5) v (xa-air-l-nth-or-nil fb 5))))))
 
 ;; Key of a uniquely owned binding: the variable name and the SSA value it is bound to (so an alias under another
 ;; name, or a rebinding, never inherits the ownership).
@@ -540,8 +541,8 @@
      0)
     (t -1)))
 
-;; Container kind of a uniquely owned value an expression yields: an owning variable,
-;; a `__xa_uniq` initializer, a fresh-container builtin, or an update chain on one; else nil.
+;; Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
+;; fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
 (def xa-air-l-uniq-expr-base (e env st)
   (cond
     ((symbolp e) (xa-air-l-uniq-sym-base e env st))
@@ -552,7 +553,8 @@
             (argc (xa-list-len args)))
        (cond
          ((equal hn "__xa_uniq") (if (pairp (cdr args)) (xa-air-l-uniq-expr-base (nth 1 args) env st) nil))
-         ((and (not (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn (xa-air-l-st-fnsigs st)))) nil)
+         ((and (not (xa-bi-alias-p hn)) (xa-sb-has-p hn env)) nil)
+         ((and (not (xa-bi-alias-p hn)) (xa-sb-has-p hn (xa-air-l-st-fnsigs st))) (xa-air-l-uniq-call-base hn st))
          (t
           (let* ((bn (xa-bi-name hn))
                  (fp (xa-air-l-uniq-fresh-base bn argc))
@@ -561,6 +563,22 @@
               ((not (null fp)) fp)
               ((fx>= ui 0) (xa-air-l-uniq-expr-base (nth ui args) env st))
               (t nil)))))))))
+
+;; Container kind a direct call of module function `hn` returns uniquely: its declared `!T` return base in the
+;; uniqueness table (FBIP slot 5), whose checker proved every result of that body an unaliased unique value, else nil.
+(def xa-air-l-uniq-call-base (hn st)
+  (let ((ut (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 5)))
+    (if (null ut)
+      nil
+      (let* ((uhit (xa-uq-utbl-get hn ut))
+             (ru (if (and (pairp uhit) (pairp (cdr uhit))) (cdr (cdr uhit)) nil)))
+        (if (and (stringp ru) (xa-type-fbip-base-p ru)) ru nil)))))
+
+;; Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
+;; inside the closure body also updates in place (the closure's own ownership maps start empty).
+(def xa-air-l-st-inherit-uret (st st-lam)
+  (let ((ut (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 5)))
+    (if (null ut) st-lam (xa-air-l-st-set-fbip st-lam (list nil nil nil nil nil ut)))))
 
 ;; In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil.
 (def xa-air-l-fbip-upd-lbl (hn args env st)
@@ -2095,7 +2113,8 @@
                                 (mm (if (null (nth 1 fbip-pnames)) nil (xa-air-l-fbip-bind-map (nth 1 fbip-pnames) env0 (map))))
                                 (km (if (null kst) nil (xa-air-l-known-struct-map kst env0 (map))))
                                 (um (if (null kst) nil (xa-air-l-uniq-param-map kst env0 (map)))))
-                           (xa-air-l-st-set-fbip (cdr prep) (list rm mm km um nil)))))
+                           (xa-air-l-st-set-fbip (cdr prep)
+                             (list rm mm km um nil (xa-air-l-nth-or-nil fbip-pnames 2))))))
               (res (xa-air-l-eval-seq body (car prep) t (xa-air-l-retcnt-capacity retcnt) nil st-body))
               (vres (car res))
               (st2 (cdr res)))

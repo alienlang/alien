@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -827,11 +827,7 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
                 has_ret = (al_bool((not (sguard is None))) or al_bool((not (rsym_str is None))))
                 rgk = (sguard if (not (sguard is None)) else (xa_air_l_cmod_guard_kind_str(rsym_str) if al_truthy(has_ret) else None))
                 rguards = (None if (rgk is None) else [rgk])
-                fbip_pn = (
-                    xa_air_l_cmod_fbip_pnames_loop(fname, nth(2, pinfo), cmod, None, None)
-                    if al_truthy(xa_cmod_o2_p(cmod))
-                    else None
-                )
+                fbip_pn = xa_air_l_cmod_fbip_slot(fname, nth(2, pinfo), cmod)
                 kst = xa_append_fast(
                     (
                         xa_air_l_cmod_raw_struct_params(use_params, ptypes, cmod, None)
@@ -866,6 +862,23 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
                         cmod
                     )
                 )
+
+# FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
+# uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
+def xa_air_l_cmod_fbip_slot(fname, pnames, cmod):
+    pn = (
+        xa_air_l_cmod_fbip_pnames_loop(fname, pnames, cmod, None, None)
+        if al_truthy(xa_cmod_o2_p(cmod))
+        else None
+    )
+    ut = xa_cmod_utbl(cmod)
+    uret = (ut if ((not (ut is None)) and al_truthy(xa_sb_has_p(" ?has_uniq", ut))) else None)
+    if (uret is None):
+        return pn
+    elif (pn is None):
+        return [None, None, uret]
+    else:
+        return [nth(0, pn), nth(1, pn), uret]
 
 # Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 # affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).

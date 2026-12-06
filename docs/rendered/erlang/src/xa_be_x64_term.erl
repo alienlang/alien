@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_bref_var_pairs/6, xa_be_x64_pairs_have_ymm_p/1, xa_be_x64_pairs_widen/2, xa_be_x64_bref_edge_movs/3, xa_be_x64_const_edge_args/7, xa_be_x64_edge_has_const_p/1, xa_be_x64_bref_has_copies_p/3, xa_be_x64_emit_edge_copies_movs/5, xa_be_x64_emit_edge_copies/5, xa_be_x64_emit_jump_to_bref/6, xa_be_x64_load_imm_typed_args/6, xa_be_x64_partition_ret_args/5, xa_be_x64_typed_reg_pairs/7, xa_be_x64_store_mv_extra_typed/7, xa_be_x64_insts_has_ext_raw_p/3, xa_be_x64_blks_has_ext_raw_p/3, xa_be_x64_fn_no_tc_p/1, xa_be_x64_emit_ret/4, xa_be_x64_store_mv_extra/8, xa_be_x64_mv_reg_pairs_typed/7, xa_be_x64_emit_mv_fwd_epilogue/2, xa_be_x64_retguard_code/1, xa_be_x64_emit_tailcall_clo/5, xa_be_x64_emit_switch_arms/9, xa_be_x64_jtbl_collect_arms/7, xa_be_x64_alloc_jtbl_blk_lbls_loop/3, xa_be_x64_scan_jtbl_targets/8, xa_be_x64_alloc_jtbl_blk_lbls/6, xa_be_x64_jtbl_prep_arms/7, xa_be_x64_emit_jtbl_data/5, xa_be_x64_emit_jtbl_tramps/5, xa_be_x64_emit_switch_jtbl/6, xa_be_x64_emit_switch_jtbl_tmp/15, xa_be_x64_switch_masked_p/4, xa_be_x64_switch_masked_loop/4, xa_be_x64_invert_cc/1, xa_be_x64_emit_cold_edge_stub/7, xa_be_x64_emit_cc_br/8, xa_be_x64_emit_fcmp2_br/8, xa_be_x64_use_cnt/2, xa_be_x64_count_fn_uses/4, xa_be_x64_bref_var_count_loop/3, xa_be_x64_bref_subst_safe_loop/3, xa_be_x64_bref_subst_safe_p/4, xa_be_x64_bref_subst_args/4, xa_be_x64_bref_subst/3, xa_be_x64_low_mask_p/1, xa_be_x64_and_tag_info/3, xa_be_x64_and_test_info/6, xa_be_x64_fusible_br_kind/7, xa_be_x64_fusible_br_p/4, xa_be_x64_lower_fused_and_br/8, xa_be_x64_lower_fused_br/7, xa_be_x64_fn_has_handler_p/3, xa_be_x64_emit_nil_gc_range/3, xa_be_x64_emit_trap_call/3, xa_be_x64_emit_trap_call_cold/3, xa_be_x64_trap_label/1, xa_be_x64_lower_term/6, xa_be_x64_lower_term_tailcall_rt/8, xa_be_x64_lower_term_catch_ret/6, xa_be_x64_lower_term_trap/7, xa_be_x64_collect_handler_params/7, xa_be_x64_emit_handler_entry/3, xa_be_x64_fusible_load_zext_p/3, xa_be_x64_try_cmp_select/4, xa_be_x64_try_sib_mem_tail/10, xa_be_x64_emit_mul_wide/10, xa_be_x64_try_mul_mulh/4, xa_be_x64_lower_blk_insts/7, xa_be_x64_try_vload_widen/4, xa_be_x64_bool_join_info/3, xa_be_x64_build_bool_joins/5, xa_be_x64_resolve_bref/3, xa_be_x64_norm_term_bjoin/2, xa_be_x64_lower_blks_loop/4, xa_be_x64_partition_cold_order_ex/5, xa_be_x64_partition_cold_order/4, xa_be_x64_reserve_blk_lbls/2, xa_be_x64_block_label/2, xa_be_x64_chk_reg_p/1, xa_be_x64_chk_cc_p/1, xa_be_x64_chk_one_inst/3, xa_be_x64_chk_one_inst_ext/4, xa_be_x64_chk_neg_rbp_p/1, xa_be_x64_ir_uses_neg_rbp_p/1, xa_be_x64_chk_guard_at_p/2, xa_be_x64_chk_scan_loop/11, xa_be_x64_chk_local_refs/3, xa_be_x64_check_ir_full/5, xa_be_x64_check_ir_opts/4, xa_be_x64_ir_first_pushi/1, xa_be_x64_check_ir/3]).
+-export([xa_be_x64_bref_var_pairs/6, xa_be_x64_pairs_have_ymm_p/1, xa_be_x64_pairs_widen/2, xa_be_x64_bref_edge_movs/3, xa_be_x64_const_edge_args/7, xa_be_x64_edge_has_const_p/1, xa_be_x64_bref_has_copies_p/3, xa_be_x64_emit_edge_copies_movs/5, xa_be_x64_emit_edge_copies/5, xa_be_x64_emit_jump_to_bref/6, xa_be_x64_load_imm_typed_args/6, xa_be_x64_partition_ret_args/5, xa_be_x64_typed_reg_pairs/7, xa_be_x64_store_mv_extra_typed/7, xa_be_x64_insts_has_ext_raw_p/3, xa_be_x64_blks_has_ext_raw_p/3, xa_be_x64_fn_no_tc_p/1, xa_be_x64_emit_ret/4, xa_be_x64_store_mv_extra/8, xa_be_x64_mv_reg_pairs_typed/7, xa_be_x64_emit_mv_fwd_epilogue/2, xa_be_x64_retguard_code/1, xa_be_x64_emit_tailcall_clo/5, xa_be_x64_emit_switch_arms/9, xa_be_x64_jtbl_collect_arms/7, xa_be_x64_alloc_jtbl_blk_lbls_loop/3, xa_be_x64_scan_jtbl_targets/8, xa_be_x64_alloc_jtbl_blk_lbls/6, xa_be_x64_jtbl_prep_arms/7, xa_be_x64_emit_jtbl_data/5, xa_be_x64_emit_jtbl_tramps/5, xa_be_x64_emit_switch_jtbl/6, xa_be_x64_emit_switch_jtbl_tmp/15, xa_be_x64_switch_masked_p/4, xa_be_x64_switch_masked_loop/4, xa_be_x64_invert_cc/1, xa_be_x64_emit_cold_edge_stub/7, xa_be_x64_emit_cc_br/8, xa_be_x64_emit_fcmp2_br/8, xa_be_x64_use_cnt/2, xa_be_x64_count_fn_uses/4, xa_be_x64_bref_var_count_loop/3, xa_be_x64_bref_subst_safe_loop/3, xa_be_x64_bref_subst_safe_p/4, xa_be_x64_bref_subst_args/4, xa_be_x64_bref_subst/3, xa_be_x64_low_mask_p/1, xa_be_x64_and_tag_info/3, xa_be_x64_and_test_info/6, xa_be_x64_fusible_br_kind/7, xa_be_x64_fusible_br_p/4, xa_be_x64_lower_fused_and_br/8, xa_be_x64_lower_fused_br/7, xa_be_x64_fn_has_handler_p/3, xa_be_x64_emit_nil_gc_range/3, xa_be_x64_emit_trap_call/3, xa_be_x64_emit_trap_call_cold/3, xa_be_x64_trap_label/1, xa_be_x64_lower_term/6, xa_be_x64_lower_term_tailcall_rt/8, xa_be_x64_lower_term_catch_ret/6, xa_be_x64_lower_term_trap/7, xa_be_x64_collect_handler_params/7, xa_be_x64_emit_handler_entry/3, xa_be_x64_fusible_load_ext_kind/3, xa_be_x64_try_cmp_select/4, xa_be_x64_try_sib_mem_tail/10, xa_be_x64_emit_mul_wide/10, xa_be_x64_try_mul_mulh/4, xa_be_x64_lower_blk_insts/7, xa_be_x64_try_vload_widen/4, xa_be_x64_bool_join_info/3, xa_be_x64_build_bool_joins/5, xa_be_x64_resolve_bref/3, xa_be_x64_norm_term_bjoin/2, xa_be_x64_lower_blks_loop/4, xa_be_x64_partition_cold_order_ex/5, xa_be_x64_partition_cold_order/4, xa_be_x64_reserve_blk_lbls/2, xa_be_x64_block_label/2, xa_be_x64_chk_reg_p/1, xa_be_x64_chk_cc_p/1, xa_be_x64_chk_one_inst/3, xa_be_x64_chk_one_inst_ext/4, xa_be_x64_chk_neg_rbp_p/1, xa_be_x64_ir_uses_neg_rbp_p/1, xa_be_x64_chk_guard_at_p/2, xa_be_x64_chk_scan_loop/11, xa_be_x64_chk_local_refs/3, xa_be_x64_check_ir_full/5, xa_be_x64_check_ir_opts/4, xa_be_x64_ir_first_pushi/1, xa_be_x64_check_ir/3]).
 
 %% Collect (dst-param-loc . src-arg-loc) parallel-copy pairs for variable arguments on a block edge; 32-byte vector
 %% params move as "ymmN" register pairs (all 256 bits), never through 16-byte slots.
@@ -2671,14 +2671,22 @@ xa_be_x64_emit_handler_entry(Blk, Ctx, St) ->
         end
     end.
 
-%% Check if ins0 (l.load*/l.loadx of i8/i32) + ins1 (l.zext to i64/i32) can fuse directly
-xa_be_x64_fusible_load_zext_p(Ins0, Ins1, UseCntM) ->
+%% Classify a narrow l.load*/l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
+%% the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.
+xa_be_x64_fusible_load_ext_kind(Ins0, Ins1, UseCntM) ->
     Op1Raw = xa_air_inst_op(Ins1),
     Op1 = case is_list(Op1Raw) of
         true -> Op1Raw;
         false -> al_str(Op1Raw)
     end,
-    case (not (Op1 =:= "l.zext")) of
+    Ek = case (Op1 =:= "l.zext") of
+        true -> zext;
+        false -> case (Op1 =:= "l.sext") of
+            true -> sext;
+            false -> nil
+        end
+    end,
+    case (Ek =:= nil orelse Ek =:= []) of
         true -> nil;
         false ->
             Op0Raw = xa_air_inst_op(Ins0),
@@ -2718,11 +2726,21 @@ xa_be_x64_fusible_load_zext_p(Ins0, Ins1, UseCntM) ->
                                 false -> al_car(Args1)
                             end,
                             Dty1 = al_str(xa_air_v_dst_type(al_car(D1s))),
-                            ((xa_be_x64_use_cnt(UseCntM, Vname) =:= 1) andalso
+                            case ((xa_be_x64_use_cnt(UseCntM, Vname) =:= 1) andalso
                                 (xa_air_v_op_tag(Src1) =:= var) andalso
                                 (xa_air_v_op_arg1(Src1) =:= Vname) andalso
-                                (((Mty0 =:= "i8") andalso (Dty0 =:= "i8") andalso ((Dty1 =:= "i64") orelse (Dty1 =:= "i32"))) orelse
-                                    ((Mty0 =:= "i32") andalso (Dty0 =:= "i32") andalso (Dty1 =:= "i64"))))
+                                al_truthy(case (Ek =:= zext) of
+                                    true ->
+                                        (((Mty0 =:= "i8") andalso (Dty0 =:= "i8") andalso ((Dty1 =:= "i64") orelse (Dty1 =:= "i32"))) orelse
+                                            ((Mty0 =:= "i32") andalso (Dty0 =:= "i32") andalso (Dty1 =:= "i64")));
+                                    false ->
+                                        ((Mty0 =:= Dty0) andalso
+                                            (Dty1 =:= "i64") andalso
+                                            ((Mty0 =:= "i8") orelse (Mty0 =:= "i16") orelse (Mty0 =:= "i32")))
+                                end)) of
+                                true -> Ek;
+                                false -> nil
+                            end
                     end
             end
     end.
@@ -3100,88 +3118,71 @@ xa_be_x64_try_sib_mem_tail(Insts, MIdx, N, Pname, Bg, Ig, K, AirFn, Ctx, St) ->
     xa_be_x64_store_gpr(Dx, Rd, _Th2)
 end);
                 false -> case ((K =:= 2) andalso (Mty =:= "i32") andalso (Dty =:= "i32")) of
-                    true -> case ((al_wrap((MIdx + 1)) < N) andalso
-                        al_truthy(xa_be_x64_fusible_load_zext_p(Ins, xa_air_v_inst_at(Insts, al_wrap((MIdx + 1))), al_at(Ctx, 8)))) of
-                        true ->
-                            Zd0 = al_car(xa_air_inst_dsts(xa_air_v_inst_at(Insts, al_wrap((MIdx + 1))))),
-                            Zdx = xa_be_x64_vreg_loc(xa_air_v_dst_name(Zd0), LocMap, Vmap, Fr),
-                            Zdg = xa_be_x64_op_gpr_id(Zdx),
-                            Rd_1 = case (Zdg >= 0) of
-                                true -> Zdg;
-                                false -> 11
-                            end,
-                            al_cons(2, begin
+                    true -> Ek = case (al_wrap((MIdx + 1)) < N) of
+                        true -> xa_be_x64_fusible_load_ext_kind(Ins, xa_air_v_inst_at(Insts, al_wrap((MIdx + 1))), al_at(Ctx, 8));
+                        false -> nil
+                    end,
+                    DIns = case (Ek =:= nil orelse Ek =:= []) of
+                        true -> Ins;
+                        false -> xa_air_v_inst_at(Insts, al_wrap((MIdx + 1)))
+                    end,
+                    Dx_1 = xa_be_x64_vreg_loc(xa_air_v_dst_name(al_car(xa_air_inst_dsts(DIns))), LocMap, Vmap, Fr),
+                    Dg_1 = xa_be_x64_op_gpr_id(Dx_1),
+                    Rd_1 = case (Dg_1 >= 0) of
+                        true -> Dg_1;
+                        false -> 11
+                    end,
+                    Opc = case (Ek =:= zext) of
+                        true -> 42;
+                        false -> 120
+                    end,
+                    al_cons(case (Ek =:= nil orelse Ek =:= []) of
+    true -> 1;
+    false -> 2
+end, begin
     _Th1_1 = St,
     _Th2_1 = xa_be_x64_emit(
         case (Disp =:= 0) of
-            true -> [42, Rd_1, Bg, Ig];
-            false -> [42, Rd_1, Bg, Ig, Disp]
+            true -> [Opc, Rd_1, Bg, Ig];
+            false -> [Opc, Rd_1, Bg, Ig, Disp]
         end,
         _Th1_1
     ),
-    xa_be_x64_store_gpr(Zdx, Rd_1, _Th2_1)
+    xa_be_x64_store_gpr(Dx_1, Rd_1, _Th2_1)
 end);
-                        false ->
-                            Dx_1 = xa_be_x64_vreg_loc(xa_air_v_dst_name(D0), LocMap, Vmap, Fr),
-                            Dg_1 = xa_be_x64_op_gpr_id(Dx_1),
-                            Rd_2 = case (Dg_1 >= 0) of
-                                true -> Dg_1;
-                                false -> 11
-                            end,
-                            al_cons(1, begin
-    _Th1_2 = St,
-    _Th2_2 = xa_be_x64_emit(
-        case (Disp =:= 0) of
-            true -> [120, Rd_2, Bg, Ig];
-            false -> [120, Rd_2, Bg, Ig, Disp]
-        end,
-        _Th1_2
-    ),
-    xa_be_x64_store_gpr(Dx_1, Rd_2, _Th2_2)
-end)
-                    end;
                     false -> case ((K =:= 0) andalso (Mty =:= "i8") andalso (Dty =:= "i8")) of
-                        true -> case ((al_wrap((MIdx + 1)) < N) andalso
-                            al_truthy(xa_be_x64_fusible_load_zext_p(Ins, xa_air_v_inst_at(Insts, al_wrap((MIdx + 1))), al_at(Ctx, 8)))) of
-                            true ->
-                                Zd0_1 = al_car(xa_air_inst_dsts(xa_air_v_inst_at(Insts, al_wrap((MIdx + 1))))),
-                                Zdx_1 = xa_be_x64_vreg_loc(xa_air_v_dst_name(Zd0_1), LocMap, Vmap, Fr),
-                                Zdg_1 = xa_be_x64_op_gpr_id(Zdx_1),
-                                Rd_3 = case (Zdg_1 >= 0) of
-                                    true -> Zdg_1;
-                                    false -> 11
-                                end,
-                                al_cons(2, begin
-    _Th1_3 = St,
-    _Th2_3 = xa_be_x64_emit(
-        case (Disp =:= 0) of
-            true -> [40, Rd_3, Bg, Ig];
-            false -> [40, Rd_3, Bg, Ig, Disp]
-        end,
-        _Th1_3
-    ),
-    xa_be_x64_store_gpr(Zdx_1, Rd_3, _Th2_3)
-end);
-                            false ->
-                                Dx_2 = xa_be_x64_vreg_loc(xa_air_v_dst_name(D0), LocMap, Vmap, Fr),
-                                Dg_2 = xa_be_x64_op_gpr_id(Dx_2),
-                                Rd_4 = case (Dg_2 >= 0) of
-                                    true -> Dg_2;
-                                    false -> 11
-                                end,
-                                al_cons(1, begin
-    _Th1_4 = St,
-    _Th2_4 = xa_be_x64_emit(
-        case (Disp =:= 0) of
-            true -> [40, Rd_4, Bg, Ig];
-            false -> [40, Rd_4, Bg, Ig, Disp]
-        end,
-        _Th1_4
-    ),
-    _Th3 = xa_be_x64_wrap_reg_width(Rd_4, "i8", true, _Th2_4),
-    xa_be_x64_store_gpr(Dx_2, Rd_4, _Th3)
-end)
-                        end;
+                        true -> Ek_1 = case (al_wrap((MIdx + 1)) < N) of
+                            true -> xa_be_x64_fusible_load_ext_kind(Ins, xa_air_v_inst_at(Insts, al_wrap((MIdx + 1))), al_at(Ctx, 8));
+                            false -> nil
+                        end,
+                        DIns_1 = case (Ek_1 =:= nil orelse Ek_1 =:= []) of
+                            true -> Ins;
+                            false -> xa_air_v_inst_at(Insts, al_wrap((MIdx + 1)))
+                        end,
+                        Dx_2 = xa_be_x64_vreg_loc(xa_air_v_dst_name(al_car(xa_air_inst_dsts(DIns_1))), LocMap, Vmap, Fr),
+                        Dg_2 = xa_be_x64_op_gpr_id(Dx_2),
+                        Rd_2 = case (Dg_2 >= 0) of
+                            true -> Dg_2;
+                            false -> 11
+                        end,
+                        St1 = xa_be_x64_emit(
+                            case (Disp =:= 0) of
+                                true -> [40, Rd_2, Bg, Ig];
+                                false -> [40, Rd_2, Bg, Ig, Disp]
+                            end,
+                            St
+                        ),
+                        al_cons(case (Ek_1 =:= nil orelse Ek_1 =:= []) of
+    true -> 1;
+    false -> 2
+end, xa_be_x64_store_gpr(
+    Dx_2,
+    Rd_2,
+    case (Ek_1 =:= zext) of
+        true -> St1;
+        false -> xa_be_x64_wrap_reg_width(Rd_2, "i8", true, St1)
+    end
+));
                         false -> nil
                     end
                 end
@@ -3221,14 +3222,14 @@ end),
 ));
                             false ->
                                 al_cons(1, begin
-    _Th1_5 = St,
-    _Th2_5 = xa_be_x64_load_op_gpr(OpVal, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
+    _Th1_2 = St,
+    _Th2_2 = xa_be_x64_load_op_gpr(OpVal, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
     xa_be_x64_emit(
         case (Disp =:= 0) of
             true -> [Sop, Bg, Ig, 11];
             false -> [Sop, Bg, Ig, 11, Disp]
         end,
-        _Th2_5
+        _Th2_2
     )
 end)
                         end
@@ -3385,13 +3386,15 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St0) ->
                 true -> xa_be_x64_try_vload_widen(Ins, Ins1, Ctx, St);
                 false -> nil
             end,
+            Lek = case (al_truthy(HasNext) andalso (C0 =:= 108) andalso (C2 =:= 108)) of
+                true -> xa_be_x64_fusible_load_ext_kind(Ins, Ins1, al_at(Ctx, 8));
+                false -> nil
+            end,
             case (not (Vfused =:= nil orelse Vfused =:= [])) of
                 true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, Vfused);
-                false -> case (al_truthy(HasNext) andalso
-                    (C0 =:= 108) andalso
-                    (C2 =:= 108) andalso
-                    al_truthy(xa_be_x64_fusible_load_zext_p(Ins, Ins1, al_at(Ctx, 8)))) of
+                false -> case (not (Lek =:= nil orelse Lek =:= [])) of
                     true -> Zd0 = al_car(xa_air_inst_dsts(Ins1)),
+                    ZextP = (Lek =:= zext),
                     Zd0Xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(Zd0), al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4)),
                     Dty0 = xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins))),
                     St1 = case (Opstr =:= "l.loadx") of
@@ -3400,7 +3403,7 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St0) ->
                                 Zd0Xloc,
                                 xa_air_inst_args(Ins),
                                 Dty0,
-                                true,
+                                ZextP,
                                 al_at(Ctx, 2),
                                 al_at(Ctx, 3),
                                 al_at(Ctx, 4),
@@ -3413,7 +3416,7 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St0) ->
                                 xa_air_inst_args(Ins),
                                 Dty0,
                                 ((Opstr =:= "l.load.acq") orelse (Opstr =:= "l.load.sc")),
-                                true,
+                                ZextP,
                                 al_at(Ctx, 2),
                                 al_at(Ctx, 3),
                                 al_at(Ctx, 4),

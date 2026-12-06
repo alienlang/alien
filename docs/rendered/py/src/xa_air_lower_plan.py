@@ -2014,19 +2014,22 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
                     sq = xa_air_l_scan_setq_names(body)
                     eu = xa_air_l_seed_param_env(params, {}, {})
                     used0 = tail(eu)
-                    st_lam1 = xa_air_l_st_mk_lam(
+                    st_lam1 = xa_air_l_st_inherit_uret(
                         st,
-                        lam_name,
-                        xa_list_len(params),
-                        retcnt,
-                        fn_sigs0,
-                        rguards,
-                        self_tgt,
-                        (pguards if al_truthy(has_pguards) else None),
-                        nlam_id,
-                        sq,
-                        root0,
-                        used0
+                        xa_air_l_st_mk_lam(
+                            st,
+                            lam_name,
+                            xa_list_len(params),
+                            retcnt,
+                            fn_sigs0,
+                            rguards,
+                            self_tgt,
+                            (pguards if al_truthy(has_pguards) else None),
+                            nlam_id,
+                            sq,
+                            root0,
+                            used0
+                        )
                     )
                     st_ent0 = xa_air_l_open_blk("entry", params, None, st_lam1)
                     cap_res = (
