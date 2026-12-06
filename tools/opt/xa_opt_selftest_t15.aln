@@ -1,0 +1,2 @@
+;;; xa_opt_selftest_t15.aln -- the Wave-T15 self-test suite for alien-opt.
+;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): positive, taint-safety and totality-safety cases.

@@ -1,0 +1,2 @@
+;;; xa_lean_t15.aln -- Wave-T15 type-feature support for alien-lean.
+;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): multi-parameter traits, associated types and typed structural record maps.

@@ -1,0 +1,2 @@
+;;; xa_opt_t15.aln -- Wave-T15 type-feature support for alien-opt.
+;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): record types, :where headers, associated types, taint and the literal-get law.

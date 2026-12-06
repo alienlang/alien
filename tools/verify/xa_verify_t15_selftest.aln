@@ -1,0 +1,2 @@
+;;; xa_verify_t15_selftest.aln -- the Wave-T15 self-test suite for alien-verify.
+;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): positive and fail-closed negative cases.
