@@ -3,7 +3,8 @@
 ;;; (row-major, slot i at lanes [i*dim, (i+1)*dim)), cached norms in an f64-vec and, for HNSW, a flat i32-vec
 ;;; adjacency slab. Distances come from the pure f32-vec-dot-batch / f32-vec-dot-rows / f32-vec-dot-at
 ;;; gather-dot builtins (8-wide AVX2+FMA or NEON), written straight into an affine !f64-vec scratch that also
-;;; holds the generation-stamped visited lanes and the search heaps, so steady-state searches allocate nothing.
+;;; holds the generation-stamped visited lanes and the search heaps, so steady-state searches allocate nothing. Every
+;;; HNSW layer-0 walk (queries and construction) runs inside one f32-beam-search call.
 
 (module exp.db.vector
   (export
@@ -13,7 +14,7 @@
     flat-vec-new flat-vec-build flat-vec-insert flat-vec-search flat-vec-search-batch flat-vec-count
     HnswIndex make-hnswindex hnswindex-p
     hnsw-new hnsw-build-batch hnsw-insert hnsw-search hnsw-search-filtered hnsw-delete hnsw-count
-    hnsw-search-batch
+    hnsw-search-batch hnsw-search-batch-dist hnsw-flat hnsw-with-flat
     IvfSq8Index make-ivfsq8index ivfsq8index-p
     ivfsq8-train ivfsq8-train-vec ivfsq8-add ivfsq8-build ivfsq8-search ivfsq8-search-batch ivfsq8-count
     vec-index-encode vec-index-decode
@@ -510,17 +511,12 @@
             (hq-greedy (f64-vec-set s1 517 bk) (i32-vec-set v 517 bu) ix qs layer))
           (hq-greedy s1 v ix qs (fx- layer 1))))))
 
-  ;; Best-first loop over the candidate the last beam step popped (S[519], -1 when the search is over): one beam step
-  ;; stamps its unvisited neighbors, scores and merges them, and pops the next candidate.
+  ;; Best-first walk of layer 0 from the candidate the entry step popped (S[519]): one native f32-beam-search call
+  ;; repeats the beam steps (stamp unvisited neighbors, score, merge, pop) until the search is over, then emits.
   (def- hq-search ((s !f64-vec) (v !i32-vec) (ix HnswIndex) (qs (vec f32-vec))) -> !i32-vec
-    (let* ((u (f64->int (f64-vec-ref s 519))))
-      (if (fx< u 0)
-        (hq-emit (f64-beam-sort s 520 (i32-vec-ref v 515)) v ix qs 0 0)
-        (let* ((g (hnswindex-graph ix))
-               (b (fx* u (hnswindex-b0 ix))))
-          (hq-search (f32-beam-step s 520 (vec-ref qs (i32-vec-ref v 514)) (hnswindex-flat ix) (hnswindex-rw ix) g (fx+ b 1)
-                       (i32-vec-ref g b) (hnswindex-skip ix) (hnswindex-sl ix))
-            v ix qs)))))
+    (let* (((s1 !f64-vec) (f32-beam-search s 520 (vec-ref qs (i32-vec-ref v 514)) (hnswindex-flat ix) (hnswindex-rw ix)
+                            (hnswindex-graph ix) 0 (hnswindex-b0 ix) (hnswindex-skip ix) (hnswindex-sl ix))))
+      (hq-emit (f64-beam-sort s1 520 (i32-vec-ref v 515)) v ix qs 0 0)))
 
   ;; Write the first V[515] sorted results of query V[514] (-1 padded) into V, then start the next query.
   (def- hq-emit ((s !f64-vec) (v !i32-vec) (ix HnswIndex) (qs (vec f32-vec)) (j i64) (w i64)) -> !i32-vec
@@ -555,6 +551,25 @@
         (let* ((v (hq-run ix (qforms mc (metric-prep-all mc qs) (hnswindex-dim ix) (hnswindex-rw ix) (fx- nq 1) nil) kk
                     (beam-width ix (imax kk ef)))))
           (i32->i64 v 520 0 (fx* nq kk) (i64-vec-make (fx* nq kk) -1))))))
+
+  ;; Exact reported distances of the row-major slot results r (-1 lanes get +inf) of the prepared queries qs.
+  (def- slot-dists ((ix HnswIndex) (qs (vec f32-vec)) (r i64-vec) (k i64) (i i64) (d !f64-vec)) -> f64-vec
+    (if (fx>= i (i64-vec-len r)) d
+      (let* ((u (i64-vec-ref r i))
+             (q (vec-ref qs (fx/ i k)))
+             (mc (hnswindex-mc ix))
+             (x (if (fx< u 0) 1.0e300
+                  (report-dist mc (f64- (f64+ (metric-qc mc (f32-vec-dot q q)) (f64* (hnswindex-ns ix) (f64-vec-ref (hnswindex-norms ix) u)))
+                                        (f64* (hnswindex-ds ix) (f32-vec-dot-at q 0 (hnswindex-flat ix) (fx* u (hnswindex-rw ix)) (hnswindex-dim ix))))))))
+        (slot-dists ix qs r k (fx+ i 1) (f64-vec-set d i x)))))
+
+  ;; Batch search with distances: (slot ids . exact distances), both nq*k row-major (-1 / +inf padded); used to merge
+  ;; the results of several shards.
+  (def hnsw-search-batch-dist ((ix HnswIndex) (qs (vec f32-vec)) (k i64) (ef i64)) -> (pair i64-vec f64-vec)
+    (let* ((r (hnsw-search-batch ix qs k ef))
+           (kk (imax k 0)))
+      (cons r (if (fx= kk 0) (f64-zeros 0)
+                (slot-dists ix (metric-prep-all (hnswindex-mc ix) qs) r kk 0 (f64-zeros (i64-vec-len r)))))))
 
   ;; Up to k (id . dist) results accepted by pred from the sorted beam ids in lanes i..end-1 of v, with exact
   ;; distances recomputed from the prepared query q (constant qc).
@@ -649,15 +664,22 @@
                               (hnswindex-skip ix) (hnswindex-sl ix))))
         (hb-search g1 s2 ix (frame-at f layer)))))
 
-  ;; Build-time best-first loop (same beam steps as queries, reading the affine graph slab).
+  ;; Build-time best-first loop (same beam steps as queries, reading the affine graph slab): layer 0 runs as one native
+  ;; f32-beam-search walk, upper layers step by step through their per-slot blocks.
   (def- hb-search ((g !i32-vec) (s !f64-vec) (ix HnswIndex) (f HnswFrame)) -> !i32-vec
     (let* ((u (f64->int (f64-vec-ref s 519))))
-      (if (fx< u 0)
-        (hb-select g (f64-beam-sort s 520 (hnswframe-pl f)) ix f)
-        (let* ((b (blk ix u (hnswframe-layer f)))
-               ((s1 !f64-vec) (f32-beam-step s 520 (hnswframe-q f) (hnswindex-flat ix) (hnswindex-rw ix) g (fx+ b 1)
-                                (i32-vec-ref g b) (hnswindex-skip ix) (hnswindex-sl ix))))
-          (hb-search g s1 ix f)))))
+      (cond
+        ((and (fx= (hnswframe-layer f) 0) (fx>= u 0))
+         (let* (((s1 !f64-vec) (f32-beam-search s 520 (hnswframe-q f) (hnswindex-flat ix) (hnswindex-rw ix) g 0 (hnswindex-b0 ix)
+                                 (hnswindex-skip ix) (hnswindex-sl ix))))
+           (hb-select g (f64-beam-sort s1 520 (hnswframe-pl f)) ix f)))
+        ((fx< u 0)
+         (hb-select g (f64-beam-sort s 520 (hnswframe-pl f)) ix f))
+        (t
+         (let* ((b (blk ix u (hnswframe-layer f)))
+                ((s1 !f64-vec) (f32-beam-step s 520 (hnswframe-q f) (hnswindex-flat ix) (hnswindex-rw ix) g (fx+ b 1)
+                                 (i32-vec-ref g b) (hnswindex-skip ix) (hnswindex-sl ix))))
+           (hb-search g s1 ix f))))))
 
   ;; Select up to M diverse neighbors for the new slot from the sorted beam results with the native diversity rule
   ;; (hnswlib getNeighborsByHeuristic2; a pool with fewer than M results keeps them all).
@@ -808,6 +830,17 @@
            (graph (hb-node g (hnsw-scratch ix2) ix2 f0 n ep maxl))
            (up (or (fx< ep 0) (fx> lvl maxl))))
       (hnsw-set-graph ix2 graph (if up n ep) (if up lvl maxl))))
+
+  ;; The augmented vector slab of an index (row u at lanes [u*rw, (u+1)*rw)); with hnsw-with-flat it lets the slab
+  ;; travel separately from the rest of the index (actor messages are capped at 64 MiB).
+  (def hnsw-flat ((ix HnswIndex)) -> f32-vec (hnswindex-flat ix))
+
+  ;; ix with its vector slab replaced by fl (searches over a slab of the wrong size fail closed in the builtins).
+  (def hnsw-with-flat ((ix HnswIndex) (fl f32-vec)) -> HnswIndex
+    (hnsw-mk (hnswindex-metric ix) (hnswindex-dim ix) (hnswindex-m-param ix) (hnswindex-ef-con ix) (hnswindex-max-level ix)
+      (hnswindex-entry-point ix) (hnswindex-n ix) (hnswindex-cap ix) (hnswindex-ndel ix) fl (hnswindex-norms ix)
+      (hnswindex-levels ix) (hnswindex-deleted ix) (hnswindex-up-off ix) (hnswindex-utot ix) (hnswindex-ucap ix)
+      (hnswindex-graph ix) (hnswindex-prng-state ix)))
 
   ;; Mark a node as deleted (tombstone): it still routes searches but never appears in results.
   (def hnsw-delete ((idx HnswIndex) (nid i64)) -> HnswIndex

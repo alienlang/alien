@@ -843,12 +843,15 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         7
     } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
         6
+    } else if ((argc == 6) && al_truthy(&(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
+        5
     } else if (((argc == 4) && (hn == "f64-beam-reset")) ||
         ((argc == 7) && (hn == "f64-beam-merge")) ||
         ((argc == 2) && (hn == "f64-beam-pop")) ||
         ((argc == 3) && (hn == "f64-beam-sort")) ||
         ((argc == 10) && (hn == "f32-vec-rng-select")) ||
-        ((argc == 10) && (hn == "f32-beam-step"))) {
+        ((argc == 10) && (hn == "f32-beam-step")) ||
+        ((argc == 10) && (hn == "f32-beam-search"))) {
         0
     } else {
         -1

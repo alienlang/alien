@@ -780,12 +780,15 @@ def xa_uq_ro_upd_idx(hn, argc):
         return 7
     elif (al_equal(argc, 7) and al_equal(hn, "f32-vec-dot-rows")):
         return 6
+    elif (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))):
+        return 5
     elif ((al_equal(argc, 4) and al_equal(hn, "f64-beam-reset")) or
         (al_equal(argc, 7) and al_equal(hn, "f64-beam-merge")) or
         (al_equal(argc, 2) and al_equal(hn, "f64-beam-pop")) or
         (al_equal(argc, 3) and al_equal(hn, "f64-beam-sort")) or
         (al_equal(argc, 10) and al_equal(hn, "f32-vec-rng-select")) or
-        (al_equal(argc, 10) and al_equal(hn, "f32-beam-step"))):
+        (al_equal(argc, 10) and al_equal(hn, "f32-beam-step")) or
+        (al_equal(argc, 10) and al_equal(hn, "f32-beam-search"))):
         return 0
     else:
         return -1
