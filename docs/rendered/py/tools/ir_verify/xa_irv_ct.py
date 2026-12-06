@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 108 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -667,7 +667,7 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
     elif al_num_eq(op, 69):
         a = xcb_reg(st, nth(2, ins))
         return (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 65408, 0, True, True, None, None)), xct_s(a), None), 0, None)
-    elif (al_num_eq(op, 78) or al_num_eq(op, 139)):
+    elif (al_num_eq(op, 78) or al_num_eq(op, 189) or al_num_eq(op, 139)):
         a = xcb_reg(st, nth(2, ins))
         old = xcb_reg(st, nth(1, ins))
         r = (
@@ -704,7 +704,7 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 1, None)
     elif al_num_eq(op, 42):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, None)
-    elif al_num_eq(op, 44):
+    elif (al_num_eq(op, 44) or al_num_eq(op, 187)):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
     elif al_num_eq(op, 120):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, True)
@@ -724,12 +724,29 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 1, xcb_reg(st, nth(3, ins)))
     elif al_num_eq(op, 43):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 4, xcb_reg(st, nth(3, ins)))
-    elif al_num_eq(op, 45):
+    elif (al_num_eq(op, 45) or al_num_eq(op, 188)):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 8, xcb_reg(st, nth(3, ins)))
     elif al_truthy(xcb_xmm_store_w(op)):
         return xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), xcb_xmm_store_w(op), xcb_reg(st, al_wrap((16 + nth(3, ins)))))
+    elif al_num_eq(op, 190):
+        return xcb_step_rmw(c, st, ins, idx)
     else:
         return xcb_step_stack(c, st, ins, idx)
+
+# `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
+# add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
+def xcb_step_rmw(c: XaiCfgMap, st, ins, idx: int):
+    if (not (al_truthy(fixnump(nth(5, ins))) and (nth(5, ins) >= 23) and (nth(5, ins) <= 27))):
+        return (xct_viol(
+            c,
+            (xcb_where(c, idx) + ": read-modify-write ALU field outside add/sub/or/and/xor (fail closed)")
+        ), st, 3, None)
+    else:
+        c2, av = xcb_load(c, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, None, idx)
+        b = xcb_reg(st, nth(3, ins))
+        r, src = xcb_alu(nth(5, ins), av, b)
+        c3, st3 = xcb_store(c2, st, nth(1, ins), nth(2, ins), nth(4, ins), 8, r, idx)
+        return (c3, xcb_set_flags(st3, al_or(xct_s(av), lambda: xct_s(b)), src), 0, None)
 
 # Byte width of an XMM/YMM load opcode, or nil when op is not one.
 def xcb_xmm_load_w(op: int):
@@ -1231,7 +1248,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_mov(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 137, 138, 139]
+        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
     )):
         return xcb_step_unary(c, st, ins, idx)
     elif al_truthy(xav_list_any_p(
@@ -1249,7 +1266,10 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
             42,
             43,
             44,
+            187,
             45,
+            188,
+            190,
             81,
             95,
             96,
@@ -1285,7 +1305,7 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
         return xcb_step_call(c, st, ins, idx)
     elif al_truthy(xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [7, 8, 21, 59, 60])):
         return xcb_step_jmp(c, st, ins, idx)
-    elif (al_num_eq(op, 75) or al_num_eq(op, 105)):
+    elif (al_num_eq(op, 75) or al_num_eq(op, 105) or al_num_eq(op, 51) or al_num_eq(op, 191)):
         return (c, st, 0, None)
     elif al_truthy(xcb_simd_op_p(op)):
         return xcb_step_simd(c, st, ins, idx)
