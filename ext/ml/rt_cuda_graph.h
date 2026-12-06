@@ -96,6 +96,38 @@ static bool rt_cgraph_pin(RtState *st, int gid, CUdeviceptr p, size_t alloc_byte
     return true;
 }
 
+/* CR5-W1: grows graph gid's pinned list so that `extra` more rt_cgraph_pin calls cannot fail;
+ * false (nothing changed) on host allocation failure. CGRAPH_END reserves before publishing. */
+static bool rt_cgraph_reserve_pins(RtState *st, int gid, int extra) {
+    RtCudaGraph *cg = &st->cgraphs[gid];
+    if (extra <= 0) return true;
+    if (cg->n_pinned_pool > INT_MAX - extra) return false;
+    int want = cg->n_pinned_pool + extra;
+    if (want <= cg->cap_pinned_pool) return true;
+    int ncap = cg->cap_pinned_pool > 0 ? cg->cap_pinned_pool : 16;
+    while (ncap < want) ncap = ncap > INT_MAX / 2 ? want : ncap * 2;
+    CudaPoolEntry *np = (CudaPoolEntry *)realloc(cg->pinned_pool, (size_t)ncap * sizeof(CudaPoolEntry));
+    if (!np) return false;
+    cg->pinned_pool = np;
+    cg->cap_pinned_pool = ncap;
+    return true;
+}
+
+/* CR5-W1: last resort for a block that could not be pinned to the capturing graph (host OOM):
+ * keep it in cu_pool above the soft limit, which CGRAPH_END pins (or which outlives a discarded
+ * graph), exactly where an unpinned free of a capture allocation goes. A pre-capture block
+ * (fail_capture) also marks the capture failed so that graph is never published. With the
+ * table full too the block is quarantined (leaked) rather than ever being handed out again. */
+static void rt_cgraph_pin_fallback(RtState *st, CUdeviceptr p, size_t alloc_bytes, bool fail_capture) {
+    if (fail_capture) rt_cgraph_mark_failed(st);
+    if (st->cu_pool_len < RT_MAX_POOL) {
+        st->cu_pool[st->cu_pool_len].dev_ptr = p;
+        st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
+        st->cu_pool_len++;
+        st->cu_pool_bytes += alloc_bytes;
+    }
+}
+
 static uint64_t g_rt_cgraph_seq = 0;
 
 /* Records that graph h may reference block p (parked with another graph), growing owned[]. */
@@ -176,16 +208,16 @@ static bool rt_cgraph_park_free(RtState *st, CUdeviceptr p, size_t alloc_bytes) 
                 st->deferred_frees[st->n_deferred_frees].dev_ptr = p;
                 st->deferred_frees[st->n_deferred_frees].alloc_bytes = alloc_bytes;
                 st->n_deferred_frees++;
-            } else {
-                (void)rt_cgraph_pin(st, cap_gid, p, alloc_bytes);
+            } else if (!rt_cgraph_pin(st, cap_gid, p, alloc_bytes)) {
+                rt_cgraph_pin_fallback(st, p, alloc_bytes, true);
             }
             return true;
         }
-        if (st->cu_pool_len >= RT_MAX_POOL) {
-            (void)rt_cgraph_pin(st, cap_gid, p, alloc_bytes);
+        if (st->cu_pool_len >= rt_cu_pool_limit(st)) {
+            if (!rt_cgraph_pin(st, cap_gid, p, alloc_bytes)) rt_cgraph_pin_fallback(st, p, alloc_bytes, false);
             return true;
         }
-    } else if (st->cu.is_capturing && st->cu_pool_len >= RT_MAX_POOL) {
+    } else if (st->cu.is_capturing && st->cu_pool_len >= rt_cu_pool_limit(st)) {
         /* Only a failing op frees during a plan's own capture, and the plan ends the capture at
          * its first failure, so a handful of entries suffices; the list cannot fill up there. */
         if (st->n_deferred_frees < RT_MAX_DEFERRED_FREES) {
@@ -249,16 +281,18 @@ static void rt_cgraph_release_pinned_pool(RtState *st, int gid) {
             if (h != gid && st->cgraphs[h].in_use && rt_cgraph_take_owned(&st->cgraphs[h], e.dev_ptr)) holder = h;
         }
         if (holder) {
+            /* holder's graph may replay into the block: on a failed pin it is leaked, never pooled. */
             (void)rt_cgraph_pin(st, holder, e.dev_ptr, e.alloc_bytes);
             continue;
         }
-        if (st->cu_pool_len < RT_MAX_POOL &&
+        if (st->cu_pool_len < rt_cu_pool_limit(st) &&
             (st->cu.is_capturing || (st->cu_pool_bytes <= limit && e.alloc_bytes <= limit - st->cu_pool_bytes))) {
             st->cu_pool[st->cu_pool_len++] = e;
             st->cu_pool_bytes += e.alloc_bytes;
         } else if (st->cu.is_capturing && st->cu.capturing_gid != gid &&
                    st->cu.capturing_gid > 0 && st->cu.capturing_gid < RT_MAX_CGRAPHS) {
-            (void)rt_cgraph_pin(st, st->cu.capturing_gid, e.dev_ptr, e.alloc_bytes);
+            if (!rt_cgraph_pin(st, st->cu.capturing_gid, e.dev_ptr, e.alloc_bytes))
+                rt_cgraph_pin_fallback(st, e.dev_ptr, e.alloc_bytes, false);
         } else if (st->cu.cuMemFree_v2) {
             (void)st->cu.cuMemFree_v2(e.dev_ptr);
         }
@@ -382,6 +416,17 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
         (void)rt_cgraph_discard(st, slot);
         rt_cgraph_drain_deferred_frees(st, 0);
         rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "discarded incomplete CUDA Graph capture");
+        return -1;
+    }
+    /* CR5-W1: every pool entry and deferred free is pinned to the graph below; reserve that room
+     * before publishing anything, so a host OOM discards the graph with the pool still intact
+     * instead of dropping a block the published graph replays into. */
+    if (st->cu_pool_len > INT_MAX - st->n_deferred_frees ||
+        !rt_cgraph_reserve_pins(st, slot, st->cu_pool_len + st->n_deferred_frees)) {
+        (void)st->cu.cuGraphDestroy(graph);
+        (void)rt_cgraph_discard(st, slot);
+        rt_cgraph_drain_deferred_frees(st, 0);
+        rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM", "cannot reserve CUDA Graph pin list");
         return -1;
     }
 
