@@ -2004,7 +2004,7 @@ inductive RangeOutcome where
 deriving DecidableEq
 
 /-- RFC 9110 14.1.2 resolution; a syntactically invalid `a > b` spec is ignored (full 200 response), and so is a
-    non-zero suffix of an empty representation: satisfiable by 14.1.1, yet no 206 `Content-Range` can express it. -/
+    non-zero suffix of an empty representation: satisfiable by 14.1.2, yet no 206 `Content-Range` can express it (14.2). -/
 def resolveRange (total : Nat) : RangeSpec → RangeOutcome
   | .fromTo a b =>
     if b < a then .full

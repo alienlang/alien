@@ -1396,16 +1396,23 @@
   (cons
     '(routine "rt_w1s_argv_build" ((argv val) (stk i64)) -> (i64)
       ;; Validate argv (a proper list of NUL-free strings) and return its NULL-terminated char*[]: in the caller's
-      ;; 2064-byte stk for up to 256 entries, else in a fresh GC string, so the kernel alone judges the size (E2BIG
-      ;; fails execve: exit 127). More than 1048576 entries (8 MiB of pointers; Linux 4.13+ caps argv plus envp at
-      ;; 6 MiB, macOS at 1 MiB) raise rt_d_w1s_argv_big. The entries point into the strings: the caller must not
-      ;; reach a safepoint before execve or posix_spawn has consumed them.
+      ;; 2064-byte stk for up to 256 entries, else in a fresh GC string, so the kernel judges any size it could
+      ;; accept (E2BIG fails execve: exit 127). More than 1048576 entries (8 MiB of pointers) raise rt_d_w1s_argv_big
+      ;; and strings over 16 MiB in total, NULs included, raise rt_d_w1s_argv_bytes: Linux 4.13+ caps argv plus envp
+      ;; at 6 MiB and macOS at 1 MiB, and the ACR detach copies the strings, so a list repeating one big string must
+      ;; fail fast and alike there. The entries point into the strings: the caller must not reach a safepoint before
+      ;; execve or posix_spawn has consumed them.
       (let ((cur val argv)
-            (argc i64 0))
+            (argc i64 0)
+            (tot i64 0))
         (while (== (and (val->i64 cur) 7) 1)
           (if (>= argc 1048576)
             (progn (call-void "rt_fatal_str" (data "rt_d_w1s_argv_big")) (ret 0)))
-          (call-void "rt_w1s_str_check_no_nul" (load val (i64->ptr (- (val->i64 cur) 1)) 8))
+          (let ((elem val (load val (i64->ptr (- (val->i64 cur) 1)) 8)))
+            (call-void "rt_w1s_str_check_no_nul" elem)
+            (set! tot (+ (+ tot (load i64 (i64->ptr (- (val->i64 elem) 2)) 8)) 1))
+            (if (> tot 16777216)
+              (progn (call-void "rt_fatal_str" (data "rt_d_w1s_argv_bytes")) (ret 0))))
           (set! argc (+ argc 1))
           (set! cur (load val (i64->ptr (- (val->i64 cur) 1)) 16)))
         (if (!= (val->i64 cur) 7)

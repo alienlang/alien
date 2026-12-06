@@ -112,6 +112,14 @@
                  (unquote-param-loop s (fx+ i 2) n (strbuf-push-byte! sb nb))))))
           (t (unquote-param-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 
+  ;; True iff every byte of s[i..n) is an RFC 9110 tchar. Unlike wt/valid-header-name-p it has no 256-byte cap: a token
+  ;; value has none, and an RFC 8187 filename*=UTF-8''... token percent-encodes each non-ASCII byte as three.
+  (def- token-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (wt/ascii-tchar-p (byte s i))) nil)
+      (t (token-loop s (fx+ i 1) n))))
+
   ;; Parse a single parameter value (either quoted "..." or unquoted token without spaces/quotes/controls).
   (def- parse-param-val ((raw str)) -> (? str)
     (let* ((v (wt/trim-ows raw))
@@ -119,14 +127,15 @@
       (cond
         ((fx= n 0) nil)
         ((fx= (byte v 0) 34) (unquote-param-loop v 1 n (strbuf-new n)))
-        ((wt/valid-header-name-p v) v)
+        ((token-loop v 0 n) v)
         (t nil))))
 
   ;; Index of the first ';' at or after pos outside a quoted-string (inside one, a backslash escapes the next byte),
-  ;; or n. A quoted value such as filename="a;b.txt" may contain ';', so parameters split here, not at every ';'.
+  ;; n when none follows, or -1 when a quoted-string is still open at n. A quoted value such as filename="a;b.txt" may
+  ;; contain ';', so parameters split here, not at every ';'.
   (def- param-end ((s str) (pos i64) (n i64) (in-q bool)) -> i64
     (if (fx>= pos n)
-      n
+      (if in-q -1 n)
       (let ((b (byte s pos)))
         (cond
           (in-q
@@ -138,29 +147,46 @@
           ((fx= b 34) (param-end s (fx+ pos 1) n t))
           (t (param-end s (fx+ pos 1) n nil))))))
 
-  ;; Scan semicolon-delimited Content-Type parameters for a single valid boundary= value.
+  ;; Parse the parameter at s[pos..) of header hdr: Ok (end . nil) when it is empty, else Ok (end . (k . v)) with k its
+  ;; lowercase name and v its unquoted value, nil when that is neither a token nor a quoted-string; end indexes the ';'
+  ;; after it, or n. An unterminated quoted-string or a name that is not a token is a 400. Callers check every
+  ;; parameter, known or not: skipping a malformed one let an unclosed or mid-token quote hide a later boundary= or
+  ;; filename= from this parser while a ';'-splitting proxy still saw it.
+  (def- next-param ((s str) (pos i64) (n i64) (hdr str)) -> (res/Result (pair i64 (? (pair str (? str)))) MultipartErr)
+    (let ((end (param-end s pos n nil)))
+      (if (fx< end 0)
+        (err-400 (cat "multipart: unterminated quoted-string in " hdr " parameter"))
+        (let* ((seg (wt/trim-ows (sub s pos end)))
+               (eq0 (bytes-find-byte seg 0 61))
+               (k (if (fx> eq0 0) (wt/ascii-lower (wt/trim-ows (sub seg 0 eq0))) "")))
+          (cond
+            ((fx= (len seg) 0) (res/Ok (cons end nil)))
+            ((not (wt/valid-header-name-p k)) (err-400 (cat "multipart: malformed " hdr " parameter")))
+            (t (res/Ok (cons end (cons k (parse-param-val (sub seg (fx+ eq0 1) (len seg))))))))))))
+
+  ;; Scan semicolon-delimited Content-Type parameters for a single valid boundary= value; every other parameter must
+  ;; still be well formed.
   (def- scan-boundary-params ((s str) (pos i64) (n i64) (found (? str))) -> (res/Result str MultipartErr)
     (if (fx>= pos n)
       (if (null found)
         (err-400 "multipart: missing boundary parameter")
         (res/Ok found))
-      (let* ((end (param-end s pos n nil))
-             (seg (wt/trim-ows (sub s pos end))))
-        (if (fx= (len seg) 0)
-          (scan-boundary-params s (fx+ end 1) n found)
-          (let ((eq0 (bytes-find-byte seg 0 61)))
-            (if (fx<= eq0 0)
-              (err-400 "multipart: malformed Content-Type parameter")
-              (let ((k (wt/ascii-lower (wt/trim-ows (sub seg 0 eq0))))
-                    (vr (sub seg (fx+ eq0 1) (len seg))))
-                (if (equal k "boundary")
-                  (if (not (null found))
-                    (err-400 "multipart: duplicate boundary parameter")
-                    (let ((bv (parse-param-val vr)))
-                      (if (or (null bv) (not (valid-boundary-p bv)))
-                        (err-400 "multipart: invalid boundary value")
-                        (scan-boundary-params s (fx+ end 1) n bv))))
-                  (scan-boundary-params s (fx+ end 1) n found)))))))))
+      (match (next-param s pos n "Content-Type")
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (let ((nxt (fx+ (car p) 1))
+               (kv (cdr p)))
+           (if (null kv)
+             (scan-boundary-params s nxt n found)
+             (let ((v (cdr kv)))
+               (cond
+                 ((not (equal (car kv) "boundary"))
+                  (if (null v)
+                    (err-400 "multipart: malformed Content-Type parameter")
+                    (scan-boundary-params s nxt n found)))
+                 ((not (null found)) (err-400 "multipart: duplicate boundary parameter"))
+                 ((or (null v) (not (valid-boundary-p v))) (err-400 "multipart: invalid boundary value"))
+                 (t (scan-boundary-params s nxt n v))))))))))
 
   ;; Strictly parse Content-Type: multipart/form-data; boundary=... per RFC 7578 / RFC 2046.
   (def multipart-extract-boundary ((content-type str)) -> (res/Result str MultipartErr)
@@ -290,39 +316,36 @@
         t
         (ct-allowed-loop (base-media-type ct) allow))))
 
-  ;; Parse Content-Disposition parameters returning (pair name filename), rejecting duplicate name/filename parameters.
+  ;; Parse Content-Disposition parameters returning (pair name filename), rejecting duplicate name/filename parameters
+  ;; and any malformed parameter, known or not.
   (def- scan-disp-params ((s str) (pos i64) (n i64) (nm (? str)) (fn (? str))) -> (res/Result (pair str str) MultipartErr)
     (if (fx>= pos n)
       (if (or (null nm) (fx= (len nm) 0))
         (err-400 "multipart: Content-Disposition missing name parameter")
         (res/Ok (cons nm (if (null fn) "" fn))))
-      (let* ((end (param-end s pos n nil))
-             (seg (wt/trim-ows (sub s pos end))))
-        (if (fx= (len seg) 0)
-          (scan-disp-params s (fx+ end 1) n nm fn)
-          (let ((eq0 (bytes-find-byte seg 0 61)))
-            (if (fx<= eq0 0)
-              (err-400 "multipart: malformed Content-Disposition parameter")
-              (let ((k (wt/ascii-lower (wt/trim-ows (sub seg 0 eq0))))
-                    (vr (sub seg (fx+ eq0 1) (len seg))))
-                (cond
-                  ((equal k "name")
-                   (if (not (null nm))
-                     (err-400 "multipart: duplicate Content-Disposition name parameter")
-                     (let ((v (parse-param-val vr)))
-                       (if (null v)
-                         (err-400 "multipart: invalid Content-Disposition name")
-                         (scan-disp-params s (fx+ end 1) n v fn)))))
-                  ((equal k "filename")
-                   (if (not (null fn))
-                     (err-400 "multipart: duplicate Content-Disposition filename parameter")
-                     (let ((v (parse-param-val vr)))
-                       (if (null v)
-                         (err-400 "multipart: invalid Content-Disposition filename")
-                         (let* ((san (upload-sanitize-filename v 128))
-                                (eff-fn (if (and (fx> (len v) 0) (fx= (len san) 0)) "unnamed" san)))
-                           (scan-disp-params s (fx+ end 1) n nm eff-fn))))))
-                  (t (scan-disp-params s (fx+ end 1) n nm fn))))))))))
+      (match (next-param s pos n "Content-Disposition")
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (let ((nxt (fx+ (car p) 1))
+               (kv (cdr p)))
+           (if (null kv)
+             (scan-disp-params s nxt n nm fn)
+             (let ((k (car kv))
+                   (v (cdr kv)))
+               (cond
+                 ((equal k "name")
+                  (cond
+                    ((not (null nm)) (err-400 "multipart: duplicate Content-Disposition name parameter"))
+                    ((null v) (err-400 "multipart: invalid Content-Disposition name"))
+                    (t (scan-disp-params s nxt n v fn))))
+                 ((equal k "filename")
+                  (cond
+                    ((not (null fn)) (err-400 "multipart: duplicate Content-Disposition filename parameter"))
+                    ((null v) (err-400 "multipart: invalid Content-Disposition filename"))
+                    (t (let ((san (upload-sanitize-filename v 128)))
+                         (scan-disp-params s nxt n nm (if (and (fx> (len v) 0) (fx= (len san) 0)) "unnamed" san))))))
+                 ((null v) (err-400 "multipart: malformed Content-Disposition parameter"))
+                 (t (scan-disp-params s nxt n nm fn))))))))))
 
   ;; Parse Content-Disposition header value requiring form-data disposition and a non-empty name.
   (def- parse-content-disposition ((val str)) -> (res/Result (pair str str) MultipartErr)
