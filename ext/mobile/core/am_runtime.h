@@ -86,6 +86,7 @@ AmApp *am_app_create_in_buffer(uint32_t host_policy_mask, void *buf, size_t len)
 /* compatibility. Hosts that know their app is a simple control surface or   */
 /* a virtualized feed can size the slab explicitly via AmSlabConfig:         */
 /*                                                                           */
+/*   AM_SLAB_WIDGET  <=512 KiB widgets, App Clips, and wasm32 embeds        */
 /*   AM_SLAB_COMPACT  <4 MiB   simple apps (counter, forms, small dialogs)   */
 /*   AM_SLAB_FEED     <8 MiB   virtualized feeds up to 16,777,216 rows       */
 /*   AM_SLAB_MAX     ~114 MiB  worst-case (identical to am_app_required_bytes) */
@@ -115,6 +116,7 @@ typedef struct {
 } AmSlabConfig;
 
 /* Preset tiers. AM_SLAB_MAX is identical to the historical worst-case. */
+extern const AmSlabConfig AM_SLAB_WIDGET;
 extern const AmSlabConfig AM_SLAB_COMPACT;
 extern const AmSlabConfig AM_SLAB_FEED;
 extern const AmSlabConfig AM_SLAB_MAX;
