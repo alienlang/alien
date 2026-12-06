@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "rt_device_abi.h"
+#include "rt_fp8.h"
 #include "rt_ptx_entry.h"
 
 #define CUDA_ERROR_INVALID_VALUE 1
@@ -534,7 +535,9 @@ static void mock_exec_pr_tbe_fwd(const MockGraphNode *n, int quant) {
             int64_t row = rb + ix;
             for (int64_t d = 0; d < D; ++d) {
                 float v;
-                if (quant) {
+                if (bits == RT_TBE_FP8) {
+                    v = rt_fp8_decode(((const uint8_t *)w)[row * qstride + d]) * qp[row];
+                } else if (quant) {
                     const uint8_t *qr = (const uint8_t *)w + row * qstride;
                     uint32_t q = bits == 8 ? qr[d] : (uint32_t)((qr[d >> 1] >> ((d & 1) * 4)) & 15u);
                     float sc = qp[2 * row], bi = qp[2 * row + 1];
@@ -968,6 +971,24 @@ static void mock_exec_topk_f32(const MockGraphNode *n) {
 }
 /* CR3-W1 end */
 
+/* Runs the FP8 QGEMM launch against host buffers owned by the mock driver. */
+static void mock_exec_fp8_qgemm(const MockGraphNode *n) {
+    const void *a = (const void *)(uintptr_t)n->params[0];
+    const uint8_t *w = (const uint8_t *)(uintptr_t)n->params[1];
+    const float *sc = (const float *)(uintptr_t)n->params[2];
+    float *c = (float *)(uintptr_t)n->params[3];
+    int64_t M = mock_read_s64(n->params[4]), N = mock_read_s64(n->params[5]), K = mock_read_s64(n->params[6]);
+    int wdt = mock_read_s32(n->params[8]);
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t col = 0; col < N; ++col) {
+            float d = 0.0f;
+            for (int64_t k = 0; k < K; ++k)
+                d = fmaf(mock_pr_load_w(a, wdt, m * K + k), rt_fp8_decode(w[col * K + k]) * sc[col], d);
+            c[m * N + col] = d;
+        }
+    }
+}
+
 static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n) {
     if (!func) return;
     const char *name = func->name;
@@ -983,6 +1004,7 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
     /* CR2-W3 begin */
     else if (strcmp(name, "alien_pr_tbe_fwd") == 0) mock_exec_pr_tbe_fwd(n, 0);
     else if (strcmp(name, "alien_pr_tbe_quant_fwd") == 0) mock_exec_pr_tbe_fwd(n, 1);
+    else if (strcmp(name, "alien_fp8_qgemm") == 0) mock_exec_fp8_qgemm(n);
     else if (strcmp(name, "alien_pr_tbe_insert") == 0) mock_exec_pr_tbe_insert(n);
     else if (strcmp(name, "alien_pr_tbe_assign") == 0) mock_exec_pr_tbe_assign(n);
     else if (strcmp(name, "alien_pr_tbe_accum") == 0) mock_exec_pr_tbe_accum(n);
@@ -1018,6 +1040,7 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     /* CR2-W3 begin */
     static const int PR_FWD[16] = {8,8,8,8,8,8, 8,8,8,8,8, 4,4,4,4,4};
     static const int PR_QFWD[18] = {8,8,8,8,8,8,8, 8,8,8,8,8,8, 4,4,4,4,4};
+    static const int FP8_GEMM[10] = {8,8,8,8,8,8,8,8,4,8};
     static const int PR_INS[12] = {8,8,8,8, 8,8,8,8,8, 4,4,4};
     static const int PR_ASG[7] = {8,8,8,8, 8,8, 8};
     static const int PR_ACC[18] = {8,8,8,8,8,8,8,8, 8,8,8,8,8,8, 4,4,4,4};
@@ -1043,6 +1066,7 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
     /* CR2-W3 begin */
     else if (strcmp(name, "alien_pr_tbe_fwd") == 0) { src = PR_FWD; n = 16; }
     else if (strcmp(name, "alien_pr_tbe_quant_fwd") == 0) { src = PR_QFWD; n = 18; }
+    else if (strcmp(name, "alien_fp8_qgemm") == 0) { src = FP8_GEMM; n = 10; }
     else if (strcmp(name, "alien_pr_tbe_insert") == 0) { src = PR_INS; n = 12; }
     else if (strcmp(name, "alien_pr_tbe_assign") == 0) { src = PR_ASG; n = 7; }
     else if (strcmp(name, "alien_pr_tbe_accum") == 0) { src = PR_ACC; n = 18; }
