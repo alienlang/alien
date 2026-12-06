@@ -593,6 +593,7 @@ make check        # Full gate: test + examples + formal proof verification
 | **[Alien-ML User Guide](docs/ML-GUIDE.md)** | Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP distributed training, quantized LLM serving, and 158 proofs |
 | **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md)** | Columnar lakehouse (`lib/exp/dw/`): `ALNDW1` storage, staged & vectorized queries, SQL-99 frontend, Zero-ETL AlienDB/Alien-ML bridges, and 43 proofs |
 | **[Verification & Security](docs/verification-and-security.md)** | Plain-English guide to formal verification, real bugs caught, `--verify-native`, Lean 4 extraction, E-graph `--opt`, capabilities, and W^X / `seccomp-bpf` sandboxes |
+| **[Cryptography](docs/CRYPTOGRAPHY.md)** | Zero-dependency crypto stack (`exp.crypto`, TLS 1.3, X.509, SCRAM-SHA-256), RFC enforcement, constant-time assurance matrix, and explicit security disclaimers |
 | **[Multi-Target & C-ABI](docs/MULTI-TARGET.md)** | All 10 native & WebAssembly targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and Android AARs |
 | **[Concurrency & ACR](docs/concurrency-guide.md)** | Pure fork-join (`par-let`, `pmap`, `pfold`), stock OS-thread actors, and `--acr` M:N green actors ([ACR Reference](docs/ACR.md)) |
 | **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint charts & tables |
