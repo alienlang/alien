@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 88 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -73,25 +73,26 @@ fn xar_kt_emit_pass(mode: String, lvl: i64) -> String {
     }
 }
 
-/// Format a single Kotlin local `val` binding line, emitting a bare expression for `_` discards.
+/// Format a single Kotlin local `val` or mutable `var` binding line, emitting a bare expression for `_` discards.
 // local
-fn xar_kt_emit_let_line(nm: String, rstr: String, ty_s: Val, is_u: bool, pad: String) -> String {
+fn xar_kt_emit_let_line(nm: String, rstr: String, ty_s: Val, is_mut: bool, is_u: bool, pad: String) -> String {
     let r2 = xar_indent_cont(rstr, pad);
+    let kw = (if al_truthy(&(is_mut)) { "var " } else { "val " });
     let ucmt = (if al_truthy(&(is_u)) { " // !unique" } else { "" });
     if (nm == "_") {
         concat(pad, r2, ucmt, "\n")
     } else if (!ty_s.is_none()) {
-        concat(pad, "val ", nm, ": ", ty_s, " = ", r2, ucmt, "\n")
+        concat(pad, kw, nm, ": ", ty_s, " = ", r2, ucmt, "\n")
     } else {
-        concat(pad, "val ", nm, " = ", r2, ucmt, "\n")
+        concat(pad, kw, nm, " = ", r2, ucmt, "\n")
     }
 }
 
 /// Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Kotlin names.
 // local
-fn xar_kt_let_prep_loop(bnds: Val, outer_env: Val, env: Val, stbl: Val, acc: Val) -> Val {
+fn xar_kt_let_prep_loop(bnds: Val, body: Val, outer_env: Val, env: Val, stbl: Val, acc: Val) -> Val {
     if bnds.is_none() {
-        (reverse(acc), env)
+        (reverse(acc), env, stbl)
     } else {
         let b = head(bnds);
         let lhs = (if pairp(b) { head(b) } else { b });
@@ -104,28 +105,39 @@ fn xar_kt_let_prep_loop(bnds: Val, outer_env: Val, env: Val, stbl: Val, acc: Val
         } else {
             None
         };
+        let is_mut = xar_sk_sym_mut_p(sym_2, body, "__kt_muts", stbl);
         let is_u = (if al_truthy(&(has_ty)) { xar_ty_is_unique_p(ty) } else { None });
-        xar_kt_let_prep_loop(tail(bnds), outer_env, env2, stbl, cons(vec![nm, rstr, ty_s, is_u], acc))
+        let is_str = if (!(nm == "_")) {
+            if stringp(ty_s) {
+                xar_kt_is_string_ty_p(ty_s)
+            } else {
+                xar_kt_str_expr_p(rhs, outer_env, stbl)
+            }
+        } else {
+            None
+        };
+        let stbl2 = (if al_truthy(&(is_str)) { xar_kt_put_in(stbl, "__kt_lstrs", nm, true) } else { stbl });
+        xar_kt_let_prep_loop(tail(bnds), body, outer_env, env2, stbl2, cons(vec![nm, rstr, ty_s, is_mut, is_u], acc))
     }
 }
 
-/// Emit prepared Kotlin `val` declarations at the requested indentation level.
+/// Emit prepared Kotlin `val`/`var` declarations at the requested indentation level.
 // local
 fn xar_kt_emit_let_bnds(pbnds: Val, lvl: i64, acc: Val) -> String {
     if pbnds.is_none() {
         bytes_concat(reverse(acc))
     } else {
         let b = head(pbnds);
-        let line = xar_kt_emit_let_line(al_at(b, 0), al_at(b, 1), al_at(b, 2), al_at(b, 3), xar_kt_indent(lvl));
+        let line = xar_kt_emit_let_line(al_at(b, 0), al_at(b, 1), al_at(b, 2), al_at(b, 3), al_at(b, 4), xar_kt_indent(lvl));
         xar_kt_emit_let_bnds(tail(pbnds), lvl, cons(line, acc))
     }
 }
 
-/// Emit sequential `let*` bindings in Kotlin, extending lexical scope after each binding.
+/// Emit sequential `let*` bindings in Kotlin, extending lexical scope and string-type tracking after each binding.
 // local
-fn xar_kt_letstar_emit_loop(bnds: Val, lvl: i64, env: Val, stbl: Val, acc: Val) -> Val {
+fn xar_kt_letstar_emit_loop(bnds: Val, body: Val, lvl: i64, env: Val, stbl: Val, acc: Val) -> Val {
     if bnds.is_none() {
-        (env, bytes_concat(reverse(acc)))
+        (env, stbl, bytes_concat(reverse(acc)))
     } else {
         let b = head(bnds);
         let lhs = (if pairp(b) { head(b) } else { b });
@@ -133,10 +145,32 @@ fn xar_kt_letstar_emit_loop(bnds: Val, lvl: i64, env: Val, stbl: Val, acc: Val) 
         let rstr = xar_kt_render_expr(rhs, env, stbl);
         let (sym_2, has_ty, ty) = xar_split_let_lhs(lhs);
         let ty_s = (if al_truthy(&(has_ty)) { xar_kt_render_type(ty, xar_env_kw(env), env, stbl) } else { None });
+        let is_mut = xar_sk_sym_mut_p(sym_2, cons(tail(bnds), body), "__kt_muts", stbl);
         let is_u = (if al_truthy(&(has_ty)) { xar_ty_is_unique_p(ty) } else { None });
         let (nm, env2) = xar_kt_env_alloc_wild(sym_2, env);
-        let line = xar_kt_emit_let_line(nm, rstr, ty_s, is_u, xar_kt_indent(lvl));
-        xar_kt_letstar_emit_loop(tail(bnds), lvl, env2, stbl, cons(line, acc))
+        let is_str = if (!(nm == "_")) {
+            (if stringp(ty_s) { xar_kt_is_string_ty_p(ty_s) } else { xar_kt_str_expr_p(rhs, env, stbl) })
+        } else {
+            None
+        };
+        let stbl2 = (if al_truthy(&(is_str)) { xar_kt_put_in(stbl, "__kt_lstrs", nm, true) } else { stbl });
+        let line = xar_kt_emit_let_line(nm, rstr, ty_s, is_mut, is_u, xar_kt_indent(lvl));
+        xar_kt_letstar_emit_loop(tail(bnds), body, lvl, env2, stbl2, cons(line, acc))
+    }
+}
+
+/// Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+// local
+fn xar_kt_mvlet_any_mut_p(vars: Val, body: Val, stbl: Val) -> bool {
+    if vars.is_none() {
+        None
+    } else {
+        let (sym_2, _ht, _ty) = xar_split_let_lhs(head(vars));
+        if al_truthy(&(xar_sk_sym_mut_p(sym_2, body, "__kt_muts", stbl))) {
+            true
+        } else {
+            xar_kt_mvlet_any_mut_p(tail(vars), body, stbl)
+        }
     }
 }
 
@@ -152,17 +186,18 @@ fn xar_kt_mvlet_bind_loop(vars: Val, env: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit a Kotlin destructuring `val (a, b) = ...` declaration for `mv-let`/`bind`.
+/// Emit a Kotlin destructuring `val (a, b) = ...` (or `var` when mutated) declaration for `mv-let`/`bind`.
 // local
-fn xar_kt_emit_mvlet(vars: Val, prod: Val, lvl: i64, env: Val, stbl: Val) -> Val {
+fn xar_kt_emit_mvlet(vars: Val, prod: Val, body: Val, lvl: i64, env: Val, stbl: Val) -> Val {
     let pad = xar_kt_indent(lvl);
     if (vars.is_none() || (!al_truthy(&(xar_proper_list_p(vars))))) {
         (env, xar_kt_emit_ret_str(xar_kt_render_expr(prod, env, stbl), "void", lvl))
     } else {
         let (nms, env2) = xar_kt_mvlet_bind_loop(vars, env, None);
         let rhs = xar_indent_cont(xar_kt_render_expr(prod, env, stbl), pad);
+        let kw = (if al_truthy(&(xar_kt_mvlet_any_mut_p(vars, body, stbl))) { "var " } else { "val " });
         let lhs = (if tail(nms).is_none() { head(nms) } else { concat("(", string_join(nms, ", "), ")") });
-        (env2, concat(pad, "val ", lhs, " = ", rhs, "\n"))
+        (env2, concat(pad, kw, lhs, " = ", rhs, "\n"))
     }
 }
 
@@ -286,7 +321,6 @@ fn xar_kt_render_case_stmt(key: Val, clauses: Val, mode: String, lvl: i64, env: 
     concat(pad, "when (", kstr, ") {\n", xar_kt_render_case_clauses(clauses, mode, al_wrap((lvl + 1)), env, stbl, None, None), pad, "}\n")
 }
 
-/// Check whether a single pattern can be used directly as a Kotlin `when (expr)` subject branch (no nested conditions).
 /// Test whether a pattern symbol is a plain variable/wildcard binder (not `nil`, `t`, or an ADT constructor).
 // local
 fn xar_kt_plain_var_pat_p(p: Val, env: Val, stbl: Val) -> bool {
@@ -327,6 +361,47 @@ fn xar_kt_when_subj_pat_p(pat: Val, env: Val, stbl: Val) -> bool {
     }
 }
 
+/// Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+// local
+fn xar_kt_collect_pat_adt(pat: Val, env: Val, stbl: Val, owner_key: Val, seen: Val) -> Val {
+    if (pairp(pat) && symbolp(head(pat)) && al_eq(head(pat), sym("or"))) {
+        xar_kt_collect_pat_adt_list(tail(pat), env, stbl, owner_key, seen)
+    } else {
+        let vraw = (if symbolp(pat) { pat.to_string() } else { (if (pairp(pat) &&
+            symbolp(head(pat)) &&
+            al_truthy(&(xar_all_p(
+                tail(pat),
+                (|a| {
+                    xar_kt_plain_var_pat_p(a, env, stbl)
+                })
+            )))) { head(pat).to_string() } else { None }) });
+        let vinfo = (if vraw.is_none() { None } else { xar_kt_prescan_lookup("__kt_adts", vraw, env, stbl) });
+        if vinfo.is_none() {
+            (owner_key, seen)
+        } else {
+            let ok2 = (if owner_key.is_none() { al_at(vinfo, 6) } else { owner_key });
+            if (!(ok2 == al_at(vinfo, 6))) {
+                (owner_key, seen)
+            } else {
+                let (_tm, mem) = xar_resolve_mod_sym(vraw, None, env, stbl);
+                let bare = (if mem.is_none() { vraw } else { mem });
+                (ok2, map_put(seen, string_downcase(bare), true))
+            }
+        }
+    }
+}
+
+/// Fold `xar-kt-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+// local
+fn xar_kt_collect_pat_adt_list(pats: Val, env: Val, stbl: Val, owner_key: Val, seen: Val) -> Val {
+    if pats.is_none() {
+        (owner_key, seen)
+    } else {
+        let (ok2, seen2) = xar_kt_collect_pat_adt(head(pats), env, stbl, owner_key, seen);
+        xar_kt_collect_pat_adt_list(tail(pats), env, stbl, ok2, seen2)
+    }
+}
+
 /// Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 // local
 fn xar_kt_collect_adt_covered(clauses: Val, env: Val, stbl: Val, owner_key: Val, seen: Val) -> Val {
@@ -338,21 +413,11 @@ fn xar_kt_collect_adt_covered(clauses: Val, env: Val, stbl: Val, owner_key: Val,
             xar_kt_collect_adt_covered(tail(clauses), env, stbl, owner_key, seen)
         } else {
             let (pat, has_g, _g, _b) = xar_split_match_clause(cl);
-            let vraw = (if ((!al_truthy(&(has_g))) && symbolp(pat)) { pat.to_string() } else { (if ((!al_truthy(&(has_g))) &&
-                pairp(pat) &&
-                symbolp(head(pat)) &&
-                al_truthy(&(xar_all_p(
-                    tail(pat),
-                    (|a| {
-                        xar_kt_plain_var_pat_p(a, env, stbl)
-                    })
-                )))) { head(pat).to_string() } else { None }) });
-            let vinfo = (if vraw.is_none() { None } else { xar_kt_prescan_lookup("__kt_adts", vraw, env, stbl) });
-            if vinfo.is_none() {
+            if al_truthy(&(has_g)) {
                 xar_kt_collect_adt_covered(tail(clauses), env, stbl, owner_key, seen)
             } else {
-                let ok2 = (if owner_key.is_none() { al_at(vinfo, 6) } else { owner_key });
-                xar_kt_collect_adt_covered(tail(clauses), env, stbl, ok2, map_put(seen, string_downcase(vraw), true))
+                let (ok2, seen2) = xar_kt_collect_pat_adt(pat, env, stbl, owner_key, seen);
+                xar_kt_collect_adt_covered(tail(clauses), env, stbl, ok2, seen2)
             }
         }
     }
@@ -379,17 +444,15 @@ fn xar_kt_adt_exhaustive_p(clauses: Val, env: Val, stbl: Val) -> bool {
     }
 }
 
-/// Extract a deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
+/// Extract a canonical deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
 // local
 fn xar_kt_pat_head_key(pat: Val, env: Val, stbl: Val) -> Val {
-    if (symbolp(pat) && (!(xar_kt_prescan_lookup("__kt_adts", pat.to_string(), env, stbl)).is_none())) {
-        concat("adt:", string_downcase(pat.to_string()))
-    } else if (pairp(pat) &&
-        symbolp(head(pat)) &&
-        (!(xar_kt_prescan_lookup("__kt_adts", head(pat).to_string(), env, stbl)).is_none())) {
-        concat("adt:", string_downcase(head(pat).to_string()))
-    } else {
+    let vraw = (if symbolp(pat) { pat.to_string() } else { (if (pairp(pat) && symbolp(head(pat))) { head(pat).to_string() } else { None }) });
+    let vinfo = (if vraw.is_none() { None } else { xar_kt_prescan_lookup("__kt_adts", vraw, env, stbl) });
+    if vinfo.is_none() {
         None
+    } else {
+        concat("adt:", al_at(vinfo, 6), ":", al_at(vinfo, 2))
     }
 }
 
@@ -738,9 +801,153 @@ fn xar_kt_render_match_when_clauses(scrut: String, clauses: Val, mode: String, l
     }
 }
 
+/// Check whether any pattern in `pats` binds a variable in Kotlin matching.
+// local
+fn xar_kt_pats_any_bind_p(pats: Val, env: Val, stbl: Val) -> bool {
+    if pats.is_none() {
+        None
+    } else if al_truthy(&(xar_kt_pat_has_bind_p(head(pats), env, stbl))) {
+        true
+    } else {
+        xar_kt_pats_any_bind_p(tail(pats), env, stbl)
+    }
+}
+
+/// Return true when a Kotlin match pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+// local
+fn xar_kt_pat_has_bind_p(pat: Val, env: Val, stbl: Val) -> bool {
+    if symbolp(pat) {
+        let nm = pat.to_string();
+        (
+            (!(nm == "_")) &&
+            (
+                (!(nm == "nil")) &&
+                ((!(nm == "t")) && (xar_kt_prescan_lookup("__kt_adts", nm, env, stbl)).is_none())
+            )
+        )
+    } else if (!pairp(pat)) {
+        None
+    } else if (symbolp(head(pat)) && al_eq(head(pat), sym("quote"))) {
+        None
+    } else {
+        xar_kt_pats_any_bind_p(tail(pat), env, stbl)
+    }
+}
+
+/// Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+// local
+fn xar_kt_rev_prepend(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xar_kt_rev_prepend(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Flatten expanded alternatives of a binding `(or ...)` pattern for Kotlin matching.
+// local
+fn xar_kt_expand_or_alts(alts: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if alts.is_none() {
+        reverse(acc)
+    } else {
+        xar_kt_expand_or_alts(tail(alts), env, stbl, xar_kt_rev_prepend(xar_kt_expand_binding_or_pat(head(alts), env, stbl), acc))
+    }
+}
+
+/// Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+// local
+fn xar_kt_pat_prod_one(h: Val, tail_combos: Val, acc: Val) -> Val {
+    if tail_combos.is_none() {
+        acc
+    } else {
+        xar_kt_pat_prod_one(h, tail(tail_combos), cons(cons(h, head(tail_combos)), acc))
+    }
+}
+
+/// Compute the Cartesian product of head pattern choices and tail argument combinations.
+// local
+fn xar_kt_pat_product(heads: Val, tail_combos: Val, acc: Val) -> Val {
+    if heads.is_none() {
+        reverse(acc)
+    } else {
+        xar_kt_pat_product(tail(heads), tail_combos, xar_kt_pat_prod_one(head(heads), tail_combos, acc))
+    }
+}
+
+/// Expand each sub-pattern of a compound pattern into argument-list combinations.
+// local
+fn xar_kt_expand_pat_args(args: Val, env: Val, stbl: Val) -> Val {
+    if args.is_none() {
+        vec![None]
+    } else {
+        let hs = xar_kt_expand_binding_or_pat(head(args), env, stbl);
+        let tcs = xar_kt_expand_pat_args(tail(args), env, stbl);
+        if (pairp(hs) && tail(hs).is_none() && pairp(tcs) && tail(tcs).is_none()) {
+            vec![cons(head(hs), head(tcs))]
+        } else {
+            xar_kt_pat_product(hs, tcs, None)
+        }
+    }
+}
+
+/// Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+// local
+fn xar_kt_expand_binding_or_pat(pat: Val, env: Val, stbl: Val) -> Val {
+    if ((!pairp(pat)) || (!symbolp(head(pat))) || al_eq(head(pat), sym("quote"))) {
+        vec![pat]
+    } else if al_eq(head(pat), sym("or")) {
+        if al_truthy(&(xar_kt_pats_any_bind_p(tail(pat), env, stbl))) {
+            xar_kt_expand_or_alts(tail(pat), env, stbl, None)
+        } else {
+            vec![pat]
+        }
+    } else if (!(al_truthy(&(xar_kt_pats_any_bind_p(tail(pat), env, stbl))))) {
+        vec![pat]
+    } else {
+        let combos = xar_kt_expand_pat_args(tail(pat), env, stbl);
+        if (pairp(combos) && tail(combos).is_none()) {
+            vec![pat]
+        } else {
+            xar_map_list(
+                combos,
+                (|as_| {
+                    cons(head(pat), as_)
+                })
+            )
+        }
+    }
+}
+
+/// Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+// local
+fn xar_kt_prepend_expanded(pats: Val, tail_2: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        acc
+    } else {
+        xar_kt_prepend_expanded(tail(pats), tail_2, cons(cons(head(pats), tail_2), acc))
+    }
+}
+
+/// Expand Kotlin match clauses containing binding `(or ...)` patterns into separate per-alternative clauses.
+// local
+fn xar_kt_expand_match_clauses(clauses: Val, env: Val, stbl: Val, acc: Val) -> Val {
+    if clauses.is_none() {
+        reverse(acc)
+    } else {
+        let cl = head(clauses);
+        if (!pairp(cl)) {
+            xar_kt_expand_match_clauses(tail(clauses), env, stbl, cons(cl, acc))
+        } else {
+            let pats = xar_kt_expand_binding_or_pat(head(cl), env, stbl);
+            xar_kt_expand_match_clauses(tail(clauses), env, stbl, xar_kt_prepend_expanded(pats, tail(cl), acc))
+        }
+    }
+}
+
 /// Render `(match scrut ...)` as Kotlin `when (scrut)` when unguarded/distinct or `when { ... }` otherwise.
 // local
-fn xar_kt_render_match_stmt(scrut: Val, clauses: Val, mode: String, lvl: i64, env: Val, stbl: Val) -> String {
+fn xar_kt_render_match_stmt(scrut: Val, raw_clauses: Val, mode: String, lvl: i64, env: Val, stbl: Val) -> String {
+    let clauses = xar_kt_expand_match_clauses(raw_clauses, env, stbl, None);
     let pad = xar_kt_indent(lvl);
     let sstr = xar_indent_cont(xar_kt_render_expr(scrut, env, stbl), pad);
     let is_adt = xar_match_adt_in_p(clauses, env, stbl);
@@ -821,10 +1028,10 @@ fn xar_kt_render_one_stmt(cur: Val, mode: String, lvl: i64, env: Val, stbl: Val,
                 if (!al_truthy(&(xar_proper_list_p(bnds)))) {
                     xar_kt_render_stmts(body, mode, lvl, env, stbl, acc)
                 } else {
-                    let (pbnds, env2) = xar_kt_let_prep_loop(bnds, env, env, stbl, None);
+                    let (pbnds, env2, stbl2) = xar_kt_let_prep_loop(bnds, body, env, env, stbl, None);
                     let cmt = (if (hn == "par-let") { concat(xar_kt_indent(lvl), "// par-let\n") } else { "" });
                     let bstr = concat(cmt, xar_kt_emit_let_bnds(pbnds, lvl, None));
-                    xar_kt_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
+                    xar_kt_render_stmts(body, mode, lvl, env2, stbl2, cons(bstr, acc))
                 }
             }
         } else if (hn == "let*") {
@@ -836,16 +1043,17 @@ fn xar_kt_render_one_stmt(cur: Val, mode: String, lvl: i64, env: Val, stbl: Val,
                 if (!al_truthy(&(xar_proper_list_p(bnds)))) {
                     xar_kt_render_stmts(body, mode, lvl, env, stbl, acc)
                 } else {
-                    let (env2, bstr) = xar_kt_letstar_emit_loop(bnds, lvl, env, stbl, None);
-                    xar_kt_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
+                    let (env2, stbl2, bstr) = xar_kt_letstar_emit_loop(bnds, body, lvl, env, stbl, None);
+                    xar_kt_render_stmts(body, mode, lvl, env2, stbl2, cons(bstr, acc))
                 }
             }
         } else if al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) {
             if (!(pairp(args) && pairp(tail(args)))) {
                 bytes_concat(reverse(cons(xar_kt_emit_pass(mode, lvl), acc)))
             } else {
-                let (env2, bstr) = xar_kt_emit_mvlet(head(args), head(tail(args)), lvl, env, stbl);
-                xar_kt_render_stmts((if tail(tail(args)).is_none() { vec![None] } else { tail(tail(args)) }), mode, lvl, env2, stbl, cons(bstr, acc))
+                let body = (if tail(tail(args)).is_none() { vec![None] } else { tail(tail(args)) });
+                let (env2, bstr) = xar_kt_emit_mvlet(head(args), head(tail(args)), body, lvl, env, stbl);
+                xar_kt_render_stmts(body, mode, lvl, env2, stbl, cons(bstr, acc))
             }
         } else if ((hn == "if") && (xar_proper_list_len(args) >= 2)) {
             let els = (if pairp(tail(tail(args))) { head(tail(tail(args))) } else { None });
@@ -1037,18 +1245,20 @@ fn xar_kt_render_fn_body(body: Val, ret_mode: String, ret_ann: String, lvl: i64,
     }
 }
 
-/// Record `Boolean`-typed Kotlin parameters in `stbl["__kt_lbools"]` so conditions test them directly without `!= null`.
-// local
-fn xar_kt_record_bool_params(pnames: Val, ptypes: Val, stbl: Val) -> Val {
+/// Record `Boolean` and `String`-typed Kotlin parameters in `stbl` so conditions and `len` lower natively.
+pub fn xar_kt_record_param_types(pnames: Val, ptypes: Val, stbl: Val) -> Val {
     if (pnames.is_none() || ptypes.is_none()) {
         stbl
     } else {
-        let s1 = if (head(ptypes) == "Boolean") {
-            xar_kt_put_in(stbl, "__kt_lbools", head(pnames), true)
+        let nm = head(pnames);
+        let ty = head(ptypes);
+        let s1 = (if (ty == "Boolean") { xar_kt_put_in(stbl, "__kt_lbools", nm, true) } else { stbl });
+        let s2 = if al_truthy(&(xar_kt_is_string_ty_p(ty))) {
+            xar_kt_put_in(s1, "__kt_lstrs", nm, true)
         } else {
-            stbl
+            s1
         };
-        xar_kt_record_bool_params(tail(pnames), tail(ptypes), s1)
+        xar_kt_record_param_types(tail(pnames), tail(ptypes), s2)
     }
 }
 
@@ -1081,7 +1291,8 @@ fn xar_kt_render_defun_env(form: Val, kind_tag: String, lvl: i64, env0: Val, stb
     (None, None, None)
 };
         let (pnames, ptypes, has_rest, param_reqs, uniq_ps, env1) = xar_kt_bind_params(params, (kind_tag == "macro"), env0, stbl_tp);
-        let stbl_fn = xar_kt_record_bool_params(pnames, ptypes, map_put(stbl_tp, "__kt_lbools", HashMap::new()));
+        let stbl_m = map_put(map_put(map_put(stbl_tp, "__kt_lbools", HashMap::new()), "__kt_lstrs", HashMap::new()), "__kt_muts", xar_sk_collect_muts(body, HashMap::new()));
+        let stbl_fn = xar_kt_record_param_types(pnames, ptypes, stbl_m);
         let reqs = xar_append_fast(param_reqs, reqs0);
         let ens = (if al_truthy(&(has_rpred)) { cons(rpred, ens0) } else { ens0 });
         let ret_ann = if al_truthy(&(has_ret)) {
@@ -1408,9 +1619,9 @@ fn xar_kt_render_top_form(f: Val, lvl: i64, env: Val, stbl: Val, annotate: Val, 
         } else if (hn == "export") {
             concat(pad, "// export: ", xar_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None), "\n\n")
         } else if (hn == "extern-c") {
-            xar_render_extern_c(f, env, "kotlin")
+            xar_kt_indent_block(xar_render_extern_c(f, env, "kotlin"), pad)
         } else if (hn == "export-c") {
-            xar_render_export_c(f, env, "kotlin")
+            xar_kt_indent_block(xar_render_export_c(f, env, "kotlin"), pad)
         } else if (hn == "import") {
             xar_kt_render_import(tail(f), lvl, stbl)
         } else if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
@@ -1500,13 +1711,40 @@ pub fn xar_kt_collect_field_names(fields: Val, kw: Val, acc: Val) -> Val {
     }
 }
 
-/// Register Kotlin `<struct>-<field>` accessors and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
+/// Check whether a raw Alien type expression denotes a `String` type (including refined `(str ...)` and `'sym`).
+// local
+fn xar_kt_alien_str_ty_p(ty: Val) -> bool {
+    if symbolp(ty) {
+        let (_b, nm) = xar_strip_bang(string_downcase(ty.to_string()));
+        (
+            (nm == "str") ||
+            ((nm == "string") || ((nm == "slice") || ((nm == "sym") || (nm == "symbol"))))
+        )
+    } else if al_truthy(&(xar_t12_sym_lit_p(ty))) {
+        true
+    } else if (pairp(ty) && symbolp(head(ty))) {
+        let hn = string_downcase(head(ty).to_string());
+        if ((hn == "str") || (hn == "string") || (hn == "slice") || (hn == "sym") || (hn == "symbol")) {
+            true
+        } else if ((hn == "?") && pairp(tail(ty))) {
+            xar_kt_alien_str_ty_p(head(tail(ty)))
+        } else if (hn == "or") {
+            (!xar_t12_sym_union_names(xar_flatten_or_args(tail(ty))).is_none())
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Register Kotlin `<struct>-<field>` accessors, string-field markers, and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
 // local
 fn xar_kt_prescan_struct_fields(mod_pfx: Val, slow: String, fields: Val, kw: Val, stbl: Val) -> Val {
     if (!pairp(fields)) {
         stbl
     } else {
-        let (fsym, _ht, _ty) = xar_split_typed_item(head(fields));
+        let (fsym, has_ty, ty) = xar_split_typed_item(head(fields));
         let flow = string_downcase(fsym.to_string());
         let fnm = xar_kt_field_ident(fsym.to_string(), kw);
         let akey = if mod_pfx.is_none() {
@@ -1521,7 +1759,12 @@ fn xar_kt_prescan_struct_fields(mod_pfx: Val, slow: String, fields: Val, kw: Val
         };
         let s1 = xar_kt_put_in(stbl, "__kt_accs", akey, fnm);
         let s2 = xar_kt_put_in(s1, "__kt_upds", ukey, fnm);
-        xar_kt_prescan_struct_fields(mod_pfx, slow, tail(fields), kw, s2)
+        let s3 = if (al_truthy(&(has_ty)) && al_truthy(&(xar_kt_alien_str_ty_p(ty)))) {
+            xar_kt_put_in(s2, "__kt_saccs", akey, true)
+        } else {
+            s2
+        };
+        xar_kt_prescan_struct_fields(mod_pfx, slow, tail(fields), kw, s3)
     }
 }
 
@@ -1552,7 +1795,35 @@ fn xar_kt_prescan_data_variants(vs: Val, mod_pfx: Val, tname: String, okey: Stri
     }
 }
 
-/// Prescan structs, ADTs, and `-> bool` functions across top-level and inline module forms.
+/// Register `-> bool` and `-> str` trait method signatures in `stbl` for Kotlin expression type tracking.
+// local
+fn xar_kt_prescan_trait_methods(ms: Val, mod_pfx: Val, stbl: Val) -> Val {
+    if ms.is_none() {
+        stbl
+    } else {
+        let (mraw, _ps, has_ret, ret) = xar_trait_method_parts(head(ms));
+        let mkey = if mod_pfx.is_none() {
+            string_downcase(mraw)
+        } else {
+            concat(mod_pfx, "/", string_downcase(mraw))
+        };
+        let is_b = if al_truthy(&(has_ret)) {
+            if symbolp(ret) {
+                xar_str_eq2(string_downcase(ret.to_string()), "bool", "boolean")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let is_s = (if al_truthy(&(has_ret)) { xar_kt_alien_str_ty_p(ret) } else { None });
+        let s1 = (if al_truthy(&(is_b)) { xar_kt_put_in(stbl, "__kt_bfns", mkey, true) } else { stbl });
+        let s2 = (if al_truthy(&(is_s)) { xar_kt_put_in(s1, "__kt_sfns", mkey, true) } else { s1 });
+        xar_kt_prescan_trait_methods(tail(ms), mod_pfx, s2)
+    }
+}
+
+/// Prescan structs, ADTs, traits/impls, and `-> bool`/`-> str` functions across top-level and inline module forms.
 // local
 fn xar_kt_prescan_extras(forms: Val, mod_pfx: Val, kw: Val, stbl: Val) -> Val {
     if forms.is_none() {
@@ -1568,6 +1839,12 @@ fn xar_kt_prescan_extras(forms: Val, mod_pfx: Val, kw: Val, stbl: Val) -> Val {
             if ((hn == "module") && (flen >= 2) && symbolp(head(tail(f)))) {
                 let s1 = xar_kt_prescan_extras(tail(tail(f)), string_downcase(head(tail(f)).to_string()), kw, stbl);
                 xar_kt_prescan_extras(rem, mod_pfx, kw, s1)
+            } else if al_truthy(&(xar_impl_form_p(f))) {
+                let s1 = xar_kt_prescan_extras(xar_impl_members(f), mod_pfx, kw, stbl);
+                xar_kt_prescan_extras(rem, mod_pfx, kw, s1)
+            } else if al_truthy(&(xar_trait_form_p(f))) {
+                let s1 = xar_kt_prescan_trait_methods(xar_trait_methods(f), mod_pfx, stbl);
+                xar_kt_prescan_extras(rem, mod_pfx, kw, s1)
             } else if ((flen >= 3) &&
                 ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 al_truthy(&(xar_fn_hdr_p(head(tail(f)))))) {
@@ -1582,13 +1859,15 @@ fn xar_kt_prescan_extras(forms: Val, mod_pfx: Val, kw: Val, stbl: Val) -> Val {
                 } else {
                     None
                 };
+                let is_s = (if al_truthy(&(has_ret)) { xar_kt_alien_str_ty_p(raw_ret) } else { None });
                 let fkey = if mod_pfx.is_none() {
                     string_downcase(fraw)
                 } else {
                     concat(mod_pfx, "/", string_downcase(fraw))
                 };
                 let s1 = (if al_truthy(&(is_b)) { xar_kt_put_in(stbl, "__kt_bfns", fkey, true) } else { stbl });
-                xar_kt_prescan_extras(rem, mod_pfx, kw, s1)
+                let s2 = (if al_truthy(&(is_s)) { xar_kt_put_in(s1, "__kt_sfns", fkey, true) } else { s1 });
+                xar_kt_prescan_extras(rem, mod_pfx, kw, s2)
             } else if (al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) &&
                 (flen >= 2) &&
                 (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {

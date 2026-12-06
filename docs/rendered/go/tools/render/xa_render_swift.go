@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 70 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -321,6 +321,44 @@ func xarSkSymCmt(names any) string {
 		" | ",
 	)
 	return alCat(" /* ", xarSkSanitizeBlkCmt(joined), " */")
+}
+
+// Pre-scan an AST form list to collect every `(setq sym ...)` target symbol string into a map for mutability checks.
+func xarSkCollectMuts(forms any, acc any) map[any]any {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		a := alHead(forms)
+		if symbolp(a) {
+			if alEq(a, alSym("quote")) {
+				return acc
+			} else if (alEq(a, alSym("setq")) && pairp(alTail(forms)) && symbolp(alHead(alTail(forms)))) {
+				s := alStr(alHead(alTail(forms)))
+				acc1 := func() any { if alHas(acc, s) { return acc }; return alPut(acc, s, true) }()
+				return xarSkCollectMuts(alTail(alTail(forms)), acc1)
+			} else {
+				return xarSkCollectMuts(alTail(forms), acc)
+			}
+		} else if pairp(a) {
+			return xarSkCollectMuts(alTail(forms), xarSkCollectMuts(a, acc))
+		} else {
+			return xarSkCollectMuts(alTail(forms), acc)
+		}
+	}
+}
+
+// Check whether a local symbol is mutated by `setq` in `scope-forms`, using `stbl[key]` as an O(1) fast-path filter.
+func xarSkSymMutP(sym any, scopeForms any, key string, stbl any) bool {
+	if (!symbolp(sym)) {
+		return nil
+	} else {
+		m := func() any { if (stbl == nil) { return nil }; return alGet(stbl, key) }()
+		if (m == nil) {
+			return alHas(xarSkCollectMuts(scopeForms, map[any]any{}), alStr(sym))
+		} else {
+			return (alHas(m, alStr(sym)) && alHas(xarSkCollectMuts(scopeForms, map[any]any{}), alStr(sym)))
+		}
+	}
 }
 
 // Return the set of Swift reserved keywords escaped with backticks when used as identifiers.

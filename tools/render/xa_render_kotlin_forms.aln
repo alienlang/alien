@@ -34,52 +34,70 @@
     ((or (equal mode "ret-typed") (equal mode "expr-typed")) (cat (xar-kt-indent lvl) "error(\"non-exhaustive\")\n"))
     (t (cat (xar-kt-indent lvl) "return null\n"))))
 
-;; Format a single Kotlin local `val` binding line, emitting a bare expression for `_` discards.
-(def- xar-kt-emit-let-line ((nm str) (rstr str) ty-s (is-u bool) (pad str)) -> str
+;; Format a single Kotlin local `val` or mutable `var` binding line, emitting a bare expression for `_` discards.
+(def- xar-kt-emit-let-line ((nm str) (rstr str) ty-s (is-mut bool) (is-u bool) (pad str)) -> str
   (let ((r2 (xar-indent-cont rstr pad))
+        (kw (if is-mut "var " "val "))
         (ucmt (if is-u " // !unique" "")))
     (cond
       ((equal nm "_") (cat pad r2 ucmt "\n"))
-      ((not (null ty-s)) (cat pad "val " nm ": " ty-s " = " r2 ucmt "\n"))
-      (t (cat pad "val " nm " = " r2 ucmt "\n")))))
+      ((not (null ty-s)) (cat pad kw nm ": " ty-s " = " r2 ucmt "\n"))
+      (t (cat pad kw nm " = " r2 ucmt "\n")))))
 
 ;; Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Kotlin names.
-(def- xar-kt-let-prep-loop (bnds outer-env env stbl acc)
+(def- xar-kt-let-prep-loop (bnds body outer-env env stbl acc)
   (if (null bnds)
-    (values (reverse acc) env)
+    (values (reverse acc) env stbl)
     (let* ((b (car bnds))
            (lhs (if (pairp b) (car b) b))
            (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil))
            (rstr (xar-kt-render-expr rhs outer-env stbl)))
       (bind (sym has-ty ty) (xar-split-let-lhs lhs)
         (bind (nm env2) (xar-kt-env-alloc-wild sym env)
-          (let ((ty-s (if has-ty (xar-kt-render-type ty (xar-env-kw env) outer-env stbl) nil))
-                (is-u (and has-ty (xar-ty-is-unique-p ty))))
-            (xar-kt-let-prep-loop (cdr bnds) outer-env env2 stbl
-              (cons (vec nm rstr ty-s is-u) acc))))))))
+          (let* ((ty-s (if has-ty (xar-kt-render-type ty (xar-env-kw env) outer-env stbl) nil))
+                 (is-mut (xar-sk-sym-mut-p sym body "__kt_muts" stbl))
+                 (is-u (and has-ty (xar-ty-is-unique-p ty)))
+                 (is-str (and (not (equal nm "_"))
+                              (if (stringp ty-s) (xar-kt-is-string-ty-p ty-s) (xar-kt-str-expr-p rhs outer-env stbl))))
+                 (stbl2 (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl)))
+            (xar-kt-let-prep-loop (cdr bnds) body outer-env env2 stbl2
+              (cons (vec nm rstr ty-s is-mut is-u) acc))))))))
 
-;; Emit prepared Kotlin `val` declarations at the requested indentation level.
+;; Emit prepared Kotlin `val`/`var` declarations at the requested indentation level.
 (def- xar-kt-emit-let-bnds (pbnds (lvl i64) acc) -> str
   (if (null pbnds)
     (bytes-concat (reverse acc))
     (let* ((b (car pbnds))
-           (line (xar-kt-emit-let-line (at b 0) (at b 1) (at b 2) (at b 3) (xar-kt-indent lvl))))
+           (line (xar-kt-emit-let-line (at b 0) (at b 1) (at b 2) (at b 3) (at b 4) (xar-kt-indent lvl))))
       (xar-kt-emit-let-bnds (cdr pbnds) lvl (cons line acc)))))
 
-;; Emit sequential `let*` bindings in Kotlin, extending lexical scope after each binding.
-(def- xar-kt-letstar-emit-loop (bnds (lvl i64) env stbl acc)
+;; Emit sequential `let*` bindings in Kotlin, extending lexical scope and string-type tracking after each binding.
+(def- xar-kt-letstar-emit-loop (bnds body (lvl i64) env stbl acc)
   (if (null bnds)
-    (values env (bytes-concat (reverse acc)))
+    (values env stbl (bytes-concat (reverse acc)))
     (let* ((b (car bnds))
            (lhs (if (pairp b) (car b) b))
            (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil))
            (rstr (xar-kt-render-expr rhs env stbl)))
       (bind (sym has-ty ty) (xar-split-let-lhs lhs)
-        (let ((ty-s (if has-ty (xar-kt-render-type ty (xar-env-kw env) env stbl) nil))
-              (is-u (and has-ty (xar-ty-is-unique-p ty))))
+        (let* ((ty-s (if has-ty (xar-kt-render-type ty (xar-env-kw env) env stbl) nil))
+               (is-mut (xar-sk-sym-mut-p sym (cons (cdr bnds) body) "__kt_muts" stbl))
+               (is-u (and has-ty (xar-ty-is-unique-p ty))))
           (bind (nm env2) (xar-kt-env-alloc-wild sym env)
-            (let ((line (xar-kt-emit-let-line nm rstr ty-s is-u (xar-kt-indent lvl))))
-              (xar-kt-letstar-emit-loop (cdr bnds) lvl env2 stbl (cons line acc)))))))))
+            (let* ((is-str (and (not (equal nm "_"))
+                                (if (stringp ty-s) (xar-kt-is-string-ty-p ty-s) (xar-kt-str-expr-p rhs env stbl))))
+                   (stbl2 (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl))
+                   (line (xar-kt-emit-let-line nm rstr ty-s is-mut is-u (xar-kt-indent lvl))))
+              (xar-kt-letstar-emit-loop (cdr bnds) body lvl env2 stbl2 (cons line acc)))))))))
+
+;; Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+(def- xar-kt-mvlet-any-mut-p (vars body stbl) -> bool
+  (if (null vars)
+    nil
+    (bind (sym _ht _ty) (xar-split-let-lhs (car vars))
+      (if (xar-sk-sym-mut-p sym body "__kt_muts" stbl)
+        t
+        (xar-kt-mvlet-any-mut-p (cdr vars) body stbl)))))
 
 ;; Allocate Kotlin destructuring target variable names for `mv-let`/`bind`.
 (def- xar-kt-mvlet-bind-loop (vars env acc)
@@ -89,15 +107,16 @@
       (bind (nm env2) (xar-kt-env-alloc-wild sym env)
         (xar-kt-mvlet-bind-loop (cdr vars) env2 (cons nm acc))))))
 
-;; Emit a Kotlin destructuring `val (a, b) = ...` declaration for `mv-let`/`bind`.
-(def- xar-kt-emit-mvlet (vars prod (lvl i64) env stbl)
+;; Emit a Kotlin destructuring `val (a, b) = ...` (or `var` when mutated) declaration for `mv-let`/`bind`.
+(def- xar-kt-emit-mvlet (vars prod body (lvl i64) env stbl)
   (let ((pad (xar-kt-indent lvl)))
     (if (or (null vars) (not (xar-proper-list-p vars)))
       (values env (xar-kt-emit-ret-str (xar-kt-render-expr prod env stbl) "void" lvl))
       (bind (nms env2) (xar-kt-mvlet-bind-loop vars env nil)
         (let* ((rhs (xar-indent-cont (xar-kt-render-expr prod env stbl) pad))
+               (kw (if (xar-kt-mvlet-any-mut-p vars body stbl) "var " "val "))
                (lhs (if (null (cdr nms)) (car nms) (cat "(" (string-join nms ", ") ")"))))
-          (values env2 (cat pad "val " lhs " = " rhs "\n")))))))
+          (values env2 (cat pad kw lhs " = " rhs "\n")))))))
 
 ;; Render nested `(if ...)` trees as flat Kotlin `if (...) { ... } else if (...) { ... } else { ... }` chains.
 (def- xar-kt-render-if-chain (tst thn els (mode str) (lvl i64) env stbl (is-first bool) acc) -> str
@@ -192,7 +211,6 @@
 
 ;; ---- Kotlin Pattern Matching (`when (expr)` for simple ADTs + `when { ... }` for guarded/complex) ----
 
-;; Check whether a single pattern can be used directly as a Kotlin `when (expr)` subject branch (no nested conditions).
 ;; Test whether a pattern symbol is a plain variable/wildcard binder (not `nil`, `t`, or an ADT constructor).
 (def- xar-kt-plain-var-pat-p (p env stbl) -> bool
   (and (symbolp p)
@@ -211,6 +229,35 @@
      (xar-all-p (cdr pat) (lambda (p) (xar-kt-plain-var-pat-p p env stbl))))
     (t nil)))
 
+;; Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+(def- xar-kt-collect-pat-adt (pat env stbl owner-key seen)
+  (cond
+    ((and (pairp pat) (symbolp (car pat)) (eq (car pat) 'or))
+     (xar-kt-collect-pat-adt-list (cdr pat) env stbl owner-key seen))
+    (t
+     (let* ((vraw (cond
+                    ((symbolp pat) (str pat))
+                    ((and (pairp pat) (symbolp (car pat))
+                          (xar-all-p (cdr pat) (lambda (a) (xar-kt-plain-var-pat-p a env stbl))))
+                     (str (car pat)))
+                    (t nil)))
+            (vinfo (if (null vraw) nil (xar-kt-prescan-lookup "__kt_adts" vraw env stbl))))
+       (if (null vinfo)
+         (values owner-key seen)
+         (let ((ok2 (if (null owner-key) (at vinfo 6) owner-key)))
+           (if (not (equal ok2 (at vinfo 6)))
+             (values owner-key seen)
+             (bind (_tm mem) (xar-resolve-mod-sym vraw nil env stbl)
+               (let ((bare (if (null mem) vraw mem)))
+                 (values ok2 (put seen (string-downcase bare) t)))))))))))
+
+;; Fold `xar-kt-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+(def- xar-kt-collect-pat-adt-list (pats env stbl owner-key seen)
+  (if (null pats)
+    (values owner-key seen)
+    (bind (ok2 seen2) (xar-kt-collect-pat-adt (car pats) env stbl owner-key seen)
+      (xar-kt-collect-pat-adt-list (cdr pats) env stbl ok2 seen2))))
+
 ;; Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 (def- xar-kt-collect-adt-covered (clauses env stbl owner-key seen)
   (if (null clauses)
@@ -219,17 +266,10 @@
       (if (not (pairp cl))
         (xar-kt-collect-adt-covered (cdr clauses) env stbl owner-key seen)
         (bind (pat has-g _g _b) (xar-split-match-clause cl)
-          (let* ((vraw (cond
-                         ((and (not has-g) (symbolp pat)) (str pat))
-                         ((and (not has-g) (pairp pat) (symbolp (car pat))
-                               (xar-all-p (cdr pat) (lambda (a) (xar-kt-plain-var-pat-p a env stbl))))
-                          (str (car pat)))
-                         (t nil)))
-                 (vinfo (if (null vraw) nil (xar-kt-prescan-lookup "__kt_adts" vraw env stbl))))
-            (if (null vinfo)
-              (xar-kt-collect-adt-covered (cdr clauses) env stbl owner-key seen)
-              (let ((ok2 (if (null owner-key) (at vinfo 6) owner-key)))
-                (xar-kt-collect-adt-covered (cdr clauses) env stbl ok2 (put seen (string-downcase vraw) t))))))))))
+          (if has-g
+            (xar-kt-collect-adt-covered (cdr clauses) env stbl owner-key seen)
+            (bind (ok2 seen2) (xar-kt-collect-pat-adt pat env stbl owner-key seen)
+              (xar-kt-collect-adt-covered (cdr clauses) env stbl ok2 seen2))))))))
 
 ;; Check whether all variants of the matched ADT are unconditionally covered (so no `else ->` is needed).
 (def- xar-kt-adt-exhaustive-p (clauses env stbl) -> bool
@@ -240,14 +280,14 @@
         (and (pairp vraws)
              (xar-all-p vraws (lambda (vr) (has seen (string-downcase (str vr))))))))))
 
-;; Extract a deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
+;; Extract a canonical deduplication key for a Kotlin `when (expr)` branch head (or nil if wildcard/default).
 (def- xar-kt-pat-head-key (pat env stbl)
-  (cond
-    ((and (symbolp pat) (not (null (xar-kt-prescan-lookup "__kt_adts" (str pat) env stbl))))
-     (cat "adt:" (string-downcase (str pat))))
-    ((and (pairp pat) (symbolp (car pat)) (not (null (xar-kt-prescan-lookup "__kt_adts" (str (car pat)) env stbl))))
-     (cat "adt:" (string-downcase (str (car pat)))))
-    (t nil)))
+  (let* ((vraw (cond
+                 ((symbolp pat) (str pat))
+                 ((and (pairp pat) (symbolp (car pat))) (str (car pat)))
+                 (t nil)))
+         (vinfo (if (null vraw) nil (xar-kt-prescan-lookup "__kt_adts" vraw env stbl))))
+    (if (null vinfo) nil (cat "adt:" (at vinfo 6) ":" (at vinfo 2)))))
 
 ;; Verify that all `match` clauses are unguarded, subject-compatible, and have distinct ADT branch heads.
 (def- xar-kt-when-subj-ok-p (clauses env stbl seen) -> bool
@@ -464,9 +504,95 @@
                 (xar-kt-render-match-when-clauses scrut (if is-else nil rem) mode lvl env stbl is-adt (or has-def is-else)
                   (cons (cat pad lhs " -> {\n" bs bstr pad "}\n") acc))))))))))
 
+;; Check whether any pattern in `pats` binds a variable in Kotlin matching.
+(def- xar-kt-pats-any-bind-p (pats env stbl) -> bool
+  (cond
+    ((null pats) nil)
+    ((xar-kt-pat-has-bind-p (car pats) env stbl) t)
+    (t (xar-kt-pats-any-bind-p (cdr pats) env stbl))))
+
+;; Return true when a Kotlin match pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+(def- xar-kt-pat-has-bind-p (pat env stbl) -> bool
+  (cond
+    ((symbolp pat)
+     (let ((nm (str pat)))
+       (and (not (equal nm "_")) (not (equal nm "nil")) (not (equal nm "t"))
+            (null (xar-kt-prescan-lookup "__kt_adts" nm env stbl)))))
+    ((not (pairp pat)) nil)
+    ((and (symbolp (car pat)) (eq (car pat) 'quote)) nil)
+    (t (xar-kt-pats-any-bind-p (cdr pat) env stbl))))
+
+;; Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+(def- xar-kt-rev-prepend (xs acc)
+  (if (null xs)
+    acc
+    (xar-kt-rev-prepend (cdr xs) (cons (car xs) acc))))
+
+;; Flatten expanded alternatives of a binding `(or ...)` pattern for Kotlin matching.
+(def- xar-kt-expand-or-alts (alts env stbl acc)
+  (if (null alts)
+    (reverse acc)
+    (xar-kt-expand-or-alts (cdr alts) env stbl
+      (xar-kt-rev-prepend (xar-kt-expand-binding-or-pat (car alts) env stbl) acc))))
+
+;; Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+(def- xar-kt-pat-prod-one (h tail-combos acc)
+  (if (null tail-combos)
+    acc
+    (xar-kt-pat-prod-one h (cdr tail-combos) (cons (cons h (car tail-combos)) acc))))
+
+;; Compute the Cartesian product of head pattern choices and tail argument combinations.
+(def- xar-kt-pat-product (heads tail-combos acc)
+  (if (null heads)
+    (reverse acc)
+    (xar-kt-pat-product (cdr heads) tail-combos (xar-kt-pat-prod-one (car heads) tail-combos acc))))
+
+;; Expand each sub-pattern of a compound pattern into argument-list combinations.
+(def- xar-kt-expand-pat-args (args env stbl)
+  (if (null args)
+    (list nil)
+    (let ((hs (xar-kt-expand-binding-or-pat (car args) env stbl))
+          (tcs (xar-kt-expand-pat-args (cdr args) env stbl)))
+      (if (and (pairp hs) (null (cdr hs)) (pairp tcs) (null (cdr tcs)))
+        (list (cons (car hs) (car tcs)))
+        (xar-kt-pat-product hs tcs nil)))))
+
+;; Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+(def- xar-kt-expand-binding-or-pat (pat env stbl)
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat))) (eq (car pat) 'quote)) (list pat))
+    ((eq (car pat) 'or)
+     (if (xar-kt-pats-any-bind-p (cdr pat) env stbl)
+       (xar-kt-expand-or-alts (cdr pat) env stbl nil)
+       (list pat)))
+    ((not (xar-kt-pats-any-bind-p (cdr pat) env stbl)) (list pat))
+    (t
+     (let ((combos (xar-kt-expand-pat-args (cdr pat) env stbl)))
+       (if (and (pairp combos) (null (cdr combos)))
+         (list pat)
+         (xar-map-list combos (lambda (as) (cons (car pat) as))))))))
+
+;; Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+(def- xar-kt-prepend-expanded (pats tail acc)
+  (if (null pats)
+    acc
+    (xar-kt-prepend-expanded (cdr pats) tail (cons (cons (car pats) tail) acc))))
+
+;; Expand Kotlin match clauses containing binding `(or ...)` patterns into separate per-alternative clauses.
+(def- xar-kt-expand-match-clauses (clauses env stbl acc)
+  (if (null clauses)
+    (reverse acc)
+    (let ((cl (car clauses)))
+      (if (not (pairp cl))
+        (xar-kt-expand-match-clauses (cdr clauses) env stbl (cons cl acc))
+        (let ((pats (xar-kt-expand-binding-or-pat (car cl) env stbl)))
+          (xar-kt-expand-match-clauses (cdr clauses) env stbl
+            (xar-kt-prepend-expanded pats (cdr cl) acc)))))))
+
 ;; Render `(match scrut ...)` as Kotlin `when (scrut)` when unguarded/distinct or `when { ... }` otherwise.
-(def- xar-kt-render-match-stmt (scrut clauses (mode str) (lvl i64) env stbl) -> str
-  (let* ((pad (xar-kt-indent lvl))
+(def- xar-kt-render-match-stmt (scrut raw-clauses (mode str) (lvl i64) env stbl) -> str
+  (let* ((clauses (xar-kt-expand-match-clauses raw-clauses env stbl nil))
+         (pad (xar-kt-indent lvl))
          (sstr (xar-indent-cont (xar-kt-render-expr scrut env stbl) pad))
          (is-adt (xar-match-adt-in-p clauses env stbl))
          (is-simple-var (symbolp scrut))
@@ -533,10 +659,10 @@
                  (body (if (null (cdr args)) (list nil) (cdr args))))
              (if (not (xar-proper-list-p bnds))
                (xar-kt-render-stmts body mode lvl env stbl acc)
-               (bind (pbnds env2) (xar-kt-let-prep-loop bnds env env stbl nil)
+               (bind (pbnds env2 stbl2) (xar-kt-let-prep-loop bnds body env env stbl nil)
                  (let* ((cmt (if (equal hn "par-let") (cat (xar-kt-indent lvl) "// par-let\n") ""))
                         (bstr (cat cmt (xar-kt-emit-let-bnds pbnds lvl nil))))
-                   (xar-kt-render-stmts body mode lvl env2 stbl (cons bstr acc))))))))
+                   (xar-kt-render-stmts body mode lvl env2 stbl2 (cons bstr acc))))))))
         ((equal hn "let*")
          (if (not (pairp args))
            (bytes-concat (reverse (cons (xar-kt-emit-pass mode lvl) acc)))
@@ -544,13 +670,14 @@
                  (body (if (null (cdr args)) (list nil) (cdr args))))
              (if (not (xar-proper-list-p bnds))
                (xar-kt-render-stmts body mode lvl env stbl acc)
-               (bind (env2 bstr) (xar-kt-letstar-emit-loop bnds lvl env stbl nil)
-                 (xar-kt-render-stmts body mode lvl env2 stbl (cons bstr acc)))))))
+               (bind (env2 stbl2 bstr) (xar-kt-letstar-emit-loop bnds body lvl env stbl nil)
+                 (xar-kt-render-stmts body mode lvl env2 stbl2 (cons bstr acc)))))))
         ((xar-str-eq2 hn "mv-let" "bind")
          (if (not (and (pairp args) (pairp (cdr args))))
            (bytes-concat (reverse (cons (xar-kt-emit-pass mode lvl) acc)))
-           (bind (env2 bstr) (xar-kt-emit-mvlet (car args) (cadr args) lvl env stbl)
-             (xar-kt-render-stmts (if (null (cddr args)) (list nil) (cddr args)) mode lvl env2 stbl (cons bstr acc)))))
+           (let ((body (if (null (cddr args)) (list nil) (cddr args))))
+             (bind (env2 bstr) (xar-kt-emit-mvlet (car args) (cadr args) body lvl env stbl)
+               (xar-kt-render-stmts body mode lvl env2 stbl (cons bstr acc))))))
         ((and (equal hn "if") (fx>= (xar-proper-list-len args) 2))
          (let ((els (if (pairp (cddr args)) (car (cddr args)) nil)))
            (bytes-concat (reverse (cons (xar-kt-render-if-chain (car args) (cadr args) els mode lvl env stbl t nil) acc)))))
@@ -686,12 +813,15 @@
                    pad "}\n"))))
         (cat res-bind (xar-kt-render-contracts ens "check" "ensures" lvl env-ens stbl nil) pad "return " res-nm "\n")))))
 
-;; Record `Boolean`-typed Kotlin parameters in `stbl["__kt_lbools"]` so conditions test them directly without `!= null`.
-(def- xar-kt-record-bool-params (pnames ptypes stbl)
+;; Record `Boolean` and `String`-typed Kotlin parameters in `stbl` so conditions and `len` lower natively.
+(def xar-kt-record-param-types (pnames ptypes stbl)
   (if (or (null pnames) (null ptypes))
     stbl
-    (let ((s1 (if (equal (car ptypes) "Boolean") (xar-kt-put-in stbl "__kt_lbools" (car pnames) t) stbl)))
-      (xar-kt-record-bool-params (cdr pnames) (cdr ptypes) s1))))
+    (let* ((nm (car pnames))
+           (ty (car ptypes))
+           (s1 (if (equal ty "Boolean") (xar-kt-put-in stbl "__kt_lbools" nm t) stbl))
+           (s2 (if (xar-kt-is-string-ty-p ty) (xar-kt-put-in s1 "__kt_lstrs" nm t) s1)))
+      (xar-kt-record-param-types (cdr pnames) (cdr ptypes) s2))))
 
 ;; Render a `def`/`def-`/`defun`/`defmacro` form as an idiomatic Kotlin `fun` or `private fun`.
 (def- xar-kt-render-defun-env (form (kind-tag str) (lvl i64) env0 stbl) -> str
@@ -718,7 +848,9 @@
                   (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-tp tpset mod-ctx) (values nil nil nil))
                   (bind (pnames ptypes has-rest param-reqs uniq-ps env1)
                     (xar-kt-bind-params params (equal kind-tag "macro") env0 stbl-tp)
-                    (let* ((stbl-fn (xar-kt-record-bool-params pnames ptypes (put stbl-tp "__kt_lbools" (map))))
+                    (let* ((stbl-m (put (put (put stbl-tp "__kt_lbools" (map)) "__kt_lstrs" (map))
+                                        "__kt_muts" (xar-sk-collect-muts body (map))))
+                           (stbl-fn (xar-kt-record-param-types pnames ptypes stbl-m))
                            (reqs (xar-append-fast param-reqs reqs0))
                            (ens (if has-rpred (cons rpred ens0) ens0))
                            (ret-ann (if has-ret (xar-kt-render-type-tp ret-ty-expr kw env1 stbl-fn tpset) "Any?"))
@@ -937,8 +1069,8 @@
            (cat pad "var " vnm " = " vval "\n\n")))
         ((equal hn "export")
          (cat pad "// export: " (xar-sanitize-comment (string-join (xar-export-names (cdr f) nil) ", ") nil) "\n\n"))
-        ((equal hn "extern-c") (xar-render-extern-c f env "kotlin"))
-        ((equal hn "export-c") (xar-render-export-c f env "kotlin"))
+        ((equal hn "extern-c") (xar-kt-indent-block (xar-render-extern-c f env "kotlin") pad))
+        ((equal hn "export-c") (xar-kt-indent-block (xar-render-export-c f env "kotlin") pad))
         ((equal hn "import") (xar-kt-render-import (cdr f) lvl stbl))
         ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
          (let ((cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") "")))
@@ -991,18 +1123,35 @@
       (let ((fnm (if (symbolp fsym) (xar-kt-field-ident (str fsym) kw) (cat "v" (str (xar-proper-list-len acc))))))
         (xar-kt-collect-field-names (cdr fields) kw (cons fnm acc))))))
 
-;; Register Kotlin `<struct>-<field>` accessors and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
+;; Check whether a raw Alien type expression denotes a `String` type (including refined `(str ...)` and `'sym`).
+(def- xar-kt-alien-str-ty-p (ty) -> bool
+  (cond
+    ((symbolp ty)
+     (bind (_b nm) (xar-strip-bang (string-downcase (str ty)))
+       (or (equal nm "str") (equal nm "string") (equal nm "slice") (equal nm "sym") (equal nm "symbol"))))
+    ((xar-t12-sym-lit-p ty) t)
+    ((and (pairp ty) (symbolp (car ty)))
+     (let ((hn (string-downcase (str (car ty)))))
+       (cond
+         ((or (equal hn "str") (equal hn "string") (equal hn "slice") (equal hn "sym") (equal hn "symbol")) t)
+         ((and (equal hn "?") (pairp (cdr ty))) (xar-kt-alien-str-ty-p (cadr ty)))
+         ((equal hn "or") (not (null (xar-t12-sym-union-names (xar-flatten-or-args (cdr ty))))))
+         (t nil))))
+    (t nil)))
+
+;; Register Kotlin `<struct>-<field>` accessors, string-field markers, and `<struct>-with-<field>` `.copy(...)` updaters in `stbl`.
 (def- xar-kt-prescan-struct-fields (mod-pfx (slow str) fields kw stbl)
   (if (not (pairp fields))
     stbl
-    (bind (fsym _ht _ty) (xar-split-typed-item (car fields))
+    (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
       (let* ((flow (string-downcase (str fsym)))
              (fnm (xar-kt-field-ident (str fsym) kw))
              (akey (if (null mod-pfx) (cat slow "-" flow) (cat mod-pfx "/" slow "-" flow)))
              (ukey (if (null mod-pfx) (cat slow "-with-" flow) (cat mod-pfx "/" slow "-with-" flow)))
              (s1 (xar-kt-put-in stbl "__kt_accs" akey fnm))
-             (s2 (xar-kt-put-in s1 "__kt_upds" ukey fnm)))
-        (xar-kt-prescan-struct-fields mod-pfx slow (cdr fields) kw s2)))))
+             (s2 (xar-kt-put-in s1 "__kt_upds" ukey fnm))
+             (s3 (if (and has-ty (xar-kt-alien-str-ty-p ty)) (xar-kt-put-in s2 "__kt_saccs" akey t) s2)))
+        (xar-kt-prescan-struct-fields mod-pfx slow (cdr fields) kw s3)))))
 
 ;; Register Kotlin ADT variant constructors `(vec mod owner variant-class is-zero is-data-object field-names owner-key)` in `stbl`.
 (def- xar-kt-prescan-data-variants (vs mod-pfx (tname str) (okey str) (is-obj-ok bool) kw stbl)
@@ -1019,7 +1168,19 @@
            (s1 (xar-kt-put-in stbl "__kt_adts" vkey (vec mod-pfx tname vcls is-zero (and is-zero is-obj-ok) fnms okey))))
       (xar-kt-prescan-data-variants (cdr vs) mod-pfx tname okey is-obj-ok kw s1))))
 
-;; Prescan structs, ADTs, and `-> bool` functions across top-level and inline module forms.
+;; Register `-> bool` and `-> str` trait method signatures in `stbl` for Kotlin expression type tracking.
+(def- xar-kt-prescan-trait-methods (ms mod-pfx stbl)
+  (if (null ms)
+    stbl
+    (bind (mraw _ps has-ret ret) (xar-trait-method-parts (car ms))
+      (let* ((mkey (if (null mod-pfx) (string-downcase mraw) (cat mod-pfx "/" (string-downcase mraw))))
+             (is-b (and has-ret (symbolp ret) (xar-str-eq2 (string-downcase (str ret)) "bool" "boolean")))
+             (is-s (and has-ret (xar-kt-alien-str-ty-p ret)))
+             (s1 (if is-b (xar-kt-put-in stbl "__kt_bfns" mkey t) stbl))
+             (s2 (if is-s (xar-kt-put-in s1 "__kt_sfns" mkey t) s1)))
+        (xar-kt-prescan-trait-methods (cdr ms) mod-pfx s2)))))
+
+;; Prescan structs, ADTs, traits/impls, and `-> bool`/`-> str` functions across top-level and inline module forms.
 (def- xar-kt-prescan-extras (forms mod-pfx kw stbl)
   (if (null forms)
     stbl
@@ -1033,15 +1194,23 @@
             ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
              (let ((s1 (xar-kt-prescan-extras (cddr f) (string-downcase (str (cadr f))) kw stbl)))
                (xar-kt-prescan-extras rem mod-pfx kw s1)))
+            ((xar-impl-form-p f)
+             (let ((s1 (xar-kt-prescan-extras (xar-impl-members f) mod-pfx kw stbl)))
+               (xar-kt-prescan-extras rem mod-pfx kw s1)))
+            ((xar-trait-form-p f)
+             (let ((s1 (xar-kt-prescan-trait-methods (xar-trait-methods f) mod-pfx stbl)))
+               (xar-kt-prescan-extras rem mod-pfx kw s1)))
             ((and (fx>= flen 3)
                   (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                   (xar-fn-hdr-p (cadr f)))
              (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
                (bind (has-ret raw-ret _hc _cs _rq _en _dc _bd) (xar-split-defun-parts-ev (cdr (cddr f)) nil)
                  (let* ((is-b (and has-ret (symbolp raw-ret) (xar-str-eq2 (string-downcase (str raw-ret)) "bool" "boolean")))
+                        (is-s (and has-ret (xar-kt-alien-str-ty-p raw-ret)))
                         (fkey (if (null mod-pfx) (string-downcase fraw) (cat mod-pfx "/" (string-downcase fraw))))
-                        (s1 (if is-b (xar-kt-put-in stbl "__kt_bfns" fkey t) stbl)))
-                   (xar-kt-prescan-extras rem mod-pfx kw s1)))))
+                        (s1 (if is-b (xar-kt-put-in stbl "__kt_bfns" fkey t) stbl))
+                        (s2 (if is-s (xar-kt-put-in s1 "__kt_sfns" fkey t) s1)))
+                   (xar-kt-prescan-extras rem mod-pfx kw s2)))))
             ((and (xar-str-eq2 hn "struct" "defstruct") (fx>= flen 2)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
              (bind (_ssym sraw _tps) (xar-split-type-hdr (cadr f))

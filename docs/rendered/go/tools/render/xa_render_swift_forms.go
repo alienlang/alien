@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 71 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -186,23 +186,24 @@ func xarSwEmitPass(mode string, lvl int64) string {
 	}
 }
 
-// Format a single Swift local `let` binding line, using `_ =` for wildcards and optional `: Type`.
+// Format a single Swift local `let` or mutable `var` binding line, using `_ =` for wildcards and optional `: Type`.
 // local
-func xarSwEmitLetLine(nm string, rstr string, tyS any, isU bool, pad string) string {
+func xarSwEmitLetLine(nm string, rstr string, tyS any, isMut bool, isU bool, pad string) string {
 	r2 := xarIndentCont(rstr, pad)
+	kw := func() any { if alTruthy(isMut) { return "var " }; return "let " }()
 	ucmt := func() any { if alTruthy(isU) { return " // !unique" }; return "" }()
 	if alEqual(nm, "_") {
 		return alCat(pad, "_ = ", r2, ucmt, "\n")
 	} else if (!(tyS == nil)) {
-		return alCat(pad, "let ", nm, ": ", tyS, " = ", r2, ucmt, "\n")
+		return alCat(pad, kw, nm, ": ", tyS, " = ", r2, ucmt, "\n")
 	} else {
-		return alCat(pad, "let ", nm, " = ", r2, ucmt, "\n")
+		return alCat(pad, kw, nm, " = ", r2, ucmt, "\n")
 	}
 }
 
 // Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Swift names.
 // local
-func xarSwLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, any) {
+func xarSwLetPrepLoop(bnds any, body any, outerEnv any, env any, stbl any, acc any) (any, any) {
 	if (bnds == nil) {
 		return reverse(acc), env
 	} else {
@@ -213,26 +214,34 @@ func xarSwLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, 
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
 		nm, env2 := xarSwEnvAllocWild(sym, env)
 		tyS := func() any { if alTruthy(hasTy) { return xarSwRenderType(ty, xarEnvKw(env), outerEnv, stbl) }; return nil }()
+		isMut := xarSkSymMutP(sym, body, "__sw_muts", stbl)
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
-		return xarSwLetPrepLoop(alTail(bnds), outerEnv, env2, stbl, alCons([]any{nm, rstr, tyS, isU}, acc))
+		return xarSwLetPrepLoop(
+			alTail(bnds),
+			body,
+			outerEnv,
+			env2,
+			stbl,
+			alCons([]any{nm, rstr, tyS, isMut, isU}, acc),
+		)
 	}
 }
 
-// Emit prepared Swift `let` declarations at the requested indentation level.
+// Emit prepared Swift `let`/`var` declarations at the requested indentation level.
 // local
 func xarSwEmitLetBnds(pbnds any, lvl int64, acc any) string {
 	if (pbnds == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
 		b := alHead(pbnds)
-		line := xarSwEmitLetLine(alAt(b, 0), alAt(b, 1), alAt(b, 2), alAt(b, 3), xarSwIndent(lvl))
+		line := xarSwEmitLetLine(alAt(b, 0), alAt(b, 1), alAt(b, 2), alAt(b, 3), alAt(b, 4), xarSwIndent(lvl))
 		return xarSwEmitLetBnds(alTail(pbnds), lvl, alCons(line, acc))
 	}
 }
 
 // Emit sequential `let*` bindings in Swift, extending scope after each binding.
 // local
-func xarSwLetstarEmitLoop(bnds any, lvl int64, env any, stbl any, acc any) (any, any) {
+func xarSwLetstarEmitLoop(bnds any, body any, lvl int64, env any, stbl any, acc any) (any, any) {
 	if (bnds == nil) {
 		return env, bytesConcat(reverse(acc))
 	} else {
@@ -242,10 +251,26 @@ func xarSwLetstarEmitLoop(bnds any, lvl int64, env any, stbl any, acc any) (any,
 		rstr := xarSwRenderExpr(rhs, env, stbl)
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
 		tyS := func() any { if alTruthy(hasTy) { return xarSwRenderType(ty, xarEnvKw(env), env, stbl) }; return nil }()
+		isMut := xarSkSymMutP(sym, alCons(alTail(bnds), body), "__sw_muts", stbl)
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
 		nm, env2 := xarSwEnvAllocWild(sym, env)
-		line := xarSwEmitLetLine(nm, rstr, tyS, isU, xarSwIndent(lvl))
-		return xarSwLetstarEmitLoop(alTail(bnds), lvl, env2, stbl, alCons(line, acc))
+		line := xarSwEmitLetLine(nm, rstr, tyS, isMut, isU, xarSwIndent(lvl))
+		return xarSwLetstarEmitLoop(alTail(bnds), body, lvl, env2, stbl, alCons(line, acc))
+	}
+}
+
+// Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+// local
+func xarSwMvletAnyMutP(vars any, body any, stbl any) bool {
+	if (vars == nil) {
+		return nil
+	} else {
+		sym, _ht, _ty := xarSplitLetLhs(alHead(vars))
+		if alTruthy(xarSkSymMutP(sym, body, "__sw_muts", stbl)) {
+			return true
+		} else {
+			return xarSwMvletAnyMutP(alTail(vars), body, stbl)
+		}
 	}
 }
 
@@ -261,17 +286,18 @@ func xarSwMvletBindLoop(vars any, env any, acc any) (any, any) {
 	}
 }
 
-// Emit a Swift tuple destructuring `let (a, b) = ...` for `mv-let`/`bind`.
+// Emit a Swift tuple destructuring `let (a, b) = ...` (or `var` when mutated) for `mv-let`/`bind`.
 // local
-func xarSwEmitMvlet(vars any, prod any, lvl int64, env any, stbl any) (any, any) {
+func xarSwEmitMvlet(vars any, prod any, body any, lvl int64, env any, stbl any) (any, any) {
 	pad := xarSwIndent(lvl)
 	if ((vars == nil) || (!alTruthy(xarProperListP(vars)))) {
 		return env, xarSwEmitRetStr(xarSwRenderExpr(prod, env, stbl), "void", lvl)
 	} else {
 		nms, env2 := xarSwMvletBindLoop(vars, env, nil)
 		rhs := xarIndentCont(xarSwRenderExpr(prod, env, stbl), pad)
+		kw := func() any { if alTruthy(xarSwMvletAnyMutP(vars, body, stbl)) { return "var " }; return "let " }()
 		lhs := func() any { if (alTail(nms) == nil) { return alHead(nms) }; return alCat("(", stringJoin(nms, ", "), ")") }()
-		return env2, alCat(pad, "let ", lhs, " = ", rhs, "\n")
+		return env2, alCat(pad, kw, lhs, " = ", rhs, "\n")
 	}
 }
 
@@ -452,6 +478,58 @@ func xarSwSwitchClausesP(clauses any, env any, stbl any) bool {
 	}
 }
 
+// Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+// local
+func xarSwCollectPatAdt(pat any, env any, stbl any, ownerKey any, seen any) any {
+	if (pairp(pat) && symbolp(alHead(pat)) && alEq(alHead(pat), alSym("or"))) {
+		return xarSwCollectPatAdtList(alTail(pat), env, stbl, ownerKey, seen)
+	} else {
+		vraw := func() any {
+			if symbolp(pat) {
+				return alStr(pat)
+			} else if (pairp(pat) &&
+				symbolp(alHead(pat)) &&
+				alTruthy(xarAllP(
+					alTail(pat),
+					func(a any) any {
+						return (symbolp(a) &&
+							(!(alEqual(alStr(a), "nil"))) &&
+							(!(alEqual(alStr(a), "t"))) &&
+							(xarSwPrescanLookup("__sw_adts", alStr(a), env, stbl) == nil))
+					},
+				))) {
+				return alStr(alHead(pat))
+			} else {
+				return nil
+			}
+		}()
+		vinfo := func() any { if (vraw == nil) { return nil }; return xarSwPrescanLookup("__sw_adts", vraw, env, stbl) }()
+		if (vinfo == nil) {
+			return alValues(ownerKey, seen)
+		} else {
+			ok2 := func() any { if (ownerKey == nil) { return alAt(vinfo, 4) }; return ownerKey }()
+			if (!(alEqual(ok2, alAt(vinfo, 4)))) {
+				return alValues(ownerKey, seen)
+			} else {
+				_tm, mem := xarResolveModSym(vraw, nil, env, stbl)
+				bare := func() any { if (mem == nil) { return vraw }; return mem }()
+				return alValues(ok2, alPut(seen, stringDowncase(bare), true))
+			}
+		}
+	}
+}
+
+// Fold `xar-sw-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+// local
+func xarSwCollectPatAdtList(pats any, env any, stbl any, ownerKey any, seen any) (any, any) {
+	if (pats == nil) {
+		return ownerKey, seen
+	} else {
+		ok2, seen2 := xarSwCollectPatAdt(alHead(pats), env, stbl, ownerKey, seen)
+		return xarSwCollectPatAdtList(alTail(pats), env, stbl, ok2, seen2)
+	}
+}
+
 // Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 // local
 func xarSwCollectAdtCovered(clauses any, env any, stbl any, ownerKey any, seen any) (any, any) {
@@ -463,32 +541,11 @@ func xarSwCollectAdtCovered(clauses any, env any, stbl any, ownerKey any, seen a
 			return xarSwCollectAdtCovered(alTail(clauses), env, stbl, ownerKey, seen)
 		} else {
 			pat, hasG, _g, _b := xarSplitMatchClause(cl)
-			vraw := func() any {
-				if ((!alTruthy(hasG)) && symbolp(pat)) {
-					return alStr(pat)
-				} else if ((!alTruthy(hasG)) &&
-					pairp(pat) &&
-					symbolp(alHead(pat)) &&
-					alTruthy(xarAllP(
-						alTail(pat),
-						func(a any) any {
-							return (symbolp(a) &&
-								(!(alEqual(alStr(a), "nil"))) &&
-								(!(alEqual(alStr(a), "t"))) &&
-								(xarSwPrescanLookup("__sw_adts", alStr(a), env, stbl) == nil))
-						},
-					))) {
-					return alStr(alHead(pat))
-				} else {
-					return nil
-				}
-			}()
-			vinfo := func() any { if (vraw == nil) { return nil }; return xarSwPrescanLookup("__sw_adts", vraw, env, stbl) }()
-			if (vinfo == nil) {
+			if alTruthy(hasG) {
 				return xarSwCollectAdtCovered(alTail(clauses), env, stbl, ownerKey, seen)
 			} else {
-				ok2 := func() any { if (ownerKey == nil) { return alAt(vinfo, 4) }; return ownerKey }()
-				return xarSwCollectAdtCovered(alTail(clauses), env, stbl, ok2, alPut(seen, stringDowncase(vraw), true))
+				ok2, seen2 := xarSwCollectPatAdt(pat, env, stbl, ownerKey, seen)
+				return xarSwCollectAdtCovered(alTail(clauses), env, stbl, ok2, seen2)
 			}
 		}
 	}
@@ -509,6 +566,31 @@ func xarSwAdtExhaustiveP(clauses any, env any, stbl any) bool {
 					return alHas(seen, stringDowncase(alStr(vr)))
 				},
 			)))
+	}
+}
+
+// Merge two Swift environments produced by sibling `(or ...)` pattern alternatives from a shared pre-`or` base.
+// local
+func xarSwMergeOrEnv(env1 any, env2 any) any {
+	return []any{
+		xarMergeMap(xarEnvRmap(env1), xarEnvRmap(env2)),
+		xarMergeMap(xarEnvUsed(env1), xarEnvUsed(env2)),
+		xarEnvKw(env1),
+		xarEnvCurmod(env1),
+		xarEnvAliases(env1),
+		xarEnvUnqual(env1),
+	}
+}
+
+// Render each alternative of a Swift `switch` `(or ...)` pattern from the same pre-`or` `env` so shared binder names match.
+// local
+func xarSwRenderSwitchOrPats(pats any, baseEnv any, envAcc any, stbl any, acc any) (any, any) {
+	if (pats == nil) {
+		return reverse(acc), func() any { if (envAcc == nil) { return baseEnv }; return envAcc }()
+	} else {
+		ps, env2 := xarSwRenderSwitchPat(alHead(pats), baseEnv, stbl)
+		nextEnv := func() any { if (envAcc == nil) { return env2 }; return xarSwMergeOrEnv(envAcc, env2) }()
+		return xarSwRenderSwitchOrPats(alTail(pats), baseEnv, nextEnv, stbl, alCons(ps, acc))
 	}
 }
 
@@ -556,7 +638,8 @@ func xarSwRenderSwitchPat(pat any, env any, stbl any) any {
 	} else if (pairp(pat) && symbolp(alHead(pat)) && alEq(alHead(pat), alSym("quote"))) {
 		return alValues(xarSwRenderQuote(alHead(alTail(pat))), env)
 	} else if (pairp(pat) && symbolp(alHead(pat)) && alEq(alHead(pat), alSym("or"))) {
-		return xarSwRenderSwitchSubpats(alTail(pat), env, stbl, nil)
+		plist, env2 := xarSwRenderSwitchOrPats(alTail(pat), env, nil, stbl, nil)
+		return alValues(stringJoin(plist, ", "), env2)
 	} else if (pairp(pat) && symbolp(alHead(pat))) {
 		vinfo := xarSwPrescanLookup("__sw_adts", alStr(alHead(pat)), env, stbl)
 		if (!(vinfo == nil)) {
@@ -580,6 +663,27 @@ func xarSwRenderSwitchPat(pat any, env any, stbl any) any {
 func xarSwCatchallPatP(pstr string, hasG bool) bool {
 	return ((!alTruthy(hasG)) &&
 		(alEqual(pstr, "_") || ((alLen(pstr) > 4) && alTruthy(stringEqAt(pstr, 0, "let ")))))
+}
+
+// Format a Swift `case ...:` header, attaching `where <guard>` to each alternative of a guarded `(or ...)` pattern.
+// local
+func xarSwFmtSwitchCaseHdr(pat any, hasG any, guard any, pad string, env any, stbl any) (any, any, any) {
+	if (alTruthy(hasG) && pairp(pat) && symbolp(alHead(pat)) && alEq(alHead(pat), alSym("or"))) {
+		plist, env2 := xarSwRenderSwitchOrPats(alTail(pat), env, nil, stbl, nil)
+		gstr := xarSwRenderCond(guard, env2, stbl)
+		items := xarMapList(
+			plist,
+			func(p any) any {
+				return alCat(p, " where ", gstr)
+			},
+		)
+		return alCat(pad, "case ", stringJoin(items, ", "), ":\n"), stringJoin(plist, ", "), env2
+	} else {
+		pstr, env2 := xarSwRenderSwitchPat(pat, env, stbl)
+		gstr := func() any { if alTruthy(hasG) { return alCat(" where ", xarSwRenderCond(guard, env2, stbl)) }; return "" }()
+		hdr := func() any { if (alEqual(pstr, "_") && (!alTruthy(hasG))) { return alCat(pad, "default:\n") }; return alCat(pad, "case ", pstr, gstr, ":\n") }()
+		return hdr, pstr, env2
+	}
 }
 
 // Emit Swift `switch` arms for a switch-compatible `(match ...)` with native `where` guards and exhaustiveness fallback.
@@ -616,9 +720,7 @@ func xarSwRenderMatchSwitchClauses(clauses any, mode string, lvl int64, env any,
 				)
 				return bytesConcat(reverse(alCons(bstr, alCons(alCat(pad, "default:\n"), acc))))
 			} else {
-				pstr, env2 := xarSwRenderSwitchPat(pat, env, stbl)
-				gstr := func() any { if alTruthy(hasG) { return alCat(" where ", xarSwRenderCond(guard, env2, stbl)) }; return "" }()
-				hdr := func() any { if (alEqual(pstr, "_") && (!alTruthy(hasG))) { return alCat(pad, "default:\n") }; return alCat(pad, "case ", pstr, gstr, ":\n") }()
+				hdr, pstr, env2 := xarSwFmtSwitchCaseHdr(pat, hasG, guard, pad, env, stbl)
 				bstr := xarSwNonemptyCaseBody(
 					xarSwRenderStmts(body, mode, alWrap((lvl + 1)), env2, stbl, nil),
 					alWrap((lvl + 1)),
@@ -927,6 +1029,174 @@ func xarSwEmitPatBinds(bnds any, lvl int64, env any, acc any) (any, any) {
 	}
 }
 
+// Map pattern variable symbols directly to their access expressions inside a Swift fallback `:when` guard.
+// local
+func xarSwGuardEnv(bnds any, env any) any {
+	if (bnds == nil) {
+		return env
+	} else {
+		sym := alHead(alHead(bnds))
+		ax := alTail(alHead(bnds))
+		rm := alPut(xarEnvRmap(env), alStr(sym), ax)
+		return xarSwGuardEnv(
+			alTail(bnds),
+			[]any{
+				rm,
+				xarEnvUsed(env),
+				xarEnvKw(env),
+				xarEnvCurmod(env),
+				xarEnvAliases(env),
+				xarEnvUnqual(env),
+			},
+		)
+	}
+}
+
+// Check whether any pattern in `pats` binds a variable in Swift fallback matching.
+// local
+func xarSwPatsAnyBindP(pats any, env any, stbl any) bool {
+	if (pats == nil) {
+		return nil
+	} else if alTruthy(xarSwPatHasBindP(alHead(pats), env, stbl)) {
+		return true
+	} else {
+		return xarSwPatsAnyBindP(alTail(pats), env, stbl)
+	}
+}
+
+// Return true when a Swift fallback pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+// local
+func xarSwPatHasBindP(pat any, env any, stbl any) bool {
+	if symbolp(pat) {
+		nm := alStr(pat)
+		return ((!(alEqual(nm, "_"))) &&
+			(!(alEqual(nm, "nil"))) &&
+			(!(alEqual(nm, "t"))) &&
+			(xarSwPrescanLookup("__sw_adts", nm, env, stbl) == nil))
+	} else if (!pairp(pat)) {
+		return nil
+	} else if (symbolp(alHead(pat)) && alEq(alHead(pat), alSym("quote"))) {
+		return nil
+	} else {
+		return xarSwPatsAnyBindP(alTail(pat), env, stbl)
+	}
+}
+
+// Flatten expanded alternatives of a binding `(or ...)` pattern for Swift fallback matching.
+// local
+func xarSwExpandOrAlts(alts any, env any, stbl any, acc any) any {
+	if (alts == nil) {
+		return reverse(acc)
+	} else {
+		return xarSwExpandOrAlts(
+			alTail(alts),
+			env,
+			stbl,
+			xarRevPrepend(xarSwExpandBindingOrPat(alHead(alts), env, stbl), acc),
+		)
+	}
+}
+
+// Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+// local
+func xarRevPrepend(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xarRevPrepend(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+// local
+func xarSwPatProdOne(h any, tailCombos any, acc any) any {
+	if (tailCombos == nil) {
+		return acc
+	} else {
+		return xarSwPatProdOne(h, alTail(tailCombos), alCons(alCons(h, alHead(tailCombos)), acc))
+	}
+}
+
+// Compute the Cartesian product of head pattern choices and tail argument combinations.
+// local
+func xarSwPatProduct(heads any, tailCombos any, acc any) any {
+	if (heads == nil) {
+		return reverse(acc)
+	} else {
+		return xarSwPatProduct(alTail(heads), tailCombos, xarSwPatProdOne(alHead(heads), tailCombos, acc))
+	}
+}
+
+// Expand each sub-pattern of a compound pattern into argument-list combinations.
+// local
+func xarSwExpandPatArgs(args any, env any, stbl any) any {
+	if (args == nil) {
+		return []any{nil}
+	} else {
+		hs := xarSwExpandBindingOrPat(alHead(args), env, stbl)
+		tcs := xarSwExpandPatArgs(alTail(args), env, stbl)
+		if (pairp(hs) && (alTail(hs) == nil) && pairp(tcs) && (alTail(tcs) == nil)) {
+			return []any{alCons(alHead(hs), alHead(tcs))}
+		} else {
+			return xarSwPatProduct(hs, tcs, nil)
+		}
+	}
+}
+
+// Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+// local
+func xarSwExpandBindingOrPat(pat any, env any, stbl any) any {
+	if ((!pairp(pat)) || (!symbolp(alHead(pat))) || alEq(alHead(pat), alSym("quote"))) {
+		return []any{pat}
+	} else if alEq(alHead(pat), alSym("or")) {
+		if alTruthy(xarSwPatsAnyBindP(alTail(pat), env, stbl)) {
+			return xarSwExpandOrAlts(alTail(pat), env, stbl, nil)
+		} else {
+			return []any{pat}
+		}
+	} else if (!(alTruthy(xarSwPatsAnyBindP(alTail(pat), env, stbl)))) {
+		return []any{pat}
+	} else {
+		combos := xarSwExpandPatArgs(alTail(pat), env, stbl)
+		if (pairp(combos) && (alTail(combos) == nil)) {
+			return []any{pat}
+		} else {
+			return xarMapList(
+				combos,
+				func(as any) any {
+					return alCons(alHead(pat), as)
+				},
+			)
+		}
+	}
+}
+
+// Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+// local
+func xarSwPrependExpanded(pats any, tail any, acc any) any {
+	if (pats == nil) {
+		return acc
+	} else {
+		return xarSwPrependExpanded(alTail(pats), tail, alCons(alCons(alHead(pats), tail), acc))
+	}
+}
+
+// Expand Swift fallback match clauses containing binding `(or ...)` patterns into per-alternative clauses.
+// local
+func xarSwExpandMatchClauses(clauses any, env any, stbl any, acc any) any {
+	if (clauses == nil) {
+		return reverse(acc)
+	} else {
+		cl := alHead(clauses)
+		if (!pairp(cl)) {
+			return xarSwExpandMatchClauses(alTail(clauses), env, stbl, alCons(cl, acc))
+		} else {
+			pats := xarSwExpandBindingOrPat(alHead(cl), env, stbl)
+			return xarSwExpandMatchClauses(alTail(clauses), env, stbl, xarSwPrependExpanded(pats, alTail(cl), acc))
+		}
+	}
+}
+
 // Emit `if`/`else if`/`else` fallback clauses for non-switch `(match ...)` forms in Swift.
 // local
 func xarSwRenderMatchIfClauses(scrut string, clauses any, mode string, lvl int64, env any, stbl any, first bool, acc any) string {
@@ -954,8 +1224,8 @@ func xarSwRenderMatchIfClauses(scrut string, clauses any, mode string, lvl int64
 			bstr := xarSwRenderStmts(body, mode, alWrap((lvl + 1)), env2, stbl, nil)
 			return bytesConcat(reverse(alCons(alCat(pad, "}\n"), alCons(bstr, alCons(bs, alCons(alCat(pad, "} else {\n"), acc))))))
 		} else {
-			env2, bs := xarSwEmitPatBinds(bnds, alWrap((lvl + 1)), env, nil)
-			gstr := func() any { if alTruthy(hasG) { return xarSwRenderCond(guard, env2, stbl) }; return nil }()
+			genv := func() any { if alTruthy(hasG) { return xarSwGuardEnv(bnds, env) }; return env }()
+			gstr := func() any { if alTruthy(hasG) { return xarSwRenderCond(guard, genv, stbl) }; return nil }()
 			cfull := func() any {
 				if (!alTruthy(hasG)) {
 					return condBase
@@ -966,6 +1236,7 @@ func xarSwRenderMatchIfClauses(scrut string, clauses any, mode string, lvl int64
 				}
 			}()
 			hdr := alCat(pad, func() any { if alTruthy(first) { return "if " }; return "} else if " }(), cfull, " {\n")
+			env2, bs := xarSwEmitPatBinds(bnds, alWrap((lvl + 1)), env, nil)
 			bstr := xarSwRenderStmts(body, mode, alWrap((lvl + 1)), env2, stbl, nil)
 			return xarSwRenderMatchIfClauses(
 				scrut,
@@ -991,8 +1262,9 @@ func xarSwRenderMatchStmt(scrut any, clauses any, mode string, lvl int64, env an
 		isExh := alAnd(isAdt, func() any { return xarSwAdtExhaustiveP(clauses, env, stbl) })
 		return alCat(pad, "switch ", sstr, " {\n", xarSwRenderMatchSwitchClauses(clauses, mode, lvl, env, stbl, isAdt, isExh, nil, nil), pad, "}\n")
 	} else {
+		cls2 := xarSwExpandMatchClauses(clauses, env, stbl, nil)
 		mv, env2 := xarSwEnvAlloc(alSym("__match"), env)
-		return alCat(pad, "let ", mv, " = ", sstr, "\n", xarSwRenderMatchIfClauses(mv, clauses, mode, lvl, env2, stbl, true, nil))
+		return alCat(pad, "let ", mv, " = ", sstr, "\n", xarSwRenderMatchIfClauses(mv, cls2, mode, lvl, env2, stbl, true, nil))
 	}
 }
 
@@ -1050,7 +1322,7 @@ func xarSwRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarSwRenderStmts(body, mode, lvl, env, stbl, acc)
 				} else {
-					pbnds, env2 := xarSwLetPrepLoop(bnds, env, env, stbl, nil)
+					pbnds, env2 := xarSwLetPrepLoop(bnds, body, env, env, stbl, nil)
 					cmt := func() any { if alEqual(hn, "par-let") { return alCat(xarSwIndent(lvl), "// par-let\n") }; return "" }()
 					bstr := alCat(cmt, xarSwEmitLetBnds(pbnds, lvl, nil))
 					return xarSwRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
@@ -1065,7 +1337,7 @@ func xarSwRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 				if (!alTruthy(xarProperListP(bnds))) {
 					return xarSwRenderStmts(body, mode, lvl, env, stbl, acc)
 				} else {
-					env2, bstr := xarSwLetstarEmitLoop(bnds, lvl, env, stbl, nil)
+					env2, bstr := xarSwLetstarEmitLoop(bnds, body, lvl, env, stbl, nil)
 					return xarSwRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
 				}
 			}
@@ -1073,15 +1345,9 @@ func xarSwRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 			if (!(pairp(args) && pairp(alTail(args)))) {
 				return bytesConcat(reverse(alCons(xarSwEmitPass(mode, lvl), acc)))
 			} else {
-				env2, bstr := xarSwEmitMvlet(alHead(args), alHead(alTail(args)), lvl, env, stbl)
-				return xarSwRenderStmts(
-					func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }(),
-					mode,
-					lvl,
-					env2,
-					stbl,
-					alCons(bstr, acc),
-				)
+				body := func() any { if (alTail(alTail(args)) == nil) { return []any{nil} }; return alTail(alTail(args)) }()
+				env2, bstr := xarSwEmitMvlet(alHead(args), alHead(alTail(args)), body, lvl, env, stbl)
+				return xarSwRenderStmts(body, mode, lvl, env2, stbl, alCons(bstr, acc))
 			}
 		} else if (alEqual(hn, "if") && (xarProperListLen(args) >= 2)) {
 			els := func() any { if pairp(alTail(alTail(args))) { return alHead(alTail(alTail(args))) }; return nil }()
@@ -1198,7 +1464,7 @@ func xarSwBindParams(params any, isMacro any, env0 any, stbl any) (any, any, any
 	return pnames, ptypes, hasRest, preqs, uniqPs, env1
 }
 
-// Format Swift function parameter declarations using unlabeled `_ name: Type` style (and `Type...` for `&rest`).
+// Format Swift function parameter declarations using unlabeled `_ name: Type` (or `_: Type` for wildcards and `Type...` for `&rest`).
 // local
 func xarSwFmtFnParams(pnames any, ptypes any, hasRest any, acc any) string {
 	if (pnames == nil) {
@@ -1207,7 +1473,8 @@ func xarSwFmtFnParams(pnames any, ptypes any, hasRest any, acc any) string {
 		nm := alHead(pnames)
 		ty := alHead(ptypes)
 		isLast := (alTail(pnames) == nil)
-		entry := func() any { if (alTruthy(hasRest) && alTruthy(isLast)) { return alCat("_ ", nm, ": ", ty, "...") }; return alCat("_ ", nm, ": ", ty) }()
+		pname := func() any { if alEqual(nm, "_") { return "_" }; return alCat("_ ", nm) }()
+		entry := func() any { if (alTruthy(hasRest) && alTruthy(isLast)) { return alCat(pname, ": ", ty, "...") }; return alCat(pname, ": ", ty) }()
 		return xarSwFmtFnParams(alTail(pnames), alTail(ptypes), hasRest, alCons(entry, acc))
 	}
 }
@@ -1295,7 +1562,8 @@ func xarSwRenderDefunEnv(form any, kindTag string, lvl int64, inMod bool, env0 a
 		hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEv(rest, evset)
 		retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
 		pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarSwBindParams(params, alEqual(kindTag, "macro"), env0, stblTp)
-		stblFn := xarSwRecordBoolParams(pnames, ptypes, alPut(stblTp, "__sw_lbools", map[any]any{}))
+		stblM := alPut(alPut(stblTp, "__sw_lbools", map[any]any{}), "__sw_muts", xarSkCollectMuts(body, map[any]any{}))
+		stblFn := xarSwRecordBoolParams(pnames, ptypes, stblM)
 		reqs := xarAppendFast(paramReqs, reqs0)
 		ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
 		retAnn := func() any { if alTruthy(hasRet) { return xarSwRenderTypeTp(retTyExpr, kw, env1, stblFn, tpset) }; return "Any?" }()
@@ -1595,9 +1863,9 @@ func xarSwRenderTopForm(f any, lvl int64, inMod bool, env any, stbl any, annotat
 		} else if alEqual(hn, "export") {
 			return alCat(pad, "// export: ", xarSanitizeComment(stringJoin(xarExportNames(alTail(f), nil), ", "), nil), "\n\n")
 		} else if alEqual(hn, "extern-c") {
-			return xarRenderExternC(f, env, "swift")
+			return xarSwIndentBlock(xarRenderExternC(f, env, "swift"), pad)
 		} else if alEqual(hn, "export-c") {
-			return xarRenderExportC(f, env, "swift")
+			return xarSwIndentBlock(xarRenderExportC(f, env, "swift"), pad)
 		} else if alEqual(hn, "import") {
 			return xarSwRenderImport(alTail(f), lvl, stbl)
 		} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
