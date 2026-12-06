@@ -1,0 +1,259 @@
+{
+  "description": "Pinned 10-candidate feature & score parity fixture between online ml_score_online and offline AlienDW feature extraction.",
+  "explorer_world": "Europa",
+  "now_unix": 1704500000,
+  "posts": [
+    {
+      "id": 1,
+      "world": "Europa",
+      "likes": 42,
+      "comments": 6,
+      "caption_len": 72,
+      "author_pop": 82,
+      "created_at": 1704492800
+    },
+    {
+      "id": 2,
+      "world": "Mars",
+      "likes": 18,
+      "comments": 2,
+      "caption_len": 54,
+      "author_pop": 45,
+      "created_at": 1704464000
+    },
+    {
+      "id": 3,
+      "world": "Titan",
+      "likes": 95,
+      "comments": 11,
+      "caption_len": 88,
+      "author_pop": 91,
+      "created_at": 1704498200
+    },
+    {
+      "id": 4,
+      "world": "Kepler",
+      "likes": 5,
+      "comments": 0,
+      "caption_len": 30,
+      "author_pop": 20,
+      "created_at": 1704300000
+    },
+    {
+      "id": 5,
+      "world": "Pandora",
+      "likes": 64,
+      "comments": 8,
+      "caption_len": 65,
+      "author_pop": 70,
+      "created_at": 1704485600
+    },
+    {
+      "id": 6,
+      "world": "Gliese",
+      "likes": 12,
+      "comments": 1,
+      "caption_len": 110,
+      "author_pop": 33,
+      "created_at": 1704413600
+    },
+    {
+      "id": 7,
+      "world": "Europa",
+      "likes": 110,
+      "comments": 14,
+      "caption_len": 80,
+      "author_pop": 95,
+      "created_at": 1704499100
+    },
+    {
+      "id": 8,
+      "world": "Mars",
+      "likes": 3,
+      "comments": 0,
+      "caption_len": 20,
+      "author_pop": 15,
+      "created_at": 1704000000
+    },
+    {
+      "id": 9,
+      "world": "Pandora",
+      "likes": 51,
+      "comments": 5,
+      "caption_len": 77,
+      "author_pop": 62,
+      "created_at": 1704456800
+    },
+    {
+      "id": 10,
+      "world": "Titan",
+      "likes": 29,
+      "comments": 3,
+      "caption_len": 60,
+      "author_pop": 58,
+      "created_at": 1704478400
+    }
+  ],
+  "expected_scores": [
+    {
+      "id": 1,
+      "score": 0.977497398853302,
+      "score_pm": 977,
+      "top_feature": "same_world",
+      "features": [
+        1,
+        0.7288135593220338,
+        0.8571428571428571,
+        0.82,
+        0.2,
+        0.6,
+        0.5786461716451634,
+        0.6
+      ]
+    },
+    {
+      "id": 2,
+      "score": 0.5835785865783691,
+      "score_pm": 584,
+      "top_feature": "world_prior",
+      "features": [
+        0,
+        0.6868686868686869,
+        0.5454545454545454,
+        0.45,
+        0.2,
+        0.45,
+        0.45299061217945236,
+        0.2
+      ]
+    },
+    {
+      "id": 3,
+      "score": 0.8506327271461487,
+      "score_pm": 851,
+      "top_feature": "freshness",
+      "features": [
+        0,
+        0.65,
+        1,
+        0.91,
+        0.2,
+        0.7333333333333333,
+        0.7022074140719747,
+        1
+      ]
+    },
+    {
+      "id": 4,
+      "score": 0.47572341561317444,
+      "score_pm": 476,
+      "top_feature": "world_prior",
+      "features": [
+        0,
+        0.6410256410256411,
+        0.17910447761194032,
+        0.2,
+        0.2,
+        0.25,
+        0.2756553029581623,
+        0
+      ]
+    },
+    {
+      "id": 5,
+      "score": 0.7678203582763672,
+      "score_pm": 768,
+      "top_feature": "prior_comments",
+      "features": [
+        0,
+        0.7298850574712644,
+        0.75,
+        0.7,
+        0.2,
+        0.5416666666666666,
+        0.6422134261377903,
+        0.8
+      ]
+    },
+    {
+      "id": 6,
+      "score": 0.49416667222976685,
+      "score_pm": 494,
+      "top_feature": "caption_len",
+      "features": [
+        0,
+        0.6269430051813472,
+        0.3333333333333333,
+        0.33,
+        0.2,
+        0.9166666666666666,
+        0.394607593455621,
+        0.1
+      ]
+    },
+    {
+      "id": 7,
+      "score": 0.9929325580596924,
+      "score_pm": 993,
+      "top_feature": "same_world",
+      "features": [
+        1,
+        0.7288135593220338,
+        1,
+        0.95,
+        0.2,
+        0.6666666666666666,
+        0.7245431078942052,
+        1
+      ]
+    },
+    {
+      "id": 8,
+      "score": 0.4559977650642395,
+      "score_pm": 456,
+      "top_feature": "world_prior",
+      "features": [
+        0,
+        0.6868686868686869,
+        0.08,
+        0.15,
+        0.2,
+        0.16666666666666666,
+        0.21327605555690624,
+        0
+      ]
+    },
+    {
+      "id": 9,
+      "score": 0.6240265965461731,
+      "score_pm": 624,
+      "top_feature": "world_prior",
+      "features": [
+        0,
+        0.7298850574712644,
+        0.5,
+        0.62,
+        0.2,
+        0.6416666666666667,
+        0.6078836490125273,
+        0.5
+      ]
+    },
+    {
+      "id": 10,
+      "score": 0.6357951164245605,
+      "score_pm": 636,
+      "top_feature": "freshness",
+      "features": [
+        0,
+        0.65,
+        0.6666666666666666,
+        0.58,
+        0.2,
+        0.5,
+        0.5232611356403316,
+        0.3
+      ]
+    }
+  ]
+}
