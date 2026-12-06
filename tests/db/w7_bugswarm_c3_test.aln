@@ -252,13 +252,18 @@
        (let ((rs (sqlc/sqlcompatresult-rows qr)))
          (assert! (and (fx= (len rs) 4) (fx= (db-int-or (car (car rs)) -1) 4))
                   "W2: COUNT(*) OVER () returns 4 on 4 rows"))))
-    ;; W3: Negative LAG/LEAD offset must fail cleanly with DbErrSql (no OOB crash!)
-    (assert! (match (sw/sql-win-query snap "SELECT LAG(v, -1, 0) OVER (ORDER BY id) AS x FROM t")
-               ((res/Err _) t) (_ nil))
-             "W3a: negative LAG offset rejected")
-    (assert! (match (sw/sql-win-query snap "SELECT LEAD(v, -2, 0) OVER (ORDER BY id) AS x FROM t")
-               ((res/Err _) t) (_ nil))
-             "W3b: negative LEAD offset rejected")
+    ;; W3: a negative LAG/LEAD offset must not index out of bounds. SQLite 3.34.1 reads it as the opposite
+    ;; direction (LAG(v, -1) is LEAD(v, 1)), which R70's offset handling implements, so check those values.
+    (assert! (match (sw/sql-win-query snap "SELECT LAG(v, -1, 0) OVER (ORDER BY id) AS x FROM t ORDER BY id")
+               ((res/Ok qr) (equal (sqlc/sqlcompatresult-rows qr)
+                                   (list (list (dbt/DbInt 20)) (list (dbt/DbNull)) (list (dbt/DbInt 5)) (list (dbt/DbInt 0)))))
+               (_ nil))
+             "W3a: negative LAG offset looks forward like SQLite")
+    (assert! (match (sw/sql-win-query snap "SELECT LEAD(v, -2, 0) OVER (ORDER BY id) AS x FROM t ORDER BY id")
+               ((res/Ok qr) (equal (sqlc/sqlcompatresult-rows qr)
+                                   (list (list (dbt/DbInt 0)) (list (dbt/DbInt 0)) (list (dbt/DbInt 10)) (list (dbt/DbInt 20)))))
+               (_ nil))
+             "W3b: negative LEAD offset looks backward like SQLite")
     ;; W4: Float default in LAG/LEAD
     (match (sw/sql-win-query snap "SELECT id, LAG(v, 1, 0.5) OVER (ORDER BY id) AS lv FROM t ORDER BY id")
       ((res/Err e) (error (cat "W4 failed: " (dbt/db-err-msg e))))
@@ -519,12 +524,16 @@
 
 ;; Regressions J1-J3 + JSONB edge cases (UTF-8, surrogates, depth cap, dup keys, GIN rebuild).
 (def- test-jsonb-regressions () -> bool !io
-  (let* (;; J1: Crafted AJNB TAG-I64 outside 61-bit range must be rejected by jsonb-from-u8-vec!
+  (let* (;; J1: a crafted AJNB TAG-I64 holding INT64_MAX (outside the 61-bit fixnum range) must load without a crash.
+         ;; Since R70 the tag stores the whole i64 range exactly (jsonb-parse writes such ids) and every consumer is
+         ;; BigInt-safe, so the value renders exactly and contains itself instead of being rejected.
          (raw-j1 (cat "AJNB" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
                       (bytes-byte 3) (bytes-u32 4294967295) (bytes-u32 2147483647)))
          (v-j1 (u8-vec-copy-str (u8-vec-make (len raw-j1) 0) 0 raw-j1))
-         (_ (assert! (match (jb/jsonb-from-u8-vec v-j1) ((res/Err _) t) (_ nil))
-                     "J1: AJNB TAG-I64 outside 61-bit range rejected cleanly"))
+         (_ (assert! (match (jb/jsonb-from-u8-vec v-j1)
+                       ((res/Ok j) (and (equal (jb/jsonb-to-json j) "9223372036854775807") (jb/jsonb-contains? j j)))
+                       (_ nil))
+                     "J1: AJNB TAG-I64 INT64_MAX loads exactly and stays BigInt-safe"))
          ;; J2: jsonb-parse must reject invalid UTF-8 bytes
          (bad-utf8 (cat "\"" (bytes-byte 255) "\""))
          (_ (assert! (match (jb/jsonb-parse bad-utf8) ((res/Err _) t) (_ nil))
