@@ -26,7 +26,8 @@
           reconcileoutput-snapshot reconcileoutput-packet reconcileoutput-bytes
           reconcileoutput-used-full-reset reconcileoutput-next-view-epoch
           compute-lis-indices plan-child-moves
-          reconcile-trees emit-recovery-reset-patch)
+          reconcile-trees emit-recovery-reset-patch
+          reconcile-trees-profile emit-recovery-reset-patch-profile)
 
   ;; ---------------------------------------------------------------------------
   ;; Committed tree snapshot and reconciler output structs
@@ -498,6 +499,106 @@
         (match st1
           ((res/Err e) (res/Err e))
           ((res/Ok _) (validate-pres-nodes (cdr pres) st1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Profile admission mirroring am_rt_mk_vnode and lay_fill (ALIEN-UI-DESIGN §2.1, §3.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a scalar prop is admitted by profile, fits the am_rt_mk_vnode i32 (or raw u32
+  ;; color/field) range, and its wire value passes am-prop-i32-valid-p.
+  (def- vnode-prop-i32-ok? ((profile i64) (pid i64) (val i64)) -> bool
+    (let ((raw-u32 (or (= pid (p/AM-PROP-BG-RGBA)) (= pid (p/AM-PROP-FG-RGBA))
+                       (= pid (p/AM-PROP-BORDER-RGBA)) (= pid (p/AM-PROP-FIELD-ID)))))
+      (and (p/am-profile-prop-i32-p profile pid)
+           (>= val -2147483648)
+           (<= val (if raw-u32 4294967295 2147483647))
+           (p/am-prop-i32-valid-p pid (if (> val 2147483647) (- val 4294967296) val)))))
+
+  ;; Return AM_ERR_INVALID for the first scalar prop am_rt_mk_vnode would reject, else 0.
+  (def- vnode-props-i32-err ((profile i64) (ps (list ui/PropI32))) -> i64
+    (cond
+      ((null ps) 0)
+      ((vnode-prop-i32-ok? profile (ui/propi32-prop-id (car ps)) (ui/propi32-val (car ps)))
+       (vnode-props-i32-err profile (cdr ps)))
+      (t (p/AM-ERR-INVALID))))
+
+  ;; Validate one string prop: profile membership, the 65,535 B cap, and the AM_VIEW_NATIVE-only
+  ;; NATIVE_KIND grammar and NATIVE_CONFIG (8,192 B, no NUL, UTF-8) rules; returns 0 or an error.
+  (def- vnode-prop-str-err ((profile i64) (kind i64) (pid i64) (s str)) -> i64
+    (let ((native (= kind (p/AM-VIEW-NATIVE))))
+      (cond
+        ((or (not (p/am-profile-prop-str-p profile pid)) (> (len s) 65535)) (p/AM-ERR-INVALID))
+        ((= pid (p/AM-PROP-NATIVE-KIND))
+         (if (and native (cod/ascii-id-valid? s (p/AM-NATIVE-KIND-MAX-BYTES))) 0 (p/AM-ERR-INVALID)))
+        ((not (= pid (p/AM-PROP-NATIVE-CONFIG))) 0)
+        ((or (not native) (> (len s) (p/AM-NATIVE-CONFIG-MAX-BYTES)) (cod/bytes-have-nul? s))
+         (p/AM-ERR-INVALID))
+        ((not (cod/utf8-valid? s)) (p/AM-ERR-UTF8))
+        (t 0))))
+
+  ;; Return the first string-prop error on a node of view kind, else 0.
+  (def- vnode-props-str-err ((profile i64) (kind i64) (ps (list ui/PropStr))) -> i64
+    (if (null ps)
+      0
+      (let ((e (vnode-prop-str-err profile kind (ui/propstr-prop-id (car ps)) (ui/propstr-val (car ps)))))
+        (if (= e 0) (vnode-props-str-err profile kind (cdr ps)) e))))
+
+  ;; Return AM_ERR_INVALID for the first binding outside the profile's bindability matrix
+  ;; for view kind (or with a handler id outside u32), else 0.
+  (def- vnode-binds-err ((profile i64) (kind i64) (bs (list ui/EventBind))) -> i64
+    (cond
+      ((null bs) 0)
+      ((and (p/am-profile-event-bindable-p profile kind (ui/eventbind-ev-kind (car bs)))
+            (>= (ui/eventbind-handler-id (car bs)) 0)
+            (<= (ui/eventbind-handler-id (car bs)) 4294967295))
+       (vnode-binds-err profile kind (cdr bs)))
+      (t (p/AM-ERR-INVALID))))
+
+  ;; Admit one VNode the way am_rt_mk_vnode does: view kind, props, mandatory NATIVE_KIND, binds.
+  (def- vnode-profile-err ((profile i64) (vn ui/VNode)) -> i64
+    (let* ((kind (ui/vnode-kind vn))
+           (e1 (if (p/am-profile-view-admitted-p profile kind)
+                 (vnode-props-i32-err profile (ui/vnode-props-i32 vn))
+                 (p/AM-ERR-INVALID)))
+           (e2 (if (= e1 0) (vnode-props-str-err profile kind (ui/vnode-props-str vn)) e1)))
+      (cond
+        ((not (= e2 0)) e2)
+        ((and (= kind (p/AM-VIEW-NATIVE))
+              (= (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-KIND))) 0))
+         (p/AM-ERR-INVALID))
+        (t (vnode-binds-err profile kind (ui/vnode-binds vn))))))
+
+  ;; Admit LayoutNodes depth-first (LazyList rows included), threading the aggregate
+  ;; AM_PROP_NATIVE_CONFIG byte count; returns (error-or-0 . aggregate-bytes).
+  (def- profile-admit-nodes ((profile i64) (ns (list lay/LayoutNode)) (agg i64)) -> (pair i64 i64)
+    (if (null ns)
+      (cons 0 agg)
+      (let* ((vn (lay/layoutnode-vnode (car ns)))
+             (e (vnode-profile-err profile vn)))
+        (if (not (= e 0))
+          (cons e agg)
+          (let ((r (profile-admit-nodes profile (lay/layoutnode-children (car ns))
+                                        (+ agg (len (ui/vnode-get-str vn (p/AM-PROP-NATIVE-CONFIG)))))))
+            (if (= (car r) 0) (profile-admit-nodes profile (cdr ns) (cdr r)) r))))))
+
+  ;; Collect presentation root LayoutNodes in stack order.
+  (def- pres-root-nodes ((pres (list (tuple i64 lay/LayoutNode i64 str))) (acc (list lay/LayoutNode)))
+    -> (list lay/LayoutNode)
+    (if (null pres) (reverse acc) (pres-root-nodes (cdr pres) (cons (at (car pres) 1) acc))))
+
+  ;; Admit the staged main and presentation trees under profile, then enforce the unconditional
+  ;; aggregate NATIVE_CONFIG cap of the AM_SLAB_MAX tier this engine models (64 KiB, AM_ERR_OOM).
+  (def- validate-profile-all ((profile i64) (root (res/Option lay/LayoutNode))
+                              (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result i64 i64)
+    (let* ((nodes (match root
+                    ((res/None) (pres-root-nodes pres nil))
+                    ((res/Some rn) (cons rn (pres-root-nodes pres nil)))))
+           (r (profile-admit-nodes profile nodes 0)))
+      (cond
+        ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
+        ((not (= (car r) 0)) (res/Err (car r)))
+        ((> (cdr r) (p/AM-NATIVE-CONFIG-AGG-LARGE)) (res/Err (p/AM-ERR-OOM)))
+        (t (res/Ok 0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Property, binding, frame, and scroll diff helpers (sorted ascending prop_id)
@@ -1493,21 +1594,21 @@
          (<= (fxshr cost 20) 4194304)))
 
   ;; Count and validate i32 props that would survive default-value filtering.
-  (def- dry-run-props-i32 ((ps (list ui/PropI32)) (acc i64)) -> i64
+  (def- dry-run-props-i32 ((profile i64) (ps (list ui/PropI32)) (acc i64)) -> i64
     (if (or (null ps) (< acc 0))
       acc
       (let* ((x (car ps))
              (pid (ui/propi32-prop-id x)))
         (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
                 (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
-          (if (not (p/am-prop-is-i32 pid))
+          (if (not (p/am-profile-prop-i32-p profile pid))
             -1
             (let ((na (+ acc (reset-cost 11 1))))
-              (if (reset-cost-fits? na) (dry-run-props-i32 (cdr ps) na) -1)))
-          (dry-run-props-i32 (cdr ps) acc)))))
+              (if (reset-cost-fits? na) (dry-run-props-i32 profile (cdr ps) na) -1)))
+          (dry-run-props-i32 profile (cdr ps) acc)))))
 
   ;; Dry-run count and validate string props into packed (bytes << 20 | ops), or -1 on fallback.
-  (def- dry-run-props-str ((ps (list ui/PropStr)) (is-tf bool) (acc i64)) -> i64
+  (def- dry-run-props-str ((profile i64) (ps (list ui/PropStr)) (is-tf bool) (acc i64)) -> i64
     (if (or (null ps) (< acc 0))
       acc
       (let* ((x (car ps))
@@ -1515,24 +1616,24 @@
              (val (ui/propstr-val x))
              (slen (len val)))
         (if (or (and is-tf (= pid (p/AM-PROP-TEXT))) (> slen 0))
-          (if (or (not (p/am-prop-is-str pid)) (> slen 65535) (not (cod/utf8-valid? val)))
+          (if (or (not (p/am-profile-prop-str-p profile pid)) (> slen 65535) (not (cod/utf8-valid? val)))
             -1
             (let ((na (+ acc (reset-cost (+ 9 slen) 1))))
-              (if (reset-cost-fits? na) (dry-run-props-str (cdr ps) is-tf na) -1)))
-          (dry-run-props-str (cdr ps) is-tf acc)))))
+              (if (reset-cost-fits? na) (dry-run-props-str profile (cdr ps) is-tf na) -1)))
+          (dry-run-props-str profile (cdr ps) is-tf acc)))))
 
   ;; Dry-run count and validate event bindings into packed (bytes << 20 | ops), or -1 on fallback.
-  (def- dry-run-binds ((bs (list ui/EventBind)) (acc i64)) -> i64
+  (def- dry-run-binds ((profile i64) (bs (list ui/EventBind)) (acc i64)) -> i64
     (if (or (null bs) (< acc 0))
       acc
       (let ((evk (ui/eventbind-ev-kind (car bs))))
-        (if (or (< evk 1) (> evk 9))
+        (if (not (p/am-profile-event-admitted-p profile evk))
           -1
           (let ((na (+ acc (reset-cost 10 1))))
-            (if (reset-cost-fits? na) (dry-run-binds (cdr bs) na) -1))))))
+            (if (reset-cost-fits? na) (dry-run-binds profile (cdr bs) na) -1))))))
 
   ;; Dry-run count and validate one LayoutNode subtree into packed (bytes << 20 | ops), or -1.
-  (def- dry-run-node ((ln lay/LayoutNode) (is-child bool) (acc i64)) -> i64
+  (def- dry-run-node ((profile i64) (ln lay/LayoutNode) (is-child bool) (acc i64)) -> i64
     (if (< acc 0)
       -1
       (let* ((vn (lay/layoutnode-vnode ln))
@@ -1542,7 +1643,7 @@
              (fy (lay/frame-y-q4 fr))
              (fw (lay/frame-w-q4 fr))
              (fh (lay/frame-h-q4 fr)))
-        (if (or (< kind 0) (> kind 11)
+        (if (or (not (p/am-profile-view-admitted-p profile kind))
                 (< fw 0) (< fh 0)
                 (< fx (p/AM-Q4-COORD-MIN)) (> fx (p/AM-Q4-COORD-MAX))
                 (< fy (p/AM-Q4-COORD-MIN)) (> fy (p/AM-Q4-COORD-MAX))
@@ -1558,9 +1659,9 @@
                  (vn-ps (ui/vnode-props-str vn))
                  (vn-bs (ui/vnode-binds vn))
                  (a1 (+ acc base-add))
-                 (a2 (if (null vn-pi) a1 (dry-run-props-i32 vn-pi a1)))
-                 (a3 (if (null vn-ps) a2 (dry-run-props-str vn-ps is-tf a2)))
-                 (a4 (if (null vn-bs) a3 (dry-run-binds vn-bs a3)))
+                 (a2 (if (null vn-pi) a1 (dry-run-props-i32 profile vn-pi a1)))
+                 (a3 (if (null vn-ps) a2 (dry-run-props-str profile vn-ps is-tf a2)))
+                 (a4 (if (null vn-bs) a3 (dry-run-binds profile vn-bs a3)))
                  (a5 (match (lay/layoutnode-list-window ln)
                        ((res/None) a4)
                        ((res/Some lw)
@@ -1585,17 +1686,17 @@
                           (+ a5 (reset-cost 17 1)))))))
             (if (reset-cost-fits? a6)
               (let ((kids (lay/layoutnode-children ln)))
-                (if (null kids) a6 (dry-run-children kids a6)))
+                (if (null kids) a6 (dry-run-children profile kids a6)))
               -1))))))
 
   ;; Dry-run count and validate child LayoutNodes into packed (bytes << 20 | ops).
-  (def- dry-run-children ((cs (list lay/LayoutNode)) (acc i64)) -> i64
+  (def- dry-run-children ((profile i64) (cs (list lay/LayoutNode)) (acc i64)) -> i64
     (if (or (null cs) (< acc 0))
       acc
-      (dry-run-children (cdr cs) (dry-run-node (car cs) t acc))))
+      (dry-run-children profile (cdr cs) (dry-run-node profile (car cs) t acc))))
 
   ;; Dry-run count and validate presentation entries and their subtrees into packed (bytes << 20 | ops).
-  (def- dry-run-pres ((ps (list (tuple i64 lay/LayoutNode i64 str))) (acc i64)) -> i64
+  (def- dry-run-pres ((profile i64) (ps (list (tuple i64 lay/LayoutNode i64 str))) (acc i64)) -> i64
     (if (or (null ps) (< acc 0))
       acc
       (let* ((e (car ps))
@@ -1604,11 +1705,11 @@
              (tlen (len title)))
         (if (or (< pk 1) (> pk 3) (> tlen 65535) (not (cod/utf8-valid? title)))
           -1
-          (dry-run-pres (cdr ps) (dry-run-node (at e 1) nil (+ acc (reset-cost (+ 11 tlen) 0))))))))
+          (dry-run-pres profile (cdr ps) (dry-run-node profile (at e 1) nil (+ acc (reset-cost (+ 11 tlen) 0))))))))
 
   ;; Prove a FULL_RESET fits without mounting or encoding it. The sizing walk
   ;; uses conservative bounds; an inconclusive result defers to the encoder.
-  (def- dry-run-reset-fits? ((root (res/Option lay/LayoutNode))
+  (def- dry-run-reset-fits? ((profile i64) (root (res/Option lay/LayoutNode))
                              (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> bool
     (if (> (len pres) 255)
       nil
@@ -1616,11 +1717,11 @@
              (a0 (reset-cost (+ (p/AM-AMBP-HDR-SIZE) (if has-root 7 2)) (if has-root 2 1)))
              (a1 (match root
                    ((res/None) a0)
-                   ((res/Some rn) (dry-run-node rn nil a0)))))
-        (reset-cost-fits? (dry-run-pres pres a1)))))
+                   ((res/Some rn) (dry-run-node profile rn nil a0)))))
+        (reset-cost-fits? (dry-run-pres profile pres a1)))))
 
   ;; Execute one full or incremental reconcile pass and encode AMBP v1.
-  (def- run-reconcile-pass ((prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+  (def- run-reconcile-pass ((profile i64) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
                             (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
                             (is-reset bool) (view-epoch i64) (frame-seq i64)
                             (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result (tuple TreeSnapshot cod/AmbpPacket str bool) i64)
@@ -1676,15 +1777,15 @@
            (pkt (cod/make-ambppacket flags view-epoch frame-seq all-ops))
            (snap (make-treesnapshot mroot mpres (diffacc-next-id acc-f)
                                     view-epoch frame-seq measure-env-gen)))
-      (match (cod/encode-ambp pkt)
+      (match (cod/encode-ambp-profile profile pkt)
         ((res/Err e) (res/Err e))
         ((res/Ok bs) (res/Ok (vec snap pkt bs (diffacc-needs-reset acc-f)))))))
 
   ;; Execute FULL_RESET reconcile pass and package its ReconcileOutput.
-  (def- emit-full-reset-output ((next-root (res/Option lay/LayoutNode))
+  (def- emit-full-reset-output ((profile i64) (next-root (res/Option lay/LayoutNode))
                                 (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
                                 (next-view-epoch i64) (measure-env-gen i64)) -> (res/Result ReconcileOutput i64)
-    (match (run-reconcile-pass (empty-tree-snapshot) next-root next-pres
+    (match (run-reconcile-pass profile (empty-tree-snapshot) next-root next-pres
                                t next-view-epoch 1 measure-env-gen nil)
       ((res/Err e) (res/Err e))
       ((res/Ok reset-tup)
@@ -1693,32 +1794,35 @@
 
   ;; Run the incremental pass after proving reset is possible. Reuse any
   ;; reset packet the exact precheck already built if promotion is required.
-  (def- reconcile-incremental ((prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+  (def- reconcile-incremental ((profile i64) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
                                (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
                                (next-view-epoch i64) (measure-env-gen i64)
                                (edits (list (tuple i64 i64 str)))
                                (reset (res/Option ReconcileOutput))) -> (res/Result ReconcileOutput i64)
-    (match (run-reconcile-pass prev next-root next-pres nil (treesnapshot-view-epoch prev)
+    (match (run-reconcile-pass profile prev next-root next-pres nil (treesnapshot-view-epoch prev)
                                (+ (treesnapshot-frame-seq prev) 1) measure-env-gen edits)
       ((res/Err e)
        (if (= e (p/AM-ERR-FRAME-LIMIT))
          (match reset
            ((res/Some out) (res/Ok out))
-           ((res/None) (emit-full-reset-output next-root next-pres next-view-epoch measure-env-gen)))
+           ((res/None) (emit-full-reset-output profile next-root next-pres next-view-epoch measure-env-gen)))
          (res/Err e)))
       ((res/Ok out)
        (if (at out 3)
          (match reset
            ((res/Some saved) (res/Ok saved))
-           ((res/None) (emit-full-reset-output next-root next-pres next-view-epoch measure-env-gen)))
+           ((res/None) (emit-full-reset-output profile next-root next-pres next-view-epoch measure-env-gen)))
          (res/Ok (make-reconcileoutput (at out 0) (at out 1) (at out 2) nil next-view-epoch))))))
 
-  ;; Reconcile next laid-out tree against prev with always-resettable check and auto-promotion.
-  (def reconcile-trees ((prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
-                        (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
-                        (force-full-reset bool) (next-view-epoch i64)
-                        (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
-    (match (validate-layout-all next-root next-pres)
+  ;; Reconcile next laid-out tree against prev under profile with the always-resettable check and
+  ;; auto-promotion, after am_rt_mk_vnode/lay_fill-equivalent profile admission of every node.
+  (def reconcile-trees-profile ((profile i64) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+                                (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
+                                (force-full-reset bool) (next-view-epoch i64)
+                                (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
+    (match (match (validate-profile-all profile next-root next-pres)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (validate-layout-all next-root next-pres)))
       ((res/Err e) (res/Err e))
       ((res/Ok _)
         (if (>= next-view-epoch (p/AM-ROLLOVER-LIMIT))
@@ -1729,14 +1833,23 @@
                                 (>= (treesnapshot-next-node-id prev) (p/AM-ROLLOVER-LIMIT)))))
             (cond
               (must-reset
-               (emit-full-reset-output next-root next-pres next-view-epoch measure-env-gen))
-              ((dry-run-reset-fits? next-root next-pres)
-               (reconcile-incremental prev next-root next-pres next-view-epoch measure-env-gen edits (res/None)))
+               (emit-full-reset-output profile next-root next-pres next-view-epoch measure-env-gen))
+              ((dry-run-reset-fits? profile next-root next-pres)
+               (reconcile-incremental profile prev next-root next-pres next-view-epoch measure-env-gen edits (res/None)))
               (t
-               (match (emit-full-reset-output next-root next-pres next-view-epoch measure-env-gen)
+               (match (emit-full-reset-output profile next-root next-pres next-view-epoch measure-env-gen)
                  ((res/Err e) (res/Err e))
                  ((res/Ok reset)
-                  (reconcile-incremental prev next-root next-pres next-view-epoch measure-env-gen edits (res/Some reset)))))))))))
+                  (reconcile-incremental profile prev next-root next-pres next-view-epoch measure-env-gen
+                                         edits (res/Some reset)))))))))))
+
+  ;; Reconcile next laid-out tree against prev under AM_PROFILE_LEGACY_V1.
+  (def reconcile-trees ((prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+                        (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
+                        (force-full-reset bool) (next-view-epoch i64)
+                        (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
+    (reconcile-trees-profile (p/AM-PROFILE-LEGACY-V1) prev next-root next-pres force-full-reset
+                             next-view-epoch measure-env-gen edits))
 
   ;; ---------------------------------------------------------------------------
   ;; Direct non-failing snapshot recovery reset (renumbers 1..N, zero layout)
@@ -1798,17 +1911,22 @@
                                       (mountedpresententry-title e))
                                  acc)))))
 
-  ;; Emit direct FULL_RESET recovery patch from committed snapshot without running layout.
-  (def emit-recovery-reset-patch ((committed TreeSnapshot) (next-view-epoch i64)) -> (res/Result ReconcileOutput i64)
+  ;; Emit direct FULL_RESET recovery patch from committed snapshot under profile without running layout.
+  (def emit-recovery-reset-patch-profile ((profile i64) (committed TreeSnapshot) (next-view-epoch i64))
+    -> (res/Result ReconcileOutput i64)
     (if (>= next-view-epoch (p/AM-ROLLOVER-LIMIT))
       (res/Err (p/AM-ERR-EPOCH-EXHAUSTED))
       (let ((rroot (match (treesnapshot-root committed)
                      ((res/None) (res/None))
                      ((res/Some rn) (res/Some (mounted-to-recovery-layout rn)))))
             (rpres (map-pres-recovery (treesnapshot-present-stack committed) nil)))
-        (match (run-reconcile-pass (empty-tree-snapshot) rroot rpres t
+        (match (run-reconcile-pass profile (empty-tree-snapshot) rroot rpres t
                                    next-view-epoch 1 (treesnapshot-measure-env-gen committed) nil)
           ((res/Err e) (res/Err e))
           ((res/Ok tup)
            (res/Ok (make-reconcileoutput (at tup 0) (at tup 1) (at tup 2)
-                                         t (+ next-view-epoch 1)))))))))
+                                         t (+ next-view-epoch 1))))))))
+
+  ;; Emit direct FULL_RESET recovery patch from committed snapshot under AM_PROFILE_LEGACY_V1.
+  (def emit-recovery-reset-patch ((committed TreeSnapshot) (next-view-epoch i64)) -> (res/Result ReconcileOutput i64)
+    (emit-recovery-reset-patch-profile (p/AM-PROFILE-LEGACY-V1) committed next-view-epoch)))

@@ -901,13 +901,17 @@ static void rec_setup(Rec *R, AmApp *app, uint8_t *ob, uint8_t *nb) {
 /* Turn entry points                                                         */
 /* ========================================================================= */
 
-/* Writer-derived conservative FULL_RESET wire upper bound (ALIEN-UI-DESIGN §3.1). */
+/* Writer-derived conservative FULL_RESET wire upper bound (ALIEN-UI-DESIGN §3.1). Every
+ * AM_VIEW_SCROLL_VIEW also emits a 17-byte AM_BP_SCROLL_RESTORE in a FULL_RESET (rec_emit),
+ * which the per-node CREATE + INSERT_CHILD + SET_FRAME budget does not cover. */
 static size_t rec_reset_wire_bound(const Rec *R) {
     size_t node_count = R->nh->node_count;
     size_t total_i32 = 0, total_str = 0, total_str_bytes = 0, total_binds = 0, total_lazy = 0;
+    size_t total_scroll = 0;
     for (uint32_t i = 0; i < R->nh->node_count; ++i) {
         const AmTNode *n = &R->nn[i];
         if (n->kind == AM_VIEW_LAZY_LIST) total_lazy += 1U;
+        if (n->kind == AM_VIEW_SCROLL_VIEW) total_scroll += 1U;
         total_binds += n->bind_count;
         const AmTProp *pr = am_tree_props(R->nb, n);
         for (uint32_t p = 0; p < n->prop_count; ++p) {
@@ -931,6 +935,7 @@ static size_t rec_reset_wire_bound(const Rec *R) {
          + total_str * 9U + total_str_bytes
          + total_binds * 10U
          + total_lazy * 57U
+         + total_scroll * 17U
          + present_count * 12U + total_present_title_bytes;
 }
 

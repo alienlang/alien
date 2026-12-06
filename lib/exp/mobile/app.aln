@@ -341,6 +341,10 @@
       ((and (= (car (car xs)) k) (= (cdr (car xs)) id)) t)
       (t (async-member? k id (cdr xs)))))
 
+  ;; AMEF bytes already staged this turn: the 16-byte header plus 8 + payload per record.
+  (def- amef-staged-bytes ((acc (list cod/AmefRecord)) (n i64)) -> i64
+    (if (null acc) n (amef-staged-bytes (cdr acc) (+ n 8 (len (cod/amefrecord-payload (car acc)))))))
+
   ;; Register emitted effects into pending-async table (enforcing 256-slot cap and ID rollover).
   ;; Prepend each receipt to the reverse accumulator instead of copying prior receipts.
   (def- register-effects ((profile i64) (effs (list ui/Effect)) (pend (list (pair i64 i64)))
@@ -355,18 +359,23 @@
                (or (= k (p/AM-EFF-TIMER))
                  (= k (p/AM-EFF-HTTP))
                  (= k (p/AM-EFF-STORAGE))
-                 (= k (p/AM-EFF-NATIVE)))))
+                 (= k (p/AM-EFF-NATIVE))))
+             (frame-err (if (= k (p/AM-EFF-NATIVE))
+                          (match (cod/validate-eff-native-payload pay) ((res/Err e) e) ((res/Ok _) 0))
+                          0))
+             ;; One more record must fit the 256 KiB AMEF buffer (AM_SLAB_MAX effect_buf_bytes).
+             (overflow (> (+ (amef-staged-bytes acc (p/AM-AMEF-HDR-SIZE)) 8 (len pay)) 262144)))
+        ;; Same precedence as am_runtime.c add_effect: kind admission, payload size and
+        ;; AM_EFF_NATIVE framing (INVALID / UTF8) precede the id-rollover and slot caps, then the
+        ;; UI_V1 pre-commit AMEF guard (AM_ERR_OOM) and am_amef_add's count and space caps.
         (cond
           ((not (p/am-profile-effect-admitted-p profile k)) (res/Err (p/AM-ERR-INVALID)))
+          ((> (len pay) 65535) (res/Err (p/AM-ERR-INVALID)))
+          ((not (= frame-err 0)) (res/Err frame-err))
           ((>= next-id (p/AM-ROLLOVER-LIMIT)) (res/Err (p/AM-ERR-EFFECT-CAP)))
           ((and tracks-async (>= (len pend) (p/AM-MAX-EFFECTS-LIVE))) (res/Err (p/AM-ERR-EFFECT-CAP)))
-          ((= k (p/AM-EFF-NATIVE))
-           (match (cod/validate-eff-native-payload pay)
-             ((res/Err e) (res/Err e))
-             ((res/Ok _)
-              (let ((pend1 (cons (cons async-evk next-id) pend))
-                    (rec (cod/make-amefrecord next-id k pay)))
-                (register-effects profile (cdr effs) pend1 (+ next-id 1) (cons rec acc))))))
+          ((and overflow (= profile (p/AM-PROFILE-UI-V1))) (res/Err (p/AM-ERR-OOM)))
+          ((or overflow (>= (len acc) (p/AM-MAX-EFFECTS-LIVE))) (res/Err (p/AM-ERR-EFFECT-CAP)))
           (t
            (let ((pend1 (if tracks-async (cons (cons async-evk next-id) pend) pend))
                  (rec (cod/make-amefrecord next-id k pay)))
@@ -600,10 +609,7 @@
       (res/Ok (reverse acc))
       (let* ((e (car ps))
              (pk (ui/presententry-pres-kind e))
-             (eh (if (and (= profile (p/AM-PROFILE-UI-V1)) (= pk (p/AM-PRES-SHEET)))
-                   (let ((sh (- vp-h (p/AM-SHEET-TOP-MARGIN-Q4))))
-                     (if (< sh 0) 0 sh))
-                   vp-h)))
+             (eh (lay/pres-root-h-q4 profile pk vp-h)))
         (match (lay/layout-tree (ui/presententry-root e) vp-w eh ctx)
           ((res/Err err) (res/Err err))
           ((res/Ok ln)
@@ -657,7 +663,7 @@
                  (pend1 (res/some-val (remove-async k id (appruntime-pending-async rt) nil)))
                  (pkt (cod/make-ambppacket 0 (appruntime-committed-view-epoch rt)
                                            (appruntime-committed-frame-seq rt) nil)))
-            (match (cod/encode-ambp pkt)
+            (match (cod/encode-ambp-profile (appruntime-profile rt) pkt)
               ((res/Err e) (res/Err e))
               ((res/Ok pbytes)
                (let* ((st (make-stagedturn (appruntime-state rt) nil
@@ -705,8 +711,9 @@
       ((appruntime-unacked-effects rt)
        (res/Err (p/AM-ERR-EFFECTS-PENDING)))
       (t
-       (match (rec/emit-recovery-reset-patch (appruntime-committed-snapshot rt)
-                                             (appruntime-next-view-epoch rt))
+       (match (rec/emit-recovery-reset-patch-profile (appruntime-profile rt)
+                                                     (appruntime-committed-snapshot rt)
+                                                     (appruntime-next-view-epoch rt))
          ((res/Err e) (res/Err e))
          ((res/Ok rout)
           (let* ((tok (+ (appruntime-pending-token rt) 1))
@@ -822,19 +829,21 @@
                          (match (layout-pres-entries (appruntime-profile rt) (ui/viewtree-present-stack vt) vp-w vp-h lctx nil)
                            ((res/Err e) (res/Err e))
                            ((res/Ok lpres)
-                            (match (rec/reconcile-trees (appruntime-committed-snapshot rt)
-                                                        lroot lpres force-rst
-                                                        (appruntime-next-view-epoch rt)
-                                                        (batchacc-mgen b1)
-                                                        (batchacc-text-edits b1))
+                            (match (rec/reconcile-trees-profile (appruntime-profile rt)
+                                                                (appruntime-committed-snapshot rt)
+                                                                lroot lpres force-rst
+                                                                (appruntime-next-view-epoch rt)
+                                                                (batchacc-mgen b1)
+                                                                (batchacc-text-edits b1))
                               ((res/Err e) (res/Err e))
                               ((res/Ok rout)
                                (let ((eff-recs (reverse (batchacc-emitted-effects b1))))
                                  (match (if (null eff-recs)
                                           (res/Ok "")
-                                          (cod/encode-amef (cod/make-amefpacket
-                                                             (appruntime-committed-code-epoch rt)
-                                                             eff-recs)))
+                                          (cod/encode-amef-profile (appruntime-profile rt)
+                                                                   (cod/make-amefpacket
+                                                                     (appruntime-committed-code-epoch rt)
+                                                                     eff-recs)))
                                    ((res/Err e) (res/Err e))
                                    ((res/Ok eff-bytes)
                                     (let* ((tok (+ (appruntime-pending-token rt) 1))
