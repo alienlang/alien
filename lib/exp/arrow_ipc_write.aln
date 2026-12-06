@@ -119,12 +119,13 @@
 
   ;; An integer, date, time, timestamp or duration array from exact integers.
   (def int-array ((ty m/DType) (xs (list int)) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (let ((w (m/fixed-width ty)))
+    (let ((w (m/fixed-width ty)) (n (len xs)))
       (cond ((not (int-like? ty)) (r/Err "arrow: int-array needs an integer-like type"))
             ((not (m/type-ok? ty)) (r/Err "arrow: invalid integer type width or unit"))
-            ((fx> (len xs) (max-entries)) (r/Err "arrow: too many entries"))
-            (t (ok-let ((v (validity valid (len xs))) (d (pack-ints xs w (signed-type? ty) (strbuf-new (fx+ 8 (fx* w (len xs)))))))
-                 (built ty (len xs) v (whole d) (m/empty-buf) (vec)))))))
+            ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
+            ((and (fx> w 0) (fx> n (fx/ 67108864 w))) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
+            (t (ok-let ((v (validity valid n)) (d (pack-ints xs w (signed-type? ty) (strbuf-new (fx* w n)))))
+                 (built ty n v (whole d) (m/empty-buf) (vec)))))))
 
   ;; Packs the lanes of an i64-vec.
   (def- pack-vec ((xs i64-vec) (i i64) (w i64) (signed bool) (b !strbuf)) -> (r/Result str str)
@@ -134,13 +135,14 @@
 
   ;; Like int-array, from an i64-vec.
   (def int-array-vec ((ty m/DType) (xs i64-vec) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (let ((w (m/fixed-width ty)))
+    (let ((w (m/fixed-width ty)) (n (len xs)))
       (cond ((not (int-like? ty)) (r/Err "arrow: int-array-vec needs an integer-like type"))
             ((not (m/type-ok? ty)) (r/Err "arrow: invalid integer type width or unit"))
-            ((fx> (len xs) (max-entries)) (r/Err "arrow: too many entries"))
+            ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
+            ((and (fx> w 0) (fx> n (fx/ 67108864 w))) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
             ((and (fx= w 8) (not (signed-type? ty))) (r/Err "arrow: use int-array for UINT64 values"))
-            (t (ok-let ((v (validity valid (len xs))) (d (pack-vec xs 0 w (signed-type? ty) (strbuf-new (fx+ 8 (fx* w (len xs)))))))
-                 (built ty (len xs) v (whole d) (m/empty-buf) (vec)))))))
+            (t (ok-let ((v (validity valid n)) (d (pack-vec xs 0 w (signed-type? ty) (strbuf-new (fx* w n)))))
+                 (built ty n v (whole d) (m/empty-buf) (vec)))))))
 
   ;; IEEE half bits of a double given as its high and low 32-bit words, rounded once to nearest even (NaN stays a
   ;; quiet NaN, overflow becomes infinity, results below half the smallest subnormal become zero).
@@ -167,10 +169,12 @@
 
   ;; A half (0), single (1) or double (2) array from doubles (rounded once to nearest even for half and single).
   (def float-array ((p i64) (xs (list f64)) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (cond ((or (fx< p 0) (fx> p 2)) (r/Err "arrow: invalid float precision"))
-          ((fx> (len xs) (max-entries)) (r/Err "arrow: too many entries"))
-          (t (ok-let ((v (validity valid (len xs))))
-               (built (m/TFloat p) (len xs) v (whole (pack-floats xs p (num/pow2-table) (strbuf-new (fx+ 8 (fx* 8 (len xs)))))) (m/empty-buf) (vec))))))
+    (let ((w (case p ((0) 2) ((1) 4) (else 8))) (n (len xs)))
+      (cond ((or (fx< p 0) (fx> p 2)) (r/Err "arrow: invalid float precision"))
+            ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
+            ((fx> n (fx/ 67108864 w)) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
+            (t (ok-let ((v (validity valid n)))
+                 (built (m/TFloat p) n v (whole (pack-floats xs p (num/pow2-table) (strbuf-new (fx* w n)))) (m/empty-buf) (vec)))))))
 
   ;; Packs the lanes of an f64-vec.
   (def- pack-fvec ((xs f64-vec) (i i64) (p i64) (tab f64-vec) (b !strbuf)) -> str
@@ -178,18 +182,21 @@
 
   ;; Like float-array, from an f64-vec.
   (def float-array-vec ((p i64) (xs f64-vec) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (cond ((or (fx< p 0) (fx> p 2)) (r/Err "arrow: invalid float precision"))
-          ((fx> (len xs) (max-entries)) (r/Err "arrow: too many entries"))
-          (t (ok-let ((v (validity valid (len xs))))
-               (built (m/TFloat p) (len xs) v (whole (pack-fvec xs 0 p (num/pow2-table) (strbuf-new (fx+ 8 (fx* 8 (len xs)))))) (m/empty-buf) (vec))))))
+    (let ((w (case p ((0) 2) ((1) 4) (else 8))) (n (len xs)))
+      (cond ((or (fx< p 0) (fx> p 2)) (r/Err "arrow: invalid float precision"))
+            ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
+            ((fx> n (fx/ 67108864 w)) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
+            (t (ok-let ((v (validity valid n)))
+                 (built (m/TFloat p) n v (whole (pack-fvec xs 0 p (num/pow2-table) (strbuf-new (fx* w n)))) (m/empty-buf) (vec)))))))
 
   ;; A float array from exact IEEE bit patterns (NaN payloads kept).
   (def float-bits-array ((p i64) (bits (list int)) (valid (? (list bool)))) -> (r/Result m/Array str)
-    (cond ((or (fx< p 0) (fx> p 2)) (r/Err "arrow: invalid float precision"))
-          ((fx> (len bits) (max-entries)) (r/Err "arrow: too many entries"))
-          (t (let ((w (case p ((0) 2) ((1) 4) (else 8))))
-               (ok-let ((v (validity valid (len bits))) (d (pack-ints bits w nil (strbuf-new (fx+ 8 (fx* w (len bits)))))))
-                 (built (m/TFloat p) (len bits) v (whole d) (m/empty-buf) (vec)))))))
+    (let ((w (case p ((0) 2) ((1) 4) (else 8))) (n (len bits)))
+      (cond ((or (fx< p 0) (fx> p 2)) (r/Err "arrow: invalid float precision"))
+            ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
+            ((fx> n (fx/ 67108864 w)) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
+            (t (ok-let ((v (validity valid n)) (d (pack-ints bits w nil (strbuf-new (fx* w n)))))
+                 (built (m/TFloat p) n v (whole d) (m/empty-buf) (vec)))))))
 
   ;; Total byte length of strings, stopping early past cap.
   (def- total-len ((xs (list str)) (acc i64) (cap i64)) -> i64
@@ -199,11 +206,12 @@
   (def- pack-offsets ((xs (list str)) (acc i64) (w i64) (b !strbuf)) -> str
     (if (null xs) (strbuf-to-str (push-int! b acc w)) (pack-offsets (cdr xs) (fx+ acc (len (car xs))) w (push-int! b acc w))))
 
-  ;; A utf8, binary, large utf8 or large binary array; data is limited to 64 MiB (and 2^31 - 1 for 32-bit offsets).
+  ;; A utf8, binary, large utf8 or large binary array; data and offsets are each limited to 64 MiB.
   (def binary-array ((ty m/DType) (xs (list str)) (valid (? (list bool)))) -> (r/Result m/Array str)
     (let* ((w (match ty ((m/TUtf8) 4) ((m/TBinary) 4) ((m/TLargeUtf8) 8) ((m/TLargeBinary) 8) (_ 0))) (n (len xs)) (total (total-len xs 0 67108864)))
       (cond ((fx= w 0) (r/Err "arrow: binary-array needs a utf8 or binary type"))
             ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
+            ((fx> (fx+ n 1) (fx/ 67108864 w)) (r/Err "arrow: offsets exceed the 64 MiB string limit"))
             ((fx> total 67108864) (r/Err "arrow: binary data exceeds the 64 MiB string limit"))
             (t (ok-let ((v (validity valid n)))
                  (built ty n v (whole (pack-offsets xs 0 w (strbuf-new (fx* w (fx+ n 1))))) (whole (bytes-concat xs)) (vec)))))))
@@ -250,6 +258,7 @@
     (let ((w (match ty ((m/TList) 4) ((m/TMap _s) 4) ((m/TLargeList) 8) (_ 0))) (n (fx- (len offsets) 1)))
       (cond ((fx= w 0) (r/Err "arrow: list-array needs a list, large list or map type"))
             ((or (fx< n 0) (fx> n (max-entries))) (r/Err "arrow: list offsets need one more entry than the array"))
+            ((fx> (fx+ n 1) (fx/ 67108864 w)) (r/Err "arrow: offsets exceed the 64 MiB string limit"))
             ((fx< (fold-min offsets 0) 0) (r/Err "arrow: negative list offset"))
             ((and (fx= w 4) (not (fx< (fold-max offsets 0) 2147483648))) (r/Err "arrow: list offsets exceed 32 bits"))
             (t (ok-let ((v (validity valid n))) (built ty n v (whole (pack-offset-list offsets w (strbuf-new (fx* w (fx+ n 1))))) (m/empty-buf) (vec child)))))))
@@ -270,21 +279,30 @@
     (if (or (fx< n 0) (fx> n (max-entries))) (r/Err "arrow: invalid struct length")
       (ok-let ((v (validity valid n))) (built (m/TStruct) n v (m/empty-buf) (m/empty-buf) (apply vec children)))))
 
-  ;; Total length of dictionary chunks.
-  (def- chunks-len ((cs (list m/Array)) (acc i64)) -> i64 (if (null cs) acc (chunks-len (cdr cs) (fx+ acc (m/array-length (car cs))))))
+  ;; Validates dictionary chunks: uniform DType, valid trees, and total entries within 2^31 - 1.
+  (def- validate-dict-chunks ((cs (list m/Array)) (ty m/DType) (acc i64)) -> (r/Result i64 str)
+    (if (null cs) (r/Ok acc)
+      (let ((c (car cs)))
+        (cond ((not (equal (m/array-type c) ty)) (r/Err "arrow: dictionary chunks have mismatched types"))
+              ((not (null (m/array-dict c))) (r/Err "arrow: dictionary chunk cannot itself be dictionary-encoded"))
+              ((fx> (m/array-length c) (fx- 2147483647 acc)) (r/Err "arrow: dictionary exceeds 2^31 - 1 entries"))
+              (t (ok-let ((_ok (rd/validate-tree c 0))) (validate-dict-chunks (cdr cs) ty (fx+ acc (m/array-length c)))))))))
 
   ;; A dictionary-encoded array: indices of index-ty (a TInt) into the concatenation of dictionary chunks (the
   ;; first chunk is the base dictionary, later chunks are written as deltas).
   (def dict-array ((id int) (index-ty m/DType) (indices (list int)) (valid (? (list bool))) (chunks (list m/Array))) -> (r/Result m/Array str)
     (match index-ty
       ((m/TInt bits signed)
-       (cond ((null chunks) (r/Err "arrow: dictionary without values"))
-             ((not (member bits (list 8 16 32 64))) (r/Err "arrow: invalid dictionary index width"))
-             ((fx> (len indices) (max-entries)) (r/Err "arrow: too many entries"))
-             (t (ok-let ((v (validity valid (len indices))) (d (pack-ints indices (fxshr bits 3) signed (strbuf-new (fx+ 8 (fx* (fxshr bits 3) (len indices)))))))
-                  (let ((a (m/make-array (m/array-type (car chunks)) (len indices) (cdr v) (car v) (whole d) (m/empty-buf) (vec)
-                                         (m/make-dict id index-ty (apply vec chunks) (chunks-len chunks 0)))))
-                    (ok-let ((_ok (rd/validate-array a))) (r/Ok a)))))))
+       (let ((w (fxshr bits 3)) (n (len indices)))
+         (cond ((null chunks) (r/Err "arrow: dictionary without values"))
+               ((not (member bits (list 8 16 32 64))) (r/Err "arrow: invalid dictionary index width"))
+               ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
+               ((fx> n (fx/ 67108864 w)) (r/Err "arrow: dictionary indices exceed the 64 MiB string limit"))
+               (t (ok-let ((total (validate-dict-chunks chunks (m/array-type (car chunks)) 0))
+                           (v (validity valid n)) (d (pack-ints indices w signed (strbuf-new (fx* w n)))))
+                    (let ((a (m/make-array (m/array-type (car chunks)) n (cdr v) (car v) (whole d) (m/empty-buf) (vec)
+                                           (m/make-dict id index-ty (apply vec chunks) total))))
+                      (ok-let ((_ok (rd/validate-array a))) (r/Ok a))))))))
       (_ (r/Err "arrow: dictionary index type must be an integer type"))))
 
   ;; ---------------------------------------------------------------------------
@@ -608,9 +626,13 @@
                  (e (batch-message (m/batch-columns b) (m/batch-length b) nil o mine z)))
           (write-batches (cdr bs) (add-msg p1 e 2) o file? zs (fx+ k n) z)))))
 
-  ;; Every buffer of every batch in output order.
-  (def- all-buffers ((bs (list m/Batch)) (acc (list (list m/Buf)))) -> (vec m/Buf)
-    (if (null bs) (apply vec (apply append (reverse acc))) (all-buffers (cdr bs) (cons (buffers-of (m/batch-columns (car bs))) acc))))
+  ;; Prepends buffer list xs onto acc in reverse order.
+  (def- rev-onto-bufs ((xs (list m/Buf)) (acc (list m/Buf))) -> (list m/Buf)
+    (if (null xs) acc (rev-onto-bufs (cdr xs) (cons (car xs) acc))))
+
+  ;; Every buffer of every batch in output order, collected in linear time and O(1) stack.
+  (def- all-buffers ((bs (list m/Batch)) (acc (list m/Buf))) -> (vec m/Buf)
+    (if (null bs) (apply vec (reverse acc)) (all-buffers (cdr bs) (rev-onto-bufs (buffers-of (m/batch-columns (car bs))) acc))))
 
   ;; Encodes the schema message and every batch, starting at output position start.
   (def- encode-all ((sc m/Schema) (bs (list m/Batch)) (o Options) (file? bool) (start i64) (z str)) -> (r/Result Prog str)
