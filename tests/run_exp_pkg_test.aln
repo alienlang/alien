@@ -1884,8 +1884,8 @@
                (list (cons "PDF_ORACLE_DIR" keep)) "PDF_ORACLE_DIR_OK" t1)
              t1))))))
 
-;; Section pdf: zero-caps compile checks, the unit and hostile suites in every mode and on AArch64, the scale gates, the
-;; mutation harness and the oracle.
+;; Section pdf: zero-caps compile checks, the unit, hostile and round-68 suites in every mode and on AArch64 (with the
+;; round-68 PEAK_LIVE bounds), the scale gates, the mutation harness and the oracle.
 (def run-pdf ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let ((keep (sh/path-join tmp-dir "pdf_oracle_keep")))
     (sh/exec-cmd (list "/bin/mkdir" "-p" keep) "")
@@ -1896,6 +1896,11 @@
       (run-modes repo-dir alien "exp_pdf_hostile crafted inputs (no raise, < 5 ms)" "tests/exp_pdf_hostile_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") "ALL_TESTS_PASSED" (all-modes))
       (run-pdf-hostile-a64 repo-dir alien tmp-dir)
+      (run-modes repo-dir alien "exp_pdf_r68 amplification regressions (< 5 ms)" "tests/exp_pdf_r68_regress_test.aln"
+        (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R68_OK ALL_TESTS_PASSED" (all-modes))
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_pdf_r68 1M q operators and 500k shown strings" "tests/exp_pdf_r68_regress_test.aln"
+        (list "--strict-types" "--caps" "io,try,fs-ro") (list "mem-qstack" "mem-chunks") "PDF_R68_MEM_OK" (mem-limits 16777216 4294967296 0) (all-modes))
+      (run-pdf-r68-a64 repo-dir alien tmp-dir)
       (run-modes repo-dir alien "exp_pdf_scale 200-page report, 2k pages, 200k objects, 120k ops, 16 MiB inflate"
         "tests/exp_pdf_scale_test.aln" (list "--strict-types" "--caps" "io") "PDF_SCALE_OK" (list 'o2))
       (run-pdf-fuzz repo-dir alien 'o2)
@@ -1916,6 +1921,24 @@
         (if (sh/file-p bin)
           (run-marker-check repo-dir "exp_pdf_hostile aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main-emulated") nil "ALL_TESTS_PASSED" t1)
           t1)))))
+
+;; The round-68 regressions on aarch64-linux -O2 under qemu-aarch64: the timed cases with the 250 ms emulation budget
+;; and the two memory cases bounded by VmHWM growth with a 4 MiB nursery (AArch64 --gc-stats has no PEAK_LIVE), each in
+;; its own process.
+(def run-pdf-r68-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "exp_pdf_r68_a64")))
+    (if (null qemu) (progn (print "[SKIP] exp_pdf_r68 aarch64 -O2: qemu-aarch64 not found") tally)
+      (let ((t1 (run-marker-check repo-dir "exp_pdf_r68 build aarch64 -O2"
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file"
+                        "tests/exp_pdf_r68_regress_test.aln" "--bin" bin)
+                  nil nil tally)))
+        (if (not (sh/file-p bin)) t1
+          (->> t1
+            (run-marker-check repo-dir "exp_pdf_r68 aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main-emulated") nil "PDF_R68_OK ALL_TESTS_PASSED")
+            (run-marker-check repo-dir "exp_pdf_r68 1M q operators, VmHWM growth <= 64 MiB, aarch64 -O2 (qemu-aarch64)"
+              (list qemu bin "--gc-size" "4194304" "--call" "mem-qstack-rss") nil "PDF_R68_RSS_OK qstack")
+            (run-marker-check repo-dir "exp_pdf_r68 500k shown strings, VmHWM growth <= 24 MiB, aarch64 -O2 (qemu-aarch64)"
+              (list qemu bin "--gc-size" "4194304" "--call" "mem-chunks-rss") nil "PDF_R68_RSS_OK chunks")))))))
 
 ;; Compiles each listed lib/exp module with --caps none --strict-types -O2.
 (def run-pdf-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)

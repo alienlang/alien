@@ -225,10 +225,11 @@
           ((fx< hi 0) (hex-loop s (fx+ i 1) n v sb))
           (t (hex-loop s (fx+ i 1) n -1 (strbuf-push-byte! sb (fx+ (fx* hi 16) v))))))))
 
-  ;; Parses a hex string whose body starts at i (just after '<').
+  ;; Parses a hex string whose body starts at i (just after '<'). The buffer is presized from a '>' found within the
+  ;; next 256 bytes only, so a parse that fails at its first bad digit never searches the rest of the input.
   (def parse-hex-at ((s str) (i i64) (n i64)) -> (values Obj i64)
-    (let ((close (bytes-find-byte-in s i n 62)))
-      (hex-loop s i n -1 (strbuf-new (if (fx> close i) (fx+ (fxshr (fx- close i) 1) 1) 16)))))
+    (let ((close (bytes-find-byte-in s i (if (fx< (fx- n i) 256) n (fx+ i 256)) 62)))
+      (hex-loop s i n -1 (strbuf-new (if (fx> close i) (fx+ (fxshr (fx- close i) 1) 1) 128)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Values
@@ -243,15 +244,18 @@
   (def- all-digits? ((s str) (i i64) (j i64)) -> bool
     (or (fx>= i j) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (all-digits? s (fx+ i 1) j))))
 
-  ;; After an integer at [i, j), detects an indirect reference "G R"; returns the PRef and its end, or the PInt.
+  ;; After an integer at [i, j), detects an indirect reference "G R" that ends within 64 bytes (pypdf only peeks 20);
+  ;; returns the PRef and its end, or the PInt. The window keeps a plain number from scanning a long run of
+  ;; whitespace or comments that the caller never consumes.
   (def- maybe-ref ((s str) (j i64) (n i64) (num i64) (neg bool)) -> (values Obj i64)
     (if neg (values (PInt (fx- num)) j)
-      (bind ((g i64) (k i64)) (uint-at s j n)
-        (if (fx< g 0) (values (PInt num) j)
-          (let ((p (skip-ws s k n)))
-            (if (and (fx< p n) (fx= (byte s p) 82) (or (fx= (fx+ p 1) n) (not (regular? (byte s (fx+ p 1))))))
-              (values (PRef num g) (fx+ p 1))
-              (values (PInt num) j)))))))
+      (let ((w (if (fx< (fx- n j) 64) n (fx+ j 64))))
+        (bind ((g i64) (k i64)) (uint-at s j w)
+          (if (fx< g 0) (values (PInt num) j)
+            (let ((p (skip-ws s k w)))
+              (if (and (fx< p w) (fx= (byte s p) 82) (or (fx= (fx+ p 1) n) (not (regular? (byte s (fx+ p 1))))))
+                (values (PRef num g) (fx+ p 1))
+                (values (PInt num) j))))))))
 
   ;; Parses a bare token: number (possibly the start of "N G R"), true/false/null, or a keyword (POp).
   (def- parse-atom ((s str) (i i64) (n i64)) -> (values Obj i64)
