@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 65 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 68 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_kt_indent/1, xar_kt_escape_str/1, xar_kt_kw_map/0, xar_kt_mod_ns/2, xar_kt_sanitize_ident/2, xar_kt_pascal_ident/2, xar_kt_field_ident/2, xar_kt_build_mangle/2, xar_kt_stbl_kw/1, xar_kt_env_empty/1, xar_kt_env_alloc/2, xar_kt_env_alloc_wild/2, xar_kt_env_apply_import/3, xar_kt_env_seed_top_defs/3, xar_kt_lookup_pascal/4, xar_kt_env_lookup/3, xar_kt_render_type_list/6, xar_kt_render_type_tp/5, xar_kt_render_type/4, xar_kt_int_lit/1, xar_kt_f64_lit/1, xar_kt_render_quote/1, xar_kt_wrap_recv/1, xar_kt_render_expr_list/4, xar_kt_bool_expr_p/3, xar_kt_render_cond/3, xar_kt_prescan_lookup/4, xar_kt_qual_type/4, xar_kt_render_iife/3, xar_kt_render_values_expr/1, xar_kt_render_qq/4, xar_kt_render_expr/3]).
+-export([xar_kt_indent/1, xar_kt_escape_str/1, xar_kt_kw_map/0, xar_kt_mod_ns/2, xar_kt_sanitize_ident/2, xar_kt_pascal_ident/2, xar_kt_field_ident/2, xar_kt_build_mangle/2, xar_kt_stbl_kw/1, xar_kt_env_empty/1, xar_kt_env_alloc/2, xar_kt_env_alloc_wild/2, xar_kt_env_apply_import/3, xar_kt_env_seed_top_defs/3, xar_kt_lookup_pascal/4, xar_kt_env_lookup/3, xar_kt_render_type_list/6, xar_kt_render_type_tp/5, xar_kt_render_type/4, xar_kt_int_lit/1, xar_kt_f64_lit/1, xar_kt_render_quote/1, xar_kt_wrap_recv/1, xar_kt_render_expr_list/4, xar_kt_bool_expr_p/3, xar_kt_is_string_ty_p/1, xar_kt_str_expr_p/3, xar_kt_render_cond/3, xar_kt_prescan_lookup/4, xar_kt_qual_type/4, xar_kt_render_iife/3, xar_kt_render_values_expr/1, xar_kt_render_qq/4, xar_kt_render_expr/3]).
 
 %% Return 4-space indentation for a Kotlin nesting level, fast-pathing depths 0..6.
 % -spec xar_kt_indent(integer()) -> string().
@@ -950,6 +950,110 @@ xar_kt_bool_expr_p(Expr, Env, Stbl) ->
         end
     end.
 
+%% Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings).
+% -spec xar_kt_is_string_ty_p(string()) -> boolean().
+xar_kt_is_string_ty_p(Ty) ->
+    case (Ty =:= "String") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (al_len(Ty) >= 7) of
+                true ->
+                    case string_eq_at(Ty, 0, "String ") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            string_eq_at(Ty, 0, "String?")
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Check whether a built-in Alien operation always returns a `String` in Kotlin.
+% local
+% -spec xar_kt_str_builtin_p(string()) -> boolean().
+xar_kt_str_builtin_p(Hn) ->
+    ((Hn =:= "cat") orelse
+        (Hn =:= "string-append") orelse
+        (Hn =:= "str-cat") orelse
+        (Hn =:= "str") orelse
+        (Hn =:= "sub") orelse
+        (Hn =:= "substring") orelse
+        (Hn =:= "slice") orelse
+        (Hn =:= "string-downcase") orelse
+        (Hn =:= "string-upcase") orelse
+        (Hn =:= "int->str") orelse
+        (Hn =:= "f64->str") orelse
+        (Hn =:= "sym->str") orelse
+        (Hn =:= "string-join") orelse
+        (Hn =:= "bytes-concat") orelse
+        (Hn =:= "string-trim") orelse
+        (Hn =:= "string-replace") orelse
+        (Hn =:= "format-sexp") orelse
+        (Hn =:= "char->str") orelse
+        (Hn =:= "read-file") orelse
+        (Hn =:= "read-line")).
+
+%% Check whether an expression statically produces a Kotlin `String` (so `len` emits `.length` instead of `.size`).
+% -spec xar_kt_str_expr_p(any(), any(), any()) -> boolean().
+xar_kt_str_expr_p(Expr, Env, Stbl) ->
+    case is_list(Expr) of
+        true -> true;
+        false -> case is_atom(Expr) of
+            true -> case (not (Stbl =:= nil orelse Stbl =:= [])) of
+                true ->
+                    begin
+                        Sm = maps:get("__kt_lstrs", Stbl, nil),
+                        ((not (Sm =:= nil orelse Sm =:= [])) andalso
+                            maps:is_key(xar_kt_env_lookup(al_str(Expr), Env, Stbl), Sm))
+                    end;
+                false -> nil
+            end;
+            false -> case ((is_list(Expr) andalso Expr =/= []) andalso is_atom(al_car(Expr))) of
+                true -> Hn = al_str(al_car(Expr)),
+                Args = al_cdr(Expr),
+                case (al_null(maps:get(Hn, xar_env_rmap(Env), nil)) andalso al_truthy(xar_kt_str_builtin_p(Hn))) of
+                    true -> true;
+                    false -> case ((Hn =:= "quote") andalso (is_list(Args) andalso Args =/= [])) of
+                        true -> (is_list(al_car(Args)) orelse is_atom(al_car(Args)));
+                        false -> case ((Hn =:= "progn") orelse (Hn =:= "with-arena")) of
+                            true -> case (is_list(Args) andalso Args =/= []) of
+                                true ->
+                                    xar_kt_str_expr_p(xar_list_last(Args), Env, Stbl);
+                                false -> nil
+                            end;
+                            false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                al_pairp(al_cdr(Args))) of
+                                true -> xar_kt_str_expr_p(xar_list_last(al_cdr(Args)), Env, Stbl);
+                                false -> case (al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    al_pairp(al_cdr(Args)) andalso
+                                    al_pairp(al_cdr(al_cdr(Args)))) of
+                                    true -> xar_kt_str_expr_p(xar_list_last(al_cdr(al_cdr(Args))), Env, Stbl);
+                                    false -> case ((Hn =:= "if") andalso (xar_proper_list_len(Args) >= 3)) of
+                                        true -> case al_truthy(xar_kt_str_expr_p(al_car(al_cdr(Args)), Env, Stbl)) of
+                                            true ->
+                                                xar_kt_str_expr_p(al_car(al_cdr(al_cdr(Args))), Env, Stbl);
+                                            false -> nil
+                                        end;
+                                        false -> case ((xar_proper_list_len(Args) =:= 1) andalso
+                                            (not al_null(xar_kt_prescan_lookup("__kt_saccs", Hn, Env, Stbl)))) of
+                                            true -> true;
+                                            false -> case (not al_null(xar_kt_prescan_lookup("__kt_sfns", Hn, Env, Stbl))) of
+                                                true -> true;
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end;
+                false -> nil
+            end
+        end
+    end.
+
 %% Render an expression in Kotlin boolean context using native `!`, `&&`, `||`, and `!= null` only for non-booleans.
 % -spec xar_kt_render_cond(any(), any(), any()) -> string().
 xar_kt_render_cond(Expr, Env, Stbl) ->
@@ -1070,13 +1174,14 @@ xar_kt_render_cmp_chain(Op, Vals, Acc) ->
             )
     end.
 
-%% Render an infix operand in Kotlin, parenthesizing nested binary or conditional subexpressions.
+%% Render an infix operand in Kotlin, parenthesizing nested binary or inline conditional subexpressions.
 % local
 % -spec xar_kt_render_infix_arg(any(), any(), any()) -> string().
 xar_kt_render_infix_arg(Arg, Env, Stbl) ->
     S = xar_kt_render_expr(Arg, Env, Stbl),
     case ((is_list(Arg) andalso Arg =/= []) andalso
         is_atom(al_car(Arg)) andalso
+        (not ((al_len(S) >= 5) andalso al_truthy(string_eq_at(S, 0, "run {")))) andalso
         al_truthy(begin
             H = al_str(al_car(Arg)),
             case (not al_null(xar_kt_infix_op(H))) of
@@ -1299,6 +1404,7 @@ xar_kt_fmt_lambda_params(Pnames, Ptypes, Acc) ->
 xar_kt_render_lambda_expr(Params, Rest, Env, Stbl) ->
     {values, _HasRet, _RawRet, Body} = xar_split_defun_body(Rest),
     {values, Pnames, Ptypes, _Hr, _Preqs, _Uniqs, Env2} = xar_kt_bind_params(Params, nil, Env, Stbl),
+    Stbl2 = xar_kt_record_param_types(Pnames, Ptypes, Stbl),
     Pstr = xar_kt_fmt_lambda_params(Pnames, Ptypes, nil),
     Hdr = case (Pnames =:= nil orelse Pnames =:= []) of
         true -> "";
@@ -1310,7 +1416,7 @@ xar_kt_render_lambda_expr(Params, Rest, Env, Stbl) ->
     end,
     case (al_null(al_cdr(B1)) andalso (not al_truthy(xar_go_compound_form_p(al_car(B1))))) of
         true ->
-            Es = xar_kt_render_expr(al_car(B1), Env2, Stbl),
+            Es = xar_kt_render_expr(al_car(B1), Env2, Stbl2),
             case ((string_find(Es, "\n", 0) < 0) andalso (al_wrap((al_len(Hdr) + al_len(Es))) =< 84)) of
                 true ->
                     case (al_len(Hdr) =:= 0) of
@@ -1321,13 +1427,13 @@ xar_kt_render_lambda_expr(Params, Rest, Env, Stbl) ->
                     ("{" ++ case (al_len(Hdr) =:= 0) of
     true -> "";
     false -> (" " ++ Hdr)
-end ++ "\n" ++ xar_kt_render_stmts(B1, "expr", 1, Env2, Stbl, nil) ++ "}")
+end ++ "\n" ++ xar_kt_render_stmts(B1, "expr", 1, Env2, Stbl2, nil) ++ "}")
             end;
         false ->
             ("{" ++ case (al_len(Hdr) =:= 0) of
     true -> "";
     false -> (" " ++ Hdr)
-end ++ "\n" ++ xar_kt_render_stmts(B1, "expr", 1, Env2, Stbl, nil) ++ "}")
+end ++ "\n" ++ xar_kt_render_stmts(B1, "expr", 1, Env2, Stbl2, nil) ++ "}")
     end.
 
 %% Render a Kotlin multi-value constructor (`Pair`, `Triple`, or `listOf`).
@@ -1453,12 +1559,11 @@ xar_kt_render_std_builtin(Hn, Args, N, Env, Stbl) ->
             false -> case ((Hn =:= "null") andalso (N =:= 1)) of
                 true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ " == null");
                 false -> case ((Hn =:= "string-append") orelse (Hn =:= "cat") orelse (Hn =:= "str-cat")) of
-                    true -> Vals = xar_kt_render_expr_list(Args, Env, Stbl, nil),
-                    case (Vals =:= nil orelse Vals =:= []) of
+                    true -> case (Args =:= nil orelse Args =:= []) of
                         true -> "\"\"";
-                        false -> case al_null(al_cdr(Vals)) of
-                            true -> al_car(Vals);
-                            false -> string_join(Vals, " + ")
+                        false -> case al_null(al_cdr(Args)) of
+                            true -> xar_kt_render_expr(al_car(Args), Env, Stbl);
+                            false -> string_join(xar_kt_render_infix_args(Args, Env, Stbl, nil), " + ")
                         end
                     end;
                     false -> case (al_truthy(xar_str_eq2(Hn, "str", "int->str")) andalso (N =:= 1)) of
@@ -1498,7 +1603,7 @@ xar_kt_render_std_builtin(Hn, Args, N, Env, Stbl) ->
                                                                             true -> (xar_kt_wrap_recv(xar_kt_render_expr(al_car(Args), Env, Stbl)) ++ ".length");
                                                                             false -> case ((Hn =:= "len") andalso (N =:= 1)) of
                                                                                 true -> A0 = al_car(Args),
-                                                                                (xar_kt_wrap_recv(xar_kt_render_expr(A0, Env, Stbl)) ++ case is_list(A0) of
+                                                                                (xar_kt_wrap_recv(xar_kt_render_expr(A0, Env, Stbl)) ++ case al_truthy(xar_kt_str_expr_p(A0, Env, Stbl)) of
     true -> ".length";
     false -> ".size"
 end);

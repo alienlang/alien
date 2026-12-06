@@ -90,6 +90,34 @@
   (let ((joined (string-join (xar-map-list names (lambda (n) (cat "'" n))) " | ")))
     (cat " /* " (xar-sk-sanitize-blk-cmt joined) " */")))
 
+;; Pre-scan an AST form list to collect every `(setq sym ...)` target symbol string into a map for mutability checks.
+(def xar-sk-collect-muts (forms acc) -> map
+  (if (not (pairp forms))
+    acc
+    (let ((a (car forms)))
+      (cond
+        ((symbolp a)
+         (cond
+           ((eq a 'quote) acc)
+           ((and (eq a 'setq) (pairp (cdr forms)) (symbolp (cadr forms)))
+            (let* ((s (str (cadr forms)))
+                   (acc1 (if (has acc s) acc (put acc s t))))
+              (xar-sk-collect-muts (cddr forms) acc1)))
+           (t (xar-sk-collect-muts (cdr forms) acc))))
+        ((pairp a)
+         (xar-sk-collect-muts (cdr forms) (xar-sk-collect-muts a acc)))
+        (t (xar-sk-collect-muts (cdr forms) acc))))))
+
+;; Check whether a local symbol is mutated by `setq` in `scope-forms`, using `stbl[key]` as an O(1) fast-path filter.
+(def xar-sk-sym-mut-p (sym scope-forms (key str) stbl) -> bool
+  (if (not (symbolp sym))
+    nil
+    (let ((m (if (null stbl) nil (get stbl key))))
+      (if (null m)
+        (has (xar-sk-collect-muts scope-forms (map)) (str sym))
+        (and (has m (str sym))
+             (has (xar-sk-collect-muts scope-forms (map)) (str sym)))))))
+
 ;; ---- Swift Keywords, Identifier Mangling & Scope Helpers ----
 
 ;; Return the set of Swift reserved keywords escaped with backticks when used as identifiers.

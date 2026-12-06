@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 68 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_sw_indent/1, xar_sw_escape_str/1, xar_sk_sanitize_blk_cmt/1, xar_sk_make_optional/1, xar_sk_sym_cmt/1, xar_sw_kw_map/0, xar_sw_mod_ns/2, xar_sw_sanitize_ident/2, xar_sw_pascal_ident/2, xar_sw_member_ident/2, xar_sw_build_mangle/2, xar_sw_stbl_kw/1, xar_sw_env_empty/1, xar_sw_env_alloc/2, xar_sw_env_alloc_wild/2, xar_sw_env_apply_import/3, xar_sw_env_seed_top_defs/3, xar_sw_lookup_pascal/4, xar_sw_env_lookup/3, xar_sw_render_type_list/6, xar_sw_render_type_tp/5, xar_sw_render_type/4, xar_sw_int_lit/1, xar_sw_f64_lit/1, xar_sw_render_quote/1, xar_sw_wrap_recv/1, xar_sw_render_expr_list/4, xar_sw_bool_expr_p/3, xar_sw_render_cond/3, xar_sw_prescan_lookup/4, xar_sw_qual_type/4, xar_sw_render_qq/4, xar_sw_render_iife/3, xar_sw_render_expr/3]).
+-export([xar_sw_indent/1, xar_sw_escape_str/1, xar_sk_sanitize_blk_cmt/1, xar_sk_make_optional/1, xar_sk_sym_cmt/1, xar_sk_collect_muts/2, xar_sk_sym_mut_p/4, xar_sw_kw_map/0, xar_sw_mod_ns/2, xar_sw_sanitize_ident/2, xar_sw_pascal_ident/2, xar_sw_member_ident/2, xar_sw_build_mangle/2, xar_sw_stbl_kw/1, xar_sw_env_empty/1, xar_sw_env_alloc/2, xar_sw_env_alloc_wild/2, xar_sw_env_apply_import/3, xar_sw_env_seed_top_defs/3, xar_sw_lookup_pascal/4, xar_sw_env_lookup/3, xar_sw_render_type_list/6, xar_sw_render_type_tp/5, xar_sw_render_type/4, xar_sw_int_lit/1, xar_sw_f64_lit/1, xar_sw_render_quote/1, xar_sw_wrap_recv/1, xar_sw_render_expr_list/4, xar_sw_bool_expr_p/3, xar_sw_render_cond/3, xar_sw_prescan_lookup/4, xar_sw_qual_type/4, xar_sw_render_qq/4, xar_sw_render_iife/3, xar_sw_render_expr/3]).
 
 %% Return 4-space indentation for a Swift nesting level, fast-pathing depths 0..6.
 % -spec xar_sw_indent(integer()) -> string().
@@ -157,6 +157,51 @@ xar_sk_make_optional(Inner) ->
 xar_sk_sym_cmt(Names) ->
     Joined = string_join(xar_map_list(Names, fun(N) -> ("'" ++ N) end), " | "),
     (" /* " ++ xar_sk_sanitize_blk_cmt(Joined) ++ " */").
+
+%% Pre-scan an AST form list to collect every `(setq sym ...)` target symbol string into a map for mutability checks.
+% -spec xar_sk_collect_muts(any(), any()) -> map().
+xar_sk_collect_muts(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> Acc;
+        false ->
+            A = al_car(Forms),
+            case is_atom(A) of
+                true -> case (A =:= quote) of
+                    true -> Acc;
+                    false -> case ((A =:= setq) andalso al_pairp(al_cdr(Forms)) andalso is_atom(al_car(al_cdr(Forms)))) of
+                        true -> S = al_str(al_car(al_cdr(Forms))),
+                        Acc1 = case maps:is_key(S, Acc) of
+                            true -> Acc;
+                            false -> al_put(Acc, S, true)
+                        end,
+                        xar_sk_collect_muts(al_cdr(al_cdr(Forms)), Acc1);
+                        false -> xar_sk_collect_muts(al_cdr(Forms), Acc)
+                    end
+                end;
+                false -> case (is_list(A) andalso A =/= []) of
+                    true -> xar_sk_collect_muts(al_cdr(Forms), xar_sk_collect_muts(A, Acc));
+                    false -> xar_sk_collect_muts(al_cdr(Forms), Acc)
+                end
+            end
+    end.
+
+%% Check whether a local symbol is mutated by `setq` in `scope-forms`, using `stbl[key]` as an O(1) fast-path filter.
+% -spec xar_sk_sym_mut_p(any(), any(), string(), any()) -> boolean().
+xar_sk_sym_mut_p(Sym, ScopeForms, Key, Stbl) ->
+    case (not is_atom(Sym)) of
+        true -> nil;
+        false ->
+            M = case (Stbl =:= nil orelse Stbl =:= []) of
+                true -> nil;
+                false -> maps:get(Key, Stbl, nil)
+            end,
+            case (M =:= nil orelse M =:= []) of
+                true -> maps:is_key(al_str(Sym), xar_sk_collect_muts(ScopeForms, #{}));
+                false ->
+                    (maps:is_key(al_str(Sym), M) andalso
+                        maps:is_key(al_str(Sym), xar_sk_collect_muts(ScopeForms, #{})))
+            end
+    end.
 
 %% Return the set of Swift reserved keywords escaped with backticks when used as identifiers.
 % -spec xar_sw_kw_map() -> map().

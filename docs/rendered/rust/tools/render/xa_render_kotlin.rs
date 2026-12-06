@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -826,6 +826,121 @@ pub fn xar_kt_bool_expr_p(expr: Val, env: Val, stbl: Val) -> bool {
     }
 }
 
+/// Check whether a rendered Kotlin type spelling represents a `String` (including refined or nullable strings).
+pub fn xar_kt_is_string_ty_p(ty: String) -> bool {
+    if (ty == "String") {
+        true
+    } else {
+        if (ty.len() >= 7) {
+            al_or(string_eq_at(ty, 0, "String "), || string_eq_at(ty, 0, "String?"))
+        } else {
+            None
+        }
+    }
+}
+
+/// Check whether a built-in Alien operation always returns a `String` in Kotlin.
+// local
+fn xar_kt_str_builtin_p(hn: String) -> bool {
+    (
+        (hn == "cat") ||
+        (
+            (hn == "string-append") ||
+            (
+                (hn == "str-cat") ||
+                (
+                    (hn == "str") ||
+                    (
+                        (hn == "sub") ||
+                        (
+                            (hn == "substring") ||
+                            (
+                                (hn == "slice") ||
+                                (
+                                    (hn == "string-downcase") ||
+                                    (
+                                        (hn == "string-upcase") ||
+                                        (
+                                            (hn == "int->str") ||
+                                            (
+                                                (hn == "f64->str") ||
+                                                (
+                                                    (hn == "sym->str") ||
+                                                    (
+                                                        (hn == "string-join") ||
+                                                        (
+                                                            (hn == "bytes-concat") ||
+                                                            (
+                                                                (hn == "string-trim") ||
+                                                                (
+                                                                    (hn == "string-replace") ||
+                                                                    ((hn == "format-sexp") || ((hn == "char->str") || ((hn == "read-file") || (hn == "read-line"))))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Check whether an expression statically produces a Kotlin `String` (so `len` emits `.length` instead of `.size`).
+pub fn xar_kt_str_expr_p(expr: Val, env: Val, stbl: Val) -> bool {
+    if stringp(expr) {
+        true
+    } else if symbolp(expr) {
+        if (!stbl.is_none()) {
+            {
+                let sm = stbl.get("__kt_lstrs");
+                ((!sm.is_none()) && sm.contains_key(xar_kt_env_lookup(expr.to_string(), env, stbl)))
+            }
+        } else {
+            None
+        }
+    } else if (pairp(expr) && symbolp(head(expr))) {
+        let hn = head(expr).to_string();
+        let args = tail(expr);
+        if (xar_env_rmap(env).get(hn).is_none() && al_truthy(&(xar_kt_str_builtin_p(hn)))) {
+            true
+        } else if ((hn == "quote") && pairp(args)) {
+            (stringp(head(args)) || symbolp(head(args)))
+        } else if ((hn == "progn") || (hn == "with-arena")) {
+            (if pairp(args) { xar_kt_str_expr_p(xar_list_last(args), env, stbl) } else { None })
+        } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) && pairp(args) && pairp(tail(args))) {
+            xar_kt_str_expr_p(xar_list_last(tail(args)), env, stbl)
+        } else if (al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) &&
+            pairp(args) &&
+            pairp(tail(args)) &&
+            pairp(tail(tail(args)))) {
+            xar_kt_str_expr_p(xar_list_last(tail(tail(args))), env, stbl)
+        } else if ((hn == "if") && (xar_proper_list_len(args) >= 3)) {
+            if al_truthy(&(xar_kt_str_expr_p(head(tail(args)), env, stbl))) {
+                xar_kt_str_expr_p(head(tail(tail(args))), env, stbl)
+            } else {
+                None
+            }
+        } else if ((xar_proper_list_len(args) == 1) &&
+            (!(xar_kt_prescan_lookup("__kt_saccs", hn, env, stbl)).is_none())) {
+            true
+        } else if (!(xar_kt_prescan_lookup("__kt_sfns", hn, env, stbl)).is_none()) {
+            true
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Render an expression in Kotlin boolean context using native `!`, `&&`, `||`, and `!= null` only for non-booleans.
 pub fn xar_kt_render_cond(expr: Val, env: Val, stbl: Val) -> String {
     let hn = (if (pairp(expr) && symbolp(head(expr))) { head(expr).to_string() } else { "" });
@@ -914,12 +1029,13 @@ fn xar_kt_render_cmp_chain(op: String, vals: Val, acc: Val) -> String {
     }
 }
 
-/// Render an infix operand in Kotlin, parenthesizing nested binary or conditional subexpressions.
+/// Render an infix operand in Kotlin, parenthesizing nested binary or inline conditional subexpressions.
 // local
 fn xar_kt_render_infix_arg(arg: Val, env: Val, stbl: Val) -> String {
     let s = xar_kt_render_expr(arg, env, stbl);
     if (pairp(arg) &&
         symbolp(head(arg)) &&
+        (!((s.len() >= 5) && al_truthy(&(string_eq_at(s, 0, "run {"))))) &&
         al_truthy(&({
             let h = head(arg).to_string();
             if (!xar_kt_infix_op(h).is_none()) {
@@ -1120,11 +1236,12 @@ fn xar_kt_fmt_lambda_params(pnames: Val, ptypes: Val, acc: Val) -> String {
 fn xar_kt_render_lambda_expr(params: Val, rest: Val, env: Val, stbl: Val) -> String {
     let (_has_ret, _raw_ret, body) = xar_split_defun_body(rest);
     let (pnames, ptypes, _hr, _preqs, _uniqs, env2) = xar_kt_bind_params(params, None, env, stbl);
+    let stbl2 = xar_kt_record_param_types(pnames, ptypes, stbl);
     let pstr = xar_kt_fmt_lambda_params(pnames, ptypes, None);
     let hdr = (if pnames.is_none() { "" } else { concat(pstr, " ->") });
     let b1 = (if body.is_none() { vec![None] } else { body });
     if (tail(b1).is_none() && (!al_truthy(&(xar_go_compound_form_p(head(b1)))))) {
-        let es = xar_kt_render_expr(head(b1), env2, stbl);
+        let es = xar_kt_render_expr(head(b1), env2, stbl2);
         if ((string_find(es, "\n", 0) < 0) && (al_wrap((hdr.len() + es.len())) <= 84)) {
             if (hdr.len() == 0) {
                 concat("{ ", es, " }")
@@ -1132,10 +1249,10 @@ fn xar_kt_render_lambda_expr(params: Val, rest: Val, env: Val, stbl: Val) -> Str
                 concat("{ ", hdr, " ", es, " }")
             }
         } else {
-            concat("{", (if (hdr.len() == 0) { "" } else { concat(" ", hdr) }), "\n", xar_kt_render_stmts(b1, "expr", 1, env2, stbl, None), "}")
+            concat("{", (if (hdr.len() == 0) { "" } else { concat(" ", hdr) }), "\n", xar_kt_render_stmts(b1, "expr", 1, env2, stbl2, None), "}")
         }
     } else {
-        concat("{", (if (hdr.len() == 0) { "" } else { concat(" ", hdr) }), "\n", xar_kt_render_stmts(b1, "expr", 1, env2, stbl, None), "}")
+        concat("{", (if (hdr.len() == 0) { "" } else { concat(" ", hdr) }), "\n", xar_kt_render_stmts(b1, "expr", 1, env2, stbl2, None), "}")
     }
 }
 
@@ -1247,13 +1364,12 @@ fn xar_kt_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
     } else if ((hn == "null") && (n == 1)) {
         concat(xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)), " == null")
     } else if ((hn == "string-append") || (hn == "cat") || (hn == "str-cat")) {
-        let vals = xar_kt_render_expr_list(args, env, stbl, None);
-        if vals.is_none() {
+        if args.is_none() {
             "\"\""
-        } else if tail(vals).is_none() {
-            head(vals)
+        } else if tail(args).is_none() {
+            xar_kt_render_expr(head(args), env, stbl)
         } else {
-            string_join(vals, " + ")
+            string_join(xar_kt_render_infix_args(args, env, stbl, None), " + ")
         }
     } else if (al_truthy(&(xar_str_eq2(hn, "str", "int->str"))) && (n == 1)) {
         concat(xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)), ".toString()")
@@ -1292,7 +1408,7 @@ fn xar_kt_render_std_builtin(hn: String, args: Val, n: i64, env: Val, stbl: Val)
         concat(xar_kt_wrap_recv(xar_kt_render_expr(head(args), env, stbl)), ".length")
     } else if ((hn == "len") && (n == 1)) {
         let a0 = head(args);
-        concat(xar_kt_wrap_recv(xar_kt_render_expr(a0, env, stbl)), (if stringp(a0) { ".length" } else { ".size" }))
+        concat(xar_kt_wrap_recv(xar_kt_render_expr(a0, env, stbl)), (if al_truthy(&(xar_kt_str_expr_p(a0, env, stbl))) { ".length" } else { ".size" }))
     } else if (((hn == "vec-len") ||
             (hn == "map-len") ||
             (hn == "length") ||

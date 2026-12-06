@@ -24,17 +24,18 @@
     ((equal mode "ret-typed") (cat (xar-sw-indent lvl) "fatalError(\"non-exhaustive\")\n"))
     (t (cat (xar-sw-indent lvl) "return nil\n"))))
 
-;; Format a single Swift local `let` binding line, using `_ =` for wildcards and optional `: Type`.
-(def- xar-sw-emit-let-line ((nm str) (rstr str) ty-s (is-u bool) (pad str)) -> str
+;; Format a single Swift local `let` or mutable `var` binding line, using `_ =` for wildcards and optional `: Type`.
+(def- xar-sw-emit-let-line ((nm str) (rstr str) ty-s (is-mut bool) (is-u bool) (pad str)) -> str
   (let ((r2 (xar-indent-cont rstr pad))
+        (kw (if is-mut "var " "let "))
         (ucmt (if is-u " // !unique" "")))
     (cond
       ((equal nm "_") (cat pad "_ = " r2 ucmt "\n"))
-      ((not (null ty-s)) (cat pad "let " nm ": " ty-s " = " r2 ucmt "\n"))
-      (t (cat pad "let " nm " = " r2 ucmt "\n")))))
+      ((not (null ty-s)) (cat pad kw nm ": " ty-s " = " r2 ucmt "\n"))
+      (t (cat pad kw nm " = " r2 ucmt "\n")))))
 
 ;; Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh Swift names.
-(def- xar-sw-let-prep-loop (bnds outer-env env stbl acc)
+(def- xar-sw-let-prep-loop (bnds body outer-env env stbl acc)
   (if (null bnds)
     (values (reverse acc) env)
     (let* ((b (car bnds))
@@ -44,20 +45,21 @@
       (bind (sym has-ty ty) (xar-split-let-lhs lhs)
         (bind (nm env2) (xar-sw-env-alloc-wild sym env)
           (let ((ty-s (if has-ty (xar-sw-render-type ty (xar-env-kw env) outer-env stbl) nil))
+                (is-mut (xar-sk-sym-mut-p sym body "__sw_muts" stbl))
                 (is-u (and has-ty (xar-ty-is-unique-p ty))))
-            (xar-sw-let-prep-loop (cdr bnds) outer-env env2 stbl
-              (cons (vec nm rstr ty-s is-u) acc))))))))
+            (xar-sw-let-prep-loop (cdr bnds) body outer-env env2 stbl
+              (cons (vec nm rstr ty-s is-mut is-u) acc))))))))
 
-;; Emit prepared Swift `let` declarations at the requested indentation level.
+;; Emit prepared Swift `let`/`var` declarations at the requested indentation level.
 (def- xar-sw-emit-let-bnds (pbnds (lvl i64) acc) -> str
   (if (null pbnds)
     (bytes-concat (reverse acc))
     (let* ((b (car pbnds))
-           (line (xar-sw-emit-let-line (at b 0) (at b 1) (at b 2) (at b 3) (xar-sw-indent lvl))))
+           (line (xar-sw-emit-let-line (at b 0) (at b 1) (at b 2) (at b 3) (at b 4) (xar-sw-indent lvl))))
       (xar-sw-emit-let-bnds (cdr pbnds) lvl (cons line acc)))))
 
 ;; Emit sequential `let*` bindings in Swift, extending scope after each binding.
-(def- xar-sw-letstar-emit-loop (bnds (lvl i64) env stbl acc)
+(def- xar-sw-letstar-emit-loop (bnds body (lvl i64) env stbl acc)
   (if (null bnds)
     (values env (bytes-concat (reverse acc)))
     (let* ((b (car bnds))
@@ -66,10 +68,20 @@
            (rstr (xar-sw-render-expr rhs env stbl)))
       (bind (sym has-ty ty) (xar-split-let-lhs lhs)
         (let ((ty-s (if has-ty (xar-sw-render-type ty (xar-env-kw env) env stbl) nil))
+              (is-mut (xar-sk-sym-mut-p sym (cons (cdr bnds) body) "__sw_muts" stbl))
               (is-u (and has-ty (xar-ty-is-unique-p ty))))
           (bind (nm env2) (xar-sw-env-alloc-wild sym env)
-            (let ((line (xar-sw-emit-let-line nm rstr ty-s is-u (xar-sw-indent lvl))))
-              (xar-sw-letstar-emit-loop (cdr bnds) lvl env2 stbl (cons line acc)))))))))
+            (let ((line (xar-sw-emit-let-line nm rstr ty-s is-mut is-u (xar-sw-indent lvl))))
+              (xar-sw-letstar-emit-loop (cdr bnds) body lvl env2 stbl (cons line acc)))))))))
+
+;; Check whether any `mv-let`/`bind` target symbol is mutated by `setq` inside `body`.
+(def- xar-sw-mvlet-any-mut-p (vars body stbl) -> bool
+  (if (null vars)
+    nil
+    (bind (sym _ht _ty) (xar-split-let-lhs (car vars))
+      (if (xar-sk-sym-mut-p sym body "__sw_muts" stbl)
+        t
+        (xar-sw-mvlet-any-mut-p (cdr vars) body stbl)))))
 
 ;; Allocate Swift local variable names for `mv-let`/`bind` tuple destructuring.
 (def- xar-sw-mvlet-bind-loop (vars env acc)
@@ -79,15 +91,16 @@
       (bind (nm env2) (xar-sw-env-alloc-wild sym env)
         (xar-sw-mvlet-bind-loop (cdr vars) env2 (cons nm acc))))))
 
-;; Emit a Swift tuple destructuring `let (a, b) = ...` for `mv-let`/`bind`.
-(def- xar-sw-emit-mvlet (vars prod (lvl i64) env stbl)
+;; Emit a Swift tuple destructuring `let (a, b) = ...` (or `var` when mutated) for `mv-let`/`bind`.
+(def- xar-sw-emit-mvlet (vars prod body (lvl i64) env stbl)
   (let ((pad (xar-sw-indent lvl)))
     (if (or (null vars) (not (xar-proper-list-p vars)))
       (values env (xar-sw-emit-ret-str (xar-sw-render-expr prod env stbl) "void" lvl))
       (bind (nms env2) (xar-sw-mvlet-bind-loop vars env nil)
         (let* ((rhs (xar-indent-cont (xar-sw-render-expr prod env stbl) pad))
+               (kw (if (xar-sw-mvlet-any-mut-p vars body stbl) "var " "let "))
                (lhs (if (null (cdr nms)) (car nms) (cat "(" (string-join nms ", ") ")"))))
-          (values env2 (cat pad "let " lhs " = " rhs "\n")))))))
+          (values env2 (cat pad kw lhs " = " rhs "\n")))))))
 
 ;; Render nested `(if ...)` trees as flat Swift `if` / `else if` / `else` chains.
 (def- xar-sw-render-if-chain (tst thn els (mode str) (lvl i64) env stbl (is-first bool) acc) -> str
@@ -215,6 +228,36 @@
             (xar-sw-switch-clauses-p (cdr clauses) env stbl)
             nil))))))
 
+;; Record unguarded ADT variants covered by one pattern (including `or` alternatives) using bare lowercase names.
+(def- xar-sw-collect-pat-adt (pat env stbl owner-key seen)
+  (cond
+    ((and (pairp pat) (symbolp (car pat)) (eq (car pat) 'or))
+     (xar-sw-collect-pat-adt-list (cdr pat) env stbl owner-key seen))
+    (t
+     (let* ((vraw (cond
+                    ((symbolp pat) (str pat))
+                    ((and (pairp pat) (symbolp (car pat))
+                          (xar-all-p (cdr pat) (lambda (a) (and (symbolp a) (not (equal (str a) "nil")) (not (equal (str a) "t"))
+                                                                (null (xar-sw-prescan-lookup "__sw_adts" (str a) env stbl))))))
+                     (str (car pat)))
+                    (t nil)))
+            (vinfo (if (null vraw) nil (xar-sw-prescan-lookup "__sw_adts" vraw env stbl))))
+       (if (null vinfo)
+         (values owner-key seen)
+         (let ((ok2 (if (null owner-key) (at vinfo 4) owner-key)))
+           (if (not (equal ok2 (at vinfo 4)))
+             (values owner-key seen)
+             (bind (_tm mem) (xar-resolve-mod-sym vraw nil env stbl)
+               (let ((bare (if (null mem) vraw mem)))
+                 (values ok2 (put seen (string-downcase bare) t)))))))))))
+
+;; Fold `xar-sw-collect-pat-adt` across the alternatives of an unguarded `(or ...)` pattern.
+(def- xar-sw-collect-pat-adt-list (pats env stbl owner-key seen)
+  (if (null pats)
+    (values owner-key seen)
+    (bind (ok2 seen2) (xar-sw-collect-pat-adt (car pats) env stbl owner-key seen)
+      (xar-sw-collect-pat-adt-list (cdr pats) env stbl ok2 seen2))))
+
 ;; Collect unguarded ADT variant names covered by a `(match ...)` clause list to detect exhaustiveness.
 (def- xar-sw-collect-adt-covered (clauses env stbl owner-key seen)
   (if (null clauses)
@@ -223,18 +266,10 @@
       (if (not (pairp cl))
         (xar-sw-collect-adt-covered (cdr clauses) env stbl owner-key seen)
         (bind (pat has-g _g _b) (xar-split-match-clause cl)
-          (let* ((vraw (cond
-                         ((and (not has-g) (symbolp pat)) (str pat))
-                         ((and (not has-g) (pairp pat) (symbolp (car pat))
-                               (xar-all-p (cdr pat) (lambda (a) (and (symbolp a) (not (equal (str a) "nil")) (not (equal (str a) "t"))
-                                                                     (null (xar-sw-prescan-lookup "__sw_adts" (str a) env stbl))))))
-                          (str (car pat)))
-                         (t nil)))
-                 (vinfo (if (null vraw) nil (xar-sw-prescan-lookup "__sw_adts" vraw env stbl))))
-            (if (null vinfo)
-              (xar-sw-collect-adt-covered (cdr clauses) env stbl owner-key seen)
-              (let ((ok2 (if (null owner-key) (at vinfo 4) owner-key)))
-                (xar-sw-collect-adt-covered (cdr clauses) env stbl ok2 (put seen (string-downcase vraw) t))))))))))
+          (if has-g
+            (xar-sw-collect-adt-covered (cdr clauses) env stbl owner-key seen)
+            (bind (ok2 seen2) (xar-sw-collect-pat-adt pat env stbl owner-key seen)
+              (xar-sw-collect-adt-covered (cdr clauses) env stbl ok2 seen2))))))))
 
 ;; Check whether all variants of the matched ADT are unconditionally covered (so no `default:` is needed).
 (def- xar-sw-adt-exhaustive-p (clauses env stbl) -> bool
@@ -244,6 +279,23 @@
       (let ((vraws (get stbl (cat "__adt_vraws_" okey))))
         (and (pairp vraws)
              (xar-all-p vraws (lambda (vr) (has seen (string-downcase (str vr))))))))))
+
+;; Merge two Swift environments produced by sibling `(or ...)` pattern alternatives from a shared pre-`or` base.
+(def- xar-sw-merge-or-env (env1 env2)
+  (vec (xar-merge-map (xar-env-rmap env1) (xar-env-rmap env2))
+       (xar-merge-map (xar-env-used env1) (xar-env-used env2))
+       (xar-env-kw env1)
+       (xar-env-curmod env1)
+       (xar-env-aliases env1)
+       (xar-env-unqual env1)))
+
+;; Render each alternative of a Swift `switch` `(or ...)` pattern from the same pre-`or` `env` so shared binder names match.
+(def- xar-sw-render-switch-or-pats (pats base-env env-acc stbl acc)
+  (if (null pats)
+    (values (reverse acc) (if (null env-acc) base-env env-acc))
+    (bind (ps env2) (xar-sw-render-switch-pat (car pats) base-env stbl)
+      (let ((next-env (if (null env-acc) env2 (xar-sw-merge-or-env env-acc env2))))
+        (xar-sw-render-switch-or-pats (cdr pats) base-env next-env stbl (cons ps acc))))))
 
 ;; Render a list of Swift `switch` sub-patterns while accumulating newly bound pattern variables in `env`.
 (def- xar-sw-render-switch-subpats (pats env stbl acc)
@@ -275,7 +327,8 @@
     ((and (pairp pat) (symbolp (car pat)) (eq (car pat) 'quote))
      (values (xar-sw-render-quote (cadr pat)) env))
     ((and (pairp pat) (symbolp (car pat)) (eq (car pat) 'or))
-     (xar-sw-render-switch-subpats (cdr pat) env stbl nil))
+     (bind (plist env2) (xar-sw-render-switch-or-pats (cdr pat) env nil stbl nil)
+       (values (string-join plist ", ") env2)))
     ((and (pairp pat) (symbolp (car pat)))
      (let ((vinfo (xar-sw-prescan-lookup "__sw_adts" (str (car pat)) env stbl)))
        (if (not (null vinfo))
@@ -292,6 +345,20 @@
   (and (not has-g)
        (or (equal pstr "_")
            (and (fx> (len pstr) 4) (string-eq-at pstr 0 "let ")))))
+
+;; Format a Swift `case ...:` header, attaching `where <guard>` to each alternative of a guarded `(or ...)` pattern.
+(def- xar-sw-fmt-switch-case-hdr (pat has-g guard (pad str) env stbl)
+  (if (and has-g (pairp pat) (symbolp (car pat)) (eq (car pat) 'or))
+    (bind (plist env2) (xar-sw-render-switch-or-pats (cdr pat) env nil stbl nil)
+      (let* ((gstr (xar-sw-render-cond guard env2 stbl))
+             (items (xar-map-list plist (lambda (p) (cat p " where " gstr)))))
+        (values (cat pad "case " (string-join items ", ") ":\n") (string-join plist ", ") env2)))
+    (bind (pstr env2) (xar-sw-render-switch-pat pat env stbl)
+      (let* ((gstr (if has-g (cat " where " (xar-sw-render-cond guard env2 stbl)) ""))
+             (hdr (if (and (equal pstr "_") (not has-g))
+                    (cat pad "default:\n")
+                    (cat pad "case " pstr gstr ":\n"))))
+        (values hdr pstr env2)))))
 
 ;; Emit Swift `switch` arms for a switch-compatible `(match ...)` with native `where` guards and exhaustiveness fallback.
 (def- xar-sw-render-match-switch-clauses (clauses (mode str) (lvl i64) env stbl (is-adt bool) (is-exh bool) (has-def bool) acc) -> str
@@ -316,12 +383,8 @@
             (if is-wild
               (let ((bstr (xar-sw-nonempty-case-body (xar-sw-render-stmts body mode (fx+ lvl 1) env stbl nil) (fx+ lvl 1))))
                 (bytes-concat (reverse (cons bstr (cons (cat pad "default:\n") acc)))))
-              (bind (pstr env2) (xar-sw-render-switch-pat pat env stbl)
-                (let* ((gstr (if has-g (cat " where " (xar-sw-render-cond guard env2 stbl)) ""))
-                       (hdr (if (and (equal pstr "_") (not has-g))
-                              (cat pad "default:\n")
-                              (cat pad "case " pstr gstr ":\n")))
-                       (bstr (xar-sw-nonempty-case-body (xar-sw-render-stmts body mode (fx+ lvl 1) env2 stbl nil) (fx+ lvl 1)))
+              (bind (hdr pstr env2) (xar-sw-fmt-switch-case-hdr pat has-g guard pad env stbl)
+                (let* ((bstr (xar-sw-nonempty-case-body (xar-sw-render-stmts body mode (fx+ lvl 1) env2 stbl nil) (fx+ lvl 1)))
                        (now-def (or has-def (xar-sw-catchall-pat-p pstr has-g))))
                   (xar-sw-render-match-switch-clauses (if now-def nil rem) mode lvl env stbl is-adt is-exh now-def
                     (cons bstr (cons hdr acc))))))))))))
@@ -464,6 +527,101 @@
       (let ((line (cat (xar-sw-indent lvl) "let " nm " = " (cdr (car bnds)) "\n")))
         (xar-sw-emit-pat-binds (cdr bnds) lvl env2 (cons line acc))))))
 
+;; Map pattern variable symbols directly to their access expressions inside a Swift fallback `:when` guard.
+(def- xar-sw-guard-env (bnds env)
+  (if (null bnds)
+    env
+    (let* ((sym (car (car bnds)))
+           (ax (cdr (car bnds)))
+           (rm (put (xar-env-rmap env) (str sym) ax)))
+      (xar-sw-guard-env (cdr bnds)
+        (vec rm (xar-env-used env) (xar-env-kw env) (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env))))))
+
+;; Check whether any pattern in `pats` binds a variable in Swift fallback matching.
+(def- xar-sw-pats-any-bind-p (pats env stbl) -> bool
+  (cond
+    ((null pats) nil)
+    ((xar-sw-pat-has-bind-p (car pats) env stbl) t)
+    (t (xar-sw-pats-any-bind-p (cdr pats) env stbl))))
+
+;; Return true when a Swift fallback pattern binds at least one variable (excluding wildcards, literals, and ADT constructors).
+(def- xar-sw-pat-has-bind-p (pat env stbl) -> bool
+  (cond
+    ((symbolp pat)
+     (let ((nm (str pat)))
+       (and (not (equal nm "_")) (not (equal nm "nil")) (not (equal nm "t"))
+            (null (xar-sw-prescan-lookup "__sw_adts" nm env stbl)))))
+    ((not (pairp pat)) nil)
+    ((and (symbolp (car pat)) (eq (car pat) 'quote)) nil)
+    (t (xar-sw-pats-any-bind-p (cdr pat) env stbl))))
+
+;; Flatten expanded alternatives of a binding `(or ...)` pattern for Swift fallback matching.
+(def- xar-sw-expand-or-alts (alts env stbl acc)
+  (if (null alts)
+    (reverse acc)
+    (xar-sw-expand-or-alts (cdr alts) env stbl
+      (xar-rev-prepend (xar-sw-expand-binding-or-pat (car alts) env stbl) acc))))
+
+;; Prepend reversed elements of `xs` onto `acc` for tail-safe list concatenation.
+(def- xar-rev-prepend (xs acc)
+  (if (null xs)
+    acc
+    (xar-rev-prepend (cdr xs) (cons (car xs) acc))))
+
+;; Form `(cons h tc)` combinations across `tail-combos` for one head pattern `h`.
+(def- xar-sw-pat-prod-one (h tail-combos acc)
+  (if (null tail-combos)
+    acc
+    (xar-sw-pat-prod-one h (cdr tail-combos) (cons (cons h (car tail-combos)) acc))))
+
+;; Compute the Cartesian product of head pattern choices and tail argument combinations.
+(def- xar-sw-pat-product (heads tail-combos acc)
+  (if (null heads)
+    (reverse acc)
+    (xar-sw-pat-product (cdr heads) tail-combos (xar-sw-pat-prod-one (car heads) tail-combos acc))))
+
+;; Expand each sub-pattern of a compound pattern into argument-list combinations.
+(def- xar-sw-expand-pat-args (args env stbl)
+  (if (null args)
+    (list nil)
+    (let ((hs (xar-sw-expand-binding-or-pat (car args) env stbl))
+          (tcs (xar-sw-expand-pat-args (cdr args) env stbl)))
+      (if (and (pairp hs) (null (cdr hs)) (pairp tcs) (null (cdr tcs)))
+        (list (cons (car hs) (car tcs)))
+        (xar-sw-pat-product hs tcs nil)))))
+
+;; Expand binding `(or ...)` patterns into per-alternative patterns while keeping non-binding `or` compact.
+(def- xar-sw-expand-binding-or-pat (pat env stbl)
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat))) (eq (car pat) 'quote)) (list pat))
+    ((eq (car pat) 'or)
+     (if (xar-sw-pats-any-bind-p (cdr pat) env stbl)
+       (xar-sw-expand-or-alts (cdr pat) env stbl nil)
+       (list pat)))
+    ((not (xar-sw-pats-any-bind-p (cdr pat) env stbl)) (list pat))
+    (t
+     (let ((combos (xar-sw-expand-pat-args (cdr pat) env stbl)))
+       (if (and (pairp combos) (null (cdr combos)))
+         (list pat)
+         (xar-map-list combos (lambda (as) (cons (car pat) as))))))))
+
+;; Prepend `(cons p tail)` for each expanded pattern `p` onto reversed clause accumulator `acc`.
+(def- xar-sw-prepend-expanded (pats tail acc)
+  (if (null pats)
+    acc
+    (xar-sw-prepend-expanded (cdr pats) tail (cons (cons (car pats) tail) acc))))
+
+;; Expand Swift fallback match clauses containing binding `(or ...)` patterns into per-alternative clauses.
+(def- xar-sw-expand-match-clauses (clauses env stbl acc)
+  (if (null clauses)
+    (reverse acc)
+    (let ((cl (car clauses)))
+      (if (not (pairp cl))
+        (xar-sw-expand-match-clauses (cdr clauses) env stbl (cons cl acc))
+        (let ((pats (xar-sw-expand-binding-or-pat (car cl) env stbl)))
+          (xar-sw-expand-match-clauses (cdr clauses) env stbl
+            (xar-sw-prepend-expanded pats (cdr cl) acc)))))))
+
 ;; Emit `if`/`else if`/`else` fallback clauses for non-switch `(match ...)` forms in Swift.
 (def- xar-sw-render-match-if-clauses ((scrut str) clauses (mode str) (lvl i64) env stbl (first bool) acc) -> str
   (if (null clauses)
@@ -490,13 +648,14 @@
              (let ((bstr (xar-sw-render-stmts body mode (fx+ lvl 1) env2 stbl nil)))
                (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons bs (cons (cat pad "} else {\n") acc)))))))))
           (t
-           (bind (env2 bs) (xar-sw-emit-pat-binds bnds (fx+ lvl 1) env nil)
-             (let* ((gstr (if has-g (xar-sw-render-cond guard env2 stbl) nil))
-                    (cfull (cond ((not has-g) cond-base) ((equal cond-base "true") gstr) (t (cat cond-base " && " gstr))))
-                    (hdr (cat pad (if first "if " "} else if ") cfull " {\n"))
-                    (bstr (xar-sw-render-stmts body mode (fx+ lvl 1) env2 stbl nil)))
-               (xar-sw-render-match-if-clauses scrut (cdr clauses) mode lvl env stbl nil
-                 (cons bstr (cons bs (cons hdr acc))))))))))))
+           (let* ((genv (if has-g (xar-sw-guard-env bnds env) env))
+                  (gstr (if has-g (xar-sw-render-cond guard genv stbl) nil))
+                  (cfull (cond ((not has-g) cond-base) ((equal cond-base "true") gstr) (t (cat cond-base " && " gstr))))
+                  (hdr (cat pad (if first "if " "} else if ") cfull " {\n")))
+             (bind (env2 bs) (xar-sw-emit-pat-binds bnds (fx+ lvl 1) env nil)
+               (let ((bstr (xar-sw-render-stmts body mode (fx+ lvl 1) env2 stbl nil)))
+                 (xar-sw-render-match-if-clauses scrut (cdr clauses) mode lvl env stbl nil
+                   (cons bstr (cons bs (cons hdr acc)))))))))))))
 
 ;; Render `(match scrut ...)` in Swift as native `switch` when compatible or `if`/`else if` fallback otherwise.
 (def- xar-sw-render-match-stmt (scrut clauses (mode str) (lvl i64) env stbl) -> str
@@ -508,9 +667,10 @@
         (cat pad "switch " sstr " {\n"
           (xar-sw-render-match-switch-clauses clauses mode lvl env stbl is-adt is-exh nil nil)
           pad "}\n"))
-      (bind (mv env2) (xar-sw-env-alloc '__match env)
-        (cat pad "let " mv " = " sstr "\n"
-          (xar-sw-render-match-if-clauses mv clauses mode lvl env2 stbl t nil))))))
+      (let ((cls2 (xar-sw-expand-match-clauses clauses env stbl nil)))
+        (bind (mv env2) (xar-sw-env-alloc '__match env)
+          (cat pad "let " mv " = " sstr "\n"
+            (xar-sw-render-match-if-clauses mv cls2 mode lvl env2 stbl t nil)))))))
 
 ;; Render `(recv-match ...)` in Swift via `alRecv()` / `alRecvTimeout(...)` followed by pattern matching.
 (def- xar-sw-render-recv-match-stmt (clauses (mode str) (lvl i64) env stbl) -> str
@@ -554,7 +714,7 @@
                  (body (if (null (cdr args)) (list nil) (cdr args))))
              (if (not (xar-proper-list-p bnds))
                (xar-sw-render-stmts body mode lvl env stbl acc)
-               (bind (pbnds env2) (xar-sw-let-prep-loop bnds env env stbl nil)
+               (bind (pbnds env2) (xar-sw-let-prep-loop bnds body env env stbl nil)
                  (let* ((cmt (if (equal hn "par-let") (cat (xar-sw-indent lvl) "// par-let\n") ""))
                         (bstr (cat cmt (xar-sw-emit-let-bnds pbnds lvl nil))))
                    (xar-sw-render-stmts body mode lvl env2 stbl (cons bstr acc))))))))
@@ -565,13 +725,14 @@
                  (body (if (null (cdr args)) (list nil) (cdr args))))
              (if (not (xar-proper-list-p bnds))
                (xar-sw-render-stmts body mode lvl env stbl acc)
-               (bind (env2 bstr) (xar-sw-letstar-emit-loop bnds lvl env stbl nil)
+               (bind (env2 bstr) (xar-sw-letstar-emit-loop bnds body lvl env stbl nil)
                  (xar-sw-render-stmts body mode lvl env2 stbl (cons bstr acc)))))))
         ((xar-str-eq2 hn "mv-let" "bind")
          (if (not (and (pairp args) (pairp (cdr args))))
            (bytes-concat (reverse (cons (xar-sw-emit-pass mode lvl) acc)))
-           (bind (env2 bstr) (xar-sw-emit-mvlet (car args) (cadr args) lvl env stbl)
-             (xar-sw-render-stmts (if (null (cddr args)) (list nil) (cddr args)) mode lvl env2 stbl (cons bstr acc)))))
+           (let ((body (if (null (cddr args)) (list nil) (cddr args))))
+             (bind (env2 bstr) (xar-sw-emit-mvlet (car args) (cadr args) body lvl env stbl)
+               (xar-sw-render-stmts body mode lvl env2 stbl (cons bstr acc))))))
         ((and (equal hn "if") (fx>= (xar-proper-list-len args) 2))
          (let ((els (if (pairp (cddr args)) (car (cddr args)) nil)))
            (bytes-concat (reverse (cons (xar-sw-render-if-chain (car args) (cadr args) els mode lvl env stbl t nil) acc)))))
@@ -659,16 +820,17 @@
                     (xar-merge-used-loop (map-keys (xar-env-used env1-raw)) top-used))))
         (values pnames ptypes has-rest preqs uniq-ps env1)))))
 
-;; Format Swift function parameter declarations using unlabeled `_ name: Type` style (and `Type...` for `&rest`).
+;; Format Swift function parameter declarations using unlabeled `_ name: Type` (or `_: Type` for wildcards and `Type...` for `&rest`).
 (def- xar-sw-fmt-fn-params (pnames ptypes has-rest acc) -> str
   (if (null pnames)
     (string-join (reverse acc) ", ")
     (let* ((nm (car pnames))
            (ty (car ptypes))
            (is-last (null (cdr pnames)))
+           (pname (if (equal nm "_") "_" (cat "_ " nm)))
            (entry (if (and has-rest is-last)
-                    (cat "_ " nm ": " ty "...")
-                    (cat "_ " nm ": " ty))))
+                    (cat pname ": " ty "...")
+                    (cat pname ": " ty))))
       (xar-sw-fmt-fn-params (cdr pnames) (cdr ptypes) has-rest (cons entry acc)))))
 
 ;; Emit Swift `precondition(...)` checks for `requires` or `ensures` contracts at indentation `lvl`.
@@ -737,7 +899,8 @@
                   (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-tp tpset mod-ctx) (values nil nil nil))
                   (bind (pnames ptypes has-rest param-reqs uniq-ps env1)
                     (xar-sw-bind-params params (equal kind-tag "macro") env0 stbl-tp)
-                    (let* ((stbl-fn (xar-sw-record-bool-params pnames ptypes (put stbl-tp "__sw_lbools" (map))))
+                    (let* ((stbl-m (put (put stbl-tp "__sw_lbools" (map)) "__sw_muts" (xar-sk-collect-muts body (map))))
+                           (stbl-fn (xar-sw-record-bool-params pnames ptypes stbl-m))
                            (reqs (xar-append-fast param-reqs reqs0))
                            (ens (if has-rpred (cons rpred ens0) ens0))
                            (ret-ann (if has-ret (xar-sw-render-type-tp ret-ty-expr kw env1 stbl-fn tpset) "Any?"))
@@ -939,8 +1102,8 @@
            (cat pad (if in-mod "static " "") "var " vnm " = " vval "\n\n")))
         ((equal hn "export")
          (cat pad "// export: " (xar-sanitize-comment (string-join (xar-export-names (cdr f) nil) ", ") nil) "\n\n"))
-        ((equal hn "extern-c") (xar-render-extern-c f env "swift"))
-        ((equal hn "export-c") (xar-render-export-c f env "swift"))
+        ((equal hn "extern-c") (xar-sw-indent-block (xar-render-extern-c f env "swift") pad))
+        ((equal hn "export-c") (xar-sw-indent-block (xar-render-export-c f env "swift") pad))
         ((equal hn "import") (xar-sw-render-import (cdr f) lvl stbl))
         ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
          (let ((cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") "")))
