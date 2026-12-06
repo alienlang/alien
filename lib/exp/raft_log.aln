@@ -835,6 +835,7 @@
         ((not (raft-peers-valid-p sps max-p)) (r/Err "raft: invalid snapshot peers"))
         ((fx> (len sd) max-sn) (r/Err "raft: snapshot payload exceeds limit"))
         ((or (fx< cnt 0) (fx> cnt max-e)) (r/Err "raft: entry count exceeds limit"))
+        ((fx> cnt (pvec-len (raftlog-entries lg))) (r/Err "raft: entry count exceeds stored entries"))
         ((fx>= (fx+ si cnt) (raft-max-index)) (r/Err "raft: term or index exceeds limit"))
         (t
          (let ((fixed (fx+ 64 (fx+ (len sd) (fx* (len sps) 8)))))

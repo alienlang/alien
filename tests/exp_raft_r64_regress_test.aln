@@ -112,6 +112,50 @@
                 (fx>= (rf/raft-last-index n4b) want) (has-id (rf/raftnode-peers n4b) 4))))))
 
 ;; ---------------------------------------------------------------------------
+;; raft-restart state validation
+;; ---------------------------------------------------------------------------
+
+;; True when raft-restart refuses the given log with term and voted-for (it must return Err, never raise).
+(def- restart-refused-p ((lg rl/RaftLog) (term i64) (vf i64)) -> bool
+  (match (rf/raft-restart (rl/make-persistentstate 1 term vf lg) (rf/raft-default-config) 3) ((r/Ok _) nil) ((r/Err _) t)))
+
+;; Builds a log with the given snapshot point, peers and entry list (count taken from cnt).
+(def- mk-log ((si i64) (stm i64) (peers (list i64)) (es (list rl/LogEntry)) (cnt i64)) -> rl/RaftLog
+  (rl/make-raftlog si stm "" peers (pvec-from es (pvec-empty)) cnt))
+
+;; Pushes list elements onto a pvec in order.
+(def- pvec-from ((es (list rl/LogEntry)) (pv (pvec rl/LogEntry))) -> (pvec rl/LogEntry)
+  (if (null es) pv (pvec-from (cdr es) (pvec-push pv (car es)))))
+
+;; Proposes k commands on a standalone leader.
+(def- propose-n ((n rf/RaftNode) (k i64)) -> rf/RaftNode
+  (if (fx<= k 0) n
+    (bind ((n2 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n (rf/InPropose (cat "p" (str k))))
+      (propose-n n2 (fx- k 1)))))
+
+;; Inconsistent persisted logs are refused instead of raising (count past the stored entries used to hit a
+;; pvec-ref bounds trap) or being accepted (wrong indices, terms above the current term, empty peers). A log the
+;; engine itself grew past max-entries (no compaction yet) must still restart: it used to be refused, leaving the
+;; crashed node unable to rejoin.
+(def- test-restart-validation () -> bool
+  (let* ((e (lambda ((tm i64) (idx i64)) -> rl/LogEntry (rl/make-logentry tm idx (rl/EntryNormal) "x")))
+         (one (list (e 1 1))) (lim (rl/make-raftlimits 4 100 100 300 10000 3 16))
+         (cfg (rf/make-raftconfig 6 12 2 4 t t lim)) (n0 (tick-node (mk 1 (list 1) cfg) 30)) (n1 (propose-n n0 10))
+         (st (rf/raft-extract-state n1)))
+    (and (restart-refused-p (mk-log 0 0 (list 1) one 3) 1 1) (restart-refused-p (mk-log 0 0 nil nil 0) 1 1)
+         (restart-refused-p (mk-log 0 0 (list 1) (list (e 9 1)) 1) 1 1) (restart-refused-p (mk-log 0 0 (list 1) (list (e 1 7)) 1) 1 1)
+         (restart-refused-p (mk-log 0 0 (list 1) (list (e 2 1) (e 1 2)) 2) 2 1)
+         (restart-refused-p (mk-log 5 3 (list 1) (list (e 2 6)) 1) 3 1)
+         (match (rl/raft-encode-state (rl/make-persistentstate 1 1 1 (mk-log 0 0 (list 1) one 3)) (rl/raft-default-limits))
+           ((r/Ok _) nil) ((r/Err _) t))
+         (not (restart-refused-p (mk-log 5 3 (list 1 2 3) (list (e 3 6) (e 4 7)) 2) 4 1))
+         (rf/raft-is-leader-p n0) (fx= (rf/raft-last-index n1) 11) (fx= (rf/raftnode-commit-index n1) 11)
+         (match (rf/raft-restart st cfg 5)
+           ((r/Err _) nil)
+           ((r/Ok n2) (let ((n3 (tick-node n2 30))) (and (rf/raft-is-leader-p n3) (fx= (rf/raftnode-commit-index n3) 12))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Chaos campaign: disks rebuilt only from PersistActions
 ;; ---------------------------------------------------------------------------
 
@@ -214,13 +258,25 @@
   (cterm (map i64 i64)) (hashes (map i64 i64)) (maxc i64) (floors (map i64 i64)) (viol str) (cfg rf/RaftConfig)
   (opts Opts) (stats (vec i64)))
 
-;; Counter slots in Sim stats.
+;; Stats slot: distinct committed entries.
 (def- st-commits () -> i64 0)
+
+;; Stats slot: injected crashes.
 (def- st-crashes () -> i64 1)
+
+;; Stats slot: snapshots installed through ReadySnapshot.
 (def- st-snaps () -> i64 2)
+
+;; Stats slot: ReadIndex requests confirmed.
 (def- st-reads () -> i64 3)
+
+;; Stats slot: stale RPCs re-delivered from the replay ring.
 (def- st-replays () -> i64 4)
+
+;; Stats slot: membership-change proposals.
 (def- st-confs () -> i64 5)
+
+;; Stats slot: distinct leaders observed (one per term).
 (def- st-elections () -> i64 6)
 
 ;; Increments one counter.
@@ -571,6 +627,7 @@
 (def main () -> str
   (cond ((not (test-non-member-clock)) "FAIL: non-member election clock frozen")
         ((not (test-lagging-new-member-prevote)) "FAIL: lagging new member deadlocks Pre-Vote after leader crash")
+        ((not (test-restart-validation)) "FAIL: raft-restart state validation")
         ((not (oracle-is-live)) "FAIL: persist oracle missed a host that drops term updates")
         (t (let* ((tl (run-profiles (profiles) 1 400 (run-seeds (canary-seeds) (car (profiles)) (make-tally 0 0 0 "" (vec-make 7 0)))))
                   (sv (tally-stats tl)))
