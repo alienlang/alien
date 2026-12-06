@@ -33,18 +33,23 @@
   (let ((imp (read-file "ext/ml/rt_metal_ops.m")))
     (expect-count! imp "dispatchThreadgroups:" 10)
     (expect-count! imp "bool use_sg = ctx->sg_enabled && M >= 16u && N >= 16u && K >= 16u &&" 1)
-    (expect-count! imp "uint32_t tile = use_sg ? 64u : 16u;" 1)
     (expect-count! imp "MTLSize tg = use_sg ? MTLSizeMake(128, 1, 1) : MTLSizeMake(16, 16, 1);" 1)
+    (expect-count! imp "uint32_t tile = use_sg ? 64u : 16u;" 1)
     (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / tile + 1u)," 1)
     (expect-count! imp "(NSUInteger)((M - 1u) / tile + 1u), 1);" 1)
-    (expect-count! imp "MTLSize tg = MTLSizeMake(128, 1, 1);" 3)
-    (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);" 3)
+    (expect-count! imp "MTLSize tg = MTLSizeMake(128, 1, 1);" 4)
+    (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);" 1)
+    (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 8u + 1u), 1, 1);" 2)
     (expect-count! imp "MTLSize tg = MTLSizeMake(256, 1, 1);" 4)
     (expect-count! imp "MTLSize grid = MTLSizeMake(rows, 1, 1);" 2)
     (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((total - 1u) / 256u + 1u), 1, 1);" 1)
     (expect-count! imp "MTLSize grid = MTLSizeMake((NSUInteger)((n - 1u) / 256u + 1u), 1, 1);" 1)
-    (expect-count! imp "MTLSize tg = MTLSizeMake(32, 1, 1);" 1)
-    (expect-count! imp "MTLSize grid = MTLSizeMake(Sq, (NSUInteger)bh, 1);" 1)
+    (expect-count! imp "rt_metal_sdpa_auto_split(nrows, bh_kv);" 1)
+    (expect-count! imp "uint32_t rows_per_tg = 4u / split;" 1)
+    (expect-count!
+      imp
+      "MTLSize grid = MTLSizeMake((NSUInteger)((nrows - 1u) / rows_per_tg + 1u), (NSUInteger)bh_kv, 1);"
+      1)
     (expect-count! imp "return MTLSizeMake((NSUInteger)((n - 1u) / 256u + 1u), 1, 1);" 1)
     (expect-count! imp "rt_metal_grid_1d(" 4)
     (expect-count! imp "MTLSizeMake(256, 1, 1));" 3)
@@ -52,7 +57,8 @@
                             "(NSUInteger)((c->n1 - 1u) / 4u + 1u),") 1)
     (expect-count! imp "(NSUInteger)c->n0);" 1)
     (expect-count! imp "grid, MTLSizeMake(32, 4, 1));" 1)
-    (print "[PASS] Emulator dispatch geometry matches ext/ml/rt_metal_ops.m (16x16, 64x64 simdgroup routing, 128, 256, 32, 32x4 groups)")
+    (print (cat "[PASS] Emulator dispatch geometry matches ext/ml/rt_metal_ops.m (16x16 / 64x64 simdgroup GEMM routing, "
+                "128 incl. 8-row quant GEMV + split SDPA, 256, 32x4 copy)"))
     t))
 
 ;; Kernel names declared by `kernel void <name>(` in the MSL source, scanning from offset start.
@@ -98,7 +104,7 @@
     (checked! timer "120" (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DM13_EMU_DUMP" "-I." src "-o" dump))
     (checked! timer "30" (list dump msl))
     (checked! timer "300"
-      (list cxx "-std=c++17" "-O1" "-fsigned-char" "-ffp-contract=off" "-fno-fast-math" "-pthread"
+      (list cxx "-std=c++17" "-O1" "-fsigned-char" "-fno-strict-aliasing" "-ffp-contract=off" "-fno-fast-math" "-pthread"
         "-Wall" "-Wextra" "-Werror" "-Wno-attributes" (cat "-I" dir) (cat "-DMSL_FILE=\"" msl "\"") src "-o" emu))
     (let ((out (checked! timer "900" (list emu))))
       (print out)

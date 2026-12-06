@@ -565,13 +565,184 @@
     W4T_PTX_GENERAL_LOAD("res", "%hasres", "%aux") W4T_PTX_GENERAL_STORE_HEAD \
     W4T_PTX_ROUND_BF16("%sum", "%aux", "%p", "%f", "%bits0", "%h0") W4T_PTX_GENERAL_STORE_TAIL
 
+/* Batched fast path for 2 <= M <= 8 with the same contract as w4t_gemv_*:
+ * weights are the m16n8k16 A operand, built from the matching lanes of two
+ * adjacent eight-row tiles, and the M tokens are the B operand. Each warp
+ * owns contiguous 128-K groups, prefetches the next group's packed words into
+ * registers and stages that group's activations through padded shared rows
+ * with cp.async (row stride 272 B keeps the 4-byte B-fragment reads on
+ * distinct banks). Dynamic shared memory holds 2 * M rows per warp, so small
+ * batches keep the occupancy of the GEMV kernels. Group dots are FP32 tensor-core sums of exact codes,
+ * scaled and accumulated in FP64 as in the GEMV kernels. */
+#define W4T_MMV_DECODE(ty, dst, word, sh, base) \
+    "    shr.u32 %u, " word ", " sh ";\n" \
+    "    lop3.b32 " dst ", %u, 0x000f000f, " base ", 0xea;\n" \
+    "    fma.rn." ty "x2 " dst ", " dst ", %hmul, %hneg;\n"
+
+#define W4T_MMV_STEP(ty, s, wa, wb, lo, hi, base) \
+    W4T_MMV_DECODE(ty, "%a0", wa, lo, base) W4T_MMV_DECODE(ty, "%a2", wa, hi, base) \
+    W4T_MMV_DECODE(ty, "%a1", wb, lo, base) W4T_MMV_DECODE(ty, "%a3", wb, hi, base) \
+    "    ld.shared.b32 %b0, [%xs+" #s "*32];\n" \
+    "    ld.shared.b32 %b1, [%xs+" #s "*32+16];\n" \
+    "    mma.sync.aligned.m16n8k16.row.col.f32." ty "." ty ".f32 " \
+    "{%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};\n"
+
+#define W4T_MMV_WORD(ty, s0, s1, i, buf, base) \
+    W4T_MMV_STEP(ty, s0, "%w" buf "A" #i, "%w" buf "B" #i, "0", "4", base) \
+    W4T_MMV_STEP(ty, s1, "%w" buf "A" #i, "%w" buf "B" #i, "8", "12", base)
+
+/* Fold one group: FP64 dot * scale, as the GEMV kernels do per lane. */
+#define W4T_MMV_FOLD(e, r) \
+    "    cvt.f64.f32 %f64a, %d" #e "; cvt.f64.f32 %f64b, %sc" r ";\n" \
+    "    fma.rn.f64 %sum" #e ", %f64a, %f64b, %sum" #e "; mov.f32 %d" #e ", 0f00000000;\n"
+
+#define W4T_MMV_BODY(ty, buf, base) \
+    "    cp.async.wait_group 1;\n    bar.warp.sync -1;\n" \
+    "    mad.lo.u32 %xs, %stage, %sst, %xs0;\n" \
+    W4T_MMV_WORD(ty, 0, 1, 0, buf, base) W4T_MMV_WORD(ty, 2, 3, 1, buf, base) \
+    W4T_MMV_WORD(ty, 4, 5, 2, buf, base) W4T_MMV_WORD(ty, 6, 7, 3, buf, base) \
+    "    mov.f32 %sc0, %s" buf "0; mov.f32 %sc1, %s" buf "1;\n" \
+    W4T_MMV_FOLD(0, "0") W4T_MMV_FOLD(1, "0") W4T_MMV_FOLD(2, "1") W4T_MMV_FOLD(3, "1") \
+    "    bar.warp.sync -1;\n    xor.b32 %stage, %stage, 1;\n"
+
+/* Issues group g's packed words (registers) and activation rows (cp.async
+ * into stage stage ^ 1). Rows past M are not copied: their shared slots only
+ * feed MMA columns whose outputs are never stored. */
+#define W4T_MMV_LOAD(buf) \
+    "    @%pn ld.global.cs.v4.u32 {%w" buf "A0, %w" buf "A1, %w" buf "A2, %w" buf "A3}, [%wpa];\n" \
+    "    @%pn ld.global.cs.v4.u32 {%w" buf "B0, %w" buf "B1, %w" buf "B2, %w" buf "B3}, [%wpb];\n" \
+    "    @%pn ld.global.ca.f32 %s" buf "0, [%spa]; @%pn ld.global.ca.f32 %s" buf "1, [%spb];\n" \
+    "    xor.b32 %r0, %stage, 1; mad.lo.u32 %r0, %r0, %sst, %xd0;\n" \
+    "    and.pred %p, %pn, %xv0; @%p cp.async.cg.shared.global [%r0], [%xg0], 16;\n" \
+    "    and.pred %p, %pn, %xv1; @%p cp.async.cg.shared.global [%r0+544], [%xg1], 16;\n" \
+    "    and.pred %p, %pn, %xv2; @%p cp.async.cg.shared.global [%r0+1088], [%xg2], 16;\n" \
+    "    and.pred %p, %pn, %xv3; @%p cp.async.cg.shared.global [%r0+1632], [%xg3], 16;\n" \
+    "    cp.async.commit_group;\n" \
+    "    add.u64 %wpa, %wpa, 512; add.u64 %wpb, %wpb, 512; add.u64 %spa, %spa, 4; add.u64 %spb, %spb, 4;\n" \
+    "    add.u64 %xg0, %xg0, 256; add.u64 %xg1, %xg1, 256; add.u64 %xg2, %xg2, 256; add.u64 %xg3, %xg3, 256;\n"
+
+#define W4T_MMV_XPTR(i) \
+    "    add.u32 %r0, %lane, " #i "*32; shr.u32 %r1, %r0, 4; setp.lt.u32 %xv" #i ", %r1, %m;\n" \
+    "    min.u32 %r1, %r1, %mm1; and.b32 %r0, %r0, 15;\n" \
+    "    mad.lo.u32 %r1, %r1, %k, %kg0; mul.wide.u32 %off, %r1, 2; add.u64 %xg" #i ", %x, %off;\n" \
+    "    mul.wide.u32 %off, %r0, 16; add.u64 %xg" #i ", %xg" #i ", %off;\n"
+
+/* Rounds, adds bias and residual and stores output e (row, sample). */
+#define W4T_MMV_OUT(e, rowreg, coff, ty, store, retry) \
+    "    add.u32 %sample, %t2, " coff "; mov.u32 %row, " rowreg ";\n" \
+    "    setp.ge.u32 %p, %sample, %m; setp.ge.or.u32 %p, %row, %n, %p; @%p bra out_done" #e ";\n" \
+    "    mov.f64 %sum, %sum" #e ";\n" \
+    retry(#e) \
+    "    mul.wide.u32 %off, %row, 2; add.u64 %addr, %bias, %off;\n" \
+    "    @%hasbias ld.global.b16 %half, [%addr]; @%hasbias cvt.f32." ty " %f0, %half;\n" \
+    "    @%hasbias cvt.f64.f32 %f64a, %f0; @%hasbias add.f64 %sum, %sum, %f64a;\n" \
+    "    mad.lo.u32 %j, %sample, %n, %row; mul.wide.u32 %off, %j, 2; add.u64 %addr, %res, %off;\n" \
+    "    @%hasres ld.global.b16 %half, [%addr]; @%hasres cvt.f32." ty " %f0, %half;\n" \
+    "    @%hasres cvt.f64.f32 %f64a, %f0; @%hasres add.f64 %sum, %sum, %f64a;\n" \
+    "    add.u64 %addr, %y, %off;\n" \
+    store \
+    "out_done" #e ":\n"
+
+/* BF16 mirrors the GEMV retry: a non-finite FP64 sum is recomputed exactly. */
+#define W4T_MMV_RETRY_BF16(e) \
+    "    testp.finite.f64 %p, %sum; @%p bra retry_done" e ";\n" \
+    "    shr.u32 %ri, %row, 3; mul.lo.u32 %ri, %ri, %groups; mul.lo.u32 %rb, %row, %groups;\n" \
+    "    and.b32 %ri0, %row, 7; shl.b32 %ri0, %ri0, 4; mul.lo.u32 %xb, %sample, %k;\n" \
+    "    mov.u32 %ki, 0; mov.f64 %sum, 0d0000000000000000;\n" \
+    "retry_loop" e ":\n" \
+    "    shr.u32 %kt, %ki, 7; add.u32 %rt, %ri, %kt; shl.b32 %rt, %rt, 7; add.u32 %rt, %rt, %ri0;\n" \
+    "    bfe.u32 %rj, %ki, 1, 2; mad.lo.u32 %rt, %rj, 4, %rt; bfe.u32 %rj, %ki, 5, 2; add.u32 %rt, %rt, %rj;\n" \
+    "    mul.wide.u32 %off, %rt, 4; add.u64 %addr, %w, %off; ld.global.cg.b32 %rw, [%addr];\n" \
+    "    bfe.u32 %rj, %ki, 3, 2; and.b32 %rt, %ki, 1; shl.b32 %rj, %rj, 2; mad.lo.u32 %rj, %rt, 16, %rj;\n" \
+    "    bfe.u32 %rw, %rw, %rj, 4; cvt.rn.f64.u32 %val, %rw; sub.f64 %val, %val, 0d4020000000000000;\n" \
+    "    add.u32 %rt, %rb, %kt; mul.wide.u32 %off, %rt, 4; add.u64 %addr, %s, %off;\n" \
+    "    ld.global.ca.f32 %f0, [%addr]; cvt.f64.f32 %f64a, %f0; mul.f64 %val, %val, %f64a;\n" \
+    "    add.u32 %rt, %xb, %ki; mul.wide.u32 %off, %rt, 2; add.u64 %addr, %x, %off;\n" \
+    "    ld.global.ca.b16 %half, [%addr]; cvt.f32.bf16 %f0, %half; cvt.f64.f32 %f64a, %f0;\n" \
+    "    fma.rn.f64 %sum, %val, %f64a, %sum;\n" \
+    "    add.u32 %ki, %ki, 1; setp.lt.u32 %p, %ki, %k; @%p bra retry_loop" e ";\n" \
+    "retry_done" e ":\n"
+#define W4T_MMV_RETRY_F16(e) ""
+
+#define W4T_MMV_OUTS(ty, store, retry) \
+    W4T_MMV_OUT(0, "%rowa", "0", ty, store, retry) W4T_MMV_OUT(1, "%rowa", "1", ty, store, retry) \
+    W4T_MMV_OUT(2, "%rowb", "0", ty, store, retry) W4T_MMV_OUT(3, "%rowb", "1", ty, store, retry)
+
+#define W4T_PTX_MMV(name, ty, base, mul_half, neg_half, store, retry) \
+    ".visible .entry " name "\n" W4T_PTX_PARAMS \
+    "    .reg .u64 %x, %w, %s, %bias, %res, %y, %wpa, %wpb, %spa, %spb, %xg0, %xg1, %xg2, %xg3, %addr, %off;\n" \
+    "    .reg .u32 %m, %n, %k, %groups, %thread, %lane, %warp, %gid, %t2, %tile, %rowa, %rowb, %mm1, %nm1;\n" \
+    "    .reg .u32 %g0, %g1, %g, %kg0, %stage, %sst, %xs, %xs0, %xd0, %r0, %r1, %row, %sample, %j;\n" \
+    "    .reg .u32 %ki, %kt, %ri, %ri0, %rb, %xb, %rt, %rj, %rw, %round_bits, %u;\n" \
+    "    .reg .b32 %waA<4>, %waB<4>, %wbA<4>, %wbB<4>, %a<4>, %b<2>, %hmul, %hneg;\n" \
+    "    .reg .f32 %d<4>, %sa0, %sa1, %sb0, %sb1, %sc0, %sc1, %f<2>;\n" \
+    "    .reg .f64 %sum<4>, %sum, %f64a, %f64b, %val;\n" \
+    "    .reg .pred %hasbias, %hasres, %p, %pn, %inexact, %xv<4>;\n" \
+    "    .reg .b16 %half, %h0;\n" \
+    "    ld.param.u64 %x, [x]; ld.param.u64 %w, [packed]; ld.param.u64 %s, [scales];\n" \
+    "    ld.param.u64 %bias, [bias]; ld.param.u64 %res, [residual]; ld.param.u64 %y, [out];\n" \
+    "    ld.param.u32 %m, [m]; ld.param.u32 %n, [n]; ld.param.u32 %k, [k];\n" \
+    "    setp.ne.u64 %hasbias, %bias, 0; setp.ne.u64 %hasres, %res, 0;\n" \
+    "    mov.b32 %hmul, " mul_half "; mov.b32 %hneg, " neg_half ";\n" \
+    "    mov.u32 %thread, %tid.x; and.b32 %lane, %thread, 31; shr.u32 %warp, %thread, 5;\n" \
+    "    shr.u32 %gid, %lane, 2; and.b32 %t2, %lane, 3; shl.b32 %t2, %t2, 1;\n" \
+    "    shr.u32 %groups, %k, 7; sub.u32 %mm1, %m, 1; sub.u32 %nm1, %n, 1;\n" \
+    "    mul.lo.u32 %g0, %warp, %groups; shr.u32 %g0, %g0, 3;\n" \
+    "    add.u32 %g1, %warp, 1; mul.lo.u32 %g1, %g1, %groups; shr.u32 %g1, %g1, 3;\n" \
+    "    mov.u32 %tile, %ctaid.x; shl.b32 %rowa, %tile, 4; add.u32 %rowa, %rowa, %gid; add.u32 %rowb, %rowa, 8;\n" \
+    "    shl.b32 %r0, %tile, 1; mad.lo.u32 %r0, %r0, %groups, %g0; mad.lo.u32 %r0, %r0, 32, %lane;\n" \
+    "    mul.wide.u32 %off, %r0, 16; add.u64 %wpa, %w, %off;\n" \
+    "    mul.wide.u32 %off, %groups, 512; add.u64 %wpb, %wpa, %off;\n" \
+    "    min.u32 %r0, %rowa, %nm1; mad.lo.u32 %r0, %r0, %groups, %g0; mul.wide.u32 %off, %r0, 4; add.u64 %spa, %s, %off;\n" \
+    "    min.u32 %r0, %rowb, %nm1; mad.lo.u32 %r0, %r0, %groups, %g0; mul.wide.u32 %off, %r0, 4; add.u64 %spb, %s, %off;\n" \
+    "    shl.b32 %kg0, %g0, 7;\n" \
+    W4T_MMV_XPTR(0) W4T_MMV_XPTR(1) W4T_MMV_XPTR(2) W4T_MMV_XPTR(3) \
+    "    mul.lo.u32 %sst, %m, 272; mov.u32 %r0, w4t_dyn; shl.b32 %r1, %sst, 1; mad.lo.u32 %r0, %warp, %r1, %r0;\n" \
+    "    shr.u32 %r1, %lane, 4; and.b32 %xd0, %lane, 15; shl.b32 %xd0, %xd0, 4; mad.lo.u32 %xd0, %r1, 272, %xd0;\n" \
+    "    add.u32 %xd0, %xd0, %r0;\n" \
+    "    min.u32 %r1, %gid, %mm1; mad.lo.u32 %xs0, %r1, 272, %r0; shl.b32 %r1, %t2, 1; add.u32 %xs0, %xs0, %r1;\n" \
+    "    mov.f32 %d0, 0f00000000; mov.f32 %d1, 0f00000000; mov.f32 %d2, 0f00000000; mov.f32 %d3, 0f00000000;\n" \
+    "    mov.f64 %sum0, 0d0000000000000000; mov.f64 %sum1, 0d0000000000000000;\n" \
+    "    mov.f64 %sum2, 0d0000000000000000; mov.f64 %sum3, 0d0000000000000000;\n" \
+    "    mov.u32 %stage, 1; setp.lt.u32 %pn, %g0, %g1;\n" \
+    W4T_MMV_LOAD("a") \
+    "    xor.b32 %stage, %stage, 1; mov.u32 %g, %g0;\n" \
+    "mmv_loop:\n" \
+    "    setp.ge.u32 %p, %g, %g1; @%p bra mmv_done;\n" \
+    "    add.u32 %g, %g, 1; setp.lt.u32 %pn, %g, %g1;\n" \
+    W4T_MMV_LOAD("b") W4T_MMV_BODY(ty, "a", base) \
+    "    setp.ge.u32 %p, %g, %g1; @%p bra mmv_done;\n" \
+    "    add.u32 %g, %g, 1; setp.lt.u32 %pn, %g, %g1;\n" \
+    W4T_MMV_LOAD("a") W4T_MMV_BODY(ty, "b", base) \
+    "    bra mmv_loop;\n" \
+    "mmv_done:\n" \
+    "    cp.async.wait_group 0;\n    bar.sync 0;\n" \
+    "    mov.u32 %r0, w4t_dyn; mad.lo.u32 %r0, %thread, 32, %r0;\n" \
+    "    setp.ne.u32 %p, %warp, 0; @%p bra mmv_publish;\n" \
+    "    bar.sync 0; mov.u32 %r1, 1;\n" \
+    "mmv_reduce:\n" \
+    "    add.u32 %r0, %r0, 1024;\n" \
+    "    ld.shared.v2.f64 {%f64a, %f64b}, [%r0]; add.f64 %sum0, %sum0, %f64a; add.f64 %sum1, %sum1, %f64b;\n" \
+    "    ld.shared.v2.f64 {%f64a, %f64b}, [%r0+16]; add.f64 %sum2, %sum2, %f64a; add.f64 %sum3, %sum3, %f64b;\n" \
+    "    add.u32 %r1, %r1, 1; setp.lt.u32 %p, %r1, 8; @%p bra mmv_reduce;\n" \
+    W4T_MMV_OUTS(ty, store, retry) \
+    "    ret;\n" \
+    "mmv_publish:\n" \
+    "    st.shared.v2.f64 [%r0], {%sum0, %sum1}; st.shared.v2.f64 [%r0+16], {%sum2, %sum3};\n" \
+    "    bar.sync 0;\n    ret;\n}\n"
+
 static const char RT_CUDA_W4_TURBO_PTX[] =
     W4T_PTX_PACK
     W4T_PTX_FAST("w4t_gemv_f16", "f16", W4T_PTX_DECODE_F16, "0x2c002c00", "0xd480d480",
         W4T_PTX_FAST_F16_RETRY, W4T_PTX_FAST_F16_STORE)
     W4T_PTX_FAST("w4t_gemv_bf16", "bf16", W4T_PTX_DECODE_BF16, "0x3f803f80", "0xc308c308",
         W4T_PTX_FAST_BF16_RETRY, W4T_PTX_FAST_BF16_STORE)
-    W4T_PTX_GENERAL;
+    W4T_PTX_GENERAL
+    ".extern .shared .align 16 .b8 w4t_dyn[];\n"
+    W4T_PTX_MMV("w4t_mmv_f16", "f16", "0x64006400", "0x3c003c00", "0xe408e408", W4T_PTX_FAST_F16_STORE(""),
+        W4T_MMV_RETRY_F16)
+    W4T_PTX_MMV("w4t_mmv_bf16", "bf16", "0x43004300", "0x3f803f80", "0xc308c308", W4T_PTX_FAST_BF16_STORE(""),
+        W4T_MMV_RETRY_BF16);
 
 #undef W4T_PTX_PACK
 #undef W4T_PTX_PARAMS
@@ -601,9 +772,33 @@ static const char RT_CUDA_W4_TURBO_PTX[] =
 #undef W4T_PTX_GENERAL_STORE_HEAD
 #undef W4T_PTX_GENERAL_STORE_TAIL
 #undef W4T_PTX_GENERAL
+#undef W4T_MMV_DECODE
+#undef W4T_MMV_STEP
+#undef W4T_MMV_WORD
+#undef W4T_MMV_FOLD
+#undef W4T_MMV_BODY
+#undef W4T_MMV_LOAD
+#undef W4T_MMV_XPTR
+#undef W4T_MMV_OUT
+#undef W4T_MMV_RETRY_BF16
+#undef W4T_MMV_RETRY_F16
+#undef W4T_MMV_OUTS
+#undef W4T_PTX_MMV
 
 /* W4T consumes caller-owned device buffers. Keep all graph inputs and outputs
  * live through replay. Loading the module is kept outside stream capture. */
+/* Smallest batch ever routed to the batched w4t_mmv_* kernels. */
+#ifndef RT_W4T_MMV_MIN_M
+#define RT_W4T_MMV_MIN_M 2u
+#endif
+
+/* A100 crossover of w4t_mmv_* against the per-lane GEMV: each warp must own
+ * enough 128-K groups for its prefetch pipeline to pay off at small M. */
+static bool rt_w4t_use_mmv(uint32_t m, uint32_t k) {
+    if (m < RT_W4T_MMV_MIN_M) return false;
+    return m >= 7u || (m >= 3u && k >= 4096u) || k >= 8192u;
+}
+
 static bool rt_w4t_supported(const RtState *st) {
     int arch = 0;
     return st->is_cuda && st->cu.loaded && !st->cu.is_mock &&
@@ -626,7 +821,10 @@ static bool rt_w4t_ensure_module(RtState *st, char *errcode, char *errbuf, size_
         return false;
     }
 
-    const char *const names[] = {"w4t_pack", "w4t_gemv_f16", "w4t_gemv_bf16", "w4t_gemv_general"};
+    /* The batched entries are resolved by name per launch; probing them here
+     * keeps lazy module loading out of CUDA Graph capture. */
+    const char *const names[] = {"w4t_pack", "w4t_gemv_f16", "w4t_gemv_bf16", "w4t_gemv_general",
+                                 "w4t_mmv_f16", "w4t_mmv_bf16"};
     CUfunction fn[sizeof(names) / sizeof(names[0])];
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         result = st->cu.cuModuleGetFunction(&fn[i], mod, names[i]);
@@ -639,6 +837,8 @@ static bool rt_w4t_ensure_module(RtState *st, char *errcode, char *errbuf, size_
     }
     st->cu.fn_w4t_pack = fn[0];
     memcpy(st->cu.fn_w4t_gemv, fn + 1, sizeof(st->cu.fn_w4t_gemv));
+    _Static_assert(sizeof(st->cu.fn_w4t_gemv) / sizeof(CUfunction) + 3 == sizeof(names) / sizeof(names[0]),
+                   "W4T probe table covers the GEMV slots plus the two batched entries");
     st->cu.w4t_mod = mod;
     return true;
 }
@@ -669,9 +869,9 @@ static bool rt_w4t_matches(const RtSlot *slot, RtDtype dtype, uint64_t numel) {
     return slot->dtype == dtype && (uint64_t)slot->numel == numel;
 }
 
-static int rt_w4t_launch(RtState *st, CUfunction fn, uint32_t gx, uint32_t gy, void **params,
+static int rt_w4t_launch(RtState *st, CUfunction fn, uint32_t gx, uint32_t gy, uint32_t smem, void **params,
                          char *errcode, char *errbuf, size_t errsz) {
-    CUresult result = st->cu.cuLaunchKernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u,
+    CUresult result = st->cu.cuLaunchKernel(fn, gx, gy, 1u, 256u, 1u, 1u, smem,
                                            st->cu.stream, params, NULL);
     if (result != CUDA_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
@@ -704,7 +904,7 @@ static int rt_w4t_pack(RtState *st, char **args, char *errcode, char *errbuf, si
     if (!rt_w4t_ensure_module(st, errcode, errbuf, errsz)) return -1;
     CUdeviceptr p_src = src->dev_ptr, p_dst = dst->dev_ptr;
     void *params[] = {&p_src, &p_dst, &n, &k, &padded_k};
-    return rt_w4t_launch(st, st->cu.fn_w4t_pack, rt_w4t_ceil_div((uint32_t)words, 256u), 1u, params,
+    return rt_w4t_launch(st, st->cu.fn_w4t_pack, rt_w4t_ceil_div((uint32_t)words, 256u), 1u, 0u, params,
                          errcode, errbuf, errsz);
 }
 
@@ -761,9 +961,23 @@ static int rt_w4t_gemv(RtState *st, char **args, char *errcode, char *errbuf, si
     uint32_t dtype = (uint32_t)dt;
     void *params[] = {&p_x, &p_w, &p_s, &p_z, &p_b, &p_r, &p_y, &m, &n, &k, &padded_k, &group, &dtype};
     bool fast = dt != DT_F32 && !zeros && group == 128u && n % 8u == 0 && k % 128u == 0;
+    if (fast && rt_w4t_use_mmv(m, k) && (p_x & 15u) == 0) {
+        /* Batched tokens share each weight load across the tensor-core B operand. */
+        CUfunction mmv = NULL;
+        CUresult r = st->cu.cuModuleGetFunction(&mmv, st->cu.w4t_mod, dt == DT_F16 ? "w4t_mmv_f16" : "w4t_mmv_bf16");
+        if (r != CUDA_SUCCESS) {
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "cuModuleGetFunction(w4t_mmv) failed: %d", r);
+            return -1;
+        }
+        /* Eight warps x two stages x M rows of 272 B, and at least the 8 KB FP64 reduction. */
+        uint32_t smem = 8u * 2u * m * 272u;
+        return rt_w4t_launch(st, mmv, rt_w4t_ceil_div(n, 16u), 1u, smem < 8192u ? 8192u : smem, params,
+                             errcode, errbuf, errsz);
+    }
     unsigned int index = fast ? (dt == DT_F16 ? 0u : 1u) : 2u;
     return rt_w4t_launch(st, st->cu.fn_w4t_gemv[index], rt_w4t_ceil_div(n, 8u),
-                         fast ? 1u : m, params, errcode, errbuf, errsz);
+                         fast ? 1u : m, 0u, params, errcode, errbuf, errsz);
 }
 
 /* Returns 1 for success, -1 for a handled error, 0 for another dispatcher. */

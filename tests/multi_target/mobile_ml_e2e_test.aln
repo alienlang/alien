@@ -132,6 +132,15 @@
        (has-p out "llama_2layer_decode_q8_0")
        (has-p out "llama_2layer_decode_q4_g32")))
 
+;; Verify the --threads 2 bench lines: all three row-split kernels ran on 2 threads, bit-identical to 1 thread.
+(def mt-bench-output-ok-p ((out str)) -> bool
+  (and (bench-output-ok-p out)
+       (has-p out "bench threads requested=2 active=2")
+       (has-p out "gemm_f32 256x256 threads=2 gflops=")
+       (has-p out "q8_0_gemv 2048x2048 threads=2 gbs=")
+       (has-p out "q4_g32_gemv 2048x2048 threads=2 gbs=")
+       (not (has-p out "bitexact=0"))))
+
 ;; Section 1: compile mobile_ml_sampler.aln + mobile_ml_kernel_bench.c natively and run parity + --bench.
 (def run-host-native-tests ((st (list i64)) (tmp str) (sampler-aln str) (bench-c str)) -> (list i64) (!io !fs !exec)
   (let ((cc (find-host-cc)))
@@ -156,8 +165,11 @@
                    (and (fx= (at rc2 0) 0) (sh/file-p bin))))
              (rc3 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list bin "--bench") "") (vec 1 "" "")))
              (s3 (ml-check s2 "Host native: full kernel parity + 2-layer Llama decode + Alien sampler + --bench + shutdown=0"
-                   (and (fx= (at rc3 0) 0) (bench-output-ok-p (at rc3 1))))))
-        s3))))
+                   (and (fx= (at rc3 0) 0) (bench-output-ok-p (at rc3 1)))))
+             (rc4 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list bin "--bench" "--threads" "2") "") (vec 1 "" "")))
+             (s4 (ml-check s3 "Host native: --bench --threads 2 pthreads row-split GEMM/Q8_0/Q4_G32 bit-identical to 1 thread"
+                   (and (fx= (at rc4 0) 0) (mt-bench-output-ok-p (at rc4 1))))))
+        s4))))
 
 ;; Section 2a: package mobile_ml_sampler.aln into Android .aar and verify 16 KiB PT_LOAD on both ABIs.
 (def run-android-aar-step ((st (list i64)) (tmp str) (sampler-aln str) (ndk-root str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
