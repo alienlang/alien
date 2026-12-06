@@ -214,30 +214,121 @@
                -1
                (parse-dec-cap s (fx+ i 1) n (fx+ (fx* acc 10) d) max-v))))))))
 
-  ;; Parse HTTP response status code & verify Content-Length matches received body (rejects truncated replies!).
-  (def- parse-http-reply ((raw str)) -> (res/Result (pair i64 str) s/DwErr)
-    (let ((hend (string-find raw "\r\n\r\n" 0)))
-      (if (fx< hend 12)
-        (res/Err (s/DwErrIo "malformed S3 HTTP response"))
-        (let* ((sp1 (bytes-find-byte raw 0 32))
-               (code (if (and (fx> sp1 0) (fx<= (fx+ sp1 4) hend))
-                       (parse-dec-cap (sub raw (fx+ sp1 1) (fx+ sp1 4)) 0 3 0 999)
-                       -1))
-               (rl-end (let ((p (string-find raw "\r\n" 0))) (if (or (fx< p 0) (fx> p hend)) hend p)))
-               (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend))
-               (cl-str (find-hdr-val raw hstart hend "content-length"))
-               (body (sub raw (fx+ hend 4) (len raw))))
-          (cond
-            ((fx< code 100) (res/Err (s/DwErrIo "invalid S3 HTTP status code")))
-            ((fx> (len cl-str) 0)
-             (let ((clen (parse-dec-cap cl-str 0 (len cl-str) 0 67108864)))
-               (if (or (fx< clen 0) (not (fx= (len body) clen)))
-                 (res/Err (s/DwErrIo "truncated or mismatched S3 Content-Length response"))
-                 (res/Ok (cons code body)))))
-            (t (res/Ok (cons code body))))))))
+  ;; True when byte b is an ASCII decimal digit.
+  (def- dec-digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 
-  ;; Execute one SigV4-signed S3 HTTP/1.1 request against DwS3Config!
-  (def- s3-exec-req ((cfg DwS3Config) (method str) (key str) (extra-hdrs str) (body str))
+  ;; True when raw[0..e) is an HTTP/1.x status line: `HTTP/1.<digit> <three digits>` ended by a space or the line end.
+  (def- status-line-ok-p ((raw str) (e i64)) -> bool
+    (and (fx>= e 12) (string-eq-at raw 0 "HTTP/1.") (dec-digit-p (byte raw 7)) (fx= (byte raw 8) 32)
+         (dec-digit-p (byte raw 9)) (dec-digit-p (byte raw 10)) (dec-digit-p (byte raw 11))
+         (or (fx= e 12) (fx= (byte raw 12) 32))))
+
+  ;; Index of the first `:` in s[i..e), or -1.
+  (def- colon-in ((s str) (i i64) (e i64)) -> i64
+    (cond ((fx>= i e) -1) ((fx= (byte s i) 58) i) (t (colon-in s (fx+ i 1) e))))
+
+  ;; Number of header lines in hdrs[pos..end) whose case-insensitive name is want-k.
+  (def- hdr-count ((hdrs str) (pos i64) (end i64) (want-k str) (acc i64)) -> i64
+    (if (fx>= pos end)
+      acc
+      (let* ((nl (string-find hdrs "\r\n" pos))
+             (lend (if (or (fx< nl 0) (fx> nl end)) end nl))
+             (col (colon-in hdrs pos lend))
+             (hit (and (fx> col pos) (equal (string-downcase (sub hdrs pos col)) want-k))))
+        (hdr-count hdrs (if (fx< lend end) (fx+ lend 2) end) end want-k (if hit (fx+ acc 1) acc)))))
+
+  ;; Value of hex digit byte b, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((dec-digit-p b) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
+
+  ;; End of the run of hex digits starting at i (at most e).
+  (def- hex-run-end ((s str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (fx>= (hex-val (byte s i)) 0)) (hex-run-end s (fx+ i 1) e) i))
+
+  ;; Value of the hex digits s[i..e) (validated by hex-run-end, at most 15, so no overflow).
+  (def- hex-num ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (hex-num s (fx+ i 1) e (fx+ (fx* acc 16) (hex-val (byte s i))))))
+
+  ;; True when s[i..e) holds no CR or LF byte.
+  (def- no-crlf-p ((s str) (i i64) (e i64)) -> bool
+    (or (fx>= i e) (and (not (fx= (byte s i) 10)) (not (fx= (byte s i) 13)) (no-crlf-p s (fx+ i 1) e))))
+
+  ;; True when the rest s[i..e) of a chunk-size line is empty or optional spaces/tabs and a `;` chunk extension.
+  (def- chunk-ext-ok-p ((s str) (i i64) (e i64)) -> bool
+    (cond ((fx>= i e) t)
+          ((or (fx= (byte s i) 32) (fx= (byte s i) 9)) (chunk-ext-ok-p s (fx+ i 1) e))
+          (t (and (fx= (byte s i) 59) (no-crlf-p s i e)))))
+
+  ;; True when s[i..n) is a trailer section (field lines carrying a `:`) ended by an empty line exactly at n.
+  (def- trailers-ok-p ((s str) (i i64) (n i64)) -> bool
+    (let ((le (string-find s "\r\n" i)))
+      (cond ((fx< le 0) nil)
+            ((fx= le i) (fx= (fx+ le 2) n))
+            (t (and (fx> (colon-in s i le) i) (trailers-ok-p s (fx+ le 2) n))))))
+
+  ;; Payload of the complete chunked body s[i..n) (RFC 9112 7.1) appended to out, or nil when a chunk is malformed or
+  ;; truncated, bytes follow the trailer section, or the payload exceeds `left` bytes.
+  (def- dechunk ((s str) (i i64) (n i64) (left i64) (out !strbuf)) -> (? str)
+    (let* ((le (string-find s "\r\n" i))
+           (he (if (fx< le 0) i (hex-run-end s i le)))
+           (sz (if (or (fx= he i) (fx> (fx- he i) 15)) -1 (hex-num s i he 0)))
+           (d0 (fx+ le 2)))
+      (cond
+        ((or (fx< le 0) (fx< sz 0) (not (chunk-ext-ok-p s he le))) nil)
+        ((fx= sz 0) (if (trailers-ok-p s d0 n) (strbuf-to-str out) nil))
+        ((or (fx> sz left) (fx> (fx+ d0 (fx+ sz 2)) n) (not (string-eq-at s (fx+ d0 sz) "\r\n"))) nil)
+        (t (dechunk s (fx+ d0 (fx+ sz 2)) n (fx- left sz) (strbuf-push-slice! out s d0 (fx+ d0 sz)))))))
+
+  ;; True when a 206 Content-Range value is exactly `bytes <lo>-<hi>/<total>` (total `*` or a length above hi).
+  (def- content-range-ok-p ((cr str) (lo i64) (hi i64)) -> bool
+    (let* ((pre (cat "bytes " (str lo) "-" (str hi) "/")) (p (len pre)) (n (len cr)))
+      (and (fx> n p) (string-eq-at cr 0 pre)
+           (or (and (fx= n (fx+ p 1)) (fx= (byte cr p) 42))
+               (fx> (parse-dec-cap cr p n 0 1152921504606846975) hi)))))
+
+  ;; Body of a parsed reply framed by one Content-Length or one `chunked` Transfer-Encoding (read to EOF otherwise);
+  ;; duplicate framing headers, both framings at once and any other transfer coding are errors.
+  (def- reply-body ((raw str) (hstart i64) (hend i64)) -> (res/Result str str)
+    (let ((cl-str (find-hdr-val raw hstart hend "content-length"))
+          (bstart (fx+ hend 4)))
+      (cond
+        ((fx> (hdr-count raw hstart hend "content-length" 0) 1) (res/Err "duplicate Content-Length"))
+        ((fx> (hdr-count raw hstart hend "transfer-encoding" 0) 0)
+         (cond
+           ((fx> (len cl-str) 0) (res/Err "both Transfer-Encoding and Content-Length"))
+           ((fx> (hdr-count raw hstart hend "transfer-encoding" 0) 1) (res/Err "duplicate Transfer-Encoding"))
+           ((not (equal (string-downcase (find-hdr-val raw hstart hend "transfer-encoding")) "chunked"))
+            (res/Err "unsupported Transfer-Encoding"))
+           (t (let ((d (dechunk raw bstart (len raw) 67108864 (strbuf-new 256))))
+                (if (null d) (res/Err "malformed chunked body") (res/Ok d))))))
+        ((fx> (len cl-str) 0)
+         (let ((clen (parse-dec-cap cl-str 0 (len cl-str) 0 67108864)))
+           (if (or (fx< clen 0) (not (fx= (fx- (len raw) bstart) clen)))
+             (res/Err "truncated or mismatched Content-Length")
+             (res/Ok (sub raw bstart (len raw))))))
+        (t (res/Ok (sub raw bstart (len raw)))))))
+
+  ;; Parse an S3 HTTP/1.1 reply read to EOF: a strict `HTTP/1.x DDD` status line and a body framed by reply-body; for
+  ;; a range request (want-lo >= 0) a 206 must carry exactly the requested Content-Range.
+  (def- parse-http-reply ((raw str) (want-lo i64) (want-hi i64)) -> (res/Result (pair i64 str) s/DwErr)
+    (let* ((hend (string-find raw "\r\n\r\n" 0))
+           (rl-end (if (fx< hend 0) -1 (string-find raw "\r\n" 0)))
+           (code (if (status-line-ok-p raw rl-end) (parse-dec-cap raw 9 12 0 999) -1)))
+      (if (or (fx< hend 12) (fx< code 100))
+        (res/Err (s/DwErrIo "malformed S3 HTTP response"))
+        (let ((hstart (fx+ rl-end 2)))
+          (match (reply-body raw hstart hend)
+            ((res/Err m) (res/Err (s/DwErrIo (cat "S3 HTTP response: " m))))
+            ((res/Ok body)
+             (if (and (fx= code 206) (fx>= want-lo 0)
+                      (not (content-range-ok-p (find-hdr-val raw hstart hend "content-range") want-lo want-hi)))
+               (res/Err (s/DwErrIo "S3 206 Content-Range does not match the requested range"))
+               (res/Ok (cons code body)))))))))
+
+  ;; Execute one SigV4-signed S3 HTTP/1.1 request against DwS3Config; want-lo/want-hi name the byte range of a range
+  ;; request (-1 otherwise) so a 206 reply is checked against it.
+  (def- s3-exec-req ((cfg DwS3Config) (method str) (key str) (extra-hdrs str) (body str) (want-lo i64) (want-hi i64))
                     -> (res/Result (pair i64 str) s/DwErr) !io
     (cond
       ((or (not (dw-s3-valid-key-p (dws3config-bucket cfg))) (not (dw-s3-valid-key-p key)))
@@ -263,13 +354,13 @@
                        (res/Err (s/DwErrIo "S3 TCP write failed"))
                        (match (tcp-read-bounded fd 67108864 0 dl nil)
                          ((res/Err e) (res/Err e))
-                         ((res/Ok raw) (parse-http-reply raw)))))
+                         ((res/Ok raw) (parse-http-reply raw want-lo want-hi)))))
                   (_c (net/acr-tcp-close fd)))
              r))))))
 
   ;; PUT immutable object bytes into S3-compatible store (verifying 200 OK).
   (def dw-s3-put ((cfg DwS3Config) (key str) (data str)) -> (res/Result bool s/DwErr) !io
-    (match (s3-exec-req cfg "PUT" key "" data)
+    (match (s3-exec-req cfg "PUT" key "" data -1 -1)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
        (if (or (fx= (car pr) 200) (fx= (car pr) 201))
@@ -278,7 +369,7 @@
 
   ;; GET full object bytes from S3-compatible store (200 OK -> bytes, 404 -> DwErrNotFound).
   (def dw-s3-get ((cfg DwS3Config) (key str)) -> (res/Result str s/DwErr) !io
-    (match (s3-exec-req cfg "GET" key "" "")
+    (match (s3-exec-req cfg "GET" key "" "" -1 -1)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
        (cond
@@ -292,7 +383,7 @@
     (if (or (fx< lo 0) (fx< hi lo))
       (res/Err (s/DwErrInvalidArg "invalid S3 byte range"))
       (let ((want (fx+ (fx- hi lo) 1)))
-        (match (s3-exec-req cfg "GET" key (cat "\r\nRange: bytes=" (str lo) "-" (str hi)) "")
+        (match (s3-exec-req cfg "GET" key (cat "\r\nRange: bytes=" (str lo) "-" (str hi)) "" lo hi)
           ((res/Err e) (res/Err e))
           ((res/Ok pr)
            (cond
@@ -309,7 +400,7 @@
 
   ;; DELETE object from S3-compatible store.
   (def dw-s3-delete ((cfg DwS3Config) (key str)) -> (res/Result bool s/DwErr) !io
-    (match (s3-exec-req cfg "DELETE" key "" "")
+    (match (s3-exec-req cfg "DELETE" key "" "" -1 -1)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
        (if (or (fx= (car pr) 200) (fx= (car pr) 204))
@@ -360,7 +451,11 @@
 
   ;; Format S3 mock HTTP response.
   (def- s3-resp ((code i64) (reason str) (body str)) -> str
-    (bytes-concat (list "HTTP/1.1 " (str code) " " reason "\r\nContent-Length: " (str (len body))
+    (s3-resp-hdrs code reason "" body))
+
+  ;; Like s3-resp, with extra header lines (each starting with CRLF) after Content-Length.
+  (def- s3-resp-hdrs ((code i64) (reason str) (extra str) (body str)) -> str
+    (bytes-concat (list "HTTP/1.1 " (str code) " " reason "\r\nContent-Length: " (str (len body)) extra
                         "\r\nConnection: close\r\n\r\n" body)))
 
   ;; Handle one SigV4-authenticated S3 mock connection (PUT / GET / GET Range / DELETE).
@@ -437,7 +532,9 @@
                                      (let* ((rb (s3-resp 416 "Range Not Satisfiable" ""))
                                             (_w (tcp-write-all cfd rb 0 (len rb) dl)))
                                        store)
-                                     (let* ((rb (s3-resp 206 "Partial Content" (sub obj lo (fx+ hi 1))))
+                                     (let* ((rb (s3-resp-hdrs 206 "Partial Content"
+                                                  (cat "\r\nContent-Range: bytes " (str lo) "-" (str hi) "/" (str (len obj)))
+                                                  (sub obj lo (fx+ hi 1))))
                                             (_w (tcp-write-all cfd rb 0 (len rb) dl)))
                                        store)))
                                  (let* ((rb (s3-resp 200 "OK" obj))
@@ -566,8 +663,85 @@
             (res/Err (s/DwErrCorrupt "invalid version or manifest key in Raft head pointer"))
             (res/Ok (cons ver mkey)))))))
 
+  ;; Read-back attempts of the catalog index after a CAS that raft-kv-cas did not acknowledge.
+  (def- settle-reads () -> i64 4)
+
+  ;; Linearizable read of the catalog index, retried up to `tries` times; nil when every attempt failed.
+  (def- read-index-retry ((rc DwRaftCatalog) (tries i64)) -> (? str) !actors
+    (let ((v (raft/raft-kv-get (dwraftcatalog-cluster rc) (raft-index-key) (dwraftcatalog-timeout-ms rc))))
+      (if (or (not (null v)) (fx<= tries 1)) v (read-index-retry rc (fx- tries 1)))))
+
+  ;; True when x occurs in ys[j..).
+  (def- name-in-p ((ys (pvec str)) (x str) (j i64)) -> bool
+    (and (fx< j (pvec-len ys)) (or (equal (pvec-ref ys j) x) (name-in-p ys x (fx+ j 1)))))
+
+  ;; True when every name of xs[i..) occurs in ys.
+  (def- names-in-p ((xs (pvec str)) (ys (pvec str)) (i i64)) -> bool
+    (or (fx>= i (pvec-len xs)) (and (name-in-p ys (pvec-ref xs i) 0) (names-in-p xs ys (fx+ i 1)))))
+
+  ;; Whether head value `raw` already includes a commit of version ver that added stripe names `added`: 1 yes (a later
+  ;; append built on it), 0 no (the head is older, or its manifest lacks the stripes), -1 unknown (nothing to
+  ;; recognize, or the head or its manifest is unreadable). Stripe names are content addressed and carry ver.
+  (def- head-carries ((rc DwRaftCatalog) (raw (? str)) (ver i64) (added (pvec str))) -> i64 !io
+    (if (null raw)
+      -1
+      (match (parse-head-val raw)
+        ((res/Err _) -1)
+        ((res/Ok pr)
+         (cond
+           ((fx< (car pr) ver) 0)
+           ((fx= (pvec-len added) 0) -1)
+           (t (match (dw-s3-get (dwraftcatalog-s3 rc) (cdr pr))
+                ((res/Err _) -1)
+                ((res/Ok mbs)
+                 (match (f/dw-manifest-decode mbs)
+                   ((res/Err _) -1)
+                   ((res/Ok m) (if (names-in-p added (f/dwmanifest-stripes m) 0) 1 0)))))))))))
+
+  ;; Settles an append whose CAS raft-kv-cas did not acknowledge. nil covers both a committed mismatch and an entry
+  ;; that missed the timeout but may still commit, so it never proves a lost race by itself: our content-addressed head
+  ;; proves the commit applied, an unchanged index retries the identical CAS once (it can never apply twice), and a
+  ;; changed index proves a concurrent writer unless the newer head still carries this commit's stripes.
+  (def- settle-append ((rc DwRaftCatalog) (tname str) (old-idx str) (new-idx str) (new-hval str) (ver i64)
+                       (added (pvec str)) (retry bool)) -> (res/Result i64 s/DwErr) (!io !actors)
+    (let ((now (read-index-retry rc (settle-reads))))
+      (cond
+        ((null now) (res/Err (s/DwErrIo "Raft catalog commit not acknowledged and the index is unreadable: outcome unknown")))
+        ((equal (catalog-index-get now 0 (len now) tname) new-hval) (res/Ok ver))
+        ((equal now old-idx)
+         (cond
+           ((not retry) (res/Err (s/DwErrIo "Raft catalog commit not acknowledged: outcome unknown")))
+           ((raft/raft-kv-cas (dwraftcatalog-cluster rc) (raft-index-key) old-idx new-idx (dwraftcatalog-timeout-ms rc))
+            (res/Ok ver))
+           (t (settle-append rc tname old-idx new-idx new-hval ver added nil))))
+        (t (let ((k (head-carries rc (catalog-index-get now 0 (len now) tname) ver added)))
+             (cond
+               ((fx= k 1) (res/Ok ver))
+               ((fx= k 0) (res/Err (s/DwErrConflict "Raft catalog CAS lost race to concurrent writer")))
+               (t (res/Err (s/DwErrIo "Raft catalog commit not acknowledged and superseded: outcome unknown")))))))))
+
+  ;; Settles a create whose CAS was not acknowledged (see settle-append): our `0:<manifest>` head proves it applied, an
+  ;; unchanged index retries the identical CAS once, a table absent from a changed index lost to a concurrent writer,
+  ;; and a table that now exists with another head is reported as existing.
+  (def- settle-create ((rc DwRaftCatalog) (tname str) (old-idx str) (new-idx str) (hval str) (retry bool))
+                      -> (res/Result bool s/DwErr) (!io !actors)
+    (let ((now (read-index-retry rc (settle-reads))))
+      (cond
+        ((null now) (res/Err (s/DwErrIo "Raft catalog create not acknowledged and the index is unreadable: outcome unknown")))
+        ((equal (catalog-index-get now 0 (len now) tname) hval) (res/Ok t))
+        ((equal now old-idx)
+         (cond
+           ((not retry) (res/Err (s/DwErrIo "Raft catalog create not acknowledged: outcome unknown")))
+           ((raft/raft-kv-cas (dwraftcatalog-cluster rc) (raft-index-key) old-idx new-idx (dwraftcatalog-timeout-ms rc))
+            (res/Ok t))
+           (t (settle-create rc tname old-idx new-idx hval nil))))
+        ((null (catalog-index-get now 0 (len now) tname))
+         (res/Err (s/DwErrConflict (cat "Raft catalog CAS conflict creating table: " tname))))
+        (t (res/Err (s/DwErrExists (cat "table already exists in Raft catalog: " tname)))))))
+
   ;; Atomically create a new table in the Raft catalog via ONE linearizable `raft-kv-cas` on `dw/catalog/index`!
   ;; Checks existence BEFORE any S3 upload and uses a content-addressed `v_0_<h12>.alndwc` key (never overwrites!).
+  ;; A CAS reply that is not acknowledged is settled by settle-create before any conflict is reported.
   (def dw-raft-create-table! ((rc DwRaftCatalog) (tname str) (sc s/DwSchema)) -> (res/Result bool s/DwErr) (!io !actors)
     (if (not (st/dw-valid-table-name-p tname))
       (res/Err (s/DwErrInvalidArg (cat "invalid table name: " tname)))
@@ -592,7 +766,7 @@
                     ((res/Ok _)
                      (if (raft/raft-kv-cas cl (raft-index-key) old-idx new-idx tms)
                        (res/Ok t)
-                       (res/Err (s/DwErrConflict (cat "Raft catalog CAS conflict creating table: " tname)))))))))))))))
+                       (settle-create rc tname old-idx new-idx (cat "0:" mkey) t)))))))))))))
 
   ;; Linearizable ReadIndex open of current head (ver . DwManifest) from Raft index + S3!
   (def dw-raft-open-head ((rc DwRaftCatalog) (tname str)) -> (res/Result (pair i64 f/DwManifest) s/DwErr) (!io !actors)
@@ -640,7 +814,8 @@
   (def- pvec-append-str ((a (pvec str)) (b (pvec str)) (i i64) (n i64)) -> (pvec str)
     (if (fx>= i n) a (pvec-append-str (pvec-push a (pvec-ref b i)) b (fx+ i 1) n)))
 
-  ;; Atomically append stripes to a Raft-cataloged S3 lakehouse table via ONE linearizable Raft CAS!
+  ;; Atomically append stripes to a Raft-cataloged S3 lakehouse table via ONE linearizable Raft CAS; a CAS reply that is
+  ;; not acknowledged is settled by settle-append, so DwErrConflict means the version was never installed.
   (def dw-raft-commit-append! ((rc DwRaftCatalog) (tname str) (expected-parent i64)
                                (new-stripes (pvec c/DwStripe)) (req-codec i64))
                                -> (res/Result i64 s/DwErr) (!io !actors)
@@ -691,7 +866,7 @@
                                          ((res/Ok _)
                                           (if (raft/raft-kv-cas cl (raft-index-key) old-idx new-idx tms)
                                             (res/Ok next-ver)
-                                            (res/Err (s/DwErrConflict "Raft catalog CAS lost race to concurrent writer"))))))))))))))))))))))))))
+                                            (settle-append rc tname old-idx new-idx new-hval next-ver added t)))))))))))))))))))))))))
 
   ;; Fetch and CRC32C-decode all stripes of manifest from S3 into a validated DwTable!
   (def- fetch-stripes-s3 ((s3 DwS3Config) (tname str) (sc s/DwSchema) (names (pvec str)) (i i64) (n i64)
