@@ -255,6 +255,20 @@
       ((dbt/DbInt na) (match b ((dbt/DbInt nb) (fx= na nb)) (_ nil)))
       (_ (dbt/dbval-eq a b))))
 
+  ;; Column pos of row values vs, or DbNull when pos is outside the row (as reindex-diff-loop reads it).
+  (def- vals-at-or-null ((vs (vec dbt/DbVal)) (pos i64)) -> dbt/DbVal
+    (if (and (fx>= pos 0) (fx< pos (len vs))) (at vs pos) (dbt/DbNull)))
+
+  ;; True when no indexed column differs between old values ovs and new values nvs, so an overwrite is a HOT update
+  ;; that keeps every secondary index; a DbInt pair compares inline with no call or allocation.
+  (def- idx-cols-same-p ((icols (list (pair dbt/IndexDef i64))) (ovs (vec dbt/DbVal)) (nvs (vec dbt/DbVal))) -> bool
+    (if (null icols)
+      t
+      (let ((pos (cdr (car icols))))
+        (if (fast-dbval-eq (vals-at-or-null ovs pos) (vals-at-or-null nvs pos))
+          (idx-cols-same-p (cdr icols) ovs nvs)
+          nil))))
+
   ;; Update secondary indexes for an overwrite skipping indexes whose column value did not change (HOT fast path).
   (def- reindex-diff-loop ((icols (list (pair dbt/IndexDef i64)))
                            (old-row dbt/DbRow) (new-row dbt/DbRow)
@@ -310,7 +324,8 @@
   ;; check order matches the generic commit path (db-txn-put validation, then publish-commit u60 and memory checks).
   (def- snap-put-core ((snap DbSnap) (tid i64) (row dbt/DbRow) (ntx i64) (nlsn i64) (max-r i64) (chk-u60 bool))
       -> (res/Result DbSnap dbt/DbErr)
-    (let ((td (table-by-id-opt snap tid)))
+    (let* ((tables (dbsnap-tables snap))
+           (td (get tables tid)))
       (if (null td)
         (res/Err (dbt/DbErrNotFound (cat "table id not found: " (str tid))))
         (let* ((vs (dbt/dbrow-vals row))
@@ -324,28 +339,33 @@
              (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs))))))
             ((not (validate-row-vals-p vs 0 ncols))
              (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
-            ((and chk-u60 (not (and (dbt/db-u60-valid-p ntx) (dbt/db-u60-valid-p nlsn))))
+            ((and chk-u60 (not (and (fx>= ntx 0) (fx<= ntx 1152921504606846975) (fx>= nlsn 0) (fx<= nlsn 1152921504606846975))))
              (res/Err (dbt/DbErrRange "tx_id or lsn u60 exhausted")))
-            ((and (fx> max-r 0) (not had-old)
-                  (fx>= (total-rows-loop (dbsnap-tables snap) (map-keys (dbsnap-tables snap)) 0) max-r))
+            ((and (fx> max-r 0) (not had-old) (fx>= (total-rows-loop tables (map-keys tables) 0) max-r))
              (res/Err (dbt/DbErrMemLimit "engine exceeded max_mem_rows")))
-            (t
-             (let* ((schema (tabledata-schema td))
-                    (icols (tabledata-idx-cols td))
-                    (h0 (tabledata-hash-idxs td))
-                    (o0 (tabledata-ord-idxs td))
-                    (ipr1 (cond
-                            ((null icols) nil)
-                            (had-old (reindex-diff-loop icols old-row row h0 o0 nil))
-                            (t (index-row-loop schema (dbt/tableschema-indexes schema) row h0 o0))))
-                    (h1 (if (null ipr1) h0 (car ipr1)))
-                    (o1 (if (null ipr1) o0 (cdr ipr1)))
-                    (pk-ord1 (if had-old (tabledata-pk-ord td) (bt/ord-insert (tabledata-pk-ord td) (dbt/DbInt pk) pk)))
-                    (csegs0 (tabledata-col-segs td))
-                    (csegs1 (if (fx= (len csegs0) 0) csegs0 (map)))
-                    (td2 (make-tabledata schema (put rows pk row) h1 o1 pk-ord1 csegs1 ncols icols)))
-               (res/Ok (make-dbsnap (dbsnap-db-uuid snap) ntx nlsn
-                                    (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))))
+            (t (res/Ok (snap-put-build snap tables td tid pk row vs old-row ntx nlsn))))))))
+
+  ;; Build the snapshot for a validated put of row (values vs) at pk into table td, stamped ntx/nlsn. An overwrite
+  ;; whose indexed columns are all unchanged (HOT) keeps every secondary index and the PK order tree as they are.
+  (def- snap-put-build ((snap DbSnap) (tables (map i64 TableData)) (td TableData) (tid i64) (pk i64) (row dbt/DbRow)
+                        (vs (vec dbt/DbVal)) old-row (ntx i64) (nlsn i64)) -> DbSnap
+    (let* ((had-old (not (null old-row)))
+           (schema (tabledata-schema td))
+           (icols (tabledata-idx-cols td))
+           (h0 (tabledata-hash-idxs td))
+           (o0 (tabledata-ord-idxs td))
+           (ipr1 (cond
+                   ((null icols) nil)
+                   ((and had-old (idx-cols-same-p icols (dbt/dbrow-vals old-row) vs)) nil)
+                   (had-old (reindex-diff-loop icols old-row row h0 o0 nil))
+                   (t (index-row-loop schema (dbt/tableschema-indexes schema) row h0 o0))))
+           (h1 (if (null ipr1) h0 (car ipr1)))
+           (o1 (if (null ipr1) o0 (cdr ipr1)))
+           (pk-ord1 (if had-old (tabledata-pk-ord td) (bt/ord-insert (tabledata-pk-ord td) (dbt/DbInt pk) pk)))
+           (csegs0 (tabledata-col-segs td))
+           (csegs1 (if (fx= (len csegs0) 0) csegs0 (map)))
+           (td2 (make-tabledata schema (put (tabledata-rows td) pk row) h1 o1 pk-ord1 csegs1 (tabledata-ncols td) icols)))
+      (make-dbsnap (dbsnap-db-uuid snap) ntx nlsn (put tables tid td2) (dbsnap-name-to-id snap))))
 
   ;; Insert or replace row by PK in snap, validating row arity & finite floats and skipping unchanged secondary indexes.
   (def db-snap-put ((snap DbSnap) (tid i64) (row dbt/DbRow)) -> (res/Result DbSnap dbt/DbErr)
