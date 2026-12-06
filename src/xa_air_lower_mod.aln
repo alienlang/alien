@@ -2597,13 +2597,14 @@
     (t (and (pairp (car rgs)) (eq (car (car rgs)) 'struct)))))
 
 ;; Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
-;; `p` (the builtin, unshadowed by a definition of that name), else nil.
+;; `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
 (def xa-air-l-sacc-body-slot (params body fn-sigs)
   (if (or (not (pairp params)) (not (null (cdr params))) (not (pairp body)) (not (null (cdr body))))
     nil
     (let ((e (car body)))
       (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 3) (symbolp (car e)) (symbolp (nth 1 e))
-               (eq (nth 1 e) (car params)) (numberp (nth 2 e)) (not (f64p (nth 2 e))))
+               (eq (nth 1 e) (car params)) (not (eq (car e) (car params))) (numberp (nth 2 e))
+               (not (f64p (nth 2 e))) (xa-air-l-fixnum-fits (nth 2 e)))
         (let ((hn (symbol-to-string (car e))))
           (if (or (and (equal hn "vec-ref") (not (xa-sb-has-p hn fn-sigs)))
                   (and (xa-bi-alias-p hn) (equal (xa-bi-name hn) "vec-ref")))

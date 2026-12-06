@@ -3512,7 +3512,7 @@ def xa_air_l_sacc_rg_ok_p(rgs):
         return (pairp(head(rgs)) and al_eq(head(head(rgs)), sym("struct")))
 
 # Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
-# `p` (the builtin, unshadowed by a definition of that name), else nil.
+# `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
 def xa_air_l_sacc_body_slot(params, body, fn_sigs):
     if ((not pairp(params)) or
         (not (tail(params) is None)) or
@@ -3526,8 +3526,10 @@ def xa_air_l_sacc_body_slot(params, body, fn_sigs):
             symbolp(head(e)) and
             symbolp(nth(1, e)) and
             al_eq(nth(1, e), head(params)) and
+            (not al_eq(head(e), head(params))) and
             numberp(nth(2, e)) and
-            (not f64p(nth(2, e)))):
+            (not f64p(nth(2, e))) and
+            al_truthy(xa_air_l_fixnum_fits(nth(2, e)))):
             hn = symbol_to_string(head(e))
             if ((al_equal(hn, "vec-ref") and (not al_truthy(xa_sb_has_p(hn, fn_sigs)))) or
                 (al_truthy(xa_bi_alias_p(hn)) and al_equal(xa_bi_name(hn), "vec-ref"))):
