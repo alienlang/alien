@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 292 fns, 25 structs | 46 effectful]
+// [Alien pure view (go) | 293 fns, 25 structs | 46 effectful]
 // effects: spawn=5
 package acr_quic
 
@@ -3740,8 +3740,8 @@ func streamRx(c QConn, sid int64, off int64, d string, fin bool) QConn {
 	} else if (alTruthy(fin) && (end < high)) {
 		return fail(c, 6, "final size below received data")
 	} else {
-		rxd := alWrap((qflowRxData(fl) + imax(0, alWrap((end - high)))))
-		if (rxd > qflowRxMaxData(fl)) {
+		delta := imax(0, alWrap((end - high)))
+		if (delta > alWrap((qflowRxMaxData(fl) - qflowRxData(fl)))) {
 			return fail(c, 3, "connection flow control exceeded")
 		} else {
 			ins := reasmInsert(qstreamRxChunks(st), qstreamRxOff(st), off, d, streamChunkCap())
@@ -3768,7 +3768,7 @@ func streamRx(c QConn, sid int64, off int64, d string, fin bool) QConn {
 					-1,
 					qstreamFinDelivered(st),
 				)
-				return qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd))
+				return qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, alWrap((qflowRxData(fl) + delta))))
 			}
 		}
 	}
@@ -3833,7 +3833,7 @@ func onReset(c QConn, sid int64, code int64, final int64) QConn {
 	} else {
 		st := alGet(qconnStreams(c), sid)
 		fl := qconnFlow(c)
-		rxd := alWrap((qflowRxData(fl) + imax(0, alWrap((final - qstreamRxHigh(st))))))
+		delta := imax(0, alWrap((final - qstreamRxHigh(st))))
 		if (qstreamRxReset(st) >= 0) {
 			if (final == qstreamRxFin(st)) {
 				return c
@@ -3846,7 +3846,7 @@ func onReset(c QConn, sid int64, code int64, final int64) QConn {
 			return fail(c, 6, "reset final size changed")
 		} else if (final > qstreamRxMax(st)) {
 			return fail(c, 3, "reset final size exceeds stream flow control")
-		} else if (rxd > qflowRxMaxData(fl)) {
+		} else if (delta > alWrap((qflowRxMaxData(fl) - qflowRxData(fl)))) {
 			return fail(c, 3, "reset final size exceeds connection flow control")
 		} else {
 			st2 := qstreamWithRxChunks(
@@ -3856,7 +3856,7 @@ func onReset(c QConn, sid int64, code int64, final int64) QConn {
 				),
 				CkTip{},
 			)
-			c1 := qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd))
+			c1 := qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, alWrap((qflowRxData(fl) + delta))))
 			c2 := consumeCredit(c1, st2, imax(0, alWrap((final - qstreamRxRead(st)))))
 			return maybeGc(c2, sid)
 		}
@@ -4323,9 +4323,9 @@ func streamTotals(c QConn, ks []int64, b int64, n int64, off int64) []int64 {
 
 // Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
 // starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-// contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-// stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-// and app-pending the number of frames queued in the application space.
+// contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+// stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+// app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
 func quicDebugFrames(cfg QuicConfig, client bool, i int64, fs []QFrame) []int64 {
 	c0 := newConn(
 		client,
@@ -4354,6 +4354,7 @@ func quicDebugFrames(cfg QuicConfig, client bool, i int64, fs []QFrame) []int64 
 		alWrap((nth(2, tot) + qspaceCryptoRxOff(sp))),
 		alLen(qconnNewStreams(c)),
 		alLen(qspacePending(qconnSp2(c))),
+		qflowRxMaxData(qconnFlow(c)),
 	}
 }
 
@@ -4812,27 +4813,43 @@ func makeRdres(c QConn, status int64, data string, fin bool) RdRes {
 	return RdRes{C: c, Status: status, Data: data, Fin: fin}
 }
 
-// Raise the stream and connection receive windows after the application consumed n bytes.
+// Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+// local
+func windowEnd(consumed int64, w int64) int64 {
+	if (w > alWrap((vlqCeiling() - consumed))) {
+		return vlqCeiling()
+	} else {
+		return alWrap((consumed + w))
+	}
+}
+
+// Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+// varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
 // local
 func consumeCredit(c QConn, st QStream, n int64) QConn {
 	w := quicconfigMaxStreamData(qconnCfg(c))
 	cw := quicconfigMaxData(qconnCfg(c))
 	read := alWrap((qstreamRxRead(st) + n))
-	bump := ((qstreamRxFin(st) < 0) && (alWrap((qstreamRxMax(st) - read)) < imax(1, alWrap(alDiv(w, 2)))))
+	smax := windowEnd(read, w)
+	bump := ((qstreamRxFin(st) < 0) &&
+		(alWrap((qstreamRxMax(st) - read)) < imax(1, alWrap(alDiv(w, 2)))) &&
+		(smax > qstreamRxMax(st)))
 	st2 := qstreamWithRxMax(
 		qstreamWithRxRead(st, read),
-		func() any { if alTruthy(bump) { return alWrap((read + w)) }; return qstreamRxMax(st) }(),
+		func() any { if alTruthy(bump) { return smax }; return qstreamRxMax(st) }(),
 	)
-	c1 := func() any { if alTruthy(bump) { return queueFrame(putStream(c, st2), 2, FMaxStreamData{Sid: qstreamId(st), Limit: alWrap((read + w))}) }; return putStream(c, st2) }()
+	c1 := func() any { if alTruthy(bump) { return queueFrame(putStream(c, st2), 2, FMaxStreamData{Sid: qstreamId(st), Limit: smax}) }; return putStream(c, st2) }()
 	fl := qconnFlow(c1)
 	tot := alWrap((qflowRxRead(fl) + n))
-	cbump := (alWrap((qflowRxMaxData(fl) - tot)) < imax(1, alWrap(alDiv(cw, 2))))
+	cmax := windowEnd(tot, cw)
+	cbump := ((alWrap((qflowRxMaxData(fl) - tot)) < imax(1, alWrap(alDiv(cw, 2)))) &&
+		(cmax > qflowRxMaxData(fl)))
 	fl2 := qflowWithRxMaxData(
 		qflowWithRxRead(fl, tot),
-		func() any { if alTruthy(cbump) { return alWrap((tot + cw)) }; return qflowRxMaxData(fl) }(),
+		func() any { if alTruthy(cbump) { return cmax }; return qflowRxMaxData(fl) }(),
 	)
 	if alTruthy(cbump) {
-		return queueFrame(qconnWithFlow(c1, fl2), 2, FMaxData{Limit: alWrap((tot + cw))})
+		return queueFrame(qconnWithFlow(c1, fl2), 2, FMaxData{Limit: cmax})
 	} else {
 		return qconnWithFlow(c1, fl2)
 	}

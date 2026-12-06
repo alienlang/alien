@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 292 fns, 25 structs | 46 effectful]
+// [Alien pure view (rust) | 293 fns, 25 structs | 46 effectful]
 // effects: spawn=5
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -3422,8 +3422,8 @@ pub mod acr_quic {
         } else if (al_truthy(&(fin)) && (end < high)) {
             fail(c, 6, "final size below received data")
         } else {
-            let rxd = al_wrap((qflow_rx_data(fl) + imax(0, al_wrap((end - high)))));
-            if (rxd > qflow_rx_max_data(fl)) {
+            let delta = imax(0, al_wrap((end - high)));
+            if (delta > al_wrap((qflow_rx_max_data(fl) - qflow_rx_data(fl)))) {
                 fail(c, 3, "connection flow control exceeded")
             } else {
                 let ins = reasm_insert(qstream_rx_chunks(st), qstream_rx_off(st), off, d, stream_chunk_cap());
@@ -3450,7 +3450,7 @@ pub mod acr_quic {
                         -1,
                         qstream_fin_delivered(st)
                     );
-                    qconn_with_flow(put_stream(c, st2), qflow_with_rx_data(fl, rxd))
+                    qconn_with_flow(put_stream(c, st2), qflow_with_rx_data(fl, al_wrap((qflow_rx_data(fl) + delta))))
                 }
             }
         }
@@ -3515,7 +3515,7 @@ pub mod acr_quic {
         } else {
             let st = qconn_streams(c).get(sid);
             let fl = qconn_flow(c);
-            let rxd = al_wrap((qflow_rx_data(fl) + imax(0, al_wrap((final_ - qstream_rx_high(st))))));
+            let delta = imax(0, al_wrap((final_ - qstream_rx_high(st))));
             if (qstream_rx_reset(st) >= 0) {
                 if (final_ == qstream_rx_fin(st)) {
                     c
@@ -3528,7 +3528,7 @@ pub mod acr_quic {
                 fail(c, 6, "reset final size changed")
             } else if (final_ > qstream_rx_max(st)) {
                 fail(c, 3, "reset final size exceeds stream flow control")
-            } else if (rxd > qflow_rx_max_data(fl)) {
+            } else if (delta > al_wrap((qflow_rx_max_data(fl) - qflow_rx_data(fl)))) {
                 fail(c, 3, "reset final size exceeds connection flow control")
             } else {
                 let st2 = qstream_with_rx_chunks(
@@ -3538,7 +3538,7 @@ pub mod acr_quic {
                     ),
                     acr_quic::ChunkTree::CkTip
                 );
-                let c1 = qconn_with_flow(put_stream(c, st2), qflow_with_rx_data(fl, rxd));
+                let c1 = qconn_with_flow(put_stream(c, st2), qflow_with_rx_data(fl, al_wrap((qflow_rx_data(fl) + delta))));
                 let c2 = consume_credit(c1, st2, imax(0, al_wrap((final_ - qstream_rx_read(st)))));
                 maybe_gc(c2, sid)
             }
@@ -3953,9 +3953,9 @@ pub mod acr_quic {
 
     /// Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
     /// starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-    /// contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-    /// stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-    /// and app-pending the number of frames queued in the application space.
+    /// contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+    /// stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+    /// app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
     pub fn quic_debug_frames(cfg: QuicConfig, client: bool, i: i64, fs: Vec<QFrame>) -> Vec<i64> {
         let c0 = new_conn(client, -1, "", 0, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0, None);
         let c = frames_loop((if (i == 2) { qconn_with_state(c0, 1) } else { c0 }), i, fs, 0);
@@ -3971,7 +3971,8 @@ pub mod acr_quic {
             al_wrap((nth(1, tot) + ck_count(cr))),
             al_wrap((nth(2, tot) + qspace_crypto_rx_off(sp))),
             qconn_new_streams(c).len(),
-            qspace_pending(qconn_sp2(c)).len()
+            qspace_pending(qconn_sp2(c)).len(),
+            qflow_rx_max_data(qconn_flow(c))
         ]
     }
 
@@ -4370,34 +4371,53 @@ pub mod acr_quic {
         RdRes { c, status, data, fin }
     }
 
-    /// Raise the stream and connection receive windows after the application consumed n bytes.
+    /// Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+    // local
+    fn window_end(consumed: i64, w: i64) -> i64 {
+        if (w > al_wrap((vlq_ceiling() - consumed))) {
+            vlq_ceiling()
+        } else {
+            al_wrap((consumed + w))
+        }
+    }
+
+    /// Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+    /// varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
     // local
     fn consume_credit(c: QConn, st: QStream, n: i64) -> QConn {
         let w = quicconfig_max_stream_data(qconn_cfg(c));
         let cw = quicconfig_max_data(qconn_cfg(c));
         let read = al_wrap((qstream_rx_read(st) + n));
+        let smax = window_end(read, w);
         let bump = (
             (qstream_rx_fin(st) < 0) &&
-            (al_wrap((qstream_rx_max(st) - read)) < imax(1, al_wrap(al_div(w, 2))))
+            (
+                (al_wrap((qstream_rx_max(st) - read)) < imax(1, al_wrap(al_div(w, 2)))) &&
+                (smax > qstream_rx_max(st))
+            )
         );
         let st2 = qstream_with_rx_max(
             qstream_with_rx_read(st, read),
-            (if al_truthy(&(bump)) { al_wrap((read + w)) } else { qstream_rx_max(st) })
+            (if al_truthy(&(bump)) { smax } else { qstream_rx_max(st) })
         );
         let c1 = if al_truthy(&(bump)) {
-            queue_frame(put_stream(c, st2), 2, acr_quic::QFrame::FMaxStreamData(qstream_id(st), al_wrap((read + w))))
+            queue_frame(put_stream(c, st2), 2, acr_quic::QFrame::FMaxStreamData(qstream_id(st), smax))
         } else {
             put_stream(c, st2)
         };
         let fl = qconn_flow(c1);
         let tot = al_wrap((qflow_rx_read(fl) + n));
-        let cbump = (al_wrap((qflow_rx_max_data(fl) - tot)) < imax(1, al_wrap(al_div(cw, 2))));
+        let cmax = window_end(tot, cw);
+        let cbump = (
+            (al_wrap((qflow_rx_max_data(fl) - tot)) < imax(1, al_wrap(al_div(cw, 2)))) &&
+            (cmax > qflow_rx_max_data(fl))
+        );
         let fl2 = qflow_with_rx_max_data(
             qflow_with_rx_read(fl, tot),
-            (if al_truthy(&(cbump)) { al_wrap((tot + cw)) } else { qflow_rx_max_data(fl) })
+            (if al_truthy(&(cbump)) { cmax } else { qflow_rx_max_data(fl) })
         );
         if al_truthy(&(cbump)) {
-            queue_frame(qconn_with_flow(c1, fl2), 2, acr_quic::QFrame::FMaxData(al_wrap((tot + cw))))
+            queue_frame(qconn_with_flow(c1, fl2), 2, acr_quic::QFrame::FMaxData(cmax))
         } else {
             qconn_with_flow(c1, fl2)
         }

@@ -1660,8 +1660,9 @@
         ((and fin (fx>= rxfin 0) (not (fx= end rxfin))) (fail c 6 "final size changed"))
         ((and fin (fx< end high)) (fail c 6 "final size below received data"))
         (t
-         (let ((rxd (fx+ (qflow-rx-data fl) (imax 0 (fx- end high)))))
-           (if (fx> rxd (qflow-rx-max-data fl)) (fail c 3 "connection flow control exceeded")
+         ;; Compare against the remaining credit: rx-data + delta can pass the 2^60-1 fixnum ceiling and wrap negative.
+         (let ((delta (imax 0 (fx- end high))))
+           (if (fx> delta (fx- (qflow-rx-max-data fl) (qflow-rx-data fl))) (fail c 3 "connection flow control exceeded")
              (let ((ins (reasm-insert (qstream-rx-chunks st) (qstream-rx-off st) off d (stream-chunk-cap))))
                (if (not (rxins-ok ins)) (fail c 10 "too many out-of-order stream fragments")
                  (let* ((new (rxins-data ins))
@@ -1671,7 +1672,7 @@
                                            (fx+ (qstream-rx-ready-len st) (chunks-len new 0)) (if fin end rxfin)
                                            (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
                                            (qstream-fin-delivered st))))
-                   (qconn-with-flow (put-stream c st2) (qflow-with-rx-data fl rxd)))))))))))
+                   (qconn-with-flow (put-stream c st2) (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))))))))))))
 
   ;; Route a STREAM frame, opening peer streams implicitly and enforcing direction and limits.
   (def- on-stream ((c QConn) (sid i64) (off i64) (d str) (fin bool)) -> QConn
@@ -1711,18 +1712,20 @@
       (t
        (let* ((st (get (qconn-streams c) sid))
               (fl (qconn-flow c))
-              (rxd (fx+ (qflow-rx-data fl) (imax 0 (fx- final (qstream-rx-high st))))))
+              (delta (imax 0 (fx- final (qstream-rx-high st)))))
          (cond
            ((fx>= (qstream-rx-reset st) 0) (if (fx= final (qstream-rx-fin st)) c (fail c 6 "reset final size changed")))
            ((fx< final (qstream-rx-high st)) (fail c 6 "reset final size below received data"))
            ((and (fx>= (qstream-rx-fin st) 0) (not (fx= final (qstream-rx-fin st)))) (fail c 6 "reset final size changed"))
            ((fx> final (qstream-rx-max st)) (fail c 3 "reset final size exceeds stream flow control"))
-           ((fx> rxd (qflow-rx-max-data fl)) (fail c 3 "reset final size exceeds connection flow control"))
+           ;; Remaining credit, never rx-data + delta, which can wrap past the 2^60-1 fixnum ceiling.
+           ((fx> delta (fx- (qflow-rx-max-data fl) (qflow-rx-data fl)))
+            (fail c 3 "reset final size exceeds connection flow control"))
            (t
             (let* ((st2 (qstream-with-rx-chunks (qstream-with-rx-ready-len (qstream-with-rx-ready (qstream-with-rx-fin
                                                                                                   (qstream-with-rx-reset st code) final) nil) 0)
                           (CkTip)))
-                   (c1 (qconn-with-flow (put-stream c st2) (qflow-with-rx-data fl rxd)))
+                   (c1 (qconn-with-flow (put-stream c st2) (qflow-with-rx-data fl (fx+ (qflow-rx-data fl) delta))))
                    (c2 (consume-credit c1 st2 (imax 0 (fx- final (qstream-rx-read st))))))
               (maybe-gc c2 sid))))))))
 
@@ -1925,9 +1928,9 @@
 
   ;; Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
   ;; starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-  ;; contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-  ;; stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-  ;; and app-pending the number of frames queued in the application space.
+  ;; contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+  ;; stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+  ;; app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
   (def quic-debug-frames ((cfg QuicConfig) (client bool) (i i64) (fs (list QFrame))) -> (list i64)
     (let* ((c0 (new-conn client -1 "" 0 "peerscid" "ourscid1" "origdcid" cfg (sha256 "acr_quic debug") 0 nil))
            (c (frames-loop (if (fx= i 2) (qconn-with-state c0 1) c0) i fs 0))
@@ -1936,7 +1939,8 @@
            (tot (stream-totals c (map-keys (qconn-streams c)) 0 0 0)))
       (list (qconn-err-code c) (close-space c) (len (qconn-streams c)) (qflow-rx-data (qconn-flow c))
             (fx+ (nth 0 tot) (ck-bytes cr)) (fx+ (nth 1 tot) (ck-count cr))
-            (fx+ (nth 2 tot) (qspace-crypto-rx-off sp)) (len (qconn-new-streams c)) (len (qspace-pending (qconn-sp2 c))))))
+            (fx+ (nth 2 tot) (qspace-crypto-rx-off sp)) (len (qconn-new-streams c)) (len (qspace-pending (qconn-sp2 c)))
+            (qflow-rx-max-data (qconn-flow c)))))
 
   ;; Feed datagrams into conn (from its peer address) one at a time, recording (err-code ack-pending recv)
   ;; after each and clearing ack-pending as a flush would.
@@ -2149,19 +2153,27 @@
   ;; Result of a read attempt: status 0 nothing yet, 1 data/FIN delivered, 2 error.
   (struct RdRes (c QConn) (status i64) (data str) (fin bool))
 
-  ;; Raise the stream and connection receive windows after the application consumed n bytes.
+  ;; Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
+  (def- window-end ((consumed i64) (w i64)) -> i64
+    (if (fx> w (fx- (vlq-ceiling) consumed)) (vlq-ceiling) (fx+ consumed w)))
+
+  ;; Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+  ;; varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
   (def- consume-credit ((c QConn) (st QStream) (n i64)) -> QConn
     (let* ((w (quicconfig-max-stream-data (qconn-cfg c)))
            (cw (quicconfig-max-data (qconn-cfg c)))
            (read (fx+ (qstream-rx-read st) n))
-           (bump (and (fx< (qstream-rx-fin st) 0) (fx< (fx- (qstream-rx-max st) read) (imax 1 (fx/ w 2)))))
-           (st2 (qstream-with-rx-max (qstream-with-rx-read st read) (if bump (fx+ read w) (qstream-rx-max st))))
-           (c1 (if bump (queue-frame (put-stream c st2) 2 (FMaxStreamData (qstream-id st) (fx+ read w))) (put-stream c st2)))
+           (smax (window-end read w))
+           (bump (and (fx< (qstream-rx-fin st) 0) (fx< (fx- (qstream-rx-max st) read) (imax 1 (fx/ w 2)))
+                      (fx> smax (qstream-rx-max st))))
+           (st2 (qstream-with-rx-max (qstream-with-rx-read st read) (if bump smax (qstream-rx-max st))))
+           (c1 (if bump (queue-frame (put-stream c st2) 2 (FMaxStreamData (qstream-id st) smax)) (put-stream c st2)))
            (fl (qconn-flow c1))
            (tot (fx+ (qflow-rx-read fl) n))
-           (cbump (fx< (fx- (qflow-rx-max-data fl) tot) (imax 1 (fx/ cw 2))))
-           (fl2 (qflow-with-rx-max-data (qflow-with-rx-read fl tot) (if cbump (fx+ tot cw) (qflow-rx-max-data fl)))))
-      (if cbump (queue-frame (qconn-with-flow c1 fl2) 2 (FMaxData (fx+ tot cw))) (qconn-with-flow c1 fl2))))
+           (cmax (window-end tot cw))
+           (cbump (and (fx< (fx- (qflow-rx-max-data fl) tot) (imax 1 (fx/ cw 2))) (fx> cmax (qflow-rx-max-data fl))))
+           (fl2 (qflow-with-rx-max-data (qflow-with-rx-read fl tot) (if cbump cmax (qflow-rx-max-data fl)))))
+      (if cbump (queue-frame (qconn-with-flow c1 fl2) 2 (FMaxData cmax)) (qconn-with-flow c1 fl2))))
 
   ;; Deliver everything readable on stream sid.
   (def- read-ready ((c QConn) (sid i64)) -> RdRes
