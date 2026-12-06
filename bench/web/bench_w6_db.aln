@@ -1,0 +1,170 @@
+;;; W6: AlienWeb HTTP/1.1 over transactional AlienDB with fenced snapshot reads.
+(import result :as res)
+(import acr_net :as net)
+(import exp.db.store :as db)
+(import exp.db.types :as dt)
+(import exp.web.data :as lease)
+(import exp.web.router :as wr)
+(import exp.web.server :as srv)
+(import exp.web.types :as wt)
+
+;; Operations routed from HTTP to the actor owning the authoritative commit root.
+(data DbRequest
+  (ReadRows (ref i64) (id i64) (range-p bool) (reply (pid DbReply)))
+  (WriteRow (ref i64) (id i64) (val i64) (reply (pid DbReply))))
+
+;; Correlate replies so a timed-out operation cannot satisfy a later HTTP request.
+(data DbReply
+  (DbResponse (ref i64) (resp wt/WebResp)))
+
+;; Stage an integer row in the shared two-column items schema.
+(def- stage-row ((tx db/DbTxn) (id i64) (val i64)) -> (res/Result db/DbTxn dt/DbErr)
+  (db/db-txn-put tx 1 (dt/make-dbrow id (vec (dt/DbInt id) (dt/DbInt val)))))
+
+;; Load 10,000 deterministic rows in one setup transaction.
+(def- seed-rows ((tx db/DbTxn) (id i64)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+  (if (fx= id 10000)
+    (res/Ok (cons tx t))
+    (match (stage-row tx id (fx* id 3))
+      ((res/Err e) (res/Err e))
+      ((res/Ok next) (seed-rows next (fx+ id 1))))))
+
+;; Register the items schema and publish the populated initial snapshot.
+(def- seed-db () -> db/DbEngine
+  (let ((schema (dt/make-tableschema 1 "items" 1 "id"
+                 (list (dt/make-coldef "id" 'i64 nil "")
+                       (dt/make-coldef "value" 'i64 nil ""))
+                 nil 'off)))
+    (match
+      (db/db-exec-txn (db/db-empty-engine "web-bench-db-001" 10000)
+        (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+          (match (db/db-txn-create-table tx schema)
+            ((res/Err e) (res/Err e))
+            ((res/Ok with-table) (seed-rows with-table 0)))))
+      ((res/Err _) (error "W6 database seed failed"))
+      ((res/Ok result) (at result 0)))))
+
+;; Encode a row read from the database, not from the request or the seed formula.
+(def- row-json ((row dt/DbRow)) -> str
+  (match (at (dt/dbrow-vals row) 1)
+    ((dt/DbInt n) (cat "{\"id\":" (str (dt/dbrow-pk row)) ",\"value\":" (str n) "}"))
+    (_ (error "W6 unexpected row type"))))
+
+;; Preserve the ascending primary-key order of the physical range scan.
+(def- range-json ((rows (list dt/DbRow)) (out str)) -> str
+  (if (null rows)
+    (cat out "]")
+    (range-json (cdr rows) (cat out (row-json (car rows)) (if (null (cdr rows)) "" ",")))))
+
+;; Materialize either one row or a bounded eight-row range from the selected root.
+(def- query ((snap db/DbSnap) (id i64) (range-p bool)) -> wt/WebResp
+  (if range-p
+    (wt/resp-json 200 (range-json (db/db-pk-range snap 1 id (fx+ id 7) 8) "["))
+    (match (db/db-snap-get snap 1 id)
+      ((res/Ok row) (wt/resp-json 200 (row-json row)))
+      ((res/Err _) (wt/resp-text 404 "Not Found")))))
+
+;; Fence each read against the exact immutable AlienDB snapshot used by the query.
+(def- fenced-read ((auth (pid lease/LeaseCmd)) (snap db/DbSnap) (id i64) (range-p bool))
+  -> wt/WebResp (!io !actors)
+  (let ((tx (db/dbsnap-tx-id snap)))
+    (match (lease/lease-acquire auth "bench" "reader" tx 10000)
+      ((res/Err _) (wt/resp-text 503 "Acquire failed"))
+      ((res/Ok cap)
+       (let ((resp (if (and (fx= tx (lease/dbreadcap-snap-tx cap)) (lease/lease-check-read auth cap))
+                     (query snap id range-p)
+                     (wt/resp-text 503 "Read fence failed"))))
+         (match (lease/lease-release auth cap nil)
+           ((res/Err _) (wt/resp-text 503 "Release failed"))
+           ((res/Ok _) resp)))))))
+
+;; Return the committed engine and its written row only after an actual transaction succeeds.
+(def- commit-row ((eng db/DbEngine) (id i64) (val i64)) -> (pair db/DbEngine wt/WebResp)
+  (match
+    (db/db-exec-txn eng
+      (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn dt/DbRow) dt/DbErr)
+        (match (stage-row tx id val)
+          ((res/Err e) (res/Err e))
+          ((res/Ok next) (db/db-txn-get next 1 id)))))
+    ((res/Err _) (cons eng (wt/resp-text 500 "Commit failed")))
+    ((res/Ok result) (cons (at result 0) (wt/resp-json 200 (row-json (at result 1)))))))
+
+;; Own the database root in one actor to avoid copying the whole database between heaps.
+(def- db-loop ((eng db/DbEngine) (auth (pid lease/LeaseCmd))) -> bool (!io !actors)
+  (recv-match
+    ((ReadRows ref id range-p reply)
+     (send reply (DbResponse ref (fenced-read auth (db/dbengine-snap eng) id range-p)))
+     (db-loop eng auth))
+    ((WriteRow ref id val reply)
+     (let ((committed (commit-row eng id val)))
+       (send reply (DbResponse ref (cdr committed)))
+       (db-loop (car committed) auth)))))
+
+;; Compile the point, update, and range routes to the same typed ID grammar.
+(def- routes () -> wr/Router
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" "/api/items/:id<i64>" 1)
+                 (wr/make-routespec "PUT" "/api/items/:id<i64>" 2)
+                 (wr/make-routespec "GET" "/api/range/:id<i64>" 3)))
+    ((res/Ok router) router)
+    ((res/Err e) (error e))))
+
+;; Wait for the matching owner reply without accepting a reply from a timed-out request.
+(def- await-db ((ref i64)) -> wt/WebResp !actors
+  (recv-match
+    ((DbResponse r resp) :when (fx= r ref) resp)
+    ((:after 15000) (wt/resp-text 503 "Database timeout"))))
+
+;; Send exactly one operation to the owner and bound the wait for its reply.
+(def- request-db ((owner (pid DbRequest)) (req wt/WebReq) (id i64) (route i64)) -> wt/WebResp (!io !actors)
+  (let ((ref (net/acr-monotonic-ns))
+        ((reply (pid DbReply)) (self)))
+    (if (fx= route 2)
+      (let ((v (match (wt/webreq-body req)
+                 ((wt/ReqBytes body) (wt/parse-nonneg-i64-strict body))
+                 (_ nil))))
+        (if (null v)
+          (wt/resp-text 400 "Invalid value")
+          (progn
+            (send owner (WriteRow ref id v reply))
+            (await-db ref))))
+      (progn
+        (send owner (ReadRows ref id (fx= route 3) reply))
+        (await-db ref)))))
+
+;; Reject out-of-range IDs before scheduling an ordered table operation.
+(def- handle ((router wr/Router) (owner (pid DbRequest)) (req wt/WebReq)) -> wt/WebResp (!io !actors)
+  (match (wr/router-match-with-head router (wt/webreq-method req) (wt/webreq-path req))
+    ((wr/RouteHit m)
+     (let ((id (wt/parse-nonneg-i64-strict (cdr (at (wr/routematch-params m) 0))))
+           (route (wr/routematch-id m)))
+       (if (or (null id) (fx> id (if (fx= route 3) 9992 9999)))
+         (wt/resp-text 404 "Not Found")
+         (request-db owner req id route))))
+    ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+    ((wr/RouteMethodNotAllowed a)
+     (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))))
+
+;; Open the ephemeral loopback port only after the owner has published the seed snapshot.
+(def- serve ((owner (pid DbRequest))) -> i64 (!io !fs-ro !actors)
+  (let ((router (routes))
+        (opts (srv/make-webserveropts 4 100000 5000 30000 30000 1048576 (wt/default-socket-budget) (map))))
+    (match (srv/web-server-start-opts 0
+             (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (handle router owner req)) opts)
+      ((res/Err e) (print e) 1)
+      ((res/Ok server)
+       (print (cat "READY " (str (srv/web-server-port server))))
+       (recv-match ('never 0))))))
+
+;; Seed the private owner heap and wait for its readiness before serving HTTP.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (let* ((auth (lease/lease-authority-start))
+         ((ready (pid sym)) (self))
+         ((owner (pid DbRequest))
+          (spawn (lambda ()
+                   (let ((db (seed-db)))
+                     (send ready 'seeded)
+                     (db-loop db auth))) nil)))
+    (recv-match
+      ('seeded (serve owner))
+      ((:after 15000) (print "W6 database setup timeout") 1))))
