@@ -2848,7 +2848,8 @@ func xaAirRaIvWalkInstFull(minsts []any, i int64, n int64, blkStart int64, bid i
 	defs := alVecRef(mi, 2)
 	tcallP := func() any { if ((fl & 3) == 0) { return nil }; return xaAirVTailcallOpP(alVecRef(mi, 0)) }()
 	spP := ((!alTruthy(tcallP)) && (!((fl & 1) == 0)) && ((fl & 256) == 0))
-	callP := ((!alTruthy(tcallP)) && (!((fl & 2) == 0)))
+	rcallP := ((!alTruthy(tcallP)) && (!((fl & 2) == 0)))
+	callP := alAnd(rcallP, func() any { return ((fl & 256) == 0) })
 	fdefP := (!((fl & 4) == 0))
 	fuseP := (!((fl & 8) == 0))
 	aenterP := (!((fl & 16) == 0))
@@ -2857,7 +2858,7 @@ func xaAirRaIvWalkInstFull(minsts []any, i int64, n int64, blkStart int64, bid i
 		if ((!(flagOpen == nil)) &&
 			(!alTruthy(fuseP)) &&
 			(alTruthy(fdefP) ||
-				alTruthy(callP) ||
+				alTruthy(rcallP) ||
 				(pairp(clobs) && alTruthy(xaAirRaInListP("flags", clobs))))) {
 			return alCons(ipos, fclobAcc)
 		} else {
