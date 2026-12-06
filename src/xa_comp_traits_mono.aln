@@ -351,11 +351,47 @@
        (t nil)))
     (t nil)))
 
-;; Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read
-;; or a builtin. A plain generic's open return type (an ADT accessor's `a`) is instantiated from the argument
-;; types at this call site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on
-;; it. `args` carries the call's own arguments, the only place a literal slot index can be read from.
-(def xa-tr-call-ty (hn0 tys args ctx)
+;; Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
+(def xa-tr-rec-ty (ty tps ctx)
+  (cond
+    ((null ty) nil)
+    ((xa-rec-type-p ty) ty)
+    ((null (xa-avl-get " ?ta" ctx)) nil)
+    (t
+     (let* ((tvs (if (null tps) nil (xa-avl-keys-stk (list tps) nil)))
+            (et (xa-tr-exp-ty ty tvs ctx)))
+       (if (xa-rec-type-p et) et nil)))))
+
+;; Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
+(def xa-tr-rec-key (arg kt)
+  (cond
+    ((and (pairp arg) (symbolp (car arg)) (equal (string-downcase (str (car arg))) "quote") (pairp (cdr arg)))
+     (xa-rec-kw-name (nth 1 arg)))
+    ((and (pairp kt) (symbolp (car kt)) (equal (string-downcase (str (car kt))) "quote") (pairp (cdr kt)))
+     (xa-rec-kw-name (nth 1 kt)))
+    (t nil)))
+
+;; Field type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` / `(map-get-or r k d)`
+;; (`is-or` t) when `r` has a record type (including record aliases) and `k` is a literal or singleton keyword.
+(def xa-tr-rec-read-ty (is-or tys args tps ctx)
+  (let* ((rty (if (pairp tys) (xa-tr-rec-ty (car tys) tps ctx) nil))
+         (k (if (null rty) nil (xa-tr-rec-key (xa-nth-safe 1 args) (xa-nth-safe 1 tys))))
+         (f (if (null k) nil (xa-rec-field-of (xa-rec-p-fields (xa-rec-parse rty)) k))))
+    (if (null f)
+      nil
+      (let* ((ft (xa-trat-fix-ty (nth 2 f) tps ctx))
+             (req (nth 1 f))
+             (opt (and (null req) (or (null is-or) (null (xa-nth-safe 2 args))))))
+        (if (and opt (null (and (pairp ft) (symbolp (car ft)) (equal (string-downcase (str (car ft))) "?"))))
+          (list '? ft)
+          ft)))))
+
+;; Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read,
+;; a structural record field read or a builtin. A plain generic's open return type (an ADT accessor's `a`) is
+;; instantiated from the argument types at this call site, so reading a field of a `(Box i64)` yields `i64` and a
+;; trait method can dispatch on it. `args` carries the call's own arguments, the only place a literal slot index
+;; or record key can be read from.
+(def xa-tr-call-ty (hn0 tys args tps ctx)
   (let ((hn (xa-bi-name hn0))
         (fh (xa-avl-get (cat "f:" hn0) ctx))
         (mk (xa-avl-get (cat "mk:" hn0) ctx))
@@ -373,6 +409,10 @@
       ((and (equal hn "car") (pairp tys)) (xa-tr-car-ty (car tys)))
       ((and (equal hn "cdr") (pairp tys)) (xa-tr-cdr-ty (car tys)))
       ((and (xa-tr-elem-read-head-p hn) (pairp tys)) (xa-tr-elem-read-ty (car tys) args))
+      ((and (xa-str-in hn "get" "map-get") (equal (xa-list-len args) 2))
+       (xa-tr-rec-read-ty nil tys args tps ctx))
+      ((and (xa-str-in hn "get-or" "map-get-or") (equal (xa-list-len args) 3))
+       (xa-tr-rec-read-ty t tys args tps ctx))
       (t (xa-tr-builtin-ty hn tys)))))
 
 ;; Instantiates a generic function's declared return type from one call site's argument types; nil when the
@@ -936,7 +976,7 @@
     (cond
       ((xa-tr-env-has-p hn env) (list (cons (car e) (nth 0 r)) nil (nth 2 r)))
       ((xa-sb-has-p (cat "f:" hn) ctx)
-       (list (cons (car e) (nth 0 r)) (xa-tr-call-ty hn (nth 1 r) (nth 0 r) ctx) (nth 2 r)))
+       (list (cons (car e) (nth 0 r)) (xa-tr-call-ty hn (nth 1 r) (nth 0 r) tps ctx) (nth 2 r)))
       ((xa-sb-has-p (cat "m:" hn) ctx)
        (xa-tr-rw-method hn (nth 0 r) (nth 1 r) tps ctx (nth 2 r)))
       ((xa-sb-has-p (cat "g:" hn) ctx)
@@ -944,7 +984,7 @@
       ((>= (string-find hn "__xat__chk" 0) 0)
        (error (cat "Trait error: forbidden internal compiler name " (cat hn
          ": a template check copy is never callable"))))
-      (t (list (cons (car e) (nth 0 r)) (xa-tr-call-ty hn (nth 1 r) (nth 0 r) ctx) (nth 2 r))))))
+      (t (list (cons (car e) (nth 0 r)) (xa-tr-call-ty hn (nth 1 r) (nth 0 r) tps ctx) (nth 2 r))))))
 
 ;; Rewrites a `lambda`, binding its parameters before walking the body. Inside a specialization the parameter and
 ;; return annotations are instantiated at the concrete types.
@@ -969,16 +1009,22 @@
            (r (xa-tr-rw-body (cdr (cdr args)) benv tps ctx (nth 2 rp) nil)))
       (list (cons hd (cons bnds (cons (nth 0 rp) (nth 0 r)))) (nth 1 r) (nth 2 r)))))
 
-;; Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization.
+;; Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
+;; associated-type projection it carries, and failing closed if an unresolved projection remains.
 (def xa-tr-rw-uniq (hd args env tps ctx st)
   (let* ((q0 (xa-nth-safe 2 args))
          (qq (and (pairp q0) (symbolp (car q0)) (equal (str (car q0)) "quote") (pairp (cdr q0))))
          (sub (xa-tr-sub-of tps))
-         (r (xa-trmp-rw-args-w args (list nil (if qq (xa-trat-fix-ty (if sub (xa-trat-subst-sub (nth 1 q0) sub) (nth 1 q0)) tps ctx) nil))
+         (qt (if qq (if sub (xa-trat-subst-sub (nth 1 q0) sub) (xa-trat-fix-ty (nth 1 q0) tps ctx)) nil))
+         (_up (if (and qq (xa-trat-has-proj-p qt ctx))
+                (error (cat "Type error: cannot resolve associated type projection " (format-sexp qt)))
+                t))
+         (r (xa-trmp-rw-args-w args (list nil (if qq (xa-trat-fix-ty qt tps ctx) nil))
               nil nil env (xa-trmp-want-clear tps) ctx st nil nil))
-         (q (if (and qq sub) (list 'quote (xa-trat-subst-sub (nth 1 q0) sub)) q0))
+         (chg (and qq (or sub (xa-trat-has-proj-p (nth 1 q0) ctx))))
+         (q (if chg (list 'quote qt) q0))
          (ra (nth 0 r))
-         (na (if (and qq sub) (cons (car ra) (cons (nth 1 ra) (cons q (cdr (cdr (cdr ra)))))) ra)))
+         (na (if chg (cons (car ra) (cons (nth 1 ra) (cons q (cdr (cdr (cdr ra)))))) ra)))
     (list (cons hd na) (if qq (nth 1 q) (xa-nth-safe 1 (nth 1 r))) (nth 2 r))))
 
 ;; Rewrites one compound form, dispatching the binding forms before ordinary calls.
@@ -1667,12 +1713,12 @@
 (def xa-expand-seeded-pre-b (forms0 ifm force)
   (let* ((_pre (xa-mod-chk-privs-pre forms0))
          (need (or force (xa-tr-needs-p forms0) (xa-tr-ifm-needs-p ifm)))
-         (pa (if need (xa-tr-pass-a forms0 (xa-tr-seed-ctx ifm nil)) nil))
+         (pa (if need (xa-tr-pass-a forms0 (xa-trat-refined-seed-into forms0 (xa-tr-seed-ctx ifm nil))) nil))
          (forms (xa-expand-type-aliases-if (if need (car pa) forms0) ifm))
          (seed (xa-mac-seed-metas ifm nil nil))
          (alltp (let ((h (xa-avl-get "__all_tparams" seed))) (if (null h) nil (cdr h))))
          (st1 (xa-mac-collect-hdrs forms seed alltp))
-         (stbl (xa-mac-collect-bodies forms st1)))
+         (stbl (xa-trat-mac-assoc-map pa (xa-mac-collect-bodies forms st1))))
     (cons (xa-mac-expand-top-loop forms stbl (cons 1 (xa-mac-used-names forms nil)) nil) pa)))
 
 ;; Reserved stdlib names: a program may define xa-std-* only when it carries the
