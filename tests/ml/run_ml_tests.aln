@@ -1834,10 +1834,14 @@
                    (run-modes repo-dir alien "m12_client_inproc_speed_r16_test"
                      "tests/ml/m12_client_inproc_speed_r16_test.aln"
                      nil "M12_CLIENT_INPROC_SPEED_R16_ALL_PASSED" (ml-modes) t28)
-                   t28)))
+                   t28))
+            (t30 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_bug_swarm_neon2_r42_test" "tests/ml/m11_bug_swarm_neon2_r42_test.aln"
+                     nil "M11_BUG_SWARM_NEON2_R42_ALL_PASSED" (ml-modes) t29)
+                   t29)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t29)
-         t29)))))
+         (run-cli repo-dir alien tmp-dir t30)
+         t30)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
