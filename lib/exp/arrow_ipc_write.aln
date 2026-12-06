@@ -141,7 +141,9 @@
             ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
             ((and (fx> w 0) (fx> n (fx/ 67108864 w))) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
             ((and (fx= w 8) (not (signed-type? ty))) (r/Err "arrow: use int-array for UINT64 values"))
-            (t (ok-let ((v (validity valid n)) (d (pack-vec xs 0 w (signed-type? ty) (strbuf-new (fx* w n)))))
+            (t (ok-let ((v (validity valid n))
+                        (d (if (fx= w 8) (r/Ok (bytes-from-tvec xs 0 n))
+                             (pack-vec xs 0 w (signed-type? ty) (strbuf-new (fx* w n))))))
                  (built ty n v (whole d) (m/empty-buf) (vec)))))))
 
   ;; IEEE half bits of a double given as its high and low 32-bit words, rounded once to nearest even (NaN stays a
@@ -180,6 +182,12 @@
   (def- pack-fvec ((xs f64-vec) (i i64) (p i64) (tab f64-vec) (b !strbuf)) -> str
     (if (fx= i (len xs)) (strbuf-to-str b) (pack-fvec xs (fx+ i 1) p tab (push-float! b (f64-vec-ref xs i) p tab))))
 
+  ;; Bulk-copies doubles if no NaN needs canonicalization; narrow encodings still round exactly once.
+  (def- pack-fvec-bytes ((xs f64-vec) (p i64) (n i64) (w i64)) -> str
+    (let ((sum (if (fx= p 2) (f64-vec-sum xs) 0.0)))
+      (if (and (fx= p 2) (f64= sum sum)) (bytes-from-tvec xs 0 n)
+        (pack-fvec xs 0 p (num/pow2-table) (strbuf-new (fx* w n))))))
+
   ;; Like float-array, from an f64-vec.
   (def float-array-vec ((p i64) (xs f64-vec) (valid (? (list bool)))) -> (r/Result m/Array str)
     (let ((w (case p ((0) 2) ((1) 4) (else 8))) (n (len xs)))
@@ -187,7 +195,7 @@
             ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
             ((fx> n (fx/ 67108864 w)) (r/Err "arrow: array data exceeds the 64 MiB string limit"))
             (t (ok-let ((v (validity valid n)))
-                 (built (m/TFloat p) n v (whole (pack-fvec xs 0 p (num/pow2-table) (strbuf-new (fx* w n)))) (m/empty-buf) (vec)))))))
+                 (built (m/TFloat p) n v (whole (pack-fvec-bytes xs p n w)) (m/empty-buf) (vec)))))))
 
   ;; A float array from exact IEEE bit patterns (NaN payloads kept).
   (def float-bits-array ((p i64) (bits (list int)) (valid (? (list bool)))) -> (r/Result m/Array str)
