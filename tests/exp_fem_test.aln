@@ -243,12 +243,25 @@
     (require (and (f64< (max-error a want 0 0.0) 1.0e-12) (f64< (max-error b want 0 0.0) 1.0e-12))
       "natural scalar anchor")))
 
+;; Verifies PCG reports real nonzero iteration counts (M2) and heat SpMV overflow preserves its message (L1).
+(def- solver-contract-checks () -> bool
+  (let* ((mesh (square 4 1)) (lim (m/fem-limits))
+         (sol (ok (f/fem-solve-poisson mesh lim f/fem-one (prescribe f/fem-zero) (sp/solve-opts 1.0e-12 1.0e-14 1000 30))))
+         (m2 (square 2 1)) (u0 (f64-vec-make (m/fem-node-count m2) 1.0e306))
+         (h-err (f/fem-solve-heat m2 lim f/fem-one f/fem-zero (prescribe f/fem-zero) (r/None) u0 1000.0 2 'cn 'consistent (opts))))
+    (require (and (fx= (sp/solveresult-iterations sol) 3)
+                  (match h-err
+                    ((r/Err msg) (equal msg "sparse: spmv produced a non-finite value (bad input or overflow)"))
+                    ((r/Ok _) nil)))
+      "PCG iteration count or heat overflow error message")))
+
 ;; Runs the full suite in every native mode, retaining binary hashes and numerical metrics.
 (def main () -> str
   (require (moments (m/fem-quadrature) 0 0) "degree-five rule")
   (plane-strain-normal)
   (unstructured)
   (natural-anchors)
+  (solver-contract-checks)
   (let* ((report (cat (patch 1) " " (patch 2) " " (convergence 1) " " (convergence 2) " " (mixed) " " (helmholtz)
                     " " (heat) " " (heat-time) " " (elastic-patch nil) " " (elastic-patch t) " " (beam)))
          (checksum (hex-loop (sha256 report) 0 "")))

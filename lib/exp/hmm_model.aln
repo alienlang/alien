@@ -70,11 +70,20 @@
   (def log-table ((v f64-vec)) -> f64-vec
     (let ((n (f64-vec-len v))) (logs v 0 n (f64-vec-make n 0.0))))
 
+  ;; Inner state loop filling one frame's k emission log-probabilities with stride d (zero division).
+  (def- cat-frame ((b f64-vec) (d i64) (k i64) (sym i64) (s i64) (bidx i64) (ooff i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= s k) out
+      (cat-frame b d k sym (fx+ s 1) (fx+ bidx d) ooff (f64-vec-set out (fx+ ooff s) (f64-vec-ref b bidx)))))
+
+  ;; Rearranges categorical observation log masses into time-major order without per-cell division.
+  (def- cat-grid-loop ((ids i32-vec) (b f64-vec) (d i64) (k i64) (t0 i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= t0 n) out
+      (let ((sym (i32-vec-ref ids t0)))
+        (cat-grid-loop ids b d k (fx+ t0 1) n (cat-frame b d k sym 0 sym (fx* t0 k) out)))))
+
   ;; Rearranges one observation column of log masses into time-major order.
-  (def- categorical-grid ((ids i32-vec) (b f64-vec) (d i64) (k i64) (end i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i end) out
-      (let ((j (fx+ (fx* (fxmod i k) d) (i32-vec-ref ids (fx/ i k)))))
-        (categorical-grid ids b d k end (fx+ i 1) (f64-vec-set out i (f64-vec-ref b j))))))
+  (def- categorical-grid ((ids i32-vec) (b f64-vec) (d i64) (k i64) (out !f64-vec)) -> f64-vec
+    (cat-grid-loop ids b d k 0 (i32-vec-len ids) out))
 
   ;; Precomputes standard deviations and per-axis normalization constants.
   (def- gaussian-setup ((var f64-vec) (i i64) (n i64) (sd !f64-vec) (c !f64-vec)) -> (pair f64-vec f64-vec)
@@ -106,7 +115,7 @@
     (match em
       ((Categorical d b)
        (match obs
-         ((Symbols xs) (categorical-grid xs (log-table b) d k count 0 (f64-vec-make count 0.0)))
+         ((Symbols xs) (categorical-grid xs (log-table b) d k (f64-vec-make count 0.0)))
          (_ (f64-vec-make 0 0.0))))
       ((DiagonalGaussian d mu var)
        (match obs

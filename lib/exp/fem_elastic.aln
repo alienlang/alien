@@ -93,9 +93,9 @@
         (and (fx>= (i32-vec-ref (at marks 0) c) 0) (fx>= (i32-vec-ref (at marks 1) c) 0)
              (fx= (i32-vec-ref (at marks 2) c) 1) (rigid-fixed-p components marks (fx+ i 1))))))
 
-  ;; Evaluates B_i^T D B_j for one pair of interleaved displacement basis functions.
+  ;; Evaluates B_i^T D B_j for one pair of interleaved displacement basis functions (shift/mask indexing).
   (def- stiffness ((d Material) (dx f64-vec) (dy f64-vec) (p i64) (q i64)) -> f64
-    (let* ((i (fx/ p 2)) (j (fx/ q 2)) (a (fxmod p 2)) (b (fxmod q 2))
+    (let* ((i (fxshr p 1)) (j (fxshr q 1)) (a (fxand p 1)) (b (fxand q 1))
            (ix (f64-vec-ref dx i)) (iy (f64-vec-ref dy i)) (jx (f64-vec-ref dx j)) (jy (f64-vec-ref dy j))
            (same (fx= a b))
            (term1 (if (fx= a 0) (f64* ix (if (fx= b 0) jx jy)) (f64* iy (if (fx= b 0) jx jy))))
@@ -108,8 +108,8 @@
     (cond
       ((fx= i w) out)
       ((fx= j w)
-       (let* ((k (fx+ (fx* w w) i)) (f (if (fx= (fxmod i 2) 0) fx0 fy0))
-              (v (f64* weight (f64* f (f64-vec-ref (at b 0) (fx/ i 2))))))
+       (let* ((k (fx+ (fx* w w) i)) (f (if (fx= (fxand i 1) 0) fx0 fy0))
+              (v (f64* weight (f64* f (f64-vec-ref (at b 0) (fxshr i 1))))))
          (element-point d w b fx0 fy0 weight (fx+ i 1) 0 (f64-vec-set out k (f64+ (f64-vec-ref out k) v)))))
       (t
        (let* ((p (if (fx< i j) i j)) (q (if (fx< i j) j i)) (k (fx+ (fx* w i) j))
@@ -117,6 +117,7 @@
          (element-point d w b fx0 fy0 weight i (fx+ j 1) (f64-vec-set out k (f64+ (f64-vec-ref out k) v)))))))
 
   ;; Uses degree-five integration for stiffness and independently sampled body forces.
+  ;; P1 evaluates barycentric weights inline without allocating fem-shape vectors.
   (def- element-points ((g m/FemGeom) (d Material) (order i64) (w i64) (bx m/FemField) (by m/FemField)
                        (q (vec (tuple f64 f64 f64))) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx= i (len q))
@@ -131,7 +132,13 @@
                  (cond
                    ((fx= order 2) (element-point d w (m/fem-shape g order u v) fx0 fy0 weight 0 0 out))
                    ((and (f64= fx0 0.0) (f64= fy0 0.0)) out)
-                   (t (traction-point w (at (m/fem-shape g 1 u v) 0) fx0 fy0 weight 0 out)))))
+                   (t (let* ((l0 (f64- 1.0 (f64+ u v)))
+                             ((o0 !f64-vec) (f64-vec-set out 36 (f64+ (f64-vec-ref out 36) (f64* weight (f64* fx0 l0)))))
+                             ((o1 !f64-vec) (f64-vec-set o0 37 (f64+ (f64-vec-ref o0 37) (f64* weight (f64* fy0 l0)))))
+                             ((o2 !f64-vec) (f64-vec-set o1 38 (f64+ (f64-vec-ref o1 38) (f64* weight (f64* fx0 u)))))
+                             ((o3 !f64-vec) (f64-vec-set o2 39 (f64+ (f64-vec-ref o2 39) (f64* weight (f64* fy0 u)))))
+                             ((o4 !f64-vec) (f64-vec-set o3 40 (f64+ (f64-vec-ref o3 40) (f64* weight (f64* fx0 v))))))
+                        (f64-vec-set o4 41 (f64+ (f64-vec-ref o4 41) (f64* weight (f64* fy0 v)))))))))
             (element-points g d order w bx by q (fx+ i 1) next))
           (r/Err "fem: non-finite body force")))))
 
