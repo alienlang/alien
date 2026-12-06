@@ -3012,6 +3012,12 @@ pub fn xaire_packed_rt_spec(rname: String) -> Val {
         "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear" => {
             cons(1, strbuf_clear_bang)
         }
+        "rt_b_f64_to_bits" => {
+            cons(1, f64_to_bits)
+        }
+        "rt_b_bits_to_f64" => {
+            cons(1, bits_to_f64)
+        }
         _ => {
             None
         }
@@ -3167,9 +3173,15 @@ pub fn xaire_packed_apply(rname: String, f: Val, args: XaaeAnyList, astk: XaaeAr
             (stringp(msg) &&
                 (msg.len() >= 24) &&
                 ((&msg[0..24] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "Vector size out of range"))) { "bounds" } else { (if (msg == "Expected pair") { "pair" } else { "type" }) });
-        let strbuf_op = al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), || string_eq_at(rname, 0, "rt_fbip_strbuf_"));
-        let prefix = (if (!(al_truthy(&(strbuf_op)) && stringp(msg))) { None } else { (if al_truthy(&(string_eq_at(msg, 0, "strbuf: expected builder, got "))) { "strbuf: expected builder, got " } else { (if (al_truthy(&(string_eq_at(msg, 0, "expected an f64 value, got "))) && pairp(tail(args))) { "expected an f64 value, got " } else { (if al_truthy(&(else_)) { None } else { None }) }) }) });
-        let virtual_type = (if prefix.is_none() { None } else { (if al_truthy(&(string_eq_at(prefix, 0, "strbuf"))) { xaire_virtual_type_name(head(args), mem) } else { (if al_truthy(&(else_)) { xaire_virtual_type_name(head(tail(args)), mem) } else { None }) }) });
+        let bits_op = ((rname == "rt_b_f64_to_bits") || (rname == "rt_b_bits_to_f64"));
+        let strbuf_op = if al_truthy(&(bits_op)) {
+            bits_op
+        } else {
+            al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), || string_eq_at(rname, 0, "rt_fbip_strbuf_"))
+        };
+        let prefix = (if (!(al_truthy(&(strbuf_op)) && stringp(msg))) { None } else { (if al_truthy(&(string_eq_at(msg, 0, "strbuf: expected builder, got "))) { "strbuf: expected builder, got " } else { (if (al_truthy(&(string_eq_at(msg, 0, "expected an f64 value, got "))) &&
+            (al_truthy(&(bits_op)) || pairp(tail(args)))) { "expected an f64 value, got " } else { (if al_truthy(&(else_)) { None } else { None }) }) }) });
+        let virtual_type = (if prefix.is_none() { None } else { (if (al_truthy(&(bits_op)) || al_truthy(&(string_eq_at(prefix, 0, "strbuf")))) { xaire_virtual_type_name(head(args), mem) } else { (if al_truthy(&(else_)) { xaire_virtual_type_name(head(tail(args)), mem) } else { None }) }) });
         (None, vec![
             sym("trap"),
             kind,

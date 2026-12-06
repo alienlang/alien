@@ -2,9 +2,9 @@
 ;;; their AIR-H -> AIR-L inline lowering. Covers the fixnum string word loads (`bytes-u16-at`, `bytes-u32-at`,
 ;;; `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`), the 64-bit loads (`bytes-i64-at`, `bytes-u64-at`), the
 ;;; strbuf integer and float appends (`strbuf-push-u16!` .. `-u64!`, `strbuf-push-f64!`, `strbuf-push-f32!`),
-;;; `fxmulhi` and the range hashes (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`). The compiler tables in
-;;; xa_comp_mac.aln, xa_comp_types.aln, xa_comp_o2*.aln, xa_air_opt_airh.aln and xa_air_lower.aln consult the
-;;; predicates here, so each builtin is described once.
+;;; `fxmulhi`, the range hashes (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`) and the IEEE-754 bit casts
+;;; (`f64->bits`, `bits->f64`). The compiler tables in xa_comp_mac.aln, xa_comp_types.aln, xa_comp_o2*.aln,
+;;; xa_air_opt_airh.aln and xa_air_lower.aln consult the predicates here, so each builtin is described once.
 ;;; Stage-0 compliant: def, let/let*, cond, ->>; zero non-tail direct self-recursion; xa- namespace.
 
 ;;; ----------------------------------------------------------------------------
@@ -41,6 +41,8 @@
     ((equal name "bytes-aes128-gcm-open") (list 4 "rt_b_bytes_aes128_gcm_open" "rt_clo_bytes_aes128_gcm_open"))
     ((equal name "bytes-chacha20-poly1305-seal") (list 4 "rt_b_bytes_chacha20_poly1305_seal" "rt_clo_bytes_chacha20_poly1305_seal"))
     ((equal name "bytes-chacha20-poly1305-open") (list 4 "rt_b_bytes_chacha20_poly1305_open" "rt_clo_bytes_chacha20_poly1305_open"))
+    ((equal name "f64->bits") (list 1 "rt_b_f64_to_bits" "rt_clo_f64_to_bits"))
+    ((equal name "bits->f64") (list 1 "rt_b_bits_to_f64" "rt_clo_bits_to_f64"))
     (t nil)))
 
 ;; The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -76,7 +78,8 @@
 
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 ;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
-;; XXH64 low word, an int for XXH64.
+;; XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
+;; f64 (`bits->f64`).
 (def xa-word-ret-type (hn argc)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) "f64")
@@ -86,11 +89,14 @@
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
     ((and (equal argc 4) (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-chacha20-poly1305-seal")) "str")
+    ((and (equal argc 1) (equal hn "f64->bits")) "int")
+    ((and (equal argc 1) (equal hn "bits->f64")) "f64")
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
 ;; offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
-;; and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
+;; and AEAD builtins take strings, the range hashes a string, two fixnum bounds and an exact integer seed, and
+;; `bits->f64` an exact integer (`f64->bits` is typed with the other unary f64 builtins in xa_comp_types.aln).
 (def xa-word-arg-type (hn argc idx)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) (if (equal idx 0) "str" 1))
@@ -99,17 +105,22 @@
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (cond ((equal idx 0) "str") ((equal idx 3) "int") (t 1)))
     ((and (equal argc 4) (xa-word-aead4-p hn)) "str")
+    ((and (equal argc 1) (equal hn "bits->f64")) "int")
     (t 0)))
 
 ;; Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
 (def xa-word-rt-f64-p (rtn)
   (xa-str-in rtn "rt_b_bytes_f64_at" "rt_b_bytes_f32_at" "rt_b_bytes_f64be_at"))
 
+;; Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64).
+(def xa-word-rt-bits-p (rtn)
+  (xa-str-in rtn "rt_b_f64_to_bits" "rt_b_bits_to_f64"))
+
 ;; Proven result kind of a wave-2 or wave-3 runtime label for the AIR-H facts and the H-to-L kind map, or nil
-;; (XXH32 and the XXH64 low word always return a fixnum or raise).
+;; (XXH32 and the XXH64 low word always return a fixnum or raise; `rt_b_bits_to_f64` an f64 or raises).
 (def xa-word-rt-kind (rtn)
   (cond
-    ((xa-word-rt-f64-p rtn) "f64")
+    ((or (xa-word-rt-f64-p rtn) (equal rtn "rt_b_bits_to_f64")) "f64")
     ((equal rtn "rt_b_f64_vec_make") "f64-vec")
     ((equal rtn "rt_b_vec_make") "vec")
     ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase"
@@ -146,13 +157,14 @@
   (or (xa-word-rt-fix-p rtn) (fx> (xa-word-push-rt-width rtn) 0) (fx> (xa-word-pushf-rt-width rtn) 0)
       (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block")))
 
-;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
-;; FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
-;; and the AEAD hardware leaf entrypoints.
+;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
+;; casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
+;; `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
 (def xa-word-rt-arity1-p (rtn)
-  (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_w1d_strbuf_writable" "rt_w1d_vec_writable"
-             "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
-             "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2"))
+  (or (xa-word-rt-bits-p rtn)
+      (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_w1d_strbuf_writable"
+                 "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
+                 "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2")))
 
 ;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 (def xa-word-rt-arity4-p (rtn)
@@ -164,14 +176,15 @@
 (def xa-word-abi-arity-ok-p (rtn n)
   (and (fx= (xa-be-x64-rt-fixed-arity-1 rtn) n) (fx= (xa-be-a64-rt-fixed-arity-1 rtn) n)))
 
-;; Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4 and the float
-;; appends arity 2; raises on any mismatch.
+;; Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
+;; appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
 (def xa-word-abi-selftest ()
   (if (and (xa-word-abi-arity-ok-p "rt_b_bytes_xxh32" 4) (xa-word-abi-arity-ok-p "rt_b_bytes_xxh64" 4)
            (xa-word-abi-arity-ok-p "rt_b_bytes_xxh64_low" 4) (xa-word-abi-arity-ok-p "rt_b_strbuf_push_f64" 2)
-           (xa-word-abi-arity-ok-p "rt_fbip_strbuf_push_f32" 2))
+           (xa-word-abi-arity-ok-p "rt_fbip_strbuf_push_f32" 2) (xa-word-abi-arity-ok-p "rt_b_f64_to_bits" 1)
+           (xa-word-abi-arity-ok-p "rt_b_bits_to_f64" 1))
     t
-    (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2)")))
+    (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
 
 ;; Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
 (def xa-word-push-rt-width (rtn)
@@ -604,3 +617,91 @@
          (fvr (xa-air-h2l-fresh-val st9))
          (st10 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
     (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st10))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3. IEEE-754 bit casts (`f64->bits`, `bits->f64`)
+;;; ----------------------------------------------------------------------------
+
+;; Selects the `rt_b_f64_to_bits` sites lowered inline (one tagged argument and a destination). The H-to-L
+;; box-elision scan applies the same test, since such a site reads its operand from `f64-unbox-map` when the
+;; producer's box was elided.
+(def xa-air-h2l-word-f2b-p (cname args valtbl dst)
+  (and (equal cname "rt_b_f64_to_bits") (fx= (xa-list-len args) 2) (not (null dst))
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")))
+
+;; Lowers `(f64->bits x)` inline: the unboxed f64 (an elided box's value, a proven f64's payload or a checked box),
+;; its raw bits by `l.bitcast`, tagged in place when the top four bits are clear. Anything but an f64 (the runtime
+;; raises) and a pattern from 2^60 up (the runtime returns the exact BigInt) join from a cold `rt_b_f64_to_bits`
+;; call, which re-boxes an elided operand.
+(def xa-air-h2l-word-emit-f2b (x-op kf dst st)
+  (let* ((uv (xa-air-h2l-lookup-unboxed-f64 x-op st))
+         (src (xa-air-h2l-st-src st))
+         (brs (xa-air-h2l-fresh-blk st))
+         (sblk (car brs))
+         (brj (xa-air-h2l-fresh-blk (cdr brs)))
+         (jblk (car brj))
+         (fr (xa-air-h2l-unbox-f64-chk x-op kf sblk src (cdr brj)))
+         (br (xa-air-h2l-emit-fresh "i64" "l.bitcast" (list (list 'imm-type "i64") (list 'var (car fr))) (cdr fr)))
+         (st1 (xa-air-h2l-word-fix-check "u64" (car br) nil sblk src (cdr br)))
+         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car br)) (list 'imm-i 3)) st1))
+         (fwr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) (cdr shr)))
+         (st2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fwr)) src) (cdr fwr)))
+         (st3 (xa-air-h2l-open-blk sblk nil (list "cold") st2))
+         (ar (if (null uv) (cons x-op st3) (let ((bx (xa-air-h2l-box-f64-to uv nil nil nil st3))) (cons (list 'var (car bx)) (cdr bx)))))
+         (cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_f64_to_bits") (car ar)) (cdr ar)))
+         (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
+    (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4)))
+
+;; Selects the `rt_b_bits_to_f64` sites lowered inline (one tagged argument). The H-to-L box-elision scan uses the
+;; same test, since every such site joins an unboxed f64 under its (elidable) box.
+(def xa-air-h2l-word-b2f-p (cname args valtbl)
+  (and (equal cname "rt_b_bits_to_f64") (fx= (xa-list-len args) 2)
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")))
+
+;; The BigInt half of the inline `bits->f64`, from its own block: a two-limb BigInt with a non-negative sign (the
+;; canonical form of every pattern from 2^60 up) is the pattern itself, one 64-bit load of its limbs; any other value
+;; branches to `sblk`. Returns `(f64-var . state)`.
+(def xa-air-h2l-word-b2f-big (x-op w sblk src st)
+  (let* ((tg (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var w) (list 'imm-i 7)) st))
+         (st1 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car tg)) (list 'imm-i 6)) sblk src (cdr tg)))
+         (nl (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 10)) st1))
+         (st2 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car nl)) (list 'imm-i 2)) sblk src (cdr nl)))
+         (sg (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 2)) st2))
+         (sh (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car sg)) (list 'imm-i 63)) (cdr sg)))
+         (st3 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car sh)) (list 'imm-i 0)) sblk src (cdr sh)))
+         (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 18)) st3)))
+    (xa-air-h2l-emit-fresh "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'var (car lr))) (cdr lr))))
+
+;; Lowers `(bits->f64 u)` inline: a non-negative fixnum (one test of its tag and sign bits; the sign alone when `kf`
+;; proves a fixnum) untags to the pattern, a canonical BigInt (xa-air-h2l-word-b2f-big) loads it, and either bitcasts
+;; to the unboxed f64 its box wraps (elided for an f64 consumer). A negative, oversized or non-integer value joins from
+;; the cold `rt_b_bits_to_f64` call, which owns the exact range check and the errors.
+(def xa-air-h2l-word-emit-b2f (x-op kf dst facts attrs st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (brs (xa-air-h2l-fresh-blk st))
+         (sblk (car brs))
+         (brb (if kf (cons sblk (cdr brs)) (xa-air-h2l-fresh-blk (cdr brs))))
+         (bblk (car brb))
+         (brj (xa-air-h2l-fresh-blk (cdr brb)))
+         (jblk (car brj))
+         (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) (cdr brj)))
+         (sg (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car wr)) (list 'imm-i 63)) (cdr wr)))
+         (tr (if kf
+               (cons (car sg) (cdr sg))
+               (let ((tg (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr sg))))
+                 (xa-air-h2l-emit-fresh "i64" "l.or" (list (list 'var (car tg)) (list 'var (car sg))) (cdr tg)))))
+         (st1 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car tr)) (list 'imm-i 0)) bblk src (cdr tr)))
+         (rr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wr)) (list 'imm-i 3)) st1))
+         (fr (xa-air-h2l-emit-fresh "f64" "l.bitcast" (list (list 'imm-type "f64") (list 'var (car rr))) (cdr rr)))
+         (st2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fr)) src) (cdr fr)))
+         (st3 (if kf
+                st2
+                (let ((gr (xa-air-h2l-word-b2f-big x-op (car wr) sblk src (xa-air-h2l-open-blk bblk nil nil st2))))
+                  (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car gr)) src) (cdr gr)))))
+         (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
+         (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_bits_to_f64") x-op) st4))
+         (uvr (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") (list 'var (car svr))) (cdr svr)))
+         (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car uvr)) src) (cdr uvr)))
+         (fvr (xa-air-h2l-fresh-val st5))
+         (st6 (xa-air-h2l-open-blk jblk (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
+    (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts attrs st6))))

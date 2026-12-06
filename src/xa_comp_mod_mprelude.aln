@@ -392,7 +392,8 @@
                   (hasauth (nth 2 pm-info))
                   (authcounts (if hasauth (nth 3 pm-info) nil))
                   (pre-mset (if allow-pre (xa-xao-before-sep-macs forms nil) nil))
-                  (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil))
+                  (cr-macs (xa-umac-compile-ready ready 0 nil nil nil nil privmap hasauth authcounts pre-mset nil
+                        (xa-umac-mres-table forms ready pre-mset)))
                   (mac-fns (car cr-macs))
                   (forms2 (if hasauth (xa-mod-update-privmeta forms (cdr cr-macs) nil) forms))
                   (walker (xa-std-parse-lisp (xa-umac-walker-src)))

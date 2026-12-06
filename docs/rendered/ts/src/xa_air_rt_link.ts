@@ -696,7 +696,9 @@ export function xaAirRtBcloTable(): unknown {
     ["bytes_chacha20_poly1305_seal", 4n],
     ["bytes_chacha20_poly1305_open", 4n],
     ["strbuf_push_f64", 2n],
-    ["strbuf_push_f32", 2n]
+    ["strbuf_push_f32", 2n],
+    ["f64_to_bits", 1n],
+    ["bits_to_f64", 1n]
   ], m3);
   return m4;
 }

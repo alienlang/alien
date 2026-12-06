@@ -1840,7 +1840,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 						"fxmulhi",
 					)))) {
 				return 1
-			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hn, "f64sqrt", "f64->int", "f64->str"))) ||
+			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hn, "f64sqrt", "f64->int", "f64->str", "f64->bits"))) ||
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=")))) {
 				return "f64"

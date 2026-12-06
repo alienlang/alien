@@ -580,13 +580,13 @@
           (xal-arity-error-text (str hd) rng n))))))
 
 ;; Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
-;; ASCII case maps, range hashes, back-references and the boxed vec-make fill have no AVal definition yet (the
-;; integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
+;; ASCII case maps, range hashes, back-references, the boxed vec-make fill and the IEEE-754 bit casts have no AVal
+;; definition yet (the integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 (def- xal-unmodeled-bytes-p ((op sym)) -> bool
   (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)
       (case op
         ((bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase
-          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make) t)
+          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make f64->bits bits->f64) t)
         (else nil))))
 
 ;; Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.

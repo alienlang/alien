@@ -739,68 +739,22 @@ pub fn xaire_f64_ldexp(x: f64, k: i64) -> f64 {
     }
 }
 
-/// Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
+/// Decodes a raw 64-bit IEEE-754 bit pattern (wrapped to [0, 2^64 - 1]) into the f64 with exactly those bits, NaN
+/// payloads included, as AIR-L `l.bitcast` does on hardware.
 pub fn xaire_bits_to_f64(u64: Val) -> f64 {
-    let u = xaire_uwrap(u64, 64);
-    let sign = al_div(u, xaire_i64_half());
-    let rem1 = al_mod(u, xaire_i64_half());
-    let p52 = 4503599627370496;
-    let exp = al_div(rem1, p52);
-    let frac = al_mod(rem1, p52);
-    let mag = (if (exp == 2047) { (if (frac == 0) { xaire_f64_inf() } else { xaire_f64_nan() }) } else { (if (exp == 0) { (if (frac == 0) { f64(0) } else { xaire_f64_ldexp(f64(frac), -1074) }) } else { xaire_f64_ldexp(f64((p52 + frac)), (exp - 1075)) }) });
-    if al_truthy(&(xaire_f64_nan_p(mag))) {
-        mag
-    } else if (sign == 1) {
-        (mag * f64(-1))
-    } else {
-        mag
-    }
+    bits_to_f64(xaire_uwrap(u64, 64))
 }
 
-/// Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent.
-pub fn xaire_f64_scale_step(ax: f64, e: i64, lo: f64, hi: f64) -> (f64, i64) {
-    if (ax < lo) {
-        xaire_f64_scale_step((ax * f64(2)), (e - 1), lo, hi)
-    } else if (!(ax < hi)) {
-        xaire_f64_scale_step((ax / f64(2)), (e + 1), lo, hi)
-    } else {
-        cons(ax, e)
-    }
+/// Returns its argument with no static type, so the bit pattern below stays untyped like the field arithmetic its
+/// callers do on it (each extracts fixnum-sized fields from the 64-bit word).
+// local
+fn xaire_untyped(v: Val) -> Val {
+    v
 }
 
-/// Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0).
+/// Encodes an f64 into its exact unsigned 64-bit IEEE-754 bit pattern (signed zeros and NaN payloads included).
 pub fn xaire_f64_to_bits(x: f64) -> Val {
-    if al_truthy(&(xaire_f64_nan_p(x))) {
-        9221120237041090560
-    } else if (x == xaire_f64_inf()) {
-        9218868437227405312
-    } else if (x == xaire_f64_ninf()) {
-        18442240474082181120i128
-    } else if (x == f64(0)) {
-        if al_truthy(&(xaire_f64_neg_zero_p(x))) {
-            xaire_i64_half()
-        } else {
-            0
-        }
-    } else {
-        let sign = (if (x < f64(0)) { 1 } else { 0 });
-        let ax = (if (sign == 1) { (x * f64(-1)) } else { x });
-        let p52 = 4503599627370496;
-        let min_norm = xaire_f64_ldexp(f64(1), -1022);
-        let sign_bit = (sign * xaire_i64_half());
-        if (ax < min_norm) {
-            let frac = f64_to_int(xaire_f64_ldexp(ax, 1074));
-            (sign_bit + frac)
-        } else {
-            let lo = f64(p52);
-            let hi = f64((p52 * 2));
-            let sc = xaire_f64_scale_step(ax, 1075, lo, hi);
-            let mant = f64_to_int(head(sc));
-            let exp = tail(sc);
-            let frac = (mant - p52);
-            (sign_bit + ((exp * p52) + frac))
-        }
-    }
+    xaire_untyped(f64_to_bits(x))
 }
 
 /// Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 26 effectful]
 # effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1059,85 +1059,148 @@ def xat_check_p16a(cli_bin, comp, td):
                 xat_bind_err(
                     es(_g, _ab, out, _err),
                     xat_run_env_stats(bp2, ["--call", "p16a-fbip-bench"], "Phase16A FBIP alloc"),
-                    (("Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " + str(_ab)) if ((_ab < 0) or (_ab >= 32768)) else xat_check_cli_rejects_loop(
-                        cli_bin,
-                        comp,
-                        td,
-                        [
+                    (("Phase16A expected low FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " + str(_ab)) if ((_ab < 0) or (_ab >= 32768)) else al_or(
+                        xat_check_cli_rejects_loop(
+                            cli_bin,
+                            comp,
+                            td,
                             [
-                                "p16a_rej_alias",
-                                "(def f ((v !vec)) (vec v v))\n",
-                                None,
-                                ["Uniqueness error", "aliased/double use"],
-                                "Phase16A-rej-double-use"
-                            ],
-                            [
-                                "p16a_rej_uac",
-                                "(def f ((v !vec)) (let ((w (put v 0 9))) (at v 0)))\n",
-                                None,
-                                ["Uniqueness error", "use after consume"],
-                                "Phase16A-rej-use-after-consume"
-                            ],
-                            [
-                                "p16a_rej_cap",
-                                "(def f ((v !vec)) (lambda () (at v 0)))\n",
-                                None,
-                                ["Uniqueness error", "cannot capture unique variable"],
-                                "Phase16A-rej-closure-capture"
-                            ],
-                            [
-                                "p16a_rej_branch",
-                                "(def f ((v !vec) c) (let ((w (if c (put v 0 1) 0))) (put v 0 2)))\n",
-                                None,
-                                ["Uniqueness error"],
-                                "Phase16A-rej-branch-consume"
-                            ],
-                            [
-                                "p16a_rej_shared",
-                                "(def tk ((v !vec)) -> i64 (at v 0))\n(def f () (let ((s (vec 1 2))) (tk s)))\n",
-                                None,
-                                ["Uniqueness error", "non-unique value"],
-                                "Phase16A-rej-shared-arg"
-                            ],
-                            [
-                                "p16a_rej_badt",
-                                "(def f ((x !i64)) x)\n",
-                                None,
-                                ["Uniqueness annotation !"],
-                                "Phase16A-rej-invalid-type"
-                            ],
-                            [
-                                "p16a_rej_or",
-                                "(def f ((v !vec)) (let ((w (or v nil))) (put v 0 999)))\n",
-                                None,
-                                ["Uniqueness error"],
-                                "Phase16A-rej-or-borrow"
-                            ],
-                            [
-                                "p16a_rej_funcall",
-                                "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (let ((s (vec 1 2)) (g mut-u)) (funcall g s)))\n",
-                                None,
-                                ["Uniqueness error"],
-                                "Phase16A-rej-funcall"
-                            ],
-                            [
-                                "p16a_rej_apply",
-                                "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (apply mut-u (list (vec 1 2))))\n",
-                                None,
-                                ["Uniqueness error"],
-                                "Phase16A-rej-apply"
-                            ],
-                            [
-                                "p16a_rej_lam",
-                                "(def f () (lambda ((v !vec)) (at v 0)))\n",
-                                None,
-                                ["not supported in lambda/bind"],
-                                "Phase16A-rej-lambda-uniq"
+                                [
+                                    "p16a_rej_alias",
+                                    "(def f ((v !vec)) (vec v v))\n",
+                                    None,
+                                    ["Uniqueness error", "aliased/double use"],
+                                    "Phase16A-rej-double-use"
+                                ],
+                                [
+                                    "p16a_rej_uac",
+                                    "(def f ((v !vec)) (let ((w (put v 0 9))) (at v 0)))\n",
+                                    None,
+                                    ["Uniqueness error", "use after consume"],
+                                    "Phase16A-rej-use-after-consume"
+                                ],
+                                [
+                                    "p16a_rej_cap",
+                                    "(def f ((v !vec)) (lambda () (at v 0)))\n",
+                                    None,
+                                    ["Uniqueness error", "cannot capture unique variable"],
+                                    "Phase16A-rej-closure-capture"
+                                ],
+                                [
+                                    "p16a_rej_branch",
+                                    "(def f ((v !vec) c) (let ((w (if c (put v 0 1) 0))) (put v 0 2)))\n",
+                                    None,
+                                    ["Uniqueness error"],
+                                    "Phase16A-rej-branch-consume"
+                                ],
+                                [
+                                    "p16a_rej_shared",
+                                    "(def tk ((v !vec)) -> i64 (at v 0))\n(def f () (let ((s (vec 1 2))) (tk s)))\n",
+                                    None,
+                                    ["Uniqueness error", "non-unique value"],
+                                    "Phase16A-rej-shared-arg"
+                                ],
+                                [
+                                    "p16a_rej_badt",
+                                    "(def f ((x !i64)) x)\n",
+                                    None,
+                                    ["Uniqueness annotation !"],
+                                    "Phase16A-rej-invalid-type"
+                                ],
+                                [
+                                    "p16a_rej_or",
+                                    "(def f ((v !vec)) (let ((w (or v nil))) (put v 0 999)))\n",
+                                    None,
+                                    ["Uniqueness error"],
+                                    "Phase16A-rej-or-borrow"
+                                ],
+                                [
+                                    "p16a_rej_funcall",
+                                    "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (let ((s (vec 1 2)) (g mut-u)) (funcall g s)))\n",
+                                    None,
+                                    ["Uniqueness error"],
+                                    "Phase16A-rej-funcall"
+                                ],
+                                [
+                                    "p16a_rej_apply",
+                                    "(def mut-u ((v !vec)) -> !vec (put v 0 999))\n(def f () (apply mut-u (list (vec 1 2))))\n",
+                                    None,
+                                    ["Uniqueness error"],
+                                    "Phase16A-rej-apply"
+                                ],
+                                [
+                                    "p16a_rej_lam",
+                                    "(def f () (lambda ((v !vec)) (at v 0)))\n",
+                                    None,
+                                    ["not supported in lambda/bind"],
+                                    "Phase16A-rej-lambda-uniq"
+                                ]
                             ]
-                        ]
+                        ),
+                        lambda: xat_check_p16a_mac(cli_bin, comp, td)
                     ))
                 )
         )(xat_path_join(td, "p16a_uniq_o2_elf"))
+    )
+
+# Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the exp.flac_frame shape), a loop over
+# the module's hand-written `-> !i64-vec` helper; resolved at its expansion site, the helper updates in place.
+def xat_p16a_mac_src():
+    return string_join(
+        [
+            "(module p16m",
+            "  (export p16m-bench)",
+            "  (def- p16m-bump ((v !i64-vec) (i i64)) -> !i64-vec (put v i (fx+ (at v i) 1)))",
+            "  (def- p16m-arms () -> (list any)",
+            "    (list '((fx>= i n) v) '(t (p16m-loop (p16m-bump v (fxand i 63)) (fx+ i 1) n))))",
+            "  (defmacro p16m-def-loop ()",
+            "    (list 'def- 'p16m-loop '((v !i64-vec) (i i64) (n i64)) '-> '!i64-vec (cons 'cond (p16m-arms))))",
+            "  (p16m-def-loop)",
+            "  (def p16m-bench () -> i64 (i64-vec-sum (p16m-loop (i64-vec-make 64 0) 0 1024))))",
+            "(import p16m :as pm)",
+            "(def p16m-run () -> i64 (pm/p16m-bench))"
+        ],
+        "\n"
+    )
+
+# Phase 17A macro check: -O1/-O2 parity of the macro fixture, low ALLOC_BYTES (< 32 KiB over its 1024 in-place
+# updates) and the static rejection of a macro-generated second use of a consumed unique vector.
+# !caps: (!io !fs !exec)
+def xat_check_p16a_mac(cli_bin, comp, td):
+    return xat_bind_err(
+        ep(gc),
+        xat_p14_check_parity(
+            comp,
+            td,
+            "p16a_mac",
+            xat_p16a_mac_src(),
+            "p16m-run",
+            "1024",
+            True,
+            "Phase16A-macro-uniq"
+        ),
+        xat_bind_err(
+            es(_g, ab, out, _err),
+            xat_run_env_stats(xat_path_join(td, "p16a_mac_o2_elf"), ["--call", "p16m-run"], "Phase16A macro FBIP alloc"),
+            (
+                ("Phase16A expected low macro-generated FBIP ALLOC_BYTES (< 32768) across 1024 updates, got " + str(ab))
+                if ((ab < 0) or (ab >= 32768))
+                else xat_check_cli_rejects_loop(
+                    cli_bin,
+                    comp,
+                    td,
+                    [
+                        [
+                            "p16a_rej_mac",
+                            ("(module p16r (export run)\n" + "  (def- bump ((v !i64-vec) (i i64)) -> !i64-vec (put v i (fx+ (at v i) 1)))\n" + "  (defmacro gen () (list 'def- 'twice '((v !i64-vec)) '-> '!i64-vec '(let ((w (bump v 0))) (bump v 1))))\n" + "  (gen)\n" + "  (def run () -> i64 (i64-vec-ref (twice (i64-vec-make 4 0)) 0)))\n"),
+                            None,
+                            ["Uniqueness error", "aliased/double use"],
+                            "Phase16A-rej-macro-double-use"
+                        ]
+                    ]
+                )
+            )
+        )
     )
 
 # Return the Phase 17B `with-arena` fixture (200-iter bump reset, 280-round GC64K evacuation, depth 64/65, catch-return 1709/1710, weak-sym intern).
@@ -2961,7 +3024,7 @@ def xat_run_phase17(cfg, td):
         lambda: xat_pass(
             t0,
             "Phase 17",
-            ("!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" + "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" + "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
+            ("!unique(7 types+FBIP+10 rejects+macro-gen FBIP/reject+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+" + "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+" + "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg)+xao-shape-preservation(module/macro/alias params+binders+fields, dotted ret; cli --xao-cache) OK")
         )
     )
 

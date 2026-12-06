@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 47 effectful]
-// effects: sys-exec=25
+// [Alien pure view (go) | 72 fns, 0 structs | 57 effectful]
+// effects: sys-exec=28
 package alien
 
 // Alien semantics helpers used below
@@ -516,6 +516,136 @@ func xarSourcesStillMatchP(key string, opts XarOpts, toolFp string, scriptPath s
 		alEqual(xarComputeCacheKey(opts, toolFp, alVecGetOr(alTail(dr), 0, ""), alVecGetOr(alTail(dr), 1, nil)), key))
 }
 
+// Push the path of each resolved module file onto acc.
+// local
+func xarStampModPaths(mods []XarVecres, acc XarStrlist) XarStrlist {
+	if (mods == nil) {
+		return acc
+	} else {
+		return xarStampModPaths(alTail(mods), alCons(alVecGetOr(alHead(mods), 1, ""), acc))
+	}
+}
+
+// Kernel identity stamps (dev, inode, size, and mtime and ctime in ns) of every file a compile reads, the script and
+// each transitively resolved module, or nil when the sources or their metadata cannot be read. Any write updates
+// ctime, which no user call can set back (a rename-over save also changes the inode), so equal stamps before and
+// after a compile prove no source changed in between, even an edit undone before the content re-hash (an A-B-A edit
+// that a content check alone would miss): such a compile is retried on the new sources. Directories are not stamped:
+// unrelated files coming and going in a busy script directory such as /tmp must not force recompiles.
+// local
+// !caps: (!fs-ro !exec !try)
+func xarSourceStamps(scriptPath string, libDir any) any {
+	dr := xarCollectScriptDeps(scriptPath, libDir)
+	if (!alTruthy(alHead(dr))) {
+		return nil
+	} else {
+		sr := xarStatBatch(true, xarStampModPaths(alVecGetOr(alTail(dr), 1, nil), []any{scriptPath}))
+		if alTruthy(alHead(sr)) {
+			return xarStampFps(alTail(sr), nil)
+		} else {
+			return nil
+		}
+	}
+}
+
+// The fingerprint field of each stat record, in order.
+// local
+func xarStampFps(recs any, acc XarStrlist) XarStrlist {
+	if (recs == nil) {
+		return reverse(acc)
+	} else {
+		return xarStampFps(alTail(recs), alCons(alAt(alHead(recs), 3), acc))
+	}
+}
+
+// Create directory `dir` below a private staging directory unless it already exists; true when it is a directory.
+// local
+// !caps: (!fs !try)
+func xarSnapMkdir(dir string) bool {
+	return (alTruthy(xarDirStatP(xarTryLstat(dir))) ||
+		alTruthy(func() any {
+			_r := xaTry(
+				func() any {
+					return sysMkdir(dir)
+				},
+			)
+			return xarDirStatP(xarTryLstat(dir))
+		}()))
+}
+
+// Write the source bytes `txt` to the new mode-0600 file `path`; true on success.
+// local
+// !caps: (!fs !try)
+func xarSnapWrite(path string, txt string) bool {
+	return alEq(alVecGetOr(xaTry(
+		func() any {
+			return bytesWriteFile(txt, path, 384)
+		},
+	), 0, alSym("err")), alSym("ok"))
+}
+
+// Snapshot path of the module with name segments `segs` below `dir` (`a.b.c` -> dir/a/b/c.aln), creating its
+// directories; nil when one cannot be created.
+// local
+// !caps: (!fs !try)
+func xarSnapModPath(dir string, segs XarStrlist) any {
+	if (segs == nil) {
+		return nil
+	} else if (alTail(segs) == nil) {
+		return xarPathJoin(dir, alCat(alHead(segs), ".aln"))
+	} else {
+		sub := xarPathJoin(dir, alHead(segs))
+		if alTruthy(xarSnapMkdir(sub)) {
+			return xarSnapModPath(sub, alTail(segs))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Write each resolved module's bytes at its module path below `root`; nil, or the error.
+// local
+// !caps: (!fs !try)
+func xarSnapWriteMods(root string, mods []XarVecres) any {
+	if (mods == nil) {
+		return nil
+	} else {
+		name := alVecGetOr(alHead(mods), 0, "")
+		path := xarSnapModPath(root, xarSplitModSegs(name))
+		if (path == nil) {
+			return alCat("cannot stage module ", name)
+		} else if (!(alTruthy(xarSnapWrite(path, alVecGetOr(alHead(mods), 2, ""))))) {
+			return alCat("cannot stage module file ", path)
+		} else {
+			return xarSnapWriteMods(root, alTail(mods))
+		}
+	}
+}
+
+// Write the compile snapshot into stage-dir/src: the script bytes `src` as `0-entry.aln` (a name no module path
+// segment can take) and each resolved module (`mods`) at its module path, the exact bytes the cache key hashes. The
+// compiler then resolves every import inside this private directory first, so no symlink retarget, module created in
+// the script's directory (shadowing a --lib-dir module) or edit of a user file can change what it compiles. Returns
+// (t . entry-path) or (nil . error).
+// local
+// !caps: (!fs !try)
+func xarWriteSnapshot(stageDir string, src string, mods []XarVecres) XarResult {
+	root := xarPathJoin(stageDir, "src")
+	if (!alTruthy(xarSnapMkdir(root))) {
+		return alCons(nil, alCat("cannot create compile snapshot directory ", root))
+	} else {
+		err := xarSnapWriteMods(root, mods)
+		entry := xarPathJoin(root, "0-entry.aln")
+		if (!(err == nil)) {
+			return alCons(nil, err)
+		} else if (!(alTruthy(xarSnapWrite(entry, src)))) {
+			return alCons(nil, alCat("cannot stage script file ", entry))
+		} else {
+			return alCons(true, entry)
+		}
+	}
+}
+
 // True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
 // local
 func xarStaleTempNameP(name string) bool {
@@ -573,10 +703,13 @@ func xarSweepStaleTemps(cacheDir string, stageDir string) any {
 	}
 }
 
-// Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional
-// hint; returns #(changed) without publishing when a source changed while compiling, so the caller re-hashes and retries.
+// Compile a snapshot of exactly the script and module bytes `key` hashes (`src`, `mods`, see xar-write-snapshot) into a
+// private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint, so the binary
+// cached under `key` is always built from the sources `key` names. Returns #(changed) without publishing when a user
+// source changed while compiling (its content no longer hashes to key, or its stamps moved or could not be read, see
+// xar-source-stamps), so the caller re-hashes and compiles the new sources.
 // !caps: (!fs !exec !try)
-func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, compiler string, libDir any, opts XarOpts, scriptPath string, toolFp string) XarVecres {
+func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, compiler string, libDir any, opts XarOpts, scriptPath string, toolFp string, src string, mods []XarVecres) XarVecres {
 	return xarLetOkWith(
 		e([]any{alSym("sys-err"), e}),
 		(stageDir(xarMktempDirIn(cacheDir, ".tmp.stage")))(),
@@ -586,11 +719,15 @@ func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, 
 			stagedSha := xarPathJoin(stageDir, "script.sha256")
 			entry := xarPathJoin(cacheDir, alCat("script-", key))
 			sidecar := alCat(entry, ".sha256")
-			cres := xarCompileToBin(cli, compiler, libDir, opts, scriptPath, stagedBin)
+			stamps := xarSourceStamps(scriptPath, libDir)
+			snap := xarWriteSnapshot(stageDir, src, mods)
+			cres := func() any { if alTruthy(alHead(snap)) { return xarCompileToBin(cli, compiler, libDir, opts, alTail(snap), stagedBin) }; return []any{alSym("sys-err"), alTail(snap)} }()
 			if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
 				xarRmTempDir(stageDir)
 				return cres
-			} else if (!(alTruthy(xarSourcesStillMatchP(key, opts, toolFp, scriptPath, libDir)))) {
+			} else if (!((!(stamps == nil)) &&
+				alTruthy(xarSourcesStillMatchP(key, opts, toolFp, scriptPath, libDir)) &&
+				alEqual(xarSourceStamps(scriptPath, libDir), stamps))) {
 				xarRmTempDir(stageDir)
 				return []any{alSym("changed"), nil}
 			} else {
@@ -1009,7 +1146,19 @@ func xarRunCachedTry(opts XarOpts, cli string, compiler string, libDir any, repo
 							if (!(diag == nil)) {
 								return xarErr(diag, 1)
 							} else {
-								sres := xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath, toolFp)
+								sres := xarCacheCompileStore(
+									cacheDir,
+									key,
+									hkey,
+									cli,
+									compiler,
+									libDir,
+									opts,
+									scriptPath,
+									toolFp,
+									src,
+									mods,
+								)
 								if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("ok")) {
 									binPath := alVecGetOr(sres, 1, "")
 									if alTruthy(buildOnly) {
@@ -1704,6 +1853,183 @@ func xarStRunEntryChecks(cli string, base XarStrlist, work string, st0 []int64) 
 	return st26
 }
 
+// Run self-test checks 27 and 28: an edit to only a transitively imported --lib-dir module (same size, mtime put back) is
+// seen at once by a run, by --build-only and by the built binary; and a module edited and restored while the compiler
+// runs (an A-B-A edit whose content re-hash matches; only its ctime moves) never caches the binary of the transient
+// content under the restored content's key.
+// local
+// !caps: (!io !fs !exec !try)
+func xarStRunLibcacheChecks(cli string, base XarStrlist, work string, st0 []int64) []int64 {
+	lcDir := xarPathJoin(work, "libcache")
+	lcLib := xarPathJoin(lcDir, "lib")
+	lcCache := xarPathJoin(lcDir, "cache")
+	lcScript := xarPathJoin(lcDir, "app.aln")
+	lcLeaf := xarPathJoin(xarPathJoin(lcLib, "ab"), "leaf.aln")
+	_md := func() any {
+		sysMkdir(lcDir)
+		sysMkdir(lcLib)
+		return sysMkdir(xarPathJoin(lcLib, "ab"))
+	}()
+	_wl := writeFile(lcLeaf, "(module ab.leaf\n  (export leaf)\n  (def leaf () 1))\n")
+	_wm := writeFile(
+		xarPathJoin(lcLib, "ab.aln"),
+		"(module ab\n  (export ab-val)\n  (import ab.leaf)\n  (def ab-val () (+ (leaf) 40)))\n",
+	)
+	_ws := writeFile(
+		lcScript,
+		"(import ab)\n(def xa-cli-main () !io\n  (print (cat \"ab=\" (str (ab-val))))\n  0)\n",
+	)
+	lcArgs := []any{"--lib-dir", lcLib, "--cache-dir", lcCache}
+	r27a := xarStExec(append(base, append(lcArgs, []any{lcScript})))
+	r27e := xarStExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			alCat("set -eu; f=\"$1\"; cp -p -- \"$f\" \"$f.ref\"; ", "printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 2))' > \"$f\"; ", "touch -r \"$f.ref\" -- \"$f\"; rm -f -- \"$f.ref\""),
+			"_",
+			lcLeaf,
+		},
+	)
+	r27b := xarStExec(append(base, append(lcArgs, []any{lcScript})))
+	b27 := xarStExec(append(base, append(lcArgs, []any{"--build-only", lcScript})))
+	d27 := func() any { if alTruthy(xarMRc0(b27)) { return xarStExec([]any{xarMOut1(b27)}) }; return []any{1, "", "", 0} }()
+	ok27 := alAnd(
+		xarMOkOut(r27a, "ab=41\n"),
+		func() any {
+			return alAnd(
+				xarMRc0(r27e),
+				func() any {
+					return alAnd(xarMOkOut(r27b, "ab=42\n"), func() any { return xarMOkOut(d27, "ab=42\n") })
+				},
+			)
+		},
+	)
+	st27 := xarStRecord(
+		ok27,
+		"edit to only an imported --lib-dir module is seen by run, --build-only and its binary",
+		func() any { if alTruthy(ok27) { return "same-size leaf edit with mtime restored recompiled" }; return alCat("run1=", xarMOut1(r27a), " edit=", xarMRcStr(r27e), " run2=", xarMOut1(r27b), " built=", xarMOut1(d27), " ", alVecGetOr(r27b, 2, "")) }(),
+		st0,
+	)
+	abCli := xarPathJoin(lcDir, "abacli")
+	_wc := writeFile(
+		abCli,
+		alCat("#!/bin/sh\n", "if [ ! -e \"$XAR_AB_DIR/marker\" ]; then : > \"$XAR_AB_DIR/marker\"; f=\"$XAR_AB_LEAF\"; ", "cp -p -- \"$f\" \"$f.keep\"; ", "printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 7))' > \"$f\"; ", "\"$XAR_AB_CLI\" \"$@\"; rc=$?; cp -p -- \"$f.keep\" \"$f\"; rm -f -- \"$f.keep\"; exit $rc; fi\n", "exec \"$XAR_AB_CLI\" \"$@\"\n"),
+	)
+	_cc := sysExec([]any{"chmod", "--", "755", abCli}, "")
+	abEnv := []any{
+		"/usr/bin/env",
+		alCat("XAR_AB_DIR=", lcDir),
+		alCat("XAR_AB_LEAF=", lcLeaf),
+		alCat("XAR_AB_CLI=", cli),
+	}
+	abArgs := []any{"--cli", abCli, "--lib-dir", lcLib, "--cache-dir", xarPathJoin(lcDir, "abacache")}
+	r28a := xarStExec(append(abEnv, append(base, append(abArgs, []any{lcScript}))))
+	r28b := xarStExec(append(abEnv, append(base, append(abArgs, []any{lcScript}))))
+	b28 := xarStExec(append(abEnv, append(base, append(abArgs, []any{"--build-only", lcScript}))))
+	d28 := func() any { if alTruthy(xarMRc0(b28)) { return xarStExec([]any{xarMOut1(b28)}) }; return []any{1, "", "", 0} }()
+	ok28 := alAnd(
+		xarMOkOut(r28a, "ab=42\n"),
+		func() any {
+			return alAnd(xarMOkOut(r28b, "ab=42\n"), func() any { return xarMOkOut(d28, "ab=42\n") })
+		},
+	)
+	return xarStRecord(
+		ok28,
+		"module edited and restored mid-compile (A-B-A, same content hash) is never cached stale",
+		func() any { if alTruthy(ok28) { return "ctime stamp mismatch re-hashed & recompiled the restored source" }; return alCat("run1=", xarMOut1(r28a), " run2=", xarMOut1(r28b), " built=", xarMOut1(d28), " ", alVecGetOr(r28a, 2, "")) }(),
+		st27,
+	)
+}
+
+// Write an executable wrapper CLI that runs the shell fragments `once-pre` before and `once-post` after the first real
+// compile only (with $D the case directory), then delegates every later compile unchanged to $XAR_SN_CLI.
+// local
+// !caps: (!fs !exec)
+func xarStWriteOnceCli(path string, oncePre string, oncePost string) any {
+	_w := writeFile(
+		path,
+		alCat("#!/bin/sh\n", "D=\"$XAR_SN_DIR\"\n", "if [ ! -e \"$D/marker\" ]; then : > \"$D/marker\"; ", oncePre, " \"$XAR_SN_CLI\" \"$@\"; rc=$?; ", oncePost, " exit $rc; fi\n", "exec \"$XAR_SN_CLI\" \"$@\"\n"),
+	)
+	return sysExec([]any{"chmod", "--", "755", path}, "")
+}
+
+// Run one snapshot case with wrapper `wcli` (run, run again, --build-only and the built binary), true when every run
+// prints `want`; `detail` collects the outputs for the failure report.
+// local
+// !caps: (!io !fs !exec !try)
+func xarStSnapCase(cli string, base XarStrlist, dir string, wcli string, extra XarStrlist, script string, want string) any {
+	env := []any{"/usr/bin/env", alCat("XAR_SN_DIR=", dir), alCat("XAR_SN_CLI=", cli)}
+	args := append([]any{"--cli", wcli, "--cache-dir", xarPathJoin(dir, "cache")}, extra)
+	r1 := xarStExec(append(env, append(base, append(args, []any{script}))))
+	r2 := xarStExec(append(env, append(base, append(args, []any{script}))))
+	b := xarStExec(append(env, append(base, append(args, []any{"--build-only", script}))))
+	d := func() any { if alTruthy(xarMRc0(b)) { return xarStExec([]any{xarMOut1(b)}) }; return []any{1, "", "", 0} }()
+	return alCons(alAnd(
+		xarMOkOut(r1, want),
+		func() any {
+			return alAnd(xarMOkOut(r2, want), func() any { return xarMOkOut(d, want) })
+		},
+	), alCat("run1=", xarMOut1(r1), " run2=", xarMOut1(r2), " built=", xarMOut1(d), " ", alVecGetOr(r1, 2, "")))
+}
+
+// Run self-test checks 29 and 30: the binary cached under a key is built from exactly the sources the key hashes, even
+// when, during the first compile only, the symlinked script is retargeted to another file and back (#29) or a module
+// shadowing the --lib-dir one appears in the script's directory and is removed again (#30).
+// local
+// !caps: (!io !fs !exec !try)
+func xarStRunSnapshotChecks(cli string, base XarStrlist, work string, st0 []int64) []int64 {
+	slDir := xarPathJoin(work, "snaplink")
+	shDir := xarPathJoin(work, "snapshadow")
+	shLib := xarPathJoin(shDir, "lib")
+	_md := func() any {
+		sysMkdir(slDir)
+		sysMkdir(shDir)
+		sysMkdir(shLib)
+		return sysMkdir(xarPathJoin(shLib, "ab"))
+	}()
+	_w1 := writeFile(xarPathJoin(slDir, "s1.aln"), "(def xa-cli-main () !io\n  (print \"S1\")\n  0)\n")
+	_w2 := writeFile(xarPathJoin(slDir, "s2.aln"), "(def xa-cli-main () !io\n  (print \"S2\")\n  0)\n")
+	_ln := sysExec([]any{"ln", "-s", "--", "s1.aln", xarPathJoin(slDir, "app.aln")}, "")
+	slCli := xarPathJoin(slDir, "swapcli")
+	_c1 := xarStWriteOnceCli(slCli, "ln -sfn s2.aln \"$D/app.aln\";", "ln -sfn s1.aln \"$D/app.aln\";")
+	r29 := xarStSnapCase(cli, base, slDir, slCli, nil, xarPathJoin(slDir, "app.aln"), "S1\n")
+	st29 := xarStRecord(
+		alHead(r29),
+		"script symlink retargeted and restored mid-compile never caches the other file",
+		func() any { if alTruthy(alHead(r29)) { return "compiled the hashed snapshot of the symlink target" }; return alTail(r29) }(),
+		st0,
+	)
+	_wl := writeFile(
+		xarPathJoin(xarPathJoin(shLib, "ab"), "leaf.aln"),
+		"(module ab.leaf\n  (export leaf)\n  (def leaf () 10))\n",
+	)
+	_ws := writeFile(
+		xarPathJoin(shDir, "app.aln"),
+		"(import ab.leaf)\n(def xa-cli-main () !io\n  (print (str (leaf)))\n  0)\n",
+	)
+	shCli := xarPathJoin(shDir, "shadowcli")
+	_c2 := xarStWriteOnceCli(
+		shCli,
+		"mkdir -p -- \"$D/ab\"; printf '%s\\n' '(module ab.leaf' '  (export leaf)' '  (def leaf () 99))' > \"$D/ab/leaf.aln\";",
+		"rm -rf -- \"$D/ab\";",
+	)
+	r30 := xarStSnapCase(
+		cli,
+		base,
+		shDir,
+		shCli,
+		[]any{"--lib-dir", shLib},
+		xarPathJoin(shDir, "app.aln"),
+		"10\n",
+	)
+	return xarStRecord(
+		alHead(r30),
+		"module shadowing a --lib-dir module in the script directory mid-compile never caches it",
+		func() any { if alTruthy(alHead(r30)) { return "compiled the hashed --lib-dir module snapshot" }; return alTail(r30) }(),
+		st29,
+	)
+}
+
 // Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 // !caps: (!io !fs !exec !try)
 func xarStRunSafetyAndSpeed(base XarStrlist, work string, cacheDir string, st0 []int64) []int64 {
@@ -2252,7 +2578,7 @@ func xarStRunTypecheckChecks(base XarStrlist, work string, cacheDir string, tmpR
 	)
 }
 
-// Execute the 26-check built-in self-test suite in an isolated temporary workspace.
+// Execute the 30-check built-in self-test suite in an isolated temporary workspace.
 // !caps: (!io !fs !exec !try)
 func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int64 {
 	return xarLetOkWith(
@@ -2355,7 +2681,12 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				xarPathJoin(work, "fast_hello.aln"),
 				st15s,
 			)
-			stFinal := xarStRunEntryChecks(cliAbs, base, work, st23)
+			stFinal := xarStRunSnapshotChecks(
+				cliAbs,
+				base,
+				work,
+				xarStRunLibcacheChecks(cliAbs, base, work, xarStRunEntryChecks(cliAbs, base, work, st23)),
+			)
 			xarRmTempDir(work)
 			print(alCat("alien-run self-test: ", alStr(alVecGetOr(stFinal, 0, 0)), " passed, ", alStr(alVecGetOr(stFinal, 1, 1)), " failed"))
 			if (alVecGetOr(stFinal, 1, 1) == 0) {

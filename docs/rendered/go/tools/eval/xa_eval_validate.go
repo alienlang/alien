@@ -2761,7 +2761,7 @@ func xaeMacExpExpr(expr any, mmap any, lex any, step any, mid any, tot any, menv
 				} else {
 					ex, gm2 := xaeMacApply(alGet(mmap, hn), args, mid, menv, alTail(tot))
 					return xaeMacExpExpr(
-						ex,
+						xaeMresOut(ex, alGet(mmap, hn), lex),
 						mmap,
 						lex,
 						alWrap((step + 1)),
@@ -2778,9 +2778,10 @@ func xaeMacExpExpr(expr any, mmap any, lex any, step any, mid any, tot any, menv
 	}
 }
 
-// Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits.
+// Repeatedly expands a top-level macro call until its head is no longer a macro, enforcing depth/count limits; each
+// output of a macro of the module the call sits in resolves against `lex` (xae-mres-out).
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacExpTopMac(f any, mmap any, step any, mid any, tot any, menv any) (any, any, any) {
+func xaeMacExpTopMac(f any, mmap any, step any, mid any, tot any, menv any, lex any) (any, any, any) {
 	if (pairp(f) && symbolp(alHead(f)) && alHas(mmap, stringDowncase(alStr(alHead(f))))) {
 		hn := stringDowncase(alStr(alHead(f)))
 		if (!alTruthy(xaeProperListP(f))) {
@@ -2792,12 +2793,13 @@ func xaeMacExpTopMac(f any, mmap any, step any, mid any, tot any, menv any) (any
 		} else {
 			ex, gm2 := xaeMacApply(alGet(mmap, hn), alTail(f), mid, menv, alTail(tot))
 			return xaeMacExpTopMac(
-				ex,
+				xaeMresOut(ex, alGet(mmap, hn), lex),
 				mmap,
 				alWrap((step + 1)),
 				(mid + 1),
 				alCons(alWrap((alHead(tot) + 1)), gm2),
 				menv,
+				lex,
 			)
 		}
 	} else {
@@ -2876,23 +2878,25 @@ func xaeMacRetRefinementP(rawret any) bool {
 // leaving any other member for the impl validation to reject, as the compiler expands an impl method once Pass A
 // has lowered it to an ordinary definition.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacExpImplMembers(ms any, mmap any, mid any, tot any, menv any, acc any) (any, any, any) {
+func xaeMacExpImplMembers(ms any, mmap any, mid any, tot any, menv any, acc any, own any, cmap any) (any, any, any) {
 	if (!pairp(ms)) {
 		return reverse(acc), mid, tot
 	} else {
 		m := alHead(ms)
 		if (pairp(m) && alTruthy(xaeImplDefHeadP(alHead(m)))) {
-			out, m1, t1 := xaeMacExpTopLoop([]any{m}, mmap, mid, tot, menv, nil)
-			return xaeMacExpImplMembers(alTail(ms), mmap, m1, t1, menv, xaeRevAppend(out, acc))
+			out, m1, t1 := xaeMacExpTopLoop([]any{m}, mmap, mid, tot, menv, nil, own, cmap)
+			return xaeMacExpImplMembers(alTail(ms), mmap, m1, t1, menv, xaeRevAppend(out, acc), own, cmap)
 		} else {
-			return xaeMacExpImplMembers(alTail(ms), mmap, mid, tot, menv, alCons(m, acc))
+			return xaeMacExpImplMembers(alTail(ms), mmap, mid, tot, menv, alCons(m, acc), own, cmap)
 		}
 	}
 }
 
 // Expands top-level forms (splicing progn outputs, rejecting emitted modules and imports, and expanding defs/laws).
+// `own` names the module whose `__xa_mod_top` form is being expanded (nil elsewhere) and `cmap` is the wave's
+// resolution candidate map (xae-mres-cands): together they seed the module context of each definition and expression.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (any, any, any) {
+func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any, own any, cmap any) (any, any, any) {
 	if (todo == nil) {
 		return reverse(acc), mid, tot
 	} else {
@@ -2908,7 +2912,7 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				if (pairp(alTail(f)) &&
 					symbolp(alHead(alTail(f))) &&
 					alHas(mmap, stringDowncase(alStr(alHead(alTail(f)))))) {
-					return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, acc)
+					return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, acc, own, cmap)
 				} else if (alTruthy(xaeMacUsesAny([]any{f}, mmap)) && (xaeProperListLenLoop(f, 0) >= 4)) {
 					mlex := xaeMacBindPs(nth(2, f), map[any]any{})
 					nb, m1, t1 := xaeMacExpList(alTail(alTail(alTail(f))), mmap, mlex, mid, tot, menv, nil)
@@ -2919,27 +2923,29 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 						t1,
 						menv,
 						alCons(alCons(alHead(f), alCons(alHead(alTail(f)), alCons(nth(2, f), nb))), acc),
+						own,
+						cmap,
 					)
 				} else {
-					return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
+					return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc), own, cmap)
 				}
 			} else if alHas(mmap, hn) {
-				ef, m1, t1 := xaeMacExpTopMac(f, mmap, 0, mid, tot, menv)
+				ef, m1, t1 := xaeMacExpTopMac(f, mmap, 0, mid, tot, menv, xaeMresCtx(own, cmap))
 				if (pairp(ef) &&
 					symbolp(alHead(ef)) &&
 					alEqual(stringDowncase(alStr(alHead(ef))), "progn") &&
 					alTruthy(xaeProperListP(ef))) {
-					return xaeMacExpTopLoop(append(alTail(ef), rem), mmap, m1, t1, menv, acc)
+					return xaeMacExpTopLoop(append(alTail(ef), rem), mmap, m1, t1, menv, acc, own, cmap)
 				} else {
-					return xaeMacExpTopLoop(alCons(ef, rem), mmap, m1, t1, menv, acc)
+					return xaeMacExpTopLoop(alCons(ef, rem), mmap, m1, t1, menv, acc, own, cmap)
 				}
 			} else if (alEqual(hn, "progn") && alTruthy(xaeProperListP(f))) {
-				return xaeMacExpTopLoop(append(alTail(f), rem), mmap, mid, tot, menv, acc)
+				return xaeMacExpTopLoop(append(alTail(f), rem), mmap, mid, tot, menv, acc, own, cmap)
 			} else if ((alEqual(hn, "impl") || alEqual(hn, "trait")) &&
 				alTruthy(xaeProperListP(f)) &&
 				pairp(alTail(f)) &&
 				alTruthy(xaeMacUsesAny([]any{f}, mmap))) {
-				ms, m1, t1 := xaeMacExpImplMembers(alTail(alTail(f)), mmap, mid, tot, menv, nil)
+				ms, m1, t1 := xaeMacExpImplMembers(alTail(alTail(f)), mmap, mid, tot, menv, nil, own, cmap)
 				return xaeMacExpTopLoop(
 					rem,
 					mmap,
@@ -2947,6 +2953,8 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 					t1,
 					menv,
 					alCons(alCons(alHead(f), alCons(alHead(alTail(f)), ms)), acc),
+					own,
+					cmap,
 				)
 			} else if (alEqual(hn, "struct") ||
 				alEqual(hn, "defstruct") ||
@@ -2957,17 +2965,17 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				alEqual(hn, "export-c") ||
 				alEqual(hn, "trait") ||
 				alEqual(hn, "impl")) {
-				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
+				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc), own, cmap)
 			} else if (!(alTruthy(xaeMacUsesAny([]any{f}, mmap)))) {
-				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
+				return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc), own, cmap)
 			} else if (alEqual(hn, "__xa_mod_top") && (xaeProperListLenLoop(f, 0) == 3)) {
-				own := alHead(alTail(f))
+				own2 := alHead(alTail(f))
 				inn := nth(2, f)
-				eout, m1, t1 := xaeMacExpTopLoop([]any{inn}, mmap, mid, tot, menv, nil)
-				return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, xaeMacWrapMtopOnto(own, eout, acc))
+				eout, m1, t1 := xaeMacExpTopLoop([]any{inn}, mmap, mid, tot, menv, nil, own2, cmap)
+				return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, xaeMacWrapMtopOnto(own2, eout, acc), own, cmap)
 			} else if ((alEqual(hn, "law") || alEqual(hn, "bidi-law") || alEqual(hn, "verify-theorem")) &&
 				(xaeProperListLenLoop(f, 0) == 5)) {
-				lex := xaeMacBindPs(nth(2, f), map[any]any{})
+				lex := xaeMacBindPs(nth(2, f), xaeMresCtx(own, cmap))
 				e1, m1, t1 := xaeMacExpExpr(nth(3, f), mmap, lex, 0, mid, tot, menv)
 				e2, m2, t2 := xaeMacExpExpr(nth(4, f), mmap, lex, 0, m1, t1, menv)
 				return xaeMacExpTopLoop(
@@ -2977,6 +2985,8 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 					t2,
 					menv,
 					alCons([]any{alHead(f), alHead(alTail(f)), nth(2, f), e1, e2}, acc),
+					own,
+					cmap,
 				)
 			} else if ((alEqual(hn, "def") ||
 					alEqual(hn, "defun") ||
@@ -2986,7 +2996,7 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				pairp(alTail(alTail(f))) &&
 				pairp(alTail(alTail(alTail(f))))) {
 				ps := nth(2, f)
-				lex := xaeMacBindPs(ps, map[any]any{})
+				lex := xaeMacBindPs(ps, xaeMresCtx(xaeMresDefMod(own, alHead(alTail(f))), cmap))
 				after := alTail(alTail(alTail(f)))
 				hasRet := (pairp(after) &&
 					symbolp(alHead(after)) &&
@@ -3022,13 +3032,13 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any) (
 				wcap := func() any { if alTruthy(hasCap) { return alCons(alHead(after1), nb) }; return nb }()
 				wret := func() any { if alTruthy(hasRet) { return alCons(alHead(after), alCons(nret, wcap)) }; return wcap }()
 				nf := alCons(alHead(f), alCons(alHead(alTail(f)), alCons(nps, wret)))
-				return xaeMacExpTopLoop(rem, mmap, m2, t2, menv, alCons(nf, acc))
+				return xaeMacExpTopLoop(rem, mmap, m2, t2, menv, alCons(nf, acc), own, cmap)
 			} else {
-				ef, m1, t1 := xaeMacExpExpr(f, mmap, map[any]any{}, 0, mid, tot, menv)
-				return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, alCons(ef, acc))
+				ef, m1, t1 := xaeMacExpExpr(f, mmap, xaeMresCtx(own, cmap), 0, mid, tot, menv)
+				return xaeMacExpTopLoop(rem, mmap, m1, t1, menv, alCons(ef, acc), own, cmap)
 			}
 		} else {
-			return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc))
+			return xaeMacExpTopLoop(rem, mmap, mid, tot, menv, alCons(f, acc), own, cmap)
 		}
 	}
 }
@@ -3271,6 +3281,8 @@ func xaeMacRunWavesAcc(forms any, startId any, passNum any, seenMacs any, unqual
 	alCons(0, xaeMacMgCollect([]any{forms}, map[any]any{})),
 	menv,
 	nil,
+	nil,
+	xaeMresCands(forms),
 )
 			return xaeMacRunWavesAcc(nforms, nid, alWrap((passNum + 1)), seen2, unqual, privmap, hasauth, ac2)
 		}
