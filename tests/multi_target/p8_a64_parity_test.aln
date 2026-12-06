@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/p8_a64_parity_test.aln -- P8-C2 AArch64 Parity & Hardware Kernel Test Suite
-;;; Verifies ARMv8.1 CRC32C HW vs SW parity, ARMv8 SHA-256 HW vs SW parity + NIST vectors,
+;;; Verifies ARMv8.0 optional / ARMv8.1 mandatory CRC32C HW vs SW parity, ARMv8 SHA-256 HW vs SW parity + NIST vectors,
 ;;; native NEON cmgt/fcmgt/fmla lowering + IEEE NaN/boundary semantics, scaled-index ldr/str +
-;;; fused load+sext + cold OOB traps, and export-c leaf fastpath across Linux/Android/Darwin.
+;;; fused load+sext + cold OOB traps, iOS --minos CRC32 gating, and export-c leaf fastpath across Linux/Android/Darwin.
 
 (import exp.str :as s)
 
@@ -32,7 +32,7 @@
 
 ;; Find a qemu-aarch64 binary on PATH or standard user bin dirs, or return "".
 (def- p8-find-qemu () -> str !exec
-  (let ((r (p8-sh "for b in /home/yariv/bin/qemu-aarch64 /home/yariv/.local/bin/qemu-aarch64 qemu-aarch64; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; if command -v \"$b\" >/dev/null 2>&1; then command -v \"$b\"; exit 0; fi; done")))
+  (let ((r (p8-sh "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
     (s/trim (nth 1 r))))
 
 ;; Return true if objdump disassembly of standalone AArch64 ELF matches extended regex pat.
@@ -151,18 +151,24 @@
                  (r-hw (p8-run-qemu qemu "ALIEN_A64_SHA2=1" a64-bin))
                  (r-sw (p8-run-qemu qemu "ALIEN_A64_SHA2=0" a64-bin))
                  (r-no (p8-run-qemu qemu "ALIEN_NO_SHA_NI=1" a64-bin))
+                 (r-no1 (p8-run-qemu qemu "ALIEN_NO_SHA_NI=1 ALIEN_A64_SHA2=1" a64-bin))
+                 (r-no2 (p8-run-qemu qemu "ALIEN_A64_SHA2=1 ALIEN_NO_SHA_NI=1" a64-bin))
                  (o-def (s/trim (nth 1 r-def)))
                  (o-hw (s/trim (nth 1 r-hw)))
                  (o-sw (s/trim (nth 1 r-sw)))
                  (o-no (s/trim (nth 1 r-no)))
+                 (o-no1 (s/trim (nth 1 r-no1)))
+                 (o-no2 (s/trim (nth 1 r-no2)))
                  (nist-ok (and (not (fx< (string-find ox "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" 0) 0))
                                (not (fx< (string-find ox "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" 0) 0))
                                (not (fx< (string-find ox "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" 0) 0))
                                (not (fx< (string-find ox "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8" 0) 0))))
                  (s2 (p8-check s1 "SHA-256 + HMAC-SHA256 match NIST test vectors" nist-ok ox))
-                 (s3 (p8-check s2 "AArch64 SHA-256 auto-HW == forced-HW == forced-SW == NO_SHA_NI == x86-64"
-                       (and (fx= (nth 0 r-def) 0) (fx= (nth 0 r-hw) 0) (fx= (nth 0 r-sw) 0) (fx= (nth 0 r-no) 0)
-                            (equal o-def ox) (equal o-hw ox) (equal o-sw ox) (equal o-no ox))
+                 (s3 (p8-check s2 "AArch64 SHA-256 auto-HW == forced-HW == forced-SW == NO_SHA_NI (both orders) == x86-64"
+                       (and (fx= (nth 0 r-def) 0) (fx= (nth 0 r-hw) 0) (fx= (nth 0 r-sw) 0)
+                            (fx= (nth 0 r-no) 0) (fx= (nth 0 r-no1) 0) (fx= (nth 0 r-no2) 0)
+                            (equal o-def ox) (equal o-hw ox) (equal o-sw ox)
+                            (equal o-no ox) (equal o-no1 ox) (equal o-no2 ox))
                        (cat "x64=" ox " def=" o-def " hw=" o-hw " sw=" o-sw))))
             s3))))))
 
@@ -318,24 +324,95 @@
          (s0 (p8-check st "emit --lib --out-obj for aarch64-linux/android/darwin"
                (and (fx= (nth 0 r-lin) 0) (fx= (nth 0 r-and) 0) (fx= (nth 0 r-dar) 0))
                (cat (nth 2 r-lin) " " (nth 2 r-and) " " (nth 2 r-dar)))))
-    (if (or (not (and (fx= (nth 0 r-lin) 0) (fx= (nth 0 r-and) 0) (fx= (nth 0 r-dar) 0)))
-            (fx= (len od) 0))
+    (cond
+      ((not (and (fx= (nth 0 r-lin) 0) (fx= (nth 0 r-and) 0) (fx= (nth 0 r-dar) 0))) s0)
+      ((fx= (len od) 0) (p8-record s0 "SKIP" "export-c leaf fastpath objdump check: objdump not found"))
+      (t
+       (let* ((lin-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" lin-o "\""))))
+              (and-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" and-o "\""))))
+              (dar-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" dar-o "\""))))
+              (ok-lin (and (not (fx< (string-find lin-d "<leaf_add_i64>:" 0) 0))
+                           (not (fx< (string-find lin-d "<leaf_add_int>:" 0) 0))
+                           (not (fx< (string-find lin-d "sbfx\tx9, x0, #0, #61" 0) 0))))
+              (ok-and (and (not (fx< (string-find and-d "<leaf_add_i64>:" 0) 0))
+                           (not (fx< (string-find and-d "<leaf_add_int>:" 0) 0))
+                           (not (fx< (string-find and-d "sbfx\tx9, x0, #0, #61" 0) 0))))
+              (ok-dar (and (not (fx< (string-find dar-d "<_leaf_add_i64>:" 0) 0))
+                           (not (fx< (string-find dar-d "<_leaf_add_int>:" 0) 0))
+                           (not (fx< (string-find dar-d "sbfx\tx9, x0, #0, #61" 0) 0))))
+              (s1 (p8-check s0 "aarch64-linux-gnu --lib hits TC-free leaf fastpath + int range check" ok-lin "missing leaf/sbfx"))
+              (s2 (p8-check s1 "aarch64-linux-android --lib hits TC-free leaf fastpath + int range check" ok-and "missing leaf/sbfx"))
+              (s3 (p8-check s2 "aarch64-apple-darwin --lib Mach-O hits TC-free leaf fastpath + int range check" ok-dar "missing leaf/sbfx")))
+         s3)))))
+
+;; Read a little-endian 64-bit integer from raw binary string `s` at byte offset `off`.
+(def- p8-u64-at ((s str) (off i64)) -> i64
+  (let* ((b0 (byte s off))
+         (b1 (byte s (fx+ off 1)))
+         (b2 (byte s (fx+ off 2)))
+         (b3 (byte s (fx+ off 3)))
+         (b4 (byte s (fx+ off 4)))
+         (b5 (byte s (fx+ off 5)))
+         (b6 (byte s (fx+ off 6)))
+         (b7 (byte s (fx+ off 7))))
+    (fxor (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))
+          (fxor (fxor (fxshl b4 32) (fxshl b5 40)) (fxor (fxshl b6 48) (fxshl b7 56))))))
+
+;; Locate the byte offset of `a64_sha256_k64` (first two SHA-256 K words: 0x428a2f98, 0x71374491) in `s`, or -1.
+(def- p8-find-k64-loop ((s str) (i i64) (lim i64)) -> i64
+  (cond
+    ((fx> i lim) -1)
+    ((and (fx= (byte s i) 152) (fx= (byte s (fx+ i 1)) 47)
+          (fx= (byte s (fx+ i 2)) 138) (fx= (byte s (fx+ i 3)) 66)
+          (fx= (byte s (fx+ i 4)) 145) (fx= (byte s (fx+ i 5)) 68)
+          (fx= (byte s (fx+ i 6)) 55) (fx= (byte s (fx+ i 7)) 113))
+     i)
+    (t (p8-find-k64-loop s (fx+ i 1) lim))))
+
+;; Extract `(rt_has_sha_ni rt_has_sse42)` immediately preceding `a64_sha256_k64` (accounting for optional 8B align16 pad).
+(def- p8-read-hw-flags ((path str)) -> any !fs-ro
+  (let* ((bs (read-file path))
+         (koff (p8-find-k64-loop bs 32 (fx- (len bs) 8))))
+    (if (fx< koff 32)
+      (list -1 -1)
+      (let ((w-8 (p8-u64-at bs (fx- koff 8))))
+        (if (fx= w-8 0)
+          (list (p8-u64-at bs (fx- koff 24)) (p8-u64-at bs (fx- koff 16)))
+          (list (p8-u64-at bs (fx- koff 16)) w-8))))))
+
+;; Pillar 5: Verify iOS --minos < 16 gates rt_has_sse42=2 (A7/A8/A9 lack optional ARMv8.0 CRC32) while --minos >= 16 sets 1.
+(def- p8-test-ios-minos-crc32 ((st any) (tmp str)) -> any (!io !fs !exec)
+  (let* ((src-file (cat tmp "/ios_minos.aln"))
+         (o15 (cat tmp "/ios_15.o"))
+         (o16 (cat tmp "/ios_16.o"))
+         (osim (cat tmp "/ios_sim.o"))
+         (odar (cat tmp "/darwin.o"))
+         (src "(def f ((x i64)) -> i64 (crc32c-str x \"abc\" 0 3))\n(export-c \"ios_crc\" f ((x i64)) -> i64)\n")
+         (_w (write-file src-file src))
+         (r15 (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--minos" "15.0" "--out-obj" o15) ""))
+         (r16 (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios" "--minos" "16.0" "--out-obj" o16) ""))
+         (rsim (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-ios-sim" "--minos" "15.0" "--out-obj" osim) ""))
+         (rdar (sys-exec (list "build/alien" "--file" src-file "-O2" "--lib" "--target" "aarch64-apple-darwin" "--out-obj" odar) ""))
+         (ok-build (and (fx= (nth 0 r15) 0) (fx= (nth 0 r16) 0) (fx= (nth 0 rsim) 0) (fx= (nth 0 rdar) 0)))
+         (s0 (p8-check st "emit Apple Mach-O objects for iOS minos 15/16, ios-sim, darwin" ok-build
+               (cat (nth 2 r15) " " (nth 2 r16) " " (nth 2 rsim) " " (nth 2 rdar)))))
+    (if (not ok-build)
       s0
-      (let* ((lin-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" lin-o "\""))))
-             (and-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" and-o "\""))))
-             (dar-d (nth 1 (p8-sh (cat "\"" od "\" -d \"" dar-o "\""))))
-             (ok-lin (and (not (fx< (string-find lin-d "<leaf_add_i64>:" 0) 0))
-                          (not (fx< (string-find lin-d "<leaf_add_int>:" 0) 0))
-                          (not (fx< (string-find lin-d "sbfx\tx9, x0, #0, #61" 0) 0))))
-             (ok-and (and (not (fx< (string-find and-d "<leaf_add_i64>:" 0) 0))
-                          (not (fx< (string-find and-d "<leaf_add_int>:" 0) 0))
-                          (not (fx< (string-find and-d "sbfx\tx9, x0, #0, #61" 0) 0))))
-             (ok-dar (and (not (fx< (string-find dar-d "<_leaf_add_i64>:" 0) 0))
-                          (not (fx< (string-find dar-d "<_leaf_add_int>:" 0) 0))
-                          (not (fx< (string-find dar-d "sbfx\tx9, x0, #0, #61" 0) 0))))
-             (s1 (p8-check s0 "aarch64-linux-gnu --lib hits TC-free leaf fastpath + int range check" ok-lin "missing leaf/sbfx"))
-             (s2 (p8-check s1 "aarch64-linux-android --lib hits TC-free leaf fastpath + int range check" ok-and "missing leaf/sbfx"))
-             (s3 (p8-check s2 "aarch64-apple-darwin --lib Mach-O hits TC-free leaf fastpath + int range check" ok-dar "missing leaf/sbfx")))
+      (let* ((f15 (p8-read-hw-flags o15))
+             (f16 (p8-read-hw-flags o16))
+             (fsim (p8-read-hw-flags osim))
+             (fdar (p8-read-hw-flags odar))
+             (s1 (p8-check s0 "aarch64-apple-ios --minos 15.0 emits rt_has_sha_ni=1, rt_has_sse42=2"
+                   (and (fx= (nth 0 f15) 1) (fx= (nth 1 f15) 2))
+                   (cat "got sha=" (str (nth 0 f15)) " crc=" (str (nth 1 f15)))))
+             (s2 (p8-check s1 "aarch64-apple-ios --minos 16.0 emits rt_has_sha_ni=1, rt_has_sse42=1"
+                   (and (fx= (nth 0 f16) 1) (fx= (nth 1 f16) 1))
+                   (cat "got sha=" (str (nth 0 f16)) " crc=" (str (nth 1 f16)))))
+             (s3 (p8-check s2 "aarch64-apple-ios-sim & darwin emit rt_has_sha_ni=1, rt_has_sse42=1"
+                   (and (fx= (nth 0 fsim) 1) (fx= (nth 1 fsim) 1)
+                        (fx= (nth 0 fdar) 1) (fx= (nth 1 fdar) 1))
+                   (cat "sim=" (str (nth 0 fsim)) "/" (str (nth 1 fsim))
+                        " dar=" (str (nth 0 fdar)) "/" (str (nth 1 fdar))))))
         s3))))
 
 ;; Entrypoint for the P8-C2 AArch64 parity test suite.
@@ -350,6 +427,7 @@
            (s3 (p8-test-neon-cmpgt s2 od qemu tmp))
            (s4 (p8-test-hotloop s3 od qemu tmp))
            (s5 (p8-test-exportc-targets s4 od tmp))
+           (s6 (p8-test-ios-minos-crc32 s5 tmp))
            (_rm (p8-sh (cat "rm -rf \"" tmp "\""))))
-      (print (cat "=== SUMMARY: PASS=" (str (nth 0 s5)) " FAIL=" (str (nth 1 s5)) " SKIP=" (str (nth 2 s5)) " ==="))
-      (if (fx> (nth 1 s5) 0) 1 0))))
+      (print (cat "=== SUMMARY: PASS=" (str (nth 0 s6)) " FAIL=" (str (nth 1 s6)) " SKIP=" (str (nth 2 s6)) " ==="))
+      (if (fx> (nth 1 s6) 0) 1 0))))

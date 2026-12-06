@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 61 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -178,8 +178,6 @@ pub fn xa_be_a64_rt_data_strs() -> Val {
     )
 }
 
-/// Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
-/// symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 /// Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
 // local
 fn xa_be_a64_u32_list_bytes_loop(ws: Val, acc: Val) -> Val {
@@ -261,9 +259,30 @@ fn xa_be_a64_sha256_k64_bytes() -> Val {
     ], None)
 }
 
-/// Emit AArch64 hardware feature flags, SHA-256 K64 table, and CPU-override env prefixes for target `apple-p`.
+/// Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
+/// (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
 // local
-fn xa_be_a64_rt_data_hw_tail(apple_p: Val) -> Val {
+fn xa_be_a64_static_crc32_p(tgt_desc: Val, minos: Val) -> Val {
+    if tgt_desc.is_none() {
+        None
+    } else {
+        let os = xa_tgt_os(tgt_desc);
+        if ((os == "darwin") || (os == "ios-sim")) {
+            true
+        } else if (os == "ios") {
+            (xa_be_a64_minos_major(minos) >= 16)
+        } else {
+            None
+        }
+    }
+}
+
+/// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
+/// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+// local
+fn xa_be_a64_rt_data_hw_tail(tgt_desc: Val, minos: Val) -> Val {
+    let apple_p = (if (!tgt_desc.is_none()) { xa_tgt_apple_p(tgt_desc) } else { None });
+    let crc32_p = xa_be_a64_static_crc32_p(tgt_desc, minos);
     xa_append_fast(
         vec![
             vec![sym("lbl"), "rt_has_avx2_fma"],
@@ -271,7 +290,7 @@ fn xa_be_a64_rt_data_hw_tail(apple_p: Val) -> Val {
             vec![sym("lbl"), "rt_has_sha_ni"],
             vec![sym("u64"), (if al_truthy(&(apple_p)) { 1 } else { 0 })],
             vec![sym("lbl"), "rt_has_sse42"],
-            vec![sym("u64"), (if al_truthy(&(apple_p)) { 1 } else { 2 })],
+            vec![sym("u64"), (if al_truthy(&(crc32_p)) { 1 } else { 2 })],
             vec![sym("align16")],
             vec![sym("lbl"), "a64_sha256_k64"],
             vec![sym("bytes"), xa_be_a64_sha256_k64_bytes()]
@@ -286,17 +305,18 @@ fn xa_be_a64_rt_data_hw_tail(apple_p: Val) -> Val {
     )
 }
 
-/// Emit core RW runtime data layout parameterized by `apple-p` (Apple Silicon baseline guarantees CRC32 + SHA2).
-pub fn xa_be_a64_rt_data_globals_base_tgt(apple_p: Val) -> Val {
-    xa_append_fast(xa_be_a64_rt_data_globals_base_core(), xa_be_a64_rt_data_hw_tail(apple_p))
+/// Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
+pub fn xa_be_a64_rt_data_globals_base_tgt(tgt_desc: Val, minos: Val) -> Val {
+    xa_append_fast(xa_be_a64_rt_data_globals_base_core(), xa_be_a64_rt_data_hw_tail(tgt_desc, minos))
 }
 
 /// Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup).
 pub fn xa_be_a64_rt_data_globals_base() -> Val {
-    xa_be_a64_rt_data_globals_base_tgt(None)
+    xa_be_a64_rt_data_globals_base_tgt(None, None)
 }
 
-/// Emit core RW runtime data layout before the hardware feature tail.
+/// Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
+/// symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 // local
 fn xa_be_a64_rt_data_globals_base_core() -> Val {
     vec![
@@ -536,8 +556,8 @@ pub fn xa_be_a64_rt_jit_symtab_data(syms: Val) -> Val {
 }
 
 /// Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
-/// with `apple-p` selecting baseline Apple Silicon CRC32/SHA2 flags.
-pub fn xa_be_a64_rt_data_for_opts_tgt(bclo_refs: Val, jit_syms: Val, apple_p: Val) -> Val {
+/// with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
+pub fn xa_be_a64_rt_data_for_opts_tgt(bclo_refs: Val, jit_syms: Val, tgt_desc: Val, minos: Val) -> Val {
     let bclo_data = if bclo_refs.is_none() {
         None
     } else {
@@ -569,14 +589,17 @@ pub fn xa_be_a64_rt_data_for_opts_tgt(bclo_refs: Val, jit_syms: Val, apple_p: Va
         ],
         xa_append_fast(
             xa_be_a64_rt_data_strs(),
-            xa_append_fast(xa_be_a64_rt_data_globals_base_tgt(apple_p), xa_append_fast(bclo_data, symtab_data))
+            xa_append_fast(
+                xa_be_a64_rt_data_globals_base_tgt(tgt_desc, minos),
+                xa_append_fast(bclo_data, symtab_data)
+            )
         )
     )
 }
 
 /// Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags.
 pub fn xa_be_a64_rt_data_for_opts(bclo_refs: Val, jit_syms: Val) -> Val {
-    xa_be_a64_rt_data_for_opts_tgt(bclo_refs, jit_syms, None)
+    xa_be_a64_rt_data_for_opts_tgt(bclo_refs, jit_syms, None, None)
 }
 
 /// Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
@@ -3108,7 +3131,7 @@ fn xa_be_a64_tramp_sha256_hw_ir() -> Val {
     )
 }
 
-/// Emit the frameless ARMv8.1 CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
+/// Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`.
 // local
 fn xa_be_a64_tramp_crc32c_hw_ir() -> Val {
     vec![
@@ -3154,7 +3177,8 @@ fn xa_be_a64_tramp_crc32c_hw_ir() -> Val {
 }
 
 /// Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
-/// `a64_detect_cpu_features(x0=envp)` probing env overrides and Linux/Android `AT_HWCAP` CRC32/SHA2 bits.
+/// `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
+/// honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
 // local
 fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
     vec![
@@ -3190,6 +3214,7 @@ fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
         vec![sym("mov-rr"), 4, 0],
         vec![sym("movn"), 5, 0, 0],
         vec![sym("movn"), 6, 0, 0],
+        vec![sym("movz"), 9, 0, 0],
         vec![sym("mov-rr"), 7, 30],
         vec![sym("lbl"), ".La_cpu_env_lp"],
         vec![sym("ldr-x"), 8, 4, 0],
@@ -3218,7 +3243,7 @@ fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
         vec![sym("bl"), "a64_env_prefix_val"],
         vec![sym("cmp-i"), 0, 1],
         vec![sym("bcond"), "ne", ".La_cpu_env_lp"],
-        vec![sym("movz"), 6, 0, 0],
+        vec![sym("movz"), 9, 1, 0],
         vec![sym("b"), ".La_cpu_env_lp"],
         vec![sym("lbl"), ".La_cpu_auxv"],
         vec![sym("movz"), 8, 0, 0],
@@ -3232,21 +3257,21 @@ fn xa_be_a64_tramp_cpu_detect_ir() -> Val {
         vec![sym("mov-rr"), 8, 1],
         vec![sym("b"), ".La_cpu_aux_lp"],
         vec![sym("lbl"), ".La_cpu_apply"],
-        vec![sym("tbnz"), 5, 63, ".La_cpu_crc_hw"],
-        vec![sym("b"), ".La_cpu_crc_st"],
-        vec![sym("lbl"), ".La_cpu_crc_hw"],
+        vec![sym("cmp-i"), 5, 2],
+        vec![sym("bcond"), "eq", ".La_cpu_crc_st"],
         vec![sym("movz"), 5, 2, 0],
         vec![sym("tbz"), 8, 7, ".La_cpu_crc_st"],
         vec![sym("movz"), 5, 1, 0],
         vec![sym("lbl"), ".La_cpu_crc_st"],
         vec![sym("adr-lbl"), 16, "rt_has_sse42"],
         vec![sym("str-x"), 5, 16, 0],
-        vec![sym("tbnz"), 6, 63, ".La_cpu_sha_hw"],
-        vec![sym("b"), ".La_cpu_sha_st"],
-        vec![sym("lbl"), ".La_cpu_sha_hw"],
-        vec![sym("movz"), 6, 0, 0],
-        vec![sym("tbz"), 8, 6, ".La_cpu_sha_st"],
+        vec![sym("cbnz"), 9, ".La_cpu_sha_off"],
+        vec![sym("cbz"), 6, ".La_cpu_sha_st"],
+        vec![sym("tbz"), 8, 6, ".La_cpu_sha_off"],
         vec![sym("movz"), 6, 1, 0],
+        vec![sym("b"), ".La_cpu_sha_st"],
+        vec![sym("lbl"), ".La_cpu_sha_off"],
+        vec![sym("movz"), 6, 0, 0],
         vec![sym("lbl"), ".La_cpu_sha_st"],
         vec![sym("adr-lbl"), 16, "rt_has_sha_ni"],
         vec![sym("str-x"), 6, 16, 0],
