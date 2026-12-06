@@ -16,6 +16,12 @@
  *   6. Two independent pre-commit capacity guards (§3.1): unconditional 8,193 B aggregate
  *      NATIVE_CONFIG rejection on AM_SLAB_WIDGET (even though reset < 32 KiB), exact 8,192 B
  *      acceptance, and FULL_RESET patch_buf_bytes overflow -> AM_ERR_OOM pre-commit.
+ *   7. The writer-derived FULL_RESET bound covers AM_BP_SCROLL_RESTORE: a reset exactly one
+ *      byte over patch_buf_bytes is AM_ERR_OOM (never AM_ERR_FRAME_LIMIT) with 1..12 scroll
+ *      views, bound boxes and a titled sheet, and an exact fit still commits.
+ *   8. The count_only AMBP writer measures exact op and byte totals past an overflow, so the
+ *      §3.1 guard keeps a reset over AM_MAX_PATCH_OPS at AM_ERR_FRAME_LIMIT; a buffer writer
+ *      still stops at its first overflow.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "am_runtime.h"
@@ -133,6 +139,58 @@ static void test_golden_amev_vectors(void) {
     puts("[PASS] All 10 golden_ui_v1_vectors.json AMEV wire vectors + permanent hole 10");
 }
 
+/* A header event_count the buffer cannot hold is AM_ERR_INVALID before any record is
+ * examined, even when the one present record carries invalid UTF-8; the pure Alien
+ * decoder pins the same vector (test_ui_v1_dsl.aln check-amev-overcount). */
+static void test_amev_overcount_precedence(void) {
+    uint8_t pkt[128];
+    AmEvRec r;
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_NATIVE_EVENT;
+    r.target_node_id = 9U;
+    r.handler_id = 13U;
+    r.timestamp_ms = 1U;
+    r.arg0 = 7;
+    r.arg3 = 1;
+    r.str = (const uint8_t *)"\xff\xfe";
+    r.str_len = 2U;
+    int h = am_amev_write_header(pkt, sizeof(pkt), 0U, 1U, 1U, 2U);
+    int b = am_amev_write_record(pkt + h, sizeof(pkt) - (size_t)h, &r);
+    need(h > 0 && b > 0, "overcount vector");
+    AmEvHdr hdr;
+    AmEvRec recs[2];
+    need(am_amev_decode_profile(AM_PROFILE_UI_V1, pkt, (size_t)(h + b), &hdr, recs, 2U) == AM_ERR_INVALID,
+         "overcounted AMEV batch is INVALID before UTF-8");
+    am_wr_u32(pkt + 16, 1U);
+    need(am_amev_decode_profile(AM_PROFILE_UI_V1, pkt, (size_t)(h + b), &hdr, recs, 2U) == AM_ERR_UTF8,
+         "exact-count batch reports the record's UTF-8 error");
+    puts("[PASS] AMEV over-count precedence: INVALID before record UTF-8 (matches pure Alien decoder)");
+}
+
+/* §3.1 guard 2 classifies the count_only FULL_RESET totals: the writer keeps counting past an overflow, so
+ * w.ops <= AM_MAX_PATCH_OPS really means the reset fits the op limit and a reset over it stays
+ * AM_ERR_FRAME_LIMIT even when its bytes overflow too (pure run-reconcile-pass rule). A buffer writer still
+ * stops at the first overflow and never writes past its capacity. */
+static void test_count_only_exact_totals(void) {
+    AmPw w;
+    am_pw_begin(&w, NULL, 64U, true);
+    for (uint32_t i = 0; i <= AM_MAX_PATCH_OPS; ++i) am_pw_create(&w, i + 1U, AM_VIEW_BOX);
+    need(w.overflow, "count_only overflow is flagged");
+    need(w.ops == AM_MAX_PATCH_OPS + 1U, "count_only counts every op past the byte and op overflows");
+    need(w.len == AM_AMBP_HDR_SIZE + 6U * (AM_MAX_PATCH_OPS + 1U), "count_only measures every byte past an overflow");
+    am_pw_begin(&w, NULL, 1U << 22, true);
+    for (uint32_t i = 0; i < AM_MAX_PATCH_OPS; ++i) am_pw_create(&w, i + 1U, AM_VIEW_BOX);
+    need(!w.overflow && w.ops == AM_MAX_PATCH_OPS, "exactly AM_MAX_PATCH_OPS ops fit");
+    am_pw_create(&w, 1U, AM_VIEW_BOX);
+    need(w.overflow && w.ops == AM_MAX_PATCH_OPS + 1U, "op AM_MAX_PATCH_OPS + 1 overflows");
+    uint8_t buf[64];
+    am_pw_begin(&w, buf, sizeof(buf), false);
+    for (uint32_t i = 0; i < 16U; ++i) am_pw_create(&w, i + 1U, AM_VIEW_BOX);
+    need(w.overflow && w.len <= sizeof(buf) && w.ops == (sizeof(buf) - AM_AMBP_HDR_SIZE) / 6U,
+         "buffer writer stops at its first overflow");
+    puts("[PASS] count_only AMBP writer measures exact FULL_RESET op/byte totals past an overflow");
+}
+
 /* ========================================================================= */
 /* 2. Exact AM_EFF_NATIVE Framing Vectors (golden_ui_v1_vectors.json)        */
 /* ========================================================================= */
@@ -179,6 +237,8 @@ static const uint8_t g_schema_i59[3] = { 0, 0, 2 };
 
 typedef struct {
     int mode;
+    int scrolls;      /* mode 8: AM_VIEW_SCROLL_VIEW count */
+    uint32_t pad;     /* mode 8: total AM_PROP_TEST_ID padding bytes */
     int last_ev_kind;
     int last_f7_is_empty_str;
     int last_ev_arg0;
@@ -374,6 +434,44 @@ static int fn_view(AmExecCtx *ctx, AmVal state, AmVal *out_vnode) {
         return err;
     }
 
+    if (g_drv.mode == 8) {
+        /* FULL_RESET sizing tree: scroll views (17 B SCROLL_RESTORE each, plus the injected
+         * SCROLL_CONTENT_H), four padded and bound boxes, and a titled sheet. */
+        static uint8_t pad[4096];
+        memset(pad, 'p', sizeof(pad));
+        AmVal kids[20];
+        uint32_t n = 0;
+        for (int i = 0; i < g_drv.scrolls; ++i) {
+            AmVal sa[7] = { am_val_from_i59(AM_VIEW_SCROLL_VIEW), am_val_from_i59(100 + i),
+                            AM_NIL, AM_NIL, AM_NIL, st_card, AM_NIL };
+            kids[n++] = am_rt_mk_vnode(ctx, sa, 7, &err);
+            if (err != 0) return err;
+        }
+        for (uint32_t i = 0; i < 4U; ++i) {
+            uint32_t len = g_drv.pad / 4U + (i == 0U ? g_drv.pad % 4U : 0U);
+            AmVal p1 = am_rt_mk_pair(ctx, am_val_from_i59(AM_PROP_TEST_ID),
+                                     am_rt_mk_str(ctx, pad, len, &err), &err);
+            AmVal tb = am_rt_mk_pair(ctx, am_val_from_i59(AM_EV_PINCH), am_val_from_i59(40 + (int64_t)i), &err);
+            AmVal ba[7] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(200 + (int64_t)i),
+                            am_rt_mk_vec(ctx, &p1, 1, &err), am_rt_mk_vec(ctx, &tb, 1, &err),
+                            AM_NIL, st_card, AM_NIL };
+            kids[n++] = am_rt_mk_vnode(ctx, ba, 7, &err);
+            if (err != 0) return err;
+        }
+        AmVal ra[7] = { am_val_from_i59(AM_VIEW_VSTACK), am_val_from_i59(1),
+                        AM_NIL, AM_NIL, am_rt_mk_vec(ctx, kids, n, &err), st_root, AM_NIL };
+        AmVal root = am_rt_mk_vnode(ctx, ra, 7, &err);
+        if (err != 0) return err;
+        AmVal sha[7] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(99),
+                         AM_NIL, AM_NIL, AM_NIL, st_root, AM_NIL };
+        AmVal se[4] = { am_val_from_i59(10), am_val_from_i59(AM_PRES_SHEET),
+                        am_rt_mk_str(ctx, (const uint8_t *)"Sizing", 6, &err),
+                        am_rt_mk_vnode(ctx, sha, 7, &err) };
+        AmVal tree_vec[2] = { root, am_rt_mk_vec(ctx, se, 4, &err) };
+        *out_vnode = am_rt_mk_vec(ctx, tree_vec, 2, &err);
+        return err;
+    }
+
     if (g_drv.mode == 7) {
         /* Invalid: AM_VIEW_NATIVE inside LAZY_LIST row -> AM_ERR_INVALID */
         AmVal lz[7] = {
@@ -407,6 +505,62 @@ static size_t enc_ev(uint8_t *buf, size_t cap, uint32_t vep, uint32_t fseq, cons
     int b = am_amev_write_record(buf + h, cap - (size_t)h, r);
     need(b > 0, "amev rec");
     return (size_t)h + (size_t)b;
+}
+
+/* Mount the mode-8 sizing tree on a UI_V1 instance whose patch buffer is cap bytes; returns the
+ * am_app_step status and the committed-candidate patch length. */
+static int reset_sizing_step(const AmAotVTable *vt, uint32_t cap, uint32_t *out_len) {
+    AmSlabConfig cfg = AM_SLAB_WIDGET;
+    cfg.frame_arena_bytes = 256U * 1024U;
+    cfg.tree_snapshot_bytes = 256U * 1024U;
+    cfg.layout_scratch_bytes = 256U * 1024U;
+    cfg.patch_buf_bytes = cap;
+    AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE, &cfg);
+    need(app != NULL && am_app_register_aot(app, vt) == AM_OK, "sizing app");
+    uint8_t evbuf[128];
+    AmEvRec r;
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_VIEWPORT;
+    r.arg0 = 32;
+    r.arg1 = 390 * 16;
+    r.arg2 = 844 * 16;
+    r.aux_seq = 1U;
+    size_t elen = enc_ev(evbuf, sizeof(evbuf), 0U, 0U, &r);
+    AmPatchEnvelope pe;
+    AmMeasureEnvelope me;
+    int rc = am_app_step(app, evbuf, elen, &pe, &me);
+    *out_len = rc == AM_STATUS_PATCH_PENDING ? pe.patch_len : 0U;
+    am_app_destroy(app);
+    return rc;
+}
+
+/* §3.1 guard 2 must classify a FULL_RESET one byte over patch_buf_bytes as AM_ERR_OOM for every
+ * tree shape; the bound once omitted SCROLL_RESTORE, so one scroll view yielded FRAME_LIMIT. */
+static void test_reset_bound_covers_scroll_restore(const AmAotVTable *vt) {
+    const uint32_t cap = 4096U;
+    static const int counts[] = {1, 3, 12};
+    for (size_t c = 0; c < sizeof(counts) / sizeof(counts[0]); ++c) {
+        memset(&g_drv, 0, sizeof(g_drv));
+        g_drv.mode = 8;
+        g_drv.scrolls = counts[c];
+        g_drv.pad = 4U;
+        uint32_t len = 0;
+        need(reset_sizing_step(vt, AM_PATCH_BUF_BYTES, &len) == AM_STATUS_PATCH_PENDING, "sizing base");
+        need(len < cap, "sizing base fits");
+        g_drv.pad += cap + 1U - len; /* one TEST_ID byte == one wire byte */
+        need(reset_sizing_step(vt, AM_PATCH_BUF_BYTES, &len) == AM_STATUS_PATCH_PENDING &&
+             len == cap + 1U, "sizing tree is exactly cap + 1 bytes");
+        int rc = reset_sizing_step(vt, cap, &len);
+        if (rc != AM_ERR_OOM) {
+            fprintf(stderr, "[FAIL] FULL_RESET of %u B > %u B with %d scroll views: rc=%d, want AM_ERR_OOM\n",
+                    cap + 1U, cap, counts[c], rc);
+            exit(1);
+        }
+        g_drv.pad -= 1U;
+        need(reset_sizing_step(vt, cap, &len) == AM_STATUS_PATCH_PENDING && len == cap,
+             "exact-fit FULL_RESET still commits");
+    }
+    puts("[PASS] §3.1 FULL_RESET bound covers AM_BP_SCROLL_RESTORE: cap + 1 B -> AM_ERR_OOM, exact fit OK");
 }
 
 static void test_live_ui_v1_runtime(void) {
@@ -588,10 +742,13 @@ static void test_live_ui_v1_runtime(void) {
 
     am_app_destroy(app);
     puts("[PASS] Live AM_PROFILE_UI_V1 runtime: AM_VIEW_NATIVE, sheet 864 Q4, AM_EFF_NATIVE, silent drop, kind swap, §3.1 OOM guards");
+    test_reset_bound_covers_scroll_restore(&vt);
 }
 
 int main(void) {
     test_golden_amev_vectors();
+    test_amev_overcount_precedence();
+    test_count_only_exact_totals();
     test_golden_eff_native_framing();
     test_live_ui_v1_runtime();
     puts("\n[PASS] Slice M1 AM_PROFILE_UI_V1 Core Acceptance Suite");
