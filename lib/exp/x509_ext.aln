@@ -660,31 +660,35 @@
 
   ;; Parse NameConstraints (OID 2.5.29.30) SEQUENCE { [0] permittedSubtrees, [1] excludedSubtrees }.
   (def- parse-name-constraints-fields ((raw str) (p i64) (end i64) (crit bool) (max-entries i64)
-                                       (nc NameConstraints)) -> (r/Result NameConstraints str)
+                                       (min-tag i64) (nc NameConstraints)) -> (r/Result NameConstraints str)
     (if (fx= p end)
       (r/Ok nc)
       (match (read-tlv raw p end)
         ((r/Err e) (r/Err e))
         ((r/Ok item)
-         (if (or (not (fx= (tlv-class item) 2)) (not (tlv-constructed item)))
-           (r/Err "x509_ext: NameConstraints field must be context constructed")
-           (match (parse-subtrees-loop raw (tlv-val-start item) (tlv-val-end item) max-entries nil nil nil nil nil)
-             ((r/Err e) (r/Err e))
-             ((r/Ok st)
-              (let ((nxt (tlv-next item))
-                    (unsup (or (nameconstraints-has-unsupported-subtree? nc) (subtreeset-unsup st))))
-                (case (tlv-tag item)
-                  (0 (parse-name-constraints-fields raw nxt end crit max-entries
-                       (make-nameconstraints t crit (subtreeset-dns st) (nameconstraints-excluded-dns nc)
-                         (subtreeset-ips st) (nameconstraints-excluded-ips nc)
-                         (subtreeset-emails st) (nameconstraints-excluded-emails nc)
-                         (subtreeset-uris st) (nameconstraints-excluded-uris nc) unsup)))
-                  (1 (parse-name-constraints-fields raw nxt end crit max-entries
-                       (make-nameconstraints t crit (nameconstraints-permitted-dns nc) (subtreeset-dns st)
-                         (nameconstraints-permitted-ips nc) (subtreeset-ips st)
-                         (nameconstraints-permitted-emails nc) (subtreeset-emails st)
-                         (nameconstraints-permitted-uris nc) (subtreeset-uris st) unsup)))
-                  (else (r/Err "x509_ext: unknown field tag in NameConstraints")))))))))))
+         (cond
+           ((or (not (fx= (tlv-class item) 2)) (not (tlv-constructed item)))
+            (r/Err "x509_ext: NameConstraints field must be context constructed"))
+           ((fx< (tlv-tag item) min-tag)
+            (r/Err "x509_ext: repeated or out-of-order NameConstraints field"))
+           (t
+            (match (parse-subtrees-loop raw (tlv-val-start item) (tlv-val-end item) max-entries nil nil nil nil nil)
+              ((r/Err e) (r/Err e))
+              ((r/Ok st)
+               (let ((nxt (tlv-next item))
+                     (unsup (or (nameconstraints-has-unsupported-subtree? nc) (subtreeset-unsup st))))
+                 (case (tlv-tag item)
+                   (0 (parse-name-constraints-fields raw nxt end crit max-entries 1
+                        (make-nameconstraints t crit (subtreeset-dns st) (nameconstraints-excluded-dns nc)
+                          (subtreeset-ips st) (nameconstraints-excluded-ips nc)
+                          (subtreeset-emails st) (nameconstraints-excluded-emails nc)
+                          (subtreeset-uris st) (nameconstraints-excluded-uris nc) unsup)))
+                   (1 (parse-name-constraints-fields raw nxt end crit max-entries 2
+                        (make-nameconstraints t crit (nameconstraints-permitted-dns nc) (subtreeset-dns st)
+                          (nameconstraints-permitted-ips nc) (subtreeset-ips st)
+                          (nameconstraints-permitted-emails nc) (subtreeset-emails st)
+                          (nameconstraints-permitted-uris nc) (subtreeset-uris st) unsup)))
+                   (else (r/Err "x509_ext: unknown field tag in NameConstraints"))))))))))))
 
   ;; Parse NameConstraints extension value.
   (def- parse-name-constraints ((raw str) (crit bool) (max-entries i64)) -> (r/Result NameConstraints str)
@@ -694,7 +698,7 @@
        (if (or (not (fx= (tlv-class seq) 0)) (not (tlv-constructed seq)) (not (fx= (tlv-tag seq) 16))
                (fx= (tlv-val-start seq) (tlv-val-end seq)))
          (r/Err "x509_ext: NameConstraints must be non-empty SEQUENCE")
-         (parse-name-constraints-fields raw (tlv-val-start seq) (tlv-val-end seq) crit max-entries
+         (parse-name-constraints-fields raw (tlv-val-start seq) (tlv-val-end seq) crit max-entries 0
            (make-nameconstraints t crit nil nil nil nil nil nil nil nil nil))))))
 
   ;; Apply one parsed Extension (oid, critical, val-bytes) to the accumulated X509Extensions record.
@@ -1013,10 +1017,18 @@
           t
           (any-ip-sub? addr (cdr subs))))))
 
+  ;; Index of the last occurrence of byte b in s[0..i), or -1 when absent.
+  (def- last-byte-index ((s str) (i i64) (b i64)) -> i64
+    (cond
+      ((fx<= i 0) -1)
+      ((fx= (byte s (fx- i 1)) b) (fx- i 1))
+      (t (last-byte-index s (fx- i 1) b))))
+
   ;; Check whether an RFC 822 email matches a NameConstraints email subtree (exact mailbox or domain).
+  ;; The domain is everything after the LAST '@', so a quoted local part such as "a@b"@evil.com binds to evil.com.
   (def- email-in-subtree? ((email str) (constraint str)) -> bool
     (let* ((e (bytes-ascii-downcase email)) (c (bytes-ascii-downcase constraint))
-           (at-c (bytes-find-byte c 0 64)) (at-e (bytes-find-byte e 0 64)))
+           (at-c (bytes-find-byte c 0 64)) (at-e (last-byte-index e (len e) 64)))
       (cond
         ((fx< at-e 0) nil)
         ((fx>= at-c 0) (equal e c))
@@ -1086,29 +1098,39 @@
            (r/Err (cat "x509: URI host not permitted by NameConstraints: " h)))
           (t (check-nc-uris (cdr uris) perm excl))))))
 
+  ;; True iff a subject CN could be accepted by the x509-verify-host CN fallback (dotted, or a valid single label),
+  ;; so NameConstraints must also cover it.
+  (def- cn-hostname-like? ((cn str)) -> bool
+    (let* ((c (strip-fqdn-dot (bytes-ascii-downcase cn))) (n (len c)))
+      (or (fx> (bytes-find-byte cn 0 46) 0)
+          (and (fx> n 0) (fx>= (count-valid-labels c 0 n 0 0 t) 1)))))
+
   ;; Enforce one CA's NameConstraints against a leaf certificate's SANs (and CN when no DNS SAN exists).
+  ;; Unsupported subtree types (directoryName, otherName, ...) in either permitted or excluded fail closed.
   (def x509-check-name-constraints ((nc NameConstraints) (leaf X509Cert)) -> (r/Result bool str)
-    (if (not (nameconstraints-present? nc))
-      (r/Ok t)
-      (let* ((san (x509extensions-san (x509cert-extensions leaf)))
-             (raw-dns (subjectaltname-dns-names san))
-             (cn (x509-name-cn (x509cert-subject leaf)))
-             (dns
-               (cond
-                 ((not (null raw-dns)) raw-dns)
-                 ((and (not (null cn)) (fx> (bytes-find-byte cn 0 46) 0))
-                  (list cn))
-                 (t nil))))
-        (match (check-nc-dns dns (nameconstraints-permitted-dns nc) (nameconstraints-excluded-dns nc))
-          ((r/Err e) (r/Err e))
-          ((r/Ok _)
-           (match (check-nc-ips (subjectaltname-ip-bytes san)
-                    (nameconstraints-permitted-ips nc) (nameconstraints-excluded-ips nc))
-             ((r/Err e) (r/Err e))
-             ((r/Ok _)
-              (match (check-nc-emails (subjectaltname-emails san)
-                       (nameconstraints-permitted-emails nc) (nameconstraints-excluded-emails nc))
-                ((r/Err e) (r/Err e))
-                ((r/Ok _)
-                 (check-nc-uris (subjectaltname-uris san)
-                   (nameconstraints-permitted-uris nc) (nameconstraints-excluded-uris nc))))))))))))
+    (cond
+      ((not (nameconstraints-present? nc)) (r/Ok t))
+      ((nameconstraints-has-unsupported-subtree? nc)
+       (r/Err "x509: NameConstraints contains unsupported subtree type"))
+      (t
+       (let* ((san (x509extensions-san (x509cert-extensions leaf)))
+              (raw-dns (subjectaltname-dns-names san))
+              (cn (x509-name-cn (x509cert-subject leaf)))
+              (dns
+                (cond
+                  ((not (null raw-dns)) raw-dns)
+                  ((and (not (null cn)) (cn-hostname-like? cn)) (list cn))
+                  (t nil))))
+         (match (check-nc-dns dns (nameconstraints-permitted-dns nc) (nameconstraints-excluded-dns nc))
+           ((r/Err e) (r/Err e))
+           ((r/Ok _)
+            (match (check-nc-ips (subjectaltname-ip-bytes san)
+                     (nameconstraints-permitted-ips nc) (nameconstraints-excluded-ips nc))
+              ((r/Err e) (r/Err e))
+              ((r/Ok _)
+               (match (check-nc-emails (subjectaltname-emails san)
+                        (nameconstraints-permitted-emails nc) (nameconstraints-excluded-emails nc))
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok _)
+                  (check-nc-uris (subjectaltname-uris san)
+                    (nameconstraints-permitted-uris nc) (nameconstraints-excluded-uris nc)))))))))))))

@@ -176,7 +176,7 @@
            (let* ((n (write-ca-pems certs td 0))
                   (script (cat "i=0; while [ $i -lt " (str n) " ]; do f=\"" td "/ca_$i.pem\"; "
                                "\"" ossl "\" x509 -in \"$f\" -noout -fingerprint -sha256 -serial -dates -subject -issuer -nameopt RFC2253,-esc_msb -text; "
-                               "if OPENSSL_ENABLE_SHA1_SIGNATURES=1 \"" ossl "\" verify -check_ss_sig -CAfile \"$f\" \"$f\" >/dev/null 2>&1; then echo SELFVERIFY=OK; else echo SELFVERIFY=FAIL; fi; "
+                               "if OPENSSL_ENABLE_SHA1_SIGNATURES=1 \"" ossl "\" verify -no-CApath -no-CAstore -check_ss_sig -CAfile \"$f\" \"$f\" >/dev/null 2>&1; then echo SELFVERIFY=OK; else echo SELFVERIFY=FAIL; fi; "
                                "echo '===CA_REC_END==='; i=$((i+1)); done")))
              (match (run-ok (list "/bin/sh" "-c" script))
                ((r/Err e) (cons n (cons (cat "ca-bundle: openssl batch failed: " e) fails)))

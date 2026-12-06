@@ -186,7 +186,8 @@
 ;;;         hostile + 50,000-mutant SVG/TTF fuzz suite at -O2 and -O2 GC64K (0 raises, 0 hangs).
 ;;;   x509     exp.{pem,x509_crypto,x509_ext,x509_verify,x509,ssh_key} zero-caps strict compiles, pure conformance suite
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu), crafted Bleichenbacher/PKI attack + 65,000-mutant hostile fuzz suite
-;;;            (-O1/-O2/GC64K, AArch64 under qemu), and live real-world system CA-bundle + OpenSSL + OpenSSH oracle
+;;;            (-O1/-O2/GC64K, AArch64 under qemu), adversarial-review regressions (tests/exp_x509_regress_test.aln,
+;;;            -O1/-O2/GC64K, AArch64 under qemu), and live real-world system CA-bundle + OpenSSL + OpenSSH oracle
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without openssl and ssh-keygen).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
@@ -2703,19 +2704,20 @@
               (run-marker-check repo-dir "exp_x509_oracle aarch64 -O2 (qemu-aarch64)"
                 (list qemu bin "--call" "main") nil "X509_ORACLE_OK" t1))))))))
 
-;; Runs tests/exp_x509_hostile_test.aln for AArch64 -O2 under qemu-aarch64 using main-a64.
-(def run-x509-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((qemu (sh/find-qemu-aarch64)))
+;; Runs tests/exp_x509_<name>_test.aln for AArch64 -O2 under qemu-aarch64 using its main-a64 entrypoint.
+(def run-x509-a64-call ((repo-dir str) (alien str) (tmp-dir str) (name str) (marker str) (tally (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (label (cat "exp_x509_" name)))
     (if (null qemu)
-      (progn (print "[SKIP] exp_x509_hostile aarch64 -O2: qemu-aarch64 not found") tally)
-      (let* ((bin (sh/path-join tmp-dir "exp_x509_hostile_a64"))
-             (t1 (run-marker-check repo-dir "exp_x509_hostile build aarch64 -O2"
+      (progn (print (cat "[SKIP] " label " aarch64 -O2: qemu-aarch64 not found")) tally)
+      (let* ((bin (sh/path-join tmp-dir (cat label "_a64")))
+             (t1 (run-marker-check repo-dir (cat label " build aarch64 -O2")
                    (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
-                         "--file" "tests/exp_x509_hostile_test.aln" "--bin" bin)
+                         "--file" (cat "tests/exp_x509_" name "_test.aln") "--bin" bin)
                    nil nil tally)))
         (if (sh/file-p bin)
-          (run-marker-check repo-dir "exp_x509_hostile aarch64 -O2 (qemu-aarch64)"
-            (list qemu bin "--call" "main-a64") nil "X509_HOSTILE_OK" t1)
+          (run-marker-check repo-dir (cat label " aarch64 -O2 (qemu-aarch64)")
+            (list qemu bin "--call" "main-a64") nil marker t1)
           t1)))))
 
 ;; Section x509: zero-caps strict compiles of all 6 modules, pure suite, hostile+fuzz suite, and live CA/OpenSSL/SSH oracle.
@@ -2744,7 +2746,10 @@
     (run-pure-a64 repo-dir alien tmp-dir "exp_x509" "tests/exp_x509_test.aln")
     (run-modes repo-dir alien "exp_x509_hostile crafted + 65k mutants --strict-types --caps io,try"
       "tests/exp_x509_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "X509_HOSTILE_OK" (all-modes))
-    (run-x509-hostile-a64 repo-dir alien tmp-dir)
+    (run-x509-a64-call repo-dir alien tmp-dir "hostile" "X509_HOSTILE_OK")
+    (run-modes repo-dir alien "exp_x509_regress review regressions --strict-types --caps io,try"
+      "tests/exp_x509_regress_test.aln" (list "--strict-types" "--caps" "io,try") "X509_REGRESS_OK" (all-modes))
+    (run-x509-a64-call repo-dir alien tmp-dir "regress" "X509_REGRESS_OK")
     (run-x509-oracle-mode repo-dir alien 'o1)
     (run-x509-oracle-mode repo-dir alien 'o2)
     (run-x509-oracle-mode repo-dir alien 'o1gc)
