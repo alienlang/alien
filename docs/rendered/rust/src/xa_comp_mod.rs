@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1112 fns, 0 structs | 123 effectful]
+// [Alien pure view (rust) | 1113 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2600,6 +2600,16 @@ pub fn xa_xao_text_ripop_ext(opc: Val, r: Val, lbl: Val, pos: Val, rem: Val, tbl
     xa_xao_text_loop(rem, (pos + 7), tbl, cons(pk, chs), defs, cons(cons((pos + 3), lbl), rels))
 }
 
+/// Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
+pub fn xa_xao_text_movdqu_xrip(xmm: Val, lbl: Val, pos: Val, rem: Val, tbl: Val, chs: Val, defs: Val, rels: Val) -> Val {
+    let sz = (if (xa_reg_hi(xa_chk_reg16(xmm, "movdqu-xrip")) == 1) { 9 } else { 8 });
+    if (!(al_truthy(&(xa_sb_has_p(lbl, tbl))))) {
+        xa_xao_text_loop(rem, (pos + sz), tbl, xa_enc_movdqu_xrip_ext(xmm, chs), defs, cons(cons((pos + (sz - 4)), lbl), rels))
+    } else {
+        xa_xao_text_loop(rem, (pos + sz), tbl, xa_enc_movdqu_xrip_raw(xmm, lbl, pos, tbl, chs), defs, rels)
+    }
+}
+
 /// Assemble relaxed code IR into an XAO `.text` chunk list, recording local symbol definitions and external 32-bit relocations.
 pub fn xa_xao_text_loop(insts: Val, pos: Val, tbl: Val, chs: Val, defs: Val, rels: Val) -> Val {
     if insts.is_none() {
@@ -2622,6 +2632,8 @@ pub fn xa_xao_text_loop(insts: Val, pos: Val, tbl: Val, chs: Val, defs: Val, rel
             xa_xao_text_ripop(139, nth(1, ins), nth(2, ins), pos, rem, tbl, chs, defs, rels)
         } else if (op == 17) {
             xa_xao_text_ripop(137, nth(2, ins), nth(1, ins), pos, rem, tbl, chs, defs, rels)
+        } else if (op == 180) {
+            xa_xao_text_movdqu_xrip(nth(1, ins), nth(2, ins), pos, rem, tbl, chs, defs, rels)
         } else {
             let sz = xa_inst_size(ins, pos);
             let nchs = xa_enc_inst_raw(ins, pos, tbl, chs);

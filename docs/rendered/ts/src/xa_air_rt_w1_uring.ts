@@ -100,6 +100,11 @@ export function xaAirRtW1uFdMmapRoRoutine(): unknown {
       ],
       [
         sym("if"),
+        [sym("u>"), sym("fd"), 2147483647n],
+        [sym("ret"), [sym("fix-word"), [sym("shl"), -9n, 3n]]]
+      ],
+      [
+        sym("if"),
         [
           sym("or"),
           [sym("<="), sym("mlen"), 0n],
@@ -1142,6 +1147,7 @@ export function xaAirRtW1uUringSubmitRoutine(): unknown {
     sym("->"),
     [sym("i64")],
     [sym("attrs"), sym("noguard")],
+    [sym("if"), [sym("u>"), sym("fd"), 2147483647n], [sym("ret"), -9n]],
     [
       sym("let"),
       [[sym("params"), sym("ptr"), [sym("alloca"), 120n]]],

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1112 fns, 0 structs | 123 effectful]
+// [Alien pure view (go) | 1113 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -2857,6 +2857,23 @@ func xaXaoTextRipopExt(opc any, r any, lbl any, pos any, rem any, tbl any, chs a
 	return xaXaoTextLoop(rem, (pos + 7), tbl, alCons(pk, chs), defs, alCons(alCons((pos + 3), lbl), rels))
 }
 
+// Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
+func xaXaoTextMovdquXrip(xmm any, lbl any, pos any, rem any, tbl any, chs any, defs any, rels any) any {
+	sz := func() any { if (xaRegHi(xaChkReg16(xmm, "movdqu-xrip")) == 1) { return 9 }; return 8 }()
+	if (!(alTruthy(xaSbHasP(lbl, tbl)))) {
+		return xaXaoTextLoop(
+			rem,
+			(pos + sz),
+			tbl,
+			xaEncMovdquXripExt(xmm, chs),
+			defs,
+			alCons(alCons((pos + (sz - 4)), lbl), rels),
+		)
+	} else {
+		return xaXaoTextLoop(rem, (pos + sz), tbl, xaEncMovdquXripRaw(xmm, lbl, pos, tbl, chs), defs, rels)
+	}
+}
+
 // Assemble relaxed code IR into an XAO `.text` chunk list, recording local symbol definitions and external 32-bit relocations.
 func xaXaoTextLoop(insts any, pos any, tbl any, chs any, defs any, rels any) any {
 	if (insts == nil) {
@@ -2879,6 +2896,8 @@ func xaXaoTextLoop(insts any, pos any, tbl any, chs any, defs any, rels any) any
 			return xaXaoTextRipop(139, nth(1, ins), nth(2, ins), pos, rem, tbl, chs, defs, rels)
 		} else if alEqual(op, 17) {
 			return xaXaoTextRipop(137, nth(2, ins), nth(1, ins), pos, rem, tbl, chs, defs, rels)
+		} else if alEqual(op, 180) {
+			return xaXaoTextMovdquXrip(nth(1, ins), nth(2, ins), pos, rem, tbl, chs, defs, rels)
 		} else {
 			sz := xaInstSize(ins, pos)
 			nchs := xaEncInstRaw(ins, pos, tbl, chs)
