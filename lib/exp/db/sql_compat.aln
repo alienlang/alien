@@ -6,6 +6,7 @@
   (export
     SqlCompatResult make-sqlcompatresult sqlcompatresult-cols sqlcompatresult-rows sqlcompatresult-changes
     dbval->sqlval sqlval->dbval
+    db-sql-validate-staged
     db-sql-query db-sql-stage db-sql-exec)
 
   (import result :as res)
@@ -1040,6 +1041,29 @@
              ((res/Err e) (res/Err e))
              ((res/Ok _) (res/Ok t))))))))
 
+  ;; Enforce column CHECK constraints on the n most recently staged TxnPut rows in tx.
+  (def- check-staged-puts ((snap st/DbSnap) (ops (list st/TxnOp)) (n i64)) -> (res/Result bool dbt/DbErr)
+    (if (or (null ops) (fx<= n 0))
+      (res/Ok t)
+      (match (car ops)
+        ((st/TxnPut tid _ row)
+         (match (st/db-table-by-id snap tid)
+           ((res/Err e) (res/Err e))
+           ((res/Ok td)
+            (let ((cols (dbt/tableschema-cols (st/tabledata-schema td))))
+              (match (check-row-loop cols cols (dbt/dbrow-vals row))
+                ((res/Err e) (res/Err e))
+                ((res/Ok _) (check-staged-puts snap (cdr ops) (fx- n 1))))))))
+        (_ (check-staged-puts snap (cdr ops) (fx- n 1))))))
+
+  ;; Validate newly staged rows (added since pre-ops-len) against column CHECK constraints and durable UNIQUE indexes.
+  (def db-sql-validate-staged ((tx st/DbTxn) (pre-ops-len i64)) -> (res/Result bool dbt/DbErr)
+    (let* ((ops (st/dbtxn-ops tx))
+           (added (fx- (len ops) pre-ops-len)))
+      (match (check-staged-puts (st/dbtxn-staging-snap tx) ops added)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (project-indexes-after-script tx)))))
+
   ;; Stage SQL against the transaction snapshot, supporting UPSERT/EXPLAIN and the legacy script fallback.
   (def db-sql-stage ((tx st/DbTxn) (stmt-sql str) (params (list dbt/DbVal)))
       -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
@@ -1052,8 +1076,11 @@
             (match (adv/sql-stage-upsert tx spec params)
               ((res/Err e) (res/Err e))
               ((res/Ok pr)
-               (let ((out (cdr pr)))
-                 (res/Ok (cons (car pr) (make-sqlcompatresult (adv/upsertout-cols out) (adv/upsertout-rows out) (adv/upsertout-changes out))))))))))
+               (match (db-sql-validate-staged (car pr) (len (st/dbtxn-ops tx)))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (let ((out (cdr pr)))
+                    (res/Ok (cons (car pr) (make-sqlcompatresult (adv/upsertout-cols out) (adv/upsertout-rows out) (adv/upsertout-changes out))))))))))))
         ((adv/sql-explain-p stmt-sql)
          (match (db-sql-query (st/dbtxn-staging-snap tx) stmt-sql params)
            ((res/Err e) (res/Err e))
