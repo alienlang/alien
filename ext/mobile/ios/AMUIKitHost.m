@@ -920,6 +920,10 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       [bar addSubview:dismiss];
       [overlay addSubview:bar];
     } else if (es[i].pres_kind == AM_PRES_SHEET) {
+      /* On iOS 16+ with an attached window under AM_PROFILE_UI_V1, present a
+       * native UISheetPresentationController (custom detent + dismiss guard).
+       * Pre-iOS-16 or pre-window-attachment frames fall through to the overlay
+       * sheet container below so presentation state stays deterministic. */
       if (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window != nil) {
         if (@available(iOS 16.0, *)) {
           AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
