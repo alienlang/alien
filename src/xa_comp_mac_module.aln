@@ -2123,8 +2123,10 @@
         (list (xa-ta-rw-type t0 submap sdmap tamap tlim) (xa-ta-rw-expr-eval p0 submap sdmap tamap tlim nil))))
     (xa-ta-rw-type rawret submap sdmap tamap tlim)))
 
-;; Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations, keeping extra spec elements and
-;; an improper tail verbatim so `xa-mac-validate-fields` still rejects them after this pass.
+;; Expands type aliases across `struct`/`defstruct` or ADT variant field type annotations and, as `xa-ta-rw-params` does
+;; for a parameter, inside a `(field T pred)` invariant, whose nested `(lambda ((a Pos)) ...)` otherwise reached the
+;; generated constructor and accessor contracts with `Pos` unexpanded ("got struct:pos" under `--check-contracts`).
+;; Extra spec elements and an improper tail stay verbatim so `xa-mac-validate-fields` still rejects them after this pass.
 (def xa-ta-rw-struct-fields (fields submap sdmap tamap tlim acc)
   (cond
     ((null fields) (reverse acc))
@@ -2132,8 +2134,13 @@
     (t
      (let ((sp (car fields)))
        (if (and (pairp sp) (pairp (cdr sp)))
-         (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim
-           (cons (cons (car sp) (cons (xa-ta-rw-type (nth 1 sp) submap sdmap tamap tlim) (cdr (cdr sp)))) acc))
+         (let ((nt (xa-ta-rw-type (nth 1 sp) submap sdmap tamap tlim))
+               (tl (cdr (cdr sp))))
+           (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim
+             (cons (if (pairp tl)
+                     (cons (car sp) (cons nt (cons (xa-ta-rw-expr-eval (car tl) submap sdmap tamap tlim nil) (cdr tl))))
+                     (cons (car sp) (cons nt tl)))
+                   acc)))
          (xa-ta-rw-struct-fields (cdr fields) submap sdmap tamap tlim (cons sp acc)))))))
 
 ;; Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
@@ -2409,13 +2416,16 @@
 ;; `xa-ref-spec-kind` of a spec-shaped module annotation, classified against every type the module sees: its own
 ;; and unqualified imported types, the top-level types and an alias-qualified head, so `(Box2 Elem (vec Elem))` over
 ;; a top-level or `:as`-imported two-parameter `Box2` stays a type application rather than a refinement of `Box2`.
+;; A qualified or `:as`-imported head of resolved arity 0 (`a/Even`, `ga/Even`) is put in the map as such: absent, it
+;; read as a non-atomic base, so a binder sharing any type's name (`p` beside `(struct P ...)`, `str`) turned the spec
+;; into a type application that qualified the binder or left the module helper unbound.
 (def xa-mod-rspec-kind (texpr tpset env)
   (let ((ar (xa-mod-type-arity (car texpr) env))
         (top (xa-nth-safe 12 env)))
     (if (and (numberp ar) (> ar 0))
       0
-      (xa-ref-spec-kind texpr
-        (xa-mod-merge-arities (xa-avl-keys-stk (list top) nil) top (xa-mod-all-types-env env)) tpset))))
+      (let ((m (xa-mod-merge-arities (xa-avl-keys-stk (list top) nil) top (xa-mod-all-types-env env))))
+        (xa-ref-spec-kind texpr (if (equal ar 0) (xa-avl-put (xa-ref-low (car texpr)) 0 m) m) tpset)))))
 
 ;; Adds each type arity of `src` that the module map `acc` does not already carry.
 (def xa-mod-merge-arities (ks src acc)

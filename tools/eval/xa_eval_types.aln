@@ -851,11 +851,12 @@
        (xae-or-members-type-p (cdr p0) smap tpset)))
 
 ;; Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
-;; refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape.
+;; refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape,
+;; whose refined alias base contributes its own predicates too.
 (def xae-split-ret-refinement (rawret smap tpset)
   (let ((t12 (xae-t12-ret-refine rawret smap tpset)))
     (if (null t12)
-      (xae-split-ret-refinement-tp rawret smap tpset)
+      (xae-t12-ret-alias2 (xae-split-ret-refinement-tp rawret smap tpset) smap tpset)
       t12)))
 
 ;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.

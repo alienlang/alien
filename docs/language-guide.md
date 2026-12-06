@@ -1075,6 +1075,11 @@ to its base type, and every binder annotated with it gains the predicate as a co
   naming an atomic type, a 0-arity declared type or another alias, never a type that takes arguments, so
   `(map k (vec k))` and `(fn (a) bool)` stay ordinary type applications. The binder is a plain variable symbol
   that is not a declared type name or type parameter.
+- **Generic scopes**: a type parameter of the enclosing generic `def`, `struct` or `data`, `trait` or parameterized
+  `impl` always names that parameter, even where a refined alias shares its spelling: beside
+  `(type E (i64 p (even-p p)))`, `(def (id E) ((x E)) -> E x)` gets no `even-p` contract, and a type parameter is
+  never a refinement `Base`. A generic alias `(type (W a) ...)` carries no refinement, so `(W i64)` is its plain
+  expansion.
 - **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined alias (it
   would re-enter the alias being expanded) are all rejected. Predicates are ordinary pure expressions, so an
   effectful call inside one fails the capability check instead of smuggling an effect into a contract.

@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R59 (Neon R58 HIGH-4, MED-1): chained refined aliases keep every level under its own binder in alien-eval as
+;; in the compiler. Merging `NonEmpty` into `StartsA`'s binder `len` made `(len s)` call the checked string ("Not
+;; callable" under `--check-contracts`, see opus2_r59_ref_live), and the hygiene scan of the renamed predicates read
+;; `Weird`'s self-call `(p 1)` as a call of the parameter `x`, rejecting `f4` in alien-eval only.
+(type NonEmpty (str s (> (len s) 0)))
+(type StartsA (NonEmpty len (string-eq-at len 0 "a")))
+(def q ((n i64)) -> bool (> n 0))
+(type A1 (i64 p (q p)))
+(type B1 (A1 q (> q 10)))
+(type C1 (B1 r (< r 100)))
+(struct S (v B1))
+(type Weird (i64 p (or (> p 0) (and nil (p 1)))))
+(def f1 ((x StartsA)) -> str x)
+(def f2 ((x B1)) -> i64 x)
+(def f3 ((x i64)) -> C1 x)
+(def f4 ((x Weird)) -> i64 x)
+(def main () -> (list i64) (list (len (f1 "abc")) (f2 20) (s-v (make-s 30)) (f3 50) (f4 5)))
