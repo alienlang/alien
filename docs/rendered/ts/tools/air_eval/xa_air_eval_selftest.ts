@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 26 fns, 0 structs | 22 effectful]
+// [Alien pure view (ts) | 27 fns, 0 structs | 23 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -442,6 +442,19 @@ function xaireTests18(acc: XaaeStList): XaaeStList {
 }
 
 /**
+ * Runs self-test case `64.airl_vol_io_fences` covering l.load.vol, l.store.vol, and every
+ * compiler-verified attribute and positional symbol/string spelling of l.fence io-acq/io-rel/io-seq.
+ */
+// local
+/** @caps (!io !try) */
+function xaireTests19(acc: XaaeStList): XaaeStList {
+  const m64 = "(air-module m64\n             (attrs privileged)\n             (func xa_main () -> (i64 i64)\n               (attrs (effects read write sync))\n               (block entry ()\n                 (= (p ptr) (l.alloca (i 16)))\n                 (= (v32 i32) (l.trunc i32 (i 305419896)))\n                 (l.store.vol i32 p (i 0) v32)\n                 (l.fence (ord io-rel))\n                 (l.fence (ord \"io-rel\"))\n                 (l.fence (attr ordering \"io-rel\"))\n                 (l.fence (attr \"ordering\" \"io-rel\"))\n                 (l.fence io-rel)\n                 (l.fence \"io-rel\")\n                 (l.fence (sym io-rel))\n                 (l.fence (sym \"io-rel\"))\n                 (l.fence (str \"io-rel\"))\n                 (l.fence (ord io-rel) (src 1))\n                 (= (r32 i32) (l.load.vol i32 p (i 0)))\n                 (l.fence (ord io-acq))\n                 (l.fence (ord \"io-acq\"))\n                 (l.fence (attr ordering \"io-acq\"))\n                 (l.fence (attr \"ordering\" \"io-acq\"))\n                 (l.fence io-acq)\n                 (l.fence \"io-acq\")\n                 (l.fence (sym io-acq))\n                 (l.fence (sym \"io-acq\"))\n                 (l.fence (str \"io-acq\"))\n                 (l.fence (src 2) (ord io-acq))\n                 (l.store.vol i64 p (i 8) (i -1234567890123))\n                 (l.fence (ord io-seq))\n                 (l.fence (ord \"io-seq\"))\n                 (l.fence (attr ordering \"io-seq\"))\n                 (l.fence (attr \"ordering\" \"io-seq\"))\n                 (l.fence io-seq)\n                 (l.fence \"io-seq\")\n                 (l.fence (sym io-seq))\n                 (l.fence (sym \"io-seq\"))\n                 (l.fence (str \"io-seq\"))\n                 (l.fence \"io-seq\" (src 3))\n                 (\"l.fence\" (ord io-acq))\n                 (\"l.fence\" io-rel)\n                 (= (r64 i64) (l.load.vol i64 p (i 8)))\n                 (= (w32 i64) (l.zext i64 r32))\n                 (ret w32 r64))))";
+  const __th_1 = acc;
+  const __th_2 = xaireStCheck("64a.airl_vol_io_fences", m64, "xa_main", null, 10000n, null, sym("done"), "(values 305419896 -1234567890123)", __th_1);
+  return xaireStCheck("64b.airl_vol_io_fences_facts", m64, "xa_main", null, 10000n, true, sym("done"), "(values 305419896 -1234567890123)", __th_2);
+}
+
+/**
  * Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
  * fact-check, and privileged-op regression suite.
  */
@@ -466,7 +479,8 @@ export function xaireRunAllSelfTests(): XaaeStList {
   const __th_17 = xaireTests16(__th_16);
   const __th_18 = xaireTests17(__th_17);
   const __th_19 = xaireTests18(__th_18);
-  return reverse(__th_19);
+  const __th_20 = xaireTests19(__th_19);
+  return reverse(__th_20);
 }
 
 /** Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations. */

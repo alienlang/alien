@@ -59,31 +59,47 @@
       (skip-ws s (+ pos 1) n)
       pos))
 
-  ;; Scan a canonical double-quoted string literal preserving embedded NUL bytes.
-  (def- scan-str-loop ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
-    (if (>= pos n)
+  ;; Fast-path scan for unescaped string literals: zero per-byte allocations until '\\'.
+  (def- scan-str-fast ((s str) (start i64) (pos i64) (n i64)) -> FeStep
+    (if (fx>= pos n)
       (StepErr (p/AM-ERR-INVALID) "unterminated string literal")
       (let ((b (byte s pos)))
         (cond
-          ((= b 34)
+          ((fx= b 34)
+           (let ((out (sub s start pos)))
+             (if (c/utf8-valid? out)
+               (StepOk (make-parseout (SStr out) (fx+ pos 1)))
+               (StepErr (p/AM-ERR-UTF8) "invalid UTF-8 in string literal"))))
+          ((fx= b 92)
+           (let ((acc (if (fx> pos start) (list (sub s start pos)) nil)))
+             (scan-str-loop s pos n acc)))
+          (t (scan-str-fast s start (fx+ pos 1) n))))))
+
+  ;; Scan a canonical double-quoted string literal preserving embedded NUL bytes.
+  (def- scan-str-loop ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
+    (if (fx>= pos n)
+      (StepErr (p/AM-ERR-INVALID) "unterminated string literal")
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b 34)
            (let ((out (bytes-concat (reverse acc))))
              (if (c/utf8-valid? out)
-               (StepOk (make-parseout (SStr out) (+ pos 1)))
+               (StepOk (make-parseout (SStr out) (fx+ pos 1)))
                (StepErr (p/AM-ERR-UTF8) "invalid UTF-8 in string literal"))))
-          ((= b 92)
-           (if (>= (+ pos 1) n)
+          ((fx= b 92)
+           (if (fx>= (fx+ pos 1) n)
              (StepErr (p/AM-ERR-INVALID) "unterminated escape in string literal")
-             (let* ((e (byte s (+ pos 1)))
+             (let* ((e (byte s (fx+ pos 1)))
                     (ch (cond
-                          ((= e 110) (bytes-byte 10))
-                          ((= e 114) (bytes-byte 13))
-                          ((= e 116) (bytes-byte 9))
-                          ((= e 34) (bytes-byte 34))
-                          ((= e 92) (bytes-byte 92))
+                          ((fx= e 110) (bytes-byte 10))
+                          ((fx= e 114) (bytes-byte 13))
+                          ((fx= e 116) (bytes-byte 9))
+                          ((fx= e 34) (bytes-byte 34))
+                          ((fx= e 92) (bytes-byte 92))
                           (t (bytes-byte e)))))
-               (scan-str-loop s (+ pos 2) n (cons ch acc)))))
+               (scan-str-loop s (fx+ pos 2) n (cons ch acc)))))
           (t
-           (scan-str-loop s (+ pos 1) n (cons (bytes-byte b) acc)))))))
+           (scan-str-loop s (fx+ pos 1) n (cons (bytes-byte b) acc)))))))
 
   ;; Scan a pipe-escaped symbol |...| starting after the opening pipe.
   (def- scan-pipe-sym ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
@@ -158,20 +174,27 @@
               (t (parse-int-loop tok (+ i 1) n neg next))))))))
 
   ;; Classify a scanned atom token from canonical format-sexp output into SExpr.
+  ;; First-byte dispatch skips numeric/float/keyword checks in 1 compare for >90% of symbols.
   (def- classify-atom ((tok str)) -> SExpr
     (let ((n (len tok)))
-      (cond
-        ((equal tok "nil") (SNil))
-        ((equal tok "t") (SBool t))
-        ((equal tok "false") (SBool nil))
-        ((and (> n 0) (all-digits? tok 0 n))
-         (parse-int-loop tok 0 n nil 0))
-        ((and (> n 1) (= (byte tok 0) 45) (all-digits? tok 1 n))
-         (parse-int-loop tok 1 n t 0))
-        ((and (> n 1) (= (byte tok 0) 43) (all-digits? tok 1 n))
-         (parse-int-loop tok 1 n nil 0))
-        ((looks-like-float? tok) (SFloat tok))
-        (t (SSym tok)))))
+      (if (fx= n 0)
+        (SSym tok)
+        (let ((b0 (byte tok 0)))
+          (cond
+            ((and (fx>= b0 48) (fx<= b0 57))
+             (cond
+               ((all-digits? tok 1 n) (parse-int-loop tok 0 n nil 0))
+               ((looks-like-float? tok) (SFloat tok))
+               (t (SSym tok))))
+            ((or (fx= b0 45) (fx= b0 43))
+             (cond
+               ((and (fx> n 1) (all-digits? tok 1 n)) (parse-int-loop tok 1 n (fx= b0 45) 0))
+               ((looks-like-float? tok) (SFloat tok))
+               (t (SSym tok))))
+            ((and (fx= b0 116) (fx= n 1)) (SBool t))
+            ((and (fx= b0 110) (fx= n 3) (equal tok "nil")) (SNil))
+            ((and (fx= b0 102) (fx= n 5) (equal tok "false")) (SBool nil))
+            (t (SSym tok)))))))
 
   ;; Parse list elements until closing ')' in canonical format-sexp output.
   (def- parse-list-loop ((s str) (pos i64) (n i64) (acc (list SExpr))
@@ -217,7 +240,7 @@
             ((= b 40) (parse-list-loop s (+ p0 1) n nil nil))
             ((and (= b 35) (< (+ p0 1) n) (= (byte s (+ p0 1)) 40))
              (parse-list-loop s (+ p0 2) n nil t))
-            ((= b 34) (scan-str-loop s (+ p0 1) n nil))
+            ((= b 34) (scan-str-fast s (+ p0 1) (+ p0 1) n))
             ((= b 124) (scan-pipe-sym s (+ p0 1) n nil))
             (t
              (let ((end (scan-atom-end s p0 n)))
@@ -243,17 +266,29 @@
   ;; String/symbol utility helpers
   ;; ---------------------------------------------------------------------------
 
+  ;; True iff s[i..n) contains any ASCII uppercase byte 'A'..'Z'.
+  (def- has-ascii-upper? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (and (fx>= b 65) (fx<= b 90))
+          t
+          (has-ascii-upper? s (fx+ i 1) n)))))
+
   ;; Convert ASCII uppercase letters in s to lowercase for canonical struct aliases.
   (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (>= i n)
+    (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let* ((b (byte s i))
-             (lb (if (and (>= b 65) (<= b 90)) (+ b 32) b)))
-        (ascii-lower-loop s (+ i 1) n (cons (bytes-byte lb) acc)))))
+             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-loop s (fx+ i 1) n (cons (bytes-byte lb) acc)))))
 
-  ;; Return ASCII-lowercased copy of string s.
+  ;; Return ASCII-lowercased copy of string s (zero allocation when already lowercase).
   (def ascii-lower ((s str)) -> str
-    (ascii-lower-loop s 0 (len s) nil))
+    (let ((n (len s)))
+      (if (has-ascii-upper? s 0 n)
+        (ascii-lower-loop s 0 n nil)
+        s)))
 
   ;; Return true iff string s starts with prefix pre.
   (def str-starts-with? ((s str) (pre str)) -> bool

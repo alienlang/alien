@@ -268,6 +268,7 @@
            ((equal op "div-r") 65)
            ((equal op "divsd-xx") 89)
            (t (xa-op-id-bad op))))
+       (102 (if (equal op "fence") 186 (xa-op-id-bad op)))
        (105
          (cond
            ((equal op "imul-rr") 37)
@@ -1503,6 +1504,7 @@
                 ((and (fx= op1 3) (fx= (car (cdr prev)) 5) (fx= (car (cdr (cdr ins))) 5) (fx= (car (cdr (cdr prev))) (car (cdr (cdr (cdr ins))))))
                  (xa-peep-o2-fold-storeload (car (cdr (cdr (cdr prev)))) (car (cdr ins)) acc rem))
                 ((and (fx= op1 2)
+                   (fx= (car (cdr (cdr ins))) 5)
                    (fx= (car (cdr prev)) (car (cdr ins)))
                    (fx= (car (cdr (cdr prev))) (car (cdr (cdr ins))))
                    (fx= (car (cdr (cdr (cdr prev)))) (car (cdr (cdr (cdr ins)))))
@@ -1889,7 +1891,7 @@
 ;; Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 (def xa-gcd-regpos (op)
   (case op
-    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 103 104 105 142 150) nil)
+    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 54 55 68 75 103 104 105 142 150 186) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 139 163) '(1 2))
     ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 183 138 141 177 178)
      '(1))
@@ -2622,6 +2624,8 @@
     (178 (xa-cat3 "  wrgsbase " (xa-reg-name (nth 1 ins)) "\n"))
     (180 (xa-cat5 "  movdqu " (xa-xmm-name (nth 1 ins)) ", xmmword ptr [rip + " (xa-gas-lbl (nth 2 ins)) "]\n"))
     (181 (xa-gas-xx "  pcmpgtb " (nth 1 ins) (nth 2 ins)))
+    (186 (case (nth 1 ins) (0 "  lfence\n") (1 "  sfence\n") (2 "  mfence\n")
+           (else (error (cat "xa-gas-inst: invalid fence kind: " (str (nth 1 ins)))))))
     (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
 
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.

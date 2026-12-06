@@ -1603,7 +1603,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
                             )
                     )(tail(mr))
             )(head(mr))
-    )(xaire_extract_mty_and_rest(args, ("val" if al_equal(op, "l.store.wb") else None))) if al_equal(__xar_k, "l.store") or al_equal(__xar_k, "l.store.rel") or al_equal(__xar_k, "l.store.sc") or al_equal(__xar_k, "l.store.wb") else ((
+    )(xaire_extract_mty_and_rest(args, ("val" if al_equal(op, "l.store.wb") else None))) if al_equal(__xar_k, "l.store") or al_equal(__xar_k, "l.store.vol") or al_equal(__xar_k, "l.store.rel") or al_equal(__xar_k, "l.store.sc") or al_equal(__xar_k, "l.store.wb") else ((
         lambda mr:
             (
                 lambda mty:

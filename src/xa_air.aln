@@ -624,13 +624,18 @@
       (equal name "oom")
       (equal name "user")))
 
-;; Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
+;; Recognizes explicit hardware I/O orderings, which are valid only on l.fence.
+(def xa-air-io-ord-p (name) -> bool
+  (or (equal name "io-acq") (equal name "io-rel") (equal name "io-seq")))
+
+;; Recognizes the shared AIR ordering vocabulary; the verifier enforces per-op legality.
 (def xa-air-ord-valid-p (name) -> bool
   (or (equal name "rlx")
       (equal name "acq")
       (equal name "rel")
       (equal name "acqrel")
-      (equal name "sc")))
+      (equal name "sc")
+      (xa-air-io-ord-p name)))
 
 ;;; ============================================================================
 ;;; 3. Header Kinds (Appendix A), TC Slots (Appendix B), Facts
@@ -1004,6 +1009,7 @@
     ((equal op "l.spin-hint") '("l" "op" 0 0 128 24))
     ((equal op "l.srem")      '("l" "op" 2 2 32  0))
     ((equal op "l.store")     '("l" "op" 4 4 2   16))
+    ((equal op "l.store.vol") '("l" "op" 4 4 130 528))
     ((equal op "l.storex")    '("l" "op" 5 6 2   16))
     ((equal op "l.store.wb")  '("l" "op" 3 4 2   16))
     ((equal op "l.store.rel") '("l" "op" 4 4 130 24))

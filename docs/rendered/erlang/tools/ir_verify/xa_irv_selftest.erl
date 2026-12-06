@@ -123,7 +123,7 @@ xav_air_mir_pos_group_01() ->
             "xfn_frame_catch_enter",
             0,
             true,
-            [[0, "xfn_frame_catch_enter"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]]
+            [[0, "xfn_frame_catch_enter"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [4, 0, 7], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-tc-extra-args",
@@ -137,7 +137,7 @@ xav_air_mir_pos_group_01() ->
             "xfn_catch_enter_sched",
             0,
             true,
-            [[0, "xfn_catch_enter_sched"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [15, 0, 12], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]]
+            [[0, "xfn_catch_enter_sched"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 1, 208], [10, 1, 0], [5, "e", 10], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 10], [70, 2, 0], [11, 2, 8704], [0, 11], [15, 0, 12], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [3, 2, 24, 0], [71, 208, 2], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [4, 0, 7], [7, 13], [0, 12], [7, 13], [0, 13], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-frame-mv-marker",
@@ -604,7 +604,7 @@ xav_air_mir_pos_group_03() ->
             "xfn_r28_pos_2",
             1,
             true,
-            [[0, "xfn_r28_pos_2"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [142, 5, -16, 7], [70, 1, 208], [10, 1, 0], [5, "e", 9], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 9], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [4, 7, 7], [9, "rt_b_cons"], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [1, 4, 5], [19, 5], [21], [0, 12], [4, 11, 7], [3, 5, -16, 11], [1, 7, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [[0, "xfn_r28_pos_2"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [142, 5, -16, 7], [70, 1, 208], [10, 1, 0], [5, "e", 9], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 9], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [4, 7, 7], [9, "rt_b_cons"], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [1, 4, 5], [19, 5], [21], [0, 12], [4, 11, 7], [3, 5, -16, 11], [1, 7, 0], [4, 6, 7], [9, "rt_b_cons"], [9, "rt_type_err"]]
         ),
         ["air-mir-pos-r28-jtbl-dispatch-arms" | [
             'xa-air-mir-dump',
@@ -661,6 +661,7 @@ xav_air_mir_pos_group_03() ->
                         [4, 2, 0],
                         [4, 1, 7],
                         [9, "rt_alloc_clo"],
+                        [4, 7, 7],
                         [15, 11, "xfn_r31_pos_1b"],
                         [1, 10, 11],
                         [14, 9, 10, 0],
@@ -778,6 +779,13 @@ xav_air_mir_pos_group_03() ->
             [[0, "xfn_r16r_pos_1"], [1, 0, 7], [183, 0, 33], [1, 1, 6], [183, 1, 1], [183, 1, 63], [21]]
         ),
         xav_amir_pos(
+            "air-mir-pos-s2-io-fence-op186",
+            "xfn_s2_pos_1",
+            0,
+            true,
+            [[0, "xfn_s2_pos_1"], [1, 0, 7], [186, 0], [186, 1], [186, 2], [21]]
+        ),
+        xav_amir_pos(
             "air-mir-pos-o2r37-quad-label-lrip-classes",
             "xfn_o2r37_pos_5",
             0,
@@ -872,7 +880,7 @@ xav_air_neg_expected_group_01() ->
         al_cons("air-mir-neg-launder-nil-imul", "xfn_aneg24@11: R1 violation: raw/uninit value live in GC-root slot"),
         al_cons("air-mir-neg-launder-or-fx-nil", "xfn_aneg24b@13: R1 violation: raw/uninit value live in GC-root slot"),
         al_cons("air-mir-neg-launder-lea-fx-disp", "xfn_aneg24c@12: R1 violation: raw/uninit value live in GC-root slot"),
-        al_cons("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25@9: R3 violation: indirect tail jmp-r with rsp=-88"),
+        al_cons("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25@10: R3 violation: indirect tail jmp-r with rsp=-88"),
         al_cons("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26@16: R1 violation: raw/uninit value live in GC-root slot"),
         al_cons("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27@9: R1 violation: raw/uninit value live in GC-root slot"),
         al_cons("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28@11: R1 violation: raw/uninit value live in GC-root slot"),
@@ -1221,7 +1229,7 @@ xav_air_neg_expected_group_03() ->
         al_cons("air-mir-neg-r48-h3-ctop32-empty-chain", "xfn_r48_347@8: thread-context address escapes through a memory store"),
         al_cons("air-mir-neg-r48-h3-handler-rbx-tc", "xfn_r48_348@24: store through frame-derived address of unknown offset"),
         al_cons("air-mir-neg-r48-h3-handler-rbx-rbp", "xfn_r48_349@24: store through frame-derived address of unknown offset"),
-        al_cons("air-mir-neg-r48-h3-handler-rbx-root", "xfn_r48_350@36: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
+        al_cons("air-mir-neg-r48-h3-handler-rbx-root", "xfn_r48_350@37: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
         al_cons("air-mir-neg-r48-h3-handler-ret-dirty", "xfn_r48_351@38: R3 violation: ret with unrestored callee-saved reg"),
         al_cons("air-mir-neg-r48-h4-tcb-mv-count", "xfn_r48_352@19: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
         al_cons("air-mir-neg-r48-h4-tcb-mv-xchg", "xfn_r48_353@20: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons"),
@@ -1286,13 +1294,13 @@ xav_air_neg_expected_group_04() ->
         al_cons("air-mir-neg-r34-h3-stale-float-slot", "xfn_r34_405@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r34-h3-add-rsp-throw", "xfn_r34_406@33: unwind from rsp=-56 above the saved rsp=-112 of the catch record it targets"),
         al_cons("air-mir-neg-r34-h3-running-count-desync", "xfn_r34_407@39: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        al_cons("air-mir-neg-r34-h3-running-count-uaf", "xfn_r34_408@37: read of a GC slot never written or left unscanned across a GC call"),
+        al_cons("air-mir-neg-r34-h3-running-count-uaf", "xfn_r34_408@38: read of a GC slot never written or left unscanned across a GC call"),
         al_cons("air-mir-neg-r34-h3-ret-record-installed", "xfn_r34_409@25: R3 violation: ret with a catch record still installed"),
         al_cons("air-mir-neg-r34-h3-tail-record-installed", "xfn_r34_410@25: R3 violation: tail jmp to xfn_r34_410b with a catch record still installed"),
         al_cons("air-mir-neg-r34-h3-pop-below-entry", "xfn_r34_411@6: catch chain gs:[208] popped below the catch records this function installed"),
         al_cons("air-mir-neg-r34-h3-chain-cleared", "xfn_r34_412@4: catch chain gs:[208] cleared or set to a value that is not a catch record"),
         al_cons("air-mir-neg-r34-h3-nesting-mismatch", "xfn_r34_413 blk#6: MIR catch record nesting mismatch at merge"),
-        al_cons("air-mir-neg-r34-h3-trap-throw-raw-root", "xfn_r34_414@35: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-r34-h3-trap-throw-raw-root", "xfn_r34_414@36: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r34-h4-ctop32-null-record", "xfn_r34_415@10: thread-context address escapes through a memory store"),
         al_cons("air-mir-neg-r34-h4-ctop32-add-null-record", "xfn_r34_416@11: thread-context address escapes through a memory store"),
         al_cons("air-mir-neg-r34-h3-call-throw-r8-rbp", "xfn_r34_417@32: store through frame-derived address of unknown offset"),
@@ -1339,7 +1347,7 @@ xav_air_neg_expected_group_04() ->
         al_cons("air-mir-neg-r35-h5-rc-pop-hi-above-rsp", "xfn_r35_458@18: R3/R4 violation: pop rises into protected frame slot"),
         al_cons("air-mir-neg-r35-cempty-nonzero-fixconst", "xfn_r35_459@13: thread-context address escapes through a memory store"),
         al_cons("air-mir-neg-r28-h1-handler-recurse-retaddr", "xfn_r28_460@35: forbidden indirect call-r to local code label"),
-        al_cons("air-mir-neg-r28-h1-handler-recurse-after-call", "xfn_r28_461@37: forbidden indirect call-r to local code label"),
+        al_cons("air-mir-neg-r28-h1-handler-recurse-after-call", "xfn_r28_461@38: forbidden indirect call-r to local code label"),
         al_cons("air-mir-neg-r28-h1-handler-r11-callr", "xfn_r28_462@33: forbidden indirect call-r to local code label"),
         al_cons("air-mir-neg-r28-h1-handler-r11-copy-callr", "xfn_r28_463@34: forbidden indirect call-r to local code label"),
         al_cons("air-mir-neg-r28-h2-xmm-handler-retaddr", "xfn_r28_464@24: local code label escapes into an XMM register"),
@@ -1568,14 +1576,17 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..183: 182"),
+        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..186: 182"),
         al_cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         al_cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@6: unauthorized write to nursery pointer r12"),
         al_cons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
         al_cons("air-mir-neg-w10-nhr-dirty-r13-ret", "xfn_w10_680@9: R3 violation: ret with unrestored callee-saved reg"),
         al_cons("air-mir-neg-w10-nhr-alloc-call", "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"),
         al_cons("air-mir-neg-w10-nhr-user-call", "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed"),
-        al_cons("air-mir-neg-w10-nhr-trap-before-save", "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save")
+        al_cons("air-mir-neg-w10-nhr-trap-before-save", "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save"),
+        al_cons("air-mir-neg-s2-fence-kind-3", "xfn_s2_684@2: fence kind out of 0..2 in op 186"),
+        al_cons("air-mir-neg-s2-fence-kind-float", "xfn_s2_685@2: fence kind out of 0..2 in op 186"),
+        al_cons("air-mir-neg-s2-fence-extra-arg", "xfn_s2_686@2: fence kind out of 0..2 in op 186")
     ].
 
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative

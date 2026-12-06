@@ -1821,7 +1821,7 @@ func xaBeA64StoreToMem(ty any, baseReg any, disp any, opVal any, atomP any, locM
 	}
 }
 
-// Lower `l.store` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
+// Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 func xaBeA64EmitStore(args any, atomP any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 	rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()

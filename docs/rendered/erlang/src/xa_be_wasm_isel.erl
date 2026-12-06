@@ -2273,7 +2273,7 @@ xa_be_wasm_lower_inst(Ins, Bi, Ii, Fx, Mc, Acc) ->
             R_4 = xa_be_wasm_op(al_car(Args), 126, nil, Fx, Mc, Acc),
             al_cons(xa_be_wasm_set(D0, 126, Fx, al_cons(131, xa_obj_wasm_i64_const(-8, al_car(R_4)))), al_cdr(R_4))
         end),
-        (("l.load")("l.load.imm", "l.load.vol", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(Ins, Fx, Mc, Acc)),
+        (("l.load")("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(Ins, Fx, Mc, Acc)),
         (("l.store")("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store(Ins, Fx, Mc, Acc)),
         ("l.loadx")(xa_be_wasm_emit_loadx(Ins, Fx, Mc, Acc)),
         ("l.storex")(xa_be_wasm_emit_storex(Ins, Fx, Mc, Acc)),
@@ -2320,7 +2320,11 @@ xa_be_wasm_lower_inst(Ins, Bi, Ii, Fx, Mc, Acc) ->
         ("l.rotr32")(xa_be_wasm_emit_rotr32(Ins, Fx, Mc, Acc)),
         ("l.cycles")(xa_be_wasm_emit_nullary_call(Ins, "rt_wasm_clock_ns", xa_obj_wasm_i64_const(1, nil), Fx, Mc, Acc)),
         ("l.cpu.has")(al_cons(xa_be_wasm_set(D0, 126, Fx, xa_obj_wasm_i64_const(0, Acc)), Mc)),
-        (("l.fence")("l.spin-hint", "l.icache.flush", "v.zeroupper"))(al_cons(Acc, Mc)),
+        ("l.fence")(case al_truthy(xa_air_v_io_fence_ord(Args, xa_air_inst_attrs(Ins))) of
+            true -> error("unsupported on wasm32: native hardware I/O fence");
+            false -> al_cons(Acc, Mc)
+        end),
+        (("l.spin-hint")("l.icache.flush", "v.zeroupper"))(al_cons(Acc, Mc)),
         ("l.sys")(xa_be_wasm_emit_sys(Ins, Bi, Ii, Fx, Mc, Acc)),
         (("call")("call.u", "call.rt"))(xa_be_wasm_emit_call(Ins, Bi, Ii, Fx, Mc, Acc)),
         (("call.clo")("h.mv.call"))(xa_be_wasm_emit_call_clo(Ins, Bi, Ii, Fx, Mc, Acc)),
@@ -2992,7 +2996,9 @@ xa_be_wasm_op_supported_p(Op) ->
         ((al_len(Op) >= 2) andalso
             (al_sub(Op, 0, 2) =:= "l.") andalso
             (not al_null(xa_air_op_info(Op))) andalso
-            (not (Op =:= "l.alloca.dyn")))).
+            (not (Op =:= "l.alloca.dyn")) andalso
+            (not (Op =:= "l.load.vol")) andalso
+            (not (Op =:= "l.store.vol")))).
 
 %% Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
 xa_be_wasm_fn_unsup(Fn, Mc) ->
@@ -3035,36 +3041,39 @@ xa_be_wasm_unsup_insts(Insts, I, N, Mc) ->
             Args = xa_air_inst_args(Ins),
             M = case (not al_truthy(xa_be_wasm_op_supported_p(Op))) of
                 true -> ("AIR-L op " ++ Op);
-                false -> case (Op =:= "call.ext.raw") of
-                    true -> ("native-only call.ext.raw " ++ al_str(xa_air_v_op_arg1(al_car(Args))));
-                    false -> case (Op =:= "call.ext") of
-                        true -> S = al_str(xa_air_v_op_arg1(al_car(Args))),
-                        Imp = maps:get(S, maps:get("imports", Mc, nil), nil),
-                        case ((Imp =:= nil orelse Imp =:= []) orelse
-                            (not (xa_air_v_op_arg1(al_nth(1, Args)) == 0)) orelse
-                            (not (xa_list_len(al_cdr(al_cdr(Args))) == xa_list_len(al_nth(1, Imp))))) of
-                            true -> ("undeclared or mismatched host import " ++ S);
-                            false -> nil
-                        end;
-                        false -> case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) of
-                            true -> Nm = xa_air_v_callee_name(Args),
-                            case al_null(xa_be_wasm_fn_info(Nm, Mc)) of
-                                true -> xa_be_wasm_unsup_rt_msg(Nm, "call");
+                false -> case ((Op =:= "l.fence") andalso al_truthy(xa_air_v_io_fence_ord(Args, xa_air_inst_attrs(Ins)))) of
+                    true -> "native hardware I/O fence";
+                    false -> case (Op =:= "call.ext.raw") of
+                        true -> ("native-only call.ext.raw " ++ al_str(xa_air_v_op_arg1(al_car(Args))));
+                        false -> case (Op =:= "call.ext") of
+                            true -> S = al_str(xa_air_v_op_arg1(al_car(Args))),
+                            Imp = maps:get(S, maps:get("imports", Mc, nil), nil),
+                            case ((Imp =:= nil orelse Imp =:= []) orelse
+                                (not (xa_air_v_op_arg1(al_nth(1, Args)) == 0)) orelse
+                                (not (xa_list_len(al_cdr(al_cdr(Args))) == xa_list_len(al_nth(1, Imp))))) of
+                                true -> ("undeclared or mismatched host import " ++ S);
                                 false -> nil
                             end;
-                            false -> case (Op =:= "l.sym.addr") of
-                                true -> S_1 = al_str(xa_air_v_op_arg1(al_car(Args))),
-                                case (al_null(xa_be_wasm_code_lbl_name(S_1, Mc)) andalso
-                                    (not al_truthy(xa_be_wasm_data_lbl_known_p(S_1, Mc)))) of
-                                    true -> ("address of native-only symbol " ++ S_1);
+                            false -> case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) of
+                                true -> Nm = xa_air_v_callee_name(Args),
+                                case al_null(xa_be_wasm_fn_info(Nm, Mc)) of
+                                    true -> xa_be_wasm_unsup_rt_msg(Nm, "call");
                                     false -> nil
                                 end;
-                                false -> case ((Op =:= "h.clo.new") andalso al_null(al_cdr(Args))) of
-                                    true -> case al_null(xa_be_a64_clo_lbl(xa_air_v_callee_name(Args), maps:get("flm-any", Mc, nil))) of
-                                        true -> ("closure of " ++ xa_air_v_callee_name(Args));
+                                false -> case (Op =:= "l.sym.addr") of
+                                    true -> S_1 = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                    case (al_null(xa_be_wasm_code_lbl_name(S_1, Mc)) andalso
+                                        (not al_truthy(xa_be_wasm_data_lbl_known_p(S_1, Mc)))) of
+                                        true -> ("address of native-only symbol " ++ S_1);
                                         false -> nil
                                     end;
-                                    false -> nil
+                                    false -> case ((Op =:= "h.clo.new") andalso al_null(al_cdr(Args))) of
+                                        true -> case al_null(xa_be_a64_clo_lbl(xa_air_v_callee_name(Args), maps:get("flm-any", Mc, nil))) of
+                                            true -> ("closure of " ++ xa_air_v_callee_name(Args));
+                                            false -> nil
+                                        end;
+                                        false -> nil
+                                    end
                                 end
                             end
                         end

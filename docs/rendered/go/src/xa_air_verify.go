@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -852,6 +852,7 @@ func xaAirVMemOpP(opstr any) any {
 		alEqual(opstr, "l.load.imm") ||
 		alEqual(opstr, "l.load.vol") ||
 		alEqual(opstr, "l.store") ||
+		alEqual(opstr, "l.store.vol") ||
 		alEqual(opstr, "l.store.wb") ||
 		alEqual(opstr, "v.load") ||
 		alEqual(opstr, "v.store") ||
@@ -1037,6 +1038,7 @@ func xaAirVPtrMemLoadOpP(opstr any) any {
 // Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 func xaAirVPtrMemStoreOpP(opstr any) any {
 	return (alEqual(opstr, "l.store") ||
+		alEqual(opstr, "l.store.vol") ||
 		alEqual(opstr, "l.storex") ||
 		alEqual(opstr, "l.store.rel") ||
 		alEqual(opstr, "l.store.sc") ||
@@ -1222,7 +1224,9 @@ func xaAirVCheckTcOp(opstr any, args any, dsts any, valtbl any, privP any, fnNam
 
 // Rejects memory orderings that are semantically illegal for a specific atomic load, store, or fence op.
 func xaAirVAtomicOrdBadP(opstr any, ostr any) any {
-	if alEqual(opstr, "l.load.acq") {
+	if alTruthy(xaAirIoOrdP(ostr)) {
+		return (!(alEqual(opstr, "l.fence")))
+	} else if alEqual(opstr, "l.load.acq") {
 		return (alEqual(ostr, "rel") ||
 			alEqual(ostr, "release") ||
 			alEqual(ostr, "acqrel") ||
@@ -1318,26 +1322,69 @@ func xaAirVValTagNum(bname any, valtbl any, blocks any) any {
 	}
 }
 
+// Resolves the order attribute or the legacy positional fence operand, returning an attribute pair.
+func xaAirVExplicitOrd(opstr any, args any, attrs any) any {
+	oa1 := xaAirVGetAttr(attrs, "ord")
+	oa2 := func() any { if (oa1 == nil) { return xaAirVGetAttr(attrs, "ordering") }; return oa1 }()
+	if ((oa2 == nil) &&
+		alEqual(opstr, "l.fence") &&
+		pairp(args) &&
+		(alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) ||
+			alEq(xaAirVOpTag(alHead(args)), alSym("imm-str")))) {
+		return alCons(true, xaAirVOpArg1(alHead(args)))
+	} else {
+		return oa2
+	}
+}
+
+// Returns the hardware I/O fence order for both canonical attributes and positional spelling.
+func xaAirVIoFenceOrd(args any, attrs any) any {
+	oa := xaAirVExplicitOrd("l.fence", args, attrs)
+	ord := func() any { if (oa == nil) { return nil }; return alStr(alTail(oa)) }()
+	if alTruthy(xaAirIoOrdP(ord)) {
+		return ord
+	} else {
+		return nil
+	}
+}
+
+// Count both spellings so extra ordering clauses cannot be silently ignored.
+func xaAirVOrdAttrCount(attrs any) any {
+	return alWrap((xaAirVCountTag(attrs, "ord", 0) + xaAirVCountTag(attrs, "ordering", 0)))
+}
+
 // Verifies atomic ordering clauses and natural alignment of constant offsets (accounting for tagged val pointers).
 func xaAirVCheckAtomic(opstr any, flags any, args any, attrs any, valtbl any, blocks any, fnName any, blkName any, src any, errs any) any {
 	if ((flags & 8) == 0) {
-		return errs
+		if (pairp(attrs) && (xaAirVOrdAttrCount(attrs) > 0)) {
+			return xaAirVPushErr(
+				errs,
+				fnName,
+				blkName,
+				src,
+				"Ordering attributes are only valid on atomic ops and l.fence",
+			)
+		} else {
+			return errs
+		}
 	} else {
-		ordCnt := alWrap((xaAirVCountTag(attrs, "ord", 0) + xaAirVCountTag(attrs, "ordering", 0)))
-		e0 := func() any { if (ordCnt > 1) { return xaAirVPushErr(errs, fnName, blkName, src, alCat("Duplicate ord attribute on atomic op ", opstr)) }; return errs }()
-		oa1 := xaAirVGetAttr(attrs, "ord")
-		oa2 := func() any { if (oa1 == nil) { return xaAirVGetAttr(attrs, "ordering") }; return oa1 }()
-		oa := func() any {
-			if ((oa2 == nil) &&
-				alEqual(opstr, "l.fence") &&
-				pairp(args) &&
-				(alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) ||
-					alEq(xaAirVOpTag(alHead(args)), alSym("imm-str")))) {
-				return alCons(true, xaAirVOpArg1(alHead(args)))
+		ordCnt := xaAirVOrdAttrCount(attrs)
+		e0 := func() any {
+			if (ordCnt > 1) {
+				return xaAirVPushErr(errs, fnName, blkName, src, alCat("Duplicate ord attribute on atomic op ", opstr))
+			} else if (alEqual(opstr, "l.fence") && pairp(args) && (ordCnt > 0)) {
+				return xaAirVPushErr(
+					errs,
+					fnName,
+					blkName,
+					src,
+					"l.fence cannot mix a positional ordering and an ordering attribute",
+				)
 			} else {
-				return oa2
+				return errs
 			}
 		}()
+		oa := xaAirVExplicitOrd(opstr, args, attrs)
 		e1 := func() any {
 			if (oa == nil) {
 				if alTruthy(xaAirVAtomicNeedsOrdP(opstr)) {
@@ -1796,6 +1843,7 @@ func xaAirVTypingMemOpP(opstr any) bool {
 		alEqual(opstr, "l.load.sc") ||
 		alEqual(opstr, "l.loadx") ||
 		alEqual(opstr, "l.store") ||
+		alEqual(opstr, "l.store.vol") ||
 		alEqual(opstr, "l.store.rel") ||
 		alEqual(opstr, "l.store.sc") ||
 		alEqual(opstr, "l.storex") ||
@@ -1866,7 +1914,10 @@ func xaAirVCheckInstTypingMem(inst any, valtbl any, blocks any, dataMap any, fnM
 		} else {
 			return xaAirVPushErr(e3, fnName, blkName, src, "l.loadx index must be i64")
 		}
-	} else if (alEqual(opstr, "l.store") || alEqual(opstr, "l.store.rel") || alEqual(opstr, "l.store.sc")) {
+	} else if (alEqual(opstr, "l.store") ||
+		alEqual(opstr, "l.store.vol") ||
+		alEqual(opstr, "l.store.rel") ||
+		alEqual(opstr, "l.store.sc")) {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
 		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
@@ -2996,7 +3047,13 @@ func xaAirVCheckInstTypingSys(inst any, valtbl any, blocks any, dataMap any, fnM
 // Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
 func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap any, privP any, fnName any, blkName any, errs any) any {
 	opstr := alStr(xaAirInstOp(inst))
-	if alTruthy(xaAirVTypingMemOpP(opstr)) {
+	if alEqual(opstr, "l.fence") {
+		if (xaAirInstDsts(inst) == nil) {
+			return errs
+		} else {
+			return xaAirVPushErr(errs, fnName, blkName, xaAirInstSrc(inst), "l.fence cannot have dsts")
+		}
+	} else if alTruthy(xaAirVTypingMemOpP(opstr)) {
 		return xaAirVCheckInstTypingMem(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
 	} else if alTruthy(xaAirVTypingConvOpP(opstr)) {
 		return xaAirVCheckInstTypingConv(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs)
@@ -3753,7 +3810,9 @@ func xaAirVCheckTermStruct(term any, blocks any, blkidx any, valtbl any, dataMap
 				return eb
 			}
 		}()
-		e2a := xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, nil, e1)
+		attrs := xaAirTermAttrs(term)
+		e1a := func() any { if (pairp(attrs) && (xaAirVOrdAttrCount(attrs) > 0)) { return xaAirVPushErr(e1, fnName, blkName, src, "Ordering attributes are not valid on terminators") }; return e1 }()
+		e2a := xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, nil, e1a)
 		e2 := func() any {
 			if ((!alTruthy(xaAirVTailcallOpP(opstr))) &&
 				(!(xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard") == nil))) {

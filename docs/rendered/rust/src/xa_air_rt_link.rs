@@ -1328,7 +1328,11 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_call_clo", acc))
             } else if ((hd == "sdiv") || (hd == "udiv") || (hd == "srem") || (hd == "urem")) {
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
-            } else if ((hd == "xa-s-byte-at") || (hd == "xa-s-load-u64") || (hd == "xa-s-byte-put")) {
+            } else if ((hd == "xa-s-byte-at") ||
+                (hd == "xa-s-load-u64") ||
+                (hd == "xa-s-byte-put") ||
+                (hd == "xa-s-mmio-load") ||
+                (hd == "xa-s-mmio-put")) {
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
             } else if ((hd == "xa-s-load-w") || (hd == "xa-s-put-w")) {
                 let mode = xa_air_rt_kw_str(nth(3, form));
@@ -1339,7 +1343,7 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 } else {
                     cons("rt_prim_oob", acc)
                 })
-            } else if (hd == "xa-s-call-leaf") {
+            } else if ((hd == "xa-s-call-leaf") || (hd == "xa-s-call-leaf-sync")) {
                 let nm = xa_air_rt_lbl_str(nth(1, form));
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (if stringp(nm) { cons(nm, acc) } else { acc }))
             } else if (hd == "trap") {

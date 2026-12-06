@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 126 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1290,7 +1290,7 @@ function xaBeX64LoadI16Safe(dstXloc, baseReg, disp, fr, st) {
   }
 }
 
-/** Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc / l.load.vol) */
+/** Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc) */
 function xaBeX64LoadI16Atomic(dstXloc, opBase, opOff, locMap, vmap, fr, dataMap, st) {
   const dg = xaBeX64OpGprId(dstXloc);
   const needSaveRcx = al_bool((!(dg === 1n)));
@@ -1423,6 +1423,37 @@ function xaBeX64EmitScFence(fr, st) {
   const __th_1 = st;
   const __th_2 = xaBeX64Emit([4n, 11n, 0n], __th_1);
   return xaBeX64Emit([73n, 5n, xaBeX64FrTmp2(fr), 11n], __th_2);
+}
+
+/**
+ * Lower `l.fence`: emit hardware I/O fences via opcode 186 (0=lfence, 1=sfence, 2=mfence) for io-acq/io-rel/io-seq,
+ * preserving legacy `(ord ...)` lowering otherwise. On x86-64 sfence orders stores only (not a full release fence).
+ */
+function xaBeX64EmitFence(ins, args, fr, st) {
+  const ioOrd = xaAirVIoFenceOrd(args, xaAirInstAttrs(ins));
+  if (al_equal(ioOrd, "io-acq")) {
+    return xaBeX64Emit([186n, 0n], st);
+  } else if (al_equal(ioOrd, "io-rel")) {
+    return xaBeX64Emit([186n, 1n], st);
+  } else if (al_equal(ioOrd, "io-seq")) {
+    return xaBeX64Emit([186n, 2n], st);
+  } else {
+    const ord = (() => {
+      const h = xaAirVGetAttr(xaAirInstAttrs(ins), "ord");
+      if ((h === null)) {
+        return "sc";
+      } else {
+        return al_str(tail(h));
+      }
+    })();
+    if ((al_equal(ord, "sc") || al_equal(ord, "acqrel"))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64Emit([4n, 11n, 0n], __th_1);
+      return xaBeX64Emit([73n, 5n, xaBeX64FrTmp2(fr), 11n], __th_2);
+    } else {
+      return st;
+    }
+  }
 }
 
 /**
@@ -1569,7 +1600,7 @@ function xaBeX64StoreToMem(ty, baseReg, disp, opVal, scP, locMap, vmap, fr, data
   }
 }
 
-/** Lower l.store / l.store.rel / l.store.sc using direct [base+disp32] or an address temp. */
+/** Lower l.store / l.store.vol / l.store.rel / l.store.sc using direct [base+disp32] or an address temp. */
 function xaBeX64EmitStore(args, scP, locMap, vmap, fr, dataMap, st) {
   const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
   const rem = (al_truthy(hasTy) ? tail(args) : args);

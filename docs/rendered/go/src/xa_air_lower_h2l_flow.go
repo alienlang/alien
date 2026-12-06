@@ -3432,8 +3432,7 @@ func xaAirH2lVsVloadSlot(ins any, subst any) any {
 	}
 }
 
-// True when `ins` is a call or raw store that could potentially mutate a heap vector (all `call`/`call.clo`/`call.u`/
-// `h.mv.call`, `l.store*`, and `call.rt` other than pure read-only accessors), requiring `vne` forwarding to reset.
+// True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
 func xaAirH2lVsCallClobbersP(ins any) any {
 	op0 := xaAirInstOp(ins)
 	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
@@ -3445,7 +3444,10 @@ func xaAirH2lVsCallClobbersP(ins any) any {
 		alEqual(op, "l.storex") ||
 		alEqual(op, "l.store.rel") ||
 		alEqual(op, "l.store.sc") ||
-		alEqual(op, "l.store.wb")) {
+		alEqual(op, "l.store.wb") ||
+		alEqual(op, "l.store.vol") ||
+		alEqual(op, "l.load.vol") ||
+		alEqual(op, "l.fence")) {
 		return true
 	} else if alEqual(op, "call.rt") {
 		args := xaAirInstArgs(ins)

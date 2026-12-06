@@ -3673,16 +3673,7 @@ def xa_be_x64_lower_inst_op_lf(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
     elif al_equal(opstr, "l.fcmp"):
         return xa_be_x64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "l.fence"):
-        ord = (
-            lambda h:
-                ("sc" if (h is None) else str(tail(h)))
-        )(xa_air_v_get_attr(xa_air_inst_attrs(ins), "ord"))
-        if (al_equal(ord, "sc") or al_equal(ord, "acqrel")):
-            __th_1 = st
-            __th_2 = xa_be_x64_emit([4, 11, 0], __th_1)
-            return xa_be_x64_emit([73, 5, xa_be_x64_fr_tmp2(fr), 11], __th_2)
-        else:
-            return st
+        return xa_be_x64_emit_fence(ins, args, fr, st)
     else:
         raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))
 
@@ -4040,7 +4031,7 @@ def xa_be_x64_lower_inst_op_lt(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
 
 # `l.s*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 def xa_be_x64_lower_inst_op_ls(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, dsts, data_map, loc_map, vmap, fr, valtbl, has_d0, d0, d0_ty, d0_xloc):
-    if al_equal(opstr, "l.store"):
+    if (al_equal(opstr, "l.store") or al_equal(opstr, "l.store.vol")):
         return xa_be_x64_emit_store(args, None, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "l.sub"):
         return xa_be_x64_emit_alu_gpr(
