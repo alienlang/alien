@@ -131,8 +131,11 @@ func alIntMul(a, b AlInt) AlInt {
 	return r
 }
 
-// TCP port number used for local loopback actor node communication.
-type Port = int64
+// Valid TCP port number (1..65535) used for local loopback actor node communication.
+type Port = int64 /* refine p: (and (>= p 1) (<= p 65535)) */
+
+// Closed singleton reply tag carried by verified TcpOk messages.
+type TcpOkTag = AlSym /* 'tcp-actors-ok */
 
 // Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = []int64
@@ -159,7 +162,7 @@ type TcpReq struct {
 func (TcpReq) isTcpMsg() {}
 
 type TcpOk struct {
-	Tag AlSym
+	Tag TcpOkTag
 	Doubled AlInt
 	Count int64
 }

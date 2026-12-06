@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 21 fns, 3 structs | 1 effectful]
+// [Alien pure view (ts) | 23 fns, 3 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -120,6 +120,15 @@ export namespace adt.core {
 
 // local namespace alias adt -> adt.core
 
+/** Non-negative 61-bit integer refinement alias. */
+export type NonNegI64 = bigint /* refine n: (>= n 0) */;
+
+/** Strictly positive 61-bit integer refinement alias. */
+export type PosI64 = bigint /* refine n: (> n 0) */;
+
+/** Closed singleton symbol union tagging the outcome of demo. */
+export type PureStatus = "pure-ok" | "pure-degraded";
+
 /** Optional integer score returning nil outside the supported tier range. */
 export type OptScore = bigint | null;
 
@@ -141,7 +150,7 @@ export type SimdStats = [bigint, bigint, bigint, bigint];
 /** Fixed 3-tuple packing magic tag, version number, and payload value. */
 export type HeaderInfo = [string, bigint, bigint];
 
-/** Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries. */
+/** Top-level result tuple returned by demo combining status, arena, ADT, SIMD, and header summaries. */
 export type DemoResult = [string, ArenaStats, AdtStats, SimdStats, HeaderInfo];
 
 /** Generic polymorphic tuple swap demonstrating explicit function-level type parameters. */
@@ -176,12 +185,29 @@ export function keepSeed<A>(_f: ((a0: A) => A), x: A): A {
 
 /** Caps a refined positive integer at 100 while preserving the >= 0 postcondition. */
 // local
-/** @requires (x > 0n) @ensures (result >= 0n) */
-function clampPos(x: bigint): bigint {
+function clampPos(x: PosI64): NonNegI64 {
   if ((x > 100n)) {
     return 100n;
   } else {
     return x;
+  }
+}
+
+/** Maps a closed PureStatus tag to its status code via exhaustive bare-key case (no catch-all arm). */
+// local
+function statusCode(st: PureStatus): bigint {
+  switch (st) {
+    case sym("pure-ok"):
+    {
+      return 1n;
+    }
+    case sym("pure-degraded"):
+    {
+      return 0n;
+    }
+    default: {
+      return null;
+    }
   }
 }
 
@@ -201,8 +227,7 @@ function computeAdtNone(fallback: bigint): bigint {
 
 /** Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination. */
 // local
-/** @requires (rem >= 0n) */
-function bumpI32(iv: Int32Array /* len=4 */, rem: bigint): Int32Array /* len=4 */ {
+function bumpI32(iv: Int32Array /* len=4 */, rem: NonNegI64): Int32Array /* len=4 */ {
   // decreases: rem
   if ((rem <= 0n)) {
     return iv;
@@ -214,6 +239,17 @@ function bumpI32(iv: Int32Array /* len=4 */, rem: bigint): Int32Array /* len=4 *
     } else {
       return iv;
     }
+  }
+}
+
+/** Polymorphic bounded dot product requiring both packed i32 vectors to share the same static length N. */
+// local
+function dotI32(a: Int32Array /* len=N */, b: Int32Array /* len=N */): NonNegI64 {
+  const raw = i32VecDot(a, b);
+  if (((raw >= 0n) && (raw <= 1000000n))) {
+    return raw;
+  } else {
+    return 0n;
   }
 }
 
@@ -240,8 +276,7 @@ function makeTagsU8(): Uint8Array /* len=5 */ {
 function simdSummary(): SimdStats {
   const w0 = makeWeightsI32();
   const iv1 = makeBumpedI32();
-  const idotRaw = ((al_len(w0) === al_len(iv1)) ? i32VecDot(w0, iv1) : 0n);
-  const idot = (((idotRaw >= 0n) && (idotRaw <= 1000000n)) ? idotRaw : 0n);
+  const idot = dotI32(w0, iv1);
   const isumRaw = iv1.reduce((a, b) => a + BigInt(b), 0n);
   const isum = (((isumRaw >= 0n) && (isumRaw <= 1000000n)) ? isumRaw : 0n);
   const uv1 = makeTagsU8();
@@ -324,8 +359,9 @@ export function demo(): DemoResult {
   const arenaRes = runArenaPass(seedVal, fallback);
   const simd = simdSummary();
   const hdr = makeHeader("ALIEN", 2n, al_vec_ref(arenaRes, 2n));
+  const st = ((statusCode(sym("pure-ok")) === 1n) ? sym("pure-ok") : sym("pure-degraded"));
   return [
-    sym("pure-ok"),
+    st,
     [
       al_vec_ref(arenaRes, 0n),
       al_vec_ref(arenaRes, 1n),

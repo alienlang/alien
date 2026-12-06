@@ -1539,6 +1539,40 @@ fn xa_acr_rt_core_tc_pool_get() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_acr_pagesz",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("pg"),
+                        sym("i64"),
+                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_pgsz"]], 0]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("pg"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![sym("set!"), sym("pg"), vec![sym("call"), "rt_acr_probe_pagesz"]],
+                        vec![
+                            sym("store-rel"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_pgsz"]],
+                            0,
+                            vec![sym("if"), vec![sym("=="), sym("pg"), 0], -1, sym("pg")]
+                        ]
+                    ]
+                ],
+                vec![sym("ret"), vec![sym("if"), vec![sym("<"), sym("pg"), 0], 0, sym("pg")]]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_acr_madvise_inward",
             vec![vec![sym("lo"), sym("i64")], vec![sym("hi"), sym("i64")]],
             sym("->"),
@@ -1550,36 +1584,7 @@ fn xa_acr_rt_core_tc_pool_get() -> Val {
                 vec![
                     sym("impl"),
                     vec![sym("apple"), vec![sym("set!"), sym("pg"), 16384]],
-                    vec![
-                        sym("portable"),
-                        vec![
-                            sym("progn"),
-                            vec![
-                                sym("set!"),
-                                sym("pg"),
-                                vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_pgsz"]], 0]
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![sym("=="), sym("pg"), 0],
-                                vec![
-                                    sym("progn"),
-                                    vec![sym("set!"), sym("pg"), vec![sym("call"), "rt_acr_probe_pagesz"]],
-                                    vec![
-                                        sym("if"),
-                                        vec![sym("!="), sym("pg"), 0],
-                                        vec![
-                                            sym("store-rel"),
-                                            sym("i64"),
-                                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_pgsz"]],
-                                            0,
-                                            sym("pg")
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
+                    vec![sym("portable"), vec![sym("set!"), sym("pg"), vec![sym("call"), "rt_acr_pagesz"]]]
                 ],
                 vec![sym("call-void"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")],
                 vec![sym("ret")]
@@ -1614,14 +1619,7 @@ fn xa_acr_rt_core_tc_pool_get() -> Val {
                 vec![
                     sym("impl"),
                     vec![sym("apple"), vec![sym("set!"), sym("pg"), 16384]],
-                    vec![
-                        sym("portable"),
-                        vec![
-                            sym("set!"),
-                            sym("pg"),
-                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_pgsz"]], 0]
-                        ]
-                    ]
+                    vec![sym("portable"), vec![sym("set!"), sym("pg"), vec![sym("call"), "rt_acr_pagesz"]]]
                 ],
                 vec![sym("if"), vec![sym("=="), sym("pg"), 0], vec![sym("ret")]],
                 vec![

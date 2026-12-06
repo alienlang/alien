@@ -1868,6 +1868,8 @@ export function xacPrintHelp(): bigint {
   print("  --no-shake                Disable dead-code elimination");
   print("  -O1, --O1                 Default fast optimization tier (~45 ms cold compile)");
   print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)");
+  print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64 Linux ELF/objects); docs/DEBUG-INFO.md");
+  print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)");
   print("  --profile                 Compile instrumented ELF64 and pass --profile on run");
   print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run");
   print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution");
@@ -2578,6 +2580,8 @@ function xacBoolFlagKey(a: string): unknown {
     return "o2";
   } else if (al_equal(a, "--profile")) {
     return "profile";
+  } else if ((al_equal(a, "-g") || al_equal(a, "--debug-info"))) {
+    return "debug-info";
   } else {
     return null;
   }
@@ -2717,6 +2721,8 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacTakeLinkArg(a, rest, opts, "link-libs-rev");
     } else if (al_equal(a, "--link-dir")) {
       return xacTakeLinkArg(a, rest, opts, "link-dirs-rev");
+    } else if (al_equal(a, "--debug-prefix-map")) {
+      return xacTakeLinkArg(a, rest, opts, "debug-prefix-map-rev");
     } else if (al_equal(a, "--gc-size")) {
       return xacTakeGcSize(a, rest, opts);
     } else if ((al_equal(a, "--lean-out") || al_equal(a, "--out") || al_equal(a, "--render-out"))) {

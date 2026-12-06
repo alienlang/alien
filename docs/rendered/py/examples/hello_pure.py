@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 21 fns, 3 structs | 1 effectful]
+# [Alien pure view (python) | 23 fns, 3 structs | 1 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -6,6 +6,7 @@ A = TypeVar("A")
 Err = TypeVar("Err")
 Ok = TypeVar("Ok")
 from typing import Annotated
+from typing import Literal
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -14,6 +15,20 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -93,6 +108,15 @@ def adt_core__score_result(opt: AdtCore__Option[AdtCore__Result[int, str]]) -> i
     assert (result >= 0), "ensures"
     return result
 
+# Non-negative 61-bit integer refinement alias.
+type NonNegI64 = Annotated[int, "refine n: (>= n 0)"]
+
+# Strictly positive 61-bit integer refinement alias.
+type PosI64 = Annotated[int, "refine n: (> n 0)"]
+
+# Closed singleton symbol union tagging the outcome of demo.
+type PureStatus = Literal["pure-ok", "pure-degraded"]
+
 # Optional integer score returning nil outside the supported tier range.
 type OptScore = int | None
 
@@ -114,7 +138,7 @@ type SimdStats = tuple[int, int, int, int]
 # Fixed 3-tuple packing magic tag, version number, and payload value.
 type HeaderInfo = tuple[str, int, int]
 
-# Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+# Top-level result tuple returned by demo combining status, arena, ADT, SIMD, and header summaries.
 type DemoResult = tuple[str, ArenaStats, AdtStats, SimdStats, HeaderInfo]
 
 # Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
@@ -143,14 +167,22 @@ def keep_seed[A](_f: Callable[[A], A], x: A) -> A:
 
 # Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 # local
-def clamp_pos(x: int) -> int:
-    assert (x > 0), "requires"
+def clamp_pos(x: PosI64) -> NonNegI64:
     if (x > 100):
-        result = 100
+        return 100
     else:
-        result = x
-    assert (result >= 0), "ensures"
-    return result
+        return x
+
+# Maps a closed PureStatus tag to its status code via exhaustive bare-key case (no catch-all arm).
+# local
+def status_code(st: PureStatus) -> int:
+    __xar_case_k = st
+    if al_equal(__xar_case_k, sym("pure-ok")):
+        return 1
+    elif al_equal(__xar_case_k, sym("pure-degraded")):
+        return 0
+    else:
+        return None
 
 # Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
 # local
@@ -166,9 +198,8 @@ def compute_adt_none(fallback: int) -> int:
 
 # Increments elements [0, rem) of a linear 4-lane !i32-vec in place with verified bounds and termination.
 # local
-def bump_i32(iv: Annotated[list[int], 4], rem: int) -> Annotated[list[int], 4]:
+def bump_i32(iv: Annotated[list[int], 4], rem: NonNegI64) -> Annotated[list[int], 4]:
     # decreases: rem
-    assert (rem >= 0), "requires"
     if (rem <= 0):
         return iv
     else:
@@ -178,6 +209,15 @@ def bump_i32(iv: Annotated[list[int], 4], rem: int) -> Annotated[list[int], 4]:
             return bump_i32(i32_vec_set(iv, idx, ((cur + 1) if ((cur >= -1000000) and (cur <= 1000000)) else cur)), idx)
         else:
             return iv
+
+# Polymorphic bounded dot product requiring both packed i32 vectors to share the same static length N.
+# local
+def dot_i32(a: Annotated[list[int], "N"], b: Annotated[list[int], "N"]) -> NonNegI64:
+    raw = i32_vec_dot(a, b)
+    if ((raw >= 0) and (raw <= 1000000)):
+        return raw
+    else:
+        return 0
 
 # Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 # local
@@ -199,8 +239,7 @@ def make_tags_u8() -> Annotated[list[int], 5]:
 def simd_summary() -> SimdStats:
     w0 = make_weights_i32()
     iv1 = make_bumped_i32()
-    idot_raw = (i32_vec_dot(w0, iv1) if al_num_eq(al_len(w0), al_len(iv1)) else 0)
-    idot = (idot_raw if ((idot_raw >= 0) and (idot_raw <= 1000000)) else 0)
+    idot = dot_i32(w0, iv1)
     isum_raw = sum(iv1)
     isum = (isum_raw if ((isum_raw >= 0) and (isum_raw <= 1000000)) else 0)
     uv1 = make_tags_u8()
@@ -264,8 +303,9 @@ def demo() -> DemoResult:
     arena_res = run_arena_pass(seed_val, fallback)
     simd = simd_summary()
     hdr = make_header("ALIEN", 2, arena_res[2])
+    st = (sym("pure-ok") if al_num_eq(status_code(sym("pure-ok")), 1) else sym("pure-degraded"))
     return [
-        sym("pure-ok"),
+        st,
         [arena_res[0], arena_res[1], arena_res[2], arena_res[3]],
         [arena_res[4], arena_res[5]],
         simd,

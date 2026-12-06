@@ -1022,7 +1022,7 @@ function xaAirRtW1sRtGcRunPathCForm() {
       ],
       [sym("semi0"), sym("i64"), [sym("tc-load"), sym("semi-size")]],
       [
-        sym("new_sz"),
+        sym("new_sz0"),
         sym("i64"),
         [
           sym("if"),
@@ -1030,6 +1030,11 @@ function xaAirRtW1sRtGcRunPathCForm() {
           65536n,
           [sym("+"), sym("semi0"), sym("nsz")]
         ]
+      ],
+      [
+        sym("new_sz"),
+        sym("i64"),
+        [sym("if"), [sym("u>"), sym("new_sz0"), 4294967296n], 4294967296n, sym("new_sz0")]
       ],
       [sym("ring_keep"), sym("i64"), [sym("and"), sym("alt_s"), 1n]],
       [sym("ring_use"), sym("i64"), 0n],
@@ -1048,7 +1053,15 @@ function xaAirRtW1sRtGcRunPathCForm() {
           [sym("ret")]
         ]
       ],
-      [sym("set!"), sym("new_sz"), [sym("shl"), sym("new_sz"), 1n]]
+      [
+        sym("let"),
+        [[sym("dbl"), sym("i64"), [sym("shl"), sym("new_sz"), 1n]]],
+        [
+          sym("set!"),
+          sym("new_sz"),
+          [sym("if"), [sym("u>"), sym("dbl"), 4294967296n], 4294967296n, sym("dbl")]
+        ]
+      ]
     ],
     [
       sym("if"),
@@ -1254,12 +1267,25 @@ function xaAirRtW1sRtGcRunPathCInner() {
         [
           [sym("live_o"), sym("i64"), [sym("-"), sym("final_to"), sym("new_old")]],
           [sym("s_need"), sym("i64"), [sym("shl"), sym("live_o"), 1n]],
-          [sym("s_cur"), sym("i64"), [sym("if"), [sym("=="), sym("semi0"), 0n], sym("new_sz"), sym("semi0")]]
+          [sym("s_cur0"), sym("i64"), [sym("if"), [sym("u<"), sym("nsz"), 65536n], 65536n, sym("nsz")]],
+          [
+            sym("s_cur"),
+            sym("i64"),
+            [sym("if"), [sym("u>"), sym("s_cur0"), 2147483648n], 2147483648n, sym("s_cur0")]
+          ]
         ],
         [
           sym("while"),
-          [sym("u<="), sym("s_cur"), sym("s_need")],
-          [sym("set!"), sym("s_cur"), [sym("shl"), sym("s_cur"), 1n]]
+          [sym("and"), [sym("u<="), sym("s_cur"), sym("s_need")], [sym("u<"), sym("s_cur"), 2147483648n]],
+          [
+            sym("let"),
+            [[sym("sd"), sym("i64"), [sym("shl"), sym("s_cur"), 1n]]],
+            [
+              sym("set!"),
+              sym("s_cur"),
+              [sym("if"), [sym("u>"), sym("sd"), 2147483648n], 2147483648n, sym("sd")]
+            ]
+          ]
         ],
         [sym("tc-store"), sym("semi-size"), sym("s_cur")],
         [sym("tc-store"), sym("gc-bytes-live"), sym("live_o")]
@@ -4593,15 +4619,36 @@ function xaAirRtW1sGcArenaRoutinesBPart09() {
             sym("i64"),
             [sym("+"), [sym("if"), [sym("u>"), sym("semi"), sym("k0")], sym("semi"), sym("k0")], sym("yz")]
           ],
+          [sym("pg_m"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16383n, 4095n]],
+          [sym("pg_n"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], -16384n, -4096n]],
+          [sym("keep0"), sym("i64"), [sym("and"), [sym("+"), sym("k1"), sym("pg_m")], sym("pg_n")]],
+          [sym("min_raw"), sym("i64"), [sym("+"), sym("live_o"), sym("req")]],
+          [sym("min_k"), sym("i64"), [sym("and"), [sym("+"), sym("min_raw"), sym("pg_m")], sym("pg_n")]],
           [
-            sym("keep"),
+            sym("cap_raw"),
             sym("i64"),
             [
               sym("if"),
-              [sym("=="), [sym("arch-id")], 1n],
-              [sym("and"), [sym("+"), sym("k1"), 16383n], -16384n],
-              [sym("and"), [sym("+"), sym("k1"), 4095n], -4096n]
+              [sym("u>"), 4294967296n, [sym("+"), sym("yz"), 16384n]],
+              [sym("-"), 4294967296n, [sym("+"), sym("yz"), 16384n]],
+              4294967296n
             ]
+          ],
+          [sym("cap0"), sym("i64"), [sym("and"), sym("cap_raw"), sym("pg_n")]],
+          [
+            sym("cap"),
+            sym("i64"),
+            [sym("if"), [sym("u>"), sym("min_k"), sym("cap0")], sym("min_k"), sym("cap0")]
+          ],
+          [
+            sym("keep1"),
+            sym("i64"),
+            [sym("if"), [sym("u<"), sym("keep0"), sym("cap")], sym("keep0"), sym("cap")]
+          ],
+          [
+            sym("keep"),
+            sym("i64"),
+            [sym("if"), [sym("u<"), sym("keep1"), sym("min_k")], sym("min_k"), sym("keep1")]
           ]
         ],
         [sym("ret"), [sym("if"), [sym("u<"), sym("keep"), sym("new_sz")], sym("keep"), sym("new_sz")]]

@@ -88,27 +88,164 @@
           ((fx>= b 240) (let ((k (clean-len s n f lo bit i))) (if (fx= k 0) i (skip-clean s n f lo bit (fx+ i k) 0))))
           (t i)))))
 
-  ;; skip-clean for NFC: two- and three-byte scalars are tested straight from their bytes against the NFC bit set
-  ;; (one index read for most blocks), leads below 0xCC (U+0300) are always clean.
-  (def- skip-nfc ((s str) (n i64) (i i64) (run i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (cond
-          ((fx< b 128)
-           (if (fx< run 16) (skip-nfc s n (fx+ i 1) (fx+ run 1)) (skip-nfc s n (bytes-find-non-ascii s i) 0)))
-          ((and (fx< b 224) (fx>= b 194) (fx< (fx+ i 1) n))
-           (let ((c (byte s (fx+ i 1))))
-             (if (and (fx= (fxand c 192) 128) (or (fx< b 204) (nd/nfc-clean2 b c))) (skip-nfc s n (fx+ i 2) 0) i)))
-          ((and (fx>= b 224) (fx< b 240) (fx< (fx+ i 2) n))
-           (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
-             (if (and (fx= (fxand c2 192) 128) (u/ok3 b c1) (nd/nfc-clean3 b c1 c2)) (skip-nfc s n (fx+ i 3) 0) i)))
-          ((fx>= b 240) (let ((k (clean-len s n 0 768 1 i))) (if (fx= k 0) i (skip-nfc s n (fx+ i k) 0))))
-          (t i)))))
+  ;; Scalar of the well-formed four-byte sequence in the low bytes of word w.
+  (defmacro cp-w4 (w)
+    `(let ((w# ,w))
+       (fxor (fxor (fxshl (fxand w# 7) 18) (fxshl (fxand (fxshr w# 8) 63) 12))
+             (fxor (fxshl (fxand (fxshr w# 16) 63) 6) (fxand (fxshr w# 24) 63)))))
 
-  ;; skip-clean, specialized for NFC.
-  (def- skip ((s str) (n i64) (f i64) (i i64)) -> i64
-    (if (fx= f 0) (skip-nfc s n i 0) (skip-clean s n f (clean-below f) (fxshl 1 f) i 0)))
+  ;; Scalar of the three-byte sequence in the low bytes of word w.
+  (defmacro cp-w3 (w)
+    `(let ((w# ,w)) (fxor (fxor (fxshl (fxand w# 15) 12) (fxand (fxshr w# 2) 4032)) (fxand (fxshr w# 16) 63))))
+
+  ;; skip-clean for NFC (f 0) or NFD (f 1), one little-endian word at a time while four bytes remain: ASCII through
+  ;; u/ascii-step, two-, three- and four-byte sequences tested straight from the word against the form's bit set (a
+  ;; second two-byte sequence in the same word too), a starter outside it stops, and a canonically encoded
+  ;; non-starter goes through skip-mark (last is the class of the previous code point, 0 after a starter); the last
+  ;; three bytes and anything else through skip-clean.
+  (defmacro skip-word (self f lo bit clean2 clean3 clean4)
+    `(if (fx> (fx+ i 4) n)
+       (skip-clean s n ,f ,lo ,bit i 0)
+       (let ((w (bytes-u32-at s i)))
+         (cond
+           ((fx= (fxand w 128) 0) (,self s n (u/ascii-step s n i w) 0))
+           ((u/w2? w)
+            (cond ((,clean2 w)
+                   (let ((h (fxshr w 16))) (if (and (u/w2? h) (,clean2 h)) (,self s n (fx+ i 4) 0) (,self s n (fx+ i 2) 0))))
+                  ((nd/starter-w2 w) i)
+                  ((fx> (fxand w 30) 0) (skip-mark s n ,f i (fx+ i 2) (fxor (fxshl (fxand w 31) 6) (fxand (fxshr w 8) 63)) last))
+                  (t i)))
+           ((u/w3? w)
+            (cond ((,clean3 w) (,self s n (fx+ i 3) 0))
+                  ((nd/starter-w3 w) i)
+                  ((let ((cp (cp-w3 w))) (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343))))
+                   (skip-mark s n ,f i (fx+ i 3) (cp-w3 w) last))
+                  (t i)))
+           ((u/w4? w)
+            (cond ((,clean4 w) (,self s n (fx+ i 4) 0))
+                  ((nd/starter-w4 w) i)
+                  ((let ((cp (cp-w4 w))) (and (fx>= cp 65536) (fx<= cp 1114111))) (skip-mark s n ,f i (fx+ i 4) (cp-w4 w) last))
+                  (t i)))
+           (t (let ((k (clean-len s n ,f ,lo ,bit i))) (if (fx= k 0) i (,self s n (fx+ i k) 0))))))))
+
+  ;; skip-word for NFC.
+  (def- skip-nfc ((s str) (n i64) (i i64) (last i64)) -> i64
+    (skip-word skip-nfc 0 768 1 nd/nfc-clean-w2 nd/nfc-clean-w3 nd/nfc-clean-w4))
+
+  ;; skip-word for NFD.
+  (def- skip-nfd ((s str) (n i64) (i i64) (last i64)) -> i64
+    (skip-word skip-nfd 1 192 2 nd/nfd-clean-w2 nd/nfd-clean-w3 nd/nfd-clean-w4))
+
+  ;; The canonically encoded code point cp at bytes i..j, which is not a boundary under form f (0 NFC, 1 NFD):
+  ;; skipping continues after it when it is a non-starter with quick check Yes in canonical order after last, else
+  ;; stops at i.
+  (def- skip-mark ((s str) (n i64) (f i64) (i i64) (j i64) (cp i64) (last i64)) -> i64
+    (let* ((info (nd/norm-info f (nd/norm-class cp))) (c (fxshr info 2)))
+      (cond
+        ((not (and (fx= (fxand info 3) 0) (fx> c 0) (fx>= c last))) i)
+        ((fx= f 0) (skip-nfc s n j c))
+        (t (skip-nfd s n j c)))))
+
+  ;; Combining class of the well-formed code point at byte p.
+  (def- ccc-at ((s str) (p i64)) -> i64
+    (ccc-of (fxshr (u/dec s p (len s)) 3)))
+
+  ;; Start of the segment that holds byte j > 0 of well-formed text: the last code point before j with combining
+  ;; class 0 (0 when there is none).
+  (def- seg-before ((s str) (j i64)) -> i64
+    (let ((p (u/prev-start s j)))
+      (if (and (fx> p 0) (fx> (ccc-at s p) 0)) (seg-before s p) p)))
+
+  ;; skip-clean, specialized for NFC and NFD (which also pass in-order non-starters with quick check Yes; last is the
+  ;; class of the code point before i).
+  (def- skip ((s str) (n i64) (f i64) (i i64) (last i64)) -> i64
+    (case f
+      (0 (skip-nfc s n i last))
+      (1 (skip-nfd s n i last))
+      (else (skip-clean s n f (clean-below f) (fxshl 1 f) i 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; NFD fast path
+  ;; ---------------------------------------------------------------------------
+
+  ;; NFD at byte j, where skip stopped: a starter whose canonical decomposition is stored as UTF-8 (nd/nfd-fast) or
+  ;; a Hangul syllable, followed by a code point that cannot reorder with it, is written straight to out; anything
+  ;; else continues through the segment machinery (seg, copied and last as in scan; seg -1 when skip passed code
+  ;; points since the segment state was known, so the fallback recomputes seg and last).
+  (def- nfd-try ((s str) (n i64) (j i64) (seg i64) (copied i64) (last i64) (out !strbuf) (buf !i64-vec))
+                 -> (res/Result str str)
+    (let ((d (word-dec s n j)))
+      (if (fx< d 0)
+        (bad j)
+        (let* ((cp (fxshr d 3))
+               (k (fx+ j (fxand d 7)))
+               (v (cond ((and (fx>= cp 44032) (fx<= cp 55203)) -1) ((fx< cp 192) 0) (t (nd/nfd-fast cp)))))
+          (cond
+            ((and (not (fx= v 0)) (nfd-safe? s n k)) (nfd-put s n j k cp v copied out buf))
+            ((fx< seg 0) (scan-cp s n 1 j cp k (seg-before s j) copied nil (ccc-at s (u/prev-start s j)) out buf))
+            (t (scan-cp s n 1 j cp k seg copied nil last out buf)))))))
+
+  ;; u/dec of the code point at byte j, decoding well-formed two- and three-byte sequences straight from the word
+  ;; read there (overlong forms and surrogates go through u/dec, which rejects them).
+  (def- word-dec ((s str) (n i64) (j i64)) -> i64
+    (if (fx> (fx+ j 4) n)
+      (u/dec s j n)
+      (let ((w (bytes-u32-at s j)))
+        (cond
+          ((and (u/w2? w) (fx> (fxand w 30) 0)) (fxor (fxshl (fxor (fxshl (fxand w 31) 6) (fxand (fxshr w 8) 63)) 3) 2))
+          ((u/w3? w)
+           (let ((cp (fxor (fxor (fxshl (fxand w 15) 12) (fxand (fxshr w 2) 4032)) (fxand (fxshr w 16) 63))))
+             (if (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343))) (fxor (fxshl cp 3) 3) (u/dec s j n))))
+          (t (u/dec s j n))))))
+
+  ;; True when the code point at byte k (if any) cannot reorder with a decomposition that starts with a starter: it
+  ;; is a starter whose own decomposition, if any, also starts with one.
+  (def- nfd-safe? ((s str) (n i64) (k i64)) -> bool
+    (or (fx>= k n)
+        (fx< (byte s k) 128)
+        (and (fx<= (fx+ k 4) n)
+             (let ((w (bytes-u32-at s k)))
+               (or (and (u/w2? w) (nd/nfd-clean-w2 w)) (and (u/w3? w) (nd/nfd-clean-w3 w)))))
+        (let ((d (u/dec s k n)))
+          (and (fx> d 0)
+               (let* ((cp (fxshr d 3)) (c (if (fx< cp 192) 0 (nd/norm-class cp))))
+                 (or (fx= c 0)
+                     (let ((info (nd/norm-info 1 c)))
+                       (and (fx= (fxshr info 2) 0)
+                            (or (fx= (fxand info 3) 0) (and (fx>= cp 44032) (fx<= cp 55203)) (fx> (nd/nfd-fast cp) 0))))))))))
+
+  ;; Byte length of the NFD fast path decomposition v (-1: the Hangul syllable cp).
+  (def- nfd-size ((cp i64) (v i64)) -> i64
+    (cond
+      ((fx> v 0) (fxand v 31))
+      ((fx= (hangul-t cp) 0) 6)
+      (t 9)))
+
+  ;; T index (0 for none) of the Hangul syllable cp: (cp - U+AC00) mod 28, with the exact multiply-shift quotient.
+  (def- hangul-t ((cp i64)) -> i64
+    (let ((si (fx- cp 44032))) (fx- si (fx* (fxshr (fx* si 9363) 18) 28))))
+
+  ;; Appends the NFD fast path decomposition v of cp (one slice of nd/nfd-utf8, or the Hangul L V pair and T jamo).
+  (def- nfd-bytes ((out !strbuf) (cp i64) (v i64)) -> !strbuf
+    (if (fx> v 0)
+      (strbuf-push-slice! out (nd/nfd-utf8) (fxshr v 5) (fx+ (fxshr v 5) (fxand v 31)))
+      (let* ((si (fx- cp 44032)) (o (fx* (fxshr (fx* si 9363) 18) 6)) (tt (hangul-t cp)))
+        (if (fx= tt 0)
+          (strbuf-push-slice! out (nd/nfd-lv) o (fx+ o 6))
+          (strbuf-push-slice! (strbuf-push-slice! out (nd/nfd-lv) o (fx+ o 6)) (nd/nfd-t) (fx* tt 3) (fx+ (fx* tt 3) 3))))))
+
+  ;; Writes s[copied..j) and the decomposition v of cp at bytes j..k (sizing out on the first write), then resumes
+  ;; the scan at k as a segment start.
+  (def- nfd-put ((s str) (n i64) (j i64) (k i64) (cp i64) (v i64) (copied i64) (out !strbuf) (buf !i64-vec))
+                 -> (res/Result str str)
+    (let ((size (nfd-size cp v)))
+      (cond
+        ((fx= copied 0)
+         (if (fx> (fx+ j size) (u/max-bytes))
+           (res/Err (u/limit-error))
+           (scan s n 1 k k k nil 0 (nfd-bytes (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 2))) s 0 j) cp v) buf)))
+        ((fx> (fx+ (fx+ (strbuf-len out) (fx- j copied)) size) (u/max-bytes)) (res/Err (u/limit-error)))
+        (t (scan s n 1 k k k nil 0 (nfd-bytes (strbuf-push-slice! out s copied j) cp v) buf)))))
 
   ;; Scans s from byte i under form f. seg is the start of the current segment, copied the end of the input already
   ;; represented in out, dirty whether the segment must be normalized and last the class of the previous code point.
@@ -118,11 +255,12 @@
     (cond
       ((fx>= i n) (finish s n f seg copied dirty out buf))
       ((not dirty)
-       (let ((j (skip s n f i)))
+       (let ((j (skip s n f i last)))
          (cond
-           ((fx= j i) (scan-at s n f i seg copied nil last out buf))
+           ((fx= j i) (if (fx= f 1) (nfd-try s n i seg copied last out buf) (scan-at s n f i seg copied nil last out buf)))
            ((fx>= j n) (finish s n f (u/prev-start s n) copied nil out buf))
-           (t (scan-at s n f j (u/prev-start s j) copied nil 0 out buf)))))
+           ((fx= f 1) (nfd-try s n j -1 copied -1 out buf))
+           (t (scan-at s n f j (seg-before s j) copied nil (ccc-at s (u/prev-start s j)) out buf)))))
       ((fx> (clean-len s n f (clean-below f) (fxshl 1 f) i) 0) (flush s n f i seg copied out buf))
       (t (scan-at s n f i seg copied dirty last out buf))))
 
@@ -381,12 +519,13 @@
         (res/Ok s)
         (scan s n f 0 0 0 nil 0 (strbuf-new 0) (i64-vec-make 32 0)))))
 
-  ;; UAX #15 quick check from byte i: 0 Yes, 1 Maybe, 2 No, 3 ill-formed UTF-8. Clean boundaries reset last to 0.
+  ;; UAX #15 quick check from byte i: 0 Yes, 1 Maybe, 2 No, 3 ill-formed UTF-8 (last is the class of the code
+  ;; point before i).
   (def- qc-loop ((s str) (n i64) (f i64) (i i64) (last i64) (acc i64)) -> i64
-    (let ((j (skip s n f i)))
+    (let ((j (skip s n f i last)))
       (cond
         ((fx>= j n) acc)
-        ((fx> j i) (qc-loop s n f j 0 acc))
+        ((fx> j i) (qc-loop s n f j (ccc-at s (u/prev-start s j)) acc))
         (t (let ((d (u/dec s i n)))
              (if (fx< d 0)
                3

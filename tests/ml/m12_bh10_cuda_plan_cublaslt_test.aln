@@ -177,14 +177,27 @@
     (print "[BH10] PADDED_TO_JAGGED L=2^62 and EMBEDDING_BAG B=2^31 fail closed PASS")
     t))
 
-;; Builds the cuBLASLt buffer unit test (ASan+UBSan via ALIEN_ML_SAN_CC or clang when present) and requires its pass marker.
+;; True when cc compiles and links an ASan+UBSan program: some clang installs ship neither the sanitizer headers nor
+;; libclang_rt.asan, so a sanitized build there is a missing optional tool, not a test failure.
+(def- san-ok-p ((cc str) (dir str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "san_probe.c"))
+         (_w (sh/write-atomic src "#include <sanitizer/asan_interface.h>\nint main(void) { return 0; }\n" 420))
+         (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" (sh/path-join dir "san_probe")) "")))
+    (fx= 0 (at r 0))))
+
+;; Builds the cuBLASLt buffer unit test (ASan+UBSan via ALIEN_ML_SAN_CC or clang when it can build sanitized programs,
+;; else a [SKIP] for the sanitizers and a plain cc build) and requires its pass marker.
 (def- lt-bufs-unit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((env-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
          (w-clang (sh/which "clang"))
          (san-cc (cond ((and (fx> (len env-cc) 0) (sh/file-p env-cc)) env-cc)
                        ((and (stringp w-clang) (sh/file-p w-clang)) w-clang)
                        (t "")))
-         (asan (fx> (len san-cc) 0))
+         (asan (and (fx> (len san-cc) 0) (san-ok-p san-cc dir)))
+         (_s (if (and (fx> (len san-cc) 0) (not asan))
+               (print (cat "[SKIP] BH10 cuBLASLt unit ASan+UBSan: " san-cc " cannot build sanitized programs"
+                           " (set ALIEN_ML_SAN_CC)"))
+               nil))
          (bin (sh/path-join dir "m12_bh10_lt_bufs_unit"))
          (flags (if asan
                   (list san-cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
@@ -236,12 +249,15 @@
     ((equal (car argv) flag) (car (cdr argv)))
     (t (arg-after (cdr argv) flag))))
 
-;; Uses `--rt <bin>` when given, else a daemon built from this tree's ext/ml sources.
+;; Uses `--rt <bin>` when given, then a prebuilt daemon in ALIEN_ML_RT_BIN (run_ml_tests passes its shared build),
+;; else a daemon built from this tree's ext/ml sources.
 (def- daemon-under-test ((dir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let ((rt-override (arg-after (sys-argv) "--rt")))
-    (if (fx> (len rt-override) 0)
-      rt-override
-      (expect-ok "rt-build-daemon" (rt/rt-build-daemon (sh/path-join dir "alien_ml_rt") nil)))))
+  (let ((rt-override (arg-after (sys-argv) "--rt"))
+        (env-rt (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((fx> (len rt-override) 0) rt-override)
+      ((and (stringp env-rt) (fx> (len env-rt) 0)) env-rt)
+      (t (expect-ok "rt-build-daemon" (rt/rt-build-daemon (sh/path-join dir "alien_ml_rt") nil))))))
 
 ;; Drives every gate and prints the pass marker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
