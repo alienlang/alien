@@ -602,7 +602,12 @@ end
 @[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal
   | [] => d
   | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest
+-- Wave-T15: call-by-value `map-get-or` evaluates all three arguments, so an error in any of them propagates
+-- even when the key is present (a trapping default is never discarded).
 @[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal
+  | AVal.err e, _, _ => AVal.err e
+  | _, AVal.err e, _ => AVal.err e
+  | _, _, AVal.err e => AVal.err e
   | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled "map-get-or-nan" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled "map-get-or-data-tag" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs
   | _, _, _ => AVal.err "map-get-or"
 @[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)
@@ -621,6 +626,13 @@ end
   | AVal.map kvs, k => if aHasNaN k then aUnmodelled "map-del-nan" (AVal.pair (AVal.map kvs) k) else if aMapAnyDataTagCmp k kvs then aUnmodelled "map-del-data-tag" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)
   | _, _ => AVal.map []
 @[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil
+-- Wave-T15 record predicates: boolean presence, no duplicate keys, and the entry count as a Nat.
+@[simp] def aMapHasB : AVal -> AVal -> Bool | AVal.map kvs, k => aMapHasList k kvs | _, _ => false
+@[simp] def aMapNoDupList : List (AVal × AVal) -> Bool
+  | [] => true
+  | (k, _) :: rest => !(aMapHasList k rest) && aMapNoDupList rest
+@[simp] def aMapNoDup : AVal -> Bool | AVal.map kvs => aMapNoDupList kvs | _ => false
+@[simp] def aMapLenN : AVal -> Nat | AVal.map kvs => kvs.length | _ => 0
 -- Distinct key classes share no matching stored key.
 def aKeysDisjoint (k1 k2 : AVal) : Prop :=
   aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false
