@@ -539,9 +539,13 @@
            (key (if (and cold (xa-air-opt-gvn-arith-key-p key0)) nil key0))
            (sub-chg (or chg (not (eq orig ins)))))
       (if (null key)
-        (let ((next (if (and av-nonempty (xa-air-opt-gvn-barrier-p op attrs))
-                      (xa-air-opt-gvn-filter-pure av)
-                      av))
+        ;; h.arena.exit kills every `val` its region defined (a later use is an AIR verify error), even a pure one
+        ;; (`h.car` of an outer pair), so no available entry survives it.
+        (let ((next (cond
+                      ((not av-nonempty) av)
+                      ((equal op "h.arena.exit") (xa-air-opt-gvn-av-empty))
+                      ((xa-air-opt-gvn-barrier-p op attrs) (xa-air-opt-gvn-filter-pure av))
+                      (t av)))
               (nacc (cond (chg (cons ins acc))
                           (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                           (t nil))))

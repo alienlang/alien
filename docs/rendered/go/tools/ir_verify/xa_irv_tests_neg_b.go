@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 21 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8540,7 +8540,7 @@ func xavAirNegGroup37() []any {
 	}
 }
 
-// Negative suite group 38, suite entries 675-686 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
+// Negative suite group 38, suite entries 675-705 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
 func xavAirNegGroup38() []any {
 	return []any{
@@ -9153,6 +9153,80 @@ func xavAirNegGroup38() []any {
 	}
 }
 
+// Group 39 of fault-injected AIR/MIR negative tests (R16 decoded-fixnum provenance).
+// local
+func xavAirNegGroup39() []any {
+	return []any{
+		xavAmirNeg(
+			"air-mir-neg-r16-dec-nfx-src",
+			"xfn_r16d_691",
+			1,
+			true,
+			[]any{0, "xfn_r16d_691"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{18, 3},
+			[]any{12, 4, 64},
+			[]any{4, 10, 7},
+			[]any{36, 10, 3},
+			[]any{1, 7, 10},
+			[]any{37, 7, 6},
+			[]any{1, 3, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r16-dec-overwritten",
+			"xfn_r16d_692",
+			1,
+			true,
+			[]any{0, "xfn_r16d_692"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{18, 3},
+			[]any{12, 4, 64},
+			[]any{1, 10, 6},
+			[]any{36, 10, 3},
+			[]any{1, 7, 10},
+			[]any{11, 7, 1},
+			[]any{37, 7, 6},
+			[]any{1, 3, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r16-dec-times-dec",
+			"xfn_r16d_693",
+			1,
+			true,
+			[]any{0, "xfn_r16d_693"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{18, 3},
+			[]any{12, 4, 64},
+			[]any{1, 10, 6},
+			[]any{36, 10, 3},
+			[]any{1, 7, 10},
+			[]any{37, 7, 10},
+			[]any{1, 3, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+	}
+}
+
 // Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 func xavAirNegativeTests() any {
 	return xavAmirCatSegs(
@@ -9195,6 +9269,7 @@ func xavAirNegativeTests() any {
 			xavAirNegGroup36(),
 			xavAirNegGroup37(),
 			xavAirNegGroup38(),
+			xavAirNegGroup39(),
 		},
 		nil,
 	)

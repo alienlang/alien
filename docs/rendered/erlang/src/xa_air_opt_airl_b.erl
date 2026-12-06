@@ -1049,9 +1049,15 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl) 
             end,
             case (Key =:= nil orelse Key =:= []) of
                 true ->
-                    Next = case (al_truthy(AvNonempty) andalso al_truthy(xa_air_opt_gvn_barrier_p(Op, Attrs))) of
-                        true -> xa_air_opt_gvn_filter_pure(Av);
-                        false -> Av
+                    Next = case (not al_truthy(AvNonempty)) of
+                        true -> Av;
+                        false -> case (Op =:= "h.arena.exit") of
+                            true -> xa_air_opt_gvn_av_empty();
+                            false -> case al_truthy(xa_air_opt_gvn_barrier_p(Op, Attrs)) of
+                                true -> xa_air_opt_gvn_filter_pure(Av);
+                                false -> Av
+                            end
+                        end
                     end,
                     Nacc = case al_truthy(Chg) of
                         true -> al_cons(Ins, Acc);

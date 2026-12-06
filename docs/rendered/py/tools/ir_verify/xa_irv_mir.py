@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1153,7 +1153,8 @@ def xav_amir_mem_info(ins):
 #   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
 #   6: raw-slots     (packed rbp-off -> t|'alloc|'nfx|'fx|'uninit|'clob slot tags, xav-rs-get / xav-rs-put)
 #   7: saved-offs    (nil when empty, or 5-element i64 vec [o3 o12 o13 o14 o15], 0 = absent)
-#   8: aux           (48-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask)
+#   8: aux           (60-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask,
+#                     bits 48..59 = dec-mask of rax..r11, xav-amir-dec-has-p)
 #   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
 #  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies;
 #                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
@@ -1211,6 +1212,46 @@ def xav_amir_fx_has_p(aux: int, r: int) -> bool:
 def xav_amir_untag_has_p(aux: int, r: int) -> bool:
     return al_bool((not al_num_eq(((aux >> 32) & xav_bit(r)), 0)))
 
+# Test whether register `r` (rax..r11 only) holds a decoded fixnum in packed provenance mask `aux` (bits 48..59): the
+# `sar r, 3` of a fixnum candidate (xav-amir-fx-cand-p), or a `mov` copy of one, not rewritten since.
+def xav_amir_dec_has_p(aux: int, r: int) -> bool:
+    return (al_bool((r < 12)) and al_bool((not al_num_eq(((aux >> 48) & xav_bit(r)), 0))))
+
+# True when GPR `r` holds a tagged or any (1/3) word not known to be a non-fixnum (nfx): the operand the legacy
+# `sar d, 3; imul d, s` fixnum-product idiom (xav-update-vkind) trusts to be a fixnum.
+def xav_amir_fx_cand_p(vk: int, nfx: int, r: int) -> bool:
+    k = xav_vk_get(vk, r)
+    return (
+        (al_bool(al_num_eq(k, 1)) or al_bool(al_num_eq(k, 3))) and
+        al_bool((not al_truthy(xav_nfx_p(nfx, r))))
+    )
+
+# True when `imul d, s` multiplies a decoded fixnum (xav-amir-dec-has-p) by a fixnum candidate: the product of the
+# legacy idiom, now also when the decoded operand was copied or other instructions ran between the `sar` and `imul`.
+def xav_amir_dec_prod_p(aux: int, vk: int, nfx: int, d: int, s: int) -> bool:
+    return al_or(
+        (xav_amir_fx_cand_p(vk, nfx, s) if al_truthy(xav_amir_dec_has_p(aux, d)) else None),
+        lambda: (xav_amir_fx_cand_p(vk, nfx, d) if al_truthy(xav_amir_dec_has_p(aux, s)) else None)
+    )
+
+# Decoded-fixnum mask (rax..r11 as bits 0..11) after `ins`: every register it writes loses its bit, then a
+# `sar r, 3` of a fixnum candidate sets r and a `mov d, s` copies s's bit to d (`notw`: the unwritten GPRs).
+def xav_amir_step_dec(ins: list[Any], aux: int, vk: int, nfx: int, notw: int) -> int:
+    op = head(ins)
+    d0 = ((aux >> 48) & (notw & 4095))
+    r = (xav_i1(ins) if (al_num_eq(op, 36) or al_num_eq(op, 1)) else -1)
+    if ((not al_truthy(fixnump(r))) or (r < 0) or (r >= 12)):
+        return d0
+    elif al_num_eq(op, 36):
+        if (al_equal(xav_i2(ins), 3) and al_truthy(xav_amir_fx_cand_p(vk, nfx, r))):
+            return (d0 | xav_bit(r))
+        else:
+            return d0
+    elif (al_truthy(fixnump(xav_i2(ins))) and al_truthy(xav_amir_dec_has_p(aux, xav_i2(ins)))):
+        return (d0 | xav_bit(r))
+    else:
+        return d0
+
 # Pack 16-bit header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) masks into one 48-bit `aux` word.
 def xav_amir_pack_aux(hdr: int, fx: int, untag: int) -> int:
     return ((hdr & 65535) | (al_wrap(((fx & 65535) << 16)) | al_wrap(((untag & 65535) << 32))))
@@ -1246,8 +1287,9 @@ def xav_amir_tag_ptr_base_p(r: int, vk: int, amask: int, aux: int) -> bool:
         )
     )
 
-# Update packed header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int, amask: int, wmask: int) -> int:
+# Update packed header-word (`hdr`), proven-fixnum (`fx`), untagged header-pointer (`untag`) and decoded-fixnum (`dec`,
+# xav-amir-step-dec) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
+def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int, amask: int, wmask: int, nfx: int) -> int:
     op = head(ins)
     notw = ((wmask ^ 65535) & 65535)
     h0 = (aux & notw)
@@ -1294,7 +1336,7 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int
         al_num_eq(xav_i1(prev_ins), xav_i2(ins)) and
         al_num_eq(xav_i2(prev_ins), 8) and
         al_truthy(xav_amir_hdr_has_p(prev_aux, xav_i2(ins)))) else fx0))))))))))))))
-    return xav_amir_pack_aux(h1, fx1, u1)
+    return (xav_amir_pack_aux(h1, fx1, u1) | al_wrap((xav_amir_step_dec(ins, aux, vk, nfx, notw) << 48)))
 
 # Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
 # with a proven fixnum, see the AIR mov-mr rule) sets the destination's `fx` bit in packed provenance mask `aux`.
@@ -2215,7 +2257,10 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
     elif al_equal(__xar_case_k, 37):
         d = xav_i1(ins)
         s = xav_i2(ins)
-        is_fx_prod = al_or(xav_amir_fx_has_p(aux, d), lambda: xav_amir_fx_has_p(aux, s))
+        is_fx_prod = al_or(
+            xav_amir_fx_has_p(aux, d),
+            lambda: al_or(xav_amir_fx_has_p(aux, s), lambda: xav_amir_dec_prod_p(aux, vk, nfx, d, s))
+        )
         if al_truthy(is_fx_prod):
             return (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
         else:

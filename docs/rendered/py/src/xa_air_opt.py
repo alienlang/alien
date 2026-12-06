@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 176 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 204 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2195,6 +2195,409 @@ def xa_air_opt_l_fmm_carried_p(wl, seen, blocks, blkidx, xn, yn, fuel: int):
     else:
         return xa_air_opt_l_fmm_carried_p(xa_air_opt_l_fmm_flows(blocks, 0, al_len(blocks), head(wl), blkidx, tail(wl)), map_put(seen, head(wl), True), blocks, blkidx, xn, yn, al_wrap((fuel - 1)))
 
+# Set of the names worklist `wl` reaches through block-parameter edges (at most `fuel` names): where the selected
+# value travels once its `br` becomes a select.
+def xa_air_opt_l_fmm_reach(wl, seen, blocks, blkidx, fuel: int):
+    if ((wl is None) or (fuel <= 0)):
+        return seen
+    elif (head(wl) in seen):
+        return xa_air_opt_l_fmm_reach(tail(wl), seen, blocks, blkidx, fuel)
+    else:
+        return xa_air_opt_l_fmm_reach(xa_air_opt_l_fmm_flows(blocks, 0, al_len(blocks), head(wl), blkidx, tail(wl)), map_put(seen, head(wl), True), blocks, blkidx, al_wrap((fuel - 1)))
+
+# The instruction defining SSA name `n` according to `valtbl` (checked against `blocks`), or nil for a block
+# parameter, an unknown name or a stale entry.
+def xa_air_opt_l_fmm_def_inst(n, blocks, valtbl):
+    ve = valtbl.get(n)
+    bi = (nth(3, ve) if pairp(ve) else None)
+    ii = (nth(4, ve) if pairp(ve) else None)
+    insts = (
+        xa_air_blk_insts(al_vec_ref(blocks, bi))
+        if (numberp(bi) and numberp(ii) and (bi >= 0) and (bi < al_len(blocks)) and (ii >= 0))
+        else None
+    )
+    ins = (al_vec_ref(insts, ii) if ((not (insts is None)) and (ii < al_len(insts))) else None)
+    ds = (None if (ins is None) else xa_air_inst_dsts(ins))
+    if (pairp(ds) and al_equal(str(head(head(ds))), str(n))):
+        return ins
+    else:
+        return None
+
+# Base name `n` with `h.refine` / `l.copy` renamings peeled (at most `k` steps), so one vector has one name.
+def xa_air_opt_l_fmm_base(n, blocks, valtbl, k: int):
+    ins = (xa_air_opt_l_fmm_def_inst(n, blocks, valtbl) if (k > 0) else None)
+    op = ("" if (ins is None) else str(xa_air_inst_op(ins)))
+    a = (None if (ins is None) else xa_air_inst_args(ins))
+    if ((al_equal(op, "h.refine") or al_equal(op, "l.copy")) and
+        pairp(a) and
+        al_eq(xa_air_v_op_tag(head(a)), sym("var"))):
+        return xa_air_opt_l_fmm_base(xa_air_v_op_arg1(head(a)), blocks, valtbl, al_wrap((k - 1)))
+    else:
+        return n
+
+# Integer of immediate operand `op` when its magnitude is below 2^28, or nil: with every affine coefficient and
+# constant also kept below 2^28 (xa-air-opt-l-fmm-lin-ok), no product of two of them reaches the 61-bit fixnum range.
+def xa_air_opt_l_fmm_imm(op):
+    v = (xa_air_v_op_arg1(op) if (pairp(op) and al_eq(xa_air_v_op_tag(op), sym("imm-i"))) else None)
+    if (numberp(v) and (v < 268435456) and (v > -268435456)):
+        return v
+    else:
+        return None
+
+# Affine form `(root k c)` of integer operand `op`: its word is `k * U(root) + c`, U(root) the integer of a fixnum val
+# root (word `8 * U`) or the word of an i64 root, through `l.val.bits`, `l.fix.word`, `h.refine`, `l.add` / `l.sub`,
+# constant `l.mul` / `l.shl`, exact `l.sar`, and join parameters (xa-air-opt-l-fmm-lin-param). `(nil 0 c)` is a
+# constant, nil unknown (past `fuel` levels or terms beyond 2^28). One query memoizes every name it reaches
+# (xa-air-opt-l-fmm-lin-m), so a shared operand DAG costs time linear in its size.
+def xa_air_opt_l_fmm_lin(op, blocks, blkidx, valtbl, fuel: int):
+    return head(xa_air_opt_l_fmm_lin_m(op, blocks, blkidx, valtbl, fuel, {}))
+
+# xa-air-opt-l-fmm-lin as `(form . memo)`, where `memo` maps each SSA name already analyzed to its form ('none for
+# unknown).
+def xa_air_opt_l_fmm_lin_m(op, blocks, blkidx, valtbl, fuel: int, memo):
+    c = xa_air_opt_l_fmm_imm(op)
+    if (not (c is None)):
+        return cons([None, 0, c], memo)
+    elif ((fuel <= 0) or (not pairp(op)) or (not al_eq(xa_air_v_op_tag(op), sym("var")))):
+        return cons(None, memo)
+    else:
+        return xa_air_opt_l_fmm_lin_memo(xa_air_v_op_arg1(op), blocks, blkidx, valtbl, fuel, memo)
+
+# `(form . memo)` of SSA name `n`: its memo entry, or xa-air-opt-l-fmm-lin-name's result recorded under `n`. The name
+# is marked 'none while it is being analyzed, so a cycle through join parameters reads it as unknown.
+def xa_air_opt_l_fmm_lin_memo(n, blocks, blkidx, valtbl, fuel: int, memo):
+    hit = memo.get(n)
+    if (not (hit is None)):
+        return cons((None if al_eq(hit, sym("none")) else hit), memo)
+    else:
+        r = xa_air_opt_l_fmm_lin_name(n, blocks, blkidx, valtbl, al_wrap((fuel - 1)), map_put(memo, n, sym("none")))
+        return cons(head(r), map_put(tail(r), n, (sym("none") if (head(r) is None) else head(r))))
+
+# `(form . memo)` of SSA name `n` from its defining instruction, or as a block parameter (xa-air-opt-l-fmm-lin-param).
+def xa_air_opt_l_fmm_lin_name(n, blocks, blkidx, valtbl, fuel: int, memo):
+    ins = xa_air_opt_l_fmm_def_inst(n, blocks, valtbl)
+    o = ("" if (ins is None) else str(xa_air_inst_op(ins)))
+    a = (None if (ins is None) else xa_air_inst_args(ins))
+    if (ins is None):
+        return xa_air_opt_l_fmm_lin_param(n, blocks, blkidx, valtbl, fuel, memo)
+    elif (al_equal(o, "l.val.bits") or
+        al_equal(o, "l.fix.word") or
+        al_equal(o, "h.refine") or
+        al_equal(o, "l.copy")):
+        return xa_air_opt_l_fmm_lin_m(head(a), blocks, blkidx, valtbl, fuel, memo)
+    elif al_equal(o, "h.const"):
+        k = xa_air_opt_l_fmm_imm(head(a))
+        return cons((None if (k is None) else xa_air_opt_l_fmm_lin_ok([None, 0, al_wrap((8 * k))])), memo)
+    elif (al_equal(o, "l.add") or
+        al_equal(o, "l.sub") or
+        al_equal(o, "l.mul") or
+        al_equal(o, "l.shl") or
+        al_equal(o, "l.sar")):
+        return xa_air_opt_l_fmm_lin_bin(o, a, blocks, blkidx, valtbl, fuel, memo)
+    else:
+        return cons(None, memo)
+
+# `(form . memo)` of binary AIR-L integer op `o` on operand list `a` (xa-air-opt-l-fmm-lin-arith of both forms).
+def xa_air_opt_l_fmm_lin_bin(o, a, blocks, blkidx, valtbl, fuel: int, memo):
+    p = xa_air_opt_l_fmm_lin_m(head(a), blocks, blkidx, valtbl, fuel, memo)
+    q = xa_air_opt_l_fmm_lin_m(nth(1, a), blocks, blkidx, valtbl, fuel, tail(p))
+    return cons(xa_air_opt_l_fmm_lin_ok(xa_air_opt_l_fmm_lin_arith(o, head(p), head(q))), tail(q))
+
+# Affine form `l` when its coefficient and constant stay below 2^28 (so a product of two terms stays below 2^56),
+# else nil.
+def xa_air_opt_l_fmm_lin_ok(l):
+    if (pairp(l) and
+        (nth(1, l) < 268435456) and
+        (nth(1, l) > -268435456) and
+        (nth(2, l) < 268435456) and
+        (nth(2, l) > -268435456)):
+        return l
+    else:
+        return None
+
+# Affine form of AIR-L integer op `o` (l.add, l.sub, l.mul, l.shl, l.sar) of affine operands `p` and `q`, or nil:
+# products and shifts need a constant factor (shifts by at most 28), and a right shift only applies when it divides
+# both terms exactly.
+def xa_air_opt_l_fmm_lin_arith(o, p, q):
+    if ((p is None) or (q is None)):
+        return None
+    elif al_equal(o, "l.add"):
+        return xa_air_opt_l_fmm_lin_sum(p, q, 1)
+    elif al_equal(o, "l.sub"):
+        return xa_air_opt_l_fmm_lin_sum(p, q, -1)
+    elif (al_equal(o, "l.mul") and (head(q) is None)):
+        return [head(p), al_wrap((nth(1, p) * nth(2, q))), al_wrap((nth(2, p) * nth(2, q)))]
+    elif (al_equal(o, "l.mul") and (head(p) is None)):
+        return [head(q), al_wrap((nth(1, q) * nth(2, p))), al_wrap((nth(2, q) * nth(2, p)))]
+    elif ((not (head(q) is None)) or (nth(2, q) < 0) or (nth(2, q) > 28)):
+        return None
+    elif al_equal(o, "l.shl"):
+        return [
+            head(p),
+            al_wrap((nth(1, p) * al_wrap((1 << (nth(2, q) & 63))))),
+            al_wrap((nth(2, p) * al_wrap((1 << (nth(2, q) & 63)))))
+        ]
+    elif (al_equal(o, "l.sar") and
+        al_num_eq((nth(1, p) % al_wrap((1 << (nth(2, q) & 63)))), 0) and
+        al_num_eq((nth(2, p) % al_wrap((1 << (nth(2, q) & 63)))), 0)):
+        return [
+            head(p),
+            al_wrap((nth(1, p) // al_wrap((1 << (nth(2, q) & 63))))),
+            al_wrap((nth(2, p) // al_wrap((1 << (nth(2, q) & 63)))))
+        ]
+    else:
+        return None
+
+# Affine `p + s * q` (s = 1 or -1) when the operands share their root or one is a constant, else nil.
+def xa_air_opt_l_fmm_lin_sum(p, q, s: int):
+    if (head(q) is None):
+        return [head(p), nth(1, p), al_wrap((nth(2, p) + al_wrap((s * nth(2, q)))))]
+    elif (head(p) is None):
+        return [head(q), al_wrap((s * nth(1, q))), al_wrap((nth(2, p) + al_wrap((s * nth(2, q)))))]
+    elif al_equal(head(p), head(q)):
+        k = al_wrap((nth(1, p) + al_wrap((s * nth(1, q)))))
+        return [(None if al_num_eq(k, 0) else head(p)), k, al_wrap((nth(2, p) + al_wrap((s * nth(2, q)))))]
+    else:
+        return None
+
+# `(form . memo)` of block parameter `n`: itself as a root (`k` 8 for a val, 1 for an i64) in a loop header, an entry
+# block or when its incoming values disagree, else the common form of the values its non-cold predecessors pass.
+def xa_air_opt_l_fmm_lin_param(n, blocks, blkidx, valtbl, fuel: int, memo):
+    ve = valtbl.get(n)
+    bi = (nth(3, ve) if pairp(ve) else None)
+    root = [n, (8 if (pairp(ve) and al_truthy(xa_air_v_type_is_p(nth(1, ve), "val"))) else 1), 0]
+    tb = (al_vec_ref(blocks, bi) if (numberp(bi) and (bi >= 0) and (bi < al_len(blocks))) else None)
+    if ((tb is None) or al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(tb), "loop-header"))):
+        return cons(root, memo)
+    else:
+        u = xa_air_opt_l_fmm_lin_in(blocks, 0, al_len(blocks), tb, n, blkidx, valtbl, fuel, cons(sym("none"), memo))
+        return cons((root if (al_eq(head(u), sym("none")) or al_eq(head(u), sym("mixed"))) else head(u)), tail(u))
+
+# Unifies the affine forms of the values the terminators of the non-cold blocks b..nb-1 pass to parameter `n` of
+# block `tb`, from state `st` = `(acc . memo)`: `acc` is `'none` before any value, then their common form, or `'mixed`
+# once one differs.
+def xa_air_opt_l_fmm_lin_in(blocks, b: int, nb: int, tb, n, blkidx, valtbl, fuel: int, st):
+    if ((b >= nb) or al_eq(head(st), sym("mixed"))):
+        return st
+    else:
+        blk = al_vec_ref(blocks, b)
+        tm = xa_air_blk_term(blk)
+        ops = (
+            None
+            if ((tm is None) or al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")))
+            else xa_air_opt_l_fmm_edge_args(xa_air_term_args(tm), xa_air_blk_name(tb), xa_air_opt_l_fmm_param_pos(xa_air_blk_params(tb), n, 0), None)
+        )
+        return xa_air_opt_l_fmm_lin_in(blocks, al_wrap((b + 1)), nb, tb, n, blkidx, valtbl, fuel, xa_air_opt_l_fmm_lin_join(ops, blocks, blkidx, valtbl, fuel, st))
+
+# Folds the affine forms of operands `ops` into unification state `st` (see xa-air-opt-l-fmm-lin-in).
+def xa_air_opt_l_fmm_lin_join(ops, blocks, blkidx, valtbl, fuel: int, st):
+    if ((not pairp(ops)) or al_eq(head(st), sym("mixed"))):
+        return st
+    else:
+        r = xa_air_opt_l_fmm_lin_m(head(ops), blocks, blkidx, valtbl, fuel, tail(st))
+        l = head(r)
+        acc = head(st)
+        return xa_air_opt_l_fmm_lin_join(tail(ops), blocks, blkidx, valtbl, fuel, cons(
+            (sym("mixed") if (l is None) else (l if al_eq(acc, sym("none")) else (acc if al_equal(acc, l) else sym("mixed")))),
+            tail(r)
+        ))
+
+# Index of the parameter named `n` in block parameter list `ps` (from `i`), or -1.
+def xa_air_opt_l_fmm_param_pos(ps, n, i: int) -> int:
+    if (not pairp(ps)):
+        return -1
+    elif al_equal(xa_air_v_param_name(head(ps)), n):
+        return i
+    else:
+        return xa_air_opt_l_fmm_param_pos(tail(ps), n, al_wrap((i + 1)))
+
+# Pushes onto `acc` the operand at position `k` of every `blk-ref` to block `name` among terminator operands `ops`.
+def xa_air_opt_l_fmm_edge_args(ops, name, k: int, acc):
+    if ((not pairp(ops)) or (k < 0)):
+        return acc
+    elif (al_eq(xa_air_v_op_tag(head(ops)), sym("blk-ref")) and
+        al_equal(xa_air_v_op_arg1(head(ops)), name) and
+        (k < xa_list_len(xa_air_v_op_arg2(head(ops))))):
+        return xa_air_opt_l_fmm_edge_args(tail(ops), name, k, cons(nth(k, xa_air_v_op_arg2(head(ops))), acc))
+    else:
+        return xa_air_opt_l_fmm_edge_args(tail(ops), name, k, acc)
+
+# Per-iteration step of induction root `r` in U(r) units: the common `c / k0` of the incoming values of `r` affine in
+# `r` itself (`(r k0 c)`, a latch's update), or nil when there is none, they differ or the step is 0.
+def xa_air_opt_l_fmm_iv_step(r, k0: int, blocks, blkidx, valtbl):
+    ve = valtbl.get(r)
+    bi = (nth(3, ve) if pairp(ve) else None)
+    tb = (al_vec_ref(blocks, bi) if (numberp(bi) and (bi >= 0) and (bi < al_len(blocks))) else None)
+    pos = (-1 if (tb is None) else xa_air_opt_l_fmm_param_pos(xa_air_blk_params(tb), r, 0))
+    ins = (
+        None
+        if (pos < 0)
+        else xa_air_opt_l_fmm_all_in(blocks, 0, al_len(blocks), xa_air_blk_name(tb), pos, None)
+    )
+    st = xa_air_opt_l_fmm_steps(ins, r, k0, blocks, blkidx, valtbl, sym("none"))
+    if (al_eq(st, sym("none")) or al_eq(st, sym("mixed")) or al_num_eq(st, 0)):
+        return None
+    else:
+        return st
+
+# Every operand the terminators of blocks b..nb-1 pass at position `k` to block `name`.
+def xa_air_opt_l_fmm_all_in(blocks, b: int, nb: int, name, k: int, acc):
+    if (b >= nb):
+        return acc
+    else:
+        tm = xa_air_blk_term(al_vec_ref(blocks, b))
+        return xa_air_opt_l_fmm_all_in(blocks, al_wrap((b + 1)), nb, name, k, (acc if (tm is None) else xa_air_opt_l_fmm_edge_args(xa_air_term_args(tm), name, k, acc)))
+
+# Folds the steps of the incoming values `ops` of root `r` (xa-air-opt-l-fmm-iv-step) into `acc`.
+def xa_air_opt_l_fmm_steps(ops, r, k0: int, blocks, blkidx, valtbl, acc):
+    if ((not pairp(ops)) or al_eq(acc, sym("mixed"))):
+        return acc
+    else:
+        l = xa_air_opt_l_fmm_lin(head(ops), blocks, blkidx, valtbl, 24)
+        return xa_air_opt_l_fmm_steps(tail(ops), r, k0, blocks, blkidx, valtbl, (acc if ((l is None) or (not al_equal(head(l), r))) else (sym("mixed") if ((not al_num_eq(nth(1, l), k0)) or (not al_num_eq((nth(2, l) % k0), 0))) else (al_wrap((nth(2, l) // k0)) if (al_eq(acc, sym("none")) or al_num_eq(acc, al_wrap((nth(2, l) // k0)))) else sym("mixed")))))
+
+# Affine byte offset `(root k c)` of memory instruction `ins` (`disp` for l.load / l.store, `idx * scale + disp` for
+# l.loadx / l.storex), or nil.
+def xa_air_opt_l_fmm_addr(ins, blocks, blkidx, valtbl):
+    o = str(xa_air_inst_op(ins))
+    a = xa_air_inst_args(ins)
+    if ((al_equal(o, "l.load") or al_equal(o, "l.store")) and
+        (not (xa_air_opt_l_fmm_imm(nth(2, a)) is None))):
+        return [None, 0, xa_air_opt_l_fmm_imm(nth(2, a))]
+    elif (al_equal(o, "l.loadx") or al_equal(o, "l.storex")):
+        l = xa_air_opt_l_fmm_lin(nth(2, a), blocks, blkidx, valtbl, 24)
+        s = xa_air_opt_l_fmm_imm(nth(3, a))
+        d = xa_air_opt_l_fmm_imm(nth(4, a))
+        if ((l is None) or (s is None) or (d is None)):
+            return None
+        else:
+            return xa_air_opt_l_fmm_lin_ok([head(l), al_wrap((nth(1, l) * s)), al_wrap((al_wrap((nth(2, l) * s)) + d))])
+    else:
+        return None
+
+# Pushes onto `acc` `(base addr)` (canonical base, xa-air-opt-l-fmm-addr) for every `l.store` / `l.storex` of `insts`
+# from index `i` whose stored value (its last operand) is a name of set `vals`.
+def xa_air_opt_l_fmm_blk_stores(insts: list[Any], i: int, blocks, blkidx, vals, valtbl, acc):
+    if (i >= al_len(insts)):
+        return acc
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        a = xa_air_inst_args(ins)
+        v = (
+            head(reverse(a))
+            if ((al_equal(op, "l.store") or al_equal(op, "l.storex")) and pairp(a) and pairp(tail(a)))
+            else None
+        )
+        return xa_air_opt_l_fmm_blk_stores(insts, al_wrap((i + 1)), blocks, blkidx, vals, valtbl, (
+            cons(
+                [
+                    xa_air_opt_l_fmm_base(xa_air_v_op_arg1(nth(1, a)), blocks, valtbl, 8),
+                    xa_air_opt_l_fmm_addr(ins, blocks, blkidx, valtbl)
+                ],
+                acc
+            )
+            if ((not (v is None)) and
+                al_eq(xa_air_v_op_tag(v), sym("var")) and
+                (xa_air_v_op_arg1(v) in vals) and
+                al_eq(xa_air_v_op_tag(nth(1, a)), sym("var")))
+            else acc
+        ))
+
+# xa-air-opt-l-fmm-blk-stores over blocks b..nb-1.
+def xa_air_opt_l_fmm_mem_scan(blocks, b: int, nb: int, blkidx, vals, valtbl, acc):
+    if (b >= nb):
+        return acc
+    else:
+        return xa_air_opt_l_fmm_mem_scan(blocks, al_wrap((b + 1)), nb, blkidx, vals, valtbl, xa_air_opt_l_fmm_blk_stores(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, blocks, blkidx, vals, valtbl, acc))
+
+# `(base addr)` of every `l.load` / `l.loadx` that names of worklist `wl` are, or are computed from through
+# instruction operands (at most `fuel` names, block parameters ending a path), pushed onto `acc`.
+def xa_air_opt_l_fmm_loads(wl, seen, blocks, blkidx, valtbl, fuel: int, acc):
+    if ((wl is None) or (fuel <= 0)):
+        return acc
+    elif ((head(wl) is None) or (head(wl) in seen)):
+        return xa_air_opt_l_fmm_loads(tail(wl), seen, blocks, blkidx, valtbl, fuel, acc)
+    else:
+        ins = xa_air_opt_l_fmm_def_inst(head(wl), blocks, valtbl)
+        op = ("" if (ins is None) else str(xa_air_inst_op(ins)))
+        a = (None if (ins is None) else xa_air_inst_args(ins))
+        ld = (
+            (al_equal(op, "l.load") or al_equal(op, "l.loadx")) and
+            (pairp(tail(a)) and al_eq(xa_air_v_op_tag(nth(1, a)), sym("var")))
+        )
+        return xa_air_opt_l_fmm_loads(xa_air_opt_l_fmm_var_names(a, tail(wl)), map_put(seen, head(wl), True), blocks, blkidx, valtbl, al_wrap((fuel - 1)), (
+            cons(
+                [
+                    xa_air_opt_l_fmm_base(xa_air_v_op_arg1(nth(1, a)), blocks, valtbl, 8),
+                    xa_air_opt_l_fmm_addr(ins, blocks, blkidx, valtbl)
+                ],
+                acc
+            )
+            if al_truthy(ld)
+            else acc
+        ))
+
+# Pushes onto `acc` the names of the `(var n)` operands of operand list `ops`.
+def xa_air_opt_l_fmm_var_names(ops, acc):
+    if (not pairp(ops)):
+        return acc
+    elif al_eq(xa_air_v_op_tag(head(ops)), sym("var")):
+        return xa_air_opt_l_fmm_var_names(tail(ops), cons(xa_air_v_op_arg1(head(ops)), acc))
+    else:
+        return xa_air_opt_l_fmm_var_names(tail(ops), acc)
+
+# True when load `ld` reads, a whole positive number of iterations later, the element store `st` writes (both
+# `(base addr)`): one base and root, one nonzero coefficient `k`, and `(c_st - c_ld) / (k * step)` an integer >= 1.
+def xa_air_opt_l_fmm_lag_p(st, ld, blocks, blkidx, valtbl):
+    sa = nth(1, st)
+    la = nth(1, ld)
+    r = (head(sa) if pairp(sa) else None)
+    k = (nth(1, sa) if pairp(sa) else 0)
+    ve = (None if (r is None) else valtbl.get(r))
+    dlt = (
+        xa_air_opt_l_fmm_iv_step(r, (8 if (pairp(ve) and al_truthy(xa_air_v_type_is_p(nth(1, ve), "val"))) else 1), blocks, blkidx, valtbl)
+        if ((not (r is None)) and
+            al_equal(head(st), head(ld)) and
+            pairp(la) and
+            al_equal(head(la), r) and
+            al_num_eq(nth(1, la), k) and
+            (not al_num_eq(k, 0)))
+        else None
+    )
+    u = (0 if (dlt is None) else al_wrap((k * dlt)))
+    d = (0 if (dlt is None) else al_wrap((nth(2, sa) - nth(2, la))))
+    return (
+        al_bool((not al_num_eq(u, 0))) and
+        (al_bool(al_num_eq((d % u), 0)) and al_bool((al_wrap((d // u)) >= 1)))
+    )
+
+# True when some store of `sts` and load of `lds` satisfy xa-air-opt-l-fmm-lag-p.
+def xa_air_opt_l_fmm_any_lag_p(sts, lds, all_lds, blocks, blkidx, valtbl):
+    if (not pairp(sts)):
+        return None
+    elif (not pairp(lds)):
+        return xa_air_opt_l_fmm_any_lag_p(tail(sts), all_lds, all_lds, blocks, blkidx, valtbl)
+    elif al_truthy(xa_air_opt_l_fmm_lag_p(head(sts), head(lds), blocks, blkidx, valtbl)):
+        return True
+    else:
+        return xa_air_opt_l_fmm_any_lag_p(sts, tail(lds), all_lds, blocks, blkidx, valtbl)
+
+# True when the select is carried through memory: a value it reaches (xa-air-opt-l-fmm-reach from `dst`) is stored to
+# an element that a load feeding operand `x` or `y` reads on a later iteration of the store's induction variable
+# (xa-air-opt-l-fmm-lag-p: a projected Gauss-Seidel sweep reads v[i-1] after writing v[i] = max(...) on the iteration
+# before). A select would put its latency on that recurrence every iteration, while a predicted branch whose taken arm
+# is a fresh load breaks the chain; an in-place v[i] = min(v[i], d) or a store to other elements keeps its select.
+def xa_air_opt_l_fmm_mem_carried_p(blocks, blkidx, valtbl, dst, x, y):
+    vals = xa_air_opt_l_fmm_reach([dst], {}, blocks, blkidx, 64)
+    sts = xa_air_opt_l_fmm_mem_scan(blocks, 0, al_len(blocks), blkidx, vals, valtbl, None)
+    lds = (
+        xa_air_opt_l_fmm_loads(xa_air_opt_l_fmm_var_names([x, y], None), {}, blocks, blkidx, valtbl, 96, None)
+        if pairp(sts)
+        else None
+    )
+    return xa_air_opt_l_fmm_any_lag_p(sts, lds, lds, blocks, blkidx, valtbl)
+
 # `(sel shape fcmp-inst)` when block `blk` ends in a fusable min/max `br` (see the section comment), else nil.
 def xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl):
     term = xa_air_blk_term(blk)
@@ -2237,6 +2640,9 @@ def xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl):
             return None
         elif ((not (dst is None)) and
             al_truthy(xa_air_opt_l_fmm_carried_p([dst], {}, blocks, blkidx, xa_air_v_op_arg1(nth(1, cargs)), xa_air_v_op_arg1(nth(2, cargs)), 64))):
+            return None
+        elif ((not (dst is None)) and
+            al_truthy(xa_air_opt_l_fmm_mem_carried_p(blocks, blkidx, valtbl, dst, nth(1, cargs), nth(2, cargs)))):
             return None
         else:
             return [sel, shp, ci]

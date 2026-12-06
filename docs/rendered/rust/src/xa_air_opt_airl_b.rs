@@ -899,11 +899,7 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, sub
         };
         let sub_chg = (if al_truthy(&(chg)) { chg } else { (!(al_eq(orig, ins))) });
         if key.is_none() {
-            let next = if (al_truthy(&(av_nonempty)) && al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs)))) {
-                xa_air_opt_gvn_filter_pure(av)
-            } else {
-                av
-            };
+            let next = (if (!al_truthy(&(av_nonempty))) { av } else { (if (op == "h.arena.exit") { xa_air_opt_gvn_av_empty() } else { (if al_truthy(&(xa_air_opt_gvn_barrier_p(op, attrs))) { xa_air_opt_gvn_filter_pure(av) } else { av }) }) });
             let nacc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
             xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl)
         } else {
