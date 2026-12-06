@@ -48,7 +48,7 @@
          (mt (xa-mt-opts-mk td out-obj-p lib-p "" 0 0))
          (cspec (if (null caps) nil (xa-parse-caps-spec caps)))
          (cf0 (list nil cspec nil nil nil nil nil nil nil mt))
-         (m0 (make-xa-cmod nil nil 0 (map) nil (map) nil nil nil (map) nil (map) nil (map) nil nil nil (map) (map) nil (map) nil "" t nil nil)))
+         (m0 (make-xa-cmod nil nil 0 (map) nil (map) nil nil nil (map) nil (map) nil (map) nil nil nil (map) (map) nil (map) nil "" t nil nil nil)))
     (xa-cmod-set-cflags m0 cf0)))
 
 ;; Run scan + function caps + module caps/FFI validation on `src` for `tgt-name`, returning the analyzed cmod.

@@ -19434,6 +19434,7 @@ func xaAirM4bWorkerCmod(mod any, prof any) any {
 		xaCmodXcmpure(mod),
 		xaCmodO2P(mod),
 		xaCmodXcmqlbls(mod),
+		nil,
 	)
 }
 
@@ -20648,11 +20649,11 @@ func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, 
 	sstf := func() any { if (topCres == nil) { return sstf0 }; return xaAirAppendChunkCode(topCres, 4194304, sstf0) }()
 	rtdata := xaAirM4bRtDataOpts(bcloRefs, jitSyms)
 	udata := xaAirM4bUserDataQs(modf, alTail(iq))
-	return xaStreamFinishElfOpts(
+	return xaDwarfFinishElf(
+		modf,
 		sstf,
 		rtdata,
 		udata,
-		0,
 		func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
 	)
 }
@@ -20825,11 +20826,11 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 		bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 		rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
 		udata := xaAirM4bUserDataQs(modf, alTail(iq))
-		return xaStreamFinishElfOpts(
+		return xaDwarfFinishElf(
+			modf,
 			sstf,
 			rtdata,
 			udata,
-			0,
 			func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
 		)
 	}
@@ -21076,11 +21077,11 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 				bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 				rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
 				udata := xaAirM4bUserDataQs(modf, alTail(iq))
-				return xaStreamFinishElfOpts(
+				return xaDwarfFinishElf(
+					modf,
 					sstf,
 					rtdata,
 					udata,
-					0,
 					func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
 				)
 			}
@@ -21130,11 +21131,11 @@ func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, 
 	bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 	rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
 	udata := xaBuildUserDataPooled(modf)
-	return xaStreamFinishElfOpts(
+	return xaDwarfFinishElf(
+		modf,
 		sstf,
 		rtdata,
 		udata,
-		0,
 		func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
 	)
 }
@@ -22649,7 +22650,7 @@ func xaObjCliParse(av any, opts any) any {
 		} else if alEqual(a, "--aln-manifest") {
 			return xaObjCliParse(alTail(rest), alPut(opts, "manifest", alHead(rest)))
 		} else {
-			panic(alCat("xa-compile-air-obj-cli: unknown option: ", alStr(a)))
+			return xaDwarfObjCliOpt(a, rest, opts)
 		}
 	}
 }
@@ -22742,7 +22743,7 @@ func xaCompileAirObjCli() any {
 		nurseryBytes,
 		(!(alGet(opts, "eval-host") == nil)),
 	)
-	return 0
+	return xaDwarfObjCliPost(opts, outObj)
 }
 
 // The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60

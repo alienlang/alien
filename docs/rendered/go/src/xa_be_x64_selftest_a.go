@@ -2643,6 +2643,7 @@ func xaBeX64SelftestC4(s any) any {
 		xaCmodXcmpure(cmod0),
 		xaCmodXcmo2(cmod0),
 		xaCmodXcmqlbls(cmod0),
+		nil,
 	)
 	parLblOk := alEqual(alHead(xaBeX64NewDataLbl("xjtbl_", []any{nil, nil, parCmod})), "_p2_xjtbl_1")
 	negChk := xaBeX64CheckIr([]any{[]any{0, "xfn_bad"}, []any{21}}, true, 2)

@@ -18543,7 +18543,8 @@ pub fn xa_air_m4b_worker_cmod(mod_: Val, prof: Val) -> Val {
         xa_cmod_xcmobjpfx(mod_),
         xa_cmod_xcmpure(mod_),
         xa_cmod_o2_p(mod_),
-        xa_cmod_xcmqlbls(mod_)
+        xa_cmod_xcmqlbls(mod_),
+        None
     )
 }
 
@@ -19636,11 +19637,11 @@ pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, t
     let sstf = (if top_cres.is_none() { sstf0 } else { xa_air_append_chunk_code(top_cres, 4194304, sstf0) });
     let rtdata = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms);
     let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
-    xa_stream_finish_elf_opts(
+    xa_dwarf_finish_elf(
+        modf,
         sstf,
         rtdata,
         udata,
-        0,
         (if al_truthy(&(jit_note_p)) { concat("M4B_X64_", "JIT_V01") } else { None })
     )
 }
@@ -19772,11 +19773,11 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
         };
         let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
         let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
-        xa_stream_finish_elf_opts(
+        xa_dwarf_finish_elf(
+            modf,
             sstf,
             rtdata,
             udata,
-            0,
             (if al_truthy(&(jit_note_p)) { concat("M4B_X64_", "JIT_V01") } else { None })
         )
     }
@@ -19986,11 +19987,11 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 };
                 let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
                 let udata = xa_air_m4b_user_data_qs(modf, tail(iq));
-                xa_stream_finish_elf_opts(
+                xa_dwarf_finish_elf(
+                    modf,
                     sstf,
                     rtdata,
                     udata,
-                    0,
                     (if al_truthy(&(jit_note_p)) { concat("M4B_X64_", "JIT_V01") } else { None })
                 )
             }
@@ -20050,11 +20051,11 @@ pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
     };
     let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
     let udata = xa_build_user_data_pooled(modf);
-    xa_stream_finish_elf_opts(
+    xa_dwarf_finish_elf(
+        modf,
         sstf,
         rtdata,
         udata,
-        0,
         (if al_truthy(&(jit_note_p)) { concat("M4B_X64_", "JIT_V01") } else { None })
     )
 }
@@ -21442,7 +21443,7 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
         } else if (a == "--aln-manifest") {
             xa_obj_cli_parse(tail(rest), map_put(opts, "manifest", head(rest)))
         } else {
-            panic!("{}", concat("xa-compile-air-obj-cli: unknown option: ", a.to_string()));
+            xa_dwarf_obj_cli_opt(a, rest, opts)
         }
     }
 }
@@ -21506,7 +21507,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
     let tc_mode = opts.get("tc");
     let nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td);
     xa_compile_air_obj_opts_stash(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, (!opts.get("eval-host").is_none()));
-    0
+    xa_dwarf_obj_cli_post(opts, out_obj)
 }
 
 /// The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60

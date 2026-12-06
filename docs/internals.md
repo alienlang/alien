@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **118 modular `.aln` files** (104 core modules plus 14 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **121 modular `.aln` files** (107 core modules plus 14 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -76,6 +76,9 @@ The compiler source is organized into **118 modular `.aln` files** (104 core mod
 | | [`src/xa_comp_caps.aln`](../src/xa_comp_caps.aln) | Per-function effect and capability verification (pure-by-default, `!dyn`, `.xao2`), affine `!T` uniqueness and `with-arena` purity checking, and `&rest` runtime lowering |
 | **Module Driver** | [`src/xa_comp_mod.aln`](../src/xa_comp_mod.aln) | Compiler entrypoints (ELF64, `XAO7`, W^X JIT, sandbox), the AIR driver (frontend prep, lowering, optimization, parallel codegen, runtime selection and linking), x86-64 runtime trampolines, and the warm compile daemon |
 | **Module Scope** | [`src/xa_comp_modscope.aln`](../src/xa_comp_modscope.aln) | Module-scope trait-capture scanning (which names a `(module ...)` body binds and calls), the module-preserving printer behind the Tier-2 macro cache, and the privacy record that carries a module's private names through a cross-unit `.xme` expansion |
+| **DWARF CFI** | [`src/xa_dwarf_cfi.aln`](../src/xa_dwarf_cfi.aln) | `-g` unwind tables: a table-driven x86-64 length decoder over the final code and a per-function CFA dataflow that emits the `.debug_frame` CIE/FDEs ([DEBUG-INFO.md](DEBUG-INFO.md#4-cfi-model-for-alien-frames)) |
+| **DWARF Debug Info** | [`src/xa_dwarf.aln`](../src/xa_dwarf.aln) | `-g` entry (`xa-compile-air-m4b-elf-dbg`) and ELF finisher hook: function model from the final label table, the source definition-line scanner, DWARF 4 `.debug_info`/`.debug_line`/ranges, `.symtab`, and the appended section table ([DEBUG-INFO.md](DEBUG-INFO.md)) |
+| **DWARF Objects** | [`src/xa_dwarf_obj.aln`](../src/xa_dwarf_obj.aln) | `-g` for `--out-obj` / `--link-*`: post-pass over the finished x86-64 ELF object that appends the DWARF sections with `.rela.debug_*` relocations, inserts the debug section symbols and renames local functions to source names ([DEBUG-INFO.md](DEBUG-INFO.md#5-relocatable-objects---out-obj--g---link---g)) |
 | **Opt-In ACR Runtime (`--acr`)** | `src/xa_acr_driver.aln` | ACR compiler bridge: manifest records, native relocation and static-data driver for ACR builds |
 | | `src/xa_acr_x64_switch.aln` | x86-64 green-context switch (`rt_acr_ctx_switch`), saved-frame layout and fresh-context entry trampoline |
 | | `src/xa_acr_a64_switch.aln` | AArch64 green-context switch (`rt_acr_a64_ctx_switch`, TC pinned in `x28`) |
@@ -91,7 +94,7 @@ The compiler source is organized into **118 modular `.aln` files** (104 core mod
 | | `src/xa_acr_compile.aln` | x86-64 ACR compile pipeline |
 | | `src/xa_acr_compile_a64.aln` | AArch64 ACR compile pipeline |
 
-The table above groups the main compiler modules by subsystem rather than listing all 101 shards; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The table above groups the main compiler modules by subsystem rather than listing all 121 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 

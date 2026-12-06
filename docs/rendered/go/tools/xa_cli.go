@@ -253,6 +253,9 @@ func xacCompilerModules() XacStrlist {
 		"xa_comp_refine.aln",
 		"xa_comp_mod.aln",
 		"xa_comp_modscope.aln",
+		"xa_dwarf_cfi.aln",
+		"xa_dwarf.aln",
+		"xa_dwarf_obj.aln",
 		"xa_acr_driver.aln",
 		"xa_acr_x64_switch.aln",
 		"xa_acr_a64_switch.aln",
@@ -967,6 +970,8 @@ func xacDaemonDroppedFlag(opts XacOpts, mode string) any {
 		return "--no-shake"
 	} else if (alTruthy(alGet(opts, "shake")) && (!(alEqual(mode, "compile-daemon")))) {
 		return "--shake"
+	} else if alTruthy(alGet(opts, "debug-info")) {
+		return "-g"
 	} else {
 		return nil
 	}
@@ -1240,6 +1245,8 @@ func xaCliMain() int64 {
 						return xacStrictTypesConflictErr(opts0)
 					} else if (!(xacAcrConflictErr(opts0) == nil)) {
 						return xacAcrConflictErr(opts0)
+					} else if (!(xacDebugInfoModeErr(opts0) == nil)) {
+						return xacDebugInfoModeErr(opts0)
 					} else if (!(xacDaemonFlagsConflictErr(opts0) == nil)) {
 						return xacDaemonFlagsConflictErr(opts0)
 					} else if (!(xacNoTypecheckConflictErr(opts0) == nil)) {

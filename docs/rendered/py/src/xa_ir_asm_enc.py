@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 223 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2563,6 +2563,12 @@ def xa_rt_bss_bind_labels(labels, base, tbl):
 # Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 # `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 def xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, note_desc):
+    return al_at(xa_stream_finish_elf_parts(sst, rtdata, udata, bsssize, note_desc), 0)
+
+# `xa-stream-finish-elf-opts` that also returns the final layout, `#(elf labels code-end data-off data-size
+# data-memsize note-p)`: elf is the packed image and labels the final label -> address table, from which a `-g`
+# build (src/xa_dwarf.aln) describes the unchanged image.
+def xa_stream_finish_elf_parts(sst, rtdata, udata, bsssize, note_desc):
     vbase = 4194304
     codeend = head(sst)
     tbl1 = nth(1, sst)
@@ -2596,7 +2602,7 @@ def xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, note_desc):
     h3 = (xa_push_air_jit_note_raw(vbase, note_desc, h2) if al_truthy(note_p) else h2)
     chunks = xa_rev_prepend(h3, bodychunks)
     totbytes = (dataoff + datasz)
-    return cons(totbytes, chunks)
+    return [cons(totbytes, chunks), tbl3, codeend, dataoff, datasz, dmemsz, note_p]
 
 # Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
 def xa_stream_finish_jit(sst, udata, jitvbase):
