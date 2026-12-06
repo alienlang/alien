@@ -2811,6 +2811,8 @@ xrt_fmt_check_bench_files() ->
         "bench/cheb/run.aln",
         "bench/ann/alien_arm.aln",
         "bench/ann/run.aln",
+        "bench/cone/alien_arm.aln",
+        "bench/cone/run.aln",
         "bench/ddg/alien_arm.aln",
         "bench/ddg/run.aln",
         "bench/slam/alien_arm.aln",
@@ -2849,6 +2851,9 @@ xrt_fmt_check_test_files() ->
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_bio_test.aln",
         "tests/exp_bio_edge_test.aln",
+        "tests/exp_cone_test.aln",
+        "tests/exp_cone_edge_test.aln",
+        "tests/exp_cone_review_test.aln",
         "tests/exp_smt_test.aln",
         "tests/exp_smt_edge_test.aln",
         "tests/exp_cfd_test.aln",
@@ -3811,6 +3816,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-nbody-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["nbody"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-cone-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cone"]),
             EnvS,
             Wd,
             nil
