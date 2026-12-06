@@ -2922,6 +2922,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"bench/prob/run.aln",
 		"bench/spice/alien_arm.aln",
 		"bench/spice/run.aln",
+		"bench/quant/alien_arm.aln",
+		"bench/quant/run.aln",
 	}
 	scriptFs := xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", nil)
 	testFs := []any{
@@ -3149,6 +3151,9 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_spice_test.aln",
 		"tests/exp_spice_edge_test.aln",
 		"tests/exp_spice_review_test.aln",
+		"tests/exp_quant_test.aln",
+		"tests/exp_quant_hostile_test.aln",
+		"tests/exp_quant_regress_test.aln",
 	}
 	return append(
 		srcFs,
@@ -4062,6 +4067,22 @@ func xrtWave1ExpJobs(repo any, envS any, wd any) any {
 			"exp-prob-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prob"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-prob-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"prob"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-quant-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"quant"}),
 			envS,
 			wd,
 			nil,

@@ -1,0 +1,229 @@
+;;; Pure lattice option pricers: Cox-Ross-Rubinstein, Leisen-Reimer and Boyle trinomial trees.
+;;;
+;;; European and American (early-exercise) calls and puts with continuous dividend yield. crr-price and
+;;; trinomial-price are the textbook lattices (first-order, oscillating convergence); crr-price-bbsr is the Broadie-
+;;; Detemple binomial Black-Scholes tree (analytic values one step before expiry) with two-point Richardson
+;;; extrapolation, trinomial-price-sr applies the same smoothing and extrapolation to the trinomial lattice, and
+;;; lr-price is the Leisen-Reimer tree (Peizer-Pratt inversion, odd step counts), all second-order accurate. Node
+;;; prices are read from one exactly indexed table of S * exp(m * dx), and every allocation is bounded by
+;;; tree-max-steps before it happens; invalid input returns Err.
+(module exp.quant_tree
+  (import result :as res)
+  (import exp.quant_math :as qm)
+  (import exp.quant_bs :as bs)
+  (export ExerciseStyle tree-max-steps crr-price crr-price-bbsr lr-price trinomial-price trinomial-price-sr)
+
+  ;; Exercise right: only at expiry, or at every lattice date.
+  (type ExerciseStyle (or 'european 'american))
+
+  ;; Largest accepted step count: a 20,000-step trinomial is 4e8 node updates and 40,001-lane vectors.
+  (def tree-max-steps () -> i64
+    20000)
+
+  ;; Payoff of a call or put at node price x.
+  (def- payoff ((call bool) (x f64) (k f64)) -> f64
+    (if call (qm/max-f (f64- x k) 0.0) (qm/max-f (f64- k x) 0.0)))
+
+  ;; Fills tab[m] = s * exp((m - n) dx) for m = 0..2n, the price of every node on the log-lattice.
+  (def- fill-prices ((tab !f64-vec) (s f64) (dx f64) (n i64) (m i64)) -> !f64-vec
+    (if (fx> m (fx* 2 n)) tab
+      (fill-prices (put tab m (f64* s (qm/exp (f64* (f64 (fx- m n)) dx)))) s dx n (fx+ m 1))))
+
+  ;; Terminal binomial layer: v[j] = payoff at node price tab[n + 2j - level].
+  (def- binom-leaves ((v !f64-vec) (tab f64-vec) (call bool) (k f64) (n i64) (level i64) (j i64)) -> !f64-vec
+    (if (fx> j level) v
+      (binom-leaves (put v j (payoff call (at tab (fx+ n (fx- (fx* 2 j) level))) k)) tab call k n level (fx+ j 1))))
+
+  ;; One backward binomial layer in place, ascending j so v[j + 1] is read before it is overwritten.
+  (def- binom-layer ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pd f64) (j i64)) -> !f64-vec
+    (if (fx> j i) v
+      (let* ((cont (f64+ (f64* pu (at v (fx+ j 1))) (f64* pd (at v j))))
+             (val (if amer (qm/max-f cont (payoff call (at tab (fx+ n (fx- (fx* 2 j) i))) k)) cont)))
+        (binom-layer (put v j val) tab call amer k n i pu pd (fx+ j 1)))))
+
+  ;; Rolls the binomial lattice back from layer i down to the root.
+  (def- binom-back ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pd f64)) -> f64
+    (if (fx< i 0) (at v 0)
+      (binom-back (binom-layer v tab call amer k n i pu pd 0) tab call amer k n (fx- i 1) pu pd)))
+
+  ;; Binomial Black-Scholes layer one step before expiry: analytic European value over dt (floored by exercise).
+  (def- smooth-binom ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (level i64) (dt f64) (r f64) (q f64) (sigma f64) (j i64)) -> !f64-vec
+    (if (fx> j level) v
+      (let* ((x (at tab (fx+ n (fx- (fx* 2 j) level))))
+             (e (bs/bs-value call x k dt r q sigma))
+             (val (if amer (qm/max-f e (payoff call x k)) e)))
+        (smooth-binom (put v j val) tab call amer k n level dt r q sigma (fx+ j 1)))))
+
+  ;; Shared validation: contract inputs, sigma > 0 and a step count in [lo, tree-max-steps].
+  (def- tree-error ((s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64) (lo i64)) -> str
+    (let ((e (bs/bs-input-error s k tau r q sigma)))
+      (cond
+        ((fx> (len e) 0) e)
+        ((not (f64> sigma 0.0)) "tree: volatility must be > 0")
+        ((not (and (fx>= steps lo) (fx<= steps 20000))) (cat "tree: steps must be in [" (str lo) ", 20000]"))
+        (t ""))))
+
+  ;; Accepts a finite lattice value.
+  (def- finite-ok ((x f64)) -> (res/Result f64 str)
+    (if (qm/finite? x) (res/Ok x) (res/Err "tree: non-finite lattice value")))
+
+  ;; CRR lattice value with n steps (smooth = t replaces the last step by the analytic one-step value).
+  (def- crr-run ((call bool) (amer bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (n i64) (smooth bool)) -> (res/Result f64 str)
+    (let* ((dt (f64/ tau (f64 n)))
+           (dx (f64* sigma (f64sqrt dt)))
+           (u (qm/exp dx))
+           (d (qm/exp (f64- 0.0 dx)))
+           (p (f64/ (f64- (qm/exp (f64* (f64- r q) dt)) d) (f64- u d)))
+           (disc (qm/exp (f64- 0.0 (f64* r dt)))))
+      (if (not (and (f64> p 0.0) (f64< p 1.0)))
+        (res/Err "tree: risk-neutral probability outside (0, 1); increase steps")
+        (let* ((tab (fill-prices (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) s dx n 0))
+               (top (if smooth (fx- n 1) n))
+               ((leaves !f64-vec) (if smooth
+                         (smooth-binom (f64-vec-make (fx+ n 1) 0.0) tab call amer k n top dt r q sigma 0)
+                         (binom-leaves (f64-vec-make (fx+ n 1) 0.0) tab call k n n 0))))
+          (finite-ok (binom-back leaves tab call amer k n (fx- top 1) (f64* disc p) (f64* disc (f64- 1.0 p))))))))
+
+  ;; Cox-Ross-Rubinstein binomial price (u = e^{sigma sqrt dt}, d = 1/u), European or American; T = 0 gives intrinsic.
+  (def crr-price ((kind bs/OptionKind) (style ExerciseStyle) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
+    (let ((e (tree-error s k tau r q sigma steps 1)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (f64> tau 0.0)) (res/Ok (bs/intrinsic kind s k)))
+        (t (crr-run (eq kind 'call) (eq style 'american) s k tau r q sigma steps nil)))))
+
+  ;; Richardson extrapolation of V(n) and V(m), m = floor(n / 2), for an O(1/n) error: 2 V(n) - V(m) for even n and
+  ;; (n V(n) - m V(m)) / (n - m) for odd n, floored at lower (0 for European, the intrinsic value for American).
+  (def- richardson ((fine f64) (coarse f64) (n i64) (lower f64)) -> f64
+    (let* ((m (fx/ n 2))
+           (v (if (fx= (fx* 2 m) n)
+                (f64- (f64* 2.0 fine) coarse)
+                (f64/ (f64- (f64* (f64 n) fine) (f64* (f64 m) coarse)) (f64 (fx- n m))))))
+      (if (f64< v lower) lower v)))
+
+  ;; Broadie-Detemple BBSR: CRR with Black-Scholes values one step before expiry, Richardson-extrapolated from
+  ;; steps and steps / 2 (see richardson); steps >= 4.
+  (def crr-price-bbsr ((kind bs/OptionKind) (style ExerciseStyle) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
+    (let ((e (tree-error s k tau r q sigma steps 4)) (call (eq kind 'call)) (amer (eq style 'american)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (f64> tau 0.0)) (res/Ok (bs/intrinsic kind s k)))
+        (t (match (crr-run call amer s k tau r q sigma steps t)
+             ((res/Ok fine) (match (crr-run call amer s k tau r q sigma (fx/ steps 2) t)
+                              ((res/Ok coarse) (finite-ok (richardson fine coarse steps (if amer (bs/intrinsic kind s k) 0.0))))
+                              ((res/Err m) (res/Err m))))
+             ((res/Err m) (res/Err m)))))))
+
+  ;; Peizer-Pratt method-2 inversion h(z) for an odd step count n (Leisen-Reimer probabilities).
+  (def- peizer-pratt ((z f64) (n f64)) -> f64
+    (let* ((w (f64/ z (f64+ (f64+ n 0.3333333333333333) (f64/ 0.1 (f64+ n 1.0)))))
+           (root (f64sqrt (qm/max-f 0.0 (f64- 1.0 (qm/exp (f64- 0.0 (f64* (f64* w w) (f64+ n 0.16666666666666666)))))))))
+      (if (f64< z 0.0) (f64- 0.5 (f64* 0.5 root)) (f64+ 0.5 (f64* 0.5 root)))))
+
+  ;; Terminal Leisen-Reimer layer: v[j] = payoff(S u^j d^(n-j)), formed as one exp of the log-price.
+  (def- lr-leaves ((v !f64-vec) (ls f64) (lu f64) (ld f64) (call bool) (k f64) (n i64) (j i64)) -> !f64-vec
+    (if (fx> j n) v
+      (lr-leaves (put v j (payoff call (qm/exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- n j)) ld)))) k)) ls lu ld call k n (fx+ j 1))))
+
+  ;; One backward Leisen-Reimer layer in place (node prices recomputed only for early exercise).
+  (def- lr-layer ((v !f64-vec) (ls f64) (lu f64) (ld f64) (call bool) (amer bool) (k f64) (i i64) (pu f64) (pd f64) (j i64)) -> !f64-vec
+    (if (fx> j i) v
+      (let* ((cont (f64+ (f64* pu (at v (fx+ j 1))) (f64* pd (at v j))))
+             (val (if amer (qm/max-f cont (payoff call (qm/exp (f64+ ls (f64+ (f64* (f64 j) lu) (f64* (f64 (fx- i j)) ld)))) k)) cont)))
+        (lr-layer (put v j val) ls lu ld call amer k i pu pd (fx+ j 1)))))
+
+  ;; Rolls the Leisen-Reimer lattice back to the root.
+  (def- lr-back ((v !f64-vec) (ls f64) (lu f64) (ld f64) (call bool) (amer bool) (k f64) (i i64) (pu f64) (pd f64)) -> f64
+    (if (fx< i 0) (at v 0)
+      (lr-back (lr-layer v ls lu ld call amer k i pu pd 0) ls lu ld call amer k (fx- i 1) pu pd)))
+
+  ;; Leisen-Reimer binomial price (an even step count is raised to the next odd one); second-order for Europeans.
+  (def lr-price ((kind bs/OptionKind) (style ExerciseStyle) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
+    (let ((e (tree-error s k tau r q sigma steps 1)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (f64> tau 0.0)) (res/Ok (bs/intrinsic kind s k)))
+        (t (let* ((n (if (fx= (fxmod steps 2) 0) (fx+ steps 1) steps))
+                  (nf (f64 n))
+                  (dt (f64/ tau nf))
+                  (sd (f64* sigma (f64sqrt tau)))
+                  (d1 (f64+ (f64/ (f64+ (qm/log (f64/ s k)) (f64* (f64- r q) tau)) sd) (f64* 0.5 sd)))
+                  (p (peizer-pratt (f64- d1 sd) nf))
+                  (pbar (peizer-pratt d1 nf))
+                  (g (qm/exp (f64* (f64- r q) dt)))
+                  (u (f64/ (f64* g pbar) p))
+                  (d (f64/ (f64- g (f64* p u)) (f64- 1.0 p)))
+                  (disc (qm/exp (f64- 0.0 (f64* r dt))))
+                  (call (eq kind 'call)))
+             (if (not (and (f64> p 0.0) (f64< p 1.0) (f64> d 0.0) (f64> u d)))
+               (res/Err "tree: Leisen-Reimer probabilities degenerate")
+               (let ((ls (qm/log s)) (lu (qm/log u)) (ld (qm/log d)))
+                 (finite-ok (lr-back (lr-leaves (f64-vec-make (fx+ n 1) 0.0) ls lu ld call k n 0) ls lu ld call (eq style 'american)
+                              k (fx- n 1) (f64* disc p) (f64* disc (f64- 1.0 p)))))))))))
+
+  ;; Terminal trinomial layer: v[j] = payoff at tab[n + j - level], j = 0..2 level.
+  (def- tri-leaves ((v !f64-vec) (tab f64-vec) (call bool) (k f64) (n i64) (level i64) (j i64)) -> !f64-vec
+    (if (fx> j (fx* 2 level)) v
+      (tri-leaves (put v j (payoff call (at tab (fx+ n (fx- j level))) k)) tab call k n level (fx+ j 1))))
+
+  ;; One backward trinomial layer in place (ascending j reads v[j + 1], v[j + 2] before they change).
+  (def- tri-layer ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pm f64) (pd f64) (j i64)) -> !f64-vec
+    (if (fx> j (fx* 2 i)) v
+      (let* ((cont (f64+ (f64+ (f64* pu (at v (fx+ j 2))) (f64* pm (at v (fx+ j 1)))) (f64* pd (at v j))))
+             (val (if amer (qm/max-f cont (payoff call (at tab (fx+ n (fx- j i))) k)) cont)))
+        (tri-layer (put v j val) tab call amer k n i pu pm pd (fx+ j 1)))))
+
+  ;; Rolls the trinomial lattice back to the root.
+  (def- tri-back ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (i i64) (pu f64) (pm f64) (pd f64)) -> f64
+    (if (fx< i 0) (at v 0)
+      (tri-back (tri-layer v tab call amer k n i pu pm pd 0) tab call amer k n (fx- i 1) pu pm pd)))
+
+  ;; Analytic one-step values on trinomial layer `level` (smoothing before Richardson extrapolation).
+  (def- smooth-tri ((v !f64-vec) (tab f64-vec) (call bool) (amer bool) (k f64) (n i64) (level i64) (dt f64) (r f64) (q f64) (sigma f64) (j i64)) -> !f64-vec
+    (if (fx> j (fx* 2 level)) v
+      (let* ((x (at tab (fx+ n (fx- j level))))
+             (e (bs/bs-value call x k dt r q sigma))
+             (val (if amer (qm/max-f e (payoff call x k)) e)))
+        (smooth-tri (put v j val) tab call amer k n level dt r q sigma (fx+ j 1)))))
+
+  ;; Boyle trinomial lattice value (dx = sigma sqrt(2 dt), Hull's moment-matched probabilities).
+  (def- tri-run ((call bool) (amer bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (n i64) (smooth bool)) -> (res/Result f64 str)
+    (let* ((dt (f64/ tau (f64 n)))
+           (dx (f64* sigma (f64sqrt (f64* 2.0 dt))))
+           (a (qm/exp (f64* (f64- r q) (f64* 0.5 dt))))
+           (b (qm/exp (f64* sigma (f64sqrt (f64* 0.5 dt)))))
+           (c (qm/exp (f64- 0.0 (f64* sigma (f64sqrt (f64* 0.5 dt))))))
+           (pu0 (f64/ (f64- a c) (f64- b c)))
+           (pd0 (f64/ (f64- b a) (f64- b c)))
+           (pu (f64* pu0 pu0))
+           (pd (f64* pd0 pd0))
+           (pm (f64- (f64- 1.0 pu) pd))
+           (disc (qm/exp (f64- 0.0 (f64* r dt)))))
+      (if (not (and (f64> pu 0.0) (f64> pd 0.0) (not (f64< pm 0.0))))
+        (res/Err "tree: trinomial probabilities outside [0, 1]; increase steps")
+        (let* ((tab (fill-prices (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) s dx n 0))
+               (top (if smooth (fx- n 1) n))
+               ((leaves !f64-vec) (if smooth
+                         (smooth-tri (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) tab call amer k n top dt r q sigma 0)
+                         (tri-leaves (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) tab call k n n 0))))
+          (finite-ok (tri-back leaves tab call amer k n (fx- top 1) (f64* disc pu) (f64* disc pm) (f64* disc pd)))))))
+
+  ;; Boyle trinomial price, European or American; T = 0 gives intrinsic.
+  (def trinomial-price ((kind bs/OptionKind) (style ExerciseStyle) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
+    (let ((e (tree-error s k tau r q sigma steps 1)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (f64> tau 0.0)) (res/Ok (bs/intrinsic kind s k)))
+        (t (tri-run (eq kind 'call) (eq style 'american) s k tau r q sigma steps nil)))))
+
+  ;; Smoothed trinomial price, Richardson-extrapolated from steps and steps / 2 (see richardson); steps >= 4.
+  (def trinomial-price-sr ((kind bs/OptionKind) (style ExerciseStyle) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64) (steps i64)) -> (res/Result f64 str)
+    (let ((e (tree-error s k tau r q sigma steps 4)) (call (eq kind 'call)) (amer (eq style 'american)))
+      (cond
+        ((fx> (len e) 0) (res/Err e))
+        ((not (f64> tau 0.0)) (res/Ok (bs/intrinsic kind s k)))
+        (t (match (tri-run call amer s k tau r q sigma steps t)
+             ((res/Ok fine) (match (tri-run call amer s k tau r q sigma (fx/ steps 2) t)
+                              ((res/Ok coarse) (finite-ok (richardson fine coarse steps (if amer (bs/intrinsic kind s k) 0.0))))
+                              ((res/Err m) (res/Err m))))
+             ((res/Err m) (res/Err m))))))))
