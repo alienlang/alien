@@ -412,72 +412,101 @@ func xaeTestParityBuiltins() any {
 												xaeCheckError("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))"),
 												func() any {
 													return alAnd(
-														xaeCheckError("par-df10-string-join-nonlist", "(string-join 5 \",\")"),
+														xaeCheckErrorMsg("w3-f64-vec-make-size", "(f64-vec-make -1 0.0)", "Vector size out of range"),
 														func() any {
 															return alAnd(
-																xaeCheckError("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"),
+																xaeCheckErrorMsg(
+																	"w3-f64-vec-make-fill",
+																	"(f64-vec-make 3 \"x\")",
+																	"expected an f64 value, got string",
+																),
 																func() any {
 																	return alAnd(
-																		xaeCheckError("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"),
+																		xaeCheckErrorMsg("w3-xxh32-not-str", "(bytes-xxh32 7 0 0 0)", "Expected string"),
 																		func() any {
 																			return alAnd(
-																				xaeCheckError("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"),
+																				xaeCheckErrorMsg("w3-xxh64-not-int", "(bytes-xxh64 \"abc\" 0 1.5 0)", "Expected integer"),
 																				func() any {
 																					return alAnd(
-																						xaeCheckError("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"),
+																						xaeCheckErrorMsg("w3-xxh64-low-oob", "(bytes-xxh64-low \"abc\" 2 1 0)", "Index out of bounds"),
 																						func() any {
 																							return alAnd(
-																								xaeCheckError("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"),
+																								xaeCheckError("par-df10-string-join-nonlist", "(string-join 5 \",\")"),
 																								func() any {
 																									return alAnd(
-																										xaeCheckError("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"),
+																										xaeCheckError("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"),
 																										func() any {
 																											return alAnd(
-																												xaeCheckError("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)"),
+																												xaeCheckError("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"),
 																												func() any {
 																													return alAnd(
-																														xaeCheckError("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"),
+																														xaeCheckError("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"),
 																														func() any {
 																															return alAnd(
-																																xaeCheckError("par-bigidx-at", "(at (list 1) 100000000000000000000)"),
+																																xaeCheckError("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"),
 																																func() any {
 																																	return alAnd(
-																																		xaeCheckError("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"),
+																																		xaeCheckError("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"),
 																																		func() any {
 																																			return alAnd(
-																																				xaeCheckError("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))"),
+																																				xaeCheckError("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"),
 																																				func() any {
 																																					return alAnd(
-																																						xaeCheckEval("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8),
+																																						xaeCheckError("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)"),
 																																						func() any {
 																																							return alAnd(
-																																								xaeCheckEval("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1),
+																																								xaeCheckError("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"),
 																																								func() any {
 																																									return alAnd(
-																																										xaeCheckError("par-bigidx-fx<", "(fx< 0 100000000000000000000)"),
+																																										xaeCheckError("par-bigidx-at", "(at (list 1) 100000000000000000000)"),
 																																										func() any {
 																																											return alAnd(
-																																												xaeCheckError(
-																																													"par-bigidx-bytes-find-byte",
-																																													"(bytes-find-byte \"hello\" 100000000000000000000 1)",
-																																												),
+																																												xaeCheckError("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"),
 																																												func() any {
 																																													return alAnd(
-																																														xaeCheckError("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)"),
+																																														xaeCheckError("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))"),
 																																														func() any {
 																																															return alAnd(
-																																																xaeCheckError("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"),
+																																																xaeCheckEval("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8),
 																																																func() any {
 																																																	return alAnd(
-																																																		xaeCheckError(
-																																																			"par-f64-vec-axpy-int",
-																																																			"(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))",
-																																																		),
+																																																		xaeCheckEval("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1),
 																																																		func() any {
-																																																			return xaeCheckEval(
-																																																				"par-i32-dot-exact",
-																																																				"(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
-																																																				[]any{alBigInt("13835058042397261827"), alBigInt("9223372036854775808")},
+																																																			return alAnd(
+																																																				xaeCheckError("par-bigidx-fx<", "(fx< 0 100000000000000000000)"),
+																																																				func() any {
+																																																					return alAnd(
+																																																						xaeCheckError(
+																																																							"par-bigidx-bytes-find-byte",
+																																																							"(bytes-find-byte \"hello\" 100000000000000000000 1)",
+																																																						),
+																																																						func() any {
+																																																							return alAnd(
+																																																								xaeCheckError("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)"),
+																																																								func() any {
+																																																									return alAnd(
+																																																										xaeCheckError("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"),
+																																																										func() any {
+																																																											return alAnd(
+																																																												xaeCheckError(
+																																																													"par-f64-vec-axpy-int",
+																																																													"(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))",
+																																																												),
+																																																												func() any {
+																																																													return xaeCheckEval(
+																																																														"par-i32-dot-exact",
+																																																														"(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
+																																																														[]any{alBigInt("13835058042397261827"), alBigInt("9223372036854775808")},
+																																																													)
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
 																																																			)
 																																																		},
 																																																	)

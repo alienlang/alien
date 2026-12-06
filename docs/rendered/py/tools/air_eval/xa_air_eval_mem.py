@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2607,6 +2607,10 @@ def xaire_packed_rt_spec(rname: str):
             return cons(2, strbuf_push_u56_bang)
         case "rt_b_strbuf_push_u64" | "rt_fbip_strbuf_push_u64":
             return cons(2, strbuf_push_u64_bang)
+        case "rt_b_strbuf_push_f64" | "rt_fbip_strbuf_push_f64":
+            return cons(2, strbuf_push_f64_bang)
+        case "rt_b_strbuf_push_f32" | "rt_fbip_strbuf_push_f32":
+            return cons(2, strbuf_push_f32_bang)
         case "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear":
             return cons(1, strbuf_clear_bang)
         case _:
@@ -2727,12 +2731,8 @@ def xaire_packed_apply(rname: str, f, args: XaaeAnyList, astk: XaaeArenaStack, m
                 (al_len(msg) >= 24) and
                 al_equal(al_sub(msg, 0, 24), "Vector size out of range"))) else ("pair" if al_equal(msg, "Expected pair") else "type"))
         strbuf_op = al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), lambda: string_eq_at(rname, 0, "rt_fbip_strbuf_"))
-        prefix = "strbuf: expected builder, got "
-        virtual_type = (
-            xaire_virtual_type_name(head(args), mem)
-            if (al_truthy(strbuf_op) and stringp(msg) and al_truthy(string_eq_at(msg, 0, prefix)))
-            else None
-        )
+        prefix = (None if (not (al_truthy(strbuf_op) and stringp(msg))) else ("strbuf: expected builder, got " if al_truthy(string_eq_at(msg, 0, "strbuf: expected builder, got ")) else ("expected an f64 value, got " if (al_truthy(string_eq_at(msg, 0, "expected an f64 value, got ")) and pairp(tail(args))) else (None if al_truthy(else_) else None))))
+        virtual_type = (None if (prefix is None) else (xaire_virtual_type_name(head(args), mem) if al_truthy(string_eq_at(prefix, 0, "strbuf")) else (xaire_virtual_type_name(head(tail(args)), mem) if al_truthy(else_) else None)))
         return (None, [
             sym("trap"),
             kind,
@@ -2817,8 +2817,44 @@ def xaire_byte_op(key: str):
             return ["rt_b_bytes_skip_json_ws", 3, sym("json-ws")]
         case "bytes-write-file" | "rt_b_bytes_write_file":
             return ["rt_b_bytes_write_file", 3, sym("write")]
+        case "bytes-xxh32" | "rt_b_bytes_xxh32":
+            return ["rt_b_bytes_xxh32", 4, sym("xxh32")]
+        case "bytes-xxh64" | "rt_b_bytes_xxh64":
+            return ["rt_b_bytes_xxh64", 4, sym("xxh64")]
+        case "bytes-xxh64-low" | "rt_b_bytes_xxh64_low":
+            return ["rt_b_bytes_xxh64_low", 4, sym("xxh64-low")]
         case _:
             return None
+
+# Interpret the range hashes like the native rt_w1d_xxh_entry: a string ("Expected string"), then three exact
+# integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a BigInt
+# XXH64 is arena-wrapped like every interpreted allocation.
+def xaire_byte_xxh(op: str, args: XaaeAnyList, dgen: XaaeGenSet, astk: XaaeArenaStack, mem: XaaeMemMap):
+    ok_s, s = xaire_deref_mem(nth(0, args), dgen, mem)
+    ok_a, a = xaire_deref_mem(nth(1, args), dgen, mem)
+    ok_b, b = xaire_deref_mem(nth(2, args), dgen, mem)
+    ok_k, k = xaire_deref_mem(nth(3, args), dgen, mem)
+    if (ok_s is None):
+        return (None, s)
+    elif (ok_a is None):
+        return (None, a)
+    elif (ok_b is None):
+        return (None, b)
+    elif (ok_k is None):
+        return (None, k)
+    elif (not stringp(s)):
+        return (None, [sym("trap"), "type", "Expected string"])
+    elif (not (al_truthy(integerp(a)) and al_truthy(integerp(b)) and al_truthy(integerp(k)))):
+        return (None, [sym("trap"), "type", "Expected integer"])
+    elif ((not al_truthy(fixnump(a))) or
+        (not al_truthy(fixnump(b))) or
+        (a < 0) or
+        (b < a) or
+        (b > al_len(s))):
+        return (None, [sym("trap"), "bounds", "Index out of bounds"])
+    else:
+        h = (lambda __xar_k: (bytes_xxh32(s, a, b, k) if al_equal(__xar_k, sym("xxh32")) else (bytes_xxh64(s, a, b, k) if al_equal(__xar_k, sym("xxh64")) else bytes_xxh64_low(s, a, b, k))))(op)
+        return (True, [(h if al_truthy(fixnump(h)) else xaire_wrap_arena(h, astk))])
 
 # Resolve the interpreted cons spine and each arena-wrapped string before concatenating.
 def xaire_byte_concat(xs: Any, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeStrList):
@@ -2911,6 +2947,8 @@ def xaire_call_byte_op(spec: XaaeAnyList, args: XaaeAnyList, st: XaaeState):
             return (None, text)
         else:
             return (True, [xaire_wrap_arena(text, astk)])
+    elif (al_eq(op, sym("xxh32")) or al_eq(op, sym("xxh64")) or al_eq(op, sym("xxh64-low"))):
+        return xaire_byte_xxh(op, args, dgen, astk, mem)
     elif al_eq(op, sym("find-in")):
         ok_byte, n = xaire_deref_mem(nth(3, args), dgen, mem)
         if (ok_byte is None):

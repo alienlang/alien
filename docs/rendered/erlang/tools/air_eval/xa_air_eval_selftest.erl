@@ -1040,12 +1040,13 @@ xaire_tests_17(Acc) ->
         _Th6
     ).
 
-%% Runs self-test case `63a.first_class_integerp_fixnump_non_ascii` for recent builtin closures and byte scan bounds parity.
+%% Runs self-test cases `63a` to `63c` for recent builtin closures, byte scan bounds parity and the float appends'
+%% native type name of a closure value.
 % local
 % !caps: (!io !try)
 % -spec xaire_tests_18(xaae_st_list()) -> xaae_st_list().
 xaire_tests_18(Acc) ->
-    M63 = "(air-module m63\n                (func oob_clo_4 () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const 4)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_neg () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const -1)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_emp () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"\"))) (= k (h.const 1)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_max () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const 1152921504606846975)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_rt_9 () -> (val)\n                  (block entry () (= s (h.const (str \"abc\"))) (= k (h.const 9)) (= r (call.rt (sym rt_b_bytes_find_non_ascii) s k)) (ret r)))\n                (func xa_main () -> (val val val val val val val val val val)\n                  (block entry ()\n                    (= ic (h.clo.new integerp))\n                    (= fc (h.clo.new fixnump))\n                    (= nc (h.clo.new bytes-find-non-ascii))\n                    (= n0 (h.const 0))\n                    (= n3 (h.const 3))\n                    (= n5 (h.const 5))\n                    (= big0 (h.const 1152921504606846975))\n                    (= big (h.add big0 n5))\n                    (= flt (call.rt (sym rt_b_f64) n5))\n                    (= s0 (h.const (str \"abc\")))\n                    (= se (h.const (str \"\")))\n                    (= s_ab (h.const (str \"ab\")))\n                    (= c200 (h.const 200))\n                    (= bhi (call.rt (sym rt_b_bytes_byte) c200))\n                    (= s1 (call.rt (sym rt_b_string_append) s_ab bhi))\n                    (= r0 (call.clo ic n5))\n                    (= r1 (call.clo ic big))\n                    (= r2 (call.clo ic flt))\n                    (= r3 (call.clo fc n5))\n                    (= r4 (call.clo fc big))\n                    (= r5 (call.clo fc s0))\n                    (= r6 (call.clo nc s0 n0))\n                    (= r7 (call.rt (sym rt_b_bytes_find_non_ascii) s1 n0))\n                    (= r8 (call.clo nc s0 n3))\n                    (= r9 (call.clo nc se n0))\n                    (ret r0 r1 r2 r3 r4 r5 r6 r7 r8 r9)))\n                (func xa_oob () -> (val val val val val)\n                  (block entry ()\n                    (= t0 (h.clo.new oob_clo_4))\n                    (= t1 (h.clo.new oob_clo_neg))\n                    (= t2 (h.clo.new oob_clo_emp))\n                    (= t3 (h.clo.new oob_clo_max))\n                    (= t4 (h.clo.new oob_rt_9))\n                    (= r0 (call.rt (sym rt_b_xa_try) t0))\n                    (= r1 (call.rt (sym rt_b_xa_try) t1))\n                    (= r2 (call.rt (sym rt_b_xa_try) t2))\n                    (= r3 (call.rt (sym rt_b_xa_try) t3))\n                    (= r4 (call.rt (sym rt_b_xa_try) t4))\n                    (ret r0 r1 r2 r3 r4))))",
+    M63 = "(air-module m63\n                (func oob_clo_4 () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const 4)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_neg () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const -1)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_emp () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"\"))) (= k (h.const 1)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_clo_max () -> (val)\n                  (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const 1152921504606846975)) (= r (call.clo nc s k)) (ret r)))\n                (func oob_rt_9 () -> (val)\n                  (block entry () (= s (h.const (str \"abc\"))) (= k (h.const 9)) (= r (call.rt (sym rt_b_bytes_find_non_ascii) s k)) (ret r)))\n                (func pushf_clo () -> (val)\n                  (block entry () (= n8 (h.const 8)) (= sb (call.rt (sym rt_b_strbuf_new) n8)) (= fc (h.clo.new oob_clo_4))\n                    (= r (call.rt (sym rt_b_strbuf_push_f64) sb fc)) (ret r)))\n                (func pushf32_clo () -> (val)\n                  (block entry () (= n8 (h.const 8)) (= sb (call.rt (sym rt_b_strbuf_new) n8)) (= fc (h.clo.new oob_clo_4))\n                    (= r (call.rt (sym rt_b_strbuf_push_f32) sb fc)) (ret r)))\n                (func xa_pushf () -> (val val)\n                  (block entry () (= t0 (h.clo.new pushf_clo)) (= t1 (h.clo.new pushf32_clo))\n                    (= r0 (call.rt (sym rt_b_xa_try) t0)) (= r1 (call.rt (sym rt_b_xa_try) t1)) (ret r0 r1)))\n                (func xa_main () -> (val val val val val val val val val val)\n                  (block entry ()\n                    (= ic (h.clo.new integerp))\n                    (= fc (h.clo.new fixnump))\n                    (= nc (h.clo.new bytes-find-non-ascii))\n                    (= n0 (h.const 0))\n                    (= n3 (h.const 3))\n                    (= n5 (h.const 5))\n                    (= big0 (h.const 1152921504606846975))\n                    (= big (h.add big0 n5))\n                    (= flt (call.rt (sym rt_b_f64) n5))\n                    (= s0 (h.const (str \"abc\")))\n                    (= se (h.const (str \"\")))\n                    (= s_ab (h.const (str \"ab\")))\n                    (= c200 (h.const 200))\n                    (= bhi (call.rt (sym rt_b_bytes_byte) c200))\n                    (= s1 (call.rt (sym rt_b_string_append) s_ab bhi))\n                    (= r0 (call.clo ic n5))\n                    (= r1 (call.clo ic big))\n                    (= r2 (call.clo ic flt))\n                    (= r3 (call.clo fc n5))\n                    (= r4 (call.clo fc big))\n                    (= r5 (call.clo fc s0))\n                    (= r6 (call.clo nc s0 n0))\n                    (= r7 (call.rt (sym rt_b_bytes_find_non_ascii) s1 n0))\n                    (= r8 (call.clo nc s0 n3))\n                    (= r9 (call.clo nc se n0))\n                    (ret r0 r1 r2 r3 r4 r5 r6 r7 r8 r9)))\n                (func xa_oob () -> (val val val val val)\n                  (block entry ()\n                    (= t0 (h.clo.new oob_clo_4))\n                    (= t1 (h.clo.new oob_clo_neg))\n                    (= t2 (h.clo.new oob_clo_emp))\n                    (= t3 (h.clo.new oob_clo_max))\n                    (= t4 (h.clo.new oob_rt_9))\n                    (= r0 (call.rt (sym rt_b_xa_try) t0))\n                    (= r1 (call.rt (sym rt_b_xa_try) t1))\n                    (= r2 (call.rt (sym rt_b_xa_try) t2))\n                    (= r3 (call.rt (sym rt_b_xa_try) t3))\n                    (= r4 (call.rt (sym rt_b_xa_try) t4))\n                    (ret r0 r1 r2 r3 r4))))",
     _Th1 = Acc,
     _Th2 = xaire_st_check(
         "63a.first_class_integerp_fixnump_non_ascii",
@@ -1058,7 +1059,7 @@ xaire_tests_18(Acc) ->
         "(values t t nil t nil nil 3 2 3 0)",
         _Th1
     ),
-    xaire_st_check(
+    _Th3 = xaire_st_check(
         "63b.non_ascii_oob_bounds",
         M63,
         "xa_oob",
@@ -1068,6 +1069,17 @@ xaire_tests_18(Acc) ->
         done,
         "(values #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\"))",
         _Th2
+    ),
+    xaire_st_check(
+        "63c.float_append_closure_type_name",
+        M63,
+        "xa_pushf",
+        nil,
+        10000,
+        nil,
+        done,
+        "(values #(err \"expected an f64 value, got function\\n\") #(err \"expected an f64 value, got function\\n\"))",
+        _Th3
     ).
 
 %% Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,

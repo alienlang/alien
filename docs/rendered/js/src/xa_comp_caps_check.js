@@ -1811,7 +1811,9 @@ function xaUqCont3(kind, fr, val, dead, uid, rem, state) {
 
 /**
  * Updater continuation handler for `xa-uq-eval` completing symbol and compound-target `f64-vec-axpy` and
- * `*-set`/`put` ownership transfers.
+ * `*-set`/`put` ownership transfers. An `f64-vec-axpy` result is always unique: a consumed unique `y` is updated in
+ * place (`rt_fbip_f64_vec_axpy`), and a shared one is never written, since `rt_b_f64_vec_axpy` (the FBIP routine's
+ * own fallback too) always returns a freshly allocated vector, an empty one included.
  */
 function xaUqCont4(kind, fr, val, dead, uid, rem, state) {
   if (al_eq(kind, sym("upd-sym-axpy"))) {
@@ -1833,6 +1835,8 @@ function xaUqCont4(kind, fr, val, dead, uid, rem, state) {
     if ((pairp(c1) && al_eq(head(c1), sym("uvar")))) {
       const cu = xaUqConsumeAny(c1, env, tail(cs), nth(3n, state));
       return xaUqCont([sym("ufresh"), xaUqUpdResultBase(hn, nth(1n, c1))], tail(cu), uid, rem, state);
+    } else if (al_equal(hn, "f64-vec-axpy")) {
+      return xaUqCont([sym("ufresh"), "f64-vec"], tail(cs), uid, rem, state);
     } else {
       return xaUqCont(sym("shared"), tail(cs), uid, rem, state);
     }
@@ -1850,10 +1854,8 @@ function xaUqCont4(kind, fr, val, dead, uid, rem, state) {
     const k3 = cons([sym("upd-cmpd-axpy3"), env], rem);
     return xaUqEval(nth(1n, fr), null, env, tail(c), uid, ((bs === null) ? k3 : cons([sym("chk-borrows"), bs], k3)), state);
   } else if (al_eq(kind, sym("upd-cmpd-axpy3"))) {
-    const env = nth(1n, fr);
-    const c = xaUqConsumeAny(val, env, dead, nth(3n, state));
-    const wasu = (pairp(head(c)) && al_eq(head(head(c)), sym("ufresh")));
-    return xaUqCont((al_truthy(wasu) ? [sym("ufresh"), "f64-vec"] : sym("shared")), tail(c), uid, rem, state);
+    const c = xaUqConsumeAny(val, nth(1n, fr), dead, nth(3n, state));
+    return xaUqCont([sym("ufresh"), "f64-vec"], tail(c), uid, rem, state);
   } else if (al_eq(kind, sym("upd-cmpd-target"))) {
     const hn = nth(1n, fr);
     const rest = nth(2n, fr);

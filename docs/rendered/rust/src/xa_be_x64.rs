@@ -1062,6 +1062,8 @@ pub fn xa_be_x64_rt_fixed_arity_1(rt_name: Val) -> Val {
         2
     } else if al_truthy(&(xa_word_rt_arity1_p(rt_name))) {
         1
+    } else if al_truthy(&(xa_word_rt_arity4_p(rt_name))) {
+        4
     } else if ((al_at(rt_name, 3) == 98) && (al_at(rt_name, 4) == 95)) {
         xa_be_x64_rt_fixed_arity_b(rt_name)
     } else {

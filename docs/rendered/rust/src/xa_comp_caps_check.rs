@@ -1724,7 +1724,9 @@ pub fn xa_uq_cont3(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
 }
 
 /// Updater continuation handler for `xa-uq-eval` completing symbol and compound-target `f64-vec-axpy` and
-/// `*-set`/`put` ownership transfers.
+/// `*-set`/`put` ownership transfers. An `f64-vec-axpy` result is always unique: a consumed unique `y` is updated in
+/// place (`rt_fbip_f64_vec_axpy`), and a shared one is never written, since `rt_b_f64_vec_axpy` (the FBIP routine's
+/// own fallback too) always returns a freshly allocated vector, an empty one included.
 pub fn xa_uq_cont4(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, state: Val) -> Val {
     if al_eq(kind, sym("upd-sym-axpy")) {
         let targ = nth(1, fr);
@@ -1745,6 +1747,8 @@ pub fn xa_uq_cont4(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
         if (pairp(c1) && al_eq(head(c1), sym("uvar"))) {
             let cu = xa_uq_consume_any(c1, env, tail(cs), nth(3, state));
             xa_uq_cont(vec![sym("ufresh"), xa_uq_upd_result_base(hn, nth(1, c1))], tail(cu), uid, rem, state)
+        } else if (hn == "f64-vec-axpy") {
+            xa_uq_cont(vec![sym("ufresh"), "f64-vec"], tail(cs), uid, rem, state)
         } else {
             xa_uq_cont(sym("shared"), tail(cs), uid, rem, state)
         }
@@ -1762,10 +1766,8 @@ pub fn xa_uq_cont4(kind: Val, fr: Val, val: Val, dead: Val, uid: Val, rem: Val, 
         let k3 = cons(vec![sym("upd-cmpd-axpy3"), env], rem);
         xa_uq_eval(nth(1, fr), None, env, tail(c), uid, (if bs.is_none() { k3 } else { cons(vec![sym("chk-borrows"), bs], k3) }), state)
     } else if al_eq(kind, sym("upd-cmpd-axpy3")) {
-        let env = nth(1, fr);
-        let c = xa_uq_consume_any(val, env, dead, nth(3, state));
-        let wasu = (pairp(head(c)) && al_eq(head(head(c)), sym("ufresh")));
-        xa_uq_cont((if al_truthy(&(wasu)) { vec![sym("ufresh"), "f64-vec"] } else { sym("shared") }), tail(c), uid, rem, state)
+        let c = xa_uq_consume_any(val, nth(1, fr), dead, nth(3, state));
+        xa_uq_cont(vec![sym("ufresh"), "f64-vec"], tail(c), uid, rem, state)
     } else if al_eq(kind, sym("upd-cmpd-target")) {
         let hn = nth(1, fr);
         let rest = nth(2, fr);

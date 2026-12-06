@@ -1817,7 +1817,8 @@
       (xaire-st-check "62f.first_class_map_error_clo_msgs" m62 "clo_errs" nil 10000 nil 'done
         "(values #(err \"map expects even number of key/value arguments\\n\") #(err \"bad 2 y\") #(err \"error\"))"))))
 
-;; Runs self-test case `63a.first_class_integerp_fixnump_non_ascii` for recent builtin closures and byte scan bounds parity.
+;; Runs self-test cases `63a` to `63c` for recent builtin closures, byte scan bounds parity and the float appends'
+;; native type name of a closure value.
 (def- xaire-tests-18 ((acc xaae-st-list)) -> xaae-st-list (!io !try)
   (let ((m63 "(air-module m63
                 (func oob_clo_4 () -> (val)
@@ -1830,6 +1831,15 @@
                   (block entry () (= nc (h.clo.new bytes-find-non-ascii)) (= s (h.const (str \"abc\"))) (= k (h.const 1152921504606846975)) (= r (call.clo nc s k)) (ret r)))
                 (func oob_rt_9 () -> (val)
                   (block entry () (= s (h.const (str \"abc\"))) (= k (h.const 9)) (= r (call.rt (sym rt_b_bytes_find_non_ascii) s k)) (ret r)))
+                (func pushf_clo () -> (val)
+                  (block entry () (= n8 (h.const 8)) (= sb (call.rt (sym rt_b_strbuf_new) n8)) (= fc (h.clo.new oob_clo_4))
+                    (= r (call.rt (sym rt_b_strbuf_push_f64) sb fc)) (ret r)))
+                (func pushf32_clo () -> (val)
+                  (block entry () (= n8 (h.const 8)) (= sb (call.rt (sym rt_b_strbuf_new) n8)) (= fc (h.clo.new oob_clo_4))
+                    (= r (call.rt (sym rt_b_strbuf_push_f32) sb fc)) (ret r)))
+                (func xa_pushf () -> (val val)
+                  (block entry () (= t0 (h.clo.new pushf_clo)) (= t1 (h.clo.new pushf32_clo))
+                    (= r0 (call.rt (sym rt_b_xa_try) t0)) (= r1 (call.rt (sym rt_b_xa_try) t1)) (ret r0 r1)))
                 (func xa_main () -> (val val val val val val val val val val)
                   (block entry ()
                     (= ic (h.clo.new integerp))
@@ -1875,7 +1885,9 @@
       (xaire-st-check "63a.first_class_integerp_fixnump_non_ascii" m63 "xa_main" nil 10000 nil 'done
         "(values t t nil t nil nil 3 2 3 0)")
       (xaire-st-check "63b.non_ascii_oob_bounds" m63 "xa_oob" nil 10000 nil 'done
-        "(values #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\"))"))))
+        "(values #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\") #(err \"Index out of bounds\"))")
+      (xaire-st-check "63c.float_append_closure_type_name" m63 "xa_pushf" nil 10000 nil 'done
+        "(values #(err \"expected an f64 value, got function\\n\") #(err \"expected an f64 value, got function\\n\"))"))))
 
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.

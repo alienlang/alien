@@ -1,9 +1,10 @@
-// [Alien pure view (js) | 2 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 3 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 
 xaeDefBBytesAt(xaeBBytesU16At, "bytes-u16-at", 2n, bytesU16At);
 
@@ -23,6 +24,10 @@ xaeDefB(xaeBStrbufPushU56, "strbuf-push-u56!", strbufPushU56Bang, any, any);
 
 xaeDefB(xaeBStrbufPushU64, "strbuf-push-u64!", strbufPushU64Bang, any, any);
 
+xaeDefB(xaeBStrbufPushF64, "strbuf-push-f64!", strbufPushF64Bang, any, any);
+
+xaeDefB(xaeBStrbufPushF32, "strbuf-push-f32!", strbufPushF32Bang, any, any);
+
 xaeDefBBytesAt(xaeBBytesF64At, "bytes-f64-at", 8n, bytesF64At);
 
 xaeDefBBytesAt(xaeBBytesF32At, "bytes-f32-at", 4n, bytesF32At);
@@ -34,6 +39,26 @@ xaeDefB(xaeBF64VecMake, "f64-vec-make", f64VecMake, any, any);
 xaeDefB(xaeBBytesAsciiUpcase, "bytes-ascii-upcase", bytesAsciiUpcase, str);
 
 xaeDefB(xaeBBytesAsciiDowncase, "bytes-ascii-downcase", bytesAsciiDowncase, str);
+
+/**
+ * XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
+ * builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
+ * compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
+ */
+function xaeBBytesXxh(args, name, mode) {
+  xaeArity4(args, name);
+  const s = head(args);
+  const a = head(tail(args));
+  const b = nth(2n, args);
+  const k = nth(3n, args);
+  if (al_eq(mode, sym("h32"))) {
+    return bytesXxh32(s, a, b, k);
+  } else if (al_eq(mode, sym("h64"))) {
+    return bytesXxh64(s, a, b, k);
+  } else {
+    return bytesXxh64Low(s, a, b, k);
+  }
+}
 
 /** Registers the word builtins in the global binding map built by xae-make-env-ex. */
 /** @param {XaeSymMap} m @returns {XaeSymMap} */
@@ -55,7 +80,12 @@ function xaeWordRegBuiltins(m) {
       sym("bytes-f64be-at"),
       sym("f64-vec-make"),
       sym("bytes-ascii-upcase"),
-      sym("bytes-ascii-downcase")
+      sym("bytes-ascii-downcase"),
+      sym("bytes-xxh32"),
+      sym("bytes-xxh64"),
+      sym("bytes-xxh64-low"),
+      sym("strbuf-push-f64!"),
+      sym("strbuf-push-f32!")
     ]
   );
 }
@@ -122,6 +152,26 @@ function xaeDispatchWord(bname, argVals, genv) {
     case sym("bytes-ascii-downcase"):
     {
       return xaeBBytesAsciiDowncase(argVals, genv);
+    }
+    case sym("bytes-xxh32"):
+    {
+      return xaeBBytesXxh(argVals, "bytes-xxh32", sym("h32"));
+    }
+    case sym("bytes-xxh64"):
+    {
+      return xaeBBytesXxh(argVals, "bytes-xxh64", sym("h64"));
+    }
+    case sym("bytes-xxh64-low"):
+    {
+      return xaeBBytesXxh(argVals, "bytes-xxh64-low", sym("low"));
+    }
+    case sym("strbuf-push-f64!"):
+    {
+      return xaeBStrbufPushF64(argVals, genv);
+    }
+    case sym("strbuf-push-f32!"):
+    {
+      return xaeBStrbufPushF32(argVals, genv);
     }
     default:
     {

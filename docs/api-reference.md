@@ -25,7 +25,9 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
   - [Packed 32-Wide AVX2 `u8-vec` (`9`)](#packed-32-wide-avx2-u8-vec-9)
 - [5. Byte Scanners & Immutable Binary Operations (`17`)](#5-byte-scanners--immutable-binary-operations-17)
+  - [Range Hashes (`3`)](#range-hashes-3)
   - [String Builder Integer Appends (`4`)](#string-builder-integer-appends-4)
+  - [String Builder Float Appends (`2`)](#string-builder-float-appends-2)
 - [6. Cryptography (`2`)](#6-cryptography-2)
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`16`)](#7-unchecked-61-bit-fixnum--bitwise-operations-16)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
@@ -222,7 +224,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1080)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1082)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L164) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2285) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt_core_str.aln#L1202) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -380,7 +382,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 | [`f64-vec-mul`](../src/xa_air_rt_w1_data_pvec.aln#L764) | `(f64-vec-mul a b)` | `pure` | Element-wise `a[i] * b[i]` returning a new `f64-vec`. |
 | [`f64-vec-scale`](../src/xa_air_rt_w1_data_pvec.aln#L816) | `(f64-vec-scale v s)` | `pure` | Scale every lane by `s` (**`s` must be `f64`**, not integer). |
 | [`f64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L655) | `(f64-vec-sum v)` | `pure` | Sum of all lanes returning `f64`. |
-| [`f64-vec-axpy`](../src/xa_air_rt_w1_data_pvec.aln#L891) | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; FBIP in-place in `-O2`). |
+| [`f64-vec-axpy`](../src/xa_air_rt_w1_data_pvec.aln#L891) | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; FBIP in-place in `-O2`). The result is always unique: a `!f64-vec` `y` is updated in place, and a shared `y` is never written (the result is a fresh vector), so the result can bind to a `!f64-vec`. |
 
 ### Zero-Copy FFI SIMD Linear Algebra (`!ffi`, 2)
 
@@ -467,9 +469,9 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 
 ## 5. Byte Scanners & Immutable Binary Operations (`17`)
 
-Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. `bytes-find-non-ascii`, `u8-vec-copy-str` and the word builtins added with the 16-bit, 56-bit and big-endian loads (`bytes-u16-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, the `strbuf-push-u*!` appends and `fxmulhi`), the float loads and the ASCII case maps (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `bytes-ascii-upcase`, `bytes-ascii-downcase`) are not currently modeled by the proof tools; verified code cannot rely on them.
+Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning and little-endian binary encoding and decoding. `bytes-find-non-ascii`, `u8-vec-copy-str` and the word builtins added with the 16-bit, 56-bit and big-endian loads (`bytes-u16-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, the `strbuf-push-u*!` appends and `fxmulhi`), the float loads and the ASCII case maps (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `bytes-ascii-upcase`, `bytes-ascii-downcase`), and the range hashes and float appends (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`, `strbuf-push-f64!`, `strbuf-push-f32!`) are not currently modeled by the proof tools; verified code cannot rely on them (`alien-lean` and `alien-verify` reject them in call and in value position).
 
-The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`) are unaligned reads that always return a non-negative fixnum. Each requires a string and a fixnum offset with the whole word inside the string: a non-string raises `Expected string`, and a non-fixnum, negative or too-large offset raises `Index out of bounds`. On a string proven by its type (a `str` parameter, for example) `-O1` and `-O2` lower them inline to two bounds compares and one load: x86-64 `movzx`/`mov` (plus `bswap` for big-endian) and AArch64 `ldrh`/`ldr` (plus `rev`).
+The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`) are unaligned reads that always return a non-negative fixnum. Each requires a string and a fixnum offset with the whole word inside the string: a non-string raises `Expected string`, and a non-fixnum, negative or too-large offset raises `Index out of bounds`. On a string proven by its type (a `str` parameter, for example) `-O1` and `-O2` lower them inline to two bounds compares and one load: x86-64 `movzx`/`mov` (plus `bswap` for big-endian) and AArch64 `ldrh`/`ldr` (plus `rev`). The 64-bit loads `bytes-i64-at` and `bytes-u64-at` take the same checks and errors and lower inline the same way, plus one range compare: a word inside the fixnum range (`[-2^60, 2^60 - 1]` signed, below `2^60` unsigned) is tagged in place with no call or allocation, and any other word takes a cold runtime call that returns the exact BigInt (`INT64_MIN`, `INT64_MAX` and every unsigned word from `2^60` up).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -485,8 +487,8 @@ The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u1
 | [`bytes-u56-at`](../src/xa_air_rt_w1_data_bytes.aln#L254) | `(bytes-u56-at s idx)` | `pure` | Decode the 7 bytes at `idx` as an unsigned little-endian integer (`0 <= idx <= len - 7`): the widest load that is always a fixnum (below `2^56`), for bit readers and 7-byte SWAR. It never reads past the last string byte. |
 | [`bytes-u16be-at`](../src/xa_air_rt_w1_data_bytes.aln#L266) | `(bytes-u16be-at s idx)` | `pure` | Decode unsigned 16-bit big-endian integer at byte offset `idx`. |
 | [`bytes-u32be-at`](../src/xa_air_rt_w1_data_bytes.aln#L278) | `(bytes-u32be-at s idx)` | `pure` | Decode unsigned 32-bit big-endian integer at byte offset `idx`. |
-| [`bytes-u64-at`](../src/xa_air_rt_w1_data_bytes.aln#L145) | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
-| [`bytes-i64-at`](../src/xa_air_rt_w1_data_bytes.aln#L158) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
+| [`bytes-u64-at`](../src/xa_air_rt_w1_data_bytes.aln#L145) | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx` (`0 <= idx <= len - 8`): a fixnum below `2^60`, else the exact BigInt. |
+| [`bytes-i64-at`](../src/xa_air_rt_w1_data_bytes.aln#L158) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx` (`0 <= idx <= len - 8`): a fixnum in `[-2^60, 2^60 - 1]`, else the exact BigInt. |
 | [`bytes-concat`](../src/xa_air_rt_w1_data_bytes.aln#L89) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
 | [`bytes-patch-u32`](../src/xa_air_rt_w1_data_bytes.aln#L209) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
 | [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1550) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
@@ -510,6 +512,16 @@ Word-at-a-time (8 bytes per step) ASCII case conversion. Only the 26 ASCII lette
 | [`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2342) | `(bytes-ascii-upcase s)` | `pure` | `s` with `a`..`z` mapped to `A`..`Z`. |
 | [`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2348) | `(bytes-ascii-downcase s)` | `pure` | `s` with `A`..`Z` mapped to `a`..`z` (the same result as `string-downcase`). |
 
+### Range Hashes (`3`)
+
+Upstream xxHash (v0.8) XXH32 and XXH64 of bytes `start` to `end - 1` of a string, bit for bit, without copying the range. The runtime hashes four lanes of untagged 32-bit or 64-bit words per stripe (16 or 32 bytes) with wrapping multiplies and rotates, the same portable code on x86-64 and AArch64, with no tagging or allocation inside the loop. `s` must be a string (`Expected string`), `start`, `end` and `seed` exact integers (`Expected integer`; a BigInt seed counts modulo `2^32` or `2^64`, so `-1` is the all-ones seed), and `0 <= start <= end <= (len s)` (`Index out of bounds`), checked in that order. Bytes outside the range are never read, and the sandbox charges fuel for the range length. `exp.compress_xxh` (the LZ4 and Zstandard frame checksums) is a thin wrapper over these builtins. They are checksums, not cryptographic hashes.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2826) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
+| [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2831) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
+| [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2836) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
+
 ### String Builder Integer Appends (`4`)
 
 A string builder (`strbuf-new`, `strbuf-to-str`) has value semantics: an append to a shared builder returns a new builder, while an affine `!strbuf` is extended in place. Each append below equals `strbuf-push-str!` of `(bytes-u64 n)` cut to its width: a BigInt contributes its low 64 bits, and a non-integer raises `Expected integer` before the builder is checked. On a writable affine builder (in the nursery or the current arena, or in old space outside arenas), `-O1` and `-O2` lower the append inline to one store and a length bump when the builder has room (8 spare bytes for `strbuf-push-u56!`, which stores a whole word; the stated width for the others). Other cases call the runtime, which still reuses a unique, writable buffer.
@@ -520,6 +532,15 @@ A string builder (`strbuf-new`, `strbuf-to-str`) has value semantics: an append 
 | `strbuf-push-u32!` | `(strbuf-push-u32! sb n)` | `pure` | Append the low 32 bits of `n` as 4 little-endian bytes. |
 | `strbuf-push-u56!` | `(strbuf-push-u56! sb n)` | `pure` | Append the low 56 bits of `n` as 7 little-endian bytes, the widest unsigned word a fixnum holds (Base64 and DEFLATE output words). |
 | `strbuf-push-u64!` | `(strbuf-push-u64! sb n)` | `pure` | Append the low 64 bits of `n` (two's complement) as 8 little-endian bytes. |
+
+### String Builder Float Appends (`2`)
+
+The IEEE-754 counterparts of the integer appends, with the same value semantics and the same inline `-O1`/`-O2` store (8 or 4 bytes) into a writable affine builder with room. The value is converted first: an `f64` keeps its exact bits (signed zero, subnormals, infinities and NaN payloads), an exact integer (BigInts included) converts like `f64-vec-set` (like `f32-vec-set` for `strbuf-push-f32!`: one rounding, never through `f64`), and any other value raises `expected an f64 value, got <type>` before the builder is checked. An `f64` that is computed unboxed (from `f64` arithmetic or `bytes-f64-at`, for example) is stored without boxing it. `bytes-f64-at` and `bytes-f32-at` read the values back.
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `strbuf-push-f64!` | `(strbuf-push-f64! sb x)` | `pure` | Append `x` as a double: its 8 little-endian IEEE-754 bytes. |
+| `strbuf-push-f32!` | `(strbuf-push-f32! sb x)` | `pure` | Append `x` rounded to single precision (round to nearest even, like `f32-vec-set`) as 4 little-endian bytes. |
 
 The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance count)`. It appends `count` bytes from `distance` bytes back, copying forward so overlap repeats the pattern. A positive distance must point into initialized data, the count must be nonnegative, and the result must fit the builder capacity limit. Shared builders retain their original value; an affine `!strbuf` can reuse its storage. The operation is not modeled by Lean extraction.
 

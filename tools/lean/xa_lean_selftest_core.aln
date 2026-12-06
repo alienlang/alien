@@ -1607,12 +1607,13 @@
       (if pass "bare nullary constructor in expression position rejected (function value at runtime); (None) and the pattern None accepted"
         (cat "rejected=" (if rej "t" "nil") " good=" (if good-ok "t" "nil"))))))
 
-;; One negative source per primitive name: a two-argument call when `call` is true, else a bare reference as a value.
-(def- xal-st-native-prim-srcs ((ops (list str)) (call bool) (acc (list str))) -> (list str)
+;; One negative source per primitive name: a call with the parameter list `params` (also the argument list) when
+;; `call` is true, else a bare reference as a value.
+(def- xal-st-native-prim-srcs ((ops (list str)) (call bool) (params str) (acc (list str))) -> (list str)
   (if (null ops)
     acc
-    (xal-st-native-prim-srcs (cdr ops) call
-      (cons (if call (cat "(def f (a b) (" (car ops) " a b))") (cat "(def g () " (car ops) ")")) acc))))
+    (xal-st-native-prim-srcs (cdr ops) call params
+      (cons (if call (cat "(def f (" params ") (" (car ops) " " params "))") (cat "(def g () " (car ops) ")")) acc))))
 
 ;; Offline self-test confirming every native byte/word primitive without a Lean model fails closed in call and in value
 ;; position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
@@ -1621,9 +1622,10 @@
   (let* ((ops (list "bytes-find-non-ascii" "u8-vec-copy-str" "strbuf-push-backref!" "bytes-u16-at" "bytes-u56-at"
                     "bytes-u16be-at" "bytes-u32be-at" "fxmulhi" "strbuf-push-u16!" "strbuf-push-u32!" "strbuf-push-u56!"
                     "strbuf-push-u64!" "bytes-f64-at" "bytes-f32-at" "bytes-f64be-at" "bytes-ascii-upcase"
-                    "bytes-ascii-downcase"))
-         (calls (xal-st-native-prim-srcs ops t nil))
-         (values (xal-st-native-prim-srcs ops nil nil))
+                    "bytes-ascii-downcase" "strbuf-push-f64!" "strbuf-push-f32!"))
+         (ops4 (list "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low"))
+         (calls (xal-st-native-prim-srcs ops t "a b" (xal-st-native-prim-srcs ops4 t "s a b k" nil)))
+         (values (xal-st-native-prim-srcs ops nil "" (xal-st-native-prim-srcs ops4 nil "" nil)))
          (alias (list "(def bytes_ascii_upcase () 42) (def h () bytes-ascii-upcase)"
                       "(def h ((xs (list i64))) -> (list i64) (cons bytes-f64-at xs))"))
          (good (xal-parse-lisp "(def ok-p (bytes-f64-at) bytes-f64-at) (def ok-l () (let ((fxmulhi 3)) (+ fxmulhi 1)))"))
@@ -1633,7 +1635,7 @@
          (val-rej (xal-st-all-rejected-with-p (append values alias) needle))
          (pass (and call-rej val-rej good-ok)))
     (xal-st-report "native-primitive-fail-closed" pass
-      (if pass "17 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
+      (if pass "22 unmodeled native primitives rejected in call and value position; bound locals with their names accepted"
         (cat "calls=" (if call-rej "t" "nil") " values=" (if val-rej "t" "nil") " good=" (if good-ok "t" "nil"))))))
 
 ;; Findings HIGH-1 (data-constructor representation), HIGH-2 (typed i64 range), LOW (bare nullary constructor).

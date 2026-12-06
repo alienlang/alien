@@ -415,7 +415,7 @@ function xaAirOptHRtProvenFact(rtn) {
     al_equal(rtn, "rt_b_bytes_skip_ws") ||
     al_equal(rtn, "rt_b_bytes_scan_atom") ||
     al_equal(rtn, "rt_b_bytes_find_byte") ||
-    al_truthy(xaWordRtFixP(rtn)) ||
+    al_truthy(xaWordRtFixresP(rtn)) ||
     al_equal(rtn, "rt_b_bytes_crc32c") ||
     al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") ||
     al_equal(rtn, "rt_b_bytes_find_json_special") ||

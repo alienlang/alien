@@ -141,6 +141,13 @@
       "(bytes-concat 5)")
     (xae-check-error "par-df10-bytes-concat-improper"
       "(bytes-concat (cons \"a\" 5))")
+    ;; The range hashes and f64-vec-make raise the native errors as evaluator errors outside any xa-try, in the
+    ;; compiled order.
+    (xae-check-error-msg "w3-f64-vec-make-size" "(f64-vec-make -1 0.0)" "Vector size out of range")
+    (xae-check-error-msg "w3-f64-vec-make-fill" "(f64-vec-make 3 \"x\")" "expected an f64 value, got string")
+    (xae-check-error-msg "w3-xxh32-not-str" "(bytes-xxh32 7 0 0 0)" "Expected string")
+    (xae-check-error-msg "w3-xxh64-not-int" "(bytes-xxh64 \"abc\" 0 1.5 0)" "Expected integer")
+    (xae-check-error-msg "w3-xxh64-low-oob" "(bytes-xxh64-low \"abc\" 2 1 0)" "Index out of bounds")
     (xae-check-error "par-df10-string-join-nonlist"
       "(string-join 5 \",\")")
     (xae-check-error "par-df10-string-join-improper"

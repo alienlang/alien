@@ -315,7 +315,9 @@
                '(("bytes_u16_at" 2) ("bytes_u56_at" 2) ("bytes_u16be_at" 2) ("bytes_u32be_at" 2) ("fxmulhi" 2)
                  ("strbuf_push_u16" 2) ("strbuf_push_u32" 2) ("strbuf_push_u56" 2) ("strbuf_push_u64" 2)
                  ("bytes_f64_at" 2) ("bytes_f32_at" 2) ("bytes_f64be_at" 2) ("f64_vec_make" 2)
-                 ("bytes_ascii_upcase" 1) ("bytes_ascii_downcase" 1))
+                 ("bytes_ascii_upcase" 1) ("bytes_ascii_downcase" 1)
+                 ("bytes_xxh32" 4) ("bytes_xxh64" 4) ("bytes_xxh64_low" 4)
+                 ("strbuf_push_f64" 2) ("strbuf_push_f32" 2))
                m3)))
     m4))
 

@@ -1760,7 +1760,7 @@ func xaStrbufUpdateP(hn any, argc any) any {
 				return alOr(
 					xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!"),
 					func() any {
-						return xaWordPushP(hn)
+						return alOr(xaWordPushP(hn), func() any { return xaWordPushfP(hn) })
 					},
 				)
 			},
@@ -1887,6 +1887,8 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 					return 0
 				} else if (alEqual(idx, 1) && alTruthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!"))) {
 					return "str"
+				} else if alTruthy(xaWordPushfP(hn)) {
+					return "num"
 				} else {
 					if alTruthy(xaWordPushP(hn)) {
 						return "int"

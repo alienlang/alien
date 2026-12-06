@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 183 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3146,6 +3146,10 @@ func xairePackedRtSpec(rname string) any {
 		return alCons(2, strbufPushU56Bang)
 	case "rt_b_strbuf_push_u64", "rt_fbip_strbuf_push_u64":
 		return alCons(2, strbufPushU64Bang)
+	case "rt_b_strbuf_push_f64", "rt_fbip_strbuf_push_f64":
+		return alCons(2, strbufPushF64Bang)
+	case "rt_b_strbuf_push_f32", "rt_fbip_strbuf_push_f32":
+		return alCons(2, strbufPushF32Bang)
 	case "rt_b_strbuf_clear", "rt_fbip_strbuf_clear":
 		return alCons(1, strbufClearBang)
 	default:
@@ -3287,8 +3291,30 @@ func xairePackedApply(rname string, f any, args XaaeAnyList, astk XaaeArenaStack
 				return stringEqAt(rname, 0, "rt_fbip_strbuf_")
 			},
 		)
-		prefix := "strbuf: expected builder, got "
-		virtualType := func() any { if (alTruthy(strbufOp) && stringp(msg) && alTruthy(stringEqAt(msg, 0, prefix))) { return xaireVirtualTypeName(alHead(args), mem) }; return nil }()
+		prefix := func() any {
+			if (!(alTruthy(strbufOp) && stringp(msg))) {
+				return nil
+			} else if alTruthy(stringEqAt(msg, 0, "strbuf: expected builder, got ")) {
+				return "strbuf: expected builder, got "
+			} else if (alTruthy(stringEqAt(msg, 0, "expected an f64 value, got ")) && pairp(alTail(args))) {
+				return "expected an f64 value, got "
+			} else if alTruthy(else_) {
+				return nil
+			} else {
+				return nil
+			}
+		}()
+		virtualType := func() any {
+			if (prefix == nil) {
+				return nil
+			} else if alTruthy(stringEqAt(prefix, 0, "strbuf")) {
+				return xaireVirtualTypeName(alHead(args), mem)
+			} else if alTruthy(else_) {
+				return xaireVirtualTypeName(alHead(alTail(args)), mem)
+			} else {
+				return nil
+			}
+		}()
 		return nil, []any{
 			alSym("trap"),
 			kind,
@@ -3391,8 +3417,52 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_skip_json_ws", 3, alSym("json-ws")}
 	case "bytes-write-file", "rt_b_bytes_write_file":
 		return []any{"rt_b_bytes_write_file", 3, alSym("write")}
+	case "bytes-xxh32", "rt_b_bytes_xxh32":
+		return []any{"rt_b_bytes_xxh32", 4, alSym("xxh32")}
+	case "bytes-xxh64", "rt_b_bytes_xxh64":
+		return []any{"rt_b_bytes_xxh64", 4, alSym("xxh64")}
+	case "bytes-xxh64-low", "rt_b_bytes_xxh64_low":
+		return []any{"rt_b_bytes_xxh64_low", 4, alSym("xxh64-low")}
 	default:
 		return nil
+	}
+}
+
+// Interpret the range hashes like the native rt_w1d_xxh_entry: a string ("Expected string"), then three exact
+// integers ("Expected integer"), then 0 <= start <= end <= (len s); the host builtin hashes the range and a BigInt
+// XXH64 is arena-wrapped like every interpreted allocation.
+func xaireByteXxh(op AlSym, args XaaeAnyList, dgen XaaeGenSet, astk XaaeArenaStack, mem XaaeMemMap) any {
+	okS, s := xaireDerefMem(nth(0, args), dgen, mem)
+	okA, a := xaireDerefMem(nth(1, args), dgen, mem)
+	okB, b := xaireDerefMem(nth(2, args), dgen, mem)
+	okK, k := xaireDerefMem(nth(3, args), dgen, mem)
+	if (okS == nil) {
+		return alValues(nil, s)
+	} else if (okA == nil) {
+		return alValues(nil, a)
+	} else if (okB == nil) {
+		return alValues(nil, b)
+	} else if (okK == nil) {
+		return alValues(nil, k)
+	} else if (!stringp(s)) {
+		return alValues(nil, []any{alSym("trap"), "type", "Expected string"})
+	} else if (!(alTruthy(integerp(a)) && alTruthy(integerp(b)) && alTruthy(integerp(k)))) {
+		return alValues(nil, []any{alSym("trap"), "type", "Expected integer"})
+	} else if ((!alTruthy(fixnump(a))) || (!alTruthy(fixnump(b))) || (a < 0) || (b < a) || (b > alLen(s))) {
+		return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+	} else {
+		h := func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("xxh32"):
+				return bytesXxh32(s, a, b, k)
+			case alSym("xxh64"):
+				return bytesXxh64(s, a, b, k)
+			default:
+				return bytesXxh64Low(s, a, b, k)
+			}
+		}()
+		return alValues(true, []any{func() any { if alTruthy(fixnump(h)) { return h }; return xaireWrapArena(h, astk) }()})
 	}
 }
 
@@ -3521,6 +3591,8 @@ func xaireCallByteOp(spec XaaeAnyList, args XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(true, []any{xaireWrapArena(text, astk)})
 		}
+	} else if (alEq(op, alSym("xxh32")) || alEq(op, alSym("xxh64")) || alEq(op, alSym("xxh64-low"))) {
+		return xaireByteXxh(op, args, dgen, astk, mem)
 	} else if alEq(op, alSym("find-in")) {
 		okByte, n := xaireDerefMem(nth(3, args), dgen, mem)
 		if (okByte == nil) {
