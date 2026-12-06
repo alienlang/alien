@@ -17,7 +17,7 @@ For updates follow [@yarivs](http://x.com/yarivs).
 | **[1. Language](#1-language)** | C/C++, Rust, Go, Erlang, Python, Node.js | 19.3x-60.9x faster compiles (~34 ms cold); beats C `-O2`, Rust `-O`, Go, Node; 5/5 concurrency wins (71.0 ns/hop, 633k req/s) | [Language Intro](docs/language-intro.md) · [Guide](docs/language-guide.md) |
 | **[2. Database (AlienDB)](#2-database-aliendb)** | SQLite, LMDB, RocksDB, Valkey, Postgres, hnswlib, FTS5 | 8.3x LMDB & 12.9x SQLite PK; HNSW beats C++ `hnswlib` (23.5k uniform / 69.8k clustered QPS); BM25 1.5x-55x SQLite FTS5; 1M-row pager beats SQLite 4/4; live PG wire 1.82x SQLite | [AlienDB Guide](docs/ALIEN-DB-GUIDE.md) |
 | **[3. Web (AlienWeb)](#3-web-alienweb)** | Go `net/http`, Node.js, Nginx, gRPC | 474.6k req/s JSON API (2.21x Go, 3.66x Node); 574.8k RPC/s (beats C); 110.4k pages/s escaped SSR (1.23x C, 18.0x Go); TLS 1.3 + HTTP/2 1.28x Go | [AlienWeb Guide](docs/ALIEN-WEB-GUIDE.md) |
-| **[4. Mobile (Alien-Mobile)](#4-mobile-alien-mobile)** | SwiftUI, Android SDK/Compose, React Native | 0.14 ms iOS / 0.35 ms Android frames; 84x faster iOS & 304x faster Android live edits with preserved state | [Mobile Guide](docs/EXP-MOBILE.md) · [Examples](examples/mobile/README.md) |
+| **[4. Mobile (Alien-Mobile)](#4-mobile-alien-mobile)** | SwiftUI, Android SDK/Compose, React Native | 0.17 ms iOS / 0.33 ms Android frames; 108x faster iOS & 234x faster Android live edits with preserved state | [Mobile Guide](docs/EXP-MOBILE.md) · [Examples](examples/mobile/README.md) |
 | **[5. Machine Learning (Alien-ML)](#5-machine-learning-alien-ml)** | PyTorch, Triton, CUDA C++, NCCL glue | 53/7/0 (0 PyTorch wins) on A100-80GB 60-cell Llama-3 inference; 140/144 (97.2%) on 192-vCPU Genoa CPU; 1.05x-3.70x 4xA100 TP2/TP4 | [Alien-ML Guide](docs/ML-GUIDE.md) |
 | **[6. Data Warehouse (AlienDW)](#6-data-warehouse-aliendw)** | DuckDB, Polars, DataFusion, ETL glue | Beats DuckDB, Polars, DataFusion & SQLite on Q1-Q10 (0.16 ms Q1, 0.65 ms Q4 join, 3.55 ms mmap scan) | [AlienDW Guide](docs/ALIEN-DW-GUIDE.md) |
 
@@ -299,7 +299,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 **Alien-Mobile (`lib/exp/mobile/`, `ext/mobile/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
 
-- **Sub-millisecond 120 Hz frames & instant live edits:** **0.14 ms** iOS / **0.35 ms** Android p50 touch-to-frame (**58x** / **24x** under the 8.33 ms 120 Hz budget), and **84x faster** live edits than warm `swiftc` (**29.7 ms** vs 2.50 s) and **304x faster** than Android SDK (**14.9 ms** vs 4.53 s) while preserving zoom, scroll, and interaction state.
+- **Sub-millisecond 120 Hz frames & instant live edits:** **0.17 ms** iOS / **0.33 ms** Android p50 touch-to-frame (**49x** / **25x** under the 8.33 ms 120 Hz budget), and **108x faster** live edits than warm `swiftc` (**25.9 ms** vs 2.79 s) and **234x faster** than Android SDK (**25.6 ms** vs 5.98 s) while preserving zoom, scroll, and interaction state.
 - **Compact, deterministic & safe:** `<= 512 KiB` fixed widget slab, deterministic integer fixed-point flexbox layout, zero JS bridge, checked pure frontend (`--strict-types --caps none`), and fuel-bounded verified bytecode (`AMBC v1`, zero W^X JIT) alongside freestanding native AOT C11.
 - **One codebase across 3 platforms:** Targets native iOS UIKit (`arm64-apple-ios17.0`), Android Views (`aarch64-linux-android29`), and Web/PWA (`wasm32-unknown-unknown`) via one contiguous binary patch buffer (`AMBP v1`) per frame.
 
@@ -435,10 +435,10 @@ fun view(s: State): Any? {
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/mobile-iteration-combined.gif)
 
-| Live Device Capture (`AlienPic`, 10K Feed / 60 Alien Photos) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
+| Live Device Capture (`AlienPic`, 10K Feed / 240 Alien Photos) | Touch->Frame (Pinch/Pan/Heart) | Fast 10K Scroll | 1-Line Live Edit Mid-Zoom vs. Native | State After Edit |
 |---|---:|---:|---:|---|
-| **iOS (`iPhone 17 Pro / iOS 26.2`, UIKit)** | **0.14 ms** p50 (`1.05 ms` max, 58x under 120Hz) | **0.28 ms** p50 | **29.7 ms** vs. **2.50 s** warm `swiftc` (**84x faster**) | **2.4x zoom & likes kept** (SwiftUI wiped) |
-| **Android (`Android 15 SDK 35`, View+JNI)** | **0.35 ms** p50 (`1.28 ms` max, 24x under 120Hz) | **0.53 ms** p50 | **14.9 ms** (`23.1 ms` adb) vs. **4.53 s** SDK (**304x faster**) | **2.4x zoom & likes kept** (Android wiped) |
+| **iOS (`iPhone 17 Pro / iOS 26.2`, UIKit + SF Symbols)** | **0.17 ms** p50 (`0.98 ms` max, 49x under 120Hz) | **0.27 ms** p50 | **25.9 ms** vs. **2.79 s** warm `swiftc` (**108x faster**) | **2.4x zoom & likes kept** (SwiftUI wiped) |
+| **Android (`Android 15 SDK 35`, Material 3 + View)** | **0.33 ms** p50 (`1.56 ms` max, 25x under 120Hz) | **0.51 ms** p50 | **25.6 ms** (`33.8 ms` adb) vs. **5.98 s** SDK (**234x faster**) | **2.4x zoom & likes kept** (Android wiped) |
 
 **Deep links:** [Architecture & Protocols](docs/EXP-MOBILE.md) · [Examples & `mobile_cli.aln`](examples/mobile/README.md) · [AlienPic 10K-Photo App](examples/alienpic/README.md) · [Mobile Benchmarks](bench/mobile/)
 
