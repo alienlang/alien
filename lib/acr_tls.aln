@@ -35,6 +35,7 @@
     acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-connect-opts acr-tls-connect-insecure
     acr-tls-handoff acr-tls-handoff-duplex acr-tls-read-duplex acr-tls-read-ahead acr-tls-record-limit
     acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-close acr-tls-close-notify
+    acr-tls-scrub acr-tls-close-scrub
     TLSServerCfg acr-tls-server-cfg-opts acr-tls-accept-fd-opts
     acr-tls-key-update acr-tls-update-owed acr-tls-cipher acr-tls-alpn acr-tls-peer-cert
     acr-tls-resumed acr-tls-take-ticket
@@ -1554,7 +1555,7 @@
            (equal ku (cat (bytes-byte 24) (bytes-u24-be 1) (bytes-byte 0) (bytes-byte 22)))
            (equal (tlsconnection-c-secret (at b 0)) (hkdf-expand-label sec "traffic upd" "" 32))
            (equal (word64-be (tlsconnection-c-seq (at b 0))) (word64-be (make-word64 0 1)))
-           (not (null b2)) (fx= (len (at b2 2)) 1)
+           (not (null b2)) (fx= (len (at b2 2)) 1) (tls-scrubbed-p (acr-tls-scrub conn))
            (not (tls-tx-at-limit cc)) (tls-tx-at-limit (tls-update-seq cc t (make-word64 15 4294967295)))
            (tls-rx-budget-ok (make-word64 0 (fx- (tls-record-limit 16 t) 1)) k)
            (not (tls-rx-budget-ok (make-word64 0 (tls-record-limit 16 t)) k))
@@ -1745,6 +1746,27 @@
     (let ((c (tls-claim conn 1 t)))
       (if (null c) nil
         (progn (tls-send-close c) (acr-tcp-close (tlsconnection-fd c))))))
+
+  ;; Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
+  ;; fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+  (def acr-tls-scrub ((conn TLSConnection)) -> TLSConnection
+    (let ((m (tlsconnection-meta conn)))
+      (make-tlsconnection -1 (tlsconnection-client conn) "" "" "" "" (tls-seq-zero) (tls-seq-zero) "" ""
+        (make-tlsconnmeta nil (tlsconnmeta-cipher m) (tlsconnmeta-alpn m) (tlsconnmeta-peer-cert m) "" 0 -1 0
+          (tlsconnmeta-resumed m) "" "" "" 0 0))))
+
+  ;; True when an acr-tls-scrub result holds no key, IV, secret, ticket or read-ahead and a retired fd and epoch.
+  (def- tls-scrubbed-p ((c TLSConnection)) -> bool
+    (let ((m (tlsconnection-meta c)))
+      (and (fx= (tlsconnection-fd c) -1) (fx= (tlsconnmeta-epoch m) -1)
+           (equal (cat (tlsconnection-c-key c) (tlsconnection-c-iv c) (tlsconnection-s-key c) (tlsconnection-s-iv c)
+                       (tlsconnection-c-secret c) (tlsconnection-s-secret c) (tlsconnmeta-res-secret m)
+                       (tlsconnmeta-ticket m) (tlsconnmeta-rbuf m)) ""))))
+
+  ;; acr-tls-close, then return the scrubbed handle for the caller to rebind (the close result is not kept).
+  (def acr-tls-close-scrub ((conn TLSConnection)) -> TLSConnection !io
+    (let ((_c (acr-tls-close conn)))
+      (acr-tls-scrub conn)))
 
   ;; Negotiated cipher suite code: 4865 (TLS_AES_128_GCM_SHA256), 4866 (TLS_AES_256_GCM_SHA384) or
   ;; 4867 (TLS_CHACHA20_POLY1305_SHA256).
