@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 26 fns, 3 structs | 0 effectful]
+# [Alien pure view (python) | 28 fns, 3 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -37,7 +37,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_psk
 
-# export: tlsclientticket, make-tlsclientticket, tlsclientticket-cipher, tlsclientticket-psk, tlsclientticket-peer-cert, tlsclientticket-alpn, tlsserverticket, make-tlsserverticket, tlsserverticket-psk, tlsserverticket-peer-cert, tlschpsk, tls-psk-max-lifetime, tls-psk-derive-hs-secrets, tls-psk-resumption-master, tls-psk-from-nonce, tls-psk-binder-key, tls-psk-compute-binder, tls-psk-kex-modes-ext, tls-psk-seal-server-ticket, tls-psk-open-server-ticket, tls-psk-build-nst, tls-psk-parse-nst, tls-psk-encode-client-ticket, tls-psk-decode-client-ticket, tls-psk-client-fresh-p, tls-psk-append-ch-ext, tls-psk-parse-ch-ext, tls-psk-check-last-ext, tls-psk-select-identity, tls-psk-ticket-key-32
+# export: tlsclientticket, make-tlsclientticket, tlsclientticket-cipher, tlsclientticket-psk, tlsclientticket-peer-cert, tlsclientticket-alpn, tlsserverticket, make-tlsserverticket, tlsserverticket-psk, tlsserverticket-peer-cert, tlschpsk, tls-psk-max-lifetime, tls-psk-len, tls-psk-derive-hs-secrets, tls-psk-resumption-master, tls-psk-from-nonce, tls-psk-binder-key, tls-psk-compute-binder, tls-psk-kex-modes-ext, tls-psk-seal-server-ticket, tls-psk-open-server-ticket, tls-psk-build-nst, tls-psk-parse-nst, tls-psk-encode-client-ticket, tls-psk-decode-client-ticket, tls-psk-client-fresh-p, tls-psk-append-ch-ext, tls-psk-parse-ch-ext, tls-psk-check-last-ext, tls-psk-select-identity, tls-psk-ticket-key-32
 
 import acr_tls_crypto
 
@@ -93,43 +93,59 @@ def acr_tls_psk__tls_psk_ticket_key_32(raw: str) -> str:
     else:
         return sha256(("alien-tls13-ticket-key:" + raw))
 
-# Derive TLS 1.3 handshake secrets from an explicit 32-byte PSK (or zero-key for full handshake)
-# and X25519 shared secret (psk_dhe_ke forward secrecy).
-def acr_tls_psk__tls_psk_derive_hs_secrets(psk: str, shared: str, ch_sh_hash: str, key_len: int) -> dict[str, str]:
-    early = hkdf_extract_impl(zero_key(), psk)
-    derived = derive_secret_impl(early, "derived", "")
-    hs = hkdf_extract_impl(derived, shared)
-    c_hs = hkdf_expand_label_impl(hs, "c hs traffic", ch_sh_hash, 32)
-    s_hs = hkdf_expand_label_impl(hs, "s hs traffic", ch_sh_hash, 32)
+# Resumption PSK length (the suite's Hash.length): 48 for TLS_AES_256_GCM_SHA384, else 32.
+def acr_tls_psk__tls_psk_len(cipher: int) -> int:
+    return tls_cipher_hash_len(cipher)
+
+# Hash length of a secret: 48 for a SHA-384 secret, 32 for any other.
+# local
+def acr_tls_psk__secret_hl(secret: str) -> int:
+    if al_num_eq(al_len(secret), 48):
+        return 48
+    else:
+        return 32
+
+# Derive cipher's TLS 1.3 handshake secrets and record keys from a Hash.length PSK ("" for a full handshake,
+# which uses the all-zero PSK) and the (EC)DHE shared secret (psk_dhe_ke forward secrecy).
+def acr_tls_psk__tls_psk_derive_hs_secrets(psk: str, shared: str, ch_sh_hash: str, cipher: int) -> dict[str, str]:
+    hl = tls_cipher_hash_len(cipher)
+    early = hkdf_extract_h(hl, zero_bytes(hl), (zero_bytes(hl) if al_equal(psk, "") else psk))
+    derived = derive_secret_h(hl, early, "derived", "")
+    hs = hkdf_extract_h(hl, derived, shared)
+    c_hs = hkdf_expand_label_h(hl, hs, "c hs traffic", ch_sh_hash, hl)
+    s_hs = hkdf_expand_label_h(hl, hs, "s hs traffic", ch_sh_hash, hl)
     return {
         sym("hs-secret"): hs,
         sym("c-hs"): c_hs,
         sym("s-hs"): s_hs,
-        sym("c-key"): hkdf_expand_label_impl(c_hs, "key", "", key_len),
-        sym("c-iv"): hkdf_expand_label_impl(c_hs, "iv", "", 12),
-        sym("s-key"): hkdf_expand_label_impl(s_hs, "key", "", key_len),
-        sym("s-iv"): hkdf_expand_label_impl(s_hs, "iv", "", 12)
+        sym("c-key"): tls_traffic_key(cipher, c_hs),
+        sym("c-iv"): tls_traffic_iv(cipher, c_hs),
+        sym("s-key"): tls_traffic_key(cipher, s_hs),
+        sym("s-iv"): tls_traffic_iv(cipher, s_hs)
     }
 
 # Derive resumption_master_secret from handshake_secret and transcript hash through client Finished.
 def acr_tls_psk__tls_psk_resumption_master(hs_secret: str, full_th: str) -> str:
-    derived = derive_secret_impl(hs_secret, "derived", "")
-    master = hkdf_extract_impl(derived, zero_key())
-    return hkdf_expand_label_impl(master, "res master", full_th, 32)
+    hl = acr_tls_psk__secret_hl(hs_secret)
+    derived = derive_secret_h(hl, hs_secret, "derived", "")
+    master = hkdf_extract_h(hl, derived, zero_bytes(hl))
+    return hkdf_expand_label_h(hl, master, "res master", full_th, hl)
 
-# Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, 32).
+# Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, Hash.length).
 def acr_tls_psk__tls_psk_from_nonce(res_master: str, nonce: str) -> str:
-    return hkdf_expand_label_impl(res_master, "resumption", nonce, 32)
+    hl = acr_tls_psk__secret_hl(res_master)
+    return hkdf_expand_label_h(hl, res_master, "resumption", nonce, hl)
 
-# Derive the resumption PSK binder finished_key from a 32-byte PSK (RFC 8446 §4.2.11.2).
+# Derive the resumption PSK binder finished_key from a 32- or 48-byte PSK (RFC 8446 §4.2.11.2).
 def acr_tls_psk__tls_psk_binder_key(psk: str) -> str:
-    early = hkdf_extract_impl(zero_key(), psk)
-    bkey = derive_secret_impl(early, "res binder", "")
-    return hkdf_expand_label_impl(bkey, "finished", "", 32)
+    hl = acr_tls_psk__secret_hl(psk)
+    early = hkdf_extract_h(hl, zero_bytes(hl), psk)
+    bkey = derive_secret_h(hl, early, "res binder", "")
+    return hkdf_expand_label_h(hl, bkey, "finished", "", hl)
 
-# Compute the 32-byte PSK binder HMAC over the truncated ClientHello transcript hash.
+# Compute the Hash.length PSK binder HMAC over the truncated ClientHello transcript hash.
 def acr_tls_psk__tls_psk_compute_binder(psk: str, trunc_th: str) -> str:
-    return hmac_sha256(acr_tls_psk__tls_psk_binder_key(psk), trunc_th)
+    return tls_hmac(acr_tls_psk__secret_hl(psk), acr_tls_psk__tls_psk_binder_key(psk), trunc_th)
 
 # Seal a server ticket blob with ChaCha20-Poly1305 under ticket-key and a 12-byte random nonce.
 def acr_tls_psk__tls_psk_seal_server_ticket(ticket_key: str, nonce12: str, tkt: AcrTlsPsk__TLSServerTicket) -> str:
@@ -146,16 +162,17 @@ def acr_tls_psk__tls_psk_open_server_ticket(ticket_key: str, blob: str, now_sec:
         nonce = al_sub(blob, 0, 12)
         ct = al_sub(blob, 12, al_len(blob))
         pt = bytes_chacha20_poly1305_open(ticket_key, nonce, "alien-tls13-ticket-v1", ct)
-        if ((pt is None) or (al_len(pt) < 60) or (not al_equal(al_sub(pt, 0, 4), "ATK1"))):
+        pl = (32 if ((pt is None) or (al_len(pt) < 6)) else acr_tls_psk__tls_psk_len(u16_be_at(pt, 4)))
+        if ((pt is None) or (al_len(pt) < al_wrap((28 + pl))) or (not al_equal(al_sub(pt, 0, 4), "ATK1"))):
             return None
         else:
             cipher = u16_be_at(pt, 4)
             issued = acr_tls_psk__u64_be_at(pt, 6)
             life = bytes_u32be_at(pt, 14)
             age_add = bytes_u32be_at(pt, 18)
-            psk = al_sub(pt, 22, 54)
-            alen = u16_be_at(pt, 54)
-            p_off = al_wrap((56 + alen))
+            psk = al_sub(pt, 22, al_wrap((22 + pl)))
+            alen = u16_be_at(pt, al_wrap((22 + pl)))
+            p_off = al_wrap((al_wrap((24 + pl)) + alen))
             if ((life > acr_tls_psk__tls_psk_max_lifetime()) or
                 (life <= 0) or
                 (issued < 0) or
@@ -164,7 +181,7 @@ def acr_tls_psk__tls_psk_open_server_ticket(ticket_key: str, blob: str, now_sec:
                 (al_wrap((p_off + 4)) > al_len(pt))):
                 return None
             else:
-                alpn = al_sub(pt, 56, p_off)
+                alpn = al_sub(pt, al_wrap((24 + pl)), p_off)
                 plen = bytes_u32be_at(pt, p_off)
                 p_end = al_wrap((al_wrap((p_off + 4)) + plen))
                 if (not al_num_eq(p_end, al_len(pt))):
@@ -194,7 +211,9 @@ def acr_tls_psk__tls_psk_build_nst(lifetime: int, age_add: int, nonce: str, tick
 # Rejects lifetime == 0 or lifetime > 604800 (7 days, RFC 8446 §4.6.1).
 def acr_tls_psk__tls_psk_parse_nst(msg: str, res_master: str, cipher: int, alpn: str, peer_cert: str, now_sec: int) -> AcrTlsPsk__TLSClientTicket | None:
     n = al_len(msg)
-    if ((n < 17) or (not al_num_eq(al_at(msg, 0), 4)) or (not al_num_eq(al_len(res_master), 32))):
+    if ((n < 17) or
+        (not al_num_eq(al_at(msg, 0), 4)) or
+        (not al_num_eq(al_len(res_master), acr_tls_psk__tls_psk_len(cipher)))):
         return None
     else:
         life = bytes_u32be_at(msg, 4)
@@ -234,16 +253,19 @@ def acr_tls_psk__tls_psk_client_fresh_p(tkt: AcrTlsPsk__TLSClientTicket, now_sec
 
 # Deserialize a TLSClientTicket from a binary string; returns nil if malformed or expired.
 def acr_tls_psk__tls_psk_decode_client_ticket(s: str, now_sec: int) -> AcrTlsPsk__TLSClientTicket | None:
-    if ((al_len(s) < 62) or (not al_equal(al_sub(s, 0, 4), "ACT1"))):
+    if ((al_len(s) < 62) or
+        (not al_equal(al_sub(s, 0, 4), "ACT1")) or
+        (al_len(s) < al_wrap((30 + acr_tls_psk__tls_psk_len(u16_be_at(s, 4)))))):
         return None
     else:
         cipher = u16_be_at(s, 4)
+        pl = acr_tls_psk__tls_psk_len(cipher)
         recv_at = acr_tls_psk__u64_be_at(s, 6)
         life = bytes_u32be_at(s, 14)
         age_add = bytes_u32be_at(s, 18)
-        psk = al_sub(s, 22, 54)
-        alen = u16_be_at(s, 54)
-        b_off = al_wrap((56 + alen))
+        psk = al_sub(s, 22, al_wrap((22 + pl)))
+        alen = u16_be_at(s, al_wrap((22 + pl)))
+        b_off = al_wrap((al_wrap((24 + pl)) + alen))
         if ((life <= 0) or
             (life > acr_tls_psk__tls_psk_max_lifetime()) or
             (recv_at < 0) or
@@ -252,7 +274,7 @@ def acr_tls_psk__tls_psk_decode_client_ticket(s: str, now_sec: int) -> AcrTlsPsk
             (al_wrap((b_off + 2)) > al_len(s))):
             return None
         else:
-            alpn = al_sub(s, 56, b_off)
+            alpn = al_sub(s, al_wrap((24 + pl)), b_off)
             blen = u16_be_at(s, b_off)
             p_off = al_wrap((al_wrap((b_off + 2)) + blen))
             if (al_num_eq(blen, 0) or (al_wrap((p_off + 4)) > al_len(s))):
@@ -280,16 +302,18 @@ def acr_tls_psk__tls_psk_kex_modes_ext() -> str:
     return (bytes_u16_be(45) + bytes_u16_be(2) + bytes_byte(1) + bytes_byte(1))
 
 # Append psk_key_exchange_modes (45) + pre_shared_key (41, LAST extension!) to an existing ClientHello
-# message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello).
+# message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello),
+# hashed with the ticket suite's hash (binder length bl = Hash.length).
 def acr_tls_psk__tls_psk_append_ch_ext(ch_base: str, tkt: AcrTlsPsk__TLSClientTicket, now_sec: int, transcript_pfx: str) -> str:
+    bl = acr_tls_psk__tls_psk_len(acr_tls_psk__tlsclientticket_cipher(tkt))
     age_s = al_wrap((now_sec - acr_tls_psk__tlsclientticket_received_at(tkt)))
     age_ms = (0 if (age_s < 0) else al_wrap((age_s * 1000)))
     obf_age = (al_wrap((age_ms + acr_tls_psk__tlsclientticket_age_add(tkt))) & 4294967295)
     ident = acr_tls_psk__tlsclientticket_ticket(tkt)
     id_entry = (bytes_u16_be(al_len(ident)) + ident + bytes_u32_be(obf_age))
-    psk_ext_len = al_wrap((al_wrap((2 + al_len(id_entry))) + 35))
+    psk_ext_len = al_wrap((al_wrap((2 + al_len(id_entry))) + al_wrap((3 + bl))))
     psk_prefix = (acr_tls_psk__tls_psk_kex_modes_ext() + bytes_u16_be(41) + bytes_u16_be(psk_ext_len) + bytes_u16_be(al_len(id_entry)) + id_entry)
-    add_total = al_wrap((al_len(psk_prefix) + 35))
+    add_total = al_wrap((al_len(psk_prefix) + al_wrap((3 + bl))))
     sid_len = al_at(ch_base, 38)
     cs_off = al_wrap((39 + sid_len))
     cs_len = u16_be_at(ch_base, cs_off)
@@ -304,8 +328,8 @@ def acr_tls_psk__tls_psk_append_ch_ext(ch_base: str, tkt: AcrTlsPsk__TLSClientTi
         return ch_base
     else:
         trunc_ch = (bytes_byte(1) + bytes_u24_be(new_body_len) + al_sub(ch_base, 4, ext_len_off) + bytes_u16_be(new_ext_len) + al_sub(ch_base, al_wrap((ext_len_off + 2)), al_len(ch_base)) + psk_prefix)
-        binder = acr_tls_psk__tls_psk_compute_binder(acr_tls_psk__tlsclientticket_psk(tkt), sha256((transcript_pfx + trunc_ch)))
-        return (trunc_ch + bytes_u16_be(33) + bytes_byte(32) + binder)
+        binder = acr_tls_psk__tls_psk_compute_binder(acr_tls_psk__tlsclientticket_psk(tkt), tls_hash(bl, (transcript_pfx + trunc_ch)))
+        return (trunc_ch + bytes_u16_be(al_wrap((1 + bl))) + bytes_byte(bl) + binder)
 
 # Walk ClientHello extensions to verify extension 41 (if present) is strictly the LAST extension.
 # local
@@ -443,6 +467,6 @@ def acr_tls_psk__tls_psk_select_loop(ids: list[tuple[str, int]], binders: list[s
 # Select a matching PSK identity from ClientHello pre_shared_key extension; nil falls back to full handshake
 # and a negative index means the selected ticket's binder failed (abort the handshake).
 def acr_tls_psk__tls_psk_select_identity(ch_psk: AcrTlsPsk__TLSChPsk, ch: str, transcript_pfx: str, ticket_key: str, cipher: int, alpn: str, require_client: bool, now_sec: int) -> tuple[int, AcrTlsPsk__TLSServerTicket] | None:
-    trunc_th = sha256((transcript_pfx + al_sub(ch, 0, acr_tls_psk__tlschpsk_trunc_len(ch_psk))))
+    trunc_th = tls_th(cipher, (transcript_pfx + al_sub(ch, 0, acr_tls_psk__tlschpsk_trunc_len(ch_psk))))
     return acr_tls_psk__tls_psk_select_loop(acr_tls_psk__tlschpsk_identities(ch_psk), acr_tls_psk__tlschpsk_binders(ch_psk), 0, ticket_key, trunc_th, cipher, alpn, require_client, now_sec)
 

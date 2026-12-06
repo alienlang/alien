@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 116 fns, 4 structs | 11 effectful]
+// [Alien pure view (js) | 115 fns, 4 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
@@ -69,7 +69,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_msg
 
-// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-plain-record, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-ee-cache, tls-ee-cache-get, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported, tls-client-groups-default, tls-sigalgs-wire, tls-key-kind-opt
 
 // import acr_net
 
@@ -93,7 +93,7 @@ function acr_tls_msg__numberToString(n) {
 /** @typedef {[bigint, string, string]} AcrTlsMsg__TLSRecord */
 
 /**
- * Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
+ * Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865, 4866 or
  * 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
  */
 class AcrTlsMsg__TLSMeta {
@@ -147,25 +147,13 @@ function acr_tls_msg__tlsHeader(ct, n) {
   return (bytesByte(ct) + bytesByte(3n) + bytesByte(3n) + bytesU16Be(n));
 }
 
-/** Frame a nonempty TLSPlaintext record, or return nil if its length is out of range. */
-/** @param {bigint} ct @param {string} body @returns {(string | null)} */
-function acr_tls_msg__tlsPlainRecord(ct, body) {
-  const n = al_len(body);
-  if (((n > 0n) && (n <= 16384n))) {
-    return (acr_tls_msg__tlsHeader(ct, n) + body);
-  } else {
-    return null;
-  }
-}
-
 /** Write a bounded nonempty TLSPlaintext record. */
 /** @param {bigint} fd @param {bigint} ct @param {string} body @caps !io @returns {(bigint | null)} */
 function acr_tls_msg__tlsWriteRecord(fd, ct, body) {
-  const wire = acr_tls_msg__tlsPlainRecord(ct, body);
-  if ((wire === null)) {
+  if (((al_len(body) === 0n) || (al_len(body) > 16384n))) {
     return null;
   } else {
-    return acrTcpWrite(fd, wire, 10000n);
+    return acrTcpWrite(fd, (acr_tls_msg__tlsHeader(ct, al_len(body)) + body), 10000n);
   }
 }
 
@@ -483,7 +471,7 @@ function acr_tls_msg__tlsBuildClientHello(random, shares, sniHost, cipherIds, al
   const extVer = (bytesU16Be(43n) + bytesU16Be(3n) + bytesByte(2n) + bytesByte(3n) + bytesByte(4n));
   const gids = acr_tls_msg__tlsU16List(acr_tls_msg__tlsShareGroups(shares, null), null);
   const extGrp = (bytesU16Be(10n) + bytesU16Be(al_wrap((2n + al_len(gids)))) + bytesU16Be(al_len(gids)) + gids);
-  const extSig = (bytesU16Be(13n) + bytesU16Be(8n) + bytesU16Be(6n) + bytesByte(8n) + bytesByte(7n) + bytesByte(4n) + bytesByte(3n) + bytesByte(8n) + bytesByte(4n));
+  const extSig = (bytesU16Be(13n) + bytesU16Be(14n) + bytesU16Be(12n) + acr_tls_msg__tlsSigalgsWire());
   const ke = acr_tls_msg__tlsShareEntries(shares, null);
   const extKs = (bytesU16Be(51n) + bytesU16Be(al_wrap((2n + al_len(ke)))) + bytesU16Be(al_len(ke)) + ke);
   const extSni = (
@@ -611,7 +599,7 @@ function acr_tls_msg__tlsChShare(s, off, xs, hs, seen) {
   }
 }
 
-/** Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order. */
+/** Collect the supported suites (0x1301 AES-128-GCM, 0x1302 AES-256-GCM, 0x1303 ChaCha20-Poly1305) in client order. */
 // local
 /** @param {string} s @param {bigint} off @param {bigint} end @param {readonly bigint[]} acc @returns {readonly bigint[]} */
 function acr_tls_msg__tlsSupportedSuites(s, off, end, acc) {
@@ -620,7 +608,7 @@ function acr_tls_msg__tlsSupportedSuites(s, off, end, acc) {
   } else {
     const id = u16BeAt(s, off);
     return acr_tls_msg__tlsSupportedSuites(s, al_wrap((off + 2n)), end, (
-      (((id === 4865n) || (id === 4867n)) && (!(al_truthy(acr_tls_msg__i64Member(id, acc)))))
+      ((id >= 4865n) && (id <= 4867n) && (!(al_truthy(acr_tls_msg__i64Member(id, acc)))))
         ? cons(id, acc)
         : acc
     ));
@@ -706,13 +694,49 @@ function acr_tls_msg__tlsSigalgsOk(body) {
   );
 }
 
-/** The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519. */
+/**
+ * The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256, ed25519, or
+ * mldsa44 / mldsa65 / mldsa87 (0x0904 / 0x0905 / 0x0906, draft-ietf-tls-mldsa).
+ */
 /** @param {string} kind @returns {bigint} */
 function acr_tls_msg__tlsKeyScheme(kind) {
   if (al_eq(kind, sym("p256"))) {
     return 1027n;
+  } else if (al_eq(kind, sym("mldsa44"))) {
+    return 2308n;
+  } else if (al_eq(kind, sym("mldsa65"))) {
+    return 2309n;
+  } else if (al_eq(kind, sym("mldsa87"))) {
+    return 2310n;
   } else {
     return 2055n;
+  }
+}
+
+/**
+ * Verified SignatureSchemes in preference order: ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and
+ * ML-DSA-44/65/87 (12 bytes), offered in ClientHello and CertificateRequest signature_algorithms.
+ */
+/** @returns {string} */
+function acr_tls_msg__tlsSigalgsWire() {
+  return (bytesU16Be(2055n) + bytesU16Be(1027n) + bytesU16Be(2052n) + bytesU16Be(2308n) + bytesU16Be(2309n) + bytesU16Be(2310n));
+}
+
+/** Key kind named by a 'key-kind / 'client-key-kind option: ed25519, p256 or mldsa44/65/87; 'none otherwise. */
+/** @param {string} s @returns {string} */
+function acr_tls_msg__tlsKeyKindOpt(s) {
+  if (al_equal(s, "ed25519")) {
+    return sym("ed25519");
+  } else if (al_equal(s, "p256")) {
+    return sym("p256");
+  } else if (al_equal(s, "mldsa44")) {
+    return sym("mldsa44");
+  } else if (al_equal(s, "mldsa65")) {
+    return sym("mldsa65");
+  } else if (al_equal(s, "mldsa87")) {
+    return sym("mldsa87");
+  } else {
+    return sym("none");
   }
 }
 
@@ -1009,41 +1033,6 @@ function acr_tls_msg__tlsCertMsgSelfCheck() {
   );
 }
 
-/**
- * Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
- * so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
- */
-// local
-/** @param {readonly string[]} names @param {readonly [string, string][]} acc @returns {readonly [string, string][]} */
-function acr_tls_msg__tlsEeCacheLoop(names, acc) {
-  if ((names === null)) {
-    return reverse(acc);
-  } else {
-    return acr_tls_msg__tlsEeCacheLoop(tail(names), cons(cons(head(names), acr_tls_msg__tlsBuildEe(head(names))), acc));
-  }
-}
-
-/** Cache the no-ALPN message as well as the server's configured ALPN choices. */
-/** @param {readonly string[]} names @returns {readonly [string, string][]} */
-function acr_tls_msg__tlsEeCache(names) {
-  return cons(cons("", acr_tls_msg__tlsBuildEe("")), acr_tls_msg__tlsEeCacheLoop(names, null));
-}
-
-/**
- * Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
- * selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
- */
-/** @param {readonly [string, string][]} cache @param {string} alpn @returns {string} */
-function acr_tls_msg__tlsEeCacheGet(cache, alpn) {
-  if ((cache === null)) {
-    return acr_tls_msg__tlsBuildEe(alpn);
-  } else if (al_equal(head(head(cache)), alpn)) {
-    return tail(head(cache));
-  } else {
-    return acr_tls_msg__tlsEeCacheGet(tail(cache), alpn);
-  }
-}
-
 /** Build EncryptedExtensions carrying only the selected ALPN protocol, if any. */
 /** @param {string} alpn @returns {string} */
 function acr_tls_msg__tlsBuildEe(alpn) {
@@ -1071,13 +1060,10 @@ function acr_tls_msg__tlsBuildCert(ders) {
   return (bytesByte(11n) + bytesU24Be(al_len(clist)) + clist);
 }
 
-/**
- * CertificateRequest with an empty context and the schemes this server verifies: ed25519,
- * ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
- */
+/** CertificateRequest with an empty context and the schemes this server verifies (tls-sigalgs-wire). */
 /** @returns {string} */
 function acr_tls_msg__tlsBuildCertRequest() {
-  const algs = (bytesU16Be(6n) + bytesU16Be(2055n) + bytesU16Be(1027n) + bytesU16Be(2052n));
+  const algs = (bytesU16Be(12n) + acr_tls_msg__tlsSigalgsWire());
   const exts = (bytesU16Be(13n) + bytesU16Be(al_len(algs)) + algs);
   const body = (bytesByte(0n) + bytesU16Be(al_len(exts)) + exts);
   return (bytesByte(13n) + bytesU24Be(al_len(body)) + body);
@@ -1090,7 +1076,10 @@ function acr_tls_msg__tlsBuildFinished(baseKey, th) {
   return (bytesByte(20n) + bytesU24Be(al_len(verify)) + verify);
 }
 
-/** Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate. */
+/**
+ * Default client profile: all three suites (ChaCha20-Poly1305, then AES-128-GCM, then AES-256-GCM), no ALPN,
+ * no client certificate, and X25519MLKEM768 + X25519 key shares (tls-client-groups-default).
+ */
 /** @param {string} sni @param {string} pin @param {string} caPem @param {boolean} requireCa @returns {AcrTlsMsg__TLSClientCfg} */
 function acr_tls_msg__tlsClientCfg(sni, pin, caPem, requireCa) {
   return acr_tls_msg__makeTlsclientcfg(
@@ -1098,14 +1087,23 @@ function acr_tls_msg__tlsClientCfg(sni, pin, caPem, requireCa) {
     pin,
     caPem,
     requireCa,
-    [4867n, 4865n],
+    [4867n, 4865n, 4866n],
     null,
     null,
     "",
     sym("none"),
-    [29n],
+    acr_tls_msg__tlsClientGroupsDefault(),
     null
   );
+}
+
+/**
+ * Default client key exchange: post-quantum X25519MLKEM768 first, then X25519, one share each, so PQ servers
+ * negotiate the hybrid and X25519-only servers select the X25519 share with no HelloRetryRequest.
+ */
+/** @returns {readonly bigint[]} */
+function acr_tls_msg__tlsClientGroupsDefault() {
+  return [4588n, 29n];
 }
 
 /** Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits. */
@@ -1134,13 +1132,18 @@ function acr_tls_msg__tlsLoadPemArgument(pemOrPath) {
   }
 }
 
-/** Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown. */
+/**
+ * Client suite option: "" offers all three (ChaCha20, AES-128-GCM, AES-256-GCM), "aes128gcm", "aes256gcm" or
+ * "chacha20" offer one; nil if unknown.
+ */
 /** @param {string} s @returns {(readonly bigint[] | null)} */
 function acr_tls_msg__tlsClientSuites(s) {
   if (al_equal(s, "")) {
-    return [4867n, 4865n];
+    return [4867n, 4865n, 4866n];
   } else if (al_equal(s, "aes128gcm")) {
     return [4865n];
+  } else if (al_equal(s, "aes256gcm")) {
+    return [4866n];
   } else if (al_equal(s, "chacha20")) {
     return [4867n];
   } else {
@@ -1155,6 +1158,8 @@ function acr_tls_msg__tlsServerSuite(s) {
     return 0n;
   } else if (al_equal(s, "aes128gcm")) {
     return 4865n;
+  } else if (al_equal(s, "aes256gcm")) {
+    return 4866n;
   } else if (al_equal(s, "chacha20")) {
     return 4867n;
   } else {
@@ -1259,10 +1264,13 @@ function acr_tls_msg__tlsSeqCount(seq) {
   }
 }
 
-/** Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions. */
+/**
+ * Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions: 2^23 records
+ * for AES-GCM keys (16-byte AES-128, 33-byte tagged AES-256), 2^36 for ChaCha20-Poly1305.
+ */
 /** @param {bigint} keyLen @param {boolean} _rx @returns {bigint} */
 function acr_tls_msg__tlsRecordLimit(keyLen, _rx) {
-  if ((keyLen === 16n)) {
+  if (((keyLen === 16n) || (keyLen === 33n))) {
     return 8388608n;
   } else {
     return 68719476736n;
@@ -1298,24 +1306,30 @@ function acr_tls_msg__tlsKexSelfCheck() {
                   (
                     al_bool((acr_tls_msg__tlsRecordLimit(32n, true) === 68719476736n)) &&
                     (
-                      al_bool((acr_tls_msg__tlsSeqCount(makeWord64(4294967295n, 4294967295n)) === 68719476736n)) &&
+                      al_bool((acr_tls_msg__tlsRecordLimit(33n, null) === 8388608n)) &&
                       (
-                        al_bool((acr_tls_msg__tlsSeqCount(makeWord64(1n, 5n)) === 4294967301n)) &&
+                        al_bool((acr_tls_msg__tlsRecordLimit(33n, true) === 8388608n)) &&
                         (
-                          al_bool((!(share === null))) &&
+                          al_bool((acr_tls_msg__tlsSeqCount(makeWord64(4294967295n, 4294967295n)) === 68719476736n)) &&
                           (
-                            al_bool((al_len(share) === 1216n)) &&
+                            al_bool((acr_tls_msg__tlsSeqCount(makeWord64(1n, 5n)) === 4294967301n)) &&
                             (
-                              al_bool((!(enc === null))) &&
+                              al_bool((!(share === null))) &&
                               (
-                                al_bool((al_len(head(enc)) === 1120n)) &&
+                                al_bool((al_len(share) === 1216n)) &&
                                 (
-                                  al_bool((al_len(tail(enc)) === 64n)) &&
+                                  al_bool((!(enc === null))) &&
                                   (
-                                    al_equal(ss, tail(enc)) &&
+                                    al_bool((al_len(head(enc)) === 1120n)) &&
                                     (
-                                      al_bool((acr_tls_msg__tlsKemServerEncaps(al_sub(share, 0n, 1215n), m, sx) === null)) &&
-                                      al_bool((acr_tls_msg__tlsKemClientDecaps(seed, cx, al_sub(head(enc), 0n, 1119n)) === null))
+                                      al_bool((al_len(tail(enc)) === 64n)) &&
+                                      (
+                                        al_equal(ss, tail(enc)) &&
+                                        (
+                                          al_bool((acr_tls_msg__tlsKemServerEncaps(al_sub(share, 0n, 1215n), m, sx) === null)) &&
+                                          al_bool((acr_tls_msg__tlsKemClientDecaps(seed, cx, al_sub(head(enc), 0n, 1119n)) === null))
+                                        )
+                                      )
                                     )
                                   )
                                 )
@@ -1423,8 +1437,9 @@ function acr_tls_msg__tlsClientIdentity(opts) {
   const certDer = al_map_get_or(opts, sym("client-cert-der"), "");
   const rawKey = al_map_get_or(opts, sym("client-key"), "");
   const kindS = al_map_get_or(opts, sym("client-key-kind"), "");
+  const rawKind = acr_tls_msg__tlsKeyKindOpt((al_equal(kindS, "") ? "ed25519" : kindS));
   const chain = (al_equal(certPem, "") ? (al_equal(certDer, "") ? null : [certDer]) : pemParseCerts(certPem));
-  const key = ((!(al_equal(keyPem, ""))) ? pemParseEcKey(keyPem) : (al_equal(rawKey, "") ? null : (al_equal(kindS, "p256") ? cons(sym("p256"), rawKey) : ((al_equal(kindS, "") || al_equal(kindS, "ed25519")) ? cons(sym("ed25519"), rawKey) : null))));
+  const key = ((!(al_equal(keyPem, ""))) ? pemParseEcKey(keyPem) : (al_equal(rawKey, "") ? null : (al_eq(rawKind, sym("none")) ? null : cons(rawKind, rawKey))));
   if (((chain === null) && al_equal(keyPem, "") && al_equal(rawKey, ""))) {
     return cons(cons(sym("none"), ""), null);
   } else if (((chain === null) || (key === null) || (!(al_len(tail(key)) === 32n)))) {
@@ -1500,10 +1515,14 @@ function acr_tls_msg__tlsParseCertRequest(msg) {
   }
 }
 
-/** Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes. */
+/**
+ * Finished is exactly one HMAC of the suite hash (Hash.length = the traffic secret length, 32 or 48).
+ * Comparison always scans every verify byte.
+ */
 /** @param {string} msg @param {string} key @param {string} th @returns {boolean} */
 function acr_tls_msg__tlsFinishedOk(msg, key, th) {
-  return ((al_len(msg) === 36n) ? bytesCtEq(al_sub(msg, 4n, 36n), tls13FinishedVerify(key, th)) : null);
+  const n = al_wrap((4n + al_len(key)));
+  return ((al_len(msg) === n) ? bytesCtEq(al_sub(msg, 4n, n), tls13FinishedVerify(key, th)) : null);
 }
 
 /** A boolean option is set unless absent, "0", "false" or "no". */

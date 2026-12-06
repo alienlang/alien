@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 4 structs | 3 effectful]
+// [Alien pure view (rust) | 88 fns, 4 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -22,6 +22,10 @@ pub mod acr_tls_asn1 {
     use acr_net::*;
 
     use acr_tls_crypto::*;
+
+    use result as r;
+
+    use exp::x509_pqc as pqc;
 
     /// Compare ASCII DNS names case-insensitively without allocating normalized copies.
     // local
@@ -681,6 +685,8 @@ pub mod acr_tls_asn1 {
         let key = (if oid.is_none() { None } else { der_read_tlv(der, nth(3, alg), nth(2, seq)) });
         if (key.is_none() || (!(nth(0, key) == 4))) {
             None
+        } else if (x509_mldsa_alg_level(der, alg) > 0) {
+            parse_pkcs8_mldsa(der)
         } else if (al_truthy(&(der_tlv_oid_is(der, oid, concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))))) &&
             (nth(3, oid) == nth(2, alg))) {
             let inner = der_read_tlv(der, nth(1, key), nth(2, key));
@@ -712,6 +718,24 @@ pub mod acr_tls_asn1 {
         }
     }
 
+    /// Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+    /// nil for an expanded-only key, since TLS signing needs the 32-byte seed.
+    // local
+    fn parse_pkcs8_mldsa(der: String) -> Option<(Symbol, String)> {
+        let __xar_m = pqc::mldsa_pkcs8_decode(der);
+        if false {
+            if (pqc::mldsaprivkey_seed(k).len() == 32) {
+                cons(pqc::mldsa_kind(pqc::mldsaprivkey_level(k)), pqc::mldsaprivkey_seed(k))
+            } else {
+                None
+            }
+        } else if false {
+            None
+        } else {
+            None
+        }
+    }
+
     /// Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed.
     // local
     fn pem_block(pem: String, label: String) -> Option<String> {
@@ -732,7 +756,8 @@ pub mod acr_tls_asn1 {
     }
 
     /// Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
-    /// (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+    /// (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+    /// (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
     pub fn pem_parse_ec_key(pem: String) -> Option<(Symbol, String)> {
         let sec1 = pem_block(pem, "EC PRIVATE KEY");
         if (!sec1.is_none()) {
@@ -1065,15 +1090,36 @@ pub mod acr_tls_asn1 {
         )
     }
 
-    /// Map supported X.509 signature OIDs to internal names.
+    /// ML-DSA level (44, 65 or 87) of an AlgorithmIdentifier TLV holding exactly an id-ml-dsa-* OID with absent
+    /// parameters, else 0.
+    // local
+    fn x509_mldsa_alg_level(buf: String, alg: Vec<i64>) -> i64 {
+        let v = (&buf[nth(1, alg)..nth(2, alg)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if (!(v.len() == 11)) {
+            0
+        } else if (v == (&pqc::mldsa_alg_id_der(44)[2..13] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) {
+            44
+        } else if (v == (&pqc::mldsa_alg_id_der(65)[2..13] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) {
+            65
+        } else if (v == (&pqc::mldsa_alg_id_der(87)[2..13] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) {
+            87
+        } else {
+            0
+        }
+    }
+
+    /// Map supported X.509 signature OIDs to internal names ('mldsa44/'mldsa65/'mldsa87 for pure ML-DSA).
     // local
     fn x509_signature_kind(buf: String, alg: Vec<i64>) -> Option<Symbol> {
         let oid = der_read_tlv(buf, nth(1, alg), nth(2, alg));
+        let lvl = x509_mldsa_alg_level(buf, alg);
         if oid.is_none() {
             None
         } else {
             let v = (&buf[nth(1, oid)..nth(2, oid)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if (v == concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))) {
+            if (lvl > 0) {
+                pqc::mldsa_kind(lvl)
+            } else if (v == concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))) {
                 sym("ed25519")
             } else if (v == concat(bytes_byte(42), bytes_byte(134), bytes_byte(72), bytes_byte(206), bytes_byte(61), bytes_byte(4), bytes_byte(3), bytes_byte(2))) {
                 sym("ecdsa-sha256")
@@ -1115,7 +1161,7 @@ pub mod acr_tls_asn1 {
         }
     }
 
-    /// Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo.
+    /// Decode Ed25519, P-256, RSA or exact-length ML-DSA-44/65/87 SubjectPublicKeyInfo.
     // local
     fn x509_parse_spki(buf: String, spki: Vec<i64>) -> Option<X509PublicKey> {
         let alg = der_read_tlv(buf, nth(1, spki), nth(2, spki));
@@ -1131,11 +1177,18 @@ pub mod acr_tls_asn1 {
         } else {
             let oid = der_read_tlv(buf, nth(1, alg), nth(2, alg));
             let key = (&buf[al_wrap((nth(1, bits) + 1))..nth(2, bits)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let lvl = x509_mldsa_alg_level(buf, alg);
             if oid.is_none() {
                 None
             } else {
                 let ov = (&buf[nth(1, oid)..nth(2, oid)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                if (ov == concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))) {
+                if (lvl > 0) {
+                    if (key.len() == pqc::mldsa_pk_len(lvl)) {
+                        make_x509publickey(pqc::mldsa_kind(lvl), key, 0)
+                    } else {
+                        None
+                    }
+                } else if (ov == concat(bytes_byte(43), bytes_byte(101), bytes_byte(112))) {
                     if ((key.len() == 32) && (nth(3, oid) == nth(2, alg))) {
                         make_x509publickey(sym("ed25519"), key, 0)
                     } else {

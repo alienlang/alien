@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 4 structs | 11 effectful]
+// [Alien pure view (go) | 115 fns, 4 structs | 11 effectful]
 package acr_tls_msg
 
 // Alien semantics helpers used below
@@ -213,7 +213,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_tls_msg
 
-// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-plain-record, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-ee-cache, tls-ee-cache-get, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported
+// export: number-to-string, tlsrecord, tlsmeta, make-tlsmeta, tlsmeta-update-owed, tlsmeta-cipher, tlsmeta-alpn, tlsmeta-peer-cert, tlsclientcfg, make-tlsclientcfg, tlsclientcfg-sni, tlsclientcfg-pin, tlsclientcfg-ca-pem, tlsclientcfg-require-ca, tlsclientcfg-ciphers, tlsclientcfg-alpn, tlsclientcfg-cert-chain, tlsclientcfg-key, tlsclientcfg-key-kind, tlsclientcfg-groups, tlsclientcfg-insecure, tlsclientcfg-with-insecure, tlshello, tlshandshake, tls-header, tls-write-record, tls-seq-ok, tls-seq-next, tls-seq-zero, tls-nonce, tls-deadline, tls-ms-left, tls-record-header-ok, tls-read-record, tls-strip-inner, tls-dummy-ccs, tls-hs-type-ok, tls-chunk-end, tls-abort, tls-alpn-csv-ok, tls-alpn-csv, tls-alpn-wire, tls-alpn-parse, tls-alpn-select, tls-build-client-hello, tls-build-server-hello, tls-build-server-hello-psk, tls-ext-at, tls-id-offered, i64-member, tls-parse-client-hello, tls-ch-psk-info, tls-key-scheme, tls-hrr-random, tls-build-hrr, tls-parse-server-hello, tls-parse-server-hello-psk, be-words, tls-negotiation-self-check, tls-cert-msg-self-check, tls-build-ee, tls-build-cert, tls-build-cert-request, tls-build-finished, tls-client-cfg, tls-opt-ms, tls-client-suites, tls-server-suite, tls-client-identity, tls-cv-context, tls-ee-alpn, tls-parse-cert-request, tls-finished-ok, tls-opt-flag, tls-empty-cert-msg, tls-max-client-chain, tls-max-peer-chain, tls-ticket-ok, tls-ph-split, httpsworkermsg, tlshttpsreapermsg, acr-https-accept-loop, httpacc, httpacc-total, httpacc-want, http-acc-new, http-acc-bytes, tlshttpreq, tlshttpresp, http-acc-push, call-http-handler, build-http-resp, find-http-body-start, parse-http-content-length, https-wire-atom-p, https-self-check, https-host-header, tlsposths, tls-group-x25519, tls-group-hybrid, tls-groups-opt, tls-kem-client-share, tls-kem-server-encaps, tls-kem-client-decaps, tls-record-limit, tls-seq-count, tls-kex-self-check, tls-client-trust-ok, tls-system-ca-pem, tls-hello-share, tls-group-with-share, tls-group-supported, tls-client-groups-default, tls-sigalgs-wire, tls-key-kind-opt
 
 // import acr_net
 
@@ -235,7 +235,7 @@ func numberToString(n int64) string {
 // Record tuple preserves the exact transmitted header for AEAD additional data.
 type TLSRecord = []any
 
-// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865 or
+// Per-connection metadata: whether this side owes the peer a KeyUpdate, the negotiated suite (4865, 4866 or
 // 4867), the ALPN protocol ("" for none) and the authenticated peer leaf DER ("" when none was sent).
 type TLSMeta struct {
 	UpdateOwed bool
@@ -285,24 +285,13 @@ func tlsHeader(ct int64, n int64) string {
 	return alCat(bytesByte(ct), bytesByte(3), bytesByte(3), bytesU16Be(n))
 }
 
-// Frame a nonempty TLSPlaintext record, or return nil if its length is out of range.
-func tlsPlainRecord(ct int64, body string) *string {
-	n := alLen(body)
-	if ((n > 0) && (n <= 16384)) {
-		return alCat(tlsHeader(ct, n), body)
-	} else {
-		panic("non-exhaustive")
-	}
-}
-
 // Write a bounded nonempty TLSPlaintext record.
 // !caps: !io
 func tlsWriteRecord(fd int64, ct int64, body string) *int64 {
-	wire := tlsPlainRecord(ct, body)
-	if (wire == nil) {
+	if ((alLen(body) == 0) || (alLen(body) > 16384)) {
 		return nil
 	} else {
-		return acrTcpWrite(fd, wire, 10000)
+		return acrTcpWrite(fd, alCat(tlsHeader(ct, alLen(body)), body), 10000)
 	}
 }
 
@@ -592,7 +581,7 @@ func tlsBuildClientHello(random string, shares []struct{ Head int64; Tail string
 	extVer := alCat(bytesU16Be(43), bytesU16Be(3), bytesByte(2), bytesByte(3), bytesByte(4))
 	gids := tlsU16List(tlsShareGroups(shares, nil), nil)
 	extGrp := alCat(bytesU16Be(10), bytesU16Be(alWrap((2 + alLen(gids)))), bytesU16Be(alLen(gids)), gids)
-	extSig := alCat(bytesU16Be(13), bytesU16Be(8), bytesU16Be(6), bytesByte(8), bytesByte(7), bytesByte(4), bytesByte(3), bytesByte(8), bytesByte(4))
+	extSig := alCat(bytesU16Be(13), bytesU16Be(14), bytesU16Be(12), tlsSigalgsWire())
 	ke := tlsShareEntries(shares, nil)
 	extKs := alCat(bytesU16Be(51), bytesU16Be(alWrap((2 + alLen(ke)))), bytesU16Be(alLen(ke)), ke)
 	extSni := func() any {
@@ -701,7 +690,7 @@ func tlsChShare(s string, off int64, xs string, hs string, seen map[int64]bool) 
 	}
 }
 
-// Collect the supported suites (0x1301 AES-128-GCM, 0x1303 ChaCha20-Poly1305) in client order.
+// Collect the supported suites (0x1301 AES-128-GCM, 0x1302 AES-256-GCM, 0x1303 ChaCha20-Poly1305) in client order.
 // local
 func tlsSupportedSuites(s string, off int64, end int64, acc []int64) []int64 {
 	if (off >= end) {
@@ -712,7 +701,7 @@ func tlsSupportedSuites(s string, off int64, end int64, acc []int64) []int64 {
 			s,
 			alWrap((off + 2)),
 			end,
-			func() any { if (((id == 4865) || (id == 4867)) && (!(alTruthy(i64Member(id, acc))))) { return alCons(id, acc) }; return acc }(),
+			func() any { if ((id >= 4865) && (id <= 4867) && (!(alTruthy(i64Member(id, acc))))) { return alCons(id, acc) }; return acc }(),
 		)
 	}
 }
@@ -784,12 +773,42 @@ func tlsSigalgsOk(body string) bool {
 	return ((n >= 4) && ((n & 1) == 0) && (u16BeAt(body, 0) == alWrap((n - 2))))
 }
 
-// The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256 or ed25519.
+// The TLS 1.3 SignatureScheme this endpoint uses for a key kind: ecdsa_secp256r1_sha256, ed25519, or
+// mldsa44 / mldsa65 / mldsa87 (0x0904 / 0x0905 / 0x0906, draft-ietf-tls-mldsa).
 func tlsKeyScheme(kind AlSym) int64 {
 	if alEq(kind, alSym("p256")) {
 		return 1027
+	} else if alEq(kind, alSym("mldsa44")) {
+		return 2308
+	} else if alEq(kind, alSym("mldsa65")) {
+		return 2309
+	} else if alEq(kind, alSym("mldsa87")) {
+		return 2310
 	} else {
 		return 2055
+	}
+}
+
+// Verified SignatureSchemes in preference order: ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256 and
+// ML-DSA-44/65/87 (12 bytes), offered in ClientHello and CertificateRequest signature_algorithms.
+func tlsSigalgsWire() string {
+	return alCat(bytesU16Be(2055), bytesU16Be(1027), bytesU16Be(2052), bytesU16Be(2308), bytesU16Be(2309), bytesU16Be(2310))
+}
+
+// Key kind named by a 'key-kind / 'client-key-kind option: ed25519, p256 or mldsa44/65/87; 'none otherwise.
+func tlsKeyKindOpt(s string) AlSym {
+	if alEqual(s, "ed25519") {
+		return alSym("ed25519")
+	} else if alEqual(s, "p256") {
+		return alSym("p256")
+	} else if alEqual(s, "mldsa44") {
+		return alSym("mldsa44")
+	} else if alEqual(s, "mldsa65") {
+		return alSym("mldsa65")
+	} else if alEqual(s, "mldsa87") {
+		return alSym("mldsa87")
+	} else {
+		return alSym("none")
 	}
 }
 
@@ -1006,34 +1025,6 @@ func tlsCertMsgSelfCheck() bool {
 		(tlsExtractCertChain(tlsCertMsgFixture(der, alCat(bytesU16Be(5), bytesU16Be(0)))) == nil))
 }
 
-// Prebuild the EncryptedExtensions message for every ALPN the server may select ("" included),
-// so a handshake reuses the cached bytes instead of rebuilding the same extension per connection.
-// local
-func tlsEeCacheLoop(names []string, acc []struct{ Head string; Tail string }) []struct{ Head string; Tail string } {
-	if (names == nil) {
-		return reverse(acc)
-	} else {
-		return tlsEeCacheLoop(alTail(names), alCons(alCons(alHead(names), tlsBuildEe(alHead(names))), acc))
-	}
-}
-
-// Cache the no-ALPN message as well as the server's configured ALPN choices.
-func tlsEeCache(names []string) []struct{ Head string; Tail string } {
-	return alCons(alCons("", tlsBuildEe("")), tlsEeCacheLoop(names, nil))
-}
-
-// Cached EncryptedExtensions for alpn, falling back to building it when the cache predates the
-// selection (never happens for configs built through acr-tls-server-cfg-opts, kept defensive).
-func tlsEeCacheGet(cache []struct{ Head string; Tail string }, alpn string) string {
-	if (cache == nil) {
-		return tlsBuildEe(alpn)
-	} else if alEqual(alHead(alHead(cache)), alpn) {
-		return alTail(alHead(cache))
-	} else {
-		return tlsEeCacheGet(alTail(cache), alpn)
-	}
-}
-
 // Build EncryptedExtensions carrying only the selected ALPN protocol, if any.
 func tlsBuildEe(alpn string) string {
 	exts := func() any { if alEqual(alpn, "") { return "" }; return tlsAlpnExt([]any{alpn}) }()
@@ -1061,10 +1052,9 @@ func tlsBuildCert(ders []string) string {
 	return alCat(bytesByte(11), bytesU24Be(alLen(clist)), clist)
 }
 
-// CertificateRequest with an empty context and the schemes this server verifies: ed25519,
-// ecdsa_secp256r1_sha256 and rsa_pss_rsae_sha256.
+// CertificateRequest with an empty context and the schemes this server verifies (tls-sigalgs-wire).
 func tlsBuildCertRequest() string {
-	algs := alCat(bytesU16Be(6), bytesU16Be(2055), bytesU16Be(1027), bytesU16Be(2052))
+	algs := alCat(bytesU16Be(12), tlsSigalgsWire())
 	exts := alCat(bytesU16Be(13), bytesU16Be(alLen(algs)), algs)
 	body := alCat(bytesByte(0), bytesU16Be(alLen(exts)), exts)
 	return alCat(bytesByte(13), bytesU24Be(alLen(body)), body)
@@ -1076,21 +1066,28 @@ func tlsBuildFinished(baseKey string, th string) string {
 	return alCat(bytesByte(20), bytesU24Be(alLen(verify)), verify)
 }
 
-// Default client profile: both suites (ChaCha20-Poly1305 preferred), no ALPN and no client certificate.
+// Default client profile: all three suites (ChaCha20-Poly1305, then AES-128-GCM, then AES-256-GCM), no ALPN,
+// no client certificate, and X25519MLKEM768 + X25519 key shares (tls-client-groups-default).
 func tlsClientCfg(sni string, pin string, caPem string, requireCa bool) TLSClientCfg {
 	return makeTlsclientcfg(
 		sni,
 		pin,
 		caPem,
 		requireCa,
-		[]any{4867, 4865},
+		[]any{4867, 4865, 4866},
 		nil,
 		nil,
 		"",
 		alSym("none"),
-		[]any{29},
+		tlsClientGroupsDefault(),
 		nil,
 	)
+}
+
+// Default client key exchange: post-quantum X25519MLKEM768 first, then X25519, one share each, so PQ servers
+// negotiate the hybrid and X25519-only servers select the X25519 share with no HelloRetryRequest.
+func tlsClientGroupsDefault() []int64 {
+	return []any{4588, 29}
 }
 
 // Parse a millisecond option: default when absent, -2 when it is not a plain decimal of at most 9 digits.
@@ -1118,12 +1115,15 @@ func tlsLoadPemArgument(pemOrPath string) string {
 	}
 }
 
-// Client suite option: "" offers both (ChaCha20 first), "aes128gcm" or "chacha20" offer one; nil if unknown.
+// Client suite option: "" offers all three (ChaCha20, AES-128-GCM, AES-256-GCM), "aes128gcm", "aes256gcm" or
+// "chacha20" offer one; nil if unknown.
 func tlsClientSuites(s string) *[]int64 {
 	if alEqual(s, "") {
-		return []any{4867, 4865}
+		return []any{4867, 4865, 4866}
 	} else if alEqual(s, "aes128gcm") {
 		return []any{4865}
+	} else if alEqual(s, "aes256gcm") {
+		return []any{4866}
 	} else if alEqual(s, "chacha20") {
 		return []any{4867}
 	} else {
@@ -1137,6 +1137,8 @@ func tlsServerSuite(s string) int64 {
 		return 0
 	} else if alEqual(s, "aes128gcm") {
 		return 4865
+	} else if alEqual(s, "aes256gcm") {
+		return 4866
 	} else if alEqual(s, "chacha20") {
 		return 4867
 	} else {
@@ -1235,9 +1237,10 @@ func tlsSeqCount(seq Word64) int64 {
 	}
 }
 
-// Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions.
+// Conservative local RFC 8446 5.5 record budget, enforced in both sending and receiving directions: 2^23 records
+// for AES-GCM keys (16-byte AES-128, 33-byte tagged AES-256), 2^36 for ChaCha20-Poly1305.
 func tlsRecordLimit(keyLen int64, _rx bool) int64 {
-	if (keyLen == 16) {
+	if ((keyLen == 16) || (keyLen == 33)) {
 		return 8388608
 	} else {
 		return 68719476736
@@ -1262,6 +1265,8 @@ func tlsKexSelfCheck() bool {
 		(tlsRecordLimit(32, nil) == 68719476736) &&
 		(tlsRecordLimit(16, true) == 8388608) &&
 		(tlsRecordLimit(32, true) == 68719476736) &&
+		(tlsRecordLimit(33, nil) == 8388608) &&
+		(tlsRecordLimit(33, true) == 8388608) &&
 		(tlsSeqCount(makeWord64(4294967295, 4294967295)) == 68719476736) &&
 		(tlsSeqCount(makeWord64(1, 5)) == 4294967301) &&
 		(!(share == nil)) &&
@@ -1342,18 +1347,17 @@ func tlsClientIdentity(opts map[AlSym]string) *struct{ Head struct{ Head AlSym; 
 	certDer := alMapGetOr(opts, alSym("client-cert-der"), "")
 	rawKey := alMapGetOr(opts, alSym("client-key"), "")
 	kindS := alMapGetOr(opts, alSym("client-key-kind"), "")
+	rawKind := tlsKeyKindOpt(func() any { if alEqual(kindS, "") { return "ed25519" }; return kindS }())
 	chain := func() any { if alEqual(certPem, "") { return func() any { if alEqual(certDer, "") { return nil }; return []any{certDer} }() }; return pemParseCerts(certPem) }()
 	key := func() any {
 		if (!(alEqual(keyPem, ""))) {
 			return pemParseEcKey(keyPem)
 		} else if alEqual(rawKey, "") {
 			return nil
-		} else if alEqual(kindS, "p256") {
-			return alCons(alSym("p256"), rawKey)
-		} else if (alEqual(kindS, "") || alEqual(kindS, "ed25519")) {
-			return alCons(alSym("ed25519"), rawKey)
-		} else {
+		} else if alEq(rawKind, alSym("none")) {
 			return nil
+		} else {
+			return alCons(rawKind, rawKey)
 		}
 	}()
 	if ((chain == nil) && alEqual(keyPem, "") && alEqual(rawKey, "")) {
@@ -1417,9 +1421,11 @@ func tlsParseCertRequest(msg string) *string {
 	}
 }
 
-// Finished is exactly one SHA-256 HMAC. Comparison always scans all 32 verify bytes.
+// Finished is exactly one HMAC of the suite hash (Hash.length = the traffic secret length, 32 or 48).
+// Comparison always scans every verify byte.
 func tlsFinishedOk(msg string, key string, th string) bool {
-	return ((alLen(msg) == 36) && alTruthy(bytesCtEq(alSub(msg, 4, 36), tls13FinishedVerify(key, th))))
+	n := alWrap((4 + alLen(key)))
+	return ((alLen(msg) == n) && alTruthy(bytesCtEq(alSub(msg, 4, n), tls13FinishedVerify(key, th))))
 }
 
 // A boolean option is set unless absent, "0", "false" or "no".

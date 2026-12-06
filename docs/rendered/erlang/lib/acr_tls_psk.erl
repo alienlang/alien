@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 26 fns, 3 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 3 structs | 0 effectful]
 -module(acr_tls_psk).
--export([tls_psk_max_lifetime/0, tls_psk_ticket_key_32/1, tls_psk_derive_hs_secrets/4, tls_psk_resumption_master/2, tls_psk_from_nonce/2, tls_psk_binder_key/1, tls_psk_compute_binder/2, tls_psk_seal_server_ticket/3, tls_psk_open_server_ticket/3, tls_psk_build_nst/4, tls_psk_parse_nst/6, tls_psk_encode_client_ticket/1, tls_psk_client_fresh_p/2, tls_psk_decode_client_ticket/2, tls_psk_kex_modes_ext/0, tls_psk_append_ch_ext/4, tls_psk_check_last_ext/1, tls_psk_parse_ch_ext/2, tls_psk_select_identity/8]).
+-export([tls_psk_max_lifetime/0, tls_psk_ticket_key_32/1, tls_psk_len/1, tls_psk_derive_hs_secrets/4, tls_psk_resumption_master/2, tls_psk_from_nonce/2, tls_psk_binder_key/1, tls_psk_compute_binder/2, tls_psk_seal_server_ticket/3, tls_psk_open_server_ticket/3, tls_psk_build_nst/4, tls_psk_parse_nst/6, tls_psk_encode_client_ticket/1, tls_psk_client_fresh_p/2, tls_psk_decode_client_ticket/2, tls_psk_kex_modes_ext/0, tls_psk_append_ch_ext/4, tls_psk_check_last_ext/1, tls_psk_parse_ch_ext/2, tls_psk_select_identity/8]).
 
 %% Client-side stored resumption ticket parsed from NewSessionTicket + handshake state.
 -record(tlsclientticket, {cipher, received_at, lifetime, age_add, psk, alpn, ticket, peer_cert}).
@@ -84,40 +84,65 @@ tls_psk_ticket_key_32(Raw) ->
         false -> sha256(("alien-tls13-ticket-key:" ++ Raw))
     end.
 
-%% Derive TLS 1.3 handshake secrets from an explicit 32-byte PSK (or zero-key for full handshake)
-%% and X25519 shared secret (psk_dhe_ke forward secrecy).
+%% Resumption PSK length (the suite's Hash.length): 48 for TLS_AES_256_GCM_SHA384, else 32.
+% -spec tls_psk_len(integer()) -> integer().
+tls_psk_len(Cipher) ->
+    tls_cipher_hash_len(Cipher).
+
+%% Hash length of a secret: 48 for a SHA-384 secret, 32 for any other.
+% local
+% -spec secret_hl(string()) -> integer().
+secret_hl(Secret) ->
+    case (al_len(Secret) =:= 48) of
+        true -> 48;
+        false -> 32
+    end.
+
+%% Derive cipher's TLS 1.3 handshake secrets and record keys from a Hash.length PSK ("" for a full handshake,
+%% which uses the all-zero PSK) and the (EC)DHE shared secret (psk_dhe_ke forward secrecy).
 % -spec tls_psk_derive_hs_secrets(string(), string(), string(), integer()) -> #{atom() => string()}.
-tls_psk_derive_hs_secrets(Psk, Shared, ChShHash, KeyLen) ->
-    Early = hkdf_extract_impl(zero_key(), Psk),
-    Derived = derive_secret_impl(Early, "derived", ""),
-    Hs = hkdf_extract_impl(Derived, Shared),
-    CHs = hkdf_expand_label_impl(Hs, "c hs traffic", ChShHash, 32),
-    SHs = hkdf_expand_label_impl(Hs, "s hs traffic", ChShHash, 32),
-    #{'hs-secret' => Hs, 'c-hs' => CHs, 's-hs' => SHs, 'c-key' => hkdf_expand_label_impl(CHs, "key", "", KeyLen), 'c-iv' => hkdf_expand_label_impl(CHs, "iv", "", 12), 's-key' => hkdf_expand_label_impl(SHs, "key", "", KeyLen), 's-iv' => hkdf_expand_label_impl(SHs, "iv", "", 12)}.
+tls_psk_derive_hs_secrets(Psk, Shared, ChShHash, Cipher) ->
+    Hl = tls_cipher_hash_len(Cipher),
+    Early = hkdf_extract_h(
+        Hl,
+        zero_bytes(Hl),
+        case (Psk =:= "") of
+            true -> zero_bytes(Hl);
+            false -> Psk
+        end
+    ),
+    Derived = derive_secret_h(Hl, Early, "derived", ""),
+    Hs = hkdf_extract_h(Hl, Derived, Shared),
+    CHs = hkdf_expand_label_h(Hl, Hs, "c hs traffic", ChShHash, Hl),
+    SHs = hkdf_expand_label_h(Hl, Hs, "s hs traffic", ChShHash, Hl),
+    #{'hs-secret' => Hs, 'c-hs' => CHs, 's-hs' => SHs, 'c-key' => tls_traffic_key(Cipher, CHs), 'c-iv' => tls_traffic_iv(Cipher, CHs), 's-key' => tls_traffic_key(Cipher, SHs), 's-iv' => tls_traffic_iv(Cipher, SHs)}.
 
 %% Derive resumption_master_secret from handshake_secret and transcript hash through client Finished.
 % -spec tls_psk_resumption_master(string(), string()) -> string().
 tls_psk_resumption_master(HsSecret, FullTh) ->
-    Derived = derive_secret_impl(HsSecret, "derived", ""),
-    Master = hkdf_extract_impl(Derived, zero_key()),
-    hkdf_expand_label_impl(Master, "res master", FullTh, 32).
+    Hl = secret_hl(HsSecret),
+    Derived = derive_secret_h(Hl, HsSecret, "derived", ""),
+    Master = hkdf_extract_h(Hl, Derived, zero_bytes(Hl)),
+    hkdf_expand_label_h(Hl, Master, "res master", FullTh, Hl).
 
-%% Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, 32).
+%% Derive per-ticket resumption PSK: HKDF-Expand-Label(resumption_master_secret, "resumption", nonce, Hash.length).
 % -spec tls_psk_from_nonce(string(), string()) -> string().
 tls_psk_from_nonce(ResMaster, Nonce) ->
-    hkdf_expand_label_impl(ResMaster, "resumption", Nonce, 32).
+    Hl = secret_hl(ResMaster),
+    hkdf_expand_label_h(Hl, ResMaster, "resumption", Nonce, Hl).
 
-%% Derive the resumption PSK binder finished_key from a 32-byte PSK (RFC 8446 §4.2.11.2).
+%% Derive the resumption PSK binder finished_key from a 32- or 48-byte PSK (RFC 8446 §4.2.11.2).
 % -spec tls_psk_binder_key(string()) -> string().
 tls_psk_binder_key(Psk) ->
-    Early = hkdf_extract_impl(zero_key(), Psk),
-    Bkey = derive_secret_impl(Early, "res binder", ""),
-    hkdf_expand_label_impl(Bkey, "finished", "", 32).
+    Hl = secret_hl(Psk),
+    Early = hkdf_extract_h(Hl, zero_bytes(Hl), Psk),
+    Bkey = derive_secret_h(Hl, Early, "res binder", ""),
+    hkdf_expand_label_h(Hl, Bkey, "finished", "", Hl).
 
-%% Compute the 32-byte PSK binder HMAC over the truncated ClientHello transcript hash.
+%% Compute the Hash.length PSK binder HMAC over the truncated ClientHello transcript hash.
 % -spec tls_psk_compute_binder(string(), string()) -> string().
 tls_psk_compute_binder(Psk, TruncTh) ->
-    hmac_sha256(tls_psk_binder_key(Psk), TruncTh).
+    tls_hmac(secret_hl(Psk), tls_psk_binder_key(Psk), TruncTh).
 
 %% Seal a server ticket blob with ChaCha20-Poly1305 under ticket-key and a 12-byte random nonce.
 % -spec tls_psk_seal_server_ticket(string(), string(), tlsserverticket()) -> string().
@@ -136,8 +161,12 @@ tls_psk_open_server_ticket(TicketKey, Blob, NowSec) ->
             Nonce = al_sub(Blob, 0, 12),
             Ct = al_sub(Blob, 12, al_len(Blob)),
             Pt = bytes_chacha20_poly1305_open(TicketKey, Nonce, "alien-tls13-ticket-v1", Ct),
+            Pl = case ((Pt =:= nil orelse Pt =:= []) orelse (al_len(Pt) < 6)) of
+                true -> 32;
+                false -> tls_psk_len(u16_be_at(Pt, 4))
+            end,
             case ((Pt =:= nil orelse Pt =:= []) orelse
-                (al_len(Pt) < 60) orelse
+                (al_len(Pt) < al_wrap((28 + Pl))) orelse
                 (not (al_sub(Pt, 0, 4) =:= "ATK1"))) of
                 true -> nil;
                 false ->
@@ -145,9 +174,9 @@ tls_psk_open_server_ticket(TicketKey, Blob, NowSec) ->
                     Issued = u64_be_at(Pt, 6),
                     Life = bytes_u32be_at(Pt, 14),
                     AgeAdd = bytes_u32be_at(Pt, 18),
-                    Psk = al_sub(Pt, 22, 54),
-                    Alen = u16_be_at(Pt, 54),
-                    POff = al_wrap((56 + Alen)),
+                    Psk = al_sub(Pt, 22, al_wrap((22 + Pl))),
+                    Alen = u16_be_at(Pt, al_wrap((22 + Pl))),
+                    POff = al_wrap((al_wrap((24 + Pl)) + Alen)),
                     case ((Life > tls_psk_max_lifetime()) orelse
                         (Life =< 0) orelse
                         (Issued < 0) orelse
@@ -156,7 +185,7 @@ tls_psk_open_server_ticket(TicketKey, Blob, NowSec) ->
                         (al_wrap((POff + 4)) > al_len(Pt))) of
                         true -> nil;
                         false ->
-                            Alpn = al_sub(Pt, 56, POff),
+                            Alpn = al_sub(Pt, al_wrap((24 + Pl)), POff),
                             Plen = bytes_u32be_at(Pt, POff),
                             PEnd = al_wrap((al_wrap((POff + 4)) + Plen)),
                             case (not (PEnd =:= al_len(Pt))) of
@@ -182,7 +211,9 @@ tls_psk_build_nst(Lifetime, AgeAdd, Nonce, Ticket) ->
 % -spec tls_psk_parse_nst(string(), string(), integer(), string(), string(), integer()) -> tlsclientticket() | nil.
 tls_psk_parse_nst(Msg, ResMaster, Cipher, Alpn, PeerCert, NowSec) ->
     N = al_len(Msg),
-    case ((N < 17) orelse (not (al_at(Msg, 0) =:= 4)) orelse (not (al_len(ResMaster) =:= 32))) of
+    case ((N < 17) orelse
+        (not (al_at(Msg, 0) =:= 4)) orelse
+        (not (al_len(ResMaster) =:= tls_psk_len(Cipher)))) of
         true -> nil;
         false ->
             Life = bytes_u32be_at(Msg, 4),
@@ -224,16 +255,19 @@ tls_psk_client_fresh_p(Tkt, NowSec) ->
 %% Deserialize a TLSClientTicket from a binary string; returns nil if malformed or expired.
 % -spec tls_psk_decode_client_ticket(string(), integer()) -> tlsclientticket() | nil.
 tls_psk_decode_client_ticket(S, NowSec) ->
-    case ((al_len(S) < 62) orelse (not (al_sub(S, 0, 4) =:= "ACT1"))) of
+    case ((al_len(S) < 62) orelse
+        (not (al_sub(S, 0, 4) =:= "ACT1")) orelse
+        (al_len(S) < al_wrap((30 + tls_psk_len(u16_be_at(S, 4)))))) of
         true -> nil;
         false ->
             Cipher = u16_be_at(S, 4),
+            Pl = tls_psk_len(Cipher),
             RecvAt = u64_be_at(S, 6),
             Life = bytes_u32be_at(S, 14),
             AgeAdd = bytes_u32be_at(S, 18),
-            Psk = al_sub(S, 22, 54),
-            Alen = u16_be_at(S, 54),
-            BOff = al_wrap((56 + Alen)),
+            Psk = al_sub(S, 22, al_wrap((22 + Pl))),
+            Alen = u16_be_at(S, al_wrap((22 + Pl))),
+            BOff = al_wrap((al_wrap((24 + Pl)) + Alen)),
             case ((Life =< 0) orelse
                 (Life > tls_psk_max_lifetime()) orelse
                 (RecvAt < 0) orelse
@@ -242,7 +276,7 @@ tls_psk_decode_client_ticket(S, NowSec) ->
                 (al_wrap((BOff + 2)) > al_len(S))) of
                 true -> nil;
                 false ->
-                    Alpn = al_sub(S, 56, BOff),
+                    Alpn = al_sub(S, al_wrap((24 + Pl)), BOff),
                     Blen = u16_be_at(S, BOff),
                     POff = al_wrap((al_wrap((BOff + 2)) + Blen)),
                     case ((Blen =:= 0) orelse (al_wrap((POff + 4)) > al_len(S))) of
@@ -275,9 +309,11 @@ tls_psk_kex_modes_ext() ->
     (bytes_u16_be(45) ++ bytes_u16_be(2) ++ bytes_byte(1) ++ bytes_byte(1)).
 
 %% Append psk_key_exchange_modes (45) + pre_shared_key (41, LAST extension!) to an existing ClientHello
-%% message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello).
+%% message and fill the exact binder HMAC over the truncated transcript (prefix || truncated ClientHello),
+%% hashed with the ticket suite's hash (binder length bl = Hash.length).
 % -spec tls_psk_append_ch_ext(string(), tlsclientticket(), integer(), string()) -> string().
 tls_psk_append_ch_ext(ChBase, Tkt, NowSec, TranscriptPfx) ->
+    Bl = tls_psk_len(tlsclientticket_cipher(Tkt)),
     AgeS = al_wrap((NowSec - tlsclientticket_received_at(Tkt))),
     AgeMs = case (AgeS < 0) of
         true -> 0;
@@ -286,9 +322,9 @@ tls_psk_append_ch_ext(ChBase, Tkt, NowSec, TranscriptPfx) ->
     ObfAge = (al_wrap((AgeMs + tlsclientticket_age_add(Tkt))) band 4294967295),
     Ident = tlsclientticket_ticket(Tkt),
     IdEntry = (bytes_u16_be(al_len(Ident)) ++ Ident ++ bytes_u32_be(ObfAge)),
-    PskExtLen = al_wrap((al_wrap((2 + al_len(IdEntry))) + 35)),
+    PskExtLen = al_wrap((al_wrap((2 + al_len(IdEntry))) + al_wrap((3 + Bl)))),
     PskPrefix = (tls_psk_kex_modes_ext() ++ bytes_u16_be(41) ++ bytes_u16_be(PskExtLen) ++ bytes_u16_be(al_len(IdEntry)) ++ IdEntry),
-    AddTotal = al_wrap((al_len(PskPrefix) + 35)),
+    AddTotal = al_wrap((al_len(PskPrefix) + al_wrap((3 + Bl)))),
     SidLen = al_at(ChBase, 38),
     CsOff = al_wrap((39 + SidLen)),
     CsLen = u16_be_at(ChBase, CsOff),
@@ -303,8 +339,8 @@ tls_psk_append_ch_ext(ChBase, Tkt, NowSec, TranscriptPfx) ->
         true -> ChBase;
         false ->
             TruncCh = (bytes_byte(1) ++ bytes_u24_be(NewBodyLen) ++ al_sub(ChBase, 4, ExtLenOff) ++ bytes_u16_be(NewExtLen) ++ al_sub(ChBase, al_wrap((ExtLenOff + 2)), al_len(ChBase)) ++ PskPrefix),
-            Binder = tls_psk_compute_binder(tlsclientticket_psk(Tkt), sha256((TranscriptPfx ++ TruncCh))),
-            (TruncCh ++ bytes_u16_be(33) ++ bytes_byte(32) ++ Binder)
+            Binder = tls_psk_compute_binder(tlsclientticket_psk(Tkt), tls_hash(Bl, (TranscriptPfx ++ TruncCh))),
+            (TruncCh ++ bytes_u16_be(al_wrap((1 + Bl))) ++ bytes_byte(Bl) ++ Binder)
     end.
 
 %% Walk ClientHello extensions to verify extension 41 (if present) is strictly the LAST extension.
@@ -479,7 +515,7 @@ tls_psk_select_loop(Ids, Binders, Idx, TicketKey, TruncTh, Cipher, Alpn, Require
 %% and a negative index means the selected ticket's binder failed (abort the handshake).
 % -spec tls_psk_select_identity(tlschpsk(), string(), string(), string(), integer(), string(), boolean(), integer()) -> {integer(), tlsserverticket()} | nil.
 tls_psk_select_identity(ChPsk, Ch, TranscriptPfx, TicketKey, Cipher, Alpn, RequireClient, NowSec) ->
-    TruncTh = sha256((TranscriptPfx ++ al_sub(Ch, 0, tlschpsk_trunc_len(ChPsk)))),
+    TruncTh = tls_th(Cipher, (TranscriptPfx ++ al_sub(Ch, 0, tlschpsk_trunc_len(ChPsk)))),
     tls_psk_select_loop(
         tlschpsk_identities(ChPsk),
         tlschpsk_binders(ChPsk),

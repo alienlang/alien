@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 86 fns, 4 structs | 3 effectful]
+% [Alien pure view (erlang) | 88 fns, 4 structs | 3 effectful]
 -module(acr_tls_asn1).
 -export([hostname_ip_literal/1, x509_endpoint_match/5, x509_hostname_match/4, pem_parse_certs/1, pem_load_system_ca/0, pem_parse_ec_key/1, x509_self_check/0, tls_extract_cert_ed25519_pub/1, x509_cert_pubkey/1, decimal_at/3, x509_now_seconds/0, x509_time_valid/2, x509_max_sig_checks/0, x509_issuer_eligible/4, x509_eku_permits/2, x509_without/3, x509_leaf_usage_ok/2, x509_parse_list/2, x509_parse_roots/2, x509_load_ca_argument/1, tls_extract_leaf_cert/1, tls_extract_cert_chain/1]).
 
@@ -720,34 +720,51 @@ parse_pkcs8_key(Der) ->
     end,
     case ((Key =:= nil orelse Key =:= []) orelse (not (al_nth(0, Key) =:= 4))) of
         true -> nil;
-        false -> case (al_truthy(der_tlv_oid_is(Der, Oid, (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112)))) andalso
-            (al_nth(3, Oid) =:= al_nth(2, Alg))) of
-            true -> Inner = der_read_tlv(Der, al_nth(1, Key), al_nth(2, Key)),
-            case ((not (Inner =:= nil orelse Inner =:= [])) andalso
-                (al_nth(0, Inner) =:= 4) andalso
-                (al_nth(3, Inner) =:= al_nth(2, Key)) andalso
-                (al_wrap((al_nth(2, Inner) - al_nth(1, Inner))) =:= 32)) of
-                true -> al_cons(ed25519, al_sub(Der, al_nth(1, Inner), al_nth(2, Inner)));
-                false -> nil
-            end;
-            false -> case al_truthy(der_tlv_oid_is(Der, Oid, oid_ec_public_key())) of
-                true -> Curve = case (al_nth(3, Oid) =:= al_nth(2, Alg)) of
-                    true -> nil;
-                    false -> der_read_tlv(Der, al_nth(3, Oid), al_nth(2, Alg))
-                end,
-                case (al_truthy(der_tlv_oid_is(Der, Curve, oid_prime256v1())) andalso
-                    (al_nth(3, Curve) =:= al_nth(2, Alg))) of
-                    true ->
-                        D = parse_sec1_p256(Der, al_nth(1, Key), al_nth(2, Key), true),
-                        case (D =:= nil orelse D =:= []) of
-                            true -> nil;
-                            false -> al_cons(p256, D)
-                        end;
+        false -> case (x509_mldsa_alg_level(Der, Alg) > 0) of
+            true -> parse_pkcs8_mldsa(Der);
+            false -> case (al_truthy(der_tlv_oid_is(Der, Oid, (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112)))) andalso
+                (al_nth(3, Oid) =:= al_nth(2, Alg))) of
+                true -> Inner = der_read_tlv(Der, al_nth(1, Key), al_nth(2, Key)),
+                case ((not (Inner =:= nil orelse Inner =:= [])) andalso
+                    (al_nth(0, Inner) =:= 4) andalso
+                    (al_nth(3, Inner) =:= al_nth(2, Key)) andalso
+                    (al_wrap((al_nth(2, Inner) - al_nth(1, Inner))) =:= 32)) of
+                    true -> al_cons(ed25519, al_sub(Der, al_nth(1, Inner), al_nth(2, Inner)));
                     false -> nil
                 end;
-                false -> nil
+                false -> case al_truthy(der_tlv_oid_is(Der, Oid, oid_ec_public_key())) of
+                    true -> Curve = case (al_nth(3, Oid) =:= al_nth(2, Alg)) of
+                        true -> nil;
+                        false -> der_read_tlv(Der, al_nth(3, Oid), al_nth(2, Alg))
+                    end,
+                    case (al_truthy(der_tlv_oid_is(Der, Curve, oid_prime256v1())) andalso
+                        (al_nth(3, Curve) =:= al_nth(2, Alg))) of
+                        true ->
+                            D = parse_sec1_p256(Der, al_nth(1, Key), al_nth(2, Key), true),
+                            case (D =:= nil orelse D =:= []) of
+                                true -> nil;
+                                false -> al_cons(p256, D)
+                            end;
+                        false -> nil
+                    end;
+                    false -> nil
+                end
             end
         end
+    end.
+
+%% Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+%% nil for an expanded-only key, since TLS signing needs the 32-byte seed.
+% local
+% -spec parse_pkcs8_mldsa(string()) -> {atom(), string()} | nil.
+parse_pkcs8_mldsa(Der) ->
+    case exp_x509_pqc:mldsa_pkcs8_decode(Der) of
+        _ -> case (al_len(exp_x509_pqc:mldsaprivkey_seed(k)) =:= 32) of
+            true -> al_cons(exp_x509_pqc:mldsa_kind(exp_x509_pqc:mldsaprivkey_level(k)), exp_x509_pqc:mldsaprivkey_seed(k));
+            false -> nil
+        end;
+        _ -> nil;
+        _ -> nil
     end.
 
 %% Base64-decode the body of the first PEM block labelled label, or nil if absent, unterminated or malformed.
@@ -769,7 +786,8 @@ pem_block(Pem, Label) ->
     end.
 
 %% Parse an unencrypted PEM private key: SEC 1 "EC PRIVATE KEY" (P-256) or PKCS #8 "PRIVATE KEY"
-%% (P-256 or Ed25519). Returns (cons 'p256 d) or (cons 'ed25519 seed), or nil for anything else.
+%% (P-256, Ed25519 or seed-bearing ML-DSA). Returns (cons 'p256 d), (cons 'ed25519 seed) or
+%% (cons 'mldsa44/'mldsa65/'mldsa87 seed), or nil for anything else.
 % -spec pem_parse_ec_key(string()) -> {atom(), string()} | nil.
 pem_parse_ec_key(Pem) ->
     Sec1 = pem_block(Pem, "EC PRIVATE KEY"),
@@ -1113,24 +1131,48 @@ x509certificate_with_eku_client_auth(Rec, Val) -> Rec#x509certificate{eku_client
 der_oid_equal(Buf, Tlv, Value) ->
     ((al_nth(0, Tlv) =:= 6) andalso (al_sub(Buf, al_nth(1, Tlv), al_nth(2, Tlv)) =:= Value)).
 
-%% Map supported X.509 signature OIDs to internal names.
+%% ML-DSA level (44, 65 or 87) of an AlgorithmIdentifier TLV holding exactly an id-ml-dsa-* OID with absent
+%% parameters, else 0.
+% local
+% -spec x509_mldsa_alg_level(string(), list(integer())) -> integer().
+x509_mldsa_alg_level(Buf, Alg) ->
+    V = al_sub(Buf, al_nth(1, Alg), al_nth(2, Alg)),
+    case (not (al_len(V) =:= 11)) of
+        true -> 0;
+        false -> case (V =:= al_sub(exp_x509_pqc:mldsa_alg_id_der(44), 2, 13)) of
+            true -> 44;
+            false -> case (V =:= al_sub(exp_x509_pqc:mldsa_alg_id_der(65), 2, 13)) of
+                true -> 65;
+                false -> case (V =:= al_sub(exp_x509_pqc:mldsa_alg_id_der(87), 2, 13)) of
+                    true -> 87;
+                    false -> 0
+                end
+            end
+        end
+    end.
+
+%% Map supported X.509 signature OIDs to internal names ('mldsa44/'mldsa65/'mldsa87 for pure ML-DSA).
 % local
 % -spec x509_signature_kind(string(), list(integer())) -> atom() | nil.
 x509_signature_kind(Buf, Alg) ->
     Oid = der_read_tlv(Buf, al_nth(1, Alg), al_nth(2, Alg)),
+    Lvl = x509_mldsa_alg_level(Buf, Alg),
     case (Oid =:= nil orelse Oid =:= []) of
         true -> nil;
         false ->
             V = al_sub(Buf, al_nth(1, Oid), al_nth(2, Oid)),
-            case (V =:= (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112))) of
-                true -> ed25519;
-                false -> case (V =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(206) ++ bytes_byte(61) ++ bytes_byte(4) ++ bytes_byte(3) ++ bytes_byte(2))) of
-                    true -> 'ecdsa-sha256';
-                    false -> case (V =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(134) ++ bytes_byte(247) ++ bytes_byte(13) ++ bytes_byte(1) ++ bytes_byte(1) ++ bytes_byte(11))) of
-                        true -> 'rsa-sha256';
-                        false -> case (V =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(134) ++ bytes_byte(247) ++ bytes_byte(13) ++ bytes_byte(1) ++ bytes_byte(1) ++ bytes_byte(10))) of
-                            true -> 'rsa-pss-sha256';
-                            false -> nil
+            case (Lvl > 0) of
+                true -> exp_x509_pqc:mldsa_kind(Lvl);
+                false -> case (V =:= (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112))) of
+                    true -> ed25519;
+                    false -> case (V =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(206) ++ bytes_byte(61) ++ bytes_byte(4) ++ bytes_byte(3) ++ bytes_byte(2))) of
+                        true -> 'ecdsa-sha256';
+                        false -> case (V =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(134) ++ bytes_byte(247) ++ bytes_byte(13) ++ bytes_byte(1) ++ bytes_byte(1) ++ bytes_byte(11))) of
+                            true -> 'rsa-sha256';
+                            false -> case (V =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(134) ++ bytes_byte(247) ++ bytes_byte(13) ++ bytes_byte(1) ++ bytes_byte(1) ++ bytes_byte(10))) of
+                                true -> 'rsa-pss-sha256';
+                                false -> nil
+                            end
                         end
                     end
                 end
@@ -1166,7 +1208,7 @@ der_unsigned_value(Buf, Tlv) ->
         false -> der_small_uint_loop(Buf, Start, End, 0)
     end.
 
-%% Decode Ed25519, P-256 or RSA SubjectPublicKeyInfo.
+%% Decode Ed25519, P-256, RSA or exact-length ML-DSA-44/65/87 SubjectPublicKeyInfo.
 % local
 % -spec x509_parse_spki(string(), list(integer())) -> x509publickey() | nil.
 x509_parse_spki(Buf, Spki) ->
@@ -1186,30 +1228,37 @@ x509_parse_spki(Buf, Spki) ->
         false ->
             Oid = der_read_tlv(Buf, al_nth(1, Alg), al_nth(2, Alg)),
             Key = al_sub(Buf, al_wrap((al_nth(1, Bits) + 1)), al_nth(2, Bits)),
+            Lvl = x509_mldsa_alg_level(Buf, Alg),
             case (Oid =:= nil orelse Oid =:= []) of
                 true -> nil;
                 false ->
                     Ov = al_sub(Buf, al_nth(1, Oid), al_nth(2, Oid)),
-                    case (Ov =:= (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112))) of
-                        true -> case ((al_len(Key) =:= 32) andalso (al_nth(3, Oid) =:= al_nth(2, Alg))) of
-                            true -> make_x509publickey(ed25519, Key, 0);
+                    case (Lvl > 0) of
+                        true -> case (al_len(Key) =:= exp_x509_pqc:mldsa_pk_len(Lvl)) of
+                            true -> make_x509publickey(exp_x509_pqc:mldsa_kind(Lvl), Key, 0);
                             false -> nil
                         end;
-                        false -> case (Ov =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(206) ++ bytes_byte(61) ++ bytes_byte(2) ++ bytes_byte(1))) of
-                            true -> Curve = der_read_tlv(Buf, al_nth(3, Oid), al_nth(2, Alg)),
-                            case ((not (Curve =:= nil orelse Curve =:= [])) andalso
-                                al_truthy(der_oid_equal(
-                                    Buf,
-                                    Curve,
-                                    (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(206) ++ bytes_byte(61) ++ bytes_byte(3) ++ bytes_byte(1) ++ bytes_byte(7))
-                                )) andalso
-                                (not al_null(p256_decode_public(Key)))) of
-                                true -> make_x509publickey(p256, Key, 0);
+                        false -> case (Ov =:= (bytes_byte(43) ++ bytes_byte(101) ++ bytes_byte(112))) of
+                            true -> case ((al_len(Key) =:= 32) andalso (al_nth(3, Oid) =:= al_nth(2, Alg))) of
+                                true -> make_x509publickey(ed25519, Key, 0);
                                 false -> nil
                             end;
-                            false -> case (Ov =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(134) ++ bytes_byte(247) ++ bytes_byte(13) ++ bytes_byte(1) ++ bytes_byte(1) ++ bytes_byte(1))) of
-                                true -> x509_parse_rsa_key(Key);
-                                false -> nil
+                            false -> case (Ov =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(206) ++ bytes_byte(61) ++ bytes_byte(2) ++ bytes_byte(1))) of
+                                true -> Curve = der_read_tlv(Buf, al_nth(3, Oid), al_nth(2, Alg)),
+                                case ((not (Curve =:= nil orelse Curve =:= [])) andalso
+                                    al_truthy(der_oid_equal(
+                                        Buf,
+                                        Curve,
+                                        (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(206) ++ bytes_byte(61) ++ bytes_byte(3) ++ bytes_byte(1) ++ bytes_byte(7))
+                                    )) andalso
+                                    (not al_null(p256_decode_public(Key)))) of
+                                    true -> make_x509publickey(p256, Key, 0);
+                                    false -> nil
+                                end;
+                                false -> case (Ov =:= (bytes_byte(42) ++ bytes_byte(134) ++ bytes_byte(72) ++ bytes_byte(134) ++ bytes_byte(247) ++ bytes_byte(13) ++ bytes_byte(1) ++ bytes_byte(1) ++ bytes_byte(1))) of
+                                    true -> x509_parse_rsa_key(Key);
+                                    false -> nil
+                                end
                             end
                         end
                     end
