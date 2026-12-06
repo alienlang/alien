@@ -195,7 +195,8 @@
     (xct-mk (or (xct-s a) (xct-s b)) kz ko (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
             (xct-rs-union (xct-rs a) (xct-rs b)) nil)))
 
-;; Addition or subtraction: low bits stay known up to the first unknown bit of either operand.
+;; Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
+;; values below 2^16 is non-negative.
 (def xct-addsub (a b (sub-p bool))
   (let* ((n (if (fx< (xct-tknown a 0) (xct-tknown b 0)) (xct-tknown a 0) (xct-tknown b 0)))
          (m (xct-lomask n))
@@ -207,9 +208,11 @@
          (rs (xct-rs-union (xct-rs a) (xct-rs b)))
          (rs2 (if (and (null so) (or (not (null (xct-so a))) (not (null (xct-so b))))) (xct-rs-add-unk rs) rs)))
     (xct-with-po
-      (if (and (xct-known-p a) (xct-known-p b))
-        (xct-with-rs (xct-const (if sub-p (- (xct-ko a) (xct-ko b)) (+ (xct-ko a) (xct-ko b)))) rs2 so)
-        (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so))
+      (cond
+        ((and (xct-known-p a) (xct-known-p b))
+         (xct-with-rs (xct-const (if sub-p (- (xct-ko a) (xct-ko b)) (+ (xct-ko a) (xct-ko b)))) rs2 so))
+        ((and (not sub-p) (xct-hz a) (xct-hz b)) (xct-with-nn (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so)))
+        (t (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so)))
       (xct-po-addsub a b sub-p))))
 
 ;; Multiplication: trailing known-zero bits add up.
@@ -237,7 +240,8 @@
     (t (xct-mk (xct-s a) (fxand (fxor (fxshl (xct-kz a) k) (xct-lomask k)) 65535) (fxand (fxshl (xct-ko a) k) 65535)
                nil nil (xct-rs a) nil))))
 
-;; Arithmetic (arith-p) or logical right shift by the constant k.
+;; Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
+;; non-negative (the sign bit shifted in by sar is 0).
 (def xct-shr-k (a (k i64) (arith-p bool))
   (let ((fx (or (and arith-p (fx>= k 3)) (fx>= k 4) (xct-hz a) (and arith-p (xct-fx a))))
         (rs (xct-rs a)))
@@ -247,7 +251,7 @@
       ((fx>= k 16) (xct-mk (xct-s a) 0 0 nil fx rs nil))
       ((xct-hz a)
        (xct-mk (xct-s a) (fxor (fxshr (xct-kz a) k) (fxxor 65535 (fxshr 65535 k))) (fxshr (xct-ko a) k) t t rs nil))
-      ((or arith-p (not (xct-nn a))) (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))
+      ((not (xct-nn a)) (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))
       (t (xct-with-nn (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))))))
 
 ;; Bitwise not.
@@ -924,13 +928,23 @@
               (c1 (if (null orig) c (xct-loc-alias c dst orig))))
          (xct-def c1 dst (xct-shr-k a k (equal op "l.sar"))))))))
 
+;; Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
+;; and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+(def xct-add-nn ((c xai-cfg-map) xa a xb b)
+  (let ((r (xct-addsub a b nil))
+        (ub-p (lambda (x v) -> bool
+                (and (xct-nn v) (symbolp x) (not (null x)) (has (get c "facts") (cat "ub:" (str x)))))))
+    (if (or (and (funcall ub-p xa a) (xct-known-p b) (xct-nn b)) (and (funcall ub-p xb b) (xct-known-p a) (xct-nn a)))
+      (xct-with-nn r)
+      r)))
+
 ;; Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 (def xct-eval-binop ((c xai-cfg-map) (op str) (dst str) (args list))
   (let ((a (xct-opnd c (nth 0 args)))
         (b (xct-opnd c (nth 1 args))))
     (cond
       ((not (xct-all-p (list a b))) c)
-      ((or (equal op "l.add") (equal op "l.ptr.add")) (xct-def c dst (xct-addsub a b nil)))
+      ((or (equal op "l.add") (equal op "l.ptr.add")) (xct-def c dst (xct-add-nn c (nth 0 args) a (nth 1 args) b)))
       ((equal op "l.sub") (xct-def c dst (xct-addsub a b t)))
       ((equal op "l.mul") (xct-def c dst (xct-mul a b)))
       ((equal op "l.and") (xct-def c dst (xct-and a b)))
@@ -1206,8 +1220,9 @@
                   (c2 (if (fx= d 0) c1 (xct-edge c1 (car r1) (cdr r1) (car fs)))))
              (if (fx= d 1) c2 (xct-edge c2 (car r2) (cdr r2) (cdr fs))))))))))
 
-;; Non-negativity facts a br on an unsigned compare establishes: (then-names . else-names). x <u n or x <=u n with n
-;; non-negative proves x non-negative on the edge where the comparison holds.
+;; Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
+;; non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
+;; x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
 (def xct-br-facts ((c xai-cfg-map) cond-x) -> (pair list list)
   (let ((d (if (and (symbolp cond-x) (not (null cond-x)) (has (get c "bdefs") (str cond-x))) (get (get c "cdefs") (str cond-x)) nil)))
     (cond
@@ -1215,6 +1230,9 @@
       ((not (xct-nn (nth 2 d))) (cons nil nil))
       ((or (equal (car d) "ult") (equal (car d) "ule")) (cons (list (nth 1 d)) nil))
       ((or (equal (car d) "uge") (equal (car d) "ugt")) (cons nil (list (nth 1 d))))
+      ((not (xct-known-p (nth 2 d))) (cons nil nil))
+      ((or (equal (car d) "lt") (equal (car d) "le")) (cons (list (cat "ub:" (nth 1 d))) nil))
+      ((or (equal (car d) "ge") (equal (car d) "gt")) (cons nil (list (cat "ub:" (nth 1 d)))))
       (t (cons nil nil)))))
 
 ;; switch terminator: a secret scrutinee is a sink (jump table index); every arm is reachable.
@@ -1264,7 +1282,9 @@
                                 (xav-list-fold (lambda ((a2 xct-amap) d) -> xct-amap (put a2 (car d) t)) acc (nth 0 ins)))
                               (map) (at b 2)))
          (inf (get-or (get c "bfacts") (at b 0) (map)))
-         (facts (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap (if (has defs k) acc (put acc k t))) (map) (map-keys inf)))
+         (facts (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap
+                                 (if (or (has defs k) (and (xav-str-starts-with-p k "ub:") (has defs (sub k 3 (len k))))) acc (put acc k t)))
+                               (map) (map-keys inf)))
          (c1 (put (put (put (put (put c "blk" (at b 0)) "loc" (map)) "bdefs" defs) "facts" facts) "cdefs" (map))))
     (xct-eval-term (xav-list-fold (lambda ((acc xai-cfg-map) ins) -> xai-cfg-map (xct-eval-inst acc ins)) c1 (at b 2))
                    (at b 3))))

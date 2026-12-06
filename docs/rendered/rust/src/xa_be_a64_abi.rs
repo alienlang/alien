@@ -107,7 +107,7 @@ pub fn xa_be_a64_rt_variadic_p(rt_name: String) -> bool {
 
 /// Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
 pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
-    if al_truthy(&(xa_word_rt_nogc_p(rt_name))) {
+    if (al_truthy(&(xa_word_rt_nogc_p(rt_name))) || al_truthy(&(xa_air_ffi_nogc_p(rt_name)))) {
         true
     } else {
         match rt_name.len() {
