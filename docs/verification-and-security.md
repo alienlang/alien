@@ -1,8 +1,8 @@
 # Alien Verification & Security
 
-This page documents Alien's formal verification pipeline (contracts, Lean 4 extraction and model fidelity, the zero-dependency native certifying verifier, and proof-carrying E-graph optimization) together with its static effect/capability system, W^X + `seccomp-bpf` sandboxes, and authenticated TCP actor transport.
+This page documents Alien's formal verification pipeline (contracts, Lean 4 extraction and model fidelity, the zero-dependency native certifying verifier, and proof-carrying E-graph optimization) together with its static effect/capability system, W^X + `seccomp-bpf` sandboxes, and authenticated TCP actor transport. For Alien's zero-dependency cryptography stack, primitive-by-primitive constant-time assurance matrix, and explicit security disclaimers (audit, FIPS, side-channel, and GC zeroization status), see **[Cryptography](CRYPTOGRAPHY.md)**.
 
-> **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Internals & Known Issues](internals.md) · [AIR Spec](AIR.md)
+> **Related docs:** [README](../README.md) · [Cryptography](CRYPTOGRAPHY.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Internals & Known Issues](internals.md) · [AIR Spec](AIR.md)
 
 ## Table of Contents
 
