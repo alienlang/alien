@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 90 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2617,17 +2617,10 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
     }
 }
 
-/// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
-// !caps: !fs-ro
-pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
-    let src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln");
-    let tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None);
-    let tool_shard_fs = xrt_tool_shard_files(repo_root);
-    let lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None);
-    let exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None);
-    let ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None);
-    let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
-    let bench_fs = vec![
+/// Static benchmark source paths checked by alien-fmt --check.
+// local
+fn xrt_fmt_check_bench_files() -> Val {
+    vec![
         "bench/mini_alien.aln",
         "bench/workload_eval.aln",
         "bench/f64_bench_run.aln",
@@ -2701,9 +2694,13 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "bench/datalog/fixtures.aln",
         "bench/datalog/datalog_alien.aln",
         "bench/datalog/run.aln"
-    ];
-    let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
-    let test_fs = vec![
+    ]
+}
+
+/// Static test source paths checked by alien-fmt --check.
+// local
+fn xrt_fmt_check_test_files() -> Val {
+    vec![
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -2941,7 +2938,22 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_jsonschema_regress_test.aln",
         "tests/exp_datalog_test.aln",
         "tests/exp_datalog_hostile_test.aln"
-    ];
+    ]
+}
+
+/// Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+// !caps: !fs-ro
+pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
+    let src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln");
+    let tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None);
+    let tool_shard_fs = xrt_tool_shard_files(repo_root);
+    let lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None);
+    let exp_fs = xrt_list_matching_files(repo_root, "lib/exp", "", ".aln", None);
+    let ml_fs = xrt_list_matching_files(repo_root, "lib/exp/ml", "", ".aln", None);
+    let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
+    let bench_fs = xrt_fmt_check_bench_files();
+    let script_fs = xrt_list_matching_files(repo_root, "tools/scripts", "", ".aln", None);
+    let test_fs = xrt_fmt_check_test_files();
     append(
         src_fs,
         append(
