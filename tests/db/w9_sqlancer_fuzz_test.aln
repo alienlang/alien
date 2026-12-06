@@ -1,0 +1,162 @@
+;;; Deterministic TLP and pivoted query synthesis over nullable AlienDB rows.
+;;; Compile with --lib-dir lib --strict-types -O2, then run under timeout.
+
+(import result :as res)
+(import exp.db.types :as dbt)
+(import exp.db.store :as st)
+(import exp.db.sql_compat :as sc)
+(import exp.db.sql_win :as sw)
+
+;; Three-valued truth, independent of AlienDB's SQL evaluator.
+(data Truth (PqsYes) (PqsNo) (PqsUnknown))
+
+;; A small predicate AST drives both SQL rendering and host-side PQS evaluation.
+(data Pred
+  (PqsLt (bound i64))
+  (PqsEq (value i64))
+  (PqsMissing)
+  (PqsConj (l Pred) (r Pred))
+  (PqsDisj (l Pred) (r Pred))
+  (PqsNeg (p Pred)))
+
+;; A Park-Miller generator keeps all arithmetic within fixnum range.
+(def- rng ((seed i64)) -> i64
+  (fxmod (fx* seed 48271) 2147483647))
+
+;; Generate independent nullable cells, with frequent duplicates and zeroes.
+(def- cell ((seed i64)) -> dbt/DbVal
+  (let ((n (fxmod seed 13)))
+    (if (fx< n 3) (dbt/DbNull) (dbt/DbInt (fx- n 8)))))
+
+;; Vary projection layout as well as values; the primary key never changes.
+(def- schema ((name str) (extra? bool)) -> dbt/TableSchema
+  (let* ((id (dbt/make-coldef "id" 'i64 nil ""))
+         (a (dbt/make-coldef "a" 'i64 t ""))
+         (b (dbt/make-coldef "b" 'i64 t "")))
+    (dbt/make-tableschema 1 name 1 "id"
+      (if extra? (list id a b (dbt/make-coldef "spare" 'i64 t "")) (list id a b))
+      nil 'local)))
+
+;; Install one deterministic table with enough rows for all three partitions.
+(def- fill ((snap st/DbSnap) (seed i64) (id i64) (n i64) (extra? bool)) -> st/DbSnap
+  (if (fx> id n)
+    snap
+    (let* ((s1 (rng seed)) (s2 (rng s1))
+           (a (cell s1)) (b (cell s2)) (pk (dbt/DbInt id))
+           (row (dbt/make-dbrow id (if extra? (vec pk a b (cell (rng s2))) (vec pk a b)))))
+      (match (st/db-snap-put snap 1 row)
+        ((res/Ok next) (fill next s2 (fx+ id 1) n extra?))
+        ((res/Err e) (error (dbt/db-err-msg e)))))))
+
+;; Generate a bounded tree with independently chosen operators and bounds.
+(def- predicate ((seed i64) (depth i64)) -> Pred
+  (let* ((l (rng seed)) (r (rng l)) (k (fx- (fxmod r 13) 6)))
+    (case (fxmod seed (if (fx= depth 0) 3 6))
+      ((0) (PqsLt k))
+      ((1) (PqsEq k))
+      ((2) (PqsMissing))
+      ((3) (PqsConj (predicate l (fx- depth 1)) (predicate r (fx- depth 1))))
+      ((4) (PqsDisj (predicate l (fx- depth 1)) (predicate r (fx- depth 1))))
+      (else (PqsNeg (predicate l (fx- depth 1)))))))
+
+;; Render a fully parenthesized predicate with no reliance on SQL precedence.
+(def- render ((p Pred)) -> str
+  (match p
+    ((PqsLt k) (cat "a < " (str k)))
+    ((PqsEq k) (cat "b = " (str k)))
+    (PqsMissing "a IS NULL")
+    ((PqsConj l r) (cat "(" (render l) ") AND (" (render r) ")"))
+    ((PqsDisj l r) (cat "(" (render l) ") OR (" (render r) ")"))
+    ((PqsNeg q) (cat "NOT (" (render q) ")"))))
+
+;; Evaluate the generated predicate against the pivot before consulting SQL.
+(def- truth ((p Pred) (a dbt/DbVal) (b dbt/DbVal)) -> Truth
+  (match p
+    ((PqsLt k) (match a ((dbt/DbInt n) (if (fx< n k) (PqsYes) (PqsNo))) (_ (PqsUnknown))))
+    ((PqsEq k) (match b ((dbt/DbInt n) (if (fx= n k) (PqsYes) (PqsNo))) (_ (PqsUnknown))))
+    (PqsMissing (match a (dbt/DbNull (PqsYes)) (_ (PqsNo))))
+    ((PqsConj l r)
+     (let ((x (truth l a b)) (y (truth r a b)))
+       (cond ((or (equal x (PqsNo)) (equal y (PqsNo))) (PqsNo))
+             ((and (equal x (PqsYes)) (equal y (PqsYes))) (PqsYes))
+             (t (PqsUnknown)))))
+    ((PqsDisj l r)
+     (let ((x (truth l a b)) (y (truth r a b)))
+       (cond ((or (equal x (PqsYes)) (equal y (PqsYes))) (PqsYes))
+             ((and (equal x (PqsNo)) (equal y (PqsNo))) (PqsNo))
+             (t (PqsUnknown)))))
+    ((PqsNeg q) (match (truth q a b) (PqsYes (PqsNo)) (PqsNo (PqsYes)) (PqsUnknown (PqsUnknown))))))
+
+;; An unexpected SQL error invalidates the oracle; include the full reproducer.
+(def- rows ((snap st/DbSnap) (sql str)) -> (list (list dbt/DbVal))
+  (match (sw/sql-win-query snap sql)
+    ((res/Ok r) (sc/sqlcompatresult-rows r))
+    ((res/Err e) (error (cat sql ": " (dbt/db-err-msg e))))))
+
+;; Count a partition using SQL aggregation rather than counting returned rows offline.
+(def- count-rows ((snap st/DbSnap) (from str)) -> i64
+  (let ((rs (rows snap (cat "SELECT COUNT(*)" from))))
+    (match rs
+      ((cons (cons (dbt/DbInt n) nil) nil) n)
+      (_ (error (cat "invalid COUNT(*) result: " from))))))
+
+;; Check each partition independently so a pair of compensating count errors cannot pass TLP.
+(def- model-counts ((snap st/DbSnap) (p Pred) (id i64) (yes i64) (no i64) (unknown i64))
+    -> (tuple i64 i64 i64)
+  (if (fx= id 0) (vec yes no unknown)
+    (match (st/db-snap-get snap 1 id)
+      ((res/Err e) (error (dbt/db-err-msg e)))
+      ((res/Ok r)
+       (let* ((cols (dbt/dbrow-vals r)) (next (fx- id 1)))
+         (match (truth p (at cols 1) (at cols 2))
+           (PqsYes (model-counts snap p next (fx+ yes 1) no unknown))
+           (PqsNo (model-counts snap p next yes (fx+ no 1) unknown))
+           (PqsUnknown (model-counts snap p next yes no (fx+ unknown 1)))))))))
+
+;; Run the three partitions and use the independently rectified predicate to recover the pivot.
+(def- check ((seed i64) (i i64)) -> bool !io
+  (let* ((name (cat "fuzz_" (str i)))
+         (uuid "0123456789abcdef")
+         (extra? (fx= (fxmod seed 2) 0))
+         (n (fx+ 7 (fxmod seed 11)))
+         (base (match (st/db-create-table (st/db-empty-snap uuid) (schema name extra?))
+                 ((res/Ok s) s)
+                 ((res/Err e) (error (dbt/db-err-msg e)))))
+         (snap (fill base seed 1 n extra?))
+         (pivot (fx+ 1 (fxmod (rng seed) n)))
+         (row (match (st/db-snap-get snap 1 pivot)
+                ((res/Ok r) r)
+                ((res/Err e) (error (dbt/db-err-msg e)))))
+         (cols (dbt/dbrow-vals row))
+         (p (predicate (rng (rng seed)) 3))
+         (sql (cat "(" (render p) ")"))
+         (from (cat " FROM " name))
+         (yes (count-rows snap (cat from " WHERE " sql)))
+         (no (count-rows snap (cat from " WHERE NOT " sql)))
+         (unknown (count-rows snap (cat from " WHERE " sql " IS NULL")))
+         (all (count-rows snap from))
+         (rectified (match (truth p (at cols 1) (at cols 2))
+                      (PqsYes sql) (PqsNo (cat "NOT " sql)) (PqsUnknown (cat sql " IS NULL"))))
+         (hit (rows snap (cat "SELECT *" from " WHERE id = " (str pivot)
+                          " AND (" rectified ")")))
+         (pk (dbt/DbInt pivot)) (a (at cols 1)) (b (at cols 2))
+         (pivot-cells (if extra? (list pk a b (at cols 3)) (list pk a b)))
+         (want (model-counts snap p n 0 0 0))
+         (got (vec yes no unknown))
+         (ok (and (fx= n all) (fx= all (fx+ yes (fx+ no unknown))) (equal want got)
+                  (equal hit (list pivot-cells)))))
+    (if ok t
+      (let ((_ (print (cat "[FAIL] case " (str i) " seed " (str seed) ": " sql
+                        "; expected partitions " (str want) ", got " (str got) "; pivot=" (str pivot))))) nil))))
+
+;; Keep going after a logic mismatch so the summary records all completed schedules.
+(def- checks ((seed i64) (i i64) (fails i64)) -> i64 !io
+  (if (fx>= i 520)
+    fails
+    (checks (rng seed) (fx+ i 1) (fx+ fails (if (check seed i) 0 1)))))
+
+;; Run 520 TLP and PQS trials (five SQL statements per trial).
+(def xa-cli-main () -> i64 !io
+  (let ((fails (checks 609601 0 0)))
+    (print (cat "W9 SQLancer: " (str (fx- 520 fails)) "/520 TLP+PQS cases passed (2600 queries)"))
+    (if (fx= fails 0) 0 1)))
