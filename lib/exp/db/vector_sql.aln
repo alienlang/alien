@@ -1,0 +1,696 @@
+;;; lib/exp/db/vector_sql.aln -- pgvector-compatible SQL helpers over DbSnap tables and attached vector indexes
+;;; 100% pure (--caps none --strict-types). Parses and formats pgvector literals ('[0.1, 0.2, ...]'), evaluates the
+;;; three pgvector distance operators (<-> Euclidean, <=> cosine distance, <#> negative inner product), parses
+;;; CREATE INDEX ... USING hnsw|flat|bq1 (col vector_l2_ops|vector_cosine_ops|vector_ip_ops) WITH (...) into an index
+;;; built over a table's vector column, and runs SELECT ... FROM t [WHERE ...] ORDER BY col <op> '[...]' LIMIT k with
+;;; an attached HnswIndex, FlatVecIndex or Bq1Index (exact scan fallback when no index serves the column, the operator
+;;; does not match the index metric, or a filtered index search yields fewer than k rows). A vector column holds either
+;;; a pgvector text literal (DbText) or packed little-endian f32 lanes (DbBytes).
+
+(module exp.db.vector_sql
+  (export
+    VecOp VecOpL2 VecOpCosine VecOpIP
+    vec-sql-parse-vector vec-sql-format-vector vec-sql-distance vec-sql-op-symbol vec-sql-row-vector
+    VecIndexSpec make-vecindexspec vecindexspec-p vecindexspec-name vecindexspec-table vecindexspec-column
+    vecindexspec-method vecindexspec-op vecindexspec-params vec-sql-index-param
+    VecAttached VecAttHnsw VecAttFlat VecAttBq1
+    VecBinding make-vecbinding vecbinding-p vecbinding-spec vecbinding-col vecbinding-dim vecbinding-index vecbinding-slots
+    VecQuery make-vecquery vecquery-p vecquery-table vecquery-items vecquery-column vecquery-op vecquery-qv
+    vecquery-limit vecquery-preds
+    VecResult make-vecresult vecresult-p vecresult-pk vecresult-dist vecresult-vals
+    vec-sql-parse-create-index vec-sql-parse-select vec-sql-build-index vec-sql-create-index vec-sql-execute
+    vec-sql-query)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.vector :as vec)
+  (import exp.db.vector_quant :as vq)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. pgvector literals and distance operators
+  ;; ---------------------------------------------------------------------------
+
+  ;; The three pgvector distance operators.
+  (data VecOp (VecOpL2) (VecOpCosine) (VecOpIP))
+
+  ;; SQL spelling of an operator.
+  (def vec-sql-op-symbol ((op VecOp)) -> str
+    (match op ((VecOpL2) "<->") ((VecOpCosine) "<=>") ((VecOpIP) "<#>")))
+
+  ;; Index metric that serves an operator.
+  (def- op-metric ((op VecOp)) -> vec/VecDist
+    (match op ((VecOpL2) (vec/VecDistL2)) ((VecOpCosine) (vec/VecDistCosine)) ((VecOpIP) (vec/VecDistIP))))
+
+  ;; True for ASCII space, tab, CR or LF.
+  (def- ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; Offset of the first non-space byte at or after i.
+  (def- skip-ws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (ws-p (byte s i))) (skip-ws s (fx+ i 1)) i))
+
+  ;; True for an ASCII digit.
+  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Offset after a run of digits from i.
+  (def- skip-digits ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (digit-p (byte s i))) (skip-digits s (fx+ i 1)) i))
+
+  ;; Digits of s from i accumulated onto acc, or nil on a non-digit, no digits or a value past 2^60 - 1.
+  (def- int-digits ((s str) (i i64) (acc i64) (seen bool)) -> (? i64)
+    (if (fx>= i (len s)) (if seen acc nil)
+      (let* ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5))) nil
+          (int-digits s (fx+ i 1) (fx+ (fx* acc 10) d) t)))))
+
+  ;; Strict SQL integer literal ([-]digits, |v| <= 2^60 - 1), or nil on any other syntax or overflow.
+  (def- int-lit ((s str)) -> (? i64)
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 45))
+      (let* ((v (int-digits s 1 0 nil))) (if (null v) nil (fx- 0 v)))
+      (int-digits s 0 0 nil)))
+
+  ;; End of a decimal number literal starting at i ([+-]digits[.digits][(e|E)[+-]digits]), or -1 when none starts here.
+  (def- number-end ((s str) (i i64)) -> i64
+    (let* ((n (len s))
+           (i0 (if (and (fx< i n) (or (fx= (byte s i) 45) (fx= (byte s i) 43))) (fx+ i 1) i))
+           (i1 (skip-digits s i0))
+           (i2 (if (and (fx< i1 n) (fx= (byte s i1) 46)) (skip-digits s (fx+ i1 1)) i1))
+           (mant (fx- (fx- i2 i0) (if (fx> i2 i1) 1 0))))
+      (cond
+        ((fx<= mant 0) -1)
+        ((and (fx< i2 n) (or (fx= (byte s i2) 101) (fx= (byte s i2) 69)))
+         (let* ((e0 (fx+ i2 1))
+                (e1 (if (and (fx< e0 n) (or (fx= (byte s e0) 45) (fx= (byte s e0) 43))) (fx+ e0 1) e0))
+                (e2 (skip-digits s e1)))
+           (if (fx> e2 e1) e2 -1)))
+        (t i2))))
+
+  ;; Parse the elements of a vector literal from offset i (after '['); acc holds the parsed lanes in reverse.
+  (def- vec-elems ((s str) (i i64) (acc (list f64)) (need bool)) -> (res/Result (list f64) str)
+    (let* ((j (skip-ws s i)))
+      (cond
+        ((fx>= j (len s)) (res/Err "vector literal: missing ]"))
+        ((and (fx= (byte s j) 93) (not need)) (res/Ok (reverse acc)))
+        (t
+         (let* ((e (number-end s j)))
+           (if (fx< e 0) (res/Err (cat "vector literal: bad number at offset " (str j)))
+             (let* ((x (f64 (sub s j e)))
+                    (k (skip-ws s e)))
+               (cond
+                 ((fx>= k (len s)) (res/Err "vector literal: missing ]"))
+                 ((fx= (byte s k) 44) (vec-elems s (fx+ k 1) (cons x acc) t))
+                 ((fx= (byte s k) 93) (res/Ok (reverse (cons x acc))))
+                 (t (res/Err (cat "vector literal: expected , or ] at offset " (str k))))))))))))
+
+  ;; s without leading and trailing ASCII whitespace.
+  (def- trim ((s str)) -> str
+    (let* ((i (skip-ws s 0)))
+      (sub s i (trim-end s (len s) i))))
+
+  ;; End offset after dropping trailing whitespace down to lo.
+  (def- trim-end ((s str) (e i64) (lo i64)) -> i64
+    (if (and (fx> e lo) (ws-p (byte s (fx- e 1)))) (trim-end s (fx- e 1) lo) e))
+
+  ;; Parse a pgvector literal "[1, 2.5, -3e-2]" (optionally single-quoted, surrounding spaces allowed) into an
+  ;; f32-vec; every lane must be a finite number and the literal must hold at least one lane.
+  (def vec-sql-parse-vector ((s0 str)) -> (res/Result f32-vec str)
+    (let* ((t0 (trim s0))
+           (s (if (and (fx>= (len t0) 2) (fx= (byte t0 0) 39) (fx= (byte t0 (fx- (len t0) 1)) 39)) (sub t0 1 (fx- (len t0) 1)) t0))
+           (i (skip-ws s 0)))
+      (if (or (fx>= i (len s)) (not (fx= (byte s i) 91))) (res/Err "vector literal: expected [")
+        (match (vec-elems s (fx+ i 1) nil nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok xs)
+           (cond
+             ((null xs) (res/Err "vector literal: empty vector"))
+             ((not (fx= (skip-ws s (fx+ (string-find s "]" i) 1)) (len s))) (res/Err "vector literal: trailing text"))
+             ((not (all-finite xs)) (res/Err "vector literal: non-finite lane"))
+             (t (res/Ok (f32-vec-from-list xs)))))))))
+
+  ;; True when every lane is a finite f64 within f32 range.
+  (def- all-finite ((xs (list f64))) -> bool
+    (cond ((null xs) t)
+          ((not (and (f64< (car xs) 3.4028234663852886e38) (f64> (car xs) -3.4028234663852886e38))) nil)
+          (t (all-finite (cdr xs)))))
+
+  ;; Format lanes i.. of v as comma-separated shortest decimals.
+  (def- fmt-lanes ((v f32-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (f32-vec-len v)) (reverse acc) (fmt-lanes v (fx+ i 1) (cons (f64->str (f32-vec-ref v i)) acc))))
+
+  ;; pgvector text form "[x1,x2,...]" of v.
+  (def vec-sql-format-vector ((v f32-vec)) -> str
+    (cat "[" (string-join (fmt-lanes v 0 nil) ",") "]"))
+
+  ;; pgvector distance: Euclidean (<->), cosine distance 1 - cos (<=>, 1 for a zero vector), negative dot (<#>).
+  (def vec-sql-distance ((op VecOp) (a f32-vec) (b f32-vec)) -> f64
+    (let* ((ab (f32-vec-dot a b)))
+      (match op
+        ((VecOpL2)
+         (let* ((d (f64- (f64+ (f32-vec-dot a a) (f32-vec-dot b b)) (f64* 2.0 ab))))
+           (f64sqrt (if (f64< d 0.0) 0.0 d))))
+        ((VecOpCosine)
+         (let* ((den (f64sqrt (f64* (f32-vec-dot a a) (f32-vec-dot b b)))))
+           (if (f64< den 1.0e-30) 1.0 (f64- 1.0 (f64/ ab den)))))
+        ((VecOpIP) (f64- 0.0 ab)))))
+
+  ;; Packed little-endian f32 lanes of a byte string (a whole number of lanes, at least one).
+  (def- bytes-vector ((bs str)) -> (? f32-vec)
+    (if (or (fx= (len bs) 0) (not (fx= (fxand (len bs) 3) 0))) nil (bytes-to-f32-vec bs 0 (fxshr (len bs) 2))))
+
+  ;; The vector held by column ci of row (nil for NULL, an out-of-range column or a malformed value).
+  (def vec-sql-row-vector ((row dbt/DbRow) (ci i64)) -> (? f32-vec)
+    (let* ((vals (dbt/dbrow-vals row)))
+      (if (or (fx< ci 0) (fx>= ci (len vals))) nil
+        (match (vec-ref vals ci)
+          ((dbt/DbText s) (match (vec-sql-parse-vector s) ((res/Ok v) v) ((res/Err _e) nil)))
+          ((dbt/DbBytes bs) (bytes-vector bs))
+          (_ nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. SQL tokens
+  ;; ---------------------------------------------------------------------------
+
+  ;; Token: kind 1 identifier/keyword (lowercased), 2 number, 3 single-quoted string, 4 operator/punctuation.
+  (struct Tk (kind i64) (text str))
+
+  ;; True for a byte that continues an identifier.
+  (def- ident-p ((c i64)) -> bool
+    (or (digit-p c) (fx= c 95) (let* ((u (fxand c 223))) (and (fx>= u 65) (fx<= u 90)))))
+
+  ;; Offset after the identifier bytes from i.
+  (def- ident-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (ident-p (byte s i))) (ident-end s (fx+ i 1)) i))
+
+  ;; Body end of a single-quoted string whose body starts at i ('' escapes), or -1 when unterminated.
+  (def- quote-end ((s str) (i i64)) -> i64
+    (let* ((k (bytes-find-byte s i 39)))
+      (cond ((fx< k 0) -1)
+            ((and (fx< (fx+ k 1) (len s)) (fx= (byte s (fx+ k 1)) 39)) (quote-end s (fx+ k 2)))
+            (t k))))
+
+  ;; Multi-byte operator at i (longest match first), or "".
+  (def- op-at ((s str) (i i64)) -> str
+    (cond
+      ((string-eq-at s i "<->") "<->")
+      ((string-eq-at s i "<=>") "<=>")
+      ((string-eq-at s i "<#>") "<#>")
+      ((string-eq-at s i "<=") "<=")
+      ((string-eq-at s i ">=") ">=")
+      ((string-eq-at s i "<>") "!=")
+      ((string-eq-at s i "!=") "!=")
+      ((string-eq-at s i "::") "::")
+      (t "")))
+
+  ;; Tokens of s from offset i (reversed in acc), or the first lexing error.
+  (def- lex ((s str) (i0 i64) (acc (list Tk))) -> (res/Result (vec Tk) str)
+    (let* ((i (skip-ws s i0)))
+      (if (fx>= i (len s)) (res/Ok (apply vec (reverse acc)))
+        (let* ((c (byte s i))
+               (op (op-at s i)))
+          (cond
+            ((not (equal op "")) (lex s (fx+ i (len op)) (cons (make-tk 4 op) acc)))
+            ((fx= c 39)
+             (let* ((e (quote-end s (fx+ i 1))))
+               (if (fx< e 0) (res/Err "sql: unterminated string")
+                 (lex s (fx+ e 1) (cons (make-tk 3 (string-join (split-on (sub s (fx+ i 1) e) "''" 0 nil) "'")) acc)))))
+            ((or (digit-p c) (and (fx= c 45) (fx< (fx+ i 1) (len s)) (or (digit-p (byte s (fx+ i 1))) (fx= (byte s (fx+ i 1)) 46))))
+             (let* ((e (number-end s i)))
+               (if (fx< e 0) (res/Err "sql: bad number") (lex s e (cons (make-tk 2 (sub s i e)) acc)))))
+            ((ident-p c) (lex s (ident-end s i) (cons (make-tk 1 (string-downcase (sub s i (ident-end s i)))) acc)))
+            ((fx> (string-find "(),*;=<>.+-" (sub s i (fx+ i 1)) 0) -1) (lex s (fx+ i 1) (cons (make-tk 4 (sub s i (fx+ i 1))) acc)))
+            (t (res/Err (cat "sql: unexpected character at offset " (str i)))))))))
+
+  ;; Split s on sep from offset i into a list of pieces (reversed in acc until the end).
+  (def- split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
+    (let* ((k (string-find s sep i)))
+      (if (fx< k 0) (reverse (cons (sub s i (len s)) acc)) (split-on s sep (fx+ k (len sep)) (cons (sub s i k) acc)))))
+
+  ;; Token i (an end token past the input).
+  (def- tk-at ((ts (vec Tk)) (i i64)) -> Tk
+    (if (fx< i (len ts)) (vec-ref ts i) (make-tk 0 "")))
+
+  ;; True when token i is keyword/operator w.
+  (def- is ((ts (vec Tk)) (i i64) (w str)) -> bool
+    (let* ((t1 (tk-at ts i))) (and (or (fx= (tk-kind t1) 1) (fx= (tk-kind t1) 4)) (equal (tk-text t1) w))))
+
+  ;; Offset after keyword w at i, or the parse error.
+  (def- expect ((ts (vec Tk)) (i i64) (w str)) -> (res/Result i64 str)
+    (if (is ts i w) (res/Ok (fx+ i 1)) (res/Err (cat "sql: expected " w " near token " (str i)))))
+
+  ;; Identifier token i, or "" when token i is not an identifier.
+  (def- ident ((ts (vec Tk)) (i i64)) -> str
+    (if (fx= (tk-kind (tk-at ts i)) 1) (tk-text (tk-at ts i)) ""))
+
+  ;; Operator of token i (nil when it is not a distance operator).
+  (def- op-of ((ts (vec Tk)) (i i64)) -> (? VecOp)
+    (cond ((is ts i "<->") (VecOpL2)) ((is ts i "<=>") (VecOpCosine)) ((is ts i "<#>") (VecOpIP)) (t nil)))
+
+  ;; Offset after an optional ::vector / ::vector(n) cast at i.
+  (def- skip-cast ((ts (vec Tk)) (i i64)) -> i64
+    (cond
+      ((not (is ts i "::")) i)
+      ((and (is ts (fx+ i 2) "(") (is ts (fx+ i 4) ")")) (fx+ i 5))
+      (t (fx+ i 2))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. CREATE INDEX
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed CREATE INDEX: method "hnsw", "flat" (also "ivfflat", built exact) or "bq1"; op from the operator class;
+  ;; params from WITH (key = value, ...): m, ef_construction, ef_search (hnsw), lists, probes, oversample (bq1).
+  (struct VecIndexSpec (name str) (table str) (column str) (method str) (op VecOp) (params (map str i64)))
+
+  ;; Parameter key of spec (its default when WITH did not set it).
+  (def vec-sql-index-param ((sp VecIndexSpec) (key str)) -> i64
+    (let* ((v (get (vecindexspec-params sp) key)))
+      (if (null v)
+        (cond ((equal key "m") 16) ((equal key "ef_construction") 64) ((equal key "ef_search") 40) ((equal key "lists") 1)
+              ((equal key "probes") 1) ((equal key "oversample") 8) (t 0))
+        v)))
+
+  ;; Operator served by a pgvector operator class (nil when unknown).
+  (def- opclass-op ((w str)) -> (? VecOp)
+    (cond ((or (equal w "vector_l2_ops") (equal w "")) (VecOpL2))
+          ((equal w "vector_cosine_ops") (VecOpCosine))
+          ((equal w "vector_ip_ops") (VecOpIP))
+          (t nil)))
+
+  ;; Parse WITH (key = value, ...) parameters from token i into spec (unknown keys are rejected).
+  (def- with-params ((ts (vec Tk)) (i i64) (sp VecIndexSpec)) -> (res/Result (pair VecIndexSpec i64) str)
+    (let* ((k (ident ts i))
+           (vt (tk-at ts (fx+ i 2))))
+      (cond
+        ((not (and (is ts (fx+ i 1) "=") (fx= (tk-kind vt) 2))) (res/Err "sql: expected key = number in WITH"))
+        (t
+         (let* ((vo (int-lit (tk-text vt)))
+                (v (if (null vo) 0 vo))
+                (s2 (if (fx< (string-find " m ef_construction ef_search lists probes oversample " (cat " " k " ") 0) 0) nil
+                      (make-vecindexspec (vecindexspec-name sp) (vecindexspec-table sp) (vecindexspec-column sp) (vecindexspec-method sp)
+                        (vecindexspec-op sp) (put (vecindexspec-params sp) k v)))))
+           (cond
+             ((null s2) (res/Err (cat "sql: unknown index parameter " k)))
+             ((null vo) (res/Err (cat "sql: index parameter is not an integer: " k)))
+             ((or (fx< v 1) (fx> v 4096)) (res/Err (cat "sql: index parameter out of range: " k)))
+             ((is ts (fx+ i 3) ",") (with-params ts (fx+ i 4) s2))
+             ((is ts (fx+ i 3) ")") (res/Ok (cons s2 (fx+ i 4))))
+             (t (res/Err "sql: expected , or ) in WITH"))))))))
+
+  ;; Parse CREATE INDEX [IF NOT EXISTS] [name] ON table USING method (column [opclass]) [WITH (...)] [;].
+  (def vec-sql-parse-create-index ((sql str)) -> (res/Result VecIndexSpec str)
+    (match (lex sql 0 nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ts)
+        (let* ((i0 (if (and (is ts 2 "if") (is ts 3 "not") (is ts 4 "exists")) 5 2))
+               (named (not (is ts i0 "on")))
+               (name (if named (ident ts i0) ""))
+               (i1 (if named (fx+ i0 1) i0))
+               (tbl (ident ts (fx+ i1 1)))
+               (meth (ident ts (fx+ i1 3)))
+               (col (ident ts (fx+ i1 5)))
+               (ocw (ident ts (fx+ i1 6)))
+               (close (if (equal ocw "") (fx+ i1 6) (fx+ i1 7)))
+               (op (opclass-op ocw)))
+          (cond
+            ((not (and (is ts 0 "create") (is ts 1 "index") (is ts i1 "on") (is ts (fx+ i1 2) "using") (is ts (fx+ i1 4) "(")
+                       (is ts close ")") (not (equal tbl "")) (not (equal col ""))))
+             (res/Err "sql: expected CREATE INDEX [name] ON table USING method (column [opclass])"))
+            ((not (or (equal meth "hnsw") (equal meth "flat") (equal meth "ivfflat") (equal meth "bq1")))
+             (res/Err (cat "sql: unsupported index method " meth)))
+            ((null op) (res/Err (cat "sql: unsupported operator class " ocw)))
+            (t
+             (let* ((sp (make-vecindexspec (if named name (cat tbl "_" col "_idx")) tbl col (if (equal meth "ivfflat") "flat" meth) op (map))))
+               (cond
+                 ((not (is ts (fx+ close 1) "with"))
+                  (finish-stmt ts (fx+ close 1) sp))
+                 ((not (is ts (fx+ close 2) "("))
+                  (res/Err "sql: expected ( after WITH"))
+                 (t
+                  (match (with-params ts (fx+ close 3) sp)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr) (finish-stmt ts (cdr pr) (car pr)))))))))))))
+
+  ;; spec when tokens i.. are only an optional trailing semicolon.
+  (def- finish-stmt ((ts (vec Tk)) (i i64) (sp VecIndexSpec)) -> (res/Result VecIndexSpec str)
+    (if (or (fx>= i (len ts)) (and (is ts i ";") (fx= (fx+ i 1) (len ts)))) (res/Ok sp) (res/Err "sql: trailing tokens")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Index bindings over a table's vector column
+  ;; ---------------------------------------------------------------------------
+
+  ;; An index attached to a vector column.
+  (data VecAttached
+    (VecAttHnsw (ix vec/HnswIndex))
+    (VecAttFlat (ix vec/FlatVecIndex))
+    (VecAttBq1 (ix vq/Bq1Index)))
+
+  ;; A built index: its spec, the column position, the vector dimension, the index and (HNSW) the slot -> primary key map.
+  (struct VecBinding (spec VecIndexSpec) (col i64) (dim i64) (index VecAttached) (slots i64-vec))
+
+  ;; Position of column name in a column list from i (-1 when absent).
+  (def- col-index ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+    (cond ((null cols) -1)
+          ((equal (string-downcase (dbt/coldef-name (car cols))) name) i)
+          (t (col-index (cdr cols) name (fx+ i 1)))))
+
+  ;; The (pk . vector) pairs of rows whose column ci holds a vector of dimension dim (dim 0 adopts the first one).
+  (def- vec-rows ((rows (list dbt/DbRow)) (ci i64) (dim i64) (acc (list (pair i64 f32-vec)))) -> (list (pair i64 f32-vec))
+    (if (null rows) (reverse acc)
+      (let* ((v (vec-sql-row-vector (car rows) ci)))
+        (if (or (null v) (and (fx> dim 0) (not (fx= (f32-vec-len v) dim))))
+          (vec-rows (cdr rows) ci dim acc)
+          (vec-rows (cdr rows) ci (f32-vec-len v) (cons (cons (dbt/dbrow-pk (car rows)) v) acc))))))
+
+  ;; The vectors of (pk . vector) pairs, in order.
+  (def- pair-vecs ((prs (list (pair i64 f32-vec)))) -> (list f32-vec)
+    (if (null prs) nil (cons (cdr (car prs)) (pair-vecs (cdr prs)))))
+
+  ;; The keys of (key . value) pairs, in order.
+  (def- (hit-ids a) ((xs (list (pair i64 a)))) -> (list i64)
+    (if (null xs) nil (cons (car (car xs)) (hit-ids (cdr xs)))))
+
+  ;; Primary keys of HNSW slot hits, in order.
+  (def- slot-pks ((slots i64-vec) (xs (list (pair i64 f64)))) -> (list i64)
+    (if (null xs) nil (cons (i64-vec-ref slots (car (car xs))) (slot-pks slots (cdr xs)))))
+
+  ;; Build the index a spec describes over the vector column of its table in snap.
+  (def vec-sql-build-index ((snap st/DbSnap) (sp VecIndexSpec)) -> (res/Result VecBinding str)
+    (match (st/db-table-by-name snap (vecindexspec-table sp))
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok td)
+       (let* ((sch (st/tabledata-schema td))
+              (ci (col-index (dbt/tableschema-cols sch) (vecindexspec-column sp) 0)))
+         (if (fx< ci 0) (res/Err (cat "sql: no column " (vecindexspec-column sp)))
+           (let* ((prs (vec-rows (st/db-snap-all-rows snap (dbt/tableschema-id sch)) ci 0 nil))
+                  (vs (apply vec (pair-vecs prs)))
+                  (pks (i64-vec-from-list (hit-ids prs)))
+                  (dim (if (null prs) 1 (f32-vec-len (cdr (car prs)))))
+                  (mt (op-metric (vecindexspec-op sp)))
+                  (meth (vecindexspec-method sp)))
+             (res/Ok (make-vecbinding sp ci dim
+                       (cond
+                         ((equal meth "hnsw") (VecAttHnsw (vec/hnsw-build-batch mt dim (vec-sql-index-param sp "m") (vec-sql-index-param sp "ef_construction") vs)))
+                         ((equal meth "bq1") (VecAttBq1 (vq/bq1-build mt dim pks vs (vec-sql-index-param sp "lists") (vec-sql-index-param sp "probes")
+                                                       (vec-sql-index-param sp "oversample"))))
+                         (t (VecAttFlat (vec/flat-vec-build mt dim pks vs))))
+                       pks))))))))
+
+  ;; Parse and build a CREATE INDEX statement.
+  (def vec-sql-create-index ((snap st/DbSnap) (sql str)) -> (res/Result VecBinding str)
+    (match (vec-sql-parse-create-index sql)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp) (vec-sql-build-index snap sp))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. SELECT ... ORDER BY col <op> '[...]' LIMIT k
+  ;; ---------------------------------------------------------------------------
+
+  ;; WHERE conjunct: column, comparison ("=", "!=", "<", "<=", ">", ">=", "is null", "is not null") and literal.
+  (struct Pred (col str) (cmp str) (lit dbt/DbVal))
+
+  ;; Select item: a column name (expr nil) or a distance expression column <op> literal with its output name.
+  (struct Item (name str) (col str) (op (? VecOp)) (qv (? f32-vec)))
+
+  ;; Parsed vector query.
+  (struct VecQuery
+    (table str) (items (list Item)) (column str) (op VecOp) (qv f32-vec) (limit i64) (preds (list Pred)))
+
+  ;; One result row: primary key, ORDER BY distance and the projected values.
+  (struct VecResult (pk i64) (dist f64) (vals (list dbt/DbVal)))
+
+  ;; Literal token i as a DbVal (nil when token i is not a literal).
+  (def- literal ((ts (vec Tk)) (i i64)) -> (? dbt/DbVal)
+    (let* ((t1 (tk-at ts i)))
+      (cond
+        ((fx= (tk-kind t1) 3) (dbt/DbText (tk-text t1)))
+        ((fx= (tk-kind t1) 2)
+         (if (or (fx>= (string-find (tk-text t1) "." 0) 0) (fx>= (string-find (tk-text t1) "e" 0) 0)
+                 (fx>= (string-find (tk-text t1) "E" 0) 0))
+           (dbt/DbReal (f64 (tk-text t1)))
+           (let* ((v (int-lit (tk-text t1)))) (if (null v) nil (dbt/DbInt v)))))
+        ((is ts i "true") (dbt/DbBool t))
+        ((is ts i "false") (dbt/DbBool nil))
+        ((is ts i "null") (dbt/DbNull))
+        (t nil))))
+
+  ;; Vector literal at token i (a string token, optionally cast), as (vector . next offset).
+  (def- vec-lit ((ts (vec Tk)) (i i64)) -> (res/Result (pair f32-vec i64) str)
+    (if (not (fx= (tk-kind (tk-at ts i)) 3)) (res/Err "sql: expected a vector literal")
+      (match (vec-sql-parse-vector (tk-text (tk-at ts i)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (res/Ok (cons v (skip-cast ts (fx+ i 1))))))))
+
+  ;; Select items from token i up to FROM (reversed in acc).
+  (def- items ((ts (vec Tk)) (i i64) (acc (list Item))) -> (res/Result (pair (list Item) i64) str)
+    (let* ((c (ident ts i))
+           (op (op-of ts (fx+ i 1))))
+      (cond
+        ((is ts i "*") (items-next ts (fx+ i 1) (cons (make-item "*" "*" nil nil) acc)))
+        ((equal c "") (res/Err "sql: expected a column in the select list"))
+        ((null op) (items-next ts (fx+ i 1) (cons (make-item c c nil nil) acc)))
+        (t
+         (match (vec-lit ts (fx+ i 2))
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((j (cdr pr))
+                   (as-name (if (is ts j "as") (ident ts (fx+ j 1)) ""))
+                   (j2 (if (is ts j "as") (fx+ j 2) j)))
+              (items-next ts j2 (cons (make-item (if (equal as-name "") "distance" as-name) c op (car pr)) acc)))))))))
+
+  ;; Continue a select list after an item at token i.
+  (def- items-next ((ts (vec Tk)) (i i64) (acc (list Item))) -> (res/Result (pair (list Item) i64) str)
+    (if (is ts i ",") (items ts (fx+ i 1) acc) (res/Ok (cons (reverse acc) i))))
+
+  ;; WHERE conjuncts from token i (reversed in acc).
+  (def- preds ((ts (vec Tk)) (i i64) (acc (list Pred))) -> (res/Result (pair (list Pred) i64) str)
+    (let* ((c (ident ts i)))
+      (cond
+        ((equal c "") (res/Err "sql: expected a column in WHERE"))
+        ((and (is ts (fx+ i 1) "is") (is ts (fx+ i 2) "null")) (preds-next ts (fx+ i 3) (cons (make-pred c "is null" (dbt/DbNull)) acc)))
+        ((and (is ts (fx+ i 1) "is") (is ts (fx+ i 2) "not") (is ts (fx+ i 3) "null"))
+         (preds-next ts (fx+ i 4) (cons (make-pred c "is not null" (dbt/DbNull)) acc)))
+        (t
+         (let* ((cmp (tk-text (tk-at ts (fx+ i 1))))
+                (lit (literal ts (fx+ i 2))))
+           (cond
+             ((not (and (fx= (tk-kind (tk-at ts (fx+ i 1))) 4) (fx>= (string-find " = != < <= > >= " (cat " " cmp " ") 0) 0)))
+              (res/Err "sql: expected a comparison in WHERE"))
+             ((null lit) (res/Err "sql: expected a literal in WHERE"))
+             (t (preds-next ts (fx+ i 3) (cons (make-pred c cmp lit) acc)))))))))
+
+  ;; Continue WHERE after a conjunct at token i.
+  (def- preds-next ((ts (vec Tk)) (i i64) (acc (list Pred))) -> (res/Result (pair (list Pred) i64) str)
+    (if (is ts i "and") (preds ts (fx+ i 1) acc) (res/Ok (cons (reverse acc) i))))
+
+  ;; Parse SELECT items FROM table [WHERE p AND ...] ORDER BY column <op> '[...]' [ASC] LIMIT k [;].
+  (def vec-sql-parse-select ((sql str)) -> (res/Result VecQuery str)
+    (match (lex sql 0 nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ts)
+        (if (not (is ts 0 "select"))
+          (res/Err "sql: expected SELECT")
+          (match (items ts 1 nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ip)
+              (let* ((i (cdr ip))
+                     (tbl (ident ts (fx+ i 1))))
+                (cond
+                  ((or (not (is ts i "from")) (equal tbl ""))
+                   (res/Err "sql: expected FROM table"))
+                  ((is ts (fx+ i 2) "where")
+                   (match (preds ts (fx+ i 3) nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pp) (order-limit ts (cdr pp) tbl (car ip) (car pp)))))
+                  (t (order-limit ts (fx+ i 2) tbl (car ip) nil))))))))))
+
+  ;; ORDER BY column <op> literal [ASC] LIMIT k [;] from token i.
+  (def- order-limit ((ts (vec Tk)) (i i64) (tbl str) (its (list Item)) (ps (list Pred))) -> (res/Result VecQuery str)
+    (let* ((col (ident ts (fx+ i 2)))
+           (op (op-of ts (fx+ i 3))))
+      (if (or (not (and (is ts i "order") (is ts (fx+ i 1) "by"))) (equal col "") (null op))
+        (res/Err "sql: expected ORDER BY column <-> | <=> | <#> vector")
+        (match (vec-lit ts (fx+ i 4))
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (let* ((j0 (cdr pr))
+                  (j (if (is ts j0 "asc") (fx+ j0 1) j0))
+                  (lt (tk-at ts (fx+ j 1)))
+                  (lo (int-lit (tk-text lt)))
+                  (lv (if (null lo) -1 lo)))
+             (cond
+               ((not (and (is ts j "limit") (fx= (tk-kind lt) 2) (not (null lo)))) (res/Err "sql: expected LIMIT k"))
+               ((or (fx< lv 0) (fx> lv 100000)) (res/Err "sql: LIMIT out of range"))
+               ((not (or (fx>= (fx+ j 2) (len ts)) (and (is ts (fx+ j 2) ";") (fx= (fx+ j 3) (len ts))))) (res/Err "sql: trailing tokens"))
+               (t (res/Ok (make-vecquery tbl its col op (car pr) lv ps))))))))))
+
+  ;; True when value v satisfies comparison cmp against literal lit (SQL NULL compares false).
+  (def- cmp-ok ((v dbt/DbVal) (cmp str) (lit dbt/DbVal)) -> bool
+    (let* ((isnull (fx= (dbt/dbval-type-tag v) 0)))
+      (cond
+        ((equal cmp "is null") isnull)
+        ((equal cmp "is not null") (not isnull))
+        ((or isnull (fx= (dbt/dbval-type-tag lit) 0)) nil)
+        (t
+         (let* ((c (num-compare v lit)))
+           (cond ((equal cmp "=") (fx= c 0)) ((equal cmp "!=") (not (fx= c 0))) ((equal cmp "<") (fx< c 0))
+                 ((equal cmp "<=") (fx<= c 0)) ((equal cmp ">") (fx> c 0)) (t (fx>= c 0))))))))
+
+  ;; Three-way comparison treating integers and reals as one numeric domain, else the DbVal order.
+  (def- num-compare ((a dbt/DbVal) (b dbt/DbVal)) -> i64
+    (match a
+      ((dbt/DbInt x) (match b ((dbt/DbReal y) (fcmp (f64 x) y)) (_ (dbt/dbval-compare a b))))
+      ((dbt/DbReal x) (match b ((dbt/DbInt y) (fcmp x (f64 y))) (_ (dbt/dbval-compare a b))))
+      (_ (dbt/dbval-compare a b))))
+
+  ;; Three-way f64 comparison.
+  (def- fcmp ((x f64) (y f64)) -> i64 (cond ((f64< x y) -1) ((f64> x y) 1) (t 0)))
+
+  ;; True when row satisfies every conjunct (columns resolved by name in cols; an unknown column fails).
+  (def- row-ok ((row dbt/DbRow) (cols (list dbt/ColDef)) (ps (list Pred))) -> bool
+    (if (null ps) t
+      (let* ((ci (col-index cols (pred-col (car ps)) 0)))
+        (and (fx>= ci 0) (fx< ci (len (dbt/dbrow-vals row)))
+             (cmp-ok (vec-ref (dbt/dbrow-vals row) ci) (pred-cmp (car ps)) (pred-lit (car ps)))
+             (row-ok row cols (cdr ps))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Projected values of row for the select items (* expands to every column; a distance item adds its distance).
+  (def- project ((row dbt/DbRow) (cols (list dbt/ColDef)) (its (list Item)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null its) (reverse acc)
+      (let* ((it (car its)))
+        (cond
+          ((equal (item-col it) "*") (project row cols (cdr its) (rev-onto (vec->list (dbt/dbrow-vals row) 0) acc)))
+          ((not (null (item-op it)))
+           (let* ((v (vec-sql-row-vector row (col-index cols (item-col it) 0)))
+                  (q (item-qv it))
+                  (o (item-op it)))
+             (project row cols (cdr its)
+               (cons (if (or (null v) (null q) (null o) (not (fx= (f32-vec-len v) (f32-vec-len q)))) (dbt/DbNull)
+                       (dbt/DbReal (vec-sql-distance o v q)))
+                     acc))))
+          (t
+           (let* ((ci (col-index cols (item-col it) 0)))
+             (project row cols (cdr its)
+               (cons (if (and (fx>= ci 0) (fx< ci (len (dbt/dbrow-vals row)))) (vec-ref (dbt/dbrow-vals row) ci) (dbt/DbNull)) acc))))))))
+
+  ;; Elements i.. of a value vector as a list.
+  (def- vec->list ((v (vec dbt/DbVal)) (i i64)) -> (list dbt/DbVal)
+    (if (fx>= i (len v)) nil (cons (vec-ref v i) (vec->list v (fx+ i 1)))))
+
+  ;; xs reversed onto acc.
+  (def- rev-onto ((xs (list dbt/DbVal)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Candidate (pk . distance) of a row: its exact distance to q under op, or nil when it has no comparable vector or
+  ;; fails the WHERE conjuncts.
+  (def- candidate ((row dbt/DbRow) (cols (list dbt/ColDef)) (ci i64) (q VecQuery)) -> (? (pair i64 f64))
+    (let* ((v (vec-sql-row-vector row ci)))
+      (if (or (null v) (not (fx= (f32-vec-len v) (f32-vec-len (vecquery-qv q)))) (not (row-ok row cols (vecquery-preds q)))) nil
+        (cons (dbt/dbrow-pk row) (vec-sql-distance (vecquery-op q) v (vecquery-qv q))))))
+
+  ;; Best LIMIT exact candidates of the given rows, ascending by (distance, pk) (O(rows * LIMIT)).
+  (def- scan-rows ((rows (list dbt/DbRow)) (cols (list dbt/ColDef)) (ci i64) (q VecQuery) (acc (list (pair i64 f64))))
+      -> (list (pair i64 f64))
+    (if (null rows) acc
+      (let* ((c (candidate (car rows) cols ci q)))
+        (scan-rows (cdr rows) cols ci q (if (null c) acc (take (ins c acc) (vecquery-limit q)))))))
+
+  ;; Best LIMIT exact candidates of the rows with the given primary keys (missing rows are skipped), ascending.
+  (def- scan-pks ((rows (map i64 dbt/DbRow)) (pks (list i64)) (cols (list dbt/ColDef)) (ci i64) (q VecQuery)
+                  (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null pks) acc
+      (let* ((row (get rows (car pks)))
+             (c (if (null row) nil (candidate row cols ci q))))
+        (scan-pks rows (cdr pks) cols ci q (if (null c) acc (take (ins c acc) (vecquery-limit q)))))))
+
+  ;; Insert candidate c into the ascending (distance, pk) list xs.
+  (def- ins ((c (pair i64 f64)) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond ((null xs) (list c))
+          ((or (f64< (cdr c) (cdr (car xs))) (and (not (f64> (cdr c) (cdr (car xs)))) (fx< (car c) (car (car xs))))) (cons c xs))
+          (t (cons (car xs) (ins c (cdr xs))))))
+
+  ;; First k elements of xs.
+  (def- take ((xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
+    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take (cdr xs) (fx- k 1)))))
+
+  ;; Binding serving table/column/op (its metric matches the operator and its dimension the query's), or nil.
+  (def- find-binding ((bs (list VecBinding)) (q VecQuery)) -> (? VecBinding)
+    (cond
+      ((null bs) nil)
+      ((let* ((sp (vecbinding-spec (car bs))))
+         (and (equal (vecindexspec-table sp) (vecquery-table q)) (equal (vecindexspec-column sp) (vecquery-column q))
+              (equal (vec-sql-op-symbol (vecindexspec-op sp)) (vec-sql-op-symbol (vecquery-op q)))
+              (fx= (vecbinding-dim (car bs)) (f32-vec-len (vecquery-qv q)))))
+       (car bs))
+      (t (find-binding (cdr bs) q))))
+
+  ;; Primary keys proposed by an index for q: k results, widened for WHERE filters (a filtered flat index proposes none,
+  ;; since the exact scan is the same work).
+  (def- index-pks ((b VecBinding) (q VecQuery) (rows (map i64 dbt/DbRow)) (cols (list dbt/ColDef))) -> (list i64)
+    (let* ((k (imax 1 (vecquery-limit q)))
+           (sp (vecbinding-spec b))
+           (filtered (not (null (vecquery-preds q))))
+           (qv (vecquery-qv q)))
+      (match (vecbinding-index b)
+        ((VecAttHnsw ix)
+         (let* ((slots (vecbinding-slots b))
+                (ef (imax k (vec-sql-index-param sp "ef_search"))))
+           (slot-pks slots
+             (if filtered
+               (vec/hnsw-search-filtered ix qv k ef
+                 (lambda ((u i64)) -> bool
+                   (let* ((row (get rows (i64-vec-ref slots u))))
+                     (and (not (null row)) (row-ok row cols (vecquery-preds q))))))
+               (vec/hnsw-search ix qv k ef)))))
+        ((VecAttFlat ix) (if filtered nil (hit-ids (vec/flat-vec-search ix qv k))))
+        ((VecAttBq1 ix) (hit-ids (vq/bq1-search ix qv (if filtered (imin (vq/bq1-count ix) (fx* k 10)) k)))))))
+
+  ;; Larger of two i64 values.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Smaller of two i64 values.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Result rows for the top candidates.
+  (def- results ((cs (list (pair i64 f64))) (rows (map i64 dbt/DbRow)) (cols (list dbt/ColDef)) (its (list Item))
+                 (acc (list VecResult))) -> (list VecResult)
+    (if (null cs) (reverse acc)
+      (let* ((row (get rows (car (car cs)))))
+        (results (cdr cs) rows cols its
+          (if (null row) acc (cons (make-vecresult (car (car cs)) (cdr (car cs)) (project row cols its nil)) acc))))))
+
+  ;; Run a parsed query over snap: index candidates (rescored exactly with the query operator) when a binding serves the
+  ;; column and operator, falling back to an exact scan when there is none or it yields fewer than LIMIT rows.
+  (def vec-sql-execute ((snap st/DbSnap) (bs (list VecBinding)) (q VecQuery)) -> (res/Result (list VecResult) str)
+    (match (st/db-table-by-name snap (vecquery-table q))
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok td)
+       (let* ((sch (st/tabledata-schema td))
+              (cols (dbt/tableschema-cols sch))
+              (ci (col-index cols (vecquery-column q) 0))
+              (rows (st/tabledata-rows td))
+              (k (vecquery-limit q))
+              (b (find-binding bs q)))
+         (cond
+           ((fx< ci 0) (res/Err (cat "sql: no column " (vecquery-column q))))
+           ((not (bad-items cols (vecquery-items q))) (res/Err "sql: unknown column in the select list"))
+           ((fx= k 0) (res/Ok nil))
+           (t
+            (let* ((via (if (null b) nil (scan-pks rows (index-pks b q rows cols) cols ci q nil)))
+                   (top (if (fx>= (length via) k) via
+                          (scan-rows (st/db-snap-all-rows snap (dbt/tableschema-id sch)) cols ci q nil))))
+              (res/Ok (results top rows cols (vecquery-items q) nil)))))))))
+
+  ;; True when every named select item resolves to a column.
+  (def- bad-items ((cols (list dbt/ColDef)) (its (list Item))) -> bool
+    (cond ((null its) t)
+          ((and (not (equal (item-col (car its)) "*")) (fx< (col-index cols (item-col (car its)) 0) 0)) nil)
+          (t (bad-items cols (cdr its)))))
+
+  ;; Parse and run a vector SELECT.
+  (def vec-sql-query ((snap st/DbSnap) (bs (list VecBinding)) (sql str)) -> (res/Result (list VecResult) str)
+    (match (vec-sql-parse-select sql)
+      ((res/Err e) (res/Err e))
+      ((res/Ok q) (vec-sql-execute snap bs q)))))

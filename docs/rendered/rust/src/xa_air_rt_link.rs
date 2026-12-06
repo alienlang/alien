@@ -606,6 +606,9 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["f64_beam_sort", 3],
         vec!["f32_vec_rng_select", 10],
         vec!["f32_beam_step", 10],
+        vec!["f32_beam_search", 10],
+        vec!["u8_vec_hamming_rows", 6],
+        vec!["u8_vec_adc_rows", 6],
         vec!["uring_probe", 0],
         vec!["uring_batch_pwrite_sync", 4],
         vec!["uring_batch_pread_u8", 3],
@@ -654,7 +657,13 @@ pub fn xa_air_rt_simd_fact(rtn: Val) -> Val {
         al_truthy(&(string_eq_at(rtn, 0, "rt_b_f64_beam_"))) ||
         al_truthy(&(string_eq_at(rtn, 0, "rt_fbip_f64_beam_"))) ||
         (rtn == "rt_b_f32_beam_step") ||
-        (rtn == "rt_fbip_f32_beam_step")) {
+        (rtn == "rt_fbip_f32_beam_step") ||
+        (rtn == "rt_b_f32_beam_search") ||
+        (rtn == "rt_fbip_f32_beam_search") ||
+        (rtn == "rt_b_u8_vec_hamming_rows") ||
+        (rtn == "rt_fbip_u8_vec_hamming_rows") ||
+        (rtn == "rt_b_u8_vec_adc_rows") ||
+        (rtn == "rt_fbip_u8_vec_adc_rows")) {
         vec!["kind", "f64-vec"]
     } else {
         None

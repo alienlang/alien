@@ -790,12 +790,15 @@ function xaAirLRoUpdIdx(bn, argc) {
     return 7n;
   } else if (((argc === 7n) && al_equal(bn, "f32-vec-dot-rows"))) {
     return 6n;
+  } else if (((argc === 6n) && (al_equal(bn, "u8-vec-hamming-rows") || al_equal(bn, "u8-vec-adc-rows")))) {
+    return 5n;
   } else if ((((argc === 4n) && al_equal(bn, "f64-beam-reset")) ||
     ((argc === 7n) && al_equal(bn, "f64-beam-merge")) ||
     ((argc === 2n) && al_equal(bn, "f64-beam-pop")) ||
     ((argc === 3n) && al_equal(bn, "f64-beam-sort")) ||
     ((argc === 10n) && al_equal(bn, "f32-vec-rng-select")) ||
-    ((argc === 10n) && al_equal(bn, "f32-beam-step")))) {
+    ((argc === 10n) && al_equal(bn, "f32-beam-step")) ||
+    ((argc === 10n) && al_equal(bn, "f32-beam-search")))) {
     return 0n;
   } else {
     return -1n;

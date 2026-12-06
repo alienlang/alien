@@ -568,6 +568,9 @@ xa_air_rt_bclo_table() ->
             ["f64_beam_sort", 3],
             ["f32_vec_rng_select", 10],
             ["f32_beam_step", 10],
+            ["f32_beam_search", 10],
+            ["u8_vec_hamming_rows", 6],
+            ["u8_vec_adc_rows", 6],
             ["uring_probe", 0],
             ["uring_batch_pwrite_sync", 4],
             ["uring_batch_pread_u8", 3],
@@ -620,7 +623,13 @@ xa_air_rt_simd_fact(Rtn) ->
                 al_truthy(string_eq_at(Rtn, 0, "rt_b_f64_beam_")) orelse
                 al_truthy(string_eq_at(Rtn, 0, "rt_fbip_f64_beam_")) orelse
                 (Rtn =:= "rt_b_f32_beam_step") orelse
-                (Rtn =:= "rt_fbip_f32_beam_step")) of
+                (Rtn =:= "rt_fbip_f32_beam_step") orelse
+                (Rtn =:= "rt_b_f32_beam_search") orelse
+                (Rtn =:= "rt_fbip_f32_beam_search") orelse
+                (Rtn =:= "rt_b_u8_vec_hamming_rows") orelse
+                (Rtn =:= "rt_fbip_u8_vec_hamming_rows") orelse
+                (Rtn =:= "rt_b_u8_vec_adc_rows") orelse
+                (Rtn =:= "rt_fbip_u8_vec_adc_rows")) of
                 true -> ["kind", "f64-vec"];
                 false -> nil
             end

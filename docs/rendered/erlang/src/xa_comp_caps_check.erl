@@ -1063,14 +1063,18 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
         true -> 7;
         false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
             true -> 6;
-            false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
-                ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
-                ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
-                ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
-                ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
-                ((Argc =:= 10) andalso (Hn =:= "f32-beam-step"))) of
-                true -> 0;
-                false -> -1
+            false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
+                true -> 5;
+                false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
+                    ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
+                    ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
+                    ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
+                    ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
+                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
+                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-search"))) of
+                    true -> 0;
+                    false -> -1
+                end
             end
         end
     end.
