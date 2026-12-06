@@ -1,0 +1,181 @@
+;;; Pure gradient boosting for squared-error regression and binary log-loss.
+(module exp.trees_gbdt
+  (import result :as res)
+  (import exp.stats_num :as n)
+  (import exp.stats_sample :as s)
+  (import exp.ml.math_pure :as math)
+  (import exp.trees_num :as tnum)
+  (import exp.trees_bins :as bins)
+  (import exp.trees_hist :as hist)
+  (export GBDT gbdt-train-loss gbdt-tree-count gbdt-fit-reg gbdt-fit-bin gbdt-predict gbdt-predict-raw)
+
+  ;; A fitted tree needs only frozen node records and its accepted shrinkage factor.
+  (struct Tree (flat f64-vec) (rate f64))
+
+  ;; Keeps the objective and accepted training loss history with the frozen ensemble.
+  (struct GBDT (trees (list Tree)) (bias f64) (dimensions i64) (binary bool) (train-loss f64-vec))
+
+  ;; Applies the stable logistic transform without exponentiating a large positive value.
+  (def- sigmoid ((x f64)) -> f64
+    (let* ((e (math/exp (f64- 0.0 (n/abs x)))) (small (f64/ e (f64+ 1.0 e))))
+      (if (f64> x 0.0) (f64- 1.0 small) small)))
+
+  ;; Uses a compensated log(1+exp(x)) calculation where plain subtraction would lose tiny tails.
+  (def- softplus ((x f64)) -> f64
+    (let* ((u (math/exp (f64- 0.0 (n/abs x)))) (a (f64+ 1.0 u))
+           (tail (if (f64= a 1.0) u (f64* (math/log a) (f64/ u (f64- a 1.0))))))
+      (f64+ (n/max-f 0.0 x) tail)))
+
+  ;; Computes the training loss for a single response on its natural raw-score scale.
+  (def- loss ((raw f64) (y f64) (binary bool)) -> f64
+    (if binary (softplus (if (f64= y 1.0) (f64- 0.0 raw) raw)) (n/square (f64- raw y))))
+
+  ;; Computes initial mean loss before the first tree is considered.
+  (def- baseline-loss ((y f64-vec) (bias f64) (binary bool) (i i64) (size i64) (sum f64)) -> f64
+    (if (fx= i size) (f64/ sum (f64 size))
+      (baseline-loss y bias binary (fx+ i 1) size (f64+ sum (loss bias (f64-vec-ref y i) binary)))))
+
+  ;; Fills a packed vector with the intercept, used as the initial raw score.
+  (def- constant ((v !f64-vec) (i i64) (val f64)) -> f64-vec
+    (if (fx< i 0) v (constant (f64-vec-set v i val) (fx- i 1) val)))
+
+  ;; Records gradients and Hessians. Binary residuals use the unsaturated tail at large margins.
+  (def- gradient ((y f64-vec) (raw f64-vec) (binary bool) (i i64) (size i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i size)
+      v
+      (let* ((p (f64-vec-ref raw i))
+             (t0 (f64-vec-ref y i))
+             (tail (if binary (sigmoid (f64- 0.0 (n/abs p))) 0.0))
+             (g
+               (if binary
+                 (cond
+                   ((f64= t0 1.0)
+                    (if (f64> p 0.0) (f64- 0.0 tail) (f64- tail 1.0)))
+                   ((f64> p 0.0) (f64- 1.0 tail))
+                   (t tail))
+                 (f64- p t0)))
+             (h (if binary (f64* tail (f64- 1.0 tail)) 1.0))
+             (j (fx* 2 i)))
+        (gradient y raw binary (fx+ i 1) size (f64-vec-set (f64-vec-set v j g) (fx+ j 1) h)))))
+
+  ;; Computes the new tree's contribution once, so backtracking needs no extra traversals.
+  (def- tree-scores ((t0 f64-vec) (x f64-vec) (i i64) (size i64) (dim i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i size) v
+      (tree-scores t0 x (fx+ i 1) size dim
+        (f64-vec-set v i (hist/tree-score t0 x (fx* i dim) 0)))))
+
+  ;; Reduces mean loss for one candidate shrinkage factor without allocating a score vector.
+  (def- trial-loss ((y f64-vec) (raw f64-vec) (delta f64-vec) (rate f64) (binary bool)
+                    (i i64) (size i64) (sum f64)) -> f64
+    (if (fx= i size) (f64/ sum (f64 size))
+      (let* ((v (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))))
+             (s (f64+ sum (loss v (f64-vec-ref y i) binary))))
+        (trial-loss y raw delta rate binary (fx+ i 1) size s))))
+
+  ;; Backtracks to an actual decrease in unregularized training loss; zero means convergence.
+  (def- shrink ((y f64-vec) (raw f64-vec) (delta f64-vec) (rate f64) (binary bool)
+                (prev f64) (left i64)) -> (pair f64 f64)
+    (if (fx= left 0) (cons 0.0 prev)
+      (let ((q (trial-loss y raw delta rate binary 0 (f64-vec-len y) 0.0)))
+        (if (and (n/finite? q) (f64< q prev)) (cons rate q)
+          (shrink y raw delta (f64* 0.5 rate) binary prev (fx- left 1))))))
+
+  ;; Freezes the ensemble in fit order for deterministic scoring and loss inspection.
+  (def- finish ((trees (list Tree)) (bias f64) (dim i64) (binary bool) (losses (list f64))) -> GBDT
+    (make-gbdt (reverse trees) bias dim binary (f64-vec-from-list (reverse losses))))
+
+  ;; Fits one Newton tree per round and records only updates that strictly improve loss.
+  (def- boost ((x f64-vec) (y f64-vec) (bs bins/Bins) (raw f64-vec) (bias f64) (dim i64)
+                (opts hist/GBDTOptions) (binary bool) (left i64) (trees (list Tree)) (losses (list f64))) -> GBDT
+    (if (fx= left 0) (finish trees bias dim binary losses)
+      (let* ((size (f64-vec-len y)) ((v !f64-vec) (n/fresh-f64 (fx* size 2)))
+             (gh (gradient y raw binary 0 size v))
+             (flat (hist/build-tree bs gh size dim opts binary))
+             ((w !f64-vec) (f64-vec-scale raw 0.0))
+             (d (tree-scores flat x 0 size dim w)) (p (shrink y raw d (hist/gbdtoptions-rate opts) binary (car losses) 24))
+             (rate (car p)))
+        (if (f64= rate 0.0) (finish trees bias dim binary losses)
+          (boost x y bs (update-raw raw d rate 0 size) bias dim opts binary (fx- left 1)
+            (cons (make-tree flat rate) trees) (cons (cdr p) losses))))))
+
+  ;; Publishes the exact same raw-score arithmetic used by the acceptance test.
+  (def- raw-loop ((raw f64-vec) (delta f64-vec) (rate f64) (i i64) (size i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i size) v
+      (let ((q (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i)))))
+        (raw-loop raw delta rate (fx+ i 1) size (f64-vec-set v i q)))))
+
+  ;; Allocates one new prediction vector after accepting a tree, never during its line search.
+  (def- update-raw ((raw f64-vec) (delta f64-vec) (rate f64) (i i64) (size i64)) -> f64-vec
+    (let (((v !f64-vec) (f64-vec-scale raw 0.0))) (raw-loop raw delta rate i size v)))
+
+  ;; Restricts classification labels to exactly zero or one before fitting.
+  (def- labels? ((y f64-vec) (i i64) (size i64)) -> bool
+    (or (fx= i size)
+      (let ((v (f64-vec-ref y i))) (and (or (f64= v 0.0) (f64= v 1.0)) (labels? y (fx+ i 1) size)))))
+
+  ;; Validates knobs controlling flat allocation, objective math, and recursion depth.
+  (def- options? ((o hist/GBDTOptions) (size i64)) -> bool
+    (let ((rate (hist/gbdtoptions-rate o)) (l (hist/gbdtoptions-lambda2 o)) (g (hist/gbdtoptions-gamma o)))
+      (and (fx> (hist/gbdtoptions-trees o) 0) (fx<= (hist/gbdtoptions-trees o) 10000)
+        (fx>= (hist/gbdtoptions-depth o) 0) (fx<= (hist/gbdtoptions-depth o) 16)
+        (fx> (hist/gbdtoptions-leaves o) 0) (fx<= (hist/gbdtoptions-leaves o) 65536)
+        (fx> (hist/gbdtoptions-min-leaf o) 0) (fx<= (hist/gbdtoptions-min-leaf o) size)
+        (f64> rate 0.0) (not (f64> rate 1.0)) (n/finite? l) (not (f64< l 0.0)) (f64< l 1e140)
+        (n/finite? g) (not (f64< g 0.0)) (f64< g 1e280))))
+
+  ;; Starts regression at the mean and binary classification at the clipped log odds.
+  (def- fit ((x f64-vec) (y f64-vec) (size i64) (dim i64) (o hist/GBDTOptions) (binary bool)) -> (res/Result GBDT str)
+    (if (not (and (n/matrix-shape? x size dim) (fx<= (f64-vec-len x) 16000000) (fx<= dim 4096)
+                  (fx= size (f64-vec-len y)) (tnum/valid-coordinates? x)
+                  (if binary (labels? y 0 size) (tnum/valid-coordinates? y)) (options? o size)))
+      (res/Err "gbdt-fit: invalid data shape, responses or options")
+      (match (s/mean y)
+        ((res/Err e) (res/Err e))
+        ((res/Ok mu)
+         (let* ((p (if binary (n/max-f 1e-12 (n/min-f (f64- 1.0 1e-12) mu)) mu))
+                (bias (if binary (math/log (f64/ p (f64- 1.0 p))) p))
+                ((v !f64-vec) (n/fresh-f64 size)) (raw (constant v (fx- size 1) bias))
+                (loss0 (baseline-loss y bias binary 0 size 0.0)))
+           (if (n/finite? loss0)
+             (res/Ok (boost x y (bins/bin-matrix x size dim) raw bias dim o binary (hist/gbdtoptions-trees o) nil (list loss0)))
+             (res/Err "gbdt-fit: non-finite baseline loss")))))))
+
+  ;; Fits an ensemble for mean squared error regression.
+  (def gbdt-fit-reg ((x f64-vec) (y f64-vec) (size i64) (dim i64) (o hist/GBDTOptions)) -> (res/Result GBDT str)
+    (fit x y size dim o nil))
+
+  ;; Fits an ensemble for binary logistic loss; predict returns positive class probabilities.
+  (def gbdt-fit-bin ((x f64-vec) (y f64-vec) (size i64) (dim i64) (o hist/GBDTOptions)) -> (res/Result GBDT str)
+    (fit x y size dim o t))
+
+  ;; Counts accepted trees, which may be fewer than requested on a saturated training set.
+  (def gbdt-tree-count ((model GBDT)) -> i64
+    (fx- (f64-vec-len (gbdt-train-loss model)) 1))
+
+  ;; Scores one row against the frozen flat trees in fit order.
+  (def- ensemble ((trees (list Tree)) (x f64-vec) (off i64) (score f64)) -> f64
+    (if (null trees) score
+      (let ((t0 (car trees)))
+        (ensemble (cdr trees) x off (f64+ score (f64* (tree-rate t0) (hist/tree-score (tree-flat t0) x off 0)))))))
+
+  ;; Scores an entire batch, optionally converting margins to probabilities.
+  (def- score-rows ((model GBDT) (x f64-vec) (i i64) (size i64) (as-prob bool) (v !f64-vec)) -> f64-vec
+    (if (fx= i size) v
+      (let* ((p (ensemble (gbdt-trees model) x (fx* i (gbdt-dimensions model)) (gbdt-bias model)))
+             (y (if as-prob (sigmoid p) p)))
+        (score-rows model x (fx+ i 1) size as-prob (f64-vec-set v i y)))))
+
+  ;; Validates the batch once, rather than checking shape on every tree visit.
+  (def- predict ((model GBDT) (x f64-vec) (size i64) (prob bool)) -> (res/Result f64-vec str)
+    (if (and (n/matrix-shape? x size (gbdt-dimensions model)) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x))
+      (let* (((v !f64-vec) (n/fresh-f64 size)) (p (score-rows model x 0 size prob v)))
+        (if (n/finite-vector? p) (res/Ok p) (res/Err "gbdt-predict: numerical overflow")))
+      (res/Err "gbdt-predict: invalid shape or coordinates")))
+
+  ;; Predicts raw regression values or binary log odds.
+  (def gbdt-predict-raw ((model GBDT) (x f64-vec) (size i64)) -> (res/Result f64-vec str)
+    (predict model x size nil))
+
+  ;; Predicts regression values or positive-label probabilities, according to the fitted objective.
+  (def gbdt-predict ((model GBDT) (x f64-vec) (size i64)) -> (res/Result f64-vec str)
+    (predict model x size (gbdt-binary model))))

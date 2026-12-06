@@ -1,0 +1,135 @@
+;;; Dense least squares via Householder QR on a centered, optionally augmented design.
+(module exp.stats_regression
+  (import result :as res)
+  (import exp.stats_num :as n)
+  (export LinearModel linearmodel-intercept linearmodel-coefficients ols ridge)
+
+  ;; Stores the unpenalized intercept and coefficients in input column order.
+  (struct LinearModel (intercept f64) (coefficients f64-vec))
+
+  ;; Updates the running column mean without summing a long offset-dominated column.
+  (def- center ((xs f64-vec) (col i64) (width i64) (i i64) (rows i64) (mu f64)) -> f64
+    (if (fx= i rows) mu
+      (center xs col width (fx+ i 1) rows
+        (f64+ mu (f64/ (f64- (f64-vec-ref xs (fx+ (fx* i width) col)) mu) (f64 (fx+ i 1)))))))
+
+  ;; Computes centers for features and response on the same affine vector.
+  (def- centers ((x f64-vec) (y f64-vec) (rows i64) (p i64) (j i64) (v !f64-vec)) -> f64-vec
+    (if (fx= j p) (f64-vec-set v j (center y 0 1 0 rows 0.0))
+      (centers x y rows p (fx+ j 1) (f64-vec-set v j (center x j p 0 rows 0.0)))))
+
+  ;; Populates [X-centered | y-centered], with sqrt(lambda) I implicit below the rows.
+  (def- augment ((x f64-vec) (y f64-vec) (mu f64-vec) (rows i64) (p i64) (end i64)
+                 (penalty f64) (i i64) (j i64) (a !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= i end) a)
+      ((fx> j p) (augment x y mu rows p end penalty (fx+ i 1) 0 a))
+      (t
+       (let ((v
+               (cond
+                 ((fx< i rows)
+                  (f64- (if (fx= j p) (f64-vec-ref y i) (f64-vec-ref x (fx+ (fx* i p) j))) (f64-vec-ref mu j)))
+                 ((fx= (fx- i rows) j) penalty)
+                 (t 0.0))))
+         (augment x y mu rows p end penalty i (fx+ j 1)
+           (f64-vec-set a (fx+ (fx* i (fx+ p 1)) j) v))))))
+
+  ;; Accumulates a scaled column norm and the full-column magnitude for the rank test.
+  (def- qr-norm ((a !f64-vec) (rows i64) (p i64) (j i64) (i i64)
+                  (scale f64) (ss f64) (full f64) (rtol f64) (mu f64-vec)) -> (res/Result LinearModel str)
+    (if (fx= i rows) (qr-pivot a rows p j (f64* scale (f64sqrt ss)) (f64* full rtol) rtol mu)
+      (let ((x (n/abs (f64-vec-ref a (fx+ (fx* i (fx+ p 1)) j)))))
+        (cond
+          ((not (n/finite? x)) (res/Err "least squares: numerical overflow"))
+          ((or (fx< i j) (f64= x 0.0))
+           (qr-norm a rows p j (fx+ i 1) scale ss (n/max-f full x) rtol mu))
+          ((f64> x scale)
+           (qr-norm a rows p j (fx+ i 1) x (f64+ 1.0 (f64* ss (n/square (f64/ scale x)))) (n/max-f full x) rtol mu))
+          (t (qr-norm a rows p j (fx+ i 1) scale (f64+ ss (n/square (f64/ x scale))) (n/max-f full x) rtol mu))))))
+
+  ;; Saves a normalized reflector below the diagonal. Its leading lane is implicitly 1.
+  (def- reflector ((a !f64-vec) (width i64) (col i64) (i i64) (rows i64) (den f64)) -> !f64-vec
+    (if (fx= i rows) a
+      (let* ((off (fx+ (fx* i width) col)) (v (f64/ (f64-vec-ref a off) den)))
+        (reflector (f64-vec-set a off v) width col (fx+ i 1) rows den))))
+
+  ;; Computes v^T A_j and applies the reflector while retaining ownership of the matrix.
+  (def- reflect-dot ((a !f64-vec) (width i64) (col i64) (j i64) (i i64) (rows i64) (sum f64) (tau f64)) -> !f64-vec
+    (if (fx= i rows)
+      (let* ((diff (f64* tau sum)) (off (fx+ (fx* col width) j)) (head (f64-vec-ref a off))
+             ((v !f64-vec) (f64-vec-set a off (f64- head diff))))
+        (reflect-rest (reflect-col v width col j (fx+ col 1) rows diff) width col (fx+ j 1) rows tau))
+      (let* ((row (fx* i width))
+             (next (f64+ sum (f64* (f64-vec-ref a (fx+ row col)) (f64-vec-ref a (fx+ row j))))))
+        (reflect-dot a width col j (fx+ i 1) rows next tau))))
+
+  ;; Applies the reflector to one trailing column starting below the leading element.
+  (def- reflect-col ((a !f64-vec) (width i64) (col i64) (j i64) (i i64) (rows i64) (diff f64)) -> !f64-vec
+    (if (fx= i rows) a
+      (let* ((row (fx* i width)) (off (fx+ row j))
+             (v (f64- (f64-vec-ref a off) (f64* diff (f64-vec-ref a (fx+ row col))))))
+        (reflect-col (f64-vec-set a off v) width col j (fx+ i 1) rows diff))))
+
+  ;; Reflects unresolved features and response without altering factored columns.
+  (def- reflect-rest ((a !f64-vec) (width i64) (col i64) (j i64) (rows i64) (tau f64)) -> !f64-vec
+    (if (fx= j width) a
+      (let* ((off (fx+ (fx* col width) j)) (head (f64-vec-ref a off)))
+        (reflect-dot a width col j (fx+ col 1) rows head tau))))
+
+  ;; Computes the known part of a triangular row during backward substitution.
+  (def- upper-dot ((a f64-vec) (coef f64-vec) (row i64) (j i64) (p i64) (sum f64)) -> f64
+    (if (fx= j p) sum
+      (upper-dot a coef row (fx+ j 1) p
+        (f64+ sum (f64* (f64-vec-ref a (fx+ row j)) (f64-vec-ref coef j))))))
+
+  ;; Solves R b = Q^T y and keeps the coefficients in their original order.
+  (def- backsolve ((a f64-vec) (p i64) (i i64) (coef !f64-vec)) -> f64-vec
+    (if (fx< i 0) coef
+      (backsolve-dot a p i (fx+ i 1) 0.0 coef)))
+
+  ;; Computes the known part of a triangular row while holding the affine solution buffer.
+  (def- backsolve-dot ((a f64-vec) (p i64) (i i64) (j i64) (sum f64) (coef !f64-vec)) -> f64-vec
+    (let ((row (fx* i (fx+ p 1))))
+      (if (fx= j p)
+        (let ((v (f64/ (f64- (f64-vec-ref a (fx+ row p)) sum) (f64-vec-ref a (fx+ row i)))))
+          (backsolve a p (fx- i 1) (f64-vec-set coef i v)))
+        (let ((s (f64+ sum (f64* (f64-vec-ref a (fx+ row j)) (f64-vec-ref coef j)))))
+          (backsolve-dot a p i (fx+ j 1) s coef)))))
+
+  ;; Factors another column or finishes the solve once all reflectors are applied.
+  (def- qr ((a !f64-vec) (rows i64) (p i64) (j i64) (rtol f64) (mu f64-vec)) -> (res/Result LinearModel str)
+    (if (fx= j p)
+      (let* (((v !f64-vec) (n/fresh-f64 p)) (coef (backsolve a p (fx- p 1) v))
+             (b (f64- (f64-vec-ref mu p) (upper-dot mu coef 0 0 p 0.0))))
+        (if (and (n/finite? b) (n/finite-vector? coef)) (res/Ok (make-linearmodel b coef))
+          (res/Err "least squares: non-finite solution")))
+      (qr-norm a rows p j 0 0.0 0.0 0.0 rtol mu)))
+
+  ;; Chooses the cancellation-free diagonal sign and applies the Householder update.
+  (def- qr-pivot ((a !f64-vec) (rows i64) (p i64) (j i64) (norm f64) (tol f64)
+                   (rtol f64) (mu f64-vec)) -> (res/Result LinearModel str)
+    (if (not (f64> norm tol)) (res/Err "least squares: singular design")
+      (let* ((width (fx+ p 1)) (off (fx+ (fx* j width) j))
+             (head (f64-vec-ref a off)) (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
+             (den (f64- head diag)) (tau (f64- 1.0 (f64/ head diag))))
+        (if (not (and (n/finite? den) (n/finite? norm))) (res/Err "least squares: numerical overflow")
+          (let* (((v !f64-vec) (reflector a width j (fx+ j 1) rows den))
+                 ((w !f64-vec) (reflect-rest (f64-vec-set v off diag) width j (fx+ j 1) rows tau)))
+            (qr w rows p (fx+ j 1) rtol mu))))))
+
+  ;; Fits ridge with an unpenalized intercept; lambda=0 selects ordinary least squares.
+  (def ridge ((x f64-vec) (y f64-vec) (rows i64) (p i64) (lambda2 f64)) -> (res/Result LinearModel str)
+    (cond
+      ((not (and (n/matrix-shape? x rows p) (fx= rows (f64-vec-len y)) (n/finite-vector? x) (n/finite-vector? y)
+                 (n/finite? lambda2) (not (f64< lambda2 0.0)))) (res/Err "least squares: invalid shape, data or penalty"))
+      ((and (f64= lambda2 0.0) (fx<= rows p)) (res/Err "OLS: not enough rows for coefficients and intercept"))
+      ((or (fx> p 1024) (fx> (f64-vec-len x) 16000000)) (res/Err "least squares: dense design exceeds workspace limit"))
+      (t (let* ((end (if (f64= lambda2 0.0) rows (fx+ rows p)))
+                ((means !f64-vec) (n/fresh-f64 (fx+ p 1))) (mu (centers x y rows p 0 means))
+                ((buf !f64-vec) (n/fresh-f64 (fx* end (fx+ p 1))))
+                ((mat !f64-vec) (augment x y mu rows p end (f64sqrt lambda2) 0 0 buf)))
+           (qr mat end p 0 (f64* 2.220446049250313e-16 (f64 end)) mu)))))
+
+  ;; Fits ordinary least squares with an intercept, rejecting a rank-deficient design.
+  (def ols ((x f64-vec) (y f64-vec) (rows i64) (p i64)) -> (res/Result LinearModel str)
+    (ridge x y rows p 0.0)))

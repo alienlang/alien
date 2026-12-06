@@ -1,0 +1,143 @@
+;;; Histogram gradient tree construction. The training representation is discarded after flattening.
+(module exp.trees_hist
+  (import exp.stats_num :as n)
+  (import exp.trees_bins :as b)
+  (export GBDTOptions make-gbdtoptions gbdtoptions-trees gbdtoptions-depth gbdtoptions-leaves
+    gbdtoptions-min-leaf gbdtoptions-rate gbdtoptions-lambda2 gbdtoptions-gamma build-tree tree-score)
+
+  ;; Controls boosting work, split eligibility and Newton-step regularization.
+  (struct GBDTOptions (trees i64) (depth i64) (leaves i64) (min-leaf i64) (rate f64) (lambda2 f64) (gamma f64))
+
+  ;; Shares binned data and first/second derivatives across every node of this tree.
+  (struct Train (bins b/Bins) (gh f64-vec) (dim i64) (opts GBDTOptions) (binary bool))
+
+  ;; Records the best histogram split and exact cardinality for partitioning.
+  (struct Cut (gain f64) (feature i64) (bin i64) (left-size i64))
+
+  ;; Temporary tree caches subtree sizes for index assignment during flattening.
+  (data Node (Leaf (weight f64))
+    (Fork (feature i64) (threshold f64) (left Node) (right Node) (size i64) (leaves i64)))
+
+  ;; Returns the number of slots occupied by a temporary subtree in preorder.
+  (def- nodes ((x Node)) -> i64
+    (match x ((Leaf _) 1) ((Fork _ _ _ _ s _) s)))
+
+  ;; Returns the actual leaf count, used to enforce a global cap during depth-first growth.
+  (def- leaves ((x Node)) -> i64
+    (match x ((Leaf _) 1) ((Fork _ _ _ _ _ k) k)))
+
+  ;; Creates a packed identity vector for root membership.
+  (def- row-ids ((a !i32-vec) (i i64) (r i64)) -> i32-vec
+    (if (fx= i r) a (row-ids (i32-vec-set a i i) (fx+ i 1) r)))
+
+  ;; Reduces first and second derivatives in stable training-row order.
+  (def- totals ((ids i32-vec) (gh f64-vec) (i i64) (size i64) (g f64) (h f64)) -> (pair f64 f64)
+    (if (fx= i size) (cons g h)
+      (let ((j (fx* 2 (i32-vec-ref ids i))))
+        (totals ids gh (fx+ i 1) size (f64+ g (f64-vec-ref gh j)) (f64+ h (f64-vec-ref gh (fx+ j 1)))))))
+
+  ;; Adds one row to feature-major packed (G,H,count) histogram buckets.
+  (def- hist-features ((ids u8-vec) (off i64) (dim i64) (j i64) (g f64) (h f64) (v !f64-vec)) -> !f64-vec
+    (if (fx= j dim) v
+      (let* ((k (fx* 3 (fx+ (fx* j 256) (u8-vec-ref ids (fx+ off j)))))
+             (g1 (f64+ g (f64-vec-ref v k))) (h1 (f64+ h (f64-vec-ref v (fx+ k 1))))
+             (c (f64+ 1.0 (f64-vec-ref v (fx+ k 2))))
+             ((a !f64-vec) (f64-vec-set v k g1)) ((b0 !f64-vec) (f64-vec-set a (fx+ k 1) h1)))
+        (hist-features ids off dim (fx+ j 1) g h (f64-vec-set b0 (fx+ k 2) c)))))
+
+  ;; Squared loss has H=1 per row, so each regression bucket only needs G and count.
+  (def- hist-reg ((bs u8-vec) (off i64) (dim i64) (j i64) (g f64) (base i64) (v !f64-vec)) -> !f64-vec
+    (if (fx= j dim) v
+      (let* ((k (fx+ base (fx* 2 (u8-vec-ref bs (fx+ off j)))))
+             (g1 (f64+ g (f64-vec-ref v k))) (c (f64+ 1.0 (f64-vec-ref v (fx+ k 1))))
+             ((a !f64-vec) (f64-vec-set v k g1)))
+        (hist-reg bs off dim (fx+ j 1) g (fx+ base 512) (f64-vec-set a (fx+ k 1) c)))))
+
+  ;; Reuses one buffer for every row of this node's histogram.
+  (def- hist-rows ((bs u8-vec) (ids i32-vec) (gh f64-vec) (dim i64) (i i64) (size i64)
+                    (binary bool) (v !f64-vec)) -> f64-vec
+    (if (fx= i size) v
+      (let* ((r (i32-vec-ref ids i)) (j (fx* 2 r)) (g (f64-vec-ref gh j))
+             ((w !f64-vec) (if binary (hist-features bs (fx* r dim) dim 0 g (f64-vec-ref gh (fx+ j 1)) v)
+                             (hist-reg bs (fx* r dim) dim 0 g 0 v))))
+        (hist-rows bs ids gh dim (fx+ i 1) size binary w))))
+
+  ;; Computes G^2/(H+lambda) using a divide-first formulation to limit intermediate overflow.
+  (def- score ((g f64) (h f64) (lambda2 f64)) -> f64
+    (let ((d (f64+ h lambda2)))
+      (if (f64> d 0.0) (f64* g (f64/ g d)) 0.0)))
+
+  ;; Sweeps cumulative bins for all features and retains only positive Newton gain.
+  (def- scan ((v f64-vec) (dim i64) (count i64) (g f64) (h f64) (lambda2 f64) (base f64)
+              (stride i64) (min-leaf i64) (j i64) (i i64) (gl f64) (hl f64) (cnt i64) (best Cut)) -> Cut
+    (cond
+      ((fx= j dim) best)
+      ((fx= i 255) (scan v dim count g h lambda2 base stride min-leaf (fx+ j 1) 0 0.0 0.0 0 best))
+      (t (let* ((off (fx* stride (fx+ (fx* 256 j) i)))
+                (ng (f64+ gl (f64-vec-ref v off)))
+                (c (fx+ cnt (f64->int (f64-vec-ref v (fx+ off (fx- stride 1))))))
+                (nh (if (fx= stride 2) (f64 c) (f64+ hl (f64-vec-ref v (fx+ off 1)))))
+                (valid (and (fx>= c min-leaf) (fx>= (fx- count c) min-leaf)))
+                (gain (if valid (f64- (f64+ (score ng nh lambda2)
+                                      (score (f64- g ng) (n/max-f 0.0 (f64- h nh)) lambda2)) base) 0.0))
+                (next (if (and (n/finite? gain) (f64> gain (cut-gain best))) (make-cut gain j i c) best)))
+           (scan v dim count g h lambda2 base stride min-leaf j (fx+ i 1) ng nh c next)))))
+
+  ;; Partitions row IDs stably into exact-size, disjoint affine buffers.
+  (def- divide ((bs u8-vec) (ids i32-vec) (dim i64) (cut Cut) (i i64) (size i64)
+                (left !i32-vec) (right !i32-vec) (a i64) (b0 i64)) -> (pair i32-vec i32-vec)
+    (if (fx= i size) (cons left right)
+      (let ((r (i32-vec-ref ids i)))
+        (if (fx<= (u8-vec-ref bs (fx+ (fx* r dim) (cut-feature cut))) (cut-bin cut))
+          (divide bs ids dim cut (fx+ i 1) size (i32-vec-set left a r) right (fx+ a 1) b0)
+          (divide bs ids dim cut (fx+ i 1) size left (i32-vec-set right b0 r) a (fx+ b0 1))))))
+
+  ;; Calculates the regularized Newton leaf value, with a zero weight for a zero denominator.
+  (def- leaf-value ((g f64) (h f64) (lambda2 f64)) -> Node
+    (let* ((d (f64+ h lambda2)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0)))
+      (Leaf w)))
+
+  ;; Takes the best positive split (lower feature/bin breaks a tie), or emits a terminal leaf.
+  (def- grow ((ctx Train) (ids i32-vec) (depth i64) (budget i64)) -> Node
+    (let* ((dim (train-dim ctx)) (bins (train-bins ctx)) (bs (b/bins-ids bins)) (gh (train-gh ctx))
+           (opts (train-opts ctx)) (k (gbdtoptions-min-leaf opts)) (lambda2 (gbdtoptions-lambda2 opts))
+           (size (i32-vec-len ids)) (tot (totals ids gh 0 size 0.0 0.0)) (g (car tot)) (h (cdr tot)))
+      (if (or (fx= depth 0) (fx<= budget 1) (fx< size (fx* 2 k))) (leaf-value g h lambda2)
+        (let* ((binary (train-binary ctx)) (stride (if binary 3 2))
+               ((v !f64-vec) (n/fresh-f64 (fx* dim (fx* 256 stride)))) (hist (hist-rows bs ids gh dim 0 size binary v))
+               (best (scan hist dim size g h lambda2 (f64+ (score g h lambda2) (gbdtoptions-gamma opts))
+                       stride k 0 0 0.0 0.0 0 (make-cut 0.0 -1 -1 0)))
+               (f (cut-feature best)))
+          (if (fx< f 0) (leaf-value g h lambda2)
+            (let* ((a (cut-left-size best)) ((l !i32-vec) (i32-vec-make a 0)) ((r !i32-vec) (i32-vec-make (fx- size a) 0))
+                   (rows (divide bs ids dim best 0 size l r 0 0))
+                   (x (grow ctx (car rows) (fx- depth 1) (fx- budget 1)))
+                   (y (grow ctx (cdr rows) (fx- depth 1) (fx- budget (leaves x))))
+                   (th (f64-vec-ref (b/bins-thresholds bins) (fx+ (fx* f 255) (cut-bin best)))))
+              (Fork f th x y (fx+ 1 (fx+ (nodes x) (nodes y))) (fx+ (leaves x) (leaves y)))))))))
+
+  ;; Freezes the tree into contiguous 4-lane records: [feature, cut/weight, left, right].
+  (def- flatten ((x Node) (i i64) (v !f64-vec)) -> !f64-vec
+    (let ((off (fx* i 4)))
+      (match x
+        ((Leaf w) (f64-vec-set (f64-vec-set v off -1.0) (fx+ off 1) w))
+        ((Fork f th l r _ _)
+         (let* ((li (fx+ i 1)) (ri (fx+ li (nodes l)))
+                ((w !f64-vec) (f64-vec-set (f64-vec-set v off (f64 f)) (fx+ off 1) th))
+                ((u !f64-vec) (f64-vec-set (f64-vec-set w (fx+ off 2) (f64 li)) (fx+ off 3) (f64 ri)))
+                ((buf !f64-vec) (flatten l li u)))
+           (flatten r ri buf))))))
+
+  ;; Fits one unscaled histogram tree to the current gradient and Hessian lanes.
+  (def build-tree ((bins b/Bins) (gh f64-vec) (rows i64) (dim i64) (opts GBDTOptions) (binary bool)) -> f64-vec
+    (let* (((ids !i32-vec) (i32-vec-make rows 0))
+           (root (grow (make-train bins gh dim opts binary) (row-ids ids 0 rows) (gbdtoptions-depth opts) (gbdtoptions-leaves opts)))
+           ((v !f64-vec) (n/fresh-f64 (fx* 4 (nodes root)))))
+      (flatten root 0 v)))
+
+  ;; Performs a single branch traversal without allocating intermediate nodes.
+  (def tree-score ((tree f64-vec) (x f64-vec) (row-base i64) (i i64)) -> f64
+    (let* ((off (fx* i 4)) (k (f64-vec-ref tree off)) (v (f64-vec-ref tree (fx+ off 1))))
+      (if (f64< k 0.0) v
+        (let ((q (f64-vec-ref x (fx+ row-base (f64->int k)))))
+          (tree-score tree x row-base (f64->int (f64-vec-ref tree (fx+ off (if (f64> q v) 3 2))))))))))
