@@ -1,4 +1,4 @@
-;;; tests/db/sql_diff_oracle_test.aln -- Deterministic 270-query SQL differential oracle suite.
+;;; tests/db/sql_diff_oracle_test.aln -- Deterministic 600-query SQL differential oracle suite.
 ;;; Seeds a multi-table DbSnap (users, orders, items) with NULLs, negative ints, duplicate keys,
 ;;; empty groups, and quoted/spaced strings. Runs standalone with an in-process self-oracle via
 ;;; --run main, or emits canonicalized rows for SQLite3 comparison via --run dump_oracle.
@@ -7,6 +7,7 @@
 (import exp.db.types :as dbt)
 (import exp.db.store :as st)
 (import exp.db.sql_compat :as sqlc)
+(import exp.db.sql_win :as sw)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io
@@ -442,7 +443,117 @@
       ((fx= k 28) "SELECT id, name FROM users WHERE name = '' OR name IS NULL ORDER BY id ASC")
       (t "SELECT o.id, i.id FROM orders o LEFT JOIN items i ON o.id = i.order_id WHERE i.price < 0 OR i.id IS NULL ORDER BY o.id ASC, i.id ASC"))))
 
-;; Build query i (0..299) deterministically across all SQL feature categories.
+;; Generate window function queries (idx 300..369: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM/COUNT/MIN/MAX OVER).
+(def- gen-window-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 300))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (part-u (pick-v (vec "dept" "tier" "") s1))
+         (ord-u (pick-v (vec "age ASC, id ASC" "age DESC, id ASC" "id ASC" "id DESC" "tier ASC, id ASC") s2))
+         (part-o (pick-v (vec "status" "user_id" "") s1))
+         (ord-o (pick-v (vec "amount ASC, id ASC" "amount DESC, id ASC" "qty ASC, id ASC" "id ASC") s2))
+         (p-u (if (fx= (len part-u) 0) "" (cat "PARTITION BY " part-u " ")))
+         (p-o (if (fx= (len part-o) 0) "" (cat "PARTITION BY " part-o " ")))
+         (lim (if (fx= (fxmod s3 3) 0) " LIMIT 8" "")))
+    (cond
+      ((fx< k 12)
+       (cat "SELECT id, ROW_NUMBER() OVER (" p-u "ORDER BY " ord-u ") AS rn FROM users ORDER BY id ASC" lim))
+      ((fx< k 22)
+       (cat "SELECT id, RANK() OVER (" p-u "ORDER BY " (pick-v (vec "age ASC" "age DESC" "tier ASC") s2) ") AS rnk FROM users ORDER BY id ASC" lim))
+      ((fx< k 32)
+       (cat "SELECT id, DENSE_RANK() OVER (" p-u "ORDER BY " (pick-v (vec "age ASC" "age DESC" "tier DESC") s2) ") AS drnk FROM users ORDER BY id ASC" lim))
+      ((fx< k 42)
+       (cat "SELECT id, LAG(amount, " (pick-v (vec "1" "2") s3) ", -999) OVER (" p-o "ORDER BY " ord-o ") AS prev_a FROM orders ORDER BY id ASC" lim))
+      ((fx< k 50)
+       (cat "SELECT id, LEAD(qty, " (pick-v (vec "1" "2") s3) ", 0) OVER (" p-o "ORDER BY " ord-o ") AS next_q FROM orders ORDER BY id ASC" lim))
+      ((fx< k 58)
+       (cat "SELECT id, SUM(amount) OVER (" p-o "ORDER BY " ord-o ") AS rsum, COUNT(*) OVER (" p-o ") AS pcnt FROM orders ORDER BY id ASC" lim))
+      ((fx< k 64)
+       (cat "SELECT id, MIN(price) OVER (" (if (fx= (fxmod k 2) 0) "PARTITION BY tag" "") ") AS mn, MAX(price) OVER (" (if (fx= (fxmod k 2) 0) "PARTITION BY tag" "") ") AS mx FROM items ORDER BY id ASC" lim))
+      (t
+       (cat "SELECT id, COUNT(age) OVER (" p-u ") AS nn_cnt, SUM(age) OVER (" p-u ") AS tot_age FROM users ORDER BY id ASC" lim)))))
+
+;; Generate IN / NOT IN subquery queries (idx 370..429) covering empty sets, NULLs, and multi-table filters.
+(def- gen-in-subquery ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 370))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (neg (if (fx= (fxmod k 2) 0) "IN" "NOT IN"))
+         (st-f (pick-v (vec "status = 'paid'" "status = 'open'" "amount > 50" "amount < 0" "qty >= 2" "id < 0") s1))
+         (pr-f (pick-v (vec "price > 100" "price <= 0" "tag = 'hot'" "sku = 'alpha'" "id < 0") s2)))
+    (cond
+      ((fx< k 20)
+       (cat "SELECT id, name FROM users WHERE id " neg " (SELECT user_id FROM orders WHERE " st-f " AND user_id IS NOT NULL) ORDER BY id ASC"))
+      ((fx< k 35)
+       (cat "SELECT id, status, amount FROM orders WHERE id " neg " (SELECT order_id FROM items WHERE " pr-f " AND order_id IS NOT NULL) ORDER BY id ASC"))
+      ((fx< k 48)
+       (cat "SELECT id, name FROM users WHERE id " neg " (SELECT user_id FROM orders WHERE " st-f ") ORDER BY id ASC"))
+      (t
+       (cat "SELECT id, sku, price FROM items WHERE order_id " neg " (SELECT id FROM orders WHERE " st-f ") ORDER BY id ASC")))))
+
+;; Generate EXISTS / NOT EXISTS subquery queries (idx 430..479), both correlated and uncorrelated.
+(def- gen-exists-subquery ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 430))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (neg (if (fx= (fxmod k 2) 0) "EXISTS" "NOT EXISTS"))
+         (of (pick-v (vec "o.status = 'paid'" "o.amount > 100" "o.amount < 0" "o.qty >= 2" "o.amount IS NULL") s1))
+         (itf (pick-v (vec "i.price > 50" "i.tag = 'hot'" "i.sku = 'alpha'" "i.price IS NULL" "i.price < 0") s2)))
+    (cond
+      ((fx< k 20)
+       (cat "SELECT u.id, u.name FROM users u WHERE " neg " (SELECT 1 FROM orders o WHERE o.user_id = u.id AND " of ") ORDER BY u.id ASC"))
+      ((fx< k 36)
+       (cat "SELECT o.id, o.status FROM orders o WHERE " neg " (SELECT 1 FROM items i WHERE i.order_id = o.id AND " itf ") ORDER BY o.id ASC"))
+      (t
+       (cat "SELECT id, age FROM users WHERE " neg " (SELECT 1 FROM orders WHERE " (pick-v (vec "amount > 500" "amount > 9999" "status = 'paid'" "id < 0") s1) ") ORDER BY id ASC")))))
+
+;; Generate scalar subquery queries in WHERE and SELECT (idx 480..519).
+(def- gen-scalar-subquery ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 480))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (op (pick-v (vec ">" ">=" "<" "<=" "=") s1))
+         (agg (pick-v (vec "MIN" "MAX" "COUNT") s2)))
+    (cond
+      ((fx< k 15)
+       (cat "SELECT id, age FROM users WHERE age " op " (SELECT " agg "(age) FROM users WHERE dept = 'eng') ORDER BY id ASC"))
+      ((fx< k 30)
+       (cat "SELECT id, amount FROM orders WHERE amount " op " (SELECT " agg "(amount) FROM orders WHERE status = 'paid') ORDER BY id ASC"))
+      (t
+       (cat "SELECT id, (SELECT " agg "(price) FROM items WHERE tag = 'hot') AS ref_p FROM users WHERE id <= 6 ORDER BY id ASC")))))
+
+;; Generate derived table queries FROM (SELECT ...) AS sub (idx 520..559).
+(def- gen-derived-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 520))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (thresh (pick-v (vec "0" "20" "50" "100" "-10") s1))
+         (ord (pick-v (vec "ASC" "DESC") s2)))
+    (cond
+      ((fx< k 14)
+       (cat "SELECT id, age FROM (SELECT id, age FROM users WHERE age IS NOT NULL) AS sub WHERE age >= " thresh " ORDER BY id " ord))
+      ((fx< k 28)
+       (cat "SELECT dept, cnt FROM (SELECT dept, COUNT(*) AS cnt FROM users WHERE dept IS NOT NULL GROUP BY dept) AS sub WHERE cnt >= 2 ORDER BY dept " ord))
+      (t
+       (cat "SELECT status, tot FROM (SELECT status, SUM(amount) AS tot FROM orders WHERE status IS NOT NULL GROUP BY status) AS sub WHERE tot >= " thresh " ORDER BY status " ord)))))
+
+;; Generate CASE WHEN, 3-table multi-joins, and NULL edge-case queries (idx 560..599).
+(def- gen-case-multijoin-query ((idx i64) (seed i64)) -> str
+  (let* ((k (fx- idx 560))
+         (s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (thr (pick-v (vec "0" "25" "100" "-10") s1))
+         (ord (pick-v (vec "ASC" "DESC") s2)))
+    (cond
+      ((fx< k 14)
+       (cat "SELECT id, CASE WHEN age IS NULL THEN -1 WHEN age >= " thr " THEN 1 ELSE 0 END AS bucket FROM users ORDER BY id " ord))
+      ((fx< k 26)
+       (cat "SELECT u.id, o.id, i.id, i.price FROM users u INNER JOIN orders o ON u.id = o.user_id INNER JOIN items i ON o.id = i.order_id WHERE i.price >= " thr " ORDER BY u.id ASC, o.id ASC, i.id ASC"))
+      (t
+       (cat "SELECT id, CASE WHEN amount IS NULL THEN 'null' WHEN amount > " thr " THEN 'hi' ELSE 'lo' END AS band, COALESCE(qty, -1) FROM orders ORDER BY id " ord)))))
+
+;; Build query i (0..599) deterministically across all SQL feature categories.
 (def- query-at ((idx i64)) -> str
   (let ((seed (fx+ (fx* idx 7919) 1337)))
     (cond
@@ -455,10 +566,16 @@
       ((fx< idx 173) (gen-inner-join-query seed))
       ((fx< idx 223) (gen-left-join-query seed))
       ((fx< idx 270) (gen-join-group-query seed))
-      (t (gen-edge-query idx)))))
+      ((fx< idx 300) (gen-edge-query idx))
+      ((fx< idx 370) (gen-window-query idx seed))
+      ((fx< idx 430) (gen-in-subquery idx seed))
+      ((fx< idx 480) (gen-exists-subquery idx seed))
+      ((fx< idx 520) (gen-scalar-subquery idx seed))
+      ((fx< idx 560) (gen-derived-query idx seed))
+      (t (gen-case-multijoin-query idx seed)))))
 
 ;; Total number of queries in the differential suite.
-(def- total-queries () -> i64 300)
+(def- total-queries () -> i64 600)
 
 ;; ---------------------------------------------------------------------------
 ;; Canonical Row Formatting (for SQLite3 oracle diffing)
@@ -488,13 +605,13 @@
     (let ((_ (say (cat "ROW|" (str idx) "|" (canon-row-loop (car rows) nil)))))
       (dump-rows-loop idx (cdr rows)))))
 
-;; Execute all 270 queries and emit machine-parseable oracle output for SQLite3 comparison.
+;; Execute all 600 queries and emit machine-parseable oracle output for SQLite3 comparison.
 (def- dump-loop ((snap st/DbSnap) (idx i64) (n i64)) -> bool !io
   (if (fx>= idx n)
     t
     (let ((q (query-at idx)))
       (say (cat "Q|" (str idx) "|" q))
-      (match (sqlc/db-sql-query snap q nil)
+      (match (sw/sql-win-query snap q)
         ((res/Err e)
          (say (cat "ERR|" (str idx) "|" (dbt/db-err-msg e)))
          (say (cat "END|" (str idx)))
@@ -535,13 +652,13 @@
       ((fx= idx 2) (fx= (len rows) 24))
       (t t))))
 
-;; Run all 270 queries standalone, counting passes and reporting any error or invariant violation.
+;; Run all 600 queries standalone, counting passes and reporting any error or invariant violation.
 (def- self-oracle-loop ((snap st/DbSnap) (idx i64) (n i64) (ok-cnt i64) (fail-cnt i64))
     -> (pair i64 i64) !io
   (if (fx>= idx n)
     (cons ok-cnt fail-cnt)
     (let ((q (query-at idx)))
-      (match (sqlc/db-sql-query snap q nil)
+      (match (sw/sql-win-query snap q)
         ((res/Err e)
          (say (cat "  [FAIL] q#" (str idx) " err=" (dbt/db-err-msg e) " sql=" q))
          (self-oracle-loop snap (fx+ idx 1) n ok-cnt (fx+ fail-cnt 1)))
