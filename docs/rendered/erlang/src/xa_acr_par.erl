@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 22 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_par_data_ir/0, xa_acr_par_data_labels/0, xa_acr_par_reloc_targets/0, xa_acr_par_forms/0, xa_acr_par_expected_sigs/0, xa_acr_par_bclo_fn_lbls/1, xa_acr_selftest_par/0]).
 
@@ -1244,122 +1244,308 @@ xa_acr_par_fold_abi() ->
                             ['set!', sub, 104]
                         ]
                     ],
+                    [tailcall, "rt_acr_pfold_par", map_fn, combine, init, coll, n, sub]
+                ]
+            ]
+        ]
+    ].
+
+%% Provide the chunk-group distribution of a large pfold.
+% local
+xa_acr_par_fold_par() ->
+    [
+        [
+            routine,
+            "rt_acr_pfold_par",
+            [[map_fn, val], [combine, val], [init, val], [coll, val], [n, i64], [sub, i64]],
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
+                    [max_g0, i64, [shl, nw, 2]],
+                    [max_g, i64, ['if', ['<', max_g0, 2], 2, ['if', ['>', max_g0, 64], 64, max_g0]]],
+                    [k0, i64, [shr, n, 5]],
+                    [nchunks, i64, ['if', ['<', k0, 1], 1, ['if', ['>', k0, 4096], 4096, k0]]],
+                    [ngroups, i64, ['if', ['>', nchunks, max_g], max_g, nchunks]],
+                    [gfuts, val, [call, "rt_w2p_alloc_vec_nil", ngroups]],
+                    [g, i64, 1]
+                ],
+                [
+                    while,
+                    ['<', g, ngroups],
                     [
                         'let*',
                         [
-                            [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
-                            [max_c0, i64, [shl, nw, 2]],
-                            [max_c, i64, ['if', ['<', max_c0, 2], 2, ['if', ['>', max_c0, 64], 64, max_c0]]],
-                            [k0, i64, [shr, n, 5]],
-                            [nchunks, i64, ['if', ['<', k0, 2], 2, ['if', ['>', k0, max_c], max_c, k0]]],
-                            [cfuts, val, [call, "rt_w2p_alloc_vec_nil", nchunks]],
-                            [c, i64, 1]
+                            [c_lo, i64, [udiv, ['*', g, nchunks], ngroups]],
+                            [c_hi, i64, [udiv, ['*', ['+', g, 1], nchunks], ngroups]],
+                            [e_lo, i64, [udiv, ['*', c_lo, n], nchunks]],
+                            [g_coll, val, coll],
+                            [base, i64, 0]
                         ],
                         [
+                            'if',
+                            ['==', sub, 104],
+                            [
+                                progn,
+                                ['set!', g_coll, [call, "rt_acr_par_slice_vec", coll, e_lo, [udiv, ['*', c_hi, n], nchunks]]],
+                                ['set!', base, e_lo]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [[gclo, val, [call, "rt_alloc_clo", ['sym-addr', "rt_acr_pfold_group_entry"], 0, 9, [nil]]]],
+                            [store, val, ['i64->ptr', ['-', ['val->i64', gclo], 4]], 72, ['fix-word', [shl, c_lo, 3]]],
+                            [store, val, ['i64->ptr', ['-', ['val->i64', gclo], 4]], 80, ['fix-word', [shl, c_hi, 3]]],
+                            [store, val, ['i64->ptr', ['-', ['val->i64', gclo], 4]], 88, ['fix-word', [shl, n, 3]]],
+                            [store, val, ['i64->ptr', ['-', ['val->i64', gclo], 4]], 96, ['fix-word', [shl, nchunks, 3]]],
+                            [store, val, ['i64->ptr', ['-', ['val->i64', gclo], 4]], 104, ['fix-word', [shl, base, 3]]],
+                            ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', gclo], 4], 40], ['val->i64', map_fn]],
+                            ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', gclo], 4], 48], ['val->i64', combine]],
+                            ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', gclo], 4], 56], ['val->i64', init]],
+                            ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', gclo], 4], 64], ['val->i64', g_coll]],
+                            [
+                                'let',
+                                [[f, val, [call, "rt_acr_future", gclo]]],
+                                [
+                                    'call-void',
+                                    "rt_rem_slot",
+                                    ['+', ['-', ['val->i64', gfuts], 5], ['+', 16, ['*', g, 8]]],
+                                    ['val->i64', f]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['set!', g, ['+', g, 1]]
+                ],
+                [
+                    'let',
+                    [
+                        [acc, val, init],
+                        [av2, val, [call, "rt_w2p_alloc_vec_nil", 2]],
+                        [c, i64, 0],
+                        [c0_hi, i64, [udiv, nchunks, ngroups]]
+                    ],
+                    [
+                        while,
+                        ['<', c, c0_hi],
+                        [
+                            'let',
+                            [
+                                [
+                                    r,
+                                    val,
+                                    [
+                                        call,
+                                        "rt_acr_pfold_chunk_inline",
+                                        map_fn,
+                                        combine,
+                                        init,
+                                        coll,
+                                        sub,
+                                        [udiv, ['*', c, n], nchunks],
+                                        [udiv, ['*', ['+', c, 1], n], nchunks]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['==', c, 0],
+                                ['set!', acc, r],
+                                [
+                                    progn,
+                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 16], ['val->i64', acc]],
+                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 24], ['val->i64', r]],
+                                    ['set!', acc, [call, "rt_call_clo_task_vec", combine, av2]]
+                                ]
+                            ]
+                        ],
+                        ['set!', c, ['+', c, 1]]
+                    ],
+                    [
+                        'let',
+                        [[gi, i64, 1]],
+                        [
                             while,
-                            ['<', c, nchunks],
+                            ['<', gi, ngroups],
                             [
                                 'let*',
                                 [
-                                    [lo, i64, [udiv, ['*', c, n], nchunks]],
-                                    [hi, i64, [udiv, ['*', ['+', c, 1], n], nchunks]],
-                                    [c_coll, val, coll],
-                                    [c_lo, i64, lo],
-                                    [c_hi, i64, hi]
+                                    [
+                                        rv,
+                                        val,
+                                        [call, "rt_acr_force", [loadx, val, ['i64->ptr', ['-', ['val->i64', gfuts], 5]], gi, 8, 16]]
+                                    ],
+                                    [k, i64, [sar, ['val->i64', [load, val, ['i64->ptr', ['-', ['val->i64', rv], 5]], 16]], 3]],
+                                    [m, i64, ['-', [udiv, ['*', ['+', gi, 1], nchunks], ngroups], [udiv, ['*', gi, nchunks], ngroups]]],
+                                    [j, i64, 0]
+                                ],
+                                [
+                                    while,
+                                    ['<', j, k],
+                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 16], ['val->i64', acc]],
+                                    [
+                                        'call-void',
+                                        "rt_rem_slot",
+                                        ['+', ['-', ['val->i64', av2], 5], 24],
+                                        ['val->i64', [loadx, val, ['i64->ptr', ['-', ['val->i64', rv], 5]], ['+', j, 2], 8, 16]]
+                                    ],
+                                    ['set!', acc, [call, "rt_call_clo_task_vec", combine, av2]],
+                                    ['set!', j, ['+', j, 1]]
                                 ],
                                 [
                                     'if',
-                                    ['==', sub, 104],
-                                    [
-                                        progn,
-                                        ['set!', c_coll, [call, "rt_acr_par_slice_vec", coll, lo, hi]],
-                                        ['set!', c_lo, 0],
-                                        ['set!', c_hi, ['-', hi, lo]]
-                                    ]
-                                ],
-                                [
-                                    'let',
-                                    [[cclo, val, [call, "rt_alloc_clo", ['sym-addr', "rt_w2p_pfold_chunk_entry"], 0, 6, [nil]]]],
-                                    [store, val, ['i64->ptr', ['-', ['val->i64', cclo], 4]], 72, ['fix-word', [shl, c_lo, 3]]],
-                                    [store, val, ['i64->ptr', ['-', ['val->i64', cclo], 4]], 80, ['fix-word', [shl, c_hi, 3]]],
-                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 40], ['val->i64', map_fn]],
-                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 48], ['val->i64', combine]],
-                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 56], ['val->i64', init]],
-                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 64], ['val->i64', c_coll]],
-                                    [
-                                        'let',
-                                        [[f, val, [call, "rt_acr_future", cclo]]],
-                                        [
-                                            'call-void',
-                                            "rt_rem_slot",
-                                            ['+', ['-', ['val->i64', cfuts], 5], ['+', 16, ['*', c, 8]]],
-                                            ['val->i64', f]
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            ['set!', c, ['+', c, 1]]
-                        ],
-                        [
-                            'let*',
-                            [
-                                [hi0, i64, [udiv, n, nchunks]],
-                                [acc, val, init],
-                                [av1, val, [call, "rt_w2p_alloc_vec_nil", 1]],
-                                [av2, val, [call, "rt_w2p_alloc_vec_nil", 2]],
-                                [i, i64, 0]
-                            ],
-                            [
-                                while,
-                                ['<', i, hi0],
-                                [
-                                    'let',
-                                    [
-                                        [
-                                            el,
-                                            val,
-                                            [
-                                                'if',
-                                                ['==', sub, 104],
-                                                [loadx, val, ['i64->ptr', ['-', ['val->i64', coll], 5]], i, 8, 16],
-                                                [call, "rt_w2p_coll_elem", coll, i]
-                                            ]
-                                        ]
-                                    ],
-                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av1], 5], 16], ['val->i64', el]],
-                                    [
-                                        'let',
-                                        [[mv, val, [call, "rt_call_clo_task_vec", map_fn, av1]]],
-                                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 16], ['val->i64', acc]],
-                                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 24], ['val->i64', mv]],
-                                        ['set!', acc, [call, "rt_call_clo_task_vec", combine, av2]]
-                                    ]
-                                ],
-                                ['set!', i, ['+', i, 1]]
-                            ],
-                            [
-                                'let',
-                                [[ci, i64, 1]],
-                                [
-                                    while,
-                                    ['<', ci, nchunks],
+                                    ['<', k, m],
                                     [
                                         'let*',
                                         [
-                                            [f, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', cfuts], 5]], ci, 8, 16]],
-                                            [cr, val, [call, "rt_acr_force", f]]
+                                            [err, val, [load, val, ['i64->ptr', ['-', ['val->i64', rv], 5]], 24]],
+                                            [emsg, val, ['if', ['==', ['and', ['val->i64', err], 7], 2], err, [call, "rt_b_format_sexp", err]]]
                                         ],
-                                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 16], ['val->i64', acc]],
-                                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 24], ['val->i64', cr]],
-                                        ['set!', acc, [call, "rt_call_clo_task_vec", combine, av2]]
-                                    ],
-                                    ['set!', ci, ['+', ci, 1]]
+                                        ['call-void', "rt_fatal_str", emsg],
+                                        [ret, [nil]]
+                                    ]
                                 ]
                             ],
-                            [ret, acc]
+                            ['set!', gi, ['+', gi, 1]]
+                        ]
+                    ],
+                    [ret, acc]
+                ]
+            ]
+        ]
+    ].
+
+%% Provide the per-chunk folds of a large pfold.
+% local
+xa_acr_par_fold_chunks() ->
+    [
+        [
+            routine,
+            "rt_acr_pfold_group_entry",
+            nil,
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [self, val, ['clo-self']],
+                    [sp, ptr, ['i64->ptr', ['-', ['val->i64', self], 4]]],
+                    [map_fn, val, [load, val, sp, 40]],
+                    [comb, val, [load, val, sp, 48]],
+                    [init, val, [load, val, sp, 56]],
+                    [coll, val, [load, val, sp, 64]],
+                    [c_lo, i64, [sar, ['val->i64', [load, val, sp, 72]], 3]],
+                    [c_hi, i64, [sar, ['val->i64', [load, val, sp, 80]], 3]],
+                    [n, i64, [sar, ['val->i64', [load, val, sp, 88]], 3]],
+                    [nchunks, i64, [sar, ['val->i64', [load, val, sp, 96]], 3]],
+                    [base, i64, [sar, ['val->i64', [load, val, sp, 104]], 3]],
+                    [out, val, [call, "rt_w2p_alloc_vec_nil", ['+', ['-', c_hi, c_lo], 2]]],
+                    [c, i64, c_lo],
+                    [k, i64, 0]
+                ],
+                [
+                    while,
+                    ['<', c, c_hi],
+                    [
+                        'let',
+                        [[cclo, val, [call, "rt_alloc_clo", ['sym-addr', "rt_w2p_pfold_chunk_entry"], 0, 6, [nil]]]],
+                        [
+                            store,
+                            val,
+                            ['i64->ptr', ['-', ['val->i64', cclo], 4]],
+                            72,
+                            ['fix-word', [shl, ['-', [udiv, ['*', c, n], nchunks], base], 3]]
+                        ],
+                        [
+                            store,
+                            val,
+                            ['i64->ptr', ['-', ['val->i64', cclo], 4]],
+                            80,
+                            ['fix-word', [shl, ['-', [udiv, ['*', ['+', c, 1], n], nchunks], base], 3]]
+                        ],
+                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 40], ['val->i64', map_fn]],
+                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 48], ['val->i64', comb]],
+                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 56], ['val->i64', init]],
+                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', cclo], 4], 64], ['val->i64', coll]],
+                        [
+                            'let*',
+                            [
+                                [res, val, ['call-rt', "rt_b_xa_try", cclo]],
+                                [tag, val, [load, val, ['i64->ptr', ['-', ['val->i64', res], 5]], 16]],
+                                [payload, val, [load, val, ['i64->ptr', ['-', ['val->i64', res], 5]], 24]]
+                            ],
+                            [
+                                'if',
+                                ['==', [call, "rt_w2p_is_ok_sym", tag], 0],
+                                [
+                                    progn,
+                                    ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', out], 5], 24], ['val->i64', payload]],
+                                    ['set!', c, c_hi]
+                                ],
+                                [
+                                    progn,
+                                    [
+                                        'call-void',
+                                        "rt_rem_slot",
+                                        ['+', ['-', ['val->i64', out], 5], ['+', 32, ['*', k, 8]]],
+                                        ['val->i64', payload]
+                                    ],
+                                    ['set!', k, ['+', k, 1]],
+                                    ['set!', c, ['+', c, 1]]
+                                ]
+                            ]
                         ]
                     ]
-                ]
+                ],
+                [store, val, ['i64->ptr', ['-', ['val->i64', out], 5]], 16, ['fix-word', [shl, k, 3]]],
+                [ret, out]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_pfold_chunk_inline",
+            [[map_fn, val], [combine, val], [init, val], [coll, val], [sub, i64], [lo, i64], [hi, i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [
+                    [acc, val, init],
+                    [av1, val, [call, "rt_w2p_alloc_vec_nil", 1]],
+                    [av2, val, [call, "rt_w2p_alloc_vec_nil", 2]],
+                    [i, i64, lo]
+                ],
+                [
+                    while,
+                    ['<', i, hi],
+                    [
+                        'let',
+                        [
+                            [
+                                el,
+                                val,
+                                [
+                                    'if',
+                                    ['==', sub, 104],
+                                    [loadx, val, ['i64->ptr', ['-', ['val->i64', coll], 5]], i, 8, 16],
+                                    [call, "rt_w2p_coll_elem", coll, i]
+                                ]
+                            ]
+                        ],
+                        ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av1], 5], 16], ['val->i64', el]],
+                        [
+                            'let',
+                            [[mv, val, [call, "rt_call_clo_task_vec", map_fn, av1]]],
+                            ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 16], ['val->i64', acc]],
+                            ['call-void', "rt_rem_slot", ['+', ['-', ['val->i64', av2], 5], 24], ['val->i64', mv]],
+                            ['set!', acc, [call, "rt_call_clo_task_vec", combine, av2]]
+                        ]
+                    ],
+                    ['set!', i, ['+', i, 1]]
+                ],
+                [ret, acc]
             ]
         ]
     ].
@@ -1594,7 +1780,16 @@ xa_acr_par_run_abi() ->
 xa_acr_par_abi_routines() ->
     xa_append_fast(
         xa_acr_par_future_abi(),
-        xa_append_fast(xa_acr_par_map_abi(), xa_append_fast(xa_acr_par_fold_abi(), xa_acr_par_run_abi()))
+        xa_append_fast(
+            xa_acr_par_map_abi(),
+            xa_append_fast(
+                xa_acr_par_fold_abi(),
+                xa_append_fast(
+                    xa_acr_par_fold_par(),
+                    xa_append_fast(xa_acr_par_fold_chunks(), xa_acr_par_run_abi())
+                )
+            )
+        )
     ).
 
 %% Return the complete list of trusted Alien-S v2 forms for the ACR structured parallelism module.
@@ -1616,6 +1811,9 @@ xa_acr_par_expected_sigs() ->
         ["rt_acr_pmap_vec", ["val", "val"], ["val"]],
         ["rt_acr_pmap", ["val", "val"], ["val"]],
         ["rt_acr_pfold", ["val", "val", "val", "val"], ["val"]],
+        ["rt_acr_pfold_par", ["val", "val", "val", "val", "i64", "i64"], ["val"]],
+        ["rt_acr_pfold_group_entry", nil, ["val"]],
+        ["rt_acr_pfold_chunk_inline", ["val", "val", "val", "val", "i64", "i64", "i64"], ["val"]],
         ["rt_acr_par_run", ["val"], ["val"]]
     ].
 
