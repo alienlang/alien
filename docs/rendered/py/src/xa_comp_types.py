@@ -1337,7 +1337,11 @@ def xa_strbuf_update_p(hn, argc):
             if al_equal(argc, 2)
             else None
         ),
-        lambda: (al_equal(argc, 4) and al_equal(hn, "strbuf-push-slice!"))
+        lambda: (
+            xa_str_in(hn, "strbuf-push-slice!", "strbuf-push-backref!")
+            if al_equal(argc, (3 if al_equal(hn, "strbuf-push-backref!") else 4))
+            else None
+        )
     )
 
 # Filters builtin signatures by initial byte before checking arity and argument position.

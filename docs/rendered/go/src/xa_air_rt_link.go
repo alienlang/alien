@@ -514,6 +514,7 @@ func xaAirRtBcloTable() any {
 			[]any{"strbuf_push_str", 2},
 			[]any{"strbuf_push_i64", 2},
 			[]any{"strbuf_push_slice", 4},
+			[]any{"strbuf_push_backref", 3},
 			[]any{"bytes_i64_at", 2},
 			[]any{"slice", 3},
 			[]any{"slicep", 1},

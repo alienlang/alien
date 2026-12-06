@@ -15612,6 +15612,8 @@ xaeDefB(xaeBStrbufToStr, "strbuf-to-str", strbufToStr, any);
 
 xaeDefB(xaeBStrbufClear, "strbuf-clear!", strbufClearBang, any);
 
+xaeDefB(xaeBStrbufPushBackref, "strbuf-push-backref!", strbufPushBackrefBang, any, any, any);
+
 /** Delegate span validation and copy-on-write to the native shared append. */
 // local
 /** @param {readonly unknown[]} args @param {unknown} genv @returns {Strbuf} */
@@ -27645,6 +27647,10 @@ function xaeDispatchPure2(bname, argVals, genv) {
     {
       return xaeBStrbufPushSlice(argVals, genv);
     }
+    case sym("strbuf-push-backref!"):
+    {
+      return xaeBStrbufPushBackref(argVals, genv);
+    }
     case sym("strbuf-push-i64!"):
     {
       return xaeBStrbufPushI64(argVals, genv);
@@ -28684,6 +28690,7 @@ function xaeDispatchBuiltin(bname, argVals, genv) {
     case sym("strbuf-push-str!"):
     case sym("strbuf-push-slice!"):
     case sym("strbuf-push-i64!"):
+    case sym("strbuf-push-backref!"):
     case sym("strbuf-to-str"):
     case sym("strbuf-clear!"):
     {
@@ -28944,6 +28951,7 @@ function xaeMakeEnvEx(isChild) {
     sym("strbuf-push-str!"),
     sym("strbuf-push-slice!"),
     sym("strbuf-push-i64!"),
+    sym("strbuf-push-backref!"),
     sym("strbuf-to-str"),
     sym("strbuf-clear!"),
     sym("slice"),

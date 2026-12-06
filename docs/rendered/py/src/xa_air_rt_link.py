@@ -423,6 +423,7 @@ def xa_air_rt_bclo_table():
         ["strbuf_push_str", 2],
         ["strbuf_push_i64", 2],
         ["strbuf_push_slice", 4],
+        ["strbuf_push_backref", 3],
         ["bytes_i64_at", 2],
         ["slice", 3],
         ["slicep", 1],

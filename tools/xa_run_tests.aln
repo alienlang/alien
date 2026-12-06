@@ -1760,6 +1760,7 @@
                         "tests/exp_regex_test.aln" "tests/exp_regex_redos_test.aln" "tests/exp_regex_diff_test.aln"
                         "tests/exp_regex_perf_time.aln"
                         "tests/exp_deflate_test.aln" "tests/exp_deflate_bomb_time.aln"
+                        "tests/exp_zstd_test.aln" "tests/exp_lz4_test.aln" "tests/exp_compression_scale_test.aln" "tests/exp_compression_mutations_test.aln"
                         "tests/exp_crypto_test.aln" "tests/exp_crypto_mem_test.aln" "tests/exp_webauth_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
                         "tests/exp_wasm_scale_test.aln"
                         "tests/exp_archive_test.aln" "tests/exp_archive_bomb_time.aln"
@@ -1788,6 +1789,17 @@
                 (append ex-fs
                   (append bench-fs
                     (append script-fs test-fs)))))))))))
+
+;; Adds the experimental compression gates to the regular test wave.
+(def xrt-compression-jobs (cfg)
+  (let* ((repo (get cfg "repo"))
+         (wd (if (get cfg "need-cd") repo nil))
+         (env (list (cons "PATH" (get cfg "script-path")))))
+    (list
+      (xrt-cmd-job "exp-zstd-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "zstd")) env wd nil)
+      (xrt-cmd-job "exp-lz4-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "lz4")) env wd nil))))
 
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
@@ -2026,7 +2038,7 @@
   (let ((test-config (sh/mktemp-dir "alien-tcfg")))
     (if (null test-config)
       (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
-      (let* ((w1 (xrt-wave1-jobs cfg irv-log))
+      (let* ((w1 (append (xrt-wave1-jobs cfg irv-log) (xrt-compression-jobs cfg)))
              (st1 (if (> jobs 1)
                     (xrt-run-wave st jobs w1)
                     (xrt-run-serial-list st w1)))

@@ -25945,6 +25945,8 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_strbuf_push_str(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-push-slice!") {
         xae_b_strbuf_push_slice(arg_vals, genv)
+    } else if __xar_case_k == sym("strbuf-push-backref!") {
+        xae_b_strbuf_push_backref(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-push-i64!") {
         xae_b_strbuf_push_i64(arg_vals, genv)
     } else if __xar_case_k == sym("strbuf-to-str") {
@@ -26486,7 +26488,7 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_pfold(arg_vals, genv)
     } else if __xar_case_k == sym("force") {
         xae_b_force(arg_vals, genv)
-    } else if __xar_case_k == sym("strbuf-new") || __xar_case_k == sym("strbuf-len") || __xar_case_k == sym("strbuf-push-byte!") || __xar_case_k == sym("strbuf-push-str!") || __xar_case_k == sym("strbuf-push-slice!") || __xar_case_k == sym("strbuf-push-i64!") || __xar_case_k == sym("strbuf-to-str") || __xar_case_k == sym("strbuf-clear!") {
+    } else if __xar_case_k == sym("strbuf-new") || __xar_case_k == sym("strbuf-len") || __xar_case_k == sym("strbuf-push-byte!") || __xar_case_k == sym("strbuf-push-str!") || __xar_case_k == sym("strbuf-push-slice!") || __xar_case_k == sym("strbuf-push-i64!") || __xar_case_k == sym("strbuf-push-backref!") || __xar_case_k == sym("strbuf-to-str") || __xar_case_k == sym("strbuf-clear!") {
         xae_dispatch_strbuf(bname, arg_vals, genv)
     } else if __xar_case_k == sym("read-file") || __xar_case_k == sym("mmap-file") || __xar_case_k == sym("write-file") || __xar_case_k == sym("write-stdout") || __xar_case_k == sym("append-file") || __xar_case_k == sym("read-line") || __xar_case_k == sym("bytes-write-file") || __xar_case_k == sym("spawn") || __xar_case_k == sym("make-pid") || __xar_case_k == sym("send") || __xar_case_k == sym("recv") || __xar_case_k == sym("recv-timeout") || __xar_case_k == sym("monitor") || __xar_case_k == sym("node-listen") || __xar_case_k == sym("node-connect") || __xar_case_k == sym("sys-stat") || __xar_case_k == sym("sys-lstat") || __xar_case_k == sym("sys-readlink") || __xar_case_k == sym("sys-getcwd") || __xar_case_k == sym("sys-mkdir") || __xar_case_k == sym("sys-rename") || __xar_case_k == sym("sys-unlink") || __xar_case_k == sym("sys-readdir") || __xar_case_k == sym("sys-exec") || __xar_case_k == sym("proc-spawn") || __xar_case_k == sym("proc-write") || __xar_case_k == sym("proc-read-line") || __xar_case_k == sym("proc-wait") || __xar_case_k == sym("f64") || __xar_case_k == sym("f64->int") || __xar_case_k == sym("int") || __xar_case_k == sym("string-to-number") || __xar_case_k == sym("f64->str") || __xar_case_k == sym("f64sqrt") || __xar_case_k == sym("f64-vec-from-list") || __xar_case_k == sym("f64-vec-dot") || __xar_case_k == sym("f64-vec-add") || __xar_case_k == sym("f64-vec-mul") || __xar_case_k == sym("f64-vec-scale") || __xar_case_k == sym("f64-vec-axpy") || __xar_case_k == sym("i64-vec-make") || __xar_case_k == sym("i64-vec-from-list") || __xar_case_k == sym("i64-vec-sum") || __xar_case_k == sym("f32-vec-make") || __xar_case_k == sym("f32-vec-from-list") || __xar_case_k == sym("f32-vec-dot") || __xar_case_k == sym("f32-vec-add") || __xar_case_k == sym("f32-vec-scale") || __xar_case_k == sym("i32-vec-make") || __xar_case_k == sym("i32-vec-from-list") || __xar_case_k == sym("i32-vec-sum") || __xar_case_k == sym("u8-vec-make") || __xar_case_k == sym("u8-vec-from-list") || __xar_case_k == sym("u8-vec-sum") || __xar_case_k == sym("bytes-byte") || __xar_case_k == sym("bytes-u32") || __xar_case_k == sym("bytes-u64") || __xar_case_k == sym("bytes-concat") || __xar_case_k == sym("bytes-patch-u32") || __xar_case_k == sym("bytes-u32-at") || __xar_case_k == sym("bytes-u64-at") || __xar_case_k == sym("bytes-i64-at") || __xar_case_k == sym("sha256") || __xar_case_k == sym("hmac-sha256") {
         if (xae_genv_try_depth(genv) > 0) {
@@ -26672,6 +26674,7 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("strbuf-push-str!"),
         sym("strbuf-push-slice!"),
         sym("strbuf-push-i64!"),
+        sym("strbuf-push-backref!"),
         sym("strbuf-to-str"),
         sym("strbuf-clear!"),
         sym("slice"),
@@ -31186,6 +31189,7 @@ pub fn al_toplevel() {
     xae_def_b(xae_b_strbuf_push_i64, "strbuf-push-i64!", strbuf_push_i64_bang, any, any);
     xae_def_b(xae_b_strbuf_to_str, "strbuf-to-str", strbuf_to_str, any);
     xae_def_b(xae_b_strbuf_clear, "strbuf-clear!", strbuf_clear_bang, any);
+    xae_def_b(xae_b_strbuf_push_backref, "strbuf-push-backref!", strbuf_push_backref_bang, any, any, any);
     xae_def_b_cap(xae_b_write_file, "write-file", _bangfs, write_file, str, str);
     xae_def_b_cap(xae_b_write_stdout, "write-stdout", _bangio, write_stdout, str);
     xae_def_b_cap(xae_b_append_file, "append-file", _bangfs, append_file, str, str);

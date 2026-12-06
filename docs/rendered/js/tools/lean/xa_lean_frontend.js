@@ -1291,7 +1291,10 @@ function xalBuiltinArityProblem(hd, args) {
 // local
 /** @param {string} op @returns {boolean} */
 function xalUnmodeledBytesP(op) {
-  return (al_eq(op, sym("bytes-find-non-ascii")) || al_eq(op, sym("u8-vec-copy-str")));
+  return (
+    al_eq(op, sym("bytes-find-non-ascii")) ||
+    (al_eq(op, sym("u8-vec-copy-str")) || al_eq(op, sym("strbuf-push-backref!")))
+  );
 }
 
 /** Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude. */
