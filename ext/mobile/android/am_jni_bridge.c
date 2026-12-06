@@ -723,6 +723,8 @@ static const AmSlabConfig *jni_tier_to_cfg(jint tier) {
             return &AM_SLAB_COMPACT;
         case 2:
             return &AM_SLAB_FEED;
+        case 3:
+            return &AM_SLAB_WIDGET;
         default:
             return &AM_SLAB_MAX;
     }
@@ -738,7 +740,7 @@ Java_com_alien_mobile_AlienJniBridge_nativeCreate(JNIEnv *env, jclass cls, jint 
 
 /* 1b. nativeCreateWithTier (feat-compact-slab). Backward-compatible extension:
  * tier 0 (or any unknown value) behaves identically to nativeCreate. Tiers
- * 1 (COMPACT) and 2 (FEED) allocate the smaller slab. */
+ * 1 (COMPACT), 2 (FEED), and 3 (WIDGET) allocate the smaller slabs. */
 JNIEXPORT jlong JNICALL
 Java_com_alien_mobile_AlienJniBridge_nativeCreateWithTier(JNIEnv *env, jclass cls,
                                                           jint hostPolicyMask, jint tier) {
@@ -746,6 +748,20 @@ Java_com_alien_mobile_AlienJniBridge_nativeCreateWithTier(JNIEnv *env, jclass cl
     (void)cls;
     return jni_install_app(am_app_create_with_config((uint32_t)hostPolicyMask,
                                                      jni_tier_to_cfg(tier)));
+}
+
+/* 1c. nativeCreateWithTierProfile (AM_PROFILE_UI_V1). */
+JNIEXPORT jlong JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCreateWithTierProfile(JNIEnv *env, jclass cls,
+                                                                 jint hostPolicyMask,
+                                                                 jint tier, jint profile) {
+    (void)env;
+    (void)cls;
+    if (profile < 0 || !am_profile_valid((uint32_t)profile)) {
+        return 0;
+    }
+    return jni_install_app(am_app_create_with_config_profile(
+        (uint32_t)profile, (uint32_t)hostPolicyMask, jni_tier_to_cfg(tier)));
 }
 
 /* 2. nativeLoadBytecode */
