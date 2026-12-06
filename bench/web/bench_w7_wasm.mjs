@@ -255,6 +255,44 @@ async function drive(inputs, callOne, count, lat, results) {
 
 // Matched persistent HTTP/1.1 keep-alive pool for the Node JSON arm (16 sockets,
 // 1 HTTP POST per RPC, validating status, content-type, <= 1 MiB cap, and decimal string).
+function parseJsonRespHeader(hdrStr) {
+  const firstEnd = hdrStr.indexOf('\r\n');
+  const statusLine = firstEnd >= 0 ? hdrStr.slice(0, firstEnd) : hdrStr;
+  const sp1 = statusLine.indexOf(' ');
+  const statusStr = sp1 >= 0 ? statusLine.slice(sp1 + 1, sp1 + 4) : '';
+  const status = /^[0-9]{3}$/.test(statusStr) ? Number(statusStr) : 0;
+  let cl = -1;
+  let seenCl = false;
+  let badCl = false;
+  let ct = '';
+  let pos = firstEnd >= 0 ? firstEnd + 2 : hdrStr.length;
+  while (pos < hdrStr.length) {
+    const next = hdrStr.indexOf('\r\n', pos);
+    const end = next >= 0 ? next : hdrStr.length;
+    const colon = hdrStr.indexOf(':', pos);
+    if (colon > pos && colon < end) {
+      const name = hdrStr.slice(pos, colon).trim().toLowerCase();
+      const val = hdrStr.slice(colon + 1, end).trim();
+      if (name === 'content-length') {
+        if (seenCl || !/^[0-9]+$/.test(val)) {
+          badCl = true;
+        } else {
+          seenCl = true;
+          const n = Number(val);
+          if (!Number.isSafeInteger(n)) badCl = true;
+          else cl = n;
+        }
+      } else if (name === 'content-type') {
+        ct = val.split(';')[0].trim().toLowerCase();
+      }
+    }
+    if (next < 0) break;
+    pos = next + 2;
+  }
+  if (badCl) cl = -1;
+  return { status, cl, ct };
+}
+
 async function createJsonKeepAlivePool(port, poolSize) {
   const prefix = `POST ${RPC_PATH} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: `;
   function openSlot() {
@@ -263,35 +301,37 @@ async function createJsonKeepAlivePool(port, poolSize) {
       sock.setNoDelay(true);
       let rxBuf = Buffer.alloc(0);
       let pending = null;
-      const failPending = (err) => {
+      let dead = false;
+      let connected = false;
+      const killSlot = (err) => {
+        dead = true;
+        rxBuf = Buffer.alloc(0);
+        sock.destroy();
         if (!pending) return;
         const p = pending;
         pending = null;
         clearTimeout(p.timer);
-        sock.destroy();
         p.reject(err);
       };
       const tryParse = () => {
         if (!pending) return;
         const hdrEnd = rxBuf.indexOf('\r\n\r\n');
-        if (hdrEnd < 0) return;
-        const hdrStr = rxBuf.subarray(0, hdrEnd).toString('latin1');
-        const firstEnd = hdrStr.indexOf('\r\n');
-        const statusLine = firstEnd >= 0 ? hdrStr.slice(0, firstEnd) : hdrStr;
-        const status = Number(statusLine.slice(statusLine.indexOf(' ') + 1, statusLine.indexOf(' ') + 4));
-        const clM = hdrStr.match(/content-length:\s*(\d+)/i);
-        const ctM = hdrStr.match(/content-type:\s*([^\r\n;]+)/i);
-        const cl = clM ? Number(clM[1]) : -1;
-        if (cl < 0 || cl > 1024 * 1024) return failPending(new Error(`[FAIL] JSON baseline invalid content-length ${cl}`));
+        if (hdrEnd < 0) {
+          if (rxBuf.length > 65536) killSlot(new Error('[FAIL] JSON baseline response header exceeds 64 KiB'));
+          return;
+        }
+        if (hdrEnd > 65536) return killSlot(new Error('[FAIL] JSON baseline response header exceeds 64 KiB'));
+        const { status, cl, ct } = parseJsonRespHeader(rxBuf.subarray(0, hdrEnd).toString('latin1'));
+        if (cl < 0 || cl > 1024 * 1024) return killSlot(new Error(`[FAIL] JSON baseline invalid content-length ${cl}`));
         const total = hdrEnd + 4 + cl;
         if (rxBuf.length < total) return;
+        if (rxBuf.length > total) return killSlot(new Error('[FAIL] JSON baseline unsolicited trailing bytes'));
         const body = rxBuf.subarray(hdrEnd + 4, total);
-        rxBuf = rxBuf.length === total ? Buffer.alloc(0) : rxBuf.subarray(total);
+        rxBuf = Buffer.alloc(0);
         const p = pending;
         pending = null;
         clearTimeout(p.timer);
         if (status < 200 || status >= 300) return p.reject(new Error(`[FAIL] JSON baseline HTTP ${status}`));
-        const ct = ctM ? ctM[1].trim().toLowerCase() : '';
         if (ct !== 'application/json') return p.reject(new Error(`[FAIL] JSON baseline unexpected content-type ${ct}`));
         try {
           const data = JSON.parse(body.toString('utf8'));
@@ -303,30 +343,42 @@ async function createJsonKeepAlivePool(port, poolSize) {
           p.reject(e);
         }
       };
-      sock.on('data', (chunk) => { rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]); tryParse(); });
-      sock.on('error', (err) => { if (pending) failPending(err); else reject(err); });
-      sock.on('close', () => { if (pending) failPending(new Error('[FAIL] JSON baseline keep-alive closed')); });
-      sock.on('connect', () => resolve({
-        call(val) {
-          const b = JSON.stringify({ value: val.toString() });
-          const reqStr = `${prefix}${Buffer.byteLength(b)}\r\n\r\n${b}`;
-          return new Promise((res, rej) => {
-            const timer = setTimeout(() => failPending(new Error('[FAIL] JSON baseline deadline exceeded')), 30000);
-            pending = { resolve: res, reject: rej, timer };
-            sock.write(reqStr);
-          });
-        },
-        close() {
-          if (pending) clearTimeout(pending.timer);
-          pending = null;
-          sock.destroy();
-        },
-      }));
+      sock.on('data', (chunk) => {
+        if (dead || !pending) return killSlot(new Error('[FAIL] JSON baseline unsolicited data on idle socket'));
+        rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+        tryParse();
+      });
+      sock.on('error', (err) => { dead = true; if (pending) killSlot(err); else if (!connected) reject(err); });
+      sock.on('close', () => { dead = true; if (pending) killSlot(new Error('[FAIL] JSON baseline keep-alive closed')); else if (!connected) reject(new Error('[FAIL] JSON baseline closed before connect')); });
+      sock.on('connect', () => {
+        connected = true;
+        resolve({
+          call(val) {
+            if (dead || sock.destroyed) return Promise.reject(new Error('[FAIL] JSON baseline keep-alive slot is closed'));
+            if (pending) return Promise.reject(new Error('[FAIL] JSON baseline slot already busy'));
+            const b = JSON.stringify({ value: val.toString() });
+            const reqStr = `${prefix}${Buffer.byteLength(b)}\r\n\r\n${b}`;
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => killSlot(new Error('[FAIL] JSON baseline deadline exceeded')), 30000);
+              pending = { resolve: res, reject: rej, timer };
+              sock.write(reqStr);
+            });
+          },
+          close() {
+            killSlot(new Error('[FAIL] JSON baseline keep-alive pool closed'));
+          },
+        });
+      });
     });
   }
   const slots = await Promise.all(Array.from({ length: poolSize }, () => openSlot()));
   return {
-    callSlot(slotIdx, val) { return slots[slotIdx].call(val); },
+    callSlot(slotIdx, val) {
+      if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= slots.length) {
+        return Promise.reject(new RangeError(`[FAIL] JSON baseline invalid slot index ${slotIdx}`));
+      }
+      return slots[slotIdx].call(val);
+    },
     close() { for (const s of slots) s.close(); },
   };
 }
