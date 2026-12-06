@@ -233495,12 +233495,13 @@ zE U2 ^ !zE0 #AA
 ;;; `| 4` for a static string address). Every compiled instruction that touches its `xq_*` slot first calls
 ;;; `xa_qs_chk`, which on first use relocates the image, patches the atoms from the frozen symbol, bignum, f64 and
 ;;; string sources, stores the tagged root in the slot and publishes the descriptor flag under a per-quote spin lock.
-;;; The fix allocates nothing and preserves the flags and every register, so the patched site needs no safepoint.
-;;; Images lie outside every heap like the retired init prefix, and each quote keeps one identity for the process.
+;;; The fix allocates nothing and preserves flags/registers; images live outside the heap with fixed identity.
 
-;; Smallest cons-cell count for which a quoted datum skips startup construction and ships as a lazily fixed static
-;; image; it is far above every quote of the tools and benchmarks, so only compiler-sized runtime ASTs qualify.
-(def xa-qs-min-cells () 1024)
+;; Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
+(def xa-qs-min-cells () 128)
+
+;; Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
+(def xa-qs-prefault-p (imgs n) (if (null imgs) (fx>= n 65536) (xa-qs-prefault-p (cdr imgs) (fx+ n (nth 2 (car imgs))))))
 
 ;; True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
 (def xa-qs-marker-p (hd)
@@ -233876,7 +233877,7 @@ zE U2 ^ !zE0 #AA
              (st1 (at ir 1))
              (epr (xa-cmod-intern-str "ALIEN_NO_PREFAULT=" (at st1 0)))
              (qmod1 (cdr epr))
-             (pre-ir (xa-qs-prefault-ir (xa-obj-sym "xstr_" (car epr) qmod1)))
+             (pre-ir (if (xa-qs-prefault-p (at ir 0) 0) (xa-qs-prefault-ir (xa-obj-sym "xstr_" (car epr) qmod1)) nil))
              (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) sq nil))
              (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir))
              (sst2 (xa-stream-add-ir (xa-qs-routines-ir) 4194304 (cdr ipr))))
