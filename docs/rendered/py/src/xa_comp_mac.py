@@ -955,6 +955,14 @@ def xa_builtin_info_f64(name):
         return [6, "rt_b_f64_vec_mask_filter", "rt_clo_f64_vec_mask_filter"]
     elif al_equal(name, "f64-vec-mask-dot"):
         return [4, "rt_b_f64_vec_mask_dot", "rt_clo_f64_vec_mask_dot"]
+    elif al_equal(name, "f64-beam-reset"):
+        return [4, "rt_b_f64_beam_reset", "rt_clo_f64_beam_reset"]
+    elif al_equal(name, "f64-beam-merge"):
+        return [7, "rt_b_f64_beam_merge", "rt_clo_f64_beam_merge"]
+    elif al_equal(name, "f64-beam-pop"):
+        return [2, "rt_b_f64_beam_pop", "rt_clo_f64_beam_pop"]
+    elif al_equal(name, "f64-beam-sort"):
+        return [3, "rt_b_f64_beam_sort", "rt_clo_f64_beam_sort"]
     else:
         return xa_word_builtin_info(name)
 
@@ -980,6 +988,16 @@ def xa_builtin_info_f32(name):
         return [2, "rt_b_f32_vec_scale", "rt_clo_f32_vec_scale"]
     elif al_equal(name, "f32-vec-sum"):
         return [1, "rt_b_f32_vec_sum", "rt_clo_f32_vec_sum"]
+    elif al_equal(name, "f32-vec-dot-batch"):
+        return [8, "rt_b_f32_vec_dot_batch", "rt_clo_f32_vec_dot_batch"]
+    elif al_equal(name, "f32-vec-dot-rows"):
+        return [7, "rt_b_f32_vec_dot_rows", "rt_clo_f32_vec_dot_rows"]
+    elif al_equal(name, "f32-vec-dot-at"):
+        return [5, "rt_b_f32_vec_dot_at", "rt_clo_f32_vec_dot_at"]
+    elif al_equal(name, "f32-beam-step"):
+        return [10, "rt_b_f32_beam_step", "rt_clo_f32_beam_step"]
+    elif al_equal(name, "f32-vec-rng-select"):
+        return [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     else:
         return None
 
@@ -3152,7 +3170,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) or
                 (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel"))) or
-                (al_equal(argc, 4) and al_equal(hname, "f64-vec-mask-dot"))):
+                (al_equal(argc, 4) and al_equal(hname, "f64-vec-mask-dot")) or
+                (al_equal(argc, 5) and al_equal(hname, "f32-vec-dot-at"))):
                 return "f64"
             elif ((al_equal(argc, 1) and al_equal(hname, "f64-vec-from-list")) or
                 (al_equal(argc, 2) and
@@ -3160,7 +3179,13 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 2) and al_equal(hname, "ffi-read-f64-vec")) or
                 (al_equal(argc, 3) and
                     al_truthy(xa_str_in(hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"))) or
-                (al_equal(argc, 5) and al_equal(hname, "f64-vec-scatter-add"))):
+                (al_equal(argc, 5) and al_equal(hname, "f64-vec-scatter-add")) or
+                (al_equal(argc, 8) and al_equal(hname, "f32-vec-dot-batch")) or
+                (al_equal(argc, 7) and al_truthy(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge"))) or
+                (al_equal(argc, 10) and al_equal(hname, "f32-beam-step")) or
+                (al_equal(argc, 4) and al_equal(hname, "f64-beam-reset")) or
+                (al_equal(argc, 2) and al_equal(hname, "f64-beam-pop")) or
+                (al_equal(argc, 3) and al_equal(hname, "f64-beam-sort"))):
                 return "f64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "f32-vec-from-list")) or
                 (al_equal(argc, 2) and
@@ -3182,7 +3207,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 4) and al_equal(hname, "i32-vec-filter-sel")) or
                 (al_equal(argc, 5) and
                     al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) or
-                (al_equal(argc, 7) and al_equal(hname, "i32-vec-pack-cond"))):
+                (al_equal(argc, 7) and al_equal(hname, "i32-vec-pack-cond")) or
+                (al_equal(argc, 10) and al_equal(hname, "f32-vec-rng-select"))):
                 return "i32-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "u8-vec-from-list")) or
                 (al_equal(argc, 2) and
