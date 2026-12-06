@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -192,9 +192,12 @@ func xaAirRtSSmallP(k any) any {
 	return (numberp(k) && (!f64p(k)) && (k >= -2147483648) && (k <= 2147483647))
 }
 
-// Records fact a - b <= c, dropping trivial or oversized facts and keeping only the tightest c per (a, b).
+// Records the tightest fact per pair. Bounds relative to zero may describe the entire signed range.
 func xaAirRtSFactAdd(fs any, a any, b any, c any) any {
-	if (!alTruthy(xaAirRtSSmallP(c))) {
+	if (!(alTruthy(xaAirRtSSmallP(c)) ||
+		((alEqual(a, xaAirRtSZero()) || alEqual(b, xaAirRtSZero())) &&
+			(c >= -9223372036854775808) &&
+			(c <= alBigInt("9223372036854775808"))))) {
 		return fs
 	} else if (alEqual(a, b) && (c >= 0)) {
 		return fs
@@ -640,8 +643,7 @@ func xaAirRtSFlowSyms(stk any, acc any) any {
 	}
 }
 
-// Collects the symbols a value can be a linear alias of: locals and slices of (len s) reached through +, -
-// and the arms of an if-expression (other operators and loads cannot alias an index for the prover).
+// Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
 func xaAirRtSValueSyms(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -654,7 +656,11 @@ func xaAirRtSValueSyms(stk any, acc any) any {
 			)
 		} else if (alTruthy(xaAirRtSFormP(x, 2)) && alEq(alHead(x), alSym("len"))) {
 			return xaAirRtSValueSyms(alCons(nth(1, x), alTail(stk)), acc)
-		} else if (alTruthy(xaAirRtSFormP(x, 3)) && (alEq(alHead(x), alSym("+")) || alEq(alHead(x), alSym("-")))) {
+		} else if (alTruthy(xaAirRtSFormP(x, 3)) &&
+			alTruthy(xaAirRtInListP(
+				alHead(x),
+				[]any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("shr")},
+			))) {
 			return xaAirRtSValueSyms(alCons(nth(1, x), alCons(nth(2, x), alTail(stk))), acc)
 		} else if (alTruthy(xaAirRtSFormP(x, 4)) && alEq(alHead(x), alSym("if"))) {
 			return xaAirRtSValueSyms(alCons(nth(2, x), alCons(nth(3, x), alTail(stk))), acc)
@@ -1014,34 +1020,36 @@ func xaAirRtSCmpFacts(op any, a any, b any, pol any, env any, fs any) any {
 
 // Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
 func xaAirRtSCmpFactsLin(op any, a any, b any, pol any, env any, fs any) any {
-	la := xaAirRtSRelLin(a, env, fs)
-	lb := xaAirRtSRelLin(b, env, fs)
+	fa := xaAirRtSAfterRead(a, env, fs, fs)
+	fs_2 := xaAirRtSAfterRead(b, env, fs, fa)
+	la := xaAirRtSRelLin(a, env, fs_2)
+	lb := xaAirRtSRelLin(b, env, fs_2)
 	z := alCons(xaAirRtSZero(), 0)
 	if alEq(op, alSym("<")) {
 		if alTruthy(pol) {
-			return xaAirRtSFactLin(fs, la, lb, -1)
+			return xaAirRtSFactLin(fs_2, la, lb, -1)
 		} else {
-			return xaAirRtSFactLin(fs, lb, la, 0)
+			return xaAirRtSFactLin(fs_2, lb, la, 0)
 		}
 	} else if alEq(op, alSym("<=")) {
 		if alTruthy(pol) {
-			return xaAirRtSFactLin(fs, la, lb, 0)
+			return xaAirRtSFactLin(fs_2, la, lb, 0)
 		} else {
-			return xaAirRtSFactLin(fs, lb, la, -1)
+			return xaAirRtSFactLin(fs_2, lb, la, -1)
 		}
 	} else if ((alEq(op, alSym("=")) && alTruthy(pol)) || (alEq(op, alSym("!=")) && (!alTruthy(pol)))) {
-		return xaAirRtSFactLin(xaAirRtSFactLin(fs, la, lb, 0), lb, la, 0)
+		return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, la, lb, 0), lb, la, 0)
 	} else if (alEq(op, alSym("u<")) || alEq(op, alSym("u<="))) {
 		strict := func() any { if alEq(op, alSym("u<")) { return -1 }; return 0 }()
-		if (alTruthy(pol) && alTruthy(xaAirRtSNonnegP(fs, lb))) {
-			return xaAirRtSFactLin(xaAirRtSFactLin(fs, z, la, 0), la, lb, strict)
-		} else if ((!alTruthy(pol)) && alTruthy(xaAirRtSNonnegP(fs, la)) && alTruthy(xaAirRtSNonnegP(fs, lb))) {
-			return xaAirRtSFactLin(fs, lb, la, (-1 - strict))
+		if (alTruthy(pol) && alTruthy(xaAirRtSNonnegP(fs_2, lb))) {
+			return xaAirRtSFactLin(xaAirRtSFactLin(fs_2, z, la, 0), la, lb, strict)
+		} else if ((!alTruthy(pol)) && alTruthy(xaAirRtSNonnegP(fs_2, la)) && alTruthy(xaAirRtSNonnegP(fs_2, lb))) {
+			return xaAirRtSFactLin(fs_2, lb, la, (-1 - strict))
 		} else {
-			return fs
+			return fs_2
 		}
 	} else {
-		return fs
+		return fs_2
 	}
 }
 
@@ -1106,15 +1114,129 @@ func xaAirRtSAssignIf(fs any, x any, e any, env any) any {
 	)
 }
 
-// Facts after local x takes the value of source expression e (if-expressions join both arms);
-// a local that cannot matter to a bounds proof just loses its facts.
+// Returns the absolute upper bound of a linear expression, if known against zero.
+func xaAirRtSUpper(e any, env any, fs any) any {
+	l := xaAirRtSLin(e, env, fs)
+	hi := func() any { if (l == nil) { return nil }; return xaAirRtSBound(fs, alHead(l), xaAirRtSZero()) }()
+	if (hi == nil) {
+		return nil
+	} else {
+		return (hi + alTail(l))
+	}
+}
+
+// A nonnegative AND operand bounds the result above and clears its sign bit.
+func xaAirRtSMaskUpper(e any, env any, fs any) any {
+	c := xaAirRtSConstForm(e, env)
+	k := func() any { if numberp(e) { return e }; return c }()
+	hi := func() any { if (k == nil) { return xaAirRtSUpper(e, env, fs) }; return k }()
+	if ((!(hi == nil)) &&
+		(hi >= 0) &&
+		((!(k == nil)) || alTruthy(xaAirRtSNonnegP(fs, xaAirRtSLin(e, env, fs))))) {
+		return hi
+	} else {
+		return nil
+	}
+}
+
+// Bounds directly recognizable unsigned loads, logical shifts, and nonnegative linear expressions.
+func xaAirRtSUpperAtom(e any, env any, fs any) any {
+	span := xaAirRtSReadSpan(e, env)
+	if (!(span == nil)) {
+		w := nth(3, span)
+		if (w < 8) {
+			return (xaAirOptPow2Val((8 * w), 1) - 1)
+		} else {
+			return nil
+		}
+	} else if (alTruthy(xaAirRtSFormP(e, 3)) && alEq(alHead(e), alSym("shr"))) {
+		k := nth(2, e)
+		n := func() any { if numberp(k) { return alMod((alMod(k, 64) + 64), 64) }; return 0 }()
+		if (n > 0) {
+			return (xaAirOptPow2Val((64 - n), 1) - 1)
+		} else {
+			return nil
+		}
+	} else {
+		return xaAirRtSMaskUpper(e, env, fs)
+	}
+}
+
+// Combines two bounds, rejecting additions and multiplications that can wrap into the signed range.
+func xaAirRtSUpperMerge(op any, a any, b any) any {
+	if alEq(op, alSym("bit-and")) {
+		if (a == nil) {
+			return b
+		} else if (b == nil) {
+			return a
+		} else if (a < b) {
+			return a
+		} else {
+			return b
+		}
+	} else if ((a == nil) || (b == nil)) {
+		return nil
+	} else {
+		hi := func() any { if alEq(op, alSym("*")) { return (a * b) }; return (a + b) }()
+		if (hi <= 9223372036854775807) {
+			return hi
+		} else {
+			return nil
+		}
+	}
+}
+
+// Evaluates bounds in postorder using an explicit stack, keeping Stage-0 recursion tail-only.
+func xaAirRtSUpperLoop(work any, vals any, env any, fs any) any {
+	if (work == nil) {
+		return alHead(vals)
+	} else {
+		op := alHead(alHead(work))
+		rest := alTail(work)
+		if alEq(op, alSym("expr")) {
+			e := nth(1, alHead(work))
+			bin := func() any { if alTruthy(xaAirRtSFormP(e, 3)) { return alHead(e) }; return nil }()
+			if alTruthy(xaAirRtInListP(bin, []any{alSym("bit-and"), alSym("+"), alSym("*")})) {
+				return xaAirRtSUpperLoop(
+					alCons([]any{alSym("expr"), nth(1, e)}, alCons([]any{alSym("expr"), nth(2, e)}, alCons([]any{bin}, rest))),
+					vals,
+					env,
+					fs,
+				)
+			} else {
+				return xaAirRtSUpperLoop(rest, alCons(xaAirRtSUpperAtom(e, env, fs), vals), env, fs)
+			}
+		} else {
+			return xaAirRtSUpperLoop(
+				rest,
+				alCons(xaAirRtSUpperMerge(op, alHead(vals), nth(1, vals)), alTail(alTail(vals))),
+				env,
+				fs,
+			)
+		}
+	}
+}
+
+// Returns an absolute upper bound for a nonnegative expression, or nil when it cannot be proved.
+func xaAirRtSUnsignedUpper(e any, env any, fs any) any {
+	return xaAirRtSUpperLoop([]any{[]any{alSym("expr"), e}}, nil, env, fs)
+}
+
+// Facts after local x takes the value of e: use linear relations first, then nonnegative intervals.
 func xaAirRtSAssign(fs any, x any, e any, env any) any {
 	if (!(alTruthy(xaAirRtSRelP(x, env)))) {
 		return xaAirRtSElim(fs, x)
 	} else if (alTruthy(xaAirRtSFormP(e, 4)) && alEq(alHead(e), alSym("if"))) {
 		return xaAirRtSAssignIf(fs, x, e, env)
 	} else {
-		return xaAirRtSAssignLin(fs, x, xaAirRtSRelLin(e, env, fs))
+		l := xaAirRtSRelLin(e, env, fs)
+		next := xaAirRtSAssignLin(fs, x, l)
+		hi := func() any { if (l == nil) { return xaAirRtSUnsignedUpper(e, env, fs) }; return nil }()
+		if (hi == nil) {
+			return next
+		} else {
+			return xaAirRtSFactAdd(xaAirRtSFactAdd(next, xaAirRtSZero(), x, 0), x, xaAirRtSZero(), hi)
+		}
 	}
 }
 
@@ -1130,22 +1252,25 @@ func xaAirRtSAssignLin(fs any, x any, l any) any {
 	}
 }
 
-// Chooses which index checks a w-byte access at source index idx must keep: both, neg, end, or none.
+// Selects residual guards. A proven minimum length permits one unsigned index comparison for wide accesses.
 func xaAirRtSCheckMode(idx any, sl any, w any, env any, fs any) any {
 	l := xaAirRtSLin(idx, env, fs)
+	n := symbolToString(nth(1, sl))
 	lo := xaAirRtSNonnegP(fs, l)
 	hi := alAnd(
 		(!(l == nil)),
 		func() any {
-			return xaAirRtSProve(fs, alHead(l), symbolToString(nth(1, sl)), (0 - (alTail(l) + w)))
+			return xaAirRtSProve(fs, alHead(l), n, (0 - (alTail(l) + w)))
 		},
 	)
 	if (alTruthy(lo) && alTruthy(hi)) {
 		return alSym("none")
-	} else if alTruthy(lo) {
-		return alSym("end")
 	} else if alTruthy(hi) {
 		return alSym("neg")
+	} else if ((w > 1) && alTruthy(xaAirRtSProve(fs, xaAirRtSZero(), n, (0 - w)))) {
+		return alSym("range")
+	} else if alTruthy(lo) {
+		return alSym("end")
 	} else {
 		return alSym("both")
 	}
@@ -1302,7 +1427,7 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env, fs)
 			a := xaAirRtSExpr(nth(2, x), alSym("i64"), env, xaAirRtSCondFacts(nth(1, x), true, env, fs))
 			b := xaAirRtSExpr(nth(3, x), alSym("i64"), env, xaAirRtSCondFacts(nth(1, x), nil, env, fs))
-			return alCons(alSym("i64"), []any{alSym("if"), c, a, b})
+			return alCons(alSym("i64"), xaAirRtSIfValue(c, a, b))
 		} else if ((alEq(op, alSym("and")) || alEq(op, alSym("or"))) && (xaListLen(x) >= 2)) {
 			return alCons(alSym("bool"), alCons(op, xaAirRtSBoolArgs(alTail(x), alEq(op, alSym("and")), env, fs, nil)))
 		} else if (alEq(op, alSym("not")) && alTruthy(xaAirRtSFormP(x, 2))) {
@@ -1327,7 +1452,7 @@ func xaAirRtSExprType(x any, env any, fs any) any {
 		} else if (alTruthy(xaAirRtSFormP(x, 3)) && alTruthy(xaAirRtSShiftP(op))) {
 			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)
 			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
-			return alCons(alSym("i64"), []any{op, a, xaAirRtSShiftCnt(b)})
+			return alCons(alSym("i64"), xaAirRtSShiftExpr(op, a, b))
 		} else {
 			panic("Alien-S: unsupported expression or wrong operand count")
 		}
@@ -1398,12 +1523,106 @@ func xaAirRtSShiftP(op any) any {
 	return xaAirRtInListP(op, []any{alSym("shl"), alSym("shr"), alSym("sar")})
 }
 
-// Mask an i64 shift count modulo 64 (0..63), folding integer literals at expansion time.
-func xaAirRtSShiftCnt(b any) any {
-	if numberp(b) {
-		return alMod((alMod(b, 64) + 64), 64)
+// Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics.
+func xaAirRtSShiftExpr(op any, a any, b any) any {
+	n := func() any { if numberp(b) { return alMod((alMod(b, 64) + 64), 64) }; return b }()
+	if (alEq(op, alSym("shl")) && numberp(a) && numberp(n)) {
+		u := alMod((alMod((a * xaAirOptPow2Val(n, 1)), alBigInt("18446744073709551616")) + alBigInt("18446744073709551616")), alBigInt("18446744073709551616"))
+		return xaAirOptI64Wrap(u)
 	} else {
-		return []any{alSym("and"), b, 63}
+		return []any{op, a, n}
+	}
+}
+
+// Materialize a single-bit mask from a boolean without branching. All other conditional arms stay lazy.
+func xaAirRtSIfValue(c any, a any, b any) any {
+	if (numberp(a) && numberp(b)) {
+		flip := (a == 0)
+		bit := func() any { if alTruthy(flip) { return b }; return a }()
+		z := func() any { if alTruthy(flip) { return a }; return b }()
+		k := xaAirOptU64Pow2Exp(xaAirOptU64Wrap(bit))
+		if ((z == 0) && (bit == 1)) {
+			return []any{
+				alSym("zext"),
+				alSym("i64"),
+				func() any { if alTruthy(flip) { return []any{alSym("not"), c} }; return c }(),
+			}
+		} else if ((z == 0) && (k >= 0)) {
+			return []any{
+				alSym("shl"),
+				[]any{
+					alSym("zext"),
+					alSym("i64"),
+					func() any { if alTruthy(flip) { return []any{alSym("not"), c} }; return c }(),
+				},
+				k,
+			}
+		} else {
+			return []any{alSym("if"), c, a, b}
+		}
+	} else {
+		return []any{alSym("if"), c, a, b}
+	}
+}
+
+// Describes a checked read as (slice index span width), or nil for a different expression.
+func xaAirRtSReadSpan(e any, env any) any {
+	if (!pairp(e)) {
+		return nil
+	} else if alTruthy(xaAirRtSFormP(e, 3)) {
+		op := alHead(e)
+		if alEq(op, alSym("at")) {
+			return []any{nth(1, e), nth(2, e), 1, 1}
+		} else if alEq(op, alSym("load-u16")) {
+			return []any{nth(1, e), nth(2, e), 2, 2}
+		} else if alEq(op, alSym("load-u32")) {
+			return []any{nth(1, e), nth(2, e), 4, 4}
+		} else if alEq(op, alSym("load-u64")) {
+			return []any{nth(1, e), nth(2, e), 8, 8}
+		} else {
+			return nil
+		}
+	} else if (alEq(alHead(e), alSym("field-get")) && alTruthy(xaAirRtSFormP(e, 5))) {
+		fld := xaAirRtSLookupField(nth(1, e), nth(2, e), env)
+		return []any{nth(3, e), nth(4, e), (nth(0, fld) + nth(1, fld)), nth(1, fld)}
+	} else {
+		return nil
+	}
+}
+
+// Learns the minimum length and index bounds on the continuation of a checked access.
+// Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
+func xaAirRtSAfterAccess(sl any, index any, span any, env any, entry any, fs any) any {
+	n := symbolToString(nth(1, sl))
+	z := xaAirRtSZero()
+	idx := xaAirRtSRelLin(index, env, entry)
+	next := xaAirRtSFactAdd(fs, z, n, (0 - span))
+	if (idx == nil) {
+		return next
+	} else {
+		return xaAirRtSFactAdd(
+			xaAirRtSFactAdd(next, z, alHead(idx), alTail(idx)),
+			alHead(idx),
+			n,
+			(0 - (alTail(idx) + span)),
+		)
+	}
+}
+
+// Learn only from a directly evaluated checked read, never from an unchecked or conditional subexpression.
+func xaAirRtSAfterRead(e any, env any, entry any, fs any) any {
+	span := xaAirRtSReadSpan(e, env)
+	if (span == nil) {
+		return fs
+	} else {
+		return xaAirRtSAfterAccess(
+			xaAirRtSSlice(alHead(span), env),
+			nth(1, span),
+			nth(2, span),
+			env,
+			entry,
+			fs,
+		)
 	}
 }
 
@@ -1415,11 +1634,12 @@ func xaAirRtSBindings(bs any, env any, fs any, acc any, names any) any {
 		b := alHead(bs)
 		valid := func() any { if (alTruthy(xaAirRtSFormP(b, 3)) && alEq(nth(1, b), alSym("i64"))) { return true }; return func() any { panic("Alien-S: expected (name i64 initializer)") }() }()
 		nm := xaAirRtSName(alHead(b))
-		init := xaAirRtSExpr(nth(2, b), alSym("i64"), env, fs)
+		e := nth(2, b)
+		init := xaAirRtSExpr(e, alSym("i64"), env, fs)
 		return xaAirRtSBindings(
 			alTail(bs),
 			xaSbPut(nm, alSym("i64"), env),
-			xaAirRtSAssign(fs, nm, nth(2, b), env),
+			xaAirRtSAssign(xaAirRtSAfterRead(e, env, fs, fs), nm, e, env),
 			alCons([]any{alHead(b), alSym("i64"), init}, acc),
 			alCons(nm, names),
 		)
@@ -1437,8 +1657,9 @@ func xaAirRtSLetBindings(bs any, outerEnv any, bodyEnv any, fs0 any, fs any, see
 		valid := func() any { if (alTruthy(xaAirRtSFormP(b, 3)) && alEq(nth(1, b), alSym("i64"))) { return true }; return func() any { panic("Alien-S: expected (name i64 initializer)") }() }()
 		nm := xaAirRtSName(alHead(b))
 		dup := func() any { if (xaSbGet(nm, seen) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate let binding ", nm)) }() }()
-		init := xaAirRtSExpr(nth(2, b), alSym("i64"), outerEnv, fs0)
-		fs1 := func() any { if alTruthy(xaAirRtSMentionsP([]any{nth(2, b)}, syms)) { return xaAirRtSElim(fs, nm) }; return xaAirRtSAssign(fs, nm, nth(2, b), outerEnv) }()
+		e := nth(2, b)
+		init := xaAirRtSExpr(e, alSym("i64"), outerEnv, fs0)
+		fs1 := func() any { if alTruthy(xaAirRtSMentionsP([]any{e}, syms)) { return xaAirRtSElim(fs, nm) }; return xaAirRtSAssign(xaAirRtSAfterRead(e, outerEnv, fs0, fs), nm, e, outerEnv) }()
 		return xaAirRtSLetBindings(
 			alTail(bs),
 			outerEnv,
@@ -1549,7 +1770,12 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs)
-			return []any{[]any{alSym("xa-s-byte-put"), mode, alHead(sl), nth(1, sl), idx, val}, fs, nil, brk}
+			return []any{
+				[]any{alSym("xa-s-byte-put"), mode, alHead(sl), nth(1, sl), idx, val},
+				xaAirRtSAfterAccess(sl, nth(2, x), 1, env, fs, fs),
+				nil,
+				brk,
+			}
 		} else if ((alEq(op, alSym("put-u16!")) || alEq(op, alSym("put-u32!")) || alEq(op, alSym("put-u64!"))) &&
 			(n == 4)) {
 			w := func() any {
@@ -1565,7 +1791,12 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(2, x), sl, w, env, fs)
-			return []any{[]any{alSym("xa-s-put-w"), w, 0, mode, alHead(sl), nth(1, sl), idx, val}, fs, nil, brk}
+			return []any{
+				[]any{alSym("xa-s-put-w"), w, 0, mode, alHead(sl), nth(1, sl), idx, val},
+				xaAirRtSAfterAccess(sl, nth(2, x), w, env, fs, fs),
+				nil,
+				brk,
+			}
 		} else if (alEq(op, alSym("field-put!")) && (n == 6)) {
 			fld := xaAirRtSLookupField(nth(1, x), nth(2, x), env)
 			off := nth(0, fld)
@@ -1574,7 +1805,12 @@ func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 			idx := xaAirRtSExpr(nth(4, x), alSym("i64"), env, fs)
 			val := xaAirRtSExpr(nth(5, x), alSym("i64"), env, fs)
 			mode := xaAirRtSCheckMode(nth(4, x), sl, (off + w), env, fs)
-			return []any{[]any{alSym("xa-s-put-w"), w, off, mode, alHead(sl), nth(1, sl), idx, val}, fs, nil, brk}
+			return []any{
+				[]any{alSym("xa-s-put-w"), w, off, mode, alHead(sl), nth(1, sl), idx, val},
+				xaAirRtSAfterAccess(sl, nth(4, x), (off + w), env, fs, fs),
+				nil,
+				brk,
+			}
 		} else if (alEq(op, alSym("break")) && (n == 1)) {
 			if alEq(brk, alSym("none")) {
 				panic("Alien-S: break outside while")
@@ -1950,7 +2186,7 @@ func xaAirRtSExpandIn(form any, stbl any, ftbl any) any {
 				nth(1, p),
 				alSym("->"),
 				[]any{alSym("i64")},
-				[]any{alSym("attrs"), alSym("noguard")},
+				func() any { if (ftbl == nil) { return []any{alSym("attrs"), alSym("noguard")} }; return []any{alSym("attrs"), alSym("noguard"), alSym("no-tc")} }(),
 			},
 			stmts,
 		)

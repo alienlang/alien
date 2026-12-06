@@ -995,14 +995,14 @@
         (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil))
       (xa-air-rt-open-blk (car r) nil nil))))
 
-;; Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
-;; "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
-;; Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
-;; and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+;; Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
+;; len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
 (def xa-air-rt-s-idx-specs (mode len idx span)
   (let ((neg (list "l.lt" idx (list 'imm-i 0)))
         (has-end (or (equal mode "both") (equal mode "end"))))
     (cond
+      ((and (> span 1) (equal mode "range"))
+       (list (list "subk" len span) (list "l.ugt" idx 'tmp)))
       ((not (or has-end (equal mode "neg") (equal mode "none")))
        (error (cat "xa-air-rt: unknown typed Alien-S check mode " (str mode))))
       ((and (> span 1) has-end)
@@ -1038,12 +1038,14 @@
   (cond ((= w 1) "i8") ((= w 2) "i16") ((= w 4) "i32") ((= w 8) "i64")
         (t (error (cat "xa-air-rt: unsupported Alien-S width " (str w))))))
 
-;; Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st).
+;; Adds the field offset after checking the base. A literal base index stays a single displacement.
 (def xa-air-rt-s-add-off (idx off st)
-  (if (= off 0)
-    (cons idx st)
-    (let ((r (xa-air-rt-emit1 "fo_" "i64" "l.add" (list idx (list 'imm-i off)) st)))
-      (cons (car (car r)) (cdr r)))))
+  (cond
+    ((= off 0) (cons idx st))
+    ((eq (xa-air-v-op-tag idx) 'imm-i)
+     (cons (list 'imm-i (xa-air-opt-i64-wrap (+ (xa-air-v-op-arg1 idx) off))) st))
+    (t (let ((r (xa-air-rt-emit1 "fo_" "i64" "l.add" (list idx (list 'imm-i off)) st)))
+         (cons (car (car r)) (cdr r))))))
 
 ;; Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.
 ;; Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` before adding `off`,
