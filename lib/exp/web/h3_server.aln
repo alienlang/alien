@@ -188,12 +188,33 @@
   ;; Final status a handler may put on the wire: 200..599 pass through, anything else fails closed to 500.
   (def h3-final-status ((st i64)) -> i64 (if (wt/resp-status-final-p st) st 500))
 
-  ;; Host part of an authority (port and IPv6 brackets stripped), lowercased.
+  ;; True when s[i..] is all ASCII digits.
+  (def- digits-from ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-from s (fx+ i 1)))
+      (t nil)))
+
+  ;; True when s[i..] is a decimal port 1..65535 (1 to 5 digits).
+  (def- port-suffix-ok ((s str) (i i64)) -> bool
+    (let ((n (fx- (len s) i)))
+      (and (fx> n 0) (fx<= n 5) (digits-from s i)
+           (let ((p (wt/parse-nonneg-i64-strict (sub s i (len s)))))
+             (and (not (null p)) (fx>= p 1) (fx<= p 65535))))))
+
+  ;; Host part of an authority, lowercased: IPv6 brackets and a trailing ":<port 1..65535>" are stripped only
+  ;; when the suffix is exactly that; any other suffix keeps the full string so allowlist matching fails closed.
   (def- authority-host ((a str)) -> str
     (let ((l (wt/ascii-lower a)))
       (if (and (fx> (len l) 0) (fx= (byte l 0) 91))
-        (let ((e (bytes-find-byte l 0 93))) (if (fx< e 0) l (sub l 1 e)))
-        (let ((c (bytes-find-byte l 0 58))) (if (fx< c 0) l (sub l 0 c))))))
+        (let ((e (bytes-find-byte l 0 93)))
+          (cond
+            ((fx< e 0) l)
+            ((fx= (fx+ e 1) (len l)) (sub l 1 e))
+            ((and (fx= (byte l (fx+ e 1)) 58) (port-suffix-ok l (fx+ e 2))) (sub l 1 e))
+            (t l)))
+        (let ((c (bytes-find-byte l 0 58)))
+          (if (and (fx> c 0) (port-suffix-ok l (fx+ c 1))) (sub l 0 c) l)))))
 
   ;; True when allow is empty or authority (exactly, or by host part) matches an allowlisted entry.
   (def h3-host-allowed-p ((allow (list str)) (authority str)) -> bool
@@ -247,15 +268,23 @@
       (wt/http-status-reason st)))
 
   ;; Lowercase response fields, dropping hop-by-hop, content-length and handler nosniff overrides
-  ;; (acr_h3 recomputes content-length; nosniff is re-added canonically).
-  (def- resp-fields ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+  ;; (acr_h3 recomputes content-length; nosniff is re-added canonically). Handler alt-svc is dropped only
+  ;; when strip-alt is set (the server injects its own).
+  (def- resp-fields ((hs (list (pair str str))) (strip-alt bool) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs) (reverse acc)
       (let ((n (wt/ascii-lower (car (car hs)))))
-        (resp-fields (cdr hs)
+        (resp-fields (cdr hs) strip-alt
           (if (or (h3-forbidden-header-p n (cdr (car hs))) (equal n "te") (equal n "content-length")
-                  (equal n "x-content-type-options") (equal n "alt-svc"))
+                  (equal n "x-content-type-options") (and strip-alt (equal n "alt-svc")))
             acc
             (cons (cons n (cdr (car hs))) acc))))))
+
+  ;; True when every value in fs is valid HTTP/3 field-content (no leading/trailing SP/HTAB, no CTL).
+  (def- resp-values-ok ((fs (list (pair str str)))) -> bool
+    (cond
+      ((null fs) t)
+      ((field-value-ok (cdr (car fs)) 0) (resp-values-ok (cdr fs)))
+      (t nil)))
 
   ;; Body bytes for a validated response (RespAssetId is rejected earlier).
   (def- resp-bytes ((b wt/RespBody)) -> str
@@ -265,8 +294,9 @@
       ((wt/RespHtml doc) (html/safehtml-bytes doc))
       ((wt/RespAssetId _) "")))
 
-  ;; Map a handler WebResp to the wire: 501 for RespAssetId, 500 for a non-final status or invalid header
-  ;; bytes, else lowercase sanitized fields plus nosniff and (when alt-svc is non-empty) Alt-Svc.
+  ;; Map a handler WebResp to the wire: 501 for RespAssetId, 500 for a non-final status, invalid header
+  ;; bytes or values with leading/trailing whitespace (RFC 9114 10.3), else lowercase sanitized fields
+  ;; plus nosniff and (when alt-svc is non-empty) Alt-Svc.
   (def h3-finalize-resp ((resp wt/WebResp) (alt-svc str)) -> h3/H3Response
     (match (wt/webresp-body resp)
       ((wt/RespAssetId _) (err-resp 501))
@@ -274,10 +304,12 @@
        (match (wt/validate-resp-headers resp)
          ((res/Err _) (err-resp 500))
          ((res/Ok _)
-          (let ((fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) nil))))
-            (h3/make-h3response (wt/webresp-status resp)
-              (if (equal alt-svc "") fs (append fs (list (cons "alt-svc" alt-svc))))
-              (resp-bytes (wt/webresp-body resp)))))))))
+          (let* ((strip (not (equal alt-svc "")))
+                 (fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) strip nil))))
+            (if (not (resp-values-ok fs)) (err-resp 500)
+              (h3/make-h3response (wt/webresp-status resp)
+                (if strip (append fs (list (cons "alt-svc" alt-svc))) fs)
+                (resp-bytes (wt/webresp-body resp))))))))))
 
   ;; Copy req with captured route params.
   (def- with-params ((r wt/WebReq) (ps (vec (pair str str)))) -> wt/WebReq
@@ -467,8 +499,8 @@
                   (serve-one c g wall handler hr))
                 (conn-budget c))))
       (if (null s)
-        (let (((me (pid H3wAck)) (self)))
-          (send g (H3wStop me 0))
+        (progn
+          (gate-call g t)
           (res/Err "h3: UDP bind failed"))
         (progn
           (if (fx>= (h3servercfg-alt-svc-max-age c) 0)
