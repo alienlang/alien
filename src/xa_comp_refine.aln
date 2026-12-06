@@ -94,7 +94,7 @@
 (def xa-ref-param-head-p (s)
   (xa-str-in s
     "fn" "function" "values" "struct" "data" "type" "module" "import" "?" "tuple" "or" "opt"
-    "map" "vec" "vector" "pvec" "list" "pair" "future" "pid" "t" "nil" "_" "any"))
+    "map" "vec" "vector" "pvec" "list" "pair" "future" "pid" "t" "nil" "_" "any" "record" "!record"))
 
 ;; True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 ;; or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
@@ -380,6 +380,8 @@
 ;; name, an inline refinement spec, and an inline spec stacked on a refined alias; nil when unrefined.
 (def xa-ref-type-pred-base (rawt to rtab tnames tpset ctx)
   (cond
+    ((not (null (xa-rec-refine-target rawt (xa-sb-get-val " ?recalias" rtab))))
+     (xa-rec-refine-pred rawt to rtab tnames tpset ctx (xa-sb-get-val " ?recalias" rtab)))
     ((and (symbolp rawt) (not (null rawt)))
      (let ((p (xa-ref-alias-pred (xa-ref-low rawt) to rtab)))
        (if (null p) nil (cons rawt p))))
@@ -429,7 +431,8 @@
 (def xa-ref-rw-ret (rawret rtab tnames tpset ctx)
   (cond
     ((and (symbolp rawret) (not (null rawret)))
-     (let ((p (xa-ref-alias-pred (xa-ref-low rawret) 'result rtab)))
+     (let ((p (or (xa-ref-alias-pred (xa-ref-low rawret) 'result rtab)
+                  (cdr (xa-rec-refine-pred rawret 'result rtab tnames tpset ctx (xa-sb-get-val " ?recalias" rtab))))))
        (if (null p) rawret (list rawret p))))
     ((and (pairp rawret) (xa-proper-list-p rawret) (equal (xa-list-len rawret) 2))
      (let ((r (xa-ref-type-pred (car rawret) 'result rtab tnames tpset ctx)))
@@ -922,7 +925,9 @@
     forms
     (let* ((tnames (xa-ref-collect-tnames forms nil))
            (col (xa-ref-collect-refs forms tnames nil nil nil))
-           (rtab (xa-ref-resolve-all (nth 2 col) (nth 0 col) (nth 1 col) nil))
+           (rtab0 (xa-ref-resolve-all (nth 2 col) (nth 0 col) (nth 1 col) nil))
+           (ratab (xa-rec-collect-aliases forms nil))
+           (rtab (if (null ratab) rtab0 (xa-avl-put " ?recalias" ratab rtab0)))
            (_self (xa-ref-chk-no-self (nth 2 col) rtab))
            (top (xa-ref-rw-top forms rtab tnames nil)))
       (xa-ref-rw-lams top rtab tnames nil))))

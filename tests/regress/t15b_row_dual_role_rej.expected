@@ -1,0 +1,1 @@
+COMPILE-ERROR: r cannot be both a row variable and a type
