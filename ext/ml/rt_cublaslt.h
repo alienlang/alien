@@ -1,7 +1,7 @@
 #ifndef ALIEN_ML_RT_CUBLASLT_H
 #define ALIEN_ML_RT_CUBLASLT_H
 
-/* NVIDIA cuBLASLt 12.8 C ABI. Only the algorithm and heuristic result
+/* NVIDIA cuBLASLt 12/13 C ABI. Only the algorithm and heuristic result
  * cross the ABI by size. The other descriptors are library-owned. */
 typedef struct cublasLtContext *RtLtHandle;
 typedef struct RtLtOpOpaque *RtLtOp;
@@ -47,24 +47,41 @@ typedef enum {
 } RtLtEpilogue;
 
 typedef struct {
-    int m, n, k, ta, tb;
+    int m, n, k, ta, tb, lda, ldb, ldc;
     RtDtype dtype;
     RtLtEpilogue ep;
 } RtLtKey;
+
+/* Plan epilogue callers predate explicit leading dimensions and use packed rows. */
+static RtLtKey rt_lt_packed_defaults(RtLtKey key) {
+    if (!key.lda) key.lda = key.ta ? key.m : key.k;
+    if (!key.ldb) key.ldb = key.tb ? key.k : key.n;
+    if (!key.ldc) key.ldc = key.n;
+    return key;
+}
 
 typedef struct {
     uint64_t used;
     RtLtKey key;
     RtLtOp op;
     RtLtLayout first, second, out, transpose_input;
-    RtLtAlgo algo;
+    RtLtAlgo algo, no_workspace_algo;
     size_t workspace_size;
+    bool has_no_workspace_algo, prefer_classic, tune_done;
+    unsigned int hot_calls;
 } RtLtEntry;
 
 #define RT_LT_CACHE_SIZE 64
+#define RT_LT_PLAIN_CACHE_SIZE 512
+#define RT_LT_GRAPH_RESERVES 4
 #define RT_LT_WORKSPACE_BYTES (32 * 1024 * 1024)
 #define RT_LT_TUNE_MIN_FMA (UINT64_C(128) * 1024 * 1024)
 #define RT_LT_TUNE_MAX_FMA (UINT64_C(4) * 1024 * 1024 * 1024)
+#define RT_LT_PLAIN_TUNE_MAX_FMA (UINT64_C(64) * 1024 * 1024 * 1024)
+#define RT_LT_PLAIN_CANDIDATES 12
+#define RT_LT_PLAIN_HOT_WINDOW 32
+#define RT_LT_PLAIN_BUDGET_NS UINT64_C(15000000)
+enum { RT_LT_EVENT_NOT_READY = 600 };
 
 typedef struct RtLtScratch {
     CUdeviceptr ptr;
@@ -79,12 +96,13 @@ typedef struct {
     CUstream stream;
     CUdeviceptr workspace;
     RtLtScratch *scratch;
+    CUevent plain_start, plain_stop;
 } RtLtStreamBufs;
 
 struct RtCublasLt {
     void *lib;
     RtLtHandle handle;
-    RtLtPreference pref;
+    RtLtPreference pref, no_workspace_pref;
     RtLtTransform transpose;
     RtLtStreamBufs bufs[RT_CUBLAS_MAX_WORKSPACES];
     int n_bufs;
@@ -92,8 +110,21 @@ struct RtCublasLt {
      * bufs (so a recycled CUstream address gets fresh buffers) and freed once no graph is live. */
     RtLtStreamBufs *retired;
     int n_retired, cap_retired;
-    uint64_t clock;
-    RtLtEntry entries[RT_LT_CACHE_SIZE];
+    /* Public graph replay may select any stream and run asynchronously. A
+     * private workspace lease keeps each graph disjoint from other graphs
+     * and eager GEMMs, even after the capture stream is freed. PLAN_RUN
+     * replays are synchronous and share one separate workspace. */
+    CUdeviceptr graph_ws[RT_MAX_CGRAPHS];
+    CUdeviceptr spare_graph_ws[RT_LT_GRAPH_RESERVES], plan_ws;
+    int n_spare_graph_ws;
+    RtLtScratch *graph_scratch[RT_MAX_CGRAPHS];
+    RtLtStreamBufs spare_transpose;
+    CUevent tune_start, tune_stop;
+    CUresult (*event_query)(CUevent);
+    bool plain_enabled;
+    uint64_t clock, plain_clock;
+    RtLtEntry entries[RT_LT_CACHE_SIZE], plain_entries[RT_LT_PLAIN_CACHE_SIZE];
+    int n_plain_entries;
     cublasStatus_t (*create)(RtLtHandle *);
     cublasStatus_t (*destroy)(RtLtHandle);
     cublasStatus_t (*op_create)(RtLtOp *, cublasComputeType_t, cudaDataType_t);
@@ -137,9 +168,13 @@ static void rt_lt_free_scratch(RtState *st, RtLtScratch *scratch) {
 static void rt_lt_free_bufs(RtState *st, RtLtStreamBufs *bufs) {
     if (bufs->workspace) st->cu.cuMemFree_v2(bufs->workspace);
     rt_lt_free_scratch(st, bufs->scratch);
-    bufs->workspace = 0;
-    bufs->scratch = NULL;
+    if (bufs->plain_start) st->cu.cuEventDestroy_v2(bufs->plain_start);
+    if (bufs->plain_stop) st->cu.cuEventDestroy_v2(bufs->plain_stop);
+    memset(bufs, 0, sizeof(*bufs));
 }
+
+/* rt_cuda_graph.h marks an aborted capture so an incomplete graph cannot replay. */
+static void rt_cgraph_mark_failed(RtState *st);
 
 /* rt_plan.h: true while a compiled plan holds an instantiated PLAN_RUN CUDA Graph exec. */
 static bool rt_plan_graph_live(const RtCompiledPlan *pl);
@@ -156,11 +191,19 @@ static bool rt_lt_graphs_live(const RtState *st) {
     return false;
 }
 
-/* Frees the retired buffers of freed streams once no CUDA Graph can replay against them. Called
- * from rt_cgraph_discard; a capture defers it because cuMemFree would invalidate the capture. */
+static CUdeviceptr rt_lt_recycle_workspace(RtState *st);
+
+/* After graph destruction, refill the reserve from idle allocations and
+ * release retired stream storage once no replay can still reference it. */
 static void rt_cublaslt_reap_retired(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!lt || lt->n_retired == 0 || st->cu.is_capturing || rt_lt_graphs_live(st)) return;
+    if (!lt || st->cu.is_capturing) return;
+    while (lt->n_spare_graph_ws < RT_LT_GRAPH_RESERVES) {
+        CUdeviceptr ptr = rt_lt_recycle_workspace(st);
+        if (!ptr) break;
+        lt->spare_graph_ws[lt->n_spare_graph_ws++] = ptr;
+    }
+    if (lt->n_retired == 0 || rt_lt_graphs_live(st)) return;
     for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
     lt->n_retired = 0;
 }
@@ -194,32 +237,47 @@ static void rt_cublaslt_on_stream_free(RtState *st, CUstream stream) {
     }
 }
 
+/* Release a complete or partially initialized library before trying the next one. */
+static void rt_lt_close_library(struct RtCublasLt *lt) {
+    if (lt->no_workspace_pref) lt->pref_destroy(lt->no_workspace_pref);
+    if (lt->pref) lt->pref_destroy(lt->pref);
+    if (lt->transpose) lt->transform_destroy(lt->transpose);
+    if (lt->handle) lt->destroy(lt->handle);
+    if (lt->lib) dlclose(lt->lib);
+    lt->no_workspace_pref = lt->pref = NULL;
+    lt->transpose = NULL;
+    lt->handle = NULL;
+    lt->lib = NULL;
+}
+
 static void rt_cublaslt_shutdown(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt) return;
     for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) rt_lt_entry_destroy(lt, &lt->entries[i]);
-    if (lt->pref) lt->pref_destroy(lt->pref);
-    if (lt->transpose) lt->transform_destroy(lt->transpose);
-    if (lt->handle) lt->destroy(lt->handle);
+    for (int i = 0; i < lt->n_plain_entries; ++i) rt_lt_entry_destroy(lt, &lt->plain_entries[i]);
+    rt_lt_close_library(lt);
     for (int i = 0; i < lt->n_bufs; ++i) rt_lt_free_bufs(st, &lt->bufs[i]);
     for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
+    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+        if (lt->graph_ws[i]) st->cu.cuMemFree_v2(lt->graph_ws[i]);
+        rt_lt_free_scratch(st, lt->graph_scratch[i]);
+    }
+    rt_lt_free_bufs(st, &lt->spare_transpose);
+    for (int i = 0; i < lt->n_spare_graph_ws; ++i) st->cu.cuMemFree_v2(lt->spare_graph_ws[i]);
+    if (lt->plan_ws) st->cu.cuMemFree_v2(lt->plan_ws);
+    if (lt->tune_start) st->cu.cuEventDestroy_v2(lt->tune_start);
+    if (lt->tune_stop) st->cu.cuEventDestroy_v2(lt->tune_stop);
     free(lt->retired);
-    if (lt->lib) dlclose(lt->lib);
     free(lt);
     st->cublaslt = NULL;
 }
 
-static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz) {
-    struct RtCublasLt *lt = calloc(1, sizeof(*lt));
-    if (!lt) {
-        snprintf(errbuf, errsz, "could not allocate cuBLASLt state");
-        return false;
-    }
-    st->cublaslt = lt;
-    lt->lib = dlopen("libcublasLt.so.12", RTLD_NOW | RTLD_LOCAL);
+/* dlopen alone cannot establish compatibility: creation and preferences may fail. */
+static bool rt_lt_open_library(struct RtCublasLt *lt, const char *name, char *errbuf, size_t errsz) {
+    lt->lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
     if (!lt->lib) {
-        snprintf(errbuf, errsz, "could not load libcublasLt.so.12: %s", dlerror());
-        goto fail;
+        snprintf(errbuf, errsz, "could not load cuBLASLt: %s", dlerror());
+        return false;
     }
 #define RT_LT_LOAD(field, name) \
     if (!(lt->field = dlsym(lt->lib, "cublasLt" name))) { \
@@ -243,15 +301,24 @@ static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz) {
     RT_LT_LOAD(heuristic, "MatmulAlgoGetHeuristic")
     RT_LT_LOAD(matmul, "Matmul")
 #undef RT_LT_LOAD
-    const uint64_t workspace = RT_LT_WORKSPACE_BYTES;
+    const uint64_t workspace = RT_LT_WORKSPACE_BYTES, no_workspace = 0;
     /* Keep split-K intermediates in the FP32 compute type. */
     const uint32_t reduction = 2; /* CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE */
     cublasStatus_t status = lt->create(&lt->handle);
+    if (status == CUBLAS_STATUS_SUCCESS && !lt->handle) {
+        snprintf(errbuf, errsz, "cuBLASLt returned an empty handle");
+        goto fail;
+    }
     if (status == CUBLAS_STATUS_SUCCESS) status = lt->pref_create(&lt->pref);
     if (status == CUBLAS_STATUS_SUCCESS)
         status = lt->pref_set(lt->pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace));
     if (status == CUBLAS_STATUS_SUCCESS)
         status = lt->pref_set(lt->pref, RT_LT_PREF_REDUCTION_SCHEME_MASK, &reduction, sizeof(reduction));
+    if (status == CUBLAS_STATUS_SUCCESS) status = lt->pref_create(&lt->no_workspace_pref);
+    if (status == CUBLAS_STATUS_SUCCESS)
+        status = lt->pref_set(lt->no_workspace_pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &no_workspace, sizeof(no_workspace));
+    if (status == CUBLAS_STATUS_SUCCESS)
+        status = lt->pref_set(lt->no_workspace_pref, RT_LT_PREF_REDUCTION_SCHEME_MASK, &reduction, sizeof(reduction));
     if (status != CUBLAS_STATUS_SUCCESS) {
         snprintf(errbuf, errsz, "cuBLASLt initialization failed: status=%d", status);
         goto fail;
@@ -259,7 +326,28 @@ static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz) {
     return true;
 
 fail:
-    rt_cublaslt_shutdown(st);
+    rt_lt_close_library(lt);
+    return false;
+}
+
+static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz) {
+    struct RtCublasLt *lt = calloc(1, sizeof(*lt));
+    if (!lt) {
+        snprintf(errbuf, errsz, "could not allocate cuBLASLt state");
+        return false;
+    }
+    /* Even without Lt, classic cuBLAS can reserve isolated graph workspaces. */
+    st->cublaslt = lt;
+    static const char *const candidates[] = {"libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"};
+    size_t first = rt_cublas_driver_supports_v13(st) ? 0 : 1;
+    for (size_t i = first; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        if (!rt_lt_open_library(lt, candidates[i], errbuf, errsz)) continue;
+        const char *no_lt = getenv("ALIEN_ML_NO_CUBLASLT_GEMM");
+        lt->plain_enabled = !no_lt || strcmp(no_lt, "1") != 0;
+        if (st->cu.dl_handle)
+            (void)rt_cublas_load_sym(st->cu.dl_handle, "cuEventQuery", &lt->event_query);
+        return true;
+    }
     return false;
 }
 
@@ -350,8 +438,9 @@ static cublasStatus_t rt_lt_bind_aux(struct RtCublasLt *lt, RtLtOp op, RtSlot *b
     return status;
 }
 
-static cublasStatus_t rt_lt_matmul(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const void *first,
-                                   const RtSlot *a, void *out, const RtLtAlgo *algo, size_t workspace_size) {
+static cublasStatus_t rt_lt_matmul_raw(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e,
+                                      const void *first, const RtSlot *a, void *out,
+                                      const RtLtAlgo *algo, size_t workspace_size) {
     const float alpha = 1.0f, beta = 0.0f;
     struct RtCublasLt *lt = st->cublaslt;
     return lt->matmul(lt->handle, e->op, &alpha, first, e->first,
@@ -359,20 +448,31 @@ static cublasStatus_t rt_lt_matmul(RtState *st, const RtLtStreamBufs *bufs, cons
                       out, e->out, algo, (void *)(uintptr_t)bufs->workspace, workspace_size, st->cu.stream);
 }
 
+/* Tuning must not overwrite the events used for enclosing BATCH_RUN timing. */
+static bool rt_lt_tune_events(RtState *st) {
+    struct RtCublasLt *lt = st->cublaslt;
+    CudaApi *cu = &st->cu;
+    if (!cu->has_batch_events || !cu->cuEventElapsedTime || st->cu.is_capturing) return false;
+    if (!lt->tune_start && cu->cuEventCreate(&lt->tune_start, 0) != CUDA_SUCCESS) return false;
+    if (!lt->tune_stop && cu->cuEventCreate(&lt->tune_stop, 0) != CUDA_SUCCESS) return false;
+    return true;
+}
+
 static float rt_lt_measure(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const RtSlot *a,
                            const RtSlot *b, void *out, const RtLtHeuristic *candidate) {
     CudaApi *cu = &st->cu;
+    struct RtCublasLt *lt = st->cublaslt;
     const void *first = (const void *)(uintptr_t)b->dev_ptr;
-    if (rt_lt_matmul(st, bufs, e, first, a, out, &candidate->algo, candidate->workspace_size) != CUBLAS_STATUS_SUCCESS ||
-        cu->cuEventRecord(cu->ev_start, cu->stream) != CUDA_SUCCESS) goto failed;
+    if (rt_lt_matmul_raw(st, bufs, e, first, a, out, &candidate->algo, candidate->workspace_size) != CUBLAS_STATUS_SUCCESS ||
+        cu->cuEventRecord(lt->tune_start, cu->stream) != CUDA_SUCCESS) goto failed;
     for (int i = 0; i < 6; ++i) {
-        if (rt_lt_matmul(st, bufs, e, first, a, out, &candidate->algo, candidate->workspace_size) != CUBLAS_STATUS_SUCCESS)
+        if (rt_lt_matmul_raw(st, bufs, e, first, a, out, &candidate->algo, candidate->workspace_size) != CUBLAS_STATUS_SUCCESS)
             goto failed;
     }
     float ms;
-    if (cu->cuEventRecord(cu->ev_stop, cu->stream) != CUDA_SUCCESS ||
-        cu->cuEventSynchronize(cu->ev_stop) != CUDA_SUCCESS ||
-        cu->cuEventElapsedTime(&ms, cu->ev_start, cu->ev_stop) != CUDA_SUCCESS) goto failed;
+    if (cu->cuEventRecord(lt->tune_stop, cu->stream) != CUDA_SUCCESS ||
+        cu->cuEventSynchronize(lt->tune_stop) != CUDA_SUCCESS ||
+        cu->cuEventElapsedTime(&ms, lt->tune_start, lt->tune_stop) != CUDA_SUCCESS) goto failed;
     return ms;
 
 failed:
@@ -381,28 +481,30 @@ failed:
     return INFINITY;
 }
 
-/* Use the tail of the workspace as D when a forward GEMM has no auxiliary
- * outputs. This measures split-K and tile choices without modifying slots. */
+/* Epilogue prepares leave user slots untouched by using the tail of workspace as D. */
 static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const RtSlot *a,
                              const RtSlot *b, const RtLtHeuristic *candidates, int first, int count) {
     RtLtKey key = e->key;
     uint64_t output_elems = (uint64_t)key.m * key.n;
     /* Event timing on small GEMMs is sensitive to host enqueue gaps. */
-    if (first + 1 >= count || !st->cu.has_batch_events || !st->cu.cuEventElapsedTime ||
-        output_elems > RT_LT_TUNE_MAX_FMA / (uint64_t)key.k || output_elems * key.k < RT_LT_TUNE_MIN_FMA ||
-        (key.ep != RT_LT_NONE && key.ep != RT_LT_BIAS && key.ep != RT_LT_RELU_BIAS && key.ep != RT_LT_GELU_BIAS))
+    if (first + 1 >= count || output_elems > RT_LT_TUNE_MAX_FMA / (uint64_t)key.k ||
+        output_elems * key.k < RT_LT_TUNE_MIN_FMA ||
+        (key.ep != RT_LT_NONE && key.ep != RT_LT_BIAS && key.ep != RT_LT_RELU_BIAS && key.ep != RT_LT_GELU_BIAS) ||
+        !rt_lt_tune_events(st))
         return first;
-    size_t bytes = (size_t)key.m * key.n * rt_dtype_size(key.dtype);
-    if (bytes >= RT_LT_WORKSPACE_BYTES) return first;
-    size_t offset = (RT_LT_WORKSPACE_BYTES - bytes) & ~(size_t)255;
-    if (candidates[first].workspace_size > offset) return first;
-    void *out = (void *)(uintptr_t)(bufs->workspace + offset);
+    uint64_t elems = (uint64_t)(key.m - 1) * key.ldc + key.n;
+    size_t available = RT_LT_WORKSPACE_BYTES;
+    size_t elem_bytes = rt_dtype_size(key.dtype);
+    if (elems >= available / elem_bytes) return first;
+    available = (available - (size_t)elems * elem_bytes) & ~(size_t)255;
+    if (candidates[first].workspace_size > available) return first;
+    void *out = (void *)(uintptr_t)(bufs->workspace + available);
     float baseline = rt_lt_measure(st, bufs, e, a, b, out, &candidates[first]);
     if (!isfinite(baseline)) return first;
     float best_time = baseline;
     int best = first;
     for (int i = first + 1; i < count && !st->poisoned; ++i) {
-        if (candidates[i].state != CUBLAS_STATUS_SUCCESS || candidates[i].workspace_size > offset) continue;
+        if (candidates[i].state != CUBLAS_STATUS_SUCCESS || candidates[i].workspace_size > available) continue;
         float ms = rt_lt_measure(st, bufs, e, a, b, out, &candidates[i]);
         if (ms < best_time) {
             best = i;
@@ -420,10 +522,157 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     return first;
 }
 
-static bool rt_lt_entry_prepare(RtState *st, const RtLtStreamBufs *bufs, RtLtEntry *e, RtLtKey key,
-                                const RtSlot *a, const RtSlot *b, RtSlot *bias, RtSlot *aux, int64_t aux_ld,
-                                char *errcode, char *errbuf, size_t errsz) {
+static uint64_t rt_lt_monotonic_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+static bool rt_lt_budget_left(uint64_t deadline) {
+    uint64_t now = rt_lt_monotonic_ns();
+    return now && now < deadline;
+}
+
+/* A timed-out trial can leave events queued. Keep them with their stream and
+ * skip new searches on that stream until both previous records complete. */
+static bool rt_lt_plain_events(RtState *st, RtLtStreamBufs *bufs) {
+    CudaApi *cu = &st->cu;
     struct RtCublasLt *lt = st->cublaslt;
+    if (st->cu.is_capturing || !cu->has_batch_events || !cu->cuEventElapsedTime || !lt->event_query) return false;
+    CUevent *events[] = {&bufs->plain_start, &bufs->plain_stop};
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+        CUevent *event = events[i];
+        if (!*event) {
+            if (cu->cuEventCreate(event, 0) != CUDA_SUCCESS) return false;
+        } else {
+            CUresult result = lt->event_query(*event);
+            if (result == RT_LT_EVENT_NOT_READY) return false;
+            if (result != CUDA_SUCCESS) { st->poisoned = true; return false; }
+        }
+    }
+    return true;
+}
+
+static bool rt_lt_record_trial(RtState *st, CUevent event) {
+    if (st->cu.cuEventRecord(event, st->cu.stream) == CUDA_SUCCESS) return true;
+    st->poisoned = true;
+    return false;
+}
+
+/* Plain candidates write the same output on the same stream. Stop polling at
+ * the deadline instead of synchronizing an arbitrarily long existing queue. */
+static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e,
+                                 const RtSlot *a, const RtSlot *b, const RtSlot *out,
+                                 const RtLtHeuristic *candidate, uint64_t deadline) {
+    CudaApi *cu = &st->cu;
+    struct RtCublasLt *lt = st->cublaslt;
+    RtLtKey key = e->key;
+    for (int i = 0; i < 3; ++i) { /* One warmup and two measured launches. */
+        if (!rt_lt_budget_left(deadline)) return INFINITY;
+        if (i == 1 && !rt_lt_record_trial(st, bufs->plain_start)) return INFINITY;
+        cublasStatus_t status = candidate
+            ? rt_lt_matmul_raw(st, bufs, e, (const void *)(uintptr_t)b->dev_ptr, a,
+                               (void *)(uintptr_t)out->dev_ptr, &candidate->algo, candidate->workspace_size)
+            : rt_cublas_classic_gemm(st, a, b, out, key.m, key.n, key.k, key.ta, key.tb, key.lda, key.ldb, key.ldc);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            /* Unsupported candidates can be skipped. Execution failures may
+             * be asynchronous faults; do not continue timing on that context. */
+            if (status != (cublasStatus_t)15 /* CUBLAS_STATUS_NOT_SUPPORTED */)
+                st->poisoned = true;
+            return INFINITY;
+        }
+    }
+    if (!rt_lt_budget_left(deadline) || !rt_lt_record_trial(st, bufs->plain_stop)) return INFINITY;
+    float ms;
+    const struct timespec pause = {.tv_nsec = 20000};
+    while (rt_lt_budget_left(deadline)) {
+        CUresult status = lt->event_query(bufs->plain_stop);
+        if (status == CUDA_SUCCESS) {
+            if (cu->cuEventElapsedTime(&ms, bufs->plain_start, bufs->plain_stop) != CUDA_SUCCESS) {
+                st->poisoned = true;
+                return INFINITY;
+            }
+            return ms > 0.0f && isfinite(ms) ? ms : INFINITY;
+        }
+        if (status != RT_LT_EVENT_NOT_READY) {
+            /* The event can report a deferred fault from an earlier launch. */
+            st->poisoned = true;
+            return INFINITY;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    return INFINITY;
+}
+
+/* Wide or long-reuse workloads keep heuristic #0; only frequently reused
+ * exact shapes earn one bounded empirical search. Include classic early. */
+static void rt_lt_tune_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e,
+                             const RtSlot *a, const RtSlot *b, const RtSlot *out) {
+    struct RtCublasLt *lt = st->cublaslt;
+    RtLtKey key = e->key;
+    uint64_t elems = (uint64_t)key.m * key.n;
+    if (elems > RT_LT_PLAIN_TUNE_MAX_FMA / (uint64_t)key.k || elems * key.k < RT_LT_TUNE_MIN_FMA ||
+        !lt->event_query) return;
+    uint64_t start = rt_lt_monotonic_ns();
+    if (!start || !rt_lt_plain_events(st, bufs)) return;
+    uint64_t deadline = start + RT_LT_PLAIN_BUDGET_NS;
+    RtLtHeuristic top = {.algo = e->algo, .workspace_size = e->workspace_size};
+    float best = rt_lt_measure_plain(st, bufs, e, a, b, out, &top, deadline);
+    if (!isfinite(best) || !rt_lt_budget_left(deadline)) return;
+    float classic = rt_lt_measure_plain(st, bufs, e, a, b, out, NULL, deadline);
+    if (st->poisoned) return;
+    RtLtHeuristic candidates[RT_LT_PLAIN_CANDIDATES];
+    int count = 0;
+    if (rt_lt_budget_left(deadline) &&
+        lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out,
+                      lt->pref, RT_LT_PLAIN_CANDIDATES, candidates, &count) == CUBLAS_STATUS_SUCCESS) {
+        for (int i = 0; i < count && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
+            const RtLtHeuristic *cand = &candidates[i];
+            if (cand->state != CUBLAS_STATUS_SUCCESS || cand->workspace_size > RT_LT_WORKSPACE_BYTES ||
+                memcmp(&cand->algo, &top.algo, sizeof(top.algo)) == 0) continue;
+            float ms = rt_lt_measure_plain(st, bufs, e, a, b, out, cand, deadline);
+            if (ms < best * 0.97f) {
+                best = ms;
+                e->algo = cand->algo;
+                e->workspace_size = cand->workspace_size;
+            }
+        }
+    }
+    if (!st->poisoned) e->prefer_classic = classic < best * 0.97f;
+}
+
+/* The main heuristic list may be entirely split-K. Query again at limit 0 so
+ * additional captures can still use Lt after the last workspace is leased. */
+static void rt_lt_cache_no_workspace(struct RtCublasLt *lt, RtLtEntry *e,
+                                     const RtLtHeuristic *results, int first, int count) {
+    for (int i = first; i < count; ++i) {
+        if (results[i].state == CUBLAS_STATUS_SUCCESS && !results[i].workspace_size) {
+            e->no_workspace_algo = results[i].algo;
+            e->has_no_workspace_algo = true;
+            return;
+        }
+    }
+    RtLtHeuristic candidate;
+    int n = 0;
+    if (lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out,
+                      lt->no_workspace_pref, 1, &candidate, &n) == CUBLAS_STATUS_SUCCESS &&
+        n == 1 && candidate.state == CUBLAS_STATUS_SUCCESS && !candidate.workspace_size) {
+        e->no_workspace_algo = candidate.algo;
+        e->has_no_workspace_algo = true;
+    }
+}
+
+static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLtEntry *e, RtLtKey key,
+                                   const RtSlot *a, const RtSlot *b, const RtSlot *plain_out,
+                                   RtSlot *bias, RtSlot *aux, int64_t aux_ld,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt->handle) {
+        strcpy(errcode, "ERR_UNSUPPORTED");
+        snprintf(errbuf, errsz, "cuBLASLt is unavailable on this driver");
+        return false;
+    }
+    key = rt_lt_packed_defaults(key);
     RtLtEntry fresh = {.key = key};
     cudaDataType_t dt = key.dtype == DT_F32 ? CUDA_R_32F :
                         key.dtype == DT_F16 ? CUDA_R_16F : CUDA_R_16BF;
@@ -439,6 +688,7 @@ static bool rt_lt_entry_prepare(RtState *st, const RtLtStreamBufs *bufs, RtLtEnt
     uint64_t first_cols = trans_first == CUBLAS_OP_T ? key.n : key.k;
     uint64_t second_rows = key.ta ? key.m : key.k;
     uint64_t second_cols = key.ta ? key.k : key.m;
+    /* Use full FP32 inputs/intermediates, never COMPUTE_32F_FAST_TF32. */
     cublasStatus_t status = lt->op_create(&fresh.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
     if (status == CUBLAS_STATUS_SUCCESS)
         status = lt->op_set(fresh.op, RT_LT_DESC_TRANSA, &trans_first, sizeof(trans_first));
@@ -450,14 +700,14 @@ static bool rt_lt_entry_prepare(RtState *st, const RtLtStreamBufs *bufs, RtLtEnt
         status = lt->op_set(fresh.op, RT_LT_DESC_AUX_LD, &aux_ld, sizeof(aux_ld));
     if (status == CUBLAS_STATUS_SUCCESS) status = rt_lt_bind_aux(lt, fresh.op, bias, aux);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->layout_create(&fresh.first, dt, first_rows, first_cols, (int64_t)first_rows);
+        status = lt->layout_create(&fresh.first, dt, first_rows, first_cols, transpose_first ? key.n : key.ldb);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->layout_create(&fresh.second, dt, second_rows, second_cols, (int64_t)second_rows);
+        status = lt->layout_create(&fresh.second, dt, second_rows, second_cols, key.lda);
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = lt->layout_create(&fresh.out, dt, key.n, key.m, key.n);
+        status = lt->layout_create(&fresh.out, dt, key.n, key.m, key.ldc);
 
     if (status == CUBLAS_STATUS_SUCCESS && transpose_first)
-        status = lt->layout_create(&fresh.transpose_input, dt, key.k, key.n, key.k);
+        status = lt->layout_create(&fresh.transpose_input, dt, key.k, key.n, key.ldb);
 
     RtLtHeuristic candidates[8];
     int count = 0;
@@ -467,16 +717,18 @@ static bool rt_lt_entry_prepare(RtState *st, const RtLtStreamBufs *bufs, RtLtEnt
         rt_lt_entry_destroy(lt, &fresh);
         return false;
     }
+    int requested = plain_out ? 1 : (int)(sizeof(candidates) / sizeof(candidates[0]));
     status = lt->heuristic(lt->handle, fresh.op, fresh.first, fresh.second, fresh.out, fresh.out,
-                           lt->pref, (int)(sizeof(candidates) / sizeof(candidates[0])), candidates, &count);
+                           lt->pref, requested, candidates, &count);
     if (status == CUBLAS_STATUS_SUCCESS) {
         for (int i = 0; i < count; ++i) {
             if (candidates[i].state == CUBLAS_STATUS_SUCCESS &&
                 candidates[i].workspace_size <= RT_LT_WORKSPACE_BYTES) {
-                int best = rt_lt_select_algo(st, bufs, &fresh, a, b, candidates, i, count);
+                int best = plain_out ? i : rt_lt_select_algo(st, bufs, &fresh, a, b, candidates, i, count);
                 if (st->poisoned) break;
                 fresh.algo = candidates[best].algo;
                 fresh.workspace_size = candidates[best].workspace_size;
+                rt_lt_cache_no_workspace(lt, &fresh, candidates, i, count);
                 rt_lt_entry_destroy(lt, e);
                 *e = fresh;
                 return true;
@@ -495,9 +747,33 @@ static bool rt_lt_entry_prepare(RtState *st, const RtLtStreamBufs *bufs, RtLtEnt
     return false;
 }
 
+static bool rt_lt_entry_prepare(RtState *st, const RtLtStreamBufs *bufs, RtLtEntry *e, RtLtKey key,
+                                const RtSlot *a, const RtSlot *b, RtSlot *bias, RtSlot *aux, int64_t aux_ld,
+                                char *errcode, char *errbuf, size_t errsz) {
+    return rt_lt_entry_prepare_ex(st, bufs, e, key, a, b, NULL, bias, aux, aux_ld, errcode, errbuf, errsz);
+}
+
 static bool rt_lt_key_equal(RtLtKey a, RtLtKey b) {
+    b = rt_lt_packed_defaults(b);
     return a.m == b.m && a.n == b.n && a.k == b.k && a.ta == b.ta && a.tb == b.tb &&
-           a.dtype == b.dtype && a.ep == b.ep;
+           a.lda == b.lda && a.ldb == b.ldb && a.ldc == b.ldc && a.dtype == b.dtype && a.ep == b.ep;
+}
+
+/* Find the exact descriptor or the least recently used eviction candidate.
+ * The plain cache's populated prefix includes negative entries (op == NULL). */
+static RtLtEntry *rt_lt_find_entry(RtLtEntry *entries, int count, int capacity,
+                                   RtLtKey key, RtLtEntry **oldest) {
+    *oldest = &entries[count < capacity ? count : 0];
+    for (int i = 0; i < count; ++i) {
+        RtLtEntry *e = &entries[i];
+        if (e->used && rt_lt_key_equal(e->key, key)) return e;
+        if (e->used < (*oldest)->used) *oldest = e;
+    }
+    return NULL;
+}
+
+static RtLtEntry *rt_lt_cache_lookup(struct RtCublasLt *lt, RtLtKey key, RtLtEntry **oldest) {
+    return rt_lt_find_entry(lt->entries, RT_LT_CACHE_SIZE, RT_LT_CACHE_SIZE, key, oldest);
 }
 
 static RtLtEpilogue rt_lt_parse_epilogue(const char *name) {
@@ -518,6 +794,194 @@ static bool rt_lt_slot_fits(const RtSlot *s, RtDtype dtype, int64_t elems) {
      * used by the heuristic preferences so it also holds on cache hits. */
     return s && s->is_cuda && s->dtype == dtype && s->numel >= elems &&
            s->dev_ptr && s->dev_ptr % 256 == 0;
+}
+
+/* Slots become reusable only after graph exec teardown and its replay drain. */
+static CUdeviceptr rt_lt_recycle_workspace(RtState *st) {
+    struct RtCublasLt *lt = st->cublaslt;
+    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+        if (lt->graph_ws[i] && !st->cgraphs[i].in_use) {
+            CUdeviceptr ws = lt->graph_ws[i];
+            lt->graph_ws[i] = 0;
+            return ws;
+        }
+    }
+    return 0;
+}
+
+static CUdeviceptr rt_lt_alloc_workspace(RtState *st) {
+    CUdeviceptr ptr = 0;
+    if (st->cu.cuMemAlloc_v2(&ptr, RT_LT_WORKSPACE_BYTES) != CUDA_SUCCESS) return 0;
+    st->cuda_allocs++;
+    return ptr;
+}
+
+/* Bank a bounded set of workspaces before capture so several graphs may be
+ * captured consecutively. During capture one can only claim or recycle. */
+static void rt_lt_warm_graph_workspace(RtState *st) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || st->cu.is_capturing || (!lt->handle && !st->cublas.cublasSetWorkspace_v2)) return;
+    if (st->plan_warmup_dry) {
+        if (!lt->plan_ws) lt->plan_ws = rt_lt_alloc_workspace(st);
+        return;
+    }
+    while (lt->n_spare_graph_ws < RT_LT_GRAPH_RESERVES) {
+        CUdeviceptr ptr = rt_lt_recycle_workspace(st);
+        if (!ptr) ptr = rt_lt_alloc_workspace(st);
+        if (!ptr) break;
+        lt->spare_graph_ws[lt->n_spare_graph_ws++] = ptr;
+    }
+}
+
+/* PLAN_RUN graph launches are synchronized before the daemon accepts another
+ * request. Public graphs can overlap each other and eager launches instead. */
+static CUdeviceptr rt_lt_claim_graph_workspace(RtState *st) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (st->plan_own_capture) return lt->plan_ws;
+    int gid = st->cu.capturing_gid;
+    if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use) return 0;
+    /* BEGIN drains all streams before reusing a discarded graph's slot. */
+    if (!lt->graph_ws[gid]) {
+        /* Prefer a retired allocation so consecutive frees refill without allocation. */
+        lt->graph_ws[gid] = rt_lt_recycle_workspace(st);
+        if (!lt->graph_ws[gid] && lt->n_spare_graph_ws > 0)
+            lt->graph_ws[gid] = lt->spare_graph_ws[--lt->n_spare_graph_ws];
+    }
+    return lt->graph_ws[gid];
+}
+
+/* The classic fallback may share a lease with preceding Lt nodes on this graph. */
+static CUdeviceptr rt_cublaslt_classic_graph_workspace(RtState *st) {
+    _Static_assert(RT_LT_WORKSPACE_BYTES >= RT_CUBLAS_WORKSPACE_BYTES, "classic workspace fits Lt lease");
+    if (!st->cublaslt || !st->cublas.cublasSetWorkspace_v2 ||
+        !rt_cublas_stream_workspace(&st->cublas, st->cu.stream)) return 0;
+    return rt_lt_claim_graph_workspace(st);
+}
+
+/* Lease transpose scratch independently of eager work. Larger generations may
+ * join the lease, but a captured transform keeps its original address. */
+static RtLtScratch *rt_lt_claim_graph_transpose(RtState *st, size_t bytes) {
+    struct RtCublasLt *lt = st->cublaslt;
+    int gid = st->cu.capturing_gid;
+    if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use) return NULL;
+    RtLtScratch *held = lt->graph_scratch[gid];
+    if (held && held->bytes >= bytes) return held;
+    RtLtScratch **source = &lt->spare_transpose.scratch;
+    if (!*source || (*source)->bytes < bytes) {
+        for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+            if (!st->cgraphs[i].in_use && lt->graph_scratch[i] && lt->graph_scratch[i]->bytes >= bytes) {
+                source = &lt->graph_scratch[i];
+                break;
+            }
+        }
+    }
+    RtLtScratch *fresh = *source;
+    if (!fresh || fresh->bytes < bytes) return NULL;
+    *source = NULL;
+    RtLtScratch *last = fresh;
+    while (last->previous) last = last->previous;
+    last->previous = held;
+    lt->graph_scratch[gid] = fresh;
+    return fresh;
+}
+
+/* Use private storage for all captured Lt matmuls (including plan epilogues),
+ * not the eager stream's workspace. Public graphs can replay on other streams. */
+static cublasStatus_t rt_lt_matmul(RtState *st, const RtLtStreamBufs *eager, const RtLtEntry *e,
+                                   const void *first, const RtSlot *a, void *out,
+                                   const RtLtAlgo *algo, size_t bytes) {
+    RtLtStreamBufs lease = {0};
+    if (bytes && st->cu.is_capturing) {
+        lease.workspace = rt_lt_claim_graph_workspace(st);
+        if (!lease.workspace) {
+            if (!e->has_no_workspace_algo) return (cublasStatus_t)15; /* CUBLAS_STATUS_NOT_SUPPORTED */
+            algo = &e->no_workspace_algo;
+            bytes = 0;
+        }
+    } else if (bytes) {
+        if (!eager) return (cublasStatus_t)15;
+        lease.workspace = eager->workspace;
+        rt_lt_warm_graph_workspace(st);
+    }
+    return rt_lt_matmul_raw(st, &lease, e, first, a, out, algo, bytes);
+}
+
+/* Dispatch a prepared plain GEMM. Failure must not trigger a second launch. */
+static int rt_lt_run_plain(RtState *st, const RtLtStreamBufs *eager, const RtLtEntry *hit,
+                           const RtSlot *a, const RtSlot *b, RtSlot *d,
+                           char *errbuf, size_t errsz) {
+    cublasStatus_t status = rt_lt_matmul(st, eager, hit, (const void *)(uintptr_t)b->dev_ptr, a,
+                                         (void *)(uintptr_t)d->dev_ptr, &hit->algo, hit->workspace_size);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        if (errbuf && errsz) snprintf(errbuf, errsz, "cublasLtMatmul failed: status=%d", status);
+        rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    st->cublas_calls++;
+    return 1;
+}
+
+/* rt_cublas_gemm validates spans and aliases before calling this optional
+ * route. A cold capture or unsupported shape may use the classic cuBLAS path;
+ * never fall back after attempting a launch. */
+static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c,
+                           int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc,
+                           char *errbuf, size_t errsz) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || !lt->handle || !lt->plain_enabled || st->cu.is_mock ||
+        !rt_lt_slot_fits(a, a->dtype, 0) || !rt_lt_slot_fits(b, a->dtype, 0) ||
+        !rt_lt_slot_fits(c, a->dtype, 0)) return 0;
+    RtLtKey key = {.m = m, .n = n, .k = k, .ta = ta, .tb = tb, .lda = lda, .ldb = ldb,
+                   .ldc = ldc, .dtype = a->dtype, .ep = RT_LT_NONE};
+    RtLtEntry *oldest = NULL;
+    RtLtEntry *hit = rt_lt_find_entry(lt->plain_entries, lt->n_plain_entries,
+                                     RT_LT_PLAIN_CACHE_SIZE, key, &oldest);
+    uint64_t tick = ++lt->plain_clock;
+    if (!hit) {
+        if (st->cu.is_capturing) return 0;
+        char ec[64], details[256];
+        bool empty = !oldest->used;
+        if (!rt_lt_entry_prepare_ex(st, NULL, oldest, key, a, b, c, NULL, NULL, 0,
+                                    ec, details, sizeof(details))) {
+            if (st->poisoned) {
+                if (errbuf && errsz) snprintf(errbuf, errsz, "%s", details);
+                return -1;
+            }
+            rt_lt_entry_destroy(lt, oldest);
+            *oldest = (RtLtEntry){.key = key}; /* Remember the unavailable descriptor. */
+        }
+        if (empty) ++lt->n_plain_entries;
+        hit = oldest;
+    }
+    uint64_t last = hit->used;
+    hit->used = tick;
+    if (!hit->op) return 0;
+
+    RtLtStreamBufs *bufs = NULL;
+    if (!st->cu.is_capturing) {
+        /* Repeated sweeps with dozens of distinct shapes are not hot reuse.
+         * Preserve heuristic-only service until the third nearby call. */
+        if (!hit->tune_done)
+            hit->hot_calls = last && tick - last <= RT_LT_PLAIN_HOT_WINDOW ? hit->hot_calls + 1 : 1;
+        bool tune = !hit->tune_done && hit->hot_calls >= 3;
+        if (tune || (!hit->prefer_classic && hit->workspace_size)) {
+            char details[256];
+            bufs = rt_lt_stream_bufs(st, details, sizeof(details));
+            if (!bufs) return 0;
+        }
+        if (tune) {
+            hit->tune_done = true;
+            rt_lt_tune_plain(st, bufs, hit, a, b, c);
+            if (st->poisoned) {
+                if (errbuf && errsz) snprintf(errbuf, errsz, "CUDA fault while timing cuBLASLt candidates");
+                return -1;
+            }
+        }
+        if (hit->prefer_classic) return 0;
+    } else if (hit->prefer_classic && rt_cublaslt_classic_graph_workspace(st)) {
+        return 0;
+    }
+    return rt_lt_run_plain(st, bufs, hit, a, b, c, errbuf, errsz);
 }
 
 /* Returns 1 on success, -1 for a rejected request, and 0 for another verb. */
@@ -555,6 +1019,9 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         return -1;
     }
     key.dtype = a->dtype;
+    key.lda = key.ta ? key.m : key.k;
+    key.ldb = key.tb ? key.k : key.n;
+    key.ldc = key.n;
     bool relu_aux = key.ep == RT_LT_RELU_AUX_BIAS || key.ep == RT_LT_DRELU_BGRAD;
     bool gelu_aux = key.ep == RT_LT_GELU_AUX_BIAS || key.ep == RT_LT_DGELU_BGRAD;
     bool bias_out = key.ep == RT_LT_BGRADB || key.ep == RT_LT_DRELU_BGRAD || key.ep == RT_LT_DGELU_BGRAD;
@@ -580,35 +1047,41 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         return -1;
     }
     struct RtCublasLt *lt = st->cublaslt;
-    rt_cublaslt_reap_retired(st);
-    RtLtStreamBufs *bufs = NULL;
-    if (lt && !(bufs = rt_lt_stream_bufs(st, errbuf, errsz))) {
-        strcpy(errcode, st->cu.is_capturing ? "ERR_CAPTURE" : "ERR_CUDA");
+    if (lt && !lt->handle) {
+        strcpy(errcode, "ERR_UNSUPPORTED");
+        snprintf(errbuf, errsz, "cuBLASLt is unavailable on this driver");
         return -1;
     }
-    RtLtEntry *hit = NULL, *oldest = NULL;
-    if (lt) {
-        oldest = &lt->entries[0];
-        for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) {
-            RtLtEntry *e = &lt->entries[i];
-            if (e->used && rt_lt_key_equal(e->key, key)) {
-                hit = e;
-                break;
-            }
-            if (e->used < oldest->used) oldest = e;
-        }
+    rt_cublaslt_reap_retired(st);
+    RtLtStreamBufs *bufs = NULL;
+    if (!st->cu.is_capturing && !(bufs = rt_lt_stream_bufs(st, errbuf, errsz))) {
+        strcpy(errcode, "ERR_CUDA");
+        return -1;
     }
+    RtLtEntry *oldest = NULL;
+    RtLtEntry *hit = lt ? rt_lt_cache_lookup(lt, key, &oldest) : NULL;
     if (!hit && st->cu.is_capturing) {
         strcpy(errcode, "ERR_CAPTURE");
         snprintf(errbuf, errsz, "cuBLASLt shape is cold; prepare or run it before CUDA Graph capture");
         return -1;
     }
-    /* The scratch is per stream, so a shape that is warm on another stream may still need it here. */
+    RtLtScratch *transpose = NULL;
     if (key.ep == RT_LT_BGRADB && key.tb) {
         size_t bytes = (size_t)key.k * key.n * rt_dtype_size(key.dtype);
-        if (!rt_lt_prepare_transpose(st, bufs, bytes, errbuf, errsz)) {
-            strcpy(errcode, st->cu.is_capturing ? "ERR_CAPTURE" : "ERR_CUDA");
-            return -1;
+        if (st->cu.is_capturing) {
+            transpose = rt_lt_claim_graph_transpose(st, bytes);
+            if (!transpose) {
+                strcpy(errcode, "ERR_CAPTURE");
+                snprintf(errbuf, errsz, "cuBLASLt transpose scratch is cold; prepare it before capture");
+                return -1;
+            }
+        } else {
+            if (!rt_lt_prepare_transpose(st, bufs, bytes, errbuf, errsz) ||
+                (!rt_lt_prepare_transpose(st, &lt->spare_transpose, bytes, errbuf, errsz) && prepare)) {
+                strcpy(errcode, "ERR_CUDA");
+                return -1;
+            }
+            transpose = bufs->scratch;
         }
     }
     if (!hit) {
@@ -616,12 +1089,21 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         hit = oldest;
     }
     hit->used = ++lt->clock;
-    if (prepare) return 1;
+    if (prepare) {
+        if (hit->workspace_size) rt_lt_warm_graph_workspace(st);
+        return 1;
+    }
 
+    if (st->cu.is_capturing && hit->workspace_size && !hit->has_no_workspace_algo &&
+        !rt_lt_claim_graph_workspace(st)) {
+        strcpy(errcode, "ERR_CAPTURE");
+        snprintf(errbuf, errsz, "cuBLASLt graph workspace is cold; prepare it before capture");
+        return -1;
+    }
     const void *first = (const void *)(uintptr_t)b->dev_ptr;
     if (hit->transpose_input) {
         const float alpha = 1.0f, beta = 0.0f;
-        void *transposed = (void *)(uintptr_t)bufs->scratch->ptr;
+        void *transposed = (void *)(uintptr_t)transpose->ptr;
         cublasStatus_t status = lt->transform(lt->handle, lt->transpose, &alpha, first, hit->transpose_input,
                                               &beta, NULL, NULL, transposed, hit->first, st->cu.stream);
         if (status != CUBLAS_STATUS_SUCCESS) {

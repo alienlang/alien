@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 991 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 992 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8663,6 +8663,42 @@ func xaBeX64EmitVStore(vty any, rem any, locMap any, vmap any, fr any, dataMap a
 	return xaBeX64Emit([]any{97, tx, 5, tmp0}, __th_7)
 }
 
+// Precompute the 64-bit replicated lane pattern for a compile-time integer v.broadcast constant (i8/i16/i32/i64).
+// Returns a signed two's-complement i64 suitable for opcode 4 (mov-ri / movabs), or nil for non-integer lanes.
+func xaBeX64ConstBcastRep64(ety any, imm any) any {
+	if alEqual(ety, "i8") {
+		c := alMod(imm, 256)
+		if (c == 0) {
+			return 0
+		} else {
+			return xaBeX64U64ToI64((c * 72340172838076673))
+		}
+	} else if alEqual(ety, "i16") {
+		c := alMod(imm, 65536)
+		if (c == 0) {
+			return 0
+		} else {
+			return xaBeX64U64ToI64((c * 281479271743489))
+		}
+	} else if alEqual(ety, "i32") {
+		c := alMod(imm, 4294967296)
+		if (c == 0) {
+			return 0
+		} else {
+			return xaBeX64U64ToI64((c * 4294967297))
+		}
+	} else if alEqual(ety, "i64") {
+		c := alMod(imm, alBigInt("18446744073709551616"))
+		if (c == 0) {
+			return 0
+		} else {
+			return xaBeX64U64ToI64(c)
+		}
+	} else {
+		return nil
+	}
+}
+
 // Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 func xaBeX64EmitVBroadcast(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vi := xaBeX64VecInfo(d0Ty)
@@ -8671,6 +8707,7 @@ func xaBeX64EmitVBroadcast(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any
 	tx := func() any { if (dx >= 0) { return dx }; return xaBeX64PickXmmTemp(nil) }()
 	tmp0 := xaBeX64FrTmp0(fr)
 	tmp1 := xaBeX64FrTmp1(fr)
+	constRep := func() any { if alEq(xaAirVOpTag(srcOp), alSym("imm-i")) { return xaBeX64ConstBcastRep64(ety, xaAirVOpArg1(srcOp)) }; return nil }()
 	s0 := func() any { if (dx < 0) { return xaBeX64Emit([]any{98, 5, tmp0, tx}, st) }; return st }()
 	s1 := func() any {
 		if alEqual(ety, "f64") {
@@ -8690,6 +8727,15 @@ func xaBeX64EmitVBroadcast(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any
 			__th_9 := xaBeX64Emit([]any{79, tx, 11}, __th_8)
 			__th_10 := xaBeX64Emit([]any{85, tx, tx}, __th_9)
 			return xaBeX64Emit([]any{2, t0, 5, tmp1}, __th_10)
+		} else if (!(constRep == nil)) {
+			if (constRep == 0) {
+				return xaBeX64Emit([]any{168, tx, tx}, s0)
+			} else {
+				__th_1 := s0
+				__th_2 := xaBeX64Emit([]any{4, 11, constRep}, __th_1)
+				__th_3 := xaBeX64Emit([]any{79, tx, 11}, __th_2)
+				return xaBeX64Emit([]any{85, tx, tx}, __th_3)
+			}
 		} else if alEqual(ety, "i64") {
 			__th_1 := s0
 			__th_2 := xaBeX64LoadOpGpr(srcOp, 11, locMap, vmap, fr, nil, dataMap, __th_1)
@@ -35119,8 +35165,8 @@ func xaBeX64TrampSaveFprs(i any, n any, acc any) any {
 	}
 }
 
-// Emit leaf-entry argument range checks (rax scratch, no C argument register modified): i64/int outside the 61-bit
-// fixnum range and u64/c-ptr at or above 2^60 jump to lslow, where the general trampoline marshals them exactly.
+// Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
+// branching per argument; all C argument registers remain intact until the single guard branch completes.
 func xaBeX64TrampLeafChkArgs(params any, gi any, lslow any, acc any) any {
 	if (params == nil) {
 		return acc
@@ -35132,16 +35178,15 @@ func xaBeX64TrampLeafChkArgs(params any, gi any, lslow any, acc any) any {
 			__th_2 := alCons([]any{1, 0, reg}, __th_1)
 			__th_3 := alCons([]any{34, 0, 3}, __th_2)
 			__th_4 := alCons([]any{36, 0, 3}, __th_3)
-			__th_5 := alCons([]any{22, 0, reg}, __th_4)
-			__th_6 := alCons([]any{5, "ne", lslow}, __th_5)
+			__th_5 := alCons([]any{27, 0, reg}, __th_4)
+			__th_6 := alCons([]any{25, 11, 0}, __th_5)
 			return xaBeX64TrampLeafChkArgs(alTail(params), alWrap((gi + 1)), lslow, __th_6)
 		} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
 			__th_1 := acc
 			__th_2 := alCons([]any{1, 0, reg}, __th_1)
 			__th_3 := alCons([]any{35, 0, 60}, __th_2)
-			__th_4 := alCons([]any{28, 0, 0}, __th_3)
-			__th_5 := alCons([]any{5, "ne", lslow}, __th_4)
-			return xaBeX64TrampLeafChkArgs(alTail(params), alWrap((gi + 1)), lslow, __th_5)
+			__th_4 := alCons([]any{25, 11, 0}, __th_3)
+			return xaBeX64TrampLeafChkArgs(alTail(params), alWrap((gi + 1)), lslow, __th_4)
 		} else {
 			return xaBeX64TrampLeafChkArgs(alTail(params), alWrap((gi + 1)), lslow, acc)
 		}
@@ -37669,16 +37714,15 @@ func xaBeX64EmitExportCTrampLeaf(cSym any, alienFn any, params any, retTy any, c
 	g0 := func() any {
 		__th_1 := []any{[]any{0, cSym}}
 		__th_2 := alCons([]any{16, 11, "rt_lib_init_state"}, __th_1)
-		__th_3 := alCons([]any{10, 11, 1}, __th_2)
-		__th_4 := alCons([]any{5, "ne", lSlow}, __th_3)
-		__th_5 := alCons([]any{16, 11, "rt_lib_err_active"}, __th_4)
-		__th_6 := alCons([]any{28, 11, 11}, __th_5)
-		__th_7 := alCons([]any{5, "ne", lSlow}, __th_6)
-		__th_8 := alCons([]any{16, 11, "rt_lib_init_errbuf"}, __th_7)
-		__th_9 := alCons([]any{13, 11, 255}, __th_8)
-		return alCons([]any{5, "ne", lSlow}, __th_9)
+		__th_3 := alCons([]any{33, 11, 1}, __th_2)
+		__th_4 := alCons([]any{16, 10, "rt_lib_err_active"}, __th_3)
+		__th_5 := alCons([]any{25, 11, 10}, __th_4)
+		__th_6 := alCons([]any{16, 10, "rt_lib_init_errbuf"}, __th_5)
+		__th_7 := alCons([]any{31, 10, 255}, __th_6)
+		return alCons([]any{25, 11, 10}, __th_7)
 	}()
-	g2 := xaBeX64TrampLeafTagArgs(params, 0, xaBeX64TrampLeafChkArgs(params, 0, lSlow, g0))
+	g1 := alCons([]any{5, "ne", lSlow}, xaBeX64TrampLeafChkArgs(params, 0, lSlow, g0))
+	g2 := xaBeX64TrampLeafTagArgs(params, 0, g1)
 	if alEqual(alHead(slow), []any{0, cSym}) {
 		return xaRevPrepend(g2, xaAppendFast(clone, alCons([]any{0, lSlow}, alTail(slow))))
 	} else {

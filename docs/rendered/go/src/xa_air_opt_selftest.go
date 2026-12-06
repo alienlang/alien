@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -1256,8 +1257,14 @@ func xaAirOptStHInlineChecks(fnInlc any, fnInlrj any, fnFxshr any, fnInls any, f
 			"h-inline-leaf-multiblk",
 		),
 		xaAirOptStCheck(
-			((!(fnInlrj == nil)) && (xaAirOptStCountOp(fnInlrj, "call") == 2)),
-			"h-inline-reject-loop-mv",
+			alAnd(
+				fnInlrj,
+				func() any {
+					return ((xaAirOptStCountOp(fnInlrj, "call") == 1) &&
+						alEqual(xaAirVOpArg1(alHead(xaAirInstArgs(xaAirOptStFindInst(fnInlrj, "call")))), "h_inl_loop"))
+				},
+			),
+			"h-inline-reject-loop-accept-mv",
 		),
 		xaAirOptStCheck(
 			((!(fnFxshr == nil)) && (xaAirOptStCountOp(fnFxshr, "h.check") == 1)),
@@ -1486,6 +1493,175 @@ func xaAirOptStE2eChecks(e2eHv any, e2eLv any, effResults any) any {
 	}
 }
 
+// Check that known runtime returns lose their guards without misclassifying byte strings or wide integers.
+// local
+func xaAirOptStFfiFactsP() any {
+	p := xaAirParseStr(alCat("(air-module ffi_facts (func f ((p val) (q val) (n val)) -> (val val val val) ", "(attrs (effects read write alloc move hp trap div sync)) (block entry ((p val) (q val) (n val)) ", "(= (a val) (call.rt (sym rt_b_bytes_find_json_special) p q n)) (= (aa val) (h.check (kind fix) a)) ", "(= (b val) (call.rt (sym rt_ffi_read_u8) p q)) (= (bb val) (h.check (kind fix) b)) ", "(= (c val) (call.rt (sym rt_ffi_memcpy) p q n)) (= (cc val) (h.check (kind fix) c)) ", "(= (d val) (call.rt (sym rt_b_bytes_byte) n)) (= (dd val) (h.check (kind string) d)) ", "(ret aa bb cc dd))))"))
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptHMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return ((xaAirOptStCountOp(fn, "h.check") == 0) &&
+				alEqual(xaAirOptHRtProvenFact("rt_b_bytes_byte"), []any{"kind", "string"}) &&
+				(xaAirOptHRtProvenFact("rt_ffi_read_i64") == nil) &&
+				(xaAirOptHRtProvenFact("rt_ffi_ptr_add") == nil) &&
+				(xaAirOptHRtProvenFact("rt_ffi_read_cstr") == nil) &&
+				(xaAirOptHRtProvenFact("rt_b_bytes_i64_at") == nil) &&
+				(xaAirOptHRtProvenFact("rt_b_bytes_u64_at") == nil))
+		},
+	)
+}
+
+// Test tag-mask and comparison elimination through bitwise operations and dynamic left shifts.
+// local
+func xaAirOptStFfiTag0P() any {
+	p := xaAirParseStr(alCat("(air-module tag0_bits (func f ((x i64) (y i64)) -> (i64) (block entry ((x i64) (y i64)) ", "(= (a i64) (l.shl x (i 3))) (= (b i64) (l.shl y (i 4))) ", "(= (c i64) (l.or a b)) (= (d i64) (l.xor c b)) ", "(= (e i64) (l.and d y)) (= (f0 i64) (l.mul e x)) (= (g i64) (l.shl f0 y)) ", "(= (mask i64) (l.and g (i 7))) (= (ok b1) (l.eq mask (i 0))) ", "(br ok good bad)) (block good () (ret g)) (block bad () (ret y))))"))
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return ((xaAirOptStCountOp(fn, "l.and") == 1) && (xaAirOptStCountOp(fn, "l.eq") == 0))
+		},
+	)
+}
+
+// Run the same guard diamond with or without an intervening effect on one arm.
+// local
+func xaAirOptStFfiSandboxP(cmp any, arm any, loads any) any {
+	p := xaAirParseStr(alCat("(air-module sb_guard ", func() any { if alTruthy(stringEqAt(arm, 0, "(l.tc.store")) { return "(attrs privileged) " }; return "" }(), "(func f ((x i64) (flag b1) (ptr0 ptr)) -> (i64) ", "(attrs (effects read write alloc move hp trap div sync)) (block entry ((x i64) (flag b1) (ptr0 ptr)) ", "(= (sb i64) (l.tc.load (type i64) (sym sandbox))) (= (s b1) (l.eq sb (i 2))) (br s cold fast)) ", "(block fast () (= (p b1) (", cmp, " x (i 0))) (br p split cold)) ", "(block split () (br flag dirty clean)) (block dirty () ", arm, " (jump join)) ", "(block clean () (jump join)) (block join () ", "(= (p2 b1) (", cmp, " x (i 0))) (br p2 check cold)) ", "(block check () (= (sb2 i64) (l.tc.load (type i64) (sym sandbox))) ", "(= (s2 b1) (l.eq sb2 (i 2))) (br s2 cold done)) ", "(block cold () (ret (i 0))) (block done () (ret (i 1)))))"))
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "f") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "l.tc.load") == loads),
+				func() any {
+					return alAnd(
+						(xaAirOptStCountOp(fn, "l.eq") == loads),
+						func() any {
+							return alAnd(
+								((loads == 2) || (xaAirOptStCountOp(fn, cmp) == 1)),
+								func() any {
+									return alHead(xaAirVerifyModOpts(alTail(r), true))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// A catch handler and a loop header reached after a call both need a fresh sandbox read.
+// local
+func xaAirOptStFfiSandboxAbnormalP() any {
+	p := xaAirParseStr(alCat("(air-module sb_paths ", "(func catches () -> (i64) (attrs (effects read write alloc move hp trap div sync)) ", "(block entry () (= (s i64) (l.tc.load (type i64) (sym sandbox))) ", "(h.catch.enter (blk handler0)) (call.rt (sym rt_sandbox_tick)) (h.catch.exit) (ret s)) ", "(block handler0 ((err val)) (attrs handler) ", "(= (s2 i64) (l.tc.load (type i64) (sym sandbox))) (ret s2))) ", "(func loops ((again b1)) -> (i64) (attrs (effects read write alloc move hp trap div sync)) ", "(block entry ((again b1)) (= (s i64) (l.tc.load (type i64) (sym sandbox))) ", "(= (c b1) (l.eq s (i 2))) (br c cold loop)) ", "(block loop () (= (s2 i64) (l.tc.load (type i64) (sym sandbox))) ", "(= (d b1) (l.eq s2 (i 2))) (br d cold go)) ", "(block go () (br again back done)) (block back () (call.rt (sym rt_sandbox_tick)) (jump loop)) ", "(block cold () (ret (i 2))) (block done () (ret (i 0)))))"))
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptLMod(alTail(p)) }()
+	h := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "catches") }()
+	l := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "loops") }()
+	return alAnd(
+		h,
+		func() any {
+			return alAnd(
+				l,
+				func() any {
+					return ((xaAirOptStCountOp(h, "l.tc.load") == 2) && (xaAirOptStCountOp(l, "l.tc.load") == 2))
+				},
+			)
+		},
+	)
+}
+
+// Only the canonical one-slot access can share the sandbox key, never an explicit base or another slot/type.
+// local
+func xaAirOptStFfiSandboxKeyP() any {
+	return alAnd(
+		xaAirOptGvnSandboxKey(
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+			nil,
+		),
+		func() any {
+			return ((xaAirOptGvnSandboxKey(
+					[]any{
+						[]any{alSym("imm-type"), "i64"},
+						[]any{alSym("imm-sym"), "sandbox"},
+						[]any{alSym("var"), "p"},
+					},
+					nil,
+				) == nil) &&
+				(xaAirOptGvnSandboxKey(
+					[]any{[]any{alSym("imm-type"), "i32"}, []any{alSym("imm-sym"), "sandbox"}},
+					nil,
+				) == nil) &&
+				(xaAirOptGvnSandboxKey(
+					[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "fuel"}},
+					nil,
+				) == nil))
+		},
+	)
+}
+
+// Check full result binding for valid calls and defensive rejection of malformed guard/arity shapes.
+// local
+func xaAirOptStMvInlineP(rets any, dests any, guard any, calls any) any {
+	p := xaAirParseStr(alCat("(air-module mv_inline (func callee ((c b1) (a val) (b val) (v val)) -> (", rets, ") ", "(block entry ((c b1) (a val) (b val) (v val)) (br c lhs rhs)) ", "(block lhs () (ret a b", func() any { if alEqual(rets, "val val") { return "" }; return " v" }(), ")) ", "(block rhs () (ret b a", func() any { if alEqual(rets, "val val") { return "" }; return " a" }(), "))) ", "(func caller ((c b1) (a val) (b val) (v val)) -> (val val) ", "(attrs (effects read write alloc move hp trap div sync)) (block entry ((c b1) (a val) (b val) (v val)) ", "(= (", dests, ") (call (sym callee) c a b v) ", guard, ") (ret r s))))"))
+	r := func() any { if alTruthy(xaAirErrP(p)) { return p }; return xaAirOptHMod(alTail(p)) }()
+	fn := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirOptStFindFn(alTail(r), "caller") }()
+	return alAnd(
+		fn,
+		func() any {
+			return alAnd(
+				(xaAirOptStCountOp(fn, "call") == calls),
+				func() any {
+					return alOr((calls == 1), func() any { return alHead(xaAirVerifyMod(alTail(r))) })
+				},
+			)
+		},
+	)
+}
+
+// Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
+// local
+func xaAirOptStFfiMvChecks() any {
+	return []any{
+		xaAirOptStCheck(xaAirOptStFfiFactsP(), "ffi-rt-facts"),
+		xaAirOptStCheck(xaAirOptStFfiTag0P(), "ffi-bitwise-tag0"),
+		xaAirOptStCheck(xaAirOptStFfiSandboxP("l.gt", "", 1), "ffi-guards-clean-diamond"),
+		xaAirOptStCheck(xaAirOptStFfiSandboxP("l.ge", "", 1), "ffi-guards-nonnegative"),
+		xaAirOptStCheck(
+			xaAirOptStFfiSandboxP("l.gt", "(call.rt (sym rt_sandbox_tick))", 2),
+			"ffi-guard-call-diamond",
+		),
+		xaAirOptStCheck(
+			xaAirOptStFfiSandboxP("l.gt", "(l.store (type i64) ptr0 (i 0) x)", 2),
+			"ffi-guard-store-diamond",
+		),
+		xaAirOptStCheck(
+			xaAirOptStFfiSandboxP("l.gt", "(l.tc.store (type i64) (sym sandbox) x)", 2),
+			"ffi-guard-tc-store-diamond",
+		),
+		xaAirOptStCheck(xaAirOptStFfiSandboxAbnormalP(), "ffi-guard-handler-loop"),
+		xaAirOptStCheck(xaAirOptStFfiSandboxKeyP(), "ffi-guard-canonical-key"),
+		xaAirOptStCheck(xaAirOptStMvInlineP("val val", "(r val) (s val)", "", 0), "inline-two-results"),
+		xaAirOptStCheck(
+			xaAirOptStMvInlineP("val val val", "(r val) (s val) (t0 val)", "", 0),
+			"inline-three-results",
+		),
+		xaAirOptStCheck(
+			xaAirOptStMvInlineP("val val", "(r val) (s val)", "(attr ret-guard fix)", 1),
+			"inline-ret-guard-kept",
+		),
+		xaAirOptStCheck(
+			xaAirOptStMvInlineP("val val val", "(r val) (s val)", "", 1),
+			"inline-arity-mismatch",
+		),
+	}
+}
+
 // Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 func xaAirOptSelftest() any {
 	hSrc := xaAirOptStHSrc()
@@ -1616,7 +1792,13 @@ func xaAirOptSelftest() any {
 		hChecks,
 		append(
 			lChecks,
-			append(inlineChecks, append(numericChecks, append(edgeChecks, append(cfgChecks, e2eChecks)))),
+			append(
+				inlineChecks,
+				append(
+					numericChecks,
+					append(edgeChecks, append(cfgChecks, append(e2eChecks, xaAirOptStFfiMvChecks()))),
+				),
+			),
 		),
 	)
 	fails := xaAirOptStCollectFails(checks, nil)

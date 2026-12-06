@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 889 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 890 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1111,8 +1111,16 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
     } else if (name == "ffi-memcpy") {
         vec![3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
+    } else if (name == "ffi-find-json-special") {
+        vec![3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"]
+    } else if (name == "ffi-skip-json-ws") {
+        vec![3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"]
     } else if (name == "ffi-memset") {
         vec![3, "rt_ffi_memset", "rt_clo_ffi_memset"]
+    } else if (name == "ffi-span-eq") {
+        vec![3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
+    } else if (name == "ffi-copy-at") {
+        vec![5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
     } else if (name == "ffi-read-f64-vec") {
         vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     } else if (name == "ffi-read-f64-vec-into!") {
@@ -1161,6 +1169,9 @@ pub fn xa_builtin_info_f(name: Val) -> Val {
                     None
                 }
             }
+            100 => {
+                xa_builtin_info_fd(name)
+            }
             105 => {
                 if (name == "fixnump") {
                     vec![1, "rt_b_fixnump", "rt_clo_fixnump"]
@@ -1183,6 +1194,37 @@ pub fn xa_builtin_info_f(name: Val) -> Val {
                 None
             }
         }
+    }
+}
+
+/// Builtin table partition for `fd-*` file descriptor I/O builtins.
+pub fn xa_builtin_info_fd(name: Val) -> Val {
+    if (name == "fd-open") {
+        vec![3, "rt_b_fd_open", "rt_clo_fd_open"]
+    } else if (name == "fd-close") {
+        vec![1, "rt_b_fd_close", "rt_clo_fd_close"]
+    } else if (name == "fd-size") {
+        vec![1, "rt_b_fd_size", "rt_clo_fd_size"]
+    } else if (name == "fd-pread") {
+        vec![3, "rt_b_fd_pread", "rt_clo_fd_pread"]
+    } else if (name == "fd-pwrite") {
+        vec![3, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"]
+    } else if (name == "fd-write-append") {
+        vec![2, "rt_b_fd_write_append", "rt_clo_fd_write_append"]
+    } else if (name == "fd-pread-u8") {
+        vec![3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"]
+    } else if (name == "fd-pwrite-u8") {
+        vec![5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"]
+    } else if (name == "fd-fdatasync") {
+        vec![1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"]
+    } else if (name == "fd-ftruncate") {
+        vec![2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"]
+    } else if (name == "fd-fsync-dir") {
+        vec![1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
+    } else if (name == "fd-flock") {
+        vec![2, "rt_b_fd_flock", "rt_clo_fd_flock"]
+    } else {
+        None
     }
 }
 
@@ -3626,7 +3668,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
+        if al_truthy(&(xa_str_in(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "ffi-find-json-special", "ffi-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
             1
         } else {
             0
@@ -3637,6 +3679,8 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
         } else {
             0
         }
+    } else if ((argc == 5) && (hname == "ffi-copy-at")) {
+        1
     } else {
         0
     }
@@ -3644,7 +3688,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
 
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
-    if ((argc == 3) && (hname == "bytes-span-eq")) {
+    if ((argc == 3) && al_truthy(&(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq")))) {
         "bool"
     } else if (argc == 1) {
         if al_truthy(&(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {

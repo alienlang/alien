@@ -4,7 +4,7 @@
 ;;; generates a warning-free JNI C99 bridge plus Java and Kotlin wrappers, links 16 KiB-aligned Bionic shared libraries with the
 ;;; Android NDK, and packages a standards-compliant .aar archive (plus an optional Gradle library module).
 ;;; Usage: tools/scripts/build-android-aar.aln --file <src.aln> --name <LibName> --package <pkg> --out <path>
-;;;        [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O0|O1|O2]
+;;;        [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O1|O2]
 ;;;        [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]
 ;;;        [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]
 
@@ -16,7 +16,7 @@
 (def usage () -> i64 !io
   (progn
     (print-err "usage: build-android-aar.aln --file <src.aln> --name <LibName> --package <pkg> --out <path>")
-    (print-err "       [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O0|O1|O2]")
+    (print-err "       [--abis arm64-v8a,x86_64] [--android-api 26] [--lib-prefix <pfx>] [--opt-level O1|O2]")
     (print-err "       [--gc-size <bytes>] [--acr] [--no-classes-jar] [--lib-dir <dir>] [--alien <path>] [--ndk <dir>]")
     (print-err "       [--emit-gradle <dir>] [--emit-sources <dir>] [--dry-run | --plan-only] [--help]")
     2))
@@ -56,9 +56,17 @@
     ((ident-cont-p (byte s i)) (ident-cont-loop s (fx+ i 1) n))
     (t nil)))
 
-;; Return t when s matches ^[A-Za-z][A-Za-z0-9_]*$ and is not a Java/Kotlin keyword.
+;; Return t when s is a type the generated Java or Kotlin wrapper names by its simple name (System.loadLibrary,
+;; String, Long, AutoCloseable, ...), so a wrapper class spelled s would shadow it and fail to compile.
+(def- jvm-reserved-class-p ((s str)) -> bool
+  (not (null (member s (list "AutoCloseable" "Boolean" "ByteArray" "Double" "Float" "IllegalArgumentException"
+                             "IllegalStateException" "Int" "JvmStatic" "Long" "Override" "StandardCharsets" "String"
+                             "System" "Unit")))))
+
+;; Return t when s matches ^[A-Za-z][A-Za-z0-9_]*$, is not a Java/Kotlin keyword, and shadows no wrapper type.
 (def- lib-name-valid-p ((s any)) -> bool
-  (and (stringp s) (fx> (len s) 0) (ascii-alpha-p (byte s 0)) (ident-cont-loop s 1 (len s)) (not (jvm-keyword-p s))))
+  (and (stringp s) (fx> (len s) 0) (ascii-alpha-p (byte s 0)) (ident-cont-loop s 1 (len s)) (not (jvm-keyword-p s))
+       (not (jvm-reserved-class-p s))))
 
 ;; Return t when s matches ^[A-Za-z_][A-Za-z0-9_]*$ for a non-empty C prefix identifier.
 (def- c-prefix-valid-p ((s any)) -> bool
@@ -159,6 +167,7 @@
       (t nil))))
 
 ;; Validate all parsed options before invoking any compiler or tool; returns nil or an error string.
+;; build/alien has only the -O1 and -O2 tiers, so --opt-level accepts exactly those two.
 (def- validate-opts ((opts (map str any))) -> (? str) !fs-ro
   (let ((file (get opts "file"))
         (name (get opts "name"))
@@ -175,7 +184,7 @@
       ((or (null file) (not (path-safe-p file)) (not (sh/file-p file)))
        "--file <src.aln> is required, must be a safe path, and must exist")
       ((not (lib-name-valid-p name))
-       "--name must match ^[A-Za-z][A-Za-z0-9_]*$ and not be a Java/Kotlin keyword")
+       "--name must match ^[A-Za-z][A-Za-z0-9_]*$ and not be a Java/Kotlin keyword or a type the wrapper uses")
       ((not (pkg-valid-p pkg))
        "--package must match ^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$ with no JVM keyword segments")
       ((not (path-safe-p out)) "--out must be a non-empty path without '..' traversal")
@@ -184,8 +193,8 @@
       ((fx< (parse-api api) 0) "--android-api must be an integer in 26..36")
       ((and (fx> (len pfx) 0) (not (c-prefix-valid-p pfx)))
        "--lib-prefix must be a valid ASCII C identifier")
-      ((not (or (equal opt "O0") (equal opt "O1") (equal opt "O2")))
-       "--opt-level must be O0, O1, or O2")
+      ((not (or (equal opt "O1") (equal opt "O2")))
+       "--opt-level must be O1 or O2")
       ((and (not (null gc)) (or (not (s/digits-p gc)) (fx> (len gc) 15) (fx<= (s/parse-uint gc) 0)))
        "--gc-size must be a positive integer byte count (<= 15 digits)")
       ((and (not (null gr)) (not (path-safe-p gr)))
@@ -391,13 +400,16 @@
     (cat "p_" nm "_" (str idx))
     nm))
 
+;; Suffix nm with _<idx> until no earlier parameter of the same signature already uses it.
+(def- fresh-param-name ((nm str) (idx i64) (seen (map str bool))) -> str
+  (if (has seen nm) (fresh-param-name (cat nm "_" (str idx)) idx seen) nm))
+
 ;; Sanitize all parameter names in a function signature, avoiding duplicates.
 (def- sanitize-params-loop ((ps (list (pair str str))) (idx i64) (seen (map str bool)) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null ps)
     (reverse acc)
     (let* ((pty (car (car ps)))
-           (nm0 (safe-param-name (cdr (car ps)) idx))
-           (nm (if (has seen nm0) (cat nm0 "_" (str idx)) nm0)))
+           (nm (fresh-param-name (safe-param-name (cdr (car ps)) idx) idx seen)))
       (sanitize-params-loop (cdr ps) (fx+ idx 1) (put seen nm t) (cons (cons pty nm) acc)))))
 
 ;; Insert every string in xs into map m with value t.
@@ -416,7 +428,8 @@
                     "nativeLastError" "nativeLastErrorBytes")
               (map)))
 
-;; Attach method/JNI names and fail closed on any Java/Kotlin or JNI symbol collision.
+;; Attach method/JNI names and fail closed on any Java/Kotlin or JNI symbol collision. Public wrapper methods
+;; and private natives share one Java/Kotlin namespace, so each name is checked against both sets.
 (def- bind-methods-loop ((decls (list any)) (pkg str) (cls str) (mseen (map str bool))
                          (nseen (map str bool)) (jseen (map str bool)) (acc (list any))) -> any
   (if (null decls)
@@ -429,8 +442,8 @@
            (nat (cat "native" (cap-first meth)))
            (jsym (jni-sym pkg cls nat)))
       (cond
-        ((has mseen meth) (cons 'err (cat "method name collision for " csym " -> " meth)))
-        ((has nseen nat) (cons 'err (cat "JNI native method collision for " csym " -> " nat)))
+        ((or (has mseen meth) (has nseen meth)) (cons 'err (cat "method name collision for " csym " -> " meth)))
+        ((or (has nseen nat) (has mseen nat)) (cons 'err (cat "JNI native method collision for " csym " -> " nat)))
         ((has jseen jsym) (cons 'err (cat "JNI mangled symbol collision for " csym " -> " jsym)))
         (t (bind-methods-loop (cdr decls) pkg cls (put mseen meth t) (put nseen nat t)
                               (put jseen jsym t) (cons (list csym rty ps meth nat jsym) acc)))))))
@@ -518,17 +531,17 @@
         (jni-str-decls (cdr ps) acc)))))
 
 ;; Emit checked UTF-8 byte-array copy statements, short-circuiting on any pending JNI exception.
-(def- jni-str-acquire ((ps (list (pair str str))) (first bool) (acc str)) -> str
+(def- jni-str-acquire ((ps (list (pair str str))) (env str) (first bool) (acc str)) -> str
   (if (null ps)
     acc
     (let ((pty (car (car ps)))
           (pnm (cdr (car ps))))
       (if (equal pty "const char *")
         (let ((stmt (if first
-                      (cat "  c_" pnm " = alien_jni_dup_utf8(env, " pnm ", &_ok);\n")
-                      (cat "  if (_ok) {\n    c_" pnm " = alien_jni_dup_utf8(env, " pnm ", &_ok);\n  }\n"))))
-          (jni-str-acquire (cdr ps) nil (cat acc stmt)))
-        (jni-str-acquire (cdr ps) first acc)))))
+                      (cat "  c_" pnm " = alien_jni_dup_utf8(" env ", " pnm ", &_ok);\n")
+                      (cat "  if (_ok) {\n    c_" pnm " = alien_jni_dup_utf8(" env ", " pnm ", &_ok);\n  }\n"))))
+          (jni-str-acquire (cdr ps) env nil (cat acc stmt)))
+        (jni-str-acquire (cdr ps) env first acc)))))
 
 ;; Emit free() cleanup statements in reverse order for every const char * parameter.
 (def- jni-str-release ((ps (list (pair str str))) (indent str) (acc str)) -> str
@@ -592,19 +605,54 @@
     ((equal rty "void *") "  return (jlong)(uintptr_t)_ret;\n")
     (t (cat "  return (" (c99-to-jni rty) ")_ret;\n"))))
 
+;; Return t when nm is an identifier the generated wrapper bodies use (bridge locals and helpers, free, and the
+;; JNI/stdint types, casts and macros), so a C parameter spelled nm would shadow it and break the bridge.
+(def- jni-c-reserved-p ((nm str)) -> bool
+  (not (null (member nm (list "env" "cls" "jni_env" "jni_cls" "_ok" "_ret" "free" "alien_jni_dup_utf8" "uintptr_t"
+                              "int64_t" "uint64_t" "int32_t" "uint32_t" "jlong" "jint" "jdouble" "jfloat" "jboolean"
+                              "jbyte" "jsize" "jclass" "jobject" "jbyteArray" "JNIEnv" "JNIEXPORT" "JNICALL"
+                              "JNI_TRUE" "JNI_FALSE" "NULL")))))
+
+;; Return t when C parameter name nm or its c_<nm> UTF-8 buffer would collide inside the wrapper of csym:
+;; with the callee itself, a bridge/JNI identifier, or a name already taken in this wrapper.
+(def- jni-c-taken-p ((nm str) (csym str) (used (map str bool))) -> bool
+  (or (jni-c-reserved-p nm) (equal nm csym) (equal (cat "c_" nm) csym) (has used nm) (has used (cat "c_" nm))))
+
+;; Suffix nm with _<idx> until it no longer collides inside the wrapper of csym.
+(def- jni-c-fresh-name ((nm str) (idx i64) (csym str) (used (map str bool))) -> str
+  (if (jni-c-taken-p nm csym used) (jni-c-fresh-name (cat nm "_" (str idx)) idx csym used) nm))
+
+;; Give each parameter a C-side name that shadows nothing inside the JNI wrapper of csym (a parameter named
+;; like its own export, free, or a JNI type would otherwise break the bridge); Java/Kotlin names are unchanged.
+(def- jni-c-names ((ps (list (pair str str))) (idx i64) (csym str) (used (map str bool))
+                   (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null ps)
+    (reverse acc)
+    (let ((cn (jni-c-fresh-name (cdr (car ps)) idx csym used)))
+      (jni-c-names (cdr ps) (fx+ idx 1) csym (put (put used cn t) (cat "c_" cn) t)
+                   (cons (cons (car (car ps)) cn) acc)))))
+
+;; Name the wrapper's JNIEnv parameter, switching to jni_env when the export itself is the C symbol env.
+(def- jni-env-name ((csym str)) -> str (if (equal csym "env") "jni_env" "env"))
+
+;; Name the wrapper's jclass parameter, switching to jni_cls when the export itself is the C symbol cls.
+(def- jni-cls-name ((csym str)) -> str (if (equal csym "cls") "jni_cls" "cls"))
+
 ;; Emit one JNI C99 wrapper function for a bound export-c declaration.
 (def- gen-jni-fn ((b any)) -> str
   (let* ((csym (nth 0 b))
          (rty (nth 1 b))
-         (ps (nth 2 b))
+         (ps (jni-c-names (nth 2 b) 0 csym (map) nil))
          (jsym (nth 5 b))
          (jret (c99-to-jni rty))
+         (env (jni-env-name csym))
+         (cls (jni-cls-name csym))
          (uses-env (has-cstr-param-p ps))
-         (unused (if uses-env "  (void)cls;\n" "  (void)env;\n  (void)cls;\n"))
+         (unused (if uses-env (cat "  (void)" cls ";\n") (cat "  (void)" env ";\n  (void)" cls ";\n")))
          (acq (if uses-env
                 (cat "  int _ok = 1;\n"
                      (jni-str-decls ps "")
-                     (jni-str-acquire ps t "")
+                     (jni-str-acquire ps env t "")
                      "  if (!_ok) {\n"
                      (jni-str-release ps "    " "")
                      (jni-c-default-ret rty)
@@ -615,7 +663,7 @@
          (call-stmt (if (equal rty "void")
                       (cat "  " call-expr ";\n")
                       (cat "  " rty (if (s/ends-with rty "*") "" " ") "_ret = " call-expr ";\n"))))
-    (cat "JNIEXPORT " jret " JNICALL " jsym "(JNIEnv *env, jclass cls" (jni-c-params ps "") ") {\n"
+    (cat "JNIEXPORT " jret " JNICALL " jsym "(JNIEnv *" env ", jclass " cls (jni-c-params ps "") ") {\n"
          unused acq call-stmt rel (jni-c-ret-stmt rty) "}\n\n")))
 
 ;; Emit the 5 dedicated JNI C99 lifecycle bridge functions (lastError returns raw UTF-8 bytes).
@@ -1026,10 +1074,12 @@
              (_mk (sh/mkdir-p so-dir))
              (so (sh/path-join so-dir (cat "lib" lower ".so")))
              (clang (cat ndk-bin "/" (abi-to-ndk-clang abi api)))
+             ;; -iquote (not -I): the Alien header is <lower>.h, so -I would let it shadow a same-named system
+             ;; header included by the bridge (--name String -> <string.h>, Jni -> <jni.h>, Stdint -> <stdint.h>).
              (lcmd (list clang "-std=c99" "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror"
                          "-Wl,-z,defs" "-Wl,--no-undefined" (cat "-Wl,-soname,lib" lower ".so")
                          "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections"
-                         "-I" work jni-c obj "-llog" "-o" so))
+                         "-iquote" work jni-c obj "-llog" "-o" so))
              (rl (sh/exec-cmd lcmd "")))
         (cond
           ((not (fx= (at rl 0) 0))

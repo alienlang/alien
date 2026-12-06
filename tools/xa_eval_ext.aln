@@ -17380,8 +17380,8 @@
      (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
        (= p 0)))
     ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
-      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-find-json-special ffi-skip-json-ws
+      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset ffi-span-eq ffi-copy-at
       ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
       ffi-read-i64-vec ffi-write-i64-vec
       ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
@@ -17636,8 +17636,8 @@
                  xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
-                 ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes
-                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-find-json-special ffi-skip-json-ws
+                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-copy-at
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
@@ -17663,8 +17663,8 @@
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
-                 ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
+                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64 ffi-span-eq ffi-copy-at
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec

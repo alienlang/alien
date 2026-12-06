@@ -323,7 +323,7 @@ static bool dist_ring_sendrecv(int send_fd, const void *sbuf, size_t slen,
 }
 
 static int dist_listen_tcp(const char *host, int port, int *out_port, char *errbuf, size_t errsz) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = rt_socket_cloexec(AF_INET, SOCK_STREAM, false);
     if (fd < 0) {
         snprintf(errbuf, errsz, "socket failed: %s", strerror(errno));
         return -1;
@@ -388,7 +388,7 @@ static int dist_accept_timeout(int listen_fd, int64_t deadline, bool *timed_out)
             if (timed_out) *timed_out = true;
             return -1;
         }
-        int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        int cfd = rt_accept_cloexec(listen_fd);
         if (cfd < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return -1;
@@ -415,7 +415,7 @@ static int dist_connect_retry(const char *host, int port, int64_t deadline, bool
             if (timed_out) *timed_out = true;
             return -1;
         }
-        int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        int fd = rt_socket_cloexec(AF_INET, SOCK_STREAM, true);
         if (fd < 0) return -1;
         int r = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
         if (r == 0) {

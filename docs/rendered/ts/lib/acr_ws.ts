@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 95 fns, 21 structs | 71 effectful]
+// [Alien pure view (ts) | 97 fns, 21 structs | 73 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -217,20 +217,42 @@ export namespace acr_ws {
     return wire.acrWsRandBytes(n);
   }
 
-  /** Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes. */
+  /**
+   * Read HTTP headers until "\r\n\r\n" (bounded by max-bytes and one deadline of timeout-ms across all reads,
+   * like the WSS handshake, so a 1-byte trickle cannot hold the handshake open), returning WsHdrReadRes.
+   */
   // local
   /** @caps !io */
   function readHttpHdrBlock(fd: bigint, buf: string, maxBytes: bigint, timeoutMs: bigint, scanFrom: bigint): WsHdrReadRes {
+    return readHttpHdrLoop(fd, buf, maxBytes, wssDeadline(timeoutMs), scanFrom);
+  }
+
+  /** Timeout for the next header read: -1 (wait forever) for the infinite deadline -1, 0 once it expired. */
+  // local
+  /** @caps !io */
+  function wsHdrMsLeft(deadlineNs: bigint): bigint {
+    if ((deadlineNs < 0n)) {
+      return -1n;
+    } else {
+      return wssMsLeft(deadlineNs);
+    }
+  }
+
+  /** Header-read loop behind read-http-hdr-block; every read waits at most until deadline-ns. */
+  // local
+  /** @caps !io */
+  function readHttpHdrLoop(fd: bigint, buf: string, maxBytes: bigint, deadlineNs: bigint, scanFrom: bigint): WsHdrReadRes {
     const blen = al_len(buf);
+    const ms = wsHdrMsLeft(deadlineNs);
     if ((blen === 0n)) {
       const want = ((maxBytes < 4096n) ? al_wrap((maxBytes + 4n)) : 4096n);
-      const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+      const chunk = ((ms === 0n) ? null : net.acrTcpReadOpt(fd, want, ms));
       if ((chunk === null)) {
         return WsHdrErr(sym("timeout"), "header read timeout");
       } else if ((al_len(chunk) === 0n)) {
         return WsHdrErr(sym("eof"), "unexpected eof");
       } else {
-        return readHttpHdrBlock(fd, chunk, maxBytes, timeoutMs, 0n);
+        return readHttpHdrLoop(fd, chunk, maxBytes, deadlineNs, 0n);
       }
     } else {
       const idx = stringFind(buf, "\r\n\r\n", scanFrom);
@@ -243,10 +265,12 @@ export namespace acr_ws {
         }
       } else if ((blen >= al_wrap((maxBytes + 4n)))) {
         return WsHdrErr(sym("too-large"), "header too large");
+      } else if ((ms === 0n)) {
+        return WsHdrErr(sym("timeout"), "header read timeout");
       } else {
         const rem = al_wrap((al_wrap((maxBytes + 4n)) - blen));
         const want = ((rem < 4096n) ? rem : 4096n);
-        const chunk = net.acrTcpReadOpt(fd, want, timeoutMs);
+        const chunk = net.acrTcpReadOpt(fd, want, ms);
         if ((chunk === null)) {
           return WsHdrErr(sym("timeout"), "header read timeout");
         } else if ((al_len(chunk) === 0n)) {
@@ -254,7 +278,7 @@ export namespace acr_ws {
         } else {
           const nextBuf = (buf + chunk);
           const nextScan = ((blen > 3n) ? al_wrap((blen - 3n)) : 0n);
-          return readHttpHdrBlock(fd, nextBuf, maxBytes, timeoutMs, nextScan);
+          return readHttpHdrLoop(fd, nextBuf, maxBytes, deadlineNs, nextScan);
         }
       }
     }
@@ -650,10 +674,13 @@ export namespace acr_ws {
     return wsWriterLoop(fd, isClient, writeTmo, closeSent, fdClosed, owner);
   }
 
-  /** Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply). */
+  /**
+   * Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
+   * frag-count counts the frames of an open fragmented message, capped like WSS by wss-max-fragments.
+   */
   // local
   /** @caps (!io !actors) */
-  function wsReadMessageLoop(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, timeoutMs: bigint, writer: Pid<WsWriterCmd>, fragOp: bigint, fragLen: bigint, fragParts: readonly string[]): WsReadStep {
+  function wsReadMessageLoop(fd: bigint, buf: string, isClient: boolean, maxFrameBytes: bigint, timeoutMs: bigint, writer: Pid<WsWriterCmd>, fragOp: bigint, fragLen: bigint, fragParts: readonly string[], fragCount: bigint): WsReadStep {
     const __xar_m = readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs);
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "WsFrameTimeout")) {
       if ((fragOp === 0n)) {
@@ -681,10 +708,10 @@ export namespace acr_ws {
       const buf1 = __xar_m.nextBuf;
       if ((opcode === 9n)) {
         writerSendFrame(writer, 10n, true, payload);
-        return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts);
+        return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts, fragCount);
       } else if ((opcode === 10n)) {
         if ((fragOp > 0n)) {
-          return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts);
+          return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, fragLen, fragParts, fragCount);
         } else {
           return makeWsreadstep(makeWsmessage(sym("pong"), payload, 0n), buf1, null);
         }
@@ -721,6 +748,13 @@ export namespace acr_ws {
             buf1,
             true
           );
+        } else if ((fragCount >= wssMaxFragments())) {
+          writerSendClose(writer, 1009n, "fragmented message has too many frames", null);
+          return makeWsreadstep(
+            makeWsmessage(sym("error"), "fragmented message has too many frames", 1009n),
+            buf1,
+            true
+          );
         } else {
           const parts1 = ((al_len(payload) === 0n) ? fragParts : cons(payload, fragParts));
           if (al_truthy(fin)) {
@@ -733,7 +767,7 @@ export namespace acr_ws {
               return makeWsreadstep(makeWsmessage(kind, full, 0n), buf1, null);
             }
           } else {
-            return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, al_wrap((fragLen + al_len(payload))), parts1);
+            return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, fragOp, al_wrap((fragLen + al_len(payload))), parts1, al_wrap((fragCount + 1n)));
           }
         }
       } else {
@@ -753,7 +787,7 @@ export namespace acr_ws {
             return makeWsreadstep(makeWsmessage(kind, payload, 0n), buf1, null);
           }
         } else {
-          return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, opcode, al_len(payload), ((al_len(payload) === 0n) ? null : [payload]));
+          return wsReadMessageLoop(fd, buf1, isClient, maxFrameBytes, timeoutMs, writer, opcode, al_len(payload), ((al_len(payload) === 0n) ? null : [payload]), 1n);
         }
       }
     }
@@ -771,7 +805,7 @@ export namespace acr_ws {
     if ((remMs <= 0n)) {
       return null;
     } else {
-      const step = wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, remMs, writer, 0n, 0n, null);
+      const step = wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, remMs, writer, 0n, 0n, null, 0n);
       const msg = wsreadstepMsg(step);
       if (((msg === null) || al_truthy(wsreadstepTerminal(step)))) {
         return msg;
@@ -805,7 +839,7 @@ export namespace acr_ws {
         send(replyTo, WsReadAns(rself, null));
         return wsReaderLoop(fd, "", isClient, maxFrameBytes, writer, true, owner);
       } else {
-        const step = wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0n, 0n, null);
+        const step = wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0n, 0n, null, 0n);
         const msg = wsreadstepMsg(step);
         const buf1 = wsreadstepNextBuf(step);
         const isTerm = wsreadstepTerminal(step);
@@ -1884,7 +1918,7 @@ export namespace acr_ws {
     }
   }
 
-  /** Maximum frames (including empty continuations) in one fragmented message. */
+  /** Maximum frames (including empty continuations) in one fragmented message, for ws:// and wss://. */
   // local
   function wssMaxFragments(): bigint {
     return 65536n;

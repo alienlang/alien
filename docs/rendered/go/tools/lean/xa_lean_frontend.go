@@ -850,6 +850,10 @@ func xalImpureOpP(sym any) any {
 			alEqual(s, "ffi-write-u8") ||
 			alEqual(s, "ffi-memcpy") ||
 			alEqual(s, "ffi-memset") ||
+			alEqual(s, "ffi-find-json-special") ||
+			alEqual(s, "ffi-skip-json-ws") ||
+			alEqual(s, "ffi-span-eq") ||
+			alEqual(s, "ffi-copy-at") ||
 			alEqual(s, "ffi-read-f64-vec") ||
 			alEqual(s, "ffi-read-f64-vec-into!") ||
 			alEqual(s, "ffi-write-f64-vec") ||

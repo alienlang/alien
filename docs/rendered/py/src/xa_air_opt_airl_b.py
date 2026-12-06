@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 186 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -306,7 +306,7 @@ def xa_air_opt_gvn_op_p(op, hi):
             )
         else:
             return (
-                (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.load.imm") or al_equal(op, "l.load")) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else (al_equal(op, "l.ult") if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None)))))))
+                (al_equal(op, "l.and") if al_num_eq(c2, 97) else (al_equal(op, "l.eq") if al_num_eq(c2, 101) else (al_equal(op, "l.fix.word") if al_num_eq(c2, 102) else ((al_equal(op, "l.gt") or al_equal(op, "l.ge")) if al_num_eq(c2, 103) else ((al_equal(op, "l.load.imm") or al_equal(op, "l.load")) if al_num_eq(c2, 108) else (al_equal(op, "l.ne") if al_num_eq(c2, 110) else (al_equal(op, "l.ult") if al_num_eq(c2, 117) else (al_equal(op, "l.val.bits") if al_num_eq(c2, 118) else None))))))))
                 if al_num_eq(c0, 108)
                 else None
             )
@@ -382,6 +382,12 @@ def xa_air_opt_gvn_key(op, args, attrs, hi, valtbl):
     elif ((not al_truthy(hi)) and
         (al_equal(op, "l.eq") or al_equal(op, "l.ne") or al_equal(op, "l.ult"))):
         return xa_air_opt_gvn_test_key(op, a, b)
+    elif ((not al_truthy(hi)) and
+        (al_equal(op, "l.gt") or al_equal(op, "l.ge")) and
+        al_eq(atag, sym("var")) and
+        al_eq(btag, sym("imm-i")) and
+        al_equal(xa_air_v_op_arg1(b), 0)):
+        return (op + ":i0:" + xa_air_v_op_arg1(a))
     elif ((not al_truthy(hi)) and
         (al_equal(op, "l.load.imm") or al_equal(op, "l.load")) and
         al_eq(atag, sym("imm-type")) and
@@ -490,6 +496,21 @@ def xa_air_opt_gvn_prefix(insts, i, end, acc):
     else:
         return xa_air_opt_gvn_prefix(insts, al_wrap((i + 1)), end, cons(al_vec_ref(insts, i), acc))
 
+# Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
+# invalidate it (including raw stores that may alias TC), and joins require a common definition.
+def xa_air_opt_gvn_sandbox_key(args, attrs):
+    a = head(args)
+    b = head(tail(args))
+    if ((attrs is None) and
+        (tail(tail(args)) is None) and
+        al_eq(xa_air_v_op_tag(a), sym("imm-type")) and
+        al_equal(xa_air_v_op_arg1(a), "i64") and
+        al_eq(xa_air_v_op_tag(b), sym("imm-sym")) and
+        al_equal(xa_air_v_op_arg1(b), "sandbox")):
+        return "l.tc.load:sandbox"
+    else:
+        return None
+
 # Reuses an available definition or materializes a predicate whose outcome is known on this path.
 # local
 def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc, chg, hi, valtbl):
@@ -507,7 +528,8 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
         id = (tail(ic) if pairp(ic) else None)
         ie = (tail(id) if pairp(id) else None)
         op = (op0 if stringp(op0) else str(op0))
-        eligible = xa_air_opt_gvn_op_p(op, hi)
+        sb_load = (al_bool((not al_truthy(hi))) and al_equal(op, "l.tc.load"))
+        eligible = (sb_load if al_truthy(sb_load) else xa_air_opt_gvn_op_p(op, hi))
         dsts = (dsts0 if al_truthy(eligible) else None)
         one = (pairp(dsts) and al_bool((tail(dsts) is None)))
         facts = (head(id) if (al_truthy(one) and pairp(id)) else None)
@@ -519,7 +541,11 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
             else None
         )
         key = (
-            xa_air_opt_gvn_key(op, iargs, attrs, hi, valtbl)
+            (
+                xa_air_opt_gvn_sandbox_key(iargs, attrs)
+                if al_truthy(sb_load)
+                else xa_air_opt_gvn_key(op, iargs, attrs, hi, valtbl)
+            )
             if (al_truthy(one) and
                 ((facts is None) or
                     (not (al_truthy(xa_air_opt_tags_has_p(facts, "unique")) or
@@ -547,7 +573,13 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, subst, tests, acc
                     else (True if al_equal(op, "h.null?") else xa_air_opt_h_fix2_cmp_p(op))
                 )
                 if al_truthy(hi)
-                else (al_equal(op, "l.eq") or (al_equal(op, "l.ne") or al_equal(op, "l.ult")))
+                else (
+                    al_equal(op, "l.eq") or
+                    (
+                        al_equal(op, "l.ne") or
+                        (al_equal(op, "l.ult") or (al_equal(op, "l.gt") or al_equal(op, "l.ge")))
+                    )
+                )
             )
             known = (nth(3, av_m.get(("?" + key))) if (al_truthy(pred) and al_truthy(av_nonempty)) else None)
             if (not (known is None)):

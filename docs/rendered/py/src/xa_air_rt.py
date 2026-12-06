@@ -716,6 +716,18 @@ def xa_air_rt_sys_pal_name(sname):
         return "rt_pal_sys_fstatat"
     elif al_equal(sname, "getdents64"):
         return "rt_pal_sys_enosys3"
+    elif al_equal(sname, "pread64"):
+        return "rt_pal_sys_enosys4"
+    elif al_equal(sname, "pwrite64"):
+        return "rt_pal_sys_enosys4"
+    elif al_equal(sname, "fdatasync"):
+        return "rt_pal_sys_enosys1"
+    elif al_equal(sname, "ftruncate"):
+        return "rt_pal_sys_enosys2"
+    elif al_equal(sname, "fsync"):
+        return "rt_pal_sys_enosys1"
+    elif al_equal(sname, "flock"):
+        return "rt_pal_sys_enosys2"
     else:
         return "rt_pal_sys_enosys0"
 

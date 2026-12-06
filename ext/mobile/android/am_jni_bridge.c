@@ -69,7 +69,6 @@ typedef int am_mutex_t;
 #define AM_MUTEX_INIT 0
 static inline void am_mutex_lock(am_mutex_t *m)   { (void)m; }
 static inline void am_mutex_unlock(am_mutex_t *m) { (void)m; }
-static inline uint64_t am_jni_current_tid(void)   { return 1ULL; }
 #else
 #include <jni.h>
 #include <pthread.h>
@@ -78,7 +77,6 @@ typedef pthread_mutex_t am_mutex_t;
 #define AM_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
 static inline void am_mutex_lock(am_mutex_t *m)   { (void)pthread_mutex_lock(m); }
 static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m); }
-static inline uint64_t am_jni_current_tid(void)   { return (uint64_t)(uintptr_t)pthread_self(); }
 #endif
 
 #include "am_aot_rt.h"
@@ -93,6 +91,7 @@ static inline uint64_t am_jni_current_tid(void)   { return (uint64_t)(uintptr_t)
 #define AM_JNI_MAX_AOT_ENTRIES  16U
 #define AM_JNI_AOT_NAME_MAX     128U
 #define AM_JNI_STACK_COPY_BYTES 4096U
+#define AM_JNI_AMMR_MAX_BYTES (AM_AMMR_HDR_SIZE + 12U * AM_MAX_MEASURE_BATCH)
 
 /* Step/measure/reload/recovery metadata slots written into Java long[9] / long[10] outMeta. */
 #define AM_META_STATUS           0
@@ -127,6 +126,47 @@ typedef struct {
 static am_mutex_t    g_slots_mu = AM_MUTEX_INIT;
 static AmJniSlot     g_slots[AM_JNI_MAX_SLOTS];
 static AmJniAotEntry g_aot_entries[AM_JNI_MAX_AOT_ENTRIES];
+
+/* Invalidate the handle under the table lock before destroying outside it. */
+static AmApp *slot_detach(AmJniSlot *slot) {
+    AmApp *app = slot->app;
+    slot->app = NULL;
+    slot->in_use = false;
+    slot->busy = false;
+    slot->apply_in_progress = false;
+    slot->deferred_destroy = false;
+    slot->owner_tid = 0U;
+    return app;
+}
+
+#if !defined(ALIEN_MOBILE_ANDROID_SHIM)
+/* Unlike pthread_t, this ID is never recycled. Handles must still be closed
+ * by their owner before it exits. No pthread destructor outlives the JNI DSO. */
+static _Thread_local uint64_t g_thread_owner;
+static uint64_t g_last_owner;
+#endif
+
+static uint64_t am_jni_current_tid(void) {
+#if defined(ALIEN_MOBILE_ANDROID_SHIM)
+    return 1U;
+#else
+    return g_thread_owner; /* A wrong-thread probe never takes the slot lock here. */
+#endif
+}
+
+/* Only creation claims an owner ID, and does so before locking for a slot. */
+static uint64_t jni_claim_owner(void) {
+#if defined(ALIEN_MOBILE_ANDROID_SHIM)
+    return am_jni_current_tid();
+#else
+    if (g_thread_owner == 0U) {
+        am_mutex_lock(&g_slots_mu);
+        if (g_last_owner != UINT64_MAX) g_thread_owner = ++g_last_owner;
+        am_mutex_unlock(&g_slots_mu);
+    }
+    return g_thread_owner;
+#endif
+}
 
 #ifdef ALIEN_MOBILE_ANDROID_EMBED_AOT
 #ifndef AM_ANDROID_EMBEDDED_AOT_SYMBOL
@@ -269,11 +309,7 @@ static void slot_release(uint32_t idx) {
     AmJniSlot *s = &g_slots[idx];
     s->busy = false;
     if (s->deferred_destroy && !s->apply_in_progress) {
-        to_destroy = s->app;
-        s->app = NULL;
-        s->in_use = false;
-        s->deferred_destroy = false;
-        s->owner_tid = 0ULL;
+        to_destroy = slot_detach(s);
     }
     am_mutex_unlock(&g_slots_mu);
 
@@ -349,9 +385,15 @@ static inline void free_copied_bytes(uint8_t *buf, uint8_t *stack_buf) {
     }
 }
 
-static int copy_in_bytes(JNIEnv *env, jbyteArray arr, size_t max_bytes,
-                         uint8_t **out_buf, size_t *out_len) {
-    return copy_in_bytes_slice(env, arr, 0, true, max_bytes, NULL, 0U, out_buf, out_len);
+static int copy_in_bytecode(JNIEnv *env, const AmApp *app, jbyteArray arr,
+                            uint8_t **out_buf, size_t *out_len) {
+    if (arr == NULL) return AM_ERR_INVALID;
+    jsize len = (*env)->GetArrayLength(env, arr);
+    if ((*env)->ExceptionCheck(env) || len < 0) return AM_ERR_INVALID;
+    if ((size_t)len > AM_BC_MAX_BYTES) return AM_ERR_PAYLOAD_TOO_LARGE;
+    if ((size_t)len > app->cfg.bc_max_bytes) return AM_ERR_VERIFY;
+    return copy_in_bytes_slice(env, arr, len, false, app->cfg.bc_max_bytes,
+                               NULL, 0U, out_buf, out_len);
 }
 
 static bool write_meta_n(JNIEnv *env, jlongArray out_meta, const jlong *vals,
@@ -434,7 +476,9 @@ static jbyteArray copy_out_bytes(JNIEnv *env, const uint8_t *src, uint32_t len, 
         return NULL;
     }
     jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
-    if (out == NULL || (*env)->ExceptionCheck(env)) {
+    if (out == NULL) return NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, out);
         return NULL;
     }
     if (len > 0U) {
@@ -640,7 +684,11 @@ static jlong jni_install_app(AmApp *app) {
     if (app == NULL) {
         return 0;
     }
-    uint64_t tid = am_jni_current_tid();
+    uint64_t tid = jni_claim_owner();
+    if (tid == 0U) {
+        am_app_destroy(app);
+        return 0;
+    }
     jlong handle = 0;
 
     am_mutex_lock(&g_slots_mu);
@@ -714,7 +762,7 @@ Java_com_alien_mobile_AlienJniBridge_nativeLoadBytecode(JNIEnv *env, jclass cls,
 
     uint8_t *buf = NULL;
     size_t len = 0U;
-    rc = copy_in_bytes(env, ambc, AM_BC_MAX_BYTES, &buf, &len);
+    rc = copy_in_bytecode(env, app, ambc, &buf, &len);
     if (rc == AM_OK) {
         rc = am_app_load_bytecode(app, buf, len);
     }
@@ -739,9 +787,13 @@ Java_com_alien_mobile_AlienJniBridge_nativeRegisterAot(JNIEnv *env, jclass cls,
     name_buf[0] = '\0';
     if (moduleName != NULL) {
         jsize char_len = (*env)->GetStringLength(env, moduleName);
+        /* Bound UTF-16 length before asking JNI to scan/count modified UTF-8. */
+        if ((*env)->ExceptionCheck(env) || char_len < 0 || (size_t)char_len >= sizeof(name_buf)) {
+            slot_release(idx);
+            return (jint)AM_ERR_INVALID;
+        }
         jsize utf_len = (*env)->GetStringUTFLength(env, moduleName);
-        if ((*env)->ExceptionCheck(env) || char_len < 0 || utf_len < 0 ||
-            (size_t)utf_len >= AM_JNI_AOT_NAME_MAX) {
+        if ((*env)->ExceptionCheck(env) || utf_len < 0 || (size_t)utf_len >= sizeof(name_buf)) {
             slot_release(idx);
             return (jint)AM_ERR_INVALID;
         }
@@ -788,7 +840,7 @@ Java_com_alien_mobile_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
     size_t vp_len = 0U;
     AmPatchEnvelope patch;
     AmMeasureEnvelope measure;
-    rc = copy_in_bytes(env, ambc, AM_BC_MAX_BYTES, &bc_buf, &bc_len);
+    rc = copy_in_bytecode(env, app, ambc, &bc_buf, &bc_len);
     if (rc == AM_OK && optViewportAmev != NULL) {
         rc = copy_in_bytes_slice(env, optViewportAmev, 0, true, AM_EVENT_BUF_MAX_BYTES,
                                  vp_stack, sizeof(vp_stack), &vp_buf, &vp_len);
@@ -881,12 +933,12 @@ Java_com_alien_mobile_AlienJniBridge_nativeProvideMeasures(JNIEnv *env, jclass c
         return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
     }
 
-    uint8_t stack_buf[AM_JNI_STACK_COPY_BYTES];
+    uint8_t stack_buf[AM_JNI_AMMR_MAX_BYTES];
     uint8_t *buf = NULL;
     size_t len = 0U;
     AmPatchEnvelope patch;
     AmMeasureEnvelope measure;
-    rc = copy_in_bytes_slice(env, ammr, 0, true, AM_EVENT_BUF_MAX_BYTES,
+    rc = copy_in_bytes_slice(env, ammr, 0, true, sizeof(stack_buf),
                              stack_buf, sizeof(stack_buf), &buf, &len);
     if (rc == AM_OK) {
         rc = am_app_provide_measures(app, (uint64_t)token, buf, len, &patch, &measure);
@@ -914,12 +966,12 @@ Java_com_alien_mobile_AlienJniBridge_nativeProvideMeasuresInto(JNIEnv *env, jcla
         return finish_staged_response_into(env, NULL, rc, NULL, NULL, outMeta, outReceipts, outPayload);
     }
 
-    uint8_t stack_buf[AM_JNI_STACK_COPY_BYTES];
+    uint8_t stack_buf[AM_JNI_AMMR_MAX_BYTES];
     uint8_t *buf = NULL;
     size_t len = 0U;
     AmPatchEnvelope patch;
     AmMeasureEnvelope measure;
-    rc = copy_in_bytes_slice(env, ammr, (jsize)ammrLen, false, AM_EVENT_BUF_MAX_BYTES,
+    rc = copy_in_bytes_slice(env, ammr, (jsize)ammrLen, false, sizeof(stack_buf),
                              stack_buf, sizeof(stack_buf), &buf, &len);
     if (rc == AM_OK) {
         rc = am_app_provide_measures(app, (uint64_t)token, buf, len, &patch, &measure);
@@ -1048,11 +1100,7 @@ Java_com_alien_mobile_AlienJniBridge_nativeDestroy(JNIEnv *env, jclass cls, jlon
     } else if (s->busy || s->apply_in_progress) {
         s->deferred_destroy = true;
     } else {
-        to_destroy = s->app;
-        s->app = NULL;
-        s->in_use = false;
-        s->deferred_destroy = false;
-        s->owner_tid = 0ULL;
+        to_destroy = slot_detach(s);
     }
     am_mutex_unlock(&g_slots_mu);
 
@@ -1088,11 +1136,7 @@ Java_com_alien_mobile_AlienJniBridge_nativeSetApplyInProgress(JNIEnv *env, jclas
     } else {
         s->apply_in_progress = (inProgress == JNI_TRUE);
         if (!s->apply_in_progress && !s->busy && s->deferred_destroy) {
-            to_destroy = s->app;
-            s->app = NULL;
-            s->in_use = false;
-            s->deferred_destroy = false;
-            s->owner_tid = 0ULL;
+            to_destroy = slot_detach(s);
         }
     }
     am_mutex_unlock(&g_slots_mu);
@@ -1131,11 +1175,7 @@ Java_com_alien_mobile_AlienJniBridge_nativeFinishApplyAndCommit(JNIEnv *env, jcl
     } else {
         s->apply_in_progress = false;
         if (s->deferred_destroy) {
-            to_destroy = s->app;
-            s->app = NULL;
-            s->in_use = false;
-            s->deferred_destroy = false;
-            s->owner_tid = 0ULL;
+            to_destroy = slot_detach(s);
         } else {
             s->busy = true;
             app = s->app;

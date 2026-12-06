@@ -5660,6 +5660,24 @@
       (xa-be-x64-emit (list 2 areg 5 tmp1))
       (xa-be-x64-emit (list 97 tx 5 tmp0)))))
 
+;; Precompute the 64-bit replicated lane pattern for a compile-time integer v.broadcast constant (i8/i16/i32/i64).
+;; Returns a signed two's-complement i64 suitable for opcode 4 (mov-ri / movabs), or nil for non-integer lanes.
+(def xa-be-x64-const-bcast-rep64 (ety imm)
+  (cond
+    ((equal ety "i8")
+     (let ((c (mod imm 256)))
+       (if (fx= c 0) 0 (xa-be-x64-u64-to-i64 (* c 72340172838076673)))))
+    ((equal ety "i16")
+     (let ((c (mod imm 65536)))
+       (if (fx= c 0) 0 (xa-be-x64-u64-to-i64 (* c 281479271743489)))))
+    ((equal ety "i32")
+     (let ((c (mod imm 4294967296)))
+       (if (= c 0) 0 (xa-be-x64-u64-to-i64 (* c 4294967297)))))
+    ((equal ety "i64")
+     (let ((c (mod imm 18446744073709551616)))
+       (if (= c 0) 0 (xa-be-x64-u64-to-i64 c))))
+    (t nil)))
+
 ;; Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
 (def xa-be-x64-emit-v-broadcast (d0-xloc d0-ty src-op loc-map vmap fr data-map st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
@@ -5668,6 +5686,9 @@
          (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp nil)))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
          (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (const-rep (if (eq (xa-air-v-op-tag src-op) 'imm-i)
+                      (xa-be-x64-const-bcast-rep64 ety (xa-air-v-op-arg1 src-op))
+                      nil))
          (s0 (if (fx< dx 0) (xa-be-x64-emit (list 98 5 tmp0 tx) st) st))
          (s1
            (cond
@@ -5688,6 +5709,13 @@
                   (xa-be-x64-emit (list 79 tx 11))
                   (xa-be-x64-emit (list 85 tx tx))
                   (xa-be-x64-emit (list 2 t0 5 tmp1)))))
+             ((not (null const-rep))
+              (if (= const-rep 0)
+                (xa-be-x64-emit (list 168 tx tx) s0)
+                (->> s0
+                  (xa-be-x64-emit (list 4 11 const-rep))
+                  (xa-be-x64-emit (list 79 tx 11))
+                  (xa-be-x64-emit (list 85 tx tx)))))
              ((equal ety "i64")
               (->> s0
                 (xa-be-x64-load-op-gpr src-op 11 loc-map vmap fr nil data-map)
@@ -19967,8 +19995,8 @@
     acc
     (xa-be-x64-tramp-save-fprs (fx+ i 1) n (cons (list 96 4 (fx+ 48 (fx* i 8)) i) acc))))
 
-;; Emit leaf-entry argument range checks (rax scratch, no C argument register modified): i64/int outside the 61-bit
-;; fixnum range and u64/c-ptr at or above 2^60 jump to lslow, where the general trampoline marshals them exactly.
+;; Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
+;; branching per argument; all C argument registers remain intact until the single guard branch completes.
 (def xa-be-x64-tramp-leaf-chk-args (params gi lslow acc)
   (if (null params)
     acc
@@ -19980,15 +20008,14 @@
            (cons (list 1 0 reg))
            (cons (list 34 0 3))
            (cons (list 36 0 3))
-           (cons (list 22 0 reg))
-           (cons (list 5 "ne" lslow))
+           (cons (list 27 0 reg))
+           (cons (list 25 11 0))
            (xa-be-x64-tramp-leaf-chk-args (cdr params) (fx+ gi 1) lslow)))
         ((or (equal fty "u64") (equal fty "c-ptr"))
          (->> acc
            (cons (list 1 0 reg))
            (cons (list 35 0 60))
-           (cons (list 28 0 0))
-           (cons (list 5 "ne" lslow))
+           (cons (list 25 11 0))
            (xa-be-x64-tramp-leaf-chk-args (cdr params) (fx+ gi 1) lslow)))
         (t (xa-be-x64-tramp-leaf-chk-args (cdr params) (fx+ gi 1) lslow acc))))))
 
@@ -21787,15 +21814,14 @@
          (slow (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil))
          (g0 (->> (list (list 0 c-sym))
                (cons (list 16 11 "rt_lib_init_state"))
-               (cons (list 10 11 1))
-               (cons (list 5 "ne" l-slow))
-               (cons (list 16 11 "rt_lib_err_active"))
-               (cons (list 28 11 11))
-               (cons (list 5 "ne" l-slow))
-               (cons (list 16 11 "rt_lib_init_errbuf"))
-               (cons (list 13 11 255))
-               (cons (list 5 "ne" l-slow))))
-         (g2 (xa-be-x64-tramp-leaf-tag-args params 0 (xa-be-x64-tramp-leaf-chk-args params 0 l-slow g0))))
+               (cons (list 33 11 1))
+               (cons (list 16 10 "rt_lib_err_active"))
+               (cons (list 25 11 10))
+               (cons (list 16 10 "rt_lib_init_errbuf"))
+               (cons (list 31 10 255))
+               (cons (list 25 11 10))))
+         (g1 (cons (list 5 "ne" l-slow) (xa-be-x64-tramp-leaf-chk-args params 0 l-slow g0)))
+         (g2 (xa-be-x64-tramp-leaf-tag-args params 0 g1)))
     (if (equal (car slow) (list 0 c-sym))
       (xa-rev-prepend g2 (xa-append-fast clone (cons (list 0 l-slow) (cdr slow))))
       (error (cat "xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: " c-sym)))))

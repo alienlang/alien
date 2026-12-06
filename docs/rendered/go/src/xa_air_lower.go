@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 930 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 931 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3193,6 +3193,14 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{3, 3, "rt_ffi_memcpy", "ffi"}
 	} else if alEqual(hn, "ffi-memset") {
 		return []any{3, 3, "rt_ffi_memset", "ffi"}
+	} else if alEqual(hn, "ffi-find-json-special") {
+		return []any{3, 3, "rt_ffi_find_json_special", "ffi"}
+	} else if alEqual(hn, "ffi-skip-json-ws") {
+		return []any{3, 3, "rt_ffi_skip_json_ws", "ffi"}
+	} else if alEqual(hn, "ffi-span-eq") {
+		return []any{3, 3, "rt_ffi_span_eq", "ffi"}
+	} else if alEqual(hn, "ffi-copy-at") {
+		return []any{5, 5, "rt_ffi_copy_at", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec") {
 		return []any{2, 2, "rt_ffi_read_f64_vec", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec-into!") {
@@ -3211,6 +3219,30 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{0, 0, "rt_b_cli_args", "io"}
 	} else if alEqual(hn, "append-file") {
 		return []any{2, 2, "rt_b_append_file", "fs-rw"}
+	} else if alEqual(hn, "fd-open") {
+		return []any{3, 3, "rt_b_fd_open", "fs-rw"}
+	} else if alEqual(hn, "fd-close") {
+		return []any{1, 1, "rt_b_fd_close", "fs-rw"}
+	} else if alEqual(hn, "fd-size") {
+		return []any{1, 1, "rt_b_fd_size", "fs-ro"}
+	} else if alEqual(hn, "fd-pread") {
+		return []any{3, 3, "rt_b_fd_pread", "fs-ro"}
+	} else if alEqual(hn, "fd-pwrite") {
+		return []any{3, 3, "rt_b_fd_pwrite", "fs-rw"}
+	} else if alEqual(hn, "fd-write-append") {
+		return []any{2, 2, "rt_b_fd_write_append", "fs-rw"}
+	} else if alEqual(hn, "fd-pread-u8") {
+		return []any{3, 3, "rt_b_fd_pread_u8", "fs-ro"}
+	} else if alEqual(hn, "fd-pwrite-u8") {
+		return []any{5, 5, "rt_b_fd_pwrite_u8", "fs-rw"}
+	} else if alEqual(hn, "fd-fdatasync") {
+		return []any{1, 1, "rt_b_fd_fdatasync", "fs-rw"}
+	} else if alEqual(hn, "fd-ftruncate") {
+		return []any{2, 2, "rt_b_fd_ftruncate", "fs-rw"}
+	} else if alEqual(hn, "fd-fsync-dir") {
+		return []any{1, 1, "rt_b_fd_fsync_dir", "fs-rw"}
+	} else if alEqual(hn, "fd-flock") {
+		return []any{2, 2, "rt_b_fd_flock", "fs-rw"}
 	} else if alEqual(hn, "__xa_b_f64") {
 		return []any{1, 1, "rt_b_f64", nil}
 	} else if alEqual(hn, "__xa_slice_chk") {
@@ -5417,13 +5449,34 @@ func xaAirLStepCondClause(cls any, env any, inTail any, wantMv any, jblk any, jc
 	}
 }
 
-// Return t when `rt-name` is one of the 5 scalar FFI builtins lowered inline to AIR-L.
+// Return t when `rt-name` is one of the 6 scalar FFI builtins lowered inline to AIR-L.
 func xaAirLFfiInlineP(rtName any) any {
 	return (alEqual(rtName, "rt_ffi_ptr_add") ||
 		alEqual(rtName, "rt_ffi_read_i64") ||
 		alEqual(rtName, "rt_ffi_write_i64") ||
 		alEqual(rtName, "rt_ffi_read_u8") ||
-		alEqual(rtName, "rt_ffi_write_u8"))
+		alEqual(rtName, "rt_ffi_write_u8") ||
+		alEqual(rtName, "rt_ffi_write_f64"))
+}
+
+// Shared helper: convert the fixnum-sum result `(sum . st)` from `xa-air-l-emit-ffi-addr-guard` into a
+// cap-ffi-tagged raw foreign pointer; returns `(ptr-var . st)` for the open fast block.
+func xaAirLEmitFfiAddrPtr(gr any) any {
+	addr := xaAirLEmit1(
+		"ffa",
+		"i64",
+		"l.shr",
+		[]any{[]any{alSym("var"), alHead(gr)}, []any{alSym("imm-i"), 3}},
+		alTail(gr),
+	)
+	return xaAirLEmit1Attrs(
+		"ffp",
+		"ptr",
+		"l.i64.to.ptr",
+		[]any{[]any{alSym("var"), alHead(addr)}},
+		[]any{[]any{"cap", "ffi"}},
+		alTail(addr),
+	)
 }
 
 // Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
@@ -5651,21 +5704,7 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 	} else if alEqual(rtName, "rt_ffi_read_i64") {
 		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
-		addr := xaAirLEmit1(
-			"ffa",
-			"i64",
-			"l.shr",
-			[]any{[]any{alSym("var"), alHead(gr)}, []any{alSym("imm-i"), 3}},
-			alTail(gr),
-		)
-		ptr := xaAirLEmit1Attrs(
-			"ffp",
-			"ptr",
-			"l.i64.to.ptr",
-			[]any{[]any{alSym("var"), alHead(addr)}},
-			[]any{[]any{"cap", "ffi"}},
-			alTail(addr),
-		)
+		ptr := xaAirLEmitFfiAddrPtr(gr)
 		raw := xaAirLEmit1(
 			"ffv",
 			"i64",
@@ -5733,21 +5772,7 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 	} else if alEqual(rtName, "rt_ffi_write_i64") {
 		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
 		vr := xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, alTail(gr))
-		addr := xaAirLEmit1(
-			"ffa",
-			"i64",
-			"l.shr",
-			[]any{[]any{alSym("var"), alHead(gr)}, []any{alSym("imm-i"), 3}},
-			alTail(vr),
-		)
-		ptr := xaAirLEmit1Attrs(
-			"ffp",
-			"ptr",
-			"l.i64.to.ptr",
-			[]any{[]any{alSym("var"), alHead(addr)}},
-			[]any{[]any{"cap", "ffi"}},
-			alTail(addr),
-		)
+		ptr := xaAirLEmitFfiAddrPtr(alCons(alHead(gr), alTail(vr)))
 		iv := xaAirLEmit1(
 			"ffi",
 			"i64",
@@ -5778,21 +5803,7 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 	} else if alEqual(rtName, "rt_ffi_read_u8") {
 		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
-		addr := xaAirLEmit1(
-			"ffa",
-			"i64",
-			"l.shr",
-			[]any{[]any{alSym("var"), alHead(gr)}, []any{alSym("imm-i"), 3}},
-			alTail(gr),
-		)
-		ptr := xaAirLEmit1Attrs(
-			"ffp",
-			"ptr",
-			"l.i64.to.ptr",
-			[]any{[]any{alSym("var"), alHead(addr)}},
-			[]any{[]any{"cap", "ffi"}},
-			alTail(addr),
-		)
+		ptr := xaAirLEmitFfiAddrPtr(gr)
 		br := xaAirLEmit1(
 			"ffb",
 			"i8",
@@ -5836,24 +5847,138 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 			alTail(fwr),
 		)
 		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
+	} else if alEqual(rtName, "rt_ffi_write_f64") {
+		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+		wvr := xaAirLEmit1("fvw", "i64", "l.val.bits", []any{[]any{alSym("var"), nth(2, vnames)}}, alTail(gr))
+		vtg := xaAirLEmit1(
+			"fvt",
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), alHead(wvr)}, []any{alSym("imm-i"), 7}},
+			alTail(wvr),
+		)
+		vok1 := xaAirLEmit1(
+			"fv1",
+			"b1",
+			"l.eq",
+			[]any{[]any{alSym("var"), alHead(vtg)}, []any{alSym("imm-i"), 5}},
+			alTail(vtg),
+		)
+		bv1 := xaAirLFreshBlk("ffvf_", alTail(vok1))
+		st1o := xaAirLOpenBlk(
+			alHead(bv1),
+			nil,
+			nil,
+			xaAirLCloseBlk(
+				xaAirMkTerm(
+					"br",
+					[]any{
+						[]any{alSym("var"), alHead(vok1)},
+						[]any{alSym("blk-ref"), alHead(bv1), nil},
+						[]any{alSym("blk-ref"), bCold, nil},
+					},
+					nil,
+					nil,
+				),
+				alTail(bv1),
+			),
+		)
+		hoff := xaAirLEmit1(
+			"fvo",
+			"i64",
+			"l.sub",
+			[]any{[]any{alSym("var"), alHead(wvr)}, []any{alSym("imm-i"), 5}},
+			st1o,
+		)
+		hp := xaAirLEmit1Attrs(
+			"fvhp",
+			"ptr",
+			"l.i64.to.ptr",
+			[]any{[]any{alSym("var"), alHead(hoff)}},
+			[]any{[]any{"cap", "ffi"}},
+			alTail(hoff),
+		)
+		hdr := xaAirLEmit1(
+			"fvh",
+			"i64",
+			"l.load",
+			[]any{
+				[]any{alSym("imm-type"), "i64"},
+				[]any{alSym("var"), alHead(hp)},
+				[]any{alSym("imm-i"), 0},
+			},
+			alTail(hp),
+		)
+		sub := xaAirLEmit1(
+			"fvs",
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), alHead(hdr)}, []any{alSym("imm-i"), 248}},
+			alTail(hdr),
+		)
+		vok2 := xaAirLEmit1(
+			"fv2",
+			"b1",
+			"l.eq",
+			[]any{[]any{alSym("var"), alHead(sub)}, []any{alSym("imm-i"), 216}},
+			alTail(sub),
+		)
+		bv2 := xaAirLFreshBlk("ffvf2_", alTail(vok2))
+		st2o := xaAirLOpenBlk(
+			alHead(bv2),
+			nil,
+			nil,
+			xaAirLCloseBlk(
+				xaAirMkTerm(
+					"br",
+					[]any{
+						[]any{alSym("var"), alHead(vok2)},
+						[]any{alSym("blk-ref"), alHead(bv2), nil},
+						[]any{alSym("blk-ref"), bCold, nil},
+					},
+					nil,
+					nil,
+				),
+				alTail(bv2),
+			),
+		)
+		payld := xaAirLEmit1(
+			"fvf",
+			"f64",
+			"l.load",
+			[]any{
+				[]any{alSym("imm-type"), "f64"},
+				[]any{alSym("var"), alHead(hp)},
+				[]any{alSym("imm-i"), 8},
+			},
+			st2o,
+		)
+		ptr := xaAirLEmitFfiAddrPtr(alCons(alHead(gr), alTail(payld)))
+		sts := xaAirLEmit0(
+			"l.store",
+			[]any{
+				[]any{alSym("imm-type"), "f64"},
+				[]any{alSym("var"), alHead(ptr)},
+				[]any{alSym("imm-i"), 0},
+				[]any{alSym("var"), alHead(payld)},
+			},
+			alTail(ptr),
+		)
+		nr := xaAirLEmitNil(sts)
+		stf := xaAirLCloseBlk(
+			xaAirMkTerm(
+				"jump",
+				[]any{[]any{alSym("blk-ref"), bJoin, []any{[]any{alSym("var"), alHead(nr)}}}},
+				nil,
+				nil,
+			),
+			alTail(nr),
+		)
+		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 	} else {
 		gr := xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
 		vr := xaAirLEmitFfiValGuard(nth(2, vnames), true, bCold, alTail(gr))
-		addr := xaAirLEmit1(
-			"ffa",
-			"i64",
-			"l.shr",
-			[]any{[]any{alSym("var"), alHead(gr)}, []any{alSym("imm-i"), 3}},
-			alTail(vr),
-		)
-		ptr := xaAirLEmit1Attrs(
-			"ffp",
-			"ptr",
-			"l.i64.to.ptr",
-			[]any{[]any{alSym("var"), alHead(addr)}},
-			[]any{[]any{"cap", "ffi"}},
-			alTail(addr),
-		)
+		ptr := xaAirLEmitFfiAddrPtr(alCons(alHead(gr), alTail(vr)))
 		iv := xaAirLEmit1(
 			"ffi",
 			"i64",

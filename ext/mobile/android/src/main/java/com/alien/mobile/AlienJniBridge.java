@@ -10,7 +10,8 @@ package com.alien.mobile;
  *
  * Lifetime contract:
  *   - Every handle returned by nativeCreate() is bound to the creating thread (owner UI thread).
- *   - Calling any native* method from another thread returns AM_ERR_WRONG_THREAD (-20).
+ *   - A valid handle cannot be used from a different thread, even after owner-thread exit.
+ *     Destroy each handle on its owner thread before that thread exits.
  *   - nativeCommit() and nativeAbort() perform zero JNI allocations.
  */
 public final class AlienJniBridge {
@@ -103,6 +104,9 @@ public final class AlienJniBridge {
         }
 
         public StepResponse(long[] meta, byte[] payload, int[] receipts) {
+            if (meta == null || meta.length < META_LEN) {
+                throw new IllegalArgumentException("Missing step response metadata");
+            }
             this.status        = (int) meta[META_STATUS];
             this.pendingToken  = meta[META_TOKEN];
             this.codeEpoch     = meta[META_CODE_EPOCH];
@@ -111,9 +115,14 @@ public final class AlienJniBridge {
             this.viewEpoch     = meta[META_VIEW_EPOCH];
             this.payload       = payload;
 
-            int consumedCount  = (meta.length > META_CONSUMED_COUNT) ? (int) meta[META_CONSUMED_COUNT] : 0;
-            int textRevCount   = (meta.length > META_TEXT_REV_COUNT) ? (int) meta[META_TEXT_REV_COUNT] : 0;
-            int scrollAckCount = (meta.length > META_SCROLL_ACK_COUNT) ? (int) meta[META_SCROLL_ACK_COUNT] : 0;
+            int consumedCount = receiptCount(meta, META_CONSUMED_COUNT);
+            int textRevCount = receiptCount(meta, META_TEXT_REV_COUNT);
+            int scrollAckCount = receiptCount(meta, META_SCROLL_ACK_COUNT);
+            if (consumedCount + textRevCount + scrollAckCount > AmProtocol.AM_MAX_EVENTS_PER_BATCH
+                    || (receipts != null && consumedCount * 2 + textRevCount * 2 + scrollAckCount * 3
+                        > receipts.length)) {
+                throw new IllegalArgumentException("Invalid receipt counts or truncated receipt buffer");
+            }
 
             this.consumedAsync = (consumedCount > 0) ? new AsyncReceipt[consumedCount] : EMPTY_ASYNC;
             this.committedTextRevs = (textRevCount > 0) ? new TextRevReceipt[textRevCount] : EMPTY_TEXT_REV;
@@ -121,17 +130,17 @@ public final class AlienJniBridge {
 
             if (receipts != null) {
                 int pos = 0;
-                for (int i = 0; i < consumedCount && pos + 1 < receipts.length; i++) {
+                for (int i = 0; i < consumedCount; i++) {
                     this.consumedAsync[i] = new AsyncReceipt(
                         receipts[pos], receipts[pos + 1] & 0xFFFFFFFFL);
                     pos += 2;
                 }
-                for (int i = 0; i < textRevCount && pos + 1 < receipts.length; i++) {
+                for (int i = 0; i < textRevCount; i++) {
                     this.committedTextRevs[i] = new TextRevReceipt(
                         receipts[pos] & 0xFFFFFFFFL, receipts[pos + 1] & 0xFFFFFFFFL);
                     pos += 2;
                 }
-                for (int i = 0; i < scrollAckCount && pos + 2 < receipts.length; i++) {
+                for (int i = 0; i < scrollAckCount; i++) {
                     this.committedScrollAcks[i] = new ScrollAckReceipt(
                         receipts[pos] & 0xFFFFFFFFL,
                         receipts[pos + 1] & 0xFFFFFFFFL,
@@ -142,25 +151,48 @@ public final class AlienJniBridge {
         }
     }
 
+    private static int receiptCount(long[] meta, int field) {
+        long count = (meta.length > field) ? meta[field] : 0L;
+        if (count < 0 || count > AmProtocol.AM_MAX_EVENTS_PER_BATCH) {
+            throw new IllegalArgumentException("Invalid receipt count");
+        }
+        return (int) count;
+    }
+
+    /* Roll back if Java cannot adopt a response that JNI already staged. */
+    static StepResponse adoptResponse(long handle, long[] meta, byte[] payload, int[] receipts) {
+        try {
+            return new StepResponse(meta, payload, receipts);
+        } catch (RuntimeException | Error e) {
+            if (meta != null && meta.length > META_TOKEN) {
+                long status = meta[META_STATUS];
+                if (status == AmProtocol.AM_STATUS_MEASURE_PENDING || status == AmProtocol.AM_STATUS_PATCH_PENDING) {
+                    nativeAbort(handle, meta[META_TOKEN], AmProtocol.AM_ABORT_VALIDATION);
+                }
+            }
+            throw e;
+        }
+    }
+
     public static StepResponse step(long handle, byte[] amev) {
         long[] meta = new long[META_LEN];
         int[] receipts = new int[RECEIPTS_BUF_LEN];
         byte[] payload = nativeStep(handle, amev, meta, receipts);
-        return new StepResponse(meta, payload, receipts);
+        return adoptResponse(handle, meta, payload, receipts);
     }
 
     public static StepResponse provideMeasures(long handle, long token, byte[] ammr) {
         long[] meta = new long[META_LEN];
         int[] receipts = new int[RECEIPTS_BUF_LEN];
         byte[] payload = nativeProvideMeasures(handle, token, ammr, meta, receipts);
-        return new StepResponse(meta, payload, receipts);
+        return adoptResponse(handle, meta, payload, receipts);
     }
 
     public static StepResponse emitRecoveryReset(long handle) {
         long[] meta = new long[META_LEN];
         int[] receipts = new int[RECEIPTS_BUF_LEN];
         byte[] payload = nativeEmitRecoveryReset(handle, meta, receipts);
-        return new StepResponse(meta, payload, receipts);
+        return adoptResponse(handle, meta, payload, receipts);
     }
 
     /** Dev-only hot reload; throws UnsatisfiedLinkError in -DALIEN_MOBILE_RELEASE builds. */
@@ -168,7 +200,7 @@ public final class AlienJniBridge {
         long[] meta = new long[META_LEN];
         int[] receipts = new int[RECEIPTS_BUF_LEN];
         byte[] payload = nativeHotReload(handle, ambc, optViewportAmev, meta, receipts);
-        return new StepResponse(meta, payload, receipts);
+        return adoptResponse(handle, meta, payload, receipts);
     }
 
     /* ---------------------------------------------------------------------- */

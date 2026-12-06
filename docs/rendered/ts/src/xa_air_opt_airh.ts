@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 154 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -367,7 +367,8 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_f64_box") ||
     al_equal(rtn, "rt_b_f64_vec_ref") ||
     al_equal(rtn, "rt_b_f64_vec_sum") ||
-    al_equal(rtn, "rt_b_f64_vec_dot"))) {
+    al_equal(rtn, "rt_b_f64_vec_dot") ||
+    al_equal(rtn, "rt_ffi_read_f64"))) {
     return ["kind", "f64"];
   } else if ((al_equal(rtn, "rt_b_f64_to_str") ||
     al_equal(rtn, "rt_b_number_to_string") ||
@@ -385,7 +386,9 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_str_range_to_str") ||
     al_equal(rtn, "rt_b_mmap_file") ||
     al_equal(rtn, "rt_b_read_file") ||
-    al_equal(rtn, "rt_b_bytes_concat"))) {
+    al_equal(rtn, "rt_b_bytes_concat") ||
+    al_equal(rtn, "rt_b_bytes_byte") ||
+    al_equal(rtn, "rt_ffi_read_str"))) {
     return ["kind", "string"];
   } else if ((al_equal(rtn, "rt_b_string_length") ||
     al_equal(rtn, "rt_b_vec_len") ||
@@ -399,8 +402,24 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_bytes_skip_ws") ||
     al_equal(rtn, "rt_b_bytes_scan_atom") ||
     al_equal(rtn, "rt_b_bytes_find_byte") ||
-    al_equal(rtn, "rt_b_bytes_u32_at"))) {
+    al_equal(rtn, "rt_b_bytes_u32_at") ||
+    al_equal(rtn, "rt_b_bytes_find_json_special") ||
+    al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
+    al_equal(rtn, "rt_b_bytes_find_byte_in") ||
+    al_equal(rtn, "rt_b_bytes_find_non_ascii") ||
+    al_equal(rtn, "rt_ffi_read_u8") ||
+    al_equal(rtn, "rt_ffi_memcpy") ||
+    al_equal(rtn, "rt_ffi_memset") ||
+    al_equal(rtn, "rt_ffi_find_json_special") ||
+    al_equal(rtn, "rt_ffi_skip_json_ws") ||
+    al_equal(rtn, "rt_ffi_copy_at"))) {
     return "fix";
+  } else if ((al_equal(rtn, "rt_ffi_write_i64") ||
+    al_equal(rtn, "rt_ffi_write_u8") ||
+    al_equal(rtn, "rt_ffi_write_f64"))) {
+    return ["tag", 7n];
+  } else if (al_equal(rtn, "rt_ffi_read_i64_vec")) {
+    return ["kind", "i64-vec"];
   } else if ((al_equal(rtn, "rt_b_make_map") ||
     al_equal(rtn, "rt_b_map_put") ||
     al_equal(rtn, "rt_fbip_map_put") ||
@@ -421,7 +440,8 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_f64_vec_mul") ||
     al_equal(rtn, "rt_b_f64_vec_scale") ||
     al_equal(rtn, "rt_b_f64_vec_axpy") ||
-    al_equal(rtn, "rt_fbip_f64_vec_axpy"))) {
+    al_equal(rtn, "rt_fbip_f64_vec_axpy") ||
+    al_equal(rtn, "rt_ffi_read_f64_vec"))) {
     return ["kind", "f64-vec"];
   } else {
     return null;
@@ -2371,7 +2391,7 @@ export function xaAirOptHInlineAcyclicP(blocks: unknown, blkidx: unknown): unkno
 /**
  * Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
  * safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
- * into a `jump post-bname <retval>`, so all rets converge on the caller's split continuation block.
+ * into a jump passing all return values to the caller's split continuation block.
  */
 export function xaAirOptHInlineMultiBlksOkP(blocks: unknown, b: unknown, nb: unknown, nrets: unknown, valtbl: unknown, blkidx: unknown, dataKinds: unknown, totInsts: unknown, retCount: unknown, maxInsts: unknown): unknown {
   if ((b >= nb)) {
@@ -2400,7 +2420,7 @@ export function xaAirOptHInlineMultiBlksOkP(blocks: unknown, b: unknown, nb: unk
  * Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
  * `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
  * with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
- * per-callee cap and the `<= 6`-block window.
+ * per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
  */
 export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unknown {
   if (al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) {
@@ -2411,7 +2431,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
     const valtbl = xaAirFnValtbl(fn);
     const nrets = xaListLen(xaAirFnRets(fn));
     const pureP = al_equal(xaAirFnCaps(fn), 0n);
-    const maxInsts = (al_truthy(pureP) ? 320n : 35n);
+    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 320n) : 35n);
     if ((nb === 1n)) {
       const blk0 = al_vec_ref(blocks, 0n);
       const insts = xaAirBlkInsts(blk0);
@@ -2437,7 +2457,9 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
           )
           : null
       );
-    } else if (((nb >= 2n) && (nrets <= 1n) && ((al_truthy(pureP) && (nb <= 48n)) || (nb <= 6n)))) {
+    } else if (((nb >= 2n) &&
+      (nrets <= 4n) &&
+      ((al_truthy(pureP) && (nb <= ((nrets > 1n) ? 12n : 48n))) || (nb <= 6n)))) {
       const blk0 = al_vec_ref(blocks, 0n);
       const blkidx = xaAirFnBlkidx(fn);
       return (
@@ -2814,9 +2836,19 @@ export function xaAirOptHInlineCloneBlksRpo(crpo: unknown, cblocks: unknown, bna
   }
 }
 
+/** Makes one continuation parameter per call result; instruction-wide facts are only carried for scalar calls. */
+export function xaAirOptHInlinePostParams(dsts: unknown, facts: unknown, acc: unknown): unknown {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    const d0 = head(dsts);
+    return xaAirOptHInlinePostParams(tail(dsts), null, cons([xaAirVDstName(d0), xaAirVDstType(d0), facts], acc));
+  }
+}
+
 /**
- * Scans a caller block to inline eligible direct calls (enforcing caps, noinline, unique facts, types, and the 200-inst cap),
- * splicing single-block leaves inline and splitting the block around cloned multi-block DAG callees.
+ * Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
+ * types and a caller growth budget of 360 for pure callees or 200 for impure ones.
  */
 export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, callerName: unknown, callerCaps: unknown, candMap: unknown, curBid: unknown, curBname: unknown, curBparams: unknown, curBattrs: unknown, origNb: unknown, usedNames: unknown, curVt: unknown, cnt: unknown, usedBnames: unknown, bCnt: unknown, nextBid: unknown, retSubst: unknown, added: unknown, blksM: unknown, extraBlksM: unknown, acc: unknown, chg: unknown): unknown {
   if ((i >= n)) {
@@ -2852,6 +2884,7 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
         pairp(args) &&
         al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
         (!(al_truthy(xaAirVHasAttrP(attrs, "noinline")))) &&
+        (!(al_truthy(xaAirVHasAttrP(attrs, "ret-guard")))) &&
         (!(al_truthy(xaAirVHasAttrP(attrs, "cap")))) &&
         (!(al_truthy(xaAirVHasAttrP(attrs, "caps")))) &&
         (!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
@@ -2888,14 +2921,6 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
           : xaAirOptHInlineCountInstsBlks(cblocks, 0n, cnb, 0n)
       );
       const estMax = al_wrap((totCni + al_wrap((xaListLen(cargs) + al_wrap((xaListLen(dsts) + cnb))))));
-      const retsOk = (
-        (cnb === 1n)
-          ? al_bool((xaListLen(dsts) === xaListLen(xaAirTermArgs(xaAirBlkTerm(cblk0)))))
-          : (
-            al_bool((xaListLen(dsts) <= 1n)) &&
-            al_bool((xaListLen(dsts) === xaListLen(xaAirFnRets(callee))))
-          )
-      );
       const callerBudget = ((calleeCaps === 0n) ? 360n : 200n);
       const canInline = (
         al_truthy(xaAirCapAllowedP(calleeCaps, callerCaps))
@@ -2903,7 +2928,7 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
             (al_wrap((added + estMax)) <= callerBudget)
               ? (
                 al_truthy(xaAirOptHInlineArgsMatchP(cargs, cparams, curVt))
-                  ? (al_truthy(retsOk) ? xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee)) : null)
+                  ? xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee))
                   : null
               )
               : null
@@ -2954,14 +2979,7 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
         const ex2 = nth(5n, clb);
         const postBid = nextBid1;
         const nextBid2 = al_wrap((postBid + 1n));
-        const postParams = (
-          pairp(dsts)
-            ? (() => {
-              const d0 = head(dsts);
-              return [[xaAirVDstName(d0), xaAirVDstType(d0), xaAirInstFacts(ins)]];
-            })()
-            : null
-        );
+        const postParams = xaAirOptHInlinePostParams(dsts, ((tail(dsts) === null) ? xaAirInstFacts(ins) : null), null);
         const netAdded = al_wrap((totCni + al_wrap((bpEmit + cnb))));
         return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, postBid, postBn, postParams, null, origNb, u2, vt2, cnt2, ub2, bc2, nextBid2, retSubst, al_wrap((added + netAdded)), blksM1, ex2, null, true);
       }

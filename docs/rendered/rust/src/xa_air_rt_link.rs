@@ -128,6 +128,7 @@ pub fn xa_air_rt_full_data_forms_pal(pal: Val) -> Val {
             xa_air_rt_w1n_data(),
             xa_air_rt_w1d_data(),
             xa_air_rt_w1s_data(),
+            xa_air_rt_w1f_data(),
             xa_air_rt_w2s_data(),
             xa_air_rt_w2p_data(),
             pal
@@ -144,6 +145,7 @@ pub fn xa_air_rt_full_merged_forms() -> Val {
         xa_air_rt_w1n_routines(),
         xa_air_rt_w1d_routines(),
         xa_air_rt_w1s_routines(),
+        xa_air_rt_w1f_routines(),
         xa_air_rt_w2s_routines(),
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
@@ -176,6 +178,7 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_air_rt_w1n_data(),
             xa_air_rt_w1d_data(),
             xa_air_rt_w1s_data(),
+            xa_air_rt_w1f_data(),
             xa_air_rt_w2s_data(),
             xa_air_rt_w2p_data(),
             xa_air_rt_pal_data(),
@@ -186,6 +189,7 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_air_rt_w1n_routines(),
             xa_air_rt_w1d_routines(),
             xa_air_rt_w1s_routines(),
+            xa_air_rt_w1f_routines(),
             xa_air_rt_w2s_routines(),
             xa_air_rt_w2p_routines(),
             xa_air_rt_pal_routines(),
@@ -517,6 +521,10 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["ffi_write_u8", 3, "rt_ffi_write_u8"],
         vec!["ffi_memcpy", 3, "rt_ffi_memcpy"],
         vec!["ffi_memset", 3, "rt_ffi_memset"],
+        vec!["ffi_find_json_special", 3, "rt_ffi_find_json_special"],
+        vec!["ffi_skip_json_ws", 3, "rt_ffi_skip_json_ws"],
+        vec!["ffi_span_eq", 3, "rt_ffi_span_eq"],
+        vec!["ffi_copy_at", 5, "rt_ffi_copy_at"],
         vec!["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
         vec!["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
         vec!["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
@@ -532,7 +540,21 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["sys_fd_read_bytes", 2],
         vec!["sys_fd_write_bytes", 4]
     ], m1);
-    m2
+    let m3 = xa_air_rt_bclo_add_specs(vec![
+        vec!["fd_open", 3],
+        vec!["fd_close", 1],
+        vec!["fd_size", 1],
+        vec!["fd_pread", 3],
+        vec!["fd_pwrite", 3],
+        vec!["fd_write_append", 2],
+        vec!["fd_pread_u8", 3],
+        vec!["fd_pwrite_u8", 5],
+        vec!["fd_fdatasync", 1],
+        vec!["fd_ftruncate", 2],
+        vec!["fd_fsync_dir", 1],
+        vec!["fd_flock", 2]
+    ], m2);
+    m3
 }
 
 /// Checks whether a string label is a fresh rt_clo_* entry in tbl (rejecting non-'r' prefixes before hashing).

@@ -1,0 +1,599 @@
+;;; lib/acr_h2_conn.aln -- Macro-free HTTP/2 connection state helpers for lib/acr_h2.aln
+;;; Header field validation and pseudo-header parsing, writer-actor commands and send-window bookkeeping, frame
+;;; reader records, and the server coordinator state with its stream, credit and control-flood helpers.
+;;; Internal sub-module: import lib/acr_h2.aln (which keeps the public API) rather than this file.
+
+(module acr_h2_conn
+  (export
+    H2PendingData make-h2pendingdata h2pendingdata-sid h2pendingdata-data h2pendingdata-off
+    h2pendingdata-end-stream H2WriterCmd H2WSendRaw H2WSendCtl H2WOpenStream H2WSendReq H2WSendResp
+    H2WWindowUpdate H2WPeerSettings H2WCancelStream H2WCancelAndReset H2WResetIfOpen H2WGoAway
+    H2WGoAwayAndClose H2WStop H2SrvStream make-h2srvstream h2srvstream-method h2srvstream-path
+    h2srvstream-scheme h2srvstream-authority h2srvstream-headers h2srvstream-body-chunks
+    h2srvstream-recv-bytes h2srvstream-clen h2srvstream-recv-win h2srvstream-recv-consumed H2SrvCoordMsg
+    H2SrvInFrame H2SrvInErr H2SrvInEof H2SrvWriterEv H2SrvCtlAck H2SrvHandlerDone H2SrvStopConn H2ReaderMsg
+    H2RdCredit H2RdStop H2SrvState make-h2srvstate h2srvstate-writer h2srvstate-hpack h2srvstate-streams
+    h2srvstate-active h2srvstate-cont-sid h2srvstate-cont-chunks h2srvstate-cont-es h2srvstate-conn-win
+    h2srvstate-conn-consumed h2srvstate-last-sid h2srvstate-got-settings h2srvstate-max-body
+    h2srvstate-max-streams h2srvstate-buffered h2srvstate-buf-max h2srvstate-ctl-pending
+    h2srvstate-with-hpack h2srvstate-with-streams h2srvstate-with-active h2srvstate-with-cont-sid
+    h2srvstate-with-cont-chunks h2srvstate-with-cont-es h2srvstate-with-conn-win
+    h2srvstate-with-conn-consumed h2srvstate-with-last-sid h2srvstate-with-buffered
+    h2srvstate-with-ctl-pending H2HandlerFin H2SrvMgrMsg H2MgrAccept H2MgrAccepterDone H2MgrConnDone
+    H2MgrStop H2MgrStopped H2AcceptMsg H2AcceptStop H2ExactRes H2ExactOk H2ExactEof H2ParsedHeaders
+    h2parsedheaders-err h2parsedheaders-method h2parsedheaders-path h2parsedheaders-scheme
+    h2parsedheaders-authority h2parsedheaders-status h2parsedheaders-headers h2parsedheaders-clen
+    ReadFrameRes make-readframeres readframeres-tag readframeres-frame readframeres-err-code
+    readframeres-err-detail readframeres-rest reader-refill parse-header-block map-to-header-pairs
+    drop-pending-stream adjust-stream-wins stream-wins-overflow-p writer-ack reader-await-credit
+    header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway srv-drop-stream
+    srv-send-ctl srv-grant-credit srv-reset-stream srv-apply-writer-ev srv-await-slot srv-clear-cont
+    srv-on-settings stop-all-srv-conns h2-srv-mgr-drain h2-accept-loop H2WriterAck H2HandlerWatchMsg
+    H2SrvMgrReply)
+  (import acr_net :as net)
+  (import acr_h2_hpack)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Writer, Reader and Server Coordinator Records & Messages
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
+  (struct H2PendingData
+    (sid i64)
+    (data str)
+    (off i64)
+    (end-stream bool))
+
+  ;; Commands accepted by a connection's dedicated writer actor.
+  (data H2WriterCmd
+    (H2WSendRaw (wire str))
+    (H2WSendCtl (wire str))
+    (H2WOpenStream (sid i64))
+    (H2WSendReq (sid i64) (method str) (path str) (scheme str) (authority str)
+      (headers (map str str)) (body str))
+    (H2WSendResp (sid i64) (status i64) (headers (map str str)) (body str))
+    (H2WWindowUpdate (sid i64) (inc i64))
+    (H2WPeerSettings (max-frame i64) (init-win i64) (hdr-tbl i64))
+    (H2WCancelStream (sid i64))
+    (H2WCancelAndReset (sid i64) (err-code i64))
+    (H2WResetIfOpen (sid i64) (err-code i64))
+    (H2WGoAway (last-sid i64) (err-code i64) (debug str))
+    (H2WGoAwayAndClose (last-sid i64) (err-code i64) (debug str) (reply-to (? (pid H2WriterAck))))
+    (H2WStop (reply-to (? (pid H2WriterAck)))))
+
+  ;; Synchronous completion acknowledgement from the writer actor on shutdown.
+  (data H2WriterAck
+    (H2WDone (from (pid H2WriterCmd))))
+
+  ;; Per-stream server receive assembly state (clen is -1 when no content-length was received).
+  (struct H2SrvStream
+    (method str)
+    (path str)
+    (scheme str)
+    (authority str)
+    (headers (map str str))
+    (body-chunks (list str))
+    (recv-bytes i64)
+    (clen i64)
+    (recv-win i64)
+    (recv-consumed i64))
+
+  ;; Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
+  (data H2SrvCoordMsg
+    (H2SrvInFrame (frame H2Frame))
+    (H2SrvInErr (code i64) (detail str))
+    (H2SrvInEof)
+    (H2SrvWriterEv (sid i64) (kind i64))
+    (H2SrvCtlAck)
+    (H2SrvHandlerDone (sid i64))
+    (H2SrvStopConn))
+
+  ;; Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+  ;; so a flood cannot grow the coordinator mailbox without limit.
+  (data H2ReaderMsg
+    (H2RdCredit (n i64))
+    (H2RdStop))
+
+  ;; Complete server connection coordinator state; active maps a stream ID to a bit set
+  ;; (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+  ;; the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+  ;; control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+  ;; received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+  (struct H2SrvState
+    (writer (pid H2WriterCmd))
+    (reader (pid H2ReaderMsg))
+    (hpack HpackCtx)
+    (streams (map i64 H2SrvStream))
+    (active (map i64 i64))
+    (cont-sid i64)
+    (cont-chunks (list str))
+    (cont-es bool)
+    (conn-win i64)
+    (conn-consumed i64)
+    (last-sid i64)
+    (peer-init-win i64)
+    (peer-max-frame i64)
+    (peer-hdr-tbl i64)
+    (got-settings bool)
+    (max-body i64)
+    (max-streams i64)
+    (buffered i64)
+    (buf-max i64)
+    (ctl-pending i64)
+    (ctl-recv i64)
+    (rd-consumed i64))
+
+  ;; Signal from a handler actor to its watcher that the response was handed to the writer.
+  (data H2HandlerWatchMsg
+    (H2HandlerFin))
+
+  ;; Messages handled by the server manager / connection tracker actor.
+  (data H2SrvMgrMsg
+    (H2MgrAccept (cfd i64))
+    (H2MgrAccepterDone)
+    (H2MgrConnDone (cpid (pid H2SrvCoordMsg)))
+    (H2MgrStop (reply-to (pid H2SrvMgrReply))))
+
+  ;; Reply from the server manager confirming shutdown.
+  (data H2SrvMgrReply
+    (H2MgrStopped (from (pid H2SrvMgrMsg))))
+
+  ;; Stop request for the server accept loop actor.
+  (data H2AcceptMsg
+    (H2AcceptStop))
+
+  ;; Result of reading exact byte count from a transport with leftover buffer.
+  (data H2ExactRes
+    (H2ExactOk (data str) (rest str))
+    (H2ExactEof))
+
+  ;; Validated RFC 9113 header block: err is "" when well-formed, status is -1 when absent,
+  ;; and clen is the declared content-length or -1.
+  (struct H2ParsedHeaders
+    (err str)
+    (method str)
+    (path str)
+    (scheme str)
+    (authority str)
+    (status i64)
+    (headers (map str str))
+    (clen i64))
+
+  ;; Result of reading one full validated frame from a transport.
+  (struct ReadFrameRes
+    (tag sym)
+    (frame (? H2Frame))
+    (err-code i64)
+    (err-detail str)
+    (rest str))
+
+  ;; Frames a coordinator consumes before granting the reader another batch of credit.
+  (def reader-refill () -> i64
+    32)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. RFC 9113 Section 8.2 / 8.3 Header Field Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+  (def- hdr-name-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx<= c 32) (fx>= c 127) (and (fx>= c 65) (fx<= c 90)) (fx= c 58))
+          nil
+          (hdr-name-ok-loop s (fx+ i 1) n)))))
+
+  ;; Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix.
+  (def- hdr-name-ok ((name str)) -> bool
+    (let ((n (len name)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte name 0) 58) (and (fx> n 1) (hdr-name-ok-loop name 1 n)))
+        (t (hdr-name-ok-loop name 0 n)))))
+
+  ;; Check field-value bytes from i for NUL, CR, or LF.
+  (def- hdr-value-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx= c 0) (fx= c 10) (fx= c 13))
+          nil
+          (hdr-value-ok-loop s (fx+ i 1) n)))))
+
+  ;; Return t for space or horizontal tab.
+  (def- hdr-ws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9)))
+
+  ;; Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+  (def- hdr-value-ok ((v str)) -> bool
+    (let ((n (len v)))
+      (if (fx= n 0)
+        t
+        (and (not (hdr-ws-p (byte v 0)))
+             (not (hdr-ws-p (byte v (fx- n 1))))
+             (hdr-value-ok-loop v 0 n)))))
+
+  ;; Return t for connection-specific fields that RFC 9113 Section 8.2.2 forbids in HTTP/2.
+  (def- conn-specific-hdr-p ((k str)) -> bool
+    (or (equal k "connection")
+        (equal k "transfer-encoding")
+        (equal k "keep-alive")
+        (equal k "proxy-connection")
+        (equal k "upgrade")))
+
+  ;; Parse a 3-digit :status value into 100..599, or -1 when malformed.
+  (def- parse-status ((v str)) -> i64
+    (if (not (fx= (len v) 3))
+      -1
+      (let ((n (parse-dec v)))
+        (if (and (fx>= n 100) (fx<= n 599)) n -1))))
+
+  ;; Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+  ;; joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+  (def- hdr-join-sep ((k str)) -> str
+    (cond
+      ((equal k "cookie") "; ")
+      ((equal k "set-cookie") "\n")
+      (t ", ")))
+
+  ;; Record one regular field value, newest first, so repeated fields are joined once (linear time).
+  (def- hdr-frag-add ((frags (map str (list str))) (k str) (v str)) -> (map str (list str))
+    (put frags k (cons v (if (has frags k) (get frags k) nil))))
+
+  ;; Join each field's collected values once with its separator into the regular header map.
+  (def- hdr-join-frags ((frags (map str (list str))) (keys (list str)) (hdrs (map str str))) -> (map str str)
+    (if (null keys)
+      hdrs
+      (let ((k (car keys)))
+        (hdr-join-frags frags (cdr keys)
+          (put hdrs k (string-join (reverse (get frags k)) (hdr-join-sep k)))))))
+
+  ;; Return ph marked malformed with detail.
+  (def- ph-fail ((ph H2ParsedHeaders) (detail str)) -> H2ParsedHeaders
+    (h2parsedheaders-with-err ph detail))
+
+  ;; Record one request pseudo-header, rejecting unknown names (mode 0 only).
+  (def- ph-set-req-pseudo ((ph H2ParsedHeaders) (k str) (v str)) -> H2ParsedHeaders
+    (cond
+      ((equal k ":method") (h2parsedheaders-with-method ph v))
+      ((equal k ":path") (h2parsedheaders-with-path ph v))
+      ((equal k ":scheme") (h2parsedheaders-with-scheme ph v))
+      ((equal k ":authority") (h2parsedheaders-with-authority ph v))
+      (t (ph-fail ph (cat "unknown request pseudo-header " k)))))
+
+  ;; Record one content-length field, rejecting malformed or conflicting duplicates.
+  (def- ph-add-clen ((ph H2ParsedHeaders) (v str)) -> H2ParsedHeaders
+    (let ((n (parse-dec v))
+          (old (h2parsedheaders-clen ph)))
+      (cond
+        ((fx< n 0) (ph-fail ph "invalid content-length"))
+        ((and (fx>= old 0) (not (fx= old n))) (ph-fail ph "conflicting content-length"))
+        ((fx>= old 0) ph)
+        (t (h2parsedheaders-with-headers (h2parsedheaders-with-clen ph n)
+             (put (h2parsedheaders-headers ph) "content-length" v))))))
+
+  ;; Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
+  (def- parse-hdr-loop ((pairs (list (pair str str))) (mode i64) (seen-reg bool)
+                        (seen (map str bool)) (ph H2ParsedHeaders) (frags (map str (list str)))) -> H2ParsedHeaders
+    (cond
+      ((not (equal (h2parsedheaders-err ph) "")) ph)
+      ((null pairs)
+       (finish-parsed-headers
+         (h2parsedheaders-with-headers ph (hdr-join-frags frags (map-keys frags) (h2parsedheaders-headers ph)))
+         mode seen))
+      (t
+       (let* ((k (car (car pairs)))
+              (v (cdr (car pairs)))
+              (rest (cdr pairs)))
+         (cond
+           ((not (hdr-name-ok k)) (ph-fail ph "invalid header field name"))
+           ((not (hdr-value-ok v)) (ph-fail ph (cat "invalid header field value for " k)))
+           ((fx= (byte k 0) 58)
+            (cond
+              (seen-reg (ph-fail ph "pseudo-header after regular header"))
+              ((fx= mode 2) (ph-fail ph "pseudo-header in trailers"))
+              ((has seen k) (ph-fail ph (cat "duplicate pseudo-header " k)))
+              ((fx= mode 1)
+               (if (equal k ":status")
+                 (parse-hdr-loop rest mode nil (put seen k t) (h2parsedheaders-with-status ph (parse-status v)) frags)
+                 (ph-fail ph (cat "unknown response pseudo-header " k))))
+              (t (parse-hdr-loop rest mode nil (put seen k t) (ph-set-req-pseudo ph k v) frags))))
+           ((conn-specific-hdr-p k) (ph-fail ph (cat "connection-specific header " k)))
+           ((and (equal k "te") (not (equal v "trailers"))) (ph-fail ph "TE other than trailers"))
+           ((equal k "content-length") (parse-hdr-loop rest mode t seen (ph-add-clen ph v) frags))
+           (t (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))))))
+
+  ;; Apply the required pseudo-header rules once all fields of a block were validated, joining any
+  ;; repeated field exactly once.
+  (def- finish-parsed-headers ((ph H2ParsedHeaders) (mode i64) (seen (map str bool))) -> H2ParsedHeaders
+    (let ((method (h2parsedheaders-method ph)))
+      (cond
+        ((fx= mode 1)
+         (if (fx< (h2parsedheaders-status ph) 100) (ph-fail ph "missing or invalid :status") ph))
+        ((fx= mode 2) ph)
+        ((or (not (has seen ":method")) (fx= (len method) 0)) (ph-fail ph "missing :method"))
+        ((equal method "CONNECT")
+         (if (or (has seen ":scheme") (has seen ":path") (fx= (len (h2parsedheaders-authority ph)) 0))
+           (ph-fail ph "malformed CONNECT request")
+           ph))
+        ((or (not (has seen ":scheme")) (not (has seen ":path"))) (ph-fail ph "missing :scheme or :path"))
+        ((or (fx= (len (h2parsedheaders-path ph)) 0) (fx= (len (h2parsedheaders-scheme ph)) 0))
+         (ph-fail ph "empty :path or :scheme"))
+        (t ph))))
+
+  ;; Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
+  (def parse-header-block ((pairs (list (pair str str))) (mode i64)) -> H2ParsedHeaders
+    (parse-hdr-loop pairs mode nil (map) (make-h2parsedheaders "" "" "" "" "" -1 (map) -1) (map)))
+
+  ;; Split s on LF bytes from i into a reversed list of pieces.
+  (def- split-lf-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (cons (sub s start n) acc))
+      ((fx= (byte s i) 10) (split-lf-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+      (t (split-lf-loop s (fx+ i 1) start n acc))))
+
+  ;; Append (name . value) pairs for each valid value piece onto acc (reversed order).
+  (def- push-hdr-values ((name str) (vals (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null vals)
+      acc
+      (push-hdr-values name (cdr vals)
+        (if (hdr-value-ok (car vals)) (cons (cons name (car vals)) acc) acc))))
+
+  ;; Convert a regular header map into lowercased HPACK (name . value) pairs: connection-specific,
+  ;; pseudo, and malformed names are dropped, set-cookie is split on LF into separate fields, and
+  ;; values containing NUL/CR/LF are dropped so handlers can never inject header lines.
+  (def map-to-header-pairs ((m (map str str)) (keys (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null keys)
+      (reverse acc)
+      (let* ((k (car keys))
+             (kl (string-downcase k))
+             (v (get m k)))
+        (cond
+          ((or (not (hdr-name-ok kl)) (fx= (byte kl 0) 58) (conn-specific-hdr-p kl)
+               (and (equal kl "te") (not (equal v "trailers"))))
+           (map-to-header-pairs m (cdr keys) acc))
+          ((equal kl "set-cookie")
+           (map-to-header-pairs m (cdr keys) (push-hdr-values kl (reverse (split-lf-loop v 0 0 (len v) nil)) acc)))
+          (t
+           (map-to-header-pairs m (cdr keys) (push-hdr-values kl (list v) acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Writer Send-Window Bookkeeping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Remove all pending outbound DATA entries belonging to stream sid.
+  (def drop-pending-stream ((xs (list H2PendingData)) (sid i64) (acc (list H2PendingData))) -> (list H2PendingData)
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (if (fx= (h2pendingdata-sid p) sid)
+          (drop-pending-stream (cdr xs) sid acc)
+          (drop-pending-stream (cdr xs) sid (cons p acc))))))
+
+  ;; Adjust every open per-stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes.
+  (def adjust-stream-wins ((swins (map i64 i64)) (ks (list i64)) (delta i64)) -> (map i64 i64)
+    (if (null ks)
+      swins
+      (let ((sid (car ks)))
+        (adjust-stream-wins (put swins sid (fx+ (get swins sid) delta)) (cdr ks) delta))))
+
+  ;; Return t when any stream send window exceeds the 2^31 - 1 maximum (RFC 9113 Section 6.9.2).
+  (def stream-wins-overflow-p ((swins (map i64 i64)) (ks (list i64))) -> bool
+    (cond
+      ((null ks) nil)
+      ((fx> (get swins (car ks)) 2147483647) t)
+      (t (stream-wins-overflow-p swins (cdr ks)))))
+
+  ;; Reply to an optional shutdown waiter.
+  (def writer-ack ((reply-to (? (pid H2WriterAck)))) -> bool !actors
+    (if (not (null reply-to))
+      (send reply-to (H2WDone (self)))
+      nil)
+    t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Frame Reader Credit & CONTINUATION Bounds
+  ;; ---------------------------------------------------------------------------
+
+  ;; Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+  ;; stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+  ;; connection; the timeout is only a last resort for a coordinator that died without one.
+  (def reader-await-credit ((credits i64)) -> i64 !actors
+    (if (fx> credits 0)
+      credits
+      (recv-match
+        ((H2RdCredit n) (fx+ credits n))
+        ((H2RdStop) -1)
+        ((:after 30000) 1))))
+
+  ;; Sum the byte lengths of a list of header block fragments.
+  (def- chunks-total-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (chunks-total-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Return t when an accumulating HEADERS+CONTINUATION block exceeds 64 frames or 256 KiB, the
+  ;; bound that stops CONTINUATION floods from growing memory without limit.
+  (def header-block-too-big ((chunks (list str))) -> bool
+    (or (fx> (len chunks) 64)
+        (fx> (chunks-total-len chunks 0) 262144)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Server Coordinator Helpers & Listener
+  ;; ---------------------------------------------------------------------------
+
+  ;; Set bit in the active-stream bit set for sid.
+  (def active-set ((act (map i64 i64)) (sid i64) (bit i64)) -> (map i64 i64)
+    (put act sid (fxor (get-or act sid 0) bit)))
+
+  ;; Clear bit for sid, dropping the entry once neither the stream nor its handler is live.
+  (def active-clear ((act (map i64 i64)) (sid i64) (bit i64)) -> (map i64 i64)
+    (if (not (has act sid))
+      act
+      (let ((nv (fxand (get act sid) (fx- 3 bit))))
+        (if (fx= nv 0) (del act sid) (put act sid nv)))))
+
+  ;; Return t when sid names a stream the client has not opened yet (or an even server-push ID).
+  (def srv-idle-p ((ss H2SrvState) (sid i64)) -> bool
+    (or (fx= (fxand sid 1) 0) (fx> sid (h2srvstate-last-sid ss))))
+
+  ;; Tell this connection's reader to exit, so a reader parked on credit never outlives its
+  ;; coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+  (def srv-wake-reader ((ss H2SrvState)) -> bool !actors
+    (send (h2srvstate-reader ss) (H2RdStop))
+    t)
+
+  ;; Send a connection error GOAWAY and end the coordinator (nil result).
+  (def srv-goaway ((ss H2SrvState) (code i64) (detail str)) -> (? H2SrvState) !actors
+    (send (h2srvstate-writer ss) (H2WGoAwayAndClose (h2srvstate-last-sid ss) code detail nil))
+    (srv-wake-reader ss)
+    nil)
+
+  ;; Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
+  (def srv-drop-stream ((ss H2SrvState) (sid i64)) -> H2SrvState
+    (let ((streams (h2srvstate-streams ss)))
+      (if (not (has streams sid))
+        ss
+        (h2srvstate-with-streams
+          (h2srvstate-with-buffered ss
+            (fx-max 0 (fx- (h2srvstate-buffered ss) (h2srvstream-recv-bytes (get streams sid)))))
+          (del streams sid)))))
+
+  ;; Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+  ;; peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+  ;; flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+  (def- srv-linger-drain ((ss H2SrvState) (deadline-ns i64)) -> bool (!io !actors)
+    (let ((rem (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+      (if (fx<= rem 0)
+        t
+        (recv-match
+          ((H2SrvInFrame _f)
+           (send (h2srvstate-reader ss) (H2RdCredit 1))
+           (srv-linger-drain ss deadline-ns))
+          ((H2SrvInEof) t)
+          ((H2SrvInErr _code _detail) t)
+          ((:after rem) t)))))
+
+  ;; Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+  ;; actually receives that frame, then close. Ends the coordinator (nil result).
+  (def- srv-goaway-calm ((ss H2SrvState) (detail str)) -> (? H2SrvState) (!io !actors)
+    (send (h2srvstate-writer ss) (H2WGoAway (h2srvstate-last-sid ss) 11 detail))
+    (srv-linger-drain ss (fx+ (sys-time-ns) 300000000))
+    (send (h2srvstate-writer ss) (H2WStop nil))
+    (srv-wake-reader ss)
+    nil)
+
+  ;; Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+  ;; replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+  ;; the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+  ;; connection instead of queueing replies without bound.
+  (def- srv-ctl-reserve ((ss H2SrvState)) -> (? H2SrvState) (!io !actors)
+    (let ((nrecv (fx+ (h2srvstate-ctl-recv ss) 1)))
+      (if (or (fx>= (h2srvstate-ctl-pending ss) (acr-h2-max-pending-ctl))
+              (fx> nrecv (acr-h2-max-ctl-frames)))
+        (srv-goaway-calm ss "control frame flood")
+        (h2srvstate-with-ctl-recv
+          (h2srvstate-with-ctl-pending ss (fx+ (h2srvstate-ctl-pending ss) 1))
+          nrecv))))
+
+  ;; Queue one reserved control reply for the writer.
+  (def- srv-ctl-emit ((ss H2SrvState) (wire str)) -> H2SrvState !actors
+    (send (h2srvstate-writer ss) (H2WSendCtl wire))
+    ss)
+
+  ;; Reserve credit for one control reply and queue it.
+  (def srv-send-ctl ((ss H2SrvState) (wire str)) -> (? H2SrvState) (!io !actors)
+    (let ((res (srv-ctl-reserve ss)))
+      (if (null res)
+        nil
+        (srv-ctl-emit res wire))))
+
+  ;; Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+  ;; reader may run ahead of this coordinator.
+  (def srv-grant-credit ((ss H2SrvState)) -> H2SrvState !actors
+    (let ((n (fx+ (h2srvstate-rd-consumed ss) 1)))
+      (if (fx< n (reader-refill))
+        (h2srvstate-with-rd-consumed ss n)
+        (progn
+          (send (h2srvstate-reader ss) (H2RdCredit n))
+          (h2srvstate-with-rd-consumed ss 0)))))
+
+  ;; Reset stream sid with err-code and drop its receive state and open bit.
+  (def srv-reset-stream ((ss H2SrvState) (sid i64) (err-code i64)) -> H2SrvState !actors
+    (send (h2srvstate-writer ss) (H2WCancelAndReset sid err-code))
+    (h2srvstate-with-active (srv-drop-stream ss sid)
+      (active-clear (h2srvstate-active ss) sid 1)))
+
+  ;; Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
+  (def srv-apply-writer-ev ((ss H2SrvState) (sid i64) (kind i64)) -> H2SrvState !actors
+    (let ((ss1 (h2srvstate-with-active ss (active-clear (h2srvstate-active ss) sid 1))))
+      (if (fx= kind 1) (srv-drop-stream ss1 sid) ss1)))
+
+  ;; At the concurrency limit, absorb already-sent writer/handler completion events for up to ms so
+  ;; a stream whose END_STREAM was just written is not miscounted (the peer may legally reuse its slot).
+  (def srv-await-slot ((ss H2SrvState) (ms i64)) -> H2SrvState !actors
+    (if (or (fx< (len (h2srvstate-active ss)) (h2srvstate-max-streams ss)) (fx<= ms 0))
+      ss
+      (recv-match
+        ((H2SrvWriterEv sid kind) (srv-await-slot (srv-apply-writer-ev ss sid kind) ms))
+        ((H2SrvHandlerDone sid)
+         (srv-await-slot (h2srvstate-with-active ss (active-clear (h2srvstate-active ss) sid 2)) ms))
+        ((:after ms) ss))))
+
+  ;; Clear any pending CONTINUATION accumulation.
+  (def srv-clear-cont ((ss H2SrvState)) -> H2SrvState
+    (h2srvstate-with-cont-es (h2srvstate-with-cont-chunks (h2srvstate-with-cont-sid ss 0) nil) nil))
+
+  ;; Handle a non-ACK SETTINGS frame from the client.
+  (def srv-on-settings ((ss H2SrvState) (payload str)) -> (? H2SrvState) (!io !actors)
+    (let ((sv (parse-settings-loop payload 0 (len payload)
+                (make-h2settingsvals t 0 (h2srvstate-peer-hdr-tbl ss) (h2srvstate-peer-init-win ss)
+                  (h2srvstate-peer-max-frame ss) 0))))
+      (if (not (h2settingsvals-ok sv))
+        (srv-goaway ss (h2settingsvals-err-code sv) "invalid SETTINGS")
+        (let ((acked (srv-ctl-reserve ss)))
+          (if (null acked)
+            nil
+            (let ((writer (h2srvstate-writer acked)))
+              ;; RFC 9113 Section 6.5: the ACK states these settings are in force, so hand them to the
+              ;; writer first. A window overflow then answers GOAWAY(FLOW_CONTROL_ERROR) with no ACK.
+              (send writer (H2WPeerSettings (h2settingsvals-max-frame sv) (h2settingsvals-init-win sv)
+                             (h2settingsvals-hdr-tbl sv)))
+              (srv-ctl-emit acked (acr-h2-frame-settings-ack))
+              (h2srvstate-with-got-settings
+                (h2srvstate-with-peer-hdr-tbl
+                  (h2srvstate-with-peer-init-win
+                    (h2srvstate-with-peer-max-frame acked (h2settingsvals-max-frame sv))
+                    (h2settingsvals-init-win sv))
+                  (h2settingsvals-hdr-tbl sv))
+                t)))))))
+
+  ;; Notify all active server connection coordinators to stop gracefully.
+  (def stop-all-srv-conns ((conns (list (pid H2SrvCoordMsg)))) -> bool !actors
+    (if (null conns)
+      t
+      (progn
+        (send (car conns) (H2SrvStopConn))
+        (stop-all-srv-conns (cdr conns)))))
+
+  ;; After asking the accepter to stop, close every descriptor it still hands over until it confirms exit.
+  (def h2-srv-mgr-drain () -> bool (!io !actors)
+    (recv-match
+      ((H2MgrAccept cfd)
+       (net/acr-tcp-close cfd)
+       (h2-srv-mgr-drain))
+      ((H2MgrAccepterDone) t)
+      ((:after 5000) nil)))
+
+  ;; TCP accept loop forwarding accepted fds to the manager; the stop request is checked before every
+  ;; accept, and the manager is told when the loop has exited.
+  (def h2-accept-loop ((lfd i64) (mgr (pid H2SrvMgrMsg))) -> sym (!io !actors)
+    (recv-match
+      ((H2AcceptStop)
+       (send mgr (H2MgrAccepterDone))
+       'stopped)
+      ((:after 0)
+       (let ((cfd (net/acr-tcp-accept-opt lfd 200)))
+         (if (not (null cfd)) (send mgr (H2MgrAccept cfd)) nil)
+         (h2-accept-loop lfd mgr))))))

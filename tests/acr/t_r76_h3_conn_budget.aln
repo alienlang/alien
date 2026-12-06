@@ -1,0 +1,154 @@
+;;; tests/acr/t_r76_h3_conn_budget.aln -- Regression: HTTP/3 per-connection request-body budget (Opus-Rev1 R76)
+;;; Built with --acr --strict-types --lib-dir lib. Each request stream buffered its frames until FIN or 16 MiB,
+;;; and QUIC keeps granting credit while the reader consumes into that buffer, so one connection could pin up
+;;; to 100 streams x 16 MiB (one client dribbling unfinished uploads on 100 streams drove a server from 35 MB to
+;;; 340 MB peak RSS on a loaded host, bounded only by throughput and the 30 s request deadline) where acr_h2
+;;; caps a connection at 16 MiB. acr-h3-start now holds at most 16 MiB of unfinished bodies per connection and
+;;; acr-h3-start-opts takes the cap; this test uses 256 KiB so it needs only a few MiB of loopback QUIC. Checks:
+;;;   1. 8 concurrent unfinished 128 KiB uploads (1 MiB, over the cap plus the free 64 KiB per stream) get at
+;;;      least one stream refused with a reset while others stay open;
+;;;   2. after FIN every upload that was not refused is answered 200 with its exact body length, and the refused
+;;;      streams are drained to their FIN;
+;;;   3. the budget is released by finished and refused streams alike: a 192 KiB upload (128 KiB reserved past
+;;;      its free 64 KiB) is served;
+;;;   4. the cap also bounds a single request: a lone 512 KiB upload is refused, and a small GET still works;
+;;;   5. acr-h3-start keeps the 16 MiB default: a 2 MiB upload is served.
+
+(import acr_quic :as q)
+(import acr_h3 :as h3)
+
+;; Abort the test with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r76_h3_conn_budget FAIL: " label))))
+
+;; Return the value of an optional the test requires, aborting with label when it is nil.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "t_r76_h3_conn_budget FAIL: " label)) value))
+
+;; Answer every request with its body length so the client can verify the whole upload arrived.
+(def- handle ((r h3/H3Request)) -> h3/H3Response
+  (h3/make-h3response 200 nil (str (len (h3/h3request-body r)))))
+
+;; Double s until it holds at least n bytes, then cut it to exactly n.
+(def- grow-to ((s str) (n i64)) -> str (if (fx>= (len s) n) (sub s 0 n) (grow-to (cat s s) n)))
+
+;; HEADERS frame of a request with method to path on the test authority.
+(def- req-headers ((method str) (path str)) -> str
+  (h3/h3-encode-frame
+    (h3/H3Headers (h3/qpack-encode-field-section
+                    (list (cons ":method" method) (cons ":scheme" "https") (cons ":authority" "t76")
+                          (cons ":path" path))))))
+
+;; Open n request streams and queue a POST HEADERS frame plus one DATA frame of body on each (FIN when fin).
+(def- start-uploads ((c q/QuicConn) (n i64) (body str) (fin bool) (acc (list i64))) -> (list i64) (!io !actors)
+  (if (fx= n 0) (reverse acc)
+    (let ((sid (q/quic-open-stream c t)))
+      (check "open request stream" (fx>= sid 0))
+      (check "queue upload" (q/quic-stream-send c sid (cat (req-headers "POST" "/up") (h3/h3-encode-frame (h3/H3Data body)))
+                              fin))
+      (start-uploads c (fx- n 1) body fin (cons sid acc)))))
+
+;; Return t when the peer reset stream sid (a refused request); polls without waiting.
+(def- reset-p ((c q/QuicConn) (sid i64)) -> bool (!io !actors)
+  (null (q/quic-stream-recv c sid 0)))
+
+;; Collect the streams of sids the peer has reset.
+(def- reset-streams ((c q/QuicConn) (sids (list i64)) (acc (list i64))) -> (list i64) (!io !actors)
+  (cond
+    ((null sids) acc)
+    ((reset-p c (car sids)) (reset-streams c (cdr sids) (cons (car sids) acc)))
+    (t (reset-streams c (cdr sids) acc))))
+
+;; Poll until some stream of sids is reset (returning those streams) or the deadline passes (nil).
+(def- await-refusal ((c q/QuicConn) (sids (list i64)) (deadline i64)) -> (list i64) (!io !actors)
+  (let ((gone (reset-streams c sids nil)))
+    (cond
+      ((not (null gone)) gone)
+      ((fx>= (sys-time-ns) deadline) nil)
+      (t (progn (recv-match ((:after 100) t)) (await-refusal c sids deadline))))))
+
+;; Return xs without the members of drop.
+(def- without ((xs (list i64)) (drop (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse acc))
+    ((member (car xs) drop) (without (cdr xs) drop acc))
+    (t (without (cdr xs) drop (cons (car xs) acc)))))
+
+;; Queue FIN on every stream.
+(def- finish-all ((c q/QuicConn) (sids (list i64))) -> bool (!io !actors)
+  (if (null sids) t
+    (progn (q/quic-stream-send c (car sids) "" t) (finish-all c (cdr sids)))))
+
+;; Read one response to FIN within deadline-ns; nil on reset or timeout.
+(def- read-reply ((c q/QuicConn) (sid i64) (acc (list str)) (deadline i64)) -> (? str) (!io !actors)
+  (if (fx>= (sys-time-ns) deadline) nil
+    (let ((r (q/quic-stream-recv c sid 1000)))
+      (cond
+        ((null r) nil)
+        ((cdr r) (bytes-concat (reverse (cons (car r) acc))))
+        (t (read-reply c sid (cons (car r) acc) deadline))))))
+
+;; Count streams answered 200 with body equal to want (a reset or timeout counts as refused).
+(def- count-ok ((c q/QuicConn) (sids (list i64)) (want str) (deadline i64) (acc i64)) -> i64 (!io !actors)
+  (if (null sids) acc
+    (let* ((wire (read-reply c (car sids) nil deadline))
+           (resp (if (null wire) nil (h3/h3-parse-response wire nil)))
+           (ok (and (not (null resp)) (fx= (h3/h3response-status resp) 200) (equal (h3/h3response-body resp) want))))
+      (count-ok c (cdr sids) want deadline (if ok (fx+ acc 1) acc)))))
+
+;; Queue a small GET on a new stream and return its id.
+(def- start-get ((c q/QuicConn)) -> i64 (!io !actors)
+  (let ((sid (q/quic-open-stream c t)))
+    (check "open GET stream" (fx>= sid 0))
+    (check "queue GET" (q/quic-stream-send c sid (req-headers "GET" "/small") t))
+    sid))
+
+;; Deadline n seconds from now.
+(def- secs ((n i64)) -> i64 !io (fx+ (sys-time-ns) (fx* n 1000000000)))
+
+;; Phases 1-4 against a server with a 256 KiB budget, on one pinned QUIC connection.
+(def- run-small-cap ((port i64) (pub str)) -> str (!io !actors !fs-ro)
+  (let* ((c (need "connect" (q/quic-connect "127.0.0.1" port (q/quic-client-config pub "h3") 10000)))
+         (k128 (grow-to "x" 131072))
+         (t0 (sys-time-ns))
+         (sids (start-uploads c 8 k128 nil nil))
+         (refused (await-refusal c sids (secs 20)))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_c1 (check (cat "phase 1: an unfinished upload past the connection budget is refused ("
+                          (str (len refused)) " refused after " (str ms) " ms)")
+                (not (null refused))))
+         (open (without sids (reset-streams c sids nil) nil))
+         (_fin (finish-all c sids))
+         (served (count-ok c open (str (len k128)) (secs 30) 0))
+         (_c2 (check (cat "phase 2: every unrefused upload answered after FIN (" (str served) " of " (str (len open)) ")")
+                (and (fx= served (len open)) (fx>= served 2))))
+         (k192 (grow-to "x" 196608))
+         (ok3 (count-ok c (start-uploads c 1 k192 t nil) (str (len k192)) (secs 30) 0))
+         (_c3 (check "phase 3: budget released after refused and finished streams (192 KiB upload served)" (fx= ok3 1)))
+         (big (start-uploads c 1 (grow-to "x" 524288) t nil))
+         (_c4 (check "phase 4: a lone upload past the cap is refused" (fx= (count-ok c big "524288" (secs 30) 0) 0)))
+         (small (count-ok c (list (start-get c)) "0" (secs 20) 0)))
+    (check "phase 4: small GET still served on the same connection" (fx= small 1))
+    (q/quic-close c 256 "done")
+    (cat "refused=" (str (len refused)) " in " (str ms) " ms, served=" (str served))))
+
+;; Phase 5: acr-h3-start keeps the 16 MiB default, so a 2 MiB upload is served.
+(def- run-default ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro !dyn)
+  (let* ((srv (need "default server bind" (h3/acr-h3-start "127.0.0.1" 0 (q/quic-server-config id "h3") handle)))
+         (c (need "connect default" (q/quic-connect "127.0.0.1" (h3/acr-h3-port srv)
+                                      (q/quic-client-config (q/quicidentity-pub id) "h3") 10000)))
+         (body (grow-to "x" 2097152))
+         (ok (count-ok c (start-uploads c 1 body t nil) (str (len body)) (secs 40) 0)))
+    (check "phase 5: default 16 MiB budget serves a 2 MiB upload" (fx= ok 1))
+    (q/quic-close c 256 "done")
+    (check "default server stop" (h3/acr-h3-stop srv))))
+
+;; Start a 256 KiB-budget HTTP/3 server on an ephemeral loopback port, run the phases and stop it.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !dyn)
+  (let* ((id (q/quic-new-identity))
+         (srv (need "server bind" (h3/acr-h3-start-opts "127.0.0.1" 0 (q/quic-server-config id "h3") handle 262144)))
+         (summary (run-small-cap (h3/acr-h3-port srv) (q/quicidentity-pub id))))
+    (check "server stop" (h3/acr-h3-stop srv))
+    (run-default id)
+    (print (cat "PASS t_r76_h3_conn_budget: " summary " default=2MiB"))
+    0))

@@ -350,6 +350,12 @@ int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
     if (am_mcache_lookup(app, k, &ow, &oh)) return AM_OK;
     if (app->mcache_count >= app->cfg.mcache_max_entries ||
         (uint32_t)k->text_len > app->cfg.mcache_pool_bytes - app->mcache_pool_used) {
+        /* Every layout round restarts from scratch and needs all of the turn's measurements at
+         * once. After one capacity flush the cache holds only this turn's entries, so a second
+         * one proves the working set exceeds the slab tier's cache: each further round would
+         * evict its own results and re-request them until AM_ERR_MEASURE_LIMIT. Fail closed. */
+        if (app->turn.mcache_evicted) return AM_ERR_OOM;
+        app->turn.mcache_evicted = true;
         am_mcache_flush(app, app->mcache_env_gen);
     }
     uint64_t hs = mk_hash(k);
@@ -1024,7 +1030,7 @@ static int lay_build_roots(Lay *L, AmVal view) {
     if (am_val_tag(view) == AM_TAG_VNODE) {
         main = view;
     } else if (am_val_get_vec(ctx, view, &el, &n)) {
-        if (n == 0U || n > 256U) return AM_ERR_INVALID;
+        if (n == 0U || n > 1U + AM_MAX_PRESENT_DEPTH) return AM_ERR_INVALID;
         main = el[0];
     } else if (view != AM_NIL) {
         return AM_ERR_INVALID;
@@ -1240,7 +1246,8 @@ int am_layout_run(AmApp *app) {
      * am_viewport_admit). Fail closed if any other path left one outside the
      * q4 size envelope, so no root origin or size can leave AMBP frame range
      * and the safe-area arithmetic below stays exact (R15 H-1). */
-    if (t->vp.w < 0 || t->vp.w > AM_Q4_COORD_MAX || t->vp.h < 0 || t->vp.h > AM_Q4_COORD_MAX ||
+    if (t->vp.scale < AM_SCALE_Q4_MIN || t->vp.scale > AM_SCALE_Q4_MAX ||
+        t->vp.w < 0 || t->vp.w > AM_Q4_COORD_MAX || t->vp.h < 0 || t->vp.h > AM_Q4_COORD_MAX ||
         t->vp.safe_top < 0 || t->vp.safe_top > AM_Q4_COORD_MAX ||
         t->vp.safe_bot < 0 || t->vp.safe_bot > AM_Q4_COORD_MAX) {
         return AM_ERR_INVALID;
@@ -1282,7 +1289,7 @@ int am_layout_run(AmApp *app) {
     if (rc != AM_OK) return rc;
     uint32_t main_count = L.th->node_count;
 
-    LRoot roots[257];
+    LRoot roots[1U + AM_MAX_PRESENT_DEPTH];
     uint32_t nr = 0;
     /* Exact in int64 (each term is an int32), then clamped into the q4 size
      * envelope, so no inset combination can overflow int32 here even if a

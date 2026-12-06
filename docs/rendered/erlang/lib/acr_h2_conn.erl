@@ -1,0 +1,897 @@
+% [Alien pure view (erlang) | 47 fns, 14 structs | 17 effectful]
+-module(acr_h2_conn).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2]).
+
+%% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
+-record(h2pendingdata, {sid, data, off, end_stream}).
+
+%% Per-stream server receive assembly state (clen is -1 when no content-length was received).
+-record(h2srvstream, {method, path, scheme, authority, headers, body_chunks, recv_bytes, clen, recv_win, recv_consumed}).
+
+%% Complete server connection coordinator state; active maps a stream ID to a bit set
+%% (1 = stream open until its response ends or it is reset, 2 = handler still running). buffered is
+%% the total request-body bytes held across live streams (bounded by buf-max), ctl-pending counts
+%% control replies handed to the writer but not yet flushed, ctl-recv counts PING/SETTINGS frames
+%% received on this connection, and rd-consumed counts frames awaiting a reader credit refill.
+-record(h2srvstate, {writer, reader, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams, buffered, buf_max, ctl_pending, ctl_recv, rd_consumed}).
+
+%% Validated RFC 9113 header block: err is "" when well-formed, status is -1 when absent,
+%% and clen is the declared content-length or -1.
+-record(h2parsedheaders, {err, method, path, scheme, authority, status, headers, clen}).
+
+%% Result of reading one full validated frame from a transport.
+-record(readframeres, {tag, frame, err_code, err_detail, rest}).
+
+%% Commands accepted by a connection's dedicated writer actor.
+%% -type h2writercmd() :: {h2wsendraw, string()} | {h2wsendctl, string()} | {h2wopenstream, integer()} | {h2wsendreq, integer(), string(), string(), string(), string(), #{string() => string()}, string()} | {h2wsendresp, integer(), integer(), #{string() => string()}, string()} | {h2wwindowupdate, integer(), integer()} | {h2wpeersettings, integer(), integer(), integer()} | {h2wcancelstream, integer()} | {h2wcancelandreset, integer(), integer()} | {h2wresetifopen, integer(), integer()} | {h2wgoaway, integer(), integer(), string()} | {h2wgoawayandclose, integer(), integer(), string(), pid() | nil} | {h2wstop, pid() | nil}.
+
+%% Synchronous completion acknowledgement from the writer actor on shutdown.
+%% -type h2writerack() :: {h2wdone, pid()}.
+
+%% Incoming frame events, writer/handler lifecycle events, and control signals for a server connection.
+%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvctlack} | {h2srvhandlerdone, integer()} | {h2srvstopconn}.
+
+%% Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
+%% so a flood cannot grow the coordinator mailbox without limit.
+%% -type h2readermsg() :: {h2rdcredit, integer()} | {h2rdstop}.
+
+%% Signal from a handler actor to its watcher that the response was handed to the writer.
+%% -type h2handlerwatchmsg() :: {h2handlerfin}.
+
+%% Messages handled by the server manager / connection tracker actor.
+%% -type h2srvmgrmsg() :: {h2mgraccept, integer()} | {h2mgraccepterdone} | {h2mgrconndone, pid()} | {h2mgrstop, pid()}.
+
+%% Reply from the server manager confirming shutdown.
+%% -type h2srvmgrreply() :: {h2mgrstopped, pid()}.
+
+%% Stop request for the server accept loop actor.
+%% -type h2acceptmsg() :: {h2acceptstop}.
+
+%% Result of reading exact byte count from a transport with leftover buffer.
+%% -type h2exactres() :: {h2exactok, string(), string()} | {h2exacteof}.
+
+% module acr_h2_conn
+
+make_h2pendingdata(Sid, Data, Off, EndStream) -> #h2pendingdata{sid = Sid, data = Data, off = Off, end_stream = EndStream}.
+h2pendingdata_p(X) -> is_record(X, h2pendingdata).
+h2pendingdata_sid(#h2pendingdata{sid = Val}) -> Val.
+h2pendingdata_with_sid(Rec, Val) -> Rec#h2pendingdata{sid = Val}.
+h2pendingdata_data(#h2pendingdata{data = Val}) -> Val.
+h2pendingdata_with_data(Rec, Val) -> Rec#h2pendingdata{data = Val}.
+h2pendingdata_off(#h2pendingdata{off = Val}) -> Val.
+h2pendingdata_with_off(Rec, Val) -> Rec#h2pendingdata{off = Val}.
+h2pendingdata_end_stream(#h2pendingdata{end_stream = Val}) -> Val.
+h2pendingdata_with_end_stream(Rec, Val) -> Rec#h2pendingdata{end_stream = Val}.
+
+make_h2srvstream(Method, Path, Scheme, Authority, Headers, BodyChunks, RecvBytes, Clen, RecvWin, RecvConsumed) -> #h2srvstream{method = Method, path = Path, scheme = Scheme, authority = Authority, headers = Headers, body_chunks = BodyChunks, recv_bytes = RecvBytes, clen = Clen, recv_win = RecvWin, recv_consumed = RecvConsumed}.
+h2srvstream_p(X) -> is_record(X, h2srvstream).
+h2srvstream_method(#h2srvstream{method = Val}) -> Val.
+h2srvstream_with_method(Rec, Val) -> Rec#h2srvstream{method = Val}.
+h2srvstream_path(#h2srvstream{path = Val}) -> Val.
+h2srvstream_with_path(Rec, Val) -> Rec#h2srvstream{path = Val}.
+h2srvstream_scheme(#h2srvstream{scheme = Val}) -> Val.
+h2srvstream_with_scheme(Rec, Val) -> Rec#h2srvstream{scheme = Val}.
+h2srvstream_authority(#h2srvstream{authority = Val}) -> Val.
+h2srvstream_with_authority(Rec, Val) -> Rec#h2srvstream{authority = Val}.
+h2srvstream_headers(#h2srvstream{headers = Val}) -> Val.
+h2srvstream_with_headers(Rec, Val) -> Rec#h2srvstream{headers = Val}.
+h2srvstream_body_chunks(#h2srvstream{body_chunks = Val}) -> Val.
+h2srvstream_with_body_chunks(Rec, Val) -> Rec#h2srvstream{body_chunks = Val}.
+h2srvstream_recv_bytes(#h2srvstream{recv_bytes = Val}) -> Val.
+h2srvstream_with_recv_bytes(Rec, Val) -> Rec#h2srvstream{recv_bytes = Val}.
+h2srvstream_clen(#h2srvstream{clen = Val}) -> Val.
+h2srvstream_with_clen(Rec, Val) -> Rec#h2srvstream{clen = Val}.
+h2srvstream_recv_win(#h2srvstream{recv_win = Val}) -> Val.
+h2srvstream_with_recv_win(Rec, Val) -> Rec#h2srvstream{recv_win = Val}.
+h2srvstream_recv_consumed(#h2srvstream{recv_consumed = Val}) -> Val.
+h2srvstream_with_recv_consumed(Rec, Val) -> Rec#h2srvstream{recv_consumed = Val}.
+
+make_h2srvstate(Writer, Reader, Hpack, Streams, Active, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, LastSid, PeerInitWin, PeerMaxFrame, PeerHdrTbl, GotSettings, MaxBody, MaxStreams, Buffered, BufMax, CtlPending, CtlRecv, RdConsumed) -> #h2srvstate{writer = Writer, reader = Reader, hpack = Hpack, streams = Streams, active = Active, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, last_sid = LastSid, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, got_settings = GotSettings, max_body = MaxBody, max_streams = MaxStreams, buffered = Buffered, buf_max = BufMax, ctl_pending = CtlPending, ctl_recv = CtlRecv, rd_consumed = RdConsumed}.
+h2srvstate_p(X) -> is_record(X, h2srvstate).
+h2srvstate_writer(#h2srvstate{writer = Val}) -> Val.
+h2srvstate_with_writer(Rec, Val) -> Rec#h2srvstate{writer = Val}.
+h2srvstate_reader(#h2srvstate{reader = Val}) -> Val.
+h2srvstate_with_reader(Rec, Val) -> Rec#h2srvstate{reader = Val}.
+h2srvstate_hpack(#h2srvstate{hpack = Val}) -> Val.
+h2srvstate_with_hpack(Rec, Val) -> Rec#h2srvstate{hpack = Val}.
+h2srvstate_streams(#h2srvstate{streams = Val}) -> Val.
+h2srvstate_with_streams(Rec, Val) -> Rec#h2srvstate{streams = Val}.
+h2srvstate_active(#h2srvstate{active = Val}) -> Val.
+h2srvstate_with_active(Rec, Val) -> Rec#h2srvstate{active = Val}.
+h2srvstate_cont_sid(#h2srvstate{cont_sid = Val}) -> Val.
+h2srvstate_with_cont_sid(Rec, Val) -> Rec#h2srvstate{cont_sid = Val}.
+h2srvstate_cont_chunks(#h2srvstate{cont_chunks = Val}) -> Val.
+h2srvstate_with_cont_chunks(Rec, Val) -> Rec#h2srvstate{cont_chunks = Val}.
+h2srvstate_cont_es(#h2srvstate{cont_es = Val}) -> Val.
+h2srvstate_with_cont_es(Rec, Val) -> Rec#h2srvstate{cont_es = Val}.
+h2srvstate_conn_win(#h2srvstate{conn_win = Val}) -> Val.
+h2srvstate_with_conn_win(Rec, Val) -> Rec#h2srvstate{conn_win = Val}.
+h2srvstate_conn_consumed(#h2srvstate{conn_consumed = Val}) -> Val.
+h2srvstate_with_conn_consumed(Rec, Val) -> Rec#h2srvstate{conn_consumed = Val}.
+h2srvstate_last_sid(#h2srvstate{last_sid = Val}) -> Val.
+h2srvstate_with_last_sid(Rec, Val) -> Rec#h2srvstate{last_sid = Val}.
+h2srvstate_peer_init_win(#h2srvstate{peer_init_win = Val}) -> Val.
+h2srvstate_with_peer_init_win(Rec, Val) -> Rec#h2srvstate{peer_init_win = Val}.
+h2srvstate_peer_max_frame(#h2srvstate{peer_max_frame = Val}) -> Val.
+h2srvstate_with_peer_max_frame(Rec, Val) -> Rec#h2srvstate{peer_max_frame = Val}.
+h2srvstate_peer_hdr_tbl(#h2srvstate{peer_hdr_tbl = Val}) -> Val.
+h2srvstate_with_peer_hdr_tbl(Rec, Val) -> Rec#h2srvstate{peer_hdr_tbl = Val}.
+h2srvstate_got_settings(#h2srvstate{got_settings = Val}) -> Val.
+h2srvstate_with_got_settings(Rec, Val) -> Rec#h2srvstate{got_settings = Val}.
+h2srvstate_max_body(#h2srvstate{max_body = Val}) -> Val.
+h2srvstate_with_max_body(Rec, Val) -> Rec#h2srvstate{max_body = Val}.
+h2srvstate_max_streams(#h2srvstate{max_streams = Val}) -> Val.
+h2srvstate_with_max_streams(Rec, Val) -> Rec#h2srvstate{max_streams = Val}.
+h2srvstate_buffered(#h2srvstate{buffered = Val}) -> Val.
+h2srvstate_with_buffered(Rec, Val) -> Rec#h2srvstate{buffered = Val}.
+h2srvstate_buf_max(#h2srvstate{buf_max = Val}) -> Val.
+h2srvstate_with_buf_max(Rec, Val) -> Rec#h2srvstate{buf_max = Val}.
+h2srvstate_ctl_pending(#h2srvstate{ctl_pending = Val}) -> Val.
+h2srvstate_with_ctl_pending(Rec, Val) -> Rec#h2srvstate{ctl_pending = Val}.
+h2srvstate_ctl_recv(#h2srvstate{ctl_recv = Val}) -> Val.
+h2srvstate_with_ctl_recv(Rec, Val) -> Rec#h2srvstate{ctl_recv = Val}.
+h2srvstate_rd_consumed(#h2srvstate{rd_consumed = Val}) -> Val.
+h2srvstate_with_rd_consumed(Rec, Val) -> Rec#h2srvstate{rd_consumed = Val}.
+
+make_h2parsedheaders(Err, Method, Path, Scheme, Authority, Status, Headers, Clen) -> #h2parsedheaders{err = Err, method = Method, path = Path, scheme = Scheme, authority = Authority, status = Status, headers = Headers, clen = Clen}.
+h2parsedheaders_p(X) -> is_record(X, h2parsedheaders).
+h2parsedheaders_err(#h2parsedheaders{err = Val}) -> Val.
+h2parsedheaders_with_err(Rec, Val) -> Rec#h2parsedheaders{err = Val}.
+h2parsedheaders_method(#h2parsedheaders{method = Val}) -> Val.
+h2parsedheaders_with_method(Rec, Val) -> Rec#h2parsedheaders{method = Val}.
+h2parsedheaders_path(#h2parsedheaders{path = Val}) -> Val.
+h2parsedheaders_with_path(Rec, Val) -> Rec#h2parsedheaders{path = Val}.
+h2parsedheaders_scheme(#h2parsedheaders{scheme = Val}) -> Val.
+h2parsedheaders_with_scheme(Rec, Val) -> Rec#h2parsedheaders{scheme = Val}.
+h2parsedheaders_authority(#h2parsedheaders{authority = Val}) -> Val.
+h2parsedheaders_with_authority(Rec, Val) -> Rec#h2parsedheaders{authority = Val}.
+h2parsedheaders_status(#h2parsedheaders{status = Val}) -> Val.
+h2parsedheaders_with_status(Rec, Val) -> Rec#h2parsedheaders{status = Val}.
+h2parsedheaders_headers(#h2parsedheaders{headers = Val}) -> Val.
+h2parsedheaders_with_headers(Rec, Val) -> Rec#h2parsedheaders{headers = Val}.
+h2parsedheaders_clen(#h2parsedheaders{clen = Val}) -> Val.
+h2parsedheaders_with_clen(Rec, Val) -> Rec#h2parsedheaders{clen = Val}.
+
+make_readframeres(Tag, Frame, ErrCode, ErrDetail, Rest) -> #readframeres{tag = Tag, frame = Frame, err_code = ErrCode, err_detail = ErrDetail, rest = Rest}.
+readframeres_p(X) -> is_record(X, readframeres).
+readframeres_tag(#readframeres{tag = Val}) -> Val.
+readframeres_with_tag(Rec, Val) -> Rec#readframeres{tag = Val}.
+readframeres_frame(#readframeres{frame = Val}) -> Val.
+readframeres_with_frame(Rec, Val) -> Rec#readframeres{frame = Val}.
+readframeres_err_code(#readframeres{err_code = Val}) -> Val.
+readframeres_with_err_code(Rec, Val) -> Rec#readframeres{err_code = Val}.
+readframeres_err_detail(#readframeres{err_detail = Val}) -> Val.
+readframeres_with_err_detail(Rec, Val) -> Rec#readframeres{err_detail = Val}.
+readframeres_rest(#readframeres{rest = Val}) -> Val.
+readframeres_with_rest(Rec, Val) -> Rec#readframeres{rest = Val}.
+
+%% Frames a coordinator consumes before granting the reader another batch of credit.
+% -spec reader_refill() -> integer().
+reader_refill() ->
+    32.
+
+%% Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+% local
+% -spec hdr_name_ok_loop(string(), integer(), integer()) -> boolean().
+hdr_name_ok_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case ((C =< 32) orelse (C >= 127) orelse ((C >= 65) andalso (C =< 90)) orelse (C =:= 58)) of
+                true -> nil;
+                false -> hdr_name_ok_loop(S, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix.
+% local
+% -spec hdr_name_ok(string()) -> boolean().
+hdr_name_ok(Name) ->
+    N = al_len(Name),
+    case (N =:= 0) of
+        true -> nil;
+        false -> case (al_at(Name, 0) =:= 58) of
+            true -> case (N > 1) of true -> hdr_name_ok_loop(Name, 1, N); false -> nil end;
+            false -> hdr_name_ok_loop(Name, 0, N)
+        end
+    end.
+
+%% Check field-value bytes from i for NUL, CR, or LF.
+% local
+% -spec hdr_value_ok_loop(string(), integer(), integer()) -> boolean().
+hdr_value_ok_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 0) orelse (C =:= 10) orelse (C =:= 13)) of
+                true -> nil;
+                false -> hdr_value_ok_loop(S, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Return t for space or horizontal tab.
+% local
+% -spec hdr_ws_p(integer()) -> boolean().
+hdr_ws_p(C) ->
+    ((C =:= 32) orelse (C =:= 9)).
+
+%% Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+% local
+% -spec hdr_value_ok(string()) -> boolean().
+hdr_value_ok(V) ->
+    N = al_len(V),
+    case (N =:= 0) of
+        true -> true;
+        false ->
+            case (not al_truthy(hdr_ws_p(al_at(V, 0)))) of
+                true ->
+                    case (not al_truthy(hdr_ws_p(al_at(V, al_wrap((N - 1)))))) of
+                        true ->
+                            hdr_value_ok_loop(V, 0, N);
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Return t for connection-specific fields that RFC 9113 Section 8.2.2 forbids in HTTP/2.
+% local
+% -spec conn_specific_hdr_p(string()) -> boolean().
+conn_specific_hdr_p(K) ->
+    ((K =:= "connection") orelse
+        (K =:= "transfer-encoding") orelse
+        (K =:= "keep-alive") orelse
+        (K =:= "proxy-connection") orelse
+        (K =:= "upgrade")).
+
+%% Parse a 3-digit :status value into 100..599, or -1 when malformed.
+% local
+% -spec parse_status(string()) -> integer().
+parse_status(V) ->
+    case (not (al_len(V) =:= 3)) of
+        true -> -1;
+        false ->
+            N = parse_dec(V),
+            case ((N >= 100) andalso (N =< 599)) of
+                true -> N;
+                false -> -1
+            end
+    end.
+
+%% Separator for a repeated regular field: cookie joins with "; " (RFC 9113 Section 8.2.3), set-cookie
+%% joins with LF (never valid inside a value, so the split is lossless), and others join with ", ".
+% local
+% -spec hdr_join_sep(string()) -> string().
+hdr_join_sep(K) ->
+    case (K =:= "cookie") of
+        true -> "; ";
+        false -> case (K =:= "set-cookie") of
+            true -> "\n";
+            false -> ", "
+        end
+    end.
+
+%% Record one regular field value, newest first, so repeated fields are joined once (linear time).
+% local
+% -spec hdr_frag_add(#{string() => list(string())}, string(), string()) -> #{string() => list(string())}.
+hdr_frag_add(Frags, K, V) ->
+    al_put(Frags, K, al_cons(V, case maps:is_key(K, Frags) of
+    true -> maps:get(K, Frags, nil);
+    false -> nil
+end)).
+
+%% Join each field's collected values once with its separator into the regular header map.
+% local
+% -spec hdr_join_frags(#{string() => list(string())}, list(string()), #{string() => string()}) -> #{string() => string()}.
+hdr_join_frags(Frags, Keys, Hdrs) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Hdrs;
+        false ->
+            K = al_car(Keys),
+            hdr_join_frags(
+                Frags,
+                al_cdr(Keys),
+                al_put(Hdrs, K, string_join(lists:reverse(maps:get(K, Frags, nil)), hdr_join_sep(K)))
+            )
+    end.
+
+%% Return ph marked malformed with detail.
+% local
+% -spec ph_fail(h2parsedheaders(), string()) -> h2parsedheaders().
+ph_fail(Ph, Detail) ->
+    h2parsedheaders_with_err(Ph, Detail).
+
+%% Record one request pseudo-header, rejecting unknown names (mode 0 only).
+% local
+% -spec ph_set_req_pseudo(h2parsedheaders(), string(), string()) -> h2parsedheaders().
+ph_set_req_pseudo(Ph, K, V) ->
+    case (K =:= ":method") of
+        true -> h2parsedheaders_with_method(Ph, V);
+        false -> case (K =:= ":path") of
+            true -> h2parsedheaders_with_path(Ph, V);
+            false -> case (K =:= ":scheme") of
+                true -> h2parsedheaders_with_scheme(Ph, V);
+                false -> case (K =:= ":authority") of
+                    true -> h2parsedheaders_with_authority(Ph, V);
+                    false -> ph_fail(Ph, ("unknown request pseudo-header " ++ K))
+                end
+            end
+        end
+    end.
+
+%% Record one content-length field, rejecting malformed or conflicting duplicates.
+% local
+% -spec ph_add_clen(h2parsedheaders(), string()) -> h2parsedheaders().
+ph_add_clen(Ph, V) ->
+    N = parse_dec(V),
+    Old = h2parsedheaders_clen(Ph),
+    case (N < 0) of
+        true -> ph_fail(Ph, "invalid content-length");
+        false -> case ((Old >= 0) andalso (not (Old =:= N))) of
+            true -> ph_fail(Ph, "conflicting content-length");
+            false -> case (Old >= 0) of
+                true -> Ph;
+                false -> h2parsedheaders_with_headers(
+                    h2parsedheaders_with_clen(Ph, N),
+                    al_put(h2parsedheaders_headers(Ph), "content-length", V)
+                )
+            end
+        end
+    end.
+
+%% Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
+% local
+% -spec parse_hdr_loop(list({string(), string()}), integer(), boolean(), #{string() => boolean()}, h2parsedheaders(), #{string() => list(string())}) -> h2parsedheaders().
+parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph, Frags) ->
+    case (not (h2parsedheaders_err(Ph) =:= "")) of
+        true -> Ph;
+        false -> case (Pairs =:= nil orelse Pairs =:= []) of
+            true -> finish_parsed_headers(
+                h2parsedheaders_with_headers(
+                    Ph,
+                    hdr_join_frags(Frags, maps:keys(Frags), h2parsedheaders_headers(Ph))
+                ),
+                Mode,
+                Seen
+            );
+            false -> K = al_car(al_car(Pairs)),
+            V = al_cdr(al_car(Pairs)),
+            Rest = al_cdr(Pairs),
+            case (not al_truthy(hdr_name_ok(K))) of
+                true -> ph_fail(Ph, "invalid header field name");
+                false -> case (not al_truthy(hdr_value_ok(V))) of
+                    true -> ph_fail(Ph, ("invalid header field value for " ++ K));
+                    false -> case (al_at(K, 0) =:= 58) of
+                        true -> case al_truthy(SeenReg) of
+                            true -> ph_fail(Ph, "pseudo-header after regular header");
+                            false -> case (Mode =:= 2) of
+                                true -> ph_fail(Ph, "pseudo-header in trailers");
+                                false -> case maps:is_key(K, Seen) of
+                                    true -> ph_fail(Ph, ("duplicate pseudo-header " ++ K));
+                                    false -> case (Mode =:= 1) of
+                                        true -> case (K =:= ":status") of
+                                            true ->
+                                                parse_hdr_loop(
+                                                    Rest,
+                                                    Mode,
+                                                    nil,
+                                                    al_put(Seen, K, true),
+                                                    h2parsedheaders_with_status(Ph, parse_status(V)),
+                                                    Frags
+                                                );
+                                            false -> ph_fail(Ph, ("unknown response pseudo-header " ++ K))
+                                        end;
+                                        false -> parse_hdr_loop(Rest, Mode, nil, al_put(Seen, K, true), ph_set_req_pseudo(Ph, K, V), Frags)
+                                    end
+                                end
+                            end
+                        end;
+                        false -> case al_truthy(conn_specific_hdr_p(K)) of
+                            true -> ph_fail(Ph, ("connection-specific header " ++ K));
+                            false -> case ((K =:= "te") andalso (not (V =:= "trailers"))) of
+                                true -> ph_fail(Ph, "TE other than trailers");
+                                false -> case (K =:= "content-length") of
+                                    true -> parse_hdr_loop(Rest, Mode, true, Seen, ph_add_clen(Ph, V), Frags);
+                                    false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Apply the required pseudo-header rules once all fields of a block were validated, joining any
+%% repeated field exactly once.
+% local
+% -spec finish_parsed_headers(h2parsedheaders(), integer(), #{string() => boolean()}) -> h2parsedheaders().
+finish_parsed_headers(Ph, Mode, Seen) ->
+    Method = h2parsedheaders_method(Ph),
+    case (Mode =:= 1) of
+        true -> case (h2parsedheaders_status(Ph) < 100) of
+            true -> ph_fail(Ph, "missing or invalid :status");
+            false -> Ph
+        end;
+        false -> case (Mode =:= 2) of
+            true -> Ph;
+            false -> case ((not maps:is_key(":method", Seen)) orelse (al_len(Method) =:= 0)) of
+                true -> ph_fail(Ph, "missing :method");
+                false -> case (Method =:= "CONNECT") of
+                    true -> case (maps:is_key(":scheme", Seen) orelse
+                        maps:is_key(":path", Seen) orelse
+                        (al_len(h2parsedheaders_authority(Ph)) =:= 0)) of
+                        true -> ph_fail(Ph, "malformed CONNECT request");
+                        false -> Ph
+                    end;
+                    false -> case ((not maps:is_key(":scheme", Seen)) orelse (not maps:is_key(":path", Seen))) of
+                        true -> ph_fail(Ph, "missing :scheme or :path");
+                        false -> case ((al_len(h2parsedheaders_path(Ph)) =:= 0) orelse (al_len(h2parsedheaders_scheme(Ph)) =:= 0)) of
+                            true -> ph_fail(Ph, "empty :path or :scheme");
+                            false -> Ph
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
+% -spec parse_header_block(list({string(), string()}), integer()) -> h2parsedheaders().
+parse_header_block(Pairs, Mode) ->
+    parse_hdr_loop(Pairs, Mode, nil, #{}, make_h2parsedheaders("", "", "", "", "", -1, #{}, -1), #{}).
+
+%% Split s on LF bytes from i into a reversed list of pieces.
+% local
+% -spec split_lf_loop(string(), integer(), integer(), integer(), list(string())) -> list(string()).
+split_lf_loop(S, I, Start, N, Acc) ->
+    case (I >= N) of
+        true -> al_cons(al_sub(S, Start, N), Acc);
+        false -> case (al_at(S, I) =:= 10) of
+            true -> split_lf_loop(S, al_wrap((I + 1)), al_wrap((I + 1)), N, al_cons(al_sub(S, Start, I), Acc));
+            false -> split_lf_loop(S, al_wrap((I + 1)), Start, N, Acc)
+        end
+    end.
+
+%% Append (name . value) pairs for each valid value piece onto acc (reversed order).
+% local
+% -spec push_hdr_values(string(), list(string()), list({string(), string()})) -> list({string(), string()}).
+push_hdr_values(Name, Vals, Acc) ->
+    case (Vals =:= nil orelse Vals =:= []) of
+        true -> Acc;
+        false ->
+            push_hdr_values(
+                Name,
+                al_cdr(Vals),
+                case al_truthy(hdr_value_ok(al_car(Vals))) of
+                    true -> al_cons(al_cons(Name, al_car(Vals)), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Convert a regular header map into lowercased HPACK (name . value) pairs: connection-specific,
+%% pseudo, and malformed names are dropped, set-cookie is split on LF into separate fields, and
+%% values containing NUL/CR/LF are dropped so handlers can never inject header lines.
+% -spec map_to_header_pairs(#{string() => string()}, list(string()), list({string(), string()})) -> list({string(), string()}).
+map_to_header_pairs(M, Keys, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            K = al_car(Keys),
+            Kl = string:lowercase(K),
+            V = maps:get(K, M, nil),
+            case ((not al_truthy(hdr_name_ok(Kl))) orelse
+                (al_at(Kl, 0) =:= 58) orelse
+                al_truthy(conn_specific_hdr_p(Kl)) orelse
+                ((Kl =:= "te") andalso (not (V =:= "trailers")))) of
+                true -> map_to_header_pairs(M, al_cdr(Keys), Acc);
+                false -> case (Kl =:= "set-cookie") of
+                    true -> map_to_header_pairs(
+                        M,
+                        al_cdr(Keys),
+                        push_hdr_values(Kl, lists:reverse(split_lf_loop(V, 0, 0, al_len(V), nil)), Acc)
+                    );
+                    false -> map_to_header_pairs(M, al_cdr(Keys), push_hdr_values(Kl, [V], Acc))
+                end
+            end
+    end.
+
+%% Remove all pending outbound DATA entries belonging to stream sid.
+% -spec drop_pending_stream(list(h2pendingdata()), integer(), list(h2pendingdata())) -> list(h2pendingdata()).
+drop_pending_stream(Xs, Sid, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Xs),
+            case (h2pendingdata_sid(P) =:= Sid) of
+                true -> drop_pending_stream(al_cdr(Xs), Sid, Acc);
+                false -> drop_pending_stream(al_cdr(Xs), Sid, al_cons(P, Acc))
+            end
+    end.
+
+%% Adjust every open per-stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes.
+% -spec adjust_stream_wins(#{integer() => integer()}, list(integer()), integer()) -> #{integer() => integer()}.
+adjust_stream_wins(Swins, Ks, Delta) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Swins;
+        false ->
+            Sid = al_car(Ks),
+            adjust_stream_wins(
+                al_put(Swins, Sid, al_wrap((maps:get(Sid, Swins, nil) + Delta))),
+                al_cdr(Ks),
+                Delta
+            )
+    end.
+
+%% Return t when any stream send window exceeds the 2^31 - 1 maximum (RFC 9113 Section 6.9.2).
+% -spec stream_wins_overflow_p(#{integer() => integer()}, list(integer())) -> boolean().
+stream_wins_overflow_p(Swins, Ks) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case (maps:get(al_car(Ks), Swins, nil) > 2147483647) of
+            true -> true;
+            false -> stream_wins_overflow_p(Swins, al_cdr(Ks))
+        end
+    end.
+
+%% Reply to an optional shutdown waiter.
+% !caps: !actors
+% -spec writer_ack(pid() | nil) -> boolean().
+writer_ack(ReplyTo) ->
+    case (not (ReplyTo =:= nil orelse ReplyTo =:= [])) of
+        true -> (ReplyTo ! {h2wdone, self()});
+        false -> nil
+    end,
+    true.
+
+%% Block until the coordinator grants more read credit, returning -1 once it tells this reader to
+%% stop. Every coordinator exit path sends that stop, so a parked reader never outlives its
+%% connection; the timeout is only a last resort for a coordinator that died without one.
+% !caps: !actors
+% -spec reader_await_credit(integer()) -> integer().
+reader_await_credit(Credits) ->
+    case (Credits > 0) of
+        true -> Credits;
+        false ->
+            receive
+                {h2rdcredit, N} -> al_wrap((Credits + N));
+                {h2rdstop} -> -1
+            after 30000 ->
+                1
+            end
+    end.
+
+%% Sum the byte lengths of a list of header block fragments.
+% local
+% -spec chunks_total_len(list(string()), integer()) -> integer().
+chunks_total_len(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> chunks_total_len(al_cdr(Xs), al_wrap((Acc + al_len(al_car(Xs)))))
+    end.
+
+%% Return t when an accumulating HEADERS+CONTINUATION block exceeds 64 frames or 256 KiB, the
+%% bound that stops CONTINUATION floods from growing memory without limit.
+% -spec header_block_too_big(list(string())) -> boolean().
+header_block_too_big(Chunks) ->
+    ((al_len(Chunks) > 64) orelse (chunks_total_len(Chunks, 0) > 262144)).
+
+%% Set bit in the active-stream bit set for sid.
+% -spec active_set(#{integer() => integer()}, integer(), integer()) -> #{integer() => integer()}.
+active_set(Act, Sid, Bit) ->
+    al_put(Act, Sid, (al_map_get_or(Act, Sid, 0) bor Bit)).
+
+%% Clear bit for sid, dropping the entry once neither the stream nor its handler is live.
+% -spec active_clear(#{integer() => integer()}, integer(), integer()) -> #{integer() => integer()}.
+active_clear(Act, Sid, Bit) ->
+    case (not maps:is_key(Sid, Act)) of
+        true -> Act;
+        false ->
+            Nv = (maps:get(Sid, Act, nil) band al_wrap((3 - Bit))),
+            case (Nv =:= 0) of
+                true -> maps:remove(Sid, Act);
+                false -> al_put(Act, Sid, Nv)
+            end
+    end.
+
+%% Return t when sid names a stream the client has not opened yet (or an even server-push ID).
+% -spec srv_idle_p(h2srvstate(), integer()) -> boolean().
+srv_idle_p(Ss, Sid) ->
+    (((Sid band 1) =:= 0) orelse (Sid > h2srvstate_last_sid(Ss))).
+
+%% Tell this connection's reader to exit, so a reader parked on credit never outlives its
+%% coordinator. Harmless when the reader already exited: a send to a dead actor is dropped.
+% !caps: !actors
+% -spec srv_wake_reader(h2srvstate()) -> boolean().
+srv_wake_reader(Ss) ->
+    (h2srvstate_reader(Ss) ! {h2rdstop}),
+    true.
+
+%% Send a connection error GOAWAY and end the coordinator (nil result).
+% !caps: !actors
+% -spec srv_goaway(h2srvstate(), integer(), string()) -> h2srvstate() | nil.
+srv_goaway(Ss, Code, Detail) ->
+    (h2srvstate_writer(Ss) ! {h2wgoawayandclose, h2srvstate_last_sid(Ss), Code, Detail, nil}),
+    srv_wake_reader(Ss),
+    nil.
+
+%% Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
+% -spec srv_drop_stream(h2srvstate(), integer()) -> h2srvstate().
+srv_drop_stream(Ss, Sid) ->
+    Streams = h2srvstate_streams(Ss),
+    case (not maps:is_key(Sid, Streams)) of
+        true -> Ss;
+        false ->
+            h2srvstate_with_streams(
+                h2srvstate_with_buffered(
+                    Ss,
+                    fx_max(0, al_wrap((h2srvstate_buffered(Ss) - h2srvstream_recv_bytes(maps:get(Sid, Streams, nil)))))
+                ),
+                maps:remove(Sid, Streams)
+            )
+    end.
+
+%% Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
+%% peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
+%% flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
+% local
+% !caps: (!io !actors)
+% -spec srv_linger_drain(h2srvstate(), integer()) -> boolean().
+srv_linger_drain(Ss, DeadlineNs) ->
+    Rem = al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)),
+    case (Rem =< 0) of
+        true -> true;
+        false ->
+            receive
+                {h2srvinframe, _F} -> (h2srvstate_reader(Ss) ! {h2rdcredit, 1}),
+                srv_linger_drain(Ss, DeadlineNs);
+                {h2srvineof} -> true;
+                {h2srvinerr, _Code, _Detail} -> true
+            after Rem ->
+                true
+            end
+    end.
+
+%% Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
+%% actually receives that frame, then close. Ends the coordinator (nil result).
+% local
+% !caps: (!io !actors)
+% -spec srv_goaway_calm(h2srvstate(), string()) -> h2srvstate() | nil.
+srv_goaway_calm(Ss, Detail) ->
+    (h2srvstate_writer(Ss) ! {h2wgoaway, h2srvstate_last_sid(Ss), 11, Detail}),
+    srv_linger_drain(Ss, al_wrap((sys_time_ns() + 300000000))),
+    (h2srvstate_writer(Ss) ! {h2wstop, nil}),
+    srv_wake_reader(Ss),
+    nil.
+
+%% Reserve credit for one control reply (PING ACK / SETTINGS ACK): past acr-h2-max-pending-ctl
+%% replies the writer has not flushed, or acr-h2-max-ctl-frames control frames on this connection,
+%% the peer is generating excessive load, so answer GOAWAY ENHANCE_YOUR_CALM (0x0b) and end the
+%% connection instead of queueing replies without bound.
+% local
+% !caps: (!io !actors)
+% -spec srv_ctl_reserve(h2srvstate()) -> h2srvstate() | nil.
+srv_ctl_reserve(Ss) ->
+    Nrecv = al_wrap((h2srvstate_ctl_recv(Ss) + 1)),
+    case ((h2srvstate_ctl_pending(Ss) >= acr_h2_max_pending_ctl()) orelse
+        (Nrecv > acr_h2_max_ctl_frames())) of
+        true -> srv_goaway_calm(Ss, "control frame flood");
+        false ->
+            h2srvstate_with_ctl_recv(
+                h2srvstate_with_ctl_pending(Ss, al_wrap((h2srvstate_ctl_pending(Ss) + 1))),
+                Nrecv
+            )
+    end.
+
+%% Queue one reserved control reply for the writer.
+% local
+% !caps: !actors
+% -spec srv_ctl_emit(h2srvstate(), string()) -> h2srvstate().
+srv_ctl_emit(Ss, Wire) ->
+    (h2srvstate_writer(Ss) ! {h2wsendctl, Wire}),
+    Ss.
+
+%% Reserve credit for one control reply and queue it.
+% !caps: (!io !actors)
+% -spec srv_send_ctl(h2srvstate(), string()) -> h2srvstate() | nil.
+srv_send_ctl(Ss, Wire) ->
+    Res = srv_ctl_reserve(Ss),
+    case (Res =:= nil orelse Res =:= []) of
+        true -> nil;
+        false -> srv_ctl_emit(Res, Wire)
+    end.
+
+%% Count one consumed frame and refill the reader's credit window in batches, bounding how far the
+%% reader may run ahead of this coordinator.
+% !caps: !actors
+% -spec srv_grant_credit(h2srvstate()) -> h2srvstate().
+srv_grant_credit(Ss) ->
+    N = al_wrap((h2srvstate_rd_consumed(Ss) + 1)),
+    case (N < reader_refill()) of
+        true -> h2srvstate_with_rd_consumed(Ss, N);
+        false ->
+            (h2srvstate_reader(Ss) ! {h2rdcredit, N}),
+            h2srvstate_with_rd_consumed(Ss, 0)
+    end.
+
+%% Reset stream sid with err-code and drop its receive state and open bit.
+% !caps: !actors
+% -spec srv_reset_stream(h2srvstate(), integer(), integer()) -> h2srvstate().
+srv_reset_stream(Ss, Sid, ErrCode) ->
+    (h2srvstate_writer(Ss) ! {h2wcancelandreset, Sid, ErrCode}),
+    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1)).
+
+%% Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
+% !caps: !actors
+% -spec srv_apply_writer_ev(h2srvstate(), integer(), integer()) -> h2srvstate().
+srv_apply_writer_ev(Ss, Sid, Kind) ->
+    Ss1 = h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid, 1)),
+    case (Kind =:= 1) of
+        true -> srv_drop_stream(Ss1, Sid);
+        false -> Ss1
+    end.
+
+%% At the concurrency limit, absorb already-sent writer/handler completion events for up to ms so
+%% a stream whose END_STREAM was just written is not miscounted (the peer may legally reuse its slot).
+% !caps: !actors
+% -spec srv_await_slot(h2srvstate(), integer()) -> h2srvstate().
+srv_await_slot(Ss, Ms) ->
+    case ((al_len(h2srvstate_active(Ss)) < h2srvstate_max_streams(Ss)) orelse (Ms =< 0)) of
+        true -> Ss;
+        false ->
+            receive
+                {h2srvwriterev, Sid, Kind} -> srv_await_slot(srv_apply_writer_ev(Ss, Sid, Kind), Ms);
+                {h2srvhandlerdone, Sid_1} -> srv_await_slot(h2srvstate_with_active(Ss, active_clear(h2srvstate_active(Ss), Sid_1, 2)), Ms)
+            after Ms ->
+                Ss
+            end
+    end.
+
+%% Clear any pending CONTINUATION accumulation.
+% -spec srv_clear_cont(h2srvstate()) -> h2srvstate().
+srv_clear_cont(Ss) ->
+    h2srvstate_with_cont_es(h2srvstate_with_cont_chunks(h2srvstate_with_cont_sid(Ss, 0), nil), nil).
+
+%% Handle a non-ACK SETTINGS frame from the client.
+% !caps: (!io !actors)
+% -spec srv_on_settings(h2srvstate(), string()) -> h2srvstate() | nil.
+srv_on_settings(Ss, Payload) ->
+    Sv = parse_settings_loop(
+        Payload,
+        0,
+        al_len(Payload),
+        make_h2settingsvals(
+            true,
+            0,
+            h2srvstate_peer_hdr_tbl(Ss),
+            h2srvstate_peer_init_win(Ss),
+            h2srvstate_peer_max_frame(Ss),
+            0
+        )
+    ),
+    case (not al_truthy(h2settingsvals_ok(Sv))) of
+        true -> srv_goaway(Ss, h2settingsvals_err_code(Sv), "invalid SETTINGS");
+        false ->
+            Acked = srv_ctl_reserve(Ss),
+            case (Acked =:= nil orelse Acked =:= []) of
+                true -> nil;
+                false ->
+                    Writer = h2srvstate_writer(Acked),
+                    (Writer ! {h2wpeersettings, h2settingsvals_max_frame(Sv), h2settingsvals_init_win(Sv), h2settingsvals_hdr_tbl(Sv)}),
+                    srv_ctl_emit(Acked, acr_h2_frame_settings_ack()),
+                    h2srvstate_with_got_settings(
+                        h2srvstate_with_peer_hdr_tbl(
+                            h2srvstate_with_peer_init_win(
+                                h2srvstate_with_peer_max_frame(Acked, h2settingsvals_max_frame(Sv)),
+                                h2settingsvals_init_win(Sv)
+                            ),
+                            h2settingsvals_hdr_tbl(Sv)
+                        ),
+                        true
+                    )
+            end
+    end.
+
+%% Notify all active server connection coordinators to stop gracefully.
+% !caps: !actors
+% -spec stop_all_srv_conns(list(pid())) -> boolean().
+stop_all_srv_conns(Conns) ->
+    case (Conns =:= nil orelse Conns =:= []) of
+        true -> true;
+        false ->
+            (al_car(Conns) ! {h2srvstopconn}),
+            stop_all_srv_conns(al_cdr(Conns))
+    end.
+
+%% After asking the accepter to stop, close every descriptor it still hands over until it confirms exit.
+% !caps: (!io !actors)
+% -spec h2_srv_mgr_drain() -> boolean().
+h2_srv_mgr_drain() ->
+    receive
+        {h2mgraccept, Cfd} -> acr_net:acr_tcp_close(Cfd),
+        h2_srv_mgr_drain();
+        {h2mgraccepterdone} -> true
+    after 5000 ->
+        nil
+    end.
+
+%% TCP accept loop forwarding accepted fds to the manager; the stop request is checked before every
+%% accept, and the manager is told when the loop has exited.
+% !caps: (!io !actors)
+% -spec h2_accept_loop(integer(), pid()) -> atom().
+h2_accept_loop(Lfd, Mgr) ->
+    receive
+        {h2acceptstop} -> (Mgr ! {h2mgraccepterdone}),
+        stopped
+    after 0 ->
+        Cfd = acr_net:acr_tcp_accept_opt(Lfd, 200),
+        case (not (Cfd =:= nil orelse Cfd =:= [])) of
+            true -> (Mgr ! {h2mgraccept, Cfd});
+            false -> nil
+        end,
+        h2_accept_loop(Lfd, Mgr)
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
