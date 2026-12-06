@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3108,6 +3108,152 @@ func xaDumpAirMirO2To(forms any, outPath any) any {
 // !caps: (!fs-rw !jit !io !try)
 func xaDumpAirM4bMirTo(forms any, outPath any) any {
 	src := xaDumpAirMirSexpCore(forms, true, nil)
+	_ = writeFile(outPath, src)
+	return "OK"
+}
+
+// Format one symbolic AArch64 MIR instruction tuple as a single-line S-expression.
+func xaDumpAirA64Inst(ins any) any {
+	op := alHead(ins)
+	args := alTail(ins)
+	if (args == nil) {
+		return xaCat3("(", alStr(op), ")\n")
+	} else {
+		return xaIrSexpArgsLoop(args, alCons(alStr(op), alCons("(", nil)))
+	}
+}
+
+// Serialize a list of symbolic AArch64 MIR instructions into an S-expression list body.
+func xaDumpAirA64InstsLoop(insts any, acc any) any {
+	if (insts == nil) {
+		return xaJoinRev(alCons(")", acc))
+	} else {
+		return xaDumpAirA64InstsLoop(alTail(insts), alCons(xaDumpAirA64Inst(alHead(insts)), acc))
+	}
+}
+
+// Serialize a symbolic AArch64 MIR instruction sequence as a parenthesized S-expression list.
+func xaDumpAirA64Insts(insts any) any {
+	if (insts == nil) {
+		return "()"
+	} else {
+		return xaDumpAirA64InstsLoop(insts, alCons("(\n", nil))
+	}
+}
+
+// Compile each AIR-L function to symbolic AArch64 MIR and serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
+func xaDumpAirA64FnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, target any, svM any, acc any) any {
+	if (funcs == nil) {
+		return xaJoinRev(alCons(")", acc))
+	} else {
+		afn := alHead(funcs)
+		oldData := xaCmodXcmdata(cmod)
+		res := xaBeA64CompileFnWithTgtSv(afn, fnLblMap, dataMap, cmod, nil, true, target, svM)
+		if alTruthy(xaAirErrP(res)) {
+			panic(alTail(res))
+		} else {
+			payload := alTail(res)
+			irList := nth(0, payload)
+			newCmod := nth(1, payload)
+			meta := nth(2, payload)
+			nGcSlots := nth(1, meta)
+			totBytes := nth(2, meta)
+			noguardP := xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard")
+			flbl := xaBeA64FnLbl(xaAirFnName(afn), fnLblMap)
+			jtbls := xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}, nil)
+			entry := xaCat5(
+				xaCat5("(", xaIrSexpEsc(flbl), " ", alStr(nGcSlots), " "),
+				alStr(totBytes),
+				func() any { if alTruthy(noguardP) { return " t\n" }; return " nil\n" }(),
+				xaDumpAirA64Insts(irList),
+				xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n"),
+			)
+			return xaDumpAirA64FnsLoop(alTail(funcs), fnLblMap, dataMap, newCmod, target, svM, alCons(entry, acc))
+		}
+	}
+}
+
+// Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
+// `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`.
+// !caps: (!jit !io !try)
+func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
+	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2, nil, nil, true)
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
+	hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+	hfuncs0 := xaAirModFuncs(hmod)
+	modData := xaAirModData(hmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
+	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+	lmod := xaAirOptCompileHmod(nil, hmod)
+	lfuncs := xaAirModFuncs(lmod)
+	svM := xaBeA64ComputeSvLbls(lfuncs, fnLblMap)
+	sh := xaAirPrintMod(hmod)
+	sl := xaAirPrintMod(lmod)
+	smir := xaDumpAirA64FnsLoop(
+		lfuncs,
+		fnLblMap,
+		dataMap,
+		cmod0b,
+		xaAirRaTargetA64(),
+		svM,
+		alCons("(\n", nil),
+	)
+	modeStr := func() any { if alTruthy(o2) { return "\"a64-o2\"" }; return "\"a64\"" }()
+	return xaCat5(xaCat4("(xa-air-a64-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", alCat(smir, ")\n"))
+}
+
+// Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
+// !caps: (!fs-rw !jit !io !try)
+func xaDumpAirA64MirTo(forms any, outPath any) any {
+	src := xaDumpAirA64MirSexpCore(forms, nil)
+	_ = writeFile(outPath, src)
+	return "OK"
+}
+
+// Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
+// !caps: (!fs-rw !jit !io !try)
+func xaDumpAirA64MirO2To(forms any, outPath any) any {
+	src := xaDumpAirA64MirSexpCore(forms, true)
+	_ = writeFile(outPath, src)
+	return "OK"
+}
+
+// Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
+func xaDumpAirA64SLbls(routines any, m any) any {
+	if (routines == nil) {
+		return m
+	} else {
+		hdr := xaAirRtParseRoutineHdr(alHead(routines))
+		nm := nth(0, hdr)
+		arity := xaListLen(nth(1, hdr))
+		return xaDumpAirA64SLbls(alTail(routines), xaSbPut(nm, []any{nm, nil, arity}, m))
+	}
+}
+
+// Expand, lower, optimize, AIR-verify (Layer-0 privileged leaves), and dump a Typed Alien-S module's AArch64 MIR.
+// !caps: (!fs-rw !jit !io !try)
+func xaDumpAirA64SMirTo(sForms any, outPath any) any {
+	routines := xaAirRtSExpandMod(sForms)
+	m0 := xaAirRtLowerMod("alien_s_a64", routines, "aarch64")
+	opt := xaAirOptLMod(m0)
+	lmod := func() any { if alTruthy(xaAirErrP(opt)) { return func() any { panic(alTail(opt)) }() }; return alTail(opt) }()
+	vr := xaAirVerifyModOpts(lmod, true)
+	_chk := func() any { if (alHead(vr) == nil) { return func() any { panic(xaAirDrvJoinErrs(nth(1, vr), "")) }() }; return true }()
+	lfuncs := xaAirModFuncs(lmod)
+	fnLblMap := xaDumpAirA64SLbls(routines, map[any]any{})
+	smir := xaDumpAirA64FnsLoop(
+		lfuncs,
+		fnLblMap,
+		map[any]any{},
+		xaCmodNew(),
+		xaAirRaTargetA64(),
+		nil,
+		alCons("(\n", nil),
+	)
+	src := xaCat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n")
 	_ = writeFile(outPath, src)
 	return "OK"
 }
