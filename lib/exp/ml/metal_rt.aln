@@ -630,21 +630,27 @@
           (llamascratch-dn s0) (llamascratch-last s0) (llamascratch-lastn s0) (llamascratch-logits s0)
           (llamascratch-x16 s0) (llamascratch-y16 s0) (llamascratch-rin s0) (llamascratch-rout s0)))
 
-  ;; True iff every extent of xs is in [1, 2^31).
+  ;; True iff every extent of xs is in [1, 2^30). Fixnums are 61-bit signed, so a product of two extents below
+  ;; 2^30 (at most 2^60 - 2^31 + 1) is exact, while two extents of 2^30 already wrap to -2^60.
   (def- extents-ok ((xs (list i64))) -> bool
-    (or (null xs) (and (fx> (car xs) 0) (fx< (car xs) 2147483648) (extents-ok (cdr xs)))))
+    (or (null xs) (and (fx> (car xs) 0) (fx< (car xs) 1073741824) (extents-ok (cdr xs)))))
+
+  ;; True iff MTL_RMSNORM accepts eps: its strtof parse refuses an f32 overflow or underflow (ERANGE), so eps is 0
+  ;; or above 2^-126 (2^-126 itself prints just below it, tiny for libcs that detect tininess before rounding).
+  (def- eps-ok ((eps f64)) -> bool
+    (or (f64= eps 0.0) (and (f64> eps 1.1754943508222875e-38) (num/f64-finite-p (num/f32-round eps)))))
 
   ;; Validates config extents, divisibility and format (Q4_G32 needs dim and ffn multiples of 32). Extents are
   ;; checked first, so a zero heads or kv-heads count is reported instead of dividing by zero, and kept below
-  ;; 2^31 so every two-extent size product stays exact.
+  ;; 2^30 so every two-extent size product stays exact.
   (def- cfg-error ((c LlamaCfg) (fmt sym)) -> str
     (cond
       ((not (or (eq fmt 'f32) (eq fmt 'f16) (eq fmt 'q8) (eq fmt 'q4))) "fmt must be f32, f16, q8 or q4")
       ((not (extents-ok (list (llamacfg-vocab c) (llamacfg-dim c) (llamacfg-heads c) (llamacfg-kv-heads c)
                               (llamacfg-ffn c) (llamacfg-max-seq c))))
-       "vocab, dim, heads, kv-heads, ffn and max-seq must be in [1, 2^31)")
-      ((or (fx< (llamacfg-layers c) 0) (fx>= (llamacfg-layers c) 2147483648)) "layers must be in [0, 2^31)")
-      ((not (and (num/f64-finite-p (llamacfg-eps c)) (not (f64< (llamacfg-eps c) 0.0)))) "eps must be finite and >= 0")
+       "vocab, dim, heads, kv-heads, ffn and max-seq must be in [1, 2^30)")
+      ((or (fx< (llamacfg-layers c) 0) (fx>= (llamacfg-layers c) 1073741824)) "layers must be in [0, 2^30)")
+      ((not (eps-ok (llamacfg-eps c))) "eps must be 0, or above 2^-126 and finite as an f32")
       ((not (and (num/f64-finite-p (llamacfg-theta c)) (f64> (llamacfg-theta c) 0.0))) "theta must be finite and > 0")
       ((not (fx= (fxmod (llamacfg-dim c) (llamacfg-heads c)) 0)) "heads must divide dim")
       ((not (fx= (fxmod (llamacfg-heads c) (llamacfg-kv-heads c)) 0)) "kv-heads must divide heads")
