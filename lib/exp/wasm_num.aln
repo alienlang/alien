@@ -10,7 +10,7 @@
           neg64 mul64 divrem-u64 divrem-s64 shl64 shr-u64 shr-s64 rotl64 ltu64 lts64 sext32
           pow2-table nan64 nan32 f64-of f32-of f64-bits demote-bits promote-bits f32-bits
           int-to-float f2i fcmp64 fcmp32 fcmp-op f64-unop f32-unop f64-binop f32-binop
-          move-slots zero-slots frame-init copy-slots grow-st copy-lanes
+          move-slots zero-slots frame-init copy-slots globals-prefix grow-st copy-lanes
           rd-lanes wr-lane-lo wr-lane-hi mem-width mem-byte
           copy-up copy-down fill-mem init-mem grow-mem)
 
@@ -583,11 +583,12 @@
   (def zero-slots ((st !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) st (zero-slots (put st i 0) (fx+ i 1) n)))
 
-  ;; Initializes a frame at fp: zeroes non-parameter locals and stores the return pc and caller fp (the zeroed
-  ;; vector is bound first: a put applied directly to a call result would copy the whole stack).
-  (def frame-init ((st !i64-vec) (fp i64) (nps i64) (nls i64) (ret i64) (cfp i64)) -> !i64-vec
-    (let (((z !i64-vec) (if (fx= nps nls) st (zero-slots st (fx+ fp nps) (fx+ fp nls)))))
-      (put (put z (fx+ fp nls) ret) (fx+ fp (fx+ nls 1)) cfp)))
+  ;; Initializes a frame in the caller. The no-local case avoids a native helper call on every hot frame.
+  (defmacro frame-init (st fp nps nls ret cfp)
+    `(let* ((base# ,fp) (locals# ,nls) (params# ,nps) (saved# (fx+ base# locals#))
+            ((buf# !i64-vec) ,st)
+            ((z# !i64-vec) (if (fx= params# locals#) buf# (zero-slots buf# (fx+ base# params#) saved#))))
+       (put (put z# saved# ,ret) (fx+ saved# 1) ,cfp)))
 
   ;; Copies the first n slots of src into dst.
   (def copy-slots ((dst !i64-vec) (src i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -595,6 +596,10 @@
       dst
       (let ((v (at src i)))
         (copy-slots (put dst i v) src (fx+ i 1) n))))
+
+  ;; Copies a frame's global prefix directly, avoiding list allocation and reversal on every public invocation.
+  (def globals-prefix ((src i64-vec) (n i64)) -> !i64-vec
+    (copy-slots (i64-vec-make n 0) src 0 n))
 
   ;; Grows the value stack to hold need slots (doubling, capped at max).
   (def grow-st ((st !i64-vec) (need i64) (max i64)) -> !i64-vec

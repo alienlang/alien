@@ -49,6 +49,47 @@
         (if (fx> x mx) (fail out first)
           (unpack s q wd mask mx (fx+ b wd) (fx+ i 1) stop (i64-vec-set out i x) first)))))
 
+  ;; Loads n <= 7 bytes from a validated packed group, without reading across its boundary.
+  (def- group-word ((s str) (q i64) (n i64)) -> i64
+    (case n
+      (1 (byte s q))
+      (2 (bytes-u16-at s q))
+      (3 (fxor (bytes-u16-at s q) (fxshl (byte s (fx+ q 2)) 16)))
+      (4 (bytes-u32-at s q))
+      (5 (fxor (bytes-u32-at s q) (fxshl (byte s (fx+ q 4)) 32)))
+      (6 (fxor (bytes-u32-at s q) (fxshl (bytes-u16-at s (fx+ q 4)) 32)))
+      (else (bytes-u56-at s q))))
+
+  ;; Makes a field relative to the start byte of its window. Shifts stay inside the fixnum range.
+  (defmacro field (word i begin wd mask)
+    `(fxand (fxshr ,word (fx+ ,begin (fx* ,i ,wd))) ,mask))
+
+  ;; The wide case uses three overlapping windows of 3, 3 and 2 lanes, each at most 55 bits including phase.
+  ;; Fall back before storing any invalid group, so even the partially filled output on failure is unchanged.
+  (def- unpack-groups ((s str) (q i64) (wd i64) (mask i64) (mx i64) (i i64) (stop i64) (out !i64-vec) (first i64))
+    -> !i64-vec
+    (if (fx> (fx+ i 8) stop) (unpack s q wd mask mx 0 i stop out first)
+      (let* ((narrow (fx<= wd 7)) (bit3 (fx* 3 wd)) (bit6 (fx* 6 wd))
+             (off3 (fxshr bit3 3)) (off6 (fxshr bit6 3)) (sh3 (fxand bit3 7)) (sh6 (fxand bit6 7))
+             (w0 (group-word s q (if narrow wd (fx+ off3 (if (fx= sh3 0) 0 1)))))
+             (w3 (if narrow w0 (group-word s (fx+ q off3) (fx- (fxshr (fx+ bit6 7) 3) off3))))
+             (w6 (if narrow w0 (group-word s (fx+ q off6) (fx- wd off6))))
+             (b3 (if narrow bit3 sh3)) (b6 (if narrow bit6 sh6))
+             (a (fxand w0 mask)) (b (field w0 1 0 wd mask)) (c (field w0 2 0 wd mask))
+             (d (field w3 0 b3 wd mask)) (e (field w3 1 b3 wd mask)) (f (field w3 2 b3 wd mask))
+             (g (field w6 0 b6 wd mask)) (h (field w6 1 b6 wd mask)))
+        (if (and (fx< mx mask) (or (fx> a mx) (fx> b mx) (fx> c mx) (fx> d mx)
+                                  (fx> e mx) (fx> f mx) (fx> g mx) (fx> h mx)))
+          (unpack s q wd mask mx 0 i stop out first)
+          (let* (((o1 !i64-vec) (i64-vec-set out i a))
+                 ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 1) b))
+                 ((o3 !i64-vec) (i64-vec-set o2 (fx+ i 2) c))
+                 ((o4 !i64-vec) (i64-vec-set o3 (fx+ i 3) d))
+                 ((o5 !i64-vec) (i64-vec-set o4 (fx+ i 4) e))
+                 ((o6 !i64-vec) (i64-vec-set o5 (fx+ i 5) f))
+                 ((o7 !i64-vec) (i64-vec-set o6 (fx+ i 6) g)))
+            (unpack-groups s (fx+ q wd) wd mask mx (fx+ i 8) stop (i64-vec-set o7 (fx+ i 7) h) first))))))
+
   ;; Turns input runs into exactly the requested number of values; a run longer than needed is truncated, a run of
   ;; zero values is malformed (it could never make progress).
   (def- runs ((s str) (p i64) (end i64) (wd i64) (mask i64) (mx i64) (out !i64-vec) (i i64) (stop i64) (first i64))
@@ -61,7 +102,10 @@
             ((fx= (fxand h 1) 1)
              (let* ((bytes (fx* k wd)) (items (fx* k 8)) (take (if (fx> items left) left items)))
                (if (fx> bytes (fx- end q)) (fail out first)
-                 (let (((v !i64-vec) (unpack s q wd mask mx 0 i (fx+ i take) out first)))
+                 (let* ((hi (fx+ i take))
+                        ((v !i64-vec) (if (and (fx>= wd 1) (fx<= wd 16))
+                                         (unpack-groups s q wd mask mx i hi out first)
+                                         (unpack s q wd mask mx 0 i hi out first))))
                    (if (fx< (i64-vec-ref v first) 0) v
                      (runs s (fx+ q bytes) end wd mask mx v (fx+ i take) stop first))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
