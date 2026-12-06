@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1433,7 +1433,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
 fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
     match c5 {
         108 => {
-            if ((nm == "rt_b_len") || (nm == "rt_b_length")) {
+            if ((nm == "rt_b_len") || (nm == "rt_b_length") || (nm == "rt_b_list_to_vec")) {
                 1
             } else if ((nm == "rt_b_lt") || (nm == "rt_b_le")) {
                 2
@@ -1647,6 +1647,290 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
     }
 }
 
+/// Exact SysV GPR arity (`0..6`, or `-1` if unknown) for Tier A `rt_ffi_*` helpers (matches `src/xa_air_rt_pal_ffi.aln`
+/// and `src/xa_comp_mac.aln`; `rt_ffi_box_f64` takes its `f64` argument in `xmm0`, so its GPR arity is 0).
+// local
+fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
+    if (nm.len() < 9) {
+        -1
+    } else {
+        match al_at(nm, 7) {
+            97 => {
+                if (nm == "rt_ffi_alloc_buf") {
+                    1
+                } else {
+                    -1
+                }
+            }
+            98 => {
+                if (nm == "rt_ffi_box_f64") {
+                    0
+                } else if (nm == "rt_ffi_bool_to_val") {
+                    1
+                } else {
+                    -1
+                }
+            }
+            99 => {
+                if ((nm == "rt_ffi_cleanup_pop_one") || (nm == "rt_ffi_clear_last_err")) {
+                    0
+                } else if ((nm == "rt_ffi_cleanup_unwind") || (nm == "rt_ffi_cstr_to_val")) {
+                    1
+                } else if (nm == "rt_ffi_copy_at") {
+                    5
+                } else {
+                    -1
+                }
+            }
+            102 => {
+                if (nm == "rt_ffi_free_buf") {
+                    2
+                } else if ((nm == "rt_ffi_f64_dot_norm_ptr") ||
+                    (nm == "rt_ffi_f64_dot_ptr") ||
+                    (nm == "rt_ffi_find_json_special")) {
+                    3
+                } else {
+                    -1
+                }
+            }
+            105 => {
+                if (nm == "rt_ffi_i64_to_val") {
+                    1
+                } else {
+                    -1
+                }
+            }
+            109 => {
+                if ((nm == "rt_ffi_memcpy") || (nm == "rt_ffi_memset")) {
+                    3
+                } else if (nm == "rt_ffi_memeq") {
+                    5
+                } else {
+                    -1
+                }
+            }
+            110 => {
+                if (nm == "rt_ffi_null_ptr") {
+                    0
+                } else {
+                    -1
+                }
+            }
+            112 => {
+                if (nm == "rt_ffi_ptr_null_p") {
+                    1
+                } else if (nm == "rt_ffi_ptr_add") {
+                    2
+                } else if ((nm == "rt_ffi_parse_f64_to") || (nm == "rt_ffi_parse_i64_to")) {
+                    5
+                } else {
+                    -1
+                }
+            }
+            114 => {
+                if ((nm == "rt_ffi_read_bytes") ||
+                    (nm == "rt_ffi_read_cstr") ||
+                    (nm == "rt_ffi_read_f64") ||
+                    (nm == "rt_ffi_read_f64_vec") ||
+                    (nm == "rt_ffi_read_i32") ||
+                    (nm == "rt_ffi_read_i64") ||
+                    (nm == "rt_ffi_read_i64_fx") ||
+                    (nm == "rt_ffi_read_i64_vec") ||
+                    (nm == "rt_ffi_read_str") ||
+                    (nm == "rt_ffi_read_u32") ||
+                    (nm == "rt_ffi_read_u8")) {
+                    2
+                } else if (nm == "rt_ffi_read_f64_vec_into") {
+                    3
+                } else if ((nm == "rt_ffi_read_leb128_to") ||
+                    (nm == "rt_ffi_read_zigzag_array") ||
+                    (nm == "rt_ffi_read_zigzag_to")) {
+                    5
+                } else {
+                    -1
+                }
+            }
+            115 => {
+                if (nm == "rt_ffi_state_get") {
+                    0
+                } else if ((nm == "rt_ffi_secret_alloc") ||
+                    (nm == "rt_ffi_set_last_err_val") ||
+                    (nm == "rt_ffi_state_set")) {
+                    1
+                } else if (nm == "rt_ffi_set_last_err") {
+                    2
+                } else if ((nm == "rt_ffi_skip_json_ws") || (nm == "rt_ffi_span_eq")) {
+                    3
+                } else if (nm == "rt_ffi_scan_copy_json_str") {
+                    6
+                } else {
+                    -1
+                }
+            }
+            117 => {
+                if (nm == "rt_ffi_u64_to_val") {
+                    1
+                } else {
+                    -1
+                }
+            }
+            118 => {
+                if ((nm == "rt_ffi_val_to_bool") ||
+                    (nm == "rt_ffi_val_to_cstr_buf") ||
+                    (nm == "rt_ffi_val_to_f32") ||
+                    (nm == "rt_ffi_val_to_f64") ||
+                    (nm == "rt_ffi_val_to_i32") ||
+                    (nm == "rt_ffi_val_to_i64") ||
+                    (nm == "rt_ffi_val_to_u32") ||
+                    (nm == "rt_ffi_val_to_u64")) {
+                    1
+                } else {
+                    -1
+                }
+            }
+            119 => {
+                if ((nm == "rt_ffi_write_bytes") ||
+                    (nm == "rt_ffi_write_f64") ||
+                    (nm == "rt_ffi_write_f64_vec") ||
+                    (nm == "rt_ffi_write_i32") ||
+                    (nm == "rt_ffi_write_i64") ||
+                    (nm == "rt_ffi_write_i64_vec") ||
+                    (nm == "rt_ffi_write_u8")) {
+                    3
+                } else if ((nm == "rt_ffi_write_leb128") || (nm == "rt_ffi_write_zigzag")) {
+                    4
+                } else if ((nm == "rt_ffi_write_zigzag_array") || (nm == "rt_ffi_write_zigzag_from")) {
+                    5
+                } else {
+                    -1
+                }
+            }
+            122 => {
+                if (nm == "rt_ffi_zeroize") {
+                    2
+                } else {
+                    -1
+                }
+            }
+            _ => {
+                -1
+            }
+        }
+    }
+}
+
+/// Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
+// local
+fn xav_amir_rt_arity_acr(nm: String) -> i64 {
+    if (nm.len() < 9) {
+        -1
+    } else if al_truthy(&(string_eq_at(nm, 7, "io_"))) {
+        if ((nm == "rt_acr_io_read_line") || (nm == "rt_acr_io_sys_getcwd")) {
+            0
+        } else if ((nm == "rt_acr_io_proc_read_line") ||
+            (nm == "rt_acr_io_proc_spawn") ||
+            (nm == "rt_acr_io_proc_wait") ||
+            (nm == "rt_acr_io_read_file") ||
+            (nm == "rt_acr_io_sys_lstat") ||
+            (nm == "rt_acr_io_sys_mkdir") ||
+            (nm == "rt_acr_io_sys_readdir") ||
+            (nm == "rt_acr_io_sys_readlink") ||
+            (nm == "rt_acr_io_sys_stat") ||
+            (nm == "rt_acr_io_sys_unlink")) {
+            1
+        } else if ((nm == "rt_acr_io_append_file") ||
+            (nm == "rt_acr_io_proc_write") ||
+            (nm == "rt_acr_io_sys_exec") ||
+            (nm == "rt_acr_io_sys_rename") ||
+            (nm == "rt_acr_io_write_file")) {
+            2
+        } else if ((nm == "rt_acr_io_bytes_write_file") || (nm == "rt_acr_io_shm_ring_call")) {
+            3
+        } else {
+            -1
+        }
+    } else if al_truthy(&(string_eq_at(nm, 7, "tcp"))) {
+        if ((nm == "rt_acr_tcp_close") ||
+            (nm == "rt_acr_tcp_listen") ||
+            (nm == "rt_acr_tcp_listen_reuseport") ||
+            (nm == "rt_acr_tcp6_listen") ||
+            (nm == "rt_acr_tcp6_listen_reuseport")) {
+            1
+        } else if (nm == "rt_acr_tcp_accept") {
+            2
+        } else if ((nm == "rt_acr_tcp_connect") ||
+            (nm == "rt_acr_tcp6_connect") ||
+            (nm == "rt_acr_tcp_read") ||
+            (nm == "rt_acr_tcp_sendfile") ||
+            (nm == "rt_acr_tcp_write")) {
+            3
+        } else if (nm == "rt_acr_tcp_owner_cas") {
+            4
+        } else {
+            -1
+        }
+    } else if al_truthy(&(string_eq_at(nm, 7, "udp_"))) {
+        if (nm == "rt_acr_udp_close") {
+            1
+        } else if (nm == "rt_acr_udp_bind") {
+            2
+        } else if (nm == "rt_acr_udp_recv_from") {
+            3
+        } else if (nm == "rt_acr_udp_recv_batch") {
+            4
+        } else if ((nm == "rt_acr_udp_send_batch") || (nm == "rt_acr_udp_send_to")) {
+            5
+        } else {
+            -1
+        }
+    } else if al_truthy(&(string_eq_at(nm, 7, "unix_"))) {
+        if ((nm == "rt_acr_unix_accept") ||
+            (nm == "rt_acr_unix_close") ||
+            (nm == "rt_acr_unix_connect") ||
+            (nm == "rt_acr_unix_listen") ||
+            (nm == "rt_acr_unix_read_line")) {
+            1
+        } else if (nm == "rt_acr_unix_write") {
+            2
+        } else if ((nm == "rt_acr_unix_read_line_bounded") || (nm == "rt_acr_unix_write_bounded")) {
+            3
+        } else {
+            -1
+        }
+    } else if ((nm == "rt_acr_poll") || (nm == "rt_acr_recv") || (nm == "rt_acr_self")) {
+        0
+    } else if ((nm == "rt_acr_demonitor") ||
+        (nm == "rt_acr_force") ||
+        (nm == "rt_acr_future") ||
+        (nm == "rt_acr_link") ||
+        (nm == "rt_acr_monitor") ||
+        (nm == "rt_acr_monotonic_ns") ||
+        (nm == "rt_acr_par_run") ||
+        (nm == "rt_acr_pid_alive") ||
+        (nm == "rt_acr_recv_f64_vec") ||
+        (nm == "rt_acr_recv_i64_vec") ||
+        (nm == "rt_acr_recv_mbox_raw") ||
+        (nm == "rt_acr_recv_timeout") ||
+        (nm == "rt_acr_trap_exit") ||
+        (nm == "rt_acr_unlink")) {
+        1
+    } else if ((nm == "rt_acr_exit_signal") ||
+        (nm == "rt_acr_node_listen") ||
+        (nm == "rt_acr_pmap") ||
+        (nm == "rt_acr_pmap_vec") ||
+        (nm == "rt_acr_send") ||
+        (nm == "rt_acr_send_move") ||
+        (nm == "rt_acr_spawn")) {
+        2
+    } else if ((nm == "rt_acr_epoll_wait_fd") || (nm == "rt_acr_node_connect")) {
+        3
+    } else if (nm == "rt_acr_pfold") {
+        4
+    } else {
+        -1
+    }
+}
+
 /// Return the fixed SysV argument count (`0..6`) for an `rt_*` target (using exact arity tables to avoid
 /// false positives on dead scratch registers left by `h.catch.enter` or prior operations).
 // local
@@ -1661,14 +1945,37 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         } else {
             6
         }
-    } else if ((tgt.len() >= 9) && al_truthy(&(string_eq_at(tgt, 0, "rt_fbip_")))) {
-        let bn = concat("rt_b_", (&tgt[8..tgt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-        let c5 = al_at(bn, 5);
-        let ar = (if (c5 < 108) { xav_amir_rt_arity_b_lo(bn, c5) } else { xav_amir_rt_arity_b_hi(bn, c5) });
+    } else if ((tgt.len() >= 9) && al_truthy(&(string_eq_at(tgt, 0, "rt_ffi_")))) {
+        let ar = xav_amir_rt_arity_ffi(tgt);
         if (ar >= 0) {
             ar
         } else {
             6
+        }
+    } else if ((tgt.len() >= 9) && al_truthy(&(string_eq_at(tgt, 0, "rt_acr_")))) {
+        let ar = xav_amir_rt_arity_acr(tgt);
+        if (ar >= 0) {
+            ar
+        } else {
+            6
+        }
+    } else if ((tgt.len() >= 9) && al_truthy(&(string_eq_at(tgt, 0, "rt_fbip_")))) {
+        if ((tgt.len() >= 13) && al_truthy(&(string_eq_at(tgt, 8, "ffi_")))) {
+            let ar = xav_amir_rt_arity_ffi(concat("rt_", (&tgt[8..tgt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)));
+            if (ar >= 0) {
+                ar
+            } else {
+                6
+            }
+        } else {
+            let bn = concat("rt_b_", (&tgt[8..tgt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+            let c5 = al_at(bn, 5);
+            let ar = (if (c5 < 108) { xav_amir_rt_arity_b_lo(bn, c5) } else { xav_amir_rt_arity_b_hi(bn, c5) });
+            if (ar >= 0) {
+                ar
+            } else {
+                6
+            }
         }
     } else if ((tgt == "rt_arena_enter") ||
         (tgt == "rt_arena_exit_mv") ||
@@ -1676,10 +1983,10 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_f64_box_slow") ||
         (tgt == "rt_f64_to_str_raw") ||
         (tgt == "rt_sandbox_tick") ||
-        (tgt == "rt_acr_poll") ||
-        (tgt == "rt_acr_self") ||
         (tgt == "rt_freeze_const_globals") ||
-        (tgt == "rt_gc_entry")) {
+        (tgt == "rt_gc_entry") ||
+        (tgt == "rt_prim_oob") ||
+        (tgt == "rt_prim_oob_val")) {
         0
     } else if ((tgt == "rt_alloc") ||
         (tgt == "rt_alloc_slow") ||
@@ -1696,8 +2003,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_val_to_i64") ||
         (tgt == "rt_val_to_raw_i64") ||
         (tgt == "rt_neg") ||
-        (tgt == "rt_fbip_reverse") ||
-        (tgt == "rt_ffi_alloc_buf")) {
+        (tgt == "rt_fbip_reverse")) {
         1
     } else if ((tgt == "rt_add2") ||
         (tgt == "rt_add2_fold") ||
@@ -1713,8 +2019,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_str_append2") ||
         (tgt == "rt_rem_slot") ||
         (tgt == "rt_f64_both") ||
-        (tgt == "rt_arena_unwind_to_depth") ||
-        (tgt == "rt_ffi_free_buf")) {
+        (tgt == "rt_arena_unwind_to_depth")) {
         2
     } else if ((tgt == "rt_slice_chk") || (tgt == "rt_str_range_to_str") || (tgt == "rt_str_range_to_sym")) {
         3
