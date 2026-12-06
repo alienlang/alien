@@ -364,7 +364,7 @@ Every request passes through **ONE non-removable, fixed-order framework pipeline
 [5] Compile-Time Inlined before-action Chain -> Controller Action -> Session Cookie Seal (if dirty) -> Response
 ```
 
-- **Login-CSRF protection**: form-rendering `GET` routes ensure an anonymous pre-login `sid` cookie exists (`uid = 0`, `ep = 0`, fresh 16B CSPRNG `sid`); on login, `(session-rotate-id ctx new-uid new-epoch)` replaces `sid` with fresh 16B CSPRNG bytes.
+- **Login-CSRF protection**: form-rendering `GET` routes ensure an anonymous pre-login `sid` cookie exists (`uid = 0`, `ep = 0`, fresh 16B CSPRNG `sid`). On login, `(session-rotate-id session-cfg ctx new-uid new-epoch)` returns a new context with a fresh SID and matching `ctx-csrf` token. Use that context to render forms and pass its session as `session-out`. If the UID or epoch changes, the context drops the previous verified principal; the next request verifies the new identity. The dispatcher also rotates the SID before sealing if the action changes the UID without rotating it.
 - **H2 single-`Set-Cookie` compatibility**: because `mw/csrf-verify-token` uses NO separate CSRF cookie, AlienMVC emits **at most ONE `Set-Cookie` header per response**, staying 100% compatible with `exp.web.tls_split`'s single-`Set-Cookie` HTTP/2 constraint.
 
 ### 4.3 Controllers, Inlined `before-action` Pipelines & Safe Redirects (`exp.mvc.controller`)
