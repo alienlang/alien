@@ -22,7 +22,7 @@
   <line x1="22" y1="76" x2="798" y2="76" stroke="#eaeef2" stroke-width="1"/>
   <rect x="22.0" y="86.0" width="382.0" height="256.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="36.0" y="108.0" font-size="12.5" font-weight="700" fill="#1f2328">Actor Ping-Pong (ns/hop)</text>
-  <text x="36.0" y="123.0" font-size="10" fill="#57606a">Linear · Lower is better · C and Rust as text (gap too large)</text>
+  <text x="36.0" y="123.0" font-size="10" fill="#57606a">Linear · Lower is better · C and Rust as text (off-scale)</text>
   <text x="36.0" y="142.0" font-size="10.8" font-weight="700" fill="#1f2328">Alien ACR</text>
   <text x="390.0" y="142.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#0f766e">71.0 ns</text>
   <rect x="36.0" y="147.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
@@ -78,7 +78,7 @@
   <text x="607.0" y="326.0" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">4.90x Node.js · 3.06x Go · 2.69x Erlang (actor isolation)</text>
   <rect x="22.0" y="356.0" width="382.0" height="256.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="36.0" y="378.0" font-size="12.5" font-weight="700" fill="#1f2328">1,000-Actor Ring (ns/hop)</text>
-  <text x="36.0" y="393.0" font-size="10" fill="#57606a">Linear · Lower is better · C and Rust as text (gap too large)</text>
+  <text x="36.0" y="393.0" font-size="10" fill="#57606a">Linear · Lower is better · C and Rust as text (off-scale)</text>
   <text x="36.0" y="412.0" font-size="10.8" font-weight="700" fill="#1f2328">Alien ACR</text>
   <text x="390.0" y="412.0" text-anchor="end" font-size="10.8" font-weight="700" fill="#0f766e">121.7 ns</text>
   <rect x="36.0" y="417.5" width="354.0" height="9.5" rx="3" fill="#eaeef2"/>
