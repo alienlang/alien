@@ -2770,6 +2770,14 @@ def xa_air_l_rt_builtin_hi(hn):
         return [4, 4, "rt_b_uring_batch_pwrite_sync", "fs-rw"]
     elif al_equal(hn, "uring-batch-pread-u8"):
         return [3, 3, "rt_b_uring_batch_pread_u8", "fs-ro"]
+    elif al_equal(hn, "uring-open"):
+        return [1, 1, "rt_b_uring_open", "fs-ro"]
+    elif al_equal(hn, "uring-close"):
+        return [1, 1, "rt_b_uring_close", "fs-ro"]
+    elif al_equal(hn, "uring-ring-pwrite-sync"):
+        return [5, 5, "rt_b_uring_ring_pwrite_sync", "fs-rw"]
+    elif al_equal(hn, "uring-ring-pread-u8"):
+        return [4, 4, "rt_b_uring_ring_pread_u8", "fs-ro"]
     else:
         return None
 
