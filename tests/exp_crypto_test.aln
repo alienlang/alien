@@ -189,6 +189,10 @@
       (ck "sha256 matches builtin empty" (sha256 "") (c/sha256 ""))
       (ck "sha256 matches builtin 56B" (sha256 m56) (c/sha256 m56))
       (ck "sha256 matches builtin a*1000" (sha256 a1000) (c/sha256 a1000))
+      (ck "sha256 no chunks" (sha256 "") (c/sha256-chunks nil))
+      (ck "sha256 empty and nonempty chunks" (sha256 "abc") (c/sha256-chunks (list "a" "" "bc" "")))
+      (ck "sha256 exact filled carry" (sha256 a1000)
+        (c/sha256-chunks (list (sub a1000 0 63) "a" (sub a1000 64 1000))))
       ;; SHA-512 FIPS 180-4
       (ck "sha512 empty"
           (cat "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce"
@@ -663,6 +667,9 @@
       ;; Strict canonical R/A decoding and torsion rejections
       (ckb "ed25519 rejects non-canonical A y=p" (not (c/ed25519-verify noncanon-p "" sig1)))
       (ckb "ed25519 rejects non-canonical R y=p" (not (c/ed25519-verify pub1 "" (cat noncanon-p (sub sig1 32 64)))))
+      (ckb "ed25519 classifies prime-order key" (eq (c/ed25519-point-status pub1) 'valid))
+      (ckb "ed25519 classifies identity" (eq (c/ed25519-point-status tor-id) 'small-order))
+      (ckb "ed25519 classifies signed zero as invalid" (eq (c/ed25519-point-status neg-zero-y1) 'invalid))
       (ckb "ed25519 rejects -0 A (y=1)" (not (c/ed25519-verify neg-zero-y1 "" sig1)))
       (ckb "ed25519 rejects -0 A (y=p-1)" (not (c/ed25519-verify neg-zero-ym1 "" sig1)))
       (ckb "ed25519 rejects -0 R (y=1)" (not (c/ed25519-verify pub1 "" (cat neg-zero-y1 (sub sig1 32 64)))))
