@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Neon 3e4e1e6c MEDIUM-5): an unqualified import that brings the trait name Ord into scope collides with a
+;; top-level `(trait (Ord a) ...)`; it is reported as a collision instead of silently redirecting the later impl.
+(module s
+  (export Ord cmp)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(import s)
+(trait (Ord a) (my-cmp ((x a) (y a)) -> i64))
+(struct Box (w i64))
+(impl (Ord Box) (def my-cmp ((x Box) (y Box)) -> i64 (- (box-w x) (box-w y))))
+(def main () -> i64 (my-cmp (make-box 3) (make-box 1)))

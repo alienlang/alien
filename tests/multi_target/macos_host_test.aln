@@ -154,6 +154,16 @@
 (def mh-tool-entry-names () -> (list str) (!fs-ro !exec)
   (mh-compiler-defs (mh-scan-tools (mh-tool-files) nil) (read-file "src/xa_compiler_all.aln") nil))
 
+;; Path of the evaluator's single compilation unit: `make` concatenates its shards into `build/xa_eval_all.aln`, so
+;; this falls back to building that file in `dir` when the build tree does not have it.
+(def mh-eval-unit ((dir str)) -> str (!io !fs !fs-ro)
+  (let ((built "build/xa_eval_all.aln"))
+    (if (sh/file-p built)
+      built
+      (let ((out (cat dir "/xa_eval_all.aln")))
+        (write-file out (cat (read-file "tools/eval/xa_eval_scope.aln") (cat "\n" (read-file "tools/xa_eval_ext.aln"))))
+        out))))
+
 ;; Names in `names` missing from the dispatcher source (each must appear as a quoted table entry).
 (def mh-missing ((names (list str)) (disp str) (acc (list str))) -> (list str)
   (cond
@@ -209,8 +219,9 @@
                 (null miss)))
          (eobj (cat tmp "/eval_host.o"))
          (eobj2 (cat tmp "/eval_nohost.o"))
+         (eval-src (mh-eval-unit tmp))
          (base (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin"
-                     "--file" "tools/xa_eval_ext.aln"))
+                     "--file" eval-src))
          (r-eh (mh-run (append base (list "--eval-host" "--out-obj" eobj))))
          (r-en (mh-run (append base (list "--out-obj" eobj2))))
          (st2 (mh-check st1 "xa-compile-air-obj-cli --eval-host builds tools/xa_eval_ext.aln (actor stash ops) as Mach-O"
@@ -481,14 +492,36 @@
        "for MH_DSCL_CASE in member primary nested nested-local wrong-user wrong-gid extra-value malformed extra-line error; do "
        "export MH_DSCL_CASE; reject \"$d/group/cache\" \"$d/bad\" 'cache'; done; fi"))
 
-;; Exercise the real Make render-stamp setup without the renderer's Linux UUID dependency.
-(def- mh-render-stamps-shell () -> str
-  (cat "set -eu; d=$(mktemp -d /tmp/mh-render.XXXXXX); trap 'rm -rf -- \"$d\"' EXIT; "
-       "cat > \"$d/probe.mk\" <<'EOF'\n"
-       "mh-render:\n\t@set -eu; $(CACHE_PORTABLE_SH); $(darwin-render-stamps); "
-       "[ \"$$(stat -f %Mp%Lp \"$$rst\")\" = 0700 ]; case $$rst in /private/*) ;; *) exit 1;; esac\nEOF\n"
-       "make --no-print-directory -f Makefile -f \"$d/probe.mk\" HOST_OS=Darwin HOST_ARCH=arm64 BUILD_CACHE_DIR=\"$d/cache\" mh-render; "
-       "[ -d \"$d/cache/render-stamps\" ]"))
+;; Run the actual render-src recipe against BSD userland, using prebuilt Linux executables and disposable outputs.
+(def- mh-render-shell () -> str
+  (cat "set -eu; [ ! -e /proc/self ]; d=$(mktemp -d /private/tmp/mh-render.XXXXXX); trap 'rm -rf -- \"$d\"' EXIT; "
+       "! /usr/bin/env -0 >/dev/null 2>&1; export OUT_DIR=\"$d/out\" ALIEN_NO_DERIVED_CACHE=1; "
+       "make --no-print-directory -o build/alien-compiler -o build/alien -o build/alien-render -o build/alien-run "
+       "HOST_OS=Darwin HOST_ARCH=arm64 BUILD_CACHE_DIR=\"$d/cache\" RENDER_JOBS=2 render-src; "
+       "[ -s \"$OUT_DIR/py/src/xa_air.py\" ]; [ \"$(stat -f %Mp%Lp \"$d/cache/render-stamps\")\" = 0700 ]"))
+
+;; Exercise two full entropy chunks and a short tail, and reject non-lowercase or repeated output.
+(def- mh-rand-src () -> str
+  (cat "(import exp.sh :as sh)\n"
+       "(def xa-cli-main () (!fs-ro)\n"
+       "  (let ((a (sh/rand-hex 513)) (b (sh/rand-hex 513)))\n"
+       "    (if (and (fx= (len a) 1026) (fx= (len b) 1026) (not (equal a b)))\n"
+       "        (check-hex a 0) 1)))\n"
+       "(def check-hex ((s str) (i i64)) -> i64\n"
+       "  (if (fx= i (len s)) 0\n"
+       "    (let ((c (byte s i)))\n"
+       "      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))\n"
+       "          (check-hex s (fx+ i 1)) 1))))\n"))
+
+;; Check the zero-exec API and verify that capability analysis recognizes even an unannotated entropy call.
+(def- mh-entropy ((tmp str) (st (list i64))) -> (list i64) (!io !fs !exec)
+  (let ((rand-src (cat tmp "/rand.aln")) (caps-src (cat tmp "/rand-caps.aln")))
+    (write-file rand-src (mh-rand-src))
+    (write-file caps-src "(def xa-cli-main () -> i64 (len (sys-random-bytes 1)))\n")
+    (let* ((a (mh-cache-result st "native lowercase rand-hex" (mh-run (list "build/alien-run" "--lib-dir" "lib" rand-src))))
+           (r (mh-run (list "build/alien" "--file" caps-src "--caps" "none" "--bin" (cat tmp "/rand-denied")))))
+      (mh-check a "sys-random-bytes needs fs-ro even without an effect annotation"
+        (and (not (fx= (nth 0 r) 0)) (mh-has-p (nth 2 r) "Capability error"))))))
 
 ;; Expose only the permitted host commands, leaving room for BSD-only tools absent from the Linux /usr/bin.
 (def- mh-emu-tools ((names (list str)) (acc (list str))) -> (list str)
@@ -505,9 +538,9 @@
                 "--symlink" "private/var" "/var" "--ro-bind" "/etc" "/private/etc" "--symlink" "private/etc" "/etc"
                 "--dir" "/System/Library/CoreServices" "--ro-bind" (cat tdir "/SystemVersion.plist")
                 "/System/Library/CoreServices/SystemVersion.plist")
-          (mh-emu-tools (list "sh" "bash" "awk" "cat" "cmp" "cp" "cut" "dirname" "env" "git" "grep" "head" "id" "ln" "ls" "make"
-                              "mkdir" "mktemp" "od" "perl" "readlink" "rm" "rmdir" "sed" "shasum" "sort" "tail" "touch" "tr" "true" "uname" "wc") nil)
-          (mh-emu-stub-args repo (list "stat" "mv" "chmod" "realpath" "dd" "find") nil)
+          (mh-emu-tools (list "sh" "bash" "awk" "cat" "cmp" "cp" "cut" "dirname" "git" "grep" "head" "id" "ln" "ls" "make"
+                              "mkdir" "mktemp" "od" "perl" "printenv" "readlink" "rm" "rmdir" "sed" "shasum" "sort" "tail" "touch" "tr" "true" "uname" "wc") nil)
+          (mh-emu-stub-args repo (list "stat" "mv" "chmod" "realpath" "dd" "find" "env") nil)
           (list "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/dscl") "/usr/bin/dscl"
                 "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/sha256sum") "/usr/bin/sha256sum"
                 "--dir" "/Users/dev" "--bind" repo "/Users/dev/repo" "--ro-bind" tdir "/Users/dev/t"
@@ -573,11 +606,20 @@
                   (st-xao (mh-cache-result st-cache "BSD XAO: cold/warm ELF, cache/key guards, private-group checks and CLI flags"
                             (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
                               (cat "set -eu; ! command -v getent; chmod 1777 /private/tmp; export MH_EMULATED_BSD=1; " (mh-xao-shell)))))
-                  (st-render (if (not (sh/exec-p "/usr/bin/make"))
-                               (mh-skip st-xao "BSD render-src stamp setup" "make not found")
-                               (mh-cache-result st-xao "BSD render-src: physical private stamp directory through /tmp"
-                                 (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
-                                   (mh-render-stamps-shell)))))
+                  (st-rand (mh-cache-result st-xao "lowercase rand-hex without /proc or exec capability"
+                             (mh-emu-run argv "[ ! -e /proc/self ] && build/alien-run --lib-dir lib /Users/dev/t/rand.aln")))
+                  (st-test (if (not (sh/exec-p "build/alien-test"))
+                             (mh-skip st-rand "BSD alien-test --only 0" "build/alien-test not found")
+                             (mh-cache-result st-rand "BSD alien-test --only 0 outside the checkout without /proc"
+                               (mh-emu-run argv "cd /tmp && /Users/dev/repo/build/alien-test --only 0"))))
+                  (st-render (cond
+                               ((not (sh/exec-p "/usr/bin/make"))
+                                (mh-skip st-test "BSD make render-src" "make not found"))
+                               ((not (sh/exec-p "build/alien-render"))
+                                (mh-skip st-test "BSD make render-src" "build/alien-render not found"))
+                               (t
+                                (mh-cache-result st-test "BSD make render-src without /proc"
+                                  (mh-emu-run argv (mh-render-shell))))))
                   (r5 (mh-emu-run argv (cat "printf '(def f () (let ((a 1)) (let ((b 2)) (+ a b))))\\n' > /tmp/g.aln && "
                                             "chmod 640 /tmp/g.aln && build/alien-fmt -i /tmp/g.aln >/dev/null && "
                                             "grep -q 'let\\*' /tmp/g.aln && [ \"$(stat -f %Mp%Lp /tmp/g.aln)\" = 0640 ] && echo FMT_OK"))))
@@ -608,10 +650,12 @@
          (st4 (mh-cache-result st3 "Native BSD XAO: cold/warm ELF, cache/key guards and CLI flags"
                 (mh-run (list "/bin/sh" "-c" (mh-xao-shell))))))
     (sh/rm-rf d)
-    (if (null (sh/which "make"))
-      (mh-skip st4 "BSD Make cache" "make not found")
-      (mh-cache-result st4 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
-        (mh-run (list "/bin/sh" "-c" (mh-cache-shell)))))))
+    (let ((st5 (mh-cache-result st4 "native Darwin alien-test --only 0"
+                 (mh-run (list "build/alien-test" "--only" "0")))))
+      (if (null (sh/which "make"))
+        (mh-skip st5 "BSD Make cache" "make not found")
+        (mh-cache-result st5 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
+          (mh-run (list "/bin/sh" "-c" (mh-cache-shell))))))))
 
 ;; Linux + qemu-aarch64 heavy check: the dispatcher-enabled compiler built as an AArch64 ELF emits the same Mach-O
 ;; compiler object as build/alien-compiler (the stage1 object `make bootstrap BOOTSTRAP_OBJ=...` links on macOS).
@@ -644,7 +688,7 @@
       (let* ((macos (mh-macos-host-p))
              (s1 (mh-common tmp (list 0 0 0) macos))
              (s2 (mh-stage0 tmp (mh-dispatch tmp s1 macos)))
-             (s2b (mh-prelude-check s2))
+             (s2b (mh-entropy tmp (mh-prelude-check s2)))
              (s3 (if macos
                    (mh-macos-live tmp (mh-macos tmp s2b))
                    (mh-emu tmp (mh-skip s2b "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"

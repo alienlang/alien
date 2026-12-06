@@ -1,5 +1,5 @@
 // [Alien pure view (js) | 772 fns, 0 structs | 331 effectful]
-// effects: sys-exec=117, spawn=13, io=2
+// effects: sys-exec=119, spawn=13, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1078,8 +1078,12 @@ function xatCompilerModules() {
     "xa_air_rt_w1_data_bytes",
     "xa_air_rt_w1_data_poly",
     "xa_air_rt_w1_sys",
+    "xa_air_rt_w1_sys_gc",
+    "xa_air_rt_w1_sys_gc_b",
+    "xa_air_rt_w1_sys_io",
     "xa_air_rt_w1_fd",
     "xa_air_rt_w2_sb",
+    "xa_air_rt_w2_sb_iso",
     "xa_air_rt_w2_par",
     "xa_air_rt_w2_par_lock",
     "xa_air_rt_w2_par_pool",
@@ -1103,6 +1107,19 @@ function xatCompilerModules() {
     "xa_air_ra_emit",
     "xa_be_x64",
     "xa_be_a64",
+    "xa_be_a64_asm_a",
+    "xa_be_a64_asm_b",
+    "xa_be_a64_elf",
+    "xa_be_a64_abi",
+    "xa_be_a64_isel_a",
+    "xa_be_a64_isel_b",
+    "xa_be_a64_term",
+    "xa_be_a64_api_a",
+    "xa_be_a64_api_b",
+    "xa_be_a64_prog_a",
+    "xa_be_a64_prog_b",
+    "xa_be_a64_selftest_a",
+    "xa_be_a64_selftest_b",
     "xa_be_wasm",
     "xa_be_wasm_isel",
     "xa_comp_mac",
@@ -1114,6 +1131,7 @@ function xatCompilerModules() {
     "xa_comp_o2_noalloc",
     "xa_comp_caps",
     "xa_comp_mod",
+    "xa_comp_modscope",
     "xa_acr_driver",
     "xa_acr_x64_switch",
     "xa_acr_a64_switch",
@@ -1322,6 +1340,7 @@ function xatStage0NativeOnlyNames() {
     "sys-getcwd",
     "sys-unlink",
     "sys-exec",
+    "sys-random-bytes",
     "proc-spawn",
     "proc-write",
     "proc-read-line",
@@ -21242,7 +21261,7 @@ function xatMktempDir(parent) {
     [
       "/bin/sh",
       "-c",
-      ("PATH=/usr/bin:/bin; umask 077; d=$1; " + "if [ -n \"$d\" ]; then mkdir -p -- \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; " + "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d -- \"$d/xa_self_test.XXXXXXXX\""),
+      ("PATH=/usr/bin:/bin; umask 077; d=$1; " + "if [ -n \"$d\" ]; then mkdir -p \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; " + "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d \"$d/xa_self_test.XXXXXXXX\""),
       "sh",
       parent
     ],
@@ -21257,11 +21276,57 @@ function xatMktempDir(parent) {
   }
 }
 
-/** Dispatch phase index 0..23 to its runner, skipping Phase 3 if Phase 1 did not produce parity output. */
+/** Run the native phase subset and mark Linux-only or otherwise unported coverage separately. */
+/** @caps (!io !fs !exec) */
+function xatDarwinPhase(n, cfg, td) {
+  const phase = al_str(n);
+  const label = ("Phase " + phase + ": Linux ELF/kernel or unported fixtures");
+  appendFile(xatPathJoin(td, "skips.log"), ("Darwin|" + label + "\n"));
+  if ((!(al_truthy(xatIntInList(n, [1n, 6n, 7n, 8n, 9n, 17n, 18n, 19n, 21n]))))) {
+    return sym("xat-skipped");
+  } else {
+    const root = xatSlRoot(cfg.get("dir"));
+    const cwd = sysGetcwd();
+    const r = sysExec(
+      [
+        "/bin/sh",
+        "-c",
+        "cd \"$1\" || exit; shift; exec \"$@\"",
+        "sh",
+        root,
+        "build/alien-run",
+        "--lib-dir",
+        "lib",
+        "tests/multi_target/darwin_portable_test.aln",
+        "--",
+        phase,
+        td,
+        xatDmAbs(cfg.get("compiler"), cwd),
+        xatDmAbs(cfg.get("eval"), cwd),
+        xatDmAbs(cfg.get("cli"), cwd)
+      ],
+      ""
+    );
+    if (al_equal(head(tail(r)), "")) {
+      null;
+    } else {
+      print(xatRstripNl(head(tail(r))));
+    }
+    if ((head(r) === 0n)) {
+      return null;
+    } else {
+      return ("Darwin Phase " + phase + " failed (rc=" + al_str(head(r)) + "): " + nth(2n, r));
+    }
+  }
+}
+
+/** Dispatch phase index 0..23, using the native Mach-O subset instead of executing Linux ELF fixtures on Darwin. */
 /** @caps (!io !fs !net !exec !actors !try) */
 function xatRunPhaseN(n, cfg, td, pexp) {
   if ((n === 0n)) {
     return [xatRunPhase0(cfg), pexp];
+  } else if (al_truthy(cfg.get("darwin"))) {
+    return [xatDarwinPhase(n, cfg, td), pexp];
   } else if ((n === 1n)) {
     return xatRunPhase1(cfg, td);
   } else if ((n === 2n)) {
@@ -21394,7 +21459,9 @@ function xatPrintSkipsLoop(s, idx, n) {
     if ((bar < 0n)) {
       null;
     } else {
-      print(("  [SKIP] " + al_sub(line, al_wrap((bar + 1n)), al_len(line)) + ": " + al_sub(line, 0n, bar) + " not found"));
+      const tool = al_sub(line, 0n, bar);
+      const label = al_sub(line, al_wrap((bar + 1n)), al_len(line));
+      print(("  [SKIP] " + label + (al_equal(tool, "Darwin") ? " on Darwin" : (": " + tool + " not found"))));
     }
     return xatPrintSkipsLoop(s, al_wrap((end + 1n)), n);
   }
@@ -21426,34 +21493,11 @@ function xatRunPhaseList(phases, cfg, td, pexp, npass, fails, nws, nps) {
     if ((e === null)) {
       return xatRunPhaseList(tail(phases), cfg, td, pexp2, al_wrap((npass + 1n)), fails, ((xatSkipCount(td) > sk0) ? al_wrap((nws + 1n)) : nws), nps);
     } else if (al_eq(e, sym("xat-skipped"))) {
-      print(("  [SKIP] Phase " + al_str(n) + " executed nothing (prerequisite phase did not pass)"));
+      print(("  [SKIP] Phase " + al_str(n) + " executed nothing"));
       return xatRunPhaseList(tail(phases), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1n)));
     } else {
       print(("  [FAIL] " + e));
       return xatRunPhaseList(tail(phases), cfg, td, pexp2, npass, cons(e, fails), nws, nps);
-    }
-  }
-}
-
-/** Sequential 0..23 phase runner honoring `--only` and tracking passed, passed-with-skips, skipped, and failed phases. */
-/** @caps (!io !fs !net !exec !actors !try) */
-function xatRunAll(n, cfg, td, pexp, npass, fails, nws, nps) {
-  if ((n >= xatTotalPhases())) {
-    return [npass, reverse(fails), nws, nps];
-  } else if (((cfg.get("only") >= 0n) && (!(n === cfg.get("only"))))) {
-    return xatRunAll(al_wrap((n + 1n)), cfg, td, pexp, npass, fails, nws, nps);
-  } else {
-    const sk0 = xatSkipCount(td);
-    const [e, pe2] = xatRunPhaseN(n, cfg, td, pexp);
-    const pexp2 = ((n === 1n) ? pe2 : pexp);
-    if ((e === null)) {
-      return xatRunAll(al_wrap((n + 1n)), cfg, td, pexp2, al_wrap((npass + 1n)), fails, ((xatSkipCount(td) > sk0) ? al_wrap((nws + 1n)) : nws), nps);
-    } else if (al_eq(e, sym("xat-skipped"))) {
-      print(("  [SKIP] Phase " + al_str(n) + " executed nothing (prerequisite phase did not pass)"));
-      return xatRunAll(al_wrap((n + 1n)), cfg, td, pexp2, npass, fails, nws, al_wrap((nps + 1n)));
-    } else {
-      print(("  [FAIL] " + e));
-      return xatRunAll(al_wrap((n + 1n)), cfg, td, pexp2, npass, cons(e, fails), nws, nps);
     }
   }
 }
@@ -21550,7 +21594,7 @@ function xatCleanupAndFinishCfg(cfg, td, t0, res) {
   if ((!al_truthy(workerP))) {
     print(("=== SUMMARY: PASS=" + al_str(al_wrap((npass - nws))) + " PASS-WITH-SKIPS=" + al_str(nws) + " SKIPPED-PHASES=" + al_str(nps) + " FAIL=" + al_str(nfail) + " SKIP=" + al_str(nskip) + " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
     if ((nskip > 0n)) {
-      print("Skipped checks (optional tool missing; NOT counted as PASS):");
+      print("Skipped checks (NOT counted as PASS):");
       xatPrintSkipsLoop(skips, 0n, al_len(skips));
     }
     if ((nfail > 0n)) {
@@ -21574,7 +21618,7 @@ function xatCleanupAndFinishCfg(cfg, td, t0, res) {
   } else if ((nfail === 0n)) {
     if ((!al_truthy(workerP))) {
       if (((nskip > 0n) || (nps > 0n))) {
-        print(("PASSED WITH " + al_str(nskip) + " SKIPPED CHECKS: " + al_str(al_wrap((npass - nws))) + " phases fully passed, " + al_str(nws) + " passed with skipped sub-checks, " + al_str(nps) + " phases skipped entirely; optional tools missing (see [SKIP] lines; skipped checks are NOT verified) (" + al_str(totMs) + " ms total)"));
+        print(("PASSED WITH " + al_str(nskip) + " SKIPPED CHECKS: " + al_str(al_wrap((npass - nws))) + " phases fully passed, " + al_str(nws) + " passed with skipped sub-checks, " + al_str(nps) + " phases skipped entirely (see [SKIP] lines; skipped checks are NOT verified) (" + al_str(totMs) + " ms total)"));
       } else {
         print(("ALL " + al_str(npass) + " PURE-LISP ZERO-PYTHON VERIFICATION PHASES PASSED (" + al_str(totMs) + " ms total, 0 optional-tool checks SKIPPED)!"));
       }
@@ -22052,6 +22096,7 @@ function xatMainRun(t0, cfg) {
       if (((cfg.get("only") < 0n) &&
         (cfg.get("phases") === null) &&
         (!al_truthy(workerP)) &&
+        (!al_truthy(cfg.get("darwin"))) &&
         (cfg.get("jobs") > 1n))) {
         return xatCleanupAndFinishCfg(cfg, td, t0, xatRunParallelPhases(cfg, td));
       } else {
@@ -22082,13 +22127,22 @@ function xatRunPhases(td, t0, ...steps) {
   return [sym("let"), [[sym("td#"), td], [sym("t0#"), t0]], [sym("xat-run-phases-step"), sym("td#"), sym("t0#"), ...steps]];
 }
 
-/** Directory of the running binary from the kernel (/proc/<our pid>/exe via the helper shell's PPID), "" if unknown. */
-/** @caps !exec */
+/** Find the executable directory via Linux procfs, else argv/PATH and bounded BSD readlink resolution. */
+/** @caps (!io !exec) */
 function xatSelfDir() {
-  const ex = sysExec(["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "");
-  const out = xatTrim(nth(1n, ex));
-  if (((nth(0n, ex) === 0n) && (al_len(out) > 1n) && (al_at(out, 0n) === 47n))) {
-    return xatDirname(out);
+  const ex = sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      ("xat_path=$PATH; PATH=/usr/bin:/bin; p=$(readlink \"/proc/$PPID/exe\" 2>/dev/null); xat_proc=$p; " + "if [ -z \"$p\" ]; then p=$1; case $p in */*) ;; *) p=$(PATH=$xat_path command -v \"$p\") || exit 1 ;; esac; fi; case $p in /*) ;; *) p=$PWD/$p ;; esac; " + "i=0; while [ -L \"$p\" ]; do [ \"$i\" -lt 40 ] || exit 1; q=$(readlink \"$p\") || exit 1; case $q in /*) p=$q ;; *) p=${p%/*}/$q ;; esac; i=$((i+1)); done; " + "[ -n \"$xat_proc\" ] || { [ -f \"$p\" ] && [ -x \"$p\" ] || exit 1; }; CDPATH= cd -P \"${p%/*}/.\" && pwd -P"),
+      "_",
+      head(sysArgv())
+    ],
+    ""
+  );
+  const out = xatRstripNl(nth(1n, ex));
+  if (((nth(0n, ex) === 0n) && (al_len(out) > 0n) && (al_at(out, 0n) === 47n))) {
+    return out;
   } else {
     return "";
   }
@@ -22117,7 +22171,7 @@ function xatResolveDefault(cfg, key, dflt, cand) {
 }
 
 /** Resolve default tool and repo paths relative to the running executable when located inside an Alien checkout. */
-/** @caps (!fs-ro !exec) */
+/** @caps (!io !fs-ro !exec) */
 function xatResolveDefaults(cfg) {
   const sd = xatSelfDir();
   const root0 = (al_equal(sd, "") ? "" : xatDirname(sd));
@@ -22153,7 +22207,11 @@ function xatSelectedHas6(cfg) {
 function xaCliMain() {
   const t0 = sysTimeNs();
   const cfg0 = xatParseArgs(tail(sysArgv()));
-  const cfg = ((cfg0.get("bad-arg") === null) ? xatResolveDefaults(cfg0) : cfg0);
+  const cfg = (
+    (cfg0.get("bad-arg") === null)
+      ? mapPut(xatResolveDefaults(cfg0), "darwin", al_equal(head(tail(sysExec(["uname", "-sm"], ""))), "Darwin arm64\n"))
+      : cfg0
+  );
   if ((!(cfg.get("bad-arg") === null))) {
     print(("usage error: " + cfg.get("bad-arg")));
     print(xatUsageLine());
@@ -22161,7 +22219,10 @@ function xaCliMain() {
   } else if ((!(cfg.get("help") === null))) {
     print(xatUsageLine());
     return 0n;
-  } else if (((cfg.get("worker") === null) && al_truthy(xatSelectedHas6(cfg)) && (!al_truthy(xatCookieOk())))) {
+  } else if (((!al_truthy(cfg.get("darwin"))) &&
+    (cfg.get("worker") === null) &&
+    al_truthy(xatSelectedHas6(cfg)) &&
+    (!al_truthy(xatCookieOk())))) {
     print("[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.");
     print("  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and build/alien-runner set this automatically; or skip with --phases excluding 6)");
     return 2n;

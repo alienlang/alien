@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1111 fns, 0 structs | 125 effectful]
+// [Alien pure view (js) | 1112 fns, 0 structs | 124 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2430,11 +2430,13 @@ function xaJitAlnWholeP(hmod, symalist) {
  */
 /** @caps (!jit !io !try) */
 function xaJitAlnCompileX64(forms, symalist, jitvbase, entry) {
-  const uforms = xaExpandUserMacros(forms);
+  const upm = xaExpandUserMacrosPm(forms, null, null);
+  const uforms = head(upm);
+  const pm = tail(upm);
   const embed = al_or(xaFormsUseStdP([uforms]), () => xaAirRestApplyPlpP(uforms));
   const r = xaTry(
     (() => {
-      return xaJitAlnOverlap(uforms, embed, symalist, jitvbase, entry);
+      return xaJitAlnOverlap(uforms, embed, symalist, jitvbase, entry, pm);
     })
   );
   if (al_equal(al_at(r, 0n), sym("ok"))) {
@@ -4787,10 +4789,11 @@ function xaXaoOptHooksA64(localSet, force_2) {
 
 /** Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`. */
 /** @caps (!jit !io !try) */
-function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
+function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P, xmeP) {
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const mforms = xaExpandProgramIf(forms0, ifm);
-  const privmap = (al_truthy(xaModHasFormsP(forms0)) ? tail(xaModUnitIface(forms0, ifm)) : null);
+  const uforms = (al_truthy(xmeP) ? head(xaModXaoPrivmeta(forms0)) : forms0);
+  const mforms = xaExpandProgramIf(uforms, ifm);
+  const privmap = xaModUnitPrivmap(forms0, ifm, xmeP);
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
@@ -4900,13 +4903,13 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
 /** Compile one AArch64 module into `XAO1` text format. */
 /** @caps (!jit !io !try) */
 function xaCompileXaoA64Core(forms0, objid, extalist, forcehooks, ifitems) {
-  return xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null);
+  return xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null, null);
 }
 
 /** Compile one AArch64 module into `XAO7` binary format. */
 /** @caps (!jit !io !try) */
 function xaCompileXao7A64Core(forms0, objid, extalist, forcehooks, ifitems) {
-  return xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true);
+  return xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true, null);
 }
 
 /** Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`. */
@@ -5179,10 +5182,11 @@ function xaAirXaoX64CompilePar(funcs, modData, fnLblMap, dataMap, cmod) {
  * x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
  */
 /** @caps (!jit !io !try) */
-function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
+function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P, xmeP) {
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const mforms = xaExpandProgramIf(forms0, ifm);
-  const privmap = (al_truthy(xaModHasFormsP(forms0)) ? tail(xaModUnitIface(forms0, ifm)) : null);
+  const uforms = (al_truthy(xmeP) ? head(xaModXaoPrivmeta(forms0)) : forms0);
+  const mforms = xaExpandProgramIf(uforms, ifm);
+  const privmap = xaModUnitPrivmap(forms0, ifm, xmeP);
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
@@ -5288,13 +5292,13 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
 /** Compile one x86-64 AIR module into text-format `XAO1`. */
 /** @caps (!jit !io !try) */
 function xaCompileXaoAirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
-  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null);
+  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null, null);
 }
 
 /** Compile one x86-64 AIR module into binary `XAO7`. */
 /** @caps (!jit !io !try) */
 function xaCompileXao7AirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
-  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true);
+  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true, null);
 }
 
 /**
@@ -6289,7 +6293,7 @@ function xaXifStripDef(f) {
 /** Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking. */
 /** @caps !jit */
 function xaXaoIface(forms0) {
-  return xaXaoIfaceCore(forms0, null, null, true);
+  return xaXaoIfaceCore(forms0, null, null, true, null);
 }
 
 /**
@@ -6307,7 +6311,7 @@ function xaXaoIfaceWith(forms0, extforms) {
   const items = (pairp(extforms) ? head(extforms) : null);
   const _ok = xaXaoChkIfitems(items);
   const ifm = xaXifPickItemMetas(items, null);
-  return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)));
+  return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), null);
 }
 
 /**
@@ -6356,14 +6360,20 @@ function xaXifUdefsSigTypes(defs, acc) {
  * and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
  */
 /** @caps !jit */
-function xaXaoIfaceCore(forms0, ifm, pins, partial) {
-  const _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0, null, null));
-  const hasMac = xaUmacHasDefmacroP(forms0);
-  const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0));
-  const mforms0 = (al_truthy(hasMac) ? xaExpandProgramIf(forms0, ifm) : (al_truthy(hasMod) ? xaXifExpandModForms(forms0, ifm, partial) : forms0));
-  const uif = (al_truthy(xaModHasFormsP(forms0)) ? xaModUnitIface(forms0, ifm) : cons(null, null));
+function xaXaoIfaceCore(forms0, ifm, pins, partial, xmeP) {
+  const tp0 = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  const forms0b = head(tp0);
+  const _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, null, null));
+  const hasMac = xaUmacHasDefmacroP(forms0b);
+  const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0b));
+  const mforms0 = (al_truthy(hasMac) ? xaExpandProgramIf(forms0b, ifm) : (al_truthy(hasMod) ? xaXifExpandModForms(forms0b, ifm, partial) : forms0b));
+  const uif = (al_truthy(xaModHasFormsP(forms0b)) ? xaModUnitIface(forms0b, ifm) : cons(null, null));
   const modMetas = head(uif);
-  const privmap = tail(uif);
+  const privmap = (
+    (tail(tp0) === null)
+      ? tail(uif)
+      : xaModPrivUnion(xaAvlKeysStk([tail(tp0)], null), tail(tp0), tail(uif))
+  );
   const tares = xaTaXifExpandIf(mforms0, ifm);
   const mforms = head(tares);
   const tmetas = tail(tares);
@@ -6385,15 +6395,19 @@ function xaXaoIfaceCore(forms0, ifm, pins, partial) {
   const gpubSet = tail(gpub);
   const gpubKeys = ((privmap === null) ? null : xaAvlKeysStk([gpubSet], null));
   const udefs0 = xaXifPick(mforms, ["def", "defun"], null);
-  const implDefs = xaXifPick(xaTrmLowerImpls(mforms, null), ["def", "defun"], null);
+  const implDefs0 = xaXifPick(xaTrmLowerImpls(mforms, null), ["def", "defun"], null);
+  const implDefs = ((privmap === null) ? implDefs0 : head(xaModFilterPubDefs(implDefs0, privmap, null, null)));
   const udefs = ((implDefs === null) ? udefs0 : xaAppendFast(udefs0, implDefs));
   const sigTypes = ((privmap === null) ? null : xaXifUdefsSigTypes(udefs, null));
   const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
-  const metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaTrMetas(mforms)));
+  const metas = xaAppendFast(
+    modMetas,
+    xaAppendFast(pubMetas, xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, null))
+  );
   const r1 = xaXifSigLines(reverse(udefs), stypes, null, null, null);
   const r2 = xaXifSigLines(reverse(gdefs), stypes, true, tail(r1), head(r1));
   const trigs0 = xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)));
-  const mtrig = xaXifModTriggers(forms0, null, trigs0);
+  const mtrig = xaXifModTriggers(forms0b, null, trigs0);
   const trigs = xaXifSlashModTriggers(trigs0, head(mtrig), tail(mtrig));
   const tline = xaJoinRev(cons("\n", xaXifJoinNames(trigs, ["T"])));
   const mlines = xaXifMetaLines(metas, null);
@@ -6984,17 +6998,18 @@ function xaUxdReadCompileReq(req, fingerprint) {
 }
 
 /**
- * Compile pre-macro-expanded forms for a daemon `compile-v2` request through the AIR x86-64 pipeline (request caps,
- * shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold `alien` build) and write the ELF.
+ * Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
+ * x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
+ * `alien` build) and write the ELF.
  */
 /** @caps (!jit !try !fs) */
-function xaUxdHandleCompileAir(forms, req) {
+function xaUxdHandleCompileAir(fpm, req) {
   const caps = nth(3n, req);
   const traceFn = nth(8n, req);
   const tfn = ((stringp(traceFn) && (al_len(traceFn) > 0n)) ? traceFn : null);
   const tcRaw = xaNthSafe(13n, req);
   const tcMode = (al_eq(tcRaw, sym("strict")) ? sym("strict") : ((!(tcRaw === null)) ? true : null));
-  const cmod = xaAirPrepCmodTc(forms, ((caps === null) ? "all" : caps), nth(4n, req), nth(10n, req), nth(5n, req), nth(6n, req), nth(7n, req), tfn, true, tcMode, true);
+  const cmod = xaAirPrepCmodTc(head(fpm), ((caps === null) ? "all" : caps), nth(4n, req), nth(10n, req), nth(5n, req), nth(6n, req), nth(7n, req), tfn, true, tcMode, ((tail(fpm) === null) ? true : tail(fpm)));
   const packed = xaCompileAirM4bCmodElf(cmod, nth(10n, req));
   const _ = xaWriteElfRaw(nth(2n, req), packed);
   return ("OK " + (al_str(head(packed)) + "\n"));
@@ -7016,10 +7031,10 @@ function xaUxdErrLine(v) {
 
 /** Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line. */
 /** @caps (!jit !try !fs) */
-function xaUxdCompileAirReply(req, forms) {
+function xaUxdCompileAirReply(req, fpm) {
   const res = xaTry(
     (() => {
-      return xaUxdHandleCompileAir(forms, req);
+      return xaUxdHandleCompileAir(fpm, req);
     })
   );
   if (al_equal(al_at(res, 0n), sym("ok"))) {
@@ -7149,7 +7164,7 @@ function xaUxdHandleEval(cfd, line) {
 
 /**
  * Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
- * and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+ * and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
  */
 /** @param {string} line @caps (!try !fs !jit) */
 function xaUxdPrepCompile(line, fingerprint) {
@@ -9981,7 +9996,8 @@ function xaUmacPrepOpts(forms0, allowStash, ifm) {
   const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
   const _tmc = xaTrChkMacroCollide(mforms, ifm);
   const startId = (xaUmacMaxMgLoop([mforms], 0n) + 1n);
-  return [hasm, mforms, startId, impUnqual];
+  const scope = (al_truthy(hasm) ? xaModScopeBindMap(forms, ifm) : null);
+  return [hasm, mforms, startId, impUnqual, scope];
 }
 
 /** Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes). */
@@ -10314,6 +10330,7 @@ function xaUmacRunPassCore(forms, startId, passNum, allowPre, hset, left, ifm, s
   const seenUnit2 = xaTrMacroNames(uforms, seenUnit);
   const _tmc = xaTrChkMacroSet(uforms, ifm, seenUnit2);
   const _tic = xaTrChkUnqualImports(uforms, ifm, impUnqual);
+  const _tnc = xaUmacChkTraitNames(uforms, impUnqual);
   if ((xaUmacHasDefmacroP(forms) === null)) {
     return cons(true, [forms, hset, seenUnit2]);
   } else if ((passNum >= 16n)) {
@@ -10377,6 +10394,7 @@ function xaUmacRunPassTryMpm(forms, startId, passNum, hset, left, seenAll, impUn
       const seen2 = xaTrMacroNames(forms, seenAll);
       const _tmc = xaTrChkMacroSet(forms, null, seen2);
       const _tic = xaTrChkUnqualImports(forms, null, impUnqual);
+      const _tnc = xaUmacChkTraitNames(forms, impUnqual);
       const hasm = xaUmacHasDefmacroP(forms);
       const _symc = (
         (al_truthy(hasm) && (passNum > 0n) && (!(mpmAllowed === null)))
@@ -10491,20 +10509,44 @@ function xaMhStrip(forms) {
 }
 
 /**
+ * Privacy map of the `__xa_mod_priv_meta` record that module flattening put in macro-expanded `forms` (nil without
+ * modules): enforcement strips the record before struct/data/trait expansion runs, so callers keep the map.
+ */
+function xaUmacOutPrivmap(hasm, forms) {
+  if (al_truthy(hasm)) {
+    return nth(1n, xaModFindPrivmeta(forms, null, null, null, null));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Give the helpers struct/data/trait expansion generated after a user-macro expansion stripped `__xa_mod_priv_meta`
+ * (`make-*`, predicates, accessors, updaters, impl helpers, specializations of a private generic) the module privacy
+ * the final enforcement of a macro-free build gives them, so `--no-macro-cache` matches a warm Tier-1 build byte for
+ * byte.
+ */
+function xaModLocalizeGenPrivs(forms, pm) {
+  return xaModLocalizePrivDefs(forms, pm, null);
+}
+
+/**
  * Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
- * dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
+ * dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
+ * `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
  */
 /** @caps !jit */
 function xaExpandUserMacrosSafeOpts(forms0, allowStash, ifm) {
   if ((xaUmacHasDefmacroP(forms0) === null)) {
     const _chkx = xaUmacChkNoXamDefs(forms0);
-    return cons(true, forms0);
+    return cons(true, cons(forms0, null));
   } else {
     const pr = xaUmacPrepOpts(forms0, allowStash, ifm);
     const hasm = nth(0n, pr);
     const mforms = nth(1n, pr);
     const startId = nth(2n, pr);
     const impUnqual = nth(3n, pr);
+    const scope = nth(4n, pr);
     const res = xaUmacRunPassCore(mforms, startId, 0n, null, null, xaUmacTotalFuel(), ifm, null, impUnqual);
     if ((head(res) === null)) {
       return res;
@@ -10513,13 +10555,14 @@ function xaExpandUserMacrosSafeOpts(forms0, allowStash, ifm) {
       const hset = nth(1n, tail(res));
       const out1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(out0)) : out0);
       const _chk = xaCheckNoInternalOpsOpts(out1, allowStash);
+      const _msc = xaUmacChkScopeTraits(out1, scope);
       const out = xaUmacPruneDeadHelpers(out1, hset);
-      return cons(true, out);
+      return cons(true, cons(out, xaUmacOutPrivmap(hasm, out0)));
     }
   }
 }
 
-/** Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`. */
+/** Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t forms . privmap)` or `(nil . err-msg)`. */
 /** @caps (!try !jit) */
 function xaExpandUserMacrosTry(forms0) {
   const htry = xaTry(
@@ -10536,7 +10579,7 @@ function xaExpandUserMacrosTry(forms0) {
       })
     );
     if (al_equal(al_at(xtry, 0n), sym("ok"))) {
-      return cons(true, forms0);
+      return cons(true, cons(forms0, null));
     } else {
       return cons(null, (stringp(al_at(xtry, 1n)) ? al_at(xtry, 1n) : formatSexp(al_at(xtry, 1n))));
     }
@@ -10554,6 +10597,7 @@ function xaExpandUserMacrosTry(forms0) {
       const mforms = nth(1n, pr);
       const startId = nth(2n, pr);
       const impUnqual = nth(3n, pr);
+      const scope = nth(4n, pr);
       const res = xaUmacRunPassTryCore(mforms, startId, 0n, null, xaUmacTotalFuel(), null, impUnqual);
       if ((head(res) === null)) {
         return res;
@@ -10564,7 +10608,8 @@ function xaExpandUserMacrosTry(forms0) {
             const hset = tail(tail(res));
             const out1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(out0)) : out0);
             const _chk = xaCheckNoInternalOps(out1);
-            return xaUmacPruneDeadHelpers(out1, hset);
+            const _msc = xaUmacChkScopeTraits(out1, scope);
+            return cons(xaUmacPruneDeadHelpers(out1, hset), xaUmacOutPrivmap(hasm, out0));
           })
         );
         if (al_equal(al_at(etry, 0n), sym("ok"))) {
@@ -10583,20 +10628,31 @@ function xaExpandUserMacrosOpts(forms0, allowStash) {
   return xaExpandUserMacrosIf(forms0, allowStash, null);
 }
 
-/** Expand user macros after recognizing field type names supplied by sibling XIF metadata. */
+/**
+ * Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;
+ * returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
+ */
 /** @caps !jit */
-function xaExpandUserMacrosIf(forms0, allowStash, ifm) {
-  if ((xaUmacHasDefmacroP(forms0) === null)) {
-    const _chkx = xaUmacChkNoXamDefs(forms0);
-    return forms0;
+function xaExpandUserMacrosPm(forms0, allowStash, ifm) {
+  const forms1 = forms0;
+  const spm = null;
+  if ((xaUmacHasDefmacroP(forms1) === null)) {
+    const _chkx = xaUmacChkNoXamDefs(forms1);
+    return cons(forms1, spm);
   } else {
-    const r = xaExpandUserMacrosSafeOpts(forms0, allowStash, ifm);
+    const r = xaExpandUserMacrosSafeOpts(forms1, allowStash, ifm);
     if (al_truthy(head(r))) {
-      return tail(r);
+      return cons(head(tail(r)), ((tail(tail(r)) === null) ? spm : tail(tail(r))));
     } else {
       throw new Error(("Macro expansion error: " + tail(r)));
     }
   }
+}
+
+/** Expand user macros after recognizing field type names supplied by sibling XIF metadata. */
+/** @caps !jit */
+function xaExpandUserMacrosIf(forms0, allowStash, ifm) {
+  return head(xaExpandUserMacrosPm(forms0, allowStash, ifm));
 }
 
 /** Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists). */
@@ -10609,25 +10665,6 @@ function xaExpandUserMacros(forms0) {
 /** @caps !jit */
 function xaExpandProgram(forms0) {
   return xaExpandProgramIf(forms0, null);
-}
-
-/** Shares the frontend with standalone builds while keeping XIF type names visible during module flattening. */
-/** @caps !jit */
-function xaExpandProgramIf(forms0, ifm) {
-  if (al_truthy(xaUmacHasDefmacroP(forms0))) {
-    return xaExpandUserMacrosIf(forms0, null, ifm);
-  } else {
-    const forms = xaNormVecLits(forms0);
-    const _chk = xaCheckNoInternalOps(forms);
-    const _chkx = xaUmacChkNoXamDefs(forms);
-    const _nchk = xaModChkNestedModimp(forms);
-    const hasm = xaModHasFormsP(forms);
-    if (al_truthy(hasm)) {
-      return xaModEnforcePrivs(xaExpandModulesIf(forms, ifm));
-    } else {
-      return forms;
-    }
-  }
 }
 
 /** Check whether a formatted `f64` string already contains `.`, `e`, or `E` so integer-valued floats get a `.0` suffix. */
@@ -10891,19 +10928,6 @@ function xaFmtSrcProgLoop(forms, acc, lp, rp) {
     } else {
       return xaFmtSrcProgLoop(nxt, cons("\n\n", cons(fstr, acc)), lp, rp);
     }
-  }
-}
-
-/** Expand macros and modules in `forms0` and print the resulting canonical Alien source program. */
-/** @caps !jit */
-function xaExpandProgramSource(forms0) {
-  const forms = xaExpandProgram(forms0);
-  if ((forms === null)) {
-    return "";
-  } else {
-    const lp = xaStdLparen();
-    const rp = xaStdRparen();
-    return xaFmtSrcProgLoop(forms, null, lp, rp);
   }
 }
 
@@ -12560,7 +12584,7 @@ function xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr) {
   if (((xaUmacHasDefmacroP(uforms) === null) &&
     (hasm === null) &&
     (xaUmacMentionsAny(uforms, pmset) === null))) {
-    return [uforms, null, null];
+    return [uforms, null, null, (al_truthy(hasm) ? tail(xaModUnitIface(uforms, null)) : null)];
   } else {
     const _clash0 = xaUmacChkFnMacroClash(umforms, xaUmacTopMacroNames(umforms, null));
     const startId = (xaUmacMaxMgLoop([otherP, umforms], 0n) + 1n);
@@ -12575,7 +12599,7 @@ function xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr) {
       const macNames = ((seenUnit === null) ? null : xaAvlKeysStk([seenUnit], null));
       const uout1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(uout0)) : uout0);
       const _chk4 = xaCheckNoInternalOps(uout1);
-      return [xaUmacPruneDeadHelpers(uout1, hset), macNames, impNames];
+      return [xaUmacPruneDeadHelpers(uout1, hset), macNames, impNames, xaUmacOutPrivmap(hasm, uout0)];
     }
   }
 }
@@ -12588,17 +12612,16 @@ function xaXaoExpandUnit(unitForms, preludeItems, unitIdxStr) {
 
 /**
  * Expand one XAO unit and format its `.xme` cache payload with a leading `;; xao-xme-meta:` line recording every
- * wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks.
+ * wave-defined macro and unqualified top-level import of the unit for cross-unit linker trait-collision checks, and
+ * a trailing `(__xa_mod_priv_meta ...)` record carrying the module privacy the flattened body no longer shows.
  */
 /** @caps !jit */
 function xaXaoExpandUnitXme(unitForms, preludeItems, unitIdxStr) {
   const res = xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr);
   const hdr = (";; xao-xme-meta: " + (xaStdFormatSexp([nth(1n, res), nth(2n, res)]) + "\n"));
-  const body = (
-    (nth(0n, res) === null)
-      ? ""
-      : xaFmtSrcProgLoop(nth(0n, res), null, xaStdLparen(), xaStdRparen())
-  );
+  const pmf = xaModPrivmetaSrc(nth(3n, res));
+  const out = ((pmf === null) ? nth(0n, res) : xaAppendFast(nth(0n, res), [pmf]));
+  const body = ((out === null) ? "" : xaFmtSrcProgLoop(out, null, xaStdLparen(), xaStdRparen()));
   return (hdr + body);
 }
 
@@ -13028,7 +13051,8 @@ function xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, trace
 
 /**
  * `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
- * instead of reading process argv (so it needs no `!io`), and `pre-p` for pre-macro-expanded forms.
+ * instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
+ * the module privacy map their expansion enforced (`xa-expand-user-macros-try`).
  */
 /** @caps (!jit !try) */
 function xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, tcMode, preP) {
@@ -13075,7 +13099,12 @@ function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, trace
   const strictTc = al_eq(tcMode, sym("strict"));
   const noTc = (al_bool((!al_truthy(strictTc))) && al_bool((!(tcMode === null))));
   const cflags = xaCflagsWithMt(xaCflagsWithTc(cflags0, noTc, strictTc), mtOpts);
-  const uforms = (al_truthy(preP) ? forms : xaExpandUserMacrosOpts(forms, allowStash));
+  const upm = (
+    al_truthy(preP)
+      ? cons(forms, (al_eq(preP, true) ? null : preP))
+      : xaExpandUserMacrosPm(forms, allowStash, null)
+  );
+  const uforms = head(upm);
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd);
   const needsPlp = xaAirRestApplyPlpP(uforms);
@@ -13092,7 +13121,7 @@ function xaAirPrepCmodHead(forms, capsStr, shk, prof, pure, o2, contracts, trace
           )
       )
   );
-  const pforms = xaPrepFormsOpts(uforms, needEmbed, allowStash);
+  const pforms = xaModLocalizeGenPrivs(xaPrepFormsOpts(uforms, needEmbed, allowStash), tail(upm));
   const stdRoots0 = xaAirStdRoots(noStdHooksP, ((al_truthy(shk) && al_truthy(noStdHooksP)) ? 0n : hmask), tfn);
   const stdRoots = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0) : stdRoots0);
   const mod0a = xaCmodNew();
@@ -20386,7 +20415,8 @@ function xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts
   const noTc = (al_bool((!al_truthy(strictTc))) && al_bool((!(tcMode === null))));
   const cflags1 = xaCflagsWithTc(cflags0, noTc, strictTc);
   const cflags = xaCflagsWithMt(cflags1, mtOpts);
-  const uforms = xaExpandUserMacrosOpts(forms, allowStash);
+  const upm = xaExpandUserMacrosPm(forms, allowStash, null);
+  const uforms = head(upm);
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, true, hasUserStd);
   const needsPlp = xaAirRestApplyPlpP(uforms);
@@ -20395,7 +20425,7 @@ function xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts
       ? hasUserStd
       : (al_truthy(needsPlp) ? needsPlp : al_bool((!((hmask & 96n) === 0n))))
   );
-  const pforms = xaPrepFormsOpts(uforms, needEmbed, allowStash);
+  const pforms = xaModLocalizeGenPrivs(xaPrepFormsOpts(uforms, needEmbed, allowStash), tail(upm));
   const stdRoots0a = xaAirStdRoots(true, (al_truthy(shk) ? 0n : hmask), null);
   const stdRoots0 = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0a) : stdRoots0a);
   const mod0a = xaCmodNew();
@@ -21820,16 +21850,17 @@ function xaJitAlnFeMod(mforms) {
  * in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
  * hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
  */
-function xaJitAlnPrepFast(uforms, embed) {
+function xaJitAlnPrepFast(uforms, embed, pm) {
   if (al_truthy(embed)) {
-    return cons(xaPrepFormsWith(uforms, true), null);
+    return cons(xaModLocalizeGenPrivs(xaPrepFormsWith(uforms, true), pm), null);
   } else {
     const flags = xaFeScanFormsOpts(uforms, null);
     const forms = ((!(al_equal((flags & 1n), 0n))) ? xaNvlForms(uforms) : uforms);
     const hasmod = al_bool((!(al_equal((flags & 2n), 0n))));
     const modded = (al_truthy(hasmod) ? xaExpandModules(forms) : forms);
-    const expanded = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded)));
-    return cons(expanded, cons(uforms, expanded));
+    const expanded0 = (al_truthy(hasmod) ? xaExpandMacros(modded) : ((!(al_equal((flags & 4n), 0n))) ? xaExpandMacrosBody(modded, 0n) : (al_truthy(xaTrNeedsP(modded)) ? xaExpandMacrosBody(modded, 0n) : modded)));
+    const expanded = xaModLocalizeGenPrivs(expanded0, pm);
+    return cons(expanded, [uforms, expanded, pm]);
   }
 }
 
@@ -21841,7 +21872,7 @@ function xaJitAlnPrepFast(uforms, embed) {
 function xaJitAlnChkPrep(rchk) {
   if ((rchk === null)) {
     return true;
-  } else if (al_equal(xaPrepFormsWith(head(rchk), null), tail(rchk))) {
+  } else if (al_equal(xaModLocalizeGenPrivs(xaPrepFormsWith(nth(0n, rchk), null), nth(2n, rchk)), nth(1n, rchk))) {
     return true;
   } else {
     throw new Error("xa-jit-aln: the fast stdlib prelude differs from xa-prep-forms-with");
@@ -22040,8 +22071,8 @@ function xaJitAlnOverlapWorthP(full, gchk) {
  * package equals the canonical one; any raise sends `xa-jit-aln-compile-x64` down the canonical order instead.
  */
 /** @caps (!jit !io !try) */
-function xaJitAlnOverlap(uforms, embed, symalist, jitvbase, entry) {
-  const pr = xaJitAlnPrepFast(uforms, embed);
+function xaJitAlnOverlap(uforms, embed, symalist, jitvbase, entry, pm) {
+  const pr = xaJitAlnPrepFast(uforms, embed, pm);
   const rchk = tail(pr);
   const mod1c = xaJitAlnFeMod(head(pr));
   const tr = xaInferTypesModCore(xaInferFixparams(xaShakeMod(mod1c, null)), true, true, true);

@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 165 fns, 0 structs | 86 effectful]
-// effects: spawn=1
+// [Alien pure view (js) | 168 fns, 0 structs | 89 effectful]
+// effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1678,8 +1678,12 @@ function xrtCompilerModules() {
     "src/xa_air_rt_w1_data_bytes.aln",
     "src/xa_air_rt_w1_data_poly.aln",
     "src/xa_air_rt_w1_sys.aln",
+    "src/xa_air_rt_w1_sys_gc.aln",
+    "src/xa_air_rt_w1_sys_gc_b.aln",
+    "src/xa_air_rt_w1_sys_io.aln",
     "src/xa_air_rt_w1_fd.aln",
     "src/xa_air_rt_w2_sb.aln",
+    "src/xa_air_rt_w2_sb_iso.aln",
     "src/xa_air_rt_w2_par.aln",
     "src/xa_air_rt_w2_par_lock.aln",
     "src/xa_air_rt_w2_par_pool.aln",
@@ -1703,6 +1707,19 @@ function xrtCompilerModules() {
     "src/xa_air_ra_emit.aln",
     "src/xa_be_x64.aln",
     "src/xa_be_a64.aln",
+    "src/xa_be_a64_asm_a.aln",
+    "src/xa_be_a64_asm_b.aln",
+    "src/xa_be_a64_elf.aln",
+    "src/xa_be_a64_abi.aln",
+    "src/xa_be_a64_isel_a.aln",
+    "src/xa_be_a64_isel_b.aln",
+    "src/xa_be_a64_term.aln",
+    "src/xa_be_a64_api_a.aln",
+    "src/xa_be_a64_api_b.aln",
+    "src/xa_be_a64_prog_a.aln",
+    "src/xa_be_a64_prog_b.aln",
+    "src/xa_be_a64_selftest_a.aln",
+    "src/xa_be_a64_selftest_b.aln",
     "src/xa_be_wasm.aln",
     "src/xa_be_wasm_isel.aln",
     "src/xa_comp_mac.aln",
@@ -1714,6 +1731,7 @@ function xrtCompilerModules() {
     "src/xa_comp_o2_noalloc.aln",
     "src/xa_comp_caps.aln",
     "src/xa_comp_mod.aln",
+    "src/xa_comp_modscope.aln",
     "src/xa_acr_driver.aln",
     "src/xa_acr_x64_switch.aln",
     "src/xa_acr_a64_switch.aln",
@@ -2911,9 +2929,31 @@ function xrtWave2Jobs(cfg, testConfig, testJobs, leanJobs, fuzzJobs, leanLog) {
   ];
 }
 
+/** Select native Mach-O tests only on the host for which the compiler and tools are built as Mach-O. */
+// local
+/** @caps !exec @returns {boolean} */
+function xrtDarwinArm64P() {
+  const r = sysExec(["/usr/bin/uname", "-sm"], "");
+  return (al_bool((head(r) === 0n)) && al_equal(head(tail(r)), "Darwin arm64\n"));
+}
+
+/** Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers. */
+// local
+/** @param {XrtState} st @caps (!io !fs !exec !try) @returns {XrtState} */
+function xrtDarwinTestBody(st, cfg) {
+  const repo = cfg.get("repo");
+  const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
+  const envp = [cons("PATH", cfg.get("script-path"))];
+  return xrtRunSerialList(st, [
+    xrtCmdJob("alien-test (native Mach-O phases)", "", ["build/alien-test"], envp, wd, null),
+    xrtMkJob(sym("fmt-check"), "alien-fmt --check", "", [xrtFmtCheckFiles(repo), envp, wd]),
+    xrtCmdJob("sync-doc-links --check", "", xrtAlnScript(repo, "tools/scripts/sync-doc-links.aln", ["--check"]), envp, wd, null)
+  ]);
+}
+
 /** Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state. */
 /** @caps (!io !fs !exec !actors !try) */
-function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
+function xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog) {
   const testConfig = sh.mktempDir("alien-tcfg");
   if ((testConfig === null)) {
     return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1n, "", "");
@@ -2933,6 +2973,16 @@ function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
     })() : ((jobs >= 2n) ? xrtRunWave(st1, 1n, xrtWave2Jobs(cfg, testConfig, jobs, jobs, jobs, leanLog)) : xrtRunSerialList(st1, xrtWave2Jobs(cfg, testConfig, 1n, 1n, 1n, leanLog)))));
     sh.rmRf(testConfig);
     return st2;
+  }
+}
+
+/** Use the native phase dispatcher on Darwin and retain the full Linux suite elsewhere. */
+/** @caps (!io !fs !exec !actors !try) */
+function xrtDoTestBody(st, cfg, jobs, leanLog, irvLog) {
+  if (al_truthy(xrtDarwinArm64P())) {
+    return xrtDarwinTestBody(st, cfg);
+  } else {
+    return xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog);
   }
 }
 
