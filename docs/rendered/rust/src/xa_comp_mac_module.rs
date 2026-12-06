@@ -2464,7 +2464,15 @@ pub fn xa_ta_valid_tparams_p(tps: Val, seen: Val) -> Val {
 pub fn xa_ta_valid_meta_p(m: Val) -> Val {
     if pairp(m) {
         if al_truthy(&(xa_proper_list_p(m))) {
-            if ((xa_list_len(m) == 5) || ((xa_list_len(m) == 6) && al_eq(nth(5, m), true))) {
+            if al_truthy(&(if (xa_list_len(m) == 5) {
+                    true
+                } else {
+                    if (xa_list_len(m) == 6) {
+                        (if al_eq(nth(5, m), true) { true } else { xa_ref_mark_shape_p(nth(5, m)) })
+                    } else {
+                        None
+                    }
+                })) {
                 if symbolp(head(m)) {
                     if (string_downcase(head(m).to_string()) == "__xa_type_meta") {
                         {
@@ -2531,7 +2539,7 @@ pub fn xa_ta_seed_metas(ifm: Val, sdmap: Val, tamap: Val) -> Val {
             } else {
                 let nm = string_downcase(nth(1, m));
                 let ent = if (xa_list_len(m) == 6) {
-                    vec![nth(2, m), nth(3, m), nth(4, m), true]
+                    vec![nth(2, m), nth(3, m), nth(4, m), nth(5, m)]
                 } else {
                     vec![nth(2, m), nth(3, m), nth(4, m)]
                 };
@@ -3324,7 +3332,7 @@ pub fn xa_expand_type_aliases_if(forms: Val, ifm: Val) -> Val {
 /// Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
 /// after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 pub fn xa_expand_type_aliases_lim(forms: Val, ifm: Val, nodelim: Val) -> Val {
-    xa_ta_expand_lim_d(xa_ref_desugar(forms), ifm, nodelim)
+    xa_ta_expand_lim_d(xa_ref_desugar_if(forms, ifm), ifm, nodelim)
 }
 
 /// Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
@@ -3345,22 +3353,23 @@ pub fn xa_ta_expand_lim_d(forms: Val, ifm: Val, nodelim: Val) -> Val {
     }
 }
 
-/// Fails closed when a type alias seeded from ANOTHER compilation unit carries a refinement predicate. XIF1
-/// serializes an alias name, arity, type parameters and TARGET, but not the predicate of a refined alias, so
-/// expanding the name here would hand this unit the bare base type and silently drop the contract the
-/// declaring unit wrote on it. The marker rides in slot 5 of the `__xa_type_meta` record, so the mistake is
-/// named at the use site instead of compiling into an unchecked value.
+/// Fails closed when a type alias seeded from ANOTHER compilation unit carries the legacy bare `t` refinement
+/// marker in slot 5 of its `__xa_type_meta` record (an interface that names a refined alias without serializing
+/// its predicate). A `(refine ...)` / `(ctr ...)` mark carries the predicate itself; the refinement pass seeded with
+/// the same metas (`xa-ref-desugar-if`) has validated it and lowered every use, so expansion proceeds.
 pub fn xa_ta_chk_foreign_refined(low: Val, ent: Val) -> Val {
-    if (pairp(ent) && (xa_list_len(ent) == 4) && (!(nth(3, ent)).is_none())) {
+    if (pairp(ent) &&
+        (xa_list_len(ent) == 4) &&
+        (!(nth(3, ent)).is_none()) &&
+        (xa_ref_mark_shape_p(nth(3, ent))).is_none()) {
         panic!("{}", concat("Type error: refined type alias ", concat(low, " is declared in another compilation unit; its refinement predicate does not cross a unit boundary")));
     } else {
         true
     }
 }
 
-/// Marks each `__xa_type_meta` whose alias name is refined in this unit with the trailing `t` slot, so a
-/// sibling unit can tell a published refined alias from a plain one and reject its use rather than read the
-/// bare base type.
+/// Appends to each `__xa_type_meta` whose alias name has a refinement mark in `names` (`xa-ref-export-marks`) that
+/// mark as slot 5, so a sibling unit importing the alias keeps its predicate instead of reading the bare base type.
 pub fn xa_ta_mark_refined_metas(metas: Val, names: Val, acc: Val) -> Val {
     if metas.is_none() {
         reverse(acc)
@@ -3371,8 +3380,8 @@ pub fn xa_ta_mark_refined_metas(metas: Val, names: Val, acc: Val) -> Val {
                     al_truthy(&(xa_proper_list_p(m))) &&
                     (xa_list_len(m) == 5) &&
                     stringp(nth(1, m)) &&
-                    (!(xa_sb_has_p(string_downcase(nth(1, m)), names)).is_none())) {
-                xa_append_fast(m, vec![true])
+                    (!(xa_sb_get_val(string_downcase(nth(1, m)), names)).is_none())) {
+                xa_append_fast(m, vec![xa_sb_get_val(string_downcase(nth(1, m)), names)])
             } else {
                 m
             },
@@ -3384,7 +3393,7 @@ pub fn xa_ta_mark_refined_metas(metas: Val, names: Val, acc: Val) -> Val {
 /// The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 /// or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 pub fn xa_ta_own_metas(forms0: Val, ifm: Val) -> Val {
-    xa_ta_mark_refined_metas(xa_ta_own_metas_d(xa_ref_desugar(forms0), ifm), xa_str_list_to_avl(xa_ref_refined_names(forms0), None), None)
+    xa_ta_mark_refined_metas(xa_ta_own_metas_d(xa_ref_desugar_if(forms0, ifm), ifm), xa_ref_export_marks(forms0, ifm), None)
 }
 
 /// Desugared worker of `xa-ta-own-metas`.
@@ -3402,13 +3411,10 @@ pub fn xa_ta_own_metas_d(forms: Val, ifm: Val) -> Val {
 
 /// `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 /// take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas,
-/// each refined one carrying the marker that makes a sibling's use of it fail closed.
+/// each refined one carrying its serialized refinement mark.
 pub fn xa_ta_xif_expand_if(forms0: Val, ifm: Val) -> Val {
-    let r = xa_ta_xif_expand_d(xa_ref_desugar(forms0), ifm);
-    cons(
-        head(r),
-        xa_ta_mark_refined_metas(tail(r), xa_str_list_to_avl(xa_ref_refined_names(forms0), None), None)
-    )
+    let r = xa_ta_xif_expand_d(xa_ref_desugar_if(forms0, ifm), ifm);
+    cons(head(r), xa_ta_mark_refined_metas(tail(r), xa_ref_export_marks(forms0, ifm), None))
 }
 
 /// Desugared worker of `xa-ta-xif-expand-if`.

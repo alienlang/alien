@@ -752,9 +752,12 @@
 ;; before the purity audit, so only the named definitions and their callees must have a Lean model.
 (def xal-translate-program-roots (forms0 mod-name use-pre roots)
   (xal-let-ok-or xal-fail-mv4
-      ((_internal (if (xal-has-sym-loop (list forms0) '__xat_match_field)
-                    (cons nil "Type error: reserved ADT field marker")
-                    (cons t nil)))
+      ((_internal (cond
+                    ((xal-has-sym-loop (list forms0) '__xat_match_field)
+                     (cons nil "Type error: reserved ADT field marker"))
+                    ((not (null (xal-t15-find-sym (list forms0) "__xal_t18_")))
+                     (cons nil "Reserved extractor name is not allowed in source: __xal_t18_"))
+                    (t (cons t nil))))
        (nforms (if (xal-mnorm-needed-p forms0 nil) (xal-mnorm-eval forms0 nil) (cons t forms0)))
        ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
        ;; an ordinary top-level `m/ord` declaration.  The raw pre-check keeps a hand-written qualified trait
@@ -762,20 +765,21 @@
        (_pc (xal-t9c-precheck-raw nforms))
        (mforms (xal-expand-modules nforms))
        (t15 (xal-t15-desugar mforms))
-       (tforms (xal-t9c-desugar (car t15)))
+       (tforms (xal-t9c-desugar (at t15 0)))
        (forms1 (xal-expand-thread-forms tforms))
        (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))
        (pinfo (xal-verify-purity-and-parse forms)))
     (let ((parsed (cdr pinfo)))
-      (bind (defuns tdecls laws def-map tenv top-other)
+      (bind (defuns tdecls laws def-map tenv0 top-other)
         (xal-collect-parsed-loop parsed nil nil nil nil (map) (map) (map) (map) (map))
-        (let ((vres (with-arena (xal-translate-validate tdecls defuns laws top-other tenv))))
+        (let* ((tenv (xal-tenv-with-rmap tenv0 (at t15 2)))
+               (vres (with-arena (xal-translate-validate tdecls defuns laws top-other tenv))))
           (if (null (car vres))
             (values nil (cdr vres) 0 0)
            (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
             (if (null (car t14))
               (values nil (cdr t14) 0 0)
-            (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre (cdr t15))))
+            (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre (at t15 1))))
               (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))))
 
 ;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.

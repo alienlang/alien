@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18D: a refinement predicate using a binding form the capture check cannot read (`match`, `bind`, `mv-let`,
+;; `recv-match`, `for`) fails closed, since skipping it would let a free name inside capture a use-site binding.
+(type M (i64 p (match p (1 t) (_ nil))))
+(def main () -> i64 0)

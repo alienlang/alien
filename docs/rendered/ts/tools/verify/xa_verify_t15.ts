@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 334 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 332 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -232,7 +232,7 @@ function xanT15FieldRefine(ty: unknown, refs: unknown, aliases: unknown, depth: 
   if ((depth > 32n)) {
     return null;
   } else if ((symbolp(ty) && (!(ty === null)) && aliases.has(stringDowncase(al_str(ty))))) {
-    const r = xanT15RefineShape((aliases.get(stringDowncase(al_str(ty))) ?? null));
+    const r = xanT18RecFollowRefine(ty, aliases, 0n);
     if ((r === null)) {
       return null;
     } else {
@@ -327,13 +327,7 @@ function xanT15NestedT12P(ty: unknown, aliases: unknown, top: boolean, depth: bi
   if ((depth > 64n)) {
     return true;
   } else if ((symbolp(ty) && (!(ty === null)))) {
-    return (
-      al_bool((!al_truthy(top))) &&
-      (
-        al_bool(aliases.has(stringDowncase(al_str(ty)))) &&
-        al_bool((!(xanT15RefineShape((aliases.get(stringDowncase(al_str(ty))) ?? null)) === null)))
-      )
-    );
+    return (al_bool((!al_truthy(top))) && al_bool((!(xanT18RecFollowRefine(ty, aliases, 0n) === null))));
   } else if ((!(pairp(ty) && al_truthy(xanProperListP(ty))))) {
     return null;
   } else if (al_eq(head(ty), sym("quote"))) {
@@ -755,7 +749,13 @@ export function xanT15RwTypes(e: unknown, rc: unknown): unknown {
 /** Struct declaration of one record shape: a value field per key and a presence flag per optional key. */
 // local
 function xanT15StructDecl(ri: unknown): unknown {
-  return cons(sym("struct"), cons(stringToSymbol(al_at(ri, 0n)), xanT15StructFields(al_at(ri, 2n), null)));
+  return cons(
+    sym("struct"),
+    cons(
+      stringToSymbol(al_at(ri, 0n)),
+      xanT18RecOpenStructFields(ri, xanT15StructFields(al_at(ri, 2n), null))
+    )
+  );
 }
 
 /** Field list of xan-t15-struct-decl. */
@@ -1162,7 +1162,17 @@ function xanT15RwTails(xs: unknown, wenv: unknown, want: unknown, allTails: bool
     return [true, reverse(acc), xanT15JoinKinds(ks)];
   } else {
     const tailP = (al_truthy(allTails) ? allTails : al_bool((tail(xs) === null)));
-    const r = xanT15RwExpr(head(xs), wenv, (al_truthy(tailP) ? want : null));
+    const r0 = xanT15RwExpr(head(xs), wenv, (al_truthy(tailP) ? want : null));
+    const co = (
+      (al_truthy(tailP) &&
+        al_truthy(al_at(r0, 0n)) &&
+        stringp(want) &&
+        stringp(al_at(r0, 2n)) &&
+        (!(al_equal(al_at(r0, 2n), want))))
+        ? xanT18RecCoerceOpen(al_at(r0, 1n), al_at(r0, 2n), want, al_at(wenv, 1n))
+        : null
+    );
+    const r = ((co === null) ? r0 : co);
     if ((al_at(r, 0n) === null)) {
       return r;
     } else if (((!al_truthy(tailP)) && stringp(al_at(r, 2n)))) {
@@ -1245,15 +1255,23 @@ function xanT15BindOne(b: unknown, wenv: unknown, initR: unknown): unknown {
   const typed = pairp(head(b));
   const nm = (al_truthy(typed) ? head(head(b)) : head(b));
   const want = (al_truthy(typed) ? xanT15TyRec(head(tail(head(b))), al_at(wenv, 1n)) : null);
-  const k = al_at(initR, 2n);
-  if (al_eq(k, sym("mixed"))) {
+  const co = (
+    (stringp(want) && stringp(al_at(initR, 2n)) && (!(al_equal(want, al_at(initR, 2n)))))
+      ? xanT18RecCoerceOpen(al_at(initR, 1n), al_at(initR, 2n), want, al_at(wenv, 1n))
+      : null
+  );
+  const ir = ((co === null) ? initR : co);
+  const k = al_at(ir, 2n);
+  if ((al_at(ir, 0n) === null)) {
+    return ir;
+  } else if (al_eq(k, sym("mixed"))) {
     return xanT15Bad("Unmodelled record operation: record value with an ambiguous shape");
   } else if ((stringp(want) && (!(al_equal(want, k))))) {
     return xanT15Bad(("Type error: cannot cast an untyped value into (record ...) at a let binder; pass it" + " through a typed function parameter"));
   } else if ((al_truthy(typed) && stringp(k) && (!(al_equal(want, k))))) {
     return xanT15Bad(("Unmodelled record operation: record bound to " + al_str(nm) + " at another type"));
   } else {
-    return xanT15Ok([head(b), al_at(initR, 1n)], (stringp(k) ? k : (al_eq(k, sym("clo")) ? sym("clo") : sym("none"))));
+    return xanT15Ok([head(b), al_at(ir, 1n)], (stringp(k) ? k : (al_eq(k, sym("clo")) ? sym("clo") : sym("none"))));
   }
 }
 
@@ -1381,7 +1399,16 @@ function xanT15RwCallArgs(as: unknown, pts: unknown, wenv: unknown, f: unknown, 
     return [true, reverse(acc), null];
   } else {
     const want = xanT15TyRec(head(pts), al_at(wenv, 1n));
-    const r = xanT15RwExpr(head(as), wenv, want);
+    const r0 = xanT15RwExpr(head(as), wenv, want);
+    const co = (
+      (al_truthy(al_at(r0, 0n)) &&
+        stringp(want) &&
+        stringp(al_at(r0, 2n)) &&
+        (!(al_equal(al_at(r0, 2n), want))))
+        ? xanT18RecCoerceOpen(al_at(r0, 1n), al_at(r0, 2n), want, al_at(wenv, 1n))
+        : null
+    );
+    const r = ((co === null) ? r0 : co);
     const k = al_at(r, 2n);
     if ((al_at(r, 0n) === null)) {
       return r;
@@ -1415,7 +1442,15 @@ function xanT15LitLoop(xs: unknown, ri: unknown, wenv: unknown, i: bigint, binds
     } else if (((f === null) && al_truthy(al_at(ri, 1n)))) {
       return xanT15Bad(("Type error: closed record does not accept key " + k));
     } else if ((f === null)) {
-      return xanT15Bad(("Unmodelled record operation: undeclared key " + k + " in an open record literal"));
+      const r = xanT15RwExpr(head(tail(xs)), wenv, null);
+      const tmp = stringToSymbol(("__xan_m" + al_str(i)));
+      if ((al_at(r, 0n) === null)) {
+        return r;
+      } else if (al_truthy(xanT15ReckP(al_at(r, 2n)))) {
+        return xanT15Bad(("Unmodelled record operation: record value in extra key " + k));
+      } else {
+        return xanT15LitLoop(tail(tail(xs)), ri, wenv, al_wrap((i + 1n)), cons([tmp, al_at(r, 1n)], binds), got, mapPut(seen, k, true));
+      }
     } else {
       const want = xanT15TyRec(al_at(f, 2n), al_at(wenv, 1n));
       const r = xanT15RwExpr(head(tail(xs)), wenv, want);
@@ -1438,7 +1473,11 @@ function xanT15LitFinish(ri: unknown, binds: unknown, got: unknown): unknown {
   if (stringp(args)) {
     return xanT15Bad(("Type error: record is missing required key " + args));
   } else {
-    return xanT15Ok([sym("let*"), binds, cons(stringToSymbol(("make-" + stringDowncase(al_at(ri, 0n)))), args)], al_at(ri, 0n));
+    return xanT15Ok([
+      sym("let*"),
+      binds,
+      cons(stringToSymbol(("make-" + stringDowncase(al_at(ri, 0n)))), xanT18RecOpenLitArgs(ri, args))
+    ], al_at(ri, 0n));
   }
 }
 
@@ -1882,30 +1921,7 @@ function xanT15MergeArgs(fs: unknown, ri: unknown, rj: unknown, acc: unknown): u
  */
 // local
 function xanT15RefClauses(head_2: unknown, ri: unknown, subj: unknown, acc: unknown): unknown {
-  return xanT15RefClausesLoop(al_at(ri, 2n), head_2, ri, subj, acc);
-}
-
-/** Loop of xan-t15-ref-clauses. */
-// local
-function xanT15RefClausesLoop(fs: unknown, head_2: unknown, ri: unknown, subj: unknown, acc: unknown): unknown {
-  if ((fs === null)) {
-    return acc;
-  } else {
-    const f = head(fs);
-    return xanT15RefClausesLoop(tail(fs), head_2, ri, subj, xanT15RefPreds(al_at(f, 5n), head_2, ri, f, subj, acc));
-  }
-}
-
-/** One contract clause per predicate of one field. */
-// local
-function xanT15RefPreds(ps: unknown, head_2: unknown, ri: unknown, f: unknown, subj: unknown, acc: unknown): unknown {
-  if ((ps === null)) {
-    return acc;
-  } else {
-    const p = xanT15SubstSym(head(ps), sym("__xan_fld"), [xanT15Kacc(ri, f), subj]);
-    const g = (al_truthy(al_at(f, 1n)) ? p : [sym("or"), [sym("not"), [xanT15Hacc(ri, f), subj]], p]);
-    return xanT15RefPreds(tail(ps), head_2, ri, f, subj, cons([head_2, g], acc));
-  }
+  return xanT18RecRefClauses(head_2, ri, subj, acc);
 }
 
 /** `requires` clauses for every record parameter with refined fields. */

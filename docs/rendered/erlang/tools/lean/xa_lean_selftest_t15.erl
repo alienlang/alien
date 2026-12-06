@@ -44,7 +44,6 @@ xal_st_t15_extract_negs() ->
         ("(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))" ++ " (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs)))" ++ " (def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (seq-len xs))" ++ " (def u ((xs (list bool))) -> i64 (sum-seq xs))"),
         "(def f ((x |__xal_rec_00 x|)) -> i64 1)",
         "(def f ((x |__xal_recref_00|)) -> i64 1)",
-        "(type Port (i64 p (and (>= p 1) (<= p 65535)))) (type Config (record (:port Port))) (def bad-ret ((c Config)) -> Config (put c ':port 0))",
         "(type Port (i64 p (>= p 1))) (type Inner (record (:port Port))) (type Outer (record (:in Inner))) (def use-o ((o Outer)) -> i64 1)",
         (Cfg ++ " (def g ((c Config)) -> Config (del (put c ':port 443) ':host))"),
         "(type Opn (record (:host str) &open)) (def g ((o Opn)) -> i64 (len (put o ':host \"x\")))",

@@ -936,7 +936,8 @@
   (let ((top (and allow-top
                   (or (not (null (xan-t12-type-refine-in ty norm-amap tp-set)))
                       (not (null (xan-t12-opt-type-refine-in ty norm-amap tp-set)))
-                      (xan-t12-data-ref-app-p ty tmap norm-amap tp-set)))))
+                      (xan-t12-data-ref-app-p ty tmap norm-amap tp-set)
+                      (xan-t18-ref-container-app-p ty norm-amap tp-set)))))
     (if (or top (not (xan-t12-mentions-refine-loop (list ty) norm-amap tp-set)))
       (cons t ty)
       (cons nil (cat "Refinement type alias in " ctx " where nothing discharges its predicate: " (str ty))))))
@@ -964,10 +965,13 @@
 ;; Expand aliases in a type expression, preserving bare refined aliases placed directly in top-level generic `data`
 ;; arguments when `allow-top` is true so constructors and match binders can track and discharge their invariants.
 (def xan-t12-expand-type (ty tmap norm-amap tp-set allow-top)
-  (if (and allow-top (xan-t12-data-ref-app-p ty tmap norm-amap tp-set))
-    (xan-let-ok ((eargs (xan-t12-expand-data-args (cdr ty) norm-amap tp-set nil)))
-      (cons t (cons (car ty) eargs)))
-    (xan-expand-type ty norm-amap tp-set)))
+  (cond
+    ((and allow-top (xan-t12-data-ref-app-p ty tmap norm-amap tp-set))
+     (xan-let-ok ((eargs (xan-t12-expand-data-args (cdr ty) norm-amap tp-set nil)))
+       (cons t (cons (car ty) eargs))))
+    ((and allow-top (xan-t18-ref-container-app-p ty norm-amap tp-set))
+     (xan-t18-expand-container-type ty norm-amap tp-set))
+    (t (xan-expand-type ty norm-amap tp-set))))
 
 ;; Collect the implicit requires a function's refined parameter types contribute (including nullable `(? Alias)`),
 ;; reading the RAW parameter specs so the alias name, and therefore its predicate, is still visible before alias
@@ -1602,7 +1606,7 @@
     nil
     (let ((k (xan-strip-utd (car stk))))
       (cond
-        ((or (xan-t12-ref-k-p k) (xan-t12-symset-k-p k)) t)
+        ((or (xan-t12-ref-k-p k) (xan-t12-symset-k-p k) (xan-t18-ref-container-kind-p k)) t)
         ((not (and (pairp k) (xan-proper-list-p k))) (xan-t14-kind-inv-in-p (cdr stk) inv-set))
         ((and (or (eq (car k) 'struct) (eq (car k) 'data)) (pairp (cdr k)) (has inv-set (cadr k))) t)
         (t (xan-t14-kind-inv-in-p (xan-rev-append (cdr k) (cdr stk)) inv-set))))))
@@ -1614,6 +1618,7 @@
   (let ((kk (xan-strip-utd k)))
     (cond
       ((not (pairp kk)) nil)
+      ((xan-t18-ref-container-kind-p kk) t)
       ((and (or (eq (car kk) 'struct) (eq (car kk) 'data)) (pairp (cdr kk)))
        (or (has inv-set (cadr kk)) (xan-t14-kind-inv-in-p (cddr kk) inv-set)))
       ((eq (car kk) 'opt) (xan-t14-slot-inv-p (cdr kk) inv-set))

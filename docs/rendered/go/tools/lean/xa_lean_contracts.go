@@ -1166,6 +1166,8 @@ func xalContractTermControl(hd any, args any, len_2 any, vt any, tsigs any, tenv
 			return alCons(alSym("bool"), alCat("(", alTail(r), ").isEmpty"))
 		} else if alTruthy(xalOptKindP(alHead(r))) {
 			return alCons(alSym("bool"), alCat("(", alTail(r), ").isNone"))
+		} else if (pairp(alHead(r)) && alEq(alHead(alHead(r)), alSym("rlist"))) {
+			return alCons(alSym("bool"), alCat("(decide (", alTail(r), " = AVal.nil))"))
 		} else {
 			return nil
 		}
@@ -1185,6 +1187,8 @@ func xalContractTermControl(hd any, args any, len_2 any, vt any, tsigs any, tenv
 		} else if (((alEq(hd, alSym("length")) || alEq(hd, alSym("len"))) && alTruthy(xalListKindP(alHead(r)))) ||
 			(alEq(hd, alSym("len")) && alTruthy(xalTypedVecLenKindP(alHead(r))))) {
 			return alCons(alSym("int"), alCat("(Int.ofNat (", alTail(r), ").length)"))
+		} else if alTruthy(xalT18AvalKindP(alHead(r))) {
+			return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, nil, expectedK, true)
 		} else {
 			return nil
 		}
@@ -1291,7 +1295,7 @@ func xalContractTermCall(hd any, args any, len_2 any, vt any, tsigs any, tenv an
 			)
 		}
 	} else {
-		return nil
+		return xalT18ExprDispatch(hd, args, len_2, vt, tsigs, tenv, nil, expectedK, true)
 	}
 }
 
@@ -1304,6 +1308,8 @@ func xalContractTermCore(expr any, vt any, tsigs any, tenv any, expectedK any) a
 	} else if (expr == nil) {
 		if alTruthy(xalOptKindP(expectedK)) {
 			return alCons(expectedK, alCat("(none : ", xalKindLeanType(expectedK), ")"))
+		} else if (pairp(expectedK) && alEq(alHead(expectedK), alSym("rlist"))) {
+			return alCons(expectedK, "AVal.nil")
 		} else {
 			return alCons(alSym("bool"), "false")
 		}
@@ -1543,7 +1549,24 @@ func xalContractProp(expr any, vt any, tsigs any, tenv any) any {
 		args := alTail(expr)
 		len_2 := xalProperListLen(args)
 		cop := xalContractCmpPropOp(hd)
-		if (!(cop == nil)) {
+		if alEq(hd, alSym("__xal_t18_all")) {
+			return xalT18AllProp(args, vt, tsigs, tenv)
+		} else if alEq(hd, alSym("__xal_t18_rec")) {
+			return xalT18RecProp(args, vt, tsigs, tenv)
+		} else if (alEq(hd, alSym("null")) && (len_2 == 1)) {
+			r := xalContractTerm(alHead(args), vt, tsigs, tenv, nil)
+			if (r == nil) {
+				return nil
+			} else if (pairp(alHead(r)) && alEq(alHead(alHead(r)), alSym("rlist"))) {
+				return alCat("(", alTail(r), " = AVal.nil)")
+			} else if alTruthy(xalListKindP(alHead(r))) {
+				return alCat("(", alTail(r), ").isEmpty = true")
+			} else if alTruthy(xalOptKindP(alHead(r))) {
+				return alCat("(", alTail(r), ").isNone = true")
+			} else {
+				return nil
+			}
+		} else if (!(cop == nil)) {
 			if ((!(len_2 == 2)) || (alTruthy(xalFxCmpOpP(hd)) && (!(alTruthy(xalFix61ExprListP(args, vt)))))) {
 				return nil
 			} else {
@@ -1710,7 +1733,7 @@ func xalRecReqBinders(reqs any, idx any, vt any, tsigs any, tenv any, acc any) a
 				xalVtAddNzFromPred(alHead(reqs), vt),
 				tsigs,
 				tenv,
-				alCons(alCat("(_h_req", alStr(idx), " : ", p, " := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega))"), acc),
+				alCons(alCat("(_h_req", alStr(idx), " : ", p, " := ", xalT18ReqTac(tenv), ")"), acc),
 			)
 		}
 	}
@@ -1839,8 +1862,8 @@ func xalFix61SpecBinders(params any, ptypes any, idx any, acc any) any {
 	}
 }
 
-// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length and `requires` hypotheses.
-func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, ptypes any, retTy any, vfacts any, reqs any, ens any, retK any, vt0 any, tsigs any, tenv any, cg any, nf any, isRec any, hasReqs any) any {
+// Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length, record, and `requires` hypotheses.
+func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, ptypes any, retTy any, vfacts any, rfacts any, reqs any, ens any, retK any, vt0 any, tsigs any, tenv any, cg any, nf any, isRec any, hasReqs any) any {
 	if (ens == nil) {
 		return ""
 	} else {
@@ -1860,8 +1883,16 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, ptypes any
 				ensProp := func() any { if (alTail(eprops) == nil) { return alHead(eprops) }; return xalFoldInfix("∧", alTail(eprops), alHead(eprops)) }()
 				tpstr := xalFmtTypedParamsLoop(params, pkinds, nil)
 				vlstrs := xalVlenSpecBinders(vfacts, 0, nil)
-				fixstrs := func() any { if alTruthy(xalWidensI64ToIntP(ptypes, retTy)) { return xalFix61SpecBinders(params, ptypes, 0, nil) }; return nil }()
-				rstrs := xalAppendFast(vlstrs, xalAppendFast(alTail(rparams), fixstrs))
+				rcstrs := xalT18RecSpecBinders(rfacts, 0, nil)
+				fixstrs := func() any {
+					if (alTruthy(xalWidensI64ToIntP(ptypes, retTy)) ||
+						alTruthy(xalT18NeedsFix61P(ptypes, retTy, xalTenvRmap(tenv)))) {
+						return xalFix61SpecBinders(params, ptypes, 0, nil)
+					} else {
+						return nil
+					}
+				}()
+				rstrs := xalAppendFast(vlstrs, xalAppendFast(rcstrs, xalAppendFast(alTail(rparams), fixstrs)))
 				allBinders := func() any {
 					if (rstrs == nil) {
 						return tpstr
@@ -1873,8 +1904,9 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, ptypes any
 				}()
 				pnames := xalFmtParamNames(params, nil)
 				vlnames := xalVlenArgNames(vfacts, 0, nil)
+				rcnames := xalT18RecArgNames(rfacts, 0, nil)
 				reqnames := func() any { if alTruthy(hasReqs) { return xalRecReqNames(reqs, 0, nil) }; return nil }()
-				rnames := xalJoin(xalAppendFast(vlnames, reqnames), " ")
+				rnames := xalJoin(xalAppendFast(vlnames, xalAppendFast(rcnames, reqnames)), " ")
 				callArgs := func() any {
 					if ((alLen(pnames) == 0) && (alLen(rnames) == 0)) {
 						return ""
@@ -1903,7 +1935,8 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, ptypes any
 						)
 					}
 				}()
-				proofTac := func() any { if alTruthy(isRec) { return alCat("  fun_induction ", callRhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide)\n") }; return alCat("  ", xalFmtTryUnfolds(unfoldCallees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n", "    | grind (splits := 32)\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide))\n") }()
+				gargs := xalT18GrindArgs(tenv)
+				proofTac := func() any { if alTruthy(isRec) { return alCat("  fun_induction ", callRhs, " <;> (try simp_all +zetaDelta) <;>\n", "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [", gargs, "]));\n", "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [", gargs, "])\n") }; return alCat("  ", xalFmtTryUnfolds(unfoldCallees, ""), "\n", "    first\n", "    | rfl\n", "    | omega\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n", "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n", "    | grind (splits := 32)\n", "    | grind [", gargs, "]\n", "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [", gargs, "]));\n", "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [", gargs, "]))\n") }()
 				return alCat("set_option linter.unusedSimpArgs false in\n", "theorem ", lname, "_spec", sigBinders, " :\n", "    let ", letBinder, " := ", callRhs, "\n", "    ", ensProp, " := by\n", proofTac, "#print axioms ", lname, "_spec\n\n")
 			}
 		}
@@ -2128,7 +2161,7 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 	failMsg := alCat("Lean verify error: cannot extract contract for ", alStr(nm))
 	smap := xalMapDelSyms(xalTenvSmap(tenv), fnTparams)
 	dmap := xalMapDelSyms(xalTenvDmap(tenv), fnTparams)
-	tenv1 := func() any { if (fnTparams == nil) { return tenv }; return []any{smap, dmap, xalTenvVmap(tenv), xalTenvSop(tenv)} }()
+	tenv1 := func() any { if (fnTparams == nil) { return tenv }; return []any{smap, dmap, xalTenvVmap(tenv), xalTenvSop(tenv), nil, xalTenvRmap(tenv)} }()
 	retK := func() any { if ((!(fnTparams == nil)) && (!alTruthy(hasContract))) { return nil }; return xalTypeKind(retTy, smap, dmap) }()
 	if ((retK == nil) || (body == nil) || (alTruthy(isRec) && alTruthy(inMutual))) {
 		if alTruthy(hasContract) {
@@ -2161,6 +2194,7 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 			} else {
 				allowBig := alAnd(pairp(retK), func() any { return xalnTagP(retK, alSym("struct")) })
 				vfacts := xalVlenParamFacts(params, ptypes, nil)
+				rfacts := xalT18RecParamFacts(params, ptypes, xalTenvRmap(tenv1), nil)
 				paramVlens := xalParamVlensList(ptypes, nil)
 				retVlen := xalPackedVecTypeLen(retTy)
 				fnVlens := func() any { if (tsigs == nil) { return map[any]any{} }; return xalTsigsRetVlensLoop(mapKeys(tsigs), tsigs, map[any]any{}) }()
@@ -2200,7 +2234,8 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 						} else {
 							tpstr := xalFmtTypedParamsLoop(params, pkinds, nil)
 							vlstrs := xalVlenTypedBinders(vfacts, 0, nil)
-							rrstrs := xalAppendFast(vlstrs, alTail(rrRes))
+							rcstrs := xalT18RecTypedBinders(rfacts, 0, tenv1, nil)
+							rrstrs := xalAppendFast(vlstrs, xalAppendFast(rcstrs, alTail(rrRes)))
 							allPstr := func() any {
 								if (rrstrs == nil) {
 									return tpstr
@@ -2212,7 +2247,54 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 							}()
 							rstr := xalKindLeanType(retK)
 							emitBody := alTail(bres)
-							tsimpAttr := func() any { if ((!alTruthy(isRec)) && (alLen(emitBody) < 512)) { return "@[simp] " }; return "" }()
+							mens := xalDecNonnegObligations(decs, vt0, tsigsBody, tenv1, nil)
+							specEns := xalAppendFast(ens, mens)
+							singleInv := alAnd(
+								(mens == nil),
+								func() any {
+									return alAnd(
+										(xalProperListLen(ens) == 1),
+										func() any {
+											return alAnd(pairp(alHead(ens)), func() any { return xalT18ContractHeadP(alHead(alHead(ens))) })
+										},
+									)
+								},
+							)
+							invThm := func() any {
+								if ((!alTruthy(isRec)) &&
+									(!(alTruthy(xalStrContainsP(emitBody, "aVecSetChecked")))) &&
+									(!(alTruthy(xalStrContainsP(emitBody, "aMapPutChecked"))))) {
+									return xalT18EmitInvTheorem(
+										lname,
+										params,
+										pkinds,
+										ptypes,
+										retTy,
+										retK,
+										vfacts,
+										rfacts,
+										reqs,
+										vt0,
+										tsigsBody,
+										tenv1,
+										hasReqs,
+										singleInv,
+									)
+								} else {
+									return ""
+								}
+							}()
+							tsimpAttr := func() any {
+								if ((!alTruthy(isRec)) &&
+									(alLen(emitBody) < 512) &&
+									(alLen(invThm) == 0) &&
+									(!(alTruthy(xalStrContainsP(emitBody, "aVecSetChecked")))) &&
+									(!(alTruthy(xalStrContainsP(emitBody, "aMapPutChecked"))))) {
+									return "@[simp] "
+								} else {
+									return ""
+								}
+							}()
 							tdef := func() any { if (alLen(allPstr) == 0) { return alCat(tsimpAttr, "def ", lname, "_typed : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }; return alCat(tsimpAttr, "def ", lname, "_typed ", allPstr, " : ", rstr, " :=\n  ", emitBody, termStr, "\n\n") }()
 							vlenThm := func() any {
 								if ((!alTruthy(isRec)) && (!alTruthy(hasReqs)) && (!(retVlen == nil))) {
@@ -2235,8 +2317,6 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 									return ""
 								}
 							}()
-							mens := xalDecNonnegObligations(decs, vt0, tsigsBody, tenv1, nil)
-							specEns := xalAppendFast(ens, mens)
 							specThm := xalTryEmitSpecTheorem(
 								lname,
 								nm,
@@ -2245,6 +2325,7 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 								ptypes,
 								retTy,
 								vfacts,
+								rfacts,
 								reqs,
 								specEns,
 								retK,
@@ -2260,7 +2341,7 @@ func xalTryEmitTypedDefun(d any, tsigs any, tenv any, cg any, nf any, isRec any,
 							if ((!(specEns == nil)) && (alLen(specThm) == 0)) {
 								return []any{nil, failMsg, tsigs}
 							} else {
-								return []any{true, alCat(tdef, vlenThm, specThm), tsigsOut}
+								return []any{true, alCat(tdef, vlenThm, specThm, invThm), tsigsOut}
 							}
 						}
 					}
@@ -2275,7 +2356,7 @@ func xalTenvWithTparams(tenv any, tps any) any {
 	if (tenv == nil) {
 		return nil
 	} else {
-		return []any{alAt(tenv, 0), alAt(tenv, 1), alAt(tenv, 2), alAt(tenv, 3), tps}
+		return []any{alAt(tenv, 0), alAt(tenv, 1), alAt(tenv, 2), alAt(tenv, 3), tps, xalTenvRmap(tenv)}
 	}
 }
 

@@ -1570,7 +1570,9 @@ func xalT14AfterPatP(p any) bool {
 func xalT14CheckUnextracted(parsed []any, topOther []any, defuns []any, tenv any, crefs map[any]bool) struct{ Head bool; Tail any } {
 	ctors := xalT14UnionNames(xalT14ProofCtorNames(tenv, defuns), crefs)
 	fns := xalCollectReqNames(defuns, tenv, xalT14ProofFnNames(defuns, tenv, map[any]any{}))
-	names := xalT14WithWrites(xalT14UnionNames(ctors, fns), ctors)
+	u0 := xalT14UnionNames(ctors, fns)
+	names0 := xalT14WithWrites(u0, ctors)
+	names := func() any { if alTruthy(xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv))) { return alPut(alPut(alPut(names0, alSym("vec-set"), true), alSym("put"), true), alSym("map-put"), true) }; return names0 }()
 	if (alLen(names) == 0) {
 		return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 	} else {
@@ -1578,7 +1580,7 @@ func xalT14CheckUnextracted(parsed []any, topOther []any, defuns []any, tenv any
 		if (hit == nil) {
 			return struct{ Head bool; Tail any }{Head: true, Tail: nil}
 		} else {
-			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("Lean verify error: a top-level expression or effectful function uses '", alStr(hit), "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition", " the Lean model assumes; move the code into a typed pure function so it is proved")}
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("Lean verify error: a top-level expression or effectful function uses '", alStr(hit), "', which builds, rewrites or assumes a refined ADT, record, container or struct field, or has a precondition", " the Lean model assumes; move the code into a typed pure function so it is proved")}
 		}
 	}
 }
@@ -1597,7 +1599,8 @@ func xalT14WithWrites(names map[any]bool, ctors map[any]bool) map[any]bool {
 // constructor argument, so the value could break the invariant that typed `match` binders assume.
 func xalT14CheckUntypedCtors(defuns []any, tsigs any, tenv any) struct{ Head bool; Tail any } {
 	ctors := xalT14ProofCtorNames(tenv, defuns)
-	names := xalT14WithWrites(ctors, ctors)
+	names0 := xalT14WithWrites(ctors, ctors)
+	names := func() any { if alTruthy(xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv))) { return alPut(alPut(alPut(names0, alSym("vec-set"), true), alSym("put"), true), alSym("map-put"), true) }; return names0 }()
 	if (alLen(names) == 0) {
 		return xalT14CheckTypedProofSigs(defuns, tsigs, tenv)
 	} else {

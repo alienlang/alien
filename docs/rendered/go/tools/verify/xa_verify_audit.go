@@ -966,7 +966,7 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 				return nil
 			} else if (alEqual(s, "!vec") &&
 				((n == 1) || ((n == 2) && alTruthy(xanT12TylenSlotKP(alHead(alTail(args))))))) {
-				ek := xanTypeKindIn(alHead(args), smap, dmap, tpBind, true)
+				ek := xanT18TypeKindContainerElem(alHead(args), smap, dmap, tpBind, intarg)
 				if (ek == nil) {
 					return nil
 				} else {
@@ -974,7 +974,7 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 				}
 			} else if (alEqual(s, "!map") && (n == 2)) {
 				kk := xanTypeKindIn(nth(0, args), smap, dmap, tpBind, true)
-				vk := xanTypeKindIn(nth(1, args), smap, dmap, tpBind, true)
+				vk := xanT18TypeKindContainerElem(nth(1, args), smap, dmap, tpBind, intarg)
 				if ((kk == nil) || (vk == nil)) {
 					return nil
 				} else {
@@ -1034,7 +1034,7 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 		} else if alEqual(s, "future") {
 			return nil
 		} else if (alEqual(s, "list") && (n == 1)) {
-			ek := xanTypeKindIn(alHead(args), smap, dmap, tpBind, true)
+			ek := xanT18TypeKindContainerElem(alHead(args), smap, dmap, tpBind, intarg)
 			if (ek == nil) {
 				return nil
 			} else {
@@ -1042,14 +1042,14 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 			}
 		} else if (alEqual(s, "vec") &&
 			((n == 1) || ((n == 2) && alTruthy(xanT12TylenSlotKP(alHead(alTail(args))))))) {
-			ek := xanTypeKindIn(alHead(args), smap, dmap, tpBind, true)
+			ek := xanT18TypeKindContainerElem(alHead(args), smap, dmap, tpBind, intarg)
 			if (ek == nil) {
 				return nil
 			} else {
 				return alCons(alSym("vec"), ek)
 			}
 		} else if (alEqual(s, "pvec") && (n == 1)) {
-			ek := xanTypeKindIn(alHead(args), smap, dmap, tpBind, true)
+			ek := xanT18TypeKindContainerElem(alHead(args), smap, dmap, tpBind, intarg)
 			if (ek == nil) {
 				return nil
 			} else {
@@ -1057,7 +1057,7 @@ func xanTypeKindIn(expr any, smap any, dmap any, tpBind any, intarg any) any {
 			}
 		} else if (alEqual(s, "map") && (n == 2)) {
 			kk := xanTypeKindIn(nth(0, args), smap, dmap, tpBind, true)
-			vk := xanTypeKindIn(nth(1, args), smap, dmap, tpBind, true)
+			vk := xanT18TypeKindContainerElem(nth(1, args), smap, dmap, tpBind, intarg)
 			if ((kk == nil) || (vk == nil)) {
 				return nil
 			} else {
@@ -1491,6 +1491,8 @@ func xanKindCompatP(actual any, expected any) any {
 		pairp(expected) &&
 		alEq(alHead(expected), alSym("fn-eff"))) {
 		return alEqual(alTail(actual), alTail(alTail(expected)))
+	} else if alTruthy(xanT18ContainerWidenCompatP(actual, expected)) {
+		return true
 	} else {
 		return nil
 	}
@@ -1595,7 +1597,9 @@ func xanKindGuardCompatP(actual any, expected any, allowBool any) any {
 		return xanKindGuardCompatP(actual, alHead(alTail(expected)), allowBool)
 	} else if (alTruthy(xanUtdP(actual)) && (!alTruthy(xanUtdP(expected)))) {
 		inner := alTail(actual)
-		if alTruthy(xanTupleKindP(inner)) {
+		if alTruthy(xanT18RefContainerKindP(expected)) {
+			return nil
+		} else if alTruthy(xanTupleKindP(inner)) {
 			return nil
 		} else if alTruthy(xanOptKindP(expected)) {
 			return alAnd(

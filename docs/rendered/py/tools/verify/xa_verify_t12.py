@@ -1317,7 +1317,10 @@ def xan_t12_check_refine_pos_in(ty, tmap, norm_amap, tp_set, ctx, allow_top):
             else (
                 True
                 if (not (xan_t12_opt_type_refine_in(ty, norm_amap, tp_set) is None))
-                else xan_t12_data_ref_app_p(ty, tmap, norm_amap, tp_set)
+                else al_or(
+                    xan_t12_data_ref_app_p(ty, tmap, norm_amap, tp_set),
+                    lambda: xan_t18_ref_container_app_p(ty, norm_amap, tp_set)
+                )
             )
         )
         if al_truthy(allow_top)
@@ -1363,6 +1366,8 @@ def xan_t12_expand_type(ty, tmap, norm_amap, tp_set, allow_top):
             (eargs(xan_t12_expand_data_args(tail(ty), norm_amap, tp_set, None)))(),
             cons(True, cons(head(ty), eargs))
         )
+    elif (al_truthy(allow_top) and al_truthy(xan_t18_ref_container_app_p(ty, norm_amap, tp_set))):
+        return xan_t18_expand_container_type(ty, norm_amap, tp_set)
     else:
         return xan_expand_type(ty, norm_amap, tp_set)
 
@@ -2192,7 +2197,9 @@ def xan_t14_kind_inv_in_p(stk, inv_set):
         return None
     else:
         k = xan_strip_utd(head(stk))
-        if (al_truthy(xan_t12_ref_k_p(k)) or al_truthy(xan_t12_symset_k_p(k))):
+        if (al_truthy(xan_t12_ref_k_p(k)) or
+            al_truthy(xan_t12_symset_k_p(k)) or
+            al_truthy(xan_t18_ref_container_kind_p(k))):
             return True
         elif (not (pairp(k) and al_truthy(xan_proper_list_p(k)))):
             return xan_t14_kind_inv_in_p(tail(stk), inv_set)
@@ -2210,6 +2217,8 @@ def xan_t14_slot_inv_p(k, inv_set):
     kk = xan_strip_utd(k)
     if (not pairp(kk)):
         return None
+    elif al_truthy(xan_t18_ref_container_kind_p(kk)):
+        return True
     elif ((al_eq(head(kk), sym("struct")) or al_eq(head(kk), sym("data"))) and pairp(tail(kk))):
         return (True if (head(tail(kk)) in inv_set) else xan_t14_kind_inv_in_p(tail(tail(kk)), inv_set))
     elif al_eq(head(kk), sym("opt")):

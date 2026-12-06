@@ -764,7 +764,7 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
                 None
             } else if ((s == "!vec") &&
                 ((n == 1) || ((n == 2) && al_truthy(&(xan_t12_tylen_slot_k_p(head(tail(args)))))))) {
-                let ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, true);
+                let ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg);
                 if ek.is_none() {
                     None
                 } else {
@@ -772,7 +772,7 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
                 }
             } else if ((s == "!map") && (n == 2)) {
                 let kk = xan_type_kind_in(nth(0, args), smap, dmap, tp_bind, true);
-                let vk = xan_type_kind_in(nth(1, args), smap, dmap, tp_bind, true);
+                let vk = xan_t18_type_kind_container_elem(nth(1, args), smap, dmap, tp_bind, intarg);
                 if (kk.is_none() || vk.is_none()) {
                     None
                 } else {
@@ -834,7 +834,7 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
         } else if (s == "future") {
             None
         } else if ((s == "list") && (n == 1)) {
-            let ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, true);
+            let ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg);
             if ek.is_none() {
                 None
             } else {
@@ -842,14 +842,14 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
             }
         } else if ((s == "vec") &&
             ((n == 1) || ((n == 2) && al_truthy(&(xan_t12_tylen_slot_k_p(head(tail(args)))))))) {
-            let ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, true);
+            let ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg);
             if ek.is_none() {
                 None
             } else {
                 cons(sym("vec"), ek)
             }
         } else if ((s == "pvec") && (n == 1)) {
-            let ek = xan_type_kind_in(head(args), smap, dmap, tp_bind, true);
+            let ek = xan_t18_type_kind_container_elem(head(args), smap, dmap, tp_bind, intarg);
             if ek.is_none() {
                 None
             } else {
@@ -857,7 +857,7 @@ pub fn xan_type_kind_in(expr: Val, smap: Val, dmap: Val, tp_bind: Val, intarg: V
             }
         } else if ((s == "map") && (n == 2)) {
             let kk = xan_type_kind_in(nth(0, args), smap, dmap, tp_bind, true);
-            let vk = xan_type_kind_in(nth(1, args), smap, dmap, tp_bind, true);
+            let vk = xan_t18_type_kind_container_elem(nth(1, args), smap, dmap, tp_bind, intarg);
             if (kk.is_none() || vk.is_none()) {
                 None
             } else {
@@ -1241,6 +1241,8 @@ pub fn xan_kind_compat_p(actual: Val, expected: Val) -> Val {
         pairp(expected) &&
         al_eq(head(expected), sym("fn-eff"))) {
         (tail(actual) == tail(tail(expected)))
+    } else if al_truthy(&(xan_t18_container_widen_compat_p(actual, expected))) {
+        true
     } else {
         None
     }
@@ -1343,7 +1345,9 @@ pub fn xan_kind_guard_compat_p(actual: Val, expected: Val, allow_bool: Val) -> V
         xan_kind_guard_compat_p(actual, head(tail(expected)), allow_bool)
     } else if (al_truthy(&(xan_utd_p(actual))) && (!al_truthy(&(xan_utd_p(expected))))) {
         let inner = tail(actual);
-        if al_truthy(&(xan_tuple_kind_p(inner))) {
+        if al_truthy(&(xan_t18_ref_container_kind_p(expected))) {
+            None
+        } else if al_truthy(&(xan_tuple_kind_p(inner))) {
             None
         } else if al_truthy(&(xan_opt_kind_p(expected))) {
             if al_truthy(&(allow_bool)) {

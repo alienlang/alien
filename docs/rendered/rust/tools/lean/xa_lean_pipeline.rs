@@ -1254,13 +1254,7 @@ pub fn xal_translate_program_opts(forms0: Val, mod_name: Val, use_pre: Val) -> V
 pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roots: Val) -> Val {
     xal_let_ok_or(
         xal_fail_mv4,
-        (_internal(
-            if al_truthy(&(xal_has_sym_loop(vec![forms0], sym("__xat_match_field")))) {
-                cons(None, "Type error: reserved ADT field marker")
-            } else {
-                cons(true, None)
-            }
-        ))(
+        (_internal((if al_truthy(&(xal_has_sym_loop(vec![forms0], sym("__xat_match_field")))) { cons(None, "Type error: reserved ADT field marker") } else { (if (!(xal_t15_find_sym(vec![forms0], "__xal_t18_")).is_none()) { cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") } else { cons(true, None) }) })))(
             nforms(
                 if al_truthy(&(xal_mnorm_needed_p(forms0, None))) {
                     xal_mnorm_eval(forms0, None)
@@ -1271,14 +1265,14 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
             t15(xal_t15_desugar(mforms)),
-            tforms(xal_t9c_desugar(head(t15))),
+            tforms(xal_t9c_desugar(al_at(t15, 0))),
             forms1(xal_expand_thread_forms(tforms)),
             forms((if roots.is_none() { cons(true, forms1) } else { xal_roots_prune(forms1, roots) })),
             pinfo(xal_verify_purity_and_parse(forms))
         ),
         {
             let parsed = tail(pinfo);
-            let (defuns, tdecls, laws, def_map, tenv, top_other) = xal_collect_parsed_loop(
+            let (defuns, tdecls, laws, def_map, tenv0, top_other) = xal_collect_parsed_loop(
             parsed,
             None,
             None,
@@ -1290,6 +1284,7 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
             HashMap::new(),
             HashMap::new()
         );
+            let tenv = xal_tenv_with_rmap(tenv0, al_at(t15, 2));
             let vres = xal_translate_validate(tdecls, defuns, laws, top_other, tenv);
             if head(vres).is_none() {
                 (None, tail(vres), 0, 0)
@@ -1298,7 +1293,7 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
                 if head(t14).is_none() {
                     (None, tail(t14), 0, 0)
                 } else {
-                    let r = xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, tail(t15));
+                    let r = xal_translate_emit_opts(mod_name, defuns, tail(vres), laws, def_map, tenv, use_pre, al_at(t15, 1));
                     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3))
                 }
             }

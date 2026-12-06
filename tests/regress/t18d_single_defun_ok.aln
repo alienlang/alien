@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T18D: a unit of plain `defun` forms only (no `def`, `type`, `struct` or other declaration that used to
+;; trigger the expansion pass) still runs the refinement desugaring, so a nested inline spec on a parameter or a
+;; return compiles to its base type instead of reaching alias validation as a bogus type application.
+(defun clamp-pos ((x (i64 p (> p 0)))) -> (i64 r (>= r 1)) x)
+(defun main () -> i64 (+ (clamp-pos 5) (clamp-pos 37)))

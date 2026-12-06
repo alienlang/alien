@@ -1144,20 +1144,40 @@ to its base type, and every binder annotated with it gains the predicate as a co
   scoped per declaration (not a nominal `struct`/`data` name, builtin, or type parameter, so sibling and
   chained aliases such as `(type P (i64 p (>= p 1)))` and `(type Q (i64 p (<= p 10)))` coexist cleanly across
   the compiler, `alien-verify`, `alien-lean`, and `alien-opt`).
-- **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined alias (it
-  would re-enter the alias being expanded) are all rejected. Predicates are ordinary pure expressions, so an
+- **Validation**: a cyclic refined alias, a non-variable binder, a predicate that names a refined alias (it
+  would re-enter the alias being expanded), a predicate naming anything but its own binder, names it binds itself
+  and functions (also inside a container or record alias target), and a predicate using a binding form the capture
+  check cannot read (`bind`, `mv-let`, `match`, `recv-match`, `for`) are all rejected. Predicates are ordinary pure expressions, so an
   effectful call inside one fails the capability check instead of smuggling an effect into a contract.
 - **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns (including
   nullable `(? Port)` and multi-value returns `-> (values Port Port)`), `impl` and trait default-method
   parameters and returns, `lambda` parameters and returns, typed `let` / `let*` / `bind` / `mv-let` binders, and
-  `struct` / `data` fields. Nullable `(? Port)` is also proved in `alien-verify` and `alien-lean`. Container
-  element positions (`(vec Port)`) keep the base type only; see
-  [Known Issues](internals.md#known-issues--open-work).
+  `struct` / `data` fields. Nullable `(? Port)` is also proved in `alien-verify` and `alien-lean`.
+- **Container elements**: a refined element (or map key) type in `(list Port)`, `(vec Port)`, `(pvec Port)`,
+  `(map K Port)`, `(map Port V)`, a length-indexed `(vec Port 4)`, a nested or nullable container
+  (`(vec (list Port))`, `(? (list (? Port)))`), an inline element spec (`(list (i64 q (> q 10)))`) or a container
+  alias, chained or nullable (`(type Ports (vec Port))`, `(type MorePorts Ports)`, `(type OptPorts (? (vec Port)))`),
+  checks every element in each of the positions above, through a tail-recursive all-elements loop the desugaring
+  appends (`__xa_ref_all_list`, `__xa_ref_all_vec`, `__xa_ref_all_pvec`, `__xa_ref_all_map`). A write into a binder
+  whose declared type is such a container (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`, also
+  through `funcall`, on a parameter, a typed `let` / `lambda` binder or an untyped `let` alias of one, named
+  directly or through `progn`) checks the written element and key the same way; a value written through any
+  other receiver expression is checked at the next refined boundary it reaches. The check runs on
+  every call, self-recursive calls included, so a recursive walk over a refined list costs quadratic time under
+  `--check-contracts`. A refined element inside a unique `(!vec Port)` / `(!map K Port)` is rejected.
 - **Cost**: predicates are contracts, so they are erased unless `--check-contracts` is passed; the alias itself is
-  always zero cost. A `lambda` binder is the one exception: its refinement rides the lambda's always-on parameter
-  type guard, so it is checked in every build.
-- **Modules**: a refined alias may be declared and exported inside a `(module ...)` block and used across
-  separately compiled units.
+  always zero cost, and the generated element loops are pruned from a build without contracts. A `lambda` binder
+  is the one exception: its refinement rides the lambda's always-on parameter type guard, so it is checked in every
+  build. An inline predicate may also be written directly on a `lambda` binder (`(lambda ((x Port (> x 1023)))
+  ...)` or `(lambda ((x i64 (> x 0))) ...)`), with the same always-on check.
+- **Modules and separate compilation**: a refined alias may be declared and exported inside a `(module ...)` block
+  and used across separately compiled units. The predicate crosses the unit boundary in slot 5 of the alias's
+  `__xa_type_meta` interface record (`(refine (p pred ...) ...)` for a refined, chained or plain alias of a refined
+  one, `(ctr T)` for a container, nullable or record alias whose target carries a refinement), which the importing
+  unit and `alien-link` both validate strictly (binder, predicate grammar, free variables, reserved names), so an
+  importing unit keeps the predicate on every position above. A helper function a predicate calls travels with the
+  alias (the linker adds its signature stub and extern), and an alias a middle unit writes over a first unit's
+  refined alias resolves in the importer through the interface targets.
 
 ### Struct and ADT Field Invariants
 

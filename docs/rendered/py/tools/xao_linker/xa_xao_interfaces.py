@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 233 fns, 0 structs | 47 effectful]
+# [Alien pure view (python) | 246 fns, 0 structs | 47 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1677,7 +1677,15 @@ def xal_xif_valid_meta_p(m: str) -> bool:
                                                     if stringp(nth(1, f))
                                                     else None
                                                 )
-                                                if (al_num_eq(xal_list_len(f), 5) or (al_num_eq(xal_list_len(f), 6) and al_eq(nth(5, f), True)))
+                                                if al_truthy((
+                                                    True
+                                                    if al_num_eq(xal_list_len(f), 5)
+                                                    else (
+                                                        (True if al_eq(nth(5, f), True) else xal_xif_ref_mark_p(nth(5, f)))
+                                                        if al_num_eq(xal_list_len(f), 6)
+                                                        else None
+                                                    )
+                                                ))
                                                 else None
                                             ) if al_equal(h, "__xa_type_meta") else ((
                                                 (
@@ -1851,6 +1859,209 @@ def xal_xif_hdr_tparam_list_p(xs) -> bool:
         return xal_xif_hdr_tparam_list_p(tail(xs))
     else:
         return None
+
+# True when the worklist holds no symbol in the reserved `__xa_` namespace, no improper tail, and at most 4096
+# nodes: a serialized refinement predicate may only name user code and builtins (float and vector literals are data).
+# local
+def xal_xif_mark_clean_p(stk: list[Any], n: int) -> bool:
+    if (stk is None):
+        return True
+    elif (n > 4096):
+        return None
+    elif pairp(head(stk)):
+        if al_truthy(xal_xif_proper_list_p(head(stk))):
+            return xal_xif_mark_clean_p(append(head(stk), tail(stk)), al_wrap((n + 1)))
+        else:
+            return None
+    elif (symbolp(head(stk)) and
+        (not (head(stk) is None)) and
+        al_truthy((
+            lambda s:
+                (al_bool((al_len(s) >= 5)) and al_equal(al_sub(s, 0, 5), "__xa_"))
+        )(string_downcase(str(head(stk)))))):
+        return None
+    else:
+        return xal_xif_mark_clean_p(tail(stk), al_wrap((n + 1)))
+
+# True for a refinement binder symbol, exactly as the compiler's `xa-ref-binder-sym-p`: not nil, `t`, `_`, a keyword,
+# a `!` effect token or a module-qualified `a/b` name (the reserved `__xa_` space is rejected by the clean check).
+# local
+def xal_xif_binder_p(b) -> bool:
+    return (
+        (
+            (
+                (
+                    lambda s:
+                        (
+                            al_bool((al_len(s) > 0)) and
+                            (
+                                al_bool((not al_num_eq(al_at(s, 0), 58))) and
+                                (
+                                    al_bool((not al_num_eq(al_at(s, 0), 33))) and
+                                    (
+                                        al_bool((not al_equal(s, "t"))) and
+                                        (
+                                            al_bool((not al_equal(s, "nil"))) and
+                                            (al_bool((not al_equal(s, "_"))) and al_bool((string_find(s, "/", 0) < 0)))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                )(string_downcase(str(b)))
+                if (not al_eq(b, True))
+                else None
+            )
+            if (not (b is None))
+            else None
+        )
+        if symbolp(b)
+        else None
+    )
+
+# True when every element of `ps` is a call-shaped predicate `(head ...)` with a symbol head.
+# local
+def xal_xif_preds_p(ps) -> bool:
+    if (ps is None):
+        return True
+    elif (pairp(ps) and pairp(head(ps)) and symbolp(head(head(ps))) and (not (head(head(ps)) is None))):
+        return xal_xif_preds_p(tail(ps))
+    else:
+        return None
+
+# True when every chain level is `(binder pred ...)` with at least one predicate.
+# local
+def xal_xif_levels_p(lvs) -> bool:
+    if (lvs is None):
+        return True
+    elif (pairp(lvs) and
+        pairp(head(lvs)) and
+        al_truthy(xal_xif_binder_p(head(head(lvs)))) and
+        pairp(tail(head(lvs))) and
+        al_truthy(xal_xif_preds_p(tail(head(lvs))))):
+        return xal_xif_levels_p(tail(lvs))
+    else:
+        return None
+
+# Head of a container type node of a `(ctr T)` mark (`list`, `vec`, `vector`, `pvec`, `map`), or "".
+# local
+def xal_xif_ctr_head(x) -> str:
+    if (pairp(x) and symbolp(head(x)) and (not (head(x) is None))):
+        h = string_downcase(str(head(x)))
+        n = xal_list_len(x)
+        if (al_num_eq(n, 2) and
+            (al_equal(h, "list") or al_equal(h, "vec") or al_equal(h, "vector") or al_equal(h, "pvec"))):
+            return h
+        elif (al_num_eq(n, 3) and
+            (al_equal(h, "vec") or al_equal(h, "vector")) and
+            (symbolp(nth(2, x)) or (numberp(nth(2, x)) and (not f64p(nth(2, x)))))):
+            return h
+        elif (al_num_eq(n, 3) and al_equal(h, "map")):
+            return h
+        else:
+            return ""
+    else:
+        return ""
+
+# True for a record type node `(record item ...)`.
+# local
+def xal_xif_rec_p(x) -> bool:
+    return (pairp(x) and (symbolp(head(x)) and al_equal(string_downcase(str(head(x))), "record")))
+
+# True for a nullable type node `(? T)`.
+# local
+def xal_xif_opt_p(x) -> bool:
+    return (
+        pairp(x) and
+        (symbolp(head(x)) and (al_equal(str(head(x)), "?") and al_bool(al_num_eq(xal_list_len(x), 2))))
+    )
+
+# True for the top of a `(ctr T)` mark: a container, a nullable container or alias name `(? Name)`, or a record.
+# local
+def xal_xif_ctr_top_p(x) -> bool:
+    t0 = (nth(1, x) if al_truthy(xal_xif_opt_p(x)) else x)
+    return al_or(
+        xal_xif_rec_p(t0),
+        lambda: (
+            True
+            if (not al_equal(xal_xif_ctr_head(t0), ""))
+            else (
+                (symbolp(t0) and (al_bool((not (t0 is None))) and al_bool((not al_eq(t0, True)))))
+                if al_truthy(xal_xif_opt_p(x))
+                else None
+            )
+        )
+    )
+
+# Field types of a record's items `(:k T)` / `(:k :opt T)` pushed onto `stk`; `&open` and its row stay out.
+# local
+def xal_xif_rec_items(items: Any, stk: list[Any]) -> list[Any]:
+    if (not pairp(items)):
+        return stk
+    elif (pairp(head(items)) and (xal_list_len(head(items)) >= 2)):
+        return xal_xif_rec_items(tail(items), cons(head(reverse(head(items))), stk))
+    else:
+        return xal_xif_rec_items(tail(items), stk)
+
+# Validates every type node of a `(ctr T)` mark: names, length indices, containers, `(? T)`, record forms, and
+# inline refinement specs `(Base binder pred ...)` with a valid binder and call-shaped predicates.
+# local
+def xal_xif_ctr_types_p(stk: list[Any], n: int) -> bool:
+    if (stk is None):
+        return True
+    elif (n > 4096):
+        return None
+    elif (symbolp(head(stk)) or (numberp(head(stk)) and (not f64p(head(stk))))):
+        return xal_xif_ctr_types_p(tail(stk), al_wrap((n + 1)))
+    elif (not (pairp(head(stk)) and al_truthy(xal_xif_proper_list_p(head(stk))))):
+        return None
+    elif (not al_equal(xal_xif_ctr_head(head(stk)), "")):
+        return xal_xif_ctr_types_p(append(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+    elif al_truthy(xal_xif_opt_p(head(stk))):
+        return xal_xif_ctr_types_p(cons(nth(1, head(stk)), tail(stk)), al_wrap((n + 1)))
+    elif al_truthy(xal_xif_rec_p(head(stk))):
+        return xal_xif_ctr_types_p(xal_xif_rec_items(tail(head(stk)), tail(stk)), al_wrap((n + 1)))
+    elif ((xal_list_len(head(stk)) >= 3) and
+        symbolp(head(head(stk))) and
+        al_truthy(xal_xif_binder_p(nth(1, head(stk)))) and
+        al_truthy(xal_xif_preds_p(tail(tail(head(stk)))))):
+        return xal_xif_ctr_types_p(tail(stk), al_wrap((n + 1)))
+    else:
+        return None
+
+# Strict check of slot 5 of a `__xa_type_meta` record: `(refine (binder pred ...) ...)`, the base-first chain
+# levels of a refined alias, or `(ctr T)`, the raw container, nullable container or record target of an alias that
+# carries a refinement inside.
+# local
+def xal_xif_ref_mark_p(m) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            lambda h:
+                                (xal_xif_levels_p(tail(m)) if al_equal(h, "refine") else ((
+                                    (xal_xif_ctr_types_p([nth(1, m)], 0) if al_truthy(xal_xif_ctr_top_p(nth(1, m))) else None)
+                                    if (tail(tail(m)) is None)
+                                    else None
+                                ) if al_equal(h, "ctr") else None))
+                        )(string_downcase(str(head(m))))
+                        if al_truthy(xal_xif_mark_clean_p([m], 0))
+                        else None
+                    )
+                    if pairp(tail(m))
+                    else None
+                )
+                if symbolp(head(m))
+                else None
+            )
+            if al_truthy(xal_xif_proper_list_p(m))
+            else None
+        )
+        if pairp(m)
+        else None
+    )
 
 # Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
 def xal_xif_proper_list_p(xs) -> bool:
@@ -3820,8 +4031,8 @@ def xal_xif_names_bin(names: XalStrlist, acc: XalStrlist) -> str:
 
 # Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
 # the transitive meta closure), the sorted sibling signature names it references, the mangled Wave-T9C impl-helper
-# names those units publish plus every name a pulled Wave-T14 template mentions, and the externs its link lists
-# declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
+# names those units publish plus every name a pulled Wave-T14 template mentions or a pulled refinement mark calls
+# (Wave-T18D), and the externs its link lists declare: `(vec mods snames extra-ref-bin link-map)`. A unit that calls a trait method never spells an impl
 # helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
 # those names are added here or the direct dispatch would reach an undeclared symbol.
 def xal_xif_mods_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> list[Any]:
@@ -3848,15 +4059,52 @@ def xal_xif_mods_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]
         xal_tgen_bin_names(pbin, 0, al_len(pbin), {})
     )
     mods = al_at(tg, 0)
-    snames2 = xal_sort_str_list(map_keys(al_at(tg, 1)))
+    mk = xal_xif_mark_sig_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), {})
+    snames2 = xal_sort_str_list(map_keys(xal_xif_union_keys(map_keys(mk), al_at(tg, 1))))
     impls = xal_sort_str_list(map_keys(xal_xif_impl_names(xal_xif_mods_metas(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None), al_at(ictx, 2), {})))
-    xnames = xal_sort_str_list(map_keys(xal_xif_union_keys(impls, al_at(tg, 2))))
+    xnames = xal_sort_str_list(map_keys(xal_xif_union_keys(impls, xal_xif_union_keys(map_keys(mk), al_at(tg, 2)))))
     return [
         mods,
         (snames2 if (impls is None) else xal_sort_str_list(append(impls, snames2))),
         ("" if (xnames is None) else xal_xif_names_bin(xnames, None)),
         xal_tgen_link_map(al_at(tg, 3), {})
     ]
+
+# Adds to `acc` every sibling signature name (a key of `smap`) that the slot-5 refinement predicate of a pulled
+# `__xa_type_meta` calls, so a unit importing a refined alias whose predicate calls a helper of the declaring
+# unit also receives that helper's stub.
+def xal_xif_mark_sig_names(metas: XalStrlist, smap: XalVecmap, acc: XalStrset) -> XalStrset:
+    if (metas is None):
+        return acc
+    else:
+        return xal_xif_mark_sig_names(tail(metas), smap, (
+            (
+                lambda r:
+                    (
+                        xal_xif_mark_syms([nth(5, head(al_at(r, 1)))], smap, acc, 0)
+                        if (al_eq(al_at(r, 0), sym("ok")) and
+                            pairp(al_at(r, 1)) and
+                            pairp(head(al_at(r, 1))) and
+                            al_num_eq(xal_list_len(head(al_at(r, 1))), 6) and
+                            pairp(nth(5, head(al_at(r, 1)))))
+                        else acc
+                    )
+            )(try_parse_lisp(head(metas)))
+            if al_truthy(string_eq_at(head(metas), 0, "(__xa_type_meta"))
+            else acc
+        ))
+
+# Worklist worker of `xal-xif-mark-sig-names` over one mark's nodes (bounded by the mark node budget).
+# local
+def xal_xif_mark_syms(stk: list[Any], smap: XalVecmap, acc: XalStrset, n: int) -> XalStrset:
+    if ((stk is None) or (n > 4096)):
+        return acc
+    elif pairp(head(stk)):
+        return xal_xif_mark_syms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), smap, acc, al_wrap((n + 1)))
+    elif (symbolp(head(stk)) and (not (head(stk) is None)) and (str(head(stk)) in smap)):
+        return xal_xif_mark_syms(tail(stk), smap, map_put(acc, str(head(stk)), True), al_wrap((n + 1)))
+    else:
+        return xal_xif_mark_syms(tail(stk), smap, acc, al_wrap((n + 1)))
 
 # A name set holding a list's names and a set's keys.
 def xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset:

@@ -1100,6 +1100,7 @@
           (xal-builtin-arity-problem hd (cdr expr)))
      (cons nil (xal-builtin-arity-problem hd (cdr expr))))
     ((or (xal-pure-special-p hd) (xal-pure-builtin-p hd)
+         (xal-t18-contract-head-p hd)
          (and (not (null allowed)) (has allowed hd)))
      (if (xal-proper-list-p (cdr expr))
        (xal-check-expr-pure-loop
@@ -1660,6 +1661,7 @@
 (def xal-type-expr-p-with-eff (expr tmap epset allow-bang in-arg)
   (cond
     ((xal-t14-ref-type-p expr) (xal-type-expr-p-with-eff (cadr expr) tmap epset nil nil))
+    ((xal-t18-ctr-type-p expr) t)
     ((null expr) (null in-arg))
     ((symbolp expr)
      (cond

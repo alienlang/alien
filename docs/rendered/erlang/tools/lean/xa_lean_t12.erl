@@ -1576,14 +1576,19 @@ xal_t14_after_pat_p(P) ->
 xal_t14_check_unextracted(Parsed, TopOther, Defuns, Tenv, Crefs) ->
     Ctors = xal_t14_union_names(xal_t14_proof_ctor_names(Tenv, Defuns), Crefs),
     Fns = xal_collect_req_names(Defuns, Tenv, xal_t14_proof_fn_names(Defuns, Tenv, #{})),
-    Names = xal_t14_with_writes(xal_t14_union_names(Ctors, Fns), Ctors),
+    U0 = xal_t14_union_names(Ctors, Fns),
+    Names0 = xal_t14_with_writes(U0, Ctors),
+    Names = case al_truthy(xal_t18_has_refined_types_p(Defuns, xal_tenv_rmap(Tenv))) of
+        true -> al_put(al_put(al_put(Names0, 'vec-set', true), put, true), 'map-put', true);
+        false -> Names0
+    end,
     case (al_len(Names) =:= 0) of
         true -> [true];
         false ->
             Hit = xal_t14_find_mention(xal_t14_unextracted(Parsed, TopOther, nil), Names),
             case (Hit =:= nil orelse Hit =:= []) of
                 true -> [true];
-                false -> al_cons(nil, ("Lean verify error: a top-level expression or effectful function uses '" ++ al_str(Hit) ++ "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition" ++ " the Lean model assumes; move the code into a typed pure function so it is proved"))
+                false -> al_cons(nil, ("Lean verify error: a top-level expression or effectful function uses '" ++ al_str(Hit) ++ "', which builds, rewrites or assumes a refined ADT, record, container or struct field, or has a precondition" ++ " the Lean model assumes; move the code into a typed pure function so it is proved"))
             end
     end.
 
@@ -1601,7 +1606,11 @@ xal_t14_with_writes(Names, Ctors) ->
 % -spec xal_t14_check_untyped_ctors(list(any()), any(), any()) -> {boolean(), any()}.
 xal_t14_check_untyped_ctors(Defuns, Tsigs, Tenv) ->
     Ctors = xal_t14_proof_ctor_names(Tenv, Defuns),
-    Names = xal_t14_with_writes(Ctors, Ctors),
+    Names0 = xal_t14_with_writes(Ctors, Ctors),
+    Names = case al_truthy(xal_t18_has_refined_types_p(Defuns, xal_tenv_rmap(Tenv))) of
+        true -> al_put(al_put(al_put(Names0, 'vec-set', true), put, true), 'map-put', true);
+        false -> Names0
+    end,
     case (al_len(Names) =:= 0) of
         true -> xal_t14_check_typed_proof_sigs(Defuns, Tsigs, Tenv);
         false ->

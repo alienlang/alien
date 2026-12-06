@@ -163,9 +163,10 @@
     ;; B. Grammar: zero predicates, and a refinement alias with type parameters.
     "(type Bad (i64 p)) (def f ((x Bad)) -> i64 x)"
     "(type (Bad a) (i64 p (> p 0))) (def f ((x i64)) -> i64 x)"
-    ;; C. A refinement alias nested in a container where nothing discharges it fails closed.
-    (cat port " (def f ((x (vec Port))) -> i64 1)")
-    (cat port " (def f ((x (list Port))) -> i64 1)")
+    ;; C. A refinement alias nested in an unmodelled shape (nested container, pair, map key) fails closed.
+    (cat port " (def f ((x (vec (vec Port)))) -> i64 1)")
+    (cat port " (def f ((x (pair Port i64))) -> i64 1)")
+    (cat port " (def f ((x (map Port i64))) -> i64 1)")
     (cat port " (def f ((x i64)) -> (vec Port) (vec-make 1 x))")
     ;; C2. T14-6: nullable `(? Port)` enforces its predicate (false specs and unchecked returns fail).
     (cat port " (def f ((p (? Port))) -> i64 (ensures (>= result 2)) (if (null p) 2 p))")

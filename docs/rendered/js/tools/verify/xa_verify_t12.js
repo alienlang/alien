@@ -1591,7 +1591,10 @@ function xanT12CheckRefinePosIn(ty, tmap, normAmap, tpSet, ctx, allowTop) {
           : (
             (!(xanT12OptTypeRefineIn(ty, normAmap, tpSet) === null))
               ? true
-              : xanT12DataRefAppP(ty, tmap, normAmap, tpSet)
+              : al_or(
+                xanT12DataRefAppP(ty, tmap, normAmap, tpSet),
+                () => xanT18RefContainerAppP(ty, normAmap, tpSet)
+              )
           )
       )
       : null
@@ -1647,6 +1650,8 @@ function xanT12ExpandType(ty, tmap, normAmap, tpSet, allowTop) {
       (eargs(xanT12ExpandDataArgs(tail(ty), normAmap, tpSet, null)))(),
       cons(true, cons(head(ty), eargs))
     );
+  } else if ((al_truthy(allowTop) && al_truthy(xanT18RefContainerAppP(ty, normAmap, tpSet)))) {
+    return xanT18ExpandContainerType(ty, normAmap, tpSet);
   } else {
     return xanExpandType(ty, normAmap, tpSet);
   }
@@ -2646,7 +2651,9 @@ function xanT14KindInvInP(stk, invSet) {
     return null;
   } else {
     const k = xanStripUtd(head(stk));
-    if ((al_truthy(xanT12RefKP(k)) || al_truthy(xanT12SymsetKP(k)))) {
+    if ((al_truthy(xanT12RefKP(k)) ||
+      al_truthy(xanT12SymsetKP(k)) ||
+      al_truthy(xanT18RefContainerKindP(k)))) {
       return true;
     } else if ((!(pairp(k) && al_truthy(xanProperListP(k))))) {
       return xanT14KindInvInP(tail(stk), invSet);
@@ -2669,6 +2676,8 @@ function xanT14SlotInvP(k, invSet) {
   const kk = xanStripUtd(k);
   if ((!pairp(kk))) {
     return null;
+  } else if (al_truthy(xanT18RefContainerKindP(kk))) {
+    return true;
   } else if (((al_eq(head(kk), sym("struct")) || al_eq(head(kk), sym("data"))) && pairp(tail(kk)))) {
     return (invSet.has(head(tail(kk))) ? true : xanT14KindInvInP(tail(tail(kk)), invSet));
   } else if (al_eq(head(kk), sym("opt"))) {

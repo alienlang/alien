@@ -905,14 +905,18 @@
   -> (pair bool any)
   (let* ((ctors (xal-t14-union-names (xal-t14-proof-ctor-names tenv defuns) crefs))
          (fns (xal-collect-req-names defuns tenv (xal-t14-proof-fn-names defuns tenv (map))))
-         (names (xal-t14-with-writes (xal-t14-union-names ctors fns) ctors)))
+         (u0 (xal-t14-union-names ctors fns))
+         (names0 (xal-t14-with-writes u0 ctors))
+         (names (if (xal-t18-has-refined-types-p defuns (xal-tenv-rmap tenv))
+                  (put (put (put names0 'vec-set t) 'put t) 'map-put t)
+                  names0)))
     (if (fx= (len names) 0)
       (cons t nil)
       (let ((hit (xal-t14-find-mention (xal-t14-unextracted parsed top-other nil) names)))
         (if (null hit)
           (cons t nil)
           (cons nil (cat "Lean verify error: a top-level expression or effectful function uses '" (str hit)
-                         "', which builds, rewrites or assumes a refined ADT or struct field, or has a precondition"
+                         "', which builds, rewrites or assumes a refined ADT, record, container or struct field, or has a precondition"
                          " the Lean model assumes; move the code into a typed pure function so it is proved")))))))
 
 ;; Adds the raw positional writes `vec-set` and `put` once any constructor stores a proof: applied to such a value
@@ -924,7 +928,10 @@
 ;; constructor argument, so the value could break the invariant that typed `match` binders assume.
 (def xal-t14-check-untyped-ctors ((defuns (list any)) (tsigs any) (tenv any)) -> (pair bool any)
   (let* ((ctors (xal-t14-proof-ctor-names tenv defuns))
-         (names (xal-t14-with-writes ctors ctors)))
+         (names0 (xal-t14-with-writes ctors ctors))
+         (names (if (xal-t18-has-refined-types-p defuns (xal-tenv-rmap tenv))
+                  (put (put (put names0 'vec-set t) 'put t) 'map-put t)
+                  names0)))
     (if (fx= (len names) 0)
       (xal-t14-check-typed-proof-sigs defuns tsigs tenv)
       (xal-let-ok ((_u (xal-t14-untyped-ctor-loop defuns tsigs names)))

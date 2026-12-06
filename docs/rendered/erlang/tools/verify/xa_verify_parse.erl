@@ -1079,6 +1079,7 @@ xan_pure_builtin_p(Op) ->
         'i32-vecp' -> true;
         'u8-vecp' -> true;
         vec -> true;
+        'vec-make' -> true;
         'vec-ref' -> true;
         'vec-set' -> true;
         'vec-len' -> true;
