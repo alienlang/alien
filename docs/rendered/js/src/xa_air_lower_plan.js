@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 141 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1326,6 +1326,12 @@ function xaAirLFinishArgsCallFn(data, vnames, kstk, st) {
     const __th_2 = xaAirLStSetLoophdr(__th_1);
     const __th_3 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), selfTgt, cvargs]], null, null), __th_2);
     return xaAirLCont([sym("term")], kstk, __th_3);
+  } else if ((pairp(xaAirLNthOrNil(data, 8n)) &&
+    (retcnt === 1n) &&
+    (rcc === null) &&
+    (xaListLen(vnames) === 1n))) {
+    const r = xaAirLEmitSaccInline(fname, xaAirLNthOrNil(data, 8n), head(vnames), st0);
+    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
   } else if ((al_truthy(effTail) &&
     (!al_truthy(hasRg)) &&
     al_truthy(rtyOk) &&
@@ -1348,17 +1354,8 @@ function xaAirLFinishArgsCallFn(data, vnames, kstk, st) {
     return xaAirLReturn([sym("ok"), head(b)], inTail, wantMv, kstk, tail(b));
   } else if ((retcnt === 1n)) {
     const rg0 = ((pairp(calleeRg) && (tail(calleeRg) === null)) ? head(calleeRg) : null);
-    const rfact = (stringp(rg0) ? (al_equal(rg0, "fix") ? "fix" : (al_truthy(xaAirLGkIntP(rg0)) ? null : ((!(xaAirKindInfo(rg0) === null)) ? ["kind", rg0] : null))) : (pairp(rg0) ? ((al_eq(head(rg0), sym("tup")) ||
-      al_eq(head(rg0), sym("struct")) ||
-      al_eq(head(rg0), sym("adt")) ||
-      al_eq(head(rg0), sym("pvec"))) ? ["kind", "vec"] : (al_eq(head(rg0), sym("tvec")) ? ["kind", nth(1n, rg0)] : (al_eq(head(rg0), sym("raw-f64-struct")) ? ["kind", "raw-f64-struct"] : (al_eq(head(rg0), sym("raw-i64-struct")) ? ["kind", "raw-i64-struct"] : ((al_truthy(xaAirLGkSymlitP(rg0)) ||
-      (al_truthy(xaAirLGkOrP(rg0)) && al_truthy(xaAirLCwAllSymlitP(tail(rg0))))) ? ["kind", "symbol"] : null))))) : null));
-    const r = (
-      (rfact === null)
-        ? xaAirLEmit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0)
-        : xaAirLEmit1Facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), [rfact], st0)
-    );
-    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
+    const r = xaAirLEmitCall1(fname, vargs, rg0, st0);
+    return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, xaAirLSaccNote(head(r), rg0, tail(r)));
   } else {
     const r = xaAirLEmitMv(
       "r",
@@ -1369,6 +1366,177 @@ function xaAirLFinishArgsCallFn(data, vnames, kstk, st) {
       st0
     );
     return xaAirLReturn([sym("mv"), head(r), null, ((retcnt < 0n) ? "call" : null)], inTail, wantMv, kstk, tail(r));
+  }
+}
+
+/** Verifier-valid fact a single-value return guard descriptor proves for every value its callee returns, or nil. */
+function xaAirLRetguardFact(rg0) {
+  if (stringp(rg0)) {
+    if (al_equal(rg0, "fix")) {
+      return "fix";
+    } else if (al_truthy(xaAirLGkIntP(rg0))) {
+      return null;
+    } else if ((!(xaAirKindInfo(rg0) === null))) {
+      return ["kind", rg0];
+    } else {
+      return null;
+    }
+  } else if (pairp(rg0)) {
+    if ((al_eq(head(rg0), sym("tup")) ||
+      al_eq(head(rg0), sym("struct")) ||
+      al_eq(head(rg0), sym("adt")) ||
+      al_eq(head(rg0), sym("pvec")))) {
+      return ["kind", "vec"];
+    } else if (al_eq(head(rg0), sym("tvec"))) {
+      return ["kind", nth(1n, rg0)];
+    } else if (al_eq(head(rg0), sym("raw-f64-struct"))) {
+      return ["kind", "raw-f64-struct"];
+    } else if (al_eq(head(rg0), sym("raw-i64-struct"))) {
+      return ["kind", "raw-i64-struct"];
+    } else if ((al_truthy(xaAirLGkSymlitP(rg0)) ||
+      (al_truthy(xaAirLGkOrP(rg0)) && al_truthy(xaAirLCwAllSymlitP(tail(rg0)))))) {
+      return ["kind", "symbol"];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves. */
+function xaAirLEmitCall1(fname, vargs, rg0, st) {
+  const rfact = xaAirLRetguardFact(rg0);
+  if ((rfact === null)) {
+    return xaAirLEmit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st);
+  } else {
+    return xaAirLEmit1Facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), [rfact], st);
+  }
+}
+
+/** Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`. */
+function xaAirLSaccKey(v) {
+  return (v + " st");
+}
+
+/**
+ * Record that SSA value `v` passed the boxed struct guard `rg0` (a `(struct nf tag)` descriptor), so later -O2
+ * accessor inlining on `v` skips its shape test; any other descriptor leaves the state unchanged.
+ */
+function xaAirLSaccNote(v, rg0, st) {
+  if ((stringp(v) && pairp(rg0) && al_eq(head(rg0), sym("struct")))) {
+    const km = xaAirLNthOrNil(xaAirLStFbip(st), 2n);
+    return xaAirLStSetFbipAt(
+      st,
+      2n,
+      xaSbPut(xaAirLSaccKey(v), cons(nth(1n, rg0), nth(2n, rg0)), ((km === null) ? new Map() : km))
+    );
+  } else {
+    return st;
+  }
+}
+
+/** True when SSA value `v` is proven to be a boxed struct with `nf` fields and tag `tag` in the current function. */
+function xaAirLSaccProvenP(v, nf, tag, st) {
+  const km = xaAirLNthOrNil(xaAirLStFbip(st), 2n);
+  const hit = (((km === null) || (!stringp(v))) ? null : xaSbGetVal(xaAirLSaccKey(v), km));
+  return (pairp(hit) && (al_equal(head(hit), nf) && al_equal(tail(hit), tag)));
+}
+
+/**
+ * Refine field value `v` at the head of the block its return-guard test `rg0` passed into with the fact that guard
+ * proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
+ */
+function xaAirLSaccRefineField(v, rg0, st) {
+  const f = xaAirLRetguardFact(rg0);
+  if ((f === null)) {
+    return cons(v, st);
+  } else {
+    return xaAirLEmit1("sarf", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), f]], st);
+  }
+}
+
+/**
+ * Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
+ * leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
+ */
+function xaAirLSaccLoad(obj, k, st) {
+  const bf = xaAirLFreshBlk("safl_", st);
+  const st1 = (() => {
+    const __th_1 = tail(bf);
+    const __th_2 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bf), null]], null, null), __th_1);
+    return xaAirLOpenBlk(head(bf), null, null, __th_2);
+  })();
+  const rr = xaAirLEmit1("sar", "val", "h.refine", [[sym("var"), obj], [sym("imm-fact"), ["kind", "vec"]]], st1);
+  return xaAirLEmit1(
+    "saf",
+    "val",
+    "l.load",
+    [
+      [sym("imm-type"), "val"],
+      [sym("var"), head(rr)],
+      [sym("imm-i"), al_wrap((11n + al_wrap((8n * k))))]
+    ],
+    tail(rr)
+  );
+}
+
+/**
+ * Inline an accessor call on an `obj` proven to be its exact struct: a constant-offset load checked by the accessor's
+ * own return guard, whose failure raises the same `Type error` in place. Returns `(result . st)`.
+ */
+function xaAirLEmitSaccProven(k, rg0, obj, st) {
+  const fr = xaAirLSaccLoad(obj, k, st);
+  const gr = ((rg0 === null) ? fr : xaAirLEmitOneRetguardNonopt(head(fr), rg0, tail(fr)));
+  return cons(head(gr), xaAirLSaccNote(head(gr), rg0, tail(gr)));
+}
+
+/**
+ * Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
+ * return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
+ * Returns `(result . st)`.
+ */
+function xaAirLEmitSaccChecked(fname, k, nf, tag, rg0, obj, st) {
+  const bfld = xaAirLFreshBlk("sash_", st);
+  const bok = xaAirLFreshBlk("saok_", tail(bfld));
+  const bslow = xaAirLFreshBlk("sasl_", tail(bok));
+  const bj = xaAirLFreshBlk("saj_", tail(bslow));
+  const sr = xaAirLEmitStructRetguard(obj, [sym("struct"), nf, tag], head(bfld), head(bslow), tail(bj));
+  const fr = xaAirLSaccLoad(head(sr), k, xaAirLOpenBlk(head(bfld), null, null, tail(sr)));
+  const gr = (
+    (rg0 === null)
+      ? xaAirLEmitGuardJump(head(fr), head(bok), tail(fr))
+      : xaAirLEmitGuardTestBr(head(fr), rg0, head(bok), head(bslow), tail(fr))
+  );
+  const vr = xaAirLSaccRefineField(head(fr), rg0, xaAirLOpenBlk(head(bok), null, null, tail(gr)));
+  const st1 = xaAirLCloseBlk(
+    xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(vr)]]]], null, null),
+    tail(vr)
+  );
+  const cr = xaAirLEmitCall1(fname, [[sym("var"), obj]], rg0, xaAirLOpenBlk(head(bslow), null, ["cold"], st1));
+  const st2 = xaAirLCloseBlk(
+    xaAirMkTerm("jump", [[sym("blk-ref"), head(bj), [[sym("var"), head(cr)]]]], null, null),
+    tail(cr)
+  );
+  const resr = xaAirLFreshVal("sav_", st2);
+  const st3 = xaAirLOpenBlk(head(bj), [[head(resr), "val", null]], null, tail(resr));
+  return cons(head(resr), xaAirLSaccNote(head(resr), rg0, st3));
+}
+
+/**
+ * Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards)` on `obj`,
+ * skipping the struct shape test when `obj` is proven to be that struct. Returns `(result . st)`.
+ */
+function xaAirLEmitSaccInline(fname, sacc, obj, st) {
+  const k = nth(0n, sacc);
+  const nf = nth(1n, sacc);
+  const tag = nth(2n, sacc);
+  const rgs = nth(3n, sacc);
+  const rg0 = (pairp(rgs) ? head(rgs) : null);
+  if (al_truthy(xaAirLSaccProvenP(obj, nf, tag, st))) {
+    return xaAirLEmitSaccProven(k, rg0, obj, st);
+  } else {
+    return xaAirLEmitSaccChecked(fname, k, nf, tag, rg0, obj, st);
   }
 }
 
@@ -1683,7 +1851,8 @@ function xaAirLPlanCallOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pur
             wantMv,
             nth(3n, sig),
             nth(4n, sig),
-            ((xaListLen(sig) > 5n) ? nth(5n, sig) : null)
+            ((xaListLen(sig) > 5n) ? nth(5n, sig) : null),
+            (((xaListLen(sig) > 7n) && al_eq(nth(6n, sig), sym("sacc"))) ? nth(7n, sig) : null)
           ]
         ]
       );
@@ -2568,8 +2737,9 @@ function xaAirLKnownRawStructNf(sub, e, env, st) {
 }
 
 /**
- * Map `(pname sub nf)` struct/tuple and `(pname 'opt kind)` optional parameter entries through the entry
- * environment to SSA name -> `(sub . nf)` or `('opt . kind)`.
+ * Map `(pname sub nf)` struct/tuple, `(pname 'opt kind)` optional and `(pname 'st (nf . tag))` exact boxed struct
+ * parameter entries through the entry environment to SSA name -> `(sub . nf)` or `('opt . kind)`, and
+ * `xa-air-l-sacc-key` of the SSA name -> `(nf . tag)`.
  */
 function xaAirLKnownStructMap(kst, env, acc) {
   if ((kst === null)) {
@@ -2578,11 +2748,7 @@ function xaAirLKnownStructMap(kst, env, acc) {
     const it = head(kst);
     const vh = xaSbGetVal(nth(0n, it), env);
     const tag = nth(1n, it);
-    return xaAirLKnownStructMap(tail(kst), env, (
-      (stringp(vh) && (numberp(tag) || al_eq(tag, sym("opt"))))
-        ? xaSbPut(vh, cons(tag, nth(2n, it)), acc)
-        : acc
-    ));
+    return xaAirLKnownStructMap(tail(kst), env, ((!stringp(vh)) ? acc : (al_eq(tag, sym("st")) ? xaSbPut(xaAirLSaccKey(vh), nth(2n, it), acc) : ((numberp(tag) || al_eq(tag, sym("opt"))) ? xaSbPut(vh, cons(tag, nth(2n, it)), acc) : acc))));
   }
 }
 
