@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1013,6 +1013,80 @@ func xalCheckLawReqCalls(laws []any, reqs map[AlSym]bool) struct{ Head bool; Tai
 	}
 }
 
+// Returns the theorem name declared on the line starting at i (`theorem n` or `@[attr] theorem n`), or nil.
+// local
+func xalLineTheoremName(s string, i int64, eol int64) any {
+	atP := stringEqAt(s, i, "@[")
+	k := func() any {
+		if alTruthy(stringEqAt(s, i, "theorem ")) {
+			return alWrap((i + 8))
+		} else if alTruthy(atP) {
+			j := stringFind(s, "] theorem ", i)
+			if ((j >= 0) && (j < eol)) {
+				return alWrap((j + 10))
+			} else {
+				return -1
+			}
+		} else {
+			return -1
+		}
+	}()
+	if (k < 0) {
+		return nil
+	} else {
+		e := stringFind(s, " ", k)
+		if ((e < 0) || (e > eol) || (e == k)) {
+			return nil
+		} else {
+			return alSub(s, k, e)
+		}
+	}
+}
+
+// Renders one `#print axioms` line per name, in reverse list order onto acc.
+// local
+func xalAxiomAuditLines(names []string, acc []string) []string {
+	if (names == nil) {
+		return acc
+	} else {
+		return xalAxiomAuditLines(alTail(names), alCons(alCat("#print axioms ", alHead(names), "\n"), acc))
+	}
+}
+
+// Collects, in reverse order, the public theorem names declared at line starts of s from byte i on.
+// local
+func xalCollectTheoremNames(s string, i int64, acc []string) []string {
+	if (i >= alLen(s)) {
+		return acc
+	} else {
+		nl := bytesFindByte(s, i, 10)
+		eol := func() any { if (nl < 0) { return alLen(s) }; return nl }()
+		nm := xalLineTheoremName(s, i, eol)
+		acc2 := func() any { if (nm == nil) { return acc }; return alCons(nm, acc) }()
+		if (nl < 0) {
+			return acc2
+		} else {
+			return xalCollectTheoremNames(s, alWrap((nl + 1)), acc2)
+		}
+	}
+}
+
+// Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
+// so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
+// local
+func xalPreludeAxiomAudits(sPre string, body string, usePre any) string {
+	if (alTruthy(usePre) || (!(alTruthy(xalStrContainsP(body, "\n#print axioms "))))) {
+		return ""
+	} else {
+		rnames := xalCollectTheoremNames(sPre, 0, nil)
+		if (rnames == nil) {
+			return ""
+		} else {
+			return alCat("-- Axiom audits of the inlined prelude theorems\n", stringJoin(xalAxiomAuditLines(rnames, nil), ""), "\n")
+		}
+	}
+}
+
 // Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defMap any, tenv any, usePre any) any {
 	cg := xalBuildCallgraphLoop(defuns, defMap, map[any]any{})
@@ -1065,7 +1139,8 @@ func xalTranslateEmitOpts(modName any, defuns any, tdeclsOrd any, laws any, defM
 				} else {
 					sRecT := alCat(alAt(mutTRes, 1), alAt(wrapTRes, 1))
 					sLaws := xalEmitLawsLoop(laws, nf, defMap, cg, tenv, nil)
-					out := bytesConcat([]any{sPre, sTypes, sNonf, sMut, sWrap, sRecT, sLaws, "end ", modName, "\n"})
+					body := bytesConcat([]any{sTypes, sNonf, sMut, sWrap, sRecT, sLaws})
+					out := bytesConcat([]any{sPre, body, xalPreludeAxiomAudits(sPre, body, usePre), "end ", modName, "\n"})
 					dcnt := xalProperListLen(defuns)
 					lcnt := xalCountLines(out)
 					return []any{true, out, dcnt, lcnt}

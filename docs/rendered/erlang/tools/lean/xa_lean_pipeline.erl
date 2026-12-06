@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 209 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xal_thread_bad_head_p/1, xal_has_thread_loop/1, xal_thread_used_loop/2, xal_thread_fresh/2, xal_thread_apply_step/2, xal_thread_build_letstar/5, xal_thread_expand_list/4, xal_thread_expand_bnds/4, xal_thread_expand_cond/4, xal_thread_expand_case/4, xal_thread_expand_match/4, xal_thread_expand_expr/3, xal_thread_expand_params/4, xal_thread_expand_rest/3, xal_thread_expand_top_loop/4, xal_expand_thread_forms/1, xal_fail_mv4/1, xal_pat_has_or_p/1, xal_pats_have_or_p/1, xal_pat_disj_count/1, xal_pat_disj_count_sum/2, xal_pat_disj_count_prod/2, xal_pat_disjuncts/1, xal_pat_disjuncts_alts/2, xal_pat_combos/1, xal_pat_combos_each/3, xal_cons_each/2, xal_mnorm_pat/1, xal_mnorm_clauses/2, xal_mnorm_match_form/1, xal_mnorm_eval/2, xal_mnorm_cont/2, xal_fail_vec4/1, xal_collect_stk_from_defuns/2, xal_collect_stk_from_laws/2, xal_translate_validate/5, xal_collect_req_names/2, xal_find_req_mention/2, xal_check_untyped_req_calls/3, xal_translate_emit_opts/7, xal_translate_emit/6, xal_roots_prune/2, xal_translate_program_opts/3, xal_translate_program_roots/4, xal_translate_program/2, xal_t9c_precheck_raw/1]).
 
@@ -823,6 +823,79 @@ xal_check_law_req_calls(Laws, Reqs) ->
             end
     end.
 
+%% Returns the theorem name declared on the line starting at i (`theorem n` or `@[attr] theorem n`), or nil.
+% local
+% -spec xal_line_theorem_name(string(), integer(), integer()) -> any().
+xal_line_theorem_name(S, I, Eol) ->
+    AtP = string_eq_at(S, I, "@["),
+    K = case al_truthy(string_eq_at(S, I, "theorem ")) of
+        true -> al_wrap((I + 8));
+        false -> case al_truthy(AtP) of
+            true -> J = string_find(S, "] theorem ", I),
+            case ((J >= 0) andalso (J < Eol)) of
+                true -> al_wrap((J + 10));
+                false -> -1
+            end;
+            false -> -1
+        end
+    end,
+    case (K < 0) of
+        true -> nil;
+        false ->
+            E = string_find(S, " ", K),
+            case ((E < 0) orelse (E > Eol) orelse (E =:= K)) of
+                true -> nil;
+                false -> al_sub(S, K, E)
+            end
+    end.
+
+%% Renders one `#print axioms` line per name, in reverse list order onto acc.
+% local
+% -spec xal_axiom_audit_lines(list(string()), list(string())) -> list(string()).
+xal_axiom_audit_lines(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false -> xal_axiom_audit_lines(al_cdr(Names), al_cons(("#print axioms " ++ al_car(Names) ++ "\n"), Acc))
+    end.
+
+%% Collects, in reverse order, the public theorem names declared at line starts of s from byte i on.
+% local
+% -spec xal_collect_theorem_names(string(), integer(), list(string())) -> list(string()).
+xal_collect_theorem_names(S, I, Acc) ->
+    case (I >= al_len(S)) of
+        true -> Acc;
+        false ->
+            Nl = bytes_find_byte(S, I, 10),
+            Eol = case (Nl < 0) of
+                true -> al_len(S);
+                false -> Nl
+            end,
+            Nm = xal_line_theorem_name(S, I, Eol),
+            Acc2 = case (Nm =:= nil orelse Nm =:= []) of
+                true -> Acc;
+                false -> al_cons(Nm, Acc)
+            end,
+            case (Nl < 0) of
+                true -> Acc2;
+                false -> xal_collect_theorem_names(S, al_wrap((Nl + 1)), Acc2)
+            end
+    end.
+
+%% Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
+%% so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
+% local
+% -spec xal_prelude_axiom_audits(string(), string(), any()) -> string().
+xal_prelude_axiom_audits(SPre, Body, UsePre) ->
+    case (al_truthy(UsePre) orelse (not al_truthy(xal_str_contains_p(Body, "\n#print axioms ")))) of
+        true -> "";
+        false ->
+            Rnames = xal_collect_theorem_names(SPre, 0, nil),
+            case (Rnames =:= nil orelse Rnames =:= []) of
+                true -> "";
+                false -> ("-- Axiom audits of the inlined prelude theorems\n" ++ string_join(xal_axiom_audit_lines(Rnames, nil), "") ++ "\n")
+            end
+    end.
+
 %% Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre) ->
     Cg = xal_build_callgraph_loop(Defuns, DefMap, #{}),
@@ -874,7 +947,8 @@ xal_translate_emit_opts(ModName, Defuns, TdeclsOrd, Laws, DefMap, Tenv, UsePre) 
                                 false ->
                                     SRecT = (al_at(MutTRes, 1) ++ al_at(WrapTRes, 1)),
                                     SLaws = xal_emit_laws_loop(Laws, Nf, DefMap, Cg, Tenv, nil),
-                                    Out = bytes_concat([SPre, STypes, SNonf, SMut, SWrap, SRecT, SLaws, "end ", ModName, "\n"]),
+                                    Body = bytes_concat([STypes, SNonf, SMut, SWrap, SRecT, SLaws]),
+                                    Out = bytes_concat([SPre, Body, xal_prelude_axiom_audits(SPre, Body, UsePre), "end ", ModName, "\n"]),
                                     Dcnt = xal_proper_list_len(Defuns),
                                     Lcnt = xal_count_lines(Out),
                                     al_vec([true, Out, Dcnt, Lcnt])
