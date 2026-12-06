@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 29 fns, 3 structs | 20 effectful]
+// [Alien pure view (ts) | 32 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -55,6 +55,8 @@ import * as tls from "./acr_tls";
 
 import * as gc from "./acr_grpc_codec";
 
+import * as sup from "./acr_supervisor";
+
 export namespace acr_grpc_tls {
   // export: grpc-send, grpctlsdir, make-grpctlsdir, grpctlsdir-secret, grpctlsdir-key, grpctlsdir-iv, grpctlsdir-seq-hi, grpctlsdir-seq-lo, grpctlspost, make-grpctlspost, grpctlspost-parts, grpctlspost-have, grpctlspost-need, tls-until, tls-left, tls-dir-live, tls-dir-next, tls-dir-rotate, tls-record-write, tls-write-update, tls-record-read, tls-ticket-ok, tr-watch, tr-read, tr-write-all, tr-close, grpctlsctl, grpctlskeyupdate, grpctlspeerupdated, tls-split
 
@@ -104,6 +106,22 @@ export namespace acr_grpc_tls {
     return al_bool((!((grpctlsdirSeqHi(d) === 4294967295n) && (grpctlsdirSeqLo(d) === 4294967295n))));
   }
 
+  /** Compare sequence limbs directly so an out-of-budget count cannot wrap a fixnum. */
+  // local
+  function tlsDirCountGe(d: GrpcTlsDir, n: bigint): boolean {
+    const hi = (n >> 32n);
+    return (
+      al_bool((grpctlsdirSeqHi(d) > hi)) ||
+      (al_bool((grpctlsdirSeqHi(d) === hi)) && al_bool((grpctlsdirSeqLo(d) >= (n & 4294967295n))))
+    );
+  }
+
+  /** The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit). */
+  // local
+  function tlsDirTxFull(d: GrpcTlsDir): boolean {
+    return tlsDirCountGe(d, al_wrap((tls.acrTlsRecordLimit(al_len(grpctlsdirKey(d)), null) - 1n)));
+  }
+
   /** Advance after exactly one successfully authenticated or transmitted record. */
   export function tlsDirNext(d: GrpcTlsDir): GrpcTlsDir {
     const lo = al_wrap((grpctlsdirSeqLo(d) + 1n));
@@ -145,7 +163,8 @@ export namespace acr_grpc_tls {
   /** Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD. */
   /** @caps !io */
   export function tlsRecordWrite(fd: bigint, d: GrpcTlsDir, typ: bigint, body: string, until: bigint): boolean {
-    if ((!al_truthy(tlsDirLive(d)))) {
+    if (((!al_truthy(tlsDirLive(d))) ||
+      al_truthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(al_len(grpctlsdirKey(d)), null))))) {
       return null;
     } else {
       const key = grpctlsdirKey(d);
@@ -238,7 +257,12 @@ export namespace acr_grpc_tls {
    */
   /** @caps !io */
   export function tlsRecordRead(fd: bigint, d: GrpcTlsDir, raw: string, until: bigint): [[bigint, string], string] | null {
-    const buf = (al_truthy(tlsDirLive(d)) ? tlsFill(fd, raw, 5n, until) : null);
+    const buf = (
+      (al_truthy(tlsDirLive(d)) &&
+        (!(al_truthy(tlsDirCountGe(d, tls.acrTlsRecordLimit(al_len(grpctlsdirKey(d)), true))))))
+        ? tlsFill(fd, raw, 5n, until)
+        : null
+    );
     if (((buf === null) || (!(al_at(buf, 0n) === 23n)) || (!(gc.rdU16(buf, 1n) === 771n)))) {
       return null;
     } else {
@@ -453,7 +477,10 @@ export namespace acr_grpc_tls {
     }
   }
 
-  /** Chunk a transport write into TLS records, sharing the same deadline throughout. */
+  /**
+   * Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
+   * KeyUpdate before a key reaches its record budget.
+   */
   // local
   /** @caps (!io !actors) */
   function tlsWriteData(fd: bigint, d: GrpcTlsDir, data: string, off: bigint, until: bigint): GrpcTlsDir | null {
@@ -461,7 +488,12 @@ export namespace acr_grpc_tls {
       return d;
     } else {
       const end = gc.imin(al_len(data), al_wrap((off + 16384n)));
-      const ready = tlsWriteOwed(fd, d, until);
+      const owed = tlsWriteOwed(fd, d, until);
+      const ready = (
+        ((owed === null) || (!al_truthy(tlsDirTxFull(owed))))
+          ? owed
+          : tlsWriteUpdate(fd, owed, null, until)
+      );
       if (((!(ready === null)) &&
         al_truthy(tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until)))) {
         return tlsWriteData(fd, tlsDirNext(ready), data, end, until);
@@ -639,6 +671,9 @@ export namespace acr_grpc_tls {
           : tlsReadData(fd, d, raw, client, writer, tlsUntil(ms), makeGrpctlspost(null, 0n, 4n), 32n)
       );
       if (((r === null) || (al_len(al_at(r, 1n)) === 0n))) {
+        if ((r === null)) {
+          net.acrTcpClose(fd);
+        }
         grpcSend(reply, h2.h2trreadres(me, ((r === null) ? null : "")));
         return sym("input-ended");
       } else {
@@ -664,34 +699,77 @@ export namespace acr_grpc_tls {
   }
 
   /**
-   * Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
-   * structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+   * Publish a transport only after both actors have started. Partial startup closes the owned socket and
+   * terminates the unpublished writer, which cannot have received a write request yet.
    */
-  /** @caps (!io !actors !try) */
-  export function tlsSplit(conn: tls.Tlsconnection): [h2.H2transport, Pid<GrpcTlsCtl>] {
-    const __xar_m = conn;
-    if (false) {
-      const c = makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
-      const s = makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
-      const out = (al_truthy(client) ? c : s);
-      const in_ = (al_truthy(client) ? s : c);
-      const wp = spawn(
+  // local
+  /** @caps (!io !actors !try) @ensures al_truthy(pair(h2.h2transport, pid(grpctlsctl))) */
+  function tlsStartSplit(fd: bigint, out: GrpcTlsDir, in_: GrpcTlsDir, raw: string, client: boolean): P {
+    const w = xaTry(
+      (() => {
+        return spawn(
+          (() => {
+            return tlsWriterLoop(fd, out, null);
+          }),
+          null
+        );
+      })
+    );
+    if ((!(vecp(w) && al_eq(al_at(w, 0n), sym("ok"))))) {
+      net.acrTcpClose(fd);
+      return null;
+    } else {
+      const wCtl: Pid<GrpcTlsCtl> = al_at(w, 1n);
+      const wCmd: Pid<h2.H2transportcmd> = al_at(w, 1n);
+      const r = xaTry(
         (() => {
-          return tlsWriterLoop(fd, out, null);
-        }),
-        null
+          return spawn(
+            (() => {
+              return tlsReaderLoop(fd, in_, "", raw, client, wCtl);
+            }),
+            null
+          );
+        })
       );
-      const wCmd: Pid<h2.H2transportcmd> = wp;
-      const wCtl: Pid<GrpcTlsCtl> = wp;
-      const rCmd: Pid<h2.H2transportcmd> = spawn(
-        (() => {
-          return tlsReaderLoop(fd, in_, "", "", client, wCtl);
-        }),
-        null
-      );
-      return cons(h2.h2actortransport(rCmd, wCmd), wCtl);
+      if ((!(vecp(r) && al_eq(al_at(r, 0n), sym("ok"))))) {
+        net.acrTcpClose(fd);
+        sup.exitActor(wCmd, sym("kill"));
+        return null;
+      } else {
+        return cons(h2.h2actortransport(al_at(r, 1n), wCmd), wCtl);
+      }
     }
-    return null;
+  }
+
+  /**
+   * Split a handshaken connection into disjoint read/write state, consuming it through the one-shot
+   * acr-tls-handoff: afterwards neither conn nor any copy of it can read or write, and a second split of the same
+   * connection returns nil. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
+   * two Word64 structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+   */
+  /** @caps (!io !actors !try) @ensures al_truthy(pair(h2.h2transport, pid(grpctlsctl))) */
+  export function tlsSplit(conn: tls.Tlsconnection): P {
+    const owned = tls.acrTlsHandoff(conn);
+    if ((owned === null)) {
+      return null;
+    } else {
+      const __xar_m = owned;
+      if (false) {
+        const c = makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
+        const s = makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
+        const raw = tls.acrTlsReadAhead(owned);
+        const out = (al_truthy(client) ? c : s);
+        const in_ = (al_truthy(client) ? s : c);
+        const ready = (al_truthy(tls.acrTlsUpdateOwed(owned)) ? tlsWriteUpdate(fd, out, null, tlsUntil(1500n)) : out);
+        if ((ready === null)) {
+          net.acrTcpClose(fd);
+          return null;
+        } else {
+          return tlsStartSplit(fd, ready, in_, raw, client);
+        }
+      }
+      return null;
+    }
   }
 
 }

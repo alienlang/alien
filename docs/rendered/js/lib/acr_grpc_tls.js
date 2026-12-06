@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 29 fns, 3 structs | 20 effectful]
+// [Alien pure view (js) | 32 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -59,6 +59,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_grpc_codec as gc
 
+// import acr_supervisor as sup
+
 /** Catch mailbox-full errors on control paths that must still release ownership. */
 /** @template M @param {Pid<M>} to @param {M} msg @caps (!actors !try) @returns {boolean} */
 function acr_grpc_tls__grpcSend(to, msg) {
@@ -110,6 +112,27 @@ function acr_grpc_tls__tlsDirLive(d) {
     (acr_grpc_tls__grpctlsdirSeqLo(d) === 4294967295n))));
 }
 
+/** Compare sequence limbs directly so an out-of-budget count cannot wrap a fixnum. */
+// local
+/** @param {AcrGrpcTls__GrpcTlsDir} d @param {bigint} n @returns {boolean} */
+function acr_grpc_tls__tlsDirCountGe(d, n) {
+  const hi = (n >> 32n);
+  return (
+    al_bool((acr_grpc_tls__grpctlsdirSeqHi(d) > hi)) ||
+    (
+      al_bool((acr_grpc_tls__grpctlsdirSeqHi(d) === hi)) &&
+      al_bool((acr_grpc_tls__grpctlsdirSeqLo(d) >= (n & 4294967295n)))
+    )
+  );
+}
+
+/** The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit). */
+// local
+/** @param {AcrGrpcTls__GrpcTlsDir} d @returns {boolean} */
+function acr_grpc_tls__tlsDirTxFull(d) {
+  return acr_grpc_tls__tlsDirCountGe(d, al_wrap((tls.acrTlsRecordLimit(al_len(acr_grpc_tls__grpctlsdirKey(d)), null) - 1n)));
+}
+
 /** Advance after exactly one successfully authenticated or transmitted record. */
 /** @param {AcrGrpcTls__GrpcTlsDir} d @returns {AcrGrpcTls__GrpcTlsDir} */
 function acr_grpc_tls__tlsDirNext(d) {
@@ -158,7 +181,8 @@ function acr_grpc_tls__tlsDirNonce(d) {
 /** Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD. */
 /** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {bigint} typ @param {string} body @param {bigint} until @caps !io @returns {boolean} */
 function acr_grpc_tls__tlsRecordWrite(fd, d, typ, body, until) {
-  if ((!al_truthy(acr_grpc_tls__tlsDirLive(d)))) {
+  if (((!al_truthy(acr_grpc_tls__tlsDirLive(d))) ||
+    al_truthy(acr_grpc_tls__tlsDirCountGe(d, tls.acrTlsRecordLimit(al_len(acr_grpc_tls__grpctlsdirKey(d)), null))))) {
     return null;
   } else {
     const key = acr_grpc_tls__grpctlsdirKey(d);
@@ -253,7 +277,12 @@ function acr_grpc_tls__tlsInner(s, i) {
  */
 /** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {string} raw @param {bigint} until @caps !io @returns {([[bigint, string], string] | null)} */
 function acr_grpc_tls__tlsRecordRead(fd, d, raw, until) {
-  const buf = (al_truthy(acr_grpc_tls__tlsDirLive(d)) ? acr_grpc_tls__tlsFill(fd, raw, 5n, until) : null);
+  const buf = (
+    (al_truthy(acr_grpc_tls__tlsDirLive(d)) &&
+      (!(al_truthy(acr_grpc_tls__tlsDirCountGe(d, tls.acrTlsRecordLimit(al_len(acr_grpc_tls__grpctlsdirKey(d)), true))))))
+      ? acr_grpc_tls__tlsFill(fd, raw, 5n, until)
+      : null
+  );
   if (((buf === null) || (!(al_at(buf, 0n) === 23n)) || (!(gc.rdU16(buf, 1n) === 771n)))) {
     return null;
   } else {
@@ -479,7 +508,10 @@ function acr_grpc_tls__tlsWriteOwed(fd, d, until) {
   }
 }
 
-/** Chunk a transport write into TLS records, sharing the same deadline throughout. */
+/**
+ * Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
+ * KeyUpdate before a key reaches its record budget.
+ */
 // local
 /** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} d @param {string} data @param {bigint} off @param {bigint} until @caps (!io !actors) @returns {(AcrGrpcTls__GrpcTlsDir | null)} */
 function acr_grpc_tls__tlsWriteData(fd, d, data, off, until) {
@@ -487,7 +519,12 @@ function acr_grpc_tls__tlsWriteData(fd, d, data, off, until) {
     return d;
   } else {
     const end = gc.imin(al_len(data), al_wrap((off + 16384n)));
-    const ready = acr_grpc_tls__tlsWriteOwed(fd, d, until);
+    const owed = acr_grpc_tls__tlsWriteOwed(fd, d, until);
+    const ready = (
+      ((owed === null) || (!al_truthy(acr_grpc_tls__tlsDirTxFull(owed))))
+        ? owed
+        : acr_grpc_tls__tlsWriteUpdate(fd, owed, null, until)
+    );
     if (((!(ready === null)) &&
       al_truthy(acr_grpc_tls__tlsRecordWrite(fd, ready, 23n, al_sub(data, off, end), until)))) {
       return acr_grpc_tls__tlsWriteData(fd, acr_grpc_tls__tlsDirNext(ready), data, end, until);
@@ -666,6 +703,9 @@ function acr_grpc_tls__tlsReaderLoop(fd, d, buf, raw, client, writer) {
         : acr_grpc_tls__tlsReadData(fd, d, raw, client, writer, acr_grpc_tls__tlsUntil(ms), acr_grpc_tls__makeGrpctlspost(null, 0n, 4n), 32n)
     );
     if (((r === null) || (al_len(al_at(r, 1n)) === 0n))) {
+      if ((r === null)) {
+        net.acrTcpClose(fd);
+      }
       acr_grpc_tls__grpcSend(reply, h2.h2trreadres(me, ((r === null) ? null : "")));
       return sym("input-ended");
     } else {
@@ -691,33 +731,80 @@ function acr_grpc_tls__tlsReaderLoop(fd, d, buf, raw, client, writer) {
 }
 
 /**
- * Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
- * structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+ * Publish a transport only after both actors have started. Partial startup closes the owned socket and
+ * terminates the unpublished writer, which cannot have received a write request yet.
  */
-/** @param {tls.Tlsconnection} conn @caps (!io !actors !try) @returns {[h2.H2transport, Pid<AcrGrpcTls__GrpcTlsCtl>]} */
-function acr_grpc_tls__tlsSplit(conn) {
-  const __xar_m = conn;
-  if (false) {
-    const c = acr_grpc_tls__makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
-    const s = acr_grpc_tls__makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
-    const out = (al_truthy(client) ? c : s);
-    const in_ = (al_truthy(client) ? s : c);
-    const wp = spawn(
+// local
+/** @param {bigint} fd @param {AcrGrpcTls__GrpcTlsDir} out @param {AcrGrpcTls__GrpcTlsDir} in_ @param {string} raw @param {boolean} client @caps (!io !actors !try) @ensures al_truthy(pair(h2.h2transport, pid(acr_grpc_tls__grpctlsctl))) @returns {P} */
+function acr_grpc_tls__tlsStartSplit(fd, out, in_, raw, client) {
+  const w = xaTry(
+    (() => {
+      return spawn(
+        (() => {
+          return acr_grpc_tls__tlsWriterLoop(fd, out, null);
+        }),
+        null
+      );
+    })
+  );
+  if ((!(vecp(w) && al_eq(al_at(w, 0n), sym("ok"))))) {
+    net.acrTcpClose(fd);
+    return null;
+  } else {
+    const wCtl = al_at(w, 1n);
+    const wCmd = al_at(w, 1n);
+    const r = xaTry(
       (() => {
-        return acr_grpc_tls__tlsWriterLoop(fd, out, null);
-      }),
-      null
+        return spawn(
+          (() => {
+            return acr_grpc_tls__tlsReaderLoop(fd, in_, "", raw, client, wCtl);
+          }),
+          null
+        );
+      })
     );
-    const wCmd = wp;
-    const wCtl = wp;
-    const rCmd = spawn(
-      (() => {
-        return acr_grpc_tls__tlsReaderLoop(fd, in_, "", "", client, wCtl);
-      }),
-      null
-    );
-    return cons(h2.h2actortransport(rCmd, wCmd), wCtl);
+    if ((!(vecp(r) && al_eq(al_at(r, 0n), sym("ok"))))) {
+      net.acrTcpClose(fd);
+      sup.exitActor(wCmd, sym("kill"));
+      return null;
+    } else {
+      return cons(h2.h2actortransport(al_at(r, 1n), wCmd), wCtl);
+    }
   }
-  return null;
+}
+
+/**
+ * Split a handshaken connection into disjoint read/write state, consuming it through the one-shot
+ * acr-tls-handoff: afterwards neither conn nor any copy of it can read or write, and a second split of the same
+ * connection returns nil. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
+ * two Word64 structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+ */
+/** @param {tls.Tlsconnection} conn @caps (!io !actors !try) @ensures al_truthy(pair(h2.h2transport, pid(acr_grpc_tls__grpctlsctl))) @returns {P} */
+function acr_grpc_tls__tlsSplit(conn) {
+  const owned = tls.acrTlsHandoff(conn);
+  if ((owned === null)) {
+    return null;
+  } else {
+    const __xar_m = owned;
+    if (false) {
+      const c = acr_grpc_tls__makeGrpctlsdir(cs, ck, ci, al_at(cq, 1n), al_at(cq, 2n));
+      const s = acr_grpc_tls__makeGrpctlsdir(ss, sk, si, al_at(sq, 1n), al_at(sq, 2n));
+      const raw = tls.acrTlsReadAhead(owned);
+      const out = (al_truthy(client) ? c : s);
+      const in_ = (al_truthy(client) ? s : c);
+      const ready = (
+        al_truthy(tls.acrTlsUpdateOwed(owned))
+          ? acr_grpc_tls__tlsWriteUpdate(fd, out, null, acr_grpc_tls__tlsUntil(1500n))
+          : out
+      );
+      if ((ready === null)) {
+        net.acrTcpClose(fd);
+        return null;
+      } else {
+        return acr_grpc_tls__tlsStartSplit(fd, ready, in_, raw, client);
+      }
+    }
+    return null;
+  }
 }
 

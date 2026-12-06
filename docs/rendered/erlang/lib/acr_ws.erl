@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 99 fns, 23 structs | 73 effectful]
+% [Alien pure view (erlang) | 99 fns, 23 structs | 75 effectful]
 % effects: spawn=9
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
@@ -1545,25 +1545,6 @@ wss_tls_fd(Conn) ->
         _ -> nil
     end.
 
-%% Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
-%% is applied, which lets the pump notice an update the writer may owe.
-% local
-% -spec wss_peer_secret(acr_tls:tlsconnection()) -> string().
-wss_peer_secret(Conn) ->
-    case Conn of
-        _ -> case al_truthy(client) of
-            true -> 's-secret';
-            false -> 'c-secret'
-        end;
-        _ -> nil
-    end.
-
-%% True when the TLS state records that this endpoint owes the peer a KeyUpdate.
-% local
-% -spec wss_update_owed_p(acr_tls:tlsconnection()) -> boolean().
-wss_update_owed_p(Conn) ->
-    acr_tls:acr_tls_update_owed(Conn).
-
 %% Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
 % local
 % !caps: !io
@@ -2178,15 +2159,18 @@ wss_pump_credits(Inflight) ->
             end
     end.
 
-%% TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
-%% read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
-%% forwarding the data that followed, so replies to that data go out under the updated keys.
+%% Forward plaintext to the reader; signal authenticated KeyUpdate requests even without following data.
 % local
 % !caps: (!io !actors)
-% -spec wss_pump_loop(acr_tls:tlsconnection(), pid(), pid(), string(), integer()) -> atom().
-wss_pump_loop(Conn, Reader, Writer, PeerSecret, Inflight) ->
+% -spec wss_pump_loop(acr_tls:tlsconnection(), pid(), pid(), integer()) -> atom().
+wss_pump_loop(Conn, Reader, Writer, Inflight) ->
     Credit = wss_pump_credits(Inflight),
-    Rd = acr_tls:acr_tls_read(Conn, -1),
+    Rd = acr_tls:acr_tls_read_duplex(
+        Conn,
+        -1,
+        fun() -> (Writer ! {wswritekeyupdate}),
+            true end
+    ),
     case (Rd =:= nil orelse Rd =:= []) of
         true -> (Reader ! {wsreaderpumpeof}),
         'tls-error';
@@ -2195,18 +2179,28 @@ wss_pump_loop(Conn, Reader, Writer, PeerSecret, Inflight) ->
             'close-notify';
             false -> C1 = al_car(Rd),
             Chunk = al_cdr(Rd),
-            Sec1 = wss_peer_secret(C1),
-            case (al_truthy(wss_update_owed_p(C1)) andalso (not (Sec1 =:= PeerSecret))) of
-                true -> (Writer ! {wswritekeyupdate});
-                false -> nil
-            end,
             case (al_len(Chunk) =:= 0) of
-                true -> wss_pump_loop(C1, Reader, Writer, Sec1, Credit);
+                true -> wss_pump_loop(C1, Reader, Writer, Credit);
                 false ->
                     (Reader ! {wsreaderpumpdata, Chunk}),
-                    wss_pump_loop(C1, Reader, Writer, Sec1, al_wrap((Credit + 1)))
+                    wss_pump_loop(C1, Reader, Writer, al_wrap((Credit + 1)))
             end
         end
+    end.
+
+%% Prioritize already authenticated KeyUpdate requests over a queued application frame.
+% local
+% !caps: (!io !actors)
+% -spec wss_write_ready(acr_tls:tlsconnection() | nil) -> acr_tls:tlsconnection() | nil.
+wss_write_ready(C) ->
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false ->
+            receive
+                {wswritekeyupdate} -> wss_write_ready(acr_tls:acr_tls_key_update(C, nil))
+            after 0 ->
+                C
+            end
     end.
 
 %% Dedicated WSS writer actor serializing outgoing frames through TLS (never reuses AEAD nonces). It
@@ -2234,7 +2228,11 @@ wss_writer_loop(Conn, IsClient, CloseSent, ConnClosed, Owner) ->
                     false -> ""
                 end,
                 Wire = acr_ws_wire:encode_ws_frame(Opcode, Fin, IsClient, Mask4, Payload),
-                C1 = wss_tls_write_all(Conn, Wire),
+                Ready = wss_write_ready(Conn),
+                C1 = case (Ready =:= nil orelse Ready =:= []) of
+                    true -> nil;
+                    false -> wss_tls_write_all(Ready, Wire)
+                end,
                 Ok = (not (C1 =:= nil orelse C1 =:= [])),
                 (ReplyTo ! {wswriteack, Wself, Ok, nil}),
                 wss_writer_loop(
@@ -2273,7 +2271,11 @@ wss_writer_loop(Conn, IsClient, CloseSent, ConnClosed, Owner) ->
                     false -> ""
                 end,
                 Wire_1 = acr_ws_wire:encode_ws_frame(8, true, IsClient, Mask4_1, Payload_1),
-                wss_tls_write_all(Conn, Wire_1)
+                Ready_1 = wss_write_ready(Conn),
+                case (Ready_1 =:= nil orelse Ready_1 =:= []) of
+                    true -> nil;
+                    false -> wss_tls_write_all(Ready_1, Wire_1)
+                end
         end,
         Ok_1 = case CloseSent of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -2394,29 +2396,39 @@ wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner) ->
         [down, _, _] -> wss_reader_loop(St, IsClient, MaxFrameBytes, Writer, Pump, Owner)
     end.
 
-%% Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
-%% linked pump with the receiving half (so killing the reader also stops the pump).
+%% Give the writer only the sending capability and the linked pump only the receiving capability.
 % local
 % !caps: (!io !fs-ro !actors)
-% -spec wss_make_conn(acr_tls:tlsconnection(), boolean(), wsopts(), string(), string(), #{string() => string()}, pid() | nil) -> wsconn().
-wss_make_conn(Conn, IsClient, Opts, Leftover, Path, Headers, Owner) ->
+% -spec wss_start_owned(acr_tls:tlsconnection(), acr_tls:tlsconnection(), boolean(), wsopts(), string(), string(), #{string() => string()}, pid() | nil) -> wsconn().
+wss_start_owned(Tx, Rx, IsClient, Opts, Leftover, Path, Headers, Owner) ->
     MaxFb = wsopts_max_frame_bytes(Opts),
     RdTmo = wsopts_read_timeout_ms(Opts),
-    Fd = wss_tls_fd(Conn),
+    Fd = wss_tls_fd(Tx),
     Writer = spawn(fun() -> al_apply(fun() -> case (not (Owner =:= nil orelse Owner =:= [])) of
         true -> erlang:monitor(process, Owner);
         false -> nil
     end,
-    wss_writer_loop(Conn, IsClient, nil, nil, Owner) end, nil) end),
+    wss_writer_loop(Tx, IsClient, nil, nil, Owner) end, nil) end),
     Reader = spawn(fun() -> al_apply(fun() -> case (not (Owner =:= nil orelse Owner =:= [])) of
         true -> erlang:monitor(process, Owner);
         false -> nil
     end,
     Rself = self(),
     Pump = spawn(fun() -> al_apply(fun() -> acr_supervisor:link(Rself),
-    wss_pump_loop(Conn, Rself, Writer, wss_peer_secret(Conn), 0) end, nil) end),
+    wss_pump_loop(Rx, Rself, Writer, 0) end, nil) end),
     wss_reader_loop(wss_rd_init(Leftover), IsClient, MaxFb, Writer, Pump, Owner) end, nil) end),
     make_wsconn(Fd, IsClient, MaxFb, RdTmo, Writer, Reader, Path, Headers).
+
+%% Consume the upgraded TLS state before starting either actor, never by copying the original handle.
+% local
+% !caps: (!io !fs-ro !actors)
+% -spec wss_make_conn(acr_tls:tlsconnection(), boolean(), wsopts(), string(), string(), #{string() => string()}, pid() | nil) -> wsconn() | nil.
+wss_make_conn(Conn, IsClient, Opts, Leftover, Path, Headers, Owner) ->
+    Owned = acr_tls:acr_tls_handoff_duplex(Conn),
+    case (Owned =:= nil orelse Owned =:= []) of
+        true -> nil;
+        false -> wss_start_owned(al_car(Owned), al_cdr(Owned), IsClient, Opts, Leftover, Path, Headers, Owner)
+    end.
 
 %% Send an HTTP rejection over TLS, then close with the state returned by that write (never an older
 %% one, so close_notify cannot reuse the response's AEAD nonce); a nil write already closed the socket.
