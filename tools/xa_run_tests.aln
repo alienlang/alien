@@ -1777,7 +1777,8 @@
                         "tests/exp_asn1_test.aln" "tests/exp_asn1_scale_test.aln"
                         "tests/exp_sketch_test.aln" "tests/exp_sketch_scale_test.aln"
                         "tests/exp_mime_test.aln" "tests/exp_mime_scale_test.aln"
-                        "tests/exp_cron_test.aln" "tests/exp_cron_scale_test.aln")))
+                        "tests/exp_cron_test.aln" "tests/exp_cron_scale_test.aln"
+                        "tests/exp_unicode_test.aln" "tests/exp_unicode_scale_test.aln" "tests/exp_unicode_python_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
@@ -1932,7 +1933,9 @@
     (xrt-cmd-job "exp-mime-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "mime")) env-s wd nil)
     (xrt-cmd-job "exp-cron-test" ""
-      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cron")) env-s wd nil)))
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cron")) env-s wd nil)
+    (xrt-cmd-job "exp-unicode-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "unicode")) env-s wd nil)))
 
 ;; Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)
