@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 66 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_wide_av/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/1, xca_entry_pub_loop/2]).
+-export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_wide_av/2, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/1, xca_entry_pub_loop/2]).
 
 %% Value of operand register r where 31 encodes xzr.
 % -spec xca_rz(any(), integer()) -> any().
@@ -191,6 +191,18 @@ xca_wide_av(U, Lo) ->
         false -> xct_mk(nil, (Lo bxor 65535), Lo, nil, nil, nil, nil)
     end.
 
+%% Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
+%% lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
+xca_keep_rs(R, A) ->
+    Rs = case al_null(xct_so(A)) of
+        true -> xct_rs(A);
+        false -> xct_rs_add_unk(xct_rs(A))
+    end,
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> R;
+        false -> xct_with_po(xct_with_rs(R, Rs, nil), nil)
+    end.
+
 %% movz / movn / movk rd, imm, lsl #16*hw.
 % -spec xca_step_movw(xai_cfg_map(), any(), any(), integer()) -> any().
 xca_step_movw(C, St, Ins, Idx) ->
@@ -217,12 +229,12 @@ xca_step_movw(C, St, Ins, Idx) ->
                 end
             );
             false -> case ((Hw =:= 0) andalso al_truthy(xct_hz(Old))) of
-                true -> xct_const(Imm);
+                true -> xca_keep_rs(xct_const(Imm), Old);
                 false -> case (Hw =:= 0) of
-                    true -> xct_mk(xct_s(Old), (Imm bxor 65535), Imm, nil, nil, nil, nil);
+                    true -> xca_keep_rs(xct_mk(xct_s(Old), (Imm bxor 65535), Imm, nil, nil, nil, nil), Old);
                     false -> case al_truthy(xct_known_p(Old)) of
-                        true -> xca_wide_av((xct_ko(Old) + U), xct_ko(Old));
-                        false -> xct_mk(xct_s(Old), xct_kz(Old), xct_ko(Old), nil, nil, nil, nil)
+                        true -> xca_keep_rs(xca_wide_av((xct_ko(Old) + U), xct_ko(Old)), Old);
+                        false -> xca_keep_rs(xct_mk(xct_s(Old), xct_kz(Old), xct_ko(Old), nil, nil, nil, nil), Old)
                     end
                 end
             end
@@ -517,8 +529,8 @@ xca_sext(A, Immr, Imms) ->
                 true -> 65535;
                 false -> al_wrap((al_wrap((1 bsl (W band 63))) - 1))
             end,
-            xct_mk(xct_s(A), (xct_kz(A) band M), (xct_ko(A) band M), nil, Fx, nil, nil);
-        false -> xct_mk(xct_s(A), 0, 0, nil, Fx, nil, nil)
+            xca_keep_rs(xct_mk(xct_s(A), (xct_kz(A) band M), (xct_ko(A) band M), nil, Fx, nil, nil), A);
+        false -> xca_keep_rs(xct_mk(xct_s(A), 0, 0, nil, Fx, nil, nil), A)
     end.
 
 %% Constant rotates (ror-i32 zero-extends), bit reversal, byte reversal and count-leading-zeros: data flow.
@@ -625,7 +637,12 @@ xca_step_cmp(C, St, Ins, Idx) ->
         (Op =:= 'ccmp-i')),
     BmP = ((Op =:= 'tst-bm') orelse (Op =:= 'tst-bm0')),
     N = al_nth(1, Ins),
-    A = case (al_truthy(ImmP) orelse (Op =:= 'cmp-sp')) of
+    SpN = case (al_truthy(ImmP) orelse (Op =:= 'cmp-sp')) of
+        true ->
+            (not (Op =:= 'ccmp-i'));
+        false -> nil
+    end,
+    A = case al_truthy(SpN) of
         true -> xcb_reg(St, N);
         false -> xca_rz(St, N)
     end,
@@ -664,8 +681,11 @@ xca_step_cmp(C, St, Ins, Idx) ->
             end
         end
     end,
-    Va = xcb_vn(St, N),
-    Vm = case (al_truthy(ImmP) orelse al_truthy(BmP)) of
+    Va = case ((N =:= 31) andalso (not al_truthy(SpN))) of
+        true -> nil;
+        false -> xcb_vn(St, N)
+    end,
+    Vm = case (al_truthy(ImmP) orelse al_truthy(BmP) orelse (al_nth(2, Ins) =:= 31)) of
         true -> nil;
         false -> xcb_vn(St, al_nth(2, Ins))
     end,
@@ -827,9 +847,10 @@ xca_ld(C, St, Idx, Dst, B, Ix, Disp, W, SignedP, Vn) ->
         false -> nil
     end,
     case (not (Tco =:= nil orelse Tco =:= [])) of
-        true -> {values, C, case (Dst =:= 31) of
+        true -> V = xca_tc_region_join(C, al_map_get_or(maps:get("gs", C, nil), Tco, xct_pub())),
+        {values, xcb_addr_check(C, St, B, Ix, Idx), case (Dst =:= 31) of
     true -> St;
-    false -> xcb_set_vn(St, Dst, al_map_get_or(maps:get("gs", C, nil), Tco, xct_pub()), Vn)
+    false -> xcb_set_vn(St, Dst, V, Vn)
 end, 0, nil};
         false -> {values, C2, Av} = xcb_load(C, St, B, Ix, Disp, W, SignedP, Idx),
         {values, C2, case (Dst =:= 31) of
@@ -838,21 +859,42 @@ end, 0, nil};
 end, 0, nil}
     end.
 
-%% Store w bytes of v to [b + ix + disp]; a secret store into the thread control block is a sink.
+%% An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
+%% TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+% -spec xca_tc_region_join(xai_cfg_map(), any()) -> any().
+xca_tc_region_join(C, V) ->
+    R = maps:get("tcb", maps:get("store", C, nil), nil),
+    case ((R =:= nil orelse R =:= []) orelse
+        al_null(case al_at(R, 0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_at(R, 1) end)) of
+        true -> V;
+        false -> xct_join(V, xct_mk(true, 0, 0, nil, nil, nil, nil))
+    end.
+
+%% True when base value b may point into the thread control block.
+% -spec xca_tc_p(any()) -> boolean().
+xca_tc_p(B) ->
+    Rs = xct_rs(B),
+    ((not (Rs =:= nil orelse Rs =:= [])) andalso maps:is_key("tcb", Rs)).
+
+%% Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
+%% block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
 % -spec xca_st(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
 xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
+    Base = xcb_reg(St, B),
     Tco = case (Ix < 0) of
-        true -> xca_tc_off(xcb_reg(St, B), Disp);
+        true -> xca_tc_off(Base, Disp);
         false -> nil
     end,
+    C1 = case (al_truthy(xca_tc_p(Base)) andalso
+        (al_truthy(xct_s(V)) orelse al_truthy(xct_store_taint(C, V)))) of
+        true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
+        false -> C
+    end,
     case (not (Tco =:= nil orelse Tco =:= [])) of
-        true -> C1 = case al_truthy(xct_s(V)) of
-            true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
-            false -> C
-        end,
-        {values, al_put(C1, "gs", al_put(maps:get("gs", C1, nil), Tco, xct_join(maps:get(Tco, maps:get("gs", C1, nil), nil), V))), St, 0, nil};
-        false -> {values, C2, St2} = xcb_store(C, St, B, Ix, Disp, W, V, Idx),
-        {values, C2, St2, 0, nil}
+        true -> C2 = xcb_addr_check(C1, St, B, Ix, Idx),
+        {values, al_put(C2, "gs", al_put(maps:get("gs", C2, nil), Tco, xct_join(maps:get(Tco, maps:get("gs", C2, nil), nil), V))), St, 0, nil};
+        false -> {values, C2_1, St2} = xcb_store(C1, St, B, Ix, Disp, W, V, Idx),
+        {values, C2_1, St2, 0, nil}
     end.
 
 %% Single-register loads and stores: unscaled (ldur/stur), scaled (ldr/str byte offset), register offset
