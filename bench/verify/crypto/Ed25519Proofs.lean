@@ -354,6 +354,7 @@ theorem ed_decode_canonical (rawY : Nat) (zeroX sign : Bool) :
 /-! ## RFC 7748 scalar and swap -/
 
 -- The middle 30 bytes are taken as a single little-endian integer.
+-- x25519-clamp-scalar uses fxor (bitwise OR); Alien spells XOR fxxor.
 def clamp (lo : UInt8) (mid : Nat) (hi : UInt8) : Nat :=
   (lo &&& 248).toNat + 256 * mid + 2^248 * ((hi &&& 127) ||| 64).toNat
 
@@ -374,10 +375,8 @@ theorem x25519_clamp (lo : UInt8) (mid : Nat) (hi : UInt8) (hm : mid < 2^240) :
   unfold clamp
   omega
 
--- The current Alien source uses XOR with 64 after masking with 127.
--- For top byte 64 (and all other bytes zero) this produces scalar zero.
-theorem alien_clamp_xor_counterexample :
-    ((64 : UInt8) &&& 127 ^^^ 64).toNat = 0 ∧ clamp 0 0 64 = 2^254 := by decide
+-- The clamp keeps bit 254 set when it was already set in the input.
+theorem x25519_clamp_keeps_bit_254 : clamp 0 0 64 = 2^254 := by decide
 
 def cswap (bit : Bool) (a b : BitVec w) : BitVec w × BitVec w :=
   let mask := -(if bit then 1 else 0)
@@ -980,8 +979,8 @@ theorem scalar_carry_no_overflow (center x next : Int)
 #print axioms ed_eight_base_nonidentity
 #print axioms ed_small_order_eight_witnesses
 #print axioms ed_decode_canonical
-#print axioms alien_clamp_xor_counterexample
 #print axioms x25519_clamp
+#print axioms x25519_clamp_keeps_bit_254
 #print axioms x25519_cswap
 #print axioms x25519_cswap_involution
 #print axioms x25519_ladder_swap_schedule
