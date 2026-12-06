@@ -25,6 +25,9 @@
   (def merge ((x Server) (p i64)) -> Server
     (make-Server (put (Server-ep x) ':port p) (Server-name x))))
 
+;; The server's endpoint record, typed by the declared field (a typed accessor the record audit reads).
+(def endpoint-of ((s Server)) -> Endpoint (Server-ep s))
+
 ;; Reads a port given as a string through the `Convert str i64` instance.
 (def (port-of a :where (Convert a i64)) ((s a)) -> i64 (convert s))
 
@@ -35,10 +38,11 @@
 
 (def main () -> (list any)
   (let* (((ep Endpoint) (map ':host "127.0.0.1" ':port 8080))
-         (srv (make-Server ep "api"))
+         ((srv Server) (make-Server ep "api"))
          ((p i64) (port-of "9443"))
          ((moved Server) (merge srv p))
-         (re (rehost (Server-ep moved) "example.org"))
+         (re (rehost (endpoint-of moved) "example.org"))
+         ((edge Server) (make-Server re "edge"))
          ((url str) (convert moved))
-         ((url2 str) (convert (make-Server re "edge"))))
+         ((url2 str) (convert edge)))
     (list url url2 (get re ':port) (len (map-keys re)))))

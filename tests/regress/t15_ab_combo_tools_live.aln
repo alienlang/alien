@@ -107,12 +107,17 @@
          (l (ab-exec (list "./build/alien-lean" "--file" p "--out" (cat stem "_d.lean")))))
     (and (ab-has (cdr v) (ab-diag)) (ab-has (cdr l) (ab-diag)))))
 
-;; True when the compiler rejects a record-bound associated type with an undeclared row variable.
+;; True when the compiler rejects a record-bound associated type naming a row variable: an undeclared one, and an
+;; impl variable used as the row (a binding names no row variable at all, design Section 3.3).
 (def- ab-row-var-rejected ((stem str)) -> bool (!fs !exec)
-  (let* ((src (cat "(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) "
-                "(impl (Seq i64) (:type Elem (record (:k i64) &open r)) (def n ((xs i64)) -> i64 0)) (def main () 0)\n"))
-         (r (ab-compile-run (ab-put (cat stem "_rv.aln") src))))
-    (and (not (fx= (car r) 0)) (ab-has (cdr r) "names undeclared variable r"))))
+  (let* ((src1 (cat "(trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) "
+                 "(impl (Seq i64) (:type Elem (record (:k i64) &open r)) (def n ((xs i64)) -> i64 0)) (def main () 0)\n"))
+         (src2 (cat "(struct (Box a) (v a)) (trait (Seq c) (:type Elem) (n ((xs c)) -> i64)) "
+                 "(impl (r) (Seq (Box r)) (:type Elem (record (:k i64) &open r)) (def n ((xs (Box r))) -> i64 0)) (def main () 0)\n"))
+         (r1 (ab-compile-run (ab-put (cat stem "_rv.aln") src1)))
+         (r2 (ab-compile-run (ab-put (cat stem "_rv2.aln") src2))))
+    (and (not (fx= (car r1) 0)) (ab-has (cdr r1) "names undeclared variable r")
+         (not (fx= (car r2) 0)) (ab-has (cdr r2) "names undeclared variable r"))))
 
 ;; Runs every tool over the positive program, then the negative matrix.
 (def main () -> (list bool) (!io !fs !exec !try)

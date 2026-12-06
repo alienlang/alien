@@ -1415,13 +1415,15 @@
   (and (symbolp x) (not (null x)) (> (len (str x)) 0)
     (or (equal (at (str x) 0) 58) (equal (at (str x) 0) 32))))
 
-;; Parses a plain or generic `(Name T1 ... !e ...)` type header into
+;; Parses a plain or generic `(Name T1 ... !e ...)` type header (a space-led name fails with the reserved-name
+;; diagnostic of `xa-rec-chk-decl-name`, a keyword name as an invalid type name) into
 ;; `(name arity ordered-params effparams)`; `ordered-params` keeps declaration order with effect parameters
 ;; marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
 (def xa-parse-type-hdr (hdr errpfx)
   (cond
     ((xa-decl-name-bad-p (if (pairp hdr) (car hdr) hdr))
-     (error (cat "Type error: invalid type name " (str (if (pairp hdr) (car hdr) hdr)))))
+     (let ((_sp (xa-rec-chk-decl-name (str (if (pairp hdr) (car hdr) hdr)))))
+       (error (cat "Type error: invalid type name " (str (if (pairp hdr) (car hdr) hdr))))))
     ((symbolp hdr) (list (string-downcase (str hdr)) 0 nil nil))
     ((and (pairp hdr) (xa-proper-list-p hdr) (symbolp (car hdr)))
      (let ((nstr (string-downcase (str (car hdr)))))
