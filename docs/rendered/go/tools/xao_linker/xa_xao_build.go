@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 98 fns, 0 structs | 52 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7, spawn=2
 package alien
 
@@ -844,8 +844,14 @@ func xalPlanUserObjs(origPaths any, paths any, hashes any, sizes any, sums any, 
 			}
 		}()
 		selfrec := alGet(alAt(ictx, 0), idx)
-		exts := xalSortByCarStr(xalXifDropSelf(extsRaw, xalXifSelfNames(alAt(selfrec, 2), map[any]any{}), nil))
-		extBytes := alCat(xalFormatExterns(exts), xalXifItemsWithPins(xalXifTextOf(xms, cbin, ictx), xalXifPinFor(ictx, idx)))
+		exts := xalSortByCarStr(
+			xalXifDropSelf(
+				xalTgenAddExterns(extsRaw, alAt(xms, 3)),
+				xalXifSelfNames(alAt(selfrec, 2), map[any]any{}),
+				nil,
+			),
+		)
+		extBytes := alCat(xalFormatExterns(exts), xalXifItemsWithPins(xalXifTextOf(xms, xcbin, ictx), xalXifPinFor(ictx, idx)))
 		keyParts := func() any { if (alLen(globalDeclsH16) == 0) { return []any{compilerKey, "xif5", objId, srcH16, extBytes} }; return []any{compilerKey, "xif5", objId, srcH16, extBytes, globalDeclsH16} }()
 		key16 := xalHash16Multi(keyParts)
 		rawStem := xalStripExt(xalPathBasename(origPath))
@@ -2321,6 +2327,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 				),
 			),
 			gmap(xalXifSeedGmap(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), gmap1)),
+			cmap2(xalXifSeedImplCaps(mapKeys(alAt(ictx, 2)), alAt(ictx, 2), cmap)),
 			raws0(
 				func() any {
 					m0 := func() any { if alTruthy(rtRaw) { return alPut(map[any]any{}, rtX2, rtRaw) }; return map[any]any{} }()
@@ -2338,7 +2345,7 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 				hashes,
 				sizes,
 				sums,
-				[]any{compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, alCons(target, tcMode)},
+				[]any{compilerBin, compKey, cacheDir, gmap, umap, cmap2, secret, ictx, alCons(target, tcMode)},
 				raws0,
 			)
 				return nil
@@ -2667,6 +2674,526 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 							tcMode,
 						)
 					}
+				}
+			}(),
+		)
+	}
+}
+
+// Module prefix of a qualified name (`m` of `m/f`), or "" for an unqualified name, as `xa-tr-name-mod` reads it.
+func xalTgenModOf(nm string) string {
+	sl := xalXifLastSlash(nm, 0, alLen(nm), -1)
+	if (sl <= 0) {
+		return ""
+	} else {
+		return alSub(nm, 0, sl)
+	}
+}
+
+// A published name: non-empty, lowercase, outside the reserved `__xat_` namespace.
+func xalTgenNameP(nm any) bool {
+	return (stringp(nm) &&
+		(alLen(nm) > 0) &&
+		alEqual(nm, stringDowncase(nm)) &&
+		(stringFind(nm, "__xat_", 0) < 0))
+}
+
+// An integer in `[lo, hi)`.
+func xalTgenIntInP(x any, lo int64, hi int64) bool {
+	return (numberp(x) && (!f64p(x)) && (x >= lo) && (x < hi))
+}
+
+// One generic header entry: a bare type or effect parameter, or a constrained `(a Trait ...)` list of symbols.
+func xalTgenTpP(x any) bool {
+	return ((symbolp(x) && (!(x == nil))) ||
+		(pairp(x) && alTruthy(xalXifProperListP(x)) && pairp(alTail(x)) && alTruthy(xalXifSymListP(x))))
+}
+
+// Every entry of a header tail is a valid generic parameter, and at least one (`seen`) carries a trait constraint.
+func xalTgenTpsP(xs any, seen bool) bool {
+	if (xs == nil) {
+		return seen
+	} else if (pairp(xs) && alTruthy(xalTgenTpP(alHead(xs)))) {
+		return xalTgenTpsP(alTail(xs), alOr(seen, func() any { return pairp(alHead(xs)) }))
+	} else {
+		return nil
+	}
+}
+
+// The template definition: a proper `def`/`def-`/`defun`/`defun-local` form defining exactly `nm` under a
+// constrained generic header, with a proper parameter list and a body.
+func xalTgenDefP(f any, nm string) bool {
+	return (pairp(f) &&
+		alTruthy(xalXifProperListP(f)) &&
+		(xalListLen(f) >= 4) &&
+		symbolp(alHead(f)) &&
+		(!(alHead(f) == nil)) &&
+		alTruthy(func() any {
+			h := stringDowncase(alStr(alHead(f)))
+			return (alEqual(h, "def") || alEqual(h, "def-") || alEqual(h, "defun") || alEqual(h, "defun-local"))
+		}()) &&
+		alTruthy(func() any {
+			hdr := nth(1, f)
+			return alAnd(
+				pairp(hdr),
+				func() any {
+					return alAnd(
+						xalXifProperListP(hdr),
+						func() any {
+							return alAnd(
+								symbolp(alHead(hdr)),
+								func() any {
+									return alAnd(
+										(!(alHead(hdr) == nil)),
+										func() any {
+											return alAnd(
+												alEqual(stringDowncase(alStr(alHead(hdr))), nm),
+												func() any {
+													return xalTgenTpsP(alTail(hdr), nil)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()) &&
+		alTruthy(xalXifProperListP(nth(2, f))) &&
+		alTruthy(xalTgenHasBodyP(alTail(alTail(alTail(f))))))
+}
+
+// The link list: `("<fn>" <ar> <umask> <cmask> <pub> <stub>)` entries naming functions of the template's own module
+// (a top-level template links only public top-level functions), an arity below 4096, a non-negative fixnum unique
+// mask, a capability mask of defined bits (0..9) and a body-less `defun` stub of exactly that name and arity.
+func xalTgenLinksP(ls any, mod string) bool {
+	if (ls == nil) {
+		return true
+	} else if (!pairp(ls)) {
+		return nil
+	} else {
+		e := alHead(ls)
+		return (pairp(e) &&
+			alTruthy(xalXifProperListP(e)) &&
+			(xalListLen(e) == 6) &&
+			alTruthy(xalTgenNameP(nth(0, e))) &&
+			alEqual(xalTgenModOf(nth(0, e)), mod) &&
+			alTruthy(xalTgenIntInP(nth(1, e), 0, 4096)) &&
+			numberp(nth(2, e)) &&
+			(!(f64p(nth(2, e)))) &&
+			(nth(2, e) >= 0) &&
+			(nth(2, e) <= 1152921504606846975) &&
+			alTruthy(xalTgenIntInP(nth(3, e), 0, 1024)) &&
+			((nth(4, e) == nil) || alEq(nth(4, e), true)) &&
+			((!(alEqual(mod, ""))) || alEq(nth(4, e), true)) &&
+			alTruthy(xalTgenStubP(nth(5, e), nth(0, e), nth(1, e))) &&
+			alTruthy(xalTgenLinksP(alTail(ls), mod)))
+	}
+}
+
+// The tail of a stub after its parameters: an optional `-> <ret>`, an optional capability spec, then the `nil` body.
+func xalTgenStubTailP(xs any) bool {
+	r1 := func() any { if (pairp(xs) && alEq(alHead(xs), alSym("->")) && pairp(alTail(xs))) { return alTail(alTail(xs)) }; return xs }()
+	r2 := func() any { if (pairp(r1) && pairp(alTail(r1)) && alTruthy(xalTgenCapSpecP(alHead(r1)))) { return alTail(r1) }; return r1 }()
+	return (pairp(r2) && (alHead(r2) == nil) && (alTail(r2) == nil))
+}
+
+// A capability spec: a `!cap` symbol or a non-empty proper list of them.
+func xalTgenCapSpecP(x any) bool {
+	return (alTruthy(xalTgenBangP(x)) ||
+		(pairp(x) && alTruthy(xalXifProperListP(x)) && alTruthy(xalTgenAllBangP(x))))
+}
+
+// A non-nil symbol spelled with a leading `!`.
+func xalTgenBangP(x any) bool {
+	return (symbolp(x) && (!(x == nil)) && (alLen(alStr(x)) > 1) && (alAt(alStr(x), 0) == 33))
+}
+
+// Every element of a proper list is a `!` symbol.
+func xalTgenAllBangP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if alTruthy(xalTgenBangP(alHead(xs))) {
+		return xalTgenAllBangP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// A template body follows the parameters, an optional `-> <ret>` and an optional capability spec.
+func xalTgenHasBodyP(xs any) bool {
+	r1 := func() any { if (pairp(xs) && alEq(alHead(xs), alSym("->")) && pairp(alTail(xs))) { return alTail(alTail(xs)) }; return xs }()
+	r2 := func() any { if (pairp(r1) && pairp(alTail(r1)) && alTruthy(xalTgenCapSpecP(alHead(r1)))) { return alTail(r1) }; return r1 }()
+	return pairp(r2)
+}
+
+// A link-list signature stub: `(defun <hdr> (<params>) [-> <ret>] [<caps>] nil)` defining exactly `nm` under a plain
+// or unconstrained generic header, with `ar` parameters and no `&rest` tail.
+func xalTgenStubP(st any, nm string, ar int64) bool {
+	return (pairp(st) &&
+		alTruthy(xalXifProperListP(st)) &&
+		alEq(alHead(st), alSym("defun")) &&
+		(xalListLen(st) >= 4) &&
+		alTruthy(xalTgenStubTailP(alTail(alTail(alTail(st))))) &&
+		alTruthy(func() any {
+			hdr := nth(1, st)
+			return alOr(
+				(symbolp(hdr) && (!(hdr == nil)) && alEqual(stringDowncase(alStr(hdr)), nm)),
+				func() any {
+					return alAnd(
+						pairp(hdr),
+						func() any {
+							return alAnd(
+								xalXifProperListP(hdr),
+								func() any {
+									return alAnd(
+										symbolp(alHead(hdr)),
+										func() any {
+											return alAnd(
+												(!(alHead(hdr) == nil)),
+												func() any {
+													return alAnd(
+														alEqual(stringDowncase(alStr(alHead(hdr))), nm),
+														func() any {
+															return xalXifSymListP(alTail(hdr))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()) &&
+		alTruthy(xalXifProperListP(nth(2, st))) &&
+		(!(alTruthy(xalTgenHasRestP(nth(2, st))))) &&
+		(xalXifParamCount(nth(2, st), 0) == ar))
+}
+
+// Whether a parameter list carries an `&rest` marker.
+func xalTgenHasRestP(ps any) bool {
+	if (!pairp(ps)) {
+		return nil
+	} else if (symbolp(alHead(ps)) &&
+		(!(alHead(ps) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(ps))), "&rest")) {
+		return true
+	} else {
+		return xalTgenHasRestP(alTail(ps))
+	}
+}
+
+// Validate one parsed `__xa_tgen_meta` record, mirroring `xa-tgx-valid-meta-p` in src/xa_comp_traits.aln.
+func xalTgenValidP(f any) bool {
+	return (pairp(f) &&
+		alTruthy(xalXifProperListP(f)) &&
+		(xalListLen(f) == 6) &&
+		alTruthy(xalTgenNameP(nth(1, f))) &&
+		((nth(2, f) == nil) || alEq(nth(2, f), true)) &&
+		alTruthy(xalTgenDefP(nth(3, f), nth(1, f))) &&
+		alTruthy(xalTgenLinksP(nth(4, f), xalTgenModOf(nth(1, f)))) &&
+		alTruthy(xalTgenFreesP(nth(5, f))))
+}
+
+// The free-reference list: a proper list of published names.
+func xalTgenFreesP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && alTruthy(xalTgenNameP(alHead(xs)))) {
+		return xalTgenFreesP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Parsed `__xa_tgen_meta` records among a list of pulled metadata texts.
+func xalTgenForms(metas XalStrlist, acc []any) []any {
+	if (metas == nil) {
+		return acc
+	} else {
+		return xalTgenForms(
+			alTail(metas),
+			func() any {
+				if alTruthy(stringEqAt(alHead(metas), 0, "(__xa_tgen_meta")) {
+					r := tryParseLisp(alHead(metas))
+					if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) {
+						return alCons(alHead(alAt(r, 1)), acc)
+					} else {
+						return acc
+					}
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Adds every string of a list to a set unless `self` (the caller's own definitions) holds it.
+func xalTgenAddNames(xs any, self XalStrset, acc XalStrset) XalStrset {
+	if (!pairp(xs)) {
+		return acc
+	} else if alHas(self, alHead(xs)) {
+		return xalTgenAddNames(alTail(xs), self, acc)
+	} else {
+		return xalTgenAddNames(alTail(xs), self, alPut(acc, alHead(xs), true))
+	}
+}
+
+// Adds the link-list names of one record to a set unless `self` holds them.
+func xalTgenAddLinks(ls any, self XalStrset, acc XalStrset) XalStrset {
+	if (!pairp(ls)) {
+		return acc
+	} else if alHas(self, nth(0, alHead(ls))) {
+		return xalTgenAddLinks(alTail(ls), self, acc)
+	} else {
+		return xalTgenAddLinks(alTail(ls), self, alPut(acc, nth(0, alHead(ls)), true))
+	}
+}
+
+// The candidate references the imported templates of a record list add to a caller: each record's free
+// references and linked functions, never a name the caller defines itself (a caller definition must not be
+// overridden by an extern, and one that collides with a template reference is refused by the caller's compile).
+func xalTgenTokens(fs []any, self XalStrset, acc XalStrset) XalStrset {
+	if (fs == nil) {
+		return acc
+	} else {
+		return xalTgenTokens(
+			alTail(fs),
+			self,
+			xalTgenAddLinks(nth(4, alHead(fs)), self, xalTgenAddNames(nth(5, alHead(fs)), self, acc)),
+		)
+	}
+}
+
+// Extern entry value of one link-list entry, in the `xal-ext-sig-val` shape.
+func xalTgenExtVal(e any) any {
+	ar := nth(1, e)
+	um := nth(2, e)
+	cm := nth(3, e)
+	if (cm > 0) {
+		return alCons(ar, alCons(um, cm))
+	} else if (um > 0) {
+		return alCons(ar, um)
+	} else {
+		return ar
+	}
+}
+
+// Map of the externs the link lists of a record list declare, `name -> extern value`.
+func xalTgenLinkMap(fs []any, acc map[string]any) map[string]any {
+	if (fs == nil) {
+		return acc
+	} else {
+		return xalTgenLinkMap(alTail(fs), xalTgenLinkMapOne(nth(4, alHead(fs)), acc))
+	}
+}
+
+// Adds one record's link-list entries to an extern map.
+func xalTgenLinkMapOne(ls any, acc map[string]any) map[string]any {
+	if (!pairp(ls)) {
+		return acc
+	} else {
+		return xalTgenLinkMapOne(alTail(ls), alPut(acc, nth(0, alHead(ls)), xalTgenExtVal(alHead(ls))))
+	}
+}
+
+// Pull closure of a unit's imported templates: their symbols are scanned like the unit's own candidate references,
+// pulling the sibling units and signatures they name, until no new symbol appears (bounded, since each round only
+// grows `toks`). Returns (vec mods sigs toks forms).
+func xalTgenExtend(self int64, ictx []any, mods any, sigs any, toks XalStrset, rounds int64, own XalStrset) []any {
+	fs := xalTgenForms(xalXifModsMetas(xalXifSortFx(mapKeys(mods)), alAt(ictx, 0), nil), nil)
+	ntoks := xalTgenTokens(fs, own, toks)
+	if ((fs == nil) || (alLen(ntoks) == alLen(toks)) || (rounds > 64)) {
+		return []any{mods, sigs, ntoks, fs}
+	} else {
+		bin := xalXifNamesBin(xalSortStrList(mapKeys(ntoks)), nil)
+		r := xalXifScanCands(bin, 0, alLen(bin), self, ictx, mods, sigs)
+		seed := xalXifClosureSeed(mapKeys(alAt(r, 1)), alAt(ictx, 2), mapKeys(alAt(r, 0)), alAt(ictx, 0), nil)
+		m2 := xalXifMetaClosure(seed, self, ictx, alAt(r, 0))
+		return xalTgenExtend(self, ictx, m2, alAt(r, 1), ntoks, alWrap((rounds + 1)), own)
+	}
+}
+
+// Adds the names of a packed `[u32 len, name]*` table to a set: applied to a unit's XSG8 pruned references, the
+// names it both references and defines itself (public, `def-` and module members alike).
+func xalTgenBinNames(bin string, pos int64, n int64, acc any) XalStrset {
+	if (pos >= n) {
+		return acc
+	} else {
+		nm, np := xalReadStrAt(bin, pos)
+		return xalTgenBinNames(bin, np, n, alPut(acc, nm, true))
+	}
+}
+
+// Adds the extern entries of a template link map that a unit's externs alist does not already carry.
+func xalTgenAddExterns(exts []XalStranypair, lm map[string]any) []XalStranypair {
+	if (alLen(lm) == 0) {
+		return exts
+	} else {
+		have := xalTgenExtNames(exts, map[any]any{})
+		return xalTgenAddExternsLoop(mapKeys(lm), lm, have, exts)
+	}
+}
+
+// The names of an externs alist.
+func xalTgenExtNames(exts []XalStranypair, acc XalStrset) XalStrset {
+	if (exts == nil) {
+		return acc
+	} else {
+		return xalTgenExtNames(alTail(exts), alPut(acc, alHead(alHead(exts)), true))
+	}
+}
+
+// Appends every link-map entry whose name `have` lacks.
+func xalTgenAddExternsLoop(ks XalStrlist, lm map[string]any, have XalStrset, acc []XalStranypair) []XalStranypair {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xalTgenAddExternsLoop(
+			alTail(ks),
+			lm,
+			have,
+			func() any { if alHas(have, alHead(ks)) { return acc }; return alCons(alCons(alHead(ks), alGet(lm, alHead(ks))), acc) }(),
+		)
+	}
+}
+
+// A COMDAT symbol: the function or closure symbol of a compiler-generated `__xat_` definition (a template instance
+// or impl helper). No source definition can spell such a name (compiler and linker reject it), and every unit derives
+// it identically from one published template and the manifest's single impl per `(trait, type)`.
+func xalComdatSymP(sym string) bool {
+	return ((alTruthy(stringEqAt(sym, 0, "xfn:")) || alTruthy(stringEqAt(sym, 0, "xclo:"))) &&
+		(stringFind(sym, "__xat_", 0) >= 0))
+}
+
+// Lowercase function name a `xfn:` / `xclo:` symbol carries (the CAP_EXPORT / UNIQ_EXPORT key).
+func xalDupSymFn(sym string) string {
+	return stringDowncase(alSub(sym, func() any { if alTruthy(stringEqAt(sym, 0, "xfn:")) { return 4 }; return 5 }(), alLen(sym)))
+}
+
+// Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it.
+func xalComdatAgreeP(sym string, a []any, b []any) bool {
+	fn := xalDupSymFn(sym)
+	return (alEqual(alGet(xalUnpackU64Map(alAt(a, 18)), fn), alGet(xalUnpackU64Map(alAt(b, 18)), fn)) &&
+		alEqual(alGet(xalUnpackU64Map(alAt(a, 16)), fn), alGet(xalUnpackU64Map(alAt(b, 16)), fn)))
+}
+
+// Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
+func xalDupSymsBin(bin string, pos int64, n int64, idx int64, obj []any, owners XalIntmap, objs XalIdxvecmap) []any {
+	if (pos >= n) {
+		return []any{owners, nil}
+	} else {
+		slen := xalReadU32At(bin, alWrap((pos + 4)))
+		s0 := alWrap((pos + 8))
+		sym := xalReadSliceAt(bin, s0, slen, "def sym")
+		prev := func() any { if (alTruthy(stringEqAt(sym, 0, "xfn:")) || alTruthy(stringEqAt(sym, 0, "xclo:"))) { return alGet(owners, sym) }; return nil }()
+		if ((prev == nil) || (prev == idx)) {
+			return xalDupSymsBin(
+				bin,
+				alWrap((s0 + slen)),
+				n,
+				idx,
+				obj,
+				func() any { if (alTruthy(stringEqAt(sym, 0, "xfn:")) || alTruthy(stringEqAt(sym, 0, "xclo:"))) { return alPut(owners, sym, idx) }; return owners }(),
+				objs,
+			)
+		} else if (!alTruthy(xalComdatSymP(sym))) {
+			return []any{
+				owners,
+				alCat("Link error: symbol ", sym, " is defined by both units ", alAt(alGet(objs, prev), 0), " and ", alAt(obj, 0)),
+			}
+		} else if (!(alTruthy(xalComdatAgreeP(sym, alGet(objs, prev), obj)))) {
+			return []any{
+				owners,
+				alCat("Link error: template instance ", sym, " has different capability or uniqueness exports in units ", alAt(alGet(objs, prev), 0), " and ", alAt(obj, 0)),
+			}
+		} else {
+			return xalDupSymsBin(bin, alWrap((s0 + slen)), n, idx, obj, owners, objs)
+		}
+	}
+}
+
+// Walks every user object's global text and deferred closure definitions in manifest order (`xal-check-dup-syms`).
+func xalDupSymsLoop(iobjs []XalIdxobjpair, owners XalIntmap, objs XalIdxvecmap) any {
+	if (iobjs == nil) {
+		return nil
+	} else {
+		idx := alHead(alHead(iobjs))
+		obj := alTail(alHead(iobjs))
+		if (alTruthy(alAt(obj, 2)) || (!(alTruthy(xalObjHasLocalPfx(alAt(obj, 0)))))) {
+			return xalDupSymsLoop(alTail(iobjs), owners, objs)
+		} else {
+			objs1 := alPut(objs, idx, obj)
+			r1 := xalDupSymsBin(alAt(obj, 7), 0, alLen(alAt(obj, 7)), idx, obj, owners, objs1)
+			r2 := func() any { if alTruthy(alAt(r1, 1)) { return r1 }; return xalDupSymsBin(alAt(obj, 15), 0, alLen(alAt(obj, 15)), idx, obj, alAt(r1, 0), objs1) }()
+			if alTruthy(alAt(r2, 1)) {
+				return alAt(r2, 1)
+			} else {
+				return xalDupSymsLoop(alTail(iobjs), alAt(r2, 0), objs1)
+			}
+		}
+	}
+}
+
+// Rejects a function or closure symbol two user units both define, except a COMDAT `__xat_` duplicate whose
+// exports agree; the layout passes then keep its first definition (`xal-reg-defs-loop`, `xal-scan-xclo-defs-loop`).
+// Returns an error string or nil.
+func xalCheckDupSyms(iobjs []XalIdxobjpair) any {
+	return xalDupSymsLoop(iobjs, map[any]any{}, map[any]any{})
+}
+
+// Capability mask of an `S` stub's trailing capability spec (the form before its `nil` body), or 0.
+func xalStubCapMask(stub any) int64 {
+	n := func() any { if alTruthy(xalXifProperListP(stub)) { return xalListLen(stub) }; return 0 }()
+	c := func() any { if (n >= 5) { return nth(alWrap((n - 2)), stub) }; return nil }()
+	if alTruthy(xalTgenBangP(c)) {
+		return xalCapTokMask(stringDowncase(alStr(c)))
+	} else if (pairp(c) && alTruthy(xalTgenCapSpecP(c))) {
+		return xalStubCapListMask(c, 0)
+	} else {
+		return 0
+	}
+}
+
+// Sum of the masks of a list of `!cap` symbols.
+func xalStubCapListMask(cs any, acc int64) int64 {
+	if (cs == nil) {
+		return acc
+	} else {
+		return xalStubCapListMask(alTail(cs), (acc | xalCapTokMask(stringDowncase(alStr(alHead(cs))))))
+	}
+}
+
+// Seeds the capability masks of the Wave-T9C impl helpers (`__xat_impl_*`) from their `S` stubs. No source scan sees a
+// lowered impl name, so without this a caller's extern for an effectful impl method carries mask 0 and either fails
+// the link-time CAP_EXPORT equality or misses the caller's compile-time capability check.
+func xalXifSeedImplCaps(names XalStrlist, smap XalVecmap, cmap XalIntmap) XalIntmap {
+	if (names == nil) {
+		return cmap
+	} else {
+		nm := alHead(names)
+		return xalXifSeedImplCaps(
+			alTail(names),
+			smap,
+			func() any {
+				if (alTruthy(stringEqAt(nm, 0, "__xat_impl_")) && (!(alHas(cmap, nm)))) {
+					r := tryParseLisp(alAt(alGet(smap, nm), 2))
+					st := func() any { if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) { return alHead(alAt(r, 1)) }; return nil }()
+					cm := func() any { if (st == nil) { return 0 }; return xalStubCapMask(st) }()
+					if (cm > 0) {
+						return alPut(cmap, nm, cm)
+					} else {
+						return cmap
+					}
+				} else {
+					return cmap
 				}
 			}(),
 		)

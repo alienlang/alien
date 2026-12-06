@@ -382,7 +382,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
-	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e)
+	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
 	mod1 := xaRstlLowerCmod(func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }())
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(xaTrmKeepImpls(mod1u), nil)
@@ -392,7 +392,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	localSet := xaBuildNameSet(xaCmodXcmfunord(mod1ty), nil)
 	extalist1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", localSet) == nil)) { return extalist }; return alCons(alCons("xa-std-proper-list-p", 1), extalist) }()
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
-	mvRetMap := xaXaoA64MvRetMap(ifitems, aliasMetas, map[any]any{})
+	mvRetMap := xaXaoA64MvRetMap(xaTgxExtItems(ifitems), aliasMetas, map[any]any{})
 	extSigs := xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, map[any]any{})
 	fnLblMapExt := xaXaoA64ExtLblsLoop(extalist1, localSet, map[any]any{})
 	topFn := xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, alCat("xa_top_", objid), 0)
@@ -1274,7 +1274,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 				return alOr(
 					alAnd(isgenfn, func() any { return xaXifHdrHasEffvarP(alTail(hdr)) }),
 					func() any {
-						return xaXifRawHasFnEffP(rawtypes)
+						return alOr(xaXifRawHasFnEffP(rawtypes), func() any { return xaTrmImplFnP(fname) })
 					},
 				)
 			},
@@ -1523,7 +1523,7 @@ func xaXifStripDef(f any) any {
 }
 
 // Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
-// !caps: !jit
+// !caps: (!jit !try)
 func xaXaoIface(forms0 any) any {
 	return xaXaoIfaceCore(forms0, nil, nil, true, nil)
 }
@@ -1531,7 +1531,7 @@ func xaXaoIface(forms0 any) any {
 // Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 // unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
 // tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
-// !caps: !jit
+// !caps: (!jit !try)
 func xaXaoIfaceWith(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
@@ -1584,7 +1584,7 @@ func xaXifUdefsSigTypes(defs any, acc any) any {
 
 // Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 // and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
-// !caps: !jit
+// !caps: (!jit !try)
 func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	tp0 := func() any { if alTruthy(xmeP) { return xaModXaoPrivmeta(forms0) }; return alCons(forms0, nil) }()
 	forms0b := alHead(tp0)
@@ -1627,15 +1627,22 @@ func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any, xmeP any) any {
 	implDefs0 := xaXifPick(xaTrmLowerImpls(mforms, nil), []any{"def", "defun"}, nil)
 	implDefs := func() any { if (privmap == nil) { return implDefs0 }; return alHead(xaModFilterPubDefs(implDefs0, privmap, nil, nil)) }()
 	udefs := func() any { if (implDefs == nil) { return udefs0 }; return xaAppendFast(udefs0, implDefs) }()
-	sigTypes := func() any { if (privmap == nil) { return nil }; return xaXifUdefsSigTypes(udefs, nil) }()
+	tgen := xaTgxIfaceRecords(forms0b, ifm, pins, privmap, partial)
+	sigTypes := func() any { if (privmap == nil) { return nil }; return xaXifCollectTypeSyms([]any{tgen}, xaXifUdefsSigTypes(udefs, nil)) }()
 	pubMetas := xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, nil)
 	metas := xaAppendFast(
 		modMetas,
-		xaAppendFast(pubMetas, xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, nil)),
+		xaAppendFast(
+			pubMetas,
+			xaAppendFast(xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, nil), tgen),
+		),
 	)
 	r1 := xaXifSigLines(reverse(udefs), stypes, nil, nil, nil)
 	r2 := xaXifSigLines(reverse(gdefs), stypes, true, alTail(r1), alHead(r1))
-	trigs0 := xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, nil)))
+	trigs0 := xaTgxTriggerNames(
+		tgen,
+		xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, nil))),
+	)
 	mtrig := xaXifModTriggers(forms0b, nil, trigs0)
 	trigs := xaXifSlashModTriggers(trigs0, alHead(mtrig), alTail(mtrig))
 	tline := xaJoinRev(alCons("\n", xaXifJoinNames(trigs, []any{"T"})))
@@ -1650,7 +1657,7 @@ func xaXifItemKindP(it any, kind any) any {
 }
 
 // Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
-// linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
+// linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`, Wave-T14 templates to `xa-tgx-pick-items`).
 func xaXifPickItemMetas(items any, acc any) any {
 	if (items == nil) {
 		return reverse(acc)
@@ -1658,7 +1665,15 @@ func xaXifPickItemMetas(items any, acc any) any {
 		it := alHead(items)
 		return xaXifPickItemMetas(
 			alTail(items),
-			func() any { if (alTruthy(xaXifItemKindP(it, "xif-meta")) && (!alTruthy(xaXifDbasePinItemP(it)))) { return alCons(nth(1, it), acc) }; return acc }(),
+			func() any {
+				if (alTruthy(xaXifItemKindP(it, "xif-meta")) &&
+					(!alTruthy(xaXifDbasePinItemP(it))) &&
+					(!(alTruthy(xaTgxMetaP(nth(1, it)))))) {
+					return alCons(nth(1, it), acc)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
@@ -2034,8 +2049,19 @@ func xaXifScanUnit(forms any, objid any, items any, ifm any, privmap any, mod an
 	_pchk := xaCheckPureSyntax(forms)
 	_nchk := xaModChkNestedModimp(forms)
 	mforms := func() any { if alTruthy(xaModHasFormsP(forms)) { return xaExpandModulesIf(forms, ifm) }; return forms }()
-	xforms0 := xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, nil)))
-	xforms := xaModLocalizePrivDefs(xforms0, privmap, nil)
+	xr := xaExpandMacrosSeededX(
+		mforms,
+		xaAppendFast(ifm, xaXifPickDbasePins(items, nil)),
+		xaTgxPickItems(items, nil),
+		privmap,
+		true,
+	)
+	linked := alTail(xr)
+	xforms := xaTgxGlobalize(
+		xaModLocalizePrivDefs(alHead(xr), privmap, nil),
+		xaTgxUnion(nth(1, linked), nil),
+		nil,
+	)
 	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(xforms) }()
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
 	__th_1 := mod
@@ -2043,7 +2069,8 @@ func xaXifScanUnit(forms any, objid any, items any, ifm any, privmap any, mod an
 	__th_3 := xaXifPreMarkGen(items, aliasMetas, __th_2)
 	__th_4 := xaScanPreMetas(xforms, __th_3)
 	__th_5 := xaScanTopRaw(xforms, __th_4)
-	return xaXifApplySigsLoop(items, aliasMetas, __th_5)
+	__th_6 := xaXifApplySigsLoop(items, aliasMetas, __th_5)
+	return xaTgxMarkMod(linked, __th_6)
 }
 
 // Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.

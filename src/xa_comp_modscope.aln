@@ -689,7 +689,7 @@
     (xa-compile-xao-air-x64-core-fmt forms objid (car u) nil (cdr u) t t)))
 
 ;; The `.xme` variant of `xa-xao-iface-with`: reads the privacy record of an authenticated macro expansion.
-(def xa-xao-iface-with-xme (forms0 extforms) !jit
+(def xa-xao-iface-with-xme (forms0 extforms) (!jit !try)
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
          (items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems items))
@@ -697,7 +697,7 @@
     (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) t)))
 
 ;; The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
-(def xa-xao-iface-xme (forms0) !jit
+(def xa-xao-iface-xme (forms0) (!jit !try)
   (xa-xao-iface-core forms0 nil nil t t))
 
 ;; Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
