@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 75 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 90 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated
@@ -60,7 +60,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_crypto
 
-# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 import exp.crypto_field25519
 
@@ -168,12 +168,65 @@ def acr_tls_crypto__zero_bytes_run(n: int) -> str:
 def acr_tls_crypto__zero_bytes(n: int) -> str:
     return acr_tls_crypto__zero_bytes_run(n)
 
-# AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32.
+# AEAD key length of a supported TLS 1.3 suite: 16 for TLS_AES_128_GCM_SHA256 (0x1301), else 32
+# (TLS_AES_256_GCM_SHA384 0x1302 and TLS_CHACHA20_POLY1305_SHA256 0x1303).
 def acr_tls_crypto__tls_cipher_key_len(cipher: int) -> int:
     if al_num_eq(cipher, 4865):
         return 16
     else:
         return 32
+
+# Hash.length of a suite's transcript hash and HKDF: 48 for TLS_AES_256_GCM_SHA384 (0x1302), else 32.
+def acr_tls_crypto__tls_cipher_hash_len(cipher: int) -> int:
+    if al_num_eq(cipher, 4866):
+        return 48
+    else:
+        return 32
+
+# Hash msg with SHA-384 when hl is 48 and SHA-256 otherwise.
+def acr_tls_crypto__tls_hash(hl: int, msg: str) -> str:
+    if al_num_eq(hl, 48):
+        return acr_tls_crypto__sha384_impl(msg)
+    else:
+        return sha256(msg)
+
+# Transcript-Hash(msgs) under the negotiated suite's hash.
+def acr_tls_crypto__tls_th(cipher: int, msgs: str) -> str:
+    return acr_tls_crypto__tls_hash(acr_tls_crypto__tls_cipher_hash_len(cipher), msgs)
+
+# HMAC with SHA-384 when hl is 48 and SHA-256 otherwise.
+def acr_tls_crypto__tls_hmac(hl: int, key: str, msg: str) -> str:
+    if al_num_eq(hl, 48):
+        return acr_tls_crypto__hmac_sha384_impl(key, msg)
+    else:
+        return hmac_sha256(key, msg)
+
+# Record protection key from a traffic secret. An AES-256-GCM key carries one trailing 0x02 suite byte
+# (33 bytes), so record sealing and the RFC 8446 5.5 budget dispatch on key length alone:
+# 16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 AES-256-GCM.
+def acr_tls_crypto__tls_traffic_key(cipher: int, secret: str) -> str:
+    k = acr_tls_crypto__hkdf_expand_label_h(acr_tls_crypto__tls_cipher_hash_len(cipher), secret, "key", "", acr_tls_crypto__tls_cipher_key_len(cipher))
+    if al_num_eq(cipher, 4866):
+        return (k + bytes_byte(2))
+    else:
+        return k
+
+# Record protection IV (12 bytes) from a traffic secret under the suite's hash.
+def acr_tls_crypto__tls_traffic_iv(cipher: int, secret: str) -> str:
+    return acr_tls_crypto__hkdf_expand_label_h(acr_tls_crypto__tls_cipher_hash_len(cipher), secret, "iv", "", 12)
+
+# Suite of a record key as tls-traffic-key builds it: 16 bytes 0x1301, 33 bytes 0x1302, else 0x1303.
+def acr_tls_crypto__tls_key_cipher(key: str) -> int:
+    if al_num_eq(al_len(key), 16):
+        return 4865
+    elif al_num_eq(al_len(key), 33):
+        return 4866
+    else:
+        return 4867
+
+# HKDF-Extract(salt, ikm) = HMAC-Hash(salt, ikm) with the hl-byte hash.
+def acr_tls_crypto__hkdf_extract_h(hl: int, salt: str, ikm: str) -> str:
+    return acr_tls_crypto__tls_hmac(hl, salt, ikm)
 
 # HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm).
 def acr_tls_crypto__hkdf_extract_impl(salt: str, ikm: str) -> str:
@@ -181,35 +234,48 @@ def acr_tls_crypto__hkdf_extract_impl(salt: str, ikm: str) -> str:
 
 # Derive HKDF blocks with a one-byte counter that terminates before it can wrap.
 # local
-def acr_tls_crypto__hkdf_expand_loop(prk: str, info: str, n: int, i: int, prev: str, acc: str) -> str:
+def acr_tls_crypto__hkdf_expand_loop(hl: int, prk: str, info: str, n: int, i: int, prev: str, acc: str) -> str:
     if (al_len(acc) >= n):
         return al_sub(acc, 0, n)
     else:
-        block = hmac_sha256(prk, (prev + info + bytes_byte(i)))
-        return acr_tls_crypto__hkdf_expand_loop(prk, info, n, al_wrap((i + 1)), block, (acc + block))
+        block = acr_tls_crypto__tls_hmac(hl, prk, (prev + info + bytes_byte(i)))
+        return acr_tls_crypto__hkdf_expand_loop(hl, prk, info, n, al_wrap((i + 1)), block, (acc + block))
+
+# Expand up to 255 hash blocks as required by RFC 5869.
+# local
+def acr_tls_crypto__hkdf_expand_h(hl: int, prk: str, info: str, length: int) -> str:
+    if ((length < 0) or (length > al_wrap((255 * hl)))):
+        raise RuntimeError("Invalid HKDF output length")
+    else:
+        return acr_tls_crypto__hkdf_expand_loop(hl, prk, info, length, 1, "", "")
 
 # Expand up to 255 SHA-256 blocks as required by RFC 5869.
 def acr_tls_crypto__hkdf_expand_impl(prk: str, info: str, length: int) -> str:
-    if ((length < 0) or (length > 8160)):
-        raise RuntimeError("Invalid HKDF output length")
-    else:
-        return acr_tls_crypto__hkdf_expand_loop(prk, info, length, 1, "", "")
+    return acr_tls_crypto__hkdf_expand_h(32, prk, info, length)
 
-# Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding.
-def acr_tls_crypto__hkdf_expand_label_impl(secret: str, label: str, context: str, length: int) -> str:
+# Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
+def acr_tls_crypto__hkdf_expand_label_h(hl: int, secret: str, label: str, context: str, length: int) -> str:
     tls_label = ("tls13 " + label)
     if (al_equal(label, "") or
         (al_len(tls_label) > 255) or
         (al_len(context) > 255) or
         (length < 0) or
-        (length > 8160)):
+        (length > al_wrap((255 * hl)))):
         raise RuntimeError("Invalid TLS HKDF label or length")
     else:
-        return acr_tls_crypto__hkdf_expand_impl(secret, (acr_tls_crypto__bytes_u16_be(length) + bytes_byte(al_len(tls_label)) + tls_label + bytes_byte(al_len(context)) + context), length)
+        return acr_tls_crypto__hkdf_expand_h(hl, secret, (acr_tls_crypto__bytes_u16_be(length) + bytes_byte(al_len(tls_label)) + tls_label + bytes_byte(al_len(context)) + context), length)
+
+# Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+def acr_tls_crypto__hkdf_expand_label_impl(secret: str, label: str, context: str, length: int) -> str:
+    return acr_tls_crypto__hkdf_expand_label_h(32, secret, label, context, length)
+
+# Derive-Secret(secret, label, messages) for the hl-byte hash.
+def acr_tls_crypto__derive_secret_h(hl: int, secret: str, label: str, messages: str) -> str:
+    return acr_tls_crypto__hkdf_expand_label_h(hl, secret, label, acr_tls_crypto__tls_hash(hl, messages), hl)
 
 # Derive-Secret for TLS 1.3 key schedule.
 def acr_tls_crypto__derive_secret_impl(secret: str, label: str, messages: str) -> str:
-    return acr_tls_crypto__hkdf_expand_label_impl(secret, label, sha256(messages), 32)
+    return acr_tls_crypto__derive_secret_h(32, secret, label, messages)
 
 # 32 zero bytes for HKDF inputs.
 def acr_tls_crypto__zero_key() -> str:
@@ -236,29 +302,27 @@ def acr_tls_crypto__tls13_derive_hs_secrets(shared_secret: str, hello_hash: str,
         sym("s-iv"): s_iv
     }
 
-# Derive TLS 1.3 application secrets from the hash through server Finished, with suite key-len.
-def acr_tls_crypto__tls13_derive_app_secrets(hs_secret: str, full_hash: str, key_len: int) -> dict[str, str]:
-    derived = acr_tls_crypto__derive_secret_impl(hs_secret, "derived", "")
-    master = acr_tls_crypto__hkdf_extract_impl(derived, acr_tls_crypto__zero_key())
-    c_ap = acr_tls_crypto__hkdf_expand_label_impl(master, "c ap traffic", full_hash, 32)
-    s_ap = acr_tls_crypto__hkdf_expand_label_impl(master, "s ap traffic", full_hash, 32)
-    c_key = acr_tls_crypto__hkdf_expand_label_impl(c_ap, "key", "", key_len)
-    c_iv = acr_tls_crypto__hkdf_expand_label_impl(c_ap, "iv", "", 12)
-    s_key = acr_tls_crypto__hkdf_expand_label_impl(s_ap, "key", "", key_len)
-    s_iv = acr_tls_crypto__hkdf_expand_label_impl(s_ap, "iv", "", 12)
+# Derive TLS 1.3 application secrets and record keys of cipher from the hash through server Finished.
+def acr_tls_crypto__tls13_derive_app_secrets(hs_secret: str, full_hash: str, cipher: int) -> dict[str, str]:
+    hl = acr_tls_crypto__tls_cipher_hash_len(cipher)
+    derived = acr_tls_crypto__derive_secret_h(hl, hs_secret, "derived", "")
+    master = acr_tls_crypto__hkdf_extract_h(hl, derived, acr_tls_crypto__zero_bytes(hl))
+    c_ap = acr_tls_crypto__hkdf_expand_label_h(hl, master, "c ap traffic", full_hash, hl)
+    s_ap = acr_tls_crypto__hkdf_expand_label_h(hl, master, "s ap traffic", full_hash, hl)
     return {
-        sym("c-key"): c_key,
-        sym("c-iv"): c_iv,
-        sym("s-key"): s_key,
-        sym("s-iv"): s_iv,
+        sym("c-key"): acr_tls_crypto__tls_traffic_key(cipher, c_ap),
+        sym("c-iv"): acr_tls_crypto__tls_traffic_iv(cipher, c_ap),
+        sym("s-key"): acr_tls_crypto__tls_traffic_key(cipher, s_ap),
+        sym("s-iv"): acr_tls_crypto__tls_traffic_iv(cipher, s_ap),
         sym("c-ap"): c_ap,
         sym("s-ap"): s_ap
     }
 
-# Compute finished verify data.
+# Compute Finished verify_data; a 48-byte base key is a SHA-384 traffic secret, any other a SHA-256 one.
 def acr_tls_crypto__tls13_finished_verify(base_key: str, th: str) -> str:
-    fk = acr_tls_crypto__hkdf_expand_label_impl(base_key, "finished", "", 32)
-    return hmac_sha256(fk, th)
+    hl = (48 if al_num_eq(al_len(base_key), 48) else 32)
+    fk = acr_tls_crypto__hkdf_expand_label_h(hl, base_key, "finished", "", hl)
+    return acr_tls_crypto__tls_hmac(hl, fk, th)
 
 # Add two SHA-512 words, propagating the low-lane carry before truncating.
 def acr_tls_crypto__word64_add(a: AcrTlsCrypto__Word64, b: AcrTlsCrypto__Word64) -> AcrTlsCrypto__Word64:
@@ -426,6 +490,29 @@ def acr_tls_crypto__sha512_init(t0: str, i: int, v: Annotated[list[int], 16]) ->
 # Compute the raw, 64-byte SHA-512 digest.
 def acr_tls_crypto__sha512_impl(msg: str) -> str:
     return acr_tls_crypto__sha512_loop(acr_tls_crypto__sha512_pad(msg), 0, acr_tls_crypto__sha512_k(), acr_tls_crypto__sha512_init(acr_tls_crypto__sha512_h0(), 0, ([0] * 16)))
+
+# SHA-384 initial hash values (FIPS 180-4 5.3.4) as (high, low) 32-bit word pairs.
+# local
+def acr_tls_crypto__sha384_h0() -> str:
+    return acr_tls_crypto__u32_table_lit(3418070365, 3238371032, 1654270250, 914150663, 2438529370, 812702999, 355462360, 4144912697, 1731405415, 4290775857, 2394180231, 1750603025, 3675008525, 1694076839, 1203062813, 3204075428)
+
+# Compute the raw, 48-byte SHA-384 digest: SHA-512 compression from the SHA-384 IV, truncated.
+def acr_tls_crypto__sha384_impl(msg: str) -> str:
+    return al_sub((acr_tls_crypto__sha512_loop(acr_tls_crypto__sha512_pad(msg), 0, acr_tls_crypto__sha512_k(), acr_tls_crypto__sha512_init(acr_tls_crypto__sha384_h0(), 0, ([0] * 16)))), 0, 48)
+
+# XOR every byte of s with the constant c.
+# local
+def acr_tls_crypto__xor_const_bytes(s: str, c: int, i: int, acc: list[str]) -> str:
+    if (i < 0):
+        return bytes_concat(acc)
+    else:
+        return acr_tls_crypto__xor_const_bytes(s, c, al_wrap((i - 1)), cons(bytes_byte((al_at(s, i) ^ c)), acc))
+
+# RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
+def acr_tls_crypto__hmac_sha384_impl(key: str, msg: str) -> str:
+    k = (acr_tls_crypto__sha384_impl(key) if (al_len(key) > 128) else key)
+    kb = (k + acr_tls_crypto__zero_bytes(al_wrap((128 - al_len(k)))))
+    return acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 92, 127, None) + acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 54, 127, None) + msg))))
 
 # Ed25519 identity point.
 def acr_tls_crypto__ed_identity() -> list[Field]:
