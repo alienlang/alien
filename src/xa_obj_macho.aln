@@ -212,10 +212,39 @@
     ((null (cdr runs)) (car runs))
     (t (xa-macho-sort-reloc-runs (xa-macho-merge-reloc-runs runs nil)))))
 
+;; Return true when relocation pairs (r_address . r_word1) are already in non-increasing r_address order.
+(def xa-macho-relocs-desc-p (xs prev-k)
+  (cond
+    ((null xs) t)
+    ((fx> (car (car xs)) prev-k) nil)
+    (t (xa-macho-relocs-desc-p (cdr xs) (car (car xs))))))
+
+;; Take all leading relocation entries whose r_address equals k, preserving their original relative order.
+(def xa-macho-take-eq-relocs (xs k acc)
+  (if (and (not (null xs)) (fx= (car (car xs)) k))
+    (xa-macho-take-eq-relocs (cdr xs) k (cons (car xs) acc))
+    (cons (reverse acc) xs)))
+
+;; Split relocation entries into maximal stable descending runs (one linear pass on ascending compiler output).
+(def xa-macho-reloc-runs-loop (xs prev-k cur-run runs)
+  (if (null xs)
+    (reverse (if (null cur-run) runs (cons cur-run runs)))
+    (let* ((k (car (car xs)))
+           (gr (xa-macho-take-eq-relocs xs k nil))
+           (grp (car gr))
+           (rest (cdr gr)))
+      (cond
+        ((null cur-run) (xa-macho-reloc-runs-loop rest k grp runs))
+        ((fx> k prev-k) (xa-macho-reloc-runs-loop rest k (xa-append-fast grp cur-run) runs))
+        (t (xa-macho-reloc-runs-loop rest k grp (cons cur-run runs)))))))
+
 ;; Sort relocation entries (list of (r_address . r_word1)) in descending r_address order,
 ;; preserving ADDEND-before-target ordering at identical r_address.
 (def xa-macho-sort-relocs-desc (rels)
-  (xa-macho-sort-reloc-runs (xa-macho-wrap-runs rels nil)))
+  (cond
+    ((or (null rels) (null (cdr rels))) rels)
+    ((xa-macho-relocs-desc-p (cdr rels) (car (car rels))) rels)
+    (t (xa-macho-sort-reloc-runs (xa-macho-reloc-runs-loop rels 0 nil nil)))))
 
 ;; Merge two ascending integer lists, dropping duplicates.
 (def xa-macho-merge-ints-asc (a b acc)
