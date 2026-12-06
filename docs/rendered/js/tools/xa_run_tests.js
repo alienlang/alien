@@ -2700,7 +2700,9 @@ function xrtFmtCheckFiles(repoRoot) {
     "bench/verify/audit_verif.aln",
     "bench/verify/run_verify.aln",
     "bench/pdf/pdf_report.aln",
-    "bench/pdf/run_pdf_bench.aln"
+    "bench/pdf/run_pdf_bench.aln",
+    "bench/linalg_fft/alien_arm.aln",
+    "bench/linalg_fft/run_bench.aln"
   ];
   const scriptFs = xrtListMatchingFiles(repoRoot, "tools/scripts", "", ".aln", null);
   const testFs = [
@@ -2834,7 +2836,10 @@ function xrtFmtCheckFiles(repoRoot) {
     "tests/exp_pdf_test.aln",
     "tests/exp_pdf_hostile_test.aln",
     "tests/exp_pdf_oracle_test.aln",
-    "tests/exp_pdf_scale_test.aln"
+    "tests/exp_pdf_scale_test.aln",
+    "tests/exp_fft_test.aln",
+    "tests/exp_linalg_test.aln",
+    "tests/exp_linalg_fft_oracle_test.aln"
   ];
   return append(
     srcFs,
@@ -2954,7 +2959,9 @@ function xrtWave1ExpJobs(repo, envS, wd) {
     xrtCmdJob("exp-git-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["git"]), envS, wd, null),
     xrtCmdJob("exp-flatbuffers-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["flatbuffers"]), envS, wd, null),
     xrtCmdJob("exp-arrow-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["arrow"]), envS, wd, null),
-    xrtCmdJob("exp-pdf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pdf"]), envS, wd, null)
+    xrtCmdJob("exp-pdf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["pdf"]), envS, wd, null),
+    xrtCmdJob("exp-fft-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["fft"]), envS, wd, null),
+    xrtCmdJob("exp-linalg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["linalg"]), envS, wd, null)
   ];
 }
 
