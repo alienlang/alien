@@ -1,0 +1,674 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; AIR-L known-bits and/shift chain folding parity: 160 tagged fixnum chains of fxand/fxshr/fxshl/fxor/fxxor/fx+/fx-/fx* with
+;; positive, negative and min/max-fixnum masks and shift counts 0, 1, 59-65, 127 and negative (all mod 64), over
+;; 28 inputs including 0, +-1, +-2^31, +-2^59, max fixnum 2^60-1 and min fixnum -2^60; a mixing checksum covers every result.
+
+;; Chain 0.
+(def- c0 ((x i64) (y i64)) -> i64 (fxshr (fxand x 4095) 6))
+
+;; Chain 1.
+(def- c1 ((x i64) (y i64)) -> i64 (fxshl (fxand x 255) 2))
+
+;; Chain 2.
+(def- c2 ((x i64) (y i64)) -> i64 (fxand (fxshr x 12) 63))
+
+;; Chain 3.
+(def- c3 ((x i64) (y i64)) -> i64 (fxshl (fxshr x 3) 3))
+
+;; Chain 4.
+(def- c4 ((x i64) (y i64)) -> i64 (fxshr (fxshl x 4) 2))
+
+;; Chain 5.
+(def- c5 ((x i64) (y i64)) -> i64 (fxand (fxshl (fxand x 1023) 2) 4092))
+
+;; Chain 6.
+(def- c6 ((x i64) (y i64)) -> i64 (fxshr (fxand x 65535) 6))
+
+;; Chain 7.
+(def- c7 ((x i64) (y i64)) -> i64 (fxor (fxshl (fxand x 255) 4) (fxand (fxshr x 12) 15)))
+
+;; Chain 8.
+(def- c8 ((x i64) (y i64)) -> i64 (fxshl (fxor (fxshl (fxand x 255) 4) (fxand (fxshr x 12) 15)) 1))
+
+;; Chain 9.
+(def- c9 ((x i64) (y i64)) -> i64 (fxshr x 60))
+
+;; Chain 10.
+(def- c10 ((x i64) (y i64)) -> i64 (fxshr x 61))
+
+;; Chain 11.
+(def- c11 ((x i64) (y i64)) -> i64 (fxshr x 63))
+
+;; Chain 12.
+(def- c12 ((x i64) (y i64)) -> i64 (fxshr x 64))
+
+;; Chain 13.
+(def- c13 ((x i64) (y i64)) -> i64 (fxshl x 59))
+
+;; Chain 14.
+(def- c14 ((x i64) (y i64)) -> i64 (fxshl x 60))
+
+;; Chain 15.
+(def- c15 ((x i64) (y i64)) -> i64 (fxshl x 61))
+
+;; Chain 16.
+(def- c16 ((x i64) (y i64)) -> i64 (fxshl x 63))
+
+;; Chain 17.
+(def- c17 ((x i64) (y i64)) -> i64 (fxshl x 64))
+
+;; Chain 18.
+(def- c18 ((x i64) (y i64)) -> i64 (fxshr (fxshr x 30) 30))
+
+;; Chain 19.
+(def- c19 ((x i64) (y i64)) -> i64 (fxshr (fxshr x 32) 32))
+
+;; Chain 20.
+(def- c20 ((x i64) (y i64)) -> i64 (fxshl (fxshl x 30) 30))
+
+;; Chain 21.
+(def- c21 ((x i64) (y i64)) -> i64 (fxshl (fxshl x 31) 31))
+
+;; Chain 22.
+(def- c22 ((x i64) (y i64)) -> i64 (fxand (fxshr x 59) 3))
+
+;; Chain 23.
+(def- c23 ((x i64) (y i64)) -> i64 (fxand (fxshr x 60) 1))
+
+;; Chain 24.
+(def- c24 ((x i64) (y i64)) -> i64 (fxshr (fxand x -8) 3))
+
+;; Chain 25.
+(def- c25 ((x i64) (y i64)) -> i64 (fxand (fxshl x 3) -64))
+
+;; Chain 26.
+(def- c26 ((x i64) (y i64)) -> i64 (fxshr (fxshl x 3) 3))
+
+;; Chain 27.
+(def- c27 ((x i64) (y i64)) -> i64 (fxshr (fxshl x 60) 60))
+
+;; Chain 28.
+(def- c28 ((x i64) (y i64)) -> i64 (fxshr (fxshl x 59) 59))
+
+;; Chain 29.
+(def- c29 ((x i64) (y i64)) -> i64 (fxshr (fxshl x 61) 61))
+
+;; Chain 30.
+(def- c30 ((x i64) (y i64)) -> i64 (fxand (fxand x 255) 15))
+
+;; Chain 31.
+(def- c31 ((x i64) (y i64)) -> i64 (fxand (fxand x -16) 255))
+
+;; Chain 32.
+(def- c32 ((x i64) (y i64)) -> i64 (fxshr (fxand x -1152921504606846976) 59))
+
+;; Chain 33.
+(def- c33 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxshr x 7) 1023) 2))
+
+;; Chain 34.
+(def- c34 ((x i64) (y i64)) -> i64 (fxshl (fxand (fxshr x 16) 255) 8))
+
+;; Chain 35.
+(def- c35 ((x i64) (y i64)) -> i64 (fxshr (fx+ (fxand x 255) 35) 7))
+
+;; Chain 36.
+(def- c36 ((x i64) (y i64)) -> i64 (fx- (fxand x 255) (fxshr (fx+ (fxand x 255) 35) 7)))
+
+;; Chain 37.
+(def- c37 ((x i64) (y i64)) -> i64 (fxand (fxshr x -1) 255))
+
+;; Chain 38.
+(def- c38 ((x i64) (y i64)) -> i64 (fxshl (fxand x 15) -3))
+
+;; Chain 39.
+(def- c39 ((x i64) (y i64)) -> i64 (fxshr (fxand x 1152921504606846975) 1))
+
+;; Chain 40.
+(def- c40 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fxand (fxand x -576460752303423488) -1152921504606846976) 8) 7))
+
+;; Chain 41.
+(def- c41 ((x i64) (y i64)) -> i64 (fxand (fxshr (fxshr x 4) 63) -16))
+
+;; Chain 42.
+(def- c42 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshl (fxand x 15) 65) -16) -576460752303423488))
+
+;; Chain 43.
+(def- c43 ((x i64) (y i64)) -> i64 (fxshl (fxshl x 62) 12))
+
+;; Chain 44.
+(def- c44 ((x i64) (y i64)) -> i64 (fx+ (fxshr (fxshr x 2) 24) 8))
+
+;; Chain 45.
+(def- c45 ((x i64) (y i64)) -> i64 (fxshl (fxand (fxshl (fxshl (fxshr x 2) 127) 65) 0) 47))
+
+;; Chain 46.
+(def- c46 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshr (fxshl x 2) 5) -1152921504606846976) 1152921504606846975))
+
+;; Chain 47.
+(def- c47 ((x i64) (y i64)) -> i64 (fxshr (fx* x 2) -64))
+
+;; Chain 48.
+(def- c48 ((x i64) (y i64)) -> i64 (fxor (fxand (fx- (fxand (fxor x x) -1152921504606846976) x) 4294967295) (fxand x 1)))
+
+;; Chain 49.
+(def- c49 ((x i64) (y i64)) -> i64 (fxshl (fxshl (fxor (fx+ (fxor x x) 3) (fxand x 3)) 56) 3))
+
+;; Chain 50.
+(def- c50 ((x i64) (y i64)) -> i64 (fxand (fxor (fxshr x (fxand y 63)) x) 384307168202282325))
+
+;; Chain 51.
+(def- c51 ((x i64) (y i64)) -> i64 (fxshr (fx+ x 3) (fxand y 63)))
+
+;; Chain 52.
+(def- c52 ((x i64) (y i64)) -> i64 (fxand (fxshl (fxand (fxand x 7) 7) 60) 15))
+
+;; Chain 53.
+(def- c53 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxshl (fxxor x (fxshr y 1)) 0) -1152921504606846976) 6))
+
+;; Chain 54.
+(def- c54 ((x i64) (y i64)) -> i64 (fxor (fxshr (fxshl (fxand (fxand x 1099511627775) -256) 3) (fxand y 63)) (fxand x 1099511627775)))
+
+;; Chain 55.
+(def- c55 ((x i64) (y i64)) -> i64 (fx- (fxand (fx* x 91) 1099511627775) x))
+
+;; Chain 56.
+(def- c56 ((x i64) (y i64)) -> i64 (fxand (fxor (fx- (fx* (fxand x 1099511627775) 2) (fxshr x 12)) x) 3))
+
+;; Chain 57.
+(def- c57 ((x i64) (y i64)) -> i64 (fxxor (fxand (fxor (fxand x 576460752303423487) (fxand (fxshl x 64) -256)) -576460752303423488) y))
+
+;; Chain 58.
+(def- c58 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshl (fxxor x (fxshr (fxand y -1152921504606846976) 24)) 31) 1023) 4294967295))
+
+;; Chain 59.
+(def- c59 ((x i64) (y i64)) -> i64 (fxand (fxshl x 62) 0))
+
+;; Chain 60.
+(def- c60 ((x i64) (y i64)) -> i64 (fxand (fxshr x 59) 63))
+
+;; Chain 61.
+(def- c61 ((x i64) (y i64)) -> i64 (fxshr (fxor x (fxor x x)) 61))
+
+;; Chain 62.
+(def- c62 ((x i64) (y i64)) -> i64 (fxand (fx+ (fxor x (fxor (fxor x (fxshr (fxshr x 0) (fxand y 63))) (fxshl (fx+ x 3) 40))) 255) 1152921504606846975))
+
+;; Chain 63.
+(def- c63 ((x i64) (y i64)) -> i64 (fxand (fxshl (fxxor (fxand x 63) y) 2) 65535))
+
+;; Chain 64.
+(def- c64 ((x i64) (y i64)) -> i64 (fxshl (fx+ (fxshl (fxand x 31) (fxand y 7)) 255) (fxand y 7)))
+
+;; Chain 65.
+(def- c65 ((x i64) (y i64)) -> i64 (fxxor (fx+ x -1) y))
+
+;; Chain 66.
+(def- c66 ((x i64) (y i64)) -> i64 (fxand (fxshr (fxshl (fx* (fxshl x 4) 1024) 63) (fxand y 63)) 67818912035696880))
+
+;; Chain 67.
+(def- c67 ((x i64) (y i64)) -> i64 (fx+ (fxshr (fxxor x y) 61) 288230376151711744))
+
+;; Chain 68.
+(def- c68 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxshr (fxand (fxxor x (fxshr y 24)) 63) 127) 3) 6))
+
+;; Chain 69.
+(def- c69 ((x i64) (y i64)) -> i64 (fxshr (fx+ (fxshl (fxshr (fxxor x (fxshr (fxshl y 31) 24)) 0) 60) 3) 32))
+
+;; Chain 70.
+(def- c70 ((x i64) (y i64)) -> i64 (fxshl (fxand (fxand x 1) 4294967295) (fxand y 7)))
+
+;; Chain 71.
+(def- c71 ((x i64) (y i64)) -> i64 (fxor (fxand (fx* (fxand (fxxor x y) -576460752303423488) -1) 1023) (fxor (fxshl x 127) x)))
+
+;; Chain 72.
+(def- c72 ((x i64) (y i64)) -> i64 (fxand (fx- x x) 15))
+
+;; Chain 73.
+(def- c73 ((x i64) (y i64)) -> i64 (fxshl (fxand (fxshl (fxshr x 59) 32) 1023) 58))
+
+;; Chain 74.
+(def- c74 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fx+ (fxand (fxand x 255) 1023) -4096) (fxand y 63)) 62))
+
+;; Chain 75.
+(def- c75 ((x i64) (y i64)) -> i64 (fxshr (fxshr (fxshr (fx+ (fxor x (fxshr x 60)) 255) (fxand y 63)) 65) (fxand y 63)))
+
+;; Chain 76.
+(def- c76 ((x i64) (y i64)) -> i64 (fxand (fxand (fx* (fxshr (fxshl x (fxand y 7)) 33) 8) 576460752303423488) 288230376151711744))
+
+;; Chain 77.
+(def- c77 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxor x (fxand (fxand x 1099511627775) 15)) -8) 7))
+
+;; Chain 78.
+(def- c78 ((x i64) (y i64)) -> i64 (fxshr (fx+ (fxxor (fx- x x) (fxshl y (fxand y 7))) -1) 32))
+
+;; Chain 79.
+(def- c79 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxor (fx+ x 255) x) -2) 2))
+
+;; Chain 80.
+(def- c80 ((x i64) (y i64)) -> i64 (fxand (fxand (fxand (fxxor x (fxand y 7)) 1152921504606846975) 1152921504606846975) 65535))
+
+;; Chain 81.
+(def- c81 ((x i64) (y i64)) -> i64 (fxand (fxand x 255) -576460752303423488))
+
+;; Chain 82.
+(def- c82 ((x i64) (y i64)) -> i64 (fx* (fxshr (fxshl (fxshr (fxand x 63) 12) 5) 7) 1024))
+
+;; Chain 83.
+(def- c83 ((x i64) (y i64)) -> i64 (fxand (fxxor (fxshr x 2) y) 0))
+
+;; Chain 84.
+(def- c84 ((x i64) (y i64)) -> i64 (fx+ (fxshr (fxxor x (fxshr (fxor y (fx* y 8)) 62)) (fxand y 63)) 288230376151711744))
+
+;; Chain 85.
+(def- c85 ((x i64) (y i64)) -> i64 (fx+ (fxshr (fxshr (fxshl x 56) 0) 24) 1))
+
+;; Chain 86.
+(def- c86 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fxshr (fxshl (fxshl x 62) 7) 56) 7) (fxand y 7)))
+
+;; Chain 87.
+(def- c87 ((x i64) (y i64)) -> i64 (fxand (fxand x 127) 65535))
+
+;; Chain 88.
+(def- c88 ((x i64) (y i64)) -> i64 (fxshl (fxshl (fxand (fx- (fxshr x 32) (fxxor x y)) 1023) 32) (fxand y 7)))
+
+;; Chain 89.
+(def- c89 ((x i64) (y i64)) -> i64 (fxshl (fxshr x 0) (fxand y 7)))
+
+;; Chain 90.
+(def- c90 ((x i64) (y i64)) -> i64 (fxshl (fxor (fxor x x) x) (fxand y 7)))
+
+;; Chain 91.
+(def- c91 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshl x 59) 127) 4294967295))
+
+;; Chain 92.
+(def- c92 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshr (fxshr x 62) 16) 67818912035696880) 127))
+
+;; Chain 93.
+(def- c93 ((x i64) (y i64)) -> i64 (fxand (fxshl (fxand x 255) 16) 576460752303423488))
+
+;; Chain 94.
+(def- c94 ((x i64) (y i64)) -> i64 (fxand (fxand (fxand (fxor x x) 255) 4294967295) -1))
+
+;; Chain 95.
+(def- c95 ((x i64) (y i64)) -> i64 (fxxor (fxshl (fxand x 65535) (fxand y 7)) (fxand y 65535)))
+
+;; Chain 96.
+(def- c96 ((x i64) (y i64)) -> i64 (fxor (fxshr x 32) (fxshr (fxshl x (fxand y 7)) 65)))
+
+;; Chain 97.
+(def- c97 ((x i64) (y i64)) -> i64 (fx* (fxshl x -3) -1))
+
+;; Chain 98.
+(def- c98 ((x i64) (y i64)) -> i64 (fxshl (fx* x 91) 56))
+
+;; Chain 99.
+(def- c99 ((x i64) (y i64)) -> i64 (fxxor (fxshl (fx* x 3) 59) y))
+
+;; Chain 100.
+(def- c100 ((x i64) (y i64)) -> i64 (fxxor (fx+ (fxshl x 7) 3) y))
+
+;; Chain 101.
+(def- c101 ((x i64) (y i64)) -> i64 (fxor (fxand (fxand (fx+ (fxor x (fxshr (fx- x (fxand x 288230376151711744)) 61)) 1) -8) 7) x))
+
+;; Chain 102.
+(def- c102 ((x i64) (y i64)) -> i64 (fxor (fxand x 15) x))
+
+;; Chain 103.
+(def- c103 ((x i64) (y i64)) -> i64 (fxshr (fxshr (fxshl (fxand (fxor x (fxshl (fx+ x -4096) 58)) 1099511627775) 56) -1) 7))
+
+;; Chain 104.
+(def- c104 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxxor (fxshr x (fxand y 63)) (fxshl y 4)) 4294967295) 7))
+
+;; Chain 105.
+(def- c105 ((x i64) (y i64)) -> i64 (fxshr (fx+ (fxshr (fxxor (fxor x x) (fxshl y 2)) 64) 255) (fxand y 63)))
+
+;; Chain 106.
+(def- c106 ((x i64) (y i64)) -> i64 (fxshl (fxand (fxshl (fxand (fxor x (fx+ x 1)) -16) 64) -2) 62))
+
+;; Chain 107.
+(def- c107 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxshr x 16) -16) 127))
+
+;; Chain 108.
+(def- c108 ((x i64) (y i64)) -> i64 (fxshl (fx+ (fxshr (fxshr x 32) 7) -4096) 56))
+
+;; Chain 109.
+(def- c109 ((x i64) (y i64)) -> i64 (fxand (fxshr (fxshr (fxshr x (fxand y 63)) (fxand y 63)) 24) 255))
+
+;; Chain 110.
+(def- c110 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fxand (fxand x 4095) 384307168202282325) 0) 7))
+
+;; Chain 111.
+(def- c111 ((x i64) (y i64)) -> i64 (fxshl (fxor x (fx* x 8)) 5))
+
+;; Chain 112.
+(def- c112 ((x i64) (y i64)) -> i64 (fxor (fxor (fx+ (fx+ x -1) -4096) (fxshl (fxand x 7) 24)) (fxshl (fx- x (fxshl x 1)) 65)))
+
+;; Chain 113.
+(def- c113 ((x i64) (y i64)) -> i64 (fxshr (fxshr (fxshr (fxand x -2) (fxand y 63)) (fxand y 63)) 64))
+
+;; Chain 114.
+(def- c114 ((x i64) (y i64)) -> i64 (fxor (fxor (fxand (fxshr x 65) 0) (fxxor x (fx* y 1024))) (fxshr x 40)))
+
+;; Chain 115.
+(def- c115 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fx+ (fxshr x 64) 288230376151711744) 33) 5))
+
+;; Chain 116.
+(def- c116 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fxand (fxand (fxshl x 8) 1) -576460752303423488) -1) 40))
+
+;; Chain 117.
+(def- c117 ((x i64) (y i64)) -> i64 (fxor (fxshr (fxshl (fxshr (fxor x (fxshr x 8)) 62) 16) 8) x))
+
+;; Chain 118.
+(def- c118 ((x i64) (y i64)) -> i64 (fxshr (fx- x (fxand x -1)) (fxand y 63)))
+
+;; Chain 119.
+(def- c119 ((x i64) (y i64)) -> i64 (fxxor (fxshr x 64) (fxshr y 6)))
+
+;; Chain 120.
+(def- c120 ((x i64) (y i64)) -> i64 (fx+ (fxxor (fxshr x 62) y) -1))
+
+;; Chain 121.
+(def- c121 ((x i64) (y i64)) -> i64 (fx+ (fxor (fxshl (fxshr (fxor x x) 33) 1) (fxshr (fxxor x (fxand (fxshr y 6) 63)) 31)) 288230376151711744))
+
+;; Chain 122.
+(def- c122 ((x i64) (y i64)) -> i64 (fx+ (fxand (fxor (fxand (fxxor x (fxand (fxshl y 8) 384307168202282325)) 67818912035696880) x) 1152921504606846975) -1))
+
+;; Chain 123.
+(def- c123 ((x i64) (y i64)) -> i64 (fx* (fx+ x 3) 3))
+
+;; Chain 124.
+(def- c124 ((x i64) (y i64)) -> i64 (fxand (fxshr (fx- (fxshl (fxand x 31) 56) x) 5) 4294967295))
+
+;; Chain 125.
+(def- c125 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshl (fxand (fxand x 1) 67818912035696880) 59) -576460752303423488) 1))
+
+;; Chain 126.
+(def- c126 ((x i64) (y i64)) -> i64 (fxshl (fxshr x 127) 0))
+
+;; Chain 127.
+(def- c127 ((x i64) (y i64)) -> i64 (fx* (fxand (fxand (fxand (fxshl x 61) 63) 1) -8) 91))
+
+;; Chain 128.
+(def- c128 ((x i64) (y i64)) -> i64 (fxand (fxand (fx+ (fxand x 1023) -4096) 255) 3))
+
+;; Chain 129.
+(def- c129 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshl (fxxor x y) 59) 63) 63))
+
+;; Chain 130.
+(def- c130 ((x i64) (y i64)) -> i64 (fxor (fxor (fxand x 576460752303423487) (fxshl x (fxand y 7))) (fx* (fxshr x 31) 8)))
+
+;; Chain 131.
+(def- c131 ((x i64) (y i64)) -> i64 (fxshr (fxshl (fxxor (fxand (fxshl x 16) 576460752303423487) (fxshr (fxshr y 60) 56)) (fxand y 7)) 61))
+
+;; Chain 132.
+(def- c132 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxshl x 62) 1099511627775) 5))
+
+;; Chain 133.
+(def- c133 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fxand (fxxor x (fxand y 1152921504606846975)) 576460752303423487) 1) -64))
+
+;; Chain 134.
+(def- c134 ((x i64) (y i64)) -> i64 (fxshl (fxshl (fxshl (fx* x 91) 33) 1) 64))
+
+;; Chain 135.
+(def- c135 ((x i64) (y i64)) -> i64 (fxor (fx+ (fxand x 255) -4096) (fx* x 91)))
+
+;; Chain 136.
+(def- c136 ((x i64) (y i64)) -> i64 (fx+ (fxxor x (fxshr (fxor y y) 56)) 8))
+
+;; Chain 137.
+(def- c137 ((x i64) (y i64)) -> i64 (fxand (fxor (fx- (fxxor x y) x) x) 1152921504606846975))
+
+;; Chain 138.
+(def- c138 ((x i64) (y i64)) -> i64 (fxand (fxshr (fx* (fxand (fxxor x (fxand y -576460752303423488)) 1023) 2) 16) 1152921504606846975))
+
+;; Chain 139.
+(def- c139 ((x i64) (y i64)) -> i64 (fxand (fxxor (fxand (fx* x 2) -1152921504606846976) y) -2))
+
+;; Chain 140.
+(def- c140 ((x i64) (y i64)) -> i64 (fxand (fxshl (fxshr x 8) 58) -16))
+
+;; Chain 141.
+(def- c141 ((x i64) (y i64)) -> i64 (fxand (fxand (fxshl x 64) 384307168202282325) 576460752303423487))
+
+;; Chain 142.
+(def- c142 ((x i64) (y i64)) -> i64 (fxshr (fxand (fx* x -1) 31) (fxand y 63)))
+
+;; Chain 143.
+(def- c143 ((x i64) (y i64)) -> i64 (fxshl (fx* (fx+ x -4096) 8) (fxand y 7)))
+
+;; Chain 144.
+(def- c144 ((x i64) (y i64)) -> i64 (fxxor (fxshl (fxshl x 3) 56) (fx+ y -1)))
+
+;; Chain 145.
+(def- c145 ((x i64) (y i64)) -> i64 (fx+ (fxshl (fx* (fx* (fxshr x -1) 1024) 1024) 16) 255))
+
+;; Chain 146.
+(def- c146 ((x i64) (y i64)) -> i64 (fxshr (fxand (fx* x 91) 67818912035696880) 61))
+
+;; Chain 147.
+(def- c147 ((x i64) (y i64)) -> i64 (fxshr (fx- x x) 59))
+
+;; Chain 148.
+(def- c148 ((x i64) (y i64)) -> i64 (fxshr (fxxor x y) (fxand y 63)))
+
+;; Chain 149.
+(def- c149 ((x i64) (y i64)) -> i64 (fx- (fxshl (fxshr (fxand (fxand x -2) 1099511627775) (fxand y 63)) (fxand y 7)) x))
+
+;; Chain 150.
+(def- c150 ((x i64) (y i64)) -> i64 (fxshl (fxand x 7) 12))
+
+;; Chain 151.
+(def- c151 ((x i64) (y i64)) -> i64 (fxshl (fxshr (fxshl (fxand (fxshr x 62) 288230376151711744) 12) 127) 2))
+
+;; Chain 152.
+(def- c152 ((x i64) (y i64)) -> i64 (fxand (fxshl (fxshr (fxshl x 63) 1) 8) 15))
+
+;; Chain 153.
+(def- c153 ((x i64) (y i64)) -> i64 (fx+ (fxshl (fxshr (fxshr (fxshr x -3) 61) 16) 61) 8))
+
+;; Chain 154.
+(def- c154 ((x i64) (y i64)) -> i64 (fxand (fx+ (fxor (fxand (fxor x x) 63) (fxshl x 24)) -1) 576460752303423487))
+
+;; Chain 155.
+(def- c155 ((x i64) (y i64)) -> i64 (fxxor (fxshr (fxshr (fxshr (fxxor x (fxxor (fxshl y 47) y)) 40) 8) (fxand y 63)) (fx- y (fxshl y (fxand y 7)))))
+
+;; Chain 156.
+(def- c156 ((x i64) (y i64)) -> i64 (fx- (fxshr (fxshr (fxor x x) 56) 33) x))
+
+;; Chain 157.
+(def- c157 ((x i64) (y i64)) -> i64 (fx+ (fxand x -16) 8))
+
+;; Chain 158.
+(def- c158 ((x i64) (y i64)) -> i64 (fxxor (fxand (fxshr x (fxand y 63)) 31) (fxand (fxshl y -64) 1099511627775)))
+
+;; Chain 159.
+(def- c159 ((x i64) (y i64)) -> i64 (fxshr (fxand (fxand (fxand x 65535) -256) 384307168202282325) 5))
+
+;; Applies chain k to x and y.
+(def- apply-chain ((k i64) (x i64) (y i64)) -> i64
+  (case k
+    (0 (c0 x y))
+    (1 (c1 x y))
+    (2 (c2 x y))
+    (3 (c3 x y))
+    (4 (c4 x y))
+    (5 (c5 x y))
+    (6 (c6 x y))
+    (7 (c7 x y))
+    (8 (c8 x y))
+    (9 (c9 x y))
+    (10 (c10 x y))
+    (11 (c11 x y))
+    (12 (c12 x y))
+    (13 (c13 x y))
+    (14 (c14 x y))
+    (15 (c15 x y))
+    (16 (c16 x y))
+    (17 (c17 x y))
+    (18 (c18 x y))
+    (19 (c19 x y))
+    (20 (c20 x y))
+    (21 (c21 x y))
+    (22 (c22 x y))
+    (23 (c23 x y))
+    (24 (c24 x y))
+    (25 (c25 x y))
+    (26 (c26 x y))
+    (27 (c27 x y))
+    (28 (c28 x y))
+    (29 (c29 x y))
+    (30 (c30 x y))
+    (31 (c31 x y))
+    (32 (c32 x y))
+    (33 (c33 x y))
+    (34 (c34 x y))
+    (35 (c35 x y))
+    (36 (c36 x y))
+    (37 (c37 x y))
+    (38 (c38 x y))
+    (39 (c39 x y))
+    (40 (c40 x y))
+    (41 (c41 x y))
+    (42 (c42 x y))
+    (43 (c43 x y))
+    (44 (c44 x y))
+    (45 (c45 x y))
+    (46 (c46 x y))
+    (47 (c47 x y))
+    (48 (c48 x y))
+    (49 (c49 x y))
+    (50 (c50 x y))
+    (51 (c51 x y))
+    (52 (c52 x y))
+    (53 (c53 x y))
+    (54 (c54 x y))
+    (55 (c55 x y))
+    (56 (c56 x y))
+    (57 (c57 x y))
+    (58 (c58 x y))
+    (59 (c59 x y))
+    (60 (c60 x y))
+    (61 (c61 x y))
+    (62 (c62 x y))
+    (63 (c63 x y))
+    (64 (c64 x y))
+    (65 (c65 x y))
+    (66 (c66 x y))
+    (67 (c67 x y))
+    (68 (c68 x y))
+    (69 (c69 x y))
+    (70 (c70 x y))
+    (71 (c71 x y))
+    (72 (c72 x y))
+    (73 (c73 x y))
+    (74 (c74 x y))
+    (75 (c75 x y))
+    (76 (c76 x y))
+    (77 (c77 x y))
+    (78 (c78 x y))
+    (79 (c79 x y))
+    (80 (c80 x y))
+    (81 (c81 x y))
+    (82 (c82 x y))
+    (83 (c83 x y))
+    (84 (c84 x y))
+    (85 (c85 x y))
+    (86 (c86 x y))
+    (87 (c87 x y))
+    (88 (c88 x y))
+    (89 (c89 x y))
+    (90 (c90 x y))
+    (91 (c91 x y))
+    (92 (c92 x y))
+    (93 (c93 x y))
+    (94 (c94 x y))
+    (95 (c95 x y))
+    (96 (c96 x y))
+    (97 (c97 x y))
+    (98 (c98 x y))
+    (99 (c99 x y))
+    (100 (c100 x y))
+    (101 (c101 x y))
+    (102 (c102 x y))
+    (103 (c103 x y))
+    (104 (c104 x y))
+    (105 (c105 x y))
+    (106 (c106 x y))
+    (107 (c107 x y))
+    (108 (c108 x y))
+    (109 (c109 x y))
+    (110 (c110 x y))
+    (111 (c111 x y))
+    (112 (c112 x y))
+    (113 (c113 x y))
+    (114 (c114 x y))
+    (115 (c115 x y))
+    (116 (c116 x y))
+    (117 (c117 x y))
+    (118 (c118 x y))
+    (119 (c119 x y))
+    (120 (c120 x y))
+    (121 (c121 x y))
+    (122 (c122 x y))
+    (123 (c123 x y))
+    (124 (c124 x y))
+    (125 (c125 x y))
+    (126 (c126 x y))
+    (127 (c127 x y))
+    (128 (c128 x y))
+    (129 (c129 x y))
+    (130 (c130 x y))
+    (131 (c131 x y))
+    (132 (c132 x y))
+    (133 (c133 x y))
+    (134 (c134 x y))
+    (135 (c135 x y))
+    (136 (c136 x y))
+    (137 (c137 x y))
+    (138 (c138 x y))
+    (139 (c139 x y))
+    (140 (c140 x y))
+    (141 (c141 x y))
+    (142 (c142 x y))
+    (143 (c143 x y))
+    (144 (c144 x y))
+    (145 (c145 x y))
+    (146 (c146 x y))
+    (147 (c147 x y))
+    (148 (c148 x y))
+    (149 (c149 x y))
+    (150 (c150 x y))
+    (151 (c151 x y))
+    (152 (c152 x y))
+    (153 (c153 x y))
+    (154 (c154 x y))
+    (155 (c155 x y))
+    (156 (c156 x y))
+    (157 (c157 x y))
+    (158 (c158 x y))
+    (159 (c159 x y))
+    (else 0)))
+
+;; Mixes one result into the running checksum (wrapping 61-bit fixnum arithmetic).
+(def- mix ((acc i64) (r i64)) -> i64
+  (fxxor (fx* acc 1000003) (fx+ r (fxshr acc 17))))
+
+;; Folds every chain over every (x, y) input pair from the list.
+(def- run-xs ((k i64) (xs (list i64)) (ys (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (run-xs k (cdr xs) ys (run-ys k (car xs) ys acc))))
+
+;; Folds chain k at x over every y.
+(def- run-ys ((k i64) (x i64) (ys (list i64)) (acc i64)) -> i64
+  (if (null ys) acc (run-ys k x (cdr ys) (mix acc (apply-chain k x (car ys))))))
+
+;; Folds every chain index from k to n.
+(def- run-ks ((k i64) (n i64) (xs (list i64)) (ys (list i64)) (acc i64)) -> i64
+  (if (fx>= k n) acc (run-ks (fx+ k 1) n xs ys (run-xs k xs ys acc))))
+
+;; The input words.
+(def- inputs () -> (list i64)
+  (list 0 1 -1 7 8 -8 -9 255 256 4095 4096 -4096 65535 2147483647 2147483648 -2147483648 4294967301 576460752303423488 -576460752303423488 1152921504606846975 -1152921504606846976 5124095576030430 -71737338064426034 1234567890123 -987654321987 547599908735 60 406913472214181285))
+
+;; Entry: chain count, input count and checksum.
+(def main () -> str
+  (let ((xs (inputs)))
+    (cat "chains=160 inputs=28 ck=" (str (run-ks 0 160 xs (list 0 5 63 -1 1152921504606846975) 1)))))

@@ -908,10 +908,20 @@ pub fn xa_air_l_emit_0(op: Val, args: Val, st: Val) -> Val {
     xa_air_l_emit_inst(xa_air_mk_inst(None, op, args, None, None, None), st)
 }
 
-/// Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact.
+/// Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact and
+/// `(attr slen N)`, its byte length, which constant-table bounds-check folding (xa-air-opt-kb-fn) reads.
 pub fn xa_air_l_emit_str_const(s: Val, st: Val) -> Val {
     let dr = xa_air_l_intern_data("str_", "string", concat("S:", s), s, st);
-    xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "string"]], tail(dr))
+    let vr = xa_air_l_fresh_val_loop("v", xa_air_l_st_vid(tail(dr)), xa_air_l_st_used(tail(dr)));
+    let ins = xa_air_mk_inst(
+        vec![vec![head(vr), "val"]],
+        "h.const",
+        vec![vec![sym("imm-data"), head(dr)]],
+        vec![vec!["kind", "string"]],
+        None,
+        vec![vec!["slen", s.len()]]
+    );
+    cons(head(vr), xa_air_l_st_set_vid_inst(tail(dr), tail(vr), ins))
 }
 
 /// Emit an `h.const` producing the immediate `nil` value.

@@ -5107,9 +5107,10 @@ func xaAirOptLFn(fn0 any) any {
 	return xaAirOptLicmFn(xaAirOptLFnCore(fn0))
 }
 
-// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion.
+// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
+// (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
 func xaAirOptLFnCore(fn0 any) any {
-	fn := xaAirOptLKindGuardFold(fn0)
+	fn := xaAirOptKbFn(xaAirOptLKindGuardFold(fn0))
 	blocks0 := xaAirFnBlocks(fn)
 	valtbl0 := xaAirFnValtbl(fn)
 	blkidx0 := xaAirFnBlkidx(fn)

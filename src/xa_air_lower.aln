@@ -471,10 +471,14 @@
 (def xa-air-l-emit-0 (op args st)
   (xa-air-l-emit-inst (xa-air-mk-inst nil op args nil nil nil) st))
 
-;; Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact.
+;; Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact and
+;; `(attr slen N)`, its byte length, which constant-table bounds-check folding (xa-air-opt-kb-fn) reads.
 (def xa-air-l-emit-str-const (s st)
-  (let ((dr (xa-air-l-intern-data "str_" "string" (cat "S:" s) s st)))
-    (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "string")) (cdr dr))))
+  (let* ((dr (xa-air-l-intern-data "str_" "string" (cat "S:" s) s st))
+         (vr (xa-air-l-fresh-val-loop "v" (xa-air-l-st-vid (cdr dr)) (xa-air-l-st-used (cdr dr))))
+         (ins (xa-air-mk-inst (list (list (car vr) "val")) "h.const" (list (list 'imm-data (car dr)))
+                (list (list "kind" "string")) nil (list (list "slen" (len s))))))
+    (cons (car vr) (xa-air-l-st-set-vid-inst (cdr dr) (cdr vr) ins))))
 
 ;; Emit an `h.const` producing the immediate `nil` value.
 (def xa-air-l-emit-nil (st)

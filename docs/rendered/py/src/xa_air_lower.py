@@ -829,10 +829,20 @@ def xa_air_l_emit_mv(pfx, n, op, args, attrs, st):
 def xa_air_l_emit_0(op, args, st):
     return xa_air_l_emit_inst(xa_air_mk_inst(None, op, args, None, None, None), st)
 
-# Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact.
+# Intern a string literal in module data and emit an `h.const` referencing its label with `(kind string)` fact and
+# `(attr slen N)`, its byte length, which constant-table bounds-check folding (xa-air-opt-kb-fn) reads.
 def xa_air_l_emit_str_const(s, st):
     dr = xa_air_l_intern_data("str_", "string", ("S:" + s), s, st)
-    return xa_air_l_emit1_facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "string"]], tail(dr))
+    vr = xa_air_l_fresh_val_loop("v", xa_air_l_st_vid(tail(dr)), xa_air_l_st_used(tail(dr)))
+    ins = xa_air_mk_inst(
+        [[head(vr), "val"]],
+        "h.const",
+        [[sym("imm-data"), head(dr)]],
+        [["kind", "string"]],
+        None,
+        [["slen", al_len(s)]]
+    )
+    return cons(head(vr), xa_air_l_st_set_vid_inst(tail(dr), tail(vr), ins))
 
 # Emit an `h.const` producing the immediate `nil` value.
 def xa_air_l_emit_nil(st):
