@@ -1754,14 +1754,16 @@ func xavAmirRtArityAcr(nm string) int64 {
 	} else if alTruthy(stringEqAt(nm, 7, "udp_")) {
 		if alEqual(nm, "rt_acr_udp_close") {
 			return 1
-		} else if alEqual(nm, "rt_acr_udp_bind") {
+		} else if (alEqual(nm, "rt_acr_udp_bind") || alEqual(nm, "rt_acr_udp_set_gro")) {
 			return 2
-		} else if alEqual(nm, "rt_acr_udp_recv_from") {
+		} else if (alEqual(nm, "rt_acr_udp_recv_from") || alEqual(nm, "rt_acr_udp_recv_gro")) {
 			return 3
-		} else if alEqual(nm, "rt_acr_udp_recv_batch") {
+		} else if (alEqual(nm, "rt_acr_udp_recv_batch") || alEqual(nm, "rt_acr_udp_gro_split")) {
 			return 4
 		} else if (alEqual(nm, "rt_acr_udp_send_batch") || alEqual(nm, "rt_acr_udp_send_to")) {
 			return 5
+		} else if alEqual(nm, "rt_acr_udp_send_gso") {
+			return 6
 		} else {
 			return -1
 		}

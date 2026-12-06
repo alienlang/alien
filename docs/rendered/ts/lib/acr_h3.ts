@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 10 structs | 28 effectful]
+// [Alien pure view (ts) | 130 fns, 12 structs | 43 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -69,489 +69,39 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 import * as q from "./acr_quic";
 
-export namespace acr_h3 {
-  // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+import * as qp from "./acr_h3_qpack";
 
-  /** Emit the continuation bytes of a prefix integer, 7 bits at a time. */
-  // local
-  function qintTail(v: bigint, acc: readonly string[]): string {
-    if ((v < 128n)) {
-      return bytesConcat(reverse(cons(bytesByte(v), acc)));
-    } else {
-      return qintTail((v >> 7n), cons(bytesByte((128n | (v & 127n))), acc));
-    }
-  }
+export namespace acr_h3 {
+  // export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-request, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
   /** Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte. */
   export function qpackEncodeInt(flags: bigint, n: bigint, v: bigint): string {
-    const maxp = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
-    if ((v < maxp)) {
-      return bytesByte((flags | v));
-    } else {
-      return (bytesByte((flags | maxp)) + qintTail(al_wrap((v - maxp)), null));
-    }
-  }
-
-  /** Largest prefix integer accepted (2^53 - 1), far below the fixnum range so sums never wrap. */
-  // local
-  function qintMax(): bigint {
-    return 9007199254740991n;
-  }
-
-  /**
-   * Fold continuation bytes, rejecting a shift beyond 49 bits and any value above qint-max, so a
-   * hostile encoding can never wrap into a negative index or length.
-   */
-  // local
-  function qintLoop(s: string, off: bigint, acc: bigint, shift: bigint): [bigint, bigint] | null {
-    if (((off >= al_len(s)) || (shift > 49n))) {
-      return null;
-    } else if ((al_at(s, off) < 128n)) {
-      const v = al_wrap((acc + al_wrap((al_at(s, off) << (shift & 63n)))));
-      if (((v < 0n) || (v > qintMax()))) {
-        return null;
-      } else {
-        return cons(v, al_wrap((off + 1n)));
-      }
-    } else {
-      return qintLoop(s, al_wrap((off + 1n)), al_wrap((acc + al_wrap(((al_at(s, off) & 127n) << (shift & 63n))))), al_wrap((shift + 7n)));
-    }
+    return qp.qpackEncodeInt(flags, n, v);
   }
 
   /** Decode an n-bit prefix integer at off as (value . next-offset), or nil when truncated/oversized. */
   export function qpackDecodeInt(s: string, off: bigint, n: bigint): [bigint, bigint] | null {
-    if (((off < 0n) || (off >= al_len(s)) || (n < 1n) || (n > 8n))) {
-      return null;
-    } else {
-      const maxp = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
-      const v = (al_at(s, off) & maxp);
-      if ((v < maxp)) {
-        return cons(v, al_wrap((off + 1n)));
-      } else {
-        return qintLoop(s, al_wrap((off + 1n)), maxp, 0n);
-      }
-    }
+    return qp.qpackDecodeInt(s, off, n);
   }
 
-  /** Encode a raw (non-Huffman) string literal with an n-bit length prefix under flags. */
-  // local
-  function qstr(flags: bigint, n: bigint, s: string): string {
-    return (qpackEncodeInt(flags, n, al_len(s)) + s);
-  }
-
-  /** Decode a string literal whose H bit is bit n of the first byte; Huffman strings are rejected. */
-  // local
-  function qstrDec(s: string, off: bigint, n: bigint): [string, bigint] | null {
-    if (((off >= al_len(s)) ||
-      ((al_at(s, off) & al_wrap((1n << (n & 63n)))) === al_wrap((1n << (n & 63n)))))) {
-      return null;
-    } else {
-      const r = qpackDecodeInt(s, off, n);
-      if (((r === null) || (head(r) < 0n) || (al_wrap((tail(r) + head(r))) > al_len(s)))) {
-        return null;
-      } else {
-        return cons(al_sub(s, tail(r), al_wrap((tail(r) + head(r)))), al_wrap((tail(r) + head(r))));
-      }
-    }
-  }
-
-  /** Static table names, indexed 0..98. */
-  // local
-  function stNames(): readonly string[] {
-    return [
-      ":authority",
-      ":path",
-      "age",
-      "content-disposition",
-      "content-length",
-      "cookie",
-      "date",
-      "etag",
-      "if-modified-since",
-      "if-none-match",
-      "last-modified",
-      "link",
-      "location",
-      "referer",
-      "set-cookie",
-      ":method",
-      ":method",
-      ":method",
-      ":method",
-      ":method",
-      ":method",
-      ":method",
-      ":scheme",
-      ":scheme",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      "accept",
-      "accept",
-      "accept-encoding",
-      "accept-ranges",
-      "access-control-allow-headers",
-      "access-control-allow-headers",
-      "access-control-allow-origin",
-      "cache-control",
-      "cache-control",
-      "cache-control",
-      "cache-control",
-      "cache-control",
-      "cache-control",
-      "content-encoding",
-      "content-encoding",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "content-type",
-      "range",
-      "strict-transport-security",
-      "strict-transport-security",
-      "strict-transport-security",
-      "vary",
-      "vary",
-      "x-content-type-options",
-      "x-xss-protection",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      ":status",
-      "accept-language",
-      "access-control-allow-credentials",
-      "access-control-allow-credentials",
-      "access-control-allow-headers",
-      "access-control-allow-methods",
-      "access-control-allow-methods",
-      "access-control-allow-methods",
-      "access-control-expose-headers",
-      "access-control-request-headers",
-      "access-control-request-method",
-      "access-control-request-method",
-      "alt-svc",
-      "authorization",
-      "content-security-policy",
-      "early-data",
-      "expect-ct",
-      "forwarded",
-      "if-range",
-      "origin",
-      "purpose",
-      "server",
-      "timing-allow-origin",
-      "upgrade-insecure-requests",
-      "user-agent",
-      "x-forwarded-for",
-      "x-frame-options",
-      "x-frame-options"
-    ];
-  }
-
-  /** Static table values, indexed 0..98. */
-  // local
-  function stValues(): readonly string[] {
-    return [
-      "",
-      "/",
-      "0",
-      "",
-      "0",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "CONNECT",
-      "DELETE",
-      "GET",
-      "HEAD",
-      "OPTIONS",
-      "POST",
-      "PUT",
-      "http",
-      "https",
-      "103",
-      "200",
-      "304",
-      "404",
-      "503",
-      "*/*",
-      "application/dns-message",
-      "gzip, deflate, br",
-      "bytes",
-      "cache-control",
-      "content-type",
-      "*",
-      "max-age=0",
-      "max-age=2592000",
-      "max-age=604800",
-      "no-cache",
-      "no-store",
-      "public, max-age=31536000",
-      "br",
-      "gzip",
-      "application/dns-message",
-      "application/javascript",
-      "application/json",
-      "application/x-www-form-urlencoded",
-      "image/gif",
-      "image/jpeg",
-      "image/png",
-      "text/css",
-      "text/html; charset=utf-8",
-      "text/plain",
-      "text/plain;charset=utf-8",
-      "bytes=0-",
-      "max-age=31536000",
-      "max-age=31536000; includesubdomains",
-      "max-age=31536000; includesubdomains; preload",
-      "accept-encoding",
-      "origin",
-      "nosniff",
-      "1; mode=block",
-      "100",
-      "204",
-      "206",
-      "302",
-      "400",
-      "403",
-      "421",
-      "425",
-      "500",
-      "",
-      "FALSE",
-      "TRUE",
-      "*",
-      "get",
-      "get, post, options",
-      "options",
-      "content-length",
-      "content-type",
-      "get",
-      "post",
-      "clear",
-      "",
-      "script-src 'none'; object-src 'none'; base-uri 'none'",
-      "1",
-      "",
-      "",
-      "",
-      "",
-      "prefetch",
-      "",
-      "*",
-      "1",
-      "",
-      "",
-      "deny",
-      "sameorigin"
-    ];
-  }
-
-  /** Number of static table entries. */
+  /** Number of static table entries (99). */
   export function qpackStaticCount(): bigint {
-    return 99n;
+    return qp.qpackStaticCount();
   }
 
   /** Static table entry i as (name . value); i must be 0..98. */
   export function qpackStaticEntry(i: bigint): [string, string] {
-    return cons(al_at(stNames(), i), al_at(stValues(), i));
+    return qp.qpackStaticEntry(i);
   }
 
-  /** Index of the first entry matching name (and value when want-value), or -1. */
-  // local
-  function stFind(ns: readonly string[], vs: readonly string[], name: string, value: string, wantValue: boolean, i: bigint): bigint {
-    if ((i >= 99n)) {
-      return -1n;
-    } else if ((al_equal(al_at(ns, i), name) && ((!al_truthy(wantValue)) || al_equal(al_at(vs, i), value)))) {
-      return i;
-    } else {
-      return stFind(ns, vs, name, value, wantValue, al_wrap((i + 1n)));
-    }
-  }
-
-  /** Fast-path static QPACK encoding for the common HTTP/3 pseudo-headers, returning "" on miss. */
-  // local
-  function encFieldFast(name: string, value: string): string {
-    if ((al_equal(name, ":method") && al_equal(value, "GET"))) {
-      return bytesByte(209n);
-    } else if ((al_equal(name, ":method") && al_equal(value, "POST"))) {
-      return bytesByte(212n);
-    } else if ((al_equal(name, ":scheme") && al_equal(value, "https"))) {
-      return bytesByte(215n);
-    } else if ((al_equal(name, ":status") && al_equal(value, "200"))) {
-      return bytesByte(217n);
-    } else if ((al_equal(name, ":path") && al_equal(value, "/"))) {
-      return bytesByte(193n);
-    } else if (al_equal(name, ":path")) {
-      return (bytesByte(81n) + qstr(0n, 7n, value));
-    } else if ((al_equal(name, ":authority") && (al_len(value) > 0n))) {
-      return (bytesByte(80n) + qstr(0n, 7n, value));
-    } else {
-      return "";
-    }
-  }
-
-  /**
-   * Encode one field line: indexed (static) when exact, else literal with static name reference,
-   * else literal with literal name; values are never Huffman coded and N (never-index) stays clear.
-   */
-  // local
-  function encField(ns: readonly string[], vs: readonly string[], name: string, value: string): string {
-    const fast = encFieldFast(name, value);
-    if ((al_len(fast) > 0n)) {
-      return fast;
-    } else {
-      const exact = stFind(ns, vs, name, value, true, 0n);
-      if ((exact >= 0n)) {
-        return qpackEncodeInt(192n, 6n, exact);
-      } else {
-        const ni = stFind(ns, vs, name, "", null, 0n);
-        if ((ni >= 0n)) {
-          return (qpackEncodeInt(80n, 4n, ni) + qstr(0n, 7n, value));
-        } else {
-          return (qstr(32n, 3n, name) + qstr(0n, 7n, value));
-        }
-      }
-    }
-  }
-
-  /** Encode field lines in order. */
-  // local
-  function encFields(ns: readonly string[], vs: readonly string[], fs: readonly [string, string][], acc: readonly string[]): string {
-    if ((fs === null)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      return encFields(ns, vs, tail(fs), cons(encField(ns, vs, head(fs)[0], head(fs)[1]), acc));
-    }
-  }
-
-  /** Encode a field section: zero Required Insert Count and Delta Base prefix, then the field lines. */
+  /** Encode a static-only field section (Required Insert Count = 0, Delta Base = 0). */
   export function qpackEncodeFieldSection(fields: readonly [string, string][]): string {
-    return (bytesByte(0n) + bytesByte(0n) + encFields(stNames(), stValues(), fields, null));
+    return qp.qpackEncodeFieldSectionStatic(fields);
   }
 
-  /**
-   * Decode one field line at off as ((name . value) . next), or nil for dynamic references or errors; the
-   * never-index N bit (0x20 of a name reference, 0x10 of a literal name) is accepted either way.
-   */
-  // local
-  function decField(ns: readonly string[], vs: readonly string[], s: string, off: bigint): [[string, string], bigint] | null {
-    const b = al_at(s, off);
-    if (((b & 192n) === 192n)) {
-      const r = qpackDecodeInt(s, off, 6n);
-      if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-        return null;
-      } else {
-        return cons(cons(al_at(ns, head(r)), al_at(vs, head(r))), tail(r));
-      }
-    } else if (((b & 208n) === 80n)) {
-      const r = qpackDecodeInt(s, off, 4n);
-      if (((r === null) || (head(r) < 0n) || (head(r) >= 99n))) {
-        return null;
-      } else {
-        const v = qstrDec(s, tail(r), 7n);
-        if ((v === null)) {
-          return null;
-        } else {
-          return cons(cons(al_at(ns, head(r)), head(v)), tail(v));
-        }
-      }
-    } else if (((b & 224n) === 32n)) {
-      const nm = qstrDec(s, off, 3n);
-      if ((nm === null)) {
-        return null;
-      } else {
-        const v = qstrDec(s, tail(nm), 7n);
-        if ((v === null)) {
-          return null;
-        } else {
-          return cons(cons(head(nm), head(v)), tail(v));
-        }
-      }
-    } else {
-      return null;
-    }
-  }
-
-  /**
-   * Advertised SETTINGS_MAX_FIELD_SECTION_SIZE: the most uncompressed field section bytes accepted,
-   * counted as name + value + 32 per field line (RFC 9114 Section 4.2.2).
-   */
-  // local
-  function maxFieldSectionSize(): bigint {
-    return 65536n;
-  }
-
-  /** Most field lines accepted in one field section. */
-  // local
-  function maxFieldLines(): bigint {
-    return 1024n;
-  }
-
-  /**
-   * Decode field lines until the end of the section, failing as soon as the decoded size (size so far)
-   * or the line count passes its limit, so a small encoded block cannot expand without bound.
-   */
-  // local
-  function decFields(ns: readonly string[], vs: readonly string[], s: string, off: bigint, size: bigint, n: bigint, acc: readonly [string, string][]): readonly [string, string][] | null {
-    if ((off >= al_len(s))) {
-      return reverse(acc);
-    } else {
-      const r = decField(ns, vs, s, off);
-      if ((r === null)) {
-        return null;
-      } else {
-        const sz = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(head(r))) + al_len(tail(head(r)))))))));
-        if (((sz > maxFieldSectionSize()) || (n >= maxFieldLines()))) {
-          return null;
-        } else {
-          return decFields(ns, vs, s, tail(r), sz, al_wrap((n + 1n)), cons(head(r), acc));
-        }
-      }
-    }
-  }
-
-  /**
-   * Decode a field section; a nonzero Required Insert Count (dynamic table use) is rejected, as is a
-   * Sign bit of 1, whose Base would be negative (RFC 9204 Section 4.5.1.2); any Delta Base with Sign 0 is
-   * allowed since the section references no dynamic entry. Sections larger than the advertised
-   * field section size are rejected, and an empty section decodes to the empty list.
-   */
+  /** Decode a static-only field section (rejecting dynamic references and Huffman literals). */
   export function qpackDecodeFieldSection(s: string): readonly [string, string][] | null {
-    const ric = qpackDecodeInt(s, 0n, 8n);
-    if (((ric === null) ||
-      (!(head(ric) === 0n)) ||
-      (tail(ric) >= al_len(s)) ||
-      ((al_at(s, tail(ric)) & 128n) === 128n))) {
-      return null;
-    } else {
-      const base = qpackDecodeInt(s, tail(ric), 7n);
-      if ((base === null)) {
-        return null;
-      } else {
-        return decFields(stNames(), stValues(), s, tail(base), 0n, 0n, null);
-      }
-    }
+    return qp.qpackDecodeFieldSectionStatic(s);
   }
 
   /** Value of the first field named name, or "". */
@@ -638,18 +188,23 @@ export namespace acr_h3 {
     return (vlq(p[0]) + vlq(al_len(p[1])) + p[1]);
   }
 
-  /** Concatenated wire encoding of several frames. */
-  export function h3EncodeFrames(fs: readonly H3Frame[]): string {
-    return bytesConcat(h3EncList(fs, null));
-  }
-
-  /** Encode frames into an ordered chunk list. */
+  /** Append type varint, length varint, and payload of each frame into a single reversed chunk list. */
   // local
-  function h3EncList(fs: readonly H3Frame[], acc: readonly string[]): readonly string[] {
+  function h3EncParts(fs: readonly H3Frame[], acc: readonly string[]): readonly string[] {
     if ((fs === null)) {
       return reverse(acc);
     } else {
-      return h3EncList(tail(fs), cons(h3EncodeFrame(head(fs)), acc));
+      const p = frameParts(head(fs));
+      return h3EncParts(tail(fs), cons(p[1], cons(vlq(al_len(p[1])), cons(vlq(p[0]), acc))));
+    }
+  }
+
+  /** Concatenated wire encoding of several frames in a single bytes-concat allocation. */
+  export function h3EncodeFrames(fs: readonly H3Frame[]): string {
+    if ((fs === null)) {
+      return "";
+    } else {
+      return bytesConcat(h3EncParts(fs, null));
     }
   }
 
@@ -838,17 +393,27 @@ export namespace acr_h3 {
    * Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
    * actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
    */
-  export type H3Ctl = { _tag: "H3Stop"; reply: Pid<H3Ack>; tag: bigint } | { _tag: "H3GoawaySeen"; id: bigint } | { _tag: "H3Query"; reply: Pid<H3Ack>; tag: bigint } | { _tag: "H3Polling"; reply: Pid<H3Ack>; tag: bigint } | { _tag: "H3Claim"; reply: Pid<H3Ack>; tag: bigint; ty: bigint } | { _tag: "H3Charge"; reply: Pid<H3Ack>; tag: bigint; n: bigint };
+  export type H3Ctl = { _tag: "H3Stop"; reply: Pid<H3Ack>; tag: bigint } | { _tag: "H3GoawaySeen"; id: bigint } | { _tag: "H3PeerSettings"; qcap: bigint; qblocked: bigint } | { _tag: "H3QpackEncBytes"; data: string } | { _tag: "H3QpackDecBytes"; data: string } | { _tag: "H3QpackEncReq"; reply: Pid<H3Ack>; tag: bigint; sid: bigint; fields: readonly [string, string][] } | { _tag: "H3QpackDecReq"; reply: Pid<H3Ack>; tag: bigint; sid: bigint; blk: string } | { _tag: "H3QpackCancel"; sid: bigint } | { _tag: "H3QpackStats"; reply: Pid<H3Ack>; tag: bigint } | { _tag: "H3Query"; reply: Pid<H3Ack>; tag: bigint } | { _tag: "H3Polling"; reply: Pid<H3Ack>; tag: bigint } | { _tag: "H3Claim"; reply: Pid<H3Ack>; tag: bigint; ty: bigint } | { _tag: "H3Charge"; reply: Pid<H3Ack>; tag: bigint; n: bigint };
   export function H3Stop(reply: Pid<H3Ack>, tag: bigint): H3Ctl { return { _tag: "H3Stop", reply, tag }; }
   export function H3GoawaySeen(id: bigint): H3Ctl { return { _tag: "H3GoawaySeen", id }; }
+  export function H3PeerSettings(qcap: bigint, qblocked: bigint): H3Ctl { return { _tag: "H3PeerSettings", qcap, qblocked }; }
+  export function H3QpackEncBytes(data: string): H3Ctl { return { _tag: "H3QpackEncBytes", data }; }
+  export function H3QpackDecBytes(data: string): H3Ctl { return { _tag: "H3QpackDecBytes", data }; }
+  export function H3QpackEncReq(reply: Pid<H3Ack>, tag: bigint, sid: bigint, fields: readonly [string, string][]): H3Ctl { return { _tag: "H3QpackEncReq", reply, tag, sid, fields }; }
+  export function H3QpackDecReq(reply: Pid<H3Ack>, tag: bigint, sid: bigint, blk: string): H3Ctl { return { _tag: "H3QpackDecReq", reply, tag, sid, blk }; }
+  export function H3QpackCancel(sid: bigint): H3Ctl { return { _tag: "H3QpackCancel", sid }; }
+  export function H3QpackStats(reply: Pid<H3Ack>, tag: bigint): H3Ctl { return { _tag: "H3QpackStats", reply, tag }; }
   export function H3Query(reply: Pid<H3Ack>, tag: bigint): H3Ctl { return { _tag: "H3Query", reply, tag }; }
   export function H3Polling(reply: Pid<H3Ack>, tag: bigint): H3Ctl { return { _tag: "H3Polling", reply, tag }; }
   export function H3Claim(reply: Pid<H3Ack>, tag: bigint, ty: bigint): H3Ctl { return { _tag: "H3Claim", reply, tag, ty }; }
   export function H3Charge(reply: Pid<H3Ack>, tag: bigint, n: bigint): H3Ctl { return { _tag: "H3Charge", reply, tag, n }; }
 
-  /** Replies to H3Stop, H3Query, H3Polling, H3Claim and a positive H3Charge (1 granted, 0 refused). */
-  export type H3Ack = { _tag: "H3Ok"; tag: bigint; v: bigint };
+  /** Replies to H3Ctl RPCs. */
+  export type H3Ack = { _tag: "H3Ok"; tag: bigint; v: bigint } | { _tag: "H3EncReply"; tag: bigint; blk: string } | { _tag: "H3DecReply"; tag: bigint; fields: readonly [string, string][] | null; err: bigint } | { _tag: "H3Pair"; tag: bigint; a: bigint; b: bigint };
   export function H3Ok(tag: bigint, v: bigint): H3Ack { return { _tag: "H3Ok", tag, v }; }
+  export function H3EncReply(tag: bigint, blk: string): H3Ack { return { _tag: "H3EncReply", tag, blk }; }
+  export function H3DecReply(tag: bigint, fields: readonly [string, string][] | null, err: bigint): H3Ack { return { _tag: "H3DecReply", tag, fields, err }; }
+  export function H3Pair(tag: bigint, a: bigint, b: bigint): H3Ack { return { _tag: "H3Pair", tag, a, b }; }
 
   /** Running HTTP/3 server handle. */
   export interface H3Server {
@@ -857,24 +422,25 @@ export namespace acr_h3 {
     readonly port: bigint;
   }
 
-  /** Connected HTTP/3 client handle: QUIC connection, control stream id and helper actor. */
+  /** Connected HTTP/3 client handle: QUIC connection, control stream id, helper actor, authority, and QPACK flag. */
   export interface H3Client {
     readonly conn: q.Quicconn;
     readonly ctlSid: bigint;
     readonly ctl: Pid<H3Ctl>;
     readonly host: string;
+    readonly qpack: boolean;
   }
 
-  /** Our SETTINGS: no dynamic table, no blocked streams, 64 KiB field sections, plus one grease pair. */
+  /** Our SETTINGS: QPACK table capacity & blocked stream cap, 64 KiB field sections, plus one grease pair. */
   // local
-  function ourSettings(): H3Frame {
-    return H3Settings([cons(1n, 0n), cons(7n, 0n), cons(6n, 65536n), cons(64n, 7n)]);
+  function ourSettings(qcap: bigint, qblocked: bigint): H3Frame {
+    return H3Settings([cons(1n, qcap), cons(7n, qblocked), cons(6n, 65536n), cons(64n, 7n)]);
   }
 
   /** Control stream preface: stream type 0x00, SETTINGS, then a reserved frame receivers must skip. */
   // local
-  function controlPreface(): string {
-    return (bytesByte(0n) + h3EncodeFrame(ourSettings()) + h3EncodeFrame(H3Unknown(33n, "grease")));
+  function controlPreface(qcap: bigint, qblocked: bigint): string {
+    return (bytesByte(0n) + h3EncodeFrame(ourSettings(qcap, qblocked)) + h3EncodeFrame(H3Unknown(33n, "grease")));
   }
 
   /** Lowercase ASCII header names (RFC 9114 Section 4.2 requires lowercase field names). */
@@ -1292,7 +858,13 @@ export namespace acr_h3 {
   // local
   function dataBody(fs: readonly H3Frame[], acc: readonly string[], trailers: boolean): string | null {
     if ((fs === null)) {
-      return bytesConcat(reverse(acc));
+      if ((acc === null)) {
+        return "";
+      } else if ((tail(acc) === null)) {
+        return head(acc);
+      } else {
+        return bytesConcat(reverse(acc));
+      }
     } else {
       const __xar_m = head(fs);
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3Data")) {
@@ -1332,14 +904,41 @@ export namespace acr_h3 {
     }
   }
 
-  /** Split DATA bodies into frames of at most 16 KiB. */
+  /** Split DATA bodies into frames of at most 16 KiB (zero-copy fast path for <= 16 KiB). */
   // local
   function dataFrames(body: string, off: bigint, acc: readonly H3Frame[]): readonly H3Frame[] {
-    if ((off >= al_len(body))) {
+    if (((off === 0n) && (al_len(body) === 0n))) {
+      return null;
+    } else if (((off === 0n) && (al_len(body) <= 16384n))) {
+      return [H3Data(body)];
+    } else if ((off >= al_len(body))) {
       return reverse(acc);
     } else {
       const e = ((al_wrap((off + 16384n)) < al_len(body)) ? al_wrap((off + 16384n)) : al_len(body));
       return dataFrames(body, e, cons(H3Data(al_sub(body, off, e)), acc));
+    }
+  }
+
+  /** Build an H3Request from already-decoded header fields and remaining frames, or nil when malformed. */
+  // local
+  function buildRequest(fields: readonly [string, string][] | null, rest: readonly H3Frame[]): H3Request | null {
+    if ((fields === null)) {
+      return null;
+    } else {
+      const body = dataBody(rest, null, null);
+      if (((body === null) ||
+        (!al_truthy(requestFieldsOk(fields))) ||
+        (!(al_truthy(lengthOk(fields, al_len(body), true)))))) {
+        return null;
+      } else {
+        return makeH3request(
+          h3HeaderGet(fields, ":method"),
+          h3HeaderGet(fields, ":path"),
+          h3HeaderGet(fields, ":authority"),
+          regularFields(fields, null),
+          body
+        );
+      }
     }
   }
 
@@ -1356,22 +955,7 @@ export namespace acr_h3 {
         const __xar_m = head(fs);
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3Headers")) {
           const blk = __xar_m.block;
-          const fields = qpackDecodeFieldSection(blk);
-          const body = dataBody(tail(fs), null, null);
-          if (((fields === null) ||
-            (body === null) ||
-            (!al_truthy(requestFieldsOk(fields))) ||
-            (!(al_truthy(lengthOk(fields, al_len(body), true)))))) {
-            return null;
-          } else {
-            return makeH3request(
-              h3HeaderGet(fields, ":method"),
-              h3HeaderGet(fields, ":path"),
-              h3HeaderGet(fields, ":authority"),
-              regularFields(fields, null),
-              body
-            );
-          }
+          return buildRequest(qpackDecodeFieldSection(blk), tail(fs));
         }
         return null;
       }
@@ -1521,25 +1105,39 @@ export namespace acr_h3 {
     }
   }
 
-  /**
-   * Wire form of a response: HEADERS (with :status and content-length) and DATA frames; 204 and 304
-   * responses carry neither content-length nor DATA (RFC 9110 Sections 8.6, 15.3.5, 15.4.5) and HEAD
-   * responses keep content-length without DATA.
-   */
+  /** Response header fields for r. */
   // local
-  function responseWire(r: H3Response, head_2: boolean): string {
+  function responseFields(r: H3Response): readonly [string, string][] {
     const body = h3responseBody(r);
     const st = h3responseStatus(r);
     const bare = (al_bool((st === 204n)) || al_bool((st === 304n)));
-    const fields = append(
-      [cons(":status", al_str(st))],
-      userHeaders(lowerHeaders(h3responseHeaders(r), null), null),
-      (al_truthy(bare) ? null : [cons("content-length", al_str(al_len(body)))])
-    );
+    const uhs = h3responseHeaders(r);
+    const cl = (al_truthy(bare) ? null : [cons("content-length", al_str(al_len(body)))]);
+    if ((uhs === null)) {
+      return cons(cons(":status", al_str(st)), cl);
+    } else {
+      return append([cons(":status", al_str(st))], userHeaders(lowerHeaders(uhs, null), null), cl);
+    }
+  }
+
+  /** Wire form of a response using a pre-encoded QPACK header block blk. */
+  // local
+  function responseWireBlk(r: H3Response, head_2: boolean, blk: string): string {
+    const st = h3responseStatus(r);
     return h3EncodeFrames(cons(
-      H3Headers(qpackEncodeFieldSection(fields)),
-      ((al_truthy(head_2) || al_truthy(bare)) ? null : dataFrames(body, 0n, null))
+      H3Headers(blk),
+      (
+        (al_truthy(head_2) || (st === 204n) || (st === 304n))
+          ? null
+          : dataFrames(h3responseBody(r), 0n, null)
+      )
     ));
+  }
+
+  /** Wire form of a response using static-only QPACK encoding. */
+  // local
+  function responseWire(r: H3Response, head_2: boolean): string {
+    return responseWireBlk(r, head_2, qpackEncodeFieldSection(responseFields(r)));
   }
 
   /**
@@ -1606,16 +1204,30 @@ export namespace acr_h3 {
     }
   }
 
+  /** Look up setting identifier k in decoded SETTINGS pairs, returning defval when absent. */
+  // local
+  function settingVal(ps: readonly [bigint, bigint][], k: bigint, defval: bigint): bigint {
+    if ((ps === null)) {
+      return defval;
+    } else if ((head(ps)[0] === k)) {
+      return head(ps)[1];
+    } else {
+      return settingVal(tail(ps), k, defval);
+    }
+  }
+
   /**
    * Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
-   * means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag), and any code >= 256
-   * is the H3 error to close the connection with.
+   * means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
+   * and any code >= 256 is the H3 error to close the connection with.
    */
   export interface H3CtlStep {
     readonly code: bigint;
     readonly next: bigint;
     readonly goaway: bigint;
     readonly settings: boolean;
+    readonly qcap: bigint;
+    readonly qblk: bigint;
   }
 
   /** Largest control stream buffer kept while waiting for a frame to complete (64 KiB). */
@@ -1654,74 +1266,69 @@ export namespace acr_h3 {
     return withVlqPair(t1(l1), buf, 0n, ((l1 === null) ? -1n : head(l1)));
   }
 
-  /**
-   * Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf:
-   * SETTINGS must come first and only once, DATA/HEADERS are unexpected, and a buffer or declared frame
-   * payload over 64 KiB is H3_EXCESSIVE_LOAD before anything is decoded. A GOAWAY id may never exceed
-   * the previous one (last, -1 = none) and a client (the receiving side is a client) needs a
-   * client-initiated bidirectional stream id in GOAWAY (else H3_ID_ERROR) and never accepts MAX_PUSH_ID.
-   */
+  /** Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf. */
   // local
   function controlNext(buf: string, got: boolean, client: boolean, last: bigint): H3CtlStep {
     const st = frameStatus(buf, 0n);
     if ((st < 0n)) {
-      return makeH3ctlstep(262n, 0n, -1n, null);
+      return makeH3ctlstep(262n, 0n, -1n, null, 0n, 0n);
     } else if ((declaredLen(buf) > ctlBufMax())) {
-      return makeH3ctlstep(263n, 0n, -1n, null);
+      return makeH3ctlstep(263n, 0n, -1n, null, 0n, 0n);
     } else if ((st === 0n)) {
       if ((al_len(buf) > al_wrap((ctlBufMax() + 16n)))) {
-        return makeH3ctlstep(263n, 0n, -1n, null);
+        return makeH3ctlstep(263n, 0n, -1n, null, 0n, 0n);
       } else {
-        return makeH3ctlstep(0n, 0n, -1n, null);
+        return makeH3ctlstep(0n, 0n, -1n, null, 0n, 0n);
       }
     } else {
       const r = frameAt(buf, 0n);
       if ((r === null)) {
-        return makeH3ctlstep(badCtlCode(buf, got), 0n, -1n, null);
+        return makeH3ctlstep(badCtlCode(buf, got), 0n, -1n, null, 0n, 0n);
       } else {
         const nx = tail(r);
         const __xar_m = head(r);
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3Settings")) {
+          const ps = __xar_m.pairs;
           if (al_truthy(got)) {
-            return makeH3ctlstep(261n, 0n, -1n, null);
+            return makeH3ctlstep(261n, 0n, -1n, null, 0n, 0n);
           } else {
-            return makeH3ctlstep(1n, nx, -1n, true);
+            return makeH3ctlstep(1n, nx, -1n, true, settingVal(ps, 1n, 0n), settingVal(ps, 7n, 0n));
           }
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3Goaway")) {
           const id = __xar_m.id;
           if ((!al_truthy(got))) {
-            return makeH3ctlstep(266n, 0n, -1n, null);
+            return makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
           } else if (((al_truthy(client) && (!((id & 3n) === 0n))) || ((last >= 0n) && (id > last)))) {
-            return makeH3ctlstep(264n, 0n, -1n, null);
+            return makeH3ctlstep(264n, 0n, -1n, null, 0n, 0n);
           } else {
-            return makeH3ctlstep(1n, nx, id, null);
+            return makeH3ctlstep(1n, nx, id, null, 0n, 0n);
           }
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3Unknown")) {
           if (al_truthy(got)) {
-            return makeH3ctlstep(1n, nx, -1n, null);
+            return makeH3ctlstep(1n, nx, -1n, null, 0n, 0n);
           } else {
-            return makeH3ctlstep(266n, 0n, -1n, null);
+            return makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
           }
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3MaxPushId")) {
           if ((!al_truthy(got))) {
-            return makeH3ctlstep(266n, 0n, -1n, null);
+            return makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
           } else if (al_truthy(client)) {
-            return makeH3ctlstep(261n, 0n, -1n, null);
+            return makeH3ctlstep(261n, 0n, -1n, null, 0n, 0n);
           } else {
-            return makeH3ctlstep(1n, nx, -1n, null);
+            return makeH3ctlstep(1n, nx, -1n, null, 0n, 0n);
           }
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3CancelPush")) {
           if (al_truthy(got)) {
-            return makeH3ctlstep(1n, nx, -1n, null);
+            return makeH3ctlstep(1n, nx, -1n, null, 0n, 0n);
           } else {
-            return makeH3ctlstep(266n, 0n, -1n, null);
+            return makeH3ctlstep(266n, 0n, -1n, null, 0n, 0n);
           }
         }
-        return makeH3ctlstep((al_truthy(got) ? 261n : 266n), 0n, -1n, null);
+        return makeH3ctlstep((al_truthy(got) ? 261n : 266n), 0n, -1n, null, 0n, 0n);
       }
     }
   }
@@ -1797,6 +1404,9 @@ export namespace acr_h3 {
       q.quicClose(c, code, "control stream error");
       return sym("error");
     } else if ((code === 1n)) {
+      if (al_truthy(h3ctlstepSettings(s))) {
+        send(owner, H3PeerSettings(h3ctlstepQcap(s), h3ctlstepQblk(s)));
+      }
       if ((h3ctlstepGoaway(s) >= 0n)) {
         send(owner, H3GoawaySeen(h3ctlstepGoaway(s)));
       }
@@ -1825,18 +1435,18 @@ export namespace acr_h3 {
     }
   }
 
-  /**
-   * Discard QPACK encoder/decoder instructions (the dynamic table is disabled); the stream ending is
-   * H3_CLOSED_CRITICAL_STREAM.
-   */
+  /** Forward QPACK encoder (0x02) or decoder (0x03) stream bytes to owner; closing is H3_CLOSED_CRITICAL_STREAM. */
   // local
   /** @caps (!io !actors) */
-  function criticalDrain(c: q.Quicconn, sid: bigint): string {
+  function qpackUniLoop(c: q.Quicconn, sid: bigint, owner: Pid<H3Ctl>, isEnc: boolean, init: string): string {
+    if ((al_len(init) > 0n)) {
+      send(owner, (al_truthy(isEnc) ? H3QpackEncBytes(init) : H3QpackDecBytes(init)));
+    }
     const r = q.quicStreamRecv(c, sid, 30000n);
     if (((r === null) || al_truthy(tail(r)))) {
       return criticalClosed(c);
     } else {
-      return criticalDrain(c, sid);
+      return qpackUniLoop(c, sid, owner, isEnc, head(r));
     }
   }
 
@@ -1894,9 +1504,334 @@ export namespace acr_h3 {
         return sym("error");
       } else if ((head(ty) === 0n)) {
         return controlLoop(c, sid, rest, null, owner, client, -1n);
+      } else if ((head(ty) === 2n)) {
+        return qpackUniLoop(c, sid, owner, true, rest);
       } else {
-        return criticalDrain(c, sid);
+        return qpackUniLoop(c, sid, owner, null, rest);
       }
+    }
+  }
+
+  /** One stream blocked awaiting Required Insert Count <= decoder insert-count. */
+  export interface H3QpackBlk {
+    readonly reply: Pid<H3Ack>;
+    readonly tag: bigint;
+    readonly sid: bigint;
+    readonly blk: string;
+    readonly ric: bigint;
+  }
+
+  /** Per-connection QPACK state owned by server-conn or client-ctl. */
+  export interface H3QpackCtx {
+    readonly localCap: bigint;
+    readonly localBlk: bigint;
+    readonly encSid: bigint;
+    readonly decSid: bigint;
+    readonly decAcked: bigint;
+    readonly encTbl: qp.Qpacktable;
+    readonly decTbl: qp.Qpacktable;
+    readonly encBuf: string;
+    readonly decBuf: string;
+    readonly blocked: readonly H3QpackBlk[];
+  }
+
+  /** Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0). */
+  // local
+  function h3QpackNew(localCap: bigint, localBlk: bigint, encSid: bigint, decSid: bigint): H3QpackCtx {
+    return makeH3qpackctx(
+      localCap,
+      localBlk,
+      encSid,
+      decSid,
+      0n,
+      qp.qpackTableNew(0n, 0n),
+      qp.qpackTableNew(localCap, localBlk),
+      "",
+      "",
+      null
+    );
+  }
+
+  /** Open local QPACK encoder (0x02) and decoder (0x03) uni streams when local-cap > 0; returns (enc . dec). */
+  // local
+  /** @caps (!io !actors) */
+  function openQpackStreams(c: q.Quicconn, localCap: bigint): [bigint, bigint] {
+    if ((localCap <= 0n)) {
+      return cons(-1n, -1n);
+    } else {
+      const es = q.quicOpenStream(c, null);
+      const ds = q.quicOpenStream(c, null);
+      if ((es >= 0n)) {
+        q.quicStreamSend(c, es, bytesByte(2n), null);
+      }
+      if ((ds >= 0n)) {
+        q.quicStreamSend(c, ds, bytesByte(3n), null);
+      }
+      return cons(es, ds);
+    }
+  }
+
+  /**
+   * Apply peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY and SETTINGS_QPACK_BLOCKED_STREAMS,
+   * preserving peer-max-cap separately from active eff-cap for RFC 9204 Section 3.2.3 MaxEntries.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function h3QpackOnSettings(c: q.Quicconn, qctx: H3QpackCtx, pcap: bigint, pblk: bigint): H3QpackCtx {
+    const lcap = h3qpackctxLocalCap(qctx);
+    const eff = (((lcap <= 0n) || (pcap <= 0n)) ? 0n : ((lcap < pcap) ? lcap : pcap));
+    const es = h3qpackctxEncSid(qctx);
+    if (((eff <= 0n) || (es < 0n))) {
+      return qctx;
+    } else {
+      const t1 = qp.qpackTableNewEncoder(pcap, eff, pblk);
+      if ((t1 === null)) {
+        return qctx;
+      } else {
+        q.quicStreamSend(c, es, qp.qpackEncSetCap(eff), null);
+        return h3qpackctxWithEncTbl(qctx, t1);
+      }
+    }
+  }
+
+  /** Retry blocked QPACK decode waiters after dec-tbl insert-count advances; returns (kept . dec-acked). */
+  // local
+  /** @caps (!io !actors) */
+  function h3QpackUnblock(c: q.Quicconn, decSid: bigint, dt: qp.Qpacktable, ws: readonly H3QpackBlk[], keep: readonly H3QpackBlk[], dack: bigint): [readonly H3QpackBlk[], bigint] {
+    if ((ws === null)) {
+      return cons(reverse(keep), dack);
+    } else {
+      const w = head(ws);
+      if ((h3qpackblkRic(w) > qp.qpacktableInsertCount(dt))) {
+        return h3QpackUnblock(c, decSid, dt, tail(ws), cons(w, keep), dack);
+      } else {
+        const r = qp.qpackDecodeSectionDyn(dt, h3qpackblkBlk(w));
+        if ((qp.qpackdecresStatus(r) === 0n)) {
+          const ric = qp.qpackdecresRic(r);
+          const ndack = (
+            ((ric > 0n) && (decSid >= 0n))
+              ? (() => {
+                q.quicStreamSend(c, decSid, qp.qpackEncSectionAck(h3qpackblkSid(w)), null);
+                if ((ric > dack)) {
+                  return ric;
+                } else {
+                  return dack;
+                }
+              })()
+              : dack
+          );
+          send(h3qpackblkReply(w), H3DecReply(h3qpackblkTag(w), qp.qpackdecresFields(r), 0n));
+          return h3QpackUnblock(c, decSid, dt, tail(ws), keep, ndack);
+        } else {
+          q.quicClose(c, 512n, "QPACK decompression failed");
+          send(h3qpackblkReply(w), H3DecReply(h3qpackblkTag(w), null, 512n));
+          return h3QpackUnblock(c, decSid, dt, tail(ws), keep, dack);
+        }
+      }
+    }
+  }
+
+  /**
+   * Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
+   * Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function h3QpackOnEnc(c: q.Quicconn, qctx: H3QpackCtx, chunk: string): H3QpackCtx {
+    const buf = ((al_len(h3qpackctxEncBuf(qctx)) === 0n) ? chunk : (h3qpackctxEncBuf(qctx) + chunk));
+    const r = qp.qpackApplyEncoderStream(h3qpackctxDecTbl(qctx), buf);
+    if ((qp.qpackstreamresErr(r) > 0n)) {
+      q.quicClose(c, qp.qpackstreamresErr(r), "QPACK encoder stream error");
+      return qctx;
+    } else {
+      const dt2 = qp.qpackstreamresTbl(r);
+      const ds = h3qpackctxDecSid(qctx);
+      const dack0 = h3qpackctxDecAcked(qctx);
+      const ub = (
+        (h3qpackctxBlocked(qctx) === null)
+          ? cons(null, dack0)
+          : h3QpackUnblock(c, ds, dt2, h3qpackctxBlocked(qctx), null, dack0)
+      );
+      const rem = ub[0];
+      const dack1 = ub[1];
+      const nic = qp.qpacktableInsertCount(dt2);
+      const dack2 = (
+        ((nic > dack1) && (ds >= 0n))
+          ? (() => {
+            q.quicStreamSend(c, ds, qp.qpackEncIcInc(al_wrap((nic - dack1))), null);
+            return nic;
+          })()
+          : dack1
+      );
+      return h3qpackctxWithDecAcked(
+        h3qpackctxWithBlocked(
+          h3qpackctxWithEncBuf(h3qpackctxWithDecTbl(qctx, dt2), qp.qpackstreamresRest(r)),
+          rem
+        ),
+        dack2
+      );
+    }
+  }
+
+  /** Apply incoming peer QPACK decoder stream bytes (0x03). */
+  // local
+  /** @caps (!io !actors) */
+  function h3QpackOnDec(c: q.Quicconn, qctx: H3QpackCtx, chunk: string): H3QpackCtx {
+    const buf = ((al_len(h3qpackctxDecBuf(qctx)) === 0n) ? chunk : (h3qpackctxDecBuf(qctx) + chunk));
+    const r = qp.qpackApplyDecoderStream(h3qpackctxEncTbl(qctx), buf);
+    if ((qp.qpackstreamresErr(r) > 0n)) {
+      q.quicClose(c, qp.qpackstreamresErr(r), "QPACK decoder stream error");
+      return qctx;
+    } else {
+      return h3qpackctxWithDecBuf(h3qpackctxWithEncTbl(qctx, qp.qpackstreamresTbl(r)), qp.qpackstreamresRest(r));
+    }
+  }
+
+  /** Partition blocked waiters removing entries for sid; returns (kept . removed-any). */
+  // local
+  function dropBlockedSid(ws: readonly H3QpackBlk[], sid: bigint, keep: readonly H3QpackBlk[], hit: boolean): [readonly H3QpackBlk[], boolean] {
+    if ((ws === null)) {
+      return cons(reverse(keep), hit);
+    } else if ((h3qpackblkSid(head(ws)) === sid)) {
+      return dropBlockedSid(tail(ws), sid, keep, true);
+    } else {
+      return dropBlockedSid(tail(ws), sid, cons(head(ws), keep), hit);
+    }
+  }
+
+  /**
+   * Release any blocked QPACK decoder entry for stream sid and emit RFC 9204 Section 4.4.2
+   * Stream Cancellation whenever QPACK dynamic table decoding is active.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function h3QpackCancelSid(c: q.Quicconn, qctx: H3QpackCtx, sid: bigint): H3QpackCtx {
+    const ds = h3qpackctxDecSid(qctx);
+    const active = (
+      al_bool((sid >= 0n)) &&
+      (al_bool((ds >= 0n)) && al_bool((qp.qpacktableMaxCap(h3qpackctxDecTbl(qctx)) > 0n)))
+    );
+    const r = (
+      (h3qpackctxBlocked(qctx) === null)
+        ? cons(null, null)
+        : dropBlockedSid(h3qpackctxBlocked(qctx), sid, null, null)
+    );
+    if (al_truthy(active)) {
+      q.quicStreamSend(c, ds, qp.qpackEncStreamCancel(sid), null);
+    }
+    if (al_truthy(r[1])) {
+      return h3qpackctxWithBlocked(qctx, r[0]);
+    } else {
+      return qctx;
+    }
+  }
+
+  /** Encode outbound fields for stream sid via dynamic table, transmitting encoder stream instructions first. */
+  // local
+  /** @caps (!io !actors) */
+  function h3QpackDoEnc(c: q.Quicconn, qctx: H3QpackCtx, reply: Pid<H3Ack>, tag: bigint, sid: bigint, fields: readonly [string, string][]): H3QpackCtx {
+    const r = qp.qpackEncodeSectionStream(h3qpackctxEncTbl(qctx), sid, fields, true);
+    const insts = qp.qpackencresEncInsts(r);
+    if (((al_len(insts) > 0n) && (h3qpackctxEncSid(qctx) >= 0n))) {
+      q.quicStreamSend(c, h3qpackctxEncSid(qctx), insts, null);
+    }
+    send(reply, H3EncReply(tag, qp.qpackencresBlock(r)));
+    return h3qpackctxWithEncTbl(qctx, qp.qpackencresTbl(r));
+  }
+
+  /** Decode an inbound HEADERS block via dynamic table, enforcing 64 KiB blocked cap & SETTINGS_QPACK_BLOCKED_STREAMS. */
+  // local
+  /** @caps (!io !actors) */
+  function h3QpackDoDec(c: q.Quicconn, qctx: H3QpackCtx, reply: Pid<H3Ack>, tag: bigint, sid: bigint, blk: string): H3QpackCtx {
+    if ((al_len(blk) > 65536n)) {
+      q.quicClose(c, 512n, "QPACK field section exceeds 64 KiB cap");
+      send(reply, H3DecReply(tag, null, 512n));
+      return qctx;
+    } else {
+      const r = qp.qpackDecodeSectionDyn(h3qpackctxDecTbl(qctx), blk);
+      if ((qp.qpackdecresStatus(r) === 0n)) {
+        const ric = qp.qpackdecresRic(r);
+        const ds = h3qpackctxDecSid(qctx);
+        const dack = h3qpackctxDecAcked(qctx);
+        const ndack = (
+          ((ric > 0n) && (ds >= 0n))
+            ? (() => {
+              q.quicStreamSend(c, ds, qp.qpackEncSectionAck(sid), null);
+              if ((ric > dack)) {
+                return ric;
+              } else {
+                return dack;
+              }
+            })()
+            : dack
+        );
+        send(reply, H3DecReply(tag, qp.qpackdecresFields(r), 0n));
+        if ((ndack === dack)) {
+          return qctx;
+        } else {
+          return h3qpackctxWithDecAcked(qctx, ndack);
+        }
+      } else if ((qp.qpackdecresStatus(r) === 1n)) {
+        if ((al_len(h3qpackctxBlocked(qctx)) >= h3qpackctxLocalBlk(qctx))) {
+          q.quicClose(c, 512n, "QPACK blocked streams exceeded");
+          send(reply, H3DecReply(tag, null, 512n));
+          return qctx;
+        } else {
+          return h3qpackctxWithBlocked(
+            qctx,
+            append(h3qpackctxBlocked(qctx), [makeH3qpackblk(reply, tag, sid, blk, qp.qpackdecresRic(r))])
+          );
+        }
+      } else {
+        q.quicClose(c, 512n, "QPACK decompression failed");
+        send(reply, H3DecReply(tag, null, 512n));
+        return qctx;
+      }
+    }
+  }
+
+  /** RPC helper: encode fields for stream sid via owner's QPACK encoder stream. */
+  // local
+  /** @caps (!io !actors) */
+  function qpackRpcEnc(owner: Pid<H3Ctl>, sid: bigint, fields: readonly [string, string][]): string {
+    const tag = sysTimeNs();
+    send(owner, H3QpackEncReq(self(), tag, sid, fields));
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return qpackEncodeFieldSection(fields);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3EncReply")) {
+        const tg = __xar_m.tag;
+        const blk = __xar_m.blk;
+        if ((tg === tag)) {
+          return blk;
+        }
+      }
+      return null;
+    }
+  }
+
+  /** RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. */
+  // local
+  /** @caps (!io !actors) */
+  function qpackRpcDec(owner: Pid<H3Ctl>, sid: bigint, blk: string): readonly [string, string][] | null {
+    const tag = sysTimeNs();
+    send(owner, H3QpackDecReq(self(), tag, sid, blk));
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      send(owner, H3QpackCancel(sid));
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3DecReply")) {
+        const tg = __xar_m.tag;
+        const fs = __xar_m.fields;
+        if ((tg === tag)) {
+          return fs;
+        }
+      }
+      return null;
     }
   }
 
@@ -1987,7 +1922,11 @@ export namespace acr_h3 {
         } else if (((grant > 0n) && (!(al_truthy(reserve(owner, grant)))))) {
           return makeH3body(null, held, true);
         } else if (al_truthy(tail(r))) {
-          return makeH3body(bytesConcat(reverse(cons(head(r), acc))), al_wrap((held + grant)), null);
+          return makeH3body(
+            ((acc === null) ? head(r) : bytesConcat(reverse(cons(head(r), acc)))),
+            al_wrap((held + grant)),
+            null
+          );
         } else {
           return readRequest(c, sid, owner, cons(head(r), acc), n, al_wrap((held + grant)), deadline);
         }
@@ -2015,18 +1954,99 @@ export namespace acr_h3 {
     }
   }
 
+  /** Parse a request stream using dynamic QPACK via owner when qpack-on is set, else static-only. */
+  // local
+  /** @caps (!io !actors) */
+  function parseRequestOpt(wire: string, sid: bigint, owner: Pid<H3Ctl>, qpackOn: boolean): H3Request | null {
+    if ((!al_truthy(qpackOn))) {
+      return h3ParseRequest(wire);
+    } else {
+      const fs0 = h3DecodeFrames(wire);
+      if ((fs0 === null)) {
+        return null;
+      } else {
+        const fs = skipUnknown(fs0);
+        if ((fs === null)) {
+          return null;
+        } else {
+          const __xar_m = head(fs);
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3Headers")) {
+            const blk = __xar_m.block;
+            return buildRequest(qpackRpcDec(owner, sid, blk), tail(fs));
+          }
+          return null;
+        }
+      }
+    }
+  }
+
+  /** Parse a response stream using dynamic QPACK via owner when qpack-on is set, else static-only. */
+  // local
+  /** @caps (!io !actors) */
+  function parseResponseOpt(wire: string, sid: bigint, owner: Pid<H3Ctl>, head_2: boolean, qpackOn: boolean): H3Response | null {
+    if ((!al_truthy(qpackOn))) {
+      return h3ParseResponse(wire, head_2);
+    } else {
+      const fs0 = h3DecodeFrames(wire);
+      if ((fs0 === null)) {
+        return null;
+      } else {
+        const fs = skipUnknown(fs0);
+        if ((fs === null)) {
+          return null;
+        } else {
+          const __xar_m = head(fs);
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "H3Headers")) {
+            const blk = __xar_m.block;
+            const fields = qpackRpcDec(owner, sid, blk);
+            if (((fields === null) || (!al_truthy(responseFieldsOk(fields))))) {
+              return null;
+            } else {
+              const status = parseStatus(h3HeaderGet(fields, ":status"));
+              const body = dataBody(tail(fs), null, null);
+              if (((body === null) ||
+                (status < 0n) ||
+                (status === 101n) ||
+                (al_truthy(noContent(status, head_2)) && (al_len(body) > 0n)) ||
+                (!(al_truthy(lengthOk(fields, al_len(body), al_bool((!(al_truthy(noContent(status, head_2))))))))))) {
+                return null;
+              } else {
+                return makeH3response(status, regularFields(fields, null), body);
+              }
+            }
+          }
+          return null;
+        }
+      }
+    }
+  }
+
   /**
-   * Request stream actor: read within the connection budget, release the reservation, run the
-   * handler and write the response with FIN. A frame that may not appear on a request stream closes the
-   * connection with its H3 error code; a malformed or oversized request resets the stream with
-   * H3_MESSAGE_ERROR and a budget refusal with H3_EXCESSIVE_LOAD, then the rest is drained.
-   * The !e parameter publishes the handler's capabilities, so calling it needs no dynamic dispatch.
+   * Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+   * release any reservation, run the handler and write the response with FIN asynchronously.
    */
   // local
   /** @caps (!io !actors !e) */
-  function requestActor(c: q.Quicconn, sid: bigint, owner: Pid<H3Ctl>, handler: ((a0: H3Request) => H3Response)): string {
+  function requestActor(c: q.Quicconn, sid: bigint, owner: Pid<H3Ctl>, handler: ((a0: H3Request) => H3Response), qpackOn: boolean, init: string, initFin: boolean): string {
     const deadline = al_wrap((sysTimeNs() + 30000000000n));
-    const rd = readRequest(c, sid, owner, null, 0n, 0n, deadline);
+    const ilen = al_len(init);
+    const rd = ((al_truthy(initFin) && (ilen <= bodyQuantum())) ? makeH3body(init, 0n, null) : ((ilen > 0n) ? (() => {
+      const need = al_wrap((ilen - bodyQuantum()));
+      const grant = (
+        (need <= 0n)
+          ? 0n
+          : al_wrap((bodyQuantum() * al_wrap(al_div(al_wrap((need + al_wrap((bodyQuantum() - 1n)))), bodyQuantum()))))
+      );
+      if ((ilen > maxRequestBytes())) {
+        return makeH3body(null, 0n, null);
+      } else if (((grant > 0n) && (!(al_truthy(reserve(owner, grant)))))) {
+        return makeH3body(null, 0n, true);
+      } else if (al_truthy(initFin)) {
+        return makeH3body(init, grant, null);
+      } else {
+        return readRequest(c, sid, owner, [init], ilen, grant, deadline);
+      }
+    })() : readRequest(c, sid, owner, null, 0n, 0n, deadline)));
     const _rel = (
       (h3bodyHeld(rd) > 0n)
         ? send(owner, H3Charge(self(), 0n, al_wrap((0n - h3bodyHeld(rd)))))
@@ -2034,11 +2054,14 @@ export namespace acr_h3 {
     );
     const wire = h3bodyWire(rd);
     const code = ((wire === null) ? 0n : requestFrameCode(wire, 0n, null));
-    const req = (((wire === null) || (code > 0n)) ? null : h3ParseRequest(wire));
+    const req = (((wire === null) || (code > 0n)) ? null : parseRequestOpt(wire, sid, owner, qpackOn));
     if ((code > 0n)) {
       q.quicClose(c, code, "frame not allowed on request stream");
       return sym("error");
     } else if ((req === null)) {
+      if (al_truthy(qpackOn)) {
+        send(owner, H3QpackCancel(sid));
+      }
       q.quicStreamReset(c, sid, (al_truthy(h3bodyRefused(rd)) ? 263n : 270n));
       if ((wire === null)) {
         return drainUntil(c, sid, deadline);
@@ -2047,7 +2070,13 @@ export namespace acr_h3 {
       }
     } else {
       const resp = handler(req);
-      q.quicStreamSend(c, sid, responseWire(resp, al_equal(h3requestMethod(req), "HEAD")), true);
+      const head_2 = al_equal(h3requestMethod(req), "HEAD");
+      const out = (
+        al_truthy(qpackOn)
+          ? responseWireBlk(resp, head_2, qpackRpcEnc(owner, sid, responseFields(resp)))
+          : responseWire(resp, head_2)
+      );
+      q.quicStreamSendAsync(c, sid, out, true);
       return sym("served");
     }
   }
@@ -2144,20 +2173,21 @@ export namespace acr_h3 {
 
   /**
    * Per-connection server actor: control stream, request dispatch, critical unidirectional stream
-   * registration (claimed types), the request-body budget and graceful GOAWAY shutdown.
+   * registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
    */
   // local
   /** @caps (!io !actors !e) */
-  function serverConn(c: q.Quicconn, handler: ((a0: H3Request) => H3Response), ctlSid: bigint, tag: bigint, active: ReadonlyMap<Pid<H3Ctl>, bigint>, maxBidi: bigint, claimed: readonly bigint[], bud: H3Budget): string {
+  function serverConn(c: q.Quicconn, handler: ((a0: H3Request) => H3Response), ctlSid: bigint, tag: bigint, active: ReadonlyMap<Pid<H3Ctl>, bigint>, maxBidi: bigint, claimed: readonly bigint[], bud: H3Budget, qctx: H3QpackCtx): string {
     const __xar_msg = recvTimeout(60000n); // recv-match
     if (__xar_msg === null) {
-      return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud);
+      return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx);
     } else {
       const __xar_m = __xar_msg[1];
       if (false) {
         if ((tg === tag)) {
           if ((sid >= 0n)) {
             const me = self();
+            const qon = al_bool((h3qpackctxLocalCap(qctx) > 0n));
             const p = (
               ((sid & 2n) === 2n)
                 ? spawn(
@@ -2168,22 +2198,22 @@ export namespace acr_h3 {
                 )
                 : spawn(
                   (() => {
-                    return requestActor(c, sid, me, handler);
+                    return requestActor(c, sid, me, handler, qon, init, fin);
                   }),
                   null
                 )
             );
             const ntag = sysTimeNs();
             monitor(p);
-            q.quicAcceptStreamAsync(c, ntag, 1000n);
-            return serverConn(c, handler, ctlSid, ntag, (((sid & 2n) === 2n) ? active : mapPut(active, p, sid)), (((sid & 2n) === 2n) ? maxBidi : ((sid > maxBidi) ? sid : maxBidi)), claimed, bud);
+            q.quicAcceptStreamDataAsync(c, ntag, 1000n);
+            return serverConn(c, handler, ctlSid, ntag, (((sid & 2n) === 2n) ? active : mapPut(active, p, sid)), (((sid & 2n) === 2n) ? maxBidi : ((sid > maxBidi) ? sid : maxBidi)), claimed, bud, qctx);
           } else {
             if ((!al_truthy(connOpen(c)))) {
               return sym("closed");
             } else {
               const ntag = sysTimeNs();
-              q.quicAcceptStreamAsync(c, ntag, 1000n);
-              return serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud);
+              q.quicAcceptStreamDataAsync(c, ntag, 1000n);
+              return serverConn(c, handler, ctlSid, ntag, active, maxBidi, claimed, bud, qctx);
             }
           }
         }
@@ -2194,7 +2224,38 @@ export namespace acr_h3 {
         const ty = __xar_m.ty;
         const code = h3UniCheck(claimed, ty);
         send(reply, H3Ok(rtag, code));
-        return serverConn(c, handler, ctlSid, tag, active, maxBidi, ((code === 0n) ? cons(ty, claimed) : claimed), bud);
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, ((code === 0n) ? cons(ty, claimed) : claimed), bud, qctx);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3PeerSettings")) {
+        const pcap = __xar_m.qcap;
+        const pblk = __xar_m.qblocked;
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackOnSettings(c, qctx, pcap, pblk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackEncBytes")) {
+        const chunk = __xar_m.data;
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackOnEnc(c, qctx, chunk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackDecBytes")) {
+        const chunk = __xar_m.data;
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackOnDec(c, qctx, chunk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackEncReq")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        const sid = __xar_m.sid;
+        const fields = __xar_m.fields;
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackDoEnc(c, qctx, reply, rtag, sid, fields));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackDecReq")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        const sid = __xar_m.sid;
+        const blk = __xar_m.blk;
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackDoDec(c, qctx, reply, rtag, sid, blk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackCancel")) {
+        const sid = __xar_m.sid;
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, h3QpackCancelSid(c, qctx, sid));
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Charge")) {
         const reply = __xar_m.reply;
@@ -2204,15 +2265,32 @@ export namespace acr_h3 {
         if ((n > 0n)) {
           send(reply, H3Ok(rtag, r[0]));
         }
-        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, r[1]);
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, r[1], qctx);
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const p = head(tail(__xar_m));
         const reason = head(tail(tail(__xar_m)));
-        if ((active.has(p) && (!(al_eq(reason, sym("normal")))))) {
-          q.quicStreamReset(c, (active.get(p) ?? null), 258n);
-        }
-        return serverConn(c, handler, ctlSid, tag, untrack(active, p), maxBidi, claimed, budgetDrop(bud, p));
+        const qctx2 = (
+          active.has(p)
+            ? (() => {
+              const asid = (active.get(p) ?? null);
+              if ((!(al_eq(reason, sym("normal"))))) {
+                q.quicStreamReset(c, asid, 258n);
+                return h3QpackCancelSid(c, qctx, asid);
+              } else if ((h3qpackctxBlocked(qctx) === null)) {
+                return qctx;
+              } else {
+                const r = dropBlockedSid(h3qpackctxBlocked(qctx), asid, null, null);
+                if (al_truthy(r[1])) {
+                  return h3QpackCancelSid(c, qctx, asid);
+                } else {
+                  return qctx;
+                }
+              }
+            })()
+            : qctx
+        );
+        return serverConn(c, handler, ctlSid, tag, untrack(active, p), maxBidi, claimed, budgetDrop(bud, p), qctx2);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Stop")) {
         const reply = __xar_m.reply;
@@ -2224,25 +2302,26 @@ export namespace acr_h3 {
         return sym("stopped");
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3GoawaySeen")) {
-        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud);
+        return serverConn(c, handler, ctlSid, tag, active, maxBidi, claimed, bud, qctx);
       }
       return null;
     }
   }
 
-  /** Per-connection actor entry: open the control stream, then serve with a request-body budget of cap bytes. */
+  /** Per-connection actor entry: open the control stream (and QPACK uni streams if enabled), then serve. */
   // local
   /** @caps (!io !actors !e) */
-  function serverConnStart(c: q.Quicconn, handler: ((a0: H3Request) => H3Response), cap: bigint): string {
+  function serverConnStart(c: q.Quicconn, handler: ((a0: H3Request) => H3Response), cap: bigint, qcap: bigint, qblk: bigint): string {
     const ctl = q.quicOpenStream(c, null);
     const tag = sysTimeNs();
     if ((ctl < 0n)) {
       q.quicClose(c, 259n, "cannot open control stream");
       return sym("error");
     } else {
-      q.quicStreamSend(c, ctl, controlPreface(), null);
-      q.quicAcceptStreamAsync(c, tag, 1000n);
-      return serverConn(c, handler, ctl, tag, new Map(), -1n, null, makeH3budget(cap, 0n, new Map()));
+      const qs = openQpackStreams(c, qcap);
+      q.quicStreamSend(c, ctl, controlPreface(qcap, qblk), null);
+      q.quicAcceptStreamDataAsync(c, tag, 1000n);
+      return serverConn(c, handler, ctl, tag, new Map(), -1n, null, makeH3budget(cap, 0n, new Map()), h3QpackNew(qcap, qblk, qs[0], qs[1]));
     }
   }
 
@@ -2298,16 +2377,13 @@ export namespace acr_h3 {
     }
   }
 
-  /**
-   * Acceptor actor: accept QUIC connections and spawn a server actor (request-body budget cap) for each
-   * until stopped.
-   */
+  /** Acceptor actor: accept QUIC connections and spawn a server actor for each until stopped. */
   // local
   /** @caps (!io !actors !e) */
-  function acceptor(l: q.Quiclistener, handler: ((a0: H3Request) => H3Response), tag: bigint, conns: readonly Pid<H3Ctl>[], cap: bigint): string {
+  function acceptor(l: q.Quiclistener, handler: ((a0: H3Request) => H3Response), tag: bigint, conns: readonly Pid<H3Ctl>[], cap: bigint, qcap: bigint, qblk: bigint): string {
     const __xar_msg = recvTimeout(60000n); // recv-match
     if (__xar_msg === null) {
-      return acceptor(l, handler, tag, conns, cap);
+      return acceptor(l, handler, tag, conns, cap, qcap, qblk);
     } else {
       const __xar_m = __xar_msg[1];
       if (false) {
@@ -2318,20 +2394,20 @@ export namespace acr_h3 {
             const qc = q.makeQuicconn(p, null);
             const cp = spawn(
               (() => {
-                return serverConnStart(qc, handler, cap);
+                return serverConnStart(qc, handler, cap, qcap, qblk);
               }),
               null
             );
             monitor(cp);
-            return acceptor(l, handler, ntag, cons(cp, conns), cap);
+            return acceptor(l, handler, ntag, cons(cp, conns), cap, qcap, qblk);
           } else {
-            return acceptor(l, handler, ntag, conns, cap);
+            return acceptor(l, handler, ntag, conns, cap, qcap, qblk);
           }
         }
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
         const p = head(tail(__xar_m));
-        return acceptor(l, handler, tag, removePid(conns, p, null), cap);
+        return acceptor(l, handler, tag, removePid(conns, p, null), cap, qcap, qblk);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Stop")) {
         const reply = __xar_m.reply;
@@ -2349,15 +2425,13 @@ export namespace acr_h3 {
     }
   }
 
-  /**
-   * Start an HTTP/3 server on 127.0.0.1-or-any host:port with an Ed25519 identity config, holding at most
-   * max-buffered bytes of unfinished request bodies per connection (a request past it is refused with
-   * H3_EXCESSIVE_LOAD, so it also bounds the largest request body).
-   */
+  /** Start an HTTP/3 server with explicit request-body budget and RFC 9204 QPACK dynamic table limits. */
   /** @caps (!io !actors !fs-ro !e) */
-  export function acrH3StartOpts(host: string, port: bigint, cfg: q.Quicconfig, handler: ((a0: H3Request) => H3Response), maxBuffered: bigint): H3Server | null {
+  export function acrH3StartQpack(host: string, port: bigint, cfg: q.Quicconfig, handler: ((a0: H3Request) => H3Response), maxBuffered: bigint, qpackCap: bigint, qpackBlocked: bigint): H3Server | null {
     const l = q.quicListen(host, port, cfg);
     const cap = ((maxBuffered < 0n) ? 0n : maxBuffered);
+    const qc = ((qpackCap < 0n) ? 0n : ((qpackCap > 65536n) ? 65536n : qpackCap));
+    const qb = ((qpackBlocked < 0n) ? 0n : ((qpackBlocked > 1024n) ? 1024n : qpackBlocked));
     if ((l === null)) {
       return null;
     } else {
@@ -2365,12 +2439,18 @@ export namespace acr_h3 {
         (() => {
           const tag = sysTimeNs();
           q.quicAcceptAsync(l, tag, 1000n);
-          return acceptor(l, handler, tag, null, cap);
+          return acceptor(l, handler, tag, null, cap, qc, qb);
         }),
         null
       );
       return makeH3server(l, p, q.quicListenerPort(l));
     }
+  }
+
+  /** Start an HTTP/3 server on host:port with max-buffered request-body budget and static QPACK (cap=0). */
+  /** @caps (!io !actors !fs-ro !e) */
+  export function acrH3StartOpts(host: string, port: bigint, cfg: q.Quicconfig, handler: ((a0: H3Request) => H3Response), maxBuffered: bigint): H3Server | null {
+    return acrH3StartQpack(host, port, cfg, handler, maxBuffered, 0n, 0n);
   }
 
   /** Start an HTTP/3 server with the default 16 MiB per-connection request-body budget. */
@@ -2408,18 +2488,16 @@ export namespace acr_h3 {
   }
 
   /**
-   * Client helper actor: read server unidirectional streams (a server-initiated bidirectional stream is
-   * H3_STREAM_CREATION_ERROR, RFC 9114 Section 6.1), register critical stream types and remember the
-   * GOAWAY id (-1 = none, validated by control-next); once the QUIC connection is gone (negative accept reply, :DOWN
-   * of the monitored QUIC actor, or a failed liveness check on the idle timeout) it stops polling.
+   * Client helper actor: read server unidirectional streams, enforce critical stream uniqueness,
+   * drive RFC 9204 QPACK dynamic table streams, and track GOAWAY until the QUIC connection closes.
    */
   // local
   /** @caps (!io !actors) */
-  function clientCtl(c: q.Quicconn, tag: bigint, goaway: bigint, claimed: readonly bigint[]): string {
+  function clientCtl(c: q.Quicconn, tag: bigint, goaway: bigint, claimed: readonly bigint[], qctx: H3QpackCtx): string {
     const __xar_msg = recvTimeout(60000n); // recv-match
     if (__xar_msg === null) {
       if (al_truthy(connOpen(c))) {
-        return clientCtl(c, tag, goaway, claimed);
+        return clientCtl(c, tag, goaway, claimed, qctx);
       } else {
         return clientCtlClosed(goaway);
       }
@@ -2450,7 +2528,7 @@ export namespace acr_h3 {
               );
             }
             q.quicAcceptStreamAsync(c, ntag, 1000n);
-            return clientCtl(c, ntag, goaway, claimed);
+            return clientCtl(c, ntag, goaway, claimed, qctx);
           }
         }
       }
@@ -2460,28 +2538,73 @@ export namespace acr_h3 {
         const ty = __xar_m.ty;
         const code = h3UniCheck(claimed, ty);
         send(reply, H3Ok(rtag, code));
-        return clientCtl(c, tag, goaway, ((code === 0n) ? cons(ty, claimed) : claimed));
+        return clientCtl(c, tag, goaway, ((code === 0n) ? cons(ty, claimed) : claimed), qctx);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3PeerSettings")) {
+        const pcap = __xar_m.qcap;
+        const pblk = __xar_m.qblocked;
+        return clientCtl(c, tag, goaway, claimed, h3QpackOnSettings(c, qctx, pcap, pblk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackEncBytes")) {
+        const chunk = __xar_m.data;
+        return clientCtl(c, tag, goaway, claimed, h3QpackOnEnc(c, qctx, chunk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackDecBytes")) {
+        const chunk = __xar_m.data;
+        return clientCtl(c, tag, goaway, claimed, h3QpackOnDec(c, qctx, chunk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackEncReq")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        const sid = __xar_m.sid;
+        const fields = __xar_m.fields;
+        return clientCtl(c, tag, goaway, claimed, h3QpackDoEnc(c, qctx, reply, rtag, sid, fields));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackDecReq")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        const sid = __xar_m.sid;
+        const blk = __xar_m.blk;
+        return clientCtl(c, tag, goaway, claimed, h3QpackDoDec(c, qctx, reply, rtag, sid, blk));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackCancel")) {
+        const sid = __xar_m.sid;
+        return clientCtl(c, tag, goaway, claimed, h3QpackCancelSid(c, qctx, sid));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackStats")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        send(
+          reply,
+          H3Pair(
+            rtag,
+            qp.qpacktableInsertCount(h3qpackctxEncTbl(qctx)),
+            qp.qpacktableInsertCount(h3qpackctxDecTbl(qctx))
+          )
+        );
+        return clientCtl(c, tag, goaway, claimed, qctx);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3GoawaySeen")) {
         const id = __xar_m.id;
         if (((goaway >= 0n) && (id > goaway))) {
           q.quicClose(c, 264n, "GOAWAY id increased");
-          return clientCtl(c, tag, goaway, claimed);
+          return clientCtl(c, tag, goaway, claimed, qctx);
         } else {
-          return clientCtl(c, tag, id, claimed);
+          q.quicSetGoaway(c, id);
+          return clientCtl(c, tag, id, claimed, qctx);
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Query")) {
         const reply = __xar_m.reply;
         const rtag = __xar_m.tag;
         send(reply, H3Ok(rtag, goaway));
-        return clientCtl(c, tag, goaway, claimed);
+        return clientCtl(c, tag, goaway, claimed, qctx);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Polling")) {
         const reply = __xar_m.reply;
         const rtag = __xar_m.tag;
         send(reply, H3Ok(rtag, 1n));
-        return clientCtl(c, tag, goaway, claimed);
+        return clientCtl(c, tag, goaway, claimed, qctx);
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Stop")) {
         const reply = __xar_m.reply;
@@ -2493,10 +2616,7 @@ export namespace acr_h3 {
     }
   }
 
-  /**
-   * Client helper after the QUIC connection closed: answer queries without polling the connection and
-   * exit on H3Stop or after 60 s without messages.
-   */
+  /** Client helper after the QUIC connection closed: answer queries without polling the connection. */
   // local
   /** @caps !actors */
   function clientCtlClosed(goaway: bigint): string {
@@ -2527,6 +2647,28 @@ export namespace acr_h3 {
         send(reply, H3Ok(rtag, 0n));
         return clientCtlClosed(goaway);
       }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackStats")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        send(reply, H3Pair(rtag, 0n, 0n));
+        return clientCtlClosed(goaway);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackDecReq")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        send(reply, H3DecReply(rtag, null, 512n));
+        return clientCtlClosed(goaway);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackEncReq")) {
+        const reply = __xar_m.reply;
+        const rtag = __xar_m.tag;
+        const fields = __xar_m.fields;
+        send(reply, H3EncReply(rtag, qpackEncodeFieldSection(fields)));
+        return clientCtlClosed(goaway);
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3QpackCancel")) {
+        return clientCtlClosed(goaway);
+      }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Stop")) {
         const reply = __xar_m.reply;
         const rtag = __xar_m.tag;
@@ -2537,29 +2679,61 @@ export namespace acr_h3 {
     }
   }
 
-  /** Connect to an HTTP/3 server: QUIC handshake (ALPN from cfg), control stream with SETTINGS. */
+  /** Connect to an HTTP/3 server with explicit RFC 9204 QPACK dynamic table capacity and blocked-stream cap. */
   /** @caps (!io !actors !fs-ro) */
-  export function acrH3Connect(host: string, port: bigint, cfg: q.Quicconfig, tmo: bigint): H3Client | null {
+  export function acrH3ConnectQpack(host: string, port: bigint, cfg: q.Quicconfig, tmo: bigint, qpackCap: bigint, qpackBlocked: bigint): H3Client | null {
     const c = q.quicConnect(host, port, cfg, tmo);
+    const qc = ((qpackCap < 0n) ? 0n : ((qpackCap > 65536n) ? 65536n : qpackCap));
+    const qb = ((qpackBlocked < 0n) ? 0n : ((qpackBlocked > 1024n) ? 1024n : qpackBlocked));
     if ((c === null)) {
       return null;
     } else {
       const ctl = q.quicOpenStream(c, null);
-      if (((ctl < 0n) || (!(al_truthy(q.quicStreamSend(c, ctl, controlPreface(), null)))))) {
+      if (((ctl < 0n) || (!(al_truthy(q.quicStreamSend(c, ctl, controlPreface(qc, qb), null)))))) {
         q.quicClose(c, 258n, "control stream");
         return null;
       } else {
+        const qs = openQpackStreams(c, qc);
+        const qctx = h3QpackNew(qc, qb, qs[0], qs[1]);
         const p = spawn(
           (() => {
             const tag = sysTimeNs();
             monitor(q.quicconnPid(c));
             q.quicAcceptStreamAsync(c, tag, 1000n);
-            return clientCtl(c, tag, -1n, null);
+            return clientCtl(c, tag, -1n, null, qctx);
           }),
           null
         );
-        return makeH3client(c, ctl, p, host);
+        return makeH3client(c, ctl, p, host, al_bool((qc > 0n)));
       }
+    }
+  }
+
+  /** Connect to an HTTP/3 server with static QPACK (SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0). */
+  /** @caps (!io !actors !fs-ro) */
+  export function acrH3Connect(host: string, port: bigint, cfg: q.Quicconfig, tmo: bigint): H3Client | null {
+    return acrH3ConnectQpack(host, port, cfg, tmo, 0n, 0n);
+  }
+
+  /** Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection. */
+  /** @caps (!io !actors) */
+  export function acrH3QpackStats(cl: H3Client): [bigint, bigint] {
+    const tag = sysTimeNs();
+    send(h3clientCtl(cl), H3QpackStats(self(), tag));
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return cons(0n, 0n);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "H3Pair")) {
+        const tg = __xar_m.tag;
+        const a = __xar_m.a;
+        const b = __xar_m.b;
+        if ((tg === tag)) {
+          return cons(a, b);
+        }
+      }
+      return null;
     }
   }
 
@@ -2609,32 +2783,36 @@ export namespace acr_h3 {
   }
 
   /**
-   * Send one request on a new bidirectional stream and wait up to tmo ms for the full response.
-   * Returns nil after GOAWAY, on stream errors, malformed responses or timeout; a frame that may not
-   * appear on a request stream also closes the connection with its H3 error code.
+   * Send one request on a new bidirectional stream (single-RPC quic-stream-rpc when static, or explicit
+   * stream open + stream-scoped QPACK dynamic encoding when QPACK is enabled) and wait up to tmo ms.
    */
   /** @caps (!io !actors) */
   export function acrH3Request(cl: H3Client, method: string, path: string, headers: readonly [string, string][], body: string, tmo: bigint): H3Response | null {
-    if ((acrH3Goaway(cl) >= 0n)) {
-      return null;
-    } else {
-      const c = h3clientConn(cl);
-      const sid = q.quicOpenStream(c, true);
-      const fields = append(
-        [
-          cons(":method", method),
-          cons(":scheme", "https"),
-          cons(":authority", h3clientHost(cl)),
-          cons(":path", path)
-        ],
-        userHeaders(lowerHeaders(headers, null), null),
-        ((al_len(body) > 0n) ? [cons("content-length", al_str(al_len(body)))] : null)
-      );
+    const c = h3clientConn(cl);
+    const qon = h3clientQpack(cl);
+    const base = [
+      cons(":method", method),
+      cons(":scheme", "https"),
+      cons(":authority", h3clientHost(cl)),
+      cons(":path", path)
+    ];
+    const tail_2 = ((al_len(body) > 0n) ? [cons("content-length", al_str(al_len(body)))] : null);
+    const fields = (
+      (headers === null)
+        ? ((tail_2 === null) ? base : append(base, tail_2))
+        : append(base, userHeaders(lowerHeaders(headers, null), null), tail_2)
+    );
+    const deadline = al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n))));
+    if ((!al_truthy(qon))) {
       const wire = h3EncodeFrames(cons(H3Headers(qpackEncodeFieldSection(fields)), dataFrames(body, 0n, null)));
-      if (((sid < 0n) || (!(al_truthy(q.quicStreamSend(c, sid, wire, true)))))) {
+      const r0 = q.quicStreamRpc(c, wire, tmo);
+      if ((r0 === null)) {
         return null;
       } else {
-        const resp = readToFin(c, sid, null, 0n, 67108864n, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
+        const sid = head(r0);
+        const first = head(tail(r0));
+        const fin = tail(tail(r0));
+        const resp = (al_truthy(fin) ? first : ((al_len(first) > 67108864n) ? null : readToFin(c, sid, [first], al_len(first), 67108864n, deadline)));
         const code = ((resp === null) ? 0n : requestFrameCode(resp, 0n, true));
         if ((resp === null)) {
           return null;
@@ -2642,7 +2820,35 @@ export namespace acr_h3 {
           q.quicClose(c, code, "frame not allowed on request stream");
           return null;
         } else {
-          return h3ParseResponse(resp, al_equal(method, "HEAD"));
+          return parseResponseOpt(resp, sid, h3clientCtl(cl), al_equal(method, "HEAD"), null);
+        }
+      }
+    } else if ((acrH3Goaway(cl) >= 0n)) {
+      return null;
+    } else {
+      const sid = q.quicOpenStream(c, true);
+      if ((sid < 0n)) {
+        return null;
+      } else {
+        const hblk = qpackRpcEnc(h3clientCtl(cl), sid, fields);
+        const wire = h3EncodeFrames(cons(H3Headers(hblk), dataFrames(body, 0n, null)));
+        const _s = q.quicStreamSendAsync(c, sid, wire, true);
+        const resp = readToFin(c, sid, null, 0n, 67108864n, deadline);
+        const code = ((resp === null) ? 0n : requestFrameCode(resp, 0n, true));
+        if ((resp === null)) {
+          send(h3clientCtl(cl), H3QpackCancel(sid));
+          return null;
+        } else if ((code > 0n)) {
+          q.quicClose(c, code, "frame not allowed on request stream");
+          return null;
+        } else {
+          const pr = parseResponseOpt(resp, sid, h3clientCtl(cl), al_equal(method, "HEAD"), true);
+          if ((pr === null)) {
+            send(h3clientCtl(cl), H3QpackCancel(sid));
+            return null;
+          } else {
+            return pr;
+          }
         }
       }
     }
