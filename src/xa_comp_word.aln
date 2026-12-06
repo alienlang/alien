@@ -36,6 +36,11 @@
     ((equal name "bytes-xxh64-low") (list 4 "rt_b_bytes_xxh64_low" "rt_clo_bytes_xxh64_low"))
     ((equal name "strbuf-push-f64!") (list 2 "rt_b_strbuf_push_f64" "rt_clo_strbuf_push_f64"))
     ((equal name "strbuf-push-f32!") (list 2 "rt_b_strbuf_push_f32" "rt_clo_strbuf_push_f32"))
+    ((equal name "bytes-aes128-ecb-block") (list 2 "rt_b_bytes_aes128_ecb_block" "rt_clo_bytes_aes128_ecb_block"))
+    ((equal name "bytes-aes128-gcm-seal") (list 4 "rt_b_bytes_aes128_gcm_seal" "rt_clo_bytes_aes128_gcm_seal"))
+    ((equal name "bytes-aes128-gcm-open") (list 4 "rt_b_bytes_aes128_gcm_open" "rt_clo_bytes_aes128_gcm_open"))
+    ((equal name "bytes-chacha20-poly1305-seal") (list 4 "rt_b_bytes_chacha20_poly1305_seal" "rt_clo_bytes_chacha20_poly1305_seal"))
+    ((equal name "bytes-chacha20-poly1305-open") (list 4 "rt_b_bytes_chacha20_poly1305_open" "rt_clo_bytes_chacha20_poly1305_open"))
     (t nil)))
 
 ;; The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -64,26 +69,36 @@
 (def xa-word-xxh-p (hn)
   (xa-str-in hn "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low"))
 
+;; The 4-argument AEAD seal/open builtins `(key nonce aad data)`.
+(def xa-word-aead4-p (hn)
+  (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes128-gcm-open"
+                "bytes-chacha20-poly1305-seal" "bytes-chacha20-poly1305-open"))
+
 ;; Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
-;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps, a fixnum for XXH32 and the XXH64 low word, an int for XXH64.
+;; f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
+;; XXH64 low word, an int for XXH64.
 (def xa-word-ret-type (hn argc)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) "f64")
     ((and (equal argc 2) (equal hn "f64-vec-make")) "f64-vec")
     ((and (equal argc 2) (equal hn "vec-make")) "vec")
+    ((and (equal argc 2) (equal hn "bytes-aes128-ecb-block")) "str")
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (if (equal hn "bytes-xxh64") "int" 1))
+    ((and (equal argc 4) (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-chacha20-poly1305-seal")) "str")
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
-;; offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps a string, and the range hashes a string,
-;; two fixnum bounds and an exact integer seed.
+;; offset, f64-vec-make an integer count and any number, vec-make an integer count and any fill, the ASCII case maps
+;; and AEAD builtins take strings, and the range hashes a string, two fixnum bounds and an exact integer seed.
 (def xa-word-arg-type (hn argc idx)
   (cond
     ((and (equal argc 2) (xa-word-f64load-p hn)) (if (equal idx 0) "str" 1))
     ((and (equal argc 2) (xa-str-in hn "f64-vec-make" "vec-make")) (if (equal idx 0) 1 0))
+    ((and (equal argc 2) (equal hn "bytes-aes128-ecb-block")) "str")
     ((and (equal argc 1) (xa-word-case-p hn)) "str")
     ((and (equal argc 4) (xa-word-xxh-p hn)) (cond ((equal idx 0) "str") ((equal idx 3) "int") (t 1)))
+    ((and (equal argc 4) (xa-word-aead4-p hn)) "str")
     (t 0)))
 
 ;; Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
@@ -97,7 +112,9 @@
     ((xa-word-rt-f64-p rtn) "f64")
     ((equal rtn "rt_b_f64_vec_make") "f64-vec")
     ((equal rtn "rt_b_vec_make") "vec")
-    ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase") "string")
+    ((xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase"
+                    "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal"
+                    "rt_b_bytes_chacha20_poly1305_seal") "string")
     ((xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low") "fix")
     (t nil)))
 
@@ -116,28 +133,32 @@
 (def xa-word-rt-fixres-p (rtn)
   (or (xa-word-rt-fix-p rtn) (equal (xa-word-rt-kind rtn) "fix")))
 
-;; Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins and the
-;; in-place writability probe of the inline appends (both backend kits omit their GC frame bookkeeping).
+;; Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
+;; in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
 (def xa-word-rt-nogc-p (rtn)
-  (or (xa-word-rt-fix-p rtn) (equal rtn "rt_w1d_strbuf_writable")))
+  (or (xa-word-rt-fix-p rtn)
+      (xa-str-in rtn "rt_w1d_strbuf_writable" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
+                     "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2")))
 
-;; Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make and vec-make,
-;; all of fixed arity two (backend ABI descriptors).
+;; Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
+;; AES-ECB, all of fixed arity two (backend ABI descriptors).
 (def xa-word-rt-arity2-p (rtn)
   (or (xa-word-rt-fix-p rtn) (fx> (xa-word-push-rt-width rtn) 0) (fx> (xa-word-pushf-rt-width rtn) 0)
-      (xa-word-rt-f64-p rtn) (equal rtn "rt_b_f64_vec_make") (equal rtn "rt_b_vec_make")))
+      (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block")))
 
-;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps and the inline
-;; FBIP ownership probes, so call liveness keeps only the first argument register (AArch64 calls the probes;
-;; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline).
+;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the inline
+;; FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and `rt_w1d_vec_writable` inline),
+;; and the AEAD hardware leaf entrypoints.
 (def xa-word-rt-arity1-p (rtn)
   (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_w1d_strbuf_writable" "rt_w1d_vec_writable"
-             "rt_w1d_in_nursery"))
+             "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
+             "rt_aead_aes128_gcm_hw" "rt_aead_chacha20_avx2"))
 
-;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, so call liveness
-;; keeps only the first four argument registers.
+;; Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
 (def xa-word-rt-arity4-p (rtn)
-  (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"))
+  (xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64" "rt_b_bytes_xxh64_low"
+             "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
+             "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)

@@ -779,10 +779,14 @@
                       (record-skip t125 "t_r107_dw_lakehouse_nonce_http [aarch64]: build/alien CLI not found")))
               (t127 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t126 acr-comp alien-cli qemu "t_r107_dw_lakehouse_nonce_http" "1" 240 verbose)
-                      (record-skip t126 "t_r107_dw_lakehouse_nonce_http W=1 [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t127 0))
-                     " FAIL=" (str (at t127 1)) " SKIP=" (str (at t127 2)) " ==="))
-         (if (fx= (at t127 1) 0) 0 1))))))
+                      (record-skip t126 "t_r107_dw_lakehouse_nonce_http W=1 [aarch64]: build/alien CLI not found")))
+              (t128 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                      (run-a64-lib-case-flags t127 acr-comp alien-cli qemu "t62_acr_hw_aead_tls_psk" "4" 240 verbose
+                        (list "--strict-types"))
+                      (record-skip t127 "t62_acr_hw_aead_tls_psk [aarch64]: build/alien CLI not found"))))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t128 0))
+                     " FAIL=" (str (at t128 1)) " SKIP=" (str (at t128 2)) " ==="))
+         (if (fx= (at t128 1) 0) 0 1))))))
 
 ;; This script's arguments: argv after the program name, minus one leading `--`. The `cli-args` builtin sees only the
 ;; arguments after a `--`, so under alien-run (and `make test-acr-a64`, which passes --qemu) it dropped every option.

@@ -28,7 +28,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Range Hashes (`3`)](#range-hashes-3)
   - [String Builder Integer Appends (`4`)](#string-builder-integer-appends-4)
   - [String Builder Float Appends (`2`)](#string-builder-float-appends-2)
-- [6. Cryptography (`2`)](#6-cryptography-2)
+- [6. Cryptography (`7`)](#6-cryptography-7)
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`16`)](#7-unchecked-61-bit-fixnum--bitwise-operations-16)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
@@ -224,7 +224,7 @@ Unshadowed predicates (`null`, `not`, `pairp`, `symbolp`, `stringp`, `numberp`, 
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1086)); see [Tail Calls](language-guide.md#tail-calls). |
+| [`funcall`](../src/xa_air_rt_w1_sys.aln#L156) | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1104)); see [Tail Calls](language-guide.md#tail-calls). |
 | [`apply`](../src/xa_air_rt_w1_sys.aln#L164) | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | [`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2285) | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | [`format-sexp`](../src/xa_air_rt_core_str.aln#L1202) | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
@@ -550,14 +550,21 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 ---
 
-## 6. Cryptography (`2`)
+## 6. Cryptography (`7`)
 
-Both primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
+These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`sha256`](../src/xa_air_rt_w1_data_str.aln#L960) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
 | [`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1189) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
+| [`bytes-aes128-ecb-block`](../src/xa_air_rt_w1_data_aead.aln#L525) | `(bytes-aes128-ecb-block key block)` | `pure` | Encrypt one 16-byte block under a 16-byte AES-128 key (FIPS 197), for QUIC header protection. Uses AES-NI when available, otherwise a portable arithmetic S-box without secret-indexed table lookups. Other lengths are fatal. |
+| [`bytes-aes128-gcm-seal`](../src/xa_air_rt_w1_data_aead.aln#L553) | `(bytes-aes128-gcm-seal key nonce aad pt)` | `pure` | AES-128-GCM (NIST SP 800-38D) with a 16-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AES-NI + PCLMULQDQ 4-block path on x86-64, bit-identical portable path elsewhere or under `ALIEN_NO_HW_AEAD=1`. Bad key/nonce lengths and `pt` over `2^36 - 32` bytes are fatal. |
+| [`bytes-aes128-gcm-open`](../src/xa_air_rt_w1_data_aead.aln#L582) | `(bytes-aes128-gcm-open key nonce aad ct-tag)` | `pure` | Compare the full tag before decrypting. Returns plaintext on success, or `nil` on authentication failure or short input. |
+| [`bytes-chacha20-poly1305-seal`](../src/xa_air_rt_w1_data_aead.aln#L634) | `(bytes-chacha20-poly1305-seal key nonce aad pt)` | `pure` | ChaCha20-Poly1305 (RFC 8439) with a 32-byte key and 12-byte nonce: returns `ciphertext || tag(16)`. AVX2 4-block keystream on x86-64 when available. `pt` over `2^38 - 64` bytes (32-bit block counter exhaustion) is fatal. |
+| [`bytes-chacha20-poly1305-open`](../src/xa_air_rt_w1_data_aead.aln#L662) | `(bytes-chacha20-poly1305-open key nonce aad ct-tag)` | `pure` | Verify the Poly1305 tag in constant time before decrypting; returns the plaintext or `nil` on authentication failure or short input. |
+
+The five AEAD builtins are not modeled by the proof tools (`alien-verify` and `alien-lean` reject them in verified code) and are not yet implemented by `alien-eval`, which reports them as unbound; both behaviors fail closed. The TLS 1.3 stack in `lib/acr_tls.aln` uses them for record protection and `lib/acr_tls_psk.aln` for RFC 8446 session tickets.
 
 ---
 

@@ -1105,7 +1105,7 @@ func xaBeA64MergeTopFused(topRes any, mpl any, newId any) any {
 // local
 func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any) any {
 	if alTruthy(usesJitP) {
-		return xaAirRtFullRawAndLblMap()
+		return xaAirRtFullRawAndLblMapFor("aarch64")
 	} else {
 		extraRoots := xaAirM4bUnbackedJitRoots(refs, bcloRefs, roots, true)
 		raw := xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, alSym("compact"), nil)

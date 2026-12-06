@@ -941,7 +941,13 @@ function xaAirRtW1dData() {
                     simdHmask,
                     cons(
                       simdDelim,
-                      cons(simdAtomK, cons(bit32, cons(hmacConsts, cons(crc32cS8, cons(mask8Idx, strs)))))
+                      cons(
+                        simdAtomK,
+                        cons(
+                          bit32,
+                          cons(hmacConsts, cons(crc32cS8, cons(mask8Idx, xaAppendFast(strs, xaAirRtW1dAeadData()))))
+                        )
+                      )
                     )
                   )
                 )
@@ -9541,6 +9547,7 @@ function xaAirRtW1dRoutines() {
   const __th_8 = xaAppendFast(xaAirRtW1dBeam(), __th_7);
   const __th_9 = xaAppendFast(xaAirRtW1dRng(), __th_8);
   const __th_10 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_9);
-  return xaAppendFast(xaAirRtW1dPolyRoutines(), __th_10);
+  const __th_11 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_10);
+  return xaAppendFast(xaAirRtW1dAeadRoutines(), __th_11);
 }
 
