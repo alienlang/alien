@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5] ...
 ;;;   (default: all)
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
@@ -296,6 +296,15 @@
 ;;;         adversarial-review regressions (tests/exp_quant_regress_test.aln) in every mode and on AArch64, and the hostile
 ;;;         suite (tests/exp_quant_hostile_test.aln: over 160,000 mutated calls, 0 raises, PEAK_LIVE <= 64 MiB) at -O2
 ;;;         and -O2 GC64K.
+;;;   html5 exp.html5 (html5_tok, html5_ent, html5_tags, html5_dom, html5_body, html5_tree, html5_table), exp.html5_sanitize
+;;;         and exp.css_selector (css_selector_parse): zero-caps strict compile checks of every module, the conformance
+;;;         suite (tests/exp_html5_test.aln: tree construction, fragments, document modes, entities, DOM API, limits,
+;;;         56 XSS payloads re-parsed and checked, 165 selector cases, specificity; SHA-256 digest pinned across -O1,
+;;;         -O2, GC64K and AArch64 -O2 under qemu-aarch64), the hostile suite (tests/exp_html5_hostile_test.aln: crafted
+;;;         nesting, token, selector and size bombs plus 6,000 mutants in every mode, 60,000 mutants at -O2 and GC64K,
+;;;         0 raises, 0 sanitizer non-fixpoints, bounded time and RSS), the adversarial-review regressions
+;;;         (tests/exp_html5_regress_test.aln, H1-H4 and M1-M4, all modes and AArch64), and the bench/html5 C baseline
+;;;         under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
@@ -3699,6 +3708,64 @@
     (run-peak-live-modes repo-dir alien "exp_quant_hostile 0 raises" "tests/exp_quant_hostile_test.aln"
       (list "--strict-types" "--caps" "none") "QUANT_HOSTILE_OK" 67108864 (list 'o2 'o2gc))))
 
+;; Runs the 60,000-mutant HTML5 document and selector fuzz suite in one mode (-O2 or -O2 GC64K).
+(def- run-html5-fuzz60k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_html5_hostile 60,000 document/selector mutants: 0 raises " (mode-label mode))
+    (append (cons alien (mode-flags mode))
+            (list "--strict-types" "--caps" "io,fs-ro,try" "--lib-dir" "lib"
+                  "--file" "tests/exp_html5_hostile_test.aln" "--run" "fuzz60k"))
+    nil "FUZZ60K_PASSED" tally))
+
+;; The bench/html5 C baseline built with -fsanitize=address,undefined and run on all three workloads (parse, 200
+;; queries, sanitize) over a freshly generated fixture with leak detection on; [SKIP] when no compiler links a
+;; sanitizer build.
+(def run-html5-c-sanitizer ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((cc (sanitizer-cc (list (env-nonempty-nil "ALIEN_SANITIZER_CC") (sh/which "clang.par") (sh/which "clang") (sh/which "cc")
+                                (sh/which "gcc")) tmp-dir)))
+    (if (null cc)
+      (progn (print "[SKIP] bench/html5 C baseline under ASan/LSan/UBSan: no compiler links -fsanitize=address,undefined") tally)
+      (let* ((fx (sh/path-join tmp-dir "html5_fixtures"))
+             (gen (sh/path-join tmp-dir "html5_arm"))
+             (bin (sh/path-join tmp-dir "html5_c_san"))
+             (env (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1")))
+             (t1 (run-marker-check repo-dir "bench/html5 fixture generator build"
+                   (list alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib" "--file" "bench/html5/alien_arm.aln" "--bin" gen)
+                   nil nil tally))
+             (_m (sh/exec-cmd (list "/bin/mkdir" "-p" fx) "")))
+        (->> t1
+          (run-marker-check repo-dir "bench/html5 fixtures" (list gen "--call" "main" "--args" (str (list fx "gen" "gen"))) nil "bytes=")
+          (run-marker-check repo-dir "bench/html5 C baseline build with -fsanitize=address,undefined"
+            (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                  "-o" bin "bench/html5/baseline.c")
+            nil nil)
+          (run-marker-check repo-dir "bench/html5 C baseline parse under ASan/LSan/UBSan" (list bin fx "parse" "verify") env "VERIFY_OK parse")
+          (run-marker-check repo-dir "bench/html5 C baseline 200 queries under ASan/LSan/UBSan" (list bin fx "query" "verify") env "VERIFY_OK query")
+          (run-marker-check repo-dir "bench/html5 C baseline sanitize under ASan/LSan/UBSan" (list bin fx "sanitize" "verify") env
+            "VERIFY_OK sanitize"))))))
+
+;; Section html5: zero-caps strict compiles of the HTML5 parser, sanitizer and CSS selector modules, the conformance
+;; suite with its pinned cross-mode digest in every mode and on AArch64, the hostile suite in every mode and on
+;; AArch64, the 60,000-mutant fuzz at -O2 and GC64K, the adversarial-review regressions in every mode and on
+;; AArch64, and the bench/html5 C baseline under ASan/LSan/UBSan.
+(def run-html5 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((want "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721"))
+    (->> tally
+      (run-pdf-compiles repo-dir alien tmp-dir
+        (list "html5_ent" "html5_tags" "html5_tok" "html5_dom" "html5_body" "html5_tree" "html5_table" "html5" "html5_sanitize"
+              "css_selector_parse" "css_selector"))
+      (run-modes repo-dir alien "exp_html5 conformance (trees, fragments, entities, sanitizer, selectors) --strict-types --caps none"
+        "tests/exp_html5_test.aln" (list "--strict-types" "--caps" "none") want (all-modes))
+      (run-a64-cases repo-dir alien tmp-dir "exp_html5" "tests/exp_html5_test.aln" (list "main") want)
+      (run-modes repo-dir alien "exp_html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try"
+        "tests/exp_html5_hostile_test.aln" (list "--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (all-modes))
+      (run-caps-a64 repo-dir alien tmp-dir "exp_html5_hostile" "tests/exp_html5_hostile_test.aln" "io,fs-ro,try")
+      (run-modes repo-dir alien "exp_html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try"
+        "tests/exp_html5_regress_test.aln" (list "--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" (all-modes))
+      (run-caps-a64 repo-dir alien tmp-dir "exp_html5_regress" "tests/exp_html5_regress_test.aln" "try")
+      (run-html5-fuzz60k repo-dir alien 'o2)
+      (run-html5-fuzz60k repo-dir alien 'o2gc)
+      (run-html5-c-sanitizer repo-dir alien tmp-dir))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -3794,8 +3861,9 @@
          (t82 (if (or all-p (equal section "cas")) (run-cas repo-dir alien tmp-dir t81) t81))
          (t83 (if (or all-p (equal section "dsp")) (run-dsp repo-dir alien tmp-dir t82) t82))
          (t84 (if (or all-p (equal section "fem")) (run-fem repo-dir alien tmp-dir t83) t83))
-         (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir t84) t84)))
-    (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir t85) t85)))
+         (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir t84) t84))
+         (t86 (if (or all-p (equal section "quant")) (run-quant repo-dir alien tmp-dir t85) t85)))
+    (if (or all-p (equal section "html5")) (run-html5 repo-dir alien tmp-dir t86) t86)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -4111,7 +4179,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt" "html5"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -4183,7 +4251,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt|html5] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
