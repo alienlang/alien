@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path,
 ;;;         the escape-heavy JSON codec heap bound (tests/exp_json_mem_test.aln: every exp.sjson, exp.json,
@@ -103,6 +103,12 @@
 ;;;         qemu-aarch64, the native scale and bomb gates, the randomized mutation harness (no mutant may raise,
 ;;;         2 s per-input bound) and the pyarrow differential oracle ([SKIP] without python3 + pyarrow; Python from
 ;;;         ALIEN_PYTHON_BIN or PATH).
+;;;   pdf      exp.pdf PDF 1.7 reader, text extractor and writer: zero-caps strict compile checks of every lib/exp/pdf*.aln
+;;;            module, the unit suite (--strict-types --caps none) and the crafted hostile-input suite (no raise, < 5 ms per
+;;;            case) in every mode and AArch64 -O2 under qemu-aarch64, the native scale gates (200-page report, 2,000 pages,
+;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
+;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
+;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
 ;;;   dw       AlienDW M1a+M1b suite (tests/dw/run_dw_tests.aln), the round-54 SQL frontend, mixed numeric comparison,
 ;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln) and the round-56 zone-map
 ;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
@@ -1788,6 +1794,79 @@
       (list "--strict-types" "--caps" "io,fs-ro,try") "PARQUET_FUZZ_OK" (list 'o2 'o2gc))
     (run-parquet-oracle repo-dir alien)))
 
+;; Runs the pypdf/fpdf2 oracle in one mode (env adds PDF_ORACLE_KEEP to keep its corpus): PASS on PDF_ORACLE_OK;
+;; without Python or its packages only the [SKIP] lines are printed and nothing is counted; anything else is a FAIL.
+(def run-pdf-oracle ((repo-dir str) (alien str) (mode sym) (env (list (pair str str))) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((argv (append (cons alien (mode-flags mode)) (list "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_pdf_oracle_test.aln" "--run" "main")))
+         (res (sh/exec-in-dir repo-dir env argv ""))
+         (out (cat (at res 1) (at res 2))))
+    (if (and (fx= (at res 0) 0) (s/contains out "PDF_ORACLE_SKIP"))
+      (progn (print-skips (skip-lines out)) tally)
+      (run-marker-check repo-dir (cat "exp_pdf_oracle pypdf/fpdf2 both directions " (mode-label mode)) argv env "PDF_ORACLE_OK" tally))))
+
+;; Re-checks the corpus kept by the -O2 oracle run with an aarch64-linux -O2 build under qemu-aarch64 (no Python needed
+;; there); skipped when qemu-aarch64 is absent or no corpus was kept.
+(def run-pdf-oracle-a64 ((repo-dir str) (alien str) (tmp-dir str) (keep str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "exp_pdf_oracle_a64")))
+    (cond
+      ((null qemu) (progn (print "[SKIP] exp_pdf_oracle aarch64 -O2: qemu-aarch64 not found") tally))
+      ((not (sh/file-p (sh/path-join keep "pypdf.dump"))) (progn (print "[SKIP] exp_pdf_oracle aarch64 -O2: no kept oracle corpus") tally))
+      (t (let ((t1 (run-marker-check repo-dir "exp_pdf_oracle build aarch64 -O2"
+                     (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_pdf_oracle_test.aln" "--bin" bin)
+                     nil nil tally)))
+           (if (sh/file-p bin)
+             (run-marker-check repo-dir "exp_pdf_oracle kept corpus aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main-dir")
+               (list (cons "PDF_ORACLE_DIR" keep)) "PDF_ORACLE_DIR_OK" t1)
+             t1))))))
+
+;; Section pdf: zero-caps compile checks, the unit and hostile suites in every mode and on AArch64, the scale gates, the
+;; mutation harness and the oracle.
+(def run-pdf ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((keep (sh/path-join tmp-dir "pdf_oracle_keep")))
+    (sh/exec-cmd (list "/bin/mkdir" "-p" keep) "")
+    (->> tally
+      (run-pdf-compiles repo-dir alien tmp-dir (list "pdf_obj" "pdf_filter" "pdf_enc" "pdf_afm" "pdf_read" "pdf_text" "pdf_write" "pdf_layout" "pdf"))
+      (run-modes repo-dir alien "exp_pdf --strict-types --caps none" "tests/exp_pdf_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+      (run-pure-a64 repo-dir alien tmp-dir "exp_pdf" "tests/exp_pdf_test.aln")
+      (run-modes repo-dir alien "exp_pdf_hostile crafted inputs (no raise, < 5 ms)" "tests/exp_pdf_hostile_test.aln"
+        (list "--strict-types" "--caps" "io,try,fs-ro") "ALL_TESTS_PASSED" (all-modes))
+      (run-pdf-hostile-a64 repo-dir alien tmp-dir)
+      (run-modes repo-dir alien "exp_pdf_scale 200-page report, 2k pages, 200k objects, 120k ops, 16 MiB inflate"
+        "tests/exp_pdf_scale_test.aln" (list "--strict-types" "--caps" "io") "PDF_SCALE_OK" (list 'o2))
+      (run-pdf-fuzz repo-dir alien 'o2)
+      (run-pdf-fuzz repo-dir alien 'o2gc)
+      (run-pdf-oracle repo-dir alien 'o1 nil)
+      (run-pdf-oracle repo-dir alien 'o2 (list (cons "PDF_ORACLE_KEEP" keep)))
+      (run-pdf-oracle repo-dir alien 'o2gc nil)
+      (run-pdf-oracle-a64 repo-dir alien tmp-dir keep))))
+
+;; The hostile suite on aarch64-linux -O2 under qemu-aarch64, with the emulation budget of 250 ms per case.
+(def run-pdf-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir "exp_pdf_hostile_a64")))
+    (if (null qemu) (progn (print "[SKIP] exp_pdf_hostile aarch64 -O2: qemu-aarch64 not found") tally)
+      (let ((t1 (run-marker-check repo-dir "exp_pdf_hostile build aarch64 -O2"
+                  (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file"
+                        "tests/exp_pdf_hostile_test.aln" "--bin" bin)
+                  nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir "exp_pdf_hostile aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main-emulated") nil "ALL_TESTS_PASSED" t1)
+          t1)))))
+
+;; Compiles each listed lib/exp module with --caps none --strict-types -O2.
+(def run-pdf-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (if (null mods) tally
+    (run-pdf-compiles repo-dir alien tmp-dir (cdr mods)
+      (run-marker-check repo-dir (cat "exp." (car mods) " compiles with --caps none --strict-types -O2")
+        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (cat "lib/exp/" (car mods) ".aln") "--bin"
+              (sh/path-join tmp-dir (cat (car mods) "_core")))
+        nil nil tally))))
+
+;; The fuzzers of tests/exp_pdf_hostile_test.aln in one mode: 4,000 mutated files and 1,000 random writer programs.
+(def run-pdf-fuzz ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "exp_pdf_hostile 4,000 mutated PDFs + 1,000 writer programs: no raise " (mode-label mode))
+    (append (cons alien (mode-flags mode)) (list "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file" "tests/exp_pdf_hostile_test.aln" "--run" "fuzz"))
+    nil "PDF_FUZZ_ALL_OK" tally))
+
 ;; Section dw: the AlienDW M1a+M1b suite (its file and lock tests need the default capabilities) and the round-54 and
 ;; round-56 strict pure regressions in every mode, plus the regressions on AArch64 -O2 under qemu-aarch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
@@ -2078,8 +2157,9 @@
          (t50 (if (or all-p (equal section "image")) (run-image repo-dir alien tmp-dir t49) t49))
          (t51 (if (or all-p (equal section "sqlite")) (run-sqlite repo-dir alien tmp-dir t50) t50))
          (t52 (if (or all-p (equal section "git")) (run-git repo-dir alien tmp-dir t51) t51))
-         (t53 (if (or all-p (equal section "flatbuffers")) (run-flatbuffers repo-dir alien tmp-dir t52) t52)))
-    (if (or all-p (equal section "arrow")) (run-arrow repo-dir alien tmp-dir t53) t53)))
+         (t53 (if (or all-p (equal section "flatbuffers")) (run-flatbuffers repo-dir alien tmp-dir t52) t52))
+         (t54 (if (or all-p (equal section "arrow")) (run-arrow repo-dir alien tmp-dir t53) t53)))
+    (if (or all-p (equal section "pdf")) (run-pdf repo-dir alien tmp-dir t54) t54)))
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
@@ -2087,7 +2167,7 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow"))
+        "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -2111,7 +2191,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|crypto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|sqlite|git|flatbuffers|arrow|pdf] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
