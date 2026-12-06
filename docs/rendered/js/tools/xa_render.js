@@ -55,22 +55,22 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** Print CLI usage and flag documentation for `alien-render --help` and return exit code 0. */
 /** @caps !io */
 function xarPrintHelp() {
-  print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Compact Alien Pure Code-Review Renderer");
+  print("Alien -> Python / JS / TS / Rust / Go / Erlang / C++20 / Swift / Kotlin / Compact Alien Pure Code-Review Renderer");
   print("");
   print("Usage: alien-render [options] [<in.aln>]");
   print("  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)");
-  print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|compact|alien (default: py)");
+  print("  --lang <L>           Target: py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)");
   print("  --out <out-file>     Output file path (default: stdout)");
   print("  --annotate           Emit # Alien: / // Alien: / % Alien: / ; Alien: comments above top-level defs");
   print("  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)");
-  print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++ & compact self-test suite");
+  print("  --self-test          Run built-in Python ast.parse, Node --check, gofmt -e, Erlang, C++20 g++, Swift, Kotlin & compact self-test suite");
   print("  --help, -h           Show this help message");
   return 0n;
 }
 
 /**
  * Normalize CLI `--lang` target aliases (`python`->`py`, `javascript`->`js`, `typescript`->`ts`,
- * `rs`->`rust`, `c++`/`cxx`->`cpp`, `alien`->`compact`).
+ * `rs`->`rust`, `c++`/`cxx`->`cpp`, `kt`->`kotlin`, `alien`->`compact`).
  */
 function xarNormLang(raw) {
   const low = stringDowncase(raw);
@@ -88,6 +88,10 @@ function xarNormLang(raw) {
     return "erl";
   } else if ((al_equal(low, "cpp") || al_equal(low, "c++") || al_equal(low, "cxx"))) {
     return "cpp";
+  } else if (al_equal(low, "swift")) {
+    return "swift";
+  } else if (al_truthy(xarStrEq2(low, "kotlin", "kt"))) {
+    return "kotlin";
   } else if (al_truthy(xarStrEq2(low, "compact", "alien"))) {
     return "compact";
   } else {
@@ -263,8 +267,8 @@ function xaCliMain() {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);
-      if (((idx < 1n) || (idx > 49n))) {
-        return xarErr(("invalid --st-case index (expected 1..49): " + sidx));
+      if (((idx < 1n) || (idx > 51n))) {
+        return xarErr(("invalid --st-case index (expected 1..51): " + sidx));
       } else if (al_truthy(xarStRunOne(idx, nth(2n, args)))) {
         return 0n;
       } else {
