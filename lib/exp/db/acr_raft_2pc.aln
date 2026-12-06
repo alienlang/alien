@@ -19,8 +19,9 @@
   ;; Own three OS replicas; routing keeps using all ports even after a process disappears.
   (struct Raft2pcShard (ports (vec i64)) (replicas (list Replica)))
 
-  ;; Retain only the latest completed transaction per shard and a possible unresolved tail.
-  (struct Journal (last i64) (versions (map i64 i64)) (pending (list i64)) (decision sym))
+  ;; Retain only the latest completed transaction per shard and a possible unresolved tail; done lists the
+  ;; participants of the last completed transaction (kept so compaction can restate an aborted last ID).
+  (struct Journal (last i64) (versions (map i64 i64)) (pending (list i64)) (decision sym) (done (list i64)))
 
   ;; Delegate child mode to the TCP Raft runner; pass the parent binary as the shard launcher executable.
   (def raft2pc-serve-node ((args (list str))) -> i64 (!io !fs !fs-ro !try !actors)
@@ -184,7 +185,7 @@
         (match (car xs)
           ((pc/LogPrepareStart id ports)
            (if (and (null ids) (fx> id tx) (not (null ports)))
-             (scan-journal (cdr xs) (make-journal id vs ports 'pending) (fx+ bytes (frame-size ports)))
+             (scan-journal (cdr xs) (make-journal id vs ports 'pending (journal-done j)) (fx+ bytes (frame-size ports)))
              (res/Err "invalid PREPARE in coordinator log")))
           ((pc/LogCommitDecision id ports)
            (scan-decision (cdr xs) j bytes id ports 'commit))
@@ -192,7 +193,7 @@
            (scan-decision (cdr xs) j bytes id ports 'abort))
           ((pc/LogComplete id)
            (if (and (fx= tx id) (or (eq d 'commit) (eq d 'abort)))
-             (scan-journal (cdr xs) (make-journal tx (if (eq d 'commit) (set-versions vs ids tx) vs) nil 'idle)
+             (scan-journal (cdr xs) (make-journal tx (if (eq d 'commit) (set-versions vs ids tx) vs) nil 'idle ids)
                (fx+ bytes 17))
              (res/Err "invalid COMPLETE in coordinator log")))))))
 
@@ -200,7 +201,7 @@
   (def- scan-decision ((xs (list pc/TwoPcLogEntry)) (j Journal) (bytes i64) (id i64) (ports (list i64)) (d sym))
       -> (res/Result (pair Journal i64) str)
     (if (and (eq (journal-decision j) 'pending) (fx= id (journal-last j)) (equal ports (journal-pending j)))
-      (scan-journal xs (make-journal id (journal-versions j) ports d) (fx+ bytes (frame-size ports)))
+      (scan-journal xs (make-journal id (journal-versions j) ports d (journal-done j)) (fx+ bytes (frame-size ports)))
       (res/Err "invalid decision in coordinator log")))
 
   ;; Existing 2PC frame layout: length + tag + tx + list count + eight bytes per ID + CRC.
@@ -208,7 +209,7 @@
 
   ;; Reject an invalid or truncated suffix instead of appending beyond an unreadable decision.
   (def- verify-journal ((cs pc/CoordState)) -> (res/Result Journal str) (!fs-ro !try)
-    (match (scan-journal (pc/coordstate-entries cs) (make-journal 0 (map) nil 'idle) 0)
+    (match (scan-journal (pc/coordstate-entries cs) (empty-journal) 0)
       ((res/Err e) (res/Err e))
       ((res/Ok pr)
        (let ((info (sys-lstat (journal-path (pc/coordstate-dir cs)))))
@@ -218,22 +219,66 @@
   ;; Keep the existing CRC-framed 2PC format at its canonical path.
   (def- journal-path ((dir str)) -> str (cat dir "/2pc_coord.log"))
 
-  ;; Use copy-on-write so an interrupted decision or COMPLETE append cannot tear the live journal.
+  ;; The journal state before any entry.
+  (def- empty-journal () -> Journal (make-journal 0 (map) nil 'idle nil))
+
+  ;; Group the shards of vs by their committed transaction; ks is in descending shard order, so every group
+  ;; lists its shards in ascending order.
+  (def- version-groups ((vs (map i64 i64)) (ks (list i64)) (acc (map i64 (list i64)))) -> (map i64 (list i64))
+    (if (null ks) acc
+      (let ((tx (get vs (car ks))))
+        (version-groups vs (cdr ks) (put acc tx (cons (car ks) (get-or acc tx nil)))))))
+
+  ;; Prepend one committed transaction (PREPARE, COMMIT, COMPLETE) per version, for txs in descending order.
+  (def- version-entries ((groups (map i64 (list i64))) (txs (list i64)) (acc (list pc/TwoPcLogEntry)))
+      -> (list pc/TwoPcLogEntry)
+    (if (null txs) acc
+      (let* ((tx (car txs)) (ids (get groups tx)))
+        (version-entries groups (cdr txs)
+          (cons (pc/LogPrepareStart tx ids) (cons (pc/LogCommitDecision tx ids) (cons (pc/LogComplete tx) acc)))))))
+
+  ;; Synthetic entries that replay to j: one committed transaction per distinct version (only the shards still
+  ;; at it), then the last ID when an abort left no shard at it, then any unresolved tail with its decision.
+  (def- compact-entries ((j Journal)) -> (list pc/TwoPcLogEntry)
+    (let* ((vs (journal-versions j)) (groups (version-groups vs (reverse (map-keys vs)) (map)))
+           (desc (reverse (map-keys groups))) (top (if (null desc) 0 (car desc)))
+           (tx (journal-last j)) (ids (journal-pending j)) (d (journal-decision j)) (done (journal-done j)))
+      (version-entries groups desc
+        (cond
+          ((not (null ids))
+           (cons (pc/LogPrepareStart tx ids)
+             (cond ((eq d 'commit) (list (pc/LogCommitDecision tx ids)))
+                   ((eq d 'abort) (list (pc/LogAbortDecision tx ids)))
+                   (t nil))))
+          ((and (fx> tx top) (not (null done)))
+           (list (pc/LogPrepareStart tx done) (pc/LogAbortDecision tx done) (pc/LogComplete tx)))
+          (t nil)))))
+
+  ;; Encode entries back to back.
+  (def- encode-entries ((xs (list pc/TwoPcLogEntry)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (encode-entries (cdr xs) (cons (pc/coord-encode-entry (car xs)) acc))))
+
+  ;; Append copy-on-write, so an interrupted append cannot tear the live journal, and stage the compacted
+  ;; equivalent of the existing entries rather than all history: the journal stays proportional to the shards,
+  ;; not the transactions, so replaying and rewriting it costs O(shards) per call instead of O(transactions).
   (def- log-entry ((cs pc/CoordState) (entry pc/TwoPcLogEntry))
       -> (res/Result pc/CoordState str) (!fs !fs-ro !try)
-    (let* ((dir (pc/coordstate-dir cs)) (path (journal-path dir)) (tmp (cat path ".tmp")) (prefix (read-file path))
-           (fd (fd-open tmp 117 420)))
-      (if (fx< fd 0) (res/Err "cannot stage coordinator log")
-        (let* ((out (if (fx= (fd-write-append fd prefix) (len prefix))
-                      (pc/coord-log-entry (pc/make-coordstate dir fd (pc/coordstate-entries cs)) entry)
-                      (res/Err "short coordinator log copy")))
-               (cl (fd-close fd)))
-          (match out
-            ((res/Err e) (res/Err e))
-            ((res/Ok staged)
-             (if (and (fx= cl 0) (sys-rename tmp path) (fx= (fd-fsync-dir dir) 0))
-               (res/Ok (pc/make-coordstate dir (pc/coordstate-log-fd cs) (pc/coordstate-entries staged)))
-               (res/Err "coordinator journal publication uncertain; reopen before replay"))))))))
+    (match (scan-journal (pc/coordstate-entries cs) (empty-journal) 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((dir (pc/coordstate-dir cs)) (path (journal-path dir)) (tmp (cat path ".tmp"))
+              (prefix (compact-entries (car pr))) (bs (encode-entries prefix nil)) (fd (fd-open tmp 117 420)))
+         (if (fx< fd 0) (res/Err "cannot stage coordinator log")
+           (let* ((out (if (fx= (fd-write-append fd bs) (len bs))
+                         (pc/coord-log-entry (pc/make-coordstate dir fd prefix) entry)
+                         (res/Err "short coordinator log copy")))
+                  (cl (fd-close fd)))
+             (match out
+               ((res/Err e) (res/Err e))
+               ((res/Ok staged)
+                (if (and (fx= cl 0) (sys-rename tmp path) (fx= (fd-fsync-dir dir) 0))
+                  (res/Ok (pc/make-coordstate dir (pc/coordstate-log-fd cs) (pc/coordstate-entries staged)))
+                  (res/Err "coordinator journal publication uncertain; reopen before replay"))))))))))
 
   ;; Serialize all readers/writers, reopen the journal on each call, and release both descriptors after errors.
   (def- (with-journal a !e) ((dir str) (body (fn (pc/CoordState Journal) (res/Result a str) !e)))
