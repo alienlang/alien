@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -223,13 +223,36 @@ func xaAirOptLicmNoVarsP(args any) any {
 	}
 }
 
-// True when the divisor operand of a division is an integer immediate other than zero.
-func xaAirOptLicmNonzeroImmP(opnd any) any {
-	return (pairp(opnd) &&
-		alEq(alHead(opnd), alSym("imm-i")) &&
-		pairp(alTail(opnd)) &&
-		numberp(nth(1, opnd)) &&
-		(!(nth(1, opnd) == 0)))
+// Bit mask of an integer type narrower than 64 bits, 0 for `i64` (full width) and -1 for any other type.
+func xaAirOptLicmWidthMask(dty any) any {
+	if alEqual(dty, "i8") {
+		return 255
+	} else if alEqual(dty, "i16") {
+		return 65535
+	} else if alEqual(dty, "i32") {
+		return 4294967295
+	} else if alEqual(dty, "i64") {
+		return 0
+	} else {
+		return -1
+	}
+}
+
+// True when the divisor operand of a `dty` division is an integer immediate that stays non-zero after truncation
+// to the `dty` width (so `(i 256)` divides an `i8` by zero and is rejected). Non-integer types, float immediates
+// and narrow-type immediates outside +-2^32 are conservatively rejected.
+func xaAirOptLicmNonzeroImmP(opnd any, dty any) any {
+	mask := xaAirOptLicmWidthMask(dty)
+	n := func() any { if (pairp(opnd) && alEq(alHead(opnd), alSym("imm-i")) && pairp(alTail(opnd))) { return nth(1, opnd) }; return nil }()
+	if ((!numberp(n)) || f64p(n) || (mask == -1)) {
+		return nil
+	} else if (mask == 0) {
+		return (!(n == 0))
+	} else if ((n < -4294967296) || (n > 4294967296)) {
+		return nil
+	} else {
+		return (!((n & mask) == 0))
+	}
 }
 
 // True when an item list (attributes, facts) contains a bare or keyed entry named `key`.
@@ -776,14 +799,14 @@ func xaAirOptLicmAllStableP(origs any, mapped any, cx any) any {
 }
 
 // True when the opcode class and loop summary allow executing the instruction once in the preheader.
-func xaAirOptLicmClassOkP(cls any, args any, cx any, prefixOk any) any {
+func xaAirOptLicmClassOkP(cls any, args any, dty any, cx any, prefixOk any) any {
 	if alEq(cls, alSym("pure")) {
 		return true
 	} else if alEq(cls, alSym("div")) {
 		return alAnd(
 			pairp(args),
 			func() any {
-				return alAnd(pairp(alTail(args)), func() any { return xaAirOptLicmNonzeroImmP(nth(1, args)) })
+				return alAnd(pairp(alTail(args)), func() any { return xaAirOptLicmNonzeroImmP(nth(1, args), dty) })
 			},
 		)
 	} else if alEq(cls, alSym("load")) {
@@ -821,7 +844,7 @@ func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, pre
 	cls := xaAirOptLicmOpClass(op)
 	args := xaAirInstArgs(ins)
 	if ((cls == nil) ||
-		(!(alTruthy(xaAirOptLicmClassOkP(cls, args, cx, prefixOk)))) ||
+		(!(alTruthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk)))) ||
 		(!(alTruthy(xaAirOptLicmFactsOkP(xaAirInstFacts(ins), cx, sel))))) {
 		return nil
 	} else {
@@ -902,25 +925,44 @@ func xaAirOptLicmAddUses(args any, need any) any {
 	}
 }
 
+// Adds the variables named by `len-of` facts to a name set (a hoisted fact must keep its referent dominating it).
+func xaAirOptLicmAddFactUses(facts any, need any) any {
+	if (facts == nil) {
+		return need
+	} else if (pairp(alHead(facts)) &&
+		alEqual(alHead(alHead(facts)), "len-of") &&
+		pairp(alTail(alHead(facts)))) {
+		return xaAirOptLicmAddFactUses(alTail(facts), alPut(need, nth(1, alHead(facts)), true))
+	} else {
+		return xaAirOptLicmAddFactUses(alTail(facts), need)
+	}
+}
+
 // Cost filter over the selection in reverse order (users before defs): constants and free re-tags stay only when a
-// kept instruction uses them. Returns the kept instructions in original order.
+// kept instruction uses them as an operand or `len-of` fact. Loads are never free, since dropping one would let a
+// later kept load move ahead of it. Returns the kept instructions in original order.
 func xaAirOptLicmKeep(selRev any, need any, acc any) any {
 	if (selRev == nil) {
 		return acc
 	} else {
 		ins := alHead(selRev)
 		args := xaAirInstArgs(ins)
+		op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 		dn := nth(0, alHead(xaAirInstDsts(ins)))
-		free := alOr(
-			xaAirOptLicmNoVarsP(args),
+		free := alAnd(
+			(!(alEq(xaAirOptLicmOpClass(op), alSym("load")))),
 			func() any {
-				return xaAirOptLicmFreeOpP(xaAirOptLicmOpstr(xaAirInstOp(ins)))
+				return alOr(xaAirOptLicmNoVarsP(args), func() any { return xaAirOptLicmFreeOpP(op) })
 			},
 		)
 		if (alTruthy(free) && (!(alHas(need, dn)))) {
 			return xaAirOptLicmKeep(alTail(selRev), need, acc)
 		} else {
-			return xaAirOptLicmKeep(alTail(selRev), xaAirOptLicmAddUses(args, need), alCons(ins, acc))
+			return xaAirOptLicmKeep(
+				alTail(selRev),
+				xaAirOptLicmAddFactUses(xaAirInstFacts(ins), xaAirOptLicmAddUses(args, need)),
+				alCons(ins, acc),
+			)
 		}
 	}
 }
@@ -1376,9 +1418,15 @@ func xaAirOptLicmStNegSrc() any {
 	return alCat("  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps))\n", "    (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n", "  (func licm_div ((n i64) (d i64)) -> (i64)\n", "    (attrs (effects trap div))\n", "    (block entry ((n i64) (d i64))\n", "      (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c chk done))\n", "    (block chk ()\n", "      (= (nz b1) (l.ne d (i 0)))\n", "      (br nz dv skip))\n", "    (block dv ()\n", "      (= (qd i64) (l.sdiv n d))\n", "      (= (q0 i64) (l.sdiv n (i 0)))\n", "      (= (s i64) (l.add qd q0))\n", "      (jump (lt s)))\n", "    (block skip ()\n", "      (jump (lt acc)))\n", "    (block lt ((a2 i64))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 a2)))\n", "    (block done ()\n", "      (ret acc)))\n", "  (func licm_store ((p ptr) (n i64)) -> (i64)\n", "    (attrs (effects read write div))\n", "    (block entry ((p ptr) (n i64))\n", "      (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (ln i64) (l.load (type i64) p (i 8)))\n", "      (= (c b1) (l.lt i ln))\n", "      (br c body done))\n", "    (block body ()\n", "      (l.store (type i64) p (i 8) i)\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2)))\n", "    (block done ()\n", "      (ret i)))\n", "  (func licm_call ((x val) (fx val (fix)) (n i64)) -> (i64)\n", "    (attrs (effects read alloc move hp trap div))\n", "    (block entry ((x val) (fx val (fix)) (n i64))\n", "      (jump (hdr (i 0) (i 0))))\n", "    (block hdr ((i i64) (acc i64)) (attrs loop-header)\n", "      (= (ln i64) (l.load (type i64) x (i 7)))\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (xb i64) (l.val.bits x))\n", "      (= (xm i64) (l.and xb (i 4095)))\n", "      (= (fb i64) (l.val.bits fx))\n", "      (= (fm i64) (l.sar fb (i 3)))\n", "      (= (r val) (call helper x))\n", "      (= (s1 i64) (l.add acc xm))\n", "      (= (s2 i64) (l.add s1 fm))\n", "      (= (s i64) (l.add s2 ln))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2 s)))\n", "    (block done ()\n", "      (ret acc)))\n", "  (func licm_nopre ((n i64) (k i64) (f b1)) -> (i64)\n", "    (attrs (effects div))\n", "    (block entry ((n i64) (k i64) (f b1))\n", "      (br f a b))\n", "    (block a ()\n", "      (jump (hdr (i 0))))\n", "    (block b ()\n", "      (jump (hdr (i 1))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (kk i64) (l.mul k (i 7)))\n", "      (= (i2 i64) (l.add i kk))\n", "      (= (c b1) (l.lt i2 n))\n", "      (br c (hdr i2) done))\n", "    (block done ()\n", "      (ret i)))\n")
 }
 
+// Round-2 regression fixtures: narrow divisors that truncate to zero, a hoisted `len-of` fact whose referent is a
+// free re-tag, and an all-immediate header load ahead of a variable header load.
+func xaAirOptLicmStR2Src() any {
+	return alCat("  (func licm_divw ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64)) -> (i64)\n", "    (attrs (effects trap div))\n", "    (block entry ((x8 i8) (x16 i16) (x32 i32) (x64 i64) (n i64))\n", "      (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (q8 i8) (l.sdiv x8 (i 256)))\n", "      (= (q16 i16) (l.udiv x16 (i 65536)))\n", "      (= (q32 i32) (l.srem x32 (i 4294967296)))\n", "      (= (q8n i8) (l.urem x8 (i -256)))\n", "      (= (q8ok i8) (l.sdiv x8 (i 3)))\n", "      (= (q64ok i64) (l.sdiv x64 (i 4294967296)))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2)))\n", "    (block done ()\n", "      (ret i)))\n", "  (func licm_lenof ((x val) (k i64) (n i64)) -> (i64)\n", "    (attrs (effects div))\n", "    (block entry ((x val) (k i64) (n i64))\n", "      (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (xb i64) (l.val.bits x))\n", "      (= (y i64) (l.and k (i 7)) (facts (len-of xb)))\n", "      (= (i2 i64) (l.add i y))\n", "      (jump (hdr i2)))\n", "    (block done ()\n", "      (ret i)))\n", "  (func licm_ldimm ((p ptr) (n i64)) -> (i64)\n", "    (attrs (effects read div))\n", "    (block entry ((p ptr) (n i64))\n", "      (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header)\n", "      (= (g i64) (l.load (type i64) (data licm_d) (i 0)))\n", "      (= (ln i64) (l.load (type i64) p (i 8)))\n", "      (= (c b1) (l.lt i ln))\n", "      (br c body done))\n", "    (block body ()\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump (hdr i2)))\n", "    (block done ()\n", "      (ret i)))\n")
+}
+
 // Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 func xaAirOptLicmStMod() any {
-	src := alCat("(air-module licm_st (attrs privileged)\n", alCat(xaAirOptLicmStPosSrc(), alCat(xaAirOptLicmStNegSrc(), ")\n")))
+	src := alCat("(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n", alCat(xaAirOptLicmStPosSrc(), alCat(xaAirOptLicmStNegSrc(), alCat(xaAirOptLicmStR2Src(), ")\n"))))
 	pr := xaAirParseStr(src)
 	if alTruthy(xaAirErrP(pr)) {
 		return nil
@@ -1395,6 +1443,23 @@ func xaAirOptLicmStAtP(m any, fname any, dn any, bname any) any {
 	fn := xaAirOptLicmStFindFn(m, fname)
 	return ((!(fn == nil)) &&
 		alEqual(xaAirOptLicmStDefBlk(fn, dn), func() any { if (bname == nil) { return xaAirBlkName(alVecRef(xaAirFnBlocks(fn), 0)) }; return bname }()))
+}
+
+// Round-2 checks over the transformed module `m`: truncated-zero divisors stay, non-zero ones move, a `len-of`
+// referent moves with its user, and an immediate header load stays ordered before the variable load it precedes.
+func xaAirOptLicmStR2Checks(m any) any {
+	return []any{
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q8", "body"), "licm-div-i8-256"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q16", "body"), "licm-div-i16-65536"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q32", "body"), "licm-div-i32-2^32"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q8n", "body"), "licm-div-i8-neg256"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q8ok", "entry"), "licm-div-i8-3"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_divw", "q64ok", "entry"), "licm-div-i64-2^32"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_lenof", "y", "entry"), "licm-lenof-user"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_lenof", "xb", "entry"), "licm-lenof-referent"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_ldimm", "g", "entry"), "licm-ldimm-kept"),
+		xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_ldimm", "ln", "entry"), "licm-ldimm-next"),
+	}
 }
 
 // Runs the LICM self-test: positive hoists land in the expected preheaders, every negative stays put, and the
@@ -1433,7 +1498,7 @@ func xaAirOptLicmSelftest() any {
 			xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_call", "fm", "entry"), "licm-gc-fix-bits"),
 			xaAirOptLicmStCheck(xaAirOptLicmStAtP(m, "licm_nopre", "kk", "hdr"), "licm-no-preheader"),
 		}
-		return xaAirOptLicmStFails(checks, nil)
+		return xaAirOptLicmStFails(append(checks, xaAirOptLicmStR2Checks(m)), nil)
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1457 fns, 0 structs | 161 effectful]
+// [Alien pure view (ts) | 1459 fns, 0 structs | 161 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -15152,6 +15152,8 @@ xaeDefB(xaeBStrbufToStr, "strbuf-to-str", strbufToStr, any);
 
 xaeDefB(xaeBStrbufClear, "strbuf-clear!", strbufClearBang, any);
 
+xaeDefB(xaeBStrbufPushBackref, "strbuf-push-backref!", strbufPushBackrefBang, any, any, any);
+
 /** Delegate span validation and copy-on-write to the native shared append. */
 // local
 function xaeBStrbufPushSlice(args: readonly unknown[], genv: unknown): Strbuf {
@@ -23111,7 +23113,8 @@ export function xaeNflPk3(rev: unknown, i: unknown, ma: unknown, mb: unknown, mc
   if ((rev === null)) {
     return stk;
   } else {
-    return xaeNflPk3(tail(rev), al_wrap((i - 1n)), ma, mb, mc, cons(cons(((i === 0n) ? ma : ((i === 1n) ? mb : mc)), head(rev)), stk));
+    const m = ((i === 0n) ? ma : ((i === 1n) ? mb : mc));
+    return xaeNflPk3(tail(rev), al_wrap((i - 1n)), ma, mb, mc, cons(cons(m, head(rev)), stk));
   }
 }
 
@@ -23139,6 +23142,26 @@ export function xaeNflPopN(n: bigint, vals: readonly unknown[], acc: unknown): [
     return cons(acc, vals);
   } else {
     return xaeNflPopN(al_wrap((n - 1n)), tail(vals), cons(head(vals), acc));
+  }
+}
+
+/** True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write). */
+export function xaeNflSameP(a: unknown, b: unknown): unknown {
+  if (al_eq(a, b)) {
+    return true;
+  } else if ((pairp(a) && pairp(b) && al_eq(head(a), head(b)))) {
+    return xaeNflSameP(tail(a), tail(b));
+  } else {
+    return null;
+  }
+}
+
+/** True when rebuilt element list `xs` matches vector `v` from index `i` elementwise by `eq`. */
+export function xaeNflVecSameP(xs: unknown, v: unknown, i: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else {
+    return (al_eq(head(xs), al_at(v, i)) ? xaeNflVecSameP(tail(xs), v, al_wrap((i + 1n))) : null);
   }
 }
 
@@ -23198,19 +23221,19 @@ export function xaeNflVisitQqPair(kind: unknown, x: unknown, stk: unknown, vals:
     const dtl = xaeNflListTail(x);
     const stk1 = (
       (!(dtl === null))
-        ? cons(cons(kind, dtl), cons(cons(7n, n), stk))
-        : cons(cons(2n, cons(n, null)), stk)
+        ? cons(cons(kind, dtl), cons(cons(7n, cons(n, x)), stk))
+        : cons(cons(2n, [n, null, x]), stk)
     );
     return xaeNflLoop(xaeNflPk3(xaeNflRevKids(x, null), al_wrap((n - 1n)), kind, kind, kind, stk1), vals);
   } else if (((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")) &&
     pairp(tl) &&
     (tail(tl) === null))) {
     const nk = ((kind === 10n) ? 1n : al_wrap((kind - 1n)));
-    return xaeNflLoop(cons(cons(1n, hd), cons(cons(nk, head(tl)), cons(cons(2n, cons(2n, null)), stk))), vals);
+    return xaeNflLoop(cons(cons(1n, hd), cons(cons(nk, head(tl)), cons(cons(2n, [2n, null, x]), stk))), vals);
   } else if ((al_equal(hn, "quasiquote") && pairp(tl) && (tail(tl) === null))) {
-    return xaeNflLoop(cons(cons(1n, hd), cons(cons(al_wrap((kind + 1n)), head(tl)), cons(cons(2n, cons(2n, null)), stk))), vals);
+    return xaeNflLoop(cons(cons(1n, hd), cons(cons(al_wrap((kind + 1n)), head(tl)), cons(cons(2n, [2n, null, x]), stk))), vals);
   } else {
-    return xaeNflLoop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8n, null), stk))), vals);
+    return xaeNflLoop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8n, x), stk))), vals);
   }
 }
 
@@ -23225,8 +23248,8 @@ export function xaeNflVisitPair(kind: unknown, x: unknown, stk: unknown, vals: u
     const md = xaeNflModes(kind, hn);
     const stk1 = (
       ((!(tl === null)) && ((kind === 4n) || ((kind === 6n) && f64p(tl))))
-        ? cons(cons(nth(2n, md), tl), cons(cons(7n, n), stk))
-        : cons(cons(2n, cons(n, tl)), stk)
+        ? cons(cons(nth(2n, md), tl), cons(cons(7n, cons(n, x)), stk))
+        : cons(cons(2n, [n, tl, x]), stk)
     );
     return xaeNflLoop(xaeNflPk3(xaeNflRevKids(x, null), al_wrap((n - 1n)), head(md), nth(1n, md), nth(2n, md), stk1), vals);
   }
@@ -23238,7 +23261,7 @@ export function xaeNflVisit(kind: unknown, x: unknown, stk: unknown, vals: unkno
     return xaeNflVisitPair(kind, x, stk, vals);
   } else if (vecp(x)) {
     const n = al_len(x);
-    return xaeNflLoop(xaeNflPushVecElems(x, al_wrap((n - 1n)), xaeNflVecMode(kind), cons(cons(3n, n), stk)), vals);
+    return xaeNflLoop(xaeNflPushVecElems(x, al_wrap((n - 1n)), xaeNflVecMode(kind), cons(cons(3n, cons(n, x)), stk)), vals);
   } else if (f64p(x)) {
     return xaeNflLoop(stk, cons(xaeNflF64Atom(kind, x), vals));
   } else {
@@ -23246,7 +23269,10 @@ export function xaeNflVisit(kind: unknown, x: unknown, stk: unknown, vals: unkno
   }
 }
 
-/** Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys. */
+/**
+ * Iterative stack machine normalizing code-position f64 literals to (quote <f64>) and rejecting float case keys,
+ * reusing unchanged pairs and vectors by identity (`eq`) so shared datums never split.
+ */
 export function xaeNflLoop(stk: unknown, vals: unknown): unknown {
   if ((stk === null)) {
     return head(vals);
@@ -23255,16 +23281,18 @@ export function xaeNflLoop(stk: unknown, vals: unknown): unknown {
     const kind = head(fr);
     const x = tail(fr);
     if ((kind === 2n)) {
-      const pr = xaeNflPopN(head(x), vals, tail(x));
-      return xaeNflLoop(tail(stk), cons(head(pr), tail(pr)));
+      const pr = xaeNflPopN(head(x), vals, nth(1n, x));
+      return xaeNflLoop(tail(stk), cons((al_truthy(xaeNflSameP(head(pr), nth(2n, x))) ? nth(2n, x) : head(pr)), tail(pr)));
     } else if ((kind === 3n)) {
-      const pr = xaeNflPopN(x, vals, null);
-      return xaeNflLoop(tail(stk), cons(vec(...head(pr)), tail(pr)));
+      const pr = xaeNflPopN(head(x), vals, null);
+      return xaeNflLoop(tail(stk), cons((al_truthy(xaeNflVecSameP(head(pr), tail(x), 0n)) ? tail(x) : vec(...head(pr))), tail(pr)));
     } else if ((kind === 7n)) {
-      const pr = xaeNflPopN(x, tail(vals), head(vals));
-      return xaeNflLoop(tail(stk), cons(head(pr), tail(pr)));
+      const pr = xaeNflPopN(head(x), tail(vals), head(vals));
+      return xaeNflLoop(tail(stk), cons((al_truthy(xaeNflSameP(head(pr), tail(x))) ? tail(x) : head(pr)), tail(pr)));
     } else if ((kind === 8n)) {
-      return xaeNflLoop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))));
+      const a = head(tail(vals));
+      const d = head(vals);
+      return xaeNflLoop(tail(stk), cons(((al_eq(a, head(x)) && al_eq(d, tail(x))) ? x : cons(a, d)), tail(tail(vals))));
     } else {
       return xaeNflVisit(kind, x, tail(stk), vals);
     }
@@ -27061,6 +27089,10 @@ export function xaeDispatchPure2(bname: unknown, argVals: unknown, genv: unknown
     {
       return xaeBStrbufPushSlice(argVals, genv);
     }
+    case sym("strbuf-push-backref!"):
+    {
+      return xaeBStrbufPushBackref(argVals, genv);
+    }
     case sym("strbuf-push-i64!"):
     {
       return xaeBStrbufPushI64(argVals, genv);
@@ -27492,6 +27524,8 @@ export function xaeDispatchPure2(bname: unknown, argVals: unknown, genv: unknown
     case sym("ffi-memset"):
     case sym("ffi-span-eq"):
     case sym("ffi-copy-at"):
+    case sym("ffi-scan-copy-json-str"):
+    case sym("ffi-parse-i64-to"):
     case sym("ffi-read-f64-vec"):
     case sym("ffi-read-f64-vec-into!"):
     case sym("ffi-write-f64-vec"):
@@ -28098,6 +28132,7 @@ export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unkno
     case sym("strbuf-push-str!"):
     case sym("strbuf-push-slice!"):
     case sym("strbuf-push-i64!"):
+    case sym("strbuf-push-backref!"):
     case sym("strbuf-to-str"):
     case sym("strbuf-clear!"):
     {
@@ -28356,6 +28391,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("strbuf-push-str!"),
     sym("strbuf-push-slice!"),
     sym("strbuf-push-i64!"),
+    sym("strbuf-push-backref!"),
     sym("strbuf-to-str"),
     sym("strbuf-clear!"),
     sym("slice"),
@@ -28470,6 +28506,8 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
     sym("ffi-copy-at"),
+    sym("ffi-scan-copy-json-str"),
+    sym("ffi-parse-i64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
@@ -28573,6 +28611,8 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("ffi-write-f64"),
     sym("ffi-span-eq"),
     sym("ffi-copy-at"),
+    sym("ffi-scan-copy-json-str"),
+    sym("ffi-parse-i64-to"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),

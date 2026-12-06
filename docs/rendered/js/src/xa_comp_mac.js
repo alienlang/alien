@@ -1156,6 +1156,10 @@ function xaBuiltinInfoFfi(name) {
     return [3n, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"];
   } else if (al_equal(name, "ffi-copy-at")) {
     return [5n, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"];
+  } else if (al_equal(name, "ffi-scan-copy-json-str")) {
+    return [6n, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"];
+  } else if (al_equal(name, "ffi-parse-i64-to")) {
+    return [5n, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"];
   } else if (al_equal(name, "ffi-read-f64-vec")) {
     return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
   } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
@@ -1410,6 +1414,8 @@ function xaBuiltinInfoSt(name) {
     return [2n, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
   } else if (al_equal(name, "strbuf-push-slice!")) {
     return [4n, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
+  } else if (al_equal(name, "strbuf-push-backref!")) {
+    return [3n, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"];
   } else if (al_equal(name, "strbuf-push-i64!")) {
     return [2n, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
   } else if (al_equal(name, "strbuf-to-str")) {
@@ -3797,7 +3803,9 @@ function xaTypBuiltinRetFix(hname, argc) {
     } else {
       return 0n;
     }
-  } else if ((al_equal(argc, 5n) && al_equal(hname, "ffi-copy-at"))) {
+  } else if ((al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to")))) {
+    return 1n;
+  } else if ((al_equal(argc, 6n) && al_equal(hname, "ffi-scan-copy-json-str"))) {
     return 1n;
   } else {
     return 0n;

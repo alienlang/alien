@@ -8,11 +8,13 @@
     WS-GUID WS-OP-CONT WS-OP-TEXT WS-OP-BIN WS-OP-CLOSE WS-OP-PING WS-OP-PONG
     WsFrameData make-wsframedata wsframedata-fin wsframedata-opcode wsframedata-masked wsframedata-payload
     WsDecodeResult WsFrame WsNeedMore WsErr
+    WsFragment ws-fragment-new ws-fragment-step ws-decode-message-frame
     ws-sha1 ws-base64 ws-base64-decode ws-accept-key
     ws-upgrade-validate ws-upgrade-response-bytes ws-upgrade-error-response-bytes
     ws-encode-close-payload ws-encode-frame ws-encode-masked-frame ws-decode-frame)
 
   (import result :as res)
+  (import acr_ws_wire :as wire)
   (import exp.crypto :as crypto)
   (import exp.web.types :as wt)
 
@@ -263,10 +265,9 @@
   (def- xor-mask-slice ((data str) (off i64) (n i64) (mask-key str)) -> str
     (xor-mask-loop data off n (byte mask-key 0) (byte mask-key 1) (byte mask-key 2) (byte mask-key 3) 0 (strbuf-new n)))
 
-  ;; Build a 2-byte big-endian close status code followed by UTF-8 reason bytes (capped at 123 bytes per RFC 6455).
+  ;; Encode a close status and truncate its reason only at a UTF-8 character boundary.
   (def ws-encode-close-payload ((code i64) (reason str)) -> str
-    (let ((r (if (fx> (len reason) 123) (sub reason 0 123) reason)))
-      (cat (u16-be-bytes code) r)))
+    (wire/encode-close-payload code (if (wire/ws-valid-utf8-p reason) reason "")))
 
   ;; Encode an unmasked server-to-client RFC 6455 frame supporting 7-bit, 16-bit, and 64-bit lengths (control payloads capped at 125 bytes).
   (def ws-encode-frame ((fin bool) (opcode i64) (payload str)) -> str
@@ -301,8 +302,8 @@
   (def- valid-opcode-p ((op i64)) -> bool
     (or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 8) (fx= op 9) (fx= op 10)))
 
-  ;; Decode extended 64-bit payload length with MSB=0 and overflow check.
-  (def- decode-len64 ((buf str) (max-frame i64)) -> (res/Result i64 WsDecodeResult)
+  ;; Decode the canonical extended length before checking the caller's frame limit.
+  (def- decode-len64 ((buf str)) -> (res/Result i64 WsDecodeResult)
     (let ((b2 (byte buf 2)))
       (if (fx>= b2 128)
         (res/Err (WsErr 1002 "64-bit payload length MSB must be zero"))
@@ -311,26 +312,38 @@
           (if (fx> hi 268435455)
             (res/Err (WsErr 1009 "frame payload length overflows fixnum limit"))
             (let ((plen (fxor (fxshl hi 32) lo)))
-              (if (fx> plen max-frame)
-                (res/Err (WsErr 1009 "frame payload exceeds max-frame limit"))
+              (if (fx<= plen 65535)
+                (res/Err (WsErr 1002 "non-minimal 64-bit payload length"))
                 (res/Ok plen))))))))
+
+  ;; Validate semantics that do not require state from preceding frames.
+  (def- checked-frame ((fin bool) (op i64) (masked bool) (pl str) (consumed i64)) -> WsDecodeResult
+    (cond
+      ((and (fx= op (WS-OP-CLOSE)) (fx>= (len pl) 2))
+       (cond
+         ((not (wire/ws-valid-close-code-p (u16-be-at pl 0))) (WsErr 1002 "invalid close status"))
+         ((not (wire/ws-valid-utf8-p (sub pl 2 (len pl)))) (WsErr 1007 "invalid close reason"))
+         (t (WsFrame (make-wsframedata fin op masked pl) consumed))))
+      ((and fin (fx= op (WS-OP-TEXT)) (not (wire/ws-valid-utf8-p pl)))
+       (WsErr 1007 "invalid UTF-8 text"))
+      (t (WsFrame (make-wsframedata fin op masked pl) consumed))))
 
   ;; Finalize frame decoding once header length and payload length are validated.
   (def- decode-frame-payload ((buf str) (blen i64) (fin bool) (op i64) (masked bool)
                               (hdr-len i64) (plen i64) (max-frame i64)) -> WsDecodeResult
     (cond
-      ((fx> plen max-frame) (WsErr 1009 "frame payload exceeds max-frame limit"))
+      ((or (fx> plen max-frame) (fx> plen (fx- 1152921504606846975 hdr-len)))
+       (WsErr 1009 "frame payload exceeds max-frame limit"))
       ((fx< blen (fx+ hdr-len plen)) (WsNeedMore (fx+ hdr-len plen)))
       (masked
-       (let* ((m-off (fx- hdr-len 4))
-              (mk (sub buf m-off hdr-len))
+       (let* ((mk (sub buf (fx- hdr-len 4) hdr-len))
               (pl (xor-mask-slice buf hdr-len plen mk)))
-         (WsFrame (make-wsframedata fin op t pl) (fx+ hdr-len plen))))
+         (checked-frame fin op t pl (fx+ hdr-len plen))))
       (t
-       (WsFrame (make-wsframedata fin op nil (sub buf hdr-len (fx+ hdr-len plen))) (fx+ hdr-len plen)))))
+       (checked-frame fin op nil (sub buf hdr-len (fx+ hdr-len plen)) (fx+ hdr-len plen)))))
 
-  ;; Decode one RFC 6455 frame from buf, enforcing masking, RSV=0, control-frame rules, and max-frame.
-  (def ws-decode-frame ((buf str) (require-mask bool) (max-frame i64)) -> WsDecodeResult
+  ;; Decode RFC 6455 framing, optionally checking the opcode against message state first.
+  (def- ws-decode-frame-core ((buf str) (require-mask bool) (max-frame i64) (message-op i64)) -> WsDecodeResult
     (let ((blen (len buf)))
       (if (fx< blen 2)
         (WsNeedMore 2)
@@ -346,6 +359,9 @@
           (cond
             ((not (fx= rsv 0)) (WsErr 1002 "non-zero RSV bits"))
             ((not (valid-opcode-p op)) (WsErr 1002 "invalid WebSocket opcode"))
+            ((and (fx= message-op 0) (fx= op (WS-OP-CONT))) (WsErr 1002 "unexpected continuation"))
+            ((and (fx> message-op 0) (or (fx= op (WS-OP-TEXT)) (fx= op (WS-OP-BIN))))
+             (WsErr 1002 "interleaved data frame"))
             ((and is-ctrl (not fin)) (WsErr 1002 "fragmented control frame"))
             ((and is-ctrl (fx> len7 125)) (WsErr 1002 "control frame payload exceeds 125 bytes"))
             ((and (fx= op (WS-OP-CLOSE)) (fx= len7 1)) (WsErr 1002 "close frame payload cannot be 1 byte"))
@@ -356,11 +372,60 @@
              (let ((hdr-len (fx+ 4 mask-sz)))
                (if (fx< blen hdr-len)
                  (WsNeedMore hdr-len)
-                 (decode-frame-payload buf blen fin op masked hdr-len (u16-be-at buf 2) max-frame))))
+                 (let ((plen (u16-be-at buf 2)))
+                   (if (fx< plen 126)
+                     (WsErr 1002 "non-minimal 16-bit payload length")
+                     (decode-frame-payload buf blen fin op masked hdr-len plen max-frame))))))
             (t
              (let ((hdr-len (fx+ 10 mask-sz)))
                (if (fx< blen hdr-len)
                  (WsNeedMore hdr-len)
-                 (match (decode-len64 buf max-frame)
+                 (match (decode-len64 buf)
                    ((res/Err e) e)
-                   ((res/Ok plen) (decode-frame-payload buf blen fin op masked hdr-len plen max-frame))))))))))))
+                   ((res/Ok plen) (decode-frame-payload buf blen fin op masked hdr-len plen max-frame)))))))))))
+
+  ;; Decode a standalone frame without assuming anything about preceding fragments.
+  (def ws-decode-frame ((buf str) (require-mask bool) (max-frame i64)) -> WsDecodeResult
+    (ws-decode-frame-core buf require-mask max-frame -1))
+
+  ;; Track the current message and retain only bounded, nonempty text fragments.
+  (struct WsFragment (opcode i64) (size i64) (text (list str)))
+
+  ;; Reject sequencing errors at the header, before checking a new frame's payload semantics.
+  (def ws-decode-message-frame ((buf str) (require-mask bool) (max-frame i64) (state WsFragment)) -> WsDecodeResult
+    (ws-decode-frame-core buf require-mask max-frame (wsfragment-opcode state)))
+
+  ;; Start a connection with no fragmented message in progress.
+  (def ws-fragment-new () -> WsFragment
+    (make-wsfragment 0 0 nil))
+
+  ;; Check a continuation against the message bound and validate text after the final fragment.
+  (def- ws-fragment-continue ((state WsFragment) (f WsFrameData) (max-message i64)) -> (res/Result WsFragment i64)
+    (let* ((op (wsfragment-opcode state))
+           (size (wsfragment-size state))
+           (pl (wsframedata-payload f)))
+      (cond
+        ((fx= op 0) (res/Err 1002))
+        ((or (fx> size max-message) (fx> (len pl) (fx- max-message size))) (res/Err 1009))
+        (t
+         (let ((parts (if (and (fx= op (WS-OP-TEXT)) (fx> (len pl) 0))
+                        (cons pl (wsfragment-text state))
+                        (wsfragment-text state))))
+           (cond
+             ((not (wsframedata-fin f)) (res/Ok (make-wsfragment op (fx+ size (len pl)) parts)))
+             ((and (fx= op (WS-OP-TEXT)) (not (wire/ws-valid-utf8-p (bytes-concat (reverse parts)))))
+              (res/Err 1007))
+             (t (res/Ok (ws-fragment-new)))))))))
+
+  ;; Validate message sequencing on decoded frames; control frames do not interrupt a message.
+  (def ws-fragment-step ((state WsFragment) (f WsFrameData) (max-message i64)) -> (res/Result WsFragment i64)
+    (let* ((op (wsframedata-opcode f))
+           (pl (wsframedata-payload f)))
+      (cond
+        ((fx>= op 8) (res/Ok state))
+        ((fx= op (WS-OP-CONT)) (ws-fragment-continue state f max-message))
+        ((not (fx= (wsfragment-opcode state) 0)) (res/Err 1002))
+        ((fx> (len pl) max-message) (res/Err 1009))
+        ((wsframedata-fin f) (res/Ok state))
+        (t (res/Ok (make-wsfragment op (len pl)
+                     (if (and (fx= op (WS-OP-TEXT)) (fx> (len pl) 0)) (list pl) nil))))))))

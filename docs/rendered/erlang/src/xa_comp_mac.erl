@@ -1103,21 +1103,27 @@ xa_builtin_info_ffi(Name) ->
                                                                                     true -> [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"];
                                                                                     false -> case (Name =:= "ffi-copy-at") of
                                                                                         true -> [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"];
-                                                                                        false -> case (Name =:= "ffi-read-f64-vec") of
-                                                                                            true -> [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
-                                                                                            false -> case (Name =:= "ffi-read-f64-vec-into!") of
-                                                                                                true -> [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
-                                                                                                false -> case (Name =:= "ffi-write-f64-vec") of
-                                                                                                    true -> [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
-                                                                                                    false -> case (Name =:= "ffi-read-i64-vec") of
-                                                                                                        true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
-                                                                                                        false -> case (Name =:= "ffi-write-i64-vec") of
-                                                                                                            true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
-                                                                                                            false -> case (Name =:= "ffi-f64-dot-ptr") of
-                                                                                                                true -> [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
-                                                                                                                false -> case (Name =:= "ffi-f64-dot-norm-ptr") of
-                                                                                                                    true -> [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
-                                                                                                                    false -> nil
+                                                                                        false -> case (Name =:= "ffi-scan-copy-json-str") of
+                                                                                            true -> [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"];
+                                                                                            false -> case (Name =:= "ffi-parse-i64-to") of
+                                                                                                true -> [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"];
+                                                                                                false -> case (Name =:= "ffi-read-f64-vec") of
+                                                                                                    true -> [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
+                                                                                                    false -> case (Name =:= "ffi-read-f64-vec-into!") of
+                                                                                                        true -> [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
+                                                                                                        false -> case (Name =:= "ffi-write-f64-vec") of
+                                                                                                            true -> [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
+                                                                                                            false -> case (Name =:= "ffi-read-i64-vec") of
+                                                                                                                true -> [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
+                                                                                                                false -> case (Name =:= "ffi-write-i64-vec") of
+                                                                                                                    true -> [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
+                                                                                                                    false -> case (Name =:= "ffi-f64-dot-ptr") of
+                                                                                                                        true -> [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"];
+                                                                                                                        false -> case (Name =:= "ffi-f64-dot-norm-ptr") of
+                                                                                                                            true -> [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"];
+                                                                                                                            false -> nil
+                                                                                                                        end
+                                                                                                                    end
                                                                                                                 end
                                                                                                             end
                                                                                                         end
@@ -1400,35 +1406,38 @@ xa_builtin_info_st(Name) ->
                         true -> [2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
                         false -> case (Name =:= "strbuf-push-slice!") of
                             true -> [4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
-                            false -> case (Name =:= "strbuf-push-i64!") of
-                                true -> [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
-                                false -> case (Name =:= "strbuf-to-str") of
-                                    true -> [1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
-                                    false -> case (Name =:= "strbuf-clear!") of
-                                        true -> [1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
-                                        false -> case (Name =:= "str") of
-                                            true -> [1, "rt_b_str", "rt_clo_str"];
-                                            false -> case (Name =:= "stringp") of
-                                                true -> [1, "rt_b_stringp", "rt_clo_stringp"];
-                                                false -> case (Name =:= "string-length") of
-                                                    true -> [1, "rt_b_string_length", "rt_clo_string_length"];
-                                                    false -> case (Name =:= "string-ref") of
-                                                        true -> [2, "rt_b_string_ref", "rt_clo_string_ref"];
-                                                        false -> case (Name =:= "string-append") of
-                                                            true -> [-1, "rt_b_string_append", "rt_clo_string_append"];
-                                                            false -> case (Name =:= "string-downcase") of
-                                                                true -> [1, "rt_b_string_downcase", "rt_clo_string_downcase"];
-                                                                false -> case (Name =:= "string-to-symbol") of
-                                                                    true -> [1, "rt_b_string_to_symbol", "rt_clo_string_to_symbol"];
-                                                                    false -> case (Name =:= "string-to-number") of
-                                                                        true -> [1, "rt_b_string_to_number", "rt_clo_string_to_number"];
-                                                                        false -> case (Name =:= "string-eq-at") of
-                                                                            true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
-                                                                            false -> case (Name =:= "string-find") of
-                                                                                true -> [3, "rt_b_string_find", "rt_clo_string_find"];
-                                                                                false -> case (Name =:= "string-join") of
-                                                                                    true -> [2, "rt_b_string_join", "rt_clo_string_join"];
-                                                                                    false -> nil
+                            false -> case (Name =:= "strbuf-push-backref!") of
+                                true -> [3, "rt_b_strbuf_push_backref", "rt_clo_strbuf_push_backref"];
+                                false -> case (Name =:= "strbuf-push-i64!") of
+                                    true -> [2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
+                                    false -> case (Name =:= "strbuf-to-str") of
+                                        true -> [1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
+                                        false -> case (Name =:= "strbuf-clear!") of
+                                            true -> [1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
+                                            false -> case (Name =:= "str") of
+                                                true -> [1, "rt_b_str", "rt_clo_str"];
+                                                false -> case (Name =:= "stringp") of
+                                                    true -> [1, "rt_b_stringp", "rt_clo_stringp"];
+                                                    false -> case (Name =:= "string-length") of
+                                                        true -> [1, "rt_b_string_length", "rt_clo_string_length"];
+                                                        false -> case (Name =:= "string-ref") of
+                                                            true -> [2, "rt_b_string_ref", "rt_clo_string_ref"];
+                                                            false -> case (Name =:= "string-append") of
+                                                                true -> [-1, "rt_b_string_append", "rt_clo_string_append"];
+                                                                false -> case (Name =:= "string-downcase") of
+                                                                    true -> [1, "rt_b_string_downcase", "rt_clo_string_downcase"];
+                                                                    false -> case (Name =:= "string-to-symbol") of
+                                                                        true -> [1, "rt_b_string_to_symbol", "rt_clo_string_to_symbol"];
+                                                                        false -> case (Name =:= "string-to-number") of
+                                                                            true -> [1, "rt_b_string_to_number", "rt_clo_string_to_number"];
+                                                                            false -> case (Name =:= "string-eq-at") of
+                                                                                true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
+                                                                                false -> case (Name =:= "string-find") of
+                                                                                    true -> [3, "rt_b_string_find", "rt_clo_string_find"];
+                                                                                    false -> case (Name =:= "string-join") of
+                                                                                        true -> [2, "rt_b_string_join", "rt_clo_string_join"];
+                                                                                        false -> nil
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -3974,9 +3983,12 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                             true -> 1;
                             false -> 0
                         end;
-                        false -> case ((Argc =:= 5) andalso (Hname =:= "ffi-copy-at")) of
+                        false -> case ((Argc =:= 5) andalso al_truthy(xa_str_in(Hname, ["ffi-copy-at", "ffi-parse-i64-to"]))) of
                             true -> 1;
-                            false -> 0
+                            false -> case ((Argc =:= 6) andalso (Hname =:= "ffi-scan-copy-json-str")) of
+                                true -> 1;
+                                false -> 0
+                            end
                         end
                     end
                 end

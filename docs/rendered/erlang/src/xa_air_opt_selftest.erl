@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 79 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2]).
+-export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2]).
 
 %% Self-test helper looking up an optimized function record by name in an AIR module.
 xa_air_opt_st_find_fn(Mod, Fname) ->
@@ -37,6 +37,65 @@ xa_air_opt_st_count_op_insts(Insts, I, N, Opname, Acc) ->
 %% Self-test helper counting total occurrences of an opcode across an AIR function.
 xa_air_opt_st_count_op(Fn, Opname) ->
     xa_air_opt_st_count_op_blks(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)), Opname, 0).
+
+%% Self-test helper: true when an instruction is a direct `call`/`call.u` to a specific symbolic callee.
+xa_air_opt_st_is_callee_ins_p(Ins, Callee) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Args = xa_air_inst_args(Ins),
+    (((Op =:= "call") orelse (Op =:= "call.u")) andalso
+        (is_list(Args) andalso Args =/= []) andalso
+        (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+        (al_str(xa_air_v_op_arg1(al_car(Args))) =:= Callee)).
+
+%% Self-test helper: true when a terminator is a `tailcall`/`tailcall.u` to a specific symbolic callee.
+xa_air_opt_st_is_callee_term_p(Term, Callee) ->
+    case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false ->
+            Op = al_str(xa_air_term_op(Term)),
+            Targs = xa_air_term_args(Term),
+            (((Op =:= "tailcall") orelse (Op =:= "tailcall.u")) andalso
+                (is_list(Targs) andalso Targs =/= []) andalso
+                (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym') andalso
+                (al_str(xa_air_v_op_arg1(al_car(Targs))) =:= Callee))
+    end.
+
+%% Self-test helper counting `(call|tailcall ... (sym <callee>) ...)` sites across one function.
+xa_air_opt_st_count_callee_insts(Insts, I, N, Callee, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_air_opt_st_count_callee_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Callee,
+                case al_truthy(xa_air_opt_st_is_callee_ins_p(al_at(Insts, I), Callee)) of
+                    true -> al_wrap((Acc + 1));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Tail-recursive block loop backing xa-air-opt-st-count-callee.
+xa_air_opt_st_count_callee_blks(Blocks, B, Nb, Callee, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            Ic = xa_air_opt_st_count_callee_insts(Insts, 0, al_len(Insts), Callee, Acc),
+            Tc = case al_truthy(xa_air_opt_st_is_callee_term_p(Term, Callee)) of
+                true -> al_wrap((Ic + 1));
+                false -> Ic
+            end,
+            xa_air_opt_st_count_callee_blks(Blocks, al_wrap((B + 1)), Nb, Callee, Tc)
+    end.
+
+%% Self-test helper counting `(call (sym <callee>) ...)` or tail `(tailcall (sym <callee>) ...)` sites across one function.
+xa_air_opt_st_count_callee(Fn, Callee) ->
+    xa_air_opt_st_count_callee_blks(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)), Callee, 0).
 
 %% Tail-recursive block loop backing xa-air-opt-st-count-op.
 xa_air_opt_st_count_op_blks(Blocks, B, Nb, Opname, Acc) ->
@@ -919,7 +978,7 @@ xa_air_opt_st_h_fold_src() ->
 %% Supply AIR-H caller and callee cases for inlining and runtime return facts.
 % local
 xa_air_opt_st_h_inline_src() ->
-    ("  (func h_inl_leaf ((x val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (c1 val) (h.const (i 1)))\n" ++ "      (= (r val) (h.fx.add x c1))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_ret_nil ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (ret nil)))\n" ++ "  (func h_inl_noinline ((x val)) -> (val)\n" ++ "    (attrs noinline)\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_cap_io ((x val)) -> (val)\n" ++ "    (attrs (caps io))\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_2blk ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y)))\n" ++ "  (func h_inl_diamond ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (= (c b1) (h.null? x))\n" ++ "      (br c tb fb))\n" ++ "    (block tb ()\n" ++ "      (= (t0 val) (h.const (i 10)))\n" ++ "      (jump (join t0)))\n" ++ "    (block fb ()\n" ++ "      (= (f0 val) (h.const (i 20)))\n" ++ "      (jump (join f0)))\n" ++ "    (block join ((res val))\n" ++ "      (ret res)))\n" ++ "  (func h_inl_loop ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (hdr x)))\n" ++ "    (block hdr ((v val))\n" ++ "      (= (c b1) (h.null? v))\n" ++ "      (br c done hdr_loop))\n" ++ "    (block hdr_loop ()\n" ++ "      (jump (hdr v)))\n" ++ "    (block done ()\n" ++ "      (ret x)))\n" ++ "  (func h_inl_mv ((x val)) -> (val val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y x)))\n" ++ "  (func h_inl_caller ((a val) (b val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap) (caps))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (r1 val) (call (sym h_inl_leaf) a))\n" ++ "      (= (r2 val) (call (sym h_inl_ret_nil) nil))\n" ++ "      (= (r3 val) (call (sym h_inl_noinline) r1))\n" ++ "      (= (r4 val) (call (sym h_inl_2blk) r2))\n" ++ "      (= (r5 val) (call (sym h_inl_diamond) r4))\n" ++ "      (= (r6 val) (h.cons r3 r5))\n" ++ "      (ret r6 r1)))\n" ++ "  (func h_inl_rej_multi ((x val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((x val))\n" ++ "      (= (a val) (call (sym h_inl_loop) x))\n" ++ "      (= ((b val) (c val)) (call (sym h_inl_mv) a))\n" ++ "      (ret b c)))\n" ++ "  (func h_fxshr_add_fix ((x val)) -> (val val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (xf val) (h.check (kind fix) x))\n" ++ "      (= (k1 val) (h.const (i 1)))\n" ++ "      (= (sh val) (h.fx.shr xf k1))\n" ++ "      (= (c1 val) (h.const (i 10)))\n" ++ "      (= (c5 val) (h.const (i 5)))\n" ++ "      (= (s1 val) (h.add sh c1))\n" ++ "      (= (s2 val) (h.sub c5 sh))\n" ++ "      (= (c2 val) (h.check (kind fix) s1))\n" ++ "      (= (c3 val) (h.check (kind fix) s2))\n" ++ "      (ret c2 c3)))\n" ++ "  (func h_inl_self ((n val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((n val))\n" ++ "      (= (r val) (call (sym h_inl_self) n))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_cap_ok ((a val)) -> (val)\n" ++ "    (attrs (effects trap) (caps io))\n" ++ "    (block entry ((a val))\n" ++ "      (= (r val) (call (sym h_inl_cap_io) a))\n" ++ "      (ret r)))\n" ++ "  (func h_rt_facts ((a val) (b val)) -> (val val val val val)\n" ++ "    (attrs (effects read write alloc move hp trap div sync))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (f val) (call.rt (sym rt_b_f64_add) a b))\n" ++ "      (= (fc val) (h.check (kind f64) f))\n" ++ "      (= (s val) (call.rt (sym rt_b_f64_to_str) fc))\n" ++ "      (= (sc val) (h.check (kind string) s))\n" ++ "      (= (n val) (call.rt (sym rt_b_string_length) sc))\n" ++ "      (= (nc val) (h.check (kind fix) n))\n" ++ "      (= (m val) (call.rt (sym rt_b_make_map)))\n" ++ "      (= (mc val) (h.check (kind map) m))\n" ++ "      (= (y val) (call.rt (sym rt_b_sym) sc))\n" ++ "      (= (yc val) (h.check (kind symbol) y))\n" ++ "      (ret fc sc nc mc yc)))").
+    ("  (func h_inl_leaf ((x val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (c1 val) (h.const (i 1)))\n" ++ "      (= (r val) (h.fx.add x c1))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_ret_nil ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (ret nil)))\n" ++ "  (func h_inl_noinline ((x val)) -> (val)\n" ++ "    (attrs noinline)\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_cap_io ((x val)) -> (val)\n" ++ "    (attrs (caps io))\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_2blk ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y)))\n" ++ "  (func h_inl_diamond ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (= (c b1) (h.null? x))\n" ++ "      (br c tb fb))\n" ++ "    (block tb ()\n" ++ "      (= (t0 val) (h.const (i 10)))\n" ++ "      (jump (join t0)))\n" ++ "    (block fb ()\n" ++ "      (= (f0 val) (h.const (i 20)))\n" ++ "      (jump (join f0)))\n" ++ "    (block join ((res val))\n" ++ "      (ret res)))\n" ++ "  (func h_inl_loop ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (hdr x)))\n" ++ "    (block hdr ((v val))\n" ++ "      (= (c b1) (h.null? v))\n" ++ "      (br c done hdr_loop))\n" ++ "    (block hdr_loop ()\n" ++ "      (jump (hdr v)))\n" ++ "    (block done ()\n" ++ "      (ret x)))\n" ++ "  (func h_inl_mv ((x val)) -> (val val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y x)))\n" ++ "  (func h_inl_caller ((a val) (b val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap) (caps))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (r1 val) (call (sym h_inl_leaf) a))\n" ++ "      (= (r2 val) (call (sym h_inl_ret_nil) nil))\n" ++ "      (= (r3 val) (call (sym h_inl_noinline) r1))\n" ++ "      (= (r4 val) (call (sym h_inl_2blk) r2))\n" ++ "      (= (r5 val) (call (sym h_inl_diamond) r4))\n" ++ "      (= (r6 val) (h.cons r3 r5))\n" ++ "      (ret r6 r1)))\n" ++ "  (func h_inl_rej_multi ((x val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((x val))\n" ++ "      (= (a val) (call (sym h_inl_loop) x))\n" ++ "      (= ((b val) (c val)) (call (sym h_inl_mv) a))\n" ++ "      (ret b c)))\n" ++ "  (func h_fxshr_add_fix ((x val)) -> (val val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (xf val) (h.check (kind fix) x))\n" ++ "      (= (k1 val) (h.const (i 1)))\n" ++ "      (= (sh val) (h.fx.shr xf k1))\n" ++ "      (= (c1 val) (h.const (i 10)))\n" ++ "      (= (c5 val) (h.const (i 5)))\n" ++ "      (= (s1 val) (h.add sh c1))\n" ++ "      (= (s2 val) (h.sub c5 sh))\n" ++ "      (= (c2 val) (h.check (kind fix) s1))\n" ++ "      (= (c3 val) (h.check (kind fix) s2))\n" ++ "      (ret c2 c3)))\n" ++ "  (func h_inl_self ((n val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((n val))\n" ++ "      (= (r val) (call (sym h_inl_self) n))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_cap_ok ((a val)) -> (val)\n" ++ "    (attrs (effects trap) (caps io))\n" ++ "    (block entry ((a val))\n" ++ "      (= (r val) (call (sym h_inl_cap_io) a))\n" ++ "      (ret r)))\n" ++ "  (func h_rt_facts ((a val) (b val)) -> (val val val val val)\n" ++ "    (attrs (effects read write alloc move hp trap div sync))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (f val) (call.rt (sym rt_b_f64_add) a b))\n" ++ "      (= (fc val) (h.check (kind f64) f))\n" ++ "      (= (s val) (call.rt (sym rt_b_f64_to_str) fc))\n" ++ "      (= (sc val) (h.check (kind string) s))\n" ++ "      (= (n val) (call.rt (sym rt_b_string_length) sc))\n" ++ "      (= (nc val) (h.check (kind fix) n))\n" ++ "      (= (m val) (call.rt (sym rt_b_make_map)))\n" ++ "      (= (mc val) (h.check (kind map) m))\n" ++ "      (= (y val) (call.rt (sym rt_b_sym) sc))\n" ++ "      (= (yc val) (h.check (kind symbol) y))\n" ++ "      (ret fc sc nc mc yc)))\n" ++ "  (func h_tc_cold ((n val)) -> (val)\n" ++ "    (block entry ((n val))\n" ++ "      (= (c val) (h.const (i 9)))\n" ++ "      (ret c)))\n" ++ "  (func h_tc_fast ((n val)) -> (val)\n" ++ "    (block entry ((n val))\n" ++ "      (= (c b1) (h.null? n))\n" ++ "      (br c cold fast))\n" ++ "    (block fast ()\n" ++ "      (= (r val) (h.const (i 7)))\n" ++ "      (ret r))\n" ++ "    (block cold ()\n" ++ "      (tailcall (sym h_tc_cold) n)))\n" ++ "  (func h_tc_caller ((n val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((n val))\n" ++ "      (= (r val) (call (sym h_tc_fast) n))\n" ++ "      (ret r)))\n" ++ "  (func h_tc_self ((n val)) -> (val)\n" ++ "    (attrs (effects div trap))\n" ++ "    (block entry ((n val))\n" ++ "      (= (c b1) (h.null? n))\n" ++ "      (br c done rec))\n" ++ "    (block rec ()\n" ++ "      (tailcall (sym h_tc_self) n))\n" ++ "    (block done ()\n" ++ "      (ret n)))\n" ++ "  (func h_tc_self_caller ((n val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((n val))\n" ++ "      (= (r val) (call (sym h_tc_self) n))\n" ++ "      (ret r)))").
 
 %% Assemble the shared AIR-H fixture as one module for optimization and verification.
 % local
@@ -1208,9 +1267,19 @@ xa_air_opt_st_l_strength_checks(Lver, FnLs, FnLc, FnLb, FnLvc, ShlLvc, FnLms, Fn
 
 %% Check which AIR-H calls inline and which checks survive propagation in suite order.
 % local
-xa_air_opt_st_h_inline_checks(FnInlc, FnInlrj, FnFxshr, FnInls, FnInlio, FnCapRej, FnRtf) ->
+xa_air_opt_st_h_inline_checks(FnInlc, FnInlrj, FnFxshr, FnInls, FnInlio, FnCapRej, FnRtf, FnTcc, FnTcs) ->
     [
         xa_air_opt_st_check(xa_air_opt_st_call_specialization_p(), "h-known-call-specialization"),
+        xa_air_opt_st_check(
+            ((not (FnTcc =:= nil orelse FnTcc =:= [])) andalso
+                (xa_air_opt_st_count_callee(FnTcc, "h_tc_fast") =:= 0)),
+            "h-inline-cold-tailcall-helper"
+        ),
+        xa_air_opt_st_check(
+            ((not (FnTcs =:= nil orelse FnTcs =:= [])) andalso
+                (xa_air_opt_st_count_callee(FnTcs, "h_tc_self") >= 1)),
+            "h-inline-no-self-tailcall"
+        ),
         xa_air_opt_st_check(
             ((not (FnInlc =:= nil orelse FnInlc =:= [])) andalso
                 (xa_air_opt_st_count_op(FnInlc, "call") =:= 1) andalso
@@ -1800,6 +1869,14 @@ xa_air_opt_selftest() ->
         true -> nil;
         false -> xa_air_opt_st_find_fn(Hmod, "h_inl_rej_multi")
     end,
+    FnTcCaller = case (Hmod =:= nil orelse Hmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Hmod, "h_tc_caller")
+    end,
+    FnTcSelfc = case (Hmod =:= nil orelse Hmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Hmod, "h_tc_self_caller")
+    end,
     FnFxshr = case (Hmod =:= nil orelse Hmod =:= []) of
         true -> nil;
         false -> xa_air_opt_st_find_fn(Hmod, "h_fxshr_add_fix")
@@ -2042,7 +2119,17 @@ xa_air_opt_selftest() ->
         FnCbr,
         FnCbk
     ),
-    InlineChecks = xa_air_opt_st_h_inline_checks(FnInlc, FnInlrj, FnFxshr, FnInls, FnInlio, FnCapRej, FnRtf),
+    InlineChecks = xa_air_opt_st_h_inline_checks(
+        FnInlc,
+        FnInlrj,
+        FnFxshr,
+        FnInls,
+        FnInlio,
+        FnCapRej,
+        FnRtf,
+        FnTcCaller,
+        FnTcSelfc
+    ),
     NumericChecks = xa_air_opt_st_l_numeric_checks(FnLtg, FnLff, FnLfb, FnLss, FnLsd, FnLas, FnLtc),
     EdgeChecks = xa_air_opt_st_edge_checks(
         FnGvh,

@@ -3503,6 +3503,7 @@ func xaRtBssBufferP(lbl any) any {
 		alEqual(lbl, "rt_unix_fd_tab") ||
 		alEqual(lbl, "rt_shm_tab") ||
 		alEqual(lbl, "rt_proc_tab") ||
+		alEqual(lbl, "rt_mmap_tab") ||
 		alEqual(lbl, "rt_pal_futex_table") ||
 		alEqual(lbl, "rt_lib_init_errbuf"))
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 540 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 541 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5811,7 +5811,8 @@ export function xaNvlPk3(rev: unknown, i: unknown, ma: unknown, mb: unknown, mc:
   if ((rev === null)) {
     return stk;
   } else {
-    return xaNvlPk3(tail(rev), (i - 1n), ma, mb, mc, cons(cons((al_equal(i, 0n) ? ma : (al_equal(i, 1n) ? mb : mc)), head(rev)), stk));
+    const m = (al_equal(i, 0n) ? ma : (al_equal(i, 1n) ? mb : mc));
+    return xaNvlPk3(tail(rev), (i - 1n), ma, mb, mc, cons(cons(m, head(rev)), stk));
   }
 }
 
@@ -5839,6 +5840,17 @@ export function xaNvlPopN(n: unknown, vals: unknown, acc: unknown): unknown {
     return cons(acc, vals);
   } else {
     return xaNvlPopN((n - 1n), tail(vals), cons(head(vals), acc));
+  }
+}
+
+/** True when rebuilt spine `a` has every element and its terminal tail `eq` to `b` (for O(n) copy-on-write). */
+export function xaNvlSameP(a: unknown, b: unknown): unknown {
+  if (al_eq(a, b)) {
+    return true;
+  } else if ((pairp(a) && pairp(b) && al_eq(head(a), head(b)))) {
+    return xaNvlSameP(tail(a), tail(b));
+  } else {
+    return null;
   }
 }
 
@@ -5902,19 +5914,19 @@ export function xaNvlVisitQqPair(kind: unknown, x: unknown, stk: unknown, vals: 
     const dtl = xaNvlListTail(x);
     const stk1 = (
       (!(dtl === null))
-        ? cons(cons(kind, dtl), cons(cons(7n, n), stk))
-        : cons(cons(2n, cons(n, null)), stk)
+        ? cons(cons(kind, dtl), cons(cons(7n, cons(n, x)), stk))
+        : cons(cons(2n, [n, null, x]), stk)
     );
     return xaNvlLoop(xaNvlPk3(xaNvlRevKids(x, null), (n - 1n), kind, kind, kind, stk1), vals);
   } else if (((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")) &&
     pairp(tl) &&
     (tail(tl) === null))) {
     const nk = (al_equal(kind, 10n) ? 1n : (kind - 1n));
-    return xaNvlLoop(cons(cons(1n, hd), cons(cons(nk, head(tl)), cons(cons(2n, cons(2n, null)), stk))), vals);
+    return xaNvlLoop(cons(cons(1n, hd), cons(cons(nk, head(tl)), cons(cons(2n, [2n, null, x]), stk))), vals);
   } else if ((al_equal(hn, "quasiquote") && pairp(tl) && (tail(tl) === null))) {
-    return xaNvlLoop(cons(cons(1n, hd), cons(cons((kind + 1n), head(tl)), cons(cons(2n, cons(2n, null)), stk))), vals);
+    return xaNvlLoop(cons(cons(1n, hd), cons(cons((kind + 1n), head(tl)), cons(cons(2n, [2n, null, x]), stk))), vals);
   } else {
-    return xaNvlLoop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8n, null), stk))), vals);
+    return xaNvlLoop(cons(cons(kind, hd), cons(cons(kind, tl), cons(cons(8n, x), stk))), vals);
   }
 }
 
@@ -5929,8 +5941,8 @@ export function xaNvlVisitPair(kind: unknown, x: unknown, stk: unknown, vals: un
     const md = xaNvlModes(kind, hn);
     const stk1 = (
       ((!(tl === null)) && (al_equal(kind, 4n) || (al_equal(kind, 6n) && f64p(tl))))
-        ? cons(cons(nth(2n, md), tl), cons(cons(7n, n), stk))
-        : cons(cons(2n, cons(n, tl)), stk)
+        ? cons(cons(nth(2n, md), tl), cons(cons(7n, cons(n, x)), stk))
+        : cons(cons(2n, [n, tl, x]), stk)
     );
     return xaNvlLoop(xaNvlPk3(xaNvlRevKids(x, null), (n - 1n), head(md), nth(1n, md), nth(2n, md), stk1), vals);
   }
@@ -5952,7 +5964,7 @@ export function xaNvlVisit(kind: unknown, x: unknown, stk: unknown, vals: unknow
 
 /**
  * Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
- * data-reader paths.
+ * data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
  */
 export function xaNvlLoop(stk: unknown, vals: unknown): unknown {
   if ((stk === null)) {
@@ -5962,16 +5974,18 @@ export function xaNvlLoop(stk: unknown, vals: unknown): unknown {
     const kind = head(fr);
     const x = tail(fr);
     if (al_equal(kind, 2n)) {
-      const pr = xaNvlPopN(head(x), vals, tail(x));
-      return xaNvlLoop(tail(stk), cons(head(pr), tail(pr)));
+      const pr = xaNvlPopN(head(x), vals, nth(1n, x));
+      return xaNvlLoop(tail(stk), cons((al_truthy(xaNvlSameP(head(pr), nth(2n, x))) ? nth(2n, x) : head(pr)), tail(pr)));
     } else if (al_equal(kind, 3n)) {
       const pr = xaNvlPopN(x, vals, null);
       return xaNvlLoop(tail(stk), cons(cons(sym("__xa_vec_lit"), head(pr)), tail(pr)));
     } else if (al_equal(kind, 7n)) {
-      const pr = xaNvlPopN(x, tail(vals), head(vals));
-      return xaNvlLoop(tail(stk), cons(head(pr), tail(pr)));
+      const pr = xaNvlPopN(head(x), tail(vals), head(vals));
+      return xaNvlLoop(tail(stk), cons((al_truthy(xaNvlSameP(head(pr), tail(x))) ? tail(x) : head(pr)), tail(pr)));
     } else if (al_equal(kind, 8n)) {
-      return xaNvlLoop(tail(stk), cons(cons(head(tail(vals)), head(vals)), tail(tail(vals))));
+      const a = head(tail(vals));
+      const d = head(vals);
+      return xaNvlLoop(tail(stk), cons(((al_eq(a, head(x)) && al_eq(d, tail(x))) ? x : cons(a, d)), tail(tail(vals))));
     } else {
       return xaNvlVisit(kind, x, tail(stk), vals);
     }
@@ -8858,6 +8872,8 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-find-json-special") ||
           al_equal(nm, "ffi-skip-json-ws") ||
           al_equal(nm, "ffi-span-eq") ||
+          al_equal(nm, "ffi-scan-copy-json-str") ||
+          al_equal(nm, "ffi-parse-i64-to") ||
           al_equal(nm, "ffi-read-f64-vec") ||
           al_equal(nm, "ffi-read-f64-vec-into!") ||
           al_equal(nm, "ffi-write-f64-vec") ||

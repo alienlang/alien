@@ -2,7 +2,7 @@
 ;;; Macro-free internal helper sub-module imported by lib/exp/sql.aln and lib/exp/sql_weight.aln (not a public API).
 
 (module exp.sql_scope
-  (export ColInfo make-colinfo colinfo-idx colinfo-aff colinfo-name RelMeta make-relmeta relmeta-lcols relmeta-names relmeta-affs relmeta-colmap relmeta-colset build-relmeta build-relmeta-lower Source add-col-names add-str-keys str-set-union str-set-count-common scan-cost build-colmap table-source table-source-meta sources-col-count find-unqual find-qual ref-name common-cols-direct common-cols-jmap build-unqual-map hide-cols sources-named dup-alias-cols dedupe-cols)
+  (export ColInfo make-colinfo colinfo-idx colinfo-aff colinfo-name RelMeta make-relmeta relmeta-lcols relmeta-names relmeta-affs relmeta-colmap relmeta-colset relmeta-width build-relmeta build-relmeta-lower Source add-col-names add-str-keys str-set-union str-set-count-common scan-cost build-colmap table-source table-source-meta sources-col-count find-unqual find-qual ref-name common-cols-direct common-cols-jmap build-unqual-map hide-cols sources-named dup-alias-cols dedupe-cols)
   (import exp.sql_util)
   (import exp.sql_num)
 
@@ -10,8 +10,8 @@
   (struct ColInfo (idx i64) (aff i64) (name str))
 
   ;; Precomputed per-relation column metadata cached on Table and CteDef so every FROM/UPDATE/DELETE reference
-  ;; constructs a Source and fetches its column set in O(1) without rebuilding N-entry maps per reference.
-  (struct RelMeta (lcols (list str)) (names (list str)) (affs (list i64)) (colmap (map str ColInfo)) (colset (map str bool)))
+  ;; constructs a Source, fetches its column set and gets its width in O(1).
+  (struct RelMeta (lcols (list str)) (names (list str)) (affs (list i64)) (colmap (map str ColInfo)) (colset (map str bool)) (width i64))
 
   ;; Name-resolution source: whether aliased (false only for unaliased subqueries), alias, column lookup names,
   ;; display names, affinities, offset in the joined row, USING-hidden column set, and O(1) lookup map.
@@ -72,12 +72,12 @@
   (def build-relmeta ((names (list str)) (affs (list i64))) -> RelMeta
     (let ((lcols (lower-all names nil)))
       (bind (cm cs) (build-colmaps lcols names affs 0 (map) (map))
-        (make-relmeta lcols names affs cm cs))))
+        (make-relmeta lcols names affs cm cs (length names)))))
 
   ;; Precomputes RelMeta when lowercased names are already available (e.g. Table columns at CREATE TABLE time).
   (def build-relmeta-lower ((lcols (list str)) (names (list str)) (affs (list i64))) -> RelMeta
     (bind (cm cs) (build-colmaps lcols names affs 0 (map) (map))
-      (make-relmeta lcols names affs cm cs)))
+      (make-relmeta lcols names affs cm cs (length names))))
 
   ;; Source of a named relation (subquery) at row offset base.
   (def table-source ((aliased bool) (alias str) (cols (list str)) (affs (list i64)) (base i64)) -> Source

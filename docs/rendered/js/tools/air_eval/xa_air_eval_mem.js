@@ -3291,6 +3291,11 @@ function xairePackedRtSpec(rname) {
     {
       return cons(4n, strbufPushSliceBang);
     }
+    case "rt_b_strbuf_push_backref":
+    case "rt_fbip_strbuf_push_backref":
+    {
+      return cons(3n, strbufPushBackrefBang);
+    }
     case "rt_b_strbuf_push_i64":
     case "rt_fbip_strbuf_push_i64":
     {

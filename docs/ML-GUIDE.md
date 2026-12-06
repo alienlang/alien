@@ -1536,6 +1536,6 @@ Set `ALIEN_ML_PTXAS` to an executable `ptxas` path or put it on `PATH` to check 
 - **Library Modules (`lib/exp/ml/`)**:
   - Numeric substrate & formal proofs: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`, `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`
   - Alien-S-GPU, Triton-like DSL & backends: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cuda_ops.aln`, `kernels.aln`
-  - Runtime bridge: `runtime.aln`, `exec_rt.aln` + C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c)
-  - Tensors, AD, donation & fusion: `tensor.aln`, `ops.aln`, `autograd.aln`, `pytree_uniq.aln`, `graph.aln`, `fuse.aln`, `fuse_rt.aln`
+  - Runtime bridge: `runtime.aln`, `exec_rt.aln` (with `exec_wire.aln` wire formatting and `cpu_lower.aln` iterative CPU lowering) + C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c)
+  - Tensors, AD, donation & fusion: `tensor.aln` (with `shape_fast.aln`), `ops.aln`, `autograd.aln`, `pytree_uniq.aln`, `graph.aln`, `fuse.aln`, `fuse_rt.aln`
   - Models, mixed precision, RecSys, checkpoints & distributed: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `recsys.aln`, `ckpt.aln`, `dist.aln`

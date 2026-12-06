@@ -1776,7 +1776,14 @@ xa_strbuf_update_p(Hn, Argc) ->
     end of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            ((Argc =:= 4) andalso (Hn =:= "strbuf-push-slice!"))
+            case (Argc =:= case (Hn =:= "strbuf-push-backref!") of
+                true -> 3;
+                false -> 4
+            end) of
+                true ->
+                    xa_str_in(Hn, "strbuf-push-slice!", "strbuf-push-backref!");
+                false -> nil
+            end
     end.
 
 %% Filters builtin signatures by initial byte before checking arity and argument position.

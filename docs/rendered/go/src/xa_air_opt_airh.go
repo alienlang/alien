@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -503,7 +503,9 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_ffi_memset") ||
 		alEqual(rtn, "rt_ffi_find_json_special") ||
 		alEqual(rtn, "rt_ffi_skip_json_ws") ||
-		alEqual(rtn, "rt_ffi_copy_at")) {
+		alEqual(rtn, "rt_ffi_copy_at") ||
+		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
+		alEqual(rtn, "rt_ffi_parse_i64_to")) {
 		return "fix"
 	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
 		alEqual(rtn, "rt_ffi_write_u8") ||
@@ -2564,8 +2566,88 @@ func xaAirOptHInlineLeafRtP(rtName any) any {
 			alEqual(rtName, "rt_ffi_read_u8") ||
 			alEqual(rtName, "rt_ffi_write_u8") ||
 			alEqual(rtName, "rt_ffi_write_i64") ||
-			alEqual(rtName, "rt_ffi_write_f64"))
+			alEqual(rtName, "rt_ffi_write_f64") ||
+			alEqual(rtName, "rt_ffi_scan_copy_json_str") ||
+			alEqual(rtName, "rt_ffi_parse_i64_to"))
 	}
+}
+
+// True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
+// Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion
+// expansion; caller-name indirect recursion is already bounded by the 360/200-inst caller growth budget and the
+// 2-pass cap in `xa-air-opt-h-inline-local-fns`). Rejects `ret-guard`/`handler`/`noinline`/`unique`/`caps`/
+// `safepoint` attrs (accepting only absent or `(cap ffi)` matching `xa-air-opt-h-inline-call-rt-ok-p`), `unique`
+// facts, `unique` dsts, and enforces immutable-data args. Enables fast-path / cold-slow-path helper inlining.
+func xaAirOptHInlineDirCallOkP(opstr any, calleeName any, valtbl any, dataKinds any, args any, attrs any, facts any, dsts any) any {
+	return alAnd(
+		(alEqual(opstr, "call") || alEqual(opstr, "call.u")),
+		func() any {
+			return alAnd(
+				pairp(args),
+				func() any {
+					return alAnd(
+						alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+						func() any {
+							return alAnd(
+								(!(alEqual(alStr(xaAirVOpArg1(alHead(args))), calleeName))),
+								func() any {
+									return alAnd(
+										(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))),
+										func() any {
+											return alAnd(
+												(!(alTruthy(xaAirVHasAttrP(attrs, "handler")))),
+												func() any {
+													return alAnd(
+														(!(alTruthy(xaAirVHasAttrP(attrs, "noinline")))),
+														func() any {
+															return alAnd(
+																func() any {
+																	ca := xaAirVGetAttr(attrs, "cap")
+																	return ((ca == nil) || alEqual(alStr(alTail(ca)), "ffi"))
+																}(),
+																func() any {
+																	return alAnd(
+																		(!(alTruthy(xaAirVHasAttrP(attrs, "caps")))),
+																		func() any {
+																			return alAnd(
+																				(!(alTruthy(xaAirVHasAttrP(attrs, "safepoint")))),
+																				func() any {
+																					return alAnd(
+																						(!(alTruthy(xaAirVHasAttrP(attrs, "unique")))),
+																						func() any {
+																							return alAnd(
+																								(!(alTruthy(xaAirVHasFactP(facts, "unique")))),
+																								func() any {
+																									return alAnd(
+																										(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, valtbl)))),
+																										func() any {
+																											return xaAirOptHInlineDataOkP(args, dataKinds)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
@@ -2637,7 +2719,7 @@ func xaAirOptHInlineCallRtOkP(ins any, valtbl any, dataKinds any, args any, attr
 // `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
 // small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
 // existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
-func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any) any {
+func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any, calleeName any) any {
 	op := xaAirInstOp(ins)
 	opstr := alStr(op)
 	info := xaAirOpInfo(op)
@@ -2651,6 +2733,8 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any
 		dsts := xaAirInstDsts(ins)
 		if alEqual(opstr, "call.rt") {
 			return xaAirOptHInlineCallRtOkP(ins, valtbl, dataKinds, args, attrs, facts, dsts)
+		} else if (alEqual(opstr, "call") || alEqual(opstr, "call.u")) {
+			return xaAirOptHInlineDirCallOkP(opstr, calleeName, valtbl, dataKinds, args, attrs, facts, dsts)
 		} else if alTruthy(xaAirVAnyCallOpP(opstr)) {
 			return nil
 		} else if alEqual(opstr, "h.refine") {
@@ -2709,23 +2793,27 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any, allowRefineP any
 }
 
 // Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-func xaAirOptHInlineInstsOkP(insts any, i any, n any, valtbl any, dataKinds any, allowRefineP any) any {
+func xaAirOptHInlineInstsOkP(insts any, i any, n any, valtbl any, dataKinds any, allowRefineP any, calleeName any) any {
 	if (i >= n) {
 		return true
-	} else if (!(alTruthy(xaAirOptHInlineInstOkP(alVecRef(insts, i), valtbl, dataKinds, allowRefineP)))) {
+	} else if (!(alTruthy(xaAirOptHInlineInstOkP(alVecRef(insts, i), valtbl, dataKinds, allowRefineP, calleeName)))) {
 		return nil
 	} else {
-		return xaAirOptHInlineInstsOkP(insts, alWrap((i + 1)), n, valtbl, dataKinds, allowRefineP)
+		return xaAirOptHInlineInstsOkP(insts, alWrap((i + 1)), n, valtbl, dataKinds, allowRefineP, calleeName)
 	}
 }
 
-// Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining is enabled.
-func xaAirOptHInlineTermOkP(term any, nrets any, dataKinds any, allowCtrlP any) any {
+// Validates a candidate callee terminator: arity-matching ret, or jump/br/switch when multi-block inlining
+// is enabled. Also accepts a direct `tailcall`/`tailcall.u` to a non-self `imm-sym` target in multi-block
+// (allow-ctrl-p) mode: `xa-air-opt-h-inline-clone-term-tc` rewrites it into a `(call g ...)` instruction plus a
+// `(jump post-bname ...)` terminator so fast-path / cold-slow-path helpers inline end-to-end.
+func xaAirOptHInlineTermOkP(term any, nrets any, dataKinds any, allowCtrlP any, calleeName any) any {
 	if (term == nil) {
 		return nil
 	} else {
 		opstr := alStr(xaAirTermOp(term))
 		targs := xaAirTermArgs(term)
+		tattrs := xaAirTermAttrs(term)
 		return alAnd(
 			xaAirOptHInlineDataOkP(targs, dataKinds),
 			func() any {
@@ -2735,6 +2823,48 @@ func xaAirOptHInlineTermOkP(term any, nrets any, dataKinds any, allowCtrlP any) 
 					} else if (alTruthy(allowCtrlP) &&
 						(alEqual(opstr, "jump") || alEqual(opstr, "br") || alEqual(opstr, "switch"))) {
 						return true
+					} else if (alTruthy(allowCtrlP) && (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u"))) {
+						return alAnd(
+							pairp(targs),
+							func() any {
+								return alAnd(
+									alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym")),
+									func() any {
+										return alAnd(
+											(!(alEqual(alStr(xaAirVOpArg1(alHead(targs))), calleeName))),
+											func() any {
+												return alAnd(
+													(!(alTruthy(xaAirVHasAttrP(tattrs, "ret-guard")))),
+													func() any {
+														return alAnd(
+															(!(alTruthy(xaAirVHasAttrP(tattrs, "handler")))),
+															func() any {
+																return alAnd(
+																	(!(alTruthy(xaAirVHasAttrP(tattrs, "noinline")))),
+																	func() any {
+																		return alAnd(
+																			func() any {
+																				ca := xaAirVGetAttr(tattrs, "cap")
+																				return ((ca == nil) || alEqual(alStr(alTail(ca)), "ffi"))
+																			}(),
+																			func() any {
+																				return ((!(alTruthy(xaAirVHasAttrP(tattrs, "caps")))) &&
+																					(!(alTruthy(xaAirVHasAttrP(tattrs, "safepoint")))) &&
+																					(!(alTruthy(xaAirVHasAttrP(tattrs, "unique")))))
+																			},
+																		)
+																	},
+																)
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
 					} else {
 						return nil
 					}
@@ -2841,7 +2971,7 @@ func xaAirOptHInlineAcyclicP(blocks any, blkidx any) any {
 // Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 // safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
 // into a jump passing all return values to the caller's split continuation block.
-func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl any, blkidx any, dataKinds any, totInsts any, retCount any, maxInsts any) any {
+func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl any, blkidx any, dataKinds any, totInsts any, retCount any, maxInsts any, calleeName any) any {
 	if (b >= nb) {
 		return (retCount >= 1)
 	} else {
@@ -2854,8 +2984,8 @@ func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl an
 		if ((alWrap((ntot + nb)) <= maxInsts) &&
 			(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
 			alTruthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), valtbl)) &&
-			alTruthy(xaAirOptHInlineInstsOkP(insts, 0, ni, valtbl, dataKinds, true)) &&
-			alTruthy(xaAirOptHInlineTermOkP(term, nrets, dataKinds, true)) &&
+			alTruthy(xaAirOptHInlineInstsOkP(insts, 0, ni, valtbl, dataKinds, true, calleeName)) &&
+			alTruthy(xaAirOptHInlineTermOkP(term, nrets, dataKinds, true, calleeName)) &&
 			alTruthy(xaAirOptHInlineTermRefsValidP(xaAirTermArgs(term), blkidx))) {
 			return xaAirOptHInlineMultiBlksOkP(
 				blocks,
@@ -2868,6 +2998,7 @@ func xaAirOptHInlineMultiBlksOkP(blocks any, b any, nb any, nrets any, valtbl an
 				ntot,
 				nret,
 				maxInsts,
+				calleeName,
 			)
 		} else {
 			return nil
@@ -2915,7 +3046,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 						(alLen(insts) <= func() any { if alTruthy(pureP) { return 20 }; return 40 }()),
 						func() any {
 							return alAnd(
-								xaAirOptHInlineTermOkP(term, nrets, dataKinds, nil),
+								xaAirOptHInlineTermOkP(term, nrets, dataKinds, nil, xaAirFnName(fn)),
 								func() any {
 									return alAnd(
 										(xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn))),
@@ -2923,7 +3054,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 											return alAnd(
 												xaAirOptHInlineParamsOkP(xaAirFnParams(fn), valtbl),
 												func() any {
-													return xaAirOptHInlineInstsOkP(insts, 0, alLen(insts), valtbl, dataKinds, nil)
+													return xaAirOptHInlineInstsOkP(insts, 0, alLen(insts), valtbl, dataKinds, nil, xaAirFnName(fn))
 												},
 											)
 										},
@@ -2943,7 +3074,19 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 				(xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn))),
 				func() any {
 					return alAnd(
-						xaAirOptHInlineMultiBlksOkP(blocks, 0, nb, nrets, valtbl, blkidx, dataKinds, 0, 0, maxInsts),
+						xaAirOptHInlineMultiBlksOkP(
+							blocks,
+							0,
+							nb,
+							nrets,
+							valtbl,
+							blkidx,
+							dataKinds,
+							0,
+							0,
+							maxInsts,
+							xaAirFnName(fn),
+						),
 						func() any {
 							return xaAirOptHInlineAcyclicP(blocks, blkidx)
 						},
@@ -2980,15 +3123,72 @@ func xaAirOptHInlineBuildDataKinds(dataList any, acc any) any {
 	}
 }
 
-// Collects all module functions passing xa-air-opt-h-inline-callee-ok-p into a callee lookup map.
-func xaAirOptHInlineBuildCands(fns any, dataKinds any, acc any) any {
+// Indexes each module function name to its declared AIR return-type list.
+// local
+func xaAirOptHInlineBuildRetsMap(fns any, acc any) any {
 	if (fns == nil) {
 		return acc
 	} else {
 		fn := alHead(fns)
-		nacc := func() any { if alTruthy(xaAirOptHInlineCalleeOkP(fn, dataKinds)) { return alPut(acc, xaAirFnName(fn), fn) }; return acc }()
-		return xaAirOptHInlineBuildCands(alTail(fns), dataKinds, nacc)
+		return xaAirOptHInlineBuildRetsMap(alTail(fns), alPut(acc, xaAirFnName(fn), xaAirFnRets(fn)))
 	}
+}
+
+// True when every `tailcall` / `tailcall.u` terminator in `blocks` targets a known function whose return
+// signature exactly matches `fn-rets` (required because rewriting `tailcall g` to non-tail `(call g ...)`
+// enforces exact call return-arity match, unlike shorter-returning `val` tailcalls).
+// local
+func xaAirOptHInlineTcRetsMatchP(blocks any, b any, nb any, fnRets any, retsMap any) any {
+	if (b >= nb) {
+		return true
+	} else {
+		term := xaAirBlkTerm(alVecRef(blocks, b))
+		if (term == nil) {
+			return nil
+		} else {
+			opstr := alStr(xaAirTermOp(term))
+			targs := xaAirTermArgs(term)
+			if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
+				tgt := func() any { if (pairp(targs) && alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(targs))) }; return nil }()
+				if ((!(tgt == nil)) && alHas(retsMap, tgt) && alEqual(alGet(retsMap, tgt), fnRets)) {
+					return xaAirOptHInlineTcRetsMatchP(blocks, alWrap((b + 1)), nb, fnRets, retsMap)
+				} else {
+					return nil
+				}
+			} else {
+				return xaAirOptHInlineTcRetsMatchP(blocks, alWrap((b + 1)), nb, fnRets, retsMap)
+			}
+		}
+	}
+}
+
+// Accumulates inline-eligible module callees whose tailcalls match their own return signature.
+// local
+func xaAirOptHInlineBuildCandsLoop(fns any, dataKinds any, retsMap any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		ok := alAnd(
+			xaAirOptHInlineCalleeOkP(fn, dataKinds),
+			func() any {
+				return xaAirOptHInlineTcRetsMatchP(blks, 0, alLen(blks), xaAirFnRets(fn), retsMap)
+			},
+		)
+		nacc := func() any { if alTruthy(ok) { return alPut(acc, xaAirFnName(fn), fn) }; return acc }()
+		return xaAirOptHInlineBuildCandsLoop(alTail(fns), dataKinds, retsMap, nacc)
+	}
+}
+
+// Collects all module functions passing xa-air-opt-h-inline-callee-ok-p and tailcall return parity into a callee map.
+func xaAirOptHInlineBuildCands(fns any, dataKinds any, acc any) any {
+	return xaAirOptHInlineBuildCandsLoop(
+		fns,
+		dataKinds,
+		xaAirOptHInlineBuildRetsMap(fns, map[any]any{}),
+		acc,
+	)
 }
 
 // Verifies that call-site argument count and SSA types exactly match the callee's entry parameters.
@@ -3402,6 +3602,85 @@ func xaAirOptHInlineCloneTerm(term any, postBname any, callSrc any, inlSubst any
 	}
 }
 
+// Allocates fresh caller-unique SSA dsts (names `_tc_r0`..`_tc_r{k-1}`) of types `frets` for a tailcall rewrite,
+// registering each in `cur-vt`. Returns (list dsts var-ops used-names cur-vt cnt) with var-ops as the `(var name)`
+// operand list the follow-on `jump` will carry as continuation-block arguments.
+func xaAirOptHInlineTcFreshDsts(frets any, i any, n any, usedNames any, curVt any, cnt any, dstsAcc any, varsAcc any) any {
+	if (i >= n) {
+		return []any{reverse(dstsAcc), reverse(varsAcc), usedNames, curVt, cnt}
+	} else {
+		ty := alHead(frets)
+		fr := xaAirOptFreshVar("_tc_r", cnt, usedNames)
+		nm := alHead(fr)
+		ncnt := alTail(fr)
+		return xaAirOptHInlineTcFreshDsts(
+			alTail(frets),
+			alWrap((i + 1)),
+			n,
+			alPut(usedNames, nm, true),
+			alPut(curVt, nm, []any{-1, ty, nil, -1, -1, "call"}),
+			ncnt,
+			alCons([]any{nm, ty}, dstsAcc),
+			alCons([]any{alSym("var"), nm}, varsAcc),
+		)
+	}
+}
+
+// Tailcall-aware variant of `xa-air-opt-h-inline-clone-term` used by `xa-air-opt-h-inline-clone-blks-rpo-tc`.
+// Lowers `ret` into a jump to the caller's split continuation block, and lowers a non-self direct `tailcall` /
+// `tailcall.u` (as pre-validated by `xa-air-opt-h-inline-term-ok-p`) into a `(call g ...)` + `(jump post-bname ...)`
+// pair so fast-path / cold-slow-path helpers inline end-to-end. Returns (list new-term extra-insts used cur-vt cnt);
+// extra-insts is nil for non-tailcall terminators.
+func xaAirOptHInlineCloneTermTc(term any, postBname any, callSrc any, inlSubst any, bnameMap any, frets any, usedNames any, curVt any, cnt any) any {
+	opstr := alStr(xaAirTermOp(term))
+	targs := xaAirTermArgs(term)
+	tsrc := func() any {
+		s := xaAirTermSrc(term)
+		if (s == nil) {
+			return callSrc
+		} else {
+			return s
+		}
+	}()
+	if alEqual(opstr, "ret") {
+		srets := xaAirOptHInlineSubstOps(targs, inlSubst, nil)
+		return []any{
+			xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), postBname, srets}}, tsrc, nil),
+			nil,
+			usedNames,
+			curVt,
+			cnt,
+		}
+	} else if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
+		nargs := xaAirOptHInlineSubstOps(targs, inlSubst, nil)
+		tattrs := xaAirTermAttrs(term)
+		nrets := xaListLen(frets)
+		fr := xaAirOptHInlineTcFreshDsts(frets, 0, nrets, usedNames, curVt, cnt, nil, nil)
+		ndsts := nth(0, fr)
+		nvars := nth(1, fr)
+		u1 := nth(2, fr)
+		vt1 := nth(3, fr)
+		cnt1 := nth(4, fr)
+		callOp := func() any { if alEqual(opstr, "tailcall.u") { return "call.u" }; return "call" }()
+		callIns := xaAirMkInst(ndsts, callOp, nargs, nil, tsrc, tattrs)
+		jumpTerm := xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), postBname, nvars}}, tsrc, nil)
+		return []any{jumpTerm, []any{callIns}, u1, vt1, cnt1}
+	} else {
+		return []any{
+			xaAirMkTerm(
+				xaAirTermOp(term),
+				xaAirOptHInlineRewriteTermOps(targs, inlSubst, bnameMap, nil),
+				tsrc,
+				xaAirTermAttrs(term),
+			),
+			nil,
+			usedNames,
+			curVt,
+			cnt,
+		}
+	}
+}
+
 // Clones a multi-block callee's blocks in RPO order into extra-blks-m so value renamings dominate all cloned uses.
 func xaAirOptHInlineCloneBlksRpo(crpo any, cblocks any, bnameMap any, postBname any, callSrc any, usedNames any, curVt any, cnt any, inlSubst any, nextBid any, extraBlksM any) any {
 	if (crpo == nil) {
@@ -3439,6 +3718,98 @@ func xaAirOptHInlineCloneBlksRpo(crpo any, cblocks any, bnameMap any, postBname 
 			nth(0, cl),
 			nth(1, cl),
 			nth(2, cl),
+			nth(3, cl),
+			alWrap((nextBid + 1)),
+			__th_4,
+		)
+	}
+}
+
+// True when a candidate acyclic callee contains any `tailcall` / `tailcall.u` terminator that would, after
+// cloning via `xa-air-opt-h-inline-clone-term-tc`, lower to `(call caller-name ...) + (jump post ...)` inside
+// the caller: a non-tail self-recursion that the compiler can never prove bounded. Rejecting such inlinings
+// preserves mutual tail recursion (e.g. the classic `even-p` <-> `odd-p` pair) under our fast-path cold-call
+// inlining extension.
+func xaAirOptHInlineBlkTcTargetsP(blk any, callerName any) any {
+	term := xaAirBlkTerm(blk)
+	if (term == nil) {
+		return nil
+	} else {
+		opstr := alStr(xaAirTermOp(term))
+		targs := xaAirTermArgs(term)
+		return ((alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) &&
+			pairp(targs) &&
+			alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym")) &&
+			alEqual(alStr(xaAirVOpArg1(alHead(targs))), callerName))
+	}
+}
+
+// Walks every block of a candidate callee rejecting it when any tailcall terminator targets caller-name.
+func xaAirOptHInlineCalleeTcSafeP(blocks any, b any, nb any, callerName any) any {
+	if (b >= nb) {
+		return true
+	} else if alTruthy(xaAirOptHInlineBlkTcTargetsP(alVecRef(blocks, b), callerName)) {
+		return nil
+	} else {
+		return xaAirOptHInlineCalleeTcSafeP(blocks, alWrap((b + 1)), nb, callerName)
+	}
+}
+
+// Tailcall-aware RPO clone used by the fast-path / cold-slow-path AIR-H inliner: identical to
+// `xa-air-opt-h-inline-clone-blks-rpo` but threads `callee-frets` through `xa-air-opt-h-inline-clone-term-tc`
+// so block-ending `tailcall` / `tailcall.u` terminators are lowered into `(call g ...)` + `(jump post-bname ...)`.
+func xaAirOptHInlineCloneBlksRpoTc(crpo any, cblocks any, bnameMap any, postBname any, callSrc any, calleeFrets any, usedNames any, curVt any, cnt any, inlSubst any, nextBid any, extraBlksM any) any {
+	if (crpo == nil) {
+		return []any{usedNames, curVt, cnt, inlSubst, nextBid, extraBlksM}
+	} else {
+		cb := alHead(crpo)
+		cblk := alVecRef(cblocks, cb)
+		newBn := alGet(bnameMap, xaAirBlkName(cblk))
+		pr := func() any { if (cb == 0) { return []any{nil, usedNames, curVt, cnt, inlSubst} }; return xaAirOptHInlineRenameBparams(xaAirBlkParams(cblk), usedNames, curVt, cnt, inlSubst, nil) }()
+		nbparams := nth(0, pr)
+		cinsts := xaAirBlkInsts(cblk)
+		cl := xaAirOptHInlineCloneInsts(
+			cinsts,
+			0,
+			alLen(cinsts),
+			callSrc,
+			nth(1, pr),
+			nth(2, pr),
+			nth(3, pr),
+			nth(4, pr),
+			nil,
+		)
+		tr := xaAirOptHInlineCloneTermTc(
+			xaAirBlkTerm(cblk),
+			postBname,
+			callSrc,
+			nth(3, cl),
+			bnameMap,
+			calleeFrets,
+			nth(0, cl),
+			nth(1, cl),
+			nth(2, cl),
+		)
+		nterm := nth(0, tr)
+		tcExtra := nth(1, tr)
+		u2 := nth(2, tr)
+		vt2 := nth(3, tr)
+		cnt2 := nth(4, tr)
+		ninsts := xaAirListToVec(reverse(func() any { if (tcExtra == nil) { return nth(4, cl) }; return alCons(alHead(tcExtra), nth(4, cl)) }()))
+		__th_1 := cblk
+		__th_2 := xaAirBlkAttrs(__th_1)
+		__th_3 := xaAirMkBlk(nextBid, newBn, nbparams, ninsts, nterm, __th_2)
+		__th_4 := alPut(extraBlksM, nextBid, __th_3)
+		return xaAirOptHInlineCloneBlksRpoTc(
+			alTail(crpo),
+			cblocks,
+			bnameMap,
+			postBname,
+			callSrc,
+			calleeFrets,
+			u2,
+			vt2,
+			cnt2,
 			nth(3, cl),
 			alWrap((nextBid + 1)),
 			__th_4,
@@ -3563,7 +3934,12 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 							return alAnd(
 								xaAirOptHInlineArgsMatchP(cargs, cparams, curVt),
 								func() any {
-									return xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee))
+									return alAnd(
+										xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(callee)),
+										func() any {
+											return xaAirOptHInlineCalleeTcSafeP(cblocks, 0, cnb, callerName)
+										},
+									)
 								},
 							)
 						},
@@ -3664,12 +4040,13 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 				blksM1 := func() any { if (curBid < origNb) { return alPut(blksM, curBid, preBlk) }; return blksM }()
 				ex1 := func() any { if (curBid >= origNb) { return alPut(extraBlksM, curBid, preBlk) }; return extraBlksM }()
 				crpo := alHead(xaAirOptBlksRpo(cblocks, xaAirFnBlkidx(callee)))
-				clb := xaAirOptHInlineCloneBlksRpo(
+				clb := xaAirOptHInlineCloneBlksRpoTc(
 					crpo,
 					cblocks,
 					bnameMap,
 					postBn,
 					csrc,
+					xaAirFnRets(callee),
 					u1,
 					vt1,
 					cnt1,
@@ -3905,15 +4282,77 @@ func xaAirOptHInlineFnsLoop(fns any, orig any, candMap any, acc any, chg any) an
 	}
 }
 
-// True when `callee` is a pure, single-return, non-forbidden acyclic callee whose tailcall we may devirtualize into
-// a plain `call` + `ret` sequence (so the existing inliner can splice it into the caller's block). Multi-block pure
-// DAG callees are allowed since `cand-map` already validates acyclicity, zero calls/tailcalls, and `<= 320` insts
-// (within the 360-inst pure caller budget). Callsite additionally requires `(null attrs)` to preserve `ret-guard`.
+// Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
+func xaAirOptHFnInstsHaveCallP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		op := alStr(xaAirInstOp(alVecRef(insts, i)))
+		return (alEqual(op, "call") || alEqual(op, "call.u"))
+	}()) {
+		return true
+	} else {
+		return xaAirOptHFnInstsHaveCallP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// True when one block's instruction stream or terminator contains a `call`/`call.u`/`tailcall`/`tailcall.u` site.
+func xaAirOptHFnBlkHasCallSiteP(blk any) any {
+	term := xaAirBlkTerm(blk)
+	if ((!(term == nil)) &&
+		alTruthy(func() any {
+			top := alStr(xaAirTermOp(term))
+			return (alEqual(top, "tailcall") || alEqual(top, "tailcall.u"))
+		}())) {
+		return true
+	} else {
+		insts := xaAirBlkInsts(blk)
+		return xaAirOptHFnInstsHaveCallP(insts, 0, alLen(insts))
+	}
+}
+
+// Tail-recursive block loop backing `xa-air-opt-h-fn-leaf-only-p`.
+func xaAirOptHFnLeafOnlyBlks(blocks any, b any, nb any) any {
+	if (b >= nb) {
+		return true
+	} else if alTruthy(xaAirOptHFnBlkHasCallSiteP(alVecRef(blocks, b))) {
+		return nil
+	} else {
+		return xaAirOptHFnLeafOnlyBlks(blocks, alWrap((b + 1)), nb)
+	}
+}
+
+// True when a callee is a leaf: no `call`/`call.u` insts and no `tailcall`/`tailcall.u` terminators.
+// Required by `xa-air-opt-h-tc-devirt-ok-p`: rewriting a caller's `(tailcall callee ...)` into
+// `(call callee ...) + (ret result)` is only sound when callee cannot reach back into the caller
+// (preserving mutual tail recursion such as `even-p` <-> `odd-p` after the W6A fast-path / cold
+// -slow-path extension relaxed `xa-air-opt-h-inline-term-ok-p` to accept non-self tailcalls).
+func xaAirOptHFnLeafOnlyP(fn any) any {
+	return xaAirOptHFnLeafOnlyBlks(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn)))
+}
+
+// True when `callee` is a pure, single-return, non-forbidden acyclic LEAF callee whose tailcall we may
+// devirtualize into a plain `call` + `ret` sequence (so the existing inliner can splice it into the
+// caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
+// acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
+// requires `(null attrs)` to preserve `ret-guard`.
 func xaAirOptHTcDevirtOkP(callee any) any {
-	return ((!(callee == nil)) &&
-		(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(callee))) &&
-		alEqual(xaAirFnCaps(callee), 0) &&
-		(xaListLen(xaAirFnRets(callee)) == 1))
+	return alAnd(
+		(!(callee == nil)),
+		func() any {
+			return alAnd(
+				(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(callee))),
+				func() any {
+					return alAnd(
+						alEqual(xaAirFnCaps(callee), 0),
+						func() any {
+							return alAnd((xaListLen(xaAirFnRets(callee)) == 1), func() any { return xaAirOptHFnLeafOnlyP(callee) })
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a

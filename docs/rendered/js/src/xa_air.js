@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 232 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3562,5 +3562,60 @@ function xaAirVCheckUniqueBlksUses(blocks, b, nb, inEdgesM, valtbl, usesM, fnNam
 /** Convenience wrapper invoking xa-air-v-check-unique-blks-uses with an empty use-count map. */
 function xaAirVCheckUniqueBlks(blocks, b, nb, inEdgesM, valtbl, fnName, errs) {
   return xaAirVCheckUniqueBlksUses(blocks, b, nb, inEdgesM, valtbl, new Map(), fnName, errs);
+}
+
+/**
+ * Find the data label recorded for the identical source datum object `src` in bucket `ents`, scanning at most `lim`
+ * recent entries to stay linear on pathological identical-content tables, or nil.
+ */
+function xaAirLIdentFind(ents, src, lim) {
+  if (((ents === null) || (lim <= 0n))) {
+    return null;
+  } else if (al_eq(head(head(ents)), src)) {
+    return tail(head(ents));
+  } else {
+    return xaAirLIdentFind(tail(ents), src, al_wrap((lim - 1n)));
+  }
+}
+
+/**
+ * Compute a cheap deterministic `datatbl` bucket key for source-identity lookup so distinct literals do not trigger
+ * O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
+ */
+function xaAirLIdentBkey(kind, payload) {
+  if (al_equal(kind, "vec")) {
+    if (al_truthy(xaAirLSmallSexpP(payload, null, 128n))) {
+      return ("QV:" + xaStdFormatSexp(payload));
+    } else {
+      return ("QVL:" + numberToString(al_len(payload)));
+    }
+  } else if (al_truthy(xaAirLSmallSexpP(payload, null, 128n))) {
+    return ("QP:" + xaStdFormatSexp(payload));
+  } else if (symbolp(head(payload))) {
+    return ("QPL:S:" + symbolToString(head(payload)));
+  } else {
+    return "QPL:";
+  }
+}
+
+/**
+ * Reuse the module data label recorded for the identical source datum object `src` (bucketed by `kind` and compact
+ * content or coarse shape, checking the newest 256 entries), or allocate a fresh label preserving per-occurrence identity.
+ */
+function xaAirLIdentData(pfx, kind, src, payload, st) {
+  const tbl = xaAirLStDatatbl(st);
+  const bkey = xaAirLIdentBkey(kind, payload);
+  const ents = tbl.get(bkey);
+  const hit = xaAirLIdentFind(ents, src, 256n);
+  if ((!(hit === null))) {
+    return cons(hit, st);
+  } else {
+    const did = xaAirLStDataid(st);
+    const lbl = (pfx + numberToString(did));
+    const ntbl = mapPut(tbl, bkey, cons(cons(src, lbl), ents));
+    const ndata = cons([lbl, kind, payload], xaAirLStDatarev(st));
+    const st1 = xaAirLStSetData(st, ntbl, ndata, al_wrap((did + 1n)));
+    return cons(lbl, st1);
+  }
 }
 
