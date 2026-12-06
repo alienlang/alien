@@ -1,0 +1,74 @@
+#!/usr/bin/env alien-run
+;; Build the freestanding ELF, its Linux KVM launcher, and the static timing probe.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Keeps the source path relative to the checkout, independent of the output directory.
+(def- boot-src () -> str
+  "examples/alien_os/boot_x64/")
+
+;; Requires a successful process and preserves diagnostics for compiler and linker failures.
+(def- boot-command ((argv (list str))) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) t
+      (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
+
+;; Constructs the emitter from checked-in compiler and S1 sources, not a duplicate kernel.
+(def- build-emitter ((work str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((src (cat work "/emitter.aln"))
+         (exe (cat work "/emitter"))
+         (elf (cat work "/kernel-leaves.elf"))
+         (asm (cat work "/kernel-leaves.S"))
+         (args (str (list elf asm)))
+         (_ (write-file src
+              (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                 (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                 (read-file (cat (boot-src) "kernel_emit.aln")) "\n")))))
+    (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                             "--aln-file-arg" src "--out-elf" exe))
+         (let ((r (sh/exec-cmd (list exe "--call" "xa-boot-emit" "--args" args) "")))
+           (if (and (= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
+             (progn (print-err (cat "FAIL: boot leaf emission: " (at r 1) (at r 2))) nil))))))
+
+;; Links assembly and freestanding C to the emitted Alien-S code at the checked virtual address.
+(def- build-guest ((work str) (cc str) (as str) (ld str)) -> bool (!io !exec)
+  (let* ((src (boot-src))
+         (guest (cat work "/guest.o"))
+         (entry (cat work "/boot_entry.o"))
+         (leaves (cat work "/kernel-leaves.o"))
+         (out (cat work "/alienos-x64.elf")))
+    (and (boot-command (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffreestanding"
+                             "-fno-stack-protector" "-fno-pie" "-fno-pic" "-m64" "-mno-red-zone"
+                             "-mgeneral-regs-only" "-c" (cat src "guest.c") "-o" guest))
+         (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry))
+         (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")))
+         (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
+                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves)))))
+
+;; The launcher is a host executable; the comparator emits a line and exits with raw syscalls.
+(def- build-host ((work str) (cc str)) -> bool (!exec !io)
+  (and (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat (boot-src) "kvm_boot.c")
+                           "-o" (cat work "/kvm_boot")))
+       (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
+                           (cat (boot-src) "boot_probe.S") "-o" (cat work "/boot_probe")))))
+
+;; Prints a skip only for a missing build prerequisite; assembly or verification failures are errors.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (cc (sh/which "cc"))
+         (as (sh/which "as"))
+         (ld (sh/which "ld")))
+    (cond
+      ((or (null args) (not (null (cdr args))))
+       (print-err "usage: build_boot.aln WORKDIR") 2)
+      ((not (sh/exec-p "build/alien-compiler"))
+       (print "[SKIP] boot build: build/alien-compiler not found") 77)
+      ((not cc) (print "[SKIP] boot build: cc not found") 77)
+      ((not as) (print "[SKIP] boot build: as not found") 77)
+      ((not ld) (print "[SKIP] boot build: ld not found") 77)
+      ((not (sh/mkdir-p (car args))) (print-err "FAIL: cannot create work directory") 1)
+      (t
+       (let ((work (if (equal (sub (car args) 0 1) "/") (car args)
+                     (cat (sys-getcwd) "/" (car args)))))
+         (if (and (build-emitter work) (build-guest work cc as ld) (build-host work cc)) 0 1))))))
