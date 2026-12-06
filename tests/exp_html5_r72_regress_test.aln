@@ -1,0 +1,129 @@
+;;; tests/exp_html5_r72_regress_test.aln -- Regressions for the round-72 exp.html5 audit: the Noah's Ark attribute
+;;; comparison was quadratic per candidate (a 0.4 MB document of 255 formatting tags with 256 attributes each took
+;;; about 16 s to parse or sanitize), column groups outside a colgroup dropped later whitespace, CDATA turned U+0000
+;;; into U+FFFD before tree construction, and the current standard's frameset-ok and template-contents form rules.
+;;; Every check runs under xa-try; the bombs are timed with a hang bound sized for qemu-aarch64 and GC64K runs.
+
+(import result :as res)
+(import exp.html5 :as h)
+(import exp.html5_sanitize :as sz)
+
+;; Ok payload of a string Result, or "ERR:" plus the message.
+(def- out-of ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (cat "ERR:" e))))
+
+;; Serializes a parse result, or "ERR:" plus the message.
+(def- ser ((r (res/Result h/HtmlDoc str))) -> str
+  (match r ((res/Ok d) (out-of (h/html-serialize d))) ((res/Err e) (cat "ERR:" e))))
+
+;; Parses src as a fragment in context ctx and serializes the fragment.
+(def- frag ((src str) (ctx str)) -> str
+  (ser (h/html-parse-fragment-opts src ctx (h/html-default-limits))))
+
+;; Parses src as a document and serializes it.
+(def- docs ((src str)) -> str
+  (ser (h/html-parse src)))
+
+;; Runs one check under xa-try with a wall-clock bound; returns the failure list extended with id when it raised,
+;; returned false or ran over max-ms.
+(def- probe ((id str) (max-ms i64) (th (fn () bool)) (fails (list str))) -> (list str) (!io !try)
+  (let* ((t0 (sys-time-ns)) (rv (xa-try th)) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cond ((not (and (eq (at rv 0) 'ok) (at rv 1))) (cons id fails))
+          ((fx> ms max-ms) (cons (cat id " (" (str ms) " ms)") fails))
+          (t fails))))
+
+;; Appends attributes " a<i>=1" for i in [i, n).
+(def- attrs ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb (attrs (fx+ i 1) n (strbuf-push-str! sb (cat " a" (str i) "=1")))))
+
+;; Appends k formatting tags that share 255 attributes and differ only in the last one.
+(def- noah-tags ((i i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i k) sb (noah-tags (fx+ i 1) k (strbuf-push-str! (attrs 0 255 (strbuf-push-str! sb "<b")) (cat " z=" (str i) ">")))))
+
+;; Table cells, each holding 255 such tags behind its own formatting marker.
+(def- noah-cells ((c i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= c 0) sb (noah-cells (fx- c 1) (strbuf-push-str! (noah-tags 0 255 (strbuf-push-str! sb "<td>")) "</td>"))))
+
+;; R72-1: Noah's Ark compares canonical attribute views in O(k) and keeps its exact, order-independent semantics.
+(def- r1 ((fails (list str))) -> (list str) (!io !try)
+  (let ((bomb (strbuf-to-str (noah-cells 2 (strbuf-push-str! (strbuf-new 1048576) "<table><tr>"))))
+        (cell (cat "<td>" (rep "<b>" 255) (rep "</b>" 255) "</td>")))
+    (->> fails
+      (probe "R72-1 parse 2 cells x 255 tags x 256 attributes" 20000
+        (lambda () -> bool (match (h/html-parse bomb) ((res/Ok d) (fx> (h/html-node-count d) 500)) ((res/Err _) nil))))
+      (probe "R72-1 sanitize 2 cells x 255 tags x 256 attributes" 20000
+        (lambda () -> bool (equal (out-of (sz/html-sanitize bomb)) (cat "<table><tbody><tr>" cell cell "</tr></tbody></table>"))))
+      (probe "R72-1 four equal b in permuted order keep three" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b a=1 c=2><b c=2 a=1><b a=1 c=2><b c=2 a=1></p>x" "body")
+                 "<p><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\"><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\"></b></b></b></b></p><b c=\"2\" a=\"1\"><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\">x</b></b></b>")))
+      (probe "R72-1 one differing value keeps all four" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b a=1 c=2><b c=2 a=1><b a=1 c=3><b c=2 a=1></p>x" "body")
+                 "<p><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\"><b a=\"1\" c=\"3\"><b c=\"2\" a=\"1\"></b></b></b></b></p><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\"><b a=\"1\" c=\"3\"><b c=\"2\" a=\"1\">x</b></b></b></b>")))
+      (probe "R72-1 clones carry the canonical view" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b x=1 y=2></p>t<b y=2 x=1><b x=1 y=2><b y=2 x=1></p>u" "body")
+                 "<p><b x=\"1\" y=\"2\"></b></p><b x=\"1\" y=\"2\">t<b y=\"2\" x=\"1\"><b x=\"1\" y=\"2\"><b y=\"2\" x=\"1\"><p></p>u</b></b></b></b>"))))))
+
+;; Builds n copies of s.
+(def- rep ((s str) (n i64)) -> str
+  (strbuf-to-str (rep-into s n (strbuf-new 64))))
+
+;; Appends n copies of s.
+(def- rep-into ((s str) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= n 0) sb (rep-into s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; R72-2: outside a colgroup element, column groups insert every whitespace character and ignore the rest one by one.
+(def- r2 ((fails (list str))) -> (list str) (!io !try)
+  (->> fails
+    (probe "R72-2 template col keeps later whitespace" 20000
+      (lambda () -> bool (equal (docs "<template><col>y z</template>") "<html><head><template><col> </template></head><body></body></html>")))
+    (probe "R72-2 colgroup fragment" 20000
+      (lambda () -> bool (equal (frag (cat "y z" (bytes-byte 9) "w") "colgroup") (cat " " (bytes-byte 9)))))
+    (probe "R72-2 colgroup fragment leading and trailing" 20000 (lambda () -> bool (equal (frag " a b " "colgroup") "   ")))))
+
+;; R72-3: CDATA emits U+0000 unchanged; foreign content inserts U+FFFD without clearing frameset-ok, integration points
+;; ignore it.
+(def- r3 ((fails (list str))) -> (list str) (!io !try)
+  (let ((z (bytes-byte 0)) (fffd (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189)))))
+    (->> fails
+      (probe "R72-3 CDATA NUL keeps frameset-ok" 20000
+        (lambda () -> bool (equal (docs (cat "<svg><![CDATA[" z "]]></svg><frameset>")) "<html><head></head><frameset></frameset></html>")))
+      (probe "R72-3 CDATA NUL at foreignObject ignored" 20000
+        (lambda () -> bool
+          (equal (frag (cat "<svg><foreignObject><![CDATA[a" z "b]]>") "body") "<svg><foreignObject>ab</foreignObject></svg>")))
+      (probe "R72-3 CDATA NUL at a MathML text integration point ignored" 20000
+        (lambda () -> bool (equal (frag (cat "<math><mo><![CDATA[q" z "]]>") "body") "<math><mo>q</mo></math>")))
+      (probe "R72-3 CDATA NUL in foreign content is U+FFFD" 20000
+        (lambda () -> bool (equal (frag (cat "<svg><![CDATA[a" z z "b]]>") "body") (cat "<svg>a" fffd fffd "b</svg>"))))
+      (probe "R72-3 200,000 CDATA sections before 8 MiB of text and a NUL stay linear" 20000
+        (lambda () -> bool
+          (equal (len (frag (cat "<svg>" (rep "<![CDATA[x]]>" 200000) (rep "y" 8388608) z) "body")) (fx+ 8588608 14)))))))
+
+;; R72-4: the after head implied body sets frameset-ok back to "ok" (a template in head cleared it).
+(def- r4 ((fails (list str))) -> (list str) (!io !try)
+  (->> fails
+    (probe "R72-4 head template then frameset" 20000
+      (lambda () -> bool (equal (docs "<head><template></template></head><p><frameset>") "<html><head><template></template></head><frameset></frameset></html>")))
+    (probe "R72-4 body frameset still ignored after text" 20000
+      (lambda () -> bool (equal (docs "<template>x</template>y<frameset>") "<html><head><template>x</template></head><body>y</body></html>")))))
+
+;; R72-5: inside template contents (a template on the stack or a template fragment context) form start tags never set
+;; the form element pointer and nested forms are kept; elsewhere the pointer rules are unchanged.
+(def- r5 ((fails (list str))) -> (list str) (!io !try)
+  (->> fails
+    (probe "R72-5 template fragment nested forms" 20000 (lambda () -> bool (equal (frag "<form><form>" "template") "<form><form></form></form>")))
+    (probe "R72-5 template table form" 20000
+      (lambda () -> bool
+        (equal (docs "<template><table><form></table></template>")
+               "<html><head><template><table><form></form></table></template></head><body></body></html>")))
+    (probe "R72-5 template fragment end tag form" 20000
+      (lambda () -> bool (equal (frag "<br>BC<form>D<div>E</form>F</div>G" "template") "<br>BC<form>D<div>E</div></form>FG")))
+    (probe "R72-5 body nested form still ignored" 20000 (lambda () -> bool (equal (frag "<form><form>x" "body") "<form>x</form>")))))
+
+;; Runs every finding's checks and reports the failures by id.
+(def main () -> str (!io !try)
+  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5)))))
+    (if (null fails) "REGRESS_R72_OK ALL_TESTS_PASSED"
+      (error (cat "R72 REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

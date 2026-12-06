@@ -160,9 +160,9 @@
              (t m)))
       (t (d/set-redo (noscript-else m)))))
 
-  ;; After head "anything else": an implied body.
+  ;; After head "anything else": an implied body, with frameset-ok reset to "ok" (a template in head clears it).
   (def- after-head-else ((m !i64-vec)) -> !i64-vec
-    (d/set-reg (bd/ins m "" (pvec-empty) (tg/tag body) nil) mode (d/md in-body)))
+    (d/set-reg (d/set-reg (bd/ins m "" (pvec-empty) (tg/tag body) nil) fsok 1) mode (d/md in-body)))
 
   ;; Head-content start tags after head: reopen the head element around the in head rules (13.2.6.4.6).
   (def- after-head-in-head ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (attrs (list i64))) -> !i64-vec
@@ -215,22 +215,11 @@
       ((fx= k (d/tt eof)) (d/set-reg m done 1))
       (t (d/set-redo (d/set-reg m mode (d/md in-body))))))
 
-  ;; Inserts only the whitespace runs of a character token (frameset modes ignore other characters).
-  (def- insert-ws-runs ((m !i64-vec) (s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> !i64-vec
-    (if (fx>= a b) m
-      (let* ((j (d/first-non-ws s strs src a b))
-             ((m1 !i64-vec) (if (fx> j a) (d/insert-chars m src a j) m)))
-        (if (fx>= j b) m1 (insert-ws-runs m1 s strs src (skip-non-ws s strs src j b) b)))))
-
-  ;; Skips non-whitespace bytes of a reference from i.
-  (def- skip-non-ws ((s str) (strs (pvec str)) (src i64) (i i64) (b i64)) -> i64
-    (if (or (fx>= i b) (d/ws-only? s strs src i (fx+ i 1))) i (skip-non-ws s strs src (fx+ i 1) b)))
-
   ;; The in frameset insertion mode (13.2.6.4.20).
   (def in-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64)
                          (b i64)) -> !i64-vec
     (cond
-      ((fx= k (d/tt chars)) (insert-ws-runs m s strs src a b))
+      ((fx= k (d/tt chars)) (d/insert-ws-runs m s strs src a b))
       ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((fx= k (d/tt start))
        (tg/tag-case t0
@@ -251,7 +240,7 @@
   (def after-frameset-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64)
                             (a i64) (b i64)) -> !i64-vec
     (cond
-      ((fx= k (d/tt chars)) (insert-ws-runs m s strs src a b))
+      ((fx= k (d/tt chars)) (d/insert-ws-runs m s strs src a b))
       ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (d/set-use m (d/md in-body)))
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag noframes))) (d/set-use m (d/md in-head)))
@@ -278,7 +267,7 @@
       ((or (fx= k (d/tt doctype)) (and (fx= k (d/tt chars)) (d/ws-only? s strs src a b))
            (and (fx= k (d/tt start)) (fx= t0 (tg/tag html))))
        (d/set-use m (d/md in-body)))
-      ((fx= k (d/tt chars)) (insert-ws-runs m s strs src a b))
+      ((fx= k (d/tt chars)) (d/insert-ws-runs m s strs src a b))
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag noframes))) (d/set-use m (d/md in-head)))
       ((fx= k (d/tt eof)) (d/set-reg m done 1))
       (t m)))
