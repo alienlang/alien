@@ -68,7 +68,7 @@ typedef struct {
     RtLtAlgo algo, no_workspace_algo;
     size_t workspace_size;
     bool has_no_workspace_algo, prefer_classic, tune_done;
-    unsigned int hot_calls;
+    unsigned int hot_calls, tune_tries;
 } RtLtEntry;
 
 #define RT_LT_CACHE_SIZE 64
@@ -80,7 +80,14 @@ typedef struct {
 #define RT_LT_PLAIN_TUNE_MAX_FMA (UINT64_C(64) * 1024 * 1024 * 1024)
 #define RT_LT_PLAIN_CANDIDATES 12
 #define RT_LT_PLAIN_HOT_WINDOW 32
+/* A plain search gets RT_LT_PLAIN_BUDGET_SCALE times the cost of timing heuristic #0, clamped
+ * to [BUDGET, MAX_BUDGET], so a multi-millisecond FP32 GEMM still compares classic cuBLAS. */
 #define RT_LT_PLAIN_BUDGET_NS UINT64_C(15000000)
+#define RT_LT_PLAIN_MAX_BUDGET_NS UINT64_C(80000000)
+#define RT_LT_PLAIN_BUDGET_SCALE 6
+/* Earlier eager work may still be queued; wait this long for it before timing anything. */
+#define RT_LT_PLAIN_DRAIN_NS UINT64_C(200000000)
+#define RT_LT_PLAIN_TUNE_TRIES 3
 enum { RT_LT_EVENT_NOT_READY = 600 };
 
 typedef struct RtLtScratch {
@@ -533,29 +540,52 @@ static bool rt_lt_budget_left(uint64_t deadline) {
     return now && now < deadline;
 }
 
+/* SETTLED ends tuning for an entry. BUSY (a stale trial is still queued)
+ * retries on a later hot call for free; RETRY consumes one of the tries. */
+typedef enum { RT_LT_TUNE_SETTLED, RT_LT_TUNE_BUSY, RT_LT_TUNE_RETRY } RtLtTuneResult;
+
 /* A timed-out trial can leave events queued. Keep them with their stream and
- * skip new searches on that stream until both previous records complete. */
-static bool rt_lt_plain_events(RtState *st, RtLtStreamBufs *bufs) {
+ * report BUSY until both previous records complete. */
+static RtLtTuneResult rt_lt_plain_events(RtState *st, RtLtStreamBufs *bufs, bool *ready) {
     CudaApi *cu = &st->cu;
     struct RtCublasLt *lt = st->cublaslt;
-    if (st->cu.is_capturing || !cu->has_batch_events || !cu->cuEventElapsedTime || !lt->event_query) return false;
+    *ready = false;
+    if (st->cu.is_capturing || !cu->has_batch_events || !cu->cuEventElapsedTime || !lt->event_query)
+        return RT_LT_TUNE_SETTLED;
     CUevent *events[] = {&bufs->plain_start, &bufs->plain_stop};
     for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
         CUevent *event = events[i];
         if (!*event) {
-            if (cu->cuEventCreate(event, 0) != CUDA_SUCCESS) return false;
+            if (cu->cuEventCreate(event, 0) != CUDA_SUCCESS) return RT_LT_TUNE_SETTLED;
         } else {
             CUresult result = lt->event_query(*event);
-            if (result == RT_LT_EVENT_NOT_READY) return false;
-            if (result != CUDA_SUCCESS) { st->poisoned = true; return false; }
+            if (result == RT_LT_EVENT_NOT_READY) return RT_LT_TUNE_BUSY;
+            if (result != CUDA_SUCCESS) { st->poisoned = true; return RT_LT_TUNE_SETTLED; }
         }
     }
-    return true;
+    *ready = true;
+    return RT_LT_TUNE_SETTLED;
 }
 
 static bool rt_lt_record_trial(RtState *st, CUevent event) {
     if (st->cu.cuEventRecord(event, st->cu.stream) == CUDA_SUCCESS) return true;
     st->poisoned = true;
+    return false;
+}
+
+/* Polls a recorded event until it completes (true) or the deadline passes
+ * (false). Any other status is a deferred fault and poisons the session. */
+static bool rt_lt_wait_event(RtState *st, CUevent event, uint64_t deadline) {
+    const struct timespec pause = {.tv_nsec = 20000};
+    while (rt_lt_budget_left(deadline)) {
+        CUresult status = st->cublaslt->event_query(event);
+        if (status == CUDA_SUCCESS) return true;
+        if (status != RT_LT_EVENT_NOT_READY) {
+            st->poisoned = true;
+            return false;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
     return false;
 }
 
@@ -565,7 +595,6 @@ static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const 
                                  const RtSlot *a, const RtSlot *b, const RtSlot *out,
                                  const RtLtHeuristic *candidate, uint64_t deadline) {
     CudaApi *cu = &st->cu;
-    struct RtCublasLt *lt = st->cublaslt;
     RtLtKey key = e->key;
     for (int i = 0; i < 3; ++i) { /* One warmup and two measured launches. */
         if (!rt_lt_budget_left(deadline)) return INFINITY;
@@ -582,63 +611,73 @@ static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const 
             return INFINITY;
         }
     }
-    if (!rt_lt_budget_left(deadline) || !rt_lt_record_trial(st, bufs->plain_stop)) return INFINITY;
+    if (!rt_lt_budget_left(deadline) || !rt_lt_record_trial(st, bufs->plain_stop) ||
+        !rt_lt_wait_event(st, bufs->plain_stop, deadline)) return INFINITY;
     float ms;
-    const struct timespec pause = {.tv_nsec = 20000};
-    while (rt_lt_budget_left(deadline)) {
-        CUresult status = lt->event_query(bufs->plain_stop);
-        if (status == CUDA_SUCCESS) {
-            if (cu->cuEventElapsedTime(&ms, bufs->plain_start, bufs->plain_stop) != CUDA_SUCCESS) {
-                st->poisoned = true;
-                return INFINITY;
-            }
-            return ms > 0.0f && isfinite(ms) ? ms : INFINITY;
-        }
-        if (status != RT_LT_EVENT_NOT_READY) {
-            /* The event can report a deferred fault from an earlier launch. */
-            st->poisoned = true;
-            return INFINITY;
-        }
-        (void)nanosleep(&pause, NULL);
+    if (cu->cuEventElapsedTime(&ms, bufs->plain_start, bufs->plain_stop) != CUDA_SUCCESS) {
+        st->poisoned = true;
+        return INFINITY;
     }
-    return INFINITY;
+    return ms > 0.0f && isfinite(ms) ? ms : INFINITY;
+}
+
+/* Times the remaining Lt heuristics against the current best while a whole
+ * trial (cost_ns, three launches) still fits before the deadline. */
+static void rt_lt_search_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e, const RtSlot *a,
+                               const RtSlot *b, const RtSlot *out, const RtLtHeuristic *top,
+                               float *best, uint64_t cost_ns, uint64_t deadline) {
+    struct RtCublasLt *lt = st->cublaslt;
+    RtLtHeuristic candidates[RT_LT_PLAIN_CANDIDATES];
+    int count = 0;
+    if (!rt_lt_budget_left(deadline) ||
+        lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out,
+                      lt->pref, RT_LT_PLAIN_CANDIDATES, candidates, &count) != CUBLAS_STATUS_SUCCESS) return;
+    for (int i = 0; i < count && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
+        const RtLtHeuristic *cand = &candidates[i];
+        if (cand->state != CUBLAS_STATUS_SUCCESS || cand->workspace_size > RT_LT_WORKSPACE_BYTES ||
+            memcmp(&cand->algo, &top->algo, sizeof(top->algo)) == 0) continue;
+        uint64_t now = rt_lt_monotonic_ns();
+        if (!now || now + cost_ns >= deadline) return; /* Never abandon a trial mid-flight. */
+        float ms = rt_lt_measure_plain(st, bufs, e, a, b, out, cand, deadline);
+        if (ms < *best * 0.97f) {
+            *best = ms;
+            e->algo = cand->algo;
+            e->workspace_size = cand->workspace_size;
+        }
+    }
 }
 
 /* Wide or long-reuse workloads keep heuristic #0; only frequently reused
- * exact shapes earn one bounded empirical search. Include classic early. */
-static void rt_lt_tune_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e,
-                             const RtSlot *a, const RtSlot *b, const RtSlot *out) {
+ * exact shapes earn one bounded empirical search, always including classic
+ * cuBLAS. Earlier queued work drains first so it cannot eat the budget. */
+static RtLtTuneResult rt_lt_tune_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e,
+                                       const RtSlot *a, const RtSlot *b, const RtSlot *out) {
     struct RtCublasLt *lt = st->cublaslt;
     RtLtKey key = e->key;
     uint64_t elems = (uint64_t)key.m * key.n;
     if (elems > RT_LT_PLAIN_TUNE_MAX_FMA / (uint64_t)key.k || elems * key.k < RT_LT_TUNE_MIN_FMA ||
-        !lt->event_query) return;
+        !lt->event_query) return RT_LT_TUNE_SETTLED;
+    bool ready;
+    RtLtTuneResult events = rt_lt_plain_events(st, bufs, &ready);
+    if (!ready) return events;
+    uint64_t drain = rt_lt_monotonic_ns();
+    if (!drain || !rt_lt_record_trial(st, bufs->plain_start)) return RT_LT_TUNE_SETTLED;
+    if (!rt_lt_wait_event(st, bufs->plain_start, drain + RT_LT_PLAIN_DRAIN_NS)) return RT_LT_TUNE_RETRY;
     uint64_t start = rt_lt_monotonic_ns();
-    if (!start || !rt_lt_plain_events(st, bufs)) return;
-    uint64_t deadline = start + RT_LT_PLAIN_BUDGET_NS;
+    if (!start) return RT_LT_TUNE_SETTLED;
     RtLtHeuristic top = {.algo = e->algo, .workspace_size = e->workspace_size};
-    float best = rt_lt_measure_plain(st, bufs, e, a, b, out, &top, deadline);
-    if (!isfinite(best) || !rt_lt_budget_left(deadline)) return;
+    float best = rt_lt_measure_plain(st, bufs, e, a, b, out, &top, start + RT_LT_PLAIN_MAX_BUDGET_NS);
+    uint64_t now = rt_lt_monotonic_ns();
+    if (st->poisoned || !isfinite(best) || now <= start) return RT_LT_TUNE_RETRY;
+    uint64_t cost = now - start;
+    uint64_t budget = cost > RT_LT_PLAIN_MAX_BUDGET_NS / RT_LT_PLAIN_BUDGET_SCALE
+                          ? RT_LT_PLAIN_MAX_BUDGET_NS : cost * RT_LT_PLAIN_BUDGET_SCALE;
+    uint64_t deadline = start + (budget > RT_LT_PLAIN_BUDGET_NS ? budget : RT_LT_PLAIN_BUDGET_NS);
     float classic = rt_lt_measure_plain(st, bufs, e, a, b, out, NULL, deadline);
-    if (st->poisoned) return;
-    RtLtHeuristic candidates[RT_LT_PLAIN_CANDIDATES];
-    int count = 0;
-    if (rt_lt_budget_left(deadline) &&
-        lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out,
-                      lt->pref, RT_LT_PLAIN_CANDIDATES, candidates, &count) == CUBLAS_STATUS_SUCCESS) {
-        for (int i = 0; i < count && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
-            const RtLtHeuristic *cand = &candidates[i];
-            if (cand->state != CUBLAS_STATUS_SUCCESS || cand->workspace_size > RT_LT_WORKSPACE_BYTES ||
-                memcmp(&cand->algo, &top.algo, sizeof(top.algo)) == 0) continue;
-            float ms = rt_lt_measure_plain(st, bufs, e, a, b, out, cand, deadline);
-            if (ms < best * 0.97f) {
-                best = ms;
-                e->algo = cand->algo;
-                e->workspace_size = cand->workspace_size;
-            }
-        }
-    }
+    if (st->poisoned) return RT_LT_TUNE_SETTLED;
+    rt_lt_search_plain(st, bufs, e, a, b, out, &top, &best, cost, deadline);
     if (!st->poisoned) e->prefer_classic = classic < best * 0.97f;
+    return RT_LT_TUNE_SETTLED;
 }
 
 /* The main heuristic list may be entirely split-K. Query again at limit 0 so
@@ -970,8 +1009,9 @@ static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlo
             if (!bufs) return 0;
         }
         if (tune) {
-            hit->tune_done = true;
-            rt_lt_tune_plain(st, bufs, hit, a, b, c);
+            RtLtTuneResult r = rt_lt_tune_plain(st, bufs, hit, a, b, c);
+            hit->tune_done = r == RT_LT_TUNE_SETTLED ||
+                             (r == RT_LT_TUNE_RETRY && ++hit->tune_tries >= RT_LT_PLAIN_TUNE_TRIES);
             if (st->poisoned) {
                 if (errbuf && errsz) snprintf(errbuf, errsz, "CUDA fault while timing cuBLASLt candidates");
                 return -1;

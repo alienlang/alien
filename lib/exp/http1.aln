@@ -949,18 +949,6 @@
   (def- hex-len ((v i64)) -> i64
     (if (fx< v 16) 1 (fx+ 1 (hex-len (fxshr v 4)))))
 
-  ;; Formats a non-negative integer v as lowercase ASCII hexadecimal digits.
-  (def- int-to-hex-loop ((v i64) (acc (list str))) -> str
-    (if (fx= v 0)
-      (bytes-concat acc)
-      (let* ((d (fxand v 15))
-             (ch (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
-        (int-to-hex-loop (fxshr v 4) (cons ch acc)))))
-
-  ;; Returns lowercase hexadecimal string for non-negative integer v (0 -> "0").
-  (def- int-to-hex-lower ((v i64)) -> str
-    (if (fx= v 0) "0" (int-to-hex-loop v nil)))
-
   ;; Validates trailers and returns exact total trailer wire bytes (including "0\r\n" and final "\r\n"), failing fast over max-out.
   (def- size-and-validate-trailers ((trailers (list (pair str str))) (acc i64)
                                     (max-out i64)) -> (res/Result i64 str)
@@ -997,46 +985,11 @@
             (res/Err "http1: formatted output exceeds 64 MiB limit")
             (res/Ok total))))))
 
-  ;; Appends validated trailer lines and final CRLF into the bounded formatter accumulator.
-  (def- fmt-trailers-loop ((trailers (list (pair str str))) (parts (list str))
-                           (nbytes i64) (max-out i64)) -> FmtAcc
-    (if (null trailers)
-      (fmt-push parts nbytes max-out "\r\n")
-      (let* ((kv (car trailers))
-             (name (car kv))
-             (val (cdr kv)))
-        (cond
-          ((not (http-token? name)) (FmtErr "http1: invalid trailer header name"))
-          ((forbidden-trailer-name? name)
-           (FmtErr "http1: forbidden framing or routing header in trailer"))
-          ((not (http-field-value? val)) (FmtErr "http1: invalid control character in trailer value"))
-          (t
-           (let* ((line-len (fx+ (fx+ (len name) (len val)) 4))
-                  (nb (fx+ nbytes line-len)))
-             (if (fx> nb max-out)
-               (FmtErr "http1: formatted output exceeds 64 MiB limit")
-               (fmt-trailers-loop (cdr trailers)
-                                  (cons "\r\n" (cons val (cons ": " (cons name parts))))
-                                  nb max-out))))))))
-
-  ;; Appends chunked body pieces of size <= csz plus "0\r\n" and trailers into the bounded formatter accumulator.
-  (def- fmt-chunked-loop ((body str) (i i64) (n i64) (csz i64)
-                          (trailers (list (pair str str))) (parts (list str))
-                          (nbytes i64) (max-out i64)) -> FmtAcc
-    (if (fx>= i n)
-      (match (fmt-push parts nbytes max-out "0\r\n")
-        ((FmtErr m) (FmtErr m))
-        ((FmtOk p1 nb1) (fmt-trailers-loop trailers p1 nb1 max-out)))
-      (let* ((rem (fx- n i))
-             (take (if (fx< rem csz) rem csz))
-             (hdr (int-to-hex-lower take))
-             (chunk-total (fx+ (fx+ (len hdr) take) 4))
-             (nb (fx+ nbytes chunk-total)))
-        (if (fx> nb max-out)
-          (FmtErr "http1: formatted output exceeds 64 MiB limit")
-          (fmt-chunked-loop body (fx+ i take) n csz trailers
-                            (cons "\r\n" (cons (sub body i (fx+ i take)) (cons "\r\n" (cons hdr parts))))
-                            nb max-out)))))
+  ;; Appends header fragments onto sb in wire order.
+  (def- push-parts-loop ((parts (list str)) (sb !strbuf)) -> !strbuf
+    (if (null parts)
+      sb
+      (push-parts-loop (cdr parts) (strbuf-push-str! sb (car parts)))))
 
   ;; Appends the lowercase hex digits of v from bit shift sh down to 0.
   (def- push-hex ((sb !strbuf) (v i64) (sh i64)) -> !strbuf
@@ -1494,21 +1447,23 @@
           (blen (len body)))
       (cond
         ((not allow-body)
-         (if (fx> blen 0)
-           (res/Err "http1: response status does not allow a message body")
-           (match (fmt-push parts nb max-out "\r\n")
-             ((FmtErr m) (res/Err m))
-             ((FmtOk p1 _nb1) (res/Ok (bytes-concat (reverse p1)))))))
+         (cond
+           ((fx> blen 0) (res/Err "http1: response status does not allow a message body"))
+           ((not (null trailers)) (res/Err "http1: trailers not allowed on response status without message body"))
+           (t
+            (match (fmt-push parts nb max-out "\r\n")
+              ((FmtErr m) (res/Err m))
+              ((FmtOk p1 _nb1) (res/Ok (bytes-concat (reverse p1))))))))
         (has-te
          (match (fmt-push parts nb max-out "\r\n")
            ((FmtErr m) (res/Err m))
            ((FmtOk p1 nb1)
             (let ((csz (if (fx> blen 0) blen 1))
                   (rem-out (fx- max-out nb1)))
-              (ok-let ((_exact (presize-chunked blen csz trailers rem-out)))
-                (match (fmt-chunked-loop body 0 blen csz trailers p1 nb1 max-out)
-                  ((FmtErr m) (res/Err m))
-                  ((FmtOk p2 _nb2) (res/Ok (bytes-concat (reverse p2))))))))))
+              (ok-let ((exact (presize-chunked blen csz trailers rem-out)))
+                (let* (((sb0 !strbuf) (push-parts-loop (reverse p1) (strbuf-new (fx+ nb1 exact))))
+                       ((sb1 !strbuf) (write-chunks body 0 blen csz sb0)))
+                  (res/Ok (strbuf-to-str (write-trailers trailers sb1)))))))))
         (t
          (match cl-opt
            ((res/Some cl)

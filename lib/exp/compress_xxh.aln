@@ -10,9 +10,10 @@
     (low32 (fxor (fxshl x k) (fxshr x (fx- 32 k)))))
 
   ;; Inlines a stripe round so the hot loop retains unboxed fixnum intermediates.
+  ;; Upper bits from the left shift cannot affect the final low-32 product.
   (defmacro mix32 (x word)
-    (list 'let (list (list 'xx-lane (list 'fxand (list 'fx+ x (list 'fx* word 2246822519)) 4294967295)))
-      '(fxand (fx* (fxor (fxshl xx-lane 13) (fxshr xx-lane 19)) 2654435761) 4294967295)))
+    `(let ((xx-lane (fx+ ,x (fx* ,word 2246822519))))
+       (fxand (fx* (fxor (fxshl xx-lane 13) (fxand (fxshr xx-lane 19) 8191)) 2654435761) 4294967295)))
 
   ;; Avalanches the unaligned tail after all whole words have been consumed.
   (def- tail32 ((s str) (p i64) (end i64) (h i64)) -> i64
@@ -25,12 +26,24 @@
                 (b (low32 (fx* (fxxor a (fxshr a 13)) 3266489917))))
            (fxxor b (fxshr b 16))))))
 
-  ;; Processes the four XXH32 lanes in parallel through full stripes.
+  ;; One stripe advances the four independent checksum states.
+  (defmacro stripe32 (s p a b c d x y z w body)
+    `(let ((,x (mix32 ,a (bytes-u32-at ,s ,p)))
+           (,y (mix32 ,b (bytes-u32-at ,s (fx+ ,p 4))))
+           (,z (mix32 ,c (bytes-u32-at ,s (fx+ ,p 8))))
+           (,w (mix32 ,d (bytes-u32-at ,s (fx+ ,p 12)))))
+       ,body))
+
+  ;; Two stripes fit in the steady state, then one full stripe and its byte tail remain.
   (def- stripes32 ((s str) (p i64) (end i64) (n i64) (a i64) (b i64) (c i64) (d i64)) -> i64
-    (if (fx> (fx+ p 16) end)
-      (tail32 s p end (low32 (fx+ n (fx+ (fx+ (rot32 a 1) (rot32 b 7)) (fx+ (rot32 c 12) (rot32 d 18))))))
-      (stripes32 s (fx+ p 16) end n (mix32 a (bytes-u32-at s p)) (mix32 b (bytes-u32-at s (fx+ p 4)))
-                 (mix32 c (bytes-u32-at s (fx+ p 8))) (mix32 d (bytes-u32-at s (fx+ p 12))))))
+    (cond ((fx<= (fx+ p 32) end)
+           (stripe32 s p a b c d a1 b1 c1 d1
+             (stripe32 s (fx+ p 16) a1 b1 c1 d1 a2 b2 c2 d2
+               (stripes32 s (fx+ p 32) end n a2 b2 c2 d2))))
+          ((fx<= (fx+ p 16) end)
+           (stripe32 s p a b c d a1 b1 c1 d1
+             (stripes32 s (fx+ p 16) end n a1 b1 c1 d1)))
+          (t (tail32 s p end (low32 (fx+ n (fx+ (fx+ (rot32 a 1) (rot32 b 7)) (fx+ (rot32 c 12) (rot32 d 18)))))))))
 
   ;; Hashes a caller-checked slice for frame and block checksums without allocating a substring.
   (def xxh32-range ((s str) (p i64) (end i64)) -> i64
@@ -41,9 +54,9 @@
   ;; Exposes the unsigned seed-zero XXH32 value.
   (def xxh32 ((s str)) -> i64 (xxh32-range s 0 (len s)))
 
-  ;; Most significant half of a 32-by-32 product, using exact 48-bit partial products.
+  ;; The upper half of a positive u32 product is floor((a << 28)*b / 2^60).
   (def- product-high ((a i64) (b i64)) -> i64
-    (fxshr (fx+ (fx* a (fxshr b 16)) (fxshr (fx* a (fxand b 65535)) 16)) 16))
+    (fxmulhi (fxshl a 28) b))
 
   ;; Multiplies modulo 2^64 without allocating BigInts in the hash loop.
   (def- mul64 ((ah i64) (al i64) (bh i64) (bl i64)) -> (values i64 i64)
@@ -120,7 +133,7 @@
                       (bind ((w i64) (x i64)) (merge64 u v ch cl)
                         (merge64 w x dh dl))))))))))))
 
-  ;; Folds the stripe round into the loop: split words avoid BigInts and need no multiple-value calls.
+  ;; A split product retains u32 lanes while native multiply-high avoids partial products.
   (defmacro mix64-at (s p ah al hi lo body)
     (list 'let*
       (append (list (list 'xx-p p) (list 'xx-wl (list 'bytes-u32-at s 'xx-p))
@@ -128,11 +141,11 @@
                     (list 'xx-sum (list 'fx+ al '(fxand (fx* xx-wl 668265295) 4294967295))))
               '((xx-y (fxand xx-sum 4294967295)))
               (list (list 'xx-x (list 'fxand (list 'fx+ ah
-                      '(fx+ (fxshr xx-sum 32) (fx+ (fxshr (fx+ (fx* xx-wl 10196) (fxshr (fx* xx-wl 60239) 16)) 16)
+                      '(fx+ (fxshr xx-sum 32) (fx+ (fxmulhi (fxshl xx-wl 28) 668265295)
                                                   (fx+ (fx* xx-wh 668265295) (fx* xx-wl 3266489917))))) 4294967295)))
               '((xx-rh (fxand (fxor (fxshl xx-x 31) (fxshr xx-y 1)) 4294967295))
                 (xx-rl (fxand (fxor (fxshl xx-y 31) (fxshr xx-x 1)) 4294967295)))
-              (list (list hi '(fxand (fx+ (fxshr (fx+ (fx* xx-rl 34283) (fxshr (fx* xx-rl 51847) 16)) 16)
+              (list (list hi '(fxand (fx+ (fxmulhi (fxshl xx-rl 28) 2246822535)
                                            (fx+ (fx* xx-rh 2246822535) (fx* xx-rl 2654435761))) 4294967295))
                     (list lo '(fxand (fx* xx-rl 2246822535) 4294967295)))) body))
 

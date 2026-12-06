@@ -155,15 +155,26 @@ pub fn xa_gtyp_join_any_claim(d1: Val, d2: Val, subst: Val) -> Val {
     }
 }
 
-/// Refines a surviving closed-union member under a positive numeric predicate so `(or int str)` narrows to `i64`
-/// under `fixnump` and `(or num str)` narrows to `int`/`f64` under `integerp`/`f64p`, matching scalar narrowing.
-pub fn xa_gtyp_or_refine_mem(bn: Val, m: Val) -> Val {
-    if ((bn == "fixnump") && ((m == "int") || (m == "num"))) {
+/// Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
+/// `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
+/// `f64p` makes it `f64`, while a failed `f64p` leaves a `num` member `int` and a failed `integerp` / `numberp` `f64`.
+pub fn xa_gtyp_or_refine_mem(bn: Val, m: Val, truth: Val) -> Val {
+    if (al_truthy(&(truth)) && (bn == "fixnump") && ((m == "int") || (m == "num"))) {
         "i64"
-    } else if ((bn == "integerp") && (m == "num")) {
-        "int"
-    } else if ((bn == "f64p") && (m == "num")) {
-        "f64"
+    } else if (!(m == "num")) {
+        m
+    } else if (bn == "f64p") {
+        if al_truthy(&(truth)) {
+            "f64"
+        } else {
+            "int"
+        }
+    } else if ((bn == "integerp") || (bn == "numberp")) {
+        if al_truthy(&(truth)) {
+            "int"
+        } else {
+            "f64"
+        }
     } else {
         m
     }

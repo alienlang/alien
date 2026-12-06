@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 36 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/0, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -1665,6 +1665,171 @@ xa_be_x64_tramp_clear_err_onto(LSkip, Acc) ->
     _Th7 = al_cons([4, 10, -1], _Th6),
     _Th8 = al_cons([72, 11, 0, 10], _Th7),
     al_cons([0, LSkip], _Th8).
+
+%% Helper: true if any instruction in `ir` has opcode `op`.
+% local
+xa_be_x64_st_has_op_p(Ir, Op) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Ir)) =:= Op) of
+            true -> true;
+            false -> xa_be_x64_st_has_op_p(al_cdr(Ir), Op)
+        end
+    end.
+
+%% Unit tests (positive and negative) for generalized dead in-place `movs{b,w,l}q` before equal/narrower stores.
+xa_be_x64_peep_sext_selftest() ->
+    P1 = xa_be_x64_liveness_opt(
+        [
+            [135, 2, 0, 0],
+            [145, 32, 2, 2],
+            [14, 6, 1, -4],
+            [148, 11, 0, 6, 1, 0],
+            [135, 0, 11, 0],
+            [136, 7, 0, 2],
+            [21]
+        ]
+    ),
+    P2 = xa_be_x64_liveness_opt([[143, 2, 0, 0], [145, 16, 2, 2], [144, 7, 0, 2], [21]]),
+    P3 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [43, 7, 6, 2], [21]]),
+    N1 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [136, 7, 0, 2], [23, 0, 2], [21]]),
+    N2 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [136, 2, 0, 2], [21]]),
+    N3 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [3, 7, 0, 2], [21]]),
+    N4 = xa_be_x64_liveness_opt([[143, 2, 0, 0], [145, 16, 2, 2], [136, 7, 0, 2], [21]]),
+    N5 = xa_be_x64_liveness_opt([[135, 2, 0, 0], [145, 32, 2, 2], [43, 7, 2, 2], [21]]),
+    case ((not al_truthy(xa_be_x64_st_has_op_p(P1, 145))) andalso
+        (not al_truthy(xa_be_x64_st_has_op_p(P2, 145))) andalso
+        (not al_truthy(xa_be_x64_st_has_op_p(P3, 145))) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N1, 145)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N2, 145)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N3, 145)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N4, 145)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N5, 145))) of
+        true -> true;
+        false -> error("x64 selftest: dead movs{b,w,l}q peephole regression")
+    end.
+
+%% Unit tests (positive and negative) for non-zero guarded `bsf`/`bsr` `mov $imm, r11; cmove` elimination.
+xa_be_x64_peep_ctz_selftest() ->
+    P1 = xa_be_x64_liveness_opt(
+        [
+            [28, 2, 2],
+            [5, "e", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    ),
+    P2 = xa_be_x64_liveness_opt(
+        [
+            [10, 2, 0],
+            [5, "e", ".Lz"],
+            [4, 11, 127],
+            [139, 0, 2],
+            [76, "e", 0, 11],
+            [33, 0, 63],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 64],
+            [21]
+        ]
+    ),
+    P3 = xa_be_x64_liveness_opt(
+        [
+            [28, 1, 1],
+            [5, "ne", ".Lhit"],
+            [4, 0, 0],
+            [21],
+            [0, ".Lhit"],
+            [4, 11, 64],
+            [78, 0, 1],
+            [76, "e", 0, 11],
+            [21]
+        ]
+    ),
+    N1 = xa_be_x64_liveness_opt(
+        [
+            [28, 2, 2],
+            [5, "ne", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    ),
+    N2 = xa_be_x64_liveness_opt(
+        [
+            [28, 6, 6],
+            [5, "e", ".Lmid"],
+            [28, 2, 2],
+            [5, "e", ".Lz"],
+            [0, ".Lmid"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    ),
+    N3 = xa_be_x64_liveness_opt(
+        [
+            [28, 6, 6],
+            [5, "e", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    ),
+    N4 = xa_be_x64_liveness_opt(
+        [
+            [28, 2, 2],
+            [5, "e", ".Lz"],
+            [4, 11, 64],
+            [78, 0, 2],
+            [76, "e", 0, 11],
+            [23, 0, 11],
+            [21],
+            [0, ".Lz"],
+            [4, 0, 0],
+            [21]
+        ]
+    ),
+    N5 = xa_be_x64_liveness_opt(
+        [
+            [28, 1, 1],
+            [5, "ne", ".Lhit"],
+            [7, ".Lhit"],
+            [0, ".Lhit"],
+            [4, 11, 64],
+            [78, 0, 1],
+            [76, "e", 0, 11],
+            [21]
+        ]
+    ),
+    case ((not al_truthy(xa_be_x64_st_has_op_p(P1, 76))) andalso
+        (not al_truthy(xa_be_x64_st_has_op_p(P2, 76))) andalso
+        (not al_truthy(xa_be_x64_st_has_op_p(P3, 76))) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N1, 76)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N2, 76)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N3, 76)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N4, 76)) andalso
+        al_truthy(xa_be_x64_st_has_op_p(N5, 76))) of
+        true -> true;
+        false -> error("x64 selftest: non-zero bsf/bsr cmove peephole regression")
+    end.
 
 %% Alien semantics helpers
 

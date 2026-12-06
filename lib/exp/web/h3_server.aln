@@ -434,15 +434,17 @@
            (r3 (wt/resp-with-header r2 "content-security-policy" (mw/csp-policy-str-opt (wt/reqenv-nonce env) cfg))))
       (wt/resp-with-header r3 "strict-transport-security" "max-age=63072000; includeSubDomains")))
 
-  ;; Run the handler under xa-try (adding security headers when sec is set); a crash or a non-WebResp
-  ;; result becomes nil.
-  (def- (run-guarded !e) ((handler (mw/WebHandler !e)) (req wt/WebReq) (env wt/ReqEnv) (sec bool) (cfg mw/CspCfg))
-    -> (? wt/WebResp) (!try !e)
-    (let ((r (xa-try (lambda () -> wt/WebResp (funcall handler req env)))))
-      (cond
-        ((not (and (vecp r) (eq (at r 0) 'ok) (wt/webresp-p (at r 1)))) nil)
-        (sec (sec-headers (at r 1) env cfg))
-        (t (at r 1)))))
+  ;; Run the handler and response finalization under xa-try (adding security headers when sec is set) so
+  ;; crashes in either the handler or deferred SafeHtml materialization become nil -> 500 on this stream only.
+  (def- (run-guarded !e) ((handler (mw/WebHandler !e)) (req wt/WebReq) (env wt/ReqEnv) (sec bool) (cfg mw/CspCfg)
+                          (alt str)) -> (? h3/H3Response) (!try !e)
+    (let ((r (xa-try (lambda () -> h3/H3Response
+                       (let* ((w0 (funcall handler req env))
+                              (w1 (if sec (sec-headers w0 env cfg) w0)))
+                         (h3-finalize-resp w1 alt))))))
+      (if (and (vecp r) (eq (at r 0) 'ok))
+        (at r 1)
+        nil)))
 
   ;; Serve one HTTP/3 request stream: admission checks, gate slot, guarded handler, response finalization
   ;; and one gate report. Every exit path reports exactly once so in-flight accounting never drifts.
@@ -456,8 +458,9 @@
         ((fx> pre 0) (progn (send g (H3wDone me pre nil nil)) (err-resp pre)))
         ((null alt) (progn (send g (H3wDone me 503 nil nil)) (err-resp 503)))
         (t
-         (let* ((out (let ((env (req-env wall-off-s))) (run-guarded handler req env (h3servercfg-sec-headers c) (h3servercfg-csp-cfg c))))
-                (resp (if (null out) (err-resp 500) (h3-finalize-resp out alt)))
+         (let* ((out (let ((env (req-env wall-off-s)))
+                       (run-guarded handler req env (h3servercfg-sec-headers c) (h3servercfg-csp-cfg c) alt)))
+                (resp (if (null out) (err-resp 500) out))
                 (st (h3/h3response-status resp)))
            (send g (H3wDone me st (null out) t))
            resp)))))

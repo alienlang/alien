@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 143 fns, 19 structs | 82 effectful]
-// effects: spawn=12
+// [Alien pure view (rust) | 145 fns, 19 structs | 84 effectful]
+// effects: spawn=11
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1293,52 +1293,86 @@ pub mod acr_h2 {
         }
     }
 
-    /// Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
-    /// crashes and always reports H2SrvHandlerDone so concurrency slots are released exactly when it ends.
+    /// Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
+    /// worker is free, so a stream's handler slot is released only once its response is queued.
     // local
     // !caps: (!io !actors !e)
-    fn spawn_srv_handler(sid: i64, req: H2ReqMap, handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>) -> bool {
-        spawn(
-            (|| {
-                let wme = self_();
-                let hp_2 = spawn(
-                    (|| {
-                        let resp = handler(req);
-                        let status = acr_h2_resp_status(resp);
-                        let hdrs = acr_h2_resp_headers(resp);
-                        let body = acr_h2_resp_body(resp);
-                        send(writer, h2wsendresp(sid, status, hdrs, body));
-                        send(wme, h2handlerfin());
-                        sym("done")
-                    }),
-                    None
-                );
-                monitor(hp_2);
-                {
-                    let __xar_msg = recv(); // recv-match
-                    if false {
-                        None;
-                    } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                        (|p| (p == hp_2))(head(tail(__xar_msg)))) {
-                        let p = head(tail(__xar_msg));
-                        send(writer, h2wresetifopen(sid, 2));
-                    }
-                }
-                send(coord, h2srvhandlerdone(sid));
-                sym("watched")
-            }),
-            None
+    fn srv_worker_run(handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: i64, req: H2ReqMap) -> bool {
+        let resp = handler(req);
+        send(
+            writer,
+            h2wsendresp(sid, acr_h2_resp_status(resp), acr_h2_resp_headers(resp), acr_h2_resp_body(resp))
         );
+        send(coord, h2srvworkerdone(sid, self_()));
         true
     }
 
-    /// Dispatch a complete request on sid to a watched handler and mark the handler live.
+    /// Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
+    /// only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
+    /// or a minute idle (asking first, so a job already sent is still served); stray messages are dropped while idle.
+    // local
+    // !caps: (!io !actors !e)
+    fn h2_srv_worker_loop(handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, retiring: bool) -> Symbol {
+        let __xar_msg = recv_timeout((if al_truthy(&(retiring)) { 5000 } else { 60000 })); // recv-match
+        match __xar_msg {
+            None => {
+                if al_truthy(&(retiring)) {
+                    sym("retired")
+                } else {
+                    send(coord, h2srvworkeridleexit(self_()));
+                    h2_srv_worker_loop(handler, writer, coord, true)
+                }
+            }
+            Some(__xar_m) => {
+                if false {
+                    srv_worker_run(handler, writer, coord, sid, make_req_map(method, path, scheme, authority, headers, trailers, body));
+                    if al_truthy(&(srv_worker_verdict(coord, al_wrap((sys_time_ns() + 10000000000))))) {
+                        h2_srv_worker_loop(handler, writer, coord, None)
+                    } else {
+                        sym("stopped")
+                    }
+                } else if false {
+                    sym("stopped")
+                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|p| (p == coord))(head(tail(__xar_m)))) {
+                    let p = head(tail(__xar_m));
+                    sym("orphaned")
+                } else {
+                    h2_srv_worker_loop(handler, writer, coord, retiring)
+                }
+            }
+        }
+    }
+
+    /// Spawn a pooled worker, each side monitoring the other; the handler closure is copied once per worker
+    /// rather than once per stream.
+    // local
+    // !caps: (!io !actors !e)
+    fn spawn_srv_worker(handler: impl Fn(H2ReqMap) -> H2RespMap, writer: Pid<H2writercmd>) -> Pid<H2workermsg> {
+        let coord = self_();
+        let w: Pid<H2workermsg> = spawn(
+            (|| {
+                monitor(coord);
+                h2_srv_worker_loop(handler, writer, coord, None)
+            }),
+            None
+        );
+        monitor(w);
+        w
+    }
+
+    /// Dispatch a complete request on sid to an idle pooled worker (spawning one only when none is idle) and
+    /// mark the handler live.
     // local
     // !caps: (!io !actors !e)
     fn srv_dispatch(ss: H2srvstate, sid: i64, method: String, path: String, scheme: String, authority: String, headers: HashMap<String, String>, trailers: HashMap<String, String>, body: String, handler: impl Fn(H2ReqMap) -> H2RespMap) -> H2srvstate {
-        let req = make_req_map(method, path, scheme, authority, headers, trailers, body);
-        spawn_srv_handler(sid, req, handler, h2srvstate_writer(ss), self_());
-        h2srvstate_with_active(srv_drop_stream(ss, sid), active_set(h2srvstate_active(ss), sid, 2))
+        let pooled = srv_worker_take(ss);
+        let w = (if pooled.is_none() { spawn_srv_worker(handler, h2srvstate_writer(ss)) } else { pooled });
+        send(w, h2wkrun(sid, method, path, scheme, authority, headers, trailers, body));
+        h2srvstate_with_active(
+            srv_drop_stream(srv_worker_assign(ss, w, sid), sid),
+            active_set(h2srvstate_active(ss), sid, 2)
+        )
     }
 
     /// Open a new client stream: refuse past max-streams (counting reset streams whose handlers still
@@ -1590,7 +1624,10 @@ pub mod acr_h2 {
                 srv_goaway(ss, 1, "RST_STREAM on idle stream")
             } else {
                 send(writer, h2wcancelstream(sid));
-                h2srvstate_with_active(srv_drop_stream(ss, sid), active_clear(h2srvstate_active(ss), sid, 1))
+                srv_worker_cancel(
+                    h2srvstate_with_active(srv_drop_stream(ss, sid), active_clear(h2srvstate_active(ss), sid, 1)),
+                    sid
+                )
             }
         } else if (ftype == 7) {
             send(writer, h2wstop(None));
@@ -1615,24 +1652,34 @@ pub mod acr_h2 {
         if false {
             send(h2srvstate_writer(ss), h2wgoawayandclose(h2srvstate_last_sid(ss), 0, "server stopping", None));
             srv_wake_reader(ss);
+            srv_stop_workers(ss);
             sym("stopped")
         } else if false {
             send(h2srvstate_writer(ss), h2wstop(None));
             srv_wake_reader(ss);
+            srv_stop_workers(ss);
             sym("eof")
         } else if false {
             send(h2srvstate_writer(ss), h2wgoawayandclose(h2srvstate_last_sid(ss), code, detail, None));
             srv_wake_reader(ss);
+            srv_stop_workers(ss);
             sym("proto-err")
         } else if false {
             h2_srv_coord_loop(srv_apply_writer_ev(ss, sid, kind), handler)
         } else if false {
             h2_srv_coord_loop(h2srvstate_with_ctl_pending(ss, hp::fx_max(0, al_wrap((h2srvstate_ctl_pending(ss) - 1)))), handler)
         } else if false {
-            h2_srv_coord_loop(h2srvstate_with_active(ss, active_clear(h2srvstate_active(ss), sid, 2)), handler)
+            h2_srv_coord_loop(srv_worker_done(ss, sid, w), handler)
+        } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+            (|p| h2srvstate_workers(ss).contains_key(p))(head(tail(__xar_msg)))) {
+            let p = head(tail(__xar_msg));
+            h2_srv_coord_loop(srv_worker_down(ss, p), handler)
+        } else if false {
+            h2_srv_coord_loop(srv_worker_idle_exit(ss, w), handler)
         } else if false {
             let r = srv_on_frame(ss, frame, handler);
             if r.is_none() {
+                srv_stop_workers(ss);
                 sym("closed")
             } else {
                 h2_srv_coord_loop(srv_grant_credit(r), handler)
@@ -1709,7 +1756,10 @@ pub mod acr_h2 {
                         hp::fx_max(acr_h2_max_conn_buffer(), max_body),
                         0,
                         0,
-                        0
+                        0,
+                        HashMap::new(),
+                        None,
+                        HashMap::new()
                     ), handler)
                 }
             }

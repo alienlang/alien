@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1428,13 +1428,216 @@ func xaBeX64LvTryMovNext2(ins any, op any, o0 any, o1 any, l1 any, out any, outL
 	}
 }
 
+// Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
+// local
+func xaBeX64LvStraightRwMask(ins any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case 1, 2, 14, 22, 23, 24, 25, 26, 27, 28, 37, 38, 56, 69, 77, 78, 135, 139, 143, 163:
+		return (alWrap(alShl(1, nth(1, ins))) | alWrap(alShl(1, nth(2, ins))))
+	case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 80, 84, 93, 96, 98, 107, 115, 122, 128, 132, 137, 138, 141, 142, 151:
+		return alWrap(alShl(1, nth(1, ins)))
+	case 71, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 140, 171:
+		return alWrap(alShl(1, nth(2, ins)))
+	case 3, 39, 136, 144:
+		return (alWrap(alShl(1, nth(1, ins))) | alWrap(alShl(1, nth(3, ins))))
+	case 40, 41, 42, 43, 44, 45, 120, 148:
+		return (alWrap(alShl(1, nth(1, ins))) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))
+	case 76, 145:
+		return (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins))))
+	case 150:
+		return 0
+	default:
+		return -1
+	}
+}
+
+// True when `(145 w r r)` is followed within `steps` straight-line instructions not touching `r` by an equal-or-narrower
+// store of `r` (not using `r` as base or index) after which `r` is dead in `ls`.
+// local
+func xaBeX64LvDeadSextP(w any, r any, xs any, ls any, steps any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		x := alHead(xs)
+		lx := alHead(ls)
+		xop := alHead(x)
+		rbit := alWrap(alShl(1, r))
+		if (((xop == 39) || ((xop == 144) && (w >= 16)) || ((xop == 136) && (w >= 32))) &&
+			(nth(3, x) == r) &&
+			(!(nth(1, x) == r))) {
+			return ((lx & rbit) == 0)
+		} else if (((xop == 41) || ((xop == 43) && (w >= 32))) &&
+			(nth(3, x) == r) &&
+			(!(nth(1, x) == r)) &&
+			(!(nth(2, x) == r))) {
+			return ((lx & rbit) == 0)
+		} else if (steps <= 0) {
+			return nil
+		} else {
+			rw := xaBeX64LvStraightRwMask(x)
+			if ((rw >= 0) && ((rw & rbit) == 0)) {
+				return xaBeX64LvDeadSextP(w, r, alTail(xs), alTail(ls), alWrap((steps - 1)))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Return the GPR tested against zero by `(28 r r)` or `(10 r 0)`, or -1 otherwise.
+// local
+func xaBeX64LvNzTestReg(ins any) any {
+	op := alHead(ins)
+	if ((op == 28) && (nth(1, ins) == nth(2, ins))) {
+		return nth(1, ins)
+	} else if ((op == 10) && numberp(nth(2, ins)) && (nth(2, ins) == 0)) {
+		return nth(1, ins)
+	} else {
+		return -1
+	}
+}
+
+// True when `(xs, ls)` begins with `mov $imm, r11; bsf/bsr dst, src; cmove dst, r11` with `src/dst != r11` and `r11` dead after `cmove`.
+// local
+func xaBeX64LvCtzGuardMatchP(src any, xs any, ls any) any {
+	if ((src >= 0) && (!(src == 11)) && pairp(xs) && pairp(alTail(xs)) && pairp(alTail(alTail(xs)))) {
+		x0 := nth(0, xs)
+		x1 := nth(1, xs)
+		x2 := nth(2, xs)
+		l2 := nth(2, ls)
+		return alAnd(
+			(alHead(x0) == 4),
+			func() any {
+				return alAnd(
+					(nth(1, x0) == 11),
+					func() any {
+						return alAnd(
+							((alHead(x1) == 78) || (alHead(x1) == 139)),
+							func() any {
+								return alAnd(
+									(nth(2, x1) == src),
+									func() any {
+										return func() any {
+											dst := nth(1, x1)
+											return ((!(dst == 11)) &&
+												(alHead(x2) == 76) &&
+												alEqual(nth(1, x2), "e") &&
+												(nth(2, x2) == dst) &&
+												(nth(3, x2) == 11) &&
+												((l2 & 2048) == 0))
+										}()
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// Drop redundant `mov $imm, r11; ...; cmove dst, r11` around `bsf`/`bsr` immediately after `test/cmp src, 0; je lbl`.
+// local
+func xaBeX64LvRwNzCtz(ins any, rem any, o0 any, o0Op any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any) any {
+	src := xaBeX64LvNzTestReg(ins)
+	if ((src >= 0) &&
+		((o0Op == 5) || (o0Op == 6)) &&
+		alEqual(nth(1, o0), "e") &&
+		alTruthy(xaBeX64LvCtzGuardMatchP(src, alTail(out), alTail(outLives)))) {
+		o2 := nth(2, out)
+		l3 := nth(3, outLives)
+		tailO := alTail(alTail(alTail(alTail(out))))
+		tailL := alTail(alTail(alTail(alTail(outLives))))
+		l0New := xaBeX64LvStep(o2, l3, lblToBid, liveInM, callArityM, retMask)
+		lIns := xaBeX64LvStep(o0, l0New, lblToBid, liveInM, callArityM, retMask)
+		nlive := xaBeX64LvStep(ins, lIns, lblToBid, liveInM, callArityM, retMask)
+		return []any{
+			rem,
+			nlive,
+			alCons(ins, alCons(o0, alCons(o2, tailO))),
+			alCons(lIns, alCons(l0New, alCons(l3, tailL))),
+		}
+	} else {
+		return nil
+	}
+}
+
+// Finalize a rewritten block, stripping a leading `mov $imm, r11; ...; cmove dst, r11` when `nz-r` is proven non-zero on entry.
+// local
+func xaBeX64LvFinishBlk(nzR any, out any, outLives any) any {
+	if alTruthy(xaBeX64LvCtzGuardMatchP(nzR, out, outLives)) {
+		return alCons(nth(1, out), alTail(alTail(alTail(out))))
+	} else {
+		return out
+	}
+}
+
+// Merge label `lbl`'s incoming non-zero register provenance (`r >= 0` or `-1` for mixed/poisoned) into `m`.
+// local
+func xaBeX64LvNzLblMerge(m any, lbl any, r any) any {
+	cur := alGet(m, lbl)
+	if (cur == nil) {
+		return alPut(m, lbl, r)
+	} else if (cur == r) {
+		return m
+	} else {
+		return alPut(m, lbl, -1)
+	}
+}
+
+// Scan one block's reversed instructions for `test/cmp r, 0; jne lbl` provenance, poisoning all other label uses;
+// returns `nil` if an indirect `jmp-r` (op 60) is present.
+// local
+func xaBeX64LvNzScanRev(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		rest := alTail(xs)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 60:
+			return nil
+		case 5, 6:
+			r := func() any { if (alEqual(nth(1, ins), "ne") && pairp(rest)) { return xaBeX64LvNzTestReg(alHead(rest)) }; return -1 }()
+			return xaBeX64LvNzScanRev(rest, xaBeX64LvNzLblMerge(m, nth(2, ins), r))
+		case 7, 8, 9, 17, 47:
+			return xaBeX64LvNzScanRev(rest, alPut(m, nth(1, ins), -1))
+		case 15, 16, 180:
+			return xaBeX64LvNzScanRev(rest, alPut(m, nth(2, ins), -1))
+		default:
+			return xaBeX64LvNzScanRev(rest, m)
+		}
+	}
+}
+
+// Build a map from local labels to a GPR guaranteed non-zero on every incoming edge, or `nil` if indirect jumps exist.
+// local
+func xaBeX64LvNzLbls(blks any, i any, nb any, m any) any {
+	if (i >= nb) {
+		return m
+	} else {
+		m1 := xaBeX64LvNzScanRev(alVecRef(alVecRef(blks, i), 2), m)
+		if (m1 == nil) {
+			return nil
+		} else {
+			return xaBeX64LvNzLbls(blks, alWrap((i + 1)), nb, m1)
+		}
+	}
+}
+
 // Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 // live-after mask of each instruction in `out`): fast-dispatched dead-def deletion, zero-idiom `xor32`, dead-dst
 // `and->test`, `setcc+movzx+test+jcc/cmovcc` collapse, `lea-rip`/`lea+mem` folding, `movzx+shl 3+cmp`, spill-cache
 // promotion, commutative RMW-to-copy, `add/sub+mov -> lea`, and 1-op/2-op/commuted producer-to-copy retargeting.
-func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any, safeSlotMin any) any {
+func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid any, liveInM any, callArityM any, retMask any, safeSlotMin any, nzR any) any {
 	if (revInsts == nil) {
-		return out
+		return xaBeX64LvFinishBlk(nzR, out, outLives)
 	} else {
 		ins0 := alHead(revInsts)
 		rem := alTail(revInsts)
@@ -1476,13 +1679,16 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 		op := alHead(ins)
 		if (alTruthy(xaBeX64LvDeadDefP(ins, live)) ||
 			((op == 145) &&
-				(nth(1, ins) == 8) &&
 				(nth(2, ins) == nth(3, ins)) &&
-				pairp(out) &&
-				(alHead(alHead(out)) == 39) &&
-				(nth(3, alHead(out)) == nth(2, ins)) &&
-				(!(nth(1, alHead(out)) == nth(2, ins))) &&
-				((alHead(outLives) & alWrap(alShl(1, nth(2, ins)))) == 0))) {
+				alTruthy(func() any {
+					w := nth(1, ins)
+					return alAnd(
+						((w == 8) || (w == 16) || (w == 32)),
+						func() any {
+							return xaBeX64LvDeadSextP(w, nth(2, ins), out, outLives, 8)
+						},
+					)
+				}()))) {
 			return xaBeX64LvRewriteBlk(
 				rem,
 				live,
@@ -1493,6 +1699,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 				callArityM,
 				retMask,
 				safeSlotMin,
+				nzR,
 			)
 		} else if (out == nil) {
 			nlive := xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask)
@@ -1506,6 +1713,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 				callArityM,
 				retMask,
 				safeSlotMin,
+				nzR,
 			)
 		} else {
 			o0 := alHead(out)
@@ -1555,11 +1763,14 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 					callArityM,
 					retMask,
 					safeSlotMin,
+					nzR,
 				)
 			} else {
 				opHit := func() any {
 					__xar_case_k := op
 					switch __xar_case_k {
+					case 10, 28:
+						return xaBeX64LvRwNzCtz(ins, rem, o0, o0Op, out, outLives, lblToBid, liveInM, callArityM, retMask)
 					case 140:
 						return xaBeX64LvRwSetcc(ins, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask)
 					case 38, 40:
@@ -1686,6 +1897,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 						callArityM,
 						retMask,
 						safeSlotMin,
+						nzR,
 					)
 				} else {
 					mv1 := func() any { if (o0Op == 1) { return xaBeX64LvTryMovNext(ins, op, rem, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask) }; return nil }()
@@ -1700,6 +1912,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 							callArityM,
 							retMask,
 							safeSlotMin,
+							nzR,
 						)
 					} else {
 						mv2 := func() any {
@@ -1732,6 +1945,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 								callArityM,
 								retMask,
 								safeSlotMin,
+								nzR,
 							)
 						} else {
 							nlive := func() any { if ((op == 140) && (o0Op == 141) && (nth(1, o0) == nth(2, ins))) { return ((l0 & (131071 ^ alWrap(alShl(1, nth(2, ins))))) | 65536) }; return xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) }()
@@ -1745,6 +1959,7 @@ func xaBeX64LvRewriteBlk(revInsts any, live any, out any, outLives any, lblToBid
 								callArityM,
 								retMask,
 								safeSlotMin,
+								nzR,
 							)
 						}
 					}
@@ -2066,7 +2281,7 @@ func xaBeX64LvRwMovSubst(o0 any, o0Op any, r any, s any) any {
 // Rewrite from the last block to the first, prepending each rewritten body once.
 // Keep the accumulated suffix out of the block rewriter so its local folds cannot cross labels.
 // local
-func xaBeX64LvEmitBlks(blks any, i any, nb any, lblToBid any, liveInM any, callArityM any, retMask any, safeSlotMin any, acc any) any {
+func xaBeX64LvEmitBlks(blks any, i any, nb any, lblToBid any, liveInM any, callArityM any, retMask any, safeSlotMin any, nzM any, acc any) any {
 	if (i < 0) {
 		return acc
 	} else {
@@ -2074,6 +2289,24 @@ func xaBeX64LvEmitBlks(blks any, i any, nb any, lblToBid any, liveInM any, callA
 		next := alWrap((i + 1))
 		ftRaw := func() any { if (alTruthy(alVecRef(blk, 3)) && (next < nb)) { return xaBeX64LvGet(liveInM, next) }; return nil }()
 		liveOut := func() any { if (ftRaw == nil) { return 0 }; return ftRaw }()
+		lbls := alVecRef(blk, 1)
+		nzR := func() any {
+			if ((!(nzM == nil)) &&
+				(i > 0) &&
+				(!(alTruthy(alVecRef(alVecRef(blks, alWrap((i - 1))), 3)))) &&
+				pairp(lbls) &&
+				(alTail(lbls) == nil) &&
+				alTruthy(xaBeX64PeepLocalLblP(nth(1, alHead(lbls))))) {
+				v := alGet(nzM, nth(1, alHead(lbls)))
+				if (v == nil) {
+					return -1
+				} else {
+					return v
+				}
+			} else {
+				return -1
+			}
+		}()
 		rwInsts := xaBeX64LvRewriteBlk(
 			alVecRef(blk, 2),
 			liveOut,
@@ -2084,6 +2317,7 @@ func xaBeX64LvEmitBlks(blks any, i any, nb any, lblToBid any, liveInM any, callA
 			callArityM,
 			retMask,
 			safeSlotMin,
+			nzR,
 		)
 		return xaBeX64LvEmitBlks(
 			blks,
@@ -2094,7 +2328,8 @@ func xaBeX64LvEmitBlks(blks any, i any, nb any, lblToBid any, liveInM any, callA
 			callArityM,
 			retMask,
 			safeSlotMin,
-			xaAppendFast(alVecRef(blk, 1), xaAppendFast(rwInsts, acc)),
+			nzM,
+			xaAppendFast(lbls, xaAppendFast(rwInsts, acc)),
 		)
 	}
 }
@@ -2118,7 +2353,7 @@ func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, s
 			lop := func() any { if pairp(rev0) { return alHead(alHead(rev0)) }; return -1 }()
 			selfJmp := (((lop == 7) || (lop == 8)) && alHas(lblToBid, nth(1, alHead(rev0))))
 			if (!alTruthy(selfJmp)) {
-				rw0 := xaBeX64LvRewriteBlk(rev0, 0, nil, nil, lblToBid, nil, callArityM, retMask, safeSlotMin)
+				rw0 := xaBeX64LvRewriteBlk(rev0, 0, nil, nil, lblToBid, nil, callArityM, retMask, safeSlotMin, -1)
 				return xaAppendFast(alVecRef(b0, 1), rw0)
 			} else {
 				blks := xaBeX64LvPrepBlks(blksRaw, lblToBid, callArityM, retMask, nil)
@@ -2126,7 +2361,7 @@ func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, s
 				if (liveInM == nil) {
 					return irList
 				} else {
-					return xaBeX64LvEmitBlks(blks, 0, 1, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nil)
+					return xaBeX64LvEmitBlks(blks, 0, 1, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nil, nil)
 				}
 			}
 		} else {
@@ -2136,6 +2371,7 @@ func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, s
 			if (liveInM == nil) {
 				return irList
 			} else {
+				nzM := func() any { if (nb > 1) { return xaBeX64LvNzLbls(blks, 0, nb, map[any]any{}) }; return nil }()
 				return xaBeX64LvEmitBlks(
 					blks,
 					alWrap((nb - 1)),
@@ -2145,6 +2381,7 @@ func xaBeX64LivenessOptR2(irList any, refM any, coldFirst any, callArityM any, s
 					callArityM,
 					retMask,
 					safeSlotMin,
+					nzM,
 					nil,
 				)
 			}

@@ -5,10 +5,10 @@
   (import exp.zstd_fse :as f)
 
   ;; A full-width lookup maps a prefix to (symbol * 16 + width).
-  (struct Huff (depth i64) (tab i64-vec))
+  (struct Huff (depth i64) (tab str))
 
   ;; An empty Huffman table prohibits treeless literals until initialized.
-  (def no-huff () -> Huff (make-huff 0 (i64-vec-make 0 0)))
+  (def no-huff () -> Huff (make-huff 0 ""))
 
   ;; Unpacks direct four-bit weights in natural symbol order.
   (def- direct ((s str) (p i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
@@ -43,19 +43,23 @@
                      ((fx= w 0) (weight-total ws (fx+ i 1) n sum ones))
                      (t (weight-total ws (fx+ i 1) n (fx+ sum (fxshl 1 (fx- w 1))) (if (fx= w 1) (fx+ ones 1) ones))))))))
 
+  ;; A fixed-size numeric load avoids the wide-integer conversion of generic vector access.
+  (defmacro huff-key (tab index)
+    `(bytes-u16-at ,tab (fxshl ,index 1)))
+
   ;; Fills the consecutive table slots sharing this prefix.
-  (def- fill ((tab !i64-vec) (p i64) (end i64) (entry i64)) -> !i64-vec
-    (if (fx= p end) tab (fill (i64-vec-set tab p entry) (fx+ p 1) end entry)))
+  (def- fill ((tab !strbuf) (left i64) (entry i64)) -> !strbuf
+    (if (fx= left 0) tab (fill (strbuf-push-u16! tab entry) (fx- left 1) entry)))
 
   ;; Assigns canonical prefixes by ascending weight and then ascending symbol.
-  (def- canonical ((ws i64-vec) (n i64) (last i64) (depth i64) (w i64) (i i64) (p i64)
-                    (tab !i64-vec)) -> i64-vec
-    (cond ((fx> w depth) tab)
-          ((fx> i n) (canonical ws n last depth (fx+ w 1) 0 p tab))
+  (def- canonical ((ws i64-vec) (n i64) (last i64) (depth i64) (w i64) (i i64)
+                    (tab !strbuf)) -> str
+    (cond ((fx> w depth) (strbuf-to-str tab))
+          ((fx> i n) (canonical ws n last depth (fx+ w 1) 0 tab))
           ((fx= (if (fx= i n) last (i64-vec-ref ws i)) w)
-           (let ((end (fx+ p (fxshl 1 (fx- w 1)))) (entry (fxor (fxshl i 4) (fx- (fx+ depth 1) w))))
-             (canonical ws n last depth w (fx+ i 1) end (fill tab p end entry))))
-          (t (canonical ws n last depth w (fx+ i 1) p tab))))
+           (let ((entry (fxor (fxshl i 4) (fx- (fx+ depth 1) w))))
+             (canonical ws n last depth w (fx+ i 1) (fill tab (fxshl 1 (fx- w 1)) entry))))
+          (t (canonical ws n last depth w (fx+ i 1) tab))))
 
   ;; Recovers the implicit last weight and checks that the tree exactly fills its prefix space.
   (def- from-weights ((ws i64-vec) (n i64) (p i64)) -> (values Huff i64)
@@ -66,7 +70,7 @@
                  (rank1 (fx+ ones (if (fx= gap 1) 1 0))))
             (if (or (fx< rank1 2) (fx= (fxand rank1 1) 1) (fx> (fxand gap (fx- gap 1)) 0))
               (values (no-huff) -1)
-              (values (make-huff depth (canonical ws n (b/bit-length gap) depth 1 0 0 (i64-vec-make size 0))) p)))))))
+              (values (make-huff depth (canonical ws n (b/bit-length gap) depth 1 0 (strbuf-new (fxshl size 1)))) p)))))))
 
   ;; Decodes either Huffman tree header representation without reading past its enclosing section.
   (def read-huff ((s str) (p i64) (end i64)) -> (values Huff i64)
@@ -79,56 +83,210 @@
               (t (from-weights (direct s q 0 n (i64-vec-make n 0)) n r))))))
 
   ;; Decodes exactly the advertised number of symbols, with zero padding for lookup only.
-  (def- huff-loop ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab i64-vec)
+  (def- huff-loop ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab str)
                    (left i64) (out !strbuf)) -> (values bool str)
     (cond ((fx= left 0) (if (fx= cur floor) (values t (strbuf-to-str out)) (values nil "")))
           ((fx<= cur floor) (values nil ""))
           (t (let* ((n (b/min-size depth (fx- cur floor)))
                     (key (fxshl (f/bits-at s end (fx- cur n) n) (fx- depth n)))
-                    (entry (i64-vec-ref tab key)) (width (fxand entry 15)))
+                    (entry (huff-key tab key)) (width (fxand entry 15)))
                (if (or (fx= width 0) (fx> width n)) (values nil "")
                  (huff-loop s end floor (fx- cur width) depth tab (fx- left 1)
                             (strbuf-push-byte! out (fxshr entry 4))))))))
 
   ;; Consumes a 56-bit reverse reservoir, refilling only when a full lookup no longer fits.
   (def- reservoir ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64)
-                    (tab i64-vec) (left i64) (out !strbuf)) -> (values bool str)
+                    (tab str) (left i64) (out !strbuf)) -> (values bool str)
     (cond ((fx= left 0) (if (fx= (fx+ base avail) floor) (values t (strbuf-to-str out)) (values nil "")))
           ((fx< avail depth) (refill s end floor (fx+ base avail) depth tab left out))
           (t (let* ((key (fxand (fxshr word (fx- avail depth)) (fx- (fxshl 1 depth) 1)))
-                    (entry (i64-vec-ref tab key)) (width (fxand entry 15)))
+                    (entry (huff-key tab key)) (width (fxand entry 15)))
                (if (fx= width 0) (values nil "")
                  (reservoir s end floor base word (fx- avail width) depth tab (fx- left 1)
                             (strbuf-push-byte! out (fxshr entry 4))))))))
 
-  ;; Uses two overlapping 32-bit loads, avoiding both unbounded look-behind and a boxed u64.
-  (def- refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab i64-vec)
+  ;; Refill up to seven whole bytes without crossing this stream's first byte.
+  (def- refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab str)
                  (left i64) (out !strbuf)) -> (values bool str)
     (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7)) (base (fxshl p 3)))
       (if (fx< base floor) (huff-loop s end floor cur depth tab left out)
-        (let ((word (fxor (fxand (bytes-u32-at s p) 16777215) (fxshl (bytes-u32-at s (fx+ p 3)) 24))))
-          (reservoir s end floor base word (fx- cur base) depth tab left out)))))
+        (reservoir s end floor base (bytes-u56-at s p) (fx- cur base) depth tab left out))))
+
+  ;; Four short table lookups share a refill and one output word. Each lookup has a complete prefix.
+  (defmacro huff-quad (source cur depth mask table)
+    `(let* ((q-p (fx- (fxshr (fx+ ,cur 7) 3) 7))
+            (q-a (fx- ,cur (fxshl q-p 3)))
+            (q-bits (bytes-u56-at ,source q-p))
+            (q-0 (huff-key ,table (fxand (fxshr q-bits (fx- q-a ,depth)) ,mask)))
+            (q-b (fx- q-a (fxand q-0 15)))
+            (q-1 (huff-key ,table (fxand (fxshr q-bits (fx- q-b ,depth)) ,mask)))
+            (q-c (fx- q-b (fxand q-1 15)))
+            (q-2 (huff-key ,table (fxand (fxshr q-bits (fx- q-c ,depth)) ,mask)))
+            (q-d (fx- q-c (fxand q-2 15)))
+            (q-3 (huff-key ,table (fxand (fxshr q-bits (fx- q-d ,depth)) ,mask)))
+            (q-consumed (fx+ (fx- q-a q-d) (fxand q-3 15))))
+       (fxor (fxshl q-consumed 32)
+             (fxor (fxor (fxshr q-0 4) (fxshl (fxshr q-1 4) 8))
+                   (fxor (fxshl (fxshr q-2 4) 16) (fxshl (fxshr q-3 4) 24))))))
+
+  ;; At least 56 unread bits prove the look-behind is inside this stream. The tree depth is <= 11.
+  (def- quad-loop ((s str) (end i64) (floor i64) (cur i64) (depth i64) (mask i64) (tab str)
+                   (left i64) (out !strbuf)) -> (values bool str)
+    (if (and (fx>= left 4) (fx>= (fx- cur floor) 56))
+      (let ((quad (huff-quad s cur depth mask tab)))
+        (quad-loop s end floor (fx- cur (fxshr quad 32)) depth mask tab (fx- left 4)
+                   (strbuf-push-u32! out (fxand quad 4294967295))))
+      (refill s end floor cur depth tab left out)))
 
   ;; A stream's end marker bounds every prefix lookup, including those near the first byte.
   (def- huff-stream ((s str) (p i64) (end i64) (tree Huff) (n i64)) -> (values bool str)
     (let ((cur (f/reverse-end s p end)))
       (if (fx< cur 0) (values nil "")
-        (refill s end (fxshl p 3) cur (huff-depth tree) (huff-tab tree) n (strbuf-new n)))))
+        (let ((depth (huff-depth tree)))
+          (quad-loop s end (fxshl p 3) cur depth (fx- (fxshl 1 depth) 1) (huff-tab tree) n (strbuf-new n))))))
 
-  ;; Reads the jump table and decodes four independently delimited Huffman streams.
+  ;; Pairing only helps when short codes cover much of this prefix table.
+  (def- pair-coverage ((tab str) (depth i64) (mask i64) (i i64) (need i64)) -> bool
+    (cond ((fx<= need 0) t)
+          ((fx> need (fx+ (fx- mask i) 1)) nil)
+          (t (let* ((a (fxand (huff-key tab i) 15))
+                    (c (fxand (huff-key tab (fxand (fxshl i a) mask)) 15)))
+               (pair-coverage tab depth mask (fx+ i 1) (if (fx<= (fx+ a c) depth) (fx- need 1) need))))))
+
+  ;; Packs the output bytes and combined width into a single fixnum per prefix.
+  (def- pair-table ((tab str) (depth i64) (key i64) (mask i64) (steps !i64-vec)) -> i64-vec
+    (if (fx> key mask) steps
+      (let* ((a (huff-key tab key)) (aw (fxand a 15))
+             (c (huff-key tab (fxand (fxshl key aw) mask))) (cw (fxand c 15))
+             (width (fx+ aw cw)) (paired (and (fx> cw 0) (fx<= width depth)))
+             (sym (fxshr a 4))
+             (entry (if paired (fxor (fxor sym (fxshl (fxshr c 4) 8)) (fxshl (fx+ width 16) 16))
+                       (fxor sym (fxshl aw 16)))))
+        (pair-table tab depth (fx+ key 1) mask (i64-vec-set steps key entry)))))
+
+  ;; Consumes a pair only when both codes are in the covered prefix and both output bytes fit.
+  (def- pair-loop ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64) (mask i64)
+                   (tab str) (steps i64-vec) (left i64) (out !strbuf)) -> (values bool str)
+    (cond ((fx< left 2) (refill s end floor (fx+ base avail) depth tab left out))
+          ((fx< avail depth) (pair-refill s end floor (fx+ base avail) depth mask tab steps left out))
+          (t (let* ((key (fxand (fxshr word (fx- avail depth)) mask))
+                    (step (i64-vec-ref steps key)) (info (fxshr step 16)) (width (fxand info 15)))
+               (cond ((fx= width 0) (values nil ""))
+                     ((fx>= info 16)
+                      (pair-loop s end floor base word (fx- avail width) depth mask tab steps (fx- left 2)
+                                 (strbuf-push-u16! out (fxand step 65535))))
+                     (t (pair-loop s end floor base word (fx- avail width) depth mask tab steps (fx- left 1)
+                                   (strbuf-push-byte! out (fxand step 255)))))))))
+
+  ;; Preserve the scalar tail when fewer than seven bytes remain in this stream.
+  (def- pair-refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (mask i64) (tab str)
+                     (steps i64-vec) (left i64) (out !strbuf)) -> (values bool str)
+    (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7)) (base (fxshl p 3)))
+      (if (fx< base floor) (refill s end floor cur depth tab left out)
+        (pair-loop s end floor base (bytes-u56-at s p) (fx- cur base) depth mask tab steps left out))))
+
+  ;; Starts the paired reader after checking this stream's end marker.
+  (def- huff-paired ((s str) (p i64) (end i64) (tree Huff) (n i64) (steps i64-vec)) -> (values bool str)
+    (let ((cur (f/reverse-end s p end)))
+      (if (fx< cur 0) (values nil "")
+        (pair-refill s end (fxshl p 3) cur (huff-depth tree) (fx- (i64-vec-len steps) 1)
+                     (huff-tab tree) steps n (strbuf-new n)))))
+
+  ;; Finish four independent streams without reusing any stream's marker or output allowance.
+  (def- serial-four ((s str) (a i64) (c i64) (d i64) (e i64) (end i64) (tree Huff) (n i64) (last i64)
+                     (steps i64-vec)) -> (values bool str)
+    (bind ((ok-a bool) (x str)) (huff-paired s a c tree n steps)
+      (if (not ok-a) (values nil "")
+        (bind ((ok-c bool) (y str)) (huff-paired s c d tree n steps)
+          (if (not ok-c) (values nil "")
+            (bind ((ok-d bool) (z str)) (huff-paired s d e tree n steps)
+              (if (not ok-d) (values nil "")
+                (bind ((ok-e bool) (w str)) (huff-paired s e end tree last steps)
+                  (if ok-e (values t (bytes-concat (list x y z w))) (values nil ""))))))))))
+
+  ;; Finish each independent tail when any lane no longer has a four-symbol margin.
+  (def- quad-tails ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
+                    (ap i64) (cp i64) (dp i64) (ep i64) (depth i64) (mask i64) (tab str)
+                    (left i64) (last i64) (as !strbuf) (cs !strbuf) (ds !strbuf) (es !strbuf)) -> (values bool str)
+    (bind ((ok-a bool) (x str)) (quad-loop s c (fxshl a 3) ap depth mask tab left as)
+      (if (not ok-a) (values nil "")
+        (bind ((ok-c bool) (y str)) (quad-loop s d (fxshl c 3) cp depth mask tab left cs)
+          (if (not ok-c) (values nil "")
+            (bind ((ok-d bool) (z str)) (quad-loop s e (fxshl d 3) dp depth mask tab left ds)
+              (if (not ok-d) (values nil "")
+                (bind ((ok-e bool) (w str)) (quad-loop s end (fxshl e 3) ep depth mask tab last es)
+                  (if ok-e (values t (bytes-concat (list x y z w))) (values nil ""))))))))))
+
+  ;; Transpose lookup stages so the four independent prefix loads can overlap in hardware.
+  ;; Each lane descriptor is (cursor packed-result), and each result is (consumed-bits << 32) | bytes.
+  (defmacro huff-zip (source depth mask table lanes body)
+    (let* ((slot (lambda (lane field i) (sym (cat "hz-" (str (car lane)) "-" field (str i)))))
+           (each (lambda (f)
+                   (append (funcall f (nth 0 lanes)) (funcall f (nth 1 lanes))
+                           (funcall f (nth 2 lanes)) (funcall f (nth 3 lanes)))))
+           (start (lambda (lane)
+                    (let ((cur (car lane)) (q (funcall slot lane "q" 0)) (avail (funcall slot lane "a" 0)))
+                      `((,q (fx- (fxshr (fx+ ,cur 7) 3) 7)) (,avail (fx- ,cur (fxshl ,q 3)))))))
+           (refills (lambda (lane)
+                      (let ((word (funcall slot lane "b" 0)) (q (funcall slot lane "q" 0)))
+                        `((,word (bytes-u56-at ,source ,q))))))
+           (stage (lambda (i)
+                    (append
+                      (funcall each (lambda (lane)
+                        (let ((entry (funcall slot lane "h" i)) (word (funcall slot lane "b" 0))
+                              (avail (funcall slot lane "a" i)))
+                          `((,entry (huff-key ,table (fxand (fxshr ,word (fx- ,avail ,depth)) ,mask)))))))
+                      (funcall each (lambda (lane)
+                        (let ((next (funcall slot lane "a" (fx+ i 1))) (avail (funcall slot lane "a" i))
+                              (entry (funcall slot lane "h" i)))
+                          `((,next (fx- ,avail (fxand ,entry 15))))))))))
+           (finish (lambda (lane)
+                     (let ((result (nth 1 lane)) (first (funcall slot lane "a" 0)) (last (funcall slot lane "a" 4))
+                           (a (funcall slot lane "h" 0)) (b (funcall slot lane "h" 1))
+                           (c (funcall slot lane "h" 2)) (d (funcall slot lane "h" 3)))
+                       `((,result (fxor (fxshl (fx- ,first ,last) 32)
+                                        (fxor (fxor (fxshr ,a 4) (fxshl (fxshr ,b 4) 8))
+                                              (fxor (fxshl (fxshr ,c 4) 16) (fxshl (fxshr ,d 4) 24))))))))))
+      `(let* ,(append (funcall each start) (funcall each refills) (funcall stage 0) (funcall stage 1)
+                      (funcall stage 2) (funcall stage 3) (funcall each finish))
+         ,body)))
+
+  ;; Each 56-bit look-behind stays in its own stream. Even with an unaligned cursor,
+  ;; 49 bits are available for the four lookups, which need at most 44 bits.
+  (def- quad-four ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
+                   (ap i64) (cp i64) (dp i64) (ep i64) (depth i64) (mask i64) (tab str)
+                   (left i64) (last i64) (as !strbuf) (cs !strbuf) (ds !strbuf) (es !strbuf)) -> (values bool str)
+    (if (and (fx>= left 4) (fx>= last 4) (fx>= (fx- ap (fxshl a 3)) 56) (fx>= (fx- cp (fxshl c 3)) 56)
+             (fx>= (fx- dp (fxshl d 3)) 56) (fx>= (fx- ep (fxshl e 3)) 56))
+      (huff-zip s depth mask tab ((ap x) (cp y) (dp z) (ep w))
+        (quad-four s a c d e end (fx- ap (fxshr x 32)) (fx- cp (fxshr y 32))
+                   (fx- dp (fxshr z 32)) (fx- ep (fxshr w 32)) depth mask tab (fx- left 4) (fx- last 4)
+                   (strbuf-push-u32! as (fxand x 4294967295)) (strbuf-push-u32! cs (fxand y 4294967295))
+                   (strbuf-push-u32! ds (fxand z 4294967295)) (strbuf-push-u32! es (fxand w 4294967295))))
+      (quad-tails s a c d e end ap cp dp ep depth mask tab left last as cs ds es)))
+
+  ;; Check each end marker before establishing four separate bit and byte bounds.
+  (def- quad-start ((s str) (a i64) (c i64) (d i64) (e i64) (end i64) (tree Huff)
+                    (left i64) (last i64)) -> (values bool str)
+    (let* ((ap (f/reverse-end s a c)) (cp (f/reverse-end s c d))
+           (dp (f/reverse-end s d e)) (ep (f/reverse-end s e end))
+           (depth (huff-depth tree)) (mask (fx- (fxshl 1 depth) 1)))
+      (if (or (fx< ap 0) (fx< cp 0) (fx< dp 0) (fx< ep 0)) (values nil "")
+        (quad-four s a c d e end ap cp dp ep depth mask (huff-tab tree) left last
+                   (strbuf-new left) (strbuf-new left) (strbuf-new left) (strbuf-new last)))))
+
+  ;; Read the jump table before opening any of the independent reverse streams.
   (def- four-streams ((s str) (p i64) (end i64) (tree Huff) (n i64)) -> (values bool str)
     (if (or (fx< n 6) (fx> (fx+ p 6) end)) (values nil "")
-      (let* ((a (fx+ p 6)) (c (fx+ a (b/le16 s p))) (d (fx+ c (b/le16 s (fx+ p 2))))
-             (e (fx+ d (b/le16 s (fx+ p 4)))) (k (fxshr (fx+ n 3) 2)) (last (fx- n (fx* k 3))))
+      (let* ((a (fx+ p 6)) (c (fx+ a (bytes-u16-at s p))) (d (fx+ c (bytes-u16-at s (fx+ p 2))))
+             (e (fx+ d (bytes-u16-at s (fx+ p 4)))) (k (fxshr (fx+ n 3) 2)) (last (fx- n (fx* k 3))))
         (if (or (fx< last 0) (fx>= e end)) (values nil "")
-          (bind ((ok-a bool) (x str)) (huff-stream s a c tree k)
-            (if (not ok-a) (values nil "")
-              (bind ((ok-b bool) (y str)) (huff-stream s c d tree k)
-                (if (not ok-b) (values nil "")
-                  (bind ((ok-c bool) (z str)) (huff-stream s d e tree k)
-                    (if (not ok-c) (values nil "")
-                      (bind ((ok-d bool) (w str)) (huff-stream s e end tree last)
-                        (if ok-d (values t (bytes-concat (list x y z w))) (values nil "")))))))))))))
+          (let* ((depth (huff-depth tree)) (size (fxshl 1 depth)) (mask (fx- size 1)) (tab (huff-tab tree)))
+            (if (and (fx>= n (fx* size 16))
+                     (fx<= (fx* 2 (fxand (huff-key tab mask) 15)) depth)
+                     (pair-coverage tab depth mask 0 (fxshr size 1)))
+              (serial-four s a c d e end tree k last (pair-table tab depth 0 mask (i64-vec-make size 0)))
+              (quad-start s a c d e end tree k last)))))))
 
   ;; Returns the tree and byte range of regenerated literals, or a nonempty decoding error.
   (def literals ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)

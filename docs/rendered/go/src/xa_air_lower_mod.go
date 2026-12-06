@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 206 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -832,6 +832,8 @@ func xaAirLCmodCapsMask(dcaps any, mask any) any {
 func xaAirLCmodStructRetGuardNonopt(pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
+	} else if alTruthy(xaSymLitP(pt)) {
+		return []any{alSym("symlit"), xaSymLitName(pt)}
 	} else if alEqual(pt, "pvec") {
 		return []any{alSym("pvec")}
 	} else if alEqual(pt, "future") {
@@ -944,6 +946,31 @@ func xaAirLCmodStructRetGuard(pt any, cmod any) any {
 	}
 }
 
+// Return type a definition's runtime return guard checks. An unannotated definition's type is only inferred, and
+// the checker infers a singleton symbol type (or a closed union of them) for a body returning symbol literals; its
+// guard widens to plain `sym` (`(? sym)` when nullable), the guard such a body got before Wave-T12, so a tail call
+// to a differently typed callee keeps its constant-space `rt_tail_guard` form. A declared return keeps its exact type.
+func xaAirLCmodGuardRetType(fname any, rtype any, cmod any) any {
+	if (!(xaCmodDeclaredRetcnt(fname, cmod) == nil)) {
+		return rtype
+	} else if alTruthy(xaSymLitP(rtype)) {
+		return "sym"
+	} else if (alTruthy(xaAirLTyOrP(rtype)) ||
+		alTruthy(xaAirLTyOptP(rtype)) ||
+		(stringp(rtype) && (alLen(rtype) >= 5) && alEqual(alSub(rtype, 0, 4), "opt:"))) {
+		fl := xaAirLTyFlatten(rtype)
+		if (!alTruthy(xaSymAllLitP(alTail(fl)))) {
+			return rtype
+		} else if alTruthy(alHead(fl)) {
+			return "opt:sym"
+		} else {
+			return "sym"
+		}
+	} else {
+		return rtype
+	}
+}
+
 // Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 // guards, tracing, and caps.
 func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, tfn any) any {
@@ -957,7 +984,7 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 		obody1 := func() any { if (body0 == nil) { return []any{nil} }; return body0 }()
 		fthit := func() any { if (ftypes == nil) { return nil }; return xaSbGet(fname, ftypes) }()
 		ptypes := func() any { if (fthit == nil) { return nil }; return alHead(alTail(fthit)) }()
-		rtype := func() any { if (fthit == nil) { return 0 }; return alTail(alTail(fthit)) }()
+		rtype := func() any { if (fthit == nil) { return 0 }; return xaAirLCmodGuardRetType(fname, alTail(alTail(fthit)), cmod) }()
 		sguard := xaAirLCmodStructRetGuard(rtype, cmod)
 		symret := func() any { if (sguard == nil) { return xaAirLCmodStructGuardExpr(alSym("__air_ret"), rtype, cmod) }; return nil }()
 		guardP := alOr((!(symret == nil)), func() any { return xaAirLCmodHasStructParamP(ptypes, cmod) })
@@ -1726,6 +1753,32 @@ func xaAirLCwRetKind(nm any, ctx any) any {
 	return xaAirLCwRetKindRk(xaSbGetVal(nm, alVecRef(ctx, 1)), xaSbGetVal(nm, alVecRef(ctx, 4)))
 }
 
+// Kind of a call's result when its callee checks return guard descriptor `d`: a singleton symbol guard, or a union
+// of them, proves `symbol`. `xa-air-l-cw-desc-kind` keeps both unknown, so no such guard is ever proven redundant
+// from a plain `symbol` body kind.
+func xaAirLCwRetDescKind(d any) any {
+	if alTruthy(xaAirLGkSymlitP(d)) {
+		return "symbol"
+	} else if (alTruthy(xaAirLGkOrP(d)) && alTruthy(xaAirLCwAllSymlitP(alTail(d)))) {
+		return "symbol"
+	} else {
+		return xaAirLCwDescKind(d)
+	}
+}
+
+// True when every member of a non-empty union guard member list is a singleton symbol descriptor.
+func xaAirLCwAllSymlitP(ms any) any {
+	if (!pairp(ms)) {
+		return nil
+	} else if (!alTruthy(xaAirLGkSymlitP(alHead(ms)))) {
+		return nil
+	} else if (alTail(ms) == nil) {
+		return true
+	} else {
+		return xaAirLCwAllSymlitP(alTail(ms))
+	}
+}
+
 // xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 // already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
 func xaAirLCwRetKindRk(sig any, rk any) any {
@@ -1745,7 +1798,7 @@ func xaAirLCwRetKindRk(sig any, rk any) any {
 		} else if stringp(alHead(rg)) {
 			return alHead(rg)
 		} else {
-			return xaAirLCwDescKind(alHead(rg))
+			return xaAirLCwRetDescKind(alHead(rg))
 		}
 	} else if (rk == nil) {
 		return alSym("none")

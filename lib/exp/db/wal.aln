@@ -230,31 +230,45 @@
         ((res/Err e) (res/Err e))
         ((res/Ok pr) (dec-idxs-loop s (cdr pr) (fx- rem 1) (cons (car pr) acc))))))
 
+  ;; True when n lies inside [0, 2^32 - 1] (unsigned 32-bit WAL table/schema metadata).
+  (def- w-u32-valid-p ((n i64)) -> bool
+    (and (fx>= n 0) (fx<= n 4294967295)))
+
   ;; Encode a TableSchema into canonical binary bytes with uniform u32 schema_version.
   (def- enc-schema ((sc dbt/TableSchema)) -> (res/Result str dbt/DbErr)
-    (match (dbt/enc-str (dbt/tableschema-name sc))
-      ((res/Err e) (res/Err e))
-      ((res/Ok nm-bs)
-       (match (dbt/enc-str (dbt/tableschema-pk-col sc))
-         ((res/Err e) (res/Err e))
-         ((res/Ok pk-bs)
-          (match (dbt/enc-str (str (dbt/tableschema-sync-mode sc)))
-            ((res/Err e) (res/Err e))
-            ((res/Ok sm-bs)
-             (match (enc-cols-loop (dbt/tableschema-cols sc) nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok col-chunks)
-                (match (enc-idxs-loop (dbt/tableschema-indexes sc) nil)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok idx-chunks)
-                   (res/Ok (bytes-concat
-                             (list (dbt/enc-u32 (dbt/tableschema-id sc))
-                                   (dbt/enc-u32 (dbt/tableschema-version sc))
-                                   nm-bs pk-bs sm-bs
-                                   (dbt/enc-u16 (len (dbt/tableschema-cols sc)))
-                                   (bytes-concat col-chunks)
-                                   (dbt/enc-u16 (len (dbt/tableschema-indexes sc)))
-                                   (bytes-concat idx-chunks)))))))))))))))
+    (let ((tid (dbt/tableschema-id sc))
+          (sver (dbt/tableschema-version sc))
+          (ncols (len (dbt/tableschema-cols sc)))
+          (nidxs (len (dbt/tableschema-indexes sc))))
+      (cond
+        ((not (w-u32-valid-p tid)) (res/Err (dbt/DbErrRange "table id outside u32 range")))
+        ((not (w-u32-valid-p sver)) (res/Err (dbt/DbErrRange "schema_version outside u32 range")))
+        ((fx> ncols 65535) (res/Err (dbt/DbErrRange "schema column count exceeds u16 range")))
+        ((fx> nidxs 65535) (res/Err (dbt/DbErrRange "schema index count exceeds u16 range")))
+        (t
+         (match (dbt/enc-str (dbt/tableschema-name sc))
+           ((res/Err e) (res/Err e))
+           ((res/Ok nm-bs)
+            (match (dbt/enc-str (dbt/tableschema-pk-col sc))
+              ((res/Err e) (res/Err e))
+              ((res/Ok pk-bs)
+               (match (dbt/enc-str (str (dbt/tableschema-sync-mode sc)))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok sm-bs)
+                  (match (enc-cols-loop (dbt/tableschema-cols sc) nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok col-chunks)
+                     (match (enc-idxs-loop (dbt/tableschema-indexes sc) nil)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok idx-chunks)
+                        (res/Ok (bytes-concat
+                                  (list (dbt/enc-u32 tid)
+                                        (dbt/enc-u32 sver)
+                                        nm-bs pk-bs sm-bs
+                                        (dbt/enc-u16 ncols)
+                                        (bytes-concat col-chunks)
+                                        (dbt/enc-u16 nidxs)
+                                        (bytes-concat idx-chunks))))))))))))))))))
 
   ;; Decode a TableSchema at byte offset off returning (TableSchema . next-off).
   (def- dec-schema ((s str) (off i64)) -> (res/Result (pair dbt/TableSchema i64) dbt/DbErr)
@@ -354,29 +368,35 @@
       -> (res/Result (tuple i64 str (map i64 i64)) dbt/DbErr)
     (match op
       ((st/TxnPut tid pk row)
-       (let* ((sv0 (get smap tid))
-              (sver (if (not (null sv0))
-                      sv0
-                      (match (st/db-table-by-id snap tid)
-                        ((res/Ok td) (dbt/tableschema-version (st/tabledata-schema td)))
-                        ((res/Err _) 1)))))
+       (cond
+         ((not (w-u32-valid-p tid)) (res/Err (dbt/DbErrRange "table id outside u32 range")))
+         ((not (fx= (dbt/dbrow-pk row) pk)) (res/Err (dbt/DbErrConstraint "PUT row pk mismatch")))
+         (t
+          (let* ((sv0 (get smap tid))
+                 (sver (if (not (null sv0))
+                         sv0
+                         (match (st/db-table-by-id snap tid)
+                           ((res/Ok td) (dbt/tableschema-version (st/tabledata-schema td)))
+                           ((res/Err _) 1)))))
+            (match (dbt/enc-i61 pk)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pk-bs)
+               (match (dbt/enc-dbrow sver row)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok row-bs)
+                  (res/Ok (vec (WAL-OP-PUT)
+                               (bytes-concat (list (dbt/enc-u32 tid) (dbt/enc-u32 8) pk-bs
+                                                   (dbt/enc-u32 (len row-bs)) row-bs))
+                               smap))))))))))
+      ((st/TxnDel tid pk)
+       (if (not (w-u32-valid-p tid))
+         (res/Err (dbt/DbErrRange "table id outside u32 range"))
          (match (dbt/enc-i61 pk)
            ((res/Err e) (res/Err e))
            ((res/Ok pk-bs)
-            (match (dbt/enc-dbrow sver row)
-              ((res/Err e) (res/Err e))
-              ((res/Ok row-bs)
-               (res/Ok (vec (WAL-OP-PUT)
-                            (bytes-concat (list (dbt/enc-u32 tid) (dbt/enc-u32 8) pk-bs
-                                                (dbt/enc-u32 (len row-bs)) row-bs))
-                            smap))))))))
-      ((st/TxnDel tid pk)
-       (match (dbt/enc-i61 pk)
-         ((res/Err e) (res/Err e))
-         ((res/Ok pk-bs)
-          (res/Ok (vec (WAL-OP-DEL)
-                       (bytes-concat (list (dbt/enc-u32 tid) (dbt/enc-u32 8) pk-bs))
-                       smap)))))
+            (res/Ok (vec (WAL-OP-DEL)
+                         (bytes-concat (list (dbt/enc-u32 tid) (dbt/enc-u32 8) pk-bs))
+                         smap))))))
       ((st/TxnSchemaReg schema)
        (match (enc-schema schema)
          ((res/Err e) (res/Err e))
@@ -584,27 +604,35 @@
   (def wal-single-op-size ((snap st/DbSnap) (op st/TxnOp)) -> (res/Result i64 dbt/DbErr)
     (match op
       ((st/TxnPut tid pk row)
-       (let* ((vs (dbt/dbrow-vals row))
-              (ncols (len vs))
-              (rlen (if (and (fx>= pk (dbt/DB-I61-MIN)) (fx<= pk (dbt/DB-I61-MAX)) (fx<= ncols 65535))
-                      (w-vals-size-loop vs 0 ncols 14)
-                      -1)))
-         (if (fx>= rlen 0)
-           (let ((plen (fx+ 21 rlen)))
-             (if (fx> plen (WAL-MAX-FRAME-BYTES))
-               (res/Err (dbt/DbErrRange "WAL frame payload exceeds 16 MiB"))
-               (res/Ok (fx+ 36 plen))))
-           (match (dbt/dbrow-encoded-size (table-sver snap tid) row)
-             ((res/Err e) (res/Err e))
-             ((res/Ok rlen2)
-              (let ((plen (fx+ 21 rlen2)))
+       (cond
+         ((not (w-u32-valid-p tid)) (res/Err (dbt/DbErrRange "table id outside u32 range")))
+         ((not (fx= (dbt/dbrow-pk row) pk)) (res/Err (dbt/DbErrConstraint "PUT row pk mismatch")))
+         ((not (dbt/db-i61-valid-p pk)) (res/Err (dbt/DbErrRange "i61 out of range")))
+         (t
+          (let* ((sver (table-sver snap tid))
+                 (rpk (dbt/dbrow-pk row))
+                 (vs (dbt/dbrow-vals row))
+                 (ncols (len vs))
+                 (rlen (if (and (w-u32-valid-p sver) (dbt/db-i61-valid-p rpk) (fx<= ncols 65535))
+                         (w-vals-size-loop vs 0 ncols 14)
+                         -1)))
+            (if (fx>= rlen 0)
+              (let ((plen (fx+ 21 rlen)))
                 (if (fx> plen (WAL-MAX-FRAME-BYTES))
                   (res/Err (dbt/DbErrRange "WAL frame payload exceeds 16 MiB"))
-                  (res/Ok (fx+ 36 plen)))))))))
-      ((st/TxnDel _ pk)
-       (if (not (dbt/db-i61-valid-p pk))
-         (res/Err (dbt/DbErrRange "i61 out of range"))
-         (res/Ok 53)))
+                  (res/Ok (fx+ 36 plen))))
+              (match (dbt/dbrow-encoded-size sver row)
+                ((res/Err e) (res/Err e))
+                ((res/Ok rlen2)
+                 (let ((plen (fx+ 21 rlen2)))
+                   (if (fx> plen (WAL-MAX-FRAME-BYTES))
+                     (res/Err (dbt/DbErrRange "WAL frame payload exceeds 16 MiB"))
+                     (res/Ok (fx+ 36 plen)))))))))))
+      ((st/TxnDel tid pk)
+       (cond
+         ((not (w-u32-valid-p tid)) (res/Err (dbt/DbErrRange "table id outside u32 range")))
+         ((not (dbt/db-i61-valid-p pk)) (res/Err (dbt/DbErrRange "i61 out of range")))
+         (t (res/Ok 53))))
       ((st/TxnSchemaReg _) (res/Ok -1))))
 
   ;; Write the 28-byte ADBF header + 4-byte header CRC32C into !u8-vec v at off, returning !u8-vec.
@@ -621,73 +649,99 @@
         (fx+ off 24) plen)
       (fx+ off 28) hcrc))
 
-  ;; Write a pre-validated single-op WAL-F-SINGLE-OP frame (PUT or DEL) directly into !u8-vec v at off.
+  ;; Write a pre-validated single-op WAL-F-SINGLE-OP frame (PUT, DEL, or SchemaReg) directly into !u8-vec v at off.
+  ;; Raises on frame payload exceeding 16 MiB, PUT row pk mismatch, invalid SchemaReg, or SchemaReg total mismatch.
   (def wal-write-single-into ((tbl i64-vec) (v !u8-vec) (off i64) (snap st/DbSnap)
                               (lsn i64) (tx-id i64) (op st/TxnOp) (total i64)) -> !u8-vec
-    (let* ((plen (fx- total 36))
-           (hc0 (w-crc-u32 tbl 4294967295 1178747969))
-           (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP)))
-           (hc2 (w-crc-i61 tbl hc1 lsn))
-           (hc3 (w-crc-i61 tbl hc2 tx-id))
-           (hc4 (w-crc-u32 tbl hc3 plen))
-           (hcrc (fxxor hc4 4294967295))
-           (pc0 (w-crc-u32 tbl hc4 hcrc)))
-      (match op
-        ((st/TxnPut tid pk row)
-         (let* ((sver (table-sver snap tid))
-                (vs (dbt/dbrow-vals row))
-                (ncols (len vs))
-                (rlen (fx- plen 21))
-                (p1 (w-crc-u8 tbl pc0 (WAL-OP-PUT)))
-                (p2 (w-crc-u32 tbl p1 tid))
-                (p3 (w-crc-u32 tbl p2 8))
-                (p4 (w-crc-i61 tbl p3 pk))
-                (p5 (w-crc-u32 tbl p4 rlen))
-                (p6 (w-crc-u32 tbl p5 sver))
-                (p7 (w-crc-i61 tbl p6 pk))
-                (p8 (w-crc-u16 tbl p7 ncols))
-                (p9 (w-crc-dbvals-loop tbl p8 vs 0 ncols))
-                (pcrc (fxxor p9 4294967295)))
-           (w-u8-put-u32
-             (w-u8-write-dbvals
-               (w-u8-put-u16
-                 (w-u8-put-i61
-                   (w-u8-put-u32
-                     (w-u8-put-u32
-                       (w-u8-put-i61
-                         (w-u8-put-u32
-                           (w-u8-put-u32
-                             (w-u8-set1
-                               (u8-write-hdr v off (WAL-F-SINGLE-OP) lsn tx-id plen hcrc)
-                               (fx+ off 32) (WAL-OP-PUT))
-                             (fx+ off 33) tid)
-                           (fx+ off 37) 8)
-                         (fx+ off 41) pk)
-                       (fx+ off 49) rlen)
-                     (fx+ off 53) sver)
-                   (fx+ off 57) pk)
-                 (fx+ off 65) ncols)
-               (fx+ off 67) vs 0 ncols)
-             (fx+ off (fx+ 32 plen)) pcrc)))
-        ((st/TxnDel tid pk)
-         (let* ((p1 (w-crc-u8 tbl pc0 (WAL-OP-DEL)))
-                (p2 (w-crc-u32 tbl p1 tid))
-                (p3 (w-crc-u32 tbl p2 8))
-                (p4 (w-crc-i61 tbl p3 pk))
-                (pcrc (fxxor p4 4294967295)))
-           (w-u8-put-u32
-             (w-u8-put-i61
-               (w-u8-put-u32
-                 (w-u8-put-u32
-                   (w-u8-set1
-                     (u8-write-hdr v off (WAL-F-SINGLE-OP) lsn tx-id plen hcrc)
-                     (fx+ off 32) (WAL-OP-DEL))
-                   (fx+ off 33) tid)
-                 (fx+ off 37) 8)
-               (fx+ off 41) pk)
-             (fx+ off (fx+ 32 plen)) pcrc)))
-        ((st/TxnSchemaReg _)
-         (u8-write-hdr v off (WAL-F-SINGLE-OP) lsn tx-id plen hcrc)))))
+    (let ((plen (fx- total 36)))
+      (cond
+        ((fx< plen 0) (error "wal-write-single-into: invalid total frame length"))
+        ((fx> plen (WAL-MAX-FRAME-BYTES)) (error "wal-write-single-into: WAL frame payload exceeds 16 MiB"))
+        (t
+         (let* ((hc0 (w-crc-u32 tbl 4294967295 1178747969))
+                (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP)))
+                (hc2 (w-crc-i61 tbl hc1 lsn))
+                (hc3 (w-crc-i61 tbl hc2 tx-id))
+                (hc4 (w-crc-u32 tbl hc3 plen))
+                (hcrc (fxxor hc4 4294967295))
+                (pc0 (w-crc-u32 tbl hc4 hcrc)))
+           (match op
+             ((st/TxnPut tid pk row)
+              (let ((rpk (dbt/dbrow-pk row)))
+                (if (not (fx= rpk pk))
+                  (error "wal-write-single-into: PUT row pk mismatch")
+                  (let* ((sver (table-sver snap tid))
+                         (vs (dbt/dbrow-vals row))
+                         (ncols (len vs))
+                         (rlen (fx- plen 21))
+                         (p1 (w-crc-u8 tbl pc0 (WAL-OP-PUT)))
+                         (p2 (w-crc-u32 tbl p1 tid))
+                         (p3 (w-crc-u32 tbl p2 8))
+                         (p4 (w-crc-i61 tbl p3 pk))
+                         (p5 (w-crc-u32 tbl p4 rlen))
+                         (p6 (w-crc-u32 tbl p5 sver))
+                         (p7 (w-crc-i61 tbl p6 rpk))
+                         (p8 (w-crc-u16 tbl p7 ncols))
+                         (p9 (w-crc-dbvals-loop tbl p8 vs 0 ncols))
+                         (pcrc (fxxor p9 4294967295)))
+                    (w-u8-put-u32
+                      (w-u8-write-dbvals
+                        (w-u8-put-u16
+                          (w-u8-put-i61
+                            (w-u8-put-u32
+                              (w-u8-put-u32
+                                (w-u8-put-i61
+                                  (w-u8-put-u32
+                                    (w-u8-put-u32
+                                      (w-u8-set1
+                                        (u8-write-hdr v off (WAL-F-SINGLE-OP) lsn tx-id plen hcrc)
+                                        (fx+ off 32) (WAL-OP-PUT))
+                                      (fx+ off 33) tid)
+                                    (fx+ off 37) 8)
+                                  (fx+ off 41) pk)
+                                (fx+ off 49) rlen)
+                              (fx+ off 53) sver)
+                            (fx+ off 57) rpk)
+                          (fx+ off 65) ncols)
+                        (fx+ off 67) vs 0 ncols)
+                      (fx+ off (fx+ 32 plen)) pcrc)))))
+             ((st/TxnDel tid pk)
+              (let* ((p1 (w-crc-u8 tbl pc0 (WAL-OP-DEL)))
+                     (p2 (w-crc-u32 tbl p1 tid))
+                     (p3 (w-crc-u32 tbl p2 8))
+                     (p4 (w-crc-i61 tbl p3 pk))
+                     (pcrc (fxxor p4 4294967295)))
+                (w-u8-put-u32
+                  (w-u8-put-i61
+                    (w-u8-put-u32
+                      (w-u8-put-u32
+                        (w-u8-set1
+                          (u8-write-hdr v off (WAL-F-SINGLE-OP) lsn tx-id plen hcrc)
+                          (fx+ off 32) (WAL-OP-DEL))
+                        (fx+ off 33) tid)
+                      (fx+ off 37) 8)
+                    (fx+ off 41) pk)
+                  (fx+ off (fx+ 32 plen)) pcrc)))
+             ((st/TxnSchemaReg sc)
+              (match (enc-schema sc)
+                ((res/Err _) (error "wal-write-single-into: invalid SchemaReg"))
+                ((res/Ok sc-bs)
+                 (let ((slen (len sc-bs)))
+                   (cond
+                     ((fx> (fx+ 1 slen) (WAL-MAX-FRAME-BYTES))
+                      (error "wal-write-single-into: WAL frame payload exceeds 16 MiB"))
+                     ((not (fx= (fx+ 37 slen) total))
+                      (error "wal-write-single-into: SchemaReg total length mismatch"))
+                     (t
+                      (let* ((p1 (w-crc-u8 tbl pc0 (WAL-OP-SCHEMA-REG)))
+                             (pcrc (fxxor (w-crc-str-loop tbl sc-bs 0 slen p1) 4294967295)))
+                        (w-u8-put-u32
+                          (w-u8-copy-str
+                            (w-u8-set1
+                              (u8-write-hdr v off (WAL-F-SINGLE-OP) lsn tx-id plen hcrc)
+                              (fx+ off 32) (WAL-OP-SCHEMA-REG))
+                            (fx+ off 33) sc-bs)
+                          (fx+ off (fx+ 32 plen)) pcrc))))))))))))))
 
   ;; Encode a complete transaction directly into a flat u8-vec for zero-string fd-pwrite-u8 commits.
   (def wal-encode-txn-u8 ((tbl i64-vec) (snap st/DbSnap) (first-lsn i64) (tx-id i64) (ops (list st/TxnOp)))
@@ -776,64 +830,73 @@
       (res/Err (dbt/DbErrRange "WAL frame lsn or tx_id out of u60 range"))
       (match op
         ((st/TxnPut tid pk row)
-         (let* ((vs (dbt/dbrow-vals row))
-                (ncols (len vs))
-                (vpr (if (and (fx>= pk (dbt/DB-I61-MIN)) (fx<= pk (dbt/DB-I61-MAX)) (fx<= ncols 65535))
-                       (enc-vals-onepass vs (fx- ncols 1) 14 nil)
-                       nil)))
-           (if (null vpr)
-             (match (enc-txnop-payload snap (map) op)
-               ((res/Err e) (res/Err e))
-               ((res/Ok tup)
-                (let ((pay (cat (bytes-byte (vec-ref tup 0)) (vec-ref tup 1))))
-                  (if (fx> (len pay) (WAL-MAX-PENDING-BYTES))
-                    (res/Err (dbt/DbErrRange "transaction exceeds 64 MiB WAL pending budget"))
-                    (enc-frame tbl (WAL-F-SINGLE-OP) lsn tx-id pay)))))
-             (let* ((rlen (car vpr))
-                    (plen (fx+ 21 rlen)))
-               (if (fx> plen (WAL-MAX-FRAME-BYTES))
-                 (res/Err (dbt/DbErrRange "WAL frame payload exceeds 16 MiB"))
-                 (let* ((sver (table-sver snap tid))
-                        (pk-bs (fast-i61-bytes pk))
-                        (pay (bytes-concat
-                               (cons (bytes-byte (WAL-OP-PUT))
-                                 (cons (bytes-u32 tid)
-                                   (cons (bytes-u32 8)
-                                     (cons pk-bs
-                                       (cons (bytes-u32 rlen)
-                                         (cons (bytes-u32 sver)
-                                           (cons pk-bs
-                                             (cons (bytes-byte (fxand ncols 255))
-                                               (cons (bytes-byte (fxand (fxshr ncols 8) 255))
-                                                 (cdr vpr))))))))))))
-                        (hc0 (w-crc-u32 tbl 4294967295 1178747969))
-                        (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP)))
-                        (hc2 (w-crc-i61 tbl hc1 lsn))
-                        (hc3 (w-crc-i61 tbl hc2 tx-id))
-                        (hc4 (w-crc-u32 tbl hc3 plen))
-                        (hcrc (fxxor hc4 4294967295))
-                        (pc0 (w-crc-u32 tbl hc4 hcrc))
-                        (pcrc (fxxor (w-crc-str-loop tbl pay 0 plen pc0) 4294967295)))
-                   (res/Ok
-                     (bytes-concat
-                       (list "ADBF" (bytes-u32 (WAL-F-SINGLE-OP)) (bytes-u64 lsn) (bytes-u64 tx-id)
-                             (bytes-u32 plen) (bytes-u32 hcrc) pay (bytes-u32 pcrc))))))))))
+         (cond
+           ((not (w-u32-valid-p tid)) (res/Err (dbt/DbErrRange "table id outside u32 range")))
+           ((not (fx= (dbt/dbrow-pk row) pk)) (res/Err (dbt/DbErrConstraint "PUT row pk mismatch")))
+           (t
+            (let* ((sver (table-sver snap tid))
+                   (rpk (dbt/dbrow-pk row))
+                   (vs (dbt/dbrow-vals row))
+                   (ncols (len vs))
+                   (vpr (if (and (w-u32-valid-p sver) (dbt/db-i61-valid-p pk)
+                                 (dbt/db-i61-valid-p rpk) (fx<= ncols 65535))
+                          (enc-vals-onepass vs (fx- ncols 1) 14 nil)
+                          nil)))
+              (if (null vpr)
+                (match (enc-txnop-payload snap (map) op)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tup)
+                   (let ((pay (cat (bytes-byte (vec-ref tup 0)) (vec-ref tup 1))))
+                     (if (fx> (len pay) (WAL-MAX-PENDING-BYTES))
+                       (res/Err (dbt/DbErrRange "transaction exceeds 64 MiB WAL pending budget"))
+                       (enc-frame tbl (WAL-F-SINGLE-OP) lsn tx-id pay)))))
+                (let* ((rlen (car vpr))
+                       (plen (fx+ 21 rlen)))
+                  (if (fx> plen (WAL-MAX-FRAME-BYTES))
+                    (res/Err (dbt/DbErrRange "WAL frame payload exceeds 16 MiB"))
+                    (let* ((pk-bs (fast-i61-bytes pk))
+                           (rpk-bs (if (fx= rpk pk) pk-bs (fast-i61-bytes rpk)))
+                           (pay (bytes-concat
+                                  (cons (bytes-byte (WAL-OP-PUT))
+                                    (cons (bytes-u32 tid)
+                                      (cons (bytes-u32 8)
+                                        (cons pk-bs
+                                          (cons (bytes-u32 rlen)
+                                            (cons (bytes-u32 sver)
+                                              (cons rpk-bs
+                                                (cons (bytes-byte (fxand ncols 255))
+                                                  (cons (bytes-byte (fxand (fxshr ncols 8) 255))
+                                                    (cdr vpr))))))))))))
+                           (hc0 (w-crc-u32 tbl 4294967295 1178747969))
+                           (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP)))
+                           (hc2 (w-crc-i61 tbl hc1 lsn))
+                           (hc3 (w-crc-i61 tbl hc2 tx-id))
+                           (hc4 (w-crc-u32 tbl hc3 plen))
+                           (hcrc (fxxor hc4 4294967295))
+                           (pc0 (w-crc-u32 tbl hc4 hcrc))
+                           (pcrc (fxxor (w-crc-str-loop tbl pay 0 plen pc0) 4294967295)))
+                      (res/Ok
+                        (bytes-concat
+                          (list "ADBF" (bytes-u32 (WAL-F-SINGLE-OP)) (bytes-u64 lsn) (bytes-u64 tx-id)
+                                (bytes-u32 plen) (bytes-u32 hcrc) pay (bytes-u32 pcrc))))))))))))
         ((st/TxnDel tid pk)
-         (if (not (dbt/db-i61-valid-p pk))
-           (res/Err (dbt/DbErrRange "i61 out of range"))
-           (let* ((pay (bytes-concat (list (bytes-byte (WAL-OP-DEL)) (bytes-u32 tid) (bytes-u32 8) (fast-i61-bytes pk))))
-                  (hc0 (w-crc-u32 tbl 4294967295 1178747969))
-                  (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP)))
-                  (hc2 (w-crc-i61 tbl hc1 lsn))
-                  (hc3 (w-crc-i61 tbl hc2 tx-id))
-                  (hc4 (w-crc-u32 tbl hc3 17))
-                  (hcrc (fxxor hc4 4294967295))
-                  (pc0 (w-crc-u32 tbl hc4 hcrc))
-                  (pcrc (fxxor (w-crc-str-loop tbl pay 0 17 pc0) 4294967295)))
-             (res/Ok
-               (bytes-concat
-                 (list "ADBF" (bytes-u32 (WAL-F-SINGLE-OP)) (bytes-u64 lsn) (bytes-u64 tx-id)
-                       (bytes-u32 17) (bytes-u32 hcrc) pay (bytes-u32 pcrc)))))))
+         (cond
+           ((not (w-u32-valid-p tid)) (res/Err (dbt/DbErrRange "table id outside u32 range")))
+           ((not (dbt/db-i61-valid-p pk)) (res/Err (dbt/DbErrRange "i61 out of range")))
+           (t
+            (let* ((pay (bytes-concat (list (bytes-byte (WAL-OP-DEL)) (bytes-u32 tid) (bytes-u32 8) (fast-i61-bytes pk))))
+                   (hc0 (w-crc-u32 tbl 4294967295 1178747969))
+                   (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP)))
+                   (hc2 (w-crc-i61 tbl hc1 lsn))
+                   (hc3 (w-crc-i61 tbl hc2 tx-id))
+                   (hc4 (w-crc-u32 tbl hc3 17))
+                   (hcrc (fxxor hc4 4294967295))
+                   (pc0 (w-crc-u32 tbl hc4 hcrc))
+                   (pcrc (fxxor (w-crc-str-loop tbl pay 0 17 pc0) 4294967295)))
+              (res/Ok
+                (bytes-concat
+                  (list "ADBF" (bytes-u32 (WAL-F-SINGLE-OP)) (bytes-u64 lsn) (bytes-u64 tx-id)
+                        (bytes-u32 17) (bytes-u32 hcrc) pay (bytes-u32 pcrc))))))))
         ((st/TxnSchemaReg _)
          (match (enc-txnop-payload snap (map) op)
            ((res/Err e) (res/Err e))

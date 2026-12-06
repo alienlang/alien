@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 143 fns, 19 structs | 82 effectful]
-// effects: spawn=12
+// [Alien pure view (ts) | 145 fns, 19 structs | 84 effectful]
+// effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1308,53 +1308,90 @@ export namespace acr_h2 {
   }
 
   /**
-   * Spawn a watched green actor running handler on req; the watcher resets the stream if the handler
-   * crashes and always reports H2SrvHandlerDone so concurrency slots are released exactly when it ends.
+   * Run one request on a pooled worker. The response reaches the writer before the coordinator hears the
+   * worker is free, so a stream's handler slot is released only once its response is queued.
    */
   // local
   /** @caps (!io !actors !e) */
-  function spawnSrvHandler(sid: bigint, req: H2ReqMap, handler: ((a0: H2ReqMap) => H2RespMap), writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>): boolean {
-    spawn(
-      (() => {
-        const wme = self();
-        const hp_2 = spawn(
-          (() => {
-            const resp = handler(req);
-            const status = acrH2RespStatus(resp);
-            const hdrs = acrH2RespHeaders(resp);
-            const body = acrH2RespBody(resp);
-            send(writer, h2wsendresp(sid, status, hdrs, body));
-            send(wme, h2handlerfin());
-            return sym("done");
-          }),
-          null
-        );
-        monitor(hp_2);
-        {
-          const __xar_msg = recv(); // recv-match
-          if (false) {
-            null;
-          } else if (((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null)))) &&
-            ((p) => al_equal(p, hp_2))(head(tail(__xar_msg))))) {
-            const p = head(tail(__xar_msg));
-            send(writer, h2wresetifopen(sid, 2n));
-          }
-        }
-        send(coord, h2srvhandlerdone(sid));
-        return sym("watched");
-      }),
-      null
-    );
+  function srvWorkerRun(handler: ((a0: H2ReqMap) => H2RespMap), writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, sid: bigint, req: H2ReqMap): boolean {
+    const resp = handler(req);
+    send(writer, h2wsendresp(sid, acrH2RespStatus(resp), acrH2RespHeaders(resp), acrH2RespBody(resp)));
+    send(coord, h2srvworkerdone(sid, self()));
     return true;
   }
 
-  /** Dispatch a complete request on sid to a watched handler and mark the handler live. */
+  /**
+   * Pooled handler worker of one connection (like an HTTP/1.1 keep-alive connection actor), one stream at a time;
+   * only clean completions of unreset streams are reused. It exits on a stop, a missing verdict, coordinator exit,
+   * or a minute idle (asking first, so a job already sent is still served); stray messages are dropped while idle.
+   */
+  // local
+  /** @caps (!io !actors !e) */
+  function h2SrvWorkerLoop(handler: ((a0: H2ReqMap) => H2RespMap), writer: Pid<H2writercmd>, coord: Pid<H2srvcoordmsg>, retiring: boolean): string {
+    const __xar_msg = recvTimeout((al_truthy(retiring) ? 5000n : 60000n)); // recv-match
+    if (__xar_msg === null) {
+      if (al_truthy(retiring)) {
+        return sym("retired");
+      } else {
+        send(coord, h2srvworkeridleexit(self()));
+        return h2SrvWorkerLoop(handler, writer, coord, true);
+      }
+    } else {
+      const __xar_m = __xar_msg[1];
+      if (false) {
+        srvWorkerRun(handler, writer, coord, sid, makeReqMap(method, path, scheme, authority, headers, trailers, body));
+        if (al_truthy(srvWorkerVerdict(coord, al_wrap((sysTimeNs() + 10000000000n))))) {
+          return h2SrvWorkerLoop(handler, writer, coord, null);
+        } else {
+          return sym("stopped");
+        }
+      }
+      if (false) {
+        return sym("stopped");
+      }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, coord)) {
+          return sym("orphaned");
+        }
+      }
+      return h2SrvWorkerLoop(handler, writer, coord, retiring);
+    }
+  }
+
+  /**
+   * Spawn a pooled worker, each side monitoring the other; the handler closure is copied once per worker
+   * rather than once per stream.
+   */
+  // local
+  /** @caps (!io !actors !e) */
+  function spawnSrvWorker(handler: ((a0: H2ReqMap) => H2RespMap), writer: Pid<H2writercmd>): Pid<H2workermsg> {
+    const coord = self();
+    const w: Pid<H2workermsg> = spawn(
+      (() => {
+        monitor(coord);
+        return h2SrvWorkerLoop(handler, writer, coord, null);
+      }),
+      null
+    );
+    monitor(w);
+    return w;
+  }
+
+  /**
+   * Dispatch a complete request on sid to an idle pooled worker (spawning one only when none is idle) and
+   * mark the handler live.
+   */
   // local
   /** @caps (!io !actors !e) */
   function srvDispatch(ss: H2srvstate, sid: bigint, method: string, path: string, scheme: string, authority: string, headers: ReadonlyMap<string, string>, trailers: ReadonlyMap<string, string>, body: string, handler: ((a0: H2ReqMap) => H2RespMap)): H2srvstate {
-    const req = makeReqMap(method, path, scheme, authority, headers, trailers, body);
-    spawnSrvHandler(sid, req, handler, h2srvstateWriter(ss), self());
-    return h2srvstateWithActive(srvDropStream(ss, sid), activeSet(h2srvstateActive(ss), sid, 2n));
+    const pooled = srvWorkerTake(ss);
+    const w = ((pooled === null) ? spawnSrvWorker(handler, h2srvstateWriter(ss)) : pooled);
+    send(w, h2wkrun(sid, method, path, scheme, authority, headers, trailers, body));
+    return h2srvstateWithActive(
+      srvDropStream(srvWorkerAssign(ss, w, sid), sid),
+      activeSet(h2srvstateActive(ss), sid, 2n)
+    );
   }
 
   /**
@@ -1604,7 +1641,10 @@ export namespace acr_h2 {
         return srvGoaway(ss, 1n, "RST_STREAM on idle stream");
       } else {
         send(writer, h2wcancelstream(sid));
-        return h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1n));
+        return srvWorkerCancel(
+          h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1n)),
+          sid
+        );
       }
     } else if ((ftype === 7n)) {
       send(writer, h2wstop(null));
@@ -1629,16 +1669,19 @@ export namespace acr_h2 {
     if (false) {
       send(h2srvstateWriter(ss), h2wgoawayandclose(h2srvstateLastSid(ss), 0n, "server stopping", null));
       srvWakeReader(ss);
+      srvStopWorkers(ss);
       return sym("stopped");
     }
     if (false) {
       send(h2srvstateWriter(ss), h2wstop(null));
       srvWakeReader(ss);
+      srvStopWorkers(ss);
       return sym("eof");
     }
     if (false) {
       send(h2srvstateWriter(ss), h2wgoawayandclose(h2srvstateLastSid(ss), code, detail, null));
       srvWakeReader(ss);
+      srvStopWorkers(ss);
       return sym("proto-err");
     }
     if (false) {
@@ -1648,11 +1691,21 @@ export namespace acr_h2 {
       return h2SrvCoordLoop(h2srvstateWithCtlPending(ss, hp.fxMax(0n, al_wrap((h2srvstateCtlPending(ss) - 1n)))), handler);
     }
     if (false) {
-      return h2SrvCoordLoop(h2srvstateWithActive(ss, activeClear(h2srvstateActive(ss), sid, 2n)), handler);
+      return h2SrvCoordLoop(srvWorkerDone(ss, sid, w), handler);
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const p = head(tail(__xar_msg));
+      if (h2srvstateWorkers(ss).has(p)) {
+        return h2SrvCoordLoop(srvWorkerDown(ss, p), handler);
+      }
+    }
+    if (false) {
+      return h2SrvCoordLoop(srvWorkerIdleExit(ss, w), handler);
     }
     if (false) {
       const r = srvOnFrame(ss, frame, handler);
       if ((r === null)) {
+        srvStopWorkers(ss);
         return sym("closed");
       } else {
         return h2SrvCoordLoop(srvGrantCredit(r), handler);
@@ -1731,7 +1784,10 @@ export namespace acr_h2 {
             hp.fxMax(acrH2MaxConnBuffer(), maxBody),
             0n,
             0n,
-            0n
+            0n,
+            new Map(),
+            null,
+            new Map()
           ), handler);
         }
       }
