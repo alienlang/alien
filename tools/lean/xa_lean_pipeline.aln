@@ -563,6 +563,47 @@
         (cons nil (cat "Lean verify error: law '" (str (nth 1 law)) "' calls or references '"
                       (str hit) "' which has requires; use a typed ensures instead"))))))
 
+;; Returns the theorem name declared on the line starting at i (`theorem n` or `@[attr] theorem n`), or nil.
+(def- xal-line-theorem-name ((s str) (i i64) (eol i64)) -> any
+  (let* ((at-p (string-eq-at s i "@["))
+         (k (cond
+              ((string-eq-at s i "theorem ") (fx+ i 8))
+              (at-p (let ((j (string-find s "] theorem " i)))
+                      (if (and (fx>= j 0) (fx< j eol)) (fx+ j 10) -1)))
+              (t -1))))
+    (if (fx< k 0)
+      nil
+      (let ((e (string-find s " " k)))
+        (if (or (fx< e 0) (fx> e eol) (fx= e k)) nil (sub s k e))))))
+
+;; Renders one `#print axioms` line per name, in reverse list order onto acc.
+(def- xal-axiom-audit-lines ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    acc
+    (xal-axiom-audit-lines (cdr names) (cons (cat "#print axioms " (car names) "\n") acc))))
+
+;; Collects, in reverse order, the public theorem names declared at line starts of s from byte i on.
+(def- xal-collect-theorem-names ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s))
+    acc
+    (let* ((nl (bytes-find-byte s i 10))
+           (eol (if (fx< nl 0) (len s) nl))
+           (nm (xal-line-theorem-name s i eol))
+           (acc2 (if (null nm) acc (cons nm acc))))
+      (if (fx< nl 0) acc2 (xal-collect-theorem-names s (fx+ nl 1) acc2)))))
+
+;; Renders a `#print axioms` line for each inlined prelude theorem when the body already audits its own theorems,
+;; so a file that carries any audit command audits every public theorem it declares (full-coverage proof gate).
+(def- xal-prelude-axiom-audits ((s-pre str) (body str) use-pre) -> str
+  (if (or use-pre (not (xal-str-contains-p body "\n#print axioms ")))
+    ""
+    (let ((rnames (xal-collect-theorem-names s-pre 0 nil)))
+      (if (null rnames)
+        ""
+        (cat "-- Axiom audits of the inlined prelude theorems\n"
+             (string-join (xal-axiom-audit-lines rnames nil) "")
+             "\n")))))
+
 ;; Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
 (def xal-translate-emit-opts (mod-name defuns tdecls-ord laws def-map tenv use-pre)
   (let* ((cg (xal-build-callgraph-loop defuns def-map (map)))
@@ -602,7 +643,8 @@
                   (vec nil (cdr rq) 0 0)
                   (let* ((s-rec-t (cat (at mut-t-res 1) (at wrap-t-res 1)))
                          (s-laws (xal-emit-laws-loop laws nf def-map cg tenv nil))
-                         (out (bytes-concat (list s-pre s-types s-nonf s-mut s-wrap s-rec-t s-laws
+                         (body (bytes-concat (list s-types s-nonf s-mut s-wrap s-rec-t s-laws)))
+                         (out (bytes-concat (list s-pre body (xal-prelude-axiom-audits s-pre body use-pre)
                                                   "end " mod-name "\n")))
                          (dcnt (xal-proper-list-len defuns))
                          (lcnt (xal-count-lines out)))
