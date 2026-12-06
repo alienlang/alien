@@ -100,7 +100,8 @@
   ;; Runs fit on x itself, or, when the magnitude of x lies outside [2^-400, 2^480], on an exactly rescaled copy whose
   ;; forecasts, bounds and innovation scale are scaled back (additive models are scale-equivariant, so the result
   ;; matches the unscaled arithmetic while squared innovations neither underflow to zero nor overflow). The copy
-  ;; counts n lanes against the workspace already checked for p + 3h.
+  ;; counts n lanes against the workspace already checked for p + 3h. A scaled-back innovation scale past the f64 range
+  ;; is an Err (as unscaled innovations overflow), even when a small z keeps the interval finite.
   (def- scaled-fit ((x f64-vec) (p i64) (h i64) (lim core/TsLimits) (fit (fn (f64-vec) (res/Result Forecast str))))
       -> (res/Result Forecast str)
     (let ((sc (core/data-scale x nil)))
@@ -109,10 +110,13 @@
         ((fx> (f64-vec-len x) (fx- (core/tslimits-max-elems lim) (fx+ p (fx* 3 h)))) (res/Err "smoothing: workspace exceeded"))
         (t (match (fit (scale-vec x sc))
              ((res/Err e) (res/Err e))
-             ((res/Ok f) (let* ((r (f64/ 1.0 sc)) (lo (scale-vec (forecast-lower f) r)) (hi (scale-vec (forecast-upper f) r)))
-                           (if (and (num/finite-vector? lo) (num/finite-vector? hi))
-                             (res/Ok (make-forecast (scale-vec (forecast-mean f) r) lo hi (f64* (forecast-sigma f) r)))
-                             (res/Err "smoothing: non-finite interval or nonpositive multiplicative forecast")))))))))
+             ((res/Ok f) (let* ((r (f64/ 1.0 sc)) (sig (f64* (forecast-sigma f) r)) (mid (scale-vec (forecast-mean f) r))
+                                (lo (scale-vec (forecast-lower f) r)) (hi (scale-vec (forecast-upper f) r)))
+                           (cond
+                             ((not (num/finite? sig)) (res/Err "smoothing: numerical overflow"))
+                             ((and (num/finite-vector? mid) (num/finite-vector? lo) (num/finite-vector? hi))
+                              (res/Ok (make-forecast mid lo hi sig)))
+                             (t (res/Err "smoothing: non-finite interval or nonpositive multiplicative forecast"))))))))))
 
   ;; Fits a nonseasonal model on validated x, with or without an initial trend from the first two values.
   (def- nonseasonal-fit ((x f64-vec) (g Gains) (h i64) (z f64) (trend? bool)) -> (res/Result Forecast str)
