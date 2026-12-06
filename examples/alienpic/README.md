@@ -1,15 +1,17 @@
-# AlienPic — Unified Cross-Platform Alien-UI Reference App
+# AlienPic: Unified Cross-Platform Alien-UI Reference App
 
-**AlienPic** is a single pure-Alien application (`examples/alienpic/alienpic.aln`, `AM_PROFILE_UI_V1`, `~5.0 KiB` gzip AMBC) that runs identically across **iOS**, **Android**, and **Web** from the exact same bytecode, layout engine, and wire protocol:
+**AlienPic** is a single pure-Alien application (`examples/alienpic/alienpic.aln`, `AM_PROFILE_UI_V1`, `~9.7 KiB` gzip-9 / `19.6 KB` (`19,610 B`) raw AMBC) that runs identically across **iOS**, **Android**, and **Web** from the exact same bytecode, layout engine, and wire protocol:
 
-- **10,000-photo virtualized `LazyList`** across 6 alien worlds (`Europa`, `Mars`, `Kepler`, `Pandora`, `Titan`, `Gliese`) with world filter chips and Cosmic Dark / Light theme switching
+- **10,000-photo virtualized `LazyList`** across 6 alien worlds (`Europa`, `Mars`, `Kepler`, `Pandora`, `Titan`, `Gliese`) with 240 bespoke alien photos (40 per world), 12 creator profile avatars, world filter chips, editorial native OS chrome/icon delegation (SF Symbols on iOS, Material 3 on Android, plus an iOS/Android shell toggle on Web), Cosmic Dark / Light theme switching, and smooth native-feel transitions across Web/Wasm, iOS, and Android
 - **Instagram-style transient pinch-to-zoom** on feed cards (`AM_EV_PINCH`, focal-anchored fixed-point transform `[1.0x..4.0x]` with snappy spring snap-back and native `pan-y` vertical scrolling preserved)
 - **Double-tap bouncy heart burst** (`AM_EV_DOUBLE_TAP` + `AM_ANIM_CURVE_SPRING_BOUNCY` + haptic + auto-fade timer)
 - **Pull-to-refresh & header Refresh** (`AM_EV_REFRESH` + timer sync)
-- **Detail Sheet (`AM_PRES_SHEET`)** featuring:
+- **Full-screen Photo Page (`AM_PRES_NAV` + `ScrollView`)** featuring:
   - Persistent zoom/pan/double-tap Lightbox (`AM_EV_PINCH` + `AM_EV_PAN` + `AM_EV_DOUBLE_TAP` + `Reset`)
+  - Like toggle plus **4 interactive reactions** (`Alien`, `Fire`, `Rocket`, `Haha`), live comment composer (`TEXT_FIELD` + `Post`), and comments with clickable commenter avatars/handles
   - Embedded **`AM_VIEW_NATIVE` (`alienpic.world_card`)** bridged to native **SwiftUI** on iOS, **Jetpack Compose** on Android, and native **DOM** on Web, emitting `AM_EV_NATIVE_EVENT` bookmark toggles back into Alien `State`
   - Separate `TAP`-only **`Share`** (`native.share`) and **`Copy Link`** (`native.clipboard`) buttons emitting `AM_EFF_NATIVE` effects
+- **Full-screen Profile Page (`AM_PRES_NAV`)** opened from any creator avatar/handle in the feed, photo page, or comments, with 12 circular creator avatars, bio, live `Follow`/`Following` toggle, and a creator-filtered virtualized feed
 
 ## 1. Build Static Web & GitHub Pages PWA Bundle
 
@@ -17,7 +19,7 @@
 ./build/alien-run --lib-dir lib examples/alienpic/build_web.aln --out-dir dist/alienpic
 ```
 
-Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js` precaching the immutable `./v/<bundleSha12>/...` core runtime files including `alien_mobile_vm.wasm`, `alienpic.ambc`, and 7 zero-dependency ES host modules, plus immutable content-hashed `./media/<mediaSha12>/` assets containing 240 `photo_0..239.jpg` alien photos — 40 unique photos per world — and 12 `avatar_0..11.jpg` creator profile portraits loaded on demand). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
+Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js` precaching the immutable `./v/<bundleSha12>/...` core runtime files including `alien_mobile_vm.wasm`, `alienpic.ambc`, and 7 zero-dependency ES host modules, plus immutable content-hashed `./media/<mediaSha12>/` assets containing 240 `photo_0..239.jpg` alien photos (40 unique photos per world) and 12 `avatar_0..11.jpg` creator profile portraits loaded on demand). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
 
 Verify end-to-end with Node:
 
