@@ -75,6 +75,50 @@ AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *
     return am_val_make_ptr(h, AM_TAG_STR);
 }
 
+/* Interns an immutable AOT string literal once per loaded code slot inside
+ * slot->str_arena (AM_OBJ_FLAG_FROZEN), matching VM AM_OP_LOAD_CONST's
+ * zero-frame-allocation and zero-work-charge constant load semantics.
+ * Fails closed with AM_ERR_OOM if str_idx exceeds cfg.bc_max_strs on an AOT
+ * app (no silent per-iteration fallback); falls back to am_rt_mk_str only for
+ * standalone unit tests where ctx->app == NULL. */
+AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
+                      const uint8_t *utf8, uint32_t byte_len, int *err) {
+    if (ctx != NULL && ctx->app != NULL) {
+        AmCodeSlot *slot = NULL;
+        uint32_t matches = 0U;
+        for (uint32_t i = 0; i < ctx->nspaces; ++i) {
+            if (ctx->spaces[i] == &ctx->app->code[0].str_arena) {
+                slot = &ctx->app->code[0];
+                matches += 1U;
+            } else if (ctx->spaces[i] == &ctx->app->code[1].str_arena) {
+                slot = &ctx->app->code[1];
+                matches += 1U;
+            }
+        }
+        if (matches > 1U) return rt_err(ctx, err, AM_ERR_INVALID);
+        if (slot != NULL && slot->loaded && slot->is_aot) {
+            if (str_idx >= ctx->app->cfg.bc_max_strs) return rt_err(ctx, err, AM_ERR_OOM);
+            AmVal cached = slot->strs[str_idx];
+            if (cached != 0U) {
+                rt_ok(err);
+                return cached;
+            }
+            if (byte_len > AM_STR_MAX_BYTES) return rt_err(ctx, err, AM_ERR_INVALID);
+            if (byte_len != 0U && utf8 == NULL) return rt_err(ctx, err, AM_ERR_INVALID);
+            if (!am_utf8_valid(utf8, byte_len)) return rt_err(ctx, err, AM_ERR_UTF8);
+            AmObjHdr *h = am_arena_alloc_obj(&slot->str_arena, AM_TAG_STR, byte_len);
+            if (h == NULL) return rt_err(ctx, err, AM_ERR_OOM);
+            if (byte_len != 0U) am_memcpy((uint8_t *)h + 8, utf8, byte_len);
+            h->flags = AM_OBJ_FLAG_FROZEN;
+            AmVal v = am_val_make_ptr(h, AM_TAG_STR);
+            slot->strs[str_idx] = v;
+            rt_ok(err);
+            return v;
+        }
+    }
+    return am_rt_mk_str(ctx, utf8, byte_len, err);
+}
+
 AmVal am_rt_str_cat(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
     const uint8_t *pa, *pb;
     uint32_t la, lb;
