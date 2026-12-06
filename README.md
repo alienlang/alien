@@ -646,6 +646,61 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 
 ---
 
+## AlienWeb: Native Web, Safe HTML & Typed RPC (`exp.web`)
+
+**AlienWeb (`exp.web`)** is an opt-in, pure-Alien web stack on ACR: multi-acceptor **HTTP/1.1**, native **TLS 1.3 + HTTP/2**, **`ALNR` v1** typed RPC, typed **`SafeHtml`** for escaped server rendering, and reactive live-view primitives. The native server needs no C libraries or reverse proxy. A **`wasm32-web`** codec and small JS bridge bring unary RPC to the browser, and **Lean 4** checks safety models for escaping, TLS, RPC credits, CDC and snapshot leases.
+
+| Workload | AlienWeb (`--acr -O2`) | C (`gcc -O3`, epoll) | vs. Go 1.27 | vs. Node.js v22 |
+|---|---:|---:|---:|---:|
+| **W1: Dynamic JSON API** | **494.6k req/s** | 617,372 req/s | **2.07x** | **3.90x** |
+| **W3: `ALNR` v1 Binary RPC** | **563.3k RPC/s** | 659,032 RPC/s | **1.06x** | **1.85x** |
+| **W4: Escaped HTML, 100-Row Table** | **68.5k pages/s** | 125,512 pages/s | **9.92x** | **4.44x** |
+| **W8a: HTTP + 10k In-Memory KV** | **493.0k req/s** | 644,876 req/s | **1.99x** | **4.17x** |
+
+Published Linux x86-64 snapshot: four workers, median of five runs. W4 uses a 64 KiB nursery. The C arm is a minimal baseline; W8a does not measure durable storage. See the [benchmark suite](bench/web/README.md) for exact rates, latency, memory and checksum methodology.
+
+**Try it:** save as `web-demo.aln`. It starts four `SO_REUSEPORT` acceptors on one loopback port, serves escaped HTML at `/`, and exposes a digit-checked JSON route at `/api/users/42`.
+
+```lisp
+(import result :as res)
+(import exp.web.types :as web)
+(import exp.web.router :as route)
+(import exp.web.html :as html)
+(import exp.web.server :as server)
+
+;; Compile routes once, then serve escaped HTML and a JSON endpoint.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (match (route/router-build
+           (list (route/make-routespec "GET" "/" 1)
+                 (route/make-routespec "GET" "/api/users/:id<i64>" 2)))
+    ((res/Err e) (print (web/web-err-msg e)) 1)
+    ((res/Ok routes)
+     (match (server/web-server-start 0
+              (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp
+                (match (route/router-match-with-head routes (web/webreq-method req) (web/webreq-path req))
+                  ((route/RouteHit m)
+                   (if (fx= (route/routematch-id m) 1)
+                     (web/resp-html-safe 200 nil (html/html-render-safe
+                       (html/h-el 'h1 nil (list (html/h-text "Hello <AlienWeb>")))))
+                     (web/resp-json 200 (cat "{\"id\":\"" (cdr (at (route/routematch-params m) 0)) "\"}"))))
+                  ((route/RouteMethodNotAllowed allow)
+                   (web/resp-with-header (web/resp-text 405 "Method Not Allowed") "allow" allow))
+                  ((route/RouteNotFound) (web/resp-text 404 "Not Found")))))
+       ((res/Err e) (print e) 1)
+       ((res/Ok srv)
+        (print (cat "Listening on port " (str (server/web-server-port srv))))
+        (recv-match ('stop 0)))))))
+```
+
+```bash
+./build/alien --acr --strict-types --lib-dir lib --file web-demo.aln --out-elf web-demo
+ALIEN_ACR_WORKERS=4 ./web-demo
+```
+
+**Start here:** **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[Architecture & Design](docs/ALIEN-WEB-DESIGN.md)** · **[Benchmarks](bench/web/README.md)** · **[Lean 4 Safety Models](bench/verify/web/AlienWebSafety.lean)**.
+
+---
+
 ## Alien-Mobile: Cross-Platform Native iOS & Android UI (`exp.mobile`)
 
 **Alien-Mobile (`exp.mobile`)** is an opt-in experimental mobile UI engine ([`lib/exp/mobile/`](lib/exp/mobile/), [`ext/mobile/`](ext/mobile/), [`examples/mobile/`](examples/mobile/)) that compiles one checked pure S-expression app (`--strict-types --caps none`) to both a verified hot-reload register bytecode VM (`AMBC v1`, zero W^X JIT) and freestanding native AOT C11 (`arm64-apple-ios17.0` / `aarch64-linux-android29` / `wasm32-unknown-unknown`) driving native **UIKit** and **Android View** widgets via a single binary patch buffer per frame (`AMBP v1`), adding zero bytes to core Alien (`src/xa_*.aln`).
