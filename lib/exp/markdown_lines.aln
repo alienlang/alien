@@ -353,14 +353,15 @@
       ((null cells) (pad-table-row nil (fx- cols 1) (cons "" acc)))
       (t (pad-table-row (cdr cells) (fx- cols 1) (cons (car cells) acc)))))
 
-  ;; Collects fenced code block body lines until matching close fence or end.
+  ;; Collects fenced code block body lines until matching close fence or end; the flag is t when no close fence
+  ;; was found, so the block ran to end and took every trailing blank line of its container.
   (def- collect-fenced-code ((lines (pvec LineView)) (i i64) (end i64)
-                             (fch i64) (flen i64) (findent i64) (sb !strbuf)) -> (tuple i64 str)
+                             (fch i64) (flen i64) (findent i64) (sb !strbuf)) -> (tuple i64 str bool)
     (if (fx>= i end)
-      (vec i (strbuf-to-str sb))
+      (vec i (strbuf-to-str sb) t)
       (let ((lv (pvec-ref lines i)))
         (if (fence-close-p lv fch flen)
-          (vec (fx+ i 1) (strbuf-to-str sb))
+          (vec (fx+ i 1) (strbuf-to-str sb) nil)
           (let* ((stripped (lv-strip-cols lv findent))
                  ((sb !strbuf) (strbuf-push-str! sb (lv-to-str stripped)))
                  ((sb !strbuf) (strbuf-push-byte! sb 10)))

@@ -294,13 +294,14 @@ Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChan
 ## 8. SQL Rendering, SQL Compatibility & PostgreSQL v3.0 Wire Server
 
 ### SQL Rendering (`exp.db.sql_render`)
-- `sr/db-render-ddl` renders `TableSchema` to PostgreSQL or SQLite DDL with strict `CHECK` whitelisting.
+- `sr/db-render-ddl` renders `TableSchema` to PostgreSQL or SQLite DDL with strict `CHECK` whitelisting; every `CHECK` body is parenthesized, so a bare bool column or `t`/`nil` renders as `CHECK (active)` or `CHECK (TRUE)`.
 - `sr/db-render-query` optimizes `QueryAst` via `opt-query-plan` and emits **mandatory parameterized SQL** (`$1` for PostgreSQL, `?1` for SQLite) plus `sr/db-render-explain` (`PkSeek`, `HashIdxSeek`, `OrdIdxRange`, `SeqScan`).
 - `sr/sql-quote-ident` rejects control bytes, NUL bytes, empty identifiers, and oversized names fail-closed.
 
 ### SQL Compatibility (`exp.db.sql_compat`)
 - `sc/db-sql-query` executes parameterized `SELECT` queries against any immutable `DbSnap`, using a direct `DbSnap` fast path for hot filtered integer aggregates and falling back seamlessly to `exp.sql` (`sql-bulk-insert`) for arbitrary SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, subqueries).
 - `sc/db-sql-exec` routes SQL `INSERT`/`UPDATE`/`DELETE` through the authoritative single-writer `DbEngine` lane with diff-only WAL staging.
+- SQL writes are validated before staging: values are coerced to the column types (`INTEGER` 0/1 to `bool`, an integer to `f64`) and any other mismatch fails closed with `DbErrConstraint`, an integer past 61 bits or a real that overflows to +/-Inf fails with `DbErrRange` (as it does in `sc/db-sql-query` results), and every column `CHECK` (the closed subset `sr/db-render-ddl` renders: column references, `=` `!=` `<` `<=` `>` `>=` `+` `-` `and` `or` `not`, and `sr/check-literal` literals) is enforced on each inserted or changed row with SQL three-valued logic. Rows a statement leaves untouched are never rewritten, a changed row keeps the stored value of every column the statement did not change, and a column an `UPDATE` assigns takes the assigned value even when a mistyped stored value reads back the same (`SET s = '42'` turns a stored `DbInt 42` in a `str` column into `DbText "42"`).
 
 ### Cross-Shard 2PC & Zero-ETL AlienDW HTAP (`exp.db.acr_2pc`, `exp.db.dw_bridge`)
 
@@ -311,8 +312,9 @@ Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChan
 Bind a loopback `127.0.0.1` PostgreSQL v3.0 wire endpoint directly onto any `DbShard`:
 - **Relational SQL (`exp.db.sql_exec`, `exp.db.sql_compat`)**: `INNER` / `LEFT` hash `JOIN`, `GROUP BY` / `HAVING` + aggregates (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`), multi-column `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `INSERT ... RETURNING`, and `CREATE [UNIQUE] INDEX`.
 - **Protocol & `pg_catalog` parity**: `SSLRequest` (`'N'` same-connection plaintext fallback), `CancelRequest`, `ParameterStatus` + `BackendKeyData`, `SET` / `SHOW` / `DEALLOCATE ALL` / `DISCARD ALL`, `pg_catalog` introspection (`version()`, `current_database()`, `pg_tables`, `pg_class`, `pg_attribute`), constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap (SQLSTATE `54000`), and 12 distinct PostgreSQL SQLSTATE codes.
-- **Simple & Extended Query**: `Query ('Q')`, `Parse ('P')`, `Bind ('B')` (full multi-digit `$1`..`$9999` + NULL parameters), `Describe ('D')`, `Execute ('E')`, `Close ('C')` (invalidates dependent portals), `Flush ('H')`, `Sync ('S')`.
+- **Simple & Extended Query**: `Query ('Q')`, `Parse ('P')`, `Bind ('B')` (multi-digit `$1`..`$256` + NULL parameters), `Describe ('D')`, `Execute ('E')`, `Close ('C')` (invalidates dependent portals), `Flush ('H')`, `Sync ('S')`.
 - **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`. Autocommit DML runs as a one-statement SI transaction that re-evaluates on a fresh snapshot after a write-write conflict (SQLSTATE `40001` once its retries run out). As in PostgreSQL, an error inside `BEGIN` leaves the block in the failed-transaction (`'E'`) state until `ROLLBACK` (a `COMMIT` there also rolls back), while a `COMMIT` that loses a write-write conflict returns `40001` and ends the block; every session exit releases the block's snapshot lease.
+- **Isolation**: a runtime error while evaluating one statement fails only that statement, with SQLSTATE `XX000` (the shard actor, the connection and its transaction block survive), and an integer bind value outside its type's range (61 bits for `int8`) is refused instead of wrapping. A `Bind` whose value count differs from its statement's parameter count is an error (inside `BEGIN` it aborts the block), a value outside the AlienDB numeric domain (an integer past 61 bits, a real overflowed to +/-Inf) is SQLSTATE `22003`, and an internal error while handling any frame answers SQLSTATE `XX000` and closes the session, releasing its snapshot lease.
 
 ---
 

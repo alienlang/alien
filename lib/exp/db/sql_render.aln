@@ -13,7 +13,7 @@
     queryast-where queryast-order-by queryast-limit queryast-agg-kind queryast-agg-col
     RelPlan PlanSeqScan PlanPkSeek PlanHashSeek PlanOrdRange PlanFilter PlanProject PlanSort PlanLimit PlanAgg
     RenderedSql make-renderedsql renderedsql-p renderedsql-sql renderedsql-params
-    sql-quote-ident opt-query-plan db-render-ddl db-render-query db-render-explain)
+    sql-quote-ident check-literal opt-query-plan db-render-ddl db-render-query db-render-explain)
 
   (import result :as res)
   (import exp.db.types :as dbt)
@@ -112,28 +112,33 @@
       ((ident-cont-p (at s i)) (ident-simple-loop s (fx+ i 1) n))
       (t nil)))
 
-  ;; True when lowercase name collides with SQL reserved keywords.
-  (def- sql-reserved-p ((low str)) -> bool
-    (or (equal low "select") (equal low "from") (equal low "where") (equal low "table")
-        (equal low "index") (equal low "order") (equal low "group") (equal low "limit")
-        (equal low "offset") (equal low "default") (equal low "desc") (equal low "asc")
-        (equal low "in") (equal low "as") (equal low "set") (equal low "case") (equal low "end")
-        (equal low "join") (equal low "on") (equal low "by") (equal low "having") (equal low "distinct")
-        (equal low "all") (equal low "union") (equal low "exists") (equal low "between") (equal low "like")
-        (equal low "is") (equal low "into") (equal low "alter") (equal low "begin") (equal low "commit")
-        (equal low "rollback") (equal low "insert") (equal low "update") (equal low "delete")
-        (equal low "create") (equal low "drop") (equal low "check") (equal low "user") (equal low "primary")
-        (equal low "key") (equal low "values") (equal low "and") (equal low "or")
-        (equal low "not") (equal low "null") (equal low "true") (equal low "false")))
+  ;; Keywords PostgreSQL, SQLite or exp.sql reserve as identifiers; an unquoted one (a column named to, left, with,
+  ;; if or raise) breaks the rendered statement and every exp.sql projection in exp.db.sql_compat, so these are
+  ;; always quoted.
+  (def- sql-reserved-words () -> str
+    (cat "|select|from|where|table|index|order|group|limit|offset|default|desc|asc|in|as|set|case|end|join|on|by"
+         "|having|distinct|all|union|exists|between|like|is|into|alter|begin|commit|rollback|insert|update|delete"
+         "|create|drop|check|user|primary|key|values|and|or|not|null|true|false|intersect|except|inner|left|right"
+         "|full|outer|cross|natural|using|escape|when|then|else|unique|references|foreign|constraint|with|cast"
+         "|collate|glob|isnull|notnull|analyse|analyze|any|array|asymmetric|both|column|current_catalog"
+         "|current_date|current_role|current_time|current_timestamp|current_user|deferrable|do|fetch|for|grant"
+         "|initially|lateral|leading|localtime|localtimestamp|only|placing|returning|session_user|some|symmetric"
+         "|system_user|to|trailing|variadic|window|authorization|binary|collation|concurrently|current_schema"
+         "|freeze|ilike|overlaps|similar|tablesample|verbose|add|autoincrement|filter|indexed|nothing|over"
+         "|transaction|if|raise|"))
 
-  ;; Double any embedded double-quote character inside an identifier string.
-  (def- escape-dquotes-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; True when a simple lowercase identifier collides with a reserved SQL keyword of any target dialect.
+  (def- sql-reserved-p ((low str)) -> bool
+    (fx>= (string-find (sql-reserved-words) (cat "|" low "|") 0) 0))
+
+  ;; Double every embedded quote byte q (34 for an identifier, 39 for a string literal) inside s.
+  (def- escape-quote-loop ((s str) (i i64) (n i64) (q i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let ((b (at s i)))
-        (if (fx= b 34)
-          (escape-dquotes-loop s (fx+ i 1) n (cons "\"\"" acc))
-          (escape-dquotes-loop s (fx+ i 1) n (cons (bytes-byte b) acc))))))
+        (if (fx= b q)
+          (escape-quote-loop s (fx+ i 1) n q (cons (bytes-byte b) (cons (bytes-byte b) acc)))
+          (escape-quote-loop s (fx+ i 1) n q (cons (bytes-byte b) acc))))))
 
   ;; Validate and ISO-SQL quote an identifier fail-closed against empty strings, invalid UTF-8, or control bytes.
   (def sql-quote-ident ((raw str)) -> (res/Result str dbt/DbErr)
@@ -147,7 +152,7 @@
               (ident-simple-loop raw 1 n)
               (not (sql-reserved-p (string-downcase raw))))
          (res/Ok raw))
-        (t (res/Ok (cat "\"" (escape-dquotes-loop raw 0 n nil) "\""))))))
+        (t (res/Ok (cat "\"" (escape-quote-loop raw 0 n 34 nil) "\""))))))
 
   ;; Format a sanitized single-line provenance comment rejecting control bytes and line breaks.
   (def- format-comment ((label str)) -> (res/Result str dbt/DbErr)
@@ -253,11 +258,41 @@
          ((eq ty 'bytes) (res/Ok "BLOB"))
          (t (res/Err (dbt/DbErrSql (cat "unsupported column type: " (str ty)))))))))
 
-  ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops.
+  ;; Value of one CHECK AST literal: an integer inside 61 bits, a finite f64, a UTF-8 string without NUL bytes or
+  ;; backslashes, or the booleans t and nil; Err for any other atom. render-check-sexp renders and exp.db.sql_compat
+  ;; evaluates exactly this set, so exported DDL never carries a CHECK that AlienDB itself refuses to enforce, or the
+  ;; reverse. A backslash is refused because PostgreSQL with standard_conforming_strings off reads \' inside '...' as
+  ;; an escaped quote, so no single rendering of such a string is unambiguous in both dialects.
+  (def check-literal ((e any)) -> (res/Result dbt/DbVal str)
+    (cond
+      ((null e) (res/Ok (dbt/DbBool nil)))
+      ((eq e t) (res/Ok (dbt/DbBool t)))
+      ((fixnump e) (res/Ok (dbt/DbInt e)))
+      ((numberp e) (res/Err "CHECK literal outside 61 bits"))
+      ((f64p e) (if (dbt/db-f64-finite-p e) (res/Ok (dbt/DbReal e)) (res/Err "CHECK literal is not a finite number")))
+      ((stringp e)
+       (if (and (dbt/utf8-valid-p e) (not (dbt/has-nul-byte-p e)) (fx< (bytes-find-byte e 0 92) 0))
+         (res/Ok (dbt/DbText e))
+         (res/Err "CHECK string literal holds a NUL byte, a backslash or invalid UTF-8")))
+      (t (res/Err "unsupported CHECK literal"))))
+
+  ;; SQL text of a CHECK literal value: TRUE or FALSE, a number, or a single-quoted string with each ' doubled.
+  (def- render-literal ((v dbt/DbVal)) -> str
+    (match v
+      ((dbt/DbBool b) (if b "TRUE" "FALSE"))
+      ((dbt/DbInt n) (str n))
+      ((dbt/DbReal r) (str r))
+      ((dbt/DbText s) (cat "'" (escape-quote-loop s 0 (len s) 39 nil) "'"))
+      (_ "NULL")))
+
+  ;; Render a closed pure check-expression S-exp into dialect SQL, failing closed on unsupported ops and literals.
   (def- render-check-sexp ((expr any)) -> (res/Result str dbt/DbErr)
     (cond
-      ((numberp expr) (res/Ok (str expr)))
-      ((symbolp expr) (sql-quote-ident (str expr)))
+      ((and (symbolp expr) (not (eq expr t))) (sql-quote-ident (str expr)))
+      ((not (pairp expr))
+       (match (check-literal expr)
+         ((res/Err m) (res/Err (dbt/DbErrSql m)))
+         ((res/Ok v) (res/Ok (render-literal v)))))
       ((and (pairp expr) (symbolp (car expr)))
        (let ((op (car expr))
              (args (cdr expr)))
@@ -287,6 +322,11 @@
            (t (res/Err (dbt/DbErrSql "unsupported CHECK expression operator"))))))
       (t (res/Err (dbt/DbErrSql "unsupported CHECK expression form")))))
 
+  ;; Body of a CHECK clause for rendered expression cs of form expr: a compound form already renders parenthesized,
+  ;; while a bare column reference or literal is wrapped (CHECK (active), CHECK (TRUE)), since SQL requires CHECK (e).
+  (def- check-clause ((expr any) (cs str)) -> str
+    (if (pairp expr) cs (cat "(" cs ")")))
+
   ;; Render one column DDL line including PRIMARY KEY, NOT NULL, and optional CHECK (...).
   (def- render-col-ddl ((d SqlDialect) (pk-col str) (c dbt/ColDef)) -> (res/Result str dbt/DbErr)
     (match (sql-quote-ident (dbt/coldef-name c))
@@ -307,7 +347,8 @@
                     (if (and (pairp forms) (null (cdr forms)))
                       (match (render-check-sexp (car forms))
                         ((res/Err e) (res/Err e))
-                        ((res/Ok cs) (res/Ok (cat "  " cname " " tname pk-s nn-s " CHECK " cs))))
+                        ((res/Ok cs)
+                         (res/Ok (cat "  " cname " " tname pk-s nn-s " CHECK " (check-clause (car forms) cs)))))
                       (res/Err (dbt/DbErrSql "malformed CHECK expression AST"))))
                   (res/Err (dbt/DbErrSql "malformed CHECK expression AST")))))))))))
 
