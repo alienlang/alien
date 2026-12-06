@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_meta_load_p/3, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_write_loop/5, xct_rg_write_all/4, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_vn/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/3, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_eval_load/4, xct_idx_nn_p/3, xct_eval_store/3, xct_store_taint/2, xct_eval_shift/4, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_eval_inst/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_edge_facts/3, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_join/2, xct_po_add/2, xct_po_addsub/3, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_addsub/3, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/3, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_write_loop/5, xct_rg_write_all/4, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_fixnum_av/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_rt_read/5, xct_rt_write/6, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_index_funcs/3, xct_resolve_name/2, xct_opnd/2, xct_vn/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/3, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_eval_load/4, xct_idx_nn_p/3, xct_eval_store/3, xct_store_taint/2, xct_eval_shift/4, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/4, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/3, xct_eval_inst/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_edge_facts/3, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/3, xct_rounds/4, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -766,6 +766,19 @@ xct_objrel(Base, Disp, IdxP, IdxNn) ->
         end
     end.
 
+%% Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
+%% strings and i64 vectors, 24 for strbufs) to the lower bound (lb), so it touches both header and content.
+% -spec xct_orel_w(any(), integer()) -> any().
+xct_orel_w(Objrel, W) ->
+    case (not is_number(Objrel)) of
+        true -> Objrel;
+        false -> case (((Objrel < 16) andalso (al_wrap((Objrel + W)) > 16)) orelse
+            ((Objrel < 24) andalso (al_wrap((Objrel + W)) > 24))) of
+            true -> [Objrel];
+            false -> Objrel
+        end
+    end.
+
 %% True when [base + objrel] is a header/length word of every region base may point into (a bounded public length).
 % -spec xct_meta_load_p(xai_cfg_map(), any(), any()) -> boolean().
 xct_meta_load_p(C, Base, Objrel) ->
@@ -1087,7 +1100,7 @@ xct_rt_apply(C, Name, Args, Site, Where) ->
                 false -> case (Kind =:= "meta0") of
                     true -> {values, xct_need_pub(C, xct_arg(Args, 0), ("pointer passed to " ++ Name), Where), xct_mk(nil, 65534, 0, true, true, nil, nil), true};
                     false -> case (Kind =:= "mulhi") of
-                        true -> {values, C, xct_fixnum_av(
+                        true -> {values, xct_need_fixnum(xct_need_fixnum(C, xct_arg(Args, 0), Name, Where), xct_arg(Args, 1), Name, Where), xct_fixnum_av(
     case xct_s(xct_arg(Args, 0)) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
@@ -1535,39 +1548,87 @@ xct_loaded(Ty, S, Fx) ->
         end
     end.
 
+%% Operand forms of a memory op as (base idx scale disp val) following xa_irv_air.aln: l.load* / l.store* are
+%% ((type T) base off [val]) with off an immediate or a dynamic SSA offset, l.loadx is ((type T) base idx scale
+%% [disp]), l.storex is ((type T) base idx scale [disp] val) and l.store.wb is ([(type val)] base off val).
+% -spec xct_mem_shape(string(), list()) -> list().
+xct_mem_shape(Op, Args) ->
+    Typed = (al_pairp(al_car(Args)) andalso (xav_air_id(al_car(al_car(Args))) =:= "type")),
+    Rem = case ((Op =:= "l.store.wb") andalso (not al_truthy(Typed))) of
+        true -> Args;
+        false -> al_cdr(Args)
+    end,
+    N = xav_list_len(Rem),
+    case (Op =:= "l.loadx") of
+        true -> [al_nth(0, Rem), al_nth(1, Rem), al_nth(2, Rem), al_nth(3, Rem), nil];
+        false -> case (Op =:= "l.storex") of
+            true -> [
+                al_nth(0, Rem),
+                al_nth(1, Rem),
+                al_nth(2, Rem),
+                case (N > 4) of
+                    true -> al_nth(3, Rem);
+                    false -> nil
+                end,
+                al_nth(al_wrap((N - 1)), Rem)
+            ];
+            false -> [al_nth(0, Rem), nil, nil, al_nth(1, Rem), al_nth(2, Rem)]
+        end
+    end.
+
+%% Displacement of a memory operand: 0 when absent, the immediate, or nil for a dynamic offset (unknown position).
+xct_disp_of(X) ->
+    case (X =:= nil orelse X =:= []) of
+        true -> 0;
+        false -> case al_truthy(xct_imm(X)) of
+            true -> xct_imm(X);
+            false -> nil
+        end
+    end.
+
+%% Abstract value of a memory op's dynamic offset/displacement operand (public constant when absent or immediate).
+% -spec xct_disp_av(xai_cfg_map(), any()) -> any().
+xct_disp_av(C, X) ->
+    case ((X =:= nil orelse X =:= []) orelse al_truthy(xct_imm(X))) of
+        true -> xct_const(0);
+        false -> xct_opnd(C, X)
+    end.
+
+%% Address sink checks shared by loads and stores: secret base, index or dynamic offset leak the address.
+% -spec xct_addr_check(xai_cfg_map(), string(), any(), any(), any()) -> xai_cfg_map().
+xct_addr_check(C, Op, Base, Idx, Dav) ->
+    C1 = case al_truthy(xct_s(Base)) of
+        true -> xct_viol(C, (xct_where(C) ++ ": secret base address in " ++ Op));
+        false -> C
+    end,
+    C2 = case al_truthy(xct_s(Idx)) of
+        true -> xct_viol(C1, (xct_where(C) ++ ": secret index in " ++ Op ++ " (secret table lookup)"));
+        false -> C1
+    end,
+    case al_truthy(xct_s(Dav)) of
+        true -> xct_viol(C2, (xct_where(C) ++ ": secret address offset in " ++ Op ++ " (secret table lookup)"));
+        false -> C2
+    end.
+
 %% Transfer and sink checks for l.load / l.loadx and their ordered variants.
 % -spec xct_eval_load(xai_cfg_map(), string(), list(), list()) -> any().
 xct_eval_load(C, Op, Dsts, Args) ->
+    Sh = xct_mem_shape(Op, Args),
     Indexed = (Op =:= "l.loadx"),
     Ty = xct_type_of(al_nth(0, Args)),
-    Base = xct_opnd(C, al_nth(1, Args)),
+    Base = xct_opnd(C, al_nth(0, Sh)),
     Idx = case al_truthy(Indexed) of
-        true -> xct_opnd(C, al_nth(2, Args));
+        true -> xct_opnd(C, al_nth(1, Sh));
         false -> xct_const(0)
     end,
-    Disp = case al_truthy(Indexed) of
-        true -> xct_imm(al_nth(4, Args));
-        false -> xct_imm(al_nth(2, Args))
-    end,
-    case (not al_truthy(xct_all_p([Base, Idx]))) of
+    Dav = xct_disp_av(C, al_nth(3, Sh)),
+    case (not al_truthy(xct_all_p([Base, Idx, Dav]))) of
         true -> C;
         false ->
-            C1 = case al_truthy(xct_s(Base)) of
-                true -> xct_viol(C, (xct_where(C) ++ ": secret base address in " ++ Op));
-                false -> C
-            end,
-            C2 = case al_truthy(xct_s(Idx)) of
-                true -> xct_viol(C1, (xct_where(C) ++ ": secret index in " ++ Op ++ " (secret table lookup)"));
-                false -> C1
-            end,
-            Orel = xct_objrel(
-                Base,
-                case (Disp =:= nil orelse Disp =:= []) of
-                    true -> 0;
-                    false -> Disp
-                end,
-                Indexed,
-                xct_idx_nn_p(C, al_nth(2, Args), Idx)
+            C2 = xct_addr_check(C, Op, Base, Idx, Dav),
+            Orel = xct_orel_w(
+                xct_objrel(Base, xct_disp_of(al_nth(3, Sh)), Indexed, xct_idx_nn_p(C, al_nth(1, Sh), Idx)),
+                (al_wrap((xct_ty_width(Ty) + 7)) bsr 3)
             ),
             {values, S, Fx} = xct_rg_read_loop(C2, xct_base_ids(Base), Orel, nil, true),
             V = xct_loaded(Ty, S, Fx),
@@ -1595,67 +1656,44 @@ xct_idx_nn_p(C, X, Idx) ->
 %% Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
 % -spec xct_eval_store(xai_cfg_map(), string(), list()) -> any().
 xct_eval_store(C, Op, Args) ->
+    Sh = xct_mem_shape(Op, Args),
     Indexed = (Op =:= "l.storex"),
-    Wb = (Op =:= "l.store.wb"),
-    Ty = case al_truthy(Wb) of
+    Ty = case (Op =:= "l.store.wb") of
         true -> "val";
         false -> xct_type_of(al_nth(0, Args))
     end,
-    Base = xct_opnd(
-        C,
-        al_nth(case al_truthy(Wb) of
-            true -> 0;
-            false -> 1
-        end, Args)
-    ),
+    Base = xct_opnd(C, al_nth(0, Sh)),
     Idx = case al_truthy(Indexed) of
-        true -> xct_opnd(C, al_nth(2, Args));
+        true -> xct_opnd(C, al_nth(1, Sh));
         false -> xct_const(0)
     end,
-    Disp = case al_truthy(Indexed) of
-        true -> xct_imm(al_nth(4, Args));
-        false -> case al_truthy(Wb) of
-            true -> xct_imm(al_nth(1, Args));
-            false -> xct_imm(al_nth(2, Args))
-        end
+    Dav = xct_disp_av(C, al_nth(3, Sh)),
+    Val = case al_null(al_nth(4, Sh)) of
+        true -> nil;
+        false -> xct_opnd(C, al_nth(4, Sh))
     end,
-    Val = xct_opnd(
-        C,
-        case al_truthy(Indexed) of
-            true -> al_nth(5, Args);
-            false -> case al_truthy(Wb) of
-                true -> al_nth(al_wrap((xav_list_len(Args) - 1)), Args);
-                false -> al_nth(3, Args)
-            end
-        end
-    ),
-    case (not al_truthy(xct_all_p([Base, Idx, Val]))) of
-        true -> C;
-        false ->
-            C1 = case al_truthy(xct_s(Base)) of
-                true -> xct_viol(C, (xct_where(C) ++ ": secret base address in " ++ Op));
-                false -> C
-            end,
-            C2 = case al_truthy(xct_s(Idx)) of
-                true -> xct_viol(C1, (xct_where(C) ++ ": secret index in " ++ Op ++ " (secret table store)"));
-                false -> C1
-            end,
+    case al_null(al_nth(4, Sh)) of
+        true -> xct_viol(C, (xct_where(C) ++ ": malformed " ++ Op ++ " (no stored value)"));
+        false -> case (not al_truthy(xct_all_p([Base, Idx, Dav, Val]))) of
+            true -> C;
+            false -> C2 = xct_addr_check(C, Op, Base, Idx, Dav),
             Fx = case (Ty =:= "i64") of true -> xct_fx(Val); false -> nil end,
             xct_rg_write_loop(
                 C2,
                 xct_base_ids(Base),
-                xct_objrel(
-                    Base,
-                    case (Disp =:= nil orelse Disp =:= []) of
-                        true -> 0;
-                        false -> Disp
-                    end,
-                    Indexed,
-                    case al_truthy(Indexed) of true -> xct_idx_nn_p(C, al_nth(2, Args), Idx); false -> nil end
+                xct_orel_w(
+                    xct_objrel(
+                        Base,
+                        xct_disp_of(al_nth(3, Sh)),
+                        Indexed,
+                        case al_truthy(Indexed) of true -> xct_idx_nn_p(C, al_nth(1, Sh), Idx); false -> nil end
+                    ),
+                    (al_wrap((xct_ty_width(Ty) + 7)) bsr 3)
                 ),
                 xct_store_taint(C2, Val),
                 Fx
             )
+        end
     end.
 
 %% Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
@@ -1712,7 +1750,7 @@ xct_eval_shift(C, Op, Dst, Args) ->
         end
     end.
 
-%% Binary arithmetic/logic transfer (add, sub, mul, and, or, xor and the divisions, which are sinks on secrets).
+%% Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 % -spec xct_eval_binop(xai_cfg_map(), string(), string(), list()) -> any().
 xct_eval_binop(C, Op, Dst, Args) ->
     A = xct_opnd(C, al_nth(0, Args)),
@@ -1731,16 +1769,23 @@ xct_eval_binop(C, Op, Dst, Args) ->
                             true -> xct_def(C, Dst, xct_or(A, B));
                             false -> case (Op =:= "l.xor") of
                                 true -> xct_def(C, Dst, xct_xor(A, B));
-                                false -> case ((Op =:= "l.sdiv") orelse (Op =:= "l.udiv") orelse (Op =:= "l.srem") orelse (Op =:= "l.urem")) of
+                                false -> case ((Op =:= "l.rotr32") andalso al_null(xct_imm(al_nth(1, Args))) andalso al_truthy(xct_s(B))) of
                                     true -> xct_def(
-                                        case (al_truthy(xct_s(A)) orelse al_truthy(xct_s(B))) of
-                                            true -> xct_viol(C, (xct_where(C) ++ ": secret operand to variable-latency " ++ Op));
-                                            false -> C
-                                        end,
+                                        xct_viol(C, (xct_where(C) ++ ": secret variable shift count in " ++ Op)),
                                         Dst,
                                         xct_data([A, B])
                                     );
-                                    false -> xct_def(C, Dst, xct_data([A, B]))
+                                    false -> case ((Op =:= "l.sdiv") orelse (Op =:= "l.udiv") orelse (Op =:= "l.srem") orelse (Op =:= "l.urem")) of
+                                        true -> xct_def(
+                                            case (al_truthy(xct_s(A)) orelse al_truthy(xct_s(B))) of
+                                                true -> xct_viol(C, (xct_where(C) ++ ": secret operand to variable-latency " ++ Op));
+                                                false -> C
+                                            end,
+                                            Dst,
+                                            xct_data([A, B])
+                                        );
+                                        false -> xct_def(C, Dst, xct_data([A, B]))
+                                    end
                                 end
                             end
                         end
@@ -1862,8 +1907,27 @@ xct_eval_alloc(C, Op, Dst, Args) ->
                 true -> xct_viol(C, (xct_where(C) ++ ": secret allocation size in " ++ Op));
                 false -> C
             end,
+            case (Op =:= "l.alloc.fill") of
+                true -> xct_eval_alloc_fill(C1, Dst, Site, Args);
+                false ->
+                    xct_def(
+                        xct_rg_put(C1, Site, nil, nil, nil, "obj"),
+                        Dst,
+                        xct_with_po(xct_mk(nil, 7, 0, nil, nil, al_put(#{}, Site, true), nil), 0)
+                    )
+            end
+    end.
+
+%% l.alloc.fill N HDR v: the header word carries HDR's taint and every content word holds v.
+% -spec xct_eval_alloc_fill(xai_cfg_map(), string(), string(), list()) -> xai_cfg_map().
+xct_eval_alloc_fill(C, Dst, Site, Args) ->
+    Hdr = xct_opnd(C, al_nth(1, Args)),
+    V = xct_opnd(C, al_nth(2, Args)),
+    case (not al_truthy(xct_all_p([Hdr, V]))) of
+        true -> C;
+        false ->
             xct_def(
-                xct_rg_put(C1, Site, nil, nil, nil, "obj"),
+                xct_rg_put(C, Site, xct_s(Hdr), xct_store_taint(C, V), nil, "obj"),
                 Dst,
                 xct_with_po(xct_mk(nil, 7, 0, nil, nil, al_put(#{}, Site, true), nil), 0)
             )
@@ -2530,7 +2594,7 @@ xct_call_fn(C, Name, Avs0) ->
             Name
         ),
         case is_list(Pf) of
-            true -> {values, xct_viol(al_put(C1, "check", true), ("[A] unparsable AIR-L function " ++ Pf)), xct_top()};
+            true -> {values, al_put(xct_viol(al_put(C1, "check", true), ("[A] unparsable AIR-L function " ++ Pf)), "check", maps:get("check", C1, nil)), xct_top()};
             false ->
                 {values, C2, R} = xct_run_fn(C1, Pf, Avs),
                 Old = maps:get(Key, maps:get("memo", C2, nil), nil),
