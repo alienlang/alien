@@ -162,12 +162,16 @@ func xaAirRtW1uFdMmapRoRoutine() any {
 						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), -22, 3}}},
 					},
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("st_size"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 8}}},
+						alSym("let*"),
+						[]any{
+							[]any{alSym("st_mode"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 0}},
+							[]any{alSym("st_size"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 8}},
+						},
 						[]any{
 							alSym("if"),
 							[]any{
 								alSym("or"),
+								[]any{alSym("!="), []any{alSym("and"), alSym("st_mode"), 61440}, 32768},
 								[]any{alSym("<="), alSym("st_size"), 0},
 								[]any{alSym("u>"), alSym("moff"), alSym("st_size")},
 								[]any{alSym("u>"), alSym("mlen"), []any{alSym("-"), alSym("st_size"), alSym("moff")}},
