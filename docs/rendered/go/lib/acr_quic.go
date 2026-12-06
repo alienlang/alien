@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 292 fns, 25 structs | 46 effectful]
+// [Alien pure view (go) | 178 fns, 16 structs | 44 effectful]
 // effects: spawn=5
 package acr_quic
 
@@ -143,6 +143,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
+func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
@@ -157,215 +158,16 @@ func alUnquote(x any) any { return x }
 
 // import acr_supervisor as sup
 
-// Encode the low 8 bits of v as one byte.
-// local
-func b1(v int64) string {
-	return bytesByte((v & 255))
-}
-
-// Encode the low 16 bits of v big-endian.
-// local
-func be16(v int64) string {
-	return alCat(b1(alShr(v, 8)), b1(v))
-}
-
-// Encode the low 24 bits of v big-endian (handshake message lengths).
-// local
-func be24(v int64) string {
-	return alCat(b1(alShr(v, 16)), b1(alShr(v, 8)), b1(v))
-}
-
-// Encode the low 32 bits of v big-endian.
-// local
-func be32(v int64) string {
-	return alCat(be16(alShr(v, 16)), be16(v))
-}
-
-// Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number).
-// local
-func be64(v int64) string {
-	return alCat(be32(alShr(v, 32)), be32(v))
-}
-
-// Read a big-endian 24-bit integer at offset i.
-// local
-func rd24(s string, i int64) int64 {
-	return (alWrap(alShl(alAt(s, i), 16)) | (alWrap(alShl(alAt(s, alWrap((i + 1))), 8)) | alAt(s, alWrap((i + 2)))))
-}
-
-// Read a big-endian 32-bit integer at offset i.
-// local
-func rd32(s string, i int64) int64 {
-	return (alWrap(alShl(rd24(s, i), 8)) | alAt(s, alWrap((i + 3))))
-}
-
-// Fold a bounded big-endian byte span into an integer for packet numbers and varints.
-// local
-func beInt(s string, i int64, end int64, acc int64) int64 {
-	if (i >= end) {
-		return acc
-	} else {
-		return beInt(s, alWrap((i + 1)), end, (alWrap(alShl(acc, 8)) | alAt(s, i)))
-	}
-}
-
-// Accumulate n copies of byte b into chunk list acc.
-// local
-func repLoop(n int64, b string, acc []string) string {
-	if (n <= 0) {
-		return bytesConcat(acc)
-	} else {
-		return repLoop(alWrap((n - 1)), b, alCons(b, acc))
-	}
-}
-
-// Build n zero bytes for padding, nonces and HKDF inputs.
-// local
-func zeros(n int64) string {
-	if (n <= 0) {
-		return ""
-	} else {
-		return zerosPos(n)
-	}
-}
-
-// n > 0 zero bytes built from 8-byte chunks.
-// local
-func zerosPos(n int64) string {
-	return repLoop(alShr(n, 3), bytesU64(0), []any{alSub(bytesU64(0), 0, (n & 7))})
-}
-
-// XOR two byte strings over the length of a, building the result back to front.
-// local
-func xorLoop(a string, b string, i int64, acc []string) string {
-	if (i < 0) {
-		return bytesConcat(acc)
-	} else {
-		return xorLoop(a, b, alWrap((i - 1)), alCons(b1((alAt(a, i) ^ alAt(b, i))), acc))
-	}
-}
-
-// XOR equal-length byte strings (nonce construction and header protection masks).
-// local
-func xorBytes(a string, b string) string {
-	return xorLoop(a, b, alWrap((alLen(a) - 1)), nil)
-}
-
-// Accumulate byte differences so the comparison time depends only on the length.
-// local
-func ctEqLoop(a string, b string, i int64, d int64) bool {
-	if (i >= alLen(a)) {
-		return (d == 0)
-	} else {
-		return ctEqLoop(a, b, alWrap((i + 1)), (d | (alAt(a, i) ^ alAt(b, i))))
-	}
-}
-
-// Constant-time equality for Finished verification.
-// local
-func ctEq(a string, b string) bool {
-	return ((alLen(a) == alLen(b)) && alTruthy(ctEqLoop(a, b, 0, 0)))
-}
-
-// Smaller of two fixnums.
-// local
-func imin(a int64, b int64) int64 {
-	if (a < b) {
-		return a
-	} else {
-		return b
-	}
-}
-
-// Larger of two fixnums.
-// local
-func imax(a int64, b int64) int64 {
-	if (a > b) {
-		return a
-	} else {
-		return b
-	}
-}
-
-// Lowercase hex digit for a nibble.
-// local
-func hexNib(v int64) string {
-	return bytesByte(func() any { if (v < 10) { return alWrap((48 + v)) }; return alWrap((87 + v)) }())
-}
-
-// Hex-encode s from the end so the chunk list comes out in order.
-// local
-func hexLoop(s string, i int64, acc []string) string {
-	if (i < 0) {
-		return bytesConcat(acc)
-	} else {
-		return hexLoop(
-			s,
-			alWrap((i - 1)),
-			alCons(hexNib(alShr(alAt(s, i), 4)), alCons(hexNib((alAt(s, i) & 15)), acc)),
-		)
-	}
-}
+// import acr_quic_wire
 
 // Lowercase hex encoding of a byte string, used by tests and diagnostics.
 func quicHex(s string) string {
 	return hexLoop(s, alWrap((alLen(s) - 1)), nil)
 }
 
-// Decode one hex digit to 0..15, or -1 when invalid.
-// local
-func unhexVal(c int64) int64 {
-	if ((c >= 48) && (c <= 57)) {
-		return alWrap((c - 48))
-	} else if ((c >= 97) && (c <= 102)) {
-		return alWrap((c - 87))
-	} else if ((c >= 65) && (c <= 70)) {
-		return alWrap((c - 55))
-	} else {
-		return -1
-	}
-}
-
-// Decode hex pairs from offset i, failing on any invalid digit.
-// local
-func unhexLoop(s string, i int64, acc []string) *string {
-	if (i >= alLen(s)) {
-		return bytesConcat(reverse(acc))
-	} else {
-		h := unhexVal(alAt(s, i))
-		l := unhexVal(alAt(s, alWrap((i + 1))))
-		if ((h < 0) || (l < 0)) {
-			return nil
-		} else {
-			return unhexLoop(s, alWrap((i + 2)), alCons(b1((alWrap(alShl(h, 4)) | l)), acc))
-		}
-	}
-}
-
 // Decode a hex string to bytes, or nil for odd length or invalid digits.
 func quicUnhex(s string) *string {
-	if ((alLen(s) & 1) == 1) {
-		return nil
-	} else {
-		return unhexLoop(s, 0, nil)
-	}
-}
-
-// Decode a trusted constant hex string, failing loudly on a typo.
-// local
-func hexc(s string) string {
-	r := quicUnhex(s)
-	if (r == nil) {
-		panic("acr_quic: bad hex constant")
-	} else {
-		return r
-	}
-}
-
-// Largest varint this implementation represents (fixnum ceiling 2^60-1, below the RFC's 2^62-1).
-// local
-func vlqCeiling() int64 {
-	return 1152921504606846975
+	return unhex(s)
 }
 
 // Minimal encoded size of v in bytes (1, 2, 4 or 8).
@@ -383,58 +185,12 @@ func quicVlqLen(v int64) int64 {
 
 // Minimal varint encoding of v, or nil when v is negative or above the fixnum ceiling.
 func quicVlqEncode(v int64) *string {
-	if ((v < 0) || (v > vlqCeiling())) {
-		return nil
-	} else if (v < 64) {
-		return b1(v)
-	} else if (v < 16384) {
-		return be16((v | 16384))
-	} else if (v < 1073741824) {
-		return be32((v | 2147483648))
-	} else {
-		return alCat(be32((alShr(v, 32) | 3221225472)), be32(v))
-	}
-}
-
-// Encode a varint the implementation produced itself; an out-of-range value is a bug.
-// local
-func vlq(v int64) string {
-	e := quicVlqEncode(v)
-	if (e == nil) {
-		panic("acr_quic: varint out of range")
-	} else {
-		return e
-	}
-}
-
-// Encoded size announced by the two high bits of the first byte.
-// local
-func vlqSizeAt(s string, off int64) int64 {
-	return alWrap(alShl(1, alShr(alAt(s, off), 6)))
-}
-
-// True when a complete varint fits before end and its value stays within the fixnum ceiling.
-// local
-func vlqOk(s string, off int64, end int64) bool {
-	return ((off >= 0) &&
-		(off < end) &&
-		(alWrap((off + vlqSizeAt(s, off))) <= end) &&
-		((alAt(s, off) < 192) || ((alAt(s, off) & 63) < 16)))
-}
-
-// Value of the varint at off (caller has checked vlq-ok).
-// local
-func vlqAt(s string, off int64) int64 {
-	return beInt(s, alWrap((off + 1)), alWrap((off + vlqSizeAt(s, off))), (alAt(s, off) & 63))
+	return vlqEncode(v)
 }
 
 // Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 func quicVlqDecode(s string, off int64) *struct{ Head int64; Tail int64 } {
-	if alTruthy(vlqOk(s, off, alLen(s))) {
-		return alCons(vlqAt(s, off), alWrap((off + vlqSizeAt(s, off))))
-	} else {
-		panic("non-exhaustive")
-	}
+	return vlqDecode(s, off)
 }
 
 // Like quic-vlq-decode but also rejects non-minimal encodings (required for frame types).
@@ -443,18 +199,6 @@ func quicVlqDecodeMin(s string, off int64) *struct{ Head int64; Tail int64 } {
 		return alCons(vlqAt(s, off), alWrap((off + vlqSizeAt(s, off))))
 	} else {
 		panic("non-exhaustive")
-	}
-}
-
-// Read n consecutive varints before end as (values . next-offset), or nil when malformed.
-// local
-func vlqs(s string, off int64, end int64, n int64, acc []int64) *struct{ Head []int64; Tail int64 } {
-	if (n <= 0) {
-		return alCons(reverse(acc), off)
-	} else if alTruthy(vlqOk(s, off, end)) {
-		return vlqs(s, alWrap((off + vlqSizeAt(s, off))), end, alWrap((n - 1)), alCons(vlqAt(s, off), acc))
-	} else {
-		return nil
 	}
 }
 
@@ -494,12 +238,6 @@ func quicPnDecode(largest int64, truncated int64, nbits int64) int64 {
 	} else {
 		return cand
 	}
-}
-
-// Low n bytes of pn, big-endian.
-// local
-func pnBytes(pn int64, n int64) string {
-	return alSub(be32(pn), alWrap((4 - n)), 4)
 }
 
 // QUIC frames; FAck ranges are descending (largest . smallest) pairs, FBlocked kind is the
@@ -614,30 +352,6 @@ func (FConnClose) isQFrame() {}
 type FHandshakeDone struct{}
 
 func (FHandshakeDone) isQFrame() {}
-
-// Encode the additional ACK ranges as gap/length varint pairs after the first range.
-// local
-func encAckRanges(prevLo int64, rs []struct{ Head int64; Tail int64 }, acc []string) string {
-	if (rs == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		hi := alHead(alHead(rs))
-		lo := alTail(alHead(rs))
-		return encAckRanges(
-			lo,
-			alTail(rs),
-			alCons(alCat(vlq(alWrap((alWrap((prevLo - hi)) - 2))), vlq(alWrap((hi - lo)))), acc),
-		)
-	}
-}
-
-// Encode an ACK frame (type 0x02) from descending ranges.
-// local
-func encAck(delay int64, rs []struct{ Head int64; Tail int64 }) string {
-	hi := alHead(alHead(rs))
-	lo := alTail(alHead(rs))
-	return alCat(b1(2), vlq(hi), vlq(delay), vlq(alWrap((alLen(rs) - 1))), vlq(alWrap((hi - lo))), encAckRanges(lo, alTail(rs), nil))
-}
 
 // Wire encoding of one frame; STREAM frames always carry an explicit length.
 func quicEncodeFrame(f QFrame) string {
@@ -774,72 +488,6 @@ func quicEncodeFrames(fs []QFrame) string {
 	return encFramesLoop(fs, nil)
 }
 
-// Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
-// received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
-// local
-func maxStreamCount() int64 {
-	return 288230376151711744
-}
-
-// Count a run of zero bytes (consecutive PADDING frames).
-// local
-func zeroRun(s string, i int64, end int64) int64 {
-	if ((i < end) && (alAt(s, i) == 0)) {
-		return zeroRun(s, alWrap((i + 1)), end)
-	} else {
-		return i
-	}
-}
-
-// Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
-// 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
-// local
-func streamCountAt(s string, off int64, end int64) *struct{ Head int64; Tail int64 } {
-	if alTruthy(vlqOk(s, off, end)) {
-		return alCons(vlqAt(s, off), alWrap((off + vlqSizeAt(s, off))))
-	} else if ((off >= 0) &&
-		(alWrap((off + 8)) <= end) &&
-		(alAt(s, off) == 208) &&
-		(zeroRun(s, alWrap((off + 1)), alWrap((off + 8))) == alWrap((off + 8)))) {
-		return alCons(vlqCeiling(), alWrap((off + 8)))
-	} else {
-		return nil
-	}
-}
-
-// Decode additional ACK ranges, rejecting any that would go below packet number zero.
-// local
-func decAckRanges(s string, p int64, end int64, n int64, prevLo int64, acc []struct{ Head int64; Tail int64 }) *struct{ Head []struct{ Head int64; Tail int64 }; Tail int64 } {
-	if (n <= 0) {
-		return alCons(reverse(acc), p)
-	} else {
-		r := vlqs(s, p, end, 2, nil)
-		if (r == nil) {
-			return nil
-		} else {
-			gap := nth(0, alHead(r))
-			rl := nth(1, alHead(r))
-			if ((gap < 0) || (prevLo < 2) || (gap > alWrap((prevLo - 2)))) {
-				return nil
-			} else {
-				hi := alWrap((alWrap((prevLo - gap)) - 2))
-				if ((rl < 0) || (rl > hi)) {
-					return nil
-				} else {
-					return decAckRanges(
-						s,
-						alTail(r),
-						end,
-						alWrap((n - 1)),
-						alWrap((hi - rl)),
-						alCons(alCons(hi, alWrap((hi - rl))), acc),
-					)
-				}
-			}
-		}
-	}
-}
-
 // Decode an ACK frame body (ECN counts are parsed and discarded for type 0x03).
 // local
 func decAck(s string, p int64, end int64, ecn bool) *struct{ Head QFrame; Tail int64 } {
@@ -866,22 +514,6 @@ func decAck(s string, p int64, end int64, ecn bool) *struct{ Head QFrame; Tail i
 					return alCons(FAck{Delay: delay, Ranges: alCons(alCons(largest, alWrap((largest - first))), alHead(rr))}, alTail(after))
 				}
 			}
-		}
-	}
-}
-
-// Decode a varint length followed by that many bytes as (bytes . next), or nil.
-// local
-func decLenbytes(s string, p int64, end int64) *struct{ Head string; Tail int64 } {
-	if (!(alTruthy(vlqOk(s, p, end)))) {
-		return nil
-	} else {
-		n := vlqAt(s, p)
-		q := alWrap((p + vlqSizeAt(s, p)))
-		if ((n < 0) || (n > alWrap((end - q)))) {
-			return nil
-		} else {
-			return alCons(alSub(s, q, alWrap((q + n))), alWrap((q + n)))
 		}
 	}
 }
@@ -1186,28 +818,6 @@ func quicInitialSecrets(odcid string) struct{ Head string; Tail string } {
 	return alCons(tls.hkdfExpandLabel(init, "client in", "", 32), tls.hkdfExpandLabel(init, "server in", "", 32))
 }
 
-// Per-packet AEAD nonce: the IV XORed with the left-padded packet number.
-// local
-func pnNonce(iv string, pn int64) string {
-	return xorBytes(iv, alCat(zeros(4), be64(pn)))
-}
-
-// ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
-// local
-func hpMask(hp string, sample string) string {
-	return alSub(tls.chacha20Block(hp, bytesU32At(sample, 0), alSub(sample, 4, 16)), 0, 5)
-}
-
-// Append zero bytes (PADDING frames) until payload has at least n bytes.
-// local
-func padMin(payload string, n int64) string {
-	if (alLen(payload) >= n) {
-		return payload
-	} else {
-		return alCat(payload, zeros(alWrap((n - alLen(payload)))))
-	}
-}
-
 // Encrypt payload under hdr (ending with the packet number) and apply header protection.
 // local
 func protect(hdr string, pnoff int64, pnlen int64, pn int64, payload string, k QKeys, long bool) string {
@@ -1287,12 +897,6 @@ func quicParseHeader(s string, shortDcidLen int64) *QHdr {
 			}
 		}
 	}
-}
-
-// True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18).
-// local
-func reservedSet(long bool, b0 int64) bool {
-	return (!((b0 & func() any { if alTruthy(long) { return 12 }; return 24 }()) == 0))
 }
 
 // Remove header protection and authenticate the packet; nil on any failure, including nonzero
@@ -1595,60 +1199,6 @@ func quicConfigWithWindows(c QuicConfig, maxData int64, maxStreamData int64) Qui
 	return quicconfigWithMaxStreamData(quicconfigWithMaxData(c, maxData), maxStreamData)
 }
 
-// One sent ack-eliciting packet awaiting acknowledgement.
-type QSent struct {
-	Pn int64
-	Time int64
-	Size int64
-	Frames []QFrame
-}
-
-func makeQsent(pn int64, time int64, size int64, frames []QFrame) QSent {
-	return QSent{Pn: pn, Time: time, Size: size, Frames: frames}
-}
-
-// Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
-// tree whose nodes cache their height and chunk count (CkTip is the empty tree).
-type ChunkTree interface {
-	isChunkTree()
-}
-
-type CkTip struct{}
-
-func (CkTip) isChunkTree() {}
-
-type CkNode struct {
-	L ChunkTree
-	K int64
-	V string
-	R ChunkTree
-	H int64
-	N int64
-}
-
-func (CkNode) isChunkTree() {}
-
-// In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
-// their height, packet count and latest send time (SnTip is the empty tree).
-type SentTree interface {
-	isSentTree()
-}
-
-type SnTip struct{}
-
-func (SnTip) isSentTree() {}
-
-type SnNode struct {
-	L SentTree
-	P QSent
-	R SentTree
-	H int64
-	N int64
-	Tmax int64
-}
-
-func (SnNode) isSentTree() {}
-
 // One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
 // stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
 type QSpace struct {
@@ -1658,118 +1208,18 @@ type QSpace struct {
 	RxFloor int64
 	AckPending bool
 	LargestAcked int64
-	Sent SentTree
+	Sent Senttree[QFrame]
 	Pending []QFrame
 	CryptoTx int64
-	CryptoRx ChunkTree
+	CryptoRx Chunktree
 	CryptoRxOff int64
 	CryptoBuf string
 	Tx QKeys
 	Rx QKeys
 }
 
-func makeQspace(nextPn int64, largestRx int64, rxRanges []struct{ Head int64; Tail int64 }, rxFloor int64, ackPending bool, largestAcked int64, sent SentTree, pending []QFrame, cryptoTx int64, cryptoRx ChunkTree, cryptoRxOff int64, cryptoBuf string, tx QKeys, rx QKeys) QSpace {
+func makeQspace(nextPn int64, largestRx int64, rxRanges []struct{ Head int64; Tail int64 }, rxFloor int64, ackPending bool, largestAcked int64, sent Senttree[QFrame], pending []QFrame, cryptoTx int64, cryptoRx Chunktree, cryptoRxOff int64, cryptoBuf string, tx QKeys, rx QKeys) QSpace {
 	return QSpace{NextPn: nextPn, LargestRx: largestRx, RxRanges: rxRanges, RxFloor: rxFloor, AckPending: ackPending, LargestAcked: largestAcked, Sent: sent, Pending: pending, CryptoTx: cryptoTx, CryptoRx: cryptoRx, CryptoRxOff: cryptoRxOff, CryptoBuf: cryptoBuf, Tx: tx, Rx: rx}
-}
-
-// One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
-// (reversed), final size, highest offset, advertised limit, bytes read and reset code.
-type QStream struct {
-	Id int64
-	TxBuf string
-	TxOff int64
-	TxFin bool
-	TxFinSent bool
-	TxMax int64
-	TxReset bool
-	RxChunks ChunkTree
-	RxOff int64
-	RxReady []string
-	RxReadyLen int64
-	RxFin int64
-	RxHigh int64
-	RxMax int64
-	RxRead int64
-	RxReset int64
-	FinDelivered bool
-}
-
-func makeQstream(id int64, txBuf string, txOff int64, txFin bool, txFinSent bool, txMax int64, txReset bool, rxChunks ChunkTree, rxOff int64, rxReady []string, rxReadyLen int64, rxFin int64, rxHigh int64, rxMax int64, rxRead int64, rxReset int64, finDelivered bool) QStream {
-	return QStream{Id: id, TxBuf: txBuf, TxOff: txOff, TxFin: txFin, TxFinSent: txFinSent, TxMax: txMax, TxReset: txReset, RxChunks: rxChunks, RxOff: rxOff, RxReady: rxReady, RxReadyLen: rxReadyLen, RxFin: rxFin, RxHigh: rxHigh, RxMax: rxMax, RxRead: rxRead, RxReset: rxReset, FinDelivered: finDelivered}
-}
-
-// RFC 9002 congestion and RTT state (nanoseconds).
-type QCong struct {
-	Cwnd int64
-	Ssthresh int64
-	Bif int64
-	Recovery int64
-	Srtt int64
-	Rttvar int64
-	Latest int64
-	PtoCount int64
-	Probes int64
-}
-
-func makeQcong(cwnd int64, ssthresh int64, bif int64, recovery int64, srtt int64, rttvar int64, latest int64, ptoCount int64, probes int64) QCong {
-	return QCong{Cwnd: cwnd, Ssthresh: ssthresh, Bif: bif, Recovery: recovery, Srtt: srtt, Rttvar: rttvar, Latest: latest, PtoCount: ptoCount, Probes: probes}
-}
-
-// Connection flow control and stream accounting.
-type QFlow struct {
-	PeerMaxData int64
-	TxData int64
-	RxMaxData int64
-	RxData int64
-	RxRead int64
-	PeerSdBl int64
-	PeerSdBr int64
-	PeerSdUni int64
-	PeerMaxBidi int64
-	PeerMaxUni int64
-	NextBidi int64
-	NextUni int64
-	PeerBidiCount int64
-	PeerUniCount int64
-	OurMaxBidi int64
-	OurMaxUni int64
-	PeerBidiClosed int64
-	PeerUniClosed int64
-}
-
-func makeQflow(peerMaxData int64, txData int64, rxMaxData int64, rxData int64, rxRead int64, peerSdBl int64, peerSdBr int64, peerSdUni int64, peerMaxBidi int64, peerMaxUni int64, nextBidi int64, nextUni int64, peerBidiCount int64, peerUniCount int64, ourMaxBidi int64, ourMaxUni int64, peerBidiClosed int64, peerUniClosed int64) QFlow {
-	return QFlow{PeerMaxData: peerMaxData, TxData: txData, RxMaxData: rxMaxData, RxData: rxData, RxRead: rxRead, PeerSdBl: peerSdBl, PeerSdBr: peerSdBr, PeerSdUni: peerSdUni, PeerMaxBidi: peerMaxBidi, PeerMaxUni: peerMaxUni, NextBidi: nextBidi, NextUni: nextUni, PeerBidiCount: peerBidiCount, PeerUniCount: peerUniCount, OurMaxBidi: ourMaxBidi, OurMaxUni: ourMaxUni, PeerBidiClosed: peerBidiClosed, PeerUniClosed: peerUniClosed}
-}
-
-// Packet counters.
-type QCnt struct {
-	Sent int64
-	Recv int64
-	Lost int64
-	Retx int64
-	Dropped int64
-	AppElic int64
-}
-
-func makeQcnt(sent int64, recv int64, lost int64, retx int64, dropped int64, appElic int64) QCnt {
-	return QCnt{Sent: sent, Recv: recv, Lost: lost, Retx: retx, Dropped: dropped, AppElic: appElic}
-}
-
-// Handshake secrets and progress (client steps 0..5, server steps 10..12).
-type QHs struct {
-	Priv string
-	Pub string
-	Random string
-	Transcript string
-	HsSecret string
-	CHs string
-	SHs string
-	PeerKey string
-	Step int64
-}
-
-func makeQhs(priv string, pub string, random string, transcript string, hsSecret string, cHs string, sHs string, peerKey string, step int64) QHs {
-	return QHs{Priv: priv, Pub: pub, Random: random, Transcript: transcript, HsSecret: hsSecret, CHs: cHs, SHs: sHs, PeerKey: peerKey, Step: step}
 }
 
 // A blocked API call waiting for data, a peer stream or handshake completion.
@@ -1800,13 +1250,13 @@ type QConn struct {
 	Sp0 QSpace
 	Sp1 QSpace
 	Sp2 QSpace
-	Streams map[int64]QStream
+	Streams map[int64]Qstream
 	Sendq []int64
 	NewStreams []int64
-	Flow QFlow
-	Cc QCong
-	Cnt QCnt
-	Hs QHs
+	Flow Qflow
+	Cc Qcong
+	Cnt Qcnt
+	Hs Qhs
 	Reads []QPend
 	Accepts []QPend
 	Readys []QPend
@@ -1833,33 +1283,14 @@ type QConn struct {
 	PathResps int64
 }
 
-func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid string, odcid string, cfg QuicConfig, state int64, sp0 QSpace, sp1 QSpace, sp2 QSpace, streams map[int64]QStream, sendq []int64, newStreams []int64, flow QFlow, cc QCong, cnt QCnt, hs QHs, reads []QPend, accepts []QPend, readys []QPend, endpoint *AlPid[QMsg], early []string, lastRx int64, errCode int64, errReason string, peerCode int64, localCode int64, closeReq *QPend, closeCode int64, closeReason string, closeDgram string, closeResends int64, closeDue bool, linger int64, discard int64, announced bool, born int64, rxBytes int64, txBytes int64, validated bool, pathResps int64) QConn {
+func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid string, odcid string, cfg QuicConfig, state int64, sp0 QSpace, sp1 QSpace, sp2 QSpace, streams map[int64]Qstream, sendq []int64, newStreams []int64, flow Qflow, cc Qcong, cnt Qcnt, hs Qhs, reads []QPend, accepts []QPend, readys []QPend, endpoint *AlPid[QMsg], early []string, lastRx int64, errCode int64, errReason string, peerCode int64, localCode int64, closeReq *QPend, closeCode int64, closeReason string, closeDgram string, closeResends int64, closeDue bool, linger int64, discard int64, announced bool, born int64, rxBytes int64, txBytes int64, validated bool, pathResps int64) QConn {
 	return QConn{Client: client, Fd: fd, Ip: ip, Port: port, Dcid: dcid, Scid: scid, Odcid: odcid, Cfg: cfg, State: state, Sp0: sp0, Sp1: sp1, Sp2: sp2, Streams: streams, Sendq: sendq, NewStreams: newStreams, Flow: flow, Cc: cc, Cnt: cnt, Hs: hs, Reads: reads, Accepts: accepts, Readys: readys, Endpoint: endpoint, Early: early, LastRx: lastRx, ErrCode: errCode, ErrReason: errReason, PeerCode: peerCode, LocalCode: localCode, CloseReq: closeReq, CloseCode: closeCode, CloseReason: closeReason, CloseDgram: closeDgram, CloseResends: closeResends, CloseDue: closeDue, Linger: linger, Discard: discard, Announced: announced, Born: born, RxBytes: rxBytes, TxBytes: txBytes, Validated: validated, PathResps: pathResps}
 }
 
 // Fresh packet number space with the given keys.
 // local
 func newSpace(tx QKeys, rx QKeys) QSpace {
-	return makeQspace(0, -1, nil, 0, nil, -1, SnTip{}, nil, 0, CkTip{}, 0, "", tx, rx)
-}
-
-// Fresh stream with the given send and receive limits.
-// local
-func newStream(sid int64, txMax int64, rxMax int64) QStream {
-	return makeQstream(sid, "", 0, nil, nil, txMax, nil, CkTip{}, 0, nil, 0, -1, 0, rxMax, 0, -1, nil)
-}
-
-// Derive 32 independent bytes for purpose label from a connection seed.
-// local
-func seedBytes(seed string, label string) string {
-	return hmacSha256(seed, label)
-}
-
-// 32-byte seed from three kernel CSPRNG UUIDs.
-// local
-// !caps: !fs-ro
-func randomSeed() string {
-	return sha256(alCat(readFile("/proc/sys/kernel/random/uuid"), readFile("/proc/sys/kernel/random/uuid"), readFile("/proc/sys/kernel/random/uuid")))
+	return makeQspace(0, -1, nil, 0, nil, -1, sntip(), nil, 0, cktip(), 0, "", tx, rx)
 }
 
 // Build connection state; Initial keys come from the client's original DCID.
@@ -2034,16 +1465,6 @@ func installKeys(c QConn, i int64, tx QKeys, rx QKeys) QConn {
 	return cset(c, i, qspaceWithRx(qspaceWithTx(cspace(c, i), tx), rx))
 }
 
-// Sum the in-flight bytes of sent packets.
-// local
-func sentBytes(ps []QSent, acc int64) int64 {
-	if (ps == nil) {
-		return acc
-	} else {
-		return sentBytes(alTail(ps), alWrap((acc + qsentSize(alHead(ps)))))
-	}
-}
-
 // Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting.
 // local
 func discardSpace(c QConn, i int64) QConn {
@@ -2057,7 +1478,7 @@ func discardSpace(c QConn, i int64) QConn {
 			i,
 			qspaceWithAckPending(
 				qspaceWithPending(
-					qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), SnTip{}),
+					qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), sntip()),
 					nil,
 				),
 				nil,
@@ -2065,53 +1486,6 @@ func discardSpace(c QConn, i int64) QConn {
 		),
 		qcongWithBif(cc, imax(0, alWrap((qcongBif(cc) - freed)))),
 	)
-}
-
-// Keep at most n leading ranges.
-// local
-func takeRanges(rs []struct{ Head int64; Tail int64 }, n int64, acc []struct{ Head int64; Tail int64 }) []struct{ Head int64; Tail int64 } {
-	if ((rs == nil) || (n <= 0)) {
-		return reverse(acc)
-	} else {
-		return takeRanges(alTail(rs), alWrap((n - 1)), alCons(alHead(rs), acc))
-	}
-}
-
-// Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
-// local
-func rangesAddLoop(rs []struct{ Head int64; Tail int64 }, pn int64, prefix []struct{ Head int64; Tail int64 }) []struct{ Head int64; Tail int64 } {
-	if (rs == nil) {
-		return append(reverse(prefix), []any{alCons(pn, pn)})
-	} else {
-		hi := alHead(alHead(rs))
-		lo := alTail(alHead(rs))
-		if (pn > alWrap((hi + 1))) {
-			return append(reverse(prefix), alCons(alCons(pn, pn), rs))
-		} else if (pn == alWrap((hi + 1))) {
-			return append(reverse(prefix), alCons(alCons(pn, lo), alTail(rs)))
-		} else if (pn >= lo) {
-			return append(reverse(prefix), rs)
-		} else if (pn == alWrap((lo - 1))) {
-			rest := alTail(rs)
-			if ((!(rest == nil)) && (alHead(alHead(rest)) == alWrap((pn - 1)))) {
-				return append(reverse(prefix), alCons(alCons(hi, alTail(alHead(rest))), alTail(rest)))
-			} else {
-				return append(reverse(prefix), alCons(alCons(hi, pn), rest))
-			}
-		} else {
-			return rangesAddLoop(alTail(rs), pn, alCons(alHead(rs), prefix))
-		}
-	}
-}
-
-// Ranges after the first n (the ones take-ranges drops).
-// local
-func dropRanges(rs []struct{ Head int64; Tail int64 }, n int64) []struct{ Head int64; Tail int64 } {
-	if ((rs == nil) || (n <= 0)) {
-		return rs
-	} else {
-		return dropRanges(alTail(rs), alWrap((n - 1)))
-	}
 }
 
 // Record pn in the received ranges (keeping the 32 most recent) and raise the replay floor past every
@@ -2127,413 +1501,6 @@ func quicPnWindowDup(rs []struct{ Head int64; Tail int64 }, floor int64, pn int6
 	return ((pn < floor) || alTruthy(rangesHas(rs, pn)))
 }
 
-// True when pn was already received (duplicate suppression).
-// local
-func rangesHas(rs []struct{ Head int64; Tail int64 }, pn int64) bool {
-	if (rs == nil) {
-		return nil
-	} else if ((pn <= alHead(alHead(rs))) && (pn >= alTail(alHead(rs)))) {
-		return true
-	} else {
-		return rangesHas(alTail(rs), pn)
-	}
-}
-
-// True when pn lies in one of the acknowledged ranges.
-// local
-func inRanges(rs []struct{ Head int64; Tail int64 }, pn int64) bool {
-	return rangesHas(rs, pn)
-}
-
-// Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
-// newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
-type RxIns struct {
-	Chunks ChunkTree
-	Off int64
-	Data []string
-	Ok bool
-}
-
-func makeRxins(chunks ChunkTree, off int64, data []string, ok bool) RxIns {
-	return RxIns{Chunks: chunks, Off: off, Data: data, Ok: ok}
-}
-
-// Most out-of-order chunks buffered per stream (legitimate 1000-byte framing of a 256 KiB window
-// needs about 262).
-// local
-func streamChunkCap() int64 {
-	return 1024
-}
-
-// Most out-of-order CRYPTO chunks buffered per packet number space (a 64 KiB window of 900-byte
-// frames needs about 73).
-// local
-func cryptoChunkCap() int64 {
-	return 256
-}
-
-// Height of a chunk tree (0 when empty).
-// local
-func ckHeight(ck ChunkTree) int64 {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		h := __xar_v.H
-		_ = h
-		return h
-	}
-	return 0
-}
-
-// Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1).
-// local
-func ckCount(ck ChunkTree) int64 {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		n := __xar_v.N
-		_ = n
-		return n
-	}
-	return 0
-}
-
-// Node over two subtrees with its cached height and chunk count.
-// local
-func ckNode(l ChunkTree, k int64, v string, r ChunkTree) ChunkTree {
-	return CkNode{L: l, K: k, V: v, R: r, H: alWrap((1 + imax(ckHeight(l), ckHeight(r)))), N: alWrap((1 + alWrap((ckCount(l) + ckCount(r)))))}
-}
-
-// Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
-// local
-func ckBalance(l ChunkTree, k int64, v string, r ChunkTree) ChunkTree {
-	hl := ckHeight(l)
-	hr := ckHeight(r)
-	if (hl > alWrap((hr + 1))) {
-		__xar_m := l
-		if __xar_v, ok := __xar_m.(CkNode); ok {
-			ll := __xar_v.L
-			_ = ll
-			lk := __xar_v.K
-			_ = lk
-			lv := __xar_v.V
-			_ = lv
-			lr := __xar_v.R
-			_ = lr
-			if (ckHeight(ll) >= ckHeight(lr)) {
-				return ckNode(ll, lk, lv, ckNode(lr, k, v, r))
-			} else {
-				__xar_m_2 := lr
-				if __xar_v_2, ok := __xar_m_2.(CkNode); ok {
-					ml := __xar_v_2.L
-					_ = ml
-					mk := __xar_v_2.K
-					_ = mk
-					mv := __xar_v_2.V
-					_ = mv
-					mr := __xar_v_2.R
-					_ = mr
-					return ckNode(ckNode(ll, lk, lv, ml), mk, mv, ckNode(mr, k, v, r))
-				}
-				return ckNode(l, k, v, r)
-			}
-		}
-		return ckNode(l, k, v, r)
-	} else if (hr > alWrap((hl + 1))) {
-		__xar_m := r
-		if __xar_v, ok := __xar_m.(CkNode); ok {
-			rl := __xar_v.L
-			_ = rl
-			rk := __xar_v.K
-			_ = rk
-			rv := __xar_v.V
-			_ = rv
-			rr := __xar_v.R
-			_ = rr
-			if (ckHeight(rr) >= ckHeight(rl)) {
-				return ckNode(ckNode(l, k, v, rl), rk, rv, rr)
-			} else {
-				__xar_m_2 := rl
-				if __xar_v_2, ok := __xar_m_2.(CkNode); ok {
-					ml := __xar_v_2.L
-					_ = ml
-					mk := __xar_v_2.K
-					_ = mk
-					mv := __xar_v_2.V
-					_ = mv
-					mr := __xar_v_2.R
-					_ = mr
-					return ckNode(ckNode(l, k, v, ml), mk, mv, ckNode(mr, rk, rv, rr))
-				}
-				return ckNode(l, k, v, r)
-			}
-		}
-		return ckNode(l, k, v, r)
-	} else {
-		return ckNode(l, k, v, r)
-	}
-}
-
-// Insert the chunk v starting at k (replacing a chunk with an equal start).
-// local
-func ckPut(ck ChunkTree, k int64, v string) ChunkTree {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		l := __xar_v.L
-		_ = l
-		k0 := __xar_v.K
-		_ = k0
-		v0 := __xar_v.V
-		_ = v0
-		r := __xar_v.R
-		_ = r
-		if (k < k0) {
-			return ckBalance(ckPut(l, k, v), k0, v0, r)
-		} else if (k > k0) {
-			return ckBalance(l, k0, v0, ckPut(r, k, v))
-		} else {
-			return ckNode(l, k, v, r)
-		}
-	}
-	return ckNode(CkTip{}, k, v, CkTip{})
-}
-
-// Lowest chunk as (start . data), or nil when the tree is empty.
-// local
-func ckMin(ck ChunkTree) *struct{ Head int64; Tail string } {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		l := __xar_v.L
-		_ = l
-		k := __xar_v.K
-		_ = k
-		v := __xar_v.V
-		_ = v
-		if (ckCount(l) == 0) {
-			return alCons(k, v)
-		} else {
-			return ckMin(l)
-		}
-	}
-	return nil
-}
-
-// Tree without its lowest chunk.
-// local
-func ckDropMin(ck ChunkTree) ChunkTree {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		l := __xar_v.L
-		_ = l
-		k := __xar_v.K
-		_ = k
-		v := __xar_v.V
-		_ = v
-		r := __xar_v.R
-		_ = r
-		if (ckCount(l) == 0) {
-			return r
-		} else {
-			return ckBalance(ckDropMin(l), k, v, r)
-		}
-	}
-	return ck
-}
-
-// Chunk with the greatest start at or below x as (start . data), else best.
-// local
-func ckFloor(ck ChunkTree, x int64, best *struct{ Head int64; Tail string }) *struct{ Head int64; Tail string } {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		l := __xar_v.L
-		_ = l
-		k := __xar_v.K
-		_ = k
-		v := __xar_v.V
-		_ = v
-		r := __xar_v.R
-		_ = r
-		if (k == x) {
-			return alCons(k, v)
-		} else if (k < x) {
-			return ckFloor(r, x, alCons(k, v))
-		} else {
-			return ckFloor(l, x, best)
-		}
-	}
-	return best
-}
-
-// Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc.
-// local
-func ckRange(ck ChunkTree, lo int64, hi int64, acc []struct{ Head int64; Tail string }) []struct{ Head int64; Tail string } {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		l := __xar_v.L
-		_ = l
-		k := __xar_v.K
-		_ = k
-		v := __xar_v.V
-		_ = v
-		r := __xar_v.R
-		_ = r
-		acc1 := func() any { if (alWrap((k + 1)) < hi) { return ckRange(r, lo, hi, acc) }; return acc }()
-		acc2 := func() any { if ((k >= lo) && (k < hi)) { return alCons(alCons(k, v), acc1) }; return acc1 }()
-		if (k > lo) {
-			return ckRange(l, lo, hi, acc2)
-		} else {
-			return acc2
-		}
-	}
-	return acc
-}
-
-// Total bytes buffered in a chunk tree.
-// local
-func ckBytes(ck ChunkTree) int64 {
-	__xar_m := ck
-	if __xar_v, ok := __xar_m.(CkNode); ok {
-		l := __xar_v.L
-		_ = l
-		v := __xar_v.V
-		_ = v
-		r := __xar_v.R
-		_ = r
-		return alWrap((alLen(v) + alWrap((ckBytes(l) + ckBytes(r)))))
-	}
-	return 0
-}
-
-// Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
-// uncovered from a onward, prepended to acc.
-// local
-func gapPieces(d string, off int64, end int64, a int64, cs []struct{ Head int64; Tail string }, acc []struct{ Head int64; Tail string }) []struct{ Head int64; Tail string } {
-	if (cs == nil) {
-		if (a < end) {
-			return alCons(alCons(a, alSub(d, alWrap((a - off)), alWrap((end - off)))), acc)
-		} else {
-			return acc
-		}
-	} else {
-		k := alHead(alHead(cs))
-		acc1 := func() any { if (a < k) { return alCons(alCons(a, alSub(d, alWrap((a - off)), alWrap((k - off)))), acc) }; return acc }()
-		return gapPieces(d, off, end, imax(a, alWrap((k + alLen(alTail(alHead(cs)))))), alTail(cs), acc1)
-	}
-}
-
-// Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
-// chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
-// local
-func uncoveredPieces(ck ChunkTree, off int64, d string) []struct{ Head int64; Tail string } {
-	end := alWrap((off + alLen(d)))
-	p := ckFloor(ck, off, nil)
-	a := func() any { if (p == nil) { return off }; return imax(off, alWrap((alHead(p) + alLen(alTail(p))))) }()
-	return gapPieces(d, off, end, a, ckRange(ck, alWrap((off + 1)), end, nil), nil)
-}
-
-// Store disjoint pieces in the chunk tree.
-// local
-func putPieces(ck ChunkTree, ps []struct{ Head int64; Tail string }) ChunkTree {
-	if (ps == nil) {
-		return ck
-	} else {
-		return putPieces(ckPut(ck, alHead(alHead(ps)), alTail(alHead(ps))), alTail(ps))
-	}
-}
-
-// Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
-// (chunks . tail) where tail is the part of the one chunk that may straddle end.
-// local
-func absorb(ck ChunkTree, end int64, tail string) struct{ Head ChunkTree; Tail string } {
-	m := ckMin(ck)
-	if (m == nil) {
-		return alCons(ck, tail)
-	} else {
-		k := alHead(m)
-		x := alTail(m)
-		if (k >= end) {
-			return alCons(ck, tail)
-		} else {
-			return absorb(
-				ckDropMin(ck),
-				end,
-				func() any { if (alWrap((k + alLen(x))) > end) { return alSub(x, alWrap((end - k)), alLen(x)) }; return tail }(),
-			)
-		}
-	}
-}
-
-// Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo).
-// local
-func reasmDrain(ck ChunkTree, rxo int64, acc []string) RxIns {
-	m := ckMin(ck)
-	if (m == nil) {
-		return makeRxins(ck, rxo, reverse(acc), true)
-	} else if (!(alHead(m) == rxo)) {
-		return makeRxins(ck, rxo, reverse(acc), true)
-	} else {
-		return reasmDrain(ckDropMin(ck), alWrap((rxo + alLen(alTail(m)))), alCons(alTail(m), acc))
-	}
-}
-
-// Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
-// trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-// held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-// buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-// included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
-// local
-func reasmInsert(chunks ChunkTree, rxo int64, off int64, d string, cap_2 int64) RxIns {
-	end := alWrap((off + alLen(d)))
-	if ((alLen(d) == 0) || (end <= rxo)) {
-		return makeRxins(chunks, rxo, nil, true)
-	} else if (off <= rxo) {
-		head := alSub(d, alWrap((rxo - off)), alLen(d))
-		ab := absorb(chunks, end, "")
-		first := func() any { if (alLen(alTail(ab)) == 0) { return []any{head} }; return []any{alTail(ab), head} }()
-		return reasmDrain(alHead(ab), alWrap((end + alLen(alTail(ab)))), first)
-	} else {
-		ps := uncoveredPieces(chunks, off, d)
-		if (ps == nil) {
-			return makeRxins(chunks, rxo, nil, true)
-		} else if (alWrap((ckCount(chunks) + alLen(ps))) > cap_2) {
-			return makeRxins(chunks, rxo, nil, nil)
-		} else {
-			return makeRxins(putPieces(chunks, ps), rxo, nil, true)
-		}
-	}
-}
-
-// Total length of byte chunks.
-// local
-func chunksLen(xs []string, acc int64) int64 {
-	if (xs == nil) {
-		return acc
-	} else {
-		return chunksLen(alTail(xs), alWrap((acc + alLen(alHead(xs)))))
-	}
-}
-
-// Prepend xs onto acc in reverse (pushes in-order chunks onto a reversed queue).
-// local
-func revOnto(xs []string, acc []string) []string {
-	if (xs == nil) {
-		return acc
-	} else {
-		return revOnto(alTail(xs), alCons(alHead(xs), acc))
-	}
-}
-
-// Encode one integer transport parameter.
-// local
-func tpInt(id int64, v int64) string {
-	e := vlq(v)
-	return alCat(vlq(id), vlq(alLen(e)), e)
-}
-
-// Encode one byte-string transport parameter.
-// local
-func tpBytes(id int64, b string) string {
-	return alCat(vlq(id), vlq(alLen(b)), b)
-}
-
 // Our transport parameters (the server also echoes original_destination_connection_id).
 // local
 func encodeTp(c QConn) string {
@@ -2543,156 +1510,15 @@ func encodeTp(c QConn) string {
 	return alCat(func() any { if alTruthy(qconnClient(c)) { return "" }; return tpBytes(0, qconnOdcid(c)) }(), tpInt(1, quicconfigIdleMs(cfg)), tpInt(3, 1452), tpInt(4, quicconfigMaxData(cfg)), tpInt(5, msd), tpInt(6, msd), tpInt(7, msd), tpInt(8, ms), tpInt(9, ms), tpInt(11, 5), tpBytes(15, qconnScid(c)))
 }
 
-// Decode transport parameters into id -> raw value, rejecting duplicates and truncation.
-// local
-func decodeTp(s string, off int64, acc map[int64]string) *map[int64]string {
-	if (off >= alLen(s)) {
-		return acc
-	} else if (!(alTruthy(vlqOk(s, off, alLen(s))))) {
-		return nil
-	} else {
-		id := vlqAt(s, off)
-		rs := decLenbytes(s, alWrap((off + vlqSizeAt(s, off))), alLen(s))
-		if ((rs == nil) || alHas(acc, id)) {
-			return nil
-		} else {
-			return decodeTp(s, alTail(rs), alPut(acc, id, alHead(rs)))
-		}
-	}
-}
-
-// Integer transport parameter id, dflt when absent, or -1 when malformed.
-// local
-func tpGet(m map[int64]string, id int64, dflt int64) int64 {
-	if (!(alHas(m, id))) {
-		return dflt
-	} else {
-		raw := alGet(m, id)
-		r := quicVlqDecode(raw, 0)
-		if ((!(r == nil)) && (alTail(r) == alLen(raw))) {
-			return alHead(r)
-		} else {
-			return -1
-		}
-	}
-}
-
-// Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
-// absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
-// local
-func tpStreamCount(m map[int64]string, id int64, dflt int64) int64 {
-	if (!(alHas(m, id))) {
-		return dflt
-	} else {
-		raw := alGet(m, id)
-		r := streamCountAt(raw, 0, alLen(raw))
-		if ((!(r == nil)) && (alTail(r) == alLen(raw))) {
-			return imin(alHead(r), maxStreamCount())
-		} else {
-			return -1
-		}
-	}
-}
-
-// Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
-// not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
+// Apply and authenticate the peer's transport parameters, failing the connection on any violation.
 // local
 func applyPeerTp(c QConn, m map[int64]string) QConn {
-	fl := qconnFlow(c)
-	idle := tpGet(m, 1, 0)
-	udp := tpGet(m, 3, 65527)
-	md := tpGet(m, 4, 0)
-	bl := tpGet(m, 5, 0)
-	br := tpGet(m, 6, 0)
-	uni := tpGet(m, 7, 0)
-	mb := tpStreamCount(m, 8, 0)
-	mu := tpStreamCount(m, 9, 0)
-	ade := tpGet(m, 10, 3)
-	mad := tpGet(m, 11, 25)
-	acl := tpGet(m, 14, 2)
-	migBad := (alHas(m, 12) && (!(alLen(alGet(m, 12)) == 0)))
-	cidOk := (alHas(m, 15) && alEqual(alGet(m, 15), qconnDcid(c)))
-	odcidOk := ((!alTruthy(qconnClient(c))) || (alHas(m, 0) && alEqual(alGet(m, 0), qconnOdcid(c))))
-	roleOk := func() any { if alTruthy(qconnClient(c)) { return (!(alHas(m, 16))) }; return (!(alHas(m, 0) || alHas(m, 2) || alHas(m, 13) || alHas(m, 16))) }()
-	bad := alOr(
-		migBad,
-		func() any {
-			return ((idle < 0) ||
-				(udp < 1200) ||
-				(md < 0) ||
-				(bl < 0) ||
-				(br < 0) ||
-				(uni < 0) ||
-				(mb < 0) ||
-				(mu < 0) ||
-				(ade < 0) ||
-				(ade > 20) ||
-				(mad < 0) ||
-				(mad >= 16384) ||
-				(acl < 2))
-		},
-	)
-	if (alTruthy(bad) || (!alTruthy(cidOk)) || (!alTruthy(odcidOk)) || (!alTruthy(roleOk))) {
+	fl := peerTpFlow(m, qconnFlow(c), qconnClient(c), qconnDcid(c), qconnOdcid(c))
+	if (fl == nil) {
 		return fail(c, 8, "transport parameter error")
 	} else {
-		return qconnWithFlow(
-			c,
-			qflowWithPeerMaxUni(
-				qflowWithPeerMaxBidi(
-					qflowWithPeerSdUni(
-						qflowWithPeerSdBr(qflowWithPeerSdBl(qflowWithPeerMaxData(fl, md), bl), br),
-						uni,
-					),
-					mb,
-				),
-				mu,
-			),
-		)
+		return qconnWithFlow(c, fl)
 	}
-}
-
-// Frame one handshake message as type, 24-bit length and body.
-// local
-func hsWrap(mt int64, body string) string {
-	return alCat(b1(mt), be24(alLen(body)), body)
-}
-
-// TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
-// local
-func hsSecrets(shared string, th string) []string {
-	z := zeros(32)
-	early := tls.hkdfExtract(z, z)
-	hs := tls.hkdfExtract(tls.deriveSecret(early, "derived", ""), shared)
-	return []any{
-		hs,
-		tls.hkdfExpandLabel(hs, "c hs traffic", th, 32),
-		tls.hkdfExpandLabel(hs, "s hs traffic", th, 32),
-	}
-}
-
-// TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
-// local
-func apSecrets(hs string, th string) struct{ Head string; Tail string } {
-	master := tls.hkdfExtract(tls.deriveSecret(hs, "derived", ""), zeros(32))
-	return alCons(tls.hkdfExpandLabel(master, "c ap traffic", th, 32), tls.hkdfExpandLabel(master, "s ap traffic", th, 32))
-}
-
-// Finished verify_data: HMAC of the transcript hash under the finished key of base.
-// local
-func finishedMac(base string, th string) string {
-	return hmacSha256(tls.hkdfExpandLabel(base, "finished", "", 32), th)
-}
-
-// TLS 1.3 CertificateVerify signed content for the server.
-// local
-func cvContent(th string) string {
-	return alCat(repLoop(64, " ", nil), "TLS 1.3, server CertificateVerify", b1(0), th)
-}
-
-// Encode ALPN as a one-byte length prefix and the protocol name.
-// local
-func alpnBytes(alpn string) string {
-	return alCat(b1(alLen(alpn)), alpn)
 }
 
 // Start the client handshake by queueing the ClientHello in the Initial space.
@@ -2827,7 +1653,7 @@ func srvOnCh(c QConn, body string, raw string) QConn {
 // CertificateVerify and Finished with handshake and 1-RTT keys. A connection that already failed
 // (rejected transport parameters) is returned untouched so its close goes out in the Initial space.
 // local
-func srvFlight(c0 QConn, hs QHs, shared string, alpn string, raw string) QConn {
+func srvFlight(c0 QConn, hs Qhs, shared string, alpn string, raw string) QConn {
 	if alTruthy(connDone(c0)) {
 		return c0
 	} else {
@@ -2940,324 +1766,6 @@ func onCrypto(c QConn, i int64, off int64, d string) QConn {
 	}
 }
 
-// Height of a sent-packet tree (0 when empty).
-// local
-func snHeight(st SentTree) int64 {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		h := __xar_v.H
-		_ = h
-		return h
-	}
-	return 0
-}
-
-// Number of in-flight packets in a sent-packet tree, cached in every node.
-// local
-func snCount(st SentTree) int64 {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		n := __xar_v.N
-		_ = n
-		return n
-	}
-	return 0
-}
-
-// Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value.
-// local
-func snTmax(st SentTree) int64 {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		tm := __xar_v.Tmax
-		_ = tm
-		return tm
-	}
-	return -1
-}
-
-// Node over two subtrees with its cached height, packet count and latest send time.
-// local
-func snNode(l SentTree, p QSent, r SentTree) SentTree {
-	return SnNode{L: l, P: p, R: r, H: alWrap((1 + imax(snHeight(l), snHeight(r)))), N: alWrap((1 + alWrap((snCount(l) + snCount(r))))), Tmax: imax(qsentTime(p), imax(snTmax(l), snTmax(r)))}
-}
-
-// Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
-// local
-func snBalance(l SentTree, p QSent, r SentTree) SentTree {
-	hl := snHeight(l)
-	hr := snHeight(r)
-	if (hl > alWrap((hr + 1))) {
-		__xar_m := l
-		if __xar_v, ok := __xar_m.(SnNode); ok {
-			ll := __xar_v.L
-			_ = ll
-			lp := __xar_v.P
-			_ = lp
-			lr := __xar_v.R
-			_ = lr
-			if (snHeight(ll) >= snHeight(lr)) {
-				return snNode(ll, lp, snNode(lr, p, r))
-			} else {
-				__xar_m_2 := lr
-				if __xar_v_2, ok := __xar_m_2.(SnNode); ok {
-					ml := __xar_v_2.L
-					_ = ml
-					mp := __xar_v_2.P
-					_ = mp
-					mr := __xar_v_2.R
-					_ = mr
-					return snNode(snNode(ll, lp, ml), mp, snNode(mr, p, r))
-				}
-				return snNode(l, p, r)
-			}
-		}
-		return snNode(l, p, r)
-	} else if (hr > alWrap((hl + 1))) {
-		__xar_m := r
-		if __xar_v, ok := __xar_m.(SnNode); ok {
-			rl := __xar_v.L
-			_ = rl
-			rp := __xar_v.P
-			_ = rp
-			rr := __xar_v.R
-			_ = rr
-			if (snHeight(rr) >= snHeight(rl)) {
-				return snNode(snNode(l, p, rl), rp, rr)
-			} else {
-				__xar_m_2 := rl
-				if __xar_v_2, ok := __xar_m_2.(SnNode); ok {
-					ml := __xar_v_2.L
-					_ = ml
-					mp := __xar_v_2.P
-					_ = mp
-					mr := __xar_v_2.R
-					_ = mr
-					return snNode(snNode(l, p, ml), mp, snNode(mr, rp, rr))
-				}
-				return snNode(l, p, r)
-			}
-		}
-		return snNode(l, p, r)
-	} else {
-		return snNode(l, p, r)
-	}
-}
-
-// Insert packet p (replacing an entry with the same packet number).
-// local
-func snPut(st SentTree, p QSent) SentTree {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		l := __xar_v.L
-		_ = l
-		q := __xar_v.P
-		_ = q
-		r := __xar_v.R
-		_ = r
-		if (qsentPn(p) < qsentPn(q)) {
-			return snBalance(snPut(l, p), q, r)
-		} else if (qsentPn(p) > qsentPn(q)) {
-			return snBalance(l, q, snPut(r, p))
-		} else {
-			return snNode(l, p, r)
-		}
-	}
-	return snNode(SnTip{}, p, SnTip{})
-}
-
-// In-flight packet pn, or nil.
-// local
-func snGet(st SentTree, pn int64) *QSent {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		l := __xar_v.L
-		_ = l
-		q := __xar_v.P
-		_ = q
-		r := __xar_v.R
-		_ = r
-		if (pn < qsentPn(q)) {
-			return snGet(l, pn)
-		} else if (pn > qsentPn(q)) {
-			return snGet(r, pn)
-		} else {
-			return q
-		}
-	}
-	return nil
-}
-
-// Oldest (lowest numbered) in-flight packet, or nil when the tree is empty.
-// local
-func snMin(st SentTree) *QSent {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		l := __xar_v.L
-		_ = l
-		q := __xar_v.P
-		_ = q
-		if (snCount(l) == 0) {
-			return q
-		} else {
-			return snMin(l)
-		}
-	}
-	return nil
-}
-
-// Tree without its lowest numbered packet.
-// local
-func snDropMin(st SentTree) SentTree {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		l := __xar_v.L
-		_ = l
-		q := __xar_v.P
-		_ = q
-		r := __xar_v.R
-		_ = r
-		if (snCount(l) == 0) {
-			return r
-		} else {
-			return snBalance(snDropMin(l), q, r)
-		}
-	}
-	return st
-}
-
-// Tree without packet pn (unchanged when pn is not in flight).
-// local
-func snDel(st SentTree, pn int64) SentTree {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		l := __xar_v.L
-		_ = l
-		q := __xar_v.P
-		_ = q
-		r := __xar_v.R
-		_ = r
-		if (pn < qsentPn(q)) {
-			return snBalance(snDel(l, pn), q, r)
-		} else if (pn > qsentPn(q)) {
-			return snBalance(l, q, snDel(r, pn))
-		} else {
-			m := snMin(r)
-			if (m == nil) {
-				return l
-			} else {
-				return snBalance(l, m, snDropMin(r))
-			}
-		}
-	}
-	return st
-}
-
-// Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
-// packets returned.
-// local
-func snRangeDesc(st SentTree, lo int64, hi int64, acc []QSent) []QSent {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		l := __xar_v.L
-		_ = l
-		q := __xar_v.P
-		_ = q
-		r := __xar_v.R
-		_ = r
-		k := qsentPn(q)
-		acc1 := func() any { if (k > lo) { return snRangeDesc(l, lo, hi, acc) }; return acc }()
-		acc2 := func() any { if ((k >= lo) && (k <= hi)) { return alCons(q, acc1) }; return acc1 }()
-		if (k < hi) {
-			return snRangeDesc(r, lo, hi, acc2)
-		} else {
-			return acc2
-		}
-	}
-	return acc
-}
-
-// Every in-flight packet in descending packet number order, prepended to acc.
-// local
-func snAll(st SentTree, acc []QSent) []QSent {
-	__xar_m := st
-	if __xar_v, ok := __xar_m.(SnNode); ok {
-		l := __xar_v.L
-		_ = l
-		q := __xar_v.P
-		_ = q
-		r := __xar_v.R
-		_ = r
-		return snAll(r, alCons(q, snAll(l, acc)))
-	}
-	return acc
-}
-
-// Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
-// local
-func lossDelay(c QConn) int64 {
-	cc := qconnCc(c)
-	return imax(1000000, alWrap(alDiv(alWrap((9 * imax(qcongSrtt(cc), qcongLatest(cc)))), 8)))
-}
-
-// Probe timeout period for space i, before exponential backoff.
-// local
-func ptoPeriod(c QConn, i int64) int64 {
-	cc := qconnCc(c)
-	return alWrap((qcongSrtt(cc) + alWrap((imax(alWrap((4 * qcongRttvar(cc))), 1000000) + func() any { if (i == 2) { return 5000000 }; return 0 }()))))
-}
-
-// Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
-// local
-func rttUpdate(c QConn, sample int64) QConn {
-	cc := qconnCc(c)
-	s := imax(sample, 1000)
-	return qconnWithCc(
-		c,
-		func() any {
-			if (qcongLatest(cc) == 0) {
-				return qcongWithLatest(qcongWithRttvar(qcongWithSrtt(cc, s), alWrap(alDiv(s, 2))), s)
-			} else {
-				var_ := alWrap((alWrap(alDiv(alWrap((3 * qcongRttvar(cc))), 4)) + alWrap(alDiv(imax(alWrap((qcongSrtt(cc) - s)), alWrap((s - qcongSrtt(cc)))), 4))))
-				return qcongWithLatest(
-					qcongWithRttvar(
-						qcongWithSrtt(cc, alWrap((alWrap(alDiv(alWrap((7 * qcongSrtt(cc))), 8)) + alWrap(alDiv(s, 8))))),
-						var_,
-					),
-					s,
-				)
-			}
-		}(),
-	)
-}
-
-// NewReno growth for one acknowledged packet: slow start below ssthresh, else congestion avoidance.
-// local
-func ccOnAck(cc QCong, p QSent) QCong {
-	bif := qcongWithBif(cc, imax(0, alWrap((qcongBif(cc) - qsentSize(p)))))
-	if (qsentTime(p) <= qcongRecovery(cc)) {
-		return bif
-	} else if (qcongCwnd(cc) < qcongSsthresh(cc)) {
-		return qcongWithCwnd(bif, alWrap((qcongCwnd(cc) + qsentSize(p))))
-	} else {
-		return qcongWithCwnd(
-			bif,
-			alWrap((qcongCwnd(cc) + imax(1, alWrap(alDiv(alWrap((1200 * qsentSize(p))), qcongCwnd(cc)))))),
-		)
-	}
-}
-
-// NewReno congestion event: halve the window once per recovery period.
-// local
-func ccOnLoss(cc QCong, sentTime int64, now int64) QCong {
-	if (sentTime <= qcongRecovery(cc)) {
-		return cc
-	} else {
-		half := imax(2400, alWrap(alDiv(qcongCwnd(cc), 2)))
-		return qcongWithCwnd(qcongWithSsthresh(qcongWithRecovery(cc, now), half), half)
-	}
-}
-
 // Keep only frames worth retransmitting (ACK, PADDING, CLOSE and PATH_RESPONSE are regenerated).
 // local
 func retxFrames(fs []QFrame, acc []QFrame) []QFrame {
@@ -3305,7 +1813,7 @@ func liveFrames(c QConn, fs []QFrame, acc []QFrame) []QFrame {
 
 // Requeue the retransmittable frames of a lost packet ahead of other queued frames in space i.
 // local
-func requeue(c QConn, i int64, p QSent) QConn {
+func requeue(c QConn, i int64, p Qsent[QFrame]) QConn {
 	fs := liveFrames(c, retxFrames(qsentFrames(p), nil), nil)
 	sp := cspace(c, i)
 	cnt := qconnCnt(c)
@@ -3317,7 +1825,7 @@ func requeue(c QConn, i int64, p QSent) QConn {
 
 // Process each newly acknowledged packet of space i, in descending packet number order.
 // local
-func ackEach(c QConn, i int64, ps []QSent) QConn {
+func ackEach(c QConn, i int64, ps []Qsent[QFrame]) QConn {
 	if (ps == nil) {
 		return c
 	} else {
@@ -3328,91 +1836,9 @@ func ackEach(c QConn, i int64, ps []QSent) QConn {
 	}
 }
 
-// True when every range of rs is non-empty and lies strictly below the range before it, as in every
-// decoded ACK frame, so no packet number falls in two ranges.
-// local
-func rangesDescending(rs []struct{ Head int64; Tail int64 }) bool {
-	if (rs == nil) {
-		return true
-	} else {
-		return rangesDescLoop(alTail(rs), alHead(rs))
-	}
-}
-
-// ranges-descending step: prev is the range before rs.
-// local
-func rangesDescLoop(rs []struct{ Head int64; Tail int64 }, prev struct{ Head int64; Tail int64 }) bool {
-	if (alTail(prev) > alHead(prev)) {
-		return nil
-	} else if (rs == nil) {
-		return true
-	} else if (alHead(alHead(rs)) >= alTail(prev)) {
-		return nil
-	} else {
-		return rangesDescLoop(alTail(rs), alHead(rs))
-	}
-}
-
-// In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order).
-// local
-func ackedScan(ps []QSent, rs []struct{ Head int64; Tail int64 }, acc []QSent) []QSent {
-	if (ps == nil) {
-		return acc
-	} else {
-		return ackedScan(
-			alTail(ps),
-			rs,
-			func() any { if alTruthy(inRanges(rs, qsentPn(alHead(ps)))) { return alCons(alHead(ps), acc) }; return acc }(),
-		)
-	}
-}
-
-// In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order.
-// local
-func ackedRangesLoop(sent SentTree, rs []struct{ Head int64; Tail int64 }, acc []QSent) []QSent {
-	if (rs == nil) {
-		return acc
-	} else {
-		return ackedRangesLoop(
-			sent,
-			alTail(rs),
-			snRangeDesc(sent, alTail(alHead(rs)), alHead(alHead(rs)), acc),
-		)
-	}
-}
-
-// In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
-// and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
-// over every packet in flight; any other range list (built only by local callers) is scanned in full.
-// local
-func ackedPackets(sent SentTree, rs []struct{ Head int64; Tail int64 }) []QSent {
-	if alTruthy(rangesDescending(rs)) {
-		return ackedRangesLoop(sent, reverse(rs), nil)
-	} else {
-		return ackedScan(reverse(snAll(sent, nil)), rs, nil)
-	}
-}
-
-// Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
-// the same order.
-// local
-func lostPackets(ps []QSent, la int64, cutoff int64, acc []QSent) []QSent {
-	if (ps == nil) {
-		return reverse(acc)
-	} else {
-		p := alHead(ps)
-		return lostPackets(
-			alTail(ps),
-			la,
-			cutoff,
-			func() any { if ((alWrap((la - qsentPn(p))) >= 3) || (qsentTime(p) <= cutoff)) { return alCons(p, acc) }; return acc }(),
-		)
-	}
-}
-
 // Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
 // local
-func declareLost(c QConn, i int64, ps []QSent, latest int64, now int64) QConn {
+func declareLost(c QConn, i int64, ps []Qsent[QFrame], latest int64, now int64) QConn {
 	if (ps == nil) {
 		return qconnWithCc(c, ccOnLoss(qconnCc(c), latest, now))
 	} else {
@@ -3432,8 +1858,10 @@ func declareLost(c QConn, i int64, ps []QSent, latest int64, now int64) QConn {
 // In-flight packets of space i numbered below its largest acknowledged packet, descending: the only
 // candidates for loss and time-threshold deadlines.
 // local
-func belowLargestAcked(sp QSpace) []QSent {
-	return snRangeDesc(qspaceSent(sp), -1, alWrap((qspaceLargestAcked(sp) - 1)), nil)
+func belowLargestAcked(sp QSpace) []any {
+	result := snRangeDesc(qspaceSent(sp), -1, alWrap((qspaceLargestAcked(sp) - 1)), nil)
+	alAssert(alTruthy(qsent(qframe)), "ensures")
+	return result
 }
 
 // Run packet- and time-threshold loss detection on space i.
@@ -3444,7 +1872,7 @@ func detectLoss(c QConn, i int64, now int64) QConn {
 	if (la < 0) {
 		return c
 	} else {
-		lost := lostPackets(belowLargestAcked(sp), la, alWrap((now - lossDelay(c))), nil)
+		lost := lostPackets(belowLargestAcked(sp), la, alWrap((now - lossDelay(qconnCc(c)))), nil)
 		if (lost == nil) {
 			return c
 		} else {
@@ -3478,7 +1906,7 @@ func onAckNe(c QConn, i int64, rs []struct{ Head int64; Tail int64 }, now int64)
 		} else {
 			c1 := ackEach(c, i, acked)
 			lp := snGet(sent, largest)
-			c2 := func() any { if (lp == nil) { return c1 }; return rttUpdate(c1, alWrap((now - qsentTime(lp)))) }()
+			c2 := func() any { if (lp == nil) { return c1 }; return qconnWithCc(c1, rttUpdate(qconnCc(c1), alWrap((now - qsentTime(lp))))) }()
 			sp2 := cspace(c2, i)
 			c3 := cset(c2, i, qspaceWithLargestAcked(sp2, imax(largest, qspaceLargestAcked(sp2))))
 			c4 := qconnWithCc(c3, qcongWithPtoCount(qconnCc(c3), 0))
@@ -3487,25 +1915,10 @@ func onAckNe(c QConn, i int64, rs []struct{ Head int64; Tail int64 }, now int64)
 	}
 }
 
-// Earliest non-negative deadline of ps (send time plus delay), else best.
-// local
-func lossDeadlineLoop(ps []QSent, delay int64, best int64) int64 {
-	if (ps == nil) {
-		return best
-	} else {
-		dl := alWrap((qsentTime(alHead(ps)) + delay))
-		return lossDeadlineLoop(
-			alTail(ps),
-			delay,
-			func() any { if ((dl >= 0) && ((best < 0) || (dl < best))) { return dl }; return best }(),
-		)
-	}
-}
-
 // Earliest time-threshold loss deadline for space i, or -1.
 // local
 func lossDeadline(c QConn, i int64) int64 {
-	return lossDeadlineLoop(belowLargestAcked(cspace(c, i)), lossDelay(c), -1)
+	return lossDeadlineLoop(belowLargestAcked(cspace(c, i)), lossDelay(qconnCc(c)), -1)
 }
 
 // PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
@@ -3516,21 +1929,7 @@ func ptoDeadline(c QConn, i int64) int64 {
 	if ((ls < 0) || (!alTruthy(keysOk(qspaceTx(sp))))) {
 		return -1
 	} else {
-		return alWrap((ls + alWrap((ptoPeriod(c, i) * alWrap(alShl(1, imin(10, qcongPtoCount(qconnCc(c)))))))))
-	}
-}
-
-// Minimum of two deadlines where -1 means none.
-// local
-func dlMin(a int64, b int64) int64 {
-	if (a < 0) {
-		return b
-	} else if (b < 0) {
-		return a
-	} else if (a < b) {
-		return a
-	} else {
-		return b
+		return alWrap((ls + alWrap((ptoPeriod(qconnCc(c), i) * alWrap(alShl(1, imin(10, qcongPtoCount(qconnCc(c)))))))))
 	}
 }
 
@@ -3568,15 +1967,9 @@ func localSid(c QConn, sid int64) bool {
 	return ((sid & 1) == func() any { if alTruthy(qconnClient(c)) { return 0 }; return 1 }())
 }
 
-// True for unidirectional stream ids.
-// local
-func uniSid(sid int64) bool {
-	return ((sid & 2) == 2)
-}
-
 // Replace stream sid.
 // local
-func putStream(c QConn, st QStream) QConn {
+func putStream(c QConn, st Qstream) QConn {
 	return qconnWithStreams(c, alPut(qconnStreams(c), qstreamId(st), st))
 }
 
@@ -3588,14 +1981,6 @@ func enqueueSend(c QConn, sid int64) QConn {
 	} else {
 		return qconnWithSendq(c, append(qconnSendq(c), []any{sid}))
 	}
-}
-
-// True when a stream has bytes or a FIN waiting to be sent.
-// local
-func streamSendable(st QStream) bool {
-	return ((!alTruthy(qstreamTxReset(st))) &&
-		((alLen(qstreamTxBuf(st)) > 0) ||
-			(alTruthy(qstreamTxFin(st)) && (!alTruthy(qstreamTxFinSent(st))))))
 }
 
 // Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
@@ -3679,19 +2064,6 @@ func maybeGc(c QConn, sid int64) QConn {
 	}
 }
 
-// Remove sid from a pending accept queue, so a collected stream never stays queued and the queue
-// stays bounded by the live stream map (itself bounded by MAX_STREAMS).
-// local
-func dropSid(xs []int64, sid int64, acc []int64) []int64 {
-	if (xs == nil) {
-		return reverse(acc)
-	} else if (alHead(xs) == sid) {
-		return dropSid(alTail(xs), sid, acc)
-	} else {
-		return dropSid(alTail(xs), sid, alCons(alHead(xs), acc))
-	}
-}
-
 // Count a closed peer stream and raise MAX_STREAMS when half the window has been used.
 // local
 func creditStreams(c QConn, uni bool) QConn {
@@ -3740,8 +2112,8 @@ func streamRx(c QConn, sid int64, off int64, d string, fin bool) QConn {
 	} else if (alTruthy(fin) && (end < high)) {
 		return fail(c, 6, "final size below received data")
 	} else {
-		rxd := alWrap((qflowRxData(fl) + imax(0, alWrap((end - high)))))
-		if (rxd > qflowRxMaxData(fl)) {
+		delta := imax(0, alWrap((end - high)))
+		if (delta > alWrap((qflowRxMaxData(fl) - qflowRxData(fl)))) {
 			return fail(c, 3, "connection flow control exceeded")
 		} else {
 			ins := reasmInsert(qstreamRxChunks(st), qstreamRxOff(st), off, d, streamChunkCap())
@@ -3768,7 +2140,7 @@ func streamRx(c QConn, sid int64, off int64, d string, fin bool) QConn {
 					-1,
 					qstreamFinDelivered(st),
 				)
-				return qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd))
+				return qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, alWrap((qflowRxData(fl) + delta))))
 			}
 		}
 	}
@@ -3833,7 +2205,7 @@ func onReset(c QConn, sid int64, code int64, final int64) QConn {
 	} else {
 		st := alGet(qconnStreams(c), sid)
 		fl := qconnFlow(c)
-		rxd := alWrap((qflowRxData(fl) + imax(0, alWrap((final - qstreamRxHigh(st))))))
+		delta := imax(0, alWrap((final - qstreamRxHigh(st))))
 		if (qstreamRxReset(st) >= 0) {
 			if (final == qstreamRxFin(st)) {
 				return c
@@ -3846,7 +2218,7 @@ func onReset(c QConn, sid int64, code int64, final int64) QConn {
 			return fail(c, 6, "reset final size changed")
 		} else if (final > qstreamRxMax(st)) {
 			return fail(c, 3, "reset final size exceeds stream flow control")
-		} else if (rxd > qflowRxMaxData(fl)) {
+		} else if (delta > alWrap((qflowRxMaxData(fl) - qflowRxData(fl)))) {
 			return fail(c, 3, "reset final size exceeds connection flow control")
 		} else {
 			st2 := qstreamWithRxChunks(
@@ -3854,9 +2226,9 @@ func onReset(c QConn, sid int64, code int64, final int64) QConn {
 					qstreamWithRxReady(qstreamWithRxFin(qstreamWithRxReset(st, code), final), nil),
 					0,
 				),
-				CkTip{},
+				cktip(),
 			)
-			c1 := qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd))
+			c1 := qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, alWrap((qflowRxData(fl) + delta))))
 			c2 := consumeCredit(c1, st2, imax(0, alWrap((final - qstreamRxRead(st)))))
 			return maybeGc(c2, sid)
 		}
@@ -3931,12 +2303,6 @@ func sendPartFrame(c QConn, sid int64, what string) QConn {
 	} else {
 		return openPeerStreams(c, nil, qflowPeerBidiCount(fl), idx)
 	}
-}
-
-// Most PATH_RESPONSE frames queued at once; further PATH_CHALLENGEs are dropped until one is sent.
-// local
-func maxPathResps() int64 {
-	return 8
 }
 
 // Answer a PATH_CHALLENGE by prepending its PATH_RESPONSE (O(1), sent first) while fewer than
@@ -4323,9 +2689,9 @@ func streamTotals(c QConn, ks []int64, b int64, n int64, off int64) []int64 {
 
 // Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
 // starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-// contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-// stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-// and app-pending the number of frames queued in the application space.
+// contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+// stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+// app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
 func quicDebugFrames(cfg QuicConfig, client bool, i int64, fs []QFrame) []int64 {
 	c0 := newConn(
 		client,
@@ -4354,6 +2720,7 @@ func quicDebugFrames(cfg QuicConfig, client bool, i int64, fs []QFrame) []int64 
 		alWrap((nth(2, tot) + qspaceCryptoRxOff(sp))),
 		alLen(qconnNewStreams(c)),
 		alLen(qspacePending(qconnSp2(c))),
+		qflowRxMaxData(qconnFlow(c)),
 	}
 }
 
@@ -4406,7 +2773,7 @@ func quicDebugDgrams(cfg QuicConfig, client bool, i int64, ds []string) [][]int6
 // Packets pn, pn+step, ... below hi added to st: packet pn has 1000 + 50 * (pn mod 5) bytes, was sent at
 // time 10 + pn and carries MAX_DATA pn.
 // local
-func debugSent(pn int64, hi int64, step int64, st SentTree) SentTree {
+func debugSent(pn int64, hi int64, step int64, st Senttree[QFrame]) Senttree[QFrame] {
 	if (pn >= hi) {
 		return st
 	} else {
@@ -4424,16 +2791,6 @@ func debugSent(pn int64, hi int64, step int64, st SentTree) SentTree {
 				),
 			),
 		)
-	}
-}
-
-// Sum of the packet numbers of ps.
-// local
-func pnSum(ps []QSent, acc int64) int64 {
-	if (ps == nil) {
-		return acc
-	} else {
-		return pnSum(alTail(ps), alWrap((acc + qsentPn(alHead(ps)))))
 	}
 }
 
@@ -4498,7 +2855,7 @@ func quicDebugAcks(cfg QuicConfig, n int64, step int64, fs []QFrame, now int64, 
 		k,
 	)
 	sp := cspace(c0, 2)
-	sent := debugSent(0, n, imax(step, 1), SnTip{})
+	sent := debugSent(0, n, imax(step, 1), sntip())
 	c1 := qconnWithCc(
 		cset(c0, 2, qspaceWithNextPn(qspaceWithSent(sp, sent), n)),
 		qcongWithBif(qconnCc(c0), sentBytes(snAll(sent, nil), 0)),
@@ -4684,13 +3041,6 @@ func sendPacket(c QConn, i int64, fs []QFrame, now int64) QConn {
 	return addTx(qconnWithCnt(qconnWithCc(cset(c, i, sp2), cc2), cnt2), alLen(pkt))
 }
 
-// Largest protected packet the send path builds (padded Initial with a 20-byte DCID), used to keep
-// the anti-amplification check conservative.
-// local
-func maxPkt() int64 {
-	return 1300
-}
-
 // Send packets in space i until nothing remains, the congestion window is full or the
 // anti-amplification budget could be exceeded by one more packet.
 // local
@@ -4812,27 +3162,43 @@ func makeRdres(c QConn, status int64, data string, fin bool) RdRes {
 	return RdRes{C: c, Status: status, Data: data, Fin: fin}
 }
 
-// Raise the stream and connection receive windows after the application consumed n bytes.
+// Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it.
 // local
-func consumeCredit(c QConn, st QStream, n int64) QConn {
+func windowEnd(consumed int64, w int64) int64 {
+	if (w > alWrap((vlqCeiling() - consumed))) {
+		return vlqCeiling()
+	} else {
+		return alWrap((consumed + w))
+	}
+}
+
+// Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+// varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
+// local
+func consumeCredit(c QConn, st Qstream, n int64) QConn {
 	w := quicconfigMaxStreamData(qconnCfg(c))
 	cw := quicconfigMaxData(qconnCfg(c))
 	read := alWrap((qstreamRxRead(st) + n))
-	bump := ((qstreamRxFin(st) < 0) && (alWrap((qstreamRxMax(st) - read)) < imax(1, alWrap(alDiv(w, 2)))))
+	smax := windowEnd(read, w)
+	bump := ((qstreamRxFin(st) < 0) &&
+		(alWrap((qstreamRxMax(st) - read)) < imax(1, alWrap(alDiv(w, 2)))) &&
+		(smax > qstreamRxMax(st)))
 	st2 := qstreamWithRxMax(
 		qstreamWithRxRead(st, read),
-		func() any { if alTruthy(bump) { return alWrap((read + w)) }; return qstreamRxMax(st) }(),
+		func() any { if alTruthy(bump) { return smax }; return qstreamRxMax(st) }(),
 	)
-	c1 := func() any { if alTruthy(bump) { return queueFrame(putStream(c, st2), 2, FMaxStreamData{Sid: qstreamId(st), Limit: alWrap((read + w))}) }; return putStream(c, st2) }()
+	c1 := func() any { if alTruthy(bump) { return queueFrame(putStream(c, st2), 2, FMaxStreamData{Sid: qstreamId(st), Limit: smax}) }; return putStream(c, st2) }()
 	fl := qconnFlow(c1)
 	tot := alWrap((qflowRxRead(fl) + n))
-	cbump := (alWrap((qflowRxMaxData(fl) - tot)) < imax(1, alWrap(alDiv(cw, 2))))
+	cmax := windowEnd(tot, cw)
+	cbump := ((alWrap((qflowRxMaxData(fl) - tot)) < imax(1, alWrap(alDiv(cw, 2)))) &&
+		(cmax > qflowRxMaxData(fl)))
 	fl2 := qflowWithRxMaxData(
 		qflowWithRxRead(fl, tot),
-		func() any { if alTruthy(cbump) { return alWrap((tot + cw)) }; return qflowRxMaxData(fl) }(),
+		func() any { if alTruthy(cbump) { return cmax }; return qflowRxMaxData(fl) }(),
 	)
 	if alTruthy(cbump) {
-		return queueFrame(qconnWithFlow(c1, fl2), 2, FMaxData{Limit: alWrap((tot + cw))})
+		return queueFrame(qconnWithFlow(c1, fl2), 2, FMaxData{Limit: cmax})
 	} else {
 		return qconnWithFlow(c1, fl2)
 	}
@@ -5022,12 +3388,6 @@ func apiSend(c QConn, sid int64, data string, fin bool) struct{ Head QConn; Tail
 			), true)
 		}
 	}
-}
-
-// Absolute deadline tmo milliseconds after now.
-// local
-func deadlineAfter(now int64, tmo int64) int64 {
-	return alWrap((now + alWrap((imax(0, tmo) * 1000000))))
 }
 
 // Earliest pending-call deadline.
@@ -5460,12 +3820,6 @@ func makeQep(fd int64, port int64, cfg QuicConfig, conns map[string]AlPid[QMsg],
 	return QEp{Fd: fd, Port: port, Cfg: cfg, Conns: conns, Live: live, Ready: ready, Waiters: waiters, Stopping: stopping, Kills: kills}
 }
 
-// Most concurrently live server connections per listener.
-// local
-func maxServerConns() int64 {
-	return 512
-}
-
 // True when any frame is a CRYPTO frame.
 // local
 func hasCrypto(fs []QFrame) bool {
@@ -5488,20 +3842,6 @@ func initialOk(d string, h QHdr) bool {
 	up := quicUnprotect(d, h, k, -1)
 	fs := func() any { if (up == nil) { return nil }; return quicDecodeFrames(qpacketPayload(up)) }()
 	return ((!(fs == nil)) && alTruthy(hasCrypto(fs)))
-}
-
-// Destination connection ID of a datagram's first packet, or "".
-// local
-func dgramDcid(d string) string {
-	if (alLen(d) < 9) {
-		return ""
-	} else if ((alAt(d, 0) & 128) == 0) {
-		return alSub(d, 1, 9)
-	} else if (alWrap((6 + alAt(d, 5))) > alLen(d)) {
-		return ""
-	} else {
-		return alSub(d, 6, alWrap((6 + alAt(d, 5))))
-	}
 }
 
 // Route a datagram to its connection, or create a server connection for a new Initial only after
@@ -5769,13 +4109,6 @@ func epStart(fd int64, port int64, cfg QuicConfig) AlSym {
 	)
 	monitor(rd)
 	return epLoop(makeQep(fd, port, cfg, map[any]any{}, map[any]any{}, nil, nil, nil, 0), rd)
-}
-
-// Unique tag for correlating one call with its reply.
-// local
-// !caps: !io
-func callTag() int64 {
-	return sysTimeNs()
 }
 
 // Bind a UDP socket on host:port (port 0 picks an ephemeral port) and start a QUIC listener.

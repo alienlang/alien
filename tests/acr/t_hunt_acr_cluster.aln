@@ -9,12 +9,51 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t_hunt_acr_cluster: " label))))
 
-;; Run a child under the same architecture as the parent, including under qemu-user.
+;; True when path is an executable regular file.
+(def- exec-file-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; One NUL byte, the /proc/self/environ record separator.
+(def- nul-str () -> str
+  (sub (bytes-patch-u32 "...." 0 0) 0 1))
+
+;; Value of name in this process's environment (/proc/self/environ, which qemu-user presents too), or "".
+(def- env-of ((name str)) -> str !fs-ro
+  (if (null (sys-stat "/proc/self/environ"))
+    ""
+    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
+           (k (string-find env (cat (nul-str) name "=") 0))
+           (s (fx+ k (fx+ (len name) 2)))
+           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
+      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+
+;; True when dir/name is an executable regular file and neither it nor dir is group- or other-writable.
+(def- private-exec-p ((dir str) (name str)) -> bool !fs-ro
+  (let ((d (sys-stat dir))
+        (p (cat dir "/" name)))
+    (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
+
+;; qemu-aarch64 for an AArch64 child on a host without binfmt_misc: an absolute executable $QEMU_AARCH64 (the a64
+;; runner passes its own), else /usr/local/bin, /usr/bin, $HOME/.local/bin or $HOME/bin (the last two only when neither
+;; the file nor its directory is group- or other-writable), else nil.
+(def- find-qemu () -> (? str) !fs-ro
+  (let ((q (env-of "QEMU_AARCH64"))
+        (home (env-of "HOME")))
+    (cond
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
+      ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
+      ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
+      (t nil))))
+
+;; Run a child under the same architecture as the parent: an AArch64 ELF (e_machine 183) goes through find-qemu when
+;; one is found, else runs directly (a native AArch64 host, or binfmt_misc).
 (def- exec-prefix ((exe str)) -> (list str) !fs-ro
-  (let ((elf (read-file exe)))
-    (if (fx= (byte elf 18) 183)
-      (list (if (sys-stat "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64" "/usr/local/bin/qemu-aarch64") exe)
-      (list exe))))
+  (let ((q (if (fx= (byte (read-file exe) 18) 183) (find-qemu) nil)))
+    (if (null q) (list exe) (list q exe))))
 
 ;; Relay the bootstrapped test's output before collecting its exit status.
 (def- relay-output ((h i64)) -> bool (!io !exec)

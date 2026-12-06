@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 57 effectful]
+% [Alien pure view (erlang) | 130 fns, 0 structs | 61 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
--export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
+-export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/3, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/2, xac_debug_rt_sources/2, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
 
 %% Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 % -spec xac_input_flags(xac_opts()) -> xac_strlist().
@@ -292,6 +292,288 @@ xac_a64_lse_flag(Opts) ->
         end
     end.
 
+%% Argument S-expression of `xa-compile-air-m4b-elf-dbg` (`-g`): the `*-full-prof` arguments followed by the
+%% `xac-debug-spec` source description.
+% -spec xac_air_dbg_args(xac_opts(), string()) -> string().
+xac_air_dbg_args(Opts, Spec) ->
+    Full = xac_air_full_prof_args(Opts),
+    (al_sub(Full, 0, al_wrap((al_len(Full) - 1))) ++ " " ++ Spec ++ ")").
+
+%% Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+%% was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+% -spec xac_debug_info_err(xac_opts()) -> any().
+xac_debug_info_err(Opts) ->
+    BadMap = xac_debug_bad_map(maps:get("debug-prefix-map-rev", Opts, nil)),
+    case ((not al_null(maps:get("debug-prefix-map-rev", Opts, nil))) andalso
+        al_null(maps:get("debug-info", Opts, nil))) of
+        true -> "--debug-prefix-map requires -g";
+        false -> case (not (BadMap =:= nil orelse BadMap =:= [])) of
+            true -> ("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: " ++ BadMap);
+            false -> case al_null(maps:get("debug-info", Opts, nil)) of
+                true -> nil;
+                false -> case al_truthy(xac_non_x64_target_p(Opts)) of
+                    true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)");
+                    false -> case al_truthy(maps:get("acr", Opts, nil)) of
+                        true -> "-g is not supported with --acr yet";
+                        false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
+                            true -> "-g is not supported with --xao-cache or --auto-xao yet";
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% The first `--debug-prefix-map` value without an `=` after a non-empty OLD, or nil.
+% -spec xac_debug_bad_map(any()) -> any().
+xac_debug_bad_map(Vals) ->
+    case (Vals =:= nil orelse Vals =:= []) of
+        true -> nil;
+        false -> case (string_find(al_car(Vals), "=", 0) =< 0) of
+            true -> al_car(Vals);
+            false -> xac_debug_bad_map(al_cdr(Vals))
+        end
+    end.
+
+%% `(mode . message)` when `-g` or `--debug-prefix-map` reaches a mode that builds no binary or object (render, lean,
+%% verify, the JIT, the daemons, fmt, emit-air ...), which would otherwise drop it silently; nil when none applies.
+% -spec xac_debug_info_mode_err(xac_opts()) -> any().
+xac_debug_info_mode_err(Opts) ->
+    Nc = xac_active_non_compile_flag(Opts),
+    case ((not (Nc =:= nil orelse Nc =:= [])) andalso
+        (al_truthy(maps:get("debug-info", Opts, nil)) orelse
+            (not al_null(maps:get("debug-prefix-map-rev", Opts, nil))))) of
+        true ->
+            al_cons("cli", (case al_truthy(maps:get("debug-info", Opts, nil)) of
+    true -> "-g";
+    false -> "--debug-prefix-map"
+end ++ " cannot be combined with " ++ Nc ++ " (debug info is only produced by builds)"));
+        false -> nil
+    end.
+
+%% `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
+%% absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
+%% `.` and `..` segments when it matches).
+% -spec xac_debug_maps(string(), any(), any()) -> any().
+xac_debug_maps(Cwd, Rev, Acc) ->
+    case (Rev =:= nil orelse Rev =:= []) of
+        true -> Acc;
+        false ->
+            V = al_car(Rev),
+            E = string_find(V, "=", 0),
+            xac_debug_maps(
+                Cwd,
+                al_cdr(Rev),
+                al_cons(al_cons(xac_caller_path(Cwd, al_sub(V, 0, E)), al_sub(V, al_wrap((E + 1)), al_len(V))), Acc)
+            )
+    end.
+
+%% Absolute forms of `paths` against `cwd`.
+% -spec xac_abs_paths(string(), xac_strlist(), xac_strlist()) -> xac_strlist().
+xac_abs_paths(Cwd, Paths, Acc) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xac_abs_paths(Cwd, al_cdr(Paths), al_cons(xac_caller_path(Cwd, al_car(Paths)), Acc))
+    end.
+
+%% Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none.
+% !caps: (!fs-ro !exec !try)
+% -spec xac_debug_import_paths(xac_opts(), string(), string()) -> xac_strlist().
+xac_debug_import_paths(Opts, Cwd, Entry) ->
+    R = al_try(fun() -> xac_resolve_entry_deps_ex(Opts, Entry, true) end),
+    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1)) andalso (al_car(al_at(R, 1)) =:= mods)) of
+        true -> xac_debug_pair_paths(Cwd, al_cdr(al_at(R, 1)), Entry, nil);
+        false -> nil
+    end.
+
+%% Absolute paths of `(path . source)` pairs, skipping `entry`.
+% -spec xac_debug_pair_paths(string(), any(), string(), xac_strlist()) -> xac_strlist().
+xac_debug_pair_paths(Cwd, Pairs, Entry, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = xac_caller_path(Cwd, al_car(al_car(Pairs))),
+            xac_debug_pair_paths(
+                Cwd,
+                al_cdr(Pairs),
+                Entry,
+                case (P =:= Entry) of
+                    true -> Acc;
+                    false -> al_cons(P, Acc)
+                end
+            )
+    end.
+
+%% Insert string `s` into the ascending list `xs`.
+% -spec xac_str_insert(string(), xac_strlist()) -> xac_strlist().
+xac_str_insert(S, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> [S];
+        false -> case al_truthy(xac_str_lt_p(S, al_car(Xs), 0)) of
+            true -> al_cons(S, Xs);
+            false -> al_cons(al_car(Xs), xac_str_insert(S, al_cdr(Xs)))
+        end
+    end.
+
+%% Byte-wise lexicographic `a < b` from index `i`.
+% -spec xac_str_lt_p(string(), string(), integer()) -> boolean().
+xac_str_lt_p(A, B, I) ->
+    case (I >= al_len(B)) of
+        true -> nil;
+        false -> case (I >= al_len(A)) of
+            true -> true;
+            false -> case (al_at(A, I) < al_at(B, I)) of
+                true -> true;
+                false -> case (al_at(A, I) > al_at(B, I)) of
+                    true -> nil;
+                    false -> xac_str_lt_p(A, B, al_wrap((I + 1)))
+                end
+            end
+        end
+    end.
+
+%% Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
+%% shards, plus `xa_comp_mod.aln` (trampolines).
+% -spec xac_debug_rt_names(any(), xac_strlist()) -> xac_strlist().
+xac_debug_rt_names(Names, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            N = al_car(Names),
+            xac_debug_rt_names(
+                al_cdr(Names),
+                case (is_list(N) andalso
+                    al_truthy(xac_str_ends_with_p(N, ".aln")) andalso
+                    ((N =:= "xa_comp_mod.aln") orelse
+                        (al_truthy(xac_starts_with_p(N, "xa_air_rt")) andalso (string_find(N, "_tmpl", 0) < 0)))) of
+                    true -> xac_str_insert(N, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
+%% `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
+% !caps: (!fs-ro !try)
+% -spec xac_debug_rt_sources(string(), string()) -> any().
+xac_debug_rt_sources(Cwd, Compiler) ->
+    Root = xac_dirname(xac_dirname(xac_caller_path(Cwd, Compiler))),
+    Src = xac_path_join(Root, "src"),
+    R = al_try(fun() -> sys_readdir(Src) end),
+    case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
+        true -> al_cons(Root, xac_abs_paths(Src, xac_debug_rt_names(al_at(R, 1), nil), nil));
+        false -> [nil]
+    end.
+
+%% Alien list literal of strings.
+% -spec xac_lisp_str_list(xac_strlist(), xac_strlist()) -> string().
+xac_lisp_str_list(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> ("(" ++ bytes_concat(lists:reverse(Acc)) ++ ")");
+        false ->
+            xac_lisp_str_list(
+                al_cdr(Xs),
+                al_cons((case (Acc =:= nil orelse Acc =:= []) of
+                    true -> "";
+                    false -> " "
+                end ++ xac_lisp_str(al_car(Xs))), Acc)
+            )
+    end.
+
+%% `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
+%% file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
+%% the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
+% !caps: (!fs-ro !exec !try)
+% -spec xac_debug_parts(xac_opts(), string()) -> list(any()).
+xac_debug_parts(Opts, Compiler) ->
+    Cwd = case xac_current_dir() of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> "/" end,
+    Man = maps:get("manifest", Opts, nil),
+    Entry = xac_caller_path(
+        Cwd,
+        case xac_orig_label(Opts, "file") of
+            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+            _ ->
+                case Man of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> "" end
+        end
+    ),
+    Prog = case al_truthy(Man) of
+        true -> xac_abs_paths(Cwd, xac_manifest_dup_paths(read_file(Man), 0, xac_dirname(Man), nil), nil);
+        false -> al_cons(Entry, xac_debug_import_paths(Opts, Cwd, Entry))
+    end,
+    Rt = xac_debug_rt_sources(Cwd, Compiler),
+    [
+        Cwd,
+        Prog,
+        al_cdr(Rt),
+        xac_debug_maps(Cwd, maps:get("debug-prefix-map-rev", Opts, nil), nil),
+        al_car(Rt)
+    ].
+
+%% Alien list literal of `(old . new)` string pairs.
+% -spec xac_lisp_pair_list(any(), xac_strlist()) -> string().
+xac_lisp_pair_list(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> ("(" ++ bytes_concat(lists:reverse(Acc)) ++ ")");
+        false ->
+            xac_lisp_pair_list(
+                al_cdr(Ps),
+                al_cons((case (Acc =:= nil orelse Acc =:= []) of
+                    true -> "";
+                    false -> " "
+                end ++ "(" ++ xac_lisp_str(al_car(al_car(Ps))) ++ " . " ++ xac_lisp_str(al_cdr(al_car(Ps))) ++ ")"), Acc)
+            )
+    end.
+
+%% The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
+% !caps: (!fs-ro !exec !try)
+% -spec xac_debug_spec(xac_opts(), string()) -> string().
+xac_debug_spec(Opts, Compiler) ->
+    P = xac_debug_parts(Opts, Compiler),
+    ("(" ++ xac_lisp_str(al_nth(0, P)) ++ " " ++ xac_lisp_str_list(al_nth(1, P), nil) ++ " " ++ xac_lisp_str_list(al_nth(2, P), nil) ++ " " ++ xac_lisp_pair_list(al_nth(3, P), nil) ++ " " ++ case al_null(al_nth(4, P)) of
+    true -> "nil";
+    false -> xac_lisp_str(al_nth(4, P))
+end ++ ")").
+
+%% Push the `-g` source description as `xa-compile-air-obj-cli` flags onto the reversed argv `acc` (unchanged for
+%% nil): `--debug-comp-dir`, `--debug-src`, `--debug-rt` and `--debug-map` per entry, and `--debug-rt-root`.
+% -spec xac_debug_obj_flags(any(), xac_strlist()) -> xac_strlist().
+xac_debug_obj_flags(Parts, Acc) ->
+    case (Parts =:= nil orelse Parts =:= []) of
+        true -> Acc;
+        false ->
+            A1 = xac_debug_push_each(
+                "--debug-rt",
+                al_nth(2, Parts),
+                xac_debug_push_each(
+                    "--debug-src",
+                    al_nth(1, Parts),
+                    [al_nth(0, Parts) | al_cons("--debug-comp-dir", Acc)]
+                )
+            ),
+            xac_push_opt_kv(
+                xac_debug_push_each("--debug-map", xac_debug_map_strs(al_nth(3, Parts), nil), A1),
+                "--debug-rt-root",
+                al_nth(4, Parts)
+            )
+    end.
+
+%% `OLD=NEW` strings of `(old . new)` pairs, in order.
+% -spec xac_debug_map_strs(any(), xac_strlist()) -> xac_strlist().
+xac_debug_map_strs(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xac_debug_map_strs(al_cdr(Ps), al_cons((al_car(al_car(Ps)) ++ "=" ++ al_cdr(al_car(Ps))), Acc))
+    end.
+
+%% Push `flag path` for every path onto the reversed argv `acc`.
+% -spec xac_debug_push_each(string(), xac_strlist(), xac_strlist()) -> xac_strlist().
+xac_debug_push_each(Flag, Paths, Acc) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> Acc;
+        false -> xac_debug_push_each(Flag, al_cdr(Paths), [al_car(Paths) | al_cons(Flag, Acc)])
+    end.
+
 %% Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 %% the `*-full-prof` entry with the flag argument list.
 % !caps: !exec
@@ -364,45 +646,53 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                     false -> Base
                 end,
                 append([Compiler, "--call", Entry], InFlags, Tail);
-                false -> case al_truthy(UseFull) of
+                false -> case al_truthy(maps:get("debug-spec", Opts, nil)) of
                     true -> append(
-                        [
-                            Compiler,
-                            "--call",
-                            case al_truthy(IsA64) of
-                                true -> "xa-compile-air-a64-to-elf-full-prof";
-                                false -> "xa-compile-air-m4b-elf-full-prof"
-                            end
-                        ],
+                        [Compiler, "--call", "xa-compile-air-m4b-elf-dbg"],
                         InFlags,
-                        ["--args", xac_air_full_prof_args(Opts)],
+                        ["--args", xac_air_dbg_args(Opts, maps:get("debug-spec", Opts, nil))],
                         Tail
                     );
-                    false -> case al_truthy(maps:get("o2", Opts, nil)) of
+                    false -> case al_truthy(UseFull) of
                         true -> append(
                             [
                                 Compiler,
                                 "--call",
                                 case al_truthy(IsA64) of
-                                    true -> "xa-compile-air-a64-to-elf-o2";
-                                    false -> "xa-compile-air-m4b-elf-o2"
+                                    true -> "xa-compile-air-a64-to-elf-full-prof";
+                                    false -> "xa-compile-air-m4b-elf-full-prof"
                                 end
                             ],
                             InFlags,
+                            ["--args", xac_air_full_prof_args(Opts)],
                             Tail
                         );
-                        false -> append(
-                            [
-                                Compiler,
-                                "--call",
-                                case al_truthy(IsA64) of
-                                    true -> "xa-compile-air-a64-to-elf-packed";
-                                    false -> "xa-compile-air-m4b-elf-packed"
-                                end
-                            ],
-                            InFlags,
-                            Tail
-                        )
+                        false -> case al_truthy(maps:get("o2", Opts, nil)) of
+                            true -> append(
+                                [
+                                    Compiler,
+                                    "--call",
+                                    case al_truthy(IsA64) of
+                                        true -> "xa-compile-air-a64-to-elf-o2";
+                                        false -> "xa-compile-air-m4b-elf-o2"
+                                    end
+                                ],
+                                InFlags,
+                                Tail
+                            );
+                            false -> append(
+                                [
+                                    Compiler,
+                                    "--call",
+                                    case al_truthy(IsA64) of
+                                        true -> "xa-compile-air-a64-to-elf-packed";
+                                        false -> "xa-compile-air-m4b-elf-packed"
+                                    end
+                                ],
+                                InFlags,
+                                Tail
+                            )
+                        end
                     end
                 end
             end,
@@ -413,7 +703,14 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
 % !caps: (!io !fs !exec !try)
 % -spec xac_build_elf_as(xac_opts(), string(), string(), string(), integer(), boolean()) -> integer().
 xac_build_elf_as(Opts, Compiler, BinPath, Bname, T0, EmitOk) ->
-    Ex = xac_run_elf_compile(Opts, Compiler, BinPath),
+    Ex = xac_run_elf_compile(
+        case al_truthy(maps:get("debug-info", Opts, nil)) of
+            true -> al_put(Opts, "debug-spec", xac_debug_spec(Opts, Compiler));
+            false -> Opts
+        end,
+        Compiler,
+        BinPath
+    ),
     Rc = al_nth(0, Ex),
     Out = al_nth(1, Ex),
     Err = al_nth(2, Ex),
@@ -453,7 +750,8 @@ xac_fast_eligible_p(Opts) ->
         al_null(maps:get("emit-air-l", Opts, nil)) andalso
         al_null(maps:get("xao-cache", Opts, nil)) andalso
         al_null(maps:get("gc-size", Opts, nil)) andalso
-        al_null(maps:get("profile", Opts, nil))).
+        al_null(maps:get("profile", Opts, nil)) andalso
+        al_null(maps:get("debug-info", Opts, nil))).
 
 %% Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
 % !caps: (!fs-ro !try)
@@ -806,7 +1104,7 @@ end, R8),
         true -> xac_push_opt_kv(R10a, "--aln-manifest", Man);
         false -> xac_push_opt_kv(R10a, "--file", maps:get("file", Opts, nil))
     end,
-    lists:reverse(R11).
+    lists:reverse(xac_debug_obj_flags(maps:get("debug-parts", Opts, nil), R11)).
 
 %% Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").
 % -spec xac_prefix_link_args_loop(xac_strlist(), string(), xac_strlist()) -> xac_strlist().
@@ -1196,7 +1494,14 @@ xac_do_compile_obj_at(Opts, Compiler, T0) ->
                 (tmp_dir(xac_build_staging_dir(Dest)))(),
                 begin
                     StagedObj = xac_path_join('tmp-dir', xac_staged_obj_name(Opts)),
-                    Cmd = xac_obj_compile_argv(Opts, Compiler, StagedObj),
+                    Cmd = xac_obj_compile_argv(
+                        case al_truthy(maps:get("debug-info", Opts, nil)) of
+                            true -> al_put(Opts, "debug-parts", xac_debug_parts(Opts, Compiler));
+                            false -> Opts
+                        end,
+                        Compiler,
+                        StagedObj
+                    ),
                     Ex = sys_exec(Cmd, ""),
                     Rc = al_nth(0, Ex),
                     Out = al_nth(1, Ex),
@@ -2604,59 +2909,62 @@ xac_do_compile_st(Opts, SelfDir, T0, CachedFileSt) ->
     end,
     case (al_truthy(maps:get("sandbox", Opts, nil)) orelse al_truthy(maps:get("safe-jit", Opts, nil))) of
         true -> xac_err_opts(Opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, T0);
-        false -> case ((FileP =:= nil orelse FileP =:= []) andalso (ManP =:= nil orelse ManP =:= [])) of
-            true -> xac_err_opts(
-                Opts,
-                "cli",
-                "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
-                1,
-                T0
-            );
-            false -> case ((not (FileP =:= nil orelse FileP =:= [])) andalso (not al_truthy(xac_stat_regular_p(FileSt)))) of
-                true -> xac_err_opts(Opts, "cli", ("input file not found: " ++ FileP), 1, T0);
-                false -> case ((not (ManP =:= nil orelse ManP =:= [])) andalso (not al_truthy(xac_regular_file_p(ManP)))) of
-                    true -> xac_err_opts(Opts, "cli", ("manifest file not found: " ++ ManP), 1, T0);
-                    false -> case ((not (FileP =:= nil orelse FileP =:= [])) andalso
-                        al_truthy(xac_run_shadowed_p(FileP, maps:get("run", Opts, nil)))) of
-                        true -> xac_err_opts(
-                            Opts,
-                            "run",
-                            ("--run " ++ maps:get("run", Opts, nil) ++ " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" ++ " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " ++ maps:get("run", Opts, nil) ++ ")"),
-                            1,
-                            T0
-                        );
-                        false -> DupErr = case (ManP =:= nil orelse ManP =:= []) of
-                            true -> nil;
-                            false -> xac_manifest_dup_err(ManP, al_null(maps:get("xao-cache", Opts, nil)))
-                        end,
-                        case is_list(DupErr) of
-                            true -> xac_err_opts(Opts, "compile", DupErr, 1, T0);
-                            false ->
-                                LibErr = xac_validate_lib_dir(Opts),
-                                case (not (LibErr =:= nil orelse LibErr =:= [])) of
-                                    true -> xac_err_opts(Opts, "cli", LibErr, 1, T0);
-                                    false ->
-                                        xac_let_ok_with(
-                                            e(xac_err_opts(Opts, "compile", e, 1, T0)),
-                                            (comp_pair(xac_resolve_compiler_st(Opts, SelfDir)))(),
-                                            begin
-                                                Compiler = al_car('comp-pair'),
-                                                CompSt = al_cdr('comp-pair'),
-                                                Binary = maps:get("bin", Opts, nil),
-                                                ObjErr = xac_validate_obj_outputs(Opts, al_car('comp-pair')),
-                                                case (not (ObjErr =:= nil orelse ObjErr =:= [])) of
-                                                    true -> xac_err_opts(Opts, "compile", ObjErr, 1, T0);
-                                                    false -> case al_truthy(xac_build_output_alias_with_st_p(Opts, Binary, Compiler, CompSt, FileSt)) of
-                                                        true -> xac_err_opts(Opts, "compile", "output aliases a compiler input", 1, T0);
-                                                        false -> case al_truthy(FileP) of
-                                                            true -> xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, true);
-                                                            false -> xac_do_compile_with(Opts, Compiler, SelfDir, T0)
+        false -> case (not al_null(xac_debug_info_err(Opts))) of
+            true -> xac_err_opts(Opts, "cli", xac_debug_info_err(Opts), 1, T0);
+            false -> case ((FileP =:= nil orelse FileP =:= []) andalso (ManP =:= nil orelse ManP =:= [])) of
+                true -> xac_err_opts(
+                    Opts,
+                    "cli",
+                    "provide --file <path>, --aln-manifest <path>, --jit-aln <path>, --compile-daemon, or --assemble <dir>",
+                    1,
+                    T0
+                );
+                false -> case ((not (FileP =:= nil orelse FileP =:= [])) andalso (not al_truthy(xac_stat_regular_p(FileSt)))) of
+                    true -> xac_err_opts(Opts, "cli", ("input file not found: " ++ FileP), 1, T0);
+                    false -> case ((not (ManP =:= nil orelse ManP =:= [])) andalso (not al_truthy(xac_regular_file_p(ManP)))) of
+                        true -> xac_err_opts(Opts, "cli", ("manifest file not found: " ++ ManP), 1, T0);
+                        false -> case ((not (FileP =:= nil orelse FileP =:= [])) andalso
+                            al_truthy(xac_run_shadowed_p(FileP, maps:get("run", Opts, nil)))) of
+                            true -> xac_err_opts(
+                                Opts,
+                                "run",
+                                ("--run " ++ maps:get("run", Opts, nil) ++ " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv" ++ " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call " ++ maps:get("run", Opts, nil) ++ ")"),
+                                1,
+                                T0
+                            );
+                            false -> DupErr = case (ManP =:= nil orelse ManP =:= []) of
+                                true -> nil;
+                                false -> xac_manifest_dup_err(ManP, al_null(maps:get("xao-cache", Opts, nil)))
+                            end,
+                            case is_list(DupErr) of
+                                true -> xac_err_opts(Opts, "compile", DupErr, 1, T0);
+                                false ->
+                                    LibErr = xac_validate_lib_dir(Opts),
+                                    case (not (LibErr =:= nil orelse LibErr =:= [])) of
+                                        true -> xac_err_opts(Opts, "cli", LibErr, 1, T0);
+                                        false ->
+                                            xac_let_ok_with(
+                                                e(xac_err_opts(Opts, "compile", e, 1, T0)),
+                                                (comp_pair(xac_resolve_compiler_st(Opts, SelfDir)))(),
+                                                begin
+                                                    Compiler = al_car('comp-pair'),
+                                                    CompSt = al_cdr('comp-pair'),
+                                                    Binary = maps:get("bin", Opts, nil),
+                                                    ObjErr = xac_validate_obj_outputs(Opts, al_car('comp-pair')),
+                                                    case (not (ObjErr =:= nil orelse ObjErr =:= [])) of
+                                                        true -> xac_err_opts(Opts, "compile", ObjErr, 1, T0);
+                                                        false -> case al_truthy(xac_build_output_alias_with_st_p(Opts, Binary, Compiler, CompSt, FileSt)) of
+                                                            true -> xac_err_opts(Opts, "compile", "output aliases a compiler input", 1, T0);
+                                                            false -> case al_truthy(FileP) of
+                                                                true -> xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, true);
+                                                                false -> xac_do_compile_with(Opts, Compiler, SelfDir, T0)
+                                                            end
                                                         end
                                                     end
                                                 end
-                                            end
-                                        )
-                                end
+                                            )
+                                    end
+                            end
                         end
                     end
                 end

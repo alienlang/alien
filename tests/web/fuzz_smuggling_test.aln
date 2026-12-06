@@ -241,8 +241,8 @@
          (srv/web-server-stop ws)
          ok)))))
 
-;; Known server.aln issue W5-S1 (handed to Wave 2): handler-chosen 1xx / non-3-digit statuses reach the H1 status line.
-;; Reports [KNOWN-ISSUE] or [FIXED] without failing so this branch stays green until Wave 2 lands the fix.
+;; Regression for W5-S1: handler-chosen 1xx / out-of-range statuses must never reach the H1 status line.
+;; Both 101 and 1000 must be answered with a fail-closed 500 instead.
 (def- probe-status-known-issue () -> bool (!io !fs-ro !actors)
   (match (srv/web-server-start 0
            (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
@@ -251,13 +251,10 @@
     ((res/Ok ws)
      (let* ((p (srv/web-server-port ws))
             (r101 (probe p "GET /s101 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
-            (r1000 (probe p "GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
-            (bad (or (string-eq-at r101 0 "HTTP/1.1 101") (string-eq-at r1000 0 "HTTP/1.1 1000"))))
+            (r1000 (probe p "GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")))
        (srv/web-server-stop ws)
-       (print (if bad
-                "[KNOWN-ISSUE W5-S1] server.aln serializes handler status 101/1000 verbatim (see reports/w5-debug-swarm.md)"
-                "[FIXED W5-S1] server.aln rejects non-final handler statuses"))
-       t))))
+       (and (chk "w5-s1-status-101-rejected-500" (fx= (status-of r101) 500))
+            (chk "w5-s1-status-1000-rejected-500" (fx= (status-of r1000) 500)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Live ALNR v1 binary frame fuzzer against exp.web.rpc_net

@@ -717,6 +717,7 @@
                                  "t_r15_acr_conc_lazy_timers"
                                  "t_r15_acr_conc_send_pin"
                                  "t_r28_acr_idle_reclaim"
+                                 "t_r16_acr_madvise_inward"
                                  "t_hunt_acr_rt"))
              ;; Built with --strict-types: TLS/HTTPS, Wave-T7 interop, recv-match TCO, WS/Dist v2, and ACR lib regressions.
              (strict-fixtures (list "t21_acr_tls_https"
@@ -776,6 +777,7 @@
                                     "t_r72_ws_handshake_deadline"
                                     "t_w8f_ws_hardening"
                                     "t_w8f_h2_ping_leak"
+                                    "t_w9c_h2_coalesce"
                                     "t_r23_pubsub_monitor_churn"
                                     "t_r12_acr_perf_ws"
                                     "t_r12_acr_net_sup_cluster"))

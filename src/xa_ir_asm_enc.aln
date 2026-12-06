@@ -1885,6 +1885,12 @@
 ;; Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 ;; `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 (def xa-stream-finish-elf-opts (sst rtdata udata bsssize note-desc)
+  (at (xa-stream-finish-elf-parts sst rtdata udata bsssize note-desc) 0))
+
+;; `xa-stream-finish-elf-opts` that also returns the final layout, `#(elf labels code-end data-off data-size
+;; data-memsize note-p)`: elf is the packed image and labels the final label -> address table, from which a `-g`
+;; build (src/xa_dwarf.aln) describes the unchanged image.
+(def xa-stream-finish-elf-parts (sst rtdata udata bsssize note-desc)
   (let* ((vbase 4194304)
          (codeend (car sst))
          (tbl1 (nth 1 sst))
@@ -1919,7 +1925,7 @@
          (h3 (if note-p (xa-push-air-jit-note-raw vbase note-desc h2) h2))
          (chunks (xa-rev-prepend h3 bodychunks))
          (totbytes (+ dataoff datasz)))
-    (cons totbytes chunks)))
+    (vec (cons totbytes chunks) tbl3 codeend dataoff datasz dmemsz note-p)))
 
 ;; Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
 (def xa-stream-finish-jit (sst udata jitvbase)

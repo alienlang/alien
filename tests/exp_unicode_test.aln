@@ -226,6 +226,43 @@
     (and (tally "CaseFolding.txt entries" (length ls) (length ls))
          (tally "CaseFolding.txt all scalars (full, simple, Turkic, cp-case-fold)" (car r) (cdr r)))))
 
+;; ---------------------------------------------------------------------------
+;; Word fast paths
+;; ---------------------------------------------------------------------------
+
+;; The Ok string of r, or a marker that never equals a real result.
+(def- oks ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (cat "<Err " e ">"))))
+
+;; True when the operations give the same answer for "12" + x + "1234" (so the word loops, which need four readable
+;; bytes, and the scan's stop handling after a skipped prefix both meet the scalar x) as "12" + (op x) + "1234" with x
+;; handled alone byte by byte; grapheme-count is checked against the boundary walker. Digits are uncased starters.
+(def- word-ok? ((cp i64)) -> bool
+  (let* ((x (u (list cp))) (s (cat "12" x "1234")))
+    (and (equal (oks (uc/nfc s)) (cat "12" (oks (uc/nfc x)) "1234"))
+         (equal (oks (uc/nfd s)) (cat "12" (oks (uc/nfd x)) "1234"))
+         (eq (uc/nfc? s) (uc/nfc? x))
+         (eq (uc/nfd? s) (uc/nfd? x))
+         (equal (oks (uc/case-fold s)) (cat "12" (oks (uc/case-fold x)) "1234"))
+         (equal (oks (uc/to-lower s)) (cat "12" (oks (uc/to-lower x)) "1234"))
+         (equal (oks (uc/to-upper s)) (cat "12" (oks (uc/to-upper x)) "1234"))
+         (match (uc/grapheme-count s)
+           ((res/Ok k) (match (uc/grapheme-bounds s) ((res/Ok b) (fx= k (fx- (length b) 1))) (_ nil)))
+           (_ nil)))))
+
+;; Counts the scalars from cp that pass word-ok?.
+(def- word-all ((cp i64) (pass i64) (total i64)) -> (pair i64 i64)
+  (cond
+    ((fx> cp 1114111) (cons pass total))
+    ((and (fx>= cp 55296) (fx<= cp 57343)) (word-all (fx+ cp 1) pass total))
+    (t (word-all (fx+ cp 1) (if (word-ok? cp) (fx+ pass 1) pass) (fx+ total 1)))))
+
+;; Every scalar through the word fast paths of normalization, case mapping and grapheme counting.
+(def- word-path-test () -> bool !io
+  (let ((r (word-all 0 0 0)))
+    (tally "Word fast paths, every scalar inside ASCII (NFC, NFD, quick checks, fold, lower, upper, graphemes)"
+           (car r) (cdr r))))
+
 ;; Checks one unconditional SpecialCasing.txt entry (code; lower; title; upper;) on the one-character string.
 (def- special-ok? ((fs (list str))) -> bool
   (let* ((cp (car (field-cps (car fs)))) (x (u (list cp))))
@@ -499,6 +536,7 @@
          (bt (break-tests))
          (cf (case-folding-test))
          (sc (special-casing-test))
+         (wp (word-path-test))
          (unit (report (unit-tests)))
          (lic (license-ok?)))
     (cond ((not nt) "FAIL NormalizationTest.txt")
@@ -506,5 +544,6 @@
           ((not bt) "FAIL break tests")
           ((not cf) "FAIL CaseFolding.txt")
           ((not sc) "FAIL SpecialCasing.txt")
+          ((not wp) "FAIL word fast paths")
           ((fx> (len unit) 0) unit)
           (t "ALL_TESTS_PASSED"))))

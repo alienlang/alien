@@ -1773,8 +1773,12 @@ xa_acr_rt_abi_move_detach() ->
                                     'x86-64',
                                     [
                                         'if',
-                                        ['!=', [call, "rt_acr_mv_pin_ok", pinned], 0],
-                                        ['set!', pg, [call, "rt_acr_sys_mremap", a, len, len, 5, 0]]
+                                        ['==', [call, "rt_acr_pagesz"], 4096],
+                                        [
+                                            'if',
+                                            ['!=', [call, "rt_acr_mv_pin_ok", pinned], 0],
+                                            ['set!', pg, [call, "rt_acr_sys_mremap", a, len, len, 5, 0]]
+                                        ]
                                     ]
                                 ],
                                 [portable, ['set!', pg, -1]]
@@ -2024,16 +2028,22 @@ xa_acr_rt_abi_move_adopt() ->
                         ['if', ['!=', gap, 0], [store, i64, ['i64->ptr', p], 0, ['or', [shl, gap, 8], 16]]],
                         ['if', ['!=', tail, 0], [store, i64, ['i64->ptr', ['+', q2, totb]], 0, ['or', [shl, tail, 8], 16]]],
                         [
-                            'let',
+                            'let*',
                             [
+                                [psz, i64, [call, "rt_acr_pagesz"]],
                                 [
                                     rc,
                                     i64,
                                     [
                                         'if',
-                                        ['==', [call, "rt_acr_mv_pin_ok", ['and', ['tc-load', 'old-alt-start'], 1]], 0],
+                                        ['or', ['==', psz, 0], ['!=', ['and', ['or', dst, len], ['-', psz, 1]], 0]],
                                         -22,
-                                        [call, "rt_acr_sys_mremap", pg, len, len, 3, dst]
+                                        [
+                                            'if',
+                                            ['==', [call, "rt_acr_mv_pin_ok", ['and', ['tc-load', 'old-alt-start'], 1]], 0],
+                                            -22,
+                                            [call, "rt_acr_sys_mremap", pg, len, len, 3, dst]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -2759,6 +2769,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_tc_get", nil, ["i64"]],
             ["rt_acr_tc_alloc", nil, ["i64"]],
             ["rt_acr_madvise_pages", ["i64", "i64", "i64"], nil],
+            ["rt_acr_pagesz", nil, ["i64"]],
             ["rt_acr_madvise_inward", ["i64", "i64"], nil],
             ["rt_acr_tc_drop_cold_pages", ["i64"], nil],
             ["rt_acr_tc_put", ["i64"], nil],
@@ -2831,6 +2842,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_wake_from_io", ["i64"], nil],
             ["rt_acr_probe_fsgsbase", nil, ["i64"]],
             ["rt_acr_probe_pagesz", nil, ["i64"]],
+            ["rt_acr_auxv_pagesz", nil, ["i64"]],
             ["rt_acr_ensure_sched", nil, nil],
             ["rt_acr_reclaim_heap_keep_rb", ["i64"], nil],
             ["rt_acr_actor_catch", ["val"], nil],

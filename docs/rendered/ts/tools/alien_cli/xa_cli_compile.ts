@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 57 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 61 effectful]
 // effects: sys-exec=14
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -277,6 +277,265 @@ function xacA64LseFlag(opts: XacOpts): unknown {
 }
 
 /**
+ * Argument S-expression of `xa-compile-air-m4b-elf-dbg` (`-g`): the `*-full-prof` arguments followed by the
+ * `xac-debug-spec` source description.
+ */
+export function xacAirDbgArgs(opts: XacOpts, spec: string): string {
+  const full = xacAirFullProfArgs(opts);
+  return (al_sub(full, 0n, al_wrap((al_len(full) - 1n))) + " " + spec + ")");
+}
+
+/**
+ * Why `-g` cannot serve these build options (M0 covers x86-64 Linux static ELF and objects), or nil when it can or
+ * was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+ */
+export function xacDebugInfoErr(opts: XacOpts): unknown {
+  const badMap = xacDebugBadMap(opts.get("debug-prefix-map-rev"));
+  if (((!(opts.get("debug-prefix-map-rev") === null)) && (opts.get("debug-info") === null))) {
+    return "--debug-prefix-map requires -g";
+  } else if ((!(badMap === null))) {
+    return ("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: " + badMap);
+  } else if ((opts.get("debug-info") === null)) {
+    return null;
+  } else if (al_truthy(xacNonX64TargetP(opts))) {
+    return ("-g is not supported for --target " + opts.get("target") + " yet (x86-64 Linux only, see docs/DEBUG-INFO.md)");
+  } else if (al_truthy(opts.get("acr"))) {
+    return "-g is not supported with --acr yet";
+  } else if ((al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao")))) {
+    return "-g is not supported with --xao-cache or --auto-xao yet";
+  } else {
+    return null;
+  }
+}
+
+/** The first `--debug-prefix-map` value without an `=` after a non-empty OLD, or nil. */
+export function xacDebugBadMap(vals: unknown): unknown {
+  if ((vals === null)) {
+    return null;
+  } else if ((stringFind(head(vals), "=", 0n) <= 0n)) {
+    return head(vals);
+  } else {
+    return xacDebugBadMap(tail(vals));
+  }
+}
+
+/**
+ * `(mode . message)` when `-g` or `--debug-prefix-map` reaches a mode that builds no binary or object (render, lean,
+ * verify, the JIT, the daemons, fmt, emit-air ...), which would otherwise drop it silently; nil when none applies.
+ */
+export function xacDebugInfoModeErr(opts: XacOpts): unknown {
+  const nc = xacActiveNonCompileFlag(opts);
+  if (((!(nc === null)) &&
+    (al_truthy(opts.get("debug-info")) || (!(opts.get("debug-prefix-map-rev") === null))))) {
+    return cons(
+      "cli",
+      ((al_truthy(opts.get("debug-info")) ? "-g" : "--debug-prefix-map") + " cannot be combined with " + nc + " (debug info is only produced by builds)")
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `(old . new)` pairs of the `--debug-prefix-map OLD=NEW` values, in command-line order, a relative OLD made
+ * absolute against the working directory `cwd` (the debug info only holds absolute paths; the compiler normalizes
+ * `.` and `..` segments when it matches).
+ */
+export function xacDebugMaps(cwd: string, rev: unknown, acc: unknown): unknown {
+  if ((rev === null)) {
+    return acc;
+  } else {
+    const v = head(rev);
+    const e = stringFind(v, "=", 0n);
+    return xacDebugMaps(cwd, tail(rev), cons(cons(xacCallerPath(cwd, al_sub(v, 0n, e)), al_sub(v, al_wrap((e + 1n)), al_len(v))), acc));
+  }
+}
+
+/** Absolute forms of `paths` against `cwd`. */
+export function xacAbsPaths(cwd: string, paths: XacStrlist, acc: XacStrlist): XacStrlist {
+  if ((paths === null)) {
+    return reverse(acc);
+  } else {
+    return xacAbsPaths(cwd, tail(paths), cons(xacCallerPath(cwd, head(paths)), acc));
+  }
+}
+
+/** Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none. */
+/** @caps (!fs-ro !exec !try) */
+export function xacDebugImportPaths(opts: XacOpts, cwd: string, entry: string): XacStrlist {
+  const r = xaTry(
+    (() => {
+      return xacResolveEntryDepsEx(opts, entry, true);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) &&
+    pairp(al_at(r, 1n)) &&
+    al_eq(head(al_at(r, 1n)), sym("mods")))) {
+    return xacDebugPairPaths(cwd, tail(al_at(r, 1n)), entry, null);
+  } else {
+    return null;
+  }
+}
+
+/** Absolute paths of `(path . source)` pairs, skipping `entry`. */
+export function xacDebugPairPaths(cwd: string, pairs: unknown, entry: string, acc: XacStrlist): XacStrlist {
+  if ((pairs === null)) {
+    return reverse(acc);
+  } else {
+    const p = xacCallerPath(cwd, head(head(pairs)));
+    return xacDebugPairPaths(cwd, tail(pairs), entry, (al_equal(p, entry) ? acc : cons(p, acc)));
+  }
+}
+
+/** Insert string `s` into the ascending list `xs`. */
+export function xacStrInsert(s: string, xs: XacStrlist): XacStrlist {
+  if ((xs === null)) {
+    return [s];
+  } else if (al_truthy(xacStrLtP(s, head(xs), 0n))) {
+    return cons(s, xs);
+  } else {
+    return cons(head(xs), xacStrInsert(s, tail(xs)));
+  }
+}
+
+/** Byte-wise lexicographic `a < b` from index `i`. */
+export function xacStrLtP(a: string, b: string, i: bigint): boolean {
+  if ((i >= al_len(b))) {
+    return null;
+  } else if ((i >= al_len(a))) {
+    return true;
+  } else if ((al_at(a, i) < al_at(b, i))) {
+    return true;
+  } else if ((al_at(a, i) > al_at(b, i))) {
+    return null;
+  } else {
+    return xacStrLtP(a, b, al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
+ * shards, plus `xa_comp_mod.aln` (trampolines).
+ */
+export function xacDebugRtNames(names: unknown, acc: XacStrlist): XacStrlist {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const n = head(names);
+    return xacDebugRtNames(tail(names), (
+      (stringp(n) &&
+        al_truthy(xacStrEndsWithP(n, ".aln")) &&
+        (al_equal(n, "xa_comp_mod.aln") ||
+          (al_truthy(xacStartsWithP(n, "xa_air_rt")) && (stringFind(n, "_tmpl", 0n) < 0n))))
+        ? xacStrInsert(n, acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
+ * `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
+ */
+/** @caps (!fs-ro !try) */
+export function xacDebugRtSources(cwd: string, compiler: string): unknown {
+  const root = xacDirname(xacDirname(xacCallerPath(cwd, compiler)));
+  const src = xacPathJoin(root, "src");
+  const r = xaTry(
+    (() => {
+      return sysReaddir(src);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+    return cons(root, xacAbsPaths(src, xacDebugRtNames(al_at(r, 1n), null), null));
+  } else {
+    return [null];
+  }
+}
+
+/** Alien list literal of strings. */
+export function xacLispStrList(xs: XacStrlist, acc: XacStrlist): string {
+  if ((xs === null)) {
+    return ("(" + bytesConcat(reverse(acc)) + ")");
+  } else {
+    return xacLispStrList(tail(xs), cons((((acc === null) ? "" : " ") + xacLispStr(head(xs))), acc));
+  }
+}
+
+/**
+ * `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
+ * file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
+ * the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
+ */
+/** @caps (!fs-ro !exec !try) */
+export function xacDebugParts(opts: XacOpts, compiler: string): readonly unknown[] {
+  const cwd = al_or(xacCurrentDir(), () => "/");
+  const man = opts.get("manifest");
+  const entry = xacCallerPath(cwd, al_or(xacOrigLabel(opts, "file"), () => (al_truthy(man) ? man : "")));
+  const prog = (
+    al_truthy(man)
+      ? xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0n, xacDirname(man), null), null)
+      : cons(entry, xacDebugImportPaths(opts, cwd, entry))
+  );
+  const rt = xacDebugRtSources(cwd, compiler);
+  return [cwd, prog, tail(rt), xacDebugMaps(cwd, opts.get("debug-prefix-map-rev"), null), head(rt)];
+}
+
+/** Alien list literal of `(old . new)` string pairs. */
+export function xacLispPairList(ps: unknown, acc: XacStrlist): string {
+  if ((ps === null)) {
+    return ("(" + bytesConcat(reverse(acc)) + ")");
+  } else {
+    return xacLispPairList(tail(ps), cons(
+      (((acc === null) ? "" : " ") + "(" + xacLispStr(head(head(ps))) + " . " + xacLispStr(tail(head(ps))) + ")"),
+      acc
+    ));
+  }
+}
+
+/** The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes. */
+/** @caps (!fs-ro !exec !try) */
+export function xacDebugSpec(opts: XacOpts, compiler: string): string {
+  const p = xacDebugParts(opts, compiler);
+  return ("(" + xacLispStr(nth(0n, p)) + " " + xacLispStrList(nth(1n, p), null) + " " + xacLispStrList(nth(2n, p), null) + " " + xacLispPairList(nth(3n, p), null) + " " + ((nth(4n, p) === null) ? "nil" : xacLispStr(nth(4n, p))) + ")");
+}
+
+/**
+ * Push the `-g` source description as `xa-compile-air-obj-cli` flags onto the reversed argv `acc` (unchanged for
+ * nil): `--debug-comp-dir`, `--debug-src`, `--debug-rt` and `--debug-map` per entry, and `--debug-rt-root`.
+ */
+export function xacDebugObjFlags(parts: unknown, acc: XacStrlist): XacStrlist {
+  if ((parts === null)) {
+    return acc;
+  } else {
+    const a1 = xacDebugPushEach("--debug-rt", nth(2n, parts), xacDebugPushEach("--debug-src", nth(1n, parts), cons(nth(0n, parts), cons("--debug-comp-dir", acc))));
+    return xacPushOptKv(
+      xacDebugPushEach("--debug-map", xacDebugMapStrs(nth(3n, parts), null), a1),
+      "--debug-rt-root",
+      nth(4n, parts)
+    );
+  }
+}
+
+/** `OLD=NEW` strings of `(old . new)` pairs, in order. */
+export function xacDebugMapStrs(ps: unknown, acc: XacStrlist): XacStrlist {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xacDebugMapStrs(tail(ps), cons((head(head(ps)) + "=" + tail(head(ps))), acc));
+  }
+}
+
+/** Push `flag path` for every path onto the reversed argv `acc`. */
+export function xacDebugPushEach(flag: string, paths: XacStrlist, acc: XacStrlist): XacStrlist {
+  if ((paths === null)) {
+    return acc;
+  } else {
+    return xacDebugPushEach(flag, tail(paths), cons(head(paths), cons(flag, acc)));
+  }
+}
+
+/**
  * Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
  * the `*-full-prof` entry with the flag argument list.
  */
@@ -314,7 +573,12 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
       const base = ((al_truthy(isA64) && al_truthy(coop)) ? "xa-acr-compile-a64-elf-coop-packed" : ((al_truthy(isA64) && al_truthy(o2)) ? "xa-acr-compile-a64-elf-o2-packed" : (al_truthy(isA64) ? "xa-acr-compile-a64-elf-packed" : (al_truthy(coop) ? "xa-acr-compile-elf-coop-packed" : (al_truthy(o2) ? "xa-acr-compile-elf-o2-packed" : "xa-acr-compile-elf-packed")))));
       const entry = (al_truthy(opts.get("acr-rt-qos")) ? xacAcrRtQosEntry(base) : base);
       return append([compiler, "--call", entry], inFlags, tail_2);
-    })() : (al_truthy(useFull) ? append(
+    })() : (al_truthy(opts.get("debug-spec")) ? append(
+      [compiler, "--call", "xa-compile-air-m4b-elf-dbg"],
+      inFlags,
+      ["--args", xacAirDbgArgs(opts, opts.get("debug-spec"))],
+      tail_2
+    ) : (al_truthy(useFull) ? append(
       [
         compiler,
         "--call",
@@ -339,7 +603,7 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
       ],
       inFlags,
       tail_2
-    ))));
+    )))));
     return sysExec(cmd, "");
   }
 }
@@ -347,7 +611,11 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
 /** Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size. */
 /** @caps (!io !fs !exec !try) */
 export function xacBuildElfAs(opts: XacOpts, compiler: string, binPath: string, bname: string, t0: bigint, emitOk: boolean): bigint {
-  const ex = xacRunElfCompile(opts, compiler, binPath);
+  const ex = xacRunElfCompile((
+    al_truthy(opts.get("debug-info"))
+      ? mapPut(opts, "debug-spec", xacDebugSpec(opts, compiler))
+      : opts
+  ), compiler, binPath);
   const rc = nth(0n, ex);
   const out = nth(1n, ex);
   const err = nth(2n, ex);
@@ -394,7 +662,10 @@ export function xacFastEligibleP(opts: XacOpts): boolean {
             al_bool((opts.get("emit-air-l") === null)) &&
             (
               al_bool((opts.get("xao-cache") === null)) &&
-              (al_bool((opts.get("gc-size") === null)) && al_bool((opts.get("profile") === null)))
+              (
+                al_bool((opts.get("gc-size") === null)) &&
+                (al_bool((opts.get("profile") === null)) && al_bool((opts.get("debug-info") === null)))
+              )
             )
           )
         )
@@ -692,7 +963,7 @@ export function xacStockObjCompileArgv(opts: XacOpts, compiler: string, objPath:
       ? xacPushOptKv(r10a, "--aln-manifest", man)
       : xacPushOptKv(r10a, "--file", opts.get("file"))
   );
-  return reverse(r11);
+  return reverse(xacDebugObjFlags(opts.get("debug-parts"), r11));
 }
 
 /** Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l"). */
@@ -1044,7 +1315,11 @@ function xacDoCompileObjAt(opts: XacOpts, compiler: string, t0: bigint): bigint 
         tmpDir(xacBuildStagingDir(dest))(),
         (() => {
           const stagedObj = xacPathJoin(tmpDir, xacStagedObjName(opts));
-          const cmd = xacObjCompileArgv(opts, compiler, stagedObj);
+          const cmd = xacObjCompileArgv((
+            al_truthy(opts.get("debug-info"))
+              ? mapPut(opts, "debug-parts", xacDebugParts(opts, compiler))
+              : opts
+          ), compiler, stagedObj);
           const ex = sysExec(cmd, "");
           const rc = nth(0n, ex);
           const out = nth(1n, ex);
@@ -2180,6 +2455,8 @@ function xacDoCompileSt(opts: XacOpts, selfDir: string, t0: bigint, cachedFileSt
   const fileSt = ((fileP === null) ? null : (al_truthy(cachedFileSt) ? cachedFileSt : xacTryStat(fileP)));
   if ((al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit")))) {
     return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1n, t0);
+  } else if ((!(xacDebugInfoErr(opts) === null))) {
+    return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1n, t0);
   } else if (((fileP === null) && (manP === null))) {
     return xacErrOpts(
       opts,

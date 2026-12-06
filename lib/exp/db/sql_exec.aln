@@ -1,0 +1,310 @@
+;;; PostgreSQL-facing SQL adaptations for the bounded exp.sql relational executor.
+(module exp.db.sql_exec
+  (export sql-command SqlCommand sqlcommand-stmt sqlcommand-body sqlcommand-returning
+    sql-index-ddls sql-index-ddl sql-index-known-p sql-record-index sql-create-table sql-hidden-table-p sql-guard-write
+    sql-normalize pg-select-text sql-param-count sql-returning-query sql-describe-query)
+  (import result :as res)
+  (import exp.sql :as sql)
+  (import exp.sql_parse :as p)
+  (import exp.sql_lex :as lex)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.sql_render :as sr)
+
+  ;; Parsed command and the validated INSERT/RETURNING source spans.
+  (struct SqlCommand (stmt p/Stmt) (body str) (returning str))
+
+  ;; Bridge parser diagnostics into the storage error domain.
+  (def- parsed-command ((src str)) -> (res/Result SqlCommand str)
+    (catch-return
+      (let ((ps (p/make-ps (lex/lex src) src 32)))
+        (bind (stmt n) (p/p-stmt ps 0)
+          (cond
+            ((p/is ps n "returning")
+             (match stmt
+               ((p/SInsert _ _ rows _ _)
+                (if (null rows) (res/Err "RETURNING requires INSERT VALUES")
+                  (let* ((body-end (lex/tok-pos (p/tk ps n)))
+                         (start (lex/tok-end (p/tk ps n)))
+                         (end (returning-end ps (fx+ n 1) t)))
+                    (if (fx< end 0) (res/Err "expected RETURNING column list or *")
+                      (res/Ok (make-sqlcommand stmt (sub src 0 body-end) (sub src start end)))))))
+               (_ (res/Err "RETURNING requires INSERT VALUES"))))
+            ((command-end-p ps n) (res/Ok (make-sqlcommand stmt src "")))
+            (t (res/Err "expected exactly one SQL statement")))))))
+
+  ;; Accept only a column list (or a single star), with one optional terminator.
+  (def- returning-end ((ps p/Ps) (i i64) (first bool)) -> i64
+    (let* ((tok (p/tk ps i)) (next (fx+ i 1)) (kind (lex/tok-kind tok)))
+      (cond
+        ((and first (p/is ps i "*") (command-end-p ps next)) (lex/tok-end tok))
+        ((or (fx= kind 2) (and (fx= kind 1) (not (lex/reserved-p (lex/tok-text tok)))))
+         (cond ((p/is ps next ",") (returning-end ps (fx+ next 1) nil))
+               ((command-end-p ps next) (lex/tok-end tok))
+               (t -1)))
+        (t -1))))
+
+  ;; Recognize the end of one statement without accepting another command.
+  (def- command-end-p ((ps p/Ps) (i i64)) -> bool
+    (fx= (lex/tok-kind (p/tk ps (if (p/is ps i ";") (fx+ i 1) i))) 8))
+
+  ;; Bound parser input before turning it into a token vector.
+  (def sql-command ((src str)) -> (res/Result SqlCommand dbt/DbErr)
+    (if (fx> (len src) 65536) (res/Err (dbt/DbErrRange "SQL command exceeds 64 KiB"))
+      (match (parsed-command src)
+        ((res/Err e) (res/Err (dbt/DbErrSql e)))
+        ((res/Ok cmd) (res/Ok cmd)))))
+
+  ;; Describe INSERT RETURNING by binding its projection without staging or executing a write.
+  (def sql-returning-query ((src str)) -> (res/Result str dbt/DbErr)
+    (match (sql-command src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cmd)
+       (match (sqlcommand-stmt cmd)
+         ((p/SInsert table _ _ _ _)
+          (if (equal (sqlcommand-returning cmd) "") (res/Ok "")
+            (match (sr/sql-quote-ident table)
+              ((res/Err e) (res/Err e))
+              ((res/Ok qname) (res/Ok (cat "SELECT " (sqlcommand-returning cmd) " FROM " qname " LIMIT 0"))))))
+         (_ (res/Ok ""))))))
+
+  ;; Reserve one internal table for index definitions, persisted via ordinary WAL operations.
+  (def- catalog-name () -> str "__aliendb_sql_indexes")
+
+  ;; Hide SQL implementation metadata from projected tables and PostgreSQL catalogs.
+  (def sql-hidden-table-p ((name str)) -> bool (equal (string-downcase name) (catalog-name)))
+
+  ;; Reserve a write-set key outside the native row key namespace, per SQL target table.
+  ;; SQL writes and CREATE INDEX share the key, including writers with older snapshots.
+  (def sql-guard-write ((tx st/DbTxn) (name str)) -> st/DbTxn
+    (let ((keys (st/dbtxn-touched-keys tx)))
+      (if (null keys) tx
+        (st/make-dbtxn (st/dbtxn-base-snap tx) (st/dbtxn-staging-snap tx) (st/dbtxn-ops tx)
+          (put keys (cat "sql-table:" (string-downcase name)) t) (st/dbtxn-touched-tables tx)
+          (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx)))))
+
+  ;; Pick a table ID without assuming IDs in an imported snapshot are contiguous.
+  (def- free-table-id ((snap st/DbSnap) (id i64)) -> i64
+    (if (has (st/dbsnap-tables snap) id) (free-table-id snap (fx+ id 1)) id))
+
+  ;; Define the internal schema once so an unrelated native table cannot receive catalog rows.
+  (def- catalog-cols () -> (list dbt/ColDef)
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "name" 'str nil "")
+          (dbt/make-coldef "target" 'str nil "") (dbt/make-coldef "column_name" 'str nil "")
+          (dbt/make-coldef "is_unique" 'bool nil "")))
+
+  ;; Store a native lookup for the SQL index name, independent of the target's projected index.
+  (def- catalog-indexes () -> (list dbt/IndexDef)
+    (list (dbt/make-indexdef "by_name" "name" nil)))
+
+  ;; Validate the reserved schema before reading or allocating catalog rows.
+  (def- index-catalog ((snap st/DbSnap)) -> (res/Result (? st/TableData) dbt/DbErr)
+    (match (st/db-table-by-name snap (catalog-name))
+      ((res/Err (dbt/DbErrNotFound _)) (res/Ok nil))
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (let ((sc (st/tabledata-schema td)))
+         (if (and (equal (dbt/tableschema-pk-col sc) "id") (equal (dbt/tableschema-cols sc) (catalog-cols))
+                  (equal (dbt/tableschema-indexes sc) (catalog-indexes)))
+           (res/Ok td) (res/Err (dbt/DbErrConstraint "invalid reserved SQL index catalog schema")))))))
+
+  ;; Stage creation of the catalog only when the first index is registered.
+  (def- ensure-catalog ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (match (index-catalog snap)
+        ((res/Err e) (res/Err e))
+        ((res/Ok td)
+         (if (not (null td)) (res/Ok tx)
+           (st/db-txn-create-table tx
+             (dbt/make-tableschema (free-table-id snap 1) (catalog-name) 1 "id" (catalog-cols) (catalog-indexes) 'local)))))))
+
+  ;; Quote inert identifiers from the catalog instead of persisting executable SQL text.
+  (def sql-index-ddl ((name str) (table str) (col str) (uniq bool)) -> (res/Result str dbt/DbErr)
+    (match (sr/sql-quote-ident name)
+      ((res/Err e) (res/Err e))
+      ((res/Ok qname)
+       (match (sr/sql-quote-ident table)
+         ((res/Err e) (res/Err e))
+         ((res/Ok qtable)
+          (match (sr/sql-quote-ident col)
+            ((res/Err e) (res/Err e))
+            ((res/Ok qcol) (res/Ok (cat (if uniq "CREATE UNIQUE INDEX " "CREATE INDEX ")
+                                       qname " ON " qtable " (" qcol ")")))))))))
+
+  ;; Rebuild SQL indexes from typed definitions and current snapshot rows.
+  (def sql-index-ddls ((snap st/DbSnap)) -> (res/Result (list str) dbt/DbErr)
+    (match (index-catalog snap)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (cond ((null td) (res/Ok nil))
+             ((fx> (len (st/tabledata-rows td)) 256) (res/Err (dbt/DbErrRange "SQL index catalog exceeds 256 definitions")))
+             (t (index-ddls-loop (st/db-snap-all-rows snap (dbt/tableschema-id (st/tabledata-schema td))) nil))))))
+
+  ;; Validate every durable catalog row before exposing it to the SQL planner.
+  (def- index-ddls-loop ((rows (list dbt/DbRow)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
+    (if (null rows) (res/Ok (reverse acc))
+      (match (dbt/dbrow-vals (car rows))
+        ((vec _ (dbt/DbText name) (dbt/DbText table) (dbt/DbText col) (dbt/DbBool uniq))
+         (match (sql-index-ddl name table col uniq)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ddl) (index-ddls-loop (cdr rows) (cons ddl acc)))))
+        (_ (res/Err (dbt/DbErrConstraint "invalid SQL index catalog row"))))))
+
+  ;; The catalog's native hash index supports idempotent CREATE INDEX IF NOT EXISTS.
+  (def sql-index-known-p ((snap st/DbSnap) (name str)) -> bool
+    (let ((id (get (st/dbsnap-name-to-id snap) (catalog-name))))
+      (and (not (null id)) (not (null (st/db-index-eq snap id "by_name" (dbt/DbText name)))))))
+
+  ;; Find an unused catalog primary key even after a native removal leaves holes.
+  (def- free-index-pk ((rows (map i64 dbt/DbRow)) (pk i64)) -> i64
+    (if (has rows pk) (free-index-pk rows (fx+ pk 1)) pk))
+
+  ;; Register a validated SQL definition in the same transaction as its target write guard.
+  (def sql-record-index ((tx st/DbTxn) (name str) (table str) (col str) (uniq bool)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (ensure-catalog (sql-guard-write tx table))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx2)
+       (let* ((snap (st/dbtxn-staging-snap tx2))
+              (id (get (st/dbsnap-name-to-id snap) (catalog-name)))
+              (rows (st/tabledata-rows (get (st/dbsnap-tables snap) id))))
+         (if (fx>= (len rows) 256) (res/Err (dbt/DbErrRange "SQL index catalog exceeds 256 definitions"))
+           (let ((pk (free-index-pk rows 0)))
+             (st/db-txn-put tx2 id (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText name) (dbt/DbText table)
+                                                          (dbt/DbText col) (dbt/DbBool uniq))))))))))
+
+  ;; Map SQL types that can be represented without losing the native storage type.
+  (def- storage-type ((decl str)) -> sym
+    (let ((name (string-downcase decl)))
+      (cond
+        ((or (equal name "integer") (equal name "int") (equal name "bigint")
+             (equal name "smallint") (equal name "int8") (equal name "int4")) 'i64)
+        ((or (equal name "text") (equal name "varchar") (equal name "character varying")) 'str)
+        ((or (equal name "real") (equal name "float8") (equal name "double precision")) 'real)
+        ((or (equal name "bool") (equal name "boolean")) 'bool)
+        (t 'unsupported))))
+
+  ;; Validate column types and constraints before any schema operation is staged.
+  (def- table-cols ((cols (list p/ColDef)) (table-pk str) (pk str) (names (map str bool)) (acc (list dbt/ColDef)))
+      -> (res/Result (pair str (list dbt/ColDef)) dbt/DbErr)
+    (if (null cols)
+      (if (equal pk "") (res/Err (dbt/DbErrUnsupported "CREATE TABLE requires an integer PRIMARY KEY"))
+        (res/Ok (cons pk (reverse acc))))
+      (match (car cols)
+        ((p/ColDef name decl _has primary _desc required unique default)
+         (let* ((ty (storage-type decl)) (key (or primary (equal table-pk name))))
+           (cond
+             ((has names name) (res/Err (dbt/DbErrSql "duplicate column in CREATE TABLE")))
+             ((or (eq ty 'unsupported) unique (not (null default))
+                  (and primary (not (equal table-pk "")))
+                  (and key (or (not (eq ty 'i64)) (not (equal pk "")))))
+              (res/Err (dbt/DbErrUnsupported "unsupported type, default, or constraint in CREATE TABLE")))
+             (t (table-cols (cdr cols) table-pk (if key name pk) (put names name t)
+                  (cons (dbt/make-coldef name ty (not (or required key)) "") acc)))))))))
+
+  ;; Accept only a single table-level primary-key column, or require it inline.
+  (def- table-pk-name ((constraints (list p/TblCons))) -> (? str)
+    (cond
+      ((null constraints) "")
+      ((not (null (cdr constraints))) nil)
+      (t (match (car constraints)
+           ((p/TblCons kind cols) (if (and (fx= kind 1) (fx= (len cols) 1)) (car cols) nil))))))
+
+  ;; Reject schemas that cannot be round-tripped into the existing SQL projection.
+  (def- register-table ((tx st/DbTxn) (sc dbt/TableSchema)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (sr/db-render-ddl (sr/DialectSqlite) sc)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ddl)
+       (match (sql/sql-exec (sql/sql-open-limits 1 32) ddl)
+         ((res/Err e) (res/Err (dbt/DbErrSql e)))
+         ((res/Ok _) (st/db-txn-create-table tx sc))))))
+
+  ;; Stage supported CREATE TABLE DDL as a native schema registration.
+  (def sql-create-table ((tx st/DbTxn) (stmt p/Stmt)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match stmt
+      ((p/SCreate name ifne cols constraints query)
+       (let* ((snap (st/dbtxn-staging-snap tx)) (pk (table-pk-name constraints)))
+         (cond
+           ((sql-hidden-table-p name) (res/Err (dbt/DbErrUnsupported "reserved SQL relation name")))
+           ((has (st/dbsnap-name-to-id snap) name)
+            (if ifne (res/Ok tx) (res/Err (dbt/DbErrSql "table already exists"))))
+           ((or (null pk) (not (null query)) (fx> (len cols) 128))
+            (res/Err (dbt/DbErrUnsupported "CREATE TABLE requires explicit columns and one integer PRIMARY KEY (128 columns max)")))
+           (t
+            (match (table-cols cols pk "" (map) nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok spec)
+               (register-table tx (dbt/make-tableschema (free-table-id snap 1) name 1
+                                                       (car spec) (cdr spec) nil 'local))))))))
+      (_ (res/Err (dbt/DbErrSql "expected CREATE TABLE")))))
+
+  ;; Rewrite only grammar tokens outside quoted strings and comments. SQLite requires LIMIT before OFFSET.
+  (def sql-normalize ((src str) (postgres bool)) -> (res/Result str str)
+    (catch-return (res/Ok (rewrite-sql src (lex/lex src) 0 0 0 nil nil nil nil postgres nil))))
+
+  ;; Insert PostgreSQL default NULL ordering and normalize OFFSET-only and LIMIT ALL syntax.
+  (def- rewrite-sql ((src str) (ts (vec lex/Tok)) (i i64) (pos i64) (depth i64) (ordering bool)
+                      (desc bool) (explicit bool) (limited bool) (postgres bool) (acc (list str))) -> str
+    (let* ((tok (at ts i)) (start (lex/tok-pos tok)) (end (lex/tok-end tok))
+           (kind (lex/tok-kind tok)) (raw (lex/tok-text tok))
+           (word (if (or (fx= kind 1) (fx= kind 6)) raw ""))
+           (top (fx= depth 0))
+           (boundary (and top (or (fx= kind 8) (equal word ",") (equal word ";")
+                                  (equal word "limit") (equal word "offset"))))
+           (suffix (if (and postgres ordering boundary (not explicit))
+                     (if desc "\n NULLS FIRST " "\n NULLS LAST ") ""))
+           (prefix (cat (sub src pos start) suffix)))
+      (if (fx= kind 8) (bytes-concat (reverse (cons prefix acc)))
+        (let* ((next (at ts (fx+ i 1)))
+               (by (and top (equal word "order") (fx= (lex/tok-kind next) 1) (equal (lex/tok-text next) "by")))
+               (all (and top (equal word "limit") (fx= (lex/tok-kind next) 1) (equal (lex/tok-text next) "all")))
+               (offset (and top (equal word "offset") (not limited)))
+               (dep (cond ((equal word "(") (fx+ depth 1)) ((equal word ")") (fx- depth 1)) (t depth))))
+          (rewrite-sql src ts (fx+ i (if all 2 1)) (if all (lex/tok-end next) end) dep
+                 (or by (and ordering (or (not boundary) (equal word ","))))
+                 (and (not boundary) (or desc (and top (equal word "desc"))))
+                 (and (not boundary) (or explicit (and top (equal word "nulls"))))
+                 (and (not (equal word ";")) (or limited (and top (equal word "limit")))) postgres
+                 (cons (cond (all "LIMIT -1") (offset "LIMIT -1 OFFSET") (t (sub src start end)))
+                       (cons prefix acc)))))))
+
+  ;; Bind SELECT columns without materializing a result or evaluating a parameterized limit.
+  (def sql-describe-query ((src str)) -> (res/Result str str)
+    (match (parsed-command src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cmd)
+       (match (sqlcommand-stmt cmd)
+         ((p/SSelect _)
+          (catch-return (res/Ok (cat (sub src 0 (select-tail (lex/lex src) 0 0)) "\n LIMIT 0"))))
+         (_ (res/Err "expected SELECT for row metadata"))))))
+
+  ;; Locate the top-level pagination clause or terminator, never token lookalikes in expressions.
+  (def- select-tail ((ts (vec lex/Tok)) (i i64) (depth i64)) -> i64
+    (let* ((tok (at ts i)) (kind (lex/tok-kind tok)) (word (lex/tok-text tok)))
+      (cond
+        ((or (fx= kind 8) (and (fx= depth 0) (or (and (fx= kind 6) (equal word ";"))
+                    (and (fx= kind 1) (or (equal word "limit") (equal word "offset")))))) (lex/tok-pos tok))
+        ((and (fx= kind 6) (equal word "(")) (select-tail ts (fx+ i 1) (fx+ depth 1)))
+        ((and (fx= kind 6) (equal word ")")) (select-tail ts (fx+ i 1) (fx- depth 1)))
+        (t (select-tail ts (fx+ i 1) depth)))))
+
+  ;; Determine Bind arity from tokens, including when libpq supplies no parameter OIDs.
+  (def sql-param-count ((src str)) -> (res/Result i64 str)
+    (catch-return (res/Ok (param-max (lex/lex src) 0 0))))
+
+  ;; Ignore parameter lookalikes in comments, strings and quoted identifiers.
+  (def- param-max ((ts (vec lex/Tok)) (i i64) (largest i64)) -> i64
+    (if (fx>= i (len ts)) largest
+      (let ((n (lex/tok-num (at ts i))))
+        (param-max ts (fx+ i 1) (if (fx> n largest) n largest)))))
+
+  ;; Normalize whitespace and case only for matching fixed, tokenized session/catalog queries.
+  (def pg-select-text ((src str)) -> (res/Result (list str) str)
+    (catch-return (res/Ok (token-words (lex/lex src) 0 nil))))
+
+  ;; Preserve quoted identifiers and values so they cannot masquerade as session keywords.
+  (def- token-words ((ts (vec lex/Tok)) (i i64) (acc (list str))) -> (list str)
+    (let* ((tok (at ts i)) (kind (lex/tok-kind tok)) (txt (lex/tok-text tok)))
+      (cond
+        ((fx= kind 8) (reverse acc))
+        ((and (fx= kind 6) (equal txt ";") (fx= (lex/tok-kind (at ts (fx+ i 1))) 8)) (reverse acc))
+        (t (token-words ts (fx+ i 1) (cons (if (or (fx= kind 1) (fx= kind 6)) txt "") acc)))))))

@@ -21,8 +21,11 @@ pub fn al_int_mul(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
-/// TCP port number used for local loopback actor node communication.
-pub type Port = i64;
+/// Valid TCP port number (1..65535) used for local loopback actor node communication.
+pub type Port = i64 /* refine p: (and (>= p 1) (<= p 65535)) */;
+
+/// Closed singleton reply tag carried by verified TcpOk messages.
+pub type TcpOkTag = Symbol /* 'tcp-actors-ok */;
 
 /// Integer vector payload transmitted inside TCP actor request messages.
 pub type PayloadVec = Vec<i64>;
@@ -40,7 +43,7 @@ pub type TcpReplyList = Vec<AlienVal<(Symbol, AlienInt)>>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum TcpMsg {
     TcpReq(AlienInt, PayloadVec),
-    TcpOk(Symbol, AlienInt, i64),
+    TcpOk(TcpOkTag, AlienInt, i64),
 }
 
 /// Handle to a peer actor node speaking the TcpMsg protocol, making every send statically checked.

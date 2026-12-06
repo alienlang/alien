@@ -1,7 +1,8 @@
 ;;; Pure IP addressing, CIDR algebra and persistent routing. No sockets or I/O.
 (module exp.cidr
   (import result :as res)
-  (export IpAddr ipaddr-p ipaddr-width ipaddr-w0 ipaddr-w1 ipaddr-w2 ipaddr-w3
+  (export IpWidth U32Limb PrefixLen IpClass
+          IpAddr ipaddr-p ipaddr-width ipaddr-w0 ipaddr-w1 ipaddr-w2 ipaddr-w3
           Cidr cidr-p cidr-prefix ipv4 ipv6 ipv4-parse ipv6-parse ip-parse ip-format
           cidr-make cidr-parse cidr-parse-strict cidr-format cidr-contains-ip?
           cidr-contains-cidr? cidr-overlaps? cidr-network cidr-broadcast
@@ -10,11 +11,27 @@
           ip-classify ip-is-global? ip-is-private? ip-is-loopback? ip-is-link-local?
           ip-is-multicast? ip-is-unspecified? ip-unwrap-mapped)
 
+  ;; Address family bit width: 32 for IPv4 or 128 for IPv6.
+  (type IpWidth (i64 w (or (= w 32) (= w 128))))
+
+  ;; Unsigned 32-bit network-order address limb.
+  (type U32Limb (i64 x (and (>= x 0) (<= x 4294967295))))
+
+  ;; CIDR network prefix length in bits (0..32 for IPv4, 0..128 for IPv6).
+  (type PrefixLen (i64 p (and (>= p 0) (<= p 128))))
+
+  ;; Closed union of IANA special-purpose and global IP address policy categories.
+  (type IpClass (or 'global 'private 'loopback 'link-local 'multicast 'unspecified
+                    'this-network 'shared 'protocol 'protocol-global 'nat64
+                    'nat64-non-global 'nat64-local 'nat64-discovery 'documentation
+                    'deprecated-relay 'benchmarking 'broadcast 'reserved 'teredo
+                    'discard 'dummy 'six-to-four 'segment-routing 'site-local))
+
   ;; Limbs are unsigned, in network order. IPv4 uses only w0.
-  (struct IpAddr (width i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
+  (struct IpAddr (width IpWidth) (w0 U32Limb) (w1 U32Limb) (w2 U32Limb) (w3 U32Limb))
 
   ;; A family-specific, masked network. The raw constructors stay private.
-  (struct Cidr (addr IpAddr) (prefix i64))
+  (struct Cidr (addr IpAddr) (prefix PrefixLen))
 
   ;; Bounded exact integer conversion. f64 is exact throughout the accepted u32 range.
   (def- (bounded a) ((x a) (max i64)) -> i64
@@ -499,7 +516,7 @@
       (lpmtrie-with-v6 trie (delete-node (lpmtrie-v6 trie) net))))
 
   ;; Classify IPv4 protocol assignments by their longest applicable registered prefix.
-  (def- v4-special ((w i64)) -> sym
+  (def- v4-special ((w i64)) -> IpClass
     (let ((b (fxand (fxshr w 16) 255)) (c (fxand (fxshr w 8) 255)))
       (case (fxshr w 24)
         (0 (if (fx= w 0) 'unspecified 'this-network))
@@ -535,7 +552,7 @@
                 (t 'global))))))
 
   ;; IPv6 assignments within 2001::/23, with the registry's globally reachable exceptions.
-  (def- ietf-special ((a IpAddr) (b i64)) -> sym
+  (def- ietf-special ((a IpAddr) (b i64)) -> IpClass
     (let ((w1 (ipaddr-w1 a)) (w2 (ipaddr-w2 a)) (w3 (ipaddr-w3 a)))
       (cond
         ((fx= b 0) 'teredo)
@@ -546,7 +563,7 @@
         (t 'protocol))))
 
   ;; Classify special IPv6 unicast, multicast, and currently unallocated space.
-  (def- v6-special ((a IpAddr)) -> sym
+  (def- v6-special ((a IpAddr)) -> IpClass
     (let* ((w0 (ipaddr-w0 a)) (w1 (ipaddr-w1 a)) (w2 (ipaddr-w2 a)) (w3 (ipaddr-w3 a))
            (h (fxshr w0 16)) (b (fxand w0 65535)))
       (cond
@@ -576,7 +593,7 @@
         (t 'reserved))))
 
   ;; Return the most specific policy category; mapped addresses inherit IPv4 policy.
-  (def ip-classify ((addr IpAddr)) -> sym
+  (def ip-classify ((addr IpAddr)) -> IpClass
     (let ((a (ip-unwrap-mapped addr)))
       (if (fx= (ipaddr-width a) 32) (v4-special (ipaddr-w0 a)) (v6-special a))))
 

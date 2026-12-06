@@ -16293,7 +16293,8 @@ def xa_air_m4b_worker_cmod(mod, prof):
         xa_cmod_xcmobjpfx(mod),
         xa_cmod_xcmpure(mod),
         xa_cmod_o2_p(mod),
-        xa_cmod_xcmqlbls(mod)
+        xa_cmod_xcmqlbls(mod),
+        None
     )
 
 # Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
@@ -17323,11 +17324,11 @@ def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, i
     sstf = (sstf0 if (top_cres is None) else xa_air_append_chunk_code(top_cres, 4194304, sstf0))
     rtdata = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms)
     udata = xa_air_m4b_user_data_qs(modf, tail(iq))
-    return xa_stream_finish_elf_opts(
+    return xa_dwarf_finish_elf(
+        modf,
         sstf,
         rtdata,
         udata,
-        0,
         (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
     )
 
@@ -17460,11 +17461,11 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
         )
         rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms)
         udata = xa_air_m4b_user_data_qs(modf, tail(iq))
-        return xa_stream_finish_elf_opts(
+        return xa_dwarf_finish_elf(
+            modf,
             sstf,
             rtdata,
             udata,
-            0,
             (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
         )
 
@@ -17688,11 +17689,11 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
                 )
                 rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms)
                 udata = xa_air_m4b_user_data_qs(modf, tail(iq))
-                return xa_stream_finish_elf_opts(
+                return xa_dwarf_finish_elf(
+                    modf,
                     sstf,
                     rtdata,
                     udata,
-                    0,
                     (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
                 )
     else:
@@ -17748,11 +17749,11 @@ def xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod):
     )
     rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms)
     udata = xa_build_user_data_pooled(modf)
-    return xa_stream_finish_elf_opts(
+    return xa_dwarf_finish_elf(
+        modf,
         sstf,
         rtdata,
         udata,
-        0,
         (("M4B_X64_" + "JIT_V01") if al_truthy(jit_note_p) else None)
     )
 
@@ -18953,7 +18954,7 @@ def xa_obj_cli_parse(av, opts):
         elif al_equal(a, "--aln-manifest"):
             return xa_obj_cli_parse(tail(rest), map_put(opts, "manifest", head(rest)))
         else:
-            raise RuntimeError(("xa-compile-air-obj-cli: unknown option: " + str(a)))
+            return xa_dwarf_obj_cli_opt(a, rest, opts)
 
 # Validate the decimal size and apply the native startup minimum and page rounding.
 def xa_obj_main_nursery_bytes(raw):
@@ -19009,7 +19010,7 @@ def xa_compile_air_obj_cli():
     tc_mode = opts.get("tc")
     nursery_bytes = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), td)
     xa_compile_air_obj_opts_stash(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, al_bool((not (opts.get("eval-host") is None))))
-    return 0
+    return xa_dwarf_obj_cli_post(opts, out_obj)
 
 # The first cell of `symalist` (or nil) whose entry name is a string with length bit set in `lmask` (lengths of 60
 # and more always pass), see `xa-jit-sym-len-mask`. A call-free loop (one tag and one length test per entry, no string

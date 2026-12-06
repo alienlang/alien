@@ -6525,6 +6525,8 @@ func xaGtypInvArgOkP(a any, b any, subst any) any {
 		return true
 	} else if alTruthy(xaGtypGradualUnionOkP(da, db, subst)) {
 		return true
+	} else if alTruthy(xaSymUnionWidenOkP(da, db)) {
+		return true
 	} else if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
 		return xaGtypOrSetEqP(nth(1, da), nth(1, db))
 	} else if alTruthy(xaGtypOrP(da)) {
@@ -6547,6 +6549,8 @@ func xaGtypCovArgOkP(a any, b any, subst any) any {
 		return true
 	} else if (pairp(db) && alEqual(alHead(db), "?")) {
 		return xaGtypCovArgOkP(da, nth(1, db), subst)
+	} else if alTruthy(xaSymUnionWidenOkP(da, db)) {
+		return true
 	} else if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
 		return xaGtypOrSubsetP(nth(1, da), nth(1, db))
 	} else if (alTruthy(xaGtypOrP(da)) && (xaGtypOpenUvP(db) == nil)) {

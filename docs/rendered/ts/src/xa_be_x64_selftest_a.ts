@@ -2781,7 +2781,8 @@ export function xaBeX64SelftestC4(s: unknown): unknown {
     "_p2_",
     xaCmodXcmpure(cmod0),
     xaCmodXcmo2(cmod0),
-    xaCmodXcmqlbls(cmod0)
+    xaCmodXcmqlbls(cmod0),
+    null
   );
   const parLblOk = al_equal(head(xaBeX64NewDataLbl("xjtbl_", [null, null, parCmod])), "_p2_xjtbl_1");
   const negChk = xaBeX64CheckIr([[0n, "xfn_bad"], [21n]], true, 2n);

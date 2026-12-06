@@ -2791,7 +2791,8 @@ pub fn xa_be_x64_selftest_c4(s: Val) -> Val {
         "_p2_",
         xa_cmod_xcmpure(cmod0),
         xa_cmod_xcmo2(cmod0),
-        xa_cmod_xcmqlbls(cmod0)
+        xa_cmod_xcmqlbls(cmod0),
+        None
     );
     let par_lbl_ok = (head(xa_be_x64_new_data_lbl("xjtbl_", vec![None, None, par_cmod])) == "_p2_xjtbl_1");
     let neg_chk = xa_be_x64_check_ir(vec![vec![0, "xfn_bad"], vec![21]], true, 2);

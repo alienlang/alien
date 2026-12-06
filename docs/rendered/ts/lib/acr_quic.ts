@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 292 fns, 25 structs | 46 effectful]
+// [Alien pure view (ts) | 178 fns, 16 structs | 44 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -67,214 +67,19 @@ import * as tls from "./acr_tls";
 
 import * as sup from "./acr_supervisor";
 
+import * as acr_quic_wire from "./acr_quic_wire";
+
 export namespace acr_quic {
   // export: quicconfig, quicidentity, quicconn, quiclistener, quicstats, qkeys, qhdr, qpacket, qframe, fpadding, fping, fack, fresetstream, fstopsending, fcrypto, fnewtoken, fstream, fmaxdata, fmaxstreamdata, fmaxstreams, fblocked, fpathchallenge, fpathresponse, fconnclose, fhandshakedone, qmsg, qreply, qrbool, qrint, qrdata, qrconn, qrinfo, make-quicconfig, quicconfig-alpn, quicconfig-drop-every, quicconfig-pub, quicidentity-seed, quicidentity-pub, make-qkeys, qkeys-key, qkeys-iv, qkeys-hp, qhdr-long, qhdr-ptype, qhdr-dcid, qhdr-scid, qhdr-token, qhdr-pnoff, qhdr-end, qpacket-pn, qpacket-payload, make-quicconn, quicconn-pid, quicconn-client, quiclistener-port, quicstats-state, quicstats-cwnd, quicstats-ssthresh, quicstats-bif, quicstats-sent, quicstats-recv, quicstats-lost, quicstats-retx, quicstats-dropped, quicstats-srtt-us, quicstats-peer-code, quicstats-local-code, quicstats-streams, quic-hex, quic-unhex, quic-vlq-len, quic-vlq-encode, quic-vlq-decode, quic-vlq-decode-min, quic-pn-encode-len, quic-pn-decode, quic-encode-frame, quic-encode-frames, quic-decode-frames, quic-initial-secrets, quic-derive-keys, quic-protect-long, quic-protect-short, quic-parse-header, quic-unprotect, quic-new-identity, quic-server-config, quic-client-config, quic-config-with-drop, quic-config-with-windows, quic-listen, quic-listener-port, quic-listener-conns, quic-accept, quic-accept-async, quic-listener-close, quic-pn-window-add, quic-pn-window-dup, quic-debug-frames, quic-debug-dgrams, quic-debug-acks, quic-connect, quic-open-stream, quic-stream-send, quic-stream-recv, quic-stream-reset, quic-accept-stream, quic-accept-stream-async, quic-close, quic-stats
-
-  /** Encode the low 8 bits of v as one byte. */
-  // local
-  function b1(v: bigint): string {
-    return bytesByte((v & 255n));
-  }
-
-  /** Encode the low 16 bits of v big-endian. */
-  // local
-  function be16(v: bigint): string {
-    return (b1((v >> 8n)) + b1(v));
-  }
-
-  /** Encode the low 24 bits of v big-endian (handshake message lengths). */
-  // local
-  function be24(v: bigint): string {
-    return (b1((v >> 16n)) + b1((v >> 8n)) + b1(v));
-  }
-
-  /** Encode the low 32 bits of v big-endian. */
-  // local
-  function be32(v: bigint): string {
-    return (be16((v >> 16n)) + be16(v));
-  }
-
-  /** Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number). */
-  // local
-  function be64(v: bigint): string {
-    return (be32((v >> 32n)) + be32(v));
-  }
-
-  /** Read a big-endian 24-bit integer at offset i. */
-  // local
-  function rd24(s: string, i: bigint): bigint {
-    return (al_wrap((al_at(s, i) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 8n)) | al_at(s, al_wrap((i + 2n)))));
-  }
-
-  /** Read a big-endian 32-bit integer at offset i. */
-  // local
-  function rd32(s: string, i: bigint): bigint {
-    return (al_wrap((rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
-  }
-
-  /** Fold a bounded big-endian byte span into an integer for packet numbers and varints. */
-  // local
-  function beInt(s: string, i: bigint, end: bigint, acc: bigint): bigint {
-    if ((i >= end)) {
-      return acc;
-    } else {
-      return beInt(s, al_wrap((i + 1n)), end, (al_wrap((acc << 8n)) | al_at(s, i)));
-    }
-  }
-
-  /** Accumulate n copies of byte b into chunk list acc. */
-  // local
-  function repLoop(n: bigint, b: string, acc: readonly string[]): string {
-    if ((n <= 0n)) {
-      return bytesConcat(acc);
-    } else {
-      return repLoop(al_wrap((n - 1n)), b, cons(b, acc));
-    }
-  }
-
-  /** Build n zero bytes for padding, nonces and HKDF inputs. */
-  // local
-  function zeros(n: bigint): string {
-    if ((n <= 0n)) {
-      return "";
-    } else {
-      return zerosPos(n);
-    }
-  }
-
-  /** n > 0 zero bytes built from 8-byte chunks. */
-  // local
-  function zerosPos(n: bigint): string {
-    return repLoop((n >> 3n), bytesU64(0n), [al_sub(bytesU64(0n), 0n, (n & 7n))]);
-  }
-
-  /** XOR two byte strings over the length of a, building the result back to front. */
-  // local
-  function xorLoop(a: string, b: string, i: bigint, acc: readonly string[]): string {
-    if ((i < 0n)) {
-      return bytesConcat(acc);
-    } else {
-      return xorLoop(a, b, al_wrap((i - 1n)), cons(b1((al_at(a, i) ^ al_at(b, i))), acc));
-    }
-  }
-
-  /** XOR equal-length byte strings (nonce construction and header protection masks). */
-  // local
-  function xorBytes(a: string, b: string): string {
-    return xorLoop(a, b, al_wrap((al_len(a) - 1n)), null);
-  }
-
-  /** Accumulate byte differences so the comparison time depends only on the length. */
-  // local
-  function ctEqLoop(a: string, b: string, i: bigint, d: bigint): boolean {
-    if ((i >= al_len(a))) {
-      return al_bool((d === 0n));
-    } else {
-      return ctEqLoop(a, b, al_wrap((i + 1n)), (d | (al_at(a, i) ^ al_at(b, i))));
-    }
-  }
-
-  /** Constant-time equality for Finished verification. */
-  // local
-  function ctEq(a: string, b: string): boolean {
-    return ((al_len(a) === al_len(b)) ? ctEqLoop(a, b, 0n, 0n) : null);
-  }
-
-  /** Smaller of two fixnums. */
-  // local
-  function imin(a: bigint, b: bigint): bigint {
-    if ((a < b)) {
-      return a;
-    } else {
-      return b;
-    }
-  }
-
-  /** Larger of two fixnums. */
-  // local
-  function imax(a: bigint, b: bigint): bigint {
-    if ((a > b)) {
-      return a;
-    } else {
-      return b;
-    }
-  }
-
-  /** Lowercase hex digit for a nibble. */
-  // local
-  function hexNib(v: bigint): string {
-    return bytesByte(((v < 10n) ? al_wrap((48n + v)) : al_wrap((87n + v))));
-  }
-
-  /** Hex-encode s from the end so the chunk list comes out in order. */
-  // local
-  function hexLoop(s: string, i: bigint, acc: readonly string[]): string {
-    if ((i < 0n)) {
-      return bytesConcat(acc);
-    } else {
-      return hexLoop(s, al_wrap((i - 1n)), cons(hexNib((al_at(s, i) >> 4n)), cons(hexNib((al_at(s, i) & 15n)), acc)));
-    }
-  }
 
   /** Lowercase hex encoding of a byte string, used by tests and diagnostics. */
   export function quicHex(s: string): string {
     return hexLoop(s, al_wrap((al_len(s) - 1n)), null);
   }
 
-  /** Decode one hex digit to 0..15, or -1 when invalid. */
-  // local
-  function unhexVal(c: bigint): bigint {
-    if (((c >= 48n) && (c <= 57n))) {
-      return al_wrap((c - 48n));
-    } else if (((c >= 97n) && (c <= 102n))) {
-      return al_wrap((c - 87n));
-    } else if (((c >= 65n) && (c <= 70n))) {
-      return al_wrap((c - 55n));
-    } else {
-      return -1n;
-    }
-  }
-
-  /** Decode hex pairs from offset i, failing on any invalid digit. */
-  // local
-  function unhexLoop(s: string, i: bigint, acc: readonly string[]): string | null {
-    if ((i >= al_len(s))) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const h = unhexVal(al_at(s, i));
-      const l = unhexVal(al_at(s, al_wrap((i + 1n))));
-      if (((h < 0n) || (l < 0n))) {
-        return null;
-      } else {
-        return unhexLoop(s, al_wrap((i + 2n)), cons(b1((al_wrap((h << 4n)) | l)), acc));
-      }
-    }
-  }
-
   /** Decode a hex string to bytes, or nil for odd length or invalid digits. */
   export function quicUnhex(s: string): string | null {
-    if (((al_len(s) & 1n) === 1n)) {
-      return null;
-    } else {
-      return unhexLoop(s, 0n, null);
-    }
-  }
-
-  /** Decode a trusted constant hex string, failing loudly on a typo. */
-  // local
-  function hexc(s: string): string {
-    const r = quicUnhex(s);
-    if ((r === null)) {
-      throw new Error("acr_quic: bad hex constant");
-    } else {
-      return r;
-    }
-  }
-
-  /** Largest varint this implementation represents (fixnum ceiling 2^60-1, below the RFC's 2^62-1). */
-  // local
-  function vlqCeiling(): bigint {
-    return 1152921504606846975n;
+    return unhex(s);
   }
 
   /** Minimal encoded size of v in bytes (1, 2, 4 or 8). */
@@ -292,82 +97,18 @@ export namespace acr_quic {
 
   /** Minimal varint encoding of v, or nil when v is negative or above the fixnum ceiling. */
   export function quicVlqEncode(v: bigint): string | null {
-    if (((v < 0n) || (v > vlqCeiling()))) {
-      return null;
-    } else if ((v < 64n)) {
-      return b1(v);
-    } else if ((v < 16384n)) {
-      return be16((v | 16384n));
-    } else if ((v < 1073741824n)) {
-      return be32((v | 2147483648n));
-    } else {
-      return (be32(((v >> 32n) | 3221225472n)) + be32(v));
-    }
-  }
-
-  /** Encode a varint the implementation produced itself; an out-of-range value is a bug. */
-  // local
-  function vlq(v: bigint): string {
-    const e = quicVlqEncode(v);
-    if ((e === null)) {
-      throw new Error("acr_quic: varint out of range");
-    } else {
-      return e;
-    }
-  }
-
-  /** Encoded size announced by the two high bits of the first byte. */
-  // local
-  function vlqSizeAt(s: string, off: bigint): bigint {
-    return al_wrap((1n << ((al_at(s, off) >> 6n) & 63n)));
-  }
-
-  /** True when a complete varint fits before end and its value stays within the fixnum ceiling. */
-  // local
-  function vlqOk(s: string, off: bigint, end: bigint): boolean {
-    return (
-      al_bool((off >= 0n)) &&
-      (
-        al_bool((off < end)) &&
-        (
-          al_bool((al_wrap((off + vlqSizeAt(s, off))) <= end)) &&
-          (al_bool((al_at(s, off) < 192n)) || al_bool(((al_at(s, off) & 63n) < 16n)))
-        )
-      )
-    );
-  }
-
-  /** Value of the varint at off (caller has checked vlq-ok). */
-  // local
-  function vlqAt(s: string, off: bigint): bigint {
-    return beInt(s, al_wrap((off + 1n)), al_wrap((off + vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+    return vlqEncode(v);
   }
 
   /** Decode a varint at off as (value . next-offset), or nil when truncated or overflowing. */
   export function quicVlqDecode(s: string, off: bigint): [bigint, bigint] | null {
-    if (al_truthy(vlqOk(s, off, al_len(s)))) {
-      return cons(vlqAt(s, off), al_wrap((off + vlqSizeAt(s, off))));
-    } else {
-      return null;
-    }
+    return vlqDecode(s, off);
   }
 
   /** Like quic-vlq-decode but also rejects non-minimal encodings (required for frame types). */
   export function quicVlqDecodeMin(s: string, off: bigint): [bigint, bigint] | null {
     if ((al_truthy(vlqOk(s, off, al_len(s))) && (vlqSizeAt(s, off) === quicVlqLen(vlqAt(s, off))))) {
       return cons(vlqAt(s, off), al_wrap((off + vlqSizeAt(s, off))));
-    } else {
-      return null;
-    }
-  }
-
-  /** Read n consecutive varints before end as (values . next-offset), or nil when malformed. */
-  // local
-  function vlqs(s: string, off: bigint, end: bigint, n: bigint, acc: readonly bigint[]): [readonly bigint[], bigint] | null {
-    if ((n <= 0n)) {
-      return cons(reverse(acc), off);
-    } else if (al_truthy(vlqOk(s, off, end))) {
-      return vlqs(s, al_wrap((off + vlqSizeAt(s, off))), end, al_wrap((n - 1n)), cons(vlqAt(s, off), acc));
     } else {
       return null;
     }
@@ -403,12 +144,6 @@ export namespace acr_quic {
     }
   }
 
-  /** Low n bytes of pn, big-endian. */
-  // local
-  function pnBytes(pn: bigint, n: bigint): string {
-    return al_sub(be32(pn), al_wrap((4n - n)), 4n);
-  }
-
   /**
    * QUIC frames; FAck ranges are descending (largest . smallest) pairs, FBlocked kind is the
    * wire type 0x14..0x17 (DATA_BLOCKED, STREAM_DATA_BLOCKED, STREAMS_BLOCKED bidi/uni).
@@ -430,26 +165,6 @@ export namespace acr_quic {
   export function FPathResponse(data: string): QFrame { return { tag: "FPathResponse", data }; }
   export function FConnClose(app: boolean, code: bigint, ftype: bigint, reason: string): QFrame { return { tag: "FConnClose", app, code, ftype, reason }; }
   export function FHandshakeDone(): QFrame { return { tag: "FHandshakeDone" }; }
-
-  /** Encode the additional ACK ranges as gap/length varint pairs after the first range. */
-  // local
-  function encAckRanges(prevLo: bigint, rs: readonly [bigint, bigint][], acc: readonly string[]): string {
-    if ((rs === null)) {
-      return bytesConcat(reverse(acc));
-    } else {
-      const hi = head(head(rs));
-      const lo = tail(head(rs));
-      return encAckRanges(lo, tail(rs), cons((vlq(al_wrap((al_wrap((prevLo - hi)) - 2n))) + vlq(al_wrap((hi - lo)))), acc));
-    }
-  }
-
-  /** Encode an ACK frame (type 0x02) from descending ranges. */
-  // local
-  function encAck(delay: bigint, rs: readonly [bigint, bigint][]): string {
-    const hi = head(head(rs));
-    const lo = tail(head(rs));
-    return (b1(2n) + vlq(hi) + vlq(delay) + vlq(al_wrap((al_len(rs) - 1n))) + vlq(al_wrap((hi - lo))) + encAckRanges(lo, tail(rs), null));
-  }
 
   /** Wire encoding of one frame; STREAM frames always carry an explicit length. */
   export function quicEncodeFrame(f: QFrame): string {
@@ -557,69 +272,6 @@ export namespace acr_quic {
     return encFramesLoop(fs, null);
   }
 
-  /**
-   * Largest stream count we open or grant (index n has ID 4n+3, so more would pass the fixnum ceiling 2^60-1);
-   * received counts up to the RFC 9000 maximum 2^60 are legal and are clamped to it.
-   */
-  // local
-  function maxStreamCount(): bigint {
-    return 288230376151711744n;
-  }
-
-  /** Count a run of zero bytes (consecutive PADDING frames). */
-  // local
-  function zeroRun(s: string, i: bigint, end: bigint): bigint {
-    if (((i < end) && (al_at(s, i) === 0n))) {
-      return zeroRun(s, al_wrap((i + 1n)), end);
-    } else {
-      return i;
-    }
-  }
-
-  /**
-   * Stream count at off as (count . next-offset), nil when truncated or above the RFC 9000 maximum 2^60 (Sections
-   * 4.6, 18.2, 19.11, 19.14); 2^60's only encoding (d0 00 .. 00) exceeds the fixnum ceiling and reads as 2^60-1.
-   */
-  // local
-  function streamCountAt(s: string, off: bigint, end: bigint): [bigint, bigint] | null {
-    if (al_truthy(vlqOk(s, off, end))) {
-      return cons(vlqAt(s, off), al_wrap((off + vlqSizeAt(s, off))));
-    } else if (((off >= 0n) &&
-      (al_wrap((off + 8n)) <= end) &&
-      (al_at(s, off) === 208n) &&
-      (zeroRun(s, al_wrap((off + 1n)), al_wrap((off + 8n))) === al_wrap((off + 8n))))) {
-      return cons(vlqCeiling(), al_wrap((off + 8n)));
-    } else {
-      return null;
-    }
-  }
-
-  /** Decode additional ACK ranges, rejecting any that would go below packet number zero. */
-  // local
-  function decAckRanges(s: string, p: bigint, end: bigint, n: bigint, prevLo: bigint, acc: readonly [bigint, bigint][]): [readonly [bigint, bigint][], bigint] | null {
-    if ((n <= 0n)) {
-      return cons(reverse(acc), p);
-    } else {
-      const r = vlqs(s, p, end, 2n, null);
-      if ((r === null)) {
-        return null;
-      } else {
-        const gap = nth(0n, head(r));
-        const rl = nth(1n, head(r));
-        if (((gap < 0n) || (prevLo < 2n) || (gap > al_wrap((prevLo - 2n))))) {
-          return null;
-        } else {
-          const hi = al_wrap((al_wrap((prevLo - gap)) - 2n));
-          if (((rl < 0n) || (rl > hi))) {
-            return null;
-          } else {
-            return decAckRanges(s, tail(r), end, al_wrap((n - 1n)), al_wrap((hi - rl)), cons(cons(hi, al_wrap((hi - rl))), acc));
-          }
-        }
-      }
-    }
-  }
-
   /** Decode an ACK frame body (ECN counts are parsed and discarded for type 0x03). */
   // local
   function decAck(s: string, p: bigint, end: bigint, ecn: boolean): [QFrame, bigint] | null {
@@ -646,22 +298,6 @@ export namespace acr_quic {
             return cons(FAck(delay, cons(cons(largest, al_wrap((largest - first))), head(rr))), tail(after));
           }
         }
-      }
-    }
-  }
-
-  /** Decode a varint length followed by that many bytes as (bytes . next), or nil. */
-  // local
-  function decLenbytes(s: string, p: bigint, end: bigint): [string, bigint] | null {
-    if ((!(al_truthy(vlqOk(s, p, end))))) {
-      return null;
-    } else {
-      const n = vlqAt(s, p);
-      const q = al_wrap((p + vlqSizeAt(s, p)));
-      if (((n < 0n) || (n > al_wrap((end - q))))) {
-        return null;
-      } else {
-        return cons(al_sub(s, q, al_wrap((q + n))), al_wrap((q + n)));
       }
     }
   }
@@ -934,28 +570,6 @@ export namespace acr_quic {
     );
   }
 
-  /** Per-packet AEAD nonce: the IV XORed with the left-padded packet number. */
-  // local
-  function pnNonce(iv: string, pn: bigint): string {
-    return xorBytes(iv, (zeros(4n) + be64(pn)));
-  }
-
-  /** ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample. */
-  // local
-  function hpMask(hp: string, sample: string): string {
-    return al_sub((tls.chacha20Block(hp, bytesU32At(sample, 0n), al_sub(sample, 4n, 16n))), 0n, 5n);
-  }
-
-  /** Append zero bytes (PADDING frames) until payload has at least n bytes. */
-  // local
-  function padMin(payload: string, n: bigint): string {
-    if ((al_len(payload) >= n)) {
-      return payload;
-    } else {
-      return (payload + zeros(al_wrap((n - al_len(payload)))));
-    }
-  }
-
   /** Encrypt payload under hdr (ending with the packet number) and apply header protection. */
   // local
   function protect(hdr: string, pnoff: bigint, pnlen: bigint, pn: bigint, payload: string, k: QKeys, long: boolean): string {
@@ -1045,12 +659,6 @@ export namespace acr_quic {
         }
       }
     }
-  }
-
-  /** True when the reserved bits of an unmasked first byte are set (long 0x0c, short 0x18). */
-  // local
-  function reservedSet(long: boolean, b0: bigint): boolean {
-    return al_bool((!((b0 & (al_truthy(long) ? 12n : 24n)) === 0n)));
   }
 
   /**
@@ -1217,30 +825,6 @@ export namespace acr_quic {
     return quicconfigWithMaxStreamData(quicconfigWithMaxData(c, maxData), maxStreamData);
   }
 
-  /** One sent ack-eliciting packet awaiting acknowledgement. */
-  export interface QSent {
-    readonly pn: bigint;
-    readonly time: bigint;
-    readonly size: bigint;
-    readonly frames: readonly QFrame[];
-  }
-
-  /**
-   * Out-of-order reassembly chunks of one CRYPTO or STREAM receive side, ordered by start offset: an AVL
-   * tree whose nodes cache their height and chunk count (CkTip is the empty tree).
-   */
-  export type ChunkTree = { tag: "CkTip" } | { tag: "CkNode"; l: ChunkTree; k: bigint; v: string; r: ChunkTree; h: bigint; n: bigint };
-  export function CkTip(): ChunkTree { return { tag: "CkTip" }; }
-  export function CkNode(l: ChunkTree, k: bigint, v: string, r: ChunkTree, h: bigint, n: bigint): ChunkTree { return { tag: "CkNode", l, k, v, r, h, n }; }
-
-  /**
-   * In-flight packets of one packet number space, ordered by packet number: an AVL tree whose nodes cache
-   * their height, packet count and latest send time (SnTip is the empty tree).
-   */
-  export type SentTree = { tag: "SnTip" } | { tag: "SnNode"; l: SentTree; p: QSent; r: SentTree; h: bigint; n: bigint; tmax: bigint };
-  export function SnTip(): SentTree { return { tag: "SnTip" }; }
-  export function SnNode(l: SentTree, p: QSent, r: SentTree, h: bigint, n: bigint, tmax: bigint): SentTree { return { tag: "SnNode", l, p, r, h, n, tmax }; }
-
   /**
    * One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
    * stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
@@ -1252,96 +836,14 @@ export namespace acr_quic {
     readonly rxFloor: bigint;
     readonly ackPending: boolean;
     readonly largestAcked: bigint;
-    readonly sent: SentTree;
+    readonly sent: Senttree<QFrame>;
     readonly pending: readonly QFrame[];
     readonly cryptoTx: bigint;
-    readonly cryptoRx: ChunkTree;
+    readonly cryptoRx: Chunktree;
     readonly cryptoRxOff: bigint;
     readonly cryptoBuf: string;
     readonly tx: QKeys;
     readonly rx: QKeys;
-  }
-
-  /**
-   * One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
-   * (reversed), final size, highest offset, advertised limit, bytes read and reset code.
-   */
-  export interface QStream {
-    readonly id: bigint;
-    readonly txBuf: string;
-    readonly txOff: bigint;
-    readonly txFin: boolean;
-    readonly txFinSent: boolean;
-    readonly txMax: bigint;
-    readonly txReset: boolean;
-    readonly rxChunks: ChunkTree;
-    readonly rxOff: bigint;
-    readonly rxReady: readonly string[];
-    readonly rxReadyLen: bigint;
-    readonly rxFin: bigint;
-    readonly rxHigh: bigint;
-    readonly rxMax: bigint;
-    readonly rxRead: bigint;
-    readonly rxReset: bigint;
-    readonly finDelivered: boolean;
-  }
-
-  /** RFC 9002 congestion and RTT state (nanoseconds). */
-  export interface QCong {
-    readonly cwnd: bigint;
-    readonly ssthresh: bigint;
-    readonly bif: bigint;
-    readonly recovery: bigint;
-    readonly srtt: bigint;
-    readonly rttvar: bigint;
-    readonly latest: bigint;
-    readonly ptoCount: bigint;
-    readonly probes: bigint;
-  }
-
-  /** Connection flow control and stream accounting. */
-  export interface QFlow {
-    readonly peerMaxData: bigint;
-    readonly txData: bigint;
-    readonly rxMaxData: bigint;
-    readonly rxData: bigint;
-    readonly rxRead: bigint;
-    readonly peerSdBl: bigint;
-    readonly peerSdBr: bigint;
-    readonly peerSdUni: bigint;
-    readonly peerMaxBidi: bigint;
-    readonly peerMaxUni: bigint;
-    readonly nextBidi: bigint;
-    readonly nextUni: bigint;
-    readonly peerBidiCount: bigint;
-    readonly peerUniCount: bigint;
-    readonly ourMaxBidi: bigint;
-    readonly ourMaxUni: bigint;
-    readonly peerBidiClosed: bigint;
-    readonly peerUniClosed: bigint;
-  }
-
-  /** Packet counters. */
-  export interface QCnt {
-    readonly sent: bigint;
-    readonly recv: bigint;
-    readonly lost: bigint;
-    readonly retx: bigint;
-    readonly dropped: bigint;
-    readonly appElic: bigint;
-  }
-
-  /** Handshake secrets and progress (client steps 0..5, server steps 10..12). */
-  export interface QHs {
-    readonly priv: string;
-    readonly pub: string;
-    readonly random: string;
-    readonly transcript: string;
-    readonly hsSecret: string;
-    readonly cHs: string;
-    readonly sHs: string;
-    readonly peerKey: string;
-    readonly step: bigint;
   }
 
   /** A blocked API call waiting for data, a peer stream or handshake completion. */
@@ -1370,13 +872,13 @@ export namespace acr_quic {
     readonly sp0: QSpace;
     readonly sp1: QSpace;
     readonly sp2: QSpace;
-    readonly streams: ReadonlyMap<bigint, QStream>;
+    readonly streams: ReadonlyMap<bigint, Qstream>;
     readonly sendq: readonly bigint[];
     readonly newStreams: readonly bigint[];
-    readonly flow: QFlow;
-    readonly cc: QCong;
-    readonly cnt: QCnt;
-    readonly hs: QHs;
+    readonly flow: Qflow;
+    readonly cc: Qcong;
+    readonly cnt: Qcnt;
+    readonly hs: Qhs;
     readonly reads: readonly QPend[];
     readonly accepts: readonly QPend[];
     readonly readys: readonly QPend[];
@@ -1406,44 +908,7 @@ export namespace acr_quic {
   /** Fresh packet number space with the given keys. */
   // local
   function newSpace(tx: QKeys, rx: QKeys): QSpace {
-    return makeQspace(0n, -1n, null, 0n, null, -1n, SnTip(), null, 0n, CkTip(), 0n, "", tx, rx);
-  }
-
-  /** Fresh stream with the given send and receive limits. */
-  // local
-  function newStream(sid: bigint, txMax: bigint, rxMax: bigint): QStream {
-    return makeQstream(
-      sid,
-      "",
-      0n,
-      null,
-      null,
-      txMax,
-      null,
-      CkTip(),
-      0n,
-      null,
-      0n,
-      -1n,
-      0n,
-      rxMax,
-      0n,
-      -1n,
-      null
-    );
-  }
-
-  /** Derive 32 independent bytes for purpose label from a connection seed. */
-  // local
-  function seedBytes(seed: string, label: string): string {
-    return hmacSha256(seed, label);
-  }
-
-  /** 32-byte seed from three kernel CSPRNG UUIDs. */
-  // local
-  /** @caps !fs-ro */
-  function randomSeed(): string {
-    return sha256((readFile("/proc/sys/kernel/random/uuid") + readFile("/proc/sys/kernel/random/uuid") + readFile("/proc/sys/kernel/random/uuid")));
+    return makeQspace(0n, -1n, null, 0n, null, -1n, sntip(), null, 0n, cktip(), 0n, "", tx, rx);
   }
 
   /** Build connection state; Initial keys come from the client's original DCID. */
@@ -1634,16 +1099,6 @@ export namespace acr_quic {
     return cset(c, i, qspaceWithRx(qspaceWithTx(cspace(c, i), tx), rx));
   }
 
-  /** Sum the in-flight bytes of sent packets. */
-  // local
-  function sentBytes(ps: readonly QSent[], acc: bigint): bigint {
-    if ((ps === null)) {
-      return acc;
-    } else {
-      return sentBytes(tail(ps), al_wrap((acc + qsentSize(head(ps)))));
-    }
-  }
-
   /** Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting. */
   // local
   function discardSpace(c: QConn, i: bigint): QConn {
@@ -1653,58 +1108,11 @@ export namespace acr_quic {
     const freed = sentBytes(snAll(sent, null), 0n);
     return qconnWithCc(
       cset(c, i, qspaceWithAckPending(
-        qspaceWithPending(qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), SnTip()), null),
+        qspaceWithPending(qspaceWithSent(qspaceWithRx(qspaceWithTx(sp, noKeys()), noKeys()), sntip()), null),
         null
       )),
       qcongWithBif(cc, imax(0n, al_wrap((qcongBif(cc) - freed))))
     );
-  }
-
-  /** Keep at most n leading ranges. */
-  // local
-  function takeRanges(rs: readonly [bigint, bigint][], n: bigint, acc: readonly [bigint, bigint][]): readonly [bigint, bigint][] {
-    if (((rs === null) || (n <= 0n))) {
-      return reverse(acc);
-    } else {
-      return takeRanges(tail(rs), al_wrap((n - 1n)), cons(head(rs), acc));
-    }
-  }
-
-  /** Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed. */
-  // local
-  function rangesAddLoop(rs: readonly [bigint, bigint][], pn: bigint, prefix: readonly [bigint, bigint][]): readonly [bigint, bigint][] {
-    if ((rs === null)) {
-      return append(reverse(prefix), [cons(pn, pn)]);
-    } else {
-      const hi = head(head(rs));
-      const lo = tail(head(rs));
-      if ((pn > al_wrap((hi + 1n)))) {
-        return append(reverse(prefix), cons(cons(pn, pn), rs));
-      } else if ((pn === al_wrap((hi + 1n)))) {
-        return append(reverse(prefix), cons(cons(pn, lo), tail(rs)));
-      } else if ((pn >= lo)) {
-        return append(reverse(prefix), rs);
-      } else if ((pn === al_wrap((lo - 1n)))) {
-        const rest = tail(rs);
-        if (((!(rest === null)) && (head(head(rest)) === al_wrap((pn - 1n))))) {
-          return append(reverse(prefix), cons(cons(hi, tail(head(rest))), tail(rest)));
-        } else {
-          return append(reverse(prefix), cons(cons(hi, pn), rest));
-        }
-      } else {
-        return rangesAddLoop(tail(rs), pn, cons(head(rs), prefix));
-      }
-    }
-  }
-
-  /** Ranges after the first n (the ones take-ranges drops). */
-  // local
-  function dropRanges(rs: readonly [bigint, bigint][], n: bigint): readonly [bigint, bigint][] {
-    if (((rs === null) || (n <= 0n))) {
-      return rs;
-    } else {
-      return dropRanges(tail(rs), al_wrap((n - 1n)));
-    }
   }
 
   /**
@@ -1725,386 +1133,6 @@ export namespace acr_quic {
     return ((pn < floor) ? true : rangesHas(rs, pn));
   }
 
-  /** True when pn was already received (duplicate suppression). */
-  // local
-  function rangesHas(rs: readonly [bigint, bigint][], pn: bigint): boolean {
-    if ((rs === null)) {
-      return null;
-    } else if (((pn <= head(head(rs))) && (pn >= tail(head(rs))))) {
-      return true;
-    } else {
-      return rangesHas(tail(rs), pn);
-    }
-  }
-
-  /** True when pn lies in one of the acknowledged ranges. */
-  // local
-  function inRanges(rs: readonly [bigint, bigint][], pn: bigint): boolean {
-    return rangesHas(rs, pn);
-  }
-
-  /**
-   * Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
-   * newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
-   */
-  export interface RxIns {
-    readonly chunks: ChunkTree;
-    readonly off: bigint;
-    readonly data: readonly string[];
-    readonly ok: boolean;
-  }
-
-  /**
-   * Most out-of-order chunks buffered per stream (legitimate 1000-byte framing of a 256 KiB window
-   * needs about 262).
-   */
-  // local
-  function streamChunkCap(): bigint {
-    return 1024n;
-  }
-
-  /**
-   * Most out-of-order CRYPTO chunks buffered per packet number space (a 64 KiB window of 900-byte
-   * frames needs about 73).
-   */
-  // local
-  function cryptoChunkCap(): bigint {
-    return 256n;
-  }
-
-  /** Height of a chunk tree (0 when empty). */
-  // local
-  function ckHeight(ck: ChunkTree): bigint {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const h = __xar_m.h;
-      return h;
-    }
-    return 0n;
-  }
-
-  /** Number of chunks in a chunk tree, cached in every node so the chunk-cap check is O(1). */
-  // local
-  function ckCount(ck: ChunkTree): bigint {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const n = __xar_m.n;
-      return n;
-    }
-    return 0n;
-  }
-
-  /** Node over two subtrees with its cached height and chunk count. */
-  // local
-  function ckNode(l: ChunkTree, k: bigint, v: string, r: ChunkTree): ChunkTree {
-    return CkNode(
-      l,
-      k,
-      v,
-      r,
-      al_wrap((1n + imax(ckHeight(l), ckHeight(r)))),
-      al_wrap((1n + al_wrap((ckCount(l) + ckCount(r)))))
-    );
-  }
-
-  /** Node over subtrees whose heights differ by at most 2, rotated back into AVL balance. */
-  // local
-  function ckBalance(l: ChunkTree, k: bigint, v: string, r: ChunkTree): ChunkTree {
-    const hl = ckHeight(l);
-    const hr = ckHeight(r);
-    if ((hl > al_wrap((hr + 1n)))) {
-      const __xar_m = l;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-        const ll = __xar_m.l;
-        const lk = __xar_m.k;
-        const lv = __xar_m.v;
-        const lr = __xar_m.r;
-        if ((ckHeight(ll) >= ckHeight(lr))) {
-          return ckNode(ll, lk, lv, ckNode(lr, k, v, r));
-        } else {
-          const __xar_m_2 = lr;
-          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "CkNode")) {
-            const ml = __xar_m_2.l;
-            const mk = __xar_m_2.k;
-            const mv = __xar_m_2.v;
-            const mr = __xar_m_2.r;
-            return ckNode(ckNode(ll, lk, lv, ml), mk, mv, ckNode(mr, k, v, r));
-          }
-          return ckNode(l, k, v, r);
-        }
-      }
-      return ckNode(l, k, v, r);
-    } else if ((hr > al_wrap((hl + 1n)))) {
-      const __xar_m = r;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-        const rl = __xar_m.l;
-        const rk = __xar_m.k;
-        const rv = __xar_m.v;
-        const rr = __xar_m.r;
-        if ((ckHeight(rr) >= ckHeight(rl))) {
-          return ckNode(ckNode(l, k, v, rl), rk, rv, rr);
-        } else {
-          const __xar_m_2 = rl;
-          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "CkNode")) {
-            const ml = __xar_m_2.l;
-            const mk = __xar_m_2.k;
-            const mv = __xar_m_2.v;
-            const mr = __xar_m_2.r;
-            return ckNode(ckNode(l, k, v, ml), mk, mv, ckNode(mr, rk, rv, rr));
-          }
-          return ckNode(l, k, v, r);
-        }
-      }
-      return ckNode(l, k, v, r);
-    } else {
-      return ckNode(l, k, v, r);
-    }
-  }
-
-  /** Insert the chunk v starting at k (replacing a chunk with an equal start). */
-  // local
-  function ckPut(ck: ChunkTree, k: bigint, v: string): ChunkTree {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const l = __xar_m.l;
-      const k0 = __xar_m.k;
-      const v0 = __xar_m.v;
-      const r = __xar_m.r;
-      if ((k < k0)) {
-        return ckBalance(ckPut(l, k, v), k0, v0, r);
-      } else if ((k > k0)) {
-        return ckBalance(l, k0, v0, ckPut(r, k, v));
-      } else {
-        return ckNode(l, k, v, r);
-      }
-    }
-    return ckNode(CkTip(), k, v, CkTip());
-  }
-
-  /** Lowest chunk as (start . data), or nil when the tree is empty. */
-  // local
-  function ckMin(ck: ChunkTree): [bigint, string] | null {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const l = __xar_m.l;
-      const k = __xar_m.k;
-      const v = __xar_m.v;
-      if ((ckCount(l) === 0n)) {
-        return cons(k, v);
-      } else {
-        return ckMin(l);
-      }
-    }
-    return null;
-  }
-
-  /** Tree without its lowest chunk. */
-  // local
-  function ckDropMin(ck: ChunkTree): ChunkTree {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const l = __xar_m.l;
-      const k = __xar_m.k;
-      const v = __xar_m.v;
-      const r = __xar_m.r;
-      if ((ckCount(l) === 0n)) {
-        return r;
-      } else {
-        return ckBalance(ckDropMin(l), k, v, r);
-      }
-    }
-    return ck;
-  }
-
-  /** Chunk with the greatest start at or below x as (start . data), else best. */
-  // local
-  function ckFloor(ck: ChunkTree, x: bigint, best: [bigint, string] | null): [bigint, string] | null {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const l = __xar_m.l;
-      const k = __xar_m.k;
-      const v = __xar_m.v;
-      const r = __xar_m.r;
-      if ((k === x)) {
-        return cons(k, v);
-      } else if ((k < x)) {
-        return ckFloor(r, x, cons(k, v));
-      } else {
-        return ckFloor(l, x, best);
-      }
-    }
-    return best;
-  }
-
-  /** Chunks starting in [lo, hi) as (start . data) in ascending start order, prepended to acc. */
-  // local
-  function ckRange(ck: ChunkTree, lo: bigint, hi: bigint, acc: readonly [bigint, string][]): readonly [bigint, string][] {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const l = __xar_m.l;
-      const k = __xar_m.k;
-      const v = __xar_m.v;
-      const r = __xar_m.r;
-      const acc1 = ((al_wrap((k + 1n)) < hi) ? ckRange(r, lo, hi, acc) : acc);
-      const acc2 = (((k >= lo) && (k < hi)) ? cons(cons(k, v), acc1) : acc1);
-      if ((k > lo)) {
-        return ckRange(l, lo, hi, acc2);
-      } else {
-        return acc2;
-      }
-    }
-    return acc;
-  }
-
-  /** Total bytes buffered in a chunk tree. */
-  // local
-  function ckBytes(ck: ChunkTree): bigint {
-    const __xar_m = ck;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "CkNode")) {
-      const l = __xar_m.l;
-      const v = __xar_m.v;
-      const r = __xar_m.r;
-      return al_wrap((al_len(v) + al_wrap((ckBytes(l) + ckBytes(r)))));
-    }
-    return 0n;
-  }
-
-  /**
-   * Maximal sub-ranges of d (placed at off, ending at end) that the ascending buffered chunks cs leave
-   * uncovered from a onward, prepended to acc.
-   */
-  // local
-  function gapPieces(d: string, off: bigint, end: bigint, a: bigint, cs: readonly [bigint, string][], acc: readonly [bigint, string][]): readonly [bigint, string][] {
-    if ((cs === null)) {
-      if ((a < end)) {
-        return cons(cons(a, al_sub(d, al_wrap((a - off)), al_wrap((end - off)))), acc);
-      } else {
-        return acc;
-      }
-    } else {
-      const k = head(head(cs));
-      const acc1 = ((a < k) ? cons(cons(a, al_sub(d, al_wrap((a - off)), al_wrap((k - off)))), acc) : acc);
-      return gapPieces(d, off, end, imax(a, al_wrap((k + al_len(tail(head(cs)))))), tail(cs), acc1);
-    }
-  }
-
-  /**
-   * Pieces of d at off that no buffered chunk covers yet. Only the chunk starting at or below off and the
-   * chunks starting inside the frame can overlap it, so this costs O(log n) plus the overlapped chunks.
-   */
-  // local
-  function uncoveredPieces(ck: ChunkTree, off: bigint, d: string): readonly [bigint, string][] {
-    const end = al_wrap((off + al_len(d)));
-    const p = ckFloor(ck, off, null);
-    const a = ((p === null) ? off : imax(off, al_wrap((head(p) + al_len(tail(p))))));
-    return gapPieces(d, off, end, a, ckRange(ck, al_wrap((off + 1n)), end, null), null);
-  }
-
-  /** Store disjoint pieces in the chunk tree. */
-  // local
-  function putPieces(ck: ChunkTree, ps: readonly [bigint, string][]): ChunkTree {
-    if ((ps === null)) {
-      return ck;
-    } else {
-      return putPieces(ckPut(ck, head(head(ps)), tail(head(ps))), tail(ps));
-    }
-  }
-
-  /**
-   * Drop buffered chunks that start below end (newly covered by contiguous data), lowest first, returning
-   * (chunks . tail) where tail is the part of the one chunk that may straddle end.
-   */
-  // local
-  function absorb(ck: ChunkTree, end: bigint, tail_2: string): [ChunkTree, string] {
-    const m = ckMin(ck);
-    if ((m === null)) {
-      return cons(ck, tail_2);
-    } else {
-      const k = head(m);
-      const x = tail(m);
-      if ((k >= end)) {
-        return cons(ck, tail_2);
-      } else {
-        return absorb(ckDropMin(ck), end, ((al_wrap((k + al_len(x))) > end) ? al_sub(x, al_wrap((end - k)), al_len(x)) : tail_2));
-      }
-    }
-  }
-
-  /** Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint and above rxo). */
-  // local
-  function reasmDrain(ck: ChunkTree, rxo: bigint, acc: readonly string[]): RxIns {
-    const m = ckMin(ck);
-    if ((m === null)) {
-      return makeRxins(ck, rxo, reverse(acc), true);
-    } else if ((!(head(m) === rxo))) {
-      return makeRxins(ck, rxo, reverse(acc), true);
-    } else {
-      return reasmDrain(ckDropMin(ck), al_wrap((rxo + al_len(tail(m)))), cons(tail(m), acc));
-    }
-  }
-
-  /**
-   * Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
-   * trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-   * held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-   * buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-   * included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
-   */
-  // local
-  function reasmInsert(chunks: ChunkTree, rxo: bigint, off: bigint, d: string, cap: bigint): RxIns {
-    const end = al_wrap((off + al_len(d)));
-    if (((al_len(d) === 0n) || (end <= rxo))) {
-      return makeRxins(chunks, rxo, null, true);
-    } else if ((off <= rxo)) {
-      const head_2 = al_sub(d, al_wrap((rxo - off)), al_len(d));
-      const ab = absorb(chunks, end, "");
-      const first = ((al_len(tail(ab)) === 0n) ? [head_2] : [tail(ab), head_2]);
-      return reasmDrain(head(ab), al_wrap((end + al_len(tail(ab)))), first);
-    } else {
-      const ps = uncoveredPieces(chunks, off, d);
-      if ((ps === null)) {
-        return makeRxins(chunks, rxo, null, true);
-      } else if ((al_wrap((ckCount(chunks) + al_len(ps))) > cap)) {
-        return makeRxins(chunks, rxo, null, null);
-      } else {
-        return makeRxins(putPieces(chunks, ps), rxo, null, true);
-      }
-    }
-  }
-
-  /** Total length of byte chunks. */
-  // local
-  function chunksLen(xs: readonly string[], acc: bigint): bigint {
-    if ((xs === null)) {
-      return acc;
-    } else {
-      return chunksLen(tail(xs), al_wrap((acc + al_len(head(xs)))));
-    }
-  }
-
-  /** Prepend xs onto acc in reverse (pushes in-order chunks onto a reversed queue). */
-  // local
-  function revOnto(xs: readonly string[], acc: readonly string[]): readonly string[] {
-    if ((xs === null)) {
-      return acc;
-    } else {
-      return revOnto(tail(xs), cons(head(xs), acc));
-    }
-  }
-
-  /** Encode one integer transport parameter. */
-  // local
-  function tpInt(id: bigint, v: bigint): string {
-    const e = vlq(v);
-    return (vlq(id) + vlq(al_len(e)) + e);
-  }
-
-  /** Encode one byte-string transport parameter. */
-  // local
-  function tpBytes(id: bigint, b: string): string {
-    return (vlq(id) + vlq(al_len(b)) + b);
-  }
-
   /** Our transport parameters (the server also echoes original_destination_connection_id). */
   // local
   function encodeTp(c: QConn): string {
@@ -2114,184 +1142,15 @@ export namespace acr_quic {
     return ((al_truthy(qconnClient(c)) ? "" : tpBytes(0n, qconnOdcid(c))) + tpInt(1n, quicconfigIdleMs(cfg)) + tpInt(3n, 1452n) + tpInt(4n, quicconfigMaxData(cfg)) + tpInt(5n, msd) + tpInt(6n, msd) + tpInt(7n, msd) + tpInt(8n, ms) + tpInt(9n, ms) + tpInt(11n, 5n) + tpBytes(15n, qconnScid(c)));
   }
 
-  /** Decode transport parameters into id -> raw value, rejecting duplicates and truncation. */
-  // local
-  function decodeTp(s: string, off: bigint, acc: ReadonlyMap<bigint, string>): ReadonlyMap<bigint, string> | null {
-    if ((off >= al_len(s))) {
-      return acc;
-    } else if ((!(al_truthy(vlqOk(s, off, al_len(s)))))) {
-      return null;
-    } else {
-      const id = vlqAt(s, off);
-      const rs = decLenbytes(s, al_wrap((off + vlqSizeAt(s, off))), al_len(s));
-      if (((rs === null) || acc.has(id))) {
-        return null;
-      } else {
-        return decodeTp(s, tail(rs), mapPut(acc, id, head(rs)));
-      }
-    }
-  }
-
-  /** Integer transport parameter id, dflt when absent, or -1 when malformed. */
-  // local
-  function tpGet(m: ReadonlyMap<bigint, string>, id: bigint, dflt: bigint): bigint {
-    if ((!m.has(id))) {
-      return dflt;
-    } else {
-      const raw = m.get(id);
-      const r = quicVlqDecode(raw, 0n);
-      if (((!(r === null)) && (tail(r) === al_len(raw)))) {
-        return head(r);
-      } else {
-        return -1n;
-      }
-    }
-  }
-
-  /**
-   * Stream-count transport parameter (initial_max_streams_bidi/uni) clamped to max-stream-count, dflt when
-   * absent, or -1 when malformed or above the RFC 9000 Section 18.2 maximum 2^60.
-   */
-  // local
-  function tpStreamCount(m: ReadonlyMap<bigint, string>, id: bigint, dflt: bigint): bigint {
-    if ((!m.has(id))) {
-      return dflt;
-    } else {
-      const raw = m.get(id);
-      const r = streamCountAt(raw, 0n, al_len(raw));
-      if (((!(r === null)) && (tail(r) === al_len(raw)))) {
-        return imin(head(r), maxStreamCount());
-      } else {
-        return -1n;
-      }
-    }
-  }
-
-  /**
-   * Apply and authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2): a client must
-   * not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and, without Retry, neither side sends 0x10.
-   */
+  /** Apply and authenticate the peer's transport parameters, failing the connection on any violation. */
   // local
   function applyPeerTp(c: QConn, m: ReadonlyMap<bigint, string>): QConn {
-    const fl = qconnFlow(c);
-    const idle = tpGet(m, 1n, 0n);
-    const udp = tpGet(m, 3n, 65527n);
-    const md = tpGet(m, 4n, 0n);
-    const bl = tpGet(m, 5n, 0n);
-    const br = tpGet(m, 6n, 0n);
-    const uni = tpGet(m, 7n, 0n);
-    const mb = tpStreamCount(m, 8n, 0n);
-    const mu = tpStreamCount(m, 9n, 0n);
-    const ade = tpGet(m, 10n, 3n);
-    const mad = tpGet(m, 11n, 25n);
-    const acl = tpGet(m, 14n, 2n);
-    const migBad = (al_bool(m.has(12n)) && al_bool((!(al_len(m.get(12n)) === 0n))));
-    const cidOk = (al_bool(m.has(15n)) && al_equal(m.get(15n), qconnDcid(c)));
-    const odcidOk = (
-      al_bool((!al_truthy(qconnClient(c)))) ||
-      (al_bool(m.has(0n)) && al_equal(m.get(0n), qconnOdcid(c)))
-    );
-    const roleOk = (
-      al_truthy(qconnClient(c))
-        ? al_bool((!m.has(16n)))
-        : al_bool((!(m.has(0n) || m.has(2n) || m.has(13n) || m.has(16n))))
-    );
-    const bad = (
-      al_truthy(migBad)
-        ? migBad
-        : (
-          al_bool((idle < 0n)) ||
-          (
-            al_bool((udp < 1200n)) ||
-            (
-              al_bool((md < 0n)) ||
-              (
-                al_bool((bl < 0n)) ||
-                (
-                  al_bool((br < 0n)) ||
-                  (
-                    al_bool((uni < 0n)) ||
-                    (
-                      al_bool((mb < 0n)) ||
-                      (
-                        al_bool((mu < 0n)) ||
-                        (
-                          al_bool((ade < 0n)) ||
-                          (
-                            al_bool((ade > 20n)) ||
-                            (al_bool((mad < 0n)) || (al_bool((mad >= 16384n)) || al_bool((acl < 2n))))
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-    );
-    if ((al_truthy(bad) || (!al_truthy(cidOk)) || (!al_truthy(odcidOk)) || (!al_truthy(roleOk)))) {
+    const fl = peerTpFlow(m, qconnFlow(c), qconnClient(c), qconnDcid(c), qconnOdcid(c));
+    if ((fl === null)) {
       return fail(c, 8n, "transport parameter error");
     } else {
-      return qconnWithFlow(
-        c,
-        qflowWithPeerMaxUni(
-          qflowWithPeerMaxBidi(
-            qflowWithPeerSdUni(qflowWithPeerSdBr(qflowWithPeerSdBl(qflowWithPeerMaxData(fl, md), bl), br), uni),
-            mb
-          ),
-          mu
-        )
-      );
+      return qconnWithFlow(c, fl);
     }
-  }
-
-  /** Frame one handshake message as type, 24-bit length and body. */
-  // local
-  function hsWrap(mt: bigint, body: string): string {
-    return (b1(mt) + be24(al_len(body)) + body);
-  }
-
-  /** TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash. */
-  // local
-  function hsSecrets(shared: string, th: string): readonly string[] {
-    const z = zeros(32n);
-    const early = tls.hkdfExtract(z, z);
-    const hs = tls.hkdfExtract(tls.deriveSecret(early, "derived", ""), shared);
-    return [
-      hs,
-      tls.hkdfExpandLabel(hs, "c hs traffic", th, 32n),
-      tls.hkdfExpandLabel(hs, "s hs traffic", th, 32n)
-    ];
-  }
-
-  /** TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash. */
-  // local
-  function apSecrets(hs: string, th: string): [string, string] {
-    const master = tls.hkdfExtract(tls.deriveSecret(hs, "derived", ""), zeros(32n));
-    return cons(
-      tls.hkdfExpandLabel(master, "c ap traffic", th, 32n),
-      tls.hkdfExpandLabel(master, "s ap traffic", th, 32n)
-    );
-  }
-
-  /** Finished verify_data: HMAC of the transcript hash under the finished key of base. */
-  // local
-  function finishedMac(base: string, th: string): string {
-    return hmacSha256(tls.hkdfExpandLabel(base, "finished", "", 32n), th);
-  }
-
-  /** TLS 1.3 CertificateVerify signed content for the server. */
-  // local
-  function cvContent(th: string): string {
-    return (repLoop(64n, " ", null) + "TLS 1.3, server CertificateVerify" + b1(0n) + th);
-  }
-
-  /** Encode ALPN as a one-byte length prefix and the protocol name. */
-  // local
-  function alpnBytes(alpn: string): string {
-    return (b1(al_len(alpn)) + alpn);
   }
 
   /** Start the client handshake by queueing the ClientHello in the Initial space. */
@@ -2425,7 +1284,7 @@ export namespace acr_quic {
    * (rejected transport parameters) is returned untouched so its close goes out in the Initial space.
    */
   // local
-  function srvFlight(c0: QConn, hs: QHs, shared: string, alpn: string, raw: string): QConn {
+  function srvFlight(c0: QConn, hs: Qhs, shared: string, alpn: string, raw: string): QConn {
     if (al_truthy(connDone(c0))) {
       return c0;
     } else {
@@ -2538,301 +1397,6 @@ export namespace acr_quic {
     }
   }
 
-  /** Height of a sent-packet tree (0 when empty). */
-  // local
-  function snHeight(st: SentTree): bigint {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const h = __xar_m.h;
-      return h;
-    }
-    return 0n;
-  }
-
-  /** Number of in-flight packets in a sent-packet tree, cached in every node. */
-  // local
-  function snCount(st: SentTree): bigint {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const n = __xar_m.n;
-      return n;
-    }
-    return 0n;
-  }
-
-  /** Latest send time in a sent-packet tree, cached in every node; never below -1, the empty tree's value. */
-  // local
-  function snTmax(st: SentTree): bigint {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const tm = __xar_m.tmax;
-      return tm;
-    }
-    return -1n;
-  }
-
-  /** Node over two subtrees with its cached height, packet count and latest send time. */
-  // local
-  function snNode(l: SentTree, p: QSent, r: SentTree): SentTree {
-    return SnNode(
-      l,
-      p,
-      r,
-      al_wrap((1n + imax(snHeight(l), snHeight(r)))),
-      al_wrap((1n + al_wrap((snCount(l) + snCount(r))))),
-      imax(qsentTime(p), imax(snTmax(l), snTmax(r)))
-    );
-  }
-
-  /** Node over subtrees whose heights differ by at most 2, rotated back into AVL balance. */
-  // local
-  function snBalance(l: SentTree, p: QSent, r: SentTree): SentTree {
-    const hl = snHeight(l);
-    const hr = snHeight(r);
-    if ((hl > al_wrap((hr + 1n)))) {
-      const __xar_m = l;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-        const ll = __xar_m.l;
-        const lp = __xar_m.p;
-        const lr = __xar_m.r;
-        if ((snHeight(ll) >= snHeight(lr))) {
-          return snNode(ll, lp, snNode(lr, p, r));
-        } else {
-          const __xar_m_2 = lr;
-          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "SnNode")) {
-            const ml = __xar_m_2.l;
-            const mp = __xar_m_2.p;
-            const mr = __xar_m_2.r;
-            return snNode(snNode(ll, lp, ml), mp, snNode(mr, p, r));
-          }
-          return snNode(l, p, r);
-        }
-      }
-      return snNode(l, p, r);
-    } else if ((hr > al_wrap((hl + 1n)))) {
-      const __xar_m = r;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-        const rl = __xar_m.l;
-        const rp = __xar_m.p;
-        const rr = __xar_m.r;
-        if ((snHeight(rr) >= snHeight(rl))) {
-          return snNode(snNode(l, p, rl), rp, rr);
-        } else {
-          const __xar_m_2 = rl;
-          if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "SnNode")) {
-            const ml = __xar_m_2.l;
-            const mp = __xar_m_2.p;
-            const mr = __xar_m_2.r;
-            return snNode(snNode(l, p, ml), mp, snNode(mr, rp, rr));
-          }
-          return snNode(l, p, r);
-        }
-      }
-      return snNode(l, p, r);
-    } else {
-      return snNode(l, p, r);
-    }
-  }
-
-  /** Insert packet p (replacing an entry with the same packet number). */
-  // local
-  function snPut(st: SentTree, p: QSent): SentTree {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const l = __xar_m.l;
-      const q = __xar_m.p;
-      const r = __xar_m.r;
-      if ((qsentPn(p) < qsentPn(q))) {
-        return snBalance(snPut(l, p), q, r);
-      } else if ((qsentPn(p) > qsentPn(q))) {
-        return snBalance(l, q, snPut(r, p));
-      } else {
-        return snNode(l, p, r);
-      }
-    }
-    return snNode(SnTip(), p, SnTip());
-  }
-
-  /** In-flight packet pn, or nil. */
-  // local
-  function snGet(st: SentTree, pn: bigint): QSent | null {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const l = __xar_m.l;
-      const q = __xar_m.p;
-      const r = __xar_m.r;
-      if ((pn < qsentPn(q))) {
-        return snGet(l, pn);
-      } else if ((pn > qsentPn(q))) {
-        return snGet(r, pn);
-      } else {
-        return q;
-      }
-    }
-    return null;
-  }
-
-  /** Oldest (lowest numbered) in-flight packet, or nil when the tree is empty. */
-  // local
-  function snMin(st: SentTree): QSent | null {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const l = __xar_m.l;
-      const q = __xar_m.p;
-      if ((snCount(l) === 0n)) {
-        return q;
-      } else {
-        return snMin(l);
-      }
-    }
-    return null;
-  }
-
-  /** Tree without its lowest numbered packet. */
-  // local
-  function snDropMin(st: SentTree): SentTree {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const l = __xar_m.l;
-      const q = __xar_m.p;
-      const r = __xar_m.r;
-      if ((snCount(l) === 0n)) {
-        return r;
-      } else {
-        return snBalance(snDropMin(l), q, r);
-      }
-    }
-    return st;
-  }
-
-  /** Tree without packet pn (unchanged when pn is not in flight). */
-  // local
-  function snDel(st: SentTree, pn: bigint): SentTree {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const l = __xar_m.l;
-      const q = __xar_m.p;
-      const r = __xar_m.r;
-      if ((pn < qsentPn(q))) {
-        return snBalance(snDel(l, pn), q, r);
-      } else if ((pn > qsentPn(q))) {
-        return snBalance(l, q, snDel(r, pn));
-      } else {
-        const m = snMin(r);
-        if ((m === null)) {
-          return l;
-        } else {
-          return snBalance(l, m, snDropMin(r));
-        }
-      }
-    }
-    return st;
-  }
-
-  /**
-   * Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
-   * packets returned.
-   */
-  // local
-  function snRangeDesc(st: SentTree, lo: bigint, hi: bigint, acc: readonly QSent[]): readonly QSent[] {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const l = __xar_m.l;
-      const q = __xar_m.p;
-      const r = __xar_m.r;
-      const k = qsentPn(q);
-      const acc1 = ((k > lo) ? snRangeDesc(l, lo, hi, acc) : acc);
-      const acc2 = (((k >= lo) && (k <= hi)) ? cons(q, acc1) : acc1);
-      if ((k < hi)) {
-        return snRangeDesc(r, lo, hi, acc2);
-      } else {
-        return acc2;
-      }
-    }
-    return acc;
-  }
-
-  /** Every in-flight packet in descending packet number order, prepended to acc. */
-  // local
-  function snAll(st: SentTree, acc: readonly QSent[]): readonly QSent[] {
-    const __xar_m = st;
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
-      const l = __xar_m.l;
-      const q = __xar_m.p;
-      const r = __xar_m.r;
-      return snAll(r, cons(q, snAll(l, acc)));
-    }
-    return acc;
-  }
-
-  /** Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms. */
-  // local
-  function lossDelay(c: QConn): bigint {
-    const cc = qconnCc(c);
-    return imax(1000000n, al_wrap(al_div(al_wrap((9n * imax(qcongSrtt(cc), qcongLatest(cc)))), 8n)));
-  }
-
-  /** Probe timeout period for space i, before exponential backoff. */
-  // local
-  function ptoPeriod(c: QConn, i: bigint): bigint {
-    const cc = qconnCc(c);
-    return al_wrap((qcongSrtt(cc) + al_wrap((imax(al_wrap((4n * qcongRttvar(cc))), 1000000n) + ((i === 2n) ? 5000000n : 0n)))));
-  }
-
-  /** Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3). */
-  // local
-  function rttUpdate(c: QConn, sample: bigint): QConn {
-    const cc = qconnCc(c);
-    const s = imax(sample, 1000n);
-    return qconnWithCc(
-      c,
-      (
-        (qcongLatest(cc) === 0n)
-          ? qcongWithLatest(qcongWithRttvar(qcongWithSrtt(cc, s), al_wrap(al_div(s, 2n))), s)
-          : (() => {
-            const var_ = al_wrap((al_wrap(al_div(al_wrap((3n * qcongRttvar(cc))), 4n)) + al_wrap(al_div(imax(al_wrap((qcongSrtt(cc) - s)), al_wrap((s - qcongSrtt(cc)))), 4n))));
-            return qcongWithLatest(
-              qcongWithRttvar(
-                qcongWithSrtt(
-                  cc,
-                  al_wrap((al_wrap(al_div(al_wrap((7n * qcongSrtt(cc))), 8n)) + al_wrap(al_div(s, 8n))))
-                ),
-                var_
-              ),
-              s
-            );
-          })()
-      )
-    );
-  }
-
-  /** NewReno growth for one acknowledged packet: slow start below ssthresh, else congestion avoidance. */
-  // local
-  function ccOnAck(cc: QCong, p: QSent): QCong {
-    const bif = qcongWithBif(cc, imax(0n, al_wrap((qcongBif(cc) - qsentSize(p)))));
-    if ((qsentTime(p) <= qcongRecovery(cc))) {
-      return bif;
-    } else if ((qcongCwnd(cc) < qcongSsthresh(cc))) {
-      return qcongWithCwnd(bif, al_wrap((qcongCwnd(cc) + qsentSize(p))));
-    } else {
-      return qcongWithCwnd(
-        bif,
-        al_wrap((qcongCwnd(cc) + imax(1n, al_wrap(al_div(al_wrap((1200n * qsentSize(p))), qcongCwnd(cc))))))
-      );
-    }
-  }
-
-  /** NewReno congestion event: halve the window once per recovery period. */
-  // local
-  function ccOnLoss(cc: QCong, sentTime: bigint, now: bigint): QCong {
-    if ((sentTime <= qcongRecovery(cc))) {
-      return cc;
-    } else {
-      const half = imax(2400n, al_wrap(al_div(qcongCwnd(cc), 2n)));
-      return qcongWithCwnd(qcongWithSsthresh(qcongWithRecovery(cc, now), half), half);
-    }
-  }
-
   /** Keep only frames worth retransmitting (ACK, PADDING, CLOSE and PATH_RESPONSE are regenerated). */
   // local
   function retxFrames(fs: readonly QFrame[], acc: readonly QFrame[]): readonly QFrame[] {
@@ -2879,7 +1443,7 @@ export namespace acr_quic {
 
   /** Requeue the retransmittable frames of a lost packet ahead of other queued frames in space i. */
   // local
-  function requeue(c: QConn, i: bigint, p: QSent): QConn {
+  function requeue(c: QConn, i: bigint, p: Qsent<QFrame>): QConn {
     const fs = liveFrames(c, retxFrames(qsentFrames(p), null), null);
     const sp = cspace(c, i);
     const cnt = qconnCnt(c);
@@ -2891,7 +1455,7 @@ export namespace acr_quic {
 
   /** Process each newly acknowledged packet of space i, in descending packet number order. */
   // local
-  function ackEach(c: QConn, i: bigint, ps: readonly QSent[]): QConn {
+  function ackEach(c: QConn, i: bigint, ps: readonly Qsent<QFrame>[]): QConn {
     if ((ps === null)) {
       return c;
     } else {
@@ -2902,84 +1466,9 @@ export namespace acr_quic {
     }
   }
 
-  /**
-   * True when every range of rs is non-empty and lies strictly below the range before it, as in every
-   * decoded ACK frame, so no packet number falls in two ranges.
-   */
-  // local
-  function rangesDescending(rs: readonly [bigint, bigint][]): boolean {
-    if ((rs === null)) {
-      return true;
-    } else {
-      return rangesDescLoop(tail(rs), head(rs));
-    }
-  }
-
-  /** ranges-descending step: prev is the range before rs. */
-  // local
-  function rangesDescLoop(rs: readonly [bigint, bigint][], prev: [bigint, bigint]): boolean {
-    if ((tail(prev) > head(prev))) {
-      return null;
-    } else if ((rs === null)) {
-      return true;
-    } else if ((head(head(rs)) >= tail(prev))) {
-      return null;
-    } else {
-      return rangesDescLoop(tail(rs), head(rs));
-    }
-  }
-
-  /** In-flight packets of ps (ascending) inside any range of rs, prepended to acc (so in descending order). */
-  // local
-  function ackedScan(ps: readonly QSent[], rs: readonly [bigint, bigint][], acc: readonly QSent[]): readonly QSent[] {
-    if ((ps === null)) {
-      return acc;
-    } else {
-      return ackedScan(tail(ps), rs, (al_truthy(inRanges(rs, qsentPn(head(ps)))) ? cons(head(ps), acc) : acc));
-    }
-  }
-
-  /** In-flight packets of the ascending disjoint ranges rs, each range prepended to acc in descending order. */
-  // local
-  function ackedRangesLoop(sent: SentTree, rs: readonly [bigint, bigint][], acc: readonly QSent[]): readonly QSent[] {
-    if ((rs === null)) {
-      return acc;
-    } else {
-      return ackedRangesLoop(sent, tail(rs), snRangeDesc(sent, tail(head(rs)), head(head(rs)), acc));
-    }
-  }
-
-  /**
-   * In-flight packets the ACK ranges cover, in descending packet number order. Decoded ranges are disjoint
-   * and descending, so each costs one O(log n) range query plus the packets it acknowledges, never a pass
-   * over every packet in flight; any other range list (built only by local callers) is scanned in full.
-   */
-  // local
-  function ackedPackets(sent: SentTree, rs: readonly [bigint, bigint][]): readonly QSent[] {
-    if (al_truthy(rangesDescending(rs))) {
-      return ackedRangesLoop(sent, reverse(rs), null);
-    } else {
-      return ackedScan(reverse(snAll(sent, null)), rs, null);
-    }
-  }
-
-  /**
-   * Packets of ps (in flight, numbered below la, descending) that cross the packet or time threshold, in
-   * the same order.
-   */
-  // local
-  function lostPackets(ps: readonly QSent[], la: bigint, cutoff: bigint, acc: readonly QSent[]): readonly QSent[] {
-    if ((ps === null)) {
-      return reverse(acc);
-    } else {
-      const p = head(ps);
-      return lostPackets(tail(ps), la, cutoff, (((al_wrap((la - qsentPn(p))) >= 3n) || (qsentTime(p) <= cutoff)) ? cons(p, acc) : acc));
-    }
-  }
-
   /** Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion. */
   // local
-  function declareLost(c: QConn, i: bigint, ps: readonly QSent[], latest: bigint, now: bigint): QConn {
+  function declareLost(c: QConn, i: bigint, ps: readonly Qsent<QFrame>[], latest: bigint, now: bigint): QConn {
     if ((ps === null)) {
       return qconnWithCc(c, ccOnLoss(qconnCc(c), latest, now));
     } else {
@@ -3001,7 +1490,8 @@ export namespace acr_quic {
    * candidates for loss and time-threshold deadlines.
    */
   // local
-  function belowLargestAcked(sp: QSpace): readonly QSent[] {
+  /** @ensures al_truthy(qsent(qframe)) */
+  function belowLargestAcked(sp: QSpace): readonly unknown[] {
     return snRangeDesc(qspaceSent(sp), -1n, al_wrap((qspaceLargestAcked(sp) - 1n)), null);
   }
 
@@ -3013,7 +1503,7 @@ export namespace acr_quic {
     if ((la < 0n)) {
       return c;
     } else {
-      const lost = lostPackets(belowLargestAcked(sp), la, al_wrap((now - lossDelay(c))), null);
+      const lost = lostPackets(belowLargestAcked(sp), la, al_wrap((now - lossDelay(qconnCc(c)))), null);
       if ((lost === null)) {
         return c;
       } else {
@@ -3047,7 +1537,7 @@ export namespace acr_quic {
       } else {
         const c1 = ackEach(c, i, acked);
         const lp = snGet(sent, largest);
-        const c2 = ((lp === null) ? c1 : rttUpdate(c1, al_wrap((now - qsentTime(lp)))));
+        const c2 = ((lp === null) ? c1 : qconnWithCc(c1, rttUpdate(qconnCc(c1), al_wrap((now - qsentTime(lp))))));
         const sp2 = cspace(c2, i);
         const c3 = cset(c2, i, qspaceWithLargestAcked(sp2, imax(largest, qspaceLargestAcked(sp2))));
         const c4 = qconnWithCc(c3, qcongWithPtoCount(qconnCc(c3), 0n));
@@ -3056,21 +1546,10 @@ export namespace acr_quic {
     }
   }
 
-  /** Earliest non-negative deadline of ps (send time plus delay), else best. */
-  // local
-  function lossDeadlineLoop(ps: readonly QSent[], delay: bigint, best: bigint): bigint {
-    if ((ps === null)) {
-      return best;
-    } else {
-      const dl = al_wrap((qsentTime(head(ps)) + delay));
-      return lossDeadlineLoop(tail(ps), delay, (((dl >= 0n) && ((best < 0n) || (dl < best))) ? dl : best));
-    }
-  }
-
   /** Earliest time-threshold loss deadline for space i, or -1. */
   // local
   function lossDeadline(c: QConn, i: bigint): bigint {
-    return lossDeadlineLoop(belowLargestAcked(cspace(c, i)), lossDelay(c), -1n);
+    return lossDeadlineLoop(belowLargestAcked(cspace(c, i)), lossDelay(qconnCc(c)), -1n);
   }
 
   /** PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight. */
@@ -3081,21 +1560,7 @@ export namespace acr_quic {
     if (((ls < 0n) || (!al_truthy(keysOk(qspaceTx(sp)))))) {
       return -1n;
     } else {
-      return al_wrap((ls + al_wrap((ptoPeriod(c, i) * al_wrap((1n << (imin(10n, qcongPtoCount(qconnCc(c))) & 63n)))))));
-    }
-  }
-
-  /** Minimum of two deadlines where -1 means none. */
-  // local
-  function dlMin(a: bigint, b: bigint): bigint {
-    if ((a < 0n)) {
-      return b;
-    } else if ((b < 0n)) {
-      return a;
-    } else if ((a < b)) {
-      return a;
-    } else {
-      return b;
+      return al_wrap((ls + al_wrap((ptoPeriod(qconnCc(c), i) * al_wrap((1n << (imin(10n, qcongPtoCount(qconnCc(c))) & 63n)))))));
     }
   }
 
@@ -3133,15 +1598,9 @@ export namespace acr_quic {
     return al_bool(((sid & 1n) === (al_truthy(qconnClient(c)) ? 0n : 1n)));
   }
 
-  /** True for unidirectional stream ids. */
-  // local
-  function uniSid(sid: bigint): boolean {
-    return al_bool(((sid & 2n) === 2n));
-  }
-
   /** Replace stream sid. */
   // local
-  function putStream(c: QConn, st: QStream): QConn {
+  function putStream(c: QConn, st: Qstream): QConn {
     return qconnWithStreams(c, mapPut(qconnStreams(c), qstreamId(st), st));
   }
 
@@ -3153,20 +1612,6 @@ export namespace acr_quic {
     } else {
       return qconnWithSendq(c, append(qconnSendq(c), [sid]));
     }
-  }
-
-  /** True when a stream has bytes or a FIN waiting to be sent. */
-  // local
-  function streamSendable(st: QStream): boolean {
-    return (
-      (!al_truthy(qstreamTxReset(st)))
-        ? (
-          (al_len(qstreamTxBuf(st)) > 0n)
-            ? true
-            : (al_truthy(qstreamTxFin(st)) ? al_bool((!al_truthy(qstreamTxFinSent(st)))) : null)
-        )
-        : null
-    );
   }
 
   /** Re-enqueue every stream with pending data (after a MAX_DATA credit increase). */
@@ -3236,21 +1681,6 @@ export namespace acr_quic {
     }
   }
 
-  /**
-   * Remove sid from a pending accept queue, so a collected stream never stays queued and the queue
-   * stays bounded by the live stream map (itself bounded by MAX_STREAMS).
-   */
-  // local
-  function dropSid(xs: readonly bigint[], sid: bigint, acc: readonly bigint[]): readonly bigint[] {
-    if ((xs === null)) {
-      return reverse(acc);
-    } else if ((head(xs) === sid)) {
-      return dropSid(tail(xs), sid, acc);
-    } else {
-      return dropSid(tail(xs), sid, cons(head(xs), acc));
-    }
-  }
-
   /** Count a closed peer stream and raise MAX_STREAMS when half the window has been used. */
   // local
   function creditStreams(c: QConn, uni: boolean): QConn {
@@ -3296,8 +1726,8 @@ export namespace acr_quic {
     } else if ((al_truthy(fin) && (end < high))) {
       return fail(c, 6n, "final size below received data");
     } else {
-      const rxd = al_wrap((qflowRxData(fl) + imax(0n, al_wrap((end - high)))));
-      if ((rxd > qflowRxMaxData(fl))) {
+      const delta = imax(0n, al_wrap((end - high)));
+      if ((delta > al_wrap((qflowRxMaxData(fl) - qflowRxData(fl))))) {
         return fail(c, 3n, "connection flow control exceeded");
       } else {
         const ins = reasmInsert(qstreamRxChunks(st), qstreamRxOff(st), off, d, streamChunkCap());
@@ -3324,7 +1754,7 @@ export namespace acr_quic {
             -1n,
             qstreamFinDelivered(st)
           );
-          return qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd));
+          return qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, al_wrap((qflowRxData(fl) + delta))));
         }
       }
     }
@@ -3391,7 +1821,7 @@ export namespace acr_quic {
     } else {
       const st = qconnStreams(c).get(sid);
       const fl = qconnFlow(c);
-      const rxd = al_wrap((qflowRxData(fl) + imax(0n, al_wrap((final - qstreamRxHigh(st))))));
+      const delta = imax(0n, al_wrap((final - qstreamRxHigh(st))));
       if ((qstreamRxReset(st) >= 0n)) {
         if ((final === qstreamRxFin(st))) {
           return c;
@@ -3404,7 +1834,7 @@ export namespace acr_quic {
         return fail(c, 6n, "reset final size changed");
       } else if ((final > qstreamRxMax(st))) {
         return fail(c, 3n, "reset final size exceeds stream flow control");
-      } else if ((rxd > qflowRxMaxData(fl))) {
+      } else if ((delta > al_wrap((qflowRxMaxData(fl) - qflowRxData(fl))))) {
         return fail(c, 3n, "reset final size exceeds connection flow control");
       } else {
         const st2 = qstreamWithRxChunks(
@@ -3412,9 +1842,9 @@ export namespace acr_quic {
             qstreamWithRxReady(qstreamWithRxFin(qstreamWithRxReset(st, code), final), null),
             0n
           ),
-          CkTip()
+          cktip()
         );
-        const c1 = qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, rxd));
+        const c1 = qconnWithFlow(putStream(c, st2), qflowWithRxData(fl, al_wrap((qflowRxData(fl) + delta))));
         const c2 = consumeCredit(c1, st2, imax(0n, al_wrap((final - qstreamRxRead(st)))));
         return maybeGc(c2, sid);
       }
@@ -3484,12 +1914,6 @@ export namespace acr_quic {
     } else {
       return openPeerStreams(c, null, qflowPeerBidiCount(fl), idx);
     }
-  }
-
-  /** Most PATH_RESPONSE frames queued at once; further PATH_CHALLENGEs are dropped until one is sent. */
-  // local
-  function maxPathResps(): bigint {
-    return 8n;
   }
 
   /**
@@ -3852,9 +2276,9 @@ export namespace acr_quic {
   /**
    * Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
    * starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
-   * contiguous-offset accept-queue app-pending), the buffered/chunk/offset fields totalled over every
-   * stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept
-   * and app-pending the number of frames queued in the application space.
+   * contiguous-offset accept-queue app-pending rx-max-data), the buffered/chunk/offset fields totalled over every
+   * stream plus the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept,
+   * app-pending the number of frames queued in the application space and rx-max-data the connection receive limit.
    */
   export function quicDebugFrames(cfg: QuicConfig, client: boolean, i: bigint, fs: readonly QFrame[]): readonly bigint[] {
     const c0 = newConn(client, -1n, "", 0n, "peerscid", "ourscid1", "origdcid", cfg, sha256("acr_quic debug"), 0n, null);
@@ -3871,7 +2295,8 @@ export namespace acr_quic {
       al_wrap((nth(1n, tot) + ckCount(cr))),
       al_wrap((nth(2n, tot) + qspaceCryptoRxOff(sp))),
       al_len(qconnNewStreams(c)),
-      al_len(qspacePending(qconnSp2(c)))
+      al_len(qspacePending(qconnSp2(c))),
+      qflowRxMaxData(qconnFlow(c))
     ];
   }
 
@@ -3904,26 +2329,19 @@ export namespace acr_quic {
    * time 10 + pn and carries MAX_DATA pn.
    */
   // local
-  function debugSent(pn: bigint, hi: bigint, step: bigint, st: SentTree): SentTree {
+  function debugSent(pn: bigint, hi: bigint, step: bigint, st: Senttree<QFrame>): Senttree<QFrame> {
     if ((pn >= hi)) {
       return st;
     } else {
-      return debugSent(al_wrap((pn + step)), hi, step, snPut(st, makeQsent(
-        pn,
-        al_wrap((10n + pn)),
-        al_wrap((1000n + al_wrap((50n * al_mod(pn, 5n))))),
-        [FMaxData(pn)]
-      )));
-    }
-  }
-
-  /** Sum of the packet numbers of ps. */
-  // local
-  function pnSum(ps: readonly QSent[], acc: bigint): bigint {
-    if ((ps === null)) {
-      return acc;
-    } else {
-      return pnSum(tail(ps), al_wrap((acc + qsentPn(head(ps)))));
+      return debugSent(al_wrap((pn + step)), hi, step, snPut(
+        st,
+        makeQsent(
+          pn,
+          al_wrap((10n + pn)),
+          al_wrap((1000n + al_wrap((50n * al_mod(pn, 5n))))),
+          [FMaxData(pn)]
+        )
+      ));
     }
   }
 
@@ -3968,7 +2386,7 @@ export namespace acr_quic {
       1n
     ), 2n, k, k);
     const sp = cspace(c0, 2n);
-    const sent = debugSent(0n, n, imax(step, 1n), SnTip());
+    const sent = debugSent(0n, n, imax(step, 1n), sntip());
     const c1 = qconnWithCc(
       cset(c0, 2n, qspaceWithNextPn(qspaceWithSent(sp, sent), n)),
       qcongWithBif(qconnCc(c0), sentBytes(snAll(sent, null), 0n))
@@ -4144,15 +2562,6 @@ export namespace acr_quic {
   }
 
   /**
-   * Largest protected packet the send path builds (padded Initial with a 20-byte DCID), used to keep
-   * the anti-amplification check conservative.
-   */
-  // local
-  function maxPkt(): bigint {
-    return 1300n;
-  }
-
-  /**
    * Send packets in space i until nothing remains, the congestion window is full or the
    * anti-amplification budget could be exceeded by one more packet.
    */
@@ -4258,34 +2667,49 @@ export namespace acr_quic {
     readonly fin: boolean;
   }
 
-  /** Raise the stream and connection receive windows after the application consumed n bytes. */
+  /** Receive limit consumed + w, capped at the varint ceiling 2^60-1 instead of wrapping past it. */
   // local
-  function consumeCredit(c: QConn, st: QStream, n: bigint): QConn {
+  function windowEnd(consumed: bigint, w: bigint): bigint {
+    if ((w > al_wrap((vlqCeiling() - consumed)))) {
+      return vlqCeiling();
+    } else {
+      return al_wrap((consumed + w));
+    }
+  }
+
+  /**
+   * Raise the stream and connection receive windows after the application consumed n bytes; a window already at the
+   * varint ceiling stays there without queueing another MAX_STREAM_DATA or MAX_DATA frame.
+   */
+  // local
+  function consumeCredit(c: QConn, st: Qstream, n: bigint): QConn {
     const w = quicconfigMaxStreamData(qconnCfg(c));
     const cw = quicconfigMaxData(qconnCfg(c));
     const read = al_wrap((qstreamRxRead(st) + n));
+    const smax = windowEnd(read, w);
     const bump = (
       al_bool((qstreamRxFin(st) < 0n)) &&
-      al_bool((al_wrap((qstreamRxMax(st) - read)) < imax(1n, al_wrap(al_div(w, 2n)))))
+      (
+        al_bool((al_wrap((qstreamRxMax(st) - read)) < imax(1n, al_wrap(al_div(w, 2n))))) &&
+        al_bool((smax > qstreamRxMax(st)))
+      )
     );
-    const st2 = qstreamWithRxMax(
-      qstreamWithRxRead(st, read),
-      (al_truthy(bump) ? al_wrap((read + w)) : qstreamRxMax(st))
-    );
+    const st2 = qstreamWithRxMax(qstreamWithRxRead(st, read), (al_truthy(bump) ? smax : qstreamRxMax(st)));
     const c1 = (
       al_truthy(bump)
-        ? queueFrame(putStream(c, st2), 2n, FMaxStreamData(qstreamId(st), al_wrap((read + w))))
+        ? queueFrame(putStream(c, st2), 2n, FMaxStreamData(qstreamId(st), smax))
         : putStream(c, st2)
     );
     const fl = qconnFlow(c1);
     const tot = al_wrap((qflowRxRead(fl) + n));
-    const cbump = al_bool((al_wrap((qflowRxMaxData(fl) - tot)) < imax(1n, al_wrap(al_div(cw, 2n)))));
-    const fl2 = qflowWithRxMaxData(
-      qflowWithRxRead(fl, tot),
-      (al_truthy(cbump) ? al_wrap((tot + cw)) : qflowRxMaxData(fl))
+    const cmax = windowEnd(tot, cw);
+    const cbump = (
+      al_bool((al_wrap((qflowRxMaxData(fl) - tot)) < imax(1n, al_wrap(al_div(cw, 2n))))) &&
+      al_bool((cmax > qflowRxMaxData(fl)))
     );
+    const fl2 = qflowWithRxMaxData(qflowWithRxRead(fl, tot), (al_truthy(cbump) ? cmax : qflowRxMaxData(fl)));
     if (al_truthy(cbump)) {
-      return queueFrame(qconnWithFlow(c1, fl2), 2n, FMaxData(al_wrap((tot + cw))));
+      return queueFrame(qconnWithFlow(c1, fl2), 2n, FMaxData(cmax));
     } else {
       return qconnWithFlow(c1, fl2);
     }
@@ -4444,7 +2868,11 @@ export namespace acr_quic {
     if (((!(qconnState(c) === 1n)) || (n >= lim))) {
       return cons(c, -1n);
     } else {
-      const st = newStream(sid, (al_truthy(bidi) ? qflowPeerSdBr(fl) : qflowPeerSdUni(fl)), (al_truthy(bidi) ? quicconfigMaxStreamData(qconnCfg(c)) : 0n));
+      const st = newStream(
+        sid,
+        (al_truthy(bidi) ? qflowPeerSdBr(fl) : qflowPeerSdUni(fl)),
+        (al_truthy(bidi) ? quicconfigMaxStreamData(qconnCfg(c)) : 0n)
+      );
       return cons(
         qconnWithFlow(
           putStream(c, st),
@@ -4479,12 +2907,6 @@ export namespace acr_quic {
     }
   }
 
-  /** Absolute deadline tmo milliseconds after now. */
-  // local
-  function deadlineAfter(now: bigint, tmo: bigint): bigint {
-    return al_wrap((now + al_wrap((imax(0n, tmo) * 1000000n))));
-  }
-
   /** Earliest pending-call deadline. */
   // local
   function pendDeadline(ps: readonly QPend[], best: bigint): bigint {
@@ -4504,11 +2926,20 @@ export namespace acr_quic {
     if ((qconnState(c) >= 2n)) {
       return dlMin(calls, qconnLinger(c));
     } else {
-      return dlMin(dlMin(calls, crd), dlMin((
-        (al_truthy(qconnClient(c)) || (!(qconnState(c) === 0n)))
-          ? -1n
-          : al_wrap((qconnBorn(c) + hsTimeoutNs(c)))
-      ), dlMin(al_wrap((qconnLastRx(c) + al_wrap((quicconfigIdleMs(qconnCfg(c)) * 1000000n)))), dlMin(ptoAny(c), dlMin(lossDeadline(c, 0n), dlMin(lossDeadline(c, 1n), lossDeadline(c, 2n)))))));
+      return dlMin(
+        dlMin(calls, crd),
+        dlMin(
+          (
+            (al_truthy(qconnClient(c)) || (!(qconnState(c) === 0n)))
+              ? -1n
+              : al_wrap((qconnBorn(c) + hsTimeoutNs(c)))
+          ),
+          dlMin(
+            al_wrap((qconnLastRx(c) + al_wrap((quicconfigIdleMs(qconnCfg(c)) * 1000000n)))),
+            dlMin(ptoAny(c), dlMin(lossDeadline(c, 0n), dlMin(lossDeadline(c, 1n), lossDeadline(c, 2n))))
+          )
+        )
+      );
     }
   }
 
@@ -4865,12 +3296,6 @@ export namespace acr_quic {
     readonly kills: bigint;
   }
 
-  /** Most concurrently live server connections per listener. */
-  // local
-  function maxServerConns(): bigint {
-    return 512n;
-  }
-
   /** True when any frame is a CRYPTO frame. */
   // local
   function hasCrypto(fs: readonly QFrame[]): boolean {
@@ -4895,20 +3320,6 @@ export namespace acr_quic {
     const up = quicUnprotect(d, h, k, -1n);
     const fs = ((up === null) ? null : quicDecodeFrames(qpacketPayload(up)));
     return ((!(fs === null)) ? hasCrypto(fs) : null);
-  }
-
-  /** Destination connection ID of a datagram's first packet, or "". */
-  // local
-  function dgramDcid(d: string): string {
-    if ((al_len(d) < 9n)) {
-      return "";
-    } else if (((al_at(d, 0n) & 128n) === 0n)) {
-      return al_sub(d, 1n, 9n);
-    } else if ((al_wrap((6n + al_at(d, 5n))) > al_len(d))) {
-      return "";
-    } else {
-      return al_sub(d, 6n, al_wrap((6n + al_at(d, 5n))));
-    }
   }
 
   /**
@@ -5150,13 +3561,6 @@ export namespace acr_quic {
     );
     monitor(rd);
     return epLoop(makeQep(fd, port, cfg, new Map(), new Map(), null, null, null, 0n), rd);
-  }
-
-  /** Unique tag for correlating one call with its reply. */
-  // local
-  /** @caps !io */
-  function callTag(): bigint {
-    return sysTimeNs();
   }
 
   /** Bind a UDP socket on host:port (port 0 picks an ephemeral port) and start a QUIC listener. */
