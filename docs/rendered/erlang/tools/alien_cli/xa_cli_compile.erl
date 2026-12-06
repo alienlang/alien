@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 130 fns, 0 structs | 61 effectful]
+% [Alien pure view (erlang) | 132 fns, 0 structs | 61 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
--export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/2, xac_debug_rt_sources/2, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
+-export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3]).
 
 %% Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 % -spec xac_input_flags(xac_opts()) -> xac_strlist().
@@ -313,12 +313,9 @@ xac_debug_info_err(Opts) ->
                 true -> nil;
                 false -> case (al_truthy(xac_non_x64_target_p(Opts)) andalso (not al_truthy(xac_a64_target_p(Opts)))) of
                     true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)");
-                    false -> case al_truthy(maps:get("acr", Opts, nil)) of
-                        true -> "-g is not supported with --acr yet";
-                        false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
-                            true -> "-g is not supported with --xao-cache or --auto-xao yet";
-                            false -> nil
-                        end
+                    false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
+                        true -> "-g is not supported with --xao-cache or --auto-xao yet";
+                        false -> nil
                     end
                 end
             end
@@ -434,20 +431,25 @@ xac_str_lt_p(A, B, I) ->
 
 %% Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
 %% shards, plus `xa_comp_mod.aln`, its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels),
-%% and `xa_stdlib_embed.aln` (the embedded standard library functions).
-% -spec xac_debug_rt_names(any(), xac_strlist()) -> xac_strlist().
-xac_debug_rt_names(Names, Acc) ->
+%% and `xa_stdlib_embed.aln` (the embedded standard library functions); with `acr-p` (`--acr`) also the ACR runtime
+%% sources `xa_acr_*.aln` except the routine-free `xa_acr_pass.aln`.
+% -spec xac_debug_rt_names(any(), boolean(), xac_strlist()) -> xac_strlist().
+xac_debug_rt_names(Names, AcrP, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
         false ->
             N = al_car(Names),
             xac_debug_rt_names(
                 al_cdr(Names),
+                AcrP,
                 case (is_list(N) andalso
                     al_truthy(xac_str_ends_with_p(N, ".aln")) andalso
                     ((N =:= "xa_comp_mod.aln") orelse
                         al_truthy(xac_starts_with_p(N, "xa_comp_mod_")) orelse
                         (N =:= "xa_stdlib_embed.aln") orelse
+                        (al_truthy(AcrP) andalso
+                            al_truthy(xac_starts_with_p(N, "xa_acr_")) andalso
+                            (not (N =:= "xa_acr_pass.aln"))) orelse
                         (al_truthy(xac_starts_with_p(N, "xa_air_rt")) andalso (string_find(N, "_tmpl", 0) < 0)))) of
                     true -> xac_str_insert(N, Acc);
                     false -> Acc
@@ -458,13 +460,13 @@ xac_debug_rt_names(Names, Acc) ->
 %% Runtime sources for `-g` line info as `(checkout-root . paths)`: those of `<checkout>/src` when the compiler is
 %% `<checkout>/build/...`, else `(nil)` (runtime routines are then lined to a pseudo file).
 % !caps: (!fs-ro !try)
-% -spec xac_debug_rt_sources(string(), string()) -> any().
-xac_debug_rt_sources(Cwd, Compiler) ->
+% -spec xac_debug_rt_sources(string(), string(), boolean()) -> any().
+xac_debug_rt_sources(Cwd, Compiler, AcrP) ->
     Root = xac_dirname(xac_dirname(xac_caller_path(Cwd, Compiler))),
     Src = xac_path_join(Root, "src"),
     R = al_try(fun() -> sys_readdir(Src) end),
     case ((al_at(R, 0) =:= ok) andalso al_pairp(al_at(R, 1))) of
-        true -> al_cons(Root, xac_abs_paths(Src, xac_debug_rt_names(al_at(R, 1), nil), nil));
+        true -> al_cons(Root, xac_abs_paths(Src, xac_debug_rt_names(al_at(R, 1), AcrP, nil), nil));
         false -> [nil]
     end.
 
@@ -503,7 +505,7 @@ xac_debug_parts(Opts, Compiler) ->
         true -> xac_abs_paths(Cwd, xac_manifest_dup_paths(read_file(Man), 0, xac_dirname(Man), nil), nil);
         false -> al_cons(Entry, xac_debug_import_paths(Opts, Cwd, Entry))
     end,
-    Rt = xac_debug_rt_sources(Cwd, Compiler),
+    Rt = xac_debug_rt_sources(Cwd, Compiler, (not al_null(maps:get("acr", Opts, nil)))),
     [
         Cwd,
         Prog,
@@ -576,6 +578,37 @@ xac_debug_push_each(Flag, Paths, Acc) ->
         false -> xac_debug_push_each(Flag, al_cdr(Paths), [al_car(Paths) | al_cons(Flag, Acc)])
     end.
 
+%% True when an `--acr` ELF build needs the ACR options entry (`xa-acr-compile-elf-opts` / `-a64-elf-opts`): a `--caps`
+%% other than `all`, `--check-contracts`, or `-g`; any other build keeps its byte-identical packed ACR entry.
+% -spec xac_acr_opts_entry_p(xac_opts()) -> boolean().
+xac_acr_opts_entry_p(Opts) ->
+    Caps = maps:get("caps", Opts, nil),
+    (((not (Caps =:= nil orelse Caps =:= [])) andalso (not (Caps =:= "all"))) orelse
+        (not al_null(maps:get("check-contracts", Opts, nil))) orelse
+        (not al_null(maps:get("debug-spec", Opts, nil)))).
+
+%% Argument S-expression of the ACR options entry: `(o2 preempt rt-qos caps contracts dbg)`, dbg being the
+%% `xac-debug-spec` source description or nil.
+% -spec xac_acr_opts_args(xac_opts()) -> string().
+xac_acr_opts_args(Opts) ->
+    Spec = maps:get("debug-spec", Opts, nil),
+    ("(" ++ case al_truthy(maps:get("o2", Opts, nil)) of
+    true -> "t ";
+    false -> "nil "
+end ++ case al_truthy(maps:get("acr-coop", Opts, nil)) of
+    true -> "nil ";
+    false -> "t "
+end ++ case al_truthy(maps:get("acr-rt-qos", Opts, nil)) of
+    true -> "t ";
+    false -> "nil "
+end ++ xac_lisp_str(al_map_get_or(Opts, "caps", "all")) ++ " " ++ case al_truthy(maps:get("check-contracts", Opts, nil)) of
+    true -> "t ";
+    false -> "nil "
+end ++ case (Spec =:= nil orelse Spec =:= []) of
+    true -> "nil";
+    false -> Spec
+end ++ ")").
+
 %% Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
 %% the `*-full-prof` entry with the flag argument list.
 % !caps: !exec
@@ -647,7 +680,23 @@ xac_run_elf_compile(Opts, Compiler, BinPath) ->
                     true -> xac_acr_rt_qos_entry(Base);
                     false -> Base
                 end,
-                append([Compiler, "--call", Entry], InFlags, Tail);
+                case al_truthy(xac_acr_opts_entry_p(Opts)) of
+                    true ->
+                        append(
+                            [
+                                Compiler,
+                                "--call",
+                                case al_truthy(IsA64) of
+                                    true -> "xa-acr-compile-a64-elf-opts";
+                                    false -> "xa-acr-compile-elf-opts"
+                                end
+                            ],
+                            InFlags,
+                            ["--args", xac_acr_opts_args(Opts)],
+                            Tail
+                        );
+                    false -> append([Compiler, "--call", Entry], InFlags, Tail)
+                end;
                 false -> case al_truthy(maps:get("debug-spec", Opts, nil)) of
                     true -> append(
                         [

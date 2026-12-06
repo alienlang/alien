@@ -432,12 +432,15 @@
          (x (string-find base "__xat_" 0)))
     (if (fx> x 0) (substring base 0 x) base)))
 
-;; CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` (no return address), 1 for
-;; the trampoline continuation labels entered inside an established rbp frame, else 0.
+;; CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
+;; entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
+;; frame, else 0.
 (def xa-dw-seed-kind (lbls)
   (cond
     ((null lbls) 0)
-    ((equal (car lbls) "_start") 2)
+    ((or (equal (car lbls) "_start") (equal (car lbls) "rt_acr_ctx_trampoline")
+         (equal (car lbls) "rt_acr_a64_ctx_trampoline"))
+     2)
     ((or (equal (car lbls) "rt_tail_guard_ret") (equal (car lbls) "rt_try_catch")) 1)
     (t (xa-dw-seed-kind (cdr lbls)))))
 

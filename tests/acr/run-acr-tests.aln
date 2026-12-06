@@ -525,12 +525,9 @@
       (run-stage-negatives tly2 acr-comp work-dir (cdr names)))))
 
 ;; Return (flags . expected-error) cases that alien --acr must reject instead of silently dropping, because the ACR
-;; compile entries take only the source (no capability set, contract checks, trace target or profiler).
+;; compile entries have no trace target or profiler (--caps, --check-contracts and -g are covered by t64).
 (def- acr-fail-closed-cases () -> (list any)
-  (list (cons (list "--caps" "none") "--acr does not support --caps none")
-        (cons (list "--caps" "io,actors") "--acr does not support --caps io,actors")
-        (cons (list "--check-contracts") "--acr does not support --check-contracts")
-        (cons (list "--trace" "main") "--acr does not support --trace")
+  (list (cons (list "--trace" "main") "--acr does not support --trace")
         (cons (list "--profile") "--acr does not support --profile")
         (cons (list "--profile-json") "--acr does not support --profile-json")))
 
@@ -602,8 +599,25 @@
                    (acr-fail-closed-cases) 100)
                  e1)))
       (if (equal e2 "")
-        (record-pass tly "alien --acr fails closed on --caps/--check-contracts/--trace/--profile(-json) (rc!=0, no ELF)")
+        (record-pass tly "alien --acr fails closed on --trace/--profile(-json) (rc!=0, no ELF)")
         (record-fail tly "alien --acr fail-closed flags" e2)))))
+
+;; Stage 6d: Run tests/acr/t64_acr_dwarf_caps.aln (x86-64 part) under alien-run: `--acr -g` DWARF 4 / CFI / .symtab with
+;; a live gdb backtrace inside a green actor, the static --caps allow/reject matrix and --check-contracts in actors.
+(def- run-stage-dwarf-caps ((tly Tally) (alien-run any) (acr-comp str) (alien-cli any)) -> Tally (!io !fs-ro !exec)
+  (if (or (null alien-run) (null alien-cli) (not (sh/exec-p alien-cli)))
+    (record-skip tly "t64_acr_dwarf_caps: alien-run or build/alien not found")
+    (let* ((t0 (sys-time-ns))
+           (res (sh/exec-timeout 900 nil
+                  (list alien-run "--no-cache" "--compiler" acr-comp "--cli" alien-cli "--lib-dir" "lib"
+                        "tests/acr/t64_acr_dwarf_caps.aln" "--" "--x64-only" "--alien" alien-cli "--compiler" acr-comp)
+                  ""))
+           (ms (/ (- (sys-time-ns) t0) 1000000))
+           (out (at res 1)))
+      (if (and (fx= (at res 0) 0) (s/contains out "PASS t64_acr_dwarf_caps"))
+        (record-subskips (record-pass tly (cat "t64_acr_dwarf_caps [x86-64 O1+O2] (" (str ms) " ms)"))
+                         "t64_acr_dwarf_caps" (tk/skip-scan out))
+        (record-fail tly "t64_acr_dwarf_caps [x86-64 O1+O2]" (cat "rc=" (str (at res 0)) " " (short-diag out (at res 2))))))))
 
 ;; Extract an integer value from a "KEY=<int>" line inside text, or return -1 if absent.
 (def- parse-kv-line ((lines StrList) (prefix str)) -> i64
@@ -850,7 +864,8 @@
              (t6a (run-stage-negatives t5 acr-comp work-dir neg-fixtures))
              (t6h (run-stage-hook-negatives t6a acr-comp work-dir (hook-negative-cases)))
              (t6b (run-stage-cli-fail-closed t6h acr-comp stock-cli work-dir))
-             (t6 (test-bench-cleanup t6b alien-run stock-comp stock-cli))
+             (t6d (run-stage-dwarf-caps t6b alien-run acr-comp stock-cli))
+             (t6 (test-bench-cleanup t6d alien-run stock-comp stock-cli))
              (t7 (run-stage-scale t6 work-dir scale-n (get opts "skip-scale"))))
         (print (cat "=== ACR Test Suite Summary: PASS=" (str (at t7 0))
                     " FAIL=" (str (at t7 1))
