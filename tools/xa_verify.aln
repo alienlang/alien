@@ -1,11 +1,12 @@
 ;;; xa_verify.aln -- alien-verify CLI driver: the self-test runner, argument parsing and the exported xa-cli-main.
 ;;; Concatenated last, after the tools/verify/ shards, into build/xa_verify_all.aln (Makefile VERIFY_MODULES).
 
-;; Execute all 27 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
+;; Execute all 28 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG,
 ;; or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, T7 types/effects, R6, typed lets, W8
 ;; fixes, T9A unions/pid/&rest, trap model, contract guards, R29 contract-mode exploits, R32 and R34 contract/trap-model gaps,
 ;; T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
-;; T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases).
+;; T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
+;; T15 multi-parameter traits, associated types and typed structural records).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -35,7 +36,8 @@
          (p25 (xan-st-t9c-traits-constrained-generics))
          (p26 (xan-st-t11-int-num-modtraits-v2))
          (p27 (xan-st-t12-sym-polyvec-refine))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27))
+         (p28 (xan-st-t15-traits-records))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))
