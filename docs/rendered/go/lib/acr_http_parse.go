@@ -1,0 +1,2106 @@
+// [Alien pure view (go) | 90 fns, 2 structs | 21 effectful]
+package acr_http_parse
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+
+// module acr_http_parse
+
+// export: tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-parse-headers, http-read-exact-body, http-read-chunked
+
+// import acr_net as net
+
+// import acr_tls as tls
+
+// import acr_http_tls_buf
+
+// Reader result #(tag value rest): tag is 'ok or an error tag, value the bytes read (or the error
+// detail), and rest the bytes already buffered past them.
+type RdRes = []any
+
+// Parsed request line #(tag method path query version); an 'err result carries its detail as method.
+type ReqLine = []any
+
+// Parsed status line #(tag version status reason); an 'err result carries its detail as version.
+type StatusLine = []any
+
+// Header serialization state #(reversed-chunks has-content-length has-connection has-te has-host).
+type HdrState = []any
+
+// Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection).
+type TlsHdrRes interface {
+	isTlsHdrRes()
+}
+
+type TlsHdrOk struct {
+	Conn tls.Tlsconnection
+	Block string
+	Rest string
+}
+
+func (TlsHdrOk) isTlsHdrRes() {}
+
+type TlsHdrErr struct {
+	Conn tls.Tlsconnection
+	Tag AlSym
+	Detail string
+}
+
+func (TlsHdrErr) isTlsHdrRes() {}
+
+// Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
+type TlsBufRes interface {
+	isTlsBufRes()
+}
+
+type TlsBufOk struct {
+	Conn tls.Tlsconnection
+	Data string
+	Rest string
+}
+
+func (TlsBufOk) isTlsBufRes() {}
+
+type TlsBufTooLarge struct {
+	Conn tls.Tlsconnection
+	Detail string
+}
+
+func (TlsBufTooLarge) isTlsBufRes() {}
+
+type TlsBufErr struct {
+	Conn tls.Tlsconnection
+	Detail string
+}
+
+func (TlsBufErr) isTlsBufRes() {}
+
+// Returns t if ASCII byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+// local
+func owsByteP(b int64) bool {
+	return ((b == 32) || (b == 9) || (b == 13) || (b == 10))
+}
+
+// Scans forward from i to find the first uppercase ASCII letter 'A'..'Z', or returns n.
+// local
+func findUpperLoop(s string, i int64, n int64) int64 {
+	if (i >= n) {
+		return n
+	} else if alTruthy(func() any {
+		b := alAt(s, i)
+		return ((b >= 65) && (b <= 90))
+	}()) {
+		return i
+	} else {
+		return findUpperLoop(s, alWrap((i + 1)), n)
+	}
+}
+
+// Builds lowercased byte chunks for s[i..n), copying unchanged runs as slices.
+// local
+func lowerChunksLoop(s string, i int64, n int64, acc []string) string {
+	if (i >= n) {
+		return bytesConcat(reverse(acc))
+	} else {
+		u := findUpperLoop(s, i, n)
+		if (u >= n) {
+			return bytesConcat(reverse(func() any { if (n > i) { return alCons(alSub(s, i, n), acc) }; return acc }()))
+		} else {
+			acc1 := func() any { if (u > i) { return alCons(alSub(s, i, u), acc) }; return acc }()
+			lb := bytesByte(alWrap((alAt(s, u) + 32)))
+			return lowerChunksLoop(s, alWrap((u + 1)), n, alCons(lb, acc1))
+		}
+	}
+}
+
+// Converts ASCII uppercase letters in s to lowercase, returning s zero-copy if already lowercase.
+// local
+func asciiLower(s string) string {
+	n := alLen(s)
+	u := findUpperLoop(s, 0, n)
+	if (u >= n) {
+		return s
+	} else {
+		return lowerChunksLoop(s, 0, n, nil)
+	}
+}
+
+// Advances index i past leading HTTP optional whitespace.
+// local
+func trimLeftIdx(s string, i int64, n int64) int64 {
+	if ((i >= n) || (!(alTruthy(owsByteP(alAt(s, i)))))) {
+		return i
+	} else {
+		return trimLeftIdx(s, alWrap((i + 1)), n)
+	}
+}
+
+// Retreats index hi past trailing HTTP optional whitespace.
+// local
+func trimRightIdx(s string, lo int64, hi int64) int64 {
+	if ((hi <= lo) || (!(alTruthy(owsByteP(alAt(s, alWrap((hi - 1)))))))) {
+		return hi
+	} else {
+		return trimRightIdx(s, lo, alWrap((hi - 1)))
+	}
+}
+
+// Trims leading and trailing HTTP optional whitespace from s.
+// local
+func trimOws(s string) string {
+	n := alLen(s)
+	lo := trimLeftIdx(s, 0, n)
+	hi := trimRightIdx(s, lo, n)
+	if ((lo == 0) && (hi == n)) {
+		return s
+	} else {
+		return alSub(s, lo, hi)
+	}
+}
+
+// Parses non-empty ASCII decimal digits into a non-negative i64, or returns -1 on error.
+// Rejects any value above the 61-bit fixnum maximum 1152921504606846975 instead of wrapping.
+// local
+func parseUintLoop(s string, i int64, n int64, acc int64) int64 {
+	if (i >= n) {
+		return acc
+	} else {
+		b := alAt(s, i)
+		if ((b < 48) || (b > 57)) {
+			return -1
+		} else {
+			d := alWrap((b - 48))
+			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+				return -1
+			} else {
+				return parseUintLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+			}
+		}
+	}
+}
+
+// Parses a trimmed non-negative decimal integer string, returning -1 on invalid input.
+// local
+func parseNonnegInt(raw string) int64 {
+	s := trimOws(raw)
+	n := alLen(s)
+	if (n == 0) {
+		return -1
+	} else {
+		return parseUintLoop(s, 0, n, 0)
+	}
+}
+
+// Converts an ASCII hex digit byte to 0..15, or returns -1 if not a hex digit.
+// local
+func hexDigitVal(b int64) int64 {
+	if ((b >= 48) && (b <= 57)) {
+		return alWrap((b - 48))
+	} else if ((b >= 97) && (b <= 102)) {
+		return alWrap((b - 87))
+	} else if ((b >= 65) && (b <= 70)) {
+		return alWrap((b - 55))
+	} else {
+		return -1
+	}
+}
+
+// Returns t if byte b is a control byte other than HTAB (never valid in field values or chunk extensions).
+// local
+func ctlByteP(b int64) bool {
+	return (((b < 32) && (!(b == 9))) || (b == 127))
+}
+
+// Fast-path four visible ASCII bytes at once; anything else goes through the exact CTL check.
+// With all input high bits clear, neither subtracting 0x20 after setting the high bits nor
+// adding 1 can carry between byte lanes. The two tests require each lane to be in [32, 126].
+// local
+func visibleAsciiWordP(w int64) bool {
+	high := 2155905152
+	return (((w & high) == 0) &&
+		((alWrap(((w | high) - 538976288)) & high) == high) &&
+		((alWrap((w + 16843009)) & high) == 0))
+}
+
+// Returns t if s[i..n) holds no control bytes other than HTAB (obs-text remains valid).
+// local
+func noCtlLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if ((alWrap((i + 4)) <= n) && alTruthy(visibleAsciiWordP(bytesU32At(s, i)))) {
+		return noCtlLoop(s, alWrap((i + 4)), n)
+	} else if alTruthy(ctlByteP(alAt(s, i))) {
+		return nil
+	} else {
+		return noCtlLoop(s, alWrap((i + 1)), n)
+	}
+}
+
+// Validates the text after chunk-size digits: end of line, or optional SP/HTAB then a ';' extension.
+// Trailing whitespace without an extension and any junk byte are rejected (RFC 9112 7.1).
+// local
+func chunkExtOkP(s string, i int64, n int64, sawWs bool) bool {
+	if (i >= n) {
+		return (!alTruthy(sawWs))
+	} else {
+		b := alAt(s, i)
+		if ((b == 32) || (b == 9)) {
+			return chunkExtOkP(s, alWrap((i + 1)), n, true)
+		} else if (b == 59) {
+			return noCtlLoop(s, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Parses leading ASCII hex digits of a chunk-size line, returning -1 on invalid framing or a size
+// above 2^60-1 so a lenient front end and this parser can never disagree on chunk boundaries.
+// local
+func parseHexLoop(s string, i int64, n int64, acc int64, digits int64) int64 {
+	if (i >= n) {
+		if (digits > 0) {
+			return acc
+		} else {
+			return -1
+		}
+	} else {
+		v := hexDigitVal(alAt(s, i))
+		if (v >= 0) {
+			if (acc > 72057594037927935) {
+				return -1
+			} else {
+				return parseHexLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 16)) + v)), alWrap((digits + 1)))
+			}
+		} else if ((digits > 0) && alTruthy(chunkExtOkP(s, i, n, nil))) {
+			return acc
+		} else {
+			return -1
+		}
+	}
+}
+
+// Parses an HTTP/1.1 chunk-size line strictly (1*HEXDIG with an optional ';ext'), returning -1 on error.
+// local
+func parseHexInt(s string) int64 {
+	n := alLen(s)
+	if (n == 0) {
+		return -1
+	} else {
+		return parseHexLoop(s, 0, n, 0, 0)
+	}
+}
+
+// Encodes a single 0..15 nibble into its lowercase ASCII hex byte string.
+// local
+func nibbleToHex(d int64) string {
+	return bytesByte(func() any { if (d < 10) { return alWrap((48 + d)) }; return alWrap((87 + d)) }())
+}
+
+// Builds reversed lowercase hex digit chunks for positive integer n.
+// local
+func intToHexLoop(n int64, acc []string) string {
+	if (n == 0) {
+		return bytesConcat(acc)
+	} else {
+		return intToHexLoop(alDiv(n, 16), alCons(nibbleToHex(alMod(n, 16)), acc))
+	}
+}
+
+// Formats a non-negative integer as a lowercase hexadecimal string.
+func intToHex(n int64) string {
+	if (n <= 0) {
+		return "0"
+	} else {
+		return intToHexLoop(n, nil)
+	}
+}
+
+// Returns t if string s begins with prefix.
+func startsWithP(s string, prefix string) bool {
+	ns := alLen(s)
+	np := alLen(prefix)
+	return ((np <= ns) && alTruthy(stringEqAt(s, 0, prefix)))
+}
+
+// Returns the standard HTTP/1.1 reason phrase for status code.
+// local
+func statusReason(code int64) string {
+	__xar_case_k := code
+	switch __xar_case_k {
+	case 200:
+		return "OK"
+	case 201:
+		return "Created"
+	case 202:
+		return "Accepted"
+	case 204:
+		return "No Content"
+	case 301:
+		return "Moved Permanently"
+	case 302:
+		return "Found"
+	case 304:
+		return "Not Modified"
+	case 307:
+		return "Temporary Redirect"
+	case 308:
+		return "Permanent Redirect"
+	case 400:
+		return "Bad Request"
+	case 401:
+		return "Unauthorized"
+	case 403:
+		return "Forbidden"
+	case 404:
+		return "Not Found"
+	case 405:
+		return "Method Not Allowed"
+	case 408:
+		return "Request Timeout"
+	case 409:
+		return "Conflict"
+	case 413:
+		return "Content Too Large"
+	case 422:
+		return "Unprocessable Content"
+	case 429:
+		return "Too Many Requests"
+	case 431:
+		return "Request Header Fields Too Large"
+	case 500:
+		return "Internal Server Error"
+	case 501:
+		return "Not Implemented"
+	case 502:
+		return "Bad Gateway"
+	case 503:
+		return "Service Unavailable"
+	case 504:
+		return "Gateway Timeout"
+	default:
+		return "OK"
+	}
+}
+
+// Returns a pre-formatted HTTP/1.1 status line for common status codes, or formats one on demand.
+func formatStatusLine(code int64) string {
+	__xar_case_k := code
+	switch __xar_case_k {
+	case 200:
+		return "HTTP/1.1 200 OK\r\n"
+	case 201:
+		return "HTTP/1.1 201 Created\r\n"
+	case 202:
+		return "HTTP/1.1 202 Accepted\r\n"
+	case 204:
+		return "HTTP/1.1 204 No Content\r\n"
+	case 301:
+		return "HTTP/1.1 301 Moved Permanently\r\n"
+	case 302:
+		return "HTTP/1.1 302 Found\r\n"
+	case 304:
+		return "HTTP/1.1 304 Not Modified\r\n"
+	case 400:
+		return "HTTP/1.1 400 Bad Request\r\n"
+	case 401:
+		return "HTTP/1.1 401 Unauthorized\r\n"
+	case 403:
+		return "HTTP/1.1 403 Forbidden\r\n"
+	case 404:
+		return "HTTP/1.1 404 Not Found\r\n"
+	case 405:
+		return "HTTP/1.1 405 Method Not Allowed\r\n"
+	case 413:
+		return "HTTP/1.1 413 Content Too Large\r\n"
+	case 431:
+		return "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+	case 500:
+		return "HTTP/1.1 500 Internal Server Error\r\n"
+	case 503:
+		return "HTTP/1.1 503 Service Unavailable\r\n"
+	default:
+		return alCat("HTTP/1.1 ", alStr(code), " ", statusReason(code), "\r\n")
+	}
+}
+
+// Case-insensitive ASCII equality check of raw[lo..hi) against lowercase literal target.
+// local
+func eqCiSliceLoop(raw string, lo int64, target string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		b0 := alAt(raw, alWrap((lo + i)))
+		b := func() any { if ((b0 >= 65) && (b0 <= 90)) { return alWrap((b0 + 32)) }; return b0 }()
+		if (b == alAt(target, i)) {
+			return eqCiSliceLoop(raw, lo, target, alWrap((i + 1)), n)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Returns t if raw[lo..hi) equals lowercase ASCII string target case-insensitively.
+// local
+func eqCiSliceP(raw string, lo int64, hi int64, target string) bool {
+	n := alLen(target)
+	return ((alWrap((hi - lo)) == n) &&
+		(alTruthy(stringEqAt(raw, lo, target)) || alTruthy(eqCiSliceLoop(raw, lo, target, 0, n))))
+}
+
+// Canonicalizes common HTTP header names from raw[lo..hi) without allocating lowercase copies.
+// local
+func internHeaderName(raw string, lo int64, hi int64) string {
+	n := alWrap((hi - lo))
+	if (n == 4) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "host")) {
+			return "host"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 6) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "accept")) {
+			return "accept"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 10) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "connection")) {
+			return "connection"
+		} else if alTruthy(eqCiSliceP(raw, lo, hi, "user-agent")) {
+			return "user-agent"
+		} else if alTruthy(eqCiSliceP(raw, lo, hi, "set-cookie")) {
+			return "set-cookie"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 12) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "content-type")) {
+			return "content-type"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 14) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "content-length")) {
+			return "content-length"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 15) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "accept-encoding")) {
+			return "accept-encoding"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else if (n == 17) {
+		if alTruthy(eqCiSliceP(raw, lo, hi, "transfer-encoding")) {
+			return "transfer-encoding"
+		} else {
+			return asciiLower(alSub(raw, lo, hi))
+		}
+	} else {
+		return asciiLower(alSub(raw, lo, hi))
+	}
+}
+
+// Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent).
+// local
+func tcharP(b int64) bool {
+	return (((b >= 97) && (b <= 122)) ||
+		((b >= 65) && (b <= 90)) ||
+		((b >= 48) && (b <= 57)) ||
+		(b == 45) ||
+		(b == 95) ||
+		(b == 46) ||
+		(b == 33) ||
+		(b == 35) ||
+		(b == 36) ||
+		(b == 37) ||
+		(b == 38) ||
+		(b == 39) ||
+		(b == 42) ||
+		(b == 43) ||
+		(b == 94) ||
+		(b == 96) ||
+		(b == 124) ||
+		(b == 126))
+}
+
+// Returns t if every byte of s[i..n) is a tchar.
+// local
+func tokenLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if alTruthy(tcharP(alAt(s, i))) {
+		return tokenLoop(s, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// Returns t if s[lo..hi) is a non-empty RFC 9110 token.
+// local
+func tokenRangeP(s string, lo int64, hi int64) bool {
+	return ((lo < hi) && alTruthy(tokenLoop(s, lo, hi)))
+}
+
+// Returns t if s[i..n) has no byte that could split a request line (SP, HTAB, CTL, or DEL).
+// local
+func atomLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		b := alAt(s, i)
+		return ((b <= 32) || (b == 127))
+	}()) {
+		return nil
+	} else {
+		return atomLoop(s, alWrap((i + 1)), n)
+	}
+}
+
+// Returns t if s is non-empty and safe to place between spaces of an HTTP request line or in Host.
+func wireAtomP(s string) bool {
+	return (stringp(s) && (alLen(s) > 0) && alTruthy(atomLoop(s, 0, alLen(s))))
+}
+
+// Returns t if every LF found in s at or after pos is directly preceded by CR.
+// local
+func lfPairedLoop(s string, pos int64) bool {
+	i := bytesFindByte(s, pos, 10)
+	if (i < 0) {
+		return true
+	} else if ((i == 0) || (!(alAt(s, alWrap((i - 1))) == 13))) {
+		return nil
+	} else {
+		return lfPairedLoop(s, alWrap((i + 1)))
+	}
+}
+
+// Returns t if every CR found in s[pos..n) is directly followed by LF.
+// local
+func crPairedLoop(s string, pos int64, n int64) bool {
+	i := bytesFindByte(s, pos, 13)
+	if (i < 0) {
+		return true
+	} else if ((alWrap((i + 1)) >= n) || (!(alAt(s, alWrap((i + 1))) == 10))) {
+		return nil
+	} else {
+		return crPairedLoop(s, alWrap((i + 1)), n)
+	}
+}
+
+// Returns t if a request head has no NUL byte and no bare CR or bare LF, so every recipient that
+// honors bare LF line ends or NUL truncation sees exactly the same field lines as this parser.
+// local
+func headFramingOkP(blk string) bool {
+	return ((bytesFindByte(blk, 0, 0) < 0) &&
+		alTruthy(crPairedLoop(blk, 0, alLen(blk))) &&
+		alTruthy(lfPairedLoop(blk, 0)))
+}
+
+// Prefixes ", " separators onto duplicate field values given newest-first, yielding arrival order.
+// local
+func dupChunksLoop(revExtras []string, acc []string) []string {
+	if (revExtras == nil) {
+		return acc
+	} else {
+		return dupChunksLoop(alTail(revExtras), alCons(", ", alCons(alHead(revExtras), acc)))
+	}
+}
+
+// Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
+// a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
+// local
+func mergeDupsLoop[V any](acc0 map[string]V, dups map[string][]string, keys []string) map[string]V {
+	acc := func() any { if (0 == 1) { return alSym("acc") }; return acc0 }()
+	if (keys == nil) {
+		return acc
+	} else {
+		k := alHead(keys)
+		nv := func() any { if alEqual(k, "set-cookie") { return alCons(alGet(acc, k), reverse(alGet(dups, k))) }; return bytesConcat(alCons(alGet(acc, k), dupChunksLoop(alGet(dups, k), nil))) }()
+		return mergeDupsLoop(alPut(acc, k, nv), dups, alTail(keys))
+	}
+}
+
+// Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
+// fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
+// Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
+// whitespace before the colon), a control byte in a value, or duplicate Host; lenient mode
+// (client responses) skips lines without a colon and trims whitespace around names.
+// local
+func parseHeadersLoop(raw string, pos int64, n int64, acc map[string]string, dups map[string][]string, ndups int64, strict bool) *map[string]string {
+	if (pos >= n) {
+		if (ndups == 0) {
+			return acc
+		} else {
+			return mergeDupsLoop(acc, dups, mapKeys(dups))
+		}
+	} else {
+		crlf := stringFind(raw, "\r\n", pos)
+		eol := func() any { if (crlf >= 0) { return crlf }; return n }()
+		nextPos := func() any { if (crlf >= 0) { return alWrap((crlf + 2)) }; return n }()
+		if (eol == pos) {
+			return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
+		} else {
+			colon := bytesFindByte(raw, pos, 58)
+			if (alTruthy(strict) &&
+				((colon < 0) ||
+					(colon >= eol) ||
+					(!(alTruthy(tokenRangeP(raw, pos, colon)))) ||
+					(!(alTruthy(noCtlLoop(raw, alWrap((colon + 1)), eol)))))) {
+				return nil
+			} else if ((colon < 0) || (colon >= eol)) {
+				return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
+			} else {
+				klo := func() any { if alTruthy(strict) { return pos }; return trimLeftIdx(raw, pos, colon) }()
+				khi := func() any { if alTruthy(strict) { return colon }; return trimRightIdx(raw, klo, colon) }()
+				if (khi <= klo) {
+					return parseHeadersLoop(raw, nextPos, n, acc, dups, ndups, strict)
+				} else {
+					k := internHeaderName(raw, klo, khi)
+					vlo := trimLeftIdx(raw, alWrap((colon + 1)), eol)
+					vhi := trimRightIdx(raw, vlo, eol)
+					v := func() any { if (vlo < vhi) { return alSub(raw, vlo, vhi) }; return "" }()
+					if alHas(acc, k) {
+						if (alTruthy(strict) && alEqual(k, "host")) {
+							return nil
+						} else {
+							return parseHeadersLoop(
+								raw,
+								nextPos,
+								n,
+								acc,
+								alPut(dups, k, alCons(v, func() any { if alHas(dups, k) { return alGet(dups, k) }; return nil }())),
+								alWrap((ndups + 1)),
+								strict,
+							)
+						}
+					} else {
+						return parseHeadersLoop(raw, nextPos, n, alPut(acc, k, v), dups, ndups, strict)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
+// local
+func internMethod(raw string, lo int64, hi int64) string {
+	n := alWrap((hi - lo))
+	if ((n == 3) && alTruthy(stringEqAt(raw, lo, "GET"))) {
+		return "GET"
+	} else if ((n == 4) && alTruthy(stringEqAt(raw, lo, "POST"))) {
+		return "POST"
+	} else if ((n == 4) && alTruthy(stringEqAt(raw, lo, "HEAD"))) {
+		return "HEAD"
+	} else if ((n == 3) && alTruthy(stringEqAt(raw, lo, "PUT"))) {
+		return "PUT"
+	} else if ((n == 6) && alTruthy(stringEqAt(raw, lo, "DELETE"))) {
+		return "DELETE"
+	} else {
+		return alSub(raw, lo, hi)
+	}
+}
+
+// Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
+// local
+func internVersion(raw string, lo int64, hi int64) string {
+	n := alWrap((hi - lo))
+	if ((n == 8) && alTruthy(stringEqAt(raw, lo, "HTTP/1.1"))) {
+		return "HTTP/1.1"
+	} else if ((n == 8) && alTruthy(stringEqAt(raw, lo, "HTTP/1.0"))) {
+		return "HTTP/1.0"
+	} else {
+		return alSub(raw, lo, hi)
+	}
+}
+
+// Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit.
+// local
+func http1VersionRangeP(raw string, lo int64, hi int64) bool {
+	return ((alWrap((hi - lo)) == 8) &&
+		alTruthy(stringEqAt(raw, lo, "HTTP/1.")) &&
+		alTruthy(func() any {
+			d := alAt(raw, alWrap((lo + 7)))
+			return ((d >= 48) && (d <= 57))
+		}()))
+}
+
+// Parses a request line in place, recognizing literal GET/HEAD without scanning their method token.
+// Other methods still require a token, and all targets and versions receive the same checks.
+// local
+func parseRequestLineRange(raw string, start int64, n int64) ReqLine {
+	known := func() any {
+		if alTruthy(stringEqAt(raw, start, "GET ")) {
+			return "GET"
+		} else if alTruthy(stringEqAt(raw, start, "HEAD ")) {
+			return "HEAD"
+		} else {
+			return nil
+		}
+	}()
+	sp1 := func() any { if (known == nil) { return bytesFindByte(raw, start, 32) }; return alWrap((start + alLen(known))) }()
+	if ((sp1 <= start) || (sp1 >= n)) {
+		return []any{alSym("err"), "bad request line", "", "", ""}
+	} else {
+		sp2 := bytesFindByte(raw, alWrap((sp1 + 1)), 32)
+		if ((sp2 <= alWrap((sp1 + 1))) || (alWrap((sp2 + 1)) >= n)) {
+			return []any{alSym("err"), "bad request line", "", "", ""}
+		} else {
+			tlo := alWrap((sp1 + 1))
+			if (!(((!(known == nil)) || alTruthy(tokenRangeP(raw, start, sp1))) &&
+				alTruthy(atomLoop(raw, tlo, sp2)) &&
+				alTruthy(http1VersionRangeP(raw, alWrap((sp2 + 1)), n)))) {
+				return []any{alSym("err"), "bad request line", "", "", ""}
+			} else {
+				method := func() any { if (known == nil) { return internMethod(raw, start, sp1) }; return known }()
+				qidx := bytesFindByte(raw, tlo, 63)
+				hasQ := ((qidx >= tlo) && (qidx < sp2))
+				path := func() any { if alTruthy(hasQ) { return alSub(raw, tlo, qidx) }; return alSub(raw, tlo, sp2) }()
+				query := func() any { if alTruthy(hasQ) { return alSub(raw, alWrap((qidx + 1)), sp2) }; return "" }()
+				version := internVersion(raw, alWrap((sp2 + 1)), n)
+				return []any{alSym("ok"), method, path, query, version}
+			}
+		}
+	}
+}
+
+// Parses an HTTP/1.1 status line into #('ok version status reason) or #('err detail 0 "").
+func parseStatusLine(line string) StatusLine {
+	n := alLen(line)
+	sp1 := bytesFindByte(line, 0, 32)
+	if (sp1 <= 0) {
+		return []any{alSym("err"), "bad status line", 0, ""}
+	} else {
+		version := alSub(line, 0, sp1)
+		sp2 := bytesFindByte(line, alWrap((sp1 + 1)), 32)
+		codeStr := func() any { if (sp2 >= 0) { return alSub(line, alWrap((sp1 + 1)), sp2) }; return alSub(line, alWrap((sp1 + 1)), n) }()
+		reason := func() any { if ((sp2 >= 0) && (alWrap((sp2 + 1)) < n)) { return alSub(line, alWrap((sp2 + 1)), n) }; return "" }()
+		code := parseNonnegInt(codeStr)
+		if ((code < 100) || (code > 999)) {
+			return []any{alSym("err"), "invalid status code", 0, ""}
+		} else {
+			return []any{alSym("ok"), version, code, reason}
+		}
+	}
+}
+
+// Scans comma-separated HTTP header tokens in val[pos..n) for an exact case-insensitive match to target-lower.
+// local
+func headerHasTokenCiLoop(val string, pos int64, n int64, targetLower string) bool {
+	if (pos >= n) {
+		return nil
+	} else {
+		comma := bytesFindByte(val, pos, 44)
+		segEnd := func() any { if (comma >= 0) { return comma }; return n }()
+		lo := trimLeftIdx(val, pos, segEnd)
+		hi := trimRightIdx(val, lo, segEnd)
+		if alTruthy(eqCiSliceP(val, lo, hi, targetLower)) {
+			return true
+		} else if (comma < 0) {
+			return nil
+		} else {
+			return headerHasTokenCiLoop(val, alWrap((comma + 1)), n, targetLower)
+		}
+	}
+}
+
+// Returns t if comma-separated HTTP header value val contains exact token target-lower (case-insensitive).
+// local
+func headerHasTokenCiP(val string, targetLower string) bool {
+	return headerHasTokenCiLoop(val, 0, alLen(val), targetLower)
+}
+
+// Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+// local
+func shouldKeepAliveP(version string, headers map[string]string) bool {
+	conn := func() any { if alHas(headers, "connection") { return alGet(headers, "connection") }; return "" }()
+	if (alLen(conn) == 0) {
+		return (!(alEqual(version, "HTTP/1.0")))
+	} else if (alEqual(conn, "keep-alive") || alEqual(conn, "Keep-Alive")) {
+		return true
+	} else if (alEqual(conn, "close") || alEqual(conn, "Close")) {
+		return nil
+	} else if alTruthy(headerHasTokenCiP(conn, "close")) {
+		return nil
+	} else if alEqual(version, "HTTP/1.0") {
+		return headerHasTokenCiP(conn, "keep-alive")
+	} else {
+		return true
+	}
+}
+
+// Accepts URI unreserved and sub-delimiter bytes; duplicate Host lines are rejected separately.
+// local
+func hostNameByteP(b int64) bool {
+	return (((b >= 65) && (b <= 90)) ||
+		((b >= 97) && (b <= 122)) ||
+		((b >= 48) && (b <= 57)) ||
+		(b == 45) ||
+		(b == 46) ||
+		(b == 95) ||
+		(b == 126) ||
+		(b == 33) ||
+		(b == 36) ||
+		(b == 38) ||
+		(b == 39) ||
+		(b == 40) ||
+		(b == 41) ||
+		(b == 42) ||
+		(b == 43) ||
+		(b == 44) ||
+		(b == 59) ||
+		(b == 61))
+}
+
+// Validates a URI registered name in place, including well-formed percent escapes.
+// local
+func hostNameLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		b := alAt(s, i)
+		if alTruthy(hostNameByteP(b)) {
+			return hostNameLoop(s, alWrap((i + 1)), n)
+		} else if (b == 37) {
+			return ((alWrap((i + 2)) < n) &&
+				(hexDigitVal(alAt(s, alWrap((i + 1)))) >= 0) &&
+				(hexDigitVal(alAt(s, alWrap((i + 2)))) >= 0) &&
+				alTruthy(hostNameLoop(s, alWrap((i + 3)), n)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Checks a URI port's decimal syntax without imposing a machine-integer limit on the grammar.
+// local
+func hostPortLoop(s string, i int64, n int64) bool {
+	return ((i >= n) ||
+		alTruthy(func() any {
+			b := alAt(s, i)
+			return alAnd(
+				(b >= 48),
+				func() any {
+					return alAnd((b <= 57), func() any { return hostPortLoop(s, alWrap((i + 1)), n) })
+				},
+			)
+		}()))
+}
+
+// Checks the nonempty address suffix of an IPvFuture literal.
+// local
+func hostFutureAddressLoop(s string, i int64, end int64) bool {
+	return ((i >= end) ||
+		alTruthy(func() any {
+			b := alAt(s, i)
+			return alAnd(
+				alOr(hostNameByteP(b), func() any { return (b == 58) }),
+				func() any {
+					return hostFutureAddressLoop(s, alWrap((i + 1)), end)
+				},
+			)
+		}()))
+}
+
+// Checks the hex version before the separating dot in a bracketed IPvFuture literal.
+// local
+func hostFutureVersionLoop(s string, i int64, end int64) bool {
+	return ((i < end) &&
+		alTruthy(func() any {
+			b := alAt(s, i)
+			if (hexDigitVal(b) >= 0) {
+				return hostFutureVersionLoop(s, alWrap((i + 1)), end)
+			} else if (b == 46) {
+				return alAnd(
+					(i > 2),
+					func() any {
+						return alAnd(
+							(alWrap((i + 1)) < end),
+							func() any {
+								return hostFutureAddressLoop(s, alWrap((i + 1)), end)
+							},
+						)
+					},
+				)
+			} else {
+				return nil
+			}
+		}()))
+}
+
+// Reuses TLS's IPv6 parser via exact IP identity matching rather than accepting malformed literals.
+// local
+func hostIpLiteralP(s string, end int64) bool {
+	first := alAt(s, 1)
+	if ((first == 86) || (first == 118)) {
+		return hostFutureVersionLoop(s, 2, end)
+	} else {
+		literal := alSub(s, 0, alWrap((end + 1)))
+		return ((bytesFindByte(literal, 1, 58) >= 0) &&
+			alTruthy(tls.acrTlsHostnameMatch(literal, []any{literal}, "", true)))
+	}
+}
+
+// Detects an explicit target authority, for which an empty Host field is not valid.
+// local
+func targetAuthorityP(method string, path string) bool {
+	return (alEqual(method, "CONNECT") ||
+		((!(alTruthy(startsWithP(path, "/")))) &&
+			alTruthy(func() any {
+				colon := bytesFindByte(path, 0, 58)
+				first := alWrap((colon + 3))
+				return alAnd(
+					(colon > 0),
+					func() any {
+						return alAnd(
+							stringEqAt(path, colon, "://"),
+							func() any {
+								return ((first < alLen(path)) && (!(alAt(path, first) == 47)))
+							},
+						)
+					},
+				)
+			}())))
+}
+
+// Validates the single Host field. HTTP/1.0 may omit it, and a target with no authority
+// may carry an explicitly empty value. The header parser has already removed outer OWS.
+// local
+func requestHostOkP(version string, method string, path string, headers map[string]string) bool {
+	host := alGet(headers, "host")
+	if (host == nil) {
+		return alEqual(version, "HTTP/1.0")
+	} else {
+		n := alLen(host)
+		if (n == 0) {
+			return (!(alTruthy(targetAuthorityP(method, path))))
+		} else if (alAt(host, 0) == 91) {
+			end := bytesFindByte(host, 1, 93)
+			after := alWrap((end + 1))
+			return ((end > 1) &&
+				alTruthy(hostIpLiteralP(host, end)) &&
+				((after == n) ||
+					((alAt(host, after) == 58) && alTruthy(hostPortLoop(host, alWrap((after + 1)), n)))))
+		} else {
+			colon := bytesFindByte(host, 0, 58)
+			end := func() any { if (colon < 0) { return n }; return colon }()
+			return ((end > 0) &&
+				alTruthy(hostNameLoop(host, 0, end)) &&
+				((end == n) || alTruthy(hostPortLoop(host, alWrap((end + 1)), n))))
+		}
+	}
+}
+
+// Finds the delimiter from a pipeline cursor without copying the head. The returned start belongs
+// to the returned buffer: a split read compacts the unread suffix before appending new bytes.
+// local
+// !caps: !io
+func readHeaderRange(fd int64, buf string, start int64, maxBytes int64, timeoutMs int64, scanFrom int64) []any {
+	blen := alLen(buf)
+	pending := alWrap((blen - start))
+	idx := func() any { if (pending == 0) { return -1 }; return stringFind(buf, "\r\n\r\n", scanFrom) }()
+	if (idx >= 0) {
+		if (alWrap((idx - start)) > maxBytes) {
+			return []any{alSym("too-large"), "header too large", 0, 0}
+		} else {
+			return []any{alSym("ok"), buf, idx, start}
+		}
+	} else if (pending >= alWrap((maxBytes + 4))) {
+		return []any{alSym("too-large"), "header too large", 0, 0}
+	} else {
+		rem := alWrap((alWrap((maxBytes + 4)) - pending))
+		want := func() any { if (rem < 4096) { return rem }; return 4096 }()
+		chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
+		if (chunk == nil) {
+			return []any{alSym("timeout"), "header read timeout", 0, 0}
+		} else if (alLen(chunk) == 0) {
+			if (pending == 0) {
+				return []any{alSym("eof"), "clean eof", 0, 0}
+			} else {
+				return []any{alSym("eof-partial"), "unexpected eof in headers", 0, 0}
+			}
+		} else if (pending == 0) {
+			return readHeaderRange(fd, chunk, 0, maxBytes, timeoutMs, 0)
+		} else {
+			nextBuf := alCat(func() any { if (start == 0) { return buf }; return alSub(buf, start, blen) }(), chunk)
+			nextScan := func() any { if (pending > 3) { return alWrap((pending - 3)) }; return 0 }()
+			return readHeaderRange(fd, nextBuf, 0, maxBytes, timeoutMs, nextScan)
+		}
+	}
+}
+
+// Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
+// local
+func afterHeader(buf string, idx int64) string {
+	start := alWrap((idx + 4))
+	n := alLen(buf)
+	if (start == n) {
+		return ""
+	} else {
+		return alSub(buf, start, n)
+	}
+}
+
+// Materializes both parts for consumers that need an independent header string.
+// !caps: !io
+func readHeaderBlock(fd int64, buf string, maxBytes int64, timeoutMs int64, scanFrom int64) RdRes {
+	hr := readHeaderRange(fd, buf, 0, maxBytes, timeoutMs, scanFrom)
+	if alEq(alAt(hr, 0), alSym("ok")) {
+		return []any{alSym("ok"), alSub(alAt(hr, 1), 0, alAt(hr, 2)), afterHeader(alAt(hr, 1), alAt(hr, 2))}
+	} else {
+		return []any{alAt(hr, 0), alAt(hr, 1), ""}
+	}
+}
+
+// Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
+// local
+// !caps: !io
+func readExactLoop(fd int64, want int64, got int64, timeoutMs int64, chunks []string) RdRes {
+	if (got >= want) {
+		return []any{alSym("ok"), bytesConcat(reverse(chunks)), ""}
+	} else {
+		rem := alWrap((want - got))
+		ask := func() any { if (rem < 16384) { return rem }; return 16384 }()
+		chunk := net.acrTcpReadOpt(fd, ask, timeoutMs)
+		if ((chunk == nil) || (alLen(chunk) == 0)) {
+			return []any{alSym("err"), "unexpected eof or timeout reading body", ""}
+		} else {
+			return readExactLoop(fd, want, alWrap((got + alLen(chunk))), timeoutMs, alCons(chunk, chunks))
+		}
+	}
+}
+
+// Reads exactly want bytes starting from buf then fd, returning #('ok body rest-buf) or #('err detail "").
+// local
+// !caps: !io
+func readExactBody(fd int64, buf string, want int64, timeoutMs int64) RdRes {
+	blen := alLen(buf)
+	if (want <= 0) {
+		return []any{alSym("ok"), "", buf}
+	} else if (blen >= want) {
+		return []any{alSym("ok"), alSub(buf, 0, want), alSub(buf, want, blen)}
+	} else if (blen == 0) {
+		return readExactLoop(fd, want, 0, timeoutMs, nil)
+	} else {
+		return readExactLoop(fd, want, blen, timeoutMs, []any{buf})
+	}
+}
+
+// Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
+// local
+// !caps: !io
+func readLineCrlf(fd int64, buf string, maxLine int64, timeoutMs int64, scanFrom int64) RdRes {
+	idx := stringFind(buf, "\r\n", scanFrom)
+	if (idx >= 0) {
+		if (idx > maxLine) {
+			return []any{alSym("err"), "line too long", ""}
+		} else {
+			return []any{alSym("ok"), alSub(buf, 0, idx), alSub(buf, alWrap((idx + 2)), alLen(buf))}
+		}
+	} else {
+		blen := alLen(buf)
+		if (blen >= alWrap((maxLine + 2))) {
+			return []any{alSym("err"), "line too long", ""}
+		} else {
+			rem := alWrap((alWrap((maxLine + 2)) - blen))
+			want := func() any { if (rem < 1024) { return rem }; return 1024 }()
+			chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
+			if ((chunk == nil) || (alLen(chunk) == 0)) {
+				return []any{alSym("err"), "unexpected eof or timeout reading line", ""}
+			} else {
+				nextBuf := func() any { if (blen == 0) { return chunk }; return alCat(buf, chunk) }()
+				nextScan := func() any { if (blen > 1) { return alWrap((blen - 1)) }; return 0 }()
+				return readLineCrlf(fd, nextBuf, maxLine, timeoutMs, nextScan)
+			}
+		}
+	}
+}
+
+// Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
+// Trailer lines holding control bytes (a bare CR or LF line end) are rejected so the trailer section
+// cannot end at a different offset for a recipient that honors bare LF.
+// local
+// !caps: !io
+func consumeTrailers(fd int64, buf string, timeoutMs int64, maxLines int64) RdRes {
+	if (maxLines <= 0) {
+		return []any{alSym("err"), "too many trailer lines", ""}
+	} else {
+		lr := readLineCrlf(fd, buf, 8192, timeoutMs, 0)
+		if (!(alEq(alAt(lr, 0), alSym("ok")))) {
+			return lr
+		} else {
+			line := alAt(lr, 1)
+			rest := alAt(lr, 2)
+			if (alLen(line) == 0) {
+				return []any{alSym("ok"), "", rest}
+			} else if (!(alTruthy(noCtlLoop(line, 0, alLen(line))))) {
+				return []any{alSym("err"), "invalid trailer line", ""}
+			} else {
+				return consumeTrailers(fd, rest, timeoutMs, alWrap((maxLines - 1)))
+			}
+		}
+	}
+}
+
+// Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+// #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
+// local
+// !caps: !io
+func readChunkedLoop(fd int64, buf string, maxBody int64, timeoutMs int64, total int64, parts []string) RdRes {
+	lr := readLineCrlf(fd, buf, 1024, timeoutMs, 0)
+	if (!(alEq(alAt(lr, 0), alSym("ok")))) {
+		return lr
+	} else {
+		szLine := alAt(lr, 1)
+		buf1 := alAt(lr, 2)
+		sz := parseHexInt(szLine)
+		if (sz < 0) {
+			return []any{alSym("err"), "invalid chunk size", ""}
+		} else if (sz == 0) {
+			tr := consumeTrailers(fd, buf1, timeoutMs, 64)
+			if (!(alEq(alAt(tr, 0), alSym("ok")))) {
+				return tr
+			} else {
+				return []any{alSym("ok"), bytesConcat(reverse(parts)), alAt(tr, 2)}
+			}
+		} else if (sz > alWrap((1152921504606846975 - total))) {
+			return []any{alSym("err"), "chunk size overflow", ""}
+		} else if (sz > alWrap((maxBody - total))) {
+			return []any{alSym("body-too-large"), "chunked body too large", ""}
+		} else {
+			br := readExactBody(fd, buf1, sz, timeoutMs)
+			if (!(alEq(alAt(br, 0), alSym("ok")))) {
+				return br
+			} else {
+				chunkData := alAt(br, 1)
+				buf2 := alAt(br, 2)
+				cr := readExactBody(fd, buf2, 2, timeoutMs)
+				if (!(alEq(alAt(cr, 0), alSym("ok")))) {
+					return cr
+				} else if (!(alEqual(alAt(cr, 1), "\r\n"))) {
+					return []any{alSym("err"), "missing chunk CRLF", ""}
+				} else {
+					return readChunkedLoop(
+						fd,
+						alAt(cr, 2),
+						maxBody,
+						timeoutMs,
+						alWrap((total + sz)),
+						alCons(chunkData, parts),
+					)
+				}
+			}
+		}
+	}
+}
+
+// Reads all remaining bytes from fd until clean EOF, bounded by max-body.
+// !caps: !io
+func readUntilEofLoop(fd int64, maxBody int64, timeoutMs int64, total int64, chunks []string) RdRes {
+	if (total >= maxBody) {
+		return []any{alSym("err"), "body too large", ""}
+	} else {
+		rem := alWrap((maxBody - total))
+		ask := func() any { if (rem < 16384) { return rem }; return 16384 }()
+		chunk := net.acrTcpReadOpt(fd, ask, timeoutMs)
+		if (chunk == nil) {
+			return []any{alSym("err"), "timeout reading body", ""}
+		} else if (alLen(chunk) == 0) {
+			return []any{alSym("ok"), bytesConcat(reverse(chunks)), ""}
+		} else {
+			return readUntilEofLoop(fd, maxBody, timeoutMs, alWrap((total + alLen(chunk))), alCons(chunk, chunks))
+		}
+	}
+}
+
+// Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
+// local
+func tlsHeaderSplit(conn tls.Tlsconnection, buf string, idx int64, maxBytes int64) TlsHdrRes {
+	if (idx > maxBytes) {
+		return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
+	} else {
+		after := alWrap((idx + 4))
+		blen := alLen(buf)
+		return TlsHdrOk{Conn: conn, Block: alSub(buf, 0, idx), Rest: func() any { if (after == blen) { return "" }; return alSub(buf, after, blen) }()}
+	}
+}
+
+// Reads bytes over TLS until "\r\n\r\n" is found (bounded by max-bytes), returning TlsHdrRes.
+// !caps: !io
+func tlsReadHeaderBlock(conn tls.Tlsconnection, buf string, maxBytes int64, timeoutMs int64, scanFrom int64) TlsHdrRes {
+	blen := alLen(buf)
+	idx := func() any { if (blen == 0) { return -1 }; return stringFind(buf, "\r\n\r\n", scanFrom) }()
+	if (idx >= 0) {
+		return tlsHeaderSplit(conn, buf, idx, maxBytes)
+	} else if (blen >= alWrap((maxBytes + 4))) {
+		return TlsHdrErr{Conn: conn, Tag: alSym("too-large"), Detail: "header too large"}
+	} else {
+		g := tlsGatherDelim(
+			conn,
+			func() any { if (blen == 0) { return nil }; return []any{buf} }(),
+			blen,
+			tlsTail(buf, 3),
+			"\r\n\r\n",
+			alWrap((maxBytes + 4)),
+			timeoutMs,
+		)
+		tag := alAt(g, 0)
+		c1 := alAt(g, 1)
+		if alEq(tag, alSym("ok")) {
+			return tlsHeaderSplit(c1, alAt(g, 2), alAt(g, 3), maxBytes)
+		} else if alEq(tag, alSym("cap")) {
+			return TlsHdrErr{Conn: c1, Tag: alSym("too-large"), Detail: "header too large"}
+		} else if alEq(tag, alSym("timeout")) {
+			return TlsHdrErr{Conn: c1, Tag: alSym("timeout"), Detail: "header read timeout"}
+		} else if (alAt(g, 3) == 0) {
+			return TlsHdrErr{Conn: c1, Tag: alSym("eof"), Detail: "clean eof"}
+		} else {
+			return TlsHdrErr{Conn: c1, Tag: alSym("eof-partial"), Detail: "unexpected eof in headers"}
+		}
+	}
+}
+
+// Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
+// local
+// !caps: !io
+func tlsReadExactLoop(conn tls.Tlsconnection, want int64, got int64, timeoutMs int64, chunks []string) TlsBufRes {
+	if (got >= want) {
+		joined := bytesConcat(reverse(chunks))
+		jlen := alLen(joined)
+		return TlsBufOk{Conn: conn, Data: alSub(joined, 0, want), Rest: func() any { if (jlen == want) { return "" }; return alSub(joined, want, jlen) }()}
+	} else {
+		rd := tlsReadChunk(conn, timeoutMs)
+		if (rd == nil) {
+			return TlsBufErr{Conn: conn, Detail: "unexpected eof or timeout reading body"}
+		} else if (alLen(alTail(rd)) == 0) {
+			return TlsBufErr{Conn: alHead(rd), Detail: "unexpected eof reading body"}
+		} else {
+			return tlsReadExactLoop(
+				alHead(rd),
+				want,
+				alWrap((got + alLen(alTail(rd)))),
+				timeoutMs,
+				alCons(alTail(rd), chunks),
+			)
+		}
+	}
+}
+
+// Reads exactly want bytes starting from buf then TLS connection conn, preserving excess bytes.
+// !caps: !io
+func tlsReadExactBody(conn tls.Tlsconnection, buf string, want int64, timeoutMs int64) TlsBufRes {
+	blen := alLen(buf)
+	if (want <= 0) {
+		return TlsBufOk{Conn: conn, Data: "", Rest: buf}
+	} else if (blen >= want) {
+		return TlsBufOk{Conn: conn, Data: alSub(buf, 0, want), Rest: alSub(buf, want, blen)}
+	} else if (blen == 0) {
+		return tlsReadExactLoop(conn, want, 0, timeoutMs, nil)
+	} else {
+		return tlsReadExactLoop(conn, want, blen, timeoutMs, []any{buf})
+	}
+}
+
+// Splits buf at the CRLF offset idx, refusing a line longer than max-line.
+// local
+func tlsLineSplit(conn tls.Tlsconnection, buf string, idx int64, maxLine int64) TlsBufRes {
+	if (idx > maxLine) {
+		return TlsBufErr{Conn: conn, Detail: "line too long"}
+	} else {
+		return TlsBufOk{Conn: conn, Data: alSub(buf, 0, idx), Rest: alSub(buf, alWrap((idx + 2)), alLen(buf))}
+	}
+}
+
+// Reads bytes over TLS until "\r\n" (bounded by max-line), returning TlsBufRes.
+// local
+// !caps: !io
+func tlsReadLineCrlf(conn tls.Tlsconnection, buf string, maxLine int64, timeoutMs int64, scanFrom int64) TlsBufRes {
+	idx := stringFind(buf, "\r\n", scanFrom)
+	blen := alLen(buf)
+	if (idx >= 0) {
+		return tlsLineSplit(conn, buf, idx, maxLine)
+	} else if (blen >= alWrap((maxLine + 2))) {
+		return TlsBufErr{Conn: conn, Detail: "line too long"}
+	} else {
+		g := tlsGatherDelim(
+			conn,
+			func() any { if (blen == 0) { return nil }; return []any{buf} }(),
+			blen,
+			tlsTail(buf, 1),
+			"\r\n",
+			alWrap((maxLine + 2)),
+			timeoutMs,
+		)
+		tag := alAt(g, 0)
+		c1 := alAt(g, 1)
+		if alEq(tag, alSym("ok")) {
+			return tlsLineSplit(c1, alAt(g, 2), alAt(g, 3), maxLine)
+		} else if alEq(tag, alSym("cap")) {
+			return TlsBufErr{Conn: c1, Detail: "line too long"}
+		} else if alEq(tag, alSym("timeout")) {
+			return TlsBufErr{Conn: c1, Detail: "unexpected eof or timeout reading line"}
+		} else {
+			return TlsBufErr{Conn: c1, Detail: "unexpected eof reading line"}
+		}
+	}
+}
+
+// Consumes trailing chunked headers over TLS until an empty CRLF line.
+// local
+// !caps: !io
+func tlsConsumeTrailers(conn tls.Tlsconnection, buf string, timeoutMs int64, maxLines int64) TlsBufRes {
+	if (maxLines <= 0) {
+		return TlsBufErr{Conn: conn, Detail: "too many trailer lines"}
+	} else {
+		__xar_m := tlsReadLineCrlf(conn, buf, 8192, timeoutMs, 0)
+		if __xar_v, ok := __xar_m.(TlsBufErr); ok {
+			c1 := __xar_v.Conn
+			_ = c1
+			msg := __xar_v.Detail
+			_ = msg
+			return TlsBufErr{Conn: c1, Detail: msg}
+		}
+		if __xar_v, ok := __xar_m.(TlsBufTooLarge); ok {
+			c1 := __xar_v.Conn
+			_ = c1
+			msg := __xar_v.Detail
+			_ = msg
+			return TlsBufTooLarge{Conn: c1, Detail: msg}
+		}
+		if __xar_v, ok := __xar_m.(TlsBufOk); ok {
+			c1 := __xar_v.Conn
+			_ = c1
+			line := __xar_v.Data
+			_ = line
+			rest := __xar_v.Rest
+			_ = rest
+			if (alLen(line) == 0) {
+				return TlsBufOk{Conn: c1, Data: "", Rest: rest}
+			} else if (!(alTruthy(noCtlLoop(line, 0, alLen(line))))) {
+				return TlsBufErr{Conn: c1, Detail: "invalid trailer line"}
+			} else {
+				return tlsConsumeTrailers(c1, rest, timeoutMs, alWrap((maxLines - 1)))
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Reads HTTP/1.1 chunked transfer-encoded body chunks over TLS 1.3.
+// Checks 61-bit sum wrap before max-body - total and distinguishes body-too-large (413) from parse errors.
+// !caps: !io
+func tlsReadChunkedLoop(conn tls.Tlsconnection, buf string, maxBody int64, timeoutMs int64, total int64, parts []string) TlsBufRes {
+	__xar_m := tlsReadLineCrlf(conn, buf, 1024, timeoutMs, 0)
+	if __xar_v, ok := __xar_m.(TlsBufErr); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		msg := __xar_v.Detail
+		_ = msg
+		return TlsBufErr{Conn: c1, Detail: msg}
+	}
+	if __xar_v, ok := __xar_m.(TlsBufTooLarge); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		msg := __xar_v.Detail
+		_ = msg
+		return TlsBufTooLarge{Conn: c1, Detail: msg}
+	}
+	if __xar_v, ok := __xar_m.(TlsBufOk); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		szLine := __xar_v.Data
+		_ = szLine
+		buf1 := __xar_v.Rest
+		_ = buf1
+		sz := parseHexInt(szLine)
+		if (sz < 0) {
+			return TlsBufErr{Conn: c1, Detail: "invalid chunk size"}
+		} else if (sz == 0) {
+			__xar_m_2 := tlsConsumeTrailers(c1, buf1, timeoutMs, 64)
+			if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufErr{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufTooLarge{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				rest := __xar_v_2.Rest
+				_ = rest
+				return TlsBufOk{Conn: c2, Data: bytesConcat(reverse(parts)), Rest: rest}
+			}
+			panic("non-exhaustive")
+		} else if (sz > alWrap((1152921504606846975 - total))) {
+			return TlsBufErr{Conn: c1, Detail: "chunk size overflow"}
+		} else if (sz > alWrap((maxBody - total))) {
+			return TlsBufTooLarge{Conn: c1, Detail: "chunked body too large"}
+		} else {
+			__xar_m_2 := tlsReadExactBody(c1, buf1, sz, timeoutMs)
+			if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufErr{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				msg := __xar_v_2.Detail
+				_ = msg
+				return TlsBufTooLarge{Conn: c2, Detail: msg}
+			}
+			if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+				c2 := __xar_v_2.Conn
+				_ = c2
+				chunkData := __xar_v_2.Data
+				_ = chunkData
+				buf2 := __xar_v_2.Rest
+				_ = buf2
+				__xar_m_3 := tlsReadExactBody(c2, buf2, 2, timeoutMs)
+				if __xar_v_3, ok := __xar_m_3.(TlsBufErr); ok {
+					c3 := __xar_v_3.Conn
+					_ = c3
+					msg := __xar_v_3.Detail
+					_ = msg
+					return TlsBufErr{Conn: c3, Detail: msg}
+				}
+				if __xar_v_3, ok := __xar_m_3.(TlsBufTooLarge); ok {
+					c3 := __xar_v_3.Conn
+					_ = c3
+					msg := __xar_v_3.Detail
+					_ = msg
+					return TlsBufTooLarge{Conn: c3, Detail: msg}
+				}
+				if __xar_v_3, ok := __xar_m_3.(TlsBufOk); ok {
+					c3 := __xar_v_3.Conn
+					_ = c3
+					crlf := __xar_v_3.Data
+					_ = crlf
+					buf3 := __xar_v_3.Rest
+					_ = buf3
+					if (!(alEqual(crlf, "\r\n"))) {
+						return TlsBufErr{Conn: c3, Detail: "missing chunk CRLF"}
+					} else {
+						return tlsReadChunkedLoop(c3, buf3, maxBody, timeoutMs, alWrap((total + sz)), alCons(chunkData, parts))
+					}
+				}
+				panic("non-exhaustive")
+			}
+			panic("non-exhaustive")
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Reads all remaining TLS application data until authenticated close_notify EOF, bounded by max-body.
+// !caps: !io
+func tlsReadUntilEofLoop(conn tls.Tlsconnection, maxBody int64, timeoutMs int64, total int64, chunks []string) TlsBufRes {
+	if (total >= maxBody) {
+		return TlsBufTooLarge{Conn: conn, Detail: "body too large"}
+	} else {
+		rd := tlsReadChunk(conn, timeoutMs)
+		if (rd == nil) {
+			return TlsBufErr{Conn: conn, Detail: "timeout reading body"}
+		} else if (alLen(alTail(rd)) == 0) {
+			return TlsBufOk{Conn: alHead(rd), Data: bytesConcat(reverse(chunks)), Rest: ""}
+		} else {
+			c1 := alHead(rd)
+			d1 := alTail(rd)
+			if (alWrap((total + alLen(d1))) > maxBody) {
+				return TlsBufTooLarge{Conn: c1, Detail: "body too large"}
+			} else {
+				return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, alWrap((total + alLen(d1))), alCons(d1, chunks))
+			}
+		}
+	}
+}
+
+// Strip CR/LF/NUL bytes from header names/values to prevent HTTP response splitting / CRLF injection.
+// local
+func stripCrlfLoop(s string, i int64, n int64, acc []string) string {
+	if (i >= n) {
+		return bytesConcat(reverse(acc))
+	} else {
+		c := alAt(s, i)
+		if ((c == 13) || (c == 10) || (c == 0)) {
+			return stripCrlfLoop(s, alWrap((i + 1)), n, acc)
+		} else {
+			return stripCrlfLoop(s, alWrap((i + 1)), n, alCons(bytesByte(c), acc))
+		}
+	}
+}
+
+// Sanitize a header token or value string by removing any CR, LF, or NUL bytes (zero-copy when clean).
+// bytes-find-byte takes (s start byte): each probe scans the whole string from index 0.
+func sanitizeHdrStr(s string) string {
+	if ((bytesFindByte(s, 0, 13) < 0) && (bytesFindByte(s, 0, 10) < 0) && (bytesFindByte(s, 0, 0) < 0)) {
+		return s
+	} else {
+		return stripCrlfLoop(s, 0, alLen(s), nil)
+	}
+}
+
+// Serializes one reversed "Name: cookie" line per element of cookies (none for an empty list), because a
+// cookie's Expires attribute holds a comma and repeated Set-Cookie fields cannot be joined.
+// local
+func formatCookiesLoop[C any](ks string, cookies0 C, acc []string) []string {
+	cookies := func() any { if (0 == 1) { return alSym("cs") }; return cookies0 }()
+	if pairp(cookies) {
+		return formatCookiesLoop(
+			ks,
+			alTail(cookies),
+			alCons(alCat(ks, ": ", sanitizeHdrStr(alStr(alHead(cookies))), "\r\n"), acc),
+		)
+	} else {
+		return acc
+	}
+}
+
+// Emit only valid field names, and use the same OWS-trimmed spelling for wire output and framing.
+// Return #(chunks has-cl has-conn has-te has-host), with at most one caller-supplied Content-Length.
+func formatHeadersTracked[K any, U any](hdrs map[K]U, keys []K, acc []string, hasCl bool, hasConn bool, hasTe bool, hasHost bool, dropCl bool, dropTe bool) HdrState {
+	if (keys == nil) {
+		return []any{acc, hasCl, hasConn, hasTe, hasHost}
+	} else {
+		k0 := alHead(keys)
+		name := trimOws(alStr(k0))
+		n := alLen(name)
+		cl := alAnd((n == 14), func() any { return eqCiSliceP(name, 0, 14, "content-length") })
+		te := alAnd((n == 17), func() any { return eqCiSliceP(name, 0, 17, "transfer-encoding") })
+		if ((alTruthy(cl) && (alTruthy(dropCl) || alTruthy(hasCl))) ||
+			(alTruthy(te) && alTruthy(dropTe)) ||
+			(!(alTruthy(tokenRangeP(name, 0, n))))) {
+			return formatHeadersTracked(hdrs, alTail(keys), acc, hasCl, hasConn, hasTe, hasHost, dropCl, dropTe)
+		} else {
+			v := func() any { if (0 == 1) { return alSym("v") }; return alGet(hdrs, k0) }()
+			lines := func() any { if ((n == 10) && alTruthy(eqCiSliceP(name, 0, 10, "set-cookie")) && ((v == nil) || pairp(v))) { return formatCookiesLoop(name, v, acc) }; return alCons(alCat(name, ": ", sanitizeHdrStr(alStr(v)), "\r\n"), acc) }()
+			return formatHeadersTracked(
+				hdrs,
+				alTail(keys),
+				lines,
+				alOr(hasCl, func() any { return cl }),
+				alOr(
+					hasConn,
+					func() any {
+						return alAnd((n == 10), func() any { return eqCiSliceP(name, 0, 10, "connection") })
+					},
+				),
+				alOr(hasTe, func() any { return te }),
+				alOr(
+					hasHost,
+					func() any {
+						return alAnd((n == 4), func() any { return eqCiSliceP(name, 0, 4, "host") })
+					},
+				),
+				dropCl,
+				dropTe,
+			)
+		}
+	}
+}
+
+// Lowercases ASCII letters of s (exported ascii-lower).
+func httpAsciiLower(s string) string {
+	return asciiLower(s)
+}
+
+// Trims HTTP optional whitespace from both ends of s (exported trim-ows).
+func httpTrimOws(s string) string {
+	return trimOws(s)
+}
+
+// Parses an OWS-trimmed non-negative decimal integer, returning -1 on invalid input (exported parse-nonneg-int).
+func httpParseNonnegInt(raw string) int64 {
+	return parseNonnegInt(raw)
+}
+
+// Case-insensitive ASCII equality of raw[lo..hi) and lowercase target (exported eq-ci-slice-p).
+func httpEqCiSliceP(raw string, lo int64, hi int64, target string) bool {
+	return eqCiSliceP(raw, lo, hi, target)
+}
+
+// True when s[lo..hi) is a non-empty RFC 9110 token (exported token-range-p).
+func httpTokenRangeP(s string, lo int64, hi int64) bool {
+	return tokenRangeP(s, lo, hi)
+}
+
+// True when comma-separated header value val lists target-lower case-insensitively (exported header-has-token-ci-p).
+func httpHeaderHasTokenCiP(val string, targetLower string) bool {
+	return headerHasTokenCiP(val, targetLower)
+}
+
+// Keep-alive decision for an HTTP version and parsed headers (exported should-keep-alive-p).
+func httpShouldKeepAliveP(version string, headers map[string]string) bool {
+	return shouldKeepAliveP(version, headers)
+}
+
+// Parses the response header fields of raw[pos..n) in lenient (client) mode, returning nil when parsing fails.
+func httpParseHeaders(raw string, pos int64, n int64) *map[string]string {
+	return parseHeadersLoop(raw, pos, n, map[any]any{}, map[any]any{}, 0, nil)
+}
+
+// Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
+// !caps: !io
+func httpReadExactBody(fd int64, buf string, want int64, timeoutMs int64) RdRes {
+	return readExactBody(fd, buf, want, timeoutMs)
+}
+
+// Reads a chunked body of at most max-body bytes from buf then fd (exported read-chunked-loop from a fresh total).
+// !caps: !io
+func httpReadChunked(fd int64, buf string, maxBody int64, timeoutMs int64) RdRes {
+	return readChunkedLoop(fd, buf, maxBody, timeoutMs, 0, nil)
+}
+
+// Request records are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
+// to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
+// local
+func hrec[U any, V any](m map[AlSym]U) map[AlSym]V {
+	e := func() any { if (0 == 1) { return alSym("hrec") }; return m }()
+	return e
+}
+
+// Request result carries a cursor into the unread buffer and whether the complete head can be reused.
+type TcpReq[V any] = []any
+
+// Reports a framing failure without retaining the rejected input.
+// local
+func tcpReqError[V any](tag AlSym, detail string) TcpReq[V] {
+	return []any{tag, detail, nil, "", 0, nil}
+}
+
+// Resolves framing before reading a request body. An empty field still counts as present.
+// local
+// !caps: !io
+func readTcpRequestBody(fd int64, rest string, te *string, cl *string, maxBody int64, timeoutMs int64) RdRes {
+	if ((!(te == nil)) && (!(cl == nil))) {
+		return []any{alSym("bad-request"), "conflicting transfer-encoding and content-length", ""}
+	} else if (!(te == nil)) {
+		if alEqual(asciiLower(trimOws(te)), "chunked") {
+			return readChunkedLoop(fd, rest, maxBody, timeoutMs, 0, nil)
+		} else {
+			return []any{alSym("bad-request"), "unsupported transfer-encoding", ""}
+		}
+	} else if (!(cl == nil)) {
+		size := parseNonnegInt(cl)
+		if (size < 0) {
+			return []any{alSym("bad-request"), "invalid content-length", ""}
+		} else if (size > maxBody) {
+			return []any{alSym("body-too-large"), "body too large", ""}
+		} else {
+			return readExactBody(fd, rest, size, timeoutMs)
+		}
+	} else {
+		return []any{alSym("ok"), "", rest}
+	}
+}
+
+// Validates a delimited head and copies the unread suffix only for a framed body.
+// local
+// !caps: !io
+func parseTcpRequest[V any](fd int64, raw string, base int64, end int64, rdTmo int64, cfg map[AlSym]int64) TcpReq[V] {
+	rlineEnd := stringFind(raw, "\r\n", base)
+	rl := parseRequestLineRange(raw, base, rlineEnd)
+	headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return parseHeadersLoop(raw, alWrap((rlineEnd + 2)), end, map[any]any{}, map[any]any{}, 0, true) }; return nil }()
+	if (!(alEq(alAt(rl, 0), alSym("ok")))) {
+		return tcpReqError(alSym("bad-request"), alAt(rl, 1))
+	} else if (headers == nil) {
+		return tcpReqError(alSym("bad-request"), "invalid header field")
+	} else if (!(alTruthy(requestHostOkP(alAt(rl, 4), alAt(rl, 1), alAt(rl, 2), headers)))) {
+		return tcpReqError(alSym("bad-request"), "missing or invalid Host")
+	} else {
+		method := alAt(rl, 1)
+		version := alAt(rl, 4)
+		te := alGet(headers, "transfer-encoding")
+		hasTe := (!(te == nil))
+		ka := func() any { if (alTruthy(hasTe) && alEqual(version, "HTTP/1.0")) { return nil }; return shouldKeepAliveP(version, headers) }()
+		cl := alGet(headers, "content-length")
+		framed := alOr(hasTe, func() any { return (!(cl == nil)) })
+		next := alWrap((end + 4))
+		br := func() any {
+			if alTruthy(framed) {
+				return readTcpRequestBody(
+					fd,
+					afterHeader(raw, end),
+					te,
+					cl,
+					alGet(cfg, alSym(":max-body-bytes")),
+					rdTmo,
+				)
+			} else {
+				return nil
+			}
+		}()
+		if ((!(br == nil)) && (!(alEq(alAt(br, 0), alSym("ok"))))) {
+			return tcpReqError(
+				func() any { if alEq(alAt(br, 0), alSym("body-too-large")) { return alSym("body-too-large") }; return alSym("bad-request") }(),
+				alAt(br, 1),
+			)
+		} else {
+			return []any{
+				alSym("ok"),
+				"",
+				hrec(
+					map[any]any{
+						alSym(":method"): method,
+						alSym(":path"): alAt(rl, 2),
+						alSym(":query"): alAt(rl, 3),
+						alSym(":version"): version,
+						alSym(":headers"): headers,
+						alSym(":body"): func() any { if (br == nil) { return "" }; return alAt(br, 1) }(),
+						alSym(":fd"): fd,
+						alSym(":keep-alive"): ka,
+						alSym(":write-timeout-ms"): alGet(cfg, alSym(":write-timeout-ms")),
+					},
+				),
+				func() any { if (br == nil) { return raw }; return alAt(br, 2) }(),
+				func() any { if (br == nil) { return next }; return 0 }(),
+				alAnd(
+					(!alTruthy(framed)),
+					func() any {
+						return alAnd(
+							ka,
+							func() any {
+								return ((base == 0) &&
+									(next <= 256) &&
+									(next == alLen(raw)) &&
+									alEqual(version, "HTTP/1.1") &&
+									(alEqual(method, "GET") || alEqual(method, "HEAD")))
+							},
+						)
+					},
+				),
+			}
+		}
+	}
+}
+
+// Delimits the current request and dispatches it to the strict parser without copying the head.
+// !caps: !io
+func readHttpRequest[V any](fd int64, buf string, start int64, cfg map[AlSym]int64) TcpReq[V] {
+	rdTmo := alGet(cfg, alSym(":read-timeout-ms"))
+	hr := readHeaderRange(fd, buf, start, alGet(cfg, alSym(":max-header-bytes")), rdTmo, start)
+	if alEq(alAt(hr, 0), alSym("ok")) {
+		return parseTcpRequest(fd, alAt(hr, 1), alAt(hr, 3), alAt(hr, 2), rdTmo, cfg)
+	} else {
+		return tcpReqError(alAt(hr, 0), alAt(hr, 1))
+	}
+}
+
+// Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
+// or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
+// !caps: !io
+func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym]int64) []any {
+	maxHdr := alGet(cfg, alSym(":max-header-bytes"))
+	maxBody := alGet(cfg, alSym(":max-body-bytes"))
+	rdTmo := alGet(cfg, alSym(":read-timeout-ms"))
+	wrTmo := alGet(cfg, alSym(":write-timeout-ms"))
+	__xar_m := tlsReadHeaderBlock(conn, buf, maxHdr, rdTmo, 0)
+	if __xar_v, ok := __xar_m.(TlsHdrErr); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		tag := __xar_v.Tag
+		_ = tag
+		detail := __xar_v.Detail
+		_ = detail
+		return []any{tag, detail, nil, "", c1}
+	}
+	if __xar_v, ok := __xar_m.(TlsHdrOk); ok {
+		c1 := __xar_v.Conn
+		_ = c1
+		hdrBlock := __xar_v.Block
+		_ = hdrBlock
+		rest0 := __xar_v.Rest
+		_ = rest0
+		hblen := alLen(hdrBlock)
+		firstCrlf := stringFind(hdrBlock, "\r\n", 0)
+		rlineEnd := func() any { if (firstCrlf >= 0) { return firstCrlf }; return hblen }()
+		hdrStart := func() any { if (firstCrlf >= 0) { return alWrap((firstCrlf + 2)) }; return hblen }()
+		rl := func() any { if alTruthy(headFramingOkP(hdrBlock)) { return parseRequestLineRange(hdrBlock, 0, rlineEnd) }; return []any{alSym("err"), "invalid header framing", "", "", ""} }()
+		headers := func() any { if alEq(alAt(rl, 0), alSym("ok")) { return parseHeadersLoop(hdrBlock, hdrStart, hblen, map[any]any{}, map[any]any{}, 0, true) }; return nil }()
+		if (!(alEq(alAt(rl, 0), alSym("ok")))) {
+			return []any{alSym("bad-request"), alAt(rl, 1), nil, "", c1}
+		} else if (headers == nil) {
+			return []any{alSym("bad-request"), "invalid header field", nil, "", c1}
+		} else if (!(alTruthy(requestHostOkP(alAt(rl, 4), alAt(rl, 1), alAt(rl, 2), headers)))) {
+			return []any{alSym("bad-request"), "missing or invalid Host", nil, "", c1}
+		} else {
+			method := alAt(rl, 1)
+			path := alAt(rl, 2)
+			query := alAt(rl, 3)
+			version := alAt(rl, 4)
+			hasTe := alHas(headers, "transfer-encoding")
+			ka := func() any { if (alTruthy(hasTe) && alEqual(version, "HTTP/1.0")) { return nil }; return shouldKeepAliveP(version, headers) }()
+			te := func() any { if alTruthy(hasTe) { return alGet(headers, "transfer-encoding") }; return "" }()
+			hasCl := alHas(headers, "content-length")
+			if (alTruthy(hasTe) && alTruthy(hasCl)) {
+				return []any{alSym("bad-request"), "conflicting transfer-encoding and content-length", nil, "", c1}
+			} else if alTruthy(hasTe) {
+				if (!(alEqual(asciiLower(trimOws(te)), "chunked"))) {
+					return []any{alSym("bad-request"), "unsupported transfer-encoding", nil, "", c1}
+				} else {
+					__xar_m_2 := tlsReadChunkedLoop(c1, rest0, maxBody, rdTmo, 0, nil)
+					if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("body-too-large"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("bad-request"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						body := __xar_v_2.Data
+						_ = body
+						rest1 := __xar_v_2.Rest
+						_ = rest1
+						return []any{
+							alSym("ok"),
+							"",
+							hrec(
+								map[any]any{
+									alSym(":method"): method,
+									alSym(":path"): path,
+									alSym(":query"): query,
+									alSym(":version"): version,
+									alSym(":headers"): headers,
+									alSym(":body"): body,
+									alSym(":fd"): -1,
+									alSym(":tls-conn"): c2,
+									alSym(":keep-alive"): ka,
+									alSym(":write-timeout-ms"): wrTmo,
+								},
+							),
+							rest1,
+							c2,
+						}
+					}
+					panic("non-exhaustive")
+				}
+			} else if alTruthy(hasCl) {
+				cl := parseNonnegInt(alGet(headers, "content-length"))
+				if (cl < 0) {
+					return []any{alSym("bad-request"), "invalid content-length", nil, "", c1}
+				} else if (cl > maxBody) {
+					return []any{alSym("body-too-large"), "body too large", nil, "", c1}
+				} else {
+					__xar_m_2 := tlsReadExactBody(c1, rest0, cl, rdTmo)
+					if __xar_v_2, ok := __xar_m_2.(TlsBufTooLarge); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("body-too-large"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufErr); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						msg := __xar_v_2.Detail
+						_ = msg
+						return []any{alSym("bad-request"), msg, nil, "", c2}
+					}
+					if __xar_v_2, ok := __xar_m_2.(TlsBufOk); ok {
+						c2 := __xar_v_2.Conn
+						_ = c2
+						body := __xar_v_2.Data
+						_ = body
+						rest1 := __xar_v_2.Rest
+						_ = rest1
+						return []any{
+							alSym("ok"),
+							"",
+							hrec(
+								map[any]any{
+									alSym(":method"): method,
+									alSym(":path"): path,
+									alSym(":query"): query,
+									alSym(":version"): version,
+									alSym(":headers"): headers,
+									alSym(":body"): body,
+									alSym(":fd"): -1,
+									alSym(":tls-conn"): c2,
+									alSym(":keep-alive"): ka,
+									alSym(":write-timeout-ms"): wrTmo,
+								},
+							),
+							rest1,
+							c2,
+						}
+					}
+					panic("non-exhaustive")
+				}
+			} else {
+				return []any{
+					alSym("ok"),
+					"",
+					hrec(
+						map[any]any{
+							alSym(":method"): method,
+							alSym(":path"): path,
+							alSym(":query"): query,
+							alSym(":version"): version,
+							alSym(":headers"): headers,
+							alSym(":body"): "",
+							alSym(":fd"): -1,
+							alSym(":tls-conn"): c1,
+							alSym(":keep-alive"): ka,
+							alSym(":write-timeout-ms"): wrTmo,
+						},
+					),
+					rest0,
+					c1,
+				}
+			}
+		}
+	}
+	panic("non-exhaustive")
+}
+
