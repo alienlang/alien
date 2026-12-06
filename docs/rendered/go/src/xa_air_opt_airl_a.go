@@ -4944,33 +4944,36 @@ func xaAirOptLSbposMapInterLoop(ks any, other any, acc any) any {
 	}
 }
 
-// Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+// True when every key of the boolean fact map `m1` is in `m2`: one native unsorted merge, no sorted `map-keys`.
+func xaAirOptLSbposSubP(m1 any, m2 any) any {
+	return (alEq(m1, m2) || (alLen(mapMerge(m2, m1)) == alLen(m2)))
+}
+
+// Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
+// the result as is; otherwise the smaller map's keys are scanned.
 func xaAirOptLSbposMapInter(m1 any, m2 any) any {
 	n1 := alLen(m1)
 	n2 := alLen(m2)
-	if ((n1 == 0) || (n2 == 0)) {
+	if alEq(m1, m2) {
+		return m1
+	} else if ((n1 == 0) || (n2 == 0)) {
 		return map[any]any{}
 	} else if (n1 <= n2) {
-		return xaAirOptLSbposMapInterLoop(mapKeys(m1), m2, map[any]any{})
+		if alTruthy(xaAirOptLSbposSubP(m1, m2)) {
+			return m1
+		} else {
+			return xaAirOptLSbposMapInterLoop(mapKeys(m1), m2, map[any]any{})
+		}
+	} else if alTruthy(xaAirOptLSbposSubP(m2, m1)) {
+		return m2
 	} else {
 		return xaAirOptLSbposMapInterLoop(mapKeys(m2), m1, map[any]any{})
 	}
 }
 
-// True when every key in `ks` is present in `other`.
-func xaAirOptLSbposKeysInP(ks any, other any) any {
-	if (ks == nil) {
-		return true
-	} else if (!(alHas(other, alHead(ks)))) {
-		return nil
-	} else {
-		return xaAirOptLSbposKeysInP(alTail(ks), other)
-	}
-}
-
 // True when two boolean fact maps contain the exact same key set.
 func xaAirOptLSbposMapEqP(m1 any, m2 any) any {
-	return alAnd((alLen(m1) == alLen(m2)), func() any { return xaAirOptLSbposKeysInP(mapKeys(m1), m2) })
+	return alAnd((alLen(m1) == alLen(m2)), func() any { return xaAirOptLSbposSubP(m1, m2) })
 }
 
 // Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
@@ -4980,7 +4983,7 @@ func xaAirOptLSbposBot() any {
 
 // Lattice meet of two dataflow states (`'top` is the identity element).
 func xaAirOptLSbposMeet(s1 any, s2 any) any {
-	if alEq(s1, alSym("top")) {
+	if (alEq(s1, alSym("top")) || alEq(s1, s2)) {
 		return s2
 	} else if alEq(s2, alSym("top")) {
 		return s1
@@ -5178,7 +5181,15 @@ func xaAirOptLSbposBindParamsLoop(params any, eargs any, oldFix any, curFix any)
 				return xaAirOptLSbposOpIsFixP(alHead(eargs), pt, oldFix)
 			},
 		)
-		nf := func() any { if alTruthy(ok) { return alPut(curFix, pn, true) }; return func() any { if alHas(curFix, pn) { return alDel(curFix, pn) }; return curFix }() }()
+		nf := func() any {
+			if alTruthy(ok) {
+				return alPut(curFix, pn, true)
+			} else if alHas(curFix, pn) {
+				return alDel(curFix, pn)
+			} else {
+				return curFix
+			}
+		}()
 		return xaAirOptLSbposBindParamsLoop(alTail(params), alTail(eargs), oldFix, nf)
 	}
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2806,14 +2806,17 @@ pub fn xa_gtyp_quote_add_hds(val: Val, subst: Val, hds: Val, hn: Val) -> Val {
     }
 }
 
-/// One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`.
-pub fn xa_gtyp_quote_join1(acc: Val, hasany: Val, val: Val, dyn_: Val) -> Val {
+/// Widened, vec-tp-stripped and dereferenced form in which a quoted list element (or the running join) is joined.
+pub fn xa_gtyp_quote_wd(val: Val, subst: Val) -> Val {
+    xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(val, subst)))
+}
+
+/// One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element already widened to
+/// `d2` (xa-gtyp-quote-wd); `acc` is never `"__het__"` here. Returns `(nacc nhasany ndyn)`.
+pub fn xa_gtyp_quote_join1(acc: Val, hasany: Val, d2: Val, dyn_: Val) -> Val {
     let subst = head(dyn_);
-    let d2 = xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(val, subst)));
     if al_eq(acc, sym("init")) {
         vec![d2, d2.is_none(), dyn_]
-    } else if (acc == "__het__") {
-        vec!["__het__", hasany, dyn_]
     } else if (d2 == "__err__") {
         vec![acc, hasany, dyn_]
     } else if (acc == "__err__") {
@@ -2823,7 +2826,7 @@ pub fn xa_gtyp_quote_join1(acc: Val, hasany: Val, val: Val, dyn_: Val) -> Val {
     } else if acc.is_none() {
         vec![d2, true, dyn_]
     } else {
-        let d1 = xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(acc, subst)));
+        let d1 = xa_gtyp_quote_wd(acc, subst);
         if ((d1 == "nil") && (d2 == "nil")) {
             vec!["nil", hasany, dyn_]
         } else if (d1 == "nil") {
@@ -2887,7 +2890,7 @@ pub fn xa_gtyp_quote_eval(qv: Val, kstk: Val, dyn_: Val) -> Val {
             if (!(al_eq(flat, sym("fallback")))) {
                 xa_gtyp_quote_cont(flat, kstk, dyn_)
             } else if al_truthy(&(xa_proper_list_p(qv))) {
-                xa_gtyp_quote_eval(head(qv), cons(vec![3, sym("init"), None, None, 0, tail(qv)], kstk), dyn_)
+                xa_gtyp_quote_eval(head(qv), cons(vec![3, sym("init"), None, None, 0, tail(qv), None], kstk), dyn_)
             } else {
                 xa_gtyp_quote_eval(head(qv), cons(vec![1, tail(qv)], kstk), dyn_)
             }
@@ -2929,6 +2932,101 @@ pub fn xa_gtyp_quote_close_hds(xs: Val, subst: Val) -> Val {
     }
 }
 
+/// Next step after a quoted list element left the running join `acc` unchanged: finish the list type or evaluate the
+/// next element. `nrm` is `(subst)` once `acc` is known to be its own xa-gtyp-quote-wd form under that substitution.
+pub fn xa_gtyp_quote_elem_next(acc: Val, hasany: Val, nhds: Val, nhn: Val, todo: Val, rem: Val, dyn_: Val, nrm: Val) -> Val {
+    if todo.is_none() {
+        xa_gtyp_quote_cont((if (acc == "__err__") { vec!["g", "list", vec![vec!["uv", tail(dyn_)]]] } else { (if (al_truthy(&(hasany)) || acc.is_none()) { "list" } else { vec!["g", "list", vec![acc]] }) }), rem, (if (acc == "__err__") { cons(head(dyn_), (tail(dyn_) + 1)) } else { dyn_ }))
+    } else {
+        xa_gtyp_quote_eval(head(todo), cons(vec![3, acc, hasany, nhds, nhn, tail(todo), nrm], rem), dyn_)
+    }
+}
+
+/// Joins one quoted proper-list element `val` into frame `fr` = `(3 acc hasany hds hn todo nrm)`. An element whose
+/// type already equals `acc`, or whose widened type does while `acc` is its own widened form (checked once per
+/// substitution), keeps `acc` without a join; `"__het__"` skips widening the element.
+pub fn xa_gtyp_quote_cont_elem(fr: Val, rem: Val, val: Val, dyn_: Val) -> Val {
+    let acc = nth(1, fr);
+    let hasany = nth(2, fr);
+    let hds = nth(3, fr);
+    let hn = nth(4, fr);
+    let todo = nth(5, fr);
+    let nrm = nth(6, fr);
+    let was_het = (acc == "__het__");
+    let sval = if (al_eq(acc, sym("init")) || al_truthy(&(was_het)) || val.is_none()) {
+        None
+    } else {
+        xa_gtyp_strip_vec_tp(val)
+    };
+    if ((!sval.is_none()) && (sval == acc)) {
+        let hr = if (al_eq(hds, sym("bad")) || al_truthy(&(xa_gtyp_or_member_p(val, hds)))) {
+            cons(hds, hn)
+        } else {
+            xa_gtyp_quote_add_hds_raw(val, head(dyn_), hds, hn)
+        };
+        xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn_, nrm)
+    } else {
+        let subst = head(dyn_);
+        let d2 = (if al_truthy(&(was_het)) { None } else { xa_gtyp_quote_wd(val, subst) });
+        if ((!al_truthy(&(was_het))) &&
+            (!(al_eq(acc, sym("init")))) &&
+            (!acc.is_none()) &&
+            (!(acc == "__err__")) &&
+            (d2 == acc) &&
+            ((pairp(nrm) && al_eq(head(nrm), subst)) || (xa_gtyp_quote_wd(acc, subst) == acc))) {
+            let hr = xa_gtyp_quote_add_hds_raw(val, subst, hds, hn);
+            xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn_, vec![subst])
+        } else {
+            xa_gtyp_quote_join_elem(acc, hasany, hds, hn, todo, rem, val, dyn_, if al_truthy(&(was_het)) {
+                vec!["__het__", hasany, dyn_]
+            } else {
+                xa_gtyp_quote_join1(acc, hasany, d2, dyn_)
+            })
+        }
+    }
+}
+
+/// Slow path of xa-gtyp-quote-cont-elem: folds the join result `jr` of one element into the distinct-type tracking
+/// and finishes the list type or evaluates the next element.
+pub fn xa_gtyp_quote_join_elem(acc: Val, hasany: Val, hds: Val, hn: Val, todo: Val, rem: Val, val: Val, dyn_: Val, jr: Val) -> Val {
+    let was_het = (acc == "__het__");
+    let nacc = nth(0, jr);
+    let nhasany = nth(1, jr);
+    let dyn1 = nth(2, jr);
+    let hr = if (nacc == "__het__") {
+        {
+            let h0 = if (al_truthy(&(was_het)) ||
+                    al_eq(hds, sym("bad")) ||
+                    al_truthy(&(xa_gtyp_quote_close_hds(hds, head(dyn1))))) {
+                hds
+            } else {
+                sym("bad")
+            };
+            xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
+        }
+    } else {
+        xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn)
+    };
+    let nhds = head(hr);
+    let nhn = tail(hr);
+    if ((nacc == "__het__") && al_eq(nhds, sym("bad"))) {
+        xa_gtyp_quote_cont(vec!["h", "list"], rem, dyn1)
+    } else if todo.is_none() {
+        if (nacc == "__het__") {
+            xa_gtyp_quote_cont(vec!["h", "list", reverse(nhds)], rem, dyn1)
+        } else if (nacc == "__err__") {
+            let gid = tail(dyn1);
+            xa_gtyp_quote_cont(vec!["g", "list", vec![vec!["uv", gid]]], rem, cons(head(dyn1), (gid + 1)))
+        } else if (al_truthy(&(nhasany)) || nacc.is_none()) {
+            xa_gtyp_quote_cont("list", rem, dyn1)
+        } else {
+            xa_gtyp_quote_cont(vec!["g", "list", vec![nacc]], rem, dyn1)
+        }
+    } else {
+        xa_gtyp_quote_eval(head(todo), cons(vec![3, nacc, nhasany, nhds, nhn, tail(todo), None], rem), dyn1)
+    }
+}
+
 /// Continuation step for `xa-gtyp-quote-eval` joining quoted list/vector elements and assembling pair types.
 pub fn xa_gtyp_quote_cont(val: Val, kstk: Val, dyn_: Val) -> Val {
     if kstk.is_none() {
@@ -2938,68 +3036,7 @@ pub fn xa_gtyp_quote_cont(val: Val, kstk: Val, dyn_: Val) -> Val {
         let rem = tail(kstk);
         let kind = head(fr);
         if (kind == 3) {
-            let acc = nth(1, fr);
-            let hasany = nth(2, fr);
-            let hds = nth(3, fr);
-            let hn = nth(4, fr);
-            let todo = nth(5, fr);
-            let sval = if (al_eq(acc, sym("init")) || (acc == "__het__") || val.is_none()) {
-                None
-            } else {
-                xa_gtyp_strip_vec_tp(val)
-            };
-            if ((!sval.is_none()) && (sval == acc)) {
-                let hr = if (al_eq(hds, sym("bad")) || al_truthy(&(xa_gtyp_or_member_p(val, hds)))) {
-                    cons(hds, hn)
-                } else {
-                    xa_gtyp_quote_add_hds_raw(val, head(dyn_), hds, hn)
-                };
-                let nhds = head(hr);
-                let nhn = tail(hr);
-                if todo.is_none() {
-                    xa_gtyp_quote_cont((if (acc == "__err__") { vec!["g", "list", vec![vec!["uv", tail(dyn_)]]] } else { (if (al_truthy(&(hasany)) || acc.is_none()) { "list" } else { vec!["g", "list", vec![acc]] }) }), rem, (if (acc == "__err__") { cons(head(dyn_), (tail(dyn_) + 1)) } else { dyn_ }))
-                } else {
-                    xa_gtyp_quote_eval(head(todo), cons(vec![3, acc, hasany, nhds, nhn, tail(todo)], rem), dyn_)
-                }
-            } else {
-                let was_het = (acc == "__het__");
-                let jr = xa_gtyp_quote_join1(acc, hasany, val, dyn_);
-                let nacc = nth(0, jr);
-                let nhasany = nth(1, jr);
-                let dyn1 = nth(2, jr);
-                let hr = if (nacc == "__het__") {
-                    {
-                        let h0 = if (al_truthy(&(was_het)) ||
-                                al_eq(hds, sym("bad")) ||
-                                al_truthy(&(xa_gtyp_quote_close_hds(hds, head(dyn1))))) {
-                            hds
-                        } else {
-                            sym("bad")
-                        };
-                        xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
-                    }
-                } else {
-                    xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn)
-                };
-                let nhds = head(hr);
-                let nhn = tail(hr);
-                if ((nacc == "__het__") && al_eq(nhds, sym("bad"))) {
-                    xa_gtyp_quote_cont(vec!["h", "list"], rem, dyn1)
-                } else if todo.is_none() {
-                    if (nacc == "__het__") {
-                        xa_gtyp_quote_cont(vec!["h", "list", reverse(nhds)], rem, dyn1)
-                    } else if (nacc == "__err__") {
-                        let gid = tail(dyn1);
-                        xa_gtyp_quote_cont(vec!["g", "list", vec![vec!["uv", gid]]], rem, cons(head(dyn1), (gid + 1)))
-                    } else if (al_truthy(&(nhasany)) || nacc.is_none()) {
-                        xa_gtyp_quote_cont("list", rem, dyn1)
-                    } else {
-                        xa_gtyp_quote_cont(vec!["g", "list", vec![nacc]], rem, dyn1)
-                    }
-                } else {
-                    xa_gtyp_quote_eval(head(todo), cons(vec![3, nacc, nhasany, nhds, nhn, tail(todo)], rem), dyn1)
-                }
-            }
+            xa_gtyp_quote_cont_elem(fr, rem, val, dyn_)
         } else if (kind == 0) {
             let ctor = nth(1, fr);
             let ndone = cons(val, nth(2, fr));

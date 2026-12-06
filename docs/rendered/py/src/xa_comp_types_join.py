@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2545,14 +2545,16 @@ def xa_gtyp_quote_add_hds(val, subst, hds, hn):
         else:
             return cons(cons(d, hds), al_wrap((hn + 1)))
 
-# One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`.
-def xa_gtyp_quote_join1(acc, hasany, val, dyn):
+# Widened, vec-tp-stripped and dereferenced form in which a quoted list element (or the running join) is joined.
+def xa_gtyp_quote_wd(val, subst):
+    return xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(val, subst)))
+
+# One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element already widened to
+# `d2` (xa-gtyp-quote-wd); `acc` is never `"__het__"` here. Returns `(nacc nhasany ndyn)`.
+def xa_gtyp_quote_join1(acc, hasany, d2, dyn):
     subst = head(dyn)
-    d2 = xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(val, subst)))
     if al_eq(acc, sym("init")):
         return [d2, al_bool((d2 is None)), dyn]
-    elif al_equal(acc, "__het__"):
-        return ["__het__", hasany, dyn]
     elif al_equal(d2, "__err__"):
         return [acc, hasany, dyn]
     elif al_equal(acc, "__err__"):
@@ -2562,7 +2564,7 @@ def xa_gtyp_quote_join1(acc, hasany, val, dyn):
     elif (acc is None):
         return [d2, True, dyn]
     else:
-        d1 = xa_sym_widen_deep(xa_gtyp_strip_vec_tp(xa_gtyp_deref(acc, subst)))
+        d1 = xa_gtyp_quote_wd(acc, subst)
         if (al_equal(d1, "nil") and al_equal(d2, "nil")):
             return ["nil", hasany, dyn]
         elif al_equal(d1, "nil"):
@@ -2621,7 +2623,7 @@ def xa_gtyp_quote_eval(qv, kstk, dyn):
             if (not al_eq(flat, sym("fallback"))):
                 return xa_gtyp_quote_cont(flat, kstk, dyn)
             elif al_truthy(xa_proper_list_p(qv)):
-                return xa_gtyp_quote_eval(head(qv), cons([3, sym("init"), None, None, 0, tail(qv)], kstk), dyn)
+                return xa_gtyp_quote_eval(head(qv), cons([3, sym("init"), None, None, 0, tail(qv), None], kstk), dyn)
             else:
                 return xa_gtyp_quote_eval(head(qv), cons([1, tail(qv)], kstk), dyn)
     elif vecp(qv):
@@ -2654,6 +2656,89 @@ def xa_gtyp_quote_close_hds(xs, subst):
     else:
         return xa_gtyp_quote_close_hds(tail(xs), subst)
 
+# Next step after a quoted list element left the running join `acc` unchanged: finish the list type or evaluate the
+# next element. `nrm` is `(subst)` once `acc` is known to be its own xa-gtyp-quote-wd form under that substitution.
+def xa_gtyp_quote_elem_next(acc, hasany, nhds, nhn, todo, rem, dyn, nrm):
+    if (todo is None):
+        return xa_gtyp_quote_cont((["g", "list", [["uv", tail(dyn)]]] if al_equal(acc, "__err__") else ("list" if (al_truthy(hasany) or (acc is None)) else ["g", "list", [acc]])), rem, (cons(head(dyn), (tail(dyn) + 1)) if al_equal(acc, "__err__") else dyn))
+    else:
+        return xa_gtyp_quote_eval(head(todo), cons([3, acc, hasany, nhds, nhn, tail(todo), nrm], rem), dyn)
+
+# Joins one quoted proper-list element `val` into frame `fr` = `(3 acc hasany hds hn todo nrm)`. An element whose
+# type already equals `acc`, or whose widened type does while `acc` is its own widened form (checked once per
+# substitution), keeps `acc` without a join; `"__het__"` skips widening the element.
+def xa_gtyp_quote_cont_elem(fr, rem, val, dyn):
+    acc = nth(1, fr)
+    hasany = nth(2, fr)
+    hds = nth(3, fr)
+    hn = nth(4, fr)
+    todo = nth(5, fr)
+    nrm = nth(6, fr)
+    was_het = al_equal(acc, "__het__")
+    sval = (
+        None
+        if (al_eq(acc, sym("init")) or al_truthy(was_het) or (val is None))
+        else xa_gtyp_strip_vec_tp(val)
+    )
+    if ((not (sval is None)) and al_equal(sval, acc)):
+        hr = (
+            cons(hds, hn)
+            if (al_eq(hds, sym("bad")) or al_truthy(xa_gtyp_or_member_p(val, hds)))
+            else xa_gtyp_quote_add_hds_raw(val, head(dyn), hds, hn)
+        )
+        return xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn, nrm)
+    else:
+        subst = head(dyn)
+        d2 = (None if al_truthy(was_het) else xa_gtyp_quote_wd(val, subst))
+        if ((not al_truthy(was_het)) and
+            (not al_eq(acc, sym("init"))) and
+            (not (acc is None)) and
+            (not al_equal(acc, "__err__")) and
+            al_equal(d2, acc) and
+            ((pairp(nrm) and al_eq(head(nrm), subst)) or al_equal(xa_gtyp_quote_wd(acc, subst), acc))):
+            hr = xa_gtyp_quote_add_hds_raw(val, subst, hds, hn)
+            return xa_gtyp_quote_elem_next(acc, hasany, head(hr), tail(hr), todo, rem, dyn, [subst])
+        else:
+            return xa_gtyp_quote_join_elem(acc, hasany, hds, hn, todo, rem, val, dyn, (["__het__", hasany, dyn] if al_truthy(was_het) else xa_gtyp_quote_join1(acc, hasany, d2, dyn)))
+
+# Slow path of xa-gtyp-quote-cont-elem: folds the join result `jr` of one element into the distinct-type tracking
+# and finishes the list type or evaluates the next element.
+def xa_gtyp_quote_join_elem(acc, hasany, hds, hn, todo, rem, val, dyn, jr):
+    was_het = al_equal(acc, "__het__")
+    nacc = nth(0, jr)
+    nhasany = nth(1, jr)
+    dyn1 = nth(2, jr)
+    hr = (
+        (
+            lambda h0:
+                xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
+        )((
+                hds
+                if (al_truthy(was_het) or
+                    al_eq(hds, sym("bad")) or
+                    al_truthy(xa_gtyp_quote_close_hds(hds, head(dyn1))))
+                else sym("bad")
+            ))
+        if al_equal(nacc, "__het__")
+        else xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn)
+    )
+    nhds = head(hr)
+    nhn = tail(hr)
+    if (al_equal(nacc, "__het__") and al_eq(nhds, sym("bad"))):
+        return xa_gtyp_quote_cont(["h", "list"], rem, dyn1)
+    elif (todo is None):
+        if al_equal(nacc, "__het__"):
+            return xa_gtyp_quote_cont(["h", "list", reverse(nhds)], rem, dyn1)
+        elif al_equal(nacc, "__err__"):
+            gid = tail(dyn1)
+            return xa_gtyp_quote_cont(["g", "list", [["uv", gid]]], rem, cons(head(dyn1), (gid + 1)))
+        elif (al_truthy(nhasany) or (nacc is None)):
+            return xa_gtyp_quote_cont("list", rem, dyn1)
+        else:
+            return xa_gtyp_quote_cont(["g", "list", [nacc]], rem, dyn1)
+    else:
+        return xa_gtyp_quote_eval(head(todo), cons([3, nacc, nhasany, nhds, nhn, tail(todo), None], rem), dyn1)
+
 # Continuation step for `xa-gtyp-quote-eval` joining quoted list/vector elements and assembling pair types.
 def xa_gtyp_quote_cont(val, kstk, dyn):
     if (kstk is None):
@@ -2663,64 +2748,7 @@ def xa_gtyp_quote_cont(val, kstk, dyn):
         rem = tail(kstk)
         kind = head(fr)
         if al_equal(kind, 3):
-            acc = nth(1, fr)
-            hasany = nth(2, fr)
-            hds = nth(3, fr)
-            hn = nth(4, fr)
-            todo = nth(5, fr)
-            sval = (
-                None
-                if (al_eq(acc, sym("init")) or al_equal(acc, "__het__") or (val is None))
-                else xa_gtyp_strip_vec_tp(val)
-            )
-            if ((not (sval is None)) and al_equal(sval, acc)):
-                hr = (
-                    cons(hds, hn)
-                    if (al_eq(hds, sym("bad")) or al_truthy(xa_gtyp_or_member_p(val, hds)))
-                    else xa_gtyp_quote_add_hds_raw(val, head(dyn), hds, hn)
-                )
-                nhds = head(hr)
-                nhn = tail(hr)
-                if (todo is None):
-                    return xa_gtyp_quote_cont((["g", "list", [["uv", tail(dyn)]]] if al_equal(acc, "__err__") else ("list" if (al_truthy(hasany) or (acc is None)) else ["g", "list", [acc]])), rem, (cons(head(dyn), (tail(dyn) + 1)) if al_equal(acc, "__err__") else dyn))
-                else:
-                    return xa_gtyp_quote_eval(head(todo), cons([3, acc, hasany, nhds, nhn, tail(todo)], rem), dyn)
-            else:
-                was_het = al_equal(acc, "__het__")
-                jr = xa_gtyp_quote_join1(acc, hasany, val, dyn)
-                nacc = nth(0, jr)
-                nhasany = nth(1, jr)
-                dyn1 = nth(2, jr)
-                hr = (
-                    (
-                        lambda h0:
-                            xa_gtyp_quote_add_hds(val, head(dyn1), h0, hn)
-                    )((
-                            hds
-                            if (al_truthy(was_het) or
-                                al_eq(hds, sym("bad")) or
-                                al_truthy(xa_gtyp_quote_close_hds(hds, head(dyn1))))
-                            else sym("bad")
-                        ))
-                    if al_equal(nacc, "__het__")
-                    else xa_gtyp_quote_add_hds_raw(val, head(dyn1), hds, hn)
-                )
-                nhds = head(hr)
-                nhn = tail(hr)
-                if (al_equal(nacc, "__het__") and al_eq(nhds, sym("bad"))):
-                    return xa_gtyp_quote_cont(["h", "list"], rem, dyn1)
-                elif (todo is None):
-                    if al_equal(nacc, "__het__"):
-                        return xa_gtyp_quote_cont(["h", "list", reverse(nhds)], rem, dyn1)
-                    elif al_equal(nacc, "__err__"):
-                        gid = tail(dyn1)
-                        return xa_gtyp_quote_cont(["g", "list", [["uv", gid]]], rem, cons(head(dyn1), (gid + 1)))
-                    elif (al_truthy(nhasany) or (nacc is None)):
-                        return xa_gtyp_quote_cont("list", rem, dyn1)
-                    else:
-                        return xa_gtyp_quote_cont(["g", "list", [nacc]], rem, dyn1)
-                else:
-                    return xa_gtyp_quote_eval(head(todo), cons([3, nacc, nhasany, nhds, nhn, tail(todo)], rem), dyn1)
+            return xa_gtyp_quote_cont_elem(fr, rem, val, dyn)
         elif al_equal(kind, 0):
             ctor = nth(1, fr)
             ndone = cons(val, nth(2, fr))

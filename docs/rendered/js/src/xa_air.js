@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 234 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2293,41 +2293,10 @@ function xaAirVSetDelDsts(dsts, m) {
   }
 }
 
-/** Merges keys from the first map into an accumulator map during verifier set union. */
-function xaAirVSetUnionLoop(keys, m1, acc) {
-  if ((keys === null)) {
-    return acc;
-  } else {
-    const k = head(keys);
-    const h = xaSbGet(k, m1);
-    if ((h === null)) {
-      return xaAirVSetUnionLoop(tail(keys), m1, acc);
-    } else {
-      return xaAirVSetUnionLoop(tail(keys), m1, xaSbPut(k, tail(h), acc));
-    }
-  }
-}
-
-/** Inserts only keys absent from the accumulator map so first-map values win on union. */
-function xaAirVSetUnionMissingLoop(keys, m2, acc) {
-  if ((keys === null)) {
-    return acc;
-  } else {
-    const k = head(keys);
-    if (al_truthy(xaSbHasP(k, acc))) {
-      return xaAirVSetUnionMissingLoop(tail(keys), m2, acc);
-    } else {
-      const h = xaSbGet(k, m2);
-      if ((h === null)) {
-        return xaAirVSetUnionMissingLoop(tail(keys), m2, acc);
-      } else {
-        return xaAirVSetUnionMissingLoop(tail(keys), m2, xaSbPut(k, tail(h), acc));
-      }
-    }
-  }
-}
-
-/** Computes the union of two map-backed verifier sets, scanning the smaller map for speed. */
+/**
+ * Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
+ * (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
+ */
 function xaAirVSetUnion(m1, m2, orderedKeys) {
   if (((m1 === null) || (al_len(m1) === 0n))) {
     if ((m2 === null)) {
@@ -2335,13 +2304,18 @@ function xaAirVSetUnion(m1, m2, orderedKeys) {
     } else {
       return m2;
     }
-  } else if (((m2 === null) || (al_len(m2) === 0n))) {
+  } else if (((m2 === null) || (al_len(m2) === 0n) || al_eq(m1, m2))) {
     return m1;
-  } else if ((al_len(m1) <= al_len(m2))) {
-    return xaAirVSetUnionLoop(mapKeys(m1), m1, m2);
+  } else if (((al_len(m1) >= al_len(m2)) && al_truthy(xaAirVSetKeysSubP(m2, m1)))) {
+    return m1;
   } else {
-    return xaAirVSetUnionMissingLoop(mapKeys(m2), m2, m1);
+    return mapMerge(m2, m1);
   }
+}
+
+/** True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge). */
+function xaAirVSetKeysSubP(m1, m2) {
+  return (al_eq(m1, m2) || al_bool((al_len(mapMerge(m2, m1)) === al_len(m2))));
 }
 
 /** Retains keys present in both maps while keeping values from the first map. */
@@ -2359,30 +2333,23 @@ function xaAirVSetInterLoop(keys, m1, m2, acc) {
   }
 }
 
-/** Computes the intersection of two map-backed verifier sets by scanning the smaller map. */
+/**
+ * Computes the intersection of two map-backed verifier sets (values from the first map): `m1` itself when its keys
+ * all lie in `m2`, else a scan of the smaller map's keys.
+ */
 function xaAirVSetInter(m1, m2, orderedKeys) {
   if (((m1 === null) || (al_len(m1) === 0n))) {
     return new Map();
   } else if (((m2 === null) || (al_len(m2) === 0n))) {
     return new Map();
   } else if ((al_len(m1) <= al_len(m2))) {
-    return xaAirVSetInterLoop(mapKeys(m1), m1, m2, new Map());
+    if (al_truthy(xaAirVSetKeysSubP(m1, m2))) {
+      return m1;
+    } else {
+      return xaAirVSetInterLoop(mapKeys(m1), m1, m2, new Map());
+    }
   } else {
     return xaAirVSetInterLoop(mapKeys(m2), m1, m2, new Map());
-  }
-}
-
-/** Checks whether every key present in the first map also exists in the second. */
-function xaAirVSetSubsetLoop(keys, m1, m2) {
-  if ((keys === null)) {
-    return true;
-  } else {
-    const k = head(keys);
-    if ((al_truthy(xaSbHasP(k, m1)) && (!(al_truthy(xaSbHasP(k, m2)))))) {
-      return null;
-    } else {
-      return xaAirVSetSubsetLoop(tail(keys), m1, m2);
-    }
   }
 }
 
@@ -2395,7 +2362,7 @@ function xaAirVSetEqP(m1, m2, orderedKeys) {
   } else if ((n1 === 0n)) {
     return true;
   } else {
-    return xaAirVSetSubsetLoop(mapKeys(m1), m1, m2);
+    return xaAirVSetKeysSubP(m1, m2);
   }
 }
 

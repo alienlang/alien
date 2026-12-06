@@ -1269,37 +1269,18 @@
     m
     (xa-air-v-set-del-dsts (cdr dsts) (xa-air-v-set-del (xa-air-v-dst-name (car dsts)) m))))
 
-;; Merges keys from the first map into an accumulator map during verifier set union.
-(def xa-air-v-set-union-loop (keys m1 acc)
-  (if (null keys)
-    acc
-    (let* ((k (car keys))
-           (h (xa-sb-get k m1)))
-      (if (null h)
-        (xa-air-v-set-union-loop (cdr keys) m1 acc)
-        (xa-air-v-set-union-loop (cdr keys) m1 (xa-sb-put k (cdr h) acc))))))
-
-;; Inserts only keys absent from the accumulator map so first-map values win on union.
-(def xa-air-v-set-union-missing-loop (keys m2 acc)
-  (if (null keys)
-    acc
-    (let ((k (car keys)))
-      (if (xa-sb-has-p k acc)
-        (xa-air-v-set-union-missing-loop (cdr keys) m2 acc)
-        (let ((h (xa-sb-get k m2)))
-          (if (null h)
-            (xa-air-v-set-union-missing-loop (cdr keys) m2 acc)
-            (xa-air-v-set-union-missing-loop (cdr keys) m2 (xa-sb-put k (cdr h) acc))))))))
-
-;; Computes the union of two map-backed verifier sets, scanning the smaller map for speed.
+;; Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
+;; (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
 (def xa-air-v-set-union (m1 m2 ordered-keys)
   (cond
     ((or (null m1) (fx= (map-len m1) 0)) (if (null m2) (map) m2))
-    ((or (null m2) (fx= (map-len m2) 0)) m1)
-    ((fx<= (map-len m1) (map-len m2))
-     (xa-air-v-set-union-loop (map-keys m1) m1 m2))
-    (t
-     (xa-air-v-set-union-missing-loop (map-keys m2) m2 m1))))
+    ((or (null m2) (fx= (map-len m2) 0) (eq m1 m2)) m1)
+    ((and (fx>= (map-len m1) (map-len m2)) (xa-air-v-set-keys-sub-p m2 m1)) m1)
+    (t (map-merge m2 m1))))
+
+;; True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+(def xa-air-v-set-keys-sub-p (m1 m2)
+  (or (eq m1 m2) (fx= (map-len (map-merge m2 m1)) (map-len m2))))
 
 ;; Retains keys present in both maps while keeping values from the first map.
 (def xa-air-v-set-inter-loop (keys m1 m2 acc)
@@ -1311,24 +1292,16 @@
         (xa-air-v-set-inter-loop (cdr keys) m1 m2 (xa-sb-put k (cdr h1) acc))
         (xa-air-v-set-inter-loop (cdr keys) m1 m2 acc)))))
 
-;; Computes the intersection of two map-backed verifier sets by scanning the smaller map.
+;; Computes the intersection of two map-backed verifier sets (values from the first map): `m1` itself when its keys
+;; all lie in `m2`, else a scan of the smaller map's keys.
 (def xa-air-v-set-inter (m1 m2 ordered-keys)
   (cond
     ((or (null m1) (fx= (map-len m1) 0)) (map))
     ((or (null m2) (fx= (map-len m2) 0)) (map))
     ((fx<= (map-len m1) (map-len m2))
-     (xa-air-v-set-inter-loop (map-keys m1) m1 m2 (map)))
+     (if (xa-air-v-set-keys-sub-p m1 m2) m1 (xa-air-v-set-inter-loop (map-keys m1) m1 m2 (map))))
     (t
      (xa-air-v-set-inter-loop (map-keys m2) m1 m2 (map)))))
-
-;; Checks whether every key present in the first map also exists in the second.
-(def xa-air-v-set-subset-loop (keys m1 m2)
-  (if (null keys)
-    t
-    (let ((k (car keys)))
-      (if (and (xa-sb-has-p k m1) (not (xa-sb-has-p k m2)))
-        nil
-        (xa-air-v-set-subset-loop (cdr keys) m1 m2)))))
 
 ;; Tests set equality between two map-backed sets via cardinality and key containment.
 (def xa-air-v-set-eq-p (m1 m2 ordered-keys)
@@ -1337,7 +1310,7 @@
     (cond
       ((not (fx= n1 n2)) nil)
       ((fx= n1 0) t)
-      (t (xa-air-v-set-subset-loop (map-keys m1) m1 m2)))))
+      (t (xa-air-v-set-keys-sub-p m1 m2)))))
 
 ;; True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
 ;; `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.

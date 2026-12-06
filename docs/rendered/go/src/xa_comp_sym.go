@@ -238,18 +238,23 @@ func xaSymWdContNodeP(tp any) any {
 		pairp(tp),
 		func() any {
 			return alAnd(
-				xaProperListP(tp),
+				(alEqual(alHead(tp), "g") || alEqual(alHead(tp), "m")),
 				func() any {
 					return alAnd(
-						(xaListLen(tp) >= 3),
+						pairp(alTail(tp)),
 						func() any {
 							return alAnd(
-								(alEqual(alHead(tp), "g") || alEqual(alHead(tp), "m")),
+								pairp(alTail(alTail(tp))),
 								func() any {
 									return alAnd(
-										stringp(nth(1, tp)),
+										xaProperListP(tp),
 										func() any {
-											return alAnd(xaSymWdCtorP(nth(1, tp)), func() any { return pairp(nth(2, tp)) })
+											return alAnd(
+												stringp(nth(1, tp)),
+												func() any {
+													return alAnd(xaSymWdCtorP(nth(1, tp)), func() any { return pairp(nth(2, tp)) })
+												},
+											)
 										},
 									)
 								},
@@ -268,9 +273,9 @@ func xaSymWdOptNodeP(tp any) any {
 		pairp(tp),
 		func() any {
 			return alAnd(
-				xaProperListP(tp),
+				alEqual(alHead(tp), "?"),
 				func() any {
-					return ((xaListLen(tp) >= 2) && alEqual(alHead(tp), "?"))
+					return alAnd(pairp(alTail(tp)), func() any { return xaProperListP(tp) })
 				},
 			)
 		},
@@ -283,9 +288,14 @@ func xaSymWdValuesNodeP(tp any) any {
 		pairp(tp),
 		func() any {
 			return alAnd(
-				xaProperListP(tp),
+				alEqual(alHead(tp), "values"),
 				func() any {
-					return ((xaListLen(tp) >= 2) && alEqual(alHead(tp), "values") && pairp(nth(1, tp)))
+					return alAnd(
+						pairp(alTail(tp)),
+						func() any {
+							return alAnd(xaProperListP(tp), func() any { return pairp(nth(1, tp)) })
+						},
+					)
 				},
 			)
 		},

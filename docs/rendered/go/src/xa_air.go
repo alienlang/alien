@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 234 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2360,41 +2360,8 @@ func xaAirVSetDelDsts(dsts any, m any) any {
 	}
 }
 
-// Merges keys from the first map into an accumulator map during verifier set union.
-func xaAirVSetUnionLoop(keys any, m1 any, acc any) any {
-	if (keys == nil) {
-		return acc
-	} else {
-		k := alHead(keys)
-		h := xaSbGet(k, m1)
-		if (h == nil) {
-			return xaAirVSetUnionLoop(alTail(keys), m1, acc)
-		} else {
-			return xaAirVSetUnionLoop(alTail(keys), m1, xaSbPut(k, alTail(h), acc))
-		}
-	}
-}
-
-// Inserts only keys absent from the accumulator map so first-map values win on union.
-func xaAirVSetUnionMissingLoop(keys any, m2 any, acc any) any {
-	if (keys == nil) {
-		return acc
-	} else {
-		k := alHead(keys)
-		if alTruthy(xaSbHasP(k, acc)) {
-			return xaAirVSetUnionMissingLoop(alTail(keys), m2, acc)
-		} else {
-			h := xaSbGet(k, m2)
-			if (h == nil) {
-				return xaAirVSetUnionMissingLoop(alTail(keys), m2, acc)
-			} else {
-				return xaAirVSetUnionMissingLoop(alTail(keys), m2, xaSbPut(k, alTail(h), acc))
-			}
-		}
-	}
-}
-
-// Computes the union of two map-backed verifier sets, scanning the smaller map for speed.
+// Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
+// (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
 func xaAirVSetUnion(m1 any, m2 any, orderedKeys any) any {
 	if ((m1 == nil) || (alLen(m1) == 0)) {
 		if (m2 == nil) {
@@ -2402,13 +2369,18 @@ func xaAirVSetUnion(m1 any, m2 any, orderedKeys any) any {
 		} else {
 			return m2
 		}
-	} else if ((m2 == nil) || (alLen(m2) == 0)) {
+	} else if ((m2 == nil) || (alLen(m2) == 0) || alEq(m1, m2)) {
 		return m1
-	} else if (alLen(m1) <= alLen(m2)) {
-		return xaAirVSetUnionLoop(mapKeys(m1), m1, m2)
+	} else if ((alLen(m1) >= alLen(m2)) && alTruthy(xaAirVSetKeysSubP(m2, m1))) {
+		return m1
 	} else {
-		return xaAirVSetUnionMissingLoop(mapKeys(m2), m2, m1)
+		return mapMerge(m2, m1)
 	}
+}
+
+// True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+func xaAirVSetKeysSubP(m1 any, m2 any) any {
+	return (alEq(m1, m2) || (alLen(mapMerge(m2, m1)) == alLen(m2)))
 }
 
 // Retains keys present in both maps while keeping values from the first map.
@@ -2426,30 +2398,21 @@ func xaAirVSetInterLoop(keys any, m1 any, m2 any, acc any) any {
 	}
 }
 
-// Computes the intersection of two map-backed verifier sets by scanning the smaller map.
+// Computes the intersection of two map-backed verifier sets (values from the first map): `m1` itself when its keys
+// all lie in `m2`, else a scan of the smaller map's keys.
 func xaAirVSetInter(m1 any, m2 any, orderedKeys any) any {
 	if ((m1 == nil) || (alLen(m1) == 0)) {
 		return map[any]any{}
 	} else if ((m2 == nil) || (alLen(m2) == 0)) {
 		return map[any]any{}
 	} else if (alLen(m1) <= alLen(m2)) {
-		return xaAirVSetInterLoop(mapKeys(m1), m1, m2, map[any]any{})
+		if alTruthy(xaAirVSetKeysSubP(m1, m2)) {
+			return m1
+		} else {
+			return xaAirVSetInterLoop(mapKeys(m1), m1, m2, map[any]any{})
+		}
 	} else {
 		return xaAirVSetInterLoop(mapKeys(m2), m1, m2, map[any]any{})
-	}
-}
-
-// Checks whether every key present in the first map also exists in the second.
-func xaAirVSetSubsetLoop(keys any, m1 any, m2 any) any {
-	if (keys == nil) {
-		return true
-	} else {
-		k := alHead(keys)
-		if (alTruthy(xaSbHasP(k, m1)) && (!(alTruthy(xaSbHasP(k, m2))))) {
-			return nil
-		} else {
-			return xaAirVSetSubsetLoop(alTail(keys), m1, m2)
-		}
 	}
 }
 
@@ -2462,7 +2425,7 @@ func xaAirVSetEqP(m1 any, m2 any, orderedKeys any) any {
 	} else if (n1 == 0) {
 		return true
 	} else {
-		return xaAirVSetSubsetLoop(mapKeys(m1), m1, m2)
+		return xaAirVSetKeysSubP(m1, m2)
 	}
 }
 

@@ -73,19 +73,19 @@
 ;; widening may descend into. Only the argument list is rewritten; the tag, the constructor name and any
 ;; trailing per-slot literal metadata are copied verbatim, so no name slot can be mistaken for a type.
 (def xa-sym-wd-cont-node-p (tp)
-  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 3)
-    (or (equal (car tp) "g") (equal (car tp) "m"))
+  (and (pairp tp) (or (equal (car tp) "g") (equal (car tp) "m"))
+    (pairp (cdr tp)) (pairp (cdr (cdr tp))) (xa-proper-list-p tp)
     (stringp (nth 1 tp))
     (xa-sym-wd-ctor-p (nth 1 tp))
     (pairp (nth 2 tp))))
 
 ;; Tests whether a type term is a nullable `("?" T ...)` node, whose inner type is a covariant position.
 (def xa-sym-wd-opt-node-p (tp)
-  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 2) (equal (car tp) "?")))
+  (and (pairp tp) (equal (car tp) "?") (pairp (cdr tp)) (xa-proper-list-p tp)))
 
 ;; Tests whether a type term is a multi-value `("values" (T ...) ...)` node, whose slots are covariant.
 (def xa-sym-wd-values-node-p (tp)
-  (and (pairp tp) (xa-proper-list-p tp) (>= (xa-list-len tp) 2) (equal (car tp) "values")
+  (and (pairp tp) (equal (car tp) "values") (pairp (cdr tp)) (xa-proper-list-p tp)
     (pairp (nth 1 tp))))
 
 ;; Explicit-stack pre-scan over exactly the nodes the rewriter descends into, so a term that would not change

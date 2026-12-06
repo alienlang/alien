@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_insts/10, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_keys_in_p/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_solve_rpo/9, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_sb_pos_core/5]).
+-export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_insts/10, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_sub_p/2, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_solve_rpo/9, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_sb_pos_core/5]).
 
 %% Tag-0 & constant-i64 helpers
 %% Checks whether an i64 operand is provably a multiple of 8 (low 3 tag bits == 0) for tag0/mask optimizations.
@@ -5161,35 +5161,35 @@ xa_air_opt_l_sbpos_map_inter_loop(Ks, Other, Acc) ->
             )
     end.
 
-%% Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+%% True when every key of the boolean fact map `m1` is in `m2`: one native unsorted merge, no sorted `map-keys`.
+xa_air_opt_l_sbpos_sub_p(M1, M2) ->
+    ((M1 =:= M2) orelse (al_len(map_merge(M2, M1)) =:= al_len(M2))).
+
+%% Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
+%% the result as is; otherwise the smaller map's keys are scanned.
 xa_air_opt_l_sbpos_map_inter(M1, M2) ->
     N1 = al_len(M1),
     N2 = al_len(M2),
-    case ((N1 =:= 0) orelse (N2 =:= 0)) of
-        true -> #{};
-        false -> case (N1 =< N2) of
-            true -> xa_air_opt_l_sbpos_map_inter_loop(maps:keys(M1), M2, #{});
-            false -> xa_air_opt_l_sbpos_map_inter_loop(maps:keys(M2), M1, #{})
-        end
-    end.
-
-%% True when every key in `ks` is present in `other`.
-xa_air_opt_l_sbpos_keys_in_p(Ks, Other) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> true;
-        false -> case (not maps:is_key(al_car(Ks), Other)) of
-            true -> nil;
-            false -> xa_air_opt_l_sbpos_keys_in_p(al_cdr(Ks), Other)
+    case (M1 =:= M2) of
+        true -> M1;
+        false -> case ((N1 =:= 0) orelse (N2 =:= 0)) of
+            true -> #{};
+            false -> case (N1 =< N2) of
+                true -> case al_truthy(xa_air_opt_l_sbpos_sub_p(M1, M2)) of
+                    true -> M1;
+                    false -> xa_air_opt_l_sbpos_map_inter_loop(maps:keys(M1), M2, #{})
+                end;
+                false -> case al_truthy(xa_air_opt_l_sbpos_sub_p(M2, M1)) of
+                    true -> M2;
+                    false -> xa_air_opt_l_sbpos_map_inter_loop(maps:keys(M2), M1, #{})
+                end
+            end
         end
     end.
 
 %% True when two boolean fact maps contain the exact same key set.
 xa_air_opt_l_sbpos_map_eq_p(M1, M2) ->
-    case (al_len(M1) =:= al_len(M2)) of
-        true ->
-            xa_air_opt_l_sbpos_keys_in_p(maps:keys(M1), M2);
-        false -> nil
-    end.
+    case (al_len(M1) =:= al_len(M2)) of true -> xa_air_opt_l_sbpos_sub_p(M1, M2); false -> nil end.
 
 %% Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
 xa_air_opt_l_sbpos_bot() ->
@@ -5197,7 +5197,7 @@ xa_air_opt_l_sbpos_bot() ->
 
 %% Lattice meet of two dataflow states (`'top` is the identity element).
 xa_air_opt_l_sbpos_meet(S1, S2) ->
-    case (S1 =:= top) of
+    case ((S1 =:= top) orelse (S1 =:= S2)) of
         true -> S2;
         false -> case (S2 =:= top) of
             true -> S1;
@@ -5407,11 +5407,10 @@ xa_air_opt_l_sbpos_bind_params_loop(Params, Eargs, OldFix, CurFix) ->
             end,
             Nf = case al_truthy(Ok) of
                 true -> al_put(CurFix, Pn, true);
-                false ->
-                    case maps:is_key(Pn, CurFix) of
-                        true -> maps:remove(Pn, CurFix);
-                        false -> CurFix
-                    end
+                false -> case maps:is_key(Pn, CurFix) of
+                    true -> maps:remove(Pn, CurFix);
+                    false -> CurFix
+                end
             end,
             xa_air_opt_l_sbpos_bind_params_loop(al_cdr(Params), al_cdr(Eargs), OldFix, Nf)
     end.
@@ -6087,11 +6086,10 @@ xa_air_opt_l_sbpos_ops_use2_p(Ops, V1, V2) ->
 xa_air_opt_l_sbpos_insts_use2_p(Insts, I, N, V1, V2) ->
     case (I >= N) of
         true -> nil;
-        false ->
-            case al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_inst_args(al_at(Insts, I)), V1, V2)) of
-                true -> true;
-                false -> xa_air_opt_l_sbpos_insts_use2_p(Insts, al_wrap((I + 1)), N, V1, V2)
-            end
+        false -> case al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_inst_args(al_at(Insts, I)), V1, V2)) of
+            true -> true;
+            false -> xa_air_opt_l_sbpos_insts_use2_p(Insts, al_wrap((I + 1)), N, V1, V2)
+        end
     end.
 
 %% True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
@@ -6114,11 +6112,10 @@ xa_air_opt_l_sbpos_entries_hit_p(Es, Pfx, Pn, V1, V2) ->
 xa_air_opt_l_sbpos_insts_def_hit_p(Insts, I, N, Pfx, Pn, V1, V2) ->
     case (I >= N) of
         true -> nil;
-        false ->
-            case al_truthy(xa_air_opt_l_sbpos_entries_hit_p(xa_air_inst_dsts(al_at(Insts, I)), Pfx, Pn, V1, V2)) of
-                true -> true;
-                false -> xa_air_opt_l_sbpos_insts_def_hit_p(Insts, al_wrap((I + 1)), N, Pfx, Pn, V1, V2)
-            end
+        false -> case al_truthy(xa_air_opt_l_sbpos_entries_hit_p(xa_air_inst_dsts(al_at(Insts, I)), Pfx, Pn, V1, V2)) of
+            true -> true;
+            false -> xa_air_opt_l_sbpos_insts_def_hit_p(Insts, al_wrap((I + 1)), N, Pfx, Pn, V1, V2)
+        end
     end.
 
 %% True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
@@ -6141,20 +6138,18 @@ xa_air_opt_l_sbpos_ssa_clash_p(Blocks, I, Nb, Pfx, Pn, V1, V2) ->
 xa_air_opt_l_sbpos_used_other_p(Blocks, I, Nb, SkipB, V1, V2) ->
     case (I >= Nb) of
         true -> nil;
-        false ->
-            case (I =:= SkipB) of
-                true -> xa_air_opt_l_sbpos_used_other_p(Blocks, al_wrap((I + 1)), Nb, SkipB, V1, V2);
-                false ->
-                    Blk = al_at(Blocks, I),
-                    Insts = xa_air_blk_insts(Blk),
-                    Term = xa_air_blk_term(Blk),
-                    case (al_truthy(xa_air_opt_l_sbpos_insts_use2_p(Insts, 0, al_len(Insts), V1, V2)) orelse
-                        ((not (Term =:= nil orelse Term =:= [])) andalso
-                            al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_term_args(Term), V1, V2)))) of
-                        true -> true;
-                        false -> xa_air_opt_l_sbpos_used_other_p(Blocks, al_wrap((I + 1)), Nb, SkipB, V1, V2)
-                    end
+        false -> case (I =:= SkipB) of
+            true -> xa_air_opt_l_sbpos_used_other_p(Blocks, al_wrap((I + 1)), Nb, SkipB, V1, V2);
+            false -> Blk = al_at(Blocks, I),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            case (al_truthy(xa_air_opt_l_sbpos_insts_use2_p(Insts, 0, al_len(Insts), V1, V2)) orelse
+                ((not (Term =:= nil orelse Term =:= [])) andalso
+                    al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_term_args(Term), V1, V2)))) of
+                true -> true;
+                false -> xa_air_opt_l_sbpos_used_other_p(Blocks, al_wrap((I + 1)), Nb, SkipB, V1, V2)
             end
+        end
     end.
 
 %% Scans `insts[i..n)` skipping pure ops (`xa-air-opt-l-sbpos-safe-op-p`) for a leading sandbox-gated `call.rt`.

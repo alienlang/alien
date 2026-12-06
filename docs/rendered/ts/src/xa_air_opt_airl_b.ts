@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 198 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -710,11 +710,85 @@ export function xaAirOptGvnFilterKeys(keys: unknown, src: unknown, acc: unknown)
  * Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
  */
 export function xaAirOptGvnFilterPure(pm: unknown): unknown {
-  const m = al_vec_ref(pm, 0n);
-  if ((al_len(m) === 0n)) {
+  if ((al_len(al_vec_ref(pm, 0n)) === 0n)) {
     return pm;
   } else {
+    return xaAirOptGvnAvOf(xaAirOptGvnAvSafe(pm));
+  }
+}
+
+/**
+ * GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
+ * (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
+ */
+export function xaAirOptGvnAvOf(spm: unknown): unknown {
+  return [al_vec_ref(spm, 0n), al_vec_ref(spm, 1n), al_vec_ref(spm, 2n), spm];
+}
+
+/** The empty GVN availability state. */
+export function xaAirOptGvnAvEmpty(): unknown {
+  return xaAirOptGvnAvOf(xaAirOptPmapEmpty());
+}
+
+/** True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys). */
+export function xaAirOptGvnSafeP(key: unknown, ent: unknown): unknown {
+  return (
+    (!(ent === null))
+      ? ((!al_truthy(xaAirOptGvnKeyMemP(key))) ? xaAirOptGvnEntrySafeAcrossCallP(ent) : null)
+      : null
+  );
+}
+
+/** Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3). */
+export function xaAirOptGvnAvSafe(av: unknown): unknown {
+  const m = al_vec_ref(av, 0n);
+  if ((al_len(av) > 3n)) {
+    return al_vec_ref(av, 3n);
+  } else if ((al_len(m) === 0n)) {
+    return av;
+  } else {
     return xaAirOptGvnFilterKeys(mapKeys(m), m, xaAirOptPmapEmpty());
+  }
+}
+
+/** Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers. */
+export function xaAirOptGvnAvAdd(av: unknown, key: unknown, ent: unknown): unknown {
+  const f = xaAirOptPmapAdd(av, key, ent);
+  const s = xaAirOptGvnAvSafe(av);
+  return [
+    al_vec_ref(f, 0n),
+    al_vec_ref(f, 1n),
+    al_vec_ref(f, 2n),
+    ((!(al_truthy(xaAirOptGvnSafeP(key, ent)))) ? s : (al_eq(al_vec_ref(s, 0n), al_vec_ref(av, 0n)) ? f : xaAirOptPmapAdd(s, key, ent)))
+  ];
+}
+
+/** Inserts an entry into a GVN state only when its key is absent. */
+export function xaAirOptGvnAvPut(av: unknown, key: unknown, ent: unknown): unknown {
+  if ((al_vec_ref(av, 0n)).has(key)) {
+    return av;
+  } else {
+    return xaAirOptGvnAvAdd(av, key, ent);
+  }
+}
+
+/**
+ * Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
+ * subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+ */
+export function xaAirOptGvnAvInter(a1: unknown, a2: unknown): unknown {
+  const f = xaAirOptPmapInter(a1, a2);
+  if (al_eq(f, a1)) {
+    return a1;
+  } else if ((al_vec_ref(f, 2n) === 0n)) {
+    return xaAirOptGvnAvEmpty();
+  } else {
+    return [
+      al_vec_ref(f, 0n),
+      al_vec_ref(f, 1n),
+      al_vec_ref(f, 2n),
+      xaAirOptPmapInter(xaAirOptGvnAvSafe(a1), xaAirOptGvnAvSafe(a2))
+    ];
   }
 }
 
@@ -828,7 +902,7 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
         return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, mapPut(subst, name, [sym("var"), head(hit)]), tests, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true, hi, valtbl);
       } else {
         const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptPmapAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl);
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl);
       }
     }
   }
@@ -847,23 +921,19 @@ export function xaAirOptGvnInEdge(state: unknown, bname: unknown): unknown {
       return av;
     } else {
       const def = ((al_vec_ref(av, 0n)).get(key) ?? null);
-      const av1 = xaAirOptPmapPut(av, ("?" + key), [head(def), nth(1n, def), nth(2n, def), truth]);
+      const av1 = xaAirOptGvnAvPut(av, ("?" + key), [head(def), nth(1n, def), nth(2n, def), truth]);
       const nkey = xaAirOptGvnNegKey(key);
       if ((nkey === null)) {
         return av1;
       } else {
         const ndef = ((al_vec_ref(av, 0n)).get(nkey) ?? null);
         const origin = ((ndef === null) ? def : ndef);
-        return xaAirOptPmapPut(
-          av1,
-          ("?" + nkey),
-          [
-            head(origin),
-            nth(1n, origin),
-            nth(2n, origin),
-            (al_eq(truth, sym("true")) ? sym("false") : sym("true"))
-          ]
-        );
+        return xaAirOptGvnAvPut(av1, ("?" + nkey), [
+          head(origin),
+          nth(1n, origin),
+          nth(2n, origin),
+          (al_eq(truth, sym("true")) ? sym("false") : sym("true"))
+        ]);
       }
     }
   }
@@ -879,9 +949,9 @@ export function xaAirOptGvnInRest(preds: unknown, exitM: unknown, bname: unknown
   } else {
     const state = (exitM.get(head(preds)) ?? null);
     if ((state === null)) {
-      return xaAirOptPmapEmpty();
+      return xaAirOptGvnAvEmpty();
     } else {
-      return xaAirOptGvnInRest(tail(preds), exitM, bname, xaAirOptPmapInter(av, xaAirOptGvnInEdge(state, bname)));
+      return xaAirOptGvnInRest(tail(preds), exitM, bname, xaAirOptGvnAvInter(av, xaAirOptGvnInEdge(state, bname)));
     }
   }
 }
@@ -889,11 +959,11 @@ export function xaAirOptGvnInRest(preds: unknown, exitM: unknown, bname: unknown
 /** Starts handler or loop-entry paths without facts not proven on each incoming edge. */
 export function xaAirOptGvnIn(preds: unknown, exitM: unknown, bname: unknown): unknown {
   if ((!pairp(preds))) {
-    return xaAirOptPmapEmpty();
+    return xaAirOptGvnAvEmpty();
   } else {
     const state = (exitM.get(head(preds)) ?? null);
     if ((state === null)) {
-      return xaAirOptPmapEmpty();
+      return xaAirOptGvnAvEmpty();
     } else {
       const av0 = xaAirOptGvnInEdge(state, bname);
       if ((tail(preds) === null)) {

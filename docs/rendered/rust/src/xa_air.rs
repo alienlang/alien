@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2210,41 +2210,8 @@ pub fn xa_air_v_set_del_dsts(dsts: Val, m: Val) -> Val {
     }
 }
 
-/// Merges keys from the first map into an accumulator map during verifier set union.
-pub fn xa_air_v_set_union_loop(keys: Val, m1: Val, acc: Val) -> Val {
-    if keys.is_none() {
-        acc
-    } else {
-        let k = head(keys);
-        let h = xa_sb_get(k, m1);
-        if h.is_none() {
-            xa_air_v_set_union_loop(tail(keys), m1, acc)
-        } else {
-            xa_air_v_set_union_loop(tail(keys), m1, xa_sb_put(k, tail(h), acc))
-        }
-    }
-}
-
-/// Inserts only keys absent from the accumulator map so first-map values win on union.
-pub fn xa_air_v_set_union_missing_loop(keys: Val, m2: Val, acc: Val) -> Val {
-    if keys.is_none() {
-        acc
-    } else {
-        let k = head(keys);
-        if al_truthy(&(xa_sb_has_p(k, acc))) {
-            xa_air_v_set_union_missing_loop(tail(keys), m2, acc)
-        } else {
-            let h = xa_sb_get(k, m2);
-            if h.is_none() {
-                xa_air_v_set_union_missing_loop(tail(keys), m2, acc)
-            } else {
-                xa_air_v_set_union_missing_loop(tail(keys), m2, xa_sb_put(k, tail(h), acc))
-            }
-        }
-    }
-}
-
-/// Computes the union of two map-backed verifier sets, scanning the smaller map for speed.
+/// Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
+/// (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
 pub fn xa_air_v_set_union(m1: Val, m2: Val, ordered_keys: Val) -> Val {
     if (m1.is_none() || (m1.len() == 0)) {
         if m2.is_none() {
@@ -2252,13 +2219,18 @@ pub fn xa_air_v_set_union(m1: Val, m2: Val, ordered_keys: Val) -> Val {
         } else {
             m2
         }
-    } else if (m2.is_none() || (m2.len() == 0)) {
+    } else if (m2.is_none() || (m2.len() == 0) || al_eq(m1, m2)) {
         m1
-    } else if (m1.len() <= m2.len()) {
-        xa_air_v_set_union_loop(map_keys(m1), m1, m2)
+    } else if ((m1.len() >= m2.len()) && al_truthy(&(xa_air_v_set_keys_sub_p(m2, m1)))) {
+        m1
     } else {
-        xa_air_v_set_union_missing_loop(map_keys(m2), m2, m1)
+        map_merge(m2, m1)
     }
+}
+
+/// True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+pub fn xa_air_v_set_keys_sub_p(m1: Val, m2: Val) -> Val {
+    (al_eq(m1, m2) || ((map_merge(m2, m1)).len() == m2.len()))
 }
 
 /// Retains keys present in both maps while keeping values from the first map.
@@ -2276,30 +2248,21 @@ pub fn xa_air_v_set_inter_loop(keys: Val, m1: Val, m2: Val, acc: Val) -> Val {
     }
 }
 
-/// Computes the intersection of two map-backed verifier sets by scanning the smaller map.
+/// Computes the intersection of two map-backed verifier sets (values from the first map): `m1` itself when its keys
+/// all lie in `m2`, else a scan of the smaller map's keys.
 pub fn xa_air_v_set_inter(m1: Val, m2: Val, ordered_keys: Val) -> Val {
     if (m1.is_none() || (m1.len() == 0)) {
         HashMap::new()
     } else if (m2.is_none() || (m2.len() == 0)) {
         HashMap::new()
     } else if (m1.len() <= m2.len()) {
-        xa_air_v_set_inter_loop(map_keys(m1), m1, m2, HashMap::new())
+        if al_truthy(&(xa_air_v_set_keys_sub_p(m1, m2))) {
+            m1
+        } else {
+            xa_air_v_set_inter_loop(map_keys(m1), m1, m2, HashMap::new())
+        }
     } else {
         xa_air_v_set_inter_loop(map_keys(m2), m1, m2, HashMap::new())
-    }
-}
-
-/// Checks whether every key present in the first map also exists in the second.
-pub fn xa_air_v_set_subset_loop(keys: Val, m1: Val, m2: Val) -> Val {
-    if keys.is_none() {
-        true
-    } else {
-        let k = head(keys);
-        if (al_truthy(&(xa_sb_has_p(k, m1))) && (!(al_truthy(&(xa_sb_has_p(k, m2)))))) {
-            None
-        } else {
-            xa_air_v_set_subset_loop(tail(keys), m1, m2)
-        }
     }
 }
 
@@ -2312,7 +2275,7 @@ pub fn xa_air_v_set_eq_p(m1: Val, m2: Val, ordered_keys: Val) -> Val {
     } else if (n1 == 0) {
         true
     } else {
-        xa_air_v_set_subset_loop(map_keys(m1), m1, m2)
+        xa_air_v_set_keys_sub_p(m1, m2)
     }
 }
 

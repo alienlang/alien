@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3149,14 +3149,17 @@ func xaGtypQuoteAddHds(val any, subst any, hds any, hn any) any {
 	}
 }
 
-// One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element; returns `(nacc nhasany ndyn)`.
-func xaGtypQuoteJoin1(acc any, hasany any, val any, dyn any) any {
+// Widened, vec-tp-stripped and dereferenced form in which a quoted list element (or the running join) is joined.
+func xaGtypQuoteWd(val any, subst any) any {
+	return xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(val, subst)))
+}
+
+// One incremental join step matching `xa-gtyp-join-list-loop` for a quoted proper list element already widened to
+// `d2` (xa-gtyp-quote-wd); `acc` is never `"__het__"` here. Returns `(nacc nhasany ndyn)`.
+func xaGtypQuoteJoin1(acc any, hasany any, d2 any, dyn any) any {
 	subst := alHead(dyn)
-	d2 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(val, subst)))
 	if alEq(acc, alSym("init")) {
 		return []any{d2, (d2 == nil), dyn}
-	} else if alEqual(acc, "__het__") {
-		return []any{"__het__", hasany, dyn}
 	} else if alEqual(d2, "__err__") {
 		return []any{acc, hasany, dyn}
 	} else if alEqual(acc, "__err__") {
@@ -3166,7 +3169,7 @@ func xaGtypQuoteJoin1(acc any, hasany any, val any, dyn any) any {
 	} else if (acc == nil) {
 		return []any{d2, true, dyn}
 	} else {
-		d1 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(acc, subst)))
+		d1 := xaGtypQuoteWd(acc, subst)
 		if (alEqual(d1, "nil") && alEqual(d2, "nil")) {
 			return []any{"nil", hasany, dyn}
 		} else if alEqual(d1, "nil") {
@@ -3235,7 +3238,11 @@ func xaGtypQuoteEval(qv any, kstk any, dyn any) any {
 			if (!(alEq(flat, alSym("fallback")))) {
 				return xaGtypQuoteCont(flat, kstk, dyn)
 			} else if alTruthy(xaProperListP(qv)) {
-				return xaGtypQuoteEval(alHead(qv), alCons([]any{3, alSym("init"), nil, nil, 0, alTail(qv)}, kstk), dyn)
+				return xaGtypQuoteEval(
+					alHead(qv),
+					alCons([]any{3, alSym("init"), nil, nil, 0, alTail(qv), nil}, kstk),
+					dyn,
+				)
 			} else {
 				return xaGtypQuoteEval(alHead(qv), alCons([]any{1, alTail(qv)}, kstk), dyn)
 			}
@@ -3277,6 +3284,125 @@ func xaGtypQuoteCloseHds(xs any, subst any) any {
 	}
 }
 
+// Next step after a quoted list element left the running join `acc` unchanged: finish the list type or evaluate the
+// next element. `nrm` is `(subst)` once `acc` is known to be its own xa-gtyp-quote-wd form under that substitution.
+func xaGtypQuoteElemNext(acc any, hasany any, nhds any, nhn any, todo any, rem any, dyn any, nrm any) any {
+	if (todo == nil) {
+		return xaGtypQuoteCont(
+			func() any {
+				if alEqual(acc, "__err__") {
+					return []any{"g", "list", []any{[]any{"uv", alTail(dyn)}}}
+				} else if (alTruthy(hasany) || (acc == nil)) {
+					return "list"
+				} else {
+					return []any{"g", "list", []any{acc}}
+				}
+			}(),
+			rem,
+			func() any { if alEqual(acc, "__err__") { return alCons(alHead(dyn), (alTail(dyn) + 1)) }; return dyn }(),
+		)
+	} else {
+		return xaGtypQuoteEval(
+			alHead(todo),
+			alCons([]any{3, acc, hasany, nhds, nhn, alTail(todo), nrm}, rem),
+			dyn,
+		)
+	}
+}
+
+// Joins one quoted proper-list element `val` into frame `fr` = `(3 acc hasany hds hn todo nrm)`. An element whose
+// type already equals `acc`, or whose widened type does while `acc` is its own widened form (checked once per
+// substitution), keeps `acc` without a join; `"__het__"` skips widening the element.
+func xaGtypQuoteContElem(fr any, rem any, val any, dyn any) any {
+	acc := nth(1, fr)
+	hasany := nth(2, fr)
+	hds := nth(3, fr)
+	hn := nth(4, fr)
+	todo := nth(5, fr)
+	nrm := nth(6, fr)
+	wasHet := alEqual(acc, "__het__")
+	sval := func() any { if (alEq(acc, alSym("init")) || alTruthy(wasHet) || (val == nil)) { return nil }; return xaGtypStripVecTp(val) }()
+	if ((!(sval == nil)) && alEqual(sval, acc)) {
+		hr := func() any { if (alEq(hds, alSym("bad")) || alTruthy(xaGtypOrMemberP(val, hds))) { return alCons(hds, hn) }; return xaGtypQuoteAddHdsRaw(val, alHead(dyn), hds, hn) }()
+		return xaGtypQuoteElemNext(acc, hasany, alHead(hr), alTail(hr), todo, rem, dyn, nrm)
+	} else {
+		subst := alHead(dyn)
+		d2 := func() any { if alTruthy(wasHet) { return nil }; return xaGtypQuoteWd(val, subst) }()
+		if ((!alTruthy(wasHet)) &&
+			(!(alEq(acc, alSym("init")))) &&
+			(!(acc == nil)) &&
+			(!(alEqual(acc, "__err__"))) &&
+			alEqual(d2, acc) &&
+			((pairp(nrm) && alEq(alHead(nrm), subst)) || alEqual(xaGtypQuoteWd(acc, subst), acc))) {
+			hr := xaGtypQuoteAddHdsRaw(val, subst, hds, hn)
+			return xaGtypQuoteElemNext(acc, hasany, alHead(hr), alTail(hr), todo, rem, dyn, []any{subst})
+		} else {
+			return xaGtypQuoteJoinElem(
+				acc,
+				hasany,
+				hds,
+				hn,
+				todo,
+				rem,
+				val,
+				dyn,
+				func() any { if alTruthy(wasHet) { return []any{"__het__", hasany, dyn} }; return xaGtypQuoteJoin1(acc, hasany, d2, dyn) }(),
+			)
+		}
+	}
+}
+
+// Slow path of xa-gtyp-quote-cont-elem: folds the join result `jr` of one element into the distinct-type tracking
+// and finishes the list type or evaluates the next element.
+func xaGtypQuoteJoinElem(acc any, hasany any, hds any, hn any, todo any, rem any, val any, dyn any, jr any) any {
+	wasHet := alEqual(acc, "__het__")
+	nacc := nth(0, jr)
+	nhasany := nth(1, jr)
+	dyn1 := nth(2, jr)
+	hr := func() any {
+		if alEqual(nacc, "__het__") {
+			h0 := func() any {
+				if (alTruthy(wasHet) ||
+					alEq(hds, alSym("bad")) ||
+					alTruthy(xaGtypQuoteCloseHds(hds, alHead(dyn1)))) {
+					return hds
+				} else {
+					return alSym("bad")
+				}
+			}()
+			return xaGtypQuoteAddHds(val, alHead(dyn1), h0, hn)
+		} else {
+			return xaGtypQuoteAddHdsRaw(val, alHead(dyn1), hds, hn)
+		}
+	}()
+	nhds := alHead(hr)
+	nhn := alTail(hr)
+	if (alEqual(nacc, "__het__") && alEq(nhds, alSym("bad"))) {
+		return xaGtypQuoteCont([]any{"h", "list"}, rem, dyn1)
+	} else if (todo == nil) {
+		if alEqual(nacc, "__het__") {
+			return xaGtypQuoteCont([]any{"h", "list", reverse(nhds)}, rem, dyn1)
+		} else if alEqual(nacc, "__err__") {
+			gid := alTail(dyn1)
+			return xaGtypQuoteCont(
+				[]any{"g", "list", []any{[]any{"uv", gid}}},
+				rem,
+				alCons(alHead(dyn1), (gid + 1)),
+			)
+		} else if (alTruthy(nhasany) || (nacc == nil)) {
+			return xaGtypQuoteCont("list", rem, dyn1)
+		} else {
+			return xaGtypQuoteCont([]any{"g", "list", []any{nacc}}, rem, dyn1)
+		}
+	} else {
+		return xaGtypQuoteEval(
+			alHead(todo),
+			alCons([]any{3, nacc, nhasany, nhds, nhn, alTail(todo), nil}, rem),
+			dyn1,
+		)
+	}
+}
+
 // Continuation step for `xa-gtyp-quote-eval` joining quoted list/vector elements and assembling pair types.
 func xaGtypQuoteCont(val any, kstk any, dyn any) any {
 	if (kstk == nil) {
@@ -3286,82 +3412,7 @@ func xaGtypQuoteCont(val any, kstk any, dyn any) any {
 		rem := alTail(kstk)
 		kind := alHead(fr)
 		if alEqual(kind, 3) {
-			acc := nth(1, fr)
-			hasany := nth(2, fr)
-			hds := nth(3, fr)
-			hn := nth(4, fr)
-			todo := nth(5, fr)
-			sval := func() any { if (alEq(acc, alSym("init")) || alEqual(acc, "__het__") || (val == nil)) { return nil }; return xaGtypStripVecTp(val) }()
-			if ((!(sval == nil)) && alEqual(sval, acc)) {
-				hr := func() any { if (alEq(hds, alSym("bad")) || alTruthy(xaGtypOrMemberP(val, hds))) { return alCons(hds, hn) }; return xaGtypQuoteAddHdsRaw(val, alHead(dyn), hds, hn) }()
-				nhds := alHead(hr)
-				nhn := alTail(hr)
-				if (todo == nil) {
-					return xaGtypQuoteCont(
-						func() any {
-							if alEqual(acc, "__err__") {
-								return []any{"g", "list", []any{[]any{"uv", alTail(dyn)}}}
-							} else if (alTruthy(hasany) || (acc == nil)) {
-								return "list"
-							} else {
-								return []any{"g", "list", []any{acc}}
-							}
-						}(),
-						rem,
-						func() any { if alEqual(acc, "__err__") { return alCons(alHead(dyn), (alTail(dyn) + 1)) }; return dyn }(),
-					)
-				} else {
-					return xaGtypQuoteEval(alHead(todo), alCons([]any{3, acc, hasany, nhds, nhn, alTail(todo)}, rem), dyn)
-				}
-			} else {
-				wasHet := alEqual(acc, "__het__")
-				jr := xaGtypQuoteJoin1(acc, hasany, val, dyn)
-				nacc := nth(0, jr)
-				nhasany := nth(1, jr)
-				dyn1 := nth(2, jr)
-				hr := func() any {
-					if alEqual(nacc, "__het__") {
-						h0 := func() any {
-							if (alTruthy(wasHet) ||
-								alEq(hds, alSym("bad")) ||
-								alTruthy(xaGtypQuoteCloseHds(hds, alHead(dyn1)))) {
-								return hds
-							} else {
-								return alSym("bad")
-							}
-						}()
-						return xaGtypQuoteAddHds(val, alHead(dyn1), h0, hn)
-					} else {
-						return xaGtypQuoteAddHdsRaw(val, alHead(dyn1), hds, hn)
-					}
-				}()
-				nhds := alHead(hr)
-				nhn := alTail(hr)
-				if (alEqual(nacc, "__het__") && alEq(nhds, alSym("bad"))) {
-					return xaGtypQuoteCont([]any{"h", "list"}, rem, dyn1)
-				} else if (todo == nil) {
-					if alEqual(nacc, "__het__") {
-						return xaGtypQuoteCont([]any{"h", "list", reverse(nhds)}, rem, dyn1)
-					} else if alEqual(nacc, "__err__") {
-						gid := alTail(dyn1)
-						return xaGtypQuoteCont(
-							[]any{"g", "list", []any{[]any{"uv", gid}}},
-							rem,
-							alCons(alHead(dyn1), (gid + 1)),
-						)
-					} else if (alTruthy(nhasany) || (nacc == nil)) {
-						return xaGtypQuoteCont("list", rem, dyn1)
-					} else {
-						return xaGtypQuoteCont([]any{"g", "list", []any{nacc}}, rem, dyn1)
-					}
-				} else {
-					return xaGtypQuoteEval(
-						alHead(todo),
-						alCons([]any{3, nacc, nhasany, nhds, nhn, alTail(todo)}, rem),
-						dyn1,
-					)
-				}
-			}
+			return xaGtypQuoteContElem(fr, rem, val, dyn)
 		} else if alEqual(kind, 0) {
 			ctor := nth(1, fr)
 			ndone := alCons(val, nth(2, fr))

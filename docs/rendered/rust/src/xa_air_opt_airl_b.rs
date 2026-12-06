@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 198 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -620,11 +620,85 @@ pub fn xa_air_opt_gvn_filter_keys(keys: Val, src: Val, acc: Val) -> Val {
 /// survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
 /// Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
 pub fn xa_air_opt_gvn_filter_pure(pm: Val) -> Val {
-    let m = pm[0];
-    if (m.len() == 0) {
+    if (pm[0].len() == 0) {
         pm
     } else {
+        xa_air_opt_gvn_av_of(xa_air_opt_gvn_av_safe(pm))
+    }
+}
+
+/// GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
+/// (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
+pub fn xa_air_opt_gvn_av_of(spm: Val) -> Val {
+    vec![spm[0], spm[1], spm[2], spm]
+}
+
+/// The empty GVN availability state.
+pub fn xa_air_opt_gvn_av_empty() -> Val {
+    xa_air_opt_gvn_av_of(xa_air_opt_pmap_empty())
+}
+
+/// True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
+pub fn xa_air_opt_gvn_safe_p(key: Val, ent: Val) -> Val {
+    if (!ent.is_none()) {
+        if (!al_truthy(&(xa_air_opt_gvn_key_mem_p(key)))) {
+            xa_air_opt_gvn_entry_safe_across_call_p(ent)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
+pub fn xa_air_opt_gvn_av_safe(av: Val) -> Val {
+    let m = av[0];
+    if (av.len() > 3) {
+        av[3]
+    } else if (m.len() == 0) {
+        av
+    } else {
         xa_air_opt_gvn_filter_keys(map_keys(m), m, xa_air_opt_pmap_empty())
+    }
+}
+
+/// Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
+pub fn xa_air_opt_gvn_av_add(av: Val, key: Val, ent: Val) -> Val {
+    let f = xa_air_opt_pmap_add(av, key, ent);
+    let s = xa_air_opt_gvn_av_safe(av);
+    vec![
+        f[0],
+        f[1],
+        f[2],
+        (if (!(al_truthy(&(xa_air_opt_gvn_safe_p(key, ent))))) { s } else { (if al_eq(s[0], av[0]) { f } else { xa_air_opt_pmap_add(s, key, ent) }) })
+    ]
+}
+
+/// Inserts an entry into a GVN state only when its key is absent.
+pub fn xa_air_opt_gvn_av_put(av: Val, key: Val, ent: Val) -> Val {
+    if av[0].contains_key(key) {
+        av
+    } else {
+        xa_air_opt_gvn_av_add(av, key, ent)
+    }
+}
+
+/// Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
+/// subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+pub fn xa_air_opt_gvn_av_inter(a1: Val, a2: Val) -> Val {
+    let f = xa_air_opt_pmap_inter(a1, a2);
+    if al_eq(f, a1) {
+        a1
+    } else if (f[2] == 0) {
+        xa_air_opt_gvn_av_empty()
+    } else {
+        vec![
+            f[0],
+            f[1],
+            f[2],
+            xa_air_opt_pmap_inter(xa_air_opt_gvn_av_safe(a1), xa_air_opt_gvn_av_safe(a2))
+        ]
     }
 }
 
@@ -745,7 +819,11 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, subst: Val, te
                 xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, map_put(subst, name, vec![sym("var"), head(hit)]), tests, (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) }), true, hi, valtbl)
             } else {
                 let nacc = (if al_truthy(&(chg)) { cons(ins, acc) } else { (if al_truthy(&(sub_chg)) { cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) } else { None }) });
-                xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, (if hit.is_none() { xa_air_opt_pmap_add(av, key, xa_air_opt_gvn_def(dst, facts)) } else { av }), subst, (if al_truthy(&(pred)) { map_put(tests, name, key) } else { tests }), nacc, sub_chg, hi, valtbl)
+                xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, if hit.is_none() {
+                    xa_air_opt_gvn_av_add(av, key, xa_air_opt_gvn_def(dst, facts))
+                } else {
+                    av
+                }, subst, (if al_truthy(&(pred)) { map_put(tests, name, key) } else { tests }), nacc, sub_chg, hi, valtbl)
             }
         }
     }
@@ -764,23 +842,19 @@ pub fn xa_air_opt_gvn_in_edge(state: Val, bname: Val) -> Val {
             av
         } else {
             let def = av[0].get(key);
-            let av1 = xa_air_opt_pmap_put(av, concat("?", key), vec![head(def), nth(1, def), nth(2, def), truth]);
+            let av1 = xa_air_opt_gvn_av_put(av, concat("?", key), vec![head(def), nth(1, def), nth(2, def), truth]);
             let nkey = xa_air_opt_gvn_neg_key(key);
             if nkey.is_none() {
                 av1
             } else {
                 let ndef = av[0].get(nkey);
                 let origin = (if ndef.is_none() { def } else { ndef });
-                xa_air_opt_pmap_put(
-                    av1,
-                    concat("?", nkey),
-                    vec![
-                        head(origin),
-                        nth(1, origin),
-                        nth(2, origin),
-                        (if al_eq(truth, sym("true")) { sym("false") } else { sym("true") })
-                    ]
-                )
+                xa_air_opt_gvn_av_put(av1, concat("?", nkey), vec![
+                    head(origin),
+                    nth(1, origin),
+                    nth(2, origin),
+                    (if al_eq(truth, sym("true")) { sym("false") } else { sym("true") })
+                ])
             }
         }
     }
@@ -794,9 +868,9 @@ pub fn xa_air_opt_gvn_in_rest(preds: Val, exit_m: Val, bname: Val, av: Val) -> V
     } else {
         let state = exit_m.get(head(preds));
         if state.is_none() {
-            xa_air_opt_pmap_empty()
+            xa_air_opt_gvn_av_empty()
         } else {
-            xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_pmap_inter(av, xa_air_opt_gvn_in_edge(state, bname)))
+            xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_gvn_av_inter(av, xa_air_opt_gvn_in_edge(state, bname)))
         }
     }
 }
@@ -804,11 +878,11 @@ pub fn xa_air_opt_gvn_in_rest(preds: Val, exit_m: Val, bname: Val, av: Val) -> V
 /// Starts handler or loop-entry paths without facts not proven on each incoming edge.
 pub fn xa_air_opt_gvn_in(preds: Val, exit_m: Val, bname: Val) -> Val {
     if (!pairp(preds)) {
-        xa_air_opt_pmap_empty()
+        xa_air_opt_gvn_av_empty()
     } else {
         let state = exit_m.get(head(preds));
         if state.is_none() {
-            xa_air_opt_pmap_empty()
+            xa_air_opt_gvn_av_empty()
         } else {
             let av0 = xa_air_opt_gvn_in_edge(state, bname);
             if tail(preds).is_none() {
