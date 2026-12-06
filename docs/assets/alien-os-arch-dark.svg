@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 444" width="820" height="444" role="img" aria-label="AlienOS Three-Layer Capability-Actor Microkernel Architecture">
+  <title>AlienOS Three-Layer Capability-Actor Microkernel Architecture</title>
+  <desc>Architecture diagram showing Layer 2 Verified-MIR SIPs, Layer 1 Hardware-Isolated MMU and IOMMU ACR Actor Domains, Layer 0 Bare-Metal Typed Alien-S Microkernel, plus the Verification TCB and Wasm32 Interactive Kernel runtime.</desc>
+  <defs>
+    <linearGradient id="alien-os-arch-dark-chip-outer" x1="64" y1="16" x2="64" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="alien-os-arch-dark-chip-inner" x1="64" y1="40" x2="64" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99f6e4"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <style>
+    text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Outer card frame -->
+  <rect x="0.5" y="0.5" width="819" height="443" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Mini AlienOS emblem in header -->
+  <g transform="translate(20, 14) scale(0.32)">
+    <path d="M 56 28 L 40 28 C 33 28 28 33 28 40 L 28 88 C 28 95 33 100 40 100 L 56 100" fill="none" stroke="url(#alien-os-arch-dark-chip-outer)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 72 28 L 88 28 C 95 28 100 33 100 40 L 100 88 C 100 95 95 100 88 100 L 72 100" fill="none" stroke="url(#alien-os-arch-dark-chip-outer)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 16 46 L 23 46 M 16 64 L 23 64 M 16 82 L 23 82" fill="none" stroke="url(#alien-os-arch-dark-chip-outer)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 112 46 L 105 46 M 112 64 L 105 64 M 112 82 L 105 82" fill="none" stroke="url(#alien-os-arch-dark-chip-outer)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 42 16 L 42 23 M 86 16 L 86 23" fill="none" stroke="url(#alien-os-arch-dark-chip-outer)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 42 112 L 42 105 M 86 112 L 86 105" fill="none" stroke="url(#alien-os-arch-dark-chip-outer)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 58 40 L 47 40 C 43 40 40 43 40 47 L 40 81 C 40 85 43 88 47 88 L 58 88" fill="none" stroke="url(#alien-os-arch-dark-chip-inner)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 70 40 L 81 40 C 85 40 88 43 88 47 L 88 81 C 88 85 85 88 81 88 L 70 88" fill="none" stroke="url(#alien-os-arch-dark-chip-inner)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="64" cy="64" r="10" fill="none" stroke="#2dd4bf" stroke-width="4.6"/>
+    <path d="M 64 63.5 L 64 64.5" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round"/>
+  </g>
+
+  <!-- Header text -->
+  <text x="70" y="32" font-size="16" font-weight="700" fill="#f0f6fc">AlienOS (AOS): Three-Layer Capability-Actor Microkernel</text>
+  <text x="70" y="50" font-size="11.2" fill="#8b949e">Full-stack Alien toolchain (AIR-H -&gt; AIR-L -&gt; x86-64 / AArch64 / Wasm32) · Zero external runtime or libc</text>
+  <line x1="22" y1="64" x2="798" y2="64" stroke="#21262d" stroke-width="1"/>
+
+  <!-- LEFT MAIN STACK (x=22..578, width=556) -->
+
+  <!-- Layer 2: Verified-MIR SIPs -->
+  <rect x="22" y="78" width="556" height="84" rx="8" fill="#161b22" stroke="#484f58" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <rect x="34" y="90" width="66" height="20" rx="4" fill="#21262d"/>
+  <text x="67" y="103.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#c9d1d9">LAYER 2</text>
+  <text x="110" y="104" font-size="12.5" font-weight="700" fill="#f0f6fc">Verified-MIR Software-Isolated Processes (Optional)</text>
+  <text x="34" y="124" font-size="10.4" fill="#8b949e">Gated on closed alien-ir-verify TCB + sound --strict-types &amp; static effects</text>
+  <rect x="34" y="133" width="210" height="20" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <text x="139" y="146.5" text-anchor="middle" font-size="10" class="mono" fill="#e6edf3">linear !T channel handoff</text>
+  <rect x="252" y="133" width="166" height="20" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <text x="335" y="146.5" text-anchor="middle" font-size="10" class="mono" fill="#e6edf3">no TLB shootdown</text>
+  <rect x="426" y="133" width="140" height="20" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <text x="496" y="146.5" text-anchor="middle" font-size="10" class="mono" fill="#e6edf3">shared trust domain</text>
+
+  <!-- Connector arrow L2 <-> L1 -->
+  <line x1="46" y1="162" x2="46" y2="180" stroke="#2dd4bf" stroke-width="1.8"/>
+  <polygon points="46,182 41.5,174 50.5,174" fill="#2dd4bf"/>
+  <text x="60" y="175" font-size="9.6" fill="#8b949e">Optional fast-path inside verified domains (in-AS linear !T channel)</text>
+
+  <!-- Layer 1: Hardware-Isolated Actor Domains -->
+  <rect x="22" y="184" width="556" height="114" rx="8" fill="#0a2224" stroke="#14b8a6" stroke-width="1.8"/>
+  <rect x="34" y="196" width="66" height="20" rx="4" fill="#113a3c"/>
+  <text x="67" y="209.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#5eead4">LAYER 1</text>
+  <text x="110" y="210" font-size="12.5" font-weight="700" fill="#f0f6fc">Hardware-Isolated Domains (MMU + IOMMU) Running ACR Actors</text>
+  <text x="34" y="229" font-size="10.4" fill="#8b949e">1 hardware address space per domain · Per-actor isolated heaps &amp; supervision trees</text>
+
+  <!-- 4 domain boxes inside Layer 1 -->
+  <rect x="34" y="240" width="126" height="46" rx="6" fill="#0d1117" stroke="#14b8a6" stroke-width="1"/>
+  <text x="97" y="258" text-anchor="middle" font-size="10.8" font-weight="700" fill="#f0f6fc">Init &amp; Supervisor</text>
+  <text x="97" y="274" text-anchor="middle" font-size="9.5" class="mono" fill="#8b949e">cap mint / restart</text>
+
+  <rect x="169" y="240" width="126" height="46" rx="6" fill="#0d1117" stroke="#14b8a6" stroke-width="1"/>
+  <text x="232" y="258" text-anchor="middle" font-size="10.8" font-weight="700" fill="#f0f6fc">Drivers (IOMMU)</text>
+  <text x="232" y="274" text-anchor="middle" font-size="9.5" class="mono" fill="#8b949e">UART · Timer · Net</text>
+
+  <rect x="304" y="240" width="126" height="46" rx="6" fill="#0d1117" stroke="#14b8a6" stroke-width="1"/>
+  <text x="367" y="258" text-anchor="middle" font-size="10.8" font-weight="700" fill="#f0f6fc">Storage &amp; DB</text>
+  <text x="367" y="274" text-anchor="middle" font-size="9.5" class="mono" fill="#8b949e">RamFS · AlienDB</text>
+
+  <rect x="439" y="240" width="127" height="46" rx="6" fill="#0d1117" stroke="#14b8a6" stroke-width="1"/>
+  <text x="502.5" y="258" text-anchor="middle" font-size="10.8" font-weight="700" fill="#f0f6fc">Shell, Web &amp; UI</text>
+  <text x="502.5" y="274" text-anchor="middle" font-size="9.5" class="mono" fill="#8b949e">exp.os · exp.mobile</text>
+
+  <!-- Connector arrow L1 <-> L0 -->
+  <line x1="46" y1="298" x2="46" y2="318" stroke="#2dd4bf" stroke-width="1.8"/>
+  <polygon points="46,320 41.5,312 50.5,312" fill="#2dd4bf"/>
+  <polygon points="46,298 41.5,306 50.5,306" fill="#2dd4bf"/>
+  <text x="60" y="313" font-size="9.6" font-weight="600" fill="#5eead4">AlienOS PAL (~15 syscalls) · Layer-0 IPC rings · Zero-copy !u8-vec / !dma-buf</text>
+
+  <!-- Layer 0: Bare-Metal Alien-S Microkernel -->
+  <rect x="22" y="322" width="556" height="90" rx="8" fill="#0f3d3b" stroke="#2dd4bf" stroke-width="1.8"/>
+  <rect x="34" y="334" width="66" height="20" rx="4" fill="#082827"/>
+  <text x="67" y="347.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#5eead4">LAYER 0</text>
+  <text x="110" y="348" font-size="12.5" font-weight="700" fill="#f0fdfa">Bare-Metal Typed Alien-S Microkernel (Zero GC, noguard AIR-L)</text>
+  <text x="34" y="368" font-size="10.4" fill="#99f6e4">Unboxed 64-bit scalars · Zero implicit allocation · Static bounds-check elimination</text>
+  <rect x="34" y="378" width="124" height="22" rx="4" fill="#082827"/>
+  <text x="96" y="392.5" text-anchor="middle" font-size="9.8" class="mono" fill="#5eead4">Frame Allocator</text>
+  <rect x="166" y="378" width="124" height="22" rx="4" fill="#082827"/>
+  <text x="228" y="392.5" text-anchor="middle" font-size="9.8" class="mono" fill="#5eead4">MMU / IOMMU</text>
+  <rect x="298" y="378" width="130" height="22" rx="4" fill="#082827"/>
+  <text x="363" y="392.5" text-anchor="middle" font-size="9.8" class="mono" fill="#5eead4">IRQ / Timer / IPC</text>
+  <rect x="436" y="378" width="130" height="22" rx="4" fill="#082827"/>
+  <text x="501" y="392.5" text-anchor="middle" font-size="9.8" class="mono" fill="#5eead4">Cap Table / TCB</text>
+
+  <!-- RIGHT VERTICAL COLUMN (x=594..798, width=204) -->
+
+  <!-- Panel A: Verification & Security TCB -->
+  <rect x="594" y="78" width="204" height="162" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="608" y="100" font-size="12" font-weight="700" fill="#f0f6fc">Verification &amp; Safety</text>
+  <line x1="608" y1="109" x2="784" y2="109" stroke="#21262d" stroke-width="1"/>
+  <text x="608" y="128" font-size="10.8" font-weight="700" fill="#5eead4">alien-ir-verify (MIR)</text>
+  <text x="608" y="143" font-size="9.2" fill="#8b949e">xjtbl bounds + call.rt allowlist</text>
+  <text x="608" y="165" font-size="10.8" font-weight="700" fill="#5eead4">Static Caps &amp; Linear !T</text>
+  <text x="608" y="180" font-size="9.2" fill="#8b949e">!io / !ffi &amp; use-after-move</text>
+  <text x="608" y="202" font-size="10.8" font-weight="700" fill="#5eead4">Lean 4 &amp; Native (0 sorry)</text>
+  <text x="608" y="217" font-size="9.2" fill="#8b949e">--verify &amp; --verify-native</text>
+  <text x="608" y="232" font-size="9.5" class="mono" fill="#8b949e">Stage-2 == Stage-3 fixed point</text>
+
+  <!-- Panel B: Zero-Server Wasm32 Interactive Kernel -->
+  <rect x="594" y="252" width="204" height="160" rx="8" fill="#161b22" stroke="#14b8a6" stroke-width="1.4"/>
+  <rect x="608" y="264" width="96" height="18" rx="4" fill="#113a3c"/>
+  <text x="656" y="276.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#5eead4">WASM32-WEB</text>
+  <text x="608" y="299" font-size="12" font-weight="700" fill="#f0f6fc">Zero-Server Browser</text>
+  <text x="608" y="314" font-size="12" font-weight="700" fill="#f0f6fc">Interactive Kernel</text>
+  <text x="608" y="334" font-size="9.8" fill="#8b949e">Same AlienOS kernel compiled</text>
+  <text x="608" y="348" font-size="9.8" fill="#8b949e">via --target wasm32-web</text>
+  <rect x="608" y="360" width="176" height="20" rx="4" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <text x="696" y="373.5" text-anchor="middle" font-size="9.6" class="mono" fill="#e6edf3">x86-64 · AArch64 · Wasm32</text>
+  <text x="608" y="399" font-size="9.5" fill="#8b949e">Runs in browser + Node.js</text>
+
+  <!-- Footer -->
+  <text x="22" y="431" font-size="9.8" fill="#8b949e">AlienOS Architecture · See docs/ALIEN-OS-DESIGN.md for capability tables, Alien-S semantics, and MIR verifier contracts</text>
+</svg>

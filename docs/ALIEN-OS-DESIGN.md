@@ -1,3 +1,11 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-icon.svg">
+    <img src="assets/alien-os-icon.svg" alt="AlienOS icon" width="44">
+  </picture>
+</p>
+
 # AlienOS: Capability-Actor Microkernel Architecture, Typed Alien-S Evolution, MIR Verifier Hardening & Wasm32 Prototype Design
 
 - **Status**: Approved v2.1 (Iterated to unanimous convergence across Opus 5.5, Codex, and Neon 4)
@@ -44,6 +52,14 @@ Building a POSIX-style monolithic kernel in high-level Alien would fight the lan
 ---
 
 ## 2. Three-Layer AlienOS Architecture
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-arch-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-arch.svg">
+    <img src="assets/alien-os-arch.svg" alt="AlienOS Three-Layer Capability-Actor Microkernel Architecture" width="820">
+  </picture>
+</p>
 
 ```text
 +-----------------------------------------------------------------------------+
