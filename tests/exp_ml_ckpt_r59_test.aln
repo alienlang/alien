@@ -11,6 +11,7 @@
 (import exp.ml.ckpt :as ck)
 (import exp.ml.tensor :as ten)
 (import exp.str :as s)
+(import exp.json_scan :as jscan)
 
 ;; Running pass count and failure messages (newest first).
 (struct Tally (n i64) (fails (list str)))
@@ -50,6 +51,10 @@
   (let* ((pad (fxand (fx- 0 (len hdr)) 7))
          (h2 (cat hdr (sub "       " 0 pad))))
     (cat (bytes-u32 (len h2)) (bytes-u32 0) h2)))
+
+;; Builds a safetensors blob with JSON header hdr and trailing payload bytes data.
+(def- mk-raw-st ((hdr str) (data str)) -> str
+  (cat (mk-meta-st hdr) data))
 
 ;; True when tval encodes and decodes back to the exact same element list and shape.
 (def- view-roundtrip? ((tval ten/Tensor)) -> bool
@@ -184,6 +189,97 @@
       (ck "empty transposed f32 roundtrip" (view-roundtrip? (ten/t-transpose empty-2d 0 1)))
       (ck "broadcasted f32 roundtrip" (view-roundtrip? bcast)))))
 
+;; Builds a string containing every JSON escape class plus 2-, 3- and 4-byte UTF-8 sequences.
+(def- all-json-escapes () -> str
+  (cat "a\"b\\c/d" (bytes-byte 8) (bytes-byte 12) (bytes-byte 10) (bytes-byte 13) (bytes-byte 9) (bytes-byte 0)
+       (bytes-byte 1) (bytes-byte 31) (bytes-byte 127) (bytes-byte 195) (bytes-byte 169) (bytes-byte 226)
+       (bytes-byte 130) (bytes-byte 172) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "z"))
+
+;; True when res is a short valid-UTF-8 (err . msg) pair containing needle (length < 2048 bytes).
+(def- bounded-utf8-err? ((res (pair sym any)) (needle str)) -> bool
+  (and (err-has? res needle) (fx< (len (cdr res)) 2048) (jscan/valid-utf8-p (cdr res))))
+
+;; Verifies escaped tensor names and metadata round-trip and re-encode byte-identically (guards escape-table drift).
+(def- escapes-roundtrip? () -> bool
+  (let* ((k (all-json-escapes))
+         (tm (map k (ten/ml-eval-pure (ten/tensor-full '(3) 'u8 7))
+                  (cat k "2") (ten/ml-eval-pure (ten/tensor-full '(2) 'f32 1.5))))
+         (r (ck/safetensors-encode tm (map k k))))
+    (and (eq (car r) 'ok)
+         (let ((d (ck/safetensors-decode (cdr r))))
+           (and (eq (car d) 'ok)
+                (not (null (map-get (car (cdr d)) k)))
+                (not (null (map-get (car (cdr d)) (cat k "2"))))
+                (equal (map-get (cdr (cdr d)) k) k)
+                (let ((r2 (ck/safetensors-encode (car (cdr d)) (cdr (cdr d)))))
+                  (and (eq (car r2) 'ok) (equal (cdr r2) (cdr r)))))))))
+
+;; Checks escape-table roundtrip, UTF-8-safe err-key bounds on encode and decode, and negative-dim rejection.
+(def- t-r63-guards ((tl Tally)) -> Tally
+  (let* ((u2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+         (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (k-u2 (cat "a" (rep u2 600)))
+         (k-u3 (rep u3 400))
+         (k-u4 (cat "a" (rep u4 300)))
+         (dec-nonobj (mk-meta-st (cat "{\"" (rep "a" 67108850) "\":1}")))
+         (dec-missing (mk-meta-st (cat "{\"" (rep "a" 67108840) "\":{}}")))
+         (dec-meta-non-str (mk-meta-st (cat "{\"__metadata__\":{\"" (rep "a" 67108820) "\":1}}")))
+         (dec-bad-dtype (mk-meta-st (cat "{\"w\":{\"dtype\":\"" (rep "X" 67108700) "\",\"shape\":[],\"data_offsets\":[0,0]}}")))
+         (dec-dup-key (mk-meta-st (cat "{\"" (rep "d" 33554400) "\":1,\"" (rep "d" 33554400) "\":2}")))
+         (neg1 (ten/make-tensor 1 2 'u8 '(-5) '(1) 0 (list 'pure-buf (pvec-empty)) (list 'const)))
+         (neg2 (ten/make-tensor 3 4 'u8 '(-2 -3) '(3 1) 0 (list 'pure-buf (pvec-empty)) (list 'const))))
+    (->> tl
+      (ck "all escape classes roundtrip and re-encode byte-identically" (escapes-roundtrip?))
+      (ck "encode bounded err-key on 64 MiB - 100 byte metadata key"
+        (bounded-utf8-err? (ck/safetensors-encode (map) (map (rep "a" 67108764) 5)) "metadata value"))
+      (ck "err-key preserves UTF-8 boundary for 2-byte char at 1024"
+        (bounded-utf8-err? (ck/safetensors-encode (map) (map k-u2 5)) "metadata value"))
+      (ck "err-key preserves UTF-8 boundary for 3-byte char at 1024"
+        (bounded-utf8-err? (ck/safetensors-encode (map) (map k-u3 5)) "metadata value"))
+      (ck "err-key preserves UTF-8 boundary for 4-byte char at 1024"
+        (bounded-utf8-err? (ck/safetensors-encode (map) (map k-u4 5)) "metadata value"))
+      (ck "decode bounded err-key on 64 MiB non-object tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode dec-nonobj) "must be object"))
+      (ck "decode bounded err-key on 64 MiB missing-field tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode dec-missing) "missing required"))
+      (ck "decode bounded err-key on 64 MiB non-string metadata key"
+        (bounded-utf8-err? (ck/safetensors-decode dec-meta-non-str) "must be string"))
+      (ck "decode bounded err-key on 64 MiB unsupported dtype"
+        (bounded-utf8-err? (ck/safetensors-decode dec-bad-dtype) "unsupported dtype"))
+      (ck "decode bounded err-key on 33 MiB duplicate JSON object key"
+        (bounded-utf8-err? (ck/safetensors-decode dec-dup-key) "duplicate object key"))
+      (ck "encode rejects raw tensor with single negative dim"
+        (bounded-utf8-err? (ck/safetensors-encode (map "a" neg1) nil) "negative shape"))
+      (ck "encode rejects raw tensor with two negative dims (positive numel)"
+        (bounded-utf8-err? (ck/safetensors-encode (map "b" neg2) nil) "negative shape")))))
+
+;; Checks bounded UTF-8 error quoting across the remaining 7 decode error sites in validate-tensor-entry.
+(def- t-r65-decode-err-bounds ((tl Tally)) -> Tally
+  (let* ((n (rep "n" 4096))
+         (d-nonstr (mk-raw-st (cat "{\"" n "\":{\"dtype\":1,\"shape\":[],\"data_offsets\":[0,0]}}") ""))
+         (d-unsup (mk-raw-st (cat "{\"" n "\":{\"dtype\":\"Q\",\"shape\":[],\"data_offsets\":[0,0]}}") ""))
+         (d-ovf (mk-raw-st (cat "{\"" n "\":{\"dtype\":\"F64\",\"shape\":[140737488355328],\"data_offsets\":[0,0]}}") ""))
+         (d-shape (mk-raw-st (cat "{\"" n "\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0]}}") "x"))
+         (d-int (mk-raw-st (cat "{\"" n "\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,\"1\"]}}") "x"))
+         (d-oob (mk-raw-st (cat "{\"" n "\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,9]}}") "x"))
+         (d-span (mk-raw-st (cat "{\"" n "\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,1]}}") "x")))
+    (->> tl
+      (ck "decode bounded err-key on non-string dtype tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode d-nonstr) "dtype must be string"))
+      (ck "decode bounded err-key on unsupported dtype tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode d-unsup) "unsupported dtype"))
+      (ck "decode bounded err-key on byte-size overflow tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode d-ovf) "byte size overflow"))
+      (ck "decode bounded err-key on malformed data_offsets shape tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode d-shape) "must be [start, end]"))
+      (ck "decode bounded err-key on non-integer data_offsets tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode d-int) "must be integers"))
+      (ck "decode bounded err-key on out-of-bounds data_offsets tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode d-oob) "out of bounds"))
+      (ck "decode bounded err-key on byte span mismatch tensor name"
+        (bounded-utf8-err? (ck/safetensors-decode d-span) "byte span mismatch")))))
+
 ;; Joins failure labels with semicolons.
 (def- join-fails ((xs (list str))) -> str
   (cond
@@ -197,7 +293,9 @@
               (t-encode-guards)
               (t-half-nan-ids)
               (t-json-strings)
-              (t-noncontig-views))))
+              (t-noncontig-views)
+              (t-r63-guards)
+              (t-r65-decode-err-bounds))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (error (cat "exp_ml_ckpt_r59_test failed: " (join-fails (reverse (tally-fails tl))))))))
