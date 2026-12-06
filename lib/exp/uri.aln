@@ -199,19 +199,35 @@
             (hexadecimal? s (fx+ lo 1) dot) (component? s (fx+ dot 1) hi 4)))
         (and (fx<= (fx- hi lo) 45) (ipv6? s lo hi)))))
 
-  ;; Normalize only changed runs, retaining escapes that represent reserved bytes.
-  (def- normalize-span ((s str) (i i64) (run i64) (fold bool) (parts (list str))) -> str
-    (if (fx= i (len s))
-      (if (null parts) s (bytes-concat (reverse (cons (span s run i) parts))))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 37)
-           (let* ((v (escaped s i (len s))) (end (fx+ i 3))
-                  (text (if (unreserved? v) (bytes-byte (if fold (lower v) v)) (escape-byte v))))
-             (normalize-span s end end fold (cons text (cons (span s run i) parts)))))
-          ((and fold (not (fx= b (lower b))))
-           (normalize-span s (fx+ i 1) (fx+ i 1) fold (cons (bytes-byte (lower b)) (cons (span s run i) parts))))
-          (t (normalize-span s (fx+ i 1) run fold parts))))))
+  ;; Find the first byte that changes under normalization. The common
+  ;; case-sensitive paths need only the runtime's SIMD percent search.
+  (def- normalize-next ((s str) (i i64) (n i64) (fold bool)) -> i64
+    (cond ((not fold) (until s 37 i n))
+          ((fx= i n) n)
+          (t (let ((b (byte s i)))
+               (if (or (fx= b 37) (and (fx>= b 65) (fx<= b 90))) i
+                 (normalize-next s (fx+ i 1) n fold))))))
+
+  ;; Emit an uppercase percent triplet into the existing destination.
+  (def- push-escape ((out !strbuf) (b i64)) -> !strbuf
+    (let* ((digits "0123456789ABCDEF") (x (byte digits (fxshr b 4)))
+           (y (byte digits (fxand b 15))))
+      (strbuf-push-u16! (strbuf-push-byte! out 37) (fxor x (fxshl y 8)))))
+
+  ;; Copy unchanged spans in bulk and emit only the bytes that need canonical spelling.
+  (def- normalize-copy ((s str) (i i64) (n i64) (fold bool) (out !strbuf)) -> str
+    (let* ((b (byte s i)) (pct (fx= b 37)) (v (if pct (escaped s i n) b))
+           (next (fx+ i (if pct 3 1)))
+           ((out !strbuf) (if (and pct (not (unreserved? v))) (push-escape out v)
+                            (strbuf-push-byte! out (if fold (lower v) v))))
+           (j (normalize-next s next n fold))
+           ((out !strbuf) (strbuf-push-slice! out s next j)))
+      (if (fx= j n) (strbuf-to-str out) (normalize-copy s j n fold out))))
+
+  ;; Return the original string when it already has the requested spelling.
+  (def- normalize-span ((s str) (fold bool)) -> str
+    (let* ((n (len s)) (i (normalize-next s 0 n fold)))
+      (if (fx= i n) s (normalize-copy s i n fold (strbuf-push-slice! (strbuf-new n) s 0 i)))))
 
   ;; Find the directory boundary or final DNS label in [lo, i] without a split allocation.
   (def- after-last-in ((s str) (b i64) (lo i64) (i i64)) -> i64
@@ -274,7 +290,7 @@
   ;; Decode every escape before checking for ambiguous numeric host spellings: WHATWG percent-decodes the host and
   ;; maps it through UTS46, so %EF%BC%91 (a fullwidth 1) can become an IPv4 digit.
   (def- host-safe? ((host str)) -> bool
-    (let ((decoded (if (fx< (bytes-find-byte host 0 37) 0) host (or (pct-read host 0 (len host) 0 nil nil) ""))))
+    (let ((decoded (if (fx< (bytes-find-byte host 0 37) 0) host (or (pct-read host 0 (len host) nil) ""))))
       (or (not (numeric-host? decoded))
         (and (equal host decoded) (fx<= (len host) 15) (quad? host 0 (len host) 4)))))
 
@@ -741,7 +757,7 @@
 
   ;; Preserve a missing delimiter while normalizing its optional contents.
   (def- norm-opt ((s (? str)) (fold bool)) -> (? str)
-    (if s (normalize-span s 0 0 fold nil) nil))
+    (if s (normalize-span s fold) nil))
 
   ;; Normalize case and escapes first. Rootless relative paths need a base before removing dots.
   (def (uri-normalize a) ((text a)) -> (res/Result str str)
@@ -749,7 +765,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok u)
        (let* ((scheme (norm-opt (uri-scheme u) t)) (host (norm-opt (uri-host u) t))
-              (norm-path (normalize-span (uri-path u) 0 0 nil nil))
+              (norm-path (normalize-span (uri-path u) nil))
               (path (if (and (null scheme) (null host) (not (string-eq-at norm-path 0 "/")))
                       norm-path (remove-dots norm-path)))
               (port (uri-port u)))
@@ -786,29 +802,52 @@
             (pct-chunks s next end next mode
               (cons (if (and (fx= mode 1) (fx= b 32)) "+" (escape-byte b)) before)))))))
 
+  ;; Write changed components into the already-sized destination, copying literal runs as slices.
+  (def- pct-write ((s str) (i i64) (end i64) (start i64) (mode i64) (out !strbuf)) -> !strbuf
+    (if (fx= i end) (strbuf-push-slice! out s start end)
+      (let* ((b (byte s i)) (k (literal-width s i end b mode)))
+        (if (fx> k 0) (pct-write s (fx+ i k) end start mode out)
+          (let* (((out !strbuf) (strbuf-push-slice! out s start i)) (next (fx+ i 1)))
+            (pct-write s next end next mode
+              (if (and (fx= mode 1) (fx= b 32)) (strbuf-push-byte! out 43) (push-escape out b))))))))
+
   ;; Encode a single byte-string component; never introduce raw URI delimiters or encode NUL.
   (def (uri-encode-component a) ((raw a)) -> (res/Result str str)
     (if (not (stringp raw)) (bad "expected a byte string")
-      (let* ((s (str raw)) (end (len s)) (left (pct-size s 0 end 0 65536)))
+      (let* ((s (str raw)) (end (len s)) (left (pct-size s 0 end 0 65536)) (size (fx- 65536 left)))
         (if (fx< left 0) (bad "invalid component or output exceeds 65536 bytes")
-          (res/Ok (if (fx= (fx- 65536 left) end) s (bytes-concat (reverse (pct-chunks s 0 end 0 0 nil)))))))))
+          (res/Ok (if (fx= size end) s (strbuf-to-str (pct-write s 0 end 0 0 (strbuf-new size)))))))))
 
-  ;; Decode a bounded span, in one pass, preserving literal plus except in form mode.
-  (def- pct-read ((s str) (i i64) (end i64) (start i64) (form bool) (rev (list str))) -> (? str)
-    (if (fx= i end) (if (null rev) (span s start end) (bytes-concat (reverse (cons (span s start end) rev))))
+  ;; Copy ordinary bytes in one span. Switch to an affine builder only when
+  ;; a percent triplet or form plus actually has to be decoded.
+  (def- pct-special ((s str) (i i64) (end i64) (form bool)) -> i64
+    (if (fx= i end) end
       (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 37) (and form (fx= b 43)))
-           (let ((v (if (fx= b 37) (escaped s i end) 32)) (next (fx+ i (if (fx= b 37) 3 1))))
-             (if (fx<= v 0) nil
-               (pct-read s next end next form (cons (bytes-byte v) (cons (span s start i) rev))))))
-          ((or (fx< b 32) (fx= b 127)) nil)
-          (t (pct-read s (fx+ i 1) end start form rev))))))
+        (cond ((or (fx= b 37) (and form (fx= b 43))) i)
+              ((or (fx< b 32) (fx= b 127)) -1)
+              (t (pct-special s (fx+ i 1) end form))))))
+
+  ;; Decode exactly one special byte, then reuse the destination for subsequent runs.
+  (def- pct-copy ((s str) (i i64) (end i64) (form bool) (out !strbuf)) -> (? str)
+    (let* ((pct (fx= (byte s i) 37)) (v (if pct (escaped s i end) 32))
+           (next (fx+ i (if pct 3 1))))
+      (if (fx<= v 0) nil
+        (let ((stop (pct-special s next end form)))
+          (if (fx< stop 0) nil
+            (let (((out !strbuf) (strbuf-push-slice! (strbuf-push-byte! out v) s next stop)))
+              (if (fx= stop end) (strbuf-to-str out) (pct-copy s stop end form out))))))))
+
+  ;; Decode a bounded span, preserving literal plus except in form mode.
+  (def- pct-read ((s str) (start i64) (end i64) (form bool)) -> (? str)
+    (let ((i (pct-special s start end form)))
+      (cond ((fx< i 0) nil)
+            ((fx= i end) (span s start end))
+            (t (pct-copy s i end form (strbuf-push-slice! (strbuf-new (fx- end start)) s start i))))))
 
   ;; Decode percent triplets exactly once and reject raw controls or decoded NUL.
   (def (uri-decode-component a) ((raw a)) -> (res/Result str str)
     (if (and (stringp raw) (fx<= (len raw) 65536))
-      (let ((s (pct-read (str raw) 0 (len raw) 0 nil nil)))
+      (let ((s (pct-read (str raw) 0 (len raw) nil)))
         (if s (res/Ok s) (bad "invalid percent-encoded component")))
       (bad "expected an encoded component of at most 65536 bytes")))
 
@@ -821,8 +860,8 @@
     (if (fx>= i end) (res/Ok (reverse rev))
       (let* ((j (until s 38 i end)) (k (field-equals s i j)))
         (if (fx= i j) (query-read s (fx+ j 1) end form rev)
-          (let ((key (pct-read s i k i form nil))
-                (value (if (fx= k j) (if form "" nil) (pct-read s (fx+ k 1) j (fx+ k 1) form nil))))
+          (let ((key (pct-read s i k form))
+                (value (if (fx= k j) (if form "" nil) (pct-read s (fx+ k 1) j form))))
             (if (or (null key) (and (fx< k j) (null value))) (bad "invalid query escape")
               (query-read s (fx+ j 1) end form (cons (cons key value) rev))))))))
 
@@ -851,21 +890,21 @@
                                         (fx- rest mode))))
                       (query-size (cdr xs) mode remaining 1)))))))))))
 
-  ;; Replay validated pairs; a separator or equals byte is never confused with user data.
-  (def- query-chunks ((xs QueryPairs) (mode i64) (rev (list str)) (first bool)) -> (list str)
-    (if (null xs) rev
+  ;; Replay validated pairs into one destination without a temporary chunk list.
+  (def- query-write ((xs QueryPairs) (mode i64) (out !strbuf) (first bool)) -> !strbuf
+    (if (null xs) out
       (let* ((p (car xs)) (k (car p)) (v (cdr p))
-             (next (pct-chunks k 0 (len k) 0 mode (if first rev (cons "&" rev)))))
-        (query-chunks (cdr xs) mode
-          (cond (v (pct-chunks v 0 (len v) 0 mode (cons "=" next)))
-                ((fx= mode 1) (cons "=" next)) (t next)) nil))))
+             ((out !strbuf) (pct-write k 0 (len k) 0 mode (if first out (strbuf-push-byte! out 38)))))
+        (query-write (cdr xs) mode
+          (cond (v (pct-write v 0 (len v) 0 mode (strbuf-push-byte! out 61)))
+                ((fx= mode 1) (strbuf-push-byte! out 61)) (t out)) nil))))
 
   ;; Encode an ordered pair list, checking its shape and exact byte budget before emitting any output.
   (def (uri-query-encode a m) ((raw a) (mode m)) -> (res/Result str str)
     (if (not (or (eq mode 'form) (eq mode 'rfc3986))) (bad "expected query mode 'form or 'rfc3986")
-      (let ((k (if (eq mode 'form) 1 0)) (xs (vec-ref (vec 0 raw) 1)))
-        (if (fx< (query-size xs k 65536 0) 0) (bad "invalid query pairs or output exceeds 65536 bytes")
-          (res/Ok (bytes-concat (reverse (query-chunks xs k nil t))))))))
+      (let* ((k (if (eq mode 'form) 1 0)) (xs (vec-ref (vec 0 raw) 1)) (left (query-size xs k 65536 0)))
+        (if (fx< left 0) (bad "invalid query pairs or output exceeds 65536 bytes")
+          (res/Ok (strbuf-to-str (query-write xs k (strbuf-new (fx- 65536 left)) t)))))))
 
   ;; Check RFC 3629 sequence width without reading beyond the supplied end.
   (def- utf-width ((s str) (i i64) (end i64) (b i64)) -> i64
@@ -1042,7 +1081,7 @@
   ;; DNS names use ASCII lowercase and validate an already encoded A-label rather than double-encoding it.
   (def- convert-label ((s str) (decode bool)) -> (res/Result str str)
     (if (not (dns-label? s (not decode))) (bad "invalid DNS label")
-      (let* ((text (normalize-span s 0 0 t nil)) (n (len text)))
+      (let* ((text (normalize-span s t)) (n (len text)))
         (cond
           ((and (string-eq-at text 0 "xn--") (fx< (bytes-find-non-ascii text 0) n))
            (bad "non-ASCII DNS label starts with the ACE prefix"))
