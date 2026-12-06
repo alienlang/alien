@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 203 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -365,9 +365,110 @@ function xaAirOptGvnOpP(op, hi) {
     } else {
       return (
         (c0 === 108n)
-          ? ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 103n) ? (al_equal(op, "l.gt") || al_equal(op, "l.ge")) : ((c2 === 108n) ? (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? al_equal(op, "l.ult") : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null))))))))
+          ? al_or(
+            ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 103n) ? (al_equal(op, "l.gt") || al_equal(op, "l.ge")) : ((c2 === 108n) ? (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? al_equal(op, "l.ult") : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null)))))))),
+            () => xaAirOptGvnArithOpP(op)
+          )
           : null
       );
+    }
+  }
+}
+
+/**
+ * Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
+ * GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
+ * computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
+ */
+function xaAirOptGvnArithOpP(op) {
+  const c2 = ((al_len(op) < 4n) ? 0n : al_at(op, 2n));
+  if ((c2 === 97n)) {
+    return (al_equal(op, "l.add") || al_equal(op, "l.and"));
+  } else if ((c2 === 98n)) {
+    return al_equal(op, "l.bitcast");
+  } else if ((c2 === 99n)) {
+    return (al_equal(op, "l.cvt.f64.i64") || al_equal(op, "l.cvt.i64.f64"));
+  } else if ((c2 === 102n)) {
+    return (
+      al_equal(op, "l.fadd") ||
+      (
+        al_equal(op, "l.fmul") ||
+        (
+          al_equal(op, "l.fsub") ||
+          (
+            al_equal(op, "l.fdiv") ||
+            (
+              al_equal(op, "l.fsqrt") ||
+              (
+                al_equal(op, "l.fma") ||
+                (al_equal(op, "l.fmsub") || (al_equal(op, "l.fmin") || al_equal(op, "l.fmax")))
+              )
+            )
+          )
+        )
+      )
+    );
+  } else if ((c2 === 109n)) {
+    return (al_equal(op, "l.mul") || al_equal(op, "l.mulh"));
+  } else if ((c2 === 110n)) {
+    return (al_equal(op, "l.neg") || al_equal(op, "l.not"));
+  } else if ((c2 === 111n)) {
+    return al_equal(op, "l.or");
+  } else if ((c2 === 115n)) {
+    return (
+      al_equal(op, "l.sar") ||
+      (
+        al_equal(op, "l.shl") ||
+        (al_equal(op, "l.shr") || (al_equal(op, "l.sub") || al_equal(op, "l.sext")))
+      )
+    );
+  } else if ((c2 === 116n)) {
+    return al_equal(op, "l.trunc");
+  } else if ((c2 === 117n)) {
+    return al_equal(op, "l.umulh");
+  } else if ((c2 === 120n)) {
+    return al_equal(op, "l.xor");
+  } else if ((c2 === 122n)) {
+    return al_equal(op, "l.zext");
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
+ * `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
+ */
+function xaAirOptGvnArithOpndKey(a) {
+  const tag = xaAirVOpTag(a);
+  const x = xaAirVOpArg1(a);
+  if ((al_eq(tag, sym("var")) && stringp(x))) {
+    return ("v" + al_str(al_len(x)) + ":" + x);
+  } else if ((al_eq(tag, sym("imm-i")) && numberp(x))) {
+    return ("i" + al_str(x) + ";");
+  } else if ((al_eq(tag, sym("imm-f")) && stringp(x))) {
+    return ("f" + x + ";");
+  } else if ((al_eq(tag, sym("imm-type")) && stringp(x))) {
+    return ("t" + x + ";");
+  } else {
+    return null;
+  }
+}
+
+/**
+ * GVN key of an arithmetic op (xa-air-opt-gvn-arith-op-p): `acc` (`#`, the opcode and `|`) followed by every
+ * operand's self-delimiting fragment, so distinct operand lists never share a key; nil when an operand has no
+ * fragment. The `#` prefix marks the entry barrier-sensitive (xa-air-opt-gvn-barrier-safe-key-p) whatever its type.
+ */
+function xaAirOptGvnArithKey(args, acc) {
+  if ((args === null)) {
+    return acc;
+  } else {
+    const k = xaAirOptGvnArithOpndKey(head(args));
+    if ((k === null)) {
+      return null;
+    } else {
+      return xaAirOptGvnArithKey(tail(args), (acc + k));
     }
   }
 }
@@ -407,13 +508,19 @@ function xaAirOptGvnTestKey(op, a, b) {
   }
 }
 
-/** Keys an eligible expression; length-prefix the arbitrary part of a two-name key. */
+/**
+ * Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
+ * (xa-air-opt-gvn-arith-op-p), single-operand ones included, always take their `#` key (xa-air-opt-gvn-arith-key).
+ */
 function xaAirOptGvnKey(op, args, attrs, hi, valtbl) {
   const a = head(args);
   const b = head(tail(args));
   const atag = xaAirVOpTag(a);
   const btag = xaAirVOpTag(b);
-  if ((pairp(args) && (tail(args) === null) && al_eq(atag, sym("var")))) {
+  if ((pairp(args) &&
+    (tail(args) === null) &&
+    al_eq(atag, sym("var")) &&
+    (al_truthy(hi) || (!al_truthy(xaAirOptGvnArithOpP(op)))))) {
     return (op + ":" + xaAirVOpArg1(a));
   } else if ((al_truthy(hi) &&
     al_equal(op, "h.is") &&
@@ -442,7 +549,7 @@ function xaAirOptGvnKey(op, args, attrs, hi, valtbl) {
     } else if (al_equal(k, 248n)) {
       return ("l.and:248:" + xaAirVOpArg1(a));
     } else {
-      return null;
+      return xaAirOptGvnArithKey(args, "#l.and|");
     }
   } else if (((!al_truthy(hi)) && (al_equal(op, "l.eq") || al_equal(op, "l.ne") || al_equal(op, "l.ult")))) {
     return xaAirOptGvnTestKey(op, a, b);
@@ -463,6 +570,8 @@ function xaAirOptGvnKey(op, args, attrs, hi, valtbl) {
       al_truthy(xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(b), valtbl), "immutable"))))) {
     const ty = xaAirVOpArg1(a);
     return (op + (al_eq(btag, sym("var")) ? ":var:" : ":data:") + al_str(xaAirVOpArg1(nth(2n, args))) + ":" + (stringp(ty) ? ty : formatSexp(ty)) + ":" + xaAirVOpArg1(b));
+  } else if (((!al_truthy(hi)) && al_truthy(xaAirOptGvnArithOpP(op)))) {
+    return xaAirOptGvnArithKey(args, ("#" + op + "|"));
   } else {
     return null;
   }
@@ -705,7 +814,7 @@ function xaAirOptGvnFilterKeys(keys, src, acc) {
     const ent = ((h === null) ? null : tail(h));
     const keep = (
       (!(ent === null))
-        ? ((!al_truthy(xaAirOptGvnKeyMemP(k))) ? xaAirOptGvnEntrySafeAcrossCallP(ent) : null)
+        ? (al_truthy(xaAirOptGvnBarrierSafeKeyP(k)) ? xaAirOptGvnEntrySafeAcrossCallP(ent) : null)
         : null
     );
     return xaAirOptGvnFilterKeys(tail(keys), src, (al_truthy(keep) ? xaAirOptPmapPut(acc, k, ent) : acc));
@@ -743,9 +852,25 @@ function xaAirOptGvnAvEmpty() {
 function xaAirOptGvnSafeP(key, ent) {
   return (
     (!(ent === null))
-      ? ((!al_truthy(xaAirOptGvnKeyMemP(key))) ? xaAirOptGvnEntrySafeAcrossCallP(ent) : null)
+      ? (al_truthy(xaAirOptGvnBarrierSafeKeyP(key)) ? xaAirOptGvnEntrySafeAcrossCallP(ent) : null)
       : null
   );
+}
+
+/**
+ * True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
+ * key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
+ */
+function xaAirOptGvnBarrierSafeKeyP(key) {
+  return (
+    al_bool((!al_truthy(xaAirOptGvnKeyMemP(key)))) &&
+    al_bool((!al_truthy(xaAirOptGvnArithKeyP(key))))
+  );
+}
+
+/** True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks. */
+function xaAirOptGvnArithKeyP(key) {
+  return (stringp(key) && (al_bool((al_len(key) > 0n)) && al_bool((al_at(key, 0n) === 35n))));
 }
 
 /** Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3). */
@@ -820,10 +945,15 @@ function xaAirOptGvnSandboxKey(args, attrs) {
   }
 }
 
-/** Reuses an available definition or materializes a predicate whose outcome is known on this path. */
+/**
+ * Reuses an available definition or materializes a predicate whose outcome is known on this path. In a `cold`
+ * block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
+ * stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
+ * rarely runs.
+ */
 // local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
-function xaAirOptGvnInsts(insts, i, n, av, subst, tests, acc, chg, hi, valtbl) {
+function xaAirOptGvnInsts(insts, i, n, av, cold, subst, tests, acc, chg, hi, valtbl) {
   if ((i >= n)) {
     return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), av, subst, tests, chg];
   } else {
@@ -857,7 +987,7 @@ function xaAirOptGvnInsts(insts, i, n, av, subst, tests, acc, chg, hi, valtbl) {
         })()
         : null
     );
-    const key = (
+    const key0 = (
       (al_truthy(one) &&
         ((facts === null) ||
           (!(al_truthy(xaAirOptTagsHasP(facts, "unique")) || al_truthy(xaAirOptTagsHasP(facts, "young"))))) &&
@@ -869,6 +999,7 @@ function xaAirOptGvnInsts(insts, i, n, av, subst, tests, acc, chg, hi, valtbl) {
         )
         : null
     );
+    const key = ((al_truthy(cold) && al_truthy(xaAirOptGvnArithKeyP(key0))) ? null : key0);
     const subChg = (al_truthy(chg) ? chg : al_bool((!(al_eq(orig, ins)))));
     if ((key === null)) {
       const next = (
@@ -877,7 +1008,7 @@ function xaAirOptGvnInsts(insts, i, n, av, subst, tests, acc, chg, hi, valtbl) {
           : av
       );
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, subst, tests, nacc, subChg, hi, valtbl);
+      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl);
     } else {
       const dst = head(dsts);
       const name = xaAirVDstName(dst);
@@ -898,7 +1029,7 @@ function xaAirOptGvnInsts(insts, i, n, av, subst, tests, acc, chg, hi, valtbl) {
         const src = (pairp(ie) ? head(ie) : null);
         const truth = al_eq(known, sym("true"));
         const prefix = (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null));
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, subst, mapPut(tests, name, known), cons(
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, cold, subst, mapPut(tests, name, known), cons(
           (
             al_truthy(hi)
               ? xaAirOptHB1FoldInst(dsts, src, attrs, truth)
@@ -909,10 +1040,10 @@ function xaAirOptGvnInsts(insts, i, n, av, subst, tests, acc, chg, hi, valtbl) {
       } else if ((pairp(hit) &&
         al_truthy(xaAirTypeEqP(xaAirVDstType(dst), nth(1n, hit))) &&
         ((facts === null) || al_equal(facts, nth(2n, hit))))) {
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, mapPut(subst, name, [sym("var"), head(hit)]), tests, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true, hi, valtbl);
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, cold, mapPut(subst, name, [sym("var"), head(hit)]), tests, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true, hi, valtbl);
       } else {
         const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl);
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), cold, subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl);
       }
     }
   }
@@ -1085,7 +1216,7 @@ function xaAirOptGvnRpoOpt(rpo, blocks, predM, exitM, subst, tests, edits, cfgCh
           : (predM.get(b) ?? null)
       );
       const in_ = xaAirOptGvnIn(preds, exitM, bname);
-      const ir = xaAirOptGvnInsts(insts, 0n, ni, in_, subst, tests, null, null, hi, valtbl);
+      const ir = xaAirOptGvnInsts(insts, 0n, ni, in_, ((!al_truthy(hi)) ? xaAirOptTagsHasP(battrs, "cold") : null), subst, tests, null, null, hi, valtbl);
       const av = nth(1n, ir);
       const nsubst = nth(2n, ir);
       const ntests = nth(3n, ir);

@@ -146,16 +146,61 @@
                ((fx= c2 118) (equal op "h.vec.len"))
                (t nil)))
         (and (fx= c0 108)
-             (cond
-               ((fx= c2 97) (equal op "l.and"))
-               ((fx= c2 101) (equal op "l.eq"))
-               ((fx= c2 102) (equal op "l.fix.word"))
-               ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
-               ((fx= c2 108) (or (equal op "l.load.imm") (equal op "l.load")))
-               ((fx= c2 110) (equal op "l.ne"))
-               ((fx= c2 117) (equal op "l.ult"))
-               ((fx= c2 118) (equal op "l.val.bits"))
-               (t nil)))))))
+             (or (cond
+                   ((fx= c2 97) (equal op "l.and"))
+                   ((fx= c2 101) (equal op "l.eq"))
+                   ((fx= c2 102) (equal op "l.fix.word"))
+                   ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
+                   ((fx= c2 108) (or (equal op "l.load.imm") (equal op "l.load")))
+                   ((fx= c2 110) (equal op "l.ne"))
+                   ((fx= c2 117) (equal op "l.ult"))
+                   ((fx= c2 118) (equal op "l.val.bits"))
+                   (t nil))
+                 (xa-air-opt-gvn-arith-op-p op)))))))
+
+;; Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
+;; GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
+;; computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
+(def xa-air-opt-gvn-arith-op-p (op)
+  (let ((c2 (if (fx< (len op) 4) 0 (char-code-at op 2))))
+    (cond
+      ((fx= c2 97) (or (equal op "l.add") (equal op "l.and")))
+      ((fx= c2 98) (equal op "l.bitcast"))
+      ((fx= c2 99) (or (equal op "l.cvt.f64.i64") (equal op "l.cvt.i64.f64")))
+      ((fx= c2 102) (or (equal op "l.fadd") (equal op "l.fmul") (equal op "l.fsub") (equal op "l.fdiv")
+                        (equal op "l.fsqrt") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin")
+                        (equal op "l.fmax")))
+      ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mulh")))
+      ((fx= c2 110) (or (equal op "l.neg") (equal op "l.not")))
+      ((fx= c2 111) (equal op "l.or"))
+      ((fx= c2 115) (or (equal op "l.sar") (equal op "l.shl") (equal op "l.shr") (equal op "l.sub")
+                        (equal op "l.sext")))
+      ((fx= c2 116) (equal op "l.trunc"))
+      ((fx= c2 117) (equal op "l.umulh"))
+      ((fx= c2 120) (equal op "l.xor"))
+      ((fx= c2 122) (equal op "l.zext"))
+      (t nil))))
+
+;; Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
+;; `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
+(def xa-air-opt-gvn-arith-opnd-key (a)
+  (let ((tag (xa-air-v-op-tag a))
+        (x (xa-air-v-op-arg1 a)))
+    (cond
+      ((and (eq tag 'var) (stringp x)) (cat "v" (str (len x)) ":" x))
+      ((and (eq tag 'imm-i) (numberp x)) (cat "i" (str x) ";"))
+      ((and (eq tag 'imm-f) (stringp x)) (cat "f" x ";"))
+      ((and (eq tag 'imm-type) (stringp x)) (cat "t" x ";"))
+      (t nil))))
+
+;; GVN key of an arithmetic op (xa-air-opt-gvn-arith-op-p): `acc` (`#`, the opcode and `|`) followed by every
+;; operand's self-delimiting fragment, so distinct operand lists never share a key; nil when an operand has no
+;; fragment. The `#` prefix marks the entry barrier-sensitive (xa-air-opt-gvn-barrier-safe-key-p) whatever its type.
+(def xa-air-opt-gvn-arith-key (args acc)
+  (if (null args)
+    acc
+    (let ((k (xa-air-opt-gvn-arith-opnd-key (car args))))
+      (if (null k) nil (xa-air-opt-gvn-arith-key (cdr args) (cat acc k))))))
 
 ;; Keys a proven-fixnum AIR-H comparison under canonical `h.fxcmp.<op>:` prefixes.
 (def xa-air-opt-gvn-fxcmp-key (op a b)
@@ -191,14 +236,15 @@
        (cat op ":v" (str (len an)) ":" an (xa-air-v-op-arg1 b))))
     (t nil)))
 
-;; Keys an eligible expression; length-prefix the arbitrary part of a two-name key.
+;; Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
+;; (xa-air-opt-gvn-arith-op-p), single-operand ones included, always take their `#` key (xa-air-opt-gvn-arith-key).
 (def xa-air-opt-gvn-key (op args attrs hi valtbl)
   (let* ((a (car args))
          (b (cadr args))
          (atag (xa-air-v-op-tag a))
          (btag (xa-air-v-op-tag b)))
     (cond
-      ((and (pairp args) (null (cdr args)) (eq atag 'var))
+      ((and (pairp args) (null (cdr args)) (eq atag 'var) (or hi (not (xa-air-opt-gvn-arith-op-p op))))
        (cat op ":" (xa-air-v-op-arg1 a)))
       ((and hi (equal op "h.is") (eq atag 'imm-kind) (eq btag 'var))
        (cat op ":" (xa-air-v-op-arg1 a) ":" (xa-air-v-op-arg1 b)))
@@ -215,7 +261,7 @@
          (cond
            ((equal k 7) (cat "l.and:7:" (xa-air-v-op-arg1 a)))
            ((equal k 248) (cat "l.and:248:" (xa-air-v-op-arg1 a)))
-           (t nil))))
+           (t (xa-air-opt-gvn-arith-key args "#l.and|")))))
       ((and (not hi) (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult")))
        (xa-air-opt-gvn-test-key op a b))
       ((and (not hi) (or (equal op "l.gt") (equal op "l.ge"))
@@ -232,6 +278,7 @@
        (let ((ty (xa-air-v-op-arg1 a)))
          (cat op (if (eq btag 'var) ":var:" ":data:") (str (xa-air-v-op-arg1 (nth 2 args))) ":"
            (if (stringp ty) ty (format-sexp ty)) ":" (xa-air-v-op-arg1 b))))
+      ((and (not hi) (xa-air-opt-gvn-arith-op-p op)) (xa-air-opt-gvn-arith-key args (cat "#" op "|")))
       (t nil))))
 
 ;; Scans for at least two potentially reusable expressions before building predecessor maps.
@@ -374,7 +421,7 @@
            (h (xa-sb-get k src))
            (ent (if (null h) nil (cdr h)))
            (keep (and (not (null ent))
-                      (not (xa-air-opt-gvn-key-mem-p k))
+                      (xa-air-opt-gvn-barrier-safe-key-p k)
                       (xa-air-opt-gvn-entry-safe-across-call-p ent))))
       (xa-air-opt-gvn-filter-keys (cdr keys) src
         (if keep (xa-air-opt-pmap-put acc k ent) acc)))))
@@ -397,7 +444,16 @@
 
 ;; True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
 (def xa-air-opt-gvn-safe-p (key ent)
-  (and (not (null ent)) (not (xa-air-opt-gvn-key-mem-p key)) (xa-air-opt-gvn-entry-safe-across-call-p ent)))
+  (and (not (null ent)) (xa-air-opt-gvn-barrier-safe-key-p key) (xa-air-opt-gvn-entry-safe-across-call-p ent)))
+
+;; True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
+;; key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
+(def xa-air-opt-gvn-barrier-safe-key-p (key)
+  (and (not (xa-air-opt-gvn-key-mem-p key)) (not (xa-air-opt-gvn-arith-key-p key))))
+
+;; True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
+(def xa-air-opt-gvn-arith-key-p (key)
+  (and (stringp key) (fx> (len key) 0) (fx= (char-code-at key 0) 35)))
 
 ;; Barrier-safe pmap of a GVN state (rebuilt by filtering when the state lacks slot 3).
 (def xa-air-opt-gvn-av-safe (av)
@@ -441,8 +497,11 @@
       "l.tc.load:sandbox"
       nil)))
 
-;; Reuses an available definition or materializes a predicate whose outcome is known on this path.
-(def- xa-air-opt-gvn-insts ((insts vec) (i i64) (n i64) av subst tests acc chg hi valtbl)
+;; Reuses an available definition or materializes a predicate whose outcome is known on this path. In a `cold`
+;; block (`cold`) arithmetic entries (`#` keys) are neither reused nor recorded: reusing a hot-path value there would
+;; stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
+;; rarely runs.
+(def- xa-air-opt-gvn-insts ((insts vec) (i i64) (n i64) av cold subst tests acc chg hi valtbl)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) av subst tests chg)
     (let* ((orig (vec-ref insts i))
@@ -470,13 +529,14 @@
            (attrs (if (or one av-nonempty)
                     (let ((ig (if (pairp ie) (cdr ie) nil))) (if (pairp ig) (car ig) nil))
                     nil))
-           (key (if (and one
-                         (or (null facts) (not (or (xa-air-opt-tags-has-p facts "unique")
-                                                  (xa-air-opt-tags-has-p facts "young"))))
-                         (not (xa-air-opt-gvn-special-attrs-p attrs)))
-                  (if sb-load (xa-air-opt-gvn-sandbox-key iargs attrs)
-                    (xa-air-opt-gvn-key op iargs attrs hi valtbl))
-                  nil))
+           (key0 (if (and one
+                          (or (null facts) (not (or (xa-air-opt-tags-has-p facts "unique")
+                                                   (xa-air-opt-tags-has-p facts "young"))))
+                          (not (xa-air-opt-gvn-special-attrs-p attrs)))
+                   (if sb-load (xa-air-opt-gvn-sandbox-key iargs attrs)
+                     (xa-air-opt-gvn-key op iargs attrs hi valtbl))
+                   nil))
+           (key (if (and cold (xa-air-opt-gvn-arith-key-p key0)) nil key0))
            (sub-chg (or chg (not (eq orig ins)))))
       (if (null key)
         (let ((next (if (and av-nonempty (xa-air-opt-gvn-barrier-p op attrs))
@@ -485,7 +545,7 @@
               (nacc (cond (chg (cons ins acc))
                           (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                           (t nil))))
-          (xa-air-opt-gvn-insts insts (fx+ i 1) n next subst tests nacc sub-chg hi valtbl))
+          (xa-air-opt-gvn-insts insts (fx+ i 1) n next cold subst tests nacc sub-chg hi valtbl))
         (let* ((dst (car dsts))
                (name (xa-air-v-dst-name dst))
                (hit (if av-nonempty (get av-m key) nil))
@@ -498,19 +558,20 @@
              (let ((src (if (pairp ie) (car ie) nil))
                    (truth (eq known 'true))
                    (prefix (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
-               (xa-air-opt-gvn-insts insts (fx+ i 1) n av subst (put tests name known)
+               (xa-air-opt-gvn-insts insts (fx+ i 1) n av cold subst (put tests name known)
                  (cons (if hi (xa-air-opt-h-b1-fold-inst dsts src attrs truth)
                               (xa-air-opt-l-b1-fold-inst dsts src attrs truth)) prefix) t hi valtbl)))
             ((and (pairp hit) (xa-air-type-eq-p (xa-air-v-dst-type dst) (nth 1 hit))
                   (or (null facts) (equal facts (nth 2 hit))))
-             (xa-air-opt-gvn-insts insts (fx+ i 1) n av (put subst name (list 'var (car hit)))
+             (xa-air-opt-gvn-insts insts (fx+ i 1) n av cold (put subst name (list 'var (car hit)))
                tests (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t hi valtbl))
             (t
              (let ((nacc (cond (chg (cons ins acc))
                                (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                                (t nil))))
                ;; Availability entries are always non-nil; don't probe the same key twice.
-               (xa-air-opt-gvn-insts insts (fx+ i 1) n (if (null hit) (xa-air-opt-gvn-av-add av key (xa-air-opt-gvn-def dst facts)) av)
+               (xa-air-opt-gvn-insts insts (fx+ i 1) n
+                 (if (null hit) (xa-air-opt-gvn-av-add av key (xa-air-opt-gvn-def dst facts)) av) cold
                  subst (if pred (put tests name key) tests) nacc sub-chg hi valtbl)))))))))
 
 ;; Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
@@ -634,7 +695,8 @@
           (xa-air-opt-gvn-rpo-opt (cdr rpo) blocks pred-m exit-m subst tests ne cfg-chg hi valtbl has-hnd))
         (let* ((preds (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p battrs "handler"))) nil (get pred-m b)))
                (in (xa-air-opt-gvn-in preds exit-m bname))
-               (ir (xa-air-opt-gvn-insts insts 0 ni in subst tests nil nil hi valtbl))
+               (ir (xa-air-opt-gvn-insts insts 0 ni in (and (not hi) (xa-air-opt-tags-has-p battrs "cold")) subst tests
+                     nil nil hi valtbl))
                (av (nth 1 ir))
                (nsubst (nth 2 ir))
                (ntests (nth 3 ir))
