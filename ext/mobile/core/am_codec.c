@@ -307,8 +307,17 @@ void am_pw_begin(AmPw *w, uint8_t *buf, uint32_t cap, bool count_only) {
     w->overflow = cap < AM_AMBP_HDR_SIZE || (!count_only && buf == NULL);
 }
 
-/* Reserves n bytes for one op (or op continuation when is_op == false). */
+/* Reserves n bytes for one op (or op continuation when is_op == false). A buffer writer stops at the
+ * first overflow. A count_only writer keeps measuring past it, so len/ops are the exact FULL_RESET
+ * totals am_reconcile_emit classifies (§3.1 guard 2: an op-count overflow stays AM_ERR_FRAME_LIMIT). */
 static uint8_t *pw_reserve(AmPw *w, uint32_t n, bool is_op) {
+    if (w->count_only) {
+        uint64_t len = (uint64_t)w->len + n;
+        if ((is_op && w->ops >= AM_MAX_PATCH_OPS) || len > w->cap) w->overflow = true;
+        w->len = len > 0xFFFFFFFFU ? 0xFFFFFFFFU : (uint32_t)len;
+        if (is_op && w->ops != 0xFFFFFFFFU) w->ops += 1U;
+        return NULL;
+    }
     if (w->overflow) return NULL;
     if (is_op && w->ops >= AM_MAX_PATCH_OPS) {
         w->overflow = true;
@@ -318,7 +327,7 @@ static uint8_t *pw_reserve(AmPw *w, uint32_t n, bool is_op) {
         w->overflow = true;
         return NULL;
     }
-    uint8_t *p = w->count_only ? NULL : (w->buf + w->len);
+    uint8_t *p = w->buf + w->len;
     w->len += n;
     if (is_op) w->ops += 1U;
     return p;

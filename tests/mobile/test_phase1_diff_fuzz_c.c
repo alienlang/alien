@@ -26,7 +26,8 @@
  * counted scalar props, string props, bind pairs, then counted child nodes.
  * Strings are length-prefixed UTF-8, never C strings on the wire.
  */
-enum { CASES = 520, FRAME_CAP = 65536, CASE_CAP = 6 * FRAME_CAP };
+/* Cases 520..599 replay AM_PROFILE_UI_V1 trees; every earlier case stays AM_PROFILE_LEGACY_V1. */
+enum { CASES = 600, UI_CASE0 = 520, FRAME_CAP = 131072, CASE_CAP = 6 * FRAME_CAP };
 typedef struct { const char *data; uint32_t len; } Text;
 #define TEXT(s) ((Text){s, (uint32_t)(sizeof(s) - 1U)})
 static const Text labels[] = {
@@ -259,6 +260,7 @@ static void screens(Writer *w, int frame, bool rich) {
 }
 
 static int frames_in_case(int id) {
+    if (id >= UI_CASE0) return 5;
     if (id == 7 || id == 8 || id == 9 || id == 10 || id == 11 || id == 12) return 6;
     if (id < 16 || (id >= 240 && id <= 244)) return 1;
     if (id < 240) return id % 4 == 2 ? 1 : 6;
@@ -266,7 +268,206 @@ static int frames_in_case(int id) {
     return id % 5 == 2 ? 2 : 4;
 }
 
+/* ------------------------------------------------------------------------- */
+/* AM_PROFILE_UI_V1 cases (ALIEN-UI-DESIGN §2.1-§3.1): AM_VIEW_NATIVE leaves   */
+/* with immutable NATIVE_KIND swaps, compositor and sheet props, gesture and   */
+/* native-event bindings, SHEET presentation heights, and one admission error */
+/* per error frame (rejected at am_rt_mk_vnode or lay_fill in C).             */
+/* ------------------------------------------------------------------------- */
+
+enum { UI_ERR_KINDS = 18 };
+static const Text native_kinds[] = {TEXT("map.view"), TEXT("chart.line_v2"), TEXT("video-player")};
+static const Text native_cfgs[] = {TEXT("{\"z\":3}"), TEXT("{\"t\":\"\xc3\xa9\xe6\xb0\xb4\"}"), TEXT("")};
+static const int ui_bad_status[UI_ERR_KINDS] = {
+    AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_UTF8,
+    AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID,
+    AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_OOM, AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID};
+
+static uint32_t case_profile(int id) {
+    return id >= UI_CASE0 ? AM_PROFILE_UI_V1 : AM_PROFILE_LEGACY_V1;
+}
+
+/* Random compositor/sheet props in ascending ID order, including explicit defaults. */
+static int ui_scalars(uint64_t *rng, Scalar *out) {
+    static const int ids[] = {AM_PROP_SCALE_Q8, AM_PROP_TRANSLATE_X_Q4, AM_PROP_TRANSLATE_Y_Q4,
+                              AM_PROP_ROTATE_Q4, AM_PROP_ANIM_DURATION_MS, AM_PROP_ANIM_CURVE,
+                              AM_PROP_SHEET_DETENT};
+    int n = 0;
+    for (int i = 0; i < 7; ++i) {
+        if (pick(rng, 3) != 0) continue;
+        int32_t v;
+        switch (ids[i]) {
+            case AM_PROP_SCALE_Q8: v = pick(rng, 4) == 0 ? 256 : 16 + (int32_t)pick(rng, 4081); break;
+            case AM_PROP_TRANSLATE_X_Q4:
+            case AM_PROP_TRANSLATE_Y_Q4:
+                v = pick(rng, 5) != 0 ? (int32_t)pick(rng, 20001) - 10000
+                                      : (pick(rng, 2) != 0 ? AM_Q4_COORD_MIN : AM_Q4_COORD_MAX);
+                break;
+            case AM_PROP_ROTATE_Q4: v = (int32_t)pick(rng, 11521) - 5760; break;
+            case AM_PROP_ANIM_DURATION_MS: v = (int32_t)pick(rng, 10001); break;
+            case AM_PROP_ANIM_CURVE: v = (int32_t)pick(rng, 4); break;
+            default: v = (int32_t)pick(rng, 3); break;
+        }
+        out[n].id = ids[i];
+        out[n].value = v;
+        n += 1;
+    }
+    return n;
+}
+
+/* AM_VIEW_NATIVE leaf: odd keys swap NATIVE_KIND every other frame; the binding toggles. */
+static void ui_native(Writer *w, uint64_t *rng, int key, int frame) {
+    Scalar sc[8];
+    int ns = ui_scalars(rng, sc);
+    int kix = (key + ((key & 1) != 0 ? frame / 2 : 0)) % 3;
+    StringProp sp[] = {{AM_PROP_NATIVE_KIND, native_kinds[kix]},
+                       {AM_PROP_NATIVE_CONFIG, native_cfgs[(key + frame) % 3]}};
+    int handler = frame % 3 == 2 ? 0 : 500 + key + frame % 2;
+    node(w, AM_VIEW_NATIVE, key, random_style(rng), NULL, sc, ns, sp, 2, AM_EV_NATIVE_EVENT, handler, 0);
+}
+
+/* Leaf box with a color, compositor props, and one UI_V1/Wave 3 gesture binding. */
+static void ui_box(Writer *w, uint64_t *rng, int key, int frame) {
+    static const int evs[] = {AM_EV_PINCH, AM_EV_PAN, AM_EV_DOUBLE_TAP, AM_EV_SWIPE,
+                              AM_EV_REFRESH, AM_EV_TAP, AM_EV_LONG_PRESS};
+    Scalar sc[9];
+    int ns = 0;
+    if (pick(rng, 2) == 0) {
+        sc[ns].id = AM_PROP_BG_RGBA;
+        sc[ns].value = am_u32_to_i32(pick(rng, UINT32_MAX));
+        ns += 1;
+    }
+    ns += ui_scalars(rng, sc + ns);
+    node(w, AM_VIEW_BOX, key, random_style(rng), NULL, sc, ns, NULL, 0, evs[(key + frame) % 7], 700 + key, 0);
+}
+
+/* Measured text node carrying compositor props. */
+static void ui_text(Writer *w, uint64_t *rng, int key, int frame) {
+    Scalar sc[8];
+    int ns = ui_scalars(rng, sc);
+    StringProp sp[] = {{AM_PROP_TEXT, labels[(key + frame) % NUM_LABELS]}};
+    node(w, AM_VIEW_TEXT, key, random_style(rng), NULL, sc, ns, sp, 1, 0, 0, 0);
+}
+
+/* Emit one subtree that profile admission must reject (status in ui_bad_status). */
+static void ui_bad(Writer *w, int kind) {
+    static char big[8193], agg[7300], kind65[65];
+    memset(big, 'c', sizeof(big));
+    memset(agg, 'a', sizeof(agg));
+    memset(kind65, 'k', sizeof(kind65));
+    Style s = fixed(40, 20);
+    StringProp nk = {AM_PROP_NATIVE_KIND, TEXT("map.view")};
+    StringProp sp[2] = {nk, nk};
+    Scalar sc = {AM_PROP_SCALE_Q8, 15};
+    switch (kind) {
+        case 0: sp[0].value = TEXT("Bad Kind"); break;
+        case 3: sp[1] = (StringProp){AM_PROP_NATIVE_CONFIG, {big, sizeof(big)}}; break;
+        case 4: sp[1] = (StringProp){AM_PROP_NATIVE_CONFIG, TEXT("{\"a\":\"\0\"}")}; break;
+        case 5: sp[1] = (StringProp){AM_PROP_NATIVE_CONFIG, TEXT("{\"a\":\"\xc3(\"}")}; break;
+        case 7: sp[0] = (StringProp){AM_PROP_NATIVE_CONFIG, TEXT("{}")}; break;
+        case 9: sc = (Scalar){AM_PROP_ROTATE_Q4, -5761}; break;
+        case 10: sc = (Scalar){AM_PROP_SHEET_DETENT, 3}; break;
+        case 11: sc = (Scalar){30, 1}; break;
+        case 16: sp[0].value = (Text){kind65, sizeof(kind65)}; break;
+        case 17: sc = (Scalar){AM_PROP_ANIM_CURVE, 4}; break;
+        default: break;
+    }
+    switch (kind) {
+        case 0: case 7: case 16:
+            node(w, AM_VIEW_NATIVE, 90, s, NULL, NULL, 0, sp, 1, 0, 0, 0);
+            break;
+        case 1: node(w, AM_VIEW_BOX, 90, s, NULL, NULL, 0, sp, 1, 0, 0, 0); break;
+        case 2:
+            sp[0] = (StringProp){AM_PROP_NATIVE_CONFIG, TEXT("{}")};
+            node(w, AM_VIEW_BOX, 90, s, NULL, NULL, 0, sp, 1, 0, 0, 0);
+            break;
+        case 3: case 4: case 5: node(w, AM_VIEW_NATIVE, 90, s, NULL, NULL, 0, sp, 2, 0, 0, 0); break;
+        case 6: node(w, AM_VIEW_BOX, 90, s, NULL, NULL, 0, NULL, 0, AM_EV_NATIVE_EVENT, 1, 0); break;
+        case 12: node(w, AM_VIEW_BOX, 90, s, NULL, NULL, 0, NULL, 0, 10, 1, 0); break;
+        case 13: node(w, 13, 90, s, NULL, NULL, 0, NULL, 0, 0, 0, 0); break;
+        case 14:
+            /* 9 x 7,300 B = 65,700 B aggregate NATIVE_CONFIG > 64 KiB (AM_SLAB_MAX) -> AM_ERR_OOM */
+            node(w, AM_VIEW_VSTACK, 90, style(), NULL, NULL, 0, NULL, 0, 0, 0, 9);
+            sp[1] = (StringProp){AM_PROP_NATIVE_CONFIG, {agg, sizeof(agg)}};
+            for (int i = 0; i < 9; ++i) node(w, AM_VIEW_NATIVE, 900 + i, s, NULL, NULL, 0, sp, 2, 0, 0, 0);
+            break;
+        case 15:
+            node(w, AM_VIEW_NATIVE, 90, s, NULL, NULL, 0, sp, 1, 0, 0, 1);
+            simple(w, AM_VIEW_SPACER, 91, s, 0);
+            break;
+        default: node(w, AM_VIEW_BOX, 90, s, NULL, &sc, 1, NULL, 0, 0, 0, 0); break;
+    }
+}
+
+/* Main UI_V1 tree: seven reordered keyed children plus an optional rejected subtree. */
+static void ui_tree(Writer *w, uint64_t seed, int id, int frame, int bad) {
+    static const int roots[] = {AM_VIEW_VSTACK, AM_VIEW_HSTACK, AM_VIEW_ZSTACK, AM_VIEW_BOX};
+    int keys[7] = {1, 2, 3, 4, 5, 6, frame % 2 == 0 ? 7 : 8};
+    uint64_t order_rng = seed ^ ((uint64_t)(frame + 1) << 32);
+    for (uint32_t i = 6; i > 0; --i) {
+        uint32_t j = pick(&order_rng, i + 1);
+        int tmp = keys[i];
+        keys[i] = keys[j];
+        keys[j] = tmp;
+    }
+    Style root = style();
+    root.f[GAP] = (int32_t)pick(&seed, 12);
+    root.f[ALIGN] = id % 4;
+    root.f[JUSTIFY] = id % 6;
+    Scalar rs[8];
+    uint64_t rr = seed ^ UINT64_C(0x9e3779b97f4a7c15);
+    int nrs = ui_scalars(&rr, rs);
+    node(w, roots[id % 4], 0, root, NULL, rs, nrs, NULL, 0, 0, 0, 7 + (bad >= 0 ? 1 : 0));
+    for (int i = 0; i < 7; ++i) {
+        int key = keys[i];
+        uint64_t rng = seed ^ ((uint64_t)key << 16) ^ (uint64_t)frame;
+        switch (key % 4) {
+            case 0: ui_box(w, &rng, key, frame); break;
+            case 1: ui_native(w, &rng, key, frame); break;
+            case 2: ui_text(w, &rng, key, frame); break;
+            default:
+                node(w, AM_VIEW_HSTACK, key, random_style(&rng), NULL, NULL, 0, NULL, 0, AM_EV_PAN, 800 + key, 1);
+                ui_native(w, &rng, key * 10 + 1, frame);
+                break;
+        }
+    }
+    if (bad >= 0) ui_bad(w, bad);
+}
+
+/* Zero to two screens, mostly AM_PRES_SHEET (laid out at max(0, h - 864) under UI_V1). */
+static void ui_screens(Writer *w, uint64_t *rng, int id, int frame) {
+    int n = (id + frame) % 3;
+    word(w, n);
+    for (int i = 0; i < n; ++i) {
+        int sid = 91 + i;
+        int sel = (id + i) % 4;
+        word(w, sid);
+        word(w, sel == 3 ? AM_PRES_NAV : (sel == 2 ? AM_PRES_ALERT : AM_PRES_SHEET));
+        text(w, labels[(frame + i) % NUM_LABELS]);
+        const Scalar detent = {AM_PROP_SHEET_DETENT, (frame + i) % 3};
+        node(w, AM_VIEW_VSTACK, sid, style(), NULL, &detent, 1, NULL, 0, 0, 0, 2);
+        ui_native(w, rng, sid * 10 + 1, frame);
+        ui_text(w, rng, sid * 10 + 2, frame);
+    }
+}
+
+static void ui_fixture(Writer *w, uint64_t seed, int id, int frame) {
+    uint64_t rng = seed;
+    int width = 280 + (int)pick(&rng, 900);
+    int height = 300 + (int)pick(&rng, 4000);
+    int scale = AM_SCALE_Q4_MIN + (int)pick(&rng, AM_SCALE_Q4_MAX - AM_SCALE_Q4_MIN + 1);
+    int bad = (id % 3 == 2 && frame == frames_in_case(id) - 1) ? (id / 3) % UI_ERR_KINDS : -1;
+    word(w, id); word(w, frame); word(w, width); word(w, height); word(w, scale);
+    word(w, 0); word(w, 0); word(w, 0); word(w, bad >= 0 ? ui_bad_status[bad] : AM_OK);
+    ui_tree(w, seed, id, frame, bad);
+    ui_screens(w, &rng, id, frame);
+}
+
 static void fixture(Writer *w, uint64_t seed, int id, int frame) {
+    if (id >= UI_CASE0) {
+        ui_fixture(w, seed, id, frame);
+        return;
+    }
     uint64_t rng = seed;
     int width = 280 + (int)pick(&rng, 900);
     int height = 300 + (int)pick(&rng, 850);
@@ -461,12 +662,16 @@ static int generate(FILE *out) {
 }
 
 /* Replay adapters use the production VNode helper; no layout or patch bytes
- * are synthesized here. The borrowed replay cursor is scoped to fn_view. */
+ * are synthesized here. The borrowed replay cursor is scoped to fn_view. A
+ * string or VNode the core rejects (UI_V1 admission frames) records the first
+ * error in view_err; the rest of the frame is consumed without constructing. */
 static Reader view_input;
+static int view_err;
 
 static AmVal val(int64_t n) { return am_val_from_i59(n); }
 
 static AmVal vec(AmExecCtx *ctx, const AmVal *elems, uint32_t n) {
+    if (view_err != AM_OK) return AM_NIL;
     int err;
     AmVal v = am_rt_mk_vec(ctx, elems, n, &err);
     require(err == AM_OK, "construct replay vector");
@@ -474,6 +679,7 @@ static AmVal vec(AmExecCtx *ctx, const AmVal *elems, uint32_t n) {
 }
 
 static AmVal pair(AmExecCtx *ctx, AmVal a, AmVal b) {
+    if (view_err != AM_OK) return AM_NIL;
     int err;
     AmVal v = am_rt_mk_pair(ctx, a, b, &err);
     require(err == AM_OK, "construct replay pair");
@@ -482,9 +688,11 @@ static AmVal pair(AmExecCtx *ctx, AmVal a, AmVal b) {
 
 static AmVal read_text(AmExecCtx *ctx, Reader *r) {
     uint32_t n = count(r, AM_STR_MAX_BYTES);
+    const uint8_t *bytes = take(r, n);
+    if (view_err != AM_OK) return AM_NIL;
     int err;
-    AmVal v = am_rt_mk_str(ctx, take(r, n), n, &err);
-    require(err == AM_OK, "construct replay string");
+    AmVal v = am_rt_mk_str(ctx, bytes, n, &err);
+    if (err != AM_OK) view_err = err;
     return v;
 }
 
@@ -519,9 +727,10 @@ static AmVal read_node(AmExecCtx *ctx, Reader *r, unsigned depth) {
     uint32_t nc = count(r, 16);
     for (uint32_t i = 0; i < nc; ++i) children[i] = read_node(ctx, r, depth + 1);
     args[AM_VN_ARG_CHILDREN] = vec(ctx, children, nc);
+    if (view_err != AM_OK) return AM_NIL;
     int err;
     AmVal v = am_rt_mk_vnode(ctx, args, AM_VN_ARGC_MAX, &err);
-    require(err == AM_OK, "construct replay VNode");
+    if (err != AM_OK) view_err = err;
     return v;
 }
 
@@ -539,6 +748,7 @@ static int update(AmExecCtx *ctx, AmVal state, AmVal ev, AmVal *out) {
 static int view(AmExecCtx *ctx, AmVal state, AmVal *out) {
     (void)state;
     Reader r = view_input;
+    view_err = AM_OK;
     AmVal roots[3];
     roots[0] = read_node(ctx, &r, 0);
     uint32_t n = count(&r, 2);
@@ -552,7 +762,7 @@ static int view(AmExecCtx *ctx, AmVal state, AmVal *out) {
     }
     require(r.p == r.end, "unconsumed fixture data");
     *out = vec(ctx, roots, n + 1);
-    return AM_OK;
+    return view_err;
 }
 
 /* Both row callbacks return an empty BOX. The kernel supplies its row key/frame. */
@@ -631,7 +841,7 @@ static int compare(FILE *corpus, FILE *alien) {
     size_t used = 0;
     unsigned total_frames = 0, equal_frames = 0, equal_cases = 0, bad_status = 0;
     for (int id = 0; id < CASES; ++id) {
-        AmApp *app = am_app_create_in_buffer(0, slab, slab_size);
+        AmApp *app = am_app_init_with_config_profile(case_profile(id), 0, slab, slab_size, &AM_SLAB_MAX);
         require(app != NULL && am_app_register_aot(app, &vt) == AM_OK, "register AOT test app");
         bool equal_case = true;
         used = 0;
