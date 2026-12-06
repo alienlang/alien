@@ -122,6 +122,12 @@
            (values t (list (if (and (not (xaire-raw-p dv)) (numberp dv)) t nil))))))
       ("rt_b_vec"
        (values t (list (xaire-wrap-arena (xaire-list-to-vec vals) astk))))
+      ;; vec-make: only the count is dereferenced; the fill is stored as is (like a rt_b_vec element), and the host
+      ;; builtin's count and size errors become the native traps.
+      ("rt_b_vec_make"
+       (xaire-req-arity 2 "rt_b_vec_make" vals
+         (xaire-ok* ((dn (xaire-deref-mem (nth 0 vals) dgen mem)))
+           (xaire-packed-apply "rt_b_vec_make" vec-make (list dn (nth 1 vals)) astk mem))))
       (("rt_b_vec_len" "rt_b_length")
        (xaire-req-arity 1 rname vals
          (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))

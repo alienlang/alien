@@ -835,8 +835,9 @@ func xaScanTopRaw(forms any, mod any) any {
 			} else if (pairp(f) && alEqual(alHead(f), alSym("defvar"))) {
 				return xaScanDefvar(f, rem, mod)
 			} else {
+				f1 := xaRefLowerAsserts(f, xaCmodContractsP(mod))
 				v := alTail(alTail(alTail(mod)))
-				mod2 := xaCmodWithV(mod, alPut(v, 4, alCons(f, alAt(v, 4))))
+				mod2 := xaCmodWithV(mod, alPut(v, 4, alCons(f1, alAt(v, 4))))
 				return xaScanTopRaw(rem, mod2)
 			}
 		}
@@ -1623,7 +1624,7 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	reqs := xaAppendFast(preqs, alHead(cr))
 	enss := func() any { if (retpred == nil) { return nth(1, cr) }; return alCons(retpred, nth(1, cr)) }()
 	decs := nth(2, cr)
-	realBody := nth(3, cr)
+	realBody := xaRefLowerAsserts(nth(3, cr), xaCmodContractsP(mod))
 	hascon := ((!(reqs == nil)) || (!(enss == nil)) || (!(decs == nil)))
 	declRc := func() any { if alTruthy(alHead(sig)) { return xaAirLRetCountFromType(rawret) }; return nil }()
 	puniq := func() any { if alTruthy(alTail(pu)) { return alHead(pu) }; return nil }()
@@ -2983,7 +2984,8 @@ func xaShakeModOpts(mod any, force any, includeStdRoots any) any {
 			}
 		}()
 		tfn := xaCmodTraceFn(mod)
-		stds := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds0) }; return stds0 }()
+		stds1 := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds0) }; return stds0 }()
+		stds := xaAppendFast(xaTgxKeep(mod), stds1)
 		r0 := xaShakeSeedNames(stds, funs, nil, nil)
 		roots := exps
 		if (roots == nil) {

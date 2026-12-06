@@ -716,8 +716,7 @@
     (sort-ord xs))
 
   ;; Fixnum-preserving entry to the same engine, returning `(list i64)` where `sort-ints` would widen to
-  ;; `(list int)`. Separately compiled units must call this instead of `sort-ord`, which monomorphizes
-  ;; per type and so leaves no linkable symbol in a standalone `exp.str` unit.
+  ;; `(list int)`; separately compiled units may also call `sort-ord` directly and instantiate it themselves.
   (def sort-i64s ((xs (list i64))) -> (list i64)
     (sort-ord xs))
 

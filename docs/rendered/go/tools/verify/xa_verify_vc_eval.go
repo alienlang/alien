@@ -993,6 +993,8 @@ func xanVcNarrowNonnullEsts(condE any, polarity any, ests any) any {
 			} else {
 				return xanVcNarrowVarPredInEsts(alHead(args), hd, polarity, ests, nil)
 			}
+		} else if ((alEq(hd, alSym("eq")) || alEq(hd, alSym("equal"))) && (n == 2) && (!(alHas(env0, hd)))) {
+			return xanT12NarrowSymEqEsts(alHead(args), alHead(alTail(args)), polarity, ests, nil)
 		} else {
 			return ests
 		}

@@ -965,8 +965,8 @@ func xalBuiltinArityProblem(hd any, args any) any {
 }
 
 // Reserve native byte and word primitives without admitting them to the Lean model (Alien strings can contain arbitrary
-// bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes and fxmulhi have no
-// AVal definition yet).
+// bytes; the word and float loads, strbuf integer and float appends, ASCII case maps, range hashes, fxmulhi and the
+// boxed vec-make fill have no AVal definition yet).
 // local
 func xalUnmodeledBytesP(op AlSym) bool {
 	return (alEq(op, alSym("bytes-find-non-ascii")) ||
@@ -975,7 +975,7 @@ func xalUnmodeledBytesP(op AlSym) bool {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case alSym("bytes-u16-at"), alSym("bytes-u56-at"), alSym("bytes-u16be-at"), alSym("bytes-u32be-at"), alSym("fxmulhi"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"), alSym("bytes-f64-at"), alSym("bytes-f32-at"), alSym("bytes-f64be-at"), alSym("bytes-ascii-upcase"), alSym("bytes-ascii-downcase"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"):
+			case alSym("bytes-u16-at"), alSym("bytes-u56-at"), alSym("bytes-u16be-at"), alSym("bytes-u32be-at"), alSym("fxmulhi"), alSym("strbuf-push-u16!"), alSym("strbuf-push-u32!"), alSym("strbuf-push-u56!"), alSym("strbuf-push-u64!"), alSym("bytes-f64-at"), alSym("bytes-f32-at"), alSym("bytes-f64be-at"), alSym("bytes-ascii-upcase"), alSym("bytes-ascii-downcase"), alSym("bytes-xxh32"), alSym("bytes-xxh64"), alSym("bytes-xxh64-low"), alSym("strbuf-push-f64!"), alSym("strbuf-push-f32!"), alSym("vec-make"):
 				return true
 			default:
 				return nil
