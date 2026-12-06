@@ -225,7 +225,7 @@
         "rt_pool_fut_lock" "rt_pool_fut_ring" "rt_pool_fut_head" "rt_pool_fut_tail" "rt_peer_lock" "rt_peer_buckets"
         "rt_listen_fd" "rt_listen_port" "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next" "rt_conn_pend"
         "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock" "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation"
-        "rt_shm_tab" "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab" "rt_pal_futex_table"))
+        "rt_shm_tab" "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab" "rt_mmap_tab" "rt_pal_futex_table"))
 
 ;; True when label `lbl` names a runtime data word or static object rather than code, which no direct call or jump may
 ;; target (its bytes are no instructions): the data tables `rt_d_*` (every `'data` declaration of the AIR runtime), the

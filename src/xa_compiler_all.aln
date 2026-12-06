@@ -4451,7 +4451,7 @@
       (equal lbl "rt_pool_l1_inline_job") (equal lbl "rt_peer_buckets")
       (equal lbl "rt_conn_pend") (equal lbl "rt_hs_slots")
       (equal lbl "rt_unix_fd_tab") (equal lbl "rt_shm_tab") (equal lbl "rt_proc_tab")
-      (equal lbl "rt_pal_futex_table") (equal lbl "rt_lib_init_errbuf")))
+      (equal lbl "rt_mmap_tab") (equal lbl "rt_pal_futex_table") (equal lbl "rt_lib_init_errbuf")))
 
 ;; Recognize an optional alignment before the next object in either target's data IR.
 (def- xa-rt-bss-next-label-p (forms label-op)
@@ -77618,7 +77618,7 @@
 ;;;   (xa-air-rt-w1u-routines) -> list of Alien-S v2 (routine ...) forms
 
 ;; Returns static data forms for uring/mmap error strings.
-;; The 8200-byte spinlock-protected slot table (rt_mmap_tab) is emitted via xa_comp_mod.aln.
+;; The 8208-byte (16B-aligned for .bss) spinlock-protected slot table (rt_mmap_tab) is emitted in xa_comp_mod/xa_be_a64_prog_a.
 (def xa-air-rt-w1u-data ()
   (list
     '(data "rt_d_w1u_bad_vec" "string" "uring: expected vec")
@@ -141371,6 +141371,7 @@ uE U2 ^ !uE0 xA8w
                (106 (and (fx= n 13) (equal lbl "rt_jit_symtab")))
                (108 (case n (12 (equal lbl "rt_listen_fd")) (14 (equal lbl "rt_listen_port")) (else nil)))
                (109 (case n
+                      (11 (equal lbl "rt_mmap_tab"))
                       (14 (equal lbl "rt_mon_fl_lock"))
                       (15 (or (equal lbl "rt_mon_freelist") (equal lbl "rt_msg_slab_cnt")))
                       (16 (or (equal lbl "rt_msg_slab_head") (equal lbl "rt_msg_slab_lock")))
@@ -157746,7 +157747,7 @@ uE U2 ^ !uE0 xA8w
     (list 'lbl "rt_proc_lock") (list 'u64 0)
     (list 'lbl "rt_proc_generation") (list 'u64 0)
     (list 'lbl "rt_rl_stdin_poison") (list 'u64 0)
-    (list 'lbl "rt_proc_tab") (list 'zeros 2048)
+    (list 'lbl "rt_proc_tab") (list 'zeros 2048) (list 'lbl "rt_mmap_tab") (list 'zeros 8208)
     (list 'lbl "rt_opt_sbworker") (list 'u64 0)
     (list 'lbl "a64_opt_call_cstr") (list 'u64 0)
     (list 'lbl "a64_opt_out_cstr") (list 'u64 0)
@@ -225922,7 +225923,7 @@ uE U2 ^ !uE0 xA8w
       (zero-bytes 32768)
       (label "rt_shm_tab")
       (zero-bytes 2048)
-      (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8200)
+      (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208)
       (align8)
       (label "m4b_shani_shuf")
       (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
