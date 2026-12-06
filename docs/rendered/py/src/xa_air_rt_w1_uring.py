@@ -114,7 +114,7 @@ def xa_air_rt_w1u_fd_mmap_ro_routine():
                     [sym("if"), [sym("!="), sym("src"), 0], [sym("ret"), [sym("fix-word"), [sym("shl"), -22, 3]]]],
                     [
                         sym("let"),
-                        [[sym("st_size"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 24]]],
+                        [[sym("st_size"), sym("i64"), [sym("load"), sym("i64"), sym("st"), 8]]],
                         [
                             sym("if"),
                             [

@@ -163,7 +163,7 @@ func xaAirRtW1uFdMmapRoRoutine() any {
 					},
 					[]any{
 						alSym("let"),
-						[]any{[]any{alSym("st_size"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 24}}},
+						[]any{[]any{alSym("st_size"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("st"), 8}}},
 						[]any{
 							alSym("if"),
 							[]any{
