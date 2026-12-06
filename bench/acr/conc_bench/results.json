@@ -1,12 +1,12 @@
 {
   "meta": {
-    "timestamp_utc": "2026-12-06T20:20:16Z",
-    "alien_commit": "9247f4b86",
+    "timestamp_utc": "2026-12-06T23:20:19Z",
+    "alien_commit": "b429e9642",
     "workers": 4,
     "runs_per_cell": 5,
-    "host_cpus": "192",
+    "host_cpus": "166",
     "versions": {
-      "alien": "Alien ACR (9247f4b86, --acr -O2)",
+      "alien": "Alien ACR (b429e9642, --acr -O2)",
       "go": "go1.27.3",
       "erlang": "OTP-26",
       "node": "v24.19.0",
@@ -19,67 +19,67 @@
     "pingpong": {
       "params": {"rounds": 100000, "hops": 200000, "expected_checksum": 100000},
       "results": {
-        "alien": {"ns_per_hop": 70.89, "elapsed_ms": 14.17, "elapsed_ns": 14178088, "vmhwm_kb": 1544, "checksum": 100000},
-        "go": {"ns_per_hop": 163.72, "elapsed_ms": 32.74, "elapsed_ns": 32744250, "vmhwm_kb": 4744, "checksum": 100000},
-        "erl": {"ns_per_hop": 372.46, "elapsed_ms": 74.49, "elapsed_ns": 74491994, "vmhwm_kb": 63012, "checksum": 100000},
-        "node": {"ns_per_hop": 157.17, "elapsed_ms": 31.43, "elapsed_ns": 31434136, "vmhwm_kb": 55916, "checksum": 100000},
-        "c": {"ns_per_hop": 6763.33, "elapsed_ms": 1352.67, "elapsed_ns": 1352666961, "vmhwm_kb": 0, "checksum": 100000},
-        "rust": {"ns_per_hop": 6506.57, "elapsed_ms": 1301.31, "elapsed_ns": 1301313403, "vmhwm_kb": 1552, "checksum": 100000}
+        "alien": {"ns_per_hop": 61.42, "elapsed_ms": 12.28, "elapsed_ns": 12284999, "vmhwm_kb": 1348, "checksum": 100000},
+        "go": {"ns_per_hop": 154.11, "elapsed_ms": 30.82, "elapsed_ns": 30822425, "vmhwm_kb": 5460, "checksum": 100000},
+        "erl": {"ns_per_hop": 222.35, "elapsed_ms": 44.47, "elapsed_ns": 44469887, "vmhwm_kb": 57404, "checksum": 100000},
+        "node": {"ns_per_hop": 196.56, "elapsed_ms": 39.31, "elapsed_ns": 39312579, "vmhwm_kb": 56420, "checksum": 100000},
+        "c": {"ns_per_hop": 8539.55, "elapsed_ms": 1707.91, "elapsed_ns": 1707910881, "vmhwm_kb": 1332, "checksum": 100000},
+        "rust": {"ns_per_hop": 8995.69, "elapsed_ms": 1799.14, "elapsed_ns": 1799137978, "vmhwm_kb": 1372, "checksum": 100000}
       }
     },
     "ring": {
       "params": {"n": 1000, "m": 100, "hops": 100000, "expected_checksum": 100000},
       "results": {
-        "alien": {"ns_per_hop": 132.72, "elapsed_ms": 13.27, "total_ms": 21.54, "elapsed_ns": 13272358, "vmhwm_kb": 18432, "checksum": 100000},
-        "go": {"ns_per_hop": 192.46, "elapsed_ms": 19.25, "total_ms": 21.53, "elapsed_ns": 19245911, "vmhwm_kb": 7756, "checksum": 100000},
-        "erl": {"ns_per_hop": 523.87, "elapsed_ms": 52.39, "total_ms": 55.87, "elapsed_ns": 52386853, "vmhwm_kb": 66172, "checksum": 100000},
-        "node": {"ns_per_hop": 241.99, "elapsed_ms": 24.20, "total_ms": 27.21, "elapsed_ns": 24199061, "vmhwm_kb": 71288, "checksum": 100000},
-        "c": {"ns_per_hop": 13690.26, "elapsed_ms": 1369.03, "total_ms": 1409.32, "elapsed_ns": 1369025972, "vmhwm_kb": 3072, "checksum": 100000},
-        "rust": {"ns_per_hop": 14173.18, "elapsed_ms": 1417.32, "total_ms": 1469.50, "elapsed_ns": 1417317713, "vmhwm_kb": 6160, "checksum": 100000}
+        "alien": {"ns_per_hop": 130.91, "elapsed_ms": 13.09, "total_ms": 23.00, "elapsed_ns": 13091170, "vmhwm_kb": 17264, "checksum": 100000},
+        "go": {"ns_per_hop": 182.38, "elapsed_ms": 18.24, "total_ms": 20.16, "elapsed_ns": 18237912, "vmhwm_kb": 8116, "checksum": 100000},
+        "erl": {"ns_per_hop": 351.60, "elapsed_ms": 35.16, "total_ms": 39.28, "elapsed_ns": 35160003, "vmhwm_kb": 58736, "checksum": 100000},
+        "node": {"ns_per_hop": 333.53, "elapsed_ms": 33.35, "total_ms": 37.39, "elapsed_ns": 33353066, "vmhwm_kb": 71024, "checksum": 100000},
+        "c": {"ns_per_hop": 16780.43, "elapsed_ms": 1678.04, "total_ms": 1726.38, "elapsed_ns": 1678043473, "vmhwm_kb": 5312, "checksum": 100000},
+        "rust": {"ns_per_hop": 15886.08, "elapsed_ms": 1588.61, "total_ms": 1648.98, "elapsed_ns": 1588608498, "vmhwm_kb": 6684, "checksum": 100000}
       }
     },
     "fanout": {
       "params": {"green_n": 50000, "os_thread_n": 1000, "expected_green_checksum": 1250025000, "expected_os_checksum": 500500},
       "results": {
-        "alien": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 81.37, "elapsed_ns": 81370877, "vmhwm_kb": 78336, "kb_per_actor": 1.57, "checksum": 1250025000},
-        "go": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 102.05, "elapsed_ns": 102048529, "vmhwm_kb": 138316, "kb_per_actor": 2.77, "checksum": 1250025000},
-        "erl": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 252.91, "elapsed_ns": 252906739, "vmhwm_kb": 205968, "kb_per_actor": 4.12, "checksum": 1250025000},
-        "node": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 95.64, "elapsed_ns": 95643883, "vmhwm_kb": 180332, "kb_per_actor": 3.61, "checksum": 1250025000},
-        "c": {"n": 1000, "os_thread_limit": true, "elapsed_ms": 39.50, "elapsed_ns": 39497907, "vmhwm_kb": 3072, "kb_per_actor": 3.07, "checksum": 500500},
-        "rust": {"n": 1000, "os_thread_limit": true, "elapsed_ms": 52.17, "elapsed_ns": 52167699, "vmhwm_kb": 6160, "kb_per_actor": 6.16, "checksum": 500500}
+        "alien": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 84.06, "elapsed_ns": 84065484, "vmhwm_kb": 79680, "kb_per_actor": 1.59, "checksum": 1250025000},
+        "go": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 103.77, "elapsed_ns": 103771661, "vmhwm_kb": 139580, "kb_per_actor": 2.79, "checksum": 1250025000},
+        "erl": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 266.26, "elapsed_ns": 266258644, "vmhwm_kb": 195428, "kb_per_actor": 3.91, "checksum": 1250025000},
+        "node": {"n": 50000, "os_thread_limit": false, "elapsed_ms": 111.30, "elapsed_ns": 111298595, "vmhwm_kb": 182648, "kb_per_actor": 3.65, "checksum": 1250025000},
+        "c": {"n": 1000, "os_thread_limit": true, "elapsed_ms": 51.83, "elapsed_ns": 51834767, "vmhwm_kb": 5312, "kb_per_actor": 5.31, "checksum": 500500},
+        "rust": {"n": 1000, "os_thread_limit": true, "elapsed_ms": 61.79, "elapsed_ns": 61785924, "vmhwm_kb": 8020, "kb_per_actor": 8.02, "checksum": 500500}
       }
     },
     "churn": {
       "params": {"n": 10000, "batch": 64, "expected_checksum": 150055000},
       "results": {
-        "alien": {"us_per_actor": 0.46, "elapsed_ms": 4.65, "elapsed_ns": 4657594, "vmhwm_kb": 1544, "checksum": 150055000},
-        "go": {"us_per_actor": 0.96, "elapsed_ms": 9.62, "elapsed_ns": 9623794, "vmhwm_kb": 4684, "checksum": 150055000},
-        "erl": {"us_per_actor": 3.80, "elapsed_ms": 38.00, "elapsed_ns": 37995744, "vmhwm_kb": 61544, "checksum": 150055000},
-        "node": {"us_per_actor": 0.86, "elapsed_ms": 8.63, "elapsed_ns": 8628899, "vmhwm_kb": 51328, "checksum": 150055000},
-        "c": {"us_per_actor": 21.13, "elapsed_ms": 211.27, "elapsed_ns": 211273070, "vmhwm_kb": 1560, "checksum": 150055000},
-        "rust": {"us_per_actor": 22.50, "elapsed_ms": 225.04, "elapsed_ns": 225035976, "vmhwm_kb": 1552, "checksum": 150055000}
+        "alien": {"us_per_actor": 0.51, "elapsed_ms": 5.10, "elapsed_ns": 5107182, "vmhwm_kb": 1348, "checksum": 150055000},
+        "go": {"us_per_actor": 1.10, "elapsed_ms": 10.99, "elapsed_ns": 10993134, "vmhwm_kb": 6788, "checksum": 150055000},
+        "erl": {"us_per_actor": 3.32, "elapsed_ms": 33.16, "elapsed_ns": 33164962, "vmhwm_kb": 57352, "checksum": 150055000},
+        "node": {"us_per_actor": 0.65, "elapsed_ms": 6.53, "elapsed_ns": 6530427, "vmhwm_kb": 52400, "checksum": 150055000},
+        "c": {"us_per_actor": 23.42, "elapsed_ms": 234.21, "elapsed_ns": 234207239, "vmhwm_kb": 1332, "checksum": 150055000},
+        "rust": {"us_per_actor": 37.83, "elapsed_ms": 378.32, "elapsed_ns": 378316259, "vmhwm_kb": 1372, "checksum": 150055000}
       }
     },
     "http_ka": {
       "params": {"clients": 64, "reqs_per_client": 200, "total_reqs": 12800, "varied_request_id": false, "expected_checksum": 39129600},
       "results": {
-        "alien": {"req_per_sec": 472136.7, "p50_us": 92.8, "p99_us": 340.0, "max_us": 761.9, "elapsed_ms": 27.11, "server_vmhwm_kb": 3928, "checksum": 39129600},
-        "go": {"req_per_sec": 209357.2, "p50_us": 227.5, "p99_us": 1159.4, "max_us": 1982.5, "elapsed_ms": 61.14, "server_vmhwm_kb": 14312, "checksum": 39129600},
-        "erl": {"req_per_sec": 235666.5, "p50_us": 243.3, "p99_us": 446.3, "max_us": 746.3, "elapsed_ms": 54.31, "server_vmhwm_kb": 72140, "checksum": 39129600},
-        "node": {"req_per_sec": 123984.2, "p50_us": 346.2, "p99_us": 2092.2, "max_us": 8074.6, "elapsed_ms": 103.24, "server_vmhwm_kb": 354512, "checksum": 39129600},
-        "c": {"req_per_sec": 577273.0, "p50_us": 75.6, "p99_us": 222.0, "max_us": 372.9, "elapsed_ms": 22.17, "server_vmhwm_kb": 2196, "checksum": 39129600},
-        "rust": {"req_per_sec": 391190.9, "p50_us": 61.5, "p99_us": 228.3, "max_us": 27490.7, "elapsed_ms": 32.72, "server_vmhwm_kb": 3392, "checksum": 39129600}
+        "alien": {"req_per_sec": 469619.2, "p50_us": 116.6, "p99_us": 261.6, "max_us": 443.4, "elapsed_ms": 27.26, "server_vmhwm_kb": 3948, "checksum": 39129600},
+        "go": {"req_per_sec": 170647.8, "p50_us": 286.5, "p99_us": 1426.8, "max_us": 2234.5, "elapsed_ms": 75.01, "server_vmhwm_kb": 14476, "checksum": 39129600},
+        "erl": {"req_per_sec": 189979.3, "p50_us": 217.8, "p99_us": 555.8, "max_us": 1265.2, "elapsed_ms": 67.38, "server_vmhwm_kb": 68676, "checksum": 39129600},
+        "node": {"req_per_sec": 88701.2, "p50_us": 440.1, "p99_us": 2899.2, "max_us": 9965.3, "elapsed_ms": 144.30, "server_vmhwm_kb": 354104, "checksum": 39129600},
+        "c": {"req_per_sec": 351644.0, "p50_us": 121.2, "p99_us": 339.0, "max_us": 1322.0, "elapsed_ms": 36.40, "server_vmhwm_kb": 2208, "checksum": 39129600},
+        "rust": {"req_per_sec": 459244.8, "p50_us": 81.8, "p99_us": 252.3, "max_us": 20213.9, "elapsed_ms": 27.87, "server_vmhwm_kb": 3476, "checksum": 39129600}
       }
     },
     "http_ka_varied": {
       "params": {"clients": 64, "reqs_per_client": 200, "total_reqs": 12800, "varied_request_id": true, "expected_checksum": 39129600},
       "results": {
-        "alien": {"req_per_sec": 420885.2, "p50_us": 100.1, "p99_us": 331.9, "max_us": 957.9, "elapsed_ms": 30.41, "server_vmhwm_kb": 4444, "checksum": 39129600},
-        "go": {"req_per_sec": 192608.4, "p50_us": 247.5, "p99_us": 1253.7, "max_us": 1928.1, "elapsed_ms": 66.46, "server_vmhwm_kb": 14052, "checksum": 39129600},
-        "erl": {"req_per_sec": 207886.6, "p50_us": 215.3, "p99_us": 611.4, "max_us": 1301.9, "elapsed_ms": 61.57, "server_vmhwm_kb": 72040, "checksum": 39129600},
-        "node": {"req_per_sec": 128638.1, "p50_us": 313.2, "p99_us": 2063.7, "max_us": 8178.0, "elapsed_ms": 99.50, "server_vmhwm_kb": 355716, "checksum": 39129600},
-        "c": {"req_per_sec": 593122.6, "p50_us": 75.7, "p99_us": 252.6, "max_us": 1092.1, "elapsed_ms": 21.58, "server_vmhwm_kb": 2180, "checksum": 39129600},
-        "rust": {"req_per_sec": 450494.8, "p50_us": 63.5, "p99_us": 236.7, "max_us": 22644.6, "elapsed_ms": 28.41, "server_vmhwm_kb": 3388, "checksum": 39129600}
+        "alien": {"req_per_sec": 427213.5, "p50_us": 139.0, "p99_us": 285.1, "max_us": 1061.0, "elapsed_ms": 29.96, "server_vmhwm_kb": 4488, "checksum": 39129600},
+        "go": {"req_per_sec": 173363.5, "p50_us": 282.8, "p99_us": 1380.4, "max_us": 2125.1, "elapsed_ms": 73.83, "server_vmhwm_kb": 14920, "checksum": 39129600},
+        "erl": {"req_per_sec": 166520.3, "p50_us": 296.8, "p99_us": 587.8, "max_us": 1394.7, "elapsed_ms": 76.87, "server_vmhwm_kb": 69652, "checksum": 39129600},
+        "node": {"req_per_sec": 96252.7, "p50_us": 417.3, "p99_us": 2731.5, "max_us": 9059.2, "elapsed_ms": 132.98, "server_vmhwm_kb": 352400, "checksum": 39129600},
+        "c": {"req_per_sec": 451741.5, "p50_us": 110.1, "p99_us": 311.1, "max_us": 1505.6, "elapsed_ms": 28.33, "server_vmhwm_kb": 2236, "checksum": 39129600},
+        "rust": {"req_per_sec": 108615.2, "p50_us": 102.8, "p99_us": 388.1, "max_us": 109635.3, "elapsed_ms": 117.85, "server_vmhwm_kb": 3476, "checksum": 39129600}
       }
     }
   }
