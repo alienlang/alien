@@ -2643,6 +2643,8 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_prop_cli_test.aln",
     "tests/exp_regex_test.aln",
     "tests/exp_regex_redos_test.aln",
+    "tests/exp_regex_diff_test.aln",
+    "tests/exp_regex_perf_time.aln",
     "tests/exp_deflate_test.aln",
     "tests/exp_deflate_bomb_time.aln",
     "tests/exp_crypto_test.aln",
@@ -2698,7 +2700,9 @@ export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
     "tests/exp_sketch_test.aln",
     "tests/exp_sketch_scale_test.aln",
     "tests/exp_mime_test.aln",
-    "tests/exp_mime_scale_test.aln"
+    "tests/exp_mime_scale_test.aln",
+    "tests/exp_cron_test.aln",
+    "tests/exp_cron_scale_test.aln"
   ];
   return append(
     srcFs,
@@ -2795,7 +2799,8 @@ function xrtWave1ExpJobs(repo: unknown, envS: unknown, wd: unknown): unknown {
     xrtCmdJob("exp-graphql-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graphql"]), envS, wd, null),
     xrtCmdJob("exp-asn1-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["asn1"]), envS, wd, null),
     xrtCmdJob("exp-sketch-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sketch"]), envS, wd, null),
-    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null)
+    xrtCmdJob("exp-mime-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mime"]), envS, wd, null),
+    xrtCmdJob("exp-cron-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["cron"]), envS, wd, null)
   ];
 }
 

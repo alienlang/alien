@@ -3242,7 +3242,7 @@ xae_dispatch_builtin_d(Bname, ArgVals, Genv, D) ->
         AlCase_1 when AlCase_1 =:= get; AlCase_1 =:= 'map-get' -> {values, xae_b_map_get(ArgVals, Genv), Genv};
         put -> {values, xae_b_put(ArgVals, Genv), Genv};
         'map-put' -> {values, xae_b_map_put(ArgVals, Genv), Genv};
-        numberp -> {values, xae_b_numberp(ArgVals, Genv), Genv};
+        AlCase_2 when AlCase_2 =:= numberp; AlCase_2 =:= integerp -> {values, xae_b_numberp(ArgVals, Genv), Genv};
         symbolp -> {values, xae_b_symbolp(ArgVals, Genv), Genv};
         _ -> GSync = xae_sync_depth(Genv, D),
         {values, V, Ng} = xae_dispatch_builtin(Bname, ArgVals, GSync),
@@ -28141,7 +28141,7 @@ xae_dispatch_pure_1(Bname, ArgVals, Genv) ->
         pairp -> xae_b_pairp(ArgVals, Genv);
         symbolp -> xae_b_symbolp(ArgVals, Genv);
         stringp -> xae_b_stringp(ArgVals, Genv);
-        numberp -> xae_b_numberp(ArgVals, Genv);
+        AlCase_1 when AlCase_1 =:= numberp; AlCase_1 =:= integerp -> xae_b_numberp(ArgVals, Genv);
         fixnump -> xae_b_fixnump(ArgVals, Genv);
         functionp -> xae_b_functionp(ArgVals, Genv);
         eq -> xae_b_eq(ArgVals, Genv);
@@ -28368,6 +28368,7 @@ xae_make_env_ex(IsChild) ->
             symbolp,
             stringp,
             numberp,
+            integerp,
             fixnump,
             functionp,
             eq,

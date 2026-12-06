@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3598,6 +3598,34 @@ pub fn xa_o2_try_sink_slice(vname: Val, rhs: Val, scope: Val, mset: Val, globs: 
                 None
             }
         }
+    }
+}
+
+/// Lowercase constructor name of a parameterized impl's target `(C a ...)`, or nil when the target is not one.
+pub fn xa_tr_bimpl_chead(ty: Val) -> Val {
+    if (pairp(ty) && al_truthy(&(xa_proper_list_p(ty))) && symbolp(head(ty)) && (!head(ty).is_none())) {
+        string_downcase(head(ty).to_string())
+    } else {
+        None
+    }
+}
+
+/// Metadata record of one `(impl ...)` form for the unit's XIF1 interface: a concrete impl keys its record by the
+/// target type, a parameterized one by the target constructor plus its own constraint slot, which is what lets the
+/// linker reject two units implementing one trait for one whole constructor.
+pub fn xa_tr_impl_any_meta(f: Val, hdr: Val) -> Val {
+    if al_truthy(&(xa_tr_pimpl_form_p(f))) {
+        let th = nth(2, f);
+        xa_tr_impl_meta(
+            f,
+            string_downcase(head(th).to_string()),
+            xa_tr_bimpl_chead((if pairp(tail(th)) { nth(1, th) } else { None })),
+            nth(1, f)
+        )
+    } else if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none()) && pairp(tail(hdr))) {
+        xa_tr_impl_meta(f, string_downcase(head(hdr).to_string()), xa_tr_tyname(nth(1, hdr)), None)
+    } else {
+        None
     }
 }
 

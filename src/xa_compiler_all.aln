@@ -48421,20 +48421,9 @@
       (attrs noguard)
       (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wd i64 (val->i64 dstv)) (ws i64 (val->i64 srcv)) (wn i64 (val->i64 nv)))
-        (if (and (== (and (or (or wd ws) wn) 7) 0) (and (> wd 0) (and (> ws 0) (>= wn 0))))
-          (let ((d i64 (sar wd 3)) (s i64 (sar ws 3)) (n i64 (sar wn 3)))
-            (if (and (u<= n 268435456) (and (u>= (+ d n) d) (u>= (+ s n) s)))
-              (tailcall "rt_ffi_memcpy_raw" d s n)))))
-      (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
-             (s i64 (call "rt_ffi_val_to_u64" srcv))
-             (n i64 (call "rt_ffi_val_to_i64" nv)))
-        (if (or (== d 0) (== s 0))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (< n 0) (u> n 268435456))
-          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> n 0)
-          (progn (call "rt_ffi_ptr_add_raw" d n) (call "rt_ffi_ptr_add_raw" s n)))
-        (tailcall "rt_ffi_memcpy_raw" d s n)))
+        (if (or (!= (and (or (or wd ws) wn) 7) 0) (<= wd 0) (<= ws 0) (u> wn 2147483648))
+          (tailcall "rt_ffi_memcpy_slow" dstv srcv nv))
+        (tailcall "rt_ffi_memcpy_raw" (shr wd 3) (shr ws 3) (shr wn 3))))
 
     ;; Builtin (ffi-memset dst byte n): raw foreign memset of n bytes (0 <= n <= 256 MiB, byte in [0,255]); returns n.
     ;; Tier-1 gate: inside a sandbox (a host closure run there) the call is a capability violation.
@@ -49321,86 +49310,160 @@
     (xa-append-fast (xa-air-rt-pal-ffi-strings-and-cleanup))
     (xa-append-fast (xa-air-rt-pal-ffi-scalars))))
 
-;; Zero-copy FFI scan, span-eq & short-span memcpy routines (tier-1 sandbox=2 gated, bounds/wrap checked).
-(def xa-air-rt-pal-ffi-scan-routines ()
+;; Cold slow paths for the zero-copy FFI scan, span-eq, copy-at, and memcpy entrypoints.
+;; Kept out-of-line so the hot entrypoints contain zero calls and compile 100% frameless.
+(def- xa-air-rt-pal-ffi-scan-slow-routines ()
   '(
-    ;; Internal non-overlapping raw memcpy (n in [0, 256 MiB] fits 61-bit fixnum directly); overlap-safe 1..32B.
-    (routine "rt_ffi_memcpy_raw" ((d i64) (s i64) (n i64)) -> (val)
+    ;; Shared cold slow path for rt_ffi_find_json_special (mode 0) and rt_ffi_skip_json_ws (mode 1).
+    (routine "rt_ffi_scan_slow" ((pv val) (sv val) (ev val) (mode i64)) -> (val)
       (attrs noguard)
-      (if (u> n 32) (progn (memcpy (i64->ptr d) (i64->ptr s) n) (ret (fix-word (shl n 3)))))
-      (if (<= n 0) (ret (fix-word 0)))
-      (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
-        (if (u<= n 8)
-          (progn
-            (if (== n 1) (progn (store i8 dp 0 (load i8 sp 0)) (ret (fix-word 8))))
-            (if (== n 2) (progn (store i16 dp 0 (load i16 sp 0)) (ret (fix-word 16))))
-            (if (== n 3) (let ((h i16 (load i16 sp 0)) (b i8 (load i8 sp 2))) (store i16 dp 0 h) (store i8 dp 2 b) (ret (fix-word 24))))
-            (if (== n 4) (progn (store i32 dp 0 (load i32 sp 0)) (ret (fix-word 32))))
-            (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret (fix-word (shl n 3))))))
-        (if (u<= n 16)
-          (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3)))))
-        (impl
-          (x86-64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
-          (aarch64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
-          (portable (let ((q0 i64 (load i64 sp 0)) (q1 i64 (load i64 sp 8)) (q2 i64 (load i64 sp (- n 16))) (q3 i64 (load i64 sp (- n 8)))) (store i64 dp 0 q0) (store i64 dp 8 q1) (store i64 dp (- n 16) q2) (store i64 dp (- n 8) q3) (ret (fix-word (shl n 3))))))))
-    ;; (ffi-find-json-special p start end): zero-copy JSON-special scan over foreign memory.
-    (routine "rt_ffi_find_json_special" ((pv val) (sv val) (ev val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
-        (if (and (== (and (or (or wp ws) we) 7) 0) (> wp 0) (>= ws 0) (>= we ws))
-          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
-            (if (and (u<= hi 268435456) (u>= (+ p hi) p)) (tailcall "rt_w1d_json_special" p lo hi)))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (lo i64 (call "rt_ffi_val_to_i64" sv)) (hi i64 (call "rt_ffi_val_to_i64" ev)))
+      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+             (lo i64 (call "rt_ffi_val_to_i64" sv))
+             (hi i64 (call "rt_ffi_val_to_i64" ev)))
         (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
         (if (> hi 0) (call "rt_ffi_ptr_add_raw" p hi))
-        (tailcall "rt_w1d_json_special" p lo hi)))
-    ;; (ffi-skip-json-ws p start end): zero-copy skip of ASCII JSON whitespace over foreign memory.
-    (routine "rt_ffi_skip_json_ws" ((pv val) (sv val) (ev val)) -> (val)
+        (if (== mode 0)
+          (tailcall "rt_w1d_json_special" p lo hi)
+          (tailcall "rt_w1d_skip_ws_rest" p lo hi))))
+    ;; Cold slow path for rt_ffi_span_eq (non-str, BigInt ptr/off, NULL/OOB/wrap traps).
+    (routine "rt_ffi_span_eq_slow" ((pv val) (offv val) (litv val)) -> (val)
       (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
-        (if (and (== (and (or (or wp ws) we) 7) 0) (> wp 0) (>= ws 0) (>= we ws))
-          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
-            (if (and (u<= hi 268435456) (u>= (+ p hi) p)) (tailcall "rt_w1d_skip_ws_rest" p lo hi)))))
-      (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (lo i64 (call "rt_ffi_val_to_i64" sv)) (hi i64 (call "rt_ffi_val_to_i64" ev)))
-        (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-        (if (or (or (< lo 0) (< hi lo)) (u> hi 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-        (if (> hi 0) (call "rt_ffi_ptr_add_raw" p hi))
-        (tailcall "rt_w1d_skip_ws_rest" p lo hi)))
-    ;; (ffi-span-eq p off lit-str): zero-copy byte compare of foreign p[off..off+len(lit)) vs Alien str.
-    (routine "rt_ffi_span_eq" ((pv val) (offv val) (litv val)) -> (val)
-      (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (let ((wl i64 (val->i64 litv)))
         (if (!= (and wl 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
-        (let* ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)) (lobj i64 (- wl 2)) (n i64 (load i64 (i64->ptr lobj) 8)))
-          (if (and (== (and (or wp wo) 7) 0) (> wp 0) (>= wo 0) (u<= n 268435456))
-            (let* ((p i64 (shr wp 3)) (off i64 (shr wo 3)) (addr i64 (+ p off)))
-              (if (and (u>= addr p) (u>= (+ addr n) addr)) (tailcall "rt_w1d_eq_bytes_val" addr n (+ lobj 16) n))))
-          (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (off i64 (call "rt_ffi_val_to_i64" offv)))
-            (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
-            (if (or (< off 0) (u> n 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
-            (let ((addr i64 (call "rt_ffi_ptr_add_raw" p off)))
-              (if (> n 0) (call "rt_ffi_ptr_add_raw" addr n))
-              (tailcall "rt_w1d_eq_bytes_val" addr n (+ lobj 16) n))))))
-    ;; (ffi-copy-at dst-p dst-off src-p src-off n): non-overlapping copy between offset foreign buffers.
-    (routine "rt_ffi_copy_at" ((dpv val) (dov val) (spv val) (sov val) (nv val)) -> (val)
+        (let* ((n i64 (load i64 (i64->ptr (- wl 2)) 8))
+               (p i64 (call "rt_ffi_val_to_u64" pv))
+               (off i64 (call "rt_ffi_val_to_i64" offv)))
+          (if (== p 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+          (if (or (< off 0) (u> n 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+          (let ((addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+            (if (> n 0) (call "rt_ffi_ptr_add_raw" addr n))
+            (tailcall "rt_w1d_eq_bytes_val" addr n (+ (- (val->i64 litv) 2) 16) n)))))
+    ;; Cold slow path for rt_ffi_copy_at (BigInt ptr/off/len, NULL/computed-NULL/OOB/wrap traps).
+    (routine "rt_ffi_copy_at_slow" ((dpv val) (dov val) (spv val) (sov val) (nv val)) -> (val)
       (attrs noguard)
-      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
-      (let ((wdp i64 (val->i64 dpv)) (wdo i64 (val->i64 dov)) (wsp i64 (val->i64 spv)) (wso i64 (val->i64 sov)) (wn i64 (val->i64 nv)))
-        (if (and (== (and (or (or (or wdp wdo) (or wsp wso)) wn) 7) 0) (> wdp 0) (> wsp 0) (>= wn 0))
-          (let* ((dp i64 (shr wdp 3)) (doff i64 (sar wdo 3)) (sp i64 (shr wsp 3)) (soff i64 (sar wso 3)) (n i64 (shr wn 3)) (d i64 (+ dp doff)) (s i64 (+ sp soff)))
-            (if (and (u<= n 268435456) (> d 0) (> s 0) (if (>= doff 0) (u>= d dp) (u< d dp)) (if (>= soff 0) (u>= s sp) (u< s sp)) (u>= (+ d n) d) (u>= (+ s n) s))
-              (tailcall "rt_ffi_memcpy_raw" d s n)))))
-      (let* ((dp i64 (call "rt_ffi_val_to_u64" dpv)) (doff i64 (call "rt_ffi_val_to_i64" dov)) (sp i64 (call "rt_ffi_val_to_u64" spv)) (soff i64 (call "rt_ffi_val_to_i64" sov)) (n i64 (call "rt_ffi_val_to_i64" nv)))
+      (let* ((dp i64 (call "rt_ffi_val_to_u64" dpv))
+             (doff i64 (call "rt_ffi_val_to_i64" dov))
+             (sp i64 (call "rt_ffi_val_to_u64" spv))
+             (soff i64 (call "rt_ffi_val_to_i64" sov))
+             (n i64 (call "rt_ffi_val_to_i64" nv)))
         (if (or (== dp 0) (== sp 0)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
         (if (or (< n 0) (u> n 268435456)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
         (let ((d i64 (call "rt_ffi_ptr_add_raw" dp doff)) (s i64 (call "rt_ffi_ptr_add_raw" sp soff)))
           (if (or (== d 0) (== s 0)) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
           (if (> n 0) (progn (call "rt_ffi_ptr_add_raw" d n) (call "rt_ffi_ptr_add_raw" s n)))
-          (tailcall "rt_ffi_memcpy_raw" d s n))))))
+          (tailcall "rt_ffi_memcpy_raw" d s n))))
+    ;; Cold slow path for rt_ffi_memcpy (BigInt ptr/len, NULL/OOB/wrap traps).
+    (routine "rt_ffi_memcpy_slow" ((dstv val) (srcv val) (nv val)) -> (val)
+      (attrs noguard)
+      (let* ((d i64 (call "rt_ffi_val_to_u64" dstv))
+             (s i64 (call "rt_ffi_val_to_u64" srcv))
+             (n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (or (== d 0) (== s 0))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (if (or (< n 0) (u> n 268435456))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (if (> n 0)
+          (progn (call "rt_ffi_ptr_add_raw" d n) (call "rt_ffi_ptr_add_raw" s n)))
+        (tailcall "rt_ffi_memcpy_raw" d s n)))
+   ))
+
+;; Zero-copy FFI scan, span-eq & short-span memcpy routines (tier-1 sandbox=2 gated, bounds/wrap checked).
+(def xa-air-rt-pal-ffi-scan-routines ()
+  (xa-append-fast
+    '(
+      ;; Internal non-overlapping raw memcpy (n in [0, 256 MiB] fits 61-bit fixnum directly); overlap-safe 1..32B.
+      (routine "rt_ffi_memcpy_raw" ((d i64) (s i64) (n i64)) -> (val)
+        (attrs noguard)
+        (if (u> n 32) (progn (memcpy (i64->ptr d) (i64->ptr s) n) (ret (fix-word (shl n 3)))))
+        (if (<= n 0) (ret (fix-word 0)))
+        (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
+          (if (u<= n 8)
+            (progn
+              (if (== n 1) (progn (store i8 dp 0 (load i8 sp 0)) (ret (fix-word 8))))
+              (if (== n 2) (progn (store i16 dp 0 (load i16 sp 0)) (ret (fix-word 16))))
+              (if (== n 3) (let ((h i16 (load i16 sp 0)) (b i8 (load i8 sp 2))) (store i16 dp 0 h) (store i8 dp 2 b) (ret (fix-word 24))))
+              (if (== n 4) (progn (store i32 dp 0 (load i32 sp 0)) (ret (fix-word 32))))
+              (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret (fix-word (shl n 3))))))
+          (if (u<= n 16)
+            (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3)))))
+          (impl
+            (x86-64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
+            (aarch64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp (- n 16) v1) (ret (fix-word (shl n 3)))))
+            (portable (let ((q0 i64 (load i64 sp 0)) (q1 i64 (load i64 sp 8)) (q2 i64 (load i64 sp (- n 16))) (q3 i64 (load i64 sp (- n 8)))) (store i64 dp 0 q0) (store i64 dp 8 q1) (store i64 dp (- n 16) q2) (store i64 dp (- n 8) q3) (ret (fix-word (shl n 3))))))))
+      ;; (ffi-find-json-special p start end): frameless zero-copy JSON-special scan over foreign memory.
+      (routine "rt_ffi_find_json_special" ((pv val) (sv val) (ev val)) -> (val)
+        (attrs noguard)
+        (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+        (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
+          (if (or (!= (and (or (or wp ws) we) 7) 0) (<= wp 0) (< ws 0) (< we ws) (u> we 2147483648))
+            (tailcall "rt_ffi_scan_slow" pv sv ev 0))
+          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
+            (if (== lo hi) (ret ev))
+            (impl
+              (x86-64
+                (if (<= (+ lo 16) hi)
+                  (let* ((w (vec i8 16) (vload (vec i8 16) (i64->ptr p) lo))
+                         (bias (vec i8 16) (vbcast (vec i8 16) 96))
+                         (qv (vec i8 16) (vbcast (vec i8 16) 34))
+                         (sv2 (vec i8 16) (vbcast (vec i8 16) 92))
+                         (mk (vec i8 16) (vor w (vor (veq w qv) (veq w sv2))))
+                         (hit i64 (or (vmask mk) (xor (vmask (vadd w bias)) 65535))))
+                    (if (!= hit 0) (ret (fix-word (shl (+ lo (ctz hit)) 3))))
+                    (set! lo (+ lo 16))
+                    (if (== lo hi) (ret ev))))
+                (tailcall "rt_w1d_json_special" p lo hi))
+              (portable
+                (tailcall "rt_w1d_json_special" p lo hi))))))
+      ;; (ffi-skip-json-ws p start end): frameless zero-copy skip of ASCII JSON whitespace over foreign memory.
+      (routine "rt_ffi_skip_json_ws" ((pv val) (sv val) (ev val)) -> (val)
+        (attrs noguard)
+        (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+        (let ((wp i64 (val->i64 pv)) (ws i64 (val->i64 sv)) (we i64 (val->i64 ev)))
+          (if (or (!= (and (or (or wp ws) we) 7) 0) (<= wp 0) (< ws 0) (< we ws) (u> we 2147483648))
+            (tailcall "rt_ffi_scan_slow" pv sv ev 1))
+          (let ((p i64 (shr wp 3)) (lo i64 (shr ws 3)) (hi i64 (shr we 3)))
+            (if (== lo hi) (ret sv))
+            (if (> (zext i64 (load i8 (i64->ptr p) lo)) 32) (ret sv))
+            (tailcall "rt_w1d_skip_ws_rest" p lo hi))))
+      ;; (ffi-span-eq p off lit-str): frameless zero-copy byte compare of foreign p[off..off+len(lit)) vs Alien str.
+      (routine "rt_ffi_span_eq" ((pv val) (offv val) (litv val)) -> (val)
+        (attrs noguard)
+        (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+        (let ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)) (wl i64 (val->i64 litv)))
+          (if (or (!= (and wl 7) 2) (!= (and (or wp wo) 7) 0) (<= wp 0) (< wo 0))
+            (tailcall "rt_ffi_span_eq_slow" pv offv litv))
+          (let* ((lobj i64 (- wl 2)) (n i64 (load i64 (i64->ptr lobj) 8)))
+            (if (u> n 268435456)
+              (tailcall "rt_ffi_span_eq_slow" pv offv litv))
+            (tailcall "rt_w1d_eq_bytes_val" (+ (shr wp 3) (shr wo 3)) n (+ lobj 16) n))))
+      ;; (ffi-copy-at dst-p dst-off src-p src-off n): frameless non-overlapping copy between offset foreign buffers.
+      (routine "rt_ffi_copy_at" ((dpv val) (dov val) (spv val) (sov val) (nv val)) -> (val)
+        (attrs noguard)
+        (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
+        (let ((wdp i64 (val->i64 dpv)) (wdo i64 (val->i64 dov)) (wsp i64 (val->i64 spv)) (wso i64 (val->i64 sov)) (wn i64 (val->i64 nv)))
+          (if (or (!= (and (or (or (or wdp wdo) (or wsp wso)) wn) 7) 0) (<= wdp 0) (<= wsp 0) (u> wn 2147483648))
+            (tailcall "rt_ffi_copy_at_slow" dpv dov spv sov nv))
+          (let ((d i64 (+ (shr wdp 3) (sar wdo 3))))
+            (if (<= d 0) (tailcall "rt_ffi_copy_at_slow" dpv dov spv sov nv))
+            (let ((s i64 (+ (shr wsp 3) (sar wso 3))))
+              (if (<= s 0) (tailcall "rt_ffi_copy_at_slow" dpv dov spv sov nv))
+              (let ((n i64 (shr wn 3)))
+                (if (== n 0) (ret (fix-word 0)))
+                (if (u<= n 16)
+                  (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
+                    (if (u<= n 8)
+                      (progn
+                        (if (== n 1) (progn (store i8 dp 0 (load i8 sp 0)) (ret (fix-word 8))))
+                        (if (== n 2) (progn (store i16 dp 0 (load i16 sp 0)) (ret (fix-word 16))))
+                        (if (== n 3) (let ((h i16 (load i16 sp 0)) (b i8 (load i8 sp 2))) (store i16 dp 0 h) (store i8 dp 2 b) (ret (fix-word 24))))
+                        (if (== n 4) (progn (store i32 dp 0 (load i32 sp 0)) (ret (fix-word 32))))
+                        (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret (fix-word (shl n 3))))))
+                    (let ((b0 i64 (load i64 sp 0)) (b1 i64 (load i64 sp (- n 8)))) (store i64 dp 0 b0) (store i64 dp (- n 8) b1) (ret (fix-word (shl n 3))))))
+                (tailcall "rt_ffi_memcpy_raw" d s n))))))
+     )
+    (xa-air-rt-pal-ffi-scan-slow-routines)))
 
 ;;; Library lifecycle and per-thread runtime management for the runtime PAL.
 
@@ -91450,12 +91513,12 @@ AE U45 ^6CPAaDxD9DbA7DQA4AWD+D !AE0 VhUilrGAIFI7oCAAAg0iFA @7D IFM6IgUOHznBIlYRw
 
 ;; BEGIN GENERATED AIR-M4B RUNTIME pal
 ;; Regenerate with make templates (tests/run_air_m4b_gen_templates.aln); never edit or merge by hand.
-;; Templates for 209 of 209 pal portable runtime routines (1 with an -O2 variant).
+;; Templates for 213 of 213 pal portable runtime routines (1 with an -O2 variant).
 ;; Returns the x86-64 template table for the pal portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-pal ()
-  "rt_pal_init_fsgsbase rt_pal_map_open_flags rt_pal_map_os_errno rt_pal_neg_errno rt_pal_neg_errno_raw rt_pal_mmap_anon rt_pal_mmap_anon_raw rt_pal_munmap rt_pal_munmap_raw rt_pal_mprotect rt_pal_madvise rt_pal_mmap_file_ro rt_pal_jit_wx rt_pal_jit_alloc rt_pal_jit_write_protect rt_pal_jit_icache_invalidate rt_pal_open rt_pal_close rt_pal_read rt_pal_write rt_pal_stat rt_w1s_stat_path rt_pal_fstat rt_w1s_stat_fd rt_pal_mkdir rt_pal_unlink rt_pal_rename rt_pal_readlink rt_pal_getcwd rt_pal_chmod rt_pal_fcntl_nonblock rt_pal_fcntl_cloexec rt_pal_clock_ns rt_pal_nanosleep rt_div_zero rt_pal_getrandom rt_pal_exit rt_pal_pipe rt_pal_self_exe rt_pal_dir_list rt_pal_posix_spawn rt_pal_spawn_exec rt_pal_spawn_exec_search rt_pal_thread_spawn rt_clone_thread rt_pal_spawn_thread rt_pal_thread_handle rt_pal_thread_tryjoin rt_pal_thread_join rt_pal_pthread_trampoline_prep rt_pal_pthread_trampoline_fini rt_pal_pthread_trampoline rt_pal_thread_spawn_tc_opts rt_pal_thread_spawn_tc rt_pal_thread_spawn_tc_lib rt_pal_tid rt_pal_stack_limit rt_main_stk_limit rt_pal_stack_limit_raw rt_pal_sched_yield rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_wait rt_pal_futex_wake rt_pal_sockaddr_to_darwin rt_pal_sun_path_too_long rt_pal_sockaddr_len_darwin rt_pal_sockaddr_from_darwin rt_pal_socket rt_pal_bind rt_pal_listen rt_pal_accept rt_pal_connect rt_pal_sendto rt_pal_sendmsg rt_pal_recvfrom rt_pal_darwin_so_opt rt_pal_setsockopt rt_pal_getsockopt rt_pal_getsockname rt_pal_shutdown rt_pal_poll rt_pal_sys_mmap rt_pal_sys_openat rt_pal_sys_getrandom rt_pal_sys_clock_gettime rt_pal_sys_nanosleep rt_pal_sys_futex rt_pal_sys_fcntl rt_pal_sys_accept4 rt_pal_sys_ppoll rt_pal_sys_pipe2 rt_pal_sys_mkdirat rt_pal_sys_unlinkat rt_pal_sys_renameat rt_pal_sys_readlinkat rt_pal_sys_fchmod rt_pal_sys_fchmodat rt_pal_sys_wait4 rt_pal_waitid_exited_nowait rt_pal_waitid_exited_nowait_nohang rt_pal_sys_kill rt_pal_sys_dup3 rt_pal_sys_ioctl rt_pal_sys_enosys0 rt_pal_sys_enosys1 rt_pal_sys_enosys2 rt_pal_sys_enosys3 rt_pal_sys_enosys4 rt_pal_sys_enosys5 rt_pal_map_rlimit_res rt_pal_map_sig rt_pal_unmap_sig rt_pal_xlate_sigmask rt_pal_sys_sigaction rt_pal_sys_getrlimit rt_pal_sys_prlimit64 rt_pal_sys_fstatat rt_pal_sys_statx rt_ffi_sb_cap_val rt_sb_cap_err rt_ffi_sb_cap_i64 rt_ffi_trap_msg rt_fatal_str rt_ffi_i64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_u64_to_val rt_ffi_val_to_i64 rt_val_to_raw_i64 rt_ffi_val_to_u64 rt_d_ffi_int_ovf rt_err_not_num xstr_17 rt_ffi_val_to_i32 xstr_5 rt_ffi_val_to_u32 xstr_4 rt_ffi_val_to_f64 rt_f64_unbox rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_box_f64 rt_f64_box rt_ffi_bool_to_val rt_val_t rt_ffi_cstr_to_val rt_d_ffi_cstr_term rt_str_alloc rt_d_ffi_null_ptr xstr_22 xstr_23 rt_ffi_val_to_cstr_buf rt_err_not_str rt_d_ffi_oob rt_d_ffi_cstr_nul rt_gc_oom xstr_33 xstr_44 rt_ffi_cleanup_free_node rt_ffi_cleanup_pop_one rt_ffi_cleanup_unwind rt_lib_err_active_add rt_ffi_set_last_err rt_ffi_clear_last_err rt_ffi_set_last_err_val rt_d_ffi_generic_err rt_ffi_ptr_add_raw rt_d_ffi_ptr_ovf xstr_10 xstr_11 rt_ffi_ptr_add rt_ffi_read_bytes rt_alloc xstr_20 xstr_21 rt_ffi_write_bytes rt_d_ffi_not_u8v_or_str xstr_29 xstr_30 xstr_36 rt_ffi_read_str rt_ffi_read_cstr xstr_25 xstr_31 xstr_32 rt_ffi_read_i64 xstr_18 rt_ffi_write_i64 xstr_16 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_memcpy rt_ffi_memcpy_raw xstr_24 rt_ffi_memset xstr_19 rt_ffi_read_f64_vec rt_ffi_read_f64_vec_into rt_w1d_err_not_f64v_val rt_fbip_ffi_read_f64_vec_into xstr_34 rt_ffi_write_f64_vec rt_ffi_read_i64_vec rt_ffi_write_i64_vec rt_w1d_err_not_i64v_val rt_pal_f64_dot_avx rt_pal_f64_dot_sse rt_pal_f64_dot_norm_avx rt_pal_f64_dot_norm_sse rt_pal_f64_box2 rt_ffi_f64_dot_ptr rt_has_avx2_fma rt_w1s_chk_cap xq_32 xq_33 rt_ffi_f64_dot_norm_ptr xq_34 xq_35 rt_ffi_alloc_buf rt_ffi_free_buf xstr_9 rt_b_sys_fd_read_ptr rt_b_sys_fd_read_exact_ptr xstr_26 xstr_27 rt_b_sys_fd_write_ptr rt_ffi_find_json_special rt_w1d_json_special rt_ffi_skip_json_ws rt_w1d_skip_ws_rest rt_ffi_span_eq rt_w1d_eq_bytes_val rt_ffi_copy_at xstr_37 xstr_38 rt_lib_abi_version rt_lib_lock_acquire rt_lib_lock_release rt_lib_set_init_err rt_lib_free_perm_slabs rt_lib_free_scratch rt_lib_release_msgs rt_lib_drain_orphans rt_lib_free_orphans_raw rt_lib_actor_detach rt_lib_tc_free rt_w1s_fut_weak_release_all rt_w2p_sbin_release_all_tc rt_lib_tc_destroy rt_lib_alloc_tc_raw rt_init_main_tc rt_semi_size rt_cli_argc rt_cli_argv rt_hash_seed rt_sym_buckets rt_val_empty_str rt_str_empty rt_d_sym_t rt_intern_buf rt_lib_init_globals_on_tc rt_freeze_const_globals xa_init_program rt_lib_release_globals rt_lib_init_rollback rt_lib_do_init rt_lib_ensure_init rt_lib_init rt_lib_attach_tc rt_lib_thread_detach rt_pal_sched_yield_raw rt_lib_thr_key_set rt_lib_thr_key_clear rt_lib_stop_check rt_lib_wake_actors rt_lib_evict_handshakes rt_lib_reap_all rt_lib_free_msg_slabs rt_msg_slab_cnt rt_msg_slab_head rt_lib_free_xf_blks rt_xf_blk_cnt rt_xf_blk_head rt_lib_stop_pool rt_lib_stop_threads rt_lib_shutdown rt_lib_last_error
-4eAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IVIw1BFSLWE8MtYXon0iLg0YJD JiEBJt4SIgUiIhQSLuEEIlISQg0xAhBAAAAAJt4SYgUiIBSSLuEIIlISoEDwlhUiEUC4AAAAIlI7dNM lh0xEUC4AAAAAAAAAgUis31w xAcZIlIBlAOAAAASJyeXDD IdMwa////XGSHTQJgDAAAAAAAAww 4qLAAAwDFUGSHTQJgDAAAAAAAAww xAcZIlIBlAOAAAww lh0xEUC4AAAAAAAAAMM IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD IlI8Ilo1Il4xpD 4WAAAAQZIdMBlAOAAAAAAAAADD 4yAAAAQZIdMBlAOAAAAAAAAADD IdMw/////XGSHTQJgDAAAAAAAAww 4eBAAAQZIdMBlAOAAAAAAAAADD 4KBAAAQZIdMBlAOAAAAAAAAADD 4GBAAAQZIdMBlAOAAAAAAAAADD 4OBAAAQZIdMBlAOAAAAAAAAADD 4SBAAAQZIdMBlAOAAAAAAAAADD 4+BAAAQZIdMBlAOAAAAAAAAADD 4qAAAAQZIdMBlAOAAAAAAAAADD VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM IN4xCgO lh0iEUCQBAAAINI+C8Ah IlYRojUifjO ItYfojUiGjO VhUilrWATh0gsDCSJOP6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrmATFkV INI7YgUiznUiWjO IlYRgjUifjO NV42P44cAAAAItYfgzUiejO ItYfgj0iFhNSNCHEItYVQjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9BNSL2F8MtYdojUis3V6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJOP6 I1ISOw0idBeTFu9DOGGAAAA Il4zItYdozUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kWGSHTQJgDAAAAAAAAASL2F8IlI7dNM IlYRYzUi3jO ItYfgj0i1hNSLWF0ItYXwz0i1hOSJyeXpD Il41IlowItYXwz0i1hOSJyeXpD ItYRgjUwgPATNiFEMlYXYzUifjO ItYXwz0i1hOSJyeXpD VhUilr2ATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM ItYXwz0i1hOTL2H4IlI7dlO NV42P44eAAAAMlo3IFs5Dg0i9BO6 ItYfgj0iFhNSNCHEItYVQjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSL2H0ItYXwz0i1hOSJyeXpD y/AEHI/DQYh8Pklwy/AWIb2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD INI7QgUi7nUi2nUiXXGSLSQJAFAAAgUhATnC/CgAAAA6 Nt4WDYWSP42wItYXwz0i1hOTL2H4IlI7dlO 4eAAAAguHAAAAE0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD Nt4WDYWSP42wMtYH Nt4WDYWSP42yItYXwz0i1hOTL2H4IlI7dlO x8PSL2F8MtYdojUis3V6 Id8x3////j0idBPTLWH6IlI7dlO INI7ogUiznUiWjO INI7YgUiznUiWjUiRjUi6jUCyjUCKbvwHUHOIV4/+NDSFaPeugUOx3nArfCSJqPSBr+AIFs7DgUiIjUwoPAS9AAAAAxdNgUjMIAS5E9DDGNAAAA IlYRQz0idBeTFu9DESHAAAATL2F2NV424xDT5gNf3gUPAAAAQc3LIVIw+1ASL2H4ItYdQjO IlI8IlY0MloxJlI+JlAwJlYyNlQ+NlAyJlA8BZPwH8QhpCAAAA IlYRwy0idBdTFu9DEuPAAAATL2FwNV42PQo7AAAAIVIwPgosAAAAI1DAAAAEPcopAAAAItYfQj0i1hM6 IlYRQj0i9BMSLWHuoD IlYRIz0idBdTFuNdIhUhAT3QMtYXw2Uhb7XGItYfQzUiejO ItYfQj0i1hMSLWFsItYXwz0i1hOTL2H4IlI7dlO Ml4zIlo8Mlo1ItYXwz0i1hOTL2H4IlI7dlO MtYXwzUiYgUjFA JtbF8p0f5m3NeyUiY8LAAIAAoD INYwCgUiIgUjFA I1IeQ4bAAAAAoD IdMw/////PM
-=AABACADAEAFAGAHAIAJAKALAMANAOAPAQARASATAUAWAYAZAaAbAcAdAeAfAgAhAjAkAlAmAnAoApAqArAtAuAvAwAxAyAzA0A1A2A3A4A6A7A8A9A+A/AABBBCBDBEBFBGBHBIBJBKBLBMBNBOBPBQBRBSBTBUBVBWBXBYBZBaBbBcBdBeBfBgBhBiBjBkBlBmBnBoBpBqBrBsBtBuBvBwBxByBzB0B1B2B3B5B6B8B+BACCCGCICKCMCNCOCQCSCYCfCgChCiCjCkClCnCrCsCwC1C2C6C8C+C/CADBDCDFDHDIDKDMDNDODQDRDSDTDUDVDaDdDeDgDhDkDDDlDnDpDrDuDvDwDxDyDzD0D1D2D3D4D7D8D9DHEKELEMENEOEPEQERESETEUEVEWEXEYEbEeEfEgEhE
+  "rt_pal_init_fsgsbase rt_pal_map_open_flags rt_pal_map_os_errno rt_pal_neg_errno rt_pal_neg_errno_raw rt_pal_mmap_anon rt_pal_mmap_anon_raw rt_pal_munmap rt_pal_munmap_raw rt_pal_mprotect rt_pal_madvise rt_pal_mmap_file_ro rt_pal_jit_wx rt_pal_jit_alloc rt_pal_jit_write_protect rt_pal_jit_icache_invalidate rt_pal_open rt_pal_close rt_pal_read rt_pal_write rt_pal_stat rt_w1s_stat_path rt_pal_fstat rt_w1s_stat_fd rt_pal_mkdir rt_pal_unlink rt_pal_rename rt_pal_readlink rt_pal_getcwd rt_pal_chmod rt_pal_fcntl_nonblock rt_pal_fcntl_cloexec rt_pal_clock_ns rt_pal_nanosleep rt_div_zero rt_pal_getrandom rt_pal_exit rt_pal_pipe rt_pal_self_exe rt_pal_dir_list rt_pal_posix_spawn rt_pal_spawn_exec rt_pal_spawn_exec_search rt_pal_thread_spawn rt_clone_thread rt_pal_spawn_thread rt_pal_thread_handle rt_pal_thread_tryjoin rt_pal_thread_join rt_pal_pthread_trampoline_prep rt_pal_pthread_trampoline_fini rt_pal_pthread_trampoline rt_pal_thread_spawn_tc_opts rt_pal_thread_spawn_tc rt_pal_thread_spawn_tc_lib rt_pal_tid rt_pal_stack_limit rt_main_stk_limit rt_pal_stack_limit_raw rt_pal_sched_yield rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_wait rt_pal_futex_wake rt_pal_sockaddr_to_darwin rt_pal_sun_path_too_long rt_pal_sockaddr_len_darwin rt_pal_sockaddr_from_darwin rt_pal_socket rt_pal_bind rt_pal_listen rt_pal_accept rt_pal_connect rt_pal_sendto rt_pal_sendmsg rt_pal_recvfrom rt_pal_darwin_so_opt rt_pal_setsockopt rt_pal_getsockopt rt_pal_getsockname rt_pal_shutdown rt_pal_poll rt_pal_sys_mmap rt_pal_sys_openat rt_pal_sys_getrandom rt_pal_sys_clock_gettime rt_pal_sys_nanosleep rt_pal_sys_futex rt_pal_sys_fcntl rt_pal_sys_accept4 rt_pal_sys_ppoll rt_pal_sys_pipe2 rt_pal_sys_mkdirat rt_pal_sys_unlinkat rt_pal_sys_renameat rt_pal_sys_readlinkat rt_pal_sys_fchmod rt_pal_sys_fchmodat rt_pal_sys_wait4 rt_pal_waitid_exited_nowait rt_pal_waitid_exited_nowait_nohang rt_pal_sys_kill rt_pal_sys_dup3 rt_pal_sys_ioctl rt_pal_sys_enosys0 rt_pal_sys_enosys1 rt_pal_sys_enosys2 rt_pal_sys_enosys3 rt_pal_sys_enosys4 rt_pal_sys_enosys5 rt_pal_map_rlimit_res rt_pal_map_sig rt_pal_unmap_sig rt_pal_xlate_sigmask rt_pal_sys_sigaction rt_pal_sys_getrlimit rt_pal_sys_prlimit64 rt_pal_sys_fstatat rt_pal_sys_statx rt_ffi_sb_cap_val rt_sb_cap_err rt_ffi_sb_cap_i64 rt_ffi_trap_msg rt_fatal_str rt_ffi_i64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_u64_to_val rt_ffi_val_to_i64 rt_val_to_raw_i64 rt_ffi_val_to_u64 rt_d_ffi_int_ovf rt_err_not_num xstr_17 rt_ffi_val_to_i32 xstr_5 rt_ffi_val_to_u32 xstr_4 rt_ffi_val_to_f64 rt_f64_unbox rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_box_f64 rt_f64_box rt_ffi_bool_to_val rt_val_t rt_ffi_cstr_to_val rt_d_ffi_cstr_term rt_str_alloc rt_d_ffi_null_ptr xstr_22 xstr_23 rt_ffi_val_to_cstr_buf rt_err_not_str rt_d_ffi_oob rt_d_ffi_cstr_nul rt_gc_oom xstr_33 xstr_44 rt_ffi_cleanup_free_node rt_ffi_cleanup_pop_one rt_ffi_cleanup_unwind rt_lib_err_active_add rt_ffi_set_last_err rt_ffi_clear_last_err rt_ffi_set_last_err_val rt_d_ffi_generic_err rt_ffi_ptr_add_raw rt_d_ffi_ptr_ovf xstr_10 xstr_11 rt_ffi_ptr_add rt_ffi_read_bytes rt_alloc xstr_20 xstr_21 rt_ffi_write_bytes rt_d_ffi_not_u8v_or_str xstr_29 xstr_30 xstr_36 rt_ffi_read_str rt_ffi_read_cstr xstr_25 xstr_31 xstr_32 rt_ffi_read_i64 xstr_18 rt_ffi_write_i64 xstr_16 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_memcpy rt_ffi_memcpy_slow rt_ffi_memcpy_raw rt_ffi_memset xstr_19 rt_ffi_read_f64_vec rt_ffi_read_f64_vec_into rt_w1d_err_not_f64v_val rt_fbip_ffi_read_f64_vec_into xstr_34 rt_ffi_write_f64_vec rt_ffi_read_i64_vec rt_ffi_write_i64_vec rt_w1d_err_not_i64v_val rt_pal_f64_dot_avx rt_pal_f64_dot_sse rt_pal_f64_dot_norm_avx rt_pal_f64_dot_norm_sse rt_pal_f64_box2 rt_ffi_f64_dot_ptr rt_has_avx2_fma rt_w1s_chk_cap xq_32 xq_33 rt_ffi_f64_dot_norm_ptr xq_34 xq_35 rt_ffi_alloc_buf rt_ffi_free_buf xstr_9 rt_b_sys_fd_read_ptr rt_b_sys_fd_read_exact_ptr xstr_26 xstr_27 rt_b_sys_fd_write_ptr xstr_24 rt_ffi_find_json_special rt_ffi_scan_slow rt_w1d_json_special rt_ffi_skip_json_ws rt_w1d_skip_ws_rest rt_ffi_span_eq rt_ffi_span_eq_slow rt_w1d_eq_bytes_val rt_ffi_copy_at rt_ffi_copy_at_slow xstr_13 xstr_14 xstr_12 xstr_15 rt_lib_abi_version rt_lib_lock_acquire rt_lib_lock_release rt_lib_set_init_err rt_lib_free_perm_slabs rt_lib_free_scratch rt_lib_release_msgs rt_lib_drain_orphans rt_lib_free_orphans_raw rt_lib_actor_detach rt_lib_tc_free rt_w1s_fut_weak_release_all rt_w2p_sbin_release_all_tc rt_lib_tc_destroy rt_lib_alloc_tc_raw rt_init_main_tc rt_semi_size rt_cli_argc rt_cli_argv rt_hash_seed rt_sym_buckets rt_val_empty_str rt_str_empty rt_d_sym_t rt_intern_buf rt_lib_init_globals_on_tc rt_freeze_const_globals xa_init_program rt_lib_release_globals rt_lib_init_rollback rt_lib_do_init rt_lib_ensure_init rt_lib_init rt_lib_attach_tc rt_lib_thread_detach rt_pal_sched_yield_raw rt_lib_thr_key_set rt_lib_thr_key_clear rt_lib_stop_check rt_lib_wake_actors rt_lib_evict_handshakes rt_lib_reap_all rt_lib_free_msg_slabs rt_msg_slab_cnt rt_msg_slab_head rt_lib_free_xf_blks rt_xf_blk_cnt rt_xf_blk_head rt_lib_stop_pool rt_lib_stop_threads rt_lib_shutdown rt_lib_last_error
+4eAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IVIw1BFSLWE8MtYXon0iLg0YJD JiEBJt4SIgUiIhQSLuEEIlISQg0xAhBAAAAAJt4SYgUiIBSSLuEIIlISoEDwlhUiEUC4AAAAIlI7dNM lh0xEUC4AAAAAAAAAgUis31w xAcZIlIBlAOAAAASJyeXDD IdMwa////XGSHTQJgDAAAAAAAAww 4qLAAAwDFUGSHTQJgDAAAAAAAAww xAcZIlIBlAOAAAww lh0xEUC4AAAAAAAAAMM IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD IlI8Ilo1Il4xpD 4WAAAAQZIdMBlAOAAAAAAAAADD 4yAAAAQZIdMBlAOAAAAAAAAADD IdMw/////XGSHTQJgDAAAAAAAAww 4eBAAAQZIdMBlAOAAAAAAAAADD 4KBAAAQZIdMBlAOAAAAAAAAADD 4GBAAAQZIdMBlAOAAAAAAAAADD 4OBAAAQZIdMBlAOAAAAAAAAADD 4SBAAAQZIdMBlAOAAAAAAAAADD 4+BAAAQZIdMBlAOAAAAAAAAADD 4qAAAAQZIdMBlAOAAAAAAAAADD VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM IN4xCgO lh0iEUCQBAAAINI+C8Ah IlYRojUifjO ItYfojUiGjO VhUilrWATh0gsDCSJOP6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrmATFkV INI7YgUiznUiWjO IlYRgjUifjO NV42P44cAAAAItYfgzUiejO ItYfgj0iFhNSNCHEItYVQjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9BNSL2F8MtYdojUis3V6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJOP6 I1ISOw0idBeTFu9DOGGAAAA Il4zItYdozUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kWGSHTQJgDAAAAAAAAASL2F8IlI7dNM IlYRYjUifjO IlYRYzUi3jO ItYRgjUwgPATNiFEMlYXYzUifjO ItYXwz0i1hOSJyeXpD VhUilr2ATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM ItYXwz0i1hOTL2H4IlI7dlO NV42P44eAAAAMlo3IFs5Dg0i9BO6 ItYfgj0iFhNSNCHEItYVQjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSL2H0ItYXwz0i1hOSJyeXpD y/AEHI/DQYh8Pklwy/AWIb2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD INI7QgUi7nUi2nUiXXGSLSQJAFAAAgUhATnC/CgAAAA6 Nt4WDYWSP42wItYXwz0i1hOTL2H4IlI7dlO 4eAAAAguHAAAAE0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD Nt4WDYWSP42wMtYH Nt4WDYWSP42yItYXwz0i1hOTL2H4IlI7dlO x8PSL2F8MtYdojUis3V6 Id8x3////j0idBPTLWH6IlI7dlO INI7ogUiznUiWjO xAMSDCO+lh0xEUC4AAAAAAAAAMM IlYRwy0idBdTFu9DEuPAAAATL2FwNV42PQo7AAAAIVIwPgosAAAAI1DAAAAEPcopAAAAItYfQj0i1hM6 IlYRQj0i9BMSLWHuoD IlYRIz0idBdTFuNdIhUhAT3QMtYXw2Uhb7XGItYfQzUiejO ItYfQj0i1hMSLWFsItYXwz0i1hOTL2H4IlI7dlO MtYXwzUiYgUjFA JtbF8p0f5m3NeyUiY8LAAIAAoD INYwCgUiIgUjFA I1IeQ4bAAAAAoD IdMw/////PM
+=AABACADAEAFAGAHAIAJAKALAMANAOAPAQARASATAUAWAYAZAaAbAcAdAeAfAgAhAjAkAlAmAnAoApAqArAtAuAvAwAxAyAzA0A1A2A3A4A6A7A8A9A+A/AABBBCBDBEBFBGBHBIBJBKBLBMBNBOBPBQBRBSBTBUBVBWBXBYBZBaBbBcBdBeBfBgBhBiBjBkBlBmBnBoBpBqBrBsBtBuBvBwBxByBzB0B1B2B3B5B6B8B+BACCCGCICKCMCNCOCQCSCYCfCgChCiCjCkClCnCrCsCwC1C2C6C8C+C/CADBDCDFDHDIDKDMDNDODQDRDSDTDUDVDaDdDeDgDhDkDEDmDpDrDuDnDsDvDDD0D1D2D3D4D5D6D7D8D9D+DBECEDENEQERESETEUEVEWEXEYEZEaEbEcEdEeEhEkElEmEnE
 AA U2 ^ !AA0 #AA
 BA U26 ^ !BA0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0ZASNAgAAAAQ2fME0ZASNAABAAAQ2fMI0ZASNAACAAAQ2fMQ0ZASNAAAIAAS3fMgAAAA0ZASNAAACAAS3fMABAAA0ZASNAAABAAS3fMACAAA0ZASNAIAAAQZIdMBlAOAAAAAAAAADD
 CA U5 ^ !CA0 IV4/+RASJi/w4aBAAAww
@@ -91602,70 +91665,74 @@ wC U38 ^VC6BxCaCnC8BCCAC3B $29:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZz
 6C U20 ^VC6B8BCCACnC9B3B $18:GZUS6Aib1xGbgA3bp5GdlJnC !6C0 #ZA @3B VhUilrWATh0gsDBSJOPSJmPSJEv9BfQdhgUh//nArrBSNywNIVYy+FBSFafeHgUO57HZrXAS5kffdhO @CC #aA @AC #bA @nC IVIw1tCSN2D @7C #YA @6B #dA ItIOItYXwjUis3V6 @8B IFc+Dg0i5gUi4jUwgPASJGMSBn/AIlT+1ZRZIdMBlAOAAAAAAAAAItYXwjUis31wItYXwjUis3V6 @9B pD @3B
 8C U18 ^VC6BACCCnC3B $16:GZUS6Aib1xGbgA3bp5GdlJnC !8C0 #ZA @3B #eA INI7IgUiznUiWjUiRjUi6jUCyjUCKbvwHUXKIV4//Jw6igUjUcDSFKtfZgUh2n3CIlj+P4ojAAAArnAS5o/DNOIAAAA6 @CC #gA @AC ItYfgjUiGjO @nC IlYRgjUhATnLMl49oD @AC ItYTgjUiBg7BAAAAlh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNMSN2D @9C #YA @6B #jA IFs+DgUw5PASJqAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wpD @3B
 +C U18 ^VC6BPCCCACnC3B $16:GZUS6Aib1xGbgA3bp5GdlJnC !+C0 #ZA @3B VhUilrWATh0gsDBSJOPSJmPSJEv9BfQdhgUh//nArrBSNywNIVYy+FBSFafeHgUO57XZrXAS5kffehO @CC #aA @AC #bA @nC IVIw1tCSN2D @9C #YA @6B #dA y/AEAg0idBPSJyeXpD @PC IFc+DI/DQEASL2F8IlI7dlO @PC pD @3B
-/C U18 ^VC6BLCCCACnC3B $16:GZUS6Aib1xGbgA3bp5GdlJnC !/C0 #ZA @3B #eA INI7YgUiznUiWjUi5jUCxbfwHUXLIV4//Jw6mwUjccDTJ2F4NV42+lBSFafeLkUO7/gjPCAAAseCJlz+P0IhAAAAoD @CC IlYRYjUifjO @AC ItYfYjUiGjO @nC IlYRYjUhAT3LMl49oD @LC ItYRYL/DRAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wI1YP @9C #YA @6B #jA Ml49oD @LC ItYRgjUw4Pg8PEBA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDnO @3B
+/C U18 ^VC6BLCCCACnC3B $16:GZUS6Aib1xGbgA3bp5GdlJnC !/C0 #ZA @3B #eA INI7YgUiznUiWjUi5jUCxbfwHUXLIV4//Jw6mwUjccDTJ2F4NV42+lBSFafeLkUO7/gjPCAAAseCJlz+P0IhAAAAoD @CC #nA @AC ItYfYjUiGjO @nC IlYRYjUhAT3LMl49oD @LC ItYRYL/DRAAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wI1YP @9C #YA @6B #jA Ml49oD @LC ItYRgjUw4Pg8PEBA4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDnO @3B
 AD U18 ^VC6BCCACnC3B $16:GZUS6Aib1xGbgA3bp5GdlJnC !AD0 #ZA @3B VhUilrWATh0gsDBSJOPSJmPSJEv9BfQdhgUh//nArrBSNywNIVYy+FBSFafeHgUO57ncrXAS5kffrhO @CC #aA @AC #bA @nC IVIw05BSPYLAIFM4DUGSHTQJgDAAAAAAAAASL2F8IlI7dNMSN2D @9C #YA @6B #dA IFc+Dg0D2GASBD+Alh0xEUC4AAAAAAAAAg0idBPSJyeXDnO @3B
 BD U24 ^VC6BDCCCACnC3B $21:GZUS6ASauRXZnVmcg8Wd0BybmBich52ZlpA $22:GZUS6Aib1xGbgA3bp5GdlJnC !BD0 #ZA @3B #eA INI7IgUiznUiWjUiRjUi6jUCyjUCKbvwHU3NIV4//Jw6wgUjUcDSBn/AIVo0+NCSFafeHgUO673BrfBS5oPfSgUhJjXDIFY+/DAAA8gjDDAAAgO @CC #gA @AC ItYfgjUiGjO @nC IlYRgzUi3jO @AC MtYXg3UhbTnYIVIw45CS98PAAAwfmg0D+CcQIOAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wI1YP @vC #YA @6B #jA I1YP @WC #YA @6B #jA IFs+Dg0D+GMQIKAuHAAAAUGSHTQJgDAAAAAAAAASL2F8MtYdojUis31wpD @3B
-CD U26 ^VC6BaCnCDDCCAC3B $23:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $24:GZUS6Aib1xGbgA3bp5GdlJnC !CD0 #ZA @3B #eA INI7YgUiznUiWjUiRjUi6jUCyjUCKbvwHUXQIV4/+xDSFavf3gUhJnnArDDSJqPSBr/AIFs/DgUiIjUw4PAS9AAAAAxdWgUjMIAS5EtcNgUjMYAS5E/DDKOAAAA6 @CC #gA @CC #nA @AC IlYRQz0idBeTFu9DEWIAAAATL2F2NV42PQIeAAAAIVIw4RES9AAAAAxd8gUhA7nGItYfgj0i1BN6 @nC ItYfYj0i1BN6 @nC #oA @DD I1YP @XC #YA @6B #jA I1YP @ED #YA @6B #jA #pA @DD pD @3B
-FD A22 ^VC6BDCaCnC8BCCAC3B $18:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $19:GZUS6ASauRXZnVmcg8Wd0BybmBich52ZlpA $20:GZUS6Aib1xGbgA3bp5GdlJnC !FD0 #ZA @3B #eA #fA @CC #gA @AC #nA @AC IlYRQz0idBeTFu9DECNAAAATL2F2NV42PgIlAAAAJF4+/DAAA8wjHCAAAgUhAj3UI1DAAAAE3tESFCsfxg0i9BOSLWH0oD @nC ItYRgj0iNhNSP4byxI96L8wHAAEiMABSDKcAMtYXQzUOaz37ItYfQj0idBPTLWH6IlI7dlO @8B I1YP @7C #YA @6B #jA I1YP @GD #YA @6B #jA I1YP @uC #YA @6B #jA pD @3B
-HD U23 ^VC6BaCnCtCCCAC3B $20:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $21:GZUS6Aib1xGbgA3bp5GdlJnC !HD0 #ZA @3B #cA @CC #aA @AC IlYRgz0idheTFu9DE+QAAAASFC8DIuNAAAAS9AAAAIwDH+MAAAASFCsfRg0i1BOSBb+AItYfojO @nC #qA @tC ItYTYjUwhjASDmMOIlICMtYXgzUiYhQTFu9DOeGAAAASNiHEItYdoj0iVBOSBL+AIVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpINIyFUGSHTQJgDAAAAAAAAASL2F8IlI7dNMSN2D @uC #YA @6B #dA I1YP @vC #YA @6B #dA pD @3B
-ID U14 ^JDaC6BACHD3B $11:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !ID0 #ZA @3B I14R7j6BPUI @JD #eA INI7IgUiznUiWzUjftPTJ2F4Jt4AIVC+AAAAINI+4UHYIl41oD @AC ItYTgj0iJhASFCMeFgUOIT3LI1YP @qC #YA @6B #jA Il43Mlo9ItYXwz0i1hOSJyeXpD @HD #rA @JD pD @3B pD @JD
-KD U36 ^JDaC6BACHDVCnCCC3B $33:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $34:GZUS6Aib1xGbgA3bp5GdlJnC !KD0 #ZA @3B #sA BdFSDyOIIl4+Jlo9Jl41IlYfYjUjHtPqH8Qh+JAAAwUjftPTJ2F0Jt4AIVC+AAAAINI+48QhOJAAAgUiXjO @AC ItYTYj0iJNASFC8DIKgAAAAS5g8DFmfAAAQZItIBlABAAAQZItIDlA9/AAQZItIFlgBAAAAS5gMSPIUwMtYXQnUODLXBJlz0yBGSFm8DFWaAAAQZItIBlg9/AAASFC8DFOZAAAQZItIBlAUAAAASFCMdTUGSLSQJAFAAAg0g4PwDFKXAAAQZItIBlgCAAAQS5M8DCCWAAAQZItIBlgDAAAQS5M8DD6UAAAATJeP6 @CC IlYRIzUi/jO @AC IlYRAj0iFBNSLCECMtYXI3Uhb/AhuDAAAw0idBcTFu9DI6KAAAQS5M8DFWKAAAQTFu9DOuHAAAATJ6NSBb+AItYfIjO @nC ItYRQjUj4BBSLWHyItYVAjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSJidZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNMSN2D @dC #YA @6B #tA I1YP @LD #YA @6B #tA Ml49Mlo/ItYXwz0i1hOTL2H4IlI7dlO @HD I1YP @dC #YA @6B #tA #uA @JD #uA @JD pD @3B
-MD U24 ^VC6BJDaCnC8BCCAC3B $21:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $22:GZUS6Aib1xGbgA3bp5GdlJnC !MD0 #ZA @3B #eA #fA @CC #gA @AC MtYXg3Uhb/AhwEAAAwUi3nUjOtv9BfwDF+QAAAQTN61+MlYXYn0iLgUghjPAAAASDmPOPUo4AAAANt4WIwUidBNSFC8DIKKAAAQS5M8DHmJAAAA #vA @nC #wA @8B I1YP @vC #YA @6B #jA #rA @JD #rA @JD I1YP @WC #YA @6B #jA pD @3B
-ND U23 ^VC6BaCnCtCCCAC3B $20:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $21:GZUS6Aib1xGbgA3bp5GdlJnC !ND0 #ZA @3B #cA @CC #aA @AC IlYRgz0idheTFu9DEKRAAAASFC8DI6NAAAAS9AAAAIwDHKNAAAASFCsfRg0i1BOSBb+AItYfojO @nC #qA @tC ItYTYjUwhjASBmMiAAAAIlICMtYXgzUiYhQTFu9DOeGAAAASNiHEItYdoj0iVBOSBL+AIVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpINIyFUGSHTQJgDAAAAAAAAASL2F8IlI7dNMSN2D @uC #YA @6B #dA I1YP @vC #YA @6B #dA pD @3B
-OD U24 ^VC6BPDaCnC8BCCAC3B $21:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $22:GZUS6Aib1xGbgA3bp5GdlJnC !OD0 #ZA @3B #eA #fA @CC #gA @AC MtYXg3Uhb/AhzEAAAwUi3nUjOtv9BfwDFKRAAAQTN61+MlYXYn0iLgUghjPAAAASBmPiAAAAPUo4AAAANt4WIwUidBNSFC8DIKKAAAQS5M8DHmJAAAA #vA @nC #wA @8B I1YP @vC #YA @6B #jA #rA @PD #rA @PD I1YP @WC #YA @6B #jA pD @3B
-QD A17 ^ !QD0 VhUilrGAINI7IRc499OwEHedvnMxh327STc4l9+2IlI0INI4wjUiRj0ghDeRxAc68CAAA8wHACAAAAwDfQEAAQc49BxJEHefQ4Cxi3NuFTc49BxZgQc49BhbgQs4djbzEHefQcGQEHefQ4GQELe34WNxh3HEnBGxh3HEuBGxi3NudTc49BxpACAAAQc49BhrACAAAQs4djbxEHefQcKoAAAAEHefQ4KoAAAAELe342Mxh3HEnCMAAAAxh3HEuCMAAAAxi3NuVTc49BxpgDAAAQc49BhrgDAAAQs4djb3IF4xAEAAAgUgGDQAAAQSDCMIJlDyPw4R////JlDw9RFxh3HEnQc49BhLELe34WMxh3HEnBCxh3HEuBCxi3NuNTc49BxZARc49BhbARs4djb1EHefQcGYEHefQ4GYELe342NSBeMgAAAAIFoxACAAAk0gADBxh3HWBTc4th1yEHefYF86o8wHACAAAAgZP8BRAAAxh3HEPQc49BhFELe94KMSDeMIINoxgk0gATQSNCEBIlD0+xNxj3XGBHQx4fnZPgVwJ1IQCgUOQ/HHm9AEPY2DQYhZPklym9AWBj0gHDBSDaMEJNIwCY2DvhsZPUBwy/AWInUOQzXIm9QENBrZPARRwi7BAAAAlh0xEUC4AAAAAAAAAgUis31w #xA
-RD A11 ^ !RD0 VhUilrGAINI7IZ2DvDsZP8eym9w7Sb2DvvNSJCNSDCO+xk86d9wHACAAAAwDfAEAm9AEnY2DQ4iZPkV5m9AWEb2DQcGEm9AEuBhZPkV5m9AWMb2DQcGIm9AEuBiZPkV5m9AWUb2DQcGMm9AEuBjZPkV5m9AWcj0gHDESDaMQINYwIgUOBzXqm9AWBb2DYNtZPglwrfyDfAIAAAAAP8BQAY2DQ8gZPAhFm9QWKb2DYFMSDeMEINoxQg0gBLASNGkAIlD0+ttZP8Gym9QFAL/DYhMS5ENfhY2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD #xA
+CD U9 ^DDED3B !CD0 lh0iEUCQBAAAINI+CQ3OIlI+IlA8IlA0oeQdmgUh/7XIIVo9+xRQ7CAAAAIT5o9dRgUwvPASB7+AIFs6DkO @ED FFz2pD @DD FFz2pD @3B
+FD A22 ^VC6BDCaCnC8BCCAC3B $18:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $19:GZUS6ASauRXZnVmcg8Wd0BybmBich52ZlpA $20:GZUS6Aib1xGbgA3bp5GdlJnC !FD0 #ZA @3B #eA #fA @CC #gA @AC #oA @AC IlYRQz0idBeTFu9DECNAAAATL2F2NV42PgIlAAAAJF4+/DAAA8wjHCAAAgUhAj3UI1DAAAAE3tESFCsfxg0i9BOSLWH0oD @nC ItYRgj0iNhNSP4byxI96L8wHAAEiMABSDKcAMtYXQzUOaz37ItYfQj0idBPTLWH6IlI7dlO @8B I1YP @7C #YA @6B #jA I1YP @GD #YA @6B #jA I1YP @uC #YA @6B #jA pD @3B
+HD U23 ^VC6BaCnCtCCCAC3B $20:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $21:GZUS6Aib1xGbgA3bp5GdlJnC !HD0 #ZA @3B #cA @CC #aA @AC IlYRgz0idheTFu9DE+QAAAASFC8DIuNAAAAS9AAAAIwDH+MAAAASFCsfRg0i1BOSBb+AItYfojO @nC #pA @tC ItYTYjUwhjASDmMOIlICMtYXgzUiYhQTFu9DOeGAAAASNiHEItYdoj0iVBOSBL+AIVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpINIyFUGSHTQJgDAAAAAAAAASL2F8IlI7dNMSN2D @uC #YA @6B #dA I1YP @vC #YA @6B #dA pD @3B
+ID U14 ^JDaC6BACHD3B $11:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !ID0 #ZA @3B I14R7j6BPUI @JD #eA INI7IgUiznUiWzUjftPTJ2F4Jt4AIVC+AAAAINI+4UHYIl41oD @AC ItYTgj0iJhASFCMeFgUOIT3LI1YP @qC #YA @6B #jA Il43Mlo9ItYXwz0i1hOSJyeXpD @HD #qA @JD pD @3B pD @JD
+KD U36 ^JDaC6BACHDVCnCCC3B $33:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $34:GZUS6Aib1xGbgA3bp5GdlJnC !KD0 #ZA @3B #rA BdFSDyOIIl4+Jlo9Jl41IlYfYjUjHtPqH8Qh+JAAAwUjftPTJ2F0Jt4AIVC+AAAAINI+48QhOJAAAgUiXjO @AC ItYTYj0iJNASFC8DIKgAAAAS5g8DFmfAAAQZItIBlABAAAQZItIDlA9/AAQZItIFlgBAAAAS5gMSPIUwMtYXQnUODLXBJlz0yBGSFm8DFWaAAAQZItIBlg9/AAASFC8DFOZAAAQZItIBlAUAAAASFCMdTUGSLSQJAFAAAg0g4PwDFKXAAAQZItIBlgCAAAQS5M8DCCWAAAQZItIBlgDAAAQS5M8DD6UAAAATJeP6 @CC IlYRIzUi/jO @AC IlYRAj0iFBNSLCECMtYXI3Uhb/AhuDAAAw0idBcTFu9DI6KAAAQS5M8DFWKAAAQTFu9DOuHAAAATJ6NSBb+AItYfIjO @nC ItYRQjUj4BBSLWHyItYVAjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKSJidZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNMSN2D @dC #YA @6B #sA I1YP @LD #YA @6B #sA Ml49Mlo/ItYXwz0i1hOTL2H4IlI7dlO @HD I1YP @dC #YA @6B #sA #tA @JD #tA @JD pD @3B
+MD U24 ^VC6BJDaCnC8BCCAC3B $21:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $22:GZUS6Aib1xGbgA3bp5GdlJnC !MD0 #ZA @3B #eA #fA @CC #gA @AC MtYXg3Uhb/AhwEAAAwUi3nUjOtv9BfwDF+QAAAQTN61+MlYXYn0iLgUghjPAAAASDmPOPUo4AAAANt4WIwUidBNSFC8DIKKAAAQS5M8DHmJAAAA #uA @nC #vA @8B I1YP @vC #YA @6B #jA #qA @JD #qA @JD I1YP @WC #YA @6B #jA pD @3B
+ND U23 ^VC6BaCnCtCCCAC3B $20:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $21:GZUS6Aib1xGbgA3bp5GdlJnC !ND0 #ZA @3B #cA @CC #aA @AC IlYRgz0idheTFu9DEKRAAAASFC8DI6NAAAAS9AAAAIwDHKNAAAASFCsfRg0i1BOSBb+AItYfojO @nC #pA @tC ItYTYjUwhjASBmMiAAAAIlICMtYXgzUiYhQTFu9DOeGAAAASNiHEItYdoj0iVBOSBL+AIVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpINIyFUGSHTQJgDAAAAAAAAASL2F8IlI7dNMSN2D @uC #YA @6B #dA I1YP @vC #YA @6B #dA pD @3B
+OD U24 ^VC6BPDaCnC8BCCAC3B $21:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $22:GZUS6Aib1xGbgA3bp5GdlJnC !OD0 #ZA @3B #eA #fA @CC #gA @AC MtYXg3Uhb/AhzEAAAwUi3nUjOtv9BfwDFKRAAAQTN61+MlYXYn0iLgUghjPAAAASBmPiAAAAPUo4AAAANt4WIwUidBNSFC8DIKKAAAQS5M8DHmJAAAA #uA @nC #vA @8B I1YP @vC #YA @6B #jA #qA @PD #qA @PD I1YP @WC #YA @6B #jA pD @3B
+QD A17 ^ !QD0 VhUilrGAINI7IRc499OwEHedvnMxh327STc4l9+2IlI0INI4wjUiRj0ghDeRxAc68CAAA8wHACAAAAwDfQEAAQc49BxJEHefQ4Cxi3NuFTc49BxZgQc49BhbgQs4djbzEHefQcGQEHefQ4GQELe34WNxh3HEnBGxh3HEuBGxi3NudTc49BxpACAAAQc49BhrACAAAQs4djbxEHefQcKoAAAAEHefQ4KoAAAAELe342Mxh3HEnCMAAAAxh3HEuCMAAAAxi3NuVTc49BxpgDAAAQc49BhrgDAAAQs4djb3IF4xAEAAAgUgGDQAAAQSDCMIJlDyPw4R////JlDw9RFxh3HEnQc49BhLELe34WMxh3HEnBCxh3HEuBCxi3NuNTc49BxZARc49BhbARs4djb1EHefQcGYEHefQ4GYELe342NSBeMgAAAAIFoxACAAAk0gADBxh3HWBTc4th1yEHefYF86o8wHACAAAAgZP8BRAAAxh3HEPQc49BhFELe94KMSDeMIINoxgk0gATQSNCEBIlD0+xNxj3XGBHQx4fnZPgVwJ1IQCgUOQ/HHm9AEPY2DQYhZPklym9AWBj0gHDBSDaMEJNIwCY2DvhsZPUBwy/AWInUOQzXIm9QENBrZPARRwi7BAAAAlh0xEUC4AAAAAAAAAgUis31w #wA
+RD A11 ^ !RD0 VhUilrGAINI7IZ2DvDsZP8eym9w7Sb2DvvNSJCNSDCO+xk86d9wHACAAAAwDfAEAm9AEnY2DQ4iZPkV5m9AWEb2DQcGEm9AEuBhZPkV5m9AWMb2DQcGIm9AEuBiZPkV5m9AWUb2DQcGMm9AEuBjZPkV5m9AWcj0gHDESDaMQINYwIgUOBzXqm9AWBb2DYNtZPglwrfyDfAIAAAAAP8BQAY2DQ8gZPAhFm9QWKb2DYFMSDeMEINoxQg0gBLASNGkAIlD0+ttZP8Gym9QFAL/DYhMS5ENfhY2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD #wA
 SD A14 ^ !SD0 VhUilrGAINI7IRc499OwEHedvnMxh327STc4l9+2EHeXvTOxhX17tTc4N9u9EHeRv/PSJCNSDCO8xk86r9wHAQcY9BhBEHWfQ8AxCXLuATsw9iL4EHWfQYEIEHWfQ8EIELct4iMxC3LuoTcY9BhRARcY9BxTARsw1iL0ELcv4CPxh1HEGBGxh1HEPBGxCXLuYTsw9iL+IF4xACAAAgUgGDIAAAASDGMEIlTw8NJxh3HWBTc4th1yEHefYFMxh3FWNTc4Nh11EHedYp86j8wHAQc49BhFEHefQ8BxiXOuCTs4tjryIN4xgg0gGDCSDGMBI1YQEgUOQ731EPefZIcAEPefZscAFj/dm9AWCb2DYtMSNGkAIlD0/RiZPAhFm9AEfY2DZptZPg1wm9QWSb2DYpMSDeMEINoxQg0gBLgZP8G0m9QFAL/DYBtZP8Wwm9QFJL/DYFMS5ENfrY2DRUEsm9AENBrZPERVwa2DQUEs4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNs8PAhDy/AEfI/DZlt8Pg10y/QWJL/DYFsZPERRwa2DQ0Esm9QEVBrZPARRwi7BAAAAlh0xEUC4AAAAAAAAAgUis31w
 TD A11 ^ !TD0 VhUilrGAINI7IZ2DvDsZP8eym9w7Sb2DvvNSJCNSDCO/xk86J9wHACAAAAwDfAEAm9AEmY2DQ8iZPkF7m9AWFb2DZRuZPgF1m9AEmBhZPAxbQY2DZxuZPgVzm9QWkb2DYxNSDeMIINoxgg0gBTAS5EMf9a2DYFsZPg10I1YQCgUOQ/HJm9AEOY2DQ8hZPkV2m9AWDb2DZlsZPgV0IN4xQg0gGDBSDGsAm9wbIb2DVAs8PgFym9wbCb2DVIt8PglwIlT08tiZPERTgb2DRUEsm9AENBrZPARRgj7BAAAAlh0xEUC4AAAAAAAAAgUis31wy/AEWI/DQ8h8Pkl2y/AWLL/DZJt8Pglwm9QENBuZPERRwa2DQ0Esm9AEFBOuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD
 UD U4 ^tC !UD0 VhUilrGAINI7YwUignUjMRCIMlT62lm8PERRwL/DR0E6/CCAAAA6 @tC IdMAYDBAAw0idBPTJiFCIdMQQgNEAAATL2F6MlIWYgUiBj0gJXASDCMEINIyFgUiCjUiIH0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASJyeXDnUiMj0xAgNEAAg8PEBQIg0xABB2QAAAy/QEIhBSJGMSDmcBINIwQg0gIXASJKMSJicQ7KAAAAQZMlIHlgNAAAATN2FElxUicUC4AAAAIlI7dNM
-VD U34 ^aC6BPCVCWDQDRDCCACXD $30:GZUS6Aib1xGbgA3bp5GdlJnC $31:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA '32:0.0 '33:0.0 !VD0 #sA BdF #yA @XD IlI2MlY8Mlo+Mlo9Mlg/Ilg3AZvxHUHDIlo3Mlg9PkIEBAAAIl43oD @CC #nA @CC IlYRQzUi/jO @AC IVIwPgItAAAAI1DAAAAEPcIqAAAAIVIwPQ4vBAAAMtYXY3UhbT3YMtYXQ3UhbTnWINI+EwHMItYD @WD IVYy0RCSL2H2Mlo3IlowoD @QD #uA @PC ItYfYzUiejUiCjO @RD #uA @PC I1YP @zC #YA @6B #tA I1YP @4C #YA @6B #tA IFs+DgUhS/AitCAAAgUg6DAAAAxDHCKAAAASFK9DE+OAAAASBj/AIFc+DgUhAT3VIVYy0JFSDqPB8xCSLWD @WD IVo90BCSJeMSJ6M6 @QD #uA @PC Il4xIlozoD @RD #uA @PC I1YP @zC #YA @6B #tA I1YP @4C #YA @6B #tA MtYH @YD #zA @PC MtYH @ZD #zA @PC
-aD U36 ^aC6BUDVCWDSDTDCCACXD $30:GZUS6Aib1xGbgA3bp5GdlJnC $31:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA '32:0.0 '33:0.0 '34:0.0 '35:0.0 !aD0 #sA BdF #yA @XD IlI2MlY8Mlo+Mlo9Mlg/Ilg3AZvxHUHDIlo3Mlg9PkoVBAAAIl43oD @CC #nA @CC IlYRQzUi/jO @AC IVIwPgo5AAAAI1DAAAAEPco2AAAAIVIwPQ4RCAAAMtYXY3Uhb/Ah9BAAAw0idBdTFuNd0h0g4TAf9g0iNA @WD IVYy0FDSL2H2Mlo3lh0xEUC4AAAAAAAAAgUiCjO @SD #uA @UD ItYfYzUieXGSHTQJgDAAAAAAAAASJKM6 @TD #uA @UD I1YP @zC #YA @6B #0A I1YP @4C #YA @6B #0A IFs+DgUhS/AibDAAAgUg6DAAAAxDH6MAAAASFK9DEGUAAAASBj/AIFc+DgUhATXcIVYy0xGSDqPB8lDSLWD @WD IVo901CSJeMSJ6cZIdMBlAOAAAAAAAAAoD @SD #uA @UD Il4xIlozlh0xEUC4AAAAAAAAAgO @TD #uA @UD I1YP @zC #YA @6B #0A I1YP @4C #YA @6B #0A MtYH @YD #1A @ZD #2A @UD MtYH @bD #1A @cD #2A @UD
+VD U34 ^aC6BPCVCWDQDRDCCACXD $30:GZUS6Aib1xGbgA3bp5GdlJnC $31:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA '32:0.0 '33:0.0 !VD0 #rA BdF #xA @XD IlI2MlY8Mlo+Mlo9Mlg/Ilg3AZvxHUHDIlo3Mlg9PkIEBAAAIl43oD @CC #oA @CC IlYRQzUi/jO @AC IVIwPgItAAAAI1DAAAAEPcIqAAAAIVIwPQ4vBAAAMtYXY3UhbT3YMtYXQ3UhbTnWINI+EwHMItYD @WD IVYy0RCSL2H2Mlo3IlowoD @QD #tA @PC ItYfYzUiejUiCjO @RD #tA @PC I1YP @zC #YA @6B #sA I1YP @4C #YA @6B #sA IFs+DgUhS/AitCAAAgUg6DAAAAxDHCKAAAASFK9DE+OAAAASBj/AIFc+DgUhAT3VIVYy0JFSDqPB8xCSLWD @WD IVo90BCSJeMSJ6M6 @QD #tA @PC Il4xIlozoD @RD #tA @PC I1YP @zC #YA @6B #sA I1YP @4C #YA @6B #sA MtYH @YD #yA @PC MtYH @ZD #yA @PC
+aD U36 ^aC6BUDVCWDSDTDCCACXD $30:GZUS6Aib1xGbgA3bp5GdlJnC $31:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA '32:0.0 '33:0.0 '34:0.0 '35:0.0 !aD0 #rA BdF #xA @XD IlI2MlY8Mlo+Mlo9Mlg/Ilg3AZvxHUHDIlo3Mlg9PkoVBAAAIl43oD @CC #oA @CC IlYRQzUi/jO @AC IVIwPgo5AAAAI1DAAAAEPco2AAAAIVIwPQ4RCAAAMtYXY3Uhb/Ah9BAAAw0idBdTFuNd0h0g4TAf9g0iNA @WD IVYy0FDSL2H2Mlo3lh0xEUC4AAAAAAAAAgUiCjO @SD #tA @UD ItYfYzUieXGSHTQJgDAAAAAAAAASJKM6 @TD #tA @UD I1YP @zC #YA @6B #zA I1YP @4C #YA @6B #zA IFs+DgUhS/AibDAAAgUg6DAAAAxDH6MAAAASFK9DEGUAAAASBj/AIFc+DgUhATXcIVYy0xGSDqPB8lDSLWD @WD IVo901CSJeMSJ6cZIdMBlAOAAAAAAAAAoD @SD #tA @UD Il4xIlozlh0xEUC4AAAAAAAAAgO @TD #tA @UD I1YP @zC #YA @6B #zA I1YP @4C #YA @6B #zA MtYH @YD #0A @ZD #1A @UD MtYH @bD #0A @cD #1A @UD
 dD U12 ^aC6BcC+BFAAC3B $10:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !dD0 #ZA @3B #WA @AC IVIw+RDS9AAAAAxdsgUj4+/DAAASBeOAw///oD @FA IVIw+tDS9AA8///dzgUiHjUis3V6 @+B I1YP @pC #YA @6B #XA oD @cC #XA pD @3B
 eD U12 ^VC6BaCnCHACCAC3B $9:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $10:GZUS6Aib1xGbgA3bp5GdlJnC !eD0 #ZA @3B #kA @CC #aA @AC MtYXo3Uhb/Ah+BAAAgUhA7nTI1DAAAAE3ZETNi5/PAAAJF44AA///zUidBOSL2H6Mlo3oD @nC ItYfoj0i1BO6 @HA #dA I1YP @fD #YA @6B #dA I1YP @pC #YA @6B #dA pD @3B
-gD A20 ^VC6BaC8BnCSAACCC3B $17:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $18:GZUS6Aib1xGbgA3bp5GdlJnC !gD0 #ZA @3B #eA #fA @AC #gA @CC #nA @AC IlYRQz0idhdTFu9DEaLAAAASFC8DI6HAAAAS9AAAAAxDHKHAAAATL2F4NV42Pgo1AAAAJF4+/////9wjJDAAAgUhA/AhtCAAAg0i9hNSJaM6 @nC IdMw8////vOIP8BgAAAAA8wHACAAAAAkItYfgj0i1hNSLWF0oD @SA INI+8TX6Il4xItYXwz0i1hOSJyeXpD @8B I1YP @FC #YA @6B #jA I1YP @7C #YA @6B #jA #3A @8B #4A @8B pD @3B
-hD U29 ^VC6BaC8BnCSAACCC3B $26:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $27:GZUS6Aib1xGbgA3bp5GdlJnC !hD0 #ZA @3B #eA #5A @AC #gA @CC #nA @AC IlYRQz0idhdTFu9DEqRAAAASFC8DIKOAAAAS9AAAAAxDHaNAAAATL2F4NV42PgYZBAAAJF4+/////9wjYFAAAgUhA/Ah8EAAAg0i9hNSJaM6 @nC IdcRIDAAAAASLWEyMtYXQzUOY/QjCFAAAg0i1hNTL2FyMFg3ItYVQzUKaj0i9BO6 @SA INI+8TnRIVIw41CdZw0idhMTBgNSJWEyMtYXQzUOYzHxpHQAAAATL2FyNV42PQotAAAApnJAAAASJeMSL2F8MtYdojUis3V6 @8B ItYRIz0idBNT5g9DMi4///f6FDAAAg0idBPTLWH6IlI7dlO @8B I1YP @iD #YA @6B #jA I1YP @jD #YA @6B #jA Id8x/////j0idBPTLWH6IlI7dlO @8B #3A @8B #3A @8B #4A @8B ItYfInuM////pD @3B
-kD U27 ^VC6BaC8BnCTAACCC3B $24:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $25:GZUS6Aib1xGbgA3bp5GdlJnC !kD0 #ZA @3B #eA #5A @AC #gA @CC #nA @AC IlYRQz0idhdTFu9DEiQAAAASFC8DICNAAAAS9AAAAAxDHSMAAAATL2F4NV42PgIQBAAAJF4+/////9wjzEAAAgUhA/AhXEAAAg0i9hNSJaM6 @nC IdcRIDAAAAASLWEyMtYXQzUOY/QjdEAAAg0i1hNTL2FyMFg3ItYVQzUKaj0i9BO6 @TA INI+8THOIVIw49xDE6KAAAATL2FyMFA2IlYRIz0idBNT5gNfAnO2AAAAIl4xItYXwz0i1hOSJyeXpD @8B ItYRIz0idBNT5gNfamusAAAAItYXwz0i1hOSJyeXpD @8B I1YP @ED #YA @6B #jA I1YP @3C #YA @6B #jA Id8x7////j0idBPTLWH6IlI7dlO @8B #3A @8B #4A @8B ItYfIneR////pD @3B
-DD U23 ^ !DD0 IlI0INo+g8whiFAAAgUhS/gjFFAAAg0g6jgdkh0g6DhdwM/DvZASNiE8M1IHOMfQP82Cz/wfHwUjc8w8B9wfLgUwgPQZIdMBlAOAAAAAAAAADj0iOgUjShPTNyhFJt4EIl4DI1IS4zUjc8QSJOBSBD+Alh0xEUC4AAAAAAAAAMMSDqfAPQ4rAAAAINo+C8AhHCAAAg0g6PAdWh0g6TAdysoDINWyI1oU8zUjcYRQLOBSjJdiPgUjIxPTNyxDBl4EIFM4DUGSHTQJgDAAAAAAAAwwLaASjBciHgLIAAAAINI44XGSHTQJgDAAAAAAAAwwI9wvGg0D26kAI9gvJbWiHAEiPJAuYAAAAg0ggjfZIdMBlAOAAAAAAAAADj0D/agZJeAuQAAAAg0ggjfZIdMBlAOAAAAAAAAADj0D2aASP4LwAh4B4iAAAAASDCO+lh0xEUC4AAAAAAAAAMcMAj0ggjfZIdMBlAOAAAAAAAAADjUhS7nYIlY0INo+AN3RIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lDTPYrHEh4HINoxBg0gHHASDqeA1tOSBD+Alh0xEUC4AAAAAAAAAMMSBn+AzjUpINo4HQXBIlY0zTKSBD+Alh0xEUC4AAAAAAAAAMM
-lD U25 ^VC6BaCnCmDCCAC3B $22:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $23:GZUS6Aib1xGbgA3bp5GdlJnC !lD0 #ZA @3B #eA #6A oD @CC #gA @AC #nA @AC #7A @nC #oA @mD I1YP @WC #YA @6B #jA I1YP @XC #YA @6B #jA #pA @mD pD @3B
-nD U25 ^VC6BaCnCoDCCAC3B $22:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $23:GZUS6Aib1xGbgA3bp5GdlJnC !nD0 #ZA @3B #eA #6A oD @CC #gA @AC #nA @AC #7A @nC #oA @oD I1YP @WC #YA @6B #jA I1YP @XC #YA @6B #jA #pA @oD pD @3B
-pD U26 ^ZCqDVC6BaCnCCCAC3B $23:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $24:GZUS6Aib1xGbgA3bp5GdlJnC !pD0 #ZA @3B VhUilrWATh0gsDCSJOPSNKk/oewDF+TAAAASJCPTNql/MlYXo30ibhATJ2F4IlY+IlQ82H8B1hDSF+vfzgUh2jnLJF4+AAAAQYnArPCSJmPSBn+AIFM6DgUjEEAS5gscPgUiBzUAZjUOB/wgLDAAAgO @CC IlYRYjUifjO @AC MtYXY3Uhb/AhCCAAAgUhAjnUMtYXgnUg7DAAAAxdFh0i9hNSJaM6 @nC IlYRYz0idBeTFutfMgUiHj0i1BO6 @nC ItYVoj0gCDBSL2H2ItYdgjUixj0idBPSJyeXpD @qD I1YP @XC #YA @6B #dA I1YP @ED #YA @6B #dA ItYVoj0gCDBSJeMTJ6NTJmNSL2F8IlI7dlO @qD oD @ZC #dA pD @3B
-rD U39 ^VC6BaCnCDDCCAC3B $37:GZUS6Aib1xGbgA3bp5GdlJnC $38:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !rD0 VhUilrGBTFkVBdlaHg0gsjCSJOfSJadSJ+MTJWE2lh0iEUCQBAAAINI+C8AhhJAAAA #8A IV4/P4IoAAAAIVYyP44lAAAAIVo95VQ6NCAAAkUi4nUwoPASBj/AIFc6D0Ui7nUw7PATJ2F0IFs7D0UjMAQSJqcTBoNSB6PAAAAE3xVTFmsfX1UhS7nUIVIw5tQT5E8DSC8D2C86J0UOB/wkA/gtAjUhATHNNV425tQS5o8DSC8D2C86JkUOK/wkA/gtAjUhATnFJ1IBxwUOILXDJ1IBywUOQ/wg1FAAAgO @CC IlYRQjUifjO @AC IlYRIzUi3jO @CC IlYRAzUi/jO @AC IlYR4i0i9hN6 @AC #9A @nC #+A @nC #/A @nC ItYfIj0i1BL6 @nC #AB @DD I1YP @sD #YA @6B #tA I1YP @tD #YA @6B #tA I1YP @sD #YA @6B #tA #BB @DD #uA @3B
-uD U2 ^ !uD0 4GAAAAww
-vD U2 ^ !vD0 #AA
-wD U2 ^ !wD0 #AA
-xD U2 ^ !xD0 #AA
-yD U2 ^ !yD0 #AA
-zD U27 ^IA !zD0 IV4/PQoeBAAAVhUilrGAINI74hUi9BPSL+DSLWE8ItIcQw0iYhBTJ2F6MtIWgwUidBOTLiFMMlYXYz0iYhDTJ2F0MtImohAAAwUidhMSF+PdMgUh2/nArXA6 @IA MtYXo3UhbTnIIlYRwi0iFBOT5gNSLWEs3Jw6Pg0i1BOTp4NTJ+N6 @IA MtYXY3UhbT3GMtYXQ3Uhb/nArDBTJ6NSBb+AItYfYjO @IA MtYXIn0g7D0dGwUidh+6Ig0xFhOQAAAAIdcRgDAAAAASJWEsItYRgz0idhOT5gdfHh0iFBPSFAHCAAASL2E4IFc4DgUAIj0i4gUh/TXEIdMAAAAAA4LAABAAoD @IA ItYRgj0gAHASJWE4IlYRwy0idhOT5gNf5i0iFBPSHDAAAAAAIdMQIAAAAAASHDEGAAAAAg0xABCAAAAAIdMQwAAAAAASHDEOAAAAAg0xAiFCAAAAAAAAIdMgghAAAAAAAAASHDIaIAAAAAAAAg7BAAAAIlI7dNM #AA
-0D U2 ^ !0D0 #AA
-1D U2 ^ !1D0 #BA
+gD A20 ^VC6BaC8BnCSAACCC3B $17:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $18:GZUS6Aib1xGbgA3bp5GdlJnC !gD0 #ZA @3B #eA #fA @AC #gA @CC #oA @AC IlYRQz0idhdTFu9DEaLAAAASFC8DI6HAAAAS9AAAAAxDHKHAAAATL2F4NV42Pgo1AAAAJF4+/////9wjJDAAAgUhA/AhtCAAAg0i9hNSJaM6 @nC IdMw8////vOIP8BgAAAAA8wHACAAAAAkItYfgj0i1hNSLWF0oD @SA INI+8TX6Il4xItYXwz0i1hOSJyeXpD @8B I1YP @FC #YA @6B #jA I1YP @7C #YA @6B #jA #2A @8B #3A @8B pD @3B
+hD U29 ^VC6BaC8BnCSAACCC3B $26:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $27:GZUS6Aib1xGbgA3bp5GdlJnC !hD0 #ZA @3B #eA #4A @AC #gA @CC #oA @AC IlYRQz0idhdTFu9DEqRAAAASFC8DIKOAAAAS9AAAAAxDHaNAAAATL2F4NV42PgYZBAAAJF4+/////9wjYFAAAgUhA/Ah8EAAAg0i9hNSJaM6 @nC IdcRIDAAAAASLWEyMtYXQzUOY/QjCFAAAg0i1hNTL2FyMFg3ItYVQzUKaj0i9BO6 @SA INI+8TnRIVIw41CdZw0idhMTBgNSJWEyMtYXQzUOYzHxpHQAAAATL2FyNV42PQotAAAApnJAAAASJeMSL2F8MtYdojUis3V6 @8B ItYRIz0idBNT5g9DMi4///f6FDAAAg0idBPTLWH6IlI7dlO @8B I1YP @iD #YA @6B #jA I1YP @jD #YA @6B #jA Id8x/////j0idBPTLWH6IlI7dlO @8B #2A @8B #2A @8B #3A @8B ItYfInuM////pD @3B
+kD U27 ^VC6BaC8BnCTAACCC3B $24:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $25:GZUS6Aib1xGbgA3bp5GdlJnC !kD0 #ZA @3B #eA #4A @AC #gA @CC #oA @AC IlYRQz0idhdTFu9DEiQAAAASFC8DICNAAAAS9AAAAAxDHSMAAAATL2F4NV42PgIQBAAAJF4+/////9wjzEAAAgUhA/AhXEAAAg0i9hNSJaM6 @nC IdcRIDAAAAASLWEyMtYXQzUOY/QjdEAAAg0i1hNTL2FyMFg3ItYVQzUKaj0i9BO6 @TA INI+8THOIVIw49xDE6KAAAATL2FyMFA2IlYRIz0idBNT5gNfAnO2AAAAIl4xItYXwz0i1hOSJyeXpD @8B ItYRIz0idBNT5gNfamusAAAAItYXwz0i1hOSJyeXpD @8B I1YP @lD #YA @6B #jA I1YP @3C #YA @6B #jA Id8x7////j0idBPTLWH6IlI7dlO @8B #2A @8B #3A @8B ItYfIneR////pD @3B
+ED U23 ^ !ED0 IlI0INo+g8whiFAAAgUhS/gjFFAAAg0g6jgdkh0g6DhdwM/DvZASNiE8M1IHOMfQP82Cz/wfHwUjc8w8B9wfLgUwgPQZIdMBlAOAAAAAAAAADj0iOgUjShPTNyhFJt4EIl4DI1IS4zUjc8QSJOBSBD+Alh0xEUC4AAAAAAAAAMMSDqfAPQ4rAAAAINo+C8AhHCAAAg0g6PAdWh0g6TAdysoDINWyI1oU8zUjcYRQLOBSjJdiPgUjIxPTNyxDBl4EIFM4DUGSHTQJgDAAAAAAAAwwLaASjBciHgLIAAAAINI44XGSHTQJgDAAAAAAAAwwI9wvGg0D26kAI9gvJbWiHAEiPJAuYAAAAg0ggjfZIdMBlAOAAAAAAAAADj0D/agZJeAuQAAAAg0ggjfZIdMBlAOAAAAAAAAADj0D2aASP4LwAh4B4iAAAAASDCO+lh0xEUC4AAAAAAAAAMM #5A IVo0+JGSJGNSDqPQzdESBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAd5w0D26BRI+BSDacAIN4xBg0gqHQdrjUwgPQZIdMBlAOAAAAAAAAADjUwpPw8IVKSDK+B0VASJG98kiUwgPQZIdMBlAOAAAAAAAAADD
+mD U21 ^nDoD3B !mD0 IlI0lh0iMUCQBAAAINY+C8AhfEAAAgUi5jUCxjUCRbfwH8QhGEAAAgUh//gj9DAAAgUh2/Ai0DAAAgUOy/AjrDAAAE0uAAAAAyUOa/whcDAAAgUwvPASB7+AIFs6DgUOW/Ah5CAAAgUjOBBS5E9f0xUjccz8B9wbDk0ugBGYgBGYgBmZJ9gbLb2DslcS7KiIiIiIiIiIml0DuNtZPwm0JtLXcxFXcxFXcZWSP422m9Abbb2D0BtZPQH2m9w6Tb2DrDtZPctym9A/BbGRPcNwJFI8//PAAwUCBX3HINoxQgUOWTHCFFz2pD @oD #JA BtLQAAAAI9AvBn0DENMSBYMSBb+AIlI8lh0xEUC4AAAAAAAAAMM #JA xkc6 @nD FFz2pD @3B
+pD U15 ^nDqD3B !pD0 IlI8lh0iMUCQBAAAINY+C8AhvBAAAgUi5jUCxjUCRbfwHU3VIV4/+JFSFaPeNhUOyzHSBtLAAAAgMlj231DSB/+AIFs7DgUwqPAS5YNdeg0D2ywNINY+g8XBpD @qD #JA #JA 5GAAAAQ6 @nD FFz2pD @3B
+rD U11 ^sDtD3B !rD0 lh0iEUCQBAAAINI+CQHVI1oQ+j6B1RESJiPSJAPqHUnOIV4/+VDSFaPewgUjC5PSLiECIFY+AAAAQc3FIF87DgUwuPASBcPSNCFEIlozpD @tD FFz2pD @sD FFz2pD @sD FFz2pD @3B
+uD U27 ^vDED3B !uD0 lh0iEUCQBAAAINI+C8AhXHAAAgUi4jUCwnUiRnUCJzUCIzUCAj6BPUYtBAAAIV4/P4IrBAAAIVo0P44oBAAABtLAAAAgNlD2PcIlBAAAIlI+IFM6DkUixnUw5PATBgMSFC8DOKXAAAQSJGdSBn+AJloyJFs+D0UAR3UhJ/gjQFAAAwUiCjUwqPASFK9DEySAAAASDqPEPc4FBAAAINo+IYXMJtYCI1oc43UjcETSLODSJiASNqE+M1IHIkUizgUwiPASJCdZIdMBlAOAAAAAAAAADj0g6HwDESLAAAASDqvAPQIjAAAAINo+DQ3WINo+EQnNBtYCINWyI1oc83UjcETQLODSjZfiIgUjKxPTNyBCBl4MIFs4DgUiQXGSHTQJgDAAAAAAAAwwBtYCINWyJiAugAAAAg0ggjfZIdMBlAOAAAAAAAAADn0D/mQSPYbUCg0D+KtZJiAQIClA4iBAAAASDCO+lh0xEUC4AAAAAAAAAMcSP8bCmlIC4CBAAAASDCO+lh0xEUC4AAAAAAAAAMcSPYbCI9gvJDEiIgLCAAAAINI44XGSHTQJgDAAAAAAAAwwIl4xMlozpD @ED #5A FFz2pD @vD FFz2pD @vD FFz2pD @vD FFz2pD @3B
+nD U15 ^VC6BaCnCoDqDCCAC $13:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $14:GZUS6Aib1xGbgA3bp5GdlJnC !nD0 #eA INI7ogUiznUiWjUiNBO6 @CC #nA @AC IlYRQzUi3jO @AC IlYRIz0idhdTFu9DEqJAAAATL2F0NV424JGT5gNfdhUPAAAAQcXVIVIw+1ASL2H2ItYdIjO @nC MtYXg3UhbTXHItYfYj0i1BNSLWFyItYXwz0i1hOSJyeXpD @qD ItYfYj0i1BNSLWFyItYXwz0i1hOSJyeXpD @oD I1YP @wD #YA @6B #jA I1YP @xD #YA @6B #jA
+sD U14 ^ZCVC6BaCnCtDCCAC $12:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $13:GZUS6Aib1xGbgA3bp5GdlJnC !sD0 #eA INI7YgUiznUiWjUjK5v9BfwDFKOAAAATLqlBMlYXgjO @CC #nA @AC MtYXY3Uhb/AhNCAAAgUhAjXWMtYXgnUg7DAAAAxdMh0i9hNSJaM6 @nC IlYRYz0idBeTFutfMgUiHj0i1BO6 @nC MlI8INI6CgUjQBBSL2H2ItYdgjUixj0idBPTLWH6IlI7dlO @tD I1YP @yD #YA @6B #jA I1YP @wD #YA @6B #jA oD @ZC #jA
+vD U16 ^VC6BaCnCEDCCAC $14:GZUS6Aib1xGbgA3bp5GdlJnC $15:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !vD0 VhUilrGBTFkVBdlaHg0gsjCSJOfSJadSJ+MTJWE2oD @CC IlYRQjUifjO @AC IlYRIzUi3jO @CC IlYRAzUi/jO @AC IlYR4i0i9hN6 @AC #6A @nC #7A @nC #8A @nC ItYfIj0i1BL6 @nC #9A @ED I1YP @xD #YA @6B #sA I1YP @zD #YA @6B #sA I1YP @xD #YA @6B #sA
+DD U13 ^VC6BaCnCEDCCAC $11:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $12:GZUS6Aib1xGbgA3bp5GdlJnC !DD0 #eA #fA @CC #gA @CC #oA @AC IlYRQz0idBeTFu9DEWIAAAATL2F2NV42PQIeAAAAIVIw4RES9AAAAAxd8gUhA7nGItYfgj0i1BN6 @nC ItYfYj0i1BN6 @nC ItYfgj0i1hNSLWF0ItYXwz0i1hOSJyeXpD @ED I1YP @qC #YA @6B #jA I1YP @yD #YA @6B #jA
+0D U2 ^ !0D0 4GAAAAww
+1D U2 ^ !1D0 #AA
 2D U2 ^ !2D0 #AA
 3D U2 ^ !3D0 #AA
-4D U34 ^IAzD5D6D3DiC !4D0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @iC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @3D ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @6D ItYfw7bAAAAAoD @5D ItYRwj0i4iAEBAA6 @zD ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA 4eAAAAASJyeXDD #AA
-7D U2 ^ !7D0 #AA
-8D U8 ^IA6AGA !8D0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjgCAAAgUPAA////whUCAAA8LAAAEAoD @GA IVIw+BHS9AA8///doh0iNhOSJmASJGEEI1IkAAAQAgUiRhBSHHEIAAAQAg0xBBFAAAEAMtYXwzUiZCRAAAASHHIQBAAADAAAAgUiBCYEBAASFAAAABASJGIiREAAoD @6A ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
-9D U11 ^kA+D/DAEBECEGADEEERCFEGE $10:0B !9D0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @+D MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @/D #CB @AE MtYXozUiYgUjFA @BE #DB @GA IlYRwjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @CE #CB @DE I1YD @EE #EB @pC #FB @GE IlYB @RC lxUikUCgREAAlxUisUCiREAAlh0xEUCuREAABAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w
-HE U6 ^IEJERCFEGEDEEEcCCEGABE $5:0B !HE0 VhUilrGAINI7IgUjFA @BE #DB @GA IVIw+FGS9AA8///dZhUiFA @CE I1YB @DE I1YD @EE #EB @HC #FB @GE IlYB @RC oD @JE oD @IE #XA oD @cC #XA
-KE U2 ^ !KE0 #AA
-LE U2 ^ !LE0 #GB
-ME U2 ^ !ME0 #GB
-NE U2 ^ !NE0 #GB
-OE U2 ^NE !OE0 pD @NE
-PE U2 ^ !PE0 xA8w
-QE U2 ^ !QE0 xA8w
-RE U2 ^ !RE0 4iBAAAwDFg7BAAAADD
-SE U2 ^ !SE0 #AA
-TE U2 ^ !TE0 #AA
-UE U2 ^ !UE0 #BA
-VE U2 ^ !VE0 #AA
-WE U2 ^ !WE0 #AA
-XE U2 ^ !XE0 #AA
-YE A8 ^ZEIAaE !YE0 VhUilrGAINI7YgUjFA @aE FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA @ZE IdMAAAAAAgUiPv+FP8BAMt4HMlYXoj0i1BP6 @IA ItYfojUh/X354eAAAAASJyeXDD
-bE A9 ^cEIAdE !bE0 VhUilrGAINI7Yh0xFBPAAAAAMtYXwn0g7XwDNKJAAAASNWA @dE MlY2IFc4DgUAIzUiZjU0hH0uAAQAAk00jzUidhOSLiASHDAAAAAAI1YB @cE IlYTAj0iNBPSBH+AIFAyItYTAj0xAAAAAAASJ+86g8wHACAAAAwDfQEAAw0ifwUidBOSLWH6oD @IA ItYfgjUh/X35ItYRwj0gAHASJWE8Jl4wJN4+F8Aju9///j7BAAAAIlI7dNM
-eE U2 ^ !eE0 #AA
-fE U2 ^ !fE0 xA8w
-gE U2 ^ !gE0 xA8w
-hE U2 ^ !hE0 xA8w
-*rD U39 $37:GZUS6Aib1xGbgA3bp5GdlJnC $38:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !rD0 #sA BdFSDyOMIl48Jlo1Jl4zMlYRYXGSLSQJAFAAAg0g4LwDEmmAAAA #8A IV4/P4IoAAAAIVYyP44lAAAAIVo95VQ6NCAAAkUi4nUwoPASBj/AIFc6D0Ui7nUw7PATJ2F0IFs7D0UjMAQSJqcTBoNSB6PAAAAE3xVTFmsfX1UhS7nUIVIw5tQT5E8DSC8D2C86J0UOB/wkA/gtAjUhATHNNV425tQS5o8DSC8D2C86JkUOK/wkA/gtAjUhATnFJ1IBxwUOILXDJ1IBywUOQ/wg9FAAAg0xFhPBAAAAoD @CC IlYRQjUifjO @AC IlYRIzUi3jO @CC IlYRAzUi/jO @AC IlYR4i0i9hN6 @AC #9A @nC #+A @nC #/A @nC ItYfIj0i1BL6 @nC #AB @DD I1YP @sD #YA @6B #tA I1YP @tD #YA @6B #tA I1YP @sD #YA @6B #tA #BB @DD #uA @3B
+4D U2 ^ !4D0 #AA
+5D U27 ^IA !5D0 IV4/PQoeBAAAVhUilrGAINI74hUi9BPSL+DSLWE8ItIcQw0iYhBTJ2F6MtIWgwUidBOTLiFMMlYXYz0iYhDTJ2F0MtImohAAAwUidhMSF+PdMgUh2/nArXA6 @IA MtYXo3UhbTnIIlYRwi0iFBOT5gNSLWEs3Jw6Pg0i1BOTp4NTJ+N6 @IA MtYXY3UhbT3GMtYXQ3Uhb/nArDBTJ6NSBb+AItYfYjO @IA MtYXIn0g7D0dGwUidh+6Ig0xFhOQAAAAIdcRgDAAAAASJWEsItYRgz0idhOT5gdfHh0iFBPSFAHCAAASL2E4IFc4DgUAIj0i4gUh/TXEIdMAAAAAA4LAABAAoD @IA ItYRgj0gAHASJWE4IlYRwy0idhOT5gNf5i0iFBPSHDAAAAAAIdMQIAAAAAASHDEGAAAAAg0xABCAAAAAIdMQwAAAAAASHDEOAAAAAg0xAiFCAAAAAAAAIdMgghAAAAAAAAASHDIaIAAAAAAAAg7BAAAAIlI7dNM #AA
+6D U2 ^ !6D0 #AA
+7D U2 ^ !7D0 #BA
+8D U2 ^ !8D0 #AA
+9D U2 ^ !9D0 #AA
++D U34 ^IA5D/DAE9DiC !+D0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @iC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @9D ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @AE ItYfw7bAAAAAoD @/D ItYRwj0i4iAEBAA6 @5D ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA 4eAAAAASJyeXDD #AA
+BE U2 ^ !BE0 #AA
+CE U8 ^IA6AGA !CE0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjgCAAAgUPAA////whUCAAA8LAAAEAoD @GA IVIw+BHS9AA8///doh0iNhOSJmASJGEEI1IkAAAQAgUiRhBSHHEIAAAQAg0xBBFAAAEAMtYXwzUiZCRAAAASHHIQBAAADAAAAgUiBCYEBAASFAAAABASJGIiREAAoD @6A ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
+DE U11 ^kAEEFEGEHEIEGAJEKERCLEME $10:0B !DE0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @EE MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @FE #+A @GE MtYXozUiYgUjFA @HE #/A @GA IlYRwjUhA7HCI1DAw///2pwvBAAAAgO @kA I1YB @IE #+A @JE I1YD @KE #AB @pC #BB @ME IlYB @RC lxUikUCgREAAlxUisUCiREAAlh0xEUCuREAABAAAAg7BAAAAlh0xEUC4AAAAAAAAAgUis31w
+NE U6 ^OEPERCLEMEJEKEcCIEGAHE $5:0B !NE0 VhUilrGAINI7IgUjFA @HE #/A @GA IVIw+FGS9AA8///dZhUiFA @IE I1YB @JE I1YD @KE #AB @HC #BB @ME IlYB @RC oD @PE oD @OE #XA oD @cC #XA
+QE U2 ^ !QE0 #AA
+RE U2 ^ !RE0 #CB
+SE U2 ^ !SE0 #CB
+TE U2 ^ !TE0 #CB
+UE U2 ^TE !UE0 pD @TE
+VE U2 ^ !VE0 xA8w
+WE U2 ^ !WE0 xA8w
+XE U2 ^ !XE0 4iBAAAwDFg7BAAAADD
+YE U2 ^ !YE0 #AA
+ZE U2 ^ !ZE0 #AA
+aE U2 ^ !aE0 #BA
+bE U2 ^ !bE0 #AA
+cE U2 ^ !cE0 #AA
+dE U2 ^ !dE0 #AA
+eE A8 ^fEIAgE !eE0 VhUilrGAINI7YgUjFA @gE FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA @fE IdMAAAAAAgUiPv+FP8BAMt4HMlYXoj0i1BP6 @IA ItYfojUh/X354eAAAAASJyeXDD
+hE A9 ^iEIAjE !hE0 VhUilrGAINI7Yh0xFBPAAAAAMtYXwn0g7XwDNKJAAAASNWA @jE MlY2IFc4DgUAIzUiZjU0hH0uAAQAAk00jzUidhOSLiASHDAAAAAAI1YB @iE IlYTAj0iNBPSBH+AIFAyItYTAj0xAAAAAAASJ+86g8wHACAAAAwDfQEAAw0ifwUidBOSLWH6oD @IA ItYfgjUh/X35ItYRwj0gAHASJWE8Jl4wJN4+F8Aju9///j7BAAAAIlI7dNM
+kE U2 ^ !kE0 #AA
+lE U2 ^ !lE0 xA8w
+mE U2 ^ !mE0 xA8w
+nE U2 ^ !nE0 xA8w
+*vD U16 $14:GZUS6Aib1xGbgA3bp5GdlJnC $15:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !vD0 #rA BdFSDyOMIl48Jlo1Jl4zMlYRYj0xFhPBAAAAoD @CC IlYRQjUifjO @AC IlYRIzUi3jO @CC IlYRAzUi/jO @AC IlYR4i0i9hN6 @AC #6A @nC #7A @nC #8A @nC ItYfIj0i1BL6 @nC #9A @ED I1YP @xD #YA @6B #sA I1YP @zD #YA @6B #sA I1YP @xD #YA @6B #sA
 ")
 ;; END GENERATED AIR-M4B RUNTIME pal
 
@@ -94698,41 +94765,90 @@ hE U2 ^ !hE0 xA8w
             nil))
         (xa-air-opt-h-inline-data-ok-p (cdr args) data-kinds)))))
 
-;; Checks whether an instruction is safe to clone during AIR-H inlining: no calls, scoping/closure/case/low-level ops,
-;; consuming ops, unique facts, disallowed op flags, or mutable data references. `h.refine` is allowed only in
-;; multi-block DAG callees (`allow-refine-p`) and only when its input is a `val`-typed `'var` (so `bind-params`
-;; always preserves `'var` invariants after parameter substitution).
+;; Whitelist of non-reentrant, non-allocating leaf runtime routines that only read or write foreign/ffi
+;; memory and never capture continuations, inspect caller frames, mutate the sandbox TLS slot or invoke
+;; closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
+;; leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
+(def xa-air-opt-h-inline-leaf-rt-p (rt-name)
+  (if (not (stringp rt-name))
+    nil
+    (or (equal rt-name "rt_ffi_find_json_special") (equal rt-name "rt_ffi_skip_json_ws")
+        (equal rt-name "rt_ffi_span_eq") (equal rt-name "rt_ffi_copy_at")
+        (equal rt-name "rt_ffi_memcpy") (equal rt-name "rt_ffi_memset")
+        (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8")
+        (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_write_f64"))))
+
+;; True when a `call.rt` is to a whitelisted leaf runtime that is safe to clone across an AIR-H inline (no
+;; `unique`/`ret-guard`/`handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
+(def xa-air-opt-h-inline-call-rt-ok-p (ins valtbl data-kinds args attrs facts dsts)
+  (and (pairp args)
+       (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+       (xa-air-opt-h-inline-leaf-rt-p (str (xa-air-v-op-arg1 (car args))))
+       (not (xa-air-v-has-attr-p attrs "ret-guard"))
+       (not (xa-air-v-has-attr-p attrs "handler"))
+       (not (xa-air-v-has-attr-p attrs "noinline"))
+       (let ((ca (xa-air-v-get-attr attrs "cap"))) (or (null ca) (equal (str (cdr ca)) "ffi")))
+       (not (xa-air-v-has-attr-p attrs "caps"))
+       (not (xa-air-v-has-attr-p attrs "safepoint"))
+       (not (xa-air-v-has-fact-p facts "unique"))
+       (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))
+       (xa-air-opt-h-inline-data-ok-p args data-kinds)))
+
+;; Checks whether an instruction is safe to clone during AIR-H inlining. In addition to `h.refine` (allowed
+;; only in multi-block DAG callees), `call.rt` to a whitelisted leaf runtime and the canonical
+;; `l.tc.load sandbox` / `l.i64.to.ptr` ops emitted inline by `xa-air-l-emit-ffi-scalar` are allowed so
+;; small `!ffi` helpers whose body is just `(ffi-* ...)` + `(call.rt rt_ffi_*)` can be inlined under the
+;; existing cap-subset, data-immutability, unique-ownership and attribute safety checks.
 (def xa-air-opt-h-inline-inst-ok-p (ins valtbl data-kinds allow-refine-p)
   (let* ((op (xa-air-inst-op ins))
          (opstr (str op))
          (info (xa-air-op-info op)))
     (if (null info)
       nil
-      (let ((flags (xa-air-v-op-flags info)))
+      (let* ((flags (xa-air-v-op-flags info))
+             (attrs (xa-air-inst-attrs ins))
+             (facts (xa-air-inst-facts ins))
+             (args (xa-air-inst-args ins))
+             (dsts (xa-air-inst-dsts ins)))
         (cond
+          ((equal opstr "call.rt")
+           (xa-air-opt-h-inline-call-rt-ok-p ins valtbl data-kinds args attrs facts dsts))
           ((xa-air-v-any-call-op-p opstr) nil)
           ((equal opstr "h.refine")
-           (let* ((args (xa-air-inst-args ins))
-                  (a0 (if (pairp args) (car args) nil))
+           (let* ((a0 (if (pairp args) (car args) nil))
                   (ty0 (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'var))
                          (xa-air-v-op-type a0 valtbl) nil)))
              (and allow-refine-p
                   (not (null ty0))
                   (equal (str ty0) "val")
-                  (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
-                  (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) valtbl)))))
+                  (not (xa-air-v-has-fact-p facts "unique"))
+                  (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl)))))
           ((or (equal opstr "h.catch.enter") (equal opstr "h.catch.exit")
                (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")
                (equal opstr "h.clo.new")
                (equal opstr "h.case")
                (equal opstr "l.alloca") (equal opstr "l.clo.self")
-               (equal opstr "l.sys") (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
+               (equal opstr "l.sys") (equal opstr "l.tc.store"))
            nil)
+          ;; Canonical read-only TLS mode probe emitted inline by `xa-air-l-emit-ffi-scalar`.
+          ((equal opstr "l.tc.load")
+           (and (pairp args) (pairp (cdr args)) (null (cddr args))
+                (eq (xa-air-v-op-tag (car args)) 'imm-type)
+                (equal (xa-air-v-op-arg1 (car args)) "i64")
+                (eq (xa-air-v-op-tag (cadr args)) 'imm-sym)
+                (equal (xa-air-v-op-arg1 (cadr args)) "sandbox")
+                (not (xa-air-v-has-fact-p facts "unique"))
+                (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl))))
+          ((equal opstr "l.i64.to.ptr")
+           (let ((ca (xa-air-v-get-attr attrs "cap")))
+             (and (not (null ca)) (equal (str (cdr ca)) "ffi")
+                  (not (xa-air-v-has-fact-p facts "unique"))
+                  (not (xa-air-opt-h-inline-dsts-unique-p dsts valtbl)))))
           ((not (fx= (fxand flags 1510) 0)) nil)
           ((xa-air-v-is-consuming-p ins) nil)
-          ((xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique") nil)
-          ((xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) valtbl) nil)
-          ((not (xa-air-opt-h-inline-data-ok-p (xa-air-inst-args ins) data-kinds)) nil)
+          ((xa-air-v-has-fact-p facts "unique") nil)
+          ((xa-air-opt-h-inline-dsts-unique-p dsts valtbl) nil)
+          ((not (xa-air-opt-h-inline-data-ok-p args data-kinds)) nil)
           (t t))))))
 
 ;; Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
@@ -94847,8 +94963,11 @@ hE U2 ^ !hE0 xA8w
 
 ;; Classifies a small leaf or bounded acyclic decision tree for inlining under the caller's growth budget. The raised
 ;; `320`-inst multi-block instruction cap and the 7..48-block window apply only to pure (`caps == 0`) callees (paired
-;; with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees keep the original `<= 35`
-;; per-callee cap and the `<= 6`-block window. Multi-value DAGs have their own 12-block, 64-instruction ceiling.
+;; with a 360-inst pure caller budget in `xa-air-opt-h-inline-insts`); impure callees get `<= 180` whole-callee inst
+;; and `<= 36`-block windows (so `!ffi` helpers whose `(ffi-* ...)` ops each expand to one inline `l.tc.load` +
+;; `l.i64.to.ptr` + `l.load`/`l.store` + cold `call.rt` block pair at AIR-H still fit), subject to the existing
+;; cap-subset check (`xa-air-cap-allowed-p`) at the call site. Multi-value DAGs have their own 12-block, 64-instruction
+;; ceiling (pure) or 28-block, 160-instruction ceiling (impure).
 (def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
   (if (xa-air-opt-h-inline-fn-forbidden-attr-p fn)
     nil
@@ -94857,20 +94976,24 @@ hE U2 ^ !hE0 xA8w
            (valtbl (xa-air-fn-valtbl fn))
            (nrets (xa-list-len (xa-air-fn-rets fn)))
            (pure-p (equal (xa-air-fn-caps fn) 0))
-           (max-insts (if pure-p (if (fx> nrets 1) 64 320) 35)))
+           (max-insts
+             (cond
+               (pure-p (if (fx> nrets 1) 64 320))
+               ((fx> nrets 1) 160)
+               (t 180))))
       (cond
         ((fx= nb 1)
          (let* ((blk0 (vec-ref blocks 0))
                 (insts (xa-air-blk-insts blk0))
                 (term (xa-air-blk-term blk0)))
            (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
-                (fx<= (vec-len insts) 20)
+                (fx<= (vec-len insts) (if pure-p 20 40))
                 (xa-air-opt-h-inline-term-ok-p term nrets data-kinds nil)
                 (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil))))
         ((and (fx>= nb 2) (fx<= nrets 4)
-              (or (and pure-p (fx<= nb (if (fx> nrets 1) 12 48))) (fx<= nb 6)))
+              (if pure-p (fx<= nb (if (fx> nrets 1) 12 48)) (fx<= nb (if (fx> nrets 1) 28 36))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
@@ -98129,6 +98252,70 @@ hE U2 ^ !hE0 xA8w
     acc
     (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
+;; True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
+;; `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
+;; classified by their underlying expression key so complementary branch facts stay consistent.
+(def xa-air-opt-gvn-key-mem-p ((key str))
+  (if (not (stringp key))
+    nil
+    (let* ((n (len key))
+           (off (if (and (fx> n 0) (fx= (char-code-at key 0) 63)) 1 0)))
+      (and (fx>= n (fx+ off 7))
+           (fx= (char-code-at key off) 108)
+           (fx= (char-code-at key (fx+ off 1)) 46)
+           (or (and (fx= (char-code-at key (fx+ off 2)) 108)
+                    (fx= (char-code-at key (fx+ off 3)) 111)
+                    (fx= (char-code-at key (fx+ off 4)) 97)
+                    (fx= (char-code-at key (fx+ off 5)) 100)
+                    (let ((c6 (char-code-at key (fx+ off 6))))
+                      (or (fx= c6 58)
+                          (and (fx= c6 120)
+                               (fx>= n (fx+ off 8))
+                               (fx= (char-code-at key (fx+ off 7)) 58)))))
+               (and (fx>= n (fx+ off 10))
+                    (fx= (char-code-at key (fx+ off 2)) 116)
+                    (fx= (char-code-at key (fx+ off 3)) 99)
+                    (fx= (char-code-at key (fx+ off 4)) 46)
+                    (fx= (char-code-at key (fx+ off 5)) 108)
+                    (fx= (char-code-at key (fx+ off 6)) 111)
+                    (fx= (char-code-at key (fx+ off 7)) 97)
+                    (fx= (char-code-at key (fx+ off 8)) 100)
+                    (fx= (char-code-at key (fx+ off 9)) 58)))))))
+
+;; True when a stored pmap entry's dst type is safe to live across a call-level barrier without triggering
+;; AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
+;; are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
+;; dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
+(def xa-air-opt-gvn-entry-safe-across-call-p (ent)
+  (and (pairp ent) (pairp (cdr ent))
+       (let ((ty (nth 1 ent)))
+         (or (equal ty "val") (equal ty "b1")))))
+
+;; Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
+;; whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
+;; are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
+(def xa-air-opt-gvn-filter-keys (keys src acc)
+  (if (null keys)
+    acc
+    (let* ((k (car keys))
+           (h (xa-sb-get k src))
+           (ent (if (null h) nil (cdr h)))
+           (keep (and (not (null ent))
+                      (not (xa-air-opt-gvn-key-mem-p k))
+                      (xa-air-opt-gvn-entry-safe-across-call-p ent))))
+      (xa-air-opt-gvn-filter-keys (cdr keys) src
+        (if keep (xa-air-opt-pmap-put acc k ent) acc)))))
+
+;; Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
+;; (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
+;; survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
+;; Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+(def xa-air-opt-gvn-filter-pure (pm)
+  (let ((m (vec-ref pm 0)))
+    (if (fx= (map-len m) 0)
+      pm
+      (xa-air-opt-gvn-filter-keys (map-keys m) m (xa-air-opt-pmap-empty)))))
+
 ;; Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 ;; invalidate it (including raw stores that may alias TC), and joins require a common definition.
 (def xa-air-opt-gvn-sandbox-key (args attrs)
@@ -98178,8 +98365,8 @@ hE U2 ^ !hE0 xA8w
            (sub-chg (or chg (not (eq orig ins)))))
       (if (null key)
         (let ((next (if (and av-nonempty (xa-air-opt-gvn-barrier-p op attrs))
-                       (xa-air-opt-pmap-empty)
-                       av))
+                      (xa-air-opt-gvn-filter-pure av)
+                      av))
               (nacc (cond (chg (cons ins acc))
                           (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
                           (t nil))))
@@ -102024,6 +102211,49 @@ hE U2 ^ !hE0 xA8w
     (and fn (fx= (xa-air-opt-st-count-op fn "call") calls)
          (or (fx= calls 1) (car (xa-air-verify-mod (cdr r)))))))
 
+;; Verify AIR-H inliner refuses to inline an `!ffi` callee into a pure (`caps == 0`) caller, while inlining it
+;; into an `!ffi` caller (cap-subset soundness + real `(cap ffi)` call.rt acceptance).
+(def- xa-air-opt-st-ffi-cap-isolated-p ()
+  (let* ((src (cat "(air-module t (attrs)
+"
+                   "  (func f_leaf ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div) (caps ffi))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call.rt (sym rt_ffi_find_json_special) p lo hi) (cap ffi))
+"
+                   "      (ret r)))
+"
+                   "  (func pure_caller ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call (sym f_leaf) p lo hi))
+"
+                   "      (ret r)))
+"
+                   "  (func ffi_caller ((p val) (lo val) (hi val)) -> (val)
+"
+                   "    (attrs (effects read write alloc move hp trap div) (caps ffi))
+"
+                   "    (block entry ((p val) (lo val) (hi val))
+"
+                   "      (= (r val) (call (sym f_leaf) p lo hi))
+"
+                   "      (ret r))))
+"))
+         (p (xa-air-parse-str src))
+         (m (if (xa-air-err-p p) nil (xa-air-opt-h-inline-mod (cdr p))))
+         (fp (if (null m) nil (xa-air-opt-st-find-fn m "pure_caller")))
+         (ff (if (null m) nil (xa-air-opt-st-find-fn m "ffi_caller"))))
+    (and fp ff (fx= (xa-air-opt-st-count-op fp "call") 1)
+         (fx= (xa-air-opt-st-count-op ff "call") 0)
+         (fx= (xa-air-opt-st-count-op ff "call.rt") 1))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -102031,6 +102261,19 @@ hE U2 ^ !hE0 xA8w
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "" 1) "ffi-guards-clean-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.ge" "" 1) "ffi-guards-nonnegative")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(call.rt (sym rt_sandbox_tick))" 2) "ffi-guard-call-diamond")
+        ;; Pure `b1` predicates (`l.gt x 0`) survive whitelisted calls; raw `i64` `l.tc.load:sandbox` is
+        ;; deliberately cleared across call barriers to uphold AIR MIR rule R1 (loads=2).
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(call.rt (sym rt_ffi_find_json_special) x x x)" 2) "ffi-guard-leaf-rt-call-diamond")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.load:var:0:i64:p") "gvn-mem-l-load")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.loadx:var:0:i64:p") "gvn-mem-l-loadx")
+        (xa-air-opt-st-check (xa-air-opt-gvn-key-mem-p "l.tc.load:sandbox") "gvn-mem-tc-load")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.gt:i0:wp")) "gvn-pure-l-gt")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.and:7:wp")) "gvn-pure-l-and")
+        (xa-air-opt-st-check (not (xa-air-opt-gvn-key-mem-p "l.load.imm:data:0:val:cst")) "gvn-pure-l-load-imm")
+        (xa-air-opt-st-check (xa-air-opt-st-ffi-cap-isolated-p) "ffi-inline-cap-isolated")
+        (xa-air-opt-st-check (xa-air-opt-h-inline-leaf-rt-p "rt_ffi_find_json_special") "h-inline-leaf-rt-ffi")
+        (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_sandbox_tick")) "h-inline-leaf-rt-not-tick")
+        (xa-air-opt-st-check (not (xa-air-opt-h-inline-leaf-rt-p "rt_b_char_code_at")) "h-inline-leaf-rt-not-non-ffi")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.store (type i64) ptr0 (i 0) x)" 2) "ffi-guard-store-diamond")
         (xa-air-opt-st-check (xa-air-opt-st-ffi-sandbox-p "l.gt" "(l.tc.store (type i64) (sym sandbox) x)" 2)
           "ffi-guard-tc-store-diamond")
@@ -111878,6 +112121,15 @@ hE U2 ^ !hE0 xA8w
                (equal rt-name "rt_b_xa_jit_sandbox_isolated")))
       (else nil))))
 
+;; Classify FFI scalar writes and bounded scans/copies. Unboxing and trap cleanup
+;; do not allocate on return; even the generic fill returns a fixnum (at most 256 MiB).
+(def- xa-be-x64-ffi-nogc-p (nm)
+  (or (equal nm "rt_ffi_find_json_special") (equal nm "rt_ffi_skip_json_ws")
+      (equal nm "rt_ffi_span_eq") (equal nm "rt_ffi_copy_at")
+      (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")
+      (equal nm "rt_ffi_read_u8") (equal nm "rt_ffi_write_u8")
+      (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_f64")))
+
 ;; Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 ;; safepoint flags and avoid forcing a counted GC frame (O(1) char-bucketed dispatch).
 (def xa-be-x64-rt-nogc-p ((rt-name str)) -> bool
@@ -111888,7 +112140,9 @@ hE U2 ^ !hE0 xA8w
      (case (char-code-at rt-name 5)
        (98 (or (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_bytes_u32_at")
                (equal rt-name "rt_b_bytes_find_byte") (equal rt-name "rt_b_bytes_find_non_ascii")
-               (equal rt-name "rt_b_bytes_skip_ws")))
+               (equal rt-name "rt_b_bytes_skip_ws")
+               (equal rt-name "rt_b_bytes_find_byte_in") (equal rt-name "rt_b_bytes_scan_atom")
+               (equal rt-name "rt_b_bytes_find_json_special") (equal rt-name "rt_b_bytes_skip_json_ws")))
        (99 (or (equal rt-name "rt_b_char_code") (equal rt-name "rt_b_char_code_at")))
        (101 (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_equal")))
        (102 (or (equal rt-name "rt_b_fx_add") (equal rt-name "rt_b_fx_sub")
@@ -111938,7 +112192,8 @@ hE U2 ^ !hE0 xA8w
        (98 (equal rt-name "rt_big_cmp_abs"))
        (99 (or (equal rt-name "rt_cmp") (equal rt-name "rt_cmp_i")))
        (101 (or (equal rt-name "rt_equal_bool") (equal rt-name "rt_el_core")))
-       (102 (or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_both")))
+       (102 (or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_both")
+                (xa-be-x64-ffi-nogc-p rt-name)))
        (109 (equal rt-name "rt_map_get_str_range"))
        (114 (or (equal rt-name "rt_rem_slot") (equal rt-name "rt_ryu_ent_mv")))
        (115 (or (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_eq")
@@ -113661,10 +113916,10 @@ hE U2 ^ !hE0 xA8w
   (let* ((op0 (xa-air-inst-op ins))
          (opstr (if (stringp op0) op0 (str op0)))
          (c0 (if (fx> (len opstr) 0) (byte opstr 0) 0)))
-    (xa-be-x64-mir-inst-op ins opstr c0 vmap vrep-m target all-caller-clobs)))
+    (xa-be-x64-mir-inst-op ins opstr c0 vmap vrep-m target all-caller-clobs nil)))
 
 ;; Lower an instruction using the opcode already decoded by the MIR block walk.
-(def- xa-be-x64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs)
+(def- xa-be-x64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs nogc-fns)
   (let* ((raw-args (xa-air-inst-args ins))
          (dsts (xa-air-inst-dsts ins))
          (def-vids
@@ -113743,7 +113998,11 @@ hE U2 ^ !hE0 xA8w
                                   (let ((ng-attr (xa-air-v-get-attr attrs "nogc")))
                                     (and (not (null ng-attr)) (not (null (cdr ng-attr)))
                                          (fx= (fxand (cdr (xa-air-v-attr-eff-mask attrs 0 nil)) 28) 0)))))
-                         (or (null attrs) (null (xa-air-v-has-attr-p attrs "safepoint"))))))
+                         (or (null attrs) (null (xa-air-v-has-attr-p attrs "safepoint"))))
+                    (and nogc-fns call-p (xa-air-v-call-op-p opstr)
+                         (not (xa-air-v-has-attr-p attrs "safepoint"))
+                         (let ((callee (xa-air-v-callee-name raw-args)))
+                           (and callee (has nogc-fns callee))))))
               (arena-enter-p (and (fx= c0 104) (equal opstr "h.arena.enter")))
               (arena-exit-p (and (fx= c0 104) (equal opstr "h.arena.exit")))
               (catch-enter-p (and (fx= c0 104) (equal opstr "h.catch.enter")))
@@ -113794,14 +114053,14 @@ hE U2 ^ !hE0 xA8w
 
 ;; Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 ;; Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
-(def- xa-be-x64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs acc fmask clo-rev)
+(def- xa-be-x64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs nogc-fns acc fmask clo-rev)
   (if (fx>= i n)
     (vec acc fmask clo-rev)
     (let* ((ins (xa-air-v-inst-at insts i))
            (op0 (xa-air-inst-op ins))
            (op (if (stringp op0) op0 (str op0)))
            (c0 (if (fx> (len op) 0) (byte op 0) 0))
-           (mi (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs))
+           (mi (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs nogc-fns))
            (extra (cond
                     ((and (fx= c0 104) (equal op "h.case")) 512)
                     ((and (fx= c0 99) (fx= (fxand fmask 3072) 0)
@@ -113812,7 +114071,7 @@ hE U2 ^ !hE0 xA8w
                    (xa-rev-prepend (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil) clo-rev)
                    clo-rev)))
       (xa-be-x64-mir-insts-rev
-        insts (fx+ i 1) n vmap vrep-m target all-caller-clobs
+        insts (fx+ i 1) n vmap vrep-m target all-caller-clobs nogc-fns
         (cons mi acc) (fxor fmask (fxor (xa-air-ra-minst-flags mi) extra)) clo1))))
 
 ;; Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
@@ -113826,7 +114085,7 @@ hE U2 ^ !hE0 xA8w
 
 ;; Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 ;; Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
-(def- xa-be-x64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-rev blk-acc sp-p catch-p)
+(def- xa-be-x64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs nogc-fns clo-rev blk-acc sp-p catch-p)
   (if (fx>= i n)
     (let* ((clo-vids (reverse clo-rev))
            (blks (xa-air-list-to-vec (reverse blk-acc)))
@@ -113846,7 +114105,7 @@ hE U2 ^ !hE0 xA8w
                         (t 0)))
            (handler-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")))
            (params (vec-ref bpvids i))
-           (mi-res (xa-be-x64-mir-insts-rev insts 0 ni vmap vrep-m target all-caller-clobs nil cold-seed clo-rev))
+           (mi-res (xa-be-x64-mir-insts-rev insts 0 ni vmap vrep-m target all-caller-clobs nogc-fns nil cold-seed clo-rev))
            (minsts-rev (vec-ref mi-res 0))
            (body-fmask (vec-ref mi-res 1))
            (cold-p (not (fx= (fxand body-fmask 1024) 0)))
@@ -113897,14 +114156,14 @@ hE U2 ^ !hE0 xA8w
                    (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)
                    (xa-air-ra-mk-mblk-hca i bname cold-p handler-p params minsts succs ecs ce-targets norm-succs))))
       (xa-be-x64-mir-blocks-loop
-        blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs (vec-ref mi-res 2)
+        blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs nogc-fns (vec-ref mi-res 2)
         (cons mblk blk-acc)
         (or sp-p blk-sp)
         (or catch-p blk-catch)))))
 
 ;; Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 ;; vreg list needed to drive register allocation.
-(def xa-be-x64-build-mir (air-fn target)
+(def- xa-be-x64-build-mir-nogc (air-fn target nogc-fns)
   (let* ((blocks (xa-air-fn-blocks air-fn))
          (nblks (xa-air-v-nblks blocks))
          (valtbl (xa-air-fn-valtbl air-fn))
@@ -113924,7 +114183,7 @@ hE U2 ^ !hE0 xA8w
                           (put (map) 0 t)
                           blocks bmap (put (map) 0 nil) (map))))
          (mir-vrep-m (if (xa-be-x64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nil nil nil nil)))
+         (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nogc-fns nil nil nil nil)))
     (list
       (xa-air-ra-mk-mfn
         (xa-air-fn-name air-fn)
@@ -113937,6 +114196,10 @@ hE U2 ^ !hE0 xA8w
       vrep-m
       bmap
       (nth 3 bres))))
+
+;; Build MIR for a single function without assuming anything about direct callees.
+(def xa-be-x64-build-mir (air-fn target)
+  (xa-be-x64-build-mir-nogc air-fn target nil))
 
 ;;; ============================================================================
 ;;; 5. Instruction Selection & Lowering
@@ -128578,26 +128841,98 @@ hE U2 ^ !hE0 xA8w
       (car ir)
       (xa-be-x64-sv-fixpoint (cdr ir) (car ir)))))
 
-;; Compile one AIR-L function to x86-64 IR with optional module-wide single-value map `sv-m`.
-(def xa-be-x64-compile-fn-with-tgt-sv (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
+;; Classify a call for transitive GC analysis. Only explicit, audited runtime
+;; entries qualify; an instruction-level `nogc` hint is not a transitive proof.
+(def- xa-be-x64-nogc-call-deps (op args attrs deps)
+  (let ((callee (xa-air-v-callee-name args)))
+    (cond
+      ((or (null callee) (xa-air-v-has-attr-p attrs "safepoint")) nil)
+      ((xa-air-v-call-op-p op) (cons callee (if (eq deps t) nil deps)))
+      ;; Arena exit/unwind can evacuate values even though these low-level
+      ;; entry points appear in the call-site whitelist.
+      ((and (xa-be-x64-rt-nogc-p callee) (not (string-eq-at callee 0 "rt_arena_"))
+            (not (and (equal op "tailcall.rt") (xa-be-x64-rt-variadic-p callee)))) deps)
+      (t nil))))
+
+;; Scan one block's instructions. Dependencies are t (none yet), a nonempty
+;; list of callees, or nil for a locally unproved function.
+(def- xa-be-x64-nogc-inst-deps (insts i n deps)
+  (if (or (null deps) (fx>= i n))
+    deps
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (d1 (cond
+                 ((or (xa-air-v-call-op-p op) (equal op "call.rt"))
+                  (xa-be-x64-nogc-call-deps op (xa-air-inst-args ins) (xa-air-inst-attrs ins) deps))
+                 ((or (equal op "h.const") (equal op "h.refine")) deps)
+                 ((string-eq-at op 0 "v.") deps)
+                 ((and (string-eq-at op 0 "l.")
+                       (not (or (equal op "l.alloc") (equal op "l.alloc.fill")
+                                (equal op "l.gc.poll") (equal op "l.sys")
+                                (equal op "l.store.wb")))) deps)
+                 (t nil))))
+      (xa-be-x64-nogc-inst-deps insts (fx+ i 1) n d1))))
+
+;; Scan every block, including cold overflow paths and tail jumps that leave
+;; no MIR safepoint in this frame but can still allocate in the destination.
+(def- xa-be-x64-nogc-blk-deps (blocks i n deps)
+  (if (or (null deps) (fx>= i n))
+    deps
+    (let* ((blk (xa-air-v-blk-at blocks i))
+           (ins (xa-air-blk-insts blk))
+           (tm (xa-air-blk-term blk))
+           (op (str (xa-air-term-op tm)))
+           (args (xa-air-term-args tm))
+           (d1 (cond
+                 ((xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") nil)
+                 ((or (xa-air-v-call-op-p op) (equal op "tailcall.rt"))
+                  (xa-be-x64-nogc-call-deps op args (xa-air-term-attrs tm) deps))
+                 ((or (equal op "ret") (equal op "jump") (equal op "br")
+                      (equal op "switch") (equal op "unreachable")) deps)
+                 ((and (equal op "trap") (not (equal (str (xa-air-v-op-arg1 (car args))) "user"))) deps)
+                 (t nil))))
+      (xa-be-x64-nogc-blk-deps blocks (fx+ i 1) n
+        (xa-be-x64-nogc-inst-deps ins 0 (xa-air-v-ninsts ins) d1)))))
+
+;; Collect optimistic candidates and edges. Calls to missing or GC-capable
+;; functions are rejected by pruning, while closed recursive cycles survive.
+(def- xa-be-x64-nogc-init (funcs candidates edges)
+  (if (null funcs)
+    (cons candidates edges)
+    (let* ((fn (car funcs))
+           (nm (xa-air-fn-name fn))
+           (blocks (xa-air-fn-blocks fn))
+           (deps (xa-be-x64-nogc-blk-deps blocks 0 (xa-air-v-nblks blocks) t)))
+      (xa-be-x64-nogc-init (cdr funcs)
+        (if deps (put candidates nm t) candidates)
+        (if (pairp deps) (cons (cons nm deps) edges) edges)))))
+
+;; Prove transitive no-GC over the functions actually supplied to this backend
+;; invocation. External callees (including other XAO shards) remain unknown.
+(def xa-be-x64-compute-nogc-fns (funcs)
+  (let ((init (xa-be-x64-nogc-init funcs (map) nil)))
+    (xa-be-x64-map-or-nil (xa-be-x64-sv-fixpoint (cdr init) (car init)))))
+
+;; Compile one AIR-L function with optional module-wide single-value and GC facts.
+(def- xa-be-x64-compile-fn-with-facts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns)
   (let ((wide-site (xa-be-x64-wide-abi-site air-l-fn)))
     (if (null wide-site)
-      (xa-be-x64-compile-fn-ra-sv air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
+      (xa-be-x64-compile-fn-ra-sv-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nogc-fns)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
                     (cat wide-site (cat " in " (str (xa-air-fn-name air-l-fn)))))))))
 
 ;; Compile one AIR-L function to x86-64 IR, returning an error value (fail closed) when a 256-bit vector would cross
 ;; a function boundary, which the SysV lowering cannot carry; otherwise `xa-be-x64-compile-fn-ra` does the work.
 (def xa-be-x64-compile-fn-with-tgt (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target)
-  (xa-be-x64-compile-fn-with-tgt-sv air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target nil))
+  (xa-be-x64-compile-fn-with-facts air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target nil nil))
 
 ;; An empty map as nil, so the boolean-join consumers (all nil-guarded) skip their per-branch lookups.
 (def xa-be-x64-map-or-nil (m)
   (if (fx= (map-len m) 0) nil m))
 
 ;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
-(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td)
-  (let* ((mir-res (xa-be-x64-build-mir air-l-fn target))
+(def xa-be-x64-compile-fn-ra-sv-td (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
+  (let* ((mir-res (xa-be-x64-build-mir-nogc air-l-fn target nogc-fns))
          (mfn (nth 0 mir-res))
          (vmap (nth 1 mir-res))
          (vrep-m (nth 2 mir-res))
@@ -128660,7 +128995,7 @@ hE U2 ^ !hE0 xA8w
 
 ;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m`.
 (def xa-be-x64-compile-fn-ra-sv (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
-  (xa-be-x64-compile-fn-ra-sv-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil))
+  (xa-be-x64-compile-fn-ra-sv-td air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil nil))
 
 ;; Lower one ABI-checked AIR-L function: MIR build, full or fast RA, optional post-RA check, optimistic frameless
 ;; emission with automatic framed retry on negative-rbp access, and IR check.
@@ -128691,17 +129026,22 @@ hE U2 ^ !hE0 xA8w
       (if (null hit) (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) cm) (cons hit cm)))
     (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
 
-;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor and optional `sv-m`.
-(def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
+;; Compile each function with the same module facts, while threading updated intern tables.
+(def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
-    (let ((res (xa-be-x64-compile-fn-with-tgt-sv (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)))
+    (let ((res (xa-be-x64-compile-fn-with-facts (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns)))
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
                (fn-ir (nth 0 payload))
                (cmod1 (nth 1 payload)))
-          (xa-be-x64-compile-mod-loop-tgt-sv (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m (cons fn-ir acc)))))))
+          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns (cons fn-ir acc)))))))
+
+;; Compute the GC facts once for all functions supplied to the module backend.
+(def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
+  (xa-be-x64-compile-mod-loop-facts funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
+    (xa-be-x64-compute-nogc-fns funcs) acc))
 
 ;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
 (def xa-be-x64-compile-mod-loop-tgt (funcs fn-lbl-map data-map cmod fast-ra-p check-p target acc)
@@ -128731,6 +129071,22 @@ hE U2 ^ !hE0 xA8w
 ;; Public entry point to verify and compile a standard (non-privileged) AIR-L module to x86-64 IR.
 (def xa-be-x64-compile-mod (air-l-mod fn-lbl-map cmod fast-ra-p)
   (xa-be-x64-compile-mod-opts air-l-mod fn-lbl-map cmod fast-ra-p nil))
+
+;; Emit a verified AIR-L fixture as ELF64 so tests can inspect the module
+;; backend (exercising module-wide nogc propagation).
+(def xa-be-x64-nogc-fixture-cli () (!io !fs-rw)
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (parsed (xa-air-parse-str (read-file (car args))))
+         (md (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
+         (cm (xa-cmod-new))
+         (r (xa-be-x64-compile-mod-opts md (map) cm nil t))
+         (irs (if (xa-air-err-p r) (error (cdr r)) (car (cdr r))))
+         (code (xa-norm-insts (xa-obj-flatten-irs-rev irs nil)))
+         (defs (xa-obj-x64-collect-defs code (map)))
+         (exts (xa-obj-x64-collect-exts code defs (map) nil))
+         (obj (xa-emit-x64-obj-bundle code nil 0 nil exts nil)))
+    (xa-obj-write-file (cadr args) (xa-obj-elf-emit obj))
+    0))
 
 ;;; ============================================================================
 ;;; 8b. x86-64 In-Process W^X AIR JIT Emitter & Entrypoints
@@ -129015,10 +129371,10 @@ hE U2 ^ !hE0 xA8w
 
 ;; Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
 ;; non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-(def xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc)
+(def xa-be-x64-jit-compile-irs-seq (funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target nogc-fns acc)
   (if (null funcs)
     (cons (reverse acc) cmod)
-    (let ((res (xa-be-x64-compile-fn-with-tgt (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target)))
+    (let ((res (xa-be-x64-compile-fn-with-facts (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target nil nogc-fns)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -129026,7 +129382,7 @@ hE U2 ^ !hE0 xA8w
                (ir (nth 0 payload))
                (opt (if o2-peep-p (xa-peephole-o2 ir) (xa-peephole-for-mod ir cmod1))))
           (xa-be-x64-jit-compile-irs-seq (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p o2-peep-p target
-            (cons opt acc)))))))
+            nogc-fns (cons opt acc)))))))
 
 ;; Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
 ;; labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
@@ -129043,18 +129399,18 @@ hE U2 ^ !hE0 xA8w
 ;; what the chunk added (newest first).
 (def xa-be-x64-jit-par-chunk (task)
   (let* ((r (xa-be-x64-jit-compile-irs-seq (at task 1) (at task 3) (at task 4) (at task 2) (at task 5) (at task 6)
-              (at task 7) (xa-air-ra-target-x64) nil))
+              (at task 7) (xa-air-ra-target-x64) (at task 8) nil))
          (cm (cdr r)))
     (vec (car r) (xa-cmod-xcmsymord cm) (xa-cmod-xcmstrord cm) (xa-cmod-xcmbigord cm) (xa-cmod-xcmquos cm)
          (xa-cmod-xcmdata cm) (xa-cmod-xcmcold cm) (at task 0) (xa-cmod-xcmid cm))))
 
 ;; Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
-(def xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p acc)
+(def xa-be-x64-jit-par-tasks (chunks k id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns acc)
   (if (null chunks)
     (xa-air-list-to-vec (reverse acc))
     (let ((base (fx+ id0 (fx* (fx+ k 1) (xa-be-x64-jit-par-span)))))
-      (xa-be-x64-jit-par-tasks (cdr chunks) (fx+ k 1) id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p
-        (cons (vec base (car chunks) (xa-be-x64-jit-par-cmod cmod base) fn-lbl-map data-map fast-ra-p check-p o2-peep-p)
+      (xa-be-x64-jit-par-tasks (cdr chunks) (fx+ k 1) id0 cmod fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns
+        (cons (vec base (car chunks) (xa-be-x64-jit-par-cmod cmod base) fn-lbl-map data-map fast-ra-p check-p o2-peep-p nogc-fns)
               acc)))))
 
 ;; Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
@@ -129178,7 +129534,7 @@ hE U2 ^ !hE0 xA8w
          (k (xa-be-x64-jit-par-nchunks n))
          (chunks (xa-be-x64-jit-par-split funcs ws k (xa-be-x64-jit-sum ws 0) 0 1 nil nil))
          (tasks (xa-be-x64-jit-par-tasks chunks 0 (xa-cmod-xcmid cmod) cmod fn-lbl-map data-map fast-ra-p check-p
-                  o2-peep-p nil))
+                  o2-peep-p (xa-be-x64-compute-nogc-fns funcs) nil))
          (res-vec (pmap-vec xa-be-x64-jit-par-chunk tasks)))
     (xa-be-x64-jit-par-merge res-vec 0 cmod (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod) (xa-cmod-xcmstrs cmod)
       (xa-cmod-xcmstrord cmod) (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod) (xa-cmod-xcmquos cmod)
@@ -129199,7 +129555,8 @@ hE U2 ^ !hE0 xA8w
   (let ((n (if (and (null acc) (null (xa-cmod-sandbox-p cmod))) (xa-list-len funcs) 0)))
     (if (fx>= n 24)
       (xa-be-x64-jit-par-compile-irs funcs n fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p)
-      (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target acc))))
+      (xa-be-x64-jit-compile-irs-seq funcs fn-lbl-map data-map cmod fast-ra-p check-p o2-peep-p target
+        (xa-be-x64-compute-nogc-fns funcs) acc))))
 
 ;; Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
 ;; sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
@@ -132106,12 +132463,16 @@ hE U2 ^ !hE0 xA8w
     (xa-append-fast a1 a2)))
 
 ;; Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
-(def xa-be-x64-compile-fn-td (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td)
+(def xa-be-x64-compile-fn-td-nogc (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td nogc-fns)
   (let ((wide-site (xa-be-x64-wide-abi-site fn)))
     (if (null wide-site)
-      (xa-be-x64-compile-fn-ra-sv-td fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt nil td)
+      (xa-be-x64-compile-fn-ra-sv-td fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt nil td nogc-fns)
       (xa-air-err (cat "x64 SIMD: 256-bit vector crosses a function boundary as "
                     (cat wide-site (cat " in " (str (xa-air-fn-name fn)))))))))
+
+;; Compile one AIR-L function to x86-64 IR with explicit RA target and target descriptor td.
+(def xa-be-x64-compile-fn-td (fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td)
+  (xa-be-x64-compile-fn-td-nogc fn fn-lbl-map data-map cmod fast-ra-p check-p ra-tgt td nil))
 
 ;; Extract FFI type string from a parameter entry (supporting (name . ty), (name ty), or bare ty).
 (def xa-be-x64-param-fty (p)
@@ -181408,24 +181769,25 @@ hE U2 ^ !hE0 xA8w
              (base (list '__xa_trait_meta tlow (nth 0 v) (nth 1 v) (xa-tr-meta-methods (nth 2 v) nil))))
         (if (null sup) base (xa-append-fast base (list sup)))))))
 
-;; Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
-;; contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
-;; trait another unit declares still publishes its impl in its own isolated interface pass.
-(def xa-tr-impl-meta (f tlow tylow)
-  (let ((ms (if (null tylow) nil (xa-tr-impl-meta-methods (cdr (cdr f)) tlow tylow nil))))
-    (if (null ms) nil (list '__xa_impl_meta tlow tylow ms))))
+;; Metadata record of one impl the unit provides, naming each method it defines under the shared mangling contract,
+;; read from the impl block itself rather than the trait table. A parameterized impl passes its type-parameter list as `bp`: its record names the target CONSTRUCTOR, lists the `__xat_bimpl_` templates and carries a fifth constraint slot, so the linker rejects two units implementing one trait for one whole constructor.
+(def xa-tr-impl-meta (f tlow tylow bp)
+  (let ((ms (if (null tylow) nil (xa-tr-impl-meta-methods (if bp (cdr (cdr (cdr f))) (cdr (cdr f))) tlow tylow bp nil))))
+    (cond
+      ((null ms) nil)
+      (bp (list '__xa_impl_meta tlow tylow ms (xa-tr-bimpl-cons bp nil)))
+      (t (list '__xa_impl_meta tlow tylow ms)))))
 
 ;; Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
-(def xa-tr-impl-meta-methods (ds tlow tylow acc)
+(def xa-tr-impl-meta-methods (ds tlow tylow bp acc)
   (if (null (pairp ds))
     (reverse acc)
     (let* ((d (car ds))
            (nm (if (and (pairp d) (symbolp (car d)) (pairp (cdr d)) (symbolp (nth 1 d))
                      (xa-str-in (string-downcase (str (car d))) "def" "defun"))
-                 (xa-tr-base-name (string-downcase (str (nth 1 d))))
-                 nil)))
-      (xa-tr-impl-meta-methods (cdr ds) tlow tylow
-        (if (null nm) acc (cons (list nm (xa-tr-impl-name tlow tylow nm)) acc))))))
+                 (xa-tr-base-name (string-downcase (str (nth 1 d)))) nil)))
+      (xa-tr-impl-meta-methods (cdr ds) tlow tylow bp
+        (if (null nm) acc (cons (list nm (if bp (xa-tr-bimpl-name tlow (xa-tr-zenc tylow) nm) (xa-tr-impl-name tlow tylow nm))) acc))))))
 
 ;; Walks the unit's own top level, emitting one metadata record per `trait` and per `impl` it declares. A trait
 ;; or impl seeded from a sibling's interface is deliberately not re-emitted: exactly one unit owns each, which
@@ -181437,14 +181799,12 @@ hE U2 ^ !hE0 xA8w
       (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
         (let* ((hn (string-downcase (str (car f))))
                (hdr (nth 1 f))
-               (hok (and (pairp hdr) (symbolp (car hdr))))
-               (tlow (if hok (string-downcase (str (car hdr))) nil)))
+               (hok (and (pairp hdr) (symbolp (car hdr)))))
           (cond
             ((and (equal hn "trait") hok)
-             (xa-tr-metas-loop (cdr forms) ctx (xa-tr-cons-meta (xa-tr-trait-meta tlow ctx) acc)))
-            ((and (equal hn "impl") hok (pairp (cdr hdr)))
-             (xa-tr-metas-loop (cdr forms) ctx
-               (xa-tr-cons-meta (xa-tr-impl-meta f tlow (xa-tr-tyname (nth 1 hdr))) acc)))
+             (xa-tr-metas-loop (cdr forms) ctx (xa-tr-cons-meta (xa-tr-trait-meta (string-downcase (str (car hdr))) ctx) acc)))
+            ((equal hn "impl")
+             (xa-tr-metas-loop (cdr forms) ctx (xa-tr-cons-meta (xa-tr-impl-any-meta f hdr) acc)))
             (t (xa-tr-metas-loop (cdr forms) ctx acc))))
         (xa-tr-metas-loop (cdr forms) ctx acc)))))
 
@@ -181498,11 +181858,11 @@ hE U2 ^ !hE0 xA8w
                 (xa-tr-disp-idx ps tp 0) (xa-nth-safe 4 m))
           acc)))))
 
-;; Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always
-;; name a plain type, so the mangled component is that name's own z-encoding.
+;; Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always name a
+;; plain type, so the mangled component is that name's own z-encoding; a 5-slot blanket-impl coherence record names a constructor, not a type, and seeds nothing (the linker alone enforces it).
 (def xa-tr-seed-impl (f ctx)
   (let ((trhit (xa-avl-get (cat "t:" (nth 1 f)) ctx)))
-    (if (null trhit)
+    (if (or (null trhit) (equal (xa-list-len f) 5))
       ctx
       (xa-tr-reg-impl-methods (nth 2 (cdr trhit)) (nth 1 f) (nth 2 f) (xa-tr-zenc (nth 2 f))
         (xa-avl-put (cat "i:" (cat (nth 1 f) (cat "|" (nth 2 f)))) (nth 2 f) ctx)))))
@@ -181589,9 +181949,10 @@ hE U2 ^ !hE0 xA8w
          (or (equal (xa-list-len m) 5)
            (and (xa-proper-list-p (nth 5 m)) (xa-tr-valid-supers-p (nth 5 m))))))
       ((equal h "__xa_impl_meta")
-       (and (xa-proper-list-p m) (equal (xa-list-len m) 4)
-         (xa-tr-meta-str-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m))
-         (pairp (nth 3 m)) (xa-proper-list-p (nth 3 m)) (xa-tr-valid-impl-methods-p (nth 3 m))))
+       (and (xa-proper-list-p m) (>= (xa-list-len m) 4) (<= (xa-list-len m) 5)
+         (xa-tr-meta-str-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m)) (pairp (nth 3 m)) (xa-proper-list-p (nth 3 m))
+         (xa-tr-valid-impl-methods-p (nth 3 m))
+         (or (equal (xa-list-len m) 4) (xa-tr-valid-impl-cons-p (nth 4 m)))))
       (t nil))))
 
 ;; Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit, stashing the
@@ -187555,7 +187916,7 @@ hE U2 ^ !hE0 xA8w
          ((or (and (equal argc 2) (xa-str-in hn "string-ref" "char-code-at" "byte"))
               (and (equal argc 3) (xa-str-in hn "substring" "sub"))) (if (equal idx 0) "str" 1))
          ((and (equal argc 1) (equal hn "symbol-to-string")) "sym")
-         ((and (equal argc 1) (equal hn "number-to-string")) "num")
+         ((and (equal argc 1) (equal hn "number-to-string")) "int")
          ((and (equal argc 2) (equal idx 0) (equal hn "send")) "pid")
          ((and (equal argc 2) (equal idx 0) (equal hn "has")) "map")
          (t 0)))
@@ -187819,12 +188180,12 @@ hE U2 ^ !hE0 xA8w
              state)))
         (t (xa-typ-pairp-env-loop rem env state))))))
 
-;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-builtin-arg-type` (allowing
+;; Verifies every builtin call argument's inferred gradual type matches `xa-typ-bi-argk` (allowing
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 (def xa-typ-chk-bi-args (hn argc args idx env state)
   (if (null args)
     t
-    (let ((tk (xa-typ-builtin-arg-type hn argc idx)))
+    (let ((tk (xa-typ-bi-argk hn argc args idx env state)))
       (cond
         ((not (equal tk 0))
          (let* ((ta (xa-typ-infer-val (car args) env state))
@@ -190698,6 +191059,7 @@ hE U2 ^ !hE0 xA8w
              n1)))
         ((or (null (pairp x)) (null (xa-proper-list-p x)))
          (xa-gtyp-ev-scan rem tbl bad n1))
+        ((xa-eff-list-targ-p x) (xa-gtyp-ev-scan (xa-gtyp-ev-push x pol rem) tbl bad n1))
         ((null (symbolp (car x)))
          (xa-gtyp-ev-scan (xa-gtyp-ev-push x 'inv rem) tbl bad n1))
         (t
@@ -190744,11 +191106,11 @@ hE U2 ^ !hE0 xA8w
         (xa-gtyp-ev-pass (cdr decls) tbl changed)
         (xa-gtyp-ev-pass (cdr decls) (xa-avl-put nm nf tbl) t)))))
 
-;; Greatest fixpoint of the variance table: passes only demote, so `rounds` (one per declaration) always
-;; reaches a stable table.
+;; Greatest fixpoint of the variance table: each changing pass demotes at least one covariant effect parameter, so `rounds`
+;; (one per declared effect parameter, plus the confirming pass) suffices; an exhausted budget fails closed with an empty, all-invariant table.
 (def xa-gtyp-ev-fix (decls tbl rounds)
   (if (fx<= rounds 0)
-    tbl
+    nil
     (let ((r (xa-gtyp-ev-pass decls tbl nil)))
       (if (car r) (xa-gtyp-ev-fix decls (cdr r) (fx- rounds 1)) (cdr r)))))
 
@@ -190767,7 +191129,7 @@ hE U2 ^ !hE0 xA8w
     (let ((decls (xa-gtyp-effvar-decls keys st0 nil)))
       (if (null decls)
         nil
-        (xa-gtyp-ev-fix decls (xa-gtyp-ev-seed decls nil) (+ (xa-list-len decls) 1))))))
+        (xa-gtyp-ev-fix decls (xa-gtyp-ev-seed decls nil) (+ (xa-gtyp-ev-nparams decls 0) 1))))))
 
 ;; True when type-argument position `idx` of user nominal `nm` is an effect parameter proven covariant, so a
 ;; narrower effect set may flow into it and two branches may union there.
@@ -191780,9 +192142,9 @@ hE U2 ^ !hE0 xA8w
     (t nil)))
 
 ;; Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
-;; conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
-;; empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
-;; union narrowing sound.
+;; conservative gaps (`numberp` vs `f64`, `fixnump` vs a 61..64-bit `allowbig` `i64`, `symbolp` vs `bool`, `pairp`
+;; vs a `list`/`pair` that may be the empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs)
+;; are what keeps false-branch union narrowing sound.
 (def xa-gtyp-pred-kind-must-p (bn k)
   (cond
     ((null k) nil)
@@ -191790,7 +192152,6 @@ hE U2 ^ !hE0 xA8w
     ((equal bn "f64p") (equal k "f64"))
     ((equal bn "numberp") (or (equal k "i64") (equal k "int")))
     ((equal bn "integerp") (or (equal k "i64") (equal k "int")))
-    ((equal bn "fixnump") (equal k "i64"))
     ((equal bn "symbolp") (equal k "sym"))
     ((equal bn "slicep") (equal k "slice"))
     ((equal bn "strbufp") (equal k "strbuf"))
@@ -197271,10 +197632,10 @@ hE U2 ^ !hE0 xA8w
                                             (t nil))
                                       dyn1)))
                                  ((xa-str-in hn "+" "-" "*" "/")
-                                  (let ((dyn2 (xa-gtyp-chk-num-args hn arg_vals state dyn1)))
+                                  (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                                     (cons (if (> argc 0) (xa-gtyp-num-res-type arg_vals (car dyn2) "i64") "i64") dyn2)))
-                                 ((xa-str-in hn "<" "<=" ">" ">=")
-                                  (let ((dyn2 (xa-gtyp-chk-num-args hn arg_vals state dyn1)))
+                                 ((xa-str-in hn "<" "<=" ">" ">=" "=")
+                                  (let ((dyn2 (xa-gtyp-chk-num-ops hn arg_vals state dyn1)))
                                     (cons "bool" dyn2)))
                                  (t
                                   (cons (xa-gtyp-norm-base (xa-typ-builtin-ret hn argc)) dyn1))))))))))))))))))))
@@ -202127,6 +202488,25 @@ hE U2 ^ !hE0 xA8w
                     (cons (list '__xa_slice_chk s i j) rw)))
                 nil))
             nil))))))
+
+;; Lowercase constructor name of a parameterized impl's target `(C a ...)`, or nil when the target is not one.
+(def xa-tr-bimpl-chead (ty)
+  (if (and (pairp ty) (xa-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))))
+    (string-downcase (str (car ty)))
+    nil))
+
+;; Metadata record of one `(impl ...)` form for the unit's XIF1 interface: a concrete impl keys its record by the
+;; target type, a parameterized one by the target constructor plus its own constraint slot, which is what lets the
+;; linker reject two units implementing one trait for one whole constructor.
+(def xa-tr-impl-any-meta (f hdr)
+  (cond
+    ((xa-tr-pimpl-form-p f)
+     (let ((th (nth 2 f)))
+       (xa-tr-impl-meta f (string-downcase (str (car th)))
+         (xa-tr-bimpl-chead (if (pairp (cdr th)) (nth 1 th) nil)) (nth 1 f))))
+    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp (cdr hdr)))
+     (xa-tr-impl-meta f (string-downcase (str (car hdr))) (xa-tr-tyname (nth 1 hdr)) nil))
+    (t nil)))
 
 ;;; xa_comp_o2_rewrite.aln -- -O2 SRA / generated-ctor inline / per-binding rewriter driver + $f64 dual-entry ABI + multi-value producer analyses (split from xa_comp_o2.aln)
 ;;; Pure vanilla Stage-0 English32 Lisp (100 0x0p+0il-recursive, en_lisp_bijection certified)
@@ -212930,6 +213310,85 @@ hE U2 ^ !hE0 xA8w
         (xa-chk-trait-args (cdr args) (cons (cons it t) rem))
         (let ((_dok (xa-chk-decl-loop (list it))))
           (xa-chk-trait-args (cdr args) rem))))))
+
+;; Counts the `!`-prefixed effect parameters of one declaration's type-parameter list.
+(def xa-gtyp-ev-neff (tps n)
+  (if (null (pairp tps))
+    n
+    (xa-gtyp-ev-neff (cdr tps)
+      (if (and (stringp (car tps)) (fx> (len (car tps)) 1) (fx= (at (car tps) 0) 33)) (+ n 1) n))))
+
+;; Total effect parameters across every variance declaration: each changing fixpoint pass demotes at least one of
+;; them, so this count plus one bounds `xa-gtyp-ev-fix` without ever truncating a converging iteration.
+(def xa-gtyp-ev-nparams (decls n)
+  (if (null decls) n (xa-gtyp-ev-nparams (cdr decls) (xa-gtyp-ev-neff (nth 1 (car decls)) n))))
+
+;; Folds one normalized operand base into the exactness class of an arithmetic or comparison call: `exact` while
+;; every known operand is `i64`/`int`, `f64` while every one is `f64`, nil while none is known, and `bad` on a
+;; `num` operand or an exact-with-float mix, both of which the runtime, `alien-verify` and Lean 4 reject.
+(def xa-num-exact-join (acc t0)
+  (cond
+    ((eq acc 'bad) 'bad)
+    ((equal t0 "num") 'bad)
+    ((or (equal t0 "i64") (equal t0 "int")) (if (or (null acc) (eq acc 'exact)) 'exact 'bad))
+    ((equal t0 "f64") (if (or (null acc) (eq acc 'f64)) 'f64 'bad))
+    (t acc)))
+
+;; The one diagnostic both passes raise when an arithmetic or comparison call mixes exactness.
+(def xa-num-exact-err (fname hn)
+  (error (cat "Type error in " (cat fname (cat ": operands of " (cat hn " must be all exact integers or all f64"))))))
+
+;; Exactness class of a generic-pass builtin call's already-inferred argument types.
+(def xa-gtyp-num-fold (args subst acc)
+  (if (null args) acc (xa-gtyp-num-fold (cdr args) subst (xa-num-exact-join acc (xa-gtyp-deref (car args) subst)))))
+
+;; Argument gate of the generic arithmetic and comparison builtins: the exactness rule, then the known-non-numeric
+;; check (`=` keeps its gradual argument contract and is held only to exactness).
+(def xa-gtyp-chk-num-ops (hn args state dyn)
+  (let ((_x (if (eq (xa-gtyp-num-fold args (car dyn) nil) 'bad) (xa-num-exact-err (vec-ref state 0) hn) t)))
+    (if (equal hn "=") dyn (xa-gtyp-chk-num-args hn args state dyn))))
+
+;; Exactness class of a Pass A builtin call's operands, read through the generic checker's base normalization.
+(def xa-typ-num-fold (args env state acc)
+  (if (null (pairp args))
+    acc
+    (xa-typ-num-fold (cdr args) env state
+      (xa-num-exact-join acc (xa-gtyp-norm-base (xa-typ-infer-val (car args) env state))))))
+
+;; Expected argument type at position `idx` of a builtin call, gated by the all-operand exactness rule of the
+;; arithmetic and comparison builtins: at position 0 a `num` operand or an exact-with-float mix is rejected
+;; before any single position is checked, because the runtime traps on both.
+(def xa-typ-bi-argk (hn argc args idx env state)
+  (let ((_x (if (and (equal idx 0) (xa-str-in hn "+" "-" "*" "/" "<" "<=" ">" ">=" "=")
+                  (eq (xa-typ-num-fold args env state nil) 'bad))
+              (xa-num-exact-err (car state) hn)
+              t)))
+    (xa-typ-builtin-arg-type hn argc idx)))
+
+;; Lowercase names of a symbol list, dropping every element that is not a symbol.
+(def xa-tr-lows (xs acc)
+  (if (null (pairp xs))
+    (reverse acc)
+    (xa-tr-lows (cdr xs) (if (symbolp (car xs)) (cons (string-downcase (str (car xs))) acc) acc))))
+
+;; Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
+;; parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+(def xa-tr-bimpl-cons (xs acc)
+  (if (null (pairp xs))
+    (reverse acc)
+    (let ((e (if (and (pairp (car xs)) (xa-proper-list-p (car xs))) (xa-tr-lows (car xs) nil) nil)))
+      (xa-tr-bimpl-cons (cdr xs) (if (>= (xa-list-len e) 2) (cons e acc) acc)))))
+
+;; Validates the optional constraint slot of a seeded `__xa_impl_meta` record, mirroring
+;; `xal-xif-impl-constraints-p` in `tools/xa_xao_linker.aln` so both ends accept the same records.
+(def xa-tr-valid-impl-cons-p (cs)
+  (cond
+    ((null cs) t)
+    ((null (pairp cs)) nil)
+    ((and (pairp (car cs)) (xa-proper-list-p (car cs)) (>= (xa-list-len (car cs)) 2)
+       (xa-tr-valid-supers-p (car cs)))
+     (xa-tr-valid-impl-cons-p (cdr cs)))
+    (t nil)))
 
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
@@ -227641,16 +228100,16 @@ hE U2 ^ !hE0 xA8w
         (if (not (null h2)) (car (cdr h2)) nil)))))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td nogc acc)
+  (if (null funcs) (cons cmod (reverse acc))
+    (let ((res (xa-be-x64-compile-fn-td-nogc (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt td nogc)))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let ((pl (cdr res)))
+          (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td nogc
+            (cons (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)) acc)))))))
+;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
-  (if (null funcs)
-    (cons cmod (reverse acc))
-    (let ((res (xa-be-x64-compile-fn-td (car funcs) fn-lbl-map data-map cmod nil nil ra-tgt td)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((pl (cdr res))
-               (ir (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)))
-               (ncmod (xa-cmod-upd (nth 1 pl) :code nil)))
-          (xa-obj-x64-compile-fns-td (cdr funcs) fn-lbl-map data-map ncmod ra-tgt td (cons ir acc)))))))
+  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td (xa-be-x64-compute-nogc-fns funcs) acc))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 (def xa-obj-x64-compile-fns (funcs fn-lbl-map data-map cmod acc)
@@ -229045,6 +229504,7 @@ hE U2 ^ !hE0 xA8w
            (if (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits chk))
              txt
              (xa-mpm-reject "module-preserving expansion differs from the flattened reference expansion"))))))))
+
 
 ;;; xa_comp_modscope.aln -- Module-scope trait-capture checks and the printed module privacy record.
 ;;; Split out of src/xa_comp_mod.aln (Wave R0 size ratchet): the call-head scanner that decides which names a

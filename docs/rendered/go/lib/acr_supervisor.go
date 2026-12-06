@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 37 fns, 1 structs | 25 effectful]
+// [Alien pure view (go) | 37 fns, 1 structs | 24 effectful]
 // effects: spawn=2
 package acr_supervisor
 
@@ -267,7 +267,6 @@ func supIdMemP[A any](cid A, seen []A) bool {
 // Validate every legacy child spec synchronously before spawning: proper spec list, exact
 // (list id fn args) shape, callable fn, proper args list, and unique child ids across the supervisor.
 // local
-// !caps: !dyn
 func supValidateSpecs[E any](specs []E, seen []E) bool {
 	if (specs == nil) {
 		return true

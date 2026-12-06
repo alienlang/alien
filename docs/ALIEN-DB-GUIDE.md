@@ -1,0 +1,374 @@
+# AlienDB User Guide (`exp.db`)
+
+**AlienDB** (`lib/exp/db/`) is a pure-by-default, formally verified, high-performance database built directly on the Alien language, type system, compiler, Lean 4 verifier, and ACR green-actor runtime. One immutable storage core serves:
+
+- **Embedded workloads** (in-process Linux, macOS, iOS, and Android `--lib` C-ABI native libraries with zero libc/FFI overhead for Alien callers).
+- **Distributed backend workloads** (shared-nothing ACR green-actor shards, bounded CDC streams, 3-process loopback TCP Raft with Tier 2 `fdatasync` WAL, and LWW CRDT merges).
+- **Unified TAO social graph workloads** (Objects, time-ordered Associations, `O(1)` counts, bidirectional inverses, 2-hop traversals, and a built-in 2-tier ACR Leader/Follower read-through cache).
+- **SQL rendering, compatibility, and live PostgreSQL wire clients** (parameterized PostgreSQL/SQLite SQL rendering, fast `exp.sql` compatibility, and a loopback PostgreSQL v3.0 Simple + Extended Query TCP server with First-Committer-Wins Snapshot Isolation transactions).
+
+For full architectural rationale, binary format layouts, and formal proof tables, see the [AlienDB Design Specification](ALIEN-DB-DESIGN.md).
+
+---
+
+## Table of Contents
+
+1. [60-Second Quickstart](#1-60-second-quickstart)
+2. [Module Map](#2-module-map)
+3. [Schema & Query DSL (`exp.db.dsl`)](#3-schema--query-dsl-expdbdsl)
+4. [Authoritative MVCC Store, Indexes, SIMD Analytics & SI (`exp.db.store`)](#4-authoritative-mvcc-store-indexes-simd-analytics--si-expdbstore)
+5. [Durability Tiers, WAL, Checkpoints & Crash Recovery (`exp.db.storage`, `exp.db.wal`)](#5-durability-tiers-wal-checkpoints--crash-recovery-expdbstorage-expdbwal)
+6. [Unified TAO Social Graph & 2-Tier ACR Cache (`exp.db.tao`, `exp.db.tao_acr`)](#6-unified-tao-social-graph--2-tier-acr-cache-expdbtao-expdbtao_acr)
+7. [Distributed ACR Shards, CDC, 3-Process TCP Raft & CRDTs (`exp.db.acr_shard`, `exp.db.acr_raft_tcp`)](#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-expdbacr_shard-expdbacr_raft_tcp)
+8. [SQL Rendering, SQL Compatibility & PostgreSQL v3.0 Wire Server](#8-sql-rendering-sql-compatibility--postgresql-v30-wire-server)
+9. [Embedded Mobile & C-ABI (`--lib` for iOS, macOS, Android, Linux)](#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux)
+10. [Formal Verification, Deterministic Chaos & Differential Fuzzing](#10-formal-verification-deterministic-chaos--differential-fuzzing)
+11. [Head-to-Head Benchmarks (7 Databases + Mobile Hardware)](#11-head-to-head-benchmarks-7-databases--mobile-hardware)
+
+---
+
+## 1. 60-Second Quickstart
+
+Run the full AlienDB verification, test, fuzzing, distributed Raft, and benchmark suites directly from the repository root:
+
+```bash
+# 1. Core store, packed B+Tree, MVCC/SI, 100-seed ChaosDisk, SQL render/compat, Tier 1/2 fd-* storage
+build/alien -O2 --lib-dir lib --file tests/db/run_db_tests.aln --run main
+
+# 2. Deterministic 1,400-seed differential fuzz suite (B+Tree, WAL codecs, SI, SQL, TAO)
+build/alien -O2 --lib-dir lib --file tests/db/fuzz_db_test.aln --run main
+
+# 3. Distributed ACR cluster: 8-shard routing, CDC, dedup FSM, PG v3 Extended Query + SI txns, Raft
+build/alien --acr -O2 --lib-dir lib --file tests/db/acr_db_test.aln --run main
+
+# 4. Real 3-process loopback TCP Raft cluster with SIGKILL leader failover & restart catch-up
+build/alien --acr -O2 --lib-dir lib --file tests/db/raft_tcp_test.aln --run main
+
+# 5. Unified TAO social graph + 2-tier ACR Leader/Follower cache with refill fencing & anti-entropy
+build/alien --acr -O2 --lib-dir lib --file tests/db/tao_test.aln --run main
+
+# 6. Formal verification: native verifier + Lean 4 extracted contracts + 38 Wave-56 safety theorems
+build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify-native --json
+build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify --json
+build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean
+
+# 7. Native -O2 relational, TAO social graph, and 8-shard ACR benchmarks
+build/alien -O2 --lib-dir lib --file bench/db/bench_aliendb.aln --out-elf /tmp/bench_alndb && /tmp/bench_alndb --call main
+build/alien -O2 --lib-dir lib --file bench/db/bench_tao_alndb.aln --out-elf /tmp/bench_tao && /tmp/bench_tao --call main
+build/alien --acr -O2 --lib-dir lib --file bench/db/bench_aliendb_acr.aln --out-elf /tmp/bench_acr && ALIEN_ACR_WORKERS=8 /tmp/bench_acr --call main
+```
+
+---
+
+## 2. Module Map
+
+All AlienDB library code lives under `lib/exp/db/` as opt-in modules, split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells:
+
+| Module | Purity / Effects | Responsibility |
+|---|---|---|
+| `lib/exp/db/types.aln` | Pure (`--caps none`) | `DbErr`, `DbVal`, `ColDef`, `TableSchema`, 61-bit checked math (`db-i64-*`), RFC 3629 UTF-8/NUL validation, fail-closed LE binary codecs, L1 Slicing-by-4 Castagnoli CRC32C (`crc32c-*`). |
+| `lib/exp/db/btree.aln` | Pure (`--caps none`) | Persistent packed cache-line B+Tree (`IntOrdTree`, fanout 16..32, O(1) `iord-size`, zero-`reverse` `iord-top-desc`, `iord-range-desc`) and generic AVL `OrdTree`. |
+| `lib/exp/db/store.aln` | Pure (`--caps none`) | Authoritative `DbSnap` root, hash & ordered secondary indexes with HOT skip-unchanged updates, snapshot-keyed SIMD `ColSegment` (`i64-vec`), strictly serializable `db-exec-txn`, and 4-precondition First-Committer-Wins SI (`db-begin-si`, `db-commit-si`, `db-prune-expired`). |
+| `lib/exp/db/wal.aln` | Pure (`--caps none`) | 64B `ADBM v1` manifest, `ADBC v1` checkpoint, 36B `ADBW v1` WAL header, 32B header-CRC32C `ADBF` frames (both `WAL-F-SINGLE-OP` compact atomic frames and multi-op `BEGIN`/`OP`/`COMMIT` frames), strict replay FSM (`wal-replay`), offline prefix recovery (`wal-salvage`). |
+| `lib/exp/db/chaos_disk.aln` | Pure (`--caps none`) | Deterministic crash/power-loss/torn-append/bit-flip/EIO disk simulator (`ChaosDisk`) for reproducible recovery testing. |
+| `lib/exp/db/dsl.aln` | Pure (`--caps none`) | Hygienic compile-time schema & query macros: `deftable`, `deftxn`, `defquery-pk`, `defquery-sum-ge`. |
+| `lib/exp/db/sql_render.aln` | Pure (`--caps none`) | Relational query optimizer (`opt-query-plan`), SQLi-immune identifier quoting (`sql-quote-ident`), parameterized PostgreSQL (`$1`) and SQLite (`?1`) DDL/query/EXPLAIN renderers. |
+| `lib/exp/db/sql_compat.aln` | Pure (`--caps none`) | SQL compatibility layer (`db-sql-query`, `db-sql-exec`) combining a direct `DbSnap` fast path with full `exp.sql` fallback and diff-only WAL staging. |
+| `lib/exp/db/tao.aln` | Pure (`--caps none`) | Unified TAO social graph: `TaoObj`, `TaoAssoc`, dual `by-id2` HAMT + packed B+Tree `by-time` indexes, O(1) `assoc_count`, bidirectional inverses, versioned tombstones, refill-fence predicate, 2-hop FoF, and TAO SQL rendering. |
+| `lib/exp/db/storage.aln` | `!fs !fs-ro !try` | Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`). |
+| `lib/exp/db/acr_shard.aln` | `!actors !fs !fs-ro !try` | Shared-nothing `DbShard` and N-shard `DbCluster`, bounded CDC with `DbChangeGap`, `DedupState` idempotency FSM, in-process 3-node `RaftDbShard`, and LWW CRDT merge helpers. |
+| `lib/exp/db/acr_raft_tcp.aln` | `!actors !net !fs !fs-ro !try` | Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner. |
+| `lib/exp/db/acr_pg_srv.aln` | `!actors !net !fs !try` | Loopback (`127.0.0.1`) PostgreSQL v3.0 Simple + Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`) TCP server with DML (`INSERT`/`UPDATE`/`DELETE`) and SI `BEGIN`/`COMMIT`/`ROLLBACK` (`40001` conflict detection). |
+| `lib/exp/db/tao_acr.aln` | `!actors` | Distributed 2-tier ACR `TaoLeader` / `TaoFollower` cluster with read-through caching, update-before-ack RYW, version-fenced refills, `TaoFFlushAll`, canonical cross-shard inverse routing, and anti-entropy repair. |
+| `lib/exp/db/embed_c.aln` | Pure (`--caps none`, `--lib`) | Stateless C-ABI `(export-c ...)` library surface cross-compilable to Linux x86-64, macOS/iOS/iOS-Sim arm64, and Android aarch64. |
+
+---
+
+## 3. Schema & Query DSL (`exp.db.dsl`)
+
+`exp.db.dsl` compiles table declarations and hot queries into native Alien structs, checked schemas, typed functions, SIMD loops, and SQL ASTs at compile time:
+
+```lisp
+(import exp.db.types :as dbt)
+(import exp.db.dsl :as dsl)
+(import exp.db.sql_render :as sr)
+
+;; 1. Declare a typed table: emits struct Account, account-schema, account->dbrow, and HAMT helpers
+(dsl/deftable Account 1 "account"
+  (:pk id i64)
+  (:col name str)
+  (:col balance i64 (:check (>= balance 0)))
+  (:col tier i64)
+  (:index idx_tier tier)
+  (:sync raft))
+
+;; 2. Compile a typed PK point lookup (first-class function + SQL QueryAst)
+(dsl/defquery-pk q-get-account Account "id")
+
+;; 3. Compile a 4x-unrolled SIMD filtered-SUM scan over packed i64-vec + SQL QueryAst
+(dsl/defquery-sum-ge q-sum-rich Account "balance")
+
+;; 4. Pure transaction with inline refinement contract verified by --verify-native and Lean 4 --verify
+(dsl/deftxn transfer-balance
+    ((src-bal i64) (dst-bal i64) (amount i64)) -> (tuple i64 i64)
+  :requires (and (>= src-bal 0) (>= dst-bal 0) (>= amount 0) (<= amount src-bal))
+  :ensures (let ((ns (tuple-get result 0)) (nd (tuple-get result 1)))
+             (and (>= ns 0) (>= nd 0) (= (+ ns nd) (+ src-bal dst-bal))))
+  (tuple (- src-bal amount) (+ dst-bal amount)))
+
+;; 5. Render the exact same schema & query to parameterized PostgreSQL or SQLite SQL
+(let* ((ddl-pg (sr/db-render-ddl (sr/DialectPostgres) (account-schema)))
+       (sql-pg (sr/db-render-query (sr/DialectPostgres) (q-sum-rich-ast 500))))
+  ...)
+```
+
+**Numeric contract**: Alien `i64` is a signed 61-bit fixnum (`[-2^60, 2^60 - 1]`). Use `dbt/db-i64-add`, `dbt/db-i64-sub`, and `dbt/db-i64-mul` when checked overflow detection is required; non-finite `DbReal` (`NaN`, `+/-Inf`) and invalid UTF-8 / embedded NUL strings fail closed at the store and codec boundaries.
+
+---
+
+## 4. Authoritative MVCC Store, Indexes, SIMD Analytics & SI (`exp.db.store`)
+
+All tables, primary key HAMTs, secondary hash/ordered indexes, schema versions, and commit history live under one immutable root (`DbSnap`), giving **lock-free MVCC snapshot reads** with zero copy-on-read overhead.
+
+### Single-Writer Strictly Serializable Transactions (`db-exec-txn`)
+
+```lisp
+(import result :as res)
+(import exp.db.store :as st)
+
+(let* ((eng0 (st/db-engine-new "0123456789abcdef" 100000))
+       (res1 (st/db-exec-txn eng0
+               (lambda ((tx st/DbTxn))
+                 (match (st/db-txn-create-table tx (account-schema))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (match (st/db-txn-put tx1 1 (account->dbrow (make-account 1 "alice" 500 1)))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx2) (res/Ok (cons tx2 'ok))))))))))
+  ;; On Ok: returns (tuple eng1 'ok committed-ops)
+  ...)
+```
+
+### Optimistic First-Committer-Wins Snapshot Isolation (`db-begin-si` / `db-commit-si`)
+
+For concurrent readers/writers, `db-begin-si` issues a bounded lease (`lease-id`, `snap-tx`, `deadline-ms`). At commit time, `db-commit-si` enforces **4 fail-closed preconditions**:
+1. Active lease exists (`lid > 0`, registered in `leases`, not expired against `now-ms`).
+2. `db-uuid` and `snap-tx` match the engine's committed state.
+3. No schema version drift occurred on any touched table since `snap-tx`.
+4. **First-Committer-Wins**: no committed transaction after `snap-tx` modified any `(table-id, pk)` in the staged write set (overlapping writes return `DbErrConflict`; disjoint writes both commit cleanly).
+
+Call `(st/db-prune-expired eng now-ms)` periodically to reclaim abandoned leases and advance the MVCC history watermark.
+
+### Snapshot-Keyed SIMD Analytics (`ColSegment`)
+
+`(st/db-ensure-col-segment snap tid col-idx)` materializes a contiguous `i64-vec` column projection cached by `(tid, col-idx)` inside `snap` and automatically invalidated on table writes. Pair it with `dsl/defquery-sum-ge` or `st/db-col-sum-ge` for **~1.0 ms** 1,000,000-row filtered scans (7.7x faster than DuckDB, 31x faster than SQLite3).
+
+---
+
+## 5. Durability Tiers, WAL, Checkpoints & Crash Recovery (`exp.db.storage`, `exp.db.wal`)
+
+AlienDB distinguishes three explicit durability tiers so applications never mistake buffered writes for power-loss durability:
+
+| Mode | Mechanism | Writer Lock | Recovery |
+|---|---|---|---|
+| `DurableMemory` (Tier 0) | In-memory `DbEngine` only | None | Volatile |
+| `DurableWalBuffered` (Tier 1) | Persistent open `O_APPEND` WAL fd (`fd-write-append`) | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`) | Survives process crash; no per-txn `fdatasync` |
+| `DurableTier2Sync` (Tier 2) | Persistent open WAL fd + `fd-fdatasync` + `fd-fsync-dir` on epoch roll | `<dir>/LOCK` (`LOCK_EX \| LOCK_NB`) | Crash & power-loss durable |
+
+### Opening, Transacting, Group Commit & Fencing
+
+```lisp
+(import exp.db.storage :as stor)
+
+;; Create or reopen a Tier 2 fdatasync database
+(match (stor/disk-db-create "/tmp/my_alndb" "0123456789abcdef"
+                            (stor/DurableTier2Sync) 100000 1048576)
+  ((res/Err e) ...)
+  ((res/Ok ddb0)
+   ;; Always prefer disk-db-exec-txn-checked so uncertain I/O errors fence the handle!
+   (match (stor/disk-db-exec-txn-checked ddb0
+            (lambda ((tx st/DbTxn)) ...))
+     ((stor/DiskTxnOk ddb1 ret)
+      ;; Group-commit N transactions into ONE write + ONE fdatasync
+      (match (stor/disk-db-exec-batch-checked ddb1 txn-bodies)
+        ((stor/DiskTxnOk ddb2 rets) (stor/disk-db-close ddb2))
+        ((stor/DiskTxnErr ddb-fenced e) (stor/disk-db-close ddb-fenced))))
+     ((stor/DiskTxnErr ddb-fenced e)
+      ;; Handle is fenced: close and reopen via disk-db-open-mode to recover active epoch
+      (stor/disk-db-close ddb-fenced)))))
+```
+
+### On-Disk Format & Offline Salvage
+
+- **Epoch pairing**: `MANIFEST` (`64B` `ADBM v1`, atomically renamed after `fdatasync` + `fd-fsync-dir`) points to immutable `ckpt.<E>.adbc` + `wal.<E>.adbw`.
+- **Compact & multi-op WAL frames**: Single-op transactions write one self-contained `WAL-F-SINGLE-OP` frame (`107 B` for a 4-int row, header CRC32C + payload CRC32C); multi-op transactions write non-interleaved `BEGIN`/`OP`/`COMMIT` frames.
+- **Torn tail vs mid-log corruption**: `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly; any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`). For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption.
+
+### Shared Low-Level `fd-*` Builtins (Linux x86-64 & AArch64)
+
+Alien provides 12 portable fd-based I/O builtins (`src/xa_air_rt_w1_fd.aln`, shared with AlienDW): `fd-open` (`0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW`, always forcing `O_CLOEXEC`), `fd-close`, `fd-size`, `fd-pread`, `fd-pwrite`, `fd-write-append`, `fd-pread-u8`, `fd-pwrite-u8`, `fd-fdatasync`, `fd-ftruncate`, `fd-fsync-dir`, and `fd-flock`.
+
+---
+
+## 6. Unified TAO Social Graph & 2-Tier ACR Cache (`exp.db.tao`, `exp.db.tao_acr`)
+
+Instead of stitching together MySQL + Memcache + TAO + Wormhole, AlienDB implements the TAO Object/Association graph model natively over its packed cache-line B+Tree (`IntOrdTree`) and ACR green actors:
+
+```lisp
+(import exp.db.tao :as tao)
+(import exp.db.tao_acr :as taoa)
+
+;; 1. Pure embedded TAO graph
+(let* ((g0 (tao/tao-register-inverse (tao/tao-empty) 'friend 'friend))
+       (g1 (tao/tao-obj-add g0 1 'user "alice"))
+       (g2 (tao/tao-obj-add g1 2 'user "bob"))
+       ;; Atomic same-shard bidirectional inverse maintenance + O(1) count + time-ordered B+Tree
+       (g3 (tao/tao-assoc-add g2 1 'friend 2 1700000001 "close"))
+       (cnt (tao/tao-assoc-count g3 1 'friend))                  ;; => 1 in O(1)
+       (top (tao/tao-assoc-range g3 1 'friend 0 10))             ;; => newest-first (time DESC, id2 DESC)
+       (fof (tao/tao-fof g3 1 'friend 5 5)))                     ;; => 2-hop friends-of-friends
+  ...)
+
+;; 2. Distributed 2-tier ACR cluster: 4 authoritative Leader shards + 2 read-through Follower caches
+(let* ((cl (taoa/tao-cluster-start 4 2 4096))
+       (_  (taoa/tao-cluster-register-inverse cl 'friend 'friend))
+       (_  (taoa/tao-cluster-obj-add cl 0 10 'user "alice" 2000))  ;; update-before-ack RYW on follower 0
+       (_  (taoa/tao-cluster-assoc-add cl 0 10 'friend 21 1700000005 "pal" 2000))
+       (o  (taoa/tao-cluster-obj-get cl 1 10 2000))                ;; read-through miss -> refill on follower 1
+       (_  (taoa/tao-cluster-anti-entropy-sync cl 2000))           ;; repairs any dropped async inverse edges
+       (_  (taoa/tao-cluster-stop cl)))
+  ...)
+```
+
+**Consistency guarantees**:
+- **Same-shard**: atomic forward + inverse updates (proved in Lean 4 for both distinct and self-inverse types).
+- **Cross-shard**: canonical write-owner routing (`shard(min(id1, id2))` for self-inverse types like `FRIEND`) assigns monotonic `(ver, tombstone)`, replicates idempotently, and converges under `tao-cluster-anti-entropy-sync`.
+- **Follower refill fencing**: followers maintain monotonic `inv-ver` maps preserved across `TaoFFlushAll`, rejecting any delayed in-flight refill with `ver < inv-ver` (proved in Lean 4: `tao_refill_fence_prevents_stale_cache`, `tao_post_flush_refill_fence_safe`).
+
+---
+
+## 7. Distributed ACR Shards, CDC, 3-Process TCP Raft & CRDTs (`exp.db.acr_shard`, `exp.db.acr_raft_tcp`)
+
+### Shared-Nothing N-Shard ACR Cluster + Bounded CDC
+
+```lisp
+(import exp.db.acr_shard :as sh)
+(import exp.db.storage :as stor)
+
+;; Start an 8-shard shared-nothing cluster (overflow-safe partition routing across full i61 PK range)
+(match (sh/db-cluster-start 8 "/tmp/alndb_cluster" (stor/DurableWalBuffered) 100000 65536)
+  ((res/Err e) ...)
+  ((res/Ok cl)
+   (let* ((_ (sh/db-cluster-create-table cl (account-schema) 2000))
+          (_ (sh/db-cluster-put cl 1 (account->dbrow (make-account 42 "ada" 900 1)) 2000))
+          (r (sh/db-cluster-get cl 1 42 2000))
+          (n (sh/db-cluster-scatter-count cl 1 2000))
+          (_ (sh/db-cluster-stop cl)))
+     ...)))
+```
+
+Subscribe to real-time change streams via `sh/db-shard-subscribe` (emits `DbChangeMsg` and explicit `DbChangeGap` on subscriber backpressure overflow so downstream consumers such as AlienDW can resync cleanly). Use `sh/dedup-check-and-apply` for exactly-once client retry deduplication.
+
+### Real Multi-Process TCP Raft (`exp.db.acr_raft_tcp`)
+
+`acr_raft_tcp.aln` runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets (`lib/acr_net.aln`) with:
+- Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and fail-closed `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`.
+- Content-CRC32C-verified `SnapReq` snapshot installation and Raft Section 6.4 ReadIndex linearizable reads.
+- Tested end-to-end in `tests/db/raft_tcp_test.aln` with real `SIGKILL` (`kill -9`) leader termination (**~327 ms** failover election, **~78 ms** restarted-leader catch-up to byte-identical CRC32C state).
+
+---
+
+## 8. SQL Rendering, SQL Compatibility & PostgreSQL v3.0 Wire Server
+
+### SQL Rendering (`exp.db.sql_render`)
+- `sr/db-render-ddl` renders `TableSchema` to PostgreSQL or SQLite DDL with strict `CHECK` whitelisting.
+- `sr/db-render-query` optimizes `QueryAst` via `opt-query-plan` and emits **mandatory parameterized SQL** (`$1` for PostgreSQL, `?1` for SQLite) plus `sr/db-render-explain` (`PkSeek`, `HashIdxSeek`, `OrdIdxRange`, `SeqScan`).
+- `sr/sql-quote-ident` rejects control bytes, NUL bytes, empty identifiers, and oversized names fail-closed.
+
+### SQL Compatibility (`exp.db.sql_compat`)
+- `sc/db-sql-query` executes parameterized `SELECT` queries against any immutable `DbSnap`, using a direct `DbSnap` fast path for hot filtered integer aggregates and falling back seamlessly to `exp.sql` (`sql-bulk-insert`) for arbitrary SQL (`JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, subqueries).
+- `sc/db-sql-exec` routes SQL `INSERT`/`UPDATE`/`DELETE` through the authoritative single-writer `DbEngine` lane with diff-only WAL staging.
+
+### Live PostgreSQL v3.0 Wire Server (`exp.db.acr_pg_srv`)
+Bind a loopback `127.0.0.1` PostgreSQL v3.0 wire endpoint directly onto any `DbShard`:
+- **Auth & bounds**: constant-time password check, Slowloris monotonic read deadlines, quote-aware multi-statement `;` rejection, 10,000-row cap, 16 MiB response cap.
+- **Simple & Extended Query**: `Query ('Q')`, `Parse ('P')`, `Bind ('B')` (full multi-digit `$1`..`$9999` + NULL parameters), `Describe ('D')`, `Execute ('E')`, `Close ('C')` (invalidates dependent portals), `Flush ('H')`, `Sync ('S')`.
+- **DML & SI Transactions**: `INSERT`, `UPDATE`, `DELETE`, and `BEGIN` / `COMMIT` / `ROLLBACK` backed by `db-begin-si` / `db-commit-si`, returning PostgreSQL SQLSTATE `40001` on concurrent write-write conflict and entering failed-transaction (`'E'`) state until `ROLLBACK`.
+
+---
+
+## 9. Embedded Mobile & C-ABI (`--lib` for iOS, macOS, Android, Linux)
+
+Compile `lib/exp/db/embed_c.aln` (or your own `(export-c ...)` module importing `exp.db.*`) with `--lib` to embed AlienDB natively inside Swift, Objective-C, Kotlin/JNI, C, or C++ apps with zero external assembler:
+
+```bash
+# Linux x86-64 relocatable .o + deterministic C99/C++ header + Clang modulemap
+build/alien --target x86-64-linux --lib -O2 --lib-dir lib \
+  --file lib/exp/db/embed_c.aln --out-obj build/alndb_linux.o \
+  --emit-header build/alndb.h --emit-modulemap build/module.modulemap
+
+# Apple Silicon macOS / iOS / iOS Simulator Mach-O arm64 .o
+build/alien --target aarch64-apple-darwin --lib -O2 --lib-dir lib \
+  --file lib/exp/db/embed_c.aln --out-obj build/alndb_darwin.o --emit-header build/alndb.h
+build/alien --target aarch64-apple-ios --lib -O2 --lib-dir lib \
+  --file lib/exp/db/embed_c.aln --out-obj build/alndb_ios.o --emit-header build/alndb.h
+
+# Android AArch64 ELF64 .o
+build/alien --target aarch64-linux-android --lib -O2 --lib-dir lib \
+  --file lib/exp/db/embed_c.aln --out-obj build/alndb_android.o --emit-header build/alndb.h
+```
+
+From C / Swift / JNI, call `alien_lib_init()` once, invoke exported `alndb_*` functions directly (checking `alien_last_error()`), and tear down cleanly with `alien_lib_thread_detach()` + `alien_lib_shutdown()`. See `bench/db/bench_embed_c.c` for a complete same-process C harness compiling cleanly under `-O3 -Wall -Wextra -Werror`.
+
+---
+
+## 10. Formal Verification, Deterministic Chaos & Differential Fuzzing
+
+| Verification Layer | Artifact | Scope & Guarantee |
+|---|---|---|
+| **Native Certifying Verifier** (`--verify-native`) | `tests/db/verify_txns.aln` | **10 contracts, 215 VCs, 150 kernel certs** (~35 ms, pure `--caps none`): 61-bit balance transfer conservation, FCW SI commit guard, WAL non-interleaved FSM, TAO refill-version fencing, O(1) `assoc_count` non-negativity, overflow-safe shard modulo. |
+| **Extracted Lean 4 Proofs** (`--verify`) | `tests/db/verify_txns.aln` | **10 mechanically extracted Lean 4 theorems (`0 sorry`)** compiled directly from the Alien AST. |
+| **Hand-Modeled Lean 4 Safety Proofs** (`--verify-acr-file`) | `bench/verify/db/AlienDbSafety.lean` | **38 public theorems (`0 sorry`, standard kernel axioms only)** covering secondary index coherence, multi-txn WAL crash-recovery atomicity + fail-closed FSM, MVCC immutability + FCW SI lease/schema guards, relational optimizer rewrites, TAO count exactness (`add`/`overwrite`/`del`), same-shard distinct & self-inverse symmetry, refill fencing, and post-`TaoFFlushAll` refill safety. |
+| **Deterministic Crash Simulation** | `tests/db/run_db_tests.aln` (`ChaosDisk`) | **100 deterministic crash seeds** injecting power loss, torn WAL tails at arbitrary byte offsets, mid-log bit flips, and EIO write fencing. |
+| **Differential Chaos Fuzzer** | `tests/db/fuzz_db_test.aln` | **1,400+ seeded fuzz cases** testing packed B+Tree vs sorted oracle, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` asserts 0 uncaught traps), 200 concurrent SI schedules, 200 adversarial SQL queries, and 200 TAO graph/refill-fence permutations. |
+
+---
+
+## 11. Head-to-Head Benchmarks (7 Databases + Mobile Hardware)
+
+All comparisons use identical datasets, schemas, and strictly asserted bit-exact checksums (`bench/db/bench_aliendb.aln`, `bench/db/bench_tao_alndb.aln`, `bench/db/bench_oss_dbs.cpp`, `bench/db/bench_embed_c.c`).
+
+### Linux x86-64: AlienDB `-O2` vs 6 Popular Open-Source Databases (3-run median, ms)
+
+| Engine | W1: 500k PK | W2: 50k SecIdx | W3: 20x Agg (1M) | W4a: 50k Bulk | W4b: 2k Tx (`:mem` / buffered WAL / `fdatasync`) |
+|---|---:|---:|---:|---:|---:|
+| **AlienDB `-O2`** | **17.48** | **5.55** | **1.03** col (22.2 row) | **10.98** | **0.55** `:mem` / **4.16** WAL (**2.34** gc100) / **30.0** T2 gc50 |
+| **LMDB 0.9.33** | 145.14 | 31.86 | 5.53 | 29.02 | 12.67 (`NOSYNC`) / 2,079.15 (`SYNC`) |
+| **SQLite3 3.46.1 (`:memory:`)** | 225.45 | 43.18 | 32.07 | 43.61 | 2.02 (`:mem`) |
+| **SQLite3 3.46.1 (WAL)** | 502.97 | 73.85 | 32.62 | 44.81 | 12.85 (`OFF`) / 32.34 (`NORMAL`) |
+| **LevelDB 1.23** | 258.52 | 55.59 | 28.74 | 37.20 | 3.47 (`off`) / 641.89 (`on`) |
+| **RocksDB 9.7.3** | 300.74 | 70.88 | 54.78 | 51.77 | 4.37 (`off`) / 514.35 (`on`) |
+| **Valkey / Redis 8.0.1 (pipe)** | 283.45 | -- | -- | 38.78 | 1.60 (pipelined) / 43.77 (1-RTT) |
+| **DuckDB 1.1.3 (`:memory:`)** | 65,937.55 | 6,606.99 | 7.96 | 26.15 | 523.15 |
+
+### W7 TAO Social Graph (10k Users, 200k Edges; 3-run median, ms)
+
+| Engine | T0: Load 200k | T1: `obj_get` 200k | T2: `assoc_range` 50k | T3: `assoc_count` 200k | T4: 2-Hop FoF 5k |
+|---|---:|---:|---:|---:|---:|
+| **AlienDB TAO `-O2`** | **24.38** | **3.28** | **6.88** | **4.97** | **2.44** |
+| **LMDB 0.9.33 TAO** | 56.69 | 44.22 | 28.49 | 42.19 | 13.91 |
+| **SQLite3 TAO (`:memory:`)** | 200.79 | 82.86 | 66.70 | 239.94 | 29.43 |
+| **RocksDB 9.7.3 TAO** | 105.42 | 103.03 | 73.97 | 104.34 | 34.59 |
+| **Valkey 8.0.1 TAO (pipe)** | 145.23 | 109.51 | 67.76 | 87.05 | 30.12 |
+| **DuckDB 1.1.3 TAO** | 48.84 | 26,361.56 | 21,762.17 | 59,557.48 | 13,138.50 |
+
+### Distributed ACR & Real Mobile Hardware
+
+- **8-Shard ACR Cluster (`W5`, 160k parallel reads)**: AlienDB ACR (`8` workers) **0.36 ms** vs 8-file SQLite3 pthreads **65 ms** (**~180x**).
+- **Apple Silicon M4 Pro (`arm64` macOS, Apple `clang -O3`, same-process `--lib` vs system `-lsqlite3`, 3-run median)**:
+  - `W1` 500k PK (AlienDB includes table build): **13.01 ms** vs SQLite3 **158.26 ms** (**12.2x**).
+  - `W2` 50k secondary index (AlienDB includes index build): **11.13 ms** vs SQLite3 **29.73 ms** (**2.7x**).
+  - `W3` 20x columnar agg (1M row visits): **0.62 ms** vs SQLite3 **20.23 ms** (**32.6x**).
+  - `W7` TAO 200k edges (full load + T1 + T2 + T3): **16.95 ms**.
+- **Android 15 AArch64 (`arm64-v8a`, static zero-libc ELF64 with AArch64 `fdatasync`)**:
+  - `W1` 500k PK **38.89 ms**, `W3` 1M SIMD col agg **0.98 ms**, `W4b` 2k WAL **5.54 ms** (Tier 2 `fdatasync` **6.01 ms**, group-commit **4.40 ms**), `W7` TAO load **22.94 ms**, `obj_get` **3.53 ms**, `assoc_range` **13.60 ms**, `assoc_count` **6.11 ms**, 2-hop FoF **3.79 ms**.

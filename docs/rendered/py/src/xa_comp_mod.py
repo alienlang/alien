@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1112 fns, 0 structs | 124 effectful]
+# [Alien pure view (python) | 1113 fns, 0 structs | 124 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -18129,18 +18129,21 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
             return None
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
-def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
+# local
+def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, nogc, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
-        res = xa_be_x64_compile_fn_td(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt, td)
+        res = xa_be_x64_compile_fn_td_nogc(head(funcs), fn_lbl_map, data_map, cmod, None, None, ra_tgt, td, nogc)
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
-            ir = xa_peephole_for_mod(nth(0, pl), nth(1, pl))
-            ncmod = xa_cmod_upd(nth(1, pl), _code, None)
-            return xa_obj_x64_compile_fns_td(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, td, cons(ir, acc))
+            return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, nogc, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
+
+# Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc facts.
+def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
+    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, xa_be_x64_compute_nogc_fns(funcs), acc)
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):

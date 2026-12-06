@@ -85,7 +85,7 @@ static uint32_t destroyed_target_patch(uint8_t list_op, uint8_t kind,
   return w.len;
 }
 
-static void test_c2_destroyed_targets(void) {
+static void test_c2_destroyed_targets(AmMockUIKit *m) {
   static const struct {
     uint8_t op, kind, after;
     const char *what;
@@ -98,12 +98,11 @@ static void test_c2_destroyed_targets(void) {
       {AM_BP_SCROLL_TO, AM_VIEW_LAZY_LIST, AM_VIEW_BOX, "SCROLL_TO then re-create as BOX"},
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-    AmMockUIKit m;
     AMUIKitOps o;
-    AmIosHost *h = fresh_host(&m, &o);
+    AmIosHost *h = fresh_host(m, &o);
     uint32_t n = destroyed_target_patch(cases[i].op, cases[i].kind, cases[i].after);
     need(apply(h, g_patch, n) == AM_OK, cases[i].what);
-    const AmMockView *v = am_mock_uikit_find(&m, 1);
+    const AmMockView *v = am_mock_uikit_find(m, 1);
     if (cases[i].after == 0U) {
       need(am_ios_host_live_count(h) == 0U && (v == NULL || !v->alive),
            "destroyed target leaves no live node");
@@ -141,7 +140,7 @@ static uint32_t list_window_patch(uint32_t total, uint32_t first, uint32_t end,
   return w.len;
 }
 
-static void test_h2_list_window_geometry(void) {
+static void test_h2_list_window_geometry(AmMockUIKit *m) {
   static const struct {
     uint32_t total, first, end;
     int32_t item_h;
@@ -158,20 +157,18 @@ static void test_h2_list_window_geometry(void) {
       {10, 5, 7, 800, 8000, 0},
   };
   for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
-    AmMockUIKit m;
     AMUIKitOps o;
-    AmIosHost *h = fresh_host(&m, &o);
+    AmIosHost *h = fresh_host(m, &o);
     uint32_t n = list_window_patch(bad[i].total, bad[i].first, bad[i].end,
                                    bad[i].item_h, bad[i].content_h,
                                    bad[i].origin);
-    need(apply(h, g_patch, n) == AM_ERR_INVALID && m.mutation_calls == 0U,
+    need(apply(h, g_patch, n) == AM_ERR_INVALID && m->mutation_calls == 0U,
          "out-of-range OP_LIST_WINDOW geometry rejected in Pass 1");
     am_ios_host_destroy(h);
   }
   /* A legal window still applies. */
-  AmMockUIKit m;
   AMUIKitOps o;
-  AmIosHost *h = fresh_host(&m, &o);
+  AmIosHost *h = fresh_host(m, &o);
   need(apply(h, g_patch, list_window_patch(10, 0, 2, 800, 8000, 0)) == AM_OK,
        "legal OP_LIST_WINDOW geometry applies");
   am_ios_host_destroy(h);
@@ -229,14 +226,13 @@ static int reentrant_set_frame(void *ctx, uint32_t id, int32_t x, int32_t y,
 }
 #endif
 
-static void test_m4_reload_busy(void) {
+static void test_m4_reload_busy(AmMockUIKit *m) {
 #ifndef ALIEN_MOBILE_RELEASE
-  AmMockUIKit m;
-  am_mock_uikit_init(&m);
+  am_mock_uikit_init(m);
   AMUIKitOps o = am_mock_uikit_ops();
   g_mock_set_frame = o.set_frame;
   o.set_frame = reentrant_set_frame;
-  AmIosHost *h = am_ios_host_create(0, &o, &m);
+  AmIosHost *h = am_ios_host_create(0, &o, m);
   need(h != NULL, "reentrant host create");
   AmPw w;
   am_pw_begin(&w, g_patch, sizeof(g_patch), false);
@@ -252,6 +248,7 @@ static void test_m4_reload_busy(void) {
   am_ios_host_destroy(h);
   puts("[PASS] M-4: hot reload from a host callback is refused with AM_ERR_BUSY");
 #else
+  (void)m;
   puts("[SKIP] M-4 reload busy: hot reload is absent from ALIEN_MOBILE_RELEASE");
 #endif
 }
@@ -288,12 +285,11 @@ static void app_state(AmIosHost *h, const uint8_t **text, uint32_t *text_len,
        "state rev");
 }
 
-static void test_m4_text_edits(const char *fixture) {
+static void test_m4_text_edits(AmMockUIKit *m, const char *fixture) {
   /* Refused edits keep their revision; a NULL buffer needs length 0. */
   {
-    AmMockUIKit m;
     AMUIKitOps o;
-    AmIosHost *h = fresh_host(&m, &o);
+    AmIosHost *h = fresh_host(m, &o);
     AmPw w;
     am_pw_begin(&w, g_patch, sizeof(g_patch), false);
     am_pw_create(&w, 1, AM_VIEW_TEXT_FIELD);
@@ -320,13 +316,12 @@ static void test_m4_text_edits(const char *fixture) {
   /* Accepted edits through a real app: burned on success, unsigned rev. */
   static uint8_t bc[1 << 16];
   size_t n = read_file(fixture, bc, sizeof(bc));
-  AmMockUIKit m;
   AMUIKitOps o;
-  AmIosHost *h = fresh_host(&m, &o);
+  AmIosHost *h = fresh_host(m, &o);
   need(am_ios_host_load_bytecode(h, bc, n) == AM_OK, "textfield load");
   need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48) == AM_OK,
        "textfield viewport");
-  const AmMockView *f = find_kind(&m, AM_VIEW_TEXT_FIELD);
+  const AmMockView *f = find_kind(m, AM_VIEW_TEXT_FIELD);
   need(f != NULL, "textfield mounted");
   uint32_t id = f->node_id, hd = f->handlers[AM_EV_TEXT_CHANGE],
            ep = f->handler_epoch[AM_EV_TEXT_CHANGE];
@@ -399,19 +394,18 @@ static uint32_t window_before_rows_patch(uint32_t first, bool recreate) {
   return w.len;
 }
 
-static void test_m2_window_order(void) {
+static void test_m2_window_order(AmMockUIKit *m) {
   for (int recreate = 0; recreate < 2; ++recreate) {
     for (uint32_t first = 0; first <= 5U; first += 5U) {
-      AmMockUIKit m;
       AMUIKitOps o;
-      AmIosHost *h = fresh_host(&m, &o);
+      AmIosHost *h = fresh_host(m, &o);
       uint32_t n = window_before_rows_patch(first, recreate != 0);
       need(apply(h, g_patch, n) == AM_OK,
            recreate ? "window of a re-created LAZY_LIST applies"
                     : "OP_LIST_WINDOW before its row OP_CREATEs applies");
-      const AmMockView *list = am_mock_uikit_find(&m, 1);
-      const AmMockView *r0 = am_mock_uikit_find(&m, 2);
-      const AmMockView *r1 = am_mock_uikit_find(&m, 3);
+      const AmMockView *list = am_mock_uikit_find(m, 1);
+      const AmMockView *r0 = am_mock_uikit_find(m, 2);
+      const AmMockView *r1 = am_mock_uikit_find(m, 3);
       need(list && list->kind == AM_VIEW_LAZY_LIST && list->list_id == 43U &&
                list->first == first && list->end == first + 2U,
            "only the surviving incarnation's window is installed");
@@ -425,9 +419,8 @@ static void test_m2_window_order(void) {
   }
   /* A scroll target issued to an incarnation destroyed later in the patch
    * never reaches the re-created view with the same id. */
-  AmMockUIKit m;
   AMUIKitOps o;
-  AmIosHost *h = fresh_host(&m, &o);
+  AmIosHost *h = fresh_host(m, &o);
   AmPw w;
   am_pw_begin(&w, g_patch, sizeof(g_patch), false);
   am_pw_create(&w, 1, AM_VIEW_SCROLL_VIEW);
@@ -438,7 +431,7 @@ static void test_m2_window_order(void) {
   am_pw_frame(&w, 1, 0, 0, 1600, 1600);
   am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1, 1);
   need(apply(h, g_patch, w.len) == AM_OK, "scroll then destroy and re-create applies");
-  const AmMockView *sv = am_mock_uikit_find(&m, 1);
+  const AmMockView *sv = am_mock_uikit_find(m, 1);
   need(sv && sv->scroll_y_q4 == 0 && sv->jump_seq == 0U,
        "re-created view receives no stale scroll target");
   am_ios_host_destroy(h);
@@ -482,24 +475,23 @@ static uint32_t empty_patch(uint32_t seq, const uint32_t *ids, uint32_t n) {
  * buffer. Pass 1 clones it into the candidate tree, and the clone must not
  * inherit that capacity without the buffer: INSERT_CHILD into the emptied
  * parent used to write through a NULL children array (SIGSEGV). */
-static void test_r16_refill_emptied_parent(void) {
-  AmMockUIKit m;
+static void test_r16_refill_emptied_parent(AmMockUIKit *m) {
   AMUIKitOps o;
-  AmIosHost *h = fresh_host(&m, &o);
+  AmIosHost *h = fresh_host(m, &o);
   const uint32_t first[3] = {2, 3, 4}, second[1] = {5}, third[2] = {6, 7};
   need(apply(h, g_patch, refill_patch(1, first, 3)) == AM_OK, "mount VSTACK with three children");
   need(apply(h, g_patch, empty_patch(2, first, 3)) == AM_OK, "remove every child");
-  const AmMockView *root = am_mock_uikit_find(&m, 1);
-  need(root && root->child_count == 0U && m.live_count == 1U, "root is empty");
+  const AmMockView *root = am_mock_uikit_find(m, 1);
+  need(root && root->child_count == 0U && m->live_count == 1U, "root is empty");
   need(apply(h, g_patch, refill_patch(3, second, 1)) == AM_OK, "insert into the emptied parent");
-  root = am_mock_uikit_find(&m, 1);
-  need(root && root->child_count == 1U && root->children[0] == 5U && m.live_count == 2U,
+  root = am_mock_uikit_find(m, 1);
+  need(root && root->child_count == 1U && root->children[0] == 5U && m->live_count == 2U,
        "refilled parent holds its new child");
   need(apply(h, g_patch, empty_patch(4, second, 1)) == AM_OK, "empty the parent again");
   need(apply(h, g_patch, refill_patch(5, third, 2)) == AM_OK, "refill with two children");
-  root = am_mock_uikit_find(&m, 1);
+  root = am_mock_uikit_find(m, 1);
   need(root && root->child_count == 2U && root->children[0] == 6U && root->children[1] == 7U &&
-           am_ios_host_live_count(h) == 3U && m.live_count == 3U,
+           am_ios_host_live_count(h) == 3U && m->live_count == 3U,
        "second refill keeps child order and live counts");
   am_ios_host_destroy(h);
   puts("[PASS] R16: a parent emptied by a committed patch can be refilled");
@@ -547,23 +539,22 @@ static int reentrant_measure(void *ctx, uint16_t fid, uint16_t fw, int32_t fs,
   return g_mock_measure(ctx, fid, fw, fs, mw, ml, s, sl, w, hh);
 }
 
-static void test_h2_measure_reentry(const char *fixture) {
+static void test_h2_measure_reentry(AmMockUIKit *m, const char *fixture) {
   static uint8_t bc[1 << 16];
   size_t n = read_file(fixture, bc, sizeof(bc));
   for (int destroy = 0; destroy < 2; ++destroy) {
-    AmMockUIKit m;
-    am_mock_uikit_init(&m);
+    am_mock_uikit_init(m);
     AMUIKitOps o = am_mock_uikit_ops();
     g_mock_measure = o.measure_text;
     o.measure_text = reentrant_measure;
-    AmIosHost *h = am_ios_host_create(0, &o, &m);
+    AmIosHost *h = am_ios_host_create(0, &o, m);
     need(h != NULL, "measure host create");
     need(am_ios_host_load_bytecode(h, bc, n) == AM_OK, "measure host load");
     g_mt_apply_rc = g_mt_reload_rc = g_mt_vp_rc = g_mt_step_rc = 12345;
     g_mt_destroy = destroy != 0;
     g_mt_host = h;
     int rc = am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 48);
-    need(g_mt_host == NULL && m.measure_calls > 0U,
+    need(g_mt_host == NULL && m->measure_calls > 0U,
          "bootstrap turn measured text");
     need(g_mt_apply_rc == AM_ERR_BUSY, "apply_patch inside measure_text is AM_ERR_BUSY");
     need(g_mt_reload_rc == AM_ERR_BUSY, "hot reload inside measure_text is AM_ERR_BUSY");
@@ -573,7 +564,7 @@ static void test_h2_measure_reentry(const char *fixture) {
       /* The host is gone: only the return code may be inspected. */
       need(rc != AM_OK, "turn whose measure_text destroyed the host fails");
     } else {
-      need(rc == AM_OK && find_kind(&m, AM_VIEW_TEXT_FIELD) != NULL,
+      need(rc == AM_OK && find_kind(m, AM_VIEW_TEXT_FIELD) != NULL,
            "turn completes after refused re-entry");
       am_ios_host_destroy(h);
     }
@@ -586,13 +577,21 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s TEXTFIELD.ambc\n", argv[0]);
     return 2;
   }
-  test_c2_destroyed_targets();
-  test_h2_list_window_geometry();
-  test_m4_reload_busy();
-  test_m4_text_edits(argv[1]);
-  test_m2_window_order();
-  test_r16_refill_emptied_parent();
-  test_h2_measure_reentry(argv[1]);
+  /* Reset one heap-backed mock per case instead of accumulating view tables
+   * in the sanitizer-instrumented stack frame. */
+  AmMockUIKit *m = malloc(sizeof(*m));
+  if (m == NULL) {
+    fprintf(stderr, "R15 regress: mock UIKit allocation failed\n");
+    return 1;
+  }
+  test_c2_destroyed_targets(m);
+  test_h2_list_window_geometry(m);
+  test_m4_reload_busy(m);
+  test_m4_text_edits(m, argv[1]);
+  test_m2_window_order(m);
+  test_r16_refill_emptied_parent(m);
+  test_h2_measure_reentry(m, argv[1]);
+  free(m);
   printf("[PASS] R15 iOS host regressions: %d checks\n", g_checks);
   return 0;
 }
