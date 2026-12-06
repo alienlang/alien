@@ -2409,7 +2409,32 @@
 
 ;; Lowercase normalized string key for comparing two surface type expressions.
 (def xae-t15-ty-norm-str (t0) -> str
-  (string-downcase (xae-format-sexp t0)))
+  (string-downcase (xae-format-sexp (xae-t15-canon-ty t0))))
+
+;; Canonical spelling of a type for comparison: every `(record ...)` / `(!record ...)` inside it lists its fields
+;; sorted by key (records are field-order insensitive, as in the compiler), keeping `&open` and its row variable last.
+(def- xae-t15-canon-ty (t0)
+  (cond
+    ((xae-t15-record-form-p t0)
+     (let ((r (xae-t15-parse-record t0)))
+       (cons (car t0)
+         (append (xae-t15-canon-fields (at r 1) nil)
+           (cond ((at r 0) nil) ((null (at r 2)) (list '&open)) (t (list '&open (sym (at r 2)))))))))
+    ((and (pairp t0) (xae-proper-list-p t0)) (xae-t15-canon-list t0 nil))
+    (t t0)))
+
+;; Canonicalizes each element of a proper list type form.
+(def- xae-t15-canon-list (xs acc)
+  (if (null xs) (reverse acc) (xae-t15-canon-list (cdr xs) (cons (xae-t15-canon-ty (car xs)) acc))))
+
+;; Rebuilds sorted parsed record fields `#(key opt-p ftype)` as `(:key [:opt] T)` forms with canonical field types.
+(def- xae-t15-canon-fields (fields acc)
+  (if (null fields)
+    (reverse acc)
+    (let* ((f (car fields))
+           (ft (xae-t15-canon-ty (at f 2)))
+           (form (if (at f 1) (list (sym (at f 0)) ':opt ft) (list (sym (at f 0)) ft))))
+      (xae-t15-canon-fields (cdr fields) (cons form acc)))))
 
 ;; Finds the unique registered impl matching concrete type tuple `targets` for `tnm` (with 1-arg numeric widening).
 (def- xae-t15-select-impl (tnm targets ctx)
