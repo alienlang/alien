@@ -756,9 +756,16 @@
         (xa-mod-rw-type-cont (reverse ndone) tpset env rem)
         (xa-mod-rw-type-eval (car todo) tpset env (cons (list 0 ndone (cdr todo)) rem))))))
 
-;; Entry point qualifying module-scoped type references in a surface type annotation.
+;; Entry point qualifying module-scoped type references in a surface type annotation written outside any lexical
+;; scope (a top-level `type`, an `impl` header); a refinement spec's predicates see only its binder.
 (def xa-mod-rw-type (texpr tpset env)
-  (xa-mod-rw-type-eval texpr tpset env nil))
+  (xa-mod-rw-type-lex texpr tpset env nil))
+
+;; `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
+;; as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
+;; shares a module helper's name keeps reading that local instead of becoming the helper.
+(def xa-mod-rw-type-lex (texpr tpset env lex)
+  (if (xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env lex) (xa-mod-rw-type-eval texpr tpset env nil)))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
@@ -829,7 +836,7 @@
     (let ((lhs (car b)))
       (if (and (pairp lhs) (pairp (cdr lhs)))
         (let ((tps (if (null tpset) (xa-nth-safe 11 env) tpset)))
-          (cons (car lhs) (cons (xa-mod-rw-type (nth 1 lhs) tps env) (cdr (cdr lhs)))))
+          (cons (car lhs) (cons (xa-mod-rw-type-lex (nth 1 lhs) tps env lex) (cdr (cdr lhs)))))
         lhs))
     b))
 
@@ -1321,8 +1328,8 @@
              ((pairp p)
               (let ((pn (if (xa-mtp-hole-p (car p)) (xa-mtp-hole (car p) mlex env) (car p))))
                 (if (pairp (cdr (cdr p)))
-                  (list pn (xa-mtp-type (nth 1 p) tpset mlex env) (xa-mtp-sub (nth 2 p) sc mlex env tpset))
-                  (list pn (xa-mtp-type (nth 1 p) tpset mlex env)))))
+                  (list pn (xa-mtp-rtype (nth 1 p) tpset mlex env sc) (xa-mtp-sub (nth 2 p) sc mlex env tpset))
+                  (list pn (xa-mtp-rtype (nth 1 p) tpset mlex env sc)))))
              (t p))
            acc))))))
 
@@ -1338,7 +1345,8 @@
     (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset))
            (rest (cdr (cdr f))))
       (if (xa-defun-has-ret-p rest)
-        (cons (car f) (cons (car pr) (cons '-> (cons (xa-mtp-type (nth 1 rest) tpset mlex env) (xa-mtp-list (cdr (cdr rest)) (cdr pr) mlex env tpset)))))
+        (cons (car f) (cons (car pr) (cons '-> (cons (xa-mtp-ret (nth 1 rest) (cdr pr) mlex env tpset)
+                                                  (xa-mtp-list (cdr (cdr rest)) (cdr pr) mlex env tpset)))))
         (cons (car f) (cons (car pr) (xa-mtp-list rest (cdr pr) mlex env tpset)))))
     (xa-mtp-opaque f mlex env)))
 
@@ -1411,7 +1419,7 @@
           (xa-mtp-ret-refined-p rawret env tpset))
      (list (xa-mtp-type (car rawret) tpset mlex env)
            (xa-mtp-expr-tp (nth 1 rawret) (xa-avl-put "result" t sc) mlex env tpset)))
-    (t (xa-mtp-type rawret tpset mlex env))))
+    (t (xa-mtp-rtype rawret tpset mlex env (xa-avl-put "result" t sc)))))
 
 ;; Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 ;; only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
@@ -1507,7 +1515,7 @@
                          ((xa-mtp-hole-p lhs) (xa-mtp-hole lhs mlex env))
                          ((pairp lhs)
                           (list (if (xa-mtp-hole-p (car lhs)) (xa-mtp-hole (car lhs) mlex env) (car lhs))
-                            (xa-mtp-type (nth 1 lhs) tpset mlex env)))
+                            (xa-mtp-rtype (nth 1 lhs) tpset mlex env (if isstar nsc sc))))
                          (t lhs))))
             (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind lhs nsc) mlex env tpset (cons (list nlhs init) acc))))
          (t (xa-mtp-bnds-loop (cdr bnds) sc isstar (xa-mtp-bind b nsc) mlex env tpset (cons b acc))))))))
@@ -1811,7 +1819,7 @@
              (let* ((lh (xa-parse-lambda-hdr args))
                     (pr (xa-mod-rw-params (nth 0 lh) lex env))
                     (pfx (if (nth 2 lh)
-                           (list hd (nth 0 pr) '-> (xa-mod-rw-type (nth 3 lh) (xa-nth-safe 11 env) env))
+                           (list hd (nth 0 pr) '-> (xa-mod-rw-ret-sig (nth 3 lh) (nth 1 pr) env))
                            (list hd (nth 0 pr)))))
                (xa-mod-rw-expr-list (nth 4 lh) (nth 1 pr) env (cons (list 1 pfx) kstk))))
             ((and (equal hn "case")
@@ -2002,7 +2010,7 @@
 ;; `(x . T)`, extra elements, a dotted tail) so the post-expansion checks reject it exactly as in a module-free program.
 (def xa-mod-rw-param-spec (p lex env)
   (if (and (pairp p) (pairp (cdr p)))
-    (let ((nt (xa-mod-rw-type (nth 1 p) (xa-nth-safe 11 env) env))
+    (let ((nt (xa-mod-rw-type-lex (nth 1 p) (xa-nth-safe 11 env) env lex))
           (tl (cdr (cdr p))))
       (if (pairp tl)
         (cons (car p) (cons nt (cons (xa-mod-rw-expr (car tl) lex env) (cdr tl))))
