@@ -363,7 +363,7 @@ Breakpoint 1, c-level () at prog.aln:2
 #3  0x000000000042a255 in a-level () at prog.aln:12
 #4  0x000000000042a255 in a-level () at prog.aln:12
 #5  0x000000000042a2f5 in main () at prog.aln:17
-#6  0x000000000042a343 in xa_init_program () at src/xa_comp_mod.aln:12791
+#6  0x000000000042a343 in xa_init_program () at src/xa_comp_mod_obj.aln:12791
 #7  0x000000000040037f in _start () at src/xa_comp_mod.aln:10247
 ```
 

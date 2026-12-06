@@ -384,7 +384,7 @@ def xac_str_lt_p(a: str, b: str, i: int) -> bool:
         return xac_str_lt_p(a, b, al_wrap((i + 1)))
 
 # Runtime source files among directory entries `names` (sorted): `xa_air_rt*.aln` except the generated template
-# shards, plus `xa_comp_mod.aln` (trampolines).
+# shards, plus `xa_comp_mod.aln` and its `xa_comp_mod_*.aln` shards (trampolines, init program, runtime data labels).
 def xac_debug_rt_names(names: Any, acc: XacStrlist) -> XacStrlist:
     if (names is None):
         return acc
@@ -395,6 +395,7 @@ def xac_debug_rt_names(names: Any, acc: XacStrlist) -> XacStrlist:
             if (stringp(n) and
                 al_truthy(xac_str_ends_with_p(n, ".aln")) and
                 (al_equal(n, "xa_comp_mod.aln") or
+                    al_truthy(xac_starts_with_p(n, "xa_comp_mod_")) or
                     (al_truthy(xac_starts_with_p(n, "xa_air_rt")) and (string_find(n, "_tmpl", 0) < 0))))
             else acc
         ))

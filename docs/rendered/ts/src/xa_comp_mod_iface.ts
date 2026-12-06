@@ -1,0 +1,3079 @@
+// [Alien pure view (ts) | 164 fns, 0 structs | 28 effectful]
+// effects: sys-exec=2, xa-jit-call=1, io=5
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/**
+ * Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
+ * when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
+ */
+export function xaXaoOptHooksAirX64(localSet: unknown, force_2: unknown): unknown {
+  if ((!(al_truthy(force_2) || (!(xaSbGet("xa-std-parse-lisp", localSet) === null))))) {
+    return null;
+  } else {
+    return reverse(
+      xaAsm(
+        null,
+        label("xfn___xa_parse_lisp"),
+        jmp("xfn:xa-std-parse-lisp"),
+        label("xfn___xa_format_sexp"),
+        jmp("xfn:xa-std-format-sexp"),
+        label("xfn___xa_format_program"),
+        jmp("xfn:xa-std-format-program"),
+        label("xfn___xa_sort_keys"),
+        jmp("xfn:xa-std-sort-keys"),
+        label("xfn___xa_f64_parse"),
+        jmp("xfn:xa-std-f64-parse")
+      )
+    );
+  }
+}
+
+/** Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator. */
+export function xaAirXaoX64FlattenIrs(irs: unknown, mod: unknown, acc: unknown): unknown {
+  if ((irs === null)) {
+    return acc;
+  } else {
+    const opt = xaPeepholeForMod(head(irs), mod);
+    return xaAirXaoX64FlattenIrs(tail(irs), mod, xaRevPrepend(opt, acc));
+  }
+}
+
+/**
+ * Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
+ * accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
+ */
+export function xaAirXaoX64QuotesBuf(wquos: unknown, qenv: unknown, acc: unknown): unknown {
+  if ((wquos === null)) {
+    return acc;
+  } else {
+    const ent = tail(head(wquos));
+    const qlbl = xaInitQenvLbl("xq_", head(ent), al_at(qenv, 3n));
+    const a1 = xaInitEmitQvalBuf(tail(ent), 0n, qenv, acc);
+    return xaAirXaoX64QuotesBuf(tail(wquos), qenv, xaAsm(a1, movRipr(qlbl, 0n)));
+  }
+}
+
+/**
+ * Build an XAO unit's `initlbl` routine (symbol/bignum interning and quoted data) and, when top-level forms exist,
+ * a separate `xa_top_<objpfx>` routine calling the synthetic top-level function (skipped under `--sandbox-worker`), so
+ * the linker runs every unit's init, then `rt_freeze_const_globals`, then every `xa_top_*` (constants freeze before
+ * any top-level form runs). Returns `(cmod . ir)` as one peepholed IR list; slot counts stay odd so calls are
+ * 16-byte aligned. Sandboxed units keep the top-level call inside `initlbl`.
+ */
+export function xaAirXaoX64InitIrAs(initlbl: unknown, allowskip: unknown, cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  const pi = xaInitPreinternQuotes(reverse(xaCmodXcmquos(qmod0)), 0n, 0n, 0n, null, qmod0);
+  const smod2 = nth(3n, pi);
+  const objpfx = xaCmodXcmobjpfx(smod2);
+  const qenv = [xaCmodXcmsyms(smod2), xaCmodXcmstrs(smod2), xaCmodXcmbigs(smod2), objpfx];
+  const nslots0 = (3n + nth(0n, pi));
+  const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+  const buf = xaAsm(null, label(initlbl));
+  const buf_2 = xaRtProWith(nslots, 0n, buf);
+  const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2);
+  const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
+  const buf_5 = xaAirXaoX64QuotesBuf(nth(2n, pi), qenv, buf_4);
+  const hasTop = ((!(xaCmodXcmtops(smod2) === null)) ? true : xaSbHasP(topFn, fnLblMap));
+  const topcode = (al_truthy(hasTop) ? xaAsm(null, call(xaBeX64FnLbl(topFn, fnLblMap))) : null);
+  const splitP = (al_truthy(allowskip) ? al_bool((xaCmodSandboxP(smod2) === null)) : null);
+  const tpr = ((!al_truthy(splitP)) ? xaEmitInitTopcode(topcode, allowskip, smod2, buf_5) : ((topcode === null) ? cons(buf_5, smod2) : xaEmitInitTopcode(
+    topcode,
+    true,
+    smod2,
+    xaRtProWith(nslots, 0n, xaAsm(xaRtEpiOnto(buf_5), label(("xa_top_" + objpfx))))
+  )));
+  const smod2b = tail(tpr);
+  const buf_6 = xaRtEpiOnto(head(tpr));
+  const opt = xaPeepholeForMod(reverse(buf_6), smod2b);
+  const smod3 = xaCmodUpd(smod2b, _code, null);
+  return cons(smod3, opt);
+}
+
+/**
+ * Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
+ * the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
+ */
+export function xaAirXaoX64ParChunk(task: unknown): unknown {
+  const baseId = nth(0n, task);
+  const chunkFuncs = nth(1n, task);
+  const cmod = nth(2n, task);
+  const fnLblMap = nth(3n, task);
+  const dataMap = nth(4n, task);
+  const m0 = xaCmodUpd(
+    cmod,
+    _code,
+    null,
+    _cold,
+    null,
+    _id,
+    baseId,
+    _lams,
+    null,
+    _symord,
+    null,
+    _strord,
+    null,
+    _bigord,
+    null,
+    _quos,
+    null,
+    _data,
+    null
+  );
+  return xaBeX64CompileModLoopOpts(chunkFuncs, fnLblMap, dataMap, m0, null, null, null);
+}
+
+/**
+ * Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
+ * symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
+ */
+export function xaAirXaoX64ParMerge(resVec: unknown, idx: unknown, nchunks: unknown, cmod: unknown, newId: unknown, irsRev: unknown, syms: unknown, symord: unknown, strs: unknown, strord: unknown, bigs: unknown, bigord: unknown, quos: unknown, data: unknown): unknown {
+  if ((idx >= nchunks)) {
+    return xaAirOk(
+      [
+        reverse(irsRev),
+        xaCmodUpd(
+          cmod,
+          _code,
+          null,
+          _cold,
+          null,
+          _id,
+          newId,
+          _syms,
+          syms,
+          _symord,
+          symord,
+          _strs,
+          strs,
+          _strord,
+          strord,
+          _bigs,
+          bigs,
+          _bigord,
+          bigord,
+          _quos,
+          quos,
+          _data,
+          data
+        )
+      ]
+    );
+  } else {
+    const cr = al_at(resVec, idx);
+    if (al_truthy(xaAirErrP(cr))) {
+      return cr;
+    } else {
+      const pl = tail(cr);
+      const cirs = nth(0n, pl);
+      const cm = nth(1n, pl);
+      const csymord = xaCmodXcmsymord(cm);
+      const cstrord = xaCmodXcmstrord(cm);
+      const cbigord = xaCmodXcmbigord(cm);
+      return xaAirXaoX64ParMerge(resVec, al_wrap((idx + 1n)), nchunks, cmod, newId, xaRevPrepend(cirs, irsRev), xaParMergeInternMap(csymord, syms), xaAppendFast(csymord, symord), xaParMergeInternMap(cstrord, strs), xaAppendFast(cstrord, strord), xaParMergeInternMap(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(xaCmodXcmquos(cm), quos), xaAppendFast(xaCmodXcmdata(cm), data));
+    }
+  }
+}
+
+/**
+ * Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
+ * else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
+ */
+export function xaAirXaoX64CompilePar(funcs: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown): unknown {
+  const nfuncs = xaListLen(funcs);
+  if ((nfuncs < 32n)) {
+    return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, null, null);
+  } else {
+    const cmodp = ((modData === null) ? cmod : xaAirPreinternDataLoop(modData, cmod));
+    const nworkers = 8n;
+    const q = al_div(nfuncs, nworkers);
+    const r = al_mod(nfuncs, nworkers);
+    const id0 = xaCmodXcmid(cmodp);
+    const tasks = xaAirSplitChunksLoop(
+      funcs,
+      0n,
+      nworkers,
+      q,
+      r,
+      id0,
+      10000000n,
+      cmodp,
+      fnLblMap,
+      dataMap,
+      null,
+      null,
+      null
+    );
+    const resVec = pmapVec(xaAirXaoX64ParChunk, tasks);
+    const newId = (id0 + ((nworkers + 1n) * 10000000n));
+    return xaAirXaoX64ParMerge(resVec, 0n, nworkers, cmodp, newId, null, xaCmodXcmsyms(cmodp), xaCmodXcmsymord(cmodp), xaCmodXcmstrs(cmodp), xaCmodXcmstrord(cmodp), xaCmodXcmbigs(cmodp), xaCmodXcmbigord(cmodp), xaCmodXcmquos(cmodp), xaCmodXcmdata(cmodp));
+  }
+}
+
+/**
+ * Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
+ * x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
+ */
+/** @caps (!jit !io !try) */
+export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extalist: unknown, forcehooks: unknown, ifitems: unknown, xao7P: unknown, xmeP: unknown): unknown {
+  const ifm = xaXifPickItemMetas(ifitems, null);
+  const unit = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  const mforms = xaExpandProgramIf(head(unit), ifm);
+  const privmap = xaModUnitPrivmap(head(unit), ifm, tail(unit));
+  const _pchk = xaCheckPureSyntax(mforms);
+  const noTc = xaCliNoTypecheckP();
+  const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
+  const mod0a = xaCmodNew();
+  const mod0b = (
+    (al_truthy(noTc) || al_truthy(strictTc))
+      ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
+      : mod0a
+  );
+  const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
+  const mod0e = xaXaoSeedExterns(extalist, mod0);
+  const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e);
+  const mod1 = xaRstlLowerCmod(
+    (
+      (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
+        ? mod1a
+        : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a)
+    )
+  );
+  const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
+  const mod1s0 = xaShakeMod(xaTrmKeepImpls(mod1u), null);
+  const mod1s = (
+    al_eq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u))
+      ? mod1s0
+      : xaCheckFnCapsMod(mod1s0, null)
+  );
+  const mod1f = xaInferFixparams(mod1s);
+  const mod1ty = xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f));
+  const localSet = xaBuildNameSet(xaCmodXcmfunord(mod1ty), null);
+  const extalist1 = (
+    (!(xaSbGet("xa-std-proper-list-p", localSet) === null))
+      ? extalist
+      : cons(cons("xa-std-proper-list-p", 1n), extalist)
+  );
+  const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
+  const mvRetMap = xaXaoA64MvRetMap(ifitems, aliasMetas, new Map());
+  const extSigs = xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, new Map());
+  const fnLblMapExt = xaXaoA64ExtLblsLoop(extalist1, localSet, new Map());
+  const topFn = xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, ("xa_top_" + objid), 0n);
+  const lr = xaAirLLowerModCmodOpts(mod1ty, topFn, [("xao_" + objid), true, extSigs]);
+  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hfuncs0 = xaAirModFuncs(hmod);
+  const modData = xaAirModData(hmod);
+  const fnLblMapLoc = xaAirBuildFnLblMap(mod1ty, topFn);
+  const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
+  const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs0, fnLblMap0, objid, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, mod1ty);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+  const lmod = xaAirOptCompileHmod(null, hmod);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
+  const uRes = xaAirXaoX64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b);
+  const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
+  const uIrs = nth(0n, uPl);
+  const cmod0c1 = xaCmodUpd(nth(1n, uPl), _code, null);
+  const tRes = (
+    (tail(fSp) === null)
+      ? xaAirOk([null, cmod0c1])
+      : xaAirXaoX64CompilePar(tail(fSp), modData, fnLblMap, dataMap, cmod0c1)
+  );
+  const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
+  const tIrs = nth(0n, tPl);
+  const cmod0c = xaCmodUpd(nth(1n, tPl), _code, null);
+  const hookIr = xaXaoOptHooksAirX64(localSet, forcehooks);
+  const initlbl = ("xa_init_" + objid);
+  const ipr = xaAirXaoX64InitIrAs(initlbl, true, cmod0c, topFn, fnLblMap);
+  const mod5 = head(ipr);
+  const initIr = tail(ipr);
+  const btEndLbl = (objid + "xbt_end");
+  const codeForms = reverse(
+    xaRevPrepend(
+      initIr,
+      xaRevPrepend(
+        hookIr,
+        xaAirXaoX64FlattenIrs(tIrs, mod5, xaAsm(xaAirXaoX64FlattenIrs(uIrs, mod5, null), label(btEndLbl)))
+      )
+    )
+  );
+  const tres0 = (al_truthy(xao7P) ? xaXaoEncTextBin(codeForms) : xaXaoEncText(codeForms));
+  const utePr = xaXaoExtractUserTextEnd(nth(2n, tres0), btEndLbl, null);
+  const userTextEnd = head(utePr);
+  const tres = [nth(0n, tres0), nth(1n, tres0), tail(utePr), nth(3n, tres0)];
+  const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(mod5)), mod5, null);
+  const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod5)), mod5, g2);
+  const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(mod5)), mod5, g3);
+  const gres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4)));
+  const m1 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod5)), mod5, null);
+  const mres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(m1)) : xaXaoEncData(reverse(m1)));
+  const c1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(mod5)), mod5, null);
+  const c2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(mod5)), mod5, c1);
+  const c3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod5)), mod5, c2);
+  const c4 = xaRevPrepend(reverse(xaCmodXcmdata(mod5)), c3);
+  const c5 = xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4);
+  const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
+  const expnames = xaExportNamesFor(mod5);
+  if (al_truthy(xao7P)) {
+    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd);
+  } else {
+    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
+  }
+}
+
+/** Compile one x86-64 AIR module into text-format `XAO1`. */
+/** @caps (!jit !io !try) */
+export function xaCompileXaoAirX64Core(forms0: unknown, objid: unknown, extalist: unknown, forcehooks: unknown, ifitems: unknown): unknown {
+  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null, null);
+}
+
+/** Compile one x86-64 AIR module into binary `XAO7`. */
+/** @caps (!jit !io !try) */
+export function xaCompileXao7AirX64Core(forms0: unknown, objid: unknown, extalist: unknown, forcehooks: unknown, ifitems: unknown): unknown {
+  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true, null);
+}
+
+/**
+ * Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
+ * a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
+ */
+export function xaCompileRtXaoAirX64Fmt(xao7P: unknown): unknown {
+  const rtPr = xaAirRtFullModAndLblMap("x86-64");
+  const rtMod = head(rtPr);
+  const rtFnLblMap = tail(rtPr);
+  const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
+  const rtDm = xaBeX64BuildDataMapLoop(xaAirModData(rtMod), new Map());
+  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0);
+  const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
+  const rtIrs = nth(0n, rtPl);
+  const cmod1 = xaCmodUpd(nth(1n, rtPl), _code, null);
+  const needInit = (
+    al_bool((!(xaCmodXcmquos(cmod1) === null))) ||
+    (al_bool((!(xaCmodXcmsymord(cmod1) === null))) || al_bool((!(xaCmodXcmbigord(cmod1) === null))))
+  );
+  const ipr = (
+    al_truthy(needInit)
+      ? xaAirXaoX64InitIrAs("xa_init__rt_", null, cmod1, "", new Map())
+      : cons(cmod1, null)
+  );
+  const cmod2 = head(ipr);
+  const initIr = tail(ipr);
+  const trampCode = xaAppendFast(xaAirM4bTrampolineIr(), xaAirM4bJitCompatIr());
+  const rtCode0 = xaAirXaoX64FlattenIrs(rtIrs, cmod2, xaRevPrepend(trampCode, null));
+  const rtCode = reverse((al_truthy(needInit) ? xaRevPrepend(initIr, rtCode0) : rtCode0));
+  const bcloRefs = mapKeys(xaAirRtBcloTable());
+  const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(cmod2)), cmod2, null);
+  const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(cmod2)), cmod2, g2);
+  const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(cmod2)), cmod2, g3);
+  const ec1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(cmod2)), cmod2, null);
+  const ec2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(cmod2)), cmod2, ec1);
+  const ec3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(cmod2)), cmod2, ec2);
+  const extraC = reverse(xaRevPrepend(reverse(xaCmodXcmdata(cmod2)), ec3));
+  const rtData0 = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), extraC);
+  const defLbls = xaAirM4bCollectDataLbls(
+    rtCode,
+    xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, null))
+  );
+  const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
+  const rtData = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, jitSyms), extraC);
+  const tres = (al_truthy(xao7P) ? xaXaoEncTextBin(rtCode) : xaXaoEncText(rtCode));
+  const gres = ((g4 === null) ? [0n, "", null, null] : (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4))));
+  const mres = [0n, "", null, null];
+  const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(rtData) : xaXaoEncData(rtData));
+  if (al_truthy(xao7P)) {
+    return xaXao7Format(
+      "_runtime",
+      (al_truthy(needInit) ? "xa_init__rt_" : null),
+      true,
+      tres,
+      gres,
+      mres,
+      cres,
+      null,
+      xaCmodNew(),
+      null,
+      0n
+    );
+  } else {
+    return xaXaoFormat(
+      "_runtime",
+      (al_truthy(needInit) ? "xa_init__rt_" : "NONE"),
+      tres,
+      gres,
+      mres,
+      cres,
+      null,
+      xaCmodNew(),
+      0n
+    );
+  }
+}
+
+/** Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object. */
+export function xaCompileRtXaoAirX64(): unknown {
+  return xaCompileRtXaoAirX64Fmt(null);
+}
+
+/** Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object. */
+export function xaCompileRtXao7AirX64(): unknown {
+  return xaCompileRtXaoAirX64Fmt(true);
+}
+
+/** Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled. */
+/** @caps (!jit !io !try) */
+export function xaCompileStdlibXaoAirX64(): unknown {
+  return xaCompileXaoAirX64Core(xaStdEmbeddedForms(), "std_", null, true, null);
+}
+
+/** Compile the embedded standard library into an x86-64 AIR `std_` `XAO7` object with stdlib hooks enabled. */
+/** @caps (!jit !io !try) */
+export function xaCompileStdlibXao7AirX64(): unknown {
+  return xaCompileXao7AirX64Core(xaStdEmbeddedForms(), "std_", null, true, null);
+}
+
+/** Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO1`. */
+/** @caps (!jit !io !try) */
+export function xaCompileXaoAirX64(forms: unknown, objid: unknown, extforms: unknown): unknown {
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXaoAirX64Core(forms, objid, head(u), null, tail(u));
+}
+
+/** Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO7`. */
+/** @caps (!jit !io !try) */
+export function xaCompileXao7AirX64(forms: unknown, objid: unknown, extforms: unknown): unknown {
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXao7AirX64Core(forms, objid, head(u), null, tail(u));
+}
+
+/**
+ * Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
+ * `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
+ */
+export function xaTrmHdrTp(p: unknown): unknown {
+  if ((pairp(p) && symbolp(head(p)) && (!(head(p) === null)))) {
+    return head(p);
+  } else {
+    return p;
+  }
+}
+
+/** Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order. */
+export function xaTrmHdrBareTail(ps: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrmHdrBareTail(tail(ps), cons(xaTrmHdrTp(head(ps)), acc));
+  }
+}
+
+/**
+ * Rebuild a `def` header without its trait constraints, so a walker that only needs `(name a b !e)` reads the
+ * same shape whether or not the source constrained the parameters.
+ */
+export function xaTrmHdrBare(hdr: unknown): unknown {
+  if ((pairp(hdr) && symbolp(head(hdr)) && al_truthy(xaProperListP(hdr)))) {
+    return cons(head(hdr), xaTrmHdrBareTail(tail(hdr), null));
+  } else {
+    return hdr;
+  }
+}
+
+/** Test whether a top-level form head names a function definition that can appear as an impl method. */
+export function xaTrmDefHeadP(hn: unknown): unknown {
+  return (
+    al_equal(hn, "def") ||
+    (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
+  );
+}
+
+/** Test whether a top-level form is a `(trait ...)` declaration. */
+export function xaTrmTraitFormP(f: unknown): unknown {
+  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "trait")));
+}
+
+/** Test whether a top-level form is an `(impl ...)` block. */
+export function xaTrmImplFormP(f: unknown): unknown {
+  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "impl")));
+}
+
+/**
+ * Test whether an `(impl ...)` block is the Wave-T11 parameterized spelling `(impl ((a Ord)) (Ord (list a)) ...)`,
+ * whose first form is a constraint list rather than the `(Trait Type)` header: a constraint list's first entry is
+ * itself a pair `(a Ord)`, while an unparameterized header `(Ord i64)` starts with the bare trait symbol.
+ */
+export function xaTrmImplConstrainedP(f: unknown): unknown {
+  return (pairp(f) && (pairp(tail(f)) && (pairp(nth(1n, f)) && pairp(head(nth(1n, f))))));
+}
+
+/**
+ * The `(Trait Type)` header form of an `(impl ...)` block, skipping a Wave-T11 leading constraint list, or nil
+ * when the block carries none.
+ */
+export function xaTrmImplHdrForm(f: unknown): unknown {
+  if (al_truthy(xaTrmImplConstrainedP(f))) {
+    if (pairp(tail(tail(f)))) {
+      return nth(2n, f);
+    } else {
+      return null;
+    }
+  } else if (pairp(tail(f))) {
+    return nth(1n, f);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The method forms of an `(impl ...)` block, skipping its header and any Wave-T11 leading constraint list, so a
+ * parameterized impl lowers exactly the same methods an unparameterized one does.
+ */
+export function xaTrmImplMethodForms(f: unknown): unknown {
+  if (al_truthy(xaTrmImplConstrainedP(f))) {
+    if (pairp(tail(tail(f)))) {
+      return tail(tail(tail(f)));
+    } else {
+      return null;
+    }
+  } else if (pairp(tail(f))) {
+    return tail(tail(f));
+  } else {
+    return null;
+  }
+}
+
+/** Test whether a trait body entry is the Wave-T11 `:super` keyword introducing a supertrait specification. */
+export function xaTrmSuperKwP(x: unknown): unknown {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(al_str(x)), ":super")));
+}
+
+/**
+ * Trait body entries with every `:super <spec>` pair removed, so method collection never reads a supertrait
+ * specification as a method signature.
+ */
+export function xaTrmTraitMembers(ms: unknown, acc: unknown): unknown {
+  if ((pairp(ms) === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaTrmSuperKwP(head(ms)))) {
+    return xaTrmTraitMembers((pairp(tail(ms)) ? tail(tail(ms)) : null), acc);
+  } else {
+    return xaTrmTraitMembers(tail(ms), cons(head(ms), acc));
+  }
+}
+
+/**
+ * Supertrait names declared by the `:super <spec>` entries of a trait body (`(Eq a)` contributes `eq`), which a
+ * sibling unit using the trait needs the interface of just as much as the trait's own name.
+ */
+export function xaTrmTraitSuperNames(ms: unknown, acc: unknown): unknown {
+  if ((pairp(ms) === null)) {
+    return acc;
+  } else if (al_truthy(xaTrmSuperKwP(head(ms)))) {
+    const sp = (pairp(tail(ms)) ? nth(1n, ms) : null);
+    const sn = ((symbolp(sp) && (!(sp === null))) ? sp : ((pairp(sp) && symbolp(head(sp)) && (!(head(sp) === null))) ? head(sp) : null));
+    return xaTrmTraitSuperNames((pairp(tail(ms)) ? tail(tail(ms)) : null), ((sn === null) ? acc : cons(stringDowncase(al_str(sn)), acc)));
+  } else {
+    return xaTrmTraitSuperNames(tail(ms), acc);
+  }
+}
+
+/**
+ * The method name one trait body entry introduces: a bare signature `(cmp ((x a)) -> i64)` or generic
+ * `((cmp b) ...)` names it directly, and a Wave-T11 default method `(def lt ((x a)) -> bool ...)` names it
+ * through its definition header, never through the `def` keyword itself. A trait body may not use the private
+ * `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
+ * here either: the trait validator rejects the whole declaration.
+ */
+export function xaTrmTraitMemberName(m: unknown): unknown {
+  if ((pairp(m) === null)) {
+    return null;
+  } else if ((symbolp(head(m)) === null)) {
+    if ((pairp(head(m)) && symbolp(head(head(m))) && (!(head(head(m)) === null)))) {
+      return head(head(m));
+    } else {
+      return null;
+    }
+  } else if ((head(m) === null)) {
+    return null;
+  } else if ((al_truthy(xaTrTraitDefHeadP(stringDowncase(al_str(head(m))))) && pairp(tail(m)))) {
+    const h = nth(1n, m);
+    if ((symbolp(h) && (!(h === null)))) {
+      return h;
+    } else if ((pairp(h) && symbolp(head(h)) && (!(head(h) === null)))) {
+      return head(h);
+    } else {
+      return null;
+    }
+  } else {
+    return head(m);
+  }
+}
+
+/**
+ * Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method: exactly the name Pass A
+ * gives the helper (`xa-tr-impl-name`, z-encoded components), so the interface stub a sibling unit links against
+ * is the very symbol the unit defines and the `__xa_impl_meta` record names.
+ */
+export function xaTrmImplFnName(trait: unknown, type: unknown, method: unknown): unknown {
+  return xaTrImplName(trait, type, method);
+}
+
+/**
+ * Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
+ * generics and trait calls even when only a dispatch site names it.
+ */
+export function xaTrmImplFnP(nm: unknown): unknown {
+  return (stringp(nm) && (al_bool((al_len(nm) >= 11n)) && al_equal(al_sub(nm, 0n, 11n), "__xat_impl_")));
+}
+
+/**
+ * Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
+ * a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it,
+ * and a Wave-T11 leading constraint list `((a Ord))` is skipped before the header is read.
+ */
+export function xaTrmImplHead(f: unknown): unknown {
+  const h = xaTrmImplHdrForm(f);
+  if ((pairp(h) && pairp(tail(h)))) {
+    const tr = head(h);
+    const ty0 = nth(1n, h);
+    const ty = (pairp(ty0) ? head(ty0) : ty0);
+    if ((symbolp(tr) && (!(tr === null)) && symbolp(ty) && (!(ty === null)))) {
+      return cons(stringDowncase(al_str(tr)), stringDowncase(al_str(ty)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
+ * (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
+ * body; a malformed method yields nil so the unit's own compile diagnoses it.
+ */
+export function xaTrmLowerMethod(m: unknown, trait: unknown, type: unknown): unknown {
+  if ((pairp(m) &&
+    symbolp(head(m)) &&
+    al_truthy(xaProperListP(m)) &&
+    pairp(tail(m)) &&
+    pairp(tail(tail(m))) &&
+    al_truthy(xaTrmDefHeadP(stringDowncase(al_str(head(m))))))) {
+    const hdr = nth(1n, m);
+    const nm = xaDefHdrName(hdr);
+    if ((nm === null)) {
+      return null;
+    } else {
+      const lname = stringToSymbol(xaTrmImplFnName(trait, type, stringDowncase(al_str(nm))));
+      const nhdr = (pairp(hdr) ? cons(lname, tail(hdr)) : lname);
+      return cons(head(m), cons(nhdr, tail(tail(m))));
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Lower every method of one `(impl ...)` block. */
+export function xaTrmLowerImplMethods(ms: unknown, trait: unknown, type: unknown, acc: unknown): unknown {
+  if ((pairp(ms) === null)) {
+    return reverse(acc);
+  } else {
+    const lw = xaTrmLowerMethod(head(ms), trait, type);
+    return xaTrmLowerImplMethods(tail(ms), trait, type, ((lw === null) ? acc : cons(lw, acc)));
+  }
+}
+
+/** Lower every `(impl ...)` block of a top-level form list to its `def` methods, in source order. */
+export function xaTrmLowerImpls(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(forms);
+    return xaTrmLowerImpls(tail(forms), (
+      al_truthy(xaTrmImplFormP(f))
+        ? (() => {
+          const hd = xaTrmImplHead(f);
+          if ((hd === null)) {
+            return acc;
+          } else {
+            return xaRevPrepend(xaTrmLowerImplMethods(xaTrmImplMethodForms(f), head(hd), tail(hd), null), acc);
+          }
+        })()
+        : acc
+    ));
+  }
+}
+
+/**
+ * Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
+ * `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
+ */
+export function xaTrmTraitMethodNames(ms: unknown, acc: unknown): unknown {
+  const mems = xaTrmTraitMembers(ms, null);
+  return xaTrmTraitMethodNamesLoop(mems, acc);
+}
+
+/** Fold the method names of already `:super`-filtered trait body entries onto `acc`. */
+export function xaTrmTraitMethodNamesLoop(ms: unknown, acc: unknown): unknown {
+  if ((pairp(ms) === null)) {
+    return acc;
+  } else {
+    const nm = xaTrmTraitMemberName(head(ms));
+    return xaTrmTraitMethodNamesLoop(tail(ms), ((nm === null) ? acc : cons(stringDowncase(al_str(nm)), acc)));
+  }
+}
+
+/**
+ * Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each
+ * Wave-T11 `:super` supertrait name, each trait method name (default methods included) and each impl's trait
+ * and type name, so a sibling unit that mentions any of them pulls this module's interface and its lowered
+ * impl signatures.
+ */
+export function xaTrmFormTriggers(forms: unknown, acc: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if (al_truthy(xaTrmTraitFormP(f))) {
+      const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
+      const tn = ((symbolp(hdr) && (!(hdr === null))) ? hdr : ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null))) ? head(hdr) : null));
+      const acc1 = ((tn === null) ? acc : cons(stringDowncase(al_str(tn)), acc));
+      const acc2 = xaTrmTraitSuperNames(tail(tail(f)), acc1);
+      return xaTrmFormTriggers(tail(forms), xaTrmTraitMethodNames(tail(tail(f)), acc2));
+    } else if (al_truthy(xaTrmImplFormP(f))) {
+      const hd = xaTrmImplHead(f);
+      return xaTrmFormTriggers(tail(forms), ((hd === null) ? acc : cons(head(hd), cons(tail(hd), acc))));
+    } else {
+      return xaTrmFormTriggers(tail(forms), acc);
+    }
+  }
+}
+
+/**
+ * Keep only the lowered impl methods of a name list, the tree-shaking roots a trait call or constrained generic
+ * can reach through a dispatch site no reachability scan can name.
+ */
+export function xaTrmImplRoots(names: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaTrmImplRoots(tail(names), (al_truthy(xaTrmImplFnP(head(names))) ? cons(head(names), acc) : acc));
+  }
+}
+
+/**
+ * Extend a module's explicit `(export ...)` roots with its lowered impl methods, so `--shake` with an export list
+ * never drops an impl a constrained generic or trait call still selects. A module without an explicit export list
+ * is left alone: its roots are computed from the public (or user) functions, which already cover the impls.
+ */
+export function xaTrmKeepImpls(mod: unknown): unknown {
+  const exps = xaCmodXcmexports(mod);
+  if ((exps === null)) {
+    return mod;
+  } else {
+    const impls = xaTrmImplRoots(xaCmodXcmfunord(mod), null);
+    if ((impls === null)) {
+      return mod;
+    } else {
+      return xaCmodWithV(mod, mapPut(tail(tail(tail(mod))), 16n, xaAppendFast(exps, impls)));
+    }
+  }
+}
+
+/** Public shake roots of a module plus every lowered impl method it defines, private (`def-`) impls included. */
+export function xaTrmPubImplRoots(mod: unknown): unknown {
+  return xaAppendFast(
+    xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null),
+    xaTrmImplRoots(xaCmodXcmfunord(mod), null)
+  );
+}
+
+/** Check whether a form's head symbol (case-insensitively) matches one of the names in `names`. */
+export function xaXifHeadInP(f: unknown, names: unknown): unknown {
+  if ((pairp(f) && symbolp(head(f)))) {
+    const hn = stringDowncase(al_str(head(f)));
+    return xaXifNameInP(hn, names);
+  } else {
+    return null;
+  }
+}
+
+/** Linear membership test for a lowercased string in a list of head names. */
+export function xaXifNameInP(hn: unknown, names: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else if (al_equal(hn, head(names))) {
+    return true;
+  } else {
+    return xaXifNameInP(hn, tail(names));
+  }
+}
+
+/** Filter a list of top-level forms down to those whose head symbol appears in `names`. */
+export function xaXifPick(forms: unknown, names: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    return xaXifPick(tail(forms), names, (al_truthy(xaXifHeadInP(head(forms), names)) ? cons(head(forms), acc) : acc));
+  }
+}
+
+/** Strip refinement predicates from typed parameter specs, keeping only `(param type)` or bare param names for XIF stubs. */
+export function xaXifStripParams(ps: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    return xaXifStripParams(tail(ps), cons(((pairp(p) && pairp(tail(p))) ? [head(p), nth(1n, p)] : p), acc));
+  }
+}
+
+/**
+ * Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
+ * it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
+ */
+export function xaXifRestMarkerP(p: unknown): unknown {
+  return (symbolp(p) && (al_bool((!(p === null))) && al_equal(stringDowncase(al_str(p)), "&rest")));
+}
+
+/**
+ * Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
+ * is counted once, as the definition itself binds it.
+ */
+export function xaXifParamCount(ps: unknown, n: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return n;
+  } else if (al_truthy(xaXifRestMarkerP(head(ps)))) {
+    return xaXifParamCount(tail(ps), n);
+  } else {
+    return xaXifParamCount(tail(ps), (n + 1n));
+  }
+}
+
+/** Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`. */
+export function xaXifParamsTypedP(ps: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return null;
+  } else if (pairp(head(ps))) {
+    return true;
+  } else {
+    return xaXifParamsTypedP(tail(ps));
+  }
+}
+
+/**
+ * True for the head of a Wave-T9B length-indexed typed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
+ * its `!`-unique spelling. The plain `(vec T N)` form is headed by `vec`, which every caller already treats as
+ * a parameterized container.
+ */
+export function xaXifLenvecHeadP(hs: unknown): unknown {
+  return (
+    al_equal(hs, "f64-vec") ||
+    (
+      al_equal(hs, "i64-vec") ||
+      (
+        al_equal(hs, "f32-vec") ||
+        (
+          al_equal(hs, "i32-vec") ||
+          (
+            al_equal(hs, "u8-vec") ||
+            (
+              al_equal(hs, "!f64-vec") ||
+              (
+                al_equal(hs, "!i64-vec") ||
+                (al_equal(hs, "!f32-vec") || (al_equal(hs, "!i32-vec") || al_equal(hs, "!u8-vec")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True for a fixed length index inside a type application: a non-negative integer literal, never a refinement
+ * predicate, so `-> (f64-vec 16)` and `-> (vec i64 4)` survive an XIF1 round trip with their length intact.
+ */
+export function xaXifLenIndexP(x: unknown): unknown {
+  return (numberp(x) && (al_bool((f64p(x) === null)) && al_bool((x >= 0n))));
+}
+
+/**
+ * Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+ * `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
+ * round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
+ * a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
+ * (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
+ * predicate, and only the predicate mentions `result`. A length-indexed `(f64-vec 16)` .. `(u8-vec 16)` is a
+ * type as well: its argument is a fixed-length integer literal, so it is never read as a refinement, while a
+ * genuine refinement on such a return (`((f64-vec 16) (pred result))`) still strips to `(f64-vec 16)`.
+ */
+export function xaXifStripRetRef(rawret: unknown, fntpset: unknown): unknown {
+  if ((pairp(rawret) &&
+    al_truthy(xaProperListP(rawret)) &&
+    pairp(tail(rawret)) &&
+    (tail(tail(rawret)) === null) &&
+    pairp(nth(1n, rawret)) &&
+    (xaXifLenIndexP(nth(1n, rawret)) === null))) {
+    const t0 = head(rawret);
+    const p0 = nth(1n, rawret);
+    const resIsTp = (al_bool((!(fntpset === null))) && al_bool((!(xaSbHasP("result", fntpset) === null))));
+    const mentRes = ((resIsTp === null) ? xaRetMentionsResultP(p0) : null);
+    if ((symbolp(t0) &&
+      (al_equal(stringDowncase(al_str(t0)), "values") ||
+        al_equal(stringDowncase(al_str(t0)), "fn") ||
+        al_equal(stringDowncase(al_str(t0)), "struct") ||
+        al_equal(stringDowncase(al_str(t0)), "?") ||
+        al_equal(stringDowncase(al_str(t0)), "or") ||
+        al_equal(stringDowncase(al_str(t0)), "tuple") ||
+        al_equal(stringDowncase(al_str(t0)), "future")))) {
+      return rawret;
+    } else if (al_truthy(xaXifUnionTypeArgP(p0, mentRes))) {
+      return rawret;
+    } else if ((al_truthy(mentRes) || al_truthy(xaRetPredHeadP(p0)))) {
+      return t0;
+    } else {
+      return rawret;
+    }
+  } else {
+    return rawret;
+  }
+}
+
+/**
+ * True when the second item of a 2-element return spec is a closed union type argument rather than a
+ * refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+ */
+export function xaXifUnionTypeArgP(p0: unknown, mentRes: unknown): unknown {
+  return (
+    al_bool((mentRes === null)) &&
+    (pairp(p0) && (symbolp(head(p0)) && al_equal(stringDowncase(al_str(head(p0))), "or")))
+  );
+}
+
+/**
+ * Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
+ * vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
+ */
+export function xaXifHdrTpset(ps: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return acc;
+  } else {
+    const p = xaTrmHdrTp(head(ps));
+    if ((symbolp(p) && (xaSymBangP(p) === null))) {
+      return xaXifHdrTpset(tail(ps), xaAvlPut(stringDowncase(al_str(p)), true, acc));
+    } else {
+      return xaXifHdrTpset(tail(ps), acc);
+    }
+  }
+}
+
+/**
+ * Test whether a generic function header tail declares any `!e` effect variable (a constrained `(a Ord)` pair
+ * never is one: effect parameters carry no trait constraints).
+ */
+export function xaXifHdrHasEffvarP(ps: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return null;
+  } else if (al_truthy(xaSymBangP(xaTrmHdrTp(head(ps))))) {
+    return true;
+  } else {
+    return xaXifHdrHasEffvarP(tail(ps));
+  }
+}
+
+/** Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form. */
+export function xaXifRawHasFnEffP(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((pairp(x) &&
+      symbolp(head(x)) &&
+      al_equal(stringDowncase(al_str(head(x))), "fn") &&
+      pairp(tail(x)) &&
+      pairp(tail(tail(x))) &&
+      pairp(tail(tail(tail(x)))) &&
+      al_truthy((() => {
+        const ef = nth(3n, x);
+        return al_or(xaSymBangP(ef), () => (pairp(ef) ? xaSymBangP(head(ef)) : null));
+      })()))) {
+      return true;
+    } else if (pairp(x)) {
+      return xaXifRawHasFnEffP(cons(head(x), cons(tail(x), rem)));
+    } else {
+      return xaXifRawHasFnEffP(rem);
+    }
+  }
+}
+
+/** Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing. */
+export function xaXifEscLineRep(c: unknown): unknown {
+  if (al_equal(c, 92n)) {
+    return "\\\\";
+  } else if (al_equal(c, 10n)) {
+    return "\\n";
+  } else if (al_equal(c, 13n)) {
+    return "\\r";
+  } else {
+    return null;
+  }
+}
+
+/** Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload. */
+export function xaXifEscLineLoop(s: unknown, i: unknown, n: unknown, start: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return xaJoinRev(cons(al_sub(s, start, n), acc));
+  } else {
+    const r = xaXifEscLineRep(al_at(s, i));
+    if ((r === null)) {
+      return xaXifEscLineLoop(s, (i + 1n), n, start, acc);
+    } else {
+      return xaXifEscLineLoop(s, (i + 1n), n, (i + 1n), cons(r, cons(al_sub(s, start, i), acc)));
+    }
+  }
+}
+
+/** Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing. */
+export function xaXifEscLine(s: unknown): unknown {
+  return xaXifEscLineLoop(s, 0n, al_len(s), 0n, null);
+}
+
+/** Return the last element of a non-empty list, or `nil` if empty. */
+export function xaXifLastForm(xs: unknown): unknown {
+  if ((pairp(xs) === null)) {
+    return null;
+  } else if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xaXifLastForm(tail(xs));
+  }
+}
+
+/** Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub. */
+export function xaXifMkAnys(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaXifMkAnys((n - 1n), cons(sym("any"), acc));
+  }
+}
+
+/** Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1. */
+export function xaXifBodyMvCountStk(stk: unknown): unknown {
+  if ((stk === null)) {
+    return 1n;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if ((pairp(e) && symbolp(head(e)))) {
+      const hn = stringDowncase(al_str(head(e)));
+      const args = tail(e);
+      if (al_equal(hn, "values")) {
+        const n = xaListLen(args);
+        if ((n > 1n)) {
+          return n;
+        } else {
+          return xaXifBodyMvCountStk(rem);
+        }
+      } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
+        const laste = xaXifLastForm(args);
+        return xaXifBodyMvCountStk(((laste === null) ? rem : cons(laste, rem)));
+      } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
+        const laste = (pairp(tail(args)) ? xaXifLastForm(tail(args)) : null);
+        return xaXifBodyMvCountStk(((laste === null) ? rem : cons(laste, rem)));
+      } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
+        const laste = ((pairp(tail(args)) && pairp(tail(tail(args)))) ? xaXifLastForm(tail(tail(args))) : null);
+        return xaXifBodyMvCountStk(((laste === null) ? rem : cons(laste, rem)));
+      } else if (al_equal(hn, "if")) {
+        const s1 = (pairp(tail(tail(args))) ? cons(nth(2n, args), rem) : rem);
+        const s2 = (pairp(tail(args)) ? cons(nth(1n, args), s1) : s1);
+        return xaXifBodyMvCountStk(s2);
+      } else {
+        return xaXifBodyMvCountStk(rem);
+      }
+    } else {
+      return xaXifBodyMvCountStk(rem);
+    }
+  }
+}
+
+/** Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown. */
+export function xaXifBodyMvCount(body: unknown): unknown {
+  const e = xaXifLastForm(body);
+  if ((e === null)) {
+    return 1n;
+  } else {
+    return xaXifBodyMvCountStk([e]);
+  }
+}
+
+/**
+ * Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+ * without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
+ * A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
+ * has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
+ * A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
+ * stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
+ * generic is defined, and the interface stays the plain symbol-tail header the linker validates.
+ */
+export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unknown {
+  const hdr = nth(1n, f);
+  const isgenfn = pairp(hdr);
+  const hdn = xaDefHdrName(hdr);
+  const sthdr = xaTrmHdrBare(hdr);
+  const fname = (symbolp(hdn) ? stringDowncase(al_str(hdn)) : stringDowncase(al_str(hdr)));
+  const fntpset = (al_truthy(isgenfn) ? xaXifHdrTpset(tail(hdr), null) : null);
+  const params = nth(2n, f);
+  const sig = xaSplitDefunSig(tail(tail(tail(f))));
+  const hasret = head(sig);
+  const rawret = (al_truthy(hasret) ? xaXifStripRetRef(nth(1n, sig), fntpset) : null);
+  const hascap = nth(2n, sig);
+  const rawcap = nth(3n, sig);
+  const mvCnt = (al_truthy(hasret) ? 1n : xaXifBodyMvCount(nth(4n, sig)));
+  if ((al_truthy(isgen) ||
+    al_truthy(isgenfn) ||
+    al_truthy(hasret) ||
+    al_truthy(xaXifParamsTypedP(params)) ||
+    (xaRestMarkerIdx(params, 0n) >= 0n))) {
+    const sp = xaXifStripParams(params, null);
+    const pts = xaXifParamRawTypes(sp, null);
+    const rawtypes = (al_truthy(hasret) ? cons(rawret, pts) : pts);
+    const keepCap = (
+      al_truthy(hascap)
+        ? al_or(
+          (al_truthy(isgenfn) ? xaXifHdrHasEffvarP(tail(hdr)) : null),
+          () => xaXifRawHasFnEffP(rawtypes)
+        )
+        : null
+    );
+    const stub = ((al_truthy(hasret) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), rawret, rawcap, null] : (al_truthy(hasret) ? [sym("def"), sthdr, sp, sym("->"), rawret, null] : (((mvCnt > 1n) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), rawcap, null] : ((mvCnt > 1n) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null] : (al_truthy(keepCap) ? [sym("def"), sthdr, sp, rawcap, null] : [sym("def"), sthdr, sp, null])))));
+    return xaCat5(
+      "S ",
+      xaXaoEsc(fname),
+      " ",
+      al_str(xaXifParamCount(params, 0n)),
+      (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
+    );
+  } else if ((mvCnt > 1n)) {
+    const sp = xaXifStripParams(params, null);
+    const stub = [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null];
+    return xaCat5(
+      "S ",
+      xaXaoEsc(fname),
+      " ",
+      al_str(xaXifParamCount(params, 0n)),
+      (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
+ * seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
+ * definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
+ */
+export function xaXifSigLines(defs: unknown, stypes: unknown, isgen: unknown, seen: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return cons(acc, seen);
+  } else if ((xaXifDefShapeOkP(head(defs)) === null)) {
+    return xaXifSigLines(tail(defs), stypes, isgen, seen, acc);
+  } else {
+    const f = head(defs);
+    const nm = stringDowncase(al_str(xaDefHdrName(nth(1n, f))));
+    if (al_truthy(xaSbGet(nm, seen))) {
+      return xaXifSigLines(tail(defs), stypes, isgen, seen, acc);
+    } else {
+      const ln = xaXifSigLine(f, stypes, isgen);
+      const seen1 = xaSbPut(nm, true, seen);
+      if ((ln === null)) {
+        return xaXifSigLines(tail(defs), stypes, isgen, seen1, acc);
+      } else {
+        return xaXifSigLines(tail(defs), stypes, isgen, seen1, cons(ln, acc));
+      }
+    }
+  }
+}
+
+/**
+ * Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
+ * tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
+ */
+export function xaXifDefShapeOkP(f: unknown): unknown {
+  return (
+    al_truthy(xaProperListP(f))
+      ? (pairp(tail(f)) ? (pairp(tail(tail(f))) ? xaProperListP(nth(2n, f)) : null) : null)
+      : null
+  );
+}
+
+/** Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list. */
+export function xaXifVariantNames(vmeta: unknown, acc: unknown): unknown {
+  if ((vmeta === null)) {
+    return acc;
+  } else {
+    return xaXifVariantNames(tail(vmeta), cons(stringDowncase(al_str(head(head(vmeta)))), acc));
+  }
+}
+
+/** Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines. */
+export function xaXifMetaTriggers(metas: unknown, acc: unknown): unknown {
+  if ((metas === null)) {
+    return acc;
+  } else {
+    const m = head(metas);
+    if ((al_equal(head(m), sym("__xa_mod_meta")) || al_equal(head(m), sym("__xa_data_base")))) {
+      return xaXifMetaTriggers(tail(metas), acc);
+    } else if (al_equal(head(m), sym("__xa_data_meta"))) {
+      return xaXifMetaTriggers(tail(metas), xaXifVariantNames(nth(3n, m), cons(stringDowncase(al_str(nth(1n, m))), acc)));
+    } else {
+      return xaXifMetaTriggers(tail(metas), cons(stringDowncase(al_str(nth(1n, m))), acc));
+    }
+  }
+}
+
+/** Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names. */
+export function xaXifDefTriggers(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    return xaXifDefTriggers(tail(defs), cons(stringDowncase(al_str(xaDefHdrName(nth(1n, head(defs))))), acc));
+  }
+}
+
+/** Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas. */
+export function xaXifModTriggers(forms: unknown, seen: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return cons(seen, acc);
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(al_str(head(f))), "module") &&
+      pairp(tail(f)))) {
+      const mp = stringDowncase(al_str(nth(1n, f)));
+      if ((xaAvlGet(mp, seen) === null)) {
+        return xaXifModTriggers(tail(forms), xaAvlPut(mp, true, seen), cons(("mod:" + mp), acc));
+      } else {
+        return xaXifModTriggers(tail(forms), seen, acc);
+      }
+    } else {
+      return xaXifModTriggers(tail(forms), seen, acc);
+    }
+  }
+}
+
+/** Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened. */
+export function xaXifSlashModTriggers(names: unknown, seen: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const nm = head(names);
+    const sl = stringFind(nm, "/", 0n);
+    if (((sl > 0n) && (xaAvlGet(al_sub(nm, 0n, sl), seen) === null))) {
+      const mp = al_sub(nm, 0n, sl);
+      return xaXifSlashModTriggers(tail(names), xaAvlPut(mp, true, seen), cons(("mod:" + mp), acc));
+    } else {
+      return xaXifSlashModTriggers(tail(names), seen, acc);
+    }
+  }
+}
+
+/** Format expanded struct/data metadata forms as `M <meta>` XIF1 lines. */
+export function xaXifMetaLines(metas: unknown, acc: unknown): unknown {
+  if ((metas === null)) {
+    return acc;
+  } else {
+    return xaXifMetaLines(tail(metas), cons(("M " + xaXifEscLine(xaStdFormatSexp(head(metas))) + "\n"), acc));
+  }
+}
+
+/** Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line. */
+export function xaXifJoinNames(ns: XaCompStrList, acc: XaCompStrList): XaCompStrList {
+  if ((ns === null)) {
+    return acc;
+  } else {
+    return xaXifJoinNames(tail(ns), cons((" " + xaXaoEsc(head(ns))), acc));
+  }
+}
+
+/**
+ * Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
+ * a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
+ */
+export function xaXifStripForms(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else if ((pairp(forms) === null)) {
+    return xaRevPrepend(acc, forms);
+  } else {
+    return xaXifStripForms(tail(forms), cons(xaXifStripDef(head(forms)), acc));
+  }
+}
+
+/** Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction. */
+export function xaXifStripDef(f: unknown): unknown {
+  if ((pairp(f) && symbolp(head(f)))) {
+    const hn = stringDowncase(al_str(head(f)));
+    if ((al_equal(hn, "def") || al_equal(hn, "defun"))) {
+      if ((pairp(tail(f)) && pairp(tail(tail(f))) && pairp(tail(tail(tail(f)))))) {
+        const tail_2 = tail(tail(tail(f)));
+        const sig = xaSplitDefunSig(tail_2);
+        if ((al_truthy(head(sig)) && al_truthy(nth(2n, sig)))) {
+          return [head(f), nth(1n, f), nth(2n, f), sym("->"), nth(1n, sig), nth(3n, sig), null];
+        } else if (al_truthy(head(sig))) {
+          return [head(f), nth(1n, f), nth(2n, f), sym("->"), nth(1n, sig), null];
+        } else if (al_truthy(nth(2n, sig))) {
+          return [head(f), nth(1n, f), nth(2n, f), nth(3n, sig), null];
+        } else {
+          return [head(f), nth(1n, f), nth(2n, f), null];
+        }
+      } else {
+        return f;
+      }
+    } else if ((al_equal(hn, "module") && pairp(tail(f)))) {
+      return cons(head(f), cons(nth(1n, f), xaXifStripForms(tail(tail(f)), null)));
+    } else if ((al_equal(hn, "impl") && pairp(tail(f)))) {
+      return cons(head(f), cons(nth(1n, f), xaXifStripForms(tail(tail(f)), null)));
+    } else {
+      return f;
+    }
+  } else {
+    return f;
+  }
+}
+
+/** Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking. */
+/** @caps !jit */
+export function xaXaoIface(forms0: unknown): unknown {
+  return xaXaoIfaceCore(forms0, null, null, true, null);
+}
+
+/**
+ * Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
+ * unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
+ * tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
+ */
+/** @caps !jit */
+export function xaXaoIfaceWith(forms0: unknown, extforms: unknown): unknown {
+  const _shape = (
+    ((extforms === null) || (pairp(extforms) && (tail(extforms) === null)))
+      ? true
+      : (() => { throw new Error("Malformed XAO extforms"); })()
+  );
+  const items = (pairp(extforms) ? head(extforms) : null);
+  const _ok = xaXaoChkIfitems(items);
+  const ifm = xaXifPickItemMetas(items, null);
+  return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, null), al_bool((ifm === null)), null);
+}
+
+/**
+ * Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
+ * (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
+ * diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
+ */
+export function xaXifExpandModForms(forms0: unknown, ifm: unknown, partial: unknown): unknown {
+  const _fe = xaFeScanFormsOpts(forms0, null);
+  return xaExpandModulesIfOpt(xaXifStripForms(forms0, null), ifm, partial);
+}
+
+/** Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set. */
+export function xaXifCollectTypeSyms(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      return xaXifCollectTypeSyms(rem, ((x === null) ? acc : xaAvlPut(stringDowncase(al_str(x)), true, acc)));
+    } else if (pairp(x)) {
+      return xaXifCollectTypeSyms(cons(head(x), cons(tail(x), rem)), acc);
+    } else {
+      return xaXifCollectTypeSyms(rem, acc);
+    }
+  }
+}
+
+/** Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable. */
+export function xaXifUdefsSigTypes(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const f = head(defs);
+    if (al_truthy(xaXifDefShapeOkP(f))) {
+      return xaXifUdefsSigTypes(tail(defs), xaXifCollectTypeSyms(xaXifStubRawTypes(f), acc));
+    } else {
+      return xaXifUdefsSigTypes(tail(defs), acc);
+    }
+  }
+}
+
+/**
+ * Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
+ * and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
+ */
+/** @caps !jit */
+export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, partial: unknown, xmeP: unknown): unknown {
+  const tp0 = (al_truthy(xmeP) ? xaModXaoPrivmeta(forms0) : cons(forms0, null));
+  const forms0b = head(tp0);
+  const _pgchk = xaUmacChkPrognDefmacroLoop(xaUmacTagForms(forms0b, null, null));
+  const hasMac = xaUmacHasDefmacroP(forms0b);
+  const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0b));
+  const mforms0 = (al_truthy(hasMac) ? xaExpandProgramIf(forms0b, ifm) : (al_truthy(hasMod) ? xaXifExpandModForms(forms0b, ifm, partial) : forms0b));
+  const uif = (al_truthy(xaModHasFormsP(forms0b)) ? xaModUnitIface(forms0b, ifm) : cons(null, null));
+  const modMetas = head(uif);
+  const privmap = (
+    (tail(tp0) === null)
+      ? tail(uif)
+      : xaModPrivUnion(xaAvlKeysStk([tail(tp0)], null), tail(tp0), tail(uif))
+  );
+  const tares = xaTaXifExpandIf(mforms0, ifm);
+  const mforms = head(tares);
+  const tmetas = tail(tares);
+  const sd0 = xaXifPick(mforms, ["struct", "defstruct", "data"], null);
+  const sd = (al_truthy(hasMac) ? sd0 : xaNormVecLits(sd0));
+  const init = (al_truthy(partial) ? xaAvlPut("__xif_partial_fields", true, null) : null);
+  const seed = xaMacSeedMetas(xaAppendFast(ifm, pins), init, null);
+  const alltp = tail(xaAvlGet("__all_tparams", seed));
+  const stbl = xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, alltp));
+  const exp = xaMacExpandTopLoop(sd, stbl, cons(1n, null), null);
+  const sdmetas = xaXifPick(exp, ["__xa_struct_meta", "__xa_data_meta"], null);
+  const mod1 = xaScanPreMetas(sdmetas, xaCmodNew());
+  const tt = xaCmodTyptbl(mod1);
+  const stypes = ((tt === null) ? null : head(tail(tt)));
+  const gdefs0 = xaXifPick(exp, ["defun"], null);
+  const _rsv = xaXaoChkReservedDefs(xaAppendFast(mforms, gdefs0));
+  const gpub = xaModFilterPubDefs(gdefs0, privmap, null, null);
+  const gdefs = head(gpub);
+  const gpubSet = tail(gpub);
+  const gpubKeys = ((privmap === null) ? null : xaAvlKeysStk([gpubSet], null));
+  const udefs0 = xaXifPick(mforms, ["def", "defun"], null);
+  const implDefs0 = xaXifPick(xaTrmLowerImpls(mforms, null), ["def", "defun"], null);
+  const implDefs = ((privmap === null) ? implDefs0 : head(xaModFilterPubDefs(implDefs0, privmap, null, null)));
+  const udefs = ((implDefs === null) ? udefs0 : xaAppendFast(udefs0, implDefs));
+  const sigTypes = ((privmap === null) ? null : xaXifUdefsSigTypes(udefs, null));
+  const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
+  const metas = xaAppendFast(
+    modMetas,
+    xaAppendFast(pubMetas, xaXifPubTraitMetas(xaTrMetas(mforms), privmap, sigTypes, null))
+  );
+  const r1 = xaXifSigLines(reverse(udefs), stypes, null, null, null);
+  const r2 = xaXifSigLines(reverse(gdefs), stypes, true, tail(r1), head(r1));
+  const trigs0 = xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)));
+  const mtrig = xaXifModTriggers(forms0b, null, trigs0);
+  const trigs = xaXifSlashModTriggers(trigs0, head(mtrig), tail(mtrig));
+  const tline = xaJoinRev(cons("\n", xaXifJoinNames(trigs, ["T"])));
+  const mlines = xaXifMetaLines(metas, null);
+  return xaJoinRev(xaRevPrepend(reverse(head(r2)), xaRevPrepend(reverse(mlines), [tline, "XIF1\n"])));
+}
+
+/**
+ * Interface items handed to xa-compile-xao: (xif-meta <meta>) / (xif-sig "<name>" <arity> <stub>)
+ * Check whether a parsed XIF interface item tuple has head tag `kind` (`xif-meta` or `xif-sig`).
+ */
+export function xaXifItemKindP(it: unknown, kind: unknown): unknown {
+  return (pairp(it) && (symbolp(head(it)) && al_equal(stringDowncase(al_str(head(it))), kind)));
+}
+
+/**
+ * Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
+ * linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
+ */
+export function xaXifPickItemMetas(items: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(items);
+    return xaXifPickItemMetas(tail(items), (
+      (al_truthy(xaXifItemKindP(it, "xif-meta")) && (!al_truthy(xaXifDbasePinItemP(it))))
+        ? cons(nth(1n, it), acc)
+        : acc
+    ));
+  }
+}
+
+/** Check whether an interface item is a linker `(xif-meta (__xa_data_base ...))` ADT tag-base pin. */
+export function xaXifDbasePinItemP(it: unknown): unknown {
+  const m = nth(1n, it);
+  return (pairp(m) && (symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "__xa_data_base")));
+}
+
+/**
+ * Extract the `(__xa_data_base "name" base)` pins the linker computed so this unit's own `data` declarations take the
+ * same tag bases as in a whole-program build of the manifest.
+ */
+export function xaXifPickDbasePins(items: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(items);
+    return xaXifPickDbasePins(tail(items), (
+      (al_truthy(xaXifItemKindP(it, "xif-meta")) && al_truthy(xaXifDbasePinItemP(it)))
+        ? cons(nth(1n, it), acc)
+        : acc
+    ));
+  }
+}
+
+/** Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map. */
+export function xaXifRecordXu(name: unknown, pu: unknown, mod: unknown): unknown {
+  const umask = xaXaoPuMask(pu, 0n, 0n);
+  if ((umask > 0n)) {
+    const k = (" ?xu " + stringDowncase(name));
+    const nglobs = xaSbPut(k, umask, xaCmodXcmglobs(mod));
+    return xaCmodUpd(mod, _globs, nglobs);
+  } else {
+    return mod;
+  }
+}
+
+/**
+ * Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
+ * A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
+ * its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
+ * `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+ */
+export function xaXifRawHasParamP(stk: unknown, stypes: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((pairp(x) && symbolp(head(x)) && pairp(tail(x)))) {
+      const hs = stringDowncase(al_str(head(x)));
+      if ((al_equal(hs, "vec") ||
+        al_equal(hs, "!vec") ||
+        al_equal(hs, "list") ||
+        al_equal(hs, "pvec") ||
+        al_equal(hs, "map") ||
+        al_equal(hs, "!map") ||
+        al_equal(hs, "pair") ||
+        al_equal(hs, "slice") ||
+        al_equal(hs, "fn") ||
+        al_equal(hs, "?") ||
+        al_equal(hs, "tuple") ||
+        al_equal(hs, "future") ||
+        al_equal(hs, "values"))) {
+        return true;
+      } else if (al_truthy(xaXifLenvecHeadP(hs))) {
+        return true;
+      } else if (al_equal(hs, "struct")) {
+        return xaXifRawHasParamP(rem, stypes);
+      } else {
+        const tm = ((stypes === null) ? null : xaSbGetVal((" ?typmeta:" + hs), stypes));
+        if (((!(tm === null)) && (nth(0n, tm) > 0n))) {
+          return true;
+        } else {
+          return xaXifRawHasParamP(xaRevPrepend(tail(x), rem), stypes);
+        }
+      }
+    } else if (pairp(x)) {
+      return xaXifRawHasParamP(cons(head(x), cons(tail(x), rem)), stypes);
+    } else {
+      return xaXifRawHasParamP(rem, stypes);
+    }
+  }
+}
+
+/** Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed). */
+export function xaXifRecordGfn(fname: unknown, rawptypes: unknown, rawret: unknown, hasret: unknown, fntps: unknown, needGen: unknown, mod: unknown): unknown {
+  const tt = xaCmodTyptbl(mod);
+  const ft = ((tt === null) ? null : head(tt));
+  const st0 = ((tt === null) ? null : head(tail(tt)));
+  const st1 = (
+    ((al_truthy(needGen) || (!(fntps === null))) &&
+      ((st0 === null) || (xaSbGet(" ?has_gen", st0) === null)))
+      ? xaSbPut(" ?has_gen", true, st0)
+      : st0
+  );
+  if (((st1 === null) || (xaSbGet(" ?has_gen", st1) === null))) {
+    return mod;
+  } else {
+    const st2 = xaSbPut((" ?gfn:" + fname), cons(rawptypes, (al_truthy(hasret) ? rawret : null)), st1);
+    const st3 = ((fntps === null) ? st2 : xaSbPut((" ?gfntp:" + fname), fntps, st2));
+    return xaCmodSetTyptbl(mod, [ft, st3]);
+  }
+}
+
+/**
+ * Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
+ * (strictly: an unknown bare name is not assumed to be a struct).
+ */
+export function xaXifTypeKnownP(rawt: unknown, stypes: unknown, fntpset: unknown): unknown {
+  return xaIsTypeExprLoop([cons(rawt, null)], stypes, true, fntpset, true, true);
+}
+
+/**
+ * Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
+ * struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
+ * an alias name as a struct.
+ */
+export function xaXifChkKnownType(rawt: unknown, stypes: unknown, fntpset: unknown, name: unknown): unknown {
+  if (al_truthy(xaXifTypeKnownP(rawt, stypes, fntpset))) {
+    return true;
+  } else {
+    throw new Error(("Link error: interface of " + (name + (" references unknown type " + xaStdFormatSexp(rawt)))));
+  }
+}
+
+/**
+ * Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
+ * (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+ */
+export function xaXifSanitizeParams(ps: unknown, stypes: unknown, fntpset: unknown, name: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    if (((pairp(p) && pairp(tail(p))) === null)) {
+      return xaXifSanitizeParams(tail(ps), stypes, fntpset, name, cons(p, acc));
+    } else if (stringp(nth(1n, p))) {
+      return xaXifSanitizeParams(tail(ps), stypes, fntpset, name, cons(head(p), acc));
+    } else {
+      const _ok = xaXifChkKnownType(nth(1n, p), stypes, fntpset, name);
+      return xaXifSanitizeParams(tail(ps), stypes, fntpset, name, cons(p, acc));
+    }
+  }
+}
+
+/** Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module. */
+export function xaXifApplySigIf(name: unknown, stub0: unknown, ifm: unknown, mod: unknown): unknown {
+  const stub = (
+    (ifm === null)
+      ? stub0
+      : (() => {
+        const ex = xaExpandTypeAliasesIf([stub0], ifm);
+        if (pairp(ex)) {
+          return head(ex);
+        } else {
+          return stub0;
+        }
+      })()
+  );
+  const tt0 = xaCmodTyptbl(mod);
+  const stypes = ((tt0 === null) ? null : head(tail(tt0)));
+  const hdr = (pairp(tail(stub)) ? nth(1n, stub) : null);
+  const isgenfn = pairp(hdr);
+  const hinfo = (al_truthy(isgenfn) ? xaParseFnHdr(hdr, "Function error") : null);
+  const fntps = (al_truthy(isgenfn) ? nth(2n, hinfo) : null);
+  const fneff = (al_truthy(isgenfn) ? nth(3n, hinfo) : null);
+  const fntpset = ((fntps === null) ? null : xaStrListToAvl(fntps, null));
+  const effset = ((fneff === null) ? null : xaStrListToAvl(fneff, null));
+  const rawparams = nth(2n, stub);
+  const pu = xaParseParamUniques(rawparams, null, null);
+  const params = xaXifSanitizeParams(rawparams, stypes, fntpset, name, null);
+  const pr = xaParseTypedParamsTp(params, stypes, fntpset, null, null, null, null, null);
+  const sig = xaSplitDefunSig(tail(tail(tail(stub))));
+  const rawret0 = (
+    al_truthy(head(sig))
+      ? head(xaSplitRetRefinementTp(nth(1n, sig), stypes, true, fntpset))
+      : null
+  );
+  const retOk = (
+    al_truthy(head(sig))
+      ? ((!stringp(rawret0)) ? xaXifChkKnownType(rawret0, stypes, fntpset, name) : null)
+      : null
+  );
+  const rawret = (al_truthy(retOk) ? rawret0 : null);
+  const rtype = (al_truthy(retOk) ? xaNormTypeValIn(rawret, stypes, true, fntpset, true) : 0n);
+  const runiq = (
+    (al_truthy(head(sig)) && al_truthy(xaTypeIsUniqueP(rawret0)))
+      ? xaTypeUniqueBase(rawret0)
+      : null
+  );
+  const sname = (al_truthy(isgenfn) ? al_str(head(hdr)) : (symbolp(hdr) ? al_str(hdr) : name));
+  const rawptypes = nth(4n, pr);
+  const _effok = xaValidateFnTypeEffs((al_truthy(retOk) ? cons(rawret, rawptypes) : rawptypes), effset);
+  const cres = (al_truthy(nth(2n, sig)) ? xaParseFnCapSpecIn(nth(3n, sig), effset) : null);
+  const fneffdecl = ((cres === null) ? null : nth(1n, cres));
+  const needGen = (
+    al_truthy(isgenfn)
+      ? isgenfn
+      : (
+        (!(fneff === null))
+          ? true
+          : (
+            (!(fneffdecl === null))
+              ? true
+              : xaXifRawHasParamP((al_truthy(retOk) ? cons(rawret, rawptypes) : rawptypes), stypes)
+          )
+      )
+  );
+  const mod1 = xaXifRecordXu(name, head(pu), xaScanRecordFnmeta(sname, cons(tail(pu), head(pu)), runiq, null, mod));
+  const mod2 = xaXifPutExtft(name, nth(1n, pr), rtype, nth(2n, pr), mod1);
+  const mod3 = (al_equal(sname, name) ? mod2 : xaXifPutExtft(sname, nth(1n, pr), rtype, nth(2n, pr), mod2));
+  const mod4 = xaXifRecordGfn(name, rawptypes, rawret, retOk, fntps, needGen, mod3);
+  const mod5 = (
+    al_equal(sname, name)
+      ? mod4
+      : xaXifRecordGfn(sname, rawptypes, rawret, retOk, fntps, needGen, mod4)
+  );
+  const mod6 = xaScanRecordFneff(name, fneff, fneffdecl, mod5);
+  const ridx = xaRestMarkerIdx(rawparams, 0n);
+  const mod7 = ((ridx < 0n) ? mod6 : xaXifRecordRest(name, ridx, mod6));
+  if (al_equal(sname, name)) {
+    return mod7;
+  } else {
+    const mod8 = xaScanRecordFneff(sname, fneff, fneffdecl, mod7);
+    if ((ridx < 0n)) {
+      return mod8;
+    } else {
+      return xaXifRecordRest(sname, ridx, mod8);
+    }
+  }
+}
+
+/**
+ * Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
+ * the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+ */
+export function xaXifRecordRest(name: unknown, ridx: unknown, mod: unknown): unknown {
+  const tt = xaCmodTyptbl(mod);
+  const ft = ((tt === null) ? null : head(tt));
+  const st = ((tt === null) ? null : head(tail(tt)));
+  const st1 = xaSbPut((" ?rest:" + name), ridx, st);
+  return xaCmodSetTyptbl(mod, [ft, xaSbPut(" ?rest_ext", cons(name, xaSbGetVal(" ?rest_ext", st1)), st1)]);
+}
+
+/** Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table. */
+export function xaXifPutExtft(name: unknown, ptypes: unknown, rtype: unknown, hastyp: unknown, mod: unknown): unknown {
+  if ((al_truthy(hastyp) || (!(al_equal(rtype, 0n))))) {
+    const tt = xaCmodTyptbl(mod);
+    const ft = ((tt === null) ? null : head(tt));
+    const st = ((tt === null) ? null : head(tail(tt)));
+    const old = (() => {
+      const h = xaSbGet(" ?extft", st);
+      if ((h === null)) {
+        return null;
+      } else {
+        return tail(h);
+      }
+    })();
+    return xaCmodSetTyptbl(mod, [ft, xaSbPut(" ?extft", cons(cons(name, cons(ptypes, rtype)), old), st)]);
+  } else {
+    return mod;
+  }
+}
+
+/**
+ * Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
+ * `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
+ */
+export function xaXifApplySigsLoop(items: unknown, ifm: unknown, mod: unknown): unknown {
+  if ((items === null)) {
+    return mod;
+  } else {
+    const it = head(items);
+    if (al_truthy(xaXifItemKindP(it, "xif-sig"))) {
+      return xaXifApplySigsLoop(tail(items), ifm, xaXifApplySigIf(nth(1n, it), nth(3n, it), ifm, mod));
+    } else if (al_truthy(xaXifItemKindP(it, "xif-ustd"))) {
+      return xaXifApplySigsLoop(tail(items), ifm, xaScanPreMarkUserStd(nth(1n, it), mod));
+    } else {
+      return xaXifApplySigsLoop(tail(items), ifm, mod);
+    }
+  }
+}
+
+/** Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types. */
+export function xaXifStubRawTypes(stub: unknown): unknown {
+  const ps = (pairp(tail(tail(stub))) ? nth(2n, stub) : null);
+  const sig = xaSplitDefunSig((pairp(tail(tail(stub))) ? tail(tail(tail(stub))) : null));
+  const pts = xaXifParamRawTypes(ps, null);
+  if ((al_truthy(head(sig)) && (!(stringp(nth(1n, sig)))))) {
+    return cons(nth(1n, sig), pts);
+  } else {
+    return pts;
+  }
+}
+
+/** Collects the declared raw types of a stub parameter list (non-string annotations only). */
+export function xaXifParamRawTypes(ps: unknown, acc: unknown): unknown {
+  if ((pairp(ps) === null)) {
+    return acc;
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && (!(stringp(nth(1n, head(ps))))))) {
+    return xaXifParamRawTypes(tail(ps), cons(nth(1n, head(ps)), acc));
+  } else {
+    return xaXifParamRawTypes(tail(ps), acc);
+  }
+}
+
+/**
+ * Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
+ * whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+ */
+export function xaXifSigsNeedGenP(items: unknown, ifm: unknown, stypes: unknown): unknown {
+  if ((items === null)) {
+    return null;
+  } else {
+    const it = head(items);
+    if (al_truthy(xaXifItemKindP(it, "xif-sig"))) {
+      const stub0 = nth(3n, it);
+      const stub = (
+        (ifm === null)
+          ? stub0
+          : (() => {
+            const ex = xaExpandTypeAliasesIf([stub0], ifm);
+            if (pairp(ex)) {
+              return head(ex);
+            } else {
+              return stub0;
+            }
+          })()
+      );
+      const hdr = (pairp(tail(stub)) ? nth(1n, stub) : null);
+      if ((pairp(hdr) || al_truthy(xaXifRawHasParamP(xaXifStubRawTypes(stub), stypes)))) {
+        return true;
+      } else {
+        return xaXifSigsNeedGenP(tail(items), ifm, stypes);
+      }
+    } else {
+      return xaXifSigsNeedGenP(tail(items), ifm, stypes);
+    }
+  }
+}
+
+/**
+ * Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
+ * BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
+ */
+export function xaXifPreMarkGen(items: unknown, ifm: unknown, mod: unknown): unknown {
+  const tt = xaCmodTyptbl(mod);
+  const st = ((tt === null) ? null : head(tail(tt)));
+  if (((!(st === null)) && al_truthy(xaSbHasP(" ?has_gen", st)))) {
+    return mod;
+  } else if (al_truthy(xaXifSigsNeedGenP(items, ifm, st))) {
+    return xaScanPreMarkGen(mod);
+  } else {
+    return mod;
+  }
+}
+
+/**
+ * Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
+ * localize module-private generated struct/data helpers, enforce reserved stdlib names on expanded defs (unless
+ * compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+ */
+export function xaXifScanUnit(forms: unknown, objid: unknown, items: unknown, ifm: unknown, privmap: unknown, mod: unknown): unknown {
+  const _pchk = xaCheckPureSyntax(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModulesIf(forms, ifm) : forms);
+  const xforms0 = xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, null)));
+  const xforms = xaModLocalizePrivDefs(xforms0, privmap, null);
+  const _rsv = (al_equal(objid, "std_") ? true : xaXaoChkReservedDefs(xforms));
+  const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
+  const __th_1 = mod;
+  const __th_2 = xaScanPreMetas(ifm, __th_1);
+  const __th_3 = xaXifPreMarkGen(items, aliasMetas, __th_2);
+  const __th_4 = xaScanPreMetas(xforms, __th_3);
+  const __th_5 = xaScanTopRaw(xforms, __th_4);
+  return xaXifApplySigsLoop(items, aliasMetas, __th_5);
+}
+
+/** Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing. */
+export function xaUxdWsP(ch: bigint): boolean {
+  return (al_equal(ch, 32n) || (al_equal(ch, 9n) || al_equal(ch, 13n)));
+}
+
+/** Advance an index past leading horizontal whitespace in a daemon manifest line. */
+export function xaUxdSkipWsL(s: string, i: bigint, end: bigint): bigint {
+  if ((i >= end)) {
+    return i;
+  } else if (al_truthy(xaUxdWsP(al_at(s, i)))) {
+    return xaUxdSkipWsL(s, (i + 1n), end);
+  } else {
+    return i;
+  }
+}
+
+/** Trim trailing horizontal whitespace from a daemon manifest line. */
+export function xaUxdTrimWsR(s: string, l0: bigint, i: bigint): bigint {
+  if ((i <= l0)) {
+    return i;
+  } else if (al_truthy(xaUxdWsP(al_at(s, (i - 1n))))) {
+    return xaUxdTrimWsR(s, l0, (i - 1n));
+  } else {
+    return i;
+  }
+}
+
+/** Join a base directory and relative file path for daemon manifest resolution. */
+export function xaUxdJoinPath(dir: string, rel: string): string {
+  if (al_equal(dir, ".")) {
+    return rel;
+  } else if (al_equal(dir, "/")) {
+    return ("/" + rel);
+  } else {
+    return (dir + ("/" + rel));
+  }
+}
+
+/** Check via `sys-stat` whether a path exists and is a regular non-directory file. */
+/** @caps !fs-ro */
+export function xaUxdRegfileP(p: unknown): unknown {
+  const st = sysStat(p);
+  if ((st === null)) {
+    return null;
+  } else {
+    return al_bool((nth(3n, st) === null));
+  }
+}
+
+/** Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files. */
+/** @caps !fs-ro */
+export function xaUxdManLoop(text: unknown, pos: unknown, n: unknown, mdir: unknown, acc: unknown): unknown {
+  if ((pos >= n)) {
+    return cons(true, reverse(acc));
+  } else {
+    const nl = stringFind(text, "\n", pos);
+    const rawEnd = ((nl < 0n) ? n : nl);
+    const nxt = ((nl < 0n) ? n : (nl + 1n));
+    const l0 = xaUxdSkipWsL(text, pos, rawEnd);
+    const l1 = xaUxdTrimWsR(text, l0, rawEnd);
+    if (((l0 >= l1) || al_equal(al_at(text, l0), 35n))) {
+      return xaUxdManLoop(text, nxt, n, mdir, acc);
+    } else {
+      const entry = al_sub(text, l0, l1);
+      const fpath = (al_equal(al_at(entry, 0n), 47n) ? entry : xaUxdJoinPath(mdir, entry));
+      if ((xaUxdRegfileP(fpath) === null)) {
+        return cons(null, ("manifest entry not found: " + entry));
+      } else {
+        const pforms = xaStdParseLisp(readFile(fpath));
+        return xaUxdManLoop(text, nxt, n, mdir, xaRevPrepend(pforms, acc));
+      }
+    }
+  }
+}
+
+/** Load and parse all source files listed in a compiler-daemon manifest file. */
+/** @caps !fs-ro */
+export function xaUxdReadManifest(mpath: unknown, cwd: unknown): unknown {
+  if ((xaUxdRegfileP(mpath) === null)) {
+    return cons(null, ("manifest file not found: " + mpath));
+  } else {
+    const text = readFile(mpath);
+    return xaUxdManLoop(text, 0n, al_len(text), cwd, null);
+  }
+}
+
+/** Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed. */
+export function xaUxdOneLineLoop(s: string, i: bigint, n: bigint, acc: XaCompStrList): string {
+  if ((i >= n)) {
+    return xaJoinRev(acc);
+  } else {
+    const c = al_at(s, i);
+    const p = ((al_equal(c, 10n) || al_equal(c, 13n)) ? " " : al_sub(s, i, (i + 1n)));
+    return xaUxdOneLineLoop(s, (i + 1n), n, cons(p, acc));
+  }
+}
+
+/** Sanitize an arbitrary message string into a single-line daemon response. */
+export function xaUxdOneLine(s: string): string {
+  return xaUxdOneLineLoop(s, 0n, al_len(s), null);
+}
+
+/** Write a bounded-timeout reply to a client Unix socket fd and close it. */
+/** @caps !net */
+export function xaUxdReplyClose(cfd: unknown, msg: unknown): unknown {
+  const _ = unixWriteBounded(cfd, msg, 2000n);
+  return unixClose(cfd);
+}
+
+/** Verify a single capability token requested for daemon eval is empty or `none`. */
+export function xaUxdEvalCapSafeP(c: string): boolean {
+  return (al_equal(c, "") || al_equal(c, "none"));
+}
+
+/** Verify every comma-separated capability token in a daemon eval request is safe (`none`). */
+export function xaUxdEvalCapsListOkP(xs: XaCompStrList): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if (al_truthy(xaUxdEvalCapSafeP(head(xs)))) {
+    return xaUxdEvalCapsListOkP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Reject any daemon `(eval ...)` request asking for capabilities beyond `none`. */
+export function xaUxdEvalCapsOkP(caps: unknown): unknown {
+  if ((caps === null)) {
+    return true;
+  } else if (stringp(caps)) {
+    if ((al_equal(caps, "") || al_equal(caps, "none"))) {
+      return true;
+    } else {
+      return xaUxdEvalCapsListOkP(xaSplitComma(caps));
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Check that a daemon compile request path is a non-empty absolute path starting with `/`. */
+export function xaUxdAbsolutePathP(path: unknown): unknown {
+  return (stringp(path) && (al_bool((al_len(path) > 0n)) && al_equal(al_at(path, 0n), 47n)));
+}
+
+/**
+ * Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
+ * read/parse its source or manifest.
+ */
+/** @caps !fs */
+export function xaUxdReadCompileReq(req: unknown, fingerprint: unknown): unknown {
+  const rlen = xaListLen(req);
+  if ((((!(al_equal(rlen, 13n))) && (!(al_equal(rlen, 14n)))) ||
+    (!(al_equal(nth(11n, req), fingerprint))))) {
+    return cons(null, "bad compile request or compiler identity mismatch");
+  } else {
+    const srcPath = nth(1n, req);
+    const outPath = nth(2n, req);
+    const isMan = nth(9n, req);
+    if (((xaUxdAbsolutePathP(srcPath) === null) ||
+      (xaUxdAbsolutePathP(outPath) === null) ||
+      (xaUxdAbsolutePathP(nth(12n, req)) === null))) {
+      return cons(null, "bad compile paths");
+    } else if (al_truthy(isMan)) {
+      return xaUxdReadManifest(srcPath, nth(12n, req));
+    } else if ((xaUxdRegfileP(srcPath) === null)) {
+      return cons(null, "file not found");
+    } else {
+      return cons(true, xaStdParseLisp(readFile(srcPath)));
+    }
+  }
+}
+
+/**
+ * Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
+ * x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
+ * `alien` build) and write the ELF.
+ */
+/** @caps (!jit !try !fs) */
+export function xaUxdHandleCompileAir(fpm: unknown, req: unknown): unknown {
+  const caps = nth(3n, req);
+  const traceFn = nth(8n, req);
+  const tfn = ((stringp(traceFn) && (al_len(traceFn) > 0n)) ? traceFn : null);
+  const tcRaw = xaNthSafe(13n, req);
+  const tcMode = (al_eq(tcRaw, sym("strict")) ? sym("strict") : ((!(tcRaw === null)) ? true : null));
+  const cmod = xaAirPrepCmodTc(
+    head(fpm),
+    ((caps === null) ? "all" : caps),
+    nth(4n, req),
+    nth(10n, req),
+    nth(5n, req),
+    nth(6n, req),
+    nth(7n, req),
+    tfn,
+    true,
+    tcMode,
+    ((tail(fpm) === null) ? true : tail(fpm))
+  );
+  const packed = xaCompileAirM4bCmodElf(cmod, nth(10n, req));
+  const _ = xaWriteElfRaw(nth(2n, req), packed);
+  return ("OK " + (al_str(head(packed)) + "\n"));
+}
+
+/** Error payload of a failed `xa-try` (or an error message) as text. */
+export function xaUxdErrText(v: unknown): unknown {
+  if (stringp(v)) {
+    return v;
+  } else {
+    return formatSexp(v);
+  }
+}
+
+/** Single-line `ERR <msg>` daemon reply for an error payload. */
+export function xaUxdErrLine(v: unknown): unknown {
+  return ("ERR " + (xaUxdOneLine(xaUxdErrText(v)) + "\n"));
+}
+
+/** Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line. */
+/** @caps (!jit !try !fs) */
+export function xaUxdCompileAirReply(req: unknown, fpm: unknown): unknown {
+  const res = xaTry(
+    (() => {
+      return xaUxdHandleCompileAir(fpm, req);
+    })
+  );
+  if (al_equal(al_at(res, 0n), sym("ok"))) {
+    return al_at(res, 1n);
+  } else {
+    return xaUxdErrLine(al_at(res, 1n));
+  }
+}
+
+/** Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`). */
+export function xaUxdEvalParse(req: unknown): unknown {
+  const rlen = xaListLen(req);
+  if (((!(al_equal(rlen, 7n))) && (!(al_equal(rlen, 8n))))) {
+    return cons(null, "bad eval request");
+  } else {
+    const formsRaw = nth(1n, req);
+    const fnName = nth(2n, req);
+    const argsRaw = nth(3n, req);
+    const caps = nth(4n, req);
+    const mbRaw = nth(5n, req);
+    const msRaw = nth(6n, req);
+    const tcRaw = xaNthSafe(7n, req);
+    const tcMode = (al_eq(tcRaw, sym("strict")) ? sym("strict") : ((!(tcRaw === null)) ? true : null));
+    if ((stringp(fnName) === null)) {
+      return cons(null, "bad eval fn name");
+    } else if ((xaUxdEvalCapsOkP(caps) === null)) {
+      return cons(null, "eval daemon forbids requested capability");
+    } else {
+      const maxBytes = ((numberp(mbRaw) && (mbRaw > 0n)) ? ((mbRaw > 67108864n) ? 67108864n : mbRaw) : 1048576n);
+      const maxSteps = ((numberp(msRaw) && (msRaw > 0n)) ? ((msRaw > 10000000n) ? 10000000n : msRaw) : 1000000n);
+      const forms = (stringp(formsRaw) ? xaStdParseLisp(formsRaw) : formsRaw);
+      const args = (
+        stringp(argsRaw)
+          ? (
+            (al_equal(argsRaw, "") || al_equal(argsRaw, "()"))
+              ? null
+              : (() => {
+                const ap = xaStdParseLisp(argsRaw);
+                if ((ap === null)) {
+                  return null;
+                } else {
+                  return head(ap);
+                }
+              })()
+          )
+          : argsRaw
+      );
+      return cons(true, [forms, fnName, args, ((caps === null) ? "none" : caps), maxBytes, maxSteps, tcMode]);
+    }
+  }
+}
+
+/** Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`. */
+/** @caps !jit */
+export function xaUxdRunEval(line: unknown): unknown {
+  const parsed = xaStdParseLisp(line);
+  if (((pairp(head(parsed)) === null) ||
+    al_truthy(tail(parsed)) ||
+    (!(al_eq(head(head(parsed)), sym("eval")))))) {
+    return "ERR bad eval request";
+  } else {
+    const p = xaUxdEvalParse(head(parsed));
+    if ((head(p) === null)) {
+      return ("ERR " + tail(p));
+    } else {
+      const spec = tail(p);
+      const res = xaJitSandbox(
+        nth(0n, spec),
+        nth(1n, spec),
+        nth(2n, spec),
+        nth(3n, spec),
+        nth(4n, spec),
+        nth(5n, spec)
+      );
+      if (al_equal(al_at(res, 0n), sym("ok"))) {
+        return ("OK " + xaUxdOneLine(formatSexp(al_at(res, 1n))));
+      } else {
+        const value = al_at(res, 1n);
+        return ("ERR " + xaUxdOneLine((stringp(value) ? value : formatSexp(value))));
+      }
+    }
+  }
+}
+
+/** Entry point invoked in an isolated `prlimit`/`timeout` subprocess (`--call xa-uxd-eval-worker`) to run one eval line from stdin. */
+/** @caps (!io !jit) */
+export function xaUxdEvalWorker(): unknown {
+  return xaUxdRunEval(readLine());
+}
+
+/** Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`). */
+export function xaUxdEvalTcMode(line: string): unknown {
+  const pres = xaStdParseLispTry(line);
+  if ((!(al_eq(al_at(pres, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const parsed = al_at(pres, 1n);
+    if ((pairp(head(parsed)) && (tail(parsed) === null) && al_eq(head(head(parsed)), sym("eval")))) {
+      const v = xaNthSafe(7n, head(parsed));
+      if (al_eq(v, sym("strict"))) {
+        return sym("strict");
+      } else if ((!(v === null))) {
+        return true;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely. */
+/** @caps (!exec !net) */
+export function xaUxdHandleEval(cfd: unknown, line: string): unknown {
+  const tcm = xaUxdEvalTcMode(line);
+  const cmd = (al_eq(tcm, sym("strict")) ? "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --strict-types --call xa-uxd-eval-worker" : ((!(tcm === null)) ? "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" : "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"));
+  const res = sysExec(["/bin/sh", "-c", cmd], (line + "\n"));
+  const out = head(tail(res));
+  if ((al_equal(head(res), 0n) && (al_len(out) > 0n) && (al_len(out) <= 262144n))) {
+    return xaUxdReplyClose(cfd, (xaUxdOneLine(out) + "\n"));
+  } else {
+    return xaUxdReplyClose(cfd, "ERR eval worker failed or exceeded a resource limit\n");
+  }
+}
+
+/**
+ * Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
+ * and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
+ */
+/** @caps (!try !fs !jit) */
+export function xaUxdPrepCompile(line: string, fingerprint: unknown): unknown {
+  const pres = xaStdParseLispTry(line);
+  if ((!(al_eq(al_at(pres, 0n), sym("ok"))))) {
+    return cons(null, "parse error");
+  } else {
+    const parsed = al_at(pres, 1n);
+    if ((!(pairp(head(parsed)) && (tail(parsed) === null) && al_eq(head(head(parsed)), sym("compile-v2"))))) {
+      return cons(null, "bad compile request");
+    } else {
+      const req = head(parsed);
+      const rres = xaTry(
+        (() => {
+          return xaUxdReadCompileReq(req, fingerprint);
+        })
+      );
+      if ((!(al_equal(al_at(rres, 0n), sym("ok"))))) {
+        return cons(null, xaUxdErrText(al_at(rres, 1n)));
+      } else if ((head(al_at(rres, 1n)) === null)) {
+        return cons(null, tail(al_at(rres, 1n)));
+      } else {
+        const ures = xaExpandUserMacrosTry(tail(al_at(rres, 1n)));
+        if ((head(ures) === null)) {
+          return ures;
+        } else {
+          return cons(true, cons(req, tail(ures)));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
+ * requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+ */
+/** @caps (!exec !net) */
+export function xaUxdDispatchControl(cfd: unknown, line: unknown, fingerprint: unknown): unknown {
+  if (al_equal(line, "(ping)")) {
+    const _ = xaUxdReplyClose(cfd, "PONG\n");
+    return true;
+  } else if (al_equal(line, "(identity)")) {
+    const _ = xaUxdReplyClose(cfd, ("PONG " + (fingerprint + "\n")));
+    return true;
+  } else if (al_equal(line, "(quit)")) {
+    const _ = xaUxdReplyClose(cfd, "BYE\n");
+    return null;
+  } else if ((al_len(line) > 65535n)) {
+    const _ = xaUxdReplyClose(cfd, "ERR daemon request too large\n");
+    return true;
+  } else if (al_truthy(stringEqAt(line, 0n, "(eval "))) {
+    const _ = xaUxdHandleEval(cfd, line);
+    return true;
+  } else if (al_truthy(stringEqAt(line, 0n, "(compile-v2 "))) {
+    return sym("compile");
+  } else {
+    const _ = xaUxdReplyClose(cfd, "ERR unknown command\n");
+    return true;
+  }
+}
+
+/** Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`. */
+/** @caps (!exec !net !try !fs !jit) */
+export function xaUxdDispatchAir(cfd: unknown, line: unknown, fingerprint: unknown): unknown {
+  const ctl = xaUxdDispatchControl(cfd, line, fingerprint);
+  if ((!(al_eq(ctl, sym("compile"))))) {
+    return ctl;
+  } else {
+    const pr = xaUxdPrepCompile(line, fingerprint);
+    const _ = xaUxdReplyClose(cfd, (
+      al_truthy(head(pr))
+        ? xaUxdCompileAirReply(head(tail(pr)), tail(tail(pr)))
+        : xaUxdErrLine(tail(pr))
+    ));
+    return true;
+  }
+}
+
+/** Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0. */
+/** @caps (!net !fs) */
+export function xaUxdShutdown(lfd: unknown, sockPath: unknown): unknown {
+  const _ = unixClose(lfd);
+  const _2 = sysUnlink(sockPath);
+  return 0n;
+}
+
+/** Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`. */
+/** @caps (!exec !net !try !fs !jit) */
+export function xaUxdLoopAir(lfd: unknown, sockPath: unknown, fingerprint: unknown): unknown {
+  const cfd = unixAccept(lfd);
+  if ((cfd === null)) {
+    return xaUxdShutdown(lfd, sockPath);
+  } else {
+    const line = unixReadLineBounded(cfd, 65535n, 2000n);
+    if (((line === null) || al_equal(al_len(line), 0n))) {
+      const _ = unixClose(cfd);
+      return xaUxdLoopAir(lfd, sockPath, fingerprint);
+    } else if (al_truthy(xaUxdDispatchAir(cfd, line, fingerprint))) {
+      return xaUxdLoopAir(lfd, sockPath, fingerprint);
+    } else {
+      return xaUxdShutdown(lfd, sockPath);
+    }
+  }
+}
+
+/** Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`. */
+/** @caps !exec */
+export function xaUxdSelfFingerprint(): unknown {
+  const identity = sysExec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\""], "");
+  if ((!(al_equal(head(identity), 0n)))) {
+    throw new Error("could not fingerprint running compiler");
+  } else {
+    const fp = head(tail(identity));
+    return al_sub(fp, 0n, (al_len(fp) - 1n));
+  }
+}
+
+/**
+ * Warm compiler daemon (`alien --daemon-start`): listens on `sock-path` and serves AIR x86-64 compiles, evals and
+ * control requests.
+ */
+/** @caps (!exec !net !try !fs !jit) */
+export function xaUnixDaemonServeAir(sockPath: unknown): unknown {
+  const fingerprint = xaUxdSelfFingerprint();
+  const lfd = unixListen(sockPath);
+  if ((lfd === null)) {
+    throw new Error(("unix-listen failed: " + sockPath));
+  } else {
+    return xaUxdLoopAir(lfd, sockPath, fingerprint);
+  }
+}
+
+/** Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed). */
+export function xaLeanNat(n: unknown): unknown {
+  if ((numberp(n) && (n >= 0n))) {
+    return al_str(n);
+  } else {
+    return "999";
+  }
+}
+
+/** Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel). */
+export function xaLeanInt(n: unknown): unknown {
+  if ((numberp(n) === null)) {
+    return "18446744073709551616";
+  } else if ((n < 0n)) {
+    return xaCat3("(", al_str(n), ")");
+  } else {
+    return al_str(n);
+  }
+}
+
+/** Emit a `.invalidOp` Lean 4 `RawEncCheck` record so unrecognized/unresolved IR opcodes fail verification closed. */
+export function xaLeanPushInvalid(op: unknown, acc: unknown): unknown {
+  return cons((".invalidOp " + xaLeanNat(op)), acc);
+}
+
+/** Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement. */
+export function xaLeanPushBr(op: unknown, lbl: unknown, nextva: unknown, tbl: unknown, acc: unknown): unknown {
+  const dst = xaSbGetVal(lbl, tbl);
+  if ((dst === null)) {
+    return xaLeanPushInvalid(op, acc);
+  } else {
+    const rel = (dst - nextva);
+    return cons(xaCat4(".branchRel ", xaLeanNat(op), " ", xaLeanInt(rel)), acc);
+  }
+}
+
+/** Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement. */
+export function xaLeanPushBr8(op: unknown, lbl: unknown, nextva: unknown, tbl: unknown, acc: unknown): unknown {
+  const dst = xaSbGetVal(lbl, tbl);
+  if ((dst === null)) {
+    return xaLeanPushInvalid(op, acc);
+  } else {
+    const rel = (dst - nextva);
+    return cons(xaCat4(".branchRel8 ", xaLeanNat(op), " ", xaLeanInt(rel)), acc);
+  }
+}
+
+/** Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices. */
+export function xaLeanPushRegreg(op: unknown, dst: unknown, src: unknown, acc: unknown): unknown {
+  return cons(xaCat5(".regReg ", xaLeanNat(op), " ", xaLeanNat(dst), (" " + xaLeanNat(src))), acc);
+}
+
+/** Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement. */
+export function xaLeanPushRegmem(op: unknown, reg: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".regMem ", xaLeanNat(op), " ", xaLeanNat(reg), " ");
+  return cons(xaCat4(p1, xaLeanNat(base), " ", xaLeanInt(disp)), acc);
+}
+
+/**
+ * Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
+ * `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
+ */
+export function xaLeanPushMemimm(op: unknown, base: unknown, disp: unknown, imm: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".memImm32 ", xaLeanNat(op), " ", xaLeanNat(base), " ");
+  return cons(xaCat4(p1, xaLeanInt(disp), " ", xaLeanInt(imm)), acc);
+}
+
+/** Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement. */
+export function xaLeanPushSib(op: unknown, reg: unknown, base: unknown, idx: unknown, scale: unknown, disp: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".sibOp ", xaLeanNat(op), " ", xaLeanNat(reg), " ");
+  const p2 = xaCat5(xaLeanNat(base), " ", xaLeanNat(idx), " ", xaLeanNat(scale));
+  return cons(xaCat4(p1, p2, " ", xaLeanInt(disp)), acc);
+}
+
+/** Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices. */
+export function xaLeanPushVex(op: unknown, dst: unknown, src1: unknown, src2: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".vexOp ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
+  return cons(xaCat4(p1, xaLeanNat(src1), " ", xaLeanNat(src2)), acc);
+}
+
+/** Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate. */
+export function xaLeanPushVeximm(op: unknown, dst: unknown, src: unknown, imm8: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".vexImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
+  return cons(xaCat4(p1, xaLeanNat(src), " ", xaLeanNat(imm8)), acc);
+}
+
+/** Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction. */
+export function xaLeanPushAluimm(op: unknown, dst: unknown, imm: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".aluImm32 ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
+  return cons((p1 + xaLeanInt(imm)), acc);
+}
+
+/** Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction. */
+export function xaLeanPushShiftimm(op: unknown, dst: unknown, imm: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".shiftImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
+  return cons((p1 + xaLeanInt(imm)), acc);
+}
+
+/** Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move. */
+export function xaLeanPushMovimm(dst: unknown, imm: unknown, acc: unknown): unknown {
+  return cons(xaCat4(".movImm64 ", xaLeanNat(dst), " ", xaLeanInt(imm)), acc);
+}
+
+/**
+ * Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
+ * (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
+ * `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
+ */
+export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: unknown): unknown {
+  const op = head(ins);
+  switch (op) {
+    case 0n:
+    case 21n:
+    case 46n:
+    case 48n:
+    case 49n:
+    case 50n:
+    case 51n:
+    case 52n:
+    case 53n:
+    case 54n:
+    case 55n:
+    case 68n:
+    case 75n:
+    case 103n:
+    case 104n:
+    case 105n:
+    {
+      return acc;
+    }
+    case 47n:
+    {
+      if ((!(al_truthy(xaSbHasP(nth(1n, ins), tbl))))) {
+        return xaLeanPushInvalid(47n, acc);
+      } else {
+        return acc;
+      }
+    }
+    case 1n:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 37n:
+    case 56n:
+    case 69n:
+    case 78n:
+    case 139n:
+    case 79n:
+    case 80n:
+    case 82n:
+    case 83n:
+    case 84n:
+    case 85n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 92n:
+    case 93n:
+    case 94n:
+    case 99n:
+    case 100n:
+    case 101n:
+    case 102n:
+    case 116n:
+    case 117n:
+    case 118n:
+    case 119n:
+    case 132n:
+    case 133n:
+    case 152n:
+    case 153n:
+    case 154n:
+    case 156n:
+    case 158n:
+    case 159n:
+    case 160n:
+    case 163n:
+    case 168n:
+    {
+      return xaLeanPushRegreg(op, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 2n:
+    case 14n:
+    case 38n:
+    case 81n:
+    case 95n:
+    case 97n:
+    case 106n:
+    case 111n:
+    case 114n:
+    case 121n:
+    case 126n:
+    case 127n:
+    case 134n:
+    case 135n:
+    case 143n:
+    {
+      return xaLeanPushRegmem(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 3n:
+    case 39n:
+    case 72n:
+    case 73n:
+    case 74n:
+    case 96n:
+    case 98n:
+    case 107n:
+    case 115n:
+    case 122n:
+    case 128n:
+    case 136n:
+    case 144n:
+    case 151n:
+    {
+      return xaLeanPushRegmem(op, nth(3n, ins), nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 4n:
+    {
+      return xaLeanPushMovimm(nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 142n:
+    {
+      return xaLeanPushMemimm(142n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 5n:
+    {
+      return xaLeanPushBr(5n, nth(2n, ins), (va + 6n), tbl, acc);
+    }
+    case 6n:
+    {
+      return xaLeanPushBr8(6n, nth(2n, ins), (va + 2n), tbl, acc);
+    }
+    case 7n:
+    {
+      return xaLeanPushBr(7n, nth(1n, ins), (va + 5n), tbl, acc);
+    }
+    case 8n:
+    {
+      return xaLeanPushBr8(8n, nth(1n, ins), (va + 2n), tbl, acc);
+    }
+    case 9n:
+    {
+      return xaLeanPushBr(9n, nth(1n, ins), (va + 5n), tbl, acc);
+    }
+    case 10n:
+    case 11n:
+    case 12n:
+    case 13n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 70n:
+    {
+      return xaLeanPushAluimm(op, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 15n:
+    case 16n:
+    {
+      const a1 = xaLeanPushRegreg(op, nth(1n, ins), nth(1n, ins), acc);
+      return xaLeanPushBr(op, nth(2n, ins), (va + 7n), tbl, a1);
+    }
+    case 17n:
+    {
+      const a1 = xaLeanPushRegreg(17n, nth(2n, ins), nth(2n, ins), acc);
+      return xaLeanPushBr(17n, nth(1n, ins), (va + 7n), tbl, a1);
+    }
+    case 18n:
+    case 19n:
+    case 57n:
+    case 58n:
+    case 59n:
+    case 60n:
+    case 61n:
+    case 62n:
+    case 63n:
+    case 64n:
+    case 65n:
+    case 66n:
+    case 67n:
+    case 138n:
+    {
+      return xaLeanPushRegreg(op, nth(1n, ins), nth(1n, ins), acc);
+    }
+    case 20n:
+    {
+      return xaLeanPushAluimm(20n, 0n, nth(1n, ins), acc);
+    }
+    case 34n:
+    case 35n:
+    case 36n:
+    case 137n:
+    {
+      return xaLeanPushShiftimm(op, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 40n:
+    {
+      return xaLeanPushSib(40n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 0n, xaIdxDisp(ins), acc);
+    }
+    case 41n:
+    {
+      return xaLeanPushSib(41n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, xaIdxDisp(ins), acc);
+    }
+    case 42n:
+    {
+      return xaLeanPushSib(42n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 2n, xaIdxDisp(ins), acc);
+    }
+    case 120n:
+    {
+      return xaLeanPushSib(120n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 2n, xaIdxDisp(ins), acc);
+    }
+    case 43n:
+    {
+      return xaLeanPushSib(43n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 2n, xaIdxDisp(ins), acc);
+    }
+    case 44n:
+    {
+      return xaLeanPushSib(44n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 3n, xaIdxDisp(ins), acc);
+    }
+    case 45n:
+    {
+      return xaLeanPushSib(45n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 3n, xaIdxDisp(ins), acc);
+    }
+    case 71n:
+    {
+      return xaLeanPushAluimm(71n, nth(2n, ins), nth(1n, ins), acc);
+    }
+    case 76n:
+    case 145n:
+    {
+      return xaLeanPushRegreg(op, nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 148n:
+    {
+      return xaLeanPushSib(148n, nth(1n, ins), nth(2n, ins), nth(3n, ins), nth(4n, ins), nth(5n, ins), acc);
+    }
+    case 77n:
+    {
+      const a1 = xaLeanPushRegreg(77n, nth(1n, ins), nth(2n, ins), acc);
+      return xaLeanPushAluimm(77n, nth(1n, ins), nth(3n, ins), a1);
+    }
+    case 108n:
+    case 109n:
+    case 110n:
+    case 113n:
+    case 123n:
+    case 124n:
+    case 125n:
+    case 129n:
+    case 130n:
+    case 131n:
+    case 161n:
+    case 162n:
+    {
+      return xaLeanPushVex(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 112n:
+    case 155n:
+    case 157n:
+    {
+      return xaLeanPushVeximm(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 164n:
+    {
+      return xaLeanPushVex(164n, nth(1n, ins), nth(2n, ins), nth(2n, ins), acc);
+    }
+    case 140n:
+    {
+      return xaLeanPushRegreg(140n, nth(2n, ins), nth(2n, ins), acc);
+    }
+    case 141n:
+    {
+      return xaLeanPushRegreg(141n, nth(1n, ins), nth(1n, ins), acc);
+    }
+    case 150n:
+    {
+      return xaLeanPushMemimm(150n, 0n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    default:
+    {
+      return xaLeanPushInvalid(op, acc);
+    }
+  }
+}
+
+/** Walk relaxed IR instructions tracking byte offsets to accumulate Lean 4 `RawEncCheck` items. */
+export function xaLeanCollectIrRaw(insts: unknown, pos: unknown, vbase: unknown, tbl: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    const sz = xaInstSize(ins, pos);
+    const va = al_wrap((vbase + pos));
+    const nacc = xaLeanInstChecks(ins, va, tbl, acc);
+    return xaLeanCollectIrRaw(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc);
+  }
+}
+
+/** Collect Lean 4 `RawEncCheck` items for VEX/SIMD, SHA-NI, SIB, and extended runtime instructions emitted by the shared runtime. */
+export function xaLeanCollectRtVexLoop(insts: unknown, pos: unknown, vbase: unknown, tbl: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    const sz = xaInstSize(ins, pos);
+    const op = head(ins);
+    if ((((op >= 106n) && (op <= 135n)) ||
+      (op === 142n) ||
+      ((op >= 151n) && (op <= 163n)) ||
+      ((op >= 40n) && (op <= 45n)))) {
+      const va = al_wrap((vbase + pos));
+      const nacc = xaLeanInstChecks(ins, va, tbl, acc);
+      return xaLeanCollectRtVexLoop(tail(insts), al_wrap((pos + sz)), vbase, tbl, nacc);
+    } else {
+      return xaLeanCollectRtVexLoop(tail(insts), al_wrap((pos + sz)), vbase, tbl, acc);
+    }
+  }
+}
+
+/** Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal. */
+export function xaLeanFmtItemsLoop(items: unknown, first: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return xaJoinRev(cons("  ]\n", acc));
+  } else {
+    const pfx = (al_truthy(first) ? "  [ " : "  , ");
+    return xaLeanFmtItemsLoop(tail(items), null, cons(xaCat3(pfx, head(items), "\n"), acc));
+  }
+}
+
+/** Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty). */
+export function xaLeanFmtChecks(items: unknown): unknown {
+  if ((items === null)) {
+    return "  []\n";
+  } else {
+    return xaLeanFmtItemsLoop(items, true, null);
+  }
+}
+
+/** Wrap collected `RawEncCheck` items into a complete Lean 4 file proving `verifyRawIRStream` and `allRawEncBoundsOK`. */
+export function xaLeanFormatLiveIr(items: unknown): unknown {
+  const hdr = "import alien_compiler_proofs\nopen AlienCompilerProofs\n\nnamespace AlienLiveIR\n\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\n\ndef liveIRChecks : List RawEncCheck :=\n";
+  const body = xaLeanFmtChecks(items);
+  const ftr = "\ntheorem live_ir_encoding_valid :\n    verifyRawIRStream liveIRChecks = true /\\\n    allRawEncBoundsOK liveIRChecks := by\n  have h : verifyRawIRStream liveIRChecks = true := by decide\n  exact And.intro h (verifyRawIRStream_sound liveIRChecks h)\n\n#print axioms live_ir_encoding_valid\n\nend AlienLiveIR\n";
+  return xaCat3(hdr, body, ftr);
+}
+
+/** Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions. */
+export function xaIrSexpEscLoop(s: unknown, i: unknown, start: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    if ((acc === null)) {
+      return xaCat3("\"", s, "\"");
+    } else {
+      const tail_2 = ((start < n) ? cons(al_sub(s, start, n), acc) : acc);
+      return xaJoinRev(cons("\"", tail_2));
+    }
+  } else {
+    const c = al_at(s, i);
+    const esc = (() => {
+      switch (c) {
+        case 92n:
+        {
+          return "\\\\";
+        }
+        case 34n:
+        {
+          return "\\\"";
+        }
+        case 10n:
+        {
+          return "\\n";
+        }
+        case 13n:
+        {
+          return "\\r";
+        }
+        case 9n:
+        {
+          return "\\t";
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    if ((esc === null)) {
+      return xaIrSexpEscLoop(s, al_wrap((i + 1n)), start, n, acc);
+    } else {
+      const a1 = ((acc === null) ? cons("\"", acc) : acc);
+      const a2 = ((start < i) ? cons(al_sub(s, start, i), a1) : a1);
+      return xaIrSexpEscLoop(s, al_wrap((i + 1n)), al_wrap((i + 1n)), n, cons(esc, a2));
+    }
+  }
+}
+
+/** Serialize a string as a double-quoted escaped S-expression literal. */
+export function xaIrSexpEsc(s: unknown): unknown {
+  return xaIrSexpEscLoop(s, 0n, 0n, al_len(s), null);
+}
+
+/** Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text. */
+export function xaIrSexpArg(v: unknown): unknown {
+  if (numberp(v)) {
+    return al_str(v);
+  } else if (stringp(v)) {
+    return xaIrSexpEsc(v);
+  } else if ((v === null)) {
+    return "nil";
+  } else if (al_eq(v, true)) {
+    return "t";
+  } else if (symbolp(v)) {
+    return al_str(v);
+  } else {
+    return xaIrSexpEsc(al_str(v));
+  }
+}
+
+/** Format remaining operands of an instruction with 4+ arguments into an S-expression line. */
+export function xaIrSexpArgsLoop(args: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return xaJoinRev(cons(")\n", acc));
+  } else {
+    return xaIrSexpArgsLoop(tail(args), cons(xaIrSexpArg(head(args)), cons(" ", acc)));
+  }
+}
+
+/** Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length). */
+export function xaIrSexpInst(ins: unknown): unknown {
+  const op = head(ins);
+  if ((op === 48n)) {
+    const arg = nth(1n, ins);
+    const n = (stringp(arg) ? al_len(arg) : (numberp(arg) ? arg : 0n));
+    return xaCat3("(48 ", al_str(n), ")\n");
+  } else {
+    const args = tail(ins);
+    if ((args === null)) {
+      return xaCat3("(", al_str(op), ")\n");
+    } else {
+      const a0 = xaIrSexpArg(head(args));
+      const r1 = tail(args);
+      if ((r1 === null)) {
+        return xaCat5("(", al_str(op), " ", a0, ")\n");
+      } else {
+        const a1 = xaIrSexpArg(head(r1));
+        const r2 = tail(r1);
+        if ((r2 === null)) {
+          return xaCat4(xaCat4("(", al_str(op), " ", a0), " ", a1, ")\n");
+        } else {
+          const a2 = xaIrSexpArg(head(r2));
+          const r3 = tail(r2);
+          if ((r3 === null)) {
+            return xaCat4(xaCat4("(", al_str(op), " ", a0), xaCat3(" ", a1, " "), a2, ")\n");
+          } else {
+            return xaIrSexpArgsLoop(args, cons(al_str(op), cons("(", null)));
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Serialize a list of IR instructions into an S-expression list body. */
+export function xaIrSexpListLoop(insts: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return xaJoinRev(cons(")", acc));
+  } else {
+    return xaIrSexpListLoop(tail(insts), cons(xaIrSexpInst(head(insts)), acc));
+  }
+}
+
+/** Serialize an IR instruction sequence as a parenthesized S-expression list. */
+export function xaIrSexpList(insts: unknown): unknown {
+  if ((insts === null)) {
+    return "()";
+  } else {
+    return xaIrSexpListLoop(insts, cons("(\n", null));
+  }
+}
+
+/** Assemble a raw code-IR instruction list directly into a minimal packed ELF64 binary (used by encoder/oracle tests). */
+export function xaAssembleRawIrElf(codeinsts: unknown): unknown {
+  return xaEmitElfPacked(codeinsts, null, 0n);
+}
+
+/** Emit GNU assembler (`.s`) text for a raw code-IR instruction list to `out-path`. */
+/** @caps !fs-rw */
+export function xaEmitRawIrGasTo(codeinsts: unknown, outPath: unknown): unknown {
+  const txt = xaEmitGas(codeinsts, null, 0n);
+  const _ = writeFile(outPath, txt);
+  return "OK";
+}
+
+/** Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word). */
+export function xaEncChunkLen(ch: unknown): unknown {
+  if (stringp(ch)) {
+    return al_len(ch);
+  } else if ((ch < 0n)) {
+    return (0n - ch);
+  } else {
+    return (ch >> 56n);
+  }
+}
+
+/** Sum the encoded byte lengths of all chunks produced for a single IR instruction. */
+export function xaEncChunksLen(chs: unknown, acc: unknown): unknown {
+  if ((chs === null)) {
+    return acc;
+  } else {
+    return xaEncChunksLen(tail(chs), (acc + xaEncChunkLen(head(chs))));
+  }
+}
+
+/** Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`. */
+export function xaCheckEncSizesLoop(insts: unknown, pos: unknown, codeend: unknown, tbl: unknown, idx: unknown): unknown {
+  if ((insts === null)) {
+    if ((!(al_equal(pos, codeend)))) {
+      throw new Error(xaCat4("enc-size total mismatch: pos=", al_str(pos), " codeend=", al_str(codeend)));
+    } else {
+      return ("OK:" + al_str(idx));
+    }
+  } else {
+    const ins = head(insts);
+    const sz = xaInstSize(ins, pos);
+    const va = (4194304n + pos);
+    const chs = xaEncInstRaw(ins, va, tbl, null);
+    const actual = xaEncChunksLen(chs, 0n);
+    if ((!(al_equal(actual, sz)))) {
+      throw new Error(xaCat5(
+  xaCat4("enc-size mismatch at idx=", al_str(idx), " op=", al_str(head(ins))),
+  " expected=",
+  al_str(sz),
+  " actual=",
+  al_str(actual)
+));
+    } else {
+      return xaCheckEncSizesLoop(tail(insts), (pos + sz), codeend, tbl, (idx + 1n));
+    }
+  }
+}
+
+/** Self-check that relaxation size predictions match exact emitted machine-code sizes for an IR sequence. */
+export function xaCheckEncSizes(codeinsts: unknown): unknown {
+  const ninsts = xaNormInsts(codeinsts);
+  const rel = xaRelaxCodeChunk(ninsts, 176n, 4194304n, null);
+  const codeend = head(rel);
+  const tbl1 = nth(1n, rel);
+  const rcode = nth(2n, rel);
+  return xaCheckEncSizesLoop(rcode, 176n, codeend, tbl1, 0n);
+}
+

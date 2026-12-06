@@ -2179,7 +2179,7 @@ pub fn xal_unpack_syms_v256(bin: String) -> XalStrV256 {
     xal_unpack_syms_v256_loop(bin, 0, bin.len(), None)
 }
 
-/// XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
+/// XAO1 name escaping (see xa-xao-esc in src/xa_comp_mod_xao.aln): \\ \s \t \n \r for backslash/space/TAB/LF/CR, \e for "".
 /// Map a special byte (backslash, space, tab, LF, CR) to its XAO1 ASCII escape sequence.
 pub fn xal_esc_rep(c: i64) -> Val {
     if (c == 92) {
