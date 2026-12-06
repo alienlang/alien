@@ -1604,6 +1604,7 @@ func xaAcrReactorNetSigs() any {
 		[]any{"rt_acr_tcp_read_core", []any{"val", "val", "val", "i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_rbuf", nil, []any{"i64"}},
 		[]any{"rt_acr_tcp_write", []any{"val", "val", "val"}, []any{"val"}},
+		[]any{"rt_acr_tcp_owner_cas", []any{"val", "val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_sendfile", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_xfer_live", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_xfer_deadline", []any{"i64"}, []any{"i64"}},

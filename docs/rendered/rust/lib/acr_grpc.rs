@@ -694,20 +694,19 @@ pub mod acr_grpc {
         )
     }
 
-    /// Consume an h2 TLS state with no outstanding write obligation. The immutable TLSConnection
-    /// cannot enforce affine ownership: never reuse it for TLS I/O or call this function twice on it.
+    /// Consume an h2 TLS state through the one-shot handoff. On ALPN mismatch, close only if it is still live.
     // !caps: (!io !actors !try)
     pub fn grpc_h2_tls_transport(conn: tls::Tlsconnection) -> Option<h2::H2transport> {
-        if ((tls::acr_tls_alpn(conn) == "h2") && (!al_truthy(&(tls::acr_tls_update_owed(conn))))) {
-            head(gt::tls_split(conn))
-        } else {
-            let __xar_m = conn;
-            if false {
-                net::acr_tcp_close(fd);
+        if (tls::acr_tls_alpn(conn) == "h2") {
+            let sp = gt::tls_split(conn);
+            if sp.is_none() {
                 None
             } else {
-                None
+                head(sp)
             }
+        } else {
+            tls::acr_tls_close(conn);
+            None
         }
     }
 
@@ -723,13 +722,17 @@ pub mod acr_grpc {
             None
         } else {
             let sp = gt::tls_split(conn);
-            make_grpctlslink(
-                head(sp),
-                tail(sp),
-                tls::acr_tls_cipher(conn),
-                tls::acr_tls_alpn(conn),
-                tls::acr_tls_peer_cert(conn)
-            )
+            if sp.is_none() {
+                None
+            } else {
+                make_grpctlslink(
+                    head(sp),
+                    tail(sp),
+                    tls::acr_tls_cipher(conn),
+                    tls::acr_tls_alpn(conn),
+                    tls::acr_tls_peer_cert(conn)
+                )
+            }
         }
     }
 

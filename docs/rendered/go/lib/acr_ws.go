@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 99 fns, 23 structs | 73 effectful]
+// [Alien pure view (go) | 99 fns, 23 structs | 75 effectful]
 // effects: spawn=9
 package acr_ws
 
@@ -2222,27 +2222,6 @@ func wssTlsFd(conn tls.Tlsconnection) int64 {
 	panic("non-exhaustive")
 }
 
-// Traffic secret protecting records this endpoint receives; it changes whenever the peer's KeyUpdate
-// is applied, which lets the pump notice an update the writer may owe.
-// local
-func wssPeerSecret(conn tls.Tlsconnection) string {
-	_ = conn
-	if false {
-		if alTruthy(client) {
-			return sSecret
-		} else {
-			return cSecret
-		}
-	}
-	panic("non-exhaustive")
-}
-
-// True when the TLS state records that this endpoint owes the peer a KeyUpdate.
-// local
-func wssUpdateOwedP(conn tls.Tlsconnection) bool {
-	return tls.acrTlsUpdateOwed(conn)
-}
-
 // Write complete plaintext data through TLS, returning the updated connection or nil (socket closed).
 // local
 // !caps: !io
@@ -2881,14 +2860,19 @@ func wssPumpCredits(inflight int64) int64 {
 	}
 }
 
-// TLS receive pump: reads with no timeout and forwards plaintext to the reader. It never retries a nil
-// read (terminal), and when a peer KeyUpdate leaves this side owing one it tells the writer before
-// forwarding the data that followed, so replies to that data go out under the updated keys.
+// Forward plaintext to the reader; signal authenticated KeyUpdate requests even without following data.
 // local
 // !caps: (!io !actors)
-func wssPumpLoop(conn tls.Tlsconnection, reader AlPid[WsReaderCmd], writer AlPid[WsWriterCmd], peerSecret string, inflight int64) AlSym {
+func wssPumpLoop(conn tls.Tlsconnection, reader AlPid[WsReaderCmd], writer AlPid[WsWriterCmd], inflight int64) AlSym {
 	credit := wssPumpCredits(inflight)
-	rd := tls.acrTlsRead(conn, -1)
+	rd := tls.acrTlsReadDuplex(
+		conn,
+		-1,
+		func() any {
+			send(writer, WsWriteKeyUpdate{})
+			return true
+		},
+	)
 	if (rd == nil) {
 		send(reader, WsReaderPumpEof{})
 		return alSym("tls-error")
@@ -2898,15 +2882,31 @@ func wssPumpLoop(conn tls.Tlsconnection, reader AlPid[WsReaderCmd], writer AlPid
 	} else {
 		c1 := alHead(rd)
 		chunk := alTail(rd)
-		sec1 := wssPeerSecret(c1)
-		if (alTruthy(wssUpdateOwedP(c1)) && (!(alEqual(sec1, peerSecret)))) {
-			send(writer, WsWriteKeyUpdate{})
-		}
 		if (alLen(chunk) == 0) {
-			return wssPumpLoop(c1, reader, writer, sec1, credit)
+			return wssPumpLoop(c1, reader, writer, credit)
 		} else {
 			send(reader, WsReaderPumpData{Chunk: chunk})
-			return wssPumpLoop(c1, reader, writer, sec1, alWrap((credit + 1)))
+			return wssPumpLoop(c1, reader, writer, alWrap((credit + 1)))
+		}
+	}
+}
+
+// Prioritize already authenticated KeyUpdate requests over a queued application frame.
+// local
+// !caps: (!io !actors)
+func wssWriteReady(c *tls.Tlsconnection) *tls.Tlsconnection {
+	if (c == nil) {
+		return nil
+	} else {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return c
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if _, ok := __xar_m.(WsWriteKeyUpdate); ok {
+				return wssWriteReady(tls.acrTlsKeyUpdate(c, nil))
+			}
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -2948,7 +2948,8 @@ func wssWriterLoop(conn *tls.Tlsconnection, isClient bool, closeSent bool, connC
 		} else {
 			mask4 := func() any { if alTruthy(isClient) { return acrWsRandBytes(4) }; return "" }()
 			wire_2 := wire.encodeWsFrame(opcode, fin, isClient, mask4, payload)
-			c1 := wssTlsWriteAll(conn, wire_2)
+			ready := wssWriteReady(conn)
+			c1 := func() any { if (ready == nil) { return nil }; return wssTlsWriteAll(ready, wire_2) }()
 			ok := (!(c1 == nil))
 			send(replyTo, WsWriteAck{From: wself, Ok: ok, AlreadyClosed: nil})
 			return wssWriterLoop(
@@ -2991,7 +2992,12 @@ func wssWriterLoop(conn *tls.Tlsconnection, isClient bool, closeSent bool, connC
 				payload := wire.encodeClosePayload(code, reason)
 				mask4 := func() any { if alTruthy(isClient) { return acrWsRandBytes(4) }; return "" }()
 				wire_2 := wire.encodeWsFrame(8, true, isClient, mask4, payload)
-				return wssTlsWriteAll(conn, wire_2)
+				ready := wssWriteReady(conn)
+				if (ready == nil) {
+					return nil
+				} else {
+					return wssTlsWriteAll(ready, wire_2)
+				}
 			}
 		}()
 		ok := alOr(
@@ -3137,20 +3143,19 @@ func wssReaderLoop(st WssRd, isClient bool, maxFrameBytes int64, writer AlPid[Ws
 	panic("non-exhaustive")
 }
 
-// Construct a WsConn for WSS: the writer gets the sending half of the TLS state and the reader spawns a
-// linked pump with the receiving half (so killing the reader also stops the pump).
+// Give the writer only the sending capability and the linked pump only the receiving capability.
 // local
 // !caps: (!io !fs-ro !actors)
-func wssMakeConn(conn tls.Tlsconnection, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid[WsConnReply]) WsConn {
+func wssStartOwned(tx tls.Tlsconnection, rx tls.Tlsconnection, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid[WsConnReply]) WsConn {
 	maxFb := wsoptsMaxFrameBytes(opts)
 	rdTmo := wsoptsReadTimeoutMs(opts)
-	fd := wssTlsFd(conn)
+	fd := wssTlsFd(tx)
 	var writer AlPid[WsWriterCmd] = spawn(
 		func() any {
 			if (!(owner == nil)) {
 				monitor(owner)
 			}
-			return wssWriterLoop(conn, isClient, nil, nil, owner)
+			return wssWriterLoop(tx, isClient, nil, nil, owner)
 		},
 		nil,
 	)
@@ -3163,7 +3168,7 @@ func wssMakeConn(conn tls.Tlsconnection, isClient bool, opts WsOpts, leftover st
 			var pump AlPid[WssPumpCmd] = spawn(
 				func() any {
 					sup.link(rself)
-					return wssPumpLoop(conn, rself, writer, wssPeerSecret(conn), 0)
+					return wssPumpLoop(rx, rself, writer, 0)
 				},
 				nil,
 			)
@@ -3172,6 +3177,18 @@ func wssMakeConn(conn tls.Tlsconnection, isClient bool, opts WsOpts, leftover st
 		nil,
 	)
 	return makeWsconn(fd, isClient, maxFb, rdTmo, writer, reader, path, headers)
+}
+
+// Consume the upgraded TLS state before starting either actor, never by copying the original handle.
+// local
+// !caps: (!io !fs-ro !actors)
+func wssMakeConn(conn tls.Tlsconnection, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid[WsConnReply]) *WsConn {
+	owned := tls.acrTlsHandoffDuplex(conn)
+	if (owned == nil) {
+		return nil
+	} else {
+		return wssStartOwned(alHead(owned), alTail(owned), isClient, opts, leftover, path, headers, owner)
+	}
 }
 
 // Send an HTTP rejection over TLS, then close with the state returned by that write (never an older

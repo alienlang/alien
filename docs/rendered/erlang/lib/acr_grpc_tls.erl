@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 29 fns, 3 structs | 20 effectful]
+% [Alien pure view (erlang) | 32 fns, 3 structs | 21 effectful]
 % effects: spawn=2
 -module(acr_grpc_tls).
 -export([grpc_send/2, tls_until/1, tls_left/1, tls_dir_live/1, tls_dir_next/1, tls_dir_rotate/1, tls_record_write/5, tls_write_update/4, tls_record_read/4, tls_ticket_ok/1, tr_watch/1, tr_read/2, tr_write_all/3, tr_close/1, tls_split/1]).
@@ -59,6 +59,20 @@ tls_left(Until) ->
 tls_dir_live(D) ->
     (not ((grpctlsdir_seq_hi(D) =:= 4294967295) andalso (grpctlsdir_seq_lo(D) =:= 4294967295))).
 
+%% Compare sequence limbs directly so an out-of-budget count cannot wrap a fixnum.
+% local
+% -spec tls_dir_count_ge(grpctlsdir(), integer()) -> boolean().
+tls_dir_count_ge(D, N) ->
+    Hi = (N bsr 32),
+    ((grpctlsdir_seq_hi(D) > Hi) orelse
+        ((grpctlsdir_seq_hi(D) =:= Hi) andalso (grpctlsdir_seq_lo(D) >= (N band 4294967295)))).
+
+%% The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
+% local
+% -spec tls_dir_tx_full(grpctlsdir()) -> boolean().
+tls_dir_tx_full(D) ->
+    tls_dir_count_ge(D, al_wrap((acr_tls:acr_tls_record_limit(al_len(grpctlsdir_key(D)), nil) - 1))).
+
 %% Advance after exactly one successfully authenticated or transmitted record.
 % -spec tls_dir_next(grpctlsdir()) -> grpctlsdir().
 tls_dir_next(D) ->
@@ -110,7 +124,8 @@ tls_dir_nonce(D) ->
 % !caps: !io
 % -spec tls_record_write(integer(), grpctlsdir(), integer(), string(), integer()) -> boolean().
 tls_record_write(Fd, D, Typ, Body, Until) ->
-    case (not al_truthy(tls_dir_live(D))) of
+    case ((not al_truthy(tls_dir_live(D))) orelse
+        al_truthy(tls_dir_count_ge(D, acr_tls:acr_tls_record_limit(al_len(grpctlsdir_key(D)), nil)))) of
         true -> nil;
         false ->
             Key = grpctlsdir_key(D),
@@ -206,7 +221,8 @@ tls_inner(S, I) ->
 % !caps: !io
 % -spec tls_record_read(integer(), grpctlsdir(), string(), integer()) -> {{integer(), string()}, string()} | nil.
 tls_record_read(Fd, D, Raw, Until) ->
-    Buf = case al_truthy(tls_dir_live(D)) of
+    Buf = case (al_truthy(tls_dir_live(D)) andalso
+        (not al_truthy(tls_dir_count_ge(D, acr_tls:acr_tls_record_limit(al_len(grpctlsdir_key(D)), true))))) of
         true -> tls_fill(Fd, Raw, 5, Until);
         false -> nil
     end,
@@ -400,7 +416,8 @@ tls_write_owed(Fd, D, Until) ->
         D
     end.
 
-%% Chunk a transport write into TLS records, sharing the same deadline throughout.
+%% Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
+%% KeyUpdate before a key reaches its record budget.
 % local
 % !caps: (!io !actors)
 % -spec tls_write_data(integer(), grpctlsdir(), string(), integer(), integer()) -> grpctlsdir() | nil.
@@ -409,7 +426,11 @@ tls_write_data(Fd, D, Data, Off, Until) ->
         true -> D;
         false ->
             End = acr_grpc_codec:imin(al_len(Data), al_wrap((Off + 16384))),
-            Ready = tls_write_owed(Fd, D, Until),
+            Owed = tls_write_owed(Fd, D, Until),
+            Ready = case ((Owed =:= nil orelse Owed =:= []) orelse (not al_truthy(tls_dir_tx_full(Owed)))) of
+                true -> Owed;
+                false -> tls_write_update(Fd, Owed, nil, Until)
+            end,
             case ((not (Ready =:= nil orelse Ready =:= [])) andalso
                 al_truthy(tls_record_write(Fd, Ready, 23, al_sub(Data, Off, End), Until))) of
                 true -> tls_write_data(Fd, tls_dir_next(Ready), Data, End, Until);
@@ -588,6 +609,10 @@ tls_reader_loop(Fd, D, Buf, Raw, Client, Writer) ->
         end,
         case ((R =:= nil orelse R =:= []) orelse (al_len(al_at(R, 1)) =:= 0)) of
             true ->
+                case (R =:= nil orelse R =:= []) of
+                    true -> acr_net:acr_tcp_close(Fd);
+                    false -> nil
+                end,
                 grpc_send(
                     reply,
                     acr_h2:h2trreadres(
@@ -618,35 +643,86 @@ tls_reader_loop(Fd, D, Buf, Raw, Client, Writer) ->
         _ -> tls_reader_loop(Fd, D, Buf, Raw, Client, Writer)
     end.
 
-%% Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
-%% structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+%% Publish a transport only after both actors have started. Partial startup closes the owned socket and
+%% terminates the unpublished writer, which cannot have received a write request yet.
+% local
 % !caps: (!io !actors !try)
-% -spec tls_split(acr_tls:tlsconnection()) -> {acr_h2:h2transport(), pid()}.
+% -spec tls_start_split(integer(), grpctlsdir(), grpctlsdir(), string(), boolean()) -> a__p().
+tls_start_split(Fd, Out, In, Raw, Client) ->
+    Result_1 = begin
+        W = al_try(fun() -> spawn(fun() -> al_apply(fun() -> tls_writer_loop(Fd, Out, nil) end, nil) end) end),
+        case (not ((is_tuple(W) andalso element(1, W) =:= al_vec) andalso (al_at(W, 0) =:= ok))) of
+            true ->
+                acr_net:acr_tcp_close(Fd),
+                nil;
+            false ->
+                WCtl = al_at(W, 1),
+                WCmd = al_at(W, 1),
+                R = al_try(fun() -> spawn(fun() -> al_apply(fun() -> tls_reader_loop(Fd, In, "", Raw, Client, WCtl) end, nil) end) end),
+                case (not ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok))) of
+                    true ->
+                        acr_net:acr_tcp_close(Fd),
+                        acr_supervisor:exit_actor(WCmd, kill),
+                        nil;
+                    false -> al_cons(acr_h2:h2actortransport(al_at(R, 1), WCmd), WCtl)
+                end
+        end
+    end,
+    al_assert(al_truthy(pair('h2/h2transport', pid(grpctlsctl))), "ensures"),
+    Result_1.
+
+%% Split a handshaken connection into disjoint read/write state, consuming it through the one-shot
+%% acr-tls-handoff: afterwards neither conn nor any copy of it can read or write, and a second split of the same
+%% connection returns nil. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
+%% two Word64 structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
+% !caps: (!io !actors !try)
+% -spec tls_split(acr_tls:tlsconnection()) -> a__p().
 tls_split(Conn) ->
-    case Conn of
-        _ -> C = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2)),
-        S = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2)),
-        Out = case al_truthy(client) of
-            true -> C;
-            false -> S
-        end,
-        In = case al_truthy(client) of
-            true -> S;
-            false -> C
-        end,
-        Wp = spawn(fun() -> al_apply(fun() -> tls_writer_loop(fd, Out, nil) end, nil) end),
-        WCmd = Wp,
-        WCtl = Wp,
-        RCmd = spawn(fun() -> al_apply(fun() -> tls_reader_loop(fd, In, "", "", client, WCtl) end, nil) end),
-        al_cons(acr_h2:h2actortransport(RCmd, WCmd), WCtl);
-        _ -> nil
-    end.
+    Result_1 = begin
+        Owned = acr_tls:acr_tls_handoff(Conn),
+        case (Owned =:= nil orelse Owned =:= []) of
+            true -> nil;
+            false ->
+                case Owned of
+                    _ -> C = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2)),
+                    S = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2)),
+                    Raw = acr_tls:acr_tls_read_ahead(Owned),
+                    Out = case al_truthy(client) of
+                        true -> C;
+                        false -> S
+                    end,
+                    In = case al_truthy(client) of
+                        true -> S;
+                        false -> C
+                    end,
+                    Ready = case al_truthy(acr_tls:acr_tls_update_owed(Owned)) of
+                        true -> tls_write_update(fd, Out, nil, tls_until(1500));
+                        false -> Out
+                    end,
+                    case (Ready =:= nil orelse Ready =:= []) of
+                        true ->
+                            acr_net:acr_tcp_close(fd),
+                            nil;
+                        false -> tls_start_split(fd, Ready, In, Raw, client)
+                    end;
+                    _ -> nil
+                end
+        end
+    end,
+    al_assert(al_truthy(pair('h2/h2transport', pid(grpctlsctl))), "ensures"),
+    Result_1.
 
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_assert(Cond, Kind) ->
+    case al_truthy(Cond) of
+        true -> ok;
+        false -> erlang:error({contract_failed, Kind})
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

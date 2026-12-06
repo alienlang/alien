@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 60 effectful]
+# [Alien pure view (python) | 113 fns, 0 structs | 62 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,7 +40,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_net
 
-# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns
+# export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-net-sendfile, acr-net-sendfile-with-head, acr-net-sendfile-status, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-net-splice, acr-net-uring-probe, acr-net-uring-shards, acr-tcp-listen-opt, acr-tcp-accept-opt, acr-tcp-connect-opt, acr-tcp-read-opt, acr-tcp-write-opt, acr-tcp-listen-reuseport, acr-tcp-listen-reuseport-opt, acr-tcp6-listen-opt, acr-tcp6-connect-opt, acr-tcp6-listen-reuseport, acr-tcp6-listen-reuseport-opt, acr-udp-bind-opt, acr-udp-send-to-opt, acr-udp-recv-from-opt, udp-recv-batch, udp-send-batch, acr-dns-query-server, acr-dns-resolve, acr-monotonic-ns, acr-tcp-owner-cas
 
 # Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
 type AcrNet__FdPort = tuple[int, int]
@@ -125,6 +125,12 @@ def acr_net____acr_rt_tcp_sendfile(fd: int, spec: AcrNet__XferSpec, timeout_ms: 
 # !caps: !io
 def acr_net____acr_rt_tcp_close(fd: int) -> bool:
     return acr_net__acr_net_hook_if(None, al_bool((fd >= 0)))
+
+# Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
+# local
+# !caps: !io
+def acr_net____acr_rt_tcp_owner_cas(fd: int, lane: int, expect: int, new: int) -> bool:
+    return acr_net__acr_net_hook_cond((al_bool((fd < -1)) and (al_bool(al_num_eq(lane, 9)) and al_bool(al_num_eq(expect, new)))), True, None)
 
 # Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
 # local
@@ -340,6 +346,12 @@ def acr_net__acr_tcp_read[R](fd: int, max_bytes: int, timeout_ms: int) -> R:
 # !caps: !io
 def acr_net__acr_tcp_write[R](fd: int, data: str, timeout_ms: int) -> R:
     return acr_net__acr_net_compat(acr_net____acr_rt_tcp_write(fd, data, timeout_ms))
+
+# Atomically claim, split or retire the socket epoch. Lane 0 is the original owner; lanes 1 (TX) and 2 (RX)
+# are reserved for owners after a duplex handoff. Stale or invalid transitions return nil.
+# !caps: !io
+def acr_net__acr_tcp_owner_cas(fd: int, lane: int, expect: int, new: int) -> bool:
+    return acr_net____acr_rt_tcp_owner_cas(fd, lane, expect, new)
 
 # Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 # !caps: !io
