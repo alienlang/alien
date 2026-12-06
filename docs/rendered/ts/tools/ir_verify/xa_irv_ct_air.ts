@@ -355,7 +355,7 @@ export function xctAddsub(a: unknown, b: unknown, subP: boolean): unknown {
   const m = xctLomask(n);
   const r = ((al_truthy(subP) ? al_wrap((xctKo(a) - xctKo(b))) : al_wrap((xctKo(a) + xctKo(b)))) & m);
   const so = (((!(xctSo(a) === null)) && al_truthy(xctKnownP(b))) ? (al_truthy(subP) ? al_wrap((xctSo(a) - xctKo(b))) : al_wrap((xctSo(a) + xctKo(b)))) : (((!al_truthy(subP)) && (!(xctSo(b) === null)) && al_truthy(xctKnownP(a))) ? al_wrap((xctSo(b) + xctKo(a))) : null));
-  const rs = xctRsUnion(xctRs(a), (al_truthy(subP) ? null : xctRs(b)));
+  const rs = xctRsUnion(xctRs(a), xctRs(b));
   const rs2 = (((so === null) && ((!(xctSo(a) === null)) || (!(xctSo(b) === null)))) ? xctRsAddUnk(rs) : rs);
   return xctWithPo((
     (al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b)))
@@ -369,10 +369,11 @@ export function xctMul(a: unknown, b: unknown): unknown {
   const za = xctTz(a, 0n);
   const zb = xctTz(b, 0n);
   const z = ((al_wrap((za + zb)) > 16n) ? 16n : al_wrap((za + zb)));
+  const rs = xctRsUnion(xctRs(a), xctRs(b));
   if ((al_truthy(xctKnownP(a)) && al_truthy(xctKnownP(b)))) {
-    return xctConst((xctKo(a) * xctKo(b)));
+    return xctWithRs(xctConst((xctKo(a) * xctKo(b))), rs, null);
   } else {
-    return xctMk(al_or(xctS(a), () => xctS(b)), xctLomask(z), 0n, null, null, null, null);
+    return xctMk(al_or(xctS(a), () => xctS(b)), xctLomask(z), 0n, null, null, rs, null);
   }
 }
 
@@ -392,9 +393,9 @@ export function xctShlK(a: unknown, k: bigint): unknown {
   if ((k <= 0n)) {
     return a;
   } else if ((k >= 16n)) {
-    return xctMk(xctS(a), 65535n, 0n, null, null, null, null);
+    return xctMk(xctS(a), 65535n, 0n, null, null, xctRs(a), null);
   } else {
-    return xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, null, null, null);
+    return xctMk(xctS(a), ((al_wrap((xctKz(a) << (k & 63n))) | xctLomask(k)) & 65535n), (al_wrap((xctKo(a) << (k & 63n))) & 65535n), null, null, xctRs(a), null);
   }
 }
 
@@ -404,46 +405,55 @@ export function xctShrK(a: unknown, k: bigint, arithP: boolean): unknown {
     (al_truthy(arithP) ? al_bool((k >= 3n)) : null),
     () => ((k >= 4n) ? true : al_or(xctHz(a), () => (al_truthy(arithP) ? xctFx(a) : null)))
   );
+  const rs = xctRs(a);
   if ((k <= 0n)) {
     return a;
   } else if (((k >= 16n) && al_truthy(xctHz(a)))) {
-    return xctConst(0n);
+    return xctWithRs(xctConst(0n), rs, null);
   } else if ((k >= 16n)) {
-    return xctMk(xctS(a), 0n, 0n, null, fx, null, null);
+    return xctMk(xctS(a), 0n, 0n, null, fx, rs, null);
   } else if (al_truthy(xctHz(a))) {
-    return xctMk(xctS(a), ((xctKz(a) >> (k & 63n)) | (65535n ^ (65535n >> (k & 63n)))), (xctKo(a) >> (k & 63n)), true, true, null, null);
+    return xctMk(xctS(a), ((xctKz(a) >> (k & 63n)) | (65535n ^ (65535n >> (k & 63n)))), (xctKo(a) >> (k & 63n)), true, true, rs, null);
   } else if ((al_truthy(arithP) || (!al_truthy(xctNn(a))))) {
-    return xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, null, null);
+    return xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null);
   } else {
-    return xctWithNn(xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, null, null));
+    return xctWithNn(xctMk(xctS(a), (xctKz(a) >> (k & 63n)), (xctKo(a) >> (k & 63n)), null, fx, rs, null));
   }
 }
 
 /** Bitwise not. */
 export function xctNot(a: unknown): unknown {
-  return xctMk(xctS(a), xctKo(a), xctKz(a), null, xctFx(a), null, null);
+  return xctMk(xctS(a), xctKo(a), xctKz(a), null, xctFx(a), xctRs(a), null);
 }
 
 /** A data-dependent scalar result of the given operands with no known bits. */
 export function xctData(avs: readonly unknown[]): unknown {
+  const rs = xavListFold(
+    ((acc, v) => {
+      return xctRsUnion(acc, xctRs(v));
+    }),
+    null,
+    avs
+  );
   return xctMk(xavListAnyP(
     ((v: any): boolean => {
       return al_bool((!(xctS(v) === null)));
     }),
     avs
-  ), 0n, 0n, null, null, null, null);
+  ), 0n, 0n, null, null, rs, null);
 }
 
 /** Zero-extension from a width in bits (8, 16 or 32; 1 for booleans). */
 export function xctZext(a: unknown, w: bigint): unknown {
+  const rs = xctRs(a);
   if ((w <= 1n)) {
-    return xctMk(xctS(a), (xctKz(a) | 65534n), (xctKo(a) & 1n), true, true, null, null);
+    return xctMk(xctS(a), (xctKz(a) | 65534n), (xctKo(a) & 1n), true, true, rs, null);
   } else if ((w <= 8n)) {
-    return xctMk(xctS(a), (xctKz(a) | 65280n), (xctKo(a) & 255n), true, true, null, null);
+    return xctMk(xctS(a), (xctKz(a) | 65280n), (xctKo(a) & 255n), true, true, rs, null);
   } else if ((w <= 16n)) {
-    return xctMk(xctS(a), xctKz(a), xctKo(a), true, true, null, null);
+    return xctMk(xctS(a), xctKz(a), xctKo(a), true, true, rs, null);
   } else if ((w <= 32n)) {
-    return xctWithNn(xctMk(xctS(a), xctKz(a), xctKo(a), null, true, null, null));
+    return xctWithNn(xctMk(xctS(a), xctKz(a), xctKo(a), null, true, rs, null));
   } else {
     return a;
   }

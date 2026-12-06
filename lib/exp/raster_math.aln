@@ -54,6 +54,26 @@
   (def f64-max ((a f64) (b f64)) -> f64
     (if (f64> a b) a b))
 
+  ;; Private raw-f64 twins of f64-finite?, f64-le, f64-ge and f64-abs for this module's hot paths (closed-world
+  ;; helpers take and return unboxed f64; the exported versions box at every cross-module call).
+  (def- fin? ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; Private twin of f64-le.
+  (def- fle ((a f64) (b f64)) -> bool
+    (or (f64< a b) (f64= a b)))
+
+  ;; Private twin of f64-ge.
+  (def- fge ((a f64) (b f64)) -> bool
+    (or (f64> a b) (f64= a b)))
+
+  ;; Private twin of f64-abs.
+  (def- fabs ((x f64)) -> f64
+    (cond
+      ((f64< x 0.0) (f64- 0.0 x))
+      ((f64> x 0.0) x)
+      (t 0.0)))
+
   ;; Clamps x into [lo, hi]; NaN maps to lo.
   (def f64-clamp ((x f64) (lo f64) (hi f64)) -> f64
     (cond
@@ -124,20 +144,19 @@
 
   ;; Evaluates sin(r) on |r| <= pi/4 via degree-15 Horner polynomial.
   (def- sin-poly ((r f64)) -> f64
-    (let ((r2 (f64* r r)))
-      (->> (f64+ 1.6059043836821613e-10 (f64* r2 -7.647163731819816e-13))
-        (f64* r2)
-        (f64+ -2.505210838544172e-8)
-        (f64* r2)
-        (f64+ 2.755731922398589e-6)
-        (f64* r2)
-        (f64+ -1.984126984126984e-4)
-        (f64* r2)
-        (f64+ 8.333333333333333e-3)
-        (f64* r2)
-        (f64+ -0.16666666666666666)
-        (f64* (f64* r r2))
-        (f64+ r))))
+    (let* ((r2 (f64* r r))
+           (p (->> (f64+ 1.6059043836821613e-10 (f64* r2 -7.647163731819816e-13))
+                (f64* r2)
+                (f64+ -2.505210838544172e-8)
+                (f64* r2)
+                (f64+ 2.755731922398589e-6)
+                (f64* r2)
+                (f64+ -1.984126984126984e-4)
+                (f64* r2)
+                (f64+ 8.333333333333333e-3)
+                (f64* r2)
+                (f64+ -0.16666666666666666))))
+      (f64+ r (f64* (f64* r (f64* r r)) p))))
 
   ;; Evaluates cos(r) on |r| <= pi/4 via degree-14 Horner polynomial.
   (def- cos-poly ((r f64)) -> f64
@@ -156,44 +175,66 @@
         (f64* r2)
         (f64+ 1.0))))
 
-  ;; Reduces finite x modulo pi/2 into quadrant q in 0..3 and residual r in [-pi/4, pi/4].
-  (def- trig-reduce ((x f64)) -> (values i64 f64)
-    (let* ((ax (f64-abs x))
-           (xr (cond
-                 ((f64-ge ax 4503599627370496.0) 0.0)
-                 ((f64> ax 1.0e8)
-                  (let ((n (f64-floor (f64* x 0.15915494309189535))))
-                    (f64- x (f64* n 6.283185307179586))))
-                 (t x)))
-           (kf (f64* xr 0.6366197723675814))
-           (k (safe-round-i64 kf -1000000000 1000000000))
-           (fk (f64 k))
-           (r1 (f64- xr (f64* fk 1.5707963109016418)))
-           (r2 (f64- r1 (f64* fk 1.5893254712295857e-8)))
-           (r (f64- r2 (f64* fk 6.123233932053594e-17))))
-      (values (fxand k 3) r)))
+  ;; Argument of the quadrant split of a finite x: x itself, x reduced modulo 2*pi beyond 1e8, or 0.0 at 2^52 and
+  ;; above (whole periods only).
+  (def- trig-xr ((x f64)) -> f64
+    (cond
+      ((fge (fabs x) 4503599627370496.0) 0.0)
+      ((f64> (fabs x) 1.0e8)
+       (f64- x (f64* (f64-floor (f64* x 0.15915494309189535)) 6.283185307179586)))
+      (t x)))
 
-  ;; Pure f64 sine; returns 0.0 on non-finite input.
+  ;; Quadrant index k = round(xr * 2 / pi) of trig-xr's result, clamped like safe-round-i64 into +/-1e9.
+  (def- trig-k ((kf f64)) -> i64
+    (if (f64< kf 0.0)
+      (trig-trunc (f64- kf 0.5))
+      (trig-trunc (f64+ kf 0.5))))
+
+  ;; safe-trunc-i64 of x into [-1e9, 1e9].
+  (def- trig-trunc ((x f64)) -> i64
+    (cond
+      ((not (fin? x)) (if (f64> x 0.0) 1000000000 -1000000000))
+      ((fle x -1000000000.0) -1000000000)
+      ((fge x 1000000000.0) 1000000000)
+      (t (let ((v (f64->int (f64* x 1.0))))
+           (cond ((fx< v -1000000000) -1000000000) ((fx> v 1000000000) 1000000000) (t v))))))
+
+  ;; Residual r = xr - k * pi/2 in [-pi/4, pi/4] (three-part Cody-Waite constant, fk = (f64 k)).
+  (def- trig-r ((xr f64) (fk f64)) -> f64
+    (f64- (f64- (f64- xr (f64* fk 1.5707963109016418)) (f64* fk 1.5893254712295857e-8))
+          (f64* fk 6.123233932053594e-17)))
+
+  ;; Private raw sine of finite x (see f64-sin).
+  (def- fsin ((x f64)) -> f64
+    (let* ((xr (trig-xr x))
+           (k (trig-k (f64* xr 0.6366197723675814)))
+           (q (fxand k 3))
+           (r (trig-r xr (f64 k))))
+      (cond
+        ((fx= q 0) (sin-poly r))
+        ((fx= q 1) (cos-poly r))
+        ((fx= q 2) (f64- 0.0 (sin-poly r)))
+        (t (f64- 0.0 (cos-poly r))))))
+
+  ;; Private raw cosine of finite x (see f64-cos).
+  (def- fcos ((x f64)) -> f64
+    (let* ((xr (trig-xr x))
+           (k (trig-k (f64* xr 0.6366197723675814)))
+           (q (fxand k 3))
+           (r (trig-r xr (f64 k))))
+      (cond
+        ((fx= q 0) (cos-poly r))
+        ((fx= q 1) (f64- 0.0 (sin-poly r)))
+        ((fx= q 2) (f64- 0.0 (cos-poly r)))
+        (t (sin-poly r)))))
+
+  ;; Pure f64 sine; returns 0.0 on non-finite input (the exact * 1.0 lets the private chain return raw f64).
   (def f64-sin ((x f64)) -> f64
-    (if (not (f64-finite? x))
-      0.0
-      (bind (q r) (trig-reduce x)
-        (cond
-          ((fx= q 0) (sin-poly r))
-          ((fx= q 1) (cos-poly r))
-          ((fx= q 2) (f64- 0.0 (sin-poly r)))
-          (t (f64- 0.0 (cos-poly r)))))))
+    (if (not (fin? x)) 0.0 (f64* (fsin x) 1.0)))
 
   ;; Pure f64 cosine; returns 1.0 on non-finite input.
   (def f64-cos ((x f64)) -> f64
-    (if (not (f64-finite? x))
-      1.0
-      (bind (q r) (trig-reduce x)
-        (cond
-          ((fx= q 0) (cos-poly r))
-          ((fx= q 1) (f64- 0.0 (sin-poly r)))
-          ((fx= q 2) (f64- 0.0 (cos-poly r)))
-          (t (sin-poly r))))))
+    (if (not (fin? x)) 1.0 (f64* (fcos x) 1.0)))
 
   ;; Pure f64 tangent; returns 0.0 when cos(x) is near zero or input is non-finite.
   (def f64-tan ((x f64)) -> f64
@@ -202,20 +243,19 @@
 
   ;; Evaluates atan(z) for |z| <= 0.268 via degree-13 alternating Taylor polynomial (< 1e-14 error).
   (def- atan-core ((z f64)) -> f64
-    (let ((z2 (f64* z z)))
-      (->> (f64+ 0.07692307692307693 (f64* z2 -0.06666666666666667))
-        (f64* z2)
-        (f64+ -0.09090909090909091)
-        (f64* z2)
-        (f64+ 0.1111111111111111)
-        (f64* z2)
-        (f64+ -0.14285714285714285)
-        (f64* z2)
-        (f64+ 0.2)
-        (f64* z2)
-        (f64+ -0.3333333333333333)
-        (f64* (f64* z z2))
-        (f64+ z))))
+    (let* ((z2 (f64* z z))
+           (p (->> (f64+ 0.07692307692307693 (f64* z2 -0.06666666666666667))
+                (f64* z2)
+                (f64+ -0.09090909090909091)
+                (f64* z2)
+                (f64+ 0.1111111111111111)
+                (f64* z2)
+                (f64+ -0.14285714285714285)
+                (f64* z2)
+                (f64+ 0.2)
+                (f64* z2)
+                (f64+ -0.3333333333333333))))
+      (f64+ z (f64* (f64* z (f64* z z)) p))))
 
   ;; Evaluates atan(x) for x >= 0 via reciprocal and pi/6 range reduction.
   (def- atan-pos ((x f64)) -> f64
@@ -227,23 +267,28 @@
                               (f64+ 1.7320508075688772 x)))))
       (t (atan-core x))))
 
-  ;; Pure f64 arctangent in (-pi/2, pi/2); returns 0.0 on NaN.
-  (def f64-atan ((x f64)) -> f64
+  ;; Private twin of f64-atan.
+  (def- fatan ((x f64)) -> f64
     (cond
-      ((not (f64-finite? x))
+      ((not (fin? x))
        (cond ((f64> x 0.0) 1.5707963267948966) ((f64< x 0.0) -1.5707963267948966) (t 0.0)))
       ((f64< x 0.0) (f64- 0.0 (atan-pos (f64- 0.0 x))))
       (t (atan-pos x))))
 
+  ;; Pure f64 arctangent in (-pi/2, pi/2); returns 0.0 on NaN (the exact * 1.0 keeps the private chain's raw
+  ;; returns: a boxed exported caller may not tail-call it).
+  (def f64-atan ((x f64)) -> f64
+    (f64* (fatan x) 1.0))
+
   ;; Pure f64 four-quadrant atan2(y, x) in [-pi, pi]; returns 0.0 for (0, 0) or non-finite inputs.
   (def f64-atan2 ((y f64) (x f64)) -> f64
     (cond
-      ((or (not (f64-finite? x)) (not (f64-finite? y))) 0.0)
-      ((f64> x 0.0) (f64-atan (f64/ y x)))
+      ((or (not (fin? x)) (not (fin? y))) 0.0)
+      ((f64> x 0.0) (f64* (fatan (f64/ y x)) 1.0))
       ((f64< x 0.0)
-       (if (f64-ge y 0.0)
-         (f64+ (f64-atan (f64/ y x)) 3.141592653589793)
-         (f64- (f64-atan (f64/ y x)) 3.141592653589793)))
+       (if (fge y 0.0)
+         (f64+ (fatan (f64/ y x)) 3.141592653589793)
+         (f64- (fatan (f64/ y x)) 3.141592653589793)))
       ((f64> y 0.0) 1.5707963267948966)
       ((f64< y 0.0) -1.5707963267948966)
       (t 0.0)))
@@ -255,13 +300,13 @@
 
   ;; Overflow-safe Euclidean norm sqrt(dx^2 + dy^2).
   (def f64-hypot ((dx f64) (dy f64)) -> f64
-    (let ((ax (f64-abs dx))
-          (ay (f64-abs dy)))
+    (let ((ax (fabs dx))
+          (ay (fabs dy)))
       (cond
-        ((or (not (f64-finite? ax)) (not (f64-finite? ay))) 0.0)
+        ((or (not (fin? ax)) (not (fin? ay))) 0.0)
         ((f64= ax 0.0) ay)
         ((f64= ay 0.0) ax)
-        ((f64-ge ax ay)
+        ((fge ax ay)
          (let ((r (f64/ ay ax))) (f64* ax (f64sqrt (f64+ 1.0 (f64* r r))))))
         (t (let ((r (f64/ ax ay))) (f64* ay (f64sqrt (f64+ 1.0 (f64* r r)))))))))
 

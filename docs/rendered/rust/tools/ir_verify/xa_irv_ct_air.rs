@@ -338,7 +338,7 @@ pub fn xct_addsub(a: Val, b: Val, sub_p: bool) -> Val {
     } else {
         al_wrap((xct_so(a) + xct_ko(b)))
     } } else { (if ((!al_truthy(&(sub_p))) && (!xct_so(b).is_none()) && al_truthy(&(xct_known_p(a)))) { al_wrap((xct_so(b) + xct_ko(a))) } else { None }) });
-    let rs = xct_rs_union(xct_rs(a), (if al_truthy(&(sub_p)) { None } else { xct_rs(b) }));
+    let rs = xct_rs_union(xct_rs(a), xct_rs(b));
     let rs2 = if (so.is_none() && ((!xct_so(a).is_none()) || (!xct_so(b).is_none()))) {
         xct_rs_add_unk(rs)
     } else {
@@ -356,10 +356,11 @@ pub fn xct_mul(a: Val, b: Val) -> Val {
     let za = xct_tz(a, 0);
     let zb = xct_tz(b, 0);
     let z = (if (al_wrap((za + zb)) > 16) { 16 } else { al_wrap((za + zb)) });
+    let rs = xct_rs_union(xct_rs(a), xct_rs(b));
     if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) {
-        xct_const((xct_ko(a) * xct_ko(b)))
+        xct_with_rs(xct_const((xct_ko(a) * xct_ko(b))), rs, None)
     } else {
-        xct_mk(al_or(xct_s(a), || xct_s(b)), xct_lomask(z), 0, None, None, None, None)
+        xct_mk(al_or(xct_s(a), || xct_s(b)), xct_lomask(z), 0, None, None, rs, None)
     }
 }
 
@@ -379,9 +380,9 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
     if (k <= 0) {
         a
     } else if (k >= 16) {
-        xct_mk(xct_s(a), 65535, 0, None, None, None, None)
+        xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
     } else {
-        xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, None, None, None)
+        xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, None, xct_rs(a), None)
     }
 }
 
@@ -395,46 +396,55 @@ pub fn xct_shr_k(a: Val, k: i64, arith_p: bool) -> Val {
             al_or(xct_hz(a), || (if al_truthy(&(arith_p)) { xct_fx(a) } else { None }))
         }
     );
+    let rs = xct_rs(a);
     if (k <= 0) {
         a
     } else if ((k >= 16) && al_truthy(&(xct_hz(a)))) {
-        xct_const(0)
+        xct_with_rs(xct_const(0), rs, None)
     } else if (k >= 16) {
-        xct_mk(xct_s(a), 0, 0, None, fx, None, None)
+        xct_mk(xct_s(a), 0, 0, None, fx, rs, None)
     } else if al_truthy(&(xct_hz(a))) {
-        xct_mk(xct_s(a), ((xct_kz(a) >> (k & 63)) | (65535 ^ (65535 >> (k & 63)))), (xct_ko(a) >> (k & 63)), true, true, None, None)
+        xct_mk(xct_s(a), ((xct_kz(a) >> (k & 63)) | (65535 ^ (65535 >> (k & 63)))), (xct_ko(a) >> (k & 63)), true, true, rs, None)
     } else if (al_truthy(&(arith_p)) || (!al_truthy(&(xct_nn(a))))) {
-        xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, None, None)
+        xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None)
     } else {
-        xct_with_nn(xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, None, None))
+        xct_with_nn(xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None))
     }
 }
 
 /// Bitwise not.
 pub fn xct_not(a: Val) -> Val {
-    xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), None, None)
+    xct_mk(xct_s(a), xct_ko(a), xct_kz(a), None, xct_fx(a), xct_rs(a), None)
 }
 
 /// A data-dependent scalar result of the given operands with no known bits.
 pub fn xct_data(avs: Vec<Val>) -> Val {
+    let rs = xav_list_fold(
+        (|acc, v| {
+            xct_rs_union(acc, xct_rs(v))
+        }),
+        None,
+        avs
+    );
     xct_mk(xav_list_any_p(
         (|v| -> bool {
             (!xct_s(v).is_none())
         }),
         avs
-    ), 0, 0, None, None, None, None)
+    ), 0, 0, None, None, rs, None)
 }
 
 /// Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 pub fn xct_zext(a: Val, w: i64) -> Val {
+    let rs = xct_rs(a);
     if (w <= 1) {
-        xct_mk(xct_s(a), (xct_kz(a) | 65534), (xct_ko(a) & 1), true, true, None, None)
+        xct_mk(xct_s(a), (xct_kz(a) | 65534), (xct_ko(a) & 1), true, true, rs, None)
     } else if (w <= 8) {
-        xct_mk(xct_s(a), (xct_kz(a) | 65280), (xct_ko(a) & 255), true, true, None, None)
+        xct_mk(xct_s(a), (xct_kz(a) | 65280), (xct_ko(a) & 255), true, true, rs, None)
     } else if (w <= 16) {
-        xct_mk(xct_s(a), xct_kz(a), xct_ko(a), true, true, None, None)
+        xct_mk(xct_s(a), xct_kz(a), xct_ko(a), true, true, rs, None)
     } else if (w <= 32) {
-        xct_with_nn(xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, true, None, None))
+        xct_with_nn(xct_mk(xct_s(a), xct_kz(a), xct_ko(a), None, true, rs, None))
     } else {
         a
     }

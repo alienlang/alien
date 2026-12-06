@@ -502,7 +502,7 @@ func xctAddsub(a any, b any, subP bool) any {
 			return nil
 		}
 	}()
-	rs := xctRsUnion(xctRs(a), func() any { if alTruthy(subP) { return nil }; return xctRs(b) }())
+	rs := xctRsUnion(xctRs(a), xctRs(b))
 	rs2 := func() any { if ((so == nil) && ((!(xctSo(a) == nil)) || (!(xctSo(b) == nil)))) { return xctRsAddUnk(rs) }; return rs }()
 	return xctWithPo(
 		func() any {
@@ -525,10 +525,11 @@ func xctMul(a any, b any) any {
 	za := xctTz(a, 0)
 	zb := xctTz(b, 0)
 	z := func() any { if (alWrap((za + zb)) > 16) { return 16 }; return alWrap((za + zb)) }()
+	rs := xctRsUnion(xctRs(a), xctRs(b))
 	if (alTruthy(xctKnownP(a)) && alTruthy(xctKnownP(b))) {
-		return xctConst((xctKo(a) * xctKo(b)))
+		return xctWithRs(xctConst((xctKo(a) * xctKo(b))), rs, nil)
 	} else {
-		return xctMk(alOr(xctS(a), func() any { return xctS(b) }), xctLomask(z), 0, nil, nil, nil, nil)
+		return xctMk(alOr(xctS(a), func() any { return xctS(b) }), xctLomask(z), 0, nil, nil, rs, nil)
 	}
 }
 
@@ -548,7 +549,7 @@ func xctShlK(a any, k int64) any {
 	if (k <= 0) {
 		return a
 	} else if (k >= 16) {
-		return xctMk(xctS(a), 65535, 0, nil, nil, nil, nil)
+		return xctMk(xctS(a), 65535, 0, nil, nil, xctRs(a), nil)
 	} else {
 		return xctMk(
 			xctS(a),
@@ -556,7 +557,7 @@ func xctShlK(a any, k int64) any {
 			(alWrap(alShl(xctKo(a), k)) & 65535),
 			nil,
 			nil,
-			nil,
+			xctRs(a),
 			nil,
 		)
 	}
@@ -575,12 +576,13 @@ func xctShrK(a any, k int64, arithP bool) any {
 			)
 		},
 	)
+	rs := xctRs(a)
 	if (k <= 0) {
 		return a
 	} else if ((k >= 16) && alTruthy(xctHz(a))) {
-		return xctConst(0)
+		return xctWithRs(xctConst(0), rs, nil)
 	} else if (k >= 16) {
-		return xctMk(xctS(a), 0, 0, nil, fx, nil, nil)
+		return xctMk(xctS(a), 0, 0, nil, fx, rs, nil)
 	} else if alTruthy(xctHz(a)) {
 		return xctMk(
 			xctS(a),
@@ -588,23 +590,30 @@ func xctShrK(a any, k int64, arithP bool) any {
 			alShr(xctKo(a), k),
 			true,
 			true,
-			nil,
+			rs,
 			nil,
 		)
 	} else if (alTruthy(arithP) || (!alTruthy(xctNn(a)))) {
-		return xctMk(xctS(a), alShr(xctKz(a), k), alShr(xctKo(a), k), nil, fx, nil, nil)
+		return xctMk(xctS(a), alShr(xctKz(a), k), alShr(xctKo(a), k), nil, fx, rs, nil)
 	} else {
-		return xctWithNn(xctMk(xctS(a), alShr(xctKz(a), k), alShr(xctKo(a), k), nil, fx, nil, nil))
+		return xctWithNn(xctMk(xctS(a), alShr(xctKz(a), k), alShr(xctKo(a), k), nil, fx, rs, nil))
 	}
 }
 
 // Bitwise not.
 func xctNot(a any) any {
-	return xctMk(xctS(a), xctKo(a), xctKz(a), nil, xctFx(a), nil, nil)
+	return xctMk(xctS(a), xctKo(a), xctKz(a), nil, xctFx(a), xctRs(a), nil)
 }
 
 // A data-dependent scalar result of the given operands with no known bits.
 func xctData(avs []any) any {
+	rs := xavListFold(
+		func(acc any, v any) any {
+			return xctRsUnion(acc, xctRs(v))
+		},
+		nil,
+		avs,
+	)
 	return xctMk(
 		xavListAnyP(
 			func(v any) bool {
@@ -616,21 +625,22 @@ func xctData(avs []any) any {
 		0,
 		nil,
 		nil,
-		nil,
+		rs,
 		nil,
 	)
 }
 
 // Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 func xctZext(a any, w int64) any {
+	rs := xctRs(a)
 	if (w <= 1) {
-		return xctMk(xctS(a), (xctKz(a) | 65534), (xctKo(a) & 1), true, true, nil, nil)
+		return xctMk(xctS(a), (xctKz(a) | 65534), (xctKo(a) & 1), true, true, rs, nil)
 	} else if (w <= 8) {
-		return xctMk(xctS(a), (xctKz(a) | 65280), (xctKo(a) & 255), true, true, nil, nil)
+		return xctMk(xctS(a), (xctKz(a) | 65280), (xctKo(a) & 255), true, true, rs, nil)
 	} else if (w <= 16) {
-		return xctMk(xctS(a), xctKz(a), xctKo(a), true, true, nil, nil)
+		return xctMk(xctS(a), xctKz(a), xctKo(a), true, true, rs, nil)
 	} else if (w <= 32) {
-		return xctWithNn(xctMk(xctS(a), xctKz(a), xctKo(a), nil, true, nil, nil))
+		return xctWithNn(xctMk(xctS(a), xctKz(a), xctKo(a), nil, true, rs, nil))
 	} else {
 		return a
 	}
