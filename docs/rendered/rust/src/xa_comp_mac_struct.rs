@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -834,6 +834,34 @@ pub fn xa_cc_copy_tag_p(tag: Val) -> Val {
     (pairp(tag) && (al_eq(head(tag), sym("cc-copy")) && (pairp(tail(tag)) && symbolp(nth(1, tag)))))
 }
 
+/// Recognizes a contract wrapper's shared read `(__xa_uniq nil <param> cc-borrow)` of a `!T` parameter
+/// (xa-cc-copy-bind, xa-cc-shared-binds). A `!T` cast of it is a non-copying rebind of the very object an `ensures`
+/// reads after the body, so neither the type-annotation strip nor AIR lowering lets that rebind update it in place.
+pub fn xa_cc_borrow_read_p(e: Val) -> Val {
+    (
+        pairp(e) &&
+        (
+            al_eq(head(e), sym("__xa_uniq")) &&
+            (
+                pairp(tail(e)) &&
+                (
+                    (nth(1, e)).is_none() &&
+                    (
+                        pairp(tail(tail(e))) &&
+                        (
+                            symbolp(nth(2, e)) &&
+                            (
+                                pairp(tail(tail(tail(e)))) &&
+                                (al_eq(nth(3, e), sym("cc-borrow")) && tail(tail(tail(tail(e)))).is_none())
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Tests whether parameter name `s` is already in a small provenance list `xs`.
 pub fn xa_cc_str_mem_p(s: Val, xs: Val) -> Val {
     if xs.is_none() {
@@ -974,7 +1002,8 @@ pub fn xa_cc_mut_eval_or(args: Val, env: Val, acc: Val, mut_: Val, kstk: Val, st
     }
 }
 
-/// Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated.
+/// Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated. The updated
+/// container of an in-place SIMD/beam builtin (xa-uq-ro-upd-idx) counts as mutated like a `put`/`*-set` target.
 pub fn xa_cc_mut_finish_call(hn: Val, pvals: Val, env: Val, mut_: Val, kstk: Val, state: Val) -> Val {
     let is_bi = xa_bi_alias_p(hn);
     let bhn = (if al_truthy(&(is_bi)) { xa_bi_name(hn) } else { hn });
@@ -1001,7 +1030,9 @@ pub fn xa_cc_mut_finish_call(hn: Val, pvals: Val, env: Val, mut_: Val, kstk: Val
             let mut1 = xa_cc_mut_mark_call(pvals, pu, mut_);
             xa_cc_mut_cont(None, mut1, kstk, state)
         } else {
-            let tidx = xa_uq_upd_target_idx(bhn, xa_list_len(pvals));
+            let argc = xa_list_len(pvals);
+            let tidx0 = xa_uq_upd_target_idx(bhn, argc);
+            let tidx = (if (tidx0 >= 0) { tidx0 } else { xa_uq_ro_upd_idx(bhn, argc) });
             if (tidx >= 0) {
                 let tp = nth(tidx, pvals);
                 xa_cc_mut_cont(tp, xa_cc_mut_mark(tp, mut_), kstk, state)

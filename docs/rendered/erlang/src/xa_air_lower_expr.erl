@@ -59,7 +59,10 @@ xa_air_l_eval_call_literal(Expr, Hd, Hn, Argc, C0, Args, Env, FnSigs, InTail, Wa
                 false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_uniq")) of
                     true -> case (Argc < 2) of
                         true -> xa_air_l_cont([err, "air-lower: malformed __xa_uniq"], Kstk, St);
-                        false -> case (al_truthy(InTail) orelse (not (WantMv =:= 1)) orelse (not is_list(al_car(Args)))) of
+                        false -> case (al_truthy(InTail) orelse
+                            (not (WantMv =:= 1)) orelse
+                            (not is_list(al_car(Args))) orelse
+                            al_truthy(xa_cc_borrow_read_p(al_nth(1, Args)))) of
                             true -> xa_air_l_eval(al_nth(1, Args), Env, InTail, WantMv, Kstk, St);
                             false -> xa_air_l_eval(al_nth(1, Args), Env, nil, 1, al_cons(['uniq-mark', al_car(Args)], Kstk), St)
                         end
@@ -1007,47 +1010,11 @@ xa_air_l_uniq_upd_idx(Bn, Argc) ->
     end.
 
 %% Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
-%% fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
+%% fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
+%% `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
+%% `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
 xa_air_l_uniq_expr_base(E, Env, St) ->
-    case is_atom(E) of
-        true -> xa_air_l_uniq_sym_base(E, Env, St);
-        false -> case (not ((is_list(E) andalso E =/= []) andalso
-            is_atom(al_car(E)) andalso
-            al_truthy(xa_air_proper_list_p(E)))) of
-            true -> nil;
-            false -> Hn = al_str(al_car(E)),
-            Args = al_cdr(E),
-            Argc = xa_list_len(Args),
-            case (Hn =:= "__xa_uniq") of
-                true -> case al_pairp(al_cdr(Args)) of
-                    true -> xa_air_l_uniq_expr_base(al_nth(1, Args), Env, St);
-                    false -> nil
-                end;
-                false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso al_truthy(xa_sb_has_p(Hn, Env))) of
-                    true -> nil;
-                    false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso al_truthy(xa_sb_has_p(Hn, xa_air_l_st_fnsigs(St)))) of
-                        true -> xa_air_l_uniq_call_base(Hn, St);
-                        false -> Bn = xa_bi_name(Hn),
-                        Fp = xa_air_l_uniq_fresh_base(Bn, Argc),
-                        Ui = case (Fp =:= nil orelse Fp =:= []) of
-                            true -> xa_air_l_uniq_upd_idx(Bn, Argc);
-                            false -> -1
-                        end,
-                        case (not (Fp =:= nil orelse Fp =:= [])) of
-                            true -> Fp;
-                            false -> case (Ui >= 0) of
-                                true -> xa_air_l_uniq_expr_base(al_nth(Ui, Args), Env, St);
-                                false -> case al_truthy(xa_air_l_apply_vec_p(Bn, Args, Env, St)) of
-                                    true -> "vec";
-                                    false -> nil
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
+    xa_air_l_uniq_walk([[E]], nil, Env, St).
 
 %% `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function
 %% shadows): rt_b_apply then always returns a freshly allocated vector, matching xa-uq-apply-vec-p.

@@ -1,0 +1,86 @@
+;; regress: modes=o1,o2,gc64k
+;; R16 FBIP join cost: updates through `if`/`cond`/`let` joins with an allocating sibling argument write in place,
+;; so each update loop costs about the same on a 4 MiB container as on a 1024-lane one (copying every update moves
+;; gigabytes), and `!strbuf` appends through an `if` join cost about what `!strbuf`-bound appends cost (copying each
+;; append is quadratic). The boxed `!vec` loop runs after a GC promoted the vector to old space (every vector lives
+;; there under a 64 KiB heap), where it is updated in place through the write barrier. Clock checks bound a regression.
+
+;; Fail fast once a loop runs past its deadline (checked every 256 iterations).
+(def- late ((i i64) (deadline i64)) -> bool !io
+  (and (= (fxand i 255) 0) (> (sys-time-ns) deadline)))
+
+;; i64 updates through an `if` join, storing an allocated length.
+(def- u-i64 ((v !i64-vec) (i i64) (n i64) (dl i64)) -> !i64-vec !io
+  (cond ((>= i n) v) ((late i dl) (error "i64 join loop timed out"))
+        (t (u-i64 (i64-vec-set (if (= (fxand i 1) 0) v (i64-vec-set v 1 i)) (fxand i 1023) (len (str i)))
+                  (+ i 1) n dl))))
+
+;; f64 updates through a `cond` join.
+(def- u-f64 ((v !f64-vec) (i i64) (n i64) (dl i64)) -> !f64-vec !io
+  (cond ((>= i n) v) ((late i dl) (error "f64 join loop timed out"))
+        (t (u-f64 (f64-vec-set (cond ((= (fxand i 3) 0) (f64-vec-set v 2 1.5)) (t v)) (fxand i 1023)
+                               (f64 (len (str i))))
+                  (+ i 1) n dl))))
+
+;; u8 updates through a `let` whose body is an `if` join.
+(def- u-u8 ((v !u8-vec) (i i64) (n i64) (dl i64)) -> !u8-vec !io
+  (cond ((>= i n) v) ((late i dl) (error "u8 join loop timed out"))
+        (t (u-u8 (u8-vec-set (let ((k (fxand i 3))) (if (= k 0) (u8-vec-set v 3 k) v)) (fxand i 1023)
+                             (fxand (len (str i)) 127))
+                 (+ i 1) n dl))))
+
+;; Boxed vector updates through an `if` join, storing a fresh string.
+(def- u-vec ((v !vec) (i i64) (n i64) (dl i64)) -> !vec !io
+  (cond ((>= i n) v) ((late i dl) (error "vec join loop timed out"))
+        (t (u-vec (vec-set (if (= (fxand i 1) 0) v (vec-set v 1 i)) (fxand i 1023) (cat "s" (str i)))
+                  (+ i 1) n dl))))
+
+;; `!strbuf` appends: a separator through an `if` join, then allocated text.
+(def- u-sb ((sb !strbuf) (i i64) (n i64) (dl i64)) -> !strbuf !io
+  (cond ((>= i n) sb) ((late i dl) (error "strbuf join loop timed out"))
+        (t (u-sb (strbuf-push-str! (if (= i 0) sb (strbuf-push-byte! sb 44)) (cat "a" (str (fxand i 7))))
+                 (+ i 1) n dl))))
+
+;; The same appends with the separator result bound to a `!strbuf` name.
+(def- u-sb-let ((sb !strbuf) (i i64) (n i64) (dl i64)) -> !strbuf !io
+  (cond ((>= i n) sb) ((late i dl) (error "strbuf let loop timed out"))
+        (t (let* (((a !strbuf) (if (= i 0) sb (strbuf-push-byte! sb 44))))
+             (u-sb-let (strbuf-push-str! a (cat "a" (str (fxand i 7)))) (+ i 1) n dl)))))
+
+;; Allocates and drops `n` short strings (enough to trigger collections that promote live vectors).
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (= n 0) acc (churn (- n 1) (+ acc (len (cat "zz" (str n)))))))
+
+;; Nanoseconds one 4096-update loop takes on a fresh container of `lanes` lanes; checks the lanes it wrote.
+(def- t-i64 ((lanes i64)) -> i64 !io
+  (let* (((v !i64-vec) (i64-vec-make lanes 0)) (s (sys-time-ns)) (r (u-i64 v 0 4096 (+ s 20000000000))) (e (sys-time-ns)))
+    (if (and (= (i64-vec-ref r 1) 4095) (= (i64-vec-ref r 1023) 4)) (- e s) (error "i64 lanes"))))
+(def- t-f64 ((lanes i64)) -> i64 !io
+  (let* (((v !f64-vec) (f64-vec-make lanes 0.0)) (s (sys-time-ns)) (r (u-f64 v 0 4096 (+ s 20000000000))) (e (sys-time-ns)))
+    (if (and (f64= (f64-vec-ref r 2) 1.5) (f64= (f64-vec-ref r 1023) 4.0)) (- e s) (error "f64 lanes"))))
+(def- t-u8 ((lanes i64)) -> i64 !io
+  (let* (((v !u8-vec) (u8-vec-make lanes 0)) (s (sys-time-ns)) (r (u-u8 v 0 4096 (+ s 20000000000))) (e (sys-time-ns)))
+    (if (and (= (u8-vec-ref r 3) 0) (= (u8-vec-ref r 1023) 4)) (- e s) (error "u8 lanes"))))
+(def- t-vec ((lanes i64)) -> i64 !io
+  (let* (((v !vec) (vec-make lanes 0)) (c (churn 300000 0)) (s (sys-time-ns)) (r (u-vec v 0 4096 (+ s 20000000000)))
+         (e (sys-time-ns)))
+    (if (and (> c 0) (= (vec-ref r 1) 4095) (equal (vec-ref r 1023) "s4095")) (- e s) (error "vec lanes"))))
+(def- t-sb ((n i64)) -> i64 !io
+  (let* (((sb !strbuf) (strbuf-new 16)) (s (sys-time-ns)) (r (u-sb sb 0 n (+ s 20000000000))) (e (sys-time-ns)))
+    (if (= (strbuf-len r) (- (* 3 n) 1)) (- e s) (error "strbuf length"))))
+(def- t-sb-let ((n i64)) -> i64 !io
+  (let* (((sb !strbuf) (strbuf-new 16)) (s (sys-time-ns)) (r (u-sb-let sb 0 n (+ s 20000000000))) (e (sys-time-ns)))
+    (if (= (strbuf-len r) (- (* 3 n) 1)) (- e s) (error "strbuf let length"))))
+
+;; A 4 MiB container may cost at most 8x a 1024-lane one plus fixed slack (copying costs ~1000x).
+(def- flat ((t (fn (i64) i64 !io)) (big i64)) -> bool !io
+  (let* ((s1 (funcall t 1024)) (s2 (funcall t 1024)) (small (if (< s1 s2) s1 s2)) (b (funcall t big)))
+    (< b (+ (* 8 small) 400000000))))
+
+;; Appends through an `if` join may cost at most 4x the `!strbuf`-bound appends plus slack (copying: ~500x).
+(def- as-cheap () -> bool !io
+  (let* ((a (t-sb-let 65536)) (b (t-sb-let 65536)) (lo (if (< a b) a b)) (c (t-sb 65536)))
+    (< c (+ (* 4 lo) 100000000))))
+
+(def main () !io
+  (list (flat t-i64 524288) (flat t-f64 524288) (flat t-u8 4194304) (flat t-vec 524288) (as-cheap)))

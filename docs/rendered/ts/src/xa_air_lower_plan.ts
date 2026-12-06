@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 154 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2848,6 +2848,243 @@ export function xaAirLUniqParamMap(kst: unknown, env: unknown, acc: unknown): un
         ? xaSbPut(xaAirLUniqKey(nth(0n, head(kst)), vh), cons(nth(2n, head(kst)), 0n), acc)
         : acc
     ));
+  }
+}
+
+/**
+ * Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
+ * `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+ * with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
+ */
+export function xaAirLUniqWalk(stk: unknown, acc: unknown, env: unknown, st: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const step = xaAirLUniqStep(head(head(stk)), tail(head(stk)), env, st);
+    if ((step === null)) {
+      return null;
+    } else if (al_eq(step, sym("div"))) {
+      return xaAirLUniqWalk(tail(stk), acc, env, st);
+    } else if (stringp(step)) {
+      if (((acc === null) || al_equal(acc, step))) {
+        return xaAirLUniqWalk(tail(stk), step, env, st);
+      } else {
+        return null;
+      }
+    } else {
+      return xaAirLUniqWalk(xaAppendFast(step, tail(stk)), acc, env, st);
+    }
+  }
+}
+
+/**
+ * One xa-air-l-uniq-walk step: the unique container kind leaf `e` yields, `'div` for a form that never returns, the
+ * `(expr . shadow)` items (join arms, an update target, a `__xa_uniq` initializer) that decide its kind, or nil.
+ */
+export function xaAirLUniqStep(e: unknown, sh: unknown, env: unknown, st: unknown): unknown {
+  if (symbolp(e)) {
+    return xaAirLUniqSymSh(e, sh, env, st);
+  } else if ((!(pairp(e) && symbolp(head(e)) && (!(head(e) === null)) && al_truthy(xaAirProperListP(e))))) {
+    return null;
+  } else {
+    return xaAirLUniqFormStep(symbolToString(head(e)), tail(e), sh, env, st);
+  }
+}
+
+/**
+ * Kind a symbol leaf owns: a walked `let` binder shadows the function scope (a `!T` binder owns its kind, a plain
+ * binder none); any other name owns what xa-air-l-uniq-sym-base finds for it in the function scope.
+ */
+export function xaAirLUniqSymSh(e: unknown, sh: unknown, env: unknown, st: unknown): unknown {
+  const nm = (((e === null) || al_eq(e, true)) ? "" : symbolToString(e));
+  if (((!(al_equal(nm, ""))) && al_truthy(xaSbHasP(nm, sh)))) {
+    const k = xaSbGetVal(nm, sh);
+    if (al_equal(k, "")) {
+      return null;
+    } else {
+      return k;
+    }
+  } else {
+    return xaAirLUniqSymBase(e, env, st);
+  }
+}
+
+/**
+ * Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
+ * read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
+ * else the builtin step.
+ */
+export function xaAirLUniqFormStep(hn: unknown, args: unknown, sh: unknown, env: unknown, st: unknown): unknown {
+  const argc = xaListLen(args);
+  if (al_equal(hn, "if")) {
+    if ((argc === 3n)) {
+      return [cons(nth(1n, args), sh), cons(nth(2n, args), sh)];
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "cond")) {
+    return xaAirLUniqCondArms(args, sh, env, st, null);
+  } else if (al_equal(hn, "case")) {
+    if ((argc >= 2n)) {
+      return xaAirLUniqCaseArms(tail(args), sh, null);
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "progn")) {
+    if ((argc >= 1n)) {
+      return [cons(xaAirLUniqLast(args), sh)];
+    } else {
+      return null;
+    }
+  } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+    return xaAirLUniqLetArm(args, sh, st);
+  } else if (al_equal(hn, "__xa_uniq")) {
+    if (((argc >= 2n) && (!((argc >= 3n) && al_eq(nth(2n, args), sym("cc-borrow")))))) {
+      return [cons(nth(1n, args), sh)];
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "return-val")) {
+    return sym("div");
+  } else if (((!al_truthy(xaBiAliasP(hn))) && (al_truthy(xaSbHasP(hn, sh)) || al_truthy(xaSbHasP(hn, env))))) {
+    return null;
+  } else if (((!al_truthy(xaBiAliasP(hn))) && al_truthy(xaSbHasP(hn, xaAirLStFnsigs(st))))) {
+    return xaAirLUniqCallBase(hn, st);
+  } else {
+    return xaAirLUniqBiStep(xaBiName(hn), args, argc, sh, env, st);
+  }
+}
+
+/** Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil. */
+export function xaAirLUniqBiStep(bn: unknown, args: unknown, argc: unknown, sh: unknown, env: unknown, st: unknown): unknown {
+  const fp = xaAirLUniqFreshBase(bn, argc);
+  const ui = ((fp === null) ? xaAirLUniqUpdIdx(bn, argc) : -1n);
+  if ((!(fp === null))) {
+    return fp;
+  } else if ((ui >= 0n)) {
+    return [cons(nth(ui, args), sh)];
+  } else if ((al_equal(bn, "error") || al_equal(bn, "__xa_contract_fail"))) {
+    return sym("div");
+  } else if ((al_truthy(xaAirLApplyVecP(bn, args, env, st)) &&
+    (!(al_truthy(xaSbHasP(symbolToString(head(args)), sh)))))) {
+    return "vec";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Value arms of a `cond` whose every clause has a body and whose last test is an unshadowed `t`, `else` or
+ * `otherwise` (a catch-all for codegen and the uniqueness checker alike, so no fallthrough yields nil), else nil.
+ */
+export function xaAirLUniqCondArms(cls: unknown, sh: unknown, env: unknown, st: unknown, acc: unknown): unknown {
+  if ((!(pairp(cls) &&
+    pairp(head(cls)) &&
+    al_truthy(xaAirProperListP(head(cls))) &&
+    pairp(tail(head(cls)))))) {
+    return null;
+  } else if (pairp(tail(cls))) {
+    return xaAirLUniqCondArms(tail(cls), sh, env, st, cons(cons(xaAirLUniqLast(tail(head(cls))), sh), acc));
+  } else if (al_truthy(xaAirLUniqCatchAllP(head(head(cls)), sh, env, st))) {
+    return cons(cons(xaAirLUniqLast(tail(head(cls))), sh), acc);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for a `cond` test codegen (xa-air-l-is-cond-default-p) and the uniqueness checker both take as unconditional,
+ * with no walked `let` binder shadowing the keyword.
+ */
+export function xaAirLUniqCatchAllP(tst: unknown, sh: unknown, env: unknown, st: unknown): unknown {
+  return (
+    symbolp(tst)
+      ? (
+        (!(tst === null))
+          ? (
+            al_truthy(xaAirLIsCondDefaultP(tst, env, xaAirLStFnsigs(st)))
+              ? al_bool((!(al_truthy(xaSbHasP(symbolToString(tst), sh)))))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Value arms of `case` clauses that all have a body, the last one a `t`/`else` default, else nil. */
+export function xaAirLUniqCaseArms(cls: unknown, sh: unknown, acc: unknown): unknown {
+  if ((!(pairp(cls) &&
+    pairp(head(cls)) &&
+    al_truthy(xaAirProperListP(head(cls))) &&
+    pairp(tail(head(cls)))))) {
+    return null;
+  } else if (pairp(tail(cls))) {
+    return xaAirLUniqCaseArms(tail(cls), sh, cons(cons(xaAirLUniqLast(tail(head(cls))), sh), acc));
+  } else if (al_truthy(xaAirLIsCaseDefaultP(head(head(cls))))) {
+    return cons(cons(xaAirLUniqLast(tail(head(cls))), sh), acc);
+  } else {
+    return null;
+  }
+}
+
+/** Body value of a walked `let`/`let*` as one arm whose shadow adds the binders, else nil for a malformed form. */
+export function xaAirLUniqLetArm(args: unknown, sh: unknown, st: unknown): unknown {
+  if ((pairp(args) && pairp(tail(args)) && al_truthy(xaAirProperListP(head(args))))) {
+    const sh2 = xaAirLUniqLetShadow(head(args), sh, xaAirLStSetqnames(st));
+    if (al_eq(sh2, sym("bad"))) {
+      return null;
+    } else {
+      return [cons(xaAirLUniqLast(tail(args)), sh2)];
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
+ * `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns
+ * none (""); `'bad` for a malformed binding.
+ */
+export function xaAirLUniqLetShadow(bnds: unknown, sh: unknown, sq: unknown): unknown {
+  if ((bnds === null)) {
+    return sh;
+  } else {
+    const b0 = xaAirLLetBindName(head(bnds));
+    if ((b0 === null)) {
+      return sym("bad");
+    } else {
+      return xaAirLUniqLetShadow(tail(bnds), xaSbPut(head(b0), (al_truthy(xaSbHasP(head(b0), sq)) ? "" : xaAirLUniqInitKind(nth(1n, b0))), sh), sq);
+    }
+  }
+}
+
+/**
+ * Kind a `!T` binder's `(__xa_uniq "kind" init ...)` initializer casts to, else "" (a contract's non-copying rebind of
+ * a `cc-borrow` read owns nothing, see xa-cc-borrow-read-p).
+ */
+export function xaAirLUniqInitKind(rhs: unknown): unknown {
+  if ((pairp(rhs) &&
+    symbolp(head(rhs)) &&
+    (!(head(rhs) === null)) &&
+    al_equal(symbolToString(head(rhs)), "__xa_uniq") &&
+    pairp(tail(rhs)) &&
+    pairp(tail(tail(rhs))) &&
+    stringp(nth(1n, rhs)) &&
+    (!(al_truthy(xaCcBorrowReadP(nth(2n, rhs))))))) {
+    return nth(1n, rhs);
+  } else {
+    return "";
+  }
+}
+
+/** Last element of a non-empty proper list. */
+export function xaAirLUniqLast(xs: unknown): unknown {
+  if (pairp(tail(xs))) {
+    return xaAirLUniqLast(tail(xs));
+  } else {
+    return head(xs);
   }
 }
 

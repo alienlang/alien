@@ -76,7 +76,10 @@ pub fn xa_air_l_eval_call_literal(expr: Val, hd: Val, hn: Val, argc: Val, c0: Va
     } else if ((c0 == 95) && (hn == "__xa_uniq")) {
         if (argc < 2) {
             xa_air_l_cont(vec![sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
-        } else if (al_truthy(&(in_tail)) || (!(want_mv == 1)) || (!stringp(head(args)))) {
+        } else if (al_truthy(&(in_tail)) ||
+            (!(want_mv == 1)) ||
+            (!stringp(head(args))) ||
+            al_truthy(&(xa_cc_borrow_read_p(nth(1, args))))) {
             xa_air_l_eval(nth(1, args), env, in_tail, want_mv, kstk, st)
         } else {
             xa_air_l_eval(nth(1, args), env, None, 1, cons(vec![sym("uniq-mark"), head(args)], kstk), st)
@@ -877,41 +880,11 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
 }
 
 /// Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
-/// fresh-container builtin, a direct call of a `!T`-returning module function, or an update chain on one; else nil.
+/// fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
+/// `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
+/// `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
 pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
-    if symbolp(e) {
-        xa_air_l_uniq_sym_base(e, env, st)
-    } else if (!(pairp(e) && symbolp(head(e)) && al_truthy(&(xa_air_proper_list_p(e))))) {
-        None
-    } else {
-        let hn = symbol_to_string(head(e));
-        let args = tail(e);
-        let argc = xa_list_len(args);
-        if (hn == "__xa_uniq") {
-            if pairp(tail(args)) {
-                xa_air_l_uniq_expr_base(nth(1, args), env, st)
-            } else {
-                None
-            }
-        } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) && al_truthy(&(xa_sb_has_p(hn, env)))) {
-            None
-        } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) && al_truthy(&(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st))))) {
-            xa_air_l_uniq_call_base(hn, st)
-        } else {
-            let bn = xa_bi_name(hn);
-            let fp = xa_air_l_uniq_fresh_base(bn, argc);
-            let ui = (if fp.is_none() { xa_air_l_uniq_upd_idx(bn, argc) } else { -1 });
-            if (!fp.is_none()) {
-                fp
-            } else if (ui >= 0) {
-                xa_air_l_uniq_expr_base(nth(ui, args), env, st)
-            } else if al_truthy(&(xa_air_l_apply_vec_p(bn, args, env, st))) {
-                "vec"
-            } else {
-                None
-            }
-        }
-    }
+    xa_air_l_uniq_walk(vec![cons(e, None)], None, env, st)
 }
 
 /// `(apply vec ...)` calling the builtin `vec` (its `__xa_b_vec` alias, or a bare `vec` no binding or module function

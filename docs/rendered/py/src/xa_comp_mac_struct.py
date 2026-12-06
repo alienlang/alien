@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -752,6 +752,33 @@ def xa_cc_copy_tag_p(tag):
         (al_eq(head(tag), sym("cc-copy")) and (pairp(tail(tag)) and symbolp(nth(1, tag))))
     )
 
+# Recognizes a contract wrapper's shared read `(__xa_uniq nil <param> cc-borrow)` of a `!T` parameter
+# (xa-cc-copy-bind, xa-cc-shared-binds). A `!T` cast of it is a non-copying rebind of the very object an `ensures`
+# reads after the body, so neither the type-annotation strip nor AIR lowering lets that rebind update it in place.
+def xa_cc_borrow_read_p(e):
+    return (
+        pairp(e) and
+        (
+            al_eq(head(e), sym("__xa_uniq")) and
+            (
+                pairp(tail(e)) and
+                (
+                    al_bool((nth(1, e) is None)) and
+                    (
+                        pairp(tail(tail(e))) and
+                        (
+                            symbolp(nth(2, e)) and
+                            (
+                                pairp(tail(tail(tail(e)))) and
+                                (al_eq(nth(3, e), sym("cc-borrow")) and al_bool((tail(tail(tail(tail(e)))) is None)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Tests whether parameter name `s` is already in a small provenance list `xs`.
 def xa_cc_str_mem_p(s, xs):
     if (xs is None):
@@ -864,7 +891,8 @@ def xa_cc_mut_eval_or(args, env, acc, mut, kstk, state):
     else:
         return xa_cc_mut_eval(head(args), env, mut, cons([sym("or-arg"), tail(args), env, acc], kstk), state)
 
-# Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated.
+# Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated. The updated
+# container of an in-place SIMD/beam builtin (xa-uq-ro-upd-idx) counts as mutated like a `put`/`*-set` target.
 def xa_cc_mut_finish_call(hn, pvals, env, mut, kstk, state):
     is_bi = xa_bi_alias_p(hn)
     bhn = (xa_bi_name(hn) if al_truthy(is_bi) else hn)
@@ -887,7 +915,9 @@ def xa_cc_mut_finish_call(hn, pvals, env, mut, kstk, state):
             mut1 = xa_cc_mut_mark_call(pvals, pu, mut)
             return xa_cc_mut_cont(None, mut1, kstk, state)
         else:
-            tidx = xa_uq_upd_target_idx(bhn, xa_list_len(pvals))
+            argc = xa_list_len(pvals)
+            tidx0 = xa_uq_upd_target_idx(bhn, argc)
+            tidx = (tidx0 if (tidx0 >= 0) else xa_uq_ro_upd_idx(bhn, argc))
             if (tidx >= 0):
                 tp = nth(tidx, pvals)
                 return xa_cc_mut_cont(tp, xa_cc_mut_mark(tp, mut), kstk, state)

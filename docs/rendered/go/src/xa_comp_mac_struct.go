@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -949,6 +949,21 @@ func xaCcCopyTagP(tag any) any {
 		symbolp(nth(1, tag)))
 }
 
+// Recognizes a contract wrapper's shared read `(__xa_uniq nil <param> cc-borrow)` of a `!T` parameter
+// (xa-cc-copy-bind, xa-cc-shared-binds). A `!T` cast of it is a non-copying rebind of the very object an `ensures`
+// reads after the body, so neither the type-annotation strip nor AIR lowering lets that rebind update it in place.
+func xaCcBorrowReadP(e any) any {
+	return (pairp(e) &&
+		alEq(alHead(e), alSym("__xa_uniq")) &&
+		pairp(alTail(e)) &&
+		(nth(1, e) == nil) &&
+		pairp(alTail(alTail(e))) &&
+		symbolp(nth(2, e)) &&
+		pairp(alTail(alTail(alTail(e)))) &&
+		alEq(nth(3, e), alSym("cc-borrow")) &&
+		(alTail(alTail(alTail(alTail(e)))) == nil))
+}
+
 // Tests whether parameter name `s` is already in a small provenance list `xs`.
 func xaCcStrMemP(s any, xs any) any {
 	if (xs == nil) {
@@ -1129,7 +1144,8 @@ func xaCcMutEvalOr(args any, env any, acc any, mut any, kstk any, state any) any
 	}
 }
 
-// Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated.
+// Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated. The updated
+// container of an in-place SIMD/beam builtin (xa-uq-ro-upd-idx) counts as mutated like a `put`/`*-set` target.
 func xaCcMutFinishCall(hn any, pvals any, env any, mut any, kstk any, state any) any {
 	isBi := xaBiAliasP(hn)
 	bhn := func() any { if alTruthy(isBi) { return xaBiName(hn) }; return hn }()
@@ -1156,7 +1172,9 @@ func xaCcMutFinishCall(hn any, pvals any, env any, mut any, kstk any, state any)
 			mut1 := xaCcMutMarkCall(pvals, pu, mut)
 			return xaCcMutCont(nil, mut1, kstk, state)
 		} else {
-			tidx := xaUqUpdTargetIdx(bhn, xaListLen(pvals))
+			argc := xaListLen(pvals)
+			tidx0 := xaUqUpdTargetIdx(bhn, argc)
+			tidx := func() any { if (tidx0 >= 0) { return tidx0 }; return xaUqRoUpdIdx(bhn, argc) }()
 			if (tidx >= 0) {
 				tp := nth(tidx, pvals)
 				return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state)

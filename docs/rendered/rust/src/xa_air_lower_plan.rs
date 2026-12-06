@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3233,6 +3233,232 @@ pub fn xa_air_l_uniq_param_map(kst: Val, env: Val, acc: Val) -> Val {
         } else {
             acc
         })
+    }
+}
+
+/// Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
+/// `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+/// with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
+pub fn xa_air_l_uniq_walk(stk: Val, acc: Val, env: Val, st: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let step = xa_air_l_uniq_step(head(head(stk)), tail(head(stk)), env, st);
+        if step.is_none() {
+            None
+        } else if al_eq(step, sym("div")) {
+            xa_air_l_uniq_walk(tail(stk), acc, env, st)
+        } else if stringp(step) {
+            if (acc.is_none() || (acc == step)) {
+                xa_air_l_uniq_walk(tail(stk), step, env, st)
+            } else {
+                None
+            }
+        } else {
+            xa_air_l_uniq_walk(xa_append_fast(step, tail(stk)), acc, env, st)
+        }
+    }
+}
+
+/// One xa-air-l-uniq-walk step: the unique container kind leaf `e` yields, `'div` for a form that never returns, the
+/// `(expr . shadow)` items (join arms, an update target, a `__xa_uniq` initializer) that decide its kind, or nil.
+pub fn xa_air_l_uniq_step(e: Val, sh: Val, env: Val, st: Val) -> Val {
+    if symbolp(e) {
+        xa_air_l_uniq_sym_sh(e, sh, env, st)
+    } else if (!(pairp(e) && symbolp(head(e)) && (!head(e).is_none()) && al_truthy(&(xa_air_proper_list_p(e))))) {
+        None
+    } else {
+        xa_air_l_uniq_form_step(symbol_to_string(head(e)), tail(e), sh, env, st)
+    }
+}
+
+/// Kind a symbol leaf owns: a walked `let` binder shadows the function scope (a `!T` binder owns its kind, a plain
+/// binder none); any other name owns what xa-air-l-uniq-sym-base finds for it in the function scope.
+pub fn xa_air_l_uniq_sym_sh(e: Val, sh: Val, env: Val, st: Val) -> Val {
+    let nm = (if (e.is_none() || al_eq(e, true)) { "" } else { symbol_to_string(e) });
+    if ((!(nm == "")) && al_truthy(&(xa_sb_has_p(nm, sh)))) {
+        let k = xa_sb_get_val(nm, sh);
+        if (k == "") {
+            None
+        } else {
+            k
+        }
+    } else {
+        xa_air_l_uniq_sym_base(e, env, st)
+    }
+}
+
+/// Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
+/// read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
+/// else the builtin step.
+pub fn xa_air_l_uniq_form_step(hn: Val, args: Val, sh: Val, env: Val, st: Val) -> Val {
+    let argc = xa_list_len(args);
+    if (hn == "if") {
+        if (argc == 3) {
+            vec![cons(nth(1, args), sh), cons(nth(2, args), sh)]
+        } else {
+            None
+        }
+    } else if (hn == "cond") {
+        xa_air_l_uniq_cond_arms(args, sh, env, st, None)
+    } else if (hn == "case") {
+        if (argc >= 2) {
+            xa_air_l_uniq_case_arms(tail(args), sh, None)
+        } else {
+            None
+        }
+    } else if (hn == "progn") {
+        if (argc >= 1) {
+            vec![cons(xa_air_l_uniq_last(args), sh)]
+        } else {
+            None
+        }
+    } else if ((hn == "let") || (hn == "let*")) {
+        xa_air_l_uniq_let_arm(args, sh, st)
+    } else if (hn == "__xa_uniq") {
+        if ((argc >= 2) && (!((argc >= 3) && al_eq(nth(2, args), sym("cc-borrow"))))) {
+            vec![cons(nth(1, args), sh)]
+        } else {
+            None
+        }
+    } else if (hn == "return-val") {
+        sym("div")
+    } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) &&
+        (al_truthy(&(xa_sb_has_p(hn, sh))) || al_truthy(&(xa_sb_has_p(hn, env))))) {
+        None
+    } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) && al_truthy(&(xa_sb_has_p(hn, xa_air_l_st_fnsigs(st))))) {
+        xa_air_l_uniq_call_base(hn, st)
+    } else {
+        xa_air_l_uniq_bi_step(xa_bi_name(hn), args, argc, sh, env, st)
+    }
+}
+
+/// Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+pub fn xa_air_l_uniq_bi_step(bn: Val, args: Val, argc: Val, sh: Val, env: Val, st: Val) -> Val {
+    let fp = xa_air_l_uniq_fresh_base(bn, argc);
+    let ui = (if fp.is_none() { xa_air_l_uniq_upd_idx(bn, argc) } else { -1 });
+    if (!fp.is_none()) {
+        fp
+    } else if (ui >= 0) {
+        vec![cons(nth(ui, args), sh)]
+    } else if ((bn == "error") || (bn == "__xa_contract_fail")) {
+        sym("div")
+    } else if (al_truthy(&(xa_air_l_apply_vec_p(bn, args, env, st))) &&
+        (!(al_truthy(&(xa_sb_has_p(symbol_to_string(head(args)), sh)))))) {
+        "vec"
+    } else {
+        None
+    }
+}
+
+/// Value arms of a `cond` whose every clause has a body and whose last test is an unshadowed `t`, `else` or
+/// `otherwise` (a catch-all for codegen and the uniqueness checker alike, so no fallthrough yields nil), else nil.
+pub fn xa_air_l_uniq_cond_arms(cls: Val, sh: Val, env: Val, st: Val, acc: Val) -> Val {
+    if (!(pairp(cls) &&
+        pairp(head(cls)) &&
+        al_truthy(&(xa_air_proper_list_p(head(cls)))) &&
+        pairp(tail(head(cls))))) {
+        None
+    } else if pairp(tail(cls)) {
+        xa_air_l_uniq_cond_arms(tail(cls), sh, env, st, cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc))
+    } else if al_truthy(&(xa_air_l_uniq_catch_all_p(head(head(cls)), sh, env, st))) {
+        cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc)
+    } else {
+        None
+    }
+}
+
+/// True for a `cond` test codegen (xa-air-l-is-cond-default-p) and the uniqueness checker both take as unconditional,
+/// with no walked `let` binder shadowing the keyword.
+pub fn xa_air_l_uniq_catch_all_p(tst: Val, sh: Val, env: Val, st: Val) -> Val {
+    if symbolp(tst) {
+        if (!tst.is_none()) {
+            if al_truthy(&(xa_air_l_is_cond_default_p(tst, env, xa_air_l_st_fnsigs(st)))) {
+                (!(al_truthy(&(xa_sb_has_p(symbol_to_string(tst), sh)))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Value arms of `case` clauses that all have a body, the last one a `t`/`else` default, else nil.
+pub fn xa_air_l_uniq_case_arms(cls: Val, sh: Val, acc: Val) -> Val {
+    if (!(pairp(cls) &&
+        pairp(head(cls)) &&
+        al_truthy(&(xa_air_proper_list_p(head(cls)))) &&
+        pairp(tail(head(cls))))) {
+        None
+    } else if pairp(tail(cls)) {
+        xa_air_l_uniq_case_arms(tail(cls), sh, cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc))
+    } else if al_truthy(&(xa_air_l_is_case_default_p(head(head(cls))))) {
+        cons(cons(xa_air_l_uniq_last(tail(head(cls))), sh), acc)
+    } else {
+        None
+    }
+}
+
+/// Body value of a walked `let`/`let*` as one arm whose shadow adds the binders, else nil for a malformed form.
+pub fn xa_air_l_uniq_let_arm(args: Val, sh: Val, st: Val) -> Val {
+    if (pairp(args) && pairp(tail(args)) && al_truthy(&(xa_air_proper_list_p(head(args))))) {
+        let sh2 = xa_air_l_uniq_let_shadow(head(args), sh, xa_air_l_st_setqnames(st));
+        if al_eq(sh2, sym("bad")) {
+            None
+        } else {
+            vec![cons(xa_air_l_uniq_last(tail(args)), sh2)]
+        }
+    } else {
+        None
+    }
+}
+
+/// Shadow map extended with a binding list in order: a binder whose initializer is a `(__xa_uniq "kind" ...)` cast (a
+/// `!T` binding the uniqueness checker verified) owns that kind; any other binder, or a name `__xa_setq` mutates, owns
+/// none (""); `'bad` for a malformed binding.
+pub fn xa_air_l_uniq_let_shadow(bnds: Val, sh: Val, sq: Val) -> Val {
+    if bnds.is_none() {
+        sh
+    } else {
+        let b0 = xa_air_l_let_bind_name(head(bnds));
+        if b0.is_none() {
+            sym("bad")
+        } else {
+            xa_air_l_uniq_let_shadow(tail(bnds), xa_sb_put(
+                head(b0),
+                (if al_truthy(&(xa_sb_has_p(head(b0), sq))) { "" } else { xa_air_l_uniq_init_kind(nth(1, b0)) }),
+                sh
+            ), sq)
+        }
+    }
+}
+
+/// Kind a `!T` binder's `(__xa_uniq "kind" init ...)` initializer casts to, else "" (a contract's non-copying rebind of
+/// a `cc-borrow` read owns nothing, see xa-cc-borrow-read-p).
+pub fn xa_air_l_uniq_init_kind(rhs: Val) -> Val {
+    if (pairp(rhs) &&
+        symbolp(head(rhs)) &&
+        (!head(rhs).is_none()) &&
+        (symbol_to_string(head(rhs)) == "__xa_uniq") &&
+        pairp(tail(rhs)) &&
+        pairp(tail(tail(rhs))) &&
+        stringp(nth(1, rhs)) &&
+        (!(al_truthy(&(xa_cc_borrow_read_p(nth(2, rhs))))))) {
+        nth(1, rhs)
+    } else {
+        ""
+    }
+}
+
+/// Last element of a non-empty proper list.
+pub fn xa_air_l_uniq_last(xs: Val) -> Val {
+    if pairp(tail(xs)) {
+        xa_air_l_uniq_last(tail(xs))
+    } else {
+        head(xs)
     }
 }
 
