@@ -24,27 +24,45 @@
       (let ((stat (f64/ delta (f64sqrt se2))))
         (outcome stat (f64* 2.0 (d/student-tail (n/abs stat) df)) df))))
 
-  ;; Computes either a pooled equal-variance or Welch-Satterthwaite standard error. Both samples share one exact
-  ;; power-of-two rescaling first, which leaves t, p and df unchanged but keeps M2 inside the f64 range.
-  (def- two-sample ((x0 f64-vec) (y0 f64-vec) (pooled bool)) -> (res/Result Test str)
-    (let* ((nx (f64-vec-len x0)) (ny (f64-vec-len y0))
-           (sc (n/unit-scale (n/max-f (n/max-abs x0) (n/max-abs y0))))
-           (x (if (f64= sc 1.0) x0 (f64-vec-scale x0 sc))) (y (if (f64= sc 1.0) y0 (f64-vec-scale y0 sc))))
-      (if (or (fx< nx 2) (fx< ny 2)) (res/Err "t-test: each sample needs at least two observations")
-        (match (s/mean-m2 x)
-          ((res/Err e) (res/Err e))
-          ((res/Ok a)
-           (match (s/mean-m2 y)
-             ((res/Err e) (res/Err e))
-             ((res/Ok b) (independent-t a b nx ny pooled))))))))
+  ;; Returns the exponent e of the exact power-of-two rescale 2^e that moves one sample's largest lane near [1, 2).
+  (def- sample-exp ((v f64-vec)) -> i64
+    (n/pow2-exp (n/unit-scale (n/max-abs v))))
 
-  ;; Divides before summing to keep pooled variance representable if M2 values are large.
-  (def- independent-t ((a (pair f64 f64)) (b (pair f64 f64)) (nx i64) (ny i64) (pooled bool)) -> (res/Result Test str)
+  ;; Returns the mean and M2 of one sample rescaled by its own 2^e (exact, so only the unit changes).
+  (def- scaled-m2 ((v f64-vec) (e i64)) -> (res/Result (pair f64 f64) str)
+    (s/mean-m2 (if (fx= e 0) v (f64-vec-scale v (n/scale2 1.0 e)))))
+
+  ;; Computes either a pooled equal-variance or Welch-Satterthwaite standard error. Each sample is rescaled by its
+  ;; own exact power of two first, so one sample's magnitude can never push the other's M2 out of the f64 range.
+  (def- two-sample ((x f64-vec) (y f64-vec) (pooled bool)) -> (res/Result Test str)
+    (let ((nx (f64-vec-len x)) (ny (f64-vec-len y)))
+      (if (or (fx< nx 2) (fx< ny 2)) (res/Err "t-test: each sample needs at least two observations")
+        (let ((ex (sample-exp x)) (ey (sample-exp y)))
+          (match (scaled-m2 x ex)
+            ((res/Err e) (res/Err e))
+            ((res/Ok a)
+             (match (scaled-m2 y ey)
+               ((res/Err e) (res/Err e))
+               ((res/Ok b) (independent-t a b ex ey nx ny pooled)))))))))
+
+  ;; True when the variance part va * 4^-ex is nonzero and no smaller than vb * 4^-ey.
+  (def- dominates? ((va f64) (ex i64) (vb f64) (ey i64)) -> bool
+    (and (f64> va 0.0) (not (f64< va (n/scale2 vb (fx* 2 (fx- ex ey)))))))
+
+  ;; Combines both samples in one unit, 2^-3 times the scale of the sample with the larger variance-of-mean part,
+  ;; so se2 and the Welch df stay in range and delta overflows only when t itself would. Unscaled data keeps
+  ;; the exact rounding of the plain formulas (every conversion is then an exact power of two).
+  (def- independent-t ((a (pair f64 f64)) (b (pair f64 f64)) (ex i64) (ey i64) (nx i64) (ny i64) (pooled bool))
+    -> (res/Result Test str)
     (let* ((i (f64 nx)) (j (f64 ny)) (i1 (f64- i 1.0)) (j1 (f64- j 1.0)) (df (f64+ i1 j1))
-           (da (cdr a)) (db (cdr b)) (delta (f64- (car a) (car b))))
+           (va (if pooled (f64/ (cdr a) df) (f64/ (f64/ (cdr a) i1) i)))
+           (vb (if pooled (f64/ (cdr b) df) (f64/ (f64/ (cdr b) j1) j)))
+           (e (fx- (if (dominates? va ex vb ey) ex ey) 3))
+           (u (n/scale2 va (fx* 2 (fx- e ex)))) (v (n/scale2 vb (fx* 2 (fx- e ey))))
+           (delta (f64- (n/scale2 (car a) (fx- e ex)) (n/scale2 (car b) (fx- e ey)))))
       (if pooled
-        (t-outcome delta (f64* (f64+ (f64/ da df) (f64/ db df)) (f64+ (f64/ 1.0 i) (f64/ 1.0 j))) df)
-        (let* ((u (f64/ (f64/ da i1) i)) (v (f64/ (f64/ db j1) j)) (se2 (f64+ u v))
+        (t-outcome delta (f64* (f64+ u v) (f64+ (f64/ 1.0 i) (f64/ 1.0 j))) df)
+        (let* ((se2 (f64+ u v))
                (df2 (f64/ 1.0 (f64+ (f64/ (n/square (f64/ u se2)) i1) (f64/ (n/square (f64/ v se2)) j1)))))
           (t-outcome delta se2 df2)))))
 
@@ -56,12 +74,19 @@
   (def student-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str)
     (two-sample x y t))
 
-  ;; Tests whether the mean within-pair difference is zero, after one shared exact power-of-two rescaling.
+  ;; Returns x - y, or (x - y) / 2 from exactly halved lanes when a difference of finite lanes overflows.
+  (def- pair-differences ((x f64-vec) (y f64-vec)) -> f64-vec
+    (let ((d (f64-vec-axpy -1.0 y x)))
+      (if (or (n/finite-vector? d) (not (and (n/finite-vector? x) (n/finite-vector? y)))) d
+        (f64-vec-axpy -0.5 y (f64-vec-scale x 0.5)))))
+
+  ;; Tests whether the mean within-pair difference is zero. The differences are formed first and only then
+  ;; rescaled by an exact power of two, so a large offset shared within a pair cannot erase the others.
   (def paired-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str)
     (let ((size (f64-vec-len x)))
       (if (or (fx< size 2) (not (fx= size (f64-vec-len y)))) (res/Err "paired t-test: invalid sample lengths")
-        (let ((sc (n/unit-scale (n/max-f (n/max-abs x) (n/max-abs y)))))
-          (match (s/mean-m2 (if (f64= sc 1.0) (f64-vec-axpy -1.0 y x) (f64-vec-axpy (f64- 0.0 sc) y (f64-vec-scale x sc))))
+        (let* ((d (pair-differences x y)) (sc (n/unit-scale (n/max-abs d))))
+          (match (s/mean-m2 (if (f64= sc 1.0) d (f64-vec-scale d sc)))
             ((res/Err e) (res/Err e))
             ((res/Ok a)
              (let ((df (f64 (fx- size 1))))
