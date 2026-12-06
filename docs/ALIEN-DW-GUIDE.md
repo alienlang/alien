@@ -8,7 +8,7 @@
 
 # AlienDW User Guide (`exp.dw`)
 
-**AlienDW (`exp.dw`)** is an opt-in, pure-by-default, formally verified columnar analytical engine and lakehouse (`lib/exp/dw/`, 33 modules) built directly on Alien. It unifies:
+**AlienDW (`exp.dw`)** is an opt-in, pure-by-default, formally verified columnar analytical engine and lakehouse (`lib/exp/dw/`, 35 modules) built directly on Alien. It unifies:
 
 - **Native columnar lakehouse storage (`ALNDW1` / `ALNDWC1`) & open formats**: Immutable Castagnoli CRC32C-checksummed stripes (`<= 65,536` rows per stripe, fixed `2,048`-row vectorized chunks; `NONE`/`DEFLATE`/`LZ4`/`SNAPPY`/`ZSTD`/`LZMA` page codecs), per-stripe total-order zone maps, 256-bit split-block Bloom filters (SBBF), dictionary/RLE/PLAIN encodings, crash-safe multi-writer MVCC snapshots (`fd-flock` + online reader leases), plus pure-Alien CSV, Apache Arrow IPC, Apache Parquet, and Apache Iceberg v2 interop.
 - **Staged, vectorized, out-of-core, distributed & GPU query execution**: Compile-time typed schemas (`deftable`) and hygienic query macros (`defquery-global-agg`, `defquery-direct-group`, `defquery-udf-filter-agg`) expand straight into monomorphic Alien `-O2` loops, paired with a `2,048`-row vectorized `DwPlan` engine (joins, `ASOF JOIN`, window functions, HLL/t-digest sketches, CBO join planning, `pmap` multicore), out-of-core `fd-pread`/`io_uring` streaming, distributed `acr_raft` / SigV4 S3 / TCP `ALNX1` + Arrow Flight exchange, multimodal BM25+HNSW+Gorilla TSDB, and native Alien PTX/CUDA single-GPU and 8x A100 multi-GPU OLAP.
