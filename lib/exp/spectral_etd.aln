@@ -1,0 +1,451 @@
+;;; Periodic Fourier ETDRK4 (Kassam and Trefethen, 2005) and unitary split steps.
+;;; Packed real/imaginary lanes, natural FFT ordering, no capabilities or foreign dependencies.
+
+(module exp.spectral_etd
+  (export SpectralPdeLimits make-spectralpdelimits spectralpdelimits-cells spectralpdelimits-steps
+          spde-limits spde-limits-valid? spde-shape? spde-steps? spde-period? spde-positive?
+          spde-finite? spde-finite-vector?
+          spde-etd-weights spde-etd-integrate spde-ks-run spde-kdv-run spde-nls-run)
+  (import exp.fft :as fft)
+  (import exp.ml.math_pure :as math)
+  (import result :as r)
+
+  ;; Propagate an error payload into the enclosing Result, regardless of its success type.
+  (defmacro ok-let (bindings body)
+    (let ((go (lambda (self xs)
+                (if (null xs) body
+                  (let ((b (car xs)))
+                    (list 'match (nth 1 b)
+                      (list (list 'r/Err 'spde-error) (list 'r/Err 'spde-error))
+                      (list (list 'r/Ok (car b)) (self self (cdr xs)))))))))
+      (go go bindings)))
+
+  ;; Bound every packed allocation and the number of complete time steps.
+  (struct SpectralPdeLimits (cells int) (steps int))
+
+  ;; Leave headroom for multiple Fourier and ETD work arrays.
+  (def spde-limits () -> SpectralPdeLimits (make-spectralpdelimits 1048576 100000))
+
+  ;; Check caller-constructed budgets before using fixnum arithmetic or allocating.
+  (def- cap? ((n int)) -> bool (and (fixnump n) (fx> n 0) (fx<= n 33554432)))
+
+  ;; Refuse budgets larger than the runtime ceiling even for tiny problems.
+  (def spde-limits-valid? ((lim SpectralPdeLimits)) -> bool
+    (and (cap? (spectralpdelimits-cells lim)) (cap? (spectralpdelimits-steps lim))))
+
+  ;; Narrow a checked integer without raising on accidental wide inputs.
+  (def- spde-fixed ((n int)) -> i64 (if (fixnump n) n 0))
+
+  ;; Bound each radix-2 axis by the read-only FFT implementation's ceiling.
+  (def- axis? ((n int)) -> bool
+    (and (fixnump n) (fx>= n 4) (fx<= n (fft/fft-max-len)) (fx= (fxand n (fx- n 1)) 0)))
+
+  ;; Check dimensions before multiplication. The singleton y axis denotes a 1D transform.
+  (def spde-shape? ((nx int) (ny int) (lim SpectralPdeLimits)) -> bool
+    (and (spde-limits-valid? lim) (axis? nx) (fixnump nx) (fixnump ny)
+         (or (fx= ny 1) (axis? ny))
+         (fx<= ny (fx/ (spde-fixed (spectralpdelimits-cells lim)) nx))
+         (fx<= ny (fx/ (fft/fft-max-len) nx))))
+
+  ;; Admit zero steps (identity), never negative or boxed work counts.
+  (def spde-steps? ((steps int) (lim SpectralPdeLimits)) -> bool
+    (and (spde-limits-valid? lim) (fixnump steps) (fx>= steps 0)
+         (fx<= steps (spde-fixed (spectralpdelimits-steps lim)))))
+
+  ;; Self-difference excludes both NaNs and infinities.
+  (def spde-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Refuse non-finite time increments and physical scales.
+  (def spde-positive? ((x f64)) -> bool (and (spde-finite? x) (f64> x 0.0)))
+
+  ;; Require a representable fundamental angular wavenumber.
+  (def spde-period? ((x f64)) -> bool
+    (and (spde-positive? x) (spde-positive? (f64/ 6.283185307179586 x))))
+
+  ;; Fall back to a scalar scan when the fast finite-sum sufficient test overflows.
+  (def- finite-tail? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (spde-finite? (at v i)) (finite-tail? v (fx+ i 1) n))))
+
+  ;; Check each physical lane if cancellation or overflow makes the reduction inconclusive.
+  (def spde-finite-vector? ((v f64-vec)) -> bool
+    (or (spde-finite? (f64-vec-sum v)) (finite-tail? v 0 (len v))))
+
+  ;; Translate an already validated natural FFT index to its signed angular wavenumber.
+  (def- wave ((i i64) (n i64) (fundamental f64)) -> f64
+    (f64* fundamental (f64 (if (fx< i (fx/ n 2)) i (fx- i n)))))
+
+  ;; The strict 2/3 cutoff drops equality at the alias boundary as well as Nyquist.
+  (def- keep? ((i i64) (n i64)) -> bool
+    (fx< (fx* 3 (if (fx< i (fx/ n 2)) i (fx- n i))) n))
+
+  (type C (pair f64 f64))
+  (type Cv fft/ComplexVec)
+
+  ;; Complex sum for contour coefficients.
+  (def- c+ ((a C) (b C)) -> C (cons (f64+ (car a) (car b)) (f64+ (cdr a) (cdr b))))
+
+  ;; Complex difference for the phi-function recurrence.
+  (def- c- ((a C) (b C)) -> C (cons (f64- (car a) (car b)) (f64- (cdr a) (cdr b))))
+
+  ;; Scale both lanes without requiring a complex multiply.
+  (def- cscale ((a C) (s f64)) -> C (cons (f64* (car a) s) (f64* (cdr a) s)))
+
+  ;; Product used only in scalar contour setup, not the packed stepping kernel.
+  (def- c* ((a C) (b C)) -> C
+    (cons (f64- (f64* (car a) (car b)) (f64* (cdr a) (cdr b)))
+          (f64+ (f64* (car a) (cdr b)) (f64* (cdr a) (car b)))))
+
+  ;; Scale the denominator before squaring, including extremely stiff negative modes.
+  (def- cinv ((a C)) -> C
+    (let* ((x (car a)) (y (cdr a))
+           (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (ay (if (f64< y 0.0) (f64- 0.0 y) y))
+           (s (if (f64> ax ay) ax ay)) (u (f64/ x s)) (v (f64/ y s))
+           (d (f64+ (f64* u u) (f64* v v))))
+      (cons (f64/ (f64/ u d) s) (f64/ (f64/ (f64- 0.0 v) d) s))))
+
+  ;; Evaluate exp(z), avoiding unnecessary phase work for a real argument.
+  (def- cexp ((z C)) -> C
+    (let ((a (math/exp (car z))) (b (cdr z)))
+      (if (or (f64= b 0.0) (f64= a 0.0)) (cons a 0.0)
+        (cons (f64* a (math/cos b)) (f64* a (math/sin b))))))
+
+  ;; Sum phi_j(z) = sum z^k / (k+j)! without allocating a pair for each Taylor term.
+  (def- phi-terms ((x f64) (y f64) (j i64) (k i64) (a f64) (b f64) (u f64) (v f64)) -> C
+    (if (fx= k 19) (cons u v)
+      (let* ((s (f64/ 1.0 (f64 (fx+ k j))))
+             (re (f64* (f64- (f64* a x) (f64* b y)) s))
+             (im (f64* (f64+ (f64* a y) (f64* b x)) s)))
+        (phi-terms x y j (fx+ k 1) re im (f64+ u re) (f64+ v im)))))
+
+  ;; Seed the removable-singularity expansion at 1/j!.
+  (def- phi-series ((z C) (j i64) (initial f64)) -> C
+    (phi-terms (car z) (cdr z) j 1 initial 0.0 initial 0.0))
+
+  ;; Store the four quadrature integrands together to share the exponentials and reciprocal.
+  (struct Weights (q C) (f1 C) (f2 C) (f3 C))
+
+  ;; Express the Kassam-Trefethen rational formulas in the entire phi-function basis.
+  (def- combine-phi ((q C) (p1 C) (p2 C) (p3 C)) -> Weights
+    (let ((four (cscale p3 4.0)))
+      (make-weights q (c+ (c- p1 (cscale p2 3.0)) four) (c- p2 (cscale p3 2.0)) (c- four p2))))
+
+  ;; Bound the exponential correction without squaring either potentially huge lane.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Bound |exp(z)| times |z| before dropping the exponential corrections on the far left.
+  (def- exp-negligible? ((z C) (e C)) -> bool
+    (and (not (f64> (car z) -40.0))
+         (or (and (f64= (car e) 0.0) (f64= (cdr e) 0.0))
+             (f64< (f64* (f64+ (f64* -1.0 (car z)) (fabs (cdr z)))
+                         (f64+ (fabs (car e)) (fabs (cdr e)))) 1.0e-17))))
+
+  ;; Factor the inverse powers before combining terms. In stiff decay f1/f2 are O(z^-2), not O(z^-1).
+  (def- inverse-weights ((z C) (e C) (eh C)) -> Weights
+    (let* ((inv (cinv z)) (inv2 (c* inv inv)) (one (cons 1.0 0.0))
+           (four (cscale inv 4.0)) (two (cscale inv 2.0))
+           (q (c* (c- eh one) inv))
+           (a (cscale (c* (c+ one four) inv2) -1.0))
+           (b (c* (c+ one two) inv2))
+           (c (cscale (c* (c+ one (c* (c+ (cons 3.0 0.0) four) inv)) inv) -1.0)))
+      (if (exp-negligible? z e) (make-weights q a b c)
+        (make-weights q
+          (c+ a (c* (c* e inv) (c+ one (c* (c+ (cons -3.0 0.0) four) inv))))
+          (c+ b (c* (c* e inv2) (c- one two)))
+          (c+ c (c* (c* e inv2) (c- four one)))))))
+
+  ;; A circle can cross zero even when its center is nonzero. Use the analytic series there.
+  (def- integrand ((z C) (e C) (eh C)) -> Weights
+    (if (and (f64> (car z) -1.0) (f64< (car z) 1.0) (f64> (cdr z) -1.0) (f64< (cdr z) 1.0)
+             (f64< (f64+ (f64* (car z) (car z)) (f64* (cdr z) (cdr z))) 1.0))
+      (combine-phi (cscale (phi-series (cscale z 0.5) 1 1.0) 0.5)
+        (phi-series z 1 1.0) (phi-series z 2 0.5) (phi-series z 3 0.16666666666666666))
+      (inverse-weights z e eh)))
+
+  ;; Cache the contour shifts and their exponentials once per integration.
+  (struct Root (shift C) (e C) (eh C))
+
+  ;; Place the conjugate pairs in mirrored order so the real branch can sum only the first half.
+  (def- roots-loop ((i i64) (acc (list Root))) -> (list Root)
+    (if (fx< i 0) acc
+      (let* ((j (if (fx< i 16) i (fx- 31 i))) (theta (f64* 0.19634954084936207 (f64+ (f64 j) 0.5)))
+             (s (math/sin theta)) (z (cons (math/cos theta) (if (fx< i 16) s (f64- 0.0 s)))))
+        (roots-loop (fx- i 1) (cons (make-root z (cexp z) (cexp (cscale z 0.5))) acc)))))
+
+  ;; Split exp(z+r) into exp(z)exp(r) so adding the shift cannot lose bits of a large phase.
+  (def- contour ((z C) (e C) (eh C) (roots (list Root)) (left i64) (sum Weights)) -> Weights
+    (if (fx= left 0) sum
+      (let* ((k (car roots)) (w (integrand (c+ z (root-shift k)) (c* e (root-e k)) (c* eh (root-eh k)))))
+        (contour z e eh (cdr roots) (fx- left 1)
+          (make-weights (c+ (weights-q sum) (weights-q w)) (c+ (weights-f1 sum) (weights-f1 w))
+                        (c+ (weights-f2 sum) (weights-f2 w)) (c+ (weights-f3 sum) (weights-f3 w)))))))
+
+  ;; Divide quadrature by its sample count, imposing reality for paired contours.
+  (def- average ((a C) (dt f64) (real? bool)) -> C
+    (if real? (cons (f64* (f64* (car a) 0.0625) dt) 0.0)
+      (cscale (cscale a 0.03125) dt)))
+
+  ;; The analytic zero limit is classical RK4. For nonzero symbols use the full contour.
+  (def- weights ((z C) (dt f64) (roots (list Root))) -> Weights
+    (let ((zero (cons 0.0 0.0)) (real? (f64= (cdr z) 0.0)))
+      (if (and real? (f64= (car z) 0.0))
+        (let ((h6 (cons (f64/ dt 6.0) 0.0))) (make-weights (cons (f64* dt 0.5) 0.0) h6 h6 h6))
+        (let* ((v (contour z (cexp z) (cexp (cscale z 0.5)) roots (if real? 16 32) (make-weights zero zero zero zero))))
+          (make-weights (average (weights-q v) dt real?) (average (weights-f1 v) dt real?)
+            (average (weights-f2 v) dt real?) (average (weights-f3 v) dt real?))))))
+
+  ;; Limit the phase to the accurately reduced range of the pure trigonometric implementation.
+  (def- phase? ((a f64)) -> bool (and (spde-finite? a) (not (f64< a -1048574.0)) (not (f64> a 1048574.0))))
+
+  ;; Leave one unit of exponent headroom for the complex integration circle.
+  (def- center? ((a f64) (b f64)) -> bool (and (spde-finite? a) (not (f64> a 705.0)) (phase? b)))
+
+  ;; Reject a coefficient rather than letting a non-finite value enter a stage.
+  (def- cfinite? ((a C)) -> bool (and (spde-finite? (car a)) (spde-finite? (cdr a))))
+
+  ;; Expose the four scalar contour weights in Q, f1, f2, f3 order for independent checks.
+  (def spde-etd-weights ((lr f64) (li f64) (dt f64)) -> (r/Result (list C) str)
+    (let* ((x (f64* lr dt)) (y (f64* li dt)))
+      (if (not (and (spde-positive? dt) (center? x y))) (r/Err "spectral PDE: invalid ETD symbol or time step")
+        (let* ((w (weights (cons x y) dt (roots-loop 31 nil)))
+               (q (weights-q w)) (f1 (weights-f1 w)) (f2 (weights-f2 w)) (f3 (weights-f3 w)))
+          (if (and (cfinite? q) (cfinite? f1) (cfinite? f2) (cfinite? f3))
+            (r/Ok (list q f1 f2 f3)) (r/Err "spectral PDE: ETD weight overflow"))))))
+
+  ;; One reusable spectral diagonal, distinct from a checked FFT result.
+  (struct Diag (re f64-vec) (im f64-vec))
+
+  ;; The six diagonals used by the Cox-Matthews stages. Real symbols need no cross-lane products.
+  (struct EtPlan (e Diag) (eh Diag) (q Diag) (f1 Diag) (f2 Diag) (f3 Diag) (real? bool))
+
+  ;; Select real arithmetic only if every imaginary symbol is exactly zero.
+  (def- zero-lanes? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (f64= (at v i) 0.0) (zero-lanes? v (fx+ i 1) n))))
+
+  ;; Build both lanes together using one sample-specific scalar setup.
+  (def- build-diag ((op (fn (i64) C)) (i i64) (n i64) (re !f64-vec) (im !f64-vec)) -> Diag
+    (if (fx= i n) (make-diag re im)
+      (let ((z (funcall op i))) (build-diag op (fx+ i 1) n (put re i (car z)) (put im i (cdr z))))))
+
+  ;; Use independent packed storage for each diagonal.
+  (def- diagonal ((n i64) (op (fn (i64) C))) -> Diag
+    (build-diag op 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+
+  ;; Fill all four weight diagonals in one pass over the symbols.
+  (def- weight-diags ((lr f64-vec) (li f64-vec) (h f64) (roots (list Root))
+                      (i i64) (n i64) (qr !f64-vec) (qi !f64-vec) (ar !f64-vec) (ai !f64-vec)
+                      (br !f64-vec) (bi !f64-vec) (cr !f64-vec) (ci !f64-vec)) -> (r/Result (list Diag) str)
+    (if (fx= i n) (r/Ok (list (make-diag qr qi) (make-diag ar ai) (make-diag br bi) (make-diag cr ci)))
+      (let* ((x (f64* h (at lr i))) (y (f64* h (at li i))))
+        (if (not (center? x y)) (r/Err "spectral PDE: invalid ETD symbol or time step")
+          (let* ((w (weights (cons x y) h roots)) (q (weights-q w)) (a (weights-f1 w))
+                 (b (weights-f2 w)) (c (weights-f3 w)))
+            (if (and (cfinite? q) (cfinite? a) (cfinite? b) (cfinite? c))
+              (weight-diags lr li h roots (fx+ i 1) n (put qr i (car q)) (put qi i (cdr q))
+                (put ar i (car a)) (put ai i (cdr a)) (put br i (car b)) (put bi i (cdr b))
+                (put cr i (car c)) (put ci i (cdr c)))
+              (r/Err "spectral PDE: ETD weight overflow")))))))
+
+  ;; Build integrating factors only after the contour pass validates every mode.
+  (def- plan ((lr f64-vec) (li f64-vec) (dt f64) (n i64)) -> (r/Result EtPlan str)
+    (ok-let
+      ((ws (weight-diags lr li dt (roots-loop 31 nil) 0 n
+             (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+             (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+      (r/Ok (make-etplan
+        (diagonal n (lambda ((i i64)) -> C (cexp (cons (f64* dt (at lr i)) (f64* dt (at li i))))))
+        (diagonal n (lambda ((i i64)) -> C (cexp (cscale (cons (f64* dt (at lr i)) (f64* dt (at li i))) 0.5))))
+        (nth 0 ws) (nth 1 ws) (nth 2 ws) (nth 3 ws) (zero-lanes? li 0 n)))))
+
+  ;; Apply the real lane of a diagonal, skipping cross-lane work for real symbols.
+  (def- apply-re ((d Diag) (v Cv) (real? bool)) -> f64-vec
+    (let ((a (f64-vec-mul (diag-re d) (fft/complexvec-re v))))
+      (if real? a (f64-vec-add a (f64-vec-scale (f64-vec-mul (diag-im d) (fft/complexvec-im v)) -1.0)))))
+
+  ;; Apply the imaginary lane of a diagonal, with the real-only fast path.
+  (def- apply-im ((d Diag) (v Cv) (real? bool)) -> f64-vec
+    (let ((b (f64-vec-mul (diag-re d) (fft/complexvec-im v))))
+      (if real? b (f64-vec-add (f64-vec-mul (diag-im d) (fft/complexvec-re v)) b))))
+
+  ;; Compute the two-input ETD stage, checking its lanes before invoking the nonlinear RHS.
+  (def- stage ((e Diag) (u Cv) (q Diag) (v Cv) (real? bool)) -> (r/Result Cv str)
+    (fft/complex-vec-new (f64-vec-add (apply-re e u real?) (apply-re q v real?))
+      (f64-vec-add (apply-im e u real?) (apply-im q v real?))))
+
+  ;; Refuse a callback with the wrong spectrum shape before any packed arithmetic.
+  (def- rhs ((f (fn (Cv) (r/Result Cv str))) (u Cv)) -> (r/Result Cv str)
+    (ok-let ((v (funcall f u)))
+      (if (and (fx= (fft/complex-vec-len u) (fft/complex-vec-len v))
+               (fx= (fft/complex-vec-len u) (len (fft/complexvec-im v))))
+        (r/Ok v) (r/Err "spectral PDE: nonlinear RHS returned the wrong shape"))))
+
+  ;; Complete one Cox-Matthews ETDRK4 step in spectral space.
+  (def- step ((p EtPlan) (v Cv) (f (fn (Cv) (r/Result Cv str)))) -> (r/Result Cv str)
+    (let ((e (etplan-eh p)) (q (etplan-q p)) (wide (etplan-e p)) (real? (etplan-real? p)))
+      (ok-let
+        ((nv (rhs f v)) (a (stage e v q nv real?)) (na (rhs f a)) (b (stage e v q na real?)) (nb (rhs f b))
+         (two-nb-nv (fft/complex-vec-new (f64-vec-add (f64-vec-scale (fft/complexvec-re nb) 2.0) (f64-vec-scale (fft/complexvec-re nv) -1.0))
+                      (f64-vec-add (f64-vec-scale (fft/complexvec-im nb) 2.0) (f64-vec-scale (fft/complexvec-im nv) -1.0))))
+         (c (stage e a q two-nb-nv real?)) (nc (rhs f c))
+         (mid (fft/complex-vec-new (f64-vec-scale (f64-vec-add (fft/complexvec-re na) (fft/complexvec-re nb)) 2.0)
+                 (f64-vec-scale (f64-vec-add (fft/complexvec-im na) (fft/complexvec-im nb)) 2.0))))
+        (let ((d1 (etplan-f1 p)) (d2 (etplan-f2 p)) (d3 (etplan-f3 p)))
+          (fft/complex-vec-new
+            (f64-vec-add (f64-vec-add (apply-re wide v real?) (apply-re d1 nv real?)) (f64-vec-add (apply-re d2 mid real?) (apply-re d3 nc real?)))
+            (f64-vec-add (f64-vec-add (apply-im wide v real?) (apply-im d1 nv real?)) (f64-vec-add (apply-im d2 mid real?) (apply-im d3 nc real?))))))))
+
+  ;; Keep the integration in spectral space and stop on the first failed stage.
+  (def- etd-loop ((p EtPlan) (v Cv) (f (fn (Cv) (r/Result Cv str))) (n i64)) -> (r/Result Cv str)
+    (if (fx= n 0) (r/Ok v)
+      (ok-let ((next (step p v f))) (etd-loop p next f (fx- n 1)))))
+
+  ;; Integrate a diagonal semilinear ODE on caller-supplied Fourier lanes.
+  (def spde-etd-integrate ((v Cv) (lr f64-vec) (li f64-vec) (dt f64) (steps int) (lim SpectralPdeLimits)
+                           (f (fn (Cv) (r/Result Cv str)))) -> (r/Result Cv str)
+    (let ((n (fft/complex-vec-len v)))
+      (cond
+        ((not (and (spde-shape? n 1 lim) (spde-steps? steps lim) (spde-positive? dt)
+                   (fx= n (len lr)) (fx= n (len li)) (fx= n (len (fft/complexvec-im v)))
+                   (spde-finite-vector? (fft/complexvec-re v)) (spde-finite-vector? (fft/complexvec-im v))
+                   (spde-finite-vector? lr) (spde-finite-vector? li)))
+         (r/Err "spectral PDE: invalid ETD shape, symbol, or time budget"))
+        ((fx= (spde-fixed steps) 0) (r/Ok v))
+        (t (ok-let ((p (plan lr li dt n))) (etd-loop p v f (spde-fixed steps)))))))
+
+  ;; Build a real spectral multiplier in natural FFT order.
+  (def- real-diag ((op (fn (i64) f64)) (i i64) (n i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i n) v (real-diag op (fx+ i 1) n (put v i (funcall op i)))))
+
+  ;; Multiply by i*k times the equation's conservative flux factor, after nonlinear projection.
+  (def- real-rhs ((v Cv) (p fft/FftPlan) (g f64-vec)) -> (r/Result Cv str)
+    (ok-let
+      ((u (fft/ifft-with-plan v p))
+       (sq (fft/complex-vec-from-real (f64-vec-mul (fft/complexvec-re u) (fft/complexvec-re u))))
+       (w (fft/fft-with-plan sq p)))
+      (fft/complex-vec-new (f64-vec-scale (f64-vec-mul g (fft/complexvec-im w)) -1.0)
+        (f64-vec-mul g (fft/complexvec-re w)))))
+
+  ;; Set the symbol of every discarded mode to zero rather than evolving filtered noise.
+  (def- real-symbol ((k f64) (kdv? bool)) -> f64
+    (let ((k2 (f64* k k))) (if kdv? (f64* k k2) (f64* k2 (f64- 1.0 k2)))))
+
+  ;; Project the initial condition as well as the flux, preventing aliasing at the first stage.
+  (def- real-run ((u f64-vec) (n i64) (length f64) (dt f64) (steps int) (lim SpectralPdeLimits) (kdv? bool)) -> (r/Result f64-vec str)
+    (let* ((base (f64/ 6.283185307179586 length)) (zero (f64-vec-make n 0.0))
+           (mask (real-diag (lambda ((i i64)) -> f64 (if (keep? i n) 1.0 0.0)) 0 n (f64-vec-make n 0.0)))
+           (symb (real-diag (lambda ((i i64)) -> f64 (if (keep? i n) (real-symbol (wave i n base) kdv?) 0.0)) 0 n (f64-vec-make n 0.0)))
+           (g (real-diag (lambda ((i i64)) -> f64 (if (keep? i n) (f64* (if kdv? -3.0 -0.5) (wave i n base)) 0.0)) 0 n (f64-vec-make n 0.0))))
+      (ok-let
+        ((p (fft/fft-plan-create n)) (c (fft/complex-vec-from-real u)) (v (fft/fft-with-plan c p))
+         (projected (fft/complex-vec-new (f64-vec-mul mask (fft/complexvec-re v)) (f64-vec-mul mask (fft/complexvec-im v))))
+         (end (spde-etd-integrate projected (if kdv? zero symb) (if kdv? symb zero) dt steps lim
+                (lambda ((a Cv)) -> (r/Result Cv str) (real-rhs a p g))))
+         (out (fft/ifft-with-plan end p)))
+        (r/Ok (fft/complexvec-re out)))))
+
+  ;; Share validation and identity semantics between the two quadratic 1D equations.
+  (def- quadratic-run ((u f64-vec) (n int) (length f64) (dt f64) (steps int) (lim SpectralPdeLimits) (kdv? bool)) -> (r/Result f64-vec str)
+    (cond
+      ((not (and (spde-shape? n 1 lim) (spde-period? length) (spde-positive? dt) (spde-steps? steps lim)
+                 (fx= (spde-fixed n) (len u)) (spde-finite-vector? u))) (r/Err "spectral PDE: invalid 1D grid, time step, or field"))
+      ((fx= (spde-fixed steps) 0) (r/Ok u))
+      (t (real-run u (spde-fixed n) length dt steps lim kdv?))))
+
+  ;; Integrate Kuramoto-Sivashinsky with the 2/3-rule projection and exact linear exponentials.
+  (def spde-ks-run ((u f64-vec) (n int) (length f64) (dt f64) (steps int) (lim SpectralPdeLimits)) -> (r/Result f64-vec str)
+    (quadratic-run u n length dt steps lim nil))
+
+  ;; Integrate KdV with the complex dispersive ETD diagonal and projected quadratic flux.
+  (def spde-kdv-run ((u f64-vec) (n int) (length f64) (dt f64) (steps int) (lim SpectralPdeLimits)) -> (r/Result f64-vec str)
+    (quadratic-run u n length dt steps lim t))
+
+  ;; Reject excessive phase as well as overflow before calling the pure trigonometric kernels.
+  (def- rotate ((theta f64)) -> C
+    (if (phase? theta) (cons (math/cos theta) (math/sin theta))
+      (let ((nan (f64/ 0.0 0.0))) (cons nan nan))))
+
+  ;; The dispersive half-step solves psi_t = (i/2) psi_xx exactly.
+  (def- linear-rotation ((n i64) (base f64) (stepsize f64)) -> Diag
+    (diagonal n (lambda ((i i64)) -> C
+      (let* ((k (wave i n base)) (theta (f64* (f64* -0.25 stepsize) (f64* k k)))) (rotate theta)))))
+
+  ;; Rotate each physical sample by h |psi|^2, the exact nonlinear flow.
+  (def- nls-kick ((a f64-vec) (b f64-vec) (h f64) (i i64) (n i64) (re !f64-vec) (im !f64-vec)) -> (r/Result Cv str)
+    (if (fx= i n) (fft/complex-vec-new re im)
+      (let* ((x (at a i)) (y (at b i)) (theta (f64* h (f64+ (f64* x x) (f64* y y)))))
+        (if (not (phase? theta)) (r/Err "spectral PDE: nonlinear phase overflow or outside accurate range")
+          (let* ((s (math/sin theta))
+                 ;; On the principal small-angle branch the positive cosine follows from the unit circle.
+                 (c (if (and (f64< theta 0.125) (f64> theta -0.125))
+                      (f64sqrt (f64- 1.0 (f64* s s))) (math/cos theta))))
+            (nls-kick a b h (fx+ i 1) n (put re i (f64- (f64* c x) (f64* s y)))
+              (put im i (f64+ (f64* s x) (f64* c y)))))))))
+
+  ;; Apply a precomputed dispersive phase without normalizing or filtering the spectrum.
+  (def- rotate-spectrum ((d Diag) (v Cv)) -> (r/Result Cv str)
+    (fft/complex-vec-new (apply-re d v nil) (apply-im d v nil)))
+
+  ;; Carry a Strang step from spectral space back to spectral space.
+  (def- strang ((v Cv) (p fft/FftPlan) (d Diag) (h f64) (n i64)) -> (r/Result Cv str)
+    (ok-let
+      ((a (rotate-spectrum d v)) (u (fft/ifft-with-plan a p))
+       (b (nls-kick (fft/complexvec-re u) (fft/complexvec-im u) h 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+       (w (fft/fft-with-plan b p)))
+      (rotate-spectrum d w)))
+
+  ;; Compose adjacent linear half-steps exactly, so Yoshida does not redo a diagonal multiply.
+  (def- nls-kick-spectral ((v Cv) (p fft/FftPlan) (d Diag) (h f64) (n i64)) -> (r/Result Cv str)
+    (ok-let
+      ((a (rotate-spectrum d v)) (u (fft/ifft-with-plan a p))
+       (b (nls-kick (fft/complexvec-re u) (fft/complexvec-im u) h 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+      (fft/fft-with-plan b p)))
+
+  ;; Carry the symmetric z1, z0, z1 Yoshida composition in Fourier space.
+  (def- yoshida ((v Cv) (p fft/FftPlan) (a Diag) (b Diag) (h1 f64) (h0 f64) (n i64)) -> (r/Result Cv str)
+    (ok-let
+      ((v1 (nls-kick-spectral v p a h1 n)) (v2 (nls-kick-spectral v1 p b h0 n)) (v3 (nls-kick-spectral v2 p b h1 n)))
+      (rotate-spectrum a v3)))
+
+  ;; Stop at the first failed substep; the final inverse transform is also checked.
+  (def- split-loop ((v Cv) (p fft/FftPlan) (a Diag) (b Diag) (h1 f64) (h0 f64) (n i64) (steps i64) (fourth? bool)) -> (r/Result Cv str)
+    (if (fx= steps 0) (fft/ifft-with-plan v p)
+      (ok-let ((next (if fourth? (yoshida v p a b h1 h0 n) (strang v p a h1 n))))
+        (split-loop next p a b h1 h0 n (fx- steps 1) fourth?))))
+
+  ;; Accumulate the square norm on the physical grid, before applying quadrature weights.
+  (def- discrete-mass ((v Cv)) -> f64
+    (let ((a (fft/complexvec-re v)) (b (fft/complexvec-im v)))
+      (f64+ (f64-vec-dot a a) (f64-vec-dot b b))))
+
+  ;; Correct unitary roundoff only once, at the output. Reject drift outside the step-scaled roundoff budget.
+  (def- restore-mass ((initial Cv) (out Cv) (steps i64)) -> (r/Result Cv str)
+    (let* ((a (discrete-mass initial)) (b (discrete-mass out))
+           (tiny 2.2250738585072014e-308))
+      (cond
+        ((not (and (spde-finite? a) (spde-finite? b))) (r/Err "spectral PDE: NLS mass overflow"))
+        ((or (f64= a b) (and (f64< a tiny) (f64< b tiny))) (r/Ok out))
+        ((or (f64< a tiny) (f64< b tiny)) (r/Err "spectral PDE: unrepresentable NLS mass correction"))
+        (t (let* ((ratio (f64/ a b)) (drift (f64- ratio 1.0))
+                  (tol (f64* 1.4210854715202004e-14 (f64 (fx+ steps 1)))))
+             (if (and (f64< drift tol) (f64> drift (f64- 0.0 tol)))
+               (let ((s (f64sqrt ratio)))
+                 (fft/complex-vec-new (f64-vec-scale (fft/complexvec-re out) s) (f64-vec-scale (fft/complexvec-im out) s)))
+               (r/Err "spectral PDE: NLS mass escaped the roundoff budget")))))))
+
+  ;; Precompute all distinct half-step factors once, including the combined Yoshida factor.
+  (def- split-run ((v Cv) (n i64) (length f64) (dt f64) (steps i64) (fourth? bool)) -> (r/Result Cv str)
+    (let* ((base (f64/ 6.283185307179586 length)) (h1 (if fourth? (f64* 1.3512071919596578 dt) dt))
+           (h0 (if fourth? (f64* -1.7024143839193153 dt) 0.0)) (a (linear-rotation n base h1))
+           (b (if fourth? (linear-rotation n base (f64+ h1 h0)) a)))
+      (ok-let ((p (fft/fft-plan-create n)) (u (fft/fft-with-plan v p))
+               (out (split-loop u p a b h1 h0 n steps fourth?)))
+        (restore-mass v out steps))))
+
+  ;; Run focusing cubic NLS with unitary Strang (2) or Yoshida (4) composition.
+  (def spde-nls-run ((re f64-vec) (im f64-vec) (n int) (length f64) (dt f64) (steps int) (order int) (lim SpectralPdeLimits)) -> (r/Result Cv str)
+    (if (not (and (spde-shape? n 1 lim) (spde-period? length) (spde-positive? dt) (spde-steps? steps lim)
+                  (fixnump order) (or (fx= order 2) (fx= order 4))
+                  (fx= (spde-fixed n) (len re)) (fx= (len re) (len im))))
+      (r/Err "spectral PDE: invalid NLS grid, order, time step, or field length")
+      (ok-let ((v (fft/complex-vec-new re im)))
+        (if (fx= (spde-fixed steps) 0) (r/Ok v)
+          (split-run v (spde-fixed n) length dt (spde-fixed steps) (fx= (spde-fixed order) 4)))))))
