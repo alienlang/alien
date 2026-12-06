@@ -131,10 +131,10 @@
   (defmacro lit-true (m lit) (list 'fx= (list 'i32-vec-ref m (list 'fx+ 256 lit)) 1))
   ;; True when literal lit is assigned false.
   (defmacro lit-false (m lit) (list 'fx= (list 'i32-vec-ref m (list 'fx+ 256 lit)) -1))
-  ;; Record address of a literal given the literal record base.
-  (defmacro lrec (rb lit) (list 'fx+ rb (list 'fx* 6 lit)))
-  ;; Record address of a variable given the variable record base.
-  (defmacro vrec (vb v) (list 'fx+ vb (list 'fx* 6 v)))
+  ;; Record address of a literal given the literal record base (6 words/lit via shift-add).
+  (defmacro lrec (rb lit) (list 'let (list (list 'sa--k lit)) (list 'fx+ rb (list 'fx+ (list 'fxshl 'sa--k 2) (list 'fxshl 'sa--k 1)))))
+  ;; Record address of a variable given the variable record base (6 words/var via shift-add).
+  (defmacro vrec (vb v) (list 'let (list (list 'sa--k v)) (list 'fx+ vb (list 'fx+ (list 'fxshl 'sa--k 2) (list 'fxshl 'sa--k 1)))))
   ;; Adds d to slot k of the affine vector variable m (k is evaluated twice and must not read m; d must not read m).
   (defmacro add-slot (m k d) (list 'let (list (list 'sa--old (list 'i32-vec-ref m k))) (list 'put m k (list 'fx+ 'sa--old d))))
 
@@ -155,21 +155,25 @@
                (mk (fx+ mb (fx* 2 v))))
           (if (fx= (i32-vec-ref buf mk) id)
             (let ((t2 (or taut (not (fx= (i32-vec-ref buf (fx+ mk 1)) lit))))) (norm-clause buf raw (fx+ i 1) id o k t2 mb))
-            (let* (((buf !i32-vec) (put (put buf mk id) (fx+ mk 1) lit)))
-              (norm-clause (put buf (fx+ o (fx+ k 1)) lit) raw (fx+ i 1) id o (fx+ k 1) taut mb)))))))
+            (let* (((buf !i32-vec) (put (put (put buf mk id) (fx+ mk 1) lit) (fx+ o (fx+ k 1)) lit)))
+              (norm-clause buf raw (fx+ i 1) id o (fx+ k 1) taut mb)))))))
 
   ;; Commits or discards a normalized clause and updates the size counts (slots 0..6) and the read index (slot 7).
   (def- norm-finish ((buf !i32-vec) (o i64) (k i64) (taut bool) (next i64)) -> !i32-vec
     (if taut
       (put buf 7 next)
-      (let* (((buf !i32-vec) (put buf o k))
-             ((buf !i32-vec) (add-slot buf 0 1))
-             ((buf !i32-vec) (put (put buf 2 (fx+ o (fx+ k 1))) 7 next)))
+      (let ((c0 (fx+ (i32-vec-ref buf 0) 1)) (o2 (fx+ o (fx+ k 1))))
         (cond
-          ((fx= k 0) (put buf 1 1))
-          ((fx= k 1) (add-slot buf 6 1))
-          ((fx= k 2) (add-slot buf 5 1))
-          (t (let (((buf !i32-vec) (add-slot buf 3 1))) (add-slot buf 4 k)))))))
+          ((fx= k 2)
+           (let ((c5 (fx+ (i32-vec-ref buf 5) 1)))
+             (put (put (put (put (put buf o 2) 0 c0) 2 o2) 7 next) 5 c5)))
+          ((fx>= k 3)
+           (let ((c3 (fx+ (i32-vec-ref buf 3) 1)) (c4 (fx+ (i32-vec-ref buf 4) k)))
+             (put (put (put (put (put (put buf o k) 0 c0) 2 o2) 7 next) 3 c3) 4 c4)))
+          ((fx= k 1)
+           (let ((c6 (fx+ (i32-vec-ref buf 6) 1)))
+             (put (put (put (put (put buf o 1) 0 c0) 2 o2) 7 next) 6 c6)))
+          (t (put (put (put (put (put buf o 0) 0 c0) 2 o2) 7 next) 1 1))))))
 
   ;; Normalizes every raw clause from input index i on.
   (def- norm-loop ((buf !i32-vec) (raw i32-vec) (i i64) (id i64) (stop i64) (mb i64)) -> !i32-vec

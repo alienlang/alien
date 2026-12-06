@@ -1,6 +1,7 @@
-// [Alien pure view (js) | 8 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 7 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function cons(a, b) { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -49,7 +50,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_http_client
 
-// export: format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
 
 // import acr_net as net
 
@@ -57,16 +58,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_http_parse
 
-/**
- * Response maps are heterogeneous maps keyed by symbols; under --strict-types this widens a mixed literal
- * to the caller's value type parameter at zero cost (the constant-false join only steers the type checker).
- */
-// local
-/** @template U, V @param {ReadonlyMap<string, U>} m @returns {ReadonlyMap<string, V>} */
-function acr_http_client__hrec(m) {
-  const e = ((0n === 1n) ? sym("hrec") : m);
-  return e;
-}
+/** Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers. */
+/** @typedef {Map<symbol, *>} AcrHttpClient__HttpClientResp */
 
 /**
  * Formats a validated HTTP/1.1 request wire message with sanitized headers, Host, Connection, and Content-Length.
@@ -109,7 +102,7 @@ function acr_http_client__formatHttpRequestWire(host, port, method, reqPath, hea
  * Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
  * responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
  */
-/** @template V @param {bigint} fd @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @caps !io @returns {[(ReadonlyMap<string, V> | null), boolean]} */
+/** @param {bigint} fd @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @caps !io @returns {[(AcrHttpClient__HttpClientResp | null), boolean]} */
 function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1xx) {
   const hr = readHeaderBlock(fd, buf, 65536n, timeoutMs, 0n);
   if ((!(al_eq(al_at(hr, 0n), sym("ok"))))) {
@@ -135,7 +128,8 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
       const headers0 = httpParseHeaders(hdrBlock, hdrStart, hblen);
       const headers = ((headers0 === null) ? new Map() : headers0);
       const hasTe = al_bool(headers.has("transfer-encoding"));
-      const te = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+      const te0 = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+      const te = (stringp(te0) ? te0 : "");
       const hasCl = al_bool(headers.has("content-length"));
       const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
       const upgrade = (
@@ -157,19 +151,20 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
         }
       } else if (al_truthy(noBody)) {
         return cons(
-          acr_http_client__hrec(new Map([
+          new Map([
             [sym(":status"), status],
             [sym(":reason"), reason],
             [sym(":version"), version],
             [sym(":headers"), headers],
             [sym(":body"), ""]
-          ])),
+          ]),
           null
         );
       } else if ((al_truthy(hasTe) && al_truthy(hasCl))) {
         return cons(null, null);
       } else {
-        const cl = (al_truthy(hasCl) ? httpParseNonnegInt((headers.get("content-length") ?? null)) : -1n);
+        const cl0 = (al_truthy(hasCl) ? (headers.get("content-length") ?? null) : "");
+        const cl = ((al_truthy(hasCl) && stringp(cl0)) ? httpParseNonnegInt(cl0) : -1n);
         const br = (al_truthy(hasTe) ? (
           al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")
             ? httpReadChunked(fd, rest0, 16777216n, timeoutMs)
@@ -183,13 +178,13 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
           return cons(null, null);
         } else {
           return cons(
-            acr_http_client__hrec(new Map([
+            new Map([
               [sym(":status"), status],
               [sym(":reason"), reason],
               [sym(":version"), version],
               [sym(":headers"), headers],
               [sym(":body"), al_at(br, 1n)]
-            ])),
+            ]),
             (
               al_truthy((al_truthy(hasTe) ? hasTe : hasCl))
                 ? (
@@ -210,15 +205,15 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
   }
 }
 
-/** Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil. */
+/** Reads and parses an HTTP/1.1 response from connected socket fd, returning response record or nil. */
 // local
-/** @template V @param {bigint} fd @param {string} method @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
+/** @param {bigint} fd @param {string} method @param {bigint} timeoutMs @caps !io @returns {(AcrHttpClient__HttpClientResp | null)} */
 function acr_http_client__readHttpResponse(fd, method, timeoutMs) {
   return head(acr_http_client__readHttpResponseLoop(fd, "", method, timeoutMs, 16n));
 }
 
 /** Validates the request target and performs the request for acr-http-request, returning the response or nil. */
-/** @template K, U, V @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
+/** @template K, U @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(AcrHttpClient__HttpClientResp | null)} */
 function acr_http_client__httpRequestImpl(host, port, method, path, headers, body, timeoutMs) {
   const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
   if ((!(stringp(method) &&
@@ -233,7 +228,7 @@ function acr_http_client__httpRequestImpl(host, port, method, path, headers, bod
 
 /** Connects, writes one validated HTTP/1.1 request, and reads the response for acr-http-request. */
 // local
-/** @template K, U, V @param {string} host @param {bigint} port @param {string} method @param {string} reqPath @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(ReadonlyMap<string, V> | null)} */
+/** @template K, U @param {string} host @param {bigint} port @param {string} method @param {string} reqPath @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(AcrHttpClient__HttpClientResp | null)} */
 function acr_http_client__acrHttpSendRequest(host, port, method, reqPath, headers, body, timeoutMs) {
   const fd = net.acrTcpConnectOpt(host, port, timeoutMs);
   if ((fd === null)) {
@@ -254,10 +249,10 @@ function acr_http_client__acrHttpSendRequest(host, port, method, reqPath, header
 
 /**
  * Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
- * (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp-map next-buf conn1)
+ * (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
  * or #('err nil "" conn1).
  */
-/** @template V @param {tls.Tlsconnection} conn @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @caps !io @returns {[string, (ReadonlyMap<string, V> | null), string, tls.Tlsconnection]} */
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @caps !io @returns {[string, (AcrHttpClient__HttpClientResp | null), string, tls.Tlsconnection]} */
 function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, rem1xx) {
   const __xar_m = tlsReadHeaderBlock(conn, buf, 65536n, timeoutMs, 0n);
   if (false) {
@@ -282,7 +277,8 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
       const headers0 = httpParseHeaders(hdrBlock, hdrStart, hblen);
       const headers = ((headers0 === null) ? new Map() : headers0);
       const hasTe = al_bool(headers.has("transfer-encoding"));
-      const te = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+      const te0 = (al_truthy(hasTe) ? (headers.get("transfer-encoding") ?? null) : "");
+      const te = (stringp(te0) ? te0 : "");
       const hasCl = al_bool(headers.has("content-length"));
       const isInterim = (al_bool((status >= 100n)) && (al_bool((status < 200n)) && al_bool((!(status === 101n)))));
       const upgrade = (
@@ -305,13 +301,13 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
       } else if (al_truthy(noBody)) {
         return [
           sym("ok"),
-          acr_http_client__hrec(new Map([
+          new Map([
             [sym(":status"), status],
             [sym(":reason"), reason],
             [sym(":version"), version],
             [sym(":headers"), headers],
             [sym(":body"), ""]
-          ])),
+          ]),
           rest0,
           c1
         ];
@@ -331,13 +327,13 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
           if (false) {
             return [
               sym("ok"),
-              acr_http_client__hrec(new Map([
+              new Map([
                 [sym(":status"), status],
                 [sym(":reason"), reason],
                 [sym(":version"), version],
                 [sym(":headers"), headers],
                 [sym(":body"), body]
-              ])),
+              ]),
               rest1,
               c2
             ];
@@ -345,7 +341,8 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
           return null;
         }
       } else if (al_truthy(hasCl)) {
-        const cl = httpParseNonnegInt((headers.get("content-length") ?? null));
+        const cl0 = (headers.get("content-length") ?? null);
+        const cl = (stringp(cl0) ? httpParseNonnegInt(cl0) : -1n);
         if (((cl < 0n) || (cl > 16777216n))) {
           return [sym("err"), null, "", c1];
         } else {
@@ -359,13 +356,13 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
           if (false) {
             return [
               sym("ok"),
-              acr_http_client__hrec(new Map([
+              new Map([
                 [sym(":status"), status],
                 [sym(":reason"), reason],
                 [sym(":version"), version],
                 [sym(":headers"), headers],
                 [sym(":body"), body]
-              ])),
+              ]),
               rest1,
               c2
             ];
@@ -388,13 +385,13 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
         if (false) {
           return [
             sym("ok"),
-            acr_http_client__hrec(new Map([
+            new Map([
               [sym(":status"), status],
               [sym(":reason"), reason],
               [sym(":version"), version],
               [sym(":headers"), headers],
               [sym(":body"), body]
-            ])),
+            ]),
             rest1,
             c2
           ];
@@ -406,8 +403,8 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
   return null;
 }
 
-/** Internal implementation of acr-https-fetch-pinned returning (? (map sym v)). */
-/** @template K, U, V @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {string} expectedPub @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(ReadonlyMap<string, V> | null)} */
+/** Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp). */
+/** @template K, U @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {string} expectedPub @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrHttpClient__HttpClientResp | null)} */
 function acr_http_client__httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs) {
   const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
   if ((!(stringp(method) &&

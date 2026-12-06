@@ -998,6 +998,7 @@ xa_be_a64_inst_word_g2(PcVaddr, Lbls, Op, A1, A2, A3, A4) ->
         'fsqrt-d' -> xa_be_a64_dproc2_word(509722624, A1, A2, 0);
         'fmadd-d' -> xa_be_a64_dproc3_word(524288000, A1, A2, A3, A4);
         'fcmp-d' -> xa_be_a64_dproc2_word(509616128, 0, A1, A2);
+        'fcsel-d' -> xa_be_a64_u32((xa_be_a64_dproc2_word(509611008, A1, A2, A3) bor al_wrap((xa_be_a64_cc_code(A4) bsl 12))));
         'fmov-dd' -> xa_be_a64_dproc2_word(509624320, A1, A2, 0);
         'fmov-dx' -> xa_be_a64_dproc2_word(2657550336, A1, A2, 0);
         'fmov-xd' -> xa_be_a64_dproc2_word(2657484800, A1, A2, 0);
@@ -1099,6 +1100,20 @@ xa_be_a64_inst_word_g3(Op, A1, A2, A3, A4) ->
         'v-sha256h2' -> xa_be_a64_dproc2_word(1577078784, A1, A2, A3);
         'v-sha256su0' -> xa_be_a64_dproc2_word(1579689984, A1, A2, 0);
         'v-sha256su1' -> xa_be_a64_dproc2_word(1577082880, A1, A2, A3);
+        'v-aese' -> xa_be_a64_dproc2_word(1311262720, A1, A2, 0);
+        'v-aesmc' -> xa_be_a64_dproc2_word(1311270912, A1, A2, 0);
+        'v-pmull' -> xa_be_a64_dproc2_word(249618432, A1, A2, A3);
+        'v-pmull2' -> xa_be_a64_dproc2_word(1323360256, A1, A2, A3);
+        'v-eor' -> xa_be_a64_dproc2_word(1847598080, A1, A2, A3);
+        'v-ext' -> xa_be_a64_dproc2_word(
+            (1845493760 bor al_wrap((xa_be_a64_chk_u(A4, 15, "ext imm4") bsl 11))),
+            A1,
+            A2,
+            A3
+        );
+        'v-rbit' -> xa_be_a64_dproc2_word(1851807744, A1, A2, 0);
+        'v-zip1-d' -> xa_be_a64_dproc2_word(1321220096, A1, A2, A3);
+        'v-ins-s' -> xa_be_a64_v_copy_word(1308630016, 32, A1, A2, A3);
         _ -> error(("Unknown AArch64 opcode: " ++ al_str(Op)))
     end.
 

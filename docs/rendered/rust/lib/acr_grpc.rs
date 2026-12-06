@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 185 fns, 27 structs | 114 effectful]
-// effects: spawn=11
+// [Alien pure view (rust) | 228 fns, 26 structs | 131 effectful]
+// effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -17,7 +17,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_grpc {
-    // export: grpc-ok, grpc-cancelled, grpc-unknown, grpc-invalid-argument, grpc-deadline-exceeded, grpc-not-found, grpc-already-exists, grpc-permission-denied, grpc-resource-exhausted, grpc-failed-precondition, grpc-aborted, grpc-out-of-range, grpc-unimplemented, grpc-internal, grpc-unavailable, grpc-data-loss, grpc-unauthenticated, grpc-status-name, grpc-code, grpctlsctl, grpctlskeyupdate, grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcreply, make-grpcreply, grpcreply-payload, grpcreply-status, grpcreply-message, grpcreply-trailers, grpcstatus, make-grpcstatus, grpcstatus-status, grpcstatus-message, grpcstatus-trailers, grpcunaryfn, grpcstreamfn, grpcemitter, grpc-emit, grpcroutes, make-grpcroutes, grpcroutes-unary, grpcroutes-stream, grpcunaryfnof, grpcstreamfnof, grpcroutesof, make-grpcroutesof, grpcroutesof-unary, grpcroutesof-stream, grpcunarym, make-grpcunarym, grpcunarym-f, grpcstreamm, make-grpcstreamm, grpcstreamm-f, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcserveropts, make-grpcserveropts, grpcserveropts-max-recv, grpcserveropts-max-send, grpcserveropts-max-streams, grpcserveropts-max-handler-ms, grpcserveropts-acceptors, grpcserveropts-handshake-ms, grpcserveropts-idle-ms, grpc-max-message, grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpcserver, grpcserver-port, grpc-reply-full, grpc-ok, grpc-error, grpc-status-ok, grpc-status-error, grpc-new-routes, grpc-route-unary, grpc-route-stream, grpc-default-server-opts, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-server-start, grpc-server-start-opts, grpc-server-start-tls, grpc-server-start-tls-opts, gsmsg, gsdispatchof, grpc-dispatch-unary, grpc-dispatch-stream, grpc-server-start-dispatch-opts, grpc-server-start-dispatch-tls-opts, grpc-server-port, grpc-server-stop, grpc-connect, grpc-connect-tls, grpc-call, grpc-call-stream, grpc-call-raw, grpc-rekey, grpc-close
+    // export: grpc-ok, grpc-cancelled, grpc-unknown, grpc-invalid-argument, grpc-deadline-exceeded, grpc-not-found, grpc-already-exists, grpc-permission-denied, grpc-resource-exhausted, grpc-failed-precondition, grpc-aborted, grpc-out-of-range, grpc-unimplemented, grpc-internal, grpc-unavailable, grpc-data-loss, grpc-unauthenticated, grpc-status-name, grpc-code, grpctlsctl, grpctlskeyupdate, grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcreply, make-grpcreply, grpcreply-payload, grpcreply-status, grpcreply-message, grpcreply-trailers, grpcstatus, make-grpcstatus, grpcstatus-status, grpcstatus-message, grpcstatus-trailers, grpcunaryfn, grpcstreamfn, grpcemitter, grpc-emit, grpcroutes, make-grpcroutes, grpcroutes-unary, grpcroutes-stream, grpcunaryfnof, grpcstreamfnof, grpcroutesof, make-grpcroutesof, grpcroutesof-unary, grpcroutesof-stream, grpcroutesof-client-stream, grpcroutesof-bidi, grpcunarym, make-grpcunarym, grpcunarym-f, grpcstreamm, make-grpcstreamm, grpcstreamm-f, grpcstream, grpcstream-sid, grpc-stream-recv, grpc-stream-recv-timeout, grpc-stream-send, grpcclientstreamfn, grpcclientstreamfnof, grpcclientstreamm, make-grpcclientstreamm, grpcclientstreamm-f, grpcbidifn, grpcbidifnof, grpcbidim, make-grpcbidim, grpcbidim-f, grpccallinfo, make-grpccallinfo, grpccallinfo-path, grpccallinfo-metadata, grpccallinfo-deadline-ns, grpccallinfo-kind, grpcinterceptres, grpcinterceptallow, grpcinterceptdeny, grpcinterceptorof, grpcinterceptorm, make-grpcinterceptorm, grpcinterceptorm-f, grpcpostinterceptorof, grpcpostinterceptorm, make-grpcpostinterceptorm, grpcpostinterceptorm-f, grpc-route-client-stream, grpc-route-bidi, grpc-with-interceptor, grpc-with-post-interceptor, grpcrecvitem, grpcrecvmsg, grpcrecveof, grpcrecverr, grpcstreamconn, grpcstreamconn-transport, grpcstreamconn-ctl, grpcstreamconn-authority, grpcstreamconn-cipher, grpcstreamconn-alpn, grpcstreamconn-peer-cert, grpcclientstream, grpcclientstream-sid, grpc-stream-connect, grpc-stream-connect-opts, grpc-stream-connect-tls, grpc-stream-connect-tls-opts, grpc-open-bidi, grpc-open-client-stream, grpc-client-send, grpc-client-close-send, grpc-client-recv, grpc-client-recv-timeout, grpc-client-cancel, grpc-client-finish, grpc-stream-rekey, grpc-stream-close, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcserveropts, make-grpcserveropts, grpcserveropts-max-recv, grpcserveropts-max-send, grpcserveropts-max-streams, grpcserveropts-max-handler-ms, grpcserveropts-acceptors, grpcserveropts-handshake-ms, grpcserveropts-idle-ms, grpc-max-message, grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpcserver, grpcserver-port, grpc-reply-full, grpc-ok, grpc-error, grpc-status-ok, grpc-status-error, grpc-new-routes, grpc-route-unary, grpc-route-stream, grpc-default-server-opts, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-server-start, grpc-server-start-opts, grpc-server-start-tls, grpc-server-start-tls-opts, gsmsg, gsdispatchof, grpc-dispatch-unary, grpc-dispatch-stream, grpc-server-start-dispatch-opts, grpc-server-start-dispatch-tls-opts, grpc-server-port, grpc-server-stop, grpc-connect, grpc-connect-tls, grpc-call, grpc-call-stream, grpc-call-raw, grpc-rekey, grpc-close
 
     use acr_net as net;
 
@@ -34,6 +34,8 @@ pub mod acr_grpc {
     use acr_grpc_codec as gc;
 
     use acr_grpc_tls as gt;
+
+    use acr_grpc_stream as gs;
 
     /// gRPC status 0: the call completed successfully.
     pub fn grpc_ok() -> i64 {
@@ -122,71 +124,15 @@ pub mod acr_grpc {
 
     /// Canonical upper-case name of a gRPC status code, or "CODE_<n>" for codes outside 0..16.
     pub fn grpc_status_name(code: i64) -> String {
-        let names = vec![
-            "OK",
-            "CANCELLED",
-            "UNKNOWN",
-            "INVALID_ARGUMENT",
-            "DEADLINE_EXCEEDED",
-            "NOT_FOUND",
-            "ALREADY_EXISTS",
-            "PERMISSION_DENIED",
-            "RESOURCE_EXHAUSTED",
-            "FAILED_PRECONDITION",
-            "ABORTED",
-            "OUT_OF_RANGE",
-            "UNIMPLEMENTED",
-            "INTERNAL",
-            "UNAVAILABLE",
-            "DATA_LOSS",
-            "UNAUTHENTICATED"
-        ];
-        if ((code >= 0) && (code <= 16)) {
-            nth(code, names)
-        } else {
-            concat("CODE_", code.to_string())
-        }
+        gs::grpc_status_name_impl(code)
     }
 
-    /// Status code for a lowercase symbol name ('ok, 'cancelled, 'unknown, 'invalid-argument,
-    /// 'deadline-exceeded, 'not-found, ..., 'unauthenticated), or -1 for an unknown name.
+    /// Status code for a lowercase symbol name ('ok .. 'unauthenticated), or -1 for unknown.
     pub fn grpc_code(name: Symbol) -> i64 {
-        let names = vec![
-            sym("ok"),
-            sym("cancelled"),
-            sym("unknown"),
-            sym("invalid-argument"),
-            sym("deadline-exceeded"),
-            sym("not-found"),
-            sym("already-exists"),
-            sym("permission-denied"),
-            sym("resource-exhausted"),
-            sym("failed-precondition"),
-            sym("aborted"),
-            sym("out-of-range"),
-            sym("unimplemented"),
-            sym("internal"),
-            sym("unavailable"),
-            sym("data-loss"),
-            sym("unauthenticated")
-        ];
-        code_index(names, name, 0)
+        gs::grpc_code_impl(name)
     }
 
-    /// Position of name in names from i, or -1.
-    // local
-    fn code_index(names: Vec<Symbol>, name: Symbol, i: i64) -> i64 {
-        if names.is_none() {
-            -1
-        } else if al_eq(head(names), name) {
-            i
-        } else {
-            code_index(tail(names), name, al_wrap((i + 1)))
-        }
-    }
-
-    /// Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol (defined with
-    /// the split-direction TLS actors in lib/acr_grpc_tls.aln).
+    /// Control messages accepted by a TLS transport writer actor (defined in lib/acr_grpc_tls.aln).
     pub type GrpcTlsCtl = gt::Grpctlsctl;
 
     /// Ask a TLS transport writer to send a KeyUpdate (request-peer also asks the peer to rotate its keys).
@@ -194,18 +140,96 @@ pub mod acr_grpc {
         gt::grpctlskeyupdate(request_peer)
     }
 
-    /// An established TLS 1.3 ALPN h2 link: the actor-backed H2 transport, the writer's control handle,
-    /// and the negotiated cipher suite, ALPN protocol and peer certificate (DER, "" when none).
-    pub struct GrpcTlsLink {
-        pub transport: h2::H2transport,
-        pub ctl: Pid<GrpcTlsCtl>,
-        pub cipher: i64,
-        pub alpn: String,
-        pub peer_cert: String,
+    /// Established TLS 1.3 ALPN h2 link (defined in lib/acr_grpc_stream.aln).
+    pub type GrpcTlsLink = gs::Grpctlslink;
+
+    /// Construct a GrpcTlsLink (re-export wrapper).
+    pub fn make_grpctlslink(tr: h2::H2transport, ctl: Pid<GrpcTlsCtl>, cipher: i64, alpn: String, pc: String) -> GrpcTlsLink {
+        gs::make_grpctlslink(tr, ctl, cipher, alpn, pc)
     }
 
-    pub fn make_grpctlslink(transport: h2::H2transport, ctl: Pid<GrpcTlsCtl>, cipher: i64, alpn: String, peer_cert: String) -> GrpcTlsLink {
-        GrpcTlsLink { transport, ctl, cipher, alpn, peer_cert }
+    /// Transport of a GrpcTlsLink.
+    pub fn grpctlslink_transport(l: GrpcTlsLink) -> h2::H2transport {
+        gs::grpctlslink_transport(l)
+    }
+
+    /// Control pid of a GrpcTlsLink.
+    pub fn grpctlslink_ctl(l: GrpcTlsLink) -> Pid<GrpcTlsCtl> {
+        gs::grpctlslink_ctl(l)
+    }
+
+    /// Negotiated TLS cipher suite of a GrpcTlsLink.
+    pub fn grpctlslink_cipher(l: GrpcTlsLink) -> i64 {
+        gs::grpctlslink_cipher(l)
+    }
+
+    /// Negotiated ALPN protocol of a GrpcTlsLink.
+    pub fn grpctlslink_alpn(l: GrpcTlsLink) -> String {
+        gs::grpctlslink_alpn(l)
+    }
+
+    /// Peer DER certificate of a GrpcTlsLink.
+    pub fn grpctlslink_peer_cert(l: GrpcTlsLink) -> String {
+        gs::grpctlslink_peer_cert(l)
+    }
+
+    /// Incremental receive item for server/client gRPC streams (defined in lib/acr_grpc_stream.aln).
+    pub type GrpcRecvItem = gs::Grpcrecvitem;
+
+    /// Construct a received message item.
+    pub fn grpcrecvmsg(payload: String) -> GrpcRecvItem {
+        gs::grpcrecvmsg(payload)
+    }
+
+    /// Construct an end-of-stream item.
+    pub fn grpcrecveof() -> GrpcRecvItem {
+        gs::grpcrecveof()
+    }
+
+    /// Construct a stream receive error item.
+    pub fn grpcrecverr(code: i64, detail: String) -> GrpcRecvItem {
+        gs::grpcrecverr(code, detail)
+    }
+
+    /// Multiplexed streaming gRPC client connection (defined in lib/acr_grpc_stream.aln).
+    pub type GrpcStreamConn = gs::Grpcstreamconn;
+
+    /// Open client/bidi stream handle on a GrpcStreamConn.
+    pub type GrpcClientStream = gs::Grpcclientstream;
+
+    /// Transport of a GrpcStreamConn.
+    pub fn grpcstreamconn_transport(c: GrpcStreamConn) -> h2::H2transport {
+        gs::grpcstreamconn_transport(c)
+    }
+
+    /// TLS control handle of a GrpcStreamConn.
+    pub fn grpcstreamconn_ctl(c: GrpcStreamConn) -> Option<Pid<GrpcTlsCtl>> {
+        gs::grpcstreamconn_ctl(c)
+    }
+
+    /// Authority string of a GrpcStreamConn.
+    pub fn grpcstreamconn_authority(c: GrpcStreamConn) -> String {
+        gs::grpcstreamconn_authority(c)
+    }
+
+    /// Negotiated TLS cipher of a GrpcStreamConn.
+    pub fn grpcstreamconn_cipher(c: GrpcStreamConn) -> i64 {
+        gs::grpcstreamconn_cipher(c)
+    }
+
+    /// Negotiated ALPN protocol of a GrpcStreamConn.
+    pub fn grpcstreamconn_alpn(c: GrpcStreamConn) -> String {
+        gs::grpcstreamconn_alpn(c)
+    }
+
+    /// Peer DER certificate of a GrpcStreamConn.
+    pub fn grpcstreamconn_peer_cert(c: GrpcStreamConn) -> String {
+        gs::grpcstreamconn_peer_cert(c)
+    }
+
+    /// HTTP/2 stream ID of an open GrpcClientStream.
+    pub fn grpcclientstream_sid(cs: GrpcClientStream) -> i64 {
+        gs::grpcclientstream_sid(cs)
     }
 
     /// Unary handler result: response message bytes (sent only when status is GRPC-OK), status code,
@@ -273,45 +297,173 @@ pub mod acr_grpc {
         GrpcStreamM { f }
     }
 
-    /// Route tables keyed by "/<service>/<method>"; the covariant !e publishes every handler's effects,
-    /// so one table may mix pure and effectful methods and the server dispatches them statically.
+    /// Handle given to a client-streaming or bidirectional handler for incremental recv and optional send.
+    pub struct GrpcStream {
+        pub coord: Pid<GsMsg>,
+        pub sid: i64,
+        pub can_send: bool,
+    }
+
+    pub fn make_grpcstream(coord: Pid<GsMsg>, sid: i64, can_send: bool) -> GrpcStream {
+        GrpcStream { coord, sid, can_send }
+    }
+
+    /// Client-streaming method implementation: (metadata, stream) -> GrpcReply, effects !e.
+    pub type GrpcClientStreamFnOf = Box<dyn Fn(HashMap<String, String>, GrpcStream) -> GrpcReply>;
+
+    /// Client-streaming handler at the default ACR handler effects.
+    pub type GrpcClientStreamFn = GrpcClientStreamFnOf;
+
+    /// One registered client-streaming method wrapper.
+    pub struct GrpcClientStreamM {
+        pub f: GrpcClientStreamFnOf,
+    }
+
+    pub fn make_grpcclientstreamm(f: GrpcClientStreamFnOf) -> GrpcClientStreamM {
+        GrpcClientStreamM { f }
+    }
+
+    /// Bidirectional streaming method implementation: (metadata, stream) -> GrpcStatus, effects !e.
+    pub type GrpcBidiFnOf = Box<dyn Fn(HashMap<String, String>, GrpcStream) -> GrpcStatus>;
+
+    /// Bidirectional streaming handler at the default ACR handler effects.
+    pub type GrpcBidiFn = GrpcBidiFnOf;
+
+    /// One registered bidirectional streaming method wrapper.
+    pub struct GrpcBidiM {
+        pub f: GrpcBidiFnOf,
+    }
+
+    pub fn make_grpcbidim(f: GrpcBidiFnOf) -> GrpcBidiM {
+        GrpcBidiM { f }
+    }
+
+    /// Call context passed to server interceptors: method path, decoded metadata, monotonic deadline ns (0 = none),
+    /// and RPC kind ('unary, 'server-stream, 'client-stream, 'bidi).
+    pub struct GrpcCallInfo {
+        pub path: String,
+        pub metadata: HashMap<String, String>,
+        pub deadline_ns: i64,
+        pub kind: Symbol,
+    }
+
+    pub fn make_grpccallinfo(path: String, metadata: HashMap<String, String>, deadline_ns: i64, kind: Symbol) -> GrpcCallInfo {
+        GrpcCallInfo { path, metadata, deadline_ns, kind }
+    }
+
+    /// Result of a pre-call server interceptor: allow with updated metadata or reject immediately with status.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum GrpcInterceptRes {
+        GrpcInterceptAllow(HashMap<String, String>),
+        GrpcInterceptDeny(i64, String, HashMap<String, String>),
+    }
+
+    /// Pre-call server interceptor function with covariant effect variable !e.
+    pub type GrpcInterceptorOf = Box<dyn Fn(GrpcCallInfo) -> GrpcInterceptRes>;
+
+    /// Nominal wrapper for one pre-call interceptor.
+    pub struct GrpcInterceptorM {
+        pub f: GrpcInterceptorOf,
+    }
+
+    pub fn make_grpcinterceptorm(f: GrpcInterceptorOf) -> GrpcInterceptorM {
+        GrpcInterceptorM { f }
+    }
+
+    /// Post-call server interceptor receiving (info, status, message, trailers) and returning updated trailers.
+    pub type GrpcPostInterceptorOf = Box<dyn Fn(GrpcCallInfo, i64, String, HashMap<String, String>) -> HashMap<String, String>>;
+
+    /// Nominal wrapper for one post-call interceptor.
+    pub struct GrpcPostInterceptorM {
+        pub f: GrpcPostInterceptorOf,
+    }
+
+    pub fn make_grpcpostinterceptorm(f: GrpcPostInterceptorOf) -> GrpcPostInterceptorM {
+        GrpcPostInterceptorM { f }
+    }
+
+    /// Route tables keyed by "/<service>/<method>" plus ordered pre/post interceptor chains; covariant !e
+    /// publishes every handler and interceptor capability statically.
     pub struct GrpcRoutesOf {
         pub unary: HashMap<String, GrpcUnaryM>,
         pub stream: HashMap<String, GrpcStreamM>,
+        pub client_stream: HashMap<String, GrpcClientStreamM>,
+        pub bidi: HashMap<String, GrpcBidiM>,
+        pub interceptors: Vec<GrpcInterceptorM>,
+        pub post_interceptors: Vec<GrpcPostInterceptorM>,
     }
 
-    pub fn make_grpcroutesof(unary: HashMap<String, GrpcUnaryM>, stream: HashMap<String, GrpcStreamM>) -> GrpcRoutesOf {
-        GrpcRoutesOf { unary, stream }
+    pub fn make_grpcroutesof(unary: HashMap<String, GrpcUnaryM>, stream: HashMap<String, GrpcStreamM>, client_stream: HashMap<String, GrpcClientStreamM>, bidi: HashMap<String, GrpcBidiM>, interceptors: Vec<GrpcInterceptorM>, post_interceptors: Vec<GrpcPostInterceptorM>) -> GrpcRoutesOf {
+        GrpcRoutesOf { unary, stream, client_stream, bidi, interceptors, post_interceptors }
     }
 
     /// Route table at the default ACR handler effects.
     pub type GrpcRoutes = GrpcRoutesOf;
 
-    /// Outcome of a unary call: status code, decoded grpc-message, response message bytes ("" unless OK),
-    /// initial response headers, and trailers (empty for trailers-only responses).
-    pub struct GrpcResponse {
-        pub status: i64,
-        pub message: String,
-        pub payload: String,
-        pub headers: HashMap<String, String>,
-        pub trailers: HashMap<String, String>,
+    /// Outcome of a unary call (defined in lib/acr_grpc_stream.aln).
+    pub type GrpcResponse = gs::Grpcresponse;
+
+    /// Construct a GrpcResponse.
+    pub fn make_grpcresponse(status: i64, msg: String, payload: String, hdrs: HashMap<String, String>, trl: HashMap<String, String>) -> GrpcResponse {
+        gs::make_grpcresponse(status, msg, payload, hdrs, trl)
     }
 
-    pub fn make_grpcresponse(status: i64, message: String, payload: String, headers: HashMap<String, String>, trailers: HashMap<String, String>) -> GrpcResponse {
-        GrpcResponse { status, message, payload, headers, trailers }
+    /// Status code of a GrpcResponse.
+    pub fn grpcresponse_status(r: GrpcResponse) -> i64 {
+        gs::grpcresponse_status(r)
     }
 
-    /// Outcome of a server-streaming call: like GrpcResponse but with every received message in order.
-    pub struct GrpcStreamResponse {
-        pub status: i64,
-        pub message: String,
-        pub messages: Vec<String>,
-        pub headers: HashMap<String, String>,
-        pub trailers: HashMap<String, String>,
+    /// Decoded status message of a GrpcResponse.
+    pub fn grpcresponse_message(r: GrpcResponse) -> String {
+        gs::grpcresponse_message(r)
     }
 
-    pub fn make_grpcstreamresponse(status: i64, message: String, messages: Vec<String>, headers: HashMap<String, String>, trailers: HashMap<String, String>) -> GrpcStreamResponse {
-        GrpcStreamResponse { status, message, messages, headers, trailers }
+    /// Payload bytes of a GrpcResponse.
+    pub fn grpcresponse_payload(r: GrpcResponse) -> String {
+        gs::grpcresponse_payload(r)
+    }
+
+    /// Response headers of a GrpcResponse.
+    pub fn grpcresponse_headers(r: GrpcResponse) -> HashMap<String, String> {
+        gs::grpcresponse_headers(r)
+    }
+
+    /// Response trailers of a GrpcResponse.
+    pub fn grpcresponse_trailers(r: GrpcResponse) -> HashMap<String, String> {
+        gs::grpcresponse_trailers(r)
+    }
+
+    /// Outcome of a streaming call (defined in lib/acr_grpc_stream.aln).
+    pub type GrpcStreamResponse = gs::Grpcstreamresponse;
+
+    /// Construct a GrpcStreamResponse.
+    pub fn make_grpcstreamresponse(status: i64, msg: String, msgs: Vec<String>, hdrs: HashMap<String, String>, trl: HashMap<String, String>) -> GrpcStreamResponse {
+        gs::make_grpcstreamresponse(status, msg, msgs, hdrs, trl)
+    }
+
+    /// Status code of a GrpcStreamResponse.
+    pub fn grpcstreamresponse_status(r: GrpcStreamResponse) -> i64 {
+        gs::grpcstreamresponse_status(r)
+    }
+
+    /// Decoded status message of a GrpcStreamResponse.
+    pub fn grpcstreamresponse_message(r: GrpcStreamResponse) -> String {
+        gs::grpcstreamresponse_message(r)
+    }
+
+    /// Received message payloads of a GrpcStreamResponse.
+    pub fn grpcstreamresponse_messages(r: GrpcStreamResponse) -> Vec<String> {
+        gs::grpcstreamresponse_messages(r)
+    }
+
+    /// Response headers of a GrpcStreamResponse.
+    pub fn grpcstreamresponse_headers(r: GrpcStreamResponse) -> HashMap<String, String> {
+        gs::grpcstreamresponse_headers(r)
+    }
+
+    /// Response trailers of a GrpcStreamResponse.
+    pub fn grpcstreamresponse_trailers(r: GrpcStreamResponse) -> HashMap<String, String> {
+        gs::grpcstreamresponse_trailers(r)
     }
 
     /// Server bounds: message sizes (clamped to the 16 MiB framing limit), streams per connection, RPC
@@ -331,30 +483,52 @@ pub mod acr_grpc {
         GrpcServerOpts { max_recv, max_send, max_streams, max_handler_ms, acceptors, handshake_ms, idle_ms }
     }
 
-    /// A connected gRPC client: the multiplexed HTTP/2 client, its transport, the TLS control handle (nil
-    /// for h2c), and the negotiated TLS metadata (cipher 0 and "" fields for h2c).
-    pub struct GrpcClient {
-        pub h2: h2::H2client,
-        pub transport: h2::H2transport,
-        pub ctl: Option<Pid<GrpcTlsCtl>>,
-        pub authority: String,
-        pub cipher: i64,
-        pub alpn: String,
-        pub peer_cert: String,
+    /// Connected gRPC client handle (defined in lib/acr_grpc_stream.aln).
+    pub type GrpcClient = gs::Grpcclient;
+
+    /// Underlying H2Client of a GrpcClient.
+    pub fn grpcclient_h2(c: GrpcClient) -> h2::H2client {
+        gs::grpcclient_h2(c)
     }
 
-    pub fn make_grpcclient(h2: h2::H2client, transport: h2::H2transport, ctl: Option<Pid<GrpcTlsCtl>>, authority: String, cipher: i64, alpn: String, peer_cert: String) -> GrpcClient {
-        GrpcClient { h2, transport, ctl, authority, cipher, alpn, peer_cert }
+    /// Underlying H2Transport of a GrpcClient.
+    pub fn grpcclient_transport(c: GrpcClient) -> h2::H2transport {
+        gs::grpcclient_transport(c)
+    }
+
+    /// TLS control handle of a GrpcClient.
+    pub fn grpcclient_ctl(c: GrpcClient) -> Option<Pid<GrpcTlsCtl>> {
+        gs::grpcclient_ctl(c)
+    }
+
+    /// Authority string of a GrpcClient.
+    pub fn grpcclient_authority(c: GrpcClient) -> String {
+        gs::grpcclient_authority(c)
+    }
+
+    /// Negotiated TLS cipher of a GrpcClient.
+    pub fn grpcclient_cipher(c: GrpcClient) -> i64 {
+        gs::grpcclient_cipher(c)
+    }
+
+    /// Negotiated ALPN protocol of a GrpcClient.
+    pub fn grpcclient_alpn(c: GrpcClient) -> String {
+        gs::grpcclient_alpn(c)
+    }
+
+    /// Peer DER certificate of a GrpcClient.
+    pub fn grpcclient_peer_cert(c: GrpcClient) -> String {
+        gs::grpcclient_peer_cert(c)
     }
 
     /// Running gRPC server handle.
     pub struct GrpcServer {
         pub lfd: i64,
         pub port: i64,
-        pub mgr: Pid<GsMgrMsg>,
+        pub mgr: Pid<gs::Gsmgrmsg>,
     }
 
-    pub fn make_grpcserver(lfd: i64, port: i64, mgr: Pid<GsMgrMsg>) -> GrpcServer {
+    pub fn make_grpcserver(lfd: i64, port: i64, mgr: Pid<gs::Gsmgrmsg>) -> GrpcServer {
         GrpcServer { lfd, port, mgr }
     }
 
@@ -362,27 +536,30 @@ pub mod acr_grpc {
     /// the watcher; a stale id is ignored).
     #[derive(Debug, Clone, PartialEq)]
     pub enum GsWatchMsg {
-        GsWatchRun(i64, String, String, HashMap<String, String>),
+        GsWatchRun(i64, String, String, HashMap<String, String>, i64),
         GsWatchCancel(i64),
     }
 
     /// Messages handled by a server connection coordinator: frames and end-of-input from its reader,
-    /// streamed messages and final statuses from handler actors, idle reports from watchers, and the stop signal.
+    /// streamed messages, client-stream pulls and final statuses from handler actors, idle reports, and stop.
     #[derive(Debug, Clone, PartialEq)]
     pub enum GsMsg {
         GsInFrame(h2::H2frame, i64),
         GsInEnd(i64, String),
         GsEmit(i64, String, Pid<GsAck>, i64),
         GsEmitCancel(i64, i64),
+        GsPull(i64, Pid<GsAck>, i64),
+        GsPullCancel(i64, i64),
         GsFinish(i64, i64, String, String, bool, HashMap<String, String>),
         GsWatchIdle(Pid<GsWatchMsg>),
         GsStop,
     }
 
-    /// Acknowledgement to a streaming handler's emit: t once the message is queued within the bound.
+    /// Acknowledgements to streaming handler emit and pull operations.
     #[derive(Debug, Clone, PartialEq)]
     pub enum GsAck {
         GsAckOk(i64, bool),
+        GsPullRes(i64, GrpcRecvItem),
     }
 
     /// The coordinator admits just one frame at a time from the reader.
@@ -391,34 +568,21 @@ pub mod acr_grpc {
         GsReadNext,
     }
 
-    /// Messages handled by the server manager actor that owns every live connection.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum GsMgrMsg {
-        GsMgrAccept(h2::H2transport, String, Pid<GsAcceptAck>, i64),
-        GsMgrAcceptorDone,
-        GsMgrStop(Pid<GsMgrReply>),
+    /// Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream.
+    pub struct GsInState {
+        pub active: bool,
+        pub buf: String,
+        pub msgs: gs::Msgqueue,
+        pub err: Option<(i64, String)>,
+        pub waiter: Option<(Pid<GsAck>, i64)>,
     }
 
-    /// Report from a TLS handshake actor to its accept loop: its socket is no longer the loop's to close.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum GsPoolMsg {
-        GsHsDone(Pid<GsAcceptAck>),
-    }
-
-    /// Acknowledgement transfers transport ownership; the acceptor closes on refusal or timeout.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum GsAcceptAck {
-        GsAcceptAcked(i64, bool),
-    }
-
-    /// Reply from the server manager once shutdown completed.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum GsMgrReply {
-        GsMgrStopped(bool),
+    pub fn make_gsinstate(active: bool, buf: String, msgs: gs::Msgqueue, err: Option<(i64, String)>, waiter: Option<(Pid<GsAck>, i64)>) -> GsInState {
+        GsInState { active, buf, msgs, err, waiter }
     }
 
     /// Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
-    /// response bytes, pending trailers, an emit waiter, the RPC deadline, and the last request-byte time.
+    /// response bytes, pending trailers, an emit waiter, the RPC deadline, rx timestamp, and streaming input state.
     pub struct GsStream {
         pub path: String,
         pub headers: HashMap<String, String>,
@@ -438,10 +602,11 @@ pub mod acr_grpc {
         pub waiter: Option<(Pid<GsAck>, i64)>,
         pub deadline: i64,
         pub rx_at: i64,
+        pub in_: GsInState,
     }
 
-    pub fn make_gsstream(path: String, headers: HashMap<String, String>, chunks: Vec<String>, recv_bytes: i64, recv_win: i64, unacked: i64, remote_closed: bool, watcher: Option<Pid<GsWatchMsg>>, send_win: i64, resp_started: bool, out: Vec<String>, out_off: i64, out_bytes: i64, trailers: Option<Vec<(String, String)>>, finished: bool, waiter: Option<(Pid<GsAck>, i64)>, deadline: i64, rx_at: i64) -> GsStream {
-        GsStream { path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at }
+    pub fn make_gsstream(path: String, headers: HashMap<String, String>, chunks: Vec<String>, recv_bytes: i64, recv_win: i64, unacked: i64, remote_closed: bool, watcher: Option<Pid<GsWatchMsg>>, send_win: i64, resp_started: bool, out: Vec<String>, out_off: i64, out_bytes: i64, trailers: Option<Vec<(String, String)>>, finished: bool, waiter: Option<(Pid<GsAck>, i64)>, deadline: i64, rx_at: i64, in_: GsInState) -> GsStream {
+        GsStream { path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at, in_ }
     }
 
     /// Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
@@ -485,7 +650,7 @@ pub mod acr_grpc {
         pub goaway_in: bool,
         pub wbuf: Vec<String>,
         pub routes_dispatch: GsDisp,
-        pub routes_paths: HashMap<String, bool>,
+        pub routes_paths: HashMap<String, i64>,
         pub opts: GrpcServerOpts,
         pub peer_cert: String,
         pub preface_until: i64,
@@ -497,7 +662,7 @@ pub mod acr_grpc {
         pub idle: Vec<Pid<GsWatchMsg>>,
     }
 
-    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, routes_dispatch: GsDisp, routes_paths: HashMap<String, bool>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>) -> GsConn {
+    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>) -> GsConn {
         GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers, idle }
     }
 
@@ -542,13 +707,11 @@ pub mod acr_grpc {
     }
 
     /// Read all decoded occurrences of a binary metadata key, in wire order.
-    /// The ordinary metadata lookup still returns the first occurrence for compatibility.
     pub fn grpc_binary_metadata_values(md: HashMap<String, String>, k: String) -> Vec<String> {
         gc::grpc_binary_metadata_values(md, k)
     }
 
-    /// Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
-    /// rounding sub-millisecond units up; -1 when malformed.
+    /// Parse a grpc-timeout value into milliseconds; -1 when malformed.
     pub fn grpc_parse_timeout(s: String) -> i64 {
         gc::grpc_parse_timeout(s)
     }
@@ -592,13 +755,17 @@ pub mod acr_grpc {
     pub fn grpc_new_routes() -> GrpcRoutesOf {
         let u: HashMap<String, GrpcUnaryM> = HashMap::new();
         let s: HashMap<String, GrpcStreamM> = HashMap::new();
-        make_grpcroutesof(u, s)
+        let c: HashMap<String, GrpcClientStreamM> = HashMap::new();
+        let b: HashMap<String, GrpcBidiM> = HashMap::new();
+        make_grpcroutesof(u, s, c, b, None, None)
     }
 
     /// Build a route table from its unary and server-streaming method maps (back-compat constructor).
     // !caps: !e
     pub fn make_grpcroutes(unary: HashMap<String, GrpcUnaryM>, stream: HashMap<String, GrpcStreamM>) -> GrpcRoutesOf {
-        make_grpcroutesof(unary, stream)
+        let c: HashMap<String, GrpcClientStreamM> = HashMap::new();
+        let b: HashMap<String, GrpcBidiM> = HashMap::new();
+        make_grpcroutesof(unary, stream, c, b, None, None)
     }
 
     /// Unary method map of a route table (back-compat accessor).
@@ -619,7 +786,11 @@ pub mod acr_grpc {
         let path = concat("/", service, "/", method);
         make_grpcroutesof(
             map_put(grpcroutesof_unary(routes), path, make_grpcunarym(f)),
-            map_del(grpcroutesof_stream(routes), path)
+            map_del(grpcroutesof_stream(routes), path),
+            map_del(grpcroutesof_client_stream(routes), path),
+            map_del(grpcroutesof_bidi(routes), path),
+            grpcroutesof_interceptors(routes),
+            grpcroutesof_post_interceptors(routes)
         )
     }
 
@@ -629,26 +800,81 @@ pub mod acr_grpc {
         let path = concat("/", service, "/", method);
         make_grpcroutesof(
             map_del(grpcroutesof_unary(routes), path),
-            map_put(grpcroutesof_stream(routes), path, make_grpcstreamm(f))
+            map_put(grpcroutesof_stream(routes), path, make_grpcstreamm(f)),
+            map_del(grpcroutesof_client_stream(routes), path),
+            map_del(grpcroutesof_bidi(routes), path),
+            grpcroutesof_interceptors(routes),
+            grpcroutesof_post_interceptors(routes)
         )
     }
 
-    /// Add every key of a method map to a path set.
+    /// Register a client-streaming method under /<service>/<method> (replacing any method at that path).
+    // !caps: !e
+    pub fn grpc_route_client_stream(routes: GrpcRoutesOf, service: String, method: String, f: GrpcClientStreamFnOf) -> GrpcRoutesOf {
+        let path = concat("/", service, "/", method);
+        make_grpcroutesof(
+            map_del(grpcroutesof_unary(routes), path),
+            map_del(grpcroutesof_stream(routes), path),
+            map_put(grpcroutesof_client_stream(routes), path, make_grpcclientstreamm(f)),
+            map_del(grpcroutesof_bidi(routes), path),
+            grpcroutesof_interceptors(routes),
+            grpcroutesof_post_interceptors(routes)
+        )
+    }
+
+    /// Register a bidirectional streaming method under /<service>/<method> (replacing any method at that path).
+    // !caps: !e
+    pub fn grpc_route_bidi(routes: GrpcRoutesOf, service: String, method: String, f: GrpcBidiFnOf) -> GrpcRoutesOf {
+        let path = concat("/", service, "/", method);
+        make_grpcroutesof(
+            map_del(grpcroutesof_unary(routes), path),
+            map_del(grpcroutesof_stream(routes), path),
+            map_del(grpcroutesof_client_stream(routes), path),
+            map_put(grpcroutesof_bidi(routes), path, make_grpcbidim(f)),
+            grpcroutesof_interceptors(routes),
+            grpcroutesof_post_interceptors(routes)
+        )
+    }
+
+    /// Prepend a pre-call server interceptor to routes (outermost added runs first for all RPC kinds).
+    // !caps: !e
+    pub fn grpc_with_interceptor(routes: GrpcRoutesOf, ic: GrpcInterceptorOf) -> GrpcRoutesOf {
+        grpcroutesof_with_interceptors(
+            routes,
+            cons(make_grpcinterceptorm(ic), grpcroutesof_interceptors(routes))
+        )
+    }
+
+    /// Prepend a post-call server interceptor to routes (runs after handler or denial for logging/trailers).
+    // !caps: !e
+    pub fn grpc_with_post_interceptor(routes: GrpcRoutesOf, ic: GrpcPostInterceptorOf) -> GrpcRoutesOf {
+        grpcroutesof_with_post_interceptors(
+            routes,
+            cons(make_grpcpostinterceptorm(ic), grpcroutesof_post_interceptors(routes))
+        )
+    }
+
+    /// Add every key of a method map to a path-mode map (1 = buffered request, 2 = streaming input).
     // local
-    fn path_set_add(ks: Vec<String>, acc: HashMap<String, bool>) -> HashMap<String, bool> {
+    fn path_set_add(ks: Vec<String>, mode: i64, acc: HashMap<String, i64>) -> HashMap<String, i64> {
         if ks.is_none() {
             acc
         } else {
-            path_set_add(tail(ks), map_put(acc, head(ks), true))
+            path_set_add(tail(ks), mode, map_put(acc, head(ks), mode))
         }
     }
 
-    /// Registered method paths of a route table. The connection engine answers unknown methods from
-    /// this set, so it never has to hold the handlers themselves to know a path exists.
+    /// Registered method paths of a route table with dispatch mode (1 = unary/server-stream, 2 = client-stream/bidi).
     // local
     // !caps: !e
-    fn route_paths(routes: GrpcRoutesOf) -> HashMap<String, bool> {
-        path_set_add(map_keys(grpcroutesof_unary(routes)), path_set_add(map_keys(grpcroutesof_stream(routes)), HashMap::new()))
+    fn route_paths(routes: GrpcRoutesOf) -> HashMap<String, i64> {
+        path_set_add(map_keys(grpcroutesof_unary(routes)), 1, path_set_add(map_keys(grpcroutesof_stream(routes)), 1, path_set_add(map_keys(grpcroutesof_client_stream(routes)), 2, path_set_add(map_keys(grpcroutesof_bidi(routes)), 2, HashMap::new()))))
+    }
+
+    /// Convert a legacy bool path set to buffered-request mode entries.
+    // local
+    fn bool_paths_to_modes(ps: HashMap<String, bool>) -> HashMap<String, i64> {
+        path_set_add(map_keys(ps), 1, HashMap::new())
     }
 
     /// Default server bounds: 4 MiB messages, 100 streams, no extra handler limit, acceptors 4 (unused),
@@ -694,89 +920,34 @@ pub mod acr_grpc {
         )
     }
 
-    /// Consume an h2 TLS state through the one-shot handoff. On ALPN mismatch, close only if it is still live.
+    /// Consume an h2 TLS state through the one-shot handoff; nil on ALPN mismatch.
     // !caps: (!io !actors !try)
     pub fn grpc_h2_tls_transport(conn: tls::Tlsconnection) -> Option<h2::H2transport> {
-        if (tls::acr_tls_alpn(conn) == "h2") {
-            let sp = gt::tls_split(conn);
-            if sp.is_none() {
-                None
-            } else {
-                head(sp)
-            }
-        } else {
-            tls::acr_tls_close(conn);
-            None
-        }
+        gs::grpc_h2_tls_transport(conn)
     }
 
-    /// Build a GrpcTlsLink from a handshaken connection, failing closed (closing the socket) unless the
-    /// negotiated ALPN protocol is exactly "h2".
-    // local
-    // !caps: (!io !actors !try)
-    fn tls_link(conn: Option<tls::Tlsconnection>) -> Option<GrpcTlsLink> {
-        if conn.is_none() {
-            None
-        } else if (!(tls::acr_tls_alpn(conn) == "h2")) {
-            tls::acr_tls_close(conn);
-            None
-        } else {
-            let sp = gt::tls_split(conn);
-            if sp.is_none() {
-                None
-            } else {
-                make_grpctlslink(
-                    head(sp),
-                    tail(sp),
-                    tls::acr_tls_cipher(conn),
-                    tls::acr_tls_alpn(conn),
-                    tls::acr_tls_peer_cert(conn)
-                )
-            }
-        }
-    }
-
-    /// Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2" (every other
-    /// acr-tls-accept-opts option applies); nil on timeout, handshake failure, or no negotiated ALPN.
+    /// Accept one TLS 1.3 connection on listener lfd with ALPN forced to "h2".
     // !caps: (!io !fs-ro !actors !try)
     pub fn grpc_h2_start_tls(lfd: i64, cert_der: String, key: String, opts: HashMap<Symbol, String>) -> Option<GrpcTlsLink> {
-        tls_link(tls::acr_tls_accept_opts(lfd, cert_der, key, map_put(opts, sym("alpn"), "h2")))
+        gs::grpc_h2_start_tls(lfd, cert_der, key, opts)
     }
 
-    /// Connect TLS 1.3 to host:port offering only ALPN "h2" (other acr-tls-connect-opts options such as
-    /// 'ca-pem, 'pin, 'cipher-pref and the mTLS client identity apply); nil unless "h2" was negotiated.
+    /// Connect TLS 1.3 to host:port offering only ALPN "h2".
     // !caps: (!io !fs-ro !actors !try)
     pub fn grpc_h2_connect_tls(host: String, port: i64, sni: String, opts: HashMap<Symbol, String>) -> Option<GrpcTlsLink> {
-        tls_link(tls::acr_tls_connect_opts(host, port, sni, map_put(opts, sym("alpn"), "h2")))
+        gs::grpc_h2_connect_tls(host, port, sni, opts)
     }
 
-    /// Ask a TLS link's writer to send a KeyUpdate (request-peer also asks the peer to rotate its keys).
+    /// Ask a TLS link's writer to send a KeyUpdate.
     // !caps: !actors
     pub fn grpc_h2_tls_rekey(ctl: Pid<GrpcTlsCtl>, request_peer: bool) -> bool {
-        send(ctl, gt::grpctlskeyupdate(request_peer));
-        true
+        gs::grpc_h2_tls_rekey(ctl, request_peer)
     }
 
     /// Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation.
     // local
     fn gs_decode_frame(buf: String) -> h2::H2framedecoderes {
-        if ((buf.len() >= 13) &&
-            (al_at(buf, 0) == 0) &&
-            (gc::rd_u16(buf, 1) == 4) &&
-            (al_at(buf, 3) == 8) &&
-            ((gc::rd_u32(buf, 9) & 2147483647) == 0)) {
-            h2::h2frameok(
-                h2::make_h2frame(
-                    8,
-                    al_at(buf, 4),
-                    (gc::rd_u32(buf, 5) & 2147483647),
-                    (&buf[9..13] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                ),
-                (&buf[13..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            )
-        } else {
-            h2::acr_h2_decode_frame(buf, 16384)
-        }
+        gs::gs_decode_frame_impl(buf)
     }
 
     /// If a mailbox cannot take the terminal message, kill the coordinator so the manager's monitor closes
@@ -905,7 +1076,19 @@ pub mod acr_grpc {
         true
     }
 
-    /// Forget stream sid: cancel its handler watcher and release any waiting emit.
+    /// Reply to a waiting streaming-input pull waiter.
+    // local
+    // !caps: !actors
+    fn gs_ack_pull(w: Option<(Pid<GsAck>, i64)>, item: GrpcRecvItem) -> bool {
+        if w.is_none() {
+            None;
+        } else {
+            send(head(w), acr_grpc::GsAck::GsPullRes(tail(w), item));
+        }
+        true
+    }
+
+    /// Forget stream sid: cancel its handler watcher and release any waiting emit or pull.
     // local
     // !caps: (!actors !e)
     fn gs_drop(st: GsConn, sid: i64) -> GsConn {
@@ -921,6 +1104,7 @@ pub mod acr_grpc {
                 send(w, acr_grpc::GsWatchMsg::GsWatchCancel(sid));
             }
             gs_ack(gsstream_waiter(s), None);
+            gs_ack_pull(gsinstate_waiter(gsstream_in(s)), gs::grpcrecverr(1, "stream cancelled"));
             gsconn_with_streams(st, map_del(ss, sid))
         }
     }
@@ -997,25 +1181,15 @@ pub mod acr_grpc {
             } else {
                 let noff = al_wrap((off + avail));
                 let done = (noff >= head_2.len());
-                let s1 = make_gsstream(
-                    gsstream_path(s),
-                    gsstream_headers(s),
-                    gsstream_chunks(s),
-                    gsstream_recv_bytes(s),
-                    gsstream_recv_win(s),
-                    gsstream_unacked(s),
-                    gsstream_remote_closed(s),
-                    gsstream_watcher(s),
-                    al_wrap((gsstream_send_win(s) - avail)),
-                    gsstream_resp_started(s),
-                    (if al_truthy(&(done)) { tail(out) } else { out }),
-                    (if al_truthy(&(done)) { 0 } else { noff }),
-                    al_wrap((gsstream_out_bytes(s) - avail)),
-                    gsstream_trailers(s),
-                    gsstream_finished(s),
-                    gsstream_waiter(s),
-                    gsstream_deadline(s),
-                    gsstream_rx_at(s)
+                let s1 = gsstream_with_out_bytes(
+                    gsstream_with_out_off(
+                        gsstream_with_out(
+                            gsstream_with_send_win(s, al_wrap((gsstream_send_win(s) - avail))),
+                            (if al_truthy(&(done)) { tail(out) } else { out })
+                        ),
+                        (if al_truthy(&(done)) { 0 } else { noff })
+                    ),
+                    al_wrap((gsstream_out_bytes(s) - avail))
                 );
                 let st1 = gs_push(gs_bump(gsconn_with_conn_send_win(st, al_wrap((gsconn_conn_send_win(st) - avail)))), h2::acr_h2_encode_frame(
                     0,
@@ -1029,7 +1203,7 @@ pub mod acr_grpc {
     }
 
     /// After DATA progress: release an emit waiter below the bound, and once all bytes are out send
-    /// the pending trailers with END_STREAM and forget the (now closed) stream.
+    /// the pending trailers with END_STREAM (plus RST_STREAM NO_ERROR if client still sending) and drop.
     // local
     // !caps: (!actors !e)
     fn gs_stream_tail(st: GsConn, sid: i64) -> GsConn {
@@ -1050,7 +1224,12 @@ pub mod acr_grpc {
             let st1 = gs_put(st, sid, s1);
             let trl = gsstream_trailers(s1);
             if (gsstream_out(s1).is_none() && (!trl.is_none())) {
-                gs_drop(gs_emit_headers(st1, sid, trl, true), sid)
+                let st2 = gs_emit_headers(st1, sid, trl, true);
+                gs_drop(if al_truthy(&(gsstream_remote_closed(s1))) {
+                    st2
+                } else {
+                    gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 0))
+                }, sid)
             } else {
                 st1
             }
@@ -1128,25 +1307,9 @@ pub mod acr_grpc {
         } else {
             gs_emit_headers(st, sid, gc::resp_pairs(), None)
         };
-        let s1 = make_gsstream(
-            gsstream_path(s),
-            gsstream_headers(s),
-            gsstream_chunks(s),
-            gsstream_recv_bytes(s),
-            gsstream_recv_win(s),
-            gsstream_unacked(s),
-            gsstream_remote_closed(s),
-            gsstream_watcher(s),
-            gsstream_send_win(s),
-            true,
-            append(gsstream_out(s), vec![wire]),
-            gsstream_out_off(s),
-            al_wrap((gsstream_out_bytes(s) + wire.len())),
-            gsstream_trailers(s),
-            gsstream_finished(s),
-            gsstream_waiter(s),
-            gsstream_deadline(s),
-            gsstream_rx_at(s)
+        let s1 = gsstream_with_out_bytes(
+            gsstream_with_out(gsstream_with_resp_started(s, true), append(gsstream_out(s), vec![wire])),
+            al_wrap((gsstream_out_bytes(s) + wire.len()))
         );
         gs_put(st1, sid, s1)
     }
@@ -1215,9 +1378,94 @@ pub mod acr_grpc {
             let st1 = gs_bump((if (wire.len() > 0) { gs_queue_msg(st, sid, ss.get(sid), wire) } else { st }));
             let s1 = gsconn_streams(st1).get(sid);
             if ((!al_truthy(&(gsstream_resp_started(s1)))) && gsstream_out(s1).is_none()) {
-                gs_drop(gs_trailers_only(st1, sid, status1, message1, md), sid)
+                let st2 = gs_trailers_only(st1, sid, status1, message1, md);
+                gs_drop(if al_truthy(&(gsstream_remote_closed(s1))) {
+                    st2
+                } else {
+                    gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 0))
+                }, sid)
             } else {
                 gs_drain(gs_put(st1, sid, gsstream_with_finished(gsstream_with_trailers(s1, gc::status_pairs(status1, message1, md)), true)))
+            }
+        }
+    }
+
+    /// Credit stream receive window based solely on complete unconsumed queued messages (excluding the
+    /// in-progress frame in buf so large single messages up to max-recv never deadlock), charging
+    /// 64 B per-message overhead and enforcing mq-max-queued-msgs against zero-length message DoS.
+    // local
+    // !caps: !e
+    fn gs_credit_stream_in(st: GsConn, sid: i64) -> GsConn {
+        let ss = gsconn_streams(st);
+        if (!ss.contains_key(sid)) {
+            st
+        } else {
+            let s = ss.get(sid);
+            let in_ = gsstream_in(s);
+            let un = gsstream_unacked(s);
+            let mq = gsinstate_msgs(in_);
+            if ((!al_truthy(&(gsstream_remote_closed(s)))) &&
+                (un >= al_wrap(al_div(gs_stream_window(), 4))) &&
+                (gs::mq_pressure_bytes(mq) < al_wrap(al_div(gs_stream_window(), 2))) &&
+                (gs::msgqueue_count(mq) < gs::mq_max_queued_msgs())) {
+                let s1 = gsstream_with_unacked(gsstream_with_recv_win(s, al_wrap((gsstream_recv_win(s) + un))), 0);
+                gs_push(gs_put(st, sid, s1), h2::acr_h2_frame_window_update(sid, un))
+            } else {
+                st
+            }
+        }
+    }
+
+    /// Handle GsPull from a client-streaming or bidi handler: pop buffered message in O(1), return EOF/error, or park.
+    // local
+    // !caps: (!actors !e)
+    fn gs_on_pull(st: GsConn, sid: i64, reply_to: Pid<GsAck>, token: i64) -> GsConn {
+        let ss = gsconn_streams(st);
+        let w = cons(reply_to, token);
+        if ((!ss.contains_key(sid)) || al_truthy(&(gsstream_finished(ss.get(sid))))) {
+            gs_ack_pull(w, gs::grpcrecverr(1, "stream closed"));
+            st
+        } else {
+            let s = ss.get(sid);
+            let in_ = gsstream_in(s);
+            let mq = gsinstate_msgs(in_);
+            let err = gsinstate_err(in_);
+            if (!al_truthy(&(gs::mq_empty_p(mq)))) {
+                let pr = gs::mq_pop(mq);
+                let m = head(pr);
+                if (!m.is_none()) {
+                    gs_ack_pull(w, gs::grpcrecvmsg(m));
+                }
+                gs_credit_stream_in(gs_put(st, sid, gsstream_with_in(s, gsinstate_with_msgs(in_, tail(pr)))), sid)
+            } else if (!err.is_none()) {
+                gs_ack_pull(w, gs::grpcrecverr(head(err), tail(err)));
+                st
+            } else if al_truthy(&(gsstream_remote_closed(s))) {
+                gs_ack_pull(w, gs::grpcrecveof());
+                st
+            } else {
+                if (!gsinstate_waiter(in_).is_none()) {
+                    gs_ack_pull(gsinstate_waiter(in_), gs::grpcrecverr(1, "superseded recv"));
+                }
+                gs_put(st, sid, gsstream_with_in(s, gsinstate_with_waiter(in_, w)))
+            }
+        }
+    }
+
+    /// Retract a timed-out pull waiter on stream sid without closing the stream.
+    // local
+    // !caps: !e
+    fn gs_cancel_pull(st: GsConn, sid: i64, token: i64) -> GsConn {
+        let s = al_map_get_or(gsconn_streams(st), sid, None);
+        if s.is_none() {
+            st
+        } else {
+            let in_ = gsstream_in(s);
+            let w = gsinstate_waiter(in_);
+            if ((!w.is_none()) && (tail(w) == token)) {
+                gs_put(st, sid, gsstream_with_in(s, gsinstate_with_waiter(in_, None)))
+            } else {
+                st
             }
         }
     }
@@ -1313,15 +1561,150 @@ pub mod acr_grpc {
         gs_await_emit(coord, sid, token, al_wrap((token + 60000000000)))
     }
 
-    /// Run the method registered at path (unary or server-streaming) for stream sid. The route table
-    /// publishes its handlers' effects through !e, so the call is statically checked and never dynamic.
+    /// Send one framed response message from a bidirectional streaming handler; nil on client-stream or failure.
+    // !caps: (!io !actors)
+    pub fn grpc_stream_send(strm: GrpcStream, msg: String) -> bool {
+        if (!al_truthy(&(grpcstream_can_send(strm)))) {
+            None
+        } else {
+            let me: Pid<GsAck> = self_();
+            let coord = grpcstream_coord(strm);
+            let sid = grpcstream_sid(strm);
+            let token = net::acr_monotonic_ns();
+            send(coord, acr_grpc::GsMsg::GsEmit(sid, msg, me, token));
+            gs_await_emit(coord, sid, token, al_wrap((token + 60000000000)))
+        }
+    }
+
+    /// Discard stale pull replies and wait up to until for token's GrpcRecvItem.
+    // local
+    // !caps: (!io !actors)
+    fn gs_await_pull(coord: Pid<GsMsg>, sid: i64, token: i64, until: i64) -> GrpcRecvItem {
+        let left = gc::ms_until(until, net::acr_monotonic_ns());
+        if (left == 0) {
+            send(coord, acr_grpc::GsMsg::GsPullCancel(sid, token));
+            gs::grpcrecverr(4, "recv timeout")
+        } else {
+            let __xar_msg = recv_timeout(left); // recv-match
+            match __xar_msg {
+                None => {
+                    send(coord, acr_grpc::GsMsg::GsPullCancel(sid, token));
+                    gs::grpcrecverr(4, "recv timeout")
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_grpc::GsAck::GsPullRes(tok, item) if (tok == token) => {
+                            item
+                        }
+                        acr_grpc::GsAck::GsPullRes(_, _) => {
+                            gs_await_pull(coord, sid, token, until)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Receive the next client message (or EOF/error) on a client-stream or bidi handler within timeout-ms.
+    // !caps: (!io !actors)
+    pub fn grpc_stream_recv_timeout(strm: GrpcStream, timeout_ms: i64) -> GrpcRecvItem {
+        let me: Pid<GsAck> = self_();
+        let coord = grpcstream_coord(strm);
+        let sid = grpcstream_sid(strm);
+        let token = net::acr_monotonic_ns();
+        let ms = (if (timeout_ms > 0) { gc::imin(timeout_ms, 86400000) } else { 60000 });
+        send(coord, acr_grpc::GsMsg::GsPull(sid, me, token));
+        gs_await_pull(coord, sid, token, al_wrap((token + al_wrap((ms * 1000000)))))
+    }
+
+    /// Receive the next client message (or EOF/error) on a client-stream or bidi handler.
+    // !caps: (!io !actors)
+    pub fn grpc_stream_recv(strm: GrpcStream) -> GrpcRecvItem {
+        grpc_stream_recv_timeout(strm, 60000)
+    }
+
+    /// Run pre-call interceptors in order, threading modified metadata or short-circuiting on denial.
+    // local
+    // !caps: !e
+    fn gs_run_pre(ics: Vec<GrpcInterceptorM>, info: GrpcCallInfo) -> GrpcInterceptRes {
+        if ics.is_none() {
+            acr_grpc::GrpcInterceptRes::GrpcInterceptAllow(grpccallinfo_metadata(info))
+        } else {
+            match grpcinterceptorm_f(head(ics))(info) {
+                acr_grpc::GrpcInterceptRes::GrpcInterceptAllow(md1) => {
+                    gs_run_pre(tail(ics), grpccallinfo_with_metadata(info, md1))
+                }
+                acr_grpc::GrpcInterceptRes::GrpcInterceptDeny(code, msg, trl) => {
+                    acr_grpc::GrpcInterceptRes::GrpcInterceptDeny(code, msg, trl)
+                }
+            }
+        }
+    }
+
+    /// Run post-call interceptors in order, threading response trailers.
+    // local
+    // !caps: !e
+    fn gs_run_post(pics: Vec<GrpcPostInterceptorM>, info: GrpcCallInfo, status: i64, msg: String, trl: HashMap<String, String>) -> HashMap<String, String> {
+        if pics.is_none() {
+            trl
+        } else {
+            gs_run_post(tail(pics), info, status, msg, grpcpostinterceptorm_f(head(pics))(info, status, msg, trl))
+        }
+    }
+
+    /// Identify the RPC kind registered for path in routes.
+    // local
+    // !caps: !e
+    fn gs_route_kind(routes: GrpcRoutesOf, path: String) -> Symbol {
+        if grpcroutesof_unary(routes).contains_key(path) {
+            sym("unary")
+        } else if grpcroutesof_stream(routes).contains_key(path) {
+            sym("server-stream")
+        } else if grpcroutesof_client_stream(routes).contains_key(path) {
+            sym("client-stream")
+        } else {
+            sym("bidi")
+        }
+    }
+
+    /// Run post-call interceptors and send GsFinish to the connection coordinator.
+    // local
+    // !caps: (!actors !e)
+    fn gs_finish_send(coord: Pid<GsMsg>, sid: i64, pics: Vec<GrpcPostInterceptorM>, info: GrpcCallInfo, status: i64, msg: String, payload: String, unary: bool, trl: HashMap<String, String>) -> bool {
+        let trl1 = gs_run_post(pics, info, status, msg, trl);
+        send(coord, acr_grpc::GsMsg::GsFinish(sid, status, msg, payload, unary, trl1));
+        true
+    }
+
+    /// Run the method registered at path (unary, server-stream, client-stream, or bidi) wrapped by any
+    /// configured pre/post interceptors.
     // local
     // !caps: (!io !actors !e)
-    fn gs_run_handler(coord: Pid<GsMsg>, sid: i64, routes: GrpcRoutesOf, path: String, req: String, md: HashMap<String, String>) -> bool {
-        if grpcroutesof_unary(routes).contains_key(path) {
-            gs_run_unary(coord, sid, grpcunarym_f(grpcroutesof_unary(routes).get(path)), req, md)
-        } else {
-            gs_run_stream(coord, sid, grpcstreamm_f(grpcroutesof_stream(routes).get(path)), req, md)
+    fn gs_run_handler(coord: Pid<GsMsg>, sid: i64, routes: GrpcRoutesOf, path: String, req: String, md: HashMap<String, String>, deadline: i64) -> bool {
+        let kind = gs_route_kind(routes, path);
+        let info0 = make_grpccallinfo(path, md, deadline, kind);
+        let pics = grpcroutesof_post_interceptors(routes);
+        match gs_run_pre(grpcroutesof_interceptors(routes), info0) {
+            acr_grpc::GrpcInterceptRes::GrpcInterceptDeny(code, msg, trl) => {
+                gs_finish_send(coord, sid, pics, info0, code, msg, "", None, trl)
+            }
+            acr_grpc::GrpcInterceptRes::GrpcInterceptAllow(md1) => {
+                let info1 = grpccallinfo_with_metadata(info0, md1);
+                if al_eq(kind, sym("unary")) {
+                    let r = grpcunarym_f(grpcroutesof_unary(routes).get(path))(req, md1);
+                    gs_finish_send(coord, sid, pics, info1, grpcreply_status(r), grpcreply_message(r), grpcreply_payload(r), true, grpcreply_trailers(r))
+                } else if al_eq(kind, sym("server-stream")) {
+                    let me: Pid<GsAck> = self_();
+                    let r = grpcstreamm_f(grpcroutesof_stream(routes).get(path))(req, md1, make_grpcemitter(coord, sid, me));
+                    gs_finish_send(coord, sid, pics, info1, grpcstatus_status(r), grpcstatus_message(r), "", None, grpcstatus_trailers(r))
+                } else if al_eq(kind, sym("client-stream")) {
+                    let r = grpcclientstreamm_f(grpcroutesof_client_stream(routes).get(path))(md1, make_grpcstream(coord, sid, None));
+                    gs_finish_send(coord, sid, pics, info1, grpcreply_status(r), grpcreply_message(r), grpcreply_payload(r), true, grpcreply_trailers(r))
+                } else {
+                    let r = grpcbidim_f(grpcroutesof_bidi(routes).get(path))(md1, make_grpcstream(coord, sid, true));
+                    gs_finish_send(coord, sid, pics, info1, grpcstatus_status(r), grpcstatus_message(r), "", None, grpcstatus_trailers(r))
+                }
+            }
         }
     }
 
@@ -1348,19 +1731,44 @@ pub mod acr_grpc {
         }
     }
 
+    /// Run post-call interceptors on handler crash safely inside xa-try, returning updated trailers.
+    // local
+    // !caps: (!e !try)
+    fn gs_crash_trailers(dispatch: GsDisp, info: GrpcCallInfo) -> HashMap<String, String> {
+        if (!al_truthy(&(gsdisp_use_routes(dispatch)))) {
+            HashMap::new()
+        } else {
+            let pics = grpcroutesof_post_interceptors(gsdisp_routes(dispatch));
+            let r = if pics.is_none() {
+                None
+            } else {
+                xa_try(
+                    (|| -> HashMap<String, String> {
+                        gs_run_post(pics, info, 2, "handler crashed", HashMap::new())
+                    })
+                )
+            };
+            if (vecp(r) && al_eq(al_at(r, 0), sym("ok"))) {
+                al_at(r, 1)
+            } else {
+                HashMap::new()
+            }
+        }
+    }
+
     /// Supervise the fresh handler of stream sid: kill it when the stream is cancelled or the coordinator exits.
-    /// Once it is gone, report the watcher idle after a normal exit (its final status was sent first), or report
-    /// any other exit as a crash and exit.
+    /// Once it is gone, report the watcher idle after a normal exit (its final status was sent first), or run
+    /// post-interceptors and report any other exit as a crash.
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_watch(coord: Pid<GsMsg>, dispatch: GsDisp, sid: i64, hp: Pid<GsAck>) -> Symbol {
+    fn gs_watch(coord: Pid<GsMsg>, dispatch: GsDisp, sid: i64, hp: Pid<GsAck>, info: GrpcCallInfo) -> Symbol {
         let __xar_msg = recv(); // recv-match
         if (matches!(__xar_msg, acr_grpc::GsWatchMsg::GsWatchCancel(..)) &&
             (|c| ((c == sid) || (c == 0)))(__xar_msg.sid)) {
             let c = __xar_msg.sid;
             gs_kill_handler(hp)
         } else if matches!(__xar_msg, acr_grpc::GsWatchMsg::GsWatchCancel(..)) {
-            gs_watch(coord, dispatch, sid, hp)
+            gs_watch(coord, dispatch, sid, hp, info)
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|p| (p == coord))(head(tail(__xar_msg)))) {
             let p = head(tail(__xar_msg));
@@ -1370,10 +1778,13 @@ pub mod acr_grpc {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
             if (!(al_eq(reason, sym("normal")))) {
-                if al_truthy(&(gt::grpc_send(coord, acr_grpc::GsMsg::GsFinish(sid, 2, "handler crashed", "", None, HashMap::new())))) {
-                    None;
-                } else {
-                    sup::exit_actor(coord, sym("kill"));
+                {
+                    let trl = gs_crash_trailers(dispatch, info);
+                    if al_truthy(&(gt::grpc_send(coord, acr_grpc::GsMsg::GsFinish(sid, 2, "handler crashed", "", None, trl)))) {
+                        None;
+                    } else {
+                        sup::exit_actor(coord, sym("kill"));
+                    }
                 }
                 sym("crashed")
             } else if al_truthy(&(gt::grpc_send(coord, acr_grpc::GsMsg::GsWatchIdle(self_())))) {
@@ -1398,9 +1809,16 @@ pub mod acr_grpc {
             let path = __xar_msg.path;
             let req = __xar_msg.req;
             let md = __xar_msg.md;
-            let hp = gs_spawn_handler(coord, dispatch, sid, path, req, md);
+            let deadline = __xar_msg.deadline;
+            let kind = if al_truthy(&(gsdisp_use_routes(dispatch))) {
+                gs_route_kind(gsdisp_routes(dispatch), path)
+            } else {
+                sym("unary")
+            };
+            let info = make_grpccallinfo(path, md, deadline, kind);
+            let hp = gs_spawn_handler(coord, dispatch, sid, path, req, md, deadline);
             monitor(hp);
-            gs_watch(coord, dispatch, sid, hp)
+            gs_watch(coord, dispatch, sid, hp, info)
         } else if (matches!(__xar_msg, acr_grpc::GsWatchMsg::GsWatchCancel(..)) && (|c| (c == 0))(__xar_msg.sid)) {
             let c = __xar_msg.sid;
             sym("stopped")
@@ -1427,12 +1845,12 @@ pub mod acr_grpc {
     /// table (spawning a closure copies what it captures). Watchers run no user code.
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_spawn_handler(coord: Pid<GsMsg>, disp: GsDisp, sid: i64, path: String, req: String, md: HashMap<String, String>) -> Pid<GsAck> {
+    fn gs_spawn_handler(coord: Pid<GsMsg>, disp: GsDisp, sid: i64, path: String, req: String, md: HashMap<String, String>, deadline: i64) -> Pid<GsAck> {
         if al_truthy(&(gsdisp_use_routes(disp))) {
             let routes = gsdisp_routes(disp);
             spawn(
                 (|| {
-                    gs_run_handler(coord, sid, routes, path, req, md)
+                    gs_run_handler(coord, sid, routes, path, req, md, deadline)
                 }),
                 None
             )
@@ -1482,7 +1900,7 @@ pub mod acr_grpc {
         if idle.is_none() {
             monitor(w);
         }
-        send(w, acr_grpc::GsWatchMsg::GsWatchRun(sid, gsstream_path(s0), req, md));
+        send(w, acr_grpc::GsWatchMsg::GsWatchRun(sid, gsstream_path(s0), req, md, gsstream_deadline(s0)));
         gs_put(gs_bump(gsconn_with_watchers(
             gsconn_with_idle(st, (if idle.is_none() { idle } else { tail(idle) })),
             map_put(gsconn_watchers(st), w, sid)
@@ -1661,6 +2079,7 @@ pub mod acr_grpc {
         } else if (!gsconn_routes_paths(st).contains_key(path)) {
             gs_reject(st, sid, es, 12, concat("unknown method ", path))
         } else {
+            let stream_in = (gsconn_routes_paths(st).get(path) == 2);
             let s = make_gsstream(
                 path,
                 hs,
@@ -1679,11 +2098,18 @@ pub mod acr_grpc {
                 None,
                 None,
                 gs_deadline(st, hs, at_ns),
-                at_ns
+                at_ns,
+                make_gsinstate(stream_in, "", gs::mq_empty(), None, None)
             );
             let st1 = gs_put(st, sid, s);
             if al_truthy(&(gs_expired_p(s, net::acr_monotonic_ns()))) {
                 gs_expire(st1, sid, s)
+            } else if al_truthy(&(stream_in)) {
+                if (gs_busy_handlers(st1) >= grpcserveropts_max_streams(gsconn_opts(st1))) {
+                    gs_reject(st1, sid, es, 14, "too many in-flight handlers")
+                } else {
+                    gs_start_handler(st1, sid, s, "", gs_handler_md(st1, hs))
+                }
             } else if al_truthy(&(es)) {
                 gs_dispatch(st1, sid, s)
             } else {
@@ -1718,6 +2144,8 @@ pub mod acr_grpc {
                     )
                 ) == "")) {
                     gs_reset(st1, sid, 1)
+                } else if al_truthy(&(gsinstate_active(gsstream_in(s)))) {
+                    gs_on_data_stream(st1, sid, s, "", 0, true, at_ns)
                 } else {
                     let s1 = gsstream_with_remote_closed(s, true);
                     gs_dispatch(gs_put(st1, sid, s1), sid, s1)
@@ -1819,8 +2247,68 @@ pub mod acr_grpc {
         }
     }
 
+    /// Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
+    /// waking a pull waiter or failing on framing error.
+    // local
+    // !caps: (!actors !e)
+    fn gs_on_data_stream(st: GsConn, sid: i64, s: GsStream, data: String, n: i64, es: bool, at_ns: i64) -> GsConn {
+        let in_ = gsstream_in(s);
+        let fr = gs::grpc_feed_frames(gsinstate_buf(in_), data, grpcserveropts_max_recv(gsconn_opts(st)), es);
+        let ferr = gs::grpcfeedres_err(fr);
+        let mq1 = gs::mq_push_list(gsinstate_msgs(in_), gs::grpcfeedres_msgs(fr));
+        let pw = gsinstate_waiter(in_);
+        let deliver_msg = ((!pw.is_none()) && (!al_truthy(&(gs::mq_empty_p(mq1)))));
+        let deliver_err = ((!al_truthy(&(deliver_msg))) && ((!pw.is_none()) && (!ferr.is_none())));
+        let deliver_eof = if (!al_truthy(&(deliver_msg))) {
+            (if (!al_truthy(&(deliver_err))) { (if (!pw.is_none()) { es } else { None }) } else { None })
+        } else {
+            None
+        };
+        let pop_res = (if al_truthy(&(deliver_msg)) { gs::mq_pop(mq1) } else { cons(None, mq1) });
+        let pop_m = head(pop_res);
+        let in1 = make_gsinstate(
+            true,
+            gs::grpcfeedres_buf(fr),
+            tail(pop_res),
+            (if gsinstate_err(in_).is_none() { ferr } else { gsinstate_err(in_) }),
+            if (al_truthy(&(deliver_msg)) || al_truthy(&(deliver_err)) || al_truthy(&(deliver_eof))) {
+                None
+            } else {
+                pw
+            }
+        );
+        let s1 = gsstream_with_in(
+            gsstream_with_rx_at(
+                gsstream_with_remote_closed(
+                    gsstream_with_unacked(
+                        gsstream_with_recv_win(s, al_wrap((gsstream_recv_win(s) - n))),
+                        al_wrap((gsstream_unacked(s) + n))
+                    ),
+                    es
+                ),
+                (if (data.len() > 0) { at_ns } else { gsstream_rx_at(s) })
+            ),
+            in1
+        );
+        let st1 = gs_credit_stream_in(gs_put(gs_rx_credit(st, data.len()), sid, s1), sid);
+        if (al_truthy(&(deliver_msg)) && (!pw.is_none()) && (!pop_m.is_none())) {
+            gs_ack_pull(pw, gs::grpcrecvmsg(pop_m));
+        } else if (al_truthy(&(deliver_err)) && (!pw.is_none()) && (!ferr.is_none())) {
+            gs_ack_pull(pw, gs::grpcrecverr(head(ferr), tail(ferr)));
+        } else if (al_truthy(&(deliver_eof)) && (!pw.is_none())) {
+            gs_ack_pull(pw, gs::grpcrecveof());
+        } else {
+            None;
+        }
+        if (!ferr.is_none()) {
+            gs_on_finish(st1, sid, head(ferr), tail(ferr), "", None, HashMap::new())
+        } else {
+            st1
+        }
+    }
+
     /// Handle DATA: enforce connection and stream receive windows, the request size bound and stream
-    /// state, buffer the body, return window credit, and dispatch on END_STREAM.
+    /// state, buffer the body (or decode incrementally for streaming input), and dispatch on END_STREAM.
     // local
     // !caps: (!io !actors !e !try)
     fn gs_on_data(st: GsConn, frame: h2::H2frame, at_ns: i64) -> Option<GsConn> {
@@ -1843,6 +2331,8 @@ pub mod acr_grpc {
                 gs_reset(st0, sid, 5)
             } else if (al_wrap((gsstream_recv_win(ss.get(sid)) - n)) < 0) {
                 gs_reset(st0, sid, 3)
+            } else if al_truthy(&(gsinstate_active(gsstream_in(ss.get(sid))))) {
+                gs_on_data_stream(st0, sid, ss.get(sid), gc::strip_data(flags, payload), n, es, at_ns)
             } else {
                 let s = ss.get(sid);
                 let data = gc::strip_data(flags, payload);
@@ -1852,24 +2342,23 @@ pub mod acr_grpc {
                 } else {
                     let un = al_wrap((gsstream_unacked(s) + n));
                     let credit = ((!al_truthy(&(es))) && (un >= al_wrap(al_div(gs_stream_window(), 4))));
-                    let s1 = make_gsstream(
-                        gsstream_path(s),
-                        gsstream_headers(s),
-                        (if (data.len() > 0) { cons(data, gsstream_chunks(s)) } else { gsstream_chunks(s) }),
-                        total,
-                        al_wrap((al_wrap((gsstream_recv_win(s) - n)) + (if al_truthy(&(credit)) { un } else { 0 }))),
-                        (if al_truthy(&(credit)) { 0 } else { un }),
-                        es,
-                        gsstream_watcher(s),
-                        gsstream_send_win(s),
-                        gsstream_resp_started(s),
-                        gsstream_out(s),
-                        gsstream_out_off(s),
-                        gsstream_out_bytes(s),
-                        gsstream_trailers(s),
-                        gsstream_finished(s),
-                        gsstream_waiter(s),
-                        gsstream_deadline(s),
+                    let s1 = gsstream_with_rx_at(
+                        gsstream_with_remote_closed(
+                            gsstream_with_unacked(
+                                gsstream_with_recv_win(
+                                    gsstream_with_recv_bytes(
+                                        gsstream_with_chunks(
+                                            s,
+                                            (if (data.len() > 0) { cons(data, gsstream_chunks(s)) } else { gsstream_chunks(s) })
+                                        ),
+                                        total
+                                    ),
+                                    al_wrap((al_wrap((gsstream_recv_win(s) - n)) + (if al_truthy(&(credit)) { un } else { 0 })))
+                                ),
+                                (if al_truthy(&(credit)) { 0 } else { un })
+                            ),
+                            es
+                        ),
                         (if (data.len() > 0) { at_ns } else { gsstream_rx_at(s) })
                     );
                     let st1 = gs_put(gs_rx_credit((if al_truthy(&(credit)) { gs_push(st0, h2::acr_h2_frame_window_update(sid, un)) } else { st0 }), data.len()), sid, s1);
@@ -2042,39 +2531,6 @@ pub mod acr_grpc {
         }
     }
 
-    /// Socket writes are split into chunks of this size so the write budget bounds progress, not volume.
-    // local
-    fn gs_write_chunk() -> i64 {
-        262144
-    }
-
-    /// Connection write budget per chunk once SETTINGS arrived: a peer that accepts no bytes for 10 s is
-    /// dead. It never depends on any stream's RPC deadline; expired RPCs are ended per stream instead.
-    // local
-    fn gs_write_ms() -> i64 {
-        10000
-    }
-
-    /// Write data from off in gs-write-chunk pieces, each under its own ms budget.
-    // local
-    // !caps: (!io !actors !try)
-    fn gs_write_loop(tr: h2::H2transport, data: String, off: i64, ms: i64) -> bool {
-        if (off >= data.len()) {
-            true
-        } else {
-            let end = gc::imin(data.len(), al_wrap((off + gs_write_chunk())));
-            if al_truthy(&(gt::tr_write_all(
-                    tr,
-                    (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                    ms
-                ))) {
-                gs_write_loop(tr, data, end, ms)
-            } else {
-                None
-            }
-        }
-    }
-
     /// Flush the output buffer under budget ms (at least 1).
     // local
     // !caps: (!io !actors !try !e)
@@ -2083,17 +2539,16 @@ pub mod acr_grpc {
         if wb.is_none() {
             true
         } else {
-            gs_write_loop(gsconn_tr(st), bytes_concat(reverse(wb)), 0, (if (ms < 1) { 1 } else { ms }))
+            gs::gs_write_loop_impl(gsconn_tr(st), bytes_concat(reverse(wb)), 0, (if (ms < 1) { 1 } else { ms }))
         }
     }
 
-    /// Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then by the
-    /// per-chunk connection write budget.
+    /// Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk.
     // local
     // !caps: (!io !actors !try !e)
     fn gs_write_out(st: GsConn) -> bool {
         gs_write_out_ms(st, if al_truthy(&(gsconn_got_settings(st))) {
-            gs_write_ms()
+            10000
         } else {
             gc::ms_until(gsconn_preface_until(st), net::acr_monotonic_ns())
         })
@@ -2341,6 +2796,15 @@ pub mod acr_grpc {
                             let sid = __xar_m.sid;
                             let token = __xar_m.token;
                             gs_cancel_emit(s1, sid, token)
+                        } else if matches!(__xar_m, acr_grpc::GsMsg::GsPull(..)) {
+                            let sid = __xar_m.sid;
+                            let reply_to = __xar_m.reply_to;
+                            let token = __xar_m.token;
+                            gs_on_pull(gs_check_deadlines(s1), sid, reply_to, token)
+                        } else if matches!(__xar_m, acr_grpc::GsMsg::GsPullCancel(..)) {
+                            let sid = __xar_m.sid;
+                            let token = __xar_m.token;
+                            gs_cancel_pull(s1, sid, token)
                         } else if matches!(__xar_m, acr_grpc::GsMsg::GsFinish(..)) {
                             let sid = __xar_m.sid;
                             let status = __xar_m.status;
@@ -2376,7 +2840,7 @@ pub mod acr_grpc {
     /// increment, then enter the coordinator loop.
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_conn_run(tr: h2::H2transport, dispatch: GsDisp, paths: HashMap<String, bool>, opts: GrpcServerOpts, peer_cert: String) -> Symbol {
+    fn gs_conn_run(tr: h2::H2transport, dispatch: GsDisp, paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String) -> Symbol {
         let me: Pid<GsMsg> = self_();
         let now = net::acr_monotonic_ns();
         let until = al_wrap((now + 2000000000));
@@ -2429,13 +2893,13 @@ pub mod acr_grpc {
     /// accept loop or the TLS handshake pool) that have not reported done.
     pub struct GsMgr {
         pub routes_dispatch: GsDisp,
-        pub routes_paths: HashMap<String, bool>,
+        pub routes_paths: HashMap<String, i64>,
         pub opts: GrpcServerOpts,
         pub conns: GsConns,
         pub loops: i64,
     }
 
-    pub fn make_gsmgr(routes_dispatch: GsDisp, routes_paths: HashMap<String, bool>, opts: GrpcServerOpts, conns: GsConns, loops: i64) -> GsMgr {
+    pub fn make_gsmgr(routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, conns: GsConns, loops: i64) -> GsMgr {
         GsMgr { routes_dispatch, routes_paths, opts, conns, loops }
     }
 
@@ -2500,12 +2964,10 @@ pub mod acr_grpc {
                     gs_mgr_drain(m, deadline_ns)
                 }
                 Some(__xar_m) => {
-                    if matches!(__xar_m, acr_grpc::GsMgrMsg::GsMgrAccept(..)) {
-                        let acceptor = __xar_m.acceptor;
-                        let deadline = __xar_m.deadline;
-                        gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, None));
+                    if false {
+                        gt::grpc_send(acceptor, gs::gsacceptacked(deadline, None));
                         gs_mgr_drain(m, deadline_ns)
-                    } else if matches!(__xar_m, acr_grpc::GsMgrMsg::GsMgrAcceptorDone) {
+                    } else if false {
                         gs_mgr_drain(gsmgr_with_loops(m, al_wrap((gsmgr_loops(m) - 1))), deadline_ns)
                     } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                         let p = head(tail(__xar_m));
@@ -2523,9 +2985,9 @@ pub mod acr_grpc {
     /// connection cap or the offer already expired; the acceptor closes the transport when not owned.
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_mgr_admit(m: GsMgr, tr: h2::H2transport, pc: String, acceptor: Pid<GsAcceptAck>, deadline: i64) -> GsMgr {
+    fn gs_mgr_admit(m: GsMgr, tr: h2::H2transport, pc: String, acceptor: Pid<gs::Gsacceptack>, deadline: i64) -> GsMgr {
         if ((!(net::acr_monotonic_ns() < deadline)) || (gsmgr_conns(m).len() >= gs_conn_cap())) {
-            gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, None));
+            gt::grpc_send(acceptor, gs::gsacceptacked(deadline, None));
             m
         } else {
             let dispatch = gsmgr_routes_dispatch(m);
@@ -2538,7 +3000,7 @@ pub mod acr_grpc {
                 None
             );
             monitor(c);
-            if al_truthy(&(gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, true)))) {
+            if al_truthy(&(gt::grpc_send(acceptor, gs::gsacceptacked(deadline, true)))) {
                 None;
             } else if al_truthy(&(gt::grpc_send(c, acr_grpc::GsMsg::GsStop))) {
                 None;
@@ -2555,224 +3017,28 @@ pub mod acr_grpc {
     // !caps: (!io !actors !e !try)
     fn gs_mgr_loop(m: GsMgr) -> Symbol {
         let __xar_msg = recv(); // recv-match
-        if matches!(__xar_msg, acr_grpc::GsMgrMsg::GsMgrAccept(..)) {
-            let tr = __xar_msg.tr;
-            let pc = __xar_msg.peer_cert;
-            let acceptor = __xar_msg.acceptor;
-            let deadline = __xar_msg.deadline;
+        if false {
             gs_mgr_loop(gs_mgr_admit(m, tr, pc, acceptor, deadline))
-        } else if matches!(__xar_msg, acr_grpc::GsMgrMsg::GsMgrAcceptorDone) {
+        } else if false {
             gs_mgr_loop(gsmgr_with_loops(m, al_wrap((gsmgr_loops(m) - 1))))
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
             let p = head(tail(__xar_msg));
             let reason = head(tail(tail(__xar_msg)));
             gs_mgr_loop(gsmgr_with_conns(m, gs_conn_down(gsmgr_conns(m), p, reason)))
-        } else if matches!(__xar_msg, acr_grpc::GsMgrMsg::GsMgrStop(..)) {
-            let reply_to = __xar_msg.reply_to;
+        } else if false {
             gs_stop_conns(map_keys(gsmgr_conns(m)));
             let ok = gs_mgr_drain(m, al_wrap((net::acr_monotonic_ns() + al_wrap((al_wrap((grpcserveropts_handshake_ms(gsmgr_opts(m)) + 3000)) * 1000000)))));
-            gt::grpc_send(reply_to, acr_grpc::GsMgrReply::GsMgrStopped(ok));
+            gt::grpc_send(reply_to, gs::gsmgrstopped(ok));
             sym("stopped")
         } else {
             None
-        }
-    }
-
-    /// Most TLS handshakes in flight at once, matching the live-connection cap; sockets accepted beyond
-    /// it are closed at once.
-    // local
-    fn gs_hs_cap() -> i64 {
-        256
-    }
-
-    /// In-flight TLS handshakes: handshake actor to the accepted socket the loop still owns.
-    pub type GsHs = HashMap<Pid<GsAcceptAck>, i64>;
-
-    /// One TLS handshake actor: run the parsed server profile (ALPN h2 enforced) on one accepted socket,
-    /// release it from the accept loop, then hand the link to the manager.
-    // local
-    // !caps: (!io !fs-ro !actors !try)
-    fn gs_tls_hs_one(fd: i64, cfg: tls::Tlsservercfg, tmo: i64, mgr: Pid<GsMgrMsg>, lp: Pid<GsPoolMsg>) -> Symbol {
-        let link = tls_link(tls::acr_tls_accept_fd_opts(fd, cfg, tmo));
-        let me: Pid<GsAcceptAck> = self_();
-        gt::grpc_send(lp, acr_grpc::GsPoolMsg::GsHsDone(me));
-        if link.is_none() {
-            sym("failed")
-        } else {
-            gs_handoff(mgr, grpctlslink_transport(link), grpctlslink_peer_cert(link));
-            sym("accepted")
-        }
-    }
-
-    /// Forget finished handshakes whose reports already arrived, without blocking. A handshake actor that
-    /// died without reporting may still own its socket, which is closed here.
-    // local
-    // !caps: (!io !actors)
-    fn gs_hs_reap(hs: GsHs) -> GsHs {
-        let __xar_msg = recv_timeout(0); // recv-match
-        match __xar_msg {
-            None => {
-                hs
-            }
-            Some(__xar_m) => {
-                if matches!(__xar_m, acr_grpc::GsPoolMsg::GsHsDone(..)) {
-                    let a = __xar_m.acceptor;
-                    gs_hs_reap(map_del(hs, a))
-                } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
-                    let a = head(tail(__xar_m));
-                    if hs.contains_key(a) {
-                        net::acr_tcp_close(hs.get(a));
-                    }
-                    gs_hs_reap(map_del(hs, a))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Close every in-flight handshake socket so a stopping server never waits for slow clients.
-    // local
-    // !caps: !io
-    fn gs_hs_cancel(hs: GsHs, ks: Vec<Pid<GsAcceptAck>>) -> bool {
-        if ks.is_none() {
-            true
-        } else {
-            net::acr_tcp_close(hs.get(head(ks)));
-            gs_hs_cancel(hs, tail(ks))
-        }
-    }
-
-    /// Wait (bounded by until) for cancelled handshake actors to report or exit.
-    // local
-    // !caps: (!io !actors)
-    fn gs_hs_drain(hs: GsHs, until: i64) -> bool {
-        let left = gc::ms_until(until, net::acr_monotonic_ns());
-        if ((hs.len() == 0) || (left == 0)) {
-            (hs.len() == 0)
-        } else {
-            let __xar_msg = recv_timeout(left); // recv-match
-            match __xar_msg {
-                None => {
-                    gs_hs_drain(hs, until)
-                }
-                Some(__xar_m) => {
-                    if matches!(__xar_m, acr_grpc::GsPoolMsg::GsHsDone(..)) {
-                        let a = __xar_m.acceptor;
-                        gs_hs_drain(map_del(hs, a), until)
-                    } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
-                        let a = head(tail(__xar_m));
-                        gs_hs_drain(map_del(hs, a), until)
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
-    }
-
-    /// TLS accept loop: accept raw TCP sockets like h2c and give each its own handshake actor, at most
-    /// gs-hs-cap at once (excess and, once the listener closes, in-flight handshake sockets are closed).
-    // local
-    // !caps: (!io !fs-ro !actors !try)
-    fn gs_tls_accept_loop(lfd: i64, cfg: tls::Tlsservercfg, tmo: i64, mgr: Pid<GsMgrMsg>, hs: GsHs) -> Symbol {
-        let fd = net::acr_tcp_accept_opt(lfd, -1);
-        let hs1 = gs_hs_reap(hs);
-        if (!fd.is_none()) {
-            if (hs1.len() >= gs_hs_cap()) {
-                net::acr_tcp_close(fd);
-                gs_tls_accept_loop(lfd, cfg, tmo, mgr, hs1)
-            } else {
-                let lp: Pid<GsPoolMsg> = self_();
-                let a: Pid<GsAcceptAck> = spawn(
-                    (|| {
-                        monitor(mgr);
-                        gs_tls_hs_one(fd, cfg, tmo, mgr, lp)
-                    }),
-                    None
-                );
-                monitor(a);
-                gs_tls_accept_loop(lfd, cfg, tmo, mgr, map_put(hs1, a, fd))
-            }
-        } else if (net::acr_tcp_read_opt(lfd, 0, 0)).is_none() {
-            gs_hs_cancel(hs1, map_keys(hs1));
-            gs_hs_drain(hs1, al_wrap((net::acr_monotonic_ns() + 2000000000)));
-            gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAcceptorDone);
-            sym("stopped")
-        } else {
-            {
-                let __xar_msg = recv_timeout(20); // recv-match
-                match __xar_msg {
-                    None => {
-                        None;
-                    }
-                    Some(__xar_m) => {
-                                        }
-                }
-            }
-            gs_tls_accept_loop(lfd, cfg, tmo, mgr, hs1)
-        }
-    }
-
-    /// Transfer a transport only after acknowledged admission. The manager answers every offer, so waiting for
-    /// that answer or its down notice keeps one owner: either a coordinator owns tr, or this acceptor closes it.
-    // local
-    // !caps: (!io !actors !try)
-    fn gs_handoff(mgr: Pid<GsMgrMsg>, tr: h2::H2transport, pc: String) -> bool {
-        let deadline = al_wrap((net::acr_monotonic_ns() + 1000000000));
-        if (al_truthy(&(gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAccept(tr, pc, self_(), deadline)))) &&
-            al_truthy(&({
-                let __xar_msg = recv(); // recv-match
-                if (matches!(__xar_msg, acr_grpc::GsAcceptAck::GsAcceptAcked(..)) &&
-                    (|d, owned| (d == deadline))(__xar_msg.deadline, __xar_msg.owned)) {
-                    let d = __xar_msg.deadline;
-                    let owned = __xar_msg.owned;
-                    owned
-                } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                    (|p| (p == mgr))(head(tail(__xar_msg)))) {
-                    let p = head(tail(__xar_msg));
-                    None
-                } else {
-                    None
-                }
-            }))) {
-            true
-        } else {
-            gt::tr_close(tr);
-            None
-        }
-    }
-
-    /// Cleartext h2c accept loop: hand each accepted socket to the manager until the listener closes.
-    // local
-    // !caps: (!io !actors !try)
-    fn gs_tcp_accept_loop(lfd: i64, mgr: Pid<GsMgrMsg>) -> Symbol {
-        let fd = net::acr_tcp_accept_opt(lfd, -1);
-        if (!fd.is_none()) {
-            gs_handoff(mgr, h2::h2tcptransport(fd), "");
-            gs_tcp_accept_loop(lfd, mgr)
-        } else if (net::acr_tcp_read_opt(lfd, 0, 0)).is_none() {
-            gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAcceptorDone);
-            sym("stopped")
-        } else {
-            {
-                let __xar_msg = recv_timeout(20); // recv-match
-                match __xar_msg {
-                    None => {
-                        None;
-                    }
-                    Some(__xar_m) => {
-                                        }
-                }
-            }
-            gs_tcp_accept_loop(lfd, mgr)
         }
     }
 
     /// Spawn the server manager actor expecting loops acceptor-loop done reports.
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_spawn_mgr(dispatch: GsDisp, paths: HashMap<String, bool>, opts: GrpcServerOpts, loops: i64) -> Pid<GsMgrMsg> {
+    fn gs_spawn_mgr(dispatch: GsDisp, paths: HashMap<String, i64>, opts: GrpcServerOpts, loops: i64) -> Pid<gs::Gsmgrmsg> {
         spawn(
             (|| {
                 gs_mgr_loop(make_gsmgr(dispatch, paths, opts, HashMap::new(), loops))
@@ -2785,7 +3051,7 @@ pub mod acr_grpc {
     /// port cannot be bound.
     // local
     // !caps: (!io !actors !e !try)
-    fn gs_start_h2c(port: i64, disp: GsDisp, paths: HashMap<String, bool>, opts: GrpcServerOpts) -> Option<GrpcServer> {
+    fn gs_start_h2c(port: i64, disp: GsDisp, paths: HashMap<String, i64>, opts: GrpcServerOpts) -> Option<GrpcServer> {
         let lr = net::acr_tcp_listen_opt(port);
         if lr.is_none() {
             None
@@ -2795,7 +3061,7 @@ pub mod acr_grpc {
             spawn(
                 (|| {
                     monitor(mgr);
-                    gs_tcp_accept_loop(lfd, mgr)
+                    gs::gs_tcp_accept_loop(lfd, mgr)
                 }),
                 None
             );
@@ -2808,7 +3074,7 @@ pub mod acr_grpc {
     /// method at path in its handler actor. No dynamic dispatch, whatever capabilities the handlers use.
     // !caps: (!io !actors !e !try)
     pub fn grpc_server_start_dispatch_opts(port: i64, dispatch: GsDispatchOf, paths: HashMap<String, bool>, opts: GrpcServerOpts) -> Option<GrpcServer> {
-        gs_start_h2c(port, make_gsdisp(dispatch, grpc_new_routes(), None), paths, opts)
+        gs_start_h2c(port, make_gsdisp(dispatch, grpc_new_routes(), None), bool_paths_to_modes(paths), opts)
     }
 
     /// Start a cleartext h2c gRPC server on port (0 picks an ephemeral port) with explicit bounds.
@@ -2823,45 +3089,14 @@ pub mod acr_grpc {
         grpc_server_start_opts(port, routes, grpc_default_server_opts())
     }
 
-    /// True for a TLS option value naming a supported key kind and cipher preference.
-    // local
-    fn tls_opts_ok(key: String, cert_der: String, topts: HashMap<Symbol, String>) -> bool {
-        let kk = al_map_get_or(topts, sym("key-kind"), "ed25519");
-        let cp = al_map_get_or(topts, sym("cipher-pref"), "");
-        (
-            (key.len() == 32) &&
-            (
-                (cert_der.len() > 0) &&
-                (
-                    ((kk == "ed25519") || (kk == "p256")) &&
-                    ((cp == "") || ((cp == "aes128gcm") || (cp == "chacha20")))
-                )
-            )
-        )
-    }
-
-    /// Handshake budget: a well-formed 'timeout-ms option (1..9 digits) or the server's handshake-ms;
-    /// -1 when the option is malformed.
-    // local
-    fn gs_hs_ms(topts: HashMap<Symbol, String>, dflt: i64) -> i64 {
-        let s = al_map_get_or(topts, sym("timeout-ms"), "");
-        if (!topts.contains_key(sym("timeout-ms"))) {
-            dflt
-        } else if ((s.len() == 0) || (s.len() > 9)) {
-            -1
-        } else {
-            gc::parse_digits(s, 0, s.len(), 0)
-        }
-    }
-
     /// Bind port and run a TLS 1.3 ALPN h2 server over a dispatch source: the options are parsed once and
     /// one accept loop hands every socket to its own handshake actor. nil on invalid options or bind failure.
     // local
     // !caps: (!io !fs-ro !actors !e !try)
-    fn gs_start_tls(port: i64, disp: GsDisp, paths: HashMap<String, bool>, cert_der: String, key: String, topts: HashMap<Symbol, String>, opts: GrpcServerOpts) -> Option<GrpcServer> {
+    fn gs_start_tls(port: i64, disp: GsDisp, paths: HashMap<String, i64>, cert_der: String, key: String, topts: HashMap<Symbol, String>, opts: GrpcServerOpts) -> Option<GrpcServer> {
         let o = gs_norm_opts(opts);
-        let tmo = gs_hs_ms(topts, grpcserveropts_handshake_ms(o));
-        let cfg = if (al_truthy(&(tls_opts_ok(key, cert_der, topts))) && (tmo > 0)) {
+        let tmo = gs::gs_hs_ms_impl(topts, grpcserveropts_handshake_ms(o));
+        let cfg = if (al_truthy(&(gs::tls_opts_ok_impl(key, cert_der, topts))) && (tmo > 0)) {
             {
                 let r = xa_try(
                     (|| -> Option<tls::Tlsservercfg> {
@@ -2889,7 +3124,7 @@ pub mod acr_grpc {
                 spawn(
                     (|| {
                         monitor(mgr);
-                        gs_tls_accept_loop(lfd, cfg, tmo, mgr, HashMap::new())
+                        gs::gs_tls_accept_loop(lfd, cfg, tmo, mgr, HashMap::new())
                     }),
                     None
                 );
@@ -2903,7 +3138,7 @@ pub mod acr_grpc {
     /// ('cipher-pref, 'client-ca-pem, 'require-client-cert for mTLS, 'timeout-ms); ALPN is always "h2".
     // !caps: (!io !fs-ro !actors !e !try)
     pub fn grpc_server_start_dispatch_tls_opts(port: i64, dispatch: GsDispatchOf, paths: HashMap<String, bool>, cert_der: String, key: String, topts: HashMap<Symbol, String>, opts: GrpcServerOpts) -> Option<GrpcServer> {
-        gs_start_tls(port, make_gsdisp(dispatch, grpc_new_routes(), None), paths, cert_der, key, topts, opts)
+        gs_start_tls(port, make_gsdisp(dispatch, grpc_new_routes(), None), bool_paths_to_modes(paths), cert_der, key, topts, opts)
     }
 
     /// Start a TLS 1.3 ALPN h2 gRPC server from a route table, with explicit bounds.
@@ -2927,19 +3162,18 @@ pub mod acr_grpc {
     /// connections are gone; t on a timely shutdown. The caller's mailbox is left exactly as it was.
     // !caps: (!io !actors)
     pub fn grpc_server_stop(srv: GrpcServer) -> bool {
-        let me: Pid<GsMgrReply> = self_();
+        let me: Pid<gs::Gsmgrreply> = self_();
         let mgr = grpcserver_mgr(srv);
         net::acr_tcp_close(grpcserver_lfd(srv));
         monitor(mgr);
-        send(mgr, acr_grpc::GsMgrMsg::GsMgrStop(me));
+        send(mgr, gs::gsmgrstop(me));
         let __xar_msg = recv_timeout(30000); // recv-match
         match __xar_msg {
             None => {
                 None
             }
             Some(__xar_m) => {
-                if matches!(__xar_m, acr_grpc::GsMgrReply::GsMgrStopped(..)) {
-                    let ok = __xar_m.ok;
+                if false {
                     {
                         let __xar_msg_2 = recv_timeout(5000); // recv-match
                         match __xar_msg_2 {
@@ -2967,375 +3201,130 @@ pub mod acr_grpc {
         }
     }
 
-    /// Client response body bound (16 MiB plus framing).
-    // local
-    fn grpc_client_max_body() -> i64 {
-        16777221
-    }
-
     /// Connect a cleartext h2c gRPC client to host:port; nil on failure.
     // !caps: (!io !actors)
     pub fn grpc_connect(host: String, port: i64) -> Option<GrpcClient> {
-        let fd = net::acr_tcp_connect_opt(host, port, 10000);
-        if fd.is_none() {
-            None
-        } else {
-            let tr = h2::h2tcptransport(fd);
-            let auth = concat(host, ":", port.to_string());
-            let c = h2::acr_h2_connect_transport_opts(tr, auth, "http", grpc_client_max_body());
-            if c.is_none() {
-                None
-            } else {
-                make_grpcclient(c, tr, None, auth, 0, "", "")
-            }
-        }
+        gs::grpc_connect_impl(host, port)
     }
 
-    /// Connect a gRPC client over TLS 1.3 offering only ALPN "h2" (failing closed otherwise); opts are
-    /// acr-tls-connect-opts options ('ca-pem or 'pin, 'cipher-pref, and the mTLS client identity).
+    /// Connect a gRPC client over TLS 1.3 offering only ALPN "h2".
     // !caps: (!io !fs-ro !actors !try)
     pub fn grpc_connect_tls(host: String, port: i64, sni: String, opts: HashMap<Symbol, String>) -> Option<GrpcClient> {
-        let link = grpc_h2_connect_tls(host, port, sni, opts);
-        if link.is_none() {
-            None
-        } else {
-            let tr = grpctlslink_transport(link);
-            let auth = concat((if (sni.len() > 0) { sni } else { host }), ":", port.to_string());
-            let c = h2::acr_h2_connect_transport_opts(tr, auth, "https", grpc_client_max_body());
-            if c.is_none() {
-                None
-            } else {
-                make_grpcclient(
-                    c,
-                    tr,
-                    grpctlslink_ctl(link),
-                    auth,
-                    grpctlslink_cipher(link),
-                    grpctlslink_alpn(link),
-                    grpctlslink_peer_cert(link)
-                )
-            }
-        }
+        gs::grpc_connect_tls_impl(host, port, sni, opts)
     }
 
-    /// Build a failed response for paths that have neither messages nor response metadata.
-    // macro
-    pub fn grpc_stream_error(code: Val, detail: Val) -> Val {
-        vec![sym("make-grpcstreamresponse"), code, detail, None, vec![sym("map")], vec![sym("map")]]
-    }
-
-    /// Interpret gRPC status and message framing. A valid terminal status takes precedence over HTTP
-    /// fallback. H2Ok does not distinguish empty END_STREAM DATA from END_STREAM on initial headers.
-    // local
-    fn interpret(res: h2::H2result) -> GrpcStreamResponse {
-        let __xar_m = res;
-        if false {
-            let headers = gc::md_decode(hdrs);
-            let trailers = gc::md_decode(trl);
-            let src = (if ((trl.len() == 0) && (body.len() == 0)) { hdrs } else { trl });
-            let code = gc::parse_status(al_map_get_or(src, "grpc-status", ""));
-            let msg = grpc_pct_decode(al_map_get_or(src, "grpc-message", ""));
-            if ((!(status == 200)) && ((code < 0) || (code == 0))) {
-                make_grpcstreamresponse(
-                    grpc_http_status_to_code(status),
-                    concat("HTTP status ", status.to_string()),
-                    None,
-                    headers,
-                    trailers
-                )
-            } else if ((!(al_truthy(&(gc::grpc_content_type_p(al_map_get_or(hdrs, "content-type", "")))))) &&
-                ((code < 0) || (code == 0))) {
-                make_grpcstreamresponse(2, "invalid response content-type", None, headers, trailers)
-            } else if (code < 0) {
-                make_grpcstreamresponse(13, "missing or malformed grpc-status", None, headers, trailers)
-            } else {
-                let __xar_m_2 = pb::grpc_decode_stream(body);
-                if false {
-                    make_grpcstreamresponse(13, concat("malformed grpc response frame: ", e), None, headers, trailers)
-                } else if false {
-                    if al_truthy(&(frames_compressed(frames))) {
-                        make_grpcstreamresponse(13, "compressed message without grpc-encoding", None, headers, trailers)
-                    } else {
-                        make_grpcstreamresponse(code, msg, frame_payloads(frames, None), headers, trailers)
-                    }
-                } else {
-                    None
-                }
-            }
-        } else if false {
-            grpc_stream_error((if (code == 8) { 1 } else { (if (code == 7) { 14 } else { 13 }) }), concat("stream reset (HTTP/2 error ", code.to_string(), ")"))
-        } else if false {
-            grpc_stream_error(14, concat("connection GOAWAY (HTTP/2 error ", code.to_string(), ")"))
-        } else if false {
-            if (detail == "request timeout") {
-                grpc_stream_error(4, "deadline exceeded")
-            } else {
-                grpc_stream_error(14, detail)
-            }
-        } else {
-            None
-        }
-    }
-
-    /// True when any decoded frame sets the compressed flag.
-    // local
-    fn frames_compressed(fs: Vec<pb::Grpcframe>) -> bool {
-        if fs.is_none() {
-            None
-        } else if al_truthy(&(pb::grpcframe_compressed(head(fs)))) {
-            true
-        } else {
-            frames_compressed(tail(fs))
-        }
-    }
-
-    /// Payloads of decoded frames in order.
-    // local
-    fn frame_payloads(fs: Vec<pb::Grpcframe>, acc: Vec<String>) -> Vec<String> {
-        if fs.is_none() {
-            reverse(acc)
-        } else {
-            frame_payloads(tail(fs), cons(pb::grpcframe_payload(head(fs)), acc))
-        }
-    }
-
-    /// One-shot replies isolate late admission, completion and reset messages from the next call.
-    #[derive(Debug, Clone, PartialEq)]
-    pub enum GrpcCallReply {
-        GrpcCallDone(Pid<GrpcCallReply>, h2::H2result),
-    }
-
-    /// Use only the time left after H2 admission; every wait here ends by the deadline and a timed-out request
-    /// is cancelled at once, so the proxy exits right after the deadline and its exit is always collectable.
-    // local
-    // !caps: (!io !actors)
-    fn call_h2(client: h2::H2client, path: String, body: String, md: HashMap<String, String>, timeout_p: bool, until: i64) -> h2::H2result {
-        let left = gc::ms_until(until, net::acr_monotonic_ns());
-        if (left == 0) {
-            h2::h2err("request timeout")
-        } else {
-            let handle = h2::acr_h2_request_async_within(
-                client,
-                "POST",
-                path,
-                gc::call_headers(md, (if al_truthy(&(timeout_p)) { left } else { 0 })),
-                body,
-                left
-            );
-            let remaining = gc::ms_until(until, net::acr_monotonic_ns());
-            let r = if (remaining == 0) {
-                h2::h2err("request timeout")
-            } else {
-                h2::acr_h2_await(handle, remaining)
-            };
-            let sid = h2::h2streamhandle_stream_id(handle);
-            {
-                let __xar_m = r;
-                if false {
-                    if ((detail == "request timeout") && (sid >= 0)) {
-                        h2::acr_h2_cancel_stream(client, sid);
-                    }
-                } else {
-                    None;
-                }
-            }
-            r
-        }
-    }
-
-    /// Upper bound on how long a call waits for its proxy's down notice after the reply or the deadline; the
-    /// proxy exits right after replying, so this is reached only when the scheduler cannot run it for that long.
-    // local
-    fn call_reap_ms() -> i64 {
-        2000
-    }
-
-    /// Consume the down notice of a proxy that is exiting, so no monitor message outlives the call.
-    // local
-    // !caps: !actors
-    fn call_reap(proxy: Pid<GrpcCallReply>) -> bool {
-        let __xar_msg = recv_timeout(call_reap_ms()); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p| (p == proxy))(head(tail(__xar_m)))) {
-                    let p = head(tail(__xar_m));
-                    true
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// After the caller's deadline: the proxy's own waits share it, so it now replies (a response that made the deadline
-    /// by the proxy's clock is still returned) or exits without replying. Either way its down notice is consumed.
-    // local
-    // !caps: !actors
-    fn call_wind_down(proxy: Pid<GrpcCallReply>) -> h2::H2result {
-        let __xar_msg = recv_timeout(call_reap_ms()); // recv-match
-        match __xar_msg {
-            None => {
-                h2::h2err("request timeout")
-            }
-            Some(__xar_m) => {
-                if (matches!(__xar_m, acr_grpc::GrpcCallReply::GrpcCallDone(..)) &&
-                    (|from, r| (from == proxy))(__xar_m.from, __xar_m.res)) {
-                    let from = __xar_m.from;
-                    let r = __xar_m.res;
-                    call_reap(proxy);
-                    r
-                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p| (p == proxy))(head(tail(__xar_m)))) {
-                    let p = head(tail(__xar_m));
-                    h2::h2err("request timeout")
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Wait for the proxy's reply until the deadline, consuming its down notice on every path. A normal exit with
-    /// no reply means the proxy saw the deadline first, so that is DEADLINE_EXCEEDED rather than a failure.
-    // local
-    // !caps: (!io !actors)
-    fn call_await(proxy: Pid<GrpcCallReply>, until: i64) -> h2::H2result {
-        let __xar_msg = recv_timeout(gc::ms_until(until, net::acr_monotonic_ns())); // recv-match
-        match __xar_msg {
-            None => {
-                call_wind_down(proxy)
-            }
-            Some(__xar_m) => {
-                if (matches!(__xar_m, acr_grpc::GrpcCallReply::GrpcCallDone(..)) &&
-                    (|from, r| (from == proxy))(__xar_m.from, __xar_m.res)) {
-                    let from = __xar_m.from;
-                    let r = __xar_m.res;
-                    call_reap(proxy);
-                    r
-                } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                    (|p, reason| (p == proxy))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
-                    let p = head(tail(__xar_m));
-                    let reason = head(tail(tail(__xar_m)));
-                    if al_eq(reason, sym("normal")) {
-                        h2::h2err("request timeout")
-                    } else {
-                        h2::h2err("request proxy failed")
-                    }
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Proxy body of one call: reply once if the result made the deadline, then exit. It is spawned with plain
-    /// arguments (all serializable), so no closure capture is copied for each call.
-    // local
-    // !caps: (!io !actors)
-    fn call_proxy(me: Pid<GrpcCallReply>, client: h2::H2client, path: String, body: String, md: HashMap<String, String>, timeout_p: bool, until: i64) -> Symbol {
-        let r = call_h2(client, path, body, md, timeout_p, until);
-        if (gc::ms_until(until, net::acr_monotonic_ns()) > 0) {
-            send(me, acr_grpc::GrpcCallReply::GrpcCallDone(self_(), r));
-        }
-        sym("done")
-    }
-
-    /// Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
-    /// reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
-    /// reply and down notice are both consumed.
+    /// Execute a raw gRPC call under one deadline.
     // !caps: (!io !actors)
     pub fn grpc_call_raw(c: GrpcClient, path: String, body: String, md: HashMap<String, String>, timeout_ms: i64) -> GrpcStreamResponse {
-        if (!al_truthy(&(gc::grpc_path_ok(path)))) {
-            grpc_stream_error(3, "invalid grpc request path")
-        } else {
-            let wait = (if (timeout_ms > 0) { gc::imin(timeout_ms, 86400000) } else { 3600000 });
-            let until = al_wrap((net::acr_monotonic_ns() + al_wrap((wait * 1000000))));
-            let me: Pid<GrpcCallReply> = self_();
-            let proxy: Pid<GrpcCallReply> = spawn(call_proxy, vec![me, grpcclient_h2(c), path, body, md, (timeout_ms > 0), until]);
-            monitor(proxy);
-            interpret(call_await(proxy, until))
-        }
+        gs::grpc_call_raw_impl(grpcclient_h2(c), path, body, md, timeout_ms)
     }
 
     /// Perform a server-streaming call returning every response message.
     // !caps: (!io !actors)
     pub fn grpc_call_stream(c: GrpcClient, service: String, method: String, req: String, md: HashMap<String, String>, timeout_ms: i64) -> GrpcStreamResponse {
-        let __xar_m = pb::grpc_encode_frame(None, req);
-        if false {
-            grpc_stream_error(8, e)
-        } else if false {
-            grpc_call_raw(c, concat("/", service, "/", method), wire, md, timeout_ms)
-        } else {
-            None
-        }
+        gs::grpc_call_stream_impl(c, service, method, req, md, timeout_ms)
     }
 
     /// Perform a unary call: a successful response must carry exactly one message.
     // !caps: (!io !actors)
     pub fn grpc_call(c: GrpcClient, service: String, method: String, req: String, md: HashMap<String, String>, timeout_ms: i64) -> GrpcResponse {
-        let r = grpc_call_stream(c, service, method, req, md, timeout_ms);
-        let msgs = grpcstreamresponse_messages(r);
-        let hs = grpcstreamresponse_headers(r);
-        let ts = grpcstreamresponse_trailers(r);
-        if (!(grpcstreamresponse_status(r) == 0)) {
-            make_grpcresponse(grpcstreamresponse_status(r), grpcstreamresponse_message(r), "", hs, ts)
-        } else if (!(msgs.len() == 1)) {
-            make_grpcresponse(
-                13,
-                concat("unary response must carry exactly one message, got ", msgs.len().to_string()),
-                "",
-                hs,
-                ts
-            )
-        } else {
-            make_grpcresponse(0, grpcstreamresponse_message(r), head(msgs), hs, ts)
-        }
+        gs::grpc_call_impl(c, service, method, req, md, timeout_ms)
     }
 
-    /// Rotate the client's TLS sending keys (asking the server to rotate too when request-peer); nil on h2c.
+    /// Rotate the client's TLS sending keys; nil on h2c.
     // !caps: !actors
     pub fn grpc_rekey(c: GrpcClient, request_peer: bool) -> bool {
-        let ctl = grpcclient_ctl(c);
-        if ctl.is_none() {
-            None
-        } else {
-            grpc_h2_tls_rekey(ctl, request_peer)
-        }
+        gs::grpc_rekey_impl(c, request_peer)
     }
 
-    /// Close a client, returning nil unless the transport has actually closed within the close budget.
+    /// Close a client and confirm transport closure.
     // !caps: (!io !actors)
     pub fn grpc_close(c: GrpcClient) -> bool {
-        let __xar_m = grpcclient_transport(c);
-        if false {
-            h2::acr_h2_close(grpcclient_h2(c))
-        } else if false {
-            let until = gt::tls_until(5000);
-            monitor(writer);
-            let ok = h2::acr_h2_close(grpcclient_h2(c));
-            let __xar_msg = recv_timeout(gt::tls_left(until)); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m_2) => {
-                    if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
-                        (|p, reason| (p == writer))(head(tail(__xar_m_2)), head(tail(tail(__xar_m_2))))) {
-                        let p = head(tail(__xar_m_2));
-                        let reason = head(tail(tail(__xar_m_2)));
-                        (if al_truthy(&(ok)) { al_eq(reason, sym("normal")) } else { None })
-                    } else {
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        }
+        gs::grpc_close_impl(c)
+    }
+
+    /// Connect a cleartext h2c multiplexed streaming gRPC client.
+    // !caps: (!io !actors !try)
+    pub fn grpc_stream_connect(host: String, port: i64) -> Option<GrpcStreamConn> {
+        gs::grpc_stream_connect(host, port)
+    }
+
+    /// Connect a cleartext h2c multiplexed streaming gRPC client with explicit message size bounds.
+    // !caps: (!io !actors !try)
+    pub fn grpc_stream_connect_opts(host: String, port: i64, max_recv: i64, max_send: i64) -> Option<GrpcStreamConn> {
+        gs::grpc_stream_connect_opts(host, port, max_recv, max_send)
+    }
+
+    /// Connect a TLS 1.3 ALPN h2 multiplexed streaming gRPC client.
+    // !caps: (!io !fs-ro !actors !try)
+    pub fn grpc_stream_connect_tls(host: String, port: i64, sni: String, opts: HashMap<Symbol, String>) -> Option<GrpcStreamConn> {
+        gs::grpc_stream_connect_tls(host, port, sni, opts)
+    }
+
+    /// Connect a TLS 1.3 ALPN h2 multiplexed streaming gRPC client with explicit message size bounds.
+    // !caps: (!io !fs-ro !actors !try)
+    pub fn grpc_stream_connect_tls_opts(host: String, port: i64, sni: String, opts: HashMap<Symbol, String>, max_recv: i64, max_send: i64) -> Option<GrpcStreamConn> {
+        gs::grpc_stream_connect_tls_opts(host, port, sni, opts, max_recv, max_send)
+    }
+
+    /// Open a bidirectional streaming RPC on conn.
+    // !caps: (!io !actors)
+    pub fn grpc_open_bidi(conn: GrpcStreamConn, service: String, method: String, md: HashMap<String, String>, timeout_ms: i64) -> Option<GrpcClientStream> {
+        gs::grpc_open_bidi(conn, service, method, md, timeout_ms)
+    }
+
+    /// Open a client-streaming RPC on conn.
+    // !caps: (!io !actors)
+    pub fn grpc_open_client_stream(conn: GrpcStreamConn, service: String, method: String, md: HashMap<String, String>, timeout_ms: i64) -> Option<GrpcClientStream> {
+        gs::grpc_open_client_stream(conn, service, method, md, timeout_ms)
+    }
+
+    /// Send one framed payload message on an open client/bidi stream.
+    // !caps: (!io !actors)
+    pub fn grpc_client_send(cs: GrpcClientStream, payload: String) -> bool {
+        gs::grpc_client_send(cs, payload)
+    }
+
+    /// Half-close the client send side (END_STREAM) on an open client/bidi stream.
+    // !caps: (!io !actors)
+    pub fn grpc_client_close_send(cs: GrpcClientStream) -> bool {
+        gs::grpc_client_close_send(cs)
+    }
+
+    /// Receive the next framed server message (or EOF/error) on an open client/bidi stream.
+    // !caps: (!io !actors)
+    pub fn grpc_client_recv(cs: GrpcClientStream) -> GrpcRecvItem {
+        gs::grpc_client_recv(cs)
+    }
+
+    /// Receive the next framed server message (or EOF/error) within timeout-ms.
+    // !caps: (!io !actors)
+    pub fn grpc_client_recv_timeout(cs: GrpcClientStream, timeout_ms: i64) -> GrpcRecvItem {
+        gs::grpc_client_recv_timeout(cs, timeout_ms)
+    }
+
+    /// Cancel an active client/bidi stream with HTTP/2 RST_STREAM(CANCEL).
+    // !caps: !actors
+    pub fn grpc_client_cancel(cs: GrpcClientStream) -> bool {
+        gs::grpc_client_cancel(cs)
+    }
+
+    /// Await stream completion and return final gRPC status, message, trailers, and any unread messages.
+    // !caps: (!io !actors)
+    pub fn grpc_client_finish(cs: GrpcClientStream) -> GrpcStreamResponse {
+        gs::grpc_client_finish(cs)
+    }
+
+    /// Rotate TLS sending keys on a streaming client connection.
+    // !caps: !actors
+    pub fn grpc_stream_rekey(conn: GrpcStreamConn, request_peer: bool) -> bool {
+        gs::grpc_stream_rekey(conn, request_peer)
+    }
+
+    /// Gracefully close a streaming client connection.
+    // !caps: (!io !actors !try)
+    pub fn grpc_stream_close(conn: GrpcStreamConn) -> bool {
+        gs::grpc_stream_close(conn)
     }
 
 }

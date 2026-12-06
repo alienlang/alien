@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -709,7 +709,7 @@ def xa_be_a64_ccsw_cold_callee_p(lbl):
 # True if `ins` reads NZCV flags.
 def xa_be_a64_ccsw_reads_flags_p(ins):
     __xar_case_k = head(ins)
-    if al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("ccmp-i")):
+    if al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("ccmp-i")) or al_equal(__xar_case_k, sym("fcsel-d")):
         return True
     else:
         return None
@@ -2142,9 +2142,19 @@ def xa_be_a64_remat_selftest():
         xa_list_len(srcs)
     ]
 
+# Compile one AIR-L function to AArch64 IR with an optional module `sv-m`; runtime stubs tagged `a64-aead-hw`
+# take their hand-written AESE/PMULL leaf body from `xa-a64-aead-leaf-ir` instead of the AIR body.
+def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
+    if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "a64-aead-hw")):
+        fname = xa_air_fn_name(air_l_fn0)
+        return xa_air_ok([xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)), cmod, [0, 0, 0, sym("fast")]])
+    else:
+        return xa_be_a64_compile_air_fn_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m)
+
 # Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target (MIR build, full or fast
 # RA, optimistic frameless emission with automatic framed retry, optional IR check) and an optional module `sv-m`.
-def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
+# local
+def xa_be_a64_compile_air_fn_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
     rm = xa_be_a64_ra_remat(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map)
     air_l_fn = nth(0, rm)
     mir_res = nth(1, rm)
