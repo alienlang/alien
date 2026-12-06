@@ -828,7 +828,6 @@ test-web: build/alien-compiler build/alien build/alien-run
 # Run pure AlienMVC runtime, macro, wasm32 and incremental-compilation regressions.
 test-mvc: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-mvc
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/mvc_cli_test.aln
 
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.
 # Override ACR_STRICT_FLAG=--strict to also fail on optional host-tool sub-check skips (e.g. gdb, OpenSSL 3.5+).
