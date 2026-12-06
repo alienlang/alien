@@ -1,10 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2] ...
 
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|peg] ...
 
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries] ...
 ;;;   (default: all)
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -166,6 +164,8 @@
 ;;;         (tests/exp_audio_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB) and the bit-exact libFLAC/libsndfile
 ;;;         oracle (tests/exp_audio_oracle_test.aln: corpus generated once with the flac CLI and Python soundfile, then
 ;;;         checked in every mode and on AArch64; [SKIP] without both tools).
+;;;   timeseries  strict pure Kalman/RTS/UKF and forecasting numerical oracles, exact PELT optimality,
+;;;               AArch64 parity, and 50,000 edge trials at -O2 and GC64K.
 ;;;   tsdb     exp.tsdb Gorilla time-series store: zero-caps strict compile checks of every lib/exp/tsdb*.aln module,
 ;;;         the bit-exact codec and engine-model suite (--strict-types --caps none, golden digests pinning every mode)
 ;;;         and the review regression suite (--caps io,try) in every mode and AArch64 -O2 under qemu-aarch64, the
@@ -2971,6 +2971,53 @@
         "tests/exp_physics2d_review_test.aln" (list "main") "PHYSICS2D_REVIEW_OK")
       (run-physics2d-edges repo-dir alien tmp-dir flags))))
 
+;; Hashes the oracle's native stdout, excluding compilation logs and stderr, and pins the full report.
+(def- timeseries-hash (repo-dir cmd label tally) (!io !exec)
+  (let* ((r (sh/exec-in-dir repo-dir nil (append (list "timeout" "60") cmd) ""))
+         (h (sh/exec-cmd (list "sha256sum") (at r 1)))
+         (expected "8154ef723dba8c67893b94b212e52463276c45e4bdffbfda25decbea79064df3"))
+    (if (and (fx= (at r 0) 0) (fx= (at h 0) 0) (s/starts-with (at h 1) (cat expected "  -")))
+      (progn (print (cat "[PASS] exp_timeseries " label " SHA-256 " expected)) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] exp_timeseries " label " SHA-256: " (at h 1) (at h 2) (at r 1) (at r 2)))
+        (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Builds one target; both native runtime heap modes use the same binary and exact stdout hash.
+(def- timeseries-build-oracle (repo-dir alien tmp-dir flags target prefix tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat "timeseries-" target)))
+         (t1 (run-marker-check repo-dir (cat "exp_timeseries build " target)
+               (append (cons alien flags) (list "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                 "--file" "tests/exp_timeseries_test.aln" "--bin" bin)) nil "Built" tally)))
+    (if (not (sh/file-p bin)) t1
+      (let* ((cmd (append prefix (list bin)))
+             (t2 (timeseries-hash repo-dir (append cmd (list "--call" "main")) target t1)))
+        (if (null prefix)
+          (timeseries-hash repo-dir (append cmd (list "--gc-size" "65536" "--call" "main")) (cat target " GC64K") t2)
+          t2)))))
+
+;; Runs byte-level parity if the standard checksum utility exists and skips only the unavailable target.
+(def- timeseries-parity (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (if (null (sh/which "sha256sum"))
+    (progn (print "[SKIP] exp_timeseries SHA-256 parity: sha256sum not found") tally)
+    (let* ((t1 (timeseries-build-oracle repo-dir alien tmp-dir (list "-O1") "O1" nil tally))
+           (t2 (timeseries-build-oracle repo-dir alien tmp-dir (list "-O2") "O2" nil t1))
+           (qemu (sh/find-qemu-aarch64)))
+      (if (null qemu) (progn (print "[SKIP] exp_timeseries AArch64 parity: qemu-aarch64 not found") t2)
+        (timeseries-build-oracle repo-dir alien tmp-dir (list "-O2" "--target" "aarch64-linux") "AArch64-O2" (list qemu) t2)))))
+
+;; Compiles both strict roots, checks exact oracles in all modes, then bounds the time and heap of the edge suite.
+(def- run-timeseries (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let ((flags (list "--strict-types" "--caps" "none")))
+    (->> tally
+      (run-pdf-compiles repo-dir alien tmp-dir
+        (list "timeseries_core" "timeseries_ets" "timeseries_ar" "timeseries_decomp" "timeseries_pelt" "timeseries" "kalman_num" "kalman"))
+      (timeseries-parity repo-dir alien tmp-dir)
+      (run-modes repo-dir alien "time series numerical review regressions H1-H5 M1-M2"
+        "tests/exp_timeseries_regress_test.aln" flags "TIMESERIES_REGRESS_OK" (all-modes))
+      (run-pure-a64-marker repo-dir alien tmp-dir "exp_timeseries_regress" "tests/exp_timeseries_regress_test.aln" "TIMESERIES_REGRESS_OK")
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "time series 50000 malformed and edge trials"
+        "tests/exp_timeseries_edge_test.aln" flags (list "main") "TIMESERIES_EDGE_OK TRIALS=50000"
+        (vec 524288 67108864 0 30) (list 'o2 'o2gc)))))
+
 ;; Runs the selected experimental test section and updates tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec)
   (let* ((all-p (equal section "all"))
@@ -3050,8 +3097,9 @@
          (t72 (if (or all-p (equal section "cryptoproto")) (run-cryptoproto repo-dir alien tmp-dir t71) t71))
          (t73 (if (or all-p (equal section "ropecrdt")) (run-ropecrdt repo-dir alien tmp-dir t72) t72))
          (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73) t73))
-         (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74)))
-    (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75)))
+         (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74) t74))
+         (t76 (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75)))
+    (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76) t76)))
 
 ;; Runs tests/exp_x509_oracle_test.aln in one mode, passing [SKIP] through uncounted when host tools are absent.
 (def run-x509-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3322,7 +3370,7 @@
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "http2" "peg" "physics2d"))
+        "ropecrdt" "http2" "peg" "physics2d" "timeseries"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -3394,7 +3442,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
