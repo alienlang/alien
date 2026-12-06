@@ -1367,7 +1367,7 @@ pub fn xa_air_tc_slot_qwords(slot: Val) -> Val {
     }
 }
 
-/// Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, etc.).
+/// Validates an atomic or structured AIR refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.).
 pub fn xa_air_fact_valid_p(f: Val) -> Val {
     if stringp(f) {
         (
@@ -1391,6 +1391,11 @@ pub fn xa_air_fact_valid_p(f: Val) -> Val {
             (numberp(lo) && (numberp(hi) && (lo <= hi)))
         } else if ((hd == "len-of") && (n == 2)) {
             (stringp(nth(1, f)) && ((nth(1, f)).len() > 0))
+        } else if ((hd == "len-is") && (n == 2)) {
+            let k = nth(1, f);
+            (numberp(k) && (f64p(k).is_none() && ((k >= 0) && (k <= 1048576))))
+        } else if ((hd == "len-class") && (n == 2)) {
+            (stringp(nth(1, f)) && ((nth(1, f)).len() > 0))
         } else {
             None
         }
@@ -1405,6 +1410,8 @@ pub fn xa_air_fact_dyn_p(f: Val) -> Val {
         None
     } else if stringp(f) {
         ((f == "fix") || (f == "nonzero"))
+    } else if ((head(f) == "len-is") || (head(f) == "len-class")) {
+        None
     } else {
         true
     }

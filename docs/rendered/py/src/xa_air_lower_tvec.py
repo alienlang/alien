@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 22 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 23 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -9,6 +9,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -278,11 +279,16 @@ def xa_air_h2l_tvec_trap_p(ek, rtn, known):
 
 # Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
 # error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+# An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
+# comparison: the receiver and fixnum index checks stay.
 def xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
     src = xa_air_h2l_st_src(st)
     brg = xa_air_h2l_fresh_blk(st)
     gblk = head(brg)
-    bce = (al_bool((not (const_k is None))) if al_truthy(inb) else None)
+    bce = al_or(
+        (al_bool((not (const_k is None))) if al_truthy(inb) else None),
+        lambda: (known_fix if al_eq(inb, sym("var")) else None)
+    )
     brt = (
         cons(None, tail(brg))
         if al_truthy(bce)
@@ -299,13 +305,13 @@ def xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix
         if ((not (const_k is None)) or al_truthy(known_fix))
         else xa_air_h2l_emit_fix_guard(i_op, tblk, src, st1)
     )
-    cr = (xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st2) if (const_k is None) else (xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) if (not al_truthy(inb)) else (None if al_truthy(known) else (
+    cr = (xa_air_h2l_tvec_vidx_inb(i_op, src, st2) if ((const_k is None) and al_eq(inb, sym("var"))) else (xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st2) if (const_k is None) else (xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) if (not al_truthy(inb)) else (None if al_truthy(known) else (
         lambda brl:
             cons(
                 head(brl),
                 cons(None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brl), None, src), tail(brl)))
             )
-    )(xa_air_h2l_fresh_blk(st2)))))
+    )(xa_air_h2l_fresh_blk(st2))))))
     st3 = (
         st2
         if (cr is None)
@@ -362,6 +368,17 @@ def xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st):
         tail(c2r)
     )
     pr = xa_air_h2l_fresh_val(st2)
+    return cons(head(brl), cons(head(pr), tail(pr)))
+
+# Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
+# block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+# local
+def xa_air_h2l_tvec_vidx_inb(i_op, src, st):
+    wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st)
+    sr = xa_air_h2l_emit_fresh("i64", "l.sar", [[sym("var"), head(wir)], [sym("imm-i"), 3]], tail(wir))
+    brl = xa_air_h2l_fresh_blk(tail(sr))
+    st1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brl), [head(sr)], src), tail(brl))
+    pr = xa_air_h2l_fresh_val(st1)
     return cons(head(brl), cons(head(pr), tail(pr)))
 
 # Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
@@ -439,7 +456,10 @@ def xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix
         )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st2))
     )
     ui_op = head(uir)
-    bce = (al_bool((not (const_k is None))) if al_truthy(inb) else None)
+    bce = al_or(
+        (al_bool((not (const_k is None))) if al_truthy(inb) else None),
+        lambda: al_eq(inb, sym("var"))
+    )
     st3 = (
         tail(uir)
         if al_truthy(bce)

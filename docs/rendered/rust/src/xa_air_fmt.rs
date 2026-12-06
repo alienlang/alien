@@ -49,7 +49,7 @@ pub fn xa_air_parse_type(form: Val) -> Val {
     }
 }
 
-/// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, etc.) with domain validation.
+/// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
 pub fn xa_air_parse_fact(form: Val) -> Val {
     if symbolp(form) {
         let s = symbol_to_string(form);
@@ -95,6 +95,13 @@ pub fn xa_air_parse_fact(form: Val) -> Val {
                 xa_air_ok(vec!["len-of", vn])
             } else {
                 xa_air_err("air-parse: invalid len-of in fact")
+            }
+        } else if (((hd == "len-is") || (hd == "len-class")) && (n == 2)) {
+            let f = vec![hd, (if (hd == "len-is") { nth(1, form) } else { xa_air_ident_str(nth(1, form)) })];
+            if al_truthy(&(xa_air_fact_valid_p(f))) {
+                xa_air_ok(f)
+            } else {
+                xa_air_err(concat("air-parse: invalid ", concat(hd, " in fact")))
             }
         } else {
             xa_air_err("air-parse: invalid fact form")
@@ -2001,7 +2008,7 @@ pub fn xa_air_fmt_type(ty: Val) -> String {
     }
 }
 
-/// Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
+/// Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
 pub fn xa_air_fmt_fact(f: Val) -> String {
     if stringp(f) {
         xa_air_sym_repr(f)
@@ -2015,6 +2022,10 @@ pub fn xa_air_fmt_fact(f: Val) -> String {
             xa_cat5("(range ", number_to_string(nth(1, f)), " ", number_to_string(nth(2, f)), ")")
         } else if (hd == "len-of") {
             concat("(len-of ", concat(xa_air_sym_repr(nth(1, f)), ")"))
+        } else if (hd == "len-is") {
+            concat("(len-is ", concat(number_to_string(nth(1, f)), ")"))
+        } else if (hd == "len-class") {
+            concat("(len-class ", concat(xa_air_sym_repr(nth(1, f)), ")"))
         } else {
             xa_std_format_sexp(f)
         }

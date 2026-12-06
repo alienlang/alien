@@ -212,6 +212,8 @@ Every target uses the same tagged-word model.
 | `fix` | yes | inline fixnum ops |
 | `(range LO HI)` | yes | BCE, overflow |
 | `(len-of V)` | yes | BCE |
+| `(len-is K)` | no | BCE (an exact element count, imported on `def-` parameters) |
+| `(len-class ID)` | no | BCE (block parameters sharing `ID` are equally long, imported on `def-` parameters) |
 | `nonzero` | yes | division check |
 | `immutable` | no | load CSE |
 | `unique` | no | FBIP reuse |

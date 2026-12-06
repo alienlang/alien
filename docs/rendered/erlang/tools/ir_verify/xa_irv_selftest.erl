@@ -2016,7 +2016,8 @@ xav_air_o2_self_test_targets() ->
         al_cons("multicore_actors", "examples/multicore_actors.aln"),
         al_cons("verif_targets", "bench/verify/verif_targets.aln"),
         al_cons("mini_alien", "bench/mini_alien.aln"),
-        al_cons("funcall_mv", xav_air_funcall_mv_path())
+        al_cons("funcall_mv", xav_air_funcall_mv_path()),
+        al_cons("vecn_bce", "tests/regress/t14_vecn_bce_dot_ok.aln")
     ].
 
 %% Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
@@ -2664,6 +2665,7 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
         al_vec([air, "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", nil]),
         al_vec([air, "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true]),
         al_vec(['air-o2', "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"]),
+        al_vec(['air-o2', "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"]),
         al_vec([gcd, "gcd"]),
         al_vec([sh, "sh"]),
         al_vec(['neg-air', "neg:air"])
@@ -2702,7 +2704,7 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                                     xav_st_gcd_summary(
                                                         maps:get("gcd", Rmap, nil),
                                                         maps:get("sh", Rmap, nil),
-                                                        ("targets=5x2+5xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2))),
+                                                        ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2))),
                                                         al_at(Renc, 1)
                                                     )
                                             end

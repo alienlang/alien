@@ -152,31 +152,33 @@
         (let ((k (fx+ (if (fx= e 0) 0 (fx- e 1)) (if (fx>= hi 2147483648) 2101 0))))
           (f64* (f64 (if (fx= e 0) m (fx+ m 4503599627370496))) (tab-f tab k))))))
 
-  ;; Stores normal finite values with one exact multiply. Zero, subnormals, infinities, and NaN payloads
-  ;; use the general join; separating them keeps their classification out of the normal value path.
+  ;; The NaN with IEEE-754 bits (hi32, lo32), payload included.
+  (def- nan-of ((hi i64) (lo i64)) -> f64
+    (bytes-f64-at (cat (bytes-u32 lo) (bytes-u32 hi)) 0))
+
+  ;; Stores the f64 with bits (hi, lo) at lane i of the affine vector v: inline fjoin for the decode loops.
+  ;; The power-of-two product is exact for every non-NaN; a NaN lane is overwritten from its exact bits, so no
+  ;; f64 value flows through a join. Arguments must be variables.
   (defmacro fjoin-set (v i tab hi lo)
-    `(let ((e# (fxand (fxshr ,hi 20) 2047)))
-       (if (or (fx= e# 0) (fx= e# 2047))
-         (f64-vec-set ,v ,i (fjoin ,tab ,hi ,lo))
-         (let* ((k# (fx+ (fx- e# 1) (fx* (fxshr ,hi 31) 2101)))
-                (m# (fxor (fxor (fxshl (fxand ,hi 1048575) 32) ,lo) 4503599627370496)))
-           (f64-vec-set ,v ,i (f64* (f64 m#) (tab-f ,tab k#)))))))
+    `(let* ((e# (fxand (fxshr ,hi 20) 2047)) (m# (fxor (fxshl (fxand ,hi 1048575) 32) ,lo))
+            (k# (fx+ (if (fx= e# 0) 0 (fx- e# 1)) (if (fx>= ,hi 2147483648) 2101 0)))
+            ((v2# !f64-vec) (f64-vec-set ,v ,i (f64* (f64 (if (fx= e# 0) m# (fx+ m# 4503599627370496))) (tab-f ,tab k#)))))
+       (if (and (fx= e# 2047) (not (fx= m# 0))) (f64-vec-set v2# ,i (nan-of ,hi ,lo)) v2#)))
 
   ;; Exported form of fsplit (the internal form keeps the unboxed f64 calling convention).
   (def f64-split ((tab str) (x f64) (hint i64)) -> (values i64 i64 i64)
     (fsplit tab x hint))
 
-  ;; Appends the raw little-endian IEEE-754 lanes, canonicalizing NaNs as the Gorilla f64 API requires.
+  ;; The raw IEEE-754 bits of every lane of v, 8 little-endian bytes per lane (any NaN as the canonical quiet
+  ;; NaN): the exact decomposition in one internal loop whose consecutive lanes share the exponent hint.
   (def f64-vec-bits ((v f64-vec)) -> str
-    (let ((n (f64-vec-len v))) (vbits-loop v 0 n (strbuf-new (fx* 8 n)))))
+    (vbits-loop (pow-table) v 0 (f64-vec-len v) 1074 (strbuf-new (fx* 8 (f64-vec-len v)))))
 
-  ;; Appends lanes i..n to the same affine builder without an intermediate string per value.
-  (def- vbits-loop ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Appends the bits of lanes i.. of v.
+  (def- vbits-loop ((tab str) (v f64-vec) (i i64) (n i64) (k i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((x (f64-vec-ref v i)))
-        (if (f64= x x)
-          (vbits-loop v (fx+ i 1) n (strbuf-push-f64! sb x))
-          (vbits-loop v (fx+ i 1) n (strbuf-push-u64! sb 9221120237041090560))))))
+      (bind ((hi i64) (lo i64) (k2 i64)) (fsplit tab (f64-vec-ref v i) k)
+        (vbits-loop tab v (fx+ i 1) n k2 (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))))
 
   ;; Exported form of fjoin.
   (def f64-join ((tab str) (hi i64) (lo i64)) -> f64
@@ -184,9 +186,8 @@
 
   ;; The IEEE-754 bit pattern of x as an unsigned exact integer in [0, 2^64) (NaN: 0x7ff8000000000000).
   (def f64->bits ((x f64)) -> int
-    (if (f64= x x)
-      (bytes-u64-at (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)) 0)
-      9221120237041090560))
+    (bind ((hi i64) (lo i64) (k i64)) (fsplit (pow-table) x 1074)
+      (+ (* hi 4294967296) lo)))
 
   ;; The f64 whose IEEE-754 bit pattern is the low 64 bits of b (two's complement), NaN payloads included.
   (def bits->f64 ((b int)) -> f64
@@ -313,19 +314,12 @@
            (t (values (fxor 15 (fxshl (fxand d# 1048575) 36)) 56 (fxand (fxshr d# 20) 17592186044415) 44)))
          (dod-wide d#))))
 
-  ;; Value tokens for X in the current window after the header. Pack the whole field when it fits in one
-  ;; 56-bit token; split wide payloads at the same 32-bit boundary as the reader.
+  ;; Value code tokens for the meaningful bits of X = (xh, xl) under a window of l leading and tz trailing zeros
+  ;; after the header token hb of width hw: (values bits1 width1 bits2 width2 l tz). Arguments must be variables.
   (defmacro window-code (hb hw xh xl l tz)
-    `(let ((w# (fx+ ,hw (fx- 64 (fx+ ,l ,tz)))))
-       (cond
-         ((fx>= ,tz 32)
-          (values (fxor ,hb (fxshl (fxshr ,xh (fx- ,tz 32)) ,hw)) w# 0 0 ,l ,tz))
-         ((fx<= w# 56)
-          (let ((lo# (fxor ,hb (fxshl (fxshr ,xl ,tz) ,hw)))
-                (hi# (fxshl ,xh (fx+ ,hw (fx- 32 ,tz)))))
-            (values (fxor lo# hi#) w# 0 0 ,l ,tz)))
-         (t
-          (values (fxor ,hb (fxshl (fxshr ,xl ,tz) ,hw)) (fx+ ,hw (fx- 32 ,tz)) ,xh (fx- 32 ,l) ,l ,tz)))))
+    `(if (fx>= ,tz 32)
+       (values (fxor ,hb (fxshl (fxshr ,xh (fx- ,tz 32)) ,hw)) (fx+ ,hw (fx- 64 (fx+ ,l ,tz))) 0 0 ,l ,tz)
+       (values (fxor ,hb (fxshl (fxshr ,xl ,tz) ,hw)) (fx+ ,hw (fx- 32 ,tz)) ,xh (fx- 32 ,l) ,l ,tz)))
 
   ;; True when X = (xh, xl) has at least pl leading and pt trailing zero bits (pl <= 31). Arguments must be variables.
   (defmacro fits-window (xh xl pl pt)
@@ -404,36 +398,13 @@
         (enc-step enc-raw gen-sub ts raw i n sb bb bc (i64-vec-ref ts i) pt pd (bytes-u32-at raw (fx+ o 4)) (bytes-u32-at raw o)
                   vh vl pl ptz ()))))
 
-  ;; Short timestamp code packed as (payload << 6) | width. -1 selects the exact wide-code path.
-  (def- dod-short ((d i64)) -> i64
-    (cond
-      ((fx= d 0) 1)
-      ((and (fx>= d -63) (fx<= d 64)) (fxor (fxshl (fxand d 127) 8) 73))
-      ((and (fx>= d -255) (fx<= d 256)) (fxor (fxshl (fxand d 511) 9) 204))
-      ((and (fx>= d -2047) (fx<= d 2048)) (fxor (fxshl (fxand d 4095) 10) 464))
-      ((and (fx>= d -2147483647) (fx<= d 2147483648)) (fxor (fxshl (fxand d 4294967295) 10) 996))
-      (t -1)))
-
-  ;; enc-raw for small timestamps. The common unchanged or reused short XOR window and timestamp fit into a
-  ;; single writer operation; the general encoder handles new windows, broad windows and escaped deltas.
+  ;; enc-raw for timestamps within +-2^58: fixnum delta arithmetic.
   (def- enc-raw-fx ((ts i64-vec) (raw str) (i i64) (n i64) (sb !strbuf) (bb i64) (bc i64) (pt i64) (pd i64)
                     (vh i64) (vl i64) (pl i64) (ptz i64)) -> str
     (if (fx>= i n) (bw-finish sb bb bc)
-      (let* ((o (fxshl i 3)) (h (bytes-u32-at raw (fx+ o 4))) (l (bytes-u32-at raw o))
-             (tv (fx-at ts i)) (d (fx- tv pt)) (dd (fx- d pd))
-             (dt (dod-short dd)) (dw (fxand dt 63)) (bits (fxshr dt 6))
-             (xh (fxxor h vh)) (xl (fxxor l vl)) (w (fx+ (fx+ dw 2) (fx- 64 (fx+ pl ptz)))))
-        (cond
-          ((and (fx>= dt 0) (fx= xh 0) (fx= xl 0))
-           (bw-put sb bb bc bits (fx+ dw 1) s1 b1 c1
-             (enc-raw-fx ts raw (fx+ i 1) n s1 b1 c1 tv d h l pl ptz)))
-          ((and (fx>= dt 0) (fx>= pl 0) (fx<= w 56) (fits-window xh xl pl ptz))
-           (let* ((x (if (fx>= ptz 32) (fxshr xh (fx- ptz 32))
-                       (fxor (fxshr xl ptz) (fxshl xh (fx- 32 ptz)))))
-                  (b (fxor bits (fxor (fxshl 1 dw) (fxshl x (fx+ dw 2))))))
-             (bw-put sb bb bc b w s1 b1 c1
-               (enc-raw-fx ts raw (fx+ i 1) n s1 b1 c1 tv d h l pl ptz))))
-          (t (enc-step enc-raw-fx fx-sub ts raw i n sb bb bc tv pt pd h l vh vl pl ptz ()))))))
+      (let ((o (fxshl i 3)))
+        (enc-step enc-raw-fx fx-sub ts raw i n sb bb bc (fx-at ts i) pt pd (bytes-u32-at raw (fx+ o 4)) (bytes-u32-at raw o)
+                  vh vl pl ptz ()))))
 
   ;; True when ts[i..n) are all fixnums within +-2^58, so every delta and delta-of-delta stays a fixnum.
   (def- ts-small-p ((ts i64-vec) (i i64) (n i64)) -> bool
@@ -497,29 +468,25 @@
           (values (w64 (+ (* hi 4294967296) lo)) 100))
         (values (field-signed f 32) 36))))
 
-  ;; Timestamp code from the shared word as (values d bits-used); only a long escape can produce a BigInt.
-  (defmacro dod-read (s p w)
-    `(cond
-       ((fx= (fxand ,w 1) 0) (values 0 1))
-       ((fx= (fxand ,w 2) 0) (let ((f# (fxand (fxshr ,w 2) 127))) (values (field-signed f# 7) 9)))
-       ((fx= (fxand ,w 4) 0) (let ((f# (fxand (fxshr ,w 3) 511))) (values (field-signed f# 9) 12)))
-       ((fx= (fxand ,w 8) 0) (let ((f# (fxand (fxshr ,w 4) 4095))) (values (field-signed f# 12) 16)))
-       (t (dod-wide-read ,s ,p ,w))))
-
-  ;; Parses a window payload in one load when its whole field fits in the peeked word. Wider fields take
-  ;; the split path; shifting the low piece can never carry into the high piece because wl = 32 - tz.
-  (defmacro payload-read (s q l tz)
-    `(let ((m# (fx- 64 (fx+ ,l ,tz))))
+  ;; Timestamp code at bit p as (values d bits-used); d is exact (a BigInt only for a wide escape). Expands
+  ;; inline; the '1111' codes take dod-wide-read.
+  (defmacro dod-read (s p)
+    `(let ((w# (br-peek ,s ,p)))
        (cond
-         ((fx>= ,tz 32)
-          (values (fxshl (br-get ,s ,q m#) (fx- ,tz 32)) 0 m#))
-         (t
-          (let* ((wl# (fx- 32 ,tz)) (wh# (fx- 32 ,l)))
-            (if (fx<= m# 49)
-              (let ((w# (br-get ,s ,q m#)))
-                (values (fxshr w# wl#) (fxand (fxshl w# ,tz) 4294967295) m#))
-              (let ((lo# (br-get ,s ,q wl#)) (hi# (br-get ,s (fx+ ,q wl#) wh#)))
-                (values hi# (fxshl lo# ,tz) m#))))))))
+         ((fx= (fxand w# 1) 0) (values 0 1))
+         ((fx= (fxand w# 2) 0) (let ((f# (fxand (fxshr w# 2) 127))) (values (field-signed f# 7) 9)))
+         ((fx= (fxand w# 4) 0) (let ((f# (fxand (fxshr w# 3) 511))) (values (field-signed f# 9) 12)))
+         ((fx= (fxand w# 8) 0) (let ((f# (fxand (fxshr w# 4) 4095))) (values (field-signed f# 12) 16)))
+         (t (dod-wide-read ,s ,p w#)))))
+
+  ;; Meaningful bits of a value code at bit q for the window (l, tz) as (values xh xl bits-used). Expands inline;
+  ;; arguments must be variables.
+  (defmacro payload-read (s q l tz)
+    `(if (fx>= ,tz 32)
+       (let ((m# (fx- 64 (fx+ ,l ,tz))))
+         (values (fxshl (br-get ,s ,q m#) (fx- ,tz 32)) 0 m#))
+       (let* ((wl# (fx- 32 ,tz)) (lo# (br-get ,s ,q wl#)) (wh# (fx- 32 ,l)) (q2# (fx+ ,q wl#)) (hi# (br-get ,s q2# wh#)))
+         (values hi# (fxshl lo# ,tz) (fx+ wl# wh#)))))
 
   ;; A '11' value code at bit p (peeked word w): opens the window (l, tz) and reads its bits as
   ;; (values xh xl l tz bits-used), bits-used -1 when the window is wider than 64 bits.
@@ -531,27 +498,27 @@
 
   ;; Value code at bit p against the window (pl, pt) as (values xh xl pl2 pt2 bits-used), bits-used -1 for a
   ;; window reuse before any window or a window wider than 64 bits. Expands inline; arguments must be variables.
-  (defmacro xor-read (s p w pl pt)
-    `(cond
-       ((fx= (fxand ,w 1) 0) (values 0 0 ,pl ,pt 1))
-       ((fx= (fxand ,w 2) 0)
-        (if (fx< ,pl 0) (values 0 0 ,pl ,pt -1)
-          (let ((q# (fx+ ,p 2)))
-            (bind ((xh# i64) (xl# i64) (u# i64)) (payload-read ,s q# ,pl ,pt) (values xh# xl# ,pl ,pt (fx+ 2 u#))))))
-       (t (xor-open ,s ,p ,w ,pl ,pt))))
+  (defmacro xor-read (s p pl pt)
+    `(let ((w# (br-peek ,s ,p)))
+       (cond
+         ((fx= (fxand w# 1) 0) (values 0 0 ,pl ,pt 1))
+         ((fx= (fxand w# 2) 0)
+          (if (fx< ,pl 0) (values 0 0 ,pl ,pt -1)
+            (let ((q# (fx+ ,p 2)))
+              (bind ((xh# i64) (xl# i64) (u# i64)) (payload-read ,s q# ,pl ,pt) (values xh# xl# ,pl ,pt (fx+ 2 u#))))))
+         (t (xor-open ,s ,p w# ,pl ,pt)))))
 
   ;; Decoder state shared by both output forms: the padded stream, its bit budget and the sample count.
   (struct Dec (s str) (lim i64) (n i64) (tab str))
 
-  ;; Shares the initial 49-bit peek between the timestamp field and the value header (up to 36 + 13 bits).
-  ;; Only a 100-bit timestamp escape requires another header load.
+  ;; Reads sample i's codes from bit p, binding t2 d2 h2 l2 pl2 pt2 p2 (Err on a bad code or overrun).
   (defmacro dec-step (dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2 body)
-    `(let* ((s# (dec-s ,dc)) (b# (br-peek s# ,p)))
-       (bind ((dd# int) (u1# i64)) (dod-read s# ,p b#)
-        (let* ((p1# (fx+ ,p u1#)) (w# (if (fx<= u1# 36) (fxshr b# u1#) (br-peek s# p1#))))
-         (bind ((xh# i64) (xl# i64) (,pl2 i64) (,pt2 i64) (u2# i64)) (xor-read s# p1# w# ,pl ,pt)
+    `(let ((s# (dec-s ,dc)))
+       (bind ((dd# int) (u1# i64)) (dod-read s# ,p)
+        (let ((p1# (fx+ ,p u1#)))
+         (bind ((xh# i64) (xl# i64) (,pl2 i64) (,pt2 i64) (u2# i64)) (xor-read s# p1# ,pl ,pt)
          (if (fx< u2# 0) (r/Err "tsdb: corrupt value code")
-           (let ((,p2 (fx+ p1# u2#)))
+           (let* ((,p2 (fx+ (fx+ ,p u1#) u2#)))
              (if (fx> ,p2 (dec-lim ,dc)) (r/Err "tsdb: truncated chunk")
                (let* ((,d2 (w64 (+ ,d dd#))) (,t2 (w64 (+ ,tv ,d2))) (,h2 (fxxor ,vh xh#)) (,l2 (fxxor ,vl xl#)))
                  ,body)))))))))

@@ -840,12 +840,14 @@ xa_air_h2l_box_i64_idx(IdxOp, St) ->
 %% checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
 %% `rt_b_vec_ref` when unreachable).
 xa_air_h2l_emit_vec_ref(VOp, IdxOp, IsI64Idx, KnownFixIdx, KnownVecNew, KnownVec, ConstK, Dst, St) ->
-    Inb = case (not (ConstK =:= nil orelse ConstK =:= [])) of
+    Inb = case ((not (ConstK =:= nil orelse ConstK =:= [])) orelse (not al_truthy(IsI64Idx))) of
         true ->
             xa_air_h2l_vs_inb_p(Dst, St);
         false -> nil
     end,
-    case (al_truthy(KnownVecNew) andalso al_truthy(Inb)) of
+    case (al_truthy(KnownVecNew) andalso
+        al_truthy(Inb) andalso
+        (not (ConstK =:= nil orelse ConstK =:= []))) of
         true ->
             xa_air_h2l_emit_dst(
                 Dst,
@@ -2438,10 +2440,13 @@ xa_air_h2l_lower_rt_tvec_ref(OrigArgs, Args, Facts, Attrs, Valtbl, Blocks, St0, 
         true -> (not (Tvk0 =:= nil orelse Tvk0 =:= []));
         false -> xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, xa_air_h2l_tvec_kind_str(Tvk))
     end,
+    Vinb = xa_air_h2l_vs_inb_p(Dst, St0),
     Inb = case (not (Ck =:= nil orelse Ck =:= [])) of
-        true ->
-            xa_air_h2l_vs_inb_p(Dst, St0);
-        false -> nil
+        true -> Vinb;
+        false -> case al_truthy(Vinb) of
+            true -> var;
+            false -> nil
+        end
     end,
     xa_air_h2l_emit_tvec_ref(
         Tvk,

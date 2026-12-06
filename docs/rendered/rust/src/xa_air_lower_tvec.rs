@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 23 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -12,6 +12,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
@@ -327,11 +328,16 @@ fn xa_air_h2l_tvec_trap_p(ek: Val, rtn: Val, known: Val) -> Val {
 
 /// Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
 /// error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+/// An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
+/// comparison: the receiver and fixnum index checks stay.
 pub fn xa_air_h2l_emit_tvec_ref_trap(ek: Val, rtn: Val, x_op: Val, i_op: Val, known: Val, const_k: Val, known_fix: Val, inb: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
     let src = xa_air_h2l_st_src(st);
     let brg = xa_air_h2l_fresh_blk(st);
     let gblk = head(brg);
-    let bce = (if al_truthy(&(inb)) { (!const_k.is_none()) } else { None });
+    let bce = al_or(
+        (if al_truthy(&(inb)) { (!const_k.is_none()) } else { None }),
+        || (if al_eq(inb, sym("var")) { known_fix } else { None })
+    );
     let brt = if al_truthy(&(bce)) {
         cons(None, tail(brg))
     } else {
@@ -348,13 +354,13 @@ pub fn xa_air_h2l_emit_tvec_ref_trap(ek: Val, rtn: Val, x_op: Val, i_op: Val, kn
     } else {
         xa_air_h2l_emit_fix_guard(i_op, tblk, src, st1)
     };
-    let cr = (if const_k.is_none() { xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st2) } else { (if (!al_truthy(&(inb))) { xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) } else { (if al_truthy(&(known)) { None } else { {
+    let cr = (if (const_k.is_none() && al_eq(inb, sym("var"))) { xa_air_h2l_tvec_vidx_inb(i_op, src, st2) } else { (if const_k.is_none() { xa_air_h2l_tvec_vidx_chk(x_op, i_op, tblk, src, st2) } else { (if (!al_truthy(&(inb))) { xa_air_h2l_tvec_cidx_chk(const_k, x_op, tblk, src, st2) } else { (if al_truthy(&(known)) { None } else { {
         let brl = xa_air_h2l_fresh_blk(st2);
         cons(
             head(brl),
             cons(None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brl), None, src), tail(brl)))
         )
-    } }) }) });
+    } }) }) }) });
     let st3 = if cr.is_none() {
         st2
     } else {
@@ -436,6 +442,23 @@ fn xa_air_h2l_tvec_vidx_chk(x_op: Val, i_op: Val, tblk: Val, src: Val, st: Val) 
         tail(c2r)
     );
     let pr = xa_air_h2l_fresh_val(st2);
+    cons(head(brl), cons(head(pr), tail(pr)))
+}
+
+/// Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
+/// block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+// local
+fn xa_air_h2l_tvec_vidx_inb(i_op: Val, src: Val, st: Val) -> Val {
+    let wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![i_op], st);
+    let sr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.sar",
+        vec![vec![sym("var"), head(wir)], vec![sym("imm-i"), 3]],
+        tail(wir)
+    );
+    let brl = xa_air_h2l_fresh_blk(tail(sr));
+    let st1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(brl), vec![head(sr)], src), tail(brl));
+    let pr = xa_air_h2l_fresh_val(st1);
     cons(head(brl), cons(head(pr), tail(pr)))
 }
 
@@ -544,7 +567,7 @@ pub fn xa_air_h2l_emit_tvec_ref_join(ek: Val, rtn: Val, x_op: Val, i_op: Val, kn
         }
     };
     let ui_op = head(uir);
-    let bce = (if al_truthy(&(inb)) { (!const_k.is_none()) } else { None });
+    let bce = al_or((if al_truthy(&(inb)) { (!const_k.is_none()) } else { None }), || al_eq(inb, sym("var")));
     let st3 = if al_truthy(&(bce)) {
         tail(uir)
     } else {

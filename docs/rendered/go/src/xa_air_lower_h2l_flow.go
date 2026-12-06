@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -373,7 +373,9 @@ func xaAirH2lScanInstMeta(insts any, i any, n any, subst any, valtbl any, blocks
 				return cls
 			} else if alTruthy(xaAirH2lVsFbipP(op, args)) {
 				return alSym("fbip")
-			} else if (alEq(cls, alSym("none")) && (!(xaAirH2lVsDesc(op, ins, subst, valtbl, blocks) == nil))) {
+			} else if (alEq(cls, alSym("none")) &&
+				((!(xaAirH2lVsDesc(op, ins, subst, valtbl, blocks) == nil)) ||
+					(!(xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks) == nil)))) {
 				return alSym("ok")
 			} else {
 				return cls
@@ -2364,8 +2366,9 @@ func xaAirH2lVsCondFact(cOp any, truth any, valtbl any, blocks any, lenof any, m
 	}
 }
 
-// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
-func xaAirH2lVsEdgeFact(p any, b any, blocks any, valtbl any, lenof any, ml any) any {
+// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
+// `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
+func xaAirH2lVsEdgeFact(p any, b any, blocks any, subst any, valtbl any, lenof any, ml any) any {
 	term := xaAirBlkTerm(alVecRef(blocks, p))
 	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
 	if ((term == nil) ||
@@ -2378,12 +2381,28 @@ func xaAirH2lVsEdgeFact(p any, b any, blocks any, valtbl any, lenof any, ml any)
 		bname := xaAirBlkName(alVecRef(blocks, b))
 		tn := nth(1, nth(1, targs))
 		fname := nth(1, nth(2, targs))
-		if (alEqual(tn, bname) && (!(alEqual(fname, bname)))) {
-			return xaAirH2lVsCondFact(nth(0, targs), true, valtbl, blocks, lenof, ml)
-		} else if (alEqual(fname, bname) && (!(alEqual(tn, bname)))) {
-			return xaAirH2lVsCondFact(nth(0, targs), nil, valtbl, blocks, lenof, ml)
-		} else {
+		truth := func() any {
+			if (alEqual(tn, bname) && (!(alEqual(fname, bname)))) {
+				return true
+			} else if (alEqual(fname, bname) && (!(alEqual(tn, bname)))) {
+				return alSym("f")
+			} else {
+				return nil
+			}
+		}()
+		if (truth == nil) {
 			return ml
+		} else {
+			tv := alEq(truth, true)
+			return xaAirH2lBceCondFact(
+				nth(0, targs),
+				tv,
+				subst,
+				valtbl,
+				blocks,
+				lenof,
+				xaAirH2lVsCondFact(nth(0, targs), tv, valtbl, blocks, lenof, ml),
+			)
 		}
 	}
 }
@@ -2715,6 +2734,7 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 						}
 					}
 				}()
+				bi := xaAirH2lBceInst(op, ins, subst, valtbl, blocks, ml, nacc)
 				return xaAirH2lVsInsts(
 					insts,
 					alWrap((i + 1)),
@@ -2725,10 +2745,10 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					dataMap,
 					cseOk,
 					avail,
-					ml,
+					alHead(bi),
 					nplain,
 					nvne,
-					nacc,
+					alTail(bi),
 				)
 			}
 		} else {
@@ -2778,7 +2798,8 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					nvne,
 					acc,
 				)
-			} else if (!(prev == nil)) {
+			} else if ((!(prev == nil)) &&
+				((kt == nil) || (xaAirH2lBceLenExact(kt, root, ins, valtbl, blocks, ml) == nil))) {
 				return xaAirH2lVsInsts(
 					insts,
 					alWrap((i + 1)),
@@ -2803,7 +2824,7 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 					},
 				)
 			} else if (!(kt == nil)) {
-				ex := func() any { if alEqual(kt, "gen") { return xaAirH2lVsExactAnyKind(root, ml) }; return xaAirH2lVsExactGet(root, kt, ml) }()
+				ex := xaAirH2lBceLenExact(kt, root, ins, valtbl, blocks, ml)
 				lenk := func() any { if (ex == nil) { return alVecRef(acc, 5) }; return xaSbPut(dst, ex, alVecRef(acc, 5)) }()
 				return xaAirH2lVsInsts(
 					insts,
@@ -2843,7 +2864,7 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 				)
 			} else {
 				akey := alCat("A|", root)
-				h0 := xaSbGetVal(root, ml)
+				h0 := xaAirH2lBceMinlen(root, ml)
 				h1 := xaSbGetVal(akey, ml)
 				have := func() any {
 					if (h1 == nil) {
@@ -2881,11 +2902,640 @@ func xaAirH2lVsInsts(insts any, i any, n any, subst any, valtbl any, blocks any,
 	}
 }
 
-// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
-// plus its single-predecessor edge facts (the entry block starts empty). Returns `acc`.
-func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl any, dataMap any, cseOk any, ends any, acc any) any {
-	if (rpo == nil) {
+// Member test on a list of SSA name strings.
+func xaAirH2lBceMemP(s any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), s) {
+		return true
+	} else {
+		return xaAirH2lBceMemP(s, alTail(xs))
+	}
+}
+
+// True when some name of `xs` is a member of `ys`.
+func xaAirH2lBceAnyMemP(xs any, ys any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(xaAirH2lBceMemP(alHead(xs), ys)) {
+		return true
+	} else {
+		return xaAirH2lBceAnyMemP(alTail(xs), ys)
+	}
+}
+
+// Union of two name lists: `xs` plus every name of `ys` it lacks.
+func xaAirH2lBceUnion(xs any, ys any) any {
+	if (ys == nil) {
+		return xs
+	} else if alTruthy(xaAirH2lBceMemP(alHead(ys), xs)) {
+		return xaAirH2lBceUnion(xs, alTail(ys))
+	} else {
+		return xaAirH2lBceUnion(alCons(alHead(ys), xs), alTail(ys))
+	}
+}
+
+// Equal-length class of `r`, which always contains `r` itself.
+func xaAirH2lBceClass(r any, ml any) any {
+	q := xaSbGetVal(alCat("Q|", r), ml)
+	if (q == nil) {
+		return []any{r}
+	} else {
+		return q
+	}
+}
+
+// Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
+func xaAirH2lBcePutClass(ms any, cls any, ml any) any {
+	if (ms == nil) {
+		return ml
+	} else {
+		return xaAirH2lBcePutClass(alTail(ms), cls, xaSbPut(alCat("Q|", alHead(ms)), cls, ml))
+	}
+}
+
+// Record `len ra == len rb` by merging both classes; a class past 16 members is not grown (the fact is dropped).
+func xaAirH2lBceEqlen(ra any, rb any, ml any) any {
+	if ((ra == nil) || (rb == nil) || alEqual(ra, rb)) {
+		return ml
+	} else {
+		cls := xaAirH2lBceUnion(xaAirH2lBceClass(ra, ml), xaAirH2lBceClass(rb, ml))
+		if (xaListLen(cls) > 16) {
+			return ml
+		} else {
+			return xaAirH2lBcePutClass(cls, cls, ml)
+		}
+	}
+}
+
+// Largest positive minimum length `ml` proves for a member of `ms`, else `best`.
+func xaAirH2lBceMinlenLoop(ms any, ml any, best any) any {
+	if (ms == nil) {
+		return best
+	} else {
+		v := xaSbGetVal(alHead(ms), ml)
+		return xaAirH2lBceMinlenLoop(
+			alTail(ms),
+			ml,
+			func() any { if (numberp(v) && (v > best)) { return v }; return best }(),
+		)
+	}
+}
+
+// Proven minimum length of `r` through its equal-length class, or nil when none is positive.
+func xaAirH2lBceMinlen(r any, ml any) any {
+	m := xaAirH2lBceMinlenLoop(xaAirH2lBceClass(r, ml), ml, 0)
+	if (m > 0) {
+		return m
+	} else {
+		return nil
+	}
+}
+
+// Record `i < len r`.
+func xaAirH2lBceAddUb(i any, r any, ml any) any {
+	cur := xaSbGetVal(alCat("B|", i), ml)
+	if alTruthy(xaAirH2lBceMemP(r, cur)) {
+		return ml
+	} else {
+		return xaSbPut(alCat("B|", i), alCons(r, cur), ml)
+	}
+}
+
+// Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded.
+func xaAirH2lBceAddKb(i any, k any, ml any) any {
+	cur := xaSbGetVal(alCat("K|", i), ml)
+	if ((k < 1) || (k > 268435454) || (numberp(cur) && (cur <= k))) {
+		return ml
+	} else {
+		return xaSbPut(alCat("K|", i), k, ml)
+	}
+}
+
+// Record `i >= 0`.
+func xaAirH2lBceAddGe0(i any, ml any) any {
+	if (i == nil) {
+		return ml
+	} else {
+		return xaSbPut(alCat("Z|", i), true, ml)
+	}
+}
+
+// Fixnum value of an operand defined by a fixnum `h.const`, else nil (AIR-H comparisons take `val` operands only).
+func xaAirH2lBceConst(op any, valtbl any, blocks any) any {
+	c := xaAirH2lConstFixnum(op, valtbl, blocks)
+	if pairp(c) {
+		return alTail(c)
+	} else {
+		return nil
+	}
+}
+
+// True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
+func xaAirH2lBceGe0P(op any, subst any, valtbl any, blocks any, ml any) any {
+	k := xaAirH2lBceConst(op, valtbl, blocks)
+	if (!(k == nil)) {
+		return (k >= 0)
+	} else {
+		r := xaAirH2lVsRoot(op, subst)
+		return ((!(r == nil)) && (!(xaSbGetVal(alCat("Z|", r), ml) == nil)))
+	}
+}
+
+// True when value `r` is bounded above by a length or a constant.
+func xaAirH2lBceBoundedP(r any, ml any) any {
+	return ((!(xaSbGetVal(alCat("B|", r), ml) == nil)) || (!(xaSbGetVal(alCat("K|", r), ml) == nil)))
+}
+
+// Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
+// `truth` implies for `i`, or nil.
+func xaAirH2lBceCint(rel any, truth any, k any) any {
+	if (alTruthy(truth) && alEq(rel, alSym("lt"))) {
+		return alCons(nil, k)
+	} else if (alTruthy(truth) && alEq(rel, alSym("le"))) {
+		return alCons(nil, alWrap((k + 1)))
+	} else if (alTruthy(truth) && alEq(rel, alSym("gt"))) {
+		return alCons(alWrap((k + 1)), nil)
+	} else if (alTruthy(truth) && alEq(rel, alSym("ge"))) {
+		return alCons(k, nil)
+	} else if (alTruthy(truth) && alEq(rel, alSym("eq"))) {
+		return alCons(k, alWrap((k + 1)))
+	} else if alTruthy(truth) {
+		return nil
+	} else if alEq(rel, alSym("lt")) {
+		return alCons(k, nil)
+	} else if alEq(rel, alSym("le")) {
+		return alCons(alWrap((k + 1)), nil)
+	} else if alEq(rel, alSym("gt")) {
+		return alCons(nil, alWrap((k + 1)))
+	} else if alEq(rel, alSym("ge")) {
+		return alCons(nil, k)
+	} else {
+		return nil
+	}
+}
+
+// Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
+// bound gives `K|i`.
+func xaAirH2lBceIdxConst(i any, rel any, truth any, k any, ml any) any {
+	iv := xaAirH2lBceCint(rel, truth, k)
+	if ((i == nil) || (iv == nil)) {
+		return ml
+	} else {
+		ml1 := func() any { if ((!(alHead(iv) == nil)) && (alHead(iv) >= 0)) { return xaAirH2lBceAddGe0(i, ml) }; return ml }()
+		if (alTail(iv) == nil) {
+			return ml1
+		} else {
+			return xaAirH2lBceAddKb(i, alTail(iv), ml1)
+		}
+	}
+}
+
+// Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index.
+func xaAirH2lBceIdxLen(i any, rel any, truth any, r any, ml any) any {
+	if ((!(i == nil)) &&
+		(!(r == nil)) &&
+		((alTruthy(truth) && alEq(rel, alSym("lt"))) || ((!alTruthy(truth)) && alEq(rel, alSym("ge"))))) {
+		return xaAirH2lBceAddUb(i, r, ml)
+	} else {
+		return ml
+	}
+}
+
+// Relational facts of branch condition `c-op` taking value `truth`: an equality of two length reads merges their
+// classes, a length read against an index bounds the index, and a constant against an index bounds it from either side.
+// `lenof` maps each length-read result to `(root . kind)`.
+func xaAirH2lBceCondFact(cOp any, truth any, subst any, valtbl any, blocks any, lenof any, ml any) any {
+	ins := func() any { if alEq(xaAirVOpTag(cOp), alSym("var")) { return xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) }; return nil }()
+	if (ins == nil) {
+		return ml
+	} else {
+		rel := xaAirH2lVsRel(alStr(xaAirInstOp(ins)))
+		args := xaAirInstArgs(ins)
+		if ((rel == nil) || (!(xaListLen(args) == 2))) {
+			return ml
+		} else {
+			return xaAirH2lBceCmpFact(rel, truth, nth(0, args), nth(1, args), subst, valtbl, blocks, lenof, ml)
+		}
+	}
+}
+
+// Dispatch of `xa-air-h2l-bce-cond-fact` on the shapes of the two comparison operands `a REL b`.
+func xaAirH2lBceCmpFact(rel any, truth any, a any, b any, subst any, valtbl any, blocks any, lenof any, ml any) any {
+	la := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(a), lenof) }; return nil }()
+	lb := func() any { if alEq(xaAirVOpTag(b), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(b), lenof) }; return nil }()
+	ka := func() any { if (la == nil) { return xaAirH2lBceConst(a, valtbl, blocks) }; return nil }()
+	kb := func() any { if (lb == nil) { return xaAirH2lBceConst(b, valtbl, blocks) }; return nil }()
+	if ((!(la == nil)) && (!(lb == nil))) {
+		if (alTruthy(truth) && alEq(rel, alSym("eq"))) {
+			return xaAirH2lBceEqlen(alHead(la), alHead(lb), ml)
+		} else {
+			return ml
+		}
+	} else if (!(la == nil)) {
+		if (kb == nil) {
+			return xaAirH2lBceIdxLen(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, alHead(la), ml)
+		} else {
+			return ml
+		}
+	} else if (!(lb == nil)) {
+		if (ka == nil) {
+			return xaAirH2lBceIdxLen(xaAirH2lVsRoot(a, subst), rel, truth, alHead(lb), ml)
+		} else {
+			return ml
+		}
+	} else if ((ka == nil) && (!(kb == nil))) {
+		return xaAirH2lBceIdxConst(xaAirH2lVsRoot(a, subst), rel, truth, kb, ml)
+	} else if ((kb == nil) && (!(ka == nil))) {
+		return xaAirH2lBceIdxConst(xaAirH2lVsRoot(b, subst), xaAirH2lVsFlip(rel), truth, ka, ml)
+	} else {
+		return ml
+	}
+}
+
+// `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
+// above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
+func xaAirH2lBceAddFact(op any, ins any, subst any, valtbl any, blocks any, ml any) any {
+	args := xaAirInstArgs(ins)
+	dsts := xaAirInstDsts(ins)
+	if (!((alEqual(op, "h.fx.add") || alEqual(op, "h.add")) &&
+		(xaListLen(args) == 2) &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil))) {
+		return ml
+	} else {
+		kb := xaAirH2lBceConst(nth(1, args), valtbl, blocks)
+		k := func() any { if (kb == nil) { return xaAirH2lBceConst(nth(0, args), valtbl, blocks) }; return kb }()
+		x := func() any { if (kb == nil) { return nth(1, args) }; return nth(0, args) }()
+		xr := xaAirH2lVsRoot(x, subst)
+		if ((!(k == nil)) &&
+			(k >= 0) &&
+			(k <= 1024) &&
+			(!(xr == nil)) &&
+			alTruthy(xaAirH2lBceGe0P(x, subst, valtbl, blocks, ml)) &&
+			alTruthy(xaAirH2lBceBoundedP(xr, ml))) {
+			return xaAirH2lBceAddGe0(alHead(alHead(dsts)), ml)
+		} else {
+			return ml
+		}
+	}
+}
+
+// `(root . index-root)` of an element read with a variable `val` index: `h.vec.ref` or a typed `rt_b_*_vec_ref`
+// reader. Constant indices take the `R`/`T` descriptor path instead, so they yield nil here.
+func xaAirH2lBceVarRead(op any, ins any, subst any, valtbl any, blocks any) any {
+	args := xaAirInstArgs(ins)
+	dsts := xaAirInstDsts(ins)
+	if (!(pairp(dsts) && (alTail(dsts) == nil))) {
+		return nil
+	} else if (alEqual(op, "h.vec.ref") && (xaListLen(args) == 2)) {
+		return xaAirH2lBceVarReadOps(nth(0, args), nth(1, args), subst, valtbl, blocks)
+	} else if (alEqual(op, "call.rt") &&
+		(xaListLen(args) == 3) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+		alTruthy(xaAirH2lVsTrefRtP(alStr(xaAirVOpArg1(alHead(args)))))) {
+		return xaAirH2lBceVarReadOps(nth(1, args), nth(2, args), subst, valtbl, blocks)
+	} else {
+		return nil
+	}
+}
+
+// Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
+func xaAirH2lBceVarReadOps(vOp any, iOp any, subst any, valtbl any, blocks any) any {
+	r := xaAirH2lVsRoot(vOp, subst)
+	ir := xaAirH2lVsRoot(iOp, subst)
+	if ((r == nil) ||
+		(ir == nil) ||
+		(!(alEqual(xaAirVOpType(iOp, valtbl), "val"))) ||
+		(!(xaAirH2lBceConst(iOp, valtbl, blocks) == nil))) {
+		return nil
+	} else {
+		return alCons(r, ir)
+	}
+}
+
+// True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
+// class or below a constant that the class's proven minimum length reaches.
+func xaAirH2lBceInbP(r any, i any, ml any) any {
+	return alAnd(
+		(!(xaSbGetVal(alCat("Z|", i), ml) == nil)),
+		func() any {
+			return alOr(
+				xaAirH2lBceAnyMemP(xaSbGetVal(alCat("B|", i), ml), xaAirH2lBceClass(r, ml)),
+				func() any {
+					return func() any {
+						k := xaSbGetVal(alCat("K|", i), ml)
+						m := xaAirH2lBceMinlen(r, ml)
+						return (numberp(k) && numberp(m) && (k <= m))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Relational step of one non-descriptor instruction: record a non-negative sum and mark a variable-index read proven
+// in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
+func xaAirH2lBceInst(op any, ins any, subst any, valtbl any, blocks any, ml any, acc any) any {
+	ml1 := xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
+	vr := xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
+	if ((!(vr == nil)) && alTruthy(xaAirH2lBceInbP(alHead(vr), alTail(vr), ml1))) {
+		return alCons(ml1, vecSet(acc, 1, xaSbPut(alHead(alHead(xaAirInstDsts(ins))), true, alVecRef(acc, 1))))
+	} else {
+		return alCons(ml1, acc)
+	}
+}
+
+// Loop-header induction for block `b`: a `val` parameter is non-negative when every incoming argument is. An argument
+// on an edge from an already walked predecessor must be proven by that block's end facts; one on a back edge (from a
+// block not walked yet) is assumed when it is the parameter itself, a non-negative constant or a sum, and becomes an
+// obligation `(pred param arg)` that `xa-air-h2l-bce-obl-fail` checks against the finished walk. `deny` lists
+// parameters whose obligations failed in an earlier round (`t` denies all). Returns `(ml . obl)`.
+func xaAirH2lBceInduct(b any, blocks any, predsM any, subst any, valtbl any, ends any, deny any, ml any, obl any) any {
+	blk := alVecRef(blocks, b)
+	ps := xaAirBlkParams(blk)
+	preds := xaSbGetVal(b, predsM)
+	if ((ps == nil) || (preds == nil) || alEq(deny, true)) {
+		return alCons(ml, obl)
+	} else {
+		return xaAirH2lBceInductParams(
+			ps,
+			0,
+			xaAirBlkName(blk),
+			preds,
+			blocks,
+			subst,
+			valtbl,
+			ends,
+			deny,
+			ml,
+			obl,
+		)
+	}
+}
+
+// Induction over block parameters `ps` (parameter index `j` onward) of the block named `bname`.
+func xaAirH2lBceInductParams(ps any, j any, bname any, preds any, blocks any, subst any, valtbl any, ends any, deny any, ml any, obl any) any {
+	if (ps == nil) {
+		return alCons(ml, obl)
+	} else {
+		p := alHead(ps)
+		pn := xaAirVParamName(p)
+		r := func() any { if ((pn == nil) || (!(alEqual(alStr(xaAirVParamType(p)), "val"))) || alTruthy(xaSbHasP(pn, deny))) { return alCons(nil, nil) }; return xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, nil) }()
+		return xaAirH2lBceInductParams(
+			alTail(ps),
+			alWrap((j + 1)),
+			bname,
+			preds,
+			blocks,
+			subst,
+			valtbl,
+			ends,
+			deny,
+			func() any { if alTruthy(alHead(r)) { return xaAirH2lBceAddGe0(pn, ml) }; return ml }(),
+			func() any { if alTruthy(alHead(r)) { return xaAppendFast(alTail(r), obl) }; return obl }(),
+		)
+	}
+}
+
+// Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`.
+func xaAirH2lBceInductEdges(preds any, j any, pn any, bname any, blocks any, subst any, valtbl any, ends any, acc any) any {
+	if (preds == nil) {
+		return alCons(true, acc)
+	} else {
+		pd := alHead(preds)
+		term := xaAirBlkTerm(alVecRef(blocks, pd))
+		eds := func() any { if (term == nil) { return nil }; return xaSbGetVal(bname, xaAirH2lRecEdgeArgs(xaAirTermArgs(term), pd, map[any]any{})) }()
+		r := func() any { if (eds == nil) { return alCons(nil, nil) }; return xaAirH2lBceInductArgs(eds, j, pn, xaSbGetVal(pd, ends), subst, valtbl, blocks, acc) }()
+		if alTruthy(alHead(r)) {
+			return xaAirH2lBceInductEdges(alTail(preds), j, pn, bname, blocks, subst, valtbl, ends, alTail(r))
+		} else {
+			return alCons(nil, nil)
+		}
+	}
+}
+
+// Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
+// that block is not walked yet): `(ok . obligations)`.
+func xaAirH2lBceInductArgs(eds any, j any, pn any, pend any, subst any, valtbl any, blocks any, acc any) any {
+	if (eds == nil) {
+		return alCons(true, acc)
+	} else {
+		ed := alHead(eds)
+		args := alTail(ed)
+		a := func() any { if (j < xaListLen(args)) { return nth(j, args) }; return nil }()
+		if (a == nil) {
+			return alCons(nil, nil)
+		} else if (!(pend == nil)) {
+			if alTruthy(xaAirH2lBceGe0P(a, subst, valtbl, blocks, nth(1, pend))) {
+				return xaAirH2lBceInductArgs(alTail(eds), j, pn, pend, subst, valtbl, blocks, acc)
+			} else {
+				return alCons(nil, nil)
+			}
+		} else if alTruthy(xaAirH2lBceBackArgP(a, pn, subst, valtbl, blocks)) {
+			return xaAirH2lBceInductArgs(
+				alTail(eds),
+				j,
+				pn,
+				pend,
+				subst,
+				valtbl,
+				blocks,
+				alCons([]any{alHead(ed), pn, a}, acc),
+			)
+		} else {
+			return alCons(nil, nil)
+		}
+	}
+}
+
+// Back-edge argument shape worth assuming for parameter `pn`: the parameter itself, a non-negative constant, or a
+// value an `h.fx.add`/`h.add` defines (the obligation check still proves it).
+func xaAirH2lBceBackArgP(a any, pn any, subst any, valtbl any, blocks any) any {
+	k := xaAirH2lBceConst(a, valtbl, blocks)
+	r := xaAirH2lVsRoot(a, subst)
+	if (!(k == nil)) {
+		return (k >= 0)
+	} else if (r == nil) {
+		return nil
+	} else if alEqual(r, pn) {
+		return true
+	} else {
+		ins := xaAirH2lVsDefInst(r, valtbl, blocks)
+		return alAnd(
+			(!(ins == nil)),
+			func() any {
+				return func() any {
+					op := alStr(xaAirInstOp(ins))
+					return (alEqual(op, "h.fx.add") || alEqual(op, "h.add"))
+				}()
+			},
+		)
+	}
+}
+
+// Parameters (as a name set extending `acc`) whose back-edge obligations the finished walk does not discharge: the
+// argument must be proven non-negative by the end facts of its predecessor block.
+func xaAirH2lBceOblFail(obl any, subst any, valtbl any, blocks any, ends any, acc any) any {
+	if (obl == nil) {
 		return acc
+	} else {
+		o := alHead(obl)
+		pend := xaSbGetVal(nth(0, o), ends)
+		ok := alAnd(
+			(!(pend == nil)),
+			func() any {
+				return xaAirH2lBceGe0P(nth(2, o), subst, valtbl, blocks, nth(1, pend))
+			},
+		)
+		return xaAirH2lBceOblFail(
+			alTail(obl),
+			subst,
+			valtbl,
+			blocks,
+			ends,
+			func() any { if alTruthy(ok) { return acc }; return xaSbPut(nth(1, o), true, acc) }(),
+		)
+	}
+}
+
+// Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
+// (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
+// length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
+// one equal-length class. `cls` accumulates `(ID . first-param)`.
+func xaAirH2lBceParamFacts(ps any, cls any, ml any) any {
+	if (ps == nil) {
+		return ml
+	} else {
+		p := alHead(ps)
+		pn := xaAirVParamName(p)
+		r := func() any { if stringp(pn) { return xaAirH2lBceParamFactList(xaAirVParamFacts(p), pn, cls, ml) }; return alCons(cls, ml) }()
+		return xaAirH2lBceParamFacts(alTail(ps), alHead(r), alTail(r))
+	}
+}
+
+// Facts of one parameter `pn` (see `xa-air-h2l-bce-param-facts`). Returns `(cls . ml)`.
+func xaAirH2lBceParamFactList(fs any, pn any, cls any, ml any) any {
+	if (fs == nil) {
+		return alCons(cls, ml)
+	} else {
+		f := alHead(fs)
+		hd := func() any { if pairp(f) { return alStr(alHead(f)) }; return "" }()
+		n := func() any { if pairp(f) { return xaListLen(f) }; return 0 }()
+		if (alEqual(hd, "range") && (n == 3) && numberp(nth(1, f)) && (nth(1, f) >= 0)) {
+			return xaAirH2lBceParamFactList(alTail(fs), pn, cls, xaAirH2lBceAddGe0(pn, ml))
+		} else if (alEqual(hd, "len-is") && (n == 2) && numberp(nth(1, f)) && (nth(1, f) >= 0)) {
+			return xaAirH2lBceParamFactList(
+				alTail(fs),
+				pn,
+				cls,
+				xaAirH2lVsSetExact(pn, "gen", nth(1, f), xaAirH2lVsRaise(pn, nth(1, f), ml)),
+			)
+		} else if (alEqual(hd, "len-class") && (n == 2)) {
+			id := alStr(nth(1, f))
+			hit := xaSbGetVal(id, cls)
+			if (hit == nil) {
+				return xaAirH2lBceParamFactList(alTail(fs), pn, xaSbPut(id, pn, cls), ml)
+			} else {
+				return xaAirH2lBceParamFactList(alTail(fs), pn, cls, xaAirH2lBceEqlen(hit, pn, ml))
+			}
+		} else {
+			return xaAirH2lBceParamFactList(alTail(fs), pn, cls, ml)
+		}
+	}
+}
+
+// Exact length a length read verifying kind tag `kt` of `root` may fold to: any family's exact fact for a polymorphic
+// `len`; for a typed family, a fact under that family, or any family's fact when the read's operand is already proven
+// to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
+// fail. Nil when nothing applies.
+func xaAirH2lBceLenExact(kt any, root any, ins any, valtbl any, blocks any, ml any) any {
+	if alEqual(kt, "gen") {
+		return xaAirH2lVsExactAnyKind(root, ml)
+	} else if (!(xaAirH2lVsExactGet(root, kt, ml) == nil)) {
+		return xaAirH2lVsExactGet(root, kt, ml)
+	} else if alTruthy(xaAirH2lBceKindProvenP(xaAirH2lBceKtKind(kt), ins, valtbl, blocks)) {
+		return xaAirH2lVsExactAnyKind(root, ml)
+	} else {
+		return nil
+	}
+}
+
+// Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags).
+func xaAirH2lBceKtKind(kt any) any {
+	if alEqual(kt, "f64v") {
+		return "f64-vec"
+	} else if alEqual(kt, "i64v") {
+		return "i64-vec"
+	} else if alEqual(kt, "f32v") {
+		return "f32-vec"
+	} else if alEqual(kt, "i32v") {
+		return "i32-vec"
+	} else if alEqual(kt, "u8v") {
+		return "u8-vec"
+	} else {
+		return nil
+	}
+}
+
+// True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
+// that kind defining it.
+func xaAirH2lBceKindProvenP(k any, ins any, valtbl any, blocks any) any {
+	args := xaAirInstArgs(ins)
+	op := func() any { if (stringp(k) && (xaListLen(args) == 2)) { return nth(1, args) }; return nil }()
+	vn := func() any { if ((!(op == nil)) && alEq(xaAirVOpTag(op), alSym("var"))) { return xaAirVOpArg1(op) }; return nil }()
+	kf := []any{"kind", k}
+	if (vn == nil) {
+		return nil
+	} else if alTruthy(xaAirH2lBceMemFactP(kf, xaAirVValFacts(vn, valtbl))) {
+		return true
+	} else {
+		d := xaAirH2lVsDefInst(vn, valtbl, blocks)
+		return alAnd(
+			(!(d == nil)),
+			func() any {
+				return alAnd(
+					alEqual(alStr(xaAirInstOp(d)), "h.refine"),
+					func() any {
+						return func() any {
+							ra := xaAirInstArgs(d)
+							return ((xaListLen(ra) == 2) &&
+								alEq(xaAirVOpTag(nth(1, ra)), alSym("imm-fact")) &&
+								alEqual(xaAirVOpArg1(nth(1, ra)), kf))
+						}()
+					},
+				)
+			},
+		)
+	}
+}
+
+// Member test of a fact in a fact list (`equal`).
+func xaAirH2lBceMemFactP(f any, fs any) any {
+	if (fs == nil) {
+		return nil
+	} else if alEqual(alHead(fs), f) {
+		return true
+	} else {
+		return xaAirH2lBceMemFactP(f, alTail(fs))
+	}
+}
+
+// Add every key of `bad` to the name set `deny`.
+func xaAirH2lBceDenyAdd(ks any, deny any) any {
+	if (ks == nil) {
+		return deny
+	} else {
+		return xaAirH2lBceDenyAdd(alTail(ks), xaSbPut(alHead(ks), true, deny))
+	}
+}
+
+// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
+// plus its single-predecessor edge facts and its loop-header induction facts (the entry block starts empty). Returns
+// `(acc obligations ends)`.
+func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl any, dataMap any, cseOk any, ends any, acc any, deny any, obl any) any {
+	if (rpo == nil) {
+		return []any{acc, obl, ends}
 	} else {
 		b := alHead(rpo)
 		d := func() any { if (b == 0) { return nil }; return xaSbGetVal(b, idom) }()
@@ -2895,7 +3545,9 @@ func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl
 		plain0 := func() any { if (base == nil) { return map[any]any{} }; return nth(2, base) }()
 		ps := func() any { if (base == nil) { return nil }; return xaSbGetVal(b, predsM) }()
 		singleP := (pairp(ps) && (alTail(ps) == nil) && (alHead(ps) == d))
-		ml1 := func() any { if alTruthy(singleP) { return xaAirH2lVsEdgeFact(d, b, blocks, valtbl, alVecRef(acc, 2), ml0) }; return ml0 }()
+		ml1 := func() any { if alTruthy(singleP) { return xaAirH2lVsEdgeFact(d, b, blocks, subst, valtbl, alVecRef(acc, 2), ml0) }; return ml0 }()
+		mlp := xaAirH2lBceParamFacts(xaAirBlkParams(alVecRef(blocks, b)), nil, ml1)
+		ir := func() any { if (b == 0) { return alCons(mlp, obl) }; return xaAirH2lBceInduct(b, blocks, predsM, subst, valtbl, ends, deny, mlp, obl) }()
 		plain1 := func() any { if alTruthy(singleP) { return xaAirH2lVsEdgePlain(d, b, blocks, subst, valtbl, plain0) }; return plain0 }()
 		insts := xaAirBlkInsts(alVecRef(blocks, b))
 		r := xaAirH2lVsInsts(
@@ -2908,7 +3560,7 @@ func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl
 			dataMap,
 			cseOk,
 			avail0,
-			ml1,
+			alHead(ir),
 			plain1,
 			map[any]any{},
 			acc,
@@ -2924,6 +3576,54 @@ func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl
 			cseOk,
 			xaSbPut(b, alHead(r), ends),
 			alTail(r),
+			deny,
+			alTail(ir),
+		)
+	}
+}
+
+// Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
+// failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
+func xaAirH2lVsFixWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl any, dataMap any, cseOk any, deny any, round any) any {
+	w := xaAirH2lVsWalk(
+		rpo,
+		blocks,
+		idom,
+		predsM,
+		subst,
+		valtbl,
+		dataMap,
+		cseOk,
+		map[any]any{},
+		[]any{
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+		},
+		deny,
+		nil,
+	)
+	bad := func() any { if (nth(1, w) == nil) { return map[any]any{} }; return xaAirH2lBceOblFail(nth(1, w), subst, valtbl, blocks, nth(2, w), map[any]any{}) }()
+	if (alLen(bad) == 0) {
+		return alHead(w)
+	} else if (round >= 8) {
+		return xaAirH2lVsFixWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, true, round)
+	} else {
+		return xaAirH2lVsFixWalk(
+			rpo,
+			blocks,
+			idom,
+			predsM,
+			subst,
+			valtbl,
+			dataMap,
+			cseOk,
+			xaAirH2lBceDenyAdd(mapKeys(bad), deny),
+			alWrap((round + 1)),
 		)
 	}
 }
@@ -2939,7 +3639,7 @@ func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any, cls any) any 
 		cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
 		predsM := nth(0, cr)
 		idom := nth(2, cr)
-		acc := xaAirH2lVsWalk(
+		acc := xaAirH2lVsFixWalk(
 			nth(1, cr),
 			blocks,
 			idom,
@@ -2949,15 +3649,7 @@ func xaAirH2lVsAnalyze(fn any, subst any, valtbl any, dataMap any, cls any) any 
 			dataMap,
 			alEq(cls, alSym("ok")),
 			map[any]any{},
-			[]any{
-				map[any]any{},
-				map[any]any{},
-				map[any]any{},
-				map[any]any{},
-				map[any]any{},
-				map[any]any{},
-				map[any]any{},
-			},
+			0,
 		)
 		cse := alVecRef(acc, 0)
 		return alCons(cse, []any{

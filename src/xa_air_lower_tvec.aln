@@ -173,16 +173,19 @@
 
 ;; Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
 ;; error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+;; An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
+;; comparison: the receiver and fixnum index checks stay.
 (def xa-air-h2l-emit-tvec-ref-trap (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
   (let* ((src (xa-air-h2l-st-src st))
          (brg (xa-air-h2l-fresh-blk st))
          (gblk (car brg))
-         (bce (and inb (not (null const-k))))
+         (bce (or (and inb (not (null const-k))) (and (eq inb 'var) known-fix)))
          (brt (if bce (cons nil (cdr brg)) (xa-air-h2l-ensure-type-trap-blk "bounds" src (cdr brg))))
          (tblk (car brt))
          (st1 (if known (cdr brt) (xa-air-h2l-emit-subtag-guard x-op (xa-air-h2l-tvec-subtag ek) gblk src (cdr brt))))
          (st2 (if (or (not (null const-k)) known-fix) st1 (xa-air-h2l-emit-fix-guard i-op tblk src st1)))
          (cr (cond
+               ((and (null const-k) (eq inb 'var)) (xa-air-h2l-tvec-vidx-inb i-op src st2))
                ((null const-k) (xa-air-h2l-tvec-vidx-chk x-op i-op tblk src st2))
                ((not inb) (xa-air-h2l-tvec-cidx-chk const-k x-op tblk src st2))
                (known nil)
@@ -213,6 +216,16 @@
          (c2r (xa-air-h2l-emit-fresh "b1" "l.ult" (list (list 'var (car ar)) (list 'var (car lr))) (cdr ar)))
          (st2 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car c2r) (car brl) (list (car ar)) tblk nil src) (cdr c2r)))
          (pr (xa-air-h2l-fresh-val st2)))
+    (cons (car brl) (cons (car pr) (cdr pr)))))
+
+;; Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
+;; block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+(def- xa-air-h2l-tvec-vidx-inb (i-op src st)
+  (let* ((wir (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list i-op) st))
+         (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir)))
+         (brl (xa-air-h2l-fresh-blk (cdr sr)))
+         (st1 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car brl) (list (car sr)) src) (cdr brl)))
+         (pr (xa-air-h2l-fresh-val st1)))
     (cons (car brl) (cons (car pr) (cdr pr)))))
 
 ;; Bounds check of a constant non-negative index (past the count it branches to `tblk`). Leaves no block open;
@@ -264,7 +277,7 @@
                        (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wir)) (list 'imm-i 3)) (cdr wir))))
                   (cons (list 'var (car sr)) (cdr sr)))))
          (ui-op (car uir))
-         (bce (and inb (not (null const-k))))
+         (bce (or (and inb (not (null const-k))) (eq inb 'var)))
          (st3 (if bce
                 (cdr uir)
                 (let* ((lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 3)) (cdr uir)))

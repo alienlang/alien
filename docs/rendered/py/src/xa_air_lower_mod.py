@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3616,6 +3616,109 @@ def xa_air_l_sacc_apply(sd, cmod):
     else:
         return [xa_air_l_sacc_sigs(nth(1, sd), nth(0, sd), cmod), nth(1, sd)]
 
+# Attach the `-O2` inter-procedural length facts (`bcetbl`, see `xa-o2-bce-rel-merge`) to the parameters of each
+# `def-` definition they hold for: `(range 0 MAX-FIXNUM)` on a parameter every call passes a non-negative fixnum,
+# `(len-is K)` on one every call passes exactly `K` elements, and one `(len-class "cI")` per group of parameters
+# every call passes equally long values. The facts reach the entry parameters and their `body_0` copies, and every
+# self call (the back edge into either) is one of the calls the analysis checked, so they hold on every entry.
+def xa_air_l_bce_apply(sd, cmod):
+    bt = (xa_lintbl_bce(xa_cmod_lintbl(cmod)) if al_truthy(xa_cmod_o2_p(cmod)) else None)
+    if (bt is None):
+        return sd
+    else:
+        return [nth(0, sd), xa_air_l_bce_defs(nth(1, sd), bt, None)]
+
+# Rebuild every definition record that has a `bcetbl` entry.
+def xa_air_l_bce_defs(defs, bt, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        ent = (xa_sb_get_val(nth(0, d), bt) if (pairp(d) and stringp(nth(0, d))) else None)
+        return xa_air_l_bce_defs(tail(defs), bt, cons((xa_air_l_bce_def(d, ent) if pairp(ent) else d), acc))
+
+# One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
+def xa_air_l_bce_def(d, ent):
+    groups = xa_air_l_bce_classes(nth(2, ent), None)
+    return cons(
+        nth(0, d),
+        cons(xa_air_l_bce_params(nth(1, d), nth(0, ent), nth(3, ent), groups, None), tail(tail(d)))
+    )
+
+# Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
+def xa_air_l_bce_classes(prs, groups):
+    if (prs is None):
+        return groups
+    else:
+        return xa_air_l_bce_classes(tail(prs), xa_air_l_bce_link(head(head(prs)), tail(head(prs)), groups))
+
+# Merge the classes of names `a` and `b`.
+def xa_air_l_bce_link(a, b, groups):
+    ga = xa_air_l_bce_group_of(a, groups)
+    gb = xa_air_l_bce_group_of(b, groups)
+    if ((not (ga is None)) and al_equal(ga, gb)):
+        return groups
+    else:
+        return cons(
+            xa_air_h2l_bce_union(([a] if (ga is None) else ga), ([b] if (gb is None) else gb)),
+            xa_air_l_bce_drop_groups(groups, ga, gb, None)
+        )
+
+# The class containing `nm`, else nil.
+def xa_air_l_bce_group_of(nm, groups):
+    if (groups is None):
+        return None
+    elif al_truthy(xa_air_h2l_bce_mem_p(nm, head(groups))):
+        return head(groups)
+    else:
+        return xa_air_l_bce_group_of(nm, tail(groups))
+
+# `groups` without classes `ga` and `gb`.
+def xa_air_l_bce_drop_groups(groups, ga, gb, acc):
+    if (groups is None):
+        return reverse(acc)
+    elif (al_equal(head(groups), ga) or al_equal(head(groups), gb)):
+        return xa_air_l_bce_drop_groups(tail(groups), ga, gb, acc)
+    else:
+        return xa_air_l_bce_drop_groups(tail(groups), ga, gb, cons(head(groups), acc))
+
+# Index of the class containing `nm` in `groups`, else nil.
+def xa_air_l_bce_group_idx(nm, groups, i):
+    if (groups is None):
+        return None
+    elif al_truthy(xa_air_h2l_bce_mem_p(nm, head(groups))):
+        return i
+    else:
+        return xa_air_l_bce_group_idx(nm, tail(groups), al_wrap((i + 1)))
+
+# Value paired with name `nm` in an association list of `(name . value)` cells, else nil.
+def xa_air_l_bce_assoc(nm, al):
+    if (al is None):
+        return None
+    elif al_equal(head(head(al)), nm):
+        return tail(head(al))
+    else:
+        return xa_air_l_bce_assoc(nm, tail(al))
+
+# Parameter specs `(name type facts)` with the facts of each name added.
+def xa_air_l_bce_params(ps, ge0s, lenks, groups, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        pn = (xa_air_ident_str(nth(0, p)) if pairp(p) else None)
+        f0 = (nth(2, p) if (pairp(p) and pairp(tail(p)) and pairp(tail(tail(p)))) else None)
+        lk = (xa_air_l_bce_assoc(pn, lenks) if stringp(pn) else None)
+        gi = (xa_air_l_bce_group_idx(pn, groups, 0) if stringp(pn) else None)
+        f1 = (
+            cons(["range", 0, 1152921504606846975], f0)
+            if (stringp(pn) and al_truthy(xa_air_h2l_bce_mem_p(pn, ge0s)))
+            else f0
+        )
+        f2 = (cons(["len-is", lk], f1) if numberp(lk) else f1)
+        f3 = (cons(["len-class", ("c" + number_to_string(gi))], f2) if numberp(gi) else f2)
+        return xa_air_l_bce_params(tail(ps), ge0s, lenks, groups, cons((p if (al_eq(f3, f0) or (not pairp(tail(p)))) else [nth(0, p), nth(1, p), f3]), acc))
+
 # Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 # and resolve return arities.
 def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
@@ -3641,7 +3744,7 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
         if al_truthy(xa_air_err_p(sr)):
             return sr
         else:
-            return xa_air_ok(xa_air_l_sacc_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod))
+            return xa_air_ok(xa_air_l_sacc_apply(xa_air_l_bce_apply(xa_air_l_cw_apply(tail(sr), cmod, tfn), cmod), cmod))
 
 # Determine module-wide `pureclop` for `cmod` lowering: true when requested because the capability
 # checker (`xa-check-fn-caps-mod`) already validated per-function `!dyn` requirements, so the

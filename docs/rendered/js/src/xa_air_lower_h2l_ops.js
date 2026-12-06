@@ -909,8 +909,8 @@ function xaAirH2lBoxI64Idx(idxOp, st) {
  * `rt_b_vec_ref` when unreachable).
  */
 function xaAirH2lEmitVecRef(vOp, idxOp, isI64Idx, knownFixIdx, knownVecNew, knownVec, constK, dst, st) {
-  const inb = ((!(constK === null)) ? xaAirH2lVsInbP(dst, st) : null);
-  if ((al_truthy(knownVecNew) && al_truthy(inb))) {
+  const inb = (((!(constK === null)) || (!al_truthy(isI64Idx))) ? xaAirH2lVsInbP(dst, st) : null);
+  if ((al_truthy(knownVecNew) && al_truthy(inb) && (!(constK === null)))) {
     return xaAirH2lEmitDst(
       dst,
       "val",
@@ -2330,7 +2330,8 @@ function xaAirH2lLowerRtTvecRef(origArgs, args, facts, attrs, valtbl, blocks, st
       ? al_bool((!(tvk0 === null)))
       : xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, xaAirH2lTvecKindStr(tvk))
   );
-  const inb = ((!(ck === null)) ? xaAirH2lVsInbP(dst, st0) : null);
+  const vinb = xaAirH2lVsInbP(dst, st0);
+  const inb = ((!(ck === null)) ? vinb : (al_truthy(vinb) ? sym("var") : null));
   return xaAirH2lEmitTvecRef(tvk, cname, nth(1n, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0);
 }
 

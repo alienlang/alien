@@ -3549,7 +3549,8 @@ export function xavAirO2SelfTestTargets(): XaiStrPairList {
     cons("multicore_actors", "examples/multicore_actors.aln"),
     cons("verif_targets", "bench/verify/verif_targets.aln"),
     cons("mini_alien", "bench/mini_alien.aln"),
-    cons("funcall_mv", xavAirFuncallMvPath())
+    cons("funcall_mv", xavAirFuncallMvPath()),
+    cons("vecn_bce", "tests/regress/t14_vecn_bce_dot_ok.aln")
   ];
 }
 
@@ -4167,6 +4168,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
     [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
     [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
     [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
+    [sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
     [sym("gcd"), "gcd"],
     [sym("sh"), "sh"],
     [sym("neg-air"), "neg:air"]
@@ -4200,7 +4202,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
             if ((al_at(renc, 0n) === null)) {
               return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
             } else {
-              return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+5xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n))), al_at(renc, 1n));
+              return xavStGcdSummary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n))), al_at(renc, 1n));
             }
           }
         }

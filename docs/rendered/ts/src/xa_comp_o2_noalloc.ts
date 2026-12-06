@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1579,7 +1579,7 @@ export function xaO2BceHasPjInPairsP(pj: unknown, pnames: unknown, lepairs: unkn
 
 /**
  * Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
- * `ge0` and upper-bounded.
+ * `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
  */
 export function xaO2BceSelfStepGe0P(arg: unknown, pn: unknown, pshad: unknown, benv: unknown, lepairs: unknown, funs: unknown, pnames: unknown): unknown {
   if (((pairp(arg) === null) || (symbolp(head(arg)) === null))) {
@@ -1598,11 +1598,10 @@ export function xaO2BceSelfStepGe0P(arg: unknown, pn: unknown, pshad: unknown, b
         const lhit = xaAvlGet(pn, xaO2BceEnvLtbnd(benv));
         const ge0 = xaO2BceEnvGe0(benv);
         return (
-          (!(lhit === null))
-            ? (
-              al_truthy(xaO2BceAvlTrue(pn, ge0))
-                ? xaO2BceSelfLelenUbP(tail(lhit), pshad, ge0, lepairs, pnames)
-                : null
+          al_truthy(xaO2BceAvlTrue(pn, ge0))
+            ? al_or(
+              xaO2BceAvlTrue(pn, xaO2BceEnvMaxk(benv)),
+              () => ((!(lhit === null)) ? xaO2BceSelfLelenUbP(tail(lhit), pshad, ge0, lepairs, pnames) : null)
             )
             : null
         );
@@ -1617,18 +1616,19 @@ export function xaO2BceSelfStepGe0P(arg: unknown, pn: unknown, pshad: unknown, b
 
 /**
  * Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
- * or guarded `i + k` steps.
+ * or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
+ * whole list, which the step bound check searches.
  */
-export function xaO2BceMergeSelfGe0(flags: unknown, args: unknown, pnames: unknown, pshad: unknown, benv: unknown, lepairs: unknown, funs: unknown, acc: unknown): unknown {
+export function xaO2BceMergeSelfGe0(flags: unknown, args: unknown, ps: unknown, pnames: unknown, pshad: unknown, benv: unknown, lepairs: unknown, funs: unknown, acc: unknown): unknown {
   if ((flags === null)) {
     return reverse(acc);
   } else {
     const flg = head(flags);
     if (al_equal(flg, 0n)) {
-      return xaO2BceMergeSelfGe0(tail(flags), tail(args), pnames, pshad, benv, lepairs, funs, cons(0n, acc));
+      return xaO2BceMergeSelfGe0(tail(flags), tail(args), tail(ps), pnames, pshad, benv, lepairs, funs, cons(0n, acc));
     } else {
       const a0 = head(args);
-      const pn = head(pnames);
+      const pn = head(ps);
       const ok = (
         (symbolp(a0) && al_equal(al_str(a0), pn) && (xaSbHasP(pn, pshad) === null))
           ? true
@@ -1637,7 +1637,7 @@ export function xaO2BceMergeSelfGe0(flags: unknown, args: unknown, pnames: unkno
             () => xaO2BceSelfStepGe0P(a0, pn, pshad, benv, lepairs, funs, pnames)
           )
       );
-      return xaO2BceMergeSelfGe0(tail(flags), tail(args), tail(pnames), pshad, benv, lepairs, funs, cons((al_truthy(ok) ? 1n : 0n), acc));
+      return xaO2BceMergeSelfGe0(tail(flags), tail(args), tail(ps), pnames, pshad, benv, lepairs, funs, cons((al_truthy(ok) ? 1n : 0n), acc));
     }
   }
 }
@@ -1668,7 +1668,7 @@ export function xaO2BceMarkEsc(nm: unknown, tbl: unknown): unknown {
   } else if (al_truthy(nth(0n, ent))) {
     return tbl;
   } else {
-    return xaSbPut(nm, [true, nth(1n, ent), null, null], tbl);
+    return xaSbPut(nm, [true, nth(1n, ent), null, null, null, null], tbl);
   }
 }
 
@@ -1684,7 +1684,7 @@ export function xaO2BceFlagsAllZeroP(fs: unknown): unknown {
 }
 
 /** Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence. */
-export function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mode: unknown, benv: unknown, pshad: unknown, mset: unknown, funs: unknown, finfo: unknown, tbl: unknown): unknown {
+export function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mode: unknown, benv: unknown, pshad: unknown, mset: unknown, funs: unknown, finfo: unknown, tstate: unknown, tbl: unknown): unknown {
   const ent = xaSbGetVal(hn, tbl);
   if ((ent === null)) {
     return tbl;
@@ -1698,33 +1698,38 @@ export function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mo
       const olel = nth(2n, ent);
       const oge0 = nth(3n, ent);
       const oseen = nth(1n, ent);
-      if ((al_truthy(oseen) && (olel === null) && al_truthy(xaO2BceFlagsAllZeroP(oge0)))) {
+      if ((al_truthy(oseen) &&
+        (olel === null) &&
+        al_truthy(xaO2BceFlagsAllZeroP(oge0)) &&
+        (nth(4n, ent) === null) &&
+        (nth(5n, ent) === null))) {
         return tbl;
       } else {
         const fi = xaSbGetVal(hn, finfo);
         const pnames = nth(0n, fi);
         const ptypes = nth(1n, fi);
+        const rel = xaO2BceRelMerge(hn, args, curfn, ent, pshad, mset, funs, finfo, tstate);
         if (al_eq(mode, sym("both"))) {
           const nlel = ((olel === null) ? null : (al_equal(hn, curfn) ? xaO2BceSelfFilterLelen(olel, args, pnames, pshad, null) : xaO2BceFilterExtLelen(olel, args, ptypes, benv, funs, mset, null)));
           const nge0 = (
             al_equal(hn, curfn)
-              ? xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, nlel, funs, null)
+              ? xaO2BceMergeSelfGe0(oge0, args, pnames, pnames, pshad, benv, nlel, funs, null)
               : xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, null)
           );
           const nseen = (al_truthy(oseen) ? oseen : al_bool((!(al_equal(hn, curfn)))));
-          return xaSbPut(hn, [null, nseen, nlel, nge0], tbl);
+          return xaSbPut(hn, xaAppendFast([null, nseen, nlel, nge0], rel), tbl);
         } else if (al_eq(mode, sym("lelen"))) {
           const nlel = ((olel === null) ? null : (al_equal(hn, curfn) ? xaO2BceSelfFilterLelen(olel, args, pnames, pshad, null) : xaO2BceFilterExtLelen(olel, args, ptypes, benv, funs, mset, null)));
           const nseen = (al_truthy(oseen) ? oseen : al_bool((!(al_equal(hn, curfn)))));
-          return xaSbPut(hn, [null, nseen, nlel, oge0], tbl);
+          return xaSbPut(hn, xaAppendFast([null, nseen, nlel, oge0], rel), tbl);
         } else {
           const nge0 = (
             al_equal(hn, curfn)
-              ? xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, olel, funs, null)
+              ? xaO2BceMergeSelfGe0(oge0, args, pnames, pnames, pshad, benv, olel, funs, null)
               : xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, null)
           );
           const nseen = (al_truthy(oseen) ? oseen : al_bool((!(al_equal(hn, curfn)))));
-          return xaSbPut(hn, [null, nseen, olel, nge0], tbl);
+          return xaSbPut(hn, xaAppendFast([null, nseen, olel, nge0], rel), tbl);
         }
       }
     }
@@ -1985,7 +1990,7 @@ export function xaO2BceScanLoop(stk: unknown, curfn: unknown, mode: unknown, tst
               } else {
                 const tbl2 = (
                   (al_truthy(xaSbHasP(hn, tbl)) && (xaSbHasP(hn, shad) === null))
-                    ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl)
+                    ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl)
                     : tbl
                 );
                 return xaO2BceScanLoop(xaO2BcePushListTbl(args, benv, pshad, tbl2, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl2);
@@ -1993,7 +1998,7 @@ export function xaO2BceScanLoop(stk: unknown, curfn: unknown, mode: unknown, tst
             } else {
               const tbl2 = (
                 (al_truthy(xaSbHasP(hn, tbl)) && (xaSbHasP(hn, shad) === null))
-                  ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tbl)
+                  ? xaO2BceRecordCall(hn, args, curfn, mode, benv, pshad, mset, funs, finfo, tstate, tbl)
                   : tbl
               );
               return xaO2BceScanLoop(xaO2BcePushListTbl(args, benv, pshad, tbl2, rem), curfn, mode, tstate, funs, globs, mset, finfo, tbl2);
@@ -2089,6 +2094,269 @@ export function xaO2BceAnyGe0P(flags: unknown): unknown {
   }
 }
 
+/** True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector). */
+export function xaO2BceVecTypP(pt: unknown): unknown {
+  return (
+    al_equal(pt, 0n)
+      ? true
+      : al_or(xaO2BceCtrTypP(pt), () => (stringp(pt) ? xaTypIsVecnP(pt) : null))
+  );
+}
+
+/** Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters). */
+export function xaO2BceSeedEql(pnames: unknown, ptypes: unknown, mset: unknown): unknown {
+  if ((xaListLen(pnames) > 8n)) {
+    return null;
+  } else {
+    return xaO2BceSeedEqlJ(pnames, ptypes, 0n, pnames, ptypes, mset, null);
+  }
+}
+
+/** Pairs parameter `j` (and each later one) with every later vector-typed parameter. */
+export function xaO2BceSeedEqlJ(ps: unknown, pts: unknown, j: unknown, allnames: unknown, alltypes: unknown, mset: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaO2BceSeedEqlJ(tail(ps), (pairp(pts) ? tail(pts) : null), al_wrap((j + 1n)), allnames, alltypes, mset, (
+      al_truthy(xaO2BceRelParamOkP(head(ps), (pairp(pts) ? head(pts) : 0n), allnames, mset))
+        ? xaO2BceSeedEqlK(tail(ps), (pairp(pts) ? tail(pts) : null), j, al_wrap((j + 1n)), allnames, mset, acc)
+        : acc
+    ));
+  }
+}
+
+/** Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`. */
+export function xaO2BceSeedEqlK(ps: unknown, pts: unknown, j: unknown, k: unknown, allnames: unknown, mset: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    return xaO2BceSeedEqlK(tail(ps), (pairp(pts) ? tail(pts) : null), j, al_wrap((k + 1n)), allnames, mset, (
+      al_truthy(xaO2BceRelParamOkP(head(ps), (pairp(pts) ? head(pts) : 0n), allnames, mset))
+        ? cons(cons(j, k), acc)
+        : acc
+    ));
+  }
+}
+
+/** A parameter may carry a length relation: a vector-typed name occurring once and never mutated. */
+export function xaO2BceRelParamOkP(pn: unknown, pt: unknown, allnames: unknown, mset: unknown): unknown {
+  return (
+    (!(al_equal(pn, "nil")))
+      ? (
+        (!(al_equal(pn, "t")))
+          ? (
+            (xaSbHasP(pn, mset) === null)
+              ? ((xaO2BceNameCount(pn, allnames, 0n) === 1n) ? xaO2BceVecTypP(pt) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Occurrences of name `nm` in a parameter name list. */
+export function xaO2BceNameCount(nm: unknown, names: unknown, n: unknown): unknown {
+  if ((names === null)) {
+    return n;
+  } else if (al_equal(head(names), nm)) {
+    return xaO2BceNameCount(nm, tail(names), al_wrap((n + 1n)));
+  } else {
+    return xaO2BceNameCount(nm, tail(names), n);
+  }
+}
+
+/** Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters. */
+export function xaO2BceSeedLenk(ps: unknown, pts: unknown, j: unknown, allnames: unknown, mset: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    return xaO2BceSeedLenk(tail(ps), (pairp(pts) ? tail(pts) : null), al_wrap((j + 1n)), allnames, mset, (
+      al_truthy(xaO2BceRelParamOkP(head(ps), (pairp(pts) ? head(pts) : 0n), allnames, mset))
+        ? cons(cons(j, null), acc)
+        : acc
+    ));
+  }
+}
+
+/** `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table). */
+export function xaO2BceCallerInfo(curfn: unknown, tstate: unknown, funs: unknown): unknown {
+  const frec = (al_equal(curfn, "") ? null : xaSbGetVal(curfn, funs));
+  const fth = ((frec === null) ? null : xaSbGetVal(curfn, nth(1n, tstate)));
+  if (((frec === null) || (fth === null))) {
+    return null;
+  } else {
+    return cons(xaParamNamesList(nth(2n, frec), null), head(fth));
+  }
+}
+
+/**
+ * Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
+ * no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
+ */
+export function xaO2BceArgPtype(arg: unknown, pshad: unknown, mset: unknown, cinfo: unknown): unknown {
+  if (((cinfo === null) || (symbolp(arg) === null))) {
+    return null;
+  } else {
+    const nm = al_str(arg);
+    if ((al_truthy(xaSbHasP(nm, pshad)) ||
+      al_truthy(xaSbHasP(nm, mset)) ||
+      (!(xaO2BceNameCount(nm, head(cinfo), 0n) === 1n)))) {
+      return null;
+    } else {
+      return xaO2BcePtypeOf(nm, head(cinfo), tail(cinfo));
+    }
+  }
+}
+
+/** Type paired with name `nm` in parallel name/type lists. */
+export function xaO2BcePtypeOf(nm: unknown, pnames: unknown, ptypes: unknown): unknown {
+  if (((pnames === null) || (!pairp(ptypes)))) {
+    return null;
+  } else if (al_equal(head(pnames), nm)) {
+    return head(ptypes);
+  } else {
+    return xaO2BcePtypeOf(nm, tail(pnames), tail(ptypes));
+  }
+}
+
+/** True when two call arguments are the same unmutated variable. */
+export function xaO2BceSameVarP(a1: unknown, a2: unknown, mset: unknown): unknown {
+  return (
+    symbolp(a1) &&
+    (
+      symbolp(a2) &&
+      (
+        al_equal(al_str(a1), al_str(a2)) &&
+        (
+          al_bool((!(al_equal(al_str(a1), "nil")))) &&
+          (al_bool((!(al_equal(al_str(a1), "t")))) && al_bool((xaSbHasP(al_str(a1), mset) === null)))
+        )
+      )
+    )
+  );
+}
+
+/** True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment). */
+export function xaO2BceExtEqlP(a1: unknown, a2: unknown, pshad: unknown, mset: unknown, cinfo: unknown): unknown {
+  return al_or(
+    xaO2BceSameVarP(a1, a2, mset),
+    () => (() => {
+      const t1 = xaO2BceArgPtype(a1, pshad, mset, cinfo);
+      const t2 = xaO2BceArgPtype(a2, pshad, mset, cinfo);
+      return (
+        stringp(t1)
+          ? (
+            stringp(t2)
+              ? (() => {
+                const s1 = xaVecnDescSymName(t1);
+                const s2 = xaVecnDescSymName(t2);
+                const l1 = xaTypVecnLen(t1);
+                const l2 = xaTypVecnLen(t2);
+                return ((stringp(s1) && al_equal(s1, s2)) || (numberp(l1) && (numberp(l2) && al_bool((l1 === l2)))));
+              })()
+              : null
+          )
+          : null
+      );
+    })()
+  );
+}
+
+/** True when a self call passes parameter `j` through unchanged (its own unrebound name). */
+export function xaO2BceSelfPassP(args: unknown, pnames: unknown, j: unknown, pshad: unknown): unknown {
+  const a = nth(j, args);
+  const pn = nth(j, pnames);
+  return (symbolp(a) && (al_equal(al_str(a), pn) && al_bool((xaSbHasP(pn, pshad) === null))));
+}
+
+/** `eql` pairs one call keeps. */
+export function xaO2BceEqlFilter(prs: unknown, args: unknown, pnames: unknown, self: unknown, pshad: unknown, mset: unknown, cinfo: unknown, acc: unknown): unknown {
+  if ((prs === null)) {
+    return reverse(acc);
+  } else {
+    const j = head(head(prs));
+    const k = tail(head(prs));
+    const ok = (
+      al_truthy(self)
+        ? al_or(
+          (
+            al_truthy(xaO2BceSelfPassP(args, pnames, j, pshad))
+              ? xaO2BceSelfPassP(args, pnames, k, pshad)
+              : null
+          ),
+          () => xaO2BceSameVarP(nth(j, args), nth(k, args), mset)
+        )
+        : xaO2BceExtEqlP(nth(j, args), nth(k, args), pshad, mset, cinfo)
+    );
+    return xaO2BceEqlFilter(tail(prs), args, pnames, self, pshad, mset, cinfo, (al_truthy(ok) ? cons(head(prs), acc) : acc));
+  }
+}
+
+/**
+ * `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
+ * parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
+ */
+export function xaO2BceLenkFilter(ens: unknown, args: unknown, pnames: unknown, self: unknown, pshad: unknown, mset: unknown, cinfo: unknown, acc: unknown): unknown {
+  if ((ens === null)) {
+    return reverse(acc);
+  } else {
+    const j = head(head(ens));
+    const k = tail(head(ens));
+    const l = (
+      al_truthy(self)
+        ? null
+        : (() => {
+          const pt = xaO2BceArgPtype(nth(j, args), pshad, mset, cinfo);
+          if (stringp(pt)) {
+            return xaTypVecnLen(pt);
+          } else {
+            return null;
+          }
+        })()
+    );
+    const nk = (al_truthy(self) ? (al_truthy(xaO2BceSelfPassP(args, pnames, j, pshad)) ? cons(sym("keep"), k) : null) : ((!numberp(l)) ? null : ((k === null) ? cons(sym("keep"), l) : ((k === l) ? cons(sym("keep"), k) : null))));
+    return xaO2BceLenkFilter(tail(ens), args, pnames, self, pshad, mset, cinfo, ((nk === null) ? acc : cons(cons(j, tail(nk)), acc)));
+  }
+}
+
+/** New `(eql lenk)` slots of callee entry `ent` after one direct call `(hn args...)` from `curfn`. */
+export function xaO2BceRelMerge(hn: unknown, args: unknown, curfn: unknown, ent: unknown, pshad: unknown, mset: unknown, funs: unknown, finfo: unknown, tstate: unknown): unknown {
+  const oeq = nth(4n, ent);
+  const olk = nth(5n, ent);
+  if (((oeq === null) && (olk === null))) {
+    return [null, null];
+  } else {
+    const pnames = nth(0n, xaSbGetVal(hn, finfo));
+    const self = al_equal(hn, curfn);
+    const cinfo = (al_truthy(self) ? null : xaO2BceCallerInfo(curfn, tstate, funs));
+    return [
+      xaO2BceEqlFilter(oeq, args, pnames, self, pshad, mset, cinfo, null),
+      xaO2BceLenkFilter(olk, args, pnames, self, pshad, mset, cinfo, null)
+    ];
+  }
+}
+
+/** Maps finalized `eql` index pairs to parameter-name pairs. */
+export function xaO2BceCollectEql(pnames: unknown, prs: unknown, acc: unknown): unknown {
+  if ((prs === null)) {
+    return reverse(acc);
+  } else {
+    return xaO2BceCollectEql(pnames, tail(prs), cons(cons(nth(head(head(prs)), pnames), nth(tail(head(prs)), pnames)), acc));
+  }
+}
+
+/** Maps finalized `lenk` entries with a fixed length to `(param-name . K)`. */
+export function xaO2BceCollectLenk(pnames: unknown, ens: unknown, acc: unknown): unknown {
+  if ((ens === null)) {
+    return reverse(acc);
+  } else if (numberp(tail(head(ens)))) {
+    return xaO2BceCollectLenk(pnames, tail(ens), cons(cons(nth(head(head(ens)), pnames), tail(head(ens))), acc));
+  } else {
+    return xaO2BceCollectLenk(pnames, tail(ens), acc);
+  }
+}
+
 /**
  * Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
  * skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
@@ -2116,7 +2384,8 @@ export function xaO2BceInitCandsWith(names: unknown, mod: unknown, hasexps: unkn
         (body === null) ||
         al_truthy(xaTraceMatchesP(tfn, fn)) ||
         al_equal(fn, "xa-std-lparen") ||
-        al_equal(fn, "xa-std-rparen"))) {
+        al_equal(fn, "xa-std-rparen") ||
+        al_truthy(xaAirLCwHookNameP(fn)))) {
         return xaO2BceInitCandsWith(tail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl);
       } else {
         const mhit = xaSbGetVal(fn, mresTbl);
@@ -2127,13 +2396,15 @@ export function xaO2BceInitCandsWith(names: unknown, mod: unknown, hasexps: unkn
         const ptypes = ((fthit === null) ? null : head(fthit));
         const le0 = xaO2BceSeedLelen(pnames, ptypes, 0n, pnames, ptypes, mset, null, null);
         const ge0 = xaO2BceSeedGe0(pnames, ptypes, mset, null, null);
-        if (((le0 === null) && (xaO2BceAnyGe0P(ge0) === null))) {
+        const eq0 = xaO2BceSeedEql(pnames, ptypes, mset);
+        const lk0 = xaO2BceSeedLenk(pnames, ptypes, 0n, pnames, mset, null);
+        if (((le0 === null) && (xaO2BceAnyGe0P(ge0) === null) && (eq0 === null) && (lk0 === null))) {
           return xaO2BceInitCandsWith(tail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, finfo, tbl);
         } else {
           const shad0 = xaSymSetAddList(params, null);
           const tenv0 = xaTypEnvBindParams(params, ptypes, null);
           const nfinfo = xaSbPut(fn, [pnames, ptypes, mset, shad0, tenv0], finfo);
-          const ntbl = xaSbPut(fn, [null, null, le0, ge0], tbl);
+          const ntbl = xaSbPut(fn, [null, null, le0, ge0, eq0, lk0], tbl);
           return xaO2BceInitCandsWith(tail(names), mod, hasexps, expset, tfn, funs, ftypes, mresTbl, nfinfo, ntbl);
         }
       }
@@ -2242,7 +2513,9 @@ export function xaO2BceChangedNames(names: unknown, t1: unknown, t2: unknown, ac
         (!(h2 === null)) &&
         al_equal(nth(0n, h1), nth(0n, h2)) &&
         al_equal(nth(2n, h1), nth(2n, h2)) &&
-        al_equal(nth(3n, h1), nth(3n, h2))))) {
+        al_equal(nth(3n, h1), nth(3n, h2)) &&
+        al_equal(nth(4n, h1), nth(4n, h2)) &&
+        al_equal(nth(5n, h1), nth(5n, h2))))) {
       return xaO2BceChangedNames(tail(names), t1, t2, acc);
     } else {
       return xaO2BceChangedNames(tail(names), t1, t2, cons(fn, acc));
@@ -2299,7 +2572,7 @@ export function xaO2BceCollectLelen(pnames: unknown, pairs: unknown, acc: unknow
   }
 }
 
-/** Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params . lelen-pairs)`. */
+/** Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`. */
 export function xaO2BceFinalize(names: unknown, tbl: unknown, finfo: unknown, out: unknown): unknown {
   if ((names === null)) {
     return out;
@@ -2314,10 +2587,12 @@ export function xaO2BceFinalize(names: unknown, tbl: unknown, finfo: unknown, ou
       const pnames = nth(0n, xaSbGetVal(fn, finfo));
       const ge0s = xaO2BceCollectGe0(pnames, nth(3n, ent), null);
       const lelens = xaO2BceCollectLelen(pnames, nth(2n, ent), null);
-      if (((ge0s === null) && (lelens === null))) {
+      const eqls = xaO2BceCollectEql(pnames, nth(4n, ent), null);
+      const lenks = xaO2BceCollectLenk(pnames, nth(5n, ent), null);
+      if (((ge0s === null) && (lelens === null) && (eqls === null) && (lenks === null))) {
         return xaO2BceFinalize(tail(names), tbl, finfo, out);
       } else {
-        return xaO2BceFinalize(tail(names), tbl, finfo, xaSbPut(fn, cons(ge0s, lelens), out));
+        return xaO2BceFinalize(tail(names), tbl, finfo, xaSbPut(fn, [ge0s, lelens, eqls, lenks], out));
       }
     }
   }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 23 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -384,17 +384,26 @@ func xaAirH2lTvecTrapP(ek any, rtn any, known any) any {
 
 // Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
 // error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
+// An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
+// comparison: the receiver and fixnum index checks stay.
 func xaAirH2lEmitTvecRefTrap(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
 	src := xaAirH2lStSrc(st)
 	brg := xaAirH2lFreshBlk(st)
 	gblk := alHead(brg)
-	bce := alAnd(inb, func() any { return (!(constK == nil)) })
+	bce := alOr(
+		alAnd(inb, func() any { return (!(constK == nil)) }),
+		func() any {
+			return alAnd(alEq(inb, alSym("var")), func() any { return knownFix })
+		},
+	)
 	brt := func() any { if alTruthy(bce) { return alCons(nil, alTail(brg)) }; return xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(brg)) }()
 	tblk := alHead(brt)
 	st1 := func() any { if alTruthy(known) { return alTail(brt) }; return xaAirH2lEmitSubtagGuard(xOp, xaAirH2lTvecSubtag(ek), gblk, src, alTail(brt)) }()
 	st2 := func() any { if ((!(constK == nil)) || alTruthy(knownFix)) { return st1 }; return xaAirH2lEmitFixGuard(iOp, tblk, src, st1) }()
 	cr := func() any {
-		if (constK == nil) {
+		if ((constK == nil) && alEq(inb, alSym("var"))) {
+			return xaAirH2lTvecVidxInb(iOp, src, st2)
+		} else if (constK == nil) {
 			return xaAirH2lTvecVidxChk(xOp, iOp, tblk, src, st2)
 		} else if (!alTruthy(inb)) {
 			return xaAirH2lTvecCidxChk(constK, xOp, tblk, src, st2)
@@ -474,6 +483,23 @@ func xaAirH2lTvecVidxChk(xOp any, iOp any, tblk any, src any, st any) any {
 		alTail(c2r),
 	)
 	pr := xaAirH2lFreshVal(st2)
+	return alCons(alHead(brl), alCons(alHead(pr), alTail(pr)))
+}
+
+// Variable fixnum index proven within `[0, count)`: untag it and enter the load block with no comparison. Leaves no
+// block open; returns `(load-blk index-param . st)` like `xa-air-h2l-tvec-vidx-chk`.
+// local
+func xaAirH2lTvecVidxInb(iOp any, src any, st any) any {
+	wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{iOp}, st)
+	sr := xaAirH2lEmitFresh(
+		"i64",
+		"l.sar",
+		[]any{[]any{alSym("var"), alHead(wir)}, []any{alSym("imm-i"), 3}},
+		alTail(wir),
+	)
+	brl := xaAirH2lFreshBlk(alTail(sr))
+	st1 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(brl), []any{alHead(sr)}, src), alTail(brl))
+	pr := xaAirH2lFreshVal(st1)
 	return alCons(alHead(brl), alCons(alHead(pr), alTail(pr)))
 }
 
@@ -568,7 +594,12 @@ func xaAirH2lEmitTvecRefJoin(ek any, rtn any, xOp any, iOp any, known any, const
 		}
 	}()
 	uiOp := alHead(uir)
-	bce := alAnd(inb, func() any { return (!(constK == nil)) })
+	bce := alOr(
+		alAnd(inb, func() any { return (!(constK == nil)) }),
+		func() any {
+			return alEq(inb, alSym("var"))
+		},
+	)
 	st3 := func() any {
 		if alTruthy(bce) {
 			return alTail(uir)

@@ -1329,8 +1329,13 @@ func xaAirH2lBoxI64Idx(idxOp any, st any) any {
 // checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
 // `rt_b_vec_ref` when unreachable).
 func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, knownVecNew any, knownVec any, constK any, dst any, st any) any {
-	inb := alAnd((!(constK == nil)), func() any { return xaAirH2lVsInbP(dst, st) })
-	if (alTruthy(knownVecNew) && alTruthy(inb)) {
+	inb := alAnd(
+		((!(constK == nil)) || (!alTruthy(isI64Idx))),
+		func() any {
+			return xaAirH2lVsInbP(dst, st)
+		},
+	)
+	if (alTruthy(knownVecNew) && alTruthy(inb) && (!(constK == nil))) {
 		return xaAirH2lEmitDst(
 			dst,
 			"val",
@@ -3361,7 +3366,16 @@ func xaAirH2lLowerRtTvecRef(origArgs any, args any, facts any, attrs any, valtbl
 	ck1 := xaAirH2lConstNonnegIdx(a1, nil, c2, 268435454)
 	ck := func() any { if (ck1 == nil) { return xaAirH2lVsNegk(dst, st0) }; return ck1 }()
 	known := func() any { if alEqual(cname, "rt_b_at") { return (!(tvk0 == nil)) }; return xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, xaAirH2lTvecKindStr(tvk)) }()
-	inb := alAnd((!(ck == nil)), func() any { return xaAirH2lVsInbP(dst, st0) })
+	vinb := xaAirH2lVsInbP(dst, st0)
+	inb := func() any {
+		if (!(ck == nil)) {
+			return vinb
+		} else if alTruthy(vinb) {
+			return alSym("var")
+		} else {
+			return nil
+		}
+	}()
 	return xaAirH2lEmitTvecRef(tvk, cname, nth(1, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
 }
 
