@@ -3,7 +3,6 @@
   (max-waivers 0)
   (files
     ("lib/acr_http.aln" 2944)
-    ("lib/acr_quic.aln" 2830)
     ("src/xa_acr_reactor.aln" 6764)
     ("src/xa_air_lower.aln" 15332)
     ("src/xa_comp_mac.aln" 12596)
