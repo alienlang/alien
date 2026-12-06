@@ -2803,6 +2803,10 @@ pub fn xa_be_x64_sys_num(sname: Val) -> Val {
         74
     } else if (sname == "fdatasync") {
         75
+    } else if (sname == "io_uring_setup") {
+        425
+    } else if (sname == "io_uring_enter") {
+        426
     } else if (sname == "ftruncate") {
         77
     } else if (sname == "getcwd") {
