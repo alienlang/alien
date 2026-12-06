@@ -1424,7 +1424,10 @@ export function xaAirRaChkPreciseInsts(minsts: unknown, i: unknown, blkStart: un
       al_bool((!al_truthy(tcallP))) &&
       (al_bool((!al_truthy(cspP))) && al_bool((!((fl & 1n) === 0n))))
     );
-    const callP = (al_bool((!al_truthy(tcallP))) && al_bool((!((fl & 2n) === 0n))));
+    const callP = (
+      al_bool((!al_truthy(tcallP))) &&
+      (al_bool((!al_truthy(cspP))) && al_bool((!((fl & 2n) === 0n))))
+    );
     const clobs0 = al_vec_ref(mi, 3n);
     const clobs = ((al_truthy(callP) || (al_truthy(spP) && (clobs0 === null))) ? allCaller : clobs0);
     const defs = al_vec_ref(mi, 2n);

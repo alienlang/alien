@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -364,22 +364,62 @@ pub fn xa_be_wasm_mem_width(ty: Val) -> Val {
 /// Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes (its width plus any
 /// static memarg offset). An address below 4 KiB, or one whose last byte lies past memory, raises the recoverable
 /// memory-fault error (rt_wasm_oob_trap leaves through the exit tag) instead of an uncatchable wasm trap, so export-c
-/// wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb);
-/// $memlim4k is always far above nb, so the right side cannot wrap.
+/// wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb),
+/// read from a per-width limit global for the common widths; $memlim4k is always far above nb, so the right side
+/// cannot wrap. A failing test branches to the function's shared trap block (xa-be-wasm-oob-br).
 pub fn xa_be_wasm_chk_addr(nb: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let ta = fx.get("ta");
+    let lim = xa_be_wasm_g_lim(nb);
     let __th_1 = acc;
     let __th_2 = xa_obj_wasm_local_tee(ta, __th_1);
     let __th_3 = xa_obj_wasm_i64_const(4096, __th_2);
     let __th_4 = xa_obj_wasm_op(125, __th_3);
-    let __th_5 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_4);
-    let __th_6 = xa_be_wasm_chk_span(nb, __th_5);
-    let __th_7 = xa_obj_wasm_if(64, __th_6);
-    let __th_8 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_7);
-    let __th_9 = xa_obj_wasm_unreachable(__th_8);
-    let __th_10 = xa_obj_wasm_end(__th_9);
-    let __th_11 = xa_obj_wasm_local_get(ta, __th_10);
-    xa_obj_wasm_op(167, __th_11)
+    let __th_5 = xa_be_wasm_chk_limit(nb, lim, __th_4);
+    let __th_6 = xa_be_wasm_oob_br(__th_5);
+    let __th_7 = xa_obj_wasm_local_get(ta, __th_6);
+    xa_obj_wasm_op(167, __th_7)
+}
+
+/// Biased form of xa-be-wasm-chk-addr: the i64 on the stack is already addr - 4096, and the checked i32 it leaves
+/// is that biased value, so the access adds 4096 back through its memarg offset (xa-be-wasm-moff).
+pub fn xa_be_wasm_chk_addr_b(nb: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let ta = fx.get("ta");
+    let __th_1 = acc;
+    let __th_2 = xa_obj_wasm_local_tee(ta, __th_1);
+    let __th_3 = xa_be_wasm_chk_limit(nb, xa_be_wasm_g_lim(nb), __th_2);
+    let __th_4 = xa_be_wasm_oob_br(__th_3);
+    let __th_5 = xa_obj_wasm_local_get(ta, __th_4);
+    xa_obj_wasm_op(167, __th_5)
+}
+
+/// Does a load or store with offset operand off use the biased address form? Only a nonzero immediate offset folds
+/// the -4096 bias into its own constant for free; the access then carries memarg offset 4096.
+pub fn xa_be_wasm_bias_p(off: Val) -> Val {
+    (al_eq(xa_air_v_op_tag(off), sym("imm-i")) && (!(xa_air_v_op_arg1(off) == 0)))
+}
+
+/// Memarg offset of a load or store addressed by xa-be-wasm-addr-b / xa-be-wasm-addrx-b with offset operand off.
+pub fn xa_be_wasm_moff(off: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_bias_p(off))) {
+        4096
+    } else {
+        0
+    }
+}
+
+/// Compare addr - 4096 (on the stack) against the nb-byte access limit, from global lim when present.
+pub fn xa_be_wasm_chk_limit(nb: Val, lim: Val, acc: Val) -> Val {
+    if lim.is_none() {
+        xa_be_wasm_chk_span(nb, xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), acc))
+    } else {
+        xa_obj_wasm_op(86, xa_obj_wasm_global_get(lim, acc))
+    }
+}
+
+/// Branch to the function's shared memory-fault trap block (rt_wasm_oob_trap) when the i32 on the stack is nonzero:
+/// a `(tbr)` placeholder that xa-obj-wasm-pp-body turns into `br_if` once the body's nesting depth is known.
+pub fn xa_be_wasm_oob_br(acc: Val) -> Val {
+    cons(vec![sym("tbr")], acc)
 }
 
 /// Finish the bounds compare of xa-be-wasm-chk-addr ($memlim4k is on the stack above addr - 4096): a one-byte access
@@ -406,10 +446,7 @@ pub fn xa_be_wasm_chk_range(n: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let __th_6 = xa_obj_wasm_op(124, __th_5);
     let __th_7 = xa_obj_wasm_global_get(xa_be_wasm_g_memlim(), __th_6);
     let __th_8 = xa_obj_wasm_op(86, __th_7);
-    let __th_9 = xa_obj_wasm_if(64, __th_8);
-    let __th_10 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_oob_trap", mc), __th_9);
-    let __th_11 = xa_obj_wasm_unreachable(__th_10);
-    xa_obj_wasm_end(__th_11)
+    xa_be_wasm_oob_br(__th_8)
 }
 
 /// Push the i32 address base + off (both operands, off typically immediate), checked for an nb-byte access.
@@ -426,6 +463,39 @@ pub fn xa_be_wasm_addr(base: Val, off: Val, nb: Val, fx: Val, mc: Val, acc: Val)
     cons(xa_be_wasm_chk_addr(nb, fx, tail(r1), head(r1)), tail(r1))
 }
 
+/// Load/store addressing: like xa-be-wasm-addr, but a nonzero immediate offset k is pushed as k - 4096 and checked
+/// biased (xa-be-wasm-chk-addr-b), saving the separate bias subtraction; pair with memarg offset xa-be-wasm-moff.
+pub fn xa_be_wasm_addr_b(base: Val, off: Val, nb: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_bias_p(off))) {
+        let r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc);
+        cons(
+            xa_be_wasm_chk_addr_b(nb, fx, tail(r0), cons(124, xa_obj_wasm_i64_const((xa_air_v_op_arg1(off) - 4096), head(r0)))),
+            tail(r0)
+        )
+    } else {
+        xa_be_wasm_addr(base, off, nb, fx, mc, acc)
+    }
+}
+
+/// Indexed form of xa-be-wasm-addr-b: base + idx*scale + off (a zero immediate offset adds nothing).
+pub fn xa_be_wasm_addrx_b(base: Val, idx: Val, scale: Val, off: Val, nb: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc);
+    let r1 = xa_be_wasm_op(idx, 126, None, fx, tail(r0), head(r0));
+    let r2 = xa_be_wasm_op(scale, 126, None, fx, tail(r1), head(r1));
+    let a2 = cons(124, cons(126, head(r2)));
+    if al_truthy(&(xa_be_wasm_bias_p(off))) {
+        cons(
+            xa_be_wasm_chk_addr_b(nb, fx, tail(r2), cons(124, xa_obj_wasm_i64_const((xa_air_v_op_arg1(off) - 4096), a2))),
+            tail(r2)
+        )
+    } else if al_eq(xa_air_v_op_tag(off), sym("imm-i")) {
+        cons(xa_be_wasm_chk_addr(nb, fx, tail(r2), a2), tail(r2))
+    } else {
+        let r3 = xa_be_wasm_op(off, 126, None, fx, tail(r2), a2);
+        cons(xa_be_wasm_chk_addr(nb, fx, tail(r3), cons(124, head(r3))), tail(r3))
+    }
+}
+
 /// Push the i32 address base + idx*scale + off, checked for an nb-byte access.
 pub fn xa_be_wasm_addrx(base: Val, idx: Val, scale: Val, off: Val, nb: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc);
@@ -438,46 +508,56 @@ pub fn xa_be_wasm_addrx(base: Val, idx: Val, scale: Val, off: Val, nb: Val, fx: 
 
 /// Emit a typed load from the i32 address on the stack, leaving the value in its natural valtype.
 pub fn xa_be_wasm_load_ty(ty: Val, acc: Val) -> Val {
+    xa_be_wasm_load_ty_o(ty, 0, acc)
+}
+
+/// xa-be-wasm-load-ty with static memarg offset mo.
+pub fn xa_be_wasm_load_ty_o(ty: Val, mo: Val, acc: Val) -> Val {
     if (ty == "f64") {
-        xa_obj_wasm_mem(43, 3, 0, acc)
+        xa_obj_wasm_mem(43, 3, mo, acc)
     } else if (ty == "f32") {
-        xa_obj_wasm_mem(42, 2, 0, acc)
+        xa_obj_wasm_mem(42, 2, mo, acc)
     } else if (ty == "i32") {
-        xa_obj_wasm_mem(52, 2, 0, acc)
+        xa_obj_wasm_mem(52, 2, mo, acc)
     } else if (ty == "i16") {
-        xa_obj_wasm_mem(50, 1, 0, acc)
+        xa_obj_wasm_mem(50, 1, mo, acc)
     } else if (ty == "i8") {
-        xa_obj_wasm_mem(48, 0, 0, acc)
+        xa_obj_wasm_mem(48, 0, mo, acc)
     } else if (ty == "b1") {
         let __th_1 = acc;
-        let __th_2 = xa_obj_wasm_mem(45, 0, 0, __th_1);
+        let __th_2 = xa_obj_wasm_mem(45, 0, mo, __th_1);
         let __th_3 = xa_obj_wasm_i32_const(0, __th_2);
         xa_obj_wasm_op(71, __th_3)
     } else if (ty == "vec") {
-        xa_obj_wasm_uleb(0, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(0, cons(253, acc))))
+        xa_obj_wasm_uleb(mo, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(0, cons(253, acc))))
     } else {
-        xa_obj_wasm_mem(41, 3, 0, acc)
+        xa_obj_wasm_mem(41, 3, mo, acc)
     }
 }
 
 /// Emit a typed store of (i32 address, value) on the stack.
 pub fn xa_be_wasm_store_ty(ty: Val, acc: Val) -> Val {
+    xa_be_wasm_store_ty_o(ty, 0, acc)
+}
+
+/// xa-be-wasm-store-ty with static memarg offset mo.
+pub fn xa_be_wasm_store_ty_o(ty: Val, mo: Val, acc: Val) -> Val {
     if (ty == "f64") {
-        xa_obj_wasm_mem(57, 3, 0, acc)
+        xa_obj_wasm_mem(57, 3, mo, acc)
     } else if (ty == "f32") {
-        xa_obj_wasm_mem(56, 2, 0, acc)
+        xa_obj_wasm_mem(56, 2, mo, acc)
     } else if (ty == "i32") {
-        xa_obj_wasm_mem(62, 2, 0, acc)
+        xa_obj_wasm_mem(62, 2, mo, acc)
     } else if (ty == "i16") {
-        xa_obj_wasm_mem(61, 1, 0, acc)
+        xa_obj_wasm_mem(61, 1, mo, acc)
     } else if (ty == "i8") {
-        xa_obj_wasm_mem(60, 0, 0, acc)
+        xa_obj_wasm_mem(60, 0, mo, acc)
     } else if (ty == "b1") {
-        xa_obj_wasm_mem(58, 0, 0, acc)
+        xa_obj_wasm_mem(58, 0, mo, acc)
     } else if (ty == "vec") {
-        xa_obj_wasm_uleb(0, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(11, cons(253, acc))))
+        xa_obj_wasm_uleb(mo, xa_obj_wasm_uleb(4, xa_obj_wasm_uleb(11, cons(253, acc))))
     } else {
-        xa_obj_wasm_mem(55, 3, 0, acc)
+        xa_obj_wasm_mem(55, 3, mo, acc)
     }
 }
 
@@ -736,7 +816,7 @@ pub fn xa_be_wasm_emit_call_core(nm: Val, cargs: Val, fx: Val, mc: Val, acc: Val
 pub fn xa_be_wasm_emit_call(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
     let nm = xa_air_v_callee_name(args);
-    let sp = xa_be_wasm_safepoint_p(ins);
+    let sp = xa_be_wasm_safepoint_p(ins, mc.get("nogc"));
     let xs = (if al_truthy(&(sp)) { xa_be_wasm_across(bi, ii, fx) } else { None });
     let a0 = xa_be_wasm_spill(xs, fx, acc);
     let cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, a0);
@@ -1280,9 +1360,10 @@ pub fn xa_be_wasm_emit_load(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let rest = (if ty.is_none() { args } else { tail(args) });
     let d = head(xa_air_inst_dsts(ins));
     let mty = (if ty.is_none() { xa_be_wasm_tyname(xa_air_v_dst_type(d)) } else { ty });
-    let r = xa_be_wasm_addr(nth(0, rest), (if pairp(tail(rest)) { nth(1, rest) } else { vec![sym("imm-i"), 0] }), xa_be_wasm_mem_width(mty), fx, mc, acc);
+    let off = (if pairp(tail(rest)) { nth(1, rest) } else { vec![sym("imm-i"), 0] });
+    let r = xa_be_wasm_addr_b(nth(0, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc);
     cons(
-        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
+        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))),
         tail(r)
     )
 }
@@ -1294,9 +1375,9 @@ pub fn xa_be_wasm_emit_store(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let rest = (if ty.is_none() { args } else { tail(args) });
     let vop = nth(2, rest);
     let mty = (if ty.is_none() { xa_be_wasm_opty(vop, fx) } else { ty });
-    let r0 = xa_be_wasm_addr(nth(0, rest), nth(1, rest), xa_be_wasm_mem_width(mty), fx, mc, acc);
+    let r0 = xa_be_wasm_addr_b(nth(0, rest), nth(1, rest), xa_be_wasm_mem_width(mty), fx, mc, acc);
     let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
-    cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
+    cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(nth(1, rest)), head(r1)), tail(r1))
 }
 
 /// Lower l.loadx: (type T) base idx scale off.
@@ -1307,9 +1388,9 @@ pub fn xa_be_wasm_emit_loadx(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let d = head(xa_air_inst_dsts(ins));
     let mty = (if ty.is_none() { xa_be_wasm_tyname(xa_air_v_dst_type(d)) } else { ty });
     let off = (if (xa_list_len(rest) >= 4) { nth(3, rest) } else { vec![sym("imm-i"), 0] });
-    let r = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc);
+    let r = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc);
     cons(
-        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty(mty, head(r))),
+        xa_be_wasm_set(xa_air_v_dst_name(d), xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))),
         tail(r)
     )
 }
@@ -1323,9 +1404,9 @@ pub fn xa_be_wasm_emit_storex(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let vop = nth(al_wrap((n - 1)), rest);
     let off = (if (n >= 5) { nth(3, rest) } else { vec![sym("imm-i"), 0] });
     let mty = (if ty.is_none() { xa_be_wasm_opty(vop, fx) } else { ty });
-    let r0 = xa_be_wasm_addrx(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc);
+    let r0 = xa_be_wasm_addrx_b(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc);
     let r1 = xa_be_wasm_op(vop, xa_be_wasm_mem_vt(mty), None, fx, tail(r0), head(r0));
-    cons(xa_be_wasm_store_ty(mty, head(r1)), tail(r1))
+    cons(xa_be_wasm_store_ty_o(mty, xa_be_wasm_moff(off), head(r1)), tail(r1))
 }
 
 /// Lower l.store.wb obj off v: plain store followed by the rt_rem_slot generational/arena barrier.
@@ -1407,7 +1488,7 @@ pub fn xa_be_wasm_emit_mem_bulk(ins: Val, copy_p: Val, fx: Val, mc: Val, acc: Va
         lget(tc),
         gget(xa_be_wasm_g_memlim()),
         op(86),
-        trap_if("rt_wasm_oob_trap", mc)
+        xa_be_wasm_oob_br()
     );
     let r1 = xa_be_wasm_op(nth(0, args), 126, None, fx, tail(r0), a0);
     let a1 = xa_be_wasm_chk_range(tc, fx, tail(r1), xa_be_wasm_chk_addr(1, fx, tail(r1), head(r1)));
@@ -2362,6 +2443,19 @@ pub fn xa_be_wasm_edge_pop(rparams: Val, fx: Val, acc: Val) -> Val {
     }
 }
 
+/// Can a conditional edge be a single `br_if` (a forward edge with no block arguments to copy)?
+pub fn xa_be_wasm_brif_p(bref: Val, bi: Val, fx: Val) -> Val {
+    (xa_air_v_op_arg2(bref).is_none() && (fx.get("bidx").get(xa_air_v_op_arg1(bref)) > bi))
+}
+
+/// Emit `br_if` to the structured label of a forward no-argument edge (condition i32 on the stack, d extra labels).
+pub fn xa_be_wasm_brif(bref: Val, bi: Val, d: Val, fx: Val, acc: Val) -> Val {
+    xa_obj_wasm_br_if(
+        al_wrap((al_wrap((al_wrap((fx.get("bidx").get(xa_air_v_op_arg1(bref)) - bi)) - 1)) + d)),
+        acc
+    )
+}
+
 /// Is a block ref a no-argument fallthrough to the next block?
 pub fn xa_be_wasm_fall_p(bref: Val, bi: Val, fx: Val) -> Val {
     (
@@ -2511,7 +2605,15 @@ pub fn xa_be_wasm_lower_term(tm: Val, bi: Val, d: Val, fx: Val, mc: Val, acc: Va
         let r0 = xa_be_wasm_op(nth(0, args), 127, None, fx, mc, acc);
         let bt = nth(1, args);
         let bf = nth(2, args);
-        if ((d == 0) && al_truthy(&(xa_be_wasm_fall_p(bf, bi, fx)))) {
+        if ((d == 0) &&
+            al_truthy(&(xa_be_wasm_fall_p(bt, bi, fx))) &&
+            al_truthy(&(xa_be_wasm_brif_p(bf, bi, fx)))) {
+            cons(xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))), tail(r0))
+        } else if al_truthy(&(xa_be_wasm_brif_p(bt, bi, fx))) {
+            xa_be_wasm_edge(bf, bi, d, fx, tail(r0), xa_be_wasm_brif(bt, bi, d, fx, head(r0)))
+        } else if al_truthy(&(xa_be_wasm_brif_p(bf, bi, fx))) {
+            xa_be_wasm_edge(bt, bi, d, fx, tail(r0), xa_be_wasm_brif(bf, bi, d, fx, cons(69, head(r0))))
+        } else if ((d == 0) && al_truthy(&(xa_be_wasm_fall_p(bf, bi, fx)))) {
             let r1 = xa_be_wasm_edge(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
             cons(xa_obj_wasm_end(head(r1)), tail(r1))
         } else if ((d == 0) && al_truthy(&(xa_be_wasm_fall_p(bt, bi, fx)))) {
@@ -3010,7 +3112,7 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let cfg = xa_be_wasm_cfg_info(blks, valtbl);
     let infos = nth(2, cfg);
     let livein = xa_be_wasm_live_fix(infos, HashMap::new(), nb);
-    let across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, valtbl, HashMap::new());
+    let across = xa_be_wasm_across_all(blks, infos, livein, 0, nb, valtbl, mc.get("nogc"), HashMap::new());
     let sl = xa_be_wasm_assign_slots(map_keys(across), across, HashMap::new(), 0);
     let k = tail(sl);
     let scan = xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, HashMap::new(), None, None);

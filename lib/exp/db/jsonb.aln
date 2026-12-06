@@ -191,10 +191,7 @@
            ((fx= tag 3)
             (if (fx> (fx+ off 9) lim)
               (res/Err (dbt/DbErrCorruptCkpt "ajnb: truncated i64"))
-              (let ((hi (bytes-u32-at s (fx+ off 5))))
-                (if (and (fx> hi 268435455) (fx< hi 4026531840))
-                  (res/Err (dbt/DbErrCorruptCkpt "ajnb: i64 out of 61-bit range"))
-                  (res/Ok (fx+ off 9))))))
+              (res/Ok (fx+ off 9))))
            ((fx= tag 4)
             (cond
               ((fx> (fx+ off 9) lim)
@@ -331,6 +328,47 @@
            ((sb5 !strbuf) (push-all-strs sb4 elems)))
       (strbuf-to-str sb5)))
 
+  ;; Split xs alternately into two halves (order inside each half is irrelevant: entries carry their position).
+  (def- split-kvs ((xs (list (pair i64 (pair str str)))) (a (list (pair i64 (pair str str))))
+                   (b (list (pair i64 (pair str str))))) -> (pair (list (pair i64 (pair str str))) (list (pair i64 (pair str str))))
+    (if (null xs) (cons a b) (split-kvs (cdr xs) b (cons (car xs) a))))
+
+  ;; True when positioned entry x sorts before y: by key bytes, then by input position.
+  (def- kv-before-p ((x (pair i64 (pair str str))) (y (pair i64 (pair str str)))) -> bool
+    (let* ((kx (car (cdr x)))
+           (ky (car (cdr y)))
+           (c (str-cmp-loop kx 0 (len kx) ky 0 (len ky))))
+      (or (fx< c 0) (and (fx= c 0) (fx< (car x) (car y))))))
+
+  ;; Merge two sorted positioned lists into acc (reversed).
+  (def- merge-kvs ((xs (list (pair i64 (pair str str)))) (ys (list (pair i64 (pair str str))))
+                   (acc (list (pair i64 (pair str str))))) -> (list (pair i64 (pair str str)))
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((kv-before-p (car xs) (car ys)) (merge-kvs (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-kvs xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; O(n log n) merge sort of positioned entries by (key, position).
+  (def- msort-kvs ((xs (list (pair i64 (pair str str))))) -> (list (pair i64 (pair str str)))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((pr (split-kvs xs nil nil)))
+        (merge-kvs (msort-kvs (car pr)) (msort-kvs (cdr pr)) nil))))
+
+  ;; Tag each (key . val) with its input position.
+  (def- number-kvs ((xs (list (pair str str))) (i i64) (acc (list (pair i64 (pair str str)))))
+      -> (list (pair i64 (pair str str)))
+    (if (null xs) acc (number-kvs (cdr xs) (fx+ i 1) (cons (cons i (car xs)) acc))))
+
+  ;; Keep the last entry of every run of equal keys in a (key, position)-sorted list (last duplicate wins).
+  (def- dedup-last-kvs ((xs (list (pair i64 (pair str str)))) (acc (list (pair str str)))) -> (list (pair str str))
+    (cond
+      ((null xs) (reverse acc))
+      ((and (not (null (cdr xs))) (equal (car (cdr (car xs))) (car (cdr (car (cdr xs))))))
+       (dedup-last-kvs (cdr xs) acc))
+      (t (dedup-last-kvs (cdr xs) (cons (cdr (car xs)) acc)))))
+
   ;; Insert (key . val-node) into a key-sorted list, replacing duplicate keys (last wins).
   (def- insert-kv-sorted ((k str) (v str) (xs (list (pair str str)))) -> (list (pair str str))
     (if (null xs)
@@ -342,12 +380,16 @@
           ((fx= c 0) (cons (cons k v) (cdr xs)))
           (t (cons h (insert-kv-sorted k v (cdr xs))))))))
 
-  ;; Sort (key . val-node) pairs by ascending UTF-8 key order (deduplicating last-wins).
-  (def- sort-kvs ((xs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null xs)
-      acc
-      (let ((h (car xs)))
-        (sort-kvs (cdr xs) (insert-kv-sorted (car h) (cdr h) acc)))))
+  ;; Insertion sort with last-wins replacement (cheapest for the common few-key object).
+  (def- isort-kvs ((xs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null xs) acc (isort-kvs (cdr xs) (insert-kv-sorted (car (car xs)) (cdr (car xs)) acc))))
+
+  ;; Sort (key . val-node) pairs by ascending UTF-8 key order (deduplicating last-wins): insertion sort up to
+  ;; 16 keys, O(n log n) merge sort beyond, so a wide object (or a jsonb-set on one) is never quadratic.
+  (def- sort-kvs ((xs (list (pair str str)))) -> (list (pair str str))
+    (if (fx<= (len xs) 16)
+      (isort-kvs xs nil)
+      (dedup-last-kvs (msort-kvs (number-kvs xs 0 nil)) nil)))
 
   ;; Sum byte lengths of encoded keys (4 + key_len each) and values.
   (def- sum-kv-lens ((kvs (list (pair str str))) (kacc i64) (vacc i64)) -> (pair i64 i64)
@@ -380,7 +422,7 @@
 
   ;; Encode an unsorted list of (key . encoded-val) pairs into a sorted-key AJNB object node.
   (def- enc-object ((raw-kvs (list (pair str str)))) -> str
-    (let* ((kvs (sort-kvs raw-kvs nil))
+    (let* ((kvs (sort-kvs raw-kvs))
            (cnt (len kvs))
            (hdr-len (fx+ 9 (fxshl cnt 3)))
            (lpr (sum-kv-lens kvs 0 0))
@@ -449,7 +491,9 @@
            (fxor 128 (fxand (fxshr cp 6) 63)))
          (fxor 128 (fxand cp 63))))))
 
-  ;; Scan raw JSON string starting after opening quote; fast path when no backslash escapes.
+  ;; Scan raw JSON string starting after opening quote; fast path when no backslash escapes. Returns the
+  ;; closing quote index of an all-ASCII body, -3 - index when the body holds bytes >= 0x80 (the caller must
+  ;; UTF-8 validate it), -1 when unterminated, or -2 at a backslash or control byte.
   (def- scan-str-fast ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       -1
@@ -457,7 +501,18 @@
         (cond
           ((fx= b 34) i)
           ((or (fx= b 92) (fx< b 32)) -2)
+          ((fx>= b 128) (let ((r (scan-str-raw s (fx+ i 1) n))) (if (fx>= r 0) (fx- -3 r) r)))
           (t (scan-str-fast s (fx+ i 1) n))))))
+
+  ;; Continue scan-str-fast past a non-ASCII byte: closing quote index, -1 unterminated, -2 escape/control.
+  (def- scan-str-raw ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) i)
+          ((or (fx= b 92) (fx< b 32)) -2)
+          (t (scan-str-raw s (fx+ i 1) n))))))
 
   ;; Parse JSON string with escapes starting at i (inside quotes); returns Ok(str . next-pos).
   (def- parse-str-esc ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) dbt/DbErr)
@@ -505,13 +560,25 @@
           (t (res/Err (dbt/DbErrSql "jsonb: unknown escape")))))))
 
   ;; Parse a JSON string starting at opening quote index i; returns Ok(unescaped . next-pos).
+  ;; Rejects invalid UTF-8 (raw or via escapes) so every parsed document passes jsonb-from-u8-vec validation.
   (def- parse-json-str ((s str) (i i64) (n i64)) -> (res/Result (pair str i64) dbt/DbErr)
     (let* ((st (fx+ i 1))
            (en (scan-str-fast s st n)))
       (cond
         ((fx>= en 0) (res/Ok (cons (sub s st en) (fx+ en 1))))
+        ((fx<= en -3)
+         (let ((en2 (fx- -3 en)))
+           (if (valid-utf8? s st en2)
+             (res/Ok (cons (sub s st en2) (fx+ en2 1)))
+             (res/Err (dbt/DbErrSql "jsonb: invalid UTF-8 in string")))))
         ((fx= en -1) (res/Err (dbt/DbErrSql "jsonb: unterminated string")))
-        (t (parse-str-esc s st n (strbuf-new 32))))))
+        (t
+         (match (parse-str-esc s st n (strbuf-new 32))
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (if (valid-utf8? (car pr) 0 (len (car pr)))
+              (res/Ok pr)
+              (res/Err (dbt/DbErrSql "jsonb: invalid UTF-8 in string")))))))))
 
   ;; True when byte b is an ASCII decimal digit ('0'..'9').
   (def- ascii-digit? ((b i64)) -> bool
@@ -563,7 +630,27 @@
       acc
       (parse-i64-digits s (fx+ i 1) en (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
-  ;; Parse a JSON number starting at i; returns Ok(encoded-node . next-pos).
+  ;; Encode an integer token too long for the fixnum fast path as an exact Tag 3 node when it fits a signed
+  ;; 64-bit integer (18-19 digit ids), or "" when it does not (the caller then falls back to the nearest f64).
+  ;; The value may be a BigInt, so it only ever reaches builtins, never an i64-typed parameter.
+  (def- wide-int-node ((tok str)) -> str
+    (let ((v (int tok)))
+      (if (and (>= v (int "-9223372036854775808")) (<= v (int "9223372036854775807")))
+        (let* (((sb0 !strbuf) (strbuf-new 9))
+               ((sb1 !strbuf) (strbuf-push-byte! sb0 (TAG-I64)))
+               ((sb2 !strbuf) (strbuf-push-u64! sb1 v)))
+          (strbuf-to-str sb2))
+        "")))
+
+  ;; Parse a JSON finite f64 token into a Tag 4 node.
+  (def- f64-num-node ((tok str) (en i64)) -> (res/Result (pair str i64) dbt/DbErr)
+    (let ((fv (f64 tok)))
+      (if (dbt/db-f64-finite-p fv)
+        (res/Ok (cons (enc-f64 fv) en))
+        (res/Err (dbt/DbErrSql "jsonb: non-finite number")))))
+
+  ;; Parse a JSON number starting at i; returns Ok(encoded-node . next-pos). Integers keep their exact value
+  ;; over the whole signed 64-bit range; only fractions, exponents and wider integers become f64.
   (def- parse-json-num ((s str) (i i64) (n i64)) -> (res/Result (pair str i64) dbt/DbErr)
     (match (scan-num-strict s i n)
       ((res/Err e) (res/Err e))
@@ -571,15 +658,16 @@
        (let* ((en (car pr))
               (is-flt? (cdr pr))
               (tok (sub s i en)))
-         (if (or is-flt? (fx> (fx- en i) 17))
-           (let ((fv (f64 tok)))
-             (if (dbt/db-f64-finite-p fv)
-               (res/Ok (cons (enc-f64 fv) en))
-               (res/Err (dbt/DbErrSql "jsonb: non-finite number"))))
-           (let* ((neg? (fx= (byte s i) 45))
-                  (dstart (if neg? (fx+ i 1) i))
-                  (mag (parse-i64-digits s dstart en 0)))
-             (res/Ok (cons (enc-i64 (if neg? (fx- 0 mag) mag)) en))))))))
+         (cond
+           (is-flt? (f64-num-node tok en))
+           ((fx> (fx- en i) 17)
+            (let ((wide (wide-int-node tok)))
+              (if (fx> (len wide) 0) (res/Ok (cons wide en)) (f64-num-node tok en))))
+           (t
+            (let* ((neg? (fx= (byte s i) 45))
+                   (dstart (if neg? (fx+ i 1) i))
+                   (mag (parse-i64-digits s dstart en 0)))
+              (res/Ok (cons (enc-i64 (if neg? (fx- 0 mag) mag)) en)))))))))
 
   ;; Parse JSON array elements after '[' at index i.
   (def- parse-json-arr ((s str) (i i64) (n i64) (depth i64) (acc (list str)))
@@ -796,31 +884,34 @@
           -1
           (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2))))))))
 
-  ;; Advance past leading ASCII '0' bytes in s[i..n).
-  (def- skip-leading-zeros ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 48))
-      (skip-leading-zeros s (fx+ i 1) n)
-      i))
-
-  ;; Accumulate decimal digits in s[i..n), rejecting non-digits or values > 2147483647.
-  (def- parse-idx-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
-            (if (fx> nxt 2147483647) -1 (parse-idx-digits s (fx+ i 1) n nxt)))
-          -1))))
-
-  ;; Parse non-negative 31-bit decimal integer string (returns -1 if invalid or > 2147483647).
+  ;; Parse decimal digits s[i..n) (returns -1 if empty or any byte is not a digit).
   (def- parse-idx-str ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx= n 0)
-      -1
-      (let ((j (skip-leading-zeros s i n)))
-        (cond
-          ((fx>= j n) acc)
-          ((fx> (fx- n j) 10) -1)
-          (t (parse-idx-digits s j n acc))))))
+    (cond
+      ((fx>= i n) acc)
+      (t
+       (let ((b (byte s i)))
+         (if (and (fx>= b 48) (fx<= b 57))
+           (parse-idx-str s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+           -1)))))
+
+  ;; Index of the first byte of s[i..n) that is not '0' (n when all are zeros).
+  (def- skip-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) n) i))
+
+  ;; Parse a PostgreSQL path subscript ("3", "007", "-1" counts from the end); nil when it is not an integer
+  ;; or has more than 10 significant digits (no u32-counted array has such an element, and fx* would wrap).
+  (def- parse-path-idx ((seg str)) -> (? i64)
+    (let* ((n (len seg))
+           (neg? (and (fx> n 0) (fx= (byte seg 0) 45)))
+           (st (if neg? 1 0))
+           (sig (skip-zeros seg st n)))
+      (if (or (fx>= st n) (fx> (fx- n sig) 10))
+        nil
+        (let ((v (parse-idx-str seg st n 0)))
+          (cond
+            ((fx< v 0) nil)
+            (neg? (fx- 0 v))
+            (t v))))))
 
   ;; Walk a path list of keys/indices from node offset off; returns target offset or -1.
   (def- walk-path ((s str) (off i64) (path (list str))) -> i64
@@ -829,8 +920,8 @@
       ((fx= (byte s off) 7)
        (walk-path s (node-obj-get s off (car path)) (cdr path)))
       ((fx= (byte s off) 6)
-       (let ((idx (parse-idx-str (car path) 0 (len (car path)) 0)))
-         (if (fx< idx 0) -1 (walk-path s (node-arr-get s off idx) (cdr path)))))
+       (let ((idx (parse-path-idx (car path))))
+         (if (null idx) -1 (walk-path s (node-arr-get s off idx) (cdr path)))))
       (t -1)))
 
   ;; Extract a sub-node at offset off as a standalone Jsonb.
@@ -949,13 +1040,23 @@
           (arr-contains-loop hs hoff hcnt ns noff (fx+ ni 1) ncnt)
           nil))))
 
-  ;; Exact numeric equality between a 64-bit integer i and IEEE 754 f64 f.
-  ;; Avoids f64 rounding collisions for |i| >= 2^53 (e.g. 2^53+1 != 2^53.0, 10^16 == 1e16).
-  (def- i64-eq-f64? ((i i64) (f f64)) -> bool
-    (if (or (f64< f -1152921504606846976.0) (not (f64< f 1152921504606846976.0)))
-      nil
-      (let ((fi (f64->int f)))
-        (and (f64= (f64 fi) f) (fx= fi i)))))
+  ;; True when f64 f is integral and inside the signed 64-bit range [-2^63, 2^63).
+  (def- f64-i64-integral? ((f f64)) -> bool
+    (and (not (f64< f -9223372036854775808.0))
+         (f64< f 9223372036854775808.0)
+         (f64= (f64 (f64->int f)) f)))
+
+  ;; 8-byte little-endian two's complement encoding of an integral f64 accepted by f64-i64-integral?. The
+  ;; integer may be a BigInt (|f| >= 2^60), so it goes straight to the builtin, never via an i64 parameter.
+  (def- int-f64-bytes ((f f64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 8))
+           ((sb1 !strbuf) (strbuf-push-u64! sb0 (f64->int f))))
+      (strbuf-to-str sb1)))
+
+  ;; Exact numeric equality between the Tag 3 integer node at s[off] and IEEE 754 f64 f over the whole i64
+  ;; range (2^53+1 != 2^53.0, 10^16 == 1e16, 2^62 == 2^62.0), compared on the canonical 8-byte encoding.
+  (def- i64-at-eq-f64? ((s str) (off i64) (f f64)) -> bool
+    (and (f64-i64-integral? f) (string-eq-at s (fx+ off 1) (int-f64-bytes f))))
 
   ;; Recursive structural containment check (@>) directly over AJNB binary payloads.
   (def- node-contains? ((hs str) (hoff i64) (ns str) (noff i64)) -> bool
@@ -970,19 +1071,28 @@
            (and (fx= hl nl) (fx= (str-cmp-loop hs (fx+ hoff 5) (fx+ (fx+ hoff 5) hl)
                                    ns (fx+ noff 5) (fx+ (fx+ noff 5) nl)) 0))))
         ((and (fx= ht 3) (fx= nt 3))
-         (fx= (bytes-i64-at hs (fx+ hoff 1)) (bytes-i64-at ns (fx+ noff 1))))
+         (let ((a (bytes-i64-at hs (fx+ hoff 1)))
+               (b (bytes-i64-at ns (fx+ noff 1))))
+           (if (and (fixnump a) (fixnump b))
+             (fx= a b)
+             (fx= (str-cmp-loop hs (fx+ hoff 1) (fx+ hoff 9) ns (fx+ noff 1) (fx+ noff 9)) 0))))
         ((and (fx= ht 4) (fx= nt 4))
          (f64= (bytes-f64-at hs (fx+ hoff 1)) (bytes-f64-at ns (fx+ noff 1))))
         ((and (fx= ht 3) (fx= nt 4))
-         (i64-eq-f64? (bytes-i64-at hs (fx+ hoff 1)) (bytes-f64-at ns (fx+ noff 1))))
+         (i64-at-eq-f64? hs hoff (bytes-f64-at ns (fx+ noff 1))))
         ((and (fx= ht 4) (fx= nt 3))
-         (i64-eq-f64? (bytes-i64-at ns (fx+ noff 1)) (bytes-f64-at hs (fx+ hoff 1))))
+         (i64-at-eq-f64? ns noff (bytes-f64-at hs (fx+ hoff 1))))
         ((fx= ht nt) (or (fx= ht 0) (fx= ht 1) (fx= ht 2)))
         (t nil))))
 
-  ;; PostgreSQL `@>` operator: true when haystack structurally contains needle.
+  ;; PostgreSQL `@>` operator: true when haystack structurally contains needle. As in PostgreSQL, a top-level
+  ;; array also contains a top-level scalar equal to one of its elements ('["a", "b"]' @> '"a"').
   (def jsonb-contains? ((haystack Jsonb) (needle Jsonb)) -> bool
-    (node-contains? (jsonb-raw haystack) (AJNB-ROOT) (jsonb-raw needle) (AJNB-ROOT)))
+    (let ((hs (jsonb-raw haystack))
+          (ns (jsonb-raw needle)))
+      (if (and (fx= (byte hs (AJNB-ROOT)) 6) (fx< (byte ns (AJNB-ROOT)) 6))
+        (arr-any-contains? hs (AJNB-ROOT) 0 (bytes-u32-at hs (fx+ (AJNB-ROOT) 5)) ns (AJNB-ROOT))
+        (node-contains? hs (AJNB-ROOT) ns (AJNB-ROOT)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Immutable Path Update (jsonb-set) & Key Deletion (jsonb-delete-key)
@@ -1035,18 +1145,23 @@
           ((fx= tag 7)
            (let* ((cnt (bytes-u32-at s (fx+ off 5)))
                   (kvs (obj-extract-kvs s off 0 cnt nil)))
-             (if (null rest)
-               (res/Ok (enc-object (append kvs (list (cons seg new-node)))))
-               (let ((voff (node-obj-get s off seg)))
-                 (if (fx< voff 0)
-                   (res/Err (dbt/DbErrNotFound (cat "jsonb-set: missing key " seg)))
-                   (match (node-set-path s voff rest new-node)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok sub-node)
-                      (res/Ok (enc-object (append kvs (list (cons seg sub-node))))))))))))
+             (cond
+               ;; A new key must be valid UTF-8 like a parsed one, or the result fails jsonb-from-u8-vec.
+               ((and (null rest) (not (valid-utf8? seg 0 (len seg))))
+                (res/Err (dbt/DbErrSql "jsonb-set: invalid UTF-8 in object key")))
+               ((null rest) (res/Ok (enc-object (append kvs (list (cons seg new-node))))))
+               (t
+                (let ((voff (node-obj-get s off seg)))
+                  (if (fx< voff 0)
+                    (res/Err (dbt/DbErrNotFound (cat "jsonb-set: missing key " seg)))
+                    (match (node-set-path s voff rest new-node)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok sub-node)
+                       (res/Ok (enc-object (append kvs (list (cons seg sub-node)))))))))))))
           ((fx= tag 6)
            (let* ((cnt (bytes-u32-at s (fx+ off 5)))
-                  (idx (parse-idx-str seg 0 (len seg) 0)))
+                  (pidx (parse-path-idx seg))
+                  (idx (cond ((null pidx) -1) ((fx< pidx 0) (fx+ cnt pidx)) (t pidx))))
              (if (or (fx< idx 0) (fx>= idx cnt))
                (res/Err (dbt/DbErrRange (cat "jsonb-set: index out of bounds " seg)))
                (let ((eoff (node-arr-get s off idx))
@@ -1057,13 +1172,34 @@
                     (res/Ok (enc-array (list-replace-at elems idx sub-node)))))))))
           (t (res/Err (dbt/DbErrSql "jsonb-set: cannot descend into scalar")))))))
 
-  ;; Immutably set path in j to new-val, returning a new Jsonb.
+  ;; Deepest nesting level below the node at off (0 for scalars and empty containers).
+  (def- node-depth ((s str) (off i64)) -> i64
+    (let ((tag (byte s off)))
+      (if (or (fx= tag 6) (fx= tag 7))
+        (child-depth-loop s off (fx= tag 7) 0 (bytes-u32-at s (fx+ off 5)) 0)
+        0)))
+
+  ;; 1 + the deepest child of the container at off over children i..cnt-1 (acc is the running maximum).
+  (def- child-depth-loop ((s str) (off i64) (obj? bool) (i i64) (cnt i64) (acc i64)) -> i64
+    (if (fx>= i cnt)
+      acc
+      (let* ((rel (if obj?
+                    (bytes-u32-at s (fx+ (fx+ (fx+ off 9) (fxshl i 3)) 4))
+                    (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2)))))
+             (d (fx+ 1 (node-depth s (fx+ off rel)))))
+        (child-depth-loop s off obj? (fx+ i 1) cnt (if (fx> d acc) d acc)))))
+
+  ;; Immutably set path in j to new-val, returning a new Jsonb. Fails closed when the result would nest
+  ;; deeper than the 128 levels jsonb-parse and jsonb-from-u8-vec accept, or when a new object key is not
+  ;; valid UTF-8 (either way it could never be reloaded).
   (def jsonb-set ((j Jsonb) (path (list str)) (new-val Jsonb)) -> (res/Result Jsonb dbt/DbErr)
     (let* ((ns (jsonb-raw new-val))
            (new-node (sub ns (AJNB-ROOT) (len ns))))
-      (match (node-set-path (jsonb-raw j) (AJNB-ROOT) path new-node)
-        ((res/Err e) (res/Err e))
-        ((res/Ok updated) (res/Ok (wrap-node updated))))))
+      (if (fx> (fx+ (len path) (node-depth ns (AJNB-ROOT))) 128)
+        (res/Err (dbt/DbErrSql "jsonb-set: nesting depth exceeded"))
+        (match (node-set-path (jsonb-raw j) (AJNB-ROOT) path new-node)
+          ((res/Err e) (res/Err e))
+          ((res/Ok updated) (res/Ok (wrap-node updated)))))))
 
   ;; Immutably delete top-level key from object j (no-op if not an object or key absent).
   (def jsonb-delete-key ((j Jsonb) (key str)) -> Jsonb
@@ -1113,29 +1249,33 @@
   (def- hash-nz ((h i64)) -> i64
     (if (fx= h 0) 1 h))
 
-  ;; Hash an integer scalar leaf value under path hash ph.
+  ;; Hash a fixnum-range integer leaf value under path hash ph.
   (def- hash-i64-leaf ((ph i64) (v i64)) -> i64
     (let ((h1 (hash-mix-byte ph 3)))
       (hash-nz (fxand (fx* (fxxor h1 v) 1099511628211) 72057594037927935))))
 
-  ;; Compute canonical leaf hash for scalar node at offset off under path hash ph.
-  ;; Canonicalizes -0.0 to +0.0 and exact integral floats to Tag 3 i64 so 1 == 1.0 in GIN.
+  ;; Compute canonical leaf hash for scalar node at offset off under path hash ph. An integer hashes by value
+  ;; (one round when it is a fixnum, its 8-byte two's complement payload when it is a BigInt), and integral
+  ;; floats (-0.0 included) hash as that same integer, so the GIN agrees with node-contains? (1 == 1.0,
+  ;; 2^62 == 2^62.0) over the whole i64 range; each value has one canonical fixnum-or-BigInt form.
   (def- scalar-leaf-hash ((s str) (off i64) (ph i64)) -> i64
     (let ((tag (byte s off)))
       (cond
         ((fx= tag 0) (hash-nz (hash-mix-byte ph 0)))
         ((fx= tag 1) (hash-nz (hash-mix-byte ph 1)))
         ((fx= tag 2) (hash-nz (hash-mix-byte ph 2)))
-        ((fx= tag 3) (hash-i64-leaf ph (bytes-i64-at s (fx+ off 1))))
+        ((fx= tag 3)
+         (let ((v (bytes-i64-at s (fx+ off 1))))
+           (if (fixnump v)
+             (hash-i64-leaf ph v)
+             (hash-nz (hash-mix-slice s (fx+ off 1) (fx+ off 9) (hash-mix-byte ph 3))))))
         ((fx= tag 4)
-         (let* ((fv (bytes-f64-at s (fx+ off 1)))
-                (fv0 (if (f64= fv 0.0) 0.0 fv)))
-           (if (and (not (f64< fv0 -1152921504606846976.0))
-                    (f64< fv0 1152921504606846976.0)
-                    (f64= (f64 (f64->int fv0)) fv0))
-             (hash-i64-leaf ph (f64->int fv0))
-             (let ((h1 (hash-mix-byte ph 4)))
-               (hash-nz (hash-mix-slice s (fx+ off 1) (fx+ off 9) h1))))))
+         (let ((fv (bytes-f64-at s (fx+ off 1))))
+           (cond
+             ((not (f64-i64-integral? fv))
+              (hash-nz (hash-mix-slice s (fx+ off 1) (fx+ off 9) (hash-mix-byte ph 4))))
+             ((fixnump (f64->int fv)) (hash-i64-leaf ph (f64->int fv)))
+             (t (hash-nz (hash-mix-slice (int-f64-bytes fv) 0 8 (hash-mix-byte ph 3)))))))
         ((fx= tag 5)
          (let* ((n (bytes-u32-at s (fx+ off 1)))
                 (h1 (hash-mix-byte ph 5)))
@@ -1370,7 +1510,7 @@
   (def- resolve-gin-slices ((gin JsonbGinIndex) (hs (list i64)) (acc (list (pair i64 i64))))
       -> (pair bool (list (pair i64 i64)))
     (if (null hs)
-      (cons t acc)
+      (cons t (msort-slices acc))
       (let* ((h (car hs))
              (mask (jsonbginindex-ht-mask gin))
              (kid (gin-probe (jsonbginindex-ht-hash gin) (jsonbginindex-ht-kid gin) mask h (fxand h mask))))
@@ -1379,15 +1519,65 @@
           (let* ((poff (jsonbginindex-post-off gin))
                  (s (i32-vec-ref poff kid))
                  (e (i32-vec-ref poff (fx+ kid 1))))
-            (resolve-gin-slices gin (cdr hs) (insert-gin-slice (cons s e) acc)))))))
+            (resolve-gin-slices gin (cdr hs) (cons (cons s e) acc)))))))
+
+  ;; Split slice list xs alternately into two halves.
+  (def- split-slices ((xs (list (pair i64 i64))) (a (list (pair i64 i64))) (b (list (pair i64 i64))))
+      -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null xs) (cons a b) (split-slices (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two ascending-by-length slice lists into acc (reversed).
+  (def- merge-slices ((xs (list (pair i64 i64))) (ys (list (pair i64 i64))) (acc (list (pair i64 i64))))
+      -> (list (pair i64 i64))
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((fx<= (fx- (cdr (car xs)) (car (car xs))) (fx- (cdr (car ys)) (car (car ys))))
+       (merge-slices (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-slices xs (cdr ys) (cons (car ys) acc)))))
 
   ;; Insert (start . end) slice into ascending-by-length list.
   (def- insert-gin-slice ((sl (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
     (cond
       ((null xs) (list sl))
-      ((fx<= (fx- (cdr sl) (car sl)) (fx- (cdr (car xs)) (car (car xs))))
-       (cons sl xs))
+      ((fx<= (fx- (cdr sl) (car sl)) (fx- (cdr (car xs)) (car (car xs)))) (cons sl xs))
       (t (cons (car xs) (insert-gin-slice sl (cdr xs))))))
+
+  ;; Insertion-sort a few slices onto acc.
+  (def- isort-slices ((xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs) acc (isort-slices (cdr xs) (insert-gin-slice (car xs) acc))))
+
+  ;; Sort posting slices by ascending length: insertion sort up to 16 slices, O(m log m) merge sort beyond,
+  ;; so a needle with many leaves is not quadratic.
+  (def- msort-slices ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((fx<= (len xs) 16) (isort-slices xs nil))
+      (t (let ((pr (split-slices xs nil nil)))
+           (merge-slices (msort-slices (car pr)) (msort-slices (cdr pr)) nil)))))
+
+  ;; Ascending doc ids posted under GIN key hash h, or nil when the key is absent.
+  (def- gin-key-docs ((gin JsonbGinIndex) (h i64)) -> (list i64)
+    (let* ((mask (jsonbginindex-ht-mask gin))
+           (kid (gin-probe (jsonbginindex-ht-hash gin) (jsonbginindex-ht-kid gin) mask h (fxand h mask))))
+      (if (fx< kid 0)
+        nil
+        (let ((poff (jsonbginindex-post-off gin)))
+          (slice-to-doc-list (jsonbginindex-postings gin) (i32-vec-ref poff kid) (i32-vec-ref poff (fx+ kid 1)) nil)))))
+
+  ;; Merge two ascending duplicate-free doc id lists into one.
+  (def- merge-doc-ids ((xs (list i64)) (ys (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((fx< (car xs) (car ys)) (merge-doc-ids (cdr xs) ys (cons (car xs) acc)))
+      ((fx< (car ys) (car xs)) (merge-doc-ids xs (cdr ys) (cons (car ys) acc)))
+      (t (merge-doc-ids (cdr xs) (cdr ys) (cons (car xs) acc)))))
+
+  ;; Candidates for a top-level scalar needle: equal scalar roots plus arrays holding it at the top level.
+  (def- gin-scalar-cands ((gin JsonbGinIndex) (ns str)) -> (list i64)
+    (merge-doc-ids (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) 2166136261))
+                   (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) (hash-mix-byte 2166136261 91)))
+                   nil))
 
   ;; Intersect sorted candidate doc_id list with sorted posting slice posts[pos..end).
   (def- intersect-cands ((cands (list i64)) (posts i32-vec) (pos i64) (end i64) (acc (list i64))) -> (list i64)
@@ -1429,24 +1619,30 @@
       (linear-contains-scan docs (fx+ i 1) n needle
         (if (jsonb-contains? (vec-ref docs i) needle) (cons i acc) acc))))
 
+  ;; GIN lookup for an object or array needle: intersect the posting slices of all its hashes, then verify.
+  (def- gin-tree-contains ((gin JsonbGinIndex) (docs (vec Jsonb)) (n i64) (needle Jsonb)) -> (list i64)
+    (let ((hs (extract-hashes (jsonb-raw needle) (AJNB-ROOT) 2166136261 t nil)))
+      (if (null hs)
+        (linear-contains-scan docs 0 n needle nil)
+        (let ((r (resolve-gin-slices gin hs nil)))
+          (if (not (car r))
+            nil
+            (let* ((slices (cdr r))
+                   (posts (jsonbginindex-postings gin))
+                   (s0 (car slices))
+                   (c0 (slice-to-doc-list posts (car s0) (cdr s0) nil))
+                   (cands (intersect-all-slices c0 (cdr slices) posts)))
+              (verify-gin-cands docs cands needle nil)))))))
+
   ;; Execute GIN-indexed `@>` containment query, returning sorted matching doc_ids with 100% exactness.
   (def jsonb-gin-contains ((gin JsonbGinIndex) (needle Jsonb)) -> (list i64)
     (let* ((n (jsonbginindex-n-docs gin))
            (docs (jsonbginindex-docs gin)))
-      (if (fx= n 0)
-        nil
-        (let ((hs (extract-hashes (jsonb-raw needle) (AJNB-ROOT) 2166136261 t nil)))
-          (if (null hs)
-            (linear-contains-scan docs 0 n needle nil)
-            (let ((r (resolve-gin-slices gin hs nil)))
-              (if (not (car r))
-                nil
-                (let* ((slices (cdr r))
-                       (posts (jsonbginindex-postings gin))
-                       (s0 (car slices))
-                       (c0 (slice-to-doc-list posts (car s0) (cdr s0) nil))
-                       (cands (intersect-all-slices c0 (cdr slices) posts)))
-                  (verify-gin-cands docs cands needle nil)))))))))
+      (cond
+        ((fx= n 0) nil)
+        ((fx< (byte (jsonb-raw needle) (AJNB-ROOT)) 6)
+         (verify-gin-cands docs (gin-scalar-cands gin (jsonb-raw needle)) needle nil))
+        (t (gin-tree-contains gin docs n needle)))))
 
   ;; Execute GIN-indexed top-level key existence (`?`) query, returning sorted matching doc_ids.
   (def jsonb-gin-has-key ((gin JsonbGinIndex) (key str)) -> (list i64)

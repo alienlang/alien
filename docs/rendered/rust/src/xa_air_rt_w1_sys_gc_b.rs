@@ -1,4 +1,17 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 
 /// Piece 1 of the oversized `rt_w1s_gc_scan_minor_loop` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-form.
 // local
@@ -617,9 +630,9 @@ fn xa_air_rt_w1s_rt_gc_run_piece_1() -> Val {
     vec![vec![sym("attrs"), sym("noguard")]]
 }
 
-/// Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
+/// Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form-for; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
 // local
-fn xa_air_rt_w1s_rt_gc_run_piece_2() -> Val {
+fn xa_air_rt_w1s_rt_gc_run_piece_2(acr_pool_p: Val) -> Val {
     vec![
         cons(
             sym("let*"),
@@ -658,11 +671,11 @@ fn xa_air_rt_w1s_rt_gc_run_piece_2() -> Val {
                     vec![sym("maj_req"), sym("i64"), vec![sym("tc-load"), sym("is-major")]]
                 ],
                 append(
-                    xa_air_rt_w1s_rt_gc_run_preamble_stmts(),
+                    xa_air_rt_w1s_rt_gc_run_preamble_stmts(acr_pool_p),
                     vec![
                         xa_air_rt_w1s_rt_gc_run_path_a_form(),
                         xa_air_rt_w1s_rt_gc_run_path_b_form(),
-                        xa_air_rt_w1s_rt_gc_run_path_c_form()
+                        xa_air_rt_w1s_rt_gc_run_path_c_form(acr_pool_p)
                     ]
                 )
             )
@@ -670,112 +683,62 @@ fn xa_air_rt_w1s_rt_gc_run_piece_2() -> Val {
     ]
 }
 
-/// Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
+/// Initial old-gen lazy creation statement for `rt_gc_run`; when acr-pool-p is truthy, draws from rt_acr_old_alloc and clears TC+184.
 // local
-fn xa_air_rt_w1s_rt_gc_run_preamble_stmts() -> Val {
-    vec![
-        vec![sym("tc-store"), sym("is-major"), 0],
+fn xa_air_rt_w1s_rt_gc_run_init_old_stmt(acr_pool_p: Val) -> Val {
+    if al_truthy(&(acr_pool_p)) {
         vec![
             sym("if"),
             vec![
                 sym("and"),
-                vec![sym("!="), vec![sym("and"), sym("alt_s"), 1], 0],
-                vec![
-                    sym("or"),
-                    vec![sym("=="), sym("os"), 0],
-                    vec![sym("=="), vec![sym("call"), "rt_w1s_ring_ok", sym("ns")], 0]
-                ]
+                vec![sym("=="), sym("os"), 0],
+                vec![sym("!="), sym("ns"), 0],
+                vec![sym("=="), sym("maj_req"), 0]
             ],
             vec![
-                sym("progn"),
-                vec![sym("call-void"), "rt_w1s_ring_leave", sym("os"), sym("oe")],
-                vec![sym("set!"), sym("alt_s"), 0],
-                vec![sym("set!"), sym("alt_e"), 0]
-            ]
-        ],
-        vec![
-            sym("if"),
-            vec![sym("=="), sym("maj_req"), 0],
-            vec![
-                sym("progn"),
+                sym("let*"),
                 vec![
-                    sym("if"),
                     vec![
-                        sym("!="),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0],
-                        0
-                    ],
-                    vec![
-                        sym("let"),
-                        vec![
-                            vec![
-                                sym("sb_bytes"),
-                                sym("i64"),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0]
-                            ],
-                            vec![
-                                sym("sb_cnt"),
-                                sym("i64"),
-                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0]
-                            ],
-                            vec![
-                                sym("sb_thresh"),
-                                sym("i64"),
-                                vec![sym("if"), vec![sym("u>"), sym("nsz"), 16777216], sym("nsz"), 16777216]
-                            ]
-                        ],
+                        sym("init_osz"),
+                        sym("i64"),
                         vec![
                             sym("if"),
                             vec![
-                                sym("or"),
-                                vec![sym("u>="), sym("sb_bytes"), sym("sb_thresh")],
-                                vec![sym("u>="), sym("sb_cnt"), 128]
+                                sym("and"),
+                                vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
+                                vec![sym("u>="), sym("nsz"), 1048576]
                             ],
-                            vec![sym("set!"), sym("maj_req"), 1]
-                        ]
-                    ]
-                ],
-                vec![
-                    sym("let"),
-                    vec![
-                        vec![
-                            sym("ftab"),
-                            sym("i64"),
-                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69720]], 0]
+                            vec![sym("shl"), sym("nsz"), 1],
+                            vec![sym("if"), vec![sym("u<"), sym("nsz"), 65536], 65536, sym("nsz")]
                         ]
                     ],
+                    vec![sym("m"), sym("i64"), vec![sym("call"), "rt_acr_old_alloc", sym("init_osz")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<="), sym("m"), 0], vec![sym("u>"), sym("m"), -4096]],
                     vec![
-                        sym("if"),
-                        vec![sym("and"), vec![sym("=="), sym("maj_req"), 0], vec![sym("!="), sym("ftab"), 0]],
-                        vec![
-                            sym("let"),
-                            vec![
-                                vec![sym("flen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ftab")], 8]],
-                                vec![sym("fhd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ftab")], 24]]
-                            ],
-                            vec![
-                                sym("if"),
-                                vec![
-                                    sym("or"),
-                                    vec![
-                                        sym("and"),
-                                        vec![sym(">="), sym("flen"), 64],
-                                        vec![sym(">="), sym("flen"), vec![sym("shl"), vec![sym("shr"), sym("fhd"), 32], 1]]
-                                    ],
-                                    vec![sym(">="), vec![sym("and"), sym("fhd"), 4294967295], 64]
-                                ],
-                                vec![sym("set!"), sym("maj_req"), 1]
-                            ]
-                        ]
+                        sym("progn"),
+                        vec![sym("tc-store"), sym("is-major"), 0],
+                        vec![sym("call-void"), "rt_gc_oom"],
+                        vec![sym("ret")]
                     ]
-                ]
+                ],
+                vec![sym("tc-store"), sym("old-start"), sym("m")],
+                vec![sym("tc-store"), sym("old-bump"), sym("m")],
+                vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("m"), sym("init_osz")]],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 184]], 0, 0],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("semi-size")], 0],
+                    vec![sym("tc-store"), sym("semi-size"), sym("init_osz")]
+                ],
+                vec![sym("set!"), sym("os"), sym("m")],
+                vec![sym("set!"), sym("ob"), sym("m")],
+                vec![sym("set!"), sym("oe"), vec![sym("+"), sym("m"), sym("init_osz")]]
             ]
-        ],
-        vec![
-            sym("tc-store"),
-            sym("gc-bytes-alloc"),
-            vec![sym("+"), vec![sym("tc-load"), sym("gc-bytes-alloc")], sym("used_n")]
-        ],
+        ]
+    } else {
         vec![
             sym("if"),
             vec![
@@ -826,7 +789,119 @@ fn xa_air_rt_w1s_rt_gc_run_preamble_stmts() -> Val {
                 vec![sym("set!"), sym("oe"), vec![sym("+"), sym("m"), sym("init_osz")]]
             ]
         ]
-    ]
+    }
+}
+
+/// Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
+// local
+fn xa_air_rt_w1s_rt_gc_run_preamble_stmts(acr_pool_p: Val) -> Val {
+    append(
+        vec![
+            vec![sym("tc-store"), sym("is-major"), 0],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("!="), vec![sym("and"), sym("alt_s"), 1], 0],
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), sym("os"), 0],
+                        vec![sym("=="), vec![sym("call"), "rt_w1s_ring_ok", sym("ns")], 0]
+                    ]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_w1s_ring_leave", sym("os"), sym("oe")],
+                    vec![sym("set!"), sym("alt_s"), 0],
+                    vec![sym("set!"), sym("alt_e"), 0]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("maj_req"), 0],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("!="),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0],
+                            0
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("sb_bytes"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69704]], 0]
+                                ],
+                                vec![
+                                    sym("sb_cnt"),
+                                    sym("i64"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69712]], 0]
+                                ],
+                                vec![
+                                    sym("sb_thresh"),
+                                    sym("i64"),
+                                    vec![sym("if"), vec![sym("u>"), sym("nsz"), 16777216], sym("nsz"), 16777216]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("or"),
+                                    vec![sym("u>="), sym("sb_bytes"), sym("sb_thresh")],
+                                    vec![sym("u>="), sym("sb_cnt"), 128]
+                                ],
+                                vec![sym("set!"), sym("maj_req"), 1]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("ftab"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69720]], 0]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("and"), vec![sym("=="), sym("maj_req"), 0], vec![sym("!="), sym("ftab"), 0]],
+                            vec![
+                                sym("let"),
+                                vec![
+                                    vec![sym("flen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ftab")], 8]],
+                                    vec![sym("fhd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ftab")], 24]]
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("or"),
+                                        vec![
+                                            sym("and"),
+                                            vec![sym(">="), sym("flen"), 64],
+                                            vec![sym(">="), sym("flen"), vec![sym("shl"), vec![sym("shr"), sym("fhd"), 32], 1]]
+                                        ],
+                                        vec![sym(">="), vec![sym("and"), sym("fhd"), 4294967295], 64]
+                                    ],
+                                    vec![sym("set!"), sym("maj_req"), 1]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            vec![
+                sym("tc-store"),
+                sym("gc-bytes-alloc"),
+                vec![sym("+"), vec![sym("tc-load"), sym("gc-bytes-alloc")], sym("used_n")]
+            ]
+        ],
+        vec![xa_air_rt_w1s_rt_gc_run_init_old_stmt(acr_pool_p)]
+    )
 }
 
 /// Path A of `rt_gc_run`: empty-nursery fallback when both `os == 0` and `ns == 0`; maps a fresh nursery (recycling an eligible `alt` region) and publishes it as the new to-space.
@@ -1067,9 +1142,125 @@ fn xa_air_rt_w1s_rt_gc_run_path_b_form() -> Val {
     ]
 }
 
-/// Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space mmap); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
+/// Path C to-space allocation statement: stock calls sys mmap verbatim; ACR rounds <= 512 KiB to a power-of-2 bucket and draws from rt_acr_old_alloc.
 // local
-fn xa_air_rt_w1s_rt_gc_run_path_c_form() -> Val {
+fn xa_air_rt_w1s_rt_gc_run_path_c_alloc(acr_pool_p: Val) -> Val {
+    if al_truthy(&(acr_pool_p)) {
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("new_old"), 0],
+            vec![
+                sym("progn"),
+                vec![
+                    sym("if"),
+                    vec![sym("u<="), sym("new_sz"), 65536],
+                    vec![sym("set!"), sym("new_sz"), 65536],
+                    vec![
+                        sym("if"),
+                        vec![sym("u<="), sym("new_sz"), 131072],
+                        vec![sym("set!"), sym("new_sz"), 131072],
+                        vec![
+                            sym("if"),
+                            vec![sym("u<="), sym("new_sz"), 262144],
+                            vec![sym("set!"), sym("new_sz"), 262144],
+                            vec![sym("if"), vec![sym("u<="), sym("new_sz"), 524288], vec![sym("set!"), sym("new_sz"), 524288]]
+                        ]
+                    ]
+                ],
+                vec![sym("set!"), sym("new_old"), vec![sym("call"), "rt_acr_old_alloc", sym("new_sz")]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("min_sz"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), vec![sym("arch-id")], 1],
+                                    vec![sym("and"), vec![sym("+"), sym("need0"), 16383], -16384],
+                                    vec![sym("and"), vec![sym("+"), sym("need0"), 4095], -4096]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("u<"), sym("min_sz"), sym("new_sz")],
+                            vec![
+                                sym("progn"),
+                                vec![sym("set!"), sym("new_sz"), sym("min_sz")],
+                                vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]],
+                    vec![
+                        sym("progn"),
+                        vec![sym("tc-store"), sym("is-major"), 0],
+                        vec![sym("call-void"), "rt_gc_oom"],
+                        vec![sym("ret")]
+                    ]
+                ]
+            ]
+        ]
+    } else {
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("new_old"), 0],
+            vec![
+                sym("progn"),
+                vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("min_sz"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), vec![sym("arch-id")], 1],
+                                    vec![sym("and"), vec![sym("+"), sym("need0"), 16383], -16384],
+                                    vec![sym("and"), vec![sym("+"), sym("need0"), 4095], -4096]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("u<"), sym("min_sz"), sym("new_sz")],
+                            vec![
+                                sym("progn"),
+                                vec![sym("set!"), sym("new_sz"), sym("min_sz")],
+                                vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]],
+                    vec![
+                        sym("progn"),
+                        vec![sym("tc-store"), sym("is-major"), 0],
+                        vec![sym("call-void"), "rt_gc_oom"],
+                        vec![sym("ret")]
+                    ]
+                ]
+            ]
+        ]
+    }
+}
+
+/// Path C of `rt_gc_run`: 2-gen major GC head (sizing, ring-region bookkeeping, to-space allocation); delegates the actual root-scan/copy/finalize sequence to `xa-air-rt-w1s-rt-gc-run-path-c-inner`.
+// local
+fn xa_air_rt_w1s_rt_gc_run_path_c_form(acr_pool_p: Val) -> Val {
     vec![
         sym("let*"),
         vec![
@@ -1208,370 +1399,134 @@ fn xa_air_rt_w1s_rt_gc_run_path_c_form() -> Val {
                 ]
             ]
         ],
-        vec![
-            sym("if"),
-            vec![sym("=="), sym("new_old"), 0],
-            vec![
-                sym("progn"),
-                vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]],
-                vec![
-                    sym("if"),
-                    vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]],
-                    vec![
-                        sym("let"),
-                        vec![
-                            vec![
-                                sym("min_sz"),
-                                sym("i64"),
-                                vec![
-                                    sym("if"),
-                                    vec![sym("=="), vec![sym("arch-id")], 1],
-                                    vec![sym("and"), vec![sym("+"), sym("need0"), 16383], -16384],
-                                    vec![sym("and"), vec![sym("+"), sym("need0"), 4095], -4096]
-                                ]
-                            ]
-                        ],
-                        vec![
-                            sym("if"),
-                            vec![sym("u<"), sym("min_sz"), sym("new_sz")],
-                            vec![
-                                sym("progn"),
-                                vec![sym("set!"), sym("new_sz"), sym("min_sz")],
-                                vec![sym("set!"), sym("new_old"), vec![sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]]
-                            ]
-                        ]
-                    ]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("or"), vec![sym("<="), sym("new_old"), 0], vec![sym("u>"), sym("new_old"), -4096]],
-                    vec![
-                        sym("progn"),
-                        vec![sym("tc-store"), sym("is-major"), 0],
-                        vec![sym("call-void"), "rt_gc_oom"],
-                        vec![sym("ret")]
-                    ]
-                ]
-            ]
-        ],
+        xa_air_rt_w1s_rt_gc_run_path_c_alloc(acr_pool_p),
         vec![sym("call-void"), "rt_w1s_thp_hint_heap", sym("new_old"), sym("new_sz")],
-        vec![sym("progn"), xa_air_rt_w1s_rt_gc_run_path_c_inner()]
+        vec![sym("progn"), xa_air_rt_w1s_rt_gc_run_path_c_inner(acr_pool_p)]
     ]
 }
 
-/// Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
+/// Path C old-space release statement: stock unmaps os directly; ACR checks the VMA-split flag at TC+184 and recycles unsplit slabs via rt_acr_old_free.
 // local
-fn xa_air_rt_w1s_rt_gc_run_path_c_inner() -> Val {
-    vec![
-        sym("let*"),
+fn xa_air_rt_w1s_rt_gc_run_path_c_free_os(acr_pool_p: Val) -> Val {
+    if al_truthy(&(acr_pool_p)) {
         vec![
-            vec![sym("tmp_slot"), sym("ptr"), vec![sym("alloca"), 8]],
-            vec![sym("to_slot"), sym("i64"), vec![sym("ptr->i64"), sym("tmp_slot")]],
-            vec![
-                sym("nsz_cur"),
-                sym("i64"),
-                vec![
-                    sym("if"),
-                    vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), sym("ne"), sym("ns")]],
-                    vec![sym("-"), sym("ne"), sym("ns")],
-                    0
-                ]
-            ],
-            vec![
-                sym("osz_cur"),
-                sym("i64"),
-                vec![
-                    sym("if"),
-                    vec![sym("and"), vec![sym("!="), sym("os"), 0], vec![sym("u>"), sym("oe"), sym("os")]],
-                    vec![sym("-"), sym("oe"), sym("os")],
-                    0
-                ]
-            ]
-        ],
-        vec![sym("store"), sym("i64"), sym("tmp_slot"), 0, sym("new_old")],
-        vec![
-            sym("call-void"),
-            "rt_w1s_gc_scan_all_roots",
-            sym("tc"),
-            sym("ns"),
-            sym("ne"),
-            sym("os"),
-            sym("oe"),
-            sym("to_slot"),
-            1,
-            0
-        ],
-        vec![
-            sym("let*"),
-            vec![
-                vec![sym("to_p0"), sym("i64"), vec![sym("load"), sym("i64"), sym("tmp_slot"), 0]],
-                vec![
-                    sym("final_to"),
-                    sym("i64"),
-                    vec![
-                        sym("if"),
-                        vec![
-                            sym("=="),
-                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0],
-                            0
-                        ],
-                        vec![
-                            sym("call"),
-                            "rt_w1s_gc_scan_major_loop",
-                            sym("new_old"),
-                            sym("to_p0"),
-                            sym("ns"),
-                            sym("nsz_cur"),
-                            sym("os"),
-                            sym("osz_cur")
-                        ],
-                        vec![
-                            sym("call"),
-                            "rt_w1s_gc_scan_major_loop_sbin",
-                            sym("new_old"),
-                            sym("to_p0"),
-                            sym("ns"),
-                            sym("nsz_cur"),
-                            sym("os"),
-                            sym("osz_cur")
-                        ]
-                    ]
-                ]
-            ],
-            vec![
-                sym("call-void"),
-                "rt_w1s_gc_sweep_syms_2gen",
-                sym("tc"),
-                sym("ns"),
-                sym("ne"),
-                sym("os"),
-                sym("oe"),
-                1
-            ],
-            vec![
-                sym("call-void"),
-                "rt_w1s_fut_weak_sweep",
-                sym("tc"),
-                sym("ns"),
-                sym("ne"),
-                sym("os"),
-                sym("oe"),
-                1
-            ],
-            vec![sym("call-void"), "rt_w1s_sbin_sweep", sym("tc")],
-            vec![
-                sym("if"),
-                vec![
-                    sym("and"),
-                    vec![sym("!="), sym("os"), 0],
-                    vec![sym("u>"), sym("oe"), sym("os")],
-                    vec![sym("=="), sym("ring_keep"), 0]
-                ],
-                vec![sym("sys-void"), sym("munmap"), sym("os"), vec![sym("-"), sym("oe"), sym("os")]]
-            ],
-            vec![sym("tc-store"), sym("old-start"), sym("new_old")],
-            vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("new_old"), sym("new_sz")]],
-            vec![sym("tc-store"), sym("old-bump"), sym("final_to")],
-            vec![
-                sym("let*"),
-                vec![
-                    vec![sym("live_o"), sym("i64"), vec![sym("-"), sym("final_to"), sym("new_old")]],
-                    vec![sym("s_need"), sym("i64"), vec![sym("shl"), sym("live_o"), 1]],
-                    vec![
-                        sym("s_cur0"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("u<"), sym("nsz"), 65536], 65536, sym("nsz")]
-                    ],
-                    vec![
-                        sym("s_cur"),
-                        sym("i64"),
-                        vec![sym("if"), vec![sym("u>"), sym("s_cur0"), 2147483648], 2147483648, sym("s_cur0")]
-                    ]
-                ],
-                vec![
-                    sym("while"),
-                    vec![
-                        sym("and"),
-                        vec![sym("u<="), sym("s_cur"), sym("s_need")],
-                        vec![sym("u<"), sym("s_cur"), 2147483648]
-                    ],
-                    vec![
-                        sym("let"),
-                        vec![vec![sym("sd"), sym("i64"), vec![sym("shl"), sym("s_cur"), 1]]],
-                        vec![
-                            sym("set!"),
-                            sym("s_cur"),
-                            vec![sym("if"), vec![sym("u>"), sym("sd"), 2147483648], 2147483648, sym("sd")]
-                        ]
-                    ]
-                ],
-                vec![sym("tc-store"), sym("semi-size"), sym("s_cur")],
-                vec![sym("tc-store"), sym("gc-bytes-live"), sym("live_o")]
-            ],
-            vec![sym("tc-store"), sym("remset-count"), 0],
-            vec![
-                sym("tc-store"),
-                sym("gc-major-cnt"),
-                vec![sym("+"), vec![sym("tc-load"), sym("gc-major-cnt")], 1]
-            ],
-            vec![
-                sym("if"),
-                vec![
-                    sym("and"),
-                    vec![sym("!="), sym("alt_s"), 0],
-                    vec![sym("=="), sym("ring_keep"), 0],
-                    vec![sym("!="), sym("alt_s"), sym("os")],
-                    vec![sym("u>"), sym("alt_e"), sym("alt_s")]
-                ],
-                vec![
-                    sym("if"),
-                    vec![
-                        sym("and"),
-                        vec![sym("!="), sym("ns"), 0],
-                        vec![sym("u>"), vec![sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")]
-                    ],
-                    vec![
-                        sym("progn"),
-                        vec![sym("call-void"), "rt_w1s_nursery_unmap", sym("ns"), sym("ne")],
-                        vec![sym("set!"), sym("ns"), sym("alt_s")],
-                        vec![sym("set!"), sym("ne"), sym("alt_e")],
-                        vec![sym("tc-store"), sym("nursery-start"), sym("alt_s")],
-                        vec![sym("tc-store"), sym("nursery-end"), sym("alt_e")],
-                        vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]
-                    ],
-                    vec![sym("sys-void"), sym("munmap"), sym("alt_s"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]
-                ]
-            ],
-            vec![sym("tc-store"), sym("old-alt-start"), 0],
-            vec![sym("tc-store"), sym("old-alt-end"), 0],
-            vec![
-                sym("if"),
-                vec![sym("!="), sym("ns"), 0],
-                vec![
-                    sym("progn"),
-                    vec![sym("set!"), sym("ne"), vec![sym("call"), "rt_w1s_nursery_soft_end", sym("ns"), sym("ne")]],
-                    vec![sym("tc-store"), sym("nursery-end"), sym("ne")],
-                    vec![sym("hp-set"), sym("ns")],
-                    vec![sym("hl-set"), sym("ne")],
-                    vec![
-                        sym("if"),
-                        vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                        vec![
-                            sym("progn"),
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 368]], 0, sym("ne")],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 408]], 0, sym("ns")],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 416]], 0, sym("ns")]
-                        ]
-                    ],
-                    vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]
-                ]
-            ],
+            sym("if"),
+            vec![sym("=="), sym("ring_keep"), 0],
             vec![
                 sym("let"),
                 vec![
                     vec![
-                        sym("ysz"),
+                        sym("os_split"),
                         sym("i64"),
-                        vec![sym("if"), vec![sym("!="), sym("ns"), 0], vec![sym("-"), sym("ne"), sym("ns")], 0]
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 184]], 0]
                     ]
                 ],
                 vec![
                     sym("if"),
-                    vec![sym("=="), sym("ring_use"), 0],
+                    vec![sym("!="), sym("os_split"), 0],
+                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 184]], 0, 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("!="), sym("os"), 0], vec![sym("u>"), sym("oe"), sym("os")]],
                     vec![
-                        sym("call-void"),
-                        "rt_w1s_old_trim",
-                        sym("new_old"),
-                        sym("new_sz"),
-                        vec![sym("-"), sym("final_to"), sym("new_old")],
-                        sym("extra_need"),
-                        sym("ysz")
-                    ],
-                    vec![
-                        sym("progn"),
+                        sym("if"),
+                        vec![sym("!="), sym("os_split"), 0],
+                        vec![sym("sys-void"), sym("munmap"), sym("os"), vec![sym("-"), sym("oe"), sym("os")]],
                         vec![
-                            sym("tc-store"),
-                            sym("old-end"),
+                            sym("call-void"),
+                            "rt_acr_old_free",
+                            sym("os"),
+                            vec![sym("-"), sym("oe"), sym("os")],
                             vec![
-                                sym("+"),
-                                sym("new_old"),
-                                vec![
-                                    sym("call"),
-                                    "rt_w1s_old_keep",
-                                    sym("new_sz"),
-                                    vec![sym("-"), sym("final_to"), sym("new_old")],
-                                    sym("extra_need"),
-                                    sym("ysz")
-                                ]
-                            ]
-                        ],
-                        vec![
-                            sym("if"),
-                            vec![sym("!="), sym("ring_keep"), 0],
-                            vec![
-                                sym("progn"),
-                                vec![sym("tc-store"), sym("old-alt-start"), vec![sym("or"), sym("os"), 1]],
-                                vec![sym("tc-store"), sym("old-alt-end"), vec![sym("+"), sym("os"), 1073741824]]
-                            ],
-                            vec![
-                                sym("let"),
-                                vec![vec![sym("rm2"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, 1073741824, 3, 16418, -1, 0]]],
-                                vec![
-                                    sym("if"),
-                                    vec![sym("and"), vec![sym(">"), sym("rm2"), 0], vec![sym("u<="), sym("rm2"), -4096]],
-                                    vec![
-                                        sym("progn"),
-                                        vec![sym("tc-store"), sym("old-alt-start"), vec![sym("or"), sym("rm2"), 1]],
-                                        vec![sym("tc-store"), sym("old-alt-end"), vec![sym("+"), sym("rm2"), 1073741824]]
-                                    ],
-                                    vec![
-                                        sym("let*"),
-                                        vec![
-                                            vec![sym("oe0"), sym("i64"), vec![sym("tc-load"), sym("old-end")]],
-                                            vec![
-                                                sym("te"),
-                                                sym("i64"),
-                                                vec![
-                                                    sym("+"),
-                                                    sym("new_old"),
-                                                    vec![
-                                                        sym("if"),
-                                                        vec![sym("=="), vec![sym("arch-id")], 1],
-                                                        vec![sym("and"), vec![sym("+"), vec![sym("-"), sym("oe0"), sym("new_old")], 16383], -16384],
-                                                        vec![sym("and"), vec![sym("+"), vec![sym("-"), sym("oe0"), sym("new_old")], 4095], -4096]
-                                                    ]
-                                                ]
-                                            ]
-                                        ],
-                                        vec![
-                                            sym("if"),
-                                            vec![sym("u<"), sym("te"), vec![sym("+"), sym("new_old"), 1073741824]],
-                                            vec![
-                                                sym("sys-void"),
-                                                sym("munmap"),
-                                                sym("te"),
-                                                vec![sym("-"), vec![sym("+"), sym("new_old"), 1073741824], sym("te")]
-                                            ]
-                                        ]
-                                    ]
-                                ]
+                                sym("if"),
+                                vec![sym("u>="), sym("ob"), sym("os")],
+                                vec![sym("-"), sym("ob"), sym("os")],
+                                vec![sym("-"), sym("oe"), sym("os")]
                             ]
                         ]
                     ]
                 ]
             ]
         ]
-    ]
+    } else {
+        vec![
+            sym("if"),
+            vec![
+                sym("and"),
+                vec![sym("!="), sym("os"), 0],
+                vec![sym("u>"), sym("oe"), sym("os")],
+                vec![sym("=="), sym("ring_keep"), 0]
+            ],
+            vec![sym("sys-void"), sym("munmap"), sym("os"), vec![sym("-"), sym("oe"), sym("os")]]
+        ]
+    }
 }
 
-/// Rebuilds the oversized `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
+/// Path C plain to-space trim statement: stock trims all plain old-gens; ACR leaves pooled <= 512 KiB power-of-2 slabs untrimmed so they recycle intact.
+// local
+fn xa_air_rt_w1s_rt_gc_run_path_c_trim(acr_pool_p: Val) -> Val {
+    if al_truthy(&(acr_pool_p)) {
+        vec![
+            sym("if"),
+            vec![
+                sym("or"),
+                vec![sym("u>"), sym("new_sz"), 524288],
+                vec![sym("u<"), sym("new_sz"), 65536],
+                vec![sym("!="), vec![sym("and"), sym("new_sz"), vec![sym("-"), sym("new_sz"), 1]], 0]
+            ],
+            vec![
+                sym("call-void"),
+                "rt_w1s_old_trim",
+                sym("new_old"),
+                sym("new_sz"),
+                vec![sym("-"), sym("final_to"), sym("new_old")],
+                sym("extra_need"),
+                sym("ysz")
+            ]
+        ]
+    } else {
+        vec![
+            sym("call-void"),
+            "rt_w1s_old_trim",
+            sym("new_old"),
+            sym("new_sz"),
+            vec![sym("-"), sym("final_to"), sym("new_old")],
+            sym("extra_need"),
+            sym("ysz")
+        ]
+    }
+}
+
+/// Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
+// local
+fn xa_air_rt_w1s_rt_gc_run_path_c_inner(acr_pool_p: Val) -> Val {
+    vec![sym("let*"), vec![vec![sym("tmp_slot"), sym("ptr"), vec![sym("alloca"), 8]], vec![sym("to_slot"), sym("i64"), vec![sym("ptr->i64"), sym("tmp_slot")]], vec![sym("nsz_cur"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), sym("ne"), sym("ns")]], vec![sym("-"), sym("ne"), sym("ns")], 0]], vec![sym("osz_cur"), sym("i64"), vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("os"), 0], vec![sym("u>"), sym("oe"), sym("os")]], vec![sym("-"), sym("oe"), sym("os")], 0]]], vec![sym("store"), sym("i64"), sym("tmp_slot"), 0, sym("new_old")], vec![sym("call-void"), "rt_w1s_gc_scan_all_roots", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), sym("to_slot"), 1, 0], vec![sym("let*"), vec![vec![sym("to_p0"), sym("i64"), if al_truthy(&(acr_pool_p)) {
+        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("to_slot")], 0]
+    } else {
+        vec![sym("load"), sym("i64"), sym("tmp_slot"), 0]
+    }], vec![sym("final_to"), sym("i64"), vec![sym("if"), vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69648]], 0], 0], vec![sym("call"), "rt_w1s_gc_scan_major_loop", sym("new_old"), sym("to_p0"), sym("ns"), sym("nsz_cur"), sym("os"), sym("osz_cur")], vec![sym("call"), "rt_w1s_gc_scan_major_loop_sbin", sym("new_old"), sym("to_p0"), sym("ns"), sym("nsz_cur"), sym("os"), sym("osz_cur")]]]], vec![sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), 1], vec![sym("call-void"), "rt_w1s_fut_weak_sweep", sym("tc"), sym("ns"), sym("ne"), sym("os"), sym("oe"), 1], vec![sym("call-void"), "rt_w1s_sbin_sweep", sym("tc")], xa_air_rt_w1s_rt_gc_run_path_c_free_os(acr_pool_p), vec![sym("tc-store"), sym("old-start"), sym("new_old")], vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("new_old"), sym("new_sz")]], vec![sym("tc-store"), sym("old-bump"), sym("final_to")], vec![sym("let*"), vec![vec![sym("live_o"), sym("i64"), vec![sym("-"), sym("final_to"), sym("new_old")]], vec![sym("s_need"), sym("i64"), vec![sym("shl"), sym("live_o"), 1]], vec![sym("s_cur0"), sym("i64"), vec![sym("if"), vec![sym("u<"), sym("nsz"), 65536], 65536, sym("nsz")]], vec![sym("s_cur"), sym("i64"), vec![sym("if"), vec![sym("u>"), sym("s_cur0"), 2147483648], 2147483648, sym("s_cur0")]]], vec![sym("while"), vec![sym("and"), vec![sym("u<="), sym("s_cur"), sym("s_need")], vec![sym("u<"), sym("s_cur"), 2147483648]], vec![sym("let"), vec![vec![sym("sd"), sym("i64"), vec![sym("shl"), sym("s_cur"), 1]]], vec![sym("set!"), sym("s_cur"), vec![sym("if"), vec![sym("u>"), sym("sd"), 2147483648], 2147483648, sym("sd")]]]], vec![sym("tc-store"), sym("semi-size"), sym("s_cur")], vec![sym("tc-store"), sym("gc-bytes-live"), sym("live_o")]], vec![sym("tc-store"), sym("remset-count"), 0], vec![sym("tc-store"), sym("gc-major-cnt"), vec![sym("+"), vec![sym("tc-load"), sym("gc-major-cnt")], 1]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("alt_s"), 0], vec![sym("=="), sym("ring_keep"), 0], vec![sym("!="), sym("alt_s"), sym("os")], vec![sym("u>"), sym("alt_e"), sym("alt_s")]], vec![sym("if"), vec![sym("and"), vec![sym("!="), sym("ns"), 0], vec![sym("u>"), vec![sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")]], vec![sym("progn"), vec![sym("call-void"), "rt_w1s_nursery_unmap", sym("ns"), sym("ne")], vec![sym("set!"), sym("ns"), sym("alt_s")], vec![sym("set!"), sym("ne"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-start"), sym("alt_s")], vec![sym("tc-store"), sym("nursery-end"), sym("alt_e")], vec![sym("tc-store"), sym("nursery-size"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]], vec![sym("sys-void"), sym("munmap"), sym("alt_s"), vec![sym("-"), sym("alt_e"), sym("alt_s")]]]], vec![sym("tc-store"), sym("old-alt-start"), 0], vec![sym("tc-store"), sym("old-alt-end"), 0], vec![sym("if"), vec![sym("!="), sym("ns"), 0], vec![sym("progn"), vec![sym("set!"), sym("ne"), vec![sym("call"), "rt_w1s_nursery_soft_end", sym("ns"), sym("ne")]], vec![sym("tc-store"), sym("nursery-end"), sym("ne")], vec![sym("hp-set"), sym("ns")], vec![sym("hl-set"), sym("ne")], vec![sym("if"), vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2], vec![sym("progn"), vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 368]], 0, sym("ne")], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 408]], 0, sym("ns")], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 416]], 0, sym("ns")]]], vec![sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]]], vec![sym("let"), vec![vec![sym("ysz"), sym("i64"), vec![sym("if"), vec![sym("!="), sym("ns"), 0], vec![sym("-"), sym("ne"), sym("ns")], 0]]], vec![sym("if"), vec![sym("=="), sym("ring_use"), 0], xa_air_rt_w1s_rt_gc_run_path_c_trim(acr_pool_p), vec![sym("progn"), vec![sym("tc-store"), sym("old-end"), vec![sym("+"), sym("new_old"), vec![sym("call"), "rt_w1s_old_keep", sym("new_sz"), vec![sym("-"), sym("final_to"), sym("new_old")], sym("extra_need"), sym("ysz")]]], vec![sym("if"), vec![sym("!="), sym("ring_keep"), 0], vec![sym("progn"), vec![sym("tc-store"), sym("old-alt-start"), vec![sym("or"), sym("os"), 1]], vec![sym("tc-store"), sym("old-alt-end"), vec![sym("+"), sym("os"), 1073741824]]], vec![sym("let"), vec![vec![sym("rm2"), sym("i64"), vec![sym("sys"), sym("mmap"), 0, 1073741824, 3, 16418, -1, 0]]], vec![sym("if"), vec![sym("and"), vec![sym(">"), sym("rm2"), 0], vec![sym("u<="), sym("rm2"), -4096]], vec![sym("progn"), vec![sym("tc-store"), sym("old-alt-start"), vec![sym("or"), sym("rm2"), 1]], vec![sym("tc-store"), sym("old-alt-end"), vec![sym("+"), sym("rm2"), 1073741824]]], vec![sym("let*"), vec![vec![sym("oe0"), sym("i64"), vec![sym("tc-load"), sym("old-end")]], vec![sym("te"), sym("i64"), vec![sym("+"), sym("new_old"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], vec![sym("and"), vec![sym("+"), vec![sym("-"), sym("oe0"), sym("new_old")], 16383], -16384], vec![sym("and"), vec![sym("+"), vec![sym("-"), sym("oe0"), sym("new_old")], 4095], -4096]]]]], vec![sym("if"), vec![sym("u<"), sym("te"), vec![sym("+"), sym("new_old"), 1073741824]], vec![sym("sys-void"), sym("munmap"), sym("te"), vec![sym("-"), vec![sym("+"), sym("new_old"), 1073741824], sym("te")]]]]]]]]]]]]
+}
+
+/// Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t).
+pub fn xa_air_rt_w1s_rt_gc_run_form_for(acr_pool_p: Val) -> Val {
+    append(
+        vec![
+            sym("routine"),
+            (if al_truthy(&(acr_pool_p)) { "rt_acr_gc_run" } else { "rt_gc_run" }),
+            None,
+            sym("->"),
+            None
+        ],
+        xa_air_rt_w1s_rt_gc_run_piece_1(),
+        xa_air_rt_w1s_rt_gc_run_piece_2(acr_pool_p)
+    )
+}
+
+/// Rebuilds the oversized stock `rt_gc_run` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
 // local
 fn xa_air_rt_w1s_rt_gc_run_form() -> Val {
-    append(
-        vec![sym("routine"), "rt_gc_run", None, sym("->"), None],
-        xa_air_rt_w1s_rt_gc_run_piece_1(),
-        xa_air_rt_w1s_rt_gc_run_piece_2()
-    )
+    xa_air_rt_w1s_rt_gc_run_form_for(None)
 }
 
 /// Piece 1 of the oversized `rt_w1s_parse_lisp_core` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-w1s-parse-lisp-core-form.

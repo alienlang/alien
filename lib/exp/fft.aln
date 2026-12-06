@@ -150,7 +150,7 @@
     (match (fp/complex-vec-validate cv)
       ((res/Err msg) (res/Err msg))
       ((res/Ok n)
-       (match (fc/fft-plan-create n)
+       (match (fc/fft-plan-create-for n 'complex)
          ((res/Err msg) (res/Err msg))
          ((res/Ok plan) (check-cvec-finite (fc/fft-exec-fwd (fp/complexvec-re cv) (fp/complexvec-im cv) plan)))))))
 
@@ -159,7 +159,7 @@
     (match (fp/complex-vec-validate cv)
       ((res/Err msg) (res/Err msg))
       ((res/Ok n)
-       (match (fc/fft-plan-create n)
+       (match (fc/fft-plan-create-for n 'complex)
          ((res/Err msg) (res/Err msg))
          ((res/Ok plan) (check-cvec-finite (fc/fft-exec-inv (fp/complexvec-re cv) (fp/complexvec-im cv) plan)))))))
 
@@ -203,15 +203,14 @@
       ((fx< k m) (rfft-pack-im x (f64-vec-set zim k (f64-vec-ref x (fx+ (fxshl k 1) 1))) (fx+ k 1) m))
       (t zim)))
 
-  ;; Unpacks symmetric pairs (k, m-k) of Hermitian spectrum X[1..m-1] using direct cos/sin for <= 1 ulp accuracy.
+  ;; Unpacks symmetric pairs (k, m-k) of Hermitian spectrum X[1..m-1] with cached first-quadrant angles.
   (def- rfft-unpack-exact ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
-                           (k i64) (m i64) (half-m i64) (step f64)) -> fp/ComplexVec
+                           (k i64) (m i64) (half-m i64) (cosines f64-vec) (sines f64-vec)) -> fp/ComplexVec
     (if (fx> k half-m)
       (fp/make-complexvec ore oim)
       (let* ((mk (fx- m k))
-             (ang (f64* (f64 k) step))
-             (c (mp/cos ang))
-             (s (mp/sin ang))
+             (c (f64-vec-ref cosines k))
+             (s (f64-vec-ref sines k))
              (zr1 (f64-vec-ref zre k)) (zi1 (f64-vec-ref zim k))
              (zr2 (f64-vec-ref zre mk)) (zi2 (f64-vec-ref zim mk))
              (er (f64* 0.5 (f64+ zr1 zr2)))
@@ -223,7 +222,7 @@
         (rfft-unpack-exact zre zim
           (f64-vec-set (f64-vec-set ore k (f64+ er tr)) mk (f64- er tr))
           (f64-vec-set (f64-vec-set oim k (f64+ ei ti)) mk (f64- ti ei))
-          (fx+ k 1) m half-m step))))
+          (fx+ k 1) m half-m cosines sines))))
 
   ;; Builds reversed shifted vector dst[k] = src[m - k] for k = 1..m-1 (dst[0] = src[0]) with 4x unrolling.
   (def- rfft-rev-shift ((src f64-vec) (dst !f64-vec) (k i64) (m i64)) -> f64-vec
@@ -263,7 +262,7 @@
   (def- rfft-even-exec ((x f64-vec) (n i64) (plan fp/FftPlan)) -> fp/ComplexVec
     (let* ((m (fxshr n 1))
            (pow2-p (eq (fp/fftplan-kind plan) 'pow2))
-           (zf (if (and pow2-p (fx>= m 4096))
+           (zf (if pow2-p
                  (fc/fft-exec-real-pairs x plan)
                  (fc/fft-exec-fwd (rfft-pack-re x (f64-vec-make m 0.0) 0 m)
                    (rfft-pack-im x (f64-vec-make m 0.0) 0 m) plan)))
@@ -276,12 +275,11 @@
         (rfft-unpack-avx fre fim (fp/fftplan-chirp-re plan) (fp/fftplan-chirp-im plan) m)
         (let* ((z0r (f64-vec-ref fre 0))
                (z0i (f64-vec-ref fim 0))
-               (step (f64/ (fp/fft-two-pi) (f64 n)))
                ((ore0 !f64-vec) (f64-vec-make m1 0.0))
                ((oim0 !f64-vec) (f64-vec-make m1 0.0)))
           (rfft-unpack-exact fre fim
             (f64-vec-set (f64-vec-set ore0 0 (f64+ z0r z0i)) m (f64- z0r z0i))
-            oim0 1 m (fxshr m 1) step)))))
+            oim0 1 m (fxshr m 1) (fp/fftplan-real-cos plan) (fp/fftplan-real-sin plan))))))
 
   ;; Validates a real f64-vec input for rfft.
   (def- validate-real-vec ((x f64-vec)) -> (res/Result i64 str)
@@ -318,20 +316,19 @@
       ((res/Err msg) (res/Err msg))
       ((res/Ok n)
        (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
-         (match (fc/fft-plan-create pn)
+         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'forward))
            ((res/Err msg) (res/Err msg))
            ((res/Ok plan) (rfft-with-plan x plan)))))))
 
-  ;; Packs symmetric pairs (k, m-k) of Hermitian spectrum X[1..m-1] into length-m complex Z with exact cos/sin.
+  ;; Packs conjugated length-m complex input for the inverse, combining symmetric bins using the plan's angles.
   (def- irfft-pack-loop ((xre f64-vec) (xim f64-vec) (zre !f64-vec) (zim !f64-vec)
-                         (k i64) (m i64) (half-m i64) (step f64))
+                         (k i64) (m i64) (half-m i64) (cosines f64-vec) (sines f64-vec))
     -> (pair f64-vec f64-vec)
     (if (fx> k half-m)
       (cons zre zim)
       (let* ((mk (fx- m k))
-             (ang (f64* (f64 k) step))
-             (c (mp/cos ang))
-             (s (mp/sin ang))
+             (c (f64-vec-ref cosines k))
+             (s (f64-vec-ref sines k))
              (xr1 (f64-vec-ref xre k)) (xi1 (f64-vec-ref xim k))
              (xr2 (f64-vec-ref xre mk)) (xi2 (f64-vec-ref xim mk))
              (er (f64* 0.5 (f64+ xr1 xr2)))
@@ -342,17 +339,19 @@
              (oi0 (f64+ (f64* c di) (f64* s dr))))
         (irfft-pack-loop xre xim
           (f64-vec-set (f64-vec-set zre k (f64- er oi0)) mk (f64+ er oi0))
-          (f64-vec-set (f64-vec-set zim k (f64+ ei or0)) mk (f64- or0 ei))
-          (fx+ k 1) m half-m step))))
+          (f64-vec-set (f64-vec-set zim k (f64* -1.0 (f64+ ei or0))) mk (f64* -1.0 (f64- or0 ei)))
+          (fx+ k 1) m half-m cosines sines))))
 
-  ;; Interleaves length-m complex IFFT output z into length-(2m) real output vector.
-  (def- irfft-unpack-even ((zre f64-vec) (zim f64-vec) (out !f64-vec) (k i64) (m i64)) -> f64-vec
+  ;; Applies inverse normalization and conjugation as the complex lanes are interleaved.
+  (def- irfft-unpack-even ((zre f64-vec) (zim f64-vec) (out !f64-vec) (k i64) (m i64)
+                           (scale-re f64) (scale-im f64)) -> f64-vec
     (if (fx>= k m)
       out
       (let ((k2 (fxshl k 1)))
         (irfft-unpack-even zre zim
-          (f64-vec-set (f64-vec-set out k2 (f64-vec-ref zre k)) (fx+ k2 1) (f64-vec-ref zim k))
-          (fx+ k 1) m))))
+          (f64-vec-set (f64-vec-set out k2 (f64* (f64-vec-ref zre k) scale-re))
+            (fx+ k2 1) (f64* (f64-vec-ref zim k) scale-im))
+          (fx+ k 1) m scale-re scale-im))))
 
   ;; Reconstructs full length-n Hermitian spectrum from half-spectrum spec[0..bins-1] for odd or tiny n.
   (def- hermitian-expand-loop ((sre f64-vec) (sim f64-vec) (fre !f64-vec) (fim !f64-vec)
@@ -390,15 +389,15 @@
                      (xm (f64-vec-ref xre m))
                      ((zr0 !f64-vec) (f64-vec-make m 0.0))
                      ((zi0 !f64-vec) (f64-vec-make m 0.0))
-                     (step (f64/ (fp/fft-two-pi) (f64 n)))
                      (z (irfft-pack-loop xre xim
                           (f64-vec-set zr0 0 (f64* 0.5 (f64+ x0 xm)))
-                          (f64-vec-set zi0 0 (f64* 0.5 (f64- x0 xm)))
-                          1 m (fxshr m 1) step))
-                     (inv (fc/fft-exec-inv (car z) (cdr z) plan)))
+                          (f64-vec-set zi0 0 (f64* -1.0 (f64* 0.5 (f64- x0 xm))))
+                          1 m (fxshr m 1) (fp/fftplan-real-cos plan) (fp/fftplan-real-sin plan)))
+                     (fwd (fc/fft-exec-fwd (car z) (cdr z) plan))
+                     (inv-m (f64/ 1.0 (f64 m))))
                 (check-fvec-finite
-                  (irfft-unpack-even (fp/complexvec-re inv) (fp/complexvec-im inv)
-                    (f64-vec-make n 0.0) 0 m)))))
+                  (irfft-unpack-even (fp/complexvec-re fwd) (fp/complexvec-im fwd)
+                    (f64-vec-make n 0.0) 0 m inv-m (f64- 0.0 inv-m))))))
            (t
             (if (not (fx= (fp/fftplan-n plan) n))
               (res/Err "fft: irfft plan length mismatch")
@@ -415,7 +414,7 @@
       ((or (fx<= n 0) (fx> n (fp/fft-max-len))) (res/Err "fft: invalid irfft target length"))
       (t
        (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
-         (match (fc/fft-plan-create pn)
+         (match (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'inverse))
            ((res/Err msg) (res/Err msg))
            ((res/Ok plan) (irfft-with-plan spec n plan)))))))
 
@@ -606,10 +605,10 @@
     -> (res/Result fp/ComplexMatrix str)
     (if (and (fp/is-pow2-p rows) (fp/is-pow2-p cols))
       (check-cmat-finite (fft2-pow2-fwd re im rows cols par-p))
-      (match (fc/fft-plan-create cols)
+      (match (fc/fft-plan-create-for cols 'complex)
         ((res/Err msg) (res/Err msg))
         ((res/Ok prows)
-         (match (fc/fft-plan-create rows)
+         (match (if (fx= rows cols) (res/Ok prows) (fc/fft-plan-create-for rows 'complex))
            ((res/Err msg) (res/Err msg))
            ((res/Ok pcols)
             (let* ((zc (f64-vec-make cols 0.0))
@@ -864,7 +863,7 @@
             (if (fx< tot 0)
               (res/Err "fft: stft output exceeds maximum length")
               (let ((pn (if (and (fx>= win-size 4) (fx= (fxand win-size 1) 0)) (fxshr win-size 1) win-size)))
-                (match (fc/fft-plan-create pn)
+                (match (fc/fft-plan-create-for pn (if (fx= pn win-size) 'complex 'forward))
                   ((res/Err msg) (res/Err msg))
                   ((res/Ok plan)
                    (let* (((oz !f64-vec) (f64-vec-make tot 0.0))

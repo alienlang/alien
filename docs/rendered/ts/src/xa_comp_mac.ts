@@ -1169,8 +1169,16 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [2n, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"];
   } else if (al_equal(name, "ffi-read-i64")) {
     return [2n, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"];
+  } else if (al_equal(name, "ffi-read-i64-fx")) {
+    return [2n, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"];
   } else if (al_equal(name, "ffi-write-i64")) {
     return [3n, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"];
+  } else if (al_equal(name, "ffi-read-i32")) {
+    return [2n, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"];
+  } else if (al_equal(name, "ffi-read-u32")) {
+    return [2n, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"];
+  } else if (al_equal(name, "ffi-write-i32")) {
+    return [3n, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"];
   } else if (al_equal(name, "ffi-read-f64")) {
     return [2n, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
   } else if (al_equal(name, "ffi-write-f64")) {
@@ -1205,6 +1213,22 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [5n, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"];
   } else if (al_equal(name, "ffi-parse-f64-to")) {
     return [5n, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"];
+  } else if (al_equal(name, "ffi-memeq")) {
+    return [5n, "rt_ffi_memeq", "rt_clo_ffi_memeq"];
+  } else if (al_equal(name, "ffi-read-leb128-to")) {
+    return [5n, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"];
+  } else if (al_equal(name, "ffi-read-zigzag-to")) {
+    return [5n, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"];
+  } else if (al_equal(name, "ffi-read-zigzag-array")) {
+    return [5n, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"];
+  } else if (al_equal(name, "ffi-write-leb128")) {
+    return [4n, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"];
+  } else if (al_equal(name, "ffi-write-zigzag")) {
+    return [4n, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"];
+  } else if (al_equal(name, "ffi-write-zigzag-from")) {
+    return [5n, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"];
+  } else if (al_equal(name, "ffi-write-zigzag-array")) {
+    return [5n, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"];
   } else if (al_equal(name, "ffi-read-f64-vec")) {
     return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
   } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
@@ -3652,7 +3676,7 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
     }
   } else if (al_equal(argc, 2n)) {
     if ((al_truthy(xaWordPure2P(hname)) ||
-      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8", "ffi-zeroize!")))) {
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u8", "ffi-zeroize!")))) {
       return 1n;
     } else {
       return 0n;
@@ -3664,13 +3688,13 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 4n)) {
-    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str"))) {
+    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if ((al_equal(argc, 5n) &&
-    al_truthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to")))) {
+    al_truthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to", "ffi-read-leb128-to", "ffi-read-zigzag-to", "ffi-read-zigzag-array", "ffi-write-zigzag-from", "ffi-write-zigzag-array")))) {
     return 1n;
   } else if ((al_equal(argc, 6n) && al_equal(hname, "ffi-scan-copy-json-str"))) {
     return 1n;
@@ -3682,6 +3706,8 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 export function xaTypBuiltinRetBool(hname: unknown, argc: unknown): unknown {
   if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq")))) {
+    return "bool";
+  } else if ((al_equal(argc, 5n) && al_equal(hname, "ffi-memeq"))) {
     return "bool";
   } else if (al_equal(argc, 1n)) {
     if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {

@@ -1150,13 +1150,16 @@ function xaAirRaTgtRegClass(tgt, r) {
   }
 }
 
-/** Shared x86-64 target descriptor builder parameterized by root, volatile-FP, and pinned register sets. */
+/** Shared x86-64 target descriptor builder parameterized by root, volatile-FP, pinned and reserved register sets. */
 // local
-function xaAirRaMkTargetX64(roots, fps, pinned) {
-  return xaAirRaMkTarget("x86-64", roots, null, ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], fps, null, pinned, ["r11"], 8n, ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], ["rax", "rdx", "rcx", "r8"]);
+function xaAirRaMkTargetX64(roots, fps, pinned, reserved) {
+  return xaAirRaMkTarget("x86-64", roots, null, ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"], fps, null, pinned, reserved, 8n, ["rdi", "rsi", "rdx", "rcx", "r8", "r9"], ["rax", "rdx", "rcx", "r8"]);
 }
 
-/** Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11`). */
+/**
+ * Defines the x86-64 target register descriptor (root `rbx/r14/r15`, pinned `r12/r13/rbp/rsp`, reserved `r11` and
+ * the scalar FP scratch `xmm15`, which every SysV caller-saved lowering temporary may clobber without a save).
+ */
 function xaAirRaTargetX64() {
   return xaAirRaMkTargetX64(["rbx", "r14", "r15"], [
     "xmm0",
@@ -1173,12 +1176,14 @@ function xaAirRaTargetX64() {
     "xmm11",
     "xmm12",
     "xmm13",
-    "xmm14",
-    "xmm15"
-  ], ["r12", "r13", "rbp", "rsp"]);
+    "xmm14"
+  ], ["r12", "r13", "rbp", "rsp"], ["r11", "xmm15"]);
 }
 
-/** Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`). */
+/**
+ * Defines the x86-64 r15-pinned-TC descriptor (x86-64 Android: root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, reserved
+ * `r11` and the FP scratch `xmm15`).
+ */
 function xaAirRaTargetX64R15() {
   return xaAirRaMkTargetX64(["rbx", "r14"], [
     "xmm0",
@@ -1195,17 +1200,22 @@ function xaAirRaTargetX64R15() {
     "xmm11",
     "xmm12",
     "xmm13",
-    "xmm14",
-    "xmm15"
-  ], ["r12", "r13", "r15", "rbp", "rsp"]);
+    "xmm14"
+  ], ["r12", "r13", "r15", "rbp", "rsp"], ["r11", "xmm15"]);
 }
 
-/** Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only). */
+/**
+ * Defines the Windows x64 descriptor (root `rbx/r14`, pinned `r12/r13/r15/rbp/rsp`, volatile FP `xmm0..xmm5` only;
+ * `xmm15` is callee-saved there, so lowering temporaries keep saving it).
+ */
 function xaAirRaTargetWin64() {
-  return xaAirRaMkTargetX64(["rbx", "r14"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r12", "r13", "r15", "rbp", "rsp"]);
+  return xaAirRaMkTargetX64(["rbx", "r14"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r12", "r13", "r15", "rbp", "rsp"], ["r11"]);
 }
 
-/** Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`). */
+/**
+ * Defines the x86-64 no-heap-regs descriptor unlocking `r12`/`r13` as callee-saved GPRs (`rbx/r14/r15/r12/r13`;
+ * reserved `r11` and the FP scratch `xmm15`, as in `xa-air-ra-target-x64`).
+ */
 function xaAirRaTargetX64Nhr() {
   return xaAirRaMkTargetX64(["rbx", "r14", "r15", "r12", "r13"], [
     "xmm0",
@@ -1222,12 +1232,14 @@ function xaAirRaTargetX64Nhr() {
     "xmm11",
     "xmm12",
     "xmm13",
-    "xmm14",
-    "xmm15"
-  ], ["rbp", "rsp"]);
+    "xmm14"
+  ], ["rbp", "rsp"], ["r11", "xmm15"]);
 }
 
-/** Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`). */
+/**
+ * Defines the x86-64 r15-pinned-TC no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, reserved `r11`
+ * and the FP scratch `xmm15`).
+ */
 function xaAirRaTargetX64R15Nhr() {
   return xaAirRaMkTargetX64(["rbx", "r14", "r12", "r13"], [
     "xmm0",
@@ -1244,14 +1256,16 @@ function xaAirRaTargetX64R15Nhr() {
     "xmm11",
     "xmm12",
     "xmm13",
-    "xmm14",
-    "xmm15"
-  ], ["r15", "rbp", "rsp"]);
+    "xmm14"
+  ], ["r15", "rbp", "rsp"], ["r11", "xmm15"]);
 }
 
-/** Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`). */
+/**
+ * Defines the Windows x64 no-heap-regs descriptor (`rbx/r14/r12/r13`, pinned `r15/rbp/rsp`, volatile FP `xmm0..xmm5`;
+ * `xmm15` stays callee-saved, as in `xa-air-ra-target-win64`).
+ */
 function xaAirRaTargetWin64Nhr() {
-  return xaAirRaMkTargetX64(["rbx", "r14", "r12", "r13"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r15", "rbp", "rsp"]);
+  return xaAirRaMkTargetX64(["rbx", "r14", "r12", "r13"], ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"], ["r15", "rbp", "rsp"], ["r11"]);
 }
 
 /** Map an x86-64 RA target descriptor to its matching no-heap-regs twin (unlocking `r12`/`r13`), or unchanged if already unlocked/non-x64. */

@@ -110,11 +110,12 @@
   ;; String parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Accumulates unescaped segments and decodes escape sequences until closing quote or error; k counts the chunks
-  ;; since the last collapse, so an escape-heavy body keeps one list cell per 64 chunks (see collapse-top).
+  ;; Scans the next unescaped span after an escape or a bounded chunk-list collapse.
   (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts) (k i64)) -> (values bool str i64)
-    (let ((j (scan/scan-plain s i n)))
-      (if (fx>= j n)
+    (parse-str-at s i (scan/scan-plain s i n) n acc k))
+  ;; Handles a previously scanned string stop without changing its offset or chunk budget.
+  (def- parse-str-at ((s str) (i i64) (j i64) (n i64) (acc StrParts) (k i64)) -> (values bool str i64)
+    (if (fx>= j n)
         (values nil "unterminated JSON string" j)
         (let ((b (byte s j)))
           (cond
@@ -164,16 +165,15 @@
                        (values nil "unpaired low surrogate in JSON string" j))
                       (t
                        (parse-str-loop s (fx+ j 6) n (cons (utf8-encode u1) acc1) k1)))))
-                 (else (values nil "unknown escape in JSON string" j))))))))))
+                 (else (values nil "unknown escape in JSON string" j)))))))))
 
-  ;; Parses a quoted JSON string token starting at opening quote index i. An escape-free ASCII body ends at the first
-  ;; special byte, so it costs one SIMD scan and one copy; any other body takes the full validating loop.
+  ;; Parses a quoted JSON string starting at its opening quote, without rescanning the initial span on escape.
   (def- parse-string ((s str) (i i64) (n i64)) -> (values bool str i64)
-    (let* ((i1 (fx+ i 1))
-           (j (bytes-find-json-special s i1 n)))
-      (if (and (fx< j n) (fx= (byte s j) 34))
-        (values t (sub s i1 j) (fx+ j 1))
-        (parse-str-loop s i1 n nil 0))))
+    (let* ((i1 (fx+ i 1)) (j (bytes-find-json-special s i1 n)))
+      (cond ((fx>= j n) (values nil "unterminated JSON string" j))
+            ((fx= (byte s j) 34) (values t (sub s i1 j) (fx+ j 1)))
+            ((fx< (byte s j) 128) (parse-str-at s i1 j n nil 0))
+            (t (let ((k (scan/scan-plain s j n))) (parse-str-at s i1 k n nil 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Number parser (RFC 8259 strict)

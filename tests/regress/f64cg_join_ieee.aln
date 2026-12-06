@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Unboxed f64 `if`/`cond` joins (loop-carried, non-loop, let-bound, nested, escaping, multi-value) must keep IEEE
+;; semantics: NaN never wins an ordered compare, -0.0 keeps its sign, infinities and subnormals flow through.
+(def- nan () -> f64 (f64/ 0.0 0.0))
+(def- pinf () -> f64 (f64/ 1.0 0.0))
+(def- fresh ((n i64)) -> !f64-vec (f64-vec-make n 0.0))
+(def- fill ((v !f64-vec) (xs list) (i i64)) -> f64-vec
+  (if (null xs) v (fill (f64-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+(def- vec-of ((xs list)) -> f64-vec (fill (fresh (len xs)) xs 0))
+;; Running min / max through loop-carried joins.
+(def- vmin ((v f64-vec) (i i64) (m f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) m (let ((x (f64-vec-ref v i))) (vmin v (fx+ i 1) (if (f64< x m) x m)))))
+(def- vmax ((v f64-vec) (i i64) (m f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) m (let ((x (f64-vec-ref v i))) (vmax v (fx+ i 1) (if (f64> x m) x m)))))
+;; Let-bound nested join feeding arithmetic.
+(def- clamp-sum ((v f64-vec) (i i64) (lo f64) (hi f64) (acc f64)) -> f64
+  (if (fx>= i (f64-vec-len v))
+    acc
+    (let* ((x (f64-vec-ref v i))
+           (c
+             (cond
+               ((f64< x lo) lo)
+               ((f64> x hi) hi)
+               (t x))))
+      (clamp-sum v (fx+ i 1) lo hi (f64+ acc c)))))
+;; Three-arm cond join, sign of zero observable through 1/x.
+(def- sgn ((x f64)) -> f64 (cond ((f64< x 0.0) -1.0) ((f64> x 0.0) 1.0) (t x)))
+(def- recips ((v f64-vec) (i i64) (acc list)) -> list
+  (if (fx>= i (f64-vec-len v)) (reverse acc)
+    (recips v (fx+ i 1) (cons (f64/ 1.0 (sgn (f64-vec-ref v i))) acc))))
+;; Join whose value escapes boxed (consed) on the exit path and is also used unboxed in the loop.
+(def- abs-sum-last ((v f64-vec) (i i64) (s f64) (last f64)) -> list
+  (if (fx>= i (f64-vec-len v))
+    (list s last)
+    (let* ((x (f64-vec-ref v i))
+           (a (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (abs-sum-last v (fx+ i 1) (f64+ s a) a))))
+;; Multi-value self-tail loop with an f64 accumulator.
+(def- stats ((v f64-vec) (i i64) (s f64) (neg i64) (big i64)) -> (values f64 i64 i64)
+  (if (fx>= i (f64-vec-len v))
+    (values s neg big)
+    (let ((x (f64-vec-ref v i)))
+      (stats v (fx+ i 1) (if (f64= x x) (f64+ s x) s) (if (f64< x 0.0) (fx+ neg 1) neg) (if (f64> x 1.0e300) (fx+ big 1) big)))))
+;; Join of a raw parameter and a constant in a non-tail position.
+(def- pick-scale ((x f64) (k i64)) -> f64 (f64* 2.0 (if (fx> k 0) x -0.0)))
+(def main ()
+  (let* ((n (nan))
+         (inf (pinf))
+         (-inf (f64- 0.0 (pinf)))
+         (v (vec-of (list 3.5 n -0.0 0.0 5e-324 -inf 1.0e308 inf -2.2250738585072014e-308 2.5)))
+         (w (vec-of (list 0.0 -0.0 n 2.0 -2.0))))
+    (bind (s neg big) (stats v 0 0.0 0 0)
+      (list (vmin v 0 inf) (vmax v 0 -inf) (vmin w 0 inf) (vmax w 0 -inf)
+            (vmin (vec-of (list n n)) 0 7.0) (vmax (vec-of (list -0.0)) 0 0.0) (vmax (vec-of (list 0.0)) 0 -0.0)
+            (clamp-sum w 0 -1.0 1.0 0.0) (clamp-sum (vec-of (list 5e-324 -5e-324 n)) 0 0.0 1.0 0.0)
+            (recips w 0 nil) (abs-sum-last (vec-of (list -1.5 2.25 -0.0)) 0 0.0 0.0)
+            (f64= s s) neg big (pick-scale 1.25 1) (pick-scale 1.25 0) (f64/ 1.0 (pick-scale 1.25 0))))))

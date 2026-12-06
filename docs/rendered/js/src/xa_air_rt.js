@@ -1486,15 +1486,15 @@ function xaAirRtSGuarded(specs, st) {
 }
 
 /**
- * Guard specs for a span-byte (`span >= 1`) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
- * "end" (only idx + span <= len unproven) or "none" (index proven; sub-64-bit stores keep their value guard).
- * Signed compares fail closed on negative lengths: for span = 1, idx >= len traps; for span > 1, len < span traps
- * and then idx u> len - span rejects both negative and out-of-range idx without wrapping.
+ * Guard specs for a checked access. For span > 1, guard len before computing len - span, unless "range" proves
+ * len >= span. The unsigned comparison rejects both negative and too-large indices. "none" keeps no index checks.
  */
 function xaAirRtSIdxSpecs(mode, len_2, idx, span) {
   const neg = ["l.lt", idx, [sym("imm-i"), 0n]];
   const hasEnd = (al_equal(mode, "both") || al_equal(mode, "end"));
-  if ((!(al_truthy(hasEnd) || al_equal(mode, "neg") || al_equal(mode, "none")))) {
+  if (((span > 1n) && al_equal(mode, "range"))) {
+    return [["subk", len_2, span], ["l.ugt", idx, sym("tmp")]];
+  } else if ((!(al_truthy(hasEnd) || al_equal(mode, "neg") || al_equal(mode, "none")))) {
     throw new Error(("xa-air-rt: unknown typed Alien-S check mode " + al_str(mode)));
   } else if (((span > 1n) && al_truthy(hasEnd))) {
     return [["l.lt", len_2, [sym("imm-i"), span]], ["subk", len_2, span], ["l.ugt", idx, sym("tmp")]];
@@ -1550,10 +1550,12 @@ function xaAirRtSWidthTy(w) {
   }
 }
 
-/** Adds a positive constant byte offset onto idx inside an already-guarded block; returns (op . st). */
+/** Adds the field offset after checking the base. A literal base index stays a single displacement. */
 function xaAirRtSAddOff(idx, off, st) {
   if ((off === 0n)) {
     return cons(idx, st);
+  } else if (al_eq(xaAirVOpTag(idx), sym("imm-i"))) {
+    return cons([sym("imm-i"), xaAirOptI64Wrap((xaAirVOpArg1(idx) + off))], st);
   } else {
     const r = xaAirRtEmit1("fo_", "i64", "l.add", [idx, [sym("imm-i"), off]], st);
     return cons(head(head(r)), tail(r));

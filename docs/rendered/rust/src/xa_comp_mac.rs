@@ -1146,8 +1146,16 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"]
     } else if (name == "ffi-read-i64") {
         vec![2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"]
+    } else if (name == "ffi-read-i64-fx") {
+        vec![2, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"]
     } else if (name == "ffi-write-i64") {
         vec![3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"]
+    } else if (name == "ffi-read-i32") {
+        vec![2, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"]
+    } else if (name == "ffi-read-u32") {
+        vec![2, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"]
+    } else if (name == "ffi-write-i32") {
+        vec![3, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"]
     } else if (name == "ffi-read-f64") {
         vec![2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
     } else if (name == "ffi-write-f64") {
@@ -1182,6 +1190,22 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
     } else if (name == "ffi-parse-f64-to") {
         vec![5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"]
+    } else if (name == "ffi-memeq") {
+        vec![5, "rt_ffi_memeq", "rt_clo_ffi_memeq"]
+    } else if (name == "ffi-read-leb128-to") {
+        vec![5, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"]
+    } else if (name == "ffi-read-zigzag-to") {
+        vec![5, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"]
+    } else if (name == "ffi-read-zigzag-array") {
+        vec![5, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"]
+    } else if (name == "ffi-write-leb128") {
+        vec![4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"]
+    } else if (name == "ffi-write-zigzag") {
+        vec![4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"]
+    } else if (name == "ffi-write-zigzag-from") {
+        vec![5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"]
+    } else if (name == "ffi-write-zigzag-array") {
+        vec![5, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"]
     } else if (name == "ffi-read-f64-vec") {
         vec![2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
     } else if (name == "ffi-read-f64-vec-into!") {
@@ -3584,7 +3608,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
         }
     } else if (argc == 2) {
         if (al_truthy(&(xa_word_pure2_p(hname))) ||
-            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8", "ffi-zeroize!")))) {
+            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u8", "ffi-zeroize!")))) {
             1
         } else {
             0
@@ -3596,13 +3620,13 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 4) {
-        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str"))) {
+        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag"))) {
             1
         } else {
             0
         }
     } else if ((argc == 5) &&
-        al_truthy(&(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to")))) {
+        al_truthy(&(xa_str_in(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to", "ffi-read-leb128-to", "ffi-read-zigzag-to", "ffi-read-zigzag-array", "ffi-write-zigzag-from", "ffi-write-zigzag-array")))) {
         1
     } else if ((argc == 6) && (hname == "ffi-scan-copy-json-str")) {
         1
@@ -3614,6 +3638,8 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
     if ((argc == 3) && al_truthy(&(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq")))) {
+        "bool"
+    } else if ((argc == 5) && (hname == "ffi-memeq")) {
         "bool"
     } else if (argc == 1) {
         if al_truthy(&(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {

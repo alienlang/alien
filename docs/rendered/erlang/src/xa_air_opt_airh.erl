@@ -395,6 +395,9 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                     (Rtn =:= "rt_b_bytes_find_byte_in") orelse
                     (Rtn =:= "rt_b_bytes_find_non_ascii") orelse
                     (Rtn =:= "rt_ffi_read_u8") orelse
+                    (Rtn =:= "rt_ffi_read_i64_fx") orelse
+                    (Rtn =:= "rt_ffi_read_i32") orelse
+                    (Rtn =:= "rt_ffi_read_u32") orelse
                     (Rtn =:= "rt_ffi_memcpy") orelse
                     (Rtn =:= "rt_ffi_memset") orelse
                     (Rtn =:= "rt_ffi_find_json_special") orelse
@@ -402,9 +405,17 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                     (Rtn =:= "rt_ffi_copy_at") orelse
                     (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
                     (Rtn =:= "rt_ffi_parse_i64_to") orelse
-                    (Rtn =:= "rt_ffi_parse_f64_to")) of
+                    (Rtn =:= "rt_ffi_read_leb128_to") orelse
+                    (Rtn =:= "rt_ffi_read_zigzag_to") orelse
+                    (Rtn =:= "rt_ffi_read_zigzag_array") orelse
+                    (Rtn =:= "rt_ffi_parse_f64_to") orelse
+                    (Rtn =:= "rt_ffi_write_leb128") orelse
+                    (Rtn =:= "rt_ffi_write_zigzag") orelse
+                    (Rtn =:= "rt_ffi_write_zigzag_from") orelse
+                    (Rtn =:= "rt_ffi_write_zigzag_array")) of
                     true -> "fix";
                     false -> case ((Rtn =:= "rt_ffi_write_i64") orelse
+                        (Rtn =:= "rt_ffi_write_i32") orelse
                         (Rtn =:= "rt_ffi_write_u8") orelse
                         (Rtn =:= "rt_ffi_write_f64")) of
                         true -> ["tag", 7];
@@ -2953,16 +2964,28 @@ xa_air_opt_h_inline_leaf_rt_p(RtName) ->
             ((RtName =:= "rt_ffi_find_json_special") orelse
                 (RtName =:= "rt_ffi_skip_json_ws") orelse
                 (RtName =:= "rt_ffi_span_eq") orelse
+                (RtName =:= "rt_ffi_memeq") orelse
                 (RtName =:= "rt_ffi_copy_at") orelse
                 (RtName =:= "rt_ffi_memcpy") orelse
                 (RtName =:= "rt_ffi_memset") orelse
                 (RtName =:= "rt_ffi_read_u8") orelse
                 (RtName =:= "rt_ffi_write_u8") orelse
+                (RtName =:= "rt_ffi_read_i64_fx") orelse
+                (RtName =:= "rt_ffi_read_i32") orelse
+                (RtName =:= "rt_ffi_read_u32") orelse
+                (RtName =:= "rt_ffi_write_i32") orelse
                 (RtName =:= "rt_ffi_write_i64") orelse
                 (RtName =:= "rt_ffi_write_f64") orelse
                 (RtName =:= "rt_ffi_scan_copy_json_str") orelse
                 (RtName =:= "rt_ffi_parse_i64_to") orelse
-                (RtName =:= "rt_ffi_parse_f64_to"))
+                (RtName =:= "rt_ffi_read_leb128_to") orelse
+                (RtName =:= "rt_ffi_read_zigzag_to") orelse
+                (RtName =:= "rt_ffi_read_zigzag_array") orelse
+                (RtName =:= "rt_ffi_parse_f64_to") orelse
+                (RtName =:= "rt_ffi_write_leb128") orelse
+                (RtName =:= "rt_ffi_write_zigzag") orelse
+                (RtName =:= "rt_ffi_write_zigzag_from") orelse
+                (RtName =:= "rt_ffi_write_zigzag_array"))
     end.
 
 %% True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.

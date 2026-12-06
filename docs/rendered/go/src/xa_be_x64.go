@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -486,16 +486,28 @@ func xaBeX64FfiNogcP(nm any) any {
 	return (alEqual(nm, "rt_ffi_find_json_special") ||
 		alEqual(nm, "rt_ffi_skip_json_ws") ||
 		alEqual(nm, "rt_ffi_span_eq") ||
+		alEqual(nm, "rt_ffi_memeq") ||
 		alEqual(nm, "rt_ffi_copy_at") ||
 		alEqual(nm, "rt_ffi_memcpy") ||
 		alEqual(nm, "rt_ffi_memset") ||
 		alEqual(nm, "rt_ffi_read_u8") ||
 		alEqual(nm, "rt_ffi_write_u8") ||
+		alEqual(nm, "rt_ffi_read_i64_fx") ||
+		alEqual(nm, "rt_ffi_read_i32") ||
+		alEqual(nm, "rt_ffi_read_u32") ||
+		alEqual(nm, "rt_ffi_write_i32") ||
 		alEqual(nm, "rt_ffi_write_i64") ||
 		alEqual(nm, "rt_ffi_write_f64") ||
 		alEqual(nm, "rt_ffi_scan_copy_json_str") ||
 		alEqual(nm, "rt_ffi_parse_i64_to") ||
-		alEqual(nm, "rt_ffi_parse_f64_to"))
+		alEqual(nm, "rt_ffi_parse_f64_to") ||
+		alEqual(nm, "rt_ffi_read_leb128_to") ||
+		alEqual(nm, "rt_ffi_read_zigzag_to") ||
+		alEqual(nm, "rt_ffi_read_zigzag_array") ||
+		alEqual(nm, "rt_ffi_write_leb128") ||
+		alEqual(nm, "rt_ffi_write_zigzag") ||
+		alEqual(nm, "rt_ffi_write_zigzag_from") ||
+		alEqual(nm, "rt_ffi_write_zigzag_array"))
 }
 
 // Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
@@ -2644,6 +2656,57 @@ func xaBeX64XmmRestIns(fr any, xreg any, base any, disp any) any {
 	}
 }
 
+// True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
+// assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
+func xaBeX64XmmFreeP(fr any, x any) any {
+	return ((x == 15) && (alLen(fr) > 27) && (!(alVecRef(fr, 27) == nil)))
+}
+
+// Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
+func xaBeX64EmitXmmTmpSave(fr any, base any, disp any, x any, st any) any {
+	if alTruthy(xaBeX64XmmFreeP(fr, x)) {
+		return st
+	} else {
+		return xaBeX64Emit(xaBeX64XmmSaveIns(fr, base, disp, x), st)
+	}
+}
+
+// Restore XMM temporary `x` from `[base + disp]` after a lowering clobbered it, unless it is the free FP scratch.
+func xaBeX64EmitXmmTmpRest(fr any, x any, base any, disp any, st any) any {
+	if alTruthy(xaBeX64XmmFreeP(fr, x)) {
+		return st
+	} else {
+		return xaBeX64Emit(xaBeX64XmmRestIns(fr, x, base, disp), st)
+	}
+}
+
+// Save XMM temporary `x` with explicit store opcode `op` (96 movsd, 98 movupd) unless it is the free FP scratch.
+func xaBeX64EmitXmmTmpSaveOp(fr any, op any, disp any, x any, st any) any {
+	if alTruthy(xaBeX64XmmFreeP(fr, x)) {
+		return st
+	} else {
+		return xaBeX64Emit([]any{op, 5, disp, x}, st)
+	}
+}
+
+// Restore XMM temporary `x` with explicit load opcode `op` (95 movsd, 97 movupd) unless it is the free FP scratch.
+func xaBeX64EmitXmmTmpRestOp(fr any, op any, x any, disp any, st any) any {
+	if alTruthy(xaBeX64XmmFreeP(fr, x)) {
+		return st
+	} else {
+		return xaBeX64Emit([]any{op, x, 5, disp}, st)
+	}
+}
+
+// Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+func xaBeX64FrWithScratch(fr any, target any) any {
+	if (alLen(fr) > 27) {
+		return fr
+	} else {
+		return xaAirListToVec(append(xaBeX64VecToList(fr), []any{xaAirRaTgtIsReservedP(target, "xmm15")}))
+	}
+}
+
 // Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 func xaBeX64StoreXmm(xloc any, xreg any, fr any, st any) any {
 	tag := alHead(xloc)
@@ -3912,7 +3975,9 @@ func xaBeX64MirInstsLoop(insts any, i any, n any, vmap any, vrepM any, target an
 }
 
 // Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
-// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry.
+// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
+// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
+// unlock needs an uncounted frame, which a cold safepoint's save plan would count).
 // local
 func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any, allCallerClobs any, nogcFns any, acc any, fmask any, cloRev any) any {
 	if (i >= n) {
@@ -3922,7 +3987,8 @@ func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 		op0 := xaAirInstOp(ins)
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
-		mi := xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns)
+		mi0 := xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns)
+		mi := func() any { if ((fmask & 5120) == 1024) { return xaBeX64MirColdCall(op, mi0) }; return mi0 }()
 		extra := func() any {
 			if ((c0 == 104) && alEqual(op, "h.case")) {
 				return 512
@@ -3952,6 +4018,56 @@ func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 	}
 }
 
+// True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
+// cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
+// the arena scrub plan does not cover the save slots.
+func xaBeX64ColdCspOkP(blocks any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blocks, i)), "handler")) {
+		return nil
+	} else if alTruthy(xaBeX64InstsOpenRegionP(
+		xaAirBlkInsts(xaAirVBlkAt(blocks, i)),
+		0,
+		xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blocks, i))),
+	)) {
+		return nil
+	} else {
+		return xaBeX64ColdCspOkP(blocks, alWrap((i + 1)), n)
+	}
+}
+
+// True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`.
+func xaBeX64InstsOpenRegionP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		op := alStr(xaAirInstOp(xaAirVInstAt(insts, i)))
+		return (alEqual(op, "h.catch.enter") || alEqual(op, "h.arena.enter"))
+	}()) {
+		return true
+	} else {
+		return xaBeX64InstsOpenRegionP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
+// live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
+// around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
+func xaBeX64MirColdCall(op any, mi any) any {
+	fl := xaAirRaMinstFlags(mi)
+	if ((!((fl & 2) == 0)) &&
+		((fl & 256) == 0) &&
+		(alEqual(op, "call.rt") ||
+			alEqual(op, "call") ||
+			alEqual(op, "call.u") ||
+			alEqual(op, "call.clo"))) {
+		return xaAirRaMkMinst(alVecRef(mi, 0), alVecRef(mi, 1), alVecRef(mi, 2), nil, (fl | 256))
+	} else {
+		return mi
+	}
+}
+
 // Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
 // layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
 func xaBeX64NoreturnRtP(nm any) any {
@@ -3978,7 +4094,7 @@ func xaBeX64NoreturnRtP(nm any) any {
 // Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 // Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 // local
-func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, nogcFns any, cloRev any, blkAcc any, spP any, catchP any) any {
+func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, nogcFns any, cloRev any, blkAcc any, spP any, catchP any, cspOff any) any {
 	if (i >= n) {
 		cloVids := reverse(cloRev)
 		blks := xaAirListToVec(reverse(blkAcc))
@@ -3997,7 +4113,7 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		battrs := xaAirBlkAttrs(blk)
 		insts := xaAirBlkInsts(blk)
 		ni := xaAirVNinsts(insts)
-		coldSeed := func() any {
+		coldSeed := (cspOff | func() any {
 			if (pairp(battrs) && alTruthy(xaAirVHasAttrP(battrs, "cold"))) {
 				return 1024
 			} else if (i == 0) {
@@ -4005,7 +4121,7 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 			} else {
 				return 0
 			}
-		}()
+		}())
 		handlerP := alAnd(pairp(battrs), func() any { return xaAirVHasAttrP(battrs, "handler") })
 		params := alVecRef(bpvids, i)
 		miRes := xaBeX64MirInstsRev(
@@ -4091,6 +4207,7 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 			alCons(mblk, blkAcc),
 			alOr(spP, func() any { return blkSp }),
 			alOr(catchP, func() any { return blkCatch }),
+			cspOff,
 		)
 	}
 }
@@ -4124,6 +4241,7 @@ func xaBeX64BuildMirNogc(airFn any, target any, nogcFns any) any {
 		}
 	}()
 	mirVrepM := func() any { if alTruthy(xaBeX64VregsHasFpP(vregs, 0, alLen(vregs))) { return vrepM }; return nil }()
+	cspOff := func() any { if (alTruthy(xaAirRaTgtIsPinnedP(target, "r12")) && alTruthy(xaBeX64ColdCspOkP(blocks, 0, nblks))) { return 0 }; return 4096 }()
 	bres := xaBeX64MirBlocksLoop(
 		blocks,
 		0,
@@ -4140,6 +4258,7 @@ func xaBeX64BuildMirNogc(airFn any, target any, nogcFns any) any {
 		nil,
 		nil,
 		nil,
+		cspOff,
 	)
 	return []any{
 		xaAirRaMkMfn(

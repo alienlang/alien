@@ -1251,18 +1251,40 @@ public final class AndroidViewBackend implements AlienViewBackend {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         transitionOverlayLayer.setVisibility(View.VISIBLE);
 
+        final float widthPx = (float) rootContainer.getWidth();
         final float shiftPx = (plan.style == AlienNavTransition.STYLE_SLIDE)
-            ? ((plan.kind == AlienNavTransition.Kind.PUSH ? -0.25f : 0.25f) * rootContainer.getWidth())
+            ? ((plan.kind == AlienNavTransition.Kind.PUSH ? -0.18f : 0.28f) * widthPx)
             : 0f;
+        final View enteringTarget = (modalLayer.getVisibility() == View.VISIBLE && modalLayer.getChildCount() > 0)
+            ? modalLayer.getChildAt(modalLayer.getChildCount() - 1)
+            : mainLayer;
+        final float enterStartPx = (plan.style == AlienNavTransition.STYLE_SLIDE)
+            ? ((plan.kind == AlienNavTransition.Kind.PUSH ? 0.28f : -0.12f) * widthPx)
+            : 0f;
+        if (enteringTarget != null) {
+            if (enterStartPx != 0f) enteringTarget.setTranslationX(enterStartPx);
+            if (plan.style == AlienNavTransition.STYLE_FADE || plan.kind == AlienNavTransition.Kind.PUSH) {
+                enteringTarget.setAlpha(0.0f);
+            }
+        }
         ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
-        va.setDuration(AlienNavTransition.TRANSITION_DURATION_MS);
+        va.setDuration(plan.kind == AlienNavTransition.Kind.PUSH ? 280L : 220L);
         va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator anim) {
-                float u = ((Float) anim.getAnimatedValue()).floatValue();
+                float raw = ((Float) anim.getAnimatedValue()).floatValue();
+                /* Smooth cubic decelerate matching Material 3 Emphasized feel. */
+                float inv = 1.0f - raw;
+                float u = 1.0f - inv * inv * inv;
                 overlay.setAlpha(1.0f - u);
                 if (shiftPx != 0f) {
                     overlay.setTranslationX(shiftPx * u);
+                }
+                if (enteringTarget != null) {
+                    if (enterStartPx != 0f) enteringTarget.setTranslationX(enterStartPx * (1.0f - u));
+                    if (plan.style == AlienNavTransition.STYLE_FADE || plan.kind == AlienNavTransition.Kind.PUSH) {
+                        enteringTarget.setAlpha(u);
+                    }
                 }
             }
         });
@@ -1271,6 +1293,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
             public void onAnimationEnd(Animator animation) {
                 if (activeTransitionAnimator == animation) {
                     activeTransitionAnimator = null;
+                }
+                if (enteringTarget != null) {
+                    enteringTarget.setTranslationX(0f);
+                    enteringTarget.setAlpha(1.0f);
                 }
                 transitionOverlayLayer.removeAllViews();
                 transitionOverlayLayer.setVisibility(View.GONE);

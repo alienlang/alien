@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 228 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3771,57 +3771,93 @@ export function xaAirLRccPushClausesCtx(cls: unknown, ctx: unknown, caseP: unkno
 }
 
 /**
- * Push the arguments of a binary/unary f64 builtin, skipping a `p` operand the builtin consumes unboxed (a binary
- * operand needs the other operand statically f64).
+ * True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
+ * `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
  */
-export function xaAirLRccPushF64Args(args: unknown, p: unknown, cls: unknown, fpar: unknown, fnSigs: unknown, stk: unknown): unknown {
+export function xaAirLRccKnownF64TailsP(stk: unknown, fpar: unknown, fnSigs: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const e = head(stk);
+    const hn0 = ((pairp(e) && symbolp(head(e))) ? symbolToString(head(e)) : "");
+    if ((al_equal(hn0, "if") && pairp(tail(e)) && pairp(tail(tail(e))) && pairp(tail(tail(tail(e)))))) {
+      return xaAirLRccKnownF64TailsP(cons(nth(2n, e), cons(nth(3n, e), tail(stk))), fpar, fnSigs);
+    } else if (al_equal(hn0, "cond")) {
+      return xaAirLRccKnownF64TailsP(xaAirLRccCondTails(tail(e), tail(stk)), fpar, fnSigs);
+    } else if (((al_equal(hn0, "let") || al_equal(hn0, "let*")) && pairp(tail(e)) && pairp(tail(tail(e))))) {
+      return xaAirLRccKnownF64TailsP(xaAirLRccPushLast(tail(tail(e)), tail(stk)), fpar, fnSigs);
+    } else if (al_truthy(xaAirLRccKnownF64P(e, fpar, fnSigs))) {
+      return xaAirLRccKnownF64TailsP(tail(stk), fpar, fnSigs);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
+ * `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
+ */
+export function xaAirLRccCondTails(cls: unknown, stk: unknown): unknown {
+  if ((!pairp(cls))) {
+    return cons(null, stk);
+  } else if ((!(pairp(head(cls)) && pairp(tail(head(cls)))))) {
+    return cons(null, stk);
+  } else if (((tail(cls) === null) &&
+    symbolp(head(head(cls))) &&
+    (al_equal(symbolToString(head(head(cls))), "t") ||
+      al_equal(symbolToString(head(head(cls))), "else")))) {
+    return xaAirLRccPushLast(tail(head(cls)), stk);
+  } else {
+    return xaAirLRccCondTails(tail(cls), xaAirLRccPushLast(tail(head(cls)), stk));
+  }
+}
+
+/**
+ * Push the operands of a binary/unary f64 builtin: an operand H->L lowering consumes unboxed gets context 'f64 (a
+ * binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads the box),
+ * the others 'none.
+ */
+export function xaAirLRccPushF64Args(args: unknown, cls: unknown, fpar: unknown, fnSigs: unknown, stk: unknown): unknown {
   if (((cls === 2n) && pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
     const a = head(args);
     const b = head(tail(args));
-    const ap = (symbolp(a) && al_equal(symbolToString(a), p));
-    const bp = (symbolp(b) && al_equal(symbolToString(b), p));
-    const s1 = (
-      (al_truthy(ap) && al_truthy(xaAirLRccKnownF64P(b, fpar, fnSigs)))
-        ? stk
-        : cons(cons(a, sym("none")), stk)
+    return cons(
+      cons(b, (al_truthy(xaAirLRccKnownF64TailsP([a], fpar, fnSigs)) ? sym("f64") : sym("none"))),
+      cons(
+        cons(a, (al_truthy(xaAirLRccKnownF64TailsP([b], fpar, fnSigs)) ? sym("f64") : sym("none"))),
+        stk
+      )
     );
-    if ((al_truthy(bp) && al_truthy(xaAirLRccKnownF64P(a, fpar, fnSigs)))) {
-      return s1;
-    } else {
-      return cons(cons(b, sym("none")), s1);
-    }
-  } else if (((cls === 1n) &&
-    pairp(args) &&
-    (tail(args) === null) &&
-    symbolp(head(args)) &&
-    al_equal(symbolToString(head(args)), p))) {
-    return stk;
+  } else if (((cls === 1n) && pairp(args) && (tail(args) === null))) {
+    return cons(cons(head(args), sym("f64")), stk);
   } else {
     return xaAirLRccPushNone(args, stk);
   }
 }
 
-/** Push the arguments of a raw-convention call, skipping a `p` argument at a raw-`f64` position. */
-export function xaAirLRccPushCallArgs(args: unknown, ptys: unknown, p: unknown, stk: unknown): unknown {
+/**
+ * Push the arguments of a raw-convention call: one at a raw-`f64` position gets context 'f64 (the caller unboxes it),
+ * the others 'none.
+ */
+export function xaAirLRccPushCallArgs(args: unknown, ptys: unknown, stk: unknown): unknown {
   if ((!pairp(args))) {
     return stk;
   } else {
-    return xaAirLRccPushCallArgs(tail(args), (pairp(ptys) ? tail(ptys) : null), p, (
-      (pairp(ptys) &&
-        al_equal(head(ptys), "f64") &&
-        symbolp(head(args)) &&
-        al_equal(symbolToString(head(args)), p))
-        ? stk
-        : cons(cons(head(args), sym("none")), stk)
+    return xaAirLRccPushCallArgs(tail(args), (pairp(ptys) ? tail(ptys) : null), cons(
+      cons(head(args), ((pairp(ptys) && al_equal(head(ptys), "f64")) ? sym("f64") : sym("none"))),
+      stk
     ));
   }
 }
 
 /**
  * Profitability check for a raw `f64` parameter `p`: true when every occurrence in the body is consumed unboxed (an f64
- * builtin operand, a raw-position argument of a raw-convention call in `pm`, or a tail result of a raw-return
- * function when `rraw`), so the callee never needs to box it. Worklist items are `(expr . ctx)`, ctx 'tail or 'none.
- * Correctness does not depend on this (H->L lowering boxes whenever a use needs the box).
+ * builtin operand, a raw-position argument of a raw-convention call in `pm`, a packed setter lane, or a tail result of
+ * a raw-return function when `rraw`, also through the arms of an `if`/`cond` and the tail of a `let` in such a
+ * position: H->L lowering keeps that join unboxed), so the callee never needs to box it. Worklist items are
+ * `(expr . ctx)`, ctx 'tail, 'f64 (consumed unboxed) or 'none. Correctness does not depend on this (H->L lowering
+ * boxes whenever a use needs the box).
  */
 export function xaAirLRccUsesOkP(stk: unknown, p: unknown, rraw: unknown, fpar: unknown, pm: unknown, fnSigs: unknown): unknown {
   if ((stk === null)) {
@@ -3832,7 +3868,9 @@ export function xaAirLRccUsesOkP(stk: unknown, p: unknown, rraw: unknown, fpar: 
     const tl = tail(it);
     const rem = tail(stk);
     if (symbolp(e)) {
-      if ((al_equal(symbolToString(e), p) && (!(al_truthy(rraw) && al_eq(tl, sym("tail")))))) {
+      if ((al_equal(symbolToString(e), p) &&
+        (!(al_eq(tl, sym("f64")))) &&
+        (!(al_truthy(rraw) && al_eq(tl, sym("tail")))))) {
         return null;
       } else {
         return xaAirLRccUsesOkP(rem, p, rraw, fpar, pm, fnSigs);
@@ -3861,7 +3899,7 @@ export function xaAirLRccUsesOkP(stk: unknown, p: unknown, rraw: unknown, fpar: 
         pairp(args)
           ? cons(cons(head(args), sym("none")), xaAirLRccPushBody(tail(args), tl, rem))
           : rem
-      ) : ((al_equal(hn0, "progn") || al_equal(hn0, "and") || al_equal(hn0, "or")) ? xaAirLRccPushBody(args, tl, rem) : (al_equal(hn0, "lambda") ? xaAirLRccPushNone(args, rem) : ((cls > 0n) ? xaAirLRccPushF64Args(args, p, cls, fpar, fnSigs, rem) : (al_truthy(xaAirLRccFsetP(hn, args, fnSigs)) ? xaAirLRccPushSetArgs(args, p, rem) : (al_truthy(xaSbHasP(hn0, pm)) ? xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), p, rem) : xaAirLRccPushNone(args, rem))))))))))), p, rraw, fpar, pm, fnSigs);
+      ) : (al_equal(hn0, "progn") ? xaAirLRccPushBody(args, tl, rem) : ((al_equal(hn0, "and") || al_equal(hn0, "or")) ? xaAirLRccPushBody(args, (al_eq(tl, sym("f64")) ? sym("none") : tl), rem) : (al_equal(hn0, "lambda") ? xaAirLRccPushNone(args, rem) : ((cls > 0n) ? xaAirLRccPushF64Args(args, cls, fpar, fnSigs, rem) : (al_truthy(xaAirLRccFsetP(hn, args, fnSigs)) ? xaAirLRccPushSetArgs(args, rem) : (al_truthy(xaSbHasP(hn0, pm)) ? xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), rem) : xaAirLRccPushNone(args, rem)))))))))))), p, rraw, fpar, pm, fnSigs);
     }
   }
 }
@@ -3883,15 +3921,12 @@ export function xaAirLRccFsetP(hn: unknown, args: unknown, fnSigs: unknown): unk
   );
 }
 
-/** Push the vector and index operands of a packed f64/f32 setter, skipping a lane value that is exactly `p`. */
-export function xaAirLRccPushSetArgs(args: unknown, p: unknown, stk: unknown): unknown {
-  const x = nth(2n, args);
-  const s1 = cons(cons(head(args), sym("none")), cons(cons(nth(1n, args), sym("none")), stk));
-  if ((symbolp(x) && al_equal(symbolToString(x), p))) {
-    return s1;
-  } else {
-    return cons(cons(x, sym("none")), s1);
-  }
+/** Push the operands of a packed f64/f32 setter: the vector and index with context 'none, the lane value 'f64. */
+export function xaAirLRccPushSetArgs(args: unknown, stk: unknown): unknown {
+  return cons(
+    cons(nth(2n, args), sym("f64")),
+    cons(cons(head(args), sym("none")), cons(cons(nth(1n, args), sym("none")), stk))
+  );
 }
 
 /** Push every element of a list with context `ctx` (the branches of an `if`). */

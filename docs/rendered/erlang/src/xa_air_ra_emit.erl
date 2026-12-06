@@ -2047,7 +2047,7 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
             end,
             CspP = (not ((Fl band 256) =:= 0)),
             SpP = ((not al_truthy(TcallP)) andalso (not al_truthy(CspP)) andalso (not ((Fl band 1) =:= 0))),
-            CallP = ((not al_truthy(TcallP)) andalso (not ((Fl band 2) =:= 0))),
+            CallP = ((not al_truthy(TcallP)) andalso (not al_truthy(CspP)) andalso (not ((Fl band 2) =:= 0))),
             Clobs0 = al_at(Mi, 3),
             Clobs = case (al_truthy(CallP) orelse (al_truthy(SpP) andalso (Clobs0 =:= nil orelse Clobs0 =:= []))) of
                 true -> AllCaller;

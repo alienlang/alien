@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 174 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -336,9 +336,10 @@ function xaAirH2lMpCset(cands, kindMap, acc) {
 }
 
 /**
- * Canonical name of a kind that edge-based param inference propagates (fixnums, the list family, the vector family,
- * strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize), else nil. Boxed
- * `f64` stays out: an `f64` param kind selects the unboxed-loop rewrite.
+ * Canonical name of a kind that edge-based param inference propagates (fixnums, boxed `f64`, the list family, the
+ * vector family, strings, symbols, maps and typed vectors; the `str`/`sym` kind aliases of `h.check` canonicalize),
+ * else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
+ * `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
  */
 function xaAirH2lMpKind(k) {
   if (al_equal(k, "str")) {
@@ -346,6 +347,7 @@ function xaAirH2lMpKind(k) {
   } else if (al_equal(k, "sym")) {
     return "symbol";
   } else if ((al_equal(k, "fix") ||
+    al_equal(k, "f64") ||
     al_equal(k, "pair") ||
     al_equal(k, "nil") ||
     al_equal(k, "list") ||
@@ -855,9 +857,12 @@ function xaAirH2lSingleDefBlocks(blocks, b, nb, insts, i, n, acc) {
   }
 }
 
-/** Compute the subset of box candidates whose uses can consume their unboxed representations. */
+/**
+ * Compute the subset of box candidates whose uses can consume their unboxed representations; `mb0` holds the box
+ * producers that keep their box regardless (one value two box events could share, see `xa-air-h2l-fp-mat-bad`).
+ */
 // local
-function xaAirH2lF64ElideSet(blocks, nb, valtbl, subst, kmap, conv, bpm, info) {
+function xaAirH2lF64ElideSet(blocks, nb, valtbl, subst, kmap, conv, bpm, info, mb0) {
   const cands = nth(1n, info);
   if ((cands === null)) {
     return new Map();
@@ -867,7 +872,7 @@ function xaAirH2lF64ElideSet(blocks, nb, valtbl, subst, kmap, conv, bpm, info) {
         ? head(info)
         : xaAirH2lSingleDefBlocks(blocks, 0n, nb, null, 0n, 0n, new Map())
     );
-    const mb = xaAirH2lScanF64UsesBlks(blocks, 0n, nb, valtbl, subst, defs, kmap, conv, bpm, nth(2n, info), new Map());
+    const mb = xaAirH2lScanF64UsesBlks(blocks, 0n, nb, valtbl, subst, defs, kmap, conv, bpm, nth(2n, info), mb0);
     return xaAirH2lBuildElideSet(cands, mb, new Map());
   }
 }
@@ -944,9 +949,14 @@ function xaAirH2lFpAllVarsP(ops) {
   }
 }
 
-/** Unbox only arguments of unconditional jumps; a load on a conditional edge could execute on its untaken path. */
+/**
+ * Every edge passes one variable per parameter. An edge argument is unboxed before its terminator, so a conditional
+ * edge (`br`/`switch`) loads it even on the untaken path: there, every argument of an `f64` parameter must itself be a
+ * known `f64` (as edge-based inference proves for a join of f64 arms); an unconditional `jump` may rely on the target
+ * parameter's own fact.
+ */
 // local
-function xaAirH2lFpEdgesOkP(edges, nps, blocks) {
+function xaAirH2lFpEdgesOkP(edges, ps, blocks, kmap) {
   if ((edges === null)) {
     return true;
   } else {
@@ -954,14 +964,30 @@ function xaAirH2lFpEdgesOkP(edges, nps, blocks) {
     const args = tail(edge);
     const term = xaAirBlkTerm(al_vec_ref(blocks, head(edge)));
     return (
-      al_equal(al_str(xaAirTermOp(term)), "jump")
+      (xaListLen(args) === xaListLen(ps))
         ? (
-          (xaListLen(args) === nps)
-            ? (al_truthy(xaAirH2lFpAllVarsP(args)) ? xaAirH2lFpEdgesOkP(tail(edges), nps, blocks) : null)
+          al_truthy(xaAirH2lFpAllVarsP(args))
+            ? (
+              al_truthy((al_equal(al_str(xaAirTermOp(term)), "jump") ? true : xaAirH2lFpArgsKnownP(args, ps, kmap)))
+                ? xaAirH2lFpEdgesOkP(tail(edges), ps, blocks, kmap)
+                : null
+            )
             : null
         )
         : null
     );
+  }
+}
+
+/** True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable. */
+function xaAirH2lFpArgsKnownP(args, ps, kmap) {
+  if (((args === null) || (ps === null))) {
+    return true;
+  } else if ((al_equal(xaSbGetVal(nth(0n, head(ps)), kmap), "f64") &&
+    (!(al_equal(xaSbGetVal(xaAirVOpArg1(head(args)), kmap), "f64"))))) {
+    return null;
+  } else {
+    return xaAirH2lFpArgsKnownP(tail(args), tail(ps), kmap);
   }
 }
 
@@ -980,8 +1006,9 @@ function xaAirH2lFpCandParams(ps, kmap, acc) {
 }
 
 /**
- * Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names, that only
- * unconditional `jump`s enter, and whose incoming edges all pass one variable per parameter.
+ * Candidate parameters of non-entry, non-handler blocks (loop headers, and joins of two or more edges: a block with a
+ * single incoming edge only renames its argument) that no instruction operand names and whose incoming edges all
+ * pass one variable per parameter (see `xa-air-h2l-fp-edges-ok-p`).
  */
 // local
 function xaAirH2lFpCands(blocks, b, nb, emap, irefs, kmap, acc) {
@@ -998,10 +1025,10 @@ function xaAirH2lFpCands(blocks, b, nb, emap, irefs, kmap, acc) {
         ? (
           pairp(edges)
             ? (
-              al_truthy(xaAirVHasAttrP(attrs, "loop-header"))
+              al_truthy(al_or(xaAirVHasAttrP(attrs, "loop-header"), () => pairp(tail(edges))))
                 ? (
                   (!(al_truthy(xaAirVHasAttrP(attrs, "handler"))))
-                    ? ((xaSbGetVal(bname, irefs) === null) ? xaAirH2lFpEdgesOkP(edges, xaListLen(ps), blocks) : null)
+                    ? ((xaSbGetVal(bname, irefs) === null) ? xaAirH2lFpEdgesOkP(edges, ps, blocks, kmap) : null)
                     : null
                 )
                 : null
@@ -1050,7 +1077,10 @@ function xaAirH2lFpBinOpnd(opnd, other, otherOrig, cands, kmap, bad) {
   }
 }
 
-/** Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else. */
+/**
+ * Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
+ * the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
+ */
 function xaAirH2lFpScanInsts(insts, i, n, subst, valtbl, cands, kmap, bad) {
   if ((i >= n)) {
     return bad;
@@ -1059,15 +1089,11 @@ function xaAirH2lFpScanInsts(insts, i, n, subst, valtbl, cands, kmap, bad) {
     const op = al_str(xaAirInstOp(ins));
     const origArgs = xaAirInstArgs(ins);
     const args = xaAirH2lSubstOps(origArgs, subst);
-    const ck = (
-      al_equal(op, "h.refine")
-        ? sym("skip")
-        : xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl)
-    );
+    const ck = ((!(al_equal(op, "h.refine"))) ? xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl) : (al_truthy(xaAirH2lRefineNarrowsP(origArgs, kmap)) ? null : sym("skip")));
     const nbad = ((al_eq(ck, sym("skip")) ||
       al_eq(ck, sym("unbox")) ||
       al_eq(ck, sym("sqrt")) ||
-      al_eq(ck, sym("f64-to-str"))) ? bad : (al_eq(ck, sym("bin")) ? xaAirH2lFpBinOpnd(nth(2n, args), nth(1n, args), nth(1n, origArgs), cands, kmap, xaAirH2lFpBinOpnd(nth(1n, args), nth(2n, args), nth(2n, origArgs), cands, kmap, bad)) : xaAirH2lFpBadOps(args, cands, bad)));
+      al_eq(ck, sym("f64-to-str"))) ? bad : (al_eq(ck, sym("f64-set")) ? xaAirH2lFpBadOps([nth(1n, args), nth(2n, args)], cands, bad) : (al_eq(ck, sym("bin")) ? xaAirH2lFpBinOpnd(nth(2n, args), nth(1n, args), nth(1n, origArgs), cands, kmap, xaAirH2lFpBinOpnd(nth(1n, args), nth(2n, args), nth(2n, origArgs), cands, kmap, bad)) : xaAirH2lFpBadOps(args, cands, bad))));
     return xaAirH2lFpScanInsts(insts, al_wrap((i + 1n)), n, subst, valtbl, cands, kmap, nbad);
   }
 }
@@ -1113,20 +1139,505 @@ function xaAirH2lFpScanTerm(ops, cands, bpm, bad, deps) {
   }
 }
 
+/** True for a terminator that leaves the function (`ret`, `tailcall`, `trap`). */
+function xaAirH2lFpExitOpP(top) {
+  return (al_equal(top, "ret") || (al_equal(top, "tailcall") || al_equal(top, "trap")));
+}
+
+/** Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`). */
+function xaAirH2lFpTermSuccs(ops, acc) {
+  if ((ops === null)) {
+    return acc;
+  } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("blk-ref")))) {
+    return xaAirH2lFpTermSuccs(tail(ops), cons(nth(1n, head(ops)), acc));
+  } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("sw-arm")))) {
+    return xaAirH2lFpTermSuccs(cons(nth(2n, head(ops)), tail(ops)), acc);
+  } else {
+    return xaAirH2lFpTermSuccs(tail(ops), acc);
+  }
+}
+
+/** Successor names of a block (its terminator's branch targets). */
+function xaAirH2lFpBlkSuccs(blk) {
+  const term = xaAirBlkTerm(blk);
+  if ((term === null)) {
+    return null;
+  } else {
+    return xaAirH2lFpTermSuccs(xaAirTermArgs(term), null);
+  }
+}
+
 /**
- * Scan every block for candidate uses, returning `((bad . deps) . rets)` where `rets` holds the candidates a
- * single-value `ret` returns.
+ * One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
+ * only branches into `er`. Returns `(er . changed)`.
  */
-function xaAirH2lFpScanBlks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, bad, deps, rets) {
+function xaAirH2lFpErPass(blocks, b, exitsOnly, er, changed) {
+  if ((b < 0n)) {
+    return cons(er, changed);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const bname = xaAirBlkName(blk);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    const inP = (
+      (!(term === null))
+        ? (
+          (!(al_truthy(xaSbHasP(bname, er))))
+            ? al_or(
+              xaAirH2lFpExitOpP(top),
+              () => (
+                (!al_truthy(exitsOnly))
+                  ? (
+                    (al_equal(top, "jump") || al_equal(top, "br") || al_equal(top, "switch"))
+                      ? xaAirH2lFpAllInP(xaAirH2lFpBlkSuccs(blk), er)
+                      : null
+                  )
+                  : null
+              )
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirH2lFpErPass(blocks, al_wrap((b - 1n)), exitsOnly, (al_truthy(inP) ? xaSbPut(bname, true, er) : er), (al_truthy(changed) ? changed : inP));
+  }
+}
+
+/**
+ * Final region: the blocks from which every path leaves the function without re-entering a cycle (least fixpoint of
+ * `xa-air-h2l-fp-er-pass`), so each runs at most once per call. With instruction-level edges (`irefs`: `h.case` arms)
+ * the terminators miss successors, so only the exit blocks themselves qualify.
+ */
+function xaAirH2lFpEr(blocks, nb, irefs, er) {
+  const r = xaAirH2lFpErPass(blocks, al_wrap((nb - 1n)), al_bool((al_len(irefs) > 0n)), er, null);
+  if ((al_truthy(tail(r)) && (al_len(irefs) === 0n))) {
+    return xaAirH2lFpEr(blocks, nb, irefs, head(r));
+  } else {
+    return head(r);
+  }
+}
+
+/** The final-region blocks reachable from the names of `stk`, as a set. */
+function xaAirH2lFpErReach(stk, blocks, bidx, er, seen) {
+  if ((stk === null)) {
+    return seen;
+  } else if ((al_truthy(xaSbHasP(head(stk), seen)) ||
+    (!(al_truthy(xaSbHasP(head(stk), er)))) ||
+    (bidx.get(head(stk)) === null))) {
+    return xaAirH2lFpErReach(tail(stk), blocks, bidx, er, seen);
+  } else {
+    return xaAirH2lFpErReach(xaRevPrepend(xaAirH2lFpBlkSuccs(al_vec_ref(blocks, bidx.get(head(stk)))), tail(stk)), blocks, bidx, er, xaSbPut(head(stk), true, seen));
+  }
+}
+
+/**
+ * Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
+ * (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
+ */
+function xaAirH2lFpEvs(b, mat, r1) {
+  const ms = xaSbGetVal(b, mat);
+  const rv = xaSbGetVal(b, r1);
+  if (((rv === null) || al_truthy(xaAirH2lFpNameInP(rv, ms)))) {
+    return ms;
+  } else {
+    return cons(rv, ms);
+  }
+}
+
+/** Box events of every block of `bs`, prepended to `acc`. */
+function xaAirH2lFpEvsOf(bs, mat, r1, acc) {
+  if ((bs === null)) {
+    return acc;
+  } else {
+    return xaAirH2lFpEvsOf(tail(bs), mat, r1, xaAppendFast(xaAirH2lFpEvs(head(bs), mat, r1), acc));
+  }
+}
+
+/**
+ * Keep one box per value on every path: resolve each two box events of one path (two of one block, or one of block
+ * `u` and one of a final-region block `u` reaches; `us` are the event blocks) that may box one elided value. `anc`
+ * maps each event candidate to its final-region ancestry and `al` holds the loop-region may-alias facts. Returns
+ * `acc`, `(bad . mbox)`.
+ */
+function xaAirH2lFpMatBad(us, mat, r1, anc, al, cands, ercs, blocks, bidx, er, acc) {
+  if ((us === null)) {
+    return acc;
+  } else {
+    const evs = xaAirH2lFpEvs(head(us), mat, r1);
+    const rs = mapKeys(xaAirH2lFpErReach(xaAirH2lFpBlkSuccs(al_vec_ref(blocks, bidx.get(head(us)))), blocks, bidx, er, new Map()));
+    return xaAirH2lFpMatBad(tail(us), mat, r1, anc, al, cands, ercs, blocks, bidx, er, xaAirH2lFpPairBad(evs, evs, xaAirH2lFpEvsOf(rs, mat, r1, null), anc, al, cands, ercs, acc));
+  }
+}
+
+/**
+ * Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
+ * (`later`, where the same candidate counts too).
+ */
+function xaAirH2lFpPairBad(ps, evs, later, anc, al, cands, ercs, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    return xaAirH2lFpPairBad(tail(ps), evs, later, anc, al, cands, ercs, xaAirH2lFpClashAll(head(ps), xaAirH2lFpDropName(head(ps), evs, later), anc, al, cands, ercs, acc));
+  }
+}
+
+/** Resolve the events of `p` and of each name of `qs`. */
+function xaAirH2lFpClashAll(p, qs, anc, al, cands, ercs, acc) {
+  if ((qs === null)) {
+    return acc;
+  } else {
+    return xaAirH2lFpClashAll(p, tail(qs), anc, al, cands, ercs, xaAirH2lFpClash(p, head(qs), anc, al, cands, ercs, acc));
+  }
+}
+
+/**
+ * Resolve two box events of `p` and `q`: when `q` is `p` the candidate stays boxed (`bad`, as before), else the
+ * shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
+ * (`xa-air-h2l-fp-resolve`).
+ */
+function xaAirH2lFpClash(p, q, anc, al, cands, ercs, acc) {
+  const pm = xaSbGetVal(p, anc);
+  const ap = ((pm === null) ? [p] : mapKeys(pm));
+  const aq = ((xaSbGetVal(q, anc) === null) ? xaSbPut(q, true, new Map()) : xaSbGetVal(q, anc));
+  if (al_equal(p, q)) {
+    return cons(xaSbPut(p, true, head(acc)), tail(acc));
+  } else {
+    return xaAirH2lFpAlClash(ap, mapKeys(aq), al, cands, ercs, xaAirH2lFpResolve(xaAirH2lFpInter(ap, aq, null), cands, ercs, acc));
+  }
+}
+
+/** Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`. */
+function xaAirH2lFpAlClash(us, vs, al, cands, ercs, acc) {
+  if ((us === null)) {
+    return acc;
+  } else {
+    return xaAirH2lFpAlClash(tail(us), vs, al, cands, ercs, xaAirH2lFpAlClash1(head(us), vs, al, cands, ercs, acc));
+  }
+}
+
+/** Resolve the origins of each loop-region alias between `u` and a name of `vs`. */
+function xaAirH2lFpAlClash1(u, vs, al, cands, ercs, acc) {
+  if ((vs === null)) {
+    return acc;
+  } else {
+    const os = xaAirH2lFpAlGet(al, u, head(vs));
+    return xaAirH2lFpAlClash1(u, tail(vs), al, cands, ercs, ((os === null) ? acc : xaAirH2lFpResolve(mapKeys(os), cands, ercs, acc)));
+  }
+}
+
+/**
+ * Give a box to each possible origin of a shared elided value among `xs`: a box producer keeps its box (`mbox`) and
+ * a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
+ * its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
+ */
+function xaAirH2lFpResolve(xs, cands, ercs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if ((!(al_truthy(xaSbHasP(head(xs), cands))))) {
+    return xaAirH2lFpResolve(tail(xs), cands, ercs, cons(head(acc), xaSbPut(head(xs), true, tail(acc))));
+  } else if (al_truthy(xaSbHasP(head(xs), ercs))) {
+    return xaAirH2lFpResolve(tail(xs), cands, ercs, acc);
+  } else {
+    return xaAirH2lFpResolve(tail(xs), cands, ercs, cons(xaSbPut(head(xs), true, head(acc)), tail(acc)));
+  }
+}
+
+/** The names of `xs` that set `m` holds, prepended to `acc`. */
+function xaAirH2lFpInter(xs, m, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if (al_truthy(xaSbHasP(head(xs), m))) {
+    return xaAirH2lFpInter(tail(xs), m, cons(head(xs), acc));
+  } else {
+    return xaAirH2lFpInter(tail(xs), m, acc);
+  }
+}
+
+/** The names of `xs` other than `p`, prepended to `acc`. */
+function xaAirH2lFpDropName(p, xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if (al_equal(p, head(xs))) {
+    return xaAirH2lFpDropName(p, tail(xs), acc);
+  } else {
+    return xaAirH2lFpDropName(p, tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Map each name of `ps` to its ancestor set along the reverse nil-flow edges `rdeps` (itself included). */
+function xaAirH2lFpAncMap(ps, rdeps, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else if (al_truthy(xaSbHasP(head(ps), acc))) {
+    return xaAirH2lFpAncMap(tail(ps), rdeps, acc);
+  } else {
+    return xaAirH2lFpAncMap(tail(ps), rdeps, xaSbPut(head(ps), xaAirH2lFpAnc([head(ps)], rdeps, new Map()), acc));
+  }
+}
+
+/** The names reachable from the names of `stk` along `rdeps`, as a set. */
+function xaAirH2lFpAnc(stk, rdeps, seen) {
+  if ((stk === null)) {
+    return seen;
+  } else if (al_truthy(xaSbHasP(head(stk), seen))) {
+    return xaAirH2lFpAnc(tail(stk), rdeps, seen);
+  } else {
+    return xaAirH2lFpAnc(xaRevPrepend(xaSbGetVal(head(stk), rdeps), tail(stk)), rdeps, xaSbPut(head(stk), true, seen));
+  }
+}
+
+/**
+ * Edge records `(src dst args)` of the function: source and target block names and the argument operands after
+ * `subst`.
+ */
+function xaAirH2lFpEdges(blocks, b, nb, subst, acc) {
   if ((b >= nb)) {
-    return cons(cons(bad, deps), rets);
+    return acc;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    return xaAirH2lFpEdges(blocks, al_wrap((b + 1n)), nb, subst, (
+      (term === null)
+        ? acc
+        : xaAirH2lFpEdgesOps(xaAirH2lSubstOps(xaAirTermArgs(term), subst), xaAirBlkName(blk), acc)
+    ));
+  }
+}
+
+/** Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`. */
+function xaAirH2lFpEdgesOps(ops, sn, acc) {
+  if ((ops === null)) {
+    return acc;
+  } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("blk-ref")))) {
+    return xaAirH2lFpEdgesOps(tail(ops), sn, cons([sn, nth(1n, head(ops)), nth(2n, head(ops))], acc));
+  } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("sw-arm")))) {
+    return xaAirH2lFpEdgesOps(cons(nth(2n, head(ops)), tail(ops)), sn, acc);
+  } else {
+    return xaAirH2lFpEdgesOps(tail(ops), sn, acc);
+  }
+}
+
+/**
+ * `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
+ * prepended to `acc`.
+ */
+function xaAirH2lFpEdgePairs(ps, args, cands, acc) {
+  if (((ps === null) || (args === null))) {
+    return acc;
+  } else {
+    return xaAirH2lFpEdgePairs(tail(ps), tail(args), cands, (
+      (al_truthy(xaSbHasP(nth(0n, head(ps)), cands)) && al_eq(xaAirVOpTag(head(args)), sym("var")))
+        ? cons(cons(nth(0n, head(ps)), xaAirVOpArg1(head(args))), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Reverse nil-flow edges into final-region blocks, `q -> (v ...)`: a value `v` that may carry a `nil` memo (`ncap`:
+ * a candidate or an elidable box producer) passed to candidate parameter `q`, unless the source block re-boxes `v`
+ * first (it then passes that box as the memo). These blocks run at most once per call, so the edges are exact.
+ */
+function xaAirH2lFpRdeps(es, bpm, er, cands, ncap, mat, acc) {
+  if ((es === null)) {
+    return acc;
+  } else {
+    const e = head(es);
+    return xaAirH2lFpRdeps(tail(es), bpm, er, cands, ncap, mat, (
+      al_truthy(xaSbHasP(nth(1n, e), er))
+        ? xaAirH2lFpRdepsPairs(xaAirH2lFpEdgePairs(xaSbGetVal(nth(1n, e), bpm), nth(2n, e), cands, null), ncap, xaSbGetVal(nth(0n, e), mat), acc)
+        : acc
+    ));
+  }
+}
+
+/** Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes). */
+function xaAirH2lFpRdepsPairs(prs, ncap, rb, acc) {
+  if ((prs === null)) {
+    return acc;
+  } else if ((al_truthy(xaSbHasP(tail(head(prs)), ncap)) &&
+    (!(al_truthy(xaAirH2lFpNameInP(tail(head(prs)), rb)))))) {
+    return xaAirH2lFpRdepsPairs(tail(prs), ncap, rb, xaSbPut(head(head(prs)), cons(tail(head(prs)), xaSbGetVal(head(head(prs)), acc)), acc));
+  } else {
+    return xaAirH2lFpRdepsPairs(tail(prs), ncap, rb, acc);
+  }
+}
+
+/** Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil. */
+function xaAirH2lFpAlGet(al, x, y) {
+  return xaSbGetVal(y, xaSbGetVal(x, al));
+}
+
+/** Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`. */
+function xaAirH2lFpAlAdd(al, x, y, os) {
+  const old = xaAirH2lFpAlGet(al, x, y);
+  const nw = xaAirH2lFpSetAdd(mapKeys(os), ((old === null) ? new Map() : old));
+  if (((!(old === null)) && (al_len(nw) === al_len(old)))) {
+    return cons(al, null);
+  } else {
+    const al1 = xaSbPut(x, xaSbPut(y, nw, xaSbGetVal(x, al)), al);
+    return cons(xaSbPut(y, xaSbPut(x, nw, xaSbGetVal(y, al1)), al1), true);
+  }
+}
+
+/**
+ * One pass of the loop-region may-alias analysis over the edges `es` into non-final blocks. Values that may carry a
+ * `nil` memo alias (hold one elided box at once) as follows: two candidate parameters of the target when their edge
+ * arguments are one value or alias, and a parameter and a value live at the target (defined in a strict dominator,
+ * `dmap`) when its argument is or aliases that value. A fresh box producer of the loop body aliases nothing older,
+ * so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
+ * the origins of the shared box. Returns `(al . changed)`.
+ */
+function xaAirH2lFpAlPass(es, bpm, er, cands, ncap, dmap, blkidx, idom, al, changed) {
+  if ((es === null)) {
+    return cons(al, changed);
+  } else {
+    const tn = nth(1n, head(es));
+    const prs = (
+      al_truthy(xaSbHasP(tn, er))
+        ? null
+        : xaAirH2lFpEdgePairs(xaSbGetVal(tn, bpm), nth(2n, head(es)), cands, null)
+    );
+    const r = xaAirH2lFpAlEdge(prs, prs, ncap, dmap, blkidx.get(tn), idom, al, null);
+    return xaAirH2lFpAlPass(tail(es), bpm, er, cands, ncap, dmap, blkidx, idom, head(r), (al_truthy(changed) ? changed : tail(r)));
+  }
+}
+
+/** Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`). */
+function xaAirH2lFpAlEdge(ps, prs, ncap, dmap, ti, idom, al, changed) {
+  if ((ps === null)) {
+    return cons(al, changed);
+  } else {
+    const y = head(head(ps));
+    const a = tail(head(ps));
+    const r1 = xaAirH2lFpAlR1(y, a, prs, ncap, al, changed);
+    const am = xaSbGetVal(a, head(r1));
+    const zs = ((!(al_truthy(xaSbHasP(a, ncap)))) ? null : ((am === null) ? [a] : cons(a, mapKeys(am))));
+    const r2 = xaAirH2lFpAlR2(y, a, zs, prs, dmap, ti, idom, head(r1), tail(r1));
+    return xaAirH2lFpAlEdge(tail(ps), prs, ncap, dmap, ti, idom, head(r2), tail(r2));
+  }
+}
+
+/** Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it. */
+function xaAirH2lFpAlR1(y, a, qs, ncap, al, changed) {
+  if ((qs === null)) {
+    return cons(al, changed);
+  } else {
+    const a2 = tail(head(qs));
+    const os = (al_equal(y, head(head(qs))) ? null : (al_equal(a, a2) ? (al_truthy(xaSbHasP(a, ncap)) ? xaSbPut(a, true, new Map()) : null) : xaAirH2lFpAlGet(al, a, a2)));
+    const r = ((os === null) ? cons(al, null) : xaAirH2lFpAlAdd(al, y, head(head(qs)), os));
+    return xaAirH2lFpAlR1(y, a, tail(qs), ncap, head(r), (al_truthy(changed) ? changed : tail(r)));
+  }
+}
+
+/**
+ * Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
+ * live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
+ */
+function xaAirH2lFpAlR2(y, a, zs, prs, dmap, ti, idom, al, changed) {
+  if ((zs === null)) {
+    return cons(al, changed);
+  } else {
+    const z = head(zs);
+    const d = xaSbGetVal(z, dmap);
+    const os = (((d === null) ||
+      (ti === null) ||
+      (d === ti) ||
+      (!(al_truthy(xaAirVDomP(d, ti, idom)))) ||
+      al_truthy(xaAirH2lFpPairNameP(z, prs))) ? null : (al_equal(z, a) ? xaSbPut(a, true, new Map()) : xaAirH2lFpAlGet(al, a, z)));
+    const r = ((os === null) ? cons(al, null) : xaAirH2lFpAlAdd(al, y, z, os));
+    return xaAirH2lFpAlR2(y, a, tail(zs), prs, dmap, ti, idom, head(r), (al_truthy(changed) ? changed : tail(r)));
+  }
+}
+
+/** True when `z` is the parameter of some `(param . arg)` pair of `prs`. */
+function xaAirH2lFpPairNameP(z, prs) {
+  if ((prs === null)) {
+    return null;
+  } else if (al_equal(z, head(head(prs)))) {
+    return true;
+  } else {
+    return xaAirH2lFpPairNameP(z, tail(prs));
+  }
+}
+
+/** The loop-region may-alias facts: `xa-air-h2l-fp-al-pass` iterated to its fixpoint (facts and origins only grow). */
+function xaAirH2lFpAlFix(es, bpm, er, cands, ncap, dmap, blkidx, idom, al) {
+  const r = xaAirH2lFpAlPass(es, bpm, er, cands, ncap, dmap, blkidx, idom, al, null);
+  if (al_truthy(tail(r))) {
+    return xaAirH2lFpAlFix(es, bpm, er, cands, ncap, dmap, blkidx, idom, head(r));
+  } else {
+    return head(r);
+  }
+}
+
+/**
+ * Block index of each candidate parameter, added to `dmap` (which holds the box producers' blocks), and the set of
+ * candidates whose block is in the final region. Returns `(dmap . ercs)`.
+ */
+function xaAirH2lFpCandBlks(blocks, b, nb, cands, er, dmap, ercs) {
+  if ((b >= nb)) {
+    return cons(dmap, ercs);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const r = xaAirH2lFpCandBlkPs(xaAirBlkParams(blk), b, xaSbHasP(xaAirBlkName(blk), er), cands, dmap, ercs);
+    return xaAirH2lFpCandBlks(blocks, al_wrap((b + 1n)), nb, cands, er, head(r), tail(r));
+  }
+}
+
+/** Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`). */
+function xaAirH2lFpCandBlkPs(ps, b, inEr, cands, dmap, ercs) {
+  if ((ps === null)) {
+    return cons(dmap, ercs);
+  } else if (al_truthy(xaSbHasP(nth(0n, head(ps)), cands))) {
+    return xaAirH2lFpCandBlkPs(tail(ps), b, inEr, cands, xaSbPut(nth(0n, head(ps)), b, dmap), (al_truthy(inEr) ? xaSbPut(nth(0n, head(ps)), true, ercs) : ercs));
+  } else {
+    return xaAirH2lFpCandBlkPs(tail(ps), b, inEr, cands, dmap, ercs);
+  }
+}
+
+/**
+ * Resolve the box events of the event blocks `us` (`xa-air-h2l-fp-mat-bad`); `pdef` maps each elidable box producer to
+ * its block. Returns `(bad . mbox)`: `bad` extended with the candidates that stay boxed, and the producers that keep
+ * their box.
+ */
+function xaAirH2lFpEvBad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands, pdef, bad) {
+  const es = xaAirH2lFpEdges(blocks, 0n, nb, subst, null);
+  const ncap = xaAirH2lFpSetAdd(mapKeys(pdef), xaAirH2lFpSetAdd(mapKeys(cands), new Map()));
+  const cb = xaAirH2lFpCandBlks(blocks, 0n, nb, cands, er, xaAirH2lMergeMaps(mapKeys(pdef), pdef, new Map()), new Map());
+  const anc = xaAirH2lFpAncMap(xaAirH2lFpEvsOf(us, mat, r1, null), xaAirH2lFpRdeps(es, bpm, er, cands, ncap, mat, new Map()), new Map());
+  const al = xaAirH2lFpAlFix(es, bpm, er, cands, ncap, head(cb), blkidx, nth(2n, xaAirOptBlksPri(blocks, blkidx)), new Map());
+  return xaAirH2lFpMatBad(us, mat, r1, anc, al, cands, tail(cb), blocks, blkidx, er, cons(bad, new Map()));
+}
+
+/** True when name `p` occurs in list `xs`. */
+function xaAirH2lFpNameInP(p, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(p, head(xs))) {
+    return true;
+  } else {
+    return xaAirH2lFpNameInP(p, tail(xs));
+  }
+}
+
+/**
+ * Scan every block for candidate uses, returning `(bad deps rets mat r1)`: `rets` holds the candidates a single-value
+ * `ret` returns, `r1` maps each such block to the candidate it returns, and `mat` maps each final-region (`er`) block
+ * to the candidates it uses boxed. Such a block runs at most once per call, so it re-boxes the raw value there (once,
+ * reusing the memo) instead of keeping the parameter boxed on every iteration.
+ */
+function xaAirH2lFpScanBlks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, er, bad, deps, rets, mat, r1) {
+  if ((b >= nb)) {
+    return [bad, deps, rets, mat, r1];
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const bad1 = xaAirH2lFpScanInsts(insts, 0n, al_len(insts), subst, valtbl, cands, kmap, bad);
     const term = xaAirBlkTerm(blk);
     const targs = ((term === null) ? null : xaAirH2lSubstOps(xaAirTermArgs(term), subst));
     const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    const exitP = xaSbHasP(xaAirBlkName(blk), er);
+    const bad1 = xaAirH2lFpScanInsts(insts, 0n, al_len(insts), subst, valtbl, cands, kmap, (al_truthy(exitP) ? new Map() : bad));
     const ret1 = (
       al_equal(top, "ret") &&
       (
@@ -1134,8 +1645,28 @@ function xaAirH2lFpScanBlks(blocks, b, nb, subst, valtbl, cands, kmap, bpm, bad,
         (al_bool((tail(targs) === null)) && al_eq(xaAirVOpTag(head(targs)), sym("var")))
       )
     );
+    const rv = (al_truthy(ret1) ? xaAirVOpArg1(head(targs)) : null);
     const r = ((term === null) ? cons(bad1, deps) : (al_truthy(ret1) ? cons(bad1, deps) : ((al_equal(top, "jump") || al_equal(top, "br") || al_equal(top, "switch")) ? xaAirH2lFpScanTerm(targs, cands, bpm, bad1, deps) : cons(xaAirH2lFpBadOps(targs, cands, bad1), deps))));
-    return xaAirH2lFpScanBlks(blocks, al_wrap((b + 1n)), nb, subst, valtbl, cands, kmap, bpm, head(r), tail(r), (al_truthy(ret1) ? xaSbPut(xaAirVOpArg1(head(targs)), true, rets) : rets));
+    const bm = (al_truthy(exitP) ? head(r) : null);
+    return xaAirH2lFpScanBlks(blocks, al_wrap((b + 1n)), nb, subst, valtbl, cands, kmap, bpm, er, (al_truthy(exitP) ? bad : head(r)), tail(r), (al_truthy(ret1) ? xaSbPut(rv, true, rets) : rets), (((bm === null) || (al_len(bm) === 0n)) ? mat : xaSbPut(xaAirBlkName(blk), mapKeys(bm), mat)), ((al_truthy(ret1) && al_truthy(xaSbHasP(rv, cands))) ? xaSbPut(xaAirBlkName(blk), rv, r1) : r1));
+  }
+}
+
+/** Add every candidate some exit block re-boxes to the set `acc` (those parameters carry a memo). */
+function xaAirH2lFpMatCands(ks, mat, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaAirH2lFpMatCands(tail(ks), mat, xaAirH2lFpSetAdd(xaSbGetVal(head(ks), mat), acc));
+  }
+}
+
+/** Add the names of a list to a set. */
+function xaAirH2lFpSetAdd(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaAirH2lFpSetAdd(tail(xs), xaSbPut(head(xs), true, acc));
   }
 }
 
@@ -1232,24 +1763,38 @@ function xaAirH2lFpOnlyKept(names, keep, acc) {
 }
 
 /**
- * The loop-carried f64 parameters to unbox and the subset needing a memo. Build the block-parameter index only
- * when at least one candidate needs edge-use analysis.
+ * The f64 block parameters to unbox, the subset needing a memo (returned or re-boxed by an exit block), the
+ * block-parameter index, the exit-block re-box map and the box producers that must keep their box (see
+ * `xa-air-h2l-fp-mat-bad`; `pdef` maps each elidable producer to its block). Build the index only when at least one
+ * candidate needs edge-use analysis, and run the box-event analysis only when some block boxes a candidate (`us`).
  */
 // local
-function xaAirH2lFpSelect(blocks, nb, escan, kmap, subst, valtbl) {
+function xaAirH2lFpSelect(blocks, nb, blkidx, escan, kmap, subst, valtbl, pdef) {
   const cands = xaAirH2lFpCands(blocks, 1n, nb, head(escan), tail(escan), kmap, new Map());
   if ((al_len(cands) === 0n)) {
-    return [cands, new Map(), null];
+    return [cands, new Map(), null, new Map(), new Map()];
   } else {
     const bpm = xaAirH2lFpBparams(blocks, 0n, nb, new Map());
-    const r = xaAirH2lFpScanBlks(blocks, 0n, nb, subst, valtbl, cands, kmap, bpm, new Map(), new Map(), new Map());
-    const deps = tail(head(r));
-    const keep = xaAirH2lFpPruneFix(deps, xaAirH2lFpKeep(mapKeys(cands), head(head(r)), deps, new Map()));
+    const er = xaAirH2lFpEr(blocks, nb, tail(escan), new Map());
+    const r = xaAirH2lFpScanBlks(blocks, 0n, nb, subst, valtbl, cands, kmap, bpm, er, new Map(), new Map(), new Map(), new Map(), new Map());
+    const deps = nth(1n, r);
+    const mat = nth(3n, r);
+    const r1 = nth(4n, r);
+    const us = mapKeys(xaAirH2lFpSetAdd(mapKeys(r1), xaAirH2lFpSetAdd(mapKeys(mat), new Map())));
+    const bm = (
+      (us === null)
+        ? cons(nth(0n, r), new Map())
+        : xaAirH2lFpEvBad(us, mat, r1, blocks, nb, blkidx, bpm, er, subst, cands, pdef, nth(0n, r))
+    );
+    const keep = xaAirH2lFpPruneFix(deps, xaAirH2lFpKeep(mapKeys(cands), head(bm), deps, new Map()));
     const names = mapKeys(keep);
+    const need = xaAirH2lFpMatCands(mapKeys(mat), mat, nth(2n, r));
     return [
       keep,
-      xaAirH2lFpMemoFix(names, deps, keep, xaAirH2lFpOnlyKept(mapKeys(tail(r)), keep, new Map())),
-      bpm
+      xaAirH2lFpMemoFix(names, deps, keep, xaAirH2lFpOnlyKept(mapKeys(need), keep, new Map())),
+      bpm,
+      mat,
+      tail(bm)
     ];
   }
 }
@@ -1392,6 +1937,47 @@ function xaAirH2lFpClose(term, conv, bpm, st) {
   }
 }
 
+/** Re-box, at the top of an exit block, each unboxed parameter of `ps` it uses boxed (see `xa-air-h2l-fp-mat-one`). */
+function xaAirH2lFpMatBlk(ps, conv, st) {
+  if ((ps === null)) {
+    return st;
+  } else if (al_truthy(xaSbHasP(head(ps), conv))) {
+    return xaAirH2lFpMatBlk(tail(ps), conv, xaAirH2lFpMatOne(head(ps), xaSbGetVal(head(ps), conv), st));
+  } else {
+    return xaAirH2lFpMatBlk(tail(ps), conv, st);
+  }
+}
+
+/**
+ * Re-box unboxed parameter `p` (`c` = `(raw . memo-or-nil)`) once: its non-nil memo (the original box, keeping its
+ * identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
+ * consumers keep the raw register through `f64-unbox-map`.
+ */
+function xaAirH2lFpMatOne(p, c, st) {
+  const src = xaAirH2lStSrc(st);
+  const r = (
+    (tail(c) === null)
+      ? xaAirH2lBoxF64To(head(c), null, null, null, st)
+      : (() => {
+        const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), tail(c)]], st);
+        const cr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(wr));
+        const brb = xaAirH2lFreshBlk(tail(cr));
+        const brj = xaAirH2lFreshBlk(tail(brb));
+        const jv = xaAirH2lFreshVal(tail(brj));
+        const st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(cr), head(brb), null, head(brj), [tail(c)], src), tail(jv));
+        const bxr = xaAirH2lBoxF64To(head(c), null, null, null, xaAirH2lOpenBlk(head(brb), null, null, st1));
+        const st2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(brj), [head(bxr)], src), tail(bxr));
+        return cons(head(jv), xaAirH2lOpenBlk(head(brj), [[head(jv), "val", null]], null, st2));
+      })()
+  );
+  const st3 = tail(r);
+  const st4 = xaAirH2lStSetKinds(st3, xaSbPut(head(r), "f64", xaAirH2lStKmap(st3)), xaAirH2lStDkmap(st3));
+  return xaAirH2lStSetF64map(
+    xaAirH2lStSetSubst(st4, xaSbPut(p, head(r), xaAirH2lStSubst(st4))),
+    xaSbPut(head(r), head(c), xaAirH2lStF64map(st4))
+  );
+}
+
 /** Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L. */
 function xaAirH2lInstsLoop(insts, i, n, valtbl, blocks, st) {
   if ((i >= n)) {
@@ -1403,7 +1989,8 @@ function xaAirH2lInstsLoop(insts, i, n, valtbl, blocks, st) {
 
 /**
  * Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
- * registers of unboxed f64 parameters, `fp` = `(conv seed bpm)` or nil) and substituting terminator operands.
+ * registers of unboxed f64 parameters, `fp` = `(conv seed bpm mat)` or nil) and substituting terminator operands. An
+ * exit block first re-boxes the unboxed parameters it uses boxed (`mat`, see `xa-air-h2l-fp-mat-one`).
  */
 function xaAirH2lBlksLoop(blocks, b, nb, valtbl, fp, seed, st) {
   if ((b >= nb)) {
@@ -1417,23 +2004,43 @@ function xaAirH2lBlksLoop(blocks, b, nb, valtbl, fp, seed, st) {
     const insts = xaAirBlkInsts(blk);
     const term = xaAirBlkTerm(blk);
     const st0 = xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st));
-    const st1 = ((b === 0n) ? xaAirH2lStSetF64map(st0, seed) : st0);
+    const st1a = ((b === 0n) ? xaAirH2lStSetF64map(st0, seed) : st0);
+    const mats = ((fp === null) ? null : xaSbGetVal(bname, nth(3n, fp)));
+    const st1 = ((mats === null) ? st1a : xaAirH2lFpMatBlk(mats, nth(0n, fp), st1a));
+    const bvt = ((mats === null) ? valtbl : xaAirH2lFpMatVt(mats, xaAirH2lStSubst(st1), valtbl));
     const vs1 = xaAirH2lStVs(st1);
     const fz = ((vs1 === null) ? null : xaSbGetVal(b, al_vec_ref(vs1, 7n)));
     if ((!(fz === null))) {
       return xaAirH2lBlksLoop(blocks, al_wrap((b + 1n)), nb, valtbl, fp, seed, xaAirH2lStSetSubst(
-        xaAirH2lEmitIsBr(fz, xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_wrap((al_len(insts) - 1n)), valtbl, blocks, st1))),
+        xaAirH2lEmitIsBr(fz, xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_wrap((al_len(insts) - 1n)), bvt, blocks, st1))),
         xaAirH2lStSubst(st)
       ));
     } else {
-      return xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, fp, seed, insts, term, st1, st);
+      return xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st);
     }
   }
 }
 
-/** Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue. */
-function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, fp, seed, insts, term, st1, st) {
-  const st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_len(insts), valtbl, blocks, st1));
+/**
+ * Value table for one exit block's instructions: each re-boxed parameter's box (its substitute) borrows the
+ * parameter's own entry (a boxed `val` with its `f64` facts), so type and fact queries on the box still answer.
+ */
+function xaAirH2lFpMatVt(ps, subst, valtbl) {
+  if ((ps === null)) {
+    return valtbl;
+  } else if (al_truthy(xaSbHasP(head(ps), subst))) {
+    return xaAirH2lFpMatVt(tail(ps), subst, mapPut(valtbl, xaSbGetVal(head(ps), subst), valtbl.get(head(ps))));
+  } else {
+    return xaAirH2lFpMatVt(tail(ps), subst, valtbl);
+  }
+}
+
+/**
+ * Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
+ * `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
+ */
+function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, seed, insts, term, st1, st) {
+  const st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_len(insts), bvt, blocks, st1));
   const nterm = (
     (term === null)
       ? null
@@ -3412,16 +4019,16 @@ function xaAirH2lFnWithData(fn, dataMap) {
       : xaAirH2lVsAnalyze(fn, head(sr), valtbl, dataMap, nth(2n, meta))
   );
   const subst0 = ((vsr === null) ? head(sr) : xaAirH2lVsMergeSubst(mapKeys(head(vsr)), head(vsr), head(sr)));
+  const finfo = xaAirH2lF64Sites(reverse(nth(2n, sr)), valtbl, blocks, subst0, kmap1, new Map(), null, new Map());
   const fsel = (
     al_truthy(hasReg)
-      ? [new Map(), new Map(), null]
-      : xaAirH2lFpSelect(blocks, nb, escan, kmap1, subst0, valtbl)
+      ? [new Map(), new Map(), null, new Map(), new Map()]
+      : xaAirH2lFpSelect(blocks, nb, blkidx, escan, kmap1, subst0, valtbl, head(finfo))
   );
   const conv0 = head(fsel);
   const bpm = nth(2n, fsel);
-  const finfo = xaAirH2lF64Sites(reverse(nth(2n, sr)), valtbl, blocks, subst0, kmap1, new Map(), null, new Map());
   const pbox = nth(2n, finfo);
-  const elideM = xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo);
+  const elideM = xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4n, fsel));
   const st0a = xaAirH2lStSetElidebox(
     xaAirH2lStSetKinds(
       xaAirH2lMkSt(xaAirH2lReserveParams(fparams, valtbl), blkidx, subst0),
@@ -3446,7 +4053,7 @@ function xaAirH2lFnWithData(fn, dataMap) {
       ? null
       : xaAirH2lFpNames(mapKeys(conv0), nth(1n, fsel), new Map(), new Map(), st0b)
   );
-  const fp = ((fpn === null) ? null : [head(head(fpn)), tail(head(fpn)), bpm]);
+  const fp = ((fpn === null) ? null : [head(head(fpn)), tail(head(fpn)), bpm, nth(3n, fsel)]);
   const st0 = ((fpn === null) ? st0b : tail(fpn));
   const seed = ((al_len(pbox) === 0n) ? ((fp === null) ? new Map() : nth(1n, fp)) : ((fp === null) ? pbox : xaAirH2lMergeMaps(mapKeys(pbox), pbox, nth(1n, fp))));
   const st1 = xaAirH2lBlksLoop(blocks, 0n, nb, valtbl, fp, seed, st0);

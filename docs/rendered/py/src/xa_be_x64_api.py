@@ -2046,14 +2046,44 @@ def xa_be_x64_rt_nhr_p(callee):
                                     (
                                         al_bool((not al_equal(callee, "rt_w1d_vec_writable"))) and
                                         (
-                                            al_bool((not al_equal(callee, "rt_b_fx_add"))) and
+                                            al_bool((not al_equal(callee, "rt_w1d_strbuf_writable"))) and
                                             (
-                                                al_bool((not al_equal(callee, "rt_b_fx_sub"))) and
+                                                al_bool((not al_equal(callee, "rt_b_equal"))) and
                                                 (
-                                                    al_bool((not al_equal(callee, "rt_b_fx_mul"))) and
+                                                    al_bool((not al_equal(callee, "rt_equal_bool"))) and
                                                     (
-                                                        al_bool((not al_equal(callee, "rt_b_fx_div"))) and
-                                                        al_bool((not al_equal(callee, "rt_b_fx_mod")))
+                                                        al_bool((not al_equal(callee, "rt_b_map_get"))) and
+                                                        (
+                                                            al_bool((not al_equal(callee, "rt_b_map_has"))) and
+                                                            (
+                                                                al_bool((not al_equal(callee, "rt_b_map_get_raw"))) and
+                                                                (
+                                                                    al_bool((not al_equal(callee, "rt_b_map_has_raw"))) and
+                                                                    (
+                                                                        al_bool((not al_equal(callee, "rt_b_map_get_sym_raw"))) and
+                                                                        (
+                                                                            al_bool((not al_equal(callee, "rt_b_map_has_sym_raw"))) and
+                                                                            (
+                                                                                al_bool((not al_equal(callee, "rt_map_get_str_range"))) and
+                                                                                (
+                                                                                    al_bool((not al_equal(callee, "rt_b_fx_add"))) and
+                                                                                    (
+                                                                                        al_bool((not al_equal(callee, "rt_b_fx_sub"))) and
+                                                                                        (
+                                                                                            al_bool((not al_equal(callee, "rt_b_fx_mul"))) and
+                                                                                            (
+                                                                                                al_bool((not al_equal(callee, "rt_b_fx_div"))) and
+                                                                                                al_bool((not al_equal(callee, "rt_b_fx_mod")))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
@@ -2099,6 +2129,8 @@ def xa_be_x64_nhr_inst_deps(insts, i, n, deps):
                 al_equal(op, "l.sys") or
                 al_equal(op, "l.store.wb") or
                 al_equal(op, "l.fp.get") or
+                al_equal(op, "l.arena.enter") or
+                al_equal(op, "l.arena.exit") or
                 al_equal(op, "l.hp.get") or
                 al_equal(op, "l.hp.set") or
                 al_equal(op, "l.hl.get") or
@@ -2274,11 +2306,17 @@ def xa_be_x64_compile_fn_ra_sv_td_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fas
         use_cnt_m = xa_be_x64_count_fn_uses(blks, nblks, vmap, al_len(xa_air_ra_mfn_vregs(mfn)))
         bjoin_m = xa_be_x64_map_or_nil(xa_be_x64_build_bool_joins(blks, 0, nblks, use_cnt_m, {}))
         emit_ord = xa_be_x64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None)
-        fr0 = xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless"))
+        fr0 = xa_be_x64_fr_with_scratch(
+            xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("try-frameless")),
+            target
+        )
         res0 = xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr0, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, target, clo_self_vids, cmod1, sv_m, td)
         need_retry = (xa_be_x64_ir_uses_neg_rbp_p(head(res0)) if al_truthy(xa_be_x64_fr_frameless_p(fr0)) else None)
         fr = (
-            xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame"))
+            xa_be_x64_fr_with_scratch(
+                xa_be_x64_build_frame_opts(air_l_fn, mfn, ra_res, vrep_m, sym("force-frame")),
+                target
+            )
             if al_truthy(need_retry)
             else fr0
         )
