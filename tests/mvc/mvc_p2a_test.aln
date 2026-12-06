@@ -17,6 +17,10 @@
 (import exp.mvc.migrate :as mig)
 (import exp.mvc.model :as mdl)
 (import exp.mvc.job :as job)
+(import exp.mvc.app :as app)
+(import exp.mvc.router :as router)
+(import exp.mvc.types :as mvc)
+(import exp.web.proxy :as proxy)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Test Models & Migrations
@@ -900,6 +904,321 @@
 ;; 7. Entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; True iff a claim result holds the named job at the given attempt count.
+(def- claimed-name-p ((r (res/Result (? job/MvcJob) core/RepoErr)) (name str) (attempts i64)) -> bool
+  (match r
+    ((res/Ok j) (and (not (null j)) (equal (job/mvcjob-job-name j) name) (fx= (job/mvcjob-attempts j) attempts)))
+    ((res/Err _) nil)))
+
+;; R64: an abandoned lease is reclaimed (or dead-lettered) in actionable-time order instead of starving behind a
+;; continuous backlog of later-due pending jobs; a pending job that became due before the expiry still goes first.
+(def- test-r64-expired-lease-not-starved () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "7788990011223344" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700007000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
+         ;; Worker A claims "crashed" at t=1000 (lease-until 1100) and dies; "early" is due at 1050.
+         (_cr (job/enqueue-job! repo (must-ji "starveq" "crashed" "c" "" 3 1000)))
+         (c0 (job/job-claim-next! repo "starveq" 100))
+         (_early (job/enqueue-job! repo (must-ji "starveq" "early" "e" "" 3 1050)))
+         ;; A max-attempts=1 job whose worker also dies (lease-until 1100).
+         (_po (job/enqueue-job! repo (must-ji "poisonq" "poison" "p" "" 1 1000)))
+         (p0 (job/job-claim-next! repo "poisonq" 100))
+         (_t (mdl/repo-set-test-clock-ms! repo 5000))
+         ;; Backlog that became due long after both leases expired.
+         (_f1 (job/enqueue-job! repo (must-ji "starveq" "fresh-1" "f" "" 3 4000)))
+         (_f2 (job/enqueue-job! repo (must-ji "starveq" "fresh-2" "f" "" 3 4100)))
+         (_pf (job/enqueue-job! repo (must-ji "poisonq" "fresh" "f" "" 3 4000)))
+         (c1 (job/job-claim-next! repo "starveq" 100))
+         (c2 (job/job-claim-next! repo "starveq" 100))
+         (c3 (job/job-claim-next! repo "starveq" 100))
+         (pd (job/job-claim-next-detailed! repo "poisonq" 100))
+         (pdlq (job/job-list-dlq repo "poisonq" 10))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r64-crashed-claimed" (claimed-name-p c0 "crashed" 1))
+      (chk "r64-poison-claimed" (claimed-name-p p0 "poison" 1))
+      (chk "r64-due-before-expiry-first" (claimed-name-p c1 "early" 1))
+      (chk "r64-expired-lease-before-later-backlog" (claimed-name-p c2 "crashed" 2))
+      (chk "r64-backlog-after-reclaim" (claimed-name-p c3 "fresh-1" 1))
+      (chk "r64-exhausted-lease-dead-lettered-under-backlog"
+        (match pd
+          ((res/Ok pr) (and (fx= (cdr pr) 1) (claimed-name-p (res/Ok (car pr)) "fresh" 1)))
+          ((res/Err _) nil)))
+      (chk "r64-poison-in-dlq" (match pdlq ((res/Ok ds) (fx= (len ds) 1)) ((res/Err _) nil)))
+      (chk "r64-stop" _stop))))
+
+;; R64: a lease longer than 2^40 ms is rejected on claim, renew and the idle fast path instead of wrapping its
+;; deadline negative (instantly reclaimable by a second worker while the first can never complete).
+(def- test-r64-lease-bound () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "8899001122334455" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700008000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+         (huge 1152921504606846975)
+         (idle-huge (job/job-claim-next! repo "leaseq" huge))
+         (_e (job/enqueue-job! repo (must-ji "leaseq" "long" "l" "" 3 1000)))
+         (busy-huge (job/job-claim-next! repo "leaseq" huge))
+         (max-ok (job/job-claim-next! repo "leaseq" 1099511627776))
+         (j (match max-ok ((res/Ok x) x) ((res/Err _) nil)))
+         (jid (if (null j) 0 (job/mvcjob-id j)))
+         (ep (if (null j) 0 (job/mvcjob-lease-epoch j)))
+         (again (job/job-claim-next! repo "leaseq" 100))
+         (renew-huge (job/job-renew-lease! repo jid ep huge))
+         (renew-ok (job/job-renew-lease! repo jid ep 100))
+         (done (job/job-complete! repo jid ep))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r64-lease-huge-idle-rejected" (match idle-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-huge-claim-rejected" (match busy-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-max-claimed"
+        (and (claimed-name-p max-ok "long" 1) (not (null j)) (fx= (job/mvcjob-lease-until-unix-ms j) 1099511632776)))
+      (chk "r64-lease-max-not-reclaimable" (match again ((res/Ok x) (null x)) ((res/Err _) nil)))
+      (chk "r64-lease-huge-renew-rejected" (match renew-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-renew-ok" (res/ok-p renew-ok))
+      (chk "r64-lease-complete-ok" (res/ok-p done))
+      (chk "r64-lease-stop" _stop))))
+
+;; Enqueue a job and return its id (0 when rejected).
+(def- enq-id ((repo mdl/MvcRepo) (ji mdl/JobInsert)) -> i64 (!io !actors)
+  (match (job/enqueue-job! repo ji) ((res/Ok i) i) ((res/Err _) 0)))
+
+;; Stored run-at of a job (-1 when the job is gone or the read fails).
+(def- run-at-of ((repo mdl/MvcRepo) (jid i64)) -> i64 (!io !actors)
+  (match (job/job-get repo jid) ((res/Ok j) (if (null j) -1 (job/mvcjob-run-at-unix-ms j))) ((res/Err _) -1)))
+
+;; Lease deadline of a claimed job (0 when the claim failed or found nothing).
+(def- claim-until ((r (res/Result (? job/MvcJob) core/RepoErr))) -> i64
+  (match r ((res/Ok j) (if (null j) 0 (job/mvcjob-lease-until-unix-ms j))) ((res/Err _) 0)))
+
+;; True iff a detailed claim dead-lettered exactly dlq jobs, then claimed the named job at the given attempt count.
+(def- claimed-after-dlq-p ((r (res/Result (pair (? job/MvcJob) i64) core/RepoErr)) (dlq i64) (name str) (attempts i64))
+    -> bool
+  (match r
+    ((res/Ok pr) (and (fx= (cdr pr) dlq) (claimed-name-p (res/Ok (car pr)) name attempts)))
+    ((res/Err _) nil)))
+
+;; True iff the queue's DLQ holds exactly one job, with the given name.
+(def- dlq-holds-only-p ((r (res/Result (list job/MvcDlqJob) core/RepoErr)) (name str)) -> bool
+  (match r ((res/Ok ds) (and (fx= (len ds) 1) (equal (job/mvcdlqjob-job-name (car ds)) name))) ((res/Err _) nil)))
+
+;; True iff a write result is a RepoErrValidation.
+(def- (rejected-p a) ((r (res/Result a core/RepoErr))) -> bool
+  (match r ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+
+;; Sleep in 5 ms steps until the Writer clock passes target-ms; bounded, so a stalled clock fails the test.
+(def- await-writer-ms ((repo mdl/MvcRepo) (target-ms i64) (guard i64)) -> bool (!io !actors)
+  (match (mdl/repo-now-ms repo)
+    ((res/Ok ms)
+     (cond ((fx> ms target-ms) t)
+           ((fx<= guard 0) nil)
+           (t (recv-match ((:after 5) nil)) (await-writer-ms repo target-ms (fx- guard 1)))))
+    ((res/Err _) nil)))
+
+;; R66: the immediate-job idiom (run-at = 0) must not starve abandoned leases on the test clock. A run-at before the
+;; Writer clock is stored as the insertion time, so an expired lease is reclaimed or dead-lettered first.
+(def- test-r66-immediate-backlog-test-clock () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff01" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
+         ;; Both workers claim at t=1000 with lease 100 (lease-until 1100) and die.
+         (_cr (job/enqueue-job! repo (must-ji "imq" "crashed" "c" "" 3 0)))
+         (_po (job/enqueue-job! repo (must-ji "impq" "poison" "p" "" 1 0)))
+         (c0 (job/job-claim-next! repo "imq" 100))
+         (p0 (job/job-claim-next! repo "impq" 100))
+         ;; Immediate jobs enqueued at t=5000, long after both leases expired (a negative run-at is immediate too).
+         (_t (mdl/repo-set-test-clock-ms! repo 5000))
+         (f1 (enq-id repo (must-ji "imq" "fresh-1" "f" "" 3 0)))
+         (f2 (enq-id repo (must-ji "imq" "fresh-2" "f" "" 3 -7)))
+         (fut (enq-id repo (must-ji "imq" "future" "f" "" 3 9000)))
+         (_fp (enq-id repo (must-ji "impq" "fresh-p" "f" "" 3 0)))
+         (f1-rat (run-at-of repo f1))
+         (f2-rat (run-at-of repo f2))
+         (fut-rat (run-at-of repo fut))
+         (c1 (job/job-claim-next! repo "imq" 100))
+         (c2 (job/job-claim-next! repo "imq" 100))
+         (c3 (job/job-claim-next! repo "imq" 100))
+         (c4 (job/job-claim-next! repo "imq" 100))
+         (pd (job/job-claim-next-detailed! repo "impq" 100))
+         (pdlq (job/job-list-dlq repo "impq" 10))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r66-tc-crashed-claimed" (claimed-name-p c0 "crashed" 1))
+      (chk "r66-tc-poison-claimed" (claimed-name-p p0 "poison" 1))
+      (chk "r66-tc-expired-lease-before-immediate-backlog" (claimed-name-p c1 "crashed" 2))
+      (chk "r66-tc-exhausted-lease-dead-lettered-before-immediate" (claimed-after-dlq-p pd 1 "fresh-p" 1))
+      (chk "r66-tc-poison-in-dlq" (dlq-holds-only-p pdlq "poison"))
+      (chk "r66-tc-immediate-backlog-in-order" (and (claimed-name-p c2 "fresh-1" 1) (claimed-name-p c3 "fresh-2" 1)))
+      (chk "r66-tc-future-job-not-due" (match c4 ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r66-tc-past-run-at-stored-as-insert-time" (and (fx= f1-rat 5000) (fx= f2-rat 5000)))
+      (chk "r66-tc-future-run-at-kept" (fx= fut-rat 9000))
+      (chk "r66-tc-stop" _stop))))
+
+;; R66: the same order on the stock real-UTC Writer clock (mvc-repo-start). An expired lease is reclaimed, and an
+;; exhausted one dead-lettered, before immediate (run-at = 0) jobs enqueued after the expiry.
+(def- test-r66-immediate-backlog-real-clock () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff02" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009100))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 2 nil)))
+         (_cr (job/enqueue-job! repo (must-ji "rtq" "crashed" "c" "" 3 0)))
+         (_po (job/enqueue-job! repo (must-ji "rtq" "poison" "p" "" 1 0)))
+         ;; Both workers die holding 20 ms leases; wait on the Writer clock until both have expired.
+         (c0 (job/job-claim-next! repo "rtq" 20))
+         (p0 (job/job-claim-next! repo "rtq" 20))
+         (until (if (fx> (claim-until c0) (claim-until p0)) (claim-until c0) (claim-until p0)))
+         (expired (await-writer-ms repo (fx+ until 1) 2000))
+         (f1 (enq-id repo (must-ji "rtq" "fresh-1" "f" "" 3 0)))
+         (_f2 (enq-id repo (must-ji "rtq" "fresh-2" "f" "" 3 0)))
+         (f1-rat (run-at-of repo f1))
+         ;; Long leases from here on, so no reclaimed job can expire again under host load.
+         (c1 (job/job-claim-next-detailed! repo "rtq" 60000))
+         (c2 (job/job-claim-next-detailed! repo "rtq" 60000))
+         (c3 (job/job-claim-next-detailed! repo "rtq" 60000))
+         (dlq (job/job-list-dlq repo "rtq" 10))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r66-utc-crashed-claimed" (claimed-name-p c0 "crashed" 1))
+      (chk "r66-utc-poison-claimed" (claimed-name-p p0 "poison" 1))
+      (chk "r66-utc-leases-expired" (and (fx> until 1700000000000) expired))
+      (chk "r66-utc-expired-lease-before-immediate-backlog" (claimed-after-dlq-p c1 0 "crashed" 2))
+      (chk "r66-utc-exhausted-lease-dead-lettered-before-immediate" (claimed-after-dlq-p c2 1 "fresh-1" 1))
+      (chk "r66-utc-immediate-backlog-continues" (claimed-after-dlq-p c3 0 "fresh-2" 1))
+      (chk "r66-utc-poison-in-dlq" (dlq-holds-only-p dlq "poison"))
+      (chk "r66-utc-immediate-run-at-is-insert-time" (fx> f1-rat until))
+      (chk "r66-utc-stop" _stop))))
+
+;; True iff a claim with lease-ms is rejected (RepoErrValidation) both standalone, where the Writer's fast path
+;; validates it, and inside a two-op batch, where the transaction validates it (and rolls the batch back).
+(def- claim-rejected-p ((repo mdl/MvcRepo) (q str) (lease-ms i64)) -> bool (!io !actors)
+  (and (rejected-p (job/job-claim-next! repo q lease-ms))
+       (rejected-p (mdl/repo-write-batch repo nil (list (mdl/OpBumpStreamWatermark "r66") (mdl/OpJobClaimNext q lease-ms))))))
+
+;; True iff claim-rejected-p holds for every lease in ls.
+(def- claims-rejected-p ((repo mdl/MvcRepo) (q str) (ls (list i64))) -> bool (!io !actors)
+  (or (null ls) (and (claim-rejected-p repo q (car ls)) (claims-rejected-p repo q (cdr ls)))))
+
+;; True iff every lease in ls is rejected (RepoErrValidation) by a renew of the running job jid at epoch ep.
+(def- renews-rejected-p ((repo mdl/MvcRepo) (jid i64) (ep i64) (ls (list i64))) -> bool (!io !actors)
+  (or (null ls) (and (rejected-p (job/job-renew-lease! repo jid ep (car ls))) (renews-rejected-p repo jid ep (cdr ls)))))
+
+;; R66: claim and renew reject lease-ms outside 1..2^40 on every path, and reject a Writer clock at which
+;; now-ms + lease-ms would leave 0..DB-I61-MAX (negative or near overflow), so lease-until can never wrap negative.
+;; The exact boundary (lease-until = DB-I61-MAX) is still accepted.
+(def- test-r66-lease-and-clock-bounds () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff03" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009200))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+         (bad (list 0 -1 1099511627777 1152921504606846975 (dbt/DB-I61-MIN)))
+         (idle-rej (claims-rejected-p repo "boundq" bad))
+         (_e (job/enqueue-job! repo (must-ji "boundq" "b" "b" "" 3 0)))
+         (busy-rej (claims-rejected-p repo "boundq" bad))
+         ;; The rejections left the job untouched: the smallest valid lease claims it at attempt 1.
+         (c1 (job/job-claim-next! repo "boundq" 1))
+         (jid (match c1 ((res/Ok j) (if (null j) 0 (job/mvcjob-id j))) ((res/Err _) 0)))
+         (renew-rej (renews-rejected-p repo jid 1 bad))
+         (renew-max (job/job-renew-lease! repo jid 1 1099511627776))
+         (until-max (match (job/job-get repo jid) ((res/Ok j) (if (null j) 0 (job/mvcjob-lease-until-unix-ms j))) ((res/Err _) 0)))
+         ;; Writer clock 10 ms below DB-I61-MAX: a lease of 100 (idle queue) or 11 (busy queue) would wrap past
+         ;; DB-I61-MAX and is rejected, while 10 reaches DB-I61-MAX exactly and is accepted.
+         (near (fx- (dbt/DB-I61-MAX) 10))
+         (_mx (mdl/repo-set-test-clock-ms! repo near))
+         (mid (enq-id repo (must-ji "maxq" "m" "m" "" 3 0)))
+         (mx-idle (claim-rejected-p repo "maxidleq" 100))
+         (mx-busy (claim-rejected-p repo "maxq" 11))
+         (mx-ok (job/job-claim-next! repo "maxq" 10))
+         (mx-again (job/job-claim-next! repo "maxq" 1))
+         (mx-renew-bad (job/job-renew-lease! repo mid 1 11))
+         (mx-renew-ok (job/job-renew-lease! repo mid 1 10))
+         ;; Retry backoff (200 ms) saturates at DB-I61-MAX instead of wrapping into an immediately due run-at.
+         (mx-fail (job/job-fail-or-retry! repo mid 1 "boom" 100))
+         (mx-rat (run-at-of repo mid))
+         (mx-not-due (job/job-claim-next! repo "maxq" 5))
+         ;; Negative Writer clock: renew of a job claimed at a valid time, and claim, are both rejected.
+         (_t0 (mdl/repo-set-test-clock-ms! repo 5000))
+         (nid (enq-id repo (must-ji "negq" "n" "n" "" 3 0)))
+         (_nc (job/job-claim-next! repo "negq" 100000))
+         (_tn (mdl/repo-set-test-clock-ms! repo -1000))
+         (neg-renew (job/job-renew-lease! repo nid 1 500))
+         (neg-claim (claim-rejected-p repo "negq" 500))
+         (neg-idle (claim-rejected-p repo "negidleq" 500))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r66-lease-bad-idle-and-batch-rejected" idle-rej)
+      (chk "r66-lease-bad-busy-and-batch-rejected" busy-rej)
+      (chk "r66-lease-min-claimed" (and (claimed-name-p c1 "b" 1) (fx= (claim-until c1) 5001)))
+      (chk "r66-lease-bad-renew-rejected" renew-rej)
+      (chk "r66-lease-max-renewed" (and (res/ok-p renew-max) (fx= until-max 1099511632776)))
+      (chk "r66-near-max-idle-claim-rejected" mx-idle)
+      (chk "r66-near-max-claim-rejected" mx-busy)
+      (chk "r66-near-max-exact-deadline" (and (claimed-name-p mx-ok "m" 1) (fx= (claim-until mx-ok) (dbt/DB-I61-MAX))))
+      (chk "r66-near-max-not-reclaimable" (match mx-again ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r66-near-max-renew-rejected" (rejected-p mx-renew-bad))
+      (chk "r66-near-max-renew-exact-ok" (res/ok-p mx-renew-ok))
+      (chk "r66-near-max-backoff-saturates" (and (res/ok-p mx-fail) (fx= mx-rat (dbt/DB-I61-MAX))))
+      (chk "r66-near-max-retry-not-due" (match mx-not-due ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r66-negative-clock-renew-rejected" (rejected-p neg-renew))
+      (chk "r66-negative-clock-claim-rejected" (and neg-claim neg-idle))
+      (chk "r66-bounds-stop" _stop))))
+
+;; True iff job-pool-start raises its settings diagnostic for every (queue . lease-ms) case.
+(def- pool-starts-rejected-p ((repo mdl/MvcRepo) (cases (list (pair str i64)))) -> bool (!io !actors !try)
+  (or (null cases)
+      (and (match (res/from-try (xa-try (lambda () -> job/JobPool
+                    (job/job-pool-start repo (car (car cases)) 1 (cdr (car cases)) 10 100 1
+                      (lambda ((j job/MvcJob)) -> (res/Result bool str) (res/Ok t))))))
+             ((res/Err m) (fx>= (string-find m "mvc: job pool " 0) 0))
+             ((res/Ok p) (job/job-pool-stop p) nil))
+           (pool-starts-rejected-p repo (cdr cases)))))
+
+;; Empty route table: app boot validation runs before routes or actions are used.
+(def- r66-routes () -> router/MvcRoutes
+  (match (router/mvc__build-routes nil (router/mvc__bearer-scopes nil))
+    ((res/Ok r) r)
+    ((res/Err _) (error "FAIL: r66 empty routes"))))
+
+;; Inert action for the boot-validation app.
+(def- r66-action ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (router/mvc__no-route))
+
+;; Boot error of a volatile app whose job pool uses queue q and lease-ms. The inert job factory makes a boot that
+;; passes validation fail later with "mvc: job supervisor did not start" (an unexpected success is stopped).
+(def- app-jobs-boot-err ((q str) (lease-ms i64)) -> str (!io !actors !try !fs-ro !fs)
+  (let ((cfg (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "" t "" nil 1 1 nil nil nil nil nil
+               (proxy/trusted-proxy-empty-cfg) nil (app/make-mvcjobscfg q 1 lease-ms 5) nil)))
+    (match (app/mvc-serve-with-jobs cfg (r66-routes) r66-action app/mvc-no-jobs)
+      ((res/Err e) e)
+      ((res/Ok h) (app/mvc-drain-stop h 5000) "unexpected boot"))))
+
+;; True iff app boot rejects every (queue . lease-ms) job pool setting before startup.
+(def- app-jobs-rejected-p ((cases (list (pair str i64)))) -> bool (!io !actors !try !fs-ro !fs)
+  (or (null cases)
+      (and (equal (app-jobs-boot-err (car (car cases)) (cdr (car cases))) "mvc: invalid job pool settings")
+           (app-jobs-rejected-p (cdr cases)))))
+
+;; R66: a job pool that could never claim fails fast. Direct job-pool-start raises for an empty or '|' queue and a
+;; lease outside 1..2^40; app boot rejects a '|' queue and a lease outside 60..2^40 before opening anything.
+(def- test-r66-pool-config () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff04" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009300))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 1 nil)))
+         (direct-rej (pool-starts-rejected-p repo
+                       (list (cons "" 5000) (cons "bad|q" 5000) (cons "poolq" 0) (cons "poolq" -1)
+                             (cons "poolq" 1099511627777) (cons "poolq" 1152921504606846975))))
+         (max-pool (job/job-pool-start repo "poolq" 1 1099511627776 10 100 1
+                     (lambda ((j job/MvcJob)) -> (res/Result bool str) (res/Ok t))))
+         (max-stop (job/job-pool-stop max-pool))
+         (_stop (mdl/mvc-repo-stop repo))
+         (app-rej (app-jobs-rejected-p
+                    (list (cons "bad|q" 500) (cons "" 500) (cons "appq" 59) (cons "appq" 0) (cons "appq" -1)
+                          (cons "appq" 1099511627777) (cons "appq" 1152921504606846975))))
+         (app-min (app-jobs-boot-err "appq" 60))
+         (app-max (app-jobs-boot-err "appq" 1099511627776)))
+    (and
+      (chk "r66-pool-direct-invalid-raises" direct-rej)
+      (chk "r66-pool-direct-max-lease-starts" max-stop)
+      (chk "r66-app-invalid-jobs-rejected" app-rej)
+      (chk "r66-app-lease-bounds-valid" (and (equal app-min "mvc: job supervisor did not start")
+                                             (equal app-max "mvc: job supervisor did not start")))
+      (chk "r66-pool-repo-stop" _stop))))
+
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
   (if (and (test-migrations-core)
            (test-migrations-disk-reopen)
@@ -913,6 +1232,12 @@
            (test-audit-high-and-ryw)
            (test-audit-heartbeat-cron-and-lease)
            (test-audit-medium7-fk-and-sys-guard)
-           (test-audit-r2-wall-clock-and-composite-idx))
+           (test-audit-r2-wall-clock-and-composite-idx)
+           (test-r64-expired-lease-not-starved)
+           (test-r64-lease-bound)
+           (test-r66-immediate-backlog-test-clock)
+           (test-r66-immediate-backlog-real-clock)
+           (test-r66-lease-and-clock-bounds)
+           (test-r66-pool-config))
     42
     1))
