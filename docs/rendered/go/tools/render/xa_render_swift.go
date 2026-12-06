@@ -1680,6 +1680,13 @@ func xarSwRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 		return alCat(xarSwWrapRecv(xarSwRenderExpr(alHead(args), env, stbl)), ".merging([", xarSwRenderExpr(alHead(alTail(args)), env, stbl), ": ", v, "]) { _, new in new }")
 	} else if (alTruthy(xarStrEq2(hn, "del", "map-del")) && (n == 2)) {
 		return alCat(xarSwWrapRecv(xarSwRenderExpr(alHead(args), env, stbl)), ".filter { $0.key != ", xarSwRenderExpr(alHead(alTail(args)), env, stbl), " }")
+	} else if (alEqual(hn, "map-fold") && (n == 3)) {
+		fnNm, e1 := xarSwEnvAlloc(alSym("mf_fn"), env)
+		initNm, e2 := xarSwEnvAlloc(alSym("mf_init"), e1)
+		mapNm, e3 := xarSwEnvAlloc(alSym("mf_map"), e2)
+		accNm, e4 := xarSwEnvAlloc(alSym("mf_acc"), e3)
+		kvNm, _ := xarSwEnvAlloc(alSym("mf_kv"), e4)
+		return alCat("({ let ", fnNm, " = ", xarSwRenderExpr(alHead(args), env, stbl), "; let ", initNm, " = ", xarSwRenderExpr(alHead(alTail(args)), env, stbl), "; let ", mapNm, " = ", xarSwRenderExpr(alHead(alTail(alTail(args))), env, stbl), "; return ", mapNm, ".reduce(", initNm, ") { ", accNm, ", ", kvNm, " in ", fnNm, "(", accNm, ", ", kvNm, ".key, ", kvNm, ".value) } }())")
 	} else if ((alEqual(hn, "string-length") ||
 			alEqual(hn, "vec-len") ||
 			alEqual(hn, "map-len") ||

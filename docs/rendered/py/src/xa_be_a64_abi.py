@@ -564,7 +564,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 al_equal(rt_name, "rt_b_sys_exec") or
                 al_equal(rt_name, "rt_equal_bool")):
                 return 2
-            elif al_equal(rt_name, "rt_ryu_format"):
+            elif (al_equal(rt_name, "rt_b_map_fold") or al_equal(rt_name, "rt_ryu_format")):
                 return 3
             else:
                 return -1

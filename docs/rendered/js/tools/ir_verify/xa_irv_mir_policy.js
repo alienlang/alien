@@ -1589,7 +1589,7 @@ function xavAmirRtArityBHi(nm, c5) {
         return 0n;
       } else if (al_equal(nm, "rt_b_monotonic_ns")) {
         return 0n;
-      } else if (al_equal(nm, "rt_b_map_put")) {
+      } else if ((al_equal(nm, "rt_b_map_put") || al_equal(nm, "rt_b_map_fold"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_mapp") ||
         al_equal(nm, "rt_b_map_len") ||

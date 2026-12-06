@@ -487,7 +487,7 @@
     "i32-vecp" "i64-vec-count-distinct-sel" "i64-vec-from-list" "i64-vec-hash-sum" "i64-vec-len" "i64-vec-make" "i64-vec-ntt"
     "i64-vec-radix-part8" "i64-vec-ref" "i64-vec-set" "i64-vec-sum" "i64-vecp" "int" "integerp" "len" "length"
     "list" "make-map" "make-pid" "map" "map-del" "map-from-pairs" "map-get" "map-has" "map-keys" "map-len"
-    "map-merge" "map-put" "mapp" "member" "mmap-file" "mod" "monitor" "node-connect" "node-listen" "not" "nth"
+    "map-fold" "map-merge" "map-put" "mapp" "member" "mmap-file" "mod" "monitor" "node-connect" "node-listen" "not" "nth"
     "null" "number-to-string" "numberp" "pairp" "parse-lisp" "pfold" "pidp" "pmap" "pmap-vec" "print" "print-err"
     "proc-read-line" "proc-spawn" "proc-wait" "proc-write" "put" "read-file" "read-line" "recv" "recv-timeout"
     "reverse" "self" "send" "sha256" "shm-ring-attach" "shm-ring-call" "shm-ring-close" "slice" "slice-eq"

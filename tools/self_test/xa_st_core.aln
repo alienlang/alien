@@ -680,7 +680,7 @@
           "funcall" "apply" "read-file" "write-file" "read-line" "cli-args"
           "format-sexp" "format-program" "print" "print-err" "error"
           "vec" "vec-ref" "vec-set" "vec-len" "vecp"
-          "make-map" "map-get" "map-put" "map-has" "map-del" "map-len" "map-keys" "map-merge" "mapp"
+          "make-map" "map-get" "map-put" "map-has" "map-del" "map-len" "map-keys" "map-merge" "map-fold" "mapp"
           "fx+" "fx-" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
           "fxand" "fxor" "fxxor" "fxshl" "fxshr"
           "char-code-at" "string-eq-at" "string-find" "string-join"

@@ -2018,7 +2018,8 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                                     ((Idx =:= 0) andalso al_truthy(xa_str_in(Hn, "map-get", "get", "map-has", "map-del", "del"))))) orelse
                             ((Argc =:= 3) andalso
                                 (Idx =:= 0) andalso
-                                al_truthy(xa_str_in(Hn, "map-put", "map-get-or", "get-or")))) of
+                                al_truthy(xa_str_in(Hn, "map-put", "map-get-or", "get-or"))) orelse
+                            ((Argc =:= 3) andalso (Idx =:= 2) andalso (Hn =:= "map-fold"))) of
                             true -> "map";
                             false -> 0
                         end

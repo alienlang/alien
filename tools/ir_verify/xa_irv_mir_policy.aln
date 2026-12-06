@@ -637,7 +637,7 @@
     (109 (cond
            ((equal nm "rt_b_make_map") 0)
            ((equal nm "rt_b_monotonic_ns") 0)
-           ((equal nm "rt_b_map_put") 3)
+           ((or (equal nm "rt_b_map_put") (equal nm "rt_b_map_fold")) 3)
            ((or (equal nm "rt_b_mapp") (equal nm "rt_b_map_len") (equal nm "rt_b_map_keys")
                 (equal nm "rt_b_map_from_pairs") (equal nm "rt_b_mmap_file") (equal nm "rt_b_monitor")) 1)
            ((or (equal nm "rt_b_map_get") (equal nm "rt_b_map_has") (equal nm "rt_b_map_del")

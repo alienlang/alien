@@ -1110,6 +1110,11 @@ def xa_fncap_ho_kind(hn0):
                 return 3
             else:
                 return None
+        elif al_equal(__xar_case_k, 109):
+            if al_equal(hn, "map-fold"):
+                return 3
+            else:
+                return None
         elif al_equal(__xar_case_k, 112):
             if al_equal(hn, "pmap"):
                 return 2

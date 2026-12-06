@@ -49,7 +49,7 @@
   (if (null xdg)
     (qd-run label (append (list "build/alien" "--no-macro-cache") args))
     (qd-run label
-      (append (list "env" "-u" "ALIEN_MACRO_CACHE" "-u" "ALIEN_DERIVED_CACHE"
+      (append (list "env" "-u" "NO_CACHE" "-u" "ALIEN_MACRO_CACHE" "-u" "ALIEN_DERIVED_CACHE"
                     "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
                     "-u" "ALIEN_SCRIPT_NO_CACHE" (cat "XDG_CACHE_HOME=" xdg) "build/alien")
               args))))

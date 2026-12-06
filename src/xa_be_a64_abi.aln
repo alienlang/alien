@@ -170,7 +170,7 @@
        ((or (equal rt-name "rt_b_make_pid") (equal rt-name "rt_b_pmap_vec") (equal rt-name "rt_b_slice_eq")
             (equal rt-name "rt_b_sys_exec") (equal rt-name "rt_equal_bool"))
         2)
-       ((equal rt-name "rt_ryu_format") 3)
+       ((or (equal rt-name "rt_b_map_fold") (equal rt-name "rt_ryu_format")) 3)
        (t -1)))
     (14
      (cond

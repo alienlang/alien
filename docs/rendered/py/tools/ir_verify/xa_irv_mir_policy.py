@@ -1231,7 +1231,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 0
         elif al_equal(nm, "rt_b_monotonic_ns"):
             return 0
-        elif al_equal(nm, "rt_b_map_put"):
+        elif (al_equal(nm, "rt_b_map_put") or al_equal(nm, "rt_b_map_fold")):
             return 3
         elif (al_equal(nm, "rt_b_mapp") or
             al_equal(nm, "rt_b_map_len") or

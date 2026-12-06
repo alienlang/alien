@@ -97,7 +97,7 @@ impl std::ops::Mul for AlienNum {
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
-// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
@@ -1451,7 +1451,7 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 0
             } else if (nm == "rt_b_monotonic_ns") {
                 0
-            } else if (nm == "rt_b_map_put") {
+            } else if ((nm == "rt_b_map_put") || (nm == "rt_b_map_fold")) {
                 3
             } else if ((nm == "rt_b_mapp") ||
                 (nm == "rt_b_map_len") ||

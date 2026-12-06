@@ -3354,6 +3354,8 @@ export function xaAirLRtBuiltinMid(hn: unknown): unknown {
     return [1n, 1n, "rt_b_map_from_pairs", null];
   } else if (al_equal(hn, "map-merge")) {
     return [2n, 2n, "rt_b_map_merge", null];
+  } else if (al_equal(hn, "map-fold")) {
+    return [3n, 3n, "rt_b_map_fold", null];
   } else if (al_equal(hn, "number-to-string")) {
     return [1n, 1n, "rt_b_number_to_string", null];
   } else if (al_equal(hn, "numberp")) {

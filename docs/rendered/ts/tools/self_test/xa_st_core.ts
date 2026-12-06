@@ -1293,6 +1293,7 @@ export function xatStage0VmNames(): unknown {
     "map-len",
     "map-keys",
     "map-merge",
+    "map-fold",
     "mapp",
     "fx+",
     "fx-",
