@@ -273,32 +273,8 @@
     (or (and (fx> (len p) 0) (fx= (byte p 0) 47))
         (and (equal m "OPTIONS") (equal p "*") (fx= (len q) 0))))
 
-  ;; Number of fields in hs named exactly name (h3-validate-fields has already required lowercase names).
-  (def- field-count ((hs (list (pair str str))) (name str) (acc i64)) -> i64
-    (cond
-      ((null hs) acc)
-      ((equal (car (car hs)) name) (field-count (cdr hs) name (fx+ acc 1)))
-      (t (field-count (cdr hs) name acc))))
-
-  ;; True when the request's framing fields agree with what the handler will see (RFC 9114 Sections 4.1.2 and 4.3.1):
-  ;; at most one host field and, when present, equal (ASCII case-insensitively) to the authority, and at most one
-  ;; content-length field whose strict decimal value equals the body length. acr_h3 enforces both on the wire; the
-  ;; pure gate repeats them so a WebReq from any other transport cannot carry a host or length the gate never checked.
-  (def- framing-consistent-p ((req wt/WebReq)) -> bool
-    (let* ((hs (wt/webreq-headers req))
-           (hc (field-count hs "host" 0))
-           (lc (field-count hs "content-length" 0))
-           (ho (wt/req-header-get req "host"))
-           (cl (wt/req-header-get req "content-length")))
-      (and (fx<= hc 1) (fx<= lc 1)
-           (or (null ho) (equal (wt/ascii-lower ho) (wt/ascii-lower (wt/webreq-authority req))))
-           (or (null cl)
-               (let ((v (wt/parse-nonneg-i64-strict cl)))
-                 (and (not (null v)) (fx= v (body-len (wt/webreq-body req)))))))))
-
   ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 a request target that is
-  ;; neither origin-form nor OPTIONS "*" or is malformed (path or query), malformed fields, a host field that disagrees
-  ;; with the authority, or a content-length that disagrees with the body, 425 unsafe early
+  ;; neither origin-form nor OPTIONS "*" or is malformed (path or query), or malformed fields, 425 unsafe early
   ;; data, 421 host outside the allowlist, 413 body above max-body-bytes.
   (def h3-admit-request ((c H3ServerCfg) (req wt/WebReq) (early bool)) -> i64
     (let ((m (wt/webreq-method req))
@@ -310,7 +286,6 @@
         ((equal m "CONNECT") 501)
         ((not (and (path-form-ok m p q) (target-ok p 0) (target-ok q 0))) 400)
         ((res/err-p (h3-validate-fields hs t)) 400)
-        ((not (framing-consistent-p req)) 400)
         ((fx> (h3-check-early-data (h3servercfg-allow-0rtt-idempotent c) m hs early) 0) 425)
         ((not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) (wt/webreq-authority req))) 421)
         ((fx> (body-len (wt/webreq-body req)) (h3servercfg-max-body-bytes c)) 413)

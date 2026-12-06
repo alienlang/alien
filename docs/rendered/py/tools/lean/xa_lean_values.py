@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1684,18 +1684,6 @@ def xal_scalar_kind(ty):
 def xal_list_kind_p(k):
     return (xaln_tag_p(k, sym("list")) if pairp(k) else None)
 
-# Tests whether an internal type-kind descriptor represents a typed nullable `(? T)` (`Option <LeanType>`).
-def xal_opt_kind_p(k):
-    return (
-        (
-            (pairp(tail(k)) and al_bool((tail(tail(k)) is None)))
-            if al_truthy(xaln_tag_p(k, sym("opt")))
-            else None
-        )
-        if pairp(k)
-        else None
-    )
-
 # Extracts instantiated type-argument kinds from a parameterized `(data ...)` or `(struct ...)` kind.
 def xal_kind_targs(k):
     if (pairp(k) and
@@ -1803,22 +1791,6 @@ def xal_type_kind_in(ty, tp_env, smap, dmap, allow_aval):
             al_num_eq(tlen, 1) and
             ((not (xal_vec_len_lit_p(head(targs)) is None)) or al_truthy(xal_t12_len_sym_p(head(targs))))):
             return sym("u8vec")
-        elif ((allow_aval is None) and
-            al_equal(hs, "vec") and
-            al_num_eq(tlen, 2) and
-            al_truthy(xal_t12_len_sym_p(head(tail(targs))))):
-            return sym("bvec")
-        elif ((allow_aval is None) and al_equal(hs, "?") and al_num_eq(tlen, 1)):
-            ik = xal_type_kind_in(head(targs), tp_env, smap, dmap, None)
-            if ((not (ik is None)) and
-                (al_eq(ik, sym("int")) or
-                    al_eq(ik, sym("str")) or
-                    al_eq(ik, sym("float")) or
-                    al_eq(ik, sym("sym")) or
-                    al_truthy(xal_t12_symset_kind_p(ik)))):
-                return [sym("opt"), ik]
-            else:
-                return None
         elif ((al_equal(hs, "vec") and (al_num_eq(tlen, 1) or al_num_eq(tlen, 2))) or
             ((al_equal(hs, "pvec") or al_equal(hs, "?") or al_equal(hs, "pid")) and al_num_eq(tlen, 1)) or
             ((al_equal(hs, "map") or al_equal(hs, "pair")) and al_num_eq(tlen, 2)) or
@@ -1935,22 +1907,11 @@ def xal_kind_lean_type_inner(k, top_p):
             return "List Int"
         else:
             return "(List Int)"
-    elif al_eq(k, sym("bvec")):
-        if al_truthy(top_p):
-            return "List AVal"
-        else:
-            return "(List AVal)"
     elif (al_eq(k, sym("f32vec")) or al_eq(k, sym("f64vec"))):
         if al_truthy(top_p):
             return "List Float"
         else:
             return "(List Float)"
-    elif al_truthy(xal_opt_kind_p(k)):
-        inner = ("Option " + xal_kind_lean_type_inner(head(tail(k)), None))
-        if al_truthy(top_p):
-            return inner
-        else:
-            return ("(" + inner + ")")
     elif al_truthy(xal_list_kind_p(k)):
         inner = ("List " + xal_kind_lean_type_inner(head(tail(k)), None))
         if al_truthy(top_p):
@@ -2888,7 +2849,6 @@ def xal_vec_len_expr_sym(expr, vt):
             al_truthy(xaln_tag_p(expr, sym("i32-vec-len"))) or
             al_truthy(xaln_tag_p(expr, sym("u8-vec-len"))) or
             al_truthy(xaln_tag_p(expr, sym("f32-vec-len"))) or
-            al_truthy(xaln_tag_p(expr, sym("vec-len"))) or
             al_truthy(xaln_tag_p(expr, sym("len"))))):
         return xal_vec_base_sym(nth(1, expr), vt)
     else:

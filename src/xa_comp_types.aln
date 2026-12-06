@@ -93,9 +93,9 @@
           (cond
             ((or (and truth (equal hn "and")) (and (null truth) (equal hn "or")))
              (xa-typ-f64-test-vars (xa-typ-f64-push-tests args truth rem) env funs mset acc))
-            ((not (null (xa-sym-mono-eq-fact hn args env funs mset truth)))
+            ((and truth (not (null (xa-sym-mono-eq-fact hn args env funs mset))))
              (xa-typ-f64-test-vars rem env funs mset
-               (cons (xa-sym-mono-eq-fact hn args env funs mset truth) acc)))
+               (cons (xa-sym-mono-eq-fact hn args env funs mset) acc)))
             ((and (pairp args) (null (cdr args)))
              (let* ((name (xa-bi-name hn))
                     (isnot (equal name "not"))
@@ -122,7 +122,7 @@
 ;; narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 (def xa-typ-pred-refine-one (tp tgt)
   (cond
-    ((or (xa-sym-lit-p tgt) (and (pairp tgt) (eq (car tgt) 'sym-not))) (xa-sym-mono-refine tp tgt))
+    ((xa-sym-lit-p tgt) (if (or (null tp) (equal tp 0) (equal tp "sym") (equal tp "__err__")) tgt tp))
     ((equal tgt "f64")
      (if (or (equal tp 1)
            (and (stringp tp) (not (xa-str-in tp "f64" "opt:f64" "float" "any" "__err__" "num" "opt:num"))))
@@ -1119,7 +1119,7 @@
        (cond
          ((and (equal argc 3) (equal hn "vec-get-or"))
           (cond ((equal idx 0) "vec") ((equal idx 1) 1) (t 0)))
-         (t (xa-word-arg-type hn argc idx))))
+         (t 0)))
       (97 (if (and (equal argc 2) (equal idx 1) (equal hn "at")) 1 0))
       (else 0))))
 
@@ -1682,37 +1682,27 @@
     acc
     (xa-gtyp-or-add-list (cdr ms) (xa-gtyp-or-add (car ms) acc))))
 
-;; Finalizes canonicalized union members into `T`, `("or" ms)` (or `("or" ms 'inf)` when `inf` is non-nil),
-;; or their nullable `("?" ...)` wrapper.
-(def xa-gtyp-mk-or-fin-k (rs optp inf)
+;; Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
+(def xa-gtyp-mk-or-fin (rs optp)
   (cond
     ((null rs) (if optp "nil" nil))
     ((null (cdr rs)) (if optp (xa-gtyp-mk-opt (car rs)) (car rs)))
-    (t (let ((u (if inf (list "or" rs 'inf) (list "or" rs)))) (if optp (xa-gtyp-mk-opt u) u)))))
-
-;; Finalizes canonicalized declared union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
-(def xa-gtyp-mk-or-fin (rs optp)
-  (xa-gtyp-mk-or-fin-k rs optp nil))
+    (t (let ((u (list "or" rs))) (if optp (xa-gtyp-mk-opt u) u)))))
 
 ;; Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
 ;; runs for union subtyping.
 (def xa-gtyp-or-lim () 32)
 
-;; Constructs the canonical closed-union type of `ms`, carrying the optional `'inf` provenance marker when
-;; `inf` is non-nil (for inferred branch joins and narrowed symbol unions).
-(def xa-gtyp-mk-or-k (ms inf)
+;; Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+;; `"nil"` members hoisted into a surrounding `("?" ...)`.
+(def xa-gtyp-mk-or (ms)
   (let ((acc (xa-gtyp-or-add-list ms (cons nil nil))))
     (if (eq acc 'any)
       nil
       (let ((rs (reverse (car acc))))
         (if (> (xa-list-len rs) (xa-gtyp-or-lim))
           (error "Type error: closed union exceeds the member type budget")
-          (xa-gtyp-mk-or-fin-k rs (cdr acc) inf))))))
-
-;; Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
-;; `"nil"` members hoisted into a surrounding `("?" ...)`.
-(def xa-gtyp-mk-or (ms)
-  (xa-gtyp-mk-or-k ms nil))
+          (xa-gtyp-mk-or-fin rs (cdr acc)))))))
 
 ;; Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
 ;; shape, or a nullable `(? T)` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
@@ -2211,7 +2201,7 @@
          (xa-gtyp-resolve-ev (car ts) subst (cons (list 5 nil (cdr ts) expl) kstk) (+ n 1))))
       ((xa-gtyp-or-p d)
        (let ((ms (nth 1 d)))
-         (xa-gtyp-resolve-ev (car ms) subst (cons (list 9 nil (cdr ms) (xa-nth-safe 2 d)) kstk) (+ n 1))))
+         (xa-gtyp-resolve-ev (car ms) subst (cons (list 9 nil (cdr ms)) kstk) (+ n 1))))
       ((and (pairp d) (equal (car d) "?"))
        (xa-gtyp-resolve-ev (nth 1 d) subst (cons (list 6 (xa-nth-safe 2 d)) kstk) (+ n 1)))
       ((and (pairp d) (equal (car d) "fn"))
@@ -2277,11 +2267,10 @@
              (xa-gtyp-resolve-ev (car todo) subst (cons (list 7 (nth 1 fr) (nth 2 fr) (nth 3 fr) ndone (cdr todo)) rem) n))))
         ((equal kind 9)
          (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr))
-               (inf (nth 3 fr)))
+               (todo (nth 2 fr)))
            (if (null todo)
-             (xa-gtyp-resolve-cont (xa-gtyp-mk-or-k (reverse ndone) inf) subst rem n)
-             (xa-gtyp-resolve-ev (car todo) subst (cons (list 9 ndone (cdr todo) inf) rem) n))))
+             (xa-gtyp-resolve-cont (xa-gtyp-mk-or (reverse ndone)) subst rem n)
+             (xa-gtyp-resolve-ev (car todo) subst (cons (list 9 ndone (cdr todo)) rem) n))))
         ((equal kind 10)
          (xa-gtyp-resolve-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) subst rem n))
         (t

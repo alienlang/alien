@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 73 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -632,20 +632,6 @@ def xa_gtyp_eval_packed_vecn(hn, argc, args_orig, arg_vals, env, state, dyn):
             dyn1 = xa_gtyp_chk_bi_args(hn, argc, arg_vals, 0, state, dyn)
             _b = xa_gtyp_chk_vecn_idx(hn, xa_gtyp_vecn_decl_idx(t0, args_orig), nth(3, t0), state)
             return cons(t0, dyn1)
-
-# Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
-# (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
-# (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
-def xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn):
-    dyn1 = xa_gtyp_chk_bi_args("vec-make", 2, arg_vals, 0, state, dyn)
-    er = xa_gtyp_eval_vec_elems(tail(arg_vals), dyn1)
-    vt = head(er)
-    et0 = (head(nth(2, vt)) if (pairp(vt) and al_equal(head(vt), "g")) else None)
-    et = (None if (al_equal(et0, "nil") or al_equal(head(args_orig), 0)) else et0)
-    if al_truthy(xa_vecn_len_ok_p(head(args_orig))):
-        return cons(xa_gtyp_mk_vn_k("vec", et, head(args_orig), sym("inf")), tail(er))
-    else:
-        return cons(["g", "vec", [et]], tail(er))
 
 # Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
 # `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the

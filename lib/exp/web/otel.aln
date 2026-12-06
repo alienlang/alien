@@ -59,24 +59,10 @@
            (sb2 (strbuf-push-byte! sb1 (hex-char-byte (fxand clamped 15)))))
       (strbuf-to-str sb2)))
 
-  ;; True iff hdr[0..2) is a lowercase-hex traceparent version other than the reserved "ff".
-  (def- tp-version-ok-p ((hdr str)) -> bool
-    (and (fx>= (lower-hex-val (byte hdr 0)) 0) (fx>= (lower-hex-val (byte hdr 1)) 0)
-         (not (equal (sub hdr 0 2) "ff"))))
-
-  ;; True iff the header length fits its version: exactly 55 bytes for version 00; for a future version (01..fe) per
-  ;; W3C Trace Context Level 1 section 4.3, at least 55 bytes with any extra fields introduced by '-' at byte 55.
-  (def- tp-length-ok-p ((hdr str) (ver str)) -> bool
-    (let ((n (len hdr)))
-      (if (equal ver "00")
-        (fx= n 55)
-        (or (fx= n 55) (and (fx> n 55) (fx= (byte hdr 55) 45))))))
-
-  ;; Strictly parse a W3C Level 1 traceparent ("00-<32hex>-<16hex>-<2hex>"), rejecting all-zero IDs, ff, uppercase, and
-  ;; bad lengths. A future version (01..fe) is parsed by its version-00 prefix and keeps only the sampled flag bit.
+  ;; Strictly parse a W3C Level 1 traceparent ("00-<32hex>-<16hex>-<2hex>"), rejecting all-zero IDs, ff, uppercase, and bad lengths.
   (def otel-parse-traceparent ((hdr str)) -> (res/Result TraceContext str)
-    (if (fx< (len hdr) 55)
-      (res/Err "otel: traceparent must be at least 55 bytes")
+    (if (not (fx= (len hdr) 55))
+      (res/Err "otel: traceparent must be exactly 55 bytes")
       (let ((d0 (byte hdr 2))
             (d1 (byte hdr 35))
             (d2 (byte hdr 52))
@@ -86,10 +72,8 @@
         (cond
           ((or (not (fx= d0 45)) (not (fx= d1 45)) (not (fx= d2 45)))
            (res/Err "otel: traceparent missing '-' delimiters"))
-          ((not (tp-version-ok-p hdr))
+          ((not (equal ver "00"))
            (res/Err "otel: unsupported or invalid traceparent version"))
-          ((not (tp-length-ok-p hdr ver))
-           (res/Err "otel: traceparent length does not match its version"))
           ((not (lower-hex-nonzero-loop hdr 3 35 nil))
            (res/Err "otel: invalid or all-zero trace-id"))
           ((not (lower-hex-nonzero-loop hdr 36 52 nil))
@@ -97,9 +81,8 @@
           ((or (fx< f0 0) (fx< f1 0))
            (res/Err "otel: invalid trace-flags hex"))
           (t
-           (let ((flags (fxor (fxshl f0 4) f1)))
-             (res/Ok (make-tracecontext ver (sub hdr 3 35) (sub hdr 36 52)
-                       (if (equal ver "00") flags (fxand flags 1)) ""))))))))
+           (res/Ok (make-tracecontext ver (sub hdr 3 35) (sub hdr 36 52)
+                     (fxor (fxshl f0 4) f1) "")))))))
 
   ;; Format a TraceContext into canonical lowercase W3C traceparent header syntax.
   (def otel-format-traceparent ((tc TraceContext)) -> str
@@ -122,71 +105,26 @@
         "0000000000000001"
         h)))
 
-  ;; True iff b may follow the first byte of a W3C tracestate key: lcalpha, DIGIT, '_', '-', '*' or '/'.
-  (def- ts-key-char-p ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
-        (fx= b 95) (fx= b 45) (fx= b 42) (fx= b 47)))
-
-  ;; True iff s[i..n) consists only of tracestate key characters.
-  (def- ts-key-chars-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((ts-key-char-p (byte s i)) (ts-key-chars-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True iff s[a..b) is a key part of 1..cap bytes whose first byte is lcalpha (or also DIGIT when digit-ok).
-  (def- ts-key-part-p ((s str) (a i64) (b i64) (cap i64) (digit-ok bool)) -> bool
-    (and (fx> b a) (fx<= (fx- b a) cap)
-         (let ((c (byte s a)))
-           (or (and (fx>= c 97) (fx<= c 122)) (and digit-ok (fx>= c 48) (fx<= c 57))))
-         (ts-key-chars-p s a b)))
-
-  ;; True iff k is a W3C Level 1 tracestate key: a simple-key (lcalpha then up to 255 key chars) or a multi-tenant
-  ;; key tenant@system (tenant up to 241 bytes starting lcalpha or DIGIT, system up to 14 bytes starting lcalpha).
-  (def- ts-key-p ((k str)) -> bool
-    (let* ((n (len k))
-           (at0 (bytes-find-byte k 0 64)))
-      (if (fx< at0 0)
-        (ts-key-part-p k 0 n 256 nil)
-        (and (ts-key-part-p k 0 at0 241 t) (ts-key-part-p k (fx+ at0 1) n 14 nil)))))
-
-  ;; True iff s[i..n) holds only tracestate value chars: 0x20..0x7E except ',' and '='.
-  (def- ts-val-chars-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((b (byte s i))) (and (fx>= b 32) (fx<= b 126) (not (fx= b 44)) (not (fx= b 61))))
-       (ts-val-chars-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True iff v is a W3C tracestate value: 1..256 value chars not ending in a space.
-  (def- ts-val-p ((v str)) -> bool
-    (let ((n (len v)))
-      (and (fx> n 0) (fx<= n 256) (not (fx= (byte v (fx- n 1)) 32)) (ts-val-chars-p v 0 n))))
-
-  ;; Validate W3C tracestate list-members: each non-empty member is key=value with a valid key and value, no key is
-  ;; repeated, and there are 1..32 members in total.
-  (def- valid-tracestate-members ((s str) (pos i64) (n i64) (keys (list str))) -> bool
+  ;; Validate W3C tracestate list-members: each non-empty member has '=', and at most 32 members total.
+  (def- valid-tracestate-members ((s str) (pos i64) (n i64) (cnt i64)) -> bool
     (if (fx>= pos n)
-      (and (not (null keys)) (fx<= (len keys) 32))
+      (and (fx> cnt 0) (fx<= cnt 32))
       (let* ((c0 (bytes-find-byte s pos 44))
              (end (if (fx< c0 0) n c0))
              (item (wt/trim-ows (sub s pos end)))
              (next-pos (if (fx< c0 0) n (fx+ c0 1))))
         (if (fx= (len item) 0)
-          (valid-tracestate-members s next-pos n keys)
-          (let* ((eq0 (bytes-find-byte item 0 61))
-                 (k (if (fx> eq0 0) (sub item 0 eq0) "")))
-            (if (or (fx<= eq0 0) (fx>= (len keys) 32) (not (ts-key-p k))
-                    (not (ts-val-p (sub item (fx+ eq0 1) (len item))))
-                    (not (null (member k keys))))
+          (valid-tracestate-members s next-pos n cnt)
+          (let ((eq0 (bytes-find-byte item 0 61)))
+            (if (or (fx<= eq0 0) (fx>= cnt 32))
               nil
-              (valid-tracestate-members s next-pos n (cons k keys))))))))
+              (valid-tracestate-members s next-pos n (fx+ cnt 1))))))))
 
-  ;; True iff tracestate satisfies W3C Trace Context Level 1 limits (<= 512 bytes, 1..32 valid, unique members).
+  ;; True iff tracestate satisfies W3C Trace Context Level 1 limits (<= 512 bytes, <= 32 valid members).
   (def- valid-tracestate-p ((s str)) -> bool
     (and (fx> (len s) 0) (fx<= (len s) 512)
          (wt/valid-header-val-p s)
-         (valid-tracestate-members s 0 (len s) nil)))
+         (valid-tracestate-members s 0 (len s) 0)))
 
   ;; Build a deterministic per-request seed suffix from request metadata and ReqEnv clock/nonce.
   (def- req-trace-material ((seed str) (req wt/WebReq) (env wt/ReqEnv)) -> str
@@ -302,46 +240,25 @@
   (def otel-prom-escape-label ((s str)) -> str
     (prom-escape-loop s 0 (len s) (strbuf-new (len s))))
 
-  ;; Largest per-sample duration recorded (10^12 us, about 11.6 days); longer samples still land in +Inf.
-  (def- max-sample-us () -> i64 1000000000000)
-
-  ;; Largest histogram sum kept: the sum saturates here instead of wrapping negative on i64 overflow.
-  (def- max-sum-us () -> i64 1152921504606846975)
-
-  ;; Method label kept on an overflow series: one of the nine RFC 9110 / RFC 5789 methods, else "__other__". Any token
-  ;; is a valid method, so passing an arbitrary one through would let each new value mint another overflow series.
-  (def- overflow-method ((m str)) -> str
-    (if (member m (list "GET" "HEAD" "POST" "PUT" "DELETE" "CONNECT" "OPTIONS" "TRACE" "PATCH")) m "__other__"))
-
-  ;; Status-class label kept on an overflow series: "1xx".."5xx", else "__other__".
-  (def- overflow-status-class ((sc str)) -> str
-    (if (member sc (list "1xx" "2xx" "3xx" "4xx" "5xx")) sc "__other__"))
-
-  ;; Label set of the overflow series used once 2048 series exist: route collapses to "__overflow__" and method and
-  ;; status class to fixed sets, so at most 10 x 6 overflow series can ever exist.
-  (def- overflow-label ((method str) (status-class str)) -> str
-    (cat "method=\"" (overflow-method method) "\",route=\"__overflow__\",status_class=\""
-         (overflow-status-class status-class) "\""))
-
-  ;; Record one completed HTTP request into the bounded counter map (<= 2048 series plus at most 60 fixed overflow
-  ;; series) and the fixed-bucket latency histogram, clamping each sample and saturating the sum.
+  ;; Record one completed HTTP request into the bounded counter map (<= 2048 series) and fixed-bucket latency histogram.
   (def otel-record-req ((reg OtelRegistry) (route str) (method str) (status-class str) (duration-us i64))
     -> OtelRegistry
-    (let* ((dur (cond ((fx< duration-us 0) 0) ((fx> duration-us (max-sample-us)) (max-sample-us)) (t duration-us)))
-           (sum0 (otelregistry-hist-sum-us reg))
+    (let* ((dur (if (fx< duration-us 0) 0 duration-us))
            (m-esc (otel-prom-escape-label method))
            (sc-esc (otel-prom-escape-label status-class))
            (lbl0 (cat "method=\"" m-esc "\",route=\"" (otel-prom-escape-label route)
                       "\",status_class=\"" sc-esc "\""))
            (counts (otelregistry-req-counts reg))
-           (lbl (if (or (has counts lbl0) (fx< (len counts) 2048)) lbl0 (overflow-label method status-class)))
+           (lbl (if (or (has counts lbl0) (fx< (len counts) 2048))
+                  lbl0
+                  (cat "method=\"" m-esc "\",route=\"__overflow__\",status_class=\"" sc-esc "\"")))
            (prev (get counts lbl))
            (next-c (if (null prev) 1 (fx+ prev 1)))
            (bidx (latency-bucket-idx dur)))
       (make-otelregistry
         (put counts lbl next-c)
         (inc-bucket-vec (otelregistry-hist-buckets reg) bidx)
-        (if (fx> sum0 (fx- (max-sum-us) dur)) (max-sum-us) (fx+ sum0 dur))
+        (fx+ (otelregistry-hist-sum-us reg) dur)
         (fx+ (otelregistry-hist-count reg) 1)
         (otelregistry-active-conns reg))))
 
@@ -401,10 +318,9 @@
   (def- sort-str-list ((xs (list str))) -> (list str)
     (merge-runs-loop (make-singleton-runs xs nil)))
 
-  ;; Format integer microseconds as an exact decimal seconds string (e.g. 12500 -> "0.012500"); negative input is 0.
-  (def- format-us-as-sec ((us0 i64)) -> str
-    (let* ((us (if (fx< us0 0) 0 us0))
-           (sec (fx/ us 1000000))
+  ;; Format integer microseconds as an exact decimal seconds string (e.g. 12500 -> "0.012500").
+  (def- format-us-as-sec ((us i64)) -> str
+    (let* ((sec (fx/ us 1000000))
            (rem (fx- us (fx* sec 1000000)))
            (rs (str rem))
            (pad (sub "000000" 0 (fx- 6 (len rs)))))

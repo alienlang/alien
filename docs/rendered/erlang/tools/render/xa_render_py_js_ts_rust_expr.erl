@@ -1687,35 +1687,26 @@ xar_render_primitive_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang) ->
                 false -> ("al_vec_ref(" ++ V0 ++ ", " ++ I ++ ")")
             end
         end;
-        false -> case (al_truthy(xar_pjtr_m_str_in(
-                Hn,
-                ["vec-make", "i64-vec-make", "f64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"]
-            )) andalso
+        false -> case (al_truthy(xar_pjtr_m_str_in(Hn, ["i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make"])) andalso
             (N =:= 2)) of
             true -> Cnt = xar_render_expr(al_car(Args), Env, Stbl, Lang),
             Fill = xar_render_expr(al_car(al_cdr(Args)), Env, Stbl, Lang),
             JsCtor = xar_pjtr_m_str_case(
                 Hn,
-                [("f64-vec-make")("Float64Array"), ("f32-vec-make")("Float32Array"), ("i32-vec-make")("Int32Array"), ("u8-vec-make")("Uint8Array"), else_(nil)]
+                [("f32-vec-make")("Float32Array"), ("i32-vec-make")("Int32Array"), ("u8-vec-make")("Uint8Array"), else_(nil)]
             ),
             xar_lang_case(
                 Lang,
-                ("([" ++ case (Hn =:= "f64-vec-make") of
-                    true -> ("float(" ++ Fill ++ ")");
-                    false -> Fill
-                end ++ "] * " ++ xar_wrap_recv(Cnt) ++ ")"),
+                ("([" ++ Fill ++ "] * " ++ xar_wrap_recv(Cnt) ++ ")"),
                 case (JsCtor =:= nil orelse JsCtor =:= []) of
                     true -> ("new Array(al_idx(" ++ Cnt ++ ")).fill(" ++ Fill ++ ")");
                     false ->
-                        ("new " ++ JsCtor ++ "(al_idx(" ++ Cnt ++ ")).fill(" ++ case al_truthy(xar_pjtr_m_str_in(Hn, ["u8-vec-make", "i32-vec-make", "f64-vec-make"])) of
+                        ("new " ++ JsCtor ++ "(al_idx(" ++ Cnt ++ ")).fill(" ++ case al_truthy(xar_str_eq2(Hn, "u8-vec-make", "i32-vec-make")) of
                     true -> ("Number(" ++ Fill ++ ")");
                     false -> Fill
                 end ++ ")")
                 end,
-                ("vec![" ++ case (Hn =:= "f64-vec-make") of
-                    true -> ("(" ++ Fill ++ ") as f64");
-                    false -> Fill
-                end ++ "; (" ++ Cnt ++ ") as usize]")
+                ("vec![" ++ Fill ++ "; (" ++ Cnt ++ ") as usize]")
             );
             false -> case (al_truthy(xar_pjtr_m_str_in(
                     Hn,

@@ -2190,7 +2190,6 @@ function xanReservedOpP(sym_2) {
                     case sym("bytes-xxh64-low"):
                     case sym("strbuf-push-f64!"):
                     case sym("strbuf-push-f32!"):
-                    case sym("vec-make"):
                     {
                       return true;
                     }

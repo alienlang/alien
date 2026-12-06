@@ -2589,7 +2589,7 @@ pub fn xa_be_a64_leaf_check_args(ps: Val, i: Val, slow: Val, acc: Val) -> Val {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(ps));
-        let a = (if ((fty == "i64") || (fty == "int")) { cons(
+        let a = (if (fty == "i64") { cons(
             vec![sym("bcond"), "ne", slow],
             cons(vec![sym("cmp-r"), i, 9], cons(vec![sym("sbfm"), 9, i, 0, 60], acc))
         ) } else { (if ((fty == "u64") || (fty == "c-ptr")) { cons(vec![sym("cbnz"), 9, slow], cons(vec![sym("ubfm"), 9, i, 60, 63], acc)) } else { acc }) });
@@ -3332,31 +3332,29 @@ pub fn xa_be_a64_emit_linux_c_main(entry_fn_lbl: Val, nursery_bytes: Val) -> Val
         let __th_3 = xa_be_a64_tramp_save_regs(sym("x"), saved_regs, __th_2);
         let __th_4 = cons(vec![sym("mov-rr"), 19, 0], __th_3);
         let __th_5 = cons(vec![sym("mov-rr"), 20, 1], __th_4);
-        let __th_6 = cons(vec![sym("mov-rr"), 0, 2], __th_5);
-        let __th_7 = cons(vec![sym("bl"), "a64_detect_cpu_features"], __th_6);
-        let __th_8 = xa_be_a64_emit_imm64_onto(0, 131072, __th_7);
-        let __th_9 = cons(vec![sym("bl"), "rt_pal_mmap_anon_raw"], __th_8);
-        let __th_10 = cons(vec![sym("cmp-i"), 0, 0], __th_9);
-        let __th_11 = cons(vec![sym("bcond"), "le", fail_lbl], __th_10);
-        let __th_12 = cons(vec![sym("mov-rr"), 28, 0], __th_11);
-        let __th_13 = cons(vec![sym("str-x"), 28, 28, 0], __th_12);
-        let __th_14 = cons(vec![sym("bl"), "rt_pal_stack_limit_raw"], __th_13);
-        let __th_15 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 28, 504, 17, __th_14);
-        let __th_16 = cons(vec![sym("mov-rr"), 0, 19], __th_15);
-        let __th_17 = cons(vec![sym("mov-rr"), 1, 20], __th_16);
-        let __th_18 = xa_be_a64_emit_imm64_onto(2, nursery_bytes, __th_17);
-        let __th_19 = cons(vec![sym("bl"), "rt_init_main_tc"], __th_18);
-        let __th_20 = xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_19);
-        let __th_21 = xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_20);
-        let __th_22 = cons(vec![sym("movz"), 19, 7, 0], __th_21);
-        let __th_23 = cons(vec![sym("movz"), 20, 7, 0], __th_22);
-        let __th_24 = cons(vec![sym("movz"), 21, 7, 0], __th_23);
-        let __th_25 = cons(vec![sym("movz"), 22, 7, 0], __th_24);
-        let __th_26 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_25);
-        let __th_27 = cons(vec![sym("str-x"), 31, 29, 0], __th_26);
-        let __th_28 = cons(vec![sym("stur-x"), 31, 29, -8], __th_27);
-        let __th_29 = cons(vec![sym("bl"), "xa_init_program"], __th_28);
-        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_29)
+        let __th_6 = xa_be_a64_emit_imm64_onto(0, 131072, __th_5);
+        let __th_7 = cons(vec![sym("bl"), "rt_pal_mmap_anon_raw"], __th_6);
+        let __th_8 = cons(vec![sym("cmp-i"), 0, 0], __th_7);
+        let __th_9 = cons(vec![sym("bcond"), "le", fail_lbl], __th_8);
+        let __th_10 = cons(vec![sym("mov-rr"), 28, 0], __th_9);
+        let __th_11 = cons(vec![sym("str-x"), 28, 28, 0], __th_10);
+        let __th_12 = cons(vec![sym("bl"), "rt_pal_stack_limit_raw"], __th_11);
+        let __th_13 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 28, 504, 17, __th_12);
+        let __th_14 = cons(vec![sym("mov-rr"), 0, 19], __th_13);
+        let __th_15 = cons(vec![sym("mov-rr"), 1, 20], __th_14);
+        let __th_16 = xa_be_a64_emit_imm64_onto(2, nursery_bytes, __th_15);
+        let __th_17 = cons(vec![sym("bl"), "rt_init_main_tc"], __th_16);
+        let __th_18 = xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_17);
+        let __th_19 = xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_18);
+        let __th_20 = cons(vec![sym("movz"), 19, 7, 0], __th_19);
+        let __th_21 = cons(vec![sym("movz"), 20, 7, 0], __th_20);
+        let __th_22 = cons(vec![sym("movz"), 21, 7, 0], __th_21);
+        let __th_23 = cons(vec![sym("movz"), 22, 7, 0], __th_22);
+        let __th_24 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_23);
+        let __th_25 = cons(vec![sym("str-x"), 31, 29, 0], __th_24);
+        let __th_26 = cons(vec![sym("stur-x"), 31, 29, -8], __th_25);
+        let __th_27 = cons(vec![sym("bl"), "xa_init_program"], __th_26);
+        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_27)
     };
     let a2 = if (stringp(entry_fn_lbl) && (entry_fn_lbl.len() > 0)) {
         cons(vec![sym("bl"), entry_fn_lbl], a1)

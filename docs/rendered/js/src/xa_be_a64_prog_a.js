@@ -1,22 +1,10 @@
-// [Alien pure view (js) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 50 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
-const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
-  if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
-}
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
   for (const ch of s) {
@@ -197,153 +185,11 @@ function xaBeA64RtDataStrs() {
   );
 }
 
-/** Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper). */
-// local
-function xaBeA64U32ListBytesLoop(ws, acc) {
-  if ((ws === null)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    return xaBeA64U32ListBytesLoop(tail(ws), cons(bytesU32(head(ws)), acc));
-  }
-}
-
-/** Return the 256-byte packed SHA-256 K64 round constant table in little-endian u32 order for ARMv8 SHA2. */
-// local
-function xaBeA64Sha256K64Bytes() {
-  return xaBeA64U32ListBytesLoop([
-    1116352408n,
-    1899447441n,
-    3049323471n,
-    3921009573n,
-    961987163n,
-    1508970993n,
-    2453635748n,
-    2870763221n,
-    3624381080n,
-    310598401n,
-    607225278n,
-    1426881987n,
-    1925078388n,
-    2162078206n,
-    2614888103n,
-    3248222580n,
-    3835390401n,
-    4022224774n,
-    264347078n,
-    604807628n,
-    770255983n,
-    1249150122n,
-    1555081692n,
-    1996064986n,
-    2554220882n,
-    2821834349n,
-    2952996808n,
-    3210313671n,
-    3336571891n,
-    3584528711n,
-    113926993n,
-    338241895n,
-    666307205n,
-    773529912n,
-    1294757372n,
-    1396182291n,
-    1695183700n,
-    1986661051n,
-    2177026350n,
-    2456956037n,
-    2730485921n,
-    2820302411n,
-    3259730800n,
-    3345764771n,
-    3516065817n,
-    3600352804n,
-    4094571909n,
-    275423344n,
-    430227734n,
-    506948616n,
-    659060556n,
-    883997877n,
-    958139571n,
-    1322822218n,
-    1537002063n,
-    1747873779n,
-    1955562222n,
-    2024104815n,
-    2227730452n,
-    2361852424n,
-    2428436474n,
-    2756734187n,
-    3204031479n,
-    3329325298n
-  ], null);
-}
-
-/**
- * Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
- * (macOS, iOS simulator, or iOS with `--minos >= 16`; iOS `< 16` includes A7/A8/A9 which lack CRC32).
- */
-// local
-function xaBeA64StaticCrc32P(tgtDesc, minos) {
-  if ((tgtDesc === null)) {
-    return null;
-  } else {
-    const os = xaTgtOs(tgtDesc);
-    if ((al_equal(os, "darwin") || al_equal(os, "ios-sim"))) {
-      return true;
-    } else if (al_equal(os, "ios")) {
-      return al_bool((xaBeA64MinosMajor(minos) >= 16n));
-    } else {
-      return null;
-    }
-  }
-}
-
-/**
- * Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
- * `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
- */
-// local
-function xaBeA64RtDataHwTail(tgtDesc, minos) {
-  const appleP = ((!(tgtDesc === null)) ? xaTgtAppleP(tgtDesc) : null);
-  const crc32P = xaBeA64StaticCrc32P(tgtDesc, minos);
-  return xaAppendFast(
-    [
-      [sym("lbl"), "rt_has_avx2_fma"],
-      [sym("u64"), 1n],
-      [sym("lbl"), "rt_has_sha_ni"],
-      [sym("u64"), (al_truthy(appleP) ? 1n : 0n)],
-      [sym("lbl"), "rt_has_sse42"],
-      [sym("u64"), (al_truthy(crc32P) ? 1n : 2n)],
-      [sym("align16")],
-      [sym("lbl"), "a64_sha256_k64"],
-      [sym("bytes"), xaBeA64Sha256K64Bytes()]
-    ],
-    xaAppendFast(
-      xaBeA64RtCstrData("a64_env_crc32", "ALIEN_A64_CRC32="),
-      xaAppendFast(
-        xaBeA64RtCstrData("a64_env_sha2", "ALIEN_A64_SHA2="),
-        xaBeA64RtCstrData("a64_env_noshani", "ALIEN_NO_SHA_NI=")
-      )
-    )
-  );
-}
-
-/** Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines. */
-function xaBeA64RtDataGlobalsBaseTgt(tgtDesc, minos) {
-  return xaAppendFast(xaBeA64RtDataGlobalsBaseCore(), xaBeA64RtDataHwTail(tgtDesc, minos));
-}
-
-/** Emit core RW runtime data layout with default Linux/Android conservative HW flags (probed at startup). */
-function xaBeA64RtDataGlobalsBase() {
-  return xaBeA64RtDataGlobalsBaseTgt(null, null);
-}
-
 /**
  * Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
  * symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
  */
-// local
-function xaBeA64RtDataGlobalsBaseCore() {
+function xaBeA64RtDataGlobalsBase() {
   return [
     [sym("align8")],
     [sym("lbl"), "a64_static_roots_start"],
@@ -534,7 +380,13 @@ function xaBeA64RtDataGlobalsBaseCore() {
     [sym("lbl"), "a64_bench_t0"],
     [sym("zeros"), 16n],
     [sym("lbl"), "a64_bench_t1"],
-    [sym("zeros"), 16n]
+    [sym("zeros"), 16n],
+    [sym("lbl"), "rt_has_avx2_fma"],
+    [sym("u64"), 1n],
+    [sym("lbl"), "rt_has_sha_ni"],
+    [sym("u64"), 0n],
+    [sym("lbl"), "rt_has_sse42"],
+    [sym("u64"), 2n]
   ];
 }
 
@@ -575,11 +427,8 @@ function xaBeA64RtJitSymtabData(syms) {
   return xaAppendFast(s1, xaAppendFast(hdr, ents));
 }
 
-/**
- * Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab)
- * with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
- */
-function xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, tgtDesc, minos) {
+/** Assemble all static runtime `.data` forms (core strings, empty string, globals, builtin closures, and JIT symtab). */
+function xaBeA64RtDataForOpts(bcloRefs, jitSyms) {
   const bcloData = (
     (bcloRefs === null)
       ? null
@@ -611,14 +460,9 @@ function xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, tgtDesc, minos) {
     ],
     xaAppendFast(
       xaBeA64RtDataStrs(),
-      xaAppendFast(xaBeA64RtDataGlobalsBaseTgt(tgtDesc, minos), xaAppendFast(bcloData, symtabData))
+      xaAppendFast(xaBeA64RtDataGlobalsBase(), xaAppendFast(bcloData, symtabData))
     )
   );
-}
-
-/** Assemble all static runtime `.data` forms with default Linux/Android conservative HW flags. */
-function xaBeA64RtDataForOpts(bcloRefs, jitSyms) {
-  return xaBeA64RtDataForOptsTgt(bcloRefs, jitSyms, null, null);
 }
 
 /**
@@ -790,7 +634,6 @@ function xaBeA64TrampStartIrP1() {
     [sym("add-r-lsl"), 0n, 20n, 0n, 3n],
     [sym("adr-lbl"), 16n, "rt_cli_envp"],
     [sym("str-x"), 0n, 16n, 0n],
-    [sym("bl"), "a64_detect_cpu_features"],
     [sym("movz"), 21n, 64n, 1n],
     [sym("movz"), 23n, 0n, 0n],
     [sym("movz"), 22n, 1n, 0n],
@@ -2670,25 +2513,13 @@ function xaBeA64TrampTryIrC() {
 }
 
 /**
- * Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
- * `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
+ * Emit AArch64 JIT/sandbox invocation and unwind trampolines: `rt_jit_invoke_tramp` (raw + sandboxed modes
+ * with fuel/memory/stack isolation), `rt_sb_catch_a64`, and `rt_sb_longjmp`.
  */
 function xaBeA64TrampSbIr() {
   return xaAppendFast(
     xaBeA64TrampSbIrP1(),
-    xaAppendFast(
-      xaBeA64TrampSbIrP2(),
-      xaAppendFast(
-        xaBeA64TrampSbIrP3(),
-        xaAppendFast(
-          xaBeA64TrampSbIrP4(),
-          xaAppendFast(
-            xaBeA64TrampSha256HwIr(),
-            xaAppendFast(xaBeA64TrampCrc32cHwIr(), xaBeA64TrampCpuDetectIr())
-          )
-        )
-      )
-    )
+    xaAppendFast(xaBeA64TrampSbIrP2(), xaAppendFast(xaBeA64TrampSbIrP3(), xaBeA64TrampSbIrP4()))
   );
 }
 
@@ -3081,227 +2912,10 @@ function xaBeA64TrampSbIrP4() {
     [sym("ldr-x"), 24n, 28n, 384n],
     [sym("ldr-x"), 25n, 28n, 392n],
     [sym("ldr-x"), 16n, 28n, 360n],
-    [sym("br"), 16n]
-  ];
-}
-
-/** Emit the 16 unrolled 4-round groups (64 rounds) of ARMv8 hardware SHA-256 compression. */
-// local
-function xaBeA64Sha256RoundsIr(g, acc) {
-  if ((g >= 16n)) {
-    return reverse(acc);
-  } else {
-    const vm = al_wrap((4n + (g & 3n)));
-    const a1 = (() => {
-      const __th_1 = acc;
-      const __th_2 = cons([sym("ldr-q"), 18n, 3n, al_wrap((g * 16n))], __th_1);
-      const __th_3 = cons([sym("v-add"), sym("s4"), 16n, vm, 18n], __th_2);
-      const __th_4 = cons([sym("v-mov"), 17n, 0n], __th_3);
-      const __th_5 = cons([sym("v-sha256h"), 0n, 1n, 16n], __th_4);
-      return cons([sym("v-sha256h2"), 1n, 17n, 16n], __th_5);
-    })();
-    const a2 = (
-      (g < 12n)
-        ? (() => {
-          const vm1 = al_wrap((4n + (al_wrap((g + 1n)) & 3n)));
-          const vm2 = al_wrap((4n + (al_wrap((g + 2n)) & 3n)));
-          const vm3 = al_wrap((4n + (al_wrap((g + 3n)) & 3n)));
-          return cons([sym("v-sha256su1"), vm, vm2, vm3], cons([sym("v-sha256su0"), vm, vm1], a1));
-        })()
-        : a1
-    );
-    return xaBeA64Sha256RoundsIr(al_wrap((g + 1n)), a2);
-  }
-}
-
-/** Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`. */
-// local
-function xaBeA64TrampSha256HwIr() {
-  return xaAppendFast(
-    [
-      [sym("lbl"), "rt_sha256_blocks_shani"],
-      [sym("cmp-i"), 2n, 0n],
-      [sym("bcond"), "le", ".La_sha256_done"],
-      [sym("adr-lbl"), 3n, "a64_sha256_k64"],
-      [sym("ldr-q"), 0n, 0n, 0n],
-      [sym("ldr-q"), 1n, 0n, 16n],
-      [sym("lbl"), ".La_sha256_blk"],
-      [sym("v-mov"), 2n, 0n],
-      [sym("v-mov"), 3n, 1n],
-      [sym("ldr-q"), 4n, 1n, 0n],
-      [sym("v-rev32"), 4n, 4n],
-      [sym("ldr-q"), 5n, 1n, 16n],
-      [sym("v-rev32"), 5n, 5n],
-      [sym("ldr-q"), 6n, 1n, 32n],
-      [sym("v-rev32"), 6n, 6n],
-      [sym("ldr-q"), 7n, 1n, 48n],
-      [sym("v-rev32"), 7n, 7n],
-      [sym("add-i"), 1n, 1n, 64n]
-    ],
-    xaAppendFast(
-      xaBeA64Sha256RoundsIr(0n, null),
-      [
-        [sym("v-add"), sym("s4"), 0n, 0n, 2n],
-        [sym("v-add"), sym("s4"), 1n, 1n, 3n],
-        [sym("subs-i"), 2n, 2n, 1n],
-        [sym("bcond"), "ne", ".La_sha256_blk"],
-        [sym("str-q"), 0n, 0n, 0n],
-        [sym("str-q"), 1n, 0n, 16n],
-        [sym("lbl"), ".La_sha256_done"],
-        [sym("ret")]
-      ]
-    )
-  );
-}
-
-/** Emit the frameless ARMv8.0 optional / ARMv8.1 mandatory CRC32C leaf `rt_crc32c_hw(x0=seed_u32, x1=ptr, x2=len) -> x0=crc_u32`. */
-// local
-function xaBeA64TrampCrc32cHwIr() {
-  return [
+    [sym("br"), 16n],
+    [sym("lbl"), "rt_sha256_blocks_shani"],
+    [sym("ret")],
     [sym("lbl"), "rt_crc32c_hw"],
-    [sym("tbnz"), 2n, 63n, ".La_crc32c_probe"],
-    [sym("mvn-r"), 0n, 0n],
-    [sym("cmp-i"), 2n, 8n],
-    [sym("bcond"), "lo", ".La_crc32c_t4"],
-    [sym("lbl"), ".La_crc32c_q"],
-    [sym("ldr-x"), 3n, 1n, 0n],
-    [sym("crc32cx"), 0n, 0n, 3n],
-    [sym("add-i"), 1n, 1n, 8n],
-    [sym("sub-i"), 2n, 2n, 8n],
-    [sym("cmp-i"), 2n, 8n],
-    [sym("bcond"), "hs", ".La_crc32c_q"],
-    [sym("lbl"), ".La_crc32c_t4"],
-    [sym("tbz"), 2n, 2n, ".La_crc32c_t2"],
-    [sym("ldr-w"), 3n, 1n, 0n],
-    [sym("crc32cw"), 0n, 0n, 3n],
-    [sym("add-i"), 1n, 1n, 4n],
-    [sym("lbl"), ".La_crc32c_t2"],
-    [sym("tbz"), 2n, 1n, ".La_crc32c_t1"],
-    [sym("ldr-h"), 3n, 1n, 0n],
-    [sym("crc32ch"), 0n, 0n, 3n],
-    [sym("add-i"), 1n, 1n, 2n],
-    [sym("lbl"), ".La_crc32c_t1"],
-    [sym("tbz"), 2n, 0n, ".La_crc32c_done"],
-    [sym("ldr-b"), 3n, 1n, 0n],
-    [sym("crc32cb"), 0n, 0n, 3n],
-    [sym("lbl"), ".La_crc32c_done"],
-    [sym("mvn-r"), 0n, 0n],
-    [sym("ubfm"), 0n, 0n, 0n, 31n],
-    [sym("ret")],
-    [sym("lbl"), ".La_crc32c_probe"],
-    [sym("adr-lbl"), 16n, "rt_has_sse42"],
-    [sym("ldr-x"), 0n, 16n, 0n],
-    [sym("cbnz"), 0n, ".La_crc32c_pret"],
-    [sym("movz"), 0n, 2n, 0n],
-    [sym("str-x"), 0n, 16n, 0n],
-    [sym("lbl"), ".La_crc32c_pret"],
-    [sym("ret")]
-  ];
-}
-
-/**
- * Emit `a64_env_prefix_val(x0=entry, x1=prefix) -> x0` (0 for '0', 1 for '1', -1 otherwise) and
- * `a64_detect_cpu_features(x0=envp)` for Linux/Android executables: probes `AT_HWCAP` CRC32/SHA2 bits and
- * honors `ALIEN_A64_CRC32=0/1`, `ALIEN_A64_SHA2=0/1` (gated by `AT_HWCAP`), and `ALIEN_NO_SHA_NI=1` (always wins).
- */
-// local
-function xaBeA64TrampCpuDetectIr() {
-  return [
-    [sym("lbl"), "a64_env_prefix_val"],
-    [sym("lbl"), ".La_epv_lp"],
-    [sym("ldr-b"), 2n, 1n, 0n],
-    [sym("cbz"), 2n, ".La_epv_val"],
-    [sym("ldr-b"), 3n, 0n, 0n],
-    [sym("cmp-r"), 3n, 2n],
-    [sym("bcond"), "ne", ".La_epv_no"],
-    [sym("add-i"), 0n, 0n, 1n],
-    [sym("add-i"), 1n, 1n, 1n],
-    [sym("b"), ".La_epv_lp"],
-    [sym("lbl"), ".La_epv_val"],
-    [sym("ldr-b"), 2n, 0n, 0n],
-    [sym("ldr-b"), 3n, 0n, 1n],
-    [sym("cbnz"), 3n, ".La_epv_no"],
-    [sym("cmp-i"), 2n, 48n],
-    [sym("bcond"), "eq", ".La_epv_z"],
-    [sym("cmp-i"), 2n, 49n],
-    [sym("bcond"), "eq", ".La_epv_o"],
-    [sym("lbl"), ".La_epv_no"],
-    [sym("movn"), 0n, 0n, 0n],
-    [sym("ret")],
-    [sym("lbl"), ".La_epv_z"],
-    [sym("movz"), 0n, 0n, 0n],
-    [sym("ret")],
-    [sym("lbl"), ".La_epv_o"],
-    [sym("movz"), 0n, 1n, 0n],
-    [sym("ret")],
-    [sym("lbl"), "a64_detect_cpu_features"],
-    [sym("cbz"), 0n, ".La_cpu_ret_imm"],
-    [sym("mov-rr"), 4n, 0n],
-    [sym("movn"), 5n, 0n, 0n],
-    [sym("movn"), 6n, 0n, 0n],
-    [sym("movz"), 9n, 0n, 0n],
-    [sym("mov-rr"), 7n, 30n],
-    [sym("lbl"), ".La_cpu_env_lp"],
-    [sym("ldr-x"), 8n, 4n, 0n],
-    [sym("add-i"), 4n, 4n, 8n],
-    [sym("cbz"), 8n, ".La_cpu_auxv"],
-    [sym("mov-rr"), 0n, 8n],
-    [sym("adr-lbl"), 1n, "a64_env_crc32"],
-    [sym("bl"), "a64_env_prefix_val"],
-    [sym("cmp-i"), 0n, 0n],
-    [sym("bcond"), "lt", ".La_cpu_chk_sha"],
-    [sym("movz"), 5n, 1n, 0n],
-    [sym("cbnz"), 0n, ".La_cpu_env_lp"],
-    [sym("movz"), 5n, 2n, 0n],
-    [sym("b"), ".La_cpu_env_lp"],
-    [sym("lbl"), ".La_cpu_chk_sha"],
-    [sym("mov-rr"), 0n, 8n],
-    [sym("adr-lbl"), 1n, "a64_env_sha2"],
-    [sym("bl"), "a64_env_prefix_val"],
-    [sym("cmp-i"), 0n, 0n],
-    [sym("bcond"), "lt", ".La_cpu_chk_noshani"],
-    [sym("mov-rr"), 6n, 0n],
-    [sym("b"), ".La_cpu_env_lp"],
-    [sym("lbl"), ".La_cpu_chk_noshani"],
-    [sym("mov-rr"), 0n, 8n],
-    [sym("adr-lbl"), 1n, "a64_env_noshani"],
-    [sym("bl"), "a64_env_prefix_val"],
-    [sym("cmp-i"), 0n, 1n],
-    [sym("bcond"), "ne", ".La_cpu_env_lp"],
-    [sym("movz"), 9n, 1n, 0n],
-    [sym("b"), ".La_cpu_env_lp"],
-    [sym("lbl"), ".La_cpu_auxv"],
-    [sym("movz"), 8n, 0n, 0n],
-    [sym("lbl"), ".La_cpu_aux_lp"],
-    [sym("ldr-x"), 0n, 4n, 0n],
-    [sym("ldr-x"), 1n, 4n, 8n],
-    [sym("add-i"), 4n, 4n, 16n],
-    [sym("cbz"), 0n, ".La_cpu_apply"],
-    [sym("cmp-i"), 0n, 16n],
-    [sym("bcond"), "ne", ".La_cpu_aux_lp"],
-    [sym("mov-rr"), 8n, 1n],
-    [sym("b"), ".La_cpu_aux_lp"],
-    [sym("lbl"), ".La_cpu_apply"],
-    [sym("cmp-i"), 5n, 2n],
-    [sym("bcond"), "eq", ".La_cpu_crc_st"],
-    [sym("movz"), 5n, 2n, 0n],
-    [sym("tbz"), 8n, 7n, ".La_cpu_crc_st"],
-    [sym("movz"), 5n, 1n, 0n],
-    [sym("lbl"), ".La_cpu_crc_st"],
-    [sym("adr-lbl"), 16n, "rt_has_sse42"],
-    [sym("str-x"), 5n, 16n, 0n],
-    [sym("cbnz"), 9n, ".La_cpu_sha_off"],
-    [sym("cbz"), 6n, ".La_cpu_sha_st"],
-    [sym("tbz"), 8n, 6n, ".La_cpu_sha_off"],
-    [sym("movz"), 6n, 1n, 0n],
-    [sym("b"), ".La_cpu_sha_st"],
-    [sym("lbl"), ".La_cpu_sha_off"],
-    [sym("movz"), 6n, 0n, 0n],
-    [sym("lbl"), ".La_cpu_sha_st"],
-    [sym("adr-lbl"), 16n, "rt_has_sha_ni"],
-    [sym("str-x"), 6n, 16n, 0n],
-    [sym("mov-rr"), 30n, 7n],
-    [sym("lbl"), ".La_cpu_ret_imm"],
     [sym("ret")]
   ];
 }

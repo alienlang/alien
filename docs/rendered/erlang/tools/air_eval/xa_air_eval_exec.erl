@@ -216,15 +216,6 @@ xaire_call_rt_num_str(Rname, Vals, St) ->
                 )
             );
             "rt_b_vec" -> {values, true, [xaire_wrap_arena(xaire_list_to_vec(Vals), astk)]};
-            "rt_b_vec_make" -> xaire_req_arity(
-                2,
-                "rt_b_vec_make",
-                Vals,
-                xaire_ok_star_(
-                    (dn(xaire_deref_mem(al_nth(0, Vals), dgen, mem)))(),
-                    xaire_packed_apply("rt_b_vec_make", 'vec-make', [dn, al_nth(1, Vals)], astk, mem)
-                )
-            );
             AlCase_4 when AlCase_4 =:= "rt_b_vec_len"; AlCase_4 =:= "rt_b_length" -> xaire_req_arity(
                 1,
                 Rname,

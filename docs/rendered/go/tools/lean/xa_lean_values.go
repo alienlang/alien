@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2070,21 +2070,6 @@ func xalListKindP(k any) any {
 	return alAnd(pairp(k), func() any { return xalnTagP(k, alSym("list")) })
 }
 
-// Tests whether an internal type-kind descriptor represents a typed nullable `(? T)` (`Option <LeanType>`).
-func xalOptKindP(k any) any {
-	return alAnd(
-		pairp(k),
-		func() any {
-			return alAnd(
-				xalnTagP(k, alSym("opt")),
-				func() any {
-					return (pairp(alTail(k)) && (alTail(alTail(k)) == nil))
-				},
-			)
-		},
-	)
-}
-
 // Extracts instantiated type-argument kinds from a parameterized `(data ...)` or `(struct ...)` kind.
 func xalKindTargs(k any) any {
 	if (pairp(k) &&
@@ -2206,23 +2191,6 @@ func xalTypeKindIn(ty any, tpEnv any, smap any, dmap any, allowAval any) any {
 			(tlen == 1) &&
 			((!(xalVecLenLitP(alHead(targs)) == nil)) || alTruthy(xalT12LenSymP(alHead(targs))))) {
 			return alSym("u8vec")
-		} else if ((allowAval == nil) &&
-			alEqual(hs, "vec") &&
-			(tlen == 2) &&
-			alTruthy(xalT12LenSymP(alHead(alTail(targs))))) {
-			return alSym("bvec")
-		} else if ((allowAval == nil) && alEqual(hs, "?") && (tlen == 1)) {
-			ik := xalTypeKindIn(alHead(targs), tpEnv, smap, dmap, nil)
-			if ((!(ik == nil)) &&
-				(alEq(ik, alSym("int")) ||
-					alEq(ik, alSym("str")) ||
-					alEq(ik, alSym("float")) ||
-					alEq(ik, alSym("sym")) ||
-					alTruthy(xalT12SymsetKindP(ik)))) {
-				return []any{alSym("opt"), ik}
-			} else {
-				return nil
-			}
 		} else if ((alEqual(hs, "vec") && ((tlen == 1) || (tlen == 2))) ||
 			((alEqual(hs, "pvec") || alEqual(hs, "?") || alEqual(hs, "pid")) && (tlen == 1)) ||
 			((alEqual(hs, "map") || alEqual(hs, "pair")) && (tlen == 2)) ||
@@ -2361,24 +2329,11 @@ func xalKindLeanTypeInner(k any, topP any) any {
 		} else {
 			return "(List Int)"
 		}
-	} else if alEq(k, alSym("bvec")) {
-		if alTruthy(topP) {
-			return "List AVal"
-		} else {
-			return "(List AVal)"
-		}
 	} else if (alEq(k, alSym("f32vec")) || alEq(k, alSym("f64vec"))) {
 		if alTruthy(topP) {
 			return "List Float"
 		} else {
 			return "(List Float)"
-		}
-	} else if alTruthy(xalOptKindP(k)) {
-		inner := alCat("Option ", xalKindLeanTypeInner(alHead(alTail(k)), nil))
-		if alTruthy(topP) {
-			return inner
-		} else {
-			return alCat("(", inner, ")")
 		}
 	} else if alTruthy(xalListKindP(k)) {
 		inner := alCat("List ", xalKindLeanTypeInner(alHead(alTail(k)), nil))
@@ -3533,7 +3488,6 @@ func xalVecLenExprSym(expr any, vt any) any {
 			alTruthy(xalnTagP(expr, alSym("i32-vec-len"))) ||
 			alTruthy(xalnTagP(expr, alSym("u8-vec-len"))) ||
 			alTruthy(xalnTagP(expr, alSym("f32-vec-len"))) ||
-			alTruthy(xalnTagP(expr, alSym("vec-len"))) ||
 			alTruthy(xalnTagP(expr, alSym("len"))))) {
 		return xalVecBaseSym(nth(1, expr), vt)
 	} else {

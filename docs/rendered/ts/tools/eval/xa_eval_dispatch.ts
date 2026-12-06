@@ -1289,7 +1289,6 @@ export function xaeDispatchBuiltin(bname: unknown, argVals: unknown, genv: unkno
     case sym("bytes-xxh64"):
     case sym("bytes-xxh64-low"):
     case sym("f64-vec-make"):
-    case sym("vec-make"):
     case sym("sha256"):
     case sym("hmac-sha256"):
     {

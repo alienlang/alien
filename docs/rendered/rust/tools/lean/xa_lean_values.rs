@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1886,19 +1886,6 @@ pub fn xal_list_kind_p(k: Val) -> Val {
     (if pairp(k) { xaln_tag_p(k, sym("list")) } else { None })
 }
 
-/// Tests whether an internal type-kind descriptor represents a typed nullable `(? T)` (`Option <LeanType>`).
-pub fn xal_opt_kind_p(k: Val) -> Val {
-    if pairp(k) {
-        if al_truthy(&(xaln_tag_p(k, sym("opt")))) {
-            (pairp(tail(k)) && tail(tail(k)).is_none())
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
 /// Extracts instantiated type-argument kinds from a parameterized `(data ...)` or `(struct ...)` kind.
 pub fn xal_kind_targs(k: Val) -> Val {
     if (pairp(k) &&
@@ -2020,23 +2007,6 @@ pub fn xal_type_kind_in(ty: Val, tp_env: Val, smap: Val, dmap: Val, allow_aval: 
             (tlen == 1) &&
             ((!xal_vec_len_lit_p(head(targs)).is_none()) || al_truthy(&(xal_t12_len_sym_p(head(targs)))))) {
             sym("u8vec")
-        } else if (allow_aval.is_none() &&
-            (hs == "vec") &&
-            (tlen == 2) &&
-            al_truthy(&(xal_t12_len_sym_p(head(tail(targs)))))) {
-            sym("bvec")
-        } else if (allow_aval.is_none() && (hs == "?") && (tlen == 1)) {
-            let ik = xal_type_kind_in(head(targs), tp_env, smap, dmap, None);
-            if ((!ik.is_none()) &&
-                (al_eq(ik, sym("int")) ||
-                    al_eq(ik, sym("str")) ||
-                    al_eq(ik, sym("float")) ||
-                    al_eq(ik, sym("sym")) ||
-                    al_truthy(&(xal_t12_symset_kind_p(ik))))) {
-                vec![sym("opt"), ik]
-            } else {
-                None
-            }
         } else if (((hs == "vec") && ((tlen == 1) || (tlen == 2))) ||
             (((hs == "pvec") || (hs == "?") || (hs == "pid")) && (tlen == 1)) ||
             (((hs == "map") || (hs == "pair")) && (tlen == 2)) ||
@@ -2175,24 +2145,11 @@ pub fn xal_kind_lean_type_inner(k: Val, top_p: Val) -> Val {
         } else {
             "(List Int)"
         }
-    } else if al_eq(k, sym("bvec")) {
-        if al_truthy(&(top_p)) {
-            "List AVal"
-        } else {
-            "(List AVal)"
-        }
     } else if (al_eq(k, sym("f32vec")) || al_eq(k, sym("f64vec"))) {
         if al_truthy(&(top_p)) {
             "List Float"
         } else {
             "(List Float)"
-        }
-    } else if al_truthy(&(xal_opt_kind_p(k))) {
-        let inner = concat("Option ", xal_kind_lean_type_inner(head(tail(k)), None));
-        if al_truthy(&(top_p)) {
-            inner
-        } else {
-            concat("(", inner, ")")
         }
     } else if al_truthy(&(xal_list_kind_p(k))) {
         let inner = concat("List ", xal_kind_lean_type_inner(head(tail(k)), None));
@@ -3300,7 +3257,6 @@ pub fn xal_vec_len_expr_sym(expr: Val, vt: Val) -> Val {
             al_truthy(&(xaln_tag_p(expr, sym("i32-vec-len")))) ||
             al_truthy(&(xaln_tag_p(expr, sym("u8-vec-len")))) ||
             al_truthy(&(xaln_tag_p(expr, sym("f32-vec-len")))) ||
-            al_truthy(&(xaln_tag_p(expr, sym("vec-len")))) ||
             al_truthy(&(xaln_tag_p(expr, sym("len")))))) {
         xal_vec_base_sym(nth(1, expr), vt)
     } else {

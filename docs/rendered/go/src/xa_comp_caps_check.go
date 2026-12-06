@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1937,30 +1937,6 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					argc := xaListLen(args)
 					if (alEqual(bhn, "error") || alEqual(bhn, "__xa_contract_fail")) {
 						return xaUqEvalFnArgs(args, 0, nil, nil, env, dead, uid, alCons([]any{alSym("ret-err")}, kstk), state)
-					} else if (alEqual(argc, 2) && alEqual(bhn, "vec-make")) {
-						return xaUqEvalFnArgs(
-							[]any{alHead(args)},
-							0,
-							nil,
-							nil,
-							env,
-							dead,
-							uid,
-							alCons([]any{alSym("vmk-init"), nth(1, args), env}, kstk),
-							state,
-						)
-					} else if alTruthy(xaUqApplyVecP(bhn, args, env, state)) {
-						return xaUqEvalFnArgs(
-							args,
-							0,
-							nil,
-							nil,
-							env,
-							dead,
-							uid,
-							alCons([]any{alSym("ret-fresh"), "vec"}, kstk),
-							state,
-						)
 					} else if ((alEqual(argc, 1) && alTruthy(xaUqRo1argP(bhn))) ||
 						(alEqual(argc, 2) && alTruthy(xaUqRo2argP(bhn))) ||
 						(alEqual(argc, 3) &&
@@ -2012,114 +1988,6 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 				}
 			}
 		}
-	}
-}
-
-// `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
-// function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
-// spread list's elements are shared values (a list never holds a live `!T` handle), so the result is a fresh `!vec`.
-func xaUqApplyVecP(bhn any, args any, env any, state any) any {
-	return alAnd(
-		alEqual(bhn, "apply"),
-		func() any {
-			return alAnd(
-				pairp(args),
-				func() any {
-					return alAnd(
-						pairp(alTail(args)),
-						func() any {
-							return alAnd(
-								symbolp(alHead(args)),
-								func() any {
-									return func() any {
-										fnm := alStr(alHead(args))
-										return (alEqual(fnm, "__xa_b_vec") ||
-											(alEqual(fnm, "vec") &&
-												(xaSbHasP(fnm, xaUqEnvVars(env)) == nil) &&
-												(xaSbGetVal(fnm, nth(0, state)) == nil) &&
-												(xaSbHasP(fnm, nth(2, state)) == nil)))
-									}()
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
-}
-
-// True when `e` is a direct call of a builtin fresh constructor (`vec`, `vec-make`, `(apply vec ...)`, `make-map`,
-// `*-vec-make` ...) no local or user function shadows: a plain-typed fresh value nobody else names, which a
-// vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
-func xaUqPlainFreshCallP(e any, env any, state any) any {
-	return alAnd(
-		pairp(e),
-		func() any {
-			return alAnd(
-				symbolp(alHead(e)),
-				func() any {
-					return alAnd(
-						(!(alHead(e) == nil)),
-						func() any {
-							return func() any {
-								hn := alStr(alHead(e))
-								bhn := xaBiName(hn)
-								args := alTail(e)
-								argc := xaListLen(args)
-								return alAnd(
-									alOr(
-										xaBiAliasP(hn),
-										func() any {
-											return ((xaSbHasP(hn, xaUqEnvVars(env)) == nil) && (xaSbGetVal(hn, nth(0, state)) == nil))
-										},
-									),
-									func() any {
-										return alOr(
-											(!(xaUqFreshProdType(bhn, argc) == nil)),
-											func() any {
-												return alOr(
-													(alEqual(argc, 2) && alEqual(bhn, "vec-make")),
-													func() any {
-														return xaUqApplyVecP(bhn, args, env, state)
-													},
-												)
-											},
-										)
-									},
-								)
-							}()
-						},
-					)
-				},
-			)
-		},
-	)
-}
-
-// `vec-make` continuations: after the count, evaluate the fill (`vmk-init`), then reject a fill of `!T` type (a
-// unique variable, an update of one or a `-> !T` call), since every one of the n slots would alias that unique
-// handle, and return a fresh `!vec` (`vmk-chk`). A direct builtin fresh-constructor fill stays allowed.
-func xaUqContVmk(kind any, fr any, val any, dead any, uid any, rem any, state any) any {
-	if alEq(kind, alSym("vmk-init")) {
-		c := xaUqConsumeAny(val, nth(2, fr), dead, nth(3, state))
-		plain := xaUqPlainFreshCallP(nth(1, fr), nth(2, fr), state)
-		return xaUqEval(
-			nth(1, fr),
-			nil,
-			nth(2, fr),
-			alTail(c),
-			uid,
-			alCons([]any{alSym("vmk-chk"), nth(2, fr), plain}, rem),
-			state,
-		)
-	} else if (pairp(val) &&
-		(alEq(alHead(val), alSym("uvar")) ||
-			(alEq(alHead(val), alSym("ufresh")) && (nth(2, fr) == nil)))) {
-		panic(alCat("Uniqueness error: vec-make cannot replicate unique value !", alCat(alStr(nth(1, val)), " into every slot")))
-	} else {
-		c := xaUqConsumeAny(val, nth(1, fr), dead, nth(3, state))
-		return xaUqCont([]any{alSym("ufresh"), "vec"}, alTail(c), uid, rem, state)
 	}
 }
 
@@ -2520,8 +2388,6 @@ func xaUqCont4(kind any, fr any, val any, dead any, uid any, rem any, state any)
 			alCons([]any{alSym("upd-cmpd-done"), resbase}, rem),
 			state,
 		)
-	} else if (alEq(kind, alSym("vmk-init")) || alEq(kind, alSym("vmk-chk"))) {
-		return xaUqContVmk(kind, fr, val, dead, uid, rem, state)
 	} else {
 		resbase := nth(1, fr)
 		return xaUqCont(

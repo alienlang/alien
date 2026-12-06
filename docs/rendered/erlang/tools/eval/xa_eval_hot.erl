@@ -1230,8 +1230,7 @@ xae_eval_bind_d(Hd, Args, Lenv, Genv, D) ->
                 true -> al_put(Ng1, 16, 1);
                 false -> Ng1
             end,
-            {values, _Ok, Ng3} = xae_t12_check_bind_list(al_car(Args), Nlenv, Ng2, string:lowercase(al_str(Hd))),
-            xae_eval_seq_d(Body, Nlenv, Ng3, D)
+            xae_eval_seq_d(Body, Nlenv, Ng2, D)
     end.
 
 %% Evaluate the key once, then dispatch to a matching clause in tail position.

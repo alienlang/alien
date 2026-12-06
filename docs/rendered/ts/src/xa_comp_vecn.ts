@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 73 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -817,24 +817,6 @@ export function xaGtypEvalPackedVecn(hn: unknown, argc: unknown, args_orig: unkn
       const _b = xaGtypChkVecnIdx(hn, xaGtypVecnDeclIdx(t0, args_orig), nth(3n, t0), state);
       return cons(t0, dyn1);
     }
-  }
-}
-
-/**
- * Types `(vec-make n init)` like a vector literal of its fill: `(vec T)` for a fill of type `T`, or `(vec T N)`
- * (length marked inferred, like the packed `*-make` builtins) when `n` is a usable literal length. A `nil` fill
- * (a placeholder later overwritten) or a literal count of 0 leaves the element type unknown.
- */
-export function xaGtypEvalVecMake(args_orig: unknown, arg_vals: unknown, state: unknown, dyn: unknown): unknown {
-  const dyn1 = xaGtypChkBiArgs("vec-make", 2n, arg_vals, 0n, state, dyn);
-  const er = xaGtypEvalVecElems(tail(arg_vals), dyn1);
-  const vt = head(er);
-  const et0 = ((pairp(vt) && al_equal(head(vt), "g")) ? head(nth(2n, vt)) : null);
-  const et = ((al_equal(et0, "nil") || al_equal(head(args_orig), 0n)) ? null : et0);
-  if (al_truthy(xaVecnLenOkP(head(args_orig)))) {
-    return cons(xaGtypMkVnK("vec", et, head(args_orig), sym("inf")), tail(er));
-  } else {
-    return cons(["g", "vec", [et]], tail(er));
   }
 }
 

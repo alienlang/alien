@@ -1432,7 +1432,7 @@ def xa_builtin_info_v(name):
     elif al_equal(name, "vecp"):
         return [1, "rt_b_vecp", "rt_clo_vecp"]
     else:
-        return xa_word_builtin_info(name)
+        return None
 
 # Builtin table partition (`i32*`): unboxed i32-vec constructors, element ops, and reductions.
 def xa_builtin_info_i32(name):
@@ -2633,10 +2633,9 @@ def xa_norm_opt_type_in(inner, stbl, isstypes, tpset, allow_alltp):
         else:
             return 0
 
-# Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
-# (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
+# Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
 def xa_norm_or_desc_p(c):
-    return (pairp(c) and (al_eq(head(c), sym("or")) or al_eq(head(c), sym("or-inf"))))
+    return (pairp(c) and al_eq(head(c), sym("or")))
 
 # Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
 # union containing it degrades to the unguarded `0` descriptor.
@@ -2852,9 +2851,9 @@ def xa_typ_name(typ):
     else:
         return "any"
 
-# Formats a compound runtime type descriptor (`(or m ...)`, `(or-inf m ...)`, `(opt . inner)`) for diagnostics.
+# Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
 def xa_typ_desc_name(typ):
-    if (al_eq(head(typ), sym("or")) or al_eq(head(typ), sym("or-inf"))):
+    if al_eq(head(typ), sym("or")):
         return ("(or" + (xa_typ_name_join(tail(typ), "") + ")"))
     elif al_eq(head(typ), sym("opt")):
         return ("(? " + (xa_typ_name(tail(typ)) + ")"))
