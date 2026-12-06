@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -788,21 +788,83 @@ export function xaObjWasmPpInc(m: unknown, k: unknown): unknown {
   return mapPut(m, k, ((c === null) ? 1n : al_wrap((c + 1n))));
 }
 
-/** Scan pass: (list local-get-counts trap-branch-count last-opcode) of a forward body. */
-export function xaObjWasmPpScan(xs: unknown, gets: unknown, ntbr: unknown, last: unknown): unknown {
+/** Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body. */
+export function xaObjWasmPpScan(xs: unknown, gets: unknown, writes: unknown, ntbr: unknown, last: unknown): unknown {
   if ((xs === null)) {
-    return [gets, ntbr, last];
+    return [gets, writes, ntbr, last];
   } else if (pairp(head(xs))) {
     if (al_eq(head(head(xs)), sym("tbr"))) {
-      return xaObjWasmPpScan(tail(xs), gets, al_wrap((ntbr + 1n)), -1n);
+      return xaObjWasmPpScan(tail(xs), gets, writes, al_wrap((ntbr + 1n)), -1n);
     } else {
       throw new Error(("xa-obj-wasm: unexpected body placeholder " + al_str(head(xs))));
     }
+  } else if (((head(xs) >= 32n) && (head(xs) <= 34n))) {
+    const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    if ((head(xs) === 32n)) {
+      return xaObjWasmPpScan(tail(r), xaObjWasmPpInc(gets, head(r)), writes, ntbr, 32n);
+    } else {
+      return xaObjWasmPpScan(tail(r), gets, xaObjWasmPpInc(writes, head(r)), ntbr, head(xs));
+    }
+  } else {
+    return xaObjWasmPpScan(head(xaObjWasmPpCopyImm(head(xs), tail(xs), null)), gets, writes, ntbr, head(xs));
+  }
+}
+
+/** End of a straight-line region. Trap placeholders only side-exit; they cannot enter another region in this body. */
+export function xaObjWasmPpCopyBarrierP(op: unknown): unknown {
+  return (
+    al_bool((op === 0n)) ||
+    (
+      (al_bool((op >= 2n)) && al_bool((op <= 15n))) ||
+      (al_bool((op === 18n)) || (al_bool((op === 19n)) || al_bool((op === 25n))))
+    )
+  );
+}
+
+/** Recognize the second instruction of a local copy, keeping immediates out of the opcode stream. */
+export function xaObjWasmPpCopyDst(xs: unknown): unknown {
+  if ((pairp(xs) && (!pairp(head(xs))) && (head(xs) === 33n))) {
+    return xaObjWasmPpUleb(tail(xs), 0n, 1n);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Find single-read, single-write copies whose use is in the same region and sees the original source version.
+ * A write token changes even for a GC reload. This deliberately does not coalesce overlapping copy chains.
+ */
+export function xaObjWasmPpCopies(xs: unknown, np: unknown, gets: unknown, writes: unknown, versions: unknown, pending: unknown, copies: unknown): unknown {
+  if ((xs === null)) {
+    return copies;
+  } else if (pairp(head(xs))) {
+    return xaObjWasmPpCopies(tail(xs), np, gets, writes, versions, pending, copies);
   } else if ((head(xs) === 32n)) {
     const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
-    return xaObjWasmPpScan(tail(r), xaObjWasmPpInc(gets, head(r)), ntbr, 32n);
+    const v = head(r);
+    const p = pending.get(v);
+    const dst = ((p === null) ? xaObjWasmPpCopyDst(tail(r)) : null);
+    if (((!(p === null)) && al_eq(tail(p), versions.get(head(p))))) {
+      return xaObjWasmPpCopies(tail(r), np, gets, writes, versions, pending, mapPut(copies, v, head(p)));
+    } else if (((!(dst === null)) &&
+      (head(dst) >= np) &&
+      (!(v === head(dst))) &&
+      al_eq(gets.get(head(dst)), 1n) &&
+      al_eq(writes.get(head(dst)), 1n))) {
+      return xaObjWasmPpCopies(tail(dst), np, gets, writes, xaObjWasmPpInc(versions, head(dst)), mapPut(pending, head(dst), cons(v, versions.get(v))), copies);
+    } else {
+      return xaObjWasmPpCopies(tail(r), np, gets, writes, versions, pending, copies);
+    }
+  } else if (((head(xs) === 33n) || (head(xs) === 34n))) {
+    const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    return xaObjWasmPpCopies(tail(r), np, gets, writes, xaObjWasmPpInc(versions, head(r)), pending, copies);
   } else {
-    return xaObjWasmPpScan(head(xaObjWasmPpCopyImm(head(xs), tail(xs), null)), gets, ntbr, head(xs));
+    const rest = head(xaObjWasmPpCopyImm(head(xs), tail(xs), null));
+    if (al_truthy(xaObjWasmPpCopyBarrierP(head(xs)))) {
+      return xaObjWasmPpCopies(rest, np, gets, writes, new Map(), new Map(), copies);
+    } else {
+      return xaObjWasmPpCopies(rest, np, gets, writes, versions, pending, copies);
+    }
   }
 }
 
@@ -868,57 +930,64 @@ export function xaObjWasmPpInvCmpHi(op: unknown): unknown {
   return al_wrap((base + ((k === 0n) ? 2n : ((k === 1n) ? 3n : ((k === 2n) ? 0n : 1n)))));
 }
 
-/**
- * Rewrite pass over a forward body: gets (local-get counts), d (open labels inside the body), w (wrapper blocks),
- * pend (deferred local.set index or -1), lc (the last emitted instruction is an integer compare at the head of acc),
- * cs (collected direct call targets). Returns (body-rev . cs) with calls as (call opcode index) placeholders.
- */
-export function xaObjWasmPpRw(xs: unknown, gets: unknown, d: unknown, w: unknown, pend: unknown, lc: unknown, cs: unknown, acc: unknown): unknown {
+/** Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases. */
+export function xaObjWasmPpRw(xs: unknown, lp: unknown, d: unknown, w: unknown, pend: unknown, lc: unknown, cs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return cons(xaObjWasmPpFlush(pend, acc), cs);
   } else if (pairp(head(xs))) {
-    return xaObjWasmPpRw(tail(xs), gets, d, w, -1n, null, cs, xaObjWasmBrIf(al_wrap((d + al_wrap((w - 1n)))), xaObjWasmPpFlush(pend, acc)));
+    return xaObjWasmPpRw(tail(xs), lp, d, w, -1n, null, cs, xaObjWasmBrIf(al_wrap((d + al_wrap((w - 1n)))), xaObjWasmPpFlush(pend, acc)));
   } else {
     const op = head(xs);
-    if (((op === 32n) || (op === 33n))) {
+    if ((op === 32n)) {
       const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
-      const v = head(r);
-      if ((op === 33n)) {
-        return xaObjWasmPpRw(tail(r), gets, d, w, v, (al_truthy(lc) ? al_bool((pend < 0n)) : null), cs, xaObjWasmPpFlush(pend, acc));
-      } else if ((!(v === pend))) {
-        return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmPpLop(32n, v, xaObjWasmPpFlush(pend, acc)));
-      } else if ((gets.get(v) === 1n)) {
-        return xaObjWasmPpRw(tail(r), gets, d, w, -1n, lc, cs, acc);
+      const dst = xaObjWasmPpCopyDst(tail(r));
+      const src = tail(lp).get(head(r));
+      if (((!(dst === null)) && al_eq(tail(lp).get(head(dst)), head(r)))) {
+        return xaObjWasmPpRw(tail(dst), lp, d, w, pend, lc, cs, acc);
       } else {
-        return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmPpLop(34n, v, acc));
+        return xaObjWasmPpRwGet(tail(r), ((src === null) ? head(r) : src), lp, d, w, pend, lc, cs, acc);
       }
+    } else if ((op === 33n)) {
+      const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+      return xaObjWasmPpRw(tail(r), lp, d, w, head(r), (al_truthy(lc) ? al_bool((pend < 0n)) : null), cs, xaObjWasmPpFlush(pend, acc));
     } else if ((op === 34n)) {
       const r = xaObjWasmPpUleb(tail(xs), 0n, 1n);
-      return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmPpLop(34n, head(r), xaObjWasmPpFlush(pend, acc)));
+      return xaObjWasmPpRw(tail(r), lp, d, w, -1n, null, cs, xaObjWasmPpLop(34n, head(r), xaObjWasmPpFlush(pend, acc)));
     } else if (((op === 69n) && al_truthy(lc) && (pend < 0n))) {
-      return xaObjWasmPpRw(tail(xs), gets, d, w, -1n, null, cs, cons(xaObjWasmPpInvCmp(head(acc)), tail(acc)));
+      return xaObjWasmPpRw(tail(xs), lp, d, w, -1n, null, cs, cons(xaObjWasmPpInvCmp(head(acc)), tail(acc)));
     } else {
-      return xaObjWasmPpRwOp(op, tail(xs), gets, d, w, cs, xaObjWasmPpFlush(pend, acc));
+      return xaObjWasmPpRwOp(op, tail(xs), lp, d, w, cs, xaObjWasmPpFlush(pend, acc));
     }
   }
 }
 
+/** Fuse adjacent set/get of the same local, or elide both when no other read can observe the store. */
+export function xaObjWasmPpRwGet(xs: unknown, v: unknown, lp: unknown, d: unknown, w: unknown, pend: unknown, lc: unknown, cs: unknown, acc: unknown): unknown {
+  if ((!(v === pend))) {
+    return xaObjWasmPpRw(xs, lp, d, w, -1n, null, cs, xaObjWasmPpLop(32n, v, xaObjWasmPpFlush(pend, acc)));
+  } else if (al_eq(head(lp).get(v), 1n)) {
+    return xaObjWasmPpRw(xs, lp, d, w, -1n, lc, cs, acc);
+  } else {
+    return xaObjWasmPpRw(xs, lp, d, w, -1n, null, cs, xaObjWasmPpLop(34n, v, acc));
+  }
+}
+
 /** Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw. */
-export function xaObjWasmPpRwOp(op: unknown, xs: unknown, gets: unknown, d: unknown, w: unknown, cs: unknown, acc: unknown): unknown {
+export function xaObjWasmPpRwOp(op: unknown, xs: unknown, lp: unknown, d: unknown, w: unknown, cs: unknown, acc: unknown): unknown {
   if (((op === 12n) || (op === 13n))) {
     const r = xaObjWasmPpUleb(xs, 0n, 1n);
-    return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cs, xaObjWasmUleb(xaObjWasmPpLbl(head(r), d, w), cons(op, acc)));
+    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, null, cs, xaObjWasmUleb(xaObjWasmPpLbl(head(r), d, w), cons(op, acc)));
   } else if ((op === 14n)) {
     const r = xaObjWasmPpUleb(xs, 0n, 1n);
     const b = xaObjWasmPpBrt(tail(r), al_wrap((head(r) + 1n)), d, w, xaObjWasmUleb(head(r), cons(op, acc)));
-    return xaObjWasmPpRw(head(b), gets, d, w, -1n, null, cs, tail(b));
+    return xaObjWasmPpRw(head(b), lp, d, w, -1n, null, cs, tail(b));
   } else if (((op === 16n) || (op === 18n) || (op === 210n))) {
     const r = xaObjWasmPpUleb(xs, 0n, 1n);
-    return xaObjWasmPpRw(tail(r), gets, d, w, -1n, null, cons(head(r), cs), cons([sym("call"), op, head(r)], acc));
+    return xaObjWasmPpRw(tail(r), lp, d, w, -1n, null, cons(head(r), cs), cons([sym("call"), op, head(r)], acc));
   } else {
     const r = xaObjWasmPpCopyImm(op, xs, cons(op, acc));
     const d2 = ((((op >= 2n) && (op <= 4n)) || (op === 6n)) ? al_wrap((d + 1n)) : ((op === 11n) ? al_wrap((d - 1n)) : d));
-    return xaObjWasmPpRw(head(r), gets, d2, w, -1n, al_bool((xaObjWasmPpInvCmp(op) >= 0n)), cs, tail(r));
+    return xaObjWasmPpRw(head(r), lp, d2, w, -1n, al_bool((xaObjWasmPpInvCmp(op) >= 0n)), cs, tail(r));
   }
 }
 
@@ -949,23 +1018,28 @@ export function xaObjWasmPpNoreturnP(op: unknown): unknown {
  * reachable gets an inner result block plus `return` inside the trap block.
  */
 export function xaObjWasmPpBody(body: unknown, np: unknown, locals: unknown, rv: unknown, trapFn: unknown): unknown {
-  const r = xaObjWasmPpBodyRw(body, rv, trapFn);
+  const r = xaObjWasmPpBodyRw(body, np, locals, rv, trapFn);
   const lr = xaObjWasmPpRelocal(head(r), np, locals);
   return [head(r), tail(r), head(lr), tail(lr)];
 }
 
 /** Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets). */
-export function xaObjWasmPpBodyRw(body: unknown, rv: unknown, trapFn: unknown): unknown {
-  const sc = xaObjWasmPpScan(body, new Map(), 0n, -1n);
-  const ntbr = nth(1n, sc);
-  const w = ((ntbr === 0n) ? 0n : (al_truthy(xaObjWasmPpNoreturnP(nth(2n, sc))) ? 1n : 2n));
+export function xaObjWasmPpBodyRw(body: unknown, np: unknown, locals: unknown, rv: unknown, trapFn: unknown): unknown {
+  const sc = xaObjWasmPpScan(body, new Map(), new Map(), 0n, -1n);
+  const copies = (
+    (locals === null)
+      ? new Map()
+      : xaObjWasmPpCopies(body, np, nth(0n, sc), nth(1n, sc), new Map(), new Map(), new Map())
+  );
+  const ntbr = nth(2n, sc);
+  const w = ((ntbr === 0n) ? 0n : (al_truthy(xaObjWasmPpNoreturnP(nth(3n, sc))) ? 1n : 2n));
   const mvChk = (
     ((w === 2n) && (!(rv === null)) && (!(tail(rv) === null)))
       ? (() => { throw new Error("wasm-pp: multi-value return unsupported in trap wrapper"); })()
       : true
   );
   const pre = ((w === 0n) ? null : ((w === 1n) ? xaObjWasmBlock(64n, null) : xaObjWasmBlock(((rv === null) ? 64n : head(rv)), xaObjWasmBlock(64n, null))));
-  const r = xaObjWasmPpRw(body, nth(0n, sc), 0n, w, -1n, null, null, pre);
+  const r = xaObjWasmPpRw(body, cons(nth(0n, sc), copies), 0n, w, -1n, null, null, pre);
   if ((w === 0n)) {
     return r;
   } else {
@@ -1214,12 +1288,42 @@ export function xaObjWasmPpSelftest(): unknown {
   ], null);
 }
 
+/** Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices. */
+export function xaObjWasmPpCopyTest(body: unknown): unknown {
+  const r = xaObjWasmPpBodyRw(body, 1n, [126n, 126n], null, 7n);
+  return xaObjWasmPpFix(head(r), xaObjWasmPpImpMap(0n, 16n, new Map()), new Map(), null);
+}
+
+/** Pin the single-use optimization and its guards against changed sources, branch joins, GC reloads and chains. */
+export function xaObjWasmPpCopySelftest(): unknown {
+  const modified = [32n, 0n, 33n, 1n, 66n, 5n, 34n, 0n, 26n, 32n, 1n, 26n];
+  const branch = [32n, 0n, 33n, 1n, 65n, 1n, 4n, 64n, 66n, 5n, 33n, 0n, 11n, 32n, 1n, 26n];
+  const reload = [32n, 0n, 33n, 1n, 16n, 3n, 65n, 0n, 41n, 3n, 0n, 33n, 1n, 32n, 1n, 26n];
+  const twice = [32n, 0n, 33n, 1n, 1n, 32n, 1n, 32n, 1n, 124n, 26n];
+  return xaObjWasmPpCheck([
+    ["copy-single", xaObjWasmPpCopyTest([32n, 0n, 33n, 1n, 1n, 32n, 1n, 26n]), [1n, 32n, 0n, 26n]],
+    ["copy-tee-modified", xaObjWasmPpCopyTest(modified), modified],
+    ["copy-branch-boundary", xaObjWasmPpCopyTest(branch), branch],
+    [
+      "copy-gc-reload",
+      xaObjWasmPpCopyTest(reload),
+      [32n, 0n, 33n, 1n, 16n, 3n, 65n, 0n, 41n, 3n, 0n, 26n]
+    ],
+    ["copy-two-reads", xaObjWasmPpCopyTest(twice), twice],
+    [
+      "copy-chain",
+      xaObjWasmPpCopyTest([32n, 0n, 33n, 1n, 1n, 32n, 1n, 33n, 2n, 1n, 66n, 5n, 33n, 0n, 32n, 2n, 26n]),
+      [1n, 32n, 0n, 33n, 2n, 1n, 66n, 5n, 33n, 0n, 32n, 2n, 26n]
+    ]
+  ], null);
+}
+
 /** CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes. */
 /** @caps !io */
 export function xaObjWasmPpSelftestCli(): unknown {
-  const bad = xaObjWasmPpSelftest();
+  const bad = xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest());
   if ((bad === null)) {
-    print("[PASS] wasm body post-pass self-test (12 cases)");
+    print("[PASS] wasm body post-pass self-test (18 cases)");
     return 0n;
   } else {
     throw new Error(("wasm body post-pass self-test failed: " + formatSexp(bad)));
