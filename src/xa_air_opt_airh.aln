@@ -232,12 +232,12 @@
          (equal rtn "rt_b_bytes_find_byte") (xa-word-rt-fixres-p rtn) (equal rtn "rt_b_bytes_crc32c") (equal rtn "rt_b_i64_vec_count_distinct_sel")
          (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
          (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_non_ascii")
-         (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_memcpy") (equal rtn "rt_ffi_memset")
+         (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_read_i64_fx") (equal rtn "rt_ffi_read_i32") (equal rtn "rt_ffi_read_u32") (equal rtn "rt_ffi_memcpy") (equal rtn "rt_ffi_memset")
          (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws") (equal rtn "rt_ffi_copy_at")
-         (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")
-         (equal rtn "rt_ffi_parse_f64_to"))
+         (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to") (equal rtn "rt_ffi_read_leb128_to") (equal rtn "rt_ffi_read_zigzag_to") (equal rtn "rt_ffi_read_zigzag_array")
+         (equal rtn "rt_ffi_parse_f64_to") (equal rtn "rt_ffi_write_leb128") (equal rtn "rt_ffi_write_zigzag") (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array"))
      "fix")
-    ((or (equal rtn "rt_ffi_write_i64") (equal rtn "rt_ffi_write_u8") (equal rtn "rt_ffi_write_f64"))
+    ((or (equal rtn "rt_ffi_write_i64") (equal rtn "rt_ffi_write_i32") (equal rtn "rt_ffi_write_u8") (equal rtn "rt_ffi_write_f64"))
      (list "tag" 7))
     ((or (equal rtn "rt_ffi_read_i64_vec") (equal rtn "rt_b_i64_vec_make") (equal rtn "rt_b_fd_mmap_read_i64_vec")
          (equal rtn "rt_b_i64_vec_from_list") (equal rtn "rt_b_i64_vec_set") (equal rtn "rt_b_bytes_to_i64_vec")
@@ -1527,12 +1527,12 @@
   (if (not (stringp rt-name))
     nil
     (or (equal rt-name "rt_ffi_find_json_special") (equal rt-name "rt_ffi_skip_json_ws")
-        (equal rt-name "rt_ffi_span_eq") (equal rt-name "rt_ffi_copy_at")
+        (equal rt-name "rt_ffi_span_eq") (equal rt-name "rt_ffi_memeq") (equal rt-name "rt_ffi_copy_at")
         (equal rt-name "rt_ffi_memcpy") (equal rt-name "rt_ffi_memset")
-        (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8")
+        (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8") (equal rt-name "rt_ffi_read_i64_fx") (equal rt-name "rt_ffi_read_i32") (equal rt-name "rt_ffi_read_u32") (equal rt-name "rt_ffi_write_i32")
         (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_write_f64")
-        (equal rt-name "rt_ffi_scan_copy_json_str") (equal rt-name "rt_ffi_parse_i64_to")
-        (equal rt-name "rt_ffi_parse_f64_to"))))
+        (equal rt-name "rt_ffi_scan_copy_json_str") (equal rt-name "rt_ffi_parse_i64_to") (equal rt-name "rt_ffi_read_leb128_to") (equal rt-name "rt_ffi_read_zigzag_to") (equal rt-name "rt_ffi_read_zigzag_array")
+        (equal rt-name "rt_ffi_parse_f64_to") (equal rt-name "rt_ffi_write_leb128") (equal rt-name "rt_ffi_write_zigzag") (equal rt-name "rt_ffi_write_zigzag_from") (equal rt-name "rt_ffi_write_zigzag_array"))))
 
 ;; True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
 ;; Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion

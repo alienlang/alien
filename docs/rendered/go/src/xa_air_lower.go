@@ -3212,8 +3212,16 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{2, 2, "rt_ffi_read_cstr", "ffi"}
 	} else if alEqual(hn, "ffi-read-i64") {
 		return []any{2, 2, "rt_ffi_read_i64", "ffi"}
+	} else if alEqual(hn, "ffi-read-i64-fx") {
+		return []any{2, 2, "rt_ffi_read_i64_fx", "ffi"}
 	} else if alEqual(hn, "ffi-write-i64") {
 		return []any{3, 3, "rt_ffi_write_i64", "ffi"}
+	} else if alEqual(hn, "ffi-read-i32") {
+		return []any{2, 2, "rt_ffi_read_i32", "ffi"}
+	} else if alEqual(hn, "ffi-read-u32") {
+		return []any{2, 2, "rt_ffi_read_u32", "ffi"}
+	} else if alEqual(hn, "ffi-write-i32") {
+		return []any{3, 3, "rt_ffi_write_i32", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64") {
 		return []any{2, 2, "rt_ffi_read_f64", "ffi"}
 	} else if alEqual(hn, "ffi-write-f64") {
@@ -3248,6 +3256,22 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{5, 5, "rt_ffi_parse_i64_to", "ffi"}
 	} else if alEqual(hn, "ffi-parse-f64-to") {
 		return []any{5, 5, "rt_ffi_parse_f64_to", "ffi"}
+	} else if alEqual(hn, "ffi-memeq") {
+		return []any{5, 5, "rt_ffi_memeq", "ffi"}
+	} else if alEqual(hn, "ffi-read-leb128-to") {
+		return []any{5, 5, "rt_ffi_read_leb128_to", "ffi"}
+	} else if alEqual(hn, "ffi-read-zigzag-to") {
+		return []any{5, 5, "rt_ffi_read_zigzag_to", "ffi"}
+	} else if alEqual(hn, "ffi-read-zigzag-array") {
+		return []any{5, 5, "rt_ffi_read_zigzag_array", "ffi"}
+	} else if alEqual(hn, "ffi-write-leb128") {
+		return []any{4, 4, "rt_ffi_write_leb128", "ffi"}
+	} else if alEqual(hn, "ffi-write-zigzag") {
+		return []any{4, 4, "rt_ffi_write_zigzag", "ffi"}
+	} else if alEqual(hn, "ffi-write-zigzag-from") {
+		return []any{5, 5, "rt_ffi_write_zigzag_from", "ffi"}
+	} else if alEqual(hn, "ffi-write-zigzag-array") {
+		return []any{5, 5, "rt_ffi_write_zigzag_array", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec") {
 		return []any{2, 2, "rt_ffi_read_f64_vec", "ffi"}
 	} else if alEqual(hn, "ffi-read-f64-vec-into!") {

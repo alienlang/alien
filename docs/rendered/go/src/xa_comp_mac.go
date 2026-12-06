@@ -1285,8 +1285,16 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"}
 	} else if alEqual(name, "ffi-read-i64") {
 		return []any{2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"}
+	} else if alEqual(name, "ffi-read-i64-fx") {
+		return []any{2, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"}
 	} else if alEqual(name, "ffi-write-i64") {
 		return []any{3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"}
+	} else if alEqual(name, "ffi-read-i32") {
+		return []any{2, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"}
+	} else if alEqual(name, "ffi-read-u32") {
+		return []any{2, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"}
+	} else if alEqual(name, "ffi-write-i32") {
+		return []any{3, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"}
 	} else if alEqual(name, "ffi-read-f64") {
 		return []any{2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"}
 	} else if alEqual(name, "ffi-write-f64") {
@@ -1321,6 +1329,22 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"}
 	} else if alEqual(name, "ffi-parse-f64-to") {
 		return []any{5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"}
+	} else if alEqual(name, "ffi-memeq") {
+		return []any{5, "rt_ffi_memeq", "rt_clo_ffi_memeq"}
+	} else if alEqual(name, "ffi-read-leb128-to") {
+		return []any{5, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"}
+	} else if alEqual(name, "ffi-read-zigzag-to") {
+		return []any{5, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"}
+	} else if alEqual(name, "ffi-read-zigzag-array") {
+		return []any{5, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"}
+	} else if alEqual(name, "ffi-write-leb128") {
+		return []any{4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"}
+	} else if alEqual(name, "ffi-write-zigzag") {
+		return []any{4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"}
+	} else if alEqual(name, "ffi-write-zigzag-from") {
+		return []any{5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"}
+	} else if alEqual(name, "ffi-write-zigzag-array") {
+		return []any{5, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"}
 	} else if alEqual(name, "ffi-read-f64-vec") {
 		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
 	} else if alEqual(name, "ffi-read-f64-vec-into!") {
@@ -3908,6 +3932,9 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"i64-vec-count-distinct-sel",
 				"ffi-ptr-add",
 				"ffi-read-i64",
+				"ffi-read-i64-fx",
+				"ffi-read-i32",
+				"ffi-read-u32",
 				"ffi-read-u8",
 				"ffi-zeroize!",
 			))) {
@@ -3940,13 +3967,31 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 4) {
-		if alTruthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str")) {
+		if alTruthy(xaStrIn(
+			hname,
+			"bytes-find-byte-in",
+			"sys-fd-write-bytes",
+			"crc32c-u8-vec",
+			"crc32c-str",
+			"ffi-write-leb128",
+			"ffi-write-zigzag",
+		)) {
 			return 1
 		} else {
 			return 0
 		}
 	} else if (alEqual(argc, 5) &&
-		alTruthy(xaStrIn(hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to"))) {
+		alTruthy(xaStrIn(
+			hname,
+			"ffi-copy-at",
+			"ffi-parse-i64-to",
+			"ffi-parse-f64-to",
+			"ffi-read-leb128-to",
+			"ffi-read-zigzag-to",
+			"ffi-read-zigzag-array",
+			"ffi-write-zigzag-from",
+			"ffi-write-zigzag-array",
+		))) {
 		return 1
 	} else if (alEqual(argc, 6) && alEqual(hname, "ffi-scan-copy-json-str")) {
 		return 1
@@ -3958,6 +4003,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(hname any, argc any) any {
 	if (alEqual(argc, 3) && alTruthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq"))) {
+		return "bool"
+	} else if (alEqual(argc, 5) && alEqual(hname, "ffi-memeq")) {
 		return "bool"
 	} else if alEqual(argc, 1) {
 		if alTruthy(xaStrIn(
