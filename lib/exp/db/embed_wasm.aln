@@ -1,0 +1,413 @@
+;;; lib/exp/db/embed_wasm.aln -- Pure AlienQL (AQL) wasm32 embedded database library
+;;; Zero SQL parser; 100% pure (--caps none --strict-types -O2).
+;;; Uses real AlienDB subsystems: exp.db.store (DbSnap, TableSchema, ordered B+Tree
+;;; secondary index, ColSegment), exp.db.vector (HNSW + Flat exact Recall@k),
+;;; exp.db.fts (BM25 full-text search), and incremental reactive views over DbSnap.
+
+(module exp.db.embed_wasm
+  (export
+    alndb-wasm-ping
+    alndb-wasm-build-10k
+    alndb-wasm-pk-batch
+    alndb-wasm-idx-batch
+    alndb-wasm-sum-ge
+    alndb-wasm-hnsw-query
+    alndb-wasm-hnsw-recall-bps
+    alndb-wasm-fts-bench
+    alndb-wasm-fts-verify
+    alndb-wasm-reactive-bench)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.vector :as vec)
+  (import exp.db.fts :as fts)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Deterministic Schema & Dataset Generators
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic balance value in [0, 99999] for account id.
+  (def- gen-bal ((id i64)) -> i64
+    (fxmod (fx+ (fx* id 7919) 13) 100000))
+
+  ;; Deterministic secondary index code in [0, 4999] for account id.
+  (def- gen-code ((id i64)) -> i64
+    (fxmod (fx+ (fx* id 31337) 7) 5000))
+
+  ;; Overflow-safe pseudo-random probe key in [0, n-1] matching JS and Python baselines.
+  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
+    (fxmod (fx* im cm) n))
+
+  ;; Advance im = i mod n by one step without division.
+  (def- next-mod ((im i64) (n i64)) -> i64
+    (let ((j (fx+ im 1)))
+      (if (fx>= j n) 0 j)))
+
+  ;; Maximum row count accepted by wasm32 exports to guard linear-memory budgets.
+  (def- max-rows () -> i64 200000)
+
+  ;; True when n is a valid positive row count within the wasm32 memory bound.
+  (def- valid-rows-p ((n i64)) -> bool
+    (and (fx> n 0) (fx<= n (max-rows))))
+
+  ;; Build the canonical accounts TableSchema with an ordered B+Tree secondary index on code.
+  (def- accounts-schema () -> dbt/TableSchema
+    (dbt/make-tableschema
+      1 "accounts" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "code" 'i64 nil "")
+            (dbt/make-coldef "balance" 'i64 nil "")
+            (dbt/make-coldef "tier" 'i64 nil ""))
+      (list (dbt/make-indexdef "idx_code" "code" t))
+      'local))
+
+  ;; Construct one DbRow for account id matching accounts-schema column order.
+  (def- make-acct-row ((id i64) (bal i64)) -> dbt/DbRow
+    (dbt/make-dbrow
+      id
+      (vec (dbt/DbInt id)
+           (dbt/DbInt (gen-code id))
+           (dbt/DbInt bal)
+           (dbt/DbInt (fxand id 3)))))
+
+  ;; Extract the i64 balance column (column 2) from a DbRow, returning 0 if non-integer.
+  (def- row-balance ((row dbt/DbRow)) -> i64
+    (match (at (dbt/dbrow-vals row) 2)
+      ((dbt/DbInt n) n)
+      (_ 0)))
+
+  ;; Populate rows i..n-1 into table 1 of snap via real st/db-snap-put (maintaining B+Tree idx_code).
+  (def- fill-snap-loop ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+    (if (fx>= i n)
+      snap
+      (match (st/db-snap-put snap 1 (make-acct-row i (gen-bal i)))
+        ((res/Ok s1) (fill-snap-loop s1 (fx+ i 1) n))
+        ((res/Err _) snap))))
+
+  ;; Create a fresh DbSnap with accounts table and n deterministic rows indexed by B+Tree.
+  (def- build-accounts-snap ((n i64)) -> st/DbSnap
+    (let ((s0 (st/db-empty-snap "0123456789abcdef")))
+      (match (st/db-create-table s0 (accounts-schema))
+        ((res/Ok s1) (fill-snap-loop s1 0 n))
+        ((res/Err _) s0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Boundary Probe, Bulk Build, PK Lookup, Secondary B+Tree & ColSegment SUM
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lightweight pure AQL probe used to measure exact per-call JS-to-Wasm boundary cost.
+  (def alndb-wasm-ping ((key i64)) -> i64
+    (gen-bal (if (fx< key 0) 0 key)))
+
+  (export-c "alndb_wasm_ping" alndb-wasm-ping ((key i64)) -> i64)
+
+  ;; Build a real DbSnap with n_rows rows and B+Tree idx_code, returning row count.
+  (def alndb-wasm-build-10k ((n-rows i64)) -> i64
+    (if (not (valid-rows-p n-rows))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (st/db-snap-count snap 1)))))
+
+  (export-c "alndb_wasm_build_10k" alndb-wasm-build-10k ((n_rows i64)) -> i64)
+
+  ;; Run rem primary-key lookups via st/db-snap-get and accumulate balance checksum.
+  (def- pk-lookup-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let ((k (probe-key im cm n)))
+        (match (st/db-snap-get snap 1 k)
+          ((res/Ok row)
+           (pk-lookup-loop snap n cm (next-mod im n) (fx- rem 1) (fx+ acc (row-balance row))))
+          ((res/Err _)
+           (pk-lookup-loop snap n cm (next-mod im n) (fx- rem 1) acc))))))
+
+  ;; Build real DbSnap (n_rows) and run n_lookups PK point lookups, returning balance sum.
+  (def alndb-wasm-pk-batch ((n-rows i64) (n-lookups i64)) -> i64
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (pk-lookup-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+
+  (export-c "alndb_wasm_pk_batch" alndb-wasm-pk-batch ((n_rows i64) (n_lookups i64)) -> i64)
+
+  ;; Sum the balance column across a list of DbRow values returned by a secondary index scan.
+  (def- sum-rows-bal ((rows (list dbt/DbRow)) (acc i64)) -> i64
+    (if (null rows)
+      acc
+      (sum-rows-bal (cdr rows) (fx+ acc (row-balance (car rows))))))
+
+  ;; Run rem ordered B+Tree secondary-index lookups via st/db-index-eq and sum balances.
+  (def- idx-lookup-loop ((snap st/DbSnap) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let* ((k (probe-key im cm n))
+             (c (gen-code k))
+             (rows (st/db-index-eq snap 1 "idx_code" (dbt/DbInt c))))
+        (idx-lookup-loop snap n cm (next-mod im n) (fx- rem 1) (sum-rows-bal rows acc)))))
+
+  ;; Build real DbSnap (n_rows) and run n_lookups B+Tree secondary-index lookups.
+  (def alndb-wasm-idx-batch ((n-rows i64) (n-lookups i64)) -> i64
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (idx-lookup-loop snap n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+
+  (export-c "alndb_wasm_idx_batch" alndb-wasm-idx-batch ((n_rows i64) (n_lookups i64)) -> i64)
+
+  ;; Repeat st/db-col-sum-where-ge rem times over a materialized ColSegment, returning last sum.
+  (def- col-sum-rep-loop ((seg st/ColSegment) (thresh i64) (rem i64) (last i64)) -> i64
+    (if (fx<= rem 0)
+      last
+      (match (st/db-col-sum-where-ge seg thresh)
+        ((res/Ok pr) (col-sum-rep-loop seg thresh (fx- rem 1) (car pr)))
+        ((res/Err _) -1))))
+
+  ;; Build DbSnap + ColSegment on balance and execute reps filtered SUM (>= thresh) scans.
+  (def alndb-wasm-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
+    (if (or (not (valid-rows-p n-rows)) (fx<= reps 0))
+      -1
+      (with-arena
+        (let ((snap (build-accounts-snap n-rows)))
+          (match (st/db-build-col-segment snap 1 2)
+            ((res/Ok seg) (col-sum-rep-loop seg thresh reps 0))
+            ((res/Err _) -1))))))
+
+  (export-c "alndb_wasm_sum_ge" alndb-wasm-sum-ge ((n_rows i64) (thresh i64) (reps i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Native Multimodal AQL: HNSW Vector Search + Brute-Force Exact Recall@k
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic 30-bit LCG step for reproducible synthetic vector corpora.
+  (def- lcg-next ((st i64)) -> i64
+    (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
+
+  ;; Fill one dim-dimensional f32-vec with LCG values in [-1.0, 1.0].
+  (def- gen-f32-lanes ((v !f32-vec) (i i64) (dim i64) (st i64)) -> (pair f32-vec i64)
+    (if (fx>= i dim)
+      (cons v st)
+      (let* ((st1 (lcg-next st))
+             (x (f64- (f64* (f64 (fxmod st1 2001)) 0.001) 1.0)))
+        (gen-f32-lanes (f32-vec-set v i x) (fx+ i 1) dim st1))))
+
+  ;; Generate n deterministic dim-dimensional vectors into a boxed vector of f32-vec.
+  (def- gen-vec-corpus-loop ((out (!vec f32-vec)) (i i64) (n i64) (dim i64) (st i64)) -> (pair (vec f32-vec) i64)
+    (if (fx>= i n)
+      (cons out st)
+      (let ((pr (gen-f32-lanes (f32-vec-make dim 0.0) 0 dim st)))
+        (gen-vec-corpus-loop (vec-set out i (car pr)) (fx+ i 1) n dim (cdr pr)))))
+
+  ;; Build an identity i64-vec [0, 1, ..., n-1] for flat-vec-build exact ground truth.
+  (def- iota-i64-loop ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      v
+      (iota-i64-loop (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Run nq HNSW queries and sum the top-1 neighbor IDs as a deterministic checksum.
+  (def- hnsw-query-loop ((idx vec/HnswIndex) (qs (vec f32-vec)) (i i64) (nq i64) (k i64) (acc i64)) -> i64
+    (if (fx>= i nq)
+      acc
+      (let ((hits (vec/hnsw-search idx (vec-ref qs i) k 64)))
+        (hnsw-query-loop idx qs (fx+ i 1) nq k
+                         (if (null hits) acc (fx+ acc (car (car hits))))))))
+
+  ;; Build HNSW index (M=16, ef_con=100) over n_vecs x dim vectors and run n_queries searches.
+  (def alndb-wasm-hnsw-query ((n-vecs i64) (dim i64) (n-queries i64) (k i64)) -> i64
+    (if (or (fx<= n-vecs 0) (fx> n-vecs 10000) (fx<= dim 0) (fx> dim 256) (fx<= n-queries 0) (fx<= k 0))
+      -1
+      (with-arena
+        (let* ((cp (gen-vec-corpus-loop (vec-make n-vecs (f32-vec-make 1 0.0)) 0 n-vecs dim 42))
+               (qp (gen-vec-corpus-loop (vec-make n-queries (f32-vec-make 1 0.0)) 0 n-queries dim (cdr cp)))
+               (idx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cp))))
+          (hnsw-query-loop idx (car qp) 0 n-queries k 0)))))
+
+  (export-c "alndb_wasm_hnsw_query" alndb-wasm-hnsw-query ((n_vecs i64) (dim i64) (n_queries i64) (k i64)) -> i64)
+
+  ;; True when target ID appears in a (id . dist) result list.
+  (def- id-in-hits-p ((id i64) (hits (list (pair i64 f64)))) -> bool
+    (cond
+      ((null hits) nil)
+      ((fx= (car (car hits)) id) t)
+      (t (id-in-hits-p id (cdr hits)))))
+
+  ;; Count how many IDs in approx appear in exact ground-truth results.
+  (def- count-overlap ((approx (list (pair i64 f64))) (exact (list (pair i64 f64))) (acc i64)) -> i64
+    (if (null approx)
+      acc
+      (count-overlap (cdr approx) exact
+                     (if (id-in-hits-p (car (car approx)) exact) (fx+ acc 1) acc))))
+
+  ;; Accumulate exact Recall@k hit count across nq queries comparing HNSW to flat brute-force.
+  (def- hnsw-recall-loop ((hidx vec/HnswIndex) (fidx vec/FlatVecIndex) (qs (vec f32-vec))
+                          (i i64) (nq i64) (k i64) (hits i64)) -> i64
+    (if (fx>= i nq)
+      hits
+      (let* ((q (vec-ref qs i))
+             (approx (vec/hnsw-search hidx q k 64))
+             (exact (vec/flat-vec-search fidx q k)))
+        (hnsw-recall-loop hidx fidx qs (fx+ i 1) nq k (fx+ hits (count-overlap approx exact 0))))))
+
+  ;; Compute exact brute-force Recall@k in basis points (0..10000) for HNSW over n_vecs x dim.
+  (def alndb-wasm-hnsw-recall-bps ((n-vecs i64) (dim i64) (n-queries i64) (k i64)) -> i64
+    (if (or (fx<= n-vecs 0) (fx> n-vecs 10000) (fx<= dim 0) (fx> dim 256) (fx<= n-queries 0) (fx<= k 0))
+      -1
+      (with-arena
+        (let* ((cp (gen-vec-corpus-loop (vec-make n-vecs (f32-vec-make 1 0.0)) 0 n-vecs dim 42))
+               (qp (gen-vec-corpus-loop (vec-make n-queries (f32-vec-make 1 0.0)) 0 n-queries dim (cdr cp)))
+               (hidx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cp)))
+               (ids (iota-i64-loop (i64-vec-make n-vecs 0) 0 n-vecs))
+               (fidx (vec/flat-vec-build (vec/VecDistL2) dim ids (car cp)))
+               (hits (hnsw-recall-loop hidx fidx (car qp) 0 n-queries k 0)))
+          (fx/ (fx* hits 10000) (fx* n-queries k))))))
+
+  (export-c "alndb_wasm_hnsw_recall_bps" alndb-wasm-hnsw-recall-bps
+    ((n_vecs i64) (dim i64) (n_queries i64) (k i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Native Multimodal AQL: BM25 Full-Text Search + Ground-Truth Verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic vocabulary for synthetic multi-term FTS documents.
+  (def- fts-vocab () -> (vec str)
+    #("alpha" "beta" "gamma" "delta" "epsilon" "zeta" "eta" "theta"
+      "vector" "btree" "storage" "snapshot" "columnar" "reactive" "pager" "ledger"))
+
+  ;; Build deterministic document text for doc id i with rare sentinel terms on known docs.
+  (def- make-fts-doc ((i i64) (vocab (vec str))) -> str
+    (let* ((nv (len vocab))
+           (w0 (vec-ref vocab (fxmod (fx* i 7) nv)))
+           (w1 (vec-ref vocab (fxmod (fx+ (fx* i 13) 3) nv)))
+           (w2 (vec-ref vocab (fxmod (fx+ (fx* i 29) 5) nv)))
+           (w3 (vec-ref vocab (fxmod (fx+ (fx* i 41) 11) nv)))
+           (rare (cond
+                   ((fx= i 42) " obsidian beacon")
+                   ((fx= i 777) " quartz beacon")
+                   ((fx= i 1337) " sapphire prism")
+                   (t ""))))
+      (cat w0 " " w1 " " w2 " " w3 " doc" (str (fxmod i 64)) rare)))
+
+  ;; Populate a vector of n deterministic documents for fts-build.
+  (def- gen-fts-docs-loop ((out (!vec str)) (vocab (vec str)) (i i64) (n i64)) -> (vec str)
+    (if (fx>= i n)
+      out
+      (gen-fts-docs-loop (vec-set out i (make-fts-doc i vocab)) vocab (fx+ i 1) n)))
+
+  ;; Sum doc IDs returned across nq BM25 queries over an FtsIndex.
+  (def- fts-query-loop ((idx fts/FtsIndex) (vocab (vec str)) (i i64) (nq i64) (k i64) (acc i64)) -> i64
+    (if (fx>= i nq)
+      acc
+      (let* ((nv (len vocab))
+             (q (cat (vec-ref vocab (fxmod (fx* i 5) nv)) " "
+                     (vec-ref vocab (fxmod (fx+ (fx* i 11) 2) nv))))
+             (hits (fts/fts-search-bm25 idx q k)))
+        (fts-query-loop idx vocab (fx+ i 1) nq k
+                        (if (null hits) acc (fx+ acc (car (car hits))))))))
+
+  ;; Build BM25 FtsIndex over n_docs documents and execute n_queries top-k searches.
+  (def alndb-wasm-fts-bench ((n-docs i64) (n-queries i64) (k i64)) -> i64
+    (if (or (fx<= n-docs 0) (fx> n-docs 50000) (fx<= n-queries 0) (fx<= k 0))
+      -1
+      (with-arena
+        (let* ((vocab (fts-vocab))
+               (docs (gen-fts-docs-loop (vec-make n-docs "") vocab 0 n-docs))
+               (idx (fts/fts-build (fts/fts-config-default) docs)))
+          (fts-query-loop idx vocab 0 n-queries k 0)))))
+
+  (export-c "alndb_wasm_fts_bench" alndb-wasm-fts-bench ((n_docs i64) (n_queries i64) (k i64)) -> i64)
+
+  ;; Verify exact BM25 top-1 ground truth on sentinel rare-term queries; returns 1 iff all pass.
+  (def alndb-wasm-fts-verify ((n-docs i64)) -> i64
+    (if (fx< n-docs 1400)
+      0
+      (with-arena
+        (let* ((vocab (fts-vocab))
+               (docs (gen-fts-docs-loop (vec-make n-docs "") vocab 0 n-docs))
+               (idx (fts/fts-build (fts/fts-config-default) docs))
+               (h1 (fts/fts-search-bm25 idx "obsidian beacon" 5))
+               (h2 (fts/fts-search-bm25 idx "quartz beacon" 5))
+               (h3 (fts/fts-search-bm25 idx "sapphire prism" 5))
+               (ok1 (and (not (null h1)) (fx= (car (car h1)) 42)))
+               (ok2 (and (not (null h2)) (fx= (car (car h2)) 777)))
+               (ok3 (and (not (null h3)) (fx= (car (car h3)) 1337))))
+          (if (and ok1 ok2 ok3) 1 0)))))
+
+  (export-c "alndb_wasm_fts_verify" alndb-wasm-fts-verify ((n_docs i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Native Multimodal AQL: Incremental Reactive View over Real DbSnap
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pure reactive subscription state over a real DbSnap range-sum query (balance >= thresh).
+  (struct ReactSnapView
+    (snap st/DbSnap)
+    (thresh i64)
+    (live-sum i64)
+    (live-cnt i64)
+    (pub-sum i64)
+    (pub-cnt i64)
+    (version i64)
+    (pub-version i64))
+
+  ;; Apply one reactive row mutation on real DbSnap and incrementally update the view aggregate.
+  (def- react-apply-tick ((rv ReactSnapView) (pk i64) (new-bal i64)) -> ReactSnapView
+    (let* ((snap (reactsnapview-snap rv))
+           (th (reactsnapview-thresh rv))
+           (old-bal (match (st/db-snap-get snap 1 pk)
+                      ((res/Ok r) (row-balance r))
+                      ((res/Err _) 0)))
+           (snap1 (match (st/db-snap-put snap 1 (make-acct-row pk new-bal))
+                    ((res/Ok s) s)
+                    ((res/Err _) snap)))
+           (old-in (fx>= old-bal th))
+           (new-in (fx>= new-bal th))
+           (dsum (fx- (if new-in new-bal 0) (if old-in old-bal 0)))
+           (dcnt (fx- (if new-in 1 0) (if old-in 1 0)))
+           (nsum (fx+ (reactsnapview-live-sum rv) dsum))
+           (ncnt (fx+ (reactsnapview-live-cnt rv) dcnt))
+           (changed (or (not (fx= dsum 0)) (not (fx= dcnt 0))))
+           (nver (if changed (fx+ (reactsnapview-version rv) 1) (reactsnapview-version rv))))
+      (make-reactsnapview snap1 th nsum ncnt
+                          (if changed nsum (reactsnapview-pub-sum rv))
+                          (if changed ncnt (reactsnapview-pub-cnt rv))
+                          nver nver)))
+
+  ;; Run n_ticks incremental reactive updates over real DbSnap and return final ReactSnapView.
+  (def- react-ticks-loop ((rv ReactSnapView) (n-rows i64) (i i64) (n-ticks i64)) -> ReactSnapView
+    (if (fx>= i n-ticks)
+      rv
+      (let* ((pk (fxmod (fx* i 37) n-rows))
+             (new-bal (fxmod (fx+ (fx* i 7919) 101) 100000)))
+        (react-ticks-loop (react-apply-tick rv pk new-bal) n-rows (fx+ i 1) n-ticks))))
+
+  ;; Run n_ticks reactive mutations over real DbSnap, verifying incremental sum == ColSegment recompute.
+  (def alndb-wasm-reactive-bench ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
+    (if (or (fx<= n-rows 0) (fx> n-rows 4096) (fx< n-ticks 0))
+      -1
+      (with-arena
+        (let ((snap0 (build-accounts-snap n-rows)))
+          (match (st/db-build-col-segment snap0 1 2)
+            ((res/Err _) -1)
+            ((res/Ok seg0)
+             (match (st/db-col-sum-where-ge seg0 thresh)
+               ((res/Err _) -1)
+               ((res/Ok init-pr)
+                (let* ((rv0 (make-reactsnapview snap0 thresh (car init-pr) (cdr init-pr)
+                                                (car init-pr) (cdr init-pr) 0 0))
+                       (rv1 (react-ticks-loop rv0 n-rows 0 n-ticks)))
+                  (match (st/db-build-col-segment (reactsnapview-snap rv1) 1 2)
+                    ((res/Err _) -1)
+                    ((res/Ok seg1)
+                     (match (st/db-col-sum-where-ge seg1 thresh)
+                       ((res/Err _) -1)
+                       ((res/Ok chk-pr)
+                        (if (and (fx= (reactsnapview-pub-sum rv1) (car chk-pr))
+                                 (fx= (reactsnapview-pub-cnt rv1) (cdr chk-pr)))
+                          (reactsnapview-pub-sum rv1)
+                          -2))))))))))))))
+
+  (export-c "alndb_wasm_reactive_bench" alndb-wasm-reactive-bench
+    ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64))
