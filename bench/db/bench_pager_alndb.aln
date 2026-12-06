@@ -7,6 +7,9 @@
 ;;;   get    1,000,000 random point lookups
 ;;;   scan   10,000 range scans of 100 consecutive keys
 ;;;   update 200,000 random value updates, a WAL commit every 1,000
+;;; Each scattered run is measured twice on fresh databases: one pager-put per row, then pager-put-batch handed each
+;;; commit's rows (10,000 for load, 1,000 for update), the same per-commit batching as the RocksDB baseline's
+;;; WriteBatch; every row is WAL-logged either way and each commit is one OS write.
 ;;; Reported separately on a second fresh database (never substituted for the scattered load above): bulk, the same
 ;;; 1,000,000 rows handed already sorted to pager-bulk-load (bottom-up, 95%-full leaves, every page WAL-logged as a
 ;;; compact image, one commit), a checkpoint writing every page to pager.db (timed on its own), then the same
@@ -52,6 +55,38 @@
     (let* ((k (load-key i n))
            ((s1 !i64-vec) (pg/pager-put st k (val0 k))))
       (load-loop (if (fx= (fxmod i 10000) 9999) (pg/pager-commit s1) s1) (fx+ i 1) n))))
+
+;; Fill batch buffers with the m load rows from load order index b (keys, then their initial values).
+(def- fill-load ((ks !i64-vec) (b i64) (j i64) (m i64) (n i64)) -> !i64-vec
+  (if (fx>= j m) ks (fill-load (i64-vec-set ks j (load-key (fx+ b j) n)) b (fx+ j 1) m n)))
+
+;; Values for batch keys ks[j..m): val0 + d (d = 0 for the load, 1 for the update).
+(def- fill-vals ((vs !i64-vec) (ks i64-vec) (j i64) (m i64) (d i64)) -> !i64-vec
+  (if (fx>= j m) vs (fill-vals (i64-vec-set vs j (fx+ (val0 (i64-vec-ref ks j)) d)) ks (fx+ j 1) m d)))
+
+;; Load phase through pager-put-batch: one batch of up to 10,000 rows and one commit per step.
+(def- load-batch-loop ((st !i64-vec) (b i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= b n)
+    st
+    (let* ((m (if (fx< (fx- n b) 10000) (fx- n b) 10000))
+           (ks (fill-load (i64-vec-make m 0) b 0 m n))
+           (vs (fill-vals (i64-vec-make m 0) ks 0 m 0))
+           ((s1 !i64-vec) (pg/pager-commit (pg/pager-put-batch st ks vs))))
+      (load-batch-loop s1 (fx+ b 10000) n))))
+
+;; Fill batch keys with the m update probe keys from update index b.
+(def- fill-upd ((ks !i64-vec) (b i64) (j i64) (m i64) (n i64)) -> !i64-vec
+  (if (fx>= j m) ks (fill-upd (i64-vec-set ks j (probe-key (fx+ (fx+ b j) 5000000) n)) b (fx+ j 1) m n)))
+
+;; Update phase through pager-put-batch: batches of 1,000 updates, one commit each.
+(def- update-batch-loop ((st !i64-vec) (b i64) (cnt i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= b cnt)
+    st
+    (let* ((m (if (fx< (fx- cnt b) 1000) (fx- cnt b) 1000))
+           (ks (fill-upd (i64-vec-make m 0) b 0 m n))
+           (vs (fill-vals (i64-vec-make m 0) ks 0 m 1))
+           ((s1 !i64-vec) (pg/pager-commit (pg/pager-put-batch st ks vs))))
+      (update-batch-loop s1 (fx+ b 1000) cnt n))))
 
 ;; Get phase: cnt random point lookups over 0..n-1 summing found values into the scan-n register.
 (def- get-loop ((st !i64-vec) (i i64) (cnt i64) (n i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -104,11 +139,11 @@
 (struct Phases (load i64) (get i64) (scan i64) (update i64) (pages i64) (height i64) (err i64) (rc i64) (getchk i64))
 
 ;; Run load (n rows), gets (gets lookups), 10,000 scans and 200,000 updates on a fresh pager in dir, printing a line
-;; per phase, then close it.
-(def- run-phases ((dir str) (n i64) (gets i64)) -> Phases (!io !fs !fs-ro !try)
+;; per phase, then close it. With batch the load and update go through pager-put-batch, one batch per commit.
+(def- run-phases ((dir str) (n i64) (gets i64) (batch bool)) -> Phases (!io !fs !fs-ro !try)
   (let* (((s0 !i64-vec) (pg/pager-open dir (pool-frames) 0))
          (t0 (sys-time-ns))
-         ((s1 !i64-vec) (load-loop s0 0 n))
+         ((s1 !i64-vec) (if batch (load-batch-loop s0 0 n) (load-loop s0 0 n)))
          (t1 (sys-time-ns))
          ((s1r !i64-vec) (report "load" (fx- t1 t0) n (i64-vec-ref s1 (pg/pager-ix-rows)) s1))
          (t2 (sys-time-ns))
@@ -121,7 +156,7 @@
          (t5 (sys-time-ns))
          ((s3r !i64-vec) (report "scan10kx100" (fx- t5 t4) 10000 (i64-vec-ref s3 (pg/pager-ix-scan-n)) s3))
          (t6 (sys-time-ns))
-         ((s4 !i64-vec) (update-loop s3r 0 200000 n))
+         ((s4 !i64-vec) (if batch (update-batch-loop s3r 0 200000 n) (update-loop s3r 0 200000 n)))
          (t7 (sys-time-ns))
          ((s4r !i64-vec) (report "update200k" (fx- t7 t6) 200000 (i64-vec-ref s4 (pg/pager-ix-rows)) s4))
          (pages (i64-vec-ref s4r (pg/pager-ix-npages)))
@@ -170,7 +205,8 @@
 ;; phase on a second fresh database, and print latencies and checksums.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (scratch-dir))
-         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") 1000000 1000000)))
+         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") 1000000 1000000 nil)))
+         (pb (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/dbb") 1000000 1000000 t)))
          (bp (if (fx= (len dir) 0) (error "mktemp -d failed") (run-bulk (cat dir "/bulk") 1000000 1000000)))
          (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
     (progn
@@ -183,10 +219,16 @@
                   (fmt-ms (phases-update p)) " ms | pages=" (str (phases-pages p)) " ("
                   (str (fx/ (fx* (phases-pages p) 4) 1024)) " MiB) height=" (str (phases-height p)) " err="
                   (str (phases-err p))))
-      (if (and (fx= (phases-rc p) 0) (fx= (bulkphases-rc bp) 0) (fx= (bulkphases-err bp) 0)
-               (fx= (bulkphases-chk bp) (phases-getchk p)))
+      (print (cat "AlienDB Pager batch (-O2, 16 MiB pool, pager-put-batch per commit) | load1M=" (fmt-ms (phases-load pb))
+                  " ms | get1M=" (fmt-ms (phases-get pb)) " ms | scan10kx100=" (fmt-ms (phases-scan pb)) " ms | update200k="
+                  (fmt-ms (phases-update pb)) " ms | pages=" (str (phases-pages pb)) " ("
+                  (str (fx/ (fx* (phases-pages pb) 4) 1024)) " MiB) height=" (str (phases-height pb)) " err="
+                  (str (phases-err pb))))
+      (if (and (fx= (phases-rc p) 0) (fx= (phases-rc pb) 0) (fx= (phases-err pb) 0) (fx= (bulkphases-rc bp) 0)
+               (fx= (bulkphases-err bp) 0) (fx= (bulkphases-chk bp) (phases-getchk p))
+               (fx= (phases-getchk pb) (phases-getchk p)))
         0
-        (let ((_ (print "FAIL: bulk-loaded get checksum differs from the scattered-load get checksum"))) 1)))))
+        (let ((_ (print "FAIL: a bulk-loaded or batch-loaded get checksum differs from the scattered-load one"))) 1)))))
 
 ;; Larger-than-pool scaling run over n rows (default 2,000,000) in the same 16 MiB pool: per-phase throughput, the
 ;; dataset / pool ratio, and a leak probe (the lowest free fd before the open and after the close must match, so no
@@ -196,7 +238,7 @@
          (dir (scratch-dir))
          (fd0 (next-fd))
          (_h (print (cat "AlienDB Pager scaling: " (str n) " rows, " (str (pool-frames)) "-frame (16 MiB) pool")))
-         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") n 1000000)))
+         (p (if (fx= (len dir) 0) (error "mktemp -d failed") (run-phases (cat dir "/db") n 1000000 nil)))
          (fd1 (next-fd))
          (_rm (sys-exec (list "rm" "-rf" "--" dir) ""))
          (pages (phases-pages p))
