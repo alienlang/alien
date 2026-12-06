@@ -7,11 +7,13 @@
     SqlCompatResult make-sqlcompatresult sqlcompatresult-cols sqlcompatresult-rows sqlcompatresult-changes
     dbval->sqlval sqlval->dbval
     db-sql-validate-staged
-    db-sql-query db-sql-stage db-sql-exec)
+    db-sql-try-fast-pk-select
+    db-sql-query db-sql-query-cmd db-sql-stage db-sql-stage-cmd db-sql-exec)
 
   (import result :as res)
   (import exp.sql :as sql)
   (import exp.sql_lex :as sl)
+  (import exp.sql_num :as sn)
   (import exp.db.types :as dbt)
   (import exp.db.store :as st)
   (import exp.db.sql_render :as sr)
@@ -333,14 +335,225 @@
             ((res/Ok drows) (res/Ok (make-sqlcompatresult (sql/sqlresult-columns last-r)
                                      drows (sql/sqlresult-changes last-r)))))))))
 
-  ;; Execute a read-only SQL query, supporting EXPLAIN and the direct aggregate fast path before exp.sql.
+  ;; Return the 0-based index of column name target-lc (lowercased) in cols, or -1 if absent.
+  (def- fast-col-idx ((cols (list dbt/ColDef)) (target-lc str) (i i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (string-downcase (dbt/coldef-name (car cols))) target-lc) i)
+      (t (fast-col-idx (cdr cols) target-lc (fx+ i 1)))))
+
+  ;; Parse a signed decimal integer string for fast-path text parameter affinity, returning nil on non-decimal text.
+  (def- fast-parse-dec ((s str) (i i64) (neg bool) (acc i64)) -> (? i64)
+    (if (fx>= i (len s))
+      (cond
+        ((fx<= i (if neg 1 0)) nil)
+        (neg acc)
+        (t (fx- 0 acc)))
+      (let* ((d (fx- (at s i) 48)) (tail (if neg 6 5)))
+        (if (or (fx< d 0) (fx> d 9) (fx< acc -115292150460684697)
+                (and (fx= acc -115292150460684697) (fx> d tail)))
+          nil
+          (fast-parse-dec s (fx+ i 1) neg (fx- (fx* acc 10) d))))))
+
+  ;; Extract an integer from DbInt or a clean decimal DbText (SQLite integer affinity for unspecified PG text params).
+  (def- fast-val->i64 ((v dbt/DbVal)) -> (? i64)
+    (match v
+      ((dbt/DbInt n) n)
+      ((dbt/DbText s)
+       (if (fx= (len s) 0) nil
+         (let ((neg (fx= (at s 0) 45)))
+           (fast-parse-dec s (if neg 1 0) neg 0))))
+      (_ nil)))
+
+  ;; Coerce v to column cd's storage type for fast-path DML; returns nil on any non-native type or constraint
+  ;; mismatch so the caller falls back to exp.sql for exact SQLite column affinity and error parity.
+  (def- fast-coerce-col ((cd dbt/ColDef) (v dbt/DbVal)) -> (? (res/Result dbt/DbVal dbt/DbErr))
+    (let ((ty (dbt/coldef-type cd)))
+      (match v
+        (dbt/DbNull (if (dbt/coldef-nullable cd) (res/Ok v) nil))
+        ((dbt/DbInt n)
+         (cond
+           ((eq ty 'i64) (res/Ok v))
+           ((eq ty 'f64) (res/Ok (dbt/DbReal (f64 n))))
+           ((and (eq ty 'bool) (fx= n 0)) (res/Ok (dbt/DbBool nil)))
+           ((and (eq ty 'bool) (fx= n 1)) (res/Ok (dbt/DbBool t)))
+           (t nil)))
+        ((dbt/DbReal _) (if (eq ty 'f64) (res/Ok v) nil))
+        ((dbt/DbText _)
+         (cond
+           ((eq ty 'str) (res/Ok v))
+           ((eq ty 'i64)
+            (let ((n (fast-val->i64 v)))
+              (if (null n) nil (res/Ok (dbt/DbInt n)))))
+           (t nil)))
+        ((dbt/DbBool _) (if (eq ty 'bool) (res/Ok v) nil))
+        ((dbt/DbBytes _) (if (eq ty 'bytes) (res/Ok v) nil)))))
+
+  ;; Evaluate a simple scalar expression against an optional row and bound params; returns nil to fall back to exp.sql.
+  (def- eval-fast-expr ((e p/Expr) (cols (list dbt/ColDef)) (row (? (vec dbt/DbVal)))
+                        (params (list dbt/DbVal))) -> (? (res/Result dbt/DbVal dbt/DbErr))
+    (match e
+      ((p/ELit lv)
+       (match lv
+         (p/LNull (res/Ok (dbt/DbNull)))
+         ((p/LInt bx)
+          (let ((n (sn/box64-v bx)))
+            (if (fixnump n) (res/Ok (dbt/DbInt n)) nil)))
+         ((p/LReal r) (if (and (f64= r r) (dbt/db-f64-finite-p r)) (res/Ok (dbt/DbReal r)) nil))
+         ((p/LText s) (res/Ok (dbt/DbText s)))
+         ((p/LBool b) (res/Ok (dbt/DbBool b)))))
+      ((p/EParam n)
+       (if (and (fx>= n 1) (fx<= n (len params)))
+         (res/Ok (nth (fx- n 1) params))
+         nil))
+      ((p/ECol qual _ cname)
+       (if (or qual (null row))
+         nil
+         (let ((idx (fast-col-idx cols (string-downcase cname) 0)))
+           (if (and (fx>= idx 0) (fx< idx (len row))) (res/Ok (at row idx)) nil))))
+      ((p/EUn op x)
+       (if (or (fx= op 1) (fx= op 2))
+         (let ((vr (eval-fast-expr x cols row params)))
+           (if (null vr) nil
+             (match vr
+               ((res/Err er) (res/Err er))
+               ((res/Ok v)
+                (match v
+                  (dbt/DbNull (res/Ok (dbt/DbNull)))
+                  ((dbt/DbInt n)
+                   (if (fx= op 2) (res/Ok (dbt/DbInt n))
+                     (let ((r (- 0 n)))
+                       (if (fixnump r) (res/Ok (dbt/DbInt r)) nil))))
+                  (_ nil))))))
+         nil))
+      ((p/EBin op a b)
+       (if (or (fx= op 1) (fx= op 2) (fx= op 3))
+         (let ((ra (eval-fast-expr a cols row params)))
+           (if (null ra) nil
+             (match ra
+               ((res/Err er) (res/Err er))
+               ((res/Ok va)
+                (let ((rb (eval-fast-expr b cols row params)))
+                  (if (null rb) nil
+                    (match rb
+                      ((res/Err er) (res/Err er))
+                      ((res/Ok vb)
+                       (cond
+                         ((or (match va (dbt/DbNull t) (_ nil)) (match vb (dbt/DbNull t) (_ nil)))
+                          (res/Ok (dbt/DbNull)))
+                         (t
+                          (let ((na (fast-val->i64 va)) (nb (fast-val->i64 vb)))
+                            (if (or (null na) (null nb))
+                              nil
+                              (let ((r (cond ((fx= op 1) (+ na nb)) ((fx= op 2) (- na nb)) (t (* na nb)))))
+                                (if (fixnump r) (res/Ok (dbt/DbInt r)) nil))))))))))))))
+         nil))
+      (_ nil)))
+
+  ;; Extract integer primary key from a WHERE expression of the form <pk> = <val> or <val> = <pk>, or nil to fall back.
+  (def- match-pk-where ((wexpr p/Expr) (pk-lc str) (tname-lc str) (params (list dbt/DbVal)))
+      -> (? (res/Result (? i64) dbt/DbErr))
+    (match wexpr
+      ((p/EBin 7 a b)
+       (let* ((a-pk (match a ((p/ECol q qt c) (and (equal (string-downcase c) pk-lc)
+                                                   (or (not q) (equal (string-downcase qt) tname-lc)))) (_ nil)))
+              (b-pk (match b ((p/ECol q qt c) (and (equal (string-downcase c) pk-lc)
+                                                   (or (not q) (equal (string-downcase qt) tname-lc)))) (_ nil)))
+              (val-e (cond ((and a-pk (not b-pk)) b) ((and b-pk (not a-pk)) a) (t nil))))
+         (if (null val-e)
+           nil
+           (let ((vr (eval-fast-expr val-e nil nil params)))
+             (if (null vr) nil
+               (match vr
+                 ((res/Err er) (res/Err er))
+                 ((res/Ok v)
+                  (match v
+                    (dbt/DbNull (res/Ok nil))
+                    (_
+                     (let ((pk (fast-val->i64 v)))
+                       (if (null pk) nil (res/Ok pk))))))))))))
+      (_ nil)))
+
+  ;; Project simple column result items for one fast PK lookup row; returns nil to fall back to exp.sql.
+  (def- fast-project-cols ((rcols (list p/ResCol)) (cols (list dbt/ColDef)) (row (? (vec dbt/DbVal)))
+                           (out-names (list str)) (out-vals (list dbt/DbVal))) -> (? (pair (list str) (list dbt/DbVal)))
+    (if (null rcols)
+      (cons (reverse out-names) (reverse out-vals))
+      (match (car rcols)
+        ((p/ResCol e alias _text named)
+          (match e
+            ((p/ECol qual _ cname)
+              (if qual
+                nil
+                (let ((idx (fast-col-idx cols (string-downcase cname) 0)))
+                  (if (fx< idx 0)
+                    nil
+                    (let* ((cd (nth idx cols))
+                           (oname (if named alias (dbt/coldef-name cd)))
+                           (raw-v (if (null row) (dbt/DbNull) (at row idx)))
+                           (v (match raw-v ((dbt/DbBool b) (dbt/DbInt (if b 1 0))) (_ raw-v))))
+                      (fast-project-cols (cdr rcols) cols row (cons oname out-names) (cons v out-vals)))))))
+            (_ nil))))))
+
+  ;; Direct O(1) point-lookup fast path using an already-parsed SqlCommand, bypassing both SQL parsing and project-db.
+  (def- try-fast-pk-select-cmd ((snap st/DbSnap) (cmd se/SqlCommand) (params (list dbt/DbVal)))
+      -> (? (res/Result SqlCompatResult dbt/DbErr))
+    (match (se/sqlcommand-stmt cmd)
+      ((p/SSelect (p/Query nil (cons (p/Core nil rcols (cons (p/FTable tname nil _) nil)
+                                             (cons wexpr nil) nil nil nil) nil) nil nil nil nil))
+       (if (or (se/sql-hidden-table-p tname) (null rcols))
+         nil
+         (match (lookup-sql-table snap tname)
+           ((res/Err _) nil)
+           ((res/Ok td)
+            (let* ((sc (st/tabledata-schema td))
+                   (cols (dbt/tableschema-cols sc)))
+              (if (has-bytes-col-p cols)
+                nil
+                (let* ((pk-lc (string-downcase (dbt/tableschema-pk-col sc)))
+                       (tname-lc (string-downcase tname))
+                       (pkr (match-pk-where wexpr pk-lc tname-lc params)))
+                  (if (null pkr) nil
+                    (match pkr
+                      ((res/Err er) (res/Err er))
+                      ((res/Ok pk)
+                       (let* ((row-obj (if (null pk) nil (get (st/tabledata-rows td) pk)))
+                              (rvals (if (null row-obj) nil (dbt/dbrow-vals row-obj)))
+                              (proj (fast-project-cols rcols cols rvals nil nil)))
+                         (if (null proj) nil
+                           (res/Ok (make-sqlcompatresult (car proj)
+                                     (if (null row-obj) nil (list (cdr proj))) 0))))))))))))))
+      (_ nil)))
+
+  ;; Exported O(1) point-lookup fast path for prepared SELECTs; returns nil when the query must use exp.sql.
+  (def db-sql-try-fast-pk-select ((snap st/DbSnap) (cmd se/SqlCommand) (params (list dbt/DbVal)))
+      -> (? (res/Result SqlCompatResult dbt/DbErr))
+    (try-fast-pk-select-cmd snap cmd params))
+
+  ;; Direct O(1) point-lookup fast path for SELECT <cols> FROM <table> WHERE <pk> = <val>, bypassing project-db.
+  (def- try-fast-pk-select ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
+      -> (? (res/Result SqlCompatResult dbt/DbErr))
+    (match (se/sql-command query-sql)
+      ((res/Err _) nil)
+      ((res/Ok cmd) (try-fast-pk-select-cmd snap cmd params))))
+
+  ;; Execute a read-only SQL query using a pre-parsed SqlCommand when available (skips re-parsing on prepared Execute).
+  (def db-sql-query-cmd ((snap st/DbSnap) (query-sql str) (cmd (? se/SqlCommand)) (params (list dbt/DbVal)))
+      -> (res/Result SqlCompatResult dbt/DbErr)
+    (let ((fast (if (null cmd) nil (try-fast-pk-select-cmd snap cmd params))))
+      (if (not (null fast))
+        fast
+        (db-sql-query snap query-sql params))))
+
+  ;; Execute a read-only SQL query, supporting EXPLAIN and direct aggregate/PK fast paths before exp.sql.
   (def db-sql-query ((snap st/DbSnap) (query-sql str) (params (list dbt/DbVal)))
       -> (res/Result SqlCompatResult dbt/DbErr)
     (if (adv/sql-explain-p query-sql)
       (match (adv/sql-exec-explain snap query-sql)
         ((res/Err e) (res/Err e))
         ((res/Ok pr) (res/Ok (make-sqlcompatresult (car pr) (cdr pr) 0))))
-      (let ((fast (try-fast-sum snap query-sql params)))
+      (let* ((fast-pk (try-fast-pk-select snap query-sql params))
+             (fast (if (not (null fast-pk)) fast-pk (try-fast-sum snap query-sql params))))
         (if (not (null fast))
           fast
           (match (project-db snap (referenced-names query-sql))
@@ -955,36 +1168,188 @@
                     ((res/Ok qr) (res/Ok (make-sqlcompatresult (sqlcompatresult-cols qr)
                                          (sqlcompatresult-rows qr) changes))))))))))))))
 
+  ;; Evaluate UPDATE SET assignments into an index->DbVal map, rejecting PK edits, duplicates, or unsupported exprs.
+  (def- eval-fast-sets ((sets (list str)) (vals (list p/Expr)) (cols (list dbt/ColDef)) (pk-pos i64)
+                        (old-vs (vec dbt/DbVal)) (params (list dbt/DbVal)) (acc (map i64 dbt/DbVal)))
+      -> (? (res/Result (map i64 dbt/DbVal) dbt/DbErr))
+    (cond
+      ((and (null sets) (null vals)) (res/Ok acc))
+      ((or (null sets) (null vals)) nil)
+      (t
+       (let ((idx (fast-col-idx cols (string-downcase (car sets)) 0)))
+         (if (or (fx< idx 0) (fx= idx pk-pos) (has acc idx))
+           nil
+           (let ((vr (eval-fast-expr (car vals) cols old-vs params)))
+             (if (null vr) nil
+               (match vr
+                 ((res/Err er) (res/Err er))
+                 ((res/Ok v)
+                  (let ((cr (fast-coerce-col (nth idx cols) v)))
+                    (if (null cr) nil
+                      (match cr
+                        ((res/Err er) (res/Err er))
+                        ((res/Ok cv) (eval-fast-sets (cdr sets) (cdr vals) cols pk-pos old-vs params (put acc idx cv)))))))))))))))
+
+  ;; Build an updated row vector by merging assigned column indices from updates onto old-vs.
+  (def- apply-fast-updates ((old-vs (vec dbt/DbVal)) (updates (map i64 dbt/DbVal)) (i i64)
+                            (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx>= i (len old-vs))
+      (apply vec (reverse acc))
+      (apply-fast-updates old-vs updates (fx+ i 1)
+                          (cons (if (has updates i) (get updates i) (at old-vs i)) acc))))
+
+  ;; Direct O(1) PK UPDATE fast path bypassing project-db and sync-one-table when table has no SQL indexes.
+  (def- try-fast-pk-update ((tx st/DbTxn) (td st/TableData) (cmd se/SqlCommand) (params (list dbt/DbVal)))
+      -> (? (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr))
+    (match (se/sqlcommand-stmt cmd)
+      ((p/SUpdate tname nil _ sets vals (cons wexpr nil))
+       (let* ((sc (st/tabledata-schema td))
+              (cols (dbt/tableschema-cols sc))
+              (pk-lc (string-downcase (dbt/tableschema-pk-col sc)))
+              (pk-pos (find-pk-pos cols (dbt/tableschema-pk-col sc) 0)))
+         (if (or (not (equal (se/sqlcommand-returning cmd) ""))
+                 (fx< pk-pos 0)
+                 (se/sql-table-has-index-p (st/dbtxn-staging-snap tx) tname))
+           nil
+           (let ((pkr (match-pk-where wexpr pk-lc (string-downcase tname) params)))
+             (if (null pkr) nil
+               (match pkr
+                 ((res/Err er) (res/Err er))
+                 ((res/Ok pk)
+                  (if (null pk)
+                    (res/Ok (cons tx (make-sqlcompatresult nil nil 0)))
+                    (let ((old-row (get (st/tabledata-rows td) pk)))
+                      (if (null old-row)
+                        (res/Ok (cons tx (make-sqlcompatresult nil nil 0)))
+                        (let* ((old-vs (dbt/dbrow-vals old-row))
+                               (updr (eval-fast-sets sets vals cols pk-pos old-vs params (map))))
+                          (if (null updr) nil
+                            (match updr
+                              ((res/Err er) (res/Err er))
+                              ((res/Ok upd-map)
+                               (let ((new-vs (apply-fast-updates old-vs upd-map 0 nil)))
+                                 (if (vals-eq-p new-vs old-vs 0)
+                                   (res/Ok (cons tx (make-sqlcompatresult nil nil 1)))
+                                   (match (check-row-loop cols cols new-vs)
+                                     ((res/Err er) (res/Err er))
+                                     ((res/Ok _)
+                                      (match (st/db-txn-put tx (dbt/tableschema-id sc) (dbt/make-dbrow pk new-vs))
+                                        ((res/Err er) (res/Err er))
+                                        ((res/Ok tx2)
+                                         (res/Ok (cons tx2 (make-sqlcompatresult nil nil 1)))))))))))))))))))))))
+      (_ nil)))
+
+  ;; Map INSERT column names (or implicit schema order when ins-cols is nil) to schema positions, else nil.
+  (def- insert-col-positions ((ins-cols (list str)) (cols (list dbt/ColDef)) (seen (map i64 bool))
+                              (acc (list i64))) -> (? (list i64))
+    (if (null ins-cols)
+      (if (fx= (len seen) (len cols)) (reverse acc) nil)
+      (let ((idx (fast-col-idx cols (string-downcase (car ins-cols)) 0)))
+        (if (or (fx< idx 0) (has seen idx))
+          nil
+          (insert-col-positions (cdr ins-cols) cols (put seen idx t) (cons idx acc))))))
+
+  ;; Evaluate single-row INSERT VALUES expressions into a schema-position -> coerced DbVal map, else nil.
+  (def- eval-fast-insert-vals ((poss (list i64)) (exprs (list p/Expr)) (cols (list dbt/ColDef))
+                               (params (list dbt/DbVal)) (acc (map i64 dbt/DbVal)))
+      -> (? (res/Result (map i64 dbt/DbVal) dbt/DbErr))
+    (cond
+      ((and (null poss) (null exprs)) (res/Ok acc))
+      ((or (null poss) (null exprs)) nil)
+      (t
+       (let ((idx (car poss))
+             (vr (eval-fast-expr (car exprs) cols nil params)))
+         (if (null vr) nil
+           (match vr
+             ((res/Err er) (res/Err er))
+             ((res/Ok v)
+              (let ((cr (fast-coerce-col (nth idx cols) v)))
+                (if (null cr) nil
+                  (match cr
+                    ((res/Err er) (res/Err er))
+                    ((res/Ok cv) (eval-fast-insert-vals (cdr poss) (cdr exprs) cols params (put acc idx cv)))))))))))))
+
+  ;; Collect schema-ordered values from pos-map into a row vector.
+  (def- build-insert-vec ((pos-map (map i64 dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx>= i n) (apply vec (reverse acc))
+      (build-insert-vec pos-map (fx+ i 1) n (cons (get pos-map i) acc))))
+
+  ;; Build identity column position list (0 1 ... n-1).
+  (def- iota-positions ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (iota-positions (fx+ i 1) n (cons i acc))))
+
+  ;; Direct O(1) single-row INSERT VALUES fast path bypassing O(N) table projection and reconciliation.
+  (def- try-fast-insert ((tx st/DbTxn) (td st/TableData) (cmd se/SqlCommand) (params (list dbt/DbVal)))
+      -> (? (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr))
+    (match (se/sqlcommand-stmt cmd)
+      ((p/SInsert tname ins-cols (cons row-exprs nil) nil nil)
+       (let* ((sc (st/tabledata-schema td))
+              (cols (dbt/tableschema-cols sc))
+              (ncols (len cols))
+              (pk-pos (find-pk-pos cols (dbt/tableschema-pk-col sc) 0)))
+         (if (or (not (equal (se/sqlcommand-returning cmd) ""))
+                 (fx< pk-pos 0)
+                 (not (fx= (len row-exprs) ncols))
+                 (se/sql-table-has-index-p (st/dbtxn-staging-snap tx) tname))
+           nil
+           (let ((poss (if (null ins-cols)
+                         (iota-positions 0 ncols nil)
+                         (insert-col-positions ins-cols cols (map) nil))))
+             (if (null poss) nil
+               (let ((vr (eval-fast-insert-vals poss row-exprs cols params (map))))
+                 (if (null vr) nil
+                   (match vr
+                     ((res/Err er) (res/Err er))
+                     ((res/Ok pmap)
+                      (let ((new-vs (build-insert-vec pmap 0 ncols nil)))
+                        (match (at new-vs pk-pos)
+                          ((dbt/DbInt pk)
+                           (if (has (st/tabledata-rows td) pk)
+                             (res/Err (dbt/DbErrSql (cat "sql: UNIQUE constraint failed: " tname "." (dbt/tableschema-pk-col sc))))
+                             (match (check-row-loop cols cols new-vs)
+                               ((res/Err er) (res/Err er))
+                               ((res/Ok _)
+                                (match (st/db-txn-put tx (dbt/tableschema-id sc) (dbt/make-dbrow pk new-vs))
+                                  ((res/Err er) (res/Err er))
+                                  ((res/Ok tx2)
+                                   (res/Ok (cons tx2 (make-sqlcompatresult nil nil 1)))))))))
+                          (_ nil))))))))))))
+      (_ nil)))
+
   ;; Reconcile only the targeted table; every SQL write shares its SI guard with CREATE INDEX. The projection sdb
   ;; before the statement and its StmtInfo let reconciliation keep untouched rows and repair assigned columns.
   (def- stage-rows ((tx st/DbTxn) (name str) (cmd se/SqlCommand) (params (list dbt/DbVal)))
       -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
     (let ((snap (st/dbtxn-staging-snap tx))
-          (body (se/sqlcommand-body cmd))
-          (pvec (apply vec (params-to-sql params nil))))
+          (body (se/sqlcommand-body cmd)))
       (if (se/sql-hidden-table-p name) (res/Err (dbt/DbErrNotFound "table name not found"))
         (match (lookup-sql-table snap name)
           ((res/Err e) (res/Err e))
           ((res/Ok td)
-           (match (project-db snap (referenced-names body))
-             ((res/Err e) (res/Err e))
-             ((res/Ok sdb)
-              (match (sql/sql-exec-params sdb body pvec)
-                ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
-                ((res/Ok run)
-                 (match (sync-one-table (se/sql-guard-write tx name) sdb (sql/sqlrun-db run)
-                                        (run-stmtinfo body pvec run) (dbt/tableschema-id (st/tabledata-schema td)))
+           (let* ((fast-u (try-fast-pk-update tx td cmd params))
+                  (fast (if (not (null fast-u)) fast-u (try-fast-insert tx td cmd params))))
+             (if (not (null fast))
+               fast
+               (let ((pvec (apply vec (params-to-sql params nil))))
+                 (match (project-db snap (referenced-names body))
                    ((res/Err e) (res/Err e))
-                   ((res/Ok tx2)
-                    (match (run-result run)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok qr)
-                       (let ((projection (se/sqlcommand-returning cmd)))
-                         (if (equal projection "") (res/Ok (cons tx2 qr))
-                           (match (insert-result tx2 td projection (sqlcompatresult-changes qr)
-                                                 (len (st/dbtxn-ops tx)))
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok r) (res/Ok (cons tx2 r)))))))))))))))))))
+                   ((res/Ok sdb)
+                    (match (sql/sql-exec-params sdb body pvec)
+                      ((res/Err msg) (res/Err (dbt/DbErrSql msg)))
+                      ((res/Ok run)
+                       (match (sync-one-table (se/sql-guard-write tx name) sdb (sql/sqlrun-db run)
+                                              (run-stmtinfo body pvec run) (dbt/tableschema-id (st/tabledata-schema td)))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok tx2)
+                          (match (run-result run)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok qr)
+                             (let ((projection (se/sqlcommand-returning cmd)))
+                               (if (equal projection "") (res/Ok (cons tx2 qr))
+                                 (match (insert-result tx2 td projection (sqlcompatresult-changes qr)
+                                                       (len (st/dbtxn-ops tx)))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok r) (res/Ok (cons tx2 r))))))))))))))))))))))
 
   ;; Preserve the SQLite bridge's case-insensitive lookup for imported native schemas.
   (def- lookup-sql-table ((snap st/DbSnap) (name str)) -> (res/Result st/TableData dbt/DbErr)
@@ -1146,6 +1511,23 @@
                    ((res/Err e) (res/Err e))
                    ((res/Ok qr) (res/Ok (cons tx qr)))))
                 (_ (legacy-stage tx stmt-sql params))))))))))
+
+  ;; Stage SQL using a pre-parsed SqlCommand when available (skips UPSERT/EXPLAIN/SQL re-parsing on prepared Execute).
+  (def db-sql-stage-cmd ((tx st/DbTxn) (stmt-sql str) (cmd (? se/SqlCommand)) (params (list dbt/DbVal)))
+      -> (res/Result (pair st/DbTxn SqlCompatResult) dbt/DbErr)
+    (if (null cmd)
+      (db-sql-stage tx stmt-sql params)
+      (match (se/sqlcommand-stmt cmd)
+        ((p/SInsert table _ _ _ _) (stage-rows tx table cmd params))
+        ((p/SUpdate table _ _ _ _ _) (stage-rows tx table cmd params))
+        ((p/SDelete table _ _ _) (stage-rows tx table cmd params))
+        ((p/SCreate _ _ _ _ _) (ddl-result (se/sql-create-table tx (se/sqlcommand-stmt cmd))))
+        ((p/SCreateIndex name table cols uniq ifne) (ddl-result (stage-index tx name table cols uniq ifne)))
+        ((p/SSelect _)
+         (match (db-sql-query-cmd (st/dbtxn-staging-snap tx) stmt-sql cmd params)
+           ((res/Err e) (res/Err e))
+           ((res/Ok qr) (res/Ok (cons tx qr)))))
+        (_ (db-sql-stage tx stmt-sql params)))))
 
   ;; Execute SQL DML/query strictly inside the single-writer serializable DbEngine lane.
   (def db-sql-exec ((eng st/DbEngine) (stmt-sql str) (params (list dbt/DbVal)))
