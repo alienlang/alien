@@ -2716,7 +2716,9 @@ fn xrt_fmt_check_bench_files() -> Val {
         "bench/slam/alien_arm.aln",
         "bench/slam/run.aln",
         "bench/control/alien_arm.aln",
-        "bench/control/run.aln"
+        "bench/control/run.aln",
+        "bench/wavelet/alien_arm.aln",
+        "bench/wavelet/run.aln"
     ]
 }
 
@@ -2993,7 +2995,9 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_datalog_test.aln",
         "tests/exp_datalog_hostile_test.aln",
         "tests/exp_control_test.aln",
-        "tests/exp_control_edge_test.aln"
+        "tests/exp_control_edge_test.aln",
+        "tests/exp_wavelet_test.aln",
+        "tests/exp_wavelet_edge_test.aln"
     ]
 }
 
@@ -3209,7 +3213,8 @@ fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
         xrt_cmd_job("exp-jsonschema-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["jsonschema"]), env_s, wd, None),
         xrt_cmd_job("exp-datalog-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["datalog"]), env_s, wd, None),
         xrt_cmd_job("exp-slam-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["slam"]), env_s, wd, None),
-        xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["control"]), env_s, wd, None)
+        xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["control"]), env_s, wd, None),
+        xrt_cmd_job("exp-wavelet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["wavelet"]), env_s, wd, None)
     ]
 }
 

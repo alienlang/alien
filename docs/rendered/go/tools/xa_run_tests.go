@@ -2949,6 +2949,8 @@ func xrtFmtCheckBenchFiles() any {
 		"bench/slam/run.aln",
 		"bench/control/alien_arm.aln",
 		"bench/control/run.aln",
+		"bench/wavelet/alien_arm.aln",
+		"bench/wavelet/run.aln",
 	}
 }
 
@@ -3226,6 +3228,8 @@ func xrtFmtCheckTestFiles() any {
 		"tests/exp_datalog_hostile_test.aln",
 		"tests/exp_control_test.aln",
 		"tests/exp_control_edge_test.aln",
+		"tests/exp_wavelet_test.aln",
+		"tests/exp_wavelet_edge_test.aln",
 	}
 }
 
@@ -4289,6 +4293,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-control-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"control"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-wavelet-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"wavelet"}),
 			envS,
 			wd,
 			nil,

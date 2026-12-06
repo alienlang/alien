@@ -2818,7 +2818,9 @@ xrt_fmt_check_bench_files() ->
         "bench/slam/alien_arm.aln",
         "bench/slam/run.aln",
         "bench/control/alien_arm.aln",
-        "bench/control/run.aln"
+        "bench/control/run.aln",
+        "bench/wavelet/alien_arm.aln",
+        "bench/wavelet/run.aln"
     ].
 
 %% Static test source paths checked by alien-fmt --check.
@@ -3094,7 +3096,9 @@ xrt_fmt_check_test_files() ->
         "tests/exp_datalog_test.aln",
         "tests/exp_datalog_hostile_test.aln",
         "tests/exp_control_test.aln",
-        "tests/exp_control_edge_test.aln"
+        "tests/exp_control_edge_test.aln",
+        "tests/exp_wavelet_test.aln",
+        "tests/exp_wavelet_edge_test.aln"
     ].
 
 %% Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
@@ -4144,6 +4148,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-control-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["control"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-wavelet-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["wavelet"]),
             EnvS,
             Wd,
             nil
