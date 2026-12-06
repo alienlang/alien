@@ -1627,6 +1627,7 @@
 (def xal-tgen-tps-p (xs (seen bool)) -> bool
   (cond
     ((null xs) seen)
+    ((and (pairp xs) (symbolp (car xs)) (equal (string-downcase (str (car xs))) ":where")) (xal-t15-where-p (cdr xs)))
     ((and (pairp xs) (xal-tgen-tp-p (car xs))) (xal-tgen-tps-p (cdr xs) (or seen (pairp (car xs)))))
     (t nil)))
 
@@ -1834,6 +1835,16 @@
     (and (equal (get (xal-unpack-u64-map (at a 18)) fn) (get (xal-unpack-u64-map (at b 18)) fn))
          (equal (get (xal-unpack-u64-map (at a 16)) fn) (get (xal-unpack-u64-map (at b 16)) fn)))))
 
+;; Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity
+;; for it and the identities are equal; a missing or differing identity is a link error, never a fold. The compiler
+;; records the identity as the `__xat_gid:<fn>` entry of the object's CAP_EXPORT table (`xa-trmp-fmt-gen-idents`),
+;; a name no function can take, so every object format and cache path carries it unchanged.
+(def xal-comdat-ident-p ((sym str) (a vec) (b vec)) -> bool
+  (let* ((k (cat "__xat_gid:" (xal-dup-sym-fn sym)))
+         (ia (get (xal-unpack-u64-map (at a 18)) k))
+         (ib (get (xal-unpack-u64-map (at b 18)) k)))
+    (and (not (null ia)) (not (null ib)) (equal ia ib))))
+
 ;; Checks one packed `[u32 off, u32 slen, sym]*` definition table of user object `idx` against the owners seen so far.
 (def xal-dup-syms-bin ((bin str) (pos i64) (n i64) (idx i64) (obj vec) (owners xal-IntMap) (objs xal-IdxVecMap)) -> vec
   (if (fx>= pos n)
@@ -1851,6 +1862,8 @@
         ((not (xal-comdat-agree-p sym (get objs prev) obj))
          (vec owners (cat "Link error: template instance " sym " has different capability or uniqueness exports in units "
                           (at (get objs prev) 0) " and " (at obj 0))))
+        ((not (xal-comdat-ident-p sym (get objs prev) obj))
+         (vec owners (cat "Link error: generated symbol " sym " differs between " (at (get objs prev) 0) " and " (at obj 0))))
         (t (xal-dup-syms-bin bin (fx+ s0 slen) n idx obj owners objs))))))
 
 ;; Walks every user object's global text and deferred closure definitions in manifest order (`xal-check-dup-syms`).

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15: a projection that normalizes to itself through a blanket impl fails closed (cycle detection).
+(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))
+(impl (a) (Seq (list a)) (:type Elem (Elem (list a))) (def seq-len ((xs (list a))) -> i64 (len xs)))
+(def (first-len c :where (Seq c)) ((xs c) (d (Elem c))) -> i64 (seq-len xs))
+(def main () -> i64 (first-len (list 1) 0))

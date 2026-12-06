@@ -105,6 +105,7 @@
             (_pv (xa-tr-chk-trait-entry m (cat "in module " mname)))
             (mh (cond
                   ((xa-mod-trait-def-entry-p m) (nth 1 m))
+                  ((xa-trmp-assoc-entry-p m) (xa-nth-safe 1 m))
                   ((pairp m) (car m))
                   (t nil))))
        (xa-mod-trait-method-names (cdr ms) mname
@@ -398,7 +399,7 @@
                (xa-mod-add-trait-defs
                  (cons (xa-mod-trait-decl-name f mname) (xa-mod-trait-method-names (cdr (cdr f)) mname nil))
                  defmap)
-               typmap adtset field-decls mod-exptyps))
+               (xa-trat-mod-assoc-types f typmap) adtset field-decls mod-exptyps))
             (t (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps))))
         (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset field-decls mod-exptyps)))))
 
