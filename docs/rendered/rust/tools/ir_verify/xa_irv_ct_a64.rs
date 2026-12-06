@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -197,6 +197,17 @@ pub fn xca_wide_av(u: Val, lo: i64) -> Val {
     }
 }
 
+/// Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
+/// lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
+pub fn xca_keep_rs(r: Val, a: Val) -> Val {
+    let rs = (if xct_so(a).is_none() { xct_rs(a) } else { xct_rs_add_unk(xct_rs(a)) });
+    if rs.is_none() {
+        r
+    } else {
+        xct_with_po(xct_with_rs(r, rs, None), None)
+    }
+}
+
 /// movz / movn / movk rd, imm, lsl #16*hw.
 pub fn xca_step_movw(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = head(ins);
@@ -205,7 +216,7 @@ pub fn xca_step_movw(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let hw = nth(3, ins);
     let u = (imm * xca_pow16(hw));
     let old = xca_rz(st, d);
-    let r = (if al_eq(op, sym("movz")) { xca_wide_av(u, (if (hw == 0) { imm } else { 0 })) } else { (if al_eq(op, sym("movn")) { xca_wide_av((-1 - u), (if (hw == 0) { (imm ^ 65535) } else { 65535 })) } else { (if ((hw == 0) && al_truthy(&(xct_hz(old)))) { xct_const(imm) } else { (if (hw == 0) { xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None) } else { (if al_truthy(&(xct_known_p(old))) { xca_wide_av((xct_ko(old) + u), xct_ko(old)) } else { xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None) }) }) }) }) });
+    let r = (if al_eq(op, sym("movz")) { xca_wide_av(u, (if (hw == 0) { imm } else { 0 })) } else { (if al_eq(op, sym("movn")) { xca_wide_av((-1 - u), (if (hw == 0) { (imm ^ 65535) } else { 65535 })) } else { (if ((hw == 0) && al_truthy(&(xct_hz(old)))) { xca_keep_rs(xct_const(imm), old) } else { (if (hw == 0) { xca_keep_rs(xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None), old) } else { (if al_truthy(&(xct_known_p(old))) { xca_keep_rs(xca_wide_av((xct_ko(old) + u), xct_ko(old)), old) } else { xca_keep_rs(xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None), old) }) }) }) }) });
     (c, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
 }
 
@@ -414,9 +425,9 @@ pub fn xca_sext(a: Val, immr: i64, imms: i64) -> Val {
     let fx = ((imms >= immr) && (w <= 60));
     if (immr == 0) {
         let m = (if (w >= 16) { 65535 } else { al_wrap((al_wrap((1 << (w & 63))) - 1)) });
-        xct_mk(xct_s(a), (xct_kz(a) & m), (xct_ko(a) & m), None, fx, None, None)
+        xca_keep_rs(xct_mk(xct_s(a), (xct_kz(a) & m), (xct_ko(a) & m), None, fx, None, None), a)
     } else {
-        xct_mk(xct_s(a), 0, 0, None, fx, None, None)
+        xca_keep_rs(xct_mk(xct_s(a), 0, 0, None, fx, None, None), a)
     }
 }
 
@@ -493,12 +504,21 @@ pub fn xca_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     );
     let bm_p = (al_eq(op, sym("tst-bm")) || al_eq(op, sym("tst-bm0")));
     let n = nth(1, ins);
-    let a = (if (al_truthy(&(imm_p)) || al_eq(op, sym("cmp-sp"))) { xcb_reg(st, n) } else { xca_rz(st, n) });
+    let sp_n = if al_truthy(&((if al_truthy(&(imm_p)) { imm_p } else { al_eq(op, sym("cmp-sp")) }))) {
+        (!(al_eq(op, sym("ccmp-i"))))
+    } else {
+        None
+    };
+    let a = (if al_truthy(&(sp_n)) { xcb_reg(st, n) } else { xca_rz(st, n) });
     let kind = (if al_eq(op, sym("cmp-r-asr63")) { "asr" } else { xca_sh_kind(op) });
     let k = (if al_eq(op, sym("cmp-r-asr63")) { 63 } else { (if kind.is_none() { 0 } else { nth(3, ins) }) });
     let b = (if al_truthy(&(xav_str_ends_with_p(s, "12"))) { xct_const(al_wrap((nth(2, ins) * 4096))) } else { (if al_truthy(&(imm_p)) { xct_const(nth(2, ins)) } else { (if al_truthy(&(bm_p)) { xca_bm_av((if al_eq(op, sym("tst-bm0")) { 0 } else { 1 }), nth(2, ins), nth(3, ins)) } else { xca_shift_av(xca_rz(st, nth(2, ins)), (if kind.is_none() { "lsl" } else { kind }), k) }) }) });
-    let va = xcb_vn(st, n);
-    let vm = (if (al_truthy(&(imm_p)) || al_truthy(&(bm_p))) { None } else { xcb_vn(st, nth(2, ins)) });
+    let va = (if ((n == 31) && (!al_truthy(&(sp_n)))) { None } else { xcb_vn(st, n) });
+    let vm = if (al_truthy(&(imm_p)) || al_truthy(&(bm_p)) || (nth(2, ins) == 31)) {
+        None
+    } else {
+        xcb_vn(st, nth(2, ins))
+    };
     let sh3 = (
         (kind == "asr") &&
         (
@@ -606,29 +626,47 @@ pub fn xca_st_val(st: Val, rt: i64, vec_p: bool) -> Val {
 pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, disp: i64, w: i64, signed_p: bool, vn: String) -> Val {
     let tco = (if (ix < 0) { xca_tc_off(xcb_reg(st, b), disp) } else { None });
     if (!tco.is_none()) {
-        (c, if (dst == 31) {
-            st
-        } else {
-            xcb_set_vn(st, dst, al_map_get_or(c.get("gs"), tco, xct_pub()), vn)
-        }, 0, None)
+        let v = xca_tc_region_join(c, al_map_get_or(c.get("gs"), tco, xct_pub()));
+        (xcb_addr_check(c, st, b, ix, idx), (if (dst == 31) { st } else { xcb_set_vn(st, dst, v, vn) }), 0, None)
     } else {
         let (c2, av) = xcb_load(c, st, b, ix, disp, w, signed_p, idx);
         (c2, (if (dst == 31) { st } else { xcb_set_vn(st, dst, av, vn) }), 0, None)
     }
 }
 
-/// Store w bytes of v to [b + ix + disp]; a secret store into the thread control block is a sink.
-pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, disp: i64, w: i64, v: Val) -> Val {
-    let tco = (if (ix < 0) { xca_tc_off(xcb_reg(st, b), disp) } else { None });
-    if (!tco.is_none()) {
-        let c1 = if al_truthy(&(xct_s(v))) {
-            xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
-        } else {
-            c
-        };
-        (map_put(c1, "gs", map_put(c1.get("gs"), tco, xct_join(c1.get("gs").get(tco), v))), st, 0, None)
+/// An exact TCB slot value joined with the taint of the "tcb" region, which collects every store that went through a
+/// TCB pointer whose offset was not resolved (so the "gs" map and that region never disagree).
+pub fn xca_tc_region_join(c: XaiCfgMap, v: Val) -> Val {
+    let r = c.get("store").get("tcb");
+    if (r.is_none() || (al_or(al_at(r, 0), || al_at(r, 1))).is_none()) {
+        v
     } else {
-        let (c2, st2) = xcb_store(c, st, b, ix, disp, w, v, idx);
+        xct_join(v, xct_mk(true, 0, 0, None, None, None, None))
+    }
+}
+
+/// True when base value b may point into the thread control block.
+pub fn xca_tc_p(b: Val) -> bool {
+    let rs = xct_rs(b);
+    ((!rs.is_none()) && rs.contains_key("tcb"))
+}
+
+/// Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
+/// block is a sink (exact, indexed, computed or joined); exact offsets update "gs", the others the region store.
+pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, disp: i64, w: i64, v: Val) -> Val {
+    let base = xcb_reg(st, b);
+    let tco = (if (ix < 0) { xca_tc_off(base, disp) } else { None });
+    let c1 = if (al_truthy(&(xca_tc_p(base))) &&
+            (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v))))) {
+        xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
+    } else {
+        c
+    };
+    if (!tco.is_none()) {
+        let c2 = xcb_addr_check(c1, st, b, ix, idx);
+        (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), st, 0, None)
+    } else {
+        let (c2, st2) = xcb_store(c1, st, b, ix, disp, w, v, idx);
         (c2, st2, 0, None)
     }
 }
