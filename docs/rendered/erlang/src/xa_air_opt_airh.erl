@@ -386,7 +386,8 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                 (Rtn =:= "rt_ffi_skip_json_ws") orelse
                 (Rtn =:= "rt_ffi_copy_at") orelse
                 (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
-                (Rtn =:= "rt_ffi_parse_i64_to")) of
+                (Rtn =:= "rt_ffi_parse_i64_to") orelse
+                (Rtn =:= "rt_ffi_parse_f64_to")) of
                 true -> "fix";
                 false -> case ((Rtn =:= "rt_ffi_write_i64") orelse
                     (Rtn =:= "rt_ffi_write_u8") orelse
@@ -2898,7 +2899,8 @@ xa_air_opt_h_inline_leaf_rt_p(RtName) ->
                 (RtName =:= "rt_ffi_write_i64") orelse
                 (RtName =:= "rt_ffi_write_f64") orelse
                 (RtName =:= "rt_ffi_scan_copy_json_str") orelse
-                (RtName =:= "rt_ffi_parse_i64_to"))
+                (RtName =:= "rt_ffi_parse_i64_to") orelse
+                (RtName =:= "rt_ffi_parse_f64_to"))
     end.
 
 %% True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.

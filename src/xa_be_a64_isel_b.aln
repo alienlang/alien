@@ -849,11 +849,46 @@
     (xa-be-a64-simd-lane-loop opstr (fx+ idx 1) lanes tmp0 tmp1 tmp2 t0
       (xa-be-a64-simd-lane-step opstr (fx* idx 8) tmp0 tmp1 tmp2 t0 st))))
 
-;; Lower `v.mul` / `v.fma` on i64 lanes, which NEON lacks: operands staged in `tmp0..tmp2`, lanes multiplied (and
-;; accumulated) in x16 and a saved GPR temp, the result reloaded from `tmp0`. Raises for any other element type.
+;; Emit scalar emulation for one `v.cmpgt` lane of type `ety` at byte offset `off` in `tmp0`/`tmp1`.
+(def- xa-be-a64-simd-cmpgt-step (ety off tmp0 tmp1 t0 st)
+  (let ((d-a (fx+ tmp0 off))
+        (d-b (fx+ tmp1 off)))
+    (if (or (equal ety "f32") (equal ety "f64"))
+      (let* ((f32-p (equal ety "f32"))
+             (fk (if f32-p 's 'd))
+             (fc (if f32-p 'fcmp-s 'fcmp-d))
+             (sk (if f32-p 'w 'x)))
+        (->> st
+          (xa-be-a64-emit-load-off fk 30 29 d-a 17)
+          (xa-be-a64-emit-load-off fk 31 29 d-b 17)
+          (xa-be-a64-emit (list fc 30 31))
+          (xa-be-a64-emit (list 'csinv 16 31 31 "le"))
+          (xa-be-a64-emit-store-off sk 16 29 d-a 17)))
+      (let ((lk (cond ((equal ety "i8") 'sb) ((equal ety "i16") 'sh) ((equal ety "i32") 'sw) (t 'x)))
+            (sk (cond ((equal ety "i8") 'b) ((equal ety "i16") 'h) ((equal ety "i32") 'w) (t 'x))))
+        (->> st
+          (xa-be-a64-emit-load-off lk 16 29 d-a 17)
+          (xa-be-a64-emit-load-off lk t0 29 d-b 17)
+          (xa-be-a64-emit (list 'cmp-r 16 t0))
+          (xa-be-a64-emit (list 'csinv 16 31 31 "le"))
+          (xa-be-a64-emit-store-off sk 16 29 d-a 17))))))
+
+;; Unroll scalar `v.cmpgt` emulation across lanes `0..lanes-1` of element type `ety` (width `eb`).
+(def- xa-be-a64-simd-cmpgt-loop (ety eb idx lanes tmp0 tmp1 t0 st)
+  (if (fx>= idx lanes)
+    st
+    (xa-be-a64-simd-cmpgt-loop ety eb (fx+ idx 1) lanes tmp0 tmp1 t0
+      (xa-be-a64-simd-cmpgt-step ety (fx* idx eb) tmp0 tmp1 t0 st))))
+
+;; Lower `v.mul`/`v.fma` on i64 lanes and `v.cmpgt` across all lane types via staged scalar emulation
+;; in `tmp0..tmp2`, keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 (def xa-be-a64-emit-v-lane-op (opstr d0-xloc vty op-a op-b op-c loc-map vmap fr data-map st)
   (let* ((vi (xa-be-a64-vec-info vty))
-         (chk (if (equal (nth 0 vi) "i64") t (error (cat "xa_be_a64: no lane emulation for " opstr " on " (nth 0 vi)))))
+         (ety (nth 0 vi))
+         (eb (nth 2 vi))
+         (cmpgt-p (equal opstr "v.cmpgt"))
+         (chk (if (or cmpgt-p (equal ety "i64"))
+                t (error (cat "xa_be_a64: no lane emulation for " opstr " on " ety))))
          (tmp0 (xa-be-a64-fr-tmp0 fr))
          (tmp1 (xa-be-a64-fr-tmp1 fr))
          (tmp2 (xa-be-a64-fr-tmp2 fr))
@@ -869,10 +904,11 @@
                (->> s0
                  (xa-be-a64-load-op-fpr op-c 30 loc-map vmap fr data-map)
                  (xa-be-a64-emit-store-off 'q 30 29 tmp2 17))))
-         (s2 (->> s1
-               (xa-be-a64-emit-store-off 'x t0 29 tmp3 17)
-               (xa-be-a64-simd-lane-loop opstr 0 (nth 1 vi) tmp0 tmp1 tmp2 t0)
-               (xa-be-a64-emit-load-off 'x t0 29 tmp3 17)))
+         (s2a (xa-be-a64-emit-store-off 'x t0 29 tmp3 17 s1))
+         (s2b (if cmpgt-p
+                (xa-be-a64-simd-cmpgt-loop ety eb 0 (nth 1 vi) tmp0 tmp1 t0 s2a)
+                (xa-be-a64-simd-lane-loop opstr 0 (nth 1 vi) tmp0 tmp1 tmp2 t0 s2a)))
+         (s2 (xa-be-a64-emit-load-off 'x t0 29 tmp3 17 s2b))
          (dx (xa-be-a64-op-fpr-id d0-xloc)))
     (if (fx>= dx 0)
       (xa-be-a64-emit-load-off 'q dx 29 tmp0 17 s2)
@@ -908,6 +944,7 @@
       ((equal opstr "v.add") (if fl 'v-fadd 'v-add))
       ((equal opstr "v.mul") (cond (fl 'v-fmul) ((equal ety "i64") nil) (t 'v-mul)))
       ((equal opstr "v.cmpeq") (if fl 'v-fcmeq 'v-cmeq))
+      ((equal opstr "v.cmpgt") nil)
       ((equal opstr "v.fma") (cond (fl 'v-fmla) ((equal ety "i64") nil) (t 'v-mla)))
       ((equal opstr "v.or") 'v-orr)
       (t nil))))
@@ -1486,7 +1523,7 @@
                  (rem (if has-ty (cdr args) args))
                  (vty (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-op-type (nth 2 rem) valtbl))))
             (xa-be-a64-emit-v-store vty rem loc-map vmap fr data-map st)))
-         ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.cmpeq") (equal opstr "v.or"))
+         ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or"))
           (let* ((op-a (nth 0 args))
                  (op-b (nth 1 args))
                  (vty (xa-air-v-op-type op-a valtbl))

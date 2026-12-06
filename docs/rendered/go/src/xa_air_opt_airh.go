@@ -505,7 +505,8 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_ffi_skip_json_ws") ||
 		alEqual(rtn, "rt_ffi_copy_at") ||
 		alEqual(rtn, "rt_ffi_scan_copy_json_str") ||
-		alEqual(rtn, "rt_ffi_parse_i64_to")) {
+		alEqual(rtn, "rt_ffi_parse_i64_to") ||
+		alEqual(rtn, "rt_ffi_parse_f64_to")) {
 		return "fix"
 	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
 		alEqual(rtn, "rt_ffi_write_u8") ||
@@ -2568,7 +2569,8 @@ func xaAirOptHInlineLeafRtP(rtName any) any {
 			alEqual(rtName, "rt_ffi_write_i64") ||
 			alEqual(rtName, "rt_ffi_write_f64") ||
 			alEqual(rtName, "rt_ffi_scan_copy_json_str") ||
-			alEqual(rtName, "rt_ffi_parse_i64_to"))
+			alEqual(rtName, "rt_ffi_parse_i64_to") ||
+			alEqual(rtName, "rt_ffi_parse_f64_to"))
 	}
 }
 

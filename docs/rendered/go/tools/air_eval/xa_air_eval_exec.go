@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 48 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 49 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1618,7 +1618,29 @@ func xaireSimdLaneCmpeq(ety string, a any, b any) any {
 	}
 }
 
-// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists.
+// Computes single-lane SIMD signed greater-than mask (all-ones bitmask on ordered a > b, 0 otherwise).
+func xaireSimdLaneCmpgt(ety string, a any, b any) any {
+	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
+		fa := xaireSimdLaneToF64(ety, a)
+		fb := xaireSimdLaneToF64(ety, b)
+		gtp := ((fa == fa) && (fb == fb) && (fa > fb))
+		if alTruthy(gtp) {
+			if alEqual(ety, "f32") {
+				return 4294967295
+			} else {
+				return alBigInt("18446744073709551615")
+			}
+		} else {
+			return 0
+		}
+	} else if (a > b) {
+		return -1
+	} else {
+		return 0
+	}
+}
+
+// Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists.
 func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc XaaeAnyList) XaaeAnyList {
 	if ((xs == nil) || (ys == nil)) {
 		return reverse(acc)
@@ -1630,6 +1652,8 @@ func xaireSimdMap2(op string, ety string, xs XaaeAnyList, ys XaaeAnyList, acc Xa
 				return xaireSimdLaneAdd(ety, a, b)
 			} else if alEqual(op, "v.mul") {
 				return xaireSimdLaneMul(ety, a, b)
+			} else if alEqual(op, "v.cmpgt") {
+				return xaireSimdLaneCmpgt(ety, a, b)
 			} else {
 				return xaireSimdLaneCmpeq(ety, a, b)
 			}
@@ -2461,7 +2485,7 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 						xaireFinish1(st, dsts, xaireMkVec(ety, xaireSimdBcastLoop(lanes, sv, nil)), facts),
 					)
 				}
-			case "v.add", "v.mul", "v.cmpeq", "v.or":
+			case "v.add", "v.mul", "v.cmpeq", "v.cmpgt", "v.or":
 				if (xaireListLen(args) < 2) {
 					return xaireTrap("arity", alCat(op, " expects 2 vectors"))
 				} else {

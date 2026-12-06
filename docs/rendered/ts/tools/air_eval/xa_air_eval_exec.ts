@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 48 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 49 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1699,14 +1699,36 @@ export function xaireSimdLaneCmpeq(ety: string, a: unknown, b: unknown): unknown
   }
 }
 
-/** Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists. */
+/** Computes single-lane SIMD signed greater-than mask (all-ones bitmask on ordered a > b, 0 otherwise). */
+export function xaireSimdLaneCmpgt(ety: string, a: unknown, b: unknown): unknown {
+  if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
+    const fa = xaireSimdLaneToF64(ety, a);
+    const fb = xaireSimdLaneToF64(ety, b);
+    const gtp = (al_bool((fa === fa)) && (al_bool((fb === fb)) && al_bool((fa > fb))));
+    if (al_truthy(gtp)) {
+      if (al_equal(ety, "f32")) {
+        return 4294967295n;
+      } else {
+        return 18446744073709551615n;
+      }
+    } else {
+      return 0n;
+    }
+  } else if ((a > b)) {
+    return -1n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`, `v.cmpgt`) pairwise across two SIMD lane lists. */
 export function xaireSimdMap2(op: string, ety: string, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList): XaaeAnyList {
   if (((xs === null) || (ys === null))) {
     return reverse(acc);
   } else {
     const a = head(xs);
     const b = head(ys);
-    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b)));
+    const r = (al_equal(op, "v.add") ? xaireSimdLaneAdd(ety, a, b) : (al_equal(op, "v.mul") ? xaireSimdLaneMul(ety, a, b) : (al_equal(op, "v.cmpgt") ? xaireSimdLaneCmpgt(ety, a, b) : xaireSimdLaneCmpeq(ety, a, b))));
     return xaireSimdMap2(op, ety, tail(xs), tail(ys), cons(r, acc));
   }
 }
@@ -2495,6 +2517,7 @@ export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): unknown {
       case "v.add":
       case "v.mul":
       case "v.cmpeq":
+      case "v.cmpgt":
       case "v.or":
       {
         if ((xaireListLen(args) < 2n)) {

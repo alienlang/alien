@@ -981,6 +981,7 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-copy-at") orelse
                 (S =:= "ffi-scan-copy-json-str") orelse
                 (S =:= "ffi-parse-i64-to") orelse
+                (S =:= "ffi-parse-f64-to") orelse
                 (S =:= "ffi-read-f64-vec") orelse
                 (S =:= "ffi-read-f64-vec-into!") orelse
                 (S =:= "ffi-write-f64-vec") orelse

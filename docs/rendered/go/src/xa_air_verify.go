@@ -2511,6 +2511,7 @@ func xaAirVTypingVecAOpP(opstr any) bool {
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.fma") ||
 		alEqual(opstr, "v.cmpeq") ||
+		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or") ||
 		alEqual(opstr, "v.broadcast") ||
 		alEqual(opstr, "v.widen"))
@@ -2571,6 +2572,7 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.fma") ||
 		alEqual(opstr, "v.cmpeq") ||
+		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(d0ty))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce vec dst")) }()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)

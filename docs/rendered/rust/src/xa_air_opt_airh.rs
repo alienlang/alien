@@ -362,7 +362,8 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_ffi_skip_json_ws") ||
         (rtn == "rt_ffi_copy_at") ||
         (rtn == "rt_ffi_scan_copy_json_str") ||
-        (rtn == "rt_ffi_parse_i64_to")) {
+        (rtn == "rt_ffi_parse_i64_to") ||
+        (rtn == "rt_ffi_parse_f64_to")) {
         "fix"
     } else if ((rtn == "rt_ffi_write_i64") || (rtn == "rt_ffi_write_u8") || (rtn == "rt_ffi_write_f64")) {
         vec!["tag", 7]
@@ -2228,7 +2229,10 @@ pub fn xa_air_opt_h_inline_leaf_rt_p(rt_name: Val) -> Val {
                                             (rt_name == "rt_ffi_write_i64") ||
                                             (
                                                 (rt_name == "rt_ffi_write_f64") ||
-                                                ((rt_name == "rt_ffi_scan_copy_json_str") || (rt_name == "rt_ffi_parse_i64_to"))
+                                                (
+                                                    (rt_name == "rt_ffi_scan_copy_json_str") ||
+                                                    ((rt_name == "rt_ffi_parse_i64_to") || (rt_name == "rt_ffi_parse_f64_to"))
+                                                )
                                             )
                                         )
                                     )

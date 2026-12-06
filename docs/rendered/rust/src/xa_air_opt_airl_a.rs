@@ -2929,7 +2929,10 @@ pub fn xa_air_opt_l_sbpos_rt_gated_p(rtn: Val) -> Val {
                                     (rtn == "rt_ffi_write_u8") ||
                                     (
                                         (rtn == "rt_ffi_read_i64") ||
-                                        ((rtn == "rt_ffi_write_i64") || ((rtn == "rt_ffi_read_f64") || (rtn == "rt_ffi_write_f64")))
+                                        (
+                                            (rtn == "rt_ffi_write_i64") ||
+                                            ((rtn == "rt_ffi_read_f64") || ((rtn == "rt_ffi_write_f64") || (rtn == "rt_ffi_parse_f64_to")))
+                                        )
                                     )
                                 )
                             )

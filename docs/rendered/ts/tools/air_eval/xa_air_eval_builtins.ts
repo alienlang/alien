@@ -4028,6 +4028,7 @@ function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     case sym("v.fma"):
     case sym("v.broadcast"):
     case sym("v.cmpeq"):
+    case sym("v.cmpgt"):
     case sym("v.movemask"):
     case sym("v.reduce"):
     case sym("v.or"):
