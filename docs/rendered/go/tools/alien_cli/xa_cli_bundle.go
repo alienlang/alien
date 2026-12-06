@@ -3658,7 +3658,9 @@ func xacMacroModulesLoop(runner any, ctx any, parts []any, amb any, cleanDeps ma
 	}
 }
 
-// Materialize imports and carry one cache context through both expansion tiers.
+// Materialize imports and carry one cache context through both expansion tiers. The bundle record is
+// (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
+// `--verify` can tell entry modules from library modules without re-reading the entry file.
 // local
 // !caps: (!fs !exec !try)
 func xacPrepareBundledFileEx(opts XacOpts, entryPath string, libOk bool, selfDir string, runner any) XacTagged[any] {
@@ -3693,7 +3695,7 @@ func xacPrepareBundledFileEx(opts XacOpts, entryPath string, libOk bool, selfDir
 		return xacLetOkWith(
 			e(alCons(alSym("err"), e)),
 			stage(xacStageSource(src))(),
-			alCons(alSym("bundled"), alCons([]any{stage, ctx, macRunner}, alTail(stage))),
+			alCons(alSym("bundled"), alCons([]any{stage, ctx, macRunner, alTail(alHead(reverse(pairs)))}, alTail(stage))),
 		)
 	}
 }
