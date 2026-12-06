@@ -197,7 +197,69 @@
                (res/Err (s/DwErrCdcGap "CDC predecessor continuity gap (prev_0 != head.last_complete_tx_id)")))
               (t (res/Ok 1)))))))))
 
-  ;; Collapse events of one complete transaction by PK, rejecting ANY repeated seq across the whole tx!
+  ;; Validate one CDC row cell value against column schema (nullability, physical type, range, cell cap).
+  (def- validate-cdc-val ((cd s/DwColDef) (v s/DwVal)) -> (res/Result bool s/DwErr)
+    (let ((ty (s/dwcoldef-type cd)))
+      (match v
+        (s/DwValNull
+         (if (s/dwcoldef-nullable cd)
+           (res/Ok t)
+           (res/Err (s/DwErrInvalidArg (cat "NULL value in NotNull CDC column: " (s/dwcoldef-name cd))))))
+        ((s/DwValI64 x)
+         (match ty
+           (s/DwI64 (res/Ok t))
+           (s/DwTsUs (res/Ok t))
+           (s/DwI32 (if (and (>= x -2147483648) (<= x 2147483647)) (res/Ok t) (res/Err (s/DwErrOverflow "CDC i32 out of range"))))
+           (s/DwDate32 (if (and (>= x -2147483648) (<= x 2147483647)) (res/Ok t) (res/Err (s/DwErrOverflow "CDC date32 out of range"))))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC i64 type mismatch for column: " (s/dwcoldef-name cd)))))))
+        ((s/DwValI32 x)
+         (match ty
+           (s/DwI32 (if (and (>= x -2147483648) (<= x 2147483647)) (res/Ok t) (res/Err (s/DwErrOverflow "CDC i32 out of range"))))
+           (s/DwDate32 (if (and (>= x -2147483648) (<= x 2147483647)) (res/Ok t) (res/Err (s/DwErrOverflow "CDC date32 out of range"))))
+           (s/DwI64 (res/Ok t))
+           (s/DwTsUs (res/Ok t))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC i32 type mismatch for column: " (s/dwcoldef-name cd)))))))
+        ((s/DwValDec64 x vsc)
+         (match ty
+           ((s/DwDec64 tsc)
+            (cond
+              ((not (fx= vsc tsc)) (res/Err (s/DwErrTypeError "CDC Dec64 scale mismatch")))
+              ((not (s/dw-dec-valid-p x)) (res/Err (s/DwErrOverflow "CDC Dec64 outside domain")))
+              (t (res/Ok t))))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC Dec64 type mismatch for column: " (s/dwcoldef-name cd)))))))
+        ((s/DwValF64 _)
+         (match ty
+           (s/DwF64 (res/Ok t))
+           (s/DwF32 (res/Ok t))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC f64 type mismatch for column: " (s/dwcoldef-name cd)))))))
+        ((s/DwValF32 _)
+         (match ty
+           (s/DwF32 (res/Ok t))
+           (s/DwF64 (res/Ok t))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC f32 type mismatch for column: " (s/dwcoldef-name cd)))))))
+        ((s/DwValBool _)
+         (match ty
+           (s/DwBool (res/Ok t))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC bool type mismatch for column: " (s/dwcoldef-name cd)))))))
+        ((s/DwValStr st)
+         (match ty
+           (s/DwStrDict (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC string exceeds cell cap"))))
+           (s/DwStrView (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC string exceeds cell cap"))))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC string type mismatch for column: " (s/dwcoldef-name cd)))))))
+        ((s/DwValBytes st)
+         (match ty
+           (s/DwBytes (if (fx<= (len st) (s/DW-MAX-CELL-BYTES)) (res/Ok t) (res/Err (s/DwErrValueTooLarge "CDC bytes exceeds cell cap"))))
+           (_ (res/Err (s/DwErrTypeError (cat "CDC bytes type mismatch for column: " (s/dwcoldef-name cd))))))))))
+
+  ;; Validate every column [i..n) of a CdcPut row against schema sc.
+  (def- validate-cdc-row-cols ((cols (pvec s/DwColDef)) (row (pvec s/DwVal)) (i i64) (n i64)) -> (res/Result bool s/DwErr)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (validate-cdc-val (pvec-ref cols i) (pvec-ref row i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (validate-cdc-row-cols cols row (fx+ i 1) n)))))
+
+  ;; Collapse events of one complete transaction by PK, validating all columns and rejecting repeated seq!
   (def- collapse-tx-events ((sc s/DwSchema) (tx-id i64) (evs (list DwCdcEvent))
                             (seen-seq (map i64 bool)) (by-pk (map str (pair i64 DwCdcOp))))
                             -> (res/Result (map str (pair i64 DwCdcOp)) s/DwErr)
@@ -213,7 +275,13 @@
            (res/Err (s/DwErrInvalidArg "duplicate CDC seq within transaction")))
           (t
            (let ((pk-res (match op
-                           ((CdcPut r) (f/dw-pk-encode-canonical sc r))
+                           ((CdcPut r)
+                            (match (f/dw-pk-encode-canonical sc r)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok pk)
+                               (match (validate-cdc-row-cols (s/dwschema-cols sc) r 0 (s/dw-schema-col-count sc))
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok _) (res/Ok pk))))))
                            ((CdcDel pk) (match (f/dw-pk-decode-verify sc pk)
                                           ((res/Err e) (res/Err e))
                                           ((res/Ok _) (res/Ok pk)))))))
