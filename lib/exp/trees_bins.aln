@@ -1,33 +1,45 @@
 ;;; Quantile histogram bins for dense, finite, row-major training data.
 (module exp.trees_bins
-  (import exp.stats_num :as n)
-  (import exp.stats_sample :as s)
   (export Bins bins-thresholds bins-ids bin-matrix)
 
   ;; Keeps 255 ordered cuts per feature and one byte per input cell.
   (struct Bins (thresholds f64-vec) (ids u8-vec))
 
-  (type Ranked (pair f64 i64))
+  ;; Extracts one feature straight into the packed sort workspace.
+  (def- column ((x f64-vec) (src i64) (stride i64) (i i64) (rows i64) (v !f64-vec)) -> !f64-vec
+    (if (fx= i rows) v
+      (column x (fx+ src stride) stride (fx+ i 1) rows (f64-vec-set v i (f64-vec-ref x src)))))
 
-  ;; Extracts one feature for sorting without rebuilding the full matrix.
-  (def- column ((x f64-vec) (i i64) (stride i64) (acc (list f64))) -> f64-vec
-    (if (fx< i 0) (f64-vec-from-list acc)
-      (column x (fx- i stride) stride (cons (f64-vec-ref x i) acc))))
+  ;; Merges adjacent runs into a second packed buffer, then swaps buffers at the end of each pass.
+  (def- merge-run ((src !f64-vec) (dst !f64-vec) (size i64) (run i64)
+                   (a i64) (mid i64) (b i64) (end i64) (i i64)) -> f64-vec
+    (cond ((and (fx= i end) (fx= end size)) (sort-pass dst src size (fx* run 2) 0))
+      ((fx= i end) (sort-pass src dst size run end))
+      ((and (fx< a mid) (or (fx= b end) (not (f64> (f64-vec-ref src a) (f64-vec-ref src b)))))
+       (let ((value (f64-vec-ref src a)))
+         (merge-run src (f64-vec-set dst i value) size run (fx+ a 1) mid b end (fx+ i 1))))
+      (t (let ((value (f64-vec-ref src b)))
+           (merge-run src (f64-vec-set dst i value) size run a mid (fx+ b 1) end (fx+ i 1))))))
+
+  ;; Doubles run length per pass, preserving the original order of equal coordinates.
+  (def- sort-pass ((src !f64-vec) (dst !f64-vec) (size i64) (run i64) (i i64)) -> f64-vec
+    (if (fx>= run size) src
+      (let* ((m (fx+ i run)) (e (fx+ m run))
+             (mid (if (fx< m size) m size)) (end (if (fx< e size) e size)))
+        (merge-run src dst size run i mid mid end i))))
 
   ;; Chooses lower boundaries at ceil(j * rows / 256)-1, preserving exact comparisons at ties.
-  (def- cuts ((xs (list Ranked)) (i i64) (rows i64) (j i64) (off i64) (v !f64-vec)) -> !f64-vec
-    (cond
-      ((fx= j 256) v)
-      ((fx< i (fx/ (fx- (fx* j rows) 1) 256))
-       (cuts (cdr xs) (fx+ i 1) rows j off v))
-      (t
-       (cuts xs i rows (fx+ j 1) off (f64-vec-set v (fx+ off (fx- j 1)) (car (car xs)))))))
+  (def- cuts ((xs f64-vec) (rows i64) (j i64) (off i64) (v !f64-vec)) -> !f64-vec
+    (if (fx= j 256) v
+      (let ((rank (fx/ (fx- (fx* j rows) 1) 256)))
+        (cuts xs rows (fx+ j 1) off (f64-vec-set v (fx+ off (fx- j 1)) (f64-vec-ref xs rank))))))
 
   ;; Computes ordered quantile cuts independently for each feature.
   (def- all-cuts ((x f64-vec) (rows i64) (dim i64) (j i64) (v !f64-vec)) -> f64-vec
     (if (fx= j dim) v
-      (let ((xs (column x (fx+ (fx* (fx- rows 1) dim) j) dim nil)))
-        (all-cuts x rows dim (fx+ j 1) (cuts (s/sorted-sample xs) 0 rows 1 (fx* j 255) v)))))
+      (let* (((xs !f64-vec) (column x j dim 0 rows (f64-vec-make rows 0.0)))
+             (sorted (sort-pass xs (f64-vec-make rows 0.0) rows 1 0)))
+        (all-cuts x rows dim (fx+ j 1) (cuts sorted rows 1 (fx* j 255) v)))))
 
   ;; Finds the first cut covering x, with 255 reserved for values greater than all cuts.
   (def- locate ((cs f64-vec) (x f64) (off i64) (a i64) (b i64)) -> i64
@@ -36,14 +48,20 @@
         (if (f64> x (f64-vec-ref cs (fx+ off mid))) (locate cs x off (fx+ mid 1) b)
           (locate cs x off a mid)))))
 
-  ;; Writes a bin ID for each cell; inference compares against these same raw thresholds.
-  (def- encode ((x f64-vec) (cs f64-vec) (dim i64) (i i64) (j i64) (size i64) (v !u8-vec)) -> u8-vec
-    (if (fx= i size) v
-      (let* ((b (locate cs (f64-vec-ref x i) (fx* j 255) 0 255)) (next (fx+ j 1)))
-        (encode x cs dim (fx+ i 1) (if (fx= next dim) 0 next) size (u8-vec-set v i b)))))
+  ;; Writes each feature's bin IDs contiguously so histogram filling reads one column at a time.
+  (def- encode-feature ((x f64-vec) (cs f64-vec) (dim i64) (i i64) (end i64) (cuts-base i64)
+                        (src i64) (v !u8-vec)) -> !u8-vec
+    (if (fx= i end) v
+      (let ((bin (locate cs (f64-vec-ref x src) cuts-base 0 255)))
+        (encode-feature x cs dim (fx+ i 1) end cuts-base (fx+ src dim) (u8-vec-set v i bin)))))
+
+  ;; Walks the feature columns in order, keeping the output buffer affine across columns.
+  (def- encode ((x f64-vec) (cs f64-vec) (rows i64) (dim i64) (j i64) (off i64) (v !u8-vec)) -> u8-vec
+    (if (fx= j dim) v
+      (let ((end (fx+ off rows)))
+        (encode x cs rows dim (fx+ j 1) end (encode-feature x cs dim off end (fx* j 255) j v)))))
 
   ;; Transforms a validated matrix into at most 256 ordinal bins per feature.
   (def bin-matrix ((x f64-vec) (rows i64) (dim i64)) -> Bins
-    (let* (((v !f64-vec) (n/fresh-f64 (fx* dim 255))) (cs (all-cuts x rows dim 0 v))
-           (size (f64-vec-len x)) ((b !u8-vec) (u8-vec-make size 0)))
-      (make-bins cs (encode x cs dim 0 0 size b)))))
+    (let ((cs (all-cuts x rows dim 0 (f64-vec-make (fx* dim 255) 0.0))))
+      (make-bins cs (encode x cs rows dim 0 0 (u8-vec-make (f64-vec-len x) 0))))))
