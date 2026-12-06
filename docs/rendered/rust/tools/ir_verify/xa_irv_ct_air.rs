@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -326,7 +326,8 @@ pub fn xct_xor(a: Val, b: Val) -> Val {
     xct_mk(al_or(xct_s(a), || xct_s(b)), kz, ko, (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), xct_rs_union(xct_rs(a), xct_rs(b)), None)
 }
 
-/// Addition or subtraction: low bits stay known up to the first unknown bit of either operand.
+/// Addition or subtraction: low bits stay known up to the first unknown bit of either operand, and the sum of two
+/// values below 2^16 is non-negative.
 pub fn xct_addsub(a: Val, b: Val, sub_p: bool) -> Val {
     let n = (if (xct_tknown(a, 0) < xct_tknown(b, 0)) { xct_tknown(a, 0) } else { xct_tknown(b, 0) });
     let m = xct_lomask(n);
@@ -346,11 +347,7 @@ pub fn xct_addsub(a: Val, b: Val, sub_p: bool) -> Val {
     } else {
         rs
     };
-    xct_with_po(if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) {
-        xct_with_rs(xct_const((if al_truthy(&(sub_p)) { (xct_ko(a) - xct_ko(b)) } else { (xct_ko(a) + xct_ko(b)) })), rs2, so)
-    } else {
-        xct_mk(al_or(xct_s(a), || xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)
-    }, xct_po_addsub(a, b, sub_p))
+    xct_with_po((if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) { xct_with_rs(xct_const((if al_truthy(&(sub_p)) { (xct_ko(a) - xct_ko(b)) } else { (xct_ko(a) + xct_ko(b)) })), rs2, so) } else { (if ((!al_truthy(&(sub_p))) && al_truthy(&(xct_hz(a))) && al_truthy(&(xct_hz(b)))) { xct_with_nn(xct_mk(al_or(xct_s(a), || xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)) } else { xct_mk(al_or(xct_s(a), || xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so) }) }), xct_po_addsub(a, b, sub_p))
 }
 
 /// Multiplication: trailing known-zero bits add up.
@@ -388,7 +385,8 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
     }
 }
 
-/// Arithmetic (arith-p) or logical right shift by the constant k.
+/// Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
+/// non-negative (the sign bit shifted in by sar is 0).
 pub fn xct_shr_k(a: Val, k: i64, arith_p: bool) -> Val {
     let fx = al_or(
         (if al_truthy(&(arith_p)) { (k >= 3) } else { None }),
@@ -407,7 +405,7 @@ pub fn xct_shr_k(a: Val, k: i64, arith_p: bool) -> Val {
         xct_mk(xct_s(a), 0, 0, None, fx, rs, None)
     } else if al_truthy(&(xct_hz(a))) {
         xct_mk(xct_s(a), ((xct_kz(a) >> (k & 63)) | (65535 ^ (65535 >> (k & 63)))), (xct_ko(a) >> (k & 63)), true, true, rs, None)
-    } else if (al_truthy(&(arith_p)) || (!al_truthy(&(xct_nn(a))))) {
+    } else if (!al_truthy(&(xct_nn(a)))) {
         xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None)
     } else {
         xct_with_nn(xct_mk(xct_s(a), (xct_kz(a) >> (k & 63)), (xct_ko(a) >> (k & 63)), None, fx, rs, None))
@@ -1555,6 +1553,25 @@ pub fn xct_eval_shift(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
     }
 }
 
+/// Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
+/// and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+pub fn xct_add_nn(c: XaiCfgMap, xa: Val, a: Val, xb: Val, b: Val) -> Val {
+    let r = xct_addsub(a, b, None);
+    let ub_p = (|x, v| -> bool {
+        if al_truthy(&(xct_nn(v))) {
+            (symbolp(x) && ((!x.is_none()) && c.get("facts").contains_key(concat("ub:", x.to_string()))))
+        } else {
+            None
+        }
+    });
+    if ((al_truthy(&(ub_p(xa, a))) && al_truthy(&(xct_known_p(b))) && al_truthy(&(xct_nn(b)))) ||
+        (al_truthy(&(ub_p(xb, b))) && al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_nn(a))))) {
+        xct_with_nn(r)
+    } else {
+        r
+    }
+}
+
 /// Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 pub fn xct_eval_binop(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> Val {
     let a = xct_opnd(c, nth(0, args));
@@ -1562,7 +1579,7 @@ pub fn xct_eval_binop(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
     if (!(al_truthy(&(xct_all_p(vec![a, b]))))) {
         c
     } else if ((op == "l.add") || (op == "l.ptr.add")) {
-        xct_def(c, dst, xct_addsub(a, b, None))
+        xct_def(c, dst, xct_add_nn(c, nth(0, args), a, nth(1, args), b))
     } else if (op == "l.sub") {
         xct_def(c, dst, xct_addsub(a, b, true))
     } else if (op == "l.mul") {
@@ -2189,8 +2206,9 @@ pub fn xct_eval_br(c: XaiCfgMap, args: Vec<Val>) -> XaiCfgMap {
     }
 }
 
-/// Non-negativity facts a br on an unsigned compare establishes: (then-names . else-names). x <u n or x <=u n with n
-/// non-negative proves x non-negative on the edge where the comparison holds.
+/// Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
+/// non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
+/// x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
 pub fn xct_br_facts(c: XaiCfgMap, cond_x: Val) -> (Vec<Val>, Vec<Val>) {
     let d = if (symbolp(cond_x) && (!cond_x.is_none()) && c.get("bdefs").contains_key(cond_x.to_string())) {
         c.get("cdefs").get(cond_x.to_string())
@@ -2205,6 +2223,12 @@ pub fn xct_br_facts(c: XaiCfgMap, cond_x: Val) -> (Vec<Val>, Vec<Val>) {
         cons(vec![nth(1, d)], None)
     } else if ((head(d) == "uge") || (head(d) == "ugt")) {
         cons(None, vec![nth(1, d)])
+    } else if (!(al_truthy(&(xct_known_p(nth(2, d)))))) {
+        cons(None, None)
+    } else if ((head(d) == "lt") || (head(d) == "le")) {
+        cons(vec![concat("ub:", nth(1, d))], None)
+    } else if ((head(d) == "ge") || (head(d) == "gt")) {
+        cons(None, vec![concat("ub:", nth(1, d))])
     } else {
         cons(None, None)
     }
@@ -2314,8 +2338,10 @@ pub fn xct_run_block(c: XaiCfgMap, b: Val) -> XaiCfgMap {
     );
     let inf = al_map_get_or(c.get("bfacts"), al_at(b, 0), HashMap::new());
     let facts = xav_list_fold(
-        (|acc: XctAmap, k| -> XctAmap {
-            if defs.contains_key(k) {
+        (|acc: XctAmap, k: String| -> XctAmap {
+            if (defs.contains_key(k) ||
+                (al_truthy(&(xav_str_starts_with_p(k, "ub:"))) &&
+                    defs.contains_key((&k[3..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
                 acc
             } else {
                 map_put(acc, k, true)

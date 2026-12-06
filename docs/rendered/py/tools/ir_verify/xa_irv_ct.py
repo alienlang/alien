@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 113 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -81,6 +81,48 @@ def xcb_set_flags(st, s, src):
 # Replace the flags, recording compare operand facts x.
 def xcb_set_flags_x(st, s, src, x):
     return [al_at(st, 0), [s, src, x], al_at(st, 2), al_at(st, 3)]
+
+# Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
+def xcb_set_flags_xk(st, s, src, x, k):
+    return [al_at(st, 0), [s, src, x, k], al_at(st, 2), al_at(st, 3)]
+
+# Known right operand value recorded by the last compare, or nil.
+def xcb_flags_k(fl):
+    if (al_len(fl) > 3):
+        return al_at(fl, 3)
+    else:
+        return None
+
+# Value of b when it is a known public scalar constant below 2^16, else nil.
+def xcb_small_k(b):
+    if (al_truthy(xct_known_p(b)) and (not al_truthy(xct_s(b))) and (xct_rs(b) is None)):
+        return xct_ko(b)
+    else:
+        return None
+
+# Signed upper-bound refinement for an edge on which the last compare x < K or x <= K holds (K below 2^16): every
+# register holding x's value number with a non-negative scalar value lies in [0, 2^16), so bits 16..63 are zero.
+def xcb_ub_refine(st, fl, holds: bool):
+    x = al_at(fl, 2)
+    if ((not al_truthy(holds)) or (not pairp(x)) or (xcb_flags_k(fl) is None)):
+        return st
+    else:
+        return xav_list_fold(
+            (lambda acc, r: (
+                (
+                    lambda v:
+                        (
+                            xcb_set_vn(acc, r, xct_with_nn(xct_mk(xct_s(v), xct_kz(v), xct_ko(v), True, True, None, None)), head(x))
+                            if (al_truthy(xct_nn(v)) and (xct_rs(v) is None) and (xct_so(v) is None))
+                            else acc
+                        )
+                )(xcb_reg(acc, r))
+                if (numberp(r) and al_equal((al_at(acc, 3)).get(r), head(x)))
+                else acc
+            )),
+            st,
+            map_keys(al_at(st, 3))
+        )
 
 # Current rsp offset relative to the entry rsp, or nil when untracked.
 def xcb_sp(st):
@@ -548,7 +590,7 @@ def xcb_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     )
     s = al_or(xct_s(a), lambda: xct_s(b))
     if (al_num_eq(op, 10) or al_num_eq(op, 22)):
-        return (c, xcb_set_flags_x(st, s, xcb_cmp_src(a, b, same), (None if (va is None) else cons(va, xct_nn(b)))), 0, None)
+        return (c, xcb_set_flags_xk(st, s, xcb_cmp_src(a, b, same), (None if (va is None) else cons(va, xct_nn(b))), xcb_small_k(b)), 0, None)
     else:
         return (c, xcb_set_flags(st, s, xcb_logic_src((a if al_truthy(same) else xct_and(a, b)))), 0, None)
 
@@ -1139,7 +1181,15 @@ def xcb_step_jcc(c: XaiCfgMap, st, ins, idx: int):
         if ((dec < 0) and al_truthy(al_at(fl, 0)) and (not al_truthy(sel)))
         else c
     )
-    return xcb_jcc_out(c, c1, xcb_fall_facts(st, xcb_cc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+    return xcb_jcc_out(c, c1, xcb_edge_states(st, xcb_cc(nth(1, ins)), fl), ins, idx, dec, tgt, local)
+
+# (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
+# fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+def xcb_edge_states(st, cc: str, fl):
+    return cons(
+        xcb_ub_refine(xcb_fall_facts(st, cc, fl), fl, (al_equal(cc, "ge") or al_equal(cc, "g"))),
+        xcb_ub_refine(st, fl, (al_equal(cc, "l") or al_equal(cc, "le")))
+    )
 
 # Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
 def xcb_fall_facts(st, cc: str, fl):
@@ -1149,13 +1199,16 @@ def xcb_fall_facts(st, cc: str, fl):
     else:
         return st
 
-# Control result of a conditional jump given its decision.
-def xcb_jcc_out(c0: XaiCfgMap, c1: XaiCfgMap, st, ins, idx: int, dec: int, tgt, local):
+# Control result of a conditional jump given its decision and its (fallthrough . taken) edge states.
+def xcb_jcc_out(c0: XaiCfgMap, c1: XaiCfgMap, sts, ins, idx: int, dec: int, tgt, local):
     c = c0
+    st = head(sts)
     if al_num_eq(dec, 0):
         return (c1, st, 0, None)
+    elif (al_truthy(local) and al_num_eq(dec, 1)):
+        return (c1, tail(sts), 2, c.get("lmap").get(tgt))
     elif al_truthy(local):
-        return (c1, st, (2 if al_num_eq(dec, 1) else 1), c.get("lmap").get(tgt))
+        return (xcb_propagate(c1, c.get("lmap").get(tgt), tail(sts)), st, 0, None)
     elif (stringp(tgt) and al_equal(xct_rt_kind(tgt), "abort")):
         return (c1, st, (3 if al_num_eq(dec, 1) else 0), None)
     elif stringp(tgt):
