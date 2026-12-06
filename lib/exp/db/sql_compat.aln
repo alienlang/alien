@@ -155,13 +155,13 @@
     (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
       (if (null cid) nil (w7-redir-loop (st/db-snap-all-rows snap cid) tlow))))
 
-  ;; Scan catalog rows for an "alter" or "view" entry matching tlow.
+  ;; Scan catalog rows for an "alter", "view", or "matview" entry matching tlow.
   (def- w7-redir-loop ((rows (list dbt/DbRow)) (tlow str)) -> bool
     (if (null rows) nil
       (let ((hit
               (match (dbt/dbrow-vals (car rows))
                 ((vec _ (dbt/DbText k) (dbt/DbText n) _ _)
-                 (and (or (equal k "alter") (equal k "view")) (equal (string-downcase n) tlow)))
+                 (and (or (equal k "alter") (equal k "view") (equal k "matview")) (equal (string-downcase n) tlow)))
                 (_ nil))))
         (or hit (w7-redir-loop (cdr rows) tlow)))))
 
@@ -200,13 +200,22 @@
     (let ((cid (get (st/dbsnap-name-to-id snap) "__aliendb_w7_catalog")))
       (if (null cid) nil (w7-views-loop (st/db-snap-all-rows snap cid) nil))))
 
-  ;; Fold "view" rows in __aliendb_w7_catalog into (name . select-sql) pairs.
+  ;; Extract the column-list prefix before TAB in a matview catalog spec ("cols_csv TAB query_sql").
+  (def- matview-cols-sql ((spc str)) -> str
+    (let ((tpos (bytes-find-byte spc 0 9)))
+      (if (fx< tpos 0) "*" (sub spc 0 tpos))))
+
+  ;; Fold "view" and "matview" rows in __aliendb_w7_catalog into (name . select-sql) pairs.
   (def- w7-views-loop ((rows (list dbt/DbRow)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null rows) (reverse acc)
       (w7-views-loop (cdr rows)
         (match (dbt/dbrow-vals (car rows))
-          ((vec _ (dbt/DbText k) (dbt/DbText n) _ (dbt/DbText spc))
-           (if (equal k "view") (cons (cons (string-downcase n) spc) acc) acc))
+          ((vec _ (dbt/DbText k) (dbt/DbText n) (dbt/DbText tbl) (dbt/DbText spc))
+           (cond
+             ((equal k "view") (cons (cons (string-downcase n) spc) acc))
+             ((equal k "matview")
+              (cons (cons (string-downcase n) (cat "SELECT " (matview-cols-sql spc) " FROM " tbl)) acc))
+             (t acc)))
           (_ acc)))))
 
   ;; Collect all views transitively referenced by idents (in catalog order), skipping any shadowed CTE names.
@@ -372,7 +381,7 @@
                                        (dbt/tableschema-cols psc) (dbt/tableschema-indexes psc)
                                        (dbt/tableschema-sync-mode psc)))))
       (cond
-        ((se/sql-hidden-table-p name) (res/Ok sdb))
+        ((and (se/sql-hidden-table-p name) (not (string-eq-at low 0 "__aliendb_mv_"))) (res/Ok sdb))
         ((fx> (st/db-snap-count snap ptid) 10000) (res/Err (dbt/DbErrRange "SQL scan exceeds 10000 rows")))
         (t
          (match (project-schema-dflts sdb sc dflts)
@@ -395,7 +404,8 @@
              (ptid (dbt/tableschema-id psc))
              (width (len (dbt/tableschema-cols psc))) (rows (st/db-snap-count snap ptid)))
         (cond
-          ((se/sql-hidden-table-p name) (project-snap-loop sdb snap (cdr tids) budget amap))
+          ((and (se/sql-hidden-table-p name) (not (string-eq-at (string-downcase name) 0 "__aliendb_mv_")))
+           (project-snap-loop sdb snap (cdr tids) budget amap))
           ((or (fx> width 2000) (fx> rows 10000) (fx> (fx* width (fx+ rows 1)) budget))
            (res/Err (dbt/DbErrRange "SQL projection exceeds row or cell limit")))
           (t

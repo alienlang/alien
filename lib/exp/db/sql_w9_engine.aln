@@ -1,0 +1,1377 @@
+;;; lib/exp/db/sql_w9_engine.aln -- Wave 9 Production SQL Engine Upgrade
+;;; Provides:
+;;;   1. Hash Join, Sort-Merge Join, and Nested-Loop Join (INNER/LEFT/RIGHT, multi-key, SQL NULL semantics).
+;;;   2. Multi-column Composite B+Tree Indexes (WAL-replicated, leftmost-prefix equality & range, DML maintenance).
+;;;   3. Materialized Views (CREATE / REFRESH / DROP MATERIALIZED VIEW, WAL-replicated precomputed tables).
+;;;   4. ANALYZE statistics computation & persistence feeding exp.db.sql_plan.
+;;;   5. Larger-than-RAM Paged SQL Tables (CREATE TABLE ... USING pager over exp.db.pager).
+;;;   6. SQL Admin & Lifecycle Commands (BACKUP TO, VACUUM, CHECKPOINT, ANALYZE wired to exp.db.pitr).
+
+(module exp.db.sql_w9_engine
+  (export
+    ;; 1. Join operators
+    JoinKind JoinInner JoinLeft JoinRight
+    w9-hash-join w9-sort-merge-join w9-nested-loop-join w9-exec-join-tables
+    ;; 2. Composite B+Tree indexes
+    w9-encode-ckey w9-encode-cprefix w9-cidx-ddl-p w9-stage-create-cidx
+    w9-maintain-cidxs w9-cidx-seek w9-cidx-range
+    ;; 3. Materialized views
+    w9-matview-ddl-kind w9-stage-create-matview w9-stage-refresh-matview w9-stage-drop-matview
+    ;; 4. ANALYZE & unified pure DDL hook
+    w9-analyze-ddl-p w9-stage-analyze w9-pure-ddl-kind w9-stage-pure-ddl
+    ;; 5. Paged SQL tables (USING pager)
+    W9PagerTable make-w9pagertable w9pagertable-name w9pagertable-dir w9pagertable-pk-col
+    w9pagertable-val-col w9pagertable-pool-pages w9pagertable-sync-mode
+    W9PagerEnv make-w9pagerenv w9pagerenv-base-dir w9pagerenv-pool-pages w9pagerenv-sync-mode w9pagerenv-tables
+    w9-pager-env-new w9-pager-ddl-p w9-pager-table-p w9-pager-exec
+    w9-paged-open w9-paged-put-batch w9-paged-commit w9-paged-checkpoint w9-paged-close
+    ;; 6. SQL Admin commands (BACKUP TO, VACUUM, CHECKPOINT, ANALYZE)
+    w9-validate-dir-path w9-admin-kind w9-exec-admin)
+
+  (import result :as res)
+  (import exp.db.types :as dbt)
+  (import exp.db.store :as st)
+  (import exp.db.storage :as stor)
+  (import exp.db.sql_exec :as se)
+  (import exp.db.sql_compat :as sqlc)
+  (import exp.db.sql_win :as sw)
+  (import exp.db.sql_plan :as sp)
+  (import exp.db.sql_render :as sr)
+  (import exp.db.pager :as pg)
+  (import exp.db.pitr :as pitr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 0. Shared Token & Catalog Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reserved Wave 7/8/9 metadata catalog table name.
+  (def- W9-CAT () -> str "__aliendb_w7_catalog")
+
+  ;; Tokenize SQL into a vector of WTok.
+  (def- lexv ((s str)) -> (vec se/WTok) (apply vec (se/sql-w7-lex s)))
+
+  ;; Safe token fetch (returns dummy empty token when out of bounds).
+  (def- tk ((ts (vec se/WTok)) (i i64)) -> se/WTok
+    (if (and (fx>= i 0) (fx< i (len ts))) (at ts i) (se/make-wtok 0 "" 0 0)))
+
+  ;; Token kind at index i.
+  (def- tkk ((ts (vec se/WTok)) (i i64)) -> i64 (se/wtok-kind (tk ts i)))
+
+  ;; Token text at index i.
+  (def- tkt ((ts (vec se/WTok)) (i i64)) -> str (se/wtok-text (tk ts i)))
+
+  ;; True when token i is an unquoted keyword/operator matching lowercase w.
+  (def- isw ((ts (vec se/WTok)) (i i64) (w str)) -> bool
+    (let ((k (tkk ts i))) (and (or (fx= k 1) (fx= k 5)) (equal (tkt ts i) w))))
+
+  ;; True when token i is a plain or double-quoted identifier.
+  (def- ident-p ((ts (vec se/WTok)) (i i64)) -> bool
+    (let ((k (tkk ts i))) (or (fx= k 1) (fx= k 2))))
+
+  ;; True when token i is at end of statement (or a single trailing semicolon).
+  (def- end-p ((ts (vec se/WTok)) (i i64)) -> bool
+    (or (fx>= i (len ts)) (and (isw ts i ";") (fx= (fx+ i 1) (len ts)))))
+
+  ;; Find an unused integer key >= k in map m.
+  (def- (free-key v) ((m (map i64 v)) (k i64)) -> i64
+    (if (has m k) (free-key m (fx+ k 1)) k))
+
+  ;; Resolve a table case-insensitively in snap, or nil.
+  (def- table-ci ((snap st/DbSnap) (name str)) -> (? st/TableData)
+    (let ((low (string-downcase name)) (m (st/dbsnap-name-to-id snap)))
+      (table-ci-loop snap m (map-keys m) low)))
+
+  ;; Scan table names in snap for case-insensitive match to low.
+  (def- table-ci-loop ((snap st/DbSnap) (m (map str i64)) (ks (list str)) (low str)) -> (? st/TableData)
+    (cond
+      ((null ks) nil)
+      ((equal (string-downcase (car ks)) low) (get (st/dbsnap-tables snap) (get m (car ks))))
+      (t (table-ci-loop snap m (cdr ks) low))))
+
+  ;; Find column index (case-insensitive) in cols, or -1.
+  (def- col-pos-ci ((cols (list dbt/ColDef)) (clow str) (i i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (string-downcase (dbt/coldef-name (car cols))) clow) i)
+      (t (col-pos-ci (cdr cols) clow (fx+ i 1)))))
+
+  ;; Ensure __aliendb_w7_catalog exists in tx.
+  (def- ensure-w9-cat ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((snap (st/dbtxn-staging-snap tx)))
+      (if (has (st/dbsnap-name-to-id snap) (W9-CAT))
+        (res/Ok tx)
+        (st/db-txn-create-table tx
+          (dbt/make-tableschema (free-key (st/dbsnap-tables snap) 1) (W9-CAT) 1 "id"
+            (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "kind" 'str nil "")
+                  (dbt/make-coldef "name" 'str nil "") (dbt/make-coldef "tbl" 'str nil "")
+                  (dbt/make-coldef "spec" 'str nil ""))
+            nil 'local)))))
+
+  ;; Find catalog row PK matching (kind, lowercased name), or -1.
+  (def- find-cat-pk ((rows (list dbt/DbRow)) (kind str) (nlow str)) -> i64
+    (cond
+      ((null rows) -1)
+      ((match (dbt/dbrow-vals (car rows))
+         ((vec _ (dbt/DbText k) (dbt/DbText n) _ _) (and (equal k kind) (equal (string-downcase n) nlow)))
+         (_ nil))
+       (dbt/dbrow-pk (car rows)))
+      (t (find-cat-pk (cdr rows) kind nlow))))
+
+  ;; Upsert one (kind, name, tbl, spec) entry in __aliendb_w7_catalog.
+  (def- cat-upsert ((tx st/DbTxn) (kind str) (name str) (tbl str) (spec str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (ensure-w9-cat tx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx2)
+       (let* ((snap (st/dbtxn-staging-snap tx2))
+              (cid (get (st/dbsnap-name-to-id snap) (W9-CAT)))
+              (rows (st/tabledata-rows (get (st/dbsnap-tables snap) cid)))
+              (old-pk (find-cat-pk (st/db-snap-all-rows snap cid) kind (string-downcase name)))
+              (pk (if (fx>= old-pk 0) old-pk (free-key rows 1))))
+         (st/db-txn-put tx2 cid (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText kind)
+                                                        (dbt/DbText name) (dbt/DbText tbl) (dbt/DbText spec))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Relational Join Engine: Hash Join, Sort-Merge Join & Nested-Loop Join
+  ;; ---------------------------------------------------------------------------
+
+  ;; Supported SQL join types.
+  (data JoinKind (JoinInner) (JoinLeft) (JoinRight))
+
+  ;; Encode a single non-NULL DbVal into a canonical hash key component (type-tagged, collision-free).
+  (def- join-val-key ((v dbt/DbVal)) -> (? str)
+    (match v
+      (dbt/DbNull nil)
+      ((dbt/DbInt n) (cat "I:" (str n)))
+      ((dbt/DbReal r) (cat "R:" (f64->str r)))
+      ((dbt/DbText s) (cat "T:" (str (len s)) ":" s))
+      ((dbt/DbBool b) (if b "B:1" "B:0"))
+      ((dbt/DbBytes s) (cat "X:" (str (len s)) ":" s))))
+
+  ;; Build composite hash key for row over key column indices ks; returns nil if any key column is NULL.
+  (def- row-join-key ((row (vec dbt/DbVal)) (ks (list i64)) (acc (list str))) -> (? str)
+    (if (null ks)
+      (string-join (reverse acc) "\x01")
+      (let ((vk (join-val-key (at row (car ks)))))
+        (if (null vk) nil (row-join-key row (cdr ks) (cons vk acc))))))
+
+  ;; True when row has NULL in any column of ks.
+  (def- row-has-null-key-p ((row (vec dbt/DbVal)) (ks (list i64))) -> bool
+    (cond
+      ((null ks) nil)
+      ((match (at row (car ks)) (dbt/DbNull t) (_ nil)) t)
+      (t (row-has-null-key-p row (cdr ks)))))
+
+  ;; Build a vector of n DbNull values for outer-join padding.
+  (def- null-vec ((n i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx<= n 0) (apply vec acc) (null-vec (fx- n 1) (cons (dbt/DbNull) acc))))
+
+  ;; Concatenate two row vectors (left ++ right) into one output row vector.
+  (def- concat-rows ((l (vec dbt/DbVal)) (r (vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (concat-rows-r r 0 (len r) (concat-rows-l l 0 (len l) nil)))
+
+  ;; Collect elements of l in reverse onto acc.
+  (def- concat-rows-l ((v (vec dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx>= i n) acc (concat-rows-l v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Append elements of r onto acc and materialize final vector.
+  (def- concat-rows-r ((v (vec dbt/DbVal)) (i i64) (n i64) (acc (list dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (fx>= i n) (apply vec (reverse acc)) (concat-rows-r v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Build an affine hash table mapping composite key -> list of rows (skipping rows with NULL join keys).
+  (def- hj-build-loop ((rows (list (vec dbt/DbVal))) (ks (list i64))
+                       (ht (!map str (list (vec dbt/DbVal))))) -> (map str (list (vec dbt/DbVal)))
+    (if (null rows) ht
+      (let* ((r (car rows)) (k (row-join-key r ks nil)))
+        (if (null k)
+          (hj-build-loop (cdr rows) ks ht)
+          (let ((cur (get ht k)))
+            (hj-build-loop (cdr rows) ks (put ht k (if (null cur) (list r) (cons r cur)))))))))
+
+  ;; Emit all pairs (prow, brow) or (brow, prow) for one probe row against matched bucket rows.
+  (def- hj-emit-matches ((prow (vec dbt/DbVal)) (brows (list (vec dbt/DbVal))) (swap bool)
+                         (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null brows) acc
+      (let ((out (if swap (concat-rows (car brows) prow) (concat-rows prow (car brows)))))
+        (hj-emit-matches prow (cdr brows) swap (cons out acc)))))
+
+  ;; Probe hash table ht with prows; emit unmatched outer rows with null-pad when outer is true.
+  (def- hj-probe-loop ((prows (list (vec dbt/DbVal))) (pks (list i64))
+                       (ht (map str (list (vec dbt/DbVal)))) (swap bool) (outer bool)
+                       (null-pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null prows) (reverse acc)
+      (let* ((pr (car prows))
+             (k (row-join-key pr pks nil))
+             (hits (if (null k) nil (get ht k))))
+        (if (null hits)
+          (let ((acc2 (if outer (cons (if swap (concat-rows null-pad pr) (concat-rows pr null-pad)) acc) acc)))
+            (hj-probe-loop (cdr prows) pks ht swap outer null-pad acc2))
+          (hj-probe-loop (cdr prows) pks ht swap outer null-pad
+                         (hj-emit-matches pr (reverse hits) swap acc))))))
+
+  ;; Execute an O(N+M) Hash Join (INNER, LEFT, or RIGHT) with multi-key support and exact SQL NULL semantics.
+  (def w9-hash-join ((kind JoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
+                     (lkeys (list i64)) (rkeys (list i64)) (lwidth i64) (rwidth i64)) -> (list (vec dbt/DbVal))
+    (match kind
+      ((JoinInner)
+       (if (fx<= (len right) (len left))
+         (let ((ht (hj-build-loop right rkeys (map))))
+           (hj-probe-loop left lkeys ht nil nil (null-vec rwidth nil) nil))
+         (let ((ht (hj-build-loop left lkeys (map))))
+           (hj-probe-loop right rkeys ht t nil (null-vec lwidth nil) nil))))
+      ((JoinLeft)
+       (let ((ht (hj-build-loop right rkeys (map))))
+         (hj-probe-loop left lkeys ht nil t (null-vec rwidth nil) nil)))
+      ((JoinRight)
+       (let ((ht (hj-build-loop left lkeys (map))))
+         (hj-probe-loop right rkeys ht t t (null-vec lwidth nil) nil)))))
+
+  ;; Compare two rows lexicographically on their respective join key column lists.
+  (def- cmp-join-keys ((r1 (vec dbt/DbVal)) (k1 (list i64)) (r2 (vec dbt/DbVal)) (k2 (list i64))) -> i64
+    (if (or (null k1) (null k2)) 0
+      (let ((c (dbt/dbval-compare (at r1 (car k1)) (at r2 (car k2)))))
+        (if (fx= c 0) (cmp-join-keys r1 (cdr k1) r2 (cdr k2)) c))))
+
+  ;; Partition rows into (non-null-key-rows . null-key-rows).
+  (def- split-null-keys ((rows (list (vec dbt/DbVal))) (ks (list i64))
+                         (ok (list (vec dbt/DbVal))) (bad (list (vec dbt/DbVal))))
+      -> (pair (list (vec dbt/DbVal)) (list (vec dbt/DbVal)))
+    (if (null rows) (cons (reverse ok) (reverse bad))
+      (let ((r (car rows)))
+        (if (row-has-null-key-p r ks)
+          (split-null-keys (cdr rows) ks ok (cons r bad))
+          (split-null-keys (cdr rows) ks (cons r ok) bad)))))
+
+  ;; Split list xs into two halves (left . right) for merge sort.
+  (def- msort-split ((xs (list (vec dbt/DbVal))) (a (list (vec dbt/DbVal))) (b (list (vec dbt/DbVal))))
+      -> (pair (list (vec dbt/DbVal)) (list (vec dbt/DbVal)))
+    (if (null xs) (cons a b)
+      (msort-split (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two sorted row lists ascending by key indices ks.
+  (def- msort-merge ((a (list (vec dbt/DbVal))) (b (list (vec dbt/DbVal))) (ks (list i64))
+                     (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (cmp-join-keys (car a) ks (car b) ks) 0)
+       (msort-merge (cdr a) b ks (cons (car a) acc)))
+      (t (msort-merge a (cdr b) ks (cons (car b) acc)))))
+
+  ;; O(N log N) merge sort of rows ascending by multi-column key indices ks.
+  (def- msort-rows ((xs (list (vec dbt/DbVal))) (ks (list i64))) -> (list (vec dbt/DbVal))
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (msort-split xs nil nil)))
+        (msort-merge (msort-rows (car sp) ks) (msort-rows (cdr sp) ks) ks nil))))
+
+  ;; Take leading run of rows equal to head row on key indices ks, returning (group . rest).
+  (def- take-eq-group ((head (vec dbt/DbVal)) (xs (list (vec dbt/DbVal))) (ks (list i64))
+                       (acc (list (vec dbt/DbVal))))
+      -> (pair (list (vec dbt/DbVal)) (list (vec dbt/DbVal)))
+    (if (and (not (null xs)) (fx= (cmp-join-keys head ks (car xs) ks) 0))
+      (take-eq-group head (cdr xs) ks (cons (car xs) acc))
+      (cons (reverse acc) xs)))
+
+  ;; Emit cartesian product of left-group x right-group onto acc.
+  (def- emit-group-prod ((lg (list (vec dbt/DbVal))) (rg (list (vec dbt/DbVal)))
+                         (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null lg) acc
+      (emit-group-prod (cdr lg) rg (hj-emit-matches (car lg) rg nil acc))))
+
+  ;; Emit unmatched outer rows padded with null-pad.
+  (def- emit-unmatched ((rows (list (vec dbt/DbVal))) (null-pad (vec dbt/DbVal)) (swap bool)
+                        (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows) acc
+      (let ((out (if swap (concat-rows null-pad (car rows)) (concat-rows (car rows) null-pad))))
+        (emit-unmatched (cdr rows) null-pad swap (cons out acc)))))
+
+  ;; Linear merge pass over two sorted non-NULL row streams, handling duplicate key groups and outer joins.
+  (def- smj-merge-loop ((ls (list (vec dbt/DbVal))) (rs (list (vec dbt/DbVal)))
+                        (lks (list i64)) (rks (list i64)) (kind JoinKind)
+                        (lnull (vec dbt/DbVal)) (rnull (vec dbt/DbVal))
+                        (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (cond
+      ((and (null ls) (null rs)) (reverse acc))
+      ((null ls)
+       (reverse (match kind ((JoinRight) (emit-unmatched rs lnull t acc)) (_ acc))))
+      ((null rs)
+       (reverse (match kind ((JoinLeft) (emit-unmatched ls rnull nil acc)) (_ acc))))
+      (t
+       (let ((c (cmp-join-keys (car ls) lks (car rs) rks)))
+         (cond
+           ((fx= c 0)
+            (let* ((lg (take-eq-group (car ls) (cdr ls) lks (list (car ls))))
+                   (rg (take-eq-group (car rs) (cdr rs) rks (list (car rs))))
+                   (acc2 (emit-group-prod (car lg) (car rg) acc)))
+              (smj-merge-loop (cdr lg) (cdr rg) lks rks kind lnull rnull acc2)))
+           ((fx< c 0)
+            (let ((acc2 (match kind ((JoinLeft) (cons (concat-rows (car ls) rnull) acc)) (_ acc))))
+              (smj-merge-loop (cdr ls) rs lks rks kind lnull rnull acc2)))
+           (t
+            (let ((acc2 (match kind ((JoinRight) (cons (concat-rows lnull (car rs)) acc)) (_ acc))))
+              (smj-merge-loop ls (cdr rs) lks rks kind lnull rnull acc2))))))))
+
+  ;; Execute an O(N log N + M log M) Sort-Merge Join (INNER, LEFT, or RIGHT) with duplicate groups and NULL semantics.
+  (def w9-sort-merge-join ((kind JoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
+                           (lkeys (list i64)) (rkeys (list i64)) (lwidth i64) (rwidth i64)) -> (list (vec dbt/DbVal))
+    (let* ((lp (split-null-keys left lkeys nil nil))
+           (rp (split-null-keys right rkeys nil nil))
+           (ls (msort-rows (car lp) lkeys))
+           (rs (msort-rows (car rp) rkeys))
+           (lnull (null-vec lwidth nil))
+           (rnull (null-vec rwidth nil))
+           (merged (smj-merge-loop ls rs lkeys rkeys kind lnull rnull nil)))
+      (match kind
+        ((JoinLeft) (append merged (reverse (emit-unmatched (cdr lp) rnull nil nil))))
+        ((JoinRight) (append merged (reverse (emit-unmatched (cdr rp) lnull t nil))))
+        ((JoinInner) merged))))
+
+  ;; Probe one outer row against all inner rows for Nested-Loop Join.
+  (def- nlj-inner-loop ((orow (vec dbt/DbVal)) (inners (list (vec dbt/DbVal)))
+                        (oks (list i64)) (iks (list i64)) (swap bool) (matched bool)
+                        (acc (list (vec dbt/DbVal)))) -> (pair bool (list (vec dbt/DbVal)))
+    (if (null inners) (cons matched acc)
+      (let* ((ir (car inners))
+             (eq (and (not (row-has-null-key-p orow oks))
+                      (not (row-has-null-key-p ir iks))
+                      (fx= (cmp-join-keys orow oks ir iks) 0))))
+        (if eq
+          (nlj-inner-loop orow (cdr inners) oks iks swap t
+                          (cons (if swap (concat-rows ir orow) (concat-rows orow ir)) acc))
+          (nlj-inner-loop orow (cdr inners) oks iks swap matched acc)))))
+
+  ;; Outer loop of Nested-Loop Join.
+  (def- nlj-outer-loop ((outers (list (vec dbt/DbVal))) (inners (list (vec dbt/DbVal)))
+                        (oks (list i64)) (iks (list i64)) (swap bool) (outer bool)
+                        (null-pad (vec dbt/DbVal)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null outers) (reverse acc)
+      (let* ((orow (car outers))
+             (res (nlj-inner-loop orow inners oks iks swap nil acc))
+             (acc2 (if (and outer (not (car res)))
+                     (cons (if swap (concat-rows null-pad orow) (concat-rows orow null-pad)) (cdr res))
+                     (cdr res))))
+        (nlj-outer-loop (cdr outers) inners oks iks swap outer null-pad acc2))))
+
+  ;; Reference O(N*M) Nested-Loop Join (INNER, LEFT, or RIGHT) with exact SQL NULL semantics.
+  (def w9-nested-loop-join ((kind JoinKind) (left (list (vec dbt/DbVal))) (right (list (vec dbt/DbVal)))
+                            (lkeys (list i64)) (rkeys (list i64)) (lwidth i64) (rwidth i64)) -> (list (vec dbt/DbVal))
+    (match kind
+      ((JoinInner) (nlj-outer-loop left right lkeys rkeys nil nil (null-vec rwidth nil) nil))
+      ((JoinLeft) (nlj-outer-loop left right lkeys rkeys nil t (null-vec rwidth nil) nil))
+      ((JoinRight) (nlj-outer-loop right left rkeys lkeys t t (null-vec lwidth nil) nil))))
+
+  ;; Resolve a list of column names to column indices in schema cols.
+  (def- resolve-col-idxs ((cols (list dbt/ColDef)) (names (list str)) (acc (list i64))) -> (res/Result (list i64) dbt/DbErr)
+    (if (null names) (res/Ok (reverse acc))
+      (let ((ci (col-pos-ci cols (string-downcase (car names)) 0)))
+        (if (fx< ci 0)
+          (res/Err (dbt/DbErrSql (cat "join: unknown column " (car names))))
+          (resolve-col-idxs cols (cdr names) (cons ci acc))))))
+
+  ;; Extract row value vectors from DbRow list.
+  (def- dbrows->vecs ((rows (list dbt/DbRow)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rows) (reverse acc) (dbrows->vecs (cdr rows) (cons (dbt/dbrow-vals (car rows)) acc))))
+
+  ;; Convert a vector of DbVal into a list of DbVal.
+  (def- vec->list-loop ((v (vec dbt/DbVal)) (i i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx< i 0) acc (vec->list-loop v (fx- i 1) (cons (at v i) acc))))
+
+  ;; Convert list of row vectors into SqlCompatResult rows.
+  (def- vecs->rows ((vs (list (vec dbt/DbVal))) (acc (list (list dbt/DbVal)))) -> (list (list dbt/DbVal))
+    (if (null vs) (reverse acc)
+      (let ((v (car vs))) (vecs->rows (cdr vs) (cons (vec->list-loop v (fx- (len v) 1) nil) acc)))))
+
+  ;; Collect column names from ColDef list.
+  (def- coldef-names ((cols (list dbt/ColDef)) (acc (list str))) -> (list str)
+    (if (null cols) (reverse acc) (coldef-names (cdr cols) (cons (dbt/coldef-name (car cols)) acc))))
+
+  ;; Execute an equi-join over two DbSnap tables using 'hash, 'merge, 'nlj, or 'auto (cost-based).
+  (def w9-exec-join-tables ((snap st/DbSnap) (kind JoinKind) (ltbl str) (rtbl str)
+                            (lcols (list str)) (rcols (list str)) (algo sym))
+      -> (res/Result sqlc/SqlCompatResult dbt/DbErr)
+    (let ((ltd (table-ci snap ltbl)) (rtd (table-ci snap rtbl)))
+      (cond
+        ((null ltd) (res/Err (dbt/DbErrNotFound (cat "table " ltbl))))
+        ((null rtd) (res/Err (dbt/DbErrNotFound (cat "table " rtbl))))
+        ((or (null lcols) (not (fx= (len lcols) (len rcols))))
+         (res/Err (dbt/DbErrSql "join key column lists must be non-empty and equal length")))
+        (t
+         (let* ((lsc (st/tabledata-schema ltd)) (rsc (st/tabledata-schema rtd))
+                (lcoldefs (dbt/tableschema-cols lsc)) (rcoldefs (dbt/tableschema-cols rsc)))
+           (match (resolve-col-idxs lcoldefs lcols nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok lks)
+              (match (resolve-col-idxs rcoldefs rcols nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok rks)
+                 (let* ((lrows (dbrows->vecs (st/db-snap-all-rows snap (dbt/tableschema-id lsc)) nil))
+                        (rrows (dbrows->vecs (st/db-snap-all-rows snap (dbt/tableschema-id rsc)) nil))
+                        (lw (len lcoldefs)) (rw (len rcoldefs))
+                        (eff-algo (if (eq algo 'auto)
+                                    (if (and (fx<= (len lrows) 8) (fx<= (len rrows) 8)) 'nlj 'hash)
+                                    algo))
+                        (out (cond
+                               ((eq eff-algo 'merge) (w9-sort-merge-join kind lrows rrows lks rks lw rw))
+                               ((eq eff-algo 'nlj) (w9-nested-loop-join kind lrows rrows lks rks lw rw))
+                               (t (w9-hash-join kind lrows rrows lks rks lw rw))))
+                        (names (append (coldef-names lcoldefs nil) (coldef-names rcoldefs nil))))
+                   (res/Ok (sqlc/make-sqlcompatresult names (vecs->rows out nil) 0))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Multi-Column Composite B+Tree Indexes (WAL-replicated, leftmost-prefix)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert a 0..15 nibble to lowercase ASCII hex character.
+  (def- hex-digit ((d i64)) -> str
+    (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+
+  ;; Encode non-negative 60-bit integer v into exactly k lowercase hex digits (big-endian).
+  (def- enc-hex-fixed ((v i64) (k i64) (acc (list str))) -> str
+    (if (fx<= k 0) (bytes-concat acc)
+      (enc-hex-fixed (fx/ v 16) (fx- k 1) (cons (hex-digit (fxmod v 16)) acc))))
+
+  ;; Escape \x01 -> \x02\x01 and \x02 -> \x02\x02 in s so \x01 is a clean order-preserving terminator (zero NULs).
+  (def- escape-text ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 1) (escape-text s (fx+ i 1) n (cons "\x02\x01" acc)))
+          ((fx= c 2) (escape-text s (fx+ i 1) n (cons "\x02\x02" acc)))
+          (t (escape-text s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+
+  ;; Order-preserving, NUL-free encoding of one DbVal for composite B+Tree keys.
+  (def- enc-one-cval ((v dbt/DbVal)) -> str
+    (match v
+      (dbt/DbNull "0")
+      ((dbt/DbBool b) (if b "11" "10"))
+      ((dbt/DbInt n)
+       (if (fx< n 0)
+         (cat "20" (enc-hex-fixed (fx+ (fx+ n 1152921504606846975) 1) 15 nil))
+         (cat "21" (enc-hex-fixed n 15 nil))))
+      ((dbt/DbReal r)
+       (let ((scaled (f64->int (f64* r 1000000.0))))
+         (if (fx< scaled 0)
+           (cat "30" (enc-hex-fixed (fx+ (fx+ scaled 1152921504606846975) 1) 15 nil))
+           (cat "31" (enc-hex-fixed scaled 15 nil)))))
+      ((dbt/DbText s) (cat "4" (escape-text s 0 (len s) nil)))
+      ((dbt/DbBytes s) (cat "5" (escape-text s 0 (len s) nil)))))
+
+  ;; Encode a prefix of DbVal column values into an order-preserving composite prefix string.
+  (def w9-encode-cprefix ((vals (list dbt/DbVal))) -> str
+    (enc-cprefix-loop vals nil))
+
+  ;; Fold enc-one-cval over vals separated by \x01.
+  (def- enc-cprefix-loop ((vals (list dbt/DbVal)) (acc (list str))) -> str
+    (if (null vals) (bytes-concat (reverse acc))
+      (enc-cprefix-loop (cdr vals) (cons "\x01" (cons (enc-one-cval (car vals)) acc)))))
+
+  ;; Encode full composite key (vals ++ pk tie-breaker) for B+Tree storage.
+  (def w9-encode-ckey ((vals (list dbt/DbVal)) (pk i64)) -> str
+    (cat (w9-encode-cprefix vals) (enc-one-cval (dbt/DbInt pk))))
+
+  ;; Backing table name for composite index idx-low.
+  (def- cidx-table-name ((idx-low str)) -> str (cat "__aliendb_cidx_" idx-low))
+
+  ;; Schema for WAL-replicated composite index backing table with native ordered B+Tree on ckey.
+  (def- cidx-schema ((tid i64) (idx-low str)) -> dbt/TableSchema
+    (dbt/make-tableschema tid (cidx-table-name idx-low) 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "ckey" 'str nil "")
+            (dbt/make-coldef "row_pk" 'i64 nil ""))
+      (list (dbt/make-indexdef "by_ckey" "ckey" t))
+      'local))
+
+  ;; Parse parenthesized column list (c1, c2 [, c3 ...]) starting at "(" index i; returns (cols . next-idx) or nil.
+  (def- parse-col-list ((ts (vec se/WTok)) (i i64) (acc (list str))) -> (? (pair (list str) i64))
+    (if (not (ident-p ts i)) nil
+      (let ((c (string-downcase (tkt ts i))))
+        (cond
+          ((isw ts (fx+ i 1) ",") (parse-col-list ts (fx+ i 2) (cons c acc)))
+          ((isw ts (fx+ i 1) ")") (cons (reverse (cons c acc)) (fx+ i 2)))
+          (t nil)))))
+
+  ;; True when sql is CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON tbl (c1, c2, ...) with 2+ columns.
+  (def w9-cidx-ddl-p ((sql str)) -> bool
+    (let* ((ts (lexv sql))
+           (uniq (and (isw ts 0 "create") (isw ts 1 "unique") (isw ts 2 "index")))
+           (plain (and (isw ts 0 "create") (isw ts 1 "index"))))
+      (if (not (or uniq plain)) nil
+        (let* ((i0 (if uniq 3 2))
+               (ifne (and (isw ts i0 "if") (isw ts (fx+ i0 1) "not") (isw ts (fx+ i0 2) "exists")))
+               (ni (if ifne (fx+ i0 3) i0)))
+          (if (not (and (ident-p ts ni) (isw ts (fx+ ni 1) "on") (ident-p ts (fx+ ni 2)) (isw ts (fx+ ni 3) "(")))
+            nil
+            (let ((cp (parse-col-list ts (fx+ ni 4) nil)))
+              (and (not (null cp)) (fx>= (len (car cp)) 2) (end-p ts (cdr cp)))))))))
+
+  ;; Extract column values at indices cis from row.
+  (def- row-vals-at ((row dbt/DbRow) (cis (list i64)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null cis) (reverse acc)
+      (row-vals-at row (cdr cis) (cons (at (dbt/dbrow-vals row) (car cis)) acc))))
+
+  ;; True when any value in vs is DbNull.
+  (def- any-null-p ((vs (list dbt/DbVal))) -> bool
+    (cond
+      ((null vs) nil)
+      ((match (car vs) (dbt/DbNull t) (_ nil)) t)
+      (t (any-null-p (cdr vs)))))
+
+  ;; Check UNIQUE constraint for composite prefix pfx excluding row pk.
+  (def- check-cidx-unique ((snap st/DbSnap) (cidx-tid i64) (pfx str) (pk i64)) -> (res/Result bool dbt/DbErr)
+    (let ((hits (st/db-index-range snap cidx-tid "by_ckey" (dbt/DbText pfx) (dbt/DbText (cat pfx "~")) 4)))
+      (if (cidx-other-pk-p hits pk)
+        (res/Err (dbt/DbErrConstraint "UNIQUE composite index violation"))
+        (res/Ok t))))
+
+  ;; True when any composite index row in hits belongs to a PK different from pk.
+  (def- cidx-other-pk-p ((hits (list dbt/DbRow)) (pk i64)) -> bool
+    (cond
+      ((null hits) nil)
+      ((not (fx= (dbt/dbrow-pk (car hits)) pk)) t)
+      (t (cidx-other-pk-p (cdr hits) pk))))
+
+  ;; Insert one source table row into composite index backing table cidx-tid.
+  (def- put-cidx-row ((tx st/DbTxn) (cidx-tid i64) (cis (list i64)) (uniq bool) (row dbt/DbRow))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((pk (dbt/dbrow-pk row))
+           (vals (row-vals-at row cis nil))
+           (pfx (w9-encode-cprefix vals))
+           (ckey (cat pfx (enc-one-cval (dbt/DbInt pk)))))
+      (if (and uniq (not (any-null-p vals)))
+        (match (check-cidx-unique (st/dbtxn-staging-snap tx) cidx-tid pfx pk)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (st/db-txn-put tx cidx-tid (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText ckey) (dbt/DbInt pk))))))
+        (st/db-txn-put tx cidx-tid (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText ckey) (dbt/DbInt pk)))))))
+
+  ;; Bulk-populate composite index backing table from existing source rows.
+  (def- populate-cidx ((tx st/DbTxn) (cidx-tid i64) (cis (list i64)) (uniq bool) (rows (list dbt/DbRow)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null rows) (res/Ok tx)
+      (match (put-cidx-row tx cidx-tid cis uniq (car rows))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (populate-cidx tx2 cidx-tid cis uniq (cdr rows))))))
+
+  ;; Stage CREATE [UNIQUE] INDEX [IF NOT EXISTS] idx ON t (a, b [, c ...]) into WAL-replicated catalog + B+Tree.
+  (def w9-stage-create-cidx ((tx st/DbTxn) (sql str)) -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+    (let* ((ts (lexv sql))
+           (uniq (isw ts 1 "unique"))
+           (i0 (if uniq 3 2))
+           (ifne (and (isw ts i0 "if") (isw ts (fx+ i0 1) "not") (isw ts (fx+ i0 2) "exists")))
+           (ni (if ifne (fx+ i0 3) i0))
+           (iname (string-downcase (tkt ts ni)))
+           (tname (string-downcase (tkt ts (fx+ ni 2))))
+           (cp (parse-col-list ts (fx+ ni 4) nil))
+           (snap (st/dbtxn-staging-snap tx))
+           (td (table-ci snap tname)))
+      (cond
+        ((null cp) (res/Err (dbt/DbErrSql "invalid composite CREATE INDEX syntax")))
+        ((null td) (res/Err (dbt/DbErrNotFound (cat "table " tname))))
+        ((has (st/dbsnap-name-to-id snap) (cidx-table-name iname))
+         (if ifne (res/Ok (cons tx (sqlc/make-sqlcompatresult nil nil 0)))
+           (res/Err (dbt/DbErrSql (cat "index " iname " already exists")))))
+        (t
+         (let* ((sc (st/tabledata-schema td)) (cols (car cp)))
+           (match (resolve-col-idxs (dbt/tableschema-cols sc) cols nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok cis)
+              (let* ((new-tid (free-key (st/dbsnap-tables snap) 1))
+                     (spec (cat (if uniq "U:" "N:") (string-join cols ",")))
+                     (src-rows (st/db-snap-all-rows snap (dbt/tableschema-id sc))))
+                (match (st/db-txn-create-table tx (cidx-schema new-tid iname))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tx2)
+                   (match (populate-cidx tx2 new-tid cis uniq src-rows)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok tx3)
+                      (match (cat-upsert tx3 "cidx" iname (string-downcase (dbt/tableschema-name sc)) spec)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx4) (res/Ok (cons tx4 (sqlc/make-sqlcompatresult nil nil 0)))))))))))))))))
+
+  ;; Take the k newest operations prepended onto ops.
+  (def- take-new-ops ((ops (list st/TxnOp)) (k i64) (acc (list st/TxnOp))) -> (list st/TxnOp)
+    (if (or (null ops) (fx<= k 0)) acc (take-new-ops (cdr ops) (fx- k 1) (cons (car ops) acc))))
+
+  ;; Apply one TxnOp onto all matching composite indexes in cidxs.
+  (def- maintain-cidx-for-op ((tx st/DbTxn) (op st/TxnOp) (cidxs (list sp/CompositeIdxDef)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null cidxs) (res/Ok tx)
+      (let* ((cx (car cidxs)) (snap (st/dbtxn-staging-snap tx))
+             (ctid (get (st/dbsnap-name-to-id snap) (cidx-table-name (sp/compositeidxdef-name cx)))))
+        (if (null ctid)
+          (maintain-cidx-for-op tx op (cdr cidxs))
+          (let ((r (match op
+                     ((st/TxnPut tid _ row)
+                      (let ((td (get (st/dbsnap-tables snap) tid)))
+                        (if (or (null td) (not (equal (string-downcase (dbt/tableschema-name (st/tabledata-schema td)))
+                                                      (sp/compositeidxdef-table cx))))
+                          (res/Ok tx)
+                          (match (resolve-col-idxs (dbt/tableschema-cols (st/tabledata-schema td))
+                                                   (sp/compositeidxdef-cols cx) nil)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok cis) (put-cidx-row tx ctid cis (sp/compositeidxdef-unique cx) row))))))
+                     ((st/TxnDel tid pk)
+                      (let ((td (get (st/dbsnap-tables snap) tid)))
+                        (if (or (null td) (not (equal (string-downcase (dbt/tableschema-name (st/tabledata-schema td)))
+                                                      (sp/compositeidxdef-table cx))))
+                          (res/Ok tx)
+                          (st/db-txn-del tx ctid pk))))
+                     ((st/TxnSchemaReg _) (res/Ok tx)))))
+            (match r
+              ((res/Err e) (res/Err e))
+              ((res/Ok tx2) (maintain-cidx-for-op tx2 op (cdr cidxs)))))))))
+
+  ;; Fold maintain-cidx-for-op over all newly staged operations.
+  (def- maintain-cidx-ops ((tx st/DbTxn) (ops (list st/TxnOp)) (cidxs (list sp/CompositeIdxDef)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ops) (res/Ok tx)
+      (match (maintain-cidx-for-op tx (car ops) cidxs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (maintain-cidx-ops tx2 (cdr ops) cidxs)))))
+
+  ;; Incrementally maintain all composite B+Tree indexes for DML ops staged from before to after (O(1) when none exist).
+  (def w9-maintain-cidxs ((before st/DbTxn) (after st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap after))
+           (cidxs (sp/load-composite-indexes snap)))
+      (if (null cidxs) (res/Ok after)
+        (let* ((n-new (fx- (len (st/dbtxn-ops after)) (len (st/dbtxn-ops before))))
+               (ops (take-new-ops (st/dbtxn-ops after) n-new nil)))
+          (maintain-cidx-ops after ops cidxs)))))
+
+  ;; Fetch full source rows from table tid corresponding to index rows in idx-rows.
+  (def- fetch-rows-from-cidx ((snap st/DbSnap) (src-tid i64) (idx-rows (list dbt/DbRow))
+                              (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (null idx-rows) (reverse acc)
+      (let ((pk (dbt/dbrow-pk (car idx-rows))))
+        (match (st/db-snap-get snap src-tid pk)
+          ((res/Ok r) (fetch-rows-from-cidx snap src-tid (cdr idx-rows) (cons r acc)))
+          ((res/Err _) (fetch-rows-from-cidx snap src-tid (cdr idx-rows) acc))))))
+
+  ;; Find CompositeIdxDef by lowercased index name, or nil.
+  (def- find-cidx ((cidxs (list sp/CompositeIdxDef)) (ilow str)) -> (? sp/CompositeIdxDef)
+    (cond
+      ((null cidxs) nil)
+      ((equal (sp/compositeidxdef-name (car cidxs)) ilow) (car cidxs))
+      (t (find-cidx (cdr cidxs) ilow))))
+
+  ;; Execute a leftmost-prefix equality seek over composite index idx-name.
+  (def w9-cidx-seek ((snap st/DbSnap) (idx-name str) (eq-vals (list dbt/DbVal)))
+      -> (res/Result (list dbt/DbRow) dbt/DbErr)
+    (let* ((ilow (string-downcase idx-name))
+           (cx (find-cidx (sp/load-composite-indexes snap) ilow))
+           (ctid (get (st/dbsnap-name-to-id snap) (cidx-table-name ilow))))
+      (cond
+        ((or (null cx) (null ctid)) (res/Err (dbt/DbErrNotFound (cat "composite index " idx-name))))
+        ((or (null eq-vals) (any-null-p eq-vals)) (res/Ok nil))
+        (t
+         (let ((td (table-ci snap (sp/compositeidxdef-table cx))))
+           (if (null td) (res/Err (dbt/DbErrNotFound (cat "table " (sp/compositeidxdef-table cx))))
+             (let* ((pfx (w9-encode-cprefix eq-vals))
+                    (hits (st/db-index-range snap ctid "by_ckey" (dbt/DbText pfx) (dbt/DbText (cat pfx "~")) -1)))
+               (res/Ok (fetch-rows-from-cidx snap (dbt/tableschema-id (st/tabledata-schema td)) hits nil)))))))))
+
+  ;; Execute a leftmost-prefix equality + trailing range scan over composite index idx-name.
+  (def w9-cidx-range ((snap st/DbSnap) (idx-name str) (eq-vals (list dbt/DbVal))
+                      (lo-val (? dbt/DbVal)) (lo-incl bool)
+                      (hi-val (? dbt/DbVal)) (hi-incl bool)) -> (res/Result (list dbt/DbRow) dbt/DbErr)
+    (let* ((ilow (string-downcase idx-name))
+           (cx (find-cidx (sp/load-composite-indexes snap) ilow))
+           (ctid (get (st/dbsnap-name-to-id snap) (cidx-table-name ilow))))
+      (cond
+        ((or (null cx) (null ctid)) (res/Err (dbt/DbErrNotFound (cat "composite index " idx-name))))
+        ((any-null-p eq-vals) (res/Ok nil))
+        (t
+         (let ((td (table-ci snap (sp/compositeidxdef-table cx))))
+           (if (null td)
+             (res/Err (dbt/DbErrNotFound (cat "table " (sp/compositeidxdef-table cx))))
+             (let* ((pfx (w9-encode-cprefix eq-vals))
+                    (lo-k
+                      (cond
+                        ((null lo-val) (cat pfx "1"))
+                        (lo-incl (cat pfx (enc-one-cval lo-val) "\x01"))
+                        (t (cat pfx (enc-one-cval lo-val) "\x01~"))))
+                    (hi-k
+                      (cond
+                        ((null hi-val) (cat pfx "~"))
+                        (hi-incl (cat pfx (enc-one-cval hi-val) "\x01~"))
+                        (t (cat pfx (enc-one-cval hi-val)))))
+                    (hits (st/db-index-range snap ctid "by_ckey" (dbt/DbText lo-k) (dbt/DbText hi-k) -1)))
+               (res/Ok (fetch-rows-from-cidx snap (dbt/tableschema-id (st/tabledata-schema td)) hits nil)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Materialized Views (CREATE / REFRESH / DROP MATERIALIZED VIEW)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Backing WAL-replicated table name for materialized view vlow.
+  (def- mv-table-name ((vlow str)) -> str (cat "__aliendb_mv_" vlow))
+
+  ;; Return command tag for materialized view DDL, or "".
+  (def w9-matview-ddl-kind ((sql str)) -> str
+    (let ((ts (lexv sql)))
+      (cond
+        ((and (isw ts 0 "create") (isw ts 1 "materialized") (isw ts 2 "view")) "CREATE MATERIALIZED VIEW")
+        ((and (isw ts 0 "refresh") (isw ts 1 "materialized") (isw ts 2 "view")) "REFRESH MATERIALIZED VIEW")
+        ((and (isw ts 0 "drop") (isw ts 1 "materialized") (isw ts 2 "view")) "DROP MATERIALIZED VIEW")
+        (t ""))))
+
+  ;; Trim trailing whitespace and semicolons from SQL text.
+  (def- trim-sql-end ((s str) (n i64)) -> str
+    (if (fx<= n 0) ""
+      (let ((c (byte s (fx- n 1))))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 59))
+          (trim-sql-end s (fx- n 1))
+          (sub s 0 n)))))
+
+  ;; Infer AlienDB storage type for column ci across sample rows (default 'str when all NULL/empty).
+  (def- infer-col-type ((rows (list (list dbt/DbVal))) (ci i64)) -> sym
+    (if (null rows) 'str
+      (let ((v (nth ci (car rows))))
+        (match v
+          (dbt/DbNull (infer-col-type (cdr rows) ci))
+          ((dbt/DbInt _) 'i64)
+          ((dbt/DbReal _) 'f64)
+          ((dbt/DbBool _) 'bool)
+          ((dbt/DbBytes _) 'bytes)
+          ((dbt/DbText _) 'str)))))
+
+  ;; Build ColDef list for materialized view backing table (__mv_pk + query output columns).
+  (def- mv-coldefs ((cols (list str)) (rows (list (list dbt/DbVal))) (ci i64) (acc (list dbt/ColDef)))
+      -> (list dbt/ColDef)
+    (if (null cols) (cons (dbt/make-coldef "__mv_pk" 'i64 nil "") (reverse acc))
+      (mv-coldefs (cdr cols) rows (fx+ ci 1)
+                  (cons (dbt/make-coldef (car cols) (infer-col-type rows ci) t "") acc))))
+
+  ;; Quote column names for SELECT projection inside matview catalog spec.
+  (def- quote-col-list ((cols (list str)) (acc (list str))) -> (res/Result str dbt/DbErr)
+    (if (null cols) (res/Ok (string-join (reverse acc) ", "))
+      (match (sr/sql-quote-ident (car cols))
+        ((res/Err e) (res/Err e))
+        ((res/Ok q) (quote-col-list (cdr cols) (cons q acc))))))
+
+  ;; Insert precomputed result rows into materialized view backing table mv-tid starting at pk.
+  (def- mv-insert-rows ((tx st/DbTxn) (mv-tid i64) (rows (list (list dbt/DbVal))) (pk i64))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null rows) (res/Ok tx)
+      (let ((row (dbt/make-dbrow pk (apply vec (cons (dbt/DbInt pk) (car rows))))))
+        (match (st/db-txn-put tx mv-tid row)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx2) (mv-insert-rows tx2 mv-tid (cdr rows) (fx+ pk 1)))))))
+
+  ;; Delete all existing rows from materialized view backing table mv-tid.
+  (def- mv-clear-rows ((tx st/DbTxn) (mv-tid i64) (rows (list dbt/DbRow))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null rows) (res/Ok tx)
+      (match (st/db-txn-del tx mv-tid (dbt/dbrow-pk (car rows)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx2) (mv-clear-rows tx2 mv-tid (cdr rows))))))
+
+  ;; Stage CREATE MATERIALIZED VIEW [IF NOT EXISTS] v AS SELECT ... in WAL-replicated storage.
+  (def w9-stage-create-matview ((tx st/DbTxn) (sql str))
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+    (let* ((ts (lexv sql))
+           (ifne (and (isw ts 3 "if") (isw ts 4 "not") (isw ts 5 "exists")))
+           (ni (if ifne 6 3))
+           (vname (tkt ts ni)) (vlow (string-downcase vname))
+           (snap (st/dbtxn-staging-snap tx)))
+      (cond
+        ((not (and (ident-p ts ni) (isw ts (fx+ ni 1) "as") (fx< (fx+ ni 2) (len ts))))
+         (res/Err (dbt/DbErrSql "expected CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS SELECT ...")))
+        ((or (se/sql-hidden-table-p vlow) (not (null (table-ci snap vlow))))
+         (res/Err (dbt/DbErrSql (cat "relation " vname " already exists"))))
+        (t
+         (let* ((cid (get (st/dbsnap-name-to-id snap) (W9-CAT)))
+                (exists (and (not (null cid)) (fx>= (find-cat-pk (st/db-snap-all-rows snap cid) "matview" vlow) 0))))
+           (if exists
+             (if ifne (res/Ok (cons tx (sqlc/make-sqlcompatresult nil nil 0)))
+               (res/Err (dbt/DbErrSql (cat "materialized view " vname " already exists"))))
+             (let ((body (trim-sql-end (sub sql (se/wtok-lo (tk ts (fx+ ni 2))) (len sql))
+                                       (fx- (len sql) (se/wtok-lo (tk ts (fx+ ni 2)))))))
+               (match (sw/sql-win-query snap body)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok qr)
+                  (let* ((cols (sqlc/sqlcompatresult-cols qr))
+                         (rows (sqlc/sqlcompatresult-rows qr))
+                         (mv-tbl (mv-table-name vlow))
+                         (old-td (table-ci snap mv-tbl)))
+                    (match (quote-col-list cols nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok qcols)
+                       (let* ((tx-tbl (if (null old-td)
+                                        (let ((ntid (free-key (st/dbsnap-tables snap) 1)))
+                                          (st/db-txn-create-table tx
+                                            (dbt/make-tableschema ntid mv-tbl 1 "__mv_pk"
+                                                                  (mv-coldefs cols rows 0 nil) nil 'local)))
+                                        (let ((otid (dbt/tableschema-id (st/tabledata-schema old-td))))
+                                          (mv-clear-rows tx otid (st/db-snap-all-rows snap otid))))))
+                         (match tx-tbl
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok tx2)
+                            (let ((mv-tid (get (st/dbsnap-name-to-id (st/dbtxn-staging-snap tx2)) mv-tbl)))
+                              (match (mv-insert-rows tx2 mv-tid rows 1)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok tx3)
+                                 (match (cat-upsert tx3 "matview" vlow mv-tbl (cat qcols "\t" body))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok tx4)
+                                    (res/Ok (cons tx4 (sqlc/make-sqlcompatresult nil nil (len rows))))))))))))))))))))))))
+
+  ;; Look up (mv-tbl . query-sql) for materialized view vlow from __aliendb_w7_catalog, or nil.
+  (def- find-matview-spec ((rows (list dbt/DbRow)) (vlow str)) -> (? (pair str str))
+    (if (null rows) nil
+      (let ((hit (match (dbt/dbrow-vals (car rows))
+                   ((vec _ (dbt/DbText k) (dbt/DbText n) (dbt/DbText tbl) (dbt/DbText spc))
+                    (if (and (equal k "matview") (equal (string-downcase n) vlow))
+                      (let ((tp (bytes-find-byte spc 0 9)))
+                        (if (fx< tp 0) nil (cons tbl (sub spc (fx+ tp 1) (len spc)))))
+                      nil))
+                   (_ nil))))
+        (if (not (null hit)) hit (find-matview-spec (cdr rows) vlow)))))
+
+  ;; Stage REFRESH MATERIALIZED VIEW v, recomputing and atomically replacing all rows in one transaction.
+  (def w9-stage-refresh-matview ((tx st/DbTxn) (sql str))
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+    (let* ((ts (lexv sql))
+           (vname (tkt ts 3)) (vlow (string-downcase vname))
+           (snap (st/dbtxn-staging-snap tx)))
+      (if (not (and (ident-p ts 3) (end-p ts 4)))
+        (res/Err (dbt/DbErrSql "expected REFRESH MATERIALIZED VIEW name"))
+        (let* ((cid (get (st/dbsnap-name-to-id snap) (W9-CAT)))
+               (spec (if (null cid) nil (find-matview-spec (st/db-snap-all-rows snap cid) vlow))))
+          (if (null spec)
+            (res/Err (dbt/DbErrNotFound (cat "materialized view " vname)))
+            (let* ((mv-tbl (car spec)) (body (cdr spec))
+                   (mv-tid (get (st/dbsnap-name-to-id snap) mv-tbl)))
+              (if (null mv-tid)
+                (res/Err (dbt/DbErrNotFound (cat "materialized view backing table " mv-tbl)))
+                (match (sw/sql-win-query snap body)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok qr)
+                   (let ((rows (sqlc/sqlcompatresult-rows qr)))
+                     (match (mv-clear-rows tx mv-tid (st/db-snap-all-rows snap mv-tid))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok tx2)
+                        (match (mv-insert-rows tx2 mv-tid rows 1)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx3) (res/Ok (cons tx3 (sqlc/make-sqlcompatresult nil nil (len rows))))))))))))))))))
+
+  ;; Stage DROP MATERIALIZED VIEW [IF EXISTS] v.
+  (def w9-stage-drop-matview ((tx st/DbTxn) (sql str))
+      -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+    (let* ((ts (lexv sql))
+           (ife (and (isw ts 3 "if") (isw ts 4 "exists")))
+           (ni (if ife 5 3))
+           (vname (tkt ts ni)) (vlow (string-downcase vname))
+           (snap (st/dbtxn-staging-snap tx)))
+      (if (not (and (ident-p ts ni) (end-p ts (fx+ ni 1))))
+        (res/Err (dbt/DbErrSql "expected DROP MATERIALIZED VIEW [IF EXISTS] name"))
+        (let* ((cid (get (st/dbsnap-name-to-id snap) (W9-CAT)))
+               (pk (if (null cid) -1 (find-cat-pk (st/db-snap-all-rows snap cid) "matview" vlow))))
+          (cond
+            ((fx< pk 0)
+             (if ife (res/Ok (cons tx (sqlc/make-sqlcompatresult nil nil 0)))
+               (res/Err (dbt/DbErrNotFound (cat "materialized view " vname)))))
+            (t
+             (match (st/db-txn-del tx cid pk)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tx2)
+                (let ((mv-tid (get (st/dbsnap-name-to-id snap) (mv-table-name vlow))))
+                  (if (null mv-tid)
+                    (res/Ok (cons tx2 (sqlc/make-sqlcompatresult nil nil 0)))
+                    (match (mv-clear-rows tx2 mv-tid (st/db-snap-all-rows snap mv-tid))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx3) (res/Ok (cons tx3 (sqlc/make-sqlcompatresult nil nil 0)))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. ANALYZE Statistics Persistence & Unified Pure W9 DDL Hook
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when sql is ANALYZE [table].
+  (def w9-analyze-ddl-p ((sql str)) -> bool
+    (let ((ts (lexv sql)))
+      (and (isw ts 0 "analyze") (or (end-p ts 1) (and (ident-p ts 1) (end-p ts 2))))))
+
+  ;; Collect and persist stats for each table name in names, accumulating summary rows.
+  (def- analyze-tables-loop ((tx st/DbTxn) (names (list str)) (acc (list (list dbt/DbVal))))
+      -> (res/Result (pair st/DbTxn (list (list dbt/DbVal))) dbt/DbErr)
+    (if (null names) (res/Ok (cons tx (reverse acc)))
+      (let ((tn (car names)))
+        (if (se/sql-hidden-table-p tn)
+          (analyze-tables-loop tx (cdr names) acc)
+          (match (sp/collect-table-stats (st/dbtxn-staging-snap tx) tn)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ts)
+             (match (cat-upsert tx "stats" (string-downcase tn) (string-downcase tn) (sp/encode-table-stats ts))
+               ((res/Err e) (res/Err e))
+               ((res/Ok tx2)
+                (analyze-tables-loop tx2 (cdr names)
+                  (cons (list (dbt/DbText tn) (dbt/DbInt (sp/tablestats-row-count ts))
+                              (dbt/DbInt (len (sp/tablestats-col-stats ts)))) acc))))))))))
+
+  ;; Stage ANALYZE [table], persisting row-count + per-column NDV/min/max stats for exp.db.sql_plan.
+  (def w9-stage-analyze ((tx st/DbTxn) (sql str)) -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+    (let* ((ts (lexv sql)) (snap (st/dbtxn-staging-snap tx))
+           (names (if (end-p ts 1) (map-keys (st/dbsnap-name-to-id snap))
+                    (let ((td (table-ci snap (tkt ts 1))))
+                      (if (null td) nil (list (dbt/tableschema-name (st/tabledata-schema td))))))))
+      (if (and (not (end-p ts 1)) (null names))
+        (res/Err (dbt/DbErrNotFound (cat "42P01: table " (tkt ts 1) " does not exist")))
+        (match (analyze-tables-loop tx names nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (res/Ok (cons (car pr) (sqlc/make-sqlcompatresult (list "table_name" "row_count" "columns_analyzed")
+                                                             (cdr pr) 0))))))))
+
+  ;; Command tag for any pure Wave 9 DDL/ANALYZE statement, or "".
+  (def w9-pure-ddl-kind ((sql str)) -> str
+    (let ((mv (w9-matview-ddl-kind sql)))
+      (cond
+        ((not (equal mv "")) mv)
+        ((w9-cidx-ddl-p sql) "CREATE INDEX")
+        ((w9-analyze-ddl-p sql) "ANALYZE")
+        (t ""))))
+
+  ;; Stage any pure Wave 9 DDL/ANALYZE statement in tx.
+  (def w9-stage-pure-ddl ((tx st/DbTxn) (sql str)) -> (res/Result (pair st/DbTxn sqlc/SqlCompatResult) dbt/DbErr)
+    (let ((mv (w9-matview-ddl-kind sql)))
+      (cond
+        ((equal mv "CREATE MATERIALIZED VIEW") (w9-stage-create-matview tx sql))
+        ((equal mv "REFRESH MATERIALIZED VIEW") (w9-stage-refresh-matview tx sql))
+        ((equal mv "DROP MATERIALIZED VIEW") (w9-stage-drop-matview tx sql))
+        ((w9-cidx-ddl-p sql) (w9-stage-create-cidx tx sql))
+        ((w9-analyze-ddl-p sql) (w9-stage-analyze tx sql))
+        (t (res/Err (dbt/DbErrUnsupported "unsupported W9 DDL"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Larger-than-RAM Paged SQL Tables (CREATE TABLE ... USING pager)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Metadata for one pager-backed SQL table stored in a persistent 4 KiB buffer-pool B+Tree directory.
+  (struct W9PagerTable
+    (name str)
+    (dir str)
+    (pk-col str)
+    (val-col str)
+    (pool-pages i64)
+    (sync-mode i64))
+
+  ;; Environment tracking paged SQL tables under a base directory with a bounded buffer-pool budget.
+  (struct W9PagerEnv
+    (base-dir str)
+    (pool-pages i64)
+    (sync-mode i64)
+    (tables (map str W9PagerTable)))
+
+  ;; Create a new pager SQL table environment rooted at base-dir (default pool budget e.g. 4096 pages = 16 MiB).
+  (def w9-pager-env-new ((base-dir str) (pool-pages i64) (sync-mode i64)) -> W9PagerEnv
+    (make-w9pagerenv base-dir (if (fx< pool-pages 8) 8 pool-pages) sync-mode (map)))
+
+  ;; True when tokens contain USING pager.
+  (def- has-using-pager-p ((ts (vec se/WTok)) (i i64)) -> bool
+    (and (fx< (fx+ i 1) (len ts))
+         (or (and (isw ts i "using") (isw ts (fx+ i 1) "pager"))
+             (has-using-pager-p ts (fx+ i 1)))))
+
+  ;; True when sql is CREATE TABLE ... USING pager.
+  (def w9-pager-ddl-p ((sql str)) -> bool
+    (let ((ts (lexv sql)))
+      (and (isw ts 0 "create") (isw ts 1 "table") (has-using-pager-p ts 2))))
+
+  ;; True when table name is registered as a paged table in env.
+  (def w9-pager-table-p ((env W9PagerEnv) (tname str)) -> bool
+    (has (w9pagerenv-tables env) (string-downcase tname)))
+
+  ;; True when identifier contains only safe [a-z0-9_] characters (prevents path traversal).
+  (def- safe-ident-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((c (byte s i)))
+        (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+             (safe-ident-loop s (fx+ i 1) n)))))
+
+  ;; Parse signed integer literal at token i, returning (val . next-idx) or nil.
+  (def- parse-i64-tok ((ts (vec se/WTok)) (i i64)) -> (? (pair i64 i64))
+    (cond
+      ((and (isw ts i "-") (fx= (tkk ts (fx+ i 1)) 4))
+       (cons (fx- 0 (int (tkt ts (fx+ i 1)))) (fx+ i 2)))
+      ((fx= (tkk ts i) 4)
+       (cons (int (tkt ts i)) (fx+ i 1)))
+      (t nil)))
+
+  ;; Open a pager handle for paged table pt.
+  (def w9-paged-open ((pt W9PagerTable)) -> !i64-vec (!fs !fs-ro !try)
+    (pg/pager-open (w9pagertable-dir pt) (w9pagertable-pool-pages pt) (w9pagertable-sync-mode pt)))
+
+  ;; Insert a list of (key . val) pairs into an open pager handle.
+  (def w9-paged-put-batch ((st !i64-vec) (kvs (list (pair i64 i64)))) -> !i64-vec (!fs !fs-ro !try)
+    (if (null kvs) st
+      (let* ((kv (car kvs))
+             ((st2 !i64-vec) (pg/pager-put st (car kv) (cdr kv))))
+        (if (not (fx= (i64-vec-ref st2 (pg/pager-ix-err)) 0)) st2
+          (w9-paged-put-batch st2 (cdr kvs))))))
+
+  ;; Commit an open pager handle.
+  (def w9-paged-commit ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (pg/pager-commit st))
+
+  ;; Checkpoint an open pager handle.
+  (def w9-paged-checkpoint ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (pg/pager-checkpoint st))
+
+  ;; Close an open pager handle (returns 0 on success).
+  (def w9-paged-close ((st !i64-vec)) -> i64 (!fs !fs-ro !try)
+    (pg/pager-close st))
+
+  ;; Parse column names (pk-col . val-col) from CREATE TABLE t (pk ..., val ...) USING pager.
+  (def- parse-pager-cols ((ts (vec se/WTok)) (op i64)) -> (? (pair str str))
+    (if (not (and (isw ts op "(") (ident-p ts (fx+ op 1)))) nil
+      (let* ((pkc (string-downcase (tkt ts (fx+ op 1))))
+             (cm (find-tok ts (fx+ op 2) ",")))
+        (if (or (fx< cm 0) (not (ident-p ts (fx+ cm 1)))) (cons pkc "val")
+          (cons pkc (string-downcase (tkt ts (fx+ cm 1))))))))
+
+  ;; Find first token equal to w from index i, or -1.
+  (def- find-tok ((ts (vec se/WTok)) (i i64) (w str)) -> i64
+    (cond
+      ((fx>= i (len ts)) -1)
+      ((isw ts i w) i)
+      (t (find-tok ts (fx+ i 1) w))))
+
+  ;; Execute CREATE TABLE [IF NOT EXISTS] t (id INT PRIMARY KEY, val INT) USING pager.
+  (def- pager-exec-create ((env W9PagerEnv) (ts (vec se/WTok)))
+      -> (res/Result (pair W9PagerEnv sqlc/SqlCompatResult) dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((ifne (and (isw ts 2 "if") (isw ts 3 "not") (isw ts 4 "exists")))
+           (ni (if ifne 5 2))
+           (tname (string-downcase (tkt ts ni))))
+      (cond
+        ((not (and (ident-p ts ni) (safe-ident-loop tname 0 (len tname))))
+         (res/Err (dbt/DbErrSql (cat "22023: invalid paged table name: " tname))))
+        ((has (w9pagerenv-tables env) tname)
+         (if ifne (res/Ok (cons env (sqlc/make-sqlcompatresult nil nil 0)))
+           (res/Err (dbt/DbErrSql (cat "table " tname " already exists")))))
+        (t
+         (let ((cp (parse-pager-cols ts (fx+ ni 1))))
+           (if (null cp)
+             (res/Err (dbt/DbErrSql "CREATE TABLE USING pager requires (pk_col INTEGER PRIMARY KEY, val_col INTEGER)"))
+             (let* ((dir (cat (w9pagerenv-base-dir env) "/" tname))
+                    (pt (make-w9pagertable tname dir (car cp) (cdr cp) (w9pagerenv-pool-pages env) (w9pagerenv-sync-mode env)))
+                    ((st0 !i64-vec) (pg/pager-open dir (w9pagertable-pool-pages pt) (w9pagertable-sync-mode pt)))
+                    (err0 (i64-vec-ref st0 (pg/pager-ix-err)))
+                    ((st1 !i64-vec) (if (fx= err0 0) (pg/pager-commit st0) st0))
+                    (err1 (i64-vec-ref st1 (pg/pager-ix-err)))
+                    (_ (pg/pager-close st1)))
+               (if (not (fx= err1 0))
+                 (res/Err (dbt/DbErrIo (cat "pager open/init failed: err=" (str err1))))
+                 (let ((env2 (make-w9pagerenv (w9pagerenv-base-dir env) (w9pagerenv-pool-pages env)
+                                              (w9pagerenv-sync-mode env) (put (w9pagerenv-tables env) tname pt))))
+                   (res/Ok (cons env2 (sqlc/make-sqlcompatresult nil nil 0))))))))))))
+
+  ;; Parse VALUES (k1, v1), (k2, v2), ... starting at token i into (list (pair i64 i64)).
+  (def- parse-kv-tuples ((ts (vec se/WTok)) (i i64) (acc (list (pair i64 i64))))
+      -> (res/Result (list (pair i64 i64)) dbt/DbErr)
+    (if (not (isw ts i "("))
+      (res/Err (dbt/DbErrSql "expected (pk, val) tuple in paged INSERT"))
+      (let ((kp (parse-i64-tok ts (fx+ i 1))))
+        (if (or (null kp) (not (isw ts (cdr kp) ",")))
+          (res/Err (dbt/DbErrSql "expected integer pk and comma in paged INSERT"))
+          (let ((vp (parse-i64-tok ts (fx+ (cdr kp) 1))))
+            (if (or (null vp) (not (isw ts (cdr vp) ")")))
+              (res/Err (dbt/DbErrSql "expected integer val and ')' in paged INSERT"))
+              (let ((nxt (fx+ (cdr vp) 1))
+                    (acc2 (cons (cons (car kp) (car vp)) acc)))
+                (if (isw ts nxt ",")
+                  (parse-kv-tuples ts (fx+ nxt 1) acc2)
+                  (res/Ok (reverse acc2))))))))))
+
+  ;; Execute INSERT INTO t VALUES (k, v), ... directly into pager B+Tree (safely closes handle).
+  (def- pager-exec-insert ((env W9PagerEnv) (pt W9PagerTable) (ts (vec se/WTok)))
+      -> (res/Result (pair W9PagerEnv sqlc/SqlCompatResult) dbt/DbErr) (!fs !fs-ro !try)
+    (let ((vi (find-tok ts 3 "values")))
+      (if (fx< vi 0)
+        (res/Err (dbt/DbErrSql "paged INSERT requires VALUES"))
+        (match (parse-kv-tuples ts (fx+ vi 1) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok kvs)
+           (let* (((st0 !i64-vec) (pg/pager-open (w9pagertable-dir pt) (w9pagertable-pool-pages pt) (w9pagertable-sync-mode pt)))
+                  (err0 (i64-vec-ref st0 (pg/pager-ix-err)))
+                  ((st1 !i64-vec) (if (fx= err0 0) (w9-paged-put-batch st0 kvs) st0))
+                  (err1 (i64-vec-ref st1 (pg/pager-ix-err)))
+                  ((st2 !i64-vec) (if (fx= err1 0) (pg/pager-commit st1) st1))
+                  (err2 (i64-vec-ref st2 (pg/pager-ix-err)))
+                  (_ (pg/pager-close st2)))
+             (if (not (fx= err2 0))
+               (res/Err (dbt/DbErrIo (cat "paged INSERT failed: err=" (str err2))))
+               (res/Ok (cons env (sqlc/make-sqlcompatresult nil nil (len kvs)))))))))))
+
+  ;; Execute UPDATE t SET val = v WHERE id = k directly on pager B+Tree (safely closes handle).
+  (def- pager-exec-update ((env W9PagerEnv) (pt W9PagerTable) (ts (vec se/WTok)))
+      -> (res/Result (pair W9PagerEnv sqlc/SqlCompatResult) dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((si (find-tok ts 2 "set")) (wi (find-tok ts 2 "where"))
+           (vp (if (and (fx>= si 0) (isw ts (fx+ si 2) "=")) (parse-i64-tok ts (fx+ si 3)) nil))
+           (kp (if (and (fx>= wi 0) (isw ts (fx+ wi 2) "=")) (parse-i64-tok ts (fx+ wi 3)) nil)))
+      (if (or (null vp) (null kp))
+        (res/Err (dbt/DbErrSql "paged UPDATE requires SET col = int WHERE pk = int"))
+        (let* (((st0 !i64-vec) (pg/pager-open (w9pagertable-dir pt) (w9pagertable-pool-pages pt) (w9pagertable-sync-mode pt)))
+               ((st1 !i64-vec) (pg/pager-get st0 (car kp)))
+               (found (fx= (i64-vec-ref st1 (pg/pager-ix-found)) 1))
+               ((st2 !i64-vec) (if found (pg/pager-commit (pg/pager-put st1 (car kp) (car vp))) st1))
+               (err (i64-vec-ref st2 (pg/pager-ix-err)))
+               (_ (pg/pager-close st2)))
+          (if (not (fx= err 0))
+            (res/Err (dbt/DbErrIo (cat "paged UPDATE failed: err=" (str err))))
+            (res/Ok (cons env (sqlc/make-sqlcompatresult nil nil (if found 1 0)))))))))
+
+  ;; Execute DELETE FROM t WHERE id = k directly on pager B+Tree (safely closes handle).
+  (def- pager-exec-delete ((env W9PagerEnv) (pt W9PagerTable) (ts (vec se/WTok)))
+      -> (res/Result (pair W9PagerEnv sqlc/SqlCompatResult) dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((wi (find-tok ts 3 "where"))
+           (kp (if (and (fx>= wi 0) (isw ts (fx+ wi 2) "=")) (parse-i64-tok ts (fx+ wi 3)) nil)))
+      (if (null kp)
+        (res/Err (dbt/DbErrSql "paged DELETE requires WHERE pk = int"))
+        (let* (((st0 !i64-vec) (pg/pager-open (w9pagertable-dir pt) (w9pagertable-pool-pages pt) (w9pagertable-sync-mode pt)))
+               ((st1 !i64-vec) (pg/pager-get st0 (car kp)))
+               (found (fx= (i64-vec-ref st1 (pg/pager-ix-found)) 1))
+               ((st2 !i64-vec) (if found (pg/pager-commit (pg/pager-del st1 (car kp))) st1))
+               (err (i64-vec-ref st2 (pg/pager-ix-err)))
+               (_ (pg/pager-close st2)))
+          (if (not (fx= err 0))
+            (res/Err (dbt/DbErrIo (cat "paged DELETE failed: err=" (str err))))
+            (res/Ok (cons env (sqlc/make-sqlcompatresult nil nil (if found 1 0)))))))))
+
+  ;; Inner loop summing n scanned entries from st, then continuing to the next 1024-row chunk or closing st.
+  (def- pager-agg-inner ((st !i64-vec) (i i64) (n i64) (hi i64) (cnt i64) (sum i64))
+      -> (tuple i64 i64 i64) (!fs !fs-ro !try)
+    (if (fx< i n)
+      (let ((v (i64-vec-ref st (pg/pager-ix-scan-val i))))
+        (pager-agg-inner st (fx+ i 1) n hi (fx+ cnt 1) (fx+ sum v)))
+      (let ((last-k (i64-vec-ref st (pg/pager-ix-scan-key (fx- n 1)))))
+        (if (or (fx< n 1024) (fx>= last-k hi))
+          (let ((_ (pg/pager-close st))) (vec 0 cnt sum))
+          (pager-stream-agg-close st (fx+ last-k 1) hi cnt sum)))))
+
+  ;; Stream over [lo, hi] in 1024-row chunks computing (err, count, sum) and closing st before returning.
+  (def- pager-stream-agg-close ((st !i64-vec) (lo i64) (hi i64) (cnt i64) (sum i64))
+      -> (tuple i64 i64 i64) (!fs !fs-ro !try)
+    (let* (((st1 !i64-vec) (pg/pager-scan-range st lo hi 1024))
+           (n (i64-vec-ref st1 (pg/pager-ix-scan-n)))
+           (err (i64-vec-ref st1 (pg/pager-ix-err))))
+      (if (or (not (fx= err 0)) (fx<= n 0))
+        (let ((_ (pg/pager-close st1))) (vec err cnt sum))
+        (pager-agg-inner st1 0 n hi cnt sum))))
+
+  ;; Inner loop collecting n scanned (key, val) rows from st, then continuing to next chunk or closing st.
+  (def- pager-range-inner ((st !i64-vec) (i i64) (n i64) (lim i64) (hi i64) (rem i64)
+                           (acc (list (list dbt/DbVal)))) -> (tuple i64 (list (list dbt/DbVal))) (!fs !fs-ro !try)
+    (if (fx< i n)
+      (let ((k (i64-vec-ref st (pg/pager-ix-scan-key i)))
+            (v (i64-vec-ref st (pg/pager-ix-scan-val i))))
+        (pager-range-inner st (fx+ i 1) n lim hi rem (cons (list (dbt/DbInt k) (dbt/DbInt v)) acc)))
+      (let ((last-k (i64-vec-ref st (pg/pager-ix-scan-key (fx- n 1)))))
+        (if (or (fx< n lim) (fx>= last-k hi))
+          (let ((_ (pg/pager-close st))) (vec 0 (reverse acc)))
+          (pager-stream-range-close st (fx+ last-k 1) hi (fx- rem n) acc)))))
+
+  ;; Stream range scan [lo, hi] up to rem rows into result rows and close st before returning.
+  (def- pager-stream-range-close ((st !i64-vec) (lo i64) (hi i64) (rem i64) (acc (list (list dbt/DbVal))))
+      -> (tuple i64 (list (list dbt/DbVal))) (!fs !fs-ro !try)
+    (if (fx<= rem 0)
+      (let ((_ (pg/pager-close st))) (vec 0 (reverse acc)))
+      (let* ((lim (if (fx< rem 1024) rem 1024))
+             ((st1 !i64-vec) (pg/pager-scan-range st lo hi lim))
+             (n (i64-vec-ref st1 (pg/pager-ix-scan-n)))
+             (err (i64-vec-ref st1 (pg/pager-ix-err))))
+        (if (or (not (fx= err 0)) (fx<= n 0))
+          (let ((_ (pg/pager-close st1))) (vec err (reverse acc)))
+          (pager-range-inner st1 0 n lim hi rem acc)))))
+
+  ;; Execute SELECT (PK point, BETWEEN range, COUNT(*), SUM(val)) directly over pager B+Tree.
+  (def- pager-exec-select ((env W9PagerEnv) (pt W9PagerTable) (ts (vec se/WTok))) -> (res/Result (pair W9PagerEnv sqlc/SqlCompatResult) dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((wi (find-tok ts 1 "where"))
+           (is-cnt (isw ts 1 "count"))
+           (is-sum (isw ts 1 "sum"))
+           (has-sum2 (and is-cnt (fx>= (find-tok ts 2 "sum") 0)))
+           ((st0 !i64-vec) (pg/pager-open (w9pagertable-dir pt) (w9pagertable-pool-pages pt) (w9pagertable-sync-mode pt)))
+           (err0 (i64-vec-ref st0 (pg/pager-ix-err))))
+      (cond
+        ((not (fx= err0 0))
+         (let ((_ (pg/pager-close st0))) (res/Err (dbt/DbErrIo (cat "pager open failed: err=" (str err0))))))
+        ;; Unfiltered COUNT(*) only: O(1) directly from pager header register!
+        ((and is-cnt (not has-sum2) (fx< wi 0))
+         (let* ((cnt (i64-vec-ref st0 (pg/pager-ix-rows)))
+                (_ (pg/pager-close st0)))
+           (res/Ok (cons env (sqlc/make-sqlcompatresult (list "count") (list (list (dbt/DbInt cnt))) 0)))))
+        ;; COUNT(*) / SUM(val) / COUNT(*), SUM(val) with optional BETWEEN range
+        ((or is-cnt is-sum)
+         (let* ((has-btw (and (fx>= wi 0) (isw ts (fx+ wi 2) "between")))
+                (lo-p (if has-btw (parse-i64-tok ts (fx+ wi 3)) nil))
+                (hi-p (if (and (not (null lo-p)) (isw ts (cdr lo-p) "and")) (parse-i64-tok ts (fx+ (cdr lo-p) 1)) nil))
+                (lo (if (null lo-p) -1152921504606846975 (car lo-p)))
+                (hi (if (null hi-p) 1152921504606846974 (car hi-p)))
+                (out (pager-stream-agg-close st0 lo hi 0 0))
+                (err (at out 0)))
+           (cond
+             ((not (fx= err 0))
+              (res/Err (dbt/DbErrIo (cat "paged aggregate failed: err=" (str err)))))
+             (has-sum2 (res/Ok (cons env (sqlc/make-sqlcompatresult (list "count" "sum")
+                                           (list (list (dbt/DbInt (at out 1)) (dbt/DbInt (at out 2)))) 0))))
+             (is-cnt (res/Ok (cons env (sqlc/make-sqlcompatresult (list "count")
+                                         (list (list (dbt/DbInt (at out 1)))) 0))))
+             (t (res/Ok (cons env (sqlc/make-sqlcompatresult (list "sum")
+                                    (list (list (if (fx= (at out 1) 0) (dbt/DbNull) (dbt/DbInt (at out 2))))) 0)))))))
+        ;; PK equality: WHERE id = k
+        ((and (fx>= wi 0) (isw ts (fx+ wi 2) "="))
+         (let ((kp (parse-i64-tok ts (fx+ wi 3))))
+           (if (null kp)
+             (let ((_ (pg/pager-close st0))) (res/Err (dbt/DbErrSql "expected integer PK in WHERE")))
+             (let* (((st1 !i64-vec) (pg/pager-get st0 (car kp)))
+                    (found (fx= (i64-vec-ref st1 (pg/pager-ix-found)) 1))
+                    (v (i64-vec-ref st1 (pg/pager-ix-val)))
+                    (_ (pg/pager-close st1))
+                    (rows (if found (list (list (dbt/DbInt (car kp)) (dbt/DbInt v))) nil)))
+               (res/Ok (cons env (sqlc/make-sqlcompatresult (list (w9pagertable-pk-col pt) (w9pagertable-val-col pt)) rows 0)))))))
+        ;; Range scan: WHERE id BETWEEN lo AND hi [LIMIT n]
+        ((and (fx>= wi 0) (isw ts (fx+ wi 2) "between"))
+         (let* ((lo-p (parse-i64-tok ts (fx+ wi 3)))
+                (hi-p (if (and (not (null lo-p)) (isw ts (cdr lo-p) "and")) (parse-i64-tok ts (fx+ (cdr lo-p) 1)) nil))
+                (li (find-tok ts (fx+ wi 3) "limit"))
+                (lim-p (if (fx>= li 0) (parse-i64-tok ts (fx+ li 1)) nil))
+                (lim (if (null lim-p) 100000 (car lim-p))))
+           (if (or (null lo-p) (null hi-p))
+             (let ((_ (pg/pager-close st0))) (res/Err (dbt/DbErrSql "invalid BETWEEN bounds in paged SELECT")))
+             (let ((pr (pager-stream-range-close st0 (car lo-p) (car hi-p) lim nil)))
+               (if (not (fx= (at pr 0) 0))
+                 (res/Err (dbt/DbErrIo (cat "paged range scan failed: err=" (str (at pr 0)))))
+                 (res/Ok (cons env (sqlc/make-sqlcompatresult
+                                     (list (w9pagertable-pk-col pt) (w9pagertable-val-col pt)) (at pr 1) 0))))))))
+        ;; Full bounded scan (with optional LIMIT)
+        (t
+         (let* ((li (find-tok ts 1 "limit"))
+                (lim-p (if (fx>= li 0) (parse-i64-tok ts (fx+ li 1)) nil))
+                (lim (if (null lim-p) 100000 (car lim-p)))
+                (pr (pager-stream-range-close st0 -1152921504606846975 1152921504606846974 lim nil)))
+           (if (not (fx= (at pr 0) 0))
+             (res/Err (dbt/DbErrIo (cat "paged full scan failed: err=" (str (at pr 0)))))
+             (res/Ok (cons env (sqlc/make-sqlcompatresult
+                                 (list (w9pagertable-pk-col pt) (w9pagertable-val-col pt)) (at pr 1) 0)))))))))
+
+  ;; Find target table name for paged DML/SELECT statement.
+  (def- pager-stmt-table ((ts (vec se/WTok))) -> str
+    (cond
+      ((and (isw ts 0 "insert") (isw ts 1 "into")) (string-downcase (tkt ts 2)))
+      ((isw ts 0 "update") (string-downcase (tkt ts 1)))
+      ((and (isw ts 0 "delete") (isw ts 1 "from")) (string-downcase (tkt ts 2)))
+      ((isw ts 0 "select")
+       (let ((fi (find-tok ts 1 "from"))) (if (fx>= fi 0) (string-downcase (tkt ts (fx+ fi 1))) "")))
+      (t "")))
+
+  ;; Execute CREATE TABLE ... USING pager or DML/SELECT against a registered paged SQL table.
+  (def w9-pager-exec ((env W9PagerEnv) (sql str)) -> (res/Result (pair W9PagerEnv sqlc/SqlCompatResult) dbt/DbErr) (!fs !fs-ro !try)
+    (let ((ts (lexv sql)))
+      (if (w9-pager-ddl-p sql)
+        (pager-exec-create env ts)
+        (let* ((tn (pager-stmt-table ts))
+               (pt (get (w9pagerenv-tables env) tn)))
+          (cond
+            ((null pt)
+             (res/Err (dbt/DbErrNotFound (cat "paged table " tn " not registered"))))
+            ((isw ts 0 "insert") (pager-exec-insert env pt ts))
+            ((isw ts 0 "update") (pager-exec-update env pt ts))
+            ((isw ts 0 "delete") (pager-exec-delete env pt ts))
+            ((isw ts 0 "select") (pager-exec-select env pt ts))
+            (t (res/Err (dbt/DbErrUnsupported "unsupported statement on paged table"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. SQL Admin & Lifecycle Commands Wired to exp.db.pitr
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when path has any control char (< 32) or NUL.
+  (def- bad-path-char-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx< (byte s i) 32) t)
+      (t (bad-path-char-p s (fx+ i 1) n))))
+
+  ;; True when any "/"-separated segment of s is ".." (path traversal).
+  (def- has-dotdot-seg-p ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n) nil
+      (let* ((sl (bytes-find-byte s pos 47))
+             (end (if (fx< sl 0) n sl))
+             (seg (sub s pos end)))
+        (or (equal seg "..") (and (fx>= sl 0) (has-dotdot-seg-p s (fx+ sl 1) n))))))
+
+  ;; Validate a filesystem path for BACKUP TO, rejecting empty paths, control chars, and ".." traversal with SQLSTATE 22023.
+  (def w9-validate-dir-path ((path str)) -> (res/Result str dbt/DbErr)
+    (let ((n (len path)))
+      (cond
+        ((fx= n 0) (res/Err (dbt/DbErrSql "22023: invalid backup path: path must not be empty")))
+        ((bad-path-char-p path 0 n) (res/Err (dbt/DbErrSql "22023: invalid backup path: control characters rejected")))
+        ((has-dotdot-seg-p path 0 n) (res/Err (dbt/DbErrSql "22023: invalid backup path: path traversal '..' rejected")))
+        (t (res/Ok path)))))
+
+  ;; Command tag for SQL admin statements ("BACKUP", "VACUUM", "CHECKPOINT", "ANALYZE"), or "".
+  (def w9-admin-kind ((sql str)) -> str
+    (let ((ts (lexv sql)))
+      (cond
+        ((and (isw ts 0 "backup") (isw ts 1 "to")) "BACKUP")
+        ((isw ts 0 "vacuum") "VACUUM")
+        ((isw ts 0 "checkpoint") "CHECKPOINT")
+        ((isw ts 0 "analyze") "ANALYZE")
+        (t ""))))
+
+  ;; Execute BACKUP TO '<dir>', VACUUM [t], CHECKPOINT, or ANALYZE [t] wired to exp.db.pitr.
+  (def w9-exec-admin ((snap st/DbSnap) (ddb (? stor/DiskDb)) (sql str)) -> (res/Result sqlc/SqlCompatResult dbt/DbErr) (!fs !fs-ro !try !io)
+    (let ((ts (lexv sql)))
+      (cond
+        ;; BACKUP TO '<dir>'
+        ((and (isw ts 0 "backup") (isw ts 1 "to"))
+         (if (not (and (fx= (tkk ts 2) 3) (end-p ts 3)))
+           (res/Err (dbt/DbErrSql "42601: expected BACKUP TO '<dir>'"))
+           (match (w9-validate-dir-path (tkt ts 2))
+             ((res/Err e) (res/Err e))
+             ((res/Ok dir)
+              (let ((now-ts (fx/ (sys-time-ns) 1000000)))
+                (match (pitr/pitr-backup-snap snap 1 dir now-ts)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok man)
+                   (res/Ok (sqlc/make-sqlcompatresult
+                             (list "backup_dir" "lsn" "tx_id" "snap_bytes")
+                             (list (list (dbt/DbText dir)
+                                         (dbt/DbInt (pitr/pitrmanifest-base-lsn man))
+                                         (dbt/DbInt (pitr/pitrmanifest-base-tx-id man))
+                                         (dbt/DbInt (pitr/pitrmanifest-snap-byte-len man))))
+                             0)))))))))
+        ;; VACUUM [t]
+        ((isw ts 0 "vacuum")
+         (let ((bad-tbl (and (not (end-p ts 1))
+                             (or (not (and (ident-p ts 1) (end-p ts 2)))
+                                 (null (table-ci snap (tkt ts 1)))))))
+           (cond
+             (bad-tbl
+              (res/Err (dbt/DbErrNotFound (cat "42P01: table " (tkt ts 1) " does not exist"))))
+             ((null ddb)
+              (res/Ok (sqlc/make-sqlcompatresult (list "status" "wal_bytes_reclaimed")
+                                                 (list (list (dbt/DbText "ok") (dbt/DbInt 0))) 0)))
+             (t
+              (match (pitr/pitr-vacuum-wal ddb)
+                ((res/Err e) (res/Err e))
+                ((res/Ok vout)
+                 (let ((rep (pitr/walvacuumout-report vout)))
+                   (res/Ok (sqlc/make-sqlcompatresult (list "status" "wal_bytes_reclaimed")
+                                                      (list (list (dbt/DbText "ok")
+                                                                  (dbt/DbInt (pitr/vacuumreport-bytes-reclaimed rep))))
+                                                      0)))))))))
+        ;; CHECKPOINT
+        ((and (isw ts 0 "checkpoint") (end-p ts 1))
+         (if (null ddb)
+           (res/Ok (sqlc/make-sqlcompatresult (list "status" "lsn")
+                                              (list (list (dbt/DbText "ok") (dbt/DbInt (st/dbsnap-lsn snap)))) 0))
+           (match (pitr/pitr-vacuum-wal ddb)
+             ((res/Err e) (res/Err e))
+             ((res/Ok vout)
+              (let ((lsn (st/dbsnap-lsn (stor/diskdb-snap (pitr/walvacuumout-db vout)))))
+                (res/Ok (sqlc/make-sqlcompatresult (list "status" "lsn")
+                                                   (list (list (dbt/DbText "ok") (dbt/DbInt lsn)))
+                                                   0)))))))
+        ;; ANALYZE [t] (stat summary without mutating snap; use w9-stage-analyze to persist in catalog)
+        ((w9-analyze-ddl-p sql)
+         (let ((tx (st/db-txn-begin snap 0 0)))
+           (match (w9-stage-analyze tx sql)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr) (res/Ok (cdr pr))))))
+        (t (res/Err (dbt/DbErrSql "42601: unsupported SQL admin command")))))))
