@@ -61,7 +61,13 @@
          (run-driver-ok st-bin "xa-os-s-emit-bounded-probe" (cat "(\"" arch "\" 1 " qelf ")"))
          (run-elf-expect elf runner (cat arch " bounded index last word") 42)
          (run-driver-ok st-bin "xa-os-s-emit-bounded-probe" (cat "(\"" arch "\" 2 " qelf ")"))
-         (run-elf-expect elf runner (cat arch " bounded index past end trap") 99))))
+         (run-elf-expect elf runner (cat arch " bounded index past end trap") 99)
+         (run-driver-ok st-bin "xa-os-s-emit-p1c-probe" (cat "(\"" arch "\" 16 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " versioned loop, eager returns, ctz, read-modify-write") 42)
+         (run-driver-ok st-bin "xa-os-s-emit-p1c-probe" (cat "(\"" arch "\" -8 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " versioned loop with a negative length") 40)
+         (run-driver-ok st-bin "xa-os-s-emit-p1c-probe" (cat "(\"" arch "\" -9223372036854775808 " qelf ")"))
+         (run-elf-expect elf runner (cat arch " versioned loop slow copy keeps its guard (trap)") 99))))
 
 ;; Build combined compiler+test driver, run static S1 checks, and run native x86-64 + AArch64 suites.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)

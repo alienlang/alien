@@ -1175,7 +1175,7 @@ function xaObjElfEmit(bundle) {
   const shdrRev = (() => {
     const __th_1 = null;
     const __th_2 = xaObjElfPushShdr(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, __th_1);
-    const __th_3 = xaObjElfPushShdr(1n, 1n, 6n, 0n, textOff, textSz, 0n, 0n, 16n, 0n, __th_2);
+    const __th_3 = xaObjElfPushShdr(1n, 1n, 6n, 0n, textOff, textSz, 0n, 0n, 32n, 0n, __th_2);
     const __th_4 = xaObjElfPushShdr(7n, 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_3);
     const __th_5 = xaObjElfPushShdr(13n, 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_4);
     const __th_6 = xaObjElfPushShdr(18n, 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_5);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 67 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 68 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1851,6 +1851,16 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
                         )
                         return xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, nst, fn_name, meta_ngc, is_jtbl, jinfo, next_tail_k, l2b, rt_tbls, code_lbls, ce2, ins, cur_vk, cur_aux, cur_nfx, nlrip, need_ubnd, jspan_map)
 
+# True when register r still holds a same-block `lea-rip` of a jump table (an `xjtbl_` label).
+# local
+def xav_amir_jtbl_lrip_p(lrip: list[Any], r: int) -> bool:
+    ent = xav_amir_lrip_ent(lrip, r)
+    return (
+        (xav_amir_user_ns_p(nth(1, ent), "xjtbl_") if stringp(nth(1, ent)) else None)
+        if pairp(ent)
+        else None
+    )
+
 # Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 # still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
 # transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
@@ -1866,6 +1876,11 @@ def xav_amir_pre_step_err(ins: list[Any], op: int, st: XaiAmirSt, imap: XaiInstV
                 return (fn_name + "@" + str(idx) + ": jump-table load " + tlbl + " missing jump-table metadata")
         else:
             return ""
+    elif (al_num_eq(op, 187) and
+        (not (lrip is None)) and
+        (al_truthy(xav_amir_jtbl_lrip_p(lrip, xav_i2(ins))) or
+            al_truthy(xav_amir_jtbl_lrip_p(lrip, xav_i3(ins))))):
+        return (fn_name + "@" + str(idx) + ": unscaled SIB load from a jump table")
     elif ((al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and
         al_equal(xav_i1(ins), "rt_tail_guard") and
         (not al_num_eq(xav_cd_dead(al_at(st, 13)), 0))):
@@ -2706,7 +2721,7 @@ def xav_amir_jtbls_shape_err(jtbls, fn_name: str):
 
 # AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 # nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-# instruction (opcodes in 0..186), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+# instruction (opcodes in 0..191), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 def xav_amir_shape_err(fents):
     if (not pairp(fents)):
         return None
@@ -2718,7 +2733,7 @@ def xav_amir_shape_err(fents):
         e = (None if (not al_truthy(ok_ent)) else ((str(nth(0, fe)) + ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): " + str(ngc)) if (not (numberp(ngc) and (ngc >= 0) and (ngc <= 2147483647))) else (
             lambda ie:
                 (ie if (not (ie is None)) else (xav_amir_jtbls_shape_err(nth(5, fe), str(nth(0, fe))) if al_num_eq(flen, 6) else None))
-        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 186))))
+        )(xav_ir_shape_err(nth(4, fe), 0, str(nth(0, fe)), 191))))
         if (e is None):
             return xav_amir_shape_err(tail(fents))
         else:

@@ -337,6 +337,7 @@ function xaBeX64PeepLabelInfoBs(xs, refM, flagM, sb, lo, hi, seen, backM, predM,
         return xaBeX64PeepLabelInfoBs(rest, refM, (al_truthy(xaBeX64PeepFlagsDeadNextP(rest, null, 8n)) ? mapPut(flagM, l, true) : flagM), (al_truthy(inP) ? i64VecSet(sb, al_wrap((l - lo)), 1n) : sb), lo, hi, (al_truthy(inP) ? seen : mapPut(seen, l, true)), backM, predM, null);
       }
       case 51n:
+      case 191n:
       {
         return xaBeX64PeepLabelInfoBs(rest, refM, flagM, sb, lo, hi, seen, backM, predM, prevIns);
       }
@@ -392,6 +393,7 @@ function xaBeX64PeepLabelInfoM(xs, refM, flagM, seen, backM, predM, prevIns) {
         return xaBeX64PeepLabelInfoM(rest, refM, (al_truthy(xaBeX64PeepFlagsDeadNextP(rest, null, 8n)) ? mapPut(flagM, l, true) : flagM), mapPut(seen, l, true), backM, predM, null);
       }
       case 51n:
+      case 191n:
       {
         return xaBeX64PeepLabelInfoM(rest, refM, flagM, seen, backM, predM, prevIns);
       }
@@ -546,6 +548,7 @@ function xaBeX64PeepSubstIns(ins, copyM) {
       case 40n:
       case 42n:
       case 44n:
+      case 187n:
       case 120n:
       {
         const b = nth(2n, ins);
@@ -567,6 +570,7 @@ function xaBeX64PeepSubstIns(ins, copyM) {
       case 41n:
       case 43n:
       case 45n:
+      case 188n:
       {
         const b = nth(1n, ins);
         const idx = nth(2n, ins);
@@ -595,6 +599,7 @@ function xaBeX64PeepSubstIns(ins, copyM) {
       case 56n:
       case 69n:
       case 78n:
+      case 189n:
       case 79n:
       case 92n:
       case 139n:
@@ -990,8 +995,11 @@ function xaBeX64PeepFlagTranspP(op) {
     case 42n:
     case 43n:
     case 44n:
+    case 187n:
     case 45n:
+    case 188n:
     case 51n:
+    case 191n:
     case 56n:
     case 70n:
     case 71n:
@@ -1068,7 +1076,7 @@ function xaBeX64PeepLeadingLblP(xs, targetLbl) {
       } else {
         return xaBeX64PeepLeadingLblP(tail(xs), targetLbl);
       }
-    } else if ((op === 51n)) {
+    } else if (((op === 51n) || (op === 191n))) {
       return xaBeX64PeepLeadingLblP(tail(xs), targetLbl);
     } else {
       return null;
@@ -1146,6 +1154,7 @@ function xaBeX64PeepSingleGprDefP(op) {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 56n:
     case 57n:
     case 58n:
@@ -1156,6 +1165,7 @@ function xaBeX64PeepSingleGprDefP(op) {
     case 70n:
     case 77n:
     case 78n:
+    case 189n:
     case 80n:
     case 84n:
     case 93n:
@@ -1207,7 +1217,7 @@ function xaBeX64PeepFoldLeaLoad(ins, ins1) {
   const base = nth(2n, ins);
   const disp = nth(3n, ins);
   const op1 = head(ins1);
-  if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 120n)) &&
+  if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 187n) || (op1 === 120n)) &&
     (nth(1n, ins1) === r) &&
     (nth(2n, ins1) === r) &&
     (!(nth(3n, ins1) === r)) &&
@@ -1483,7 +1493,7 @@ function xaBeX64PeepFoldLeasibLoad(ins, ins1) {
   const sc = nth(4n, ins);
   const disp = nth(5n, ins);
   const op1 = head(ins1);
-  const sop = (((op1 === 2n) && (sc === 3n)) ? 44n : (((op1 === 135n) && (sc === 2n)) ? 42n : (((op1 === 38n) && (sc === 0n)) ? 40n : 0n)));
+  const sop = (((op1 === 2n) && (sc === 3n)) ? 44n : (((op1 === 2n) && (sc === 0n)) ? 187n : (((op1 === 135n) && (sc === 2n)) ? 42n : (((op1 === 38n) && (sc === 0n)) ? 40n : 0n))));
   if (((!(sop === 0n)) &&
     (nth(1n, ins1) === r) &&
     (nth(2n, ins1) === r) &&
@@ -1556,6 +1566,7 @@ function xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, c
         return xaBeX64PeepArm0(ins, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, acc);
       }
       case 51n:
+      case 191n:
       {
         return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, cons(ins, acc));
       }
@@ -1872,6 +1883,7 @@ function xaBeX64PeepRunExTailB(ins, op, r1, refM, safeSlotMin, hasJtblP, copyM, 
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
     {
       const km1 = ((constM === null) ? null : xaBeX64PeepAlDelConst(-1n, constM, null));
       if (((head(tail(ins)) === 5n) || (nth(2n, ins) === 5n))) {
@@ -1934,6 +1946,7 @@ function xaBeX64PeepRunExTailB(ins, op, r1, refM, safeSlotMin, hasJtblP, copyM, 
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 56n:
     case 70n:
     case 80n:
@@ -1993,6 +2006,7 @@ function xaBeX64PeepRunExTailB(ins, op, r1, refM, safeSlotMin, hasJtblP, copyM, 
     case 67n:
     case 69n:
     case 78n:
+    case 189n:
     case 137n:
     case 183n:
     case 138n:

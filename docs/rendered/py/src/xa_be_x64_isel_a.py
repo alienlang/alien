@@ -1381,6 +1381,16 @@ def xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, zext_p, loc_map, vmap, f
             __th_2 = xa_be_x64_emit([40, rd, sb, si], __th_1)
             __th_3 = xa_be_x64_wrap_reg_width(rd, "i8", True, __th_2)
             return xa_be_x64_store_gpr(dst_xloc, rd, __th_3)
+    elif (al_truthy(xa_be_x64_w64_p(mty)) and
+        (al_truthy(xa_be_x64_sib_regs_ok_p(bg, og)) or al_truthy(xa_be_x64_sib_regs_ok_p(og, bg)))):
+        swap_bo = al_bool((not al_truthy(xa_be_x64_sib_regs_ok_p(bg, og))))
+        rd = (dg if (dg >= 0) else 11)
+        __th_1 = st
+        __th_2 = xa_be_x64_emit(
+            [187, rd, (og if al_truthy(swap_bo) else bg), (bg if al_truthy(swap_bo) else og)],
+            __th_1
+        )
+        return xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
     else:
         use_t0 = (
             al_bool((dg < 0)) and
@@ -1731,6 +1741,18 @@ def xa_be_x64_emit_store(args, sc_p, loc_map, vmap, fr, data_map, st):
             __th_2 = xa_be_x64_load_op_gpr(op_val, 11, loc_map, vmap, fr, None, data_map, __th_1)
             return xa_be_x64_emit([41, sb, si, 11], __th_2)
     elif ((not al_truthy(sc_p)) and
+        al_truthy(xa_be_x64_w64_p(mty)) and
+        (al_truthy(xa_be_x64_sib_regs_ok_p(bg, og)) or al_truthy(xa_be_x64_sib_regs_ok_p(og, bg)))):
+        swap_bo = al_bool((not al_truthy(xa_be_x64_sib_regs_ok_p(bg, og))))
+        sb = (og if al_truthy(swap_bo) else bg)
+        si = (bg if al_truthy(swap_bo) else og)
+        if (vg >= 0):
+            return xa_be_x64_emit([188, sb, si, vg], st)
+        else:
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_gpr(op_val, 11, loc_map, vmap, fr, None, data_map, __th_1)
+            return xa_be_x64_emit([188, sb, si, 11], __th_2)
+    elif ((not al_truthy(sc_p)) and
         (not al_equal(mty, "b1")) and
         ((vg >= 0) or
             (al_truthy(xa_be_x64_w64_p(mty)) and
@@ -1846,16 +1868,13 @@ def xa_be_x64_imm_scale(op_sc):
     else:
         return -1
 
-# Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and rsp/r12 index).
+# Verify base/index GPRs are valid for direct x86-64 SIB encoding (rejecting r11 scratch and an rsp index).
 def xa_be_x64_sib_regs_ok_p(bg, ig):
     return (
         al_bool((bg >= 0)) and
         (
             al_bool((not al_num_eq(bg, 11))) and
-            (
-                al_bool((ig >= 0)) and
-                (al_bool((not al_num_eq(ig, 11))) and al_bool((not al_num_eq((ig & 7), 4))))
-            )
+            (al_bool((ig >= 0)) and (al_bool((not al_num_eq(ig, 11))) and al_bool((not al_num_eq(ig, 4)))))
         )
     )
 
@@ -1946,6 +1965,15 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
         __th_1 = st0
         __th_2 = xa_be_x64_emit(
             ([44, rd, sib_b, sib_i] if al_num_eq(disp_val, 0) else [44, rd, sib_b, sib_i, disp_val]),
+            __th_1
+        )
+        return xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
+    elif (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_truthy(xa_be_x64_w64_p(mty))):
+        rd = (dg if (dg >= 0) else 11)
+        st0 = (xa_be_x64_load_op_gpr(op_idx, 11, loc_map, vmap, fr, None, data_map, st) if al_truthy(sib_load_idx) else (xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, data_map, st) if al_truthy(sib_load_base) else st))
+        __th_1 = st0
+        __th_2 = xa_be_x64_emit(
+            ([187, rd, sib_b, sib_i] if al_num_eq(disp_val, 0) else [187, rd, sib_b, sib_i, disp_val]),
             __th_1
         )
         return xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
@@ -2103,7 +2131,7 @@ def xa_be_x64_emit_storex(args, valtbl, loc_map, vmap, fr, data_map, st):
     )
     sib_op = (45 if (al_truthy(sib_ok) and
         al_num_eq(sc_val, 8) and
-        (al_equal(mty, "i64") or al_equal(mty, "val") or al_equal(mty, "ptr"))) else (43 if (al_truthy(sib_ok) and al_num_eq(sc_val, 4) and al_equal(mty, "i32")) else (41 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_equal(mty, "i8")) else 0)))
+        (al_equal(mty, "i64") or al_equal(mty, "val") or al_equal(mty, "ptr"))) else (188 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_truthy(xa_be_x64_w64_p(mty))) else (43 if (al_truthy(sib_ok) and al_num_eq(sc_val, 4) and al_equal(mty, "i32")) else (41 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_equal(mty, "i8")) else 0))))
     if (sib_op > 0):
         if al_truthy(sib_load_idx):
             __th_1 = st

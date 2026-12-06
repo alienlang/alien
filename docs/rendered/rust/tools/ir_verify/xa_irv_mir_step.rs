@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 67 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 68 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2020,6 +2020,17 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
     }
 }
 
+/// True when register r still holds a same-block `lea-rip` of a jump table (an `xjtbl_` label).
+// local
+fn xav_amir_jtbl_lrip_p(lrip: Vec<Val>, r: i64) -> bool {
+    let ent = xav_amir_lrip_ent(lrip, r);
+    if pairp(ent) {
+        (if stringp(nth(1, ent)) { xav_amir_user_ns_p(nth(1, ent), "xjtbl_") } else { None })
+    } else {
+        None
+    }
+}
+
 /// Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 /// still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
 /// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
@@ -2037,6 +2048,11 @@ fn xav_amir_pre_step_err(ins: Vec<Val>, op: i64, st: XaiAmirSt, imap: XaiInstVec
         } else {
             ""
         }
+    } else if ((op == 187) &&
+        (!lrip.is_none()) &&
+        (al_truthy(&(xav_amir_jtbl_lrip_p(lrip, xav_i2(ins)))) ||
+            al_truthy(&(xav_amir_jtbl_lrip_p(lrip, xav_i3(ins)))))) {
+        concat(fn_name, "@", idx.to_string(), ": unscaled SIB load from a jump table")
     } else if (((op == 7) || (op == 8) || (op == 9)) &&
         (xav_i1(ins) == "rt_tail_guard") &&
         (!(xav_cd_dead(al_at(st, 13)) == 0))) {
@@ -2962,7 +2978,7 @@ pub fn xav_amir_jtbls_shape_err(jtbls: Val, fn_name: String) -> Val {
 
 /// AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 /// nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-/// instruction (opcodes in 0..186), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+/// instruction (opcodes in 0..191), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 pub fn xav_amir_shape_err(fents: Val) -> Val {
     if (!pairp(fents)) {
         None
@@ -2972,7 +2988,7 @@ pub fn xav_amir_shape_err(fents: Val) -> Val {
         let ok_ent = ((flen == 5) || (flen == 6));
         let ngc = (if al_truthy(&(ok_ent)) { nth(1, fe) } else { 0 });
         let e = (if (!al_truthy(&(ok_ent))) { None } else { (if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) { concat((nth(0, fe)).to_string(), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", ngc.to_string()) } else { {
-            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 186);
+            let ie = xav_ir_shape_err(nth(4, fe), 0, (nth(0, fe)).to_string(), 191);
             if (!ie.is_none()) {
                 ie
             } else if (flen == 6) {

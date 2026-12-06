@@ -2376,6 +2376,7 @@ export function xaPeepFwdDst(x: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 163n:
     {
       return nth(1n, x);
@@ -2513,6 +2514,8 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     case 71n:
     case 75n:
     case 136n:
@@ -2616,6 +2619,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 56n:
     case 57n:
     case 58n:
@@ -2626,6 +2630,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 70n:
     case 77n:
     case 78n:
+    case 189n:
     case 80n:
     case 84n:
     case 93n:
@@ -2704,7 +2709,7 @@ export function xaPeepEflagsDeadP(xs: unknown, depth: unknown): unknown {
     const op = head(ins);
     if (al_truthy(xaPeepNopP(ins))) {
       return xaPeepEflagsDeadP(tail(xs), depth);
-    } else if (((op === 50n) || (op === 51n))) {
+    } else if (((op === 50n) || (op === 51n) || (op === 191n))) {
       return xaPeepEflagsDeadP(tail(xs), depth);
     } else if (al_truthy(xaPeepEflagsSafeNextP(ins))) {
       return true;
@@ -2730,7 +2735,9 @@ export function xaPeepEflagsDeadP(xs: unknown, depth: unknown): unknown {
         case 42n:
         case 43n:
         case 44n:
+        case 187n:
         case 45n:
+        case 188n:
         case 56n:
         case 70n:
         case 71n:
@@ -2758,7 +2765,7 @@ export function xaPeepNextRealIns(xs: unknown): unknown {
     return xaPeepNextRealIns(tail(xs));
   } else if (al_truthy((() => {
     const op = head(head(xs));
-    return (al_eq(op, 50n) || al_eq(op, 51n));
+    return (al_eq(op, 50n) || (al_eq(op, 51n) || al_eq(op, 191n)));
   })())) {
     return xaPeepNextRealIns(tail(xs));
   } else {
@@ -3230,7 +3237,7 @@ export function xaPeepO2EmitLbl(ins: unknown, acc: unknown, rem: unknown): unkno
   const prev = head(acc);
   if (al_truthy(xaO2BranchToP(prev, lbl))) {
     return xaPeepO2Emit(ins, tail(acc), rem);
-  } else if (((head(prev) === 51n) &&
+  } else if ((((head(prev) === 51n) || (head(prev) === 191n)) &&
     (!(tail(acc) === null)) &&
     al_truthy(xaO2BranchToP(head(tail(acc)), lbl)))) {
     return xaPeepO2Emit(ins, cons(prev, tail(tail(acc))), rem);
@@ -3379,7 +3386,7 @@ function xaPeepO2Loop(xs: unknown, acc: unknown, ftbl: unknown, dead: unknown, c
             ? chg
             : al_bool((!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
         ));
-      } else if (((op0 >= 46n) && (op0 <= 51n))) {
+      } else if ((((op0 >= 46n) && (op0 <= 51n)) || (op0 === 191n))) {
         return xaPeepO2Loop(r1, cons(orig, acc), ftbl, true, chg);
       } else {
         return xaPeepO2Loop(r1, acc, ftbl, true, true);
@@ -3730,6 +3737,7 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     case 148n:
     {
@@ -3738,6 +3746,8 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     {
       return [nth(1n, ins), null, null, 5n];
     }
@@ -3765,6 +3775,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 49n:
     case 50n:
     case 51n:
+    case 191n:
     case 52n:
     case 53n:
     case 54n:
@@ -3795,6 +3806,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 69n:
     case 77n:
     case 78n:
+    case 189n:
     case 139n:
     case 163n:
     {
@@ -3869,6 +3881,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 187n:
     case 120n:
     case 148n:
     {
@@ -3877,6 +3890,8 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 41n:
     case 43n:
     case 45n:
+    case 188n:
+    case 190n:
     {
       return [2n, 3n];
     }
@@ -4340,6 +4355,7 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 69n:
       case 77n:
       case 78n:
+      case 189n:
       case 139n:
       case 163n:
       {
@@ -5455,6 +5471,30 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 183n:
     {
       return xaCat5("  ror ", xaRegName(nth(1n, ins)), ", ", al_str(nth(2n, ins)), "\n");
+    }
+    case 187n:
+    {
+      return xaGasRxDisp("  mov ", xaRegName(nth(1n, ins)), ", qword ptr ", nth(2n, ins), nth(3n, ins), 1n, xaIdxDisp(ins));
+    }
+    case 188n:
+    {
+      return xaGasXrDisp("  mov qword ptr ", nth(1n, ins), nth(2n, ins), 1n, xaIdxDisp(ins), xaRegName(nth(3n, ins)));
+    }
+    case 191n:
+    {
+      if (pairp(tail(ins))) {
+        return ("  .skip " + al_str(nth(1n, ins)) + ", 0x90\n");
+      } else {
+        return "  .p2align 5\n";
+      }
+    }
+    case 189n:
+    {
+      return xaCat5("  tzcnt ", xaRegName(nth(1n, ins)), ", ", xaRegName(nth(2n, ins)), "\n");
+    }
+    case 190n:
+    {
+      return xaGasXrDisp(("  " + xaGasAluOp(nth(5n, ins)) + " qword ptr "), nth(1n, ins), nth(2n, ins), 1n, nth(4n, ins), xaRegName(nth(3n, ins)));
     }
     case 138n:
     {

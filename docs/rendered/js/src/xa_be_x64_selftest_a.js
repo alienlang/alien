@@ -3935,9 +3935,9 @@ function xaBeX64SelftestC7(s) {
                                                               ? (
                                                                 al_truthy(xaBeX64IrHasOpP(sxRsp, 34n))
                                                                   ? (
-                                                                    (!(al_truthy(xaBeX64IrHasOpP(sxR12, 44n))))
+                                                                    al_truthy(xaBeX64IrHasExactOpP(sxR12, [44n, 2n, 0n, 12n]))
                                                                       ? (
-                                                                        al_truthy(xaBeX64IrHasOpP(sxR12, 34n))
+                                                                        (xaListLen(sxR12) === 1n)
                                                                           ? (
                                                                             al_truthy(xaBeX64IrHasExactOpP(sxD16, [44n, 2n, 0n, 1n, 16n]))
                                                                               ? (
@@ -10349,7 +10349,7 @@ function xaBeX64SelftestC19(s) {
           sym("rsp"),
           [al_bool((!(al_truthy(xaBeX64IrHasOpP(sxRsp, 44n))))), xaBeX64IrHasOpP(sxRsp, 34n)],
           sym("r12"),
-          [al_bool((!(al_truthy(xaBeX64IrHasOpP(sxR12, 44n))))), xaBeX64IrHasOpP(sxR12, 34n)],
+          [xaBeX64IrHasExactOpP(sxR12, [44n, 2n, 0n, 12n]), xaListLen(sxR12)],
           sym("d16"),
           xaBeX64IrHasExactOpP(sxD16, [44n, 2n, 0n, 1n, 16n]),
           sym("sd16"),

@@ -673,7 +673,7 @@ func xavStepFpmCore(ins []any, rsp int64, framed bool, fpm XaiFpMap, rmask int64
 		} else {
 			return xavFpmLoadDst(f0, fpm, d, xavI2(ins), xavI3(ins), w)
 		}
-	case 40, 42, 44, 120:
+	case 40, 42, 44, 187, 120:
 		d := xavI1(ins)
 		f0 := xavFpmDelReg(fpm, xavI1(ins))
 		if ((d == 4) ||
@@ -951,7 +951,7 @@ func xavInstRwMasks(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 5, 6, 7, 8, 20, 21, 46, 47, 48, 49, 50, 51, 75, 105, 186:
+	case 0, 5, 6, 7, 8, 20, 21, 46, 47, 48, 49, 50, 51, 191, 75, 105, 186:
 		return alValues(0, 0, 0, 0)
 	case 1:
 		return alValues(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
@@ -990,9 +990,9 @@ func xavInstRwMasks(ins any) any {
 		d := xavI1(ins)
 		s := xavI2(ins)
 		return alValues((xavBitm(d) | xavBitm(s)), xavBitm(d), 0, 0)
-	case 40, 42, 44, 120:
+	case 40, 42, 44, 187, 120:
 		return alValues((xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0, 0)
-	case 41, 43, 45:
+	case 41, 43, 45, 188, 190:
 		return alValues((xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), 0, 0, 0)
 	case 52:
 		return alValues(1, 4, 0, 0)
@@ -1002,7 +1002,7 @@ func xavInstRwMasks(ins any) any {
 		return alValues(194, 194, 0, 0)
 	case 56, 69:
 		return alValues(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
-	case 78, 139:
+	case 78, 189, 139:
 		return alValues((xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), xavBitm(xavI1(ins)), 0, 0)
 	case 57, 58, 67:
 		return alValues((xavBitm(xavI1(ins)) | 2), xavBitm(xavI1(ins)), 0, 0)
@@ -1301,6 +1301,8 @@ func xavMemAccessInfo(ins any) any {
 		return alValues(6, xavI2(ins), 0, 4)
 	case 44:
 		return alValues(6, xavI2(ins), 0, 8)
+	case 187:
+		return alValues(6, xavI2(ins), 0, 8)
 	case 120:
 		return alValues(6, xavI2(ins), 0, 4)
 	case 41:
@@ -1308,6 +1310,10 @@ func xavMemAccessInfo(ins any) any {
 	case 43:
 		return alValues(7, xavI1(ins), 0, 4)
 	case 45:
+		return alValues(7, xavI1(ins), 0, 8)
+	case 188:
+		return alValues(7, xavI1(ins), 0, 8)
+	case 190:
 		return alValues(7, xavI1(ins), 0, 8)
 	default:
 		return alValues(0, 0, 0, 0)
@@ -1391,7 +1397,7 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 38, 40, 42, 56, 69, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 183:
+	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 139, 183:
 		d := xavI1(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
 	case 53:
@@ -1897,7 +1903,7 @@ func xavUpdateVkindAlu(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp 
 	case 62:
 		d := nth(1, ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
-	case 44:
+	case 44, 187:
 		d := nth(1, ins)
 		be := xavFpBaseEa(nth(2, ins), rsp, framed, fpm)
 		return alValues(xavVkSet(vk, d, func() any { if (!(be == nil)) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, d))
@@ -1979,7 +1985,7 @@ func xavGprWriteSuperset(ins []any) int64 {
 		return 16
 	case 19:
 		return (xavBitm(xavI1(ins)) | 16)
-	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 186:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 186:
 		return 0
 	default:
 		_, wm, _, _ := xavAmirRwMasks(ins)

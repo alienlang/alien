@@ -1089,6 +1089,11 @@
                          (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls ce2 ins
                            cur-vk cur-aux cur-nfx nlrip need-ubnd jspan-map))))))))))))))
 
+;; True when register r still holds a same-block `lea-rip` of a jump table (an `xjtbl_` label).
+(def- xav-amir-jtbl-lrip-p ((lrip list) (r i64)) -> bool
+  (let ((ent (xav-amir-lrip-ent lrip r)))
+    (and (pairp ent) (stringp (nth 1 ent)) (xav-amir-user-ns-p (nth 1 ent) "xjtbl_"))))
+
 ;; Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
 ;; still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
 ;; transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
@@ -1103,6 +1108,9 @@
              (xav-amir-jtbl-bounds-err ins st tlbl (get jspan-map tlbl) fn-name idx)
              (cat fn-name "@" (str idx) ": jump-table load " tlbl " missing jump-table metadata")))
          "")))
+    ((and (fx= op 187) (not (null lrip))
+          (or (xav-amir-jtbl-lrip-p lrip (xav-i2 ins)) (xav-amir-jtbl-lrip-p lrip (xav-i3 ins))))
+     (cat fn-name "@" (str idx) ": unscaled SIB load from a jump table"))
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (xav-i1 ins) "rt_tail_guard")
           (not (fx= (xav-cd-dead (at st 13)) 0)))
      (xav-amir-tg-clob-err st imap rt-tbls fn-name idx))
@@ -1682,7 +1690,7 @@
 
 ;; AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 ;; nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-;; instruction (opcodes in 0..186), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+;; instruction (opcodes in 0..191), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 (def xav-amir-shape-err (fents)
   (if (not (pairp fents))
     nil
@@ -1696,7 +1704,7 @@
                  (cat (str (nth 0 fe)) ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): "
                       (str ngc)))
                 (t
-                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 186)))
+                 (let ((ie (xav-ir-shape-err (nth 4 fe) 0 (str (nth 0 fe)) 191)))
                    (cond
                      ((not (null ie)) ie)
                      ((fx= flen 6) (xav-amir-jtbls-shape-err (nth 5 fe) (str (nth 0 fe))))

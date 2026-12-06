@@ -319,13 +319,17 @@ xa_air_m4b_tmpl_align_op_p(Op) ->
     ((Id =:= 50) orelse (Id =:= 51)).
 
 %% Test whether a routine's IR contains alignment directives, whose padding depends on the routine's entry address.
-%% Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk.
+%% Both the live and the template path start such routines on a 16-byte boundary, so one layout serves every chunk;
+%% an align32 (191) would need a 32-byte start, so a runtime routine holding one fails closed.
 xa_air_m4b_tmpl_align_p(Ir) ->
     case (Ir =:= nil orelse Ir =:= []) of
         true -> nil;
-        false -> case al_truthy(xa_air_m4b_tmpl_align_op_p(al_car(al_car(Ir)))) of
-            true -> true;
-            false -> xa_air_m4b_tmpl_align_p(al_cdr(Ir))
+        false -> case (is_number(al_car(al_car(Ir))) andalso (al_car(al_car(Ir)) =:= 191)) of
+            true -> error("xa-air-m4b-tmpl-align-p: align32 (191) is unsupported in runtime routines");
+            false -> case al_truthy(xa_air_m4b_tmpl_align_op_p(al_car(al_car(Ir)))) of
+                true -> true;
+                false -> xa_air_m4b_tmpl_align_p(al_cdr(Ir))
+            end
         end
     end.
 
