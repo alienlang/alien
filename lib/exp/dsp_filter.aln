@@ -749,9 +749,9 @@
   ;; Polyphase rational resampling (scipy.signal.resample_poly)
   ;; ---------------------------------------------------------------------------
 
-  ;; A prepared resampler: factors, per-phase sub-filters (vec of f64-vec), input length, output count and the
+  ;; A prepared resampler: factors, per-phase sub-filters and successors, input length, output count and the
   ;; index of the first kept upfirdn output.
-  (struct Poly (up i64) (down i64) (phases (vec f64-vec)) (n-in i64) (n-out i64) (pre i64))
+  (struct Poly (up i64) (down i64) (phases (vec f64-vec)) (steps i64-vec) (n-in i64) (n-out i64) (pre i64))
 
   ;; upfirdn output length for an h of len-h taps (scipy's _output_len).
   (def- out-len ((len-h i64) (n-in i64) (up i64) (down i64)) -> i64
@@ -786,33 +786,35 @@
            (pre (fx/ (fx+ half pre-pad) down))
            (post (post-pad (f64-vec-len h) pre-pad 0 n-in up down (fx+ n-out pre)))
            (hp (dc/dsp-copy-into h 0 (f64-vec-make (fx+ (fx+ pre-pad (f64-vec-len h)) post) 0.0) pre-pad 0 (f64-vec-len h))))
-      (make-poly up down (apply vec (phase-list hp (fx- up 1) up nil)) n-in n-out pre)))
+      (make-poly up down (apply vec (phase-list hp (fx- up 1) up nil))
+                 (step-table (i64-vec-make up 0) 0 up down) n-in n-out pre)))
 
-  ;; Phase successor tables: for phase p, nx[p] = (p + down) mod up and dp[p] = (p + down) div up, so stepping one
-  ;; output costs two table loads instead of a division and a remainder.
-  (def- step-tables ((nx !i64-vec) (dp !i64-vec) (p i64) (up i64) (down i64)) -> (pair i64-vec i64-vec)
+  ;; Packs the successor phase (low 16 bits) and input advance into one load per output.
+  ;; Both reduced factors are at most 65536, so the phase fits even at the maximum permitted up factor.
+  (def- step-table ((step !i64-vec) (p i64) (up i64) (down i64)) -> i64-vec
     (if (fx>= p up)
-      (cons nx dp)
-      (let ((q (fx+ p down)))
-        (step-tables (i64-vec-set nx p (fxmod q up)) (i64-vec-set dp p (fx/ q up)) (fx+ p 1) up down))))
+      step
+      (let* ((q (fx+ p down)) (advance (fx/ q up)) (next (fx- q (fx* advance up))))
+        (step-table (i64-vec-set step p (fxor (fxshl advance 16) next)) (fx+ p 1) up down))))
 
-  ;; Writes outputs o in [o, cnt) of the upfirdn sequence into y: phase p and newest input ip advance through the
-  ;; successor tables; each output is the 4-accumulator dot of its phase filter with x[ip - t].
+  ;; Writes outputs o in [o, cnt), stepping from phase p and newest input ip via the packed successor table.
   (def- poly-run ((phases (vec f64-vec)) (x f64-vec) (y !f64-vec) (o i64) (cnt i64) (p i64) (ip i64) (n-in i64)
-                  (nx i64-vec) (dp i64-vec)) -> !f64-vec
+                  (steps i64-vec)) -> !f64-vec
     (if (fx>= o cnt)
       y
       (let* ((ph (vec-ref phases p))
+             (nt (f64-vec-len ph))
              (t0 (if (fx>= ip n-in) (fx+ (fx- ip n-in) 1) 0))
-             (tn (if (fx< (f64-vec-len ph) (fx+ ip 1)) (f64-vec-len ph) (fx+ ip 1)))
-             (v (fir-dot4 x ph ip t0 (fx+ t0 (fx- (fx- tn t0) (fxand (fx- tn t0) 3))) tn 0.0 0.0 0.0 0.0)))
-        (poly-run phases x (f64-vec-set y o v) (fx+ o 1) cnt (i64-vec-ref nx p) (fx+ ip (i64-vec-ref dp p)) n-in nx dp))))
+             (tn (if (fx< nt (fx+ ip 1)) nt (fx+ ip 1)))
+             (v (fir-dot4 x ph ip t0 (fx- tn (fxand (fx- tn t0) 3)) tn 0.0 0.0 0.0 0.0))
+             (step (i64-vec-ref steps p)))
+        (poly-run phases x (f64-vec-set y o v) (fx+ o 1) cnt (fxand step 65535) (fx+ ip (fxshr step 16)) n-in steps))))
 
   ;; Outputs [k0, k0 + cnt) of a prepared resampler (kept output k is upfirdn output k + pre).
   (def- poly-chunk ((pl Poly) (x f64-vec) (k0 i64) (cnt i64)) -> f64-vec
     (let* ((up (poly-up pl)) (down (poly-down pl)) (q (fx* (fx+ k0 (poly-pre pl)) down))
-           (tb (step-tables (i64-vec-make up 0) (i64-vec-make up 0) 0 up down)))
-      (poly-run (poly-phases pl) x (f64-vec-make cnt 0.0) 0 cnt (fxmod q up) (fx/ q up) (poly-n-in pl) (car tb) (cdr tb))))
+           (start (fx/ q up)))
+      (poly-run (poly-phases pl) x (f64-vec-make cnt 0.0) 0 cnt (fx- q (fx* start up)) start (poly-n-in pl) (poly-steps pl))))
 
   ;; "" when x can be resampled by up/down (already reduced) with a filter of taps taps under lim.
   (def- resample-check ((x f64-vec) (up i64) (down i64) (taps i64) (lim dc/DspLimits)) -> str

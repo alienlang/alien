@@ -137,9 +137,7 @@
              (let* ((qx# (f64- (f64* sy# e1z#) (f64* sz# e1y#)))
                     (qy# (f64- (f64* sz# e1x#) (f64* sx# e1z#)))
                     (qz# (f64- (f64* sx# e1y#) (f64* sy# e1x#)))
-                    (,vvar (f64* (f64+ (f64+ (f64* (f64-vec-ref ,rv 3) qx#) (f64* (f64-vec-ref ,rv 4) qy#))
-                                       (f64* (f64-vec-ref ,rv 5) qz#))
-                                 inv#))
+                    (,vvar (f64* (f64+ (f64+ (f64* dx# qx#) (f64* dy# qy#)) (f64* dz# qz#)) inv#))
                     (w# (f64+ ,uvar ,vvar)))
                (if (and (or (f64> ,vvar 0.0) (f64= ,vvar 0.0)) (or (f64< w# 1.0) (f64= w# 1.0)))
                  (let ((,tvar (f64* (f64+ (f64+ (f64* e2x# qx#) (f64* e2y# qy#)) (f64* e2z# qz#)) inv#)))
@@ -162,11 +160,25 @@
             (tfz (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 5) ,nzo)) oz#) iz#)))
        ,body))
 
-  ;; True iff the slab interval bound by with-slab meets [lo, hi]; every comparison involving a NaN entry or exit
-  ;; is false, so such a bound never constrains.
-  (defmacro slab-overlaps (lo hi)
-    `(not (or (f64> tnx tfy) (f64> tnx tfz) (f64> tny tfx) (f64> tny tfz) (f64> tnz tfx) (f64> tnz tfy)
-              (f64> tnx ,hi) (f64> tny ,hi) (f64> tnz ,hi) (f64> ,lo tfx) (f64> ,lo tfy) (f64> ,lo tfz))))
+  ;; Binds one axis's slab endpoints so the traversal can reject before loading the next axis.
+  (defmacro with-axis-slab (v base rv off axis tn tf body)
+    `(let* ((origin# (f64-vec-ref ,rv ,axis))
+            (inv# (f64-vec-ref ,rv (fx+ 8 ,axis)))
+            (b# (fx+ ,base ,axis))
+            (,tn (f64* (f64- (f64-vec-ref ,v (fx+ b# ,off)) origin#) inv#))
+            (,tf (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 3) ,off)) origin#) inv#)))
+       ,body))
+
+  ;; Rejects after each axis using the original ordered comparisons, so NaN bounds never constrain.
+  (defmacro slab-overlaps (v base rv nxo nyo nzo lo hi)
+    `(let ((base# ,base) (lo# ,lo) (hi# ,hi))
+       (with-axis-slab ,v base# ,rv ,nxo 0 nx# fx#
+         (and (not (or (f64> nx# hi#) (f64> lo# fx#)))
+              (with-axis-slab ,v base# ,rv ,nyo 1 ny# fy#
+                (and (not (or (f64> ny# hi#) (f64> lo# fy#) (f64> nx# fy#) (f64> ny# fx#)))
+                     (with-axis-slab ,v base# ,rv ,nzo 2 nz# fz#
+                       (not (or (f64> nz# hi#) (f64> lo# fz#) (f64> nx# fz#) (f64> ny# fz#)
+                                (f64> nz# fx#) (f64> nz# fy#))))))))))
 
   ;; True iff th lies in the slab interval bound by with-slab (NaN bounds never constrain).
   (defmacro slab-contains (th)
@@ -210,7 +222,7 @@
            (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo node (fx+ ti 1) tend bk))
          (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo node (fx+ ti 1) tend bk)))
       ((fx>= node 0)
-       (if (with-slab nb (fx* node 6) st nxo nyo nzo (slab-overlaps (f64-vec-ref st 6) (f64-vec-ref st 11)))
+       (if (slab-overlaps nb (fx* node 6) st nxo nyo nzo (f64-vec-ref st 6) (f64-vec-ref st 11))
          (let ((a (i32-vec-ref nm (fx* node 2))) (c (i32-vec-ref nm (fx+ (fx* node 2) 1))))
            (if (fx>= c 0)
              (trav-closest nb nm tv tb ids sk st oo nxo nyo nzo (i32-vec-ref sk (fx+ oo node)) a (fx+ a c) bk)
@@ -232,7 +244,7 @@
            (trav-any nb nm tv tb sk st oo nxo nyo nzo node (fx+ ti 1) tend))
          (trav-any nb nm tv tb sk st oo nxo nyo nzo node (fx+ ti 1) tend)))
       ((fx>= node 0)
-       (if (with-slab nb (fx* node 6) st nxo nyo nzo (slab-overlaps (f64-vec-ref st 6) (f64-vec-ref st 7)))
+       (if (slab-overlaps nb (fx* node 6) st nxo nyo nzo (f64-vec-ref st 6) (f64-vec-ref st 7))
          (let ((a (i32-vec-ref nm (fx* node 2))) (c (i32-vec-ref nm (fx+ (fx* node 2) 1))))
            (if (fx>= c 0)
              (trav-any nb nm tv tb sk st oo nxo nyo nzo (i32-vec-ref sk (fx+ oo node)) a (fx+ a c))
