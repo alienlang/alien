@@ -163,6 +163,99 @@
         (write-file p (xal-st-t15-insert code "T15Test" (car negs)))
         (xal-st-t15-write-negs (cdr negs) code tmp-dir (fx+ i 1) (cons (list key p) jobs) (cons (cons key p) keys))))))
 
+;; The module-scoped Wave-T15 positive program (OM6): multi-parameter and associated-type traits, parameterized and
+;; concrete impls, a module-internal :where generic, an index-mapped :super default method in an importing module,
+;; an impl of an imported trait binding `q/Elem` through an alias, and top-level :where generics over `sq/Elem`.
+(def- xal-st-t15-mod-pos-src () -> str
+  (cat
+    "(module cv (export Convert convert) (trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0))) (impl (Convert bool i64) (def convert ((x bool)) -> i64 (if x 1 0))))\n"
+    "(module sq (export Seq seq-len first-or) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-nil ((xs c)) -> (? Elem))) (impl (a) (Seq (list a)) (:type Elem a) (def seq-len ((xs (list a))) -> i64 (len xs)) (def seq-nil ((xs (list a))) -> (? a) nil)) (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1) (def seq-nil ((xs i64)) -> (? i64) nil)) (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c) (let ((h (seq-nil xs))) (if (null h) d h))))\n"
+    "(module bj (import cv) (export Bij back) (trait (Bij a b) :super ((Convert a b) (Convert b a)) (def back ((x a) (y b)) -> b (let (((z b) (convert x))) z))) (impl (Bij i64 bool)))\n"
+    "(module m2 (import sq :as q) (export z) (impl (q/Seq str) (:type q/Elem str) (def seq-len ((xs str)) -> i64 (len xs)) (def seq-nil ((xs str)) -> (? str) nil)) (def z ((s str)) -> i64 (ensures (>= result 0)) (q/seq-len s)))\n"
+    "(import cv)\n"
+    "(import sq)\n"
+    "(import bj)\n"
+    "(import m2)\n"
+    "(def demo1 ((b bool)) -> i64 (ensures (>= result 0)) (convert b))\n"
+    "(def (sum-seq c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs))\n"
+    "(def demo2 ((xs (list i64))) -> i64 (ensures (>= result 0)) (sum-seq xs))\n"
+    "(def demo3 ((xs (list i64))) -> i64 (first-or xs 0))\n"
+    "(def demo4 () -> bool (back 3 t))\n"
+    "(def demo5 ((s str)) -> i64 (ensures (>= result 0)) (z s))\n"))
+
+;; Shared module prelude of the module negatives: an associated type declared, bound and exported in a module.
+(def- xal-st-t15-msq () -> str
+  (cat "(module sq (export Seq seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
+       " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1)))"))
+
+;; Module-scoped Wave-T15 programs every one of which must be REJECTED at extraction: flattening accepts nothing
+;; the flat passes refuse, and module visibility still applies to traits and associated types.
+(def- xal-st-t15-mod-extract-negs ()
+  (let ((s (xal-st-t15-msq))
+        (cv (cat "(module cv (export Convert convert) (trait (Convert a b) (convert ((x a)) -> b))"
+                 " (impl (Convert i64 bool) (def convert ((x i64)) -> bool (> x 0))))")))
+    (list
+      (cat cv " (import cv) (def demo () -> any (convert 42))")
+      (cat s " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) bool)) ((xs c)) -> i64 (sq/seq-len xs)) (def u () -> i64 (g 1))")
+      (cat s " (module m2 (import sq) (export z) (impl (Seq str) (def seq-len ((xs str)) -> i64 2)) (def z () -> i64 1)) (import m2)")
+      (cat "(module sq (export seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
+           " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1))) (import sq) (def (g c :where (sq/Seq c)) ((xs c)) -> i64 1)")
+      (cat "(module sq (export seq-len) (trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))"
+           " (impl (Seq i64) (:type Elem i64) (def seq-len ((xs i64)) -> i64 1))) (import sq) (def (g c :where (= (sq/Elem c) i64)) ((xs c)) -> i64 1)")
+      "(module m (export C f) (trait (C a b) (f ((x a)) -> i64)))"
+      "(module m (export C f) (trait (C a b) (f ((x a) (y b)) -> i64)) (impl (C i64) (def f ((x i64) (y i64)) -> i64 1)))"
+      "(module m (export C) (trait (C a b) (:type m/E) (f ((x a) (y b)) -> i64)))")))
+
+;; Module-scoped programs that extract but carry a false `ensures`: the live kernel must refute each spec theorem.
+(def- xal-st-t15-mod-kernel-negs ()
+  (let ((s (xal-st-t15-msq)))
+    (list
+      (cat s " (import sq) (def (g c :where (sq/Seq c) (= (sq/Elem c) i64)) ((xs c)) -> i64 (sq/seq-len xs))"
+           " (def f () -> i64 (ensures (= result 4)) (g 3))")
+      (cat "(module e (export E eqv R rv) (trait (E a b) (eqv ((x a) (y b)) -> i64)) (trait (R a b) :super ((E b a)) (rv ((x a) (y b)) -> i64))"
+           " (impl (E bool i64) (def eqv ((x bool) (y i64)) -> i64 5)) (impl (E i64 bool) (def eqv ((x i64) (y bool)) -> i64 9))"
+           " (impl (R i64 bool) (def rv ((x i64) (y bool)) -> i64 6))) (import e)"
+           " (def (g a b :where (R a b)) ((x a) (y b)) -> i64 (eqv y x)) (def f ((n i64)) -> i64 (ensures (= result 9)) (g n t))")
+      (cat s " (module m2 (import sq) (export z) (impl (Seq str) (:type Elem str) (def seq-len ((xs str)) -> i64 7))"
+           " (def z ((s str)) -> i64 (ensures (= result 8)) (seq-len s))) (import m2)"))))
+
+;; Extracts each module kernel negative to its own Lean file; returns `(cons ok-or-error (cons jobs keys))`.
+(def- xal-st-t15-write-mod-negs (srcs (tmp-dir str) use-pre (i i64) jobs keys) !fs
+  (if (null srcs)
+    (cons t (cons (reverse jobs) (reverse keys)))
+    (let ((pr (xal-parse-lisp (car srcs))))
+      (if (null (car pr))
+        (cons (cdr pr) nil)
+        (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pr) "T15ModNeg" use-pre)
+          (if (null ok)
+            (cons (cat "T15 module kernel negative failed to extract: " code) nil)
+            (let* ((key (cat "t15_mneg_" (str i)))
+                   (p (cat tmp-dir "/" key ".lean")))
+              (progn
+                (write-file p code)
+                (xal-st-t15-write-mod-negs (cdr srcs) tmp-dir use-pre (fx+ i 1) (cons (list key p) jobs) (cons (cons key p) keys))))))))))
+
+;; Prepares the module-scoped part of the suite: `(vec err jobs path has-model neg-keys)` with `err` nil on success.
+(def- xal-st-t15-prep-mods ((tmp-dir str) use-pre) !fs
+  (let ((pres (xal-parse-lisp (xal-st-t15-mod-pos-src))))
+    (cond
+      ((null (xal-st-all-rejected-p (xal-st-t15-mod-extract-negs))) (vec "T15 module negative extraction case was not rejected"))
+      ((null (car pres)) (vec (cdr pres)))
+      (t
+       (bind (ok code _dc _lc) (xal-translate-program-opts (cdr pres) "T15ModTest" use-pre)
+         (if (null ok)
+           (vec (cat "T15 module positive failed to extract: " code))
+           (let* ((p (cat tmp-dir "/t15_mods.lean"))
+                  (has-model (and (not (xal-str-contains-p code "sorry"))
+                                  (xal-str-contains-p code "theorem demo1_spec")
+                                  (xal-str-contains-p code "theorem demo2_spec")
+                                  (xal-str-contains-p code "theorem m2_z_spec")
+                                  (xal-str-contains-p code "def __xt15_impl_sqz2fseq_str_sqz2fseqz2dlen")))
+                  (nr (progn (write-file p code) (xal-st-t15-write-mod-negs (xal-st-t15-mod-kernel-negs) tmp-dir use-pre 0 nil nil))))
+             (if (not (eq (car nr) t))
+               (vec (car nr))
+               (vec nil (cons (list "t15_mods" p) (car (cdr nr))) p has-model (cdr (cdr nr)))))))))))
+
 ;; Prepares the Wave-T15 suite: the positive file (extracted program plus positive theorems), the extraction-time
 ;; rejections, and one file per kernel negative.
 (def xal-st-prep-t15 (lean-bin tmp-dir use-pre) !fs
@@ -193,9 +286,12 @@
                                   (xal-str-contains-p lean-code "theorem demo4_spec")))
                   (no-sorry-src (not (xal-str-contains-p full "sorry")))
                   (nr (progn (write-file p full)
-                             (xal-st-t15-write-negs (xal-st-t15-neg-thms rec ref opn) lean-code tmp-dir 0 nil nil))))
-             (vec 'run (cons (list "t15_types" p) (car nr))
-                  (vec p dcnt (xal-proper-list-len negs) no-sorry-src has-model (cdr nr))))))))))
+                             (xal-st-t15-write-negs (xal-st-t15-neg-thms rec ref opn) lean-code tmp-dir 0 nil nil)))
+                  (mp (xal-st-t15-prep-mods tmp-dir use-pre)))
+             (if (not (null (at mp 0)))
+               (vec 'done nil (at mp 0))
+               (vec 'run (cons (list "t15_types" p) (xal-append-fast (car nr) (at mp 1)))
+                    (vec p dcnt (xal-proper-list-len negs) no-sorry-src has-model (cdr nr) mp))))))))))
 
 ;; True when every kernel negative was refuted: non-zero exit with `simp` reducing the false claim to an unsolved
 ;; `False` goal, never a crash, an unknown name or a missing result.
@@ -221,10 +317,18 @@
               (no-sorry-ax (xal-st-no-sorry-ax-p out err))
               (no-warn (xal-st-no-warn-p out err))
               (kern-ok (xal-st-t15-negs-refuted-p lean-bin tmp-dir res-map (at st 5) use-pre))
-              (pass (and (fx= (nth 0 ex) 0) (at st 3) no-sorry-ax no-warn (at st 4) kern-ok)))
+              (mp (at st 6))
+              (mex (xal-st-get-lean-res lean-bin tmp-dir res-map "t15_mods" (at mp 2) use-pre))
+              (mods-ok (and (fx= (nth 0 mex) 0) (at mp 3) (xal-st-no-sorry-ax-p (nth 1 mex) (nth 2 mex))
+                            (xal-st-no-warn-p (nth 1 mex) (nth 2 mex))
+                            (xal-st-t15-negs-refuted-p lean-bin tmp-dir res-map (at mp 4) use-pre)))
+              (pass (and (fx= (nth 0 ex) 0) (at st 3) no-sorry-ax no-warn (at st 4) kern-ok mods-ok)))
          (xal-st-report "t15-traits-records-lean4" pass
            (if pass
              (cat "exit=0 sorry=0 warnings=0 defuns=" (str (at st 1)) " rejected=" (str (at st 2))
-                  " kernel_refuted=" (str (xal-proper-list-len (at st 5))) " positive_theorems=10")
+                  " kernel_refuted=" (str (xal-proper-list-len (at st 5))) " positive_theorems=10"
+                  " module_rejected=" (str (xal-proper-list-len (xal-st-t15-mod-extract-negs)))
+                  " module_kernel_refuted=" (str (xal-proper-list-len (at mp 4))))
              (cat "rc=" (str (nth 0 ex)) " warn_ok=" (if no-warn "t" "nil") " has_model=" (if (at st 4) "t" "nil")
-                  " kernel_refuted=" (if kern-ok "t" "nil") " err=" err " out=" out))))))))
+                  " kernel_refuted=" (if kern-ok "t" "nil") " mods_ok=" (if mods-ok "t" "nil")
+                  " mods_rc=" (str (nth 0 mex)) " mods_err=" (nth 2 mex) " err=" err " out=" out))))))))

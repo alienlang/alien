@@ -1155,9 +1155,10 @@
           (symbolp (car (car xs))) (not (null (car (car xs)))))
      (let* ((m (car xs))
             (h (string-downcase (str (car m))))
-            (nm (if (or (equal h "def") (equal h "defun"))
-                  (if (pairp (cadr m)) (car (cadr m)) (cadr m))
-                  (car m))))
+            (nm (cond
+                  ((or (equal h "def") (equal h "defun")) (if (pairp (cadr m)) (car (cadr m)) (cadr m)))
+                  ((equal h ":type") (cadr m))
+                  (t (car m)))))
        (if (xal-t9c-slash-sym-p nm)
          (cons nil (cat "Trait error: invalid trait method name " (str nm)))
          (xal-t9c-precheck-trait-body (cdr xs)))))
