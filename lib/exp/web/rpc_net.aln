@@ -305,18 +305,19 @@
           (alnr-kill-all (map-keys am1))
           (alnr-shutdown-drain am1))
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
-          (cond
-            ((null cfd) (alnr-acc-loop lfd am1 cap wall-off-s svc max-frame))
-            ((fx>= (len (map-keys am1)) cap)
-             (net/acr-tcp-close cfd)
-             (alnr-acc-loop lfd am1 cap wall-off-s svc max-frame))
-            (t
-             (let (((p (pid sym))
-                    (spawn (lambda ()
-                             (alnr-conn-loop cfd "" 0 0 0 wall-off-s svc max-frame (strbuf-new 512)))
-                           nil)))
-               (monitor p)
-               (alnr-acc-loop lfd (put am1 p cfd) cap wall-off-s svc max-frame))))))))
+          (if (null cfd)
+            (alnr-acc-loop lfd am1 cap wall-off-s svc max-frame)
+            (let ((am2 (if (fx>= (len (map-keys am1)) cap) (alnr-drain-downs am1) am1)))
+              (if (fx>= (len (map-keys am2)) cap)
+                (progn
+                  (net/acr-tcp-close cfd)
+                  (alnr-acc-loop lfd am2 cap wall-off-s svc max-frame))
+                (let (((p (pid sym))
+                       (spawn (lambda ()
+                                (alnr-conn-loop cfd "" 0 0 0 wall-off-s svc max-frame (strbuf-new 512)))
+                              nil)))
+                  (monitor p)
+                  (alnr-acc-loop lfd (put am2 p cfd) cap wall-off-s svc max-frame)))))))))
 
   ;; Close rolled-back listener FDs cleanly (before any acceptor spawns -> zero double-close).
   (def- alnr-close-lfds ((lfds (list i64))) -> bool !io

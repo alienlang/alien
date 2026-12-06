@@ -428,6 +428,12 @@
     (let ((fd (get active p)))
       (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
 
+  ;; Drain all queued DOWN notifications non-blockingly (selective receive preserves stop).
+  (def- dev-reap-pending-downs ((active (map (pid sym) i64))) -> (map (pid sym) i64) (!io !actors)
+    (recv-match
+      ((list 'down p _reason) (dev-reap-pending-downs (dev-reap-conn active p)))
+      ((:after 0) active)))
+
   ;; Interrupt any remaining pre-upgrade or upgraded workers when the server stops.
   (def- dev-kill-workers ((ps (list (pid sym)))) -> bool !actors
     (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (dev-kill-workers (cdr ps)))))
@@ -461,15 +467,18 @@
        (dev-acceptor-loop lfd cfg hub (dev-reap-conn active p)))
       ((:after 0)
        (let ((cfd (net/acr-tcp-accept-opt lfd 50)))
-         (cond
-           ((null cfd) (dev-acceptor-loop lfd cfg hub active))
-           ((fx>= (len (map-keys active)) 64)
-            (net/acr-tcp-close cfd)
-            (dev-acceptor-loop lfd cfg hub active))
-           (t
-            (let (((p (pid sym)) (spawn (lambda () (handle-dev-conn cfd cfg hub)) nil)))
-              (monitor p)
-              (dev-acceptor-loop lfd cfg hub (put active p cfd)))))))))
+         (if (null cfd)
+           (dev-acceptor-loop lfd cfg hub active)
+           (let ((a1 (if (fx>= (len (map-keys active)) 64)
+                       (dev-reap-pending-downs active)
+                       active)))
+             (if (fx>= (len (map-keys a1)) 64)
+               (progn
+                 (net/acr-tcp-close cfd)
+                 (dev-acceptor-loop lfd cfg hub a1))
+               (let (((p (pid sym)) (spawn (lambda () (handle-dev-conn cfd cfg hub)) nil)))
+                 (monitor p)
+                 (dev-acceptor-loop lfd cfg hub (put a1 p cfd))))))))))
 
   ;; Build the effective DevHostCfg with default loopback Origin allowlist for bound port bp when empty.
   (def- cfg-with-bound-origins ((cfg DevHostCfg) (bp i64)) -> DevHostCfg
