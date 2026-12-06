@@ -1,10 +1,11 @@
-// [Alien pure view (js) | 77 fns, 1 structs | 0 effectful]
+// [Alien pure view (js) | 78 fns, 1 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -388,15 +389,48 @@ function acr_quic_crypto__protectLongRaw(ptype, dcid, scid, token, pn, largestAc
 }
 
 /**
+ * True when cipher is a supported QUIC suite, key/hp/iv lengths match it, the header form bit of pkt
+ * matches long, and pnoff/end bound a sample-sized protected region inside pkt (fail closed otherwise).
+ */
+// local
+/** @param {bigint} cipher @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {boolean} long @param {string} key @param {string} iv @param {string} hp @returns {boolean} */
+function acr_quic_crypto__unprotectArgsOk(cipher, pkt, pnoff, end, long, key, iv, hp) {
+  const klen = acr_quic_crypto__quicKeyLen(cipher);
+  return (
+    (
+      al_bool((cipher === acr_quic_crypto__cipherAes128Gcm())) ||
+      (
+        al_bool((cipher === acr_quic_crypto__cipherAes256Gcm())) ||
+        al_bool((cipher === acr_quic_crypto__cipherChacha20Poly1305()))
+      )
+    ) &&
+    (
+      al_bool((al_len(key) === klen)) &&
+      (
+        al_bool((al_len(hp) === klen)) &&
+        (
+          al_bool((al_len(iv) === 12n)) &&
+          (
+            al_bool((pnoff >= 1n)) &&
+            (
+              al_bool((al_wrap((pnoff + 20n)) <= end)) &&
+              (al_bool((end <= al_len(pkt))) && al_eq(long, al_bool((!((al_at(pkt, 0n) & 128n) === 0n)))))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
  * Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or
  * nil; a short header Key Phase of 1 is accepted only when kp-ok, reserved bits are left to the caller.
  */
 // local
 /** @param {bigint} cipher @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {boolean} long @param {string} key @param {string} iv @param {string} hp @param {bigint} largest @param {boolean} kpOk @returns {([bigint, [string, bigint]] | null)} */
 function acr_quic_crypto__unprotectCore(cipher, pkt, pnoff, end, long, key, iv, hp, largest, kpOk) {
-  if (((!(al_len(key) === acr_quic_crypto__quicKeyLen(cipher))) ||
-    (al_wrap((pnoff + 20n)) > end) ||
-    (end > al_len(pkt)))) {
+  if ((!(al_truthy(acr_quic_crypto__unprotectArgsOk(cipher, pkt, pnoff, end, long, key, iv, hp))))) {
     return null;
   } else {
     const mask = acr_quic_crypto__quicHpMaskFor(cipher, hp, al_sub(pkt, al_wrap((pnoff + 4n)), al_wrap((pnoff + 20n))));
@@ -423,9 +457,9 @@ function acr_quic_crypto__unprotectCore(cipher, pkt, pnoff, end, long, key, iv, 
  * strict additionally rejects a short header Key Phase of 1.
  */
 // local
-/** @param {bigint} b0 @param {boolean} strict @returns {boolean} */
-function acr_quic_crypto__reservedOk(b0, strict) {
-  if ((!((b0 & 128n) === 0n))) {
+/** @param {bigint} b0 @param {boolean} long @param {boolean} strict @returns {boolean} */
+function acr_quic_crypto__reservedOk(b0, long, strict) {
+  if (al_truthy(long)) {
     return al_bool(((b0 & 12n) === 0n));
   } else {
     return al_bool(((b0 & (al_truthy(strict) ? 28n : 24n)) === 0n));
@@ -449,7 +483,7 @@ function acr_quic_crypto__unprotectRawAny(pkt, pnoff, end, long, key, iv, hp, la
 /** @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {boolean} long @param {string} key @param {string} iv @param {string} hp @param {bigint} largest @returns {([bigint, [string, bigint]] | null)} */
 function acr_quic_crypto__unprotectRaw(pkt, pnoff, end, long, key, iv, hp, largest) {
   const r = acr_quic_crypto__unprotectRawAny(pkt, pnoff, end, long, key, iv, hp, largest);
-  if (((r === null) || (!(al_truthy(acr_quic_crypto__reservedOk(tail(tail(r)), true)))))) {
+  if (((r === null) || (!(al_truthy(acr_quic_crypto__reservedOk(tail(tail(r)), long, true)))))) {
     return null;
   } else {
     return r;
@@ -463,7 +497,7 @@ function acr_quic_crypto__unprotectRaw(pkt, pnoff, end, long, key, iv, hp, large
 /** @param {bigint} cipher @param {string} pkt @param {bigint} pnoff @param {bigint} end @param {boolean} long @param {string} key @param {string} iv @param {string} hp @param {bigint} largest @returns {([bigint, [string, bigint]] | null)} */
 function acr_quic_crypto__unprotectCipher(cipher, pkt, pnoff, end, long, key, iv, hp, largest) {
   const r = acr_quic_crypto__unprotectCore(cipher, pkt, pnoff, end, long, key, iv, hp, largest, true);
-  if (((r === null) || (!(al_truthy(acr_quic_crypto__reservedOk(tail(tail(r)), null)))))) {
+  if (((r === null) || (!(al_truthy(acr_quic_crypto__reservedOk(tail(tail(r)), long, null)))))) {
     return null;
   } else {
     return r;
