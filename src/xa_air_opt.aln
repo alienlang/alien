@@ -1556,3 +1556,236 @@
 (def xa-air-opt-dce-fn (fn)
   (let ((dr (xa-air-opt-dce-core (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn))))
     (if (null (cdr dr)) fn (xa-air-opt-rebuild-fn fn (car dr)))))
+
+;;; ============================================================================
+;;; 0b. Branchless f64 Min/Max Fusion (AIR-L, xa-air-opt-l-fminmax-fn)
+;;; ============================================================================
+;;; A block ending `(br c T F)` whose `c` is an `l.fcmp olt|ogt x y` of the same block, where the two arms differ only
+;;; in one f64 value t (on T) / f (on F) with {t, f} = {x, y}, takes the selected value without branching: either both
+;;; edges reach one block J with arguments equal except at one position, or T and F are empty parameterless blocks whose
+;;; terminators (`ret`, `jump`, `tailcall`, `tailcall.u`) are equal but for that one operand (directly or inside a
+;;; `jump` target's arguments). `(x < y) ? x : y` is `l.fmin x y`, `(x < y) ? y : x` (= `(y > x) ? y : x`) is
+;;; `l.fmax y x`, and symmetrically for `ogt`; l.fmin / l.fmax are exactly that select (x86-64 minsd / maxsd, AArch64
+;;; fcmp + fcsel, a wasm select), so every NaN and signed-zero operand pair keeps its value bit-for-bit. Any other
+;;; predicate is left alone: `(a <= b) ? a : b` already differs from minsd at -0.0 / +0.0 and at NaN. A loop-carried
+;;; reduction stays a branch: when the selected value flows back (through block parameters) into the parameter holding
+;;; one of its operands (`lo = (x < lo) ? x : lo`), the rarely changing extreme makes the branch almost perfectly
+;;; predicted, while a select would put its latency on the loop's dependency chain every iteration.
+
+;; Canonical ordered strict predicate of an `l.fcmp` operand list, "olt" or "ogt" (aliases included), else nil.
+(def xa-air-opt-l-fmm-pred (args)
+  (let ((p (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)) (str (xa-air-v-op-arg1 (car args))) "")))
+    (cond
+      ((or (equal p "olt") (equal p "lt") (equal p "<")) "olt")
+      ((or (equal p "ogt") (equal p "gt") (equal p ">")) "ogt")
+      (t nil))))
+
+;; The `l.fcmp` instruction of `insts` that defines `c` (scanning back from index `i`), or nil.
+(def xa-air-opt-l-fmm-def (insts (i i64) c)
+  (if (fx< i 0)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (ds (xa-air-inst-dsts ins)))
+      (if (and (pairp ds) (equal (str (car (car ds))) (str c)))
+        (if (equal (str (xa-air-inst-op ins)) "l.fcmp") ins nil)
+        (xa-air-opt-l-fmm-def insts (fx- i 1) c)))))
+
+;; Index of the only position where operand lists `xs` and `ys` (equal length) differ, else -1.
+(def xa-air-opt-l-fmm-diff (xs ys (i i64) (k i64)) -> i64
+  (cond
+    ((and (null xs) (null ys)) k)
+    ((or (null xs) (null ys)) -1)
+    ((equal (car xs) (car ys)) (xa-air-opt-l-fmm-diff (cdr xs) (cdr ys) (fx+ i 1) k))
+    ((fx>= k 0) -1)
+    (t (xa-air-opt-l-fmm-diff (cdr xs) (cdr ys) (fx+ i 1) i))))
+
+;; `(op p q)` computing what a `br` on `l.fcmp pred x y` passes (`tv` when true, `fv` when false), or nil.
+(def xa-air-opt-l-fmm-sel (pred x y tv fv)
+  (cond
+    ((and (equal tv x) (equal fv y)) (list (if (equal pred "olt") "l.fmin" "l.fmax") x y))
+    ((and (equal tv y) (equal fv x)) (list (if (equal pred "olt") "l.fmax" "l.fmin") y x))
+    (t nil)))
+
+;; Copy of operand list `xs` with position `k` replaced by `op`.
+(def xa-air-opt-l-fmm-put (xs (k i64) op (i i64) acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-air-opt-l-fmm-put (cdr xs) k op (fx+ i 1) (cons (if (fx= i k) op (car xs)) acc))))
+
+;; `(args k1 k2)` locating the one differing operand of two operand lists: top-level position k1 (k2 = -1), or
+;; position k2 inside the `blk-ref` both lists hold at k1 (same target). Nil unless exactly one operand differs.
+(def xa-air-opt-l-fmm-path (xs ys)
+  (let ((k1 (xa-air-opt-l-fmm-diff xs ys 0 -1)))
+    (if (fx< k1 0)
+      nil
+      (let ((a (nth k1 xs))
+            (b (nth k1 ys)))
+        (if (and (eq (xa-air-v-op-tag a) 'blk-ref) (eq (xa-air-v-op-tag b) 'blk-ref)
+                 (equal (xa-air-v-op-arg1 a) (xa-air-v-op-arg1 b)))
+          (let ((k2 (xa-air-opt-l-fmm-diff (xa-air-v-op-arg2 a) (xa-air-v-op-arg2 b) 0 -1)))
+            (if (fx< k2 0) nil (list xs k1 k2)))
+          (list xs k1 -1))))))
+
+;; The operand at path `p` (xa-air-opt-l-fmm-path) of operand list `xs`.
+(def xa-air-opt-l-fmm-at (xs p)
+  (if (fx< (nth 2 p) 0) (nth (nth 1 p) xs) (nth (nth 2 p) (xa-air-v-op-arg2 (nth (nth 1 p) xs)))))
+
+;; Operand list `xs` with the operand at path `p` replaced by `op`.
+(def xa-air-opt-l-fmm-set (xs p op)
+  (let ((k1 (nth 1 p))
+        (k2 (nth 2 p)))
+    (if (fx< k2 0)
+      (xa-air-opt-l-fmm-put xs k1 op 0 nil)
+      (let ((r (nth k1 xs)))
+        (xa-air-opt-l-fmm-put xs k1 (list 'blk-ref (xa-air-v-op-arg1 r) (xa-air-opt-l-fmm-put (xa-air-v-op-arg2 r) k2 op 0 nil))
+          0 nil)))))
+
+;; The empty, parameterless and attribute-free block the argument-free target `r` names, or nil.
+(def xa-air-opt-l-fmm-arm (r blocks blkidx)
+  (let ((bi (if (null (xa-air-v-op-arg2 r)) (get blkidx (xa-air-v-op-arg1 r)) nil)))
+    (if (null bi)
+      nil
+      (let ((b (vec-ref blocks bi)))
+        (if (and (null (xa-air-blk-params b)) (fx= (vec-len (xa-air-blk-insts b)) 0) (null (xa-air-blk-attrs b))
+                 (not (null (xa-air-blk-term b))))
+          b
+          nil)))))
+
+;; `(term-op attrs src t-args f-args path)` of the select a `br` with targets `r1` / `r2` performs (see the section
+;; comment), or nil: one block J reached with different arguments, or two empty arms with matching terminators.
+(def xa-air-opt-l-fmm-shape (r1 r2 term blocks blkidx)
+  (if (equal (xa-air-v-op-arg1 r1) (xa-air-v-op-arg1 r2))
+    (let ((p (xa-air-opt-l-fmm-path (list r1) (list r2))))
+      (if (null p) nil (list "jump" nil (xa-air-term-src term) (list r1) (list r2) p)))
+    (let* ((b1 (xa-air-opt-l-fmm-arm r1 blocks blkidx))
+           (b2 (if (null b1) nil (xa-air-opt-l-fmm-arm r2 blocks blkidx)))
+           (t1 (if (null b2) nil (xa-air-blk-term b1)))
+           (t2 (if (null b2) nil (xa-air-blk-term b2)))
+           (op (if (null b2) "" (str (xa-air-term-op t1)))))
+      (if (and (not (null b2)) (equal op (str (xa-air-term-op t2)))
+               (or (equal op "ret") (equal op "jump") (equal op "tailcall") (equal op "tailcall.u"))
+               (equal (xa-air-term-attrs t1) (xa-air-term-attrs t2)))
+        (let ((p (xa-air-opt-l-fmm-path (xa-air-term-args t1) (xa-air-term-args t2))))
+          (if (null p) nil (list op (xa-air-term-attrs t1) (xa-air-term-src t1) (xa-air-term-args t1) (xa-air-term-args t2) p)))
+        nil))))
+
+;; Name of the block parameter receiving the selected value at path `p` of operand list `xs` (the parameter of the
+;; `blk-ref` target at the inner position), or nil when the value leaves through a `ret` / `tailcall` operand.
+(def xa-air-opt-l-fmm-dest (xs p blocks blkidx)
+  (if (fx< (nth 2 p) 0)
+    nil
+    (let ((bi (get blkidx (xa-air-v-op-arg1 (nth (nth 1 p) xs)))))
+      (if (null bi) nil (xa-air-v-param-name (nth (nth 2 p) (xa-air-blk-params (vec-ref blocks bi))))))))
+
+;; Pushes onto `acc` the names of the parameters of `tparams` that edge arguments `as` pass `(var n)` to.
+(def xa-air-opt-l-fmm-flow-args (as tparams n acc)
+  (if (or (not (pairp as)) (not (pairp tparams)))
+    acc
+    (xa-air-opt-l-fmm-flow-args (cdr as) (cdr tparams) n
+      (if (and (eq (xa-air-v-op-tag (car as)) 'var) (equal (xa-air-v-op-arg1 (car as)) n))
+        (cons (xa-air-v-param-name (car tparams)) acc)
+        acc))))
+
+;; Pushes onto `acc` the parameters that the `blk-ref` operands among `ops` pass `(var n)` to.
+(def xa-air-opt-l-fmm-flow-refs (ops n blocks blkidx acc)
+  (if (not (pairp ops))
+    acc
+    (let* ((o (car ops))
+           (bi (if (eq (xa-air-v-op-tag o) 'blk-ref) (get blkidx (xa-air-v-op-arg1 o)) nil)))
+      (xa-air-opt-l-fmm-flow-refs (cdr ops) n blocks blkidx
+        (if (null bi)
+          acc
+          (xa-air-opt-l-fmm-flow-args (xa-air-v-op-arg2 o) (xa-air-blk-params (vec-ref blocks bi)) n acc))))))
+
+;; Pushes onto `acc` every block parameter some terminator of blocks b..nb-1 passes `(var n)` to.
+(def xa-air-opt-l-fmm-flows (blocks (b i64) (nb i64) n blkidx acc)
+  (if (fx>= b nb)
+    acc
+    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+      (xa-air-opt-l-fmm-flows blocks (fx+ b 1) nb n blkidx
+        (if (null tm) acc (xa-air-opt-l-fmm-flow-refs (xa-air-term-args tm) n blocks blkidx acc))))))
+
+;; True when a name of worklist `wl` reaches, through block-parameter edges, operand name `xn` or `yn`: the select is
+;; a loop-carried reduction. A walk past `fuel` names counts as one (keeping the branch is always correct).
+(def xa-air-opt-l-fmm-carried-p (wl seen blocks blkidx xn yn (fuel i64))
+  (cond
+    ((null wl) nil)
+    ((has seen (car wl)) (xa-air-opt-l-fmm-carried-p (cdr wl) seen blocks blkidx xn yn fuel))
+    ((or (equal (car wl) xn) (equal (car wl) yn) (fx<= fuel 0)) t)
+    (t (xa-air-opt-l-fmm-carried-p
+         (xa-air-opt-l-fmm-flows blocks 0 (vec-len blocks) (car wl) blkidx (cdr wl)) (put seen (car wl) t)
+         blocks blkidx xn yn (fx- fuel 1)))))
+
+;; `(sel shape fcmp-inst)` when block `blk` ends in a fusable min/max `br` (see the section comment), else nil.
+(def xa-air-opt-l-fmm-match (blk blocks blkidx valtbl)
+  (let* ((term (xa-air-blk-term blk))
+         (targs (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")) (xa-air-term-args term) nil))
+         (shp (if (and (pairp targs) (fx= (xa-list-len targs) 3) (eq (xa-air-v-op-tag (nth 0 targs)) 'var)
+                       (eq (xa-air-v-op-tag (nth 1 targs)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 targs)) 'blk-ref))
+                (xa-air-opt-l-fmm-shape (nth 1 targs) (nth 2 targs) term blocks blkidx)
+                nil))
+         (insts (xa-air-blk-insts blk))
+         (ci (if (null shp) nil (xa-air-opt-l-fmm-def insts (fx- (vec-len insts) 1) (xa-air-v-op-arg1 (nth 0 targs)))))
+         (cargs (if (null ci) nil (xa-air-inst-args ci)))
+         (pred (if (or (null ci) (not (fx= (xa-list-len cargs) 3))) nil (xa-air-opt-l-fmm-pred cargs)))
+         (tv (if (null pred) nil (xa-air-opt-l-fmm-at (nth 3 shp) (nth 5 shp))))
+         (fv (if (null pred) nil (xa-air-opt-l-fmm-at (nth 4 shp) (nth 5 shp)))))
+    (if (and (not (null pred)) (eq (xa-air-v-op-tag tv) 'var) (eq (xa-air-v-op-tag fv) 'var)
+             (xa-air-v-type-is-p (xa-air-v-op-type tv valtbl) "f64") (xa-air-v-type-is-p (xa-air-v-op-type fv valtbl) "f64"))
+      (let* ((sel (xa-air-opt-l-fmm-sel pred (nth 1 cargs) (nth 2 cargs) tv fv))
+             (dst (if (null sel) nil (xa-air-opt-l-fmm-dest (nth 3 shp) (nth 5 shp) blocks blkidx))))
+        (cond
+          ((null sel) nil)
+          ((and (not (null dst))
+                (xa-air-opt-l-fmm-carried-p (list dst) (map) blocks blkidx (xa-air-v-op-arg1 (nth 1 cargs))
+                  (xa-air-v-op-arg1 (nth 2 cargs)) 64))
+           nil)
+          (t (list sel shp ci))))
+      nil)))
+
+;; Block `blk` rewritten for match `m` (xa-air-opt-l-fmm-match): the select appended as `(= (nm f64) (op p q))` and
+;; the `br` replaced by the arms' common terminator taking `nm` at the differing operand.
+(def xa-air-opt-l-fmm-rewrite (blk m nm)
+  (let* ((sel (nth 0 m))
+         (shp (nth 1 m))
+         (insts (xa-air-blk-insts blk))
+         (si (xa-air-mk-inst (list (list nm "f64")) (nth 0 sel) (list (nth 1 sel) (nth 2 sel)) nil
+               (xa-air-inst-src (nth 2 m)) nil)))
+    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+      (xa-air-opt-licm-vec-append insts 0 (vec-len insts) (list si) nil)
+      (xa-air-mk-term (nth 0 shp) (xa-air-opt-l-fmm-set (nth 3 shp) (nth 5 shp) (list 'var nm)) (nth 2 shp) (nth 1 shp))
+      (xa-air-blk-attrs blk))))
+
+;; First `(name . n)` with name `fmm_<n>` (n counting up) unused by the value table and the block index.
+(def xa-air-opt-l-fmm-fresh ((n i64) valtbl blkidx)
+  (let ((nm (cat "fmm_" (str n))))
+    (if (or (not (null (get valtbl nm))) (not (null (get blkidx nm))))
+      (xa-air-opt-l-fmm-fresh (fx+ n 1) valtbl blkidx)
+      (cons nm n))))
+
+;; Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+(def xa-air-opt-l-fmm-scan (blocks (b i64) (nb i64) valtbl blkidx (n i64) acc changed)
+  (if (fx>= b nb)
+    (cons (reverse acc) changed)
+    (let* ((blk (vec-ref blocks b))
+           (m (xa-air-opt-l-fmm-match blk blocks blkidx valtbl)))
+      (if (null m)
+        (xa-air-opt-l-fmm-scan blocks (fx+ b 1) nb valtbl blkidx n (cons blk acc) changed)
+        (let ((nr (xa-air-opt-l-fmm-fresh n valtbl blkidx)))
+          (xa-air-opt-l-fmm-scan blocks (fx+ b 1) nb valtbl blkidx (fx+ (cdr nr) 1)
+            (cons (xa-air-opt-l-fmm-rewrite blk m (car nr)) acc) t))))))
+
+;; Fuses every branchy f64 min/max `br` of `fn` into l.fmin / l.fmax. It runs on the cleaned CFG (after
+;; xa-air-opt-l-fn-core: threaded joins, no dead arm code); a rewrite only drops edges (a duplicate one, or the edges to
+;; two arms the block replicates), so block ids stay valid. Arms left without a predecessor are pruned, and DCE drops
+;; each `l.fcmp` the `br` was its only use of.
+(def xa-air-opt-l-fminmax-fn (fn)
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (if (fx<= (vec-len blocks) 1)
+      fn
+      (let ((r (xa-air-opt-l-fmm-scan blocks 0 (vec-len blocks) (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn) 0 nil nil)))
+        (if (null (cdr r))
+          fn
+          (xa-air-opt-dce-fn
+            (xa-air-opt-prune-unreachable
+              (xa-air-opt-rebuild-fn-bi fn (xa-air-list-to-vec (car r)) (xa-air-fn-blkidx fn)))))))))

@@ -30,7 +30,8 @@
         ((fx= c2 101) (equal op "l.eq"))
         ((fx= c2 102) (or (equal op "l.fix.word") (equal op "l.fadd") (equal op "l.fsub")
                           (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
-                          (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fcmp")))
+                          (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fcmp") (equal op "l.fmin")
+                          (equal op "l.fmax")))
         ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
         ((fx= c2 108) (or (equal op "l.load") (equal op "l.loadx") (equal op "l.load.imm")
                           (equal op "l.lt") (equal op "l.le")))
@@ -2738,11 +2739,12 @@
 ;; Public AIR-L Entry Points
 ;; Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
 ;; folding, CFG/param simplification, availability GVN, consecutive same-condition diamond fusion, post-GVN CFG
-;; merge when edges changed, pruning, DCE, and alloc coalescing, followed by natural-loop invariant code
-;; motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`) functions the counted-loop pass (xa-air-opt-loop-fn), and,
-;; last, writable-flag threading between chained in-place FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
+;; merge when edges changed, pruning, DCE, and alloc coalescing, then branchless f64 min/max fusion
+;; (xa-air-opt-l-fminmax-fn), natural-loop invariant code motion (xa-air-opt-licm-fn), on `-O2` (`loop-opt`)
+;; functions the counted-loop pass (xa-air-opt-loop-fn), and, last, writable-flag threading between chained in-place
+;; FBIP updates (xa-air-opt-pwf-fn, which must see the final CFG).
 (def xa-air-opt-l-fn (fn0)
-  (xa-air-opt-pwf-fn (xa-air-opt-loop-fn (xa-air-opt-licm-fn (xa-air-opt-l-fn-core fn0)))))
+  (xa-air-opt-pwf-fn (xa-air-opt-loop-fn (xa-air-opt-licm-fn (xa-air-opt-l-fminmax-fn (xa-air-opt-l-fn-core fn0))))))
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 ;; (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.

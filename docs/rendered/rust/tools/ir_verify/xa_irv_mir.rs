@@ -758,8 +758,8 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
 
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
-/// I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
-/// probe 182 and reserved 184..185); label ops route to `xav-amir-check-inst-labels`.
+/// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191; rejects Win64
+/// probe 182); label ops route to `xav-amir-check-inst-labels`.
 pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
@@ -772,9 +772,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
-            (op == 182) ||
-            (op == 184) ||
-            (op == 185)) {
+            (op == 182)) {
             concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..191: ", op.to_string())
         } else {
             match op {
@@ -937,7 +935,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid movdqu-mx operand in op 151")
                     }
                 }
-                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 => {
+                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 | 184 | 185 => {
                     if ((alen == 3) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {

@@ -458,7 +458,7 @@
 
 ;; True if `ins` reads NZCV flags.
 (def xa-be-a64-ccsw-reads-flags-p (ins)
-  (case (car ins) ((bcond bcond-far cset csel csinc csinv csneg ccmp-i) t) (else nil)))
+  (case (car ins) ((bcond bcond-far cset csel csinc csinv csneg ccmp-i fcsel-d) t) (else nil)))
 
 ;; Check whether straight-line `xs` reads `x16` or `x17` before defining it, or reads NZCV before defining it.
 (def xa-be-a64-ccsw-setup-ok-p (xs d16 d17 df)

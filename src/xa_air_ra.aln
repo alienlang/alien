@@ -1001,7 +1001,7 @@
       (equal opstr "l.sub.ovf") (equal opstr "h.fx.add") (equal opstr "h.fx.sub")
       (equal opstr "h.fx.and") (equal opstr "h.fx.or") (equal opstr "h.fx.xor")
       (equal opstr "l.fadd") (equal opstr "l.fsub") (equal opstr "l.fmul")
-      (equal opstr "l.fdiv")))
+      (equal opstr "l.fdiv") (equal opstr "l.fmin") (equal opstr "l.fmax")))
 
 ;; Resolves an AIR instruction's destination names to their MIR vreg IDs.
 (def xa-air-ra-bridge-dst-vids (dsts vmap acc)

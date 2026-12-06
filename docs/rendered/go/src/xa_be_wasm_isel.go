@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1389,6 +1389,23 @@ func xaBeWasmFbin(ins any, o64 any, o32 any, fx any, mc any, acc any) any {
 	), alTail(r))
 }
 
+// Lower l.fmin / l.fmax (exact `(a < b) ? a : b` / `(a > b) ? a : b`) as `select a b (f64.lt|f64.gt a b)`: the
+// ordered compare is false on NaN, so NaN and equal (signed-zero) operands pick `b` as on x86-64 and AArch64 (never
+// the NaN-propagating, zero-ordering `f64.min` / `f64.max`).
+func xaBeWasmFminmax(ins any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	d := alHead(xaAirInstDsts(ins))
+	tf := alGet(fx, "tf")
+	tf2 := alGet(fx, "tf2")
+	r0 := xaBeWasmOp(nth(0, args), 124, nil, fx, mc, acc)
+	a0 := xaObjWasmLocalSet(tf, alHead(r0))
+	r1 := xaBeWasmOp(nth(1, args), 124, nil, fx, alTail(r0), a0)
+	a1 := xaObjWasmLocalSet(tf2, alHead(r1))
+	ab := xaObjWasmLocalGet(tf2, xaObjWasmLocalGet(tf, a1))
+	cmp := alCons(func() any { if alEqual(alStr(xaAirInstOp(ins)), "l.fmin") { return 99 }; return 100 }(), xaObjWasmLocalGet(tf2, xaObjWasmLocalGet(tf, ab)))
+	return alCons(xaBeWasmSet(xaAirVDstName(d), 124, fx, xaObjWasmSelect(cmp)), alTail(r1))
+}
+
 // Lower l.fcmp (pred a b) producing b1, covering ordered and unordered IEEE predicates.
 func xaBeWasmFcmp(ins any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
@@ -2315,6 +2332,7 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		"l.fma"(xaBeWasmEmitFma(ins, fx, mc, acc)),
 		"l.fmsub"(xaBeWasmEmitFmaEx(ins, true, fx, mc, acc)),
 		"l.fcmp"(xaBeWasmFcmp(ins, fx, mc, acc)),
+		"l.fmin"("l.fmax")(xaBeWasmFminmax(ins, fx, mc, acc)),
 		"l.zext"(
 			"l.sext",
 			"l.trunc",

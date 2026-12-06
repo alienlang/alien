@@ -1220,31 +1220,39 @@
                  (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.i64" (list (list 'var (car sr))) (cdr sr))))))
     (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr)))))
 
-;; Lower `(f64->int x)` on a known f64 inline: truncate with `l.cvt.i64.f64` and tag when the result is a fixnum;
-;; NaN, infinities and |x| >= 2^60 take the cold `rt_b_f64_to_int` path (BigInt or error) on a re-boxed operand.
-(def xa-air-h2l-emit-f64-to-int (x-op dst st)
-  (let* ((src (xa-air-h2l-st-src st))
-         (fr (xa-air-h2l-unbox-f64-chk x-op t nil src st))
-         (fv (car fr))
-         (ir (xa-air-h2l-emit-fresh "i64" "l.cvt.i64.f64" (list (list 'var fv)) (cdr fr)))
-         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car ir)) (list 'imm-i 3)) (cdr ir)))
-         (bkr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car shr)) (list 'imm-i 3)) (cdr shr)))
-         (okr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car bkr)) (list 'var (car ir))) (cdr bkr)))
-         (brf (xa-air-h2l-fresh-blk (cdr okr)))
-         (fblk (car brf))
-         (brs (xa-air-h2l-fresh-blk (cdr brf)))
+;; Selects the `f64->int` (`rt_b_f64_to_int`) and `int` (`rt_b_int`) sites the H-to-L lowering may take inline (one
+;; tagged operand and a destination). The box-elision scan applies the same test, so such a site reads its operand
+;; from `f64-unbox-map` when the producer's box was elided (`int` inlines only a proven or unboxed f64 operand).
+(def xa-air-h2l-f2i-p (cname args valtbl dst)
+  (and (or (equal cname "rt_b_f64_to_int") (equal cname "rt_b_int")) (fx= (xa-list-len args) 2) (not (null dst))
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")))
+
+;; Lowers `(f64->int x)` (or `(int x)` on an f64) inline with no allocation: the unboxed f64 (an elided box's value,
+;; a proven f64's payload or a checked box) truncated by `l.cvt.i64.f64` and tagged in place when it round-trips the
+;; 3-bit tag shift (|x| < 2^60; NaN, infinities and |x| >= 2^63 truncate to INT64_MIN, which never does). Anything
+;; else joins from a cold `rtn` call on the original operand or a re-box of an elided one, so a BigInt from 2^60 up,
+;; the range error and a non-f64 operand stay exactly the runtime's.
+(def xa-air-h2l-emit-f64-to-int (rtn x-op kf dst st)
+  (let* ((uv (xa-air-h2l-lookup-unboxed-f64 x-op st))
+         (src (xa-air-h2l-st-src st))
+         (brs (xa-air-h2l-fresh-blk st))
          (sblk (car brs))
          (brj (xa-air-h2l-fresh-blk (cdr brs)))
          (jblk (car brj))
-         (st1 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car okr) fblk nil sblk nil src) (cdr brj)))
-         (st2 (xa-air-h2l-open-blk fblk nil nil st1))
-         (wr (xa-air-h2l-emit-fresh "val" "l.fix.word" (list (list 'var (car shr))) st2))
-         (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car wr)) src) (cdr wr)))
-         (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
-         (bx (xa-air-h2l-box-f64-to fv nil nil nil st4))
-         (cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_f64_to_int") (list 'var (car bx))) (cdr bx)))
-         (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
-    (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st5)))
+         (fr (xa-air-h2l-unbox-f64-chk x-op kf sblk src (cdr brj)))
+         (ir (xa-air-h2l-emit-fresh "i64" "l.cvt.i64.f64" (list (list 'var (car fr))) (cdr fr)))
+         (shr (xa-air-h2l-emit-fresh "i64" "l.shl" (list (list 'var (car ir)) (list 'imm-i 3)) (cdr ir)))
+         (bkr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car shr)) (list 'imm-i 3)) (cdr shr)))
+         (st1 (xa-air-h2l-word-guard "l.eq" (list (list 'var (car bkr)) (list 'var (car ir))) sblk src (cdr bkr)))
+         (wr (xa-air-h2l-emit-fresh-attrs "val" "l.fix.word" (list (list 'var (car shr))) (list (list "tag0" t)) st1))
+         (st2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car wr)) src) (cdr wr)))
+         (st3 (xa-air-h2l-open-blk sblk nil (list "cold") st2))
+         (ar (if (null uv)
+               (cons x-op st3)
+               (let ((bx (xa-air-h2l-box-f64-to uv nil nil nil st3))) (cons (list 'var (car bx)) (cdr bx)))))
+         (cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rtn) (car ar)) (cdr ar)))
+         (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
+    (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4)))
 
 ;; Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 ;; fixnum convert or cold `rt_b_f64` + unbox).
@@ -1786,11 +1794,11 @@
 ;; Otherwise preserve the original call with its rewritten operands.
 (def- xa-air-h2l-lower-rt-number (ins dsts orig-args args facts src attrs valtbl blocks st0 kmap dst ak1 cname blop cpred)
   (cond
-    ((and (equal cname "rt_b_f64_to_int") (fx= (xa-list-len args) 2) (not (null dst))
-          (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
-          (or (not (null (xa-air-h2l-lookup-unboxed-f64 (nth 1 args) st0)))
+    ((and (xa-air-h2l-f2i-p cname args valtbl dst)
+          (or (equal cname "rt_b_f64_to_int")
+              (not (null (xa-air-h2l-lookup-unboxed-f64 (nth 1 args) st0)))
               (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64")))
-     (xa-air-h2l-emit-f64-to-int (nth 1 args) dst st0))
+     (xa-air-h2l-emit-f64-to-int cname (nth 1 args) (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64") dst st0))
     ((and (equal cname "rt_b_f64") (fx= (xa-list-len args) 2)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
      (let* ((b-const (xa-air-h2l-const-fixnum (nth 1 args) valtbl blocks))

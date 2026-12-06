@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 93 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2563,13 +2563,33 @@ pub fn xa_air_h2l_emit_f64_from_fix(x_op: Val, a_const: Val, dst: Val, facts: Va
     tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
 }
 
-/// Lower `(f64->int x)` on a known f64 inline: truncate with `l.cvt.i64.f64` and tag when the result is a fixnum;
-/// NaN, infinities and |x| >= 2^60 take the cold `rt_b_f64_to_int` path (BigInt or error) on a re-boxed operand.
-pub fn xa_air_h2l_emit_f64_to_int(x_op: Val, dst: Val, st: Val) -> Val {
+/// Selects the `f64->int` (`rt_b_f64_to_int`) and `int` (`rt_b_int`) sites the H-to-L lowering may take inline (one
+/// tagged operand and a destination). The box-elision scan applies the same test, so such a site reads its operand
+/// from `f64-unbox-map` when the producer's box was elided (`int` inlines only a proven or unboxed f64 operand).
+pub fn xa_air_h2l_f2i_p(cname: Val, args: Val, valtbl: Val, dst: Val) -> Val {
+    (
+        ((cname == "rt_b_f64_to_int") || (cname == "rt_b_int")) &&
+        (
+            (xa_list_len(args) == 2) &&
+            ((!dst.is_none()) && (xa_air_v_op_type(nth(1, args), valtbl) == "val"))
+        )
+    )
+}
+
+/// Lowers `(f64->int x)` (or `(int x)` on an f64) inline with no allocation: the unboxed f64 (an elided box's value,
+/// a proven f64's payload or a checked box) truncated by `l.cvt.i64.f64` and tagged in place when it round-trips the
+/// 3-bit tag shift (|x| < 2^60; NaN, infinities and |x| >= 2^63 truncate to INT64_MIN, which never does). Anything
+/// else joins from a cold `rtn` call on the original operand or a re-box of an elided one, so a BigInt from 2^60 up,
+/// the range error and a non-f64 operand stay exactly the runtime's.
+pub fn xa_air_h2l_emit_f64_to_int(rtn: Val, x_op: Val, kf: Val, dst: Val, st: Val) -> Val {
+    let uv = xa_air_h2l_lookup_unboxed_f64(x_op, st);
     let src = xa_air_h2l_st_src(st);
-    let fr = xa_air_h2l_unbox_f64_chk(x_op, true, None, src, st);
-    let fv = head(fr);
-    let ir = xa_air_h2l_emit_fresh("i64", "l.cvt.i64.f64", vec![vec![sym("var"), fv]], tail(fr));
+    let brs = xa_air_h2l_fresh_blk(st);
+    let sblk = head(brs);
+    let brj = xa_air_h2l_fresh_blk(tail(brs));
+    let jblk = head(brj);
+    let fr = xa_air_h2l_unbox_f64_chk(x_op, kf, sblk, src, tail(brj));
+    let ir = xa_air_h2l_emit_fresh("i64", "l.cvt.i64.f64", vec![vec![sym("var"), head(fr)]], tail(fr));
     let shr = xa_air_h2l_emit_fresh(
         "i64",
         "l.shl",
@@ -2582,32 +2602,33 @@ pub fn xa_air_h2l_emit_f64_to_int(x_op: Val, dst: Val, st: Val) -> Val {
         vec![vec![sym("var"), head(shr)], vec![sym("imm-i"), 3]],
         tail(shr)
     );
-    let okr = xa_air_h2l_emit_fresh(
-        "b1",
+    let st1 = xa_air_h2l_word_guard(
         "l.eq",
         vec![vec![sym("var"), head(bkr)], vec![sym("var"), head(ir)]],
+        sblk,
+        src,
         tail(bkr)
     );
-    let brf = xa_air_h2l_fresh_blk(tail(okr));
-    let fblk = head(brf);
-    let brs = xa_air_h2l_fresh_blk(tail(brf));
-    let sblk = head(brs);
-    let brj = xa_air_h2l_fresh_blk(tail(brs));
-    let jblk = head(brj);
-    let st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(okr), fblk, None, sblk, None, src), tail(brj));
-    let st2 = xa_air_h2l_open_blk(fblk, None, None, st1);
-    let wr = xa_air_h2l_emit_fresh("val", "l.fix.word", vec![vec![sym("var"), head(shr)]], st2);
-    let st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(wr)], src), tail(wr));
-    let st4 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st3);
-    let bx = xa_air_h2l_box_f64_to(fv, None, None, None, st4);
-    let cr = xa_air_h2l_emit_fresh(
+    let wr = xa_air_h2l_emit_fresh_attrs(
         "val",
-        "call.rt",
-        vec![vec![sym("imm-sym"), "rt_b_f64_to_int"], vec![sym("var"), head(bx)]],
-        tail(bx)
+        "l.fix.word",
+        vec![vec![sym("var"), head(shr)]],
+        vec![vec!["tag0", true]],
+        st1
     );
-    let st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
-    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st5)
+    let st2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(wr)], src), tail(wr));
+    let st3 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st2);
+    let ar = if uv.is_none() {
+        cons(x_op, st3)
+    } else {
+        {
+            let bx = xa_air_h2l_box_f64_to(uv, None, None, None, st3);
+            cons(vec![sym("var"), head(bx)], tail(bx))
+        }
+    };
+    let cr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), rtn], head(ar)], tail(ar));
+    let st4 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
+    xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st4)
 }
 
 /// Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
@@ -3614,13 +3635,11 @@ fn xa_air_h2l_lower_rt_skip_ws(orig_args: Val, args: Val, valtbl: Val, blocks: V
 /// Otherwise preserve the original call with its rewritten operands.
 // local
 fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, facts: Val, src: Val, attrs: Val, valtbl: Val, blocks: Val, st0: Val, kmap: Val, dst: Val, ak1: Val, cname: Val, blop: Val, cpred: Val) -> Val {
-    if ((cname == "rt_b_f64_to_int") &&
-        (xa_list_len(args) == 2) &&
-        (!dst.is_none()) &&
-        (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
-        ((!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
+    if (al_truthy(&(xa_air_h2l_f2i_p(cname, args, valtbl, dst))) &&
+        ((cname == "rt_b_f64_to_int") ||
+            (!(xa_air_h2l_lookup_unboxed_f64(nth(1, args), st0)).is_none()) ||
             al_truthy(&(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"))))) {
-        xa_air_h2l_emit_f64_to_int(nth(1, args), dst, st0)
+        xa_air_h2l_emit_f64_to_int(cname, nth(1, args), xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "f64"), dst, st0)
     } else if ((cname == "rt_b_f64") &&
         (xa_list_len(args) == 2) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {

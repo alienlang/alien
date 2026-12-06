@@ -3682,6 +3682,7 @@ function xaBeA64ChkOneInst(ins, idx, errs) {
       case sym("csinc"):
       case sym("csinv"):
       case sym("csneg"):
+      case sym("fcsel-d"):
       {
         if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
           al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&

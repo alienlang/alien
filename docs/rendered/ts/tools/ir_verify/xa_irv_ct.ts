@@ -1054,7 +1054,9 @@ export function xcbSimdFloatP(op: bigint): boolean {
       169n,
       170n,
       175n,
-      176n
+      176n,
+      184n,
+      185n
     ]
   );
 }

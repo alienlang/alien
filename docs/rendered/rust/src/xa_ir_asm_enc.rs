@@ -309,7 +309,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 al_wrap((3 + tl))
             }
         }
-        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 => {
+        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 | 184 | 185 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 5
             } else {
@@ -1109,10 +1109,10 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_xx_raw(102, 100, nth(1, ins), nth(2, ins), acc)
         }
         184 => {
-            panic!("{}", "xa-enc-inst-raw: op 184 is reserved/unsupported");
+            xa_enc_xx_raw(242, 93, nth(1, ins), nth(2, ins), acc)
         }
         185 => {
-            panic!("{}", "xa-enc-inst-raw: op 185 is reserved/unsupported");
+            xa_enc_xx_raw(242, 95, nth(1, ins), nth(2, ins), acc)
         }
         186 => {
             xa_enc_fence_raw(nth(1, ins), acc)

@@ -1075,6 +1075,16 @@ def xaire_eval_l_float(op: str, args: XaaeAnyList, d0ty: Any):
                     )((lambda __xar_k: ((a + b) if al_equal(__xar_k, "l.fadd") else ((a - b) if al_equal(__xar_k, "l.fsub") else ((a * b) if al_equal(__xar_k, "l.fmul") else al_div(float(a), float(b))))))(op))
                 )
             )
+        case "l.fmin" | "l.fmax":
+            return xaire_req_min_arity(
+                2,
+                op,
+                args,
+                xaire_ok_star_(
+                    (a(xaire_req_f64(nth(0, args), op)))(b(xaire_req_f64(nth(1, args), op))),
+                    (True, xaire_mk_f64((a if al_truthy(xaire_fcmp(("olt" if al_equal(op, "l.fmin") else "ogt"), a, b)) else b)))
+                )
+            )
         case "l.fsqrt":
             return xaire_req_min_arity(
                 1,
