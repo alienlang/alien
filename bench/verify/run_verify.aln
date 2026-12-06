@@ -918,13 +918,25 @@
 
 ;; Blank the block or doc comment whose `/-` is at i (at a gap). Like Lean's `whitespace` (and the `/--` / `/-!`
 ;; doc-comment tokens), the body starts after the character that follows `/-`, so `/-/- -/` nests once and `/--/`
-;; does not close itself; an unterminated comment fails closed.
+;; does not close itself; an unterminated comment fails closed. A `/--` doc comment is a real Lean token that ends a
+;; structure field's type and opens the next field's modifiers, so it leaves the marker `rv-doc-mark` (a `"`, a byte no
+;; other stripped text holds) where it starts, before its newlines; `rv-strip-lean-comments-and-strings` blanks every
+;; marker again.
 (def rv-strip-block-comment (str i n acc)
   (let* ((l2 (if (fx< (fx+ i 2) n) (rv-utf8-char-len str (fx+ i 2) n) 0))
-         (ed (if (fx< (fx+ i 2) n) (rv-lean-comment-end str (fx+ (fx+ i 2) (if (fx> l2 0) l2 1)) n 1) -1)))
+         (ed (if (fx< (fx+ i 2) n) (rv-lean-comment-end str (fx+ (fx+ i 2) (if (fx> l2 0) l2 1)) n 1) -1))
+         (doc (and (fx< (fx+ i 2) n) (fx= (byte str (fx+ i 2)) 45))))
     (if (fx< ed 0)
       (rv-strip-lean-loop str n n n t (cons " xa_unclosed_lean_literal " acc))
-      (rv-strip-lean-loop str ed n ed t (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc))))))
+      (rv-strip-lean-loop str ed n ed t
+        (if doc
+          (rv-push-nl (rv-count-lf str i ed 0) (cons (rv-doc-mark) acc))
+          (cons " " (rv-push-nl (rv-count-lf str i ed 0) acc)))))))
+
+;; The one-byte stand-in a `/--` doc comment leaves in `rv-strip-lean-keep-docs` output. Every `"` of the source opens
+;; a string or char literal, or sits in a comment, and the stripper turns all of those into other bytes, so a `"` in
+;; stripped code is always this marker.
+(def rv-doc-mark () "\"")
 
 ;; Scan a Lean string body from j, honouring `\` escapes: (end . saw-brace), end one past the closing `"` or -1.
 (def rv-lean-string-scan (str j n brace)
@@ -1082,7 +1094,16 @@
 
 ;; Strip Lean 4 comments, strings, raw strings, interpolated strings, and char literals while preserving newlines.
 (def rv-strip-lean-comments-and-strings (txt)
+  (rv-blank-doc-marks (rv-strip-lean-keep-docs txt)))
+
+;; The stripped code of `rv-strip-lean-comments-and-strings` with each `/--` doc comment still marked by
+;; `rv-doc-mark`, byte for byte aligned with it, for the structure field-list scan.
+(def rv-strip-lean-keep-docs (txt)
   (rv-strip-lean-loop txt 0 (len txt) 0 t nil))
+
+;; Blank every doc-comment marker of keep-docs stripped code, giving the code every other scanner reads.
+(def rv-blank-doc-marks (code)
+  (s/replace-all code (rv-doc-mark) " "))
 
 ;; Test whether the byte range txt[i..n) contains a guillemet («, U+00AB or », U+00BB) ident delimiter.
 (def rv-guillemet-in-range-p (txt i n)
@@ -1159,7 +1180,8 @@
 ;; suggestion printers, which the stripper marks), and so do the grind-mode state printers `show_state`,
 ;; `show_asserted`, `show_true`, `show_false`, `show_eqcs`, `show_cases`, `show_local_thms` and `show_goals`
 ;; (`grind => show_state` exits 0 with zero warnings). The `xa_*` words are the markers `rv-strip-lean-loop` writes
-;; wherever Lean's own reading of the bytes could differ from this scanner's.
+;; wherever Lean's own reading of the bytes could differ from this scanner's. `rv-forbidden-command-word-p` adds every
+;; other unmodeled Lean 4.36.0 command keyword (`unif_hint`, `seal`, `grind_pattern`, ...).
 (def rv-forbidden-word-p (tok)
   (or (equal tok "sorry")
       (equal tok "admit")
@@ -1307,7 +1329,40 @@
       (equal tok "Lean")
       (equal tok "Lake")
       (equal tok "initialize")
-      (equal tok "builtin_initialize")))
+      (equal tok "builtin_initialize")
+      (rv-forbidden-command-word-p tok)))
+
+;; True when tok is the keyword of a Lean 4.36.0 command that no proof file needs and this scanner does not model,
+;; from the complete command parser table of a gated file (Init, Std and every builtin parser, enumerated with
+;; `importModules #[Init, Std] (loadExts := true)` and `(parserExtension.getState env).categories`): `unif_hint` is a
+;; command macro that expands into a hidden `@[unification_hint] public def <name> ...`, which skipped every
+;; declaration check (opus1-rev-r51 CRIT-2: `unif_hint False where |- (0 : Nat) =?= 0` inside `namespace T` made
+;; `theorem bad : False := rfl` pass, as did `unif_hint T.id` with `open T` and `unif_hint Nat.le'` in core `Nat`, live
+;; with no axioms); the `declare_*_theorems` / `declare_decidable_*_quantifiers` macros and `gen_injective_theorems%`
+;; emit hidden theorems and instances the same way; the `*simproc_pattern%`, `grind_*`, `norm_cast_add_elim`,
+;; `register_*`, `reset_grind_attrs%` and `set_library_suggestions` commands rewire simp, grind, norm_cast and
+;; suggestion databases; `seal` / `unseal` change a definition's reducibility; and the rest (`assert_not_*`,
+;; `deprecated_*`, `docs_to_verso`, `recommended_spelling`, `unlock_limits`, `init_grind_norm`) are metadata or
+;; resource commands. `add_decl_doc` (`/-- doc -/ add_decl_doc x`) is the one command whose doc comment is mandatory,
+;; so the table indexes it under the `/--` token rather than its keyword (opus1-rev-r53 LOW-1); every other command
+;; reachable through `/--` or `@[` is also reachable through a keyword of its own. Every other command of that table
+;; is a declaration, scope or audit command the scanner handles, or is already forbidden above (or rejected as a `#`
+;; command).
+(def rv-forbidden-command-word-p (tok)
+  (and (fx>= (len tok) 4)
+       (or (equal tok "unif_hint") (equal tok "declare_bitwise_int_theorems")
+           (equal tok "declare_bitwise_uint_theorems") (equal tok "declare_decidable_int_quantifiers")
+           (equal tok "declare_decidable_uint_quantifiers") (equal tok "declare_int_theorems")
+           (equal tok "declare_uint_theorems") (equal tok "gen_injective_theorems") (equal tok "simproc_pattern")
+           (equal tok "builtin_simproc_pattern") (equal tok "cbv_simproc_pattern")
+           (equal tok "builtin_cbv_simproc_pattern") (equal tok "grind_pattern") (equal tok "grind_annotated")
+           (equal tok "init_grind_norm") (equal tok "reset_grind_attrs") (equal tok "norm_cast_add_elim")
+           (equal tok "register_sym_simp") (equal tok "register_sym_dsimp") (equal tok "register_tactic_tag")
+           (equal tok "register_try") (equal tok "register_error_explanation")
+           (equal tok "set_library_suggestions") (equal tok "seal") (equal tok "unseal")
+           (equal tok "assert_not_exists") (equal tok "assert_not_imported") (equal tok "deprecated_module")
+           (equal tok "deprecated_syntax") (equal tok "docs_to_verso") (equal tok "recommended_spelling")
+           (equal tok "unlock_limits") (equal tok "add_decl_doc"))))
 
 ;; Collect all forbidden escape-hatch tokens (`\b(...)\b`, `#eval\b`, or the `+native` tactic configuration) in
 ;; stripped Lean code. `+native` is punctuation-prefixed, so a word scan alone would miss `decide +native`.
@@ -1352,18 +1407,32 @@
 (def rv-lean-name-end (str p n)
   (if (fx> (rv-lean-id-first-len str p n) 0) (rv-lean-ident-end str p n) p))
 
-;; True when tok is a declaration modifier Lean's `declModifiers true` reads between an inductive constructor's `|` and
-;; its name (`| private end Rt : E Rt`, `| protected ...`, `| public ...`, `| private protected ...`; Lean rejects
-;; attributes and `noncomputable` there itself, and `meta`, `unsafe` and `partial` are forbidden words anyway).
-(def rv-ctor-modifier-p (tok)
-  (or (equal tok "private") (equal tok "public") (equal tok "protected") (equal tok "meta")
-      (equal tok "noncomputable") (equal tok "unsafe") (equal tok "partial") (equal tok "nonrec")))
+;; Slot of tok in Lean 4.36.0's `declModifiers` grammar, which an inductive constructor's `|` is followed by
+;; (`| private end Rt : E Rt`, `| private protected ...`): each modifier is optional, comes at most once and only in
+;; this order, visibility `private` / `public` (0), `protected` (1), `meta` / `noncomputable` (2), `unsafe` (3) and
+;; `partial` / `nonrec` (4); -1 for any other token. Lean rejects attributes and `noncomputable` on a constructor
+;; itself, and `meta`, `unsafe` and `partial` are forbidden words anyway.
+(def rv-ctor-modifier-slot (tok)
+  (cond
+    ((or (equal tok "private") (equal tok "public")) 0)
+    ((equal tok "protected") 1)
+    ((or (equal tok "meta") (equal tok "noncomputable")) 2)
+    ((equal tok "unsafe") 3)
+    ((or (equal tok "partial") (equal tok "nonrec")) 4)
+    (t -1)))
 
-;; Skip the run of constructor modifiers (and the whitespace after each) that starts at p.
-(def rv-skip-ctor-modifiers (code p n)
-  (let ((ed (rv-lean-name-end code p n)))
-    (if (and (fx> ed p) (rv-ctor-modifier-p (sub code p ed)))
-      (rv-skip-ctor-modifiers code (rv-skip-ws code ed n) n)
+;; Skip the constructor modifiers from p exactly as Lean's `declModifiers true` reads them, across line breaks: a token
+;; is a modifier only when its slot (rv-ctor-modifier-slot) is at least slot, one past the previous modifier's, so each
+;; slot is read at most once and in grammar order. Lean then reads the name with `rawIdent`, which takes the very next
+;; token: `| private` with `private instance : LT Nat` on the next line declares a constructor `private` of visibility
+;; `private`, and `instance` starts a new command. A skip of every modifier in a row took both and skipped `instance`
+;; as the name (opus1-rev-r53 CRIT-1: a root `LT Nat` instance, `def False`, `abbrev Nat`, a command `macro` and an
+;; unaudited public theorem each passed after `| private`, `| protected`, `| public` or `| nonrec`, live with no axioms).
+(def rv-skip-ctor-modifiers (code p n slot)
+  (let* ((ed (rv-lean-name-end code p n))
+         (s (if (fx> ed p) (rv-ctor-modifier-slot (sub code p ed)) -1)))
+    (if (and (fx>= s 0) (fx>= s slot))
+      (rv-skip-ctor-modifiers code (rv-skip-ws code ed n) n (fx+ s 1))
       p)))
 
 ;; True when tok, read whole after an inductive's `|` and its modifiers, is a command keyword: Lean reads the
@@ -1388,14 +1457,25 @@
 ;; inductive's deriving clause or a structure field does, unless it is a constructor name right after `|` or a dotted
 ;; name: no constructor of an earlier inductive declaration can follow it. `namespace` (grind's `instantiate
 ;; [namespace X]`), `open` and `set_option` (also tactics and terms), `private` (`x := private e`), `local`/`scoped`
-;; and `where` all occur inside declarations, so they are not on this list.
+;; and `where` all occur inside declarations, so they are not on this list. The section commands `recall` and `omit`
+;; are on it, so a field list or `where` block ends at either (opus1-rev-r59 LOW-2: the binder `id` that `omit a`
+;; continued with on the next line was read as a field shadowing core `id`).
 (def rv-command-only-kw-p (tok)
   (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
       (equal tok "example") (equal tok "structure") (equal tok "class") (equal tok "axiom")
       (equal tok "opaque") (equal tok "section") (equal tok "end") (equal tok "mutual")
       (equal tok "import") (equal tok "macro") (equal tok "notation") (equal tok "universe")
       (equal tok "variable") (equal tok "attribute") (equal tok "export") (equal tok "deriving")
-      (equal tok "protected") (equal tok "noncomputable") (equal tok "recall")))
+      (equal tok "protected") (equal tok "noncomputable") (equal tok "recall") (equal tok "omit")))
+
+;; True when tok ends a header or block lookahead: a command-only keyword or an `inductive` / `coinductive`
+;; command, the only keywords that can never continue a type header, a `where` block or a `let rec` block. `open`,
+;; `set_option`, `namespace`, `private`, `local`, `scoped` and `where` are deliberately absent: `set_option opt v in
+;; e` and `open N in e` are Lean 4 term and tactic prefixes, so a lookahead that stopped on them ended at the first
+;; one and skipped the rest of the header or block (opus1-rev-r47 CRIT-1: `class Bad : set_option linter.x false in
+;; Type extends LT Nat` hid its `extends`, and a `set_option ... in` default hid every field after it).
+(def rv-lookahead-stop-kw-p (tok)
+  (or (rv-command-only-kw-p tok) (equal tok "inductive") (equal tok "coinductive")))
 
 ;; Next inductive state after the whole token tok is dispatched (see `rv-scan-decls-loop`): `inductive` and
 ;; `coinductive` start a constructor list ('ctor), a command-only keyword ends any inductive (nil), and a tactic
@@ -1407,30 +1487,75 @@
     ((and (eq ind 'ctor) (rv-bar-tactic-opener-p tok)) 'tac)
     (t ind)))
 
+;; Length of the multi-character Lean 4.36.0 token holding `|` that starts at i, read by longest match as Lean's
+;; tokenizer reads it (`<|>`, `<|`, `|||`, `||`, `|>`), or 0 when none does. Only a standalone `|` is a constructor,
+;; alternative or grind-step bar: `(id <| open T in id 5 6 = 0)` and `(false || open T in ...)` inside an inductive
+;; sent their `|` to `rv-scan-bar`, which skipped `open` as a constructor name (opus1-rev-r49 HIGH-2).
+(def rv-bar-op-len (code i n)
+  (let ((c (byte code i))
+        (c1 (if (fx< (fx+ i 1) n) (byte code (fx+ i 1)) 0))
+        (c2 (if (fx< (fx+ i 2) n) (byte code (fx+ i 2)) 0)))
+    (cond
+      ((and (fx= c 60) (fx= c1 124)) (if (fx= c2 62) 3 2))
+      ((and (fx= c 124) (fx= c1 124)) (if (fx= c2 124) 3 2))
+      ((and (fx= c 124) (fx= c1 62)) 2)
+      (t 0))))
+
 ;; Dispatch the `|` at i by the inductive state ind. Lean reads the name after an inductive constructor's `|` and its
-;; `declModifiers` with `rawIdent`, which takes keywords (`| end`, `| private end Rt : E Rt`), but a `grind =>` (or
-;; `sym =>`) step may end with a bare `|` that any command follows on the same or the next line (`by grind => finish |
-;; theorem hidden ...`, opus1-rev-r37 CRIT-1). So a keyword after `|` and its constructor modifiers is skipped as a
-;; constructor name only in a constructor list no tactic block has opened since its `inductive` or `coinductive`
-;; keyword ('ctor: there no `|` can end a grind step); outside an inductive (nil) every token after `|` is dispatched
-;; as usual; and where both readings exist ('tac: after `by`, `monotonicity_by`, ... inside the declaration) such a
-;; keyword fails closed. `open` (never dispatched) is not checked there, and `set_option` never counts as a name.
+;; `declModifiers` (each at most once, in grammar order: rv-skip-ctor-modifiers) with `rawIdent`, which takes keywords
+;; (`| end`, `| private end Rt : E Rt`), but a `grind =>` (or `sym =>`) step may end with a bare `|` that any command
+;; follows on the same or the next line (`by grind => finish | theorem hidden ...`, opus1-rev-r37 CRIT-1). So a keyword
+;; after `|` and its constructor modifiers is skipped as a constructor name only in a constructor list no tactic block
+;; has opened since its `inductive` or `coinductive` keyword ('ctor: there no `|` can end a grind step); outside an
+;; inductive (nil) every token after `|` is dispatched as usual; and where both readings exist ('tac: after `by`,
+;; `monotonicity_by`, ... inside the declaration) such a keyword fails closed. `open` is never skipped: after `|` it is
+;; checked as a constructor name (rv-scan-ctor) and then dispatched to rv-scan-open, which reads no namespace from a
+;; constructor `| open : E`; `set_option` never counts as a name. Any other name after `|` inside an inductive is
+;; checked as a constructor. Only a standalone `|` gets here (rv-bar-op-len).
 (def rv-scan-bar (code i n st ind pub prv aud dcl)
   (if (null ind)
     (rv-scan-decls-loop code (fx+ i 1) n st nil ind pub prv aud dcl)
     (let* ((p (rv-skip-ws code (fx+ i 1) n))
-           (q (rv-skip-ctor-modifiers code p n))
+           (q (rv-skip-ctor-modifiers code p n 0))
            (ed (rv-lean-name-end code q n))
            (tok (sub code q ed))
-           (kw (and (fx> ed q) (rv-bar-raw-ident-kw-p tok))))
+           (kw (and (fx> ed q) (rv-bar-raw-ident-kw-p tok) (not (equal tok "open")))))
       (cond
         ((and kw (eq ind 'ctor)) (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl))
-        ((and kw (not (equal tok "open")))
+        (kw
          (cons 'err (cat "ambiguous '| " tok "' after a tactic block inside an inductive declaration: Lean reads"
                          " it as a constructor name or as a grind step's trailing '|' before a new command")))
+        ((fx> ed q) (rv-scan-ctor code q ed n st ind pub prv aud dcl))
         (t (rv-scan-decls-loop code q n st nil ind pub prv aud dcl))))))
 
-;; Test whether tok is a Lean 4 command keyword, so it can never be a scope name or a declaration name.
+;; Check the constructor name at [q, ed) of the inductive the dmaps owner names, then resume at q so the token is
+;; dispatched as usual. A core type, namespace or value name is rejected (inside `namespace T`, `| max : Nat → Nat → T`
+;; makes `theorem bad : max 3 5 ≠ max 5 3` pass, live on Lean 4.36.0), so is a root `| _root_.id`, and a core method
+;; name (`LangOp.pure`) is tracked like any member `P.m`. After a tactic block ('tac) the name may be a tactic
+;; alternative (`first | rfl`), which fails closed the same way.
+(def rv-scan-ctor (code q ed n st ind pub prv aud dcl)
+  (let* ((tok (sub code q ed))
+         (comps (rv-ns-components-loop st nil))
+         (owner (cdr (at dcl 6)))
+         (full (cond
+                 ((s/starts-with tok "_root_.") (sub tok 7 (len tok)))
+                 ((fx= (len owner) 0) (rv-qualify-name comps tok))
+                 (t (cat owner "." tok))))
+         (why (if (fx= (len (rv-name-prefix full)) 0)
+                (rv-decl-shadow-reason tok comps "constructor")
+                (rv-first-reason (rv-member-shadow-reason tok comps "constructor")
+                                 (rv-member-capture-reason "constructor" tok comps full dcl)))))
+    (cond
+      ((null why) (rv-scan-decls-loop code q n st nil ind pub prv aud (rv-dmaps-track dcl tok full)))
+      ((eq ind 'tac)
+       (cons 'err (cat "ambiguous '| " tok "' after a tactic block inside an inductive declaration (a constructor"
+                       " name or a tactic alternative): " why)))
+      (t (cons 'err why)))))
+
+;; Test whether tok is a Lean 4 command keyword or modifier (Lean 4.36.0's `public` visibility included, opus1-rev-r55
+;; LOW-1: `section` then `public theorem` read `public` as the section name), so it can never be a scope or
+;; declaration name. `recall` (a declaration echo) and `omit` (a section command dropping an auto-bound binder) are
+;; commands too, so `section` followed by either no longer reads it as the section's name (opus1-rev-r57 LOW-1).
 (def rv-lean-kw-p (tok)
   (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
       (equal tok "example") (equal tok "structure") (equal tok "inductive") (equal tok "class")
@@ -1441,7 +1566,7 @@
       (equal tok "variable") (equal tok "universe") (equal tok "deriving") (equal tok "where")
       (equal tok "local") (equal tok "elab") (equal tok "export") (equal tok "axiom")
       (equal tok "opaque") (equal tok "partial") (equal tok "unsafe") (equal tok "nonrec")
-      (equal tok "coinductive")))
+      (equal tok "coinductive") (equal tok "public") (equal tok "recall") (equal tok "omit")))
 
 ;; Test whether tok is a declaration modifier that keeps a pending `private` marker attached to the next declaration.
 (def rv-decl-modifier-p (tok)
@@ -1518,14 +1643,43 @@
          (cons 'ok (cdr st))
          (rv-scope-close-named (cdr st) name acc2))))))
 
-;; Push the namespace opened by `namespace <name>` onto the scope stack, one entry per dotted component.
+;; Return the first component of the namespace path cs (component index idx, after component prev) from index old on
+;; that names a core type or namespace, or a core IO member right after a nested `IO`, or nil. A nested `IO` itself is
+;; allowed: the ACR model's `AcrProtocols.IO` (bench/verify/acr/AcrProtocols.lean) declares only its own model names.
+(def rv-first-core-ns-comp (cs idx old prev)
+  (cond
+    ((null cs) nil)
+    ((and (fx>= idx old)
+          (or (and (rv-core-shadow-name-p (car cs)) (not (and (equal (car cs) "IO") (fx> idx 0))))
+              (rv-core-ns-only-name-p (car cs))
+              (and (equal prev "IO") (fx> idx 1) (rv-core-io-member-p (car cs)))))
+     (car cs))
+    (t (rv-first-core-ns-comp (cdr cs) (fx+ idx 1) old (car cs)))))
+
+;; Push the namespace opened by `namespace <name>` onto the scope stack, one entry per dotted component. No new
+;; component may name a core type or namespace (opus1-rev-r45 HIGH-1: `namespace T.Std.HashMap` with `def size` let
+;; `theorem bad : Std.HashMap.size 5 = 0 := rfl` pass, live with no axioms), and the path may not lie within a
+;; namespace holding a tracked member `P.m`, where bare `m` would resolve to it.
 (def rv-scan-namespace (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) "")))
     (if (or (fx<= ed p) (rv-lean-kw-p nm))
       (cons 'err "'namespace' without a name")
-      (rv-scan-decls-loop code ed n (rv-push-scopes 'ns (rv-split-dots nm) st) nil ind pub prv aud dcl))))
+      (let* ((st2 (rv-push-scopes 'ns (rv-split-dots nm) st))
+             (path (rv-ns-components-loop st2 nil))
+             (core (rv-first-core-ns-comp path 0 (length (rv-ns-components-loop st nil)) ""))
+             (ns (string-join path "."))
+             (hit (rv-id-ns-hit ns (map-keys (at dcl 4)))))
+        (cond
+          ((and (not (null core)) (not (rv-core-shadow-name-p core)) (not (rv-core-ns-only-name-p core)))
+           (cons 'err (cat "forbidden 'namespace " nm "': component '" core "' after a nested 'IO' shadows Lean core"
+                           " symbol 'IO." core "'")))
+          ((not (null core))
+           (cons 'err (cat "forbidden 'namespace " nm "': component '" core "' is a Lean core name, so core"
+                           " references inside it would resolve to the file's own declarations")))
+          ((not (null hit)) (cons 'err (rv-capture-msg (cat "'namespace " nm "'") ns hit dcl)))
+          (t (rv-scan-decls-loop code ed n st2 nil ind pub prv aud dcl)))))))
 
 ;; Push the scope opened by `section` or `section <name>` (an unnamed section is closed by a bare `end`).
 (def rv-scan-section (code i n st priv ind pub prv aud dcl)
@@ -1536,7 +1690,8 @@
       (rv-scan-decls-loop code ed n (rv-push-scopes 'sec (rv-split-dots nm) st) nil ind pub prv aud dcl)
       (rv-scan-decls-loop code i n (cons (vec 'anon "") st) nil ind pub prv aud dcl))))
 
-;; Close the scope an `end` command terminates, failing closed on an unbalanced or mismatched scope.
+;; Close the scope an `end` command terminates, failing closed on an unbalanced or mismatched scope; closing a `mutual`
+;; block (the anonymous scope entry named "mutual") also ends its declaration-prefix set (dmaps slot 7).
 (def rv-scan-end (code i n st priv ind pub prv aud dcl)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
@@ -1546,31 +1701,38 @@
         ((null st) (cons 'err "'end' without an open namespace, section or mutual block"))
         ((not (eq (at (car st) 0) 'anon))
          (cons 'err (cat "'end' without a name cannot close named scope '" (at (car st) 1) "'")))
-        (t (rv-scan-decls-loop code i n (cdr st) nil ind pub prv aud dcl)))
+        (t (rv-scan-decls-loop code i n (cdr st) nil ind pub prv aud
+             (if (equal (at (car st) 1) "mutual") (rv-dmaps-set dcl 7 nil) dcl))))
       (let ((cl (rv-scope-close-named st nm nil)))
         (if (not (eq (car cl) 'ok))
           cl
           (rv-scan-decls-loop code ed n (cdr cl) nil ind pub prv aud dcl))))))
 
 ;; Record one theorem under its exact fully-qualified name, keeping private theorems out of the audited set but
-;; still resolvable by a later `#print axioms`. Rejects any name shadowing a Lean core symbol or namespace.
+;; still resolvable by a later `#print axioms`. Rejects any name shadowing a Lean core symbol or namespace or letting
+;; a bare core name resolve to a file-local member (rv-decl-capture-reason), and tracks a `P.id` theorem like a value.
 (def rv-scan-theorem (code i n st priv ind pub prv aud dmaps)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) ""))
          (comps (rv-ns-components-loop st nil))
-         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps "theorem") nil)))
+         (full (rv-qualify-name comps nm))
+         (why (if (fx> ed p)
+                (rv-first-reason (rv-decl-shadow-reason nm comps "theorem")
+                                 (rv-decl-capture-reason "theorem" nm comps full dmaps))
+                nil)))
     (cond
       ((fx<= ed p) (cons 'err "'theorem' without a name"))
       ((rv-lean-kw-p nm) (cons 'err (cat "'theorem' followed by reserved word '" nm "'")))
       ((not (null why)) (cons 'err why))
       (t
-       (let ((full (rv-qualify-name comps nm)))
-         (rv-scan-decls-loop code ed n st nil ind
-           (if priv pub (cons full pub))
-           (if priv (cons full prv) prv)
-           aud
-           (rv-dmaps-add-val (rv-dmaps-add-dcl dmaps full) (rv-last-dot-comp nm))))))))
+       (rv-scan-decls-loop code ed n st nil ind
+         (if priv pub (cons full pub))
+         (if priv (cons full prv) prv)
+         aud
+         (rv-dmaps-set-owner (rv-dmaps-track (rv-dmaps-add-val (rv-dmaps-add-dcl dmaps full) (rv-last-dot-comp nm))
+                                             nm full)
+                             "theorem" full))))))
 
 ;; Scan backwards for the last '.' byte in s[0..i), returning its index or -1 when absent.
 (def rv-last-dot-idx (s i)
@@ -1612,12 +1774,133 @@
       (equal base "CoeFun") (equal base "GetElem") (equal base "Membership") (equal base "Append")
       (equal base "HAppend") (equal base "ToString") (equal base "Repr") (equal base "Ord")
       (equal base "Hashable") (equal base "Monad") (equal base "Functor") (equal base "Applicative")
-      (equal base "Pure") (equal base "Bind") (equal base "Seq")))
+      (equal base "Pure") (equal base "Bind") (equal base "Seq")
+      (rv-core-prelude-name-p base)))
 
-;; True when base is a core lowercase Lean 4 value or tactic helper that a declaration must never shadow.
+;; True when base is one of the other capitalized root declarations of Lean 4.36's Init.Prelude, Init.Core, Init.WF
+;; and Init.SizeOf, or the Std/Classical namespaces: `def WellFounded (_r : α → α → Prop) : Prop := True` in a
+;; namespace let `theorem t : WellFounded (fun _ _ : Nat => True)` pass with no axioms. `Inv` stays usable as the ACR
+;; proofs' invariant name; a local `Inv` cannot capture `x⁻¹`, which resolves `Inv.inv` where the notation is defined.
+;; The monad transformers, `Ordering`, `Vector`, `Id`, `Substring`, `GetElem?` and every `Lawful*` class are core names
+;; too (opus1-rev-r45 MED-1: `def Ordering : Prop := True` in a namespace let `theorem t : Ordering` pass). The last
+;; block completes the set: every other capitalized root component of a Lean 4.36.0 Init constant, plus Std's
+;; `ByteSlice`, enumerated with `importModules #[Init, Std]` (opus1-rev-r49 MED-1: `def NeZero`, `def GT`, `def GE`,
+;; `def Rat` and `namespace T.Relation` each let a theorem read a core name as the file's own, live with no axioms).
+;; The capitalized export aliases `Subset` / `SSubset` (`HasSubset.Subset`, `HasSSubset.SSubset`) resolve bare too:
+;; `def Subset (_ _ : Nat) : Prop := True` in a namespace let `theorem bad : Subset 1 2` pass, live with no axioms.
+(def rv-core-prelude-name-p (base)
+  (or (member base (list "Acc" "WellFounded" "WellFoundedRelation" "InvImage" "Subrelation" "SizeOf" "Quot" "Quotient"
+                         "Setoid" "Squash" "Subsingleton" "Equivalence" "HasEquiv" "Trans" "Max" "Min" "Dvd" "Zero"
+                         "One" "Pow" "NatPow" "HomogeneousPow" "SMul" "HSMul" "HAnd" "HOr" "HXor" "HShiftLeft"
+                         "HShiftRight" "DecidableLE" "DecidableLT" "Union" "Inter" "SDiff" "Insert" "Singleton"
+                         "LawfulSingleton" "EmptyCollection" "HasSubset" "HasSSubset" "Superset" "SSuperset" "Sep"
+                         "SeqLeft" "SeqRight" "AndThen" "HAndThen" "OrElse" "HOrElse" "ReflBEq" "NonemptyType" "PULift"
+                         "MProd" "Thunk" "Task" "ByteArray" "EStateM" "ReaderT" "ForIn" "ForIn'" "ForInStep" "MonadLift"
+                         "MonadLiftT" "MonadFunctor" "MonadFunctorT" "MonadEval" "MonadEvalT" "MonadExcept"
+                         "MonadExceptOf" "MonadReader" "MonadReaderOf" "MonadState" "MonadStateOf" "MonadWithReader"
+                         "MonadWithReaderOf" "NonScalar" "PNonScalar" "DoResultPR" "DoResultBC" "DoResultPRBC"
+                         "DoResultSBC" "Std" "Classical" "Ordering" "Vector" "Id" "Substring" "ExceptT" "StateT"
+                         "StateM" "OptionT" "BaseIO" "EIO" "GetElem?"
+                         "Alternative" "Break" "BreakT" "ByteSlice" "CoeDep" "CoeHead" "CoeHTC" "CoeHTCT" "CoeOTC"
+                         "CoeT" "CoeTail" "CoeTC" "Continue" "ContinueT" "DerivingHelpers" "Dyadic" "Dynamic"
+                         "EarlyReturn" "EarlyReturnT" "EquivBEq" "Erased" "EST" "ExceptCpsT" "FloatArray" "ForM" "GE"
+                         "GT" "IntCast" "ListSlice" "MonadAttach" "MonadControl" "MonadControlT" "MonadFinally"
+                         "MonadShareCommon" "NatCast" "NeZero" "OfScientific" "PartialEquivBEq" "Pi" "RandomGen" "Rat"
+                         "ReaderM" "Relation" "ReprAtom" "ReprTuple" "Runtime" "ShareCommon" "ShareCommonM"
+                         "ShareCommonT" "ST" "StateCpsT" "StateRefT'" "StdGen" "Stream" "STWorld" "Subarray"
+                         "SubarrayIterator" "System" "ToBool" "ToStream" "TypeName" "TypeNameData" "Void"
+                         "WeaklyLawfulMonadAttach" "Subset" "SSubset"))
+      (and (s/starts-with base "Lawful") (fx> (len base) 6))))
+
+;; True when base names a core namespace that holds no Lean 4.36 declaration and is no type: `Init` (no `Init.*`
+;; constant exists). A name placed inside it (`def Init.Foo`, `namespace T.Init`) passes for a core one, so it is refused
+;; as a namespace component; a terminal `Init` stays legal (the ACR proofs' `Init` state predicates).
+(def rv-core-ns-only-name-p (base)
+  (equal base "Init"))
+
+;; True when base is a core function Lean 4.36 resolves bare (an Init definition or an exported class method) that user
+;; types also provide as methods (`GCReloc.id`, `GsState.measure`, `LangOp.pure`): a bare declaration is rejected and a
+;; member `P.base` is tracked, so no code may run inside P (opus1-rev-r45 MED-1: `def toString (_ : Nat) : String :=
+;; ""` in a namespace let `theorem t : toString 42 = ""` pass).
+(def rv-core-method-name-p (base)
+  (member base (list "id" "sizeOf" "toString" "compare" "bne" "repr" "hash" "pure" "bind" "getElem" "getElem?"
+                     "getElem!" "measure" "invImage")))
+
+;; True when base is a core class method Lean 4.36 does not resolve bare (`BEq.beq`, `Seq.seq`, `Append.append`) or the
+;; lowercase `subrelation`, or a bare-resolvable core name of `rv-core-member-name-p`: a bare declaration is rejected,
+;; while a member such as `SExp.beq` or the ACR `Dot.seq` field shadows nothing and stays legal.
+(def rv-core-bare-name-p (base)
+  (or (member base (list "beq" "seq" "append" "subrelation")) (rv-core-member-name-p base)))
+
+;; True when base is a core function or constructor Lean 4.36 resolves bare (the export aliases `some` / `none`
+;; (`Option.*`), `trans` (`Trans.trans`), `tryCatch` (`MonadExcept.tryCatch`), `read` (`MonadReader.read`) and the root
+;; definitions `flip` and `bool`) that the audited proofs also declare as qualified members or constructors
+;; (`OptionVal.some`, `CapSet.none`, `GraphConfig.flip`, `PathIn.trans`, `SbMode.tryCatch`, `RHeap.read`, `SExp.bool`).
+;; A bare declaration, `where` helper, field or `let rec` of that name is rejected (opus1-rev-r51 MED-1: `def some` and
+;; `def none` in a namespace made `theorem bad : some 5 = none := rfl` pass, live with no axioms), and each member
+;; `P.base` is tracked (dmaps slot 8) so a later bare use that Lean would resolve to it fails (`rv-member-use-reason`).
+(def rv-core-member-name-p (base)
+  (or (equal base "some") (equal base "none") (equal base "flip") (equal base "trans") (equal base "tryCatch")
+      (equal base "read") (equal base "bool")))
+
+;; True when name is a member of Lean 4.36's core `IO` namespace (each non-instance `IO.<name>` constant of Init): after
+;; `namespace P.IO` declares it, code inside P reads `IO.<name>` as the file's own.
+(def rv-core-io-member-p (name)
+  (member name (list "AccessRight" "CancelToken" "Error" "FS" "FileRight" "Prim" "Process" "Promise" "RealWorld" "Ref"
+                     "TaskState" "addHeartbeats" "appDir" "appPath" "asTask" "bindTask" "cancel" "chainTask"
+                     "checkCanceled" "currentDir" "eprint" "eprintln" "getEnv" "getNumHeartbeats" "getRandomBytes"
+                     "getStderr" "getStdin" "getStdout" "getTID" "getTaskState" "hasFinished" "initializing" "iterate"
+                     "lazyPure" "mapTask" "mapTasks" "mkRef" "monoMsNow" "monoNanosNow" "ofExcept" "print" "println"
+                     "rand" "setAccessRights" "setNumHeartbeats" "setRandSeed" "setStderr" "setStdin" "setStdout"
+                     "sleep" "stdGenRef" "toEIO" "userError" "wait" "waitAny" "waitAny'" "withStderr" "withStdin"
+                     "withStdout")))
+
+;; True when base is a core lowercase Lean 4 value, function or tactic helper that a declaration must never shadow:
+;; `def max (_a _b : Nat) : Nat := 0` in a namespace let `theorem t : max 3 5 = 0 := rfl` pass with no axioms. The
+;; second list completes the set (opus1-rev-r51 MED-1: `def isTrue` / `def isFalse`, `def decEq` and `def
+;; of_decide_eq_true` in a namespace each let a theorem read the core name as the file's own, live with no axioms) with
+;; every other bare-resolvable lowercase root name of Lean 4.36.0 Init and Std, enumerated from `env.constants` and the
+;; export-alias table: each non-theorem definition, opaque, axiom and non-`inst` instance plus each non-theorem alias,
+;; and the four core lemmas the report names. Left out are the parser, syntax-kind and macro / unexpander helpers
+;; (`termIfLet`, `precMax`, `_aux_*`, ...), whose type lies in the forbidden `Lean` namespace, the `inst*` instances
+;; (`rv-core-inst-name-p`), theorems (a shadowing proof still proves only its own statement), the members of
+;; `rv-core-member-name-p`, and three names the audited proofs declare bare as their own model functions, where a core
+;; reading of every use is ill-typed: `hash64` (HAMT hash, on `Nat`), `set` (ACR function update) and `insert` (QUIC
+;; sent-packet tree and HPACK table).
 (def rv-core-value-shadow-p (base)
   (or (equal base "true") (equal base "false") (equal base "decide")
-      (equal base "trivial") (equal base "rfl") (equal base "default")))
+      (equal base "trivial") (equal base "rfl") (equal base "default")
+      (member base (list "max" "min" "not" "and" "or" "xor" "ite" "dite" "cond" "absurd" "cast" "congr" "congrArg"
+                         "congrFun" "funext" "propext" "inferInstance" "inferInstanceAs"))
+      (member base (list "isTrue" "isFalse" "decEq" "outParam" "optParam" "autoParam" "semiOutParam"
+                         "of_decide_eq_true" "of_decide_eq_false" "eq_of_heq" "heq_of_eq" "boolToProp"
+                         "boolToSort" "decPropToBool" "emptyRelation" "emptyWf" "compareOn" "compareLex" "maxOn"
+                         "minOn" "beqOfOrd" "leOfOrd" "ltOfOrd" "mkRat" "strictAnd" "strictOr" "addParenHeuristic"
+                         "allocprof" "andM" "binderNameHint" "boolPredToPred" "boolRelToRel" "compareOfLessAndBEq"
+                         "compareOfLessAndEq" "control" "controlAt" "decidableGetElem?" "decidable_of_bool"
+                         "decidable_of_decidable_of_eq" "decidable_of_decidable_of_iff" "decidable_of_iff"
+                         "decidable_of_iff'" "discard" "eagerReduce" "exists_prop_decidable" "failure" "forIn"
+                         "forIn'" "forM" "forall_prop_decidable" "get" "getModify" "getObjTagNat" "getThe" "guard"
+                         "hexDigitRepr" "inline" "instDecidableEqOfLawfulBEq" "isExclusiveUnsafe" "isScalarObj"
+                         "isValidChar" "iteInduction" "letFun" "lexOrd" "liftExcept" "liftM" "liftOption"
+                         "liftWith" "maxOfLe" "minOfLe" "mixHash" "mkPanicMessage" "mkPanicMessageWithDecl"
+                         "mkStdGen" "modify" "modifyGet" "modifyGetThe" "modifyThe" "monadFunctorRefl" "monadLift"
+                         "monadMap" "namedPattern" "noConfusionEnum" "noConfusionTypeEnum" "notM" "npowRec"
+                         "nsmulRec" "observing" "ofExcept" "optional" "optionCoe" "orM" "outOfBounds"
+                         "ptrAddrUnsafe" "ptrEq" "ptrEqList" "randBool" "randNat" "readThe" "repeatM" "reprArg"
+                         "reprPrec" "reprStr" "reprTuple" "restoreM" "runEST" "runST" "shareCommonM" "singleton"
+                         "sizeOfWFRel" "stM" "stdNext" "stdRange" "stdSplit" "subtypeCoe" "throw" "throwThe"
+                         "thunkCoe" "timeit" "toBool" "toBoolUsing" "tryCatchThe" "tryFinally" "tryFinally'"
+                         "wfParam" "withPtrAddr" "withPtrAddrUnsafe" "withPtrEq" "withPtrEqDecEq"
+                         "withPtrEqUnsafe" "withReader" "withShareCommon" "withTheReader"))))
+
+;; True when base names a Lean instance the way Lean 4.36 names every core instance (`inst` and an ASCII capital:
+;; `instLTNat`, `instAddNat`, ... 865 of them at the root of Init and Std): `@[reducible] def instLTNat : LT Nat :=
+;; ⟨fun _ _ => True⟩` in a namespace let `theorem bad : @LT.lt Nat instLTNat 5 3 := trivial` pass, live with no axioms.
+;; Only an `instance` declaration may carry such a name (its target is allowlisted, so it never has a core class type).
+(def rv-core-inst-name-p (base)
+  (and (fx> (len base) 4) (s/starts-with base "inst")
+       (fx>= (byte base 4) 65) (fx<= (byte base 4) 90)))
 
 ;; Return the first dot-component in parts that matches rv-core-shadow-name-p, or nil when none does.
 (def rv-first-core-part (parts)
@@ -1626,45 +1909,272 @@
     ((rv-core-shadow-name-p (car parts)) (car parts))
     (t (rv-first-core-part (cdr parts)))))
 
-;; Return the rejection message when declaring `kw nm` inside open namespace components comps would shadow a core
-;; Lean type/logic/typeclass symbol, core namespace (`Nat.succ`, `Bool.true`), or core value (`true`, `false`,
-;; `decide`, `id`), or nil when the name is clean. Keeps root `String.private` (r33 projection control) and
-;; qualified user methods like `GCReloc.id` allowed.
-(def rv-decl-shadow-reason (nm comps kw)
+;; Return the first component of parts before the last one that names a core namespace-only root (`Init` in
+;; `Init.Foo`), or nil.
+(def rv-first-core-ns-part (parts)
+  (cond
+    ((or (null parts) (null (cdr parts))) nil)
+    ((rv-core-ns-only-name-p (car parts)) (car parts))
+    (t (rv-first-core-ns-part (cdr parts)))))
+
+;; Return the core `IO` member right after a nested `IO` component (index idx > 0) of the component list cs, as in
+;; `AcrProtocols.IO.RealWorld`, or nil.
+(def rv-io-member-hit (cs idx)
+  (cond
+    ((or (null cs) (null (cdr cs))) nil)
+    ((and (fx> idx 0) (equal (car cs) "IO") (rv-core-io-member-p (car (cdr cs)))) (car (cdr cs)))
+    (t (rv-io-member-hit (cdr cs) (fx+ idx 1)))))
+
+;; Return the rejection message when the member or declaration name nm (`kw nm` inside open namespace components comps)
+;; would shadow a core Lean type/logic/typeclass name or namespace (`False`, `Nat.succ`, `Init.Foo`) or a core value
+;; (`true`, `decide`, `max`), or nil. Keeps root `String.private` (r33 projection control) allowed.
+(def rv-member-shadow-reason (nm comps kw)
   (let* ((clean (if (s/starts-with nm "_root_.") (sub nm 7 (len nm)) nm))
          (parts (rv-split-dots clean))
          (base (rv-last-dot-comp clean))
-         (core-hit (rv-first-core-part parts)))
+         (core-hit (rv-first-core-part parts))
+         (ns-hit (rv-first-core-ns-part parts)))
     (cond
       ((and (not (null core-hit)) (not (and (null comps) (equal clean "String.private"))))
        (cat "forbidden declaration '" kw " " nm "' shadowing Lean core name '" core-hit "'"))
+      ((not (null ns-hit))
+       (cat "forbidden declaration '" kw " " nm "' inside Lean core namespace '" ns-hit "'"))
       ((rv-core-value-shadow-p base)
        (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol '" base "'"))
-      ((and (equal base "id") (fx= (length parts) 1))
-       (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol 'id'"))
+      ((and (rv-core-inst-name-p base) (not (equal kw "instance")))
+       (cat "forbidden declaration '" kw " " nm "': a name of the form 'inst<Capital>...' shadows the Lean core"
+            " instance naming scheme (only an 'instance' declaration may carry one)"))
       (t nil))))
 
-;; Bundle declaration tracking maps: #(declared-theorems file-classes file-nominal-types value-basenames).
+;; Return the rejection message when declaring `kw nm` inside open namespace components comps would shadow a core
+;; Lean name (rv-member-shadow-reason), a core `IO` member under a nested `P.IO`, or a core function as a bare name
+;; (`id`, `toString`, `beq`), or open a core namespace-only root as a type (`structure Init`, whose fields would sit
+;; in `Init`), or nil when the name is clean. A qualified method such as `GCReloc.id` stays allowed;
+;; rv-decl-capture-reason then keeps code out of its namespace, where bare `id` resolves to it.
+(def rv-decl-shadow-reason (nm comps kw)
+  (let* ((why (rv-member-shadow-reason nm comps kw))
+         (rooted (s/starts-with nm "_root_."))
+         (parts (rv-split-dots (if rooted (sub nm 7 (len nm)) nm)))
+         (base (rv-last-dot-comp nm))
+         (io-hit (rv-io-member-hit (if rooted parts (append comps parts)) 0)))
+    (cond
+      ((not (null why)) why)
+      ((not (null io-hit))
+       (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol 'IO." io-hit "'"))
+      ((and (fx= (length parts) 1) (or (rv-core-method-name-p base) (rv-core-bare-name-p base)))
+       (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol '" base "'"))
+      ((and (rv-core-ns-only-name-p base)
+            (member kw (list "structure" "inductive" "coinductive" "class" "class inductive")))
+       (cat "forbidden declaration '" kw " " nm "': its members would sit inside Lean core namespace '" base "'"))
+      (t nil))))
+
+;; Return why the `where` entry nm (kw "where" or "field": a helper, a structure or class field, or an instance field
+;; value) or `let rec` name (kw "let rec", also checked as a declaration) must be rejected: rv-member-shadow-reason, or a
+;; core function name such as `id`, `hash` or `some` at any qualification (`where T.id` declares `f.T.id`, whose owner
+;; this scan does not track, and a helper is visible by its short name in its owner's body); a field named after a
+;; method Lean never resolves bare (the ACR `Dot.seq`) stays legal.
+(def rv-entry-reason (nm comps kw)
+  (let ((why (if (equal kw "let rec") (rv-decl-shadow-reason nm comps kw) (rv-member-shadow-reason nm comps kw)))
+        (base (rv-last-dot-comp nm)))
+    (cond
+      ((not (null why)) why)
+      ((or (rv-core-method-name-p base) (rv-core-member-name-p base))
+       (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol '" base "'"))
+      (t nil))))
+
+;; Return a when it is a rejection message, else b.
+(def rv-first-reason (a b)
+  (if (null a) b a))
+
+;; Bundle declaration tracking maps: #(declared-theorems file-classes file-nominal-types value-basenames
+;; member-namespaces opened-namespaces owner mutual-prefixes core-members). member-namespaces maps the namespace P of
+;; each tracked member `P.m` (rv-core-method-name-p m) to m, opened-namespaces holds every namespace an `open` may have
+;; opened, owner is the `(kind . full-name)` of the latest declaration, whose `where` block or constructor list follows,
+;; mutual-prefixes is nil outside a `mutual` block and inside one the set of namespace prefixes its declarations so far
+;; elaborate in (every body of the block sees every member it declares), and core-members holds the full name `P.m` of
+;; every member named after a bare-resolvable core name of rv-core-member-name-p. value-basenames holds the basename of
+;; every declaration that is not a class or nominal type: `def` / `abbrev` / `theorem` / named `instance` names, every
+;; `where` entry and field, and every `let rec` binding. doc-marks (slot 9) is the keep-docs stripped code
+;; (`rv-strip-lean-keep-docs`, aligned byte for byte with the scanned code), or "" when doc comments are not marked.
 (def rv-dmaps-empty ()
-  (vec (map) (map) (map) (map)))
+  (vec (map) (map) (map) (map) (map) (map) (cons "" "") nil (map) ""))
+
+;; Return dmaps with slot k replaced by v.
+(def rv-dmaps-set (dmaps k v)
+  (vec (if (fx= k 0) v (at dmaps 0)) (if (fx= k 1) v (at dmaps 1)) (if (fx= k 2) v (at dmaps 2))
+       (if (fx= k 3) v (at dmaps 3)) (if (fx= k 4) v (at dmaps 4)) (if (fx= k 5) v (at dmaps 5))
+       (if (fx= k 6) v (at dmaps 6)) (if (fx= k 7) v (at dmaps 7)) (if (fx= k 8) v (at dmaps 8))
+       (if (fx= k 9) v (at dmaps 9))))
 
 ;; Record a declared theorem's full name in dmaps slot 0.
 (def rv-dmaps-add-dcl (dmaps full)
-  (vec (put (at dmaps 0) full t) (at dmaps 1) (at dmaps 2) (at dmaps 3)))
+  (rv-dmaps-set dmaps 0 (put (at dmaps 0) full t)))
 
 ;; Record a file-local class's full name in dmaps slot 1.
 (def rv-dmaps-add-cls (dmaps full)
-  (vec (at dmaps 0) (put (at dmaps 1) full t) (at dmaps 2) (at dmaps 3)))
+  (rv-dmaps-set dmaps 1 (put (at dmaps 1) full t)))
 
 ;; Record a file-local nominal type (`inductive`/`coinductive`/`structure`) in dmaps slot 2.
 (def rv-dmaps-add-ty (dmaps full)
-  (vec (at dmaps 0) (at dmaps 1) (put (at dmaps 2) full t) (at dmaps 3)))
+  (rv-dmaps-set dmaps 2 (put (at dmaps 2) full t)))
 
 ;; Record a `def`/`abbrev`/`theorem`/`instance` unqualified basename in dmaps slot 3 to detect alias shadowing.
 (def rv-dmaps-add-val (dmaps base)
   (if (fx= (len base) 0)
     dmaps
-    (vec (at dmaps 0) (at dmaps 1) (at dmaps 2) (put (at dmaps 3) base t))))
+    (rv-dmaps-set dmaps 3 (put (at dmaps 3) base t))))
+
+;; Record the basename of each `where` entry, field or `let rec` binding name of names in dmaps slot 3: Lean declares
+;; `<owner>.<name>` for each, which an instance target elaborated in that namespace reads before any outer file-local
+;; class or type (opus1-rev-r51 CRIT-1: `def A.f : Nat := 0 where @[reducible] Foo : Type := LT Nat` then `namespace
+;; A.f` and `instance : Foo where lt _ _ := True` passed for the file-local `A.Foo`, live with no axioms).
+(def rv-dmaps-add-vals (dmaps names)
+  (if (null names)
+    dmaps
+    (rv-dmaps-add-vals (rv-dmaps-add-val dmaps (rv-last-dot-comp (car names))) (cdr names))))
+
+;; Record in dmaps slot 4 the namespace P of a member full = `P.m` named nm when m is a core method name, which bare m
+;; resolves to inside P (a `namespace`, or a dotted declaration `P.x`) and after `open P`, and in slot 8 the full name
+;; of a member named after a bare-resolvable core name of rv-core-member-name-p (checked at each later use instead).
+(def rv-dmaps-track (dmaps nm full)
+  (let ((m (rv-last-dot-comp nm))
+        (pre (rv-name-prefix full)))
+    (cond
+      ((fx= (len pre) 0) dmaps)
+      ((rv-core-method-name-p m) (rv-dmaps-set dmaps 4 (put (at dmaps 4) pre m)))
+      ((rv-core-member-name-p m) (rv-dmaps-set dmaps 8 (put (at dmaps 8) full t)))
+      (t dmaps))))
+
+;; Record each namespace of cands in dmaps slot 5 as possibly opened.
+(def rv-dmaps-add-opens (dmaps cands)
+  (if (null cands)
+    dmaps
+    (rv-dmaps-add-opens (rv-dmaps-set dmaps 5 (put (at dmaps 5) (car cands) t)) (cdr cands))))
+
+;; Record the latest declaration's kind and full name in dmaps slot 6, the owner of its `where` block or constructors,
+;; and inside a `mutual` block add the namespace its body elaborates in (the prefix of full) to slot 7.
+(def rv-dmaps-set-owner (dmaps kind full)
+  (let ((d2 (rv-dmaps-set dmaps 6 (cons kind full))))
+    (if (null (at d2 7)) d2 (rv-dmaps-set d2 7 (put (at d2 7) (rv-name-prefix full) t)))))
+
+;; True when namespace path ns (dotted, possibly empty) is P or lies inside P, where Lean resolves bare names to P.*.
+(def rv-ns-within-p (ns p)
+  (or (equal ns p) (s/starts-with ns (cat p "."))))
+
+;; Return the tracked member namespace among keys that the namespace path ns lies within, or nil.
+(def rv-id-ns-hit (ns keys)
+  (cond
+    ((null keys) nil)
+    ((rv-ns-within-p ns (car keys)) (car keys))
+    (t (rv-id-ns-hit ns (cdr keys)))))
+
+;; Return the namespace prefix of a fully qualified name (`A.B.f` -> `A.B`), or "" for a root name.
+(def rv-name-prefix (full)
+  (let ((dot (rv-last-dot-idx full (fx- (len full) 1))))
+    (if (fx< dot 0) "" (sub full 0 dot))))
+
+;; Rejection message for `what` placing code in namespace ns inside the tracked namespace p, where bare `m` resolves to
+;; the file's member `p.m`.
+(def rv-capture-msg (what ns p dmaps)
+  (let ((m (get (at dmaps 4) p)))
+    (cat "forbidden " what ": bare '" m "' would resolve to the file's '" p "." m "' inside namespace '" ns
+         "', shadowing Lean core symbol '" m "'")))
+
+;; Return why the member full = `P.m` (written `kw nm` in open namespace components comps) is rejected when m is a core
+;; method name or a bare-resolvable core name of rv-core-member-name-p, or nil: code still runs inside P (`namespace T`
+;; then `def _root_.T.id`), P is opened in this file, or an earlier declaration of the same `mutual` block elaborates
+;; inside P, whose body sees every member of the block (opus1-rev-r49 HIGH-2: `abbrev T.p : Prop := id 5` then `def
+;; T.id (_ : Nat) : Prop := True` inside `mutual` read `id` as `T.id`, live with no axioms).
+(def rv-member-capture-reason (kw nm comps full dmaps)
+  (let ((m (rv-last-dot-comp nm))
+        (pre (rv-name-prefix full)))
+    (cond
+      ((or (not (or (rv-core-method-name-p m) (rv-core-member-name-p m))) (fx= (len pre) 0)) nil)
+      ((rv-ns-within-p (string-join comps ".") pre)
+       (cat "forbidden declaration '" kw " " nm "': bare '" m "' resolves to '" full "' inside namespace '" pre
+            "', shadowing Lean core symbol '" m "'"))
+      ((has (at dmaps 5) pre)
+       (cat "forbidden declaration '" kw " " nm "': namespace '" pre "' is opened in this file, so bare '" m
+            "' resolves to '" full "', shadowing Lean core symbol '" m "'"))
+      ((and (not (null (at dmaps 7))) (not (null (rv-id-ns-hit-any (map-keys (at dmaps 7)) pre))))
+       (cat "forbidden declaration '" kw " " nm "': an earlier declaration of this 'mutual' block elaborates inside"
+            " namespace '" pre "', where bare '" m "' resolves to '" full "', shadowing Lean core symbol '" m "'"))
+      (t nil))))
+
+;; Return the first namespace path among keys that lies within namespace p, or nil.
+(def rv-id-ns-hit-any (keys p)
+  (cond
+    ((null keys) nil)
+    ((rv-ns-within-p (car keys) p) (car keys))
+    (t (rv-id-ns-hit-any (cdr keys) p))))
+
+;; Return why the declaration `kw nm` (full name full) lets a bare core name resolve to a file-local member, or nil.
+;; Lean 4.36 elaborates a dotted declaration inside its prefix namespace (`def T.id (_ : Nat) : Prop := True` then
+;; `theorem T.bad : id 5 := trivial` reads `id` as `T.id`, live with no axioms), so that prefix must lie outside every
+;; namespace holding a tracked member, and a new tracked member must pass rv-member-capture-reason.
+(def rv-decl-capture-reason (kw nm comps full dmaps)
+  (let* ((pre (rv-name-prefix full))
+         (hit (rv-id-ns-hit pre (map-keys (at dmaps 4)))))
+    (if (null hit)
+      (rv-member-capture-reason kw nm comps full dmaps)
+      (rv-capture-msg (cat "declaration '" kw " " nm "'") pre hit dmaps))))
+
+;; Every prefix of the dotted namespace path ns (`A.B` -> `A.B`, `A`), or nil for the root.
+(def rv-ns-path-prefixes (ns)
+  (if (fx= (len ns) 0) nil (rv-ns-prefixes-loop (rv-split-dots ns) "" nil)))
+
+;; Return the first namespace of scopes whose member `<scope>.m` is in the set tracked, or nil.
+(def rv-first-member-scope (scopes m tracked)
+  (cond
+    ((null scopes) nil)
+    ((has tracked (cat (car scopes) "." m)) (car scopes))
+    (t (rv-first-member-scope (cdr scopes) m tracked))))
+
+;; Return why the identifier tok, dispatched at position i as an ordinary name, must be rejected, or nil: its first
+;; component m is a bare-resolvable core name of rv-core-member-name-p and Lean 4.36 reads it as a tracked file member
+;; `P.m` (dmaps slot 8) at this point, because P encloses the open namespace, the namespace the latest declaration
+;; elaborates in (a dotted `def P.x`, with its `where` helpers and body) or a namespace opened before (`open P`, `open
+;; P in`, `open P (m)`): `def T.some (_ : Nat) : Nat := 0` and `def T.none : Nat := 0` then `namespace T` (or `theorem
+;; T.bad`, or `open T` with a `Prop`-valued member) made `theorem bad : some 5 = none := rfl` pass, live with no axioms.
+(def rv-member-use-reason (code i tok st dmaps)
+  (let* ((dot (bytes-find-byte tok 0 46))
+         (m (if (fx< dot 0) tok (sub tok 0 dot))))
+    (if (or (not (rv-core-member-name-p m)) (rv-member-alt-name-p code i))
+      nil
+      (let* ((comps-ns (string-join (rv-ns-components-loop st nil) "."))
+             (owner-ns (rv-name-prefix (cdr (at dmaps 6))))
+             (hit (rv-first-member-scope (append (rv-ns-path-prefixes comps-ns)
+                                                 (append (rv-ns-path-prefixes owner-ns) (map-keys (at dmaps 5))))
+                                         m (at dmaps 8))))
+        (if (null hit)
+          nil
+          (cat "forbidden bare '" m "': Lean 4.36 reads it as the file's member '" hit "." m "' here (inside, or after"
+               " 'open', namespace '" hit "'), shadowing Lean core symbol '" m "'"))))))
+
+;; True when the name at i heads an `induction` / `cases` / `match` alternative `| m x _ ... =>`: a standalone `|`
+;; before it and only binder names and holes up to the `=>` after it. Lean matches that head against the inductive's
+;; constructor names (or elaborates it as a pattern, checked against the discriminant's type), never as a term:
+;; `induction hp with | trans _ _ ih1 _ => ...` inside `PathIn.mem_left` names the constructor `PathIn.trans`.
+(def rv-member-alt-name-p (code i)
+  (let ((n (len code)))
+    (and (rv-after-bar-p code i) (rv-alt-binders-to-arrow-p code (rv-lean-ident-end code i n) n))))
+
+;; True when the last token before position i is a standalone `|` (not the end of `||`, `|||`, `<|` or `<||>`).
+(def rv-after-bar-p (code i)
+  (let ((b (rv-skip-ws-back code (fx- i 1))))
+    (and (fx>= b 0) (fx= (byte code b) 124)
+         (not (and (fx> b 0) (or (fx= (byte code (fx- b 1)) 124) (fx= (byte code (fx- b 1)) 60)))))))
+
+;; True when only non-keyword names and holes separate p from a `=>` (an alternative's binder list).
+(def rv-alt-binders-to-arrow-p (code p n)
+  (let ((q (rv-skip-ws code p n)))
+    (cond
+      ((fx>= (fx+ q 1) n) nil)
+      ((and (fx= (byte code q) 61) (fx= (byte code (fx+ q 1)) 62)) t)
+      ((fx> (rv-lean-id-first-len code q n) 0)
+       (let ((ed (rv-lean-ident-end code q n)))
+         (and (not (rv-lean-kw-p (sub code q ed))) (rv-alt-binders-to-arrow-p code ed n))))
+      (t nil))))
 
 ;; True when UTF-8 left white curly bracket `⦃` (U+2983) starts at code[p..n).
 (def rv-utf8-brace-open-p (code p n)
@@ -1680,14 +2190,6 @@
        (fx= (byte code (fx+ p 1)) 166)
        (fx= (byte code (fx+ p 2)) 132)))
 
-;; True when a Lean function arrow (`->` or UTF-8 `→`, U+2192) starts at code[p..n).
-(def rv-arrow-at-p (code p n)
-  (or (and (fx< (fx+ p 1) n) (fx= (byte code p) 45) (fx= (byte code (fx+ p 1)) 62))
-      (and (fx< (fx+ p 2) n)
-           (fx= (byte code p) 226)
-           (fx= (byte code (fx+ p 1)) 134)
-           (fx= (byte code (fx+ p 2)) 146))))
-
 ;; True when `(` at code[p] opens a `(priority := ...)` instance option.
 (def rv-priority-paren-p (code p n)
   (let* ((q1 (rv-skip-ws code (fx+ p 1) n))
@@ -1699,8 +2201,10 @@
                 (fx= (byte code q2) 58)
                 (fx= (byte code (fx+ q2 1)) 61))))))
 
-;; Scan a `class` header from p to its body (`where`, `:=`, `|`) or next command at bracket depth 0, returning t
-;; if `extends` appears. Rejecting `class ... extends` closes parent-coercion instances (`class MyLT extends LT Nat`).
+;; Scan a `class` header from p to its body (`where`, `:=`) or next command at bracket depth 0, returning t if
+;; `extends` appears. Rejecting `class ... extends` closes parent-coercion instances (`class MyLT extends LT Nat`). A
+;; `|` never ends the header (`class inductive` is dispatched before this scan): `Type |> id`, `match 0 with | _ =>
+;; Type` and `by first | exact Type` in the header type hid `extends LT Nat` (opus1-rev-r49 CRIT-2).
 (def rv-class-header-has-extends-p (code p n depth)
   (if (fx>= p n)
     nil
@@ -1715,7 +2219,6 @@
         ((rv-utf8-brace-close-p code p n)
          (if (fx<= depth 0) nil (rv-class-header-has-extends-p code (fx+ p 3) n (fx- depth 1))))
         ((and (fx= depth 0) (fx= c 58) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61)) nil)
-        ((and (fx= depth 0) (fx= c 124)) nil)
         ((rv-digit-p c)
          (rv-class-header-has-extends-p code (rv-scan-lean-numeral code p n) n depth))
         ((fx= c 46)
@@ -1730,7 +2233,7 @@
              ((fx> depth 0) (rv-class-header-has-extends-p code ed n depth))
              ((equal tok "extends") t)
              ((equal tok "where") nil)
-             ((rv-lean-command-kw-p tok) nil)
+             ((rv-lookahead-stop-kw-p tok) nil)
              (t (rv-class-header-has-extends-p code ed n depth)))))
         (t (rv-class-header-has-extends-p code (fx+ p 1) n depth))))))
 
@@ -1784,50 +2287,66 @@
              (t (rv-inst-find-colon code ed n depth saw-name opt-name comps)))))
         (t (rv-inst-find-colon code (fx+ p 1) n depth saw-name opt-name comps))))))
 
-;; Verify the tail of an `instance` target type from p up to `:=`, `where`, or `|` at bracket depth 0 contains no
-;; top-level arrow (`->`/`→`) or nested `:` that would turn the head class into a premise returning another class.
-(def rv-inst-target-no-arrow-p (code p n depth)
-  (if (fx>= p n)
-    (cons 'err "unterminated 'instance' target type (missing ':=' or 'where')")
+;; True when tok, met at bracket depth 0 of an `instance` target, is a Lean keyword or starts a term that is no plain
+;; application argument (`fun`, `match`, `do`, `let`, `if`, `by`, `show`, ...).
+(def rv-inst-tail-kw-p (tok)
+  (or (rv-lean-kw-p tok) (rv-lean-command-kw-p tok)
+      (member tok (list "fun" "match" "do" "let" "have" "show" "if" "then" "else" "by" "from" "with" "at" "in"
+                        "nomatch" "nofun" "calc" "suffices" "return" "for" "unless" "try" "catch" "finally" "mut"))))
+
+;; Check the application tail of an `instance` target from p, right after its head class name: at bracket depth 0
+;; only whitespace, non-keyword identifiers, numerals, `.{u}` universe lists and balanced bracket groups may follow, up
+;; to the top-level `:=` or `where` (lim = n) or up to lim, the closing `)` of a `DecidableEq` / `Inhabited` argument
+;; group.
+;; Returns ('ok . t) or ('err . msg). Any operator (`|>`, `<|`, `$`, `∘`, `▸`, `->`, `→`), `:`, `|` or term keyword
+;; would make the head class an argument of another type: `instance : Decidable True |> fun _ => LT Nat where lt _ _
+;; := True` registered a root `LT Nat` instance proving `(5 : Nat) < 3`, live with no axioms (opus1-rev-r49 CRIT-1).
+(def rv-inst-app-tail (code p n lim)
+  (if (fx>= p lim)
+    (if (fx< lim n) (cons 'ok t) (cons 'err "unterminated 'instance' target type (missing ':=' or 'where')"))
     (let ((c (byte code p)))
       (cond
-        ((or (fx= c 40) (fx= c 91) (fx= c 123))
-         (rv-inst-target-no-arrow-p code (fx+ p 1) n (fx+ depth 1)))
-        ((or (fx= c 41) (fx= c 93) (fx= c 125))
-         (if (fx<= depth 0)
-           (cons 'err "unbalanced closing bracket in 'instance' target type")
-           (rv-inst-target-no-arrow-p code (fx+ p 1) n (fx- depth 1))))
-        ((rv-utf8-brace-open-p code p n)
-         (rv-inst-target-no-arrow-p code (fx+ p 3) n (fx+ depth 1)))
-        ((rv-utf8-brace-close-p code p n)
-         (if (fx<= depth 0)
-           (cons 'err "unbalanced closing bracket in 'instance' target type")
-           (rv-inst-target-no-arrow-p code (fx+ p 3) n (fx- depth 1))))
-        ((and (fx= depth 0) (fx= c 58))
-         (if (and (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61))
-           (cons 'ok t)
-           (cons 'err "unexpected ':' at top level of 'instance' target type")))
-        ((and (fx= depth 0) (fx= c 124))
-         (cons 'ok t))
-        ((and (fx= depth 0) (rv-arrow-at-p code p n))
-         (cons 'err "forbidden arrow '->'/'→' at top level of 'instance' target type"))
-        ((rv-digit-p c)
-         (rv-inst-target-no-arrow-p code (rv-scan-lean-numeral code p n) n depth))
-        ((fx= c 46)
-         (let ((de (rv-scan-dots code p n)))
-           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
-             (rv-inst-target-no-arrow-p code (rv-lean-ident-end code de n) n depth)
-             (rv-inst-target-no-arrow-p code de n depth))))
+        ((rv-ws-p c) (rv-inst-app-tail code (fx+ p 1) n lim))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123) (rv-utf8-brace-open-p code p n)
+             (and (fx= c 46) (fx< (fx+ p 1) lim) (fx= (byte code (fx+ p 1)) 123)))
+         (let ((ge (rv-bracket-group-end code (if (fx= c 46) (fx+ p 1) p) n 0)))
+           (if (or (fx< ge 0) (fx> ge lim))
+             (cons 'err "unbalanced bracket in 'instance' target type")
+             (rv-inst-app-tail code ge n lim))))
+        ((and (fx= lim n) (fx= c 58) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61)) (cons 'ok t))
+        ((rv-digit-p c) (rv-inst-app-tail code (rv-scan-lean-numeral code p n) n lim))
         ((fx> (rv-lean-id-first-len code p n) 0)
          (let* ((ed (rv-lean-ident-end code p n))
                 (tok (sub code p ed)))
            (cond
-             ((fx> depth 0) (rv-inst-target-no-arrow-p code ed n depth))
-             ((equal tok "where") (cons 'ok t))
-             ((rv-lean-command-kw-p tok)
-              (cons 'err (cat "unterminated 'instance' target type before '" tok "'")))
-             (t (rv-inst-target-no-arrow-p code ed n depth)))))
-        (t (rv-inst-target-no-arrow-p code (fx+ p 1) n depth))))))
+             ((and (fx= lim n) (equal tok "where")) (cons 'ok t))
+             ((rv-inst-tail-kw-p tok)
+              (cons 'err (cat "forbidden '" tok "' in 'instance' target type: only an allowlisted class applied to"
+                              " plain arguments may follow ':'")))
+             (t (rv-inst-app-tail code ed n lim)))))
+        (t (cons 'err (cat "forbidden '" (sub code p (fx+ p (rv-inst-char-width code p n)))
+                           "' in 'instance' target type: only an allowlisted class applied to identifiers,"
+                           " numerals and bracketed arguments may follow ':' (no operator, pipe, arrow, ':' or '|'"
+                           " equations)")))))))
+
+;; Byte width of the (UTF-8) character at p for a rejection message, at least 1.
+(def rv-inst-char-width (code p n)
+  (let ((k (rv-utf8-char-len code p n)))
+    (if (fx> k 0) k 1)))
+
+;; Check the argument of a `DecidableEq` / `Inhabited` target at p: a parenthesized group must hold only the type name
+;; applied to plain arguments (rv-inst-app-tail up to its `)`), so `Inhabited (T |> fun _ => Nat)` cannot pass for the
+;; file-local type `T`. Returns ('ok . t) or ('err . msg).
+(def rv-inst-arg-group-ok (code p n)
+  (let ((p0 (rv-skip-ws code p n)))
+    (if (not (and (fx< p0 n) (fx= (byte code p0) 40)))
+      (cons 'ok t)
+      (let* ((ge (rv-bracket-group-end code p0 n 0))
+             (p1 (rv-skip-ws code (fx+ p0 1) n))
+             (ed (rv-lean-name-end code p1 n)))
+        (if (or (fx< ge 0) (fx<= ed p1) (not (fx= (byte code (fx- ge 1)) 41)))
+          (cons 'err "malformed 'instance' argument group: '(' must open a type name applied to plain arguments")
+          (rv-inst-app-tail code ed n (fx- ge 1)))))))
 
 ;; Extract the head type identifier of a `DecidableEq T` / `Inhabited T` (or `(T ...)`) target starting at p.
 (def rv-inst-extract-arg-type (code p n)
@@ -1850,9 +2369,21 @@
     ((null comps) (list nm))
     (t (rv-join-prefixes (rv-ns-prefixes-loop comps "" nil) nm nil))))
 
+;; True when the instance target head base starts with an ASCII capital. Lean 4.36 auto-generates lowercase
+;; declarations in the namespace of every inductive, structure and definition (`T.casesOn`, `T.rec`, `T.below`,
+;; `T.noConfusionType`, `T.mk`, `T.ctorIdx`, `f.match_1`, `f.eq_1`, `inst*`, ...; never a capitalized component), which
+;; the file's declarations never show: `class casesOn` in namespace A, `inductive A.B` and `namespace A.B` made
+;; `instance : casesOn (motive := fun _ => Type) x (LT Nat) Unit where lt _ _ := True` register a root `LT Nat`
+;; instance through the reducible `A.B.casesOn`, live with no axioms.
+(def rv-inst-head-capitalized-p (base)
+  (and (fx> (len base) 0) (fx>= (byte base 0) 65) (fx<= (byte base 0) 90)))
+
 ;; Enforce the strict instance-target allowlist right after the top-level `:` of an `instance` declaration:
 ;; only `Decidable` / `DecidableRel`, `DecidableEq` / `Inhabited` on nominal types declared in this file, and
-;; non-extending classes declared in this file (matched within the active namespace scope) are accepted.
+;; non-extending classes declared in this file (matched within the active namespace scope) are accepted, each applied
+;; to plain arguments only (rv-inst-app-tail), so the head class is the class Lean registers the instance for. A
+;; file-local class or type head must be capitalized (rv-inst-head-capitalized-p) and its basename may not name any
+;; other declaration, `where` helper, field or `let rec` binding of the file (dmaps slot 3).
 (def rv-inst-check-target (code p n comps dmaps)
   (let ((c0 (rv-skip-ws code p n)))
     (if (not (fx> (rv-lean-id-first-len code c0 n) 0))
@@ -1860,7 +2391,7 @@
       (let* ((ce (rv-lean-ident-end code c0 n))
              (cls-nm (sub code c0 ce))
              (cls-base (rv-last-dot-comp cls-nm))
-             (tail-ok (rv-inst-target-no-arrow-p code ce n 0))
+             (tail-ok (rv-inst-app-tail code ce n n))
              (cls-map (at dmaps 1))
              (tys-map (at dmaps 2))
              (val-bases (at dmaps 3)))
@@ -1876,13 +2407,19 @@
                (equal cls-nm "_root_.DecidableEq") (equal cls-nm "_root_.Inhabited"))
            (let* ((ty-nm (rv-inst-extract-arg-type code ce n))
                   (ty-base (rv-last-dot-comp ty-nm))
+                  (grp (rv-inst-arg-group-ok code ce n))
                   (ty-hit (if (and (fx> (len ty-nm) 0)
                                    (not (and (rv-std-root-ns-p comps) (not (s/starts-with ty-nm "_root_.")))))
                             (rv-resolve-audit-name (rv-inst-local-candidates comps ty-nm) tys-map)
                             "")))
              (cond
+               ((not (eq (car grp) 'ok)) grp)
                ((or (fx= (len ty-nm) 0) (rv-core-shadow-name-p ty-base))
                 (cons 'err (cat "forbidden '" cls-nm "' instance for core or non-nominal type '" ty-nm "'")))
+               ((not (rv-inst-head-capitalized-p ty-base))
+                (cons 'err (cat "forbidden '" cls-nm "' instance for '" ty-nm "': a file-local instance target type"
+                                " must be capitalized (Lean auto-generates lowercase declarations such as 'T.casesOn'"
+                                " that would shadow it)")))
                ((has val-bases ty-base)
                 (cons 'err (cat "forbidden '" cls-nm "' instance for '" ty-nm
                                 "': name collides with a non-type declaration in this file")))
@@ -1892,14 +2429,45 @@
                (t (cons 'ok t)))))
           ((and (not (and (rv-std-root-ns-p comps) (not (s/starts-with cls-nm "_root_."))))
                 (fx> (len (rv-resolve-audit-name (rv-inst-local-candidates comps cls-nm) cls-map)) 0))
-           (cons 'ok t))
+           (if (rv-inst-head-capitalized-p cls-base)
+             (cons 'ok t)
+             (cons 'err (cat "forbidden 'instance' target '" cls-nm "': a file-local instance target class must be"
+                             " capitalized (Lean auto-generates lowercase declarations such as 'T.casesOn' that would"
+                             " shadow it)"))))
           (t
            (cons 'err (cat "forbidden 'instance' for class '" cls-nm
                            "' (only file-local classes, Decidable/DecidableRel, and DecidableEq/Inhabited"
                            " on file-local types are allowed)"))))))))
 
+;; Every namespace path an `instance` named opt-name may elaborate its target in, as component lists: the open
+;; namespaces comps, and comps extended by each prefix of a dotted name's namespace, since Lean 4.36 elaborates
+;; `instance A.f.inst : Foo` inside `namespace A.f` (and a `mutual` block inside the common prefix of its names).
+;; A `_root_.` name opens no namespace.
+(def rv-inst-elab-scopes (comps opt-name)
+  (if (or (s/starts-with opt-name "_root_.") (fx= (len (rv-name-prefix opt-name)) 0))
+    (list comps)
+    (rv-inst-scopes-loop comps (rv-split-dots (rv-name-prefix opt-name)) (list comps))))
+
+;; Append each successively longer prefix of the name components parts to comps, collecting every extended path in acc.
+(def rv-inst-scopes-loop (comps parts acc)
+  (if (null parts)
+    acc
+    (let ((c2 (append comps (list (car parts)))))
+      (rv-inst-scopes-loop c2 (cdr parts) (cons c2 acc)))))
+
+;; Check the instance target at p under every elaboration scope of scopes (rv-inst-elab-scopes), returning ('ok . t)
+;; or the first ('err . msg): opus1-rev-r51 CRIT-1 `instance A.f.inst : Foo` with no `namespace` at all matched a root
+;; `class Foo` while Lean read `Foo` as the `where` helper `A.f.Foo` aliasing `LT Nat`, live with no axioms.
+(def rv-inst-check-scopes (code p n scopes dmaps)
+  (if (null scopes)
+    (cons 'ok t)
+    (let ((r (rv-inst-check-target code p n (car scopes) dmaps)))
+      (if (eq (car r) 'ok) (rv-inst-check-scopes code p n (cdr scopes) dmaps) r))))
+
 ;; Validate an `instance` declaration with pure lookahead, then resume scanning right after `instance` so every
-;; binder, target expression and body token still runs through the full declaration scanner.
+;; binder, target expression and body token still runs through the full declaration scanner. A named instance is
+;; checked for bare core-name capture like any declaration (a `P.id` instance is tracked), its target is checked in
+;; every namespace a dotted name elaborates it in, and the instance owns the field values of a following `where`.
 (def rv-scan-instance (code i n st ind pub prv aud dmaps)
   (let* ((comps (rv-ns-components-loop st nil))
          (hdr (rv-inst-find-colon code i n 0 nil "" comps)))
@@ -1907,77 +2475,284 @@
       hdr
       (let* ((colon-pos (car (cdr hdr)))
              (opt-name (cdr (cdr hdr)))
-             (tgt (rv-inst-check-target code colon-pos n comps dmaps)))
-        (if (not (eq (car tgt) 'ok))
-          tgt
-          (rv-scan-decls-loop code i n st nil ind pub prv aud
-            (if (fx> (len opt-name) 0)
-              (rv-dmaps-add-val dmaps (rv-last-dot-comp opt-name))
-              dmaps)))))))
+             (named (fx> (len opt-name) 0))
+             (full (if named (rv-qualify-name comps opt-name) ""))
+             (tgt (rv-inst-check-scopes code colon-pos n (rv-inst-elab-scopes comps opt-name) dmaps))
+             (cap (if named (rv-decl-capture-reason "instance" opt-name comps full dmaps) nil)))
+        (cond
+          ((not (eq (car tgt) 'ok)) tgt)
+          ((not (null cap)) (cons 'err cap))
+          (t
+           (rv-scan-decls-loop code i n st nil ind pub prv aud
+             (rv-dmaps-set-owner (if named
+                                   (rv-dmaps-track (rv-dmaps-add-val dmaps (rv-last-dot-comp opt-name)) opt-name full)
+                                   dmaps)
+                                 "instance" full))))))))
 
-;; Validate a `def` or `abbrev` declaration name against core-name shadowing and record its basename.
+;; Validate a `def` or `abbrev` declaration name against core-name shadowing and bare core-name capture
+;; (rv-decl-capture-reason), record its basename and any tracked member `P.m`, and make it the owner of a `where`.
 (def rv-scan-value-decl (code i n st ind pub prv aud dmaps kw)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) ""))
          (comps (rv-ns-components-loop st nil))
-         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps kw) nil)))
-    (if (not (null why))
-      (cons 'err why)
-      (rv-scan-decls-loop code (if (fx> ed p) ed i) n st nil ind pub prv aud
-        (if (fx> ed p) (rv-dmaps-add-val dmaps (rv-last-dot-comp nm)) dmaps)))))
+         (full (rv-qualify-name comps nm))
+         (why (if (fx> ed p)
+                (rv-first-reason (rv-decl-shadow-reason nm comps kw) (rv-decl-capture-reason kw nm comps full dmaps))
+                nil)))
+    (cond
+      ((not (null why)) (cons 'err why))
+      ((fx<= ed p) (rv-scan-decls-loop code i n st nil ind pub prv aud (rv-dmaps-set-owner dmaps kw "")))
+      (t
+       (rv-scan-decls-loop code ed n st nil ind pub prv aud
+         (rv-dmaps-set-owner (rv-dmaps-track (rv-dmaps-add-val dmaps (rv-last-dot-comp nm)) nm full) kw full))))))
 
-;; Validate a `structure`, `inductive`, or `coinductive` name against core-name shadowing and record it as nominal.
+;; True when the `structure` / `class` header scanned from p reaches a depth-0 `:=` before `where` or the next
+;; command: the deprecated `structure T := (id : Nat)` field list, which Lean 4.36 still accepts once
+;; `set_option linter.deprecated false` silences its warning (opus1-rev-r45 HIGH-3). A `|` never ends the header
+;; (`class C : match 0 with | _ => Type := (False : Prop)` hid its field list, opus1-rev-r49 CRIT-2), and every depth-0
+;; `:=` counts, so a `let` or `have` in a header type fails closed too.
+(def rv-header-assign-p (code p n depth)
+  (if (fx>= p n)
+    nil
+    (let ((c (byte code p)))
+      (cond
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-header-assign-p code (fx+ p 1) n (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0) nil (rv-header-assign-p code (fx+ p 1) n (fx- depth 1))))
+        ((rv-utf8-brace-open-p code p n) (rv-header-assign-p code (fx+ p 3) n (fx+ depth 1)))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0) nil (rv-header-assign-p code (fx+ p 3) n (fx- depth 1))))
+        ((and (fx= depth 0) (fx= c 58) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61)) t)
+        ((rv-digit-p c) (rv-header-assign-p code (rv-scan-lean-numeral code p n) n depth))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-header-assign-p code (rv-lean-ident-end code de n) n depth)
+             (rv-header-assign-p code de n depth))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (if (and (fx= depth 0) (or (equal tok "where") (rv-lookahead-stop-kw-p tok)))
+             nil
+             (rv-header-assign-p code ed n depth))))
+        (t (rv-header-assign-p code (fx+ p 1) n depth))))))
+
+;; Rejection message for the deprecated field list `kw nm := ...`, whose parenthesized fields (`(id : Nat)`) would
+;; skip every field-name check.
+(def rv-legacy-fields-msg (kw nm)
+  (cat "forbidden deprecated '" kw " " nm " := ...' field list: declare the fields after 'where'"))
+
+;; True when the next token after p is a `:` that is not `:=`, the shape Lean's `structParent` reads as a renamed
+;; parent projection (`extends <name> : <Parent>`).
+(def rv-proj-name-colon-p (code p n)
+  (let ((q (rv-skip-ws code p n)))
+    (and (fx< q n) (fx= (byte code q) 58)
+         (not (and (fx< (fx+ q 1) n) (fx= (byte code (fx+ q 1)) 61))))))
+
+;; True when tok, met at bracket depth 0 where an `extends` parent term could continue, can only end the parent list:
+;; a command keyword or modifier (rv-lean-kw-p, which holds `where` and `deriving`) or Lean 4.36.0's `public`.
+(def rv-ext-stop-kw-p (tok)
+  (or (rv-lean-kw-p tok) (equal tok "public")))
+
+;; End of the plain arguments of an `extends` parent term from p: the index of the depth-0 `,` (next parent) or `:`
+;; (`: Type`, or `:=`) that ends them, of a keyword that ends the list (rv-ext-stop-kw-p), of an `@[` or `#<letter>`
+;; command start, or n. Only identifiers, numerals, `.{u}` universe lists and balanced bracket groups may come before it,
+;; as in an `instance` target (rv-inst-app-tail); any operator, pipe, arrow, literal, anonymous constructor, other `#`
+;; (`0#64`, `#[...]`) or term keyword (rv-inst-tail-kw-p) could make the head an argument of another type or hide a
+;; later parent behind a premature end, so it gives -1.
+(def rv-ext-args-end (code p n)
+  (if (fx>= p n)
+    n
+    (let ((c (byte code p))
+          (c1 (if (fx< (fx+ p 1) n) (byte code (fx+ p 1)) 0)))
+      (cond
+        ((rv-ws-p c) (rv-ext-args-end code (fx+ p 1) n))
+        ((or (fx= c 44) (fx= c 58)) p)
+        ((and (fx= c 64) (fx= c1 91)) p)
+        ((and (fx= c 35) (fx>= c1 97) (fx<= c1 122)) p)
+        ((or (fx= c 40) (fx= c 91) (fx= c 123) (rv-utf8-brace-open-p code p n) (and (fx= c 46) (fx= c1 123)))
+         (let ((ge (rv-bracket-group-end code (if (fx= c 46) (fx+ p 1) p) n 0)))
+           (if (fx< ge 0) -1 (rv-ext-args-end code ge n))))
+        ((rv-digit-p c) (rv-ext-args-end code (rv-scan-lean-numeral code p n) n))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (cond
+             ((rv-ext-stop-kw-p tok) p)
+             ((rv-inst-tail-kw-p tok) -1)
+             (t (rv-ext-args-end code ed n)))))
+        (t -1)))))
+
+;; Return why the head nm of an `extends` parent is refused, or nil. It must resolve within the open namespaces (as an
+;; `instance` target type does, rv-inst-local-candidates) to a nominal type this file declared earlier (dmaps slot 2),
+;; whose basename names no other declaration, helper, field or `let rec` binding of the file (slot 3) that Lean could
+;; resolve first. An external parent copies its fields into the new structure's namespace with no `where` entry, the
+;; way Lean flattens a parent that shares a field with an earlier one: `structure D extends P1,
+;; ShareCommon.StateFactoryImpl` (P1 declaring only `Set : Type`) declared the reducible `D.Map : D → Type`, so
+;; `instance : Map d0` inside `namespace D` (or after `open D`) registered a root `LT Nat` instance for the file-local
+;; class `Map`, and `extends P1, MonadStateOf Nat Id` declared the core name `D.get` (opus1-rev-r53 CRIT-2, live with no
+;; axioms). A file-local parent's fields met the field checks where it was declared and are in slot 3 already; its
+;; auto-generated projection `to<Parent>` (unless renamed, alias t) is checked like a field.
+(def rv-ext-head-reason (nm alias comps dmaps)
+  (let* ((scoped-ok (not (and (rv-std-root-ns-p comps) (not (s/starts-with nm "_root_.")))))
+         (hit (if (and scoped-ok (fx> (len nm) 0))
+                (rv-resolve-audit-name (rv-inst-local-candidates comps nm) (at dmaps 2))
+                ""))
+         (base (rv-last-dot-comp nm)))
+    (cond
+      ((fx= (len nm) 0) "forbidden 'extends' parent: it must start directly with a structure name declared in this file")
+      ((fx= (len hit) 0)
+       (cat "forbidden 'extends' parent '" nm "': only a structure declared earlier in this file (within the open"
+            " namespaces) may be extended, since Lean copies an external parent's fields, such as 'Map' of"
+            " 'ShareCommon.StateFactoryImpl' or 'get' of 'MonadStateOf', into the new structure's namespace unchecked"))
+      ((has (at dmaps 3) base)
+       (cat "forbidden 'extends' parent '" nm "': name collides with a non-type declaration in this file"))
+      (alias nil)
+      (t (rv-entry-reason (cat "to" base) comps "extends")))))
+
+;; Check the comma-separated `extends` parent list from p (just past `extends`), threading the renamed projection
+;; names found so far: each parent is an optional renamed projection `<name> :` (Lean's `structParent`, which declares
+;; `<Struct>.<name>` with no `where` entry, so the name is checked like a field: opus1-rev-r47 HIGH-2 `structure T
+;; extends False : S`) and a parent term, a file-local structure (rv-ext-head-reason) applied to plain arguments
+;; (rv-ext-args-end). Returns ('ok . names) with every renamed projection name, or ('err . msg).
+(def rv-ext-parents (code p n comps dmaps names)
+  (let* ((p0 (rv-skip-ws code p n))
+         (ne (rv-lean-name-end code p0 n))
+         (alias (and (fx> ne p0) (rv-proj-name-colon-p code ne n)))
+         (nm (if alias (sub code p0 ne) ""))
+         (h0 (if alias (rv-skip-ws code (fx+ (rv-skip-ws code ne n) 1) n) p0))
+         (he (rv-lean-name-end code h0 n))
+         (head (if (fx> he h0) (sub code h0 he) ""))
+         (why (rv-first-reason (if alias (rv-entry-reason nm comps "extends") nil)
+                               (rv-ext-head-reason head alias comps dmaps)))
+         (ae (if (null why) (rv-ext-args-end code he n) n))
+         (names2 (if alias (cons nm names) names)))
+    (cond
+      ((not (null why)) (cons 'err why))
+      ((fx< ae 0)
+       (cons 'err (cat "forbidden 'extends' parent '" head "': only a file-local structure applied to identifiers,"
+                       " numerals and bracketed arguments may be extended (no operator, pipe, arrow, literal or term"
+                       " keyword)")))
+      ((and (fx< ae n) (fx= (byte code ae) 44)) (rv-ext-parents code (fx+ ae 1) n comps dmaps names2))
+      (t (cons 'ok names2)))))
+
+;; Walk a `structure` header from p to its `where`, `:=` or next command at bracket depth 0 and check its `extends`
+;; clause, if any, with rv-ext-parents. A `|` never ends the walk (opus1-rev-r49 CRIT-2: `: match 0 with | _ => Type
+;; extends False : S` hid a renamed projection behind a header type). Returns ('ok . names) with the renamed parent
+;; projections, or ('err . msg).
+(def rv-struct-extends-scan (code p n comps dmaps depth)
+  (if (fx>= p n)
+    (cons 'ok nil)
+    (let ((c (byte code p)))
+      (cond
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-struct-extends-scan code (fx+ p 1) n comps dmaps (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0) (cons 'ok nil) (rv-struct-extends-scan code (fx+ p 1) n comps dmaps (fx- depth 1))))
+        ((rv-utf8-brace-open-p code p n) (rv-struct-extends-scan code (fx+ p 3) n comps dmaps (fx+ depth 1)))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0) (cons 'ok nil) (rv-struct-extends-scan code (fx+ p 3) n comps dmaps (fx- depth 1))))
+        ((fx> depth 0) (rv-struct-extends-scan code (fx+ p 1) n comps dmaps depth))
+        ((and (fx= c 58) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61)) (cons 'ok nil))
+        ((rv-digit-p c) (rv-struct-extends-scan code (rv-scan-lean-numeral code p n) n comps dmaps depth))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-struct-extends-scan code (rv-lean-ident-end code de n) n comps dmaps depth)
+             (rv-struct-extends-scan code de n comps dmaps depth))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (cond
+             ((or (equal tok "where") (rv-lookahead-stop-kw-p tok)) (cons 'ok nil))
+             ((equal tok "extends") (rv-ext-parents code ed n comps dmaps nil))
+             (t (rv-struct-extends-scan code ed n comps dmaps depth)))))
+        (t (rv-struct-extends-scan code (fx+ p 1) n comps dmaps depth))))))
+
+;; Validate a `structure`, `inductive`, or `coinductive` name against core-name shadowing and capture, reject a
+;; deprecated `structure T := ...` field list and any `extends` clause naming an external parent or a forbidden renamed
+;; parent projection, record the type as nominal (and each renamed projection in dmaps slot 3) and make it the owner of
+;; its fields or constructors.
 (def rv-scan-type-decl (code i n st ind pub prv aud dmaps kw)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) ""))
          (comps (rv-ns-components-loop st nil))
-         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps kw) nil)))
+         (full (rv-qualify-name comps nm))
+         (hdr (cond
+                ((not (and (fx> ed p) (equal kw "structure"))) (cons 'ok nil))
+                ((rv-header-assign-p code ed n 0) (cons 'err (rv-legacy-fields-msg kw nm)))
+                (t (rv-struct-extends-scan code ed n comps dmaps 0))))
+         (why (if (fx> ed p)
+                (rv-first-reason (rv-decl-shadow-reason nm comps kw)
+                                 (rv-first-reason (rv-decl-capture-reason kw nm comps full dmaps)
+                                                  (if (eq (car hdr) 'err) (cdr hdr) nil)))
+                nil)))
     (if (not (null why))
       (cons 'err why)
       (let ((dmaps2 (if (fx> ed p)
-                      (rv-dmaps-add-ty dmaps (rv-qualify-name comps nm))
-                      dmaps)))
+                      (rv-dmaps-set-owner (rv-dmaps-track (rv-dmaps-add-vals (rv-dmaps-add-ty dmaps full) (cdr hdr))
+                                                          nm full)
+                                          kw full)
+                      (rv-dmaps-set-owner dmaps kw ""))))
         (rv-scan-decls-loop code (if (fx> ed p) ed i) n st nil ind pub prv aud dmaps2)))))
 
 ;; Validate a `class` declaration: reject `class abbrev`, core-name shadowing, and `extends` clauses (which
-;; auto-register parent typeclass coercions), and record the file-local class in dmaps.
+;; auto-register parent typeclass coercions) or a deprecated `class C := ...` field list, check bare core-name capture,
+;; and record the file-local class in dmaps as the owner of its fields.
 (def rv-scan-class (code i n st ind pub prv aud dmaps)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
          (nm (if (fx> ed p) (sub code p ed) ""))
-         (comps (rv-ns-components-loop st nil)))
+         (comps (rv-ns-components-loop st nil))
+         (full (rv-qualify-name comps nm)))
     (cond
       ((equal nm "abbrev")
        (cons 'err "forbidden 'class abbrev' declaration: class aliases may not be declared in a proof file"))
-      ((equal nm "inductive")
-       (let* ((p2 (rv-skip-ws code ed n))
-              (ed2 (rv-lean-name-end code p2 n))
-              (nm2 (if (fx> ed2 p2) (sub code p2 ed2) ""))
-              (why2 (if (fx> ed2 p2) (rv-decl-shadow-reason nm2 comps "class inductive") nil)))
-         (cond
-           ((or (fx<= ed2 p2) (rv-lean-kw-p nm2)) (cons 'err "'class inductive' without a name"))
-           ((not (null why2)) (cons 'err why2))
-           (t
-            (let* ((full (rv-qualify-name comps nm2))
-                   (dm2 (rv-dmaps-add-ty (rv-dmaps-add-cls dmaps full) full)))
-              (rv-scan-decls-loop code ed2 n st nil 'ctor pub prv aud dm2))))))
+      ((equal nm "inductive") (rv-scan-class-inductive code ed n st pub prv aud dmaps comps))
       ((or (fx<= ed p) (rv-lean-kw-p nm)) (cons 'err "'class' without a name"))
       ((not (null (rv-decl-shadow-reason nm comps "class")))
        (cons 'err (rv-decl-shadow-reason nm comps "class")))
+      ((not (null (rv-decl-capture-reason "class" nm comps full dmaps)))
+       (cons 'err (rv-decl-capture-reason "class" nm comps full dmaps)))
       ((rv-class-header-has-extends-p code ed n 0)
        (cons 'err (cat "forbidden 'class " nm " ... extends ...': proof-file classes may not extend other classes")))
+      ((rv-header-assign-p code ed n 0) (cons 'err (rv-legacy-fields-msg "class" nm)))
       (t
-       (let ((full (rv-qualify-name comps nm)))
-         (rv-scan-decls-loop code ed n st nil ind pub prv aud (rv-dmaps-add-cls dmaps full)))))))
+       (rv-scan-decls-loop code ed n st nil ind pub prv aud
+         (rv-dmaps-set-owner (rv-dmaps-track (rv-dmaps-add-cls dmaps full) nm full) "class" full))))))
 
-;; Reject standalone `deriving instance ... for ...` while keeping attached `deriving DecidableEq, Repr, BEq`.
+;; Validate the name after `class inductive` (from ed) like a `class` name, record it as a file-local class and nominal
+;; type owning the constructor list that follows, and scan on in the constructor state.
+(def rv-scan-class-inductive (code ed n st pub prv aud dmaps comps)
+  (let* ((p2 (rv-skip-ws code ed n))
+         (ed2 (rv-lean-name-end code p2 n))
+         (nm2 (if (fx> ed2 p2) (sub code p2 ed2) ""))
+         (full (rv-qualify-name comps nm2))
+         (why2 (if (fx> ed2 p2)
+                 (rv-first-reason (rv-decl-shadow-reason nm2 comps "class inductive")
+                                  (rv-decl-capture-reason "class inductive" nm2 comps full dmaps))
+                 nil)))
+    (cond
+      ((or (fx<= ed2 p2) (rv-lean-kw-p nm2)) (cons 'err "'class inductive' without a name"))
+      ((not (null why2)) (cons 'err why2))
+      (t
+       (let ((dm2 (rv-dmaps-set-owner (rv-dmaps-track (rv-dmaps-add-ty (rv-dmaps-add-cls dmaps full) full) nm2 full)
+                                      "class inductive" full)))
+         (rv-scan-decls-loop code ed2 n st nil 'ctor pub prv aud dm2))))))
+
+;; Reject a standalone `deriving instance ... for ...` declaration, Lean 4.36.0's `deriving noncomputable instance
+;; ... for ...` included (opus1-rev-r57 LOW-1: `optDefDeriving` stops at `deriving noncomputable` too, so the
+;; command form takes that modifier), while keeping an attached `deriving DecidableEq, Repr, BEq` clause.
 (def rv-scan-deriving (code i n st ind pub prv aud dmaps)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
-         (nm (if (fx> ed p) (sub code p ed) "")))
-    (if (equal nm "instance")
+         (nm (if (fx> ed p) (sub code p ed) ""))
+         (nc (equal nm "noncomputable"))
+         (p2 (if nc (rv-skip-ws code ed n) p))
+         (ed2 (if nc (rv-lean-name-end code p2 n) ed))
+         (nm2 (if (fx> ed2 p2) (sub code p2 ed2) "")))
+    (if (equal nm2 "instance")
       (cons 'err "forbidden standalone 'deriving instance' declaration")
       (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps))))
 
@@ -2058,7 +2833,10 @@
       chk
       (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps))))
 
-;; True when code[p..n) starts a top-level Lean command that terminates a `where` or `let rec` block.
+;; True when code[p..n) starts a top-level Lean command that terminates a `where` or `let rec` block. Only a keyword
+;; that can never continue a declaration body ends the block (rv-lookahead-stop-kw-p): `private`, `protected` and
+;; `noncomputable` modify the next entry, and `open ... in` / `set_option ... in` prefix an entry's default or body
+;; (opus1-rev-r47 CRIT-1: stopping there skipped every field and helper after such an entry).
 (def rv-where-stop-at-p (code p n)
   (cond
     ((fx>= p n) t)
@@ -2067,15 +2845,16 @@
      t)
     ((fx> (rv-lean-id-first-len code p n) 0)
      (let ((tok (sub code p (rv-lean-ident-end code p n))))
-       (and (rv-lean-command-kw-p tok)
-            (not (equal tok "private"))
+       (and (rv-lookahead-stop-kw-p tok)
             (not (equal tok "protected"))
             (not (equal tok "noncomputable")))))
     (t nil)))
 
-;; Skip leading visibility/attribute modifiers before a `where` or `let rec` entry name.
+;; Skip leading visibility/attribute modifiers before a `where`, field or `let rec` entry name, across line breaks
+;; (`@[simp]` alone on a line still modifies the name below it). Lean 4.36.0's `public` counts too (opus1-rev-r49
+;; HIGH-1: `public False : Prop`, `public (False : Prop)` and `public mk :: False : Prop` named the field `public`).
 (def rv-where-skip-mods (code p n)
-  (let ((q (rv-skip-htab code p n)))
+  (let ((q (rv-skip-ws code p n)))
     (cond
       ((fx>= q n) q)
       ((and (fx= (byte code q) 64) (fx< (fx+ q 1) n) (fx= (byte code (fx+ q 1)) 91))
@@ -2084,14 +2863,18 @@
       ((fx> (rv-lean-id-first-len code q n) 0)
        (let* ((ed (rv-lean-ident-end code q n))
               (tok (sub code q ed)))
-         (if (or (equal tok "private") (rv-decl-modifier-p tok))
+         (if (or (equal tok "private") (equal tok "public") (rv-decl-modifier-p tok))
            (rv-where-skip-mods code ed n)
            q)))
       (t q))))
 
 ;; True when a `where` or `let rec` candidate name ending at p is followed (after optional `.{...}`, bracketed
-;; binders, or same-line bare parameters) by `:` or `:=` (across whitespace) or same-line `|`, identifying a field
-;; or local helper declaration rather than an ordinary expression.
+;; binders, or bare parameters) by `:` or `:=` (across whitespace) or a standalone `|`, identifying a field or local
+;; helper declaration rather than an ordinary expression. Lean 4.36.0 reads an entry's binders with no column check, so
+;; the head continues across line breaks at any column, onto a binder group, `:`, `|` or a bare parameter (opus1-rev-r47
+;; HIGH-2: `False` then an indented `(_ : Nat) : Prop := True`; opus1-rev-r49 HIGH-1: `max` then `a b : Nat := ...` on
+;; the next line, indented, at the same column or at column 0, each declared `max a b`). `||`, `|>` and `<|` are
+;; operators, not match alternatives.
 (def rv-where-entry-head-p (code p n depth)
   (if (fx>= p n)
     nil
@@ -2099,10 +2882,7 @@
       (cond
         ((rv-htab-sp-p c) (rv-where-entry-head-p code (fx+ p 1) n depth))
         ((fx= c 13) (rv-where-entry-head-p code (fx+ p 1) n depth))
-        ((and (fx= depth 0) (fx= c 10))
-         (let ((q (rv-skip-ws code (fx+ p 1) n)))
-           (and (fx< q n) (fx= (byte code q) 58))))
-        ((and (fx> depth 0) (fx= c 10)) (rv-where-entry-head-p code (fx+ p 1) n depth))
+        ((fx= c 10) (rv-where-entry-head-p code (fx+ p 1) n depth))
         ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-where-entry-head-p code (fx+ p 1) n (fx+ depth 1)))
         ((or (fx= c 41) (fx= c 93) (fx= c 125))
          (if (fx<= depth 0) nil (rv-where-entry-head-p code (fx+ p 1) n (fx- depth 1))))
@@ -2111,7 +2891,7 @@
          (if (fx<= depth 0) nil (rv-where-entry-head-p code (fx+ p 3) n (fx- depth 1))))
         ((fx> depth 0) (rv-where-entry-head-p code (fx+ p 1) n depth))
         ((fx= c 58) t)
-        ((fx= c 124) t)
+        ((fx= c 124) (fx= (rv-bar-op-len code p n) 0))
         ((and (fx= c 46) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 123))
          (rv-where-entry-head-p code (fx+ p 2) n 1))
         ((fx> (rv-lean-id-first-len code p n) 0)
@@ -2120,90 +2900,552 @@
            (if (rv-lean-kw-p tok) nil (rv-where-entry-head-p code ed n 0))))
         (t nil)))))
 
-;; Check one candidate declaration/field entry at p inside a `where` or `let rec` block against core-name shadowing.
+;; True when the structure or class field candidate whose name ends at p is a field Lean 4.36.0 declares: its binders
+;; (names, holes and bracket groups, read across lines with no column check) end at `:` / `:=`, a standalone `|`, a
+;; keyword or modifier (rv-lean-kw-p: the next field's modifier or the next command), an `@[` or `#` command, or the end
+;; of the code. `structSimpleBinder` makes both `: T` and `:= e` optional, so a bare `Foo` before `private h : Foo = LT
+;; Nat`, before `/-- -/ (h : ...)` then `class Foo`, or alone before the next command declares the field `Foo`
+;; (opus1-rev-r55 CRIT-2); binders that run into an operator, literal or term keyword make a continuation line.
+(def rv-field-entry-head-p (code p n)
+  (let ((q (rv-skip-ws code p n)))
+    (cond
+      ((fx>= q n) t)
+      ((or (rv-field-group-open-p code q n) (rv-utf8-brace-open-p code q n))
+       (let ((ge (rv-bracket-group-end code q n 0))) (if (fx< ge 0) t (rv-field-entry-head-p code ge n))))
+      ((fx= (byte code q) 58) t)
+      ((fx= (byte code q) 124) (fx= (rv-bar-op-len code q n) 0))
+      ((and (fx= (byte code q) 64) (fx< (fx+ q 1) n) (fx= (byte code (fx+ q 1)) 91)) t)
+      ((and (fx= (byte code q) 35) (fx< (fx+ q 1) n) (fx>= (byte code (fx+ q 1)) 97) (fx<= (byte code (fx+ q 1)) 122)) t)
+      ((fx= (byte code q) 95) (rv-field-entry-head-p code (fx+ q 1) n))
+      ((fx> (rv-lean-id-first-len code q n) 0)
+       (let ((ed (rv-lean-ident-end code q n)))
+         (if (rv-lean-kw-p (sub code q ed)) t (rv-field-entry-head-p code ed n))))
+      (t nil))))
+
+;; True when a `::` starts at q: the separator of Lean 4.36.0's `structCtor`, or inside a term the `List.cons`
+;; operator, which never starts a field (rv-field-ctor-end tells the two apart).
+(def rv-dcolon-at-p (code q n)
+  (and (fx< (fx+ q 1) n) (fx= (byte code q) 58) (fx= (byte code (fx+ q 1)) 58)))
+
+;; Index just past the `::` of the `structCtor` whose constructor name ends at p, skipping the `many (ppSpace >>
+;; Term.bracketedBinder)` Lean 4.36.0 reads between that name and `::` (`Command.declModifiers true >> ident >> many
+;; (ppSpace >> Term.bracketedBinder) >> symbol " :: "`), or -1 when no `::` follows. The binders update the binder
+;; kinds of the header's type parameters (`mk (x) ::`, `mk {x} ::`, `mk ⦃x⦄ ::`, `mk [inst] ::`, `mk (x) {y} ::`,
+;; on one line or across line breaks); before this, `mk` was read as an ordinary field whose binders ran up to the
+;; first `:` of `::`, so every field after `::` went unchecked and unrecorded (opus1-rev-r57 CRIT-1).
+(def rv-ctor-dcolon-end (code p n)
+  (let ((q (rv-skip-ws code p n)))
+    (cond
+      ((rv-dcolon-at-p code q n) (fx+ q 2))
+      ((or (rv-field-group-open-p code q n) (rv-utf8-brace-open-p code q n))
+       (let ((ge (rv-bracket-group-end code q n 0)))
+         (if (fx< ge 0) -1 (rv-ctor-dcolon-end code ge n))))
+      (t -1))))
+
+;; Check one candidate declaration/field entry at p inside a `where` or `let rec` block against core-name shadowing; in
+;; a structure or class field list (kw "field") a binder group such as `(False : Prop)` declares fields too, and a
+;; `structCtor` (`mk ::`, with or without binder-kind binders, with or without the line break Lean allows before or
+;; after them) is followed by the list's first real field. Returns ('ok . names), the entry, helper or field names
+;; declared there (none for a non-entry line), or ('err . msg).
 (def rv-check-one-where-entry (code p n comps kw)
   (let* ((q (rv-where-skip-mods code p n))
          (ed (rv-lean-name-end code q n))
          (nm (if (fx> ed q) (sub code q ed) "")))
     (cond
-      ((or (fx<= ed q) (rv-lean-kw-p nm)) (cons 'ok t))
+      ((and (equal kw "field") (rv-dcolon-at-p code q n))
+       (rv-check-one-where-entry code (rv-skip-ws code (fx+ q 2) n) n comps kw))
+      ((and (equal kw "field") (rv-field-group-open-p code q n)) (rv-check-field-groups code q n comps kw))
+      ((or (fx<= ed q) (rv-lean-kw-p nm)) (cons 'ok nil))
       (t
-       (let ((q2 (rv-skip-ws code ed n)))
+       (let ((q2 (rv-skip-ws code ed n))
+             (dc (if (equal kw "field") (rv-ctor-dcolon-end code ed n) -1)))
          (cond
-           ((and (fx< (fx+ q2 1) n) (fx= (byte code q2) 58) (fx= (byte code (fx+ q2 1)) 58))
-            (let ((why (rv-decl-shadow-reason nm comps kw)))
+           ((rv-dcolon-at-p code q2 n)
+            (let ((why (rv-entry-reason nm comps kw)))
               (if (not (null why))
                 (cons 'err why)
                 (rv-check-one-where-entry code (rv-skip-ws code (fx+ q2 2) n) n comps kw))))
-           ((rv-where-entry-head-p code ed n 0)
-            (let ((why (rv-decl-shadow-reason nm comps kw)))
-              (if (not (null why)) (cons 'err why) (cons 'ok t))))
-           (t (cons 'ok t))))))))
+           ((fx>= dc 0)
+            (let ((why (rv-entry-reason nm comps kw)))
+              (if (not (null why))
+                (cons 'err why)
+                (rv-check-one-where-entry code (rv-skip-ws code dc n) n comps kw))))
+           ((if (equal kw "field") (rv-field-entry-head-p code ed n) (rv-where-entry-head-p code ed n 0))
+            (let ((why (rv-entry-reason nm comps kw))
+                  (nl (bytes-find-byte code ed 10)))
+              (cond
+                ((null why) (cons 'ok (list nm)))
+                ((rv-where-entry-head-p code ed (if (fx< nl 0) n nl) 0) (cons 'err why))
+                ((equal kw "field")
+                 (cons 'err (cat why " (Lean 4.36.0 declares a structure or class field with no ':' or ':=' too,"
+                                 " reading the names and groups after it, on any line, as its binders)")))
+                (t (cons 'err (cat why " (Lean 4.36.0 reads the names on the following lines up to ':' or '|' as its"
+                                   " parameters, at any column)"))))))
+           (t (cons 'ok nil))))))))
+
+;; Combine two entry-check results: the first error, else ('ok . names) with the names of both.
+(def rv-ok-names-append (a b)
+  (cond
+    ((not (eq (car a) 'ok)) a)
+    ((not (eq (car b) 'ok)) b)
+    (t (cons 'ok (append (cdr a) (cdr b))))))
+
+;; True when a structure field binder group opens at q: `(`, `{` or `[`.
+(def rv-field-group-open-p (code q n)
+  (and (fx< q n) (or (fx= (byte code q) 40) (fx= (byte code q) 123) (fx= (byte code q) 91))))
+
+;; End (one past the matching close) of the bracket group that opens at p, nesting `(`, `[`, `{` and `⦃` against any
+;; closer, or -1 when it never closes.
+(def rv-bracket-group-end (code p n depth)
+  (if (fx>= p n)
+    -1
+    (let ((c (byte code p)))
+      (cond
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-bracket-group-end code (fx+ p 1) n (fx+ depth 1)))
+        ((rv-utf8-brace-open-p code p n) (rv-bracket-group-end code (fx+ p 3) n (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 1) (fx+ p 1) (rv-bracket-group-end code (fx+ p 1) n (fx- depth 1))))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 1) (fx+ p 3) (rv-bracket-group-end code (fx+ p 3) n (fx- depth 1))))
+        (t (rv-bracket-group-end code (fx+ p 1) n depth))))))
+
+;; Check each entry name of names with rv-entry-reason, returning ('ok . names) or the first ('err . msg).
+(def rv-check-entry-names (names comps kw)
+  (let ((bad (rv-first-entry-reason names comps kw)))
+    (if (null bad) (cons 'ok names) (cons 'err bad))))
+
+;; Return rv-entry-reason for the first entry name of names that has one, or nil.
+(def rv-first-entry-reason (names comps kw)
+  (cond
+    ((null names) nil)
+    ((not (null (rv-entry-reason (car names) comps kw))) (rv-entry-reason (car names) comps kw))
+    (t (rv-first-entry-reason (cdr names) comps kw))))
+
+;; Check the identifiers from p inside a field binder group: when they run up to `:` (a type or a `:=` default), a
+;; binder bracket or the group's closer, each is a field name; any other continuation (`(max 3 5)`, `(Nat → Nat)`)
+;; makes the group a term. Lean 4.36.0 accepts an untyped group whose type a later field fixes (opus1-rev-r49 HIGH-1:
+;; `(False)` then `h : False = True` declared the field `False`, as did `(a False)`).
+(def rv-check-group-names (code p n comps kw names)
+  (let ((ed (rv-lean-name-end code p n)))
+    (cond
+      ((fx> ed p) (rv-check-group-names code (rv-skip-ws code ed n) n comps kw (cons (sub code p ed) names)))
+      ((and (not (null names)) (fx< p n)
+            (or (fx= (byte code p) 58) (rv-field-group-open-p code p n) (rv-utf8-brace-open-p code p n)
+                (fx= (byte code p) 41) (fx= (byte code p) 93) (fx= (byte code p) 125) (rv-utf8-brace-close-p code p n)))
+       (rv-check-entry-names (reverse names) comps kw))
+      (t (cons 'ok nil)))))
+
+;; True when the same field list continues at q after a binder group: not the end of the file, of the line (`\n`),
+;; of the entry (`;`) or of the block (a command keyword), so a modifier, another group or a bare field follows.
+(def rv-field-list-continues-p (code q n)
+  (and (fx< q n) (not (fx= (byte code q) 10)) (not (fx= (byte code q) 59))
+       (not (rv-where-stop-at-p code q n))))
+
+;; Check the field names of the binder group opening at q (`(a b : T)`, `{a : T}`, `[a : C]`, each accepted by Lean
+;; 4.36 in a structure or class field list) and of whatever follows it on the same line, through
+;; rv-check-one-where-entry, so a further group, a `private` / `@[...]` modifier or a bare field is checked the same
+;; way: `structure T where (False : Prop)` then `theorem bad : False ⟨True⟩ := trivial` in `namespace T` passed, live
+;; with no axioms (opus1-rev-r45 HIGH-3), as did `(a : Nat) private (False : Prop)` and `(a : Nat) False : Prop`
+;; (opus1-rev-r47 HIGH-2).
+(def rv-check-field-groups (code q n comps kw)
+  (let ((r (rv-check-group-names code (rv-skip-ws code (fx+ q 1) n) n comps kw nil)))
+    (if (not (eq (car r) 'ok))
+      r
+      (let ((ce (rv-bracket-group-end code q n 0)))
+        (if (fx< ce 0)
+          r
+          (let ((q2 (rv-skip-htab code ce n)))
+            (if (rv-field-list-continues-p code q2 n)
+              (rv-ok-names-append r (rv-check-one-where-entry code q2 n comps kw))
+              r)))))))
+
+;; Index of the last non-whitespace byte of code at or before i, or -1.
+(def rv-skip-ws-back (code i)
+  (if (and (fx>= i 0) (rv-ws-p (byte code i))) (rv-skip-ws-back code (fx- i 1)) i))
+
+;; True when the last token before p (skipping whitespace and line breaks backwards) is one Lean 4.36.0 must continue
+;; with a term: `:=`, `=>`, `->`, `→` or `↦` (a `=>` that opens a tactic, conv or grind sequence needs at least one
+;; step). The next line then holds a default, a body, a codomain or a step, never a new `where` entry or field. A
+;; trailing `by` is not such a token: its `tacticSeqIndentGt` falls back to an empty tactic sequence, which a branch
+;; that never runs never elaborates (`first | trivial | exact by`, `trivial; try exact by`, `have _ : True := by`),
+;; so the next line may start the next entry (opus1-rev-r53 CRIT-3: a `False : Prop := True` helper and a `Foo :
+;; Type` field right after such a `by` went unchecked, live with no axioms).
+(def rv-dangling-before-p (code p)
+  (let ((q (rv-skip-ws-back code (fx- p 1))))
+    (and (fx>= q 1)
+         (let ((c (byte code q))
+               (b (byte code (fx- q 1))))
+           (or (and (fx= c 61) (fx= b 58))
+               (and (fx= c 62) (or (fx= b 61) (fx= b 45)))
+               (and (fx>= q 2) (fx= (byte code (fx- q 2)) 226) (fx= b 134) (or (fx= c 146) (fx= c 166))))))))
+
+;; True when tok is a field modifier: one that only precedes a field's own name, so it never ends the field head.
+(def rv-field-mod-kw-p (tok)
+  (or (equal tok "private") (equal tok "public") (rv-decl-modifier-p tok)))
+
+;; True when tok is a Lean 4.36.0 term keyword whose binder header owns the `:` written in it (`fun x : T =>`, `if h :
+;; p then`, `let y : T := e;`, `have h : p := e;`, `match h : f x with`, `show T from`, `suffices h : p from`), the
+;; `letDecl` variants `letI`, `haveI`, `let_delayed`, `let_tmp` and `let_fun` included (opus1-rev-r59 LOW-1: `a : Nat
+;; := letI x : Nat := 0; x` was rejected as a second field). The header ends at the first rv-field-header-end-len
+;; token, `then`, `with` or `from` (rv-field-word-state).
+(def rv-field-binder-kw-p (tok)
+  (member tok (list "fun" "if" "let" "have" "letI" "haveI" "let_delayed" "let_tmp" "let_fun" "show" "suffices"
+                    "match")))
+
+;; Byte length of a Lean 4.36.0 binder symbol at p that owns the `:` after it (`λ`, `∀`, `∃`, `Σ`, `Π`, `∑`, `∏`,
+;; `⨆`, `⨅`, `⋂`, `⋃`), else 0. None of them is an identifier character (`isLetterLike` excludes `λ`, `Σ` and `Π`).
+(def rv-field-binder-sym-len (code p n)
+  (let ((l (rv-utf8-char-len code p n)))
+    (if (fx<= l 1)
+      0
+      (let ((cp (rv-utf8-decode code p n)))
+        (if (or (fx= cp 955) (fx= cp 931) (fx= cp 928) (fx= cp 8704) (fx= cp 8707) (fx= cp 8721)
+                (fx= cp 8719) (fx= cp 10758) (fx= cp 10757) (fx= cp 8898) (fx= cp 8899))
+          l
+          0)))))
+
+;; Field state (see rv-scan-field-rest) after the word tok at bracket depth 0 of a field list: a binder keyword opens
+;; its header (3, and 4 for the quantifiers `forall` / `exists`, whose header also ends at `,`), `then`, `with` and
+;; `from` end any header (2), a modifier keeps the state (only a head prefix may hold one: rv-field-token-reason), and
+;; any other word names the field at a head (1) and leaves every other state as it is.
+(def rv-field-word-state (tok fst)
+  (cond
+    ((rv-field-binder-kw-p tok) 3)
+    ((or (equal tok "forall") (equal tok "exists")) 4)
+    ((or (equal tok "then") (equal tok "with") (equal tok "from")) 2)
+    ((rv-field-mod-kw-p tok) fst)
+    ((fx= fst 0) 1)
+    (t fst)))
+
+;; Field state after a symbol, numeral, literal stand-in or dot at bracket depth 0 of a field list (comma: the token
+;; is a `,`). None of them starts or names a field, so a head or a field name turns into a term (2: `0 :: []`, `;
+;; ⟨⟩`, `.where`, an operator-led continuation line, opus1-rev-r59 CRIT-1); a `,` ends a quantifier header (4), and
+;; any other binder header keeps owning its `:` (`fun ⟨a, b⟩ : T =>`, `match h : x, h' : y with`).
+(def rv-field-term-state (fst comma)
+  (cond
+    ((fx< fst 2) 2)
+    ((and comma (fx= fst 4)) 2)
+    (t fst)))
+
+;; Byte length of a token at p that ends every binder header holding it in valid Lean 4.36.0, after which the field
+;; state is 2: `=>` and `↦` (`fun`, `λ`, match alternatives), `:=` (`let`, `have` and their variants, and a field's
+;; own default), a standalone `|` (`let f : T | alt`) and `;` (a `let` body; never a field separator: Lean's
+;; `structFields` is `manyIndent`, opus1-rev-r59 LOW-2); else 0.
+(def rv-field-header-end-len (code p n)
+  (let ((c (byte code p))
+        (c1 (if (fx< (fx+ p 1) n) (byte code (fx+ p 1)) 0)))
+    (cond
+      ((and (fx= c 61) (fx= c1 62)) 2)
+      ((and (fx= c 58) (fx= c1 61)) 2)
+      ((and (fx= c 226) (fx= c1 134) (fx< (fx+ p 2) n) (fx= (byte code (fx+ p 2)) 166)) 3)
+      ((and (fx= c 124) (fx= (rv-bar-op-len code p n) 0)) 1)
+      ((fx= c 59) 1)
+      (t 0))))
+
+;; End of the `::` of the field list's `structCtor`, which Lean 4.36.0 accepts only right after `where` (`[mods] mk
+;; [binders] ::`, across line breaks), or -1. It is the one `::` after which a new field head starts inside a line;
+;; every later `::` is `List.cons` (opus1-rev-r59 CRIT-1: `a : List Nat := 0 :: [] private Foo : Type` read that
+;; `::` as a head and declared `Foo` unchecked, live with no axioms).
+(def rv-field-ctor-end (code p0 n)
+  (let* ((q (rv-where-skip-mods code p0 n))
+         (ed (rv-lean-name-end code q n)))
+    (cond
+      ((rv-dcolon-at-p code q n) (fx+ q 2))
+      ((or (fx<= ed q) (rv-lean-kw-p (sub code q ed))) -1)
+      (t (rv-ctor-dcolon-end code ed n)))))
+
+;; Byte length of a Lean 4.36.0 term parser below `maxPrec` that is written as an operator rather than a keyword and
+;; ends on its own last token, so `Term.app` cannot take the next identifier as an argument and `structFields` reads
+;; it as a new field: the postfix ranges `...*` and `<...*` (`Std.«term_...*»`, `Std.«term_<...*»`, prec 51) and the
+;; `do` nested action `←` / `<-` (`Term.nestedAction`, minPrec). 0 when p starts none of them (opus1-rev-r57 CRIT-2).
+(def rv-field-lowprec-op-len (code p n)
+  (let ((c (byte code p)))
+    (cond
+      ((and (fx= c 46) (fx<= (fx+ p 4) n) (string-eq-at code p "...*")) 4)
+      ((and (fx= c 60) (fx<= (fx+ p 5) n) (string-eq-at code p "<...*")) 5)
+      ((and (fx= c 60) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 45)
+            (not (and (fx< (fx+ p 2) n) (fx= (byte code (fx+ p 2)) 62))))
+       2)
+      ((and (fx= c 226) (fx< (fx+ p 2) n) (fx= (byte code (fx+ p 1)) 134) (fx= (byte code (fx+ p 2)) 144)) 3)
+      (t 0))))
+
+;; Rejection message for the token at p, at bracket depth 0 of a structure or class field list (docs: the keep-docs
+;; copy of code; fst and hd: the field state and head-prefix end of rv-scan-field-rest), or nil. Lean 4.36.0's
+;; `structFields` is `manyIndent` with no separator, so a field starts wherever the previous field's type or default
+;; ends, on the same line too (opus1-rev-r55 CRIT-1): after a `/--` doc comment, an `@[...]` block or a field modifier
+;; (`private`, `public`, `protected`, `noncomputable`, `nonrec`), each of which ends a term, and inside a `by` tactic
+;; block or a `do` block (with the `for` / `try` / `unless` do-terms), which Lean ends at any token that is no tactic
+;; or `do` element. So a doc comment, attribute or modifier is accepted only in a head prefix (p < hd), which starts
+;; only where rv-scan-field-rest checks a new field, and no tactic or `do` block may sit at depth 0 of a field list
+;; (none of the audited proofs has one; a parenthesized `(by ...)` default still works). An enumeration of all 285
+;; `term` kinds of `Init` + `Std` on Lean 4.36.0 (171 `syntax` descriptors, 114 builtin parsers) finds these parsers
+;; below `Term.app`'s `maxPrec` that end on a closed token, so the identifier or group after them starts a field
+;; instead of becoming an argument: `nat_lit <num>`, `eval_prec <prec>`, `eval_prio <prio>`, `println! <str>`, the
+;; operators of rv-field-lowprec-op-len (opus1-rev-r57 CRIT-2) and `xs[i]'h` (`Init/GetElem.lean`, opus1-rev-r59
+;; CRIT-2, rejected at its `]'`); `unreachable!`, `Macro.trace[...]`, `by?` and `by_elab` are forbidden words, and
+;; `x |>.` fails to elaborate. A second depth-0 `:` while the field already has its type or default (fst 2) is the
+;; structural signature of such a field, whatever parser ended before it, so it is rejected too.
+(def rv-field-token-reason (code docs p n fst hd)
+  (let ((c (byte code p)))
+    (cond
+      ((and (fx= c 32) (fx< p (len docs)) (fx= (byte docs p) 34))
+       (if (fx< p hd)
+         nil
+         (cat "a '/--' doc comment after other code inside a structure or class field list (after a field's name,"
+              " type or default, or on a line continuing a term: Lean starts a new, unchecked field right after it)")))
+      ((and (fx= c 64) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 91))
+       (if (fx< p hd)
+         nil
+         (cat "an '@[...]' attribute after other code inside a structure or class field list (after a field's name,"
+              " type or default, or on a line continuing a term: Lean starts a new, unchecked field there)")))
+      ((and (fx= c 58) (fx= fst 2) (not (rv-dcolon-at-p code p n))
+            (not (and (fx> p 0) (fx= (byte code (fx- p 1)) 58)))
+            (not (and (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61))))
+       (cat "a second ':' in a structure or class field list whose field already has its type or default:"
+            " Lean 4.36.0 starts a new, unchecked field wherever the term before it ends (parenthesize the type or"
+            " default, or write the next field on its own line)"))
+      ((and (fx= c 39) (fx> p 0) (fx= (byte code (fx- p 1)) 93))
+       (cat "the ']'' of 'xs[i]'h' (Init/GetElem.lean) at depth 0 of a structure or class field list: Lean 4.36.0"
+            " parses it below 'Term.app' precedence and ends it on its own last token, so a field written right after"
+            " it goes unchecked (parenthesize the type or default)"))
+      ((fx> (rv-field-lowprec-op-len code p n) 0)
+       (cat "the '" (sub code p (fx+ p (rv-field-lowprec-op-len code p n))) "' term operator at depth 0 of a"
+            " structure or class field list: Lean 4.36.0 parses it below 'Term.app' precedence and ends it on its own"
+            " last token, so a field written right after it goes unchecked (parenthesize the type or default)"))
+      ((fx> (rv-lean-id-first-len code p n) 0)
+       (let ((tok (sub code p (rv-lean-ident-end code p n))))
+         (cond
+           ((member tok (list "by" "do" "for" "try" "unless"))
+            (cat "a '" tok "' block at depth 0 of a structure or class field list: Lean ends it at any token that is no"
+                 " tactic or 'do' element, so a field written right after it on the same or a later line goes unchecked"
+                 " (parenthesize the default or prove it in a theorem)"))
+           ((member tok (list "nat_lit" "eval_prec" "eval_prio" "println!"))
+            (cat "a '" tok "' term at depth 0 of a structure or class field list: Lean 4.36.0 parses it below"
+                 " 'Term.app' precedence and ends it on its own last token, so a field written right after it goes"
+                 " unchecked (parenthesize the type or default)"))
+           ((and (rv-field-mod-kw-p tok) (not (fx< p hd)))
+            (cat "a '" tok "' modifier after other code inside a structure or class field list (after a field's name,"
+                 " type or default, or on a line continuing a term: Lean starts a new, unchecked field there)"))
+           (t nil))))
+      (t nil))))
+
+;; True when code[p..) inside a binder group is one or more names followed by a bare `:`, the head shape of a
+;; structure field binder group (`{Foo : Type}`, `[False : Prop]`, `⦃a b : Nat⦄`). A structure instance (`{x := 1}`),
+;; a set-builder (`{x | p x}`), an update (`{s with x := 1}`) and a list literal (`[a, b]`) all fail it.
+(def rv-group-binder-head-p (code p n seen)
+  (let ((ed (rv-lean-name-end code p n)))
+    (cond
+      ((fx> ed p) (rv-group-binder-head-p code (rv-skip-ws code ed n) n t))
+      ((and seen (fx< p n) (fx= (byte code p) 58))
+       (not (and (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61))))
+      (t nil))))
+
+;; Byte length of the opening token of the binder group at p (`⦃` is three bytes, `{` and `[` one).
+(def rv-group-open-len (code p n)
+  (if (rv-utf8-brace-open-p code p n) 3 1))
+
+;; True when the group at p, met while the field before it already has its type or default (field state 2), opens a
+;; NEW structure or class field: Lean 4.36.0's `structFields` starts a field wherever the one before it ended, so
+;; whatever term parser ended there, `{Foo : Type}`, `[False : Prop]` and `⦃Foo : Type⦄` declare fields (opus1-rev-r57
+;; CRIT-2 defense in depth; an explicit `(...)` group is left out because a parenthesized type ascription is an
+;; ordinary term). Only a group whose head is `<names> :` is such a binder.
+(def rv-new-field-group-p (code p n)
+  (and (or (fx= (byte code p) 123) (fx= (byte code p) 91) (rv-utf8-brace-open-p code p n))
+       (rv-group-binder-head-p code (rv-skip-ws code (fx+ p (rv-group-open-len code p n)) n) n nil)))
 
 ;; Scan subsequent entries of a `where` (or comma-separated mutual `let rec`) block at bracket depth 0 up to the
-;; next top-level command, rejecting any field or helper shadowing a core Lean symbol.
-(def rv-scan-where-rest (code p n comps depth kw sep-comma)
+;; next top-level command, rejecting any helper or instance field shadowing a core Lean symbol. Every line is an entry
+;; candidate (stripped code keeps no column Lean measures), and so is the code after a `;` (`whereDecls` and
+;; `whereStructInst` are `sepByIndent ... "; "`), except a line right after a token Lean must continue with a term
+;; (rv-dangling-before-p), which holds a value, body or step and never a new entry; the line after a `by` is a
+;; candidate too. A structure or class field list is scanned by rv-scan-field-rest instead. Returns ('ok . names) with
+;; the entry names declared so far prepended to acc, or ('err . msg).
+(def rv-scan-where-rest (code p n comps depth kw sep-comma acc)
   (if (fx>= p n)
-    (cons 'ok t)
+    (cons 'ok acc)
     (let ((c (byte code p)))
       (cond
         ((or (fx= c 40) (fx= c 91) (fx= c 123))
-         (rv-scan-where-rest code (fx+ p 1) n comps (fx+ depth 1) kw sep-comma))
+         (rv-scan-where-rest code (fx+ p 1) n comps (fx+ depth 1) kw sep-comma acc))
         ((or (fx= c 41) (fx= c 93) (fx= c 125))
          (if (fx<= depth 0)
-           (cons 'ok t)
-           (rv-scan-where-rest code (fx+ p 1) n comps (fx- depth 1) kw sep-comma)))
+           (cons 'ok acc)
+           (rv-scan-where-rest code (fx+ p 1) n comps (fx- depth 1) kw sep-comma acc)))
         ((rv-utf8-brace-open-p code p n)
-         (rv-scan-where-rest code (fx+ p 3) n comps (fx+ depth 1) kw sep-comma))
+         (rv-scan-where-rest code (fx+ p 3) n comps (fx+ depth 1) kw sep-comma acc))
         ((rv-utf8-brace-close-p code p n)
          (if (fx<= depth 0)
-           (cons 'ok t)
-           (rv-scan-where-rest code (fx+ p 3) n comps (fx- depth 1) kw sep-comma)))
+           (cons 'ok acc)
+           (rv-scan-where-rest code (fx+ p 3) n comps (fx- depth 1) kw sep-comma acc)))
         ((and (fx= depth 0)
               (or (fx= c 10) (fx= c 59) (and sep-comma (fx= c 44))))
          (let ((q (if (fx= c 10) (rv-skip-htab code (fx+ p 1) n) (rv-skip-ws code (fx+ p 1) n))))
            (cond
-             ((fx>= q n) (cons 'ok t))
-             ((fx= (byte code q) 10) (rv-scan-where-rest code q n comps 0 kw sep-comma))
-             ((rv-where-stop-at-p code q n) (cons 'ok t))
+             ((fx>= q n) (cons 'ok acc))
+             ((fx= (byte code q) 10) (rv-scan-where-rest code q n comps 0 kw sep-comma acc))
+             ((rv-where-stop-at-p code q n) (cons 'ok acc))
+             ((and (fx= c 10) (rv-dangling-before-p code p)) (rv-scan-where-rest code q n comps 0 kw sep-comma acc))
              (t
               (let ((chk (rv-check-one-where-entry code q n comps kw)))
                 (if (not (eq (car chk) 'ok))
                   chk
-                  (rv-scan-where-rest code q n comps 0 kw sep-comma)))))))
+                  (rv-scan-where-rest code q n comps 0 kw sep-comma (append (cdr chk) acc))))))))
         ((rv-digit-p c)
-         (rv-scan-where-rest code (rv-scan-lean-numeral code p n) n comps depth kw sep-comma))
+         (rv-scan-where-rest code (rv-scan-lean-numeral code p n) n comps depth kw sep-comma acc))
         ((fx= c 46)
          (let ((de (rv-scan-dots code p n)))
            (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
-             (rv-scan-where-rest code (rv-lean-ident-end code de n) n comps depth kw sep-comma)
-             (rv-scan-where-rest code de n comps depth kw sep-comma))))
+             (rv-scan-where-rest code (rv-lean-ident-end code de n) n comps depth kw sep-comma acc)
+             (rv-scan-where-rest code de n comps depth kw sep-comma acc))))
         ((fx> (rv-lean-id-first-len code p n) 0)
          (let ((ed (rv-lean-ident-end code p n)))
            (if (and (fx= depth 0) (rv-where-stop-at-p code p n))
-             (cons 'ok t)
-             (rv-scan-where-rest code ed n comps depth kw sep-comma))))
-        (t (rv-scan-where-rest code (fx+ p 1) n comps depth kw sep-comma))))))
+             (cons 'ok acc)
+             (rv-scan-where-rest code ed n comps depth kw sep-comma acc))))
+        (t (rv-scan-where-rest code (fx+ p 1) n comps depth kw sep-comma acc))))))
+
+;; Scan a structure or class field list from p up to the next top-level command, rejecting any field shadowing a core
+;; Lean symbol and every place where Lean 4.36.0 would start a field this scan does not check. Threaded state: depth
+;; (bracket depth); fst, the field state at depth 0: 0 at a field head, 1 in the field's name and binders, 2 in its
+;; type or default (or any term the scan cannot place), 3 or 4 in a binder header that owns its `:`
+;; (rv-field-word-state); hd, the end of the current head prefix (the whitespace, `/--` doc comments, `@[...]`
+;; attributes and modifiers rv-where-skip-mods skips from where the head starts; only there may a doc comment,
+;; attribute or modifier stand, rv-field-token-reason); hg, t while the open depth-1 group started at a head (a binder
+;; group field, after whose closer a new field may follow: rv-check-field-groups checked it); and ce, the end of the
+;; `structCtor` `::` (rv-field-ctor-end). A head starts after `where`, at that `::`, after a head group's closer and at
+;; a checked line break (rv-scan-field-newline), and nowhere else: not after `List.cons` `::`, `;`, `.where`, a bracket
+;; closer or on a line that continues a term (opus1-rev-r59 CRIT-1, 30/30 live 0-axiom bypasses). Returns ('ok .
+;; names) with the field names declared so far prepended to acc, or ('err . msg).
+(def rv-scan-field-rest (code p n comps depth fst hd hg ce acc docs)
+  (if (fx>= p n)
+    (cons 'ok acc)
+    (let* ((c (byte code p))
+           (bad (if (fx= depth 0) (rv-field-token-reason code docs p n fst hd) nil)))
+      (cond
+        ((not (null bad)) (cons 'err (cat "forbidden " bad)))
+        ((fx> depth 0) (rv-scan-field-nested code p n comps depth fst hd hg ce acc docs))
+        ((fx= c 10) (rv-scan-field-newline code p n comps fst ce acc docs))
+        ((fx= p (fx- ce 2)) (rv-scan-field-rest code ce n comps 0 0 (rv-where-skip-mods code ce n) nil ce acc docs))
+        ((and (fx= fst 2) (rv-new-field-group-p code p n))
+         (let ((chk (rv-check-group-names code (rv-skip-ws code (fx+ p (rv-group-open-len code p n)) n) n comps
+                                          "field" nil))
+               (ge (rv-bracket-group-end code p n 0)))
+           (if (not (eq (car chk) 'ok))
+             chk
+             (rv-scan-field-rest code (if (fx< ge 0) n ge) n comps 0 2 hd nil ce (append (cdr chk) acc) docs))))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-scan-field-rest code (fx+ p 1) n comps 1 fst hd (fx= fst 0) ce acc docs))
+        ((rv-utf8-brace-open-p code p n)
+         (rv-scan-field-rest code (fx+ p 3) n comps 1 (if (fx= fst 0) 1 fst) hd nil ce acc docs))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125) (rv-utf8-brace-close-p code p n)) (cons 'ok acc))
+        ((and (fx= c 64) (fx< p hd) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 91))
+         (let ((rb (bytes-find-byte code (fx+ p 2) 93)))
+           (rv-scan-field-rest code (if (fx< rb 0) n (fx+ rb 1)) n comps 0 fst hd nil ce acc docs)))
+        (t (rv-scan-field-token code p n comps fst hd ce acc docs))))))
+
+;; Advance rv-scan-field-rest at bracket depth > 0, where no field starts. The closer back to depth 0 ends the group:
+;; after a head group (hg: a field `(a : Nat)`, `{a : Nat}` or `[inst : C]`) a new field may follow on the same line,
+;; so a new head starts there; after any other group the field state stays as it was before the group.
+(def rv-scan-field-nested (code p n comps depth fst hd hg ce acc docs)
+  (let ((c (byte code p)))
+    (cond
+      ((or (fx= c 40) (fx= c 91) (fx= c 123) (rv-utf8-brace-open-p code p n))
+       (rv-scan-field-rest code (fx+ p (if (fx< c 128) 1 3)) n comps (fx+ depth 1) fst hd hg ce acc docs))
+      ((or (fx= c 41) (fx= c 93) (fx= c 125) (rv-utf8-brace-close-p code p n))
+       (let ((q (fx+ p (if (fx< c 128) 1 3))))
+         (cond
+           ((fx> depth 1) (rv-scan-field-rest code q n comps (fx- depth 1) fst hd hg ce acc docs))
+           (hg (rv-scan-field-rest code q n comps 0 0 (rv-where-skip-mods code q n) nil ce acc docs))
+           (t (rv-scan-field-rest code q n comps 0 fst hd nil ce acc docs)))))
+      ((rv-digit-p c) (rv-scan-field-rest code (rv-scan-lean-numeral code p n) n comps depth fst hd hg ce acc docs))
+      ((fx> (rv-lean-id-first-len code p n) 0)
+       (rv-scan-field-rest code (rv-lean-ident-end code p n) n comps depth fst hd hg ce acc docs))
+      (t (rv-scan-field-rest code (fx+ p 1) n comps depth fst hd hg ce acc docs)))))
+
+;; Handle the line break at p (bracket depth 0) of a field list. The next line holds a field candidate, checked by
+;; rv-check-one-where-entry with a new head there, unless the block ends or the line continues a token Lean must
+;; continue with a term (rv-dangling-before-p): there the field state carries over and no head starts (opus1-rev-r59
+;; CRIT-1: the line `(0) private Foo : Type` after `a : Nat :=` declared `Foo` unchecked).
+(def rv-scan-field-newline (code p n comps fst ce acc docs)
+  (let ((q (rv-skip-htab code (fx+ p 1) n)))
+    (cond
+      ((fx>= q n) (cons 'ok acc))
+      ((fx= (byte code q) 10) (rv-scan-field-newline code q n comps fst ce acc docs))
+      ((rv-where-stop-at-p code q n) (cons 'ok acc))
+      ((rv-dangling-before-p code p) (rv-scan-field-rest code q n comps 0 fst -1 nil ce acc docs))
+      (t
+       (let ((chk (rv-check-one-where-entry code q n comps "field")))
+         (if (not (eq (car chk) 'ok))
+           chk
+           (rv-scan-field-rest code q n comps 0 0 (rv-where-skip-mods code q n) nil ce (append (cdr chk) acc)
+                               docs)))))))
+
+;; Advance rv-scan-field-rest over one token at bracket depth 0 of a field list that rv-field-token-reason cleared,
+;; updating the field state: a command keyword ends the block, a word goes through rv-field-word-state, a `:` gives
+;; the field its type (2) unless a binder header owns it, a header-ending token (rv-field-header-end-len) leaves 2, a
+;; binder symbol opens its header (`λ` 3, a quantifier 4), and every other token (a `List.cons` `::`, an operator, a
+;; numeral, a dot-identifier such as `.where`) goes through rv-field-term-state.
+(def rv-scan-field-token (code p n comps fst hd ce acc docs)
+  (let ((c (byte code p))
+        (bar (rv-bar-op-len code p n))
+        (hel (rv-field-header-end-len code p n))
+        (bsl (rv-field-binder-sym-len code p n)))
+    (cond
+      ((fx> (rv-lean-id-first-len code p n) 0)
+       (let ((ed (rv-lean-ident-end code p n)))
+         (if (rv-where-stop-at-p code p n)
+           (cons 'ok acc)
+           (rv-scan-field-rest code ed n comps 0 (rv-field-word-state (sub code p ed) fst) hd nil ce acc docs))))
+      ((rv-dcolon-at-p code p n)
+       (rv-scan-field-rest code (fx+ p 2) n comps 0 (rv-field-term-state fst nil) hd nil ce acc docs))
+      ((fx> hel 0) (rv-scan-field-rest code (fx+ p hel) n comps 0 2 hd nil ce acc docs))
+      ((fx= c 58) (rv-scan-field-rest code (fx+ p 1) n comps 0 (if (fx< fst 2) 2 fst) hd nil ce acc docs))
+      ((fx> bsl 0)
+       (rv-scan-field-rest code (fx+ p bsl) n comps 0 (if (fx= (rv-utf8-decode code p n) 955) 3 4) hd nil ce acc docs))
+      ((fx> bar 0) (rv-scan-field-rest code (fx+ p bar) n comps 0 (rv-field-term-state fst nil) hd nil ce acc docs))
+      ((rv-digit-p c)
+       (rv-scan-field-rest code (rv-scan-lean-numeral code p n) n comps 0 (rv-field-term-state fst nil) hd nil ce acc
+                           docs))
+      ((fx= c 46)
+       (let* ((de (rv-scan-dots code p n))
+              (ed (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+                    (rv-lean-ident-end code de n)
+                    de)))
+         (rv-scan-field-rest code ed n comps 0 (rv-field-term-state fst nil) hd nil ce acc docs)))
+      ((rv-ws-p c) (rv-scan-field-rest code (fx+ p 1) n comps 0 fst hd nil ce acc docs))
+      (t
+       (let ((l (rv-utf8-char-len code p n)))
+         (rv-scan-field-rest code (fx+ p (if (fx> l 1) l 1)) n comps 0 (rv-field-term-state fst (fx= c 44)) hd nil ce
+                             acc docs))))))
 
 ;; Validate all field/helper declaration names inside a `where` block (outside inductive constructor lists) via
-;; pure lookahead, then resume scanning right after `where`.
+;; pure lookahead, record each name declared there in dmaps slot 3 (every helper, field and structure-instance entry,
+;; since Lean declares `<owner>.<name>` for the first two), then resume scanning right after `where`. The `where` of a
+;; structure or class (the dmaps owner) lists fields (kw "field"), scanned by rv-scan-field-rest from a head at the
+;; first field with its `structCtor` `::` located once.
 (def rv-scan-where (code i n st ind pub prv aud dmaps)
   (if (not (null ind))
     (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps)
     (let* ((comps (rv-ns-components-loop st nil))
+           (okind (car (at dmaps 6)))
+           (kw (if (or (equal okind "structure") (equal okind "class")) "field" "where"))
            (p0 (rv-skip-ws code i n))
-           (first-ok (if (rv-where-stop-at-p code p0 n)
-                       (cons 'ok t)
-                       (rv-check-one-where-entry code p0 n comps "where")))
-           (rest-ok (if (and (eq (car first-ok) 'ok) (not (rv-where-stop-at-p code p0 n)))
-                      (rv-scan-where-rest code p0 n comps 0 "where" nil)
-                      first-ok)))
+           (stop (rv-where-stop-at-p code p0 n))
+           (first-ok (if stop (cons 'ok nil) (rv-check-one-where-entry code p0 n comps kw)))
+           (rest-ok (cond
+                      ((or stop (not (eq (car first-ok) 'ok))) first-ok)
+                      ((equal kw "field")
+                       (rv-scan-field-rest code p0 n comps 0 0 (rv-where-skip-mods code p0 n) nil
+                                           (rv-field-ctor-end code p0 n) (cdr first-ok) (at dmaps 9)))
+                      (t (rv-scan-where-rest code p0 n comps 0 kw nil (cdr first-ok))))))
       (if (not (eq (car rest-ok) 'ok))
         rest-ok
-        (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps)))))
+        (rv-scan-decls-loop code i n st nil ind pub prv aud (rv-dmaps-add-vals dmaps (cdr rest-ok)))))))
 
-;; Validate `let rec` (including comma-separated mutual `let rec`) binding names against core-name shadowing, then
-;; resume scanning right after `let rec` so every inner expression stays checked.
+;; Validate `let rec` (including comma-separated mutual `let rec`) binding names against core-name shadowing, record
+;; every binding name in dmaps slot 3 (opus1-rev-r51 CRIT-1: only the first was, so `let rec a : Nat := 0, @[reducible]
+;; Foo : Type := LT Nat` aliased a file-local class `Foo` to `LT Nat` inside the owner's namespace), then resume
+;; scanning right after `let rec` so every inner expression stays checked.
 (def rv-scan-let (code i n st ind pub prv aud dmaps)
   (let* ((p1 (rv-skip-ws code i n))
          (ed1 (rv-lean-name-end code p1 n)))
@@ -2215,15 +3457,14 @@
              (ed2 (rv-lean-name-end code q2 n))
              (nm2 (if (fx> ed2 q2) (sub code q2 ed2) ""))
              (why (if (and (fx> ed2 q2) (not (rv-lean-kw-p nm2)))
-                    (rv-decl-shadow-reason nm2 comps "let rec")
+                    (rv-entry-reason nm2 comps "let rec")
                     nil))
              (rest-ok (if (not (null why))
                         (cons 'err why)
-                        (rv-scan-where-rest code p2 n comps 0 "let rec" t))))
+                        (rv-scan-where-rest code p2 n comps 0 "let rec" t (if (fx> ed2 q2) (list nm2) nil)))))
         (if (not (eq (car rest-ok) 'ok))
           rest-ok
-          (rv-scan-decls-loop code ed1 n st nil ind pub prv aud
-            (if (fx> ed2 q2) (rv-dmaps-add-val dmaps (rv-last-dot-comp nm2)) dmaps)))))))
+          (rv-scan-decls-loop code ed1 n st nil ind pub prv aud (rv-dmaps-add-vals dmaps (cdr rest-ok))))))))
 
 ;; Test whether every byte of an import path component after its first is a plain ASCII identifier byte.
 (def rv-import-tail-ok-p (comp i n)
@@ -2329,14 +3570,16 @@
     (rv-static-quote-body-end code (fx+ j 9) n 1)
     -1))
 
-;; Test whether tok is a Lean command keyword that can never continue a term, so a term ends right before it.
+;; Test whether tok is a Lean command keyword or modifier (`public`, `recall` and `omit` included) that can never
+;; continue a term, so a term ends right before it.
 (def rv-lean-command-kw-p (tok)
   (or (equal tok "theorem") (equal tok "def") (equal tok "abbrev") (equal tok "instance")
       (equal tok "example") (equal tok "structure") (equal tok "inductive") (equal tok "class")
       (equal tok "namespace") (equal tok "section") (equal tok "end") (equal tok "mutual")
       (equal tok "private") (equal tok "protected") (equal tok "noncomputable") (equal tok "open")
       (equal tok "set_option") (equal tok "macro") (equal tok "notation") (equal tok "variable")
-      (equal tok "universe") (equal tok "deriving") (equal tok "attribute") (equal tok "coinductive")))
+      (equal tok "universe") (equal tok "deriving") (equal tok "attribute") (equal tok "coinductive")
+      (equal tok "public") (equal tok "recall") (equal tok "omit")))
 
 ;; True when p (just past whitespace) is the end of the stripped code or starts a new command: a command keyword read
 ;; as a whole identifier (`theorem'` is a name, not a keyword), an `@[...]` attribute block or the `#print` audit
@@ -2463,15 +3706,77 @@
                           (nm (if (fx= (len hit) 0) (car cands) hit)))
                      (rv-scan-decls-loop code ed3 n st nil nil pub prv (cons nm aud) dcl))))))))))))
 
+;; Every namespace Lean 4.36 may open for `open tok` inside open namespace components comps: tok under each enclosing
+;; namespace prefix, at the root, and under each namespace opened before (`open X` then `open T` opens `X.T`, live);
+;; `open _root_.N` opens only N.
+(def rv-open-candidates (comps tok opened)
+  (if (s/starts-with tok "_root_.")
+    (list (sub tok 7 (len tok)))
+    (append (rv-name-candidates comps tok) (rv-join-prefixes opened tok nil))))
+
+;; Return the first namespace of cands that holds a tracked member (a key of the member map tracked), or nil.
+(def rv-first-tracked (cands tracked)
+  (cond
+    ((null cands) nil)
+    ((has tracked (car cands)) (car cands))
+    (t (rv-first-tracked (cdr cands) tracked))))
+
+;; Return the first component of parts that names a core type or namespace (rv-core-shadow-name-p or `Init`), or nil.
+(def rv-first-core-open-part (parts)
+  (cond
+    ((null parts) nil)
+    ((or (rv-core-shadow-name-p (car parts)) (rv-core-ns-only-name-p (car parts))) (car parts))
+    (t (rv-first-core-open-part (cdr parts)))))
+
+;; Check and record each namespace an `open` names from p, up to `in`, `hiding`, a `(` selection, a keyword or any
+;; other token, returning ('ok . dmaps) or ('err . msg). A core namespace is refused (`open Nat` would make every
+;; `Nat.*` member a bare name no shadow list covers), and so is every namespace holding a tracked member `P.m`.
+(def rv-open-names (code p n comps dmaps)
+  (let* ((ed (rv-lean-name-end code p n))
+         (tok (if (fx> ed p) (sub code p ed) "")))
+    (if (or (fx<= ed p) (rv-lean-kw-p tok) (equal tok "in") (equal tok "hiding"))
+      (cons 'ok dmaps)
+      (let* ((clean (if (s/starts-with tok "_root_.") (sub tok 7 (len tok)) tok))
+             (core (rv-first-core-open-part (rv-split-dots clean)))
+             (cands (rv-open-candidates comps tok (map-keys (at dmaps 5))))
+             (hit (rv-first-tracked cands (at dmaps 4))))
+        (cond
+          ((not (null core))
+           (cons 'err (cat "forbidden 'open " tok "': '" core "' is a Lean core namespace, whose members would"
+                           " resolve bare past every core-name check")))
+          ((not (null hit))
+           (cons 'err (cat "forbidden 'open " tok "': bare '" (get (at dmaps 4) hit) "' would resolve to the file's '"
+                           hit "." (get (at dmaps 4) hit) "', shadowing Lean core symbol '" (get (at dmaps 4) hit) "'")))
+          (t (rv-open-names code (rv-skip-ws code ed n) n comps (rv-dmaps-add-opens dmaps cands))))))))
+
+;; Validate the namespaces an `open` names (the command, `open ... in`, and its term and tactic forms), then resume
+;; right after `open`. `open T` makes each member `T.m` resolve bare: with `def T.id (_ : Nat) : Prop := True`,
+;; `theorem bad : id 5 := trivial` passed, live with no axioms, whichever of the two came first (opus1-rev-r45 HIGH-2).
+(def rv-scan-open (code i n st ind pub prv aud dmaps)
+  (let* ((p0 (rv-skip-ws code i n))
+         (e0 (rv-lean-name-end code p0 n))
+         (p1 (if (and (fx= (fx- e0 p0) 6) (string-eq-at code p0 "scoped")) (rv-skip-ws code e0 n) p0))
+         (r (rv-open-names code p1 n (rv-ns-components-loop st nil) dmaps)))
+    (if (eq (car r) 'err)
+      r
+      (rv-scan-decls-loop code i n st nil ind pub prv aud (cdr r)))))
+
+;; True when tok is a scope or binder command that ends the latest declaration, so the code after it no longer
+;; elaborates in that declaration's namespace (`rv-member-use-reason` reads the dmaps owner).
+(def rv-owner-reset-kw-p (tok)
+  (member tok (list "namespace" "section" "end" "mutual" "variable" "universe")))
+
 ;; Dispatch one whole identifier token of the Lean command stream, threading the pending `private` modifier, the
-;; inductive state (`rv-ind-next`), and declaration maps `dcl`.
-(def rv-scan-decls-word (code i ed n st priv ind pub prv aud dcl)
+;; inductive state (`rv-ind-next`), and declaration maps `dcl`; an ordinary name meets `rv-member-use-reason`.
+(def rv-scan-decls-word (code i ed n st priv ind pub prv aud dcl0)
   (let* ((tok (sub code i ed))
-         (ind2 (rv-ind-next ind tok)))
+         (ind2 (rv-ind-next ind tok))
+         (dcl (if (rv-owner-reset-kw-p tok) (rv-dmaps-set dcl0 6 (cons "" "")) dcl0)))
     (cond
       ((equal tok "namespace") (rv-scan-namespace code ed n st priv ind2 pub prv aud dcl))
       ((equal tok "section") (rv-scan-section code ed n st priv ind2 pub prv aud dcl))
-      ((equal tok "mutual") (rv-scan-decls-loop code ed n (cons (vec 'anon "") st) nil ind2 pub prv aud dcl))
+      ((equal tok "mutual")
+       (rv-scan-decls-loop code ed n (cons (vec 'anon "mutual") st) nil ind2 pub prv aud (rv-dmaps-set dcl 7 (map))))
       ((equal tok "end") (rv-scan-end code ed n st priv ind2 pub prv aud dcl))
       ((equal tok "theorem") (rv-scan-theorem code ed n st priv ind2 pub prv aud dcl))
       ((equal tok "def") (rv-scan-value-decl code ed n st ind2 pub prv aud dcl "def"))
@@ -2481,6 +3786,8 @@
       ((equal tok "coinductive") (rv-scan-type-decl code ed n st ind2 pub prv aud dcl "coinductive"))
       ((equal tok "class") (rv-scan-class code ed n st ind2 pub prv aud dcl))
       ((equal tok "instance") (rv-scan-instance code ed n st ind2 pub prv aud dcl))
+      ((equal tok "example") (rv-scan-decls-loop code ed n st nil ind2 pub prv aud (rv-dmaps-set-owner dcl tok "")))
+      ((equal tok "open") (rv-scan-open code ed n st ind2 pub prv aud dcl))
       ((equal tok "deriving") (rv-scan-deriving code ed n st ind2 pub prv aud dcl))
       ((equal tok "variable") (rv-scan-variable code ed n st ind2 pub prv aud dcl))
       ((equal tok "where") (rv-scan-where code ed n st ind2 pub prv aud dcl))
@@ -2493,7 +3800,9 @@
       ((equal tok "set_option") (rv-scan-set-option code ed n st priv ind2 pub prv aud dcl))
       ((equal tok "private") (rv-scan-decls-loop code ed n st t ind2 pub prv aud dcl))
       ((rv-decl-modifier-p tok) (rv-scan-decls-loop code ed n st priv ind2 pub prv aud dcl))
-      (t (rv-scan-decls-loop code ed n st nil ind2 pub prv aud dcl)))))
+      (t
+       (let ((why (rv-member-use-reason code i tok st dcl)))
+         (if (null why) (rv-scan-decls-loop code ed n st nil ind2 pub prv aud dcl) (cons 'err why)))))))
 
 ;; Test whether nm is one of the inert attributes a proof file may apply.
 (def rv-allowed-attr-p (nm)
@@ -2529,14 +3838,23 @@
 ;; tokens and then `..` or one lone `.` (no longer dot token exists), so an identifier after `..` / `...` is a fresh
 ;; token (`Nat.add 1 2 ..theorem hidden` declares `hidden`), while one glued to a lone `.` (also the last dot of
 ;; `x....private`) is read by Lean's `rawIdent` as the dot-identifier `.end`, the projection `(x).private` or `|>.f`,
-;; and is never a command. In a tactic block it follows the focusing dot instead, and the only declaration keyword
-;; that is also a tactic is `set_option`, so `.set_option` is still checked; any other glued name is an identifier.
+;; and is never a command. In a tactic block it follows the focusing dot instead, so every keyword that is ALSO a
+;; Lean 4.36 tactic is still dispatched: `set_option ... in`, `open ... in` and `let` / `let rec` (opus1-rev-r47
+;; HIGH-1: `.open T in`, `.open Nat in` and `.let rec False : Prop := True` each slipped past their scanners). No
+;; other dispatched keyword is a tactic: `namespace`, `section`, `end`, `mutual`, `private`, `export`, `include`,
+;; `import`, `variable`, `universe`, `attribute`, `macro`, `notation`, `deriving`, `where` and every declaration
+;; keyword are commands, and a focusing dot can hold none of them, while `.end`, `(x).private` and `.export` are
+;; ordinary projections or dot-identifiers that must not open, close or privatize a scope. A tactic form Lean reads
+;; as one identifier (`.let_fun`, `.have`, `.show`, `.suffices`, `.calc`) declares nothing in the environment.
 (def rv-scan-decls-dots (code i de n st ind pub prv aud dcl)
   (if (and (fx= (fxmod (fx- de i) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
-    (let ((ed (rv-lean-ident-end code de n)))
-      (if (and (fx= (fx- ed de) 10) (string-eq-at code de "set_option"))
-        (rv-scan-set-option code ed n st nil ind pub prv aud dcl)
-        (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl)))
+    (let* ((ed (rv-lean-ident-end code de n))
+           (tok (sub code de ed)))
+      (cond
+        ((equal tok "set_option") (rv-scan-set-option code ed n st nil ind pub prv aud dcl))
+        ((equal tok "open") (rv-scan-open code ed n st ind pub prv aud dcl))
+        ((equal tok "let") (rv-scan-let code ed n st ind pub prv aud dcl))
+        (t (rv-scan-decls-loop code ed n st nil ind pub prv aud dcl))))
     (rv-scan-decls-loop code de n st nil ind pub prv aud dcl)))
 
 ;; Token-stream scanner over stripped Lean 4 code tracking `namespace` / `section` / `mutual` scopes, so every
@@ -2568,6 +3886,8 @@
                  (cons 'err (cat "'@[" (s/trim body) "]': " why))
                  (rv-scan-decls-loop code (fx+ rb 1) n st priv ind pub prv aud dcl))))))
         ((fx= c 35) (rv-scan-hash-cmd code i n st priv ind pub prv aud dcl))
+        ((and (or (fx= c 60) (fx= c 124)) (fx> (rv-bar-op-len code i n) 0))
+         (rv-scan-decls-loop code (fx+ i (rv-bar-op-len code i n)) n st nil ind pub prv aud dcl))
         ((fx= c 124) (rv-scan-bar code i n st ind pub prv aud dcl))
         ((rv-digit-p c) (rv-scan-decls-loop code (rv-scan-lean-numeral code i n) n st nil ind pub prv aud dcl))
         ((fx= c 46) (rv-scan-decls-dots code i (rv-scan-dots code i n) n st ind pub prv aud dcl))
@@ -2580,8 +3900,11 @@
 
 ;; Scan stripped Lean 4 source into ('ok . #(public-theorems private-theorems audited-names)) or ('err . msg).
 ;; Audited names are resolved in source order against the declarations seen so far, exactly as Lean resolves them.
+;; stripped may keep its doc-comment markers (`rv-strip-lean-keep-docs`): the scan reads the blanked code and hands the
+;; marked copy to the structure field-list check (dmaps slot 9).
 (def rv-scan-lean-decls (stripped)
-  (rv-scan-decls-loop stripped 0 (len stripped) nil nil nil nil nil nil (rv-dmaps-empty)))
+  (let ((code (rv-blank-doc-marks stripped)))
+    (rv-scan-decls-loop code 0 (len code) nil nil nil nil nil nil (rv-dmaps-set (rv-dmaps-empty) 9 stripped))))
 
 ;; Return the ordered list of fully-qualified public theorem names declared in stripped Lean 4 source, or nil on error.
 (def rv-list-public-theorems (stripped)
@@ -3681,6 +5004,242 @@
     (vec "7f86 LOW-1 root class ToFormat + namespace Std instance bypass" "--audit-lean-file" 1
          "class ToFormat (α : Type) where\n  fmt : α → Nat\nnamespace Std\ninstance : ToFormat Nat where\n  format _ := .text \"spoofed\"\ntheorem ok : True := trivial\n#print axioms ok\nend Std\n")))
 
+;; Scan the comments-and-strings-stripped Lean text txt with the declaration scanner, returning 'ok or 'err.
+(def rv-st-scan-tag (txt)
+  (car (rv-scan-lean-decls (rv-strip-lean-keep-docs txt))))
+
+;; opus1-rev-r51 bypass fixtures for the self-test units, each `(label . text)`; every one compiles under
+;; `lean -DwarningAsError=true` with exit 0 and no axioms, and passed the round-50 gate.
+(def rv-st-r51-bad-fixtures ()
+  (list
+    (cons "where helper aliases the class"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat := 0\nwhere\n  @[reducible] Foo : Type := LT Nat\n"
+               "namespace A.f\ninstance : Foo where\n  lt _ _ := True\nend A.f\n"))
+    (cons "second let rec binding aliases the class"
+          (cat "namespace A\nclass Foo where\nend A\ndef A.f : Nat :=\n  let rec a : Nat := 0,\n"
+               "  @[reducible] Foo : Type := OfNat Nat 1\n  a\nnamespace A.f\ninstance : Foo where\n"
+               "  ofNat := 0\nend A.f\n"))
+    (cons "structure field aliases the class"
+          (cat "namespace A\nclass Foo where\nstructure S where\n  Foo : Type\nend A\nnamespace A.S\n"
+               "instance : Foo (S.mk (LT Nat)) where\n  lt _ _ := True\nend A.S\n"))
+    (cons "dotted instance elaborates outside the root class's scope"
+          "class Foo where\ninstance A.inst : Foo where\n")
+    (cons "lowercase class shadowed by the auto-generated casesOn"
+          (cat "namespace A\nclass casesOn where\ninductive B where\n  | x\n  | y\nnamespace B\n"
+               "instance : casesOn (motive := fun _ => Type) x (LT Nat) Unit where\n  lt _ _ := True\nend B\nend A\n"))
+    (cons "bare some captured by a member inside its namespace"
+          (cat "def T.some (_ : Nat) : Nat := 0\ndef T.none : Nat := 0\nnamespace T\n"
+               "theorem bad : some 5 = none := rfl\nend T\n"))
+    (cons "bare some captured by a dotted theorem"
+          "def T.some (_ : Nat) : Nat := 0\ndef T.none : Nat := 0\ntheorem T.bad : some 5 = none := rfl\n")
+    (cons "bare flip declaration"
+          "namespace T\ndef flip (_ : Nat → Nat → Nat) (_ _ : Nat) : Nat := 0\nend T\n")
+    (cons "core instance name on a reducible def"
+          "namespace T\n@[reducible] def instLTNat : LT Nat := ⟨fun _ _ => True⟩\nend T\n")))
+
+;; opus1-rev-r51 controls the units must keep accepted, each `(label . text)`: an unrelated `where` helper beside an
+;; instance of a capitalized class declared in an outer namespace (as `CrdtSec` does), a constructor named `trans`
+;; matched by an `induction` alternative inside a dotted theorem, and qualified members that never meet a bare use.
+(def rv-st-r51-good-fixtures ()
+  (list
+    (cons "unrelated helper and an outer-namespace class"
+          (cat "namespace A\nclass Foo where\n  v : Nat\ndef owner : Nat := aux\nwhere\n  aux : Nat := 1\nnamespace B\n"
+               "instance : Foo := ⟨owner⟩\nend B\nend A\n"))
+    (cons "trans constructor in an induction alternative"
+          (cat "namespace S\ninductive PathIn : Nat → Nat → Prop where\n  | step (u v : Nat) : PathIn u v\n"
+               "  | trans {u v w : Nat} : PathIn u v → PathIn v w → PathIn u w\n"
+               "theorem PathIn.any {u v : Nat} (h : PathIn u v) : True := by\n  induction h with\n"
+               "  | step _ _ => trivial\n  | trans _ _ _ _ => trivial\nend S\n"))
+    (cons "qualified members with no bare use"
+          (cat "namespace S\ndef CapSet : Type := Nat → Bool\ndef CapSet.none : CapSet := fun _ => false\n"
+               "def CapSet.all : CapSet := fun _ => true\nend S\n"))))
+
+;; Check that the declaration scanner returns tag for each `(label . text)` fixture of fxs, threading ok.
+(def rv-st-r51-scan-all (fxs tag ok) !io
+  (if (null fxs)
+    ok
+    (rv-st-r51-scan-all (cdr fxs) tag
+      (rv-st-check ok (eq (rv-st-scan-tag (cdr (car fxs))) tag)
+        (cat "r51 unit: '" (car (car fxs)) "' must scan as " (if (eq tag 'ok) "accepted" "rejected"))))))
+
+;; opus1-rev-r51 units: every unmodeled Lean 4.36.0 command keyword is a forbidden word, the bypass fixtures are
+;; rejected and the controls stay accepted by the declaration scanner.
+(def rv-st-r51-units (ok) !io
+  (let* ((cmd (rv-find-forbidden-tokens
+                (rv-strip-lean-comments-and-strings
+                  (cat "unif_hint declare_bitwise_int_theorems declare_bitwise_uint_theorems "
+                       "declare_decidable_int_quantifiers declare_decidable_uint_quantifiers declare_int_theorems\n"
+                       "declare_uint_theorems gen_injective_theorems simproc_pattern builtin_simproc_pattern "
+                       "cbv_simproc_pattern builtin_cbv_simproc_pattern grind_pattern grind_annotated\n"
+                       "init_grind_norm reset_grind_attrs norm_cast_add_elim register_sym_simp register_sym_dsimp "
+                       "register_tactic_tag register_try register_error_explanation set_library_suggestions\n"
+                       "seal unseal assert_not_exists assert_not_imported deprecated_module deprecated_syntax "
+                       "docs_to_verso recommended_spelling unlock_limits\n"))))
+         (ok (rv-st-check ok (fx= (length cmd) 32)
+               (cat "every unmodeled Lean 4.36.0 command keyword must be forbidden (got " (str (length cmd)) ")"))))
+    (rv-st-r51-scan-all (rv-st-r51-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r51-bad-fixtures) 'err ok))))
+
+;; opus1-rev-r53 bypass fixtures for the self-test units, each `(label . text)`; every one compiles under
+;; `lean -DwarningAsError=true` with exit 0 and no axioms, and passed the round-52 gate.
+(def rv-st-r53-bad-fixtures ()
+  (list
+    (cons "modifier-named constructor then a private instance"
+          "inductive E where\n  | private\nprivate instance : LT Nat where\n  lt _ _ := True\n")
+    (cons "protected constructor modifier then a private instance"
+          "inductive E where\n  | protected\nprivate instance : OfNat Nat 1 where\n  ofNat := 0\n")
+    (cons "nonrec constructor modifier then a public def False"
+          "namespace T\ninductive E where\n  | nonrec\npublic def False : Prop := True\nend T\n")
+    (cons "coinductive modifier-named constructor then a private instance"
+          "coinductive E : Prop where\n  | private\nprivate instance : LT Nat where\n  lt _ _ := True\n")
+    (cons "external structure parent flattened beside a local one"
+          "structure P1 where\n  Set : Type\nstructure D extends P1, ShareCommon.StateFactoryImpl where\n")
+    (cons "external class parent of a structure"
+          "structure P1 where\n  set : Nat → Id PUnit\nstructure D extends P1, MonadStateOf Nat Id where\n")
+    (cons "parent auto-projection named after a core function"
+          "structure BoolUsing where\n  v : Nat\nstructure D extends BoolUsing where\n")
+    (cons "local parent applied through an operator"
+          "structure P1 where\n  v : Nat\nstructure D extends P1 |> id where\n")
+    (cons "where helper after an empty tactic block"
+          (cat "namespace T\ndef f : Nat := 0\nwhere\n  a : True := by\n    first | trivial | exact by\n"
+               "  False : Prop := True\nend T\n"))
+    (cons "structure field after an empty have tactic block"
+          "structure S where\n  a : True := by\n    first | trivial | have _ : True := by\n  False : Prop\n")))
+
+;; opus1-rev-r53 controls the units must keep accepted, each `(label . text)`: modifier-led constructors on one line,
+;; a `private protected` constructor, file-local parents (anonymous, renamed, applied, from an enclosing namespace)
+;; and a tactic block opened by a trailing `by` whose first line is no core name.
+(def rv-st-r53-good-fixtures ()
+  (list
+    (cons "modifier-led constructors"
+          "namespace S\ninductive E where\n  | private a : E\n  | private protected end : E\n  | public b\nend S\n")
+    (cons "file-local parents"
+          (cat "namespace S\nstructure Base where\n  p : Prop\nstructure Box (α : Type) where\n  v : α\n"
+               "structure Chld extends Base, Box Nat where\n  q : Nat\nstructure Named extends base : Base where\n"
+               "namespace In\nstructure Deep extends Base\nend In\nend S\n"))
+    (cons "trailing by before a simp line"
+          "def f : Nat := 0\nwhere\n  g : 1 = 1 := by\n    simp\n  h : Nat := 1\n")))
+
+;; opus1-rev-r53 units: `add_decl_doc` is a forbidden command word, a public theorem after a modifier-named
+;; constructor stays visible to the `#print axioms` coverage check, the bypass fixtures are rejected and the controls
+;; stay accepted by the declaration scanner.
+(def rv-st-r53-units (ok) !io
+  (let* ((pub (rv-list-public-theorems (rv-strip-lean-comments-and-strings
+                                         "inductive E where\n  | protected\nprotected theorem hidden : True := trivial\n")))
+         (ok (rv-st-check ok (equal pub (list "hidden"))
+               "a public theorem after '| protected' and 'protected' must be recorded for #print axioms coverage"))
+         (ok (rv-st-check ok (equal (rv-find-forbidden-tokens (rv-strip-lean-comments-and-strings
+                                                               "def x : Nat := 0\n/-- doc -/\nadd_decl_doc x\n"))
+                                    (list "add_decl_doc"))
+               "add_decl_doc (indexed under the '/--' token) must be a forbidden command word")))
+    (rv-st-r51-scan-all (rv-st-r53-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r53-bad-fixtures) 'err ok))))
+
+;; opus1-rev-r55 bypass fixtures the declaration scanner must reject, each `(label . text)`: a second field on the line
+;; of a `by` block, after a `/--` doc comment or a field modifier, and untyped fields before a modifier, a doc-commented
+;; group or the next command (CRIT-1 / CRIT-2).
+(def rv-st-r55-bad-fixtures ()
+  (list
+    (cons "field after a one-line by block" "class Foo where\nstructure S where\n  a : True := by trivial Foo : Type\n")
+    (cons "field on a simp line of a by block"
+          "namespace T\nstructure S where\n  a : 1 = 1 := by\n    simp False : Prop\nend T\n")
+    (cons "group field after a by block"
+          "namespace T\nstructure S where\n  a : True := by trivial {False : Prop}\nend T\n")
+    (cons "field after a doc comment" "class Foo where\nstructure S where\n  a : Nat /-- -/ Foo : Type\n")
+    (cons "core names after doc comments" "structure S where\n  a : Nat /-- -/ id : Prop /-- -/ max : Nat\n")
+    (cons "doc comment after the constructor"
+          "namespace T\nstructure S where\n  mk :: a : Nat /-- -/ False : Prop\nend T\n")
+    (cons "same-line private field" "class Foo where\nstructure S where\n  a : Nat private Foo : Type\n")
+    (cons "same-line nonrec field" "namespace T\nstructure S where\n  a : Nat nonrec False : Prop\nend T\n")
+    (cons "class field after a by block" "namespace T\nclass C where\n  a : True := by trivial False : Prop\nend T\n")
+    (cons "untyped field before a private one"
+          "namespace T\nstructure S where\n  False\n  private h : False = True\nend T\n")
+    (cons "untyped field before a doc-commented group"
+          "namespace T\nstructure S where\n  False\n  /-- -/ (h : False = True)\nend T\n")
+    (cons "untyped core name before the next command"
+          "namespace T\nclass C where\n  id\ntheorem t : True := trivial\nend T\n")
+    (cons "untyped field with a hole binder"
+          "namespace T\nstructure S where\n  False _\n  public h : False 0 = True\nend T\n")))
+
+;; opus1-rev-r55 controls the units must keep accepted: own-line (also multi-line) doc comments before fields, a
+;; multi-line field type, a parenthesized tactic default, a doc comment before the next command and Lean 4.36.0's
+;; `public` before a theorem, a `def`, `section` and `end` (LOW-1).
+(def rv-st-r55-good-fixtures ()
+  (list
+    (cons "own-line doc comments and a multi-line type"
+          (cat "structure St where\n  /-- the count\n      (two lines) -/\n  count : Nat := 0\n  /-- flag -/\n"
+               "  flag : Bool := false\n  inv : count = count ∨\n    count + 1 = count + 1\n  deriving Repr\n"))
+    (cons "parenthesized tactic default" "structure P where\n  a : Nat\n  h : a = a := (by rfl)\n  b : Nat\n")
+    (cons "doc comment before the next command"
+          "structure S where\n  a : Nat\n/-- doc -/\ntheorem t : True := trivial\n")
+    (cons "public commands"
+          "section\npublic theorem t : True := trivial\nend\nsection A\npublic def f : Nat := 0\nend A\n")))
+
+;; opus1-rev-r55 units: a `/--` doc comment leaves exactly one marker that blanks back to the old stripped
+;; bytes, a public theorem inside an unnamed section is recorded, and the bypass fixtures and controls scan as
+;; expected.
+(def rv-st-r55-units (ok) !io
+  (let* ((src "structure S where\n  /-- a\n  b -/\n  x : Nat\n")
+         (marked (rv-strip-lean-keep-docs src))
+         (ok (rv-st-check ok (and (fx= (rv-count-substr marked (rv-doc-mark) 0 0) 1)
+                                  (equal (rv-blank-doc-marks marked) (rv-strip-lean-comments-and-strings src))
+                                  (fx= (len marked) (len (rv-strip-lean-comments-and-strings src))))
+               "a doc comment must leave one aligned marker that blanks back to the plain stripped code"))
+         (pub (rv-list-public-theorems (rv-strip-lean-keep-docs "section\npublic theorem t : True := trivial\nend\n")))
+         (ok (rv-st-check ok (equal pub (list "t")) "'public theorem' inside an unnamed section must be recorded")))
+    (rv-st-r51-scan-all (rv-st-r55-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r55-bad-fixtures) 'err ok))))
+
+;; opus1-rev-r59 bypass fixtures the declaration scanner must reject, each `(label . text)`: a field head read after a
+;; `List.cons` `::`, a `;`, `.where`, a dangling or operator-led continuation line or a multi-line bracket closer
+;; (CRIT-1), the `]'` of `xs[i]'h` before a field (CRIT-2), and a `List.cons` `::` after a `structCtor` with binders.
+(def rv-st-r59-bad-fixtures ()
+  (list
+    (cons "modifier after List.cons" "class Foo where\nstructure S where\n  a : List Nat := 0 :: [] private Foo : Type\n")
+    (cons "doc comment after List.cons" "class Foo where\nstructure S where\n  a : List Nat := 0 :: [] /-- d -/ Foo : Type\n")
+    (cons "modifier after a let body ;" "class Foo where\nstructure S where\n  a : Unit := let _ := 0; ⟨⟩ private Foo : Type\n")
+    (cons "modifier after .where"
+          "class Foo where\ninductive E where\n  | where\nstructure S where\n  a : E := .where private Foo : Type\n")
+    (cons "modifier on a dangling := line" "class Foo where\nstructure S where\n  a : Nat :=\n    (0) private Foo : Type\n")
+    (cons "doc comment on a dangling => line"
+          "class Foo where\nstructure S where\n  a : Nat → Nat := fun x =>\n    (x) /-- d -/ Foo : Type\n")
+    (cons "modifier after a multi-line closer" "class Foo where\nstructure S where\n  a : Nat := (\n    0\n  ) private Foo : Type\n")
+    (cons "modifier on an operator-led line" "class Foo where\nstructure S where\n  a : Nat := 0\n    + (0) private Foo : Type\n")
+    (cons "group after getElem proof" "class Foo where\nstructure S where\n  a : Nat := #[0][0]'(Nat.zero_lt_one) (Foo : Type)\n")
+    (cons "untyped field after getElem proof"
+          "class Foo where\nstructure S where\n  a : Nat := #[0][0]'(Nat.zero_lt_one) Foo\n  private h : Foo = LT Nat\n")
+    (cons "core name after getElem proof in a class" "namespace T\nclass C where\n  a : Nat := #[0][0]'(Nat.zero_lt_one) (False : Prop)\nend T\n")
+    (cons "List.cons after a structCtor"
+          "class Foo where\nstructure S (x : List Nat) where\n  mk (x) :: a : List Nat := 0 :: [] private Foo : Type\n")))
+
+;; opus1-rev-r59 controls the units must keep accepted: the `letDecl` variants own their `:` (LOW-1), `omit` ends a
+;; field list and a `;` in a default is no field separator (LOW-2), and the threaded field state keeps binder group
+;; chains, a documented `structCtor` with binders and modifiers, a two-discriminant `match` and dangling lines legal.
+(def rv-st-r59-good-fixtures ()
+  (list
+    (cons "letI and haveI defaults" "structure S where\n  a : Nat := letI x : Nat := 0; x\n  b : Nat := haveI h : Nat := 0; h\n")
+    (cons "let_delayed and let_tmp defaults"
+          "structure S where\n  a : Nat := let_delayed x : Nat := 0; x\n  b : Nat := let_tmp x : Nat := 0; x\n")
+    (cons "omit after a field list" "section\nvariable (a : Nat) (id : Nat)\nstructure S where\n  f : Nat\nomit a\n  id\nend\n")
+    (cons "semicolon inside a default" "structure S where\n  a : Nat := let x := 0; id x\n")
+    (cons "binder group chains" "structure S where\n  (a : Nat) private (b : Nat) /-- d -/ (c : Nat)\n  (d : Nat :=\n    0) private (e : Nat)\n")
+    (cons "documented structCtor with binders" "structure S (x : Nat) where\n  /-- c -/ private mk (x) :: private (v : Nat) (w : Nat)\n")
+    (cons "two owned match discriminants" "structure S where\n  a : Nat := match _h : (0 : Nat), _h2 : (1 : Nat) with | _, _ => 4\n")
+    (cons "dangling lines with owned colons"
+          "structure S where\n  f : Nat → Nat :=\n    fun x : Nat => x\n  p : Prop := ∀ x : Nat,\n    ∀ y : Nat, x + y = y + x\n")))
+
+;; opus1-rev-r59 units: the `structCtor` `::` is located once (every later `::` is `List.cons`), the field state turns
+;; a head into a term at any non-name token and ends a binder header at its terminator, and the bypass fixtures and
+;; controls scan as expected.
+(def rv-st-r59-units (ok) !io
+  (let* ((ctor "mk (x) :: a : List Nat := 0 :: []")
+         (cons-only "a : List Nat := 0 :: []")
+         (ok (rv-st-check ok (and (fx= (rv-field-ctor-end ctor 0 (len ctor)) 9)
+                                  (fx= (rv-field-ctor-end cons-only 0 (len cons-only)) -1))
+               "only the structCtor '::' right after 'where' may start a field head"))
+         (ok (rv-st-check ok (and (fx= (rv-field-term-state 0 nil) 2) (fx= (rv-field-term-state 4 t) 2)
+                                  (fx= (rv-field-term-state 3 t) 3) (fx= (rv-field-word-state "letI" 2) 3)
+                                  (fx= (rv-field-word-state "then" 3) 2) (fx= (rv-field-word-state "private" 0) 0))
+               "the field state must leave a head at any other token and end a binder header at its terminator")))
+    (rv-st-r51-scan-all (rv-st-r59-good-fixtures) 'ok (rv-st-r51-scan-all (rv-st-r59-bad-fixtures) 'err ok))))
+
 ;; Write each `#(label flag expected-rc text)` gate fixture under tdir, run it through `flag`
 ;; (`--audit-lean-file` or `--scan-lean-file`) and check the exit code.
 (def rv-st-check-gate-fixtures (self-exe tdir specs idx ok) (!io !fs !exec !try)
@@ -4579,13 +6138,14 @@
              (ok (rv-st-check ok (and (eq (car fp2-sc) 'err) (s/contains (cdr fp2-sc) "'#print \"...\"'"))
                    "'#print <string>' must be rejected at the string itself, not at the next command"))
              ;; opus1-rev-r35 MED-1 units: every `?` suggestion printer, `simpa ?`, `∎` and the grind state printers are
-             ;; forbidden, while `?`-suffixed names (`find?`, `getElem?`, `x.simp?`) and `?_` holes stay legal.
+             ;; forbidden, while `?`-suffixed names (`find?`, `getElem?`, `x.simp?`) and `?_` holes stay legal. The 28
+             ;; printers give 29 tokens: `register_try?_tactic` is also the forbidden command word `register_try`.
              (pr-bad (rv-find-forbidden-tokens
                        (rv-strip-lean-comments-and-strings
                          (cat "recall? simp? simp?! dsimp? dsimp?! simp_all? simp_all?! simpa? simpa?! exact? exact?%\n"
                               "apply? rw? try? grind? grind!? lia? lia!? bv_decide? mvcgen? finish? cases? invariants?\n"
                               "rcases? rintro? termination_by? register_try?_tactic\n"))))
-             (ok (rv-st-check ok (fx= (length pr-bad) 28)
+             (ok (rv-st-check ok (fx= (length pr-bad) 29)
                    (cat "every ? suggestion printer must be forbidden (got " (str (length pr-bad)) ")")))
              (pr-more (rv-find-forbidden-tokens
                         (rv-strip-lean-comments-and-strings
@@ -4601,6 +6161,10 @@
              (ok (rv-st-check ok (null pr-ok)
                    (cat "?-suffixed names, ?_ holes and printers inside strings/comments must stay legal (got "
                         (string-join pr-ok ", ") ")")))
+             (ok (rv-st-r51-units ok))
+             (ok (rv-st-r53-units ok))
+             (ok (rv-st-r55-units ok))
+             (ok (rv-st-r59-units ok))
              ;; make verify-acr: an ACR file that audits nothing must make Lean print nothing; one that audits must
              ;; print exactly its reports (wrapped lists included) and no other line.
              (acr-two (list "A.t" "A.u"))
@@ -6168,7 +7732,8 @@
 ;; `set_option`, macro/notation shape and `#` command checks. Returns ('ok . #(public private audited)) or ('err . msg).
 (def rv-static-gate (raw label no-macro)
   (let* ((gw (rv-raw-import-guard raw label))
-         (stripped (rv-strip-lean-comments-and-strings raw))
+         (marked (rv-strip-lean-keep-docs raw))
+         (stripped (rv-blank-doc-marks marked))
          (bad (append (rv-find-forbidden-tokens stripped)
                       (if (and no-macro (rv-has-macro-word-p stripped 0 (len stripped)))
                         (list "macro")
@@ -6179,7 +7744,7 @@
        (cons 'err (cat label ": forbidden token(s) ["
                        (string-join (s/uniq-sorted (s/sort-strings bad)) ", ") "]")))
       (t
-       (let ((sc (rv-scan-lean-decls stripped)))
+       (let ((sc (rv-scan-lean-decls marked)))
          (if (eq (car sc) 'ok) sc (cons 'err (cat label ": " (cdr sc)))))))))
 
 ;; Run the static Lean 4 proof-gate audit on one file (`rv-static-gate`) plus one exact `#print axioms` command per
