@@ -34,7 +34,7 @@
 
   ;; Retain the representation of data after a dynamic shape check or exact integer operation.
   (def- (cast a b) ((x a)) -> b
-    (vec-ref (vec 0 x) 1))
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Read a slot after the caller has validated the vector shape and index.
   (def- (slot a b) ((v a) (i i64)) -> b

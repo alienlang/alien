@@ -48,22 +48,19 @@
     (and (numberp x) (let ((n (int x))) (and (>= n lo) (<= n hi)))))
 
   ;; Validates proper clause shape and every raw literal; -1 is malformed, -2 is oversized.
-  ;; The heterogeneous box exposes the raw value to tag checks without a premature list guard.
-  (def- (count-lits a) ((input a) (n i64) (used i64) (limit i64)) -> i64
-    (let ((xs (vec-ref (vec 0 input) 1)))
-      (cond
+  (def- (count-lits a) ((xs a) (n i64) (used i64) (limit i64)) -> i64
+    (cond
       ((null xs) used)
       ((not (pairp xs)) -1)
       ((fx>= used limit) -2)
       (t (let ((lit (car xs)))
-           (if (and (in-range lit (fx- 0 n) n) (not (= lit 0)))
+           (if (and (numberp lit) (in-range lit (fx- 0 n) n) (not (= lit 0)))
              (count-lits (cdr xs) n (fx+ used 1) limit)
-             -1))))))
+             -1)))))
 
   ;; Rejects malformed tails, even after a clause that already determines satisfiability.
-  (def- (count-clauses a) ((input a) (n i64) (k i64) (used i64) (max-c i64) (max-l i64)) -> Counts
-    (let ((xs (vec-ref (vec 0 input) 1)))
-      (cond
+  (def- (count-clauses a) ((xs a) (n i64) (k i64) (used i64) (max-c i64) (max-l i64)) -> Counts
+    (cond
       ((null xs) (make-counts k used ""))
       ((not (pairp xs)) (make-counts k used "invalid-clauses"))
       ((fx>= k max-c) (make-counts k used "max-clauses"))
@@ -71,7 +68,7 @@
            (cond
              ((fx= next -1) (make-counts k used "invalid-clause"))
              ((fx= next -2) (make-counts k used "literal-limit"))
-             (t (count-clauses (cdr xs) n (fx+ k 1) next max-c max-l))))))))
+             (t (count-clauses (cdr xs) n (fx+ k 1) next max-c max-l)))))))
 
   ;; Deduplicates in input order, returning nil for a tautological nonempty clause.
   (def- clean-clause ((xs (list i64)) (seen (!map i64 i64)) (acc (list i64))) -> (list i64)
@@ -407,21 +404,42 @@
                  ((m !i64-vec) (put m 8 (at m 2))))
             (check-large-proof n clauses cs (search-cdcl l m nil opts 0 0 1 64)))))))
 
+  ;; Copies a validated raw clause into a strictly typed `(list i64)` via `pairp`/`fixnump` narrowing.
+  (def- (as-clause-loop a) ((raw a) (acc (list i64))) -> (list i64)
+    (cond
+      ((null raw) (reverse acc))
+      ((pairp raw)
+       (let ((lit (car raw)))
+         (if (fixnump lit)
+           (as-clause-loop (cdr raw) (cons lit acc))
+           (error "invalid-clause"))))
+      (t (error "invalid-clause"))))
+
+  ;; Copies a validated raw CNF or RUP proof list into a strictly typed `(list (list i64))`.
+  (def- (as-clauses-loop a) ((raw a) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null raw) (reverse acc))
+      ((pairp raw) (as-clauses-loop (cdr raw) (cons (as-clause-loop (car raw) nil) acc)))
+      (t (error "invalid-clauses"))))
+
+  ;; Narrows a validated raw CNF or RUP proof value (`nil` or proper clause list) to `(list (list i64))`.
+  (def- (as-clauses a) ((raw a)) -> (list (list i64))
+    (as-clauses-loop raw nil))
+
   ;; Validates untrusted CNF values and clamps caller budgets before any allocation by size.
   (def (sat-solve-opts a b) ((raw-n a) (raw-cnf b) (opts SatOpts)) -> SatResult
-    (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1)))
+    (let ((nvars (if (numberp raw-n) (int raw-n) -1)))
       (cond
       ((< nvars 0) (Unknown "invalid-nvars"))
       ((or (< (satopts-max-vars opts) 0) (< (satopts-max-clauses opts) 0)
            (< (satopts-max-conflicts opts) 0) (< (satopts-max-decisions opts) 0)) (Unknown "invalid-options"))
       ((or (> nvars (hard-vars)) (> nvars (satopts-max-vars opts))) (Unknown "max-vars"))
       (t (let* ((max-c (if (> (satopts-max-clauses opts) (hard-clauses)) (hard-clauses) (satopts-max-clauses opts)))
-                (counts (count-clauses clauses nvars 0 0 max-c (hard-lits)))
+                (counts (count-clauses raw-cnf nvars 0 0 max-c (hard-lits)))
                 (problem (counts-problem counts)))
            (if (fx> (len problem) 0)
              (Unknown problem)
-             (solve-valid nvars clauses counts
+             (solve-valid nvars (as-clauses raw-cnf) counts
                (make-satopts (if (> (satopts-max-conflicts opts) 50000) 50000 (satopts-max-conflicts opts))
                              (if (> (satopts-max-decisions opts) 250000) 250000 (satopts-max-decisions opts)) nvars max-c))))))))
 
@@ -430,9 +448,8 @@
     (sat-solve-opts nvars clauses (sat-default-opts)))
 
   ;; Builds a dense assignment from exactly one signed literal per variable, in variable order.
-  (def- (read-model b) ((input b) (v i64) (n i64) (a !i64-vec)) -> !i64-vec
-    (let ((xs (vec-ref (vec 0 input) 1)))
-      (cond
+  (def- (read-model b) ((xs b) (v i64) (n i64) (a !i64-vec)) -> !i64-vec
+    (cond
       ((fx> v n) (put a 0 (if (null xs) 1 0)))
       ((not (pairp xs)) a)
       (t (let ((lit (car xs)))
@@ -440,7 +457,7 @@
              ((not (numberp lit)) a)
              ((= lit v) (read-model (cdr xs) (fx+ v 1) n (put a v 1)))
              ((= lit (fx- 0 v)) (read-model (cdr xs) (fx+ v 1) n (put a v -1)))
-             (t a)))))))
+             (t a))))))
 
   ;; Checks a raw clause directly, without relying on the solver's normalization or trail.
   (def- model-clause ((xs (list i64)) (a i64-vec)) -> bool
@@ -454,12 +471,11 @@
 
   ;; Checks a total signed model in O(variables + raw CNF size) time.
   (def (sat-verify-model a b c) ((raw-n a) (raw-cnf b) (model c)) -> bool
-    (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1)))
+    (let ((nvars (if (numberp raw-n) (int raw-n) -1)))
       (and (in-range nvars 0 (hard-vars))
-         (fx= (len (counts-problem (count-clauses clauses nvars 0 0 (hard-clauses) (hard-lits)))) 0)
+         (fx= (len (counts-problem (count-clauses raw-cnf nvars 0 0 (hard-clauses) (hard-lits)))) 0)
          (let ((a (read-model model 1 nvars (i64-vec-make (fx+ nvars 1) 0))))
-           (and (fx= (at a 0) 1) (model-clauses clauses a))))))
+           (and (fx= (at a 0) 1) (model-clauses (as-clauses raw-cnf) a))))))
 
   ;; The checker uses occurrence lists and remaining-literal counts, not the solver's watch state.
   (struct RupLayout (queue i64) (heads i64))
@@ -549,18 +565,16 @@
 
   ;; Validates the addition-only proof against the original CNF, requiring a final empty clause.
   (def (sat-verify-rup a b c) ((raw-n a) (raw-cnf b) (raw-proof c)) -> bool
-    (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1))
-          (proof (vec-ref (vec 0 raw-proof) 1)))
+    (let ((nvars (if (numberp raw-n) (int raw-n) -1)))
       (and (in-range nvars 0 (hard-vars))
-         (let* ((cs (count-clauses clauses nvars 0 0 (hard-clauses) (hard-lits)))
-                (ps (count-clauses proof nvars 0 0 50001 3100000)))
+         (let* ((cs (count-clauses raw-cnf nvars 0 0 (hard-clauses) (hard-lits)))
+                (ps (count-clauses raw-proof nvars 0 0 50001 3100000)))
            (and (fx= (len (counts-problem cs)) 0) (fx= (len (counts-problem ps)) 0)
                 (let* ((s (fx+ nvars 1)) (q (fx+ 4 s)) (h (fx+ q s)) (db (fx+ h (fx* 2 s)))
-                       (cl (normalise clauses nil))
+                       (cl (normalise (as-clauses raw-cnf) nil))
                        (size (fx+ db (fx+ (fx* 5 (fx+ (counts-clauses cs) (counts-clauses ps)))
                                           (fx* 2 (fx+ (counts-lits cs) (counts-lits ps)))))))
-                  (rup-init (make-ruplayout q h) (put (put (i64-vec-make size 0) 1 db) 3 (rup-fuel)) cl proof nil)))))))
+                  (rup-init (make-ruplayout q h) (put (put (i64-vec-make size 0) 1 db) 3 (rup-fuel)) cl (as-clauses raw-proof) nil)))))))
 
   ;; DIMACS uses horizontal space within its mandatory problem line.
   (def- dimacs-hspace ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
@@ -645,12 +659,11 @@
 
   ;; Formats a valid bounded CNF without dropping or renumbering literals.
   (def (dimacs-format a b) ((raw-n a) (raw-cnf b)) -> (r/Result str str)
-    (let ((nvars (if (numberp raw-n) (int raw-n) -1))
-          (clauses (vec-ref (vec 0 raw-cnf) 1)))
+    (let ((nvars (if (numberp raw-n) (int raw-n) -1)))
       (if (not (in-range nvars 0 (hard-vars))) (r/Err "dimacs: invalid variable count")
-      (let ((cs (count-clauses clauses nvars 0 0 (hard-clauses) (hard-lits))))
+      (let ((cs (count-clauses raw-cnf nvars 0 0 (hard-clauses) (hard-lits))))
         (if (fx> (len (counts-problem cs)) 0) (r/Err (cat "dimacs: " (counts-problem cs)))
-          (r/Ok (format-clauses clauses (list (cat "p cnf " (str nvars) " " (str (counts-clauses cs)) "\n")))))))))
+          (r/Ok (format-clauses (as-clauses raw-cnf) (list (cat "p cnf " (str nvars) " " (str (counts-clauses cs)) "\n")))))))))
 
   ;; Checks the inputs do not collide with the caller's reserved auxiliary range.
   (def- encoder-length ((xs (list i64)) (n i64) (aux i64)) -> i64

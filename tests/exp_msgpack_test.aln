@@ -164,11 +164,11 @@
 
 ;; Reads the backing tag only to simulate user code forging an untyped ADT vector.
 (def- data-tag ((v mp/MpVal)) -> i64
-  (let ((raw (vec-ref (vec 0 v) 1))) (vec-ref raw 0)))
+  (let ((raw (let ((k 1)) (vec-ref (vec 0 v) k)))) (vec-ref raw 0)))
 
 ;; Recasts a forged vector as the public static type to exercise the accessor boundary.
 (def- (as-mpval a) ((v a)) -> mp/MpVal
-  (vec-ref (vec 0 v) 1))
+  (let ((k 1)) (vec-ref (vec 0 v) k)))
 
 ;; Checks that entrypoints do not trust forged tags, fields, or cached budgets.
 (def- opaque-values? () -> bool

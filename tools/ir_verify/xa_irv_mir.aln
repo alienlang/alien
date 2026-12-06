@@ -518,7 +518,7 @@
       (not (xav-amir-fx-has-p aux r)))))
 
 ;; Update packed header-word (`hdr`), proven-fixnum (`fx`), and untagged header-pointer (`untag`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (aux i64) (vk i64) (amask i64) (wmask i64)) -> i64
+(def xav-amir-step-aux ((ins list) prev-ins (prev-aux i64) (aux i64) (vk i64) (amask i64) (wmask i64) (nfx i64) (fpm xai-fp-map)) -> i64
   (let* ((op (car ins))
          (notw (fxand (fxxor wmask 65535) 65535))
          (h0 (fxand aux notw))
@@ -548,19 +548,26 @@
                 (fxor u0 (xav-bit (nth 1 ins))))
                (t u0)))
          (fx1 (cond
-                ((and (fx= op 34) (fx= (nth 2 ins) 3))
+                ((and (fx= op 34) (fx= (nth 2 ins) 3)
+                      (not (xav-amir-adr-reg-p (nth 1 ins) amask aux fpm)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 4) (equal (mod (nth 2 ins) 8) 0))
                  (fxor fx0 (xav-bit (nth 1 ins))))
-                ((and (fx= op 31) (fx= (fxand (nth 2 ins) 7) 0))
+                ((and (fx= op 31) (fx= (fxand (nth 2 ins) 7) 0)
+                      (or (equal (nth 2 ins) 0)
+                          (and (not (xav-nfx-p nfx (nth 1 ins)))
+                               (not (xav-amir-adr-reg-p (nth 1 ins) amask aux fpm)))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
-                ((and (fx= op 77) (equal (nth 3 ins) 8))
+                ((and (fx= op 77) (equal (nth 3 ins) 8)
+                      (not (xav-amir-adr-reg-p (nth 2 ins) amask aux fpm)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 1) (xav-amir-fx-has-p aux (nth 2 ins)))
                  (fxor fx0 (xav-bit (nth 1 ins))))
                 ((and (fx= op 37)
+                      (not (xav-amir-adr-reg-p (nth 1 ins) amask aux fpm))
+                      (not (xav-amir-adr-reg-p (nth 2 ins) amask aux fpm))
                       (or (xav-amir-fx-has-p aux (nth 1 ins))
                           (xav-amir-fx-has-p aux (nth 2 ins))))
                  (fxor fx0 (xav-bit (nth 1 ins))))
@@ -929,8 +936,25 @@
          (values (xav-vk-set vk dst k) rslots (xav-nfx-clr nfx dst))))
       ;; R5 mov-gsi64 (150 gs_off imm32)
       ((150) (values vk rslots nfx))
-      ;; FSGSBASE rdgsbase (177 dst): reads raw 64-bit GS base pointer -> ALWAYS raw (2)!
-      ((177) (let ((d (nth 1 ins))) (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
+      ;; R2-03 address re-tag guard on and-ri (31): clearing tag bits of a pointer (`nfx`) or address-derived reg stays raw (2)!
+      ((31)
+       (let ((d (nth 1 ins)) (imm (nth 2 ins)))
+         (if (and (not (equal imm 0))
+                  (or (xav-nfx-p nfx d) (xav-amir-adr-reg-p d amask aux fpm)))
+           (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+      ;; R2-03 address re-tag guard on shl-ri (34): shifting an address-derived reg never re-tags it into a fixnum!
+      ((34)
+       (let ((d (nth 1 ins)) (cnt (fxand (nth 2 ins) 63)))
+         (if (and (not (fx= cnt 0)) (xav-amir-adr-reg-p d amask aux fpm))
+           (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+      ;; R2-03 address re-tag guard on imul-rri (77): multiplying an address-derived reg by imm never re-tags it into a fixnum!
+      ((77)
+       (let ((d (nth 1 ins)) (s (nth 2 ins)) (imm (nth 3 ins)))
+         (if (and (not (equal imm 0)) (xav-amir-adr-reg-p s amask aux fpm))
+           (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))
+           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
       ;; sub-ri (12 dst 8): AIR header-size extraction (mov dst, [obj-5|-2|-1]; shr dst, 8; sub dst, 8) yields tagged fixnum (8*nfields)!
       ((12)
        (let ((dst (nth 1 ins)) (imm (nth 2 ins)))
@@ -939,13 +963,15 @@
                   (xav-amir-hdr-has-p prev-aux dst))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
-      ;; imul-rr (37 d s): multiplying any integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
+      ;; imul-rr (37 d s): multiplying any non-address integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
       ((37)
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
-              (is-fx-prod (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
-         (if is-fx-prod
-           (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
-           (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+              (is-adr (or (xav-amir-adr-reg-p d amask aux fpm) (xav-amir-adr-reg-p s amask aux fpm)))
+              (is-fx-prod (and (not is-adr) (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s)))))
+         (cond
+           (is-adr (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d)))
+           (is-fx-prod (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d)))
+           (t (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
       ;; add-ri (11 dst imm): if dst holds a fresh alloc ptr and 1 <= imm <= 6, l.tag produces tagged ptr (1) + nfx=1!
       ((11)
        (let ((dst (nth 1 ins)) (imm (nth 2 ins)))
@@ -982,27 +1008,9 @@
             (values (xav-vk-set vk dst 2) rslots (xav-nfx-clr nfx dst)))
            (t
             (values (xav-vk-set vk dst 3) rslots (xav-nfx-clr nfx dst))))))
-      ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + nfx; a tagged proven-fixnum source makes
-      ;; an 'fx slot, whose reload keeps that proof (xav-amir-fx-slot-load)
+      ;; mov-mr (3 base off src): track AIR GC-slot range [-8*(nslots+1)..-16] + adr/fx/nfx via xav-amir-vk-mov-mr
       ((3)
-       (let* ((base (nth 1 ins)) (off (nth 2 ins)) (src (nth 3 ins))
-              (be (xav-fp-base-ea base rsp framed fpm)))
-         (if (and framed (numberp be))
-           (let ((roff (fx+ (fx+ be off) 8)))
-             (cond
-               ((and (fx= (fxand roff 7) 0) (fx<= roff -16))
-                (let ((sk (xav-vk-get vk src)))
-                  (cond
-                    ((and (fx= sk 1) (xav-amir-fx-has-p aux src))
-                     (values vk (put rslots roff 'fx) nfx))
-                    ((or (fx= sk 2) (fx= sk 0))
-                     (values vk (put rslots roff t) nfx))
-                    ((xav-nfx-p nfx src)
-                     (values vk (put rslots roff 'nfx) nfx))
-                    (t (values vk (if (has rslots roff) (del rslots roff) rslots) nfx)))))
-               (t
-                (values vk (xav-amir-taint-store-range roff (fx+ roff 8) rslots) nfx))))
-           (values vk rslots nfx))))
+       (xav-amir-vk-mov-mr ins rsp framed amask aux vk rslots nfx fpm))
       (else
        (xav-amir-update-vkind-b ins prev-ins prev-vk prev-aux prev-nfx rsp framed has-pushi nslots amask aux vk rslots nfx code-lbls fpm)))))
 
