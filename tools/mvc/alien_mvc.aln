@@ -1,0 +1,843 @@
+;;; AlienMVC source generator and application launcher. Generation modes write only
+;;; source to stdout, except `new`, which creates a fresh project directory.
+(import exp.sh :as sh)
+(import exp.str :as s)
+(import exp.mvc.schema :as schema)
+(import exp.mobile.fe_builtins :as bi)
+(import result :as res)
+
+(type args (list str))
+(type options (map str str))
+;; S-expression reader boundary (runtime forms, never evaluated by the tool).
+(type forms (list any))
+(struct CliInput (positionals args) (opts options))
+(struct Toolchain (alien str) (lib str))
+(struct Column (key str) (kind str))
+(struct ModelSpec (name str) (columns (list Column)) (table-id i64))
+
+(def- mvc-cli-usage () -> str
+  (cat "Usage: alien-mvc <command>\n"
+       "  new <app-name> [--template mvc|web-api] [--dir <parent>]\n"
+       "  gen scaffold <Model> field:type ... [--table-id N]\n"
+       "  gen model <Model> field:type ... [--table-id N]\n"
+       "  gen migration <name> [--version N]\n"
+       "  gen mobile-schema <Model> field:type ... [--table-id N]\n"
+       "  routes --file <app.aln>\n"
+       "  db:status --file <app.aln>\n"
+       "  db:migrate --file <app.aln>\n"
+       "  dev --file <app.aln> [--port 8080]\n\n"
+       "Names: lowercase app/field/migration names, uppercase-initial model names.\n"
+       "--dir selects an existing parent for the new project (default: current directory).\n"
+       "Field types: str, i64, bool. Table IDs start at 10 (default 10).\n"
+       "gen writes source to stdout; redirect it to a new .aln file.\n"
+       "dev builds once and runs a read-only starter preview or an app's xa-cli-main with --port N.\n"
+       "Custom DB commands run the app's xa-cli-main with db:status or db:migrate.\n"
+       "Set ALIEN_MVC_ALIEN and ALIEN_MVC_LIB_DIR to override toolchain discovery.\n"))
+
+(def- mvc-cli-error ((text str)) -> i64 !io
+  (print-err (cat "alien-mvc: " text))
+  1)
+
+(def- mvc-cli-parse ((xs args) (allowed args) (pos args) (opts options)) -> (res/Result CliInput str)
+  (cond
+    ((null xs) (res/Ok (make-cliinput (reverse pos) opts)))
+    ((s/starts-with (car xs) "-")
+     (let ((key (car xs)) (rest (cdr xs)))
+       (cond
+         ((null (member key allowed)) (res/Err (cat "unknown option: " key)))
+         ((has opts key) (res/Err (cat "duplicate option: " key)))
+         ((or (null rest) (equal (car rest) "") (s/starts-with (car rest) "-"))
+          (res/Err (cat "missing value for " key)))
+         (t (mvc-cli-parse (cdr rest) allowed pos (put opts key (car rest)))))))
+    (t (mvc-cli-parse (cdr xs) allowed (cons (car xs) pos) opts))))
+
+(def- mvc-cli-digit ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+(def- mvc-cli-lower ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
+(def- mvc-cli-upper ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
+
+(def- mvc-cli-lowercase ((txt str) (i i64) (acc str)) -> str
+  (if (fx= i (len txt)) acc
+    (let ((b (byte txt i)))
+      (mvc-cli-lowercase txt (fx+ i 1) (cat acc (bytes-byte (if (mvc-cli-upper b) (fx+ b 32) b)))))))
+
+(def- mvc-cli-name-tail ((name str) (i i64) (kind str)) -> bool
+  (or (fx= i (len name))
+      (let ((b (byte name i)))
+        (and (or (mvc-cli-digit b) (mvc-cli-lower b)
+                 (if (equal kind "model") (mvc-cli-upper b)
+                   (or (fx= b 45) (and (equal kind "app") (fx= b 95)))))
+             (mvc-cli-name-tail name (fx+ i 1) kind)))))
+
+(def- mvc-cli-name-p ((name str) (kind str)) -> bool
+  (and (fx> (len name) 0) (fx<= (len name) 41)
+       (if (equal kind "model") (mvc-cli-upper (byte name 0)) (mvc-cli-lower (byte name 0)))
+       (mvc-cli-name-tail name 1 kind)))
+
+;; Check before multiplying, with one inclusive upper bound on both native and mobile.
+(def- mvc-cli-number-loop ((txt str) (i i64) (n i64) (limit i64)) -> i64
+  (if (fx= i (len txt)) n
+    (let ((b (byte txt i)))
+      (if (or (not (mvc-cli-digit b)) (fx> n (fx/ (fx- limit (fx- b 48)) 10))) -1
+        (mvc-cli-number-loop txt (fx+ i 1) (fx+ (fx* 10 n) (fx- b 48)) limit)))))
+
+(def- mvc-cli-number ((txt str) (limit i64)) -> i64
+  (if (or (equal txt "") (fx> (len txt) 19)) -1 (mvc-cli-number-loop txt 0 0 limit)))
+
+(def- mvc-cli-columns ((xs args) (seen args) (acc (list Column))) -> (res/Result (list Column) str)
+  (if (null xs) (res/Ok (reverse acc))
+    (let* ((arg (car xs)) (i (bytes-find-byte arg 0 58))
+           (key (if (fx> i 0) (sub arg 0 i) ""))
+           (kind (if (fx> i 0) (sub arg (fx+ i 1) (len arg)) "")))
+      (cond
+        ((or (not (mvc-cli-name-p key "field")) (s/starts-with key "u-")
+             (not (null (member key (list "id" "row-ver" "t" "nil" "false" "p" "schema" "table-id" "unique-cols"
+                                        "permit-create" "permit-update" "changeset-create" "changeset-update"
+                                        "path" "collection-path" "member-path" "index-view" "show-view" "form-view" "sample"
+                                        "valid-p" "validate-custom" "blank-loop" "validate-required" "validate-length"
+                                        "validate-range-i64" "included-p" "validate-inclusion" "before-save")))))
+         (res/Err (cat "invalid or reserved field name in: " arg)))
+        ((not (or (equal kind "str") (equal kind "i64") (equal kind "bool")))
+         (res/Err (cat "invalid field type in " arg "; expected str, i64, or bool")))
+        ((or (not (null (member key seen)))
+             (not (null (member (cat "with-" key) seen)))
+             (and (s/starts-with key "with-") (not (null (member (sub key 5 (len key)) seen)))))
+         (res/Err (cat "duplicate or colliding field: " key)))
+        (t (mvc-cli-columns (cdr xs) (cons key seen) (cons (make-column key kind) acc)))))))
+
+;; Built-in type names addressable by the CLI's identifier grammar.
+(def- mvc-cli-type-names () -> args
+  (list "any" "t" "nil" "false" "i59" "i64" "int" "fixnum" "num" "number" "f64" "float" "bool" "boolean"
+        "str" "string" "sym" "symbol" "slice" "strbuf" "f64-vec" "i64-vec" "f32-vec" "i32-vec" "u8-vec"
+        "vec" "vector" "pvec" "map" "pid" "pair" "list" "fn" "function" "values" "struct" "data" "type"
+        "module" "import" "tuple" "future" "or"))
+
+;; Parse the model and columns before checking the selected generator's namespace.
+(def- mvc-cli-model-spec ((in CliInput)) -> (res/Result ModelSpec str)
+  (let* ((xs (cliinput-positionals in)) (name (if (null xs) "" (car xs)))
+         (id (mvc-cli-number (get-or (cliinput-opts in) "--table-id" "10") 288230376151711743)))
+    (cond
+      ((or (not (mvc-cli-name-p name "model"))
+           (member (mvc-cli-lowercase name 0 "") (mvc-cli-type-names)))
+       (res/Err "invalid model name; expected an uppercase-initial alphanumeric identifier"))
+      ((or (fx< (len xs) 2) (fx> (len xs) 33)) (res/Err "expected 1 to 32 fields (name:type)"))
+      ((fx< id 10) (res/Err "--table-id must be an integer in 10..288230376151711743"))
+      (t (match (mvc-cli-columns (cdr xs) (list "id" "row-ver") nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok cols) (res/Ok (make-modelspec name cols id))))))))
+
+(def- mvc-cli-model-key ((m ModelSpec)) -> str (mvc-cli-lowercase (modelspec-name m) 0 ""))
+(def- mvc-cli-collection ((m ModelSpec)) -> str (cat "/" (mvc-cli-model-key m) "s"))
+
+(def- mvc-cli-schema-cols ((xs (list Column)) (acc str)) -> str
+  (if (null xs) acc
+    (let ((key (column-key (car xs))) (kind (column-kind (car xs))))
+      (mvc-cli-schema-cols (cdr xs)
+        (cat acc "\n  (:col " key " " kind " :permit (create update) :expose t"
+             (if (equal kind "str") " :validate ((required) (length 1 4096))" "") ")")))))
+
+(def- mvc-cli-schema-clauses ((m ModelSpec)) -> str
+  (cat "(:table-id " (str (modelspec-table-id m)) ")\n  (:pk id i64 :auto t :expose t)"
+       (mvc-cli-schema-cols (modelspec-columns m) "")))
+
+(def- mvc-cli-schema ((m ModelSpec)) -> str
+  (cat "(schema/defschema " (modelspec-name m) "\n  " (mvc-cli-schema-clauses m) ")\n"))
+
+;; The Phase 1 checkout has no exp.mvc.migrate. This source-only plan uses the
+;; Phase 2 clause names, but never acts as a migration runner or a durable journal.
+(def- mvc-cli-migration-prelude () -> str
+  (cat ";; When using exp.mvc.migrate, replace this local plan adapter with its defmigration.\n"
+       "(struct MigrationPlan\n  (version i64) (checksum str)\n"
+       "  (up (fn (store/DbTxn) (res/Result store/DbTxn dbt/DbErr))))\n"
+       "(def- migration-plan-hex ((digest str) (i i64) (acc str)) -> str\n"
+       "  (if (fx= i (len digest)) acc\n"
+       "    (let* ((digits \"0123456789abcdef\") (b (byte digest i))\n"
+       "           (hi (fx/ b 16)) (lo (fxand b 15)))\n"
+       "      (migration-plan-hex digest (fx+ i 1) (cat acc (sub digits hi (fx+ hi 1)) (sub digits lo (fx+ lo 1)))))))\n"
+       "(defmacro defmigration (name version schema-key up)\n"
+       "  (let ((v (nth 1 version)) (key (nth 1 schema-key)) (body (nth 1 up)))\n"
+       "    `(def ,name () -> MigrationPlan\n"
+       "       (make-migrationplan ,v ,(migration-plan-hex (sha256 (format-sexp (list v key body))) 0 \"\") ,body))))\n\n"))
+
+(def- mvc-cli-migration-imports () -> str
+  (cat "(import result :as res)\n(import exp.db.store :as store)\n(import exp.db.types :as dbt)\n"))
+
+(def- mvc-cli-migration ((name str) (version i64) (key str) (body str)) -> str
+  (cat "(defmigration " name "\n  (:version " (str version) ")\n  (:schema-key " key ")\n"
+       "  (:up (lambda ((tx store/DbTxn)) -> (res/Result store/DbTxn dbt/DbErr)\n"
+       "         " body ")))\n"))
+
+(def- mvc-cli-web-imports () -> str
+  (cat "(import result :as res)\n(import exp.mvc.controller :as c)\n(import exp.mvc.router :as r)\n"
+       "(import exp.mvc.types :as mt)\n(import exp.web.types :as w)\n"))
+
+(def- mvc-cli-test-support () -> str
+  (cat "(def- (fixture-ok a b) ((x (res/Result a b))) -> a\n"
+       "  (match x ((res/Ok v) v) ((res/Err _) (error \"MVC fixture setup failed\"))))\n"
+       "(def- fixture-user ((session mt/SessionData)) -> (res/Result mt/AuthUser w/WebErr)\n"
+       "  (res/Err (w/WebErrForbidden \"No authenticated users in this fixture\")))\n"
+       "(def- fixture-config () -> c/MvcDispatchCfg\n"
+       "  (let* ((key \"test-only fixture key: 32 bytes!\")\n"
+       "         (cfg (mw/make-cookiecfg \"mvc-test\" \"k1\" (put (map) \"k1\" key) \"example.test\" t 60 \"Lax\")))\n"
+       "    (c/make-mvcdispatchcfg (sess/make-sessioncfg cfg key \"https://example.test\" 120)\n"
+       "      'epoch-checked (mw/make-jwtprofile (mw/PinHs256) key \"test\" \"test\" 30))))\n"
+       "(def- fixture-dispatch ((id i64) (ctx mt/MvcCtx)) -> mt/MvcResp (app-routes-dispatch 0 id ctx))\n"
+       "(def- fixture-client () -> tc/MvcTestClient\n"
+       "  (tc/mvc-test-client (fixture-config) (fixture-ok (app-routes)) fixture-user fixture-dispatch 0 1000))\n"))
+
+(def- mvc-cli-test-imports () -> str
+  (cat "(import exp.mvc.session :as sess)\n(import exp.mvc.test_pure :as tc)\n(import exp.web.mw :as mw)\n"))
+
+(def- mvc-cli-scaffold-fields ((xs (list Column)) (key str) (mode str) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let* ((col (car xs))
+           (name (column-key col))
+           (kind (column-kind col))
+           (get-val (cat "(" key "-" name " row)"))
+           (chunk
+             (cond
+               ((equal mode "show")
+                (cat "\n    (:dt \""
+                  name
+                  "\") (:dd "
+                  (cond
+                    ((equal kind "str") get-val)
+                    ((equal kind "i64") (cat "(:int " get-val ")"))
+                    (t (cat "(if " get-val " \"true\" \"false\")")))
+                  ")"))
+               ((equal mode "form")
+                (cat "\n    (:label :for \"" name "\" \"" name "\")"
+                     " (:input :id \"" name "\" :name \"" name "\" :type \""
+                     (cond ((equal kind "i64") "number") ((equal kind "bool") "checkbox") (t "text")) "\""
+                     (if (equal kind "bool") " :value \"true\"" "") ")"))
+               ((equal mode "params")
+                (cat " (cons \"u-" name "\" " (cond ((equal kind "bool") "\"true\"")
+                        ((equal kind "i64") "\"7\"") (t "\"<sample>\"")) ")"))
+               (t (cond ((equal kind "str") " \"<sample>\"") ((equal kind "i64") " 7") (t " t"))))))
+      (mvc-cli-scaffold-fields (cdr xs) key mode (cat acc chunk)))))
+
+(def- mvc-cli-scaffold-views ((m ModelSpec)) -> str
+  (let ((k (mvc-cli-model-key m)) (model (modelspec-name m)) (path (mvc-cli-collection m))
+        (cols (modelspec-columns m)))
+    (cat "(def- " k "-sample () -> " model " (make-" k " 1"
+         (mvc-cli-scaffold-fields cols k "sample" "") " 1))\n\n"
+         "(v/defview " k "-index-view ()\n"
+         "  (:main (:h1 \"" model " list\") (:p (:a :href \"" path "/1\" \"Example\"))\n"
+         "    (:p (:a :href \"" path "/new\" \"New " model "\"))))\n\n"
+         "(v/defview " k "-show-view ((row " model "))\n"
+         "  (:main (:h1 \"" model "\") (:dl" (mvc-cli-scaffold-fields cols k "show" "") ")))\n\n"
+         "(v/defview " k "-form-view ((csrf str))\n"
+         "  (:main (:h1 \"New " model "\") (:form :action \"" path "\" :method \"POST\"\n"
+         "    (:input :type \"hidden\" :name \"_csrf\" :value csrf)"
+         (mvc-cli-scaffold-fields cols k "form" "") "\n    (:button :type \"submit\" \"Preview\"))))\n\n")))
+
+(def- mvc-cli-scaffold-controller ((m ModelSpec)) -> str
+  (let ((k (mvc-cli-model-key m)) (model (modelspec-name m)) (path (mvc-cli-collection m)))
+    (cat ";; Preview validates submitted data; it does not write to a database.\n"
+         "(c/defcontroller " model "Controller ((deps i64))\n"
+         "  (:action index ((ctx mt/MvcCtx)) -> mt/MvcResp (c/render-page ctx (" k "-index-view)))\n"
+         "  (:action show ((ctx mt/MvcCtx)) -> mt/MvcResp\n"
+         "    (if (equal (mt/ctx-path-param ctx \"id\") \"1\")\n"
+         "      (c/render-page ctx (" k "-show-view (" k "-sample))) (c/render-status 404 \"Not found\")))\n"
+         "  (:action new ((ctx mt/MvcCtx)) -> mt/MvcResp (c/render-page ctx (" k "-form-view (mt/ctx-csrf ctx))))\n"
+         "  (:action create ((ctx mt/MvcCtx)) -> mt/MvcResp\n"
+         "    (match (" k "-permit-create (mt/mvcctx-body-params ctx))\n"
+         "      ((res/Err _) (c/render-status 400 \"Ambiguous form field\"))\n"
+         "      ((res/Ok p) (let ((changes (" k "-changeset-create p)))\n"
+         "        (if (cs/cs-valid-p changes) (c/render-page ctx (" k "-show-view (cs/cs-data changes)))\n"
+         "          (c/render-json 422 (cs/cs-errors->json changes))))))))\n\n"
+         "(r/defroutes app-routes ((deps i64))\n"
+         "  (:resources \"" path "\" " model "Controller :as " k "s :only (index show new create)))\n\n")))
+
+(def- mvc-cli-scaffold-migration-test ((key str)) -> str
+  (cat "(def- fixture-migration-p () -> bool\n"
+       "  (let ((plan (create-" key "s)))\n"
+       "    (match (store/db-exec-txn (store/db-empty-engine \"mvc-test-db\" 64)\n"
+       "             (lambda ((tx store/DbTxn)) -> (res/Result (pair store/DbTxn bool) dbt/DbErr)\n"
+       "               (match (funcall (migrationplan-up plan) tx)\n"
+       "                 ((res/Ok staged) (res/Ok (cons staged t))) ((res/Err e) (res/Err e)))))\n"
+       "      ((res/Ok out) (has (store/dbsnap-tables (store/dbengine-snap (at out 0))) (" key "-table-id)))\n"
+       "      ((res/Err _) nil))))\n"))
+
+(def- mvc-cli-scaffold-test ((m ModelSpec)) -> str
+  (let* ((path (mvc-cli-collection m)) (cols (modelspec-columns m)) (first (column-key (car cols))))
+    (cat (mvc-cli-test-support) "\n" (mvc-cli-scaffold-migration-test (mvc-cli-model-key m)) "\n"
+         "(def main () -> i64\n"
+         "  (let* ((client (fixture-client))\n"
+         "         (fields (list" (mvc-cli-scaffold-fields cols "" "params" "") "))\n"
+         "         (deny (tc/test-post-form client \"" path "\" fields))\n"
+         "         (index (tc/test-get (tc/testreply-client deny) \"" path "\"))\n"
+         "         (show (tc/test-get (tc/testreply-client index) \"" path "/1\"))\n"
+         "         (form (tc/test-get (tc/testreply-client show) \"" path "/new\"))\n"
+         "         (preview (tc/test-post-form (tc/testreply-client form) \"" path "\" fields)))\n"
+         "    (cond\n"
+         "      ((not (fixture-migration-p)) (error \"Migration must create the configured table\"))\n"
+         "      ((not (tc/assert-status (tc/testreply-response index) 200)) (error \"Index must return 200\"))\n"
+         "      ((not (tc/assert-status (tc/testreply-response show) 200)) (error \"Show must return 200\"))\n"
+         "      ((not (and (tc/assert-html-contains (tc/testreply-response form) \"for=\\\"u-" first "\\\"\")\n"
+         "                 (tc/assert-html-contains (tc/testreply-response form) \"name=\\\"u-_csrf\\\"\")))\n"
+         "       (error (cat \"Form: \" (tc/test-body (tc/testreply-response form)))))\n"
+         "      ((not (tc/assert-status (tc/testreply-response deny) 403)) (error \"Missing CSRF token must return 403\"))\n"
+         "      ((not (tc/assert-status (tc/testreply-response preview) 200))\n"
+         "       (error (cat \"Preview: \" (tc/test-body (tc/testreply-response preview)))))\n"
+         "      (t 42))))\n")))
+
+(def- mvc-cli-scaffold ((m ModelSpec)) -> str
+  (cat ";;; Run pure integration tests with alien --lib-dir lib --caps none --strict-types -O2 --file FILE --run main.\n"
+       (mvc-cli-migration-imports) (s/replace-all (mvc-cli-web-imports) "(import result :as res)\n" "")
+       (mvc-cli-test-imports)
+       "(import exp.mvc.schema :as schema)\n(import exp.mvc.changeset :as cs)\n(import exp.mvc.view :as v)\n\n"
+       (mvc-cli-schema m) "\n" (mvc-cli-migration-prelude)
+       (mvc-cli-migration (cat "create-" (mvc-cli-model-key m) "s") 1
+         (cat "(schema/defschema " (modelspec-name m) " " (mvc-cli-schema-clauses m) ")")
+         (cat "(store/db-txn-create-table tx (" (mvc-cli-model-key m) "-schema))")) "\n"
+       (mvc-cli-scaffold-views m) (mvc-cli-scaffold-controller m) (mvc-cli-scaffold-test m)))
+
+(def- mvc-cli-mobile-fields ((xs (list Column)) (fields str) (defaults str)) -> (pair str str)
+  (if (null xs) (cons fields defaults)
+    (let ((col (car xs)))
+      (mvc-cli-mobile-fields (cdr xs)
+        (cat fields " (" (column-key col) " " (column-kind col) ")")
+        (cat defaults (cond ((equal (column-kind col) "str") " \"\"")
+                       ((equal (column-kind col) "i64") " 0") (t " nil")))))))
+
+;; Emit pure mobile changeset helpers with the same ASCII whitespace rules as the server.
+(def- mvc-cli-mobile-validators () -> str
+  (cat ";; Errors are prepended (newest first).\n"
+       "(def @key@-changeset-create ((row @Model@)) -> @Model@Changeset\n"
+       "  (make-@key@changeset row nil 0 nil))\n"
+       "(def @key@-changeset-update ((row @Model@) (version i64)) -> @Model@Changeset\n"
+       "  (make-@key@changeset row t version nil))\n"
+       "(def @key@-valid-p ((cs @Model@Changeset)) -> bool (null (@key@changeset-errors cs)))\n"
+       ";; For a custom validator, pass a first-order boolean result, not a closure.\n"
+       "(def @key@-validate-custom ((cs @Model@Changeset) (field str) (accepted bool) (code str) (msg str)) -> @Model@Changeset\n"
+       "  (if accepted cs\n"
+       "    (make-@key@changeset (@key@changeset-data cs) (@key@changeset-updating cs) (@key@changeset-expected-ver cs)\n"
+       "      (cons (make-@key@fielderr field code msg) (@key@changeset-errors cs)))))\n"
+       "(def- @key@-blank-loop ((value str) (i i64) (n i64)) -> bool\n"
+       "  (if (= i n) t\n"
+       "    (let ((ch (str-slice-bytes value i (+ i 1))))\n"
+       "      (if (or (str-eq ch \" \") (str-eq ch \"\\t\") (str-eq ch \"\\n\") (str-eq ch \"\\r\")\n"
+       "              (str-eq ch \"" (bytes-byte 11) "\") (str-eq ch \"" (bytes-byte 12) "\"))"
+       " (@key@-blank-loop value (+ i 1) n) nil))))\n"
+       "(def @key@-validate-required ((cs @Model@Changeset) (field str) (value str)) -> @Model@Changeset\n"
+       "  (let ((n (str-byte-len value)))\n"
+       "    ;; Only slice single bytes after proving the input is ASCII.\n"
+       "    (@key@-validate-custom cs field (or (not (= n (str-codepoints value))) (not (@key@-blank-loop value 0 n)))\n"
+       "      \"required\" \"can't be blank\")))\n"
+       "(def @key@-validate-length ((cs @Model@Changeset) (field str) (value str) (low i64) (high i64)) -> @Model@Changeset\n"
+       "  (let ((n (str-byte-len value)))\n"
+       "    (@key@-validate-custom cs field (and (<= low n) (<= n high)) \"length\" \"invalid byte length\")))\n"
+       "(def @key@-validate-range-i64 ((cs @Model@Changeset) (field str) (value i64) (low i64) (high i64)) -> @Model@Changeset\n"
+       "  (@key@-validate-custom cs field (and (<= low value) (<= value high)) \"range\" \"outside allowed range\"))\n"
+       "(def- @key@-included-p ((value str) (allowed (list str))) -> bool\n"
+       "  (if (null allowed) nil (if (str-eq value (car allowed)) t (@key@-included-p value (cdr allowed)))))\n"
+       "(def @key@-validate-inclusion ((cs @Model@Changeset) (field str) (value str) (allowed (list str))) -> @Model@Changeset\n"
+       "  (@key@-validate-custom cs field (@key@-included-p value allowed) \"inclusion\" \"not an allowed value\"))\n"
+       "(def @key@-before-save ((cs @Model@Changeset)) -> MobileBeforeOutcome\n"
+       "  (if (@key@-valid-p cs) (MobileBeforeContinue cs) (MobileBeforeHalt \"Validation failed\")))\n"))
+
+(def- mvc-cli-mobile ((m ModelSpec)) -> str
+  (let* ((cols (mvc-cli-mobile-fields (modelspec-columns m) "" ""))
+         (code (cat ";;; Standalone Mobile Pure Profile; compile with the .ambc frontend.\n"
+                    "(struct @Model@ (id i64)" (car cols) ")\n"
+                    "(struct @Model@FieldErr (field str) (code str) (msg str))\n"
+                    "(struct @Model@Changeset (data @Model@) (updating bool) (expected-ver i64) (errors (list @Model@FieldErr)))\n"
+                    "(data MobileBeforeOutcome (MobileBeforeContinue (ctx @Model@Changeset)) (MobileBeforeHalt (message str)))\n"
+                    "(data MobilePath (MobilePathOk (path str)) (MobilePathBad (message str)))\n\n"
+                    "(def @key@-table-id () -> i64 " (str (modelspec-table-id m)) ")\n"
+                    (mvc-cli-mobile-validators) "\n"
+                    "(def @key@-collection-path () -> str \"" (mvc-cli-collection m) "\")\n"
+                    "(def @key@-member-path ((id i64)) -> MobilePath\n"
+                    "  (if (or (< id 0) (> id 288230376151711743)) (MobilePathBad \"Invalid route id\")\n"
+                    "    (MobilePathOk (str-cat (@key@-collection-path) \"/\" (int->str id)))))\n\n"
+                    ";; Minimal app entrypoints; replace update/view when integrating with your UI.\n"
+                    "(def init () -> @Model@ (make-@key@ 0" (cdr cols) "))\n"
+                    "(def update ((row @Model@) (event Event)) -> (pair @Model@ (list Effect)) (cons row nil))\n"
+                    "(def view ((row @Model@)) -> VNode (v-text 1 (default-style) (@key@-collection-path)))\n")))
+    (s/replace-all (s/replace-all code "@Model@" (modelspec-name m)) "@key@" (mvc-cli-model-key m))))
+
+(def- mvc-cli-starter ((name str) (api bool)) -> str
+  (cat (mvc-cli-web-imports) (mvc-cli-test-imports)
+       (if api "" "(import exp.mvc.view :as v)\n") "\n"
+       (if api "" (cat "(v/defview welcome () (:main (:h1 \"" name "\") (:p \"AlienMVC is ready.\")))\n"))
+       "(def mvc-dev-home () -> w/WebResp\n  "
+       (if api "(w/resp-json 200 \"{\\\"status\\\":\\\"ok\\\"}\")" "(w/resp-html-safe 200 nil (welcome))") ")\n"
+       "(def mvc-dev-path () -> str " (if api "\"/health\"" "\"/\"") ")\n"
+       ";; This starter does not open a database. Add app-owned migration hooks when wiring persistence.\n"
+       "(def mvc-no-database () -> bool t)\n\n"
+       "(c/defcontroller Home ((deps i64))\n"
+       "  (:action index ((ctx mt/MvcCtx)) -> mt/MvcResp (mt/mvc-resp-of (mvc-dev-home))))\n"
+       "(r/defroutes app-routes ((deps i64))\n"
+       (if api "  (:get \"/health\" (Home index) :as health :format :json))\n\n"
+         "  (:get \"/\" (Home index) :as home))\n\n")
+       (mvc-cli-test-support)))
+
+(def- mvc-cli-starter-check ((name str) (api bool) (test bool)) -> str
+  (cat "\n(def main () -> i64\n"
+       "  (let ((response (tc/testreply-response (tc/test-get (fixture-client) (mvc-dev-path)))))\n"
+       "    (if (and (tc/assert-status response 200)"
+       (if api "\n             (equal (tc/test-body response) \"{\\\"status\\\":\\\"ok\\\"}\")"
+         (cat "\n             (tc/assert-html-contains response \"<h1>" name "</h1>\")"))
+       (if test (cat "\n             (tc/assert-status (tc/testreply-response (tc/test-get (fixture-client) \"/missing\")) 404)") "")
+       ") 42\n      (error \"Starter integration test failed\"))))\n"))
+
+;; Prefer the installed sibling, then validated search paths, never an incidental CWD checkout.
+(def- mvc-cli-local-tool ((bin-dir str) (name str)) -> str (!fs-ro !exec)
+  (let ((sibling (sh/path-join bin-dir name)))
+    (if (and (not (equal bin-dir "")) (sh/exec-p sibling)) sibling (or (sh/which name) ""))))
+
+;; Recover the executable directory without guessing the location of a bare argv[0].
+(def- mvc-cli-bin-dir () -> str (!io !fs-ro !exec)
+  (let ((exe (sys-readlink "/proc/self/exe")) (argv (sys-argv)))
+    (cond ((not (null exe)) (sh/dirname exe))
+          ((null argv) "")
+          ((s/contains (car argv) "/") (sh/dirname (sh/abs-path (car argv))))
+          (t (let ((found (sh/which (car argv)))) (if (null found) "" (sh/dirname found)))))))
+
+;; Treat an empty override like an unset variable so discovery can continue.
+(def- mvc-cli-env ((name str)) -> (? str) !exec
+  (let ((value (sh/getenv name)))
+    (if (equal value "") nil value)))
+
+;; Resolve explicit overrides before the normal installed tool and library defaults.
+(def- mvc-cli-toolchain () -> Toolchain (!io !fs-ro !exec)
+  (let* ((bin-dir (mvc-cli-bin-dir)) (near (sh/path-join (sh/dirname bin-dir) "lib"))
+         (alien (or (mvc-cli-env "ALIEN_MVC_ALIEN") (mvc-cli-local-tool bin-dir "alien")))
+         (lib (or (mvc-cli-env "ALIEN_MVC_LIB_DIR") (mvc-cli-env "ALIEN_LIB_DIR")
+                  (if (sh/file-p (sh/path-join near "exp/mvc/router.aln")) near (sh/abs-path "lib")))))
+    (make-toolchain alien lib)))
+
+;; Only literal, shell- and Make-safe defaults are embedded; variables remain overridable.
+(def- mvc-cli-make-path-p ((path str) (i i64)) -> bool
+  (or (fx= i (len path))
+      (let ((b (byte path i)))
+        (and (or (mvc-cli-digit b) (mvc-cli-lower b) (mvc-cli-upper b)
+                 (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 95))
+             (mvc-cli-make-path-p path (fx+ i 1))))))
+
+(def- mvc-cli-make-default ((p str) (fallback str)) -> str
+  (if (and (not (equal p "")) (mvc-cli-make-path-p p 0)) p fallback))
+
+(def- mvc-cli-project-makefile ((tool Toolchain) (self-path str)) -> str
+  (cat "ALIEN ?= " (mvc-cli-make-default (toolchain-alien tool) "alien") "\n"
+       "ALIEN_MVC ?= " (mvc-cli-make-default self-path "alien-mvc") "\n"
+       "ALIEN_LIB_DIR ?= " (mvc-cli-make-default (toolchain-lib tool) "lib") "\n"
+       "PORT ?= 8080\n\n"
+       ".PHONY: all test routes dev\nall: test\n\n"
+       "test:\n\t\"$(ALIEN)\" --lib-dir \"$(ALIEN_LIB_DIR)\" --caps none --strict-types -O2 --file app.aln --run main\n"
+       "\t\"$(ALIEN)\" --lib-dir \"$(ALIEN_LIB_DIR)\" --caps none --strict-types -O2 --file tests/app_test.aln --run main\n\n"
+       "routes:\n\tALIEN_MVC_ALIEN=\"$(ALIEN)\" ALIEN_MVC_LIB_DIR=\"$(ALIEN_LIB_DIR)\" \"$(ALIEN_MVC)\" routes --file app.aln\n\n"
+       "dev:\n\tALIEN_MVC_ALIEN=\"$(ALIEN)\" ALIEN_MVC_LIB_DIR=\"$(ALIEN_LIB_DIR)\" \"$(ALIEN_MVC)\" dev --file app.aln --port \"$(PORT)\"\n"))
+
+(def- mvc-cli-new ((in CliInput)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((xs (cliinput-positionals in)) (name (if (null xs) "" (car xs)))
+         (opts (cliinput-opts in)) (template (get-or opts "--template" "mvc"))
+         (parent (get-or opts "--dir" ".")) (dir (sh/path-join parent name)))
+    (cond
+      ((or (not (fx= (len xs) 1)) (not (mvc-cli-name-p name "app")))
+       (mvc-cli-error "expected one app name matching [a-z][a-z0-9_-]{0,40}"))
+      ((not (or (equal template "mvc") (equal template "web-api"))) (mvc-cli-error "--template must be mvc or web-api"))
+      ((not (sh/dir-p parent)) (mvc-cli-error (cat "project parent is not a directory: " parent)))
+      ((or (not (null (sys-lstat dir))) (not (sys-mkdir dir))) (mvc-cli-error (cat "cannot create new project: " dir)))
+      (t (let* ((test-dir (sh/path-join dir "tests")) (api (equal template "web-api"))
+                (src (mvc-cli-starter name api)) (tool (mvc-cli-toolchain))
+                (self-path (mvc-cli-local-tool (mvc-cli-bin-dir) "alien-mvc")))
+           (if (not (sys-mkdir test-dir)) (mvc-cli-error (cat "cannot create " test-dir))
+             (progn
+               (write-file (sh/path-join dir "app.aln") (cat src (mvc-cli-starter-check name api nil)))
+               (write-file (sh/path-join test-dir "app_test.aln")
+                 (cat ";;; Standalone starter integration fixture.\n" src (mvc-cli-starter-check name api t)))
+               (write-file (sh/path-join dir "Makefile") (mvc-cli-project-makefile tool self-path))
+               (print (cat "Created " dir)) 0)))))))
+
+;; Native builtin spellings admitted by the CLI grammar, from xa_comp_mac and xa_comp_word.
+(def- mvc-cli-native-builtins () -> args
+  (list
+    "append" "append-file" "apply" "assoc" "at" "byte" "bytes-aes128-ecb-block" "bytes-aes128-gcm-open"
+    "bytes-aes128-gcm-seal" "bytes-ascii-downcase" "bytes-ascii-upcase" "bytes-byte" "bytes-chacha20-poly1305-open"
+    "bytes-chacha20-poly1305-seal" "bytes-concat" "bytes-crc32c" "bytes-f32-at" "bytes-f64-at" "bytes-f64be-at"
+    "bytes-find-byte" "bytes-find-byte-in" "bytes-find-json-special" "bytes-find-non-ascii" "bytes-from-tvec"
+    "bytes-i64-at" "bytes-patch-u32" "bytes-scan-atom" "bytes-skip-json-ws" "bytes-skip-ws" "bytes-span-eq"
+    "bytes-to-f32-vec" "bytes-to-f64-vec" "bytes-to-i32-vec" "bytes-to-i64-vec" "bytes-u16-at" "bytes-u16be-at"
+    "bytes-u32" "bytes-u32-at" "bytes-u32be-at" "bytes-u56-at" "bytes-u64" "bytes-u64-at" "bytes-write-file"
+    "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low" "caar" "cadr" "car" "cat" "cdar" "cddr" "cdr" "char-code"
+    "char-code-at" "cli-args" "cons" "crc32c-str" "crc32c-u8-vec" "del" "elt" "eq" "equal" "error" "f32-beam-search"
+    "f32-beam-step" "f32-vec-add" "f32-vec-dot" "f32-vec-dot-at" "f32-vec-dot-batch" "f32-vec-dot-rows"
+    "f32-vec-from-list" "f32-vec-len" "f32-vec-make" "f32-vec-ref" "f32-vec-rng-select" "f32-vec-scale"
+    "f32-vec-set" "f32-vec-sum" "f32-vecp" "f64" "f64-" "f64-beam-merge" "f64-beam-pop" "f64-beam-reset"
+    "f64-beam-sort" "f64-vec-add" "f64-vec-axpy" "f64-vec-dot" "f64-vec-dot-sel" "f64-vec-filter-sel"
+    "f64-vec-from-list" "f64-vec-len" "f64-vec-make" "f64-vec-mask-dot" "f64-vec-mask-filter" "f64-vec-mul"
+    "f64-vec-mul-add1" "f64-vec-ref" "f64-vec-scale" "f64-vec-scatter-add" "f64-vec-scatter-add2" "f64-vec-set"
+    "f64-vec-sum" "f64-vecp" "f64p" "f64sqrt" "fd-close" "fd-fallocate" "fd-fallocate-keep-size" "fd-fdatasync"
+    "fd-flock" "fd-fsync-dir" "fd-ftruncate" "fd-mmap-len" "fd-mmap-read-f32-vec" "fd-mmap-read-f64-vec"
+    "fd-mmap-read-i32-vec" "fd-mmap-read-i64" "fd-mmap-read-i64-vec" "fd-mmap-read-u8" "fd-mmap-ro" "fd-munmap"
+    "fd-open" "fd-pread" "fd-pread-u8" "fd-pwrite" "fd-pwrite-u8" "fd-pwrite-u8-slice" "fd-size" "fd-write-append"
+    "ffi-alloc-buf" "ffi-copy-at" "ffi-f64-dot-norm-ptr" "ffi-f64-dot-ptr" "ffi-find-json-special" "ffi-free-buf"
+    "ffi-memcpy" "ffi-memeq" "ffi-memset" "ffi-null-ptr" "ffi-parse-f64-to" "ffi-parse-i64-to" "ffi-ptr-add"
+    "ffi-read-bytes" "ffi-read-cstr" "ffi-read-f64" "ffi-read-f64-vec" "ffi-read-i32" "ffi-read-i64"
+    "ffi-read-i64-fx" "ffi-read-i64-vec" "ffi-read-leb128-to" "ffi-read-str" "ffi-read-u32" "ffi-read-u8"
+    "ffi-read-zigzag-array" "ffi-read-zigzag-to" "ffi-scan-copy-json-str" "ffi-secret-alloc" "ffi-skip-json-ws"
+    "ffi-span-eq" "ffi-state-get" "ffi-state-set" "ffi-write-bytes" "ffi-write-f64" "ffi-write-f64-vec"
+    "ffi-write-i32" "ffi-write-i64" "ffi-write-i64-vec" "ffi-write-leb128" "ffi-write-u8" "ffi-write-zigzag"
+    "ffi-write-zigzag-array" "ffi-write-zigzag-from" "fixnump" "force" "format-program" "format-sexp" "funcall"
+    "functionp" "futurep" "fx-" "fxand" "fxmod" "fxmulhi" "fxor" "fxshl" "fxshr" "fxxor" "get" "has" "hmac-sha256"
+    "i32-vec-add" "i32-vec-dot" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-from-list" "i32-vec-hist"
+    "i32-vec-len" "i32-vec-make" "i32-vec-mask-range" "i32-vec-pack-cond" "i32-vec-ref" "i32-vec-set" "i32-vec-sum"
+    "i32-vecp" "i64-vec-count-distinct-sel" "i64-vec-from-list" "i64-vec-hash-sum" "i64-vec-len" "i64-vec-make"
+    "i64-vec-radix-part8" "i64-vec-ref" "i64-vec-set" "i64-vec-sum" "i64-vecp" "int" "integerp" "len" "length"
+    "list" "make-map" "make-pid" "map" "map-del" "map-from-pairs" "map-get" "map-has" "map-keys" "map-len"
+    "map-merge" "map-put" "mapp" "member" "mmap-file" "mod" "monitor" "node-connect" "node-listen" "not" "nth"
+    "null" "number-to-string" "numberp" "pairp" "parse-lisp" "pfold" "pidp" "pmap" "pmap-vec" "print" "print-err"
+    "proc-read-line" "proc-spawn" "proc-wait" "proc-write" "put" "read-file" "read-line" "recv" "recv-timeout"
+    "reverse" "self" "send" "sha256" "shm-ring-attach" "shm-ring-call" "shm-ring-close" "slice" "slice-eq"
+    "slice-len" "slice-ref" "slice-to-string" "slice-to-symbol" "slicep" "spawn" "str" "strbuf-len" "strbuf-new"
+    "strbuf-to-str" "strbufp" "string-append" "string-downcase" "string-eq-at" "string-find" "string-join"
+    "string-length" "string-ref" "string-to-number" "string-to-symbol" "stringp" "sub" "substring" "sym"
+    "symbol-to-string" "symbolp" "sys-argv" "sys-exec" "sys-fd-read-bytes" "sys-fd-read-exact-ptr" "sys-fd-read-ptr"
+    "sys-fd-write-bytes" "sys-fd-write-ptr" "sys-getcwd" "sys-lstat" "sys-mkdir" "sys-random-bytes" "sys-readdir"
+    "sys-readlink" "sys-rename" "sys-stat" "sys-time-ns" "sys-unlink" "u8-vec-adc-rows" "u8-vec-copy-str"
+    "u8-vec-find" "u8-vec-from-list" "u8-vec-hamming-rows" "u8-vec-len" "u8-vec-make" "u8-vec-ref" "u8-vec-set"
+    "u8-vec-sum" "u8-vecp" "unix-accept" "unix-close" "unix-connect" "unix-listen" "unix-read-line"
+    "unix-read-line-bounded" "unix-write" "unix-write-bounded" "uring-batch-pread-u8" "uring-batch-pwrite-sync"
+    "uring-close" "uring-open" "uring-probe" "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec" "vec-len"
+    "vec-make" "vec-ref" "vec-set" "vecp" "write-file" "write-stdout" "xa-jit-call" "xa-jit-sandbox"
+    "xa-jit-sandbox-isolated" "xa-jit-sandbox-stats" "xa-try" "xa-write-elf-raw"))
+
+;; Special forms cannot be treated as ordinary callable definitions.
+(def- mvc-cli-syntax-names () -> args
+  (list "quote" "quasiquote" "unquote" "unquote-splicing" "if" "cond" "case" "else" "match" "recv-match" "let"
+        "par-let" "mv-let" "bind" "lambda" "progn" "and" "def" "def-" "defun" "defun-local" "defmacro"
+        "defstruct" "export" "setq" "defvar" "while" "with-arena" "catch-return" "return-val" "extern-c"
+        "export-c" "ffi-callback" "trait" "impl" "requires" "ensures" "decreases"))
+
+;; Core syntax and embedded stdlib names also share the native callable namespace.
+(def- mvc-cli-native-reserved () -> args
+  (append (mvc-cli-type-names) (mvc-cli-syntax-names) (mvc-cli-native-builtins)
+    (list "xa-cli-main" "pvec-empty" "pvecp" "pvec-len" "pvec-ref" "pvec-set" "pvec-push" "map-get-or" "get-or"
+          "vec-get-or" "pvec-get-or" "list-head-or" "try-parse-lisp")))
+
+;; List a struct's type, constructor, predicate, getters and native updaters.
+(def- mvc-cli-struct-symbols ((key str) (fields args) (acc args)) -> args
+  (if (null fields) (cons key (cons (cat "make-" key) (cons (cat key "-p") acc)))
+    (let ((field (car fields)))
+      (mvc-cli-struct-symbols key (cdr fields) (cons (cat key "-" field) (cons (cat key "-with-" field) acc))))))
+
+;; All declarations emitted by the source-only migration adapter, including struct helpers.
+(def- mvc-cli-migration-symbols () -> args
+  (mvc-cli-struct-symbols "migrationplan" (list "version" "checksum" "up") (list "defmigration" "migration-plan-hex")))
+
+;; Pair every templated suffix with its concrete model or controller name.
+(def- mvc-cli-suffix-symbols ((prefix str) (suffixes args) (acc args)) -> args
+  (if (null suffixes) acc
+    (mvc-cli-suffix-symbols prefix (cdr suffixes) (cons (cat prefix "-" (car suffixes)) acc))))
+
+;; Scaffold declarations include the macro-generated route helpers and controller actions.
+(def- mvc-cli-scaffold-symbols ((key str)) -> args
+  (let* ((plural (cat key "s"))
+         (one (if (and (fx> (len key) 2) (s/ends-with key "ie")) (cat (sub key 0 (fx- (len key) 2)) "y") key)))
+    (append (mvc-cli-migration-symbols)
+      (list "app-routes" "app-routes-table" "app-routes-bearer-scopes" "app-routes-dispatch"
+            "fixture-ok" "fixture-user" "fixture-config" "fixture-dispatch" "fixture-client" "fixture-migration-p" "main"
+            (cat plural "-path") (cat one "-path") (cat "new-" one "-path") (cat "create-" plural))
+      (mvc-cli-suffix-symbols key (list "sample" "index-view" "show-view" "form-view") nil)
+      (mvc-cli-suffix-symbols (cat key "controller") (list "index" "show" "new" "create") nil))))
+
+;; Mobile declarations include the three structs, local ADTs, validators and app entrypoints.
+(def- mvc-cli-mobile-symbols ((key str) (fields args)) -> args
+  (append (mvc-cli-struct-symbols key fields nil)
+    (mvc-cli-struct-symbols (cat key "fielderr") (list "field" "code" "msg") nil)
+    (mvc-cli-struct-symbols (cat key "changeset") (list "data" "updating" "expected-ver" "errors") nil)
+    (list "init" "update" "view" "mobilebeforeoutcome" "mobilebeforecontinue" "mobilebeforehalt" "mobilepath"
+          "mobilepathok" "mobilepathbad" "mobilebeforeoutcome-p" "mobilebeforecontinue-p" "mobilebeforehalt-p"
+          "mobilepath-p" "mobilepathok-p" "mobilepathbad-p")
+    (mvc-cli-suffix-symbols key
+      (list "table-id" "changeset-create" "changeset-update" "valid-p" "validate-custom" "blank-loop"
+            "validate-required" "validate-length" "validate-range-i64" "included-p" "validate-inclusion"
+            "before-save" "collection-path" "member-path") nil)))
+
+;; Use the Mobile frontend's own intrinsic tables so generated helpers cannot shadow its builtins.
+(def- mvc-cli-mobile-reserved-p ((name str) (ctors (list bi/CtorInfo)) (accessors (list bi/AccessorInfo))) -> bool
+  (or (not (null (member name (list "vnode" "viewtree" "style" "effect" "event" "amstval" "ev-kind" "str-cat" "not" "caps"))))
+      (bi/ui-ctor? name) (res/some-p (bi/find-ctor ctors name)) (res/some-p (bi/find-accessor accessors name))
+      (res/some-p (bi/binop-fixed2-spec name)) (res/some-p (bi/strop-fixed-spec name))
+      (res/some-p (bi/prim-fixed-spec name)) (bi/forbidden-effect-op? name) (bi/forbidden-map-op? name)
+      (bi/forbidden-float-op? name)))
+
+;; Report the first reused name, whether it was reserved or already emitted by the template.
+(def- mvc-cli-symbol-conflict ((names args) (seen args) (reserved (fn (str) bool))) -> str
+  (cond ((null names) "")
+        ((or (member (car names) seen) (funcall reserved (car names))) (cat "generated symbol collision on " (car names)))
+        (t (mvc-cli-symbol-conflict (cdr names) (cons (car names) seen) reserved))))
+
+;; Recover the field layout for the macro and standalone struct symbol enumerators.
+(def- mvc-cli-field-names ((cols (list Column)) (acc args)) -> args
+  (if (null cols) (reverse acc) (mvc-cli-field-names (cdr cols) (cons (column-key (car cols)) acc))))
+
+;; The native schema table starts with local field bindings; these are not global symbols.
+(def- mvc-cli-global-symbols ((fields args) (symbols args)) -> args
+  (if (null fields) symbols (mvc-cli-global-symbols (cdr fields) (cdr symbols))))
+
+;; Check the complete output namespace before emitting any source.
+(def- mvc-cli-model-conflict ((mode str) (m ModelSpec)) -> str
+  (let* ((key (mvc-cli-model-key m)) (fields (mvc-cli-field-names (modelspec-columns m) (list "id"))))
+    (if (equal mode "mobile-schema")
+      (let ((ctors (bi/builtin-ctors)) (accessors (bi/builtin-accessors)))
+        (mvc-cli-symbol-conflict (mvc-cli-mobile-symbols key fields) (mvc-cli-syntax-names)
+          (lambda ((name str)) -> bool (mvc-cli-mobile-reserved-p name ctors accessors))))
+      (let* ((native-fields (append fields (list "row-ver")))
+             (schema-error (schema/mvc__collision-error key native-fields)))
+        (if (not (equal schema-error "")) schema-error
+          (let* ((globals (cons key (mvc-cli-global-symbols native-fields (schema/mvc__schema-symbols key native-fields))))
+                 (names (if (equal mode "scaffold") (append globals (mvc-cli-scaffold-symbols key)) globals)))
+            (mvc-cli-symbol-conflict names (mvc-cli-native-reserved) (lambda ((name str)) -> bool nil))))))))
+
+;; Check the standalone migration's function name against its prelude and the native language.
+(def- mvc-cli-gen-migration ((in CliInput)) -> i64 !io
+  (let* ((xs (cliinput-positionals in)) (name (if (null xs) "" (car xs)))
+         (version (mvc-cli-number (get-or (cliinput-opts in) "--version" "1") 288230376151711743)))
+    (cond
+      ((or (not (fx= (len xs) 1)) (not (mvc-cli-name-p name "migration")))
+       (mvc-cli-error "expected one lowercase migration name"))
+      ((member name (append (mvc-cli-migration-symbols) (mvc-cli-native-reserved)))
+       (mvc-cli-error (cat "generated symbol collision on " name)))
+      ((fx< version 1) (mvc-cli-error "--version must be an integer in 1..288230376151711743"))
+      (t (print (cat (mvc-cli-migration-imports) "\n" (mvc-cli-migration-prelude)
+                     (mvc-cli-migration name version "()"
+                       (cat ";; TODO: stage forward-only schema/data changes here.\n"
+                            "         (res/Err (dbt/DbErrConstraint \"Migration not implemented\"))")))) 0))))
+
+;; Print the requested source only after syntax and namespace validation succeed.
+(def- mvc-cli-gen ((kind str) (in CliInput)) -> i64 !io
+  (if (equal kind "migration") (mvc-cli-gen-migration in)
+    (match (mvc-cli-model-spec in)
+      ((res/Err e) (mvc-cli-error e))
+      ((res/Ok m)
+       (let ((collision (mvc-cli-model-conflict kind m)))
+         (if (not (equal collision "")) (mvc-cli-error collision)
+           (progn
+             (print (cond ((equal kind "scaffold") (mvc-cli-scaffold m))
+                          ((equal kind "mobile-schema") (mvc-cli-mobile m))
+                          (t (cat "(import exp.mvc.schema :as schema)\n\n" (mvc-cli-schema m))))) 0)))))))
+
+;; Use the compiler's reader and real macro expansion rather than maintaining a
+;; second implementation of resource expansion, scope inheritance and helpers.
+(def- mvc-cli-items ((x any)) -> forms
+  (if (pairp x) x nil))
+
+(def- mvc-cli-symbol ((x any)) -> str
+  (if (symbolp x) (str x) ""))
+
+(def- mvc-cli-head ((xs forms)) -> str
+  (if (null xs) "" (mvc-cli-symbol (car xs))))
+
+(def- mvc-cli-route-form-p ((head str)) -> bool
+  (or (equal head "defroutes") (s/ends-with head "/defroutes")))
+
+;; Collect route declarations in source order, including inside module bodies.
+(def- mvc-cli-route-forms ((xs forms) (acc forms)) -> forms
+  (if (null xs) (reverse acc)
+    (let* ((x (mvc-cli-items (car xs))) (head (mvc-cli-head x)))
+      (cond
+        ((and (mvc-cli-route-form-p head) (not (null (cdr x))) (not (equal (mvc-cli-symbol (cadr x)) "")))
+         (mvc-cli-route-forms (cdr xs) (cons (car xs) acc)))
+        ((equal head "progn") (mvc-cli-route-forms (append (cdr x) (cdr xs)) acc))
+        ((and (equal head "module") (pairp (cdr x)))
+         (mvc-cli-route-forms (append (cddr x) (cdr xs)) acc))
+        (t (mvc-cli-route-forms (cdr xs) acc))))))
+
+(def- mvc-cli-def-p ((xs forms) (name str)) -> bool
+  (if (null xs) nil
+    (let* ((x (mvc-cli-items (car xs))) (head (mvc-cli-head x)))
+      (cond ((and (equal "def" head) (not (null (cdr x))) (equal (mvc-cli-symbol (cadr x)) name)) t)
+            ((equal head "progn") (mvc-cli-def-p (append (cdr x) (cdr xs)) name))
+            (t (mvc-cli-def-p (cdr xs) name))))))
+
+(def- mvc-cli-table-names ((decls forms) (acc args)) -> args
+  (if (null decls) (reverse acc)
+    (let ((name (mvc-cli-symbol (cadr (mvc-cli-items (car decls))))))
+      (mvc-cli-table-names (cdr decls)
+        (cons (cat name (if (s/ends-with name "-routes") "-table" "-routes-table")) acc)))))
+
+;; RouteDoc stores a flattened callable symbol. Recover exact Controller#action
+;; spelling from explicit clauses (including hyphenated action names).
+(def- mvc-cli-targets ((xs forms) (out options)) -> options
+  (if (null xs) out
+    (let* ((x (mvc-cli-items (car xs))) (head (mvc-cli-head x)) (tail (cdr xs)))
+      (cond
+        ((or (mvc-cli-route-form-p head) (equal head ":scope") (equal head ":nested") (equal head ":resources"))
+         (mvc-cli-targets (append (cdr x) tail) out))
+        ((and (s/starts-with head ":") (fx>= (len x) 3))
+         (let ((ref (mvc-cli-items (nth 2 x))))
+           (if (not (fx= (len ref) 2)) (mvc-cli-targets tail out)
+             (let ((ctrl (mvc-cli-symbol (car ref))) (action (mvc-cli-symbol (cadr ref))))
+               (mvc-cli-targets tail (put out (cat ctrl "-" action) (cat ctrl "#" action)))))))
+        (t (mvc-cli-targets tail out))))))
+
+(def- mvc-cli-target ((target str) (names options)) -> str
+  (let* ((slash (bytes-find-byte target 0 47)) (i (if (fx>= slash 0) slash (s/last-index-of target "-"))))
+    (get-or names target (if (fx< i 0) target (cat (sub target 0 i) "#" (sub target (fx+ i 1) (len target)))))))
+
+(def- mvc-cli-quote-value ((x any)) -> str
+  (let ((xs (mvc-cli-items x)))
+    (if (and (fx= (len xs) 2) (equal (mvc-cli-head xs) "quote")) (mvc-cli-symbol (cadr xs)) "")))
+
+(def- mvc-cli-route-row ((form any) (targets options)) -> str
+  (let ((x (mvc-cli-items form)))
+    (if (and (equal (mvc-cli-head x) "exp.mvc.core/make-routedoc") (fx= (len x) 7)
+             (stringp (nth 1 x)) (stringp (nth 2 x)) (stringp (nth 3 x)) (stringp (nth 6 x)))
+      (let ((a (mvc-cli-quote-value (nth 4 x))) (f (mvc-cli-quote-value (nth 5 x))))
+        (if (or (equal a "") (equal f "")) ""
+          (cat (nth 1 x) "\t" (nth 2 x) "\t" (mvc-cli-target (nth 3 x) targets) "\t" a "\t" f "\t" (nth 6 x))))
+      "")))
+
+(def- mvc-cli-route-rows ((xs forms) (targets options) (acc args)) -> (res/Result args str)
+  (if (null xs) (res/Ok acc)
+    (let ((row (mvc-cli-route-row (car xs) targets)))
+      (if (equal row "") (res/Err "unexpected expanded RouteDoc syntax")
+        (mvc-cli-route-rows (cdr xs) targets (cons row acc))))))
+
+(def- mvc-cli-drop-name ((key str) (xs args) (acc args)) -> args
+  (cond ((null xs) (reverse acc))
+        ((equal (car xs) key) (append (reverse acc) (cdr xs)))
+        (t (mvc-cli-drop-name key (cdr xs) (cons (car xs) acc)))))
+
+(def- mvc-cli-route-tables ((xs forms) (tables args) (targets options) (acc args)) -> (res/Result args str)
+  (if (null xs) (if (null tables) (res/Ok (reverse acc)) (res/Err "missing expanded route table"))
+    (let* ((x (mvc-cli-items (car xs))) (head (mvc-cli-head x))
+           (name (if (fx>= (len x) 2) (mvc-cli-symbol (cadr x)) "")))
+      (cond
+        ((equal head "progn") (mvc-cli-route-tables (append (cdr x) (cdr xs)) tables targets acc))
+        ((and (equal head "def") (not (null (member name tables))))
+         (let ((body (if (fx>= (len x) 6) (mvc-cli-items (nth 5 x)) nil)))
+           (if (not (equal (mvc-cli-head body) "list")) (res/Err (cat "unexpected route table body for " name))
+             (match (mvc-cli-route-rows (cdr body) targets acc)
+               ((res/Err e) (res/Err e))
+               ((res/Ok rows) (mvc-cli-route-tables (cdr xs) (mvc-cli-drop-name name tables nil) targets rows))))))
+        (t (mvc-cli-route-tables (cdr xs) tables targets acc))))))
+
+;; Report discovery failure without asking subprocess execution to resolve a bare name again.
+(def- mvc-cli-compiler ((tool Toolchain) (flags args)) -> (tuple i64 str str) !exec
+  (if (equal (toolchain-alien tool) "")
+    (vec 127 "" "alien-mvc: cannot find alien; set ALIEN_MVC_ALIEN or install alien on PATH")
+    (sh/exec-cmd (append (list (toolchain-alien tool) "--lib-dir" (toolchain-lib tool)) flags) "")))
+
+(def- mvc-cli-output ((r (tuple i64 str str))) -> i64 !io
+  (if (not (equal (at r 1) "")) (print (at r 1)) nil)
+  (if (not (equal (at r 2) "")) (print-err (at r 2)) nil)
+  (at r 0))
+
+(def- mvc-cli-routes-temp ((tool Toolchain) (path str) (decls forms) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((out (sh/path-join dir "expanded.aln"))
+         (expanded (mvc-cli-compiler tool (list "--expand-macros" "--file" path "--out" out))))
+    (if (not (fx= (at expanded 0) 0)) (mvc-cli-output expanded)
+      (let (((parsed (res/Result forms str)) (res/parse-lisp-result (read-file out))))
+        (match parsed
+          ((res/Err e) (mvc-cli-error (cat "cannot parse expanded routes: " e)))
+          ((res/Ok xs)
+           (match (mvc-cli-route-tables xs (mvc-cli-table-names decls nil) (mvc-cli-targets decls (map)) nil)
+             ((res/Err e) (mvc-cli-error e))
+             ((res/Ok rows)
+              (print (cat "METHOD\tPATH\tCONTROLLER#ACTION\tAUTH\tFORMAT\tHELPER\n" (s/join-nonempty rows "\n"))) 0))))))))
+
+(def- mvc-cli-routes ((tool Toolchain) (path str) (xs forms)) -> i64 (!io !fs-ro !exec !try)
+  (let ((decls (mvc-cli-route-forms xs nil)))
+    (if (null decls) (mvc-cli-error "no defroutes declarations found")
+      (sh/with-temp-dir "alien-mvc-routes" (lambda ((dir str)) -> i64 (mvc-cli-routes-temp tool path decls dir))))))
+
+;; Serve read-only starter previews. Apps that need session or DB wiring supply their own entrypoint.
+(def- mvc-cli-preview ((port str)) -> str
+  (cat "\n(import exp.web.server :as mvc_preview)\n"
+       "(def- mvc-preview-response ((req w/WebReq) (env w/ReqEnv)) -> w/WebResp\n"
+       "  (cond ((not (equal (w/webreq-path req) (mvc-dev-path))) (w/resp-text 404 \"Not found\"))\n"
+       "        ((or (equal (w/webreq-method req) \"GET\") (equal (w/webreq-method req) \"HEAD\")) (mvc-dev-home))\n"
+       "        (t (w/resp-with-header (w/resp-text 405 \"Method not allowed\") \"Allow\" \"GET, HEAD\"))))\n"
+       "(def xa-cli-main () -> i64 (!io !actors !fs-ro)\n"
+       "  (match (mvc_preview/web-server-start " port " mvc-preview-response)\n"
+       "    ((res/Err e) (print-err e) 1)\n"
+       "    ((res/Ok server) (print (cat \"Listening on port \" (str (mvc_preview/web-server-port server)) \" \" (mvc-dev-path)))\n"
+       "      (recv-match ('stop 0)))))\n"))
+
+(def- mvc-cli-forward ((child i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line child)))
+    (if (null line) (proc-wait child) (progn (print line) (mvc-cli-forward child)))))
+
+;; Build once, then run from the source directory with an absolute executable path.
+(def- mvc-cli-run-app ((tool Toolchain) (path str) (src str) (command str) (port str) (preview bool) (dir str))
+    -> i64 (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/abs-path (sh/path-join dir "app"))) (project-dir (sh/dirname path))
+         (input (if preview
+                  (let ((stage (sh/path-join dir "preview.aln"))) (write-file stage (cat src (mvc-cli-preview port))) stage)
+                  path))
+         (built (mvc-cli-compiler tool (list "--acr" "--strict-types" "-O2" "--file" input "--bin" bin))))
+    (cond
+      ((not (fx= (at built 0) 0)) (mvc-cli-output built))
+      ((equal command "dev")
+       ;; Mirror exp.sh's hardened chdir trampoline while streaming the app's output.
+       (let* ((head (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
+                          "unset -f cd 2>/dev/null; CDPATH= cd -- \"$1\" || exit 1; shift; case \"$1\" in -*) _c=\"$1\"; shift; exec \"./$_c\" \"$@\";; *) exec \"$@\";; esac"
+                          "alien-mvc" project-dir bin))
+              (child (proc-spawn (if preview head (append head (list "--" "--port" port))))))
+         (proc-write child nil)
+         (mvc-cli-forward child)))
+      (t (mvc-cli-output (sh/exec-in-dir project-dir nil (list bin "--" command) ""))))))
+
+(def- mvc-cli-app-action ((tool Toolchain) (command str) (path str) (src str) (xs forms) (port str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((custom (mvc-cli-def-p xs "xa-cli-main")) (dev (equal command "dev"))
+         (preview (and dev (not custom) (mvc-cli-def-p xs "mvc-dev-home") (mvc-cli-def-p xs "mvc-dev-path"))))
+    (cond
+      ((equal command "routes") (mvc-cli-routes tool path xs))
+      ((or custom preview)
+       (sh/with-temp-dir "alien-mvc-app"
+         (lambda ((dir str)) -> i64 (mvc-cli-run-app tool path src command port preview dir))))
+      ((and (not dev) (mvc-cli-def-p xs "mvc-no-database"))
+       (let ((r (mvc-cli-compiler tool (list "--caps" "none" "--strict-types" "-O2" "--file" path "--run" "mvc-no-database"))))
+         (cond
+           ((not (fx= (at r 0) 0)) (mvc-cli-output r))
+           ((null (member "t" (s/split-lines (at r 1)))) (mvc-cli-error "mvc-no-database must return t"))
+           (t (print "No database or migrations configured.") 0))))
+      (t (mvc-cli-error (cat command " requires an app-owned xa-cli-main (see --help)"))))))
+
+(def- mvc-cli-file-command ((command str) (in CliInput)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((opts (cliinput-opts in)) (file (get-or opts "--file" ""))
+         (port (mvc-cli-number (get-or opts "--port" "8080") 65535)) (path (sh/abs-path file)))
+    (cond
+      ((or (not (null (cliinput-positionals in))) (equal file "") (not (s/ends-with file ".aln")))
+       (mvc-cli-error (cat "expected " command " --file <app.aln>")))
+      ((fx< port 1) (mvc-cli-error "--port must be an integer in 1..65535"))
+      ((not (sh/file-p path)) (mvc-cli-error (cat "not a regular file: " file)))
+      (t
+       (let* ((src (read-file path)) ((parsed (res/Result forms str)) (res/parse-lisp-result src)))
+         (match parsed
+           ((res/Err e) (mvc-cli-error (cat "cannot parse " file ": " e)))
+           ((res/Ok xs) (mvc-cli-app-action (mvc-cli-toolchain) command path src xs (str port)))))))))
+
+(def- mvc-cli-accept ((command str) (kind str) (xs args) (allowed args)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (mvc-cli-parse xs allowed nil (map))
+    ((res/Err e) (mvc-cli-error e))
+    ((res/Ok in)
+     (cond ((equal command "new") (mvc-cli-new in))
+           ((equal command "gen") (mvc-cli-gen kind in))
+           (t (mvc-cli-file-command command in))))))
+
+(def- mvc-cli-dispatch ((xs args)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((command (car xs)) (rest (cdr xs)))
+    (cond
+      ((equal command "new") (mvc-cli-accept command "" rest (list "--template" "--dir")))
+      ((equal command "gen")
+       (let ((kind (if (null rest) "" (car rest))))
+         (cond ((equal kind "migration") (mvc-cli-accept command kind (cdr rest) (list "--version")))
+               ((or (equal kind "mobile-schema") (equal kind "model") (equal kind "scaffold"))
+                (mvc-cli-accept command kind (cdr rest) (list "--table-id")))
+               (t (mvc-cli-error "expected gen scaffold|model|migration|mobile-schema (see --help)")))))
+      ((equal command "dev") (mvc-cli-accept command "" rest (list "--file" "--port")))
+      ((or (equal command "routes") (equal command "db:status") (equal command "db:migrate"))
+       (mvc-cli-accept command "" rest (list "--file")))
+      (t (mvc-cli-error (cat "unknown command: " command " (see --help)"))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (cdr (sys-argv))) (xs (if (and (not (null argv)) (equal (car argv) "--")) (cdr argv) argv)))
+    (if (or (null xs) (equal (car xs) "help") (not (null (member "--help" xs))) (equal (car xs) "-h"))
+      (progn (print (mvc-cli-usage)) 0)
+      (let (((result (res/Result i64 str)) (res/from-try (xa-try (lambda () (mvc-cli-dispatch xs))))))
+        (match result ((res/Ok code) code) ((res/Err e) (mvc-cli-error e)))))))
