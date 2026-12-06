@@ -1157,7 +1157,7 @@
 (def- crypto-modules ()
   (list "crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct"
         "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem" "crypto_mldsa_ntt" "crypto_mldsa"
-        "crypto_slhdsa" "crypto_hpke" "webauth_jwks"))
+        "crypto_slhdsa" "crypto_hpke" "crypto_scram" "webauth_jwks"))
 
 ;; Compiles each named pure lib/exp/ crypto module standalone at -O2 with --caps none --strict-types.
 (def- run-crypto-compiles (repo-dir alien tmp-dir mods tally) (!io !exec)
