@@ -201,9 +201,23 @@
 ;; Rejects a written annotation whose refinement binder is a type parameter of its scope with the compiler's own
 ;; diagnostic for the type application it spells.
 (def xae-t12-chk-binder-tp (texpr smap tpset)
-  (if (xae-t12-binder-tp-p texpr smap tpset)
-    (xae-raise (cat "Type error: Type " (string-downcase (str (car texpr))) " expects 0 type arguments, got "
-                    (str (xae-proper-list-len-loop (cdr texpr) 0))))
+  (if (xae-t12-binder-tp-p texpr smap tpset) (xae-t12-raise-tapp texpr smap) t))
+
+;; Raises the compiler's arity diagnostic for a refinement-shaped `(Base b pred ...)` read as the type application of
+;; its 0-arity base, which names a type alias (`Type alias pos ...`) or any other type (`Type i64 ...`).
+(def xae-t12-raise-tapp (texpr smap)
+  (let ((b (string-downcase (str (car texpr)))))
+    (xae-raise (cat "Type error: Type " (if (null (xae-lookup-alias b smap)) "" "alias ") b " expects 0 type arguments, got "
+                    (str (xae-proper-list-len-loop (cdr texpr) 0))))))
+
+;; `xae-t12-chk-binder-tp` for an annotation validated under `tpset`, which for a non-generic definition is the implicit
+;; scope of every generic struct and ADT parameter (`__all_tparams`): such a name is no type parameter of the
+;; definition, so the compiler reads `(i64 E (> E 0))` there as a refinement. The exact per-declaration scopes are
+;; checked over the whole program by `xae-t12-sc-walk`.
+(def xae-t12-chk-binder-tp-own (texpr smap tpset)
+  (if (and (xae-t12-binder-tp-p texpr smap tpset)
+           (not (has (get-or smap '__all_tparams (map)) (string-downcase (str (cadr texpr))))))
+    (xae-t12-chk-binder-tp texpr smap tpset)
     t))
 
 ;; Substitutes a refinement binder throughout a predicate expression, leaving quoted and vector-literal data untouched.
@@ -1103,7 +1117,9 @@
 
 ;; Collects the operands of the depth-0 holes of the templates on a `(template . depth)` worklist with the nesting depth
 ;; `xae-eval-qq` tracks: a nested backquote deepens a template, a hole at a positive depth only shallows it, and each
-;; element of a vector literal is a template of its own. Mirrors the compiler's `xa-chk-push-qq-unq-raw`.
+;; element of a vector literal is a template of its own, whether the reader gave it as a vector (`` `#(a ,y) ``, how
+;; alien-eval reads `#(...)`) or as an `__xa_vec_lit` list. Mirrors the compiler's `xa-chk-push-qq-unq-raw`: dropping a
+;; vector's holes let a free `y`, a captured `even-p` and a self-naming alias through every static check.
 (def xae-t12-qq-holes (stk acc)
   (if (not (pairp stk))
     acc
@@ -1113,6 +1129,7 @@
            (hs (if (and (pairp e) (symbolp (car e)) (not (null (car e)))) (string-downcase (str (car e))) ""))
            (one (and (pairp e) (pairp (cdr e)) (null (cddr e)))))
       (cond
+        ((vecp e) (xae-t12-qq-holes (xae-t12-qq-push-vec e (fx- (len e) 1) d rem) acc))
         ((not (pairp e)) (xae-t12-qq-holes rem acc))
         ((equal hs "__xa_vec_lit") (xae-t12-qq-holes (xae-t12-qq-push-elems (cdr e) d rem) acc))
         ((and one (or (equal hs "unquote") (equal hs "unquote-splicing")))
@@ -1121,6 +1138,10 @@
            (xae-t12-qq-holes (cons (cons (cadr e) (fx- d 1)) rem) acc)))
         ((and one (equal hs "quasiquote")) (xae-t12-qq-holes (cons (cons (cadr e) (fx+ d 1)) rem) acc))
         (t (xae-t12-qq-holes (cons (cons (car e) d) (cons (cons (cdr e) d) rem)) acc))))))
+
+;; Pushes every element of a vector template, from index `i` down, onto a `(template . depth)` worklist.
+(def xae-t12-qq-push-vec (v (i i64) (d i64) stk)
+  (if (fx< i 0) stk (xae-t12-qq-push-vec v (fx- i 1) d (cons (cons (at v i) d) stk))))
 
 ;; Pushes every element of a vector literal's element list onto a `(template . depth)` worklist, a dotted tail as one
 ;; more element.
@@ -1336,7 +1357,8 @@
 ;; inside the predicate and a call head (a function name) may appear.  A refined alias is expanded at every
 ;; use site, so a free name would silently capture whatever the use site happens to bind under that name
 ;; (`(type EqY (i64 p (= p y)))` used on `(def f ((x EqY) (y i64)) ...)` would read the caller's `y`). Returns the
-;; map `hs` extended with every free call head; a nil `ctx` only collects heads. Mirrors `xa-ref-fv-scan`.
+;; map `hs` extended with every free call head; a nil `ctx` only collects heads, and a `t` `ctx` every free value name
+;; too (`xae-t12-free-refs`). Mirrors `xa-ref-fv-scan`.
 (def xae-t12-fv-scan (stk bsym ctx hs smap (n i64))
   (cond
     ((not (pairp stk)) hs)
@@ -1348,14 +1370,15 @@
             (rem (cdr stk)))
        (cond
          ((xae-t12-fv-literal-sym-p e) (xae-t12-fv-scan rem bsym ctx hs smap (fx+ n 1)))
+         ((and (symbolp e) (or (null ctx) (equal (string-downcase (str e)) (string-downcase (str bsym)))
+                               (has sc (string-downcase (str e)))))
+          (xae-t12-fv-scan rem bsym ctx hs smap (fx+ n 1)))
+         ((and (symbolp e) (eq ctx t)) (xae-t12-fv-scan rem bsym ctx (put hs (string-downcase (str e)) t) smap (fx+ n 1)))
          ((symbolp e)
-          (if (or (null ctx) (equal (string-downcase (str e)) (string-downcase (str bsym)))
-                  (has sc (string-downcase (str e))))
-            (xae-t12-fv-scan rem bsym ctx hs smap (fx+ n 1))
-            (xae-raise
-              (cat "Type error: refinement predicate in " (cat ctx
-                (cat " references free variable " (cat (str e)
-                  (cat "; only the binder " (cat (str bsym) " and function names may appear")))))))))
+          (xae-raise
+            (cat "Type error: refinement predicate in " (cat ctx
+              (cat " references free variable " (cat (str e)
+                (cat "; only the binder " (cat (str bsym) " and function names may appear"))))))))
          ((not (pairp e)) (xae-t12-fv-scan rem bsym ctx hs smap (fx+ n 1)))
          ((not (xae-proper-list-p e)) (xae-t12-fv-scan rem bsym ctx hs smap (fx+ n 1)))
          ((not (symbolp (car e))) (xae-t12-fv-scan (xae-t12-fv-push-body e sc rem) bsym ctx hs smap (fx+ n 1)))
@@ -1404,7 +1427,8 @@
 (def xae-t12-names-alias (e rtab (bnd str))
   (xae-t12-names-alias-loop (list e) rtab bnd))
 
-;; Worklist half of `xae-t12-names-alias`, visiting each cell's head and tail as the compiler's scan does.
+;; Worklist half of `xae-t12-names-alias` over element forms only, as the compiler's scan: every element of a node is
+;; pushed on its own and a list tail never is, so `(list quasiquote (lambda ((z Even)) z))` cannot pass for a template.
 (def xae-t12-names-alias-loop (stk rtab (bnd str))
   (if (not (pairp stk))
     nil
@@ -1417,7 +1441,7 @@
         ((not (pairp e)) (xae-t12-names-alias-loop (cdr stk) rtab bnd))
         ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xae-t12-names-alias-loop (cdr stk) rtab bnd))
         ((equal hs "quasiquote") (xae-t12-names-alias-loop (append (xae-t12-qq-code e) (cdr stk)) rtab bnd))
-        (t (xae-t12-names-alias-loop (cons (car e) (cons (cdr e) (cdr stk))) rtab bnd))))))
+        (t (xae-t12-names-alias-loop (xae-t12-push-elems e (cdr stk)) rtab bnd))))))
 
 ;; Collects the lowercase name of every refined `(type Name (Base b pred ...))` alias in a program, so the
 ;; self-reference check knows which names re-enter a refinement.
@@ -1466,19 +1490,53 @@
     hs
     (xae-t12-hy-heads (cdr ps) smap (xae-t12-fv-scan (list (cons (car ps) (map))) nil nil hs smap 0))))
 
+;; Free names of a predicate list: every function it calls and every value name it reads without binding it itself, a
+;; function passed by value (`(funcall even-p y)`) included. Mirrors the compiler's `xa-ref-free-refs`.
+(def xae-t12-free-refs (ps smap hs)
+  (if (not (pairp ps))
+    hs
+    (xae-t12-free-refs (cdr ps) smap (xae-t12-fv-scan (list (cons (car ps) (map))) nil t hs smap 0))))
+
 ;; Alias-contributed predicates of a binder or return annotation over `to`, one `(let ((b to)) p ...)` per chain level
-;; (`xae-t12-lvl-lets`): those of a refined alias name, of the refined alias base of an inline spec, or (`ret`) of the
-;; alias heading a two-element `(Alias pred)` return. A type parameter of `tpset` and any other annotation contribute
-;; nothing, and an inline predicate belongs to its own use site. Scanning each level under its own binder, never the
-;; renamed predicates, keeps `(p 1)` from reading as a call of `to`. Mirrors `xa-ref-alias-part`.
+;; (`xae-t12-lvl-lets`): those of a refined alias name, of the refined alias base of an inline spec, of the inner type of
+;; a nullable `(? T)`, or (`ret`) of the type heading a two-element `(T pred)` return. A type parameter of `tpset` and any
+;; other annotation contribute nothing, and an inline predicate belongs to its own use site. Scanning each level under
+;; its own binder, never the renamed predicates, keeps `(p 1)` from reading as a call of `to`. Mirrors
+;; `xa-ref-alias-part`.
 (def xae-t12-alias-part (rawt smap tpset to (ret bool))
-  (let ((r (cond
-             ((and (symbolp rawt) (not (null rawt))) (xae-t12-refine-of rawt smap tpset))
-             ((not (and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt))))) nil)
-             ((or (xae-t12-refine-p rawt smap tpset) (and ret (fx= (xae-proper-list-len-loop rawt 0) 2)))
-              (xae-t12-refine-of (car rawt) smap tpset))
-             (t nil))))
-    (if (null r) nil (xae-t12-lvl-lets (cdr r) (car r) to nil nil))))
+  (cond
+    ((xae-t12-opt-type-p rawt) (xae-t12-alias-part (cadr rawt) smap tpset to nil))
+    ((and ret (pairp rawt) (fx= (xae-proper-list-len-loop rawt 0) 2)) (xae-t12-alias-part (car rawt) smap tpset to nil))
+    (t
+     (let ((r (cond
+                ((and (symbolp rawt) (not (null rawt))) (xae-t12-refine-of rawt smap tpset))
+                ((and (pairp rawt) (xae-t12-refine-p rawt smap tpset)) (xae-t12-refine-of (car rawt) smap tpset))
+                (t nil))))
+       (if (null r) nil (xae-t12-lvl-lets (cdr r) (car r) to nil nil))))))
+
+;; True for a nullable `(? T)` type annotation.
+(def xae-t12-opt-type-p (texpr) -> bool
+  (and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr))) (equal (string-downcase (str (car texpr))) "?")
+       (pairp (cdr texpr)) (null (cddr texpr))))
+
+;; True for a multi-value `(values T0 T1 ...)` return annotation.
+(def xae-t12-values-type-p (texpr) -> bool
+  (and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr)))
+       (equal (string-downcase (str (car texpr))) "values") (pairp (cdr texpr))))
+
+;; Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
+;; multi-value `(values T0 T1 ...)` return, slot `k` checked over `result` / `__xa_cr<k>` (`xae-t12-values-ret-preds`).
+(def xae-t12-hy-chk-ret (rawret locals smap tpset (ctx str))
+  (if (xae-t12-values-type-p rawret)
+    (xae-t12-hy-chk-binders (xae-t12-slot-specs (cdr rawret) 0 nil) locals smap tpset ctx)
+    (xae-t12-hy-chk (xae-t12-alias-part rawret smap tpset 'result t) locals smap ctx)))
+
+;; The slots of a `(values T0 T1 ...)` return as `(name T)` specs over the names their `ensures` binds.
+(def xae-t12-slot-specs (slots (idx i64) acc)
+  (if (not (pairp slots))
+    (reverse acc)
+    (xae-t12-slot-specs (cdr slots) (fx+ idx 1)
+      (cons (list (if (fx= idx 0) 'result (sym (cat "__xa_cr" (str idx)))) (car slots)) acc))))
 
 ;; First key of `ks` that the local set binds, or nil.
 (def xae-t12-hy-first-hit (ks locals)
@@ -1525,7 +1583,7 @@
         (xae-t12-hy-chk-binders ps locals smap tpset ctx)
         (if (and (pairp after) (symbolp (car after)) (not (null (car after)))
                  (equal (string-downcase (str (car after))) "->") (pairp (cdr after)))
-          (xae-t12-hy-chk (xae-t12-alias-part (cadr after) smap tpset 'result t) (put locals "result" t) smap ctx)
+          (xae-t12-hy-chk-ret (cadr after) (put locals "result" t) smap tpset ctx)
           t)))))
 
 ;; Adds the lowercase name of each bare `a` or constrained `(a Ord ...)` entry of a header parameter list to `tps`,
@@ -1602,7 +1660,7 @@
             (ctx (cat "method " (string-downcase (str (car m))))))
        (progn
          (xae-t12-hy-chk-binders (cadr m) locals smap ctps ctx)
-         (xae-t12-hy-chk (xae-t12-alias-part (nth 3 m) smap ctps 'result t) (put locals "result" t) smap ctx)
+         (xae-t12-hy-chk-ret (nth 3 m) (put locals "result" t) smap ctps ctx)
          (xae-t12-hy-trait (cdr ms) smap ctps))))
     (t (xae-t12-hy-trait (cdr ms) smap ctps))))
 
@@ -1630,18 +1688,318 @@
           t)
         (xae-t12-hy-program (cdr forms) smap ctps)))))
 
+;;; ---- declaration-scope audits over every node (mirrors the compiler's `xa-ref-hy-walk` and `xa-ref-spec-kind`) ----
+
+;; Rejects a written type annotation the compiler reads as an ill-formed type application of a refinement's 0-arity base
+;; (`xa-ref-spec-kind`), with its arity diagnostic: a refinement spec `(Base b pred ...)` whose binder `b` is a type
+;; parameter of its scope `tps`, and a spec written anywhere but where the desugaring reads one, so inside a `list` /
+;; `fn` / `map` / `or` / generic-struct argument, a `lambda` return's `values` slot or an alias body's `(? T)`, where
+;; alien-eval accepted it and dropped the predicate. `mode` names where the annotation sits (`xae-t12-tp-chk-loop`). A
+;; refinement's own predicates are code, not types.
+(def xae-t12-tp-chk-type (texpr smap tps (mode i64))
+  (xae-t12-tp-chk-loop (list (cons texpr mode)) smap tps))
+
+;; Worklist half of `xae-t12-tp-chk-type` over `(node . mode)` items. Mode 0 is a nested type position, which holds no
+;; refinement; 1 is a parameter, field or typed binder, a refinement through any `(? T)`; 2 is a definition's return,
+;; which adds each `(values ...)` slot and the head of a two-element `(T pred)` return (split as `xae-split-ret-refinement-tp`
+;; splits it; a two-element type such as `(list T)` stays a type); 3 is a `lambda` return, which adds only that head; 4
+;; is an alias body, a refinement only as it stands. A Wave-T15 record in any of the modes 1 to 4 makes each field type a
+;; mode-1 position (`xae-t12-rec-push`), as the compiler's record desugaring reads it; read as nested type positions,
+;; every refined record field failed "Type i64 expects 0 type arguments".
+(def xae-t12-tp-chk-loop (stk smap tps)
+  (if (not (pairp stk))
+    t
+    (let* ((x (car (car stk)))
+           (m (cdr (car stk)))
+           (rem (cdr stk)))
+      (cond
+        ((not (pairp x)) (xae-t12-tp-chk-loop rem smap tps))
+        ((and (fx>= m 1) (fx<= m 3) (xae-t12-opt-type-p x)) (xae-t12-tp-chk-loop (cons (cons (cadr x) 1) rem) smap tps))
+        ((and (fx>= m 1) (xae-t15-record-form-p x)) (xae-t12-tp-chk-loop (xae-t12-rec-push (cdr x) rem) smap tps))
+        ((and (fx= m 2) (xae-t12-values-type-p x)) (xae-t12-tp-chk-loop (xae-t12-tp-push (cdr x) 1 rem) smap tps))
+        ((and (or (fx= m 2) (fx= m 3)) (fx= (xae-proper-list-len-loop x 0) 2) (xae-proper-list-p x)
+              (not (null (cdr (xae-split-ret-refinement-tp x smap tps)))))
+         (xae-t12-tp-chk-loop (cons (cons (car x) 1) rem) smap tps))
+        ((and (fx= m 0) (xae-t12-refine-p x smap tps)) (xae-t12-raise-tapp x smap))
+        ((xae-t12-binder-tp-p x smap tps) (xae-t12-raise-tapp x smap))
+        ((or (xae-t12-refine-p x smap tps)
+             (and (symbolp (car x)) (not (null (car x))) (equal (string-downcase (str (car x))) "quote")))
+         (xae-t12-tp-chk-loop rem smap tps))
+        (t (xae-t12-tp-chk-loop (xae-t12-tp-push x 0 rem) smap tps))))))
+
+;; Pushes every element of a (possibly dotted) list onto the `(node . mode)` worklist under `mode`.
+(def xae-t12-tp-push (xs (mode i64) stk)
+  (cond
+    ((pairp xs) (xae-t12-tp-push (cdr xs) mode (cons (cons (car xs) mode) stk)))
+    ((null xs) stk)
+    (t (cons (cons xs mode) stk))))
+
+;; Pushes the type of every `(:k T)` / `(:k :opt T)` field of a record's items onto the `(node . mode)` worklist as a
+;; mode-1 position; an `&open` row and any malformed item push nothing (the record validator reports those).
+(def xae-t12-rec-push (items stk)
+  (cond
+    ((not (pairp items)) stk)
+    ((and (pairp (car items)) (xae-proper-list-p (car items)) (fx= (xae-proper-list-len-loop (car items) 0) 2))
+     (xae-t12-rec-push (cdr items) (cons (cons (cadr (car items)) 1) stk)))
+    ((and (pairp (car items)) (xae-proper-list-p (car items)) (fx= (xae-proper-list-len-loop (car items) 0) 3))
+     (xae-t12-rec-push (cdr items) (cons (cons (nth 2 (car items)) 1) stk)))
+    (t (xae-t12-rec-push (cdr items) stk))))
+
+;; The list after the first `k` elements of `x`, or nil when `x` is shorter or dotted before that point.
+(def xae-t12-tail ((k i64) x)
+  (cond
+    ((fx= k 0) x)
+    ((pairp x) (xae-t12-tail (fx- k 1) (cdr x)))
+    (t nil)))
+
+;; Element `k` of `x`, or nil past its end.
+(def xae-t12-nth-or ((k i64) x)
+  (let ((tl (xae-t12-tail k x))) (if (pairp tl) (car tl) nil)))
+
+;; True for a `def` / `def-` / `defun` / `defun-local` head name.
+(def xae-t12-def-hs-p ((hs str)) -> bool
+  (or (equal hs "def") (equal hs "def-") (equal hs "defun") (equal hs "defun-local")))
+
+;; True when a definition or `lambda` tail starts with a `-> RetType` annotation.
+(def xae-t12-arrow-p (rest) -> bool
+  (and (pairp rest) (symbolp (car rest)) (not (null (car rest))) (equal (string-downcase (str (car rest))) "->")
+       (pairp (cdr rest))))
+
+;; Type parameters a node opens for everything inside it, added to `tps`: a generic definition, `trait`, generic
+;; `struct` / `defstruct` / `data` or `type` header, and a parameterized `impl`. Mirrors `xa-ref-scope-tps`.
+(def xae-t12-sc-tps (x (hs str) tps)
+  (cond
+    ((and (or (xae-t12-def-hs-p hs) (equal hs "trait") (equal hs "struct") (equal hs "defstruct") (equal hs "data")
+              (equal hs "type"))
+          (pairp (cdr x)) (pairp (cadr x)))
+     (xae-t12-hdr-tps (cdr (cadr x)) tps))
+    ((equal hs "impl") (map-merge tps (xae-t12-ctr-tps x hs)))
+    (t tps)))
+
+;; The walker scope `env` with the names a binder or parameter list introduces added to its value binders.
+(def xae-t12-sc-env-add (bs env)
+  (cons (xae-t12-fv-add-names bs (car env)) (cdr env)))
+
+;; Pushes every element of a (possibly dotted) form list under one scope; an atom tail holds no form.
+(def xae-t12-sc-push-list (xs env stk)
+  (if (pairp xs) (xae-t12-sc-push-list (cdr xs) env (cons (cons (car xs) env) stk)) stk))
+
+;; Explicit-stack walk of an expanded program over `(node . (locals . tps))` items, `locals` the value binders and `tps`
+;; the generic type parameters in scope at the node: every written type annotation is checked for a refinement binder
+;; naming a type parameter of its scope (`xae-t12-tp-chk-type`), and every refined typed `let` / `let*` / `par-let` /
+;; `bind` / `mv-let` binder for the use-site hygiene of the check `xae-t12-check-typed-binder` runs. Quoted data and
+;; vector literals hold no code, and a `quasiquote` only its holes. Mirrors the compiler's `xa-ref-hy-walk`.
+(def xae-t12-sc-walk (stk smap)
+  (cond
+    ((not (pairp stk)) t)
+    ((not (pairp (car (car stk)))) (xae-t12-sc-walk (cdr stk) smap))
+    (t
+     (let* ((x (car (car stk)))
+            (hs (if (and (symbolp (car x)) (not (null (car x)))) (string-downcase (str (car x))) ""))
+            (env (cons (car (cdr (car stk))) (xae-t12-sc-tps x hs (cdr (cdr (car stk)))))))
+       (cond
+         ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xae-t12-sc-walk (cdr stk) smap))
+         ((equal hs "quasiquote") (xae-t12-sc-walk (xae-t12-sc-push-list (xae-t12-qq-code x) env (cdr stk)) smap))
+         (t (progn
+              (xae-t12-sc-chk-node x hs env smap)
+              (xae-t12-sc-walk (xae-t12-sc-push x hs env (cdr stk) smap) smap))))))))
+
+;; Pushes the sub-forms of one node with the scope each sees, as the compiler's `xa-ref-hy-push` does: `let` initializers
+;; outside and bodies inside the binders, `let*` initializers under the binders before them, `lambda` and definition
+;; bodies under their parameters (an `ensures` clause under `result` too), `bind` / `mv-let`, macro and `match` /
+;; `recv-match` bodies under their binders, `case` bodies (never their keys), a trait's required-method contracts
+;; under their parameters, and every other sub-form under the node's own scope.
+(def xae-t12-sc-push (x (hs str) env stk smap)
+  (cond
+    ((or (equal hs "let") (equal hs "par-let"))
+     (xae-t12-sc-push-inits (xae-t12-nth-or 1 x) env
+       (xae-t12-sc-push-list (xae-t12-tail 2 x) (xae-t12-sc-env-add (xae-t12-nth-or 1 x) env) stk)))
+    ((equal hs "let*") (xae-t12-sc-push-seq (xae-t12-nth-or 1 x) env (xae-t12-tail 2 x) stk))
+    ((equal hs "lambda") (xae-t12-sc-push-fn (xae-t12-nth-or 1 x) (xae-t12-tail 2 x) env stk))
+    ((xae-t12-def-hs-p hs) (xae-t12-sc-push-fn (xae-t12-nth-or 2 x) (xae-t12-tail 3 x) env stk))
+    ((equal hs "defmacro") (xae-t12-sc-push-list (cdr x) (xae-t12-sc-env-add (xae-t12-nth-or 2 x) env) stk))
+    ((or (equal hs "bind") (equal hs "mv-let"))
+     (cons (cons (xae-t12-nth-or 2 x) env)
+           (xae-t12-sc-push-list (xae-t12-tail 3 x) (xae-t12-sc-env-add (xae-t12-nth-or 1 x) env) stk)))
+    ((equal hs "match") (cons (cons (xae-t12-nth-or 1 x) env) (xae-t12-sc-push-cls (xae-t12-tail 2 x) env stk smap)))
+    ((equal hs "recv-match") (xae-t12-sc-push-cls (cdr x) env stk smap))
+    ((equal hs "case") (cons (cons (xae-t12-nth-or 1 x) env) (xae-t12-sc-push-case (xae-t12-tail 2 x) env stk)))
+    ((equal hs "trait") (xae-t12-sc-push-trait (xae-t12-tail 2 x) env stk))
+    ((or (equal hs "struct") (equal hs "defstruct") (equal hs "data") (equal hs "type")) stk)
+    (t (xae-t12-sc-push-list x env stk))))
+
+;; Pushes the initializers of a `let` / `par-let` binding list under the outer scope.
+(def xae-t12-sc-push-inits (bs env stk)
+  (cond
+    ((not (pairp bs)) stk)
+    ((pairp (car bs)) (xae-t12-sc-push-inits (cdr bs) env (xae-t12-sc-push-list (cdr (car bs)) env stk)))
+    (t (xae-t12-sc-push-inits (cdr bs) env stk))))
+
+;; Pushes each `let*` initializer under the binders before it, then the body under all of them.
+(def xae-t12-sc-push-seq (bs env body stk)
+  (if (not (pairp bs))
+    (xae-t12-sc-push-list body env stk)
+    (xae-t12-sc-push-seq (cdr bs) (xae-t12-sc-env-add (list (car bs)) env) body
+      (if (pairp (car bs)) (xae-t12-sc-push-list (cdr (car bs)) env stk) stk))))
+
+;; Pushes a `lambda` or definition body under its parameters `ps`, each leading `ensures` clause under `result` too;
+;; `rest` is everything after the parameter list, a `-> RetType` annotation included.
+(def xae-t12-sc-push-fn (ps rest env stk)
+  (xae-t12-sc-push-body (if (xae-t12-arrow-p rest) (cddr rest) rest) (xae-t12-sc-env-add ps env) stk))
+
+;; Pushes a body: each leading `requires` / `ensures` / `decreases` clause (never the last form) under `env`, an
+;; `ensures` one under `env` plus `result`, then the remaining forms under `env`.
+(def xae-t12-sc-push-body (body env stk)
+  (if (and (pairp body) (pairp (cdr body)) (pairp (car body)) (symbolp (car (car body))) (not (null (car (car body))))
+           (let ((h (string-downcase (str (car (car body))))))
+             (or (equal h "requires") (equal h "ensures") (equal h "decreases"))))
+    (xae-t12-sc-push-body (cdr body) env
+      (xae-t12-sc-push-list (cdr (car body))
+        (if (equal (string-downcase (str (car (car body)))) "ensures") (cons (put (car env) "result" t) (cdr env)) env)
+        stk))
+    (xae-t12-sc-push-list body env stk)))
+
+;; Pushes `match` / `recv-match` clauses: a guard and body under the variables the pattern binds, an `(:after ms)`
+;; timeout clause under the outer scope. The pattern itself is data.
+(def xae-t12-sc-push-cls (cls env stk smap)
+  (cond
+    ((not (pairp cls)) stk)
+    ((not (pairp (car cls))) (xae-t12-sc-push-cls (cdr cls) env stk smap))
+    ((xae-t12-recv-after-p (car (car cls)))
+     (xae-t12-sc-push-cls (cdr cls) env (xae-t12-sc-push-list (car cls) env stk) smap))
+    (t (xae-t12-sc-push-cls (cdr cls) env
+         (xae-t12-sc-push-list (cdr (car cls)) (cons (xae-t12-clause-binds (car (car cls)) smap (car env)) (cdr env)) stk)
+         smap))))
+
+;; Pushes the bodies of `case` clauses under the outer scope, skipping their datum keys.
+(def xae-t12-sc-push-case (cls env stk)
+  (cond
+    ((not (pairp cls)) stk)
+    ((pairp (car cls)) (xae-t12-sc-push-case (cdr cls) env (xae-t12-sc-push-list (cdr (car cls)) env stk)))
+    (t (xae-t12-sc-push-case (cdr cls) env stk))))
+
+;; Pushes a trait's members: a default `(def m ...)` as a node of its own and a required method's contract clauses under
+;; its parameters (`ensures` under `result` too), skipping a `:super <spec>` clause.
+(def xae-t12-sc-push-trait (ms env stk)
+  (cond
+    ((not (pairp ms)) stk)
+    ((and (symbolp (car ms)) (not (null (car ms))) (equal (string-downcase (str (car ms))) ":super"))
+     (xae-t12-sc-push-trait (xae-t12-tail 2 ms) env stk))
+    ((xae-t12-req-method-p (car ms))
+     (xae-t12-sc-push-trait (cdr ms) env
+       (xae-t12-sc-push-body (append (xae-t12-tail 4 (car ms)) (list t)) (xae-t12-sc-env-add (cadr (car ms)) env) stk)))
+    (t (xae-t12-sc-push-trait (cdr ms) env (cons (cons (car ms) env) stk)))))
+
+;; The declaration-scope checks one walked node owes: the types of its parameters, return, typed binders, fields, alias
+;; body or required-method signatures (`xae-t12-tp-chk-type`), and the hygiene of its refined typed binders.
+(def xae-t12-sc-chk-node (x (hs str) env smap)
+  (let ((tps (cdr env)))
+    (cond
+      ((equal hs "lambda") (xae-t12-sc-chk-sig (xae-t12-nth-or 1 x) (xae-t12-tail 2 x) smap tps 3))
+      ((xae-t12-def-hs-p hs) (xae-t12-sc-chk-sig (xae-t12-nth-or 2 x) (xae-t12-tail 3 x) smap tps 2))
+      ((or (equal hs "let") (equal hs "par-let")) (xae-t12-sc-chk-let (xae-t12-nth-or 1 x) hs (car env) smap tps))
+      ((equal hs "let*") (xae-t12-sc-chk-seq (xae-t12-nth-or 1 x) (car env) smap tps))
+      ((or (equal hs "bind") (equal hs "mv-let"))
+       (xae-t12-sc-chk-vars (xae-t12-nth-or 1 x) hs (xae-t12-fv-add-names (xae-t12-nth-or 1 x) (car env)) smap tps))
+      ((or (equal hs "struct") (equal hs "defstruct"))
+       (xae-t12-sc-chk-fields (xae-defstruct-raw-fields (xae-t12-tail 2 x) tps smap) smap tps))
+      ((equal hs "data") (xae-t12-sc-chk-variants (xae-t12-tail 2 x) smap tps))
+      ((and (equal hs "type") (fx= (xae-proper-list-len-loop x 0) 3)) (xae-t12-tp-chk-type (nth 2 x) smap tps 4))
+      ((equal hs "trait") (xae-t12-sc-chk-trait (xae-t12-tail 2 x) smap tps))
+      (t t))))
+
+;; Checks the parameter types and the `->` return type of one `lambda` (`rmode` 3) or definition (`rmode` 2) signature.
+(def xae-t12-sc-chk-sig (ps rest smap tps (rmode i64))
+  (progn
+    (xae-t12-sc-chk-fields ps smap tps)
+    (if (xae-t12-arrow-p rest) (xae-t12-tp-chk-type (cadr rest) smap tps rmode) t)))
+
+;; Checks the type of every `(name T ...)` parameter or field spec of a list.
+(def xae-t12-sc-chk-fields (fs smap tps)
+  (cond
+    ((not (pairp fs)) t)
+    ((and (pairp (car fs)) (pairp (cdr (car fs))))
+     (progn (xae-t12-tp-chk-type (cadr (car fs)) smap tps 1) (xae-t12-sc-chk-fields (cdr fs) smap tps)))
+    (t (xae-t12-sc-chk-fields (cdr fs) smap tps))))
+
+;; Checks the field types of every variant of a `data` declaration.
+(def xae-t12-sc-chk-variants (vs smap tps)
+  (cond
+    ((not (pairp vs)) t)
+    ((pairp (car vs)) (progn (xae-t12-sc-chk-fields (cdr (car vs)) smap tps) (xae-t12-sc-chk-variants (cdr vs) smap tps)))
+    (t (xae-t12-sc-chk-variants (cdr vs) smap tps))))
+
+;; Checks the parameter and return types of every required method of a trait body.
+(def xae-t12-sc-chk-trait (ms smap tps)
+  (cond
+    ((not (pairp ms)) t)
+    ((xae-t12-req-method-p (car ms))
+     (progn
+       (xae-t12-sc-chk-fields (cadr (car ms)) smap tps)
+       (xae-t12-tp-chk-type (nth 3 (car ms)) smap tps 2)
+       (xae-t12-sc-chk-trait (cdr ms) smap tps)))
+    (t (xae-t12-sc-chk-trait (cdr ms) smap tps))))
+
+;; True for a typed binder `(name T)` of a `let` binding or a `bind` / `mv-let` variable list.
+(def xae-t12-typed-var-p (v) -> bool
+  (and (pairp v) (symbolp (car v)) (not (null (car v))) (pairp (cdr v)) (null (cddr v))))
+
+;; Checks one typed binder `(name T)` of form `hs`: its type's scope, and its alias-contributed predicates against
+;; `locals`, the binders in scope where its contract check runs.
+(def xae-t12-sc-chk-bnd (v (hs str) locals smap tps)
+  (progn
+    (xae-t12-tp-chk-type (cadr v) smap tps 1)
+    (xae-t12-hy-chk (xae-t12-alias-part (cadr v) smap tps (car v) nil) locals smap
+      (cat hs " binder " (string-downcase (str (car v)))))))
+
+;; Checks a parallel `let` / `par-let`: each typed binding under the outer scope `locals` and the binder itself, the
+;; scope its check sees, never a sibling's.
+(def xae-t12-sc-chk-let (bs (hs str) locals smap tps)
+  (cond
+    ((not (pairp bs)) t)
+    ((and (pairp (car bs)) (xae-t12-typed-var-p (car (car bs))))
+     (progn
+       (xae-t12-sc-chk-bnd (car (car bs)) hs (put locals (string-downcase (str (car (car (car bs))))) t) smap tps)
+       (xae-t12-sc-chk-let (cdr bs) hs locals smap tps)))
+    (t (xae-t12-sc-chk-let (cdr bs) hs locals smap tps))))
+
+;; Checks a `let*`: each typed binding under the outer scope, every earlier binder and itself.
+(def xae-t12-sc-chk-seq (bs locals smap tps)
+  (if (not (pairp bs))
+    t
+    (let ((nl (xae-t12-fv-add-names (list (car bs)) locals)))
+      (progn
+        (if (and (pairp (car bs)) (xae-t12-typed-var-p (car (car bs))))
+          (xae-t12-sc-chk-bnd (car (car bs)) "let*" nl smap tps)
+          t)
+        (xae-t12-sc-chk-seq (cdr bs) nl smap tps)))))
+
+;; Checks a `bind` / `mv-let` variable list: every typed variable under `locals`, which binds all of them.
+(def xae-t12-sc-chk-vars (vs (hs str) locals smap tps)
+  (cond
+    ((not (pairp vs)) t)
+    ((xae-t12-typed-var-p (car vs))
+     (progn (xae-t12-sc-chk-bnd (car vs) hs locals smap tps) (xae-t12-sc-chk-vars (cdr vs) hs locals smap tps)))
+    (t (xae-t12-sc-chk-vars (cdr vs) hs locals smap tps))))
+
 ;;; ---- exported refined aliases (mirrors the compiler's `xa-ref-chk-exported`) ----
 
-;; First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil.
+;; First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil. A vector, the
+;; reader's `#(...)` (a quasiquote's vector template holes included), is searched element by element.
 (def xae-t12-priv-hit (stk privmap)
   (if (not (pairp stk))
     nil
     (let ((x (car stk)))
       (cond
         ((pairp x) (xae-t12-priv-hit (cons (car x) (cons (cdr x) (cdr stk))) privmap))
+        ((vecp x) (xae-t12-priv-hit (xae-t12-vec-onto x (fx- (len x) 1) (cdr stk)) privmap))
         ((and (symbolp x) (not (null x)) (not (null (xae-mod-priv-hit (string-downcase (str x)) privmap))))
          (xae-mod-priv-hit (string-downcase (str x)) privmap))
         (t (xae-t12-priv-hit (cdr stk) privmap))))))
+
+;; Pushes the elements of vector `v`, from index `i` down, onto a worklist.
+(def xae-t12-vec-onto (v (i i64) stk)
+  (if (fx< i 0) stk (xae-t12-vec-onto v (fx- i 1) (cons (at v i) stk))))
 
 ;; Rejects an exported refined alias whose expanded predicate reaches a name its module keeps private: the predicate
 ;; is expanded at every use site, and code outside the module may not name a non-exported symbol, so exporting `Even`
@@ -1709,5 +2067,6 @@
       (xae-t12-chk-aliases forms vmap (xae-t12-collect-ref-aliases forms smap (map)))
       (if (fx= (len privmap) 0) t (xae-t12-chk-exported forms smap privmap))
       (xae-t12-hy-program forms vmap (map))
+      (xae-t12-sc-walk (xae-t12-sc-push-list forms (cons (map) (map)) nil) vmap)
       (xae-t12-walk-list forms (map) (xae-t12-collect-noms forms (map) smap) smap
         (xae-t12-collect-fsigs forms (map))))))
