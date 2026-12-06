@@ -1,0 +1,110 @@
+;;; tests/acr/t_r48_acr_pfold_tree_spawn_args.aln -- ACR parity for pfold's reduction tree and spawn's argument list.
+;;; pfold's reduction tree depends only on n = (len xs): K = clamp(n / 32, 1, 4096) chunks [c*n/K, (c+1)*n/K), each folded
+;;; left from init, then the K chunk results folded left, and an error surfaces in that sequential order. ACR used
+;;; min(K, 4 * workers, 64) chunks, so a non-associative combiner's result changed with ALIEN_ACR_WORKERS. spawn must
+;;; reject an improper argument list with "spawn: expected proper list, got <type>", as stock and alien-eval do, instead
+;;; of returning a pid whose actor dies applying it.
+
+;; Abort with a diagnostic when ok is false.
+(def- assert-ok ((label str) ok)
+  (if ok t (error (cat "t_r48_acr_pfold_tree_spawn_args FAIL: " label))))
+
+;; Hides a value's static type so the runtime checks run.
+(def- hide ((x any)) -> any x)
+
+;; The list (lo lo+1 ... hi-1).
+(def- range-list ((lo i64) (hi i64) acc)
+  (if (fx>= lo hi) acc (range-list lo (fx- hi 1) (cons (fx- hi 1) acc))))
+
+;; Left fold with c of (f x) over xs[i..hi) of the boxed vector xs, from acc.
+(def- ref-chunk (f c acc xs (i i64) (hi i64)) !dyn
+  (if (fx>= i hi) acc (ref-chunk f c (funcall c acc (funcall f (at xs i))) xs (fx+ i 1) hi)))
+
+;; Folds chunk results k..nk-1 into total in the documented order (chunk k, then combine).
+(def- ref-chunks (f c e xs (n i64) (nk i64) (k i64) total) !dyn
+  (if (fx>= k nk)
+    total
+    (let ((r (ref-chunk f c e xs (fx/ (fx* k n) nk) (fx/ (fx* (fx+ k 1) n) nk))))
+      (ref-chunks f c e xs n nk (fx+ k 1) (if (fx= k 0) r (funcall c total r))))))
+
+;; pfold's documented tree over the boxed vector xs, computed sequentially.
+(def- ref-pfold (f c e xs) !dyn
+  (let* ((n (len xs))
+         (k0 (fxshr n 5))
+         (nk
+           (cond
+             ((fx< k0 1) 1)
+             ((fx> k0 4096) 4096)
+             (t k0))))
+    (if (fx= n 0) e (ref-chunks f c e xs n nk 0 nil))))
+
+;; Printed xa-try outcome of thunk, so float bits and error texts compare exactly.
+(def- outcome (thunk) (!try !dyn)
+  (format-sexp (xa-try thunk)))
+
+;; Compares, for every n of ns, the reference outcome with pfold's over a vector, a list and an i64-vec of 0..n-1.
+(def- check-loop (tag ns ref on-vec on-list on-ivec) (!try !dyn)
+  (if (null ns)
+    t
+    (let* ((n (car ns))
+           (want (funcall ref n)))
+      (assert-ok (cat tag " vec n=" (str n) " want " want) (equal (funcall on-vec n) want))
+      (assert-ok (cat tag " list n=" (str n) " want " want) (equal (funcall on-list n) want))
+      (assert-ok (cat tag " i64-vec n=" (str n) " want " want) (equal (funcall on-ivec n) want))
+      (check-loop tag (cdr ns) ref on-vec on-list on-ivec))))
+
+;; check-loop for the literal mapper f and combiner c, which pfold receives as statically pure lambdas.
+(defmacro check-pf (tag f c e ns)
+  `(check-loop ,tag ,ns
+     (lambda (n) (outcome (lambda () (ref-pfold ,f ,c ,e (apply vec (range-list 0 n nil))))))
+     (lambda (n) (outcome (lambda () (pfold ,f ,c ,e (apply vec (range-list 0 n nil))))))
+     (lambda (n) (outcome (lambda () (pfold ,f ,c ,e (range-list 0 n nil)))))
+     (lambda (n) (outcome (lambda () (pfold ,f ,c ,e (i64-vec-from-list (range-list 0 n nil))))))))
+
+;; Non-associative combiners (subtraction, a positional hash, float sums) and both error orders.
+(def- check-pfold () (!try !dyn)
+  (let ((ns (list 0 1 31 63 64 65 100 127 128 129 1000 2047 4096 5000 131072 131073 140000)))
+    (check-pf "sub" (lambda (x) x) (lambda (a b) (- a b)) 1000 ns)
+    (check-pf "hash" (lambda (x) x) (lambda (a b) (mod (+ (* a 1000003) b 1) 998244353)) 7 ns)
+    (check-pf "f64" (lambda (x) (f64/ 1.0 (f64 (+ x 1)))) (lambda (a b) (f64+ a b)) 0.0 (list 64 1000 5000 140000))
+    ;; A combine error in an early fold step beats every later error; among mapper errors the lowest chunk wins.
+    (check-pf "cmb" (lambda (x) x) (lambda (a b) (if (> a 100000) (error (cat "cmb" (str a))) (+ a b))) 0
+      (list 64 640 4000 70000))
+    (check-pf "map" (lambda (x) (if (>= x 3900) (error (cat "map" (str x))) (+ x 1)))
+      (lambda (a b) (if (> a 20000) (error (cat "cmb" (str a))) (+ a b))) 0 (list 4000))
+    (check-pf "map2" (lambda (x) (if (>= x 100) (error (cat "map" (str x))) (+ x 1)))
+      (lambda (a b) (if (> a 100000) (error (cat "cmb" (str a))) (+ a b))) 0 (list 640 4000))
+    (assert-ok "shape n=70"
+      (equal (format-sexp (pfold (lambda (x) x) (lambda (a b) (list a b)) 'e (range-list 0 70 nil)))
+             (format-sexp (ref-pfold (lambda (x) x) (lambda (a b) (list a b)) 'e (apply vec (range-list 0 70 nil))))))))
+
+;; Actor body: reports x back to the parent.
+(def- worker (parent x) !actors (send parent (list 'got x)))
+
+;; The error text of a spawn that must fail, or a diagnostic.
+(def- spawn-err (thunk) (!try !dyn)
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'err) (at r 1) (cat "returned " (format-sexp (at r 1))))))
+
+;; spawn rejects every improper argument list before creating the actor, like apply reports the improper tail.
+(def- check-spawn () (!actors !try !dyn)
+  (let ((pre "spawn: expected proper list, got "))
+    (assert-ok "spawn integer args" (equal (spawn-err (lambda () (spawn worker (hide 5)))) (cat pre "integer\n")))
+    (assert-ok "spawn vec args" (equal (spawn-err (lambda () (spawn worker (hide (vec (self) 1))))) (cat pre "vec\n")))
+    (assert-ok "spawn dotted args" (equal (spawn-err (lambda () (spawn worker (hide (cons (self) 2))))) (cat pre "integer\n")))
+    (assert-ok "spawn dotted string tail"
+      (equal (spawn-err (lambda () (spawn worker (hide (cons (self) (cons 1 "s")))))) (cat pre "string\n")))
+    (assert-ok "spawn string args" (equal (spawn-err (lambda () (spawn worker (hide "ab")))) (cat pre "string\n")))
+    (assert-ok "first-class spawn symbol args"
+      (equal (spawn-err (lambda () (funcall (hide spawn) worker (hide 'q)))) (cat pre "symbol\n")))
+    (spawn worker (list (self) 3))
+    (assert-ok "spawn proper args" (equal (recv) (list 'got 3)))
+    (apply spawn (list worker (list (self) 4)))
+    (assert-ok "apply spawn proper args" (equal (recv) (list 'got 4)))))
+
+;; Run the pfold tree and spawn argument checks and print the PASS marker.
+(def xa-cli-main () (!io !actors !try !dyn)
+  (check-pfold)
+  (check-spawn)
+  (print "PASS t_r48_acr_pfold_tree_spawn_args")
+  0)
