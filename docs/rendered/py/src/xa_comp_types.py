@@ -162,7 +162,7 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
             elif (pairp(args) and (tail(args) is None)):
                 name = xa_bi_name(hn)
                 isnot = al_equal(name, "not")
-                tgt = (xa_typ_scalar_pred_target(name) if (al_truthy(truth) and symbolp(head(args))) else None)
+                tgt = (xa_typ_scalar_pred_fact(name, truth) if symbolp(head(args)) else None)
                 if (not (al_truthy(isnot) or al_truthy(tgt))):
                     return xa_typ_f64_test_vars(rem, env, funs, mset, acc)
                 elif ((not al_truthy(xa_bi_alias_p(hn))) and
@@ -184,7 +184,7 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
 
 # Refined mono descriptor a local of current type `tp` takes once a scalar predicate proving `tgt` holds,
 # or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
-# `integerp` accept any numeric or gradual current type, and both keep the narrower side of the lattice.
+# `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 # A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
 # narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
 def xa_typ_pred_refine_one(tp, tgt):
@@ -201,7 +201,7 @@ def xa_typ_pred_refine_one(tp, tgt):
         else:
             return "f64"
     elif al_equal(tgt, "int"):
-        if al_equal(tp, 1):
+        if (al_equal(tp, 1) or al_equal(tp, "opt:i64")):
             return 1
         elif ((tp is None) or al_equal(tp, 0)):
             return "int"
@@ -212,7 +212,7 @@ def xa_typ_pred_refine_one(tp, tgt):
         else:
             return sym("dead")
     else:
-        if al_equal(tp, 1):
+        if (al_equal(tp, 1) or al_equal(tp, "opt:i64")):
             return 1
         elif ((tp is None) or al_equal(tp, 0)):
             return 1
@@ -231,7 +231,7 @@ def xa_typ_f64_refine(vars, env):
     else:
         vn = head(head(vars))
         tgt = tail(head(vars))
-        nt = xa_typ_pred_refine_one(xa_sb_get_val(vn, env), tgt)
+        nt = xa_typ_pred_refine_fact(xa_sb_get_val(vn, env), tgt)
         if al_eq(nt, sym("dead")):
             return None
         else:
@@ -331,41 +331,24 @@ def xa_typ_env_bind_params(params, ptypes, env):
     else:
         return xa_typ_env_bind_params(tail(params), tail(ptypes), xa_avl_put(str(head(params)), head(ptypes), env))
 
-# Refines dynamic locals without replacing type parameters or unresolved unification variables.
+# Refines dynamic locals through held-`f64p` facts as `xa-gtyp-f64p-kind` classifies them, returning nil only when
+# one makes the path unreachable; every other numeric fact is left to `xa-gtyp-narrow-pred-num`.
 def xa_gtyp_f64_refine(vars, env, subst):
     if (vars is None):
         return cons(True, env)
     else:
         vn = head(head(vars))
-        tgt = tail(head(vars))
-        tp = xa_gtyp_deref(xa_sb_get_val(vn, head(env)), subst)
-        if (not al_equal(tgt, "f64")):
-            return xa_gtyp_f64_refine(tail(vars), env, subst)
-        elif (pairp(tp) and al_equal(head(tp), "?")):
-            in_ = xa_gtyp_deref(nth(1, tp), subst)
-            if (pairp(in_) and al_equal(head(in_), "tp")):
-                return xa_gtyp_f64_refine(tail(vars), env, subst)
-            elif ((in_ is None) or
-                al_equal(in_, "f64") or
-                al_equal(in_, "float") or
-                (pairp(in_) and al_equal(head(in_), "uv"))):
-                return xa_gtyp_f64_refine(tail(vars), xa_gtyp_env_put(vn, "f64", env), subst)
-            else:
-                return None
-        elif pairp(tp):
-            if (al_equal(head(tp), "g") or
-                al_equal(head(tp), "fn") or
-                al_equal(head(tp), "h") or
-                al_equal(head(tp), "values")):
-                return None
-            else:
-                return xa_gtyp_f64_refine(tail(vars), env, subst)
-        elif ((tp is None) or
-            al_equal(tp, 0) or
-            al_truthy(xa_str_in(tp, "f64", "float", "any", "__err__", "num"))):
+        k = (
+            xa_gtyp_f64p_kind(xa_sb_get_val(vn, head(env)), subst)
+            if al_equal(tail(head(vars)), "f64")
+            else sym("keep")
+        )
+        if al_eq(k, sym("dead")):
+            return None
+        elif al_eq(k, sym("f64")):
             return xa_gtyp_f64_refine(tail(vars), xa_gtyp_env_put(vn, "f64", env), subst)
         else:
-            return None
+            return xa_gtyp_f64_refine(tail(vars), env, subst)
 
 # Tests whether a `match`-generated boxed or raw struct predicate is statically guaranteed true because `v` already holds non-nullable `struct:<name>`.
 def xa_gtyp_struct_match_always_true_p(test, env, state, subst):

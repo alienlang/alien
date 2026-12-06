@@ -696,18 +696,25 @@ function xaGtypOrFilterMay(bn, ms, acc) {
   } else {
     return xaGtypOrFilterMay(bn, tail(ms), (
       al_truthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(head(ms))))
-        ? cons(xaGtypOrRefineMem(bn, head(ms)), acc)
+        ? cons(xaGtypOrRefineMem(bn, head(ms), true), acc)
         : acc
     ));
   }
 }
 
-/** Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition). */
+/**
+ * Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition), refining a kept
+ * `num` member to the half a failed numeric predicate leaves.
+ */
 function xaGtypOrFilterKeep(bn, ms, acc) {
   if ((ms === null)) {
     return reverse(acc);
   } else {
-    return xaGtypOrFilterKeep(bn, tail(ms), (al_truthy(xaGtypPredKindMustP(bn, xaGtypMemberKind(head(ms)))) ? acc : cons(head(ms), acc)));
+    return xaGtypOrFilterKeep(bn, tail(ms), (
+      al_truthy(xaGtypPredKindMustP(bn, xaGtypMemberKind(head(ms))))
+        ? acc
+        : cons(xaGtypOrRefineMem(bn, head(ms), null), acc)
+    ));
   }
 }
 
@@ -725,7 +732,7 @@ function xaGtypNarrowOrPred(bn, ms, isopt, truth) {
     }
   } else {
     const sel = xaGtypOrFilterKeep(bn, ms, null);
-    if (al_equal(xaListLen(sel), xaListLen(ms))) {
+    if (al_equal(sel, ms)) {
       return null;
     } else if (((sel === null) && (isopt === null))) {
       return null;
@@ -1438,7 +1445,7 @@ function xaGtypNarrowEnvLoop(stk, env, state, dyn) {
               );
               const biRes = (
                 (al_truthy(xaGtypUnshadowedBiP(rhn, env, state)) || al_truthy(isStdPvecp))
-                  ? xaGtypNarrowPredType(bn, cur, truth)
+                  ? xaGtypNarrowPredNum(bn, cur, truth)
                   : null
               );
               if ((!(biRes === null))) {
