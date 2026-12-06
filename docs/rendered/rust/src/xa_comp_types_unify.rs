@@ -1277,7 +1277,7 @@ pub fn xa_gtyp_strip_vec_tp_ev(t0: Val, kstk: Val) -> Val {
         xa_gtyp_strip_vec_tp_ev(head(ts), cons(vec![5, None, tail(ts), expl], kstk))
     } else if al_truthy(&(xa_gtyp_or_p(t0))) {
         let ms = nth(1, t0);
-        xa_gtyp_strip_vec_tp_ev(head(ms), cons(vec![9, None, tail(ms)], kstk))
+        xa_gtyp_strip_vec_tp_ev(head(ms), cons(vec![9, None, tail(ms), xa_nth_safe(2, t0)], kstk))
     } else if (head(t0) == "?") {
         xa_gtyp_strip_vec_tp_ev(nth(1, t0), cons(vec![6, xa_nth_safe(2, t0)], kstk))
     } else if (head(t0) == "fn") {
@@ -1362,10 +1362,11 @@ pub fn xa_gtyp_strip_vec_tp_cont(val: Val, kstk: Val) -> Val {
         } else if (kind == 9) {
             let ndone = cons(val, nth(1, fr));
             let rest = nth(2, fr);
+            let inf = nth(3, fr);
             if rest.is_none() {
-                xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_or(reverse(ndone)), rem)
+                xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_or_k(reverse(ndone), inf), rem)
             } else {
-                xa_gtyp_strip_vec_tp_ev(head(rest), cons(vec![9, ndone, tail(rest)], rem))
+                xa_gtyp_strip_vec_tp_ev(head(rest), cons(vec![9, ndone, tail(rest), inf], rem))
             }
         } else if (kind == 10) {
             xa_gtyp_strip_vec_tp_cont(xa_gtyp_mk_vn_k(nth(1, fr), val, nth(2, fr), nth(3, fr)), rem)

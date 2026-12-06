@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 101 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -432,13 +432,28 @@ pub fn xae_t12_refine_of(texpr: Val, smap: Val, tpset: Val) -> Val {
     }
 }
 
-/// Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, or `result`.
+/// Refinement predicates of a type annotation rewritten onto a concrete name: a parameter, a field, `result`,
+/// or a nullable `(? T)` wrapper (enforced whenever the value is non-nil).
 pub fn xae_t12_preds_for(texpr: Val, smap: Val, tpset: Val, to: Val) -> Val {
-    let r = xae_t12_refine_of(texpr, smap, tpset);
-    if r.is_none() {
-        None
+    if (pairp(texpr) &&
+        symbolp(head(texpr)) &&
+        (!head(texpr).is_none()) &&
+        (string_downcase(head(texpr).to_string()) == "?") &&
+        pairp(tail(texpr)) &&
+        tail(tail(texpr)).is_none()) {
+        let inner = xae_t12_preds_for(head(tail(texpr)), smap, tpset, to);
+        if inner.is_none() {
+            None
+        } else {
+            vec![vec![sym("if"), vec![sym("null"), to], true, xae_t12_conj(inner)]]
+        }
     } else {
-        xae_t12_subst_preds(tail(r), head(r), to, None)
+        let r = xae_t12_refine_of(texpr, smap, tpset);
+        if r.is_none() {
+            None
+        } else {
+            xae_t12_subst_preds(tail(r), head(r), to, None)
+        }
     }
 }
 
@@ -453,17 +468,94 @@ pub fn xae_t12_conj(ps: Val) -> Val {
     }
 }
 
-/// Splits a refinement return annotation (`-> Port`, `-> (i64 r (>= r 0))`) into its base type and the
-/// conjunction of its predicates over `result`; nil when the annotation carries no refinement at all.
-pub fn xae_t12_ret_refine(rawret: Val, smap: Val, tpset: Val) -> Val {
-    let ps = xae_t12_preds_for(rawret, smap, tpset, sym("result"));
-    if ps.is_none() {
-        None
+/// Collects refinement predicates for every slot of a multi-value `(values T0 T1 ...)` return annotation.
+pub fn xae_t12_values_ret_preds(slots: Val, idx: i64, smap: Val, tpset: Val, acc: Val) -> Val {
+    if (!pairp(slots)) {
+        reverse(acc)
     } else {
-        cons(
-            (if al_truthy(&(xae_t12_refine_p(rawret, smap, tpset))) { head(rawret) } else { rawret }),
-            xae_t12_conj(ps)
-        )
+        let rsym = (if (idx == 0) { sym("result") } else { string_to_symbol(concat("__xa_cr", idx.to_string())) });
+        let ps = xae_t12_preds_for(head(slots), smap, tpset, rsym);
+        xae_t12_values_ret_preds(tail(slots), al_wrap((idx + 1)), smap, tpset, xae_rev_append(ps, acc))
+    }
+}
+
+/// Splits a refinement return annotation (`-> Port`, `-> (? Port)`, `-> (values Port ...)`, or inline) into its
+/// base type and the conjunction of its predicates over `result` / `__xa_cr<k>`; nil when unrefined.
+pub fn xae_t12_ret_refine(rawret: Val, smap: Val, tpset: Val) -> Val {
+    if (pairp(rawret) &&
+        symbolp(head(rawret)) &&
+        (!head(rawret).is_none()) &&
+        (string_downcase(head(rawret).to_string()) == "values") &&
+        pairp(tail(rawret))) {
+        let vps = xae_t12_values_ret_preds(tail(rawret), 0, smap, tpset, None);
+        if vps.is_none() {
+            None
+        } else {
+            cons(rawret, xae_t12_conj(vps))
+        }
+    } else {
+        let ps = xae_t12_preds_for(rawret, smap, tpset, sym("result"));
+        if ps.is_none() {
+            None
+        } else {
+            cons(
+                (if al_truthy(&(xae_t12_refine_p(rawret, smap, tpset))) { head(rawret) } else { rawret }),
+                xae_t12_conj(ps)
+            )
+        }
+    }
+}
+
+/// Enforces a typed `let` / `let*` / `bind` binder's refinement predicate under `--check-contracts`.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_t12_check_typed_binder(lhs: Val, lenv: XaeLenv, genv: Val, who: String) -> Val {
+    if (al_truthy(&(xae_genv_ctr(genv))) &&
+        pairp(lhs) &&
+        symbolp(head(lhs)) &&
+        (!head(lhs).is_none()) &&
+        pairp(tail(lhs)) &&
+        tail(tail(lhs)).is_none()) {
+        let smap = xae_genv_structs(genv);
+        let tsent = xae_lenv_find(sym("__xa_tscope"), lenv);
+        let tpset = (if tsent.is_none() { HashMap::new() } else { head(tail(tsent)) });
+        let ps = xae_t12_preds_for(head(tail(lhs)), smap, tpset, head(lhs));
+        if ps.is_none() {
+            (true, genv)
+        } else {
+            xae_check_contract_list(ps, lenv, genv, who, who)
+        }
+    } else {
+        (true, genv)
+    }
+}
+
+/// Enforces every refined typed binder of a `bind` / `mv-let` binder list under `--check-contracts`.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_t12_check_bind_list(raw_vars: Val, lenv: XaeLenv, genv: Val, who: String) -> Val {
+    if ((!al_truthy(&(xae_genv_ctr(genv)))) || (!pairp(raw_vars))) {
+        (true, genv)
+    } else {
+        let (_ok, ng) = xae_t12_check_typed_binder(head(raw_vars), lenv, genv, who);
+        xae_t12_check_bind_list(tail(raw_vars), lenv, ng, who)
+    }
+}
+
+/// Binds single or multi-value return slots (`result`, `__xa_cr1`, ...) into `call-lenv` for `ensures` checking.
+pub fn xae_t12_bind_ens_results(res: Val, call_lenv: XaeLenv) -> XaeLenv {
+    if al_truthy(&(xae_mvp(res))) {
+        xae_t12_bind_ens_slots(tail(res), 0, call_lenv)
+    } else {
+        cons(cons(sym("result"), xae_single(res)), call_lenv)
+    }
+}
+
+/// Helper binding positional multi-value slots into `env` for `ensures` evaluation.
+pub fn xae_t12_bind_ens_slots(vals: Val, idx: i64, env: XaeLenv) -> XaeLenv {
+    if (!pairp(vals)) {
+        env
+    } else {
+        let rsym = (if (idx == 0) { sym("result") } else { string_to_symbol(concat("__xa_cr", idx.to_string())) });
+        xae_t12_bind_ens_slots(tail(vals), al_wrap((idx + 1)), cons(cons(rsym, head(vals)), env))
     }
 }
 
@@ -546,7 +638,8 @@ pub fn xae_t12_singleton_members(ms: Val, acc: Val) -> Val {
     }
 }
 
-/// Static type of one annotation for the T12 audits: a closed singleton union, a declared struct/ADT, or nil.
+/// Static type of one annotation for the T12 audits: a declared closed singleton union (`syms`), a nullable
+/// wrapper (`opt`), a container element (`cont`/`pair`), a declared struct/ADT (`nom`), or nil.
 pub fn xae_t12_static_ty(texpr: Val, smap: Val, tpset: Val, noms: Val) -> Val {
     let et = xae_expand_type(texpr, smap, tpset, HashMap::new(), HashMap::new());
     if al_truthy(&(xae_t12_quote_type_p(et))) {
@@ -556,20 +649,44 @@ pub fn xae_t12_static_ty(texpr: Val, smap: Val, tpset: Val, noms: Val) -> Val {
         } else {
             cons(sym("syms"), vec![nm])
         }
-    } else if (pairp(et) &&
-        symbolp(head(et)) &&
-        (!head(et).is_none()) &&
-        (string_downcase(head(et).to_string()) == "or")) {
-        let ms = xae_t12_singleton_members(tail(et), None);
-        if ms.is_none() {
-            let nm = xae_t12_union_nom(tail(et), noms);
-            if nm.is_none() {
+    } else if (pairp(et) && symbolp(head(et)) && (!head(et).is_none())) {
+        let hd = string_downcase(head(et).to_string());
+        if (hd == "or") {
+            let ms = xae_t12_singleton_members(tail(et), None);
+            if ms.is_none() {
+                let nm = xae_t12_union_nom(tail(et), noms);
+                if nm.is_none() {
+                    None
+                } else {
+                    cons(sym("nom"), nm)
+                }
+            } else {
+                cons(sym("syms"), ms)
+            }
+        } else if ((hd == "?") && pairp(tail(et)) && tail(tail(et)).is_none()) {
+            let in_ = xae_t12_static_ty(head(tail(et)), smap, tpset, noms);
+            if in_.is_none() {
                 None
             } else {
-                cons(sym("nom"), nm)
+                cons(sym("opt"), in_)
+            }
+        } else if (((hd == "list") || (hd == "vec") || (hd == "pvec")) && pairp(tail(et))) {
+            let el = xae_t12_static_ty(head(tail(et)), smap, tpset, noms);
+            if el.is_none() {
+                None
+            } else {
+                cons(sym("cont"), el)
+            }
+        } else if ((hd == "pair") && pairp(tail(et)) && pairp(tail(tail(et))) && tail(tail(tail(et))).is_none()) {
+            let a = xae_t12_static_ty(head(tail(et)), smap, tpset, noms);
+            let b = xae_t12_static_ty(nth(2, et), smap, tpset, noms);
+            if (a.is_none() && b.is_none()) {
+                None
+            } else {
+                cons(sym("pair"), cons(a, b))
             }
         } else {
-            cons(sym("syms"), ms)
+            None
         }
     } else if (symbolp(et) && (!et.is_none()) && noms.contains_key(string_downcase(et.to_string()))) {
         cons(sym("nom"), string_downcase(et.to_string()))
@@ -662,11 +779,15 @@ pub fn xae_t12_key_names(keys: Val, acc: Val) -> Val {
 }
 
 /// Full static audit of one `case` over a closed singleton union: key legality, then coverage when no default arm
-/// absorbs the remaining members. Like the compiler, a catch-all over a lone singleton is an open dispatch
-/// (that singleton may be a literal or an `(eq x 'a)` narrowing), so only a 2+ member union keeps reachability.
-pub fn xae_t12_chk_case_arms(mems: Val, cls: Val) -> Val {
+/// absorbs the remaining members. Declared 2+ member unions (`inf` = nil) keep reachability under a catch-all,
+/// while narrowed/inferred unions (`inf` = t) and lone singletons get the open scan.
+pub fn xae_t12_chk_case_arms(mems: Val, cls: Val, inf: bool) -> Val {
     let (keys, dflt) = xae_t12_case_keys(cls, None, None);
-    xae_t12_chk_case_keys(keys, mems, HashMap::new(), (if al_truthy(&(dflt)) { (!pairp(tail(mems))) } else { None }));
+    xae_t12_chk_case_keys(keys, mems, HashMap::new(), if al_truthy(&(dflt)) {
+        (if al_truthy(&(inf)) { inf } else { (!pairp(tail(mems))) })
+    } else {
+        None
+    });
     if al_truthy(&(dflt)) {
         true
     } else {
@@ -688,11 +809,263 @@ pub fn xae_t12_env_ty(x: Val, env: Val) -> Val {
     }
 }
 
+/// Drops one member name from a closed singleton member list.
+pub fn xae_t12_drop_mem(nm: String, mems: Val, acc: Val) -> Val {
+    if (!pairp(mems)) {
+        reverse(acc)
+    } else if (head(mems) == nm) {
+        xae_t12_drop_mem(nm, tail(mems), acc)
+    } else {
+        xae_t12_drop_mem(nm, tail(mems), cons(head(mems), acc))
+    }
+}
+
+/// Extracts `(var-key . sym-name)` from an `(eq x 's)` / `(equal 's x)` test, else nil.
+pub fn xae_t12_eq_pair(args: Val) -> Val {
+    if (!(pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none())) {
+        None
+    } else {
+        let a = head(args);
+        let b = head(tail(args));
+        let an = (if al_truthy(&(xae_t12_quote_type_p(a))) { xae_t12_singleton_name(a) } else { None });
+        let bn = (if al_truthy(&(xae_t12_quote_type_p(b))) { xae_t12_singleton_name(b) } else { None });
+        if (an.is_none() && (!bn.is_none()) && symbolp(a) && (!a.is_none())) {
+            cons(string_downcase(a.to_string()), bn)
+        } else if (bn.is_none() && (!an.is_none()) && symbolp(b) && (!b.is_none())) {
+            cons(string_downcase(b.to_string()), an)
+        } else {
+            None
+        }
+    }
+}
+
+/// Narrows a closed singleton union (or optional wrapper around one) under an equality test and branch polarity.
+pub fn xae_t12_narrow_sym_ty(ty: Val, nm: String, pol: bool) -> Val {
+    if (!pairp(ty)) {
+        ty
+    } else if al_eq(head(ty), sym("opt")) {
+        let in_ = xae_t12_narrow_sym_ty(tail(ty), nm, pol);
+        if al_truthy(&(pol)) {
+            in_
+        } else if in_.is_none() {
+            None
+        } else {
+            cons(sym("opt"), in_)
+        }
+    } else if (al_eq(head(ty), sym("syms")) || al_eq(head(ty), sym("syms-inf"))) {
+        let ms = tail(ty);
+        if al_truthy(&(pol)) {
+            if al_truthy(&(xae_t12_mem_p(nm, ms))) {
+                cons(sym("syms-inf"), vec![nm])
+            } else {
+                ty
+            }
+        } else {
+            let rest = xae_t12_drop_mem(nm, ms, None);
+            if rest.is_none() {
+                ty
+            } else {
+                cons(sym("syms-inf"), rest)
+            }
+        }
+    } else {
+        ty
+    }
+}
+
+/// Applies flow-sensitive narrowing for unshadowed `if` / `cond` / `and` / `or` / `not` / `null` / `eq` / `equal` to `env`.
+pub fn xae_t12_narrow_env(cond_e: Val, pol: bool, env: Val) -> Val {
+    if (symbolp(cond_e) && (!cond_e.is_none())) {
+        let k = string_downcase(cond_e.to_string());
+        let ty = env.get(k);
+        if (al_truthy(&(pol)) && pairp(ty) && al_eq(head(ty), sym("opt"))) {
+            map_put(env, k, tail(ty))
+        } else {
+            env
+        }
+    } else if (!(pairp(cond_e) && symbolp(head(cond_e)) && (!head(cond_e).is_none()))) {
+        env
+    } else {
+        let hn = string_downcase(head(cond_e).to_string());
+        let args = tail(cond_e);
+        if env.contains_key(hn) {
+            env
+        } else if ((hn == "not") && pairp(args) && tail(tail(cond_e)).is_none()) {
+            xae_t12_narrow_env(head(args), (!al_truthy(&(pol))), env)
+        } else if ((hn == "and") && al_truthy(&(pol))) {
+            xae_t12_narrow_list(args, true, env)
+        } else if ((hn == "or") && (!al_truthy(&(pol)))) {
+            xae_t12_narrow_list(args, None, env)
+        } else if ((hn == "null") &&
+            pairp(args) &&
+            tail(args).is_none() &&
+            symbolp(head(args)) &&
+            (!head(args).is_none())) {
+            let k = string_downcase(head(args).to_string());
+            let ty = env.get(k);
+            if ((!al_truthy(&(pol))) && pairp(ty) && al_eq(head(ty), sym("opt"))) {
+                map_put(env, k, tail(ty))
+            } else {
+                env
+            }
+        } else if ((hn == "eq") || (hn == "equal")) {
+            let pr = xae_t12_eq_pair(args);
+            if pr.is_none() {
+                env
+            } else {
+                let ty = env.get(head(pr));
+                if ty.is_none() {
+                    env
+                } else {
+                    map_put(env, head(pr), xae_t12_narrow_sym_ty(ty, tail(pr), pol))
+                }
+            }
+        } else {
+            env
+        }
+    }
+}
+
+/// Folds `xae-t12-narrow-env` across a conjunction or negated disjunction of tests.
+pub fn xae_t12_narrow_list(cs: Val, pol: bool, env: Val) -> Val {
+    if (!pairp(cs)) {
+        env
+    } else {
+        xae_t12_narrow_list(tail(cs), pol, xae_t12_narrow_env(head(cs), pol, env))
+    }
+}
+
+/// Finds the parameter index whose raw type equals generic type parameter `tp`, or -1.
+pub fn xae_t12_find_tparam_idx(ptys: Val, tp: String, idx: i64) -> i64 {
+    if (!pairp(ptys)) {
+        -1
+    } else if (symbolp(head(ptys)) &&
+        (!head(ptys).is_none()) &&
+        (string_downcase(head(ptys).to_string()) == tp)) {
+        idx
+    } else {
+        xae_t12_find_tparam_idx(tail(ptys), tp, al_wrap((idx + 1)))
+    }
+}
+
+/// Resolves the audited static type of a scrutinee expression: a local variable, unshadowed container read,
+/// or unshadowed annotated/generic call.
+pub fn xae_t12_expr_ty(e: Val, env: Val, fsigs: Val, smap: Val, noms: Val) -> Val {
+    if (symbolp(e) && (!e.is_none())) {
+        env.get(string_downcase(e.to_string()))
+    } else if (!(pairp(e) && symbolp(head(e)) && (!head(e).is_none()))) {
+        None
+    } else {
+        let hn = string_downcase(head(e).to_string());
+        let args = tail(e);
+        if env.contains_key(hn) {
+            None
+        } else if ((hn == "car") && pairp(args) && tail(args).is_none()) {
+            let ct = xae_t12_expr_ty(head(args), env, fsigs, smap, noms);
+            if (pairp(ct) && al_eq(head(ct), sym("cont"))) {
+                tail(ct)
+            } else if (pairp(ct) && al_eq(head(ct), sym("pair"))) {
+                head(tail(ct))
+            } else {
+                None
+            }
+        } else if ((hn == "cdr") && pairp(args) && tail(args).is_none()) {
+            let ct = xae_t12_expr_ty(head(args), env, fsigs, smap, noms);
+            if (pairp(ct) && al_eq(head(ct), sym("pair"))) {
+                tail(tail(ct))
+            } else {
+                None
+            }
+        } else if (((hn == "vec-ref") || (hn == "pvec-ref") || (hn == "at")) && pairp(args)) {
+            let ct = xae_t12_expr_ty(head(args), env, fsigs, smap, noms);
+            if (pairp(ct) && al_eq(head(ct), sym("cont"))) {
+                tail(ct)
+            } else {
+                None
+            }
+        } else if ((hn == "nth") && pairp(args) && pairp(tail(args))) {
+            let ct = xae_t12_expr_ty(head(tail(args)), env, fsigs, smap, noms);
+            if (pairp(ct) && al_eq(head(ct), sym("cont"))) {
+                tail(ct)
+            } else {
+                None
+            }
+        } else if fsigs.contains_key(hn) {
+            let sig = fsigs.get(hn);
+            let tpset = al_at(sig, 0);
+            let ptys = al_at(sig, 1);
+            let rty = al_at(sig, 2);
+            if rty.is_none() {
+                None
+            } else if (symbolp(rty) && tpset.contains_key(string_downcase(rty.to_string()))) {
+                let ix = xae_t12_find_tparam_idx(ptys, string_downcase(rty.to_string()), 0);
+                if ((ix >= 0) && (ix < xae_proper_list_len_loop(args, 0))) {
+                    xae_t12_expr_ty(nth(ix, args), env, fsigs, smap, noms)
+                } else {
+                    None
+                }
+            } else {
+                xae_t12_static_ty(rty, smap, tpset, noms)
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Collects raw parameter/return types of top-level function definitions for call-return auditing.
+pub fn xae_t12_collect_fsigs(forms: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        acc
+    } else {
+        let f = head(forms);
+        if (!(pairp(f) && symbolp(head(f)) && (!head(f).is_none()))) {
+            xae_t12_collect_fsigs(tail(forms), acc)
+        } else {
+            let hn = string_downcase(head(f).to_string());
+            if (((hn == "progn") || (hn == "module")) && al_truthy(&(xae_proper_list_p(f)))) {
+                xae_t12_collect_fsigs(tail(forms), xae_t12_collect_fsigs(tail(f), acc))
+            } else if ((hn == "__xa_mod_top") && (xae_proper_list_len_loop(f, 0) >= 3)) {
+                xae_t12_collect_fsigs(tail(forms), xae_t12_collect_fsigs(vec![nth(2, f)], acc))
+            } else if (((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) &&
+                pairp(tail(f)) &&
+                pairp(tail(tail(f)))) {
+                let hinfo = xae_parse_fn_hdr(head(tail(f)));
+                let fnm = string_downcase((al_at(hinfo, 0)).to_string());
+                let tpset = al_at(hinfo, 2);
+                let ptys = xae_t12_raw_param_tys(nth(2, f), None);
+                let rest = tail(tail(tail(f)));
+                let rty = if (pairp(rest) &&
+                        symbolp(head(rest)) &&
+                        (string_downcase(head(rest).to_string()) == "->") &&
+                        pairp(tail(rest))) {
+                    head(tail(rest))
+                } else {
+                    None
+                };
+                xae_t12_collect_fsigs(tail(forms), map_put(acc, fnm, vec![tpset, ptys, rty]))
+            } else {
+                xae_t12_collect_fsigs(tail(forms), acc)
+            }
+        }
+    }
+}
+
+/// Extracts raw parameter type expressions (nil for untyped params) in positional order.
+pub fn xae_t12_raw_param_tys(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        xae_t12_raw_param_tys(tail(ps), cons((if (pairp(p) && pairp(tail(p))) { head(tail(p)) } else { None }), acc))
+    }
+}
+
 /// Walks a list of expressions for the T12 static audits.
-pub fn xae_t12_walk_list(xs: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk_list(xs: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if pairp(xs) {
-        xae_t12_walk(head(xs), env, noms, smap);
-        xae_t12_walk_list(tail(xs), env, noms, smap)
+        xae_t12_walk(head(xs), env, noms, smap, fsigs);
+        xae_t12_walk_list(tail(xs), env, noms, smap, fsigs)
     } else {
         true
     }
@@ -719,46 +1092,63 @@ pub fn xae_t12_bind_params(ps: Val, env: Val, noms: Val, smap: Val, tpset: Val) 
 }
 
 /// Audits a `def`/`def-`/`defun`/`defun-local` body under a scope built from its typed parameters.
-pub fn xae_t12_walk_def(args: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk_def(args: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if ((!pairp(args)) || (!pairp(tail(args)))) {
         true
     } else {
         let hinfo = xae_parse_fn_hdr(head(args));
         let tpset = al_at(hinfo, 2);
-        xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(tail(args)), env, noms, smap, tpset), noms, smap)
+        xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(tail(args)), env, noms, smap, tpset), noms, smap, fsigs)
     }
 }
 
 /// Audits a `lambda` body under a scope extended with its own binders.
-pub fn xae_t12_walk_lambda(args: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk_lambda(args: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if (!pairp(args)) {
         true
     } else {
-        xae_t12_walk_list(tail(args), xae_t12_bind_params(head(args), env, noms, smap, HashMap::new()), noms, smap)
+        xae_t12_walk_list(tail(args), xae_t12_bind_params(head(args), env, noms, smap, HashMap::new()), noms, smap, fsigs)
     }
 }
 
-/// Audits `let` / `let*` / `par-let`: initializers in the outer scope, the body under the extended one.
-pub fn xae_t12_walk_let(args: Val, env: Val, noms: Val, smap: Val) -> Val {
+/// Audits `let` / `let*` / `par-let`: sequential scope for `let*`, parallel scope for `let`/`par-let`.
+pub fn xae_t12_walk_let(hn: Val, args: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if (!pairp(args)) {
         true
+    } else if (hn == "let*") {
+        xae_t12_walk_letstar_bnds(head(args), tail(args), env, noms, smap, fsigs)
     } else {
-        xae_t12_walk_bnd_inits(head(args), env, noms, smap);
-        xae_t12_walk_list(tail(args), xae_t12_bind_bnds(head(args), env, noms, smap), noms, smap)
+        xae_t12_walk_bnd_inits(head(args), env, noms, smap, fsigs);
+        xae_t12_walk_list(tail(args), xae_t12_bind_bnds(head(args), env, noms, smap), noms, smap, fsigs)
+    }
+}
+
+/// Walks `let*` bindings sequentially so each binding's static type is visible to later initializers.
+pub fn xae_t12_walk_letstar_bnds(bnds: Val, body: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
+    if (!pairp(bnds)) {
+        xae_t12_walk_list(body, env, noms, smap, fsigs)
+    } else {
+        let b = head(bnds);
+        if pairp(b) {
+            xae_t12_walk_list(tail(b), env, noms, smap, fsigs);
+        } else {
+            true;
+        }
+        xae_t12_walk_letstar_bnds(tail(bnds), body, (if pairp(b) { xae_t12_bind_one(head(b), env, noms, smap, HashMap::new()) } else { env }), noms, smap, fsigs)
     }
 }
 
 /// Walks the initializer expressions of a binding list.
-pub fn xae_t12_walk_bnd_inits(bnds: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk_bnd_inits(bnds: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if (!pairp(bnds)) {
         true
     } else {
         if pairp(head(bnds)) {
-            xae_t12_walk_list(tail(head(bnds)), env, noms, smap);
+            xae_t12_walk_list(tail(head(bnds)), env, noms, smap, fsigs);
         } else {
             true;
         }
-        xae_t12_walk_bnd_inits(tail(bnds), env, noms, smap)
+        xae_t12_walk_bnd_inits(tail(bnds), env, noms, smap, fsigs)
     }
 }
 
@@ -776,44 +1166,83 @@ pub fn xae_t12_bind_bnds(bnds: Val, env: Val, noms: Val, smap: Val) -> Val {
 }
 
 /// Audits `bind` / `mv-let`: the producer in the outer scope, the body under the extended one.
-pub fn xae_t12_walk_bind(args: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk_bind(args: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if ((!pairp(args)) || (!pairp(tail(args)))) {
         true
     } else {
-        xae_t12_walk(head(tail(args)), env, noms, smap);
-        xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(args), env, noms, smap, HashMap::new()), noms, smap)
+        xae_t12_walk(head(tail(args)), env, noms, smap, fsigs);
+        xae_t12_walk_list(tail(tail(args)), xae_t12_bind_params(head(args), env, noms, smap, HashMap::new()), noms, smap, fsigs)
     }
 }
 
 /// Walks only the bodies of clause lists whose binders this audit does not model, with a cleared scope so a
 /// pattern variable can never be mistaken for an outer binding.
-pub fn xae_t12_walk_cl_bodies(cls: Val, env: Val, noms: Val, smap: Val, clear: bool) -> Val {
+pub fn xae_t12_walk_cl_bodies(cls: Val, env: Val, noms: Val, smap: Val, fsigs: Val, clear: bool) -> Val {
     if (!pairp(cls)) {
         true
     } else {
         if pairp(head(cls)) {
-            xae_t12_walk_list(tail(head(cls)), (if al_truthy(&(clear)) { HashMap::new() } else { env }), noms, smap);
+            xae_t12_walk_list(tail(head(cls)), (if al_truthy(&(clear)) { HashMap::new() } else { env }), noms, smap, fsigs);
         } else {
             true;
         }
-        xae_t12_walk_cl_bodies(tail(cls), env, noms, smap, clear)
+        xae_t12_walk_cl_bodies(tail(cls), env, noms, smap, fsigs, clear)
+    }
+}
+
+/// Audits `if` with flow-sensitive narrowing on the true and false branches.
+pub fn xae_t12_walk_if(args: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
+    if (!pairp(args)) {
+        true
+    } else {
+        let c = head(args);
+        xae_t12_walk(c, env, noms, smap, fsigs);
+        if pairp(tail(args)) {
+            xae_t12_walk(head(tail(args)), xae_t12_narrow_env(c, true, env), noms, smap, fsigs);
+        } else {
+            true;
+        }
+        if pairp(tail(tail(args))) {
+            xae_t12_walk(nth(2, args), xae_t12_narrow_env(c, None, env), noms, smap, fsigs)
+        } else {
+            true
+        }
+    }
+}
+
+/// Audits `cond` clauses sequentially, propagating negated test narrowings to subsequent arms.
+pub fn xae_t12_walk_cond(cls: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
+    if (!pairp(cls)) {
+        true
+    } else {
+        let cl = head(cls);
+        if (!pairp(cl)) {
+            xae_t12_walk_cond(tail(cls), env, noms, smap, fsigs)
+        } else {
+            let test = head(cl);
+            xae_t12_walk(test, env, noms, smap, fsigs);
+            xae_t12_walk_list(tail(cl), xae_t12_narrow_env(test, true, env), noms, smap, fsigs);
+            xae_t12_walk_cond(tail(cls), xae_t12_narrow_env(test, None, env), noms, smap, fsigs)
+        }
     }
 }
 
 /// Audits one `case`: its scrutinee, the arm keys when the scrutinee has a closed singleton-union type, and
 /// every arm body.
-pub fn xae_t12_walk_case(args: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk_case(args: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if (!pairp(args)) {
         true
     } else {
-        let ty = xae_t12_env_ty(head(args), env);
-        xae_t12_walk(head(args), env, noms, smap);
+        let ty = xae_t12_expr_ty(head(args), env, fsigs, smap, noms);
+        xae_t12_walk(head(args), env, noms, smap, fsigs);
         if (pairp(ty) && al_eq(head(ty), sym("syms"))) {
-            xae_t12_chk_case_arms(tail(ty), tail(args));
+            xae_t12_chk_case_arms(tail(ty), tail(args), None);
+        } else if (pairp(ty) && al_eq(head(ty), sym("syms-inf"))) {
+            xae_t12_chk_case_arms(tail(ty), tail(args), true);
         } else {
             true;
         }
-        xae_t12_walk_cl_bodies(tail(args), env, noms, smap, None)
+        xae_t12_walk_cl_bodies(tail(args), env, noms, smap, fsigs, None)
     }
 }
 
@@ -821,51 +1250,69 @@ pub fn xae_t12_walk_case(args: Val, env: Val, noms: Val, smap: Val) -> Val {
 /// ADT (a closed union with such a member included): structs are vectors at run time, so the write would reach
 /// a field slot past its declared type and its invariant.  The seal is unconditional, matching the compiler,
 /// `alien-verify` and `alien-lean`.
-pub fn xae_t12_walk_store(op: Val, args: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk_store(op: Val, args: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     let ty = (if pairp(args) { xae_t12_env_ty(head(args), env) } else { None });
     if (pairp(ty) && al_eq(head(ty), sym("nom"))) {
         xae_raise(concat("Type error: ", concat(op, concat(" on a value of struct or ADT type ", concat(tail(ty), " is not allowed (it would bypass that type's declared field invariants)")))));
     } else {
         true;
     }
-    xae_t12_walk_list(args, env, noms, smap)
+    xae_t12_walk_list(args, env, noms, smap, fsigs)
+}
+
+/// Audits short-circuit `and` / `or` operands sequentially, propagating truthy or falsy narrowings forward.
+pub fn xae_t12_walk_sc(args: Val, pol: bool, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
+    if (!pairp(args)) {
+        true
+    } else {
+        xae_t12_walk(head(args), env, noms, smap, fsigs);
+        xae_t12_walk_sc(tail(args), pol, xae_t12_narrow_env(head(args), pol, env), noms, smap, fsigs)
+    }
 }
 
 /// Walks one expression for the Wave-T12 static audits, threading the scope of names whose static type is a
 /// closed singleton union or a declared struct/ADT.
-pub fn xae_t12_walk(e: Val, env: Val, noms: Val, smap: Val) -> Val {
+pub fn xae_t12_walk(e: Val, env: Val, noms: Val, smap: Val, fsigs: Val) -> Val {
     if (!pairp(e)) {
         true
     } else if (!(symbolp(head(e)) && (!head(e).is_none()))) {
-        xae_t12_walk_list(e, env, noms, smap)
+        xae_t12_walk_list(e, env, noms, smap, fsigs)
     } else {
         let hn = string_downcase(head(e).to_string());
         let args = tail(e);
         if ((hn == "quote") || (hn == "__xa_vec_lit") || (hn == "quasiquote")) {
             true
         } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
-            xae_t12_walk_def(args, env, noms, smap)
+            xae_t12_walk_def(args, env, noms, smap, fsigs)
         } else if (hn == "lambda") {
-            xae_t12_walk_lambda(args, env, noms, smap)
+            xae_t12_walk_lambda(args, env, noms, smap, fsigs)
         } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
-            xae_t12_walk_let(args, env, noms, smap)
+            xae_t12_walk_let(hn, args, env, noms, smap, fsigs)
         } else if ((hn == "bind") || (hn == "mv-let")) {
-            xae_t12_walk_bind(args, env, noms, smap)
+            xae_t12_walk_bind(args, env, noms, smap, fsigs)
+        } else if (hn == "if") {
+            xae_t12_walk_if(args, env, noms, smap, fsigs)
+        } else if (hn == "cond") {
+            xae_t12_walk_cond(args, env, noms, smap, fsigs)
+        } else if ((hn == "and") && (!env.contains_key("and"))) {
+            xae_t12_walk_sc(args, true, env, noms, smap, fsigs)
+        } else if ((hn == "or") && (!env.contains_key("or"))) {
+            xae_t12_walk_sc(args, None, env, noms, smap, fsigs)
         } else if (hn == "case") {
-            xae_t12_walk_case(args, env, noms, smap)
+            xae_t12_walk_case(args, env, noms, smap, fsigs)
         } else if (hn == "vec-set") {
-            xae_t12_walk_store("vec-set", args, env, noms, smap)
+            xae_t12_walk_store("vec-set", args, env, noms, smap, fsigs)
         } else if (hn == "put") {
-            xae_t12_walk_store("put", args, env, noms, smap)
+            xae_t12_walk_store("put", args, env, noms, smap, fsigs)
         } else if (hn == "match") {
             if pairp(args) {
-                xae_t12_walk(head(args), env, noms, smap);
+                xae_t12_walk(head(args), env, noms, smap, fsigs);
             } else {
                 true;
             }
-            xae_t12_walk_cl_bodies(tail(args), env, noms, smap, true)
+            xae_t12_walk_cl_bodies(tail(args), env, noms, smap, fsigs, true)
         } else if (hn == "recv-match") {
-            xae_t12_walk_cl_bodies(args, env, noms, smap, true)
+            xae_t12_walk_cl_bodies(args, env, noms, smap, fsigs, true)
         } else if ((hn == "struct") ||
             (hn == "defstruct") ||
             (hn == "data") ||
@@ -876,7 +1323,7 @@ pub fn xae_t12_walk(e: Val, env: Val, noms: Val, smap: Val) -> Val {
             (hn == "defmacro")) {
             true
         } else {
-            xae_t12_walk_list(args, env, noms, smap)
+            xae_t12_walk_list(args, env, noms, smap, fsigs)
         }
     }
 }
@@ -1220,6 +1667,6 @@ pub fn xae_t12_chk_aliases(forms: Val, smap: Val, rtab: Val) -> Val {
 /// every annotation has already been validated.
 pub fn xae_t12_static_program(forms: Val, smap: Val) -> Val {
     xae_t12_chk_aliases(forms, smap, xae_t12_collect_ref_aliases(forms, smap, HashMap::new()));
-    xae_t12_walk_list(forms, HashMap::new(), xae_t12_collect_noms(forms, HashMap::new(), smap), smap)
+    xae_t12_walk_list(forms, HashMap::new(), xae_t12_collect_noms(forms, HashMap::new(), smap), smap, xae_t12_collect_fsigs(forms, HashMap::new()))
 }
 

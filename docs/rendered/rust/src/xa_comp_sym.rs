@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -329,15 +329,23 @@ pub fn xa_sym_members_gen(tp: Val) -> Val {
     }
 }
 
-/// Closed singleton symbol members of a MONO-pass type (`"sym:x"` or `(or m ...)`), else `nil`.
+/// Closed singleton symbol members of a MONO-pass type (`"sym:x"`, `(or m ...)`, or narrowed `(or-inf m ...)`), else `nil`.
 pub fn xa_sym_members_mono(tp: Val) -> Val {
     if al_truthy(&(xa_sym_lit_p(tp))) {
         vec![tp]
-    } else if (pairp(tp) && al_eq(head(tp), sym("or")) && al_truthy(&(xa_sym_all_lit_p(tail(tp))))) {
+    } else if (pairp(tp) &&
+        (al_eq(head(tp), sym("or")) || al_eq(head(tp), sym("or-inf"))) &&
+        al_truthy(&(xa_sym_all_lit_p(tail(tp))))) {
         tail(tp)
     } else {
         None
     }
+}
+
+/// Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
+/// and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
+pub fn xa_sym_or_inf_p(tp: Val) -> Val {
+    (pairp(tp) && ((head(tp) == "or") && (!(xa_nth_safe(2, tp)).is_none())))
 }
 
 /// Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
@@ -369,13 +377,21 @@ pub fn xa_sym_symish_p(tp: Val) -> Val {
 }
 
 /// Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
-/// to `(or 'get 'post)`, mixing with non-singleton `sym` (or overflowing the union budget) widens cleanly to
-/// `sym`, and any non-symbol side returns `nil` so the caller keeps its ordinary join.
+/// to `("or" ("sym:get" "sym:post") 'inf)`, mixing with non-singleton `sym` (or overflowing the union budget)
+/// widens cleanly to `sym`, and joining two identical DECLARED closed unions preserves declared provenance.
 pub fn xa_sym_join_gen(d1: Val, d2: Val) -> Val {
     if ((d1 == "sym") && al_truthy(&(xa_sym_symish_p(d2)))) {
         "sym"
     } else if ((d2 == "sym") && al_truthy(&(xa_sym_symish_p(d1)))) {
         "sym"
+    } else if (al_truthy(&(xa_gtyp_or_p(d1))) &&
+        al_truthy(&(xa_gtyp_or_p(d2))) &&
+        xa_sym_or_inf_p(d1).is_none() &&
+        xa_sym_or_inf_p(d2).is_none() &&
+        al_truthy(&(xa_sym_all_lit_p(nth(1, d1)))) &&
+        al_truthy(&(xa_sym_all_lit_p(nth(1, d2)))) &&
+        al_truthy(&(xa_gtyp_or_set_eq_p(nth(1, d1), nth(1, d2))))) {
+        d1
     } else {
         let a = xa_sym_members_gen(d1);
         let b = xa_sym_members_gen(d2);
@@ -388,7 +404,7 @@ pub fn xa_sym_join_gen(d1: Val, d2: Val) -> Val {
             } else if tail(ms).is_none() {
                 head(ms)
             } else {
-                vec!["or", ms]
+                vec!["or", ms, sym("inf")]
             }
         }
     }
@@ -523,7 +539,8 @@ pub fn xa_sym_narrow_wide(cur: Val, nm: Val, truth: Val) -> Val {
 }
 
 /// Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
-/// false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable).
+/// false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable). A multi-member
+/// narrowed remainder carries the `'inf` provenance marker so a catch-all `case` in that branch stays open.
 pub fn xa_sym_narrow_in(cur: Val, nm: Val, truth: Val) -> Val {
     let ms = xa_sym_members_gen(cur);
     if ms.is_none() {
@@ -543,7 +560,7 @@ pub fn xa_sym_narrow_in(cur: Val, nm: Val, truth: Val) -> Val {
         } else if tail(rest).is_none() {
             cons(true, head(rest))
         } else {
-            cons(true, vec!["or", rest])
+            cons(true, vec!["or", rest, sym("inf")])
         }
     }
 }
@@ -583,8 +600,9 @@ pub fn xa_sym_eq_test_pair(args: Val, mset: Val) -> Val {
 }
 
 /// Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
-/// unmutated local on its TRUE branch: `(local . "sym:<name>")`, or `nil` when the test proves nothing.
-pub fn xa_sym_mono_eq_fact(hn: Val, args: Val, env: Val, funs: Val, mset: Val) -> Val {
+/// unmutated local: `(local . "sym:<name>")` on its TRUE branch and `(local . (sym-not . <name>))` on its FALSE
+/// branch, or `nil` when the test proves nothing.
+pub fn xa_sym_mono_eq_fact(hn: Val, args: Val, env: Val, funs: Val, mset: Val, truth: Val) -> Val {
     if (xa_str_in(xa_bi_name(hn), "eq", "equal")).is_none() {
         None
     } else if (xa_bi_alias_p(hn).is_none() &&
@@ -597,7 +615,61 @@ pub fn xa_sym_mono_eq_fact(hn: Val, args: Val, env: Val, funs: Val, mset: Val) -
         if (pr.is_none() || (xa_sb_has_p(head(pr), env)).is_none()) {
             None
         } else {
-            cons(head(pr), xa_sym_mk(tail(pr)))
+            cons(
+                head(pr),
+                (if al_truthy(&(truth)) { xa_sym_mk(tail(pr)) } else { cons(sym("sym-not"), tail(pr)) })
+            )
+        }
+    }
+}
+
+/// Narrowing of a mono-pass local descriptor through a positive singleton equality (`"sym:<name>"`) or negative
+/// subtraction (`(sym-not . <name>)`), preserving an outer `(opt ...)` wrapper on the false branch.
+pub fn xa_sym_mono_refine(tp: Val, tgt: Val) -> Val {
+    let isopt = (pairp(tp) && al_eq(head(tp), sym("opt")));
+    let isopt_s = (if stringp(tp) { xa_typ_is_opt_p(tp) } else { None });
+    let inner = (if al_truthy(&(isopt)) { tail(tp) } else { (if al_truthy(&(isopt_s)) { xa_typ_opt_inner(tp) } else { tp }) });
+    let ms = xa_sym_members_mono(inner);
+    if (pairp(tgt) && al_eq(head(tgt), sym("sym-not"))) {
+        if ms.is_none() {
+            tp
+        } else {
+            let rest = xa_sym_drop_name(ms, tail(tgt), None);
+            if (xa_list_len(rest) == xa_list_len(ms)) {
+                tp
+            } else if rest.is_none() {
+                if (al_truthy(&(isopt)) || al_truthy(&(isopt_s))) {
+                    "nil"
+                } else {
+                    sym("dead")
+                }
+            } else if tail(rest).is_none() {
+                if (al_truthy(&(isopt)) || al_truthy(&(isopt_s))) {
+                    concat("opt:", head(rest))
+                } else {
+                    head(rest)
+                }
+            } else {
+                let u = cons(sym("or-inf"), rest);
+                if (al_truthy(&(isopt)) || al_truthy(&(isopt_s))) {
+                    cons(sym("opt"), u)
+                } else {
+                    u
+                }
+            }
+        }
+    } else {
+        let nm = xa_sym_lit_name(tgt);
+        if (!ms.is_none()) {
+            if al_truthy(&(xa_sym_name_member_p(nm, ms))) {
+                tgt
+            } else {
+                sym("dead")
+            }
+        } else if (inner.is_none() || (inner == 0) || (inner == "sym") || (inner == "__err__")) {
+            tgt
+        } else {
+            tp
         }
     }
 }
@@ -811,10 +883,9 @@ pub fn xa_sym_case_exh_p(ms: Val, cls: Val) -> Val {
 }
 
 /// Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
-/// whether the form is total; every other scrutinee keeps the caller's `hasdef`. The generic pass also INFERS
-/// closed types (branch joins, `(eq x 'a)` narrowing) and its type terms carry no provenance (every resolve
-/// rebuilds a union canonically), so it cannot tell an annotation from an inference and gives a `case` with a
-/// catch-all only the open scan; the mono pass owns the declared-union check there (`xa-sym-case-exh-mono`).
+/// whether the form is total; every other scrutinee keeps the caller's `hasdef`. Declared closed unions of
+/// two or more members (`("or" ms)` without `'inf`) keep the unreachable-arm typo check even under a catch-all,
+/// while inferred branch joins and narrowed unions (`("or" ms 'inf)`) and lone singletons keep the open scan.
 pub fn xa_sym_case_chk_gen(scrut: Val, vt: Val, cls: Val, hasdef: Val) -> Val {
     if xa_sym_case_scrut_ok_p(scrut).is_none() {
         hasdef
@@ -823,7 +894,10 @@ pub fn xa_sym_case_chk_gen(scrut: Val, vt: Val, cls: Val, hasdef: Val) -> Val {
         if ms.is_none() {
             hasdef
         } else {
-            al_or(xa_sym_case_verify(ms, cls, None), || hasdef)
+            al_or(
+                xa_sym_case_verify(ms, cls, (pairp(tail(ms)) && xa_sym_or_inf_p(vt).is_none())),
+                || hasdef
+            )
         }
     }
 }
@@ -856,19 +930,20 @@ pub fn xa_sym_case_chk_eval(scrut: Val, vt: Val, cls: Val, hasdef: Val, isinf: V
 }
 
 /// Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
-/// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. The mono
-/// pass joins branches to plain `sym`, so a closed union of two or more members reaches it only through an
-/// annotation and keeps the unreachable-arm check under a catch-all; a lone singleton may be a literal
-/// (`(let ((m 'get)) ...)`, `(def g () 'get)`) or an `(eq x 'get)` narrowing, so it gets the open scan.
+/// message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. Declared
+/// multi-member unions `(or ...)` keep the unreachable-arm check under a catch-all, while false-branch narrowed
+/// `(or-inf ...)` unions and lone singletons get the open scan.
 pub fn xa_sym_case_exh_mono(scrut: Val, cls: Val, env: Val, state: Val) -> Val {
     if xa_sym_case_scrut_ok_p(scrut).is_none() {
         None
     } else {
-        let ms = xa_sym_members_mono(xa_typ_infer_val(scrut, env, state));
+        let vt = xa_typ_infer_val(scrut, env, state);
+        let ms = xa_sym_members_mono(vt);
+        let isinf = (pairp(vt) && al_eq(head(vt), sym("or-inf")));
         if ms.is_none() {
             None
         } else {
-            xa_sym_case_verify(ms, cls, pairp(tail(ms)))
+            xa_sym_case_verify(ms, cls, (pairp(tail(ms)) && isinf.is_none()))
         }
     }
 }
