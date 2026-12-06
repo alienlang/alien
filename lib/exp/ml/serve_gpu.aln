@@ -1,0 +1,1824 @@
+;;; lib/exp/ml/serve_gpu.aln -- GPU RecSys online serving v3: bucketed CUDA Graph PLAN_RUN engine,
+;;; dynamic micro-batcher and dual-wire (binary application/x-alien-recsys + JSON) HTTP/1.1 front end.
+;;;
+;;; The engine loads a standard Serving v2.5 bundle (DLRM FP32 / BF16 / INT8 / INT4 tables, DCNv2,
+;;; MMoE) or a jagged HSTU ranker bundle (model_type "hstu_jagged") onto one alien-ml-rt daemon over
+;;; the POSIX SHM ring (`--backend cuda`, SHM_INIT negotiated by exp.ml.runtime). It precompiles one
+;;; PLAN_RUN per batch bucket (default 1, 8, 32, 128, 256) with ALIEN_ML_PLAN_CGRAPH=1 and warms each
+;;; one so its CUDA Graph is captured exactly once. Every plan input has a fixed shape per bucket: the
+;;; dense rows are zero-padded to the bucket and the TBE indices and bag offsets travel as ONE fused i64
+;;; CSR tensor (offsets first, shifted past themselves, then an id region padded to a fixed capacity).
+;;; Padded rows own empty bags and are sliced away on the host, so they never touch the served logits,
+;;; never read out of bounds and never change the graph signature (zero recapture). Resident weights are
+;;; embedded in the plan as h: handles so a replay copies only the request tensors.
+;;;
+;;; Rewrites for the CUDA plan executor (legalization) turn the v2.5 plan specs into CUDA-capable ops:
+;;; CONCAT2 becomes two strided copies plus an add, REDUCE_AXIS sum / mean become GEMMs against ones /
+;;; 1/n vectors, REDUCE_AXIS max becomes a column-halving tournament of exact elementwise EW_BINARY max ops (so the
+;;; MMoE gate softmax subtracts the true row max for every finite row), row broadcasts become K = 1 GEMMs, and INT8 / INT4
+;;; engines swap TBE_FWD for TBE_QUANT_FWD over the packed table. Non-finite model outputs never reach a reply.
+;;;
+;;; The HTTP layer (acr_http, binaries built with --acr; /v1/shutdown only with a token file) wraps an engine that
+;;; runs in any Alien program. No dynamic capability escapes: every callback is a typed lambda checked at its call site.
+
+(module exp.ml.serve_gpu
+  (import exp.str :as strx)
+  (import exp.sh :as sh)
+  (import exp.sjson :as sjson)
+  (import exp.ml.recsys :as rec)
+  (import exp.ml.recsys_serve :as rs)
+  (import exp.ml.serve_quant :as sq)
+  (import acr_http :as http)
+  (export GpuModel make-gpumodel gpumodel-p gpumodel-version gpumodel-model-type gpumodel-engine
+          gpumodel-cfg gpumodel-schema gpumodel-n-tasks gpumodel-seq-len gpumodel-owned gpumodel-tbe-hs
+          gpumodel-buckets gpumodel-plans gpumodel-caps gpumodel-param-bytes
+          SgSess sgsess-backend sgsess-dir sgsess-shm sg-with-table-chunk sg-rpc! sg-upload! sg-download! sg-free! sg-stop!
+          GpuEngine make-gpuengine gpuengine-p gpuengine-sess gpuengine-model gpuengine-telem
+          gpuengine-hits gpuengine-padded gpuengine-rejected gpuengine-last-out gpuengine-zeros
+          default-buckets parse-buckets pick-bucket bucket-index csr-cap
+          wire-source parsed-source source-items source-nnz pack-dense pack-csr pack-hstu hstu-last-rows
+          legalize-plan hstu-jagged-plan engine-from-string
+          f32-raw-to-bf16 parse-plan-info
+          sg-write-launcher! sg-start-daemon! sg-load-bundle! sg-warm! sg-engine-new
+          sg-run-batch! sg-predict-reqs! sg-plan-stats! sg-info! sg-unload! sg-metrics-json!
+          sg-engine-loop sg-http-handle sg-cli-main)
+
+  ;; Daemon-resident model: identity, config and request schema, table engine, outputs per item (MMoE tasks),
+  ;; HSTU token budget per sequence, owned handles, the TBE handles (table or q, qp), and per-bucket plan IDs
+  ;; and fused-CSR id capacities (parallel to buckets).
+  (struct GpuModel
+    (version i64)
+    (model-type sym)
+    (engine sym)
+    (cfg any)
+    (schema rs/ServeSchema)
+    (n-tasks i64)
+    (seq-len i64)
+    (owned (list i64))
+    (tbe-hs (list i64))
+    (buckets (list i64))
+    (plans (list i64))
+    (caps (list i64))
+    (param-bytes i64))
+
+  ;; Live engine: daemon session, model, rolling telemetry, per-bucket hit counts, padded rows, admission
+  ;; rejects, the previous output handle (donated by the next run) and a reusable zero block for padding.
+  (struct GpuEngine
+    (sess SgSess)
+    (model GpuModel)
+    (telem rs/ServeTelemetry)
+    (hits (list i64))
+    (padded i64)
+    (rejected i64)
+    (last-out i64)
+    (zeros str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default CUDA Graph batch buckets.
+  (def default-buckets () -> (list i64)
+    (list 1 8 32 128 256))
+
+  ;; Returns element i of an i64 list (0 when out of range).
+  (def- nth-i64 ((xs (list i64)) (i i64)) -> i64
+    (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (nth-i64 (cdr xs) (fx- i 1)))))
+
+  ;; Returns xs with element i incremented by d.
+  (def- bump-at ((xs (list i64)) (i i64) (d i64)) -> (list i64)
+    (cond ((null xs) nil) ((fx= i 0) (cons (fx+ (car xs) d) (cdr xs))) (t (cons (car xs) (bump-at (cdr xs) (fx- i 1) d)))))
+
+  ;; Returns a list of n zeros.
+  (def- zeros-list ((n i64)) -> (list i64)
+    (if (fx<= n 0) nil (cons 0 (zeros-list (fx- n 1)))))
+
+  ;; Last element of a non-empty i64 list.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+
+  ;; Joins i64 values with sep.
+  (def- join-i64 ((xs (list i64)) (sep str)) -> str
+    (string-join (strs-of xs) sep))
+
+  ;; Decimal renderings of xs.
+  (def- strs-of ((xs (list i64))) -> (list str)
+    (if (null xs) nil (cons (str (car xs)) (strs-of (cdr xs)))))
+
+  ;; Parses a strictly ascending comma list of positive bucket sizes ("1,8,32"), or nil when malformed.
+  (def parse-buckets ((s str)) -> (? (list i64))
+    (parse-buckets-loop (strx/split-char s ",") 0 nil))
+
+  ;; Tail loop of parse-buckets enforcing 1 <= b <= 65536 and strict ascent.
+  (def- parse-buckets-loop ((toks (list str)) (prev i64) (acc (list i64))) -> (? (list i64))
+    (if (null toks)
+      (if (null acc) nil (reverse acc))
+      (let ((v (strx/parse-int-strict (strx/trim (car toks)))))
+        (if (or (null v) (fx<= v prev) (fx> v 65536)) nil (parse-buckets-loop (cdr toks) v (cons v acc))))))
+
+  ;; Fused-CSR id capacity of a bucket: rows * tables * ids-per-bag (HSTU: one token id per row).
+  (def csr-cap ((bucket i64) (n-tables i64) (ids-per-bag i64)) -> i64
+    (fx* (fx* bucket n-tables) ids-per-bag))
+
+  ;; Index of the smallest bucket holding b rows and nnz ids (caps parallel to buckets), or -1.
+  (def pick-bucket ((buckets (list i64)) (caps (list i64)) (b i64) (nnz i64)) -> i64
+    (pick-bucket-loop buckets caps b nnz 0))
+
+  ;; Tail loop of pick-bucket.
+  (def- pick-bucket-loop ((bs (list i64)) (cs (list i64)) (b i64) (nnz i64) (i i64)) -> i64
+    (cond ((null bs) -1) ((and (fx>= (car bs) b) (fx<= nnz (car cs))) i)
+          (t (pick-bucket-loop (cdr bs) (cdr cs) b nnz (fx+ i 1)))))
+
+  ;; Index of bucket value v in buckets, or -1.
+  (def bucket-index ((buckets (list i64)) (v i64)) -> i64
+    (bucket-index-loop buckets v 0))
+
+  ;; Tail loop of bucket-index.
+  (def- bucket-index-loop ((bs (list i64)) (v i64) (i i64)) -> i64
+    (cond ((null bs) -1) ((fx= (car bs) v) i) (t (bucket-index-loop (cdr bs) v (fx+ i 1)))))
+
+  ;; Maps a CLI engine name to the table engine symbol ('fp32, 'bf16, 'int8, 'int4), or nil.
+  (def engine-from-string ((s str)) -> (? sym)
+    (cond
+      ((or (equal s "fp32") (equal s "fused")) 'fp32)
+      ((equal s "bf16") 'bf16)
+      ((equal s "int8") 'int8)
+      ((equal s "int4") 'int4)
+      (t nil)))
+
+  ;; Appends n zero bytes from a shared zero block (slices, never per-byte pushes).
+  (def- sb-zeros ((sb !strbuf) (zeros str) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (let* ((k (if (fx> n (len zeros)) (len zeros) n))
+             ((s1 !strbuf) (strbuf-push-slice! sb zeros 0 k)))
+        (sb-zeros s1 zeros (fx- n k)))))
+
+  ;; Appends the 8-byte little-endian value v n times.
+  (def- sb-repeat-u64 ((sb !strbuf) (v i64) (n i64)) -> !strbuf
+    (sb-repeat-str sb (bytes-u64 v) n))
+
+  ;; Appends chunk n times.
+  (def- sb-repeat-str ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-str! sb chunk))) (sb-repeat-str s1 chunk (fx- n 1)))))
+
+  ;; Appends an i64 id list as little-endian u64 words.
+  (def- sb-push-ids ((sb !strbuf) (ids (list i64))) -> !strbuf
+    (if (null ids) sb (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 (car ids))))) (sb-push-ids s1 (cdr ids)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Request packing: fixed-shape dense rows and the fused CSR tensor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packing source of a validated application/x-alien-recsys body: #('w raw b feature-pos nnz).
+  ;; feature-pos holds the byte offset of each table's CSR offsets block (copied verbatim later).
+  (def wire-source ((raw str) (nd i64) (nt i64)) -> (vec any)
+    (let* ((b (bytes-u32-at raw 8))
+           (pos0 (fx+ 20 (fx* (fx* b nd) 4)))
+           (fp (wire-fpos raw b 0 nt pos0 nil)))
+      (vec 'w raw b (apply vec (car fp)) (cdr fp))))
+
+  ;; Collects (positions . total-nnz) of every table block of a validated wire body.
+  (def- wire-fpos ((raw str) (b i64) (t-idx i64) (nt i64) (pos i64) (acc (list i64))) -> (pair (list i64) i64)
+    (if (fx>= t-idx nt)
+      (cons (reverse acc) (wire-nnz raw b acc 0))
+      (let ((nnz (bytes-i64-at raw (fx+ pos (fx* b 8)))))
+        (wire-fpos raw b (fx+ t-idx 1) nt (fx+ (fx+ pos (fx* (fx+ b 1) 8)) (fx* nnz 8)) (cons pos acc)))))
+
+  ;; Sums the final CSR offset (bag total) of every table block position in ps.
+  (def- wire-nnz ((raw str) (b i64) (ps (list i64)) (acc i64)) -> i64
+    (if (null ps) acc (wire-nnz raw b (cdr ps) (fx+ acc (bytes-i64-at raw (fx+ (car ps) (fx* b 8)))))))
+
+  ;; Packing source of a parsed PredictRequest: #('p items b sparse-vecs nnz) (sparse bags as vectors).
+  (def parsed-source ((req rs/PredictRequest)) -> (vec any)
+    (let ((items (rs/predictrequest-items req)))
+      (vec 'p items (len items) (apply vec (item-sparse-vecs items)) (items-nnz items 0))))
+
+  ;; Each item's sparse bag list as a vector.
+  (def- item-sparse-vecs ((items (list rs/PredictItem))) -> (list any)
+    (if (null items) nil (cons (apply vec (rs/predictitem-sparse (car items))) (item-sparse-vecs (cdr items)))))
+
+  ;; Total ids over every bag of items.
+  (def- items-nnz ((items (list rs/PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (items-nnz (cdr items) (bags-nnz (rs/predictitem-sparse (car items)) acc))))
+
+  ;; Adds bag lengths onto acc.
+  (def- bags-nnz ((bags (list (list i64))) (acc i64)) -> i64
+    (if (null bags) acc (bags-nnz (cdr bags) (fx+ acc (len (car bags))))))
+
+  ;; Item count of a packing source.
+  (def source-items ((src (vec any))) -> i64
+    (at src 2))
+
+  ;; Id count of a packing source.
+  (def source-nnz ((src (vec any))) -> i64
+    (at src 4))
+
+  ;; Ids that table t contributes from src.
+  (def- src-table-nnz ((src (vec any)) (t-idx i64)) -> i64
+    (if (eq (at src 0) 'w)
+      (bytes-i64-at (at src 1) (fx+ (at (at src 3) t-idx) (fx* (at src 2) 8)))
+      (sv-table-nnz (at src 3) t-idx 0 (at src 2) 0)))
+
+  ;; Sums bag t lengths over items [i, n) of a parsed source.
+  (def- sv-table-nnz ((sv (vec any)) (t-idx i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (sv-table-nnz sv t-idx (fx+ i 1) n (fx+ acc (len (at (at sv i) t-idx))))))
+
+  ;; Dense f32 bytes [bucket, nd]: wire blocks are copied verbatim, parsed rows rounded to binary32, the tail
+  ;; rows zero-filled from the shared zero block.
+  (def pack-dense ((srcs (list (vec any))) (nd i64) (bucket i64) (zeros str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx* (fx* bucket nd) 4)))
+           ((s1 !strbuf) (sb-dense-srcs s0 srcs nd))
+           (used (fx* (srcs-items srcs 0) nd)))
+      (strbuf-to-str (sb-zeros s1 zeros (fx* (fx- (fx* bucket nd) used) 4)))))
+
+  ;; Total items of srcs.
+  (def- srcs-items ((srcs (list (vec any))) (acc i64)) -> i64
+    (if (null srcs) acc (srcs-items (cdr srcs) (fx+ acc (at (car srcs) 2)))))
+
+  ;; Appends every source's dense rows.
+  (def- sb-dense-srcs ((sb !strbuf) (srcs (list (vec any))) (nd i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let ((src (car srcs)))
+        (if (eq (at src 0) 'w)
+          (let (((s1 !strbuf) (strbuf-push-slice! sb (at src 1) 20 (fx+ 20 (fx* (fx* (at src 2) nd) 4)))))
+            (sb-dense-srcs s1 (cdr srcs) nd))
+          (let (((s1 !strbuf) (sb-dense-items sb (at src 1))))
+            (sb-dense-srcs s1 (cdr srcs) nd))))))
+
+  ;; Appends parsed items' dense rows rounded to binary32.
+  (def- sb-dense-items ((sb !strbuf) (items (list rs/PredictItem))) -> !strbuf
+    (if (null items)
+      sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (rs/pack-f64-list-f32-bytes (rs/predictitem-dense (car items))))))
+        (sb-dense-items s1 (cdr items)))))
+
+  ;; Fused CSR i64 tensor [nt * bucket + 1 + cap]: table-major bag offsets shifted by nt * bucket + 1 (so they
+  ;; index the id region of the same tensor; padded rows repeat the table's running offset as empty bags),
+  ;; then the ids table-major in request order, zero-filled up to cap. Pass it as both TBE indices and offsets.
+  (def pack-csr ((srcs (list (vec any))) (nt i64) (bucket i64) (cap i64) (zeros str)) -> str
+    (let* ((base (fx+ (fx* nt bucket) 1))
+           (b (srcs-items srcs 0))
+           (nnz (srcs-nnz srcs 0))
+           ((s0 !strbuf) (strbuf-new (fx* (fx+ base cap) 8)))
+           ((s1 !strbuf) (strbuf-push-str! s0 (bytes-u64 base)))
+           ((s2 !strbuf) (sb-offs-tables s1 srcs 0 nt (fx- bucket b) base))
+           ((s3 !strbuf) (sb-ids-tables s2 srcs 0 nt)))
+      (strbuf-to-str (sb-zeros s3 zeros (fx* (fx- cap nnz) 8)))))
+
+  ;; Total ids of srcs.
+  (def- srcs-nnz ((srcs (list (vec any))) (acc i64)) -> i64
+    (if (null srcs) acc (srcs-nnz (cdr srcs) (fx+ acc (at (car srcs) 4)))))
+
+  ;; Appends table-major offsets for tables [t, nt) carrying the running absolute offset cur.
+  (def- sb-offs-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64) (pad i64) (cur i64)) -> !strbuf
+    (if (fx>= t-idx nt)
+      sb
+      (let* (((s1 !strbuf) (sb-offs-srcs sb srcs t-idx cur))
+             (cur2 (fx+ cur (tbl-nnz srcs t-idx 0)))
+             ((s2 !strbuf) (sb-repeat-u64 s1 cur2 pad)))
+        (sb-offs-tables s2 srcs (fx+ t-idx 1) nt pad cur2))))
+
+  ;; Ids of table t over every source.
+  (def- tbl-nnz ((srcs (list (vec any))) (t-idx i64) (acc i64)) -> i64
+    (if (null srcs) acc (tbl-nnz (cdr srcs) t-idx (fx+ acc (src-table-nnz (car srcs) t-idx)))))
+
+  ;; Appends table t offsets of every source starting from the running absolute offset cur.
+  (def- sb-offs-srcs ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (cur i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let* ((src (car srcs))
+             ((s1 !strbuf) (if (eq (at src 0) 'w)
+                             (sb-wire-offs sb (at src 1) (at (at src 3) t-idx) 1 (at src 2) cur)
+                             (sb-item-offs sb (at src 3) t-idx 0 (at src 2) cur))))
+        (sb-offs-srcs s1 (cdr srcs) t-idx (fx+ cur (src-table-nnz src t-idx))))))
+
+  ;; Appends cur + offs[i] for wire offsets i in [i, b] at byte position opos.
+  (def- sb-wire-offs ((sb !strbuf) (raw str) (opos i64) (i i64) (b i64) (cur i64)) -> !strbuf
+    (if (fx> i b)
+      sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 (fx+ cur (bytes-i64-at raw (fx+ opos (fx* i 8))))))))
+        (sb-wire-offs s1 raw opos (fx+ i 1) b cur))))
+
+  ;; Appends running offsets of bag t for parsed items [i, n).
+  (def- sb-item-offs ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64) (cur i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((nxt (fx+ cur (len (at (at sv i) t-idx))))
+             ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+        (sb-item-offs s1 sv t-idx (fx+ i 1) n nxt))))
+
+  ;; Appends the ids of tables [t, nt) in source order (wire value blocks copied verbatim).
+  (def- sb-ids-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64)) -> !strbuf
+    (if (fx>= t-idx nt)
+      sb
+      (let (((s1 !strbuf) (sb-ids-srcs sb srcs t-idx)))
+        (sb-ids-tables s1 srcs (fx+ t-idx 1) nt))))
+
+  ;; Appends table t ids of every source.
+  (def- sb-ids-srcs ((sb !strbuf) (srcs (list (vec any))) (t-idx i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let ((src (car srcs)))
+        (if (eq (at src 0) 'w)
+          (let* ((raw (at src 1))
+                 (b (at src 2))
+                 (opos (at (at src 3) t-idx))
+                 (vpos (fx+ opos (fx* (fx+ b 1) 8)))
+                 (nnz (bytes-i64-at raw (fx+ opos (fx* b 8))))
+                 ((s1 !strbuf) (strbuf-push-slice! sb raw vpos (fx+ vpos (fx* nnz 8)))))
+            (sb-ids-srcs s1 (cdr srcs) t-idx))
+          (let (((s1 !strbuf) (sb-item-ids sb (at src 3) t-idx 0 (at src 2))))
+            (sb-ids-srcs s1 (cdr srcs) t-idx))))))
+
+  ;; Appends bag t ids of parsed items [i, n).
+  (def- sb-item-ids ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (sb-push-ids sb (at (at sv i) t-idx))))
+        (sb-item-ids s1 sv t-idx (fx+ i 1) n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Jagged HSTU packing (history ++ candidate per sequence)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Token count of an HSTU item (history plus its candidate token).
+  (def- hstu-item-len ((it rs/PredictItem)) -> i64
+    (let ((sp (rs/predictitem-sparse it)))
+      (fx+ (len (car sp)) (len (car (cdr sp))))))
+
+  ;; Packs items into the two fixed-shape HSTU inputs for a bucket of B sequences of at most s tokens:
+  ;; (token-csr . seq-offsets). token-csr = [Lc + 1 offsets shifted by Lc + 1 | Lc ids] with Lc = B * s (one id
+  ;; per real token, empty bags for padding tokens); seq-offsets [2B + 1] = the real sequences, then trailing
+  ;; padding sequences of at most s tokens covering [L, Lc), then empty sequences.
+  (def pack-hstu ((items (list rs/PredictItem)) (bucket i64) (s i64) (zeros str)) -> (pair str str)
+    (let* ((lc (fx* bucket s))
+           (base (fx+ lc 1))
+           (l (hstu-total items 0))
+           ((t0 !strbuf) (strbuf-new (fx* (fx+ base lc) 8)))
+           ((t1 !strbuf) (sb-arange-u64 t0 base (fx+ base l)))
+           ((t2 !strbuf) (sb-repeat-u64 t1 (fx+ base l) (fx- lc l)))
+           ((t3 !strbuf) (sb-hstu-ids t2 items))
+           ((t4 !strbuf) (sb-zeros t3 zeros (fx* (fx- lc l) 8)))
+           ((q0 !strbuf) (strbuf-new (fx* (fx+ (fx* 2 bucket) 1) 8)))
+           ((q1 !strbuf) (strbuf-push-str! q0 (bytes-u64 0)))
+           ((q2 !strbuf) (sb-seq-offs q1 items 0))
+           ((q3 !strbuf) (sb-tail-seqs q2 l lc s))
+           (used (fx+ (fx+ 1 (len items)) (fx/ (fx+ (fx- lc l) (fx- s 1)) s)))
+           ((q4 !strbuf) (sb-repeat-u64 q3 lc (fx- (fx+ (fx* 2 bucket) 1) used))))
+      (cons (strbuf-to-str t4) (strbuf-to-str q4))))
+
+  ;; Total tokens of items.
+  (def- hstu-total ((items (list rs/PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (hstu-total (cdr items) (fx+ acc (hstu-item-len (car items))))))
+
+  ;; Appends u64 values lo, lo + 1, ..., hi (inclusive).
+  (def- sb-arange-u64 ((sb !strbuf) (lo i64) (hi i64)) -> !strbuf
+    (if (fx> lo hi) sb (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 lo)))) (sb-arange-u64 s1 (fx+ lo 1) hi))))
+
+  ;; Appends every item's history ids then its candidate id.
+  (def- sb-hstu-ids ((sb !strbuf) (items (list rs/PredictItem))) -> !strbuf
+    (if (null items)
+      sb
+      (let* ((sp (rs/predictitem-sparse (car items)))
+             ((s1 !strbuf) (sb-push-ids sb (car sp)))
+             ((s2 !strbuf) (sb-push-ids s1 (car (cdr sp)))))
+        (sb-hstu-ids s2 (cdr items)))))
+
+  ;; Appends cumulative real sequence ends.
+  (def- sb-seq-offs ((sb !strbuf) (items (list rs/PredictItem)) (cur i64)) -> !strbuf
+    (if (null items)
+      sb
+      (let* ((nxt (fx+ cur (hstu-item-len (car items))))
+             ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+        (sb-seq-offs s1 (cdr items) nxt))))
+
+  ;; Appends padding sequence ends from pos to lc in steps of at most s (ceil((lc - pos) / s) entries).
+  (def- sb-tail-seqs ((sb !strbuf) (pos i64) (lc i64) (s i64)) -> !strbuf
+    (if (fx>= pos lc)
+      sb
+      (let* ((nxt (if (fx> (fx+ pos s) lc) lc (fx+ pos s)))
+             ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+        (sb-tail-seqs s1 nxt lc s))))
+
+  ;; Row index of the last token (the candidate) of every real sequence, in order.
+  (def hstu-last-rows ((items (list rs/PredictItem))) -> (list i64)
+    (hstu-last-loop items 0 nil))
+
+  ;; Tail loop of hstu-last-rows.
+  (def- hstu-last-loop ((items (list rs/PredictItem)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null items)
+      (reverse acc)
+      (let ((nxt (fx+ cur (hstu-item-len (car items)))))
+        (hstu-last-loop (cdr items) nxt (cons (fx- nxt 1) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan legalization for the CUDA executor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Legalizes a v2.5 plan spec (n-inputs out-reg op-lines) for the fixed-shape GPU engine. refmap maps request
+  ;; refs (p:2 -> p:1 for the fused CSR) and resident refs (p:k -> h:handle); quant is nil or (q-ref qp-ref bits).
+  ;; Returns (out-reg . lines) whose constant refs are "@ONES<n>" / "@INV<n>" placeholders (see resolve-consts).
+  (def legalize-plan ((lines (list str)) (out-reg i64) (refmap (map str str)) (quant (? (list any))))
+    -> (pair i64 (list str))
+    (let ((r (lg-loop lines 0 refmap quant nil 0)))
+      (cons (str-reg (get (car r) (cat "r:" (str out-reg)))) (reverse (cdr r)))))
+
+  ;; Parses the register number of an "r:N" ref.
+  (def- str-reg ((ref str)) -> i64
+    (let ((v (strx/parse-int-strict (sub ref 2 (len ref))))) (if (null v) -1 v)))
+
+  ;; Rewrites lines one by one, recording old-register -> new-register refs; returns (refmap . reversed-lines).
+  (def- lg-loop ((lines (list str)) (old i64) (refmap (map str str)) (quant (? (list any)))
+                 (acc (list str)) (n-out i64)) -> (pair (map str str) (list str))
+    (if (null lines)
+      (cons refmap acc)
+      (let* ((toks (lg-subst (strx/split-ws (car lines)) refmap))
+             (new (lg-rewrite toks n-out quant))
+             (n2 (fx+ n-out (len new)))
+             (rm2 (put refmap (cat "r:" (str old)) (cat "r:" (str (fx- n2 1))))))
+        (lg-loop (cdr lines) (fx+ old 1) rm2 quant (rev-onto new acc) n2))))
+
+  ;; Prepends xs reversed onto acc.
+  (def- rev-onto ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Substitutes mapped refs in a token list.
+  (def- lg-subst ((toks (list str)) (refmap (map str str))) -> (list str)
+    (if (null toks) nil (cons (map-get-or refmap (car toks) (car toks)) (lg-subst (cdr toks) refmap))))
+
+  ;; Rewrites one substituted op (registers of new ops start at n-out) into CUDA-capable lines.
+  (def- lg-rewrite ((toks (list str)) (n-out i64) (quant (? (list any)))) -> (list str)
+    (let ((v (car toks)))
+      (cond
+        ((and (equal v "TBE_FWD") (not (null quant)))
+         (list (string-join (append (list "TBE_QUANT_FWD" (nth 0 quant) (nth 1 quant))
+                                    (append (take-n (cdr (cdr toks)) 7) (list (nth 2 quant) (nth 9 toks))))
+                            " ")))
+        ((equal v "CONCAT2") (lg-concat2 toks n-out))
+        ((and (equal v "REDUCE_AXIS") (equal (nth 5 toks) "1") (equal (nth 1 toks) "max"))
+         (lg-rowmax (nth 2 toks) (strx/parse-int-strict (nth 3 toks)) (strx/parse-int-strict (nth 4 toks)) n-out nil))
+        ((and (equal v "REDUCE_AXIS") (equal (nth 5 toks) "1") (member-str (nth 1 toks) (list "sum" "mean")))
+         (list (cat "GEMM_EPI none " (nth 2 toks) " @" (if (equal (nth 1 toks) "sum") "ONES" "INV") (nth 4 toks)
+                    " none none " (nth 3 toks) " 1 " (nth 4 toks) " 0 1")))
+        ((and (equal v "COPY_STRIDED") (equal (nth 2 toks) "2") (equal (nth 5 toks) "1,0")) (lg-bcast toks))
+        (t (list (string-join toks " "))))))
+
+  ;; First n elements of xs.
+  (def- take-n ((xs (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+  ;; CONCAT2 a b rows ac bc -> strided copy of a into columns [0, ac), of b into [ac, ac + bc), then add.
+  (def- lg-concat2 ((toks (list str)) (n-out i64)) -> (list str)
+    (let* ((rows (nth 3 toks)) (ac (nth 4 toks)) (bc (nth 5 toks))
+           (w (fx+ (strx/parse-int-strict ac) (strx/parse-int-strict bc)))
+           (total (str (fx* (strx/parse-int-strict rows) w))))
+      (list (cat "COPY_STRIDED " (nth 1 toks) " 2 0 " rows "," ac " " ac ",1 " total " 0 " (str w) ",1")
+            (cat "COPY_STRIDED " (nth 2 toks) " 2 0 " rows "," bc " " bc ",1 " total " " ac " " (str w) ",1")
+            (cat "EW_BINARY add r:" (str n-out) " r:" (str (fx+ n-out 1))))))
+
+  ;; Exact row max of x [rows, w] from CUDA plan ops (new registers from n): each round keeps the elementwise f32
+  ;; EW_BINARY max (an ordered compare/select that never rounds, overflows or cancels; NaN propagates) of the
+  ;; overlapping column halves [0, h) and [w - h, w), h = ceil(w / 2) (max is idempotent); w = 1 is a copy.
+  (def- lg-rowmax ((x str) (rows i64) (w i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((and (fx<= w 1) (null acc)) (list (cat "GEMM_EPI none " x " @ONES1 none none " (str rows) " 1 1 0 0")))
+      ((fx<= w 1) (reverse acc))
+      (t (let* ((h (fx/ (fx+ w 1) 2))
+                (r (lambda ((k i64)) -> str (cat "r:" (str (fx+ n k)))))
+                (sl (lambda ((off i64)) -> str
+                      (cat "COPY_STRIDED " x " 2 " (str off) " " (str rows) "," (str h) " " (str w) ",1 " (str (fx* rows h))
+                           " 0 " (str h) ",1"))))
+           (lg-rowmax (r 2) rows h (fx+ n 3)
+                      (rev-onto (list (sl 0) (sl (fx- w h)) (cat "EW_BINARY max " (r 0) " " (r 1))) acc))))))
+
+  ;; Row broadcast COPY_STRIDED x 2 0 rows,cols 1,0 ... -> K = 1 GEMM x [rows, 1] @ ones [cols, 1]^T.
+  (def- lg-bcast ((toks (list str))) -> (list str)
+    (let* ((sh (strx/split-char (nth 4 toks) ","))
+           (rows (car sh)) (cols (car (cdr sh))))
+      (list (cat "GEMM_EPI none " (nth 1 toks) " @ONES" cols " none none " rows " " cols " 1 0 1"))))
+
+  ;; Collects the distinct "@..." constant placeholders of lines.
+  (def- const-refs ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) acc (const-refs (cdr lines) (const-toks (strx/split-ws (car lines)) acc))))
+
+  ;; Adds the new "@..." tokens of toks to acc.
+  (def- const-toks ((toks (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null toks) acc)
+      ((and (strx/starts-with (car toks) "@") (not (member-str (car toks) acc))) (const-toks (cdr toks) (cons (car toks) acc)))
+      (t (const-toks (cdr toks) acc))))
+
+  ;; Returns t iff s is in xs (equal: strings and integers).
+  (def- member-str ((s any) (xs (list any))) -> bool
+    (cond ((null xs) nil) ((equal (car xs) s) t) (t (member-str s (cdr xs)))))
+
+  ;; Raw f32 bytes of n copies of v.
+  (def- f32-fill-bytes ((n i64) (v f64)) -> str
+    (let (((s0 !strbuf) (strbuf-new (fx* n 4))))
+      (strbuf-to-str (sb-repeat-str s0 (rs/pack-f64-list-f32-bytes (list v)) n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Jagged HSTU plan (CUDA-graph safe: TBE token lookup, causal SiLU attention, residual GEMMs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one line and returns (lines' . "r:<reg>").
+  (def- emit ((lines (list str)) (line str)) -> (pair (list str) str)
+    (cons (cons line lines) (cat "r:" (str (len lines)))))
+
+  ;; Builds the hstu_jagged plan for bucket sequences: p:0 token CSR, p:1 sequence offsets [2B + 1]. ws maps
+  ;; weight names to h: refs. Output: per-token logits [B * s, 1]. Returns (out-reg . lines).
+  (def hstu-jagged-plan ((ws (map str str)) (dm i64) (h i64) (d i64) (nl i64) (s i64) (bucket i64))
+    -> (pair i64 (list str))
+    (let* ((lc (fx* bucket s))
+           (e0 (emit nil (cat "TBE_FWD " (get ws "tbe.w") " " (get ws "tbe.row_offs") " p:0 p:0 none "
+                              (str lc) " 1 " (str dm) " 0")))
+           (r (hstu-layers ws dm h d s lc (fx* 2 bucket) 0 nl (car e0) (cdr e0)))
+           (o (emit (car r) (cat "GEMM_EPI none " (cdr r) " " (get ws "head.w") " " (get ws "head.b") " none "
+                                 (str lc) " 1 " (str dm) " 0 0"))))
+      (cons (fx- (len (car o)) 1) (reverse (car o)))))
+
+  ;; Emits HSTU layers [l, nl): q/k/v/u projections, HSTU_ATTN_FWD, U gating and the residual projection.
+  (def- hstu-layers ((ws (map str str)) (dm i64) (h i64) (d i64) (s i64) (lc i64) (nseq i64) (l i64) (nl i64)
+                     (lines (list str)) (x str)) -> (pair (list str) str)
+    (if (fx>= l nl)
+      (cons lines x)
+      (let* ((hd (fx* h d))
+             (p (cat "hstu." (str l) "."))
+             (proj (lambda ((ls (list str)) (k str)) -> (pair (list str) str)
+                     (emit ls (cat "GEMM_EPI none " x " " (get ws (cat p k)) " none none " (str lc) " " (str hd) " "
+                                   (str dm) " 0 0"))))
+             (q (proj lines "wq"))
+             (k (proj (car q) "wk"))
+             (v (proj (car k) "wv"))
+             (u (proj (car v) "wu"))
+             (a (emit (car u) (cat "HSTU_ATTN_FWD " (cdr q) " " (cdr k) " " (cdr v) " p:1 none " (str nseq) " " (str lc)
+                                   " " (str h) " " (str d) " " (str s) " 0 " (hstu-scale d) " 0 1")))
+             (g (emit (car a) (cat "EW_BINARY mul " (cdr a) " " (cdr u))))
+             (y (emit (car g) (cat "GEMM_EPI none " (cdr g) " " (get ws (cat p "wo")) " none " x " " (str lc) " "
+                                   (str dm) " " (str hd) " 0 0"))))
+        (hstu-layers ws dm h d s lc nseq (fx+ l 1) nl (car y) (cdr y)))))
+
+  ;; Exact 1 / sqrt(d) token for the supported head dims (powers of 4).
+  (def- hstu-scale ((d i64)) -> str
+    (cond ((fx= d 16) "0.25") ((fx= d 64) "0.125") ((fx= d 256) "0.0625") ((fx= d 4) "0.5") (t "1.0")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; hstu_jagged bundle schema
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses an hstu_jagged config map into (ok . #(vocab dm heads head-dim layers max-seq nd)) or (err . msg).
+  (def- parse-hstu-jagged-cfg ((m any)) -> (pair sym any)
+    (if (not (mapp m))
+      (cons 'err "hstu_jagged: config must be an object")
+      (let* ((g (lambda ((k str) (lo i64) (hi i64) (dflt i64)) -> i64
+                  (let ((v (map-get-or m k dflt)))
+                    (if (and (numberp v) (not (f64p v)) (>= v lo) (<= v hi)) v -1))))
+             (vals (list (g "item_vocab" 1 100000000 -1) (g "d_model" 1 4096 -1) (g "num_heads" 1 64 -1)
+                         (g "head_dim" 4 256 -1) (g "num_layers" 1 16 -1) (g "max_seq_len" 2 4096 -1)
+                         (g "num_dense_features" 1 65536 1))))
+        (cond
+          ((member-str -1 vals) (cons 'err "hstu_jagged: config fields out of range"))
+          ((not (member-str (nth 3 vals) (list 4 16 64 256))) (cons 'err "hstu_jagged: head_dim must be 4, 16, 64 or 256"))
+          ((fx> (fx* (nth 0 vals) (nth 1 vals)) 268435456) (cons 'err "hstu_jagged: item table too large"))
+          (t (cons 'ok (apply vec vals)))))))
+
+  ;; Expected tensor shapes of an hstu_jagged bundle.
+  (def- hstu-jagged-shapes ((hc (vec any))) -> (map str (list i64))
+    (let* ((dm (at hc 1)) (hd (fx* (at hc 2) (at hc 3)))
+           (m0 (put (put (put (map) "sparse.item" (list (at hc 0) dm)) "dense.head.w" (list dm 1)) "dense.head.b" (list 1))))
+      (hstu-shape-layers m0 dm hd 0 (at hc 4))))
+
+  ;; Adds the per-layer projection shapes of layers [l, nl).
+  (def- hstu-shape-layers ((m (map str (list i64))) (dm i64) (hd i64) (l i64) (nl i64)) -> (map str (list i64))
+    (if (fx>= l nl)
+      m
+      (let ((p (cat "dense.hstu." (str l) ".")))
+        (hstu-shape-layers (put (put (put (put (put m (cat p "wq") (list dm hd)) (cat p "wk") (list dm hd))
+                                          (cat p "wv") (list dm hd)) (cat p "wu") (list dm hd)) (cat p "wo") (list hd dm))
+                           dm hd (fx+ l 1) nl))))
+
+  ;; Checks a shape map equals the expected one exactly (no missing, extra or mismatched tensors).
+  (def- check-shapes-exact ((want (map str (list i64))) (got (map str (list i64)))) -> (pair sym any)
+    (cond
+      ((not (fx= (len (map-keys want)) (len (map-keys got)))) (cons 'err "hstu_jagged: unexpected or missing tensors"))
+      (t (check-shapes-loop (map-keys want) want got))))
+
+  ;; Tail loop of check-shapes-exact.
+  (def- check-shapes-loop ((ks (list str)) (want (map str (list i64))) (got (map str (list i64)))) -> (pair sym any)
+    (cond
+      ((null ks) (cons 'ok t))
+      ((not (equal (map-get-or got (car ks) nil) (get want (car ks))))
+       (cons 'err (cat "hstu_jagged: missing or mis-shaped tensor " (car ks))))
+      (t (check-shapes-loop (cdr ks) want got))))
+
+  ;; Placeholder DLRM config so hstu_jagged manifests reuse the shared format/version/shard checks.
+  (def- placeholder-cfg () -> (map str any)
+    (map "num_dense_features" 1 "embedding_dim" 1 "table_names" (vec "t") "table_sizes" (vec 1)
+         "dense_arch_layers" (vec 1) "over_arch_layers" (vec 1) "pooling_mode" "sum"))
+
+  ;; Parses any served manifest into (ok . (version model-type cfg shards schema)); hstu_jagged cfg is the
+  ;; parse-hstu-jagged-cfg vector and its schema follows the v2.5 HSTU request shape (history, candidate).
+  (def- parse-manifest ((mstr str)) -> (pair sym any)
+    (let ((jr (sjson/decode mstr)))
+      (if (and (eq (car jr) 'ok) (mapp (cdr jr)) (equal (map-get-or (cdr jr) "model_type" "") "hstu_jagged"))
+        (let* ((m (cdr jr))
+               (rc (parse-hstu-jagged-cfg (map-get-or m "config" nil)))
+               (rm (if (eq (car rc) 'err) rc
+                     (rs/parse-bundle-manifest-meta (sjson/encode (put (put (del m "model_type") "arch" "DLRM")
+                                                                       "config" (placeholder-cfg)))))))
+          (if (eq (car rm) 'err)
+            rm
+            (let ((hc (cdr rc)))
+              (cons 'ok (list (nth 0 (cdr rm)) 'hstu_jagged hc (nth 2 (cdr rm))
+                              (rs/make-serveschema 'hstu (at hc 6) (list "history" "candidate")
+                                                   (list (at hc 0) (at hc 0)) (at hc 1) 1 (fx- (at hc 5) 1)))))))
+        (rs/parse-model-manifest-meta mstr))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Numeric conversions and diagnostics parsing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts raw little-endian f32 bytes to bf16 bytes with round-to-nearest-even (quiet NaN preserved).
+  (def f32-raw-to-bf16 ((raw str)) -> str
+    (let (((s0 !strbuf) (strbuf-new (fx/ (len raw) 2))))
+      (strbuf-to-str (bf16-loop raw 0 (fx/ (len raw) 4) s0))))
+
+  ;; Tail loop of f32-raw-to-bf16.
+  (def- bf16-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((u (bytes-u32-at raw (fx* i 4)))
+             (h (if (fx> (fxand u 2147483647) 2139095040)
+                  (fxor (fxand (fxshr u 16) 32768) 32704)
+                  (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
+             ((s1 !strbuf) (strbuf-push-byte! sb (fxand h 255)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (fxshr h 8))))
+        (bf16-loop raw (fx+ i 1) n s2))))
+
+  ;; Parses "captures=C" and "replays=R" out of a PLAN_INFO payload into (captures . replays).
+  (def parse-plan-info ((payload str)) -> (pair i64 i64)
+    (cons (kv-int (strx/split-ws payload) "captures=") (kv-int (strx/split-ws payload) "replays=")))
+
+  ;; Integer value of the first "<prefix>N" token, or -1.
+  (def- kv-int ((toks (list str)) (prefix str)) -> i64
+    (cond
+      ((null toks) -1)
+      ((strx/starts-with (car toks) prefix)
+       (let ((v (strx/parse-int-strict (sub (car toks) (len prefix) (len (car toks)))))) (if (null v) -1 v)))
+      (t (kv-int (cdr toks) prefix))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ACR-safe daemon transport (SHM ring, AF_UNIX fallback, blob uploads; no mmap)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Live alien-ml-rt session: process handle, AF_UNIX socket, backend, session dir, SHM ring (0 = AF_UNIX), the
+  ;; largest host table string before chunked upload, and the daemon pid (0 when unknown; never reaped before stop).
+  (struct SgSess
+    (proc i64)
+    (sock i64)
+    (backend str)
+    (dir str)
+    (shm i64)
+    (cap i64)
+    (chunk i64)
+    (pid i64))
+
+  ;; Session with a different table chunk size (positive multiple of 4 bytes; tests use tiny chunks to cover
+  ;; the assembled-upload path on small bundles).
+  (def sg-with-table-chunk ((s SgSess) (bytes i64)) -> SgSess
+    (sgsess-with-chunk s (if (fx< bytes 4) 4 (fx* 4 (fx/ bytes 4)))))
+
+  ;; Positive per-RPC request ID from the monotonic clock.
+  (def- req-id () -> i64 !io
+    (fx+ 1 (fxand (sys-time-ns) 1073741823)))
+
+  ;; Negotiates SHM_INIT / attach / SHM_ENTER over the socket; returns (ring . capacity) or (0 . 0).
+  (def- shm-enable! ((fd i64)) -> (pair i64 i64) (!net !try)
+    (let* ((w1 (xa-try (lambda () (unix-write-bounded fd "V1 2 SHM_INIT 4194304\n" 30000))))
+           (r1 (if (eq (at w1 0) 'ok) (xa-try (lambda () (unix-read-line-bounded fd 65536 30000))) (vec 'err nil)))
+           (parts (if (and (eq (at r1 0) 'ok) (stringp (at r1 1))) (strx/split-ws (strx/rstrip-nl (at r1 1))) nil)))
+      (if (or (not (fx= (len parts) 5)) (not (equal (nth 0 parts) "OK")) (not (equal (nth 2 parts) "SHM")))
+        (cons 0 0)
+        (let ((att (xa-try (lambda () (shm-ring-attach (nth 3 parts))))))
+          (if (or (not (eq (at att 0) 'ok)) (not (numberp (at att 1))) (fx<= (at att 1) 0))
+            (cons 0 0)
+            (let* ((h (at att 1))
+                   (w2 (xa-try (lambda () (unix-write-bounded fd "V1 3 SHM_ENTER\n" 30000))))
+                   (r2 (if (eq (at w2 0) 'ok) (xa-try (lambda () (unix-read-line-bounded fd 65536 30000))) (vec 'err nil))))
+              (if (and (eq (at r2 0) 'ok) (stringp (at r2 1)) (equal (strx/rstrip-nl (at r2 1)) "OK 3 SHM_READY"))
+                (cons h 4194304)
+                (progn (xa-try (lambda () (shm-ring-close h))) (cons 0 0)))))))))
+
+  ;; Spawns launcher --backend backend, reads READY within 120 s, connects AF_UNIX and negotiates SHM unless shm-off
+  ;; (then every RPC uses the AF_UNIX line protocol). Every failure terminates and reaps the daemon with bounded waits.
+  (def- sess-start! ((launcher str) (backend str) (shm-off bool)) -> (pair sym any) (!io !fs-ro !net !exec !actors !try)
+    (let ((sp (xa-try (lambda () (proc-spawn (list launcher "--backend" backend))))))
+      (if (not (eq (at sp 0) 'ok))
+        (cons 'err (cat "daemon spawn failed: " (str (at sp 1))))
+        (let* ((ph (at sp 1))
+               (rl (read-line-within! ph 120000))
+               (pid (launcher-pid launcher))
+               (parts (if (and (eq (at rl 0) 'ok) (stringp (at rl 1))) (strx/split-ws (strx/trim (at rl 1))) nil))
+               (cn (if (and (fx= (len parts) 4) (equal (car parts) "READY"))
+                     (xa-try (lambda () (unix-connect (nth 1 parts))))
+                     (vec 'err "daemon READY handshake failed or timed out"))))
+          (if (or (not (eq (at cn 0) 'ok)) (not (numberp (at cn 1))) (fx< (at cn 1) 0))
+            (progn (reap-daemon! ph pid 0) (cons 'err (if (stringp (at cn 1)) (at cn 1) "daemon connect failed")))
+            (let ((shm (if shm-off (cons 0 0) (shm-enable! (at cn 1)))))
+              (cons 'ok (make-sgsess ph (at cn 1) (nth 3 parts) (nth 2 parts) (car shm) (cdr shm) 134217728 pid))))))))
+
+  ;; Reads one stdout line of child ph within ms (a helper actor blocks on the pipe); returns #(ok line) or #(err msg).
+  (def- read-line-within! ((ph i64) (ms i64)) -> (vec any) (!io !exec !actors !try)
+    (let* ((me (self)) (ref (sys-time-ns)))
+      (spawn (lambda () (send me (list 'sg-line ref (xa-try (lambda () (proc-read-line ph)))))) nil)
+      (recv-match ((list 'sg-line r v) :when (fx= r ref) v) ((:after ms) (vec 'err "timed out")))))
+
+  ;; Daemon pid recorded by the launcher before it exec'ed the daemon (0 when absent).
+  (def- launcher-pid ((launcher str)) -> i64 (!fs-ro !try)
+    (let ((v (strx/parse-int-strict (strx/trim (sh/read-file-or (cat launcher ".pid") ""))))) (if (null v) 0 v)))
+
+  ;; True while pid runs (not a zombie). Our unreaped child's pid cannot be recycled, so the check is safe.
+  (def- pid-running-p ((pid i64)) -> bool (!fs-ro !try)
+    (let* ((st (sh/read-file-or (cat "/proc/" (str pid) "/stat") ""))
+           (i (strx/last-index-of st ")")))
+      (and (fx> pid 1) (fx> i 0) (fx> (len st) (fx+ i 2)) (not (fx= (byte st (fx+ i 2)) 90)))))
+
+  ;; Polls up to tries x 50 ms for pid to exit; true once it has.
+  (def- await-pid-exit! ((pid i64) (tries i64)) -> bool (!fs-ro !exec !try)
+    (cond ((not (pid-running-p pid)) t) ((fx<= tries 0) nil)
+          (t (progn (sh/exec-cmd (list "sleep" "0.05") "") (await-pid-exit! pid (fx- tries 1))))))
+
+  ;; Bounded reap: waits grace-tries x 50 ms, then SIGTERM (2 s), then SIGKILL (2 s), and only then a proc-wait that
+  ;; a helper actor runs with a 5 s deadline (it drains stdout, which a surviving pipe owner could hold open). True only
+  ;; when the daemon is confirmed gone and reaped; with an unknown pid (the launcher never exec'ed it) only the bounded
+  ;; proc-wait runs.
+  (def- reap-daemon! ((ph i64) (pid i64) (grace-tries i64)) -> bool (!io !fs-ro !exec !actors !try)
+    (let* ((g1 (or (fx<= pid 1) (await-pid-exit! pid grace-tries)))
+           (g2 (or g1 (progn (sh/exec-cmd (list "kill" "-TERM" (str pid)) "") (await-pid-exit! pid 40))))
+           (g3 (or g2 (progn (sh/exec-cmd (list "kill" "-KILL" (str pid)) "") (await-pid-exit! pid 40)))))
+      (and g3 (wait-within! ph 5000))))
+
+  ;; proc-wait on ph in a helper actor; true when it returned within ms.
+  (def- wait-within! ((ph i64) (ms i64)) -> bool (!io !exec !actors !try)
+    (let* ((me (self)) (ref (sys-time-ns)))
+      (spawn (lambda () (send me (list 'sg-wait ref (xa-try (lambda () (proc-wait ph)))))) nil)
+      (recv-match ((list 'sg-wait r v) :when (fx= r ref) (eq (at v 0) 'ok)) ((:after ms) nil))))
+
+  ;; Exchanges one request (text line or binary SHM frame) with a timeout; returns (ok . reply) or (err . msg). The
+  ;; AF_UNIX fallback fits the builtin bounds (timeout <= 60 s, reply line <= 16 MiB; the daemon answers large
+  ;; downloads with BLOB paths and uploads go through BLOB_ALLOC, so replies stay short).
+  (def- sess-call! ((s SgSess) (req str) (tmo i64)) -> (pair sym any) (!net !try)
+    (if (fx> (sgsess-shm s) 0)
+      (let ((r (xa-try (lambda () (shm-ring-call (sgsess-shm s) req tmo)))))
+        (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (cons 'ok (at r 1)) (cons 'err "shm call failed or timed out")))
+      (let* ((ms (imax 1 (imin tmo 60000)))
+             (w (xa-try (lambda () (unix-write-bounded (sgsess-sock s) (cat req "\n") ms))))
+             (r (if (eq (at w 0) 'ok) (xa-try (lambda () (unix-read-line-bounded (sgsess-sock s) 16777216 ms))) (vec 'err nil))))
+        (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (cons 'ok (at r 1)) (cons 'err "socket call failed or timed out")))))
+
+  ;; Sends "V1 <id> cmd" and returns the payload after the matching "OK <id>", or (err . reply).
+  (def sg-rpc! ((s SgSess) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((id (str (req-id)))
+           (r (sess-call! s (cat "V1 " id " " cmd) 120000)))
+      (if (eq (car r) 'err)
+        r
+        (let* ((resp (strx/rstrip-nl (cdr r)))
+               (pre (cat "OK " id)))
+          (cond
+            ((equal resp pre) (cons 'ok ""))
+            ((strx/starts-with resp (cat pre " ")) (cons 'ok (sub resp (fx+ (len pre) 1) (len resp))))
+            (t (cons 'err resp)))))))
+
+  ;; RPC returning one integer.
+  (def- rpc-int! ((s SgSess) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let ((r (sg-rpc! s cmd)))
+      (if (eq (car r) 'err) r
+        (let ((v (strx/parse-int-strict (strx/trim (cdr r))))) (if (null v) (cons 'err (cat cmd ": bad reply")) (cons 'ok v))))))
+
+  ;; Binary SHM dtype code of a V1 dtype name.
+  (def- dt-code ((dt str)) -> i64
+    (cond ((equal dt "f32") 0) ((equal dt "i64") 4) ((equal dt "bf16") 8) ((equal dt "u8") 9) ((equal dt "i32") 2) (t -1)))
+
+  ;; Uploads raw bytes as (dtype, numel): binary SHM frame when it fits, else BLOB_ALLOC + write-file + UPLOAD.
+  (def sg-upload! ((s SgSess) (dtype str) (numel i64) (raw str)) -> (pair sym any) (!io !fs !net !try)
+    (if (and (fx> (sgsess-shm s) 0) (fx<= (fx+ 12 (len raw)) (fx- (sgsess-cap s) 64)))
+      (let ((r (sess-call! s (cat (bytes-byte 1) (bytes-byte (dt-code dtype)) (bytes-byte 0) (bytes-byte 0)
+                                  (bytes-u64 numel) raw) 60000)))
+        (if (eq (car r) 'err) r
+          (let ((resp (strx/rstrip-nl (cdr r))))
+            (if (strx/starts-with resp "OK ")
+              (let ((v (strx/parse-int-strict (sub resp 3 (len resp))))) (if (null v) (cons 'err resp) (cons 'ok v)))
+              (cons 'err resp)))))
+      (let ((ra (sg-rpc! s (cat "BLOB_ALLOC " (str (len raw))))))
+        (if (eq (car ra) 'err)
+          ra
+          (let* ((sp (strx/index-of (cdr ra) " "))
+                 (bid (sub (cdr ra) 0 (imax sp 0)))
+                 (path (sub (cdr ra) (fx+ sp 1) (len (cdr ra))))
+                 (ok-path (and (fx> sp 0) (strx/starts-with path (cat (sgsess-dir s) "/")) (not (strx/contains path ".."))))
+                 (w (if ok-path (xa-try (lambda () (write-file path raw))) (vec 'err "unexpected blob path")))
+                 (ru (if (eq (at w 0) 'ok) (rpc-int! s (cat "UPLOAD " bid " " dtype " " (str numel))) (cons 'err (str (at w 1))))))
+            (if (eq (car ru) 'err) (progn (sg-rpc! s (cat "BLOB_ACK " bid)) ru) ru))))))
+
+  ;; Downloads a handle's bytes over the binary SHM frame (DOWNLOAD_INLINE hex fallback).
+  (def sg-download! ((s SgSess) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((r (if (fx> (sgsess-shm s) 0)
+               (sess-call! s (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-u64 h)) 60000)
+               (cons 'err "ERR_TOO_LARGE"))))
+      (cond
+        ((and (eq (car r) 'ok) (fx>= (len (cdr r)) 12) (fx= (byte (cdr r) 0) 0)
+              (fx= (bytes-i64-at (cdr r) 4) (fx- (len (cdr r)) 12)))
+         (cons 'ok (sub (cdr r) 12 (len (cdr r)))))
+        ((and (eq (car r) 'ok) (not (strx/contains (cdr r) "ERR_TOO_LARGE"))) (cons 'err (cat "download failed: " (cdr r))))
+        ((and (eq (car r) 'err) (not (equal (cdr r) "ERR_TOO_LARGE"))) r)
+        (t (let ((d (sg-rpc! s (cat "DOWNLOAD_INLINE " (str h)))))
+             (if (eq (car d) 'err) d
+               (let ((parts (strx/split-ws (cdr d))))
+                 (cond
+                   ((and (fx= (len parts) 2) (equal (car parts) "INLINE")) (cons 'ok ""))
+                   ((and (fx= (len parts) 3) (equal (car parts) "INLINE")) (cons 'ok (strx/hex-to-bytes (nth 2 parts))))
+                   ((and (fx= (len parts) 4) (equal (car parts) "BLOB") (strx/starts-with (nth 2 parts) (cat (sgsess-dir s) "/"))
+                         (not (strx/contains (nth 2 parts) "..")))
+                    (let ((rf (xa-try (lambda () (read-file (nth 2 parts))))))
+                      (sg-rpc! s (cat "BLOB_ACK " (nth 1 parts)))
+                      (if (eq (at rf 0) 'ok) (cons 'ok (at rf 1)) (cons 'err "download: blob read failed"))))
+                   (t (cons 'err (cat "download: unsupported reply " (cdr d))))))))))))
+
+  ;; Frees a handle (errors ignored: a stale handle is already gone).
+  (def sg-free! ((s SgSess) (h i64)) -> bool (!io !net !try)
+    (progn (sg-rpc! s (cat "FREE " (str h))) t))
+
+  ;; Creates an inline plan with n-inputs inputs and one output register; returns (ok . plan-id).
+  (def- plan-create! ((s SgSess) (n-inputs i64) (out-reg i64) (lines (list str))) -> (pair sym any) (!io !net !try)
+    (rpc-int! s (cat "PLAN_CREATE_INLINE " (string-join (append (list (cat "INPUTS " (str n-inputs)) (cat "OUTPUTS 1 " (str out-reg))
+                                                                      (cat "NOPS " (str (len lines))))
+                                                                lines) ";"))))
+
+  ;; Runs a plan donating don; returns (ok . output-handle).
+  (def- plan-run! ((s SgSess) (pid i64) (ins (list i64)) (don (list i64))) -> (pair sym any) (!io !net !try)
+    (let ((r (sg-rpc! s (cat "PLAN_RUN " (str pid) " " (str (len ins)) " " (join-i64 ins " ") " " (str (len don))
+                             (if (null don) "" (cat " " (join-i64 don " ")))))))
+      (if (eq (car r) 'err) r
+        (let ((v (strx/parse-int-strict (car (strx/split-ws (cdr r)))))) (if (null v) (cons 'err "PLAN_RUN: bad reply") (cons 'ok v))))))
+
+  ;; Stops the daemon: bounded SHUTDOWN, ring and socket close, then a bounded reap (3 s grace, SIGTERM, SIGKILL,
+  ;; deadline-bounded proc-wait); true when the daemon was confirmed gone and reaped.
+  (def sg-stop! ((s SgSess)) -> bool (!io !fs-ro !net !exec !actors !try)
+    (let* ((_d (sess-call! s (cat "V1 " (str (req-id)) " SHUTDOWN") 500))
+           (_h (if (fx> (sgsess-shm s) 0) (xa-try (lambda () (shm-ring-close (sgsess-shm s)))) nil))
+           (_c (xa-try (lambda () (unix-close (sgsess-sock s))))))
+      (reap-daemon! (sgsess-proc s) (sgsess-pid s) 60)))
+
+  ;; Queries INFO as a key -> value map (empty on failure).
+  (def sg-info! ((s SgSess)) -> (map str str) (!io !net !try)
+    (let ((r (sg-rpc! s "INFO")))
+      (if (eq (car r) 'err) (map) (kv-map (strx/split-ws (cdr r)) (map)))))
+
+  ;; Parses "k=v" tokens into a map.
+  (def- kv-map ((toks (list str)) (m (map str str))) -> (map str str)
+    (if (null toks)
+      m
+      (let ((i (strx/index-of (car toks) "=")))
+        (kv-map (cdr toks) (if (fx> i 0) (put m (sub (car toks) 0 i) (sub (car toks) (fx+ i 1) (len (car toks)))) m)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Daemon lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes an executable launcher exporting ALIEN_ML_PLAN_CGRAPH=1 plus extra KEY=VALUE pairs (single-quoted) that
+  ;; records its pid in <launcher>.pid before exec'ing rt-bin (same pid; it exits 97 instead when it cannot), so every
+  ;; started daemon has a known pid and stops can be bounded; returns its path.
+  (def sg-write-launcher! ((dir str) (rt-bin str) (env (list str))) -> str (!io !fs !fs-ro !exec !try)
+    (let* ((p (sh/path-join dir (cat "sg_rt_" (str (fxand (sys-time-ns) 16777215)) ".sh")))
+           (_w (write-file p (cat "#!/bin/sh\necho $$ > '" p ".pid' || exit 97\nexport ALIEN_ML_PLAN_CGRAPH=1\n" (env-lines env)
+                                  "exec '" rt-bin "' \"$@\"\n")))
+           (_c (sh/exec-cmd (list "chmod" "+x" p) "")))
+      p))
+
+  ;; Renders "export K='V'" lines (values may not contain quotes or newlines; such pairs are dropped).
+  (def- env-lines ((env (list str))) -> str
+    (cond
+      ((null env) "")
+      ((or (strx/contains (car env) "'") (strx/contains (car env) "\n") (fx< (strx/index-of (car env) "=") 1))
+       (env-lines (cdr env)))
+      (t (let ((i (strx/index-of (car env) "=")))
+           (cat "export " (sub (car env) 0 i) "='" (sub (car env) (fx+ i 1) (len (car env))) "'\n" (env-lines (cdr env)))))))
+
+  ;; Starts alien-ml-rt for backend through a CUDA Graph launcher in dir; returns (ok . SgSess) or (err . msg).
+  ;; The SHM ring is negotiated unless ALIEN_ML_SHM=0 is set here or passed in env (AF_UNIX fallback).
+  (def sg-start-daemon! ((dir str) (rt-bin str) (backend str) (env (list str))) -> (pair sym any)
+    (!io !fs !fs-ro !net !exec !actors !try)
+    (sess-start! (sg-write-launcher! dir rt-bin env) backend
+                 (or (equal (sh/getenv "ALIEN_ML_SHM") "0") (member-str "ALIEN_ML_SHM=0" env))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bundle loader
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads, SHA-256 verifies and decodes every shard; returns (ok . (shapes . raws)) without unpacking floats.
+  (def- read-shards! ((dir str) (shards (list (pair str str))) (shapes (map str (list i64))) (raws (map str str)))
+    -> (pair sym any) (!fs-ro !try)
+    (if (null shards)
+      (cons 'ok (cons shapes raws))
+      (let* ((e (car shards))
+             (rf (sq/read-regular-file-checked! (sh/path-join dir (car e)) (car e) 4294967296))
+             (rd (if (eq (car rf) 'err) rf (rs/decode-safetensors-raw-shard (cdr rf) (cdr e)))))
+        (if (eq (car rd) 'err)
+          rd
+          (read-shards! dir (cdr shards) (merge-loop shapes (car (cdr rd)) (map-keys (car (cdr rd)))) (merge-loop raws (cdr (cdr rd)) (map-keys (cdr (cdr rd)))))))))
+
+  ;; Merges src keys ks into dst (later shards never repeat a key; duplicates keep the newest).
+  (def- merge-loop ((dst (map str any)) (src (map str any)) (ks (list str))) -> (map str any)
+    (if (null ks) dst (merge-loop (put dst (car ks) (get src (car ks))) src (cdr ks))))
+
+  ;; Concatenates the sparse tables in config order into one row-major f32 byte string.
+  (def- concat-tables ((raws (map str str)) (names (list str))) -> str
+    (let (((s0 !strbuf) (strbuf-new 1024)))
+      (strbuf-to-str (concat-loop s0 raws names))))
+
+  ;; Tail loop of concat-tables.
+  (def- concat-loop ((sb !strbuf) (raws (map str str)) (names (list str))) -> !strbuf
+    (if (null names)
+      sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (get raws (cat "sparse." (car names))))))
+        (concat-loop s1 raws (cdr names)))))
+
+  ;; Uploads raw bytes as (dtype, numel) and appends the handle to owned; returns (ok . (h . owned')). On failure
+  ;; every handle of owned is freed, so a loader never strands what it already uploaded.
+  (def- up! ((sess SgSess) (dtype str) (esz i64) (raw str) (owned (list i64))) -> (pair sym any)
+    (!io !fs !net !try)
+    (let ((r (sg-upload! sess dtype (fx/ (len raw) esz) raw)))
+      (if (eq (car r) 'err) (progn (free-all! sess owned) r) (cons 'ok (cons (cdr r) (cons (cdr r) owned))))))
+
+  ;; Total bytes of the named sparse tables.
+  (def- tables-bytes ((raws (map str str)) (names (list str)) (acc i64)) -> i64
+    (if (null names) acc (tables-bytes raws (cdr names) (fx+ acc (len (get raws (cat "sparse." (car names))))))))
+
+  ;; Uploads the concatenated f32 tables as one f32 tensor; returns (ok . handle). Tables up to the session chunk
+  ;; (default 128 MiB: Alien strbufs stop below 512 MiB) go up as one string; larger ones table by table in pieces
+  ;; of at most the chunk, assembled by CUDA_COPY_STRIDED_INTO_F32 (CUDA) or a CONCAT2 fold (CPU).
+  (def- upload-f32-table! ((sess SgSess) (raws (map str str)) (names (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let ((total (tables-bytes raws names 0)))
+      (cond
+        ((fx<= total (sgsess-chunk sess)) (sg-upload! sess "f32" (fx/ total 4) (concat-tables raws names)))
+        ((equal (sgsess-backend sess) "cuda")
+         (let ((rd (rpc-int! sess (cat "ALLOC f32 " (str (fx/ total 4))))))
+           (if (eq (car rd) 'err) rd (copy-pieces! sess raws names (cdr rd) 0 0))))
+        (t (fold-pieces! sess raws names 0 0 0)))))
+
+  ;; End of the next piece [start, end) of table bytes raw.
+  (def- piece-end ((sess SgSess) (raw str) (start i64)) -> i64
+    (imin (len raw) (fx+ start (sgsess-chunk sess))))
+
+  ;; CUDA: uploads every piece of tables [names) from byte start of the first and copies it into dst at f32
+  ;; element off; returns (ok . dst) or frees dst and returns the error.
+  (def- copy-pieces! ((sess SgSess) (raws (map str str)) (names (list str)) (dst i64) (start i64) (off i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null names)
+      (cons 'ok dst)
+      (let* ((raw (get raws (cat "sparse." (car names))))
+             (end (piece-end sess raw start))
+             (n (fx/ (fx- end start) 4))
+             (hu (sg-upload! sess "f32" n (sub raw start end)))
+             (rc (if (eq (car hu) 'err) hu
+                   (sg-rpc! sess (cat "CUDA_COPY_STRIDED_INTO_F32 " (str (cdr hu)) " " (str dst) " 1 0 " (str n) " 1 "
+                                      (str off) " 1"))))
+             (_f (if (eq (car hu) 'ok) (sg-free! sess (cdr hu)) t)))
+        (cond
+          ((eq (car rc) 'err) (progn (sg-free! sess dst) rc))
+          ((fx< end (len raw)) (copy-pieces! sess raws names dst end (fx+ off n)))
+          (t (copy-pieces! sess raws (cdr names) dst 0 (fx+ off n)))))))
+
+  ;; CPU: appends every piece with CONCAT2 (one row) onto the accumulated handle acc of acc-n f32 elements
+  ;; (acc 0 = none yet); returns (ok . handle) or frees acc and returns the error.
+  (def- fold-pieces! ((sess SgSess) (raws (map str str)) (names (list str)) (acc i64) (acc-n i64) (start i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null names)
+      (cons 'ok acc)
+      (let* ((raw (get raws (cat "sparse." (car names))))
+             (end (piece-end sess raw start))
+             (n (fx/ (fx- end start) 4))
+             (hu (sg-upload! sess "f32" n (sub raw start end)))
+             (hc (cond
+                   ((eq (car hu) 'err) hu)
+                   ((fx= acc 0) hu)
+                   (t (rpc-int! sess (cat "CONCAT2 " (str acc) " " (str (cdr hu)) " 1 " (str acc-n) " " (str n))))))
+             (_f (if (and (fx> acc 0) (eq (car hu) 'ok)) (progn (sg-free! sess acc) (sg-free! sess (cdr hu))) t)))
+        (cond
+          ((eq (car hc) 'err) (progn (if (and (fx> acc 0) (eq (car hu) 'err)) (sg-free! sess acc) t) hc))
+          ((fx< end (len raw)) (fold-pieces! sess raws names (cdr hc) (fx+ acc-n n) end))
+          (t (fold-pieces! sess raws (cdr names) (cdr hc) (fx+ acc-n n) 0))))))
+
+  ;; Uploads the concatenated table for engine: f32, bf16 (host RNE; device CAST for chunked tables) or row-wise
+  ;; INT8/INT4 via TBE_QUANT_PACK. Returns (ok . (tbe-hs . owned')) with tbe-hs = (w) or (q qp).
+  (def- upload-table! ((sess SgSess) (engine sym) (raws (map str str)) (names (list str)) (rows i64) (d i64)
+                       (owned (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((and (eq engine 'bf16) (fx<= (tables-bytes raws names 0) (sgsess-chunk sess)))
+       (let ((r (up! sess "bf16" 2 (f32-raw-to-bf16 (concat-tables raws names)) owned)))
+         (if (eq (car r) 'err) r (cons 'ok (cons (list (car (cdr r))) (cdr (cdr r)))))))
+      ((eq engine 'bf16) (derive-table! sess (upload-f32-table! sess raws names) "CAST bf16 " owned))
+      ((or (eq engine 'int8) (eq engine 'int4))
+       (derive-table! sess (upload-f32-table! sess raws names)
+                      (cat "TBE_QUANT_PACK @ " (str rows) " " (str d) " " (if (eq engine 'int4) "4" "8")) owned))
+      (t (let ((r (upload-f32-table! sess raws names)))
+           (if (eq (car r) 'err) r (cons 'ok (cons (list (cdr r)) (cons (cdr r) owned))))))))
+
+  ;; Runs cmd on the f32 table handle of hr ("@" or a trailing position marks the handle), frees the f32 table
+  ;; and returns (ok . (tbe-hs . owned')) with the one or two handles of the reply.
+  (def- derive-table! ((sess SgSess) (hr (pair sym any)) (cmd str) (owned (list i64))) -> (pair sym any)
+    (!io !net !try)
+    (if (eq (car hr) 'err)
+      hr
+      (let* ((full (if (strx/contains cmd "@") (strx/replace-all cmd "@" (str (cdr hr))) (cat cmd (str (cdr hr)))))
+             (q (sg-rpc! sess full))
+             (_f (sg-free! sess (cdr hr)))
+             (hs (if (eq (car q) 'err) nil (map-ints (strx/split-ws (cdr q))))))
+        (cond
+          ((eq (car q) 'err) q)
+          ((or (null hs) (fx> (len hs) 2) (member-str -1 hs))
+           (progn (free-all! sess hs) (cons 'err (cat full ": malformed reply"))))
+          ((fx= (len hs) 1) (cons 'ok (cons hs (cons (car hs) owned))))
+          (t (cons 'ok (cons hs (cons (nth 1 hs) (cons (car hs) owned)))))))))
+
+  ;; Parses integer tokens (-1 for a malformed one).
+  (def- map-ints ((toks (list str))) -> (list i64)
+    (if (null toks)
+      nil
+      (let ((v (strx/parse-int-strict (car toks)))) (cons (if (null v) -1 v) (map-ints (cdr toks))))))
+
+  ;; Uploads dense tensors in key order; returns (ok . (refmap' . owned')) mapping p:(base + i) -> h:handle, or frees
+  ;; owned (everything uploaded so far) and returns the error.
+  (def- upload-dense! ((sess SgSess) (raws (map str str)) (ks (list str)) (i i64) (refmap (map str str))
+                       (owned (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (cons refmap owned))
+      (let ((r (up! sess "f32" 4 (get raws (cat "dense." (car ks))) owned)))
+        (if (eq (car r) 'err)
+          r
+          (upload-dense! sess raws (cdr ks) (fx+ i 1) (put refmap (cat "p:" (str i)) (cat "h:" (str (car (cdr r)))))
+                         (cdr (cdr r)))))))
+
+  ;; Same as upload-dense! (frees owned on failure) but keyed by weight name (hstu_jagged plans name their weights).
+  (def- upload-named! ((sess SgSess) (raws (map str str)) (ks (list str)) (ws (map str str)) (owned (list i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (cons ws owned))
+      (let ((r (up! sess "f32" 4 (get raws (cat "dense." (car ks))) owned)))
+        (if (eq (car r) 'err)
+          r
+          (upload-named! sess raws (cdr ks) (put ws (car ks) (cat "h:" (str (car (cdr r))))) (cdr (cdr r)))))))
+
+  ;; Frees handles best-effort.
+  (def- free-all! ((sess SgSess) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs) t (progn (sg-free! sess (car hs)) (free-all! sess (cdr hs)))))
+
+  ;; Loads a bundle directory for engine ('fp32 'bf16 'int8 'int4) and compiles one plan per bucket. ids-per-bag
+  ;; sizes each bucket's fused-CSR id capacity. Returns (ok . GpuModel) or (err . msg). A failure releases every plan
+  ;; and tensor the load created; when the daemon transport itself failed (timeout), ownership is unknowable and the
+  ;; message starts with "transport failure": the caller must sg-stop! that session instead of reusing it.
+  (def sg-load-bundle! ((sess SgSess) (dir str) (engine sym) (buckets (list i64)) (ids-per-bag i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((mr (if (sq/bundle-dir-p! dir)
+                 (sq/read-regular-file-checked! (sh/path-join dir "manifest.json") "manifest.json" 16777216)
+                 (cons 'err (cat "bundle path is not a readable directory: " dir))))
+           (rm (if (eq (car mr) 'err) mr (parse-manifest (cdr mr)))))
+      (if (eq (car rm) 'err)
+        rm
+        (let* ((meta (cdr rm))
+               (mtype (nth 1 meta))
+               (rr (read-shards! dir (nth 3 meta) (map) (map))))
+          (cond
+            ((eq (car rr) 'err) rr)
+            ((eq mtype 'hstu) (cons 'err "model_type hstu needs LAYERNORM/GATHER plan ops; serve it as hstu_jagged on GPU"))
+            ((and (not (eq engine 'fp32)) (eq mtype 'hstu_jagged)) (cons 'err "hstu_jagged serves the fp32 engine only"))
+            (t (let* ((r (xa-try (lambda () (load-model! sess meta (car (cdr rr)) (cdr (cdr rr)) engine buckets ids-per-bag))))
+                      (res (if (eq (at r 0) 'ok) (at r 1) (cons 'err (str (at r 1))))))
+                 (if (and (eq (car res) 'err) (strx/contains (str (cdr res)) "call failed or timed out"))
+                   (cons 'err (cat "transport failure (discard this session): " (str (cdr res))))
+                   res))))))))
+
+  ;; Validates shapes, then uploads residents and compiles the bucket plans. Plan specs are built (pure, may raise)
+  ;; before the first upload; every allocation step after that returns errors and releases what it created (plans
+  ;; before tensors), so a failed load leaves the session's handle and plan tables as they were.
+  (def- load-model! ((sess SgSess) (meta (list any)) (shapes (map str (list i64))) (raws (map str str))
+                     (engine sym) (buckets (list i64)) (ids-per-bag i64)) -> (pair sym any) (!io !fs !net !try)
+    (if (eq (nth 1 meta) 'hstu_jagged)
+      (load-hstu! sess meta shapes raws buckets)
+      (let* ((mtype (nth 1 meta)) (cfg (nth 2 meta))
+             (rv (rs/validate-model-raw-shapes mtype cfg shapes))
+             (names (if (eq (car rv) 'err) nil (rs/model-table-names mtype cfg)))
+             (specs (if (eq (car rv) 'err) nil (bucket-specs mtype cfg (cdr rv) buckets))))
+        (if (eq (car rv) 'err)
+          rv
+          (let* ((sizes (rs/model-table-sizes mtype cfg))
+                 (rt0 (upload-table! sess engine raws names (sum-i64 sizes 0) (rs/model-emb-dim mtype cfg) nil))
+                 (ro (if (eq (car rt0) 'err) rt0
+                       (up! sess "i64" 8 (rs/pack-i64-list-bytes (rs/table-row-offsets sizes)) (cdr (cdr rt0)))))
+                 (tbe-hs (if (eq (car ro) 'err) nil (car (cdr rt0))))
+                 (rd (if (eq (car ro) 'err) ro
+                       (upload-dense! sess raws (cdr rv) 5 (map "p:2" "p:1" "p:3" (cat "h:" (str (car tbe-hs)))
+                                                                "p:4" (cat "h:" (str (car (cdr ro))))) (cdr (cdr ro))))))
+            (if (eq (car rd) 'err)
+              rd
+              (let ((cr (compile-buckets! sess specs (car (cdr rd)) (quant-refs engine tbe-hs) nil nil)))
+                (if (eq (car cr) 'err)
+                  (progn (free-all! sess (cdr (cdr rd))) cr)
+                  (cons 'ok (make-gpumodel (nth 0 meta) mtype engine cfg (nth 4 meta)
+                                           (rs/serveschema-num-tasks (nth 4 meta)) 0
+                                           (append (car (cdr cr)) (append (cdr (cdr cr)) (cdr (cdr rd)))) tbe-hs buckets
+                                           (car (cdr cr)) (bucket-caps buckets (len names) ids-per-bag)
+                                           (sum-raw-loop raws (map-keys raws) 0)))))))))))
+
+  ;; TBE_QUANT_FWD binding (q-ref qp-ref bits) of a packed INT8 / INT4 table, or nil for f32 / bf16 tables.
+  (def- quant-refs ((engine sym) (tbe-hs (list i64))) -> (? (list any))
+    (if (null (cdr tbe-hs)) nil
+      (list (cat "h:" (str (car tbe-hs))) (cat "h:" (str (car (cdr tbe-hs)))) (if (eq engine 'int4) "4" "8"))))
+
+  ;; Pure per-bucket v2.5 plan specs (n-inputs out-reg lines) of an embedding ranker.
+  (def- bucket-specs ((mtype sym) (cfg any) (dense-ks (list str)) (bs (list i64))) -> (list any)
+    (if (null bs) nil (cons (model-spec mtype cfg dense-ks (car bs)) (bucket-specs mtype cfg dense-ks (cdr bs)))))
+
+  ;; Sums xs.
+  (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Total bytes of the raw tensors ks (all keys: the FP32 parameter footprint).
+  (def- sum-raw-loop ((raws (map str str)) (ks (list str)) (acc i64)) -> i64
+    (if (null ks) acc (sum-raw-loop raws (cdr ks) (fx+ acc (len (get raws (car ks)))))))
+
+  ;; Per-bucket fused-CSR capacities.
+  (def- bucket-caps ((bs (list i64)) (nt i64) (ipb i64)) -> (list i64)
+    (if (null bs) nil (cons (csr-cap (car bs) nt ipb) (bucket-caps (cdr bs) nt ipb))))
+
+  ;; v2.5 plan spec of an embedding ranker at bucket b (FP32 op sequence; tables bound by the refmap).
+  (def- model-spec ((mtype sym) (cfg any) (dense-ks (list str)) (b i64)) -> (list any)
+    (let ((res (append (list "tbe.w" "tbe.row_offs") dense-ks)))
+      (cond
+        ((eq mtype 'mmoe) (rs/compile-mmoe-plan-spec cfg res b))
+        ((eq mtype 'dcnv2) (rs/compile-dcn-plan-spec cfg res b))
+        (t (rs/compile-dlrm-engine-plan-spec cfg 'fused res b)))))
+
+  ;; Legalizes each spec, binds its constants and creates its plan; returns (ok . (plan-ids . const-handles)), or
+  ;; frees every plan and constant it created (plans first) and returns the error.
+  (def- compile-buckets! ((sess SgSess) (specs (list any)) (refmap (map str str)) (quant (? (list any)))
+                          (pids (list i64)) (consts (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null specs)
+      (cons 'ok (cons (reverse pids) consts))
+      (let* ((lt (xa-try (lambda () (legalize-plan (nth 2 (car specs)) (nth 1 (car specs)) refmap quant))))
+             (lg (if (eq (at lt 0) 'ok) (at lt 1) (cons -1 nil)))
+             (rc (if (eq (at lt 0) 'ok) (resolve-consts! sess (cdr lg)) (cons 'err (cat "legalize: " (str (at lt 1))))))
+             (pc (if (eq (car rc) 'err) rc (plan-create! sess 2 (car lg) (car (cdr rc))))))
+        (if (eq (car pc) 'err)
+          (progn (free-plans! sess pids) (free-all! sess (append (if (eq (car rc) 'ok) (cdr (cdr rc)) nil) consts)) pc)
+          (compile-buckets! sess (cdr specs) refmap quant (cons (cdr pc) pids) (append (cdr (cdr rc)) consts))))))
+
+  ;; Uploads the "@ONES<n>" / "@INV<n>" constants of lines and substitutes h: refs; returns (ok . (lines . handles)).
+  (def- resolve-consts! ((sess SgSess) (lines (list str))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((cs (const-refs lines nil))
+           (hr (const-handles! sess cs nil)))
+      (if (eq (car hr) 'err) hr (cons 'ok (cons (subst-lines lines (const-map cs (cdr hr) (map))) (cdr hr))))))
+
+  ;; Uploads one f32 vector per constant placeholder; returns (ok . handles) in cs order or frees them on failure.
+  (def- const-handles! ((sess SgSess) (cs (list str)) (acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null cs)
+      (cons 'ok (reverse acc))
+      (let* ((c (car cs))
+             (ones (strx/starts-with c "@ONES"))
+             (n (strx/parse-int-strict (sub c (if ones 5 4) (len c))))
+             (r (sg-upload! sess "f32" n (f32-fill-bytes n (if ones 1.0 (f64/ 1.0 (f64 n)))))))
+        (if (eq (car r) 'err) (progn (free-all! sess acc) r) (const-handles! sess (cdr cs) (cons (cdr r) acc))))))
+
+  ;; Placeholder -> "h:<handle>" map.
+  (def- const-map ((cs (list str)) (hs (list i64)) (m (map str str))) -> (map str str)
+    (if (null cs) m (const-map (cdr cs) (cdr hs) (put m (car cs) (cat "h:" (str (car hs)))))))
+
+  ;; Substitutes mapped tokens in every line.
+  (def- subst-lines ((lines (list str)) (m (map str str))) -> (list str)
+    (if (null lines) nil (cons (string-join (lg-subst (strx/split-ws (car lines)) m) " ") (subst-lines (cdr lines) m))))
+
+  ;; Uploads an hstu_jagged model (item table + named projections) and compiles its bucket plans; every failure
+  ;; releases the plans, then the tensors, created so far.
+  (def- load-hstu! ((sess SgSess) (meta (list any)) (shapes (map str (list i64))) (raws (map str str))
+                    (buckets (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((hc (nth 2 meta))
+           (ck (check-shapes-exact (hstu-jagged-shapes hc) shapes))
+           (w (if (eq (car ck) 'err) ck (up! sess "f32" 4 (get raws "sparse.item") nil)))
+           (ro (if (eq (car w) 'err) w (up! sess "i64" 8 (rs/pack-i64-list-bytes (list 0 (at hc 0))) (cdr (cdr w)))))
+           (rn (if (eq (car ro) 'err) ro
+                 (upload-named! sess raws (strip-dense (map-keys shapes))
+                                (map "tbe.w" (cat "h:" (str (car (cdr w)))) "tbe.row_offs" (cat "h:" (str (car (cdr ro)))))
+                                (cdr (cdr ro)))))
+           (pl (if (eq (car rn) 'err) (vec 'err "") (xa-try (lambda () (hstu-specs (car (cdr rn)) hc buckets)))))
+           (pc (cond ((eq (car rn) 'err) rn)
+                     ((not (eq (at pl 0) 'ok)) (cons 'err (str (at pl 1))))
+                     (t (create-plans! sess (at pl 1) nil)))))
+      (cond
+        ((eq (car rn) 'err) rn)
+        ((eq (car pc) 'err) (progn (free-all! sess (cdr (cdr rn))) pc))
+        (t (cons 'ok (make-gpumodel (nth 0 meta) 'hstu_jagged 'fp32 hc (nth 4 meta) 1 (at hc 5)
+                                    (append (cdr pc) (cdr (cdr rn))) (list (car (cdr w))) buckets (cdr pc)
+                                    (bucket-caps buckets (at hc 5) 1) (sum-raw-loop raws (map-keys raws) 0)))))))
+
+  ;; Dense keys (without "dense.") of a shape key list.
+  (def- strip-dense ((ks (list str))) -> (list str)
+    (cond
+      ((null ks) nil)
+      ((strx/starts-with (car ks) "dense.") (cons (sub (car ks) 6 (len (car ks))) (strip-dense (cdr ks))))
+      (t (strip-dense (cdr ks)))))
+
+  ;; Pure hstu_jagged plans (out-reg . lines) of every bucket.
+  (def- hstu-specs ((ws (map str str)) (hc (vec any)) (bs (list i64))) -> (list any)
+    (if (null bs) nil
+      (cons (hstu-jagged-plan ws (at hc 1) (at hc 2) (at hc 3) (at hc 4) (at hc 5) (car bs)) (hstu-specs ws hc (cdr bs)))))
+
+  ;; Creates one 2-input plan per (out-reg . lines); returns (ok . plan-ids) or frees the created plans on failure.
+  (def- create-plans! ((sess SgSess) (pls (list any)) (acc (list i64))) -> (pair sym any) (!io !net !try)
+    (if (null pls)
+      (cons 'ok (reverse acc))
+      (let ((r (plan-create! sess 2 (car (car pls)) (cdr (car pls)))))
+        (if (eq (car r) 'err) (progn (free-plans! sess acc) r) (create-plans! sess (cdr pls) (cons (cdr r) acc))))))
+
+  ;; Releases every plan and resident handle of a model (best effort).
+  (def sg-unload! ((sess SgSess) (m GpuModel)) -> bool (!io !net !try)
+    (let ((_p (free-plans! sess (gpumodel-plans m))))
+      (free-all! sess (strip-plans (gpumodel-owned m) (gpumodel-plans m)))))
+
+  ;; Frees plan IDs.
+  (def- free-plans! ((sess SgSess) (ps (list i64))) -> bool (!io !net !try)
+    (if (null ps) t (progn (sg-rpc! sess (cat "PLAN_FREE " (str (car ps)))) (free-plans! sess (cdr ps)))))
+
+  ;; owned minus the plan IDs (owned lists plans first, then handles).
+  (def- strip-plans ((owned (list i64)) (plans (list i64))) -> (list i64)
+    (if (null plans) owned (strip-plans (cdr owned) (cdr plans))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Creates an engine around a loaded model (64 KiB zero block for padding).
+  (def sg-engine-new ((sess SgSess) (m GpuModel)) -> GpuEngine
+    (make-gpuengine sess m (rs/telemetry-init (gpumodel-version m)) (zeros-list (len (gpumodel-buckets m))) 0 0 0
+                    (f32-fill-bytes 16384 0.0)))
+
+  ;; Number of sparse tables a fused-CSR row carries.
+  (def- model-nt ((m GpuModel)) -> i64
+    (len (rs/serveschema-table-names (gpumodel-schema m))))
+
+  ;; Runs one plan on uploaded request inputs, donating them and the previous output; returns (ok . (raw . out-h)).
+  (def- run-plan! ((eng GpuEngine) (pid i64) (a str) (b str) (dt-a str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((sess (gpuengine-sess eng))
+           (ha (sg-upload! sess dt-a (fx/ (len a) (if (equal dt-a "f32") 4 8)) a))
+           (hb (if (eq (car ha) 'err) ha (sg-upload! sess "i64" (fx/ (len b) 8) b))))
+      (cond
+        ((eq (car ha) 'err) ha)
+        ((eq (car hb) 'err) (progn (sg-free! sess (cdr ha)) hb))
+        (t
+         (let* ((prev (gpuengine-last-out eng))
+                (don (if (fx> prev 0) (list (cdr ha) (cdr hb) prev) (list (cdr ha) (cdr hb))))
+                (ro (plan-run! sess pid (list (cdr ha) (cdr hb)) don)))
+           (if (eq (car ro) 'err)
+             (progn (free-all! sess don) ro)
+             (let ((rd (sg-download! sess (cdr ro))))
+               (if (eq (car rd) 'err)
+                 (progn (sg-free! sess (cdr ro)) rd)
+                 (cons 'ok (cons (cdr rd) (cdr ro)))))))))))
+
+  ;; Executes one coalesced micro-batch of packing sources (embedding rankers) or PredictRequests (HSTU) on the
+  ;; smallest fitting bucket. Returns (ok . (flat-outputs eng' bucket b)) with n-tasks values per item.
+  (def sg-run-batch! ((eng GpuEngine) (reqs (list any))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((m (gpuengine-model eng)))
+      (if (eq (gpumodel-model-type m) 'hstu_jagged)
+        (run-hstu! eng (collect-items reqs nil))
+        (let* ((srcs (to-sources reqs (rs/serveschema-num-dense (gpumodel-schema m)) (model-nt m) nil))
+               (b (srcs-items srcs 0))
+               (bi (pick-bucket (gpumodel-buckets m) (gpumodel-caps m) b (srcs-nnz srcs 0))))
+          (if (fx< bi 0)
+            (cons 'err (cat "batch of " (str b) " items / " (str (srcs-nnz srcs 0)) " ids exceeds every bucket"))
+            (let* ((bkt (nth-i64 (gpumodel-buckets m) bi))
+                   (nd (rs/serveschema-num-dense (gpumodel-schema m)))
+                   (dense (pack-dense srcs nd bkt (gpuengine-zeros eng)))
+                   (csr (pack-csr srcs (model-nt m) bkt (nth-i64 (gpumodel-caps m) bi) (gpuengine-zeros eng)))
+                   (r (run-plan! eng (nth-i64 (gpumodel-plans m) bi) dense csr "f32")))
+              (if (eq (car r) 'err)
+                r
+                (finite-result eng (rs/unpack-f32-prefix (car (cdr r)) (fx* b (gpumodel-n-tasks m))) (cdr (cdr r)) bi bkt b))))))))
+
+  ;; Successful run result (ok . (outs eng' bucket b)), or (err . msg) after freeing the output handle when any
+  ;; output is NaN or infinite, so a non-finite logit never reaches an HTTP 200 reply.
+  (def- finite-result ((eng GpuEngine) (outs (list f64)) (out-h i64) (bi i64) (bkt i64) (b i64)) -> (pair sym any)
+    (!io !net !try)
+    (if (all-finite-p outs)
+      (cons 'ok (list outs (record-run eng out-h bi (fx- bkt b)) bkt b))
+      (progn (sg-free! (gpuengine-sess eng) out-h) (cons 'err "model produced non-finite outputs"))))
+
+  ;; True when every value is finite (NaN fails both comparisons; every finite f32 is below 1e300).
+  (def- all-finite-p ((xs (list f64))) -> bool
+    (cond ((null xs) t) ((and (f64> (car xs) -1.0e300) (f64< (car xs) 1.0e300)) (all-finite-p (cdr xs))) (t nil)))
+
+  ;; Converts requests to packing sources (validated wire bodies stay zero-copy).
+  (def- to-sources ((reqs (list any)) (nd i64) (nt i64) (acc (list (vec any)))) -> (list (vec any))
+    (cond
+      ((null reqs) (reverse acc))
+      ((stringp (car reqs)) (to-sources (cdr reqs) nd nt (cons (wire-source (car reqs) nd nt) acc)))
+      (t (to-sources (cdr reqs) nd nt (cons (parsed-source (car reqs)) acc)))))
+
+  ;; Flattens the items of PredictRequests in order.
+  (def- collect-items ((reqs (list any)) (acc (list rs/PredictItem))) -> (list rs/PredictItem)
+    (if (null reqs) (reverse acc) (collect-items (cdr reqs) (rev-onto (rs/predictrequest-items (car reqs)) acc))))
+
+  ;; Records a successful run: new output handle, bucket hit and padded rows.
+  (def- record-run ((eng GpuEngine) (out-h i64) (bi i64) (pad i64)) -> GpuEngine
+    (gpuengine-with-padded (gpuengine-with-hits (gpuengine-with-last-out eng out-h) (bump-at (gpuengine-hits eng) bi 1))
+                           (fx+ (gpuengine-padded eng) pad)))
+
+  ;; Executes an HSTU micro-batch and picks the candidate-token logit of every sequence.
+  (def- run-hstu! ((eng GpuEngine) (items (list rs/PredictItem))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((m (gpuengine-model eng))
+           (b (len items))
+           (bi (pick-bucket (gpumodel-buckets m) (gpumodel-caps m) b 0)))
+      (if (fx< bi 0)
+        (cons 'err (cat "batch of " (str b) " sequences exceeds every bucket"))
+        (let* ((bkt (nth-i64 (gpumodel-buckets m) bi))
+               (pk (pack-hstu items bkt (gpumodel-seq-len m) (gpuengine-zeros eng)))
+               (r (run-plan! eng (nth-i64 (gpumodel-plans m) bi) (car pk) (cdr pk) "i64")))
+          (if (eq (car r) 'err)
+            r
+            (finite-result eng (pick-rows (car (cdr r)) (hstu-last-rows items)) (cdr (cdr r)) bi bkt b))))))
+
+  ;; f32 values of raw at the given row indices.
+  (def- pick-rows ((raw str) (rows (list i64))) -> (list f64)
+    (if (null rows) nil (cons (car (rs/unpack-f32-prefix (sub raw (fx* 4 (car rows)) (fx+ 4 (fx* 4 (car rows)))) 1))
+                              (pick-rows raw (cdr rows)))))
+
+  ;; Executes requests (each a PredictRequest or validated wire body) in one bucket and splits per request.
+  ;; Returns (ok . (per-request-outputs eng' bucket b)) or (err . msg).
+  (def sg-predict-reqs! ((eng GpuEngine) (reqs (list any))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((r (sg-run-batch! eng reqs)))
+      (if (eq (car r) 'err)
+        r
+        (let ((nt (gpumodel-n-tasks (gpuengine-model eng))))
+          (cons 'ok (list (rs/split-predict-outputs (nth 0 (cdr r)) (req-splits reqs nt nil)) (nth 1 (cdr r))
+                          (nth 2 (cdr r)) (nth 3 (cdr r))))))))
+
+  ;; Output counts (items * n-tasks) of each request.
+  (def- req-splits ((reqs (list any)) (nt i64) (acc (list i64))) -> (list i64)
+    (if (null reqs)
+      (reverse acc)
+      (req-splits (cdr reqs) nt (cons (fx* nt (if (stringp (car reqs)) (bytes-u32-at (car reqs) 8)
+                                                 (len (rs/predictrequest-items (car reqs))))) acc))))
+
+  ;; Warms every bucket: two all-padding runs (capture, then replay) so serving never captures.
+  (def sg-warm! ((eng GpuEngine)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (warm-loop eng 0))
+
+  ;; Tail loop of sg-warm!.
+  (def- warm-loop ((eng GpuEngine) (bi i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((m (gpuengine-model eng)))
+      (if (fx>= bi (len (gpumodel-buckets m)))
+        (cons 'ok (gpuengine-with-hits eng (zeros-list (len (gpumodel-buckets m)))))
+        (let* ((bkt (nth-i64 (gpumodel-buckets m) bi))
+               (pid (nth-i64 (gpumodel-plans m) bi))
+               (z (gpuengine-zeros eng))
+               (hstu (eq (gpumodel-model-type m) 'hstu_jagged))
+               (pk (if hstu (pack-hstu nil bkt (gpumodel-seq-len m) z) nil))
+               (a (if hstu (car pk) (pack-dense nil (rs/serveschema-num-dense (gpumodel-schema m)) bkt z)))
+               (b (if hstu (cdr pk) (pack-csr nil (model-nt m) bkt (nth-i64 (gpumodel-caps m) bi) z)))
+               (r1 (run-plan! eng pid a b (if hstu "i64" "f32")))
+               (e1 (if (eq (car r1) 'err) eng (gpuengine-with-last-out eng (cdr (cdr r1)))))
+               (r2 (if (eq (car r1) 'err) r1 (run-plan! e1 pid a b (if hstu "i64" "f32")))))
+          (if (eq (car r2) 'err)
+            r2
+            (warm-loop (gpuengine-with-last-out e1 (cdr (cdr r2))) (fx+ bi 1)))))))
+
+  ;; Per-bucket CUDA Graph counters: list of (bucket captures replays).
+  (def sg-plan-stats! ((eng GpuEngine)) -> (list (list i64)) (!io !net !try)
+    (plan-stats-loop (gpuengine-sess eng) (gpumodel-buckets (gpuengine-model eng)) (gpumodel-plans (gpuengine-model eng))))
+
+  ;; Tail-free loop of sg-plan-stats!.
+  (def- plan-stats-loop ((sess SgSess) (bs (list i64)) (ps (list i64))) -> (list (list i64)) (!io !net !try)
+    (if (null bs)
+      nil
+      (let* ((r (sg-rpc! sess (cat "PLAN_INFO " (str (car ps)))))
+             (cr (if (eq (car r) 'ok) (parse-plan-info (cdr r)) (cons -1 -1))))
+        (cons (list (car bs) (car cr) (cdr cr)) (plan-stats-loop sess (cdr bs) (cdr ps))))))
+
+  ;; Records a finished micro-batch in the telemetry (one latency sample per request).
+  (def- telem-batch ((eng GpuEngine) (n-reqs i64) (n-items i64) (lats (list i64))) -> GpuEngine
+    (gpuengine-with-telem eng (rs/telemetry-record-batch (gpuengine-telem eng) n-reqs n-items lats)))
+
+  ;; /metrics JSON: counters, bucket hits, padded rows, CUDA Graph captures / replays per bucket, latency
+  ;; percentiles and daemon memory (VRAM free / total, active and peak bytes, live handles).
+  (def sg-metrics-json! ((eng GpuEngine)) -> str (!io !net !try)
+    (let* ((tl (gpuengine-telem eng))
+           (pc (rs/telemetry-percentiles tl))
+           (info (sg-info! (gpuengine-sess eng)))
+           (m (gpuengine-model eng))
+           (ps (sg-plan-stats! eng))
+           (iv (lambda ((k str)) -> str (let ((v (map-get-or info k "0"))) (if (fx= (len v) 0) "0" v)))))
+      (cat "{\"model_type\":\"" (symbol-to-string (gpumodel-model-type m)) "\",\"engine\":\""
+           (symbol-to-string (gpumodel-engine m)) "\",\"backend\":\"" (sgsess-backend (gpuengine-sess eng))
+           "\",\"version\":" (str (gpumodel-version m))
+           ",\"requests\":" (str (rs/servetelemetry-total-requests tl)) ",\"items\":" (str (rs/servetelemetry-total-items tl))
+           ",\"batches\":" (str (rs/servetelemetry-total-batches tl)) ",\"errors\":" (str (rs/servetelemetry-total-errors tl))
+           ",\"rejected\":" (str (gpuengine-rejected eng)) ",\"padded_rows\":" (str (gpuengine-padded eng))
+           ",\"buckets\":[" (join-i64 (gpumodel-buckets m) ",") "],\"bucket_hits\":[" (join-i64 (gpuengine-hits eng) ",")
+           "],\"cgraph_captures\":[" (join-i64 (col-any ps 1) ",") "],\"cgraph_replays\":[" (join-i64 (col-any ps 2) ",")
+           "],\"latency_us\":{\"p50\":" (str (at pc 0)) ",\"p95\":" (str (at pc 1)) ",\"p99\":" (str (at pc 2))
+           "},\"vram\":{\"free\":" (iv "vram_free") ",\"total\":" (iv "vram_total") ",\"active_bytes\":" (iv "active_bytes")
+           ",\"peak_bytes\":" (iv "peak_bytes") ",\"cuda_allocs\":" (iv "cuda_allocs") "},\"active_handles\":"
+           (iv "active_handles") ",\"param_bytes\":" (str (gpumodel-param-bytes m)) "}")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine actor and dynamic micro-batcher
+  ;; ---------------------------------------------------------------------------
+
+  ;; Engine actor loop. Messages: (predict from ref req items nnz t0-ns), (metrics from ref), (stop from ref).
+  ;; A predict opens a micro-batch that absorbs every queued predict (selective receive, then up to window-ms more
+  ;; milliseconds; 0 drains the queue without waiting) while the coalesced rows and ids still fit the largest bucket; replies are
+  ;; (pred-ok ref outputs bucket batch-size lat-us) or (pred-err ref status msg). stop frees everything and
+  ;; replies (stopped ref active-handles-after-cleanup).
+  (def sg-engine-loop ((eng GpuEngine) (window-ms i64)) -> sym (!io !fs !fs-ro !net !actors !try)
+    (let ((msg (recv)))
+      (cond
+        ((and (pairp msg) (eq (car msg) 'predict))
+         (sg-engine-loop (exec-batch! eng (collect-batch eng (list msg) (nth 4 msg) (nth 5 msg)
+                                                          (fx+ (sys-time-ns) (fx* window-ms 1000000))))
+                         window-ms))
+        ((and (pairp msg) (eq (car msg) 'metrics))
+         (let ((r (xa-try (lambda () (sg-metrics-json! eng)))))
+           (send (nth 1 msg) (list 'metrics-ok (nth 2 msg) (if (eq (at r 0) 'ok) (at r 1) "{}")))
+           (sg-engine-loop eng window-ms)))
+        ((and (pairp msg) (eq (car msg) 'stop))
+         (let* ((sess (gpuengine-sess eng))
+                (_o (if (fx> (gpuengine-last-out eng) 0) (sg-free! sess (gpuengine-last-out eng)) nil))
+                (_u (sg-unload! sess (gpuengine-model eng)))
+                (info (sg-info! sess))
+                (live (strx/parse-int-strict (map-get-or info "active_handles" "-1"))))
+           (send (nth 1 msg) (list 'stopped (nth 2 msg) (if (null live) -1 live)))
+           'stopped))
+        (t (sg-engine-loop eng window-ms)))))
+
+  ;; Absorbs queued predicts (in arrival order) while the batch fits the largest bucket's rows and ids; waits for new
+  ;; arrivals until deadline rounded up to whole ms (recv-match timeouts are in ms), never past it once it has passed.
+  (def- collect-batch ((eng GpuEngine) (acc (list any)) (items i64) (nnz i64) (deadline i64)) -> (list any)
+    (!io !actors)
+    (let* ((m (gpuengine-model eng))
+           (max-b (last-i64 (gpumodel-buckets m)))
+           (max-c (last-i64 (gpumodel-caps m)))
+           (hstu (eq (gpumodel-model-type m) 'hstu_jagged))
+           (wait (imax 0 (fx/ (fx+ (fx- deadline (sys-time-ns)) 999999) 1000000))))
+      (if (fx>= items max-b)
+        (reverse acc)
+        (recv-match
+          ((list 'predict f r q n k t0) :when (and (fx<= (fx+ items n) max-b) (or hstu (fx<= (fx+ nnz k) max-c)))
+           (collect-batch eng (cons (list 'predict f r q n k t0) acc) (fx+ items n) (fx+ nnz k) deadline))
+          ((:after wait) (reverse acc))))))
+
+  ;; Runs a collected batch and replies to every request; failures reply 500 to the whole batch.
+  (def- exec-batch! ((eng GpuEngine) (batch (list any))) -> GpuEngine (!io !fs !fs-ro !net !actors !try)
+    (let* ((reqs (batch-reqs batch))
+           (r (xa-try (lambda () (sg-predict-reqs! eng reqs))))
+           (res (if (eq (at r 0) 'ok) (at r 1) (cons 'err (str (at r 1))))))
+      (if (eq (car res) 'err)
+        (progn
+          (reply-errs batch (str (cdr res)))
+          (if (fx> (gpuengine-last-out eng) 0) (sg-free! (gpuengine-sess eng) (gpuengine-last-out eng)) nil)
+          (gpuengine-with-last-out (gpuengine-with-telem eng (rs/telemetry-record-error (gpuengine-telem eng))) 0))
+        (let* ((now (sys-time-ns))
+               (lats (reply-oks batch (nth 0 (cdr res)) (nth 2 (cdr res)) (nth 3 (cdr res)) now nil)))
+          (telem-batch (nth 1 (cdr res)) (len batch) (nth 3 (cdr res)) lats)))))
+
+  ;; Request payloads of a batch.
+  (def- batch-reqs ((batch (list any))) -> (list any)
+    (if (null batch) nil (cons (nth 3 (car batch)) (batch-reqs (cdr batch)))))
+
+  ;; Replies pred-ok to each request with its outputs; returns the latency samples (us).
+  (def- reply-oks ((batch (list any)) (outs (list (list f64))) (bkt i64) (b i64) (now i64) (lats (list i64)))
+    -> (list i64) (!io !actors)
+    (if (null batch)
+      lats
+      (let* ((msg (car batch))
+             (lat (fx/ (fx- now (nth 6 msg)) 1000)))
+        (send (nth 1 msg) (list 'pred-ok (nth 2 msg) (car outs) bkt b lat))
+        (reply-oks (cdr batch) (cdr outs) bkt b now (cons lat lats)))))
+
+  ;; Replies pred-err 500 to each request of a failed batch.
+  (def- reply-errs ((batch (list any)) (emsg str)) -> bool (!io !actors)
+    (if (null batch)
+      t
+      (progn (send (nth 1 (car batch)) (list 'pred-err (nth 2 (car batch)) 500 emsg)) (reply-errs (cdr batch) emsg))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HTTP/1.1 handling (pure routing over the engine actor)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates a predict body against the schema; returns (ok . (req items nnz)) or (err . msg). Binary bodies of
+  ;; embedding rankers stay raw (zero-copy packing); HSTU bodies are decoded for their jagged rules.
+  (def- admit-body ((body str) (bin bool) (schema rs/ServeSchema) (max-items i64)) -> (pair sym any)
+    (let ((hstu (eq (rs/serveschema-model-type schema) 'hstu)))
+      (cond
+        ((and bin (not hstu))
+         (let ((r (rs/scan-predict-binary-schema body schema max-items)))
+           (if (eq (car r) 'err) r
+             (let ((src (wire-source body (rs/serveschema-num-dense schema) (len (rs/serveschema-table-names schema)))))
+               (cons 'ok (list body (source-items src) (source-nnz src)))))))
+        (t
+         (let ((r (if bin (rs/decode-predict-binary-schema body schema max-items)
+                    (rs/parse-predict-request-schema body schema max-items))))
+           (if (eq (car r) 'err) r
+             (let ((items (rs/predictrequest-items (cdr r))))
+               (cons 'ok (list (cdr r) (len items) (items-nnz items 0))))))))))
+
+  ;; Routes one request: POST /v1/predict (JSON or application/x-alien-recsys), GET /healthz, GET /metrics; another
+  ;; method on a known path is 405. info = #(schema max-items n-tasks version max-ids). Returns #(status ctype body).
+  (def sg-http-handle ((eng pid) (info (vec any)) (method str) (path str) (ctype str) (body str))
+    -> (tuple i64 str str) (!io !actors)
+    (cond
+      ((equal path "/v1/predict")
+       (if (equal method "POST") (handle-predict eng info ctype body) (vec 405 "application/json" (rs/format-error-response "use POST"))))
+      ((not (member-str path (list "/healthz" "/metrics"))) (vec 404 "application/json" (rs/format-error-response "not found")))
+      ((not (equal method "GET")) (vec 405 "application/json" (rs/format-error-response "use GET")))
+      ((equal path "/healthz") (vec 200 "application/json" "{\"status\":\"ok\"}"))
+      (t
+       (let ((ref (sys-time-ns)))
+         (send eng (list 'metrics (self) ref))
+         (recv-match
+           ((list 'metrics-ok r j) :when (fx= r ref) (vec 200 "application/json" j))
+           ((:after 10000) (vec 504 "application/json" (rs/format-error-response "metrics timeout"))))))))
+
+  ;; Opt-in shutdown route: 404 unless the server was started with a token file, 405 for another method than POST,
+  ;; 403 for a missing or wrong x-alien-shutdown-token header, else 200 (the caller then stops the server).
+  (def- shutdown-route ((token str) (method str) (given str)) -> (tuple i64 str str)
+    (cond
+      ((fx= (len token) 0) (vec 404 "application/json" (rs/format-error-response "not found")))
+      ((not (equal method "POST")) (vec 405 "application/json" (rs/format-error-response "use POST")))
+      ((not (equal given token)) (vec 403 "application/json" (rs/format-error-response "forbidden")))
+      (t (vec 200 "application/json" "{\"status\":\"stopping\"}"))))
+
+  ;; Handles POST /v1/predict: admission (400 on malformed / over-capacity), engine round trip, wire reply.
+  (def- handle-predict ((eng pid) (info (vec any)) (ctype str) (body str)) -> (tuple i64 str str) (!io !actors)
+    (let* ((bin (rs/content-type-binary-p ctype))
+           (t0 (sys-time-ns))
+           (ad (admit-body body bin (at info 0) (at info 1))))
+      (cond
+        ((eq (car ad) 'err) (vec 400 "application/json" (rs/format-error-response (str (cdr ad)))))
+        ((fx> (nth 2 (cdr ad)) (at info 4))
+         (vec 413 "application/json" (rs/format-error-response "request ids exceed the largest bucket capacity")))
+        (t
+         (let ((ref (fx+ t0 (fxand (len body) 1023))))
+           (send eng (list 'predict (self) ref (nth 0 (cdr ad)) (nth 1 (cdr ad)) (nth 2 (cdr ad)) t0))
+           (recv-match
+             ((list 'pred-ok r outs bkt b lat) :when (fx= r ref) (predict-reply bin info outs b lat))
+             ((list 'pred-err r st emsg) :when (fx= r ref) (vec st "application/json" (rs/format-error-response emsg)))
+             ((:after 30000) (vec 504 "application/json" (rs/format-error-response "predict timeout")))))))))
+
+  ;; Formats a successful prediction as binary ARES or JSON (multi-task rows for MMoE).
+  (def- predict-reply ((bin bool) (info (vec any)) (outs (list f64)) (b i64) (lat i64)) -> (tuple i64 str str)
+    (if bin
+      (vec 200 "application/x-alien-recsys" (rs/encode-predict-response-binary outs (rs/logits-to-probs outs) (at info 3) b lat))
+      (vec 200 "application/json" (rs/format-predict-response-tasks outs (at info 2) (at info 3) b lat))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CLI: ACR HTTP server and load generator (binaries built with --acr)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Value after key in argv, else dflt.
+  (def- flag ((argv (list str)) (key str) (dflt str)) -> str
+    (cond
+      ((or (null argv) (null (cdr argv))) dflt)
+      ((equal (car argv) key) (car (cdr argv)))
+      (t (flag (cdr argv) key dflt))))
+
+  ;; Integer flag value (dflt when absent or malformed).
+  (def- flag-int ((argv (list str)) (key str) (dflt i64)) -> i64
+    (let ((v (strx/parse-int-strict (flag argv key (str dflt))))) (if (null v) dflt v)))
+
+  ;; Integer flag in [lo, hi] (dflt when absent), or nil when malformed or out of range.
+  (def- flag-range ((argv (list str)) (key str) (dflt i64) (lo i64) (hi i64)) -> (? i64)
+    (let ((v (strx/parse-int-strict (flag argv key (str dflt))))) (if (or (null v) (fx< v lo) (fx> v hi)) nil v)))
+
+  ;; Entry point: `serve ...` runs the HTTP server, `load ...` runs the HTTP load generator. Returns the exit code.
+  (def sg-cli-main ((argv (list str))) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+    (cond
+      ((member-str "serve" argv) (serve-main! argv))
+      ((member-str "load" argv) (load-main! argv))
+      (t (progn (print (cat "usage: serve --bundle DIR --rt BIN [--backend cuda|cpu] [--engine fp32|bf16|int8|int4] [--buckets L]"
+                            " [--port 0] [--port-file F] [--ids-per-bag 8] [--batch-window-ms 0] [--shutdown-token-file F]"
+                            " [--env K=V,...] | load --port P [--method M] [--path P] [--ctype T] [--body-file F] [--n N] [--conc C]")) 2))))
+
+  ;; Validated serve options, or (err . msg) before anything is created: engine, buckets, backend, bundle dir, port
+  ;; 0..65535 (loopback), ids-per-bag, batch window (ms) and the mandatory --rt daemon (callers resolve a verified
+  ;; build, e.g. exp.ml.runtime rt-build-daemon; this ACR module cannot import it).
+  (def- serve-opts! ((argv (list str))) -> (pair sym any) (!fs-ro !try)
+    (let* ((engine (engine-from-string (flag argv "--engine" "fp32")))
+           (bks (parse-buckets (flag argv "--buckets" "1,8,32,128,256")))
+           (backend (flag argv "--backend" "cuda"))
+           (bundle (flag argv "--bundle" ""))
+           (nums (list (flag-range argv "--port" 0 0 65535) (flag-range argv "--ids-per-bag" 8 1 4096)
+                       (flag-range argv "--batch-window-ms" 0 0 1000)))
+           (rt (flag argv "--rt" "")))
+      (cond
+        ((null engine) (cons 'err "--engine must be fp32, bf16, int8 or int4"))
+        ((null bks) (cons 'err "--buckets must be strictly ascending integers in 1..65536"))
+        ((not (member-str backend (list "cpu" "cuda"))) (cons 'err "--backend must be cpu or cuda"))
+        ((not (sq/bundle-dir-p! bundle)) (cons 'err (cat "--bundle is not a readable directory: " bundle)))
+        ((or (null (nth 0 nums)) (null (nth 1 nums)) (null (nth 2 nums))) (cons 'err "--port 0..65535, --ids-per-bag 1..4096, --batch-window-ms 0..1000 required"))
+        ((not (sh/exec-p rt)) (cons 'err (cat "--rt must name an executable alien-ml-rt: " rt)))
+        (t (cons 'ok (map "engine" engine "buckets" bks "backend" backend "bundle" bundle "port" (nth 0 nums)
+                          "ipb" (nth 1 nums) "window" (nth 2 nums) "rt" rt
+                          "token-file" (flag argv "--shutdown-token-file" "") "port-file" (flag argv "--port-file" "")
+                          "env" (filter-nonempty (strx/split-char (flag argv "--env" "") ","))))))))
+
+  ;; Publishes a fresh 128-bit hex shutdown token at path and returns it ("" disables the route). The secret is only
+  ;; ever written into a file that mktemp created with O_EXCL beside path and that is verified private (regular, no
+  ;; group / other bits) first; it is then renamed over path and re-verified. Any failure removes the temp file and raises.
+  (def- write-token! ((path str)) -> str (!fs !fs-ro !exec !try)
+    (if (fx= (len path) 0)
+      ""
+      (let ((tmp (if (or (sh/symlink-p path) (sh/dir-p path)) nil (sh/mktemp-file (sh/dirname path) ".sg-token"))))
+        (if (or (null tmp) (not (private-file-p tmp)))
+          (progn (if (stringp tmp) (sys-unlink tmp) nil) (error (cat "cannot create a private token file for " path)))
+          (let* ((tok (sh/rand-hex 16))
+                 (w (xa-try (lambda () (bytes-write-file tok tmp 384))))
+                 (ok (and (eq (at w 0) 'ok) (private-file-p tmp) (sys-rename tmp path))))
+            (cond
+              ((not ok) (progn (sys-unlink tmp) (error (cat "cannot publish the shutdown token at " path))))
+              ((and (private-file-p path) (equal (sh/read-file-or path "") tok)) tok)
+              (t (error (cat "shutdown token at " path " changed after publication")))))))))
+
+  ;; True when p is a regular file (not a symlink) without group / other permission bits.
+  (def- private-file-p ((p str)) -> bool (!fs-ro !try)
+    (let ((st (xa-try (lambda () (sys-lstat p)))))
+      (and (eq (at st 0) 'ok) (not (null (at st 1)))
+           (fx= (fxand (nth 2 (at st 1)) 61440) 32768) (fx= (fxand (nth 2 (at st 1)) 63) 0))))
+
+  ;; Validates flags, then starts the daemon, loads and warms the bundle and serves until the token-gated POST
+  ;; /v1/shutdown (or a signal); prints SG_LISTEN <port> and on exit SG_SHUTDOWN handles=<live handles after
+  ;; cleanup>. Every startup failure stops what was started (engine, daemon, temp dir) and prints SG_ERROR.
+  (def- serve-main! ((argv (list str))) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((o (serve-opts! argv))
+           (tk (if (eq (car o) 'err) (vec 'ok "") (xa-try (lambda () (write-token! (get (cdr o) "token-file")))))))
+      (if (or (eq (car o) 'err) (not (eq (at tk 0) 'ok)))
+        (progn (print (cat "SG_ERROR usage: " (str (if (eq (car o) 'err) (cdr o) (at tk 1))))) 2)
+        (let* ((op (put (cdr o) "token" (at tk 1)))
+               (tmp (sh/mktemp-dir "sg-serve"))
+               (sr (try-pair (xa-try (lambda () (sg-start-daemon! tmp (get op "rt") (get op "backend") (get op "env")))))))
+          (if (eq (car sr) 'err)
+            (progn (sh/rm-rf tmp) (print (cat "SG_ERROR startup: " (str (cdr sr)))) 1)
+            (let* ((sess (cdr sr))
+                   (lm (try-pair (xa-try (lambda () (sg-load-bundle! sess (get op "bundle") (get op "engine") (get op "buckets")
+                                                                     (get op "ipb"))))))
+                   (wr (if (eq (car lm) 'err) lm (try-pair (xa-try (lambda () (sg-warm! (sg-engine-new sess (cdr lm)))))))))
+              (if (eq (car wr) 'err)
+                (progn (if (eq (car lm) 'ok) (sg-unload! sess (cdr lm)) nil) (sg-stop! sess) (sh/rm-rf tmp)
+                       (print (cat "SG_ERROR load: " (str (cdr wr)))) 1)
+                (serve-loop! (cdr wr) op tmp))))))))
+
+  ;; Flattens an xa-try result around an (ok . v) / (err . msg) pair: a raised error becomes (err . message).
+  (def- try-pair ((r (vec any))) -> (pair sym any)
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (at r 1) (cons 'err (str (at r 1)))))
+
+  ;; Drops empty strings.
+  (def- filter-nonempty ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((fx= (len (car xs)) 0) (filter-nonempty (cdr xs))) (t (cons (car xs) (filter-nonempty (cdr xs))))))
+
+  ;; Spawns the engine actor and the HTTP server, publishes the port (--port-file, atomically) and waits for
+  ;; shutdown. Every path after the spawn, including a failed bind or port publication, runs the same teardown
+  ;; (listener, engine, daemon, temp dir) and prints SG_SHUTDOWN handles=<n>.
+  (def- serve-loop! ((eng GpuEngine) (op (map str any)) (tmp str)) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((m (gpuengine-model eng))
+           (token (get op "token"))
+           (ep (spawn (lambda () (sg-engine-loop eng (get op "window"))) nil))
+           (info (vec (gpumodel-schema m) (last-i64 (gpumodel-buckets m)) (gpumodel-n-tasks m) (gpumodel-version m)
+                      (last-i64 (gpumodel-caps m))))
+           (main (self))
+           (sv (xa-try (lambda () (http/acr-http-start (get op "port") (lambda ((req map)) -> map (route-req req ep info token main))
+                                                       (map ':acceptors 4 ':max-body-bytes 16777216)))))
+           (srv (if (eq (at sv 0) 'ok) (at sv 1) nil))
+           (pub (if (null srv) (vec 'err "listen failed") (xa-try (lambda () (publish-port! (get op "port-file") (http/acr-http-port srv))))))
+           (ok (eq (at pub 0) 'ok)))
+      (if ok
+        (progn (print (cat "SG_LISTEN " (str (at pub 1)))) (recv-match ((list 'shutdown) t)))
+        (print (cat "SG_ERROR " (str (at pub 1)))))
+      (if (null srv) nil (xa-try (lambda () (http/acr-http-stop srv))))
+      (let ((live (stop-engine! ep main)))
+        (sg-stop! (gpuengine-sess eng))
+        (sh/rm-rf tmp)
+        (print (cat "SG_SHUTDOWN handles=" (str live)))
+        (cond ((not ok) 1) ((fx= live 0) 0) (t 3)))))
+
+  ;; Writes port to path atomically when path is set and returns the port; raises when it cannot be published.
+  (def- publish-port! ((path str) (port i64)) -> i64 (!fs !try)
+    (if (or (fx= (len path) 0) (sh/write-atomic path (str port) 420))
+      port
+      (error (cat "port-file: cannot publish the port at " path))))
+
+  ;; acr_http handler: the token-gated /v1/shutdown (a 200 signals main to stop), else sg-http-handle.
+  (def- route-req ((req map) (ep pid) (info (vec any)) (token str) (main pid)) -> map (!io !actors)
+    (let* ((path (get req ':path))
+           (shut (equal path "/v1/shutdown"))
+           (r (if shut
+                (shutdown-route token (get req ':method) (req-header req "x-alien-shutdown-token"))
+                (sg-http-handle ep info (get req ':method) path (req-header req "content-type") (get req ':body)))))
+      (if (and shut (fx= (at r 0) 200)) (send main (list 'shutdown)) nil)
+      (http/acr-http-response (at r 0) (map "content-type" (at r 1)) (at r 2))))
+
+  ;; Asks the engine actor to free its model; returns the daemon's live handles afterwards (-1 after a 30 s timeout).
+  (def- stop-engine! ((ep pid) (main pid)) -> i64 (!io !actors)
+    (let ((ref (sys-time-ns)))
+      (send ep (list 'stop main ref))
+      (recv-match ((list 'stopped r n) :when (fx= r ref) n) ((:after 30000) -1))))
+
+  ;; Header value of an acr_http request ("" when absent).
+  (def- req-header ((req map) (name str)) -> str
+    (let ((h (if (has req ':headers) (get req ':headers) nil)))
+      (if (and (mapp h) (has h name) (stringp (get h name))) (get h name) "")))
+
+  ;; Load generator: --port P --path /v1/predict --ctype T --body-file F --n N --conc C [--shutdown-token-file F]
+  ;; (sends the token as x-alien-shutdown-token). Each of C actors sends
+  ;; N / C keep-alive requests; prints SG_LOAD {json} with ok count, p50 / p99 latency (us), QPS, the last
+  ;; status and the last body (hex) so callers can verify outputs.
+  (def- load-main! ((argv (list str))) -> i64 (!io !fs !fs-ro !net !actors !try)
+    (let* ((port (flag-int argv "--port" 0))
+           (path (flag argv "--path" "/v1/predict"))
+           (method (flag argv "--method" "POST"))
+           (tf (flag argv "--shutdown-token-file" ""))
+           (h0 (map "content-type" (flag argv "--ctype" "application/json")))
+           (hdrs (if (fx> (len tf) 0) (put h0 "x-alien-shutdown-token" (strx/trim (read-file tf))) h0))
+           (bf (flag argv "--body-file" ""))
+           (body (if (fx> (len bf) 0) (read-file bf) ""))
+           (n (flag-int argv "--n" 1))
+           (conc (imax 1 (flag-int argv "--conc" 1)))
+           (me (self))
+           (t0 (sys-time-ns))
+           (_s (spawn-clients me conc (imax 1 (fx/ n conc)) port method path hdrs body))
+           (res (gather-clients conc nil))
+           (el (fx- (sys-time-ns) t0))
+           (lats (flat-lats res nil))
+           (oks (sum-i64 (col-any res 1) 0))
+           (last (car res)))
+      (print (cat "SG_LOAD {\"n\":" (str (len lats)) ",\"ok\":" (str oks) ",\"p50_us\":" (str (pct lats 50))
+                  ",\"p99_us\":" (str (pct lats 99)) ",\"qps\":" (strx/fmt-f64-2 (f64/ (f64* (f64 (len lats)) 1.0e9) (f64 (imax el 1))))
+                  ",\"last_status\":" (str (nth 2 last)) ",\"last_body_hex\":\"" (strx/bytes-to-hex (nth 3 last)) "\"}"))
+      0))
+
+  ;; Spawns k client actors.
+  (def- spawn-clients ((me pid) (k i64) (per i64) (port i64) (method str) (path str) (hdrs (map str str)) (body str))
+    -> bool (!io !actors)
+    (if (fx<= k 0)
+      t
+      (progn
+        (spawn (lambda () (send me (client-run port method path hdrs body per))) nil)
+        (spawn-clients me (fx- k 1) per port method path hdrs body))))
+
+  ;; One client: per sequential keep-alive requests; returns (list lats ok-count last-status last-body).
+  (def- client-run ((port i64) (method str) (path str) (hdrs (map str str)) (body str) (per i64)) -> (list any)
+    (!io !actors)
+    (let* ((pool (http/acr-http-pool-start 1 60000))
+           (r (client-loop pool port method path hdrs body per nil 0 0 "")))
+      (http/acr-http-pool-stop pool)
+      r))
+
+  ;; Tail loop of client-run.
+  (def- client-loop ((pool pid) (port i64) (method str) (path str) (hdrs (map str str)) (body str) (k i64) (lats (list i64))
+                     (oks i64) (st i64) (last str)) -> (list any) (!io !actors)
+    (if (fx<= k 0)
+      (list lats oks st last)
+      (let* ((t0 (sys-time-ns))
+             (resp (http/acr-http-pool-request pool "127.0.0.1" port method path hdrs body 60000))
+             (lat (fx/ (fx- (sys-time-ns) t0) 1000))
+             (status (if (mapp resp) (get resp ':status) 0))
+             (rb (if (mapp resp) (get resp ':body) "")))
+        (client-loop pool port method path hdrs body (fx- k 1) (cons lat lats) (if (fx= status 200) (fx+ oks 1) oks)
+                     status rb))))
+
+  ;; Receives k client results.
+  (def- gather-clients ((k i64) (acc (list any))) -> (list any) (!io !actors)
+    (if (fx<= k 0) acc (gather-clients (fx- k 1) (cons (recv) acc))))
+
+  ;; Concatenates every client's latency list.
+  (def- flat-lats ((res (list any)) (acc (list i64))) -> (list i64)
+    (if (null res) acc (flat-lats (cdr res) (append (nth 0 (car res)) acc))))
+
+  ;; Column k of a list of lists of any.
+  (def- col-any ((rows (list any)) (k i64)) -> (list i64)
+    (if (null rows) nil (cons (nth k (car rows)) (col-any (cdr rows) k))))
+
+  ;; p-th percentile (nearest rank) of xs (0 when empty).
+  (def- pct ((xs (list i64)) (p i64)) -> int
+    (if (null xs)
+      0
+      (let* ((v (apply vec (strx/sort-ints xs)))
+             (i (imin (fx- (len v) 1) (fx/ (fx* (len v) p) 100))))
+        (at v i))))
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b)))

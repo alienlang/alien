@@ -572,6 +572,7 @@ typedef struct {
     CUfunction fn_vec_sub_f32;
     CUfunction fn_vec_mul_f32;
     CUfunction fn_vec_div_f32;
+    CUfunction fn_vec_max_f32; /* CR3-W2 */
     CUfunction fn_vec_bcast_f32;
     CUfunction fn_vec_exp_f32;
     CUfunction fn_vec_silu_f32;
