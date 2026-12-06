@@ -2823,6 +2823,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/run_exp_fs_safe_test.aln",
         "tests/exp_bio_test.aln",
         "tests/exp_bio_edge_test.aln",
+        "tests/exp_smt_test.aln",
+        "tests/exp_smt_edge_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -3725,6 +3727,14 @@ xrt_wave1_exp_jobs(Repo, EnvS, Wd) ->
             "exp-cp-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cp"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-smt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["smt"]),
             EnvS,
             Wd,
             nil

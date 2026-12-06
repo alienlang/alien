@@ -1,10 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt] ...
 ;;;   (default: all)
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
+;;;   smt Pure EUF/LRA/UFLRA exact oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
 ;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none), the round-16 JSON writer size
 ;;;         limit, shape-hint budget and bounded parse-range regressions (tests/exp_json_r16_test.aln, --caps io,try),
@@ -3286,6 +3287,46 @@
       "tests/exp_cp_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main") "CP_EDGE_OK trials=50000"
       (vec 524288 100663296 0 30) (list 'o2 'o2gc))))
 
+;; Checks the full deterministic SMT oracle transcript, not just its PASS marker.
+(def- smt-oracle-sha ((repo-dir str) (cmd (list str)) (label str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((r (sh/exec-in-dir repo-dir nil (append (list "timeout" "60") cmd (list "--call" "main" "--raw")) ""))
+         (h (sh/exec-cmd (list "sha256sum") (at r 1)))
+         (expected "2b015cdb162d9b7d49e81e0b7575878e8e9cf54c892d2117040a96b837269b1d"))
+    (if (and (fx= (at r 0) 0) (fx= (at h 0) 0) (s/starts-with (at h 1) (cat expected "  -")))
+      (progn (print (cat "[PASS] exp.smt " label " SHA-256 " expected)) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] exp.smt " label " SHA-256: " (at h 1) " " (at r 1) " " (at r 2)))
+        (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Builds a strict native test executable and runs the same exact oracle on the selected target.
+(def- smt-oracle-build (repo-dir alien tmp-dir label flags prefix tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat "smt-" label)))
+         (built (run-marker-check repo-dir (cat "exp.smt build " label)
+                  (append (cons alien flags) (list "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_smt_test.aln" "--bin" bin)) nil "Built" tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((cmd (append prefix (list bin))) (next (smt-oracle-sha repo-dir cmd label built)))
+        (if (equal label "O2") (smt-oracle-sha repo-dir (append cmd (list "--gc-size" "65536")) "GC64K" next) next)))))
+
+;; Fail closed on parity errors while merely skipping unavailable optional host tools.
+(def- smt-oracle-parity (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (cond
+    ((null (sh/which "sha256sum")) (progn (print "[SKIP] exp.smt exact parity: sha256sum not found") tally))
+    ((null (sh/which "timeout")) (progn (print "[SKIP] exp.smt exact parity: timeout not found") tally))
+    (t (let* ((a (smt-oracle-build repo-dir alien tmp-dir "O1" (list "-O1") nil tally))
+              (b (smt-oracle-build repo-dir alien tmp-dir "O2" (list "-O2") nil a)) (qemu (sh/find-qemu-aarch64)))
+         (if (null qemu) (progn (print "[SKIP] exp.smt AArch64 parity: qemu-aarch64 not found") b)
+           (smt-oracle-build repo-dir alien tmp-dir "AArch64-O2" (list "-O2" "--target" "aarch64-linux") (list qemu) b))))))
+
+;; Checks every pure module and the malformed corpus on both native nursery settings.
+(def- run-smt (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "smt_euf" "smt_lra" "smt"))
+    (smt-oracle-parity repo-dir alien tmp-dir)
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.smt 50000 malformed/edge inputs"
+      "tests/exp_smt_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main") "SMT_EDGE_OK trials=50000"
+      (vec 524288 536870912 0 30) (list 'o2 'o2gc))))
+
 ;; Compiles each named lib/exp module with --caps none --strict-types -O2.
 (def- scicomp-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64)
     (!io !exec)
@@ -3647,7 +3688,7 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-combopt-modules repo-dir alien tmp-dir
-      (list "quant_math" "sobol" "quant_bs" "quant_tree" "quant_mc" "quant_fi" "quant_risk" "pde_fd" "quant"))
+      (list "quant_math" "sobol" "quant_bs" "quant_tree" "quant_mc" "quant_fi" "quant_risk" "pde_fd" "quant" "smt"))
     (run-modes repo-dir alien "exp_quant oracles --strict-types --caps none" "tests/exp_quant_test.aln"
       (list "--strict-types" "--caps" "none") (cat (quant-digest-marker) " ALL_TESTS_PASSED") (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "exp_quant" "tests/exp_quant_test.aln" (cat (quant-digest-marker) " ALL_TESTS_PASSED"))
@@ -3664,7 +3705,8 @@
          (spice (if (or all-p (equal section "spice")) (run-spice repo-dir alien tmp-dir t0) t0))
          (bio (if (or all-p (equal section "bio")) (run-bio repo-dir alien tmp-dir spice) spice))
          (cp-t (if (or all-p (equal section "cp")) (run-cp repo-dir alien tmp-dir bio) bio))
-         (ecc (if (or all-p (equal section "eccqr")) (run-eccqr repo-dir alien tmp-dir cp-t) cp-t))
+         (smt-t (if (or all-p (equal section "smt")) (run-smt repo-dir alien tmp-dir cp-t) cp-t))
+         (ecc (if (or all-p (equal section "eccqr")) (run-eccqr repo-dir alien tmp-dir smt-t) smt-t))
          (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir ecc) ecc))
          (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
          (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien tmp-dir t2) t2))
@@ -4069,7 +4111,7 @@
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "autodiff" "stats" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant"))
+        "scicomp" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bio" "fem" "quant" "smt"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -4141,7 +4183,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|stats|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|timeseries|scicomp|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bio|autodiff|spice|quant|smt] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
