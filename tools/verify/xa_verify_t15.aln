@@ -1276,6 +1276,23 @@
         ((and (pairp (car ms)) (xan-t15-is (car (car ms)) ":type") (pairp (cdr (car ms)))) (cons (cadr (car ms)) (xan-t15-assoc-names (cdr ms))))
         (t (xan-t15-assoc-names (cdr ms)))))
 
+;; Wave-T15 A+B: a structural record written as an impl target position fails with the compiler's diagnostic,
+;; for single-parameter (Wave-T9C) traits as well as Wave-T15 ones, before any trait pass reads the impl.
+(def xan-t15-rec-impl-err (forms)
+  (cond
+    ((not (pairp forms)) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'impl) (pairp (cdr (car forms))))
+     (let* ((f (car forms))
+            (hdr (if (xan-t15-pimpl-p f) (nth 2 f) (cadr f))))
+       (if (and (pairp hdr) (xan-t15-rec-target-p (cdr hdr)))
+         "Impl error: a structural record type cannot be an impl target; wrap it in a struct"
+         (xan-t15-rec-impl-err (cdr forms)))))
+    (t (xan-t15-rec-impl-err (cdr forms)))))
+
+;; True when some position of an impl target tuple is a `(record ...)` / `(!record ...)` form.
+(def- xan-t15-rec-target-p (ts) -> bool
+  (cond ((not (pairp ts)) nil) ((xan-t15-rec-form-p (car ts)) t) (t (xan-t15-rec-target-p (cdr ts)))))
+
 ;; Wave-T15 desugar run before the Wave-T9C one: reserved-name checks, then traits (so record arguments reach plain
 ;; monomorphic defs), then records.
 (def xan-t15-desugar (forms)
@@ -1284,6 +1301,7 @@
     (cond
       ((not (null sp)) (xan-t15-space-err sp))
       ((not (null rs)) (cons nil (cat "Trait error: symbol " (str rs) " uses the reserved __xt15_ namespace")))
+      ((not (null (xan-t15-rec-impl-err forms))) (cons nil (xan-t15-rec-impl-err forms)))
       (t (xan-let-ok ((tf (xan-t15-traits forms)))
            (xan-t15-records tf))))))
 

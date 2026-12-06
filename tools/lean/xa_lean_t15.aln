@@ -2503,6 +2503,23 @@
                           (txt (xal-t15-rec-preds (at tr 2))))
                (cons t (cons nf txt))))))))))
 
+;; Wave-T15 A+B: a structural record written as an impl target position fails with the compiler's diagnostic,
+;; for single-parameter (Wave-T9C) traits as well as Wave-T15 ones, before any trait pass reads the impl.
+(def xal-t15-rec-impl-err (forms)
+  (cond
+    ((not (pairp forms)) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'impl) (pairp (cdr (car forms))))
+     (let* ((f (car forms))
+            (hdr (if (xal-t15-pimpl-p f) (nth 2 f) (cadr f))))
+       (if (and (pairp hdr) (xal-t15-rec-target-p (cdr hdr)))
+         "Impl error: a structural record type cannot be an impl target; wrap it in a struct"
+         (xal-t15-rec-impl-err (cdr forms)))))
+    (t (xal-t15-rec-impl-err (cdr forms)))))
+
+;; True when some position of an impl target tuple is a `(record ...)` / `(!record ...)` form.
+(def- xal-t15-rec-target-p (ts) -> bool
+  (cond ((not (pairp ts)) nil) ((xal-t15-rec-form-p (car ts)) t) (t (xal-t15-rec-target-p (cdr ts)))))
+
 ;; Wave-T15 desugar for alien-lean, run before the Wave-T9C pass: reserved-name checks, traits, then records.
 ;; Returns `(cons t (cons forms record-predicate-lean-text))`.
 (def xal-t15-desugar (forms)
@@ -2513,6 +2530,7 @@
       ((not (null sp)) (xal-t15-space-err sp))
       ((not (null rs)) (cons nil (cat "Trait error: symbol " (str rs) " uses the reserved __xt15_ namespace")))
       ((not (null rr)) (cons nil (cat "Reserved extractor name is not allowed in source: " (str rr))))
+      ((not (null (xal-t15-rec-impl-err forms))) (cons nil (xal-t15-rec-impl-err forms)))
       (t
        (xal-let-ok ((tf (xal-t15-traits forms)))
          (xal-t15-records tf))))))
