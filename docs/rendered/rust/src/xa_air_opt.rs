@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -661,7 +661,49 @@ pub fn xa_air_opt_subst_insts_if_changed(insts: Vec<Val>, i: i64, n: i64, subst:
     }
 }
 
-/// Finalizes deferred copy/elision substitutions across every instruction and terminator in a block vector.
+/// True when some block parameter carries a `len-of` fact naming a substituted value.
+pub fn xa_air_opt_subst_params_need_p(ps: Val, subst: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if (pairp(head(ps)) &&
+        pairp(tail(head(ps))) &&
+        pairp(tail(tail(head(ps)))) &&
+        al_truthy(&(xa_air_opt_subst_facts_need_p(nth(2, head(ps)), subst)))) {
+        true
+    } else {
+        xa_air_opt_subst_params_need_p(tail(ps), subst)
+    }
+}
+
+/// Block parameters with their `len-of` facts rewritten through subst (the same list when none needs it), so an
+/// eliminated or renamed referent never leaves a dangling parameter fact.
+pub fn xa_air_opt_subst_params(ps: Val, subst: Val) -> Val {
+    if (!(al_truthy(&(xa_air_opt_subst_params_need_p(ps, subst))))) {
+        ps
+    } else {
+        xa_air_opt_subst_params_loop(ps, subst, None)
+    }
+}
+
+/// Tail-recursive list loop backing xa-air-opt-subst-params.
+pub fn xa_air_opt_subst_params_loop(ps: Val, subst: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        xa_air_opt_subst_params_loop(tail(ps), subst, cons(
+            if (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) {
+                vec![nth(0, p), nth(1, p), xa_air_opt_subst_facts(nth(2, p), subst, None)]
+            } else {
+                p
+            },
+            acc
+        ))
+    }
+}
+
+/// Finalizes deferred copy/elision substitutions across every instruction, terminator and block-parameter `len-of`
+/// fact in a block vector.
 pub fn xa_air_opt_apply_subst_blks(blocks: Val, b: Val, nb: Val, subst: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
@@ -677,13 +719,15 @@ pub fn xa_air_opt_apply_subst_blks(blocks: Val, b: Val, nb: Val, subst: Val, acc
         let bf = (if pairp(be) { tail(be) } else { None });
         let ninsts = xa_air_opt_subst_insts_if_changed(insts, 0, insts.len(), subst);
         let nterm = xa_air_opt_subst_term(term, subst);
-        let nblk = if (al_eq(ninsts, insts) && al_eq(nterm, term)) {
+        let params = (if pairp(bc) { head(bc) } else { None });
+        let nparams = xa_air_opt_subst_params(params, subst);
+        let nblk = if (al_eq(ninsts, insts) && al_eq(nterm, term) && al_eq(nparams, params)) {
             blk
         } else {
             xa_air_mk_blk(
                 (if pairp(ba) { head(ba) } else { None }),
                 (if pairp(bb) { head(bb) } else { None }),
-                (if pairp(bc) { head(bc) } else { None }),
+                nparams,
                 ninsts,
                 nterm,
                 (if pairp(bf) { head(bf) } else { None })

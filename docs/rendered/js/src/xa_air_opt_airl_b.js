@@ -2939,15 +2939,19 @@ function xaAirOptLScStripTerm(term, dropM) {
   }
 }
 
-/** Applies eliminated block params, stripped edge args, and transitive substitutions across reachable blocks. */
+/**
+ * Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
+ * across reachable blocks.
+ */
 function xaAirOptLScApplyRpo(rpo, blocks, dropM, newBpM, subst, blksM) {
   if ((rpo === null)) {
     return blksM;
   } else {
     const b = head(rpo);
     const blk = al_vec_ref(blocks, b);
-    const hasNbp = al_bool(newBpM.has(b));
-    const bp1 = (al_truthy(hasNbp) ? newBpM.get(b) : xaAirBlkParams(blk));
+    const bp0 = (newBpM.has(b) ? newBpM.get(b) : xaAirBlkParams(blk));
+    const bp1 = xaAirOptSubstParams(bp0, subst);
+    const hasNbp = (al_bool(newBpM.has(b)) || al_bool((!(al_eq(bp1, bp0)))));
     const insts0 = xaAirBlkInsts(blk);
     const insts1 = xaAirOptSubstInstsIfChanged(insts0, 0n, al_len(insts0), subst);
     const term0 = xaAirBlkTerm(blk);
