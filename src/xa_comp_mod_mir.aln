@@ -68,10 +68,10 @@
                  nil))
          (sets (xa-air-lean-label-sets code (map) (map)))
          (seed (xa-air-lean-seed-ext (map-keys (car sets)) (cdr sets) 71303168 nil))
-         (rel (xa-relax-code-chunk code 176 4194304 seed))
+         (rel (xa-relax-code-chunk code (xa-elf-code-off) 4194304 seed))
          (tbl (nth 1 rel)))
     (->> nil
-      (xa-lean-collect-ir-raw (nth 2 rel) 176 4194304 tbl)
+      (xa-lean-collect-ir-raw (nth 2 rel) (xa-elf-code-off) 4194304 tbl)
       reverse
       xa-lean-format-live-ir)))
 

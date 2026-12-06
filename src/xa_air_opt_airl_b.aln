@@ -2749,7 +2749,7 @@
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; the known-bits pass
 ;; (xa-air-opt-kb-fn) runs first so strength reduction folds the branches it decides.
 (def xa-air-opt-l-fn-core (fn0)
-  (let* ((fn (xa-air-opt-kb-fn (xa-air-opt-l-kind-guard-fold fn0)))
+  (let* ((fn (xa-air-opt-l-dom-prop-fn (xa-air-opt-kb-fn (xa-air-opt-l-kind-guard-fold fn0))))
          (blocks0 (xa-air-fn-blocks fn))
          (valtbl0 (xa-air-fn-valtbl fn))
          (blkidx0 (xa-air-fn-blkidx fn))

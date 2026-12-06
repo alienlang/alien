@@ -1084,17 +1084,29 @@
          (numberp (xa-air-v-op-arg1 b)) (not (f64p (xa-air-v-op-arg1 b)))
          (>= (xa-air-v-op-arg1 b) 0) (<= (xa-air-v-op-arg1 b) 7))))
 
+;; Single-step abstract value of SSA operand v from its global defining instruction in valtbl/blocks (used when the
+;; local near-def window misses a cross-block definition such as a masked slice index checked in a later block).
+(def xa-air-opt-kb-def-av (v valtbl blocks)
+  (let ((d (xa-air-opt-kb-def-of v valtbl blocks)))
+    (if (null d)
+      nil
+      (let ((op (car d)) (args (xa-air-inst-args (cdr d))))
+        (if (or (equal op "l.and") (equal op "l.shr") (equal op "l.sar") (equal op "l.zext") (equal op "l.sext"))
+          (xa-air-opt-kb-xfer op args (map) (map) (map) valtbl)
+          nil)))))
+
 ;; True for an integer comparison insts[i] against an immediate that the near abstract value of its other operand
-;; (a mask, shift, extension or arithmetic result computed just before it, possibly through a re-tag pair) already
-;; decides, so the walk will fold it.
-(def xa-air-opt-kb-cmp-decided-p (opstr (insts vec) (i i64) valtbl)
+;; (a mask, shift, extension or arithmetic result computed just before it, or its cross-block defining instruction)
+;; already decides, so the walk will fold it.
+(def xa-air-opt-kb-cmp-decided-p (opstr (insts vec) (i i64) valtbl blocks)
   (let ((args (xa-air-inst-args (vec-ref insts i))))
     (and (pairp args) (pairp (cdr args))
          (let* ((a (car args))
                 (b (nth 1 args))
                 (imm-b (eq (xa-air-v-op-tag b) 'imm-i))
                 (v (cond (imm-b a) ((eq (xa-air-v-op-tag a) 'imm-i) b) (t nil)))
-                (av (if (or (null v) (xa-air-opt-kb-tag-test-p insts i v)) nil (xa-air-opt-kb-near-av insts i v valtbl 6)))
+                (av0 (if (or (null v) (xa-air-opt-kb-tag-test-p insts i v)) nil (xa-air-opt-kb-near-av insts i v valtbl 6)))
+                (av (if (or (not (null av0)) (null v)) av0 (xa-air-opt-kb-def-av v valtbl blocks)))
                 (k (if (null av) nil (xa-air-opt-kb-opnd (if imm-b b a) (map)))))
            (and (not (null av))
                 (not (null (if imm-b (xa-air-opt-kb-cmp opstr av k) (xa-air-opt-kb-cmp opstr k av)))))))))
@@ -1123,7 +1135,7 @@
               (or (and (fx= c2 108) (equal opstr "l.load") (xa-air-opt-kb-const-len-load-p (xa-air-inst-args ins) valtbl blocks))
                   (and (or (fx= c2 97) (fx= c2 115)) (xa-air-opt-kb-link-shape-p opstr (xa-air-inst-args ins))
                        (xa-air-opt-kb-chain-p insts i (xa-air-inst-args ins)))
-                  (and (xa-air-opt-kb-cmp-op-p opstr c2) (xa-air-opt-kb-cmp-decided-p opstr insts i valtbl))))
+                  (and (xa-air-opt-kb-cmp-op-p opstr c2) (xa-air-opt-kb-cmp-decided-p opstr insts i valtbl blocks))))
          (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks (fxor flags 1)))
         (t (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks flags))))))
 

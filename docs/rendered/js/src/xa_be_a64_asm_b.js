@@ -2730,7 +2730,8 @@ function xaBeA64PeepBlUse(lbl, blUse, trapLive, callUseM) {
   if (al_truthy(xaBeA64PeepNoreturnTrapP(lbl))) {
     return trapLive;
   } else if (((!(callUseM === null)) && callUseM.has(lbl))) {
-    return ((blUse & 536346624n) | (callUseM.get(lbl) ?? null));
+    const v = (callUseM.get(lbl) ?? null);
+    return ((blUse & 536346624n) | (pairp(v) ? head(v) : v));
   } else if (al_equal(lbl, "rt_tail_guard_chk")) {
     return (trapLive | 2048n);
   } else {
@@ -2758,6 +2759,9 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("yield"):
     case sym("clrex"):
     case sym("nop"):
+    case sym("align8"):
+    case sym("align16"):
+    case sym("align32"):
     case sym("brk"):
     case sym("fadd-d"):
     case sym("fsub-d"):
@@ -3082,7 +3086,10 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     }
     case sym("bl"):
     {
-      return (xaBeA64PeepBlUse(head(tail(ins)), blUse, trapLive, callUseM) | 140736951484416n);
+      const lbl = head(tail(ins));
+      const v = (((!(callUseM === null)) && callUseM.has(lbl)) ? (callUseM.get(lbl) ?? null) : null);
+      const dmask = (pairp(v) ? al_wrap((tail(v) << 29n)) : 140736951484416n);
+      return (xaBeA64PeepBlUse(lbl, blUse, trapLive, callUseM) | dmask);
     }
     case sym("blr"):
     {

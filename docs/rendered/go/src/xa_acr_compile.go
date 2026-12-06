@@ -883,7 +883,7 @@ func xaAcrCStage2Rt(uRefs any, cmod0b any, bcloRefs0 any) any {
 	rtFnLblMap := nth(3, raw)
 	cliMainP := xaAirM4bMainExportP(cmod0b)
 	tramp := xaAcrCGcRunGateX64(xaAirM4bTrampolineIrOpts(cliMainP), nil, nil)
-	sst1a := xaStreamAddIr(tramp, 4194304, xaStreamNew(176, nil))
+	sst1a := xaStreamAddIr(tramp, 4194304, xaStreamNew(xaElfCodeOff(), nil))
 	stubs := xaAirM4bNonjitStubsIr(nth(4, raw))
 	sst1 := func() any { if (stubs == nil) { return sst1a }; return xaStreamAddIr(stubs, 4194304, sst1a) }()
 	rpr := xaAirParLowerCompileRt(
