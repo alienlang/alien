@@ -656,14 +656,14 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 191) orelse
+                (Op > 195) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
                 (Op =:= 182) orelse
                 (Op =:= 184) orelse
                 (Op =:= 185)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..191: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..195: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -782,7 +782,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
                         end;
-                        AlCase_7 when AlCase_7 =:= 152; AlCase_7 =:= 153; AlCase_7 =:= 154; AlCase_7 =:= 156; AlCase_7 =:= 158; AlCase_7 =:= 159; AlCase_7 =:= 160; AlCase_7 =:= 179; AlCase_7 =:= 181 -> case ((Alen =:= 3) andalso
+                        AlCase_7 when AlCase_7 =:= 152; AlCase_7 =:= 153; AlCase_7 =:= 154; AlCase_7 =:= 156; AlCase_7 =:= 158; AlCase_7 =:= 159; AlCase_7 =:= 160; AlCase_7 =:= 179; AlCase_7 =:= 181; AlCase_7 =:= 192; AlCase_7 =:= 193; AlCase_7 =:= 194; AlCase_7 =:= 195 -> case ((Alen =:= 3) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
                             true -> nil;

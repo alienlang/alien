@@ -3269,10 +3269,13 @@ def xa_be_x64_mir_v_tie_idx(opstr, raw_args, dsts):
         else:
             return None
     elif (al_equal(opstr, "v.add") or
+        al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt") or
-        al_equal(opstr, "v.or")):
+        al_equal(opstr, "v.or") or
+        al_equal(opstr, "v.and") or
+        al_equal(opstr, "v.xor")):
         if (pairp(raw_args) and
             al_eq(xa_air_v_op_tag(head(raw_args)), sym("var")) and
             pairp(dsts) and

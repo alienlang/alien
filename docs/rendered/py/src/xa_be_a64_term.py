@@ -3467,7 +3467,7 @@ def xa_be_a64_chk_one_inst_g2(ins, idx, errs, op):
             return errs
         else:
             return cons(("invalid svc/brk imm at #" + str(idx)), errs)
-    elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-orr")):
+    elif al_equal(__xar_case_k, sym("v-add")) or al_equal(__xar_case_k, sym("v-sub")) or al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-mla")) or al_equal(__xar_case_k, sym("v-cmeq")) or al_equal(__xar_case_k, sym("v-cmgt")) or al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")) or al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-and")) or al_equal(__xar_case_k, sym("v-eor")):
         if (al_truthy(xa_be_a64_chk_v_arr_p(op, nth(1, ins))) and
             al_truthy(xa_be_a64_chk_reg31_p(nth(2, ins))) and
             al_truthy(xa_be_a64_chk_reg31_p(nth(3, ins))) and
@@ -3525,7 +3525,7 @@ def xa_be_a64_chk_one_inst_g2(ins, idx, errs, op):
 # xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
 def xa_be_a64_chk_v_arr_p(op, arr):
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")):
+    if al_equal(__xar_case_k, sym("v-fadd")) or al_equal(__xar_case_k, sym("v-fsub")) or al_equal(__xar_case_k, sym("v-fmul")) or al_equal(__xar_case_k, sym("v-fmla")) or al_equal(__xar_case_k, sym("v-fcmeq")) or al_equal(__xar_case_k, sym("v-fcmgt")):
         return (al_eq(arr, sym("s2")) or (al_eq(arr, sym("s4")) or al_eq(arr, sym("d2"))))
     elif al_equal(__xar_case_k, sym("v-mul")) or al_equal(__xar_case_k, sym("v-mla")):
         return (
@@ -3546,7 +3546,7 @@ def xa_be_a64_chk_v_arr_p(op, arr):
                 (al_eq(arr, sym("h4")) or (al_eq(arr, sym("h8")) or al_eq(arr, sym("s4"))))
             )
         )
-    elif al_equal(__xar_case_k, sym("v-orr")):
+    elif al_equal(__xar_case_k, sym("v-orr")) or al_equal(__xar_case_k, sym("v-and")) or al_equal(__xar_case_k, sym("v-eor")):
         return (al_eq(arr, sym("b8")) or al_eq(arr, sym("b16")))
     else:
         return (

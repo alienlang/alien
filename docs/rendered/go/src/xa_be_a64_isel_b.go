@@ -1825,6 +1825,12 @@ func xaBeA64VNeonMn(opstr any, ety any) any {
 		} else {
 			return alSym("v-add")
 		}
+	} else if alEqual(opstr, "v.sub") {
+		if alTruthy(fl) {
+			return alSym("v-fsub")
+		} else {
+			return alSym("v-sub")
+		}
 	} else if alEqual(opstr, "v.mul") {
 		if alTruthy(fl) {
 			return alSym("v-fmul")
@@ -1855,6 +1861,10 @@ func xaBeA64VNeonMn(opstr any, ety any) any {
 		}
 	} else if alEqual(opstr, "v.or") {
 		return alSym("v-orr")
+	} else if alEqual(opstr, "v.and") {
+		return alSym("v-and")
+	} else if alEqual(opstr, "v.xor") {
+		return alSym("v-eor")
 	} else {
 		return nil
 	}
@@ -1862,7 +1872,7 @@ func xaBeA64VNeonMn(opstr any, ety any) any {
 
 // Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes.
 func xaBeA64VOpArr(opstr any, vty any) any {
-	if alEqual(opstr, "v.or") {
+	if (alEqual(opstr, "v.or") || alEqual(opstr, "v.and") || alEqual(opstr, "v.xor")) {
 		if (nth(3, xaBeA64VecInfo(vty)) > 8) {
 			return alSym("b16")
 		} else {
@@ -2931,10 +2941,13 @@ func xaBeA64LowerInstOp(ins any, ipos any, airFn any, ctx any, st any, opstr any
 			vty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return xaAirVOpType(nth(2, rem), valtbl) }()
 			return xaBeA64EmitVStore(vty, rem, locMap, vmap, fr, dataMap, st)
 		} else if (alEqual(opstr, "v.add") ||
+			alEqual(opstr, "v.sub") ||
 			alEqual(opstr, "v.mul") ||
 			alEqual(opstr, "v.cmpeq") ||
 			alEqual(opstr, "v.cmpgt") ||
-			alEqual(opstr, "v.or")) {
+			alEqual(opstr, "v.or") ||
+			alEqual(opstr, "v.and") ||
+			alEqual(opstr, "v.xor")) {
 			opA := nth(0, args)
 			opB := nth(1, args)
 			vty := xaAirVOpType(opA, valtbl)

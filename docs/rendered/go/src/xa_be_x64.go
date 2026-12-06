@@ -3563,10 +3563,13 @@ func xaBeX64MirVTieIdx(opstr any, rawArgs any, dsts any) any {
 			return nil
 		}
 	} else if (alEqual(opstr, "v.add") ||
+		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
-		alEqual(opstr, "v.or")) {
+		alEqual(opstr, "v.or") ||
+		alEqual(opstr, "v.and") ||
+		alEqual(opstr, "v.xor")) {
 		if (pairp(rawArgs) &&
 			alEq(xaAirVOpTag(alHead(rawArgs)), alSym("var")) &&
 			pairp(dsts) &&

@@ -2840,14 +2840,23 @@ export function xaAirVTypingVecAOpP(opstr: unknown): boolean {
       (
         al_equal(opstr, "v.add") ||
         (
-          al_equal(opstr, "v.mul") ||
+          al_equal(opstr, "v.sub") ||
           (
-            al_equal(opstr, "v.fma") ||
+            al_equal(opstr, "v.mul") ||
             (
-              al_equal(opstr, "v.cmpeq") ||
+              al_equal(opstr, "v.fma") ||
               (
-                al_equal(opstr, "v.cmpgt") ||
-                (al_equal(opstr, "v.or") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+                al_equal(opstr, "v.cmpeq") ||
+                (
+                  al_equal(opstr, "v.cmpgt") ||
+                  (
+                    al_equal(opstr, "v.or") ||
+                    (
+                      al_equal(opstr, "v.and") ||
+                      (al_equal(opstr, "v.xor") || (al_equal(opstr, "v.broadcast") || al_equal(opstr, "v.widen")))
+                    )
+                  )
+                )
               )
             )
           )
@@ -2917,11 +2926,14 @@ export function xaAirVCheckInstTypingVecA(inst: unknown, valtbl: unknown, blocks
       return xaAirVPushErr(e3, fnName, blkName, src, "v.store value must be vec matching imm-type");
     }
   } else if ((al_equal(opstr, "v.add") ||
+    al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
     al_equal(opstr, "v.fma") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
-    al_equal(opstr, "v.or"))) {
+    al_equal(opstr, "v.or") ||
+    al_equal(opstr, "v.and") ||
+    al_equal(opstr, "v.xor"))) {
     const e1 = (
       ((ndsts === 1n) && al_truthy(xaAirVVecTypeP(d0ty)))
         ? errs

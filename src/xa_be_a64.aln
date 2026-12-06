@@ -897,10 +897,12 @@
     (addv-8b (xa-be-a64-dproc2-word 238139392 a1 a2 0))
     ;; AdvSIMD (NEON) 128/64-bit vector ops. (v-OP arr vd vn vm): arr in b8 b16 h4 h8 s2 s4 d2 (FP: s2 s4 d2).
     (v-add (xa-be-a64-dproc2-word (fxor 237011968 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
+    (v-sub (xa-be-a64-dproc2-word (fxor 773882880 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-mul (xa-be-a64-dproc2-word (fxor 237018112 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-mla (xa-be-a64-dproc2-word (fxor 237016064 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-cmeq (xa-be-a64-dproc2-word (fxor 773884928 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fadd (xa-be-a64-dproc2-word (fxor 237032448 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    (v-fsub (xa-be-a64-dproc2-word (fxor 245421056 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fmul (xa-be-a64-dproc2-word (fxor 773905408 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (else (xa-be-a64-inst-word-g3 op a1 a2 a3 a4))))
 
@@ -915,6 +917,14 @@
     (v-orr
      (xa-be-a64-dproc2-word
        (fxor 245373952 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON orr arrangement"))))
+       a2 a3 a4))
+    (v-and
+     (xa-be-a64-dproc2-word
+       (fxor 236985344 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON and arrangement"))))
+       a2 a3 a4))
+    (v-eor
+     (xa-be-a64-dproc2-word
+       (fxor 773856256 (case a1 (b8 0) (b16 1073741824) (else (error "Invalid AArch64 NEON eor arrangement"))))
        a2 a3 a4))
     ;; (v-mov vd vn): full 128-bit register copy (ORR Vd.16B, Vn.16B, Vn.16B).
     (v-mov (xa-be-a64-dproc2-word 1319115776 a1 a2 a2))

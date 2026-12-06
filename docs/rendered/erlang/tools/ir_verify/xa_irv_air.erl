@@ -1562,8 +1562,11 @@ xav_air_op_rows() ->
         ["v.load", 3, 3, nil],
         ["v.store", 4, 4, nil],
         ["v.add", 2, 2, nil],
+        ["v.sub", 2, 2, nil],
         ["v.mul", 2, 2, nil],
         ["v.or", 2, 2, nil],
+        ["v.and", 2, 2, nil],
+        ["v.xor", 2, 2, nil],
         ["v.fma", 3, 3, nil],
         ["v.broadcast", 1, 2, nil],
         ["v.cmpeq", 2, 2, nil],
@@ -3240,11 +3243,14 @@ xav_air_v_typing_err(Dsts, Op, Args, ValTy) ->
         false -> nil
     end,
     case ((Op =:= "v.add") orelse
+        (Op =:= "v.sub") orelse
         (Op =:= "v.mul") orelse
         (Op =:= "v.fma") orelse
         (Op =:= "v.cmpeq") orelse
         (Op =:= "v.cmpgt") orelse
-        (Op =:= "v.or")) of
+        (Op =:= "v.or") orelse
+        (Op =:= "v.and") orelse
+        (Op =:= "v.xor")) of
         true -> case xav_air_dst1_err(Dsts, "vec", Op) of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
             _ ->

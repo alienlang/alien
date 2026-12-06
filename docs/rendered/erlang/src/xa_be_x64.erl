@@ -3443,10 +3443,13 @@ xa_be_x64_mir_v_tie_idx(Opstr, RawArgs, Dsts) ->
             false -> nil
         end;
         false -> case ((Opstr =:= "v.add") orelse
+            (Opstr =:= "v.sub") orelse
             (Opstr =:= "v.mul") orelse
             (Opstr =:= "v.cmpeq") orelse
             (Opstr =:= "v.cmpgt") orelse
-            (Opstr =:= "v.or")) of
+            (Opstr =:= "v.or") orelse
+            (Opstr =:= "v.and") orelse
+            (Opstr =:= "v.xor")) of
             true -> case ((is_list(RawArgs) andalso RawArgs =/= []) andalso
                 (xa_air_v_op_tag(al_car(RawArgs)) =:= var) andalso
                 (is_list(Dsts) andalso Dsts =/= []) andalso
