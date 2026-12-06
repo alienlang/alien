@@ -471,27 +471,30 @@
         (if (u< a b) (call "rt_acr_madvise" a (- b a) 4))
         (ret)))
 
-    ;; Drop the whole pages inside [lo..hi) at this platform's page size: 16 KiB on Apple, else acr_tc_pgsz. A linear
-    ;; send can run before rt_acr_ensure_sched sets it, so the first call probes and caches any known (nonzero) size and
-    ;; later sends never re-read /proc/self/auxv. Idle slab slots and linear-send lanes are only 4 KiB aligned; a raw
-    ;; range on a 16 or 64 KiB page kernel grows to whole pages (XNU rounds both ends out, Linux the length up) and would
-    ;; discard a live neighbor slot's remset, nursery tail or stack, or the heap objects next to the lanes.
+    ;; Kernel page size of all ACR page drops and page moves, probed on first use (main may linear-send before any spawn)
+    ;; into acr_tc_pgsz (release/acquire): 0 unprobed, -1 probed but unknown (returns 0, never re-reading the auxv).
+    (routine "rt_acr_pagesz" () -> (i64)
+      (attrs noguard)
+      (let ((pg i64 (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0)))
+        (if (== pg 0)
+          (progn
+            (set! pg (call "rt_acr_probe_pagesz"))
+            (store-rel i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0 (if (== pg 0) -1 pg))))
+        (ret (if (< pg 0) 0 pg))))
+
+    ;; Drop the whole pages inside [lo..hi) at the platform's page size (Apple 16 KiB, else rt_acr_pagesz): slab slots
+    ;; and linear-send lanes are only 4 KiB aligned, and a raw range grows to whole 16 or 64 KiB pages (XNU rounds both
+    ;; ends out, Linux the length up) over a live neighbor slot's remset, nursery tail or stack, or the lanes' neighbors.
     (routine "rt_acr_madvise_inward" ((lo i64) (hi i64)) -> ()
       (attrs noguard)
       (let ((pg i64 0))
         (impl
           (apple (set! pg 16384))
-          (portable
-            (progn
-              (set! pg (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0))
-              (if (== pg 0)
-                (progn
-                  (set! pg (call "rt_acr_probe_pagesz"))
-                  (if (!= pg 0) (store-rel i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0 pg)))))))
+          (portable (set! pg (call "rt_acr_pagesz"))))
         (call-void "rt_acr_madvise_pages" lo hi pg)
         (ret)))
 
-    ;; Drop a pooled TC's cold physical pages: the whole pages of the probed size (acr_tc_pgsz; 16 KiB on Apple) inside
+    ;; Drop a pooled TC's cold physical pages: the whole pages of the probed size (rt_acr_pagesz, Apple: 16 KiB) inside
     ;; [0..122880), never a page holding any of TC+122880..131072 (scheduler fields, pool links TC+122944/122952, direct
     ;; message TC+122960, cold flag TC+122992). Pooled TCs sit at a 132 KiB stride, so a base is only 4 KiB aligned and
     ;; each range shrinks to the whole pages inside it (rt_acr_madvise_pages) instead of using fixed page offsets. A TC
@@ -506,7 +509,7 @@
         (impl
           ;; Apple Silicon pages are 16 KiB.
           (apple (set! pg 16384))
-          (portable (set! pg (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0))))
+          (portable (set! pg (call "rt_acr_pagesz"))))
         (if (== pg 0) (ret))
         (if (!= room 0)
           (progn
