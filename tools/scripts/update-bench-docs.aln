@@ -7,11 +7,12 @@
 ;;;   - bench/acr/conc_bench/results.json
 ;;;   - bench/ml/results.json
 ;;;
-;;; Generates 7 self-contained publication-grade SVG charts under docs/assets/:
+;;; Generates 8 self-contained publication-grade SVG charts under docs/assets/:
 ;;;   - docs/assets/bench-compile-time.svg
 ;;;   - docs/assets/bench-steady-state.svg
 ;;;   - docs/assets/bench-concurrency.svg
 ;;;   - docs/assets/bench-ml.svg
+;;;   - docs/assets/bench-ml-inference.svg
 ;;;   - docs/assets/bench-verification.svg
 ;;;   - docs/assets/bench-tokens.svg
 ;;;   - docs/assets/bench-code-and-binary.svg
@@ -425,7 +426,7 @@
         r
         (preflight-safe-outputs (cdr outputs) root)))))
 
-;; Generates all 7 SVG charts and all 14 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Generates all 8 SVG charts and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results verif conc ml)
   (let ((svg-outputs
           (list
@@ -437,6 +438,8 @@
                   (bsvg/build-svg-concurrency conc))
             (cons (sh/path-join assets-dir "bench-ml.svg")
                   (bsvg/build-svg-ml ml))
+            (cons (sh/path-join assets-dir "bench-ml-inference.svg")
+                  (bsvg/build-svg-ml-inference ml))
             (cons (sh/path-join assets-dir "bench-verification.svg")
                   (bsvg/build-svg-verification verif))
             (cons (sh/path-join assets-dir "bench-tokens.svg")
@@ -444,7 +447,7 @@
             (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
                   (bsvg/build-svg-code-and-binary results))))
         (blocks
-          (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+          (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
             "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
             "HIGHLIGHTS_TOKENS" (bmd/build-highlights-tokens results))
             "HIGHLIGHTS_CONC" (bmd/build-highlights-conc conc))
@@ -455,6 +458,7 @@
             "CONCURRENCY_TABLE" (bmd/build-concurrency-table conc))
             "ML_HEADLINE" (bmd/build-ml-headline ml))
             "ML_BENCH_SUMMARY" (bmd/build-ml-summary ml))
+            "ML_INFER_SUMMARY" (bmd/build-ml-infer-summary ml))
             "ML_BENCH_TABLE" (bmd/build-ml-table ml))
             "VERIF_TABLE" (bmd/build-verif-table verif))
             "TOKEN_TABLE" (bmd/build-token-table results))
@@ -515,12 +519,14 @@
                                        (cons (sh/path-join root "docs/benchmarks.md")
                                              (list "STEADY_SUMMARY" "STEADY_TABLE"
                                                    "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
-                                                   "ML_BENCH_SUMMARY" "ML_BENCH_TABLE"
+                                                   "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
+                                                   "ML_BENCH_TABLE"
                                                    "VERIF_TABLE" "TOKEN_TABLE" "CODE_TABLE"))
                                        (cons (sh/path-join root "docs/concurrency-guide.md")
                                              (list "CONCURRENCY_TABLE"))
                                        (cons (sh/path-join root "docs/ML-GUIDE.md")
-                                             (list "ML_BENCH_SUMMARY" "ML_BENCH_TABLE"))))
+                                             (list "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
+                                                   "ML_BENCH_TABLE"))))
                                    (md-r (build-md-outputs md-targets blocks nil)))
                               (if (not (eq (car md-r) 'ok))
                                 (progn (print-err (cdr md-r)) 1)
