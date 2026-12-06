@@ -109,27 +109,9 @@
   ;; 2. Direct Single-Copy Mmap & Decompressed Column Page Readers
   ;; ---------------------------------------------------------------------------
 
-  ;; Decompress one validated page payload using CODEC-NONE / CODEC-LZ4 / CODEC-DEFLATE.
+  ;; Decompress one validated page payload via shared format codec dispatcher (NONE/DEFLATE/LZ4/SNAPPY/ZSTD/LZMA).
   (def- decompress-page ((payload str) (codec i64) (ulen i64)) -> (res/Result str s/DwErr)
-    (cond
-      ((fx= codec (f/CODEC-NONE))
-       (if (fx= (len payload) ulen)
-         (res/Ok payload)
-         (res/Err (s/DwErrCorrupt "raw page byte length != uncomp_len"))))
-      ((fx= codec (f/CODEC-LZ4))
-       (match (lz4/block-decompress-limit payload ulen)
-         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "lz4 page decode failed: " msg))))
-         ((res/Ok raw)
-          (if (fx= (len raw) ulen)
-            (res/Ok raw)
-            (res/Err (s/DwErrCorrupt "lz4 decoded page length != uncomp_len"))))))
-      (t
-       (match (deflate/deflate-decompress-limit payload ulen)
-         ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "deflate page decode failed: " msg))))
-         ((res/Ok raw)
-          (if (fx= (len raw) ulen)
-            (res/Ok raw)
-            (res/Err (s/DwErrCorrupt "deflate decoded page length != uncomp_len"))))))))
+    (f/dw-decompress-page-bytes payload codec ulen))
 
   ;; Read one i64 column page from mmap handle mh (single-copy direct mmap for trusted CODEC-NONE; enforces ulen >= rows*8!).
   (def- read-i64-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro)
