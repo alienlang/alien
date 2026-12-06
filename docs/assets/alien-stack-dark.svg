@@ -78,7 +78,7 @@
 <path d="M 64 65 L 64 67" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M 64 85 L 64 87" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/></g>
   <text x="116" y="266" text-anchor="middle" font-size="16.5" font-weight="700" fill="#f0f6fc">AlienDB</text>
-  <text x="116" y="285" text-anchor="middle" font-size="12" fill="#8b949e">Embedded &amp; Raft SQL</text>
+  <text x="116" y="285" text-anchor="middle" font-size="12" fill="#8b949e">Embedded &amp; Raft AQL</text>
 
   <rect x="224" y="183" width="192" height="112" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <g transform="translate(294.0, 194.0) scale(0.40625)"><path d="M 22 108 L 22 56 Q 22 52 25 50 L 57 25" fill="none" stroke="url(#alien-stack-dark-o)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
