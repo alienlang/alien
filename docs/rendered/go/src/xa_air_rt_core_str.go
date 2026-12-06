@@ -5542,13 +5542,13 @@ func xaAirRtCoreVecIoPart4() any {
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
-			[]any{alSym("call-void"), "rt_restore_heap_regs"},
 			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("av"), alSym("i64"), []any{alSym("ptr->i64"), alSym("argv")}},
 					[]any{alSym("i"), alSym("i64"), 0},
 				},
+				[]any{alSym("call-void"), "rt_restore_heap_regs"},
 				[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}},
 				[]any{
 					alSym("if"),
