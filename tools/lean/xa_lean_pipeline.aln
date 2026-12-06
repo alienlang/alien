@@ -625,8 +625,88 @@
     ((null pending) nil)
     (t (xal-mnorm-needed-p (car pending) (cdr pending)))))
 
+;; Name of a top-level definition form (generic `(name a !e)` headers included), or nil for any other form.
+(def- xal-roots-def-name (f)
+  (if (and (pairp f) (pairp (cdr f))
+           (or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'defun) (eq (car f) 'defun-local)))
+    (let ((h (cadr f)))
+      (cond
+        ((symbolp h) h)
+        ((and (pairp h) (symbolp (car h))) (car h))
+        (t nil)))
+    nil))
+
+;; Indexes the definitions of a flattened program by name.
+(def- xal-roots-def-map (forms acc)
+  (if (null forms)
+    acc
+    (let ((nm (xal-roots-def-name (car forms))))
+      (xal-roots-def-map (cdr forms) (if (null nm) acc (put acc nm (car forms)))))))
+
+;; Definition names matching one requested root: the exact name, or a module-qualified `m/name` for `name`.
+(def- xal-roots-matches (root keys acc)
+  (if (null keys)
+    acc
+    (let* ((k (str (car keys)))
+           (hit (or (equal k root)
+                    (and (fx> (len k) (len root))
+                         (equal (sub k (fx- (len k) (fx+ (len root) 1)) (len k)) (cat "/" root))))))
+      (xal-roots-matches root (cdr keys) (if hit (cons (car keys) acc) acc)))))
+
+;; Resolves every root to exactly one definition, failing closed on a missing or ambiguous name.
+(def- xal-roots-resolve-all (roots keys acc)
+  (if (null roots)
+    (cons t (reverse acc))
+    (let ((ms (xal-roots-matches (car roots) keys nil)))
+      (cond
+        ((null ms) (cons nil (cat "--roots: no definition named " (car roots))))
+        ((not (null (cdr ms))) (cons nil (cat "--roots: ambiguous definition name " (car roots))))
+        (t (xal-roots-resolve-all (cdr roots) keys (cons (car ms) acc)))))))
+
+;; Marks every definition reachable from the worklist: any symbol occurring in a kept body that names a definition
+;; is kept (a conservative over-approximation of the call graph, so no callee is ever dropped).
+(def- xal-roots-close (stk defs keep)
+  (if (null stk)
+    keep
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((pairp x) (xal-roots-close (cons (car x) (cons (cdr x) rest)) defs keep))
+        ((vecp x) (xal-roots-close (xal-rev-append (reverse (xal-vec-to-list x)) rest) defs keep))
+        ((and (symbolp x) (not (null x)) (has defs x) (not (has keep x)))
+         (xal-roots-close (cons (get defs x) rest) defs (put keep x t)))
+        (t (xal-roots-close rest defs keep))))))
+
+;; Keeps every non-definition form and exactly the definitions reachable from the roots, in source order.
+(def- xal-roots-filter (forms keep acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((nm (xal-roots-def-name (car forms))))
+      (xal-roots-filter (cdr forms) keep (if (or (null nm) (has keep nm)) (cons (car forms) acc) acc)))))
+
+;; `--roots` slicing: prunes a flattened program to the call-graph closure of the named roots, failing closed on an
+;; unknown root and re-running the non-UTF-8 literal check over what is kept (only pruned code may hold such bytes).
+(def xal-roots-prune (forms roots)
+  (let ((defs (xal-roots-def-map forms (map))))
+    (xal-let-ok ((resolved (xal-roots-resolve-all roots (map-keys defs) nil)))
+      (let* ((keep (xal-roots-close (xal-list-map (lambda (k) (get defs k)) resolved) defs
+                                    (xal-roots-mark resolved (map))))
+             (kept (xal-roots-filter forms keep nil)))
+        (if (xal-has-non-utf8-p (list kept))
+          (cons nil (xal-non-utf8-msg))
+          (cons t kept))))))
+
+;; Seeds the reachability set with the resolved roots themselves.
+(def- xal-roots-mark (names acc)
+  (if (null names) acc (xal-roots-mark (cdr names) (put acc (car names) t))))
+
 ;; End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 (def xal-translate-program-opts (forms0 mod-name use-pre)
+  (xal-translate-program-roots forms0 mod-name use-pre nil))
+
+;; Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
+;; before the purity audit, so only the named definitions and their callees must have a Lean model.
+(def xal-translate-program-roots (forms0 mod-name use-pre roots)
   (xal-let-ok-or xal-fail-mv4
       ((nforms (if (xal-mnorm-needed-p forms0 nil) (xal-mnorm-eval forms0 nil) (cons t forms0)))
        ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
@@ -635,7 +715,8 @@
        (_pc (xal-t9c-precheck-raw nforms))
        (mforms (xal-expand-modules nforms))
        (tforms (xal-t9c-desugar mforms))
-       (forms (xal-expand-thread-forms tforms))
+       (forms1 (xal-expand-thread-forms tforms))
+       (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))
        (pinfo (xal-verify-purity-and-parse forms)))
     (let ((parsed (cdr pinfo)))
       (bind (defuns tdecls laws def-map tenv top-other)
@@ -2418,7 +2499,7 @@
       ((and (or (equal hn "at") (equal hn "vec-ref")) (fx= (xal-proper-list-len atys) 2))
        (xal-t9c-vec-elem-ty (car atys)))
       ((or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fxand")
-           (equal hn "fxor") (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr"))
+           (equal hn "fxor") (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr") (equal hn "fxmulhi"))
        (if (and (eq (at ctx 6) 'check) (not (xal-t9c-all-known-p atys))) nil "i64"))
       ((equal hn "len") "i64")
       ((and (or (equal hn "+") (equal hn "-") (equal hn "*"))
