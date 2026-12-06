@@ -82,6 +82,7 @@ xa_air_rt_w1u_fd_mmap_ro_routine() ->
                 [mlen, i64, [sar, ['val->i64', len_v], 3]],
                 [moff, i64, [sar, ['val->i64', off_v], 3]]
             ],
+            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
             [
                 'if',
                 ['or', ['<=', mlen, 0], ['<', moff, 0], ['!=', ['and', moff, 4095], 0]],
@@ -801,6 +802,7 @@ xa_air_rt_w1u_uring_submit_routine() ->
         '->',
         [i64],
         [attrs, noguard],
+        ['if', ['u>', fd, 2147483647], [ret, -9]],
         [
             'let',
             [[params, ptr, [alloca, 120]]],

@@ -184,7 +184,7 @@
 
   ;; Rowid alias value for a row about to be inserted: NULL takes max + 1 (or a free rowid once the maximum is
   ;; used), integers stay, anything else is a datatype mismatch.
-  (def- (ipk-value v n) ((null-p (fn (v) bool)) (int-p (fn (v) bool)) (to-int (fn (v) n)) (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (i64) v)) (tb (Table v n)) (val v)) -> v
+  (def- (ipk-value v n) ((null-p (fn (v) bool)) (int-p (fn (v) bool)) (to-int (fn (v) n)) (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v)) (tb (Table v n)) (val v)) -> v
     (match tb
       ((Table _n _c rows _l ipk maxid maxok ixs _mt)
        (cond
@@ -192,16 +192,16 @@
           (let ((m (if maxok maxid (scan-maxid to-int n-val make-n rows ipk 0 (make-n 0) nil))))
             (if (>= (n-val m) 9223372036854775807)
               (let ((ix (find-index ixs ipk)))
-                (if ix (int-val (free-rowid int-val ix 1)) (fail "database or disk is full")))
-              (int-val (fx+ (n-val m) 1)))))
+                (if ix (int-val (make-n (free-rowid make-n int-val ix 1))) (fail "database or disk is full")))
+              (int-val (make-n (+ (n-val m) 1))))))
          ((int-p val) val)
          (t (fail "datatype mismatch"))))))
 
   ;; Smallest rowid from k on that the rowid index does not hold (SQLite picks an unused rowid once the maximum is
   ;; taken).
-  (def- (free-rowid v) ((int-val (fn (i64) v)) (ix (Index v)) (k i64)) -> i64
+  (def- (free-rowid v n) ((make-n (fn (i64) n)) (int-val (fn (n) v)) (ix (Index v)) (k i64)) -> i64
     (match ix
-      ((Index _n _c _u _a ents) (if (has ents (list (int-val k))) (free-rowid int-val ix (fx+ k 1)) k))))
+      ((Index _n _c _u _a ents) (if (has ents (list (int-val (make-n k)))) (free-rowid make-n int-val ix (fx+ k 1)) k))))
 
   ;; Single-column index of a table on column col, or nil.
   (def (find-index v) ((ixs (list (Index v))) (col i64)) -> (? (Index v))
@@ -211,7 +211,7 @@
       (t (find-index (cdr ixs) col))))
 
   ;; Table with one more row stored at a new slot after constraint checks.
-  (def (table-insert v n) ((null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n)) (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (i64) v)) (tb (Table v n)) (row0 (vec v))) -> (Table v n)
+  (def (table-insert v n) ((null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n)) (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v)) (tb (Table v n)) (row0 (vec v))) -> (Table v n)
     (match tb
       ((Table name cols rows live ipk maxid maxok ixs meta)
        (let* ((row (if (fx>= ipk 0) (put row0 ipk (ipk-value null-p int-p to-int n-val make-n int-val tb (at row0 ipk))) row0))
@@ -234,7 +234,7 @@
                          (cons (aff (at row i) (col-aff (at cols i))) acc))))
 
   ;; Inserts already typed rows into one table without reparsing one INSERT statement per row.
-  (def (bulk-insert-rows v n) ((null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n)) (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (i64) v)) (aff (fn (v i64) v)) (tb (Table v n)) (rows (list (vec v)))) -> (Table v n)
+  (def (bulk-insert-rows v n) ((null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n)) (n-val (fn (n) i64)) (make-n (fn (i64) n)) (int-val (fn (n) v)) (aff (fn (v i64) v)) (tb (Table v n)) (rows (list (vec v)))) -> (Table v n)
     (if (null rows)
       tb
       (let ((row (car rows))

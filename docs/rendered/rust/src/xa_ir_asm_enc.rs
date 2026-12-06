@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 227 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1561,6 +1561,15 @@ pub fn xa_enc_movdqu_xrip_dst(xmm: Val, lbl: Val, dst: Val, vaddr: Val, acc: Val
 /// Encode an 8/9-byte RIP-relative 128-bit XMM load (`movdqu xmm, [rip + lbl]`).
 pub fn xa_enc_movdqu_xrip_raw(xmm: Val, lbl: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     xa_enc_movdqu_xrip_dst(xmm, lbl, xa_lookup_label(lbl, lbls), vaddr, acc)
+}
+
+/// Encode a placeholder 8/9-byte RIP-relative `movdqu` (`rel32` zeroed at `+4` for xmm0..7, `+5` for xmm8..15).
+pub fn xa_enc_movdqu_xrip_ext(xmm: Val, acc: Val) -> Val {
+    let x = xa_chk_reg16(xmm, "movdqu-xrip");
+    let hi = xa_reg_hi(x);
+    let mrm = xa_modrm(0, xa_reg_lo(x), 5);
+    let pfx = (if (hi == 1) { xa_pk5(243, 68, 15, 111, mrm) } else { xa_pk4(243, 15, 111, mrm) });
+    cons(xa_pk_u32(0), cons(pfx, acc))
 }
 
 /// Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
