@@ -62,12 +62,14 @@ export function xavPrintHelp(): unknown {
   print("Usage: alien-ir-verify [options]");
   print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2");
   print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64");
+  print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux");
   print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file");
   print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
   print("  --ct-check <fn>:<i,j,...>");
   print("                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over");
-  print("                      AIR-L (Level A) and post-RA x86-64 MIR (Level B) of --file (-O1 and -O2) or --air-file");
+  print("                      AIR-L (Level A) and post-RA x86-64 or AArch64 (--arch aarch64) MIR (Level B) of --file");
+  print("                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)");
   print("  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)");
   print("  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)");
   print(xavSelfTestUsage());
@@ -192,6 +194,14 @@ export function xavParseArgsLoop(args: XaiStrList, cfg: XaiCfgMap): [boolean, un
         return cons(null, "invalid --arch value (expected x86-64 or aarch64)");
       } else {
         return xavParseArgsLoop(tail(rem), mapPut(cfg, "arch", head(rem)));
+      }
+    } else if (al_equal(a, "--target")) {
+      if ((pairp(rem) && al_equal(head(rem), "x86_64-linux"))) {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "arch", "x86-64"));
+      } else if ((pairp(rem) && al_equal(head(rem), "aarch64-linux"))) {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "arch", "aarch64"));
+      } else {
+        return cons(null, "invalid --target value (expected x86_64-linux or aarch64-linux)");
       }
     } else if (al_equal(a, "--check-encoder")) {
       return xavParseArgsLoop(rem, mapPut(cfg, "check-encoder", true));
@@ -320,7 +330,15 @@ export function xavRunCtMode(cfg: XaiCfgMap, t0: unknown): bigint {
     if ((head(tdRes) === null)) {
       return xavErr(tail(tdRes));
     } else {
-      const ok = xcbRunFile((cfg.get("compiler") ?? null), (cfg.get("file") ?? null), tail(tdRes), specs, lvl, dc);
+      const ok = xcbRunFile(
+        (cfg.get("compiler") ?? null),
+        (cfg.get("file") ?? null),
+        tail(tdRes),
+        specs,
+        lvl,
+        dc,
+        al_equal((cfg.get("arch") ?? null), "aarch64")
+      );
       xavRmRf(tail(tdRes));
       if (al_truthy(ok)) {
         return 0n;

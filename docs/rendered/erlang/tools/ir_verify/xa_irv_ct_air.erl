@@ -953,7 +953,7 @@ xct_rt_kind(Name) ->
                                 (Name =:= "rt_fbip_strbuf_push_u16") orelse
                                 (Name =:= "rt_fbip_strbuf_push_byte")) of
                                 true -> "sbpush";
-                                false -> case (Name =:= "rt_b_strbuf_to_str") of
+                                false -> case ((Name =:= "rt_b_strbuf_to_str") orelse (Name =:= "rt_fbip_strbuf_to_str")) of
                                     true -> "sbstr";
                                     false -> case ((Name =:= "rt_w1d_vec_writable") orelse
                                         (Name =:= "rt_w1d_strbuf_writable") orelse
@@ -964,6 +964,7 @@ xct_rt_kind(Name) ->
                                             false -> case ((Name =:= "rt_prim_oob") orelse
                                                 (Name =:= "rt_b_error") orelse
                                                 (Name =:= "rt_sb_stack_err") orelse
+                                                (Name =:= "rt_div_zero") orelse
                                                 al_truthy(xav_str_starts_with_p(Name, "rt_err_"))) of
                                                 true -> "abort";
                                                 false -> nil
@@ -1077,7 +1078,17 @@ xct_rt_write(C, Kind, Name, Args, Site, Where) ->
                     false -> C1_3 = xct_need_pub(C, A0, ("buffer pointer passed to " ++ Name), Where),
                     {values, Ms, Mfx} = xct_rg_read_loop(C1_3, xct_base_ids(A0), 8, nil, true),
                     {values, Cs, Cfx} = xct_rg_read_loop(C1_3, xct_base_ids(A0), 24, nil, true),
-                    {values, xct_rg_put(C1_3, Site, Ms, Cs, nil, "str"), xct_ptr_av(Site, "str")}
+                    {values, xct_rg_put(
+    case al_truthy(Ms) of
+        true -> xct_viol(C1_3, (Where ++ ": secret buffer length passed to " ++ Name ++ " (length-dependent copy)"));
+        false -> C1_3
+    end,
+    Site,
+    Ms,
+    Cs,
+    nil,
+    "str"
+), xct_ptr_av(Site, "str")}
                 end
             end
         end
@@ -2567,9 +2578,17 @@ xct_get_parsed(C, Name) ->
             {values, al_put(C, "pfs", al_put(maps:get("pfs", C, nil), Name, Pf)), Pf}
     end.
 
-%% Widen call-context arguments (keep only tag bits) once a function has many contexts, bounding recursion.
+%% Widen call-context arguments (keep only tag bits, and an object position only when it is an exact tag offset 0..7)
+%% once a function has many contexts, bounding recursion: the widened values range over a finite set.
 xct_widen(V) ->
-    xct_mk(xct_s(V), (xct_kz(V) band 7), (xct_ko(V) band 7), nil, xct_fx(V), xct_rs(V), xct_so(V)).
+    P = xct_po(V),
+    xct_with_po(
+        xct_mk(xct_s(V), (xct_kz(V) band 7), (xct_ko(V) band 7), nil, xct_fx(V), xct_rs(V), xct_so(V)),
+        case (is_number(P) andalso (P >= 0) andalso (P < 8)) of
+            true -> P;
+            false -> nil
+        end
+    ).
 
 %% Serialize an argument list into a context key suffix.
 % -spec xct_ser_list(list()) -> string().
