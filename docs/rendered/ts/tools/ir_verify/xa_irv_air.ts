@@ -1760,6 +1760,8 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "ffi-free-buf",
     "ffi-memcpy",
     "ffi-memset",
+    "ffi-parse-i64-to",
+    "ffi-scan-copy-json-str",
     "ffi-skip-json-ws",
     "ffi-span-eq",
     "ffi-null-ptr",

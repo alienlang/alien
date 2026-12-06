@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 97 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2577,4 +2577,703 @@ def xa_air_opt_l_cfg_dce(fn):
         return xa_air_opt_rebuild_fn(fn, head(dr))
     else:
         return fn
+
+# True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
+def xa_air_opt_l_sbpos_rt_gated_p(rtn):
+    return (
+        al_equal(rtn, "rt_ffi_find_json_special") or
+        (
+            al_equal(rtn, "rt_ffi_skip_json_ws") or
+            (
+                al_equal(rtn, "rt_ffi_span_eq") or
+                (
+                    al_equal(rtn, "rt_ffi_copy_at") or
+                    (
+                        al_equal(rtn, "rt_ffi_memcpy") or
+                        (
+                            al_equal(rtn, "rt_ffi_memset") or
+                            (
+                                al_equal(rtn, "rt_ffi_read_u8") or
+                                (
+                                    al_equal(rtn, "rt_ffi_write_u8") or
+                                    (
+                                        al_equal(rtn, "rt_ffi_read_i64") or
+                                        (
+                                            al_equal(rtn, "rt_ffi_write_i64") or
+                                            (al_equal(rtn, "rt_ffi_read_f64") or al_equal(rtn, "rt_ffi_write_f64"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
+def xa_air_opt_l_sbpos_rt_pure_p(rtn):
+    return al_or(
+        xa_air_opt_l_sbpos_rt_gated_p(rtn),
+        lambda: (
+            al_equal(rtn, "rt_ffi_scan_copy_json_str") or
+            (
+                al_equal(rtn, "rt_ffi_parse_i64_to") or
+                (
+                    al_equal(rtn, "rt_b_bytes_find_json_special") or
+                    (
+                        al_equal(rtn, "rt_b_bytes_skip_json_ws") or
+                        (
+                            al_equal(rtn, "rt_b_bytes_find_byte") or
+                            (
+                                al_equal(rtn, "rt_b_bytes_find_byte_in") or
+                                (
+                                    al_equal(rtn, "rt_b_bytes_u32_at") or
+                                    (
+                                        al_equal(rtn, "rt_b_string_eq_at") or
+                                        (
+                                            al_equal(rtn, "rt_b_char_code_at") or
+                                            (
+                                                al_equal(rtn, "rt_add2") or
+                                                (
+                                                    al_equal(rtn, "rt_sub2") or
+                                                    (
+                                                        al_equal(rtn, "rt_mul2") or
+                                                        (
+                                                            al_equal(rtn, "rt_add2_fold") or
+                                                            (
+                                                                al_equal(rtn, "rt_sub2_fold") or
+                                                                (
+                                                                    al_equal(rtn, "rt_mul2_fold") or
+                                                                    (
+                                                                        al_equal(rtn, "rt_b_lt") or
+                                                                        (
+                                                                            al_equal(rtn, "rt_b_le") or
+                                                                            (al_equal(rtn, "rt_b_gt") or (al_equal(rtn, "rt_b_ge") or al_equal(rtn, "rt_b_eq")))
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
+def xa_air_opt_l_sbpos_safe_op_p(op):
+    if (al_len(op) < 3):
+        return None
+    else:
+        c0 = al_at(op, 0)
+        c2 = al_at(op, 2)
+        if al_num_eq(c0, 104):
+            return (
+                al_equal(op, "h.const") or
+                (
+                    al_equal(op, "h.refine") or
+                    (al_equal(op, "h.check") or (al_equal(op, "h.is") or al_equal(op, "h.copy")))
+                )
+            )
+        elif (not al_num_eq(c0, 108)):
+            return None
+        elif al_num_eq(c2, 97):
+            return (al_equal(op, "l.add") or (al_equal(op, "l.add.ovf") or al_equal(op, "l.and")))
+        elif al_num_eq(c2, 98):
+            return al_equal(op, "l.bits.f64")
+        elif al_num_eq(c2, 99):
+            return al_equal(op, "l.copy")
+        elif al_num_eq(c2, 101):
+            return al_equal(op, "l.eq")
+        elif al_num_eq(c2, 102):
+            return (
+                al_equal(op, "l.fix.word") or
+                (
+                    al_equal(op, "l.fadd") or
+                    (
+                        al_equal(op, "l.fsub") or
+                        (
+                            al_equal(op, "l.fmul") or
+                            (
+                                al_equal(op, "l.fdiv") or
+                                (
+                                    al_equal(op, "l.feq") or
+                                    (
+                                        al_equal(op, "l.flt") or
+                                        (
+                                            al_equal(op, "l.fle") or
+                                            (
+                                                al_equal(op, "l.fgt") or
+                                                (
+                                                    al_equal(op, "l.fge") or
+                                                    (al_equal(op, "l.fne") or (al_equal(op, "l.f64.to.i64") or al_equal(op, "l.f64.bits")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        elif al_num_eq(c2, 103):
+            return (al_equal(op, "l.gt") or al_equal(op, "l.ge"))
+        elif al_num_eq(c2, 105):
+            return (al_equal(op, "l.i64.to.ptr") or al_equal(op, "l.i64.to.f64"))
+        elif al_num_eq(c2, 108):
+            return (
+                al_equal(op, "l.load") or
+                (
+                    al_equal(op, "l.loadx") or
+                    (al_equal(op, "l.load.imm") or (al_equal(op, "l.lt") or al_equal(op, "l.le")))
+                )
+            )
+        elif al_num_eq(c2, 109):
+            return (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf"))
+        elif al_num_eq(c2, 110):
+            return (
+                al_equal(op, "l.ne") or
+                (al_equal(op, "l.neg") or (al_equal(op, "l.not") or al_equal(op, "l.nop")))
+            )
+        elif al_num_eq(c2, 111):
+            return al_equal(op, "l.or")
+        elif al_num_eq(c2, 112):
+            return al_equal(op, "l.ptr.to.i64")
+        elif al_num_eq(c2, 115):
+            return (
+                al_equal(op, "l.sub") or
+                (
+                    al_equal(op, "l.sub.ovf") or
+                    (
+                        al_equal(op, "l.shl") or
+                        (
+                            al_equal(op, "l.shr") or
+                            (al_equal(op, "l.sar") or (al_equal(op, "l.select") or al_equal(op, "l.sext")))
+                        )
+                    )
+                )
+            )
+        elif al_num_eq(c2, 116):
+            return (al_equal(op, "l.tag") or (al_equal(op, "l.tc.load") or al_equal(op, "l.trunc")))
+        elif al_num_eq(c2, 117):
+            return (
+                al_equal(op, "l.untag") or
+                (
+                    al_equal(op, "l.ult") or
+                    (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+                )
+            )
+        elif al_num_eq(c2, 118):
+            return al_equal(op, "l.val.bits")
+        elif al_num_eq(c2, 120):
+            return al_equal(op, "l.xor")
+        elif al_num_eq(c2, 122):
+            return al_equal(op, "l.zext")
+        else:
+            return None
+
+# True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.
+def xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs):
+    return (
+        al_equal(op, "l.tc.load") and
+        (
+            al_bool((attrs is None)) and
+            (
+                pairp(args) and
+                (
+                    pairp(tail(args)) and
+                    (
+                        al_bool((tail(tail(args)) is None)) and
+                        (
+                            al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) and
+                            (
+                                al_equal(str(xa_air_v_op_arg1(head(args))), "i64") and
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-sym")) and
+                                    al_equal(str(xa_air_v_op_arg1(nth(1, args))), "sandbox")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Returns the SSA var name when `args` holds one `'var` and one `(imm-i want)` in either order, else nil.
+def xa_air_opt_l_sbpos_var_imm(args, want):
+    if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+        a = head(args)
+        b = nth(1, args)
+        if (al_eq(xa_air_v_op_tag(a), sym("var")) and
+            al_eq(xa_air_v_op_tag(b), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(b), want)):
+            return xa_air_v_op_arg1(a)
+        elif (al_eq(xa_air_v_op_tag(b), sym("var")) and
+            al_eq(xa_air_v_op_tag(a), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(a), want)):
+            return xa_air_v_op_arg1(b)
+        else:
+            return None
+    else:
+        return None
+
+# Returns the SSA var name `v` for `(l.gt v (i 0))` or `(l.lt (i 0) v)`, else nil.
+def xa_air_opt_l_sbpos_gt0_var(op, args):
+    if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+        a = head(args)
+        b = nth(1, args)
+        if (al_equal(op, "l.gt") and
+            al_eq(xa_air_v_op_tag(a), sym("var")) and
+            al_eq(xa_air_v_op_tag(b), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(b), 0)):
+            return xa_air_v_op_arg1(a)
+        elif (al_equal(op, "l.lt") and
+            al_eq(xa_air_v_op_tag(a), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(a), 0) and
+            al_eq(xa_air_v_op_tag(b), sym("var"))):
+            return xa_air_v_op_arg1(b)
+        else:
+            return None
+    else:
+        return None
+
+# Records proven (val.bits p) > 0 on canonical user-space platforms (< 2^63); never populate with weaker !=0 facts pointer arguments guaranteed on normal return from verified FFI runtime calls.
+def xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_m):
+    a1 = (nth(1, args) if pairp(tail(args)) else None)
+    p1 = (
+        xa_air_v_op_arg1(a1)
+        if ((not (a1 is None)) and al_eq(xa_air_v_op_tag(a1), sym("var")))
+        else None
+    )
+    if (p1 is None):
+        return nz_m
+    elif (al_equal(rtn, "rt_ffi_find_json_special") or
+        al_equal(rtn, "rt_ffi_skip_json_ws") or
+        al_equal(rtn, "rt_ffi_span_eq") or
+        al_equal(rtn, "rt_ffi_memset")):
+        return map_put(nz_m, p1, True)
+    elif al_equal(rtn, "rt_ffi_memcpy"):
+        m1 = map_put(nz_m, p1, True)
+        a2 = (nth(2, args) if pairp(tail(tail(args))) else None)
+        if ((not (a2 is None)) and al_eq(xa_air_v_op_tag(a2), sym("var"))):
+            return map_put(m1, xa_air_v_op_arg1(a2), True)
+        else:
+            return m1
+    elif al_equal(rtn, "rt_ffi_copy_at"):
+        m1 = map_put(nz_m, p1, True)
+        a3 = (nth(3, args) if (pairp(tail(tail(args))) and pairp(tail(tail(tail(args))))) else None)
+        if ((not (a3 is None)) and al_eq(xa_air_v_op_tag(a3), sym("var"))):
+            return map_put(m1, xa_air_v_op_arg1(a3), True)
+        else:
+            return m1
+    elif (al_equal(rtn, "rt_ffi_read_u8") or
+        al_equal(rtn, "rt_ffi_write_u8") or
+        al_equal(rtn, "rt_ffi_read_i64") or
+        al_equal(rtn, "rt_ffi_write_i64") or
+        al_equal(rtn, "rt_ffi_read_f64") or
+        al_equal(rtn, "rt_ffi_write_f64")):
+        a2 = (nth(2, args) if pairp(tail(tail(args))) else None)
+        if ((not (a2 is None)) and
+            al_eq(xa_air_v_op_tag(a2), sym("var")) and
+            (xa_air_v_op_arg1(a2) in zero_m)):
+            return map_put(nz_m, p1, True)
+        else:
+            return nz_m
+    else:
+        return nz_m
+
+# Scans one block's instructions to collect global pure SSA facts (`zero`, `l.val.bits`, fixnum test, `gt 0`) and candidates.
+def xa_air_opt_l_sbpos_prescan_insts(insts, i, n, has_cand, zero_m, vb_m, a7_m, fix_m, gt0_m):
+    if (i >= n):
+        return [has_cand, zero_m, vb_m, a7_m, fix_m, gt0_m]
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        dsts = xa_air_inst_dsts(ins)
+        d0 = (xa_air_v_dst_name(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
+        args = xa_air_inst_args(ins)
+        attrs = xa_air_inst_attrs(ins)
+        cand1 = (
+            has_cand
+            if al_truthy(has_cand)
+            else al_or(
+                xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs),
+                lambda: al_bool((not (xa_air_opt_l_sbpos_gt0_var(op, args) is None)))
+            )
+        )
+        z1 = (
+            map_put(zero_m, d0, True)
+            if ((not (d0 is None)) and
+                al_equal(op, "h.const") and
+                pairp(args) and
+                (tail(args) is None) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) and
+                al_equal(xa_air_v_op_arg1(head(args)), 0))
+            else zero_m
+        )
+        vb1 = (
+            map_put(vb_m, d0, xa_air_v_op_arg1(head(args)))
+            if ((not (d0 is None)) and
+                al_equal(op, "l.val.bits") and
+                pairp(args) and
+                (tail(args) is None) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+            else vb_m
+        )
+        a7v = (
+            xa_air_opt_l_sbpos_var_imm(args, 7)
+            if ((not (d0 is None)) and al_equal(op, "l.and"))
+            else None
+        )
+        a71 = (map_put(a7_m, d0, vb1.get(a7v)) if ((not (a7v is None)) and (a7v in vb1)) else a7_m)
+        eq0v = (xa_air_opt_l_sbpos_var_imm(args, 0) if ((not (d0 is None)) and al_equal(op, "l.eq")) else None)
+        fix1 = (map_put(fix_m, d0, a71.get(eq0v)) if ((not (eq0v is None)) and (eq0v in a71)) else fix_m)
+        gtv = (xa_air_opt_l_sbpos_gt0_var(op, args) if (not (d0 is None)) else None)
+        gt1 = (map_put(gt0_m, d0, gtv) if (not (gtv is None)) else gt0_m)
+        return xa_air_opt_l_sbpos_prescan_insts(insts, al_wrap((i + 1)), n, cand1, z1, vb1, a71, fix1, gt1)
+
+# Prescans all reachable blocks in RPO order so every SSA def is seen before its uses.
+def xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, has_cand, zero_m, vb_m, a7_m, fix_m, gt0_m):
+    if (rpo is None):
+        return [has_cand, zero_m, vb_m, fix_m, gt0_m]
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, head(rpo)))
+        r = xa_air_opt_l_sbpos_prescan_insts(insts, 0, al_len(insts), has_cand, zero_m, vb_m, a7_m, fix_m, gt0_m)
+        return xa_air_opt_l_sbpos_prescan_rpo(tail(rpo), blocks, nth(0, r), nth(1, r), nth(2, r), nth(3, r), nth(4, r), nth(5, r))
+
+# Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
+def xa_air_opt_l_sbpos_map_inter_loop(ks, other, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return xa_air_opt_l_sbpos_map_inter_loop(tail(ks), other, (map_put(acc, k, True) if (k in other) else acc))
+
+# Computes the key intersection of two boolean fact maps, iterating over the smaller map.
+def xa_air_opt_l_sbpos_map_inter(m1, m2):
+    n1 = al_len(m1)
+    n2 = al_len(m2)
+    if (al_num_eq(n1, 0) or al_num_eq(n2, 0)):
+        return {}
+    elif (n1 <= n2):
+        return xa_air_opt_l_sbpos_map_inter_loop(map_keys(m1), m2, {})
+    else:
+        return xa_air_opt_l_sbpos_map_inter_loop(map_keys(m2), m1, {})
+
+# True when every key in `ks` is present in `other`.
+def xa_air_opt_l_sbpos_keys_in_p(ks, other):
+    if (ks is None):
+        return True
+    elif (not (head(ks) in other)):
+        return None
+    else:
+        return xa_air_opt_l_sbpos_keys_in_p(tail(ks), other)
+
+# True when two boolean fact maps contain the exact same key set.
+def xa_air_opt_l_sbpos_map_eq_p(m1, m2):
+    return (xa_air_opt_l_sbpos_keys_in_p(map_keys(m1), m2) if al_num_eq(al_len(m1), al_len(m2)) else None)
+
+# Lattice bottom state: nothing known about TC[sandbox] or positive/fixnum SSA values.
+def xa_air_opt_l_sbpos_bot():
+    return [None, {}, {}, {}, {}]
+
+# Lattice meet of two dataflow states (`'top` is the identity element).
+def xa_air_opt_l_sbpos_meet(s1, s2):
+    if al_eq(s1, sym("top")):
+        return s2
+    elif al_eq(s2, sym("top")):
+        return s1
+    else:
+        return [
+            (nth(0, s2) if al_truthy(nth(0, s1)) else None),
+            xa_air_opt_l_sbpos_map_inter(nth(1, s1), nth(1, s2)),
+            xa_air_opt_l_sbpos_map_inter(nth(2, s1), nth(2, s2)),
+            xa_air_opt_l_sbpos_map_inter(nth(3, s1), nth(3, s2)),
+            xa_air_opt_l_sbpos_map_inter(nth(4, s1), nth(4, s2))
+        ]
+
+# Exact structural equality on two concrete dataflow states (for fixpoint convergence).
+def xa_air_opt_l_sbpos_state_eq_p(s1, s2):
+    if al_eq(s1, s2):
+        return True
+    elif (al_eq(s1, sym("top")) or al_eq(s2, sym("top"))):
+        return None
+    else:
+        return (
+            (
+                (
+                    (
+                        xa_air_opt_l_sbpos_map_eq_p(nth(4, s1), nth(4, s2))
+                        if al_truthy(xa_air_opt_l_sbpos_map_eq_p(nth(3, s1), nth(3, s2)))
+                        else None
+                    )
+                    if al_truthy(xa_air_opt_l_sbpos_map_eq_p(nth(2, s1), nth(2, s2)))
+                    else None
+                )
+                if al_truthy(xa_air_opt_l_sbpos_map_eq_p(nth(1, s1), nth(1, s2)))
+                else None
+            )
+            if al_eq(nth(0, s1), nth(0, s2))
+            else None
+        )
+
+# Transfers `(sb-not2 pos-m pos-v nz-v fix-v)` plus intra-block `sb-loads`/`sb-eq2s` across one block's instructions.
+def xa_air_opt_l_sbpos_xfer_insts(insts, i, n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, sb_eq2s, zero_m):
+    if (i >= n):
+        return cons([sb, pos_m, pos_v, nz_v, fix_v], sb_eq2s)
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        dsts = xa_air_inst_dsts(ins)
+        d0 = (xa_air_v_dst_name(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
+        args = xa_air_inst_args(ins)
+        attrs = xa_air_inst_attrs(ins)
+        if ((not (d0 is None)) and
+            al_equal(op, "call.rt") and
+            pairp(args) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
+            rtn = str(xa_air_v_op_arg1(head(args)))
+            nz1 = xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_v)
+            if al_truthy(xa_air_opt_l_sbpos_rt_gated_p(rtn)):
+                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, True, pos_m, pos_v, nz1, fix_v, sb_loads, sb_eq2s, zero_m)
+            elif al_truthy(xa_air_opt_l_sbpos_rt_pure_p(rtn)):
+                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz1, fix_v, sb_loads, sb_eq2s, zero_m)
+            else:
+                return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz1, fix_v, {}, {}, zero_m)
+        elif ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs))):
+            return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, map_put(sb_loads, d0, True), sb_eq2s, zero_m)
+        elif ((not (d0 is None)) and al_equal(op, "l.eq")):
+            sbm = xa_air_opt_l_sbpos_var_imm(args, 2)
+            eq1 = (map_put(sb_eq2s, d0, True) if ((not (sbm is None)) and (sbm in sb_loads)) else sb_eq2s)
+            return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, eq1, zero_m)
+        elif al_truthy(xa_air_opt_l_sbpos_safe_op_p(op)):
+            return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, sb_eq2s, zero_m)
+        else:
+            return xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz_v, fix_v, {}, {}, zero_m)
+
+# Refines a predecessor's exit state along the branch edge `p -> dst-b` when `bt != bf`.
+def xa_air_opt_l_sbpos_edge_state(out_pair, term, blkidx, info, dst_b):
+    st = head(out_pair)
+    sb_eq2s = tail(out_pair)
+    if ((term is None) or (not al_equal(str(xa_air_term_op(term)), "br"))):
+        return st
+    else:
+        targs = xa_air_term_args(term)
+        c_op = (nth(0, targs) if pairp(targs) else None)
+        bt_op = (nth(1, targs) if (pairp(targs) and pairp(tail(targs))) else None)
+        bf_op = (nth(2, targs) if (pairp(targs) and pairp(tail(targs)) and pairp(tail(tail(targs)))) else None)
+        bt = (blkidx.get(xa_air_v_op_arg1(bt_op)) if al_eq(xa_air_v_op_tag(bt_op), sym("blk-ref")) else None)
+        bf = (blkidx.get(xa_air_v_op_arg1(bf_op)) if al_eq(xa_air_v_op_tag(bf_op), sym("blk-ref")) else None)
+        if ((not al_eq(xa_air_v_op_tag(c_op), sym("var"))) or
+            (bt is None) or
+            (bf is None) or
+            al_num_eq(bt, bf)):
+            return st
+        else:
+            cn = xa_air_v_op_arg1(c_op)
+            sb = nth(0, st)
+            pos_m = nth(1, st)
+            pos_v = nth(2, st)
+            nz_v = nth(3, st)
+            fix_v = nth(4, st)
+            vb_m = nth(2, info)
+            fix_m = nth(3, info)
+            gt0_m = nth(4, info)
+            if al_num_eq(dst_b, bf):
+                if (cn in sb_eq2s):
+                    return [True, pos_m, pos_v, nz_v, fix_v]
+                else:
+                    return st
+            elif al_num_eq(dst_b, bt):
+                gv = gt0_m.get(cn)
+                gp = (None if (gv is None) else vb_m.get(gv))
+                pos1 = (pos_m if (gv is None) else map_put(pos_m, gv, True))
+                pv1 = (pos_v if (gp is None) else map_put(pos_v, gp, True))
+                nz1 = (nz_v if (gp is None) else map_put(nz_v, gp, True))
+                fp = fix_m.get(cn)
+                fx1 = (fix_v if (fp is None) else map_put(fix_v, fp, True))
+                return [sb, pos1, pv1, nz1, fx1]
+            else:
+                return st
+
+# Meets incoming edge states from predecessor list `ps` into accumulator `acc` (`'top` until a visited pred is seen).
+def xa_air_opt_l_sbpos_meet_preds(ps, dst_b, blocks, out_m, blkidx, info, acc):
+    if (ps is None):
+        return acc
+    else:
+        p = head(ps)
+        op = out_m.get(p)
+        if (op is None):
+            return xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, blocks, out_m, blkidx, info, acc)
+        else:
+            es = xa_air_opt_l_sbpos_edge_state(op, xa_air_blk_term(al_vec_ref(blocks, p)), blkidx, info, dst_b)
+            return xa_air_opt_l_sbpos_meet_preds(tail(ps), dst_b, blocks, out_m, blkidx, info, xa_air_opt_l_sbpos_meet(acc, es))
+
+# Runs one RPO fixpoint sweep, updating `in-m` and `out-m` and tracking whether any block's entry state changed.
+def xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, in_m, out_m, chg):
+    if (rpo is None):
+        return [in_m, out_m, chg]
+    else:
+        b = head(rpo)
+        ps = preds.get(b)
+        st_in = (xa_air_opt_l_sbpos_bot() if (al_num_eq(b, 0) or al_eq(ps, sym("handler")) or (ps is None)) else (
+            lambda m:
+                (xa_air_opt_l_sbpos_bot() if al_eq(m, sym("top")) else m)
+        )(xa_air_opt_l_sbpos_meet_preds(ps, b, blocks, out_m, blkidx, info, sym("top"))))
+        prev_in = in_m.get(b)
+        bchg = (
+            al_bool((prev_in is None)) or
+            al_bool((not al_truthy(xa_air_opt_l_sbpos_state_eq_p(prev_in, st_in))))
+        )
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        out_pair = (
+            xa_air_opt_l_sbpos_xfer_insts(insts, 0, al_len(insts), nth(0, st_in), nth(1, st_in), nth(2, st_in), nth(3, st_in), nth(4, st_in), {}, {}, nth(1, info))
+            if (al_truthy(bchg) or (out_m.get(b) is None))
+            else out_m.get(b)
+        )
+        return xa_air_opt_l_sbpos_solve_rpo(tail(rpo), blocks, preds, blkidx, info, (map_put(in_m, b, st_in) if al_truthy(bchg) else in_m), (map_put(out_m, b, out_pair) if al_truthy(bchg) else out_m), (chg if al_truthy(chg) else bchg))
+
+# Bounded optimistic fixpoint solver (up to 8 RPO sweeps); returns converged `in-m` or nil if non-convergent.
+def xa_air_opt_l_sbpos_fixpoint(iter, max_iter, rpo, blocks, preds, blkidx, info, in_m, out_m):
+    if (iter >= max_iter):
+        return None
+    else:
+        r = xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, in_m, out_m, None)
+        if (not al_truthy(nth(2, r))):
+            return nth(0, r)
+        else:
+            return xa_air_opt_l_sbpos_fixpoint(al_wrap((iter + 1)), max_iter, rpo, blocks, preds, blkidx, info, nth(0, r), nth(1, r))
+
+# True when `(signed-i64 v) > 0` is guaranteed by `pos-m`, `pos-v`, or `nz-v` + `fix-v`.
+def xa_air_opt_l_sbpos_pos_proven_p(v, pos_m, pos_v, nz_v, fix_v, vb_m):
+    if (v in pos_m):
+        return True
+    else:
+        p = vb_m.get(v)
+        if (p is None):
+            return None
+        else:
+            return (al_bool((p in pos_v)) or (al_bool((p in nz_v)) and al_bool((p in fix_v))))
+
+# Rewrites one block's instructions using the converged entry state, folding proven `sandbox == 2` and `v > 0` tests.
+def xa_air_opt_l_sbpos_rw_insts(insts, i, n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, info, folded_b1, acc, chg):
+    if (i >= n):
+        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), folded_b1, chg]
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        dsts = xa_air_inst_dsts(ins)
+        d0 = (xa_air_v_dst_name(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
+        args = xa_air_inst_args(ins)
+        attrs = xa_air_inst_attrs(ins)
+        zero_m = nth(1, info)
+        vb_m = nth(2, info)
+        if ((not (d0 is None)) and
+            al_truthy(sb) and
+            al_equal(op, "l.eq") and
+            al_truthy((
+                lambda sbm:
+                    (al_bool((not (sbm is None))) and al_bool((sbm in sb_loads)))
+            )(xa_air_opt_l_sbpos_var_imm(args, 2)))):
+            acc0 = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
+            nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, None)
+            return xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, info, map_put(folded_b1, d0, sym("false")), cons(nins, acc0), True)
+        elif ((not (d0 is None)) and
+            al_truthy((
+                lambda gv:
+                    (
+                        xa_air_opt_l_sbpos_pos_proven_p(gv, pos_m, pos_v, nz_v, fix_v, vb_m)
+                        if (not (gv is None))
+                        else None
+                    )
+            )(xa_air_opt_l_sbpos_gt0_var(op, args)))):
+            acc0 = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
+            nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, True)
+            return xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, info, map_put(folded_b1, d0, sym("true")), cons(nins, acc0), True)
+        elif ((not (d0 is None)) and
+            al_equal(op, "call.rt") and
+            pairp(args) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
+            rtn = str(xa_air_v_op_arg1(head(args)))
+            nz1 = xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_v)
+            sb1 = (True if al_truthy(xa_air_opt_l_sbpos_rt_gated_p(rtn)) else (sb if al_truthy(xa_air_opt_l_sbpos_rt_pure_p(rtn)) else None))
+            sl1 = (sb_loads if al_truthy(xa_air_opt_l_sbpos_rt_pure_p(rtn)) else {})
+            return xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb1, pos_m, pos_v, nz1, fix_v, sl1, info, folded_b1, (cons(ins, acc) if al_truthy(chg) else acc), chg)
+        elif ((not (d0 is None)) and al_truthy(xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs))):
+            return xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, map_put(sb_loads, d0, True), info, folded_b1, (cons(ins, acc) if al_truthy(chg) else acc), chg)
+        elif al_truthy(xa_air_opt_l_sbpos_safe_op_p(op)):
+            return xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v, sb_loads, info, folded_b1, (cons(ins, acc) if al_truthy(chg) else acc), chg)
+        else:
+            return xa_air_opt_l_sbpos_rw_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz_v, fix_v, {}, info, folded_b1, (cons(ins, acc) if al_truthy(chg) else acc), chg)
+
+# Rewrites all reachable blocks in RPO order using the converged dataflow states and folds `br` on folded b1s.
+def xa_air_opt_l_sbpos_rw_rpo(rpo, blocks, in_m, info, folded_b1, blks_m):
+    if (rpo is None):
+        return blks_m
+    else:
+        b = head(rpo)
+        blk = al_vec_ref(blocks, b)
+        st = in_m.get(b)
+        insts = xa_air_blk_insts(blk)
+        rr = xa_air_opt_l_sbpos_rw_insts(insts, 0, al_len(insts), nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), {}, info, folded_b1, None, None)
+        ninsts = nth(0, rr)
+        fb1 = nth(1, rr)
+        ichg = nth(2, rr)
+        term = xa_air_blk_term(blk)
+        nterm = (term if al_num_eq(al_len(fb1), 0) else xa_air_opt_cfold_term(term, fb1))
+        tchg = al_bool((not al_eq(nterm, term)))
+        bm1 = (
+            map_put(blks_m, b, xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ninsts,
+                nterm,
+                xa_air_blk_attrs(blk)
+            ))
+            if (al_truthy(ichg) or al_truthy(tchg))
+            else blks_m
+        )
+        return xa_air_opt_l_sbpos_rw_rpo(tail(rpo), blocks, in_m, info, fb1, bm1)
+
+# Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants.
+def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
+    nb = al_len(blocks)
+    if ((nb <= 1) or al_truthy(has_hcase)):
+        return cons(blocks, None)
+    else:
+        rr = (xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd) if (rr_opt is None) else rr_opt)
+        rpo = head(rr)
+        info = xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, None, {}, {}, {}, {}, {})
+        if (not al_truthy(nth(0, info))):
+            return cons(blocks, None)
+        else:
+            preds = xa_air_opt_gvn_preds(rpo, blocks, blkidx, {})
+            if (preds is None):
+                return cons(blocks, None)
+            else:
+                in_m = xa_air_opt_l_sbpos_fixpoint(0, 8, rpo, blocks, preds, blkidx, info, {}, {})
+                if (in_m is None):
+                    return cons(blocks, None)
+                else:
+                    blks_m = xa_air_opt_l_sbpos_rw_rpo(rpo, blocks, in_m, info, {}, {})
+                    if al_num_eq(al_len(blks_m), 0):
+                        return cons(blocks, None)
+                    else:
+                        return cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), True)
 

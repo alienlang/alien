@@ -350,7 +350,13 @@ def xa_be_x64_ffi_nogc_p(nm):
                                 al_equal(nm, "rt_ffi_read_u8") or
                                 (
                                     al_equal(nm, "rt_ffi_write_u8") or
-                                    (al_equal(nm, "rt_ffi_write_i64") or al_equal(nm, "rt_ffi_write_f64"))
+                                    (
+                                        al_equal(nm, "rt_ffi_write_i64") or
+                                        (
+                                            al_equal(nm, "rt_ffi_write_f64") or
+                                            (al_equal(nm, "rt_ffi_scan_copy_json_str") or al_equal(nm, "rt_ffi_parse_i64_to"))
+                                        )
+                                    )
                                 )
                             )
                         )
