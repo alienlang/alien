@@ -35,7 +35,6 @@
     dw-build-table-from-rows)
 
   (import result :as res)
-  (import exp.crypto :as crypto)
   (import exp.dw.schema :as s)
 
   ;; ---------------------------------------------------------------------------
@@ -282,7 +281,7 @@
   ;; Compute normative 32-byte ALNDW1-GDICT-V1 SHA-256 hash of a dictionary (Section 3.1).
   (def dw-dict-sha256 ((dict (pvec str))) -> str
     (let ((n (pvec-len dict)))
-      (crypto/sha256
+      (sha256
         (bytes-concat
           (cons (cat "ALNDW1-GDICT-V1" (bytes-byte 0))
                 (cons (bytes-u32 n)

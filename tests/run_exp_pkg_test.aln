@@ -135,14 +135,12 @@
 ;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
-;;;   dw       AlienDW M1a-W6D suite (tests/dw/run_dw_tests.aln), the round-54 SQL frontend, mixed numeric comparison,
+;;;   dw       AlienDW M1a-W7 suite (tests/dw/run_dw_tests.aln), the round-54 AQL frontend, mixed numeric comparison,
 ;;;            zone-map and checked-arithmetic regressions (tests/dw/dw_r54_regress_test.aln), the round-56 zone-map
 ;;;            and vectorized-filter differential, join scope and ORDER BY regressions (tests/dw/dw_r56_regress_test.aln),
 ;;;            the Wave 5B HLL, CBO and string-dictionary regressions (tests/dw/dw_w5b_r62_regress_test.aln),
-;;;            the round-68 Wave 6A SQL engine regressions (tests/dw/dw_r68_regress_test.aln: window frame peers,
-;;;            set-op numeric promotion before rows are compared, lossless CTE materialization, integer division,
-;;;            non-finite literals, LAG/LEAD defaults, flat set-op chains, stable ORDER BY) and the round-87 multimodal
-;;;            regressions (tests/dw/dw_r87_multimodal_regress_test.aln), those five --strict-types --caps none, plus
+;;;            and the round-87 multimodal regressions (tests/dw/dw_r87_multimodal_regress_test.aln), those four
+;;;            --strict-types --caps none, plus
 ;;;            the round-60/64/67/69/71 M2a/M1c storage/streaming/HTAP regressions (tests/dw/dw_r60_regress_test.aln,
 ;;;            --strict-types), every mode plus AArch64 -O2 under qemu-aarch64, the Wave 6D R56/R58 Iceberg transform
 ;;;            and REST CAS JSON regressions (tests/dw/dw_w6d_r5{6,8}_regress_test.aln, --strict-types --caps none,
@@ -2300,7 +2298,7 @@
 ;; qemu-aarch64, and the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-modes repo-dir alien "dw M1a-W6D suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W6D TEST SUITE: 21 / 21 PASS"
+    (run-modes repo-dir alien "dw M1a-W7 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W7 TEST SUITE: 21 / 21 PASS"
       (all-modes))
     (run-modes repo-dir alien "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R54_OK ALL_TESTS_PASSED" (all-modes))
@@ -2311,9 +2309,6 @@
     (run-modes repo-dir alien "dw_w5b_r62 regressions --strict-types --caps none" "tests/dw/dw_w5b_r62_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_W5B_R62_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_w5b_r62" "tests/dw/dw_w5b_r62_regress_test.aln")
-    (run-modes repo-dir alien "dw_r68 Wave 6A SQL engine regressions --strict-types --caps none" "tests/dw/dw_r68_regress_test.aln"
-      (list "--strict-types" "--caps" "none") "DW_R68_OK ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "dw_r68" "tests/dw/dw_r68_regress_test.aln")
     (run-modes repo-dir alien "dw_r87 multimodal regressions --strict-types --caps none"
       "tests/dw/dw_r87_multimodal_regress_test.aln" (list "--strict-types" "--caps" "none") "DW_R87_OK ALL_TESTS_PASSED"
       (all-modes))
