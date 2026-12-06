@@ -633,7 +633,7 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         } else if (!cpu && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
             rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT cuda init failed: %s", errbuf);
         }
-#ifdef ALIEN_ML_WITH_VULKAN
+#if defined(ALIEN_ML_WITH_VULKAN) && !defined(__APPLE__)
         if (rc == RT_FFI_OK && !cpu && !cuda && !vulkan && !device_set && !st->is_cuda && !st->deterministic)
             (void)rt_open_vulkan(st, true, errbuf, sizeof(errbuf));
 #endif
