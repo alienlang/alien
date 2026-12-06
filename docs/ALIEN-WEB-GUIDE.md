@@ -1,6 +1,14 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-web-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-web-icon.svg">
+    <img src="assets/alien-web-icon.svg" alt="AlienWeb icon" width="44">
+  </picture>
+</p>
+
 # AlienWeb User Guide (`exp.web`)
 
-AlienWeb is an opt-in web stack built on [ACR](ACR.md). Use the same typed request and response values for a JSON API, server-rendered HTML, or HTTP-encapsulated RPC. The native server and wire codecs are written in Alien and need no C library or reverse proxy. The browser client uses an Alien Wasm codec and a small JavaScript transport bridge.
+AlienWeb is an opt-in web stack built on [ACR](ACR.md). Use the same typed request and response values for a JSON API, server-rendered HTML, or HTTP-encapsulated RPC, served over HTTP/1.1, TLS 1.3 + HTTP/2 or HTTP/3 over QUIC. The native server and wire codecs are written in Alien and need no C library or reverse proxy. The browser client uses an Alien Wasm codec and a small JavaScript transport bridge. Pure modules add JWT, CSRF, PKCE and rate limiting, streaming multipart uploads, byte ranges with precompressed variants, and W3C Trace Context with Prometheus metrics and health probes.
 
 This guide describes the checked-in APIs. The [design](ALIEN-WEB-DESIGN.md) also describes proposed integrations and protocols that are not turnkey in the current implementation.
 
@@ -141,9 +149,18 @@ For hot pages, `SafeHtmlBuilder` emits the same escaped output as the tree rende
 - **Compression:** Enable `mw-gzip` only for public byte responses. Eligible gzip and identity variants carry `Vary: Accept-Encoding`. Auth state, cookies, credentials, peer certs and recognized sensitive response headers (including `Set-Cookie`, `X-CSRF-Token` and `X-Aw-Grant`) suppress compression. The guard cannot identify a secret embedded only in a body; don't opt such routes in. HTML and asset response variants are not compressed by this middleware.
 - **Static assets:** Build a startup map of public asset IDs to `VerifiedAsset` values with `verified-asset-create` and pass it through `web-opts-with-assets` to `web-server-start-opts`. Return `resp-asset-id` for an allowlisted ID, not a user-provided filesystem path. The plain HTTP server uses `sendfile`, manifest MIME type and ETag. The builder checks metadata and path syntax, not the on-disk bytes or symlink targets. Use an operator-owned immutable directory and verify file size/content at deployment. The TLS frontend does not serve this asset variant. For whole Wasm or SPA bundles, use `exp.web.static_bundle` below.
 
+For HS256 tokens, double-submit CSRF, OAuth2 PKCE and rate limiting without the `JwtProfile` machinery, see the pure [`exp.web.auth`](#auth-csrf-pkce-and-rate-limiting) module below.
+
 ### Verified Static Bundles
 
-[`exp.web.static_bundle`](../lib/exp/web/static_bundle.aln) serves a pure, startup-manifest bundle for Alien-UI and WebAssembly apps. Start from `static-bundle-empty` (Profile A Wasm CSP on, `/` mapped to `/index.html`) and register assets with `static-bundle-add-asset` (in-memory body) or `static-bundle-add-manifest-asset` (disk-backed, served through `resp-asset-id`). Both go through `verified-asset-create`, so traversal and raw SVG are rejected at startup, and HTML must be opted in per asset. `static-bundle-handle-req` (or the `static-bundle-handler` adapter for `web-server-start`) answers `GET` and `HEAD` with exact MIME types, `nosniff`, `ETag` plus `If-None-Match` `304`, frame denial, the bundle's `CspCfg`, and generation-aware `Cache-Control` (`no-cache` for HTML, manifests and service-worker files, immutable for hashed `/v/` assets). `static-bundle-with-csp`, `static-bundle-with-sw-scope` and `static-bundle-with-default-index` adjust the policy. Save as `bundle.aln`:
+[`exp.web.static_bundle`](../lib/exp/web/static_bundle.aln) serves a pure, startup-manifest bundle for Alien-UI and WebAssembly apps. Start from `static-bundle-empty` (Profile A Wasm CSP on, `/` mapped to `/index.html`) and register assets with `static-bundle-add-asset` (in-memory body) or `static-bundle-add-manifest-asset` (disk-backed, served through `resp-asset-id`). Both go through `verified-asset-create`, so traversal and raw SVG are rejected at startup, and HTML must be opted in per asset. `static-bundle-handle-req` (or the `static-bundle-handler` adapter for `web-server-start`) answers `GET` and `HEAD` with exact MIME types, `nosniff`, `ETag` plus `If-None-Match` `304`, frame denial, the bundle's `CspCfg`, and generation-aware `Cache-Control` (`no-cache` for HTML, manifests and service-worker files, immutable for hashed `/v/` assets). `static-bundle-with-csp`, `static-bundle-with-sw-scope` and `static-bundle-with-default-index` adjust the policy (`static-bundle-new` and `static-bundle-serve` are aliases of `static-bundle-empty` and `static-bundle-handle-req`).
+
+In-memory assets also support byte ranges and precompressed variants:
+
+- **Range (RFC 9110):** a `GET` with one `Range: bytes=S-E`, `S-` or `-N` range gets `206 Partial Content` with `Content-Range: bytes S-E/TOTAL`. A range that starts at or past the end gets `416` with `Content-Range: bytes */TOTAL`. Multi-range, malformed or reversed specs fall back to a full `200`, and so does an `If-Range` that is weak or does not match the strong ETag. `static-parse-byte-range` returns the `ByteRange` ADT (`RangeValid`, `RangeUnsatisfiable`, `RangeIgnore`) for your own handlers.
+- **br and gzip:** `static-bundle-add-encoded` attaches a precompressed `"br"` or `"gzip"` body to an already registered path. `static-negotiate-encoding` parses `Accept-Encoding` qvalues (`q=0` excludes a coding, `*` applies to unlisted codings, `br` wins ties). The response carries `Content-Encoding`, `Vary: Accept-Encoding`, and a per-encoding ETag (`"v1-js"` becomes `"v1-js-br"`), so caches never confuse raw and compressed validators.
+
+Save as `bundle.aln`:
 
 ```lisp
 (import result :as res)
@@ -222,6 +239,112 @@ curl -ksi --http2 "https://127.0.0.1:$PORT/"
 
 Both should return `Hello over TLS`; check that the second status line says `HTTP/2`. Stop the demo with Ctrl+C.
 
+## HTTP/3 over QUIC
+
+[`exp.web.h3_server`](../lib/exp/web/h3_server.aln) serves the same `WebHandler` over RFC 9114 HTTP/3 (ALPN `h3`) on the pure-Alien [`acr_quic`](../lib/acr_quic.aln) and [`acr_h3`](../lib/acr_h3.aln) transports. Start from `h3-default-cfg` (loopback host, ephemeral port, fresh Ed25519 identity, 64 connections x 100 streams, 30 s idle timeout, the default body limit, `Alt-Svc` `ma=86400`, security headers with the default CSP) and adjust it with the `h3servercfg-with-*` setters; `h3-validate-cfg` checks every bound. Save as `h3-demo.aln`:
+
+```lisp
+(import result :as res)
+(import acr_h3 :as h3)
+(import exp.web.types :as web)
+(import exp.web.h3_server :as h3s)
+
+;; Serve one AlienWeb handler over HTTP/3, then fetch it with the pinned in-process client.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (match (h3s/h3-server-start (h3s/h3-default-cfg)
+           (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp
+             (web/resp-json 200 "{\"proto\":\"h3\"}")))
+    ((res/Err e) (print e) 1)
+    ((res/Ok srv)
+     (let ((cl (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port srv) (h3s/h3-server-pub srv) 5000)))
+       (if (null cl)
+         (progn (print "connect failed") 1)
+         (let ((r (h3s/h3-client-get cl "/" 5000)))
+           (print (if (null r) "no response" (cat (str (h3/h3response-status r)) " " (h3/h3response-body r))))
+           (h3s/h3-client-close cl)
+           (h3s/h3-server-stop srv)
+           0))))))
+```
+
+```bash
+./build/alien --acr --strict-types --lib-dir lib --file h3-demo.aln --out-elf h3-demo
+./h3-demo
+# 200 {"proto":"h3"}
+```
+
+Every request is admitted fail closed by `h3-admit-request`, in this order:
+
+| Check | Status |
+|---|---|
+| `TRACE` / `CONNECT` | `405` / `501` |
+| RFC 9114 fields (`h3-validate-fields`, `h3-forbidden-header-p`): lowercase token names, no connection-specific fields, `te` only `trailers`, no CR/LF/NUL/CTL, known unique pseudo-headers first | `400` |
+| RFC 8470 replay gate (`h3-check-early-data`, `h3-0rtt-safe-p`): early data, or any `Early-Data` field, is served only for `GET`, `HEAD` and `OPTIONS` when `allow-0rtt-idempotent` is set | `425` |
+| `:authority` outside a nonempty `strict-host-allowlist` (`h3-host-allowed-p`) | `421` |
+| Body above `max-body-bytes` | `413` |
+| In-flight handler calls above `max-conns x max-streams-per-conn` | `503` |
+
+Each handler call runs under `xa-try`, so a crashing handler yields `500` on its own stream only. `h3-finalize-resp` maps a status outside 200..599 (`h3-final-status`), invalid header bytes or active HTML outside `RespHtml` to `500` and `RespAssetId` to `501`, strips hop-by-hop fields, and sets `nosniff` and `Alt-Svc`. `h3-routed` dispatches through an `exp.web.router` with `404` and `405` plus `Allow`; `h3-to-webreq` builds a `ProtoH3` request. `h3-server-stats` returns an `H3Stats` snapshot (requests, in-flight and peak, status classes, panics, `425`/`413`/`503`/`421`/`400` counts), and `h3-server-stop` sends `GOAWAY`, drains, and closes the UDP socket. To advertise HTTP/3 from an HTTP/1.1 or TLS listener, wrap its handler with `h3-mw-alt-svc` (or format the value with `h3-alt-svc-header`).
+
+Limits today: `acr_quic` does not implement 0-RTT, so every request arrives as 1-RTT data and the replay gate applies to forwarded `Early-Data` fields; `max-conns` bounds in-flight handler calls rather than QUIC connections; and bodies far above the limit are reset with `H3_EXCESSIVE_LOAD` instead of answered with `413`. The client helpers (`h3-client-connect` with a raw Ed25519 key pin, `h3-client-req`, `h3-client-get`, `h3-client-close`) are for tests and benchmarks. The [HTTP/3 suite](../tests/web/h3_server_test.aln) runs 92 pure units and 42 live loopback requests, including 24 multiplexed streams with a crashing sibling.
+
+## Production Batteries: Auth, Uploads and Observability
+
+Three pure modules (`--caps none --strict-types`) cover the usual production needs without new effects. Each one returns `Result` values or plain responses and is wired in as `PureMiddleware` or as a route handler.
+
+### Auth, CSRF, PKCE and rate limiting
+
+[`exp.web.auth`](../lib/exp/web/auth.aln) is fail closed throughout and compares secrets with the constant-time `auth-ct-eq`:
+
+- **HS256 JWT:** `jwt-sign-hs256` and `jwt-verify-hs256` (secret, token, trusted Unix time, optional expected issuer and audience) require a secret of at least 32 bytes, `alg` exactly `HS256`, canonical base64url, an `exp` claim, valid `nbf`, and a positive trusted clock; `none`, a wrong algorithm or extra segments are rejected. A valid token is still not object authorization.
+- **CSRF:** `csrf-cfg-build` takes a 32-byte-plus secret, cookie name, header name and expected Origin. `csrf-token-make` mints an HMAC-bound `<nonce>.<mac>` token for a session ID and a fresh nonce of at least 16 bytes, and `csrf-verify` checks it in constant time. `csrf-middleware` passes `GET`, `HEAD` and `OPTIONS` (`csrf-safe-method-p`), requires same-origin `Sec-Fetch-Site` or the exact Origin, and answers `403` unless the cookie and header (or `csrf_token` form field) tokens match and verify for the session your function returns.
+- **OAuth2 PKCE (RFC 7636):** `pkce-verifier-valid-p` enforces 43 to 128 unreserved characters, `pkce-code-challenge-s256` computes `BASE64URL(SHA256(verifier))`, and `pkce-verify-s256` compares in constant time.
+- **Rate limiting:** `rate-limiter-new` validates a `RateLimitCfg` (capacity, refill per second, at most 65,536 keys) into an immutable `RateLimiter`. `rate-limiter-check` returns a `RateLimitRes` with the allowed flag, the next limiter, `retry-after-ms` and remaining tokens; the oldest key is evicted at `max-keys`. `rate-limit-handle` and `rate-limit-middleware` thread the limiter through a handler and answer `429` with `Retry-After` and `X-RateLimit-Remaining`. Keep the limiter in the actor that owns the listener state.
+
+### Streaming multipart uploads
+
+[`exp.web.upload`](../lib/exp/web/upload.aln) parses RFC 7578 `multipart/form-data` incrementally. `multipart-extract-boundary` validates the `Content-Type` boundary; `multipart-stream-new`, `multipart-stream-feed` (any chunk size, down to one byte) and `multipart-stream-finish` return the parsed `MultipartPart` list (name, sanitized filename, content type, data), and `multipart-parse` does it in one call. A `MultipartCfg` bounds parts, bytes per part, total bytes and header bytes and can restrict content types; `multipart-default-cfg` allows 64 parts, 1 MiB per part, 4 MiB total and 8 KiB of headers. Errors are a `MultipartErr` with status `400` or `413`. `upload-sanitize-filename` strips path separators, `..`, control bytes, quotes and angle brackets. Never use a client filename as a path; store uploads under your own generated names.
+
+### Trace Context, Prometheus and probes
+
+[`exp.web.otel`](../lib/exp/web/otel.aln) implements W3C Trace Context Level 1: `otel-parse-traceparent` accepts only `00-<32 hex>-<16 hex>-<2 hex>` lowercase with nonzero IDs, `otel-format-traceparent` prints a `TraceContext`, and `otel-middleware` continues an incoming trace (or starts one) with a deterministic child span from `otel-new-trace-id` / `otel-new-span-id` and echoes a valid `tracestate`. `OtelRegistry` (`otel-registry-new`, `otel-record-req`, `otel-set-active-conns`, `otel-inc-active-conns`) keeps request counts per method, route and status class (at most 2,048 label sets, then `__overflow__`), a 14-bucket latency histogram and an active-connection gauge. `otel-render-prometheus` emits text format 0.0.4 with escaped labels (`otel-prom-escape-label`), and `otel-metrics-handler`, `otel-healthz-handler` and `otel-readyz-handler` (`200` or `503`) serve `/metrics` and probes with `no-store` and `nosniff`. The registry is a value: record into it from the actor that owns it, then hand a snapshot to the metrics handler.
+
+Save as `batteries.aln` to try the three modules together:
+
+```lisp
+(import result :as res)
+(import exp.web.auth :as auth)
+(import exp.web.upload :as up)
+(import exp.web.static_bundle :as sb)
+(import exp.web.otel :as otel)
+
+;; Exercise PKCE, rate limiting, a split multipart upload, byte ranges and Prometheus output in pure code.
+(def main () -> (list str)
+  (let* ((rl (match (auth/rate-limiter-new (auth/make-ratelimitcfg 2 1 1024)) ((res/Ok r) r) ((res/Err e) (error e))))
+         (r1 (auth/rate-limiter-check rl "ip:1" 1000 1))
+         (r2 (auth/rate-limiter-check (auth/ratelimitres-limiter r1) "ip:1" 1000 1))
+         (r3 (auth/rate-limiter-check (auth/ratelimitres-limiter r2) "ip:1" 1000 1))
+         (body "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../../etc/passwd\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XB--\r\n")
+         (st0 (match (up/multipart-stream-new (up/multipart-default-cfg) "XB") ((res/Ok s) s) ((res/Err e) (error (up/multiparterr-msg e)))))
+         (st1 (match (up/multipart-stream-feed st0 (sub body 0 40)) ((res/Ok s) s) ((res/Err e) (error (up/multiparterr-msg e)))))
+         (st2 (match (up/multipart-stream-feed st1 (sub body 40 (len body))) ((res/Ok s) s) ((res/Err e) (error (up/multiparterr-msg e)))))
+         (parts (match (up/multipart-stream-finish st2) ((res/Ok ps) ps) ((res/Err e) (error (up/multiparterr-msg e)))))
+         (reg (otel/otel-record-req (otel/otel-registry-new) "/api" "GET" "2xx" 1200)))
+    (list (str (auth/pkce-verify-s256 "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+                                      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"))
+          (str (list (auth/ratelimitres-allowed r1) (auth/ratelimitres-allowed r2) (auth/ratelimitres-allowed r3)))
+          (cat (up/multipartpart-filename (car parts)) "=" (up/multipartpart-data (car parts)))
+          (match (sb/static-parse-byte-range "bytes=2-4" 10) ((sb/RangeValid s e) (cat (str s) "-" (str e))) (_ "other"))
+          (match (sb/static-parse-byte-range "bytes=20-" 10) ((sb/RangeUnsatisfiable) "416") (_ "other"))
+          (let ((p (otel/otel-render-prometheus reg))) (sub p (string-find p "http_requests_total{" 0) (string-find p "\n# HELP http_request_duration" 0))))))
+```
+
+```bash
+./build/alien --strict-types --caps none --lib-dir lib --file batteries.aln --run main
+# ("t" "(t t nil)" "passwd=hello" "2-4" "416" "http_requests_total{method=\"GET\",route=\"/api\",status_class=\"2xx\"} 1")
+```
+
+The third call is denied because the bucket of capacity 2 is empty at the same timestamp, and the traversal filename is reduced to `passwd`.
+
 ## Pure-Alien Typed RPC
 
 [`exp.web.aln_rpc`](../lib/exp/web/aln_rpc.aln) provides `ALNR` v1 binary framing, stream-state and credit primitives, and bounded `ABV1` codecs. The 16-byte little-endian frame header carries magic, version, kind, flags, stream ID and payload length. Multiplexing is part of the framing model. The checked-in [`exp.web.rpc_net`](../lib/exp/web/rpc_net.aln) server/client implement **unary** calls over loopback TCP with stream IDs, not a general streaming or raw TLS deployment path.
@@ -267,6 +390,8 @@ node tests/web/wasm_rpc_e2e.mjs client.wasm "http://127.0.0.1:$PORT" "$SCHEMA_HA
 In a browser, serve the `.wasm` and [`wasm_bridge.mjs`](../lib/exp/web/wasm_bridge.mjs) as assets. Import `createAlienRpcWasmClient` from the bridge and pass it the Wasm bytes. Call `callHttpUnaryI61` with the endpoint URL, a BigInt, the schema hash as a string, and an optional timeout in milliseconds. Use same-origin hosting where possible; otherwise you must provide CORS for the custom request header. This particular bridge is an i61 unary client, not a generator for arbitrary schemas or a WebSocket client.
 
 A signed 61-bit value is in `[-2^60, 2^60 - 1]`. Use `BigInt` for exact inputs outside JS's safe integer range; the bridge returns decoded decimal **text**, not a JS number. Bound the input further when the method does arithmetic that could overflow, as the triple demo does in its test inputs. The bridge uses `AbortController` to bound fetch and body reads, caps response bytes while reading the stream at 1 MiB, and permits up to 16 calls in flight per client. The test checks concurrent unary calls, missing/mismatched schema hashes and rejection of an out-of-range BigInt.
+
+The client object returned by `createAlienRpcWasmClient` exposes `encodeI61`, `encodeI61Into`, `decodeI61Text`, `callHttpUnaryI61`, `createHttpKeepAlivePool` and `close`. For Node.js load generators and server-side callers, `createHttpKeepAlivePool(url, schemaHash, poolSize, timeoutMs)` opens up to 16 persistent `http:` HTTP/1.1 sockets (via `node:net`, so not in a browser) with prebuilt request headers and returns `{ callSlot(slotIdx, value), close() }`; each slot carries one call at a time under the same timeout, size cap and i61 checks. The W7 benchmark uses it for the Wasm arm.
 
 ## WebSocket, SSE and Dev Hosting
 
@@ -342,6 +467,8 @@ The encoding has an expected revision (`exp`), a new revision (`rev`), and an `o
 1. **Admission:** After authentication and an origin check, mint a short-lived, audience-bound `AttachGrant`. Send it as attach data, not in the URL. The `LiveAdmissionController` consumes the grant and reserves a bounded `SlotLease` in one actor turn. Bind the lease to the live worker so a monitored exit frees the slot; release it explicitly if startup fails.
 2. **Change data capture (CDC):** Publish each committed transaction as a single `DbCommitBatch` with shard, transaction ID, predecessor and all rows. The broker sends whole batches under subscriber credit. A skipped predecessor, exhausted credit or a newer authoritative shard watermark can produce a sticky `CdcGap`. The application must feed those watermarks via `cdc-watermark-sweep` to catch a dropped final commit. Subscribe before reading a resync snapshot; discard already covered commits and don't acknowledge resync until the snapshot reaches the newest advertised target without moving backwards. Restore credits after processing. If a subscriber's mailbox cannot receive a delivery, it may be dropped and must subscribe and resync again.
 
+One `CdcBroker` (`cdc-broker-start`) holds at most 1,024 subscribers in a dense slot table, so one commit fans out in O(N) without per-subscriber map copies. For more subscribers, either start one broker per 1,024 (as the W5 benchmark does) or use `CdcShardedBroker`: `cdc-broker-start-sharded` spawns 1 to 64 relay brokers, `cdc-sharded-subscribe`, `cdc-sharded-ack-credits` and `cdc-sharded-ack-resync` route by subscriber ID, and `cdc-sharded-publish-commit`, `cdc-sharded-watermark-sweep` and `cdc-sharded-stop` go to every shard. Each shard keeps the exact `CdcBroker` ordering, credit and gap invariants. Measure both layouts on your workload; on W5 the per-1,024 brokers were faster.
+
 ## In-Process Data and MVCC Leases
 
 [`exp.web.data`](../lib/exp/web/data.aln) provides a `LeaseAuthority` actor and a small in-memory `MvccStore`. Use it as a starting point for an in-process adapter: call typed functions on an immutable snapshot in the same actor as the Web request, rather than round-tripping database values through RPC, SQL text or JSON. Cross-actor messages may still copy values. The module does not automatically connect to [AlienDB](../lib/exp/db/) shards, enforce application row policies, or ship a durable write adapter.
@@ -379,17 +506,26 @@ Save as `snapshot.aln` to see an in-process read at a previous commit. This exam
 
 ## Full-Stack Demo
 
-[`examples/web/alienweb_fullstack.aln`](../examples/web/alienweb_fullstack.aln) wires the pieces together in one program: SafeHtml server rendering from MVCC state, a lease-fenced read, a typed RPC call, CDC delivery, SSE and WebSocket framing, and the Wasm dev host with reload. Its `--self-test` mode runs every path end to end and exits nonzero on failure:
+[`examples/web/alienweb_fullstack.aln`](../examples/web/alienweb_fullstack.aln) serves a whole app from one native binary: SSR with `SafeHtml` and `SafeHtmlBuilder` over MVCC state, a JSON REST API at `/api/items`, `ALNR` v1 binary RPC at `/rpc`, an RFC 6455 WebSocket at `/ws`, live SSE at `/events`, and a `StaticBundle` that hosts `/app.js`, `/wasm_bridge.mjs` and `/wasm_rpc.wasm` under the Profile A Wasm CSP. Its `--self-test` mode probes every route live and exits nonzero on failure:
 
 ```bash
-./build/alien --acr --strict-types --lib-dir lib --file examples/web/alienweb_fullstack.aln --out-elf fullstack
+./build/alien --acr --strict-types -O2 --lib-dir lib --file examples/web/alienweb_fullstack.aln --out-elf fullstack
 ./fullstack --self-test
 # [PASS] alienweb_fullstack self-test passed
+./build/alien --target wasm32-web --lib-dir lib --file lib/exp/web/wasm_rpc.aln --out-obj wasm_rpc.wasm
+./fullstack --serve --port 0 --wasm-path wasm_rpc.wasm --bridge-path lib/exp/web/wasm_bridge.mjs
+```
+
+[`tests/web/browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs) drives the same binary end to end. By default it needs only Node.js 24 (native `fetch`, `WebSocket` and `WebAssembly`): it compiles the server and the `wasm32-web` client, then checks SSR escaping, the CSP, `StaticBundle` ETag/`304` and Wasm serving, 105 live Wasm `ALNR` calls (61-bit BigInt boundaries and fail-closed `412`/`415`/`400` errors), WebSocket and SSE fan-out with Origin gating, and clean `SIGTERM` shutdown. With `--chromium` (or `ALIEN_E2E_CHROMIUM=1`) it also drives headless Chromium through Playwright and requires zero CSP or console errors; missing Playwright or Chromium is reported as `[SKIP]`.
+
+```bash
+node tests/web/browser_e2e_test.mjs
+node tests/web/browser_e2e_test.mjs --chromium
 ```
 
 ## Formal Verification
 
-The [AlienWeb Lean 4 file](../bench/verify/web/AlienWebSafety.lean) proves **67 public theorems across 8 models** with Lean core only (no Mathlib, 0 `sorry`, 0 custom axioms):
+The [AlienWeb Lean 4 file](../bench/verify/web/AlienWebSafety.lean) proves **121 public theorems across 12 models** with Lean core only (no Mathlib, 0 `sorry`, 0 custom axioms):
 
 | Model | Theorems | What it covers |
 |---|---:|---|
@@ -401,6 +537,10 @@ The [AlienWeb Lean 4 file](../bench/verify/web/AlienWebSafety.lean) proves **67 
 | 6. `ReaderFenceLease` | 5 | A pin is released only after revocation and with zero active readers |
 | 7. `Http1FramingSafety` | 17 | HTTP/1.1 request framing as in `server.aln` (CL/TE classification, strict decimal lengths, smuggling rejections, `411` for chunked without length) and path canonicalization as in `router.aln` |
 | 8. `SafeHtmlStreamingSoundness` | 13 | The streaming `!strbuf` escapers and URL gate in `html.aln` emit no raw specials and match `HtmlEscapeSafety` byte for byte |
+| 9. `WsRfc6455FramingSafety` | 20 | Canonical 7/16/64-bit payload lengths, header acceptance as in `ws.aln` (RSV, reserved opcodes, control frames, masking), fragmentation, close codes, XOR mask involution, fail-closed Origin gate |
+| 10. `StaticBundleCspSafety` | 12 | `static_bundle.aln` path safety and exact-key lookup (no traversal or decoding), `nosniff` on every branch, `no-cache` service-worker files, Profile A CSP script sources, distinct raw and compressed ETags |
+| 11. `DevReloadProtocolSafety` | 12 | `dev_reload.aln` loopback Host/Origin allowlists, `alien-dev-v1` negotiation, monotonic revisions, atomic subscribe plus snapshot, client and inbound byte caps, Close 1000 shutdown |
+| 12. `ByteRangeAndRateLimitSafety` | 10 | RFC 9110 single byte-range bounds (`0 <= start <= end < total`, no partial response for an empty body) and token-bucket capacity, capped refill, exact deduction and positive `retry_after` on deny |
 
 They are hand-written models, not a proof of every line of the native server or of an application's policies. The Alien tests exercise the implementation separately.
 
@@ -420,8 +560,14 @@ Run each suite from the repository root. Pure suites build under `--caps none`; 
 |---|---|---|
 | [`pure_web_test`](../tests/web/pure_web_test.aln) | Routing, HTML, middleware (JWT, cookies, CSRF, gzip), RPC projections | `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure_web_test.aln --run main` |
 | [`html_perf_test`](../tests/web/html_perf_test.aln) | Fast escapers, URL gate, `SafeHtmlBuilder` and table renderer match the tree renderer bit for bit | `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/html_perf_test.aln --run main` |
+| [`auth_test`](../tests/web/auth_test.aln) | HS256 JWT, CSRF tokens and middleware, PKCE, rate limiter | `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/auth_test.aln --run main` |
+| [`upload_test`](../tests/web/upload_test.aln) | Boundary grammar, limits, content-type allowlist, filename sanitization, 1-byte chunk splits | `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/upload_test.aln --run main` |
+| [`otel_test`](../tests/web/otel_test.aln) | Trace Context parsing and propagation, histogram, Prometheus text, probes | `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/otel_test.aln --run main` |
+| [`static_bundle_range_test`](../tests/web/static_bundle_range_test.aln) | `206`/`416` ranges, `If-Range`, br/gzip negotiation, per-encoding ETags | `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/static_bundle_range_test.aln --run main` |
 | [`fuzz_proto_huff_test`](../tests/web/fuzz_proto_huff_test.aln) | Deterministic property and mutation fuzzing of Huffman, middleware, RPC, header and patch codecs | `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/fuzz_proto_huff_test.aln --run main` |
+| [`fuzz_ws_autobahn_test`](../tests/web/fuzz_ws_autobahn_test.aln) | 173 Autobahn-style RFC 6455 cases (sections 1 to 7 and 9 plus upgrade handshakes), each multi-frame case run frame by frame and as one stream | `./build/alien --strict-types --caps none -O2 --lib-dir lib --file tests/web/fuzz_ws_autobahn_test.aln --run main` |
 | [`acr_web_test`](../tests/web/acr_web_test.aln) | Live server, smuggling, TLS 1.3 ALPN, ALNR, CDC, leases | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/acr_web_test.aln --run main` |
+| [`h3_server_test`](../tests/web/h3_server_test.aln) | HTTP/3 admission and finalization units, live QUIC loopback, 24 multiplexed streams, `503` bound, clean stop | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/h3_server_test.aln --run main` |
 | [`perf_http_alnr_test`](../tests/web/perf_http_alnr_test.aln) | Buffered HTTP/1.1 and ALNR v1 response ordering over loopback | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/perf_http_alnr_test.aln --run main` |
 | [`tls_perf_test`](../tests/web/tls_perf_test.aln) | TLS request dispatch and single-owner shutdown | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/tls_perf_test.aln --out-elf tls-perf && ./tls-perf` |
 | [`data_perf_test`](../tests/web/data_perf_test.aln) | `LeaseAuthority` fast paths and fencing invariants | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/data_perf_test.aln --run main` |
@@ -430,33 +576,71 @@ Run each suite from the repository root. Pure suites build under `--caps none`; 
 | [`slice_w_dev_reload_test`](../tests/web/slice_w_dev_reload_test.aln) | `alien-dev-v1` handshake rules, payload codec, revisions, shutdown | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/slice_w_dev_reload_test.aln --run main` |
 | [`fuzz_smuggling_test`](../tests/web/fuzz_smuggling_test.aln) | Hostile HTTP/1.1 wire bytes (CL/TE desync, obs-fold, limits) and ALNR frame fuzzing over real sockets | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/fuzz_smuggling_test.aln --run main` |
 | [`dst_chaos_test`](../tests/web/dst_chaos_test.aln) | Multi-seed chaos for TLS, admission, CDC and leases: no hangs, no FD leaks | `for s in 1 42 1337 99999 314159; do ALIEN_ACR_SIM_SEED=$s ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/dst_chaos_test.aln --run main; done` |
+| [`dst_stress_20seed_test`](../tests/web/dst_stress_20seed_test.aln) | 20 fault-injection workload seeds per scheduler seed (half-closed sockets, slowloris, cap bursts, abrupt disconnects, garbage frames) over ALNR, dev reload, dev host and SSE; 5 scheduler seeds give 100 rounds with zero panics, FD leaks or hangs | `for s in 1 7 42 1337 99999; do ALIEN_ACR_SIM_SEED=$s ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/dst_stress_20seed_test.aln --run main; done` |
 | [`fuzz_ws_html_builder_test`](../tests/web/fuzz_ws_html_builder_test.aln) | WebSocket, SSE, HTML builder and socket-lifecycle regressions | `./build/alien --acr --strict-types --lib-dir lib --file tests/web/fuzz_ws_html_builder_test.aln --run main` |
 
-The Node.js end-to-end checks ([`wasm_rpc_e2e.mjs`](../tests/web/wasm_rpc_e2e.mjs), [`slice_w_wasm_test.mjs`](../tests/web/slice_w_wasm_test.mjs), [`slice_w_host_test.mjs`](../tests/web/slice_w_host_test.mjs), [`alienpic_e2e_test.mjs`](../tests/web/alienpic_e2e_test.mjs)) need `node`; report them as skipped when it is missing.
+The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.mjs`](../tests/web/fuzz_http_diff_test.mjs) sends the same 551 adversarial wire requests (151 structured and 400 seeded random: malformed request lines, obs-fold, bare LF, control bytes, conflicting `Content-Length` and `Transfer-Encoding`, pipelined smuggling, bad percent-encoding) to an AlienWeb echo server and a Go `net/http` echo server. It fails if AlienWeb ever accepts a request Go rejects, or if both accept a request but disagree on its method or body; AlienWeb being stricter is informational. Run it with `/usr/bin/node tests/web/fuzz_http_diff_test.mjs [--seed N] [--random N]`; it prints `[SKIP]` without `build/alien` or `/usr/bin/go`.
+
+The other Node.js end-to-end checks ([`browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs), [`wasm_rpc_e2e.mjs`](../tests/web/wasm_rpc_e2e.mjs), [`slice_w_wasm_test.mjs`](../tests/web/slice_w_wasm_test.mjs), [`slice_w_host_test.mjs`](../tests/web/slice_w_host_test.mjs), [`alienpic_e2e_test.mjs`](../tests/web/alienpic_e2e_test.mjs)) need `node`; report them as skipped when it is missing.
 
 ## Benchmarks and Tuning
 
-The [published web benchmark snapshot](../bench/web/README.md) has the full rates, latency, memory, checksums and methodology. All arms use four workers on Linux x86-64. The core suite is the median of 5 runs; the extended suite is the median of 3. The C column is a minimal hand-written `gcc -O3` epoll baseline, not an equivalent feature-complete stack.
+The [published web benchmark snapshot](../bench/web/README.md) has the full rates, latency, memory, checksums and methodology. Every arm uses four workers on Linux x86-64 and every response checksum is verified on every run. The core suite is the median of 5 runs; the 14-stack and extended suites are the median of 3. The C and Rust columns are minimal hand-written `epoll` baselines with hard-coded routes, not feature-complete stacks.
+
+### Core suite (median of 5)
 
 | Workload | Unit | AlienWeb (`--acr -O2`) | C `-O3` | Go 1.27 | Node.js v24 | AlienWeb vs. C / Go / Node |
 |---|---|---:|---:|---:|---:|---:|
-| W1: Dynamic routed JSON API | req/s | **501,739** | 536,903 | 219,928 | 158,705 | 0.93x / 2.28x / 3.16x |
-| W3: ALNR v1 unary binary RPC | RPC/s | **603,642** | 596,785 | 526,033 | 321,170 | 1.01x / 1.15x / 1.88x |
-| W4: Escaped SSR, 100-row table (16 KiB nursery) | pages/s | 53,778 | 83,615 | 6,664 | 19,998 | 0.64x / 8.07x / 2.69x |
-| W4: Escaped SSR, 100-row table (64 KiB nursery) | pages/s | **87,102** | 83,615 | 6,664 | 19,998 | 1.04x / 13.07x / 4.36x |
-| W8a: HTTP plus 10k in-memory KV | req/s | **561,562** | 650,270 | 260,201 | 150,763 | 0.86x / 2.16x / 3.72x |
-| W2: TLS 1.3 + HTTP/2 JSON, 16 streams | req/s | 13,058 | | 32,071 | | 0.41x vs. Go |
-| W5: Live CDC, 1,000 subscribers | deliveries/s | **903,986** | | 686,268 | | 1.32x vs. Go |
-| W5: Live CDC, 5,000 subscribers | deliveries/s | 302,615 | | 848,799 | | 0.36x vs. Go |
-| W6: AlienWeb + AlienDB MVCC (10k rows) | req/s | **107,636** | | 101,552 | | 1.06x vs. Go |
-| W7: `wasm32-web` ALNR RPC vs. Node `fetch` JSON | req/s | **7,930** | | | 7,883 | 1.01x vs. Node |
+| W1: Dynamic routed JSON API | req/s | **468,606** | 476,549 | 205,364 | 107,260 | 0.98x / 2.28x / 4.37x |
+| W3: ALNR v1 unary binary RPC | RPC/s | **564,220** | 590,744 | 495,391 | 328,144 | 0.96x / 1.14x / 1.72x |
+| W4: Escaped SSR, 100-row table (16 KiB nursery) | pages/s | 77,635 | 87,709 | 6,487 | 19,598 | 0.89x / 11.97x / 3.96x |
+| W4: Escaped SSR, 100-row table (64 KiB nursery) | pages/s | **103,747** | 87,709 | 6,487 | 19,598 | 1.18x / 15.99x / 5.29x |
+| W8a: HTTP plus 10k in-memory KV | req/s | **496,360** | 564,274 | 241,271 | 117,327 | 0.88x / 2.06x / 4.23x |
 
-Go emits different but equivalent HTML entities on W4 and is checked for run-to-run determinism; every other arm matches the AlienWeb checksum. W8a exercises an in-memory KV lookup; W6 is the durable AlienDB plus lease-fence measurement. W7 is at parity within noise. W2 and W5-5000 are behind Go for runtime-level reasons outside `lib/exp/web/` (H2 frame coalescing in `acr_h2`, and the ACR compact park-block and message-node cache); W6 has headroom in a reusable amortized lease fence. See the [remaining gaps](../bench/web/README.md#remaining-runtime-level-gaps).
+AlienWeb peaks at 3.4 to 6.0 MiB per workload, 3.7x to 6.6x lower than Go and 67x to 116x lower than the summed Node.js cluster.
+
+### Popular web frameworks (14 stacks, median of 3)
+
+Same load generator, request budgets and checksums for every stack (`./bench/web/run_stacks_bench.sh`). Framework arms are HTTP-only, so W3 is blank for them.
+
+| Stack | W1 JSON (req/s) | W3 `ALNR` (RPC/s) | W4 SSR (pages/s) | W8a HTTP + KV (req/s) | W1 peak RSS |
+|---|---:|---:|---:|---:|---:|
+| **AlienWeb-O2** | **490,435** | **585,932** | **84,108** | **509,274** | **4.5 MiB** |
+| C `-O3` (GCC 11.5) | 513,912 | 554,185 | 79,296 | 577,939 | 2.7 MiB |
+| Rust `-O3` (rustc 1.99) | 414,846 | 592,574 | 98,104 | 596,359 | 3.6 MiB |
+| Bun 1.3.11 | 247,253 | 385,272 | 28,413 | 292,744 | 245 MiB |
+| Go 1.27 `net/http` | 136,564 | 503,006 | 6,381 | 233,610 | 22.5 MiB |
+| Node.js v24 raw | 110,136 | 257,413 | 19,115 | 101,994 | 395 MiB |
+| Node.js v24 + Fastify 5 | 132,028 | | 16,458 | 120,965 | 436 MiB |
+| Node.js v24 + Express 5 | 80,037 | | 16,588 | 107,083 | 398 MiB |
+| Python aiohttp | 75,887 | | 5,177 | 91,900 | 165 MiB |
+| Python FastAPI + Uvicorn | 12,356 | | 2,461 | 16,231 | 228 MiB |
+| Python Flask + Gunicorn | 2,774 | | 1,129 | 3,297 | 139 MiB |
+| Python Django + Gunicorn | 2,187 | | 330 | 2,106 | 159 MiB |
+| Ruby 3.4 + YJIT, Puma + Rack | 39,112 | | 10,251 | 41,963 | 141 MiB |
+| Ruby 3.4 + YJIT, Puma + Sinatra | 15,876 | | 7,273 | 20,889 | 187 MiB |
+
+AlienWeb beats every managed-runtime and framework arm on every workload (for example **1.98x** Bun, **3.59x** Go, **3.71x** Fastify, **6.46x** aiohttp and **12.5x** Puma + Rack on W1), beats C on W3 and W4 and Rust on W1, is within 1% of Rust on W3, and trails C on W1 and W8a and Rust on W4 and W8a (0.85x to 0.95x). Pre-forked stacks report summed multi-process RSS, an upper bound on unique memory. Python is CPython 3.9.25, so treat it as a lower bound for newer Python.
+
+### Extended suite (median of 3)
+
+| Workload | Unit | AlienWeb | Baseline | AlienWeb vs. baseline |
+|---|---|---:|---:|---:|
+| W2: TLS 1.3 + HTTP/2 JSON, 16 streams | req/s | 11,928 | Go 1.27: 26,084 | 0.46x |
+| W2b: HTTP/3 + QUIC JSON, 16 lanes (`h3_server`) | req/s | 14,515 | no Go arm (no QUIC library vendored) | |
+| W5: Live CDC, 1,000 subscribers (1:1 actors) | deliveries/s | 471,299 | Go 1.27: 547,395 | 0.86x (lower p99) |
+| W5: Live CDC, 5,000 subscribers (1:1 actors) | deliveries/s | 509,763 | Go 1.27: 739,179 | 0.69x (lower p99) |
+| W6: AlienWeb + AlienDB MVCC (10k rows) | req/s | 87,099 | Go 1.27: 95,478 | 0.91x (1.47x less memory) |
+| W7: `wasm32-web` ALNR RPC vs. Node JSON | req/s | **35,563** | Node.js: 16,129 | **2.20x** (31.8x less server memory) |
+
+Go emits different but equivalent HTML entities on W4 (as do Jinja2 and Ruby `CGI.escapeHTML`); each entity group is checked for run-to-run determinism. W8a exercises an in-memory KV lookup; W6 is the durable AlienDB plus lease-fence measurement. W2, W5 and W6 trail Go for runtime-level reasons outside `lib/exp/web/` (per-spawn capture `mmap` and two spawns per stream in `acr_h2`, per-actor memory and wake cost in ACR, and the read park/wake and clock path). See the [remaining gaps](../bench/web/README.md#remaining-runtime-level-gaps).
 
 ```bash
 ./bench/web/run_web_bench.sh              # W1, W3, W4 (default and 64 KiB nursery), W8a
+./bench/web/run_stacks_bench.sh           # 14 stacks: W1, W3, W4, W8a
 RUNS=3 ./bench/web/run_extended_bench.sh  # W2, W5, W6, W7
+./build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/bench_w2b_h3.aln --out-elf /tmp/w2b && /tmp/w2b  # W2b
 ./bench/web/profile_web.aln w1 w3 w4 w8a  # perf/strace profile of AlienWeb vs. C -O3
 ```
 
-You need Go for the core load generator and the W2, W5 and W6 baselines; the C arm needs `gcc` and the Node.js arms and W7 need Node.js. The scripts print `[SKIP]` for missing tools. Compare throughput together with p50/p99 latency and peak memory, using the same worker and request budgets. Tune `ALIEN_ACR_WORKERS` for the standalone binary and measure `ALIEN_ACR_NURSERY_KB` on allocation-heavy pages rather than assuming a bigger nursery always wins (W4 gains 62% from 64 KiB; other workloads may not). For plain HTTP, set body, socket and timeout budgets through `WebServerOpts`; do not increase them solely to meet a throughput target. The TLS entry point does not expose those options. See [ACR runtime tuning](ACR.md) for the worker and nursery controls.
+You need Go for the shared load generator and the W2, W5 and W6 baselines; every other stack is optional and a missing tool prints `[SKIP] <stack>: <tool> not found`. Compare throughput together with p50/p99 latency and peak memory, using the same worker and request budgets. Tune `ALIEN_ACR_WORKERS` for the standalone binary and measure `ALIEN_ACR_NURSERY_KB` on allocation-heavy pages rather than assuming a bigger nursery always wins (W4 gains 34% from 64 KiB; other workloads may not). For plain HTTP, set body, socket and timeout budgets through `WebServerOpts`; do not increase them solely to meet a throughput target. The TLS entry point does not expose those options. See [ACR runtime tuning](ACR.md) for the worker and nursery controls.
