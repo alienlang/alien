@@ -1939,7 +1939,12 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
         areg = (xa_be_x64_pick_gpr_temp(None) if al_truthy(use_t0) else 11)
         tmp0 = xa_be_x64_fr_tmp0(fr)
         st0 = (xa_be_x64_emit([3, 5, tmp0, areg], st) if al_truthy(use_t0) else st)
-        st1 = xa_be_x64_emit_idx_addr_clean(areg, op_base, op_idx, op_sc, op_disp, loc_map, vmap, fr, data_map, st0)
+        lsh = (0 if al_num_eq(sc_val, 1) else (1 if al_num_eq(sc_val, 2) else (2 if al_num_eq(sc_val, 4) else (3 if al_num_eq(sc_val, 8) else -1))))
+        st1 = (
+            xa_be_x64_emit([148, 11, bg, ig, lsh, disp_val], st0)
+            if ((not al_truthy(use_t0)) and al_truthy(sib_both) and (not (disp_val is None)) and (lsh >= 0))
+            else xa_be_x64_emit_idx_addr_clean(areg, op_base, op_idx, op_sc, op_disp, loc_map, vmap, fr, data_map, st0)
+        )
         st2 = ((
             lambda rd:
                 (

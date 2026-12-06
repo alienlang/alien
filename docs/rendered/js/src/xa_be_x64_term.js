@@ -2236,11 +2236,15 @@ function xaBeX64EmitHandlerEntry(blk, ctx, st) {
   }
 }
 
-/** Check if ins0 (l.load* /l.loadx of i8/i32) + ins1 (l.zext to i64/i32) can fuse directly */
-function xaBeX64FusibleLoadZextP(ins0, ins1, useCntM) {
+/**
+ * Classify a narrow l.load* /l.loadx plus the single-use l.zext/l.sext of its result as one fused load: 'zext (emit
+ * the zero-extending load) or 'sext (the plain movsx/movsxd load already sign-extends to 64 bits), else nil.
+ */
+function xaBeX64FusibleLoadExtKind(ins0, ins1, useCntM) {
   const op1Raw = xaAirInstOp(ins1);
   const op1 = (stringp(op1Raw) ? op1Raw : al_str(op1Raw));
-  if ((!(al_equal(op1, "l.zext")))) {
+  const ek = (al_equal(op1, "l.zext") ? sym("zext") : (al_equal(op1, "l.sext") ? sym("sext") : null));
+  if ((ek === null)) {
     return null;
   } else {
     const op0Raw = xaAirInstOp(ins0);
@@ -2268,22 +2272,30 @@ function xaBeX64FusibleLoadZextP(ins0, ins1, useCntM) {
         const hasTy1 = (pairp(args1) && al_eq(xaAirVOpTag(head(args1)), sym("imm-type")));
         const src1 = (al_truthy(hasTy1) ? nth(1n, args1) : head(args1));
         const dty1 = al_str(xaAirVDstType(head(d1s)));
-        return (
-          al_equal(xaBeX64UseCnt(useCntM, vname), 1n) &&
-          (
-            al_eq(xaAirVOpTag(src1), sym("var")) &&
-            (
-              al_equal(xaAirVOpArg1(src1), vname) &&
-              (
+        if ((al_equal(xaBeX64UseCnt(useCntM, vname), 1n) &&
+          al_eq(xaAirVOpTag(src1), sym("var")) &&
+          al_equal(xaAirVOpArg1(src1), vname) &&
+          al_truthy((
+            al_eq(ek, sym("zext"))
+              ? (
                 (
                   al_equal(mty0, "i8") &&
                   (al_equal(dty0, "i8") && (al_equal(dty1, "i64") || al_equal(dty1, "i32")))
                 ) ||
                 (al_equal(mty0, "i32") && (al_equal(dty0, "i32") && al_equal(dty1, "i64")))
               )
-            )
-          )
-        );
+              : (
+                al_equal(mty0, dty0) &&
+                (
+                  al_equal(dty1, "i64") &&
+                  (al_equal(mty0, "i8") || (al_equal(mty0, "i16") || al_equal(mty0, "i32")))
+                )
+              )
+          )))) {
+          return ek;
+        } else {
+          return null;
+        }
       }
     }
   }
@@ -2536,62 +2548,39 @@ function xaBeX64TrySibMemTail(insts, mIdx, n, pname, bg, ig, k, airFn, ctx, st) 
         })()
       );
     } else if (((k === 2n) && al_equal(mty, "i32") && al_equal(dty, "i32"))) {
-      if (((al_wrap((mIdx + 1n)) < n) &&
-        al_truthy(xaBeX64FusibleLoadZextP(ins, xaAirVInstAt(insts, al_wrap((mIdx + 1n))), al_at(ctx, 8n))))) {
-        const zd0 = head(xaAirInstDsts(xaAirVInstAt(insts, al_wrap((mIdx + 1n)))));
-        const zdx = xaBeX64VregLoc(xaAirVDstName(zd0), locMap, vmap, fr);
-        const zdg = xaBeX64OpGprId(zdx);
-        const rd = ((zdg >= 0n) ? zdg : 11n);
-        return cons(
-          2n,
-          (() => {
-            const __th_1 = st;
-            const __th_2 = xaBeX64Emit(((disp === 0n) ? [42n, rd, bg, ig] : [42n, rd, bg, ig, disp]), __th_1);
-            return xaBeX64StoreGpr(zdx, rd, __th_2);
-          })()
-        );
-      } else {
-        const dx = xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr);
-        const dg = xaBeX64OpGprId(dx);
-        const rd = ((dg >= 0n) ? dg : 11n);
-        return cons(
-          1n,
-          (() => {
-            const __th_1 = st;
-            const __th_2 = xaBeX64Emit(((disp === 0n) ? [120n, rd, bg, ig] : [120n, rd, bg, ig, disp]), __th_1);
-            return xaBeX64StoreGpr(dx, rd, __th_2);
-          })()
-        );
-      }
+      const ek = (
+        (al_wrap((mIdx + 1n)) < n)
+          ? xaBeX64FusibleLoadExtKind(ins, xaAirVInstAt(insts, al_wrap((mIdx + 1n))), al_at(ctx, 8n))
+          : null
+      );
+      const dIns = ((ek === null) ? ins : xaAirVInstAt(insts, al_wrap((mIdx + 1n))));
+      const dx = xaBeX64VregLoc(xaAirVDstName(head(xaAirInstDsts(dIns))), locMap, vmap, fr);
+      const dg = xaBeX64OpGprId(dx);
+      const rd = ((dg >= 0n) ? dg : 11n);
+      const opc = (al_eq(ek, sym("zext")) ? 42n : 120n);
+      return cons(
+        ((ek === null) ? 1n : 2n),
+        (() => {
+          const __th_1 = st;
+          const __th_2 = xaBeX64Emit(((disp === 0n) ? [opc, rd, bg, ig] : [opc, rd, bg, ig, disp]), __th_1);
+          return xaBeX64StoreGpr(dx, rd, __th_2);
+        })()
+      );
     } else if (((k === 0n) && al_equal(mty, "i8") && al_equal(dty, "i8"))) {
-      if (((al_wrap((mIdx + 1n)) < n) &&
-        al_truthy(xaBeX64FusibleLoadZextP(ins, xaAirVInstAt(insts, al_wrap((mIdx + 1n))), al_at(ctx, 8n))))) {
-        const zd0 = head(xaAirInstDsts(xaAirVInstAt(insts, al_wrap((mIdx + 1n)))));
-        const zdx = xaBeX64VregLoc(xaAirVDstName(zd0), locMap, vmap, fr);
-        const zdg = xaBeX64OpGprId(zdx);
-        const rd = ((zdg >= 0n) ? zdg : 11n);
-        return cons(
-          2n,
-          (() => {
-            const __th_1 = st;
-            const __th_2 = xaBeX64Emit(((disp === 0n) ? [40n, rd, bg, ig] : [40n, rd, bg, ig, disp]), __th_1);
-            return xaBeX64StoreGpr(zdx, rd, __th_2);
-          })()
-        );
-      } else {
-        const dx = xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr);
-        const dg = xaBeX64OpGprId(dx);
-        const rd = ((dg >= 0n) ? dg : 11n);
-        return cons(
-          1n,
-          (() => {
-            const __th_1 = st;
-            const __th_2 = xaBeX64Emit(((disp === 0n) ? [40n, rd, bg, ig] : [40n, rd, bg, ig, disp]), __th_1);
-            const __th_3 = xaBeX64WrapRegWidth(rd, "i8", true, __th_2);
-            return xaBeX64StoreGpr(dx, rd, __th_3);
-          })()
-        );
-      }
+      const ek = (
+        (al_wrap((mIdx + 1n)) < n)
+          ? xaBeX64FusibleLoadExtKind(ins, xaAirVInstAt(insts, al_wrap((mIdx + 1n))), al_at(ctx, 8n))
+          : null
+      );
+      const dIns = ((ek === null) ? ins : xaAirVInstAt(insts, al_wrap((mIdx + 1n))));
+      const dx = xaBeX64VregLoc(xaAirVDstName(head(xaAirInstDsts(dIns))), locMap, vmap, fr);
+      const dg = xaBeX64OpGprId(dx);
+      const rd = ((dg >= 0n) ? dg : 11n);
+      const st1 = xaBeX64Emit(((disp === 0n) ? [40n, rd, bg, ig] : [40n, rd, bg, ig, disp]), st);
+      return cons(
+        ((ek === null) ? 1n : 2n),
+        xaBeX64StoreGpr(dx, rd, (al_eq(ek, sym("zext")) ? st1 : xaBeX64WrapRegWidth(rd, "i8", true, st1)))
+      );
     } else {
       return null;
     }
@@ -2739,13 +2728,16 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
     const hasNext = al_bool((al_wrap((i + 1n)) < n));
     const ins1 = (al_truthy(hasNext) ? xaAirVInstAt(insts, al_wrap((i + 1n))) : null);
     const vfused = ((al_truthy(hasNext) && (c0 === 118n)) ? xaBeX64TryVloadWiden(ins, ins1, ctx, st) : null);
+    const lek = (
+      (al_truthy(hasNext) && (c0 === 108n) && (c2 === 108n))
+        ? xaBeX64FusibleLoadExtKind(ins, ins1, al_at(ctx, 8n))
+        : null
+    );
     if ((!(vfused === null))) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, vfused);
-    } else if ((al_truthy(hasNext) &&
-      (c0 === 108n) &&
-      (c2 === 108n) &&
-      al_truthy(xaBeX64FusibleLoadZextP(ins, ins1, al_at(ctx, 8n))))) {
+    } else if ((!(lek === null))) {
       const zd0 = head(xaAirInstDsts(ins1));
+      const zextP = al_eq(lek, sym("zext"));
       const zd0Xloc = xaBeX64VregLoc(xaAirVDstName(zd0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
       const dty0 = xaAirVDstType(head(xaAirInstDsts(ins)));
       const st1 = (
@@ -2754,7 +2746,7 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
             zd0Xloc,
             xaAirInstArgs(ins),
             dty0,
-            true,
+            zextP,
             al_at(ctx, 2n),
             al_at(ctx, 3n),
             al_at(ctx, 4n),
@@ -2766,7 +2758,7 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
             xaAirInstArgs(ins),
             dty0,
             (al_equal(opstr, "l.load.acq") || al_equal(opstr, "l.load.sc")),
-            true,
+            zextP,
             al_at(ctx, 2n),
             al_at(ctx, 3n),
             al_at(ctx, 4n),

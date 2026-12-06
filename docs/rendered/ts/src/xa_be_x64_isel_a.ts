@@ -1797,7 +1797,12 @@ export function xaBeX64EmitLoadxEx(dstXloc: unknown, args: unknown, dty: unknown
     const areg = (al_truthy(useT0) ? xaBeX64PickGprTemp(null) : 11n);
     const tmp0 = xaBeX64FrTmp0(fr);
     const st0 = (al_truthy(useT0) ? xaBeX64Emit([3n, 5n, tmp0, areg], st) : st);
-    const st1 = xaBeX64EmitIdxAddrClean(areg, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, st0);
+    const lsh = ((scVal === 1n) ? 0n : ((scVal === 2n) ? 1n : ((scVal === 4n) ? 2n : ((scVal === 8n) ? 3n : -1n))));
+    const st1 = (
+      ((!al_truthy(useT0)) && al_truthy(sibBoth) && (!(dispVal === null)) && (lsh >= 0n))
+        ? xaBeX64Emit([148n, 11n, bg, ig, lsh, dispVal], st0)
+        : xaBeX64EmitIdxAddrClean(areg, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, st0)
+    );
     const st2 = ((al_truthy(zextP) && al_equal(mty, "i8")) ? (() => {
       const rd = ((dg >= 0n) ? dg : 11n);
       const __th_1 = st1;

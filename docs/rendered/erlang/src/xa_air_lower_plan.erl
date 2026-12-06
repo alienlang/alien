@@ -2498,22 +2498,25 @@ xa_air_l_lower_lambda(Pforms, Body0, Env, St) ->
                                     Sq = xa_air_l_scan_setq_names(Body),
                                     Eu = xa_air_l_seed_param_env(Params, #{}, #{}),
                                     Used0 = al_cdr(Eu),
-                                    StLam1 = xa_air_l_st_mk_lam(
+                                    StLam1 = xa_air_l_st_inherit_uret(
                                         St,
-                                        LamName,
-                                        xa_list_len(Params),
-                                        Retcnt,
-                                        FnSigs0,
-                                        Rguards,
-                                        SelfTgt,
-                                        case al_truthy(HasPguards) of
-                                            true -> Pguards;
-                                            false -> nil
-                                        end,
-                                        NlamId,
-                                        Sq,
-                                        Root0,
-                                        Used0
+                                        xa_air_l_st_mk_lam(
+                                            St,
+                                            LamName,
+                                            xa_list_len(Params),
+                                            Retcnt,
+                                            FnSigs0,
+                                            Rguards,
+                                            SelfTgt,
+                                            case al_truthy(HasPguards) of
+                                                true -> Pguards;
+                                                false -> nil
+                                            end,
+                                            NlamId,
+                                            Sq,
+                                            Root0,
+                                            Used0
+                                        )
                                     ),
                                     StEnt0 = xa_air_l_open_blk("entry", Params, nil, StLam1),
                                     CapRes = case (Caps =:= nil orelse Caps =:= []) of

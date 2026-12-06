@@ -2831,19 +2831,22 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 					sq := xaAirLScanSetqNames(body)
 					eu := xaAirLSeedParamEnv(params, map[any]any{}, map[any]any{})
 					used0 := alTail(eu)
-					stLam1 := xaAirLStMkLam(
+					stLam1 := xaAirLStInheritUret(
 						st,
-						lamName,
-						xaListLen(params),
-						retcnt,
-						fnSigs0,
-						rguards,
-						selfTgt,
-						func() any { if alTruthy(hasPguards) { return pguards }; return nil }(),
-						nlamId,
-						sq,
-						root0,
-						used0,
+						xaAirLStMkLam(
+							st,
+							lamName,
+							xaListLen(params),
+							retcnt,
+							fnSigs0,
+							rguards,
+							selfTgt,
+							func() any { if alTruthy(hasPguards) { return pguards }; return nil }(),
+							nlamId,
+							sq,
+							root0,
+							used0,
+						),
 					)
 					stEnt0 := xaAirLOpenBlk("entry", params, nil, stLam1)
 					capRes := func() any {
