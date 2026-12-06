@@ -544,10 +544,11 @@
         (ret wsz 34)))
     ;; Scratch heap allocation & reset for pool workers and stealing caller.
     ;; Extra 32 bytes at [sc+2128..2159] host the 256-byte small-message slab (lock, head, total, chunk count),
-    ;; followed by [sc+2160..2671] holding up to 64 base pointers of its 16 KiB chunks for rt_lib_free_scratch.
+    ;; followed by [sc+2160..2671] holding up to 64 base pointers of its 16 KiB chunks for rt_lib_free_scratch, and
+    ;; [sc+2672..2687] by the L0 caller's task output arena [chunk, top] (rt_w2p_poa_state).
     (routine "rt_w2p_pool_alloc_scratch" () -> (i64)
       (attrs noguard)
-      (let ((sc i64 (call "rt_perm_alloc" 2672)))
+      (let ((sc i64 (call "rt_perm_alloc" 2688)))
         (if (== sc 0) (ret 0))
         (let-mv ((ssz0 i64) (mfl0 i64)) (call "rt_w2p_pool_nursery_sz")
           (let* ((ssz i64 ssz0)
@@ -583,6 +584,8 @@
                 (store i64 (i64->ptr (+ sc 2136)) 0 0)
                 (store i64 (i64->ptr (+ sc 2144)) 0 0)
                 (store i64 (i64->ptr (+ sc 2152)) 0 0)
+                (store i64 (i64->ptr (+ sc 2672)) 0 0)
+                (store i64 (i64->ptr (+ sc 2680)) 0 0)
                 (ret sc)))))))
    ))
 
@@ -969,7 +972,8 @@
   '(
     ;; Task result (is_err 0) or error value (is_err 1) -> (slot word, packed?): the value's image tagged 1 / 3, or
     ;; when it cannot be packed an error image naming the reason (eok 0); out of memory gives the null image 3.
-    ;; allow_small != 0 enables the 256-byte small-message slab (pool task outputs only, never futures).
+    ;; allow_small != 0 (pool task outputs only, never futures) takes images from the running pool context's output
+    ;; arena (rt_w2p_poa_state) when it has one, else from the 256-byte small-message slab.
     (routine "rt_w2p_pool_try_enc_opt" ((payload val) (is_err i64) (allow_small i64)) -> (i64 i64)
       (if (== is_err 0)
         (let ((pw i64 (val->i64 payload)))
@@ -985,12 +989,23 @@
     ;; Future-safe wrapper (page-aligned 4 KiB images only).
     (routine "rt_w2p_pool_try_enc" ((payload val) (is_err i64)) -> (i64 i64)
       (tailcall "rt_w2p_pool_try_enc_opt" payload is_err 0))
-    ;; Execute single task inside job[idx] (workers & stealing caller)
+    ;; Execute single task inside job[idx] (workers & stealing caller). A result image comes from the running pool
+    ;; context's output arena when it has one (allow_small = 1; rt_w2p_poa_state).
     (routine "rt_pool_exec_task" ((job i64) (idx i64)) -> ()
       (let* ((jp ptr (i64->ptr job))
              (kind i64 (load i64 jp 0))
              (in_a i64 (load i64 jp 32))
              (wclo val (nil)))
+        ;; Kind 5 (rt_w2p_pool_decode_par): copy image in[idx] to out[idx] in the caller's heap and relocate it; no
+        ;; allocation and nothing to report (kinds 0..4: apply, thunk, -, pmap-vec chunk, pfold chunk).
+        (if (== kind 5)
+          (let ((msg i64 (loadx i64 (i64->ptr in_a) idx 8 0)))
+            (if (!= msg 0)
+              (let ((dst i64 (loadx i64 (i64->ptr (load i64 jp 40)) idx 8 0))
+                    (n i64 (load i64 (i64->ptr msg) 32)))
+                (memcpy (i64->ptr dst) (i64->ptr (+ msg 48)) n)
+                (call "rt_w2p_xf_reloc_range" dst n)))
+            (ret)))
         (if (== kind 0)
           (let ((fn val (load val jp 56))
                 (el val (loadx val (i64->ptr in_a) idx 8 0)))
@@ -1150,9 +1165,9 @@
 ;; Part 13 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_pool_worker_entry (1 routine).
 (def- xa-air-rt-w2p-pool-part-13 ()
   '(
-    ;; Worker thread entrypoint (arg unused). Parking after a new L0 job trims its dead heap (rt_w2p_pool_park_trim);
-    ;; on Linux and Apple --lib/.o and Android alien_lib_shutdown raises rt_pool_stop and the worker returns, so shutdown
-    ;; joins its pthread.
+    ;; Worker thread entrypoint (arg unused). An idle worker parks (rt_w2p_pool_park), trimming its dead heap only once
+    ;; the pool stayed idle past a grace period; on Linux and Apple --lib/.o and Android alien_lib_shutdown raises
+    ;; rt_pool_stop and the worker closes its task output arena and returns, so shutdown joins its pthread.
     (routine "rt_pool_worker_entry" ((arg i64)) -> ()
       (attrs noguard)
       (let ((l0_gen_seen i64 0) (trim_gen i64 (if (!= (tc-load old-start) 0) 0 -1)))
@@ -1242,7 +1257,6 @@
                       (progn (set! got_w 1) (break))))
                   (spin-hint)
                   (set! sp (+ sp 1)))
-                (if (== got_w 0) (set! trim_gen (call "rt_w2p_pool_park_trim" trim_gen l0_gen_seen)))
                 (if (== got_w 0)
                   (let ((ws2 i64 (load-acq i64 (i64->ptr (sym-addr "rt_pool_wake_seq")) 0)))
                     (if (and (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_l0_gen")) 0) l0_gen_seen)
@@ -1251,19 +1265,45 @@
                         (if (or (== r3 0)
                                 (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_fut_head")) 0)
                                     (load-acq i64 (i64->ptr (sym-addr "rt_pool_fut_tail")) 0)))
-                          ;; ws2 was read before rt_pool_stop: a stop raised after it also bumped wake_seq.
-                          (impl
-                            (static (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))
-                            (linux
-                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
-                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
-                            (android
-                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
-                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
-                            (apple
-                              (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
-                                (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
-                            (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))))))))))))))
+                          (set! trim_gen (call "rt_w2p_pool_park" ws2 trim_gen l0_gen_seen)))))))))))
+        (call-void "rt_w2p_poa_drop" (+ (tc-load base) 69952))))
+    ;; Park an idle pool worker until rt_pool_wake_seq moves past ws2 (read before it found no job or future). While a
+    ;; heap trim is due (trim_gen >= 0, not yet done for L0 generation gen) the wait is bounded by the grace period
+    ;; (rt_w2p_pool_park_grace) and the trim runs only once it expires, so back-to-back jobs find this worker's heap and
+    ;; output arena still mapped instead of faulting them back in. Returns the updated trim generation.
+    (routine "rt_w2p_pool_park" ((ws2 i64) (trim_gen i64) (gen i64)) -> (i64)
+      (attrs noguard)
+      (if (and (>= trim_gen 0) (!= trim_gen gen))
+        (progn
+          (if (!= (call "rt_w2p_pool_park_grace" ws2) 0)
+            (ret (call "rt_w2p_pool_park_trim" trim_gen gen)))
+          (ret trim_gen)))
+      ;; ws2 was read before rt_pool_stop: a stop raised after it also bumped wake_seq.
+      (impl
+        (static (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0))
+        (linux
+          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+            (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+        (android
+          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+            (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+        (apple
+          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_pool_stop")) 0) 0)
+            (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+        (portable (sys-void futex (sym-addr "rt_pool_wake_seq") 128 ws2 0 0 0)))
+      (ret trim_gen))
+    ;; Grace wait of an idle pool worker before its heap trim: a futex wait on rt_pool_wake_seq (expected value ws)
+    ;; bounded at 50 ms on static ELF builds, the only ones that trim. Returns 1 when the whole period passed without a
+    ;; wake, 0 when woken, interrupted or the sequence already moved (look for work first); other builds return 1.
+    (routine "rt_w2p_pool_park_grace" ((ws i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (static
+          (let ((ts ptr (alloca 16)))
+            (store i64 ts 0 0)
+            (store i64 ts 8 50000000)
+            (ret (select (== (sys futex (sym-addr "rt_pool_wake_seq") 128 ws (ptr->i64 ts) 0 0) -110) 1 0))))
+        (portable (ret 1))))
    ))
 
 ;; Part 14 of the work-steal pool routine bundle assembled by xa-air-rt-w2p-pool-routines: rt_w2p_pool_init_abort (1 routine).
@@ -1661,25 +1701,7 @@
                     (call-void "rt_w2p_tc_lock_clr" 4)
                     (call-void "rt_spin_unlock" l0lk)
                     (call-void "rt_w2p_pool_check_traps" local_out n 0 0 0)
-                    (let ((tc0 i64 (tc-load base)))
-                      (store i64 (i64->ptr (+ tc0 69656)) 0 0)
-                      (store i64 (i64->ptr (+ tc0 69664)) 0 0)
-                      (store i64 (i64->ptr (+ tc0 69672)) 0 local_out)
-                      (store i64 (i64->ptr (+ tc0 69680)) 0 n)
-                      (store i64 (i64->ptr (+ tc0 69688)) 0 0))
-                    (let ((out val (call "rt_w2p_alloc_vec_nil" n))
-                          (k i64 0))
-                      (while (< k n)
-                        (let ((dv val (call "rt_w2p_pool_dec_out" (loadx i64 (i64->ptr local_out) k 8 0) 0)))
-                          (storex i64 (i64->ptr local_out) k 8 0 0)
-                          (store i64 (i64->ptr (+ (tc-load base) 69688)) 0 (+ k 1))
-                          (call-void "rt_rem_slot" (+ (- (val->i64 out) 5) (+ 16 (* k 8))) (val->i64 dv)))
-                        (set! k (+ k 1)))
-                      (let ((tc1 i64 (tc-load base)))
-                        (store i64 (i64->ptr (+ tc1 69672)) 0 0)
-                        (store i64 (i64->ptr (+ tc1 69680)) 0 0)
-                        (store i64 (i64->ptr (+ tc1 69688)) 0 0))
-                      (ret out))))
+                    (ret (call "rt_w2p_pmap_vec_dec_direct" local_out n))))
                 (let* ((nw i64 (call "rt_w2p_pool_chunk_workers"))
                        (nchunks i64 (shl (+ nw 1) 1))
                        (job i64 (call "rt_w2p_pool_prep_job" 3 nchunks l0lk))
@@ -1700,32 +1722,7 @@
                     (call-void "rt_w2p_tc_lock_clr" 4)
                     (call-void "rt_spin_unlock" l0lk)
                     (call-void "rt_w2p_pool_check_traps" local_out nchunks 0 0 0)
-                    (let ((tc0 i64 (tc-load base)))
-                      (store i64 (i64->ptr (+ tc0 69656)) 0 0)
-                      (store i64 (i64->ptr (+ tc0 69664)) 0 0)
-                      (store i64 (i64->ptr (+ tc0 69672)) 0 local_out)
-                      (store i64 (i64->ptr (+ tc0 69680)) 0 nchunks)
-                      (store i64 (i64->ptr (+ tc0 69688)) 0 0))
-                    (let ((out val (call "rt_w2p_alloc_vec_nil" n))
-                          (wp i64 0)
-                          (ci i64 0))
-                      (while (< ci nchunks)
-                        (let* ((subv val (call "rt_w2p_pool_dec_out" (loadx i64 (i64->ptr local_out) ci 8 0) 0))
-                               (sn i64 (load i64 (i64->ptr (- (val->i64 subv) 5)) 8))
-                               (si i64 0))
-                          (storex i64 (i64->ptr local_out) ci 8 0 0)
-                          (store i64 (i64->ptr (+ (tc-load base) 69688)) 0 (+ ci 1))
-                          (while (< si sn)
-                            (let ((el val (loadx val (i64->ptr (- (val->i64 subv) 5)) si 8 16)))
-                              (call-void "rt_rem_slot" (+ (- (val->i64 out) 5) (+ 16 (* wp 8))) (val->i64 el)))
-                            (set! wp (+ wp 1))
-                            (set! si (+ si 1))))
-                        (set! ci (+ ci 1)))
-                      (let ((tc1 i64 (tc-load base)))
-                        (store i64 (i64->ptr (+ tc1 69672)) 0 0)
-                        (store i64 (i64->ptr (+ tc1 69680)) 0 0)
-                        (store i64 (i64->ptr (+ tc1 69688)) 0 0))
-                      (ret out))))))
+                    (ret (call "rt_w2p_pmap_vec_dec_chunks" local_out nchunks n))))))
             ;; Sequential fallback
             (let ((out val (call "rt_w2p_alloc_vec_nil" n))
                   (i i64 0)
@@ -1738,6 +1735,141 @@
                     (call-void "rt_rem_slot" (+ (- (val->i64 out) 5) (+ 16 (* i 8))) (val->i64 rv))))
                 (set! i (+ i 1)))
               (ret out))))))
+   ))
+
+;; Part 16b of the work-steal pool routine bundle: parallel decode of pmap-vec task images into the caller's heap.
+(def- xa-air-rt-w2p-pool-part-16b ()
+  '(
+    ;; Arm this thread's pool cleanup record (TC+69656..69688) over the m out words at arr: an unwind before
+    ;; rt_w2p_pool_rec_clear frees every task image still in them (rt_sb_unlock_locks).
+    (routine "rt_w2p_pool_rec_set" ((arr i64) (m i64)) -> ()
+      (attrs noguard)
+      (let ((tc i64 (tc-load base)))
+        (store i64 (i64->ptr (+ tc 69656)) 0 0)
+        (store i64 (i64->ptr (+ tc 69664)) 0 0)
+        (store i64 (i64->ptr (+ tc 69672)) 0 arr)
+        (store i64 (i64->ptr (+ tc 69680)) 0 m)
+        (store i64 (i64->ptr (+ tc 69688)) 0 0)))
+    ;; 1 when task out word e is a result image (tag 1) with a payload and no shared references, the kind
+    ;; rt_w2p_pool_decode_par places; 0 for immediates, decoded slots and images that must register holds.
+    (routine "rt_w2p_pool_dec_par_p" ((e i64)) -> (i64)
+      (attrs noguard)
+      (if (!= (and e 7) 1) (ret 0))
+      (let ((msg i64 (and e -8)))
+        (if (!= (load i64 (i64->ptr msg) 40) 0) (ret 0))
+        (ret (select (!= (load i64 (i64->ptr msg) 32) 0) 1 0))))
+    ;; Parallel decode of a finished L0 job's task images into the caller's heap. With at least two pool workers, when
+    ;; the images rt_w2p_pool_dec_par_p accepts among the m out words at arr hold 64 KiB to 512 MiB, one rt_alloc
+    ;; reserves their payloads back to back in arr order and a kind 5 L0 job copies and relocates every image into its
+    ;; place across the pool. Returns the reservation, or 0 (decode serially; also when rt_pool_l0_lock is taken). The
+    ;; caller must store every placed value (rt_w2p_pool_dec_at, same order) before it allocates: nothing else roots
+    ;; the reservation, and no task touches the caller's own heap (rt_w2p_pool_run_l0 runs it on the steal scratch).
+    (routine "rt_w2p_pool_decode_par" ((arr i64) (m i64)) -> (i64)
+      (if (< (load-acq i64 (i64->ptr (sym-addr "rt_pool_nworkers")) 0) 2) (ret 0))
+      (let ((total i64 0)
+            (k i64 0)
+            (l0lk i64 (sym-addr "rt_pool_l0_lock")))
+        (while (< k m)
+          (let ((e i64 (loadx i64 (i64->ptr arr) k 8 0)))
+            (if (!= (call "rt_w2p_pool_dec_par_p" e) 0)
+              (set! total (+ total (load i64 (i64->ptr (and e -8)) 32)))))
+          (set! k (+ k 1)))
+        (if (or (u< total 65536) (u> total 536870912)) (ret 0))
+        (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr l0lk) 0 0 1)
+          (if (not ok) (ret 0)))
+        (call-void "rt_w2p_tc_lock_set" 4)
+        (let* ((base i64 (call "rt_alloc" total))
+               (job i64 (call "rt_w2p_pool_prep_job" 5 m l0lk))
+               (in_a i64 (load i64 (i64->ptr job) 32))
+               (out_a i64 (load i64 (i64->ptr job) 40))
+               (off i64 base))
+          (set! k 0)
+          (while (< k m)
+            (let ((e i64 (loadx i64 (i64->ptr arr) k 8 0)))
+              (if (!= (call "rt_w2p_pool_dec_par_p" e) 0)
+                (progn
+                  (storex i64 (i64->ptr in_a) k 8 0 (and e -8))
+                  (storex i64 (i64->ptr out_a) k 8 0 off)
+                  (set! off (+ off (load i64 (i64->ptr (and e -8)) 32))))
+                (storex i64 (i64->ptr in_a) k 8 0 0)))
+            (set! k (+ k 1)))
+          (call-void "rt_w2p_pool_run_l0" job)
+          (call-void "rt_w2p_tc_lock_clr" 4)
+          (call-void "rt_spin_unlock" l0lk)
+          (ret base))))
+    ;; Value of task image e that rt_w2p_pool_decode_par placed at dst (its root, relocated), freeing the image.
+    ;; Allocates nothing.
+    (routine "rt_w2p_pool_dec_at" ((e i64) (dst i64)) -> (val)
+      (let* ((msg i64 (and e -8))
+             (root i64 (load i64 (i64->ptr msg) 24)))
+        (call-void "rt_w2p_msg_free" msg)
+        (if (and (< root 0) (!= (and root 7) 0))
+          (ret (i64->val (+ root (xor dst -9223372036854775808)))))
+        (ret (i64->val root))))
+    ;; Output vector of a finished direct pmap-vec job from its n task out words at arr. Placed images (parallel
+    ;; decode) are stored first, before anything allocates; then the rest decode one by one. A slot holds 5 (a word
+    ;; no task writes) once its value is stored, so the cleanup record frees exactly the images left on an unwind.
+    (routine "rt_w2p_pmap_vec_dec_direct" ((arr i64) (n i64)) -> (val)
+      (call-void "rt_w2p_pool_rec_set" arr n)
+      (let* ((out val (call "rt_w2p_alloc_vec_nil" n))
+             (off i64 (call "rt_w2p_pool_decode_par" arr n))
+             (k i64 0))
+        (if (!= off 0)
+          (while (< k n)
+            (let ((e i64 (loadx i64 (i64->ptr arr) k 8 0)))
+              (if (!= (call "rt_w2p_pool_dec_par_p" e) 0)
+                (let ((sz i64 (load i64 (i64->ptr (and e -8)) 32)))
+                  (storex i64 (i64->ptr arr) k 8 0 5)
+                  (let ((dv val (call "rt_w2p_pool_dec_at" e off)))
+                    (call-void "rt_rem_slot" (+ (- (val->i64 out) 5) (+ 16 (shl k 3))) (val->i64 dv)))
+                  (set! off (+ off sz)))))
+            (set! k (+ k 1))))
+        (set! k 0)
+        (while (< k n)
+          (let ((e i64 (loadx i64 (i64->ptr arr) k 8 0)))
+            (if (!= e 5)
+              (let ((dv val (call "rt_w2p_pool_dec_out" e 0)))
+                (storex i64 (i64->ptr arr) k 8 0 5)
+                (call-void "rt_rem_slot" (+ (- (val->i64 out) 5) (+ 16 (shl k 3))) (val->i64 dv)))))
+          (set! k (+ k 1)))
+        (call "rt_w2p_pool_rec_clear")
+        (ret out)))
+    ;; Copy the elements of decoded chunk vector subv into out from index lo (write barriered; no allocation).
+    (routine "rt_w2p_pmap_vec_put_chunk" ((out val) (subv val) (lo i64)) -> ()
+      (let ((sn i64 (load i64 (i64->ptr (- (val->i64 subv) 5)) 8))
+            (si i64 0))
+        (while (< si sn)
+          (let ((el val (loadx val (i64->ptr (- (val->i64 subv) 5)) si 8 16)))
+            (call-void "rt_rem_slot" (+ (- (val->i64 out) 5) (+ 16 (shl (+ lo si) 3))) (val->i64 el)))
+          (set! si (+ si 1)))))
+    ;; Output vector of a finished chunked pmap-vec job from its nchunks chunk images at arr, chunk ci holding elements
+    ;; [ci*n/nchunks, (ci+1)*n/nchunks). Placed chunks (parallel decode) are copied out before anything allocates, then
+    ;; the rest decode one by one; slots hold 5 once copied out (see rt_w2p_pmap_vec_dec_direct).
+    (routine "rt_w2p_pmap_vec_dec_chunks" ((arr i64) (nchunks i64) (n i64)) -> (val)
+      (call-void "rt_w2p_pool_rec_set" arr nchunks)
+      (let* ((out val (call "rt_w2p_alloc_vec_nil" n))
+             (off i64 (call "rt_w2p_pool_decode_par" arr nchunks))
+             (ci i64 0))
+        (if (!= off 0)
+          (while (< ci nchunks)
+            (let ((e i64 (loadx i64 (i64->ptr arr) ci 8 0)))
+              (if (!= (call "rt_w2p_pool_dec_par_p" e) 0)
+                (let ((sz i64 (load i64 (i64->ptr (and e -8)) 32)))
+                  (storex i64 (i64->ptr arr) ci 8 0 5)
+                  (let ((subv val (call "rt_w2p_pool_dec_at" e off)))
+                    (call-void "rt_w2p_pmap_vec_put_chunk" out subv (udiv (* ci n) nchunks)))
+                  (set! off (+ off sz)))))
+            (set! ci (+ ci 1))))
+        (set! ci 0)
+        (while (< ci nchunks)
+          (let ((e i64 (loadx i64 (i64->ptr arr) ci 8 0)))
+            (if (!= e 5)
+              (let ((subv val (call "rt_w2p_pool_dec_out" e 0)))
+                (storex i64 (i64->ptr arr) ci 8 0 5)
+                (call-void "rt_w2p_pmap_vec_put_chunk" out subv (udiv (* ci n) nchunks)))))
+          (set! ci (+ ci 1)))
+        (call "rt_w2p_pool_rec_clear")
+        (ret out)))
    ))
 
 ;; Piece 1 of rt_b_pfold: parallel chunk dispatch and work-steal execution.
@@ -2386,6 +2518,7 @@
       (list (xa-air-rt-w2p-pool-ensure-init-form))
       (xa-air-rt-w2p-pool-part-15)
       (xa-air-rt-w2p-pool-part-16)
+      (xa-air-rt-w2p-pool-part-16b)
       (list (xa-air-rt-w2p-pfold-form))
       (list (xa-air-rt-w2p-par-run-form))
       (xa-air-rt-w2p-pool-part-17)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 3 structs | 67 effectful]
+// [Alien pure view (go) | 170 fns, 3 structs | 67 effectful]
 // effects: spawn=3
 package acr_tls
 
@@ -1105,7 +1105,8 @@ func acrTlsSelfSignedCert() struct{ Head string; Tail string } {
 }
 
 // Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
-// single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket).
+// single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
+// scope, and anchored wall-clock second + monotonic nanosecond base).
 type TLSConnMeta struct {
 	UpdateOwed bool
 	Cipher int64
@@ -1120,10 +1121,11 @@ type TLSConnMeta struct {
 	Ticket string
 	TicketScope string
 	TicketEpoch int64
+	TicketBaseNs int64
 }
 
-func makeTlsconnmeta(updateOwed bool, cipher int64, alpn string, peerCert string, rbuf string, roff int64, epoch int64, lane int64, resumed bool, resSecret string, ticket string, ticketScope string, ticketEpoch int64) TLSConnMeta {
-	return TLSConnMeta{UpdateOwed: updateOwed, Cipher: cipher, Alpn: alpn, PeerCert: peerCert, Rbuf: rbuf, Roff: roff, Epoch: epoch, Lane: lane, Resumed: resumed, ResSecret: resSecret, Ticket: ticket, TicketScope: ticketScope, TicketEpoch: ticketEpoch}
+func makeTlsconnmeta(updateOwed bool, cipher int64, alpn string, peerCert string, rbuf string, roff int64, epoch int64, lane int64, resumed bool, resSecret string, ticket string, ticketScope string, ticketEpoch int64, ticketBaseNs int64) TLSConnMeta {
+	return TLSConnMeta{UpdateOwed: updateOwed, Cipher: cipher, Alpn: alpn, PeerCert: peerCert, Rbuf: rbuf, Roff: roff, Epoch: epoch, Lane: lane, Resumed: resumed, ResSecret: resSecret, Ticket: ticket, TicketScope: ticketScope, TicketEpoch: ticketEpoch, TicketBaseNs: ticketBaseNs}
 }
 
 // Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
@@ -1419,11 +1421,24 @@ func tlsClientTicketScope(host string, port int64, cfg Tlsclientcfg) string {
 	return sha256(alCat("alien-tls13-client-scope-v1", sha256(host), sha256(alStr(port)), sha256(tlsclientcfgSni(cfg)), sha256(tlsclientcfgPin(cfg)), sha256(tlsclientcfgCaPem(cfg)), sha256(tlsclientcfgKey(cfg)), sha256(tlsAlpnWire(tlsclientcfgAlpn(cfg), nil)), sha256(tlsBuildCert(tlsclientcfgCertChain(cfg))), sha256(func() any { if alTruthy(tlsclientcfgInsecure(cfg)) { return "1" }; return "0" }()), sha256(formatSexp(tlsclientcfgGroups(cfg)))))
 }
 
+// Advance an anchored wall-clock second base by whole elapsed monotonic seconds without phase-rollover skew:
+// floor(W0) + floor(t1 - t0) <= floor(W0 + (t1 - t0)) = floor(W1) always holds for monotonic wall clocks.
+// local
+func tlsAnchoredNowSec(baseSec int64, baseNs int64, nowNs int64) int64 {
+	if (baseSec <= 0) {
+		return 0
+	} else {
+		dt := alWrap((nowNs - baseNs))
+		return alWrap((baseSec + func() any { if (dt < 0) { return 0 }; return alWrap(alDiv(dt, 1000000000)) }()))
+	}
+}
+
 // Install the wall-clock anchor once, leaving application reads in the !io capability.
 // local
-func tlsClientInstallTicketContext(c TLSConnection, scope string, epoch int64) TLSConnection {
-	meta := tlsconnmetaWithTicketScope(tlsconnectionMeta(c), scope)
-	return tlsconnectionWithMeta(c, tlsconnmetaWithTicketEpoch(meta, epoch))
+func tlsClientInstallTicketContext(c TLSConnection, scope string, baseSec int64, baseNs int64) TLSConnection {
+	m1 := tlsconnmetaWithTicketScope(tlsconnectionMeta(c), scope)
+	m2 := tlsconnmetaWithTicketEpoch(m1, baseSec)
+	return tlsconnectionWithMeta(c, tlsconnmetaWithTicketBaseNs(m2, baseNs))
 }
 
 // One key share per configured group, reusing X25519 scalar priv inside X25519MLKEM768; nil if a share fails.
@@ -1455,7 +1470,7 @@ func tlsClientShared(group int64, priv string, kseed string, share string) *stri
 // Fails closed before connecting unless tls-client-trust-ok holds.
 // local
 // !caps: (!io !fs-ro)
-func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int64, tkt *Tlsclientticket, scope string, epoch int64) *TLSConnection {
+func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int64, tkt *Tlsclientticket, scope string, baseSec int64, baseNs int64) *TLSConnection {
 	if (!alTruthy(tlsClientTrustOk(cfg))) {
 		return nil
 	} else {
@@ -1481,10 +1496,11 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 					)
 				}
 			}()
-			now := alWrap((epoch + alWrap(alDiv(sysTimeNs(), 1000000000))))
+			now := tlsAnchoredNowSec(baseSec, baseNs, sysTimeNs())
 			ch := func() any {
 				if ((!(shares == nil)) &&
 					(!(tkt == nil)) &&
+					(now > 0) &&
 					alTruthy(tlsPskClientFreshP(tkt, now)) &&
 					alTruthy(i64Member(tlsclientticketCipher(tkt), tlsclientcfgCiphers(cfg)))) {
 					return tlsPskAppendChExt(ch0, tkt, now, "")
@@ -1521,7 +1537,7 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 						if (conn == nil) {
 							return nil
 						} else {
-							return tlsClientInstallTicketContext(conn, scope, epoch)
+							return tlsClientInstallTicketContext(conn, scope, baseSec, baseNs)
 						}
 					}
 				}
@@ -1534,7 +1550,7 @@ func tlsConnectPskImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int6
 // local
 // !caps: (!io !fs-ro)
 func tlsConnectImpl(host string, port int64, cfg Tlsclientcfg, timeoutMs int64) *TLSConnection {
-	return tlsConnectPskImpl(host, port, cfg, timeoutMs, nil, "", 0)
+	return tlsConnectPskImpl(host, port, cfg, timeoutMs, nil, "", 0, 0)
 }
 
 // Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
@@ -1638,9 +1654,10 @@ func acrTlsConnectOpts(host string, port int64, sni string, opts map[AlSym]strin
 		)
 		scope := tlsClientTicketScope(host, port, cfg)
 		now := x509NowSeconds()
-		epoch := func() any { if (now < 0) { return 0 }; return alWrap((now - alWrap(alDiv(sysTimeNs(), 1000000000)))) }()
-		tkt := func() any { if ((!(epoch == 0)) && (alLen(tktRaw) > 32) && alTruthy(bytesCtEq(alSub(tktRaw, 0, 32), scope))) { return tlsPskDecodeClientTicket(alSub(tktRaw, 32, alLen(tktRaw)), now) }; return nil }()
-		return tlsConnectPskImpl(host, port, cfg, timeout, tkt, scope, epoch)
+		baseNs := sysTimeNs()
+		baseSec := func() any { if (now > 0) { return now }; return 0 }()
+		tkt := func() any { if ((baseSec > 0) && (alLen(tktRaw) > 32) && alTruthy(bytesCtEq(alSub(tktRaw, 0, 32), scope))) { return tlsPskDecodeClientTicket(alSub(tktRaw, 32, alLen(tktRaw)), baseSec) }; return nil }()
+		return tlsConnectPskImpl(host, port, cfg, timeout, tkt, scope, baseSec, baseNs)
 	}
 }
 
@@ -2063,7 +2080,7 @@ func tlsAppConnection(fd int64, ak map[AlSym]string, client bool, cipher int64, 
 		tlsSeqZero(),
 		ak[alSym("c-ap")],
 		ak[alSym("s-ap")],
-		makeTlsconnmeta(nil, cipher, alpn, peer, "", 0, 0, 0, resumed, resSecret, "", "", 0),
+		makeTlsconnmeta(nil, cipher, alpn, peer, "", 0, 0, 0, resumed, resSecret, "", "", 0, 0),
 	)
 }
 
@@ -2924,7 +2941,7 @@ func tlsLimitSelfCheck() bool {
 		tlsSeqZero(),
 		sec,
 		sec,
-		makeTlsconnmeta(nil, 4865, "", "", "", 0, 0, 0, nil, "", "", "", 0),
+		makeTlsconnmeta(nil, 4865, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0),
 	)
 	b := tlsSealBatch(conn, "hi", 0, nil, 0)
 	recs := func() any { if (b == nil) { return nil }; return reverse(alAt(b, 2)) }()
@@ -2953,7 +2970,7 @@ func tlsLimitSelfCheck() bool {
 		tlsSeqZero(),
 		sec,
 		sec,
-		makeTlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0),
+		makeTlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0),
 	)
 	return ((!(b == nil)) &&
 		(alLen(recs) == 2) &&
@@ -2984,7 +3001,7 @@ func acrTlsRecordLimit(keyLen int64, rx bool) int64 {
 
 // Capture a validated NewSessionTicket into client connection metadata (rejecting lifetime > 604800).
 // local
-func tlsPhCaptureTicket(c TLSConnection, m string, nowSec int64) *TLSConnection {
+func tlsPhCaptureTicket(c TLSConnection, m string, nowNs int64) *TLSConnection {
 	if (!alTruthy(tlsTicketOk(m))) {
 		return nil
 	} else {
@@ -2994,7 +3011,8 @@ func tlsPhCaptureTicket(c TLSConnection, m string, nowSec int64) *TLSConnection 
 		} else {
 			meta := tlsconnectionMeta(c)
 			rms := tlsconnmetaResSecret(meta)
-			if (alEqual(rms, "") || (tlsconnmetaTicketEpoch(meta) == 0)) {
+			recvSec := tlsAnchoredNowSec(tlsconnmetaTicketEpoch(meta), tlsconnmetaTicketBaseNs(meta), nowNs)
+			if (alEqual(rms, "") || (recvSec <= 0)) {
 				return c
 			} else {
 				tkt := tlsPskParseNst(
@@ -3003,7 +3021,7 @@ func tlsPhCaptureTicket(c TLSConnection, m string, nowSec int64) *TLSConnection 
 					tlsconnmetaCipher(meta),
 					tlsconnmetaAlpn(meta),
 					tlsconnmetaPeerCert(meta),
-					alWrap((nowSec + tlsconnmetaTicketEpoch(meta))),
+					recvSec,
 				)
 				if (tkt == nil) {
 					return c
@@ -3021,17 +3039,17 @@ func tlsPhCaptureTicket(c TLSConnection, m string, nowSec int64) *TLSConnection 
 // Apply complete post-handshake messages in order. A KeyUpdate must be the last message of its record
 // with nothing held (it changes keys); NewSessionTicket is validated and captured for PSK resumption.
 // local
-func tlsPhApply(c TLSConnection, msgs []string, aligned bool, nowSec int64) *TLSConnection {
+func tlsPhApply(c TLSConnection, msgs []string, aligned bool, nowNs int64) *TLSConnection {
 	if (msgs == nil) {
 		return c
 	} else {
 		m := alHead(msgs)
 		if (alAt(m, 0) == 4) {
-			c1 := tlsPhCaptureTicket(c, m, nowSec)
+			c1 := tlsPhCaptureTicket(c, m, nowNs)
 			if (c1 == nil) {
 				return nil
 			} else {
-				return tlsPhApply(c1, alTail(msgs), aligned, nowSec)
+				return tlsPhApply(c1, alTail(msgs), aligned, nowNs)
 			}
 		} else if ((alAt(m, 0) == 24) && alTruthy(aligned) && (alTail(msgs) == nil) && (alAt(m, 4) <= 1)) {
 			return tlsRotate(
@@ -3091,7 +3109,7 @@ func tlsReadLoop[R any](conn TLSConnection, deadline int64, pend []string, have 
 				if (sp == nil) {
 					return nil
 				} else {
-					c2 := tlsPhApply(next, alAt(sp, 0), (alAt(sp, 2) == 0), alWrap(alDiv(sysTimeNs(), 1000000000)))
+					c2 := tlsPhApply(next, alAt(sp, 0), (alAt(sp, 2) == 0), sysTimeNs())
 					if (c2 == nil) {
 						return nil
 					} else {
@@ -3227,7 +3245,7 @@ func tlsPostHsSelfCheck() bool {
 		makeWord64(0, 7),
 		sec,
 		sec,
-		makeTlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0),
+		makeTlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, "", "", "", 0, 0),
 	)
 	ku := alCat(bytesByte(24), bytesU24Be(1), bytesByte(1))
 	nst := alCat(bytesByte(4), bytesU24Be(15), bytesU32Be(3600), bytesU32Be(0), bytesByte(1), "a", bytesU16Be(1), "b", bytesU16Be(0))
@@ -3236,11 +3254,38 @@ func tlsPostHsSelfCheck() bool {
 	half := tlsPhSplit(alSub(ku, 0, 2), 0, nil, 0, -1, nil, true)
 	rest := func() any { if (half == nil) { return nil }; return tlsPhSplit(alSub(ku, 2, 5), 0, alAt(half, 1), alAt(half, 2), alAt(half, 3), nil, true) }()
 	late := tlsPhSplit(alCat(ku, nst), 0, nil, 0, -1, nil, true)
+	anc := tlsClientInstallTicketContext(
+		makeTlsconnection(
+			-1,
+			true,
+			sec,
+			iv,
+			sec,
+			iv,
+			tlsSeqZero(),
+			tlsSeqZero(),
+			sec,
+			sec,
+			makeTlsconnmeta(nil, 4867, "", "", "", 0, 0, 0, nil, sec, "", "", 0, 0),
+		),
+		sec,
+		1796577727,
+		27842997000000,
+	)
+	cap0 := tlsPhApply(anc, []any{nst}, true, 27843017000000)
+	tkt0 := func() any { if (cap0 == nil) { return "" }; return acrTlsTakeTicket(cap0) }()
+	cap1 := tlsPhApply(anc, []any{nst}, true, 27844017000000)
+	tkt1 := func() any { if (cap1 == nil) { return "" }; return acrTlsTakeTicket(cap1) }()
 	return ((!(rot == nil)) &&
 		alTruthy(tlsUpdateOwed(rot)) &&
 		alEqual(tlsconnectionSSecret(rot), hkdfExpandLabel(sec, "traffic upd", "", 32)) &&
 		alEqual(word64Be(tlsconnectionSSeq(rot)), word64Be(tlsSeqZero())) &&
 		alEqual(tlsconnectionCSecret(rot), sec) &&
+		(alLen(tkt0) > 32) &&
+		(!(tlsPskDecodeClientTicket(alSub(tkt0, 32, alLen(tkt0)), 1796577727) == nil)) &&
+		(alLen(tkt1) > 32) &&
+		(tlsPskDecodeClientTicket(alSub(tkt1, 32, alLen(tkt1)), 1796577727) == nil) &&
+		(!(tlsPskDecodeClientTicket(alSub(tkt1, 32, alLen(tkt1)), 1796577728) == nil)) &&
 		(!(half == nil)) &&
 		(alAt(half, 0) == nil) &&
 		(alAt(half, 2) == 2) &&
