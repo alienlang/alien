@@ -6129,6 +6129,8 @@ function xaGtypInvArgOkP(a, b, subst) {
     return true;
   } else if (al_truthy(xaGtypGradualUnionOkP(da, db, subst))) {
     return true;
+  } else if (al_truthy(xaSymUnionWidenOkP(da, db))) {
+    return true;
   } else if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
     return xaGtypOrSetEqP(nth(1n, da), nth(1n, db));
   } else if (al_truthy(xaGtypOrP(da))) {
@@ -6153,6 +6155,8 @@ function xaGtypCovArgOkP(a, b, subst) {
     return true;
   } else if ((pairp(db) && al_equal(head(db), "?"))) {
     return xaGtypCovArgOkP(da, nth(1n, db), subst);
+  } else if (al_truthy(xaSymUnionWidenOkP(da, db))) {
+    return true;
   } else if ((al_truthy(xaGtypOrP(da)) && al_truthy(xaGtypOrP(db)))) {
     return xaGtypOrSubsetP(nth(1n, da), nth(1n, db));
   } else if ((al_truthy(xaGtypOrP(da)) && (xaGtypOpenUvP(db) === null))) {

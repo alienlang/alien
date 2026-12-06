@@ -195182,6 +195182,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (cond
       ((or (xa-gtyp-open-uv-p da) (xa-gtyp-open-uv-p db)) t)
       ((xa-gtyp-gradual-union-ok-p da db subst) t)
+      ((xa-sym-union-widen-ok-p da db) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-set-eq-p (nth 1 da) (nth 1 db)))
       ((xa-gtyp-or-p da) nil)
       ((xa-gtyp-or-p db) nil)
@@ -195197,6 +195198,7 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
     (cond
       ((xa-gtyp-gradual-union-ok-p da db subst) t)
       ((and (pairp db) (equal (car db) "?")) (xa-gtyp-cov-arg-ok-p da (nth 1 db) subst))
+      ((xa-sym-union-widen-ok-p da db) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))
@@ -217700,6 +217702,12 @@ zE A8 ^0EIA1E !zE0 VhUilrGAINI7YgUjFA @1E FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
 ;; code breaks), and `sym` never flows back into a singleton without a flow-sensitive narrowing.
 (def xa-sym-widen-ok-p (t1 t2)
   (and (xa-sym-lit-p t1) (equal t2 "sym")))
+
+;; One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to plain `sym` inside immutable and
+;; covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`, `future`, `map`). Strict invariant positions
+;; (`pid`, user invariant/contravariant generics) use `xa-gtyp-inv-eq-loop` and never widen through this helper.
+(def xa-sym-union-widen-ok-p (da db)
+  (and (equal db "sym") (not (null (xa-sym-members-gen da)))))
 
 ;; Container element, key and value types, and every type a fresh unification variable absorbs, infer the
 ;; widened `sym`: a literal's exact symbol type survives only where an annotation asks for it, so

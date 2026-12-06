@@ -5096,6 +5096,8 @@ def xa_gtyp_inv_arg_ok_p(a, b, subst):
         return True
     elif al_truthy(xa_gtyp_gradual_union_ok_p(da, db, subst)):
         return True
+    elif al_truthy(xa_sym_union_widen_ok_p(da, db)):
+        return True
     elif (al_truthy(xa_gtyp_or_p(da)) and al_truthy(xa_gtyp_or_p(db))):
         return xa_gtyp_or_set_eq_p(nth(1, da), nth(1, db))
     elif al_truthy(xa_gtyp_or_p(da)):
@@ -5116,6 +5118,8 @@ def xa_gtyp_cov_arg_ok_p(a, b, subst):
         return True
     elif (pairp(db) and al_equal(head(db), "?")):
         return xa_gtyp_cov_arg_ok_p(da, nth(1, db), subst)
+    elif al_truthy(xa_sym_union_widen_ok_p(da, db)):
+        return True
     elif (al_truthy(xa_gtyp_or_p(da)) and al_truthy(xa_gtyp_or_p(db))):
         return xa_gtyp_or_subset_p(nth(1, da), nth(1, db))
     elif (al_truthy(xa_gtyp_or_p(da)) and (xa_gtyp_open_uv_p(db) is None)):

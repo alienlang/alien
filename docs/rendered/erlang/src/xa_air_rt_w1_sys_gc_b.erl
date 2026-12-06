@@ -644,7 +644,8 @@ xa_air_rt_w1s_rt_gc_run_path_c_form() ->
             [room, i64, [call, "rt_w1s_req_room", extra_need]],
             [need, i64, ['if', ['u>', room, need0], room, need0]],
             [semi0, i64, ['tc-load', 'semi-size']],
-            [new_sz, i64, ['if', ['u<', ['+', semi0, nsz], 65536], 65536, ['+', semi0, nsz]]],
+            [new_sz0, i64, ['if', ['u<', ['+', semi0, nsz], 65536], 65536, ['+', semi0, nsz]]],
+            [new_sz, i64, ['if', ['u>', new_sz0, 4294967296], 4294967296, new_sz0]],
             [ring_keep, i64, ['and', alt_s, 1]],
             [ring_use, i64, 0],
             [new_old, i64, 0]
@@ -657,7 +658,11 @@ xa_air_rt_w1s_rt_gc_run_path_c_form() ->
                 ['u>=', new_sz, 4294967296],
                 [progn, ['tc-store', 'is-major', 0], ['call-void', "rt_gc_oom"], [ret]]
             ],
-            ['set!', new_sz, [shl, new_sz, 1]]
+            [
+                'let',
+                [[dbl, i64, [shl, new_sz, 1]]],
+                ['set!', new_sz, ['if', ['u>', dbl, 4294967296], 4294967296, dbl]]
+            ]
         ],
         [
             'if',
@@ -779,9 +784,18 @@ xa_air_rt_w1s_rt_gc_run_path_c_inner() ->
                 [
                     [live_o, i64, ['-', final_to, new_old]],
                     [s_need, i64, [shl, live_o, 1]],
-                    [s_cur, i64, ['if', ['==', semi0, 0], new_sz, semi0]]
+                    [s_cur0, i64, ['if', ['u<', nsz, 65536], 65536, nsz]],
+                    [s_cur, i64, ['if', ['u>', s_cur0, 2147483648], 2147483648, s_cur0]]
                 ],
-                [while, ['u<=', s_cur, s_need], ['set!', s_cur, [shl, s_cur, 1]]],
+                [
+                    while,
+                    ['and', ['u<=', s_cur, s_need], ['u<', s_cur, 2147483648]],
+                    [
+                        'let',
+                        [[sd, i64, [shl, s_cur, 1]]],
+                        ['set!', s_cur, ['if', ['u>', sd, 2147483648], 2147483648, sd]]
+                    ]
+                ],
                 ['tc-store', 'semi-size', s_cur],
                 ['tc-store', 'gc-bytes-live', live_o]
             ],
@@ -2927,11 +2941,20 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
                     [k0, i64, ['+', ['+', live_k, [call, "rt_w1s_req_room", req]], 4096]],
                     [semi, i64, ['tc-load', 'semi-size']],
                     [k1, i64, ['+', ['if', ['u>', semi, k0], semi, k0], yz]],
+                    [pg_m, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]],
+                    [pg_n, i64, ['if', ['==', ['arch-id'], 1], -16384, -4096]],
+                    [keep0, i64, ['and', ['+', k1, pg_m], pg_n]],
+                    [min_raw, i64, ['+', live_o, req]],
+                    [min_k, i64, ['and', ['+', min_raw, pg_m], pg_n]],
                     [
-                        keep,
+                        cap_raw,
                         i64,
-                        ['if', ['==', ['arch-id'], 1], ['and', ['+', k1, 16383], -16384], ['and', ['+', k1, 4095], -4096]]
-                    ]
+                        ['if', ['u>', 4294967296, ['+', yz, 16384]], ['-', 4294967296, ['+', yz, 16384]], 4294967296]
+                    ],
+                    [cap0, i64, ['and', cap_raw, pg_n]],
+                    [cap, i64, ['if', ['u>', min_k, cap0], min_k, cap0]],
+                    [keep1, i64, ['if', ['u<', keep0, cap], keep0, cap]],
+                    [keep, i64, ['if', ['u<', keep1, min_k], min_k, keep1]]
                 ],
                 [ret, ['if', ['u<', keep, new_sz], keep, new_sz]]
             ]
